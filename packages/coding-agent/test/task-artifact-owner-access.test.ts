@@ -955,6 +955,85 @@ describe("task artifact owner read-only access", () => {
 		}
 	});
 
+	it("fails closed on ReFS for a persisted manifest without a full file identifier", async () => {
+		const fixture = await makeOwnerFixture();
+		const volumeGuid = "\\\\?\\volume{11111111-2222-3333-4444-555555555555}";
+		await replaceManifest(
+			fixture,
+			Buffer.from(
+				`${JSON.stringify({
+					...fixture.locator,
+					sessionId: fixture.sessionId,
+					directoryVolumeGuid: volumeGuid,
+				})}\n`,
+				"utf8",
+			),
+		);
+		TaskArtifactOwnerAccessTestHooks.platform = "win32";
+		TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = pathname => {
+			const stat = fs.lstatSync(pathname, { bigint: true });
+			return {
+				ok: true,
+				platform: "win32",
+				canonicalPath: volumeGuid,
+				dev: stat.dev.toString(),
+				ino: stat.ino.toString(),
+				fileId: "0123456789abcdef0123456789abcdef",
+				fileSystem: "ReFS",
+			};
+		};
+		const rootStore = newSessionRootStore(fixture.context);
+		try {
+			expect(() =>
+				openOwnerStoreWithLocator(fixture.context, rootStore, fixture.locator, fixture.sessionId),
+			).toThrow("task_artifact_owner_identity_mismatch");
+		} finally {
+			rootStore.close();
+			TaskArtifactOwnerAccessTestHooks.platform = undefined;
+			TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = undefined;
+		}
+	});
+
+	it("rejects a ReFS manifest whose legacy file index collides with a different full file identifier", async () => {
+		const fixture = await makeOwnerFixture();
+		const volumeGuid = "\\\\?\\volume{11111111-2222-3333-4444-555555555555}";
+		await replaceManifest(
+			fixture,
+			Buffer.from(
+				`${JSON.stringify({
+					...fixture.locator,
+					sessionId: fixture.sessionId,
+					directoryVolumeGuid: volumeGuid,
+					directoryFileId: "0123456789abcdef0123456789abcdef",
+				})}\n`,
+				"utf8",
+			),
+		);
+		TaskArtifactOwnerAccessTestHooks.platform = "win32";
+		TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = pathname => {
+			const stat = fs.lstatSync(pathname, { bigint: true });
+			return {
+				ok: true,
+				platform: "win32",
+				canonicalPath: volumeGuid,
+				dev: stat.dev.toString(),
+				ino: stat.ino.toString(),
+				fileId: "fedcba9876543210fedcba9876543210",
+				fileSystem: "ReFS",
+			};
+		};
+		const rootStore = newSessionRootStore(fixture.context);
+		try {
+			expect(() =>
+				openOwnerStoreWithLocator(fixture.context, rootStore, fixture.locator, fixture.sessionId),
+			).toThrow("task_artifact_owner_identity_mismatch");
+		} finally {
+			rootStore.close();
+			TaskArtifactOwnerAccessTestHooks.platform = undefined;
+			TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = undefined;
+		}
+	});
+
 	it("does not enroll a legacy manifest when owner and sessions root volume identities differ", async () => {
 		const fixture = await makeOwnerFixture();
 		const manifestPath = path.join(fixture.ownerPath, OWNER_MANIFEST);

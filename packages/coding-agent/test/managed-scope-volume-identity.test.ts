@@ -56,14 +56,36 @@ function directoryStat(dev: bigint, ino: bigint): fs.BigIntStats {
 	} as unknown as fs.BigIntStats;
 }
 
+const FILE_ID_A = "0123456789abcdef0123456789abcdef";
+const FILE_ID_B = "fedcba9876543210fedcba9876543210";
+
 const resolveVolume =
 	(canonicalPath: string, dev = 1n, ino = 42n) =>
+		() => ({
+			ok: true as const,
+			platform: "win32" as const,
+			canonicalPath,
+			dev: dev.toString(),
+			ino: ino.toString(),
+		});
+
+const resolveVolumeIdentity = (
+	canonicalPath: string,
+	options: {
+		readonly dev?: bigint;
+		readonly ino?: bigint;
+		readonly fileId?: string;
+		readonly fileSystem?: string;
+	} = {},
+) =>
 	() => ({
 		ok: true as const,
 		platform: "win32" as const,
 		canonicalPath,
-		dev: dev.toString(),
-		ino: ino.toString(),
+		dev: (options.dev ?? 1n).toString(),
+		ino: (options.ino ?? 42n).toString(),
+		...(options.fileId === undefined ? {} : { fileId: options.fileId }),
+		...(options.fileSystem === undefined ? {} : { fileSystem: options.fileSystem }),
 	});
 
 // The stable Windows volume GUID survives a volume-serial renumbering. Only a
@@ -142,6 +164,108 @@ describe("Windows managed directory volume identity", () => {
 				resolveVolume(`${VOLUME_A}\\sessions`),
 			),
 		).toBe("volume_changed");
+	});
+
+	it("captures and compares the full Windows file identifier across a serial renumbering", () => {
+		const identity = captureManagedDirectoryIdentity(
+			"C:\\sessions",
+			directoryStat(1n, 42n),
+			"win32",
+			resolveVolumeIdentity(`${VOLUME_A}\\sessions`, { fileId: FILE_ID_A }),
+		);
+		expect(identity).toEqual({ dev: 1n, ino: 42n, fileId: FILE_ID_A, volumeGuid: VOLUME_A.toLowerCase() });
+		expect(
+			matchManagedDirectoryIdentity(
+				"C:\\sessions",
+				directoryStat(2n, 42n),
+				identity,
+				"win32",
+				resolveVolumeIdentity(`${VOLUME_A}\\sessions`, { dev: 2n, fileId: FILE_ID_A }),
+			),
+		).toBe("volume_renumbered");
+		expect(
+			matchManagedDirectoryIdentity(
+				"C:\\sessions",
+				directoryStat(2n, 42n),
+				identity,
+				"win32",
+				resolveVolumeIdentity(`${VOLUME_A}\\sessions`, { dev: 2n, fileId: FILE_ID_B }),
+			),
+		).toBe("changed");
+		expect(
+			matchManagedDirectoryIdentity(
+				"C:\\sessions",
+				directoryStat(2n, 42n),
+				identity,
+				"win32",
+				resolveVolumeIdentity(`${VOLUME_A}\\sessions`, { dev: 2n }),
+			),
+		).toBe("volume_changed");
+	});
+
+	it("fails closed on ReFS when the full file identifier cannot be established", () => {
+		expect(() =>
+			captureManagedDirectoryIdentity(
+				"C:\\sessions",
+				directoryStat(1n, 42n),
+				"win32",
+				resolveVolumeIdentity(`${VOLUME_A}\\sessions`, { fileSystem: "ReFS" }),
+			),
+		).toThrow("Managed directory identity unavailable on ReFS");
+
+		const legacyWithGuid = { dev: 1n, ino: 42n, volumeGuid: VOLUME_A.toLowerCase() };
+		const legacyWithoutGuid = { dev: 1n, ino: 42n };
+		const refsObservation = (dev: bigint) =>
+			resolveVolumeIdentity(`${VOLUME_A}\\sessions`, { dev, fileId: FILE_ID_A, fileSystem: "ReFS" });
+		expect(
+			matchManagedDirectoryIdentity(
+				"C:\\sessions",
+				directoryStat(2n, 42n),
+				legacyWithGuid,
+				"win32",
+				refsObservation(2n),
+			),
+		).toBe("volume_changed");
+		expect(
+			matchManagedDirectoryIdentity(
+				"C:\\sessions",
+				directoryStat(1n, 42n),
+				legacyWithGuid,
+				"win32",
+				refsObservation(1n),
+			),
+		).toBe("volume_changed");
+		expect(
+			matchManagedDirectoryIdentity(
+				"C:\\sessions",
+				directoryStat(1n, 42n),
+				legacyWithoutGuid,
+				"win32",
+				refsObservation(1n),
+			),
+		).toBe("volume_changed");
+	});
+
+	it("keeps legacy non-ReFS identities working without a full file identifier", () => {
+		const legacy = { dev: 1n, ino: 42n, volumeGuid: VOLUME_A.toLowerCase() };
+		expect(
+			matchManagedDirectoryIdentity(
+				"C:\\sessions",
+				directoryStat(1n, 42n),
+				legacy,
+				"win32",
+				resolveVolumeIdentity(`${VOLUME_A}\\sessions`, { fileSystem: "NTFS", fileId: FILE_ID_A }),
+			),
+		).toBe("same");
+		expect(
+			matchManagedDirectoryIdentity(
+				"C:\\sessions",
+				directoryStat(2n, 42n),
+				legacy,
+				"win32",
+				resolveVolumeIdentity(`${VOLUME_A}\\sessions`, { dev: 2n, fileSystem: "NTFS", fileId: FILE_ID_A }),
+			),
+		).toBe("volume_renumbered");
 	});
 
 	it("refuses equal dev and ino when the stable Windows volume identity differs", () => {
@@ -232,6 +356,52 @@ describe.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
 			expect(result.kind).toBe("error");
 			if (result.kind !== "error") return;
 			expect(result.message).toBe("volume_identity_changed");
+		});
+
+		it("accepts a ReFS serial renumbering only when the full file identifier matches", () => {
+			ManagedSessionScopeTestHooks.platform = "win32";
+			ManagedSessionScopeTestHooks.resolveDirectoryIdentity = pathname => {
+				const stat = fs.lstatSync(pathname, { bigint: true });
+				return {
+					ok: true,
+					platform: "win32",
+					canonicalPath: `${VOLUME_A}\\sessions`,
+					dev: stat.dev.toString(),
+					ino: stat.ino.toString(),
+					fileId: FILE_ID_A,
+					fileSystem: "ReFS",
+				};
+			};
+			ManagedSessionStorageTestHooks.forcePathBacked = true;
+			const scope = preparedScope();
+			moveScopeDirectory(scope.directoryPath, { dev: 1n });
+
+			const result = prepareManagedSessionScopeForWriteSync(scope);
+			expect(result.kind).toBe("resolved");
+		});
+
+		it("refuses a ReFS serial renumbering with a colliding legacy file index", () => {
+			ManagedSessionScopeTestHooks.platform = "win32";
+			let fileId = FILE_ID_A;
+			ManagedSessionScopeTestHooks.resolveDirectoryIdentity = pathname => {
+				const stat = fs.lstatSync(pathname, { bigint: true });
+				return {
+					ok: true,
+					platform: "win32",
+					canonicalPath: `${VOLUME_A}\\sessions`,
+					dev: stat.dev.toString(),
+					ino: stat.ino.toString(),
+					fileId,
+					fileSystem: "ReFS",
+				};
+			};
+			ManagedSessionStorageTestHooks.forcePathBacked = true;
+			const scope = preparedScope();
+			fileId = FILE_ID_B;
+			moveScopeDirectory(scope.directoryPath, { dev: 1n });
+
+			const result = prepareManagedSessionScopeForWriteSync(scope);
+			expect(result.kind).toBe("error");
 		});
 
 		it("refuses the same-inode dev change when the Windows volume identity moved", () => {

@@ -12,11 +12,14 @@ import {
 	canonicalDeviceId,
 	canonicalFileId,
 	canonicalPersistedDeviceId,
+	captureManagedDirectoryIdentity,
 	captureManagedFileNoFollow,
 	captureManagedFileNoFollowBounded,
 	captureManagedFilePrefixNoFollow,
 	identity as fileIdentity,
 	inspectManagedFileNoFollow,
+	isRefsFileSystem,
+	normalizeWindowsFileId,
 	MANAGED_ARTIFACT_MAX_FILE_BYTES,
 	MANAGED_ARTIFACT_MAX_FILES,
 	MANAGED_ARTIFACT_MAX_TOTAL_BYTES,
@@ -1921,7 +1924,13 @@ function candidateRetiredStatIdentity(candidate: ListedManagedCandidate): Retire
 function parseRetiredTargetIdentity(
 	target: unknown,
 	platform: NodeJS.Platform,
-): { stat: RetiredTargetStatIdentity; sha256: string; path: string; volumeGuid?: string } | undefined {
+): {
+	stat: RetiredTargetStatIdentity;
+	sha256: string;
+	path: string;
+	volumeGuid?: string;
+	directoryFileId?: string;
+} | undefined {
 	if (!target || typeof target !== "object") return undefined;
 	const value = target as { path?: unknown; sessionId?: unknown; cwd?: unknown; identity?: unknown };
 	if (!value.identity || typeof value.identity !== "object") return undefined;
@@ -1941,6 +1950,15 @@ function parseRetiredTargetIdentity(
 		if (normalized === undefined || normalized.length !== raw.length) return undefined;
 		volumeGuid = normalized;
 	}
+	let directoryFileId: string | undefined;
+	if (Object.hasOwn(value, "directoryFileId")) {
+		const raw = (value as { directoryFileId?: unknown }).directoryFileId;
+		if (typeof raw !== "string") return undefined;
+		const normalized = normalizeWindowsFileId(raw);
+		if (normalized === undefined || normalized.length !== raw.length) return undefined;
+		directoryFileId = normalized;
+	}
+	if (directoryFileId !== undefined && volumeGuid === undefined) return undefined;
 	if (
 		typeof value.path !== "string" ||
 		typeof value.sessionId !== "string" ||
@@ -1974,6 +1992,7 @@ function parseRetiredTargetIdentity(
 		sha256: identity.sha256,
 		path: value.path,
 		...(volumeGuid === undefined ? {} : { volumeGuid }),
+		...(directoryFileId === undefined ? {} : { directoryFileId }),
 	};
 }
 
@@ -1981,20 +2000,45 @@ function parseRetiredTargetIdentity(
 function rebindRetiredListIdentity(
 	scope: ManagedScope,
 	platform: NodeJS.Platform,
-	identity: { stat: RetiredTargetStatIdentity; path: string; volumeGuid?: string },
+	identity: {
+		stat: RetiredTargetStatIdentity;
+		path: string;
+		volumeGuid?: string;
+		directoryFileId?: string;
+	},
 ): RetiredTargetStatIdentity | undefined {
-	if (platform !== "win32" || identity.volumeGuid === undefined) return identity.stat;
+	if (platform !== "win32") return identity.stat;
+	const directoryPath = path.dirname(identity.path);
+	let directoryStat: fs.BigIntStats;
 	try {
-		const observedScopeGuid = windowsVolumeGuidForDirectory(
+		directoryStat = fs.lstatSync(directoryPath, { bigint: true });
+	} catch {
+		return identity.volumeGuid === undefined ? identity.stat : undefined;
+	}
+	try {
+		const observedDirectory = captureManagedDirectoryIdentity(
+			directoryPath,
+			directoryStat,
+			platform,
+			ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
+		);
+		if (identity.volumeGuid === undefined) {
+			// Legacy persisted identities cannot be established on ReFS without a full file identifier.
+			return isRefsFileSystem(observedDirectory.fileSystem) && identity.directoryFileId === undefined
+				? undefined
+				: identity.stat;
+		}
+		const observedScope = captureManagedDirectoryIdentity(
 			scope.directoryPath,
+			fs.lstatSync(scope.directoryPath, { bigint: true }),
+			platform,
 			ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
 		);
-		if (observedScopeGuid !== identity.volumeGuid) return undefined;
-		const observedDirectoryGuid = windowsVolumeGuidForDirectory(
-			path.dirname(identity.path),
-			ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
-		);
-		if (observedDirectoryGuid !== identity.volumeGuid) return undefined;
+		if (observedScope.volumeGuid !== identity.volumeGuid) return undefined;
+		if (observedDirectory.volumeGuid !== identity.volumeGuid) return undefined;
+		if (identity.directoryFileId !== undefined) {
+			if (observedDirectory.fileId !== identity.directoryFileId) return undefined;
+		} else if (isRefsFileSystem(observedDirectory.fileSystem)) return undefined;
 		const observed = fs.lstatSync(identity.path, { bigint: true });
 		if (
 			!observed.isFile() ||

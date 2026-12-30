@@ -69,11 +69,29 @@ export function canonicalPersistedDeviceId(value: bigint, platform: NodeJS.Platf
 export interface ManagedDirectoryIdentity {
 	readonly dev: bigint;
 	readonly ino: bigint;
+	/** Full Windows file identifier (`FILE_ID_INFO.FileId`) as lowercase hex, when available. */
+	readonly fileId?: string;
+	/** Windows filesystem name observed with the identity (for example `ReFS`). */
+	readonly fileSystem?: string;
 	/** Stable Windows volume identity (`\\?\Volume{GUID}`), when available. */
 	readonly volumeGuid?: string;
 }
 
 export type DirectoryIdentityResolver = (pathname: string) => NativeCanonicalDirectoryIdentity;
+
+const WINDOWS_FILE_ID_PATTERN = /^[0-9a-f]{32}$/;
+
+/** Normalize a full Windows file identifier to lowercase hex, or undefined when malformed. */
+export function normalizeWindowsFileId(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined;
+	const normalized = value.toLowerCase();
+	return WINDOWS_FILE_ID_PATTERN.test(normalized) ? normalized : undefined;
+}
+
+/** Whether a Windows filesystem name identifies ReFS, where the legacy 64-bit file index is not unique. */
+export function isRefsFileSystem(value: string | undefined): boolean {
+	return value !== undefined && value.toLowerCase() === "refs";
+}
 
 const WINDOWS_VOLUME_GUID_PREFIX = /^(\\\\\?\\Volume\{[^}]+\})/i;
 
@@ -94,6 +112,8 @@ export interface ObservedManagedDirectoryIdentity {
 	readonly canonicalPath: string;
 	readonly dev: bigint;
 	readonly ino: bigint;
+	readonly fileId?: string;
+	readonly fileSystem?: string;
 	readonly volumeGuid?: string;
 }
 
@@ -112,13 +132,18 @@ export function observeManagedDirectoryIdentity(
 		if (typeof identity.dev !== "string" || typeof identity.ino !== "string") return undefined;
 		const dev = canonicalDeviceId(BigInt(identity.dev), platform);
 		const ino = canonicalFileId(BigInt(identity.ino));
-		const volumeGuid =
-			platform === "win32" || identity.platform === "win32"
-				? windowsVolumeGuidFromCanonicalPath(identity.canonicalPath)
-				: undefined;
-		return volumeGuid === undefined
-			? { canonicalPath: identity.canonicalPath, dev, ino }
-			: { canonicalPath: identity.canonicalPath, dev, ino, volumeGuid };
+		const windows = platform === "win32" || identity.platform === "win32";
+		const volumeGuid = windows ? windowsVolumeGuidFromCanonicalPath(identity.canonicalPath) : undefined;
+		const fileId = windows ? normalizeWindowsFileId(identity.fileId) : undefined;
+		const fileSystem = windows && typeof identity.fileSystem === "string" ? identity.fileSystem : undefined;
+		return {
+			canonicalPath: identity.canonicalPath,
+			dev,
+			ino,
+			...(fileId === undefined ? {} : { fileId }),
+			...(fileSystem === undefined ? {} : { fileSystem }),
+			...(volumeGuid === undefined ? {} : { volumeGuid }),
+		};
 	} catch {
 		return undefined;
 	}
@@ -149,9 +174,17 @@ export function captureManagedDirectoryIdentity(
 			// replace the captured identity.
 			if (observed.dev !== statDev || observed.ino !== statIno)
 				throw new Error("Managed directory identity changed during capture");
-			return observed.volumeGuid === undefined
-				? { dev: observed.dev, ino: observed.ino }
-				: { dev: observed.dev, ino: observed.ino, volumeGuid: observed.volumeGuid };
+			// ReFS guarantees the full FILE_ID_INFO file identifier, not the legacy
+			// 64-bit file index. Refuse to capture a ReFS directory without it.
+			if (isRefsFileSystem(observed.fileSystem) && observed.fileId === undefined)
+				throw new Error("Managed directory identity unavailable on ReFS");
+			return {
+				dev: observed.dev,
+				ino: observed.ino,
+				...(observed.fileId === undefined ? {} : { fileId: observed.fileId }),
+				...(observed.fileSystem === undefined ? {} : { fileSystem: observed.fileSystem }),
+				...(observed.volumeGuid === undefined ? {} : { volumeGuid: observed.volumeGuid }),
+			};
 		}
 	}
 	return { dev: canonicalDeviceId(stat.dev, platform), ino: canonicalFileId(stat.ino) };
@@ -164,12 +197,28 @@ export interface ManagedDirectoryIdentityValidation {
 	readonly identity: ManagedDirectoryIdentity;
 }
 
+function windowsFileIdentityFailure(
+	expected: ManagedDirectoryIdentity,
+	observed: ObservedManagedDirectoryIdentity | undefined,
+): "unavailable" | "mismatch" | undefined {
+	if (expected.fileId !== undefined) {
+		if (observed?.fileId === undefined) return "unavailable";
+		if (observed.fileId !== expected.fileId) return "mismatch";
+		return undefined;
+	}
+	// Legacy identities without a full file identifier remain usable off ReFS;
+	// on ReFS the legacy index cannot establish identity and must fail closed.
+	if (observed && isRefsFileSystem(observed.fileSystem)) return "unavailable";
+	return undefined;
+}
+
 /**
  * Compare a directory's current stat identity with a previously captured one.
  *
  * A same-inode identity on a different device is only accepted on Windows when
- * one native handle observation binds the stable volume GUID, serial, and file
- * ID together and that binding still matches the supplied stat identity.
+ * one native handle observation binds the stable volume GUID, serial, full
+ * `FILE_ID_INFO.FileId`, and file index together and that binding still matches
+ * the supplied stat identity. ReFS refuses an identity without a full file ID.
  */
 export function validateManagedDirectoryIdentity(
 	pathname: string,
@@ -181,12 +230,23 @@ export function validateManagedDirectoryIdentity(
 	if (!current.isDirectory() || current.isSymbolicLink()) return { match: "changed", identity: expected };
 	const dev = canonicalDeviceId(current.dev, platform);
 	const ino = canonicalFileId(current.ino);
+	const requiresWindowsObservation =
+		platform === "win32" && (expected.volumeGuid !== undefined || expected.fileId !== undefined);
 	if (dev === expected.dev && ino === expected.ino) {
-		if (platform === "win32" && expected.volumeGuid !== undefined) {
+		if (platform === "win32") {
 			const observed = observeManagedDirectoryIdentity(pathname, platform, resolve);
-			if (!observed || observed.volumeGuid !== expected.volumeGuid)
+			if (requiresWindowsObservation) {
+				if (!observed) return { match: "volume_changed", identity: expected };
+				if (expected.volumeGuid !== undefined && observed.volumeGuid !== expected.volumeGuid)
+					return { match: "volume_changed", identity: expected };
+				if (observed.dev !== dev || observed.ino !== ino) return { match: "changed", identity: expected };
+				const fileIdentityFailure = windowsFileIdentityFailure(expected, observed);
+				if (fileIdentityFailure === "unavailable")
+					return { match: "volume_changed", identity: expected };
+				if (fileIdentityFailure === "mismatch") return { match: "changed", identity: expected };
+			} else if (observed && isRefsFileSystem(observed.fileSystem)) {
 				return { match: "volume_changed", identity: expected };
-			if (observed.dev !== dev || observed.ino !== ino) return { match: "changed", identity: expected };
+			}
 		}
 		return { match: "same", identity: expected };
 	}
@@ -196,9 +256,18 @@ export function validateManagedDirectoryIdentity(
 		if (!observed || observed.volumeGuid !== expected.volumeGuid)
 			return { match: "volume_changed", identity: expected };
 		if (observed.dev !== dev || observed.ino !== ino) return { match: "changed", identity: expected };
+		const fileIdentityFailure = windowsFileIdentityFailure(expected, observed);
+		if (fileIdentityFailure === "unavailable") return { match: "volume_changed", identity: expected };
+		if (fileIdentityFailure === "mismatch") return { match: "changed", identity: expected };
 		return {
 			match: "volume_renumbered",
-			identity: { dev: observed.dev, ino: observed.ino, volumeGuid: observed.volumeGuid },
+			identity: {
+				dev: observed.dev,
+				ino: observed.ino,
+				...(observed.fileId === undefined ? {} : { fileId: observed.fileId }),
+				...(observed.fileSystem === undefined ? {} : { fileSystem: observed.fileSystem }),
+				...(observed.volumeGuid === undefined ? {} : { volumeGuid: observed.volumeGuid }),
+			},
 		};
 	}
 	return { match: "volume_changed", identity: expected };

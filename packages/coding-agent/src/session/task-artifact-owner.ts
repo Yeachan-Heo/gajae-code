@@ -5,7 +5,7 @@ import { ArtifactManager } from "./artifacts";
 import { discoverManagedGcSessionRetirementReceipts } from "./internal/managed-session-scope";
 import { acquireManagedLock, type ManagedSessionDescendantStore } from "./internal/managed-session-storage";
 import {
-	captureOwnerVolumeGuid,
+	captureOwnerVolumeIdentity,
 	newSessionRootStore,
 	type OwnerManifest,
 	type OwnerStoreOpenOptions,
@@ -252,7 +252,9 @@ export async function ensureManagedTaskArtifactOwner(
 						directoryDev: identity.dev.toString(),
 						directoryIno: identity.ino.toString(),
 					};
-					const directoryVolumeGuid = captureOwnerVolumeGuid(ownerPath);
+					const ownerVolumeIdentity = captureOwnerVolumeIdentity(ownerPath);
+					const directoryVolumeGuid = ownerVolumeIdentity?.volumeGuid;
+					const directoryFileId = ownerVolumeIdentity?.fileId;
 					ownerStore = rootStore.deriveSubtree(ownerRelative);
 					if (legacySource) {
 						await copyLegacyArtifactTree(
@@ -271,6 +273,7 @@ export async function ensureManagedTaskArtifactOwner(
 								...createdLocator,
 								sessionId,
 								...(directoryVolumeGuid === undefined ? {} : { directoryVolumeGuid }),
+								...(directoryFileId === undefined ? {} : { directoryFileId }),
 							})}\n`,
 							"utf8",
 						),

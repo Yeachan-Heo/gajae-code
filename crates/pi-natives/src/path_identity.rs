@@ -552,6 +552,8 @@ pub struct NativeCanonicalDirectoryIdentity {
 	pub canonical_path: Option<String>,
 	pub dev:            Option<String>,
 	pub ino:            Option<String>,
+	pub file_id:        Option<String>,
+	pub file_system:    Option<String>,
 	pub code:           Option<String>,
 }
 
@@ -1859,14 +1861,23 @@ fn retained_file_identity_error(identity: &ExactFileIdentity) -> Option<&'static
 	}
 }
 impl NativeCanonicalDirectoryIdentity {
-	fn success(platform: &str, canonical_path: String, dev: String, ino: String) -> Self {
+	fn success(
+		platform: &str,
+		canonical_path: String,
+		dev: String,
+		ino: String,
+		file_id: Option<String>,
+		file_system: Option<String>,
+	) -> Self {
 		Self {
-			ok:             true,
-			platform:       Some(platform.to_owned()),
+			ok: true,
+			platform: Some(platform.to_owned()),
 			canonical_path: Some(canonical_path),
-			dev:            Some(dev),
-			ino:            Some(ino),
-			code:           None,
+			dev: Some(dev),
+			ino: Some(ino),
+			file_id,
+			file_system,
+			code: None,
 		}
 	}
 
@@ -1877,6 +1888,8 @@ impl NativeCanonicalDirectoryIdentity {
 			canonical_path: None,
 			dev:            None,
 			ino:            None,
+			file_id:        None,
+			file_system:    None,
 			code:           Some(code.to_owned()),
 		}
 	}
@@ -4000,6 +4013,8 @@ pub(crate) mod platform {
 			canonical_path.to_owned(),
 			metadata.dev().to_string(),
 			metadata.ino().to_string(),
+			None,
+			None,
 		)
 	}
 
@@ -14419,10 +14434,68 @@ mod platform {
 	const FILE_RENAME_POSIX_SEMANTICS: u32 = 0x2;
 	const FILE_CASE_SENSITIVE_INFO_CLASS: i32 = 23;
 	const FILE_CS_FLAG_CASE_SENSITIVE_DIR: u32 = 0x1;
+	const FILE_ID_INFO_CLASS: i32 = 18;
 
 	#[repr(C)]
 	struct FileCaseSensitiveInfo {
 		flags: u32,
+	}
+
+	#[repr(C)]
+	struct FileIdInfo {
+		_volume_serial_number: u64,
+		file_id:               [u8; 16],
+	}
+
+	fn file_system_name(handle: HANDLE) -> Option<String> {
+		let mut name_buffer = [0u16; 64];
+		let mut file_system_flags = 0;
+		let succeeded = unsafe {
+			GetVolumeInformationByHandleW(
+				handle,
+				null_mut(),
+				0,
+				null_mut(),
+				null_mut(),
+				&mut file_system_flags,
+				name_buffer.as_mut_ptr(),
+				name_buffer.len() as u32,
+			)
+		};
+		if succeeded == 0 {
+			return None;
+		}
+		let end = name_buffer
+			.iter()
+			.position(|unit| *unit == 0)
+			.unwrap_or(name_buffer.len());
+		String::from_utf16(&name_buffer[..end]).ok()
+	}
+
+	fn file_id_info(handle: HANDLE) -> Option<FileIdInfo> {
+		let mut information: FileIdInfo = unsafe { std::mem::zeroed() };
+		let succeeded = unsafe {
+			GetFileInformationByHandleEx(
+				handle,
+				FILE_ID_INFO_CLASS,
+				(&mut information as *mut FileIdInfo).cast(),
+				size_of::<FileIdInfo>() as u32,
+			)
+		};
+		if succeeded == 0 {
+			None
+		} else {
+			Some(information)
+		}
+	}
+
+	fn encode_file_id(file_id: &[u8; 16]) -> String {
+		use std::fmt::Write as _;
+		let mut encoded = String::with_capacity(32);
+		for byte in file_id {
+			let _ = write!(&mut encoded, "{byte:02x}");
+		}
+		encoded
 	}
 
 	#[repr(C)]
@@ -14657,6 +14730,8 @@ mod platform {
 			let dev = u64::from(information.dwVolumeSerialNumber);
 			let ino =
 				(u64::from(information.nFileIndexHigh) << 32) | u64::from(information.nFileIndexLow);
+			let file_system = file_system_name(handle);
+			let file_id = file_id_info(handle).map(|information| encode_file_id(&information.file_id));
 			final_path(handle)
 				.map(|canonical_path| {
 					NativeCanonicalDirectoryIdentity::success(
@@ -14664,6 +14739,8 @@ mod platform {
 						canonical_path,
 						dev.to_string(),
 						ino.to_string(),
+						file_id,
+						file_system,
 					)
 				})
 				.unwrap_or_else(NativeCanonicalDirectoryIdentity::failure)

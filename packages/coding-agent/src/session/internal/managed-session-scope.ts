@@ -83,12 +83,14 @@ import {
 	captureManagedDirectoryIdentity,
 	captureManagedFileNoFollow,
 	captureManagedFileNoFollowBounded,
+	isRefsFileSystem,
 	MANAGED_ARTIFACT_MAX_FILES,
 	MANAGED_ARTIFACT_MAX_TOTAL_BYTES,
 	MANAGED_SESSION_READ_RANGE_MAX_BYTES,
 	type ManagedDirectoryIdentity,
 	type ManagedFileSnapshot,
 	matchManagedDirectoryIdentity,
+	normalizeWindowsFileId,
 	validateManagedArtifactTree,
 	validateManagedDirectoryIdentity,
 	validateNativeSecurityResult,
@@ -779,7 +781,9 @@ export function resolveManagedGcScopeForRead(input: ManagedScopeInput): ManagedS
 		if (
 			rootAuthority.canonicalPath !== rootPath ||
 			rootAuthority.dev !== configuredRoot.identity.dev ||
-			rootAuthority.ino !== configuredRoot.identity.ino
+			rootAuthority.ino !== configuredRoot.identity.ino ||
+			(rootAuthority.fileId !== configuredRoot.identity.fileId &&
+				(rootAuthority.fileId !== undefined || configuredRoot.identity.fileId !== undefined))
 		)
 			throw new Error("managed_gc_scope_authority_mismatch");
 		const bindingPath = path.join(scope.directoryPath, MANAGED_SESSION_BINDING_FILE);
@@ -1727,6 +1731,8 @@ type RetiredTarget = ManagedCandidate & {
 	readonly taskArtifactOwnerDeletionEvidence?: TaskArtifactOwnerDeletionEvidence;
 	/** Windows volume GUID captured when retirement was authorized. */
 	readonly volumeGuid?: string;
+	/** Full ReFS/NTFS directory file identifier captured with the volume GUID. */
+	readonly directoryFileId?: string;
 	/** Persisted device id before an accepted same-volume serial renumbering. */
 	readonly persistedDev?: bigint;
 	readonly artifactsAbsentAtAuthorization?: true;
@@ -2552,6 +2558,9 @@ function sameWindowsOwnerLocatorRebind(
 		ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
 	);
 	if (directoryIdentity.volumeGuid !== scopeIdentity.volumeGuid) return false;
+	if (scopeIdentity.fileId !== undefined) {
+		if (directoryIdentity.fileId !== scopeIdentity.fileId) return false;
+	} else if (isRefsFileSystem(directoryIdentity.fileSystem)) return false;
 	const normalizedEvidence =
 		evidenceVolumeGuid === undefined ? undefined : windowsVolumeGuidFromCanonicalPath(evidenceVolumeGuid);
 	if (normalizedEvidence !== scopeIdentity.volumeGuid) return false;
@@ -2627,6 +2636,9 @@ function rebindWindowsRetirementTarget(
 			ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
 		);
 		if (directoryIdentity.volumeGuid !== scopeIdentity.volumeGuid) return target;
+		if (scopeIdentity.fileId !== undefined) {
+			if (directoryIdentity.fileId !== scopeIdentity.fileId) return target;
+		} else if (isRefsFileSystem(directoryIdentity.fileSystem)) return target;
 		const platform = managedScopePlatform(scope);
 		let persistedDevice: bigint;
 		try {
@@ -4808,6 +4820,14 @@ function parseRetiredTargetRecord(scope: ManagedScope, value: unknown): readonly
 			if (normalized === undefined || normalized.length !== item.volumeGuid.length) return undefined;
 			volumeGuid = normalized;
 		}
+		let directoryFileId: string | undefined;
+		if (item.directoryFileId !== undefined) {
+			if (typeof item.directoryFileId !== "string") return undefined;
+			const normalized = normalizeWindowsFileId(item.directoryFileId);
+			if (normalized === undefined || normalized.length !== item.directoryFileId.length) return undefined;
+			directoryFileId = normalized;
+		}
+		if (directoryFileId !== undefined && volumeGuid === undefined) return undefined;
 		const persistedDev = canonicalPersistedDeviceId(BigInt(fields.dev), managedScopePlatform(scope));
 		let taskArtifactOwnerDeletionEvidence: TaskArtifactOwnerDeletionEvidence | undefined;
 		if (Object.hasOwn(item, "taskArtifactOwnerDeletionEvidence")) {
@@ -4882,6 +4902,7 @@ function parseRetiredTargetRecord(scope: ManagedScope, value: unknown): readonly
 			...(verified ? { verifiedDeletion: true as const } : {}),
 			...(taskArtifactOwnerDeletionEvidence ? { taskArtifactOwnerDeletionEvidence } : {}),
 			...(volumeGuid === undefined ? {} : { volumeGuid }),
+			...(directoryFileId === undefined ? {} : { directoryFileId }),
 			persistedDev,
 			...(artifactsAbsentAtAuthorization ? { artifactsAbsentAtAuthorization: true as const } : {}),
 			...(expectedArtifactsIdentity ? { expectedArtifactsIdentity } : {}),
@@ -5213,8 +5234,25 @@ function persistedDeviceIdMatches(value: unknown, expected: bigint, platform: No
 
 function rebindRetiredTargetWindowsIdentity(scope: ManagedScope, target: RetiredTarget): RetiredTarget | undefined {
 	if (managedScopePlatform(scope) !== "win32") return target;
-	if (target.volumeGuid === undefined) return target;
 	const scopeIdentity = managedDirectoryIdentityForScope(scope);
+	if (target.volumeGuid === undefined) {
+		try {
+			const transcriptDirectory = path.dirname(target.path);
+			const directoryStat = fs.lstatSync(transcriptDirectory, { bigint: true });
+			if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink()) return target;
+			const directoryIdentity = captureManagedDirectoryIdentity(
+				transcriptDirectory,
+				directoryStat,
+				managedScopePlatform(scope),
+				ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
+			);
+			return isRefsFileSystem(directoryIdentity.fileSystem) && target.directoryFileId === undefined
+				? undefined
+				: target;
+		} catch {
+			return target;
+		}
+	}
 	if (scopeIdentity.volumeGuid === undefined || scopeIdentity.volumeGuid !== target.volumeGuid) return undefined;
 	const transcriptDirectory = path.dirname(target.path);
 	let directoryStat: fs.BigIntStats;
@@ -5231,6 +5269,9 @@ function rebindRetiredTargetWindowsIdentity(scope: ManagedScope, target: Retired
 		ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
 	);
 	if (directoryIdentity.volumeGuid !== target.volumeGuid) return undefined;
+	if (target.directoryFileId !== undefined) {
+		if (directoryIdentity.fileId !== target.directoryFileId) return undefined;
+	} else if (isRefsFileSystem(directoryIdentity.fileSystem)) return undefined;
 	let observedDev: bigint;
 	try {
 		const observed = captureManagedFileNoFollow(target.path);
@@ -9642,20 +9683,26 @@ async function deleteManagedSessionCandidateInternal(
 						schemaVersion: spillCleanup ? VERIFIED_TOMBSTONE_SCHEMA_VERSION : RETIRED_TOMBSTONE_SCHEMA_VERSION,
 						state: "retired",
 						scope: scopeDigest(scope.platform, scope.canonicalCwd),
-						targets: publishedTargets.map(target => {
-							const volumeGuid =
+							targets: publishedTargets.map(target => {
+							const directoryPath = path.dirname(target.path);
+							const directoryIdentity =
 								managedScopePlatform(scope) === "win32"
-									? windowsVolumeGuidForDirectory(
-											path.dirname(target.path),
+									? captureManagedDirectoryIdentity(
+											directoryPath,
+											fs.lstatSync(directoryPath, { bigint: true }),
+											"win32",
 											ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
 										)
 									: undefined;
+							const volumeGuid = directoryIdentity?.volumeGuid;
+							const directoryFileId = directoryIdentity?.fileId;
 							return {
 								path: target.path,
 								sessionId: target.sessionId,
 								cwd: target.cwd,
 								provenance: expected ? `verified-${target.provenance}` : target.provenance,
 								...(volumeGuid === undefined ? {} : { volumeGuid }),
+								...(directoryFileId === undefined ? {} : { directoryFileId }),
 								identity: target.identity,
 								...(target.artifactsAbsentAtAuthorization
 									? { artifactsAbsentAtAuthorization: true as const }

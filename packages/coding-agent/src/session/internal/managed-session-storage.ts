@@ -28,6 +28,7 @@ import {
 	type DirectoryIdentityResolver,
 	I64_ABS_MIN,
 	identity,
+	isRefsFileSystem,
 	MANAGED_ARTIFACT_MAX_FILE_BYTES,
 	MANAGED_ARTIFACT_MAX_FILES,
 	MANAGED_SESSION_READ_RANGE_MAX_BYTES,
@@ -1480,6 +1481,9 @@ export interface ManagedDirectoryRoot {
 	readonly canonicalPath: string;
 	readonly dev: bigint;
 	readonly ino: bigint;
+	/** Full Windows file identifier (`FILE_ID_INFO.FileId`) as lowercase hex, when available. */
+	readonly fileId?: string;
+	readonly fileSystem?: string;
 	readonly volumeGuid?: string;
 }
 
@@ -1531,6 +1535,8 @@ export function managedDirectoryRoot(configuredRoot: string): ManagedDirectoryRo
 		canonicalPath,
 		dev: identity.dev,
 		ino: identity.ino,
+		...(identity.fileId === undefined ? {} : { fileId: identity.fileId }),
+		...(identity.fileSystem === undefined ? {} : { fileSystem: identity.fileSystem }),
 		...(identity.volumeGuid === undefined ? {} : { volumeGuid: identity.volumeGuid }),
 	});
 }
@@ -1629,6 +1635,8 @@ export function revalidateManagedDirectoryRoot(root: ManagedDirectoryRoot): Mana
 			canonicalPath: root.canonicalPath,
 			dev: validation.identity.dev,
 			ino: validation.identity.ino,
+			...(validation.identity.fileId === undefined ? {} : { fileId: validation.identity.fileId }),
+			...(validation.identity.fileSystem === undefined ? {} : { fileSystem: validation.identity.fileSystem }),
 			...(validation.identity.volumeGuid === undefined ? {} : { volumeGuid: validation.identity.volumeGuid }),
 		});
 	}
@@ -2009,13 +2017,19 @@ export class ManagedSessionDescendantStore {
 				(subtreeIdentity.dev !== expectedSubtreeRoot.dev ||
 					subtreeIdentity.ino !== expectedSubtreeRoot.ino ||
 					(expectedSubtreeRoot.volumeGuid !== undefined &&
-						subtreeIdentity.volumeGuid !== expectedSubtreeRoot.volumeGuid)))
+						subtreeIdentity.volumeGuid !== expectedSubtreeRoot.volumeGuid) ||
+					(expectedSubtreeRoot.fileId !== undefined && subtreeIdentity.fileId !== expectedSubtreeRoot.fileId) ||
+					(expectedSubtreeRoot.fileId === undefined &&
+						isRefsFileSystem(subtreeIdentity.fileSystem) &&
+						subtreePlatform === "win32")))
 		)
 			throw new Error("Managed subtree authority changed during establishment");
 		this.#subtreeRoot = Object.freeze({
 			canonicalPath: this.#baseDir,
 			dev: subtreeIdentity.dev,
 			ino: subtreeIdentity.ino,
+			...(subtreeIdentity.fileId === undefined ? {} : { fileId: subtreeIdentity.fileId }),
+			...(subtreeIdentity.fileSystem === undefined ? {} : { fileSystem: subtreeIdentity.fileSystem }),
 			...(subtreeIdentity.volumeGuid === undefined ? {} : { volumeGuid: subtreeIdentity.volumeGuid }),
 		});
 		if (process.platform === "linux" && access === "read-write" && !ManagedSessionStorageTestHooks.forcePathBacked) {
@@ -2223,7 +2237,12 @@ export class ManagedSessionDescendantStore {
 	}
 
 	/** Capture a directory identity through this store's retained managed root without repairing it. */
-	captureDirectoryIdentity(relativePath: string): { dev: string; ino: string } {
+	captureDirectoryIdentity(relativePath: string): {
+		dev: string;
+		ino: string;
+		fileId?: string;
+		fileSystem?: string;
+	} {
 		this.#assertBound();
 		const resolved = this.#resolve(relativePath);
 		if (this.#access === "read-only" || !this.#authority) this.#assertPathBackedDirectoryChain(resolved);
@@ -2261,8 +2280,17 @@ export class ManagedSessionDescendantStore {
 			canonicalFileId(after.ino) !== ino
 		)
 			throw new Error("managed_directory_identity_changed");
+		const full =
+			managedStoragePlatform() === "win32"
+				? captureManagedDirectoryIdentity(resolved, named, "win32", managedStorageIdentityResolver())
+				: undefined;
 		this.#assertBound();
-		return { dev: dev.toString(), ino: ino.toString() };
+		return {
+			dev: dev.toString(),
+			ino: ino.toString(),
+			...(full?.fileId === undefined ? {} : { fileId: full.fileId }),
+			...(full?.fileSystem === undefined ? {} : { fileSystem: full.fileSystem }),
+		};
 	}
 
 	#assertBound(): void {
@@ -2274,7 +2302,7 @@ export class ManagedSessionDescendantStore {
 				!named.isSymbolicLink() &&
 				canonicalDeviceId(named.dev, platform) === this.#subtreeRoot.dev &&
 				canonicalFileId(named.ino) === this.#subtreeRoot.ino;
-			if (!numericMatch || (platform === "win32" && this.#subtreeRoot.volumeGuid !== undefined)) {
+			if (!numericMatch || (platform === "win32" && (this.#subtreeRoot.volumeGuid !== undefined || this.#subtreeRoot.fileId !== undefined))) {
 				if (!named.isDirectory() || named.isSymbolicLink())
 					throw new Error("Managed descendant root binding changed");
 				const validation = validateManagedDirectoryIdentity(
@@ -2283,6 +2311,8 @@ export class ManagedSessionDescendantStore {
 					{
 						dev: this.#subtreeRoot.dev,
 						ino: this.#subtreeRoot.ino,
+						...(this.#subtreeRoot.fileId === undefined ? {} : { fileId: this.#subtreeRoot.fileId }),
+						...(this.#subtreeRoot.fileSystem === undefined ? {} : { fileSystem: this.#subtreeRoot.fileSystem }),
 						...(this.#subtreeRoot.volumeGuid === undefined ? {} : { volumeGuid: this.#subtreeRoot.volumeGuid }),
 					},
 					platform,
@@ -2292,10 +2322,14 @@ export class ManagedSessionDescendantStore {
 				if (validation.match !== "volume_renumbered") throw new Error("Managed descendant root binding changed");
 				const previousDev = this.#subtreeRoot.dev;
 				const volumeGuid = validation.identity.volumeGuid ?? this.#subtreeRoot.volumeGuid;
+				const fileId = validation.identity.fileId ?? this.#subtreeRoot.fileId;
+				const fileSystem = validation.identity.fileSystem ?? this.#subtreeRoot.fileSystem;
 				this.#subtreeRoot = Object.freeze({
 					canonicalPath: this.#subtreeRoot.canonicalPath,
 					dev: validation.identity.dev,
 					ino: validation.identity.ino,
+					...(fileId === undefined ? {} : { fileId }),
+					...(fileSystem === undefined ? {} : { fileSystem }),
 					...(volumeGuid === undefined ? {} : { volumeGuid }),
 				});
 				this.#verifiedSerialRebindings.push({ previousDev, currentDev: validation.identity.dev });
