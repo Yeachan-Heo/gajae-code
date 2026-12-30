@@ -4482,7 +4482,9 @@ function buildMcpResultFromToolResult(_mcpCall: CursorMcpCall, toolResult: ToolR
 	if (toolResult.isError) {
 		return buildMcpErrorResult(toolResultToText(toolResult) || "MCP tool failed");
 	}
-	const content = toolResult.content.map(item => {
+	// This result goes straight into the running turn, so request history cannot add the video frames later.
+	const [projected] = projectSampledVideoFrames([toolResult]) as [ToolResultMessage];
+	const content = projected.content.map(item => {
 		if (item.type === "image") {
 			return create(McpToolResultContentItemSchema, {
 				content: {
