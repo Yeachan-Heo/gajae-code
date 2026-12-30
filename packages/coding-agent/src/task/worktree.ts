@@ -493,6 +493,7 @@ async function cleanupCreatedBranch(
 	// Ref deletion is a repository mutation: preserve the branch as recovery
 	// once authority is gone.
 	try {
+		if ((await git.worktree.list(repoRoot)).some(entry => entry.branch === branchRef)) return;
 		assertOwner?.();
 	} catch {
 		return;
@@ -623,6 +624,14 @@ export async function mergeTaskBranches(
 	try {
 		for (const { branchName, commitSha } of branches) {
 			assertOwner?.();
+			if (signal?.aborted && merged.length) {
+				conflictResult = {
+					merged,
+					failed: branches.slice(merged.length).map(branch => branch.branchName),
+					conflict: "Operation aborted after partial merge",
+				};
+				break;
+			}
 			throwIfAborted(signal);
 			try {
 				await git.cherryPick(repoRoot, commitSha ?? branchName);
@@ -696,6 +705,9 @@ export async function cleanupTaskBranches(
 		assertOwner?.();
 		throwIfAborted(signal);
 		try {
+			if ((await git.worktree.list(repoRoot, signal)).some(entry => entry.branch === branchRef)) continue;
+			assertOwner?.();
+			throwIfAborted(signal);
 			const deleted = await git.ref.tryDelete(repoRoot, branchRef, expectedRef);
 			if (!deleted) {
 				logger.warn("cleanupTaskBranches: branch ref moved; preserving for manual recovery", {

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -227,6 +228,39 @@ describe("worktree isolation helpers", () => {
 		expect(result).toEqual({ failed: [], merged: [] });
 		expect(await runGit(repo, ["stash", "list"])).toBe(before);
 		expect(await runGit(repo, ["status", "--porcelain=v1"])).toBe("");
+	});
+
+	it("foreign writer checkout protects even the unchanged recovery commit", async () => {
+		const { repo } = await createGitRepo();
+		const branchName = "gjc/task/CheckedOut";
+		await runGit(repo, ["checkout", "-b", branchName]);
+		const commitSha = await runGit(repo, ["rev-parse", "HEAD"]);
+		await cleanupTaskBranches(repo, [{ branchName, commitSha }]);
+		expect(await runGit(repo, ["rev-parse", "HEAD"])).toBe(commitSha);
+	});
+
+	it("foreign writer cancellation preserves the first applied commit in the merge result", async () => {
+		const { repo, baseBranch } = await createGitRepo();
+		await runGit(repo, ["checkout", "-b", "first"]);
+		await Bun.write(path.join(repo, "first.txt"), "applied\n");
+		await runGit(repo, ["add", "first.txt"]);
+		await runGit(repo, ["commit", "-m", "first"]);
+		await runGit(repo, ["checkout", baseBranch]);
+		const stop = new AbortController();
+		const result = await mergeTaskBranches(
+			repo,
+			[
+				{ branchName: "first", taskId: "1" },
+				{ branchName: "second", taskId: "2" },
+			],
+			() => {
+				if (fsSync.existsSync(path.join(repo, "first.txt"))) stop.abort();
+			},
+			stop.signal,
+		);
+		expect(result.merged).toEqual(["first"]);
+		expect(result.failed).toEqual(["second"]);
+		expect(result.conflict).toContain("aborted");
 	});
 
 	it("restores staged changes with index preservation after merging task branches", async () => {

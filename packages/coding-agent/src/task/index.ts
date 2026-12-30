@@ -3152,9 +3152,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						}
 
 						// Clean up merged branches (keep failed ones for manual resolution)
-						if (changesApplied) {
+						if (changesApplied && !signal?.aborted) {
 							this.#assertOwner();
-							throwIfAborted(signal);
 							await cleanupTaskBranches(repoRoot, branchEntries, this.#assertOwner, signal);
 						}
 					} else {
@@ -3278,7 +3277,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 							setRecoveryAvailable(result);
 						}
 					}
-					mergeSummary = `\n\n<system-notification>Merge phase failed: ${msg}\nTask outputs are preserved but changes were not applied.</system-notification>`;
+					mergeSummary = `\n\n<system-notification>Merge phase failed: ${msg}\nTask outputs are preserved. Check the worktree for partially applied changes before retrying.</system-notification>`;
 				}
 			}
 
