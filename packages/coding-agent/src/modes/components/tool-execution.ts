@@ -46,7 +46,6 @@ import { runWithWorkspaceConfine } from "../../tools/path-utils";
 import {
 	formatExpandHint,
 	replaceTabs,
-	resolveImageOptions,
 	shortenPath,
 	TRUNCATE_LENGTHS,
 	truncateToWidth,
@@ -70,6 +69,7 @@ import {
 	ircSendAwaitsObservation,
 	resolveIrcToolCardPresentation,
 } from "./irc-send-card";
+import { createTerminalImage, KittyImageConversionStore, type KittyImageInput } from "./terminal-image";
 
 const SGR_FINAL = 0x6d;
 
@@ -994,10 +994,8 @@ export class ToolExecutionComponent extends Container {
 	#lastArgsReference: any;
 
 	#shareArgsWithRenderer = false;
-	// Cached converted images for Kitty protocol (which requires PNG), keyed by index and source.
-	#convertedImages: Map<number, { data: string; mimeType: string; source: string }> = new Map();
-	#imageConversionGenerations = new Map<number, number>();
-	#imageConversionsInFlight = new Map<number, string>();
+	// Cached converted images for Kitty protocol (which requires PNG), keyed by index.
+	#kittyImageConversions: KittyImageConversionStore;
 
 	#previewFloorByWidth = new Map<string, number>();
 	#settledPreviewFloorByKey = new Map<string, number>();
@@ -1036,6 +1034,12 @@ export class ToolExecutionComponent extends Container {
 		toolCallId?: string,
 	) {
 		super();
+		this.#kittyImageConversions = new KittyImageConversionStore(() => {
+			if (this.#disposed) return;
+			this.#updateDisplay();
+			this.#ui.requestRender();
+			this.#markVisibleMutationIfChanged(true);
+		});
 		this.#toolName = toolName;
 		this.#toolCallId = toolCallId;
 		this.#toolLabel = tool?.label ?? toolName;
@@ -1203,7 +1207,6 @@ export class ToolExecutionComponent extends Container {
 		if (this.#isPartial === isPartial && Bun.deepEquals(this.#result, result)) return;
 		this.#textOutputCache = undefined;
 		this.#result = result;
-		this.#invalidateStaleKittyConversions();
 		this.#isPartial = isPartial;
 		// When tool is complete, ensure args are marked complete so spinner stops
 		if (!isPartial) {
@@ -1211,9 +1214,8 @@ export class ToolExecutionComponent extends Container {
 			this.#argsComplete = true;
 		}
 		this.#updateSpinnerAnimation();
+		this.#syncKittyConversions();
 		this.#updateDisplay();
-		// Convert non-PNG images to PNG for Kitty protocol (async)
-		this.#maybeConvertImagesForKitty();
 		this.#markVisibleMutationIfChanged();
 	}
 
@@ -1228,74 +1230,15 @@ export class ToolExecutionComponent extends Container {
 		return [...contentImages, ...detailImages];
 	}
 
-	#imageSource(image: { data?: string; mimeType?: string }): string | undefined {
-		return image.data && image.mimeType ? `${image.mimeType}\u0000${image.data}` : undefined;
-	}
-
-	#invalidateStaleKittyConversions(): void {
+	#syncKittyConversions(): void {
 		const images = this.#getAllImageBlocks();
-		const indices = new Set<number>();
+		const inputs: KittyImageInput[] = [];
 		for (let index = 0; index < images.length; index++) {
-			const source = this.#imageSource(images[index]);
-			if (!source) continue;
-			indices.add(index);
-			if (this.#convertedImages.get(index)?.source !== source) this.#convertedImages.delete(index);
-			if (this.#imageConversionsInFlight.get(index) !== source) {
-				this.#imageConversionsInFlight.delete(index);
-				this.#imageConversionGenerations.set(index, (this.#imageConversionGenerations.get(index) ?? 0) + 1);
-			}
+			const image = images[index];
+			if (!image?.data || !image.mimeType) continue;
+			inputs.push({ key: String(index), data: image.data, mimeType: image.mimeType });
 		}
-		for (const index of this.#convertedImages.keys()) {
-			if (!indices.has(index)) this.#convertedImages.delete(index);
-		}
-		for (const index of this.#imageConversionsInFlight.keys()) {
-			if (!indices.has(index)) {
-				this.#imageConversionsInFlight.delete(index);
-				this.#imageConversionGenerations.set(index, (this.#imageConversionGenerations.get(index) ?? 0) + 1);
-			}
-		}
-	}
-
-	/** Convert non-PNG images to PNG for Kitty graphics protocol. */
-	#maybeConvertImagesForKitty(): void {
-		if (TERMINAL.imageProtocol !== ImageProtocol.Kitty) return;
-		for (const [index, image] of this.#getAllImageBlocks().entries()) {
-			const source = this.#imageSource(image);
-			if (!source || image.mimeType === "image/png") continue;
-			if (
-				this.#convertedImages.get(index)?.source === source ||
-				this.#imageConversionsInFlight.get(index) === source
-			)
-				continue;
-			const generation = this.#imageConversionGenerations.get(index) ?? 0;
-			this.#imageConversionsInFlight.set(index, source);
-			new Bun.Image(Buffer.from(image.data!, "base64"))
-				.png()
-				.toBase64()
-				.then(data => {
-					if (
-						this.#disposed ||
-						this.#imageConversionGenerations.get(index) !== generation ||
-						this.#imageConversionsInFlight.get(index) !== source ||
-						this.#imageSource(this.#getAllImageBlocks()[index] ?? {}) !== source
-					)
-						return;
-					this.#imageConversionsInFlight.delete(index);
-					this.#convertedImages.set(index, { data, mimeType: "image/png", source });
-					this.#updateDisplay();
-					this.#ui.requestRender();
-					this.#markVisibleMutationIfChanged(true);
-				})
-				.catch(() => {
-					if (
-						this.#disposed ||
-						this.#imageConversionGenerations.get(index) !== generation ||
-						this.#imageConversionsInFlight.get(index) !== source
-					)
-						return;
-					this.#imageConversionsInFlight.delete(index);
-				});
-		}
+		this.#kittyImageConversions.sync(inputs, TERMINAL.imageProtocol === ImageProtocol.Kitty);
 	}
 
 	#hasCustomToolRenderer(): boolean {
@@ -1435,17 +1378,15 @@ export class ToolExecutionComponent extends Container {
 			hasher.bool(false);
 		}
 
-		if (this.#convertedImages.size > 0) {
-			const indices = [...this.#convertedImages.keys()].sort((a, b) => a - b);
-			hasher.u32(indices.length);
-			for (let i = 0; i < indices.length; i++) {
-				const index = indices[i]!;
-				const converted = this.#convertedImages.get(index);
-				if (!converted) continue;
-				hasher.u32(index).str(converted.mimeType).str(converted.source).str(converted.data);
-			}
-		} else {
-			hasher.u32(0);
+		const convertedImages = this.#kittyImageConversions.convertedEntries();
+		hasher.u32(convertedImages.length);
+		for (const converted of convertedImages) {
+			hasher
+				.str(converted.key)
+				.str(converted.mimeType)
+				.str(converted.sourceMimeType)
+				.str(converted.sourceData)
+				.str(converted.data);
 		}
 
 		return hasher.digest();
@@ -1523,9 +1464,7 @@ export class ToolExecutionComponent extends Container {
 		this.#ircObservationUnsubscribe?.();
 		this.#ircObservationUnsubscribe = undefined;
 		this.#completedRenderCache = undefined;
-		this.#imageConversionGenerations.clear();
-		this.#imageConversionsInFlight.clear();
-		this.#convertedImages.clear();
+		this.#kittyImageConversions.dispose();
 		this.stopAnimation();
 		super.dispose();
 	}
@@ -2161,7 +2100,14 @@ export class ToolExecutionComponent extends Container {
 				const img = imageBlocks[i];
 				if (TERMINAL.imageProtocol && this.#showImages && img.data && img.mimeType) {
 					// Use converted PNG for Kitty protocol if available
-					const converted = this.#convertedImages.get(i);
+					const converted =
+						img.mimeType === "image/png"
+							? null
+							: this.#kittyImageConversions.resolve({
+									key: String(i),
+									data: img.data,
+									mimeType: img.mimeType,
+								});
 					const imageData = converted?.data ?? img.data;
 					const imageMimeType = converted?.mimeType ?? img.mimeType;
 
@@ -2173,12 +2119,7 @@ export class ToolExecutionComponent extends Container {
 					const spacer = new Spacer(1);
 					this.addChild(spacer);
 					this.#imageSpacers.push(spacer);
-					const imageComponent = new Image(
-						imageData,
-						imageMimeType,
-						{ fallbackColor: (s: string) => theme.fg("toolOutput", s) },
-						{ ...resolveImageOptions(), refetch: () => imageData },
-					);
+					const imageComponent = createTerminalImage(imageData, imageMimeType, s => theme.fg("toolOutput", s));
 					this.#imageComponents.push(imageComponent);
 					this.addChild(imageComponent);
 				}
