@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -514,6 +515,32 @@ describe("Claude usage access denial", () => {
 		}
 	});
 
+	it("still reads saved refusals while another process keeps the file locked for writing", async () => {
+		const file = path.join(root, "refusals.db");
+		const refusals = new UsageRefusalStore(file, "broker");
+		const other = new UsageRefusalStore(file, "broker");
+		refusals.record("saved", { deniedAt: now, token: "a" });
+		const writer = new Database(file);
+		try {
+			writer.run("BEGIN IMMEDIATE");
+			refusals.record("locked", { deniedAt: now, token: "b" });
+			const startedAt = performance.now();
+			expect(refusals.get("saved")).toMatchObject({ deniedAt: now, token: "a" });
+			expect(refusals.get("locked")).toMatchObject({ deniedAt: now, token: "b" });
+			expect(performance.now() - startedAt).toBeLessThan(500);
+			expect(other.get("locked")).toBeUndefined();
+
+			writer.run("ROLLBACK");
+			// Reading alone moves it to the file.
+			refusals.get("saved");
+			expect(other.get("locked")).toMatchObject({ deniedAt: now, token: "b" });
+		} finally {
+			writer.close();
+			other.close();
+			refusals.close();
+		}
+	});
+
 	it("saves refusals kept in memory when it closes after the file came back", async () => {
 		const file = path.join(root, "refusals.db");
 		await fs.mkdir(file);
@@ -531,7 +558,7 @@ describe("Claude usage access denial", () => {
 		"aggregate",
 	] as const)("keeps a refusal when a broker without refusals sends a later %s report", async kind => {
 		await withBroker(async connect => {
-			const { client, local } = await connect();
+			const { client, remote, local } = await connect();
 			await checkAll(local);
 			const deniedAt = now;
 			expect(denial("lapsed", local)).toEqual({ deniedAt });
@@ -556,6 +583,8 @@ describe("Claude usage access denial", () => {
 			const answer = vi.spyOn(client, "fetchUsage").mockResolvedValue({ generatedAt: now, reports });
 			const read = () => local.fetchUsageReports(kind === "scoped" ? { provider: "anthropic" } : undefined);
 			expect((await read())?.map(entry => entry.metadata?.orgId)).toEqual(["org-healthy"]);
+			expect(await remote.getUsageReport("anthropic", credential("lapsed"))).toBeNull();
+			expect(await remote.getUsageReport("anthropic", credential("healthy"))).not.toBeNull();
 			expect(denial("lapsed", local)).toEqual({ deniedAt });
 			expect(local.getCachedUsageReport("anthropic", rowId("lapsed"))).toBeUndefined();
 			expect(local.getCachedUsageReport("anthropic", rowId("healthy"))).toBeDefined();

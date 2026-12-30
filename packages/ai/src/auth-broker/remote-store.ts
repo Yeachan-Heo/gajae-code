@@ -1791,6 +1791,14 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			return null;
 		}
 		if (!reports) return null;
+		// A report that proves a recovery has ended the refusal by now, so any match left is not this account's.
+		const entry = this.#snapshot.credentials.find(
+			candidate =>
+				candidate.provider === provider &&
+				candidate.credential.type === "oauth" &&
+				candidate.credential.access === credential.access,
+		);
+		if (entry && this.#isUsageRefused(entry)) return null;
 		return matchUsageReport(reports, provider, credential, this.#usageMatchContext(provider));
 	}
 
@@ -1923,7 +1931,12 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	#isUsageRefused(entry: SnapshotEntry): boolean {
 		if (entry.credential.type !== "oauth") return false;
 		const refusal = this.peekCachedUsageRefusal(entry.provider, entry.id);
-		return refusal !== undefined && !refusal.ended && refusal.token === usageRefusalToken(entry.credential.access);
+		return (
+			refusal !== undefined &&
+			!refusal.ended &&
+			refusal.token === usageRefusalToken(entry.credential.access) &&
+			refusal.deniedAt > Date.now() - PRESENTATION_RETENTION_MS
+		);
 	}
 
 	#recordUsageReports(reports: UsageReport[], epoch: number, provesRecovery: boolean): void {

@@ -14,6 +14,8 @@ import { USAGE_REFUSAL_RETENTION_MS, type UsageRefusal } from "../auth-storage";
 /** `direct`: this client was refused itself, so a broker that never saw the refusal cannot end it by omission. */
 export type StoredUsageRefusal = UsageRefusal & { direct?: boolean };
 
+const BUSY_TIMEOUT_MS = 1_000;
+
 interface RefusalRow {
 	authority: string;
 	key: string;
@@ -39,18 +41,21 @@ export class UsageRefusalStore {
 	/** The last refusal for `key`, including one that has ended. */
 	get(key: string): StoredUsageRefusal | undefined {
 		if (this.#closed) return undefined;
-		const read = (db: Database) => ({
-			row: db
+		// A lock held elsewhere must not delay a read, nor may a failed merge hide what the file has.
+		this.#mergeUnsaved(0);
+		const read = (db: Database) =>
+			db
 				.query<RefusalRow, [string, string, number]>(
-					"SELECT denied_at, token, direct, ended FROM usage_refusals WHERE authority = ? AND key = ? AND denied_at > ?",
+					"SELECT * FROM usage_refusals WHERE authority = ? AND key = ? AND denied_at > ?",
 				)
-				.get(this.#authority, key, Date.now() - USAGE_REFUSAL_RETENTION_MS),
-		});
-		const saved = this.#db || this.#unsaved || fs.existsSync(this.#file) ? this.#onDisk(read) : undefined;
-		const row = (saved ?? (this.#unsaved && read(this.#unsaved)))?.row;
-		return row
-			? { deniedAt: row.denied_at, token: row.token, direct: row.direct === 1, ended: row.ended === 1 }
-			: undefined;
+				.get(this.#authority, key, Date.now() - USAGE_REFUSAL_RETENTION_MS);
+		const saved = this.#db || fs.existsSync(this.#file) ? this.#onDisk(read) : undefined;
+		const unsaved = this.#unsaved && read(this.#unsaved);
+		const row = saved && unsaved ? (unsaved.denied_at > saved.denied_at ? unsaved : saved) : (saved ?? unsaved);
+		if (!row) return undefined;
+		// The same refusal can be in both when the file failed in between; it has ended if either says so.
+		const ended = [saved, unsaved].some(copy => copy?.denied_at === row.denied_at && copy.ended === 1);
+		return { deniedAt: row.denied_at, token: row.token, direct: row.direct === 1, ended };
 	}
 
 	/** Save a refusal unless a later one is known. Committed to disk on return when the file is usable. */
@@ -64,7 +69,7 @@ export class UsageRefusalStore {
 	}
 
 	close(): void {
-		if (this.#unsaved) this.#onDisk(() => undefined);
+		this.#mergeUnsaved(BUSY_TIMEOUT_MS);
 		this.#closed = true;
 		this.#db?.close();
 		this.#db = undefined;
@@ -86,24 +91,32 @@ export class UsageRefusalStore {
 			direct: refusal.direct ? 1 : 0,
 			ended: refusal.ended ? 1 : 0,
 		};
-		const saved = this.#onDisk(db => {
-			upsert(db, [row]);
-			return true;
-		});
-		if (saved) return;
+		if (this.#onDisk(db => (upsert(db, [row]), true))) {
+			this.#mergeUnsaved(BUSY_TIMEOUT_MS);
+			return;
+		}
 		this.#unsaved ??= initialize(new Database(":memory:"));
 		upsert(this.#unsaved, [row]);
+	}
+
+	/** Move refusals kept in memory to the file. They leave memory only once the file has all of them. */
+	#mergeUnsaved(busyTimeoutMs: number): void {
+		const unsaved = this.#unsaved;
+		if (!unsaved) return;
+		const merged = this.#onDisk(db => {
+			db.run(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
+			upsert(db, unsaved.query<RefusalRow, []>("SELECT * FROM usage_refusals").all());
+			db.run(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
+			return true;
+		});
+		if (!merged) return;
+		unsaved.close();
+		this.#unsaved = undefined;
 	}
 
 	#onDisk<T>(operation: (db: Database) => T): T | undefined {
 		try {
 			this.#db ??= this.#open();
-			if (this.#unsaved) {
-				// Dropped from memory only once the file has all of it.
-				upsert(this.#db, this.#unsaved.query<RefusalRow, []>("SELECT * FROM usage_refusals").all());
-				this.#unsaved.close();
-				this.#unsaved = undefined;
-			}
 			return operation(this.#db);
 		} catch (error) {
 			if (!this.#failed) logger.warn("auth-broker usage refusal file unavailable", { error: String(error) });
@@ -130,7 +143,7 @@ export class UsageRefusalStore {
 }
 
 function initialize(db: Database): Database {
-	db.run("PRAGMA busy_timeout = 1000");
+	db.run(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
 	db.run(`CREATE TABLE IF NOT EXISTS usage_refusals (
 		authority TEXT NOT NULL,
 		key TEXT NOT NULL,
