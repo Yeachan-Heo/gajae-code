@@ -1074,6 +1074,13 @@ async function measureGcDiskTree(
 				continue;
 			}
 			if (entry.isDirectory()) {
+				if (fence) {
+					try {
+						fence.pinDescendant(child, await fsp.lstat(child, { bigint: true }));
+					} catch {
+						fence.reserveSibling();
+					}
+				}
 				stack.push(child);
 				continue;
 			}
@@ -1297,6 +1304,7 @@ async function walkGcDiskTranscripts(input: {
 					unverifiedScope = true;
 				}
 		}
+		if (unverifiedScope) markGcDiskEvidenceIncomplete(evidence, "unverified_session_protocol");
 		for (const file of files) {
 			if (!file.name.endsWith(".jsonl") || !file.isFile() || file.isSymbolicLink()) continue;
 			const transcriptPath = path.join(directory, file.name);
@@ -1316,6 +1324,7 @@ async function walkGcDiskTranscripts(input: {
 async function discoverGcDiskTranscripts(sessionsRoot: string, errors: GcDiskError[]): Promise<GcDiskTranscriptScan> {
 	const evidence: GcDiskEvidence = { complete: true, notes: [] };
 	const transcripts: GcDiskTranscript[] = [];
+	const capacity = { checked: false };
 	await walkGcDiskTranscripts({
 		sessionsRoot,
 		surface: "sessions",
@@ -1323,6 +1332,7 @@ async function discoverGcDiskTranscripts(sessionsRoot: string, errors: GcDiskErr
 		errors,
 		visit: async (transcriptPath, directory, stat, unverifiedScope) => {
 			const fence = new LegacyArtifactGcFence();
+			fence.shareCapacity(capacity);
 			const sibling = path.basename(transcriptPath, ".jsonl").toLowerCase();
 			if (
 				unverifiedScope ||
@@ -1353,6 +1363,7 @@ async function discoverGcDiskTranscripts(sessionsRoot: string, errors: GcDiskErr
 			});
 		},
 	});
+	if (!evidence.complete) for (const transcript of transcripts) transcript.fence.reserveSibling();
 	return { transcripts, evidence };
 }
 
@@ -1412,6 +1423,7 @@ function orphanRetirementRecord(
 }
 
 async function runGcDiskSessions(input: {
+	discovery: GcDiskEvidence;
 	surface: GcDiskSurfaceReport;
 	transcripts: GcDiskTranscript[];
 	references: GcSessionReferences;
@@ -1465,6 +1477,7 @@ async function runGcDiskSessions(input: {
 				receiptDiscoveryError = gcDiskErrorText(error);
 				return [];
 			});
+			if (!input.discovery.complete) throw new Error("retirement_journal_protected");
 			const plannedDirectories = reservations ?? new Map<string, string>();
 			const displaced = new Set<string>();
 			const missing = new Map(plannedDirectories);
@@ -1531,34 +1544,9 @@ async function runGcDiskSessions(input: {
 		}
 	} catch (error) {
 		if (!isEnoent(error)) receiptDiscoveryError = gcDiskErrorText(error);
-		// Global owner discovery may fail for a single missing workspace. Allow
-		// independent ordinary cleanup only with local proof of journal absence.
-		const journal = new ManagedGcArtifactJournal();
-		for (const transcript of transcripts) {
-			if (!path.basename(transcript.directory).startsWith("v2-")) continue;
-			try {
-				const inspection = inspectSessionTranscriptFormatBounded(transcript.path, transcript.fence);
-				if (inspection.kind === "supported") {
-					const resolved = resolveManagedGcScopeForRead({
-						cwd: inspection.cwd,
-						agentDir,
-						sessionsRoot: surface.root,
-					});
-					if (
-						resolved.kind === "resolved" &&
-						path.relative(surface.root, transcript.directory) === resolved.scope.directoryName &&
-						!journal.isProtected(
-							resolved.scope,
-							path.join(resolved.scope.directoryPath, path.basename(transcript.path)),
-						)
-					)
-						continue;
-				}
-			} catch {
-				// No proof of absence in this scope.
-			}
-			transcript.fence.protectRetirementFiles();
-		}
+		// Only the complete reservation inventory above can authorize independent
+		// cleanup after workspace loss. A local miss says nothing about moved trees.
+		for (const transcript of transcripts) transcript.fence.reserveSibling();
 	}
 	const maxAgeMs = policy.sessions_max_age_days * GC_DISK_DAY_MS;
 
@@ -2826,6 +2814,7 @@ export async function collectGcDiskReport(input: {
 	const survivors = await runGcDiskSessions({
 		surface: surfaces.sessions,
 		transcripts: scan.transcripts,
+		discovery: scan.evidence,
 		references,
 		policy,
 		now,

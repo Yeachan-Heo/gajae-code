@@ -4294,14 +4294,16 @@ function publishManagedGcReceiptNoReplace(
 export async function publishManagedGcSessionRetirementReceipt(
 	scope: ManagedScope,
 	receipt: ManagedGcSessionRetirementReceipt,
+	removal?: LegacyArtifactGcFence,
 ): Promise<ManagedGcSessionRetirementReceipt> {
-	return publishRetirementState(scope, receipt, "disk-gc");
+	return publishRetirementState(scope, receipt, "disk-gc", removal);
 }
 
 async function publishRetirementState(
 	scope: ManagedScope,
 	receipt: ManagedGcSessionRetirementReceipt,
 	producer: "disk-gc" | "managed-delete",
+	removal?: LegacyArtifactGcFence,
 ): Promise<ManagedGcSessionRetirementReceipt> {
 	validateManagedGcTranscriptPath(scope, receipt.transcriptPath);
 	return withManagedGcRetirementJournal(scope, receipt.transcriptPath, (trusted, store, lock) => {
@@ -4416,7 +4418,7 @@ async function publishRetirementState(
 			fence.beginPreparedReplay(currentRead.prepared.artifactPlan);
 			if (producer === "disk-gc") {
 				const planned = currentRead.prepared.artifactPlan?.directory;
-				if (planned) {
+				if (planned && !removal?.removedPlan(receipt.transcriptPath, planned)) {
 					const reserved = new Map([
 						[`${planned.dev}:${planned.ino}`, path.relative(scope.sessionsRoot, receipt.transcriptPath)],
 					]);

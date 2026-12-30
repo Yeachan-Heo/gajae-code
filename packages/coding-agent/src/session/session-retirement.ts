@@ -17,11 +17,7 @@ import {
 } from "../sdk/session-readonly/inspection";
 import type { ManagedScope } from "../sdk/session-readonly/scope";
 import type { SessionStorageSnapshot } from "../sdk/session-readonly/storage";
-import {
-	captureGcArtifactPlan,
-	inspectDisplacedGcTrees,
-	LegacyArtifactGcFence,
-} from "./internal/legacy-artifact-gc-fence";
+import { captureGcArtifactPlan, LegacyArtifactGcFence } from "./internal/legacy-artifact-gc-fence";
 import type {
 	ManagedGcSessionRetirementReceipt,
 	ManagedGcSessionRetirementTarget,
@@ -332,6 +328,7 @@ async function planSessionRetirement(
 		partialReceipt
 			? { kind: "cleanup_pending", reason, gcContinuationReceipt: partialReceipt }
 			: { kind: "kept", reason };
+	guard.verifyDescendants();
 	if (guard.reserved) return { kind: "kept", reason: "retirement_journal_protected" };
 	if (formatReason && !ownerLocator) return { kind: "kept", reason: formatReason };
 	// A replacement transcript without a locator must not bypass a prior
@@ -455,7 +452,7 @@ async function planSessionRetirement(
 	const artifactsPresent = storage.existsSync(transcriptPath.slice(0, -".jsonl".length));
 	if (ownerLocator && artifactsPresent && !gcContinuationReceipt?.artifactsRemoved) {
 		try {
-			inspectDisplacedGcTrees(sessionsRoot);
+			guard.preflight(sessionsRoot);
 		} catch (error) {
 			guard.protectRetirementFiles();
 			return continuationRefusal(`retirement_journal_protected: ${toError(error).message}`);
@@ -702,12 +699,16 @@ async function retireGcOwnerTranscript(
 			const retained = target.legacyArtifactGcFence.recheckRemoved(target.transcriptPath);
 			if (retained) return unknownPreparedEffect(retained);
 			artifactsRemoved = true;
-			receipt = await publishManagedGcSessionRetirementReceipt(continuation.managedScope, {
-				...receiptTarget,
-				state: "artifacts_removed",
-				taskArtifactOwnerDeletionEvidence: evidence,
-				artifactsRemoved: true,
-			});
+			receipt = await publishManagedGcSessionRetirementReceipt(
+				continuation.managedScope,
+				{
+					...receiptTarget,
+					state: "artifacts_removed",
+					taskArtifactOwnerDeletionEvidence: evidence,
+					artifactsRemoved: true,
+				},
+				target.legacyArtifactGcFence,
+			);
 		}
 		if (await sharedOrUnverified())
 			return cleanupPending(

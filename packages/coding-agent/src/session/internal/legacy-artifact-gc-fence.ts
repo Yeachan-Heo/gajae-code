@@ -76,6 +76,7 @@ export function inspectDisplacedGcTrees(
 	if (reservations?.size === 0) return;
 	const preflight = !reservations;
 	const pending = [sessionsRoot];
+	const checked = new Map<string, fs.BigIntStats>();
 	// Reserve room for the preparing receipt and transient lock before detach.
 	let remaining = MANAGED_ARTIFACT_MAX_FILES - (preflight ? 8 : 0);
 	while (pending.length) {
@@ -98,6 +99,10 @@ export function inspectDisplacedGcTrees(
 		} finally {
 			directory.closeSync();
 		}
+		checked.set(current, before);
+	}
+	// A cross-directory rename may have entered an already visited subtree.
+	for (const [current, before] of checked) {
 		const after = fs.lstatSync(current, { bigint: true });
 		if (before.dev !== after.dev || before.ino !== after.ino || before.ctimeNs !== after.ctimeNs)
 			throw new Error("artifact_directory_changed");
@@ -108,12 +113,66 @@ export function inspectDisplacedGcTrees(
  * listing, retirement check or detach snapshot. Never cache permission to delete. */
 export class LegacyArtifactGcFence {
 	#reason?: Refusal;
+	#removed?: { transcript: string; directory: ManagedGcArtifactPlan["directory"] };
+	#capacity?: { checked: boolean; failure?: Error };
+
+	shareCapacity(state: { checked: boolean; failure?: Error }): void {
+		this.#capacity = state;
+	}
+
+	preflight(sessionsRoot: string): void {
+		this.#capacity ??= { checked: false };
+		const state = this.#capacity;
+		if (state.failure) throw state.failure;
+		if (state.checked) return;
+		try {
+			inspectDisplacedGcTrees(sessionsRoot);
+			state.checked = true;
+		} catch (error) {
+			state.failure = error instanceof Error ? error : new Error("artifact_namespace_check_failed");
+			throw state.failure;
+		}
+	}
+
+	/** Only a successful native exact removal can prove absence without a replay scan. */
+	recordRemoval(transcript: string, root: fs.BigIntStats): void {
+		const directory = directoryIdentity(root);
+		if (this.#plan?.directory && util.isDeepStrictEqual(directory, this.#plan.directory))
+			this.#removed = { transcript, directory };
+	}
+
+	removedPlan(transcript: string, directory: ManagedGcArtifactPlan["directory"]): boolean {
+		return this.#removed?.transcript === transcript && util.isDeepStrictEqual(this.#removed.directory, directory);
+	}
 	#replaying = false;
 	#retirementPending = false;
 	#reserved = false;
 	#reservations?: ReadonlyMap<string, string>;
 	#source?: string;
 	#initialRoot?: string | null;
+	#children?: Map<string, { path: string; ctimeNs: bigint }>;
+
+	pinDescendant(child: string, stat: fs.BigIntStats): void {
+		this.#children ??= new Map();
+		const children = this.#children;
+		if (!stat.isDirectory() || children.size >= MANAGED_ARTIFACT_MAX_FILES) this.reserveSibling();
+		else children.set(`${stat.dev}:${stat.ino}`, { path: child, ctimeNs: stat.ctimeNs });
+	}
+
+	verifyDescendants(): void {
+		if (!this.#children) return;
+		for (const [identity, child] of this.#children) {
+			try {
+				const stat = fs.lstatSync(child.path, { bigint: true });
+				if (stat.isDirectory() && `${stat.dev}:${stat.ino}` === identity && stat.ctimeNs === child.ctimeNs)
+					continue;
+			} catch {
+				/* A missing subtree cannot authorize recursive deletion. */
+			}
+			this.reserveSibling();
+			return;
+		}
+	}
 
 	bindInitialRoot(root: string): void {
 		const stat = fs.lstatSync(root, { bigint: true, throwIfNoEntry: false });
@@ -127,7 +186,10 @@ export class LegacyArtifactGcFence {
 
 	observeIdentity(dev: string, ino: string, nested = false): void {
 		const source = this.#reservations?.get(`${dev}:${ino}`);
-		if (source && (nested || source !== this.#source)) {
+		if (
+			(source && (nested || source !== this.#source)) ||
+			(nested && this.#initialRoot !== undefined && !this.#children?.has(`${dev}:${ino}`))
+		) {
 			this.reserveSibling();
 			this.#reason ??= "artifact_directory_changed";
 		}

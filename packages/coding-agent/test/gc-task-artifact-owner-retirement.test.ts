@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
+import * as fsPromises from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { NativeExactUnlinkResult } from "@gajae-code/natives";
@@ -11,6 +12,8 @@ import { SessionIndex } from "../src/sdk/broker/session-index";
 import { MANAGED_ARTIFACT_MAX_FILES } from "../src/sdk/session-readonly/inspection";
 import {
 	listManagedCandidates,
+	MANAGED_INTERNAL_DIRECTORY,
+	MANAGED_RECEIPTS_DIRECTORY,
 	MANAGED_SESSION_BINDING_FILE,
 	type ManagedScope,
 } from "../src/sdk/session-readonly/scope";
@@ -3578,6 +3581,267 @@ describe("owner-aware disk session retirement", () => {
 		expect(snapshotTree(artifactsB)).toEqual(movedBefore);
 		expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
 		expect(journalRecords(renamedScopePath)).toEqual(journalA);
+		expect(journalRecords(scopeB.directoryPath)).toEqual(journalB);
+	});
+
+	it.each([
+		false,
+		true,
+	])("journal combined: withholds an expired cross-scope session when a prepared tree published after reservation discovery is moved into its existing retained-output (prune: %s)", async prune => {
+		const fixture = makeFixture();
+		const artifactsA = fixture.transcriptPath.slice(0, -".jsonl".length);
+		fs.mkdirSync(artifactsA, { mode: 0o700 });
+		const sourceLog = path.join(artifactsA, "3.bash.log");
+		const sourceMarker = path.join(artifactsA, ".artifact-id-9");
+		await Bun.write(sourceLog, "late prepared cross-scope output", { mode: 0o600 });
+		await Bun.write(sourceMarker, "", { mode: 0o600 });
+		await Bun.write(path.join(artifactsA, "next-id"), "42", { mode: 0o600 });
+		await backdate(sourceLog, 90);
+		await backdate(sourceMarker, 90);
+		await backdate(fixture.transcriptPath, 5);
+		writeSession(fixture.scope, "newest-source", fixture.cwd);
+		const cwdB = path.join(fixture.root, "workspace-b");
+		fs.mkdirSync(cwdB, { mode: 0o700 });
+		const scopeB = managedScope(fixture.agentDir, fixture.sessionsRoot, cwdB);
+		const sessionBId = `gc-owner-free-${crypto.randomUUID()}`;
+		const transcriptBPath = writeSession(scopeB, sessionBId, cwdB);
+		await backdate(transcriptBPath, 90);
+		const artifactsB = transcriptBPath.slice(0, -".jsonl".length);
+		fs.mkdirSync(artifactsB, { mode: 0o700 });
+		const retained = path.join(artifactsB, "retained-output");
+		fs.mkdirSync(retained, { mode: 0o700 });
+		const retainedSentinel = path.join(retained, "existing.txt");
+		await Bun.write(retainedSentinel, "existing retained file", { mode: 0o600 });
+		writeSession(scopeB, "newest-session", cwdB);
+		// A missing-workspace scope forces the post-discovery realpath await; publish/move
+		// inside that window leaves the already-collected reservation map stale.
+		const cwdC = path.join(fixture.root, "workspace-historical");
+		fs.mkdirSync(cwdC, { mode: 0o700 });
+		managedScope(fixture.agentDir, fixture.sessionsRoot, cwdC);
+		fs.rmSync(cwdC, { recursive: true });
+		const artifactsBStat = fs.lstatSync(artifactsB, { bigint: true });
+		const originalArtifactsAStat = fs.lstatSync(artifactsA, { bigint: true });
+		const transcriptA = fs.readFileSync(fixture.transcriptPath);
+		const transcriptB = fs.readFileSync(transcriptBPath);
+		const owner = snapshotTree(fixture.ownerPath);
+		expect(journalRecords(fixture.scope.directoryPath)).toEqual([]);
+		expect(journalRecords(scopeB.directoryPath)).toEqual([]);
+		let injected = false;
+		const movedA = path.join(retained, "prepared-tree");
+		let scopeABefore: string[] = [];
+		let scopeBBefore: string[] = [];
+		let movedBefore: string[] = [];
+		let journalABefore: Array<{ path: string; record: Record<string, unknown> }> = [];
+		const originalRealpath = fsPromises.realpath;
+		const realpath = vi.spyOn(fsPromises, "realpath").mockImplementation((async (target: string) => {
+			const resolved = await originalRealpath(String(target));
+			if (!injected && path.resolve(String(target)) === path.resolve(fixture.sessionsRoot)) {
+				injected = true;
+				const publishedA = await publishPrepared(fixture, 2);
+				expect(publishedA.receipt.state).toBe("prepared");
+				expect(publishedA.receipt.artifactPlan?.directory).not.toBeNull();
+				fs.renameSync(artifactsA, movedA);
+				scopeABefore = snapshotTree(fixture.scope.directoryPath);
+				scopeBBefore = snapshotTree(scopeB.directoryPath);
+				movedBefore = snapshotTree(movedA);
+				journalABefore = journalRecords(fixture.scope.directoryPath);
+			}
+			return resolved;
+		}) as typeof fsPromises.realpath);
+		const report = await runGc(fixture, prune);
+		realpath.mockRestore();
+		expect(injected).toBe(true);
+		expect(journalABefore.map(entry => entry.record.state)).toEqual(["prepared"]);
+		const movedStat = fs.lstatSync(movedA, { bigint: true });
+		expect(movedStat.dev).toBe(originalArtifactsAStat.dev);
+		expect(movedStat.ino).toBe(originalArtifactsAStat.ino);
+		expect(fs.lstatSync(artifactsB, { bigint: true }).ino).toBe(artifactsBStat.ino);
+		const sessionRecord = report.surfaces.sessions.records.find(item => item.path === transcriptBPath);
+		expect(sessionRecord?.action).toBe("keep");
+		expect(sessionRecord?.reason).toMatch(
+			/retirement_journal_protected|artifact_directory_changed|artifact_quarantine_retained/,
+		);
+		expect(report.totals.failed).toBe(0);
+		expect(fs.existsSync(artifactsA)).toBe(false);
+		expect(snapshotTree(movedA)).toEqual(movedBefore);
+		expect(fs.existsSync(path.join(movedA, ".artifact-id-9"))).toBe(true);
+		expect(await Bun.file(path.join(movedA, "next-id")).text()).toBe("42");
+		expect(await Bun.file(path.join(movedA, "3.bash.log")).text()).toBe("late prepared cross-scope output");
+		expect(await Bun.file(retainedSentinel).text()).toBe("existing retained file");
+		expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcriptA);
+		expect(fs.readFileSync(transcriptBPath)).toEqual(transcriptB);
+		expect(snapshotTree(fixture.scope.directoryPath)).toEqual(scopeABefore);
+		expect(snapshotTree(scopeB.directoryPath)).toEqual(scopeBBefore);
+		expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
+		expect(journalRecords(fixture.scope.directoryPath)).toEqual(journalABefore);
+		expect(journalRecords(scopeB.directoryPath)).toEqual([]);
+	});
+
+	it.each([
+		false,
+		true,
+	])("journal combined: withholds an expired cross-scope session when reservation discovery fails with EACCES on a non-standard directory's internal lstat (prune: %s)", async prune => {
+		const fixture = makeFixture();
+		const artifactsA = fixture.transcriptPath.slice(0, -".jsonl".length);
+		fs.mkdirSync(artifactsA, { mode: 0o700 });
+		const sourceLog = path.join(artifactsA, "3.bash.log");
+		const sourceMarker = path.join(artifactsA, ".artifact-id-9");
+		await Bun.write(sourceLog, "discovery-denied cross-scope output", { mode: 0o600 });
+		await Bun.write(sourceMarker, "", { mode: 0o600 });
+		await Bun.write(path.join(artifactsA, "next-id"), "42", { mode: 0o600 });
+		await backdate(sourceLog, 90);
+		await backdate(sourceMarker, 90);
+		await backdate(fixture.transcriptPath, 5);
+		writeSession(fixture.scope, "newest-source", fixture.cwd);
+		const prepared = await publishPrepared(fixture, 2);
+		expect(prepared.receipt.state).toBe("prepared");
+		expect(prepared.receipt.artifactPlan?.directory).not.toBeNull();
+		const cwdB = path.join(fixture.root, "workspace-b");
+		fs.mkdirSync(cwdB, { mode: 0o700 });
+		const scopeB = managedScope(fixture.agentDir, fixture.sessionsRoot, cwdB);
+		const sessionBId = `gc-owner-free-${crypto.randomUUID()}`;
+		const transcriptBPath = writeSession(scopeB, sessionBId, cwdB);
+		await backdate(transcriptBPath, 90);
+		const artifactsB = transcriptBPath.slice(0, -".jsonl".length);
+		fs.mkdirSync(artifactsB, { mode: 0o700 });
+		const ordinaryLog = path.join(artifactsB, "3.bash.log");
+		await Bun.write(ordinaryLog, "expired sibling output", { mode: 0o600 });
+		await backdate(ordinaryLog, 90);
+		const retained = path.join(artifactsB, "retained-output");
+		const originalArtifactsAStat = fs.lstatSync(artifactsA, { bigint: true });
+		fs.renameSync(artifactsA, retained);
+		writeSession(scopeB, "newest-session", cwdB);
+		const nonstandard = path.join(fixture.sessionsRoot, "renamed-scope-with-internal-protocol");
+		fs.mkdirSync(nonstandard, { mode: 0o700 });
+		const deniedInternal = path.resolve(path.join(nonstandard, MANAGED_INTERNAL_DIRECTORY));
+		const transcriptA = fs.readFileSync(fixture.transcriptPath);
+		const transcriptB = fs.readFileSync(transcriptBPath);
+		const ordinaryBytes = fs.readFileSync(ordinaryLog);
+		const owner = snapshotTree(fixture.ownerPath);
+		const movedBefore = snapshotTree(retained);
+		const scopeABefore = snapshotTree(fixture.scope.directoryPath);
+		const scopeBBefore = snapshotTree(scopeB.directoryPath);
+		const journalA = journalRecords(fixture.scope.directoryPath);
+		const journalB = journalRecords(scopeB.directoryPath);
+		expect(journalA.map(entry => entry.record.state)).toEqual(["prepared"]);
+		expect(journalB).toEqual([]);
+		const originalLstat = fs.lstatSync.bind(fs);
+		let denied = 0;
+		const lstat = vi.spyOn(fs, "lstatSync").mockImplementation(((pathname: fs.PathLike, options?: unknown) => {
+			if (path.resolve(String(pathname)) === deniedInternal) {
+				denied++;
+				throw Object.assign(new Error("EACCES: permission denied, lstat"), { code: "EACCES" });
+			}
+			return originalLstat(pathname, options as never);
+		}) as typeof fs.lstatSync);
+		const report = await runGc(fixture, prune);
+		lstat.mockRestore();
+		expect(denied).toBeGreaterThan(0);
+		expect(report.errors.length).toBeGreaterThan(0);
+		const movedStat = fs.lstatSync(retained, { bigint: true });
+		expect(movedStat.dev).toBe(originalArtifactsAStat.dev);
+		expect(movedStat.ino).toBe(originalArtifactsAStat.ino);
+		const sessionRecord = report.surfaces.sessions.records.find(item => item.path === transcriptBPath);
+		expect(sessionRecord?.action).toBe("keep");
+		expect(sessionRecord?.reason).toContain("retirement_journal_protected");
+		const ordinaryRecord = report.surfaces.artifacts.records.find(item => item.path === ordinaryLog);
+		expect(ordinaryRecord?.action).toBe("keep");
+		expect(ordinaryRecord?.reason).toContain("retirement_journal_protected");
+		expect(report.totals.failed).toBe(0);
+		expect(fs.existsSync(artifactsA)).toBe(false);
+		expect(snapshotTree(retained)).toEqual(movedBefore);
+		expect(fs.existsSync(path.join(retained, ".artifact-id-9"))).toBe(true);
+		expect(await Bun.file(path.join(retained, "next-id")).text()).toBe("42");
+		expect(await Bun.file(path.join(retained, "3.bash.log")).text()).toBe("discovery-denied cross-scope output");
+		expect(fs.existsSync(ordinaryLog)).toBe(true);
+		expect(fs.readFileSync(ordinaryLog)).toEqual(ordinaryBytes);
+		expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcriptA);
+		expect(fs.readFileSync(transcriptBPath)).toEqual(transcriptB);
+		expect(snapshotTree(fixture.scope.directoryPath)).toEqual(scopeABefore);
+		expect(snapshotTree(scopeB.directoryPath)).toEqual(scopeBBefore);
+		expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
+		expect(journalRecords(fixture.scope.directoryPath)).toEqual(journalA);
+		expect(journalRecords(scopeB.directoryPath)).toEqual(journalB);
+	});
+
+	it.each([
+		false,
+		true,
+	])("journal combined: withholds an expired cross-scope session after A's receipts role is renamed to saved-receipts and A's prepared tree is moved under B's retained-output (prune: %s)", async prune => {
+		const fixture = makeFixture();
+		const artifactsA = fixture.transcriptPath.slice(0, -".jsonl".length);
+		fs.mkdirSync(artifactsA, { mode: 0o700 });
+		const sourceLog = path.join(artifactsA, "3.bash.log");
+		const sourceMarker = path.join(artifactsA, ".artifact-id-9");
+		await Bun.write(sourceLog, "renamed-role prepared cross-scope output", { mode: 0o600 });
+		await Bun.write(sourceMarker, "", { mode: 0o600 });
+		await Bun.write(path.join(artifactsA, "next-id"), "42", { mode: 0o600 });
+		await backdate(sourceLog, 90);
+		await backdate(sourceMarker, 90);
+		await backdate(fixture.transcriptPath, 90);
+		writeSession(fixture.scope, "newest-source", fixture.cwd);
+		const prepared = await publishPrepared(fixture, 2);
+		expect(prepared.receipt.state).toBe("prepared");
+		expect(prepared.receipt.artifactPlan?.directory).not.toBeNull();
+		const cwdB = path.join(fixture.root, "workspace-b");
+		fs.mkdirSync(cwdB, { mode: 0o700 });
+		const scopeB = managedScope(fixture.agentDir, fixture.sessionsRoot, cwdB);
+		const sessionBId = `gc-owner-free-${crypto.randomUUID()}`;
+		const transcriptBPath = writeSession(scopeB, sessionBId, cwdB);
+		await backdate(transcriptBPath, 90);
+		const artifactsB = transcriptBPath.slice(0, -".jsonl".length);
+		fs.mkdirSync(artifactsB, { mode: 0o700 });
+		const ordinaryLog = path.join(artifactsB, "3.bash.log");
+		await Bun.write(ordinaryLog, "expired sibling output", { mode: 0o600 });
+		await backdate(ordinaryLog, 90);
+		const artifactsBStat = fs.lstatSync(artifactsB, { bigint: true });
+		const retained = path.join(artifactsB, "retained-output");
+		const originalArtifactsAStat = fs.lstatSync(artifactsA, { bigint: true });
+		fs.renameSync(artifactsA, retained);
+		writeSession(scopeB, "newest-session", cwdB);
+		const internal = path.join(fixture.scope.directoryPath, MANAGED_INTERNAL_DIRECTORY);
+		const receipts = path.join(internal, MANAGED_RECEIPTS_DIRECTORY);
+		const savedReceipts = path.join(internal, "saved-receipts");
+		fs.renameSync(receipts, savedReceipts);
+		const transcriptA = fs.readFileSync(fixture.transcriptPath);
+		const transcriptB = fs.readFileSync(transcriptBPath);
+		const ordinaryBytes = fs.readFileSync(ordinaryLog);
+		const owner = snapshotTree(fixture.ownerPath);
+		const movedBefore = snapshotTree(retained);
+		const scopeABefore = snapshotTree(fixture.scope.directoryPath);
+		const scopeBBefore = snapshotTree(scopeB.directoryPath);
+		const journalA = journalRecords(fixture.scope.directoryPath);
+		const journalB = journalRecords(scopeB.directoryPath);
+		expect(journalA.map(entry => entry.record.state)).toEqual(["prepared"]);
+		expect(journalB).toEqual([]);
+		const report = await runGc(fixture, prune);
+		const movedStat = fs.lstatSync(retained, { bigint: true });
+		expect(movedStat.dev).toBe(originalArtifactsAStat.dev);
+		expect(movedStat.ino).toBe(originalArtifactsAStat.ino);
+		expect(fs.lstatSync(artifactsB, { bigint: true }).ino).toBe(artifactsBStat.ino);
+		const sessionRecordA = report.surfaces.sessions.records.find(item => item.path === fixture.transcriptPath);
+		expect(sessionRecordA?.action).toBe("keep");
+		expect(sessionRecordA?.reason).toContain("retirement_journal_protected");
+		const sessionRecordB = report.surfaces.sessions.records.find(item => item.path === transcriptBPath);
+		expect(sessionRecordB?.action).toBe("keep");
+		expect(sessionRecordB?.reason).toContain("retirement_journal_protected");
+		const ordinaryRecord = report.surfaces.artifacts.records.find(item => item.path === ordinaryLog);
+		expect(ordinaryRecord?.action).toBe("keep");
+		expect(ordinaryRecord?.reason).toContain("retirement_journal_protected");
+		expect(report.totals.failed).toBe(0);
+		expect(fs.existsSync(artifactsA)).toBe(false);
+		expect(snapshotTree(retained)).toEqual(movedBefore);
+		expect(fs.existsSync(path.join(retained, ".artifact-id-9"))).toBe(true);
+		expect(await Bun.file(path.join(retained, "next-id")).text()).toBe("42");
+		expect(await Bun.file(path.join(retained, "3.bash.log")).text()).toBe("renamed-role prepared cross-scope output");
+		expect(fs.existsSync(ordinaryLog)).toBe(true);
+		expect(fs.readFileSync(ordinaryLog)).toEqual(ordinaryBytes);
+		expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcriptA);
+		expect(fs.readFileSync(transcriptBPath)).toEqual(transcriptB);
+		expect(snapshotTree(fixture.scope.directoryPath)).toEqual(scopeABefore);
+		expect(snapshotTree(scopeB.directoryPath)).toEqual(scopeBBefore);
+		expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
+		expect(journalRecords(fixture.scope.directoryPath)).toEqual(journalA);
 		expect(journalRecords(scopeB.directoryPath)).toEqual(journalB);
 	});
 });

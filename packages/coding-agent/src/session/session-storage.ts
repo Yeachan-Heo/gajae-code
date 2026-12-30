@@ -5673,7 +5673,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			if (fence) {
 				for (const entry of observedArtifactsTree.entries) {
 					fence.observe(entry.relativePath);
-					if (entry.dev !== observedArtifactsTree.rootDev || entry.ino !== observedArtifactsTree.rootIno)
+					if (entry.kind === "directory" && entry.relativePath !== "")
 						fence.observeIdentity(entry.dev, entry.ino, true);
 				}
 				if (fence.reason) throw new SessionDeleteVerificationError("artifacts", fence.reason);
@@ -5798,6 +5798,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 					...ownerResultFields(),
 				};
 			}
+			fence?.recordRemoval(transcriptPath, artifactStat);
 		}
 		if (!artifactsRemoved) {
 			if (process.platform !== "win32") {
