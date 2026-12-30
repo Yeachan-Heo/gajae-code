@@ -2276,6 +2276,44 @@ describe("Spotlight security and route regressions", () => {
 		}
 	}, 30_000);
 
+	test("redacts CRLF-delimited secrets normalized by Bash output sanitization before Spotlight egress", async () => {
+		const secret = "-----BEGIN PRIVATE KEY-----\r\nc3BlY3RsdW1LZXktMTIzNDU2Nzg5MA==\r\n-----END PRIVATE KEY-----";
+		const marker = "c3BlY3RsdW1LZXktMTIzNDU2Nzg5MA==";
+		const previousSecret = process.env.SPOTLIGHT_TEST_CRLF_KEY;
+		process.env.SPOTLIGHT_TEST_CRLF_KEY = secret;
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-bash-crlf-secret-"));
+		const secretPath = path.join(root, "key.txt");
+		await Bun.write(secretPath, `${secret}\n`);
+		try {
+			const server = scoringServer();
+			const settings = Settings.isolated({
+				"secrets.enabled": true,
+				"spotlight.enabled": true,
+				"spotlight.url": server.url,
+				"spotlight.timeoutMs": 1_000,
+				"spotlight.minBytes": 100,
+				"tools.bashOutputTailBytes": 1024,
+				"tools.artifactSpillThreshold": 100_000,
+				"tools.maxInlineResultBytes": 100_000,
+			});
+			try {
+				const command = `seq 1 120 | awk '{printf "row %04d payload padding padding padding\\n", $1}'; cat '${secretPath}'; seq 122 241 | awk '{printf "row %04d needle payload padding padding\\n", $1}'`;
+				const { result } = await runBashModelPath(command, settings);
+				expect(result.shaping?.kind).toBe("spotlight");
+				expect(server.requests.length).toBeGreaterThan(0);
+				const outbound = JSON.stringify(server.requests);
+				expect(outbound).not.toContain(marker);
+				expect(outbound).not.toContain("PRIVATE KEY");
+			} finally {
+				await settings.close();
+			}
+		} finally {
+			if (previousSecret === undefined) delete process.env.SPOTLIGHT_TEST_CRLF_KEY;
+			else process.env.SPOTLIGHT_TEST_CRLF_KEY = previousSecret;
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
 	test("updates Search displayContent to the shaped Spotlight output", async () => {
 		const server = scoringServer();
 		const lines = Array.from({ length: 260 }, (_, i) =>

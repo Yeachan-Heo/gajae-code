@@ -1,3 +1,4 @@
+import { sanitizeText } from "@gajae-code/utils";
 import { type ExcerptSecretRange, findExcerptSecretRanges } from "../session/internal/mask-excerpt-secrets";
 import type { SecretEntry } from "./obfuscator";
 import { compileSecretRegex } from "./regex";
@@ -54,9 +55,19 @@ function redactMatchPreservingLines(match: string): string {
  * saved artifacts.
  */
 export function createLinePreservingSecretRedactor(entries: readonly SecretEntry[]): LinePreservingSecretRedactor {
-	const plain = entries
-		.filter(entry => entry.type === "plain" && entry.content.length > 0)
-		.map(entry => entry.content);
+	const plain: string[] = [];
+	const seenPlain = new Set<string>();
+	for (const entry of entries) {
+		if (entry.type !== "plain" || entry.content.length === 0) continue;
+		// Captured output passes through sanitizeText before outbound redaction, so a
+		// configured secret (for example a CRLF private key) can reach the redactor in
+		// a normalized form that no longer matches the literal configured value.
+		for (const value of [entry.content, sanitizeText(entry.content)]) {
+			if (value.length === 0 || seenPlain.has(value)) continue;
+			seenPlain.add(value);
+			plain.push(value);
+		}
+	}
 	const regexes = entries
 		.filter(entry => entry.type === "regex")
 		.map(entry => compileSecretRegex(entry.content, entry.flags));
