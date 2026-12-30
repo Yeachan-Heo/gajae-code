@@ -1245,4 +1245,131 @@ describe("worktree isolation helpers", () => {
 		expect(await fs.readFile(path.join(repo, "first.txt"), "utf8")).toBe("applied\n");
 		expect(await fs.readdir(repo)).not.toContain("second.txt");
 	});
+
+	it("effect receipt: reports remaining branch refs when cancellation stops cleanup mid-loop", async () => {
+		const { repo } = await createGitRepo();
+		const commitSha = await runGit(repo, ["rev-parse", "HEAD"]);
+		const first = "gjc/task/CleanFirst";
+		const second = "gjc/task/CleanSecond";
+		await runGit(repo, ["branch", first, commitSha]);
+		await runGit(repo, ["branch", second, commitSha]);
+		const stop = new AbortController();
+		const remove = gitUtils.ref.tryDelete;
+		vi.spyOn(gitUtils.ref, "tryDelete").mockImplementation(async (...args) => {
+			const deleted = await remove(...args);
+			stop.abort();
+			return deleted;
+		});
+
+		const cleanup = await cleanupTaskBranches(
+			repo,
+			[
+				{ branchName: first, commitSha },
+				{ branchName: second, commitSha },
+			],
+			undefined,
+			stop.signal,
+		);
+
+		expect(cleanup.removed).toEqual([first]);
+		expect(cleanup.preserved).toHaveLength(1);
+		expect(cleanup.preserved[0]?.branchName).toBe(second);
+		expect(cleanup.preserved[0]?.reason).toContain("Operation aborted");
+		await expect(runGit(repo, ["rev-parse", "--verify", `refs/heads/${first}`])).rejects.toThrow();
+		expect(await runGit(repo, ["rev-parse", `refs/heads/${second}`])).toBe(commitSha);
+	});
+
+	it("effect receipt: reports abnormal stash push marker and OID without applying task branches", async () => {
+		const { baseBranch, repo } = await createGitRepo();
+		const taskBranch = "task/abnormal-stash";
+		await runGit(repo, ["checkout", "-b", taskBranch]);
+		await fs.writeFile(path.join(repo, "task.txt"), "must not apply\n");
+		await runGit(repo, ["add", "task.txt"]);
+		await runGit(repo, ["commit", "-m", "task change"]);
+		await runGit(repo, ["checkout", baseBranch]);
+		await fs.writeFile(path.join(repo, "merged.txt"), "dirty change\n");
+		await fs.writeFile(path.join(repo, "partial.txt"), "untracked original\n");
+
+		const realSpawn = Bun.spawn.bind(Bun);
+		let failedPush = false;
+		vi.spyOn(Bun, "spawn").mockImplementation(((command: string[], options?: Record<string, unknown>) => {
+			if (
+				!failedPush &&
+				Array.isArray(command) &&
+				command[0] === "git" &&
+				typeof options?.cwd === "string" &&
+				options.cwd === repo &&
+				command.includes("stash") &&
+				command.includes("push")
+			) {
+				failedPush = true;
+				const child = realSpawn(command, options as never);
+				return {
+					stdout: child.stdout,
+					stderr: child.stderr,
+					exited: child.exited.then(async () => {
+						await fs.writeFile(path.join(repo, "partial.txt"), "leftover after abnormal cleanup\n");
+						return 1;
+					}),
+				};
+			}
+			return realSpawn(command, options as never);
+		}) as unknown as typeof Bun.spawn);
+
+		const result = await mergeTaskBranches(repo, [{ branchName: taskBranch, taskId: "abnormal" }]);
+
+		const unverified = result.stashUnverified;
+		if (!unverified?.oid) throw new Error("expected abnormal stash evidence with OID");
+		expect(result.merged).toEqual([]);
+		expect(result.failed).toEqual([taskBranch]);
+		expect(unverified.marker).toMatch(/^gjc-stash-owner:/);
+		expect(unverified.oid).toBe(await runGit(repo, ["rev-parse", "refs/stash"]));
+		expect(result.conflict).toContain(unverified.marker);
+		expect(result.conflict).toContain(unverified.oid);
+		const listed = await runGit(repo, ["stash", "list", "--format=%H %s"]);
+		expect(listed).toContain(unverified.oid);
+		expect(listed).toContain(unverified.marker);
+		expect(await fs.readFile(path.join(repo, "merged.txt"), "utf8")).toBe("base version\n");
+		expect(await fs.readFile(path.join(repo, "partial.txt"), "utf8")).toBe("leftover after abnormal cleanup\n");
+		await expect(fs.stat(path.join(repo, "task.txt"))).rejects.toThrow();
+	});
+
+	it("effect receipt: returns pre-merge cancellation with stash restore failure", async () => {
+		const { baseBranch, repo } = await createGitRepo();
+		const taskBranch = "task/premerge-cancel";
+		await runGit(repo, ["checkout", "-b", taskBranch]);
+		await fs.writeFile(path.join(repo, "task.txt"), "must not apply\n");
+		await runGit(repo, ["add", "task.txt"]);
+		await runGit(repo, ["commit", "-m", "task change"]);
+		await runGit(repo, ["checkout", baseBranch]);
+		await fs.writeFile(path.join(repo, "merged.txt"), "local uncommitted\n");
+
+		const stop = new AbortController();
+		const realPush = gitUtils.stash.push;
+		vi.spyOn(gitUtils.stash, "push").mockImplementation(async (cwd, message, options = {}) => {
+			const pushed = await realPush(cwd, message, options);
+			await fs.writeFile(path.join(repo, "merged.txt"), "concurrent local edit\n");
+			stop.abort();
+			return pushed;
+		});
+
+		const result = await mergeTaskBranches(
+			repo,
+			[{ branchName: taskBranch, taskId: "premerge" }],
+			undefined,
+			stop.signal,
+		);
+
+		expect(result.merged).toEqual([]);
+		expect(result.failed).toEqual([taskBranch]);
+		expect(result.conflict).toContain("Operation aborted before merge");
+		expect(result.conflict).toContain("stash restore");
+		expect(result.restoreConflict).toContain("stash restore");
+		const stashEntries = (await runGit(repo, ["stash", "list", "--format=%H %s"])).split("\n");
+		const ourEntries = stashEntries.filter(line => line.includes("gjc-task-merge"));
+		expect(ourEntries).toHaveLength(1);
+		const ourOid = ourEntries[0]!.split(" ")[0]!;
+		expect(result.stashPreserved?.oid).toBe(ourOid);
+		await expect(fs.stat(path.join(repo, "task.txt"))).rejects.toThrow();
+	});
 });

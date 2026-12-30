@@ -3215,10 +3215,25 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 							}
 						}
 
-						// Clean up merged branches (keep failed ones for manual resolution)
-						if (changesApplied && !signal?.aborted) {
-							this.#assertOwner();
-							await cleanupTaskBranches(repoRoot, branchEntries, this.#assertOwner, signal);
+						// Separate temporary branch cleanup from confirmed application
+						// receipts: cleanup failure or cancellation must not downgrade
+						// branches that already applied, and only remaining refs are
+						// reported for manual removal.
+						if (changesApplied && branchEntries.length > 0) {
+							let cleanup: Awaited<ReturnType<typeof cleanupTaskBranches>> | undefined;
+							let cleanupError: string | undefined;
+							try {
+								cleanup = await cleanupTaskBranches(repoRoot, branchEntries, this.#assertOwner, signal);
+							} catch (err) {
+								cleanupError = err instanceof Error ? err.message : String(err);
+							}
+							const remaining = cleanup?.preserved ?? [];
+							if (remaining.length > 0) {
+								const refs = remaining.map(entry => `${entry.branchName} (${entry.reason})`).join(", ");
+								mergeSummary += `\n\n<system-notification>Applied task branches remain in the repository because cleanup did not remove them: ${refs}.</system-notification>`;
+							} else if (cleanupError) {
+								mergeSummary += `\n\n<system-notification>Applied task branches were persisted but temporary branch cleanup failed: ${cleanupError}. Remaining temporary branch refs may require manual removal.</system-notification>`;
+							}
 						}
 					} else {
 						// Patch mode: combine and apply only successful task patches. Failed/interrupted patches remain recovery-only.

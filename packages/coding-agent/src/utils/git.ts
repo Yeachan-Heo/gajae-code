@@ -123,6 +123,12 @@ export interface StashUnverified {
 	readonly marker: string;
 	readonly message: string;
 	readonly reason: string;
+	/**
+	 * Stash OID proven by the ownership marker even when `git stash push`
+	 * exited abnormally after publishing the entry. The working tree may be
+	 * partially cleaned, so callers must not automatically re-apply this entry.
+	 */
+	readonly oid?: string;
 }
 
 export type StashPushResult = StashEntry | false | StashUnverified;
@@ -1738,7 +1744,9 @@ export const stash = {
 	 * Stash working tree + index changes. Returns the created entry with its exact
 	 * oid and unique marker, false only when no new entry was created and that
 	 * absence was proven by a successful list plus unchanged refs/stash, or a
-	 * recovery marker when creation could not be confirmed.
+	 * recovery marker when creation could not be confirmed. When `git stash push`
+	 * exits abnormally after publishing an entry, the marker result still carries
+	 * the proven OID and failure reason for manual recovery without re-applying.
 	 */
 	async push(cwd: string, message?: string, options: StashPushOptions = {}): Promise<StashPushResult> {
 		ensureAvailable();
@@ -1748,7 +1756,17 @@ export const stash = {
 		const marker = `gjc-stash-owner:${randomUUID()}`;
 		const stashMessage = message ? `${message} ${marker}` : marker;
 		const args = ["stash", "push", "--include-untracked", "-m", stashMessage];
-		await runEffect(cwd, args);
+		let pushFailure: string | undefined;
+		try {
+			await runEffect(cwd, args);
+		} catch (err) {
+			pushFailure =
+				err instanceof GitCommandError
+					? err.result.stderr.trim() || err.message
+					: err instanceof Error
+						? err.message
+						: String(err);
+		}
 		let entries: StashListEntry[] | undefined;
 		let listFailure: string | undefined;
 		try {
@@ -1756,27 +1774,56 @@ export const stash = {
 		} catch (err) {
 			listFailure = err instanceof Error ? err.message : String(err);
 		}
-		const currentStash = await ref.resolve(cwd, "refs/stash");
+		let currentStash: string | null;
+		let resolveFailure: string | undefined;
+		try {
+			currentStash = await ref.resolve(cwd, "refs/stash");
+		} catch (err) {
+			if (!pushFailure) throw err;
+			resolveFailure = err instanceof Error ? err.message : String(err);
+			currentStash = null;
+		}
+		const abnormalReason = (oid: string, cause: string): string =>
+			`stash push failed after creating stash entry ${oid}: ${cause}; working-tree cleanup may be incomplete, so the entry was not re-applied`;
 		if (entries) {
 			const owned = entries.find(entry => entry.subject.includes(marker));
 			if (owned && previousStash !== owned.oid) {
+				if (pushFailure) {
+					return {
+						oid: owned.oid,
+						marker,
+						message: stashMessage,
+						reason: abnormalReason(owned.oid, pushFailure),
+					};
+				}
 				return { oid: owned.oid, marker, message: stashMessage };
 			}
 			// Proven no-op: the list succeeded without a new marker and the stash ref did not move.
-			if (currentStash === previousStash) return false;
+			if (!pushFailure && currentStash === previousStash) return false;
 		}
 		if (currentStash && currentStash !== previousStash) {
 			const subject = await stashSubject(cwd, currentStash);
 			if (subject?.includes(marker)) {
+				if (pushFailure) {
+					return {
+						oid: currentStash,
+						marker,
+						message: stashMessage,
+						reason: abnormalReason(currentStash, pushFailure),
+					};
+				}
 				return { oid: currentStash, marker, message: stashMessage };
 			}
 		}
+		const evidenceReason = listFailure
+			? `stash list failed: ${listFailure}`
+			: resolveFailure
+				? `refs/stash lookup failed: ${resolveFailure}`
+				: `could not match ownership marker in stash evidence (refs/stash ${currentStash ?? "absent"} vs previous ${previousStash ?? "absent"})`;
 		return {
 			marker,
 			message: stashMessage,
-			reason: listFailure
-				? `stash list failed: ${listFailure}`
-				: `could not match ownership marker in stash evidence (refs/stash ${currentStash ?? "absent"} vs previous ${previousStash ?? "absent"})`,
+			reason: pushFailure ? `stash push failed: ${pushFailure}; ${evidenceReason}` : evidenceReason,
 		};
 	},
 	/** Pop the most recent stash entry, optionally restoring its staged state. */

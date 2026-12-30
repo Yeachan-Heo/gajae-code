@@ -597,7 +597,7 @@ export interface MergeBranchResult {
 	stashPreserved?: { oid: string; message: string };
 	/** Failure restoring this call's stashed changes; reported even beside another conflict. */
 	restoreConflict?: string;
-	/** Stash push could not be proven; no cherry-pick ran and this marker identifies the entry. */
+	/** Stash push could not be proven or exited abnormally; no cherry-pick ran and this identifies the entry. */
 	stashUnverified?: StashUnverified;
 }
 
@@ -625,15 +625,19 @@ export async function mergeTaskBranches(
 			: await git.stash.push(repoRoot, "gjc-task-merge");
 	let stashEntry: StashEntry | undefined;
 	if (pushedStash) {
-		if (!("oid" in pushedStash)) {
+		if ("reason" in pushedStash) {
 			logger.warn("Stash push could not be verified; blocking task merge before any cherry-pick", {
 				marker: pushedStash.marker,
+				oid: pushedStash.oid,
 				reason: pushedStash.reason,
 			});
+			const recovery = pushedStash.oid
+				? `Recovery marker: ${pushedStash.marker}; stash OID: ${pushedStash.oid}`
+				: `Recovery marker: ${pushedStash.marker}`;
 			return {
 				merged: [],
 				failed: branches.map(branch => branch.branchName),
-				conflict: `Stash push could not be verified; no task branches were cherry-picked. Recovery marker: ${pushedStash.marker} (${pushedStash.reason}).`,
+				conflict: `Stash push did not complete cleanly; no task branches were cherry-picked. ${recovery} (${pushedStash.reason}).`,
 				stashUnverified: pushedStash,
 			};
 		}
@@ -660,15 +664,14 @@ export async function mergeTaskBranches(
 				};
 				break;
 			}
-			if (signal?.aborted && merged.length) {
+			if (signal?.aborted) {
 				conflictResult = {
 					merged,
 					failed: branches.slice(merged.length).map(branch => branch.branchName),
-					conflict: "Operation aborted after partial merge",
+					conflict: merged.length > 0 ? "Operation aborted after partial merge" : "Operation aborted before merge",
 				};
 				break;
 			}
-			throwIfAborted(signal);
 			try {
 				await git.cherryPick(repoRoot, commitSha ?? branchName);
 			} catch (err) {
@@ -737,41 +740,73 @@ export async function mergeTaskBranches(
 	return result;
 }
 
+export interface TaskBranchCleanupResult {
+	/** Branch refs removed by this cleanup call. */
+	removed: string[];
+	/** Branch refs left in place, with the reason cleanup did not remove them. */
+	preserved: Array<{ branchName: string; reason: string }>;
+}
+
 /**
  * Clean up temporary task branches. A branch is deleted only while its ref
  * still points at the commit this process produced; refs for branches created
  * elsewhere or moved by another writer are preserved for manual recovery.
+ * Cancellation or ownership loss stops further deletion and reports only the
+ * remaining refs instead of throwing away a completed cleanup report.
  */
 export async function cleanupTaskBranches(
 	repoRoot: string,
 	branches: readonly { branchName: string; commitSha?: string }[],
 	assertOwner?: () => void,
 	signal?: AbortSignal,
-): Promise<void> {
+): Promise<TaskBranchCleanupResult> {
+	const removed: string[] = [];
+	const preserved: Array<{ branchName: string; reason: string }> = [];
+	let stopReason: string | undefined;
 	for (const { branchName: branch, commitSha: expectedRef } of branches) {
-		const branchRef = `refs/heads/${branch}`;
+		if (stopReason) {
+			preserved.push({ branchName: branch, reason: stopReason });
+			continue;
+		}
 		if (!expectedRef) {
 			logger.warn("cleanupTaskBranches: preserving branch without recorded ownership", {
 				branch,
 				repoRoot,
 			});
+			preserved.push({ branchName: branch, reason: "commit ownership was not recorded" });
 			continue;
 		}
-		assertOwner?.();
-		throwIfAborted(signal);
+		const branchRef = `refs/heads/${branch}`;
 		try {
+			assertOwner?.();
+			throwIfAborted(signal);
 			const deleted = await retireTaskBranch(repoRoot, branchRef, expectedRef, assertOwner, signal);
 			if (!deleted) {
 				logger.warn("cleanupTaskBranches: branch ref moved; preserving for manual recovery", {
 					branch,
 					expectedRef,
 				});
+				preserved.push({ branchName: branch, reason: "branch ref moved or is checked out" });
+			} else {
+				removed.push(branch);
 			}
-		} catch {
+		} catch (err) {
+			const reason = err instanceof Error ? err.message : String(err);
 			logger.warn("cleanupTaskBranches: failed to conditionally delete branch ref; preserving", {
 				branch,
 				expectedRef,
+				reason,
 			});
+			preserved.push({ branchName: branch, reason });
+			// Stop mutating refs once authority or cancellation has changed; mark
+			// every later branch as a remaining ref in the cleanup report.
+			try {
+				assertOwner?.();
+				throwIfAborted(signal);
+			} catch (authorityErr) {
+				stopReason = authorityErr instanceof Error ? authorityErr.message : String(authorityErr);
+			}
 		}
 	}
+	return { removed, preserved };
 }

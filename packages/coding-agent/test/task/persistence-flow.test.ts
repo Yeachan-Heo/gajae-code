@@ -448,6 +448,35 @@ describe("isolated task persistence recovery", () => {
 		expect(resultText).not.toContain("Branch merge failed");
 	});
 
+	it("effect receipt: keeps applied branch results separate from remaining branch-ref cleanup", async () => {
+		mockIsolation();
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => makeResult(options.id, 0));
+		vi.spyOn(worktreeModule, "commitToBranch").mockImplementation(async (_dir, _baseline, taskId) => ({
+			branchName: `gjc/task/${taskId}`,
+			nestedPatches: [],
+		}));
+		vi.spyOn(worktreeModule, "captureDeltaPatch").mockResolvedValue({ rootPatch: "", nestedPatches: [] });
+		vi.spyOn(worktreeModule, "mergeTaskBranches").mockResolvedValue({
+			merged: ["gjc/task/AppliedTwo"],
+			failed: [],
+		});
+		const cleanup = vi.spyOn(worktreeModule, "cleanupTaskBranches").mockResolvedValue({
+			removed: [],
+			preserved: [{ branchName: "gjc/task/AppliedTwo", reason: "Operation aborted" }],
+		});
+
+		const resultText = await runTask(await TaskTool.create(createSession("branch")), [task("AppliedTwo")]);
+
+		expect(cleanup).toHaveBeenCalledTimes(1);
+		expect(resultText).toContain("Merged 1 branch: gjc/task/AppliedTwo");
+		expect(resultText).toContain("<status>completed</status>");
+		expect(resultText).not.toContain("changes were not persisted to the owner worktree");
+		expect(resultText).not.toContain("merge failed");
+		expect(resultText).toContain(
+			"Applied task branches remain in the repository because cleanup did not remove them: gjc/task/AppliedTwo (Operation aborted).",
+		);
+	});
+
 	it("nested patch custody guard: keeps merged commit, unapplied nested patches, and stash restore conflict distinct", async () => {
 		mockIsolation();
 		vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(makeResult("NestedRestoreConflict", 0));
@@ -836,7 +865,7 @@ describe("isolated task persistence recovery", () => {
 			nestedPatches: [],
 		}));
 		vi.spyOn(worktreeModule, "captureDeltaPatch").mockResolvedValue({ rootPatch: "", nestedPatches: [] });
-		vi.spyOn(worktreeModule, "cleanupTaskBranches").mockResolvedValue();
+		vi.spyOn(worktreeModule, "cleanupTaskBranches").mockResolvedValue({ removed: [], preserved: [] });
 		const owned = { oid: "a".repeat(40), marker: "owner", message: "gjc-task-merge owner" };
 		const stashPush = vi.spyOn(git.stash, "push").mockResolvedValue(owned);
 		const restore = vi.spyOn(git.stash, "restoreOwned").mockResolvedValue({ applied: true, dropped: true });
