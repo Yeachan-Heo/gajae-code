@@ -74,8 +74,48 @@ function fakeGjcScript(options: {
 	].join("\n");
 }
 
+const DAEMON_RUNTIME = {
+	mode: "compiled",
+	execPath: "/usr/local/bin/gjc",
+	reloadPicksUpSourceEdits: false,
+} as const;
+
+function daemonStatus(kind: string, configured: boolean, health: string) {
+	return {
+		kind,
+		configured,
+		health,
+		runtime: { ...DAEMON_RUNTIME },
+	};
+}
+
+function daemonResult(kind: string, ok: boolean, configured: boolean, beforeHealth: string, afterHealth: string) {
+	return {
+		kind,
+		action: "stop",
+		ok,
+		before: daemonStatus(kind, configured, beforeHealth),
+		after: daemonStatus(kind, configured, afterHealth),
+	};
+}
+
+// v0.24.1 daemon stop --json success output is the raw DaemonOperationResult array.
+function daemonStopOutputResult(
+	kind: string,
+	ok: boolean,
+	configured: boolean,
+	beforeHealth: string,
+	afterHealth: string,
+) {
+	return {
+		...daemonResult(kind, ok, configured, beforeHealth, afterHealth),
+		message: ok ? `stopped ${kind} daemon` : `${kind} notifications are not configured`,
+		warnings: [],
+	};
+}
+
 // Legacy candidate without retire-only: it supports update-recovery and emits
-// the public daemon error envelope that the installer must parse per provider.
+// the v0.24.1 public daemon error envelope that the installer must parse per provider.
 function legacyCandidateScript(options: {
 	version: string;
 	logPrefix?: string;
@@ -88,7 +128,15 @@ function legacyCandidateScript(options: {
 	const logPrefix = options.logPrefix ?? "";
 	const statusJson =
 		options.statusJson ??
-		'[{"kind":"telegram","configured":false,"health":"not_configured"},{"kind":"discord","configured":false,"health":"not_configured"},{"kind":"slack","configured":false,"health":"not_configured"}]';
+		JSON.stringify(
+			[
+				daemonStatus("telegram", false, "not_configured"),
+				daemonStatus("discord", false, "not_configured"),
+				daemonStatus("slack", false, "not_configured"),
+			],
+			null,
+			2,
+		);
 	const statusExit = options.statusExit ?? 0;
 	const stopExit = options.stopExit ?? 1;
 	const recovery = options.recoveryFails ? "exit 1" : "exit 0";
@@ -116,18 +164,63 @@ function legacyCandidateScript(options: {
 	].join("\n");
 }
 
-function daemonMixedErrorEnvelope(partialResults: Array<Record<string, unknown>>): string {
+function daemonMixedErrorEnvelope(
+	partialResults: Array<Record<string, unknown>>,
+	errorCode = "daemon_mixed",
+): string {
+	const targets = partialResults.map(result => ({
+		kind: result.kind,
+		outcome: result.ok === true ? "applied" : "unknown",
+	}));
+	const outcomeCertainty = targets.every(target => target.outcome === "applied")
+		? "applied"
+		: targets.every(target => target.outcome === "not-applied")
+			? "not-applied"
+			: "unknown";
+	const nextSteps: Array<{
+		description: string;
+		disruption: string;
+		requiresConfirmation: boolean;
+		executable?: string;
+		argv?: string[];
+	}> = (["telegram", "discord", "slack"] as const).flatMap(kind => {
+		const matches = targets.filter(target => target.kind === kind);
+		if (matches.length === 0) return [];
+		const outcome = matches.every(target => target.outcome === "applied")
+			? "applied"
+			: matches.every(target => target.outcome === "not-applied")
+				? "not-applied"
+				: "unknown";
+		return [
+			{
+				description: `${kind}: outcome ${outcome}. Inspect this target; do not replay a successful mutation.`,
+				disruption: "none",
+				requiresConfirmation: false,
+				executable: "gjc",
+				argv: ["daemon", "status", kind],
+			},
+		];
+	});
+	if (outcomeCertainty === "unknown") {
+		nextSteps.push({
+			description: "The operation outcome is unknown. Reconcile available evidence and do not blindly retry.",
+			disruption: "none",
+			requiresConfirmation: false,
+		});
+	}
 	return JSON.stringify({
 		schema: "gjc.command-error",
 		version: 1,
 		ok: false,
 		command: ["daemon", "stop"],
 		error: {
-			kind: "daemon_mixed",
-			proof: "unknown",
-			code: "daemon_mixed",
+			code: errorCode,
+			category: "operation",
 			message: "Some daemon targets failed. Do not repeat mutations that already succeeded.",
-			steps: [],
+			retryability: "unknown",
+			outcomeCertainty,
+			references: [],
+			nextSteps,
 			partialResults,
 		},
 		omittedOptional: [],
@@ -135,16 +228,6 @@ function daemonMixedErrorEnvelope(partialResults: Array<Record<string, unknown>>
 		evidence: { status: "inline" },
 		continuation: null,
 	});
-}
-
-function daemonResult(kind: string, ok: boolean, configured: boolean, beforeHealth: string, afterHealth: string) {
-	return {
-		kind,
-		action: "stop",
-		ok,
-		before: { kind, configured, health: beforeHealth },
-		after: { kind, configured, health: afterHealth },
-	};
 }
 
 interface Sandbox {
@@ -1196,12 +1279,85 @@ exec "${realMv}" "$@"
 		expect(calls).not.toContain("old:update update-recovery");
 	});
 
+	test("fresh install accepts the real v0.24.1 daemon_mixed envelope when all providers are unconfigured", async () => {
+		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
+		const stopJson = daemonMixedErrorEnvelope([
+			daemonResult("telegram", false, false, "not_configured", "not_configured"),
+			daemonResult("discord", false, false, "not_configured", "not_configured"),
+			daemonResult("slack", false, false, "not_configured", "not_configured"),
+		]);
+		const payload = legacyCandidateScript({ version: VERSION, logPrefix: "new:", stopJson });
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"], { GJC_FAKE_GJC_LOG: invocationLog });
+		expect(result.exitCode).toBe(0);
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(true);
+		const calls = fs.readFileSync(invocationLog, "utf8").trim().split("\n");
+		expect(calls).toContain("new:daemon stop --all --force --json");
+		expect(calls).toContain("new:update update-recovery");
+	});
+
+	test("legacy pre-publish stop refuses a missing provider in the daemon_mixed envelope", async () => {
+		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
+		const stopJson = daemonMixedErrorEnvelope([
+			daemonResult("telegram", false, false, "not_configured", "not_configured"),
+			daemonResult("discord", false, false, "not_configured", "not_configured"),
+		]);
+		const payload = legacyCandidateScript({ version: VERSION, logPrefix: "new:", stopJson });
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"], { GJC_FAKE_GJC_LOG: invocationLog });
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain("pre-update daemon retirement failed");
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
+		const calls = fs.readFileSync(invocationLog, "utf8").trim().split("\n");
+		expect(calls).toContain("new:daemon stop --all --force --json");
+		expect(calls).not.toContain("new:update update-recovery");
+	});
+
+	test("legacy pre-publish stop refuses an unknown error code in the command-error envelope", async () => {
+		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
+		const stopJson = daemonMixedErrorEnvelope(
+			[
+				daemonResult("telegram", false, false, "not_configured", "not_configured"),
+				daemonResult("discord", false, false, "not_configured", "not_configured"),
+				daemonResult("slack", false, false, "not_configured", "not_configured"),
+			],
+			"operation_failed",
+		);
+		const payload = legacyCandidateScript({ version: VERSION, logPrefix: "new:", stopJson });
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"], { GJC_FAKE_GJC_LOG: invocationLog });
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain("pre-update daemon retirement failed");
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
+		const calls = fs.readFileSync(invocationLog, "utf8").trim().split("\n");
+		expect(calls).toContain("new:daemon stop --all --force --json");
+		expect(calls).not.toContain("new:update update-recovery");
+	});
+
 	test("legacy pre-publish zero-exit success must prove stopped final health before publication", async () => {
 		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
 		const stopped = JSON.stringify([
-			daemonResult("telegram", true, true, "running", "stopped"),
-			daemonResult("discord", true, false, "not_configured", "not_configured"),
-			daemonResult("slack", true, false, "not_configured", "not_configured"),
+			daemonStopOutputResult("telegram", true, true, "running", "stopped"),
+			daemonStopOutputResult("discord", true, false, "not_configured", "not_configured"),
+			daemonStopOutputResult("slack", true, false, "not_configured", "not_configured"),
 		]);
 		const payload = legacyCandidateScript({
 			version: VERSION,
@@ -1226,9 +1382,9 @@ exec "${realMv}" "$@"
 	test("legacy pre-publish zero-exit stop rejects a final running daemon state", async () => {
 		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
 		const stillLive = JSON.stringify([
-			daemonResult("telegram", true, true, "running", "running"),
-			daemonResult("discord", true, false, "not_configured", "not_configured"),
-			daemonResult("slack", true, false, "not_configured", "not_configured"),
+			daemonStopOutputResult("telegram", true, true, "running", "running"),
+			daemonStopOutputResult("discord", true, false, "not_configured", "not_configured"),
+			daemonStopOutputResult("slack", true, false, "not_configured", "not_configured"),
 		]);
 		const payload = legacyCandidateScript({
 			version: VERSION,
@@ -1307,9 +1463,9 @@ exec "${realMv}" "$@"
 		fs.writeFileSync(oldRuntime, fakeGjcScript({ version: "0.8.1", logPrefix: "old:" }));
 		fs.chmodSync(oldRuntime, 0o755);
 		const stopped = JSON.stringify([
-			daemonResult("telegram", true, true, "running", "stopped"),
-			daemonResult("discord", true, false, "not_configured", "not_configured"),
-			daemonResult("slack", true, false, "not_configured", "not_configured"),
+			daemonStopOutputResult("telegram", true, true, "running", "stopped"),
+			daemonStopOutputResult("discord", true, false, "not_configured", "not_configured"),
+			daemonStopOutputResult("slack", true, false, "not_configured", "not_configured"),
 		]);
 		const payload = legacyCandidateScript({
 			version: VERSION,
@@ -1412,11 +1568,15 @@ exec "${realMv}" "$@"
 			daemonResult("discord", false, false, "not_configured", "not_configured"),
 			daemonResult("slack", false, false, "not_configured", "not_configured"),
 		]);
-		const activeStatus = JSON.stringify([
-			{ kind: "telegram", configured: true, health: "running" },
-			{ kind: "discord", configured: false, health: "not_configured" },
-			{ kind: "slack", configured: false, health: "not_configured" },
-		]);
+		const activeStatus = JSON.stringify(
+			[
+				daemonStatus("telegram", true, "running"),
+				daemonStatus("discord", false, "not_configured"),
+				daemonStatus("slack", false, "not_configured"),
+			],
+			null,
+			2,
+		);
 		const payload = legacyCandidateScript({
 			version: VERSION,
 			logPrefix: "new:",

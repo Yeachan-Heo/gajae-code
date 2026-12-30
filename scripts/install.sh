@@ -825,7 +825,7 @@ legacy_daemon_stop_only_unconfigured_failures() {
     compact=$(printf '%s' "$1" | tr -d ' \t\r\n')
     printf '%s' "$compact" | grep -q '"schema":"gjc.command-error"' || return 1
     printf '%s' "$compact" | grep -q '"ok":false' || return 1
-    printf '%s' "$compact" | grep -q '"kind":"daemon_mixed"' || return 1
+    printf '%s' "$compact" | grep -q '"code":"daemon_mixed"' || return 1
     printf '%s' "$compact" | grep -q '"partialResults":\[' || return 1
     action_count=$(printf '%s' "$compact" | grep -o '"action":"stop"' | wc -l | tr -d ' ')
     [ "$action_count" -eq 3 ] || return 1

@@ -322,60 +322,76 @@ describe.skipIf(!powershell)("install.ps1 binary publish", () => {
 			"$json = Get-Content -Raw $env:GJC_TEST_STOP_JSON",
 			"if (Test-LegacyDaemonStopOnlyUnconfigured -StopOutput $json) { 'ACCEPT' } else { 'REJECT' }",
 		].join("\n");
+		const runtime = {
+			mode: "compiled",
+			execPath: "C:\\Program Files\\gjc\\gjc.exe",
+			reloadPicksUpSourceEdits: false,
+		};
+		const status = (kind: string, configured: boolean, health: string) => ({
+			kind,
+			configured,
+			health,
+			runtime,
+		});
+		const result = (kind: string, ok: boolean, before: object, after: object) => ({
+			kind,
+			action: "stop",
+			ok,
+			before,
+			after,
+		});
+		const envelope = (partialResults: object[], errorCode = "daemon_mixed") => ({
+			schema: "gjc.command-error",
+			version: 1,
+			ok: false,
+			command: ["daemon", "stop"],
+			error: {
+				code: errorCode,
+				category: "operation",
+				message: "Some daemon targets failed. Do not repeat mutations that already succeeded.",
+				retryability: "unknown",
+				outcomeCertainty: "unknown",
+				references: [],
+				nextSteps: [],
+				partialResults,
+			},
+			omittedOptional: [],
+			complete: true,
+			evidence: { status: "inline" },
+			continuation: null,
+		});
+		const unconfiguredResults = [
+			result("telegram", false, status("telegram", false, "not_configured"), status("telegram", false, "not_configured")),
+			result("discord", false, status("discord", false, "not_configured"), status("discord", false, "not_configured")),
+			result("slack", false, status("slack", false, "not_configured"), status("slack", false, "not_configured")),
+		];
 		const unconfiguredJson = path.join(dir, "unconfigured.json");
-		await Bun.write(
-			unconfiguredJson,
-			JSON.stringify({
-				schema: "gjc.command-error",
-				error: {
-					kind: "daemon_mixed",
-					partialResults: [
-						{ kind: "telegram", action: "stop", ok: true },
-						{
-							kind: "discord",
-							action: "stop",
-							ok: false,
-							before: { kind: "discord", configured: false, health: "not_configured" },
-						},
-						{
-							kind: "slack",
-							action: "stop",
-							ok: false,
-							before: { kind: "slack", configured: false, health: "not_configured" },
-						},
-					],
-				},
-			}),
-		);
+		await Bun.write(unconfiguredJson, JSON.stringify(envelope(unconfiguredResults)));
 		const unconfigured = await runPowershell(script, { GJC_TEST_STOP_JSON: unconfiguredJson });
 		expect(unconfigured.stdout).toContain("ACCEPT");
 
 		const configuredJson = path.join(dir, "configured.json");
 		await Bun.write(
 			configuredJson,
-			JSON.stringify({
-				schema: "gjc.command-error",
-				error: {
-					kind: "daemon_mixed",
-					partialResults: [
-						{ kind: "telegram", action: "stop", ok: true },
-						{
-							kind: "discord",
-							action: "stop",
-							ok: false,
-							before: { kind: "discord", configured: true, health: "running" },
-						},
-						{
-							kind: "slack",
-							action: "stop",
-							ok: false,
-							before: { kind: "slack", configured: false, health: "not_configured" },
-						},
-					],
-				},
-			}),
+			JSON.stringify(
+				envelope([
+					result("telegram", false, status("telegram", false, "not_configured"), status("telegram", false, "not_configured")),
+					result("discord", false, status("discord", true, "running"), status("discord", true, "running")),
+					result("slack", false, status("slack", false, "not_configured"), status("slack", false, "not_configured")),
+				]),
+			),
 		);
 		const configured = await runPowershell(script, { GJC_TEST_STOP_JSON: configuredJson });
 		expect(configured.stdout).toContain("REJECT");
+
+		const missingJson = path.join(dir, "missing.json");
+		await Bun.write(missingJson, JSON.stringify(envelope(unconfiguredResults.slice(0, 2))));
+		const missing = await runPowershell(script, { GJC_TEST_STOP_JSON: missingJson });
+		expect(missing.stdout).toContain("REJECT");
+
+		const unknownCodeJson = path.join(dir, "unknown-code.json");
+		await Bun.write(unknownCodeJson, JSON.stringify(envelope(unconfiguredResults, "operation_failed")));
+		const unknownCode = await runPowershell(script, { GJC_TEST_STOP_JSON: unknownCodeJson });
+		expect(unknownCode.stdout).toContain("REJECT");
 	}, 60_000);
 });

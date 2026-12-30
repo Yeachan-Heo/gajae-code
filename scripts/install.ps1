@@ -791,7 +791,7 @@ function Test-LegacyDaemonStopOnlyUnconfigured {
         $parsed = $StopOutput | ConvertFrom-Json
         if ($parsed.schema -ne "gjc.command-error") { return $false }
         if (-not $parsed.complete) { return $false }
-        if (-not $parsed.error -or $parsed.error.kind -ne "daemon_mixed") { return $false }
+        if (-not $parsed.error -or $parsed.error.code -ne "daemon_mixed") { return $false }
         $results = @($parsed.error.partialResults)
         if ($results.Count -eq 0) { return $false }
         return (Test-LegacyDaemonStopResultsRetired -Results $results)
