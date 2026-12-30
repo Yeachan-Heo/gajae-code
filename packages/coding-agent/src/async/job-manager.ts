@@ -367,6 +367,8 @@ interface ResumeQueueEntry {
 }
 
 export interface AsyncJobManagerOptions {
+	/** @internal Capture transcript authority independently of endpoint routing. */
+	captureArtifactOwner?: () => () => boolean;
 	onJobComplete: (jobId: string, text: string, job?: AsyncJob) => void | Promise<void>;
 	maxRunningJobs?: number;
 	retentionMs?: number;
@@ -824,6 +826,7 @@ export class AsyncJobManager {
 	readonly #monitorTombstones = new Map<string, MonitorTombstone>();
 	readonly #outputRetentionBytes = DEFAULT_JOB_OUTPUT_RETENTION_BYTES;
 	readonly #onJobComplete: AsyncJobManagerOptions["onJobComplete"];
+	readonly #captureArtifactOwner: AsyncJobManagerOptions["captureArtifactOwner"];
 	readonly #awaitedOwners = new Map<string | undefined, { barrier: AwaitedJobs; canWake: () => boolean }>();
 	readonly #maxRunningJobs: number;
 	#pendingAdmissions = 0;
@@ -841,6 +844,7 @@ export class AsyncJobManager {
 	readonly #subagentControlIdentity = crypto.randomUUID();
 	#subagentControlSeq = 0;
 	#artifactScope = Symbol("artifact-endpoint");
+	#isArtifactOwnerCurrent?: () => boolean;
 	#subagentControlScopeSeq = 0;
 	#subagentControlScope = `${this.#subagentControlIdentity}:scope:0`;
 	readonly #terminalEvents = new Map<string, TerminalEvent>();
@@ -1178,6 +1182,7 @@ export class AsyncJobManager {
 
 	constructor(options: AsyncJobManagerOptions) {
 		this.#onJobComplete = options.onJobComplete;
+		this.#captureArtifactOwner = options.captureArtifactOwner;
 		this.#maxRunningJobs = Math.max(1, Math.floor(options.maxRunningJobs ?? DEFAULT_MAX_RUNNING_JOBS));
 		this.#retentionMs = Math.max(0, Math.floor(options.retentionMs ?? DEFAULT_RETENTION_MS));
 		this.#maxDeadLetterOverflowOwners = Math.max(
@@ -1248,6 +1253,10 @@ export class AsyncJobManager {
 			throw new OwnerSubagentShutdownError();
 		}
 		if (this.#registrationClosed) throw new Error("Async job manager is shutting down");
+		// A transcript may already have changed while the endpoint is still waiting
+		// for MCP retirement. Never mix registrations on the two sides of that gap.
+		if (this.#isArtifactOwnerCurrent && !this.#isArtifactOwnerCurrent()) this.rotateArtifactScope();
+		this.#isArtifactOwnerCurrent ??= this.#captureArtifactOwner?.();
 		const admissionToken = options?.admissionToken;
 		if (admissionToken) {
 			if (!this.#consumeAdmission(admissionToken)) throw new Error("Invalid or expired job admission token");
@@ -1571,20 +1580,24 @@ export class AsyncJobManager {
 	/** @internal A different transcript may share the routing key and retain its control facade. */
 	rotateArtifactScope(): void {
 		this.#artifactScope = Symbol("artifact-endpoint");
+		this.#isArtifactOwnerCurrent = undefined;
 	}
 
 	/** @internal Restore output rights after a verified transcript rollback. Any
 	 * control facade invalidated by rekeying stays retired. */
-	captureArtifactScopeRollback(endpointId: string, rekeys: boolean): () => void {
+	captureArtifactScopeRollback(endpointId: string): ((rekeyed: boolean) => void) | undefined {
+		if (!this.#isArtifactOwnerCurrent?.()) return undefined;
 		const scope = this.#artifactScope;
 		const sequence = this.#subagentControlScopeSeq;
-		return () => {
+		return rekeyed => {
 			if (
 				!this.#registrationClosed &&
 				!this.#disposed &&
-				this.#subagentControlScopeSeq === sequence + (rekeys ? 2 : 0) &&
+				this.#subagentControlScopeSeq === sequence + (rekeyed ? 2 : 0) &&
 				AsyncJobManager.forEndpoint(endpointId) === this
 			) {
+				// Rollback restores the same transcript under a new manager generation.
+				this.#isArtifactOwnerCurrent = this.#captureArtifactOwner?.();
 				this.#artifactScope = scope;
 			}
 		};
@@ -1592,7 +1605,8 @@ export class AsyncJobManager {
 
 	/** A pending delivery can outlive the endpoint that registered its job. */
 	isCurrentEndpointJob(job: AsyncJob): boolean {
-		return this.#executionsByJob.get(job)?.artifactScope === this.#artifactScope;
+		const execution = this.#executionsByJob.get(job);
+		return execution?.artifactScope === this.#artifactScope && (this.#isArtifactOwnerCurrent?.() ?? true);
 	}
 
 	#subagentControlFailure(

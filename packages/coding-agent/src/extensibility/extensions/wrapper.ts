@@ -140,7 +140,9 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			input: params as Record<string, unknown>,
 		};
 		// Emit tool_call event - extensions can block execution
+		let assertOwner: (() => void) | undefined;
 		if (this.runner.hasHandlers("tool_call")) {
+			assertOwner = this.runner.captureSessionOwnerGuard();
 			try {
 				const callResult = (await this.runner.emitToolCall(toolCallEvent, scope, {
 					signal,
@@ -174,6 +176,9 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				throw new Error(`Extension rewrote tool input into invalid arguments: ${err.message}`, { cause: err });
 			}
 		}
+
+		// A hook may await across a cold fork; reject stale ownership before dispatch.
+		assertOwner?.();
 
 		// Execute the actual tool
 		let result: AgentToolResult<TDetails>;

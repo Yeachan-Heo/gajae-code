@@ -22,6 +22,7 @@ import type { WorkflowGateEmitter } from "../../modes/shared/agent-wire/workflow
 import { type Theme, theme } from "../../modes/theme/theme";
 import type { AttemptRecordStore } from "../../session/attempt-record-store";
 import { createReadonlySessionManager, type SessionManager } from "../../session/session-manager";
+import { ToolError } from "../../tools/tool-errors";
 import {
 	attenuateFunctionHookGrant,
 	cloneFunctionHookDataStrict,
@@ -658,6 +659,25 @@ export class ExtensionRunner {
 		for (const listener of this.#errorListeners) {
 			listener(error);
 		}
+	}
+
+	/** Capture the committed session owner for work that awaits before tool dispatch. */
+	captureSessionOwnerGuard(): () => void {
+		const manager = this.#getSessionManager();
+		const generation = manager.getSessionIdentityGeneration();
+		const id = manager.getSessionId();
+		const file = manager.getSessionFile();
+		return () => {
+			const current = this.#getSessionManager();
+			if (
+				current !== manager ||
+				current.getSessionIdentityGeneration() !== generation ||
+				current.getSessionId() !== id ||
+				current.getSessionFile() !== file
+			) {
+				throw new ToolError("Tool session owner changed");
+			}
+		};
 	}
 
 	hasHandlers(eventType: string): boolean {

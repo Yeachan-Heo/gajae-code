@@ -20520,24 +20520,6 @@ export class AgentSession {
 		});
 	}
 
-	/** @internal In-place identity changes can precede the job endpoint rekey.
-	 * History-only work (including compaction) does not change artifact ownership. */
-	get isArtifactOwnerChanging(): boolean {
-		if (this.#sessionTransitionCommitted) return false;
-		switch (this.#sessionTransitionKind) {
-			case "new-session":
-			case "restart-from-audit":
-			case "switch-session":
-			case "fresh-audit-recovery":
-			case "handoff":
-			case "branch":
-			case "fork":
-				return true;
-			default:
-				return false;
-		}
-	}
-
 	/** MCP control admission fences mutations but does not replace the session's read identity. */
 	get isMcpControlActive(): boolean {
 		return this.#sessionTransitionKind === "mcp-control" && !this.#handoffTransitionActive;
@@ -43685,7 +43667,7 @@ export class AgentSession {
 			let pendingRecoveredDefaultChain: { entries: readonly string[]; model: Model<Api> } | undefined;
 			let transitionCleanupCommitted = false;
 			let sessionIdentityRekeyed = false;
-			let restoreArtifactScope: (() => void) | undefined;
+			let restoreArtifactScope: ((rekeyed: boolean) => void) | undefined;
 			let exactRetirement: PreparedExactMcpRetirement | undefined = conventionalRetirement;
 			let exactOwnershipChanged = switchingToDifferentSession;
 
@@ -43702,6 +43684,14 @@ export class AgentSession {
 					: undefined;
 				if (conventionalRetirement && !conventionalRetirement.canCommit())
 					throw new Error("Session MCP reset ownership changed before session switch load");
+				const previousEndpoint = this.#asyncJobEndpointId(
+					previousSessionState.sessionId,
+					previousSessionState.sessionFile,
+				);
+				const jobs = this.#ownedAsyncJobManager ?? AsyncJobManager.instance();
+				if (jobs && AsyncJobManager.forEndpoint(previousEndpoint) === jobs) {
+					restoreArtifactScope = jobs.captureArtifactScopeRollback(previousEndpoint);
+				}
 				assertAuditIdentity();
 				await switchManager().setSessionFile(sessionPath, {
 					deferEphemeralArtifactRetirement: switchingToDifferentSession,
@@ -43727,15 +43717,6 @@ export class AgentSession {
 				// re-register the manager under it so post-transition lineage
 				// bindings resolve and owned aborts classify in the successor
 				// session (review thread P1).
-				const previousEndpoint = this.#asyncJobEndpointId(
-					previousSessionState.sessionId,
-					previousSessionState.sessionFile,
-				);
-				const jobs = this.#ownedAsyncJobManager ?? AsyncJobManager.instance();
-				if (jobs && AsyncJobManager.forEndpoint(previousEndpoint) === jobs) {
-					const target = this.#asyncJobEndpointId(this.sessionManager.getSessionId(), loadedSessionFile);
-					restoreArtifactScope = jobs.captureArtifactScopeRollback(previousEndpoint, previousEndpoint !== target);
-				}
 				this.#rekeyJobManagerForSessionIdentity(previousSessionState.sessionId, previousSessionState.sessionFile, {
 					retirePredecessorRegistrations: false,
 				});
@@ -44463,7 +44444,7 @@ export class AgentSession {
 				) {
 					revokeExactMcpControls(this);
 				} else {
-					if (sessionIdentityRekeyed) restoreArtifactScope?.();
+					restoreArtifactScope?.(sessionIdentityRekeyed && successorEndpointId !== predecessorEndpointId);
 					// A fallback can leave retry intent only in memory, without a chain marker.
 					this.#sessionLocalModelSelection = previousSessionLocalModelSelection;
 					if (stagedSessionAgentModelRevision !== undefined) {

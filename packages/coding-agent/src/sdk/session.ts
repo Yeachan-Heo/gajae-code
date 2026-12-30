@@ -3575,6 +3575,17 @@ async function createRegisteredSession(
 			backgroundJobsEnabled && !options.parentTaskPrefix
 				? new AsyncJobManager({
 						maxRunningJobs: asyncMaxJobs,
+						captureArtifactOwner: () => {
+							// In-place adoption can change the transcript before MCP retirement
+							// finishes and before the router moves. A cancellable hook does neither.
+							const token = getArtifactOwnerToken();
+							const id = getToolSessionManager().getSessionId();
+							const generation = getToolSessionManager().getSessionIdentityGeneration();
+							return () =>
+								getArtifactOwnerToken() === token &&
+								getToolSessionManager().getSessionId() === id &&
+								getToolSessionManager().getSessionIdentityGeneration() === generation;
+						},
 						onJobComplete: async (jobId, result, job) => {
 							if (!session) return;
 							// Mandated boundary comment (corrected turn semantics):
@@ -3627,10 +3638,7 @@ async function createRegisteredSession(
 							// An unowned job may survive a fork. Keep its ordinary preview, but
 							// never write it into the successor or attach a predecessor reference.
 							const owner = getToolSessionManager();
-							const canPublish = () =>
-								job !== undefined &&
-								asyncJobManager!.isCurrentEndpointJob(job) &&
-								!session.isArtifactOwnerChanging;
+							const canPublish = () => job !== undefined && asyncJobManager!.isCurrentEndpointJob(job);
 							const allowArtifact = !deniedOwnedDelivery && canPublish();
 							let formattedResult = await formatAsyncResultForFollowUp(owner, result, allowArtifact);
 							if (allowArtifact && (!canPublish() || owner !== getToolSessionManager())) {
