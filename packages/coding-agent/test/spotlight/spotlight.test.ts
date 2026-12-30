@@ -6,6 +6,7 @@ import type { AgentTool, AgentToolContext, AgentToolResult } from "@gajae-code/a
 import { estimateTextTokensHeuristic } from "@gajae-code/agent-core/compaction";
 import { z } from "@gajae-code/ai";
 import type { AssistantMessage, UserMessage } from "@gajae-code/ai/core";
+import type { GrepResult, grep as grepFn } from "@gajae-code/natives";
 import { Settings } from "../../src/config/settings";
 import { type BashResult, executeBash, setShellFactoryForTests } from "../../src/exec/bash-executor";
 import { getSettingsForTab } from "../../src/modes/components/settings-defs";
@@ -39,6 +40,7 @@ import {
 	saveMaskedSpotlightArtifact,
 	wrapToolWithMetaNotice,
 } from "../../src/tools/output-meta";
+import { SearchTool } from "../../src/tools/search";
 
 interface WireBody {
 	model: string;
@@ -1840,6 +1842,95 @@ describe("Spotlight security and route regressions", () => {
 		} finally {
 			if (previous === undefined) delete process.env.SPOTLIGHT_MULTILINE_KEY;
 			else process.env.SPOTLIGHT_MULTILINE_KEY = previous;
+		}
+	});
+
+	test("masks multiline secrets in formatted Search results before Spotlight scoring", async () => {
+		const multiline = "-----BEGIN PRIVATE KEY-----\nsecret-line-1234567890\n-----END PRIVATE KEY-----";
+		const previous = process.env.SPOTLIGHT_SEARCH_MULTILINE_KEY;
+		process.env.SPOTLIGHT_SEARCH_MULTILINE_KEY = multiline;
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-search-multiline-"));
+		try {
+			await Bun.write(path.join(root, "target.txt"), "needle\n");
+			const server = scoringServer();
+			const settings = Settings.isolated({
+				"search.contextBefore": 0,
+				"search.contextAfter": 0,
+				"secrets.enabled": true,
+				"spotlight.enabled": true,
+				"spotlight.url": server.url,
+				"spotlight.timeoutMs": 1_000,
+				"spotlight.minBytes": 100,
+				"tools.artifactSpillThreshold": 100_000,
+				"tools.maxInlineResultBytes": 100_000,
+			});
+			const secretLines = multiline.split("\n");
+			const contextBefore = Array.from({ length: 99 }, (_, index) => {
+				const lineNumber = index + 1;
+				const line =
+					lineNumber >= 41 && lineNumber <= 43
+						? secretLines[lineNumber - 41]!
+						: `context ${String(lineNumber).padStart(3, "0")} padding padding padding padding`;
+				return { lineNumber, line };
+			});
+			const contextAfter = Array.from({ length: 80 }, (_, index) => {
+				const lineNumber = 101 + index;
+				return {
+					lineNumber,
+					line: `tail ${String(lineNumber).padStart(3, "0")} padding padding padding padding padding`,
+				};
+			});
+			const grep: typeof grepFn = async (): Promise<GrepResult> => ({
+				matches: [
+					{
+						path: "target.txt",
+						lineNumber: 100,
+						line: "needle payload padding padding padding padding",
+						contextBefore,
+						contextAfter,
+					},
+				],
+				totalMatches: 1,
+				filesWithMatches: 1,
+				filesSearched: 1,
+				limitReached: false,
+			});
+			const session: ToolSession = {
+				cwd: root,
+				hasUI: false,
+				getSessionFile: () => null,
+				getSessionSpawns: () => "*",
+				settings,
+			};
+			const manager = SessionManager.inMemory();
+			const context = {
+				settings,
+				sessionManager: createReadonlySessionManager(manager),
+			} as unknown as AgentToolContext;
+			const result = await wrapToolWithMetaNotice(new SearchTool(session, { grep })).execute(
+				"multiline-search-gutter-call",
+				{ pattern: "needle", paths: ["."] },
+				undefined,
+				undefined,
+				context,
+			);
+			const shaping = (result.details as { meta?: { shaping?: SpotlightShapingMeta } } | undefined)?.meta?.shaping;
+			expect(shaping).toBeTruthy();
+			const requestJson = JSON.stringify(server.requests);
+			expect(requestJson).not.toContain("secret-line-1234567890");
+			expect(requestJson).not.toContain("BEGIN PRIVATE KEY");
+			expect(requestJson).not.toContain("END PRIVATE KEY");
+			const visibleText = textOf(result);
+			expect(visibleText).not.toContain("secret-line-1234567890");
+			expect(visibleText).not.toContain("BEGIN PRIVATE KEY");
+			const artifactPath = await manager.getArtifactPath(shaping!.artifactId);
+			const artifactText = await Bun.file(artifactPath!).text();
+			expect(artifactText).not.toContain("secret-line-1234567890");
+			expect(artifactText).not.toContain("BEGIN PRIVATE KEY");
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+			if (previous === undefined) delete process.env.SPOTLIGHT_SEARCH_MULTILINE_KEY;
+			else process.env.SPOTLIGHT_SEARCH_MULTILINE_KEY = previous;
 		}
 	});
 

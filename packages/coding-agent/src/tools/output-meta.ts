@@ -1680,7 +1680,10 @@ async function wrappedExecute(
 			throwIfAborted(signal);
 		}
 		const run = () => originalExecute.call(this, toolCallId, params, signal, onUpdate, context);
-		let result = plainSecrets ? await runWithOutputRedaction(plainSecrets, run) : await run();
+		let result =
+			plainSecrets || artifactMasker
+				? await runWithOutputRedaction(plainSecrets ?? [], run, artifactMasker)
+				: await run();
 
 		const spotlightConfig = settings ? resolveSpotlightConfig(settings) : undefined;
 		let spotlightSource: string | undefined;

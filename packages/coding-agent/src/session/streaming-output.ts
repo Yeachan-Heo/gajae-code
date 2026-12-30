@@ -83,16 +83,30 @@ const COLUMN_CAP_BATCH_CHARS = 64 * 1024;
 // Pressure-flush live output rather than retaining an unbounded throttle window.
 const CHUNK_FLUSH_CHARS = 64 * 1024;
 
-const outputPlainSecrets = new AsyncLocalStorage<readonly string[]>();
+interface OutputRedactionScope {
+	plainSecrets: readonly string[];
+	redact?: (text: string) => string;
+}
 
-/** Run `fn` while column caps can see these plain secrets. */
-export function runWithOutputRedaction<T>(plainSecrets: readonly string[], fn: () => T): T {
-	return outputPlainSecrets.run(plainSecrets, fn);
+const outputRedactionScope = new AsyncLocalStorage<OutputRedactionScope>();
+
+/** Run `fn` while column caps can see these plain secrets and tool formatters can redact raw text. */
+export function runWithOutputRedaction<T>(
+	plainSecrets: readonly string[],
+	fn: () => T,
+	redact?: (text: string) => string,
+): T {
+	return outputRedactionScope.run({ plainSecrets, redact }, fn);
+}
+
+/** Get the active redactor from AsyncLocalStorage, if any is set. */
+export function activeOutputRedactor(): ((text: string) => string) | undefined {
+	return outputRedactionScope.getStore()?.redact;
 }
 
 /** Get the active plain secrets from AsyncLocalStorage, if any are set. */
 function activePlainSecrets(): readonly string[] | undefined {
-	const secrets = outputPlainSecrets.getStore();
+	const secrets = outputRedactionScope.getStore()?.plainSecrets;
 	return secrets && secrets.length > 0 ? secrets : undefined;
 }
 
