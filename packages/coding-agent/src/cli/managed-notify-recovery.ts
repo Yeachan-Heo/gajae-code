@@ -5,9 +5,11 @@ import { logger, VERSION } from "@gajae-code/utils";
 import { withFileLock } from "../config/file-lock";
 import { Settings } from "../config/settings";
 import { SessionIndex } from "../sdk/broker/session-index";
+import { verifyChatDaemonOwnerAbsent } from "../sdk/bus/chat-daemon-control";
 import { getNotificationConfig, type NotificationProvider, resolveNotificationProvider } from "../sdk/bus/config";
 import { daemonPaths } from "../sdk/bus/daemon-paths";
 import { withDaemonRecoveryRestartAuthorization } from "../sdk/bus/daemon-recovery-fence";
+import { verifyTelegramDaemonOwnerAbsent } from "../sdk/bus/telegram-daemon";
 import { runDaemonCommand } from "./daemon-cli";
 import { runNotifyCommand } from "./notify-cli";
 
@@ -19,6 +21,7 @@ export interface LegacyNotificationHost {
 export interface ManagedNotifyRecoveryDependencies {
 	settings?: () => Promise<Settings>;
 	stopDaemon?: (settings: Settings) => Promise<void>;
+	verifyRetiredDaemonOwners?: (settings: Settings) => Promise<void>;
 	restartDaemon?: (settings: Settings) => Promise<void>;
 	recoverNotifications?: (settings: Settings) => Promise<void>;
 	inspectLegacyNotificationHosts?: (settings: Settings) => Promise<LegacyNotificationHost[]>;
@@ -57,6 +60,15 @@ async function stopManagedDaemon(settings: Settings): Promise<void> {
 		},
 	);
 	if (failed) throw new Error("daemon stop reported failure");
+}
+
+async function verifyRetiredDaemonOwners(settings: Settings): Promise<void> {
+	if (!(await verifyTelegramDaemonOwnerAbsent({ settings })))
+		throw new Error("telegram daemon ownership is still published or could not be proved absent");
+	for (const kind of ["discord", "slack"] as const) {
+		if (!(await verifyChatDaemonOwnerAbsent({ agentDir: settings.getAgentDir(), kind })))
+			throw new Error(`${kind} daemon ownership is still published or could not be proved absent`);
+	}
 }
 
 async function restartManagedDaemon(settings: Settings): Promise<void> {
@@ -319,6 +331,15 @@ async function executeManagedNotifyRecovery(
 			await run(settings);
 		} catch (error) {
 			throw new Error(`Post-update ${name} failed: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
+	if (options.retireOnly) {
+		try {
+			await (deps.verifyRetiredDaemonOwners ?? verifyRetiredDaemonOwners)(settings);
+		} catch (error) {
+			throw new Error(
+				`Pre-update daemon retirement failed: ${error instanceof Error ? error.message : String(error)}. Retry the update so the persisted recovery intent retires the remaining owner, or stop it with 'gjc daemon stop --force'.`,
+			);
 		}
 	}
 	if (!options.retireOnly) await consumeDaemonRecoveryIntent(settings, observedIntent);

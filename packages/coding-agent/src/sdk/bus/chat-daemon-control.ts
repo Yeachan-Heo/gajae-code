@@ -1298,6 +1298,36 @@ export async function captureChatDaemonOwnerLockLease(lock: string): Promise<Cha
 	}
 }
 
+/**
+ * Prove a chat daemon has no published owner after retirement while holding
+ * the shared startup exclusion, so a start already holding the guard is either
+ * observed as an owner or has finished without publishing.
+ */
+export async function verifyChatDaemonOwnerAbsent(input: { agentDir: string; kind: ChatDaemonKind }): Promise<boolean> {
+	try {
+		return await withDaemonStartupExclusion(input.agentDir, input.kind, async () => {
+			const paths = chatDaemonPaths(input.agentDir, input.kind);
+			if ((await captureChatDaemonOwnerLockLease(paths.lock)).status !== "absent") return false;
+			let raw: string;
+			try {
+				raw = await fs.promises.readFile(paths.state, "utf8");
+			} catch (error) {
+				return (error as NodeJS.ErrnoException).code === "ENOENT";
+			}
+			let state: unknown;
+			try {
+				state = JSON.parse(raw);
+			} catch {
+				return false;
+			}
+			if (isExactPreUpgradeUnavailableChatDaemonState(state)) return state.stoppedAt !== undefined;
+			return hasSafeChatDaemonOwnerShape(state) && state.stoppedAt !== undefined;
+		});
+	} catch {
+		return false;
+	}
+}
+
 /** Convenience wrapper for existing call sites that only need the lease or `undefined` (absent or unreadable alike). */
 async function captureChatDaemonOwnerLockLeaseOrUndefined(lock: string): Promise<ChatDaemonOwnerLockLease | undefined> {
 	const result = await captureChatDaemonOwnerLockLease(lock);
