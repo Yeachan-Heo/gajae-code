@@ -28,7 +28,7 @@ import {
 	PROVIDER_SAFETY_STOP_ADAPTER_CAPABILITY,
 } from "../adapter-internals/provider-safety-stop";
 import { codexToolCanonicalName, codexToolWireName } from "../codex-tools";
-import { modelSupportsAudioInput, modelSupportsCodexVideoFrames } from "../model-thinking";
+import { modelSupportsAudioInput, modelSupportsVideoFrames } from "../model-thinking";
 import { calculateCost, IMAGE_ONLY_CHAT_MESSAGE, isImageOnlyModel } from "../models";
 import { getEnvApiKey } from "../stream";
 import {
@@ -61,7 +61,7 @@ import {
 	normalizeSystemPrompts,
 	sanitizeOpenAIResponsesHistoryItemsForReplay,
 } from "../utils";
-import { hasCodexVideo, projectCodexVideoFrames } from "../utils/codex-video";
+import { hasSampledVideo } from "../utils/codex-video";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import {
 	SERVER_OVERLOADED_PROVIDER_CODE,
@@ -1083,7 +1083,7 @@ async function buildCodexRequestContext(
 	const baseUrl = model.baseUrl || CODEX_BASE_URL;
 	const url = resolveCodexResponsesUrl(baseUrl);
 	const promptCacheKey = normalizeOpenAIResponsesPromptCacheKey(options?.sessionId);
-	const withVideo = hasCodexVideo(model, context);
+	const withVideo = hasSampledVideo(model, context);
 	let transformedBody = await buildTransformedCodexRequestBody(model, context, options);
 	const replacementPayload = await options?.onPayload?.(
 		transformedBody,
@@ -1096,7 +1096,7 @@ async function buildCodexRequestContext(
 	}
 	if (
 		withVideo &&
-		(transformedBody.model !== "gpt-6.3-astra" ||
+		(transformedBody.model !== model.id ||
 			!Array.isArray(transformedBody.tools) ||
 			!transformedBody.tools.some(t => t.type === "function" && t.name === "video_read"))
 	) {
@@ -1109,7 +1109,7 @@ async function buildCodexRequestContext(
 			input: finalizeVideoInput(transformedBody.input, false, {
 				sampledFrames: withVideo,
 				messages: context.messages,
-				audio: transformedBody.model === "gpt-6.3-astra" && modelSupportsAudioInput(model, url),
+				audio: transformedBody.model === model.id && modelSupportsAudioInput(model, url),
 			}),
 		};
 	}
@@ -1213,7 +1213,7 @@ export async function buildTransformedCodexRequestBody(
 	const requestServiceTier = resolveCodexRequestServiceTier(model, options?.serviceTier);
 	if (requestServiceTier) params.service_tier = requestServiceTier;
 	if (context.tools && context.tools.length > 0) {
-		params.tools = convertOpenAICodexResponsesTools(context.tools, model, hasCodexVideo(model, context));
+		params.tools = convertOpenAICodexResponsesTools(context.tools, model, hasSampledVideo(model, context));
 		if (options?.toolChoice) {
 			const resolvedToolChoice = resolveToolChoice(model, options.toolChoice);
 			if (resolvedToolChoice.degraded && resolvedToolChoice.supportSource === "runtime") {
@@ -4305,8 +4305,9 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 		return `${normalizedCallId}|${normalizedItemId}`;
 	};
 
-	const source = hasCodexVideo(model, context) ? projectCodexVideoFrames(context.messages) : context.messages;
-	const transformedMessages = transformMessages(source, model, normalizeToolCallId);
+	const transformedMessages = transformMessages(context.messages, model, normalizeToolCallId, {
+		sampledVideoFrames: hasSampledVideo(model, context),
+	});
 	let msgIndex = 0;
 	// Track call_ids that originated as custom tool calls so paired tool-result
 	// messages can be replayed as `custom_tool_call_output` rather than
@@ -4412,7 +4413,11 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 	flushPendingToolResults();
 
 	return repairOrphanResponsesToolOutputs(
-		finalizeVideoInput(messages, false, { audio: modelSupportsAudioInput(model), messages: context.messages }),
+		finalizeVideoInput(messages, false, {
+			sampledFrames: hasSampledVideo(model, context),
+			audio: modelSupportsAudioInput(model),
+			messages: context.messages,
+		}),
 	);
 }
 
@@ -4469,7 +4474,7 @@ export function convertOpenAICodexResponsesTools(
 ): CodexToolPayload[] {
 	const allowFreeform = supportsFreeformApplyPatchCodex(model);
 	const payloads = tools
-		.filter(tool => tool.name !== "video_read" || (includeVideoFrames && modelSupportsCodexVideoFrames(model)))
+		.filter(tool => tool.name !== "video_read" || (includeVideoFrames && modelSupportsVideoFrames(model)))
 		.map((tool): CodexToolPayload => {
 			if (allowFreeform && tool.customFormat) {
 				return {

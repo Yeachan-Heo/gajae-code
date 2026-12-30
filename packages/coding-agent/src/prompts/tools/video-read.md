@@ -5,7 +5,7 @@ Inspect metadata, frames, and audio segments from videos attached to or read in 
 - Use `action: "metadata"` to read duration, resolution, frame rate, and whether an audio track exists.
 - Use `action: "read"` with `start_seconds` and `end_seconds` to extract a segment.
 - Set `modalities` to `["frames"]`, `["audio"]`, or both. Frames require `frames.fps` and accept optional `crop` and `size`; audio requires the video to have an audio track. Request audio only when hearing the sound is useful and the current model supports audio input; omit `frames` for audio-only reads.
-- On Codex, automatic previews are sparse and visual only; audio is never attached automatically. Use `video_read` to sample the original file between previews, inspect a crop, or retrieve sound explicitly when useful and supported. `modalities` defaults to `["frames"]` and `frames` defaults to `{ "fps": 1 }` when frames are requested. Choose an interval and rate that yield at most 12 frames per call.
+- On image-capable models without native video input, automatic previews are sparse and visual only; audio is never attached automatically and models that do not accept audio are told the sound was not included. Use `video_read` to sample the original file between previews, inspect a crop, or retrieve sound explicitly when useful and supported. `modalities` defaults to `["frames"]` and `frames` defaults to `{ "fps": 1 }` when frames are requested. Choose an interval and rate that yield at most 12 frames per call.
 - Keep requested intervals short and frame rates modest so the inline media budget is not exceeded. If a read reports that it exceeded the limit, retry with a shorter interval or smaller frames.
 </instruction>
 

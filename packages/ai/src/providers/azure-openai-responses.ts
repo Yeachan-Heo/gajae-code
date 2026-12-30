@@ -26,6 +26,7 @@ import type {
 } from "../types";
 import { normalizeSystemPrompts } from "../utils";
 import { createAbortSourceTracker } from "../utils/abort";
+import { hasSampledVideo } from "../utils/codex-video";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { transportFailureFacts } from "../utils/fallback-transport";
 import { finalizeErrorMessage, type RawHttpRequestDump } from "../utils/http-inspector";
@@ -392,7 +393,8 @@ function buildParams(
 	deploymentName: string,
 	resolvedBaseUrl?: string,
 ) {
-	const messages = convertMessages(model, context, true, resolvedBaseUrl);
+	const sampledVideoEnabled = hasSampledVideo(model, context);
+	const messages = convertMessages(model, context, true, resolvedBaseUrl, sampledVideoEnabled);
 
 	const params: AzureOpenAIResponsesSamplingParams = {
 		model: deploymentName,
@@ -404,7 +406,7 @@ function buildParams(
 	applyCommonResponsesSamplingParams(params, options, model.provider);
 
 	if (context.tools) {
-		params.tools = convertTools(context.tools);
+		params.tools = convertTools(context.tools, sampledVideoEnabled);
 		if (options?.toolChoice) {
 			const toolChoice = resolveToolChoice(model, options.toolChoice);
 			if (toolChoice.degraded && toolChoice.supportSource === "runtime") {
@@ -433,9 +435,12 @@ function convertMessages(
 	context: Context,
 	strictResponsesPairing: boolean,
 	resolvedBaseUrl?: string,
+	sampledVideoEnabled = false,
 ): ResponseInput {
 	const messages: ResponseInput = [];
-	const transformedMessages = transformMessages(context.messages, model, normalizeResponsesToolCallIdForTransform);
+	const transformedMessages = transformMessages(context.messages, model, normalizeResponsesToolCallIdForTransform, {
+		sampledVideoFrames: sampledVideoEnabled,
+	});
 	const knownCallIds = new Set<string>();
 
 	const systemPrompts = normalizeSystemPrompts(context.systemPrompt);
@@ -483,9 +488,9 @@ function convertMessages(
 	return messages;
 }
 
-function convertTools(tools: Tool[]): OpenAITool[] {
+function convertTools(tools: Tool[], includeVideoRead = false): OpenAITool[] {
 	return tools
-		.filter(tool => tool.name !== "video_read")
+		.filter(tool => tool.name !== "video_read" || includeVideoRead)
 		.map(tool => ({
 			type: "function",
 			name: tool.name,

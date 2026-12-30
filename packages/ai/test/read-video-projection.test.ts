@@ -218,7 +218,7 @@ describe("read video_file projection", () => {
 		expect(raw.lastIndexOf("function_call_output")).toBeLessThan(raw.indexOf("input_image"));
 	});
 
-	test("keeps Codex read images off other models, providers, proxies, disabled tools and errors", async () => {
+	test("projects read previews for other image-capable models, providers and proxies, but not text-only models, disabled tools and errors", async () => {
 		const reference = makeReference({
 			codexPreview: {
 				durationSeconds: 4,
@@ -238,10 +238,15 @@ describe("read video_file projection", () => {
 		]) {
 			const model = { ...codex, ...overrides } as typeof codex;
 			const body = await buildTransformedCodexRequestBody(model, context, undefined);
-			expect(JSON.stringify(body)).not.toMatch(
-				/base64|input_image|input_video_reference|video_file|sourcePath|secret|private_identity/,
-			);
+			const raw = JSON.stringify(body);
+			expect(raw).toContain(previewFrame);
+			expect(raw).toContain("the sound was not included");
+			expect(raw).not.toMatch(/input_video_reference|video_file|sourcePath|secret|private_identity/);
 		}
+		const textOnly = { ...codex, input: ["text"] } as typeof codex;
+		expect(JSON.stringify(await buildTransformedCodexRequestBody(textOnly, context, undefined))).not.toMatch(
+			/base64|input_image|input_video_reference|video_file|sourcePath|secret|private_identity/,
+		);
 		const disabled = await buildTransformedCodexRequestBody(codex, makeContext(context.messages, []), undefined);
 		expect(JSON.stringify(disabled)).not.toMatch(/base64|input_image|video_file/);
 		expect(JSON.stringify(disabled)).toContain("Read video file");

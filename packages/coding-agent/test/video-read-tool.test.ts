@@ -162,6 +162,7 @@ describe("VideoReadTool", () => {
 		});
 		const audio = await tool.execute("audio", { action: "read", video_id: "clip", modalities: ["audio"] });
 		expect(audio.details?.diagnostic).toContain("Audio is not available");
+		expect(audio.details?.diagnostic).toContain("the sound was not included");
 		const unsupported = new VideoReadTool(createSession(messages, { codexVideoFrames: true, canReadAudio: false }));
 		const mixed = await unsupported.execute("mixed", {
 			action: "read",
@@ -169,6 +170,7 @@ describe("VideoReadTool", () => {
 			modalities: ["frames", "audio"],
 		});
 		expect(mixed.details?.diagnostic).toContain("Audio is not available");
+		expect(mixed.details?.diagnostic).toContain("the sound was not included");
 		expect(JSON.stringify(mixed)).not.toContain("/secret");
 		const missing = await tool.execute("missing", { action: "metadata", video_id: "native" });
 		expect(missing.details?.diagnostic).toContain("no Codex preview");

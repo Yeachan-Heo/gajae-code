@@ -64,6 +64,7 @@ import {
 } from "../types";
 import { normalizeSystemPrompts, sanitizeJsonStrings } from "../utils";
 import { createAbortSourceTracker } from "../utils/abort";
+import { hasSampledVideo } from "../utils/codex-video";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { EMPTY_RESPONSE_PROVIDER_CODE, transportFailureFacts } from "../utils/fallback-transport";
 import { toFirepassWireModelId, toFireworksWireModelId } from "../utils/fireworks-model-id";
@@ -2898,7 +2899,9 @@ export function convertMessages(
 		if (model.provider === "openai") return id.length > 40 ? id.slice(0, 40) : id;
 		return id;
 	};
-	const transformedMessages = transformMessages(context.messages, model, id => normalizeToolCallId(id));
+	const transformedMessages = transformMessages(context.messages, model, id => normalizeToolCallId(id), {
+		sampledVideoFrames: hasSampledVideo(model, context),
+	});
 
 	type ToolCallReplaySlot = { kind: "mapped"; toolCallId: string } | { kind: "dropped" };
 	const remappedToolCallIds = new Map<string, ToolCallReplaySlot[]>();

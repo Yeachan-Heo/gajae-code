@@ -19,6 +19,7 @@ import { scheduler } from "node:timers/promises";
 import {
 	clampThinkingLevelForModel,
 	Effort,
+	modelSupportsVideoFrames,
 	modelSupportsVideoRead,
 	requireSupportedEffort,
 } from "@gajae-code/ai/model-thinking";
@@ -411,6 +412,7 @@ export function buildOpenAiNativeHistory(
 	const input: Array<Record<string, unknown>> = previousReplacementHistory ? [...previousReplacementHistory] : [];
 	const transformedMessages = transformMessages(messages, model, id => normalizeOpenAiCompactionToolCallId(id), {
 		preserveVideoForResponsesReplay: true,
+		sampledVideoFrames: modelSupportsVideoFrames(model),
 	});
 
 	let msgIndex = 0;
@@ -603,7 +605,9 @@ export function buildOpenAiNativeHistory(
 
 	const resolvedBaseUrl =
 		model.provider === "openai" ? resolveOpenAIProviderBaseUrl(model.baseUrl, undefined, undefined) : model.baseUrl;
-	return finalizeVideoInput(input, modelSupportsVideoRead(model, resolvedBaseUrl));
+	return finalizeVideoInput(input, modelSupportsVideoRead(model, resolvedBaseUrl), {
+		sampledFrames: modelSupportsVideoFrames(model),
+	});
 }
 
 // ============================================================================
@@ -693,7 +697,9 @@ export async function requestOpenAiRemoteCompaction(
 		);
 	}
 
-	const finalizedInput = finalizeVideoInput(compactInput, modelSupportsVideoRead(model, endpoint));
+	const finalizedInput = finalizeVideoInput(compactInput, modelSupportsVideoRead(model, endpoint), {
+		sampledFrames: modelSupportsVideoFrames(model),
+	});
 	const request: OpenAiRemoteCompactionRequest = {
 		model: model.id,
 		input: neutralizeResponsesInputControlTokens(

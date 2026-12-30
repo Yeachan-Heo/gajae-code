@@ -1,4 +1,4 @@
-import { modelSupportsCodexVideoFrames } from "../model-thinking";
+import { modelSupportsVideoFrames } from "../model-thinking";
 import type {
 	Context,
 	ImageContent,
@@ -11,9 +11,9 @@ import type {
 import { VideoMediaBudget } from "../video-limits";
 import { readVideoFileOutput } from "./openai-responses-video";
 
-/** Video images only exist in the final Codex request, never as portable image history. */
-export function hasCodexVideo(model: Model, context: Context): boolean {
-	if (!modelSupportsCodexVideoFrames(model) || context.tools?.some(tool => tool.name === "video_read") !== true)
+/** Sampled video images only exist in the final request, never as portable image history. */
+export function hasSampledVideo(model: Model, context: Context): boolean {
+	if (!modelSupportsVideoFrames(model) || context.tools?.some(tool => tool.name === "video_read") !== true)
 		return false;
 	return context.messages.some(message => {
 		if (message.role === "user") {
@@ -57,9 +57,10 @@ export class CodexVideoReplayWindow {
 }
 
 /** Prefer recent samples when a long conversation exceeds the replay window. */
-export function projectCodexVideoFrames(messages: Message[]): Message[] {
+export function projectCodexVideoFrames(messages: Message[], options?: { audio?: boolean }): Message[] {
 	const projected = messages.slice();
 	const replay = new CodexVideoReplayWindow();
+	const includeAudio = options?.audio !== false;
 	function images(frames: VideoReadMediaWireOutput["frames"]): ImageContent[] {
 		if (!frames || !replay.consume(frames)) return [];
 		return frames.map(frame => ({ type: "image", mimeType: "image/jpeg", data: frame.image_url.slice(JPEG.length) }));
@@ -68,7 +69,9 @@ export function projectCodexVideoFrames(messages: Message[]): Message[] {
 		videoId: string,
 		preview: NonNullable<VideoReferenceContent["codexPreview"]>,
 	): (TextContent | ImageContent)[] {
-		const label = `Video video_id=${videoId} (sampled visual preview; use video_read for audio or more frames)`;
+		const label = includeAudio
+			? `Video video_id=${videoId} (sampled visual preview; use video_read for audio or more frames)`
+			: `Video video_id=${videoId} (sampled visual preview; the sound was not included; use video_read for more frames)`;
 		if (typeof preview === "string") return [{ type: "text", text: `${label}: ${preview}` }];
 		const samples = images(preview.frames);
 		const parts: (TextContent | ImageContent)[] = [
@@ -95,26 +98,31 @@ export function projectCodexVideoFrames(messages: Message[]): Message[] {
 		} else if (
 			msg.role === "toolResult" &&
 			msg.toolName === "video_read" &&
-			msg.providerMetadata?.codex &&
-			msg.providerMetadata.type === "video_read"
+			msg.providerMetadata?.type === "video_read"
 		) {
 			const output = msg.providerMetadata.output;
 			if (typeof output === "string" || msg.isError) continue;
 			const samples = images(output.frames);
+			const audio = includeAudio ? output.audio : undefined;
+			const omittedAudio: TextContent[] =
+				output.audio && !includeAudio
+					? [{ type: "text", text: "The sound was not included: this model does not accept audio input." }]
+					: [];
 			// The ordinary function result stays textual. The shared batch serializer
 			// hoists the soundtrack alongside the frames after all sibling outputs.
 			projected[i] = {
 				...msg,
-				providerMetadata: output.audio
-					? { type: "audio_read", execution: "client", output: { audio_url: output.audio.audio_url } }
+				providerMetadata: audio
+					? { type: "audio_read", execution: "client", output: { audio_url: audio.audio_url } }
 					: undefined,
 				content:
 					!samples.length && output.frames?.length
 						? [
 								...msg.content,
+								...omittedAudio,
 								{ type: "text", text: "Previous video frames unavailable. Request a shorter interval." },
 							]
-						: [...msg.content, ...samples],
+						: [...msg.content, ...omittedAudio, ...samples],
 			};
 		} else if (msg.role === "toolResult") {
 			const reference = readVideoFileOutput(msg)?.reference;

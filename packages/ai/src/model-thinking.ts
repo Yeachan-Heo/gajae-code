@@ -757,7 +757,7 @@ function anthropicModelHasRealXHighEffort<TApi extends Api>(model: ApiModel<TApi
 }
 
 function applyGeneratedModelPolicy(model: ApiModel<Api>, parsedModel: ParsedModel): void {
-	if ((isAstraVideoEndpoint(model) || modelSupportsCodexVideoFrames(model)) && !model.input.includes("audio")) {
+	if ((isAstraVideoEndpoint(model) || isCodexAstraVideoEndpoint(model)) && !model.input.includes("audio")) {
 		model.input = [...model.input, "audio"];
 	}
 	if (isAstraVideoEndpoint(model) && !(model.compat && "supportsVideoRead" in model.compat)) {
@@ -1366,10 +1366,9 @@ export function modelSupportsVideoRead(model: ApiModel<Api> | null | undefined, 
 	);
 }
 
-/** ChatGPT Codex rejects native video_read. Only this verified route receives sampled images. */
-export function modelSupportsCodexVideoFrames(model: ApiModel<Api> | null | undefined): boolean {
+function isCodexAstraVideoEndpoint(model: ApiModel<Api>): boolean {
 	if (
-		model?.provider !== "openai-codex" ||
+		model.provider !== "openai-codex" ||
 		model.api !== "openai-codex-responses" ||
 		model.id !== "gpt-6.3-astra" ||
 		(model.wireModelId ?? model.id) !== model.id ||
@@ -1388,18 +1387,48 @@ export function modelSupportsCodexVideoFrames(model: ApiModel<Api> | null | unde
 	);
 }
 
+/**
+ * APIs whose own transports cannot deliver image content in tool results, so
+ * sampled video frames would be silently dropped instead of reaching the model.
+ */
+const VIDEO_FRAME_UNSUPPORTED_APIS: ReadonlySet<string> = new Set([
+	"cursor-agent",
+	"kiro-codewhisperer-stream",
+	"devin-acp",
+	"antigravity-acp",
+]);
+
+/**
+ * Any image-capable chat model that can call tools can look at videos through
+ * sampled frames. Verified native-video routes keep their dedicated transport.
+ */
+export function modelSupportsVideoFrames(model: ApiModel<Api> | null | undefined): boolean {
+	if (!model?.input.includes("image")) return false;
+	// Image-generation-only models cannot call tools.
+	if (model.output?.length === 1 && model.output[0] === "image") return false;
+	if (VIDEO_FRAME_UNSUPPORTED_APIS.has(model.api)) return false;
+	// Models with a native video contract always use it instead of sampled frames.
+	if (model.compat && "supportsVideoRead" in model.compat && model.compat.supportsVideoRead === true) return false;
+	return true;
+}
+
+/** Historical name for the sampled-frames route; it now covers every image-capable model. */
+export function modelSupportsCodexVideoFrames(model: ApiModel<Api> | null | undefined): boolean {
+	return modelSupportsVideoFrames(model);
+}
+
 /** Only verified Astra routes accept inline sound. Never infer support from an alias or an image capability. */
 export function modelSupportsAudioInput(model: ApiModel<Api> | null | undefined, resolvedBaseUrl?: string): boolean {
 	if (!model?.input.includes("audio")) return false;
 	return (
 		isAstraVideoEndpoint(model, resolvedBaseUrl) ||
-		(modelSupportsCodexVideoFrames(model) &&
-			(!resolvedBaseUrl || modelSupportsCodexVideoFrames({ ...model, baseUrl: resolvedBaseUrl })))
+		(isCodexAstraVideoEndpoint(model) &&
+			(!resolvedBaseUrl || isCodexAstraVideoEndpoint({ ...model, baseUrl: resolvedBaseUrl })))
 	);
 }
 
 export function modelSupportsVideoAttachments(model: ApiModel<Api> | null | undefined): boolean {
-	return modelSupportsVideoRead(model) || modelSupportsCodexVideoFrames(model);
+	return modelSupportsVideoRead(model) || modelSupportsVideoFrames(model);
 }
 
 /** The endpoints whose operators ship the experimental persistent contract. */

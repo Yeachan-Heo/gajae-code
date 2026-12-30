@@ -66,8 +66,10 @@ type VideoReadToolResult = AgentToolResult<VideoReadToolDetails> & {
 };
 
 const UNKNOWN_VIDEO_DIAGNOSTIC = "Unknown video_id. Only videos attached to this conversation can be read.";
-const CODEX_MISSING_PREVIEW_DIAGNOSTIC = "This video has no Codex preview available. Attach the video again and retry.";
-const CODEX_AUDIO_DIAGNOSTIC = "Audio is not available on the Codex video preview path. Request frames only.";
+const CODEX_MISSING_PREVIEW_DIAGNOSTIC =
+	"This video has no sampled preview available (no Codex preview was prepared). Attach the video again and retry.";
+const CODEX_AUDIO_DIAGNOSTIC =
+	"Audio is not available for this model; the sound was not included. Request frames only.";
 const NATIVE_CODEX_PREVIEW_DIAGNOSTIC =
 	"This video attachment is a Codex preview and cannot be used by native video_read. Re-attach the video for native reading.";
 
@@ -136,10 +138,11 @@ function sanitizeDisplayText(value: unknown, maxLength = 160): string {
 }
 
 /**
- * Client-side executor for native Responses reads and Codex preview reads.
+ * Client-side executor for native Responses reads and sampled-frame reads.
  *
  * Declared as a native Responses tool (`{ type: "video_read", execution: "client" }`) on
- * models whose catalog compat sets `supportsVideoRead: true`. Never opens model-supplied
+ * models whose catalog compat sets `supportsVideoRead: true`, and as an ordinary function
+ * on image-capable models that receive sampled frames. Never opens model-supplied
  * filesystem paths: every `video_id` resolves strictly against videos attached or read in
  * this session.
  */
@@ -228,10 +231,18 @@ export class VideoReadTool implements AgentTool<typeof videoReadSchema, VideoRea
 
 		if (params.action === "metadata") {
 			const output = await probeVideoReadMetadata(reference, signal);
+			const audioLabel =
+				typeof output === "string"
+					? ""
+					: output.has_audio
+						? codex && this.session.canReadAudio?.() !== true
+							? "audio not included"
+							: "audio"
+						: "silent";
 			const summary =
 				typeof output === "string"
 					? output
-					: `${codex ? formatSecondsPrecise(output.duration_seconds) : formatDurationLong(output.duration_seconds)} · ${output.width}×${output.height}${output.source_fps ? ` · ${Number(output.source_fps.toFixed(2))} fps` : ""} · ${output.has_audio ? "audio" : "silent"}`;
+					: `${codex ? formatSecondsPrecise(output.duration_seconds) : formatDurationLong(output.duration_seconds)} · ${output.width}×${output.height}${output.source_fps ? ` · ${Number(output.source_fps.toFixed(2))} fps` : ""} · ${audioLabel}`;
 			return {
 				content: [{ type: "text", text: summary }],
 				details: {

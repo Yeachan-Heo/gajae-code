@@ -427,7 +427,7 @@ export interface ToolSession {
 	canReadVideo?: () => boolean;
 	/** Active provider accepts audio and this session permits local media. */
 	canReadAudio?: () => boolean;
-	/** Official Codex Astra uses a local function instead of a native tool. */
+	/** Sampled-frames models use a local function instead of a native video tool. */
 	useCodexVideoFrames?: () => boolean;
 	/** Auth storage for passing to subagents (avoids re-discovery) */
 	authStorage?: import("../session/auth-storage").AuthStorage;

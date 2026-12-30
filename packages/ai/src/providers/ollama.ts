@@ -15,6 +15,7 @@ import type {
 	UserMessage,
 } from "../types";
 import { normalizeSystemPrompts } from "../utils";
+import { hasSampledVideo } from "../utils/codex-video";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { transportFailureFacts } from "../utils/fallback-transport";
 import { finalizeErrorMessage, type RawHttpRequestDump } from "../utils/http-inspector";
@@ -249,7 +250,9 @@ function convertMessages(model: Model<"ollama-chat">, context: Context): OllamaM
 	messages.push(...context.messages);
 	const isCloud = model.provider === "ollama-cloud";
 	const supportsImages = model.input.includes("image");
-	return transformMessages(messages, model).map(msg => {
+	return transformMessages(messages, model, undefined, {
+		sampledVideoFrames: hasSampledVideo(model, context),
+	}).map(msg => {
 		const converted = convertMessage(msg, supportsImages);
 		// Ollama cloud rejects requests when assistant history messages contain the `thinking`
 		// field — it's valid in model responses but not accepted as a history input. Strip it

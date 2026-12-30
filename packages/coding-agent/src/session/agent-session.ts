@@ -13178,7 +13178,10 @@ export class AgentSession {
 											);
 											if (!canContinue()) return;
 											if (prepared) message.videoReferences = prepared;
-											else delete message.videoReferences;
+											else {
+												delete message.videoReferences;
+												this.#applyVideoUnavailableDiagnostic(message);
+											}
 										}
 									}
 									// Final synchronous boundary before agent.continue* entry; no await
@@ -18375,6 +18378,31 @@ export class AgentSession {
 		}
 	}
 
+	#videoUnavailableDiagnostic(): string {
+		const model = this.model;
+		if (this.settings.get("images.blockImages"))
+			return "(video not attached: image input is disabled for this request)";
+		if (!model) return "(video not attached: no model is selected)";
+		if (!model.input.includes("image")) return "(video not attached: the active model does not accept images)";
+		if (this.sessionManager.isFilesystemConfined())
+			return "(video not attached: video files are unavailable in a confined session)";
+		if (!modelSupportsVideoAttachments(model))
+			return "(video not attached: video input is unavailable for this request)";
+		if (!this.getActiveToolNames().includes("video_read"))
+			return "(video not attached: the video_read tool is not active)";
+		return "(video not attached: video input is unavailable for this request)";
+	}
+
+	#applyVideoUnavailableDiagnostic(message: AgentMessage): void {
+		if (message.role !== "user") return;
+		const diagnostic = this.#videoUnavailableDiagnostic();
+		const content: (TextContent | ImageContent)[] =
+			typeof message.content === "string" ? [{ type: "text", text: message.content }] : [...message.content];
+		if (content.some(part => part.type === "text" && part.text === diagnostic)) return;
+		content.push({ type: "text", text: diagnostic });
+		message.content = content;
+	}
+
 	// Select the transport only after the model-selection fence and admission. In
 	// particular a slow first decode must not let a later follow-up start the run.
 	async #prepareVideoAttachments(
@@ -18384,7 +18412,7 @@ export class AgentSession {
 	): Promise<VideoReferenceContent[] | undefined> {
 		if (!this.#canAttachVideo()) return undefined;
 		if (!modelSupportsCodexVideoFrames(this.model)) return refs;
-		// Only the Codex decoder produces a distinct array. Reuse its prepared frames.
+		// The sampled-frame decoder produces a distinct array. Reuse its prepared frames.
 		if (previous && previous !== refs) return previous;
 		const fence = {
 			generation: this.#promptGeneration,
@@ -23246,6 +23274,7 @@ export class AgentSession {
 				const attached = await this.#prepareVideoAttachments(options.videoReferences, preflightSignal);
 				this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
 				if (attached) message.videoReferences = attached;
+				else this.#applyVideoUnavailableDiagnostic(message);
 			}
 
 			// Validate API key
@@ -24160,6 +24189,9 @@ export class AgentSession {
 		}
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images && images.length > 0) content.push(...images);
+		if (options?.videoReferences && !videoReferences) {
+			content.push({ type: "text", text: this.#videoUnavailableDiagnostic() });
+		}
 		if (preparedAudio?.diagnostics.length) {
 			for (const diagnostic of preparedAudio.diagnostics) {
 				content.push({ type: "text", text: diagnostic });
@@ -24353,6 +24385,9 @@ export class AgentSession {
 		}
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images && images.length > 0) content.push(...images);
+		if (sources?.length && !videoReferences) {
+			content.push({ type: "text", text: this.#videoUnavailableDiagnostic() });
+		}
 		if (preparedAudio?.diagnostics.length) {
 			for (const diagnostic of preparedAudio.diagnostics) {
 				content.push({ type: "text", text: diagnostic });
@@ -24535,6 +24570,7 @@ export class AgentSession {
 				const refs = await this.#prepareVideoAttachments(options.videoReferences, reservationSignal);
 				this.#queuedVideoSources.set(message, options.videoReferences);
 				if (refs) message.videoReferences = refs;
+				else this.#applyVideoUnavailableDiagnostic(message);
 			}
 			if (!options?.audioPrepared && options?.claimsGenuineUserIntent && message.role === "user") {
 				// Audio preparation runs inside the follow-up FIFO reservation as well.

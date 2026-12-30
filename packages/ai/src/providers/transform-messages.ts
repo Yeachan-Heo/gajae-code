@@ -1,4 +1,4 @@
-import { modelSupportsAudioInput, modelSupportsVideoRead } from "../model-thinking";
+import { modelSupportsAudioInput, modelSupportsVideoFrames, modelSupportsVideoRead } from "../model-thinking";
 import turnAbortedGuidance from "../prompts/turn-aborted-guidance.md" with { type: "text" };
 import type {
 	Api,
@@ -10,6 +10,7 @@ import type {
 	ToolResultMessage,
 	UserMessage,
 } from "../types";
+import { projectCodexVideoFrames } from "../utils/codex-video";
 
 /**
  * Assistant messages whose native thinking was signed over a conversation prefix
@@ -221,6 +222,12 @@ export function transformMessages<TApi extends Api>(
 	options?: {
 		/** The Responses serializer downgrades raw snapshots and regular messages together. */
 		preserveVideoForResponsesReplay?: boolean;
+		/**
+		 * Project sampled video previews as ordinary image parts. Defaults to the
+		 * model's sampled-frames capability; providers pass an explicit false when
+		 * the video_read tool is unavailable.
+		 */
+		sampledVideoFrames?: boolean;
 		repairLatestAssistantThinking?: boolean;
 		repairAllAssistantThinking?: boolean;
 		/** Drop native thinking from messages marked with {@link markThinkingPrefixInvalidated}. */
@@ -231,20 +238,22 @@ export function transformMessages<TApi extends Api>(
 	const toolCallIdMap = new Map<string, string>();
 	const supportsAudio = modelSupportsAudioInput(model);
 	const supportsVideo = options?.preserveVideoForResponsesReplay || modelSupportsVideoRead(model);
+	const sampledVideoFrames = options?.sampledVideoFrames ?? modelSupportsVideoFrames(model);
+	const source = sampledVideoFrames ? projectCodexVideoFrames(messages, { audio: supportsAudio }) : messages;
 	// Fold results into the original assistant turn before pairing. A standalone
 	// summary between parallel calls and their results breaks Anthropic adjacency.
 	const degradedVideoCalls = new Map<string, { type: "text"; text: string }>();
 
-	const latestAssistantIndex = messages.findLastIndex(msg => msg.role === "assistant");
+	const latestAssistantIndex = source.findLastIndex(msg => msg.role === "assistant");
 	// First pass: transform messages (thinking blocks, tool call ID normalization)
-	const transformed = messages.map((msg, index) => {
+	const transformed = source.map((msg, index) => {
 		if (msg.role === "user" && msg.audioAttachments && !supportsAudio) {
 			const { audioAttachments: _private, ...rest } = msg;
 			msg = rest;
 		}
 		if (msg.role === "user" && msg.videoReferences) {
-			// Sampled previews are private to the Codex transport. They are never native
-			// attachments, even when switching to the API model with the same ID.
+			// Sampled previews are private to the request transport. They are never
+			// native attachments, even when switching to the API model with the same ID.
 			const { videoReferences, ...rest } = msg;
 			if (!supportsVideo) return rest;
 			const native = videoReferences.filter(ref => ref.codexPreview === undefined);
@@ -257,8 +266,8 @@ export function transformMessages<TApi extends Api>(
 
 		// Handle toolResult messages - normalize toolCallId if we have a mapping
 		if (msg.role === "toolResult") {
-			// The Codex serializer already projected any authorized sampled frames. Other
-			// transports only replay this as an ordinary text function result.
+			// Sampled frames were already projected into content; other transports
+			// only replay their private metadata as an ordinary function result.
 			const metadata = msg.providerMetadata;
 			const videoFileUnused =
 				metadata?.type === "video_file" &&
@@ -266,7 +275,14 @@ export function transformMessages<TApi extends Api>(
 					msg.toolName !== "read" ||
 					msg.isError ||
 					metadata.output?.reference?.codexPreview !== undefined);
-			if (metadata?.codex || (metadata?.type === "audio_read" && !supportsAudio) || videoFileUnused)
+			const nativeVideoMetadata =
+				(metadata?.type === "video_metadata" || metadata?.type === "video_read") && !modelSupportsVideoRead(model);
+			if (
+				metadata?.codex ||
+				(metadata?.type === "audio_read" && !supportsAudio) ||
+				videoFileUnused ||
+				nativeVideoMetadata
+			)
 				msg = { ...msg, providerMetadata: undefined };
 			const normalizedId = toolCallIdMap.get(msg.toolCallId);
 			if (normalizedId && normalizedId !== msg.toolCallId) {

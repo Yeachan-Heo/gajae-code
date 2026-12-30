@@ -39,8 +39,7 @@ const CODEX_FOLLOWUP_MAX_FRAMES = 12;
 const CODEX_FOLLOWUP_MAX_SIDE = 1280;
 const CODEX_FOLLOWUP_MAX_INLINE_BYTES = 8 * 1024 * 1024;
 const CODEX_PREVIEW_UNAVAILABLE = "The video preview is unavailable. Attach the video again.";
-const CODEX_FRAME_LIMIT =
-	"The Codex video reader supports at most 12 frames. Use a shorter interval or lower frame rate.";
+const CODEX_FRAME_LIMIT = "The video reader supports at most 12 frames. Use a shorter interval or lower frame rate.";
 const AUDIO_LIMIT = "The video reader supports at most 20 minutes of audio. Use a shorter interval.";
 const SELECTION_MAX_FRAMES = 8;
 // Never let a file masquerade as a playlist, concat script or network stream.
@@ -403,8 +402,8 @@ async function sampleCodexFrames(
 }
 
 /**
- * Build bounded, aspect-preserving preview frames for the official Codex Astra route,
- * which rejects native video_read but accepts ordinary image input.
+ * Build bounded, aspect-preserving preview frames for models that receive sampled
+ * frames as ordinary image input rather than a native video tool.
  */
 export async function prepareCodexVideo(
 	reference: VideoReferenceContent,
@@ -431,7 +430,7 @@ export function withVideoPreview(
 	};
 }
 
-/** Explicit Codex follow-up for sampled frames and/or audio. Never resolves model paths. */
+/** Explicit sampled-frame follow-up for frames and/or audio. Never resolves model paths. */
 export function readCodexVideoFrames(
 	reference: VideoReferenceContent,
 	request: VideoReadSegmentRequest,

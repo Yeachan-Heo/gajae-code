@@ -518,10 +518,10 @@ export async function generateFileMentionMessages(
 						continue;
 					}
 				}
-				// Never read a video container as text, even when native video input is unavailable.
+				// Never read a video container as text, even when video input is unavailable.
 				files.push({
 					path: resolvedPath,
-					content: `(video not attached: native video input is unavailable for this request; ${resolvedPath}, ${videoMime}, ${sizeNote})`,
+					content: `(video not attached: video input is unavailable for this request; ${resolvedPath}, ${videoMime}, ${sizeNote})`,
 					byteSize: stat.size,
 				});
 				continue;

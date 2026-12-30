@@ -25,6 +25,7 @@ import type {
 	ToolCall,
 } from "../types";
 import { normalizeSystemPrompts, sanitizeJsonStrings } from "../utils";
+import { hasSampledVideo } from "../utils/codex-video";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { transportFailureFacts } from "../utils/fallback-transport";
 import { finalizeErrorMessage, type RawHttpRequestDump, withHttpStatus } from "../utils/http-inspector";
@@ -228,7 +229,9 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 		return id.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
 	};
 
-	const transformedMessages = transformMessages(context.messages, model, normalizeToolCallId);
+	const transformedMessages = transformMessages(context.messages, model, normalizeToolCallId, {
+		sampledVideoFrames: hasSampledVideo(model, context),
+	});
 
 	for (const msg of transformedMessages) {
 		if (msg.role === "user" || msg.role === "developer") {

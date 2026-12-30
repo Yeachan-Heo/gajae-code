@@ -38,6 +38,7 @@ import type {
 	ToolResultMessage,
 } from "../types";
 import { normalizeToolCallId, resolveCacheRetention, sanitizeJsonStrings } from "../utils";
+import { hasSampledVideo } from "../utils/codex-video";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { transportFailureFacts } from "../utils/fallback-transport";
 import { appendRawHttpRequestDumpFor400, type RawHttpRequestDump, withHttpStatus } from "../utils/http-inspector";
@@ -801,7 +802,9 @@ function convertMessages(
 ): WireMessage[] {
 	const result: WireMessage[] = [];
 	const supportsImages = model.input.includes("image");
-	const transformedMessages = transformMessages(context.messages, model, normalizeToolCallId);
+	const transformedMessages = transformMessages(context.messages, model, normalizeToolCallId, {
+		sampledVideoFrames: hasSampledVideo(model, context),
+	});
 
 	for (let i = 0; i < transformedMessages.length; i++) {
 		const m = transformedMessages[i];

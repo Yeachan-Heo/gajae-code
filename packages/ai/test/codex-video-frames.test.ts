@@ -67,8 +67,8 @@ const result: ToolResultMessage = {
 };
 const context: Context = { messages: [user, assistant, result], tools: [tool] };
 
-describe("Codex Astra sampled videos", () => {
-	test("only advertises an ordinary function alongside actual Codex attachments", async () => {
+describe("sampled video frames", () => {
+	test("only advertises an ordinary function alongside actual video attachments", async () => {
 		expect(modelSupportsVideoRead(codex)).toBe(false);
 		const body = await buildTransformedCodexRequestBody(codex, context, undefined);
 		expect(body.tools).toMatchObject([{ type: "function", name: "video_read" }]);
@@ -93,7 +93,7 @@ describe("Codex Astra sampled videos", () => {
 		expect(user.content).toBe("inspect");
 		expect(result.content).toHaveLength(1);
 	});
-	test("keeps sampled images off other models, disabled tools, proxies and the native API", async () => {
+	test("projects sampled frames for any image-capable model or endpoint, but not text-only models", async () => {
 		for (const overrides of [
 			{ id: "gpt-6.2-sol" },
 			{ provider: "gateway" },
@@ -103,19 +103,53 @@ describe("Codex Astra sampled videos", () => {
 			{ baseUrl: "https://chatgpt.com/backend-api/other" },
 		]) {
 			const model = { ...codex, ...overrides };
-			expect(modelSupportsCodexVideoFrames(model)).toBe(false);
+			expect(modelSupportsCodexVideoFrames(model)).toBe(true);
 			const body = await buildTransformedCodexRequestBody(model, context, undefined);
-			expect(JSON.stringify(body)).not.toMatch(
-				/input_video_reference|video_read_call|input_image|base64|private_identity|secret/,
-			);
-			expect(body.tools).toEqual([]);
+			const raw = JSON.stringify(body);
+			expect(raw).toContain(preview);
+			expect(raw).toContain(detail);
+			expect(raw).toContain("the sound was not included");
+			expect(raw).not.toMatch(/input_video_reference|video_read_call|sourcePath|private_identity|secret/);
+			expect(body.tools).toMatchObject([{ type: "function", name: "video_read" }]);
 		}
+		const textOnly = { ...codex, input: ["text"] } as typeof codex;
+		expect(modelSupportsCodexVideoFrames(textOnly)).toBe(false);
+		const textBody = await buildTransformedCodexRequestBody(textOnly, context, undefined);
+		expect(JSON.stringify(textBody)).not.toMatch(/base64|input_video_reference|video_read_call|sourcePath|secret/);
+		expect(textBody.tools).toEqual([]);
 		const disabled = await buildTransformedCodexRequestBody(codex, { ...context, tools: [] }, undefined);
 		expect(JSON.stringify(disabled)).not.toContain("base64");
 		const native = getBundledModel("openai", "gpt-6.3-astra") as Model<"openai-responses">;
 		const body = buildParams(native, context, undefined, undefined, "none").params;
 		expect(JSON.stringify(body)).not.toMatch(/base64|input_video_reference|video_read_call/);
 		expect(JSON.stringify(body)).toContain("1 frame at 2s");
+	});
+	test("omits audio from sampled frames for models that do not accept audio", async () => {
+		const audio = "data:audio/wav;base64,YWJj";
+		const withAudio: Context = {
+			...context,
+			messages: [
+				user,
+				assistant,
+				{
+					...result,
+					providerMetadata: {
+						type: "video_read",
+						codex: true,
+						execution: "client",
+						output: {
+							frames: [{ timestamp_seconds: 2, image_url: detail }],
+							audio: { start_seconds: 0, audio_url: audio },
+						},
+					},
+				},
+			],
+		};
+		const model = { ...codex, id: "gpt-6.2-sol", input: ["text", "image"] } as typeof codex;
+		const raw = JSON.stringify(await buildTransformedCodexRequestBody(model, withAudio, undefined));
+		expect(raw).toContain(detail);
+		expect(raw).toContain("The sound was not included");
+		expect(raw).not.toContain(audio);
 	});
 	test("never turns a missing preview blob into an external image URL", async () => {
 		const ref = user.videoReferences![0];

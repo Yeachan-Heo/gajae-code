@@ -106,6 +106,7 @@ import {
 	sanitizeJsonStrings,
 } from "../utils";
 import { createAbortSourceTracker } from "../utils/abort";
+import { hasSampledVideo } from "../utils/codex-video";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { transportFailureFacts } from "../utils/fallback-transport";
 import { isFoundryEnabled } from "../utils/foundry";
@@ -4779,6 +4780,7 @@ function buildParams(
 	const messageOptions = {
 		...(thinkingRepair ?? {}),
 		...(options?.compaction ? { appendTrailingContinue: false } : {}),
+		sampledVideoFrames: hasSampledVideo(model, context),
 		baseUrl: effectiveBaseUrl,
 		endpointConfiguration: options?.endpointConfiguration,
 	};
@@ -5119,6 +5121,8 @@ export function convertAnthropicMessages(
 		repairAllAssistantThinking?: boolean;
 		/** Keep the synthetic trailing user turn for assistant-final requests. */
 		appendTrailingContinue?: boolean;
+		/** Project sampled video previews as ordinary image parts. */
+		sampledVideoFrames?: boolean;
 		/** Effective endpoint the request is dispatched to, used to gate signed-block replay. */
 		baseUrl?: string;
 		/** Trusted routing configuration used to recognize the configured Foundry endpoint. */

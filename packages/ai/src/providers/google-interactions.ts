@@ -17,6 +17,7 @@ import type {
 	TextContent,
 } from "../types";
 import { normalizeSystemPrompts, sanitizeJsonStrings } from "../utils";
+import { hasSampledVideo } from "../utils/codex-video";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { transportFailureFacts } from "../utils/fallback-transport";
 import { captureUnicodeEscapeEvidence, parseStreamingJson } from "../utils/json-parse";
@@ -318,7 +319,9 @@ function convertMessages(model: Model<"google-interactions">, context: Context):
 			content: message.content.filter(block => block.type !== "thinking" && block.type !== "redactedThinking"),
 		};
 	});
-	const messages = transformMessages(replay, model);
+	const messages = transformMessages(replay, model, undefined, {
+		sampledVideoFrames: hasSampledVideo(model, context),
+	});
 	const steps: Step[] = [];
 	const supportsImages = model.input.includes("image");
 	for (const message of messages) {

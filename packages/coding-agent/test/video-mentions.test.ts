@@ -139,6 +139,7 @@ describe("video file mentions", () => {
 		expect(files).toHaveLength(2);
 		expect(files[0]?.video).toBeUndefined();
 		expect(files[0]?.content).toContain("clip.mp4");
+		expect(files[0]?.content).toContain("(video not attached: video input is unavailable for this request;");
 		expect(files[0]?.content).not.toContain(RAW_BINARY_SENTINEL);
 		expect(files[1]?.content).toContain("PLAIN_TEXT_OK");
 	});
