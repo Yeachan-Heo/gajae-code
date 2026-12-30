@@ -116,6 +116,7 @@ import {
 	type CreateAgentSessionResult,
 	createAgentSession,
 	discoverAuthStorage,
+	ModelSettingsLockedError,
 } from "./sdk/session";
 import type { ResumeSessionIdentity } from "./sdk/session-readonly/storage";
 import type { SpawnRelationV1 } from "./sdk/subsession-relation";
@@ -3636,6 +3637,23 @@ export async function runRootCommand(
 			if (!deps.suppressProcessExit) await postmortem.cleanup();
 		}
 	} else {
+		let createdSession: CreateAgentSessionResult;
+		try {
+			createdSession = await createSession(sessionOptions, { skipPostCreateModelRefresh: hasRootStartupProfile });
+		} catch (error) {
+			if (!(error instanceof ModelSettingsLockedError)) throw error;
+			process.stderr.write(`${error.message}\n`);
+			if (!deps.suppressProcessExit) process.exitCode = 1;
+			await sessionManager?.close().catch(closeError => {
+				logger.warn("Failed to close session manager after model settings lock startup error", {
+					error: closeError instanceof Error ? closeError.message : String(closeError),
+				});
+			});
+			authStorage.close();
+			stopThemeWatcher();
+			await postmortem.cleanup();
+			return;
+		}
 		const {
 			session,
 			setToolUIContext,
@@ -3645,7 +3663,7 @@ export async function runRootCommand(
 			startDeferredMcpConfig,
 			startDeferredMemoryBackend,
 			eventBus,
-		} = await createSession(sessionOptions, { skipPostCreateModelRefresh: hasRootStartupProfile });
+		} = createdSession;
 		liveSession = session;
 		applyCliRuntimeApiKeyOverride(authStorage, parsedArgs.apiKey, session.model);
 		// Herdr integration: report gjc lifecycle state when running in a herdr TUI

@@ -1,7 +1,12 @@
 import { readFileSync } from "node:fs";
 import { $credentialEnv } from "@gajae-code/utils";
 import { registerProviderSafetyStopModel } from "./adapter-internals/provider-safety-stop";
-import { getAnthropicCacheWriteOneHourRate, getAnthropicModelCost, getOpenAIModelCost } from "./model-pricing";
+import {
+	getAnthropicCacheWriteOneHourRate,
+	getAnthropicModelCost,
+	getNodecodeModelCost,
+	getOpenAIModelCost,
+} from "./model-pricing";
 import { isRetiredModelKey } from "./model-retirements";
 import { applyGeneratedModelPolicies, Effort } from "./model-thinking";
 // `with { type: "file" }` is embedded by `bun build --compile` and resolves to
@@ -157,6 +162,7 @@ export function calculateCost<TApi extends Api>(model: Model<TApi>, usage: Usage
 	const pricing =
 		getAnthropicModelCost(model, inputTokens) ??
 		getOpenAIModelCost(model, inputTokens) ??
+		getNodecodeModelCost(model, inputTokens) ??
 		getDiscoveredLongContextCost(model, inputTokens) ??
 		model.cost;
 	usage.cost.input = (pricing.input / 1000000) * usage.input;

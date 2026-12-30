@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
 	type Api,
+	calculateCost,
 	clampThinkingLevelForModel,
 	closeModelCache,
 	Effort,
@@ -20,7 +21,12 @@ import { streamOpenAIResponses } from "@gajae-code/ai/providers/openai-responses
 import { getAgentDbPath, getAgentDir, hookFetch, logger, setAgentDir } from "@gajae-code/utils";
 import { YAML } from "bun";
 import { parseSetupArgs } from "../src/cli/setup-cli";
-import { providerReloadPending } from "../src/config/internal/provider-commit";
+import {
+	markProviderReloadPending,
+	providerReloadMarker,
+	providerReloadPending,
+	retireProviderReloadMarker,
+} from "../src/config/internal/provider-commit";
 import { ModelDiscoveryManager, type ProviderDiscoveryCallbacks } from "../src/config/model-discovery-manager";
 import { prepareModelProfileActivation } from "../src/config/model-profile-activation";
 import { ModelRegistry } from "../src/config/model-registry";
@@ -170,6 +176,28 @@ describe("provider onboarding commit reload barrier", () => {
 		expect(completed).toBe(true);
 		expect(reloadCompleted).toBe(true);
 		expect(calls).toHaveLength(1);
+	});
+
+	it("never retires the current generation or another models config path marker", async () => {
+		const modelsPath = await tempModelsPath();
+		const root = path.dirname(modelsPath);
+		const otherModelsPath = path.join(root, "other-models.yml");
+		const otherStaged = path.join(root, "other-staged.yml");
+		await Bun.write(otherStaged, "providers: {}\n");
+		markProviderReloadPending(otherStaged).settled();
+		const otherMarker = providerReloadMarker(otherStaged)!;
+		fsSync.renameSync(otherStaged, otherModelsPath);
+
+		const staged = path.join(root, "current-staged.yml");
+		await Bun.write(staged, "providers: {}\n");
+		markProviderReloadPending(staged).settled();
+		const currentMarker = providerReloadMarker(staged)!;
+		fsSync.renameSync(staged, modelsPath);
+
+		expect(await retireProviderReloadMarker(modelsPath, currentMarker)).toBe(false);
+		expect(await retireProviderReloadMarker(modelsPath, otherMarker)).toBe(false);
+		expect(providerReloadPending(modelsPath)).toBe(true);
+		expect(providerReloadPending(otherModelsPath)).toBe(true);
 	});
 
 	it("rejects an explicit invalid staged file instead of falling back to the barrier-only hold", async () => {
@@ -1234,6 +1262,196 @@ describe("provider onboarding setup core", () => {
 		} finally {
 			await registry.dispose();
 			authStorage.close();
+		}
+	});
+
+	it("sets up Nodecode Cyber v1 without discovering non-chat endpoints", async () => {
+		const modelsPath = await tempModelsPath();
+		const auth = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		const previous = Bun.env.NODECODE_API_KEY;
+		const sentinel = "test-nodecode-env-only";
+		try {
+			Bun.env.NODECODE_API_KEY = sentinel;
+			const result = await addApiCompatibleProvider({ preset: "nodecode", modelsPath, authStorage: auth });
+			expect(result.providerId).toBe("nodecode");
+			expect(result.modelIds).toEqual(["nodecode-cyber-v1"]);
+			expect(result.credentialSource).toBe("env");
+			const saved = await Bun.file(modelsPath).text();
+			expect(saved).not.toContain(sentinel);
+			expect(auth.exportSnapshot().credentials).toEqual([]);
+			const config = YAML.parse(saved) as { providers: Record<string, unknown> };
+			expect(config.providers.nodecode).toMatchObject({
+				api: "openai-completions",
+				baseUrl: "https://api.nodecode.ai/v1",
+				apiKeyEnv: "NODECODE_API_KEY",
+				disableImplicitDiscovery: true,
+			});
+			expect(config.providers.nodecode).not.toHaveProperty("apiKey");
+		} finally {
+			if (previous === undefined) delete Bun.env.NODECODE_API_KEY;
+			else Bun.env.NODECODE_API_KEY = previous;
+			auth.close();
+		}
+	});
+
+	it("prices only Cyber v1 cache hits above 262144 input tokens at the long-context rate", async () => {
+		const modelsPath = await tempModelsPath();
+		await addApiCompatibleProvider({ preset: "nodecode", providerId: "my-nodecode", modelsPath });
+		const auth = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		try {
+			const registry = new ModelRegistry(auth, modelsPath, Settings.isolated(), { automaticRefresh: false });
+			try {
+				const model = registry.find("my-nodecode", "nodecode-cyber-v1");
+				if (!model) throw new Error("Missing Nodecode chat model");
+				const price = (input: number, target = model) =>
+					calculateCost(target, {
+						input,
+						cacheRead: 262_000,
+						cacheWrite: 0,
+						output: 1000,
+						totalTokens: input + 263_000,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					});
+				expect(price(144).cacheRead).toBeCloseTo(0.002358, 9);
+				expect(price(145).cacheRead).toBeCloseTo(0.009432, 9);
+				expect(price(145).total).toBeCloseTo(0.009432 + 0.00004785 + 0.00132, 9);
+				expect(price(145, { ...model, provider: "nodecode" }).cacheRead).toBeCloseTo(0.009432, 9);
+				expect(price(145, { ...model, api: "openai-responses" }).cacheRead).toBeCloseTo(0.002358, 9);
+				expect(price(145, { ...model, id: "other" }).cacheRead).toBeCloseTo(0.002358, 9);
+				expect(price(145, { ...model, baseUrl: "https://example.test/v1" }).cacheRead).toBeCloseTo(0.002358, 9);
+			} finally {
+				await registry.dispose();
+			}
+		} finally {
+			auth.close();
+		}
+	});
+
+	it("loads the Nodecode chat limits and streams reasoning and tool calls through Chat Completions", async () => {
+		const modelsPath = await tempModelsPath();
+		await addApiCompatibleProvider({ preset: "nodecode", modelsPath });
+		const previous = Bun.env.NODECODE_API_KEY;
+		const requests: Request[] = [];
+		using _hook = hookFetch(async (input, init) => {
+			requests.push(input instanceof Request ? new Request(input, init) : new Request(String(input), init));
+			if (requests.length === 2) {
+				return new Response(
+					'data: {"choices":[{"index":0,"delta":{"content":"Done"},"finish_reason":"stop"}]}\n\n' +
+						'data: {"choices":[],"usage":{"prompt_tokens":262145,"prompt_tokens_details":{"cached_tokens":262000},"completion_tokens":10,"total_tokens":262155}}\n\ndata: [DONE]\n\n',
+					{ headers: { "Content-Type": "text/event-stream" } },
+				);
+			}
+			return new Response(
+				'data: {"choices":[{"index":0,"delta":{"reasoning":"Checking"},"finish_reason":null}]}\n\n' +
+					'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"status","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}\n\n' +
+					"data: [DONE]\n\n",
+				{ headers: { "Content-Type": "text/event-stream" } },
+			);
+		});
+		const auth = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		try {
+			Bun.env.NODECODE_API_KEY = "test-nodecode-key";
+			const registry = new ModelRegistry(auth, modelsPath, Settings.isolated(), { automaticRefresh: false });
+			try {
+				expect(registry.mayDiscoverModels("nodecode")).toBe(false);
+				const model = registry.find("nodecode", "nodecode-cyber-v1");
+				if (model?.api !== "openai-completions") throw new Error("Missing Nodecode chat model");
+				expect(model).toMatchObject({
+					input: ["text", "image"],
+					reasoning: true,
+					contextWindow: 1_048_576,
+					maxTokens: 131_072,
+					cost: { input: 0.33, output: 1.32, cacheRead: 0.009, cacheWrite: 0 },
+				});
+				const apiKey = await registry.getApiKey(model);
+				expect(apiKey).toBe("test-nodecode-key");
+				const image =
+					"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+				const prompt: Message = {
+					role: "user",
+					content: [
+						{ type: "text", text: "Check status" },
+						{ type: "image", mimeType: "image/png", data: image },
+					],
+					timestamp: Date.now(),
+				};
+				const tools = [
+					{ name: "status", description: "Check status", parameters: { type: "object", properties: {} } },
+				];
+				const response = await streamOpenAICompletions(
+					model as Model<"openai-completions">,
+					{
+						messages: [prompt],
+						tools,
+					},
+					{ apiKey, maxTokens: 512 },
+				).result();
+				expect(response.stopReason).toBe("toolUse");
+				expect(response.content).toMatchObject([
+					{ type: "thinking", thinking: "Checking" },
+					{ type: "toolCall", name: "status", arguments: {} },
+				]);
+				expect(requests).toHaveLength(1);
+				expect(requests[0].url).toBe("https://api.nodecode.ai/v1/chat/completions");
+				expect(requests[0].headers.get("authorization")).toBe("Bearer test-nodecode-key");
+				const body = await requests[0].json();
+				expect(body).toMatchObject({ model: model.id, max_tokens: 512, stream: true });
+				expect(body).not.toHaveProperty("store");
+				expect(body).not.toHaveProperty("max_completion_tokens");
+				expect(body).toMatchObject({
+					tools: [{ type: "function", function: { name: "status" } }],
+					messages: [
+						{
+							role: "user",
+							content: [
+								{ type: "text", text: "Check status" },
+								{ type: "image_url", image_url: { url: `data:image/png;base64,${image}` } },
+							],
+						},
+					],
+				});
+				const followup = await streamOpenAICompletions(
+					model as Model<"openai-completions">,
+					{
+						messages: [
+							prompt,
+							response,
+							{
+								role: "toolResult",
+								toolName: "status",
+								toolCallId: "call_1",
+								content: [{ type: "text", text: "ok" }],
+								isError: false,
+								timestamp: Date.now(),
+							},
+						],
+						tools,
+					},
+					{ apiKey, maxTokens: 512 },
+				).result();
+				expect(followup.stopReason).toBe("stop");
+				expect(followup.usage).toMatchObject({ input: 145, cacheRead: 262_000, output: 10 });
+				expect(followup.usage.cost.cacheRead).toBeCloseTo(0.009432, 9);
+				expect(requests).toHaveLength(2);
+				const next = await requests[1].json();
+				expect(next).toMatchObject({
+					messages: [
+						{ role: "user" },
+						{
+							role: "assistant",
+							reasoning: "Checking",
+							tool_calls: [{ id: "call_1", function: { name: "status" } }],
+						},
+						{ role: "tool", tool_call_id: "call_1", content: "ok" },
+					],
+				});
+			} finally {
+				await registry.dispose();
+			}
+		} finally {
+			if (previous === undefined) delete Bun.env.NODECODE_API_KEY;
+			else Bun.env.NODECODE_API_KEY = previous;
+			auth.close();
 		}
 	});
 

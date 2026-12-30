@@ -8,7 +8,11 @@ import { YAML } from "bun";
 import { parseSetupArgs, printSetupHelp, runSetupCommand } from "../src/cli/setup-cli";
 import Setup from "../src/commands/setup";
 import { ConfigError } from "../src/config/config-file";
-import { prepareProviderReloadRecovery, providerReloadPending } from "../src/config/internal/provider-commit";
+import {
+	markProviderReloadPending,
+	prepareProviderReloadRecovery,
+	providerReloadPending,
+} from "../src/config/internal/provider-commit";
 import { ModelsConfigFile } from "../src/config/model-registry";
 import { buildHermesSetupSpec, runHermesSetup } from "../src/setup/hermes-setup";
 import { addApiCompatibleProvider, PROVIDER_PRESETS } from "../src/setup/provider-onboarding";
@@ -211,10 +215,63 @@ describe("setup CLI parsing", () => {
 		expect(parsed.providers["marked-provider"]?.models.map(model => model.id)).toEqual(["replacement-model"]);
 	});
 
+	it("retires only the superseded generation marker after a confirmed --force replacement", async () => {
+		tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-setup-cli-"));
+		const root = tempRoot;
+		const modelsPath = path.join(root, "models.yml");
+		const markers = () => fsSync.readdirSync(root).filter(name => name.startsWith(".gjc-provider-reload-"));
+		const unrelatedMarker = ".gjc-provider-reload-unrelated";
+		await fs.mkdir(path.join(root, unrelatedMarker));
+		const otherModelsPath = path.join(root, "other-models.yml");
+		const otherStaged = path.join(root, "other-staged.yml");
+		await Bun.write(otherStaged, "providers: {}\n");
+		markProviderReloadPending(otherStaged).settled();
+		const initial = markers().filter(name => name !== unrelatedMarker);
+		expect(initial).toHaveLength(1);
+		const otherMarker = initial[0]!;
+		fsSync.renameSync(otherStaged, otherModelsPath);
+		expect(providerReloadPending(otherModelsPath)).toBe(true);
+		vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+		vi.spyOn(process, "exit").mockImplementation((() => {
+			throw new Error("exit");
+		}) as never);
+		const setup = (model: string, force = false) =>
+			runSetupCommand({
+				component: "provider",
+				flags: {
+					json: true,
+					force,
+					compat: "openai",
+					provider: "retentive-provider",
+					baseUrl: "https://example.invalid/v1",
+					apiKeyEnv: "RETENTIVE_PROVIDER_KEY",
+					model: [model],
+					modelsPath,
+				},
+			});
+
+		await setup("first-model");
+		expect(providerReloadPending(modelsPath)).toBe(true);
+		const firstMarkers = markers().filter(name => name !== unrelatedMarker && name !== otherMarker);
+		expect(firstMarkers).toHaveLength(1);
+		const supersededMarker = firstMarkers[0]!;
+
+		await setup("replacement-model", true);
+		expect(providerReloadPending(modelsPath)).toBe(true);
+		const replacementMarkers = markers().filter(
+			name => name !== unrelatedMarker && name !== otherMarker && name !== supersededMarker,
+		);
+		expect(replacementMarkers).toHaveLength(1);
+		expect(markers()).not.toContain(supersededMarker);
+		expect(markers()).toContain(otherMarker);
+		expect(providerReloadPending(otherModelsPath)).toBe(true);
+		expect(markers()).toContain(unrelatedMarker);
+	});
+
 	it.each([
 		true,
 		false,
-	])("preserves pending setup evidence across --force rollback (rename succeeds: %s)", async succeeds => {
+	])("retires superseded setup evidence only after a confirmed --force rollback (rename succeeds: %s)", async succeeds => {
 		tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-setup-cli-"));
 		const root = tempRoot;
 		const modelsPath = path.join(root, "models.yml");
@@ -262,11 +319,18 @@ describe("setup CLI parsing", () => {
 		expect(replacement).toHaveLength(1);
 		expect(await Bun.file(modelsPath).text()).toContain(succeeds ? "first-model" : "second-model");
 		expect(providerReloadPending(modelsPath)).toBe(true);
-		expect(markers()).toHaveLength(2);
-		expect(markers().includes(replacement[0]!)).toBe(!succeeds);
+		if (succeeds) {
+			expect(markers()).toHaveLength(1);
+			expect(markers()).not.toContain(prior[0]);
+			expect(markers()).not.toContain(replacement[0]);
+		} else {
+			expect(markers()).toHaveLength(2);
+			expect(markers()).toContain(prior[0]);
+			expect(markers()).toContain(replacement[0]);
+		}
 		const recover = await prepareProviderReloadRecovery(modelsPath);
 		expect(recover?.(true)?.()).toBe(true);
-		expect(markers()).toEqual(prior);
+		expect(markers()).toEqual(succeeds ? [] : prior);
 	});
 
 	it.each([

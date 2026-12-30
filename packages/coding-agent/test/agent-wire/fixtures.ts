@@ -101,5 +101,6 @@ export const EVENT_FIXTURES: Record<AgentWireEventType, AgentSessionEvent> = {
 		attemptsUsed: 3,
 	}),
 	thinking_level_changed: ev({ type: "thinking_level_changed", thinkingLevel: "high" }),
+	model_changed: ev({ type: "model_changed", model: "openai/gpt-5" }),
 	goal_updated: ev({ type: "goal_updated", goal: { objective: RAW_SECRET } }),
 };

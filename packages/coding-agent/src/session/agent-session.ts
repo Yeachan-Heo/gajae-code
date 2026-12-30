@@ -1242,6 +1242,7 @@ export type AgentSessionEvent =
 	| { type: "subagent_steer_message"; message: CustomMessage }
 	| { type: "notice"; level: "info" | "warning" | "error"; message: string; source?: string }
 	| { type: "thinking_level_changed"; thinkingLevel: ThinkingLevel | undefined }
+	| { type: "model_changed"; model: string | null }
 	| { type: "goal_updated"; goal: Goal | null; state?: GoalModeState };
 
 export type QueuedInputDelivery = "steer" | "followUp";
@@ -36344,6 +36345,7 @@ export class AgentSession {
 	#setAgentModelWithReasoningContext(model: Model | undefined): void {
 		this.#cancelPendingSessionRecap();
 		this.#reasoningControlContextGeneration++;
+		const previousModel = this.model;
 		this.agent.setModel(model);
 		// Publish the model-scoped tool synchronously, including temporary overrides and rollbacks.
 		if (this.#videoToolChangesFor(model)) {
@@ -36352,6 +36354,13 @@ export class AgentSession {
 				.filter((tool): tool is AgentTool => !!tool);
 			this.#setGuardedAgentTools(tools);
 			this.#invalidateDiscoveryCaches();
+		}
+		const identityChanged =
+			previousModel === undefined
+				? model !== undefined
+				: model === undefined || !modelsAreEqual(previousModel, model);
+		if (identityChanged) {
+			this.#emit({ type: "model_changed", model: model ? `${model.provider}/${model.id}` : null });
 		}
 	}
 

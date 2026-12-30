@@ -6446,6 +6446,33 @@ test("late detached tool updates from prompt A are not correlated to active prom
 	}
 });
 
+test("model_changed session event reaches SDK observers without an active prompt", async () => {
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-sdk-model-changed-"));
+	const harness = await invocationHarness("model-changed-session", cwd, {});
+	try {
+		harness.connect("observer");
+		harness.setCapabilities("observer", [SESSION_HOST_OBSERVER_CAPABILITY]);
+		harness.emitSessionEvent({ type: "model_changed", model: "openai/gpt-5" });
+
+		const frames = harness.broadcasts.filter(frame => frame.type === "event" && frame.kind === "model_changed");
+		expect(frames).toHaveLength(1);
+		expect(frames[0]).toMatchObject({
+			type: "event",
+			kind: "model_changed",
+			sessionId: "model-changed-session",
+			payload: {
+				event_type: "model_changed",
+				event: { type: "model_changed", model: "openai/gpt-5" },
+			},
+		});
+		expect(frames[0]).not.toHaveProperty("commandId");
+		expect(frames[0]).not.toHaveProperty("turnId");
+	} finally {
+		await harness.stop();
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
 for (const operation of ["turn.prompt", "skill.invoke"] as const) {
 	test(`awaited hold marker is invocation-scoped through SDK host dispatch (${operation})`, async () => {
 		for (const hold of [false, true]) {
