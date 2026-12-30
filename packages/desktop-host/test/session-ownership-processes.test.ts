@@ -284,15 +284,11 @@ describe.if(ownershipPeersSupported)("the app and a terminal on one session", ()
 		using inventory = vi.spyOn(sdk, "listEmbeddedProjectSessions");
 		const title = "Parang 0.6.0 UX 구현과 릴리즈";
 		await renameInTerminal(terminal, title);
-		for (let attempt = 0; attempt < 140 && h.snapshot().sessions[0]?.title !== title; attempt++)
-			await Bun.sleep(50);
+		for (let attempt = 0; attempt < 140 && h.snapshot().sessions[0]?.title !== title; attempt++) await Bun.sleep(50);
 		expect(h.snapshot().sessions[0]?.title).toBe(title);
 		expect(
 			h.frames.some(
-				frame =>
-					frame.type === "session" &&
-					frame.session.id === h.session.id &&
-					frame.session.title === title,
+				frame => frame.type === "session" && frame.session.id === h.session.id && frame.session.title === title,
 			),
 		).toBe(true);
 		// The title refresh neither released the terminal's claim nor took ownership of the transcript.

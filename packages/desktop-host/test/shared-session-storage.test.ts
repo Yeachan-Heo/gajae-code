@@ -1800,31 +1800,34 @@ test("deleting a stale released row preserves a replacement transcript at its pa
 	expect(h.snapshot().sessions.some(session => session.id === replacementId)).toBe(true);
 });
 
-test.skipIf(process.platform === "win32")("a missing managed deletion cannot discard receipts through a replacement symlink", async () => {
-	const h = await controlledFixture();
-	const sessionId = h.session.id;
-	await h.call("prompt", { sessionId, text: "app turn" });
-	const receipt = h.snapshot().deliveries.find(item => item.sessionId === sessionId)!;
-	expect(receipt.disposition).toBe("completed");
-	const file = h.sdk().sessionFile!;
-	await h.call("session.release", { sessionId });
-	await fs.rm(file);
-	const spill = `${file}.spill.unknown`;
-	await Bun.write(spill, "preserve");
-	await expect(h.call("session.delete", { sessionId })).rejects.toThrow("cleanup is pending");
-	const target = path.join(h.dataDir, "other.jsonl");
-	const bytes = `${JSON.stringify({ type: "session", id: crypto.randomUUID() })}\n`;
-	await Bun.write(target, bytes);
-	await fs.symlink(target, file);
-	await h.restart();
-	const saved = (await readCatalog(h.dataDir)) as SharedCatalog & { pendingDeletes?: unknown[] };
-	expect(saved.sessions.map(row => row.id)).toContain(sessionId);
-	expect(saved.pendingDeletes).toBeUndefined();
-	expect(h.snapshot().deliveries.find(item => item.id === receipt.id)?.sessionId).toBe(sessionId);
-	expect(await fs.readlink(file)).toBe(target);
-	expect(await Bun.file(target).text()).toBe(bytes);
-	expect(await Bun.file(spill).text()).toBe("preserve");
-});
+test.skipIf(process.platform === "win32")(
+	"a missing managed deletion cannot discard receipts through a replacement symlink",
+	async () => {
+		const h = await controlledFixture();
+		const sessionId = h.session.id;
+		await h.call("prompt", { sessionId, text: "app turn" });
+		const receipt = h.snapshot().deliveries.find(item => item.sessionId === sessionId)!;
+		expect(receipt.disposition).toBe("completed");
+		const file = h.sdk().sessionFile!;
+		await h.call("session.release", { sessionId });
+		await fs.rm(file);
+		const spill = `${file}.spill.unknown`;
+		await Bun.write(spill, "preserve");
+		await expect(h.call("session.delete", { sessionId })).rejects.toThrow("cleanup is pending");
+		const target = path.join(h.dataDir, "other.jsonl");
+		const bytes = `${JSON.stringify({ type: "session", id: crypto.randomUUID() })}\n`;
+		await Bun.write(target, bytes);
+		await fs.symlink(target, file);
+		await h.restart();
+		const saved = (await readCatalog(h.dataDir)) as SharedCatalog & { pendingDeletes?: unknown[] };
+		expect(saved.sessions.map(row => row.id)).toContain(sessionId);
+		expect(saved.pendingDeletes).toBeUndefined();
+		expect(h.snapshot().deliveries.find(item => item.id === receipt.id)?.sessionId).toBe(sessionId);
+		expect(await fs.readlink(file)).toBe(target);
+		expect(await Bun.file(target).text()).toBe(bytes);
+		expect(await Bun.file(spill).text()).toBe("preserve");
+	},
+);
 
 test("a same-ID hard-link refusal preserves the catalog row and delivery receipts", async () => {
 	const h = await controlledFixture();

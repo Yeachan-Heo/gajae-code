@@ -2385,16 +2385,16 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		return { h, catalogPath };
 	}
 
-	test.each(["present", "already absent"] as const)(
-		"a failed save after a completed deletion reports it without bringing the row back (transcript %s)",
-		async transcript => {
-			const { h, catalogPath } = await interruptFinalDeletionSave(transcript);
-			expect((await h.restart()).sessions).toEqual([]);
-			const saved: SavedCatalog = await Bun.file(catalogPath).json();
-			expect(saved.sessions).toEqual([]);
-			expect(saved.pendingDeletes).toBeUndefined();
-		},
-	);
+	test.each([
+		"present",
+		"already absent",
+	] as const)("a failed save after a completed deletion reports it without bringing the row back (transcript %s)", async transcript => {
+		const { h, catalogPath } = await interruptFinalDeletionSave(transcript);
+		expect((await h.restart()).sessions).toEqual([]);
+		const saved: SavedCatalog = await Bun.file(catalogPath).json();
+		expect(saved.sessions).toEqual([]);
+		expect(saved.pendingDeletes).toBeUndefined();
+	});
 
 	test("startup preserves an unknown spill and retries the missing transcript deletion once it is gone", async () => {
 		const h = await launch();

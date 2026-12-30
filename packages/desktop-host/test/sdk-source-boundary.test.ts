@@ -32,7 +32,11 @@ function violations(source: string, file: string): string[] {
 		if (!normalized.includes("coding-agent")) return;
 		if (sdkImports.has(normalized)) return;
 		// The held-title probe reads one transcript, never the whole workspace or a writer.
-		if (file === "packages/desktop-host/src/host.ts" && normalized === "@gajae-code/coding-agent/sdk/session-readonly/metadata") return;
+		if (
+			file === "packages/desktop-host/src/host.ts" &&
+			normalized === "@gajae-code/coding-agent/sdk/session-readonly/metadata"
+		)
+			return;
 		if (file === "packages/desktop-host/src/entry.ts" && bootstrapImports.has(normalized)) return;
 		// Reuse the canonical worker compile inventory, not runtime internals.
 		if (file === "packages/desktop/scripts/build-host.ts" && normalized === "../../coding-agent/scripts/compile-args")

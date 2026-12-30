@@ -444,7 +444,10 @@ interface SavedSession {
 interface Discovery {
 	discovered: SavedSession[];
 	placed: Map<SavedSession, string>;
-	before: Map<SavedSession, Pick<SavedSession, "file" | "sessionId" | "lastActivityAt" | "title"> & { starRevision: number }>;
+	before: Map<
+		SavedSession,
+		Pick<SavedSession, "file" | "sessionId" | "lastActivityAt" | "title"> & { starRevision: number }
+	>;
 	updates: Map<SavedSession, { createdAt: number; lastActivityAt: number; starred: boolean; title?: string }>;
 	starChanged: boolean;
 	/** An unplaced row's reason changed: only what it shows, nothing to save. */
@@ -2024,7 +2027,8 @@ export class DesktopHost {
 		const metadata = this.#catalog.sessions.find(session => session.id === this.#selected);
 		const refusal = metadata && this.#held.get(metadata.id);
 		if (!metadata || !refusal) return;
-		const owner = async () => (await probeSessionOwners([refusal.sessionId]).catch(() => undefined))?.get(refusal.sessionId);
+		const owner = async () =>
+			(await probeSessionOwners([refusal.sessionId]).catch(() => undefined))?.get(refusal.sessionId);
 		let probe = await owner();
 		// Read after the ownership probe so a terminal's final rename precedes the last refresh.
 		if (this.#closed || this.#held.get(metadata.id) !== refusal) return;
@@ -2037,8 +2041,7 @@ export class DesktopHost {
 		if (probe?.state === "free" || (probe?.state === "held" && probe.self)) {
 			probe = await owner();
 			// A short-lived second writer can finish entirely between the two owner probes.
-			if (probe?.state === "free" && this.#held.get(metadata.id) === refusal && !this.#closed)
-				await refreshTitle();
+			if (probe?.state === "free" && this.#held.get(metadata.id) === refusal && !this.#closed) await refreshTitle();
 		}
 		if (this.#closed || this.#held.get(metadata.id) !== refusal || !probe) return;
 		if (probe.state === "free" || (probe.state === "held" && probe.self)) return this.#letGo(metadata);
@@ -6514,7 +6517,13 @@ export class DesktopHost {
 		for (const row of this.#catalog.sessions) {
 			if (row.projectId !== project.id) continue;
 			const { file, sessionId, lastActivityAt } = row;
-			before.set(row, { file, sessionId, lastActivityAt, title: row.title, starRevision: this.#starRevisions.get(row) ?? 0 });
+			before.set(row, {
+				file,
+				sessionId,
+				lastActivityAt,
+				title: row.title,
+				starRevision: this.#starRevisions.get(row) ?? 0,
+			});
 		}
 		const { managed, local: desktop } = await listEmbeddedProjectSessions({
 			cwd: project.path,
@@ -6812,7 +6821,10 @@ export class DesktopHost {
 			const { createdAt, lastActivityAt, starred, title } = row;
 			// A listing must not undo a newer rename or replace a live writer's own title.
 			const nextTitle =
-				prior.title === title && !this.#live.has(row.id) && !this.#opening.has(row.id) && !this.#hasPendingDeletion(row)
+				prior.title === title &&
+				!this.#live.has(row.id) &&
+				!this.#opening.has(row.id) &&
+				!this.#hasPendingDeletion(row)
 					? next.title?.trim().slice(0, 200) || title
 					: title;
 			if (
