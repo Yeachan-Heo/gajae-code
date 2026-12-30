@@ -1591,6 +1591,25 @@ describe("broker session.resume with a host-supplied session store", () => {
 		});
 	});
 
+	it("refuses a host-store transcript that grows past the cap between precheck and bounded read", async () => {
+		const { root, agentDir, broker } = await fixture(vaultModule);
+		const { sessionId, sessionPath } = await saveThroughStore(root, agentDir, "growth race");
+		const previousGrow = process.env.GJC_TEST_VAULT_GROW_AFTER_STAT_SYNC;
+		process.env.GJC_TEST_VAULT_GROW_AFTER_STAT_SYNC = sessionPath;
+		try {
+			expect(
+				await broker.handleRequest(
+					"session.resume",
+					{ cwd: root, sessionId, sessionPath },
+					"grow-between-precheck-and-read",
+				),
+			).toMatchObject({ ok: false, error: { code: "not_found" } });
+		} finally {
+			if (previousGrow === undefined) delete process.env.GJC_TEST_VAULT_GROW_AFTER_STAT_SYNC;
+			else process.env.GJC_TEST_VAULT_GROW_AFTER_STAT_SYNC = previousGrow;
+		}
+	}, 15_000);
+
 	it("fails closed when the configured store cannot load", async () => {
 		const { root, agentDir, broker } = await fixture(path.join(import.meta.dir, "fixtures", "does-not-exist.ts"));
 		// A valid transcript at the managed path would satisfy the file-backed fallback, so the
@@ -1776,7 +1795,7 @@ async function shutdownPublishedBroker(agentDir: string): Promise<void> {
 }
 
 describe("broker host session storage fork risk before worktree preparation", () => {
-	it("refuses a fork worktree when the target project dotenv names a host store module", async () => {
+	it("allows an ordinary fork when only the target project dotenv names a host store module", async () => {
 		const created = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-fork-project-dotenv-store-"));
 		const root = await fs.realpath(created);
 		const agentDir = path.join(root, "agent");
@@ -1817,33 +1836,65 @@ describe("broker host session storage fork risk before worktree preparation", ()
 		try {
 			await broker.start();
 			const { sessionId, sessionPath } = await saveManagedFileSession(root, agentDir, "fork source");
-			const planned = planLaunchWorktree(root, {
-				enabled: true,
-				detached: false,
-				name: "host-store-refusal",
+			const resolver = vi.fn(() => {
+				throw new Error("synthetic spawn stop");
 			});
-			if (!planned.enabled) throw new Error("Expected a worktree plan");
+			setLifecycleCommandResolverForTest(broker, resolver);
 			const response = await broker.handleRequest(
 				"session.fork",
 				{
 					cwd: root,
 					sourceSessionId: sessionId,
 					sourceSessionPath: sessionPath,
-					worktree: { enabled: true, name: "host-store-refusal" },
 					readinessTimeoutMs: 60_000,
 				},
 				"fork-project-dotenv-host-store",
 			);
-			expect(response).toMatchObject({
-				ok: false,
-				error: {
-					code: "invalid_input",
-					message: "A host-supplied session store supports create and resume, not fork.",
+			expect(response).toMatchObject({ ok: false, error: { code: "spawn_failed" } });
+			expect(JSON.stringify(response)).not.toContain("host-supplied session store");
+			expect(resolver).toHaveBeenCalled();
+		} finally {
+			await broker.stop().catch(() => {});
+			if (previousModule === undefined) delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+			else process.env[HOST_SESSION_STORAGE_MODULE_ENV] = previousModule;
+			if (previousRejected === undefined) delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+			else process.env.GJC_SESSION_STORAGE_MODULE_REJECTED = previousRejected;
+			resetHostSessionStorageForTests();
+			await fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+		}
+	}, 60_000);
+
+	it("still refuses a fork when a configured host storage provider was rejected", async () => {
+		const created = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-fork-rejected-host-store-"));
+		const root = await fs.realpath(created);
+		const agentDir = path.join(root, "agent");
+		const previousModule = process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		const previousRejected = process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+		delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		process.env.GJC_SESSION_STORAGE_MODULE_REJECTED = "1";
+		setBrokerLaunchEnvironment(undefined);
+		resetHostSessionStorageForTests();
+		const broker = new Broker({ agentDir });
+		const resolver = vi.fn(() => {
+			throw new Error("synthetic spawn stop");
+		});
+		try {
+			await broker.start();
+			const { sessionId, sessionPath } = await saveManagedFileSession(root, agentDir, "fork source");
+			setLifecycleCommandResolverForTest(broker, resolver);
+			const response = await broker.handleRequest(
+				"session.fork",
+				{
+					cwd: root,
+					sourceSessionId: sessionId,
+					sourceSessionPath: sessionPath,
+					readinessTimeoutMs: 60_000,
 				},
-			});
-			expect(await fs.stat(planned.worktreePath).catch(() => null)).toBeNull();
-			const branches = runGit("branch", "--list", "host-store-refusal");
-			expect(branches.trim()).toBe("");
+				"fork-rejected-host-store",
+			);
+			expect(response).toMatchObject({ ok: false, error: { code: "invalid_input" } });
+			expect(JSON.stringify(response)).toContain("configured host session storage could not be loaded");
+			expect(resolver).not.toHaveBeenCalled();
 		} finally {
 			await broker.stop().catch(() => {});
 			if (previousModule === undefined) delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];

@@ -189,6 +189,7 @@ import {
 } from "./blob-store";
 import {
 	ensureHostSessionStorageIdentityForSessionsDir,
+	type HostSessionStorage,
 	hostSessionStorageModuleIdentityFor,
 } from "./host-session-storage";
 import { openVerifiedArtifactById } from "./internal/artifact-reader";
@@ -10339,6 +10340,7 @@ export class SessionManager {
 	};
 
 	readonly #storage: SessionStorage;
+	readonly #hostSessionStorage: HostSessionStorage | undefined;
 	readonly #managedSidecarFileStorage = new FileSessionStorage();
 	private constructor(
 		private cwd: string,
@@ -10354,6 +10356,10 @@ export class SessionManager {
 		if (filesystemScope) assertConfinementSupported();
 		this.#expectedConfinedRoot = expectedConfinedRoot;
 		const hostStorageModule = hostSessionStorageModuleIdentityFor(storage);
+		this.#hostSessionStorage =
+			hostStorageModule !== undefined || (persist && !(storage instanceof FileSessionStorage))
+				? (storage as HostSessionStorage)
+				: undefined;
 		if (hostStorageModule !== undefined) {
 			const establish = () => ensureHostSessionStorageIdentityForSessionsDir(storage, sessionDir);
 			sessionHostStorageBindings.set(this, {
@@ -22833,6 +22839,11 @@ export class SessionManager {
 
 	getSessionFile(): string | undefined {
 		return this.#sessionFile;
+	}
+
+	/** Host-supplied transcript storage owning this manager's transcripts, if any. */
+	getHostSessionStorage(): HostSessionStorage | undefined {
+		return this.#hostSessionStorage;
 	}
 	/**
 	 * On-disk transcript file size in bytes. Returns 0 when the file is

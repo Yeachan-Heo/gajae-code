@@ -16,7 +16,6 @@ function nativeLifecycle(): typeof import("@gajae-code/natives") {
 }
 
 import { $credentialEnv, getSessionsDir, logger, resolveEquivalentPath } from "@gajae-code/utils";
-import { canonicalEnvKey, type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { gjcChildInheritedEnv } from "@gajae-code/utils/shell-config";
 import {
 	loadAcceptedModelPresetRegistry,
@@ -52,7 +51,6 @@ import {
 } from "../../gjc-runtime/session-state-sidecar";
 import {
 	ensureHostSessionStorageIdentity,
-	HOST_SESSION_STORAGE_MODULE_ENV,
 	hostSessionStorageBindingsMatch,
 	hostStorageProbePath,
 	isValidHostSessionStorageModuleSpecifier,
@@ -1778,14 +1776,14 @@ async function validateHostStoredTranscript(
 	expectedIdentity: unknown,
 	loading: Promise<SessionStorage>,
 ): Promise<ValidatedTranscript | BrokerResponse> {
-	if (label !== "Saved")
-		return fail("invalid_input", "A host-supplied session store supports create and resume, not fork.");
 	let storage: SessionStorage;
 	try {
 		storage = await loading;
 	} catch {
 		return fail("invalid_input", "The configured host session storage could not be loaded.");
 	}
+	if (label !== "Saved")
+		return fail("invalid_input", "A host-supplied session store supports create and resume, not fork.");
 	const migration = await broker.settings.resolveDirectoryMigration(cwd);
 	if (migration !== "copy-retain" && migration !== "disabled")
 		return fail("invalid_input", "Broker directory migration policy is invalid.");
@@ -1797,8 +1795,9 @@ async function validateHostStoredTranscript(
 		return fail("invalid_input", "Saved session is outside the host-supplied session store scope.");
 	let snapshot: SessionStorageSnapshot;
 	try {
-		if (!storage.readSnapshotSync) throw new Error("readSnapshotSync is not implemented");
-		// Bound the file before the full snapshot: an oversized or unrelated transcript must not be
+		if (!storage.readSnapshotSync || !storage.readSnapshotBoundedSync)
+			throw new Error("bounded snapshot read is not implemented");
+		// Bound the file before the snapshot: an oversized or unrelated transcript must not be
 		// materialized in broker memory (the session host applies the same cap before its own read).
 		let stat: SessionStorageStat;
 		try {
@@ -1810,7 +1809,17 @@ async function validateHostStoredTranscript(
 			stat = storage.readRangeSync(canonicalPath, 0, 0).stat;
 		}
 		if (!stat.isFile || stat.size > MANAGED_ARTIFACT_MAX_FILE_BYTES) throw new Error("transcript_unbounded");
-		snapshot = storage.readSnapshotSync(canonicalPath);
+		// The precheck is metadata-only and racy. The bounded read allocates at most the cap from
+		// one descriptor, and the returned snapshot's own size and byte length must agree before
+		// anything is parsed or hashed.
+		snapshot = storage.readSnapshotBoundedSync(canonicalPath, MANAGED_ARTIFACT_MAX_FILE_BYTES);
+		if (
+			!snapshot.stat.isFile ||
+			snapshot.stat.size > MANAGED_ARTIFACT_MAX_FILE_BYTES ||
+			snapshot.bytes.byteLength > MANAGED_ARTIFACT_MAX_FILE_BYTES ||
+			snapshot.bytes.byteLength !== snapshot.stat.size
+		)
+			throw new Error("transcript_unbounded");
 	} catch {
 		return fail("not_found", "Requested saved session does not exist in the host-supplied session store.");
 	}
@@ -2251,33 +2260,20 @@ async function retainedHostStorageBindingRefusal(
 	return undefined;
 }
 
-function projectDeclaresHostStorageModule(snapshot: ProjectEnvSnapshot): boolean {
-	const target = HOST_SESSION_STORAGE_MODULE_ENV;
-	for (const name of Object.keys(snapshot.values)) {
-		if (canonicalEnvKey(name) !== target) continue;
-		const value = snapshot.values[name];
-		if (snapshot.dynamic.has(name) || (value !== undefined && value.trim().length > 0)) return true;
-	}
-	for (const name of snapshot.dynamic) if (canonicalEnvKey(name) === target) return true;
-	return false;
-}
-
 /**
- * The child session host loads its own cwd project dotenv, which the broker launch filter
- * hides. Resolve that project's provider declaration before preparing a worktree so a
- * host-store fork is refused without leaving launch worktree state behind, independent of
- * retention-bounded index rows.
+ * Fork refusal follows the broker's resolved or rejected trusted provider state. A project
+ * dotenv declaration alone is sanitized away by the child host and leaves the provider unset,
+ * so it must not veto an otherwise ordinary file-backed fork. Configured but untrusted,
+ * rejected or unprovable provider state still fails closed here.
  */
-function projectHostStorageForkRefusal(cwd: string, repoRoot: string | undefined): BrokerResponse | undefined {
-	let directory = cwd;
-	if (!fsSync.existsSync(directory) && repoRoot !== undefined) directory = repoRoot;
-	let snapshot: ProjectEnvSnapshot;
+function hostStorageForkRefusal(): BrokerResponse | undefined {
+	let configuredHostStorageModule: string | undefined;
 	try {
-		snapshot = projectEnvSnapshot(directory);
-	} catch {
-		return fail("invalid_input", "A host-supplied session store supports create and resume, not fork.");
+		configuredHostStorageModule = brokerHostSessionStorageModule();
+	} catch (error) {
+		return fail("invalid_input", error instanceof Error ? error.message : String(error));
 	}
-	if (!projectDeclaresHostStorageModule(snapshot)) return undefined;
+	if (configuredHostStorageModule === undefined) return undefined;
 	return fail("invalid_input", "A host-supplied session store supports create and resume, not fork.");
 }
 
@@ -7213,8 +7209,8 @@ async function launchInput(
 	// before a host is spawned with its cwd in the confined root.
 	const sourceConfined = await SessionManager.isConfinedTranscriptHeader(source.path).catch(() => true);
 	if (sourceConfined) return fail("confined_host_refused", CONFINE_LIFECYCLE_HOST_ERROR);
-	const projectStorageRefusal = projectHostStorageForkRefusal(cwd, worktreePlan?.repoRoot);
-	if (projectStorageRefusal) return projectStorageRefusal;
+	const hostStorageRefusal = hostStorageForkRefusal();
+	if (hostStorageRefusal) return hostStorageRefusal;
 	return {
 		id: randomUUID(),
 		cwd,

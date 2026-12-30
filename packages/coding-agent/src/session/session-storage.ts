@@ -6938,6 +6938,13 @@ export class MemorySessionStorage implements SessionStorage {
 		if (!entry) throw new Error(`File not found: ${path}`);
 		return { bytes: Buffer.from(entry.content), stat: this.#statFor(entry) };
 	}
+	readSnapshotBoundedSync(path: string, maxBytes: number): SessionStorageSnapshot {
+		if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new RangeError("Invalid session snapshot byte bound");
+		const entry = this.#files.get(path);
+		if (!entry) throw new Error(`File not found: ${path}`);
+		if (entry.content.byteLength > maxBytes) throw new Error("snapshot_exceeds_bound");
+		return { bytes: Buffer.from(entry.content), stat: this.#statFor(entry) };
+	}
 	captureVerifiedDeleteArtifactsSync(transcriptPath: string): SessionArtifactsDeletionAuthority {
 		const artifactsPath = transcriptPath.endsWith(".jsonl") ? transcriptPath.slice(0, -6) : transcriptPath;
 		if (this.#files.has(artifactsPath))

@@ -46,6 +46,11 @@ export class RecordingStorage extends MemorySessionStorage {
 		this.readPaths.add(filePath);
 		return super.readSnapshotSync(filePath);
 	}
+
+	override readSnapshotBoundedSync(filePath: string, maxBytes: number) {
+		this.readPaths.add(filePath);
+		return super.readSnapshotBoundedSync(filePath, maxBytes);
+	}
 }
 
 export const HOST_STORE_KEY = Symbol.for("gjc.test.hostSessionStorage");

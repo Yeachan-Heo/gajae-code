@@ -206,6 +206,7 @@ function ensureHostSessionStorageIdentityForPath(
  */
 export interface HostSessionStorage extends SessionStorage {
 	readSnapshotSync(path: string): SessionStorageSnapshot;
+	readSnapshotBoundedSync(path: string, maxBytes: number): SessionStorageSnapshot;
 	deleteSessionVerified(target: VerifiedSessionDeleteTarget): Promise<VerifiedSessionDeleteResult>;
 	captureVerifiedDeleteArtifactsSync(transcriptPath: string): SessionArtifactsDeletionAuthority;
 	/** Required so first-use effective-store identity creation is atomic across processes. */
@@ -226,8 +227,9 @@ const REQUIRED_METHODS = [
 	"exists",
 	"readText",
 	"readTextPrefix",
-	// Required HostSessionStorage snapshot method.
+	// Required HostSessionStorage snapshot methods.
 	"readSnapshotSync",
+	"readSnapshotBoundedSync",
 	// SessionStorage methods required for broker verified deletion.
 	"deleteSessionVerified",
 	"captureVerifiedDeleteArtifactsSync",

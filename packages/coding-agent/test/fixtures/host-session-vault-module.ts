@@ -161,6 +161,13 @@ export function createSessionStorage(): SessionStorage {
 						: arg,
 				);
 				const result = (member as (...a: unknown[]) => unknown).apply(target, mapped);
+				if (property === "statSync" && process.env.GJC_TEST_VAULT_GROW_AFTER_STAT_SYNC === String(args[0])) {
+					try {
+						fsSync.truncateSync(String(mapped[0]), 128 * 1024 * 1024 + 1);
+					} catch {
+						// Best-effort race simulation for the broker admission test.
+					}
+				}
 				return property === "listFilesSync" && Array.isArray(result)
 					? result.map(entry => toLogical(String(entry)))
 					: result;
