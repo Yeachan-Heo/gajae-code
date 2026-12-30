@@ -8658,6 +8658,7 @@ export class AgentSession {
 					// An awaited batch already at the ownership gate is out of an abort's reach: the gate's
 					// outcome decides whether its turn still runs, so only disposal cancels it there.
 					const revalidationSignal = awaitedBatch ? gateSignal : (signal ?? this.#disposeAbortController.signal);
+					const humanStopGeneration = this.#humanGoalStopGeneration;
 					await this.#revalidateActiveModelBinding(revalidationSignal);
 					if (abandoned()) return;
 					if (fenced()) {
@@ -8667,6 +8668,33 @@ export class AgentSession {
 					// An abort while the model was revalidated cancels this delivery, not only a later await.
 					if (!awaitedBatch && (signal?.aborted || this.#yieldDropEpoch !== dropEpoch))
 						throw promptPreflightCancelledError();
+					// A force-stop admitted while model binding revalidated publishes its fence
+					// after the earlier settlement check. Revalidate the stop generation and
+					// enforce the publication/owned-work fence again before admitting the turn.
+					const humanStoppedDuringRevalidation = this.#humanGoalStopGeneration !== humanStopGeneration;
+					if (humanStoppedDuringRevalidation || this.#hasPendingOwnedWorkSettlement()) {
+						try {
+							await this.#assertOwnedWorkSettledForNewTurn();
+						} catch (error) {
+							this.emitNotice(
+								"warning",
+								`A background result was not delivered: ${operatorErrorMessage(error)}`,
+								"session-ownership",
+							);
+							throw error;
+						}
+						if (abandoned()) return;
+						if (fenced()) {
+							deferred = true;
+							return "defer";
+						}
+						if (!awaitedBatch && (signal?.aborted || this.#yieldDropEpoch !== dropEpoch))
+							throw promptPreflightCancelledError();
+					}
+					if (humanStoppedDuringRevalidation || this.#humanGoalStopGeneration !== humanStopGeneration) {
+						deferred = true;
+						return "defer";
+					}
 					// Revalidation can await a pending provider-setup commit; classify any
 					// notifications that went stale during that wait before starting the run.
 					const readyFresh = classify();

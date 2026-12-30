@@ -1541,6 +1541,69 @@ describe("human-authoritative Ultragoal stop", () => {
 		}
 	});
 
+	test("idle delivery rechecks the stop fence after model-binding revalidation", async () => {
+		const h = await harness();
+		const sessionId = h.manager.getSessionId();
+		const savedGoal = h.session.getGoalModeState()!.goal;
+		vi.spyOn(AsyncJobManager, "endpointIdOf").mockReturnValue(sessionId);
+		const key: TurnRegistrationKey = {
+			endpointGeneration: 1,
+			lineageIdHash: "idle-revalidation-fence-lineage",
+			promptAttemptEpoch: 1,
+			endpointId: sessionId,
+			jobId: "idle-revalidation-fence-job",
+			jobGeneration: "gen-1",
+			goalId: savedGoal.id,
+			goalSource: "ultragoal",
+			goalRunId: sessionId,
+		};
+		registerOwnedRegistration(key, { isJobTerminal: () => false });
+		registerHumanGoalStopAbortHost(h.session, async () => ({ turn: "uncertain", ownedWork: "uncertain" }));
+		const revalidationEntered = Promise.withResolvers<void>();
+		const revalidationRelease = Promise.withResolvers<void>();
+		let pendingArmed = true;
+		const pendingSpy = vi.spyOn(h.registry, "pendingSavedModelCommit").mockImplementation(() => {
+			if (!pendingArmed) return undefined;
+			pendingArmed = false;
+			revalidationEntered.resolve();
+			return revalidationRelease.promise;
+		});
+		const notices: string[] = [];
+		h.session.subscribe(event => {
+			if (event.type === "notice") notices.push(event.message);
+		});
+		const unregisterKind = h.session.yieldQueue.register("test-idle-revalidation-fence", {
+			isStale: () => false,
+			groupKey: () => "idle-revalidation-fence",
+			build: () => ({
+				role: "custom",
+				customType: "test-idle-revalidation-fence",
+				content: "idle background result",
+				display: false,
+				timestamp: Date.now(),
+			}),
+		});
+		const awaitedSpy = vi.spyOn(h.session.yieldQueue, "isBuiltFromAwaitedResult").mockReturnValue(true);
+		const promptSpy = vi.spyOn(h.session.agent, "prompt").mockRejectedValue(new Error("idle prompt reached"));
+		try {
+			h.session.yieldQueue.enqueue("test-idle-revalidation-fence", {});
+			const flush = h.session.yieldQueue.flush("idle");
+			await revalidationEntered.promise;
+			await h.drop();
+			revalidationRelease.resolve();
+			await flush;
+			expect(promptSpy).not.toHaveBeenCalled();
+			expect(notices.some(message => message.includes("A background result was not delivered"))).toBe(true);
+		} finally {
+			revalidationRelease.resolve();
+			pendingSpy.mockRestore();
+			promptSpy.mockRestore();
+			awaitedSpy.mockRestore();
+			unregisterKind();
+			unregisterOwnedRegistration(key);
+		}
+	});
+
 	test("inline force drop writes a stopped-history fence that blocks restart continuation", async () => {
 		const h = await harness("steer", false, true, { goal: "user" });
 		const cwd = h.root.path();
