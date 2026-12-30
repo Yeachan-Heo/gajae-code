@@ -118,6 +118,7 @@ import { SSHCommandController } from "./controllers/ssh-command-controller";
 import type { SttModeController } from "./controllers/stt-controller";
 import { TodoCommandController } from "./controllers/todo-command-controller";
 import { IrcObservationLedger } from "./irc-observation-ledger";
+import { IrcObservationPresence } from "./irc-observation-presence";
 import { JobsObserver } from "./jobs-observer";
 import { MainRoot } from "./main-root";
 import { OAuthManualInputManager } from "./oauth-manual-input";
@@ -421,6 +422,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	historyStorage?: HistoryStorage;
 	#historyStorageLoad?: Promise<HistoryStorage | undefined>;
 	readonly ircLedger = new IrcObservationLedger();
+	readonly ircObservationPresence = new IrcObservationPresence();
 
 	ui: TUI;
 	mainRoot: MainRoot;
