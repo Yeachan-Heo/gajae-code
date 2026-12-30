@@ -48,6 +48,14 @@ export interface OwnerManifest extends TaskArtifactOwnerLocator {
 	readonly directoryFileId?: string;
 }
 
+interface OwnerVolumeObservation {
+	readonly dev: bigint;
+	readonly ino: bigint;
+	readonly volumeGuid: string;
+	readonly fileId?: string;
+	readonly fileSystem?: string;
+}
+
 function sessionRootStore(
 	context: TaskArtifactOwnerStorageContext,
 	access: "read-only" | "read-write",
@@ -174,15 +182,7 @@ export function captureOwnerVolumeGuid(ownerPath: string): string | undefined {
 function observeOwnerVolumeIdentity(
 	context: TaskArtifactOwnerStorageContext,
 	ownerPath: string,
-):
-	| {
-			readonly dev: bigint;
-			readonly ino: bigint;
-			readonly volumeGuid: string;
-			readonly fileId?: string;
-			readonly fileSystem?: string;
-	  }
-	| undefined {
+): OwnerVolumeObservation | undefined {
 	const platform = ownerPlatform();
 	if (platform !== "win32") return undefined;
 	const ownerStat = fs.lstatSync(ownerPath, { bigint: true });
@@ -358,8 +358,7 @@ function enrollLegacyOwnerVolumeGuid(
 	const ownerPath = path.join(context.sessionsRoot, ownerRelativePath(locator.ownerId));
 	const observed = observeOwnerVolumeIdentity(context, ownerPath);
 	if (!observed) return manifest;
-	if (isRefsFileSystem(observed.fileSystem))
-		throw new Error("task_artifact_owner_identity_mismatch");
+	if (isRefsFileSystem(observed.fileSystem)) throw new Error("task_artifact_owner_identity_mismatch");
 	if (
 		observed.dev.toString() !== locator.directoryDev ||
 		observed.ino.toString() !== locator.directoryIno ||
@@ -562,9 +561,7 @@ export function verifiedWindowsOwnerLocatorRebind(
 			transcriptIdentity.dev !== evidenceDev
 		)
 			return false;
-		let observedOwner:
-			| { readonly fileId?: string; readonly fileSystem?: string }
-			| undefined;
+		let observedOwner: { readonly fileId?: string; readonly fileSystem?: string } | undefined;
 		try {
 			const ownerPath = path.join(context.sessionsRoot, ownerRelativePath(persistedLocator.ownerId));
 			observedOwner = observeOwnerVolumeIdentity(context, ownerPath);
@@ -615,9 +612,7 @@ export function validateWindowsOwnerDeletionEvidenceVolume(
 ): boolean {
 	if (ownerPlatform() !== "win32") return true;
 	const normalizedEvidence =
-		evidence.volumeGuid === undefined
-			? undefined
-			: windowsVolumeGuidFromCanonicalPath(evidence.volumeGuid);
+		evidence.volumeGuid === undefined ? undefined : windowsVolumeGuidFromCanonicalPath(evidence.volumeGuid);
 	if (
 		evidence.volumeGuid !== undefined &&
 		(normalizedEvidence === undefined || normalizedEvidence.length !== evidence.volumeGuid.length)
@@ -626,7 +621,7 @@ export function validateWindowsOwnerDeletionEvidenceVolume(
 	const ownerPath = path.join(context.sessionsRoot, ownerRelativePath(evidence.locator.ownerId));
 	const ownerExists = fs.existsSync(ownerPath);
 	const targetPath = ownerExists ? ownerPath : path.dirname(ownerPath);
-	let observed: ReturnType<typeof observeOwnerVolumeIdentity>;
+	let observed: OwnerVolumeObservation | undefined;
 	try {
 		observed = observeOwnerVolumeIdentity(context, targetPath);
 	} catch {
