@@ -1209,23 +1209,23 @@ test("blocks future acquisition when staging root identity cannot be captured", 
 	await expect(fs.lstat(lock)).rejects.toMatchObject({ code: "ENOENT" });
 });
 
-test.skipIf(process.platform !== "darwin" || process.getuid?.() === 0)(
-	"suggests checking parent directory access when a staged snapshot fails on macOS",
+test.skipIf((process.platform !== "darwin" && process.platform !== "linux") || process.getuid?.() === 0)(
+	"acquires and releases a lock through a searchable parent directory without read permission",
 	async () => {
 		const { root } = await makeFixture();
 		const project = path.join(root, "project");
 		await fs.mkdir(project);
 		const file = path.join(project, "state");
-		// The project remains writable, but the native absolute path walk opens each parent for reading.
+		await Bun.write(file, "unchanged");
+		// The project remains writable, but traversing to it only needs search permission on the parent.
 		const mode = (await fs.stat(root)).mode & 0o777;
 		await fs.chmod(root, 0o100);
+		let release: (() => Promise<void>) | undefined;
 		try {
-			await Bun.write(file, "unchanged");
-			await expect(acquireFileLock(file, quickAcquire)).rejects.toMatchObject({
-				code: "io_error",
-				message: expect.stringContaining("parent directories"),
-			});
+			release = await acquireFileLock(file, quickAcquire);
+			expect(await Bun.file(file).text()).toBe("unchanged");
 		} finally {
+			await release?.();
 			await fs.chmod(root, mode);
 		}
 		expect(await Bun.file(file).text()).toBe("unchanged");

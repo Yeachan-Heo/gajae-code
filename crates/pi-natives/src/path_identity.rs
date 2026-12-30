@@ -7772,58 +7772,85 @@ pub(crate) mod platform {
 		}
 	}
 
+	/// Flags for opening an intermediate ancestor directory during path
+	/// traversal. Traversal only needs search (execute) permission; read
+	/// permission is needed only when enumerating entries. A search-only
+	/// descriptor lets a writable project under a searchable but unreadable
+	/// ancestor (for example a macOS privacy-restricted directory or a mode
+	/// 0100 parent) still acquire and release file locks. The returned final
+	/// parent stays read-open because callers fsync it.
+	#[cfg(any(target_os = "macos", target_os = "ios"))]
+	const fn directory_search_open_flags() -> libc::c_int {
+		libc::O_SEARCH | libc::O_CLOEXEC
+	}
+
+	#[cfg(any(target_os = "linux", target_os = "android"))]
+	const fn directory_search_open_flags() -> libc::c_int {
+		libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC
+	}
+
+	#[cfg(not(any(
+		target_os = "macos",
+		target_os = "ios",
+		target_os = "linux",
+		target_os = "android"
+	)))]
+	const fn directory_search_open_flags() -> libc::c_int {
+		libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC
+	}
+
 	fn open_parent_no_follow(
 		path: &Path,
 	) -> Result<(libc::c_int, CString), Box<NativeExactUnlinkResult>> {
 		let walk_path = descriptor_walk_path(path);
-		let base = if walk_path.is_absolute() {
-			b"/\0"
-		} else {
-			b".\0"
-		};
-		// SAFETY: the live descriptor, where used, and NUL-terminated path remain
-		// valid.
-		let mut parent_fd = unsafe {
-			libc::open(base.as_ptr().cast(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
-		};
-		if parent_fd < 0 {
-			return Err(Box::new(NativeExactUnlinkResult::failure(security_code(
-				&std::io::Error::last_os_error(),
-			))));
-		}
 		let mut segments = Vec::new();
 		for component in walk_path.components() {
 			match component {
 				Component::Normal(segment) => segments.push(segment.as_bytes().to_vec()),
 				Component::RootDir | Component::CurDir => {},
 				Component::ParentDir | Component::Prefix(_) => {
-					// SAFETY: this branch owns the live descriptor and closes it exactly once.
-					unsafe { libc::close(parent_fd) };
 					return Err(Box::new(NativeExactUnlinkResult::failure("io_error")));
 				},
 			}
 		}
 		let Some((name_bytes, ancestors)) = segments.split_last() else {
-			// SAFETY: this branch owns the live descriptor and closes it exactly once.
-			unsafe { libc::close(parent_fd) };
 			return Err(Box::new(NativeExactUnlinkResult::failure("io_error")));
 		};
-		for segment_bytes in ancestors {
+		let base = if walk_path.is_absolute() {
+			b"/\0"
+		} else {
+			b".\0"
+		};
+		let base_flags = if ancestors.is_empty() {
+			libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC
+		} else {
+			directory_search_open_flags()
+		};
+		// SAFETY: the live descriptor, where used, and NUL-terminated path remain
+		// valid.
+		let mut parent_fd = unsafe { libc::open(base.as_ptr().cast(), base_flags) };
+		if parent_fd < 0 {
+			return Err(Box::new(NativeExactUnlinkResult::failure(security_code(
+				&std::io::Error::last_os_error(),
+			))));
+		}
+		for (index, segment_bytes) in ancestors.iter().enumerate() {
 			let Ok(segment) = CString::new(segment_bytes.as_slice()) else {
 				// SAFETY: this branch owns the live descriptor and closes it exactly once.
 				unsafe { libc::close(parent_fd) };
 				return Err(Box::new(NativeExactUnlinkResult::failure("io_error")));
 			};
 			// Each ancestor is opened no-follow; the kernel enforces the directory and
-			// symlink predicates without a redundant successful-path metadata probe.
-			// SAFETY: the parent descriptor and NUL-terminated component remain live.
-			let next_fd = unsafe {
-				libc::openat(
-					parent_fd,
-					segment.as_ptr(),
-					libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-				)
+			// symlink predicates without a redundant successful-path metadata probe. Only
+			// the final parent needs a read-open descriptor because callers fsync it;
+			// intermediate ancestors are only used for traversal.
+			let open_flags = if index + 1 == ancestors.len() {
+				libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW
+			} else {
+				directory_search_open_flags() | libc::O_NOFOLLOW
 			};
+			// SAFETY: the parent descriptor and NUL-terminated component remain live.
+			let next_fd = unsafe { libc::openat(parent_fd, segment.as_ptr(), open_flags) };
 			if next_fd < 0 {
 				// Capture the failed open before a diagnostic syscall or close changes errno.
 				let error = std::io::Error::last_os_error();

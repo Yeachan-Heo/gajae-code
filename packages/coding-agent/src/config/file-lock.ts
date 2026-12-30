@@ -3529,7 +3529,7 @@ async function tryAcquireLock(
 			if (!staged.ok || !staged.snapshot) {
 				const hint =
 					process.platform === "darwin" && staged.code === "io_error"
-						? " Check read access to the lock directory and its parent directories, including macOS privacy permissions for the terminal app."
+						? " Check access permissions for the lock directory and its parent directories, including macOS privacy permissions for the terminal app."
 						: "";
 				const failure = new Error(
 					`Failed to snapshot staged file lock: ${staged.code ?? "unknown"}.${hint}`,
