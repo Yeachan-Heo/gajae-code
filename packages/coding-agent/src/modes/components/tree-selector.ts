@@ -10,14 +10,16 @@ import {
 	TruncatedText,
 	truncateToWidth,
 } from "@gajae-code/tui";
-import { sanitizeDisplayLine } from "@gajae-code/utils";
+import { getAgentDir, sanitizeDisplayLine } from "@gajae-code/utils";
 import type { TreeFilterMode } from "../../config/settings-schema";
 import { theme } from "../../modes/theme/theme";
 import { matchesAppInterrupt } from "../../modes/utils/keybinding-matchers";
+import { isCanonicalSessionId } from "../../sdk/session-id";
 import type { SubsessionGraphChild } from "../../sdk/subsession-service";
 import { isSilentAbort } from "../../session/messages";
 import type { SessionTreeNode } from "../../session/session-manager";
 import { shortenPath } from "../../tools/render-utils";
+import { formatAttachCommand, formatAttachCommandAffordance, isAttachAvailable } from "../attach-command";
 import { DynamicBorder } from "./dynamic-border";
 
 /** Gutter info: position (displayIndent where connector was) and whether to show │ */
@@ -813,16 +815,59 @@ class TreeList implements Component {
 export interface TreeSelectorSessionGraph {
 	readonly children: readonly SubsessionGraphChild[];
 	readonly onSelect: (sessionId: string) => void;
+	readonly onAttach?: (sessionId: string) => unknown;
+	readonly attachAgentDir?: string;
+	readonly requestRender?: () => void;
 }
 
 class SessionGraphList implements Component {
 	#selectedIndex = 0;
+	#notice = "";
+	#attachCopySerial = 0;
 
 	constructor(
 		private readonly graph: TreeSelectorSessionGraph,
 		private readonly maxVisibleLines: number,
 		private readonly onCancel: () => void,
 	) {}
+
+	#attachCommand(sessionId: string): string {
+		return formatAttachCommand(sessionId, this.graph.attachAgentDir ?? getAgentDir());
+	}
+
+	#setNotice(notice: string): void {
+		this.#notice = notice;
+		this.graph.requestRender?.();
+	}
+
+	#attachFailure(error: unknown, display: string): string {
+		const message = error instanceof Error ? error.message : String(error);
+		return `Failed to copy attach command: ${display} — ${sanitizeGraphText(message)}`;
+	}
+
+	async #copyAttachCommand(sessionId: string, onAttach: (sessionId: string) => unknown): Promise<void> {
+		const display = formatAttachCommandAffordance(this.#attachCommand(sessionId));
+		const serial = ++this.#attachCopySerial;
+		let result: unknown;
+		try {
+			result = onAttach(sessionId);
+		} catch (error) {
+			if (serial === this.#attachCopySerial) this.#setNotice(this.#attachFailure(error, display));
+			return;
+		}
+		if (!result || typeof (result as PromiseLike<unknown>).then !== "function") {
+			if (serial === this.#attachCopySerial) this.#setNotice(`Copied attach command: ${display}`);
+			return;
+		}
+		this.#setNotice(`Copying attach command: ${display}`);
+		try {
+			await result;
+		} catch (error) {
+			if (serial === this.#attachCopySerial) this.#setNotice(this.#attachFailure(error, display));
+			return;
+		}
+		if (serial === this.#attachCopySerial) this.#setNotice(`Copied attach command: ${display}`);
+	}
 
 	#move(delta: number, wrap: boolean): void {
 		const count = this.graph.children.length;
@@ -863,12 +908,25 @@ class SessionGraphList implements Component {
 			const text = `[${child.hostState}] ${sanitizeGraphText(child.label)} (${sanitizeGraphText(child.sessionId)}) · ${sanitizeGraphText(target)}`;
 			lines.push(truncateToWidth(`${cursor}${text}`, width));
 		}
+		const selected = children[this.#selectedIndex];
 		lines.push(
 			truncateToWidth(
 				theme.fg("muted", `  (${this.#selectedIndex + 1}/${children.length})  Tab:entries  Enter:open session`),
 				width,
 			),
 		);
+		if (selected && isAttachAvailable(selected.hostState) && isCanonicalSessionId(selected.sessionId)) {
+			lines.push(
+				truncateToWidth(
+					theme.fg(
+						"dim",
+						`  Attach from another terminal: ${sanitizeGraphText(formatAttachCommandAffordance(this.#attachCommand(selected.sessionId)))}  a:copy command`,
+					),
+					width,
+				),
+			);
+		}
+		if (this.#notice) lines.push(truncateToWidth(theme.fg("dim", `  ${this.#notice}`), width));
 		return lines;
 	}
 
@@ -880,6 +938,20 @@ class SessionGraphList implements Component {
 		else if (matchesKey(keyData, "enter") || matchesKey(keyData, "return") || keyData === "\n") {
 			const selected = this.graph.children[this.#selectedIndex];
 			if (selected) this.graph.onSelect(selected.sessionId);
+		} else if (keyData === "a") {
+			const selected = this.graph.children[this.#selectedIndex];
+			if (selected && !isAttachAvailable(selected.hostState)) {
+				this.#notice = `Attach command unavailable for a ${selected.hostState} child session.`;
+			} else if (selected && isCanonicalSessionId(selected.sessionId)) {
+				const onAttach = this.graph.onAttach;
+				if (!onAttach) {
+					this.#setNotice("Attach command unavailable.");
+				} else {
+					void this.#copyAttachCommand(selected.sessionId, onAttach);
+				}
+			} else if (selected) {
+				this.#notice = "Attach command unavailable for this session id.";
+			}
 		} else if (matchesAppInterrupt(keyData) || matchesKey(keyData, "ctrl+c")) this.onCancel();
 	}
 }
