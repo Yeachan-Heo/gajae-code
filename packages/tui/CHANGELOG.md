@@ -2,6 +2,46 @@
 
 ## [Unreleased]
 
+## [0.24.3] - 2026-12-30
+
+## [0.24.2] - 2026-12-30
+
+### Changed
+
+- Replace `LRUCache` hot-path caches in `TUI` with bounded 2-generation maps (`BoundedGenerationalCache`), add ASCII fast paths for terminal normalization and key matching, add O(1) `KeybindingsManager.hasAnyMatch` and nested `Container`-aware viewport-anchor focus invalidation, cap `Editor` undo history at 200 entries, and release parsed `Markdown` AST references after streaming completes.
+
+- Mouse-wheel events over a focused overlay that handles the wheel are delivered to that overlay with local coordinates instead of scrolling the main transcript. Overlays without wheel handling keep the previous transcript-scroll behavior.
+
+- Hold `TUI`'s global `onDefaultTabWidthChange` subscription via `WeakRef` with self-unsubscription so stopped or abandoned `TUI` instances cannot leak terminals and buffers, capture painted viewport observations in place lazily, and add pure-ASCII no-ESC fast paths in line normalization and sanitization.
+
+### Fixed
+
+- Settled transcript rows above a live preview are still admitted to native scrollback when a later status sibling clears the combined preview, so user messages and assistant replies stay reachable while a background card or awaited tool remains live.
+
+- Preserve transcript history when a tool finishes during a foreground resize while reading earlier output, or when the editor changes height across a handoff. Clear stale editor text from the shell prompt. Keep the last user message when closing a split and refresh Windows console dimensions before repainting after an external editor. Keep transient first-paint errors out of scrollback and avoid duplicate returns or skipped wheel steps when the host is slow to acknowledge paging.
+
+- Paging through transcript history keeps the queued scroll target while the host is slow to acknowledge movement, and recovers to a clean live viewport when a scroll reply is lost instead of leaving the pane paged or landing on the wrong row. Stopping or suspending while a return to live is pending retries the reset after a failure without repeating an acknowledged zero.
+- A transient render error shows `[render error: ...]` in place without saving the diagnostic to native scrollback or duplicating rows, and the transcript recovers in place once rendering succeeds.
+
+- Live transcript redraws no longer alternate between blank spacer rows and the transcript tail after rewinding or when a running tool shrinks. The viewport stays stable across repeated frames while native scrollback rows remain unique.
+- Folding completed tool output no longer leaves a large gap above the composer. Returning from older messages preserves output received while scrolling, and changes to the activity indicator no longer repeat the top rows of the conversation.
+- Resizing while paging no longer duplicates the reviewed page in xterm.js. Direct Herdr sessions scroll the pane's existing history instead of drawing old rows over live output. Typing returns to the latest output.
+- Parallel tool calls keep their own cards when another message finishes first, without leaving an extra “started” line in the conversation.
+
+- Preserve scrollback when closing a split after the editor shrinks, including repeated resizes that expose more history than the blank rows above the conversation.
+
+- Shrinking a terminal no longer masks transcript rows that are still above the new viewport as already archived. Width-only, height-only, repeated and combined resizes keep user messages, streamed replies and settled background task cards visible once and in order, including while scrolled up.
+
+- Stranded transcript contractions keep native scrollback admission anchored to the committed prefix, so later appends repaint the committed tail in place and admit only unseen rows without duplicating history.
+
+- Keep committed transcript rows in order exactly once across temporary TUI suspension and pane resize, including inline PageUp and subsequent appends, without clearing native history or switching buffers.
+
+- Keep wrapped transcript rows when a split gets narrower and taller at the same time, including when the editor cursor sits above its bottom border. Refresh cached text when the tab width changes.
+
+### Breaking Changes
+
+- `Component.deferTranscriptResult(appendResult)` has been removed. Components that opt into relocation should implement `moveToTranscriptTail(): void` instead. Keep rendering the original card and report completion via `isTranscriptSettled()`. The container moves the card before calling the hook; remove any callback that appended a marker or a second result component.
+
 ## [0.24.1] - 2026-12-26
 
 ### Fixed
