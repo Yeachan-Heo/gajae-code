@@ -8626,6 +8626,11 @@ export class AgentSession {
 							const admissionGate = this.#sessionTurnAdmissionGate(gateSignal);
 							if (admissionGate) await awaitPromptInvocationPreflight(admissionGate, gateSignal);
 						}
+						// Background notifications must not start a turn beside owned work the
+						// force-stop could not settle.
+						if (!abandoned() && !fenced() && this.#hasPendingOwnedWorkSettlement()) {
+							await this.#assertOwnedWorkSettledForNewTurn();
+						}
 					} catch (error) {
 						failure = { error };
 					}

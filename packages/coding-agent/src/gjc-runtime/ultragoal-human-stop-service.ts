@@ -285,10 +285,19 @@ export async function cancelUltragoalRun(
 		// Session recovery and native plan admission/mutation both consume it, so a
 		// crash after this write cannot leave a stopped run restorable or runnable.
 		if (onCommit) {
-			await writeJsonAtomic(holdPath, await createHumanCancellationMarker(cwd, sessionId, goalId), {
-				cwd,
-				durable: true,
-			});
+			// Serialize the final stop-fence publication with hold-aware state writes:
+			// a writer that already passed its hold check must either commit before this
+			// fence is visible or recheck and refuse after the shared lock is released.
+			await withWorkflowStateLock(
+				holdPath,
+				async () => {
+					await writeJsonAtomic(holdPath, await createHumanCancellationMarker(cwd, sessionId, goalId), {
+						cwd,
+						durable: true,
+					});
+				},
+				{ cwd },
+			);
 			// Dispatch owned abort at the shared-fence commit, before any secondary
 			// marker write can fail and prevent termination. The callback starts
 			// settlement; it must not wait for it under this lock.

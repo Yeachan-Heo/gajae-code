@@ -106,6 +106,7 @@ import {
 	readWorkflowTransactionJournal,
 	reserveWorkflowRunDirectory,
 	type StateWriterAuditContext,
+	type StateWriterOptions,
 	softDelete,
 	updateWorkflowTransactionJournal,
 	type WorkflowEnvelopeIntegrityMismatch,
@@ -115,7 +116,7 @@ import {
 	writeArtifact,
 	writeGuardedWorkflowEnvelopeAtomic,
 } from "./state-writer";
-import { isUltragoalRunHeld } from "./ultragoal-cancellation";
+import { humanCancellationPath, isUltragoalRunHeld } from "./ultragoal-cancellation";
 import { bindUltragoalPlanningToCompletedPlan, readUltragoalPlanSnapshot } from "./ultragoal-runtime";
 import {
 	anchorInputFileArgs,
@@ -1369,6 +1370,38 @@ async function syncWorkflowSkillState(options: {
 }
 
 /**
+ * Serialize a hold-aware Ultragoal state write with stop-marker publication.
+ * The hold decision and the mode-state publication both happen while holding
+ * the shared per-session stop-fence lock, so a write admitted before a
+ * force-stop either commits before the fence becomes visible or refuses.
+ */
+async function withHoldAwareStateWriteLock<T>(
+	filePath: string,
+	write: () => Promise<T>,
+	options: StateWriterOptions,
+	sessionId?: string,
+): Promise<T> {
+	return await withWorkflowStateLock(
+		filePath,
+		async () => {
+			if (sessionId === undefined) return await write();
+			if (await isUltragoalRunHeld(options.cwd ?? process.cwd(), sessionId)) {
+				throw new StateCommandError(
+					2,
+					"Ultragoal is on hold; refusing state mutation. Start a new run in a new session.",
+				);
+			}
+			return await withWorkflowStateLock(
+				humanCancellationPath(options.cwd ?? process.cwd(), sessionId),
+				write,
+				options,
+			);
+		},
+		options,
+	);
+}
+
+/**
  * Reconcile a workflow skill's mode-state + active-state/HUD from a caller-derived
  * payload. Unlike `gjc state write`, this is a derived repair: callers reconcile from
  * an authoritative source (e.g. the ultragoal plan/ledger), where intermediate
@@ -1400,7 +1433,16 @@ export async function reconcileWorkflowSkillState(options: {
 	});
 	return withWorkflowStateLock(
 		path.relative(options.cwd, modeStateFile(options.cwd, options.mode, sessionId)),
-		async () => reconcileWorkflowSkillStateUnlocked(options, sessionId),
+		async () => {
+			if (options.mode !== "ultragoal") return reconcileWorkflowSkillStateUnlocked(options, sessionId);
+			// Serialize the final hold decision and state publication with stop-fence
+			// publication, not only the mode-state lock.
+			return await withWorkflowStateLock(
+				humanCancellationPath(options.cwd, sessionId),
+				() => reconcileWorkflowSkillStateUnlocked(options, sessionId),
+				{ cwd: options.cwd },
+			);
+		},
 		{ cwd: options.cwd },
 	);
 }
@@ -1873,7 +1915,7 @@ async function handleWrite(args: readonly string[], cwd: string): Promise<StateC
 	}
 	const filePath = modeStateFile(cwd, mode, sessionId);
 	const forced = hasFlag(args, "--force");
-	return await withWorkflowStateLock(
+	return await withHoldAwareStateWriteLock(
 		filePath,
 		async () => {
 			const existingRead = await readExistingStateForMutation(filePath);
@@ -2107,6 +2149,7 @@ async function handleWrite(args: readonly string[], cwd: string): Promise<StateC
 			};
 		},
 		{ cwd },
+		mode === "ultragoal" ? sessionId : undefined,
 	);
 }
 

@@ -6,7 +6,14 @@ import { Agent } from "@gajae-code/agent-core";
 import type { ToolResultMessage } from "@gajae-code/ai";
 import { getBundledModel } from "@gajae-code/ai/models";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
-import { getAgentDir, getConfigRootDir, resetAgentDirFromEnvironment, setAgentDir, TempDir } from "@gajae-code/utils";
+import {
+	getAgentDir,
+	getConfigRootDir,
+	getTrustedHomeDir,
+	resetAgentDirFromEnvironment,
+	setAgentDir,
+	TempDir,
+} from "@gajae-code/utils";
 import type { BunFile } from "bun";
 import { AsyncJobManager } from "../src/async/job-manager";
 import { signHostEvidence } from "../src/config/machine-identity";
@@ -1487,6 +1494,48 @@ describe("human-authoritative Ultragoal stop", () => {
 			});
 			expect(h.session.isStreaming).toBe(false);
 		} finally {
+			unregisterOwnedRegistration(key);
+		}
+	});
+
+	test("idle background delivery cannot start a turn beside unsettled force-drop owned work", async () => {
+		const h = await harness();
+		const sessionId = h.manager.getSessionId();
+		const savedGoal = h.session.getGoalModeState()!.goal;
+		vi.spyOn(AsyncJobManager, "endpointIdOf").mockReturnValue(sessionId);
+		const key: TurnRegistrationKey = {
+			endpointGeneration: 1,
+			lineageIdHash: "idle-owned-fence-lineage",
+			promptAttemptEpoch: 1,
+			endpointId: sessionId,
+			jobId: "idle-owned-fence-job",
+			jobGeneration: "gen-1",
+			goalId: savedGoal.id,
+			goalSource: "ultragoal",
+			goalRunId: sessionId,
+		};
+		registerOwnedRegistration(key, { isJobTerminal: () => false });
+		registerHumanGoalStopAbortHost(h.session, async () => ({ turn: "uncertain", ownedWork: "uncertain" }));
+		const unregisterKind = h.session.yieldQueue.register("test-idle-owned-fence", {
+			isStale: () => false,
+			groupKey: () => "idle-owned-fence",
+			build: () => ({
+				role: "custom",
+				customType: "test-idle-owned-fence",
+				content: "idle background result",
+				display: false,
+				timestamp: Date.now(),
+			}),
+		});
+		const promptSpy = vi.spyOn(h.session.agent, "prompt").mockRejectedValue(new Error("idle prompt reached"));
+		try {
+			await h.drop();
+			h.session.yieldQueue.enqueue("test-idle-owned-fence", {});
+			await h.session.yieldQueue.flush("idle");
+			expect(promptSpy).not.toHaveBeenCalled();
+		} finally {
+			promptSpy.mockRestore();
+			unregisterKind();
 			unregisterOwnedRegistration(key);
 		}
 	});
@@ -3988,6 +4037,104 @@ describe("human-authoritative Ultragoal stop", () => {
 			else process.env.PI_CODING_AGENT_DIR = previousPiAgentDir;
 			resetAgentDirFromEnvironment();
 			customAgentDir.removeSync();
+		}
+	});
+
+	test("a stop fence still holds when all matching installation key material is lost before goal drop", async () => {
+		await withTempHome(async () => {
+			const h = await harness("steer", true, true, { goal: "user" });
+			const cwd = h.manager.getCwd();
+			const sessionId = h.manager.getSessionId();
+			const saved = h.session.getGoalModeState()!;
+			const hold = humanCancellationPath(cwd, sessionId);
+			const write = stateWriter.writeJsonAtomic;
+			const spy = vi.spyOn(stateWriter, "writeJsonAtomic").mockImplementation(async (...args) => {
+				const result = await write(...args);
+				if (args[0] === hold) throw new Error("simulated process exit");
+				return result;
+			});
+			try {
+				await expect(h.stop()).rejects.toThrow("simulated process exit");
+			} finally {
+				spy.mockRestore();
+			}
+			expect(await Bun.file(hold).json()).toMatchObject({ held: true, goalId: saved.goal.id });
+			// Lose the installation secret and every continuity key copy after the
+			// durable stop marker was published but before the goal was dropped.
+			await fs.rm(path.join(getConfigRootDir(), "machine-identity.secret"), { force: true });
+			await fs.rm(path.join(getAgentDir(), "host-evidence-keys"), { recursive: true, force: true });
+			await fs.rm(path.join(getTrustedHomeDir(), ".gjc-host-evidence-keys"), { recursive: true, force: true });
+			expect(await isUltragoalRunHeld(cwd, sessionId)).toBe(true);
+			expect(await humanCancellationHoldsGoal(cwd, sessionId, saved.goal.id)).toBe(true);
+			// A fresh installation key makes the old signature invalid rather than
+			// missing; the independent recovery receipt still fences recovery.
+			await signHostEvidence("test-config-root", "probe");
+			expect(await isUltragoalRunHeld(cwd, sessionId)).toBe(true);
+			expect(await humanCancellationHoldsGoal(cwd, sessionId, saved.goal.id)).toBe(true);
+			const restarted = new AgentSession({
+				agent: new Agent({ initialState: { tools: [], messages: [] } }),
+				sessionManager: h.manager,
+				settings: h.settings,
+				modelRegistry: h.registry,
+			});
+			try {
+				await Bun.sleep(50);
+				expect(restarted.getGoalModeState()).toMatchObject({ enabled: false, goal: saved.goal });
+				expect(await restarted.goalRuntime.buildContinuationPromptIfAllowed()).toBeUndefined();
+				await expect(restarted.goalRuntime.resumeGoal()).rejects.toThrow("held");
+				expect((await getUltragoalStatus(cwd, sessionId)).status).toBe("held");
+				const previous = process.env.GJC_SESSION_ID;
+				process.env.GJC_SESSION_ID = sessionId;
+				try {
+					const admission = await runNativeUltragoalCommand(["create-goals", "--brief", "late plan"], cwd);
+					expect(admission.status).toBe(1);
+					expect(admission.stderr).toContain("held");
+				} finally {
+					if (previous === undefined) delete process.env.GJC_SESSION_ID;
+					else process.env.GJC_SESSION_ID = previous;
+				}
+			} finally {
+				await restarted.dispose();
+				h.session.setGoalModeState(undefined);
+			}
+		});
+	});
+
+	test("a state write queued before force-stop rechecks the hold under the shared fence", async () => {
+		const h = await harness();
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		const previous = process.env.GJC_SESSION_ID;
+		const modePath = modeStatePath(cwd, sessionId, "ultragoal");
+		const lock = stateWriter.withWorkflowStateLock;
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let gated = false;
+		const spy = vi.spyOn(stateWriter, "withWorkflowStateLock").mockImplementation(async (file, fn, options) => {
+			if (!gated && file === modePath) {
+				gated = true;
+				entered.resolve();
+				await release.promise;
+			}
+			return lock(file, fn, options);
+		});
+		process.env.GJC_SESSION_ID = sessionId;
+		const write = runNativeStateCommand(
+			["ultragoal", "write", "--input", '{"active":true,"current_phase":"active"}'],
+			cwd,
+		);
+		try {
+			await entered.promise;
+			await h.stop();
+			release.resolve();
+			const result = await write;
+			expect(result.status).not.toBe(0);
+			expect(result.stderr).toContain("Ultragoal is on hold");
+		} finally {
+			release.resolve();
+			spy.mockRestore();
+			if (previous === undefined) delete process.env.GJC_SESSION_ID;
+			else process.env.GJC_SESSION_ID = previous;
 		}
 	});
 

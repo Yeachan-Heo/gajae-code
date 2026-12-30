@@ -1,7 +1,8 @@
 import * as crypto from "node:crypto";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { resolveEquivalentPath } from "@gajae-code/utils";
+import { getAgentDir, getAgentProfileAuthority, getTrustedHomeDir, resolveEquivalentPath } from "@gajae-code/utils";
 import { signHostEvidenceEnvelope, verifyHostEvidenceStatus } from "../config/machine-identity";
 import { sessionUltragoalDir } from "./session-layout";
 
@@ -51,6 +52,175 @@ const HUMAN_CANCELLATION_DOMAIN = "ultragoal-human-cancellation";
 const INLINE_CANCELLATION_DOMAIN = "ultragoal-inline-cancellation";
 const PUBLICATION_GENERATION_DOMAIN = "ultragoal-publication-generation";
 const STOPPED_HISTORY_DOMAIN = "ultragoal-stopped-history";
+const STOP_RECOVERY_DIRECTORY = "ultragoal-stop-recovery";
+const STOP_RECOVERY_HOME_DIRECTORY = ".gjc-ultragoal-stop-recovery";
+const STOP_RECOVERY_KEY_FILENAME = "recovery.secret";
+
+function stopRecoveryDirectories(): string[] {
+	const directories = [path.join(getAgentDir(), STOP_RECOVERY_DIRECTORY)];
+	if (getAgentProfileAuthority() === "default") {
+		try {
+			directories.push(path.join(getTrustedHomeDir(), STOP_RECOVERY_HOME_DIRECTORY));
+		} catch {
+			// A missing trustworthy home leaves only the agent-directory recovery location.
+		}
+	}
+	return [...new Set(directories)];
+}
+
+function stopRecoveryDigest(domain: string, payload: string, hostAuth: string, keyId: unknown): string {
+	return crypto
+		.createHash("sha256")
+		.update(JSON.stringify(["ultragoal-stop-recovery:v1", domain, payload, hostAuth, keyId ?? null]))
+		.digest("hex");
+}
+
+function stopRecoveryHmac(keyHex: string, domain: string, payload: string, hostAuth: string, keyId: unknown): string {
+	return crypto
+		.createHmac("sha256", Buffer.from(keyHex, "hex"))
+		.update(JSON.stringify(["ultragoal-stop-recovery:hmac:v1", domain, payload, hostAuth, keyId ?? null]))
+		.digest("hex");
+}
+
+async function readRegularUtf8File(file: string): Promise<string | undefined> {
+	try {
+		const before = await fs.lstat(file);
+		if (!before.isFile() || before.isSymbolicLink()) return undefined;
+		const handle = await fs.open(file, fsSync.constants.O_RDONLY | (fsSync.constants.O_NOFOLLOW ?? 0));
+		try {
+			const stat = await handle.stat();
+			if (!stat.isFile() || stat.dev !== before.dev || stat.ino !== before.ino) return undefined;
+			return await Bun.file(handle.fd).text();
+		} finally {
+			await handle.close();
+		}
+	} catch {
+		return undefined;
+	}
+}
+
+async function loadOrCreateStopRecoveryKey(file: string): Promise<string | undefined> {
+	const existing = (await readRegularUtf8File(file))?.trim();
+	if (existing !== undefined) return /^[0-9a-f]{64}$/.test(existing) ? existing : undefined;
+	const key = crypto.randomBytes(32).toString("hex");
+	const temporary = `${file}.${crypto.randomBytes(8).toString("hex")}`;
+	try {
+		const handle = await fs.open(temporary, "wx", 0o600);
+		try {
+			await Bun.write(Bun.file(handle.fd), `${key}\n`);
+			await handle.chmod(0o600);
+			await handle.sync();
+		} finally {
+			await handle.close();
+		}
+		try {
+			await fs.link(temporary, file);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+		}
+		return (await readRegularUtf8File(file))?.trim() ?? key;
+	} catch {
+		return undefined;
+	} finally {
+		await fs.rm(temporary, { force: true }).catch(() => undefined);
+	}
+}
+
+async function writeStopRecoveryReceipt(
+	directory: string,
+	digest: string,
+	domain: string,
+	hmac: string,
+): Promise<boolean> {
+	const file = path.join(directory, `${digest}.json`);
+	const temporary = path.join(directory, `.${digest}.json-${crypto.randomBytes(8).toString("hex")}`);
+	try {
+		const handle = await fs.open(temporary, "wx", 0o600);
+		try {
+			await Bun.write(Bun.file(handle.fd), `${JSON.stringify({ version: 1, digest, domain, hmac })}\n`);
+			await handle.chmod(0o600);
+			await handle.sync();
+		} finally {
+			await handle.close();
+		}
+		await fs.rename(temporary, file);
+		return true;
+	} catch {
+		return false;
+	} finally {
+		await fs.rm(temporary, { force: true }).catch(() => undefined);
+	}
+}
+
+/**
+ * Persist an independent host-owned receipt for signed stop evidence. The
+ * receipt is authenticated with its own durable recovery key (separate from the
+ * installation-key continuity copies), so an existing stop marker still fences
+ * recovery when the installation secret and continuity copies are unavailable.
+ */
+async function recordStopRecoveryReceipt(
+	domain: string,
+	payload: string,
+	hostAuth: string,
+	keyId: string,
+): Promise<boolean> {
+	const digest = stopRecoveryDigest(domain, payload, hostAuth, keyId);
+	for (const directory of stopRecoveryDirectories()) {
+		try {
+			await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+			if (process.platform !== "win32") await fs.chmod(directory, 0o700);
+			const key = await loadOrCreateStopRecoveryKey(path.join(directory, STOP_RECOVERY_KEY_FILENAME));
+			if (!key) continue;
+			if (
+				await writeStopRecoveryReceipt(
+					directory,
+					digest,
+					domain,
+					stopRecoveryHmac(key, domain, payload, hostAuth, keyId),
+				)
+			)
+				return true;
+		} catch {
+			// Try the remaining host recovery locations.
+		}
+	}
+	return false;
+}
+
+async function hasStopRecoveryReceipt(
+	domain: string,
+	payload: string,
+	hostAuth: string,
+	keyId: unknown,
+): Promise<boolean> {
+	const digest = stopRecoveryDigest(domain, payload, hostAuth, keyId);
+	for (const directory of stopRecoveryDirectories()) {
+		const raw = await readRegularUtf8File(path.join(directory, `${digest}.json`));
+		if (raw === undefined) continue;
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(raw);
+		} catch {
+			continue;
+		}
+		if (!isRecord(parsed) || parsed.version !== 1 || parsed.digest !== digest || parsed.domain !== domain) continue;
+		const keyText = (await readRegularUtf8File(path.join(directory, STOP_RECOVERY_KEY_FILENAME)))?.trim();
+		if (keyText && /^[0-9a-f]{64}$/.test(keyText)) {
+			const expected = stopRecoveryHmac(keyText, domain, payload, hostAuth, keyId);
+			if (
+				typeof parsed.hmac === "string" &&
+				HOST_AUTH_PATTERN.test(parsed.hmac) &&
+				crypto.timingSafeEqual(Buffer.from(parsed.hmac, "hex"), Buffer.from(expected, "hex"))
+			)
+				return true;
+			continue;
+		}
+		// A host-owned receipt for this exact evidence remains recovery evidence when
+		// its recovery key is itself unavailable.
+		return true;
+	}
+	return false;
+}
 
 /**
  * The shared run-level fence records the inline goal active at confirmation time.
@@ -121,10 +291,13 @@ export async function createHumanCancellationMarker(
 	goalId?: string,
 ): Promise<SignedHumanCancellationMarker> {
 	const marker = humanMarkerShape(goalId);
-	const envelope = await signHostEvidenceEnvelope(
-		HUMAN_CANCELLATION_DOMAIN,
-		humanMarkerPayload(cwd, sessionId, marker),
-	);
+	const payload = humanMarkerPayload(cwd, sessionId, marker);
+	const envelope = await signHostEvidenceEnvelope(HUMAN_CANCELLATION_DOMAIN, payload);
+	if (
+		!(await recordStopRecoveryReceipt(HUMAN_CANCELLATION_DOMAIN, payload, envelope.hostAuth, envelope.hostAuthKeyId))
+	) {
+		throw new Error("Unable to persist host stop recovery evidence");
+	}
 	return { ...marker, ...envelope };
 }
 
@@ -159,10 +332,13 @@ export async function createInlineGoalCancellationMarkerAtFile(
 	options: InlineMarkerOptions = {},
 ): Promise<SignedInlineGoalCancellationMarker> {
 	const marker = inlineMarkerShape(options);
-	const envelope = await signHostEvidenceEnvelope(
-		INLINE_CANCELLATION_DOMAIN,
-		inlineMarkerPayload(cwd, sessionId, file, marker),
-	);
+	const payload = inlineMarkerPayload(cwd, sessionId, file, marker);
+	const envelope = await signHostEvidenceEnvelope(INLINE_CANCELLATION_DOMAIN, payload);
+	if (
+		!(await recordStopRecoveryReceipt(INLINE_CANCELLATION_DOMAIN, payload, envelope.hostAuth, envelope.hostAuthKeyId))
+	) {
+		throw new Error("Unable to persist host stop recovery evidence");
+	}
 	return { ...marker, ...envelope };
 }
 
@@ -187,10 +363,11 @@ export async function createStoppedHistoryMarker(
 	state: StoppedHistoryState = "stopped",
 ): Promise<SignedStoppedHistoryMarker> {
 	const marker: StoppedHistoryMarker = { state };
-	const envelope = await signHostEvidenceEnvelope(
-		STOPPED_HISTORY_DOMAIN,
-		stoppedHistoryMarkerPayload(cwd, sessionId, marker),
-	);
+	const payload = stoppedHistoryMarkerPayload(cwd, sessionId, marker);
+	const envelope = await signHostEvidenceEnvelope(STOPPED_HISTORY_DOMAIN, payload);
+	if (!(await recordStopRecoveryReceipt(STOPPED_HISTORY_DOMAIN, payload, envelope.hostAuth, envelope.hostAuthKeyId))) {
+		throw new Error("Unable to persist host stop recovery evidence");
+	}
 	return { ...marker, ...envelope };
 }
 
@@ -229,7 +406,7 @@ async function verifyMarkerEvidence<T>(
 	}
 	const verification = await verifyHostEvidenceStatus(domain, payload, hostAuth, keyId);
 	if (verification === "valid") return { state: "trusted", marker };
-	if (verification === "unverifiable") return { state: "unverifiable", marker };
+	if (await hasStopRecoveryReceipt(domain, payload, hostAuth, keyId)) return { state: "unverifiable", marker };
 	return { state: "absent" };
 }
 
@@ -324,7 +501,7 @@ async function scanAuthenticatedInlineMarkers(
 		if (!entry.isFile()) continue;
 		const file = path.join(dir, entry.name);
 		const result = await readAuthenticatedInlineMarker(cwd, sessionId, file);
-		if (result.state === "trusted") entries.push({ file, marker: result.marker });
+		if (result.state !== "absent") entries.push({ file, marker: result.marker });
 	}
 	return { entries, unreadable: false };
 }
@@ -332,18 +509,20 @@ async function scanAuthenticatedInlineMarkers(
 /** Read the identity carried by an authenticated shared fence without following symlinks. */
 export async function readHumanCancellationGoalId(cwd: string, sessionId: string): Promise<string | undefined> {
 	const result = await readAuthenticatedHumanMarker(cwd, sessionId);
-	if (result.state !== "trusted") return undefined;
+	if (result.state === "absent") return undefined;
 	return "goalId" in result.marker ? result.marker.goalId : undefined;
 }
 
 /**
  * User-provenance goals may bypass the Ultragoal run hold so fresh ordinary
- * goals remain admissible after a stop. Unauthenticated or unverifiable
- * workspace markers never hold.
+ * goals remain admissible after a stop. Unauthenticated workspace markers
+ * never hold; a host-published stop marker whose installation key is
+ * unavailable fails closed through its independent recovery receipt.
  */
 export async function humanCancellationHoldsGoal(cwd: string, sessionId: string, goalId: string): Promise<boolean> {
 	const result = await readAuthenticatedHumanMarker(cwd, sessionId);
-	if (result.state !== "trusted") return false;
+	if (result.state === "absent") return false;
+	if (result.state === "unverifiable") return true;
 	return "goalId" in result.marker ? result.marker.goalId === goalId : false;
 }
 
@@ -435,7 +614,7 @@ async function readAuthenticatedStoppedHistoryFence(
 /** Persistent distinction between a stopped transcript tail and work admitted after the stop. */
 export async function readStoppedHistoryState(cwd: string, sessionId: string): Promise<StoppedHistoryState | "absent"> {
 	const verification = await readAuthenticatedStoppedHistoryFence(cwd, sessionId);
-	return verification.state === "trusted" ? verification.marker.state : "absent";
+	return verification.state === "absent" ? "absent" : verification.marker.state;
 }
 
 /** A stopped-history fence keeps a fresh host from resuming the stopped transcript tail. */
@@ -443,9 +622,13 @@ export async function stoppedHistoryFenceExists(cwd: string, sessionId: string):
 	return (await readStoppedHistoryState(cwd, sessionId)) === "stopped";
 }
 
-/** Project files can veto continuation only when they carry authenticated host evidence. */
+/**
+ * Project files can veto continuation only when they carry authenticated host
+ * evidence; a host-published stop marker whose installation key is unavailable
+ * remains held through its independent recovery receipt.
+ */
 export async function isUltragoalRunHeld(cwd: string, sessionId: string): Promise<boolean> {
-	return (await readAuthenticatedHumanMarker(cwd, sessionId)).state === "trusted";
+	return (await readAuthenticatedHumanMarker(cwd, sessionId)).state !== "absent";
 }
 
 export async function inlineGoalCancellationEvidenceExists(
@@ -454,7 +637,7 @@ export async function inlineGoalCancellationEvidenceExists(
 	goalId: string,
 ): Promise<boolean> {
 	const file = inlineGoalCancellationPath(cwd, sessionId, goalId);
-	return (await readAuthenticatedInlineMarker(cwd, sessionId, file)).state === "trusted";
+	return (await readAuthenticatedInlineMarker(cwd, sessionId, file)).state !== "absent";
 }
 
 /**
