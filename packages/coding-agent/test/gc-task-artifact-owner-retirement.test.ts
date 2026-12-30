@@ -799,6 +799,168 @@ describe("owner-aware disk session retirement", () => {
 		});
 	}
 
+	it.each([
+		"detached",
+		"removing",
+		"replaced",
+		"appeared",
+		"unrelated",
+	] as const)("binds the prepared GC quarantine and directory across restart (%s)", async mode => {
+		const fixture = makeFixture(5);
+		await backdate(fixture.transcriptPath, 90);
+		writeSession(fixture.scope, "newest-session", fixture.cwd);
+		const sibling = fixture.transcriptPath.slice(0, -6);
+		if (mode !== "appeared") {
+			fs.mkdirSync(sibling, { mode: 0o700 });
+			// Empty .removing directories belong to the separate empty-delete collector.
+			await Bun.write(path.join(sibling, "legacy.log"), "unfinished cleanup", { mode: 0o600 });
+		}
+		const stop = vi
+			.spyOn(FileSessionStorage.prototype, "deleteSessionVerified")
+			.mockRejectedValueOnce(new Error("stop after prepared"));
+		let planned: string | undefined;
+		try {
+			await runGc(fixture, true);
+			planned = stop.mock.calls[0]?.[0].plannedArtifactsPath;
+		} finally {
+			stop.mockRestore();
+		}
+		const prepared = await readManagedGcSessionRetirementReceiptReadOnly(fixture.scope, fixture.transcriptPath);
+		if (!planned || !prepared?.artifactPlan) throw new Error("missing GC artifact plan");
+		expect(prepared.state).toBe("prepared");
+		expect(path.join(fixture.scope.directoryPath, prepared.artifactPlan.quarantineName)).toBe(planned);
+		if (mode === "appeared") expect(prepared.artifactPlan.directory).toBeNull();
+		else expect(prepared.artifactPlan.directory?.ino).toBe(String(fs.lstatSync(sibling, { bigint: true }).ino));
+		await expect(
+			publishManagedGcSessionRetirementReceipt(fixture.scope, {
+				...prepared,
+				artifactPlan: {
+					...prepared.artifactPlan,
+					quarantineName: `.gjc-delete-gc-${crypto.randomUUID()}-artifacts`,
+				},
+			}),
+		).rejects.toThrow("evidence_mismatch");
+		if (mode === "unrelated") {
+			const other = path.join(fixture.scope.directoryPath, `.gjc-delete-gc-${crypto.randomUUID()}-artifacts`);
+			fs.mkdirSync(other, { mode: 0o700 });
+			const report = await runGc(fixture, false);
+			expect(report.surfaces.sessions.records.find(item => item.path === fixture.transcriptPath)?.action).toBe(
+				"would_reclaim",
+			);
+			return;
+		}
+		if (mode === "detached" || mode === "removing")
+			fs.renameSync(sibling, mode === "detached" ? planned : `${planned}.removing`);
+		else {
+			if (mode === "replaced") fs.renameSync(sibling, `${sibling}.old`);
+			fs.mkdirSync(sibling, { mode: 0o700 });
+			await Bun.write(path.join(sibling, "unrelated.log"), "keep");
+		}
+		const before = snapshotTree(fixture.root);
+		for (const prune of [false, true]) {
+			const report = await runGc(fixture, prune);
+			expect(report.surfaces.sessions.records.find(item => item.path === fixture.transcriptPath)).toMatchObject({
+				action: "reclaim_failed",
+				phase: "artifacts",
+				error: expect.stringContaining("prepared_artifact_effect_unknown"),
+			});
+			expect(snapshotTree(fixture.root)).toEqual(before);
+		}
+	});
+
+	it("rejects a detached namespace-bearing quarantine arriving after legacy replay admission", async () => {
+		const fixture = makeFixture(5);
+		await backdate(fixture.transcriptPath, 90);
+		writeSession(fixture.scope, "newest-session", fixture.cwd);
+		const { receipt } = await publishPrepared(fixture);
+		const owner = snapshotTree(fixture.ownerPath);
+		const detached = path.join(fixture.scope.directoryPath, `.gjc-delete-gc-${crypto.randomUUID()}-artifacts`);
+		const original = FileSessionStorage.prototype.deleteSessionVerified;
+		vi.spyOn(FileSessionStorage.prototype, "deleteSessionVerified").mockImplementationOnce(function (
+			this: FileSessionStorage,
+			...args: Parameters<typeof original>
+		) {
+			fs.symlinkSync("missing", detached);
+			return original.call(this, ...args);
+		});
+		const report = await runGc(fixture, true);
+		expect(report.surfaces.sessions.records.find(item => item.path === fixture.transcriptPath)).toMatchObject({
+			action: "reclaim_failed",
+			phase: "artifacts",
+			error: expect.stringContaining("prepared_artifact_effect_unknown"),
+		});
+		expect(fs.readlinkSync(detached)).toBe("missing");
+		expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
+		expect(await readManagedGcSessionRetirementReceiptReadOnly(fixture.scope, fixture.transcriptPath)).toEqual(
+			receipt,
+		);
+	});
+
+	for (const suffix of ["", ".removing"] as const) {
+		for (const markerKind of ["regular", "dangling"] as const) {
+			it.serial(
+				`fails closed when a prepared receipt replay finds a detached namespace-bearing ${suffix ? "artifacts.removing" : "artifacts"} quarantine (${markerKind} marker)`,
+				async () => {
+					const fixture = makeFixture(5);
+					await backdate(fixture.transcriptPath, 90);
+					writeSession(fixture.scope, "newest-session", fixture.cwd);
+					const sibling = fixture.transcriptPath.slice(0, -".jsonl".length);
+					fs.mkdirSync(sibling, { mode: 0o700 });
+					const markerName = "artifact-generation";
+					const marker = path.join(sibling, markerName);
+					if (markerKind === "dangling") fs.symlinkSync("absent", marker, "file");
+					else await Bun.write(marker, "issued", { mode: 0o600 });
+					const prepared = await publishPrepared(fixture);
+					const detachedName = `.gjc-delete-gc-${crypto.randomUUID()}-artifacts${suffix}`;
+					const detachedPath = path.join(path.dirname(fixture.transcriptPath), detachedName);
+					fs.renameSync(sibling, detachedPath);
+					const retainedMarker = path.join(detachedPath, markerName);
+					const transcript = fs.readFileSync(fixture.transcriptPath);
+					const owner = snapshotTree(fixture.ownerPath);
+					const detached = snapshotTree(detachedPath);
+					const journal = journalRecords(fixture.scope.directoryPath);
+					const before = snapshotTree(fixture.root);
+					const deleteSpy = vi.spyOn(FileSessionStorage.prototype, "deleteSessionVerified");
+					try {
+						for (const prune of [false, true]) {
+							const report = await runGc(fixture, prune);
+							const record = report.surfaces.sessions.records.find(item => item.path === fixture.transcriptPath);
+							expect(record).toMatchObject({
+								action: "reclaim_failed",
+								phase: "artifacts",
+								error: expect.stringContaining("prepared_artifact_effect_unknown"),
+							});
+							expect(record?.reason).toContain("prepared_artifact_effect_unknown");
+							expect(record?.task_artifact_owner_retired).toBeUndefined();
+							expect(record?.task_artifact_owner_payload_retired).toBeUndefined();
+							expect(report.totals.failed).toBeGreaterThan(0);
+							expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcript);
+							expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
+							expect(snapshotTree(detachedPath)).toEqual(detached);
+							if (markerKind === "dangling") expect(fs.readlinkSync(retainedMarker)).toBe("absent");
+							else expect(await Bun.file(retainedMarker).text()).toBe("issued");
+							const after = await readManagedGcSessionRetirementReceiptReadOnly(
+								fixture.scope,
+								fixture.transcriptPath,
+							);
+							expect(after).toEqual(prepared.receipt);
+							expect(after?.state).toBe("prepared");
+							expect(after?.artifactsRemoved).toBeUndefined();
+							expect(journalRecords(fixture.scope.directoryPath)).toEqual(journal);
+							expect(
+								fs.readdirSync(fixture.scope.directoryPath).filter(name => name.startsWith(".gjc-delete-gc-")),
+							).toEqual([detachedName]);
+							expect(snapshotTree(fixture.root)).toEqual(before);
+							expect(deleteSpy).not.toHaveBeenCalled();
+						}
+					} finally {
+						deleteSpy.mockRestore();
+					}
+				},
+			);
+		}
+	}
+
 	for (const kind of ["regular", "dangling", "late dangling"] as const) {
 		it.serial(`rejects a ${kind} namespace marker just before GC detach`, async () => {
 			const fixture = makeFixture(5);

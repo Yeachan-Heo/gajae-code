@@ -2352,8 +2352,11 @@ function managedGcReceiptRecord(
 	attempt?: number,
 ): Record<string, unknown> {
 	const state = receipt.state;
+	if (receipt.artifactPlan !== undefined && state !== "prepared")
+		throw new Error("task_artifact_owner_continuation_state_mismatch");
 	const common = {
-		schemaVersion: 1,
+		schemaVersion: receipt.artifactPlan === undefined ? 1 : 2,
+		...(receipt.artifactPlan === undefined ? {} : { artifactPlan: receipt.artifactPlan }),
 		state,
 		scope: scopeDigest(scope.platform, scope.canonicalCwd),
 		transcriptPath: receipt.transcriptPath,
@@ -2545,6 +2548,7 @@ function assertSameManagedGcImmutableAuthority(
 ): void {
 	if (
 		!sameManagedGcTarget(prepared, next) ||
+		(next.state === "prepared" && !deepSame(prepared.artifactPlan, next.artifactPlan)) ||
 		!deepSame(prepared.taskArtifactOwnerDeletionEvidence, next.taskArtifactOwnerDeletionEvidence)
 	)
 		throw new Error("task_artifact_owner_continuation_evidence_mismatch");

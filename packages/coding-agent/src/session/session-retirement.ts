@@ -17,7 +17,7 @@ import {
 } from "../sdk/session-readonly/inspection";
 import type { ManagedScope } from "../sdk/session-readonly/scope";
 import type { SessionStorageSnapshot } from "../sdk/session-readonly/storage";
-import { LegacyArtifactGcFence } from "./internal/legacy-artifact-gc-fence";
+import { captureGcArtifactPlan, LegacyArtifactGcFence } from "./internal/legacy-artifact-gc-fence";
 import type {
 	ManagedGcSessionRetirementReceipt,
 	ManagedGcSessionRetirementTarget,
@@ -162,7 +162,10 @@ type SessionRetirementPlan =
 	| IndeterminateArtifactPhase
 	| {
 			kind: "retirable";
-			target: VerifiedSessionDeleteTarget & { legacyArtifactGcFence: LegacyArtifactGcFence };
+			target: VerifiedSessionDeleteTarget & {
+				legacyArtifactGcFence: LegacyArtifactGcFence;
+				plannedArtifactsPath: string;
+			};
 			artifactsPresent: boolean;
 			taskArtifactOwnerLocator?: TaskArtifactOwnerLocator;
 			gcContinuationReceipt?: ManagedGcSessionRetirementReceipt;
@@ -354,6 +357,8 @@ async function planSessionRetirement(
 				if (!sameManagedGcTarget(gcContinuationReceipt, managedTarget))
 					return { kind: "kept", reason: "task_artifact_owner_continuation_transcript_replaced" };
 				if (gcContinuationReceipt.artifactsRemoved) partialReceipt = gcContinuationReceipt;
+				if (gcContinuationReceipt.state === "prepared")
+					guard.beginPreparedReplay(gcContinuationReceipt.artifactPlan);
 			}
 			if (formatReason) {
 				// A previous collector could have crashed after deletion but before
@@ -383,15 +388,19 @@ async function planSessionRetirement(
 				ownerEvidence = captureTaskArtifactOwnerDeletionEvidence(ownerContext, header.id, ownerLocator);
 				if (!ownerEvidence) return { kind: "kept", reason: "task_artifact_owner_continuation_evidence_missing" };
 			}
-			if (
-				await hasSiblingTaskArtifactOwnerTranscript(
-					storage,
-					transcriptPath,
-					ownerLocator,
-					ownerContext,
-					managedGcProtocolScopeInspectorForScope(continuation.managedScope),
-				)
-			)
+			const shared = await hasSiblingTaskArtifactOwnerTranscript(
+				storage,
+				transcriptPath,
+				ownerLocator,
+				ownerContext,
+				managedGcProtocolScopeInspectorForScope(continuation.managedScope),
+				guard,
+			);
+			if (gcContinuationReceipt?.state === "prepared") {
+				const refusal = guard.recheck(transcriptPath);
+				if (refusal) return unknownPreparedEffect(refusal);
+			}
+			if (shared)
 				return {
 					kind: "owner_shared",
 					reason: "task_artifact_owner_shared_with_sibling_transcript",
@@ -425,7 +434,10 @@ async function planSessionRetirement(
 				sha256: crypto.createHash("sha256").update(snapshot.bytes).digest("hex"),
 			},
 			legacyArtifactGcFence: guard,
-			plannedArtifactsPath: path.join(directory, `.gjc-delete-gc-${crypto.randomUUID()}-artifacts`),
+			plannedArtifactsPath: path.join(
+				directory,
+				gcContinuationReceipt?.artifactPlan?.quarantineName ?? `.gjc-delete-gc-${crypto.randomUUID()}-artifacts`,
+			),
 			plannedTranscriptPath: path.join(directory, `.gjc-delete-gc-${crypto.randomUUID()}-transcript`),
 		},
 	};
@@ -571,15 +583,15 @@ async function retireGcOwnerTranscript(
 	let ownerOutcome = receipt?.taskArtifactOwnerRetirementOutcome;
 	let ownerRetired = receipt?.state === "owner_retired";
 	try {
-		if (
-			await hasSiblingTaskArtifactOwnerTranscript(
-				storage,
-				target.transcriptPath,
-				locator,
-				ownerContext,
-				managedGcProtocolScopeInspectorForScope(continuation.managedScope),
-			)
-		)
+		const shared = await hasSiblingTaskArtifactOwnerTranscript(
+			storage,
+			target.transcriptPath,
+			locator,
+			ownerContext,
+			managedGcProtocolScopeInspectorForScope(continuation.managedScope),
+			target.legacyArtifactGcFence,
+		);
+		if (shared)
 			return artifactsRemoved
 				? cleanupPending("task_artifact_owner_shared_with_sibling_transcript", evidence, ownerOutcome, ownerRetired)
 				: { kind: "kept", reason: "task_artifact_owner_shared_with_sibling_transcript" };
@@ -595,8 +607,12 @@ async function retireGcOwnerTranscript(
 			receipt = await publishManagedGcSessionRetirementReceipt(continuation.managedScope, {
 				...receiptTarget,
 				state: "prepared",
+				artifactPlan: captureGcArtifactPlan(target.transcriptPath, path.basename(target.plannedArtifactsPath)),
 				taskArtifactOwnerDeletionEvidence: evidence,
 			});
+			if (receipt.state !== "prepared" || !receipt.artifactPlan)
+				return { kind: "kept", reason: "task_artifact_owner_continuation_state_changed" };
+			target.legacyArtifactGcFence.beginPreparedReplay(receipt.artifactPlan);
 		}
 		if (receipt.state === "prepared") {
 			const artifactPhase = await storage.deleteSessionVerified(
@@ -608,6 +624,7 @@ async function retireGcOwnerTranscript(
 				},
 				managedGcProtocolScopeInspectorForScope(continuation.managedScope),
 			);
+			if (target.legacyArtifactGcFence.reason) return unknownPreparedEffect(target.legacyArtifactGcFence.reason);
 			if (artifactPhase.kind === "cleanup_pending") {
 				if (artifactPhase.phase === "task_artifact_owner" && artifactPhase.artifactsRemoved === false)
 					return { kind: "kept", reason: artifactPhase.error.message };
@@ -622,6 +639,8 @@ async function retireGcOwnerTranscript(
 			if (artifactPhase.kind !== "artifacts_removed") {
 				return { kind: "kept", reason: "task_artifact_owner_continuation_artifact_phase_incomplete" };
 			}
+			const retained = target.legacyArtifactGcFence.recheck(target.transcriptPath);
+			if (retained) return unknownPreparedEffect(retained);
 			artifactsRemoved = true;
 			receipt = await publishManagedGcSessionRetirementReceipt(continuation.managedScope, {
 				...receiptTarget,

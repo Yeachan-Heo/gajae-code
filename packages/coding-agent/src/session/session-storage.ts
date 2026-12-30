@@ -5424,6 +5424,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 						ownerEvidence.locator,
 						taskArtifactOwnerStorageContext,
 						inspectProtocol,
+						target.legacyArtifactGcFence,
 					)
 				)
 					return new SessionDeleteVerificationError(
@@ -5652,6 +5653,8 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			) {
 				throw new SessionDeleteVerificationError("artifacts", "Artifact directory changed before deletion");
 			}
+			const changed = fence?.checkDirectory(artifactStat);
+			if (changed) throw new SessionDeleteVerificationError("artifacts", changed);
 			const observedArtifactsTree = snapshotDirectoryTree(artifactsDir);
 			if (fence) {
 				for (const entry of observedArtifactsTree.entries) fence.observe(entry.relativePath);
