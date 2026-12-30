@@ -5,7 +5,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getTrustedHomeDir } from "@gajae-code/utils";
-import { deleteEmbeddedSession } from "../src/sdk";
+import { deleteEmbeddedSession, resumeMissingManagedSessionDeletion } from "../src/sdk";
 import {
 	bindManagedCandidateDigest,
 	listManagedCandidates,
@@ -402,23 +402,45 @@ test("managed replay accepts canonical retained evidence without granting replac
 	}
 }, 30_000);
 
-test("SDK retries a managed spill journal without needing a separate scope open", async () => {
+test("absence-only replay refuses a same-ID transcript and unapproved payload without a tombstone", async () => {
 	const { file, sessionId } = await transcript();
+	const bytes = await Bun.file(file).text();
+	const spill = `${file}.spill.capture-later`;
+	await fs.unlink(file);
+	await fs.writeFile(spill, "unapproved");
+	const resume = () => resumeMissingManagedSessionDeletion(file, sessionId);
+	await expect(resume()).rejects.toMatchObject({ kind: "artifacts" });
+	await fs.writeFile(file, bytes);
+	await expect(resume()).rejects.toMatchObject({ kind: "identity" });
+	expect(await Bun.file(file).text()).toBe(bytes);
+	expect(await Bun.file(spill).text()).toBe("unapproved");
+	await fs.unlink(file);
+	await fs.unlink(spill);
+	await expect(resume()).resolves.toBeUndefined();
+});
+
+test.each([
+	"delete",
+	"absence-only",
+] as const)("SDK retries a managed spill journal without needing a separate scope open (%s)", async mode => {
+	const { file, sessionId } = await transcript();
+	const retry = (expectedSessionId: string) =>
+		mode === "absence-only"
+			? resumeMissingManagedSessionDeletion(file, expectedSessionId)
+			: deleteEmbeddedSession(file, { managed: true, expectedSessionId });
 	const spill = `${file}.spill.capture-original`;
 	await fs.writeFile(spill, "original");
 	const child = crashManagedDeletionAfterTranscriptUnlink(file, sessionId);
 	expect(child.exitCode, child.stderr.toString()).toBe(86);
-	await expect(
-		deleteEmbeddedSession(file, { managed: true, expectedSessionId: "another-session" }),
-	).rejects.toMatchObject({
+	await expect(retry("another-session")).rejects.toMatchObject({
 		kind: "artifacts",
 		message: "Managed session cleanup is pending",
 	});
 	expect(await fs.readFile(spill, "utf8")).toBe("original");
-	await deleteEmbeddedSession(file, { managed: true, expectedSessionId: sessionId });
+	await retry(sessionId);
 	expect(await exists(spill)).toBe(false);
 	await fs.writeFile(spill, "replacement");
-	await deleteEmbeddedSession(file, { managed: true, expectedSessionId: sessionId });
+	await retry(sessionId);
 	expect(await fs.readFile(spill, "utf8")).toBe("replacement");
 }, 30000);
 
