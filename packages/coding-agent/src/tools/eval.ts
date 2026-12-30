@@ -257,10 +257,13 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		const settings = session.settings;
 		const sessionFile = session.getSessionFile?.() ?? null;
 		const assertArtifactOwner = captureToolArtifactOwner(session);
+		// A nested move_session can commit in the last cell. Its result still belongs
+		// to this transcript, but never start a new cell against the retired cwd.
+		const assertResultOwner = captureToolArtifactOwner(session, { allowRelocation: true });
 		const kernelOwnerId = session.getEvalKernelOwnerId?.() ?? null;
 		const sessionId = sessionFile ? `session:${sessionFile}:cwd:${cwd}` : `cwd:${cwd}`;
-		const assertSessionOwnerUnchanged = (): void => {
-			assertArtifactOwner();
+		const assertSessionOwnerUnchanged = (checkOwner = assertArtifactOwner): void => {
+			checkOwner();
 			if ((session.getEvalKernelOwnerId?.() ?? null) !== kernelOwnerId) {
 				throw new ToolError("Eval session owner changed. Cells already started may have run.");
 			}
@@ -437,7 +440,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 							outputSink!.push(chunk);
 						},
 					});
-					assertSessionOwnerUnchanged();
+					assertSessionOwnerUnchanged(assertResultOwner);
 					const durationMs = Date.now() - startTime;
 
 					const cellStatusEvents: EvalStatusEvent[] = [];
@@ -583,7 +586,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 
 		try {
 			const result = await (session.trackEvalExecution?.(execution, sessionAbortController) ?? execution);
-			assertSessionOwnerUnchanged();
+			assertSessionOwnerUnchanged(assertResultOwner);
 			return result;
 		} finally {
 			signal?.removeEventListener("abort", abortFromCaller);
