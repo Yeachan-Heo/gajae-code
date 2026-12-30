@@ -503,6 +503,52 @@ test("persisted view shape and catalog or actual SDK identity mismatches are rej
 	expect(h.model.calls).toHaveLength(calls);
 });
 
+test("a viewless row refuses a same-project replacement transcript when reopening", async () => {
+	const h = await fixture();
+	const project = await h.call<DesktopProject>("project.open", { path: h.projectDir });
+	const session = await h.call<DesktopSession>("session.create", { projectId: project.id });
+	const original = h.created.at(-1)!.session;
+	const originalId = original.sessionManager.getSessionId();
+	const transcript = original.sessionManager.getSessionFile();
+	if (!transcript) throw new Error("Expected a managed transcript for the empty row");
+	await h.close();
+	const before = await readCatalog(h.dataDir);
+	const row = before.sessions.find(item => item.id === session.id);
+	if (!row) throw new Error("Missing viewless catalog row");
+	// An empty conversation row carries no view, only its saved transcript identity.
+	expect(row.view).toBeUndefined();
+	expect(row.sessionId).toBe(originalId);
+	// A different conversation from the same project replaces the transcript at its path.
+	const other = h.track(
+		SessionManager.create(h.projectDir, SessionManager.managedDestination(h.projectDir, h.agentDir)),
+	);
+	other.appendMessage({
+		role: "user",
+		content: [{ type: "text", text: "same-project replacement turn" }],
+		timestamp: Date.now(),
+	});
+	await other.ensureOnDisk();
+	await other.flush();
+	const replacementId = other.getSessionId();
+	expect(replacementId).not.toBe(originalId);
+	const replacementBytes = await Bun.file(other.getSessionFile()!).text();
+	await Bun.write(transcript, replacementBytes);
+	await h.restart();
+	await expect(h.call("session.select", { sessionId: session.id })).rejects.toThrow(
+		"Saved session identity does not match transcript",
+	);
+	// The row keeps its identity and the replacement transcript stays untouched.
+	const after = await readCatalog(h.dataDir);
+	const kept = after.sessions.find(item => item.id === session.id);
+	expect(kept?.sessionId).toBe(originalId);
+	expect(kept?.file).toBe(row.file);
+	expect(kept?.scope).toBe(row.scope);
+	expect(kept?.view).toBeUndefined();
+	expect(await Bun.file(transcript).text()).toBe(replacementBytes);
+	expect(h.snapshot().sessions.find(item => item.id === session.id)?.messages).toEqual([]);
+	expect(h.created).toHaveLength(1);
+});
+
 test("a saved view does not hide turns the terminal appended after it", async () => {
 	const h = await controlledFixture();
 	const sessionId = h.session.id;

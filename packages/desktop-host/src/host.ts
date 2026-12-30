@@ -2863,6 +2863,7 @@ export class DesktopHost {
 		if (!project || !(await fs.stat(project.path)).isDirectory()) throw new Error("Project directory unavailable");
 		const directory = await this.#sessionDirectory(project.path, metadata);
 		if (metadata.scope !== "managed") await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+		const savedIdentity = this.#transcriptIdentity(metadata);
 		let existingFile: string | undefined;
 		if (metadata.file) {
 			// A recorded transcript that is gone must fail rather than let the SDK
@@ -2871,6 +2872,12 @@ export class DesktopHost {
 			const root = await fs.realpath(this.#storageRoot(metadata.scope));
 			if (!existingFile.startsWith(`${root}${path.sep}`) || !(await fs.stat(existingFile)).isFile())
 				throw new Error("Invalid saved session file");
+			if (savedIdentity !== undefined) {
+				// A replacement conversation at the saved path is not this row. Refuse it
+				// before the SDK opens the transcript for writing.
+				const header = await readEmbeddedSessionMetadata(existingFile);
+				if (header?.id !== savedIdentity) throw new Error("Saved session identity does not match transcript");
+			}
 		}
 		const remote = (await this.#remoteControlled(metadata)) ? this.#remoteControlFor(metadata.id) : undefined;
 		const result = await createEmbeddedAgentSession({
@@ -2930,6 +2937,8 @@ export class DesktopHost {
 				},
 			});
 		try {
+			if (existingFile !== undefined && savedIdentity !== undefined && result.session.sessionId !== savedIdentity)
+				throw new Error("Saved session identity does not match transcript");
 			for (const [kind, warning] of [
 				["profile", result.modelProfileWarning],
 				["model", result.modelFallbackMessage],
