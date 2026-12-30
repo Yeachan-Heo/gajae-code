@@ -4,7 +4,10 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { Agent, ThinkingLevel } from "@gajae-code/agent-core";
 import type { Model } from "@gajae-code/ai";
-import { activateModelProfile } from "@gajae-code/coding-agent/config/model-profile-activation";
+import {
+	activateModelProfile,
+	materializeActiveModelProfileAssignments,
+} from "@gajae-code/coding-agent/config/model-profile-activation";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { AgentRegistry } from "@gajae-code/coding-agent/registry/agent-registry";
@@ -111,6 +114,387 @@ describe("session-owned model profile state", () => {
 		await session.sessionManager.flush();
 		return { session, settings, file, model: opus };
 	}
+
+	async function cold(settings: Settings, file?: string, mpreset?: string) {
+		const manager = file ? await SessionManager.open(file) : SessionManager.create(tempDir.path(), tempDir.path());
+		const created = await createAgentSession({
+			cwd: tempDir.path(),
+			agentDir: tempDir.path(),
+			authStorage,
+			modelRegistry,
+			settings,
+			sessionManager: manager,
+			agentId: `profile-resume-${crypto.randomUUID()}`,
+			agentRegistry: new AgentRegistry(),
+			disableExtensionDiscovery: true,
+			extensions: [],
+			skills: [],
+			rules: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			enableMCP: false,
+			enableLsp: false,
+			toolNames: [],
+			skipPythonPreflight: true,
+			deferOptionalModelRefresh: true,
+		});
+		await applyStartupModelProfilesForRoot({
+			session: created.session,
+			settings,
+			modelRegistry,
+			parsedArgs: {
+				default: undefined,
+				model: undefined,
+				mpreset,
+				thinking: undefined,
+			} as never,
+			isInteractive: false,
+			hasInteractiveTerminal: false,
+			initialMessage: undefined,
+			initialMessages: [],
+			resumeAction: undefined,
+		});
+		return created.session;
+	}
+
+	async function saveFile(session: AgentSession): Promise<string> {
+		await session.sessionManager.ensureOnDisk();
+		await session.sessionManager.flush();
+		const file = session.sessionFile;
+		if (!file) throw new Error("Expected persisted session file");
+		return file;
+	}
+
+	function initialState(profile?: string) {
+		const settings = isolatedSettings();
+		if (profile) settings.set("modelProfile.default", profile);
+		return settings;
+	}
+
+	function assertProfileState(
+		session: AgentSession,
+		settings: Settings,
+		expected: {
+			preset?: string;
+			model?: string;
+			executor?: string;
+			planner?: string;
+			critic?: string;
+			global?: string;
+		},
+	) {
+		const roles = settings.get("task.agentModelOverrides") as Record<string, unknown> | undefined;
+		expect(session.getActiveModelProfile()).toBe(expected.preset);
+		expect(session.model?.id).toBe(expected.model);
+		expect(roles?.executor).toBe(expected.executor);
+		expect(roles?.planner).toBe(expected.planner);
+		expect(roles?.critic).toBe(expected.critic);
+		expect(settings.getGlobal("modelProfile.default")).toBe(expected.global);
+	}
+
+	const profileA = {
+		preset: "session-a",
+		model: "claude-sonnet-4-5",
+		executor: "anthropic/claude-opus-5-6",
+		planner: "anthropic/claude-sonnet-4-6",
+		critic: "anthropic/claude-sonnet-4-5",
+	};
+	const profileB = {
+		preset: "session-b",
+		model: "claude-sonnet-4-6",
+		executor: "anthropic/claude-sonnet-4-5",
+		planner: "anthropic/claude-opus-5-6",
+		critic: "anthropic/claude-opus-5-6",
+	};
+
+	it("matches probe cases 1-3: global preset startup, resume, and global changes", async () => {
+		const s1 = initialState("session-b");
+		const a = await cold(s1);
+		try {
+			assertProfileState(a, s1, { ...profileB, global: "session-b" });
+			const file = await saveFile(a);
+			await a.dispose();
+			const s2 = initialState("session-b");
+			const b = await cold(s2, file);
+			try {
+				assertProfileState(b, s2, { ...profileB, global: "session-b" });
+			} finally {
+				await b.dispose();
+				await s2.close();
+			}
+			const s3 = initialState("session-a");
+			const c = await cold(s3, file);
+			try {
+				assertProfileState(c, s3, { ...profileA, global: "session-a" });
+			} finally {
+				await c.dispose();
+				await s3.close();
+			}
+		} finally {
+			await s1.close();
+		}
+	});
+
+	it("matches probe cases 4-5: preset picked as default", async () => {
+		const s1 = initialState();
+		const a = await cold(s1);
+		try {
+			await activateModelProfile(
+				{ session: a, modelRegistry, settings: s1, profileName: "session-a" },
+				{ persistDefault: true },
+			);
+			assertProfileState(a, s1, { ...profileA, global: "session-a" });
+			const file = await saveFile(a);
+			await a.dispose();
+			const s2 = initialState("session-a");
+			const b = await cold(s2, file);
+			try {
+				assertProfileState(b, s2, { ...profileA, global: "session-a" });
+			} finally {
+				await b.dispose();
+				await s2.close();
+			}
+		} finally {
+			await s1.close();
+		}
+	});
+
+	it("matches probe cases 6-13: two sessions, switch, resume, and /new", async () => {
+		const s = initialState("session-b");
+		const one = await cold(s);
+		await activateModelProfile(
+			{ session: one, modelRegistry, settings: s, profileName: "session-a" },
+			{ persistDefault: false },
+		);
+		expect(one.getActiveModelProfile()).toBe("session-a");
+		const f1 = await saveFile(one);
+		await one.dispose();
+		const sr = initialState("session-b");
+		const r1 = await cold(sr, f1);
+		try {
+			assertProfileState(r1, sr, { ...profileA, global: "session-b" });
+		} finally {
+			await r1.dispose();
+			await sr.close();
+		}
+		const s2 = initialState("session-b");
+		const two = await cold(s2);
+		try {
+			assertProfileState(two, s2, { ...profileB, global: "session-b" });
+			const f2 = await saveFile(two);
+			await two.switchSession(f1);
+			assertProfileState(two, s2, { ...profileA, global: "session-b" });
+			await two.switchSession(f2);
+			assertProfileState(two, s2, { ...profileB, global: "session-b" });
+			await two.switchSession(f1);
+			assertProfileState(two, s2, { ...profileA, global: "session-b" });
+			await two.newSession();
+			assertProfileState(two, s2, { ...profileB, global: "session-b" });
+			await saveFile(two);
+			await two.switchSession(f1);
+			assertProfileState(two, s2, { ...profileA, global: "session-b" });
+		} finally {
+			await two.dispose();
+			await s2.close();
+			await s.close();
+		}
+	});
+
+	it("matches probe cases 14-17: no global preset and two session presets", async () => {
+		const s = initialState();
+		const one = await cold(s);
+		try {
+			await activateModelProfile(
+				{ session: one, modelRegistry, settings: s, profileName: "session-a" },
+				{ persistDefault: false },
+			);
+			const f1 = await saveFile(one);
+			await one.newSession();
+			assertProfileState(one, s, { model: "claude-sonnet-5" });
+			await activateModelProfile(
+				{ session: one, modelRegistry, settings: s, profileName: "session-b" },
+				{ persistDefault: false },
+			);
+			const f2 = await saveFile(one);
+			await one.switchSession(f1);
+			assertProfileState(one, s, profileA);
+			await one.switchSession(f2);
+			assertProfileState(one, s, profileB);
+			await activateModelProfile(
+				{ session: one, modelRegistry, settings: s, profileName: "session-a" },
+				{ persistDefault: false },
+			);
+			await saveFile(one);
+			await one.switchSession(f1);
+			await one.switchSession(f2);
+			assertProfileState(one, s, profileA);
+		} finally {
+			await one.dispose();
+			await s.close();
+		}
+	});
+
+	it("follows the current global preset when switching to a session that never chose one", async () => {
+		const s1 = initialState("session-b");
+		const a = await cold(s1);
+		const file = await saveFile(a);
+		await a.dispose();
+		await s1.close();
+		const s = initialState("session-b");
+		const b = await cold(s);
+		try {
+			s.set("modelProfile.default", "session-a");
+			const c = await cold(s);
+			try {
+				assertProfileState(c, s, { ...profileA, global: "session-a" });
+			} finally {
+				await c.dispose();
+			}
+			await b.switchSession(file);
+			assertProfileState(b, s, { ...profileA, global: "session-a" });
+		} finally {
+			await b.dispose();
+			await s.close();
+		}
+	});
+
+	it("handles a role edit on top of the global preset", async () => {
+		const s = initialState("session-b");
+		const a = await cold(s);
+		const edited = "anthropic/claude-opus-5-6:high";
+		await materializeActiveModelProfileAssignments({
+			session: a,
+			settings: s,
+			assignments: new Map([["executor", edited]]),
+		});
+		expect(s.get("task.agentModelOverrides")?.executor).toBe(edited);
+		expect(s.getGlobal("task.agentModelOverrides")).toMatchObject({ executor: edited });
+		const file = await saveFile(a);
+		await a.dispose();
+		const s2 = initialState("session-b");
+		s2.set("modelRoles", s.getGlobal("modelRoles")!);
+		s2.set("task.agentModelOverrides", s.getGlobal("task.agentModelOverrides")!);
+		const b = await cold(s2, file);
+		try {
+			expect(s2.get("task.agentModelOverrides")?.executor).toBe(edited);
+			assertProfileState(b, s2, {
+				model: profileB.model,
+				executor: edited,
+				planner: profileB.planner,
+				critic: profileB.critic,
+				global: "session-b",
+			});
+		} finally {
+			await b.dispose();
+			await s2.close();
+			await s.close();
+		}
+	});
+
+	it("restores global role settings set by hand without a preset", async () => {
+		const s = initialState();
+		s.set("modelRoles", { default: "anthropic/claude-sonnet-4-5" });
+		s.set("task.agentModelOverrides", {
+			executor: "anthropic/claude-opus-5-6",
+			planner: "anthropic/claude-sonnet-4-6",
+			critic: "anthropic/claude-sonnet-4-5",
+		});
+		try {
+			const a = await cold(s);
+			try {
+				assertProfileState(a, s, {
+					model: "claude-sonnet-4-5",
+					executor: "anthropic/claude-opus-5-6",
+					planner: "anthropic/claude-sonnet-4-6",
+					critic: "anthropic/claude-sonnet-4-5",
+				});
+				const file = await saveFile(a);
+				await a.dispose();
+				const b = await cold(s, file);
+				try {
+					assertProfileState(b, s, {
+						model: "claude-sonnet-4-5",
+						executor: "anthropic/claude-opus-5-6",
+						planner: "anthropic/claude-sonnet-4-6",
+						critic: "anthropic/claude-sonnet-4-5",
+					});
+				} finally {
+					await b.dispose();
+				}
+			} finally {
+				await a.dispose();
+			}
+		} finally {
+			await s.close();
+		}
+	});
+
+	it("applies --mpreset on resume over a saved session preset", async () => {
+		const s = initialState("session-b");
+		const a = await cold(s);
+		await activateModelProfile(
+			{ session: a, modelRegistry, settings: s, profileName: "session-a" },
+			{ persistDefault: false },
+		);
+		const file = await saveFile(a);
+		await a.dispose();
+		const s2 = initialState("session-b");
+		try {
+			const b = await cold(s2, file, "session-b");
+			try {
+				assertProfileState(b, s2, { ...profileB, global: "session-b" });
+			} finally {
+				await b.dispose();
+			}
+		} finally {
+			await s2.close();
+			await s.close();
+		}
+	});
+
+	it("uses the current global default when resumeModelBehavior is useCurrentDefault", async () => {
+		const s = initialState("session-b");
+		const a = await cold(s);
+		await activateModelProfile(
+			{ session: a, modelRegistry, settings: s, profileName: "session-a" },
+			{ persistDefault: false },
+		);
+		const file = await saveFile(a);
+		await a.dispose();
+		const s2 = initialState("session-b");
+		s2.set("session.resumeModelBehavior", "useCurrentDefault");
+		try {
+			const b = await cold(s2, file);
+			try {
+				assertProfileState(b, s2, { ...profileB, global: "session-b" });
+			} finally {
+				await b.dispose();
+			}
+		} finally {
+			await s2.close();
+			await s.close();
+		}
+	});
+
+	it("resumes a session file written by v0.24.3 against the current global preset", async () => {
+		const fixture = path.join(import.meta.dir, "fixtures", "model-profile-session-v0.24.3.jsonl");
+		for (const [profileName, expected] of [
+			["session-b", profileB],
+			["session-a", profileA],
+		] as const) {
+			const file = path.join(tempDir.path(), `v0243-${profileName}-${crypto.randomUUID()}.jsonl`);
+			fs.copyFileSync(fixture, file);
+			const settings = initialState(profileName);
+			const resumed = await cold(settings, file);
+			try {
+				assertProfileState(resumed, settings, { ...expected, global: profileName });
+			} finally {
+				await resumed.dispose();
+				await settings.close();
+			}
+		}
+	});
 
 	it("keeps a cleared session role cleared across resume even when global settings set that role", async () => {
 		const saved = await createSavedSession("session-a");

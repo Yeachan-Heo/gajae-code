@@ -3396,11 +3396,7 @@ export async function applyPreparedModelProfileActivation(
 ): Promise<void> {
 	if (options.persistDefault) {
 		await persistPreparedModelProfileActivation(prepared, options);
-		try {
-			prepared.session.recordActivatedModelProfile?.(prepared.profileName, false);
-		} catch (error) {
-			logger.warn("Failed to persist session model profile state", { error: String(error) });
-		}
+		prepared.session.recordActivatedModelProfile?.(prepared.profileName, false);
 		return;
 	}
 	let activationStage = "model preparation";

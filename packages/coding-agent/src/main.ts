@@ -712,7 +712,12 @@ async function applyStartupModelProfilesWithPolicy(
 	const defaultProfile = args.settings.get("modelProfile.default");
 	const restoredChain = args.session.getConfiguredModelChainState?.("default");
 	const restoredSessionProfile =
-		restoredChain && !restoredChain.preserveGlobalProfile && restoredChain.origin !== "legacy_session";
+		args.session.wasSessionProfileRestored?.() ||
+		(args.settings.get("session.resumeModelBehavior") !== "useCurrentDefault" &&
+			restoredChain !== undefined &&
+			!restoredChain.preserveGlobalProfile &&
+			!["legacy_session", "profile-activation"].includes(restoredChain.origin));
+	const skipDefaultProfile = restoredSessionProfile && args.parsedArgs.mpreset === undefined;
 	const defaultProfileResolution = args.settings.getResolutionSnapshot()["modelProfile.default"];
 	const defaultProfileProjectSourced =
 		defaultProfile !== undefined &&
@@ -730,11 +735,7 @@ async function applyStartupModelProfilesWithPolicy(
 		profilePassFailures = [];
 		unhandledProfileName = undefined;
 		let applied = true;
-		if (
-			defaultProfile &&
-			!(restoredSessionProfile && args.parsedArgs.mpreset === undefined) &&
-			(!profileNames || profileNames.has(defaultProfile))
-		) {
+		if (defaultProfile && !skipDefaultProfile && (!profileNames || profileNames.has(defaultProfile))) {
 			applied =
 				(await applyProfile(defaultProfile, false, {
 					thinkingLevelOverride: args.settings.has("defaultThinkingLevel")
