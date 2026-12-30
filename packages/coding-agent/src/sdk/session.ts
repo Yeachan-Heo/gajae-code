@@ -6059,7 +6059,7 @@ async function createRegisteredSession(
 							cwd,
 							eventBus,
 							settings.get("disabledExtensions"),
-							{ agentDir, profileAuthority, settings, includeProject: includeProjectPlugins },
+							{ agentDir, profileAuthority, settings, includeProject: includeProjectPluginScope },
 						);
 			} catch (error) {
 				logger.warn(
