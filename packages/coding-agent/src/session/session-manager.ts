@@ -9616,6 +9616,8 @@ export const SessionManagerTestHooks: {
 	beforeExplicitSourceInspection?: (filePath: string, storage: SessionStorage) => void | Promise<void>;
 	beforeManagedSourceStat?: (filePath: string, storage: SessionStorage) => void | Promise<void>;
 	beforeExistingSessionHydration?: (filePath: string) => void | Promise<void>;
+	/** Runs while bounded lazy adoption has staged its transcript path but not yet bound its session id. */
+	beforeStagedTranscriptAdoptionCommit?: (filePath: string) => void | Promise<void>;
 	beforeManagedMissingInit?: (filePath: string, storage: SessionStorage) => void | Promise<void>;
 	beforeManagedMissingPublish?: (filePath: string, storage: SessionStorage) => void | Promise<void>;
 	beforeManagedMissingReturn?: (filePath: string, storage: SessionStorage) => void | Promise<void>;
@@ -9950,6 +9952,8 @@ export class SessionManager {
 	readonly #preparedForkLocalRoots = new WeakMap<PreparedNewSessionState, ForkArtifactPublication>();
 	readonly #preparedForks = new WeakMap<PreparedNewSessionState, ForkTranscriptPublicationRecorder>();
 	#committedIdentity: { id: string; file: string | undefined } | undefined;
+	// Only an in-place bounded switch can expose a provisional path to existing callers.
+	#stagedTranscriptAdoption = false;
 	#titleMutationRevision = 0;
 	#titleMutationTail: Promise<void> = Promise.resolve();
 	/** True once a lifecycle pre-allocated id has been adopted (consume-once). */
@@ -11530,6 +11534,7 @@ export class SessionManager {
 		this.#lazyReopenAttempted = true;
 		this.#lazyReopenSucceeded = false;
 		this.#lazyReopenFallbackReason = "proof_invalid";
+		const previousFile = this.#sessionFile;
 		this.#sessionFile = sessionFile;
 		const runtime = this.#resetSidecarRuntime(false, stagedCandidate);
 		runtime.enabled = true;
@@ -11667,6 +11672,8 @@ export class SessionManager {
 			}
 			const entries: FileEntry[] = [header, ...hotEntries];
 			await resolveBlobRefsInEntries(entries, this.#blobStore);
+			if (this.#stagedTranscriptAdoption && SessionManagerTestHooks.beforeStagedTranscriptAdoptionCommit)
+				await SessionManagerTestHooks.beforeStagedTranscriptAdoptionCommit(sessionFile);
 			const tailResidentBytes = records.reduce((total, record) => total + tailRecordResidentBytes(record), 0);
 			if (!runtime.tailCache.tryAllocate(tailResidentBytes)) return false;
 			const hotSuffixBytes = records.reduce((total, record) => total + record.byteLength, 0);
@@ -11744,7 +11751,7 @@ export class SessionManager {
 		} finally {
 			if (!initialized) {
 				this.#sidecarRuntime = undefined;
-				this.#sessionFile = undefined;
+				this.#sessionFile = previousFile;
 			}
 		}
 	}
@@ -11838,6 +11845,7 @@ export class SessionManager {
 		}
 		const overallStarted = startFirstOpenPhase();
 		let initialized = false;
+		const previousFile = this.#sessionFile;
 		try {
 			this.#sessionFile = sessionFile;
 			const runtime = this.#resetSidecarRuntime();
@@ -11850,7 +11858,6 @@ export class SessionManager {
 						if (!isEnoent(error)) {
 							this.#lazyReopenFallbackReason = "bounded_first_open_stale_cleanup_failed";
 							this.#sidecarRuntime = undefined;
-							this.#sessionFile = undefined;
 							return false;
 						}
 					}
@@ -11897,6 +11904,8 @@ export class SessionManager {
 			const hotContextStarted = startFirstOpenPhase();
 			const entries: FileEntry[] = [discovery.header, ...built.hotEntries];
 			await resolveBlobRefsInEntries(entries, this.#blobStore);
+			if (this.#stagedTranscriptAdoption && SessionManagerTestHooks.beforeStagedTranscriptAdoptionCommit)
+				await SessionManagerTestHooks.beforeStagedTranscriptAdoptionCommit(sessionFile);
 			const prepared = this.#prepareResidentTextStoreTransition(
 				{
 					target: { sessionId: discovery.header.id, sessionFile },
@@ -11959,7 +11968,7 @@ export class SessionManager {
 					}
 				}
 				this.#sidecarRuntime = undefined;
-				this.#sessionFile = undefined;
+				this.#sessionFile = previousFile;
 			}
 			this.#releaseExclusiveLockWithRetry(buildLock);
 		}
@@ -13090,13 +13099,20 @@ export class SessionManager {
 							cwd: targetHeader.inspection.cwd,
 						});
 						managedTransition?.adopt();
-						await this.#initSessionFile(
-							resolvedSessionFile,
-							false,
-							undefined,
-							expectedSessionId === undefined ? true : { sessionId: expectedSessionId },
-							true,
-						);
+						// The loader stages the target path before blob hydration, then may
+						// await ownership even after binding the ID. Neither is a commit.
+						this.#stagedTranscriptAdoption = true;
+						try {
+							await this.#initSessionFile(
+								resolvedSessionFile,
+								false,
+								undefined,
+								expectedSessionId === undefined ? true : { sessionId: expectedSessionId },
+								true,
+							);
+						} finally {
+							this.#stagedTranscriptAdoption = false;
+						}
 						if (this.#artifactLifecycle === lifecycle && this.#sessionFile === resolvedSessionFile) {
 							installedGeneration = this.#artifactLifecycle;
 							installedSessionId = this.#sessionId;
@@ -16093,6 +16109,11 @@ export class SessionManager {
 		}
 	}
 
+	#assertTranscriptPublicationWritable(): void {
+		if (this.#stagedTranscriptAdoption)
+			throw new Error("Session transcript publication is unavailable during staged transcript adoption.");
+	}
+
 	#queuePersistTask(
 		task: (write: TranscriptWriteAttempt) => Promise<void>,
 		options?: { ignoreError?: boolean; shouldRecordError?: () => boolean },
@@ -16117,6 +16138,7 @@ export class SessionManager {
 	 * the managed authority (RecoveryFsRoot, identity checks, exactReplacePath).
 	 */
 	#withSessionPersistenceFenceSync<T>(operation: () => T): T {
+		this.#assertTranscriptPublicationWritable();
 		this.#assertStagedWritable();
 		if (this.#persistenceFenceDepth > 0) return operation();
 		this.#persistenceFenceDepth = 1;
@@ -16157,6 +16179,7 @@ export class SessionManager {
 	}
 
 	#ensurePersistWriter(): NdjsonFileWriter | undefined {
+		this.#assertTranscriptPublicationWritable();
 		if (!this.persist || !this.#sessionFile) return undefined;
 		if (this.#persistError) throw this.#persistError;
 		if (this.destination.kind === "managed") {
@@ -16507,6 +16530,7 @@ export class SessionManager {
 		const nextDirectory = path.resolve(parentArtifacts.dir);
 		const parentArtifactsChanged = this.#managedTranscriptRelocationParentArtifacts !== parentArtifacts;
 		if (nextDirectory === path.resolve(this.destination.directory) && !parentArtifactsChanged) return;
+		this.#assertTranscriptPublicationWritable();
 		parentArtifacts.assertManagedBinding();
 		const parentStore = parentArtifacts.getManagedStore();
 		if (!parentStore || path.resolve(parentStore.dir) !== nextDirectory)
@@ -20719,6 +20743,7 @@ export class SessionManager {
 		start?: () => void;
 		write?: TranscriptWriteAttempt;
 	}): Promise<void> {
+		this.#assertTranscriptPublicationWritable();
 		if (!this.persist || !this.#sessionFile) return;
 		// Bounded freshness loop: prepare whole-session bytes, then enter the
 		// non-yielding fence with a live-token check. A revision change discards the
@@ -22562,6 +22587,11 @@ export class SessionManager {
 		return this.#committedIdentityGeneration;
 	}
 
+	/** @internal Temporary path during bounded adoption, never a same-session move. */
+	hasStagedTranscriptAdoption(): boolean {
+		return this.#stagedTranscriptAdoption;
+	}
+
 	// Explicit local:// initialization creates these directories before adoption. Create
 	// them exclusively here so a failed prepare can remove only the empty tree we issued.
 	#reserveForkLocalRoot(stage: PreparedNewSessionState): void {
@@ -23123,6 +23153,7 @@ export class SessionManager {
 	 */
 	getArtifactsDir(): string | null {
 		if (this.#adoptedArtifactManager) return null;
+		if (this.#stagedTranscriptAdoption) return null;
 		const sessionFile = this.#sessionFile;
 		return sessionFile ? sessionFile.slice(0, -6) : null;
 	}
@@ -23254,7 +23285,13 @@ export class SessionManager {
 
 	/** Prove manager authority by exact object identity, never by pathname shape. */
 	isArtifactManagerAuthorized(manager: ArtifactManager): boolean {
-		if (this.#artifactClosing || this.#strictClosePending || this.#stagedAuthorityRevoked()) return false;
+		if (
+			this.#artifactClosing ||
+			this.#strictClosePending ||
+			this.#stagedAuthorityRevoked() ||
+			this.#stagedTranscriptAdoption
+		)
+			return false;
 		if (this.#adoptedArtifactManager) return manager === this.#adoptedArtifactManager;
 		if (this.#sessionFile)
 			return manager === this.#artifactManager && this.#artifactManagerSessionFile === this.#sessionFile;
@@ -23262,6 +23299,9 @@ export class SessionManager {
 	}
 
 	#syncArtifactLifecycle(): symbol {
+		// A staged lazy adoption changes the path before its identity commits; do not
+		// rotate the predecessor lifecycle until the adoption commits or rolls back.
+		if (this.#stagedTranscriptAdoption) return this.#artifactLifecycle;
 		if (
 			this.#artifactLifecycleSessionId !== this.#sessionId ||
 			this.#artifactLifecycleSessionFile !== this.#sessionFile
@@ -23275,6 +23315,8 @@ export class SessionManager {
 
 	#assertArtifactOpen(): void {
 		this.#assertStagedWritable();
+		if (this.#stagedTranscriptAdoption)
+			throw new Error("Session artifact publication is unavailable during staged transcript adoption.");
 		if (this.#artifactClosing || this.#strictClosePending) throw new Error("Session manager is closing.");
 	}
 
@@ -23327,7 +23369,13 @@ export class SessionManager {
 	}
 
 	#currentArtifactManager(): ArtifactManager | null {
-		if (this.#artifactClosing || this.#strictClosePending || this.#stagedAuthorityRevoked()) return null;
+		if (
+			this.#artifactClosing ||
+			this.#strictClosePending ||
+			this.#stagedAuthorityRevoked() ||
+			this.#stagedTranscriptAdoption
+		)
+			return null;
 		return this.#getOrCreateArtifactManager() ?? this.#ephemeralArtifactManager;
 	}
 
@@ -23680,6 +23728,7 @@ export class SessionManager {
 	 * session is not persisted.
 	 */
 	async saveDraft(text: string): Promise<void> {
+		this.#assertTranscriptPublicationWritable();
 		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
 		if (this.destination.kind === "managed") {
 			if (text.length === 0) {
@@ -23744,6 +23793,7 @@ export class SessionManager {
 	 * sidecar so a subsequent resume does not re-restore the same text.
 	 */
 	async consumeDraft(): Promise<string | null> {
+		this.#assertTranscriptPublicationWritable();
 		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
 		if (this.destination.kind === "managed") {
 			const draft = await this.#getManagedDraftStore()?.consume("draft.txt");
@@ -24091,6 +24141,7 @@ export class SessionManager {
 	 */
 	#assertRecoveryHydrationWritable(): void {
 		this.#assertStagedWritable();
+		this.#assertTranscriptPublicationWritable();
 		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
 		if (this.#recoveryHydrationContext) throw new Error("recovery_hydration_not_promoted");
 		if (this.#strictClosePending) throw new Error("Session manager is closing.");

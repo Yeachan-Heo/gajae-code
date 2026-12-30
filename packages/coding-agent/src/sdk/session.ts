@@ -3608,10 +3608,12 @@ async function createRegisteredSession(
 						captureArtifactOwner: () => {
 							// In-place adoption can change the transcript before MCP retirement
 							// finishes and before the router moves. A cancellable hook does neither.
+							if (getToolSessionManager().hasStagedTranscriptAdoption()) return () => false;
 							const token = getArtifactOwnerToken();
 							const id = getToolSessionManager().getSessionId();
 							const generation = getToolSessionManager().getSessionIdentityGeneration();
 							return () =>
+								!getToolSessionManager().hasStagedTranscriptAdoption() &&
 								getArtifactOwnerToken() === token &&
 								getToolSessionManager().getSessionId() === id &&
 								getToolSessionManager().getSessionIdentityGeneration() === generation;

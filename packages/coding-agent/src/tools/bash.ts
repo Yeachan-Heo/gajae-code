@@ -6,7 +6,8 @@ import { getKeybindings, ImageProtocol, TERMINAL, Text, visibleWidth } from "@ga
 import { getProjectDir, getTrustedHomeDir, isEnoent, logger, prompt } from "@gajae-code/utils";
 import { projectSafeSpawnEnv, stripProjectSpawnHooks } from "@gajae-code/utils/shell-config";
 import * as z from "zod/v4";
-import { AsyncJobManager, type FoldReason } from "../async";
+import { type AsyncJob, AsyncJobManager, type FoldReason } from "../async";
+import { rememberAsyncOutputNotice } from "../async/result-formatting";
 import { type BashArtifactSaveResult, type BashResult, executeBash } from "../exec/bash-executor";
 import { NON_INTERACTIVE_ENV } from "../exec/non-interactive-env";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
@@ -400,6 +401,7 @@ async function prepareClientTerminalOutput(
 	session: ToolSession,
 	current: ClientBridgeTerminalOutput,
 	artifactPublication: SessionArtifactPublication | undefined,
+	job: AsyncJob | undefined,
 ): Promise<PreparedClientTerminalOutput> {
 	const { summary, locallyTruncated } = await boundClientTerminalOutput(
 		current.output,
@@ -409,8 +411,11 @@ async function prepareClientTerminalOutput(
 	let artifactSaveResult: BashOriginalArtifactSaveResult | undefined;
 	if (locallyTruncated && !current.truncated) {
 		artifactSaveResult = await saveBashOriginalArtifact(artifactPublication, current.output);
-		if (artifactSaveResult.status === "saved") appendRawArtifactFooter(summary, artifactSaveResult);
-		else if (artifactSaveResult.status === "failed") {
+		if (artifactSaveResult.status === "saved") {
+			appendRawArtifactFooter(summary, artifactSaveResult);
+			if (job)
+				rememberAsyncOutputNotice(job, `[raw output: ${rawArtifactReferenceForSavedResult(artifactSaveResult)}]`);
+		} else if (artifactSaveResult.status === "failed") {
 			summary.artifactFailureDiagnostic = failedArtifactSaveDiagnostic(artifactSaveResult.diagnostic);
 		} else {
 			summary.artifactFailureDiagnostic = `unavailable: ${ORIGINAL_ARTIFACT_UNAVAILABLE}`;
@@ -485,6 +490,14 @@ function formatClientTerminalWaitFailure(
 	return formatBashFailureMessage(result, outputText, "Terminal wait failed");
 }
 
+/** Bind only the notice added by Bash, never arbitrary artifact URLs printed by a command. */
+function rememberBashOutputNotice(job: AsyncJob | undefined, result: BashResult | BashInteractiveResult): void {
+	if (!job || !result.artifactId) return;
+	const reference = artifactReferenceForResult(result);
+	if (!reference) return;
+	if (!artifactReferenceIsReachable(result.output, result)) rememberAsyncOutputNotice(job, reference);
+}
+
 function appendArtifactDetails(text: string, result: BashResult | BashInteractiveResult): string {
 	const suffixParts: string[] = [];
 	const reference = artifactReferenceForResult(result);
@@ -497,11 +510,15 @@ function appendArtifactDetails(text: string, result: BashResult | BashInteractiv
 async function publishBashOriginalArtifact(
 	artifactPublication: SessionArtifactPublication | undefined,
 	originalText: string,
+	job?: AsyncJob,
 ): Promise<BashOriginalArtifactSaveResult> {
 	if (!artifactPublication) return { status: "unavailable" };
 	try {
 		const artifactId = await artifactPublication(originalText, "bash-original");
-		return artifactId ? summarizeOriginalArtifactSave(artifactId, originalText) : { status: "unavailable" };
+		if (!artifactId) return { status: "unavailable" };
+		const saved = summarizeOriginalArtifactSave(artifactId, originalText);
+		if (job) rememberAsyncOutputNotice(job, `[raw output: ${rawArtifactReferenceForSavedResult(saved)}]`);
+		return saved;
 	} catch (error) {
 		return { status: "failed", diagnostic: boundArtifactSaveDiagnostic(error) };
 	}
@@ -1229,6 +1246,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			"bash",
 			label,
 			async ({ jobId, signal: runSignal, reportProgress }) => {
+				const job = manager.getJob(jobId);
 				const artifactPublisher = createBashArtifactPublisher(options.artifactPublication);
 				const spillThreshold = resolveBashOutputSinkTailBytes(this.session.settings);
 				const headBytes = resolveBashOutputSinkHeadBytes(this.session.settings);
@@ -1283,9 +1301,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 									awaitingInput.push(chunk);
 								},
 								onMinimizedSave: async originalText =>
-									publishBashOriginalArtifact(options.artifactPublication, originalText),
+									publishBashOriginalArtifact(options.artifactPublication, originalText, job),
 							});
 					executionResult = result;
+					rememberBashOutputNotice(job, result);
 					awaitingInput.dispose();
 					const finalResult = this.#buildCompletedResult(result, options.timeoutSec, {
 						requestedTimeoutSec: options.requestedTimeoutSec,
@@ -1975,6 +1994,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			"bash",
 			label,
 			async ({ jobId: id, signal, reportProgress }) => {
+				const job = manager.getJob(id);
 				const artifactPublisher = createBashArtifactPublisher(artifactPublication);
 				const spillThreshold = resolveBashOutputSinkTailBytes(this.session.settings);
 				const headBytes = resolveBashOutputSinkHeadBytes(this.session.settings);
@@ -2010,9 +2030,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							cursorOffset = slice.nextOffset;
 							dispatchLines(slice.text);
 						},
-						onMinimizedSave: originalText => publishBashOriginalArtifact(artifactPublication, originalText),
+						onMinimizedSave: originalText => publishBashOriginalArtifact(artifactPublication, originalText, job),
 					});
 					flushTrailingLine();
+					rememberBashOutputNotice(job, result);
 					const resultText = appendArtifactDetails(result.output || "(no output)", result);
 					this.#buildResultText(result, prepared.timeoutSec, resultText);
 					if (opts.shouldAcknowledgeCompletion?.()) manager.acknowledgeDeliveries([id]);
@@ -2444,7 +2465,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 
 			const runToCompletion = async (
 				runSignal: AbortSignal | undefined,
+				job?: AsyncJob,
 			): Promise<AgentToolResult<BashToolDetails>> => {
+				const prepareOutput = (output: ClientBridgeTerminalOutput) =>
+					prepareClientTerminalOutput(this.session, output, artifactPublication, job);
 				type BridgeRaceResult =
 					| { kind: "exit"; status: ClientBridgeTerminalExitStatus }
 					| { kind: "wait-failed"; error: unknown }
@@ -2502,7 +2526,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							});
 						}
 						appendAcpSnapshot(current.output, current.truncated);
-						const prepared = await prepareClientTerminalOutput(this.session, current, artifactPublication);
+						const prepared = await prepareOutput(current);
 						throw new ToolAbortError(formatClientTerminalAbortFailure(prepared, readDiagnostic, pendingNotices));
 					}
 
@@ -2534,7 +2558,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 								});
 							}
 							appendAcpSnapshot(current.output, current.truncated);
-							const prepared = await prepareClientTerminalOutput(this.session, current, artifactPublication);
+							const prepared = await prepareOutput(current);
 							throw new ToolAbortError(
 								formatClientTerminalAbortFailure(prepared, readDiagnostic, pendingNotices),
 							);
@@ -2555,7 +2579,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 								});
 							}
 							appendAcpSnapshot(current.output, current.truncated);
-							const prepared = await prepareClientTerminalOutput(this.session, current, artifactPublication);
+							const prepared = await prepareOutput(current);
 							throw new ToolError(
 								formatClientTerminalWaitFailure(
 									prepared,
@@ -2585,7 +2609,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 								});
 							}
 							appendAcpSnapshot(current.output, current.truncated);
-							const prepared = await prepareClientTerminalOutput(this.session, current, artifactPublication);
+							const prepared = await prepareOutput(current);
 							const timeoutNotices = [
 								...pendingNotices,
 								...(current.truncated || prepared.locallyTruncated ? ["(output truncated)"] : []),
@@ -2622,11 +2646,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							const diagnostic = boundArtifactSaveDiagnostic(error);
 							const recoveredOutput = retainedAcpOutput();
 							appendAcpSnapshot(recoveredOutput.output, recoveredOutput.truncated);
-							const prepared = await prepareClientTerminalOutput(
-								this.session,
-								recoveredOutput,
-								artifactPublication,
-							);
+							const prepared = await prepareOutput(recoveredOutput);
 							logger.warn("ACP terminal poll output read failed", {
 								terminalId: handle.terminalId,
 								error,
@@ -2659,11 +2679,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 								await boundedKill();
 								const diagnostic = boundArtifactSaveDiagnostic(error);
 								const recoveredOutput = retainedAcpOutput();
-								const prepared = await prepareClientTerminalOutput(
-									this.session,
-									recoveredOutput,
-									artifactPublication,
-								);
+								const prepared = await prepareOutput(recoveredOutput);
 								throw new ToolError(formatClientTerminalReadFailure(prepared, diagnostic, pendingNotices));
 							}
 						}
@@ -2687,7 +2703,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						});
 					}
 					appendAcpSnapshot(current.output, current.truncated);
-					const prepared = await prepareClientTerminalOutput(this.session, current, artifactPublication);
+					const prepared = await prepareOutput(current);
 					throw new ToolAbortError(formatClientTerminalAbortFailure(prepared, readDiagnostic, pendingNotices));
 				}
 
@@ -2713,7 +2729,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				if (runSignal?.aborted) {
 					await boundedKill();
 					appendAcpSnapshot(finalOutput.output, finalOutput.truncated);
-					const prepared = await prepareClientTerminalOutput(this.session, finalOutput, artifactPublication);
+					const prepared = await prepareOutput(finalOutput);
 					throw new ToolAbortError(
 						formatClientTerminalAbortFailure(prepared, finalReadDiagnostic, pendingNotices),
 					);
@@ -2725,7 +2741,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					rawExitCode != null ? rawExitCode : exitStatus.signal ? 137 : undefined;
 
 				appendAcpSnapshot(finalOutput.output, finalOutput.truncated);
-				const prepared = await prepareClientTerminalOutput(this.session, finalOutput, artifactPublication);
+				const prepared = await prepareOutput(finalOutput);
 
 				const bridgeResult: BashResult = {
 					...prepared.summary,
@@ -2774,7 +2790,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					bridgeLabel,
 					async ({ jobId, signal: runSignal, reportProgress }) => {
 						try {
-							const result = await runToCompletion(runSignal);
+							const result = await runToCompletion(runSignal, bridgeManager.getJob(jobId));
 							const finalText = this.#extractTextResult(result);
 							latestText = finalText;
 							bridgeForeground.settle({ kind: "terminal" });
@@ -3013,10 +3029,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							ptyJobId = ptyManager.register(
 								"bash",
 								ptyLabel,
-								async () => {
+								async ({ jobId }) => {
+									const job = ptyManager.getJob(jobId);
 									let outcome: BashInteractiveResult | undefined;
 									try {
 										outcome = await controls.terminalCompletion;
+										rememberBashOutputNotice(job, outcome);
 										const completed = this.#buildCompletedResult(outcome, timeoutSec, {
 											requestedTimeoutSec,
 											activity,

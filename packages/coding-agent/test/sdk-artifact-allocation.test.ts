@@ -4,11 +4,15 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as compaction from "@gajae-code/agent-core/compaction";
 import { getBundledModel } from "@gajae-code/ai";
-import { AsyncJobManager } from "@gajae-code/coding-agent/async";
+import { type AsyncJob, AsyncJobManager } from "@gajae-code/coding-agent/async";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { type CreateAgentSessionOptions, createAgentSession } from "@gajae-code/coding-agent/sdk";
 import type { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
-import { type ReadonlySessionManager, SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import {
+	type ReadonlySessionManager,
+	SessionManager,
+	SessionManagerTestHooks,
+} from "@gajae-code/coding-agent/session/session-manager";
 import { Snowflake, withTimeout } from "@gajae-code/utils";
 import { z } from "zod/v4";
 import { MCPManager } from "../src/runtime-mcp/manager";
@@ -329,7 +333,10 @@ describe("SDK output artifact allocation", () => {
 		}
 	});
 
-	it("restores pending output rights without reviving control handles after a failed switch", async () => {
+	it.each([
+		"before",
+		"during",
+	])("restores pending output rights without reviving control handles for first registration %s switch", async when => {
 		const { session, sessionManager: original } = await createFixture("explicit", { asyncJobs: true });
 		const release = Promise.withResolvers<string>();
 		try {
@@ -347,16 +354,27 @@ describe("SDK output artifact allocation", () => {
 			const delivered = captureAsyncDelivery(session, jobs);
 			const endpoint = original.getSessionId();
 			const control = jobs.getSubagentControlScope();
-			const id = jobs.register("bash", "prior", () => release.promise);
-			const job = jobs.getJob(id);
-			if (!job) throw new Error("Expected pending job");
+			let job: AsyncJob | undefined;
+			const register = () => {
+				job = jobs.getJob(jobs.register("bash", "prior", () => release.promise));
+			};
+			if (when === "before") register();
+			else {
+				const load = original.setSessionFile.bind(original);
+				vi.spyOn(original, "setSessionFile").mockImplementationOnce(async (...args) => {
+					register();
+					await load(...args);
+				});
+			}
 			vi.spyOn(original, "stageAdoptedArtifactManagerForTransition").mockImplementationOnce(() => {
+				if (!job) throw new Error("Expected pending job");
 				expect(jobs.isCurrentEndpointJob(job)).toBe(false);
 				throw new Error("reject switch after registration");
 			});
 			await expect(session.switchSession(file)).rejects.toThrow("reject switch after registration");
 			expect(AsyncJobManager.forEndpoint(endpoint)).toBe(jobs);
 			expect(jobs.getSubagentControlScope()).not.toBe(control);
+			if (!job) throw new Error("Missing prior registration");
 			expect(jobs.isCurrentEndpointJob(job)).toBe(true);
 			const output = "restored output\n".repeat(1_000);
 			release.resolve(output);
@@ -672,6 +690,112 @@ describe("SDK output artifact allocation", () => {
 			expect(text).not.toContain("artifact://");
 			expect(save).not.toHaveBeenCalled();
 		} finally {
+			release.resolve("closing");
+			await session.dispose();
+		}
+	});
+
+	it("refuses guarded dispatch under a provisional workflow owner before MCP rollback", async () => {
+		const { session } = await createFixture("explicit", { asyncJobs: true, toolNames: ["bash"] });
+		try {
+			await enableColdRetirement(session);
+			const bash = session.getToolForExecution("bash");
+			if (!bash) throw new Error("Expected guarded Bash");
+			const failure = new Error("MCP refused");
+			await interceptMcpRetirement(session, async () => {
+				expect(session.sessionManager).not.toBe(session.toolSessionManager);
+				await expect(bash.execute("provisional-policy", { command: "printf blocked" })).rejects.toThrow(
+					"Tool session owner changed",
+				);
+				throw failure;
+			});
+			await expect(session.fork()).rejects.toBe(failure);
+			expect(textOf(await bash.execute("restored-policy", { command: "printf restored" }))).toContain("restored");
+		} finally {
+			await session.dispose();
+		}
+	});
+
+	it.each(["commit", "rollback"])("binds inline Bash notices across queued fork %s", async mode => {
+		const { session, sessionManager } = await createFixture("explicit", { asyncJobs: true, toolNames: ["bash"] });
+		try {
+			await enableColdRetirement(session);
+			session.settings.set("tools.bashOutputTailBytes", 128);
+			const jobs = session.getAsyncJobManager();
+			const bash = session.getToolByName("bash");
+			if (!jobs || !bash) throw new Error("Expected async Bash");
+			const failure = new Error("reject candidate");
+			let ref = "";
+			await interceptMcpRetirement(session, async () => {
+				const queued = Promise.withResolvers<void>();
+				const stop = jobs.onChange(() => {
+					if (session.yieldQueue.has("async-result")) queued.resolve();
+				});
+				try {
+					const start = await bash.execute("inline-notice", {
+						command: "printf '%02048d\\nprinted %s\\n' 5 'command text'",
+						async: true,
+					});
+					const jobId = (start.details as { async: { jobId: string } }).async.jobId;
+					await withTimeout(queued.promise, 5_000, "Missing inline job output");
+					const result = jobs.getJob(jobId)?.resultText ?? "";
+					expect(result.length).toBeLessThan(12_000);
+					const id = result.match(/Read artifact:\/\/(\d+) for full output/)?.[1];
+					if (!id) throw new Error(`Missing generated output reference: ${result}`);
+					expect(await sessionManager.getArtifactManager()?.readRange(id)).toContain("printed command text");
+					ref = `Read artifact://${id} for full output`;
+				} finally {
+					stop();
+				}
+				if (mode === "rollback") throw failure;
+			});
+			if (mode === "commit") expect(await session.fork()).toBe(true);
+			else await expect(session.fork()).rejects.toBe(failure);
+			const batch = session.yieldQueue.drainStepBoundary();
+			expect(batch).toHaveLength(1);
+			const text = JSON.stringify(batch);
+			expect(text).toContain("printed command text");
+			expect(text.includes(ref)).toBe(mode === "rollback");
+		} finally {
+			await session.dispose();
+		}
+	}, 15_000);
+
+	it("withholds prior job storage while bounded adoption is restoring blobs", async () => {
+		const { session, sessionManager } = await createFixture("explicit", { asyncJobs: true });
+		const release = Promise.withResolvers<string>();
+		try {
+			await enableColdRetirement(session);
+			const jobs = session.getAsyncJobManager();
+			if (!jobs) throw new Error("Expected async jobs");
+			const delivered = captureAsyncDelivery(session, jobs);
+			jobs.register("bash", "unowned", () => release.promise);
+			const target = SessionManager.create(sessionManager.getCwd(), sessionManager.getDestinationForFork());
+			target.appendMessage({ role: "user", content: "before", timestamp: 1 });
+			const kept = target.appendMessage({ role: "user", content: "after", timestamp: 2 });
+			target.appendCompaction("summary", undefined, kept, 1);
+			await target.ensureOnDisk();
+			await target.flush();
+			const file = target.getSessionFile();
+			await target.close();
+			if (!file) throw new Error("Missing target transcript");
+			const save = vi.spyOn(sessionManager, "saveArtifact");
+			const priorId = sessionManager.getSessionId();
+			let text: string | undefined;
+			SessionManagerTestHooks.eagerHydrationMaxBytesOverride = 1;
+			SessionManagerTestHooks.beforeStagedTranscriptAdoptionCommit = async path => {
+				if (path !== file || sessionManager.getSessionId() !== priorId) return;
+				release.resolve("old job output\n".repeat(1_200));
+				text = await withTimeout(delivered, 3_000, "Missing predecessor completion");
+			};
+			await sessionManager.setSessionFile(file);
+			expect(text).toContain("old job output");
+			expect(text).not.toContain("artifact://");
+			expect(save).not.toHaveBeenCalled();
+			expect(sessionManager.getSessionFile()).toBe(file);
+		} finally {
+			SessionManagerTestHooks.beforeStagedTranscriptAdoptionCommit = undefined;
+			SessionManagerTestHooks.eagerHydrationMaxBytesOverride = undefined;
 			release.resolve("closing");
 			await session.dispose();
 		}

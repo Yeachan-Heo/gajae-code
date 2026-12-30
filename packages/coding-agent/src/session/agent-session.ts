@@ -18729,8 +18729,17 @@ export class AgentSession {
 	#captureDispatchOwner(): () => void {
 		const owner = this.#toolSessionManager;
 		const generation = owner.getSessionIdentityGeneration();
+		// Policy and permission callbacks may consult the public manager. Never
+		// admit work while it points at a provisional cold-fork candidate.
+		if (owner !== this.sessionManager || owner.hasStagedTranscriptAdoption())
+			throw new ToolError("Tool session owner changed");
 		return () => {
-			if (owner !== this.#toolSessionManager || generation !== owner.getSessionIdentityGeneration()) {
+			if (
+				owner !== this.sessionManager ||
+				owner !== this.#toolSessionManager ||
+				owner.hasStagedTranscriptAdoption() ||
+				generation !== owner.getSessionIdentityGeneration()
+			) {
 				throw new ToolError("Tool session owner changed");
 			}
 		};
@@ -18943,16 +18952,17 @@ export class AgentSession {
 					ctx: never,
 				) => {
 					const assertOwner = this.#captureDispatchOwner();
+					const owner = this.#toolSessionManager;
 					if (target.name === "debug") {
 						await assertDebugExecutionMutationAllowed({
-							cwd: this.sessionManager.getCwd(),
-							sessionId: this.sessionManager.getSessionId(),
+							cwd: owner.getCwd(),
+							sessionId: owner.getSessionId(),
 							args,
 						});
 					} else {
 						await assertWorkflowMutationAllowed({
-							cwd: this.sessionManager.getCwd(),
-							sessionId: this.sessionManager.getSessionId(),
+							cwd: owner.getCwd(),
+							sessionId: owner.getSessionId(),
 							tool: target,
 							args,
 						});

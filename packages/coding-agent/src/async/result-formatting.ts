@@ -9,6 +9,22 @@ const ASYNC_PREVIEW_MAX_CHARS = 4_000;
 
 type DeliveryText = { result: string; preview?: string };
 
+// The producer can embed its own storage notice before the follow-up formatter
+// ever sees the text. Keep only that notice, not another copy of the output.
+const outputNotices = new WeakMap<AsyncJob, string>();
+
+export function rememberAsyncOutputNotice(job: AsyncJob, notice: string): void {
+	outputNotices.set(job, notice);
+}
+
+function withoutOutputNotice(job: AsyncJob | undefined, text: string): string {
+	const notice = job && outputNotices.get(job);
+	if (!notice) return text;
+	const start = text.lastIndexOf(notice);
+	if (start < 0) return text;
+	return `${text.slice(0, start)}[Output saved in the previous session.]${text.slice(start + notice.length)}`;
+}
+
 /** Save only for the registering transcript. Recheck at enqueue (which can
  * wait for other awaited jobs), and keep the preview for later queue builds. */
 export async function prepareAsyncDeliveryText(
@@ -20,9 +36,10 @@ export async function prepareAsyncDeliveryText(
 ): Promise<(suffix?: string) => DeliveryText> {
 	const current = () => job !== undefined && manager?.isCurrentEndpointJob(job) === true;
 	const publish = allowed && current();
-	const result = await formatAsyncResultForFollowUp(owner, text, publish);
-	if (!publish || result === text) return (suffix = "") => ({ result: result + suffix });
-	const preview = await formatAsyncResultForFollowUp(owner, text, false);
+	const portable = withoutOutputNotice(job, text);
+	const result = await formatAsyncResultForFollowUp(owner, publish ? text : portable, publish);
+	if (!publish || result === portable) return (suffix = "") => ({ result: result + suffix });
+	const preview = await formatAsyncResultForFollowUp(owner, portable, false);
 	return (suffix = "") => ({ result: (current() ? result : preview) + suffix, preview: preview + suffix });
 }
 

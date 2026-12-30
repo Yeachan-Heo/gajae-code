@@ -1599,6 +1599,8 @@ export class AsyncJobManager {
 	/** @internal Restore output rights after a verified transcript rollback. Any
 	 * control facade invalidated by rekeying stays retired. */
 	captureArtifactScopeRollback(endpointId: string): ((rekeyed: boolean) => void) | undefined {
+		// A first registration can arrive while the switch awaits transcript I/O.
+		this.#bindArtifactScope();
 		if (!this.#isArtifactOwnerCurrent?.()) return undefined;
 		const scope = this.#artifactScope;
 		const sequence = this.#subagentControlScopeSeq;
