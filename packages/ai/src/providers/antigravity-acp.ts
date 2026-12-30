@@ -57,7 +57,7 @@ import {
 import { $credentialEnv, extractRetryHint, VERSION } from "@gajae-code/utils";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { assertAgentCliCwd } from "../agent-cli-cwd";
-import { Effort } from "../model-thinking";
+import { Effort, modelUsesSampledVideoFrames } from "../model-thinking";
 import type {
 	Api,
 	AssistantMessage,
@@ -83,6 +83,7 @@ import {
 	invokeProviderDispatch,
 	markLocalDispatchRefusal,
 } from "../utils/provider-dispatch";
+import { projectSampledVideoFrames } from "../utils/sampled-video";
 import { normalizeSchemaForMCP, toolWireSchema } from "../utils/schema";
 import {
 	type AcpAgentPeer,
@@ -505,6 +506,13 @@ export function agyAcpMessageBlocks(
 		}
 	}
 	return blocks;
+}
+
+function acpRequestMessages(model: Model<"antigravity-acp">, context: Context): Message[] {
+	const messages = Array.isArray(context.messages) ? context.messages : [];
+	if (!modelUsesSampledVideoFrames(model) || context.tools?.some(tool => tool.name === "video_read") !== true)
+		return messages;
+	return projectSampledVideoFrames(messages);
 }
 
 /** Build the ACP prompt content blocks for the newest user turn (`"agent"` mode). */
@@ -1955,7 +1963,10 @@ class AntigravityAcpBridge implements ProviderSessionState {
 				if (applyOutcome === "cancelled") this.#stopChildIfMatches(procAtTurn);
 				return;
 			}
-			const blocks = agyAcpPromptBlocks(context, this.supportsImages);
+			const blocks = agyAcpPromptBlocks(
+				{ ...context, messages: acpRequestMessages(model, context) },
+				this.supportsImages,
+			);
 			if (blocks.length === 0) {
 				throw new Error(
 					"Antigravity ACP turns require a user message to forward; an empty prompt is not sent to the agent.",
@@ -2072,6 +2083,7 @@ class AntigravityAcpBridge implements ProviderSessionState {
 			}
 
 			const messages = Array.isArray(context.messages) ? context.messages : [];
+			const projectedMessages = acpRequestMessages(model, context);
 			const { hash: toolsHash, mcpTools } = computeToolsSignature(context.tools);
 			const hasTools = mcpTools.length > 0;
 			const systemPromptHash = hashText(serializeSystemPrompt(context.systemPrompt));
@@ -2116,7 +2128,13 @@ class AntigravityAcpBridge implements ProviderSessionState {
 				}
 				const allCovered = [...this.#suspendedCalls.keys()].every(id => byId.has(id));
 				if (allCovered) {
-					for (const msg of tail) state.committedFingerprints.push(semanticMessageFingerprint(msg));
+					const start = messages.length - tail.length;
+					for (let offset = 0; offset < tail.length; offset++) {
+						const raw = messages[start + offset]!;
+						state.committedFingerprints.push(semanticMessageFingerprint(raw));
+						const projected = projectedMessages[start + offset];
+						if (projected?.role === "toolResult") byId.set(projected.toolCallId, projected);
+					}
 					arm(idleTimeoutMs, "agent-update");
 					for (const [id, pending] of this.#suspendedCalls) {
 						this.#suspendedCalls.delete(id);
@@ -2174,9 +2192,12 @@ class AntigravityAcpBridge implements ProviderSessionState {
 				state.modelId = model.id;
 				state.reasoningKey = reasoningKey;
 				promptBlocks = [];
-				for (const msg of tail) {
-					if (msg.role === "user" || msg.role === "developer") {
-						promptBlocks.push(...agyAcpMessageBlocks(msg, this.supportsImages));
+				const tailStart = messages.length - tail.length;
+				for (let offset = 0; offset < tail.length; offset++) {
+					const msg = tail[offset]!;
+					const projected = projectedMessages[tailStart + offset] ?? msg;
+					if (projected.role === "user" || projected.role === "developer") {
+						promptBlocks.push(...agyAcpMessageBlocks(projected, this.supportsImages));
 					}
 					state.committedFingerprints.push(semanticMessageFingerprint(msg));
 				}
@@ -2216,7 +2237,7 @@ class AntigravityAcpBridge implements ProviderSessionState {
 					if (applyOutcome === "cancelled") this.#stopChildIfMatches(procAtTurn);
 					return;
 				}
-				promptBlocks = buildReplayPromptBlocks(messages, this.supportsImages);
+				promptBlocks = buildReplayPromptBlocks(projectedMessages, this.supportsImages);
 				this.#transcriptState = {
 					systemPromptHash,
 					toolsHash,

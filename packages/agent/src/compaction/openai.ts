@@ -19,7 +19,9 @@ import { scheduler } from "node:timers/promises";
 import {
 	clampThinkingLevelForModel,
 	Effort,
+	modelSupportsAudioInput,
 	modelSupportsVideoRead,
+	modelUsesSampledVideoFrames,
 	requireSupportedEffort,
 } from "@gajae-code/ai/model-thinking";
 import { resolveOpenAIProviderBaseUrl } from "@gajae-code/ai/providers/openai-base-url";
@@ -409,8 +411,15 @@ export function buildOpenAiNativeHistory(
 	previousReplacementHistory?: Array<Record<string, unknown>>,
 ): Array<Record<string, unknown>> {
 	const input: Array<Record<string, unknown>> = previousReplacementHistory ? [...previousReplacementHistory] : [];
+	const resolvedBaseUrl =
+		model.provider === "openai" ? resolveOpenAIProviderBaseUrl(model.baseUrl, undefined, undefined) : model.baseUrl;
+	const nativeVideo = modelSupportsVideoRead(model, resolvedBaseUrl);
+	const sampledVideoFrames = modelUsesSampledVideoFrames(model, resolvedBaseUrl);
 	const transformedMessages = transformMessages(messages, model, id => normalizeOpenAiCompactionToolCallId(id), {
-		preserveVideoForResponsesReplay: true,
+		preserveVideoForResponsesReplay: nativeVideo && !sampledVideoFrames,
+		nativeVideo,
+		sampledVideoFrames,
+		audioInput: modelSupportsAudioInput(model, resolvedBaseUrl),
 	});
 
 	let msgIndex = 0;
@@ -601,9 +610,7 @@ export function buildOpenAiNativeHistory(
 		msgIndex++;
 	}
 
-	const resolvedBaseUrl =
-		model.provider === "openai" ? resolveOpenAIProviderBaseUrl(model.baseUrl, undefined, undefined) : model.baseUrl;
-	return finalizeVideoInput(input, modelSupportsVideoRead(model, resolvedBaseUrl));
+	return finalizeVideoInput(input, nativeVideo);
 }
 
 // ============================================================================

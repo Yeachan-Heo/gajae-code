@@ -14,7 +14,7 @@ import type {
 } from "openai/resources/responses/responses";
 import packageJson from "../../package.json" with { type: "json" };
 import { isProviderSafetyStopAdapterInvocation } from "../adapter-internals/provider-safety-stop";
-import { modelSupportsAudioInput, modelSupportsVideoRead } from "../model-thinking";
+import { modelSupportsAudioInput, modelSupportsVideoRead, modelUsesSampledVideoFrames } from "../model-thinking";
 import { IMAGE_ONLY_CHAT_MESSAGE, isImageOnlyModel } from "../models";
 import { getEnvApiKey } from "../stream";
 import {
@@ -782,11 +782,24 @@ export function buildParams(
 		options?.strictResponsesPairing ??
 		(isAzureOpenAIBaseUrl(model.baseUrl ?? "") || model.provider === "github-copilot");
 	const videoEnabled = canSendVideo(model, context, resolvedBaseUrl);
+	const audioInput = modelSupportsAudioInput(model, resolvedBaseUrl);
+	const sampledVideoFrames =
+		!videoEnabled &&
+		modelUsesSampledVideoFrames(model, resolvedBaseUrl) &&
+		context.tools?.some(tool => tool.name === "video_read") === true;
 	const conversationMessages = repairOrphanResponsesToolOutputs(
 		finalizeVideoInput(
-			convertConversationMessages(model, context, strictResponsesPairing, providerSessionState, videoEnabled),
+			convertConversationMessages(
+				model,
+				context,
+				strictResponsesPairing,
+				providerSessionState,
+				videoEnabled,
+				sampledVideoFrames,
+				audioInput,
+			),
 			videoEnabled,
-			{ audio: modelSupportsAudioInput(model, resolvedBaseUrl), messages: context.messages },
+			{ audio: audioInput, messages: context.messages },
 		),
 	);
 	const messages: ResponseInput = neutralizeResponsesInputControlTokens(conversationMessages);
@@ -846,7 +859,7 @@ export function buildParams(
 
 	rejectVideoReadToolChoice(mapToOpenAIResponsesToolChoice(options?.toolChoice));
 	if (context.tools) {
-		params.tools = convertTools(context.tools, supportsStrictMode(model), model);
+		params.tools = convertTools(context.tools, supportsStrictMode(model), model, videoEnabled);
 		if (options?.toolChoice) {
 			const toolChoice = resolveToolChoice(model, options.toolChoice);
 			if (toolChoice.degraded && toolChoice.supportSource === "runtime") {
@@ -940,6 +953,8 @@ function convertConversationMessages(
 	strictResponsesPairing: boolean,
 	providerSessionState: OpenAIResponsesProviderSessionState | undefined,
 	videoEnabled: boolean,
+	sampledVideoFrames: boolean,
+	audioInput: boolean,
 ): ResponseInput {
 	const messages: ResponseInput = [];
 	let knownCallIds = new Set<string>();
@@ -947,6 +962,9 @@ function convertConversationMessages(
 	const shouldReplayNativeHistory = canReplayOpenAIResponsesNativeHistory(providerSessionState);
 	const transformedMessages = transformMessages(context.messages, model, normalizeResponsesToolCallIdForTransform, {
 		preserveVideoForResponsesReplay: true,
+		nativeVideo: videoEnabled,
+		sampledVideoFrames,
+		audioInput,
 	});
 
 	let msgIndex = 0;
@@ -964,7 +982,7 @@ function convertConversationMessages(
 			strictResponsesPairing,
 			knownCallIds,
 			customCallIds,
-			{ videoFileEnabled: videoEnabled },
+			{ videoFileEnabled: videoEnabled, audioInput },
 		);
 		pendingToolResults = [];
 	};
@@ -1096,10 +1114,17 @@ function isForcedOpenAIResponsesToolChoice(choice: unknown): boolean {
 export { resolveReservedToolNames };
 
 /** @internal Exported for tests. */
-export function convertTools(tools: Tool[], strictMode: boolean, model: Model<"openai-responses">): OpenAITool[] {
+export function convertTools(
+	tools: Tool[],
+	strictMode: boolean,
+	model: Model<"openai-responses">,
+	nativeVideo = modelSupportsVideoRead(model),
+): OpenAITool[] {
 	const allowFreeform = supportsFreeformApplyPatch(model);
 	const reserved = resolveReservedToolNames(model);
-	const declarable = tools.filter(tool => tool.name !== "video_read" && !reserved.includes(tool.name));
+	const declarable = tools.filter(
+		tool => !reserved.includes(tool.name) && (tool.name !== "video_read" || !nativeVideo),
+	);
 	const payloads = declarable.map(tool => {
 		if (allowFreeform && tool.customFormat) {
 			return {

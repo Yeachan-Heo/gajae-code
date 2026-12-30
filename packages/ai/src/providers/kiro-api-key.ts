@@ -15,7 +15,7 @@ import {
 	PROVIDER_SAFETY_STOP_ADAPTER_CAPABILITY,
 	registerProviderSafetyStopModel,
 } from "../adapter-internals/provider-safety-stop";
-import { Effort } from "../model-thinking";
+import { Effort, modelUsesSampledVideoFrames } from "../model-thinking";
 import type {
 	Api,
 	AssistantMessage,
@@ -35,6 +35,7 @@ import {
 	invokeProviderDispatchAdmission,
 	markLocalDispatchRefusal,
 } from "../utils/provider-dispatch";
+import { projectSampledVideoFrames } from "../utils/sampled-video";
 import type { KiroCodeWhispererOptions } from "./kiro-codewhisperer";
 import {
 	encodeKiroThinkingSignature,
@@ -956,7 +957,10 @@ function buildApiKeyRequest(
 	let systemPrompt = context.systemPrompt?.join("\n") ?? "";
 	if (prefix) systemPrompt = systemPrompt ? `${prefix}\n${systemPrompt}` : prefix;
 
-	const messages = context.messages;
+	const messages =
+		modelUsesSampledVideoFrames(model) && context.tools?.some(tool => tool.name === "video_read") === true
+			? projectSampledVideoFrames(context.messages)
+			: context.messages;
 	const history: unknown[] = [];
 	for (let i = 0; i < messages.length - 1; i++) {
 		const msg = messages[i];

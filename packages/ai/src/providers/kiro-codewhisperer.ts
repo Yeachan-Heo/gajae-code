@@ -17,7 +17,7 @@ import {
 	mintProviderSafetyStop,
 	PROVIDER_SAFETY_STOP_ADAPTER_CAPABILITY,
 } from "../adapter-internals/provider-safety-stop";
-import type { Effort } from "../model-thinking";
+import { type Effort, modelUsesSampledVideoFrames } from "../model-thinking";
 import type {
 	Api,
 	AssistantMessage,
@@ -40,6 +40,7 @@ import {
 	invokeProviderDispatchAdmission,
 	markLocalDispatchRefusal,
 } from "../utils/provider-dispatch";
+import { projectSampledVideoFrames } from "../utils/sampled-video";
 import { decodeEventStream } from "./aws-eventstream";
 import {
 	buildKiroAdditionalModelRequestFields,
@@ -624,12 +625,18 @@ export const streamKiroCodeWhisperer: StreamFunction<"kiro-codewhisperer-stream"
 // Request building
 // ─────────────────────────────────────────────────────────────────────────────
 
+function kiroRequestMessages(model: Model<"kiro-codewhisperer-stream">, context: Context): Context["messages"] {
+	if (!modelUsesSampledVideoFrames(model) || context.tools?.some(tool => tool.name === "video_read") !== true)
+		return context.messages;
+	return projectSampledVideoFrames(context.messages);
+}
+
 function buildConversationState(
 	context: Context,
 	model: Model<"kiro-codewhisperer-stream">,
 	options: KiroCodeWhispererOptions,
 ): ConversationState {
-	const messages = context.messages;
+	const messages = kiroRequestMessages(model, context);
 	if (messages.length === 0) {
 		throw new Error("Kiro CodeWhisperer requires at least one message");
 	}

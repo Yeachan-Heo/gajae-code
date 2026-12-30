@@ -5,6 +5,7 @@ import type * as tls from "node:tls";
 import { create, fromBinary, fromJson, type JsonValue, toBinary, toJson } from "@bufbuild/protobuf";
 import { ValueSchema } from "@bufbuild/protobuf/wkt";
 import { $env, extractHttpStatusFromError, sanitizeText } from "@gajae-code/utils";
+import { modelUsesSampledVideoFrames } from "../model-thinking";
 import { calculateCost } from "../models";
 import type {
 	Api,
@@ -40,6 +41,7 @@ import {
 } from "../utils/provider-dispatch";
 import { connectProxiedSocket, getProxyForUrl } from "../utils/proxy";
 import { formatErrorMessageWithRetryAfter } from "../utils/retry-after";
+import { projectSampledVideoFrames } from "../utils/sampled-video";
 import { flattenToolRootCombinators, toolWireSchema } from "../utils/schema";
 import { CURSOR_COMPOSER_EDIT_DISCIPLINE_PROMPT, isComposerHarnessModel } from "./composer-discipline";
 import { CURSOR_CLIENT_VERSION } from "./cursor/client-version";
@@ -5120,6 +5122,12 @@ function extractImages(content: (TextContent | ImageContent)[]) {
 		);
 }
 
+function cursorRequestMessages(model: Model<"cursor-agent">, context: Context): Message[] {
+	if (!modelUsesSampledVideoFrames(model) || context.tools?.some(tool => tool.name === "video_read") !== true)
+		return context.messages;
+	return projectSampledVideoFrames(context.messages);
+}
+
 function buildCursorConversationContext(
 	context: Context,
 	model: Model<"cursor-agent">,
@@ -5138,7 +5146,7 @@ function buildCursorConversationContext(
 		systemPromptKey: hashCursorConversationValue(context.systemPrompt ?? []),
 		customSystemPromptKey: hashCursorConversationValue(options?.customSystemPrompt ?? ""),
 		toolsKey: buildCursorUsageToolsKey(context.tools),
-		messageKeys: context.messages.map(hashCursorConversationMessage),
+		messageKeys: cursorRequestMessages(model, context).map(hashCursorConversationMessage),
 	};
 }
 
@@ -5183,12 +5191,13 @@ async function buildGrpcRequest(
 	conversationState: ConversationStateStructure;
 }> {
 	const blobStore = state.blobStore;
+	const messages = cursorRequestMessages(model, context);
 
 	const systemPromptIds = buildCursorSystemPromptJsons(context.systemPrompt, model.id).map(json =>
 		storeCursorBlob(blobStore, new TextEncoder().encode(json)),
 	);
 
-	const lastMessage = context.messages[context.messages.length - 1];
+	const lastMessage = messages[messages.length - 1];
 	let userContent: string | (TextContent | ImageContent)[] | undefined;
 	let userText = "";
 	let hasUserImages = false;
@@ -5219,13 +5228,13 @@ async function buildGrpcRequest(
 
 	// Build conversation turns from prior messages (excluding the last user message).
 	// This populates the UI-side history view (`turns[]`).
-	const turns = buildConversationTurns(context.messages, blobStore);
+	const turns = buildConversationTurns(messages, blobStore);
 
 	// Build `rootPromptMessagesJson` from prior messages. Cursor's server uses this
 	// field (not `turns[]`) to construct the actual model prompt; if we only send the
 	// system prompt here, multi-turn conversations lose prior context and the model
 	// sees only the current user message.
-	const rootPromptMessagesJson = buildRootPromptMessagesJson(context.messages, systemPromptIds, blobStore);
+	const rootPromptMessagesJson = buildRootPromptMessagesJson(messages, systemPromptIds, blobStore);
 
 	// Preserve cached non-history state fields (todos, file states, summaries, etc.)
 	// when the system prompt is unchanged; otherwise start fresh.
