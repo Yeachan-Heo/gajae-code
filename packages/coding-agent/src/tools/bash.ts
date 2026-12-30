@@ -33,7 +33,7 @@ import {
 } from "../gjc-runtime/restricted-role-agent-bash";
 import { GJC_TMUX_OWNER_SERVER_KEY_ENV } from "../gjc-runtime/session-state-sidecar";
 import { GJC_TMUX_LAUNCHED_ENV } from "../gjc-runtime/windows-powershell-command";
-import { InternalUrlRouter } from "../internal-urls";
+import { InternalUrlRouter, type LocalProtocolOptions } from "../internal-urls";
 import { truncateToVisualLines } from "../modes/components/visual-truncate";
 import { highlightCode, type Theme } from "../modes/theme/theme";
 import bashDescription from "../prompts/tools/bash.md" with { type: "text" };
@@ -1000,6 +1000,25 @@ function unregisterForegroundOwnedBash(
 	if (registration) unregisterOwnedRegistration(registration);
 }
 
+/** Keep local:// root lookups on the initiating call's owner across async expansion. */
+function guardLocalProtocolOptions(options: LocalProtocolOptions, assertOwner: () => void): LocalProtocolOptions {
+	function guard<T>(getter: (() => T) | undefined): (() => T) | undefined {
+		if (!getter) return undefined;
+		return () => {
+			assertOwner();
+			return getter.call(options);
+		};
+	}
+	return {
+		getAgentDir: guard(options.getAgentDir),
+		getArtifactsDir: guard(options.getArtifactsDir),
+		isManagedDestination: guard(options.isManagedDestination),
+		getManagedLegacyLocalMigrationSource: guard(options.getManagedLegacyLocalMigrationSource),
+		getCredentialSessionId: guard(options.getCredentialSessionId),
+		getSessionId: guard(options.getSessionId),
+	};
+}
+
 export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	readonly name = "bash";
 	readonly label = "Bash";
@@ -1428,6 +1447,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 
 	async #prepareBashExecution(
 		input: { command: string; env?: Record<string, string>; timeout?: number; cwd?: string },
+		assertOwner: () => void,
 		ctx?: AgentToolContext,
 		signal?: AbortSignal,
 		interactive = false,
@@ -1447,6 +1467,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		let command = input.command;
 		let cwd = input.cwd;
 		const env = normalizeBashEnv(input.env);
+		const assertFreshOwner = (): void => {
+			throwIfAborted(signal);
+			assertOwner();
+		};
 
 		if (this.session.settings.get("bash.stripTrailingHeadTail")) {
 			const fixup = applyBashFixups(command);
@@ -1546,18 +1570,20 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// to an earlier session. URL checks and the child environment use
 		// this same value.
 		const sessionAgentDir = this.session.getSessionAgentDir?.() ?? this.session.settings?.getAgentDir?.();
+		const rawLocalOptions: LocalProtocolOptions = this.session.getLocalProtocolOptions?.() ?? {
+			getAgentDir: () => this.session.getSessionAgentDir?.() ?? this.session.settings.getAgentDir(),
+			getArtifactsDir: this.session.getArtifactsDir,
+			isManagedDestination: this.session.isManagedSessionDestination,
+			getSessionId: this.session.getSessionId,
+		};
 		const internalUrlOptions: InternalUrlExpansionOptions = {
 			skills: this.session.skills ?? [],
 			// Session-scoped: the rule registry is process-global, so `rule://` must
 			// resolve against this session's own list instead of the last one loaded.
 			rules: this.session.rules,
 			internalRouter: InternalUrlRouter.instance(),
-			localOptions: this.session.getLocalProtocolOptions?.() ?? {
-				getAgentDir: () => this.session.getSessionAgentDir?.() ?? this.session.settings.getAgentDir(),
-				getArtifactsDir: this.session.getArtifactsDir,
-				isManagedDestination: this.session.isManagedSessionDestination,
-				getSessionId: this.session.getSessionId,
-			},
+			localOptions: guardLocalProtocolOptions(rawLocalOptions, assertFreshOwner),
+			assertOwner: assertFreshOwner,
 			sessionCwd: this.session.cwd,
 			sessionAgentDir,
 			settings: this.session.settings,
@@ -1566,6 +1592,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			...internalUrlOptions,
 			ensureLocalParentDirs: this.session.bashRestrictionProfile !== "read-only",
 		});
+		assertFreshOwner();
 		const expandedEnv = env
 			? Object.fromEntries(
 					await Promise.all(
@@ -1586,6 +1613,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					),
 				)
 			: undefined;
+		assertFreshOwner();
 		// Spawned workflow commands must resolve the SESSION's agent
 		// profile: the child's getAgentDir() reads GJC_CODING_AGENT_DIR at
 		// module load. Injected per-command (session-scoped), never
@@ -1899,7 +1927,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		}
 		const assertOwner = captureToolArtifactOwner(this.session);
 		const artifactPublication = this.session.captureArtifactPublication?.();
-		const prepared = await this.#prepareBashExecution(input, opts.ctx, opts.signal);
+		const prepared = await this.#prepareBashExecution(input, assertOwner, opts.ctx, opts.signal);
 		const label =
 			opts.label ?? (prepared.command.length > 120 ? `${prepared.command.slice(0, 117)}...` : prepared.command);
 		const monitorTimeoutMs = input.timeout === undefined ? null : prepared.timeoutMs;
@@ -2056,6 +2084,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const ptyUi = !asyncRequested && canUseInteractiveBashPty(pty, ctx) ? ctx?.ui : undefined;
 		const prepared = await this.#prepareBashExecution(
 			{ command: rawCommand, env: rawEnv, timeout: rawTimeout, cwd },
+			assertOwner,
 			ctx,
 			signal,
 			Boolean(ptyUi),
