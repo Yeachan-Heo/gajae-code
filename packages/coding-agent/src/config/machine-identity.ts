@@ -2,7 +2,7 @@ import * as crypto from "node:crypto";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { getAgentDir, getConfigRootDir, getTrustedHomeDir } from "@gajae-code/utils";
+import { getAgentDir, getAgentProfileAuthority, getConfigRootDir, getTrustedHomeDir } from "@gajae-code/utils";
 
 export interface MachineIdentityDeps {
 	platform?: NodeJS.Platform;
@@ -147,7 +147,13 @@ const HOST_EVIDENCE_CONTINUITY_HOME_DIRECTORY = ".gjc-host-evidence-keys";
  */
 function hostEvidenceContinuityDirectories(deps: MachineIdentityDeps): string[] {
 	const directories = [path.join(deps.agentDir ?? getAgentDir(), HOST_EVIDENCE_CONTINUITY_DIRECTORY)];
-	if (deps.agentDir === undefined && deps.configRootDir === undefined) {
+	if (
+		deps.agentDir === undefined &&
+		deps.configRootDir === undefined &&
+		// The fixed home-level copy exists to survive a default config-root move.
+		// A custom agent-directory profile keeps its own agent-directory copy.
+		getAgentProfileAuthority() === "default"
+	) {
 		try {
 			directories.push(path.join(getTrustedHomeDir(), HOST_EVIDENCE_CONTINUITY_HOME_DIRECTORY));
 		} catch {
@@ -208,38 +214,55 @@ async function readHostEvidenceContinuitySecrets(deps: MachineIdentityDeps): Pro
 	return [...secrets];
 }
 
+async function writeHostEvidenceContinuitySecret(
+	directory: string,
+	file: string,
+	keyId: string,
+	secret: string,
+	deps: MachineIdentityDeps,
+): Promise<void> {
+	await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+	if ((deps.platform ?? process.platform) !== "win32") await fs.chmod(directory, 0o700);
+	const temporary = path.join(directory, `.${keyId}.secret-${crypto.randomBytes(8).toString("hex")}`);
+	try {
+		const handle = await fs.open(temporary, "wx", 0o600);
+		try {
+			await Bun.write(Bun.file(handle.fd), `${secret}\n`);
+			await handle.chmod(0o600);
+			await handle.sync();
+		} finally {
+			await handle.close();
+		}
+		await fs.rename(temporary, file);
+		if ((deps.platform ?? process.platform) !== "win32") {
+			const directoryHandle = await fs.open(directory, "r");
+			try {
+				await directoryHandle.sync();
+			} finally {
+				await directoryHandle.close();
+			}
+		}
+	} catch (error) {
+		await fs.rm(temporary, { force: true }).catch(() => undefined);
+		throw error;
+	}
+}
+
 async function persistHostEvidenceContinuitySecret(
 	keyId: string,
 	secret: string,
 	deps: MachineIdentityDeps,
 ): Promise<void> {
-	for (const directory of hostEvidenceContinuityDirectories(deps)) {
+	const directories = hostEvidenceContinuityDirectories(deps);
+	for (const [index, directory] of directories.entries()) {
 		const file = path.join(directory, `${keyId}.secret`);
 		if ((await readHostEvidenceContinuitySecretFile(file, keyId)) === secret) continue;
-		await fs.mkdir(directory, { recursive: true, mode: 0o700 });
-		if ((deps.platform ?? process.platform) !== "win32") await fs.chmod(directory, 0o700);
-		const temporary = path.join(directory, `.${keyId}.secret-${crypto.randomBytes(8).toString("hex")}`);
 		try {
-			const handle = await fs.open(temporary, "wx", 0o600);
-			try {
-				await Bun.write(Bun.file(handle.fd), `${secret}\n`);
-				await handle.chmod(0o600);
-				await handle.sync();
-			} finally {
-				await handle.close();
-			}
-			await fs.rename(temporary, file);
-			if ((deps.platform ?? process.platform) !== "win32") {
-				const directoryHandle = await fs.open(directory, "r");
-				try {
-					await directoryHandle.sync();
-				} finally {
-					await directoryHandle.close();
-				}
-			}
+			await writeHostEvidenceContinuitySecret(directory, file, keyId, secret, deps);
 		} catch (error) {
-			await fs.rm(temporary, { force: true }).catch(() => undefined);
-			throw error;
+			// The active profile copy is mandatory; the fixed home-level copy is
+			// best-effort so an unwritable home cannot block signing a stop fence.
+			if (index === 0) throw error;
 		}
 	}
 }

@@ -3943,6 +3943,54 @@ describe("human-authoritative Ultragoal stop", () => {
 		}
 	});
 
+	test("a custom agent profile commits a human stop when the home continuity copy is unwritable", async () => {
+		const previousConfigDir = process.env.GJC_CONFIG_DIR;
+		const previousAgentDir = process.env.GJC_CODING_AGENT_DIR;
+		const previousPiAgentDir = process.env.PI_CODING_AGENT_DIR;
+		const customAgentDir = TempDir.createSync("@gjc-custom-stop-agent-");
+		let created: UltragoalHumanStopHarness | undefined;
+		try {
+			await withTempHome(async home => {
+				delete process.env.GJC_CONFIG_DIR;
+				delete process.env.PI_CODING_AGENT_DIR;
+				process.env.GJC_CODING_AGENT_DIR = customAgentDir.path();
+				resetAgentDirFromEnvironment();
+				// Seed the config root's installation secret while the home is writable;
+				// the home-level continuity destination stays absent and unwritable.
+				const configRoot = getConfigRootDir();
+				await fs.mkdir(configRoot, { recursive: true, mode: 0o700 });
+				const secretPath = path.join(configRoot, "machine-identity.secret");
+				await Bun.write(secretPath, `${"11".repeat(32)}\n`);
+				await fs.chmod(secretPath, 0o600);
+				const homeContinuity = path.join(home, ".gjc-host-evidence-keys");
+				expect(fsSync.existsSync(homeContinuity)).toBe(false);
+				await fs.chmod(home, 0o500);
+				try {
+					created = await harness("steer", true, true, { goal: "user" });
+					const cwd = created.root.path();
+					const sessionId = created.manager.getSessionId();
+					await created.stop();
+					expect(await isUltragoalRunHeld(cwd, sessionId)).toBe(true);
+					expect(fsSync.existsSync(homeContinuity)).toBe(false);
+					const customContinuity = path.join(customAgentDir.path(), "host-evidence-keys");
+					expect(fsSync.readdirSync(customContinuity).some(name => name.endsWith(".secret"))).toBe(true);
+				} finally {
+					await fs.chmod(home, 0o700);
+				}
+			});
+		} finally {
+			created?.session.setGoalModeState(undefined);
+			if (previousConfigDir === undefined) delete process.env.GJC_CONFIG_DIR;
+			else process.env.GJC_CONFIG_DIR = previousConfigDir;
+			if (previousAgentDir === undefined) delete process.env.GJC_CODING_AGENT_DIR;
+			else process.env.GJC_CODING_AGENT_DIR = previousAgentDir;
+			if (previousPiAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = previousPiAgentDir;
+			resetAgentDirFromEnvironment();
+			customAgentDir.removeSync();
+		}
+	});
+
 	test("an identity-less startup retry preserves the saved goal's hold identity", async () => {
 		const h = await harness("steer", true, true, { goal: "user" });
 		const cwd = h.root.path();
