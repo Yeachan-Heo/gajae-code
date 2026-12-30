@@ -86,6 +86,16 @@ async function countFilesNamed(dir: string, name: string): Promise<number> {
 	return count;
 }
 
+async function countFilesEndingWith(dir: string, suffix: string): Promise<number> {
+	let count = 0;
+	for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+		const entryPath = path.join(dir, entry.name);
+		if (entry.isDirectory()) count += await countFilesEndingWith(entryPath, suffix);
+		else if (entry.isFile() && entry.name.endsWith(suffix)) count += 1;
+	}
+	return count;
+}
+
 function assignmentLabel(context: Context): TaskLabel | undefined {
 	for (const message of context.messages.toReversed()) {
 		if (message.role !== "user") continue;
@@ -153,7 +163,7 @@ async function createHarness(
 		"async.enabled": true,
 		"task.maxConcurrency": 1,
 		"task.enableLsp": false,
-		"task.agentModelOverrides": { executor: `${provider}/${MODEL_ID}` },
+		"task.agentModelOverrides": { executor: `${provider}/${MODEL_ID}`, critic: `${provider}/${MODEL_ID}` },
 		...(options?.forkContext ? { "task.forkContext.enabled": true } : {}),
 		"bash.autoBackground.enabled": false,
 		"bashInterceptor.enabled": false,
@@ -268,7 +278,10 @@ async function createHarness(
 						"async.enabled": true,
 						"task.maxConcurrency": 1,
 						"task.enableLsp": false,
-						"task.agentModelOverrides": { executor: `${provider}/${MODEL_ID}` },
+						"task.agentModelOverrides": {
+							executor: `${provider}/${MODEL_ID}`,
+							critic: `${provider}/${MODEL_ID}`,
+						},
 						...(options.forkContext ? { "task.forkContext.enabled": true } : {}),
 						"bash.autoBackground.enabled": false,
 						"bashInterceptor.enabled": false,
@@ -328,10 +341,10 @@ async function enableColdRetirement(session: AgentSession) {
 	expect(sessionManager.getSessionMemoryStats().coldEntriesRetired).toBeGreaterThan(0);
 }
 
-async function admit(harness: Harness, callId: string, tasks: TaskParams["tasks"]) {
+async function admit(harness: Harness, callId: string, tasks: TaskParams["tasks"], agent = "executor") {
 	const tool = harness.session.getToolForExecution("task");
 	if (!tool) throw new Error("Expected a guarded public SDK Task tool");
-	const result = await tool.execute(callId, { agent: "executor", tasks }, undefined, update =>
+	const result = await tool.execute(callId, { agent, tasks }, undefined, update =>
 		harness.updates.push(update.details),
 	);
 	if (!result.details?.async?.jobId) throw new Error("Expected Task admission to create an async job");
@@ -2547,6 +2560,130 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			SessionManagerTestHooks.beforeSessionMoveDirectorySync = undefined;
 			removeAbort();
 			removeAfter();
+			setAgentDir(previousDir);
+			await harness.dispose();
+		}
+	}, 60_000);
+
+	it("publishes a managed review report_finding effect receipt into the destination store across move", async () => {
+		const findingMarker = "review-findings-effect-receipt-marker-91ac";
+		const finding = {
+			title: "[P1] Managed move review finding",
+			body: findingMarker,
+			priority: "P1",
+			confidence: 0.92,
+			file_path: "src/task/executor.ts",
+			line_start: 10,
+			line_end: 12,
+		};
+		let reportCalls = 0;
+		const harness = await createHarness(async context => {
+			const label = assignmentLabel(context);
+			if (!label) return stopReply("Parent notification received.");
+			reportCalls += 1;
+			if (reportCalls === 1) {
+				return {
+					content: [
+						{
+							type: "toolCall",
+							id: `${label}-report-finding`,
+							name: "report_finding",
+							arguments: finding,
+						},
+					],
+					stopReason: "toolUse",
+				};
+			}
+			return yieldCall(label);
+		});
+		const previousDir = getAgentDir();
+		const previousRewriteFence = SessionManagerTestHooks.beforeRewriteFence;
+		const parent = harness.session.sessionManager;
+		const file = parent.getSessionFile();
+		if (!file) throw new Error("Expected a managed transcript file");
+		const findingsPublishReached = Promise.withResolvers<void>();
+		const allowFindingsPublish = Promise.withResolvers<void>();
+		const rewriteEntered = Promise.withResolvers<void>();
+		const releaseRewrite = Promise.withResolvers<void>();
+		const originalPublishFindings = ManagedTaskPersistence.prototype.publishReviewFindings;
+		const publishFindingsSpy = vi
+			.spyOn(ManagedTaskPersistence.prototype, "publishReviewFindings")
+			.mockImplementation(async function (
+				this: ManagedTaskPersistence,
+				findings: Parameters<ManagedTaskPersistence["publishReviewFindings"]>[0],
+			) {
+				findingsPublishReached.resolve();
+				await allowFindingsPublish.promise;
+				return originalPublishFindings.call(this, findings);
+			});
+		let paused = false;
+		try {
+			setAgentDir(harness.root);
+			const jobId = await admit(harness, "managed-review-findings-move", [task("A-first")], "critic");
+			await awaitExecutionBoundary(harness, jobId, findingsPublishReached.promise);
+			const running = recordFor(harness.manager, "A-first");
+			if (!running) throw new Error("Expected the admitted managed review Task record");
+			const subagentId = running.subagentId;
+			const job = harness.manager.getJob(jobId);
+			if (!job) throw new Error("Expected the admitted managed review Task job");
+			let jobSettled = false;
+			const observedJob = job.promise.then(() => {
+				jobSettled = true;
+			});
+			SessionManagerTestHooks.beforeRewriteFence = async () => {
+				if (paused || !parent.hasPendingCwdMove()) return;
+				paused = true;
+				rewriteEntered.resolve();
+				await releaseRewrite.promise;
+			};
+			const moving = parent.moveTo(harness.cwdB);
+			await rewriteEntered.promise;
+			expect(parent.hasPendingCwdMove()).toBe(true);
+			allowFindingsPublish.resolve();
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(jobSettled).toBe(false);
+			expect(await countFilesEndingWith(harness.root, ".review-findings.log")).toBe(0);
+			releaseRewrite.resolve();
+			await expect(moving).resolves.toBeUndefined();
+			await observedJob;
+			expect(jobSettled).toBe(true);
+			expect(parent.getCwd()).toBe(harness.cwdB);
+			expect(parent.getSessionFile()).not.toBe(file);
+			const completed = recordFor(harness.manager, "A-first");
+			expect(completed?.status).toBe("completed");
+			const store = parent.getArtifactManager()?.getManagedStore();
+			if (!store) throw new Error("Expected the destination managed store");
+			const findingsEntry = store
+				.captureTree("")
+				.entries.find(entry => entry.kind === "file" && entry.relativePath.endsWith(".review-findings.log"));
+			if (!findingsEntry) throw new Error("Expected review findings artifact in the destination managed store");
+			const artifactId = path.basename(findingsEntry.relativePath).slice(0, -".review-findings.log".length);
+			const stored = store.readExpected(findingsEntry.relativePath);
+			if (!stored) throw new Error("Expected stored review findings bytes");
+			expect(JSON.parse(stored.bytes.toString("utf8"))).toEqual({
+				version: 1,
+				kind: "review-findings",
+				taskId: subagentId,
+				findingCount: 1,
+				findings: [finding],
+			});
+			const read = harness.session.getToolByName("read");
+			if (!read) throw new Error("Expected guarded SDK read tool");
+			const persisted = await read.execute(`read-review-findings-${artifactId}`, {
+				path: `artifact://${artifactId}`,
+			});
+			const text = persisted.content
+				.filter(block => block.type === "text")
+				.map(block => block.text)
+				.join("\n");
+			expect(text).toContain(findingMarker);
+			expect(await countFilesEndingWith(harness.root, ".review-findings.log")).toBe(1);
+		} finally {
+			allowFindingsPublish.resolve();
+			releaseRewrite.resolve();
+			publishFindingsSpy.mockRestore();
+			SessionManagerTestHooks.beforeRewriteFence = previousRewriteFence;
 			setAgentDir(previousDir);
 			await harness.dispose();
 		}

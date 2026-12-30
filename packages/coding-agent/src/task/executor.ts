@@ -579,6 +579,18 @@ export class ManagedTaskPersistence {
 		if (!publication.withPublication) throw new Error("Managed Task publication authority is unavailable");
 		return publication.withPublication(publish);
 	}
+
+	async publishReviewFindings(findings: ReportFindingDetails[]): Promise<ReviewFindingsArtifactRef> {
+		const publish = async () => {
+			const artifacts = this.#getArtifacts();
+			artifacts.assertManagedBinding();
+			return publishReviewFindingsArtifact(artifacts, this.#taskId, findings);
+		};
+		const publication = this.#publication?.();
+		if (!publication) return publish();
+		if (!publication.withPublication) throw new Error("Managed Task publication authority is unavailable");
+		return publication.withPublication(publish);
+	}
 }
 
 export function createManagedTaskPersistence(
@@ -3154,9 +3166,13 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 	let reviewFindingsPublicationFailed = false;
 	if (reportFindingDetails && reportFindingDetails.length > 0) {
 		try {
-			const manager = options.parentArtifactManager;
-			if (!manager) throw new Error("review findings artifact authority unavailable");
-			reviewFindingsRef = await publishReviewFindingsArtifact(manager, id, reportFindingDetails);
+			if (options.managedPersistence) {
+				reviewFindingsRef = await options.managedPersistence.publishReviewFindings(reportFindingDetails);
+			} else {
+				const manager = options.parentArtifactManager;
+				if (!manager) throw new Error("review findings artifact authority unavailable");
+				reviewFindingsRef = await publishReviewFindingsArtifact(manager, id, reportFindingDetails);
+			}
 		} catch {
 			reviewFindingsPublicationFailed = true;
 			exitCode = 1;
