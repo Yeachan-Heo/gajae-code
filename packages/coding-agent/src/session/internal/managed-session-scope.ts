@@ -9682,7 +9682,7 @@ async function deleteManagedSessionCandidateInternal(
 						schemaVersion: spillCleanup ? VERIFIED_TOMBSTONE_SCHEMA_VERSION : RETIRED_TOMBSTONE_SCHEMA_VERSION,
 						state: "retired",
 						scope: scopeDigest(scope.platform, scope.canonicalCwd),
-							targets: publishedTargets.map(target => {
+						targets: publishedTargets.map(target => {
 							const directoryPath = path.dirname(target.path);
 							const directoryIdentity =
 								managedScopePlatform(scope) === "win32"
