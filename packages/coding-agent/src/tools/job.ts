@@ -4,6 +4,7 @@ import { Text } from "@gajae-code/tui";
 import { prompt } from "@gajae-code/utils";
 import * as z from "zod/v4";
 import { type AsyncJob, AsyncJobManager, type FoldReason, isBackgroundJobSupportEnabled, jobElapsedMs } from "../async";
+import { withoutOutputNotice } from "../async/result-formatting";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
 import type { Theme } from "../modes/theme/theme";
 import jobDescription from "../prompts/tools/job.md" with { type: "text" };
@@ -370,23 +371,19 @@ export class JobTool implements AgentTool<typeof jobSchema, JobToolDetails> {
 		return out;
 	}
 
-	#snapshotJobs(
-		manager: AsyncJobManager,
-		jobs: {
-			id: string;
-			type: "bash" | "task";
-			status: string;
-			label: string;
-			startTime: number;
-			endTime?: number;
-			resultText?: string;
-			errorText?: string;
-		}[],
-	): JobSnapshot[] {
+	#snapshotJobs(manager: AsyncJobManager, jobs: AsyncJob[]): JobSnapshot[] {
 		const now = Date.now();
 		return jobs.map(j => {
 			const current = manager.getJob(j.id);
 			const latest = current ?? j;
+			// A job that outlived its artifact-owning endpoint keeps its raw output,
+			// but generated references to the previous session's artifacts become
+			// portable notices. Restored rollback jobs stay current and keep theirs.
+			const portable = !manager.isCurrentEndpointJob(latest);
+			const resultText =
+				latest.resultText && portable ? withoutOutputNotice(latest, latest.resultText) : latest.resultText;
+			const errorText =
+				latest.errorText && portable ? withoutOutputNotice(latest, latest.errorText) : latest.errorText;
 			return {
 				id: latest.id,
 				type: latest.type,
@@ -394,23 +391,15 @@ export class JobTool implements AgentTool<typeof jobSchema, JobToolDetails> {
 				label: latest.label,
 				durationMs: jobElapsedMs(latest, now),
 				...(current?.metadata?.foldReason ? { foldReason: current.metadata.foldReason } : {}),
-				...(latest.resultText ? { resultText: latest.resultText } : {}),
-				...(latest.errorText ? { errorText: latest.errorText } : {}),
+				...(resultText ? { resultText } : {}),
+				...(errorText ? { errorText } : {}),
 			};
 		});
 	}
 
 	#buildResult(
 		manager: AsyncJobManager,
-		jobs: {
-			id: string;
-			type: "bash" | "task";
-			status: string;
-			label: string;
-			startTime: number;
-			resultText?: string;
-			errorText?: string;
-		}[],
+		jobs: AsyncJob[],
 		cancelOutcomes: CancelOutcome[],
 		outputTails: JobOutputTail[] = [],
 	): AgentToolResult<JobToolDetails> {

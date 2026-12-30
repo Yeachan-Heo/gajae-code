@@ -13,6 +13,7 @@ import {
 	bindToolLineage,
 	lookupOwnedRegistration,
 	registerTerminalTurnScope,
+	relocateOwnedEndpoint,
 	resetTerminalAbortRegistriesForTests,
 } from "../src/session/terminal-abort";
 import { BashTool } from "../src/tools/bash";
@@ -994,6 +995,74 @@ describe("MonitorTool", () => {
 			expect(sent.at(-1)!.options).toEqual(SILENT);
 			expect(completions).toEqual([]);
 			expect(manager.getJob(result.details.taskId)?.status).toBe("completed");
+		}, 15_000);
+
+		it("keeps monitor output and exit ownership across a provider session move and turn abort", async () => {
+			const oldEndpoint = "provider-old";
+			const newEndpoint = "provider-new";
+			expect(AsyncJobManager.registerForEndpoint(oldEndpoint, manager)).toBe(true);
+			bindToolLineage("call-moved-provider", {
+				lineageIdHash: "lineage-moved-provider",
+				promptAttemptEpoch: 5,
+				endpointGeneration: 1,
+				endpointId: oldEndpoint,
+			});
+			const held: Steered[] = [];
+			const session = createSession(settings);
+			session.getAsyncJobManager = () => manager;
+			session.getAsyncEndpointId = () => AsyncJobManager.endpointIdOf(manager) ?? oldEndpoint;
+			session.sendCustomMessage = (async (msg: Steered) => {
+				held.push(msg);
+			}) as typeof session.sendCustomMessage;
+			session.purgeQueuedCustomMessages = (predicate => {
+				held.splice(0, held.length, ...held.filter(message => !predicate(message as never)));
+				return {
+					agentSteering: 0,
+					agentFollowUp: 0,
+					pendingNextTurn: 0,
+					displaySteering: 0,
+					displayFollowUp: 0,
+					totalExecutable: 0,
+				};
+			}) as typeof session.purgeQueuedCustomMessages;
+			const tool = MonitorTool.createIf(session)!;
+			try {
+				const result = expectText(
+					await tool.execute("call-moved-provider", {
+						command: "sleep 0.4; printf 'ALIVE\\n'; sleep 1.2",
+						kind: "poll",
+						description: "moved provider monitor",
+						persistent: true,
+					}),
+				);
+				// Provider-keyed cwd move after the monitor started but before its first
+				// output: the manager and its registration move to the successor key.
+				AsyncJobManager.unregisterForEndpoint(oldEndpoint, manager);
+				expect(AsyncJobManager.registerForEndpoint(newEndpoint, manager)).toBe(true);
+				relocateOwnedEndpoint(oldEndpoint, newEndpoint);
+				await waitUntil(() => held.length === 1);
+				const job = manager.getJob(result.details.taskId);
+				if (!job) throw new Error("Missing monitor job");
+				const line = held[0]!;
+				expect((line.details as { ownedCompletions?: unknown[] }).ownedCompletions).toHaveLength(1);
+				expect(lookupOwnedRegistration(job.id, job.generation, newEndpoint)).toBeDefined();
+				expect(lookupOwnedRegistration(job.id, job.generation, oldEndpoint)).toBeUndefined();
+
+				// A scope:"turn" abort while the monitor runs resumes it as a fresh turn,
+				// and the exit report taking over the queued line keeps the same envelope.
+				registerTerminalTurnScope({ lineageIdHash: "lineage-moved-provider", promptAttemptEpoch: 5 });
+				await settle();
+
+				expect(completions).toEqual([]);
+				expect(held).toHaveLength(1);
+				expect(held[0]!.content).toContain("ALIVE");
+				expect(held[0]!.content).toContain(EXIT_MARKER);
+				expect((held[0]!.details as { ownedCompletions?: unknown[] }).ownedCompletions).toHaveLength(1);
+				expect(ownedCompletionResumeAction(held[0] as never)).toBe("fresh");
+			} finally {
+				AsyncJobManager.unregisterForEndpoint(oldEndpoint, manager);
+				AsyncJobManager.unregisterForEndpoint(newEndpoint, manager);
+			}
 		}, 15_000);
 
 		it("takes over older queued lines when the newest line is still pending at exit", async () => {

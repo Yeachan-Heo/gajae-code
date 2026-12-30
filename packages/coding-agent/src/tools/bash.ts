@@ -507,6 +507,53 @@ function appendArtifactDetails(text: string, result: BashResult | BashInteractiv
 	return suffixParts.length > 0 ? `${text}${text.endsWith("\n") ? "" : "\n"}${suffixParts.join("\n\n")}` : text;
 }
 
+/**
+ * Bind publication to the invoking session, renewing only after a verified
+ * same-session relocation. The owner assertion fences store replacement,
+ * revocation, denial, and session identity changes before any publisher runs;
+ * callers without owner/identity generations cannot follow a relocation.
+ */
+function captureBashArtifactPublication(session: ToolSession): SessionArtifactPublication | undefined {
+	const initial = session.captureArtifactPublication?.();
+	if (!initial) return undefined;
+	const assertOwner = captureToolArtifactOwner(session, {
+		allowRelocation: true,
+		denial: "Session artifact continuation is no longer authorized.",
+	});
+	let currentCwd = session.cwd;
+	let currentCwdGeneration = session.getCwdGeneration?.();
+	const tracksRelocation =
+		session.getArtifactOwnerToken?.() !== undefined &&
+		session.getSessionIdentityGeneration?.() !== undefined &&
+		currentCwdGeneration !== undefined &&
+		session.captureArtifactPublication !== undefined;
+	let currentPublication = initial;
+	let deniedRelocation: { error: unknown } | undefined;
+	return async (content, toolType) => {
+		assertOwner();
+		const cwd = session.cwd;
+		const cwdGeneration = session.getCwdGeneration?.();
+		const relocated =
+			tracksRelocation &&
+			session.isSessionDisposed?.() !== true &&
+			cwdGeneration !== undefined &&
+			cwdGeneration !== currentCwdGeneration &&
+			cwd !== currentCwd;
+		if (relocated && session.captureArtifactPublication) {
+			if (deniedRelocation) throw deniedRelocation.error;
+			try {
+				currentPublication = session.captureArtifactPublication();
+			} catch (error) {
+				deniedRelocation = { error };
+				throw error;
+			}
+			currentCwd = cwd;
+			currentCwdGeneration = cwdGeneration;
+		}
+		return currentPublication(content, toolType);
+	};
+}
+
 async function publishBashOriginalArtifact(
 	artifactPublication: SessionArtifactPublication | undefined,
 	originalText: string,
@@ -563,7 +610,7 @@ export async function saveBashOriginalArtifactForTests(
 	originalText: string,
 	onResult?: (result: BashOriginalArtifactSaveResult) => void,
 ): Promise<string | undefined> {
-	const artifactPublication = session.captureArtifactPublication?.();
+	const artifactPublication = captureBashArtifactPublication(session);
 	const result = await saveBashOriginalArtifact(artifactPublication, originalText);
 	onResult?.(result);
 	return result.status === "saved" ? result.artifactId : undefined;
@@ -1945,7 +1992,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			throw new ToolError("Background job limit reached. Wait for running jobs to finish or cancel one.");
 		}
 		const assertOwner = captureToolArtifactOwner(this.session);
-		const artifactPublication = this.session.captureArtifactPublication?.();
+		const artifactPublication = captureBashArtifactPublication(this.session);
 		const prepared = await this.#prepareBashExecution(input, assertOwner, opts.ctx, opts.signal);
 		const label =
 			opts.label ?? (prepared.command.length > 120 ? `${prepared.command.slice(0, 117)}...` : prepared.command);
@@ -2101,7 +2148,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		}
 
 		const assertOwner = captureToolArtifactOwner(this.session);
-		const artifactPublication = this.session.captureArtifactPublication?.();
+		const artifactPublication = captureBashArtifactPublication(this.session);
 		const ptyUi = !asyncRequested && canUseInteractiveBashPty(pty, ctx) ? ctx?.ui : undefined;
 		const prepared = await this.#prepareBashExecution(
 			{ command: rawCommand, env: rawEnv, timeout: rawTimeout, cwd },

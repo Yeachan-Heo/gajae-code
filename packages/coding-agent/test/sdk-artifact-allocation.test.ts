@@ -17,6 +17,7 @@ import { Snowflake, withTimeout } from "@gajae-code/utils";
 import { z } from "zod/v4";
 import { MCPManager } from "../src/runtime-mcp/manager";
 import { attachExactMcpControls, getExactMcpControls } from "../src/runtime-mcp/redaction";
+import { ArtifactManager } from "../src/session/artifacts";
 import { BUILTIN_TOOL_DESCRIPTORS, LazyAgentTool, type ToolSession } from "../src/tools";
 import * as bashUrls from "../src/tools/bash-skill-urls";
 import * as scrapers from "../src/web/scrapers/types";
@@ -437,6 +438,66 @@ describe("SDK output artifact allocation", () => {
 		}
 	});
 
+	it.each(["replace", "release", "readopt"])("withholds delayed output after same-transcript store %s", async mode => {
+		const { session, sessionManager, tempDir } = await createFixture("explicit", { asyncJobs: true });
+		const release = Promise.withResolvers<string>();
+		try {
+			const jobs = session.getAsyncJobManager();
+			if (!jobs) throw new Error("Expected async jobs");
+			const store = new ArtifactManager(path.join(tempDir, "first"));
+			sessionManager.adoptArtifactManager(store);
+			const delivered = captureAsyncDelivery(session, jobs);
+			const save = vi.spyOn(sessionManager, "saveArtifact");
+			const id = jobs.register("bash", "pending", () => release.promise);
+			sessionManager.adoptArtifactManager(store);
+			expect(jobs.isCurrentEndpointJob(jobs.getJob(id)!)).toBe(true);
+			if (mode === "replace") sessionManager.adoptArtifactManager(new ArtifactManager(path.join(tempDir, "other")));
+			else sessionManager.releaseArtifactManager(store);
+			if (mode === "readopt") sessionManager.adoptArtifactManager(store);
+			release.resolve("earlier storage\n".repeat(1000));
+			const text = await withTimeout(delivered, 3000, "Missing previous-store completion");
+			expect(text).toContain("earlier storage");
+			expect(text).not.toContain("artifact://");
+			expect(save).not.toHaveBeenCalled();
+		} finally {
+			release.resolve("closing");
+			await session.dispose();
+		}
+	});
+
+	it("removes already queued references after same-transcript store replacement", async () => {
+		const { session, sessionManager, tempDir } = await createFixture("explicit", { asyncJobs: true });
+		try {
+			const jobs = session.getAsyncJobManager();
+			if (!jobs) throw new Error("Missing jobs");
+			await enableColdRetirement(session);
+			const output = "queued in A\n".repeat(1300);
+			const failure = new Error("cancel provisional fork");
+			await interceptMcpRetirement(session, async () => {
+				const queued = Promise.withResolvers<void>();
+				const stop = jobs.onChange(() => {
+					if (session.yieldQueue.has("async-result")) queued.resolve();
+				});
+				try {
+					jobs.register("bash", "queued", async () => output);
+					await withTimeout(queued.promise, 3000, "Missing queued result");
+				} finally {
+					stop();
+				}
+				throw failure;
+			});
+			await expect(session.fork()).rejects.toBe(failure);
+			expect(await sessionManager.getArtifactManager()?.readRange("0")).toBe(output);
+			sessionManager.adoptArtifactManager(new ArtifactManager(path.join(tempDir, "second")));
+			expect(await sessionManager.saveArtifact("unrelated", "async")).toBe("0");
+			const text = JSON.stringify(session.yieldQueue.drainStepBoundary());
+			expect(text).toContain("queued in A");
+			expect(text).not.toContain("artifact://");
+		} finally {
+			await session.dispose();
+		}
+	});
+
 	it("does not revive prior deliveries when the same endpoint and file reappear", async () => {
 		const { session, sessionManager } = await createFixture("explicit", { asyncJobs: true });
 		const release = Promise.withResolvers<string>();
@@ -716,50 +777,76 @@ describe("SDK output artifact allocation", () => {
 		}
 	});
 
-	it.each(["commit", "rollback"])("binds inline Bash notices across queued fork %s", async mode => {
-		const { session, sessionManager } = await createFixture("explicit", { asyncJobs: true, toolNames: ["bash"] });
-		try {
-			await enableColdRetirement(session);
-			session.settings.set("tools.bashOutputTailBytes", 128);
-			const jobs = session.getAsyncJobManager();
-			const bash = session.getToolByName("bash");
-			if (!jobs || !bash) throw new Error("Expected async Bash");
-			const failure = new Error("reject candidate");
-			let ref = "";
-			await interceptMcpRetirement(session, async () => {
-				const queued = Promise.withResolvers<void>();
-				const stop = jobs.onChange(() => {
-					if (session.yieldQueue.has("async-result")) queued.resolve();
-				});
-				try {
-					const start = await bash.execute("inline-notice", {
-						command: "printf '%02048d\\nprinted %s%s\\n' 5 'artifact:' '//99999'",
-						async: true,
-					});
-					const jobId = (start.details as { async: { jobId: string } }).async.jobId;
-					await withTimeout(queued.promise, 5_000, "Missing inline job output");
-					const result = jobs.getJob(jobId)?.resultText ?? "";
-					expect(result.length).toBeLessThan(12_000);
-					const id = result.match(/Read artifact:\/\/(\d+) for full output/)?.[1];
-					if (!id) throw new Error(`Missing generated output reference: ${result}`);
-					expect(await sessionManager.getArtifactManager()?.readRange(id)).toContain("printed artifact://99999");
-					ref = `Read artifact://${id} for full output`;
-				} finally {
-					stop();
-				}
-				if (mode === "rollback") throw failure;
+	it.each([
+		["commit", 0],
+		["rollback", 0],
+		["commit", 1],
+		["rollback", 1],
+	] as const)(
+		"binds inline Bash notices across queued fork %s and job list/poll (exit %i)",
+		async (mode, exit) => {
+			const { session, sessionManager } = await createFixture("explicit", {
+				asyncJobs: true,
+				toolNames: ["bash", "job"],
 			});
-			if (mode === "commit") expect(await session.fork()).toBe(true);
-			else await expect(session.fork()).rejects.toBe(failure);
-			const batch = session.yieldQueue.drainStepBoundary();
-			expect(batch).toHaveLength(1);
-			const text = JSON.stringify(batch);
-			expect(text).toContain("printed artifact://99999");
-			expect(text.includes(ref)).toBe(mode === "rollback");
-		} finally {
-			await session.dispose();
-		}
-	}, 15_000);
+			try {
+				await enableColdRetirement(session);
+				session.settings.set("tools.bashOutputTailBytes", 128);
+				const jobs = session.getAsyncJobManager();
+				const bash = session.getToolByName("bash");
+				if (!jobs || !bash) throw new Error("Expected async Bash");
+				const failure = new Error("reject candidate");
+				let ref = "";
+				let jobId = "";
+				await interceptMcpRetirement(session, async () => {
+					const queued = Promise.withResolvers<void>();
+					const stop = jobs.onChange(() => {
+						if (session.yieldQueue.has("async-result")) queued.resolve();
+					});
+					try {
+						const start = await bash.execute("inline-notice", {
+							command: `printf '%02048d\\nprinted %s%s\\n' 5 'artifact:' '//99999'; exit ${exit}`,
+							async: true,
+						});
+						jobId = (start.details as { async: { jobId: string } }).async.jobId;
+						await withTimeout(queued.promise, 5_000, "Missing inline job output");
+						const job = jobs.getJob(jobId);
+						const result = (exit ? job?.errorText : job?.resultText) ?? "";
+						expect(result.length).toBeLessThan(12_000);
+						const id = result.match(/Read artifact:\/\/(\d+) for full output/)?.[1];
+						if (!id) throw new Error(`Missing generated output reference: ${result}`);
+						expect(await sessionManager.getArtifactManager()?.readRange(id)).toContain(
+							"printed artifact://99999",
+						);
+						ref = `Read artifact://${id} for full output`;
+					} finally {
+						stop();
+					}
+					if (mode === "rollback") throw failure;
+				});
+				if (mode === "commit") expect(await session.fork()).toBe(true);
+				else await expect(session.fork()).rejects.toBe(failure);
+				const batch = session.yieldQueue.drainStepBoundary();
+				expect(batch).toHaveLength(1);
+				const text = JSON.stringify(batch);
+				expect(text).toContain("printed artifact://99999");
+				expect(text.includes(ref)).toBe(mode === "rollback");
+				const jobTool = session.getToolByName("job");
+				if (!jobTool) throw new Error("Missing job tool");
+				for (const query of [{ list: true }, { poll: [jobId] }]) {
+					const snapshot = await jobTool.execute("inspect-job", query);
+					for (const output of [textOf(snapshot), JSON.stringify(snapshot.details)]) {
+						expect(output).toContain("printed artifact://99999");
+						expect(output.includes(ref)).toBe(mode === "rollback");
+						if (mode === "commit") expect(output).toContain("[Output saved in the previous session.]");
+					}
+				}
+			} finally {
+				await session.dispose();
+			}
+		},
+		15_000,
+	);
 
 	it("withholds prior job storage while bounded adoption is restoring blobs", async () => {
 		const { session, sessionManager } = await createFixture("explicit", { asyncJobs: true });

@@ -696,8 +696,9 @@ export class AsyncJobManager {
 	 * includes its file. Reserve the new key before any filesystem publication.
 	 * Active managed children can follow their retained parent; path-backed
 	 * children cannot transfer open files into a managed destination. */
-	prepareCwdMove(next: string, explicitPaths: boolean): Disposable & { commit(): void } {
+	prepareCwdMove(expected: string, next: string, explicitPaths: boolean): Disposable & { commit(): void } {
 		const previous = AsyncJobManager.endpointIdOf(this);
+		if (previous !== undefined && previous !== expected) throw new Error("Session job endpoint changed before move.");
 		if (
 			explicitPaths &&
 			(this.#movingExplicitTaskPaths ||
@@ -712,7 +713,11 @@ export class AsyncJobManager {
 		let released = false;
 		return {
 			commit: () => {
-				if (released || !reservation || !previous || AsyncJobManager.forEndpoint(previous) !== this) return;
+				if (released) return;
+				if (!reservation || !previous || AsyncJobManager.forEndpoint(previous) !== this) {
+					if (explicitPaths) this.#revokeExplicitResumeAuthority();
+					return;
+				}
 				relocateOwnedEndpoint(previous, next);
 				for (const entry of this.#resumeQueue) {
 					if (entry.admissionEndpointId === previous) entry.admissionEndpointId = next;
@@ -724,6 +729,7 @@ export class AsyncJobManager {
 				}
 				AsyncJobManager.#byEndpoint.delete(previous);
 				AsyncJobManager.#byEndpoint.set(next, this);
+				if (explicitPaths) this.#revokeExplicitResumeAuthority();
 			},
 			[Symbol.dispose]: () => {
 				if (released) return;
@@ -732,6 +738,22 @@ export class AsyncJobManager {
 				reservation?.[Symbol.dispose]();
 			},
 		};
+	}
+
+	#revokeExplicitResumeAuthority(): void {
+		// Admission excluded running, paused and queued Tasks. Every retained
+		// runner is bound to the old explicit transcript, including failed runs.
+		let changed = this.#resumeDescriptors.size > 0;
+		this.#resumeDescriptors.clear();
+		this.#descriptorResumeRunners.clear();
+		this.#descriptorResumeRunnerDescriptors.clear();
+		for (const record of this.#subagentRecords.values()) {
+			if (!record.resumable) continue;
+			record.resumable = false;
+			this.#touchSubagentControl(record);
+			changed = true;
+		}
+		if (changed) this.#notifyChange();
 	}
 
 	/** Register a manager for a top-level session endpoint so concurrent
@@ -1723,6 +1745,7 @@ export class AsyncJobManager {
 						this.#liveHandles.has(record.subagentId),
 					resume:
 						available &&
+						!this.#movingExplicitTaskPaths &&
 						record.status !== "running" &&
 						record.status !== "queued" &&
 						!this.#isOwnerSubagentShutdownFenced(ownerId) &&
@@ -2335,6 +2358,7 @@ export class AsyncJobManager {
 		expected?: SubagentControlExpectation,
 	): SubagentControlResult {
 		if (this.#registrationClosed) return { ok: false, reason: "owner_shutdown_in_progress" };
+		if (this.#movingExplicitTaskPaths) return { ok: false, reason: "resume_failed" };
 		if (expected) {
 			const reason = this.#subagentControlFailure(subagentId, expected);
 			if (reason) return { ok: false, reason };
@@ -2553,6 +2577,7 @@ export class AsyncJobManager {
 		if (this.#isOwnerSubagentShutdownFenced(rec.ownerId)) {
 			return { ok: false, status: rec.status, reason: "owner_shutdown_in_progress" };
 		}
+		if (this.#movingExplicitTaskPaths) return { ok: false, reason: "resume_failed" };
 		const prevJobId = rec.currentJobId;
 		const queuedGeneration = rec.queued?.seq !== undefined ? `queued:${rec.subagentId}:${rec.queued.seq}` : undefined;
 		const queuedEndpointId =

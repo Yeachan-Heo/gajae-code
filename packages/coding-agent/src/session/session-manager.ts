@@ -9930,6 +9930,7 @@ export class SessionManager {
 		Readonly<SessionManagerStateSnapshot> & { readonly explicitPersistIdentity?: ExplicitPersistIdentity }
 	>();
 	#artifactLifecycle = Symbol("session-artifact-lifecycle");
+	#artifactOwnerToken = Symbol("session-artifact-owner");
 	#artifactLifecycleSessionId = "";
 	#artifactLifecycleSessionFile: string | undefined;
 	#artifactClosing = false;
@@ -11281,7 +11282,7 @@ export class SessionManager {
 			this.#residentBlobRevision++;
 			this.#artifactManager = null;
 			this.#artifactManagerSessionFile = null;
-			this.#adoptedArtifactManager = issued.adoptedArtifactManager;
+			this.#replaceAdoptedArtifactManager(issued.adoptedArtifactManager);
 			this.#artifactLifecycle = Symbol("session-artifact-rollback");
 			installed = true;
 			this.#noteCommittedIdentityChange(predecessorId, predecessorFile);
@@ -11405,7 +11406,7 @@ export class SessionManager {
 			this.#managedPersistExpectedIdentity = restoredIdentity;
 			this.#artifactManager = null;
 			this.#artifactManagerSessionFile = null;
-			this.#adoptedArtifactManager = issued.adoptedArtifactManager;
+			this.#replaceAdoptedArtifactManager(issued.adoptedArtifactManager);
 			this.#artifactLifecycle = Symbol("session-artifact-rollback");
 			this.#commitResidentTextStoreTransition(prepared);
 			this.#noteCommittedIdentityChange(previousId, previousFile);
@@ -11493,7 +11494,7 @@ export class SessionManager {
 
 		this.#artifactManager = null;
 		this.#artifactManagerSessionFile = null;
-		this.#adoptedArtifactManager = null;
+		this.#replaceAdoptedArtifactManager(null);
 	}
 
 	#prepareFreshSessionTransition(
@@ -13372,7 +13373,7 @@ export class SessionManager {
 				this.#managedPersistExpectedIdentity = previous.managedPersistExpectedIdentity;
 				this.#artifactManager = previous.artifactManager;
 				this.#artifactManagerSessionFile = previous.artifactManagerSessionFile;
-				this.#adoptedArtifactManager = previous.adoptedArtifactManager;
+				this.#replaceAdoptedArtifactManager(previous.adoptedArtifactManager);
 				prepared.dispose();
 				throw error;
 			}
@@ -13966,7 +13967,7 @@ export class SessionManager {
 
 		this.#artifactManager = null;
 		this.#artifactManagerSessionFile = null;
-		this.#adoptedArtifactManager = null;
+		this.#replaceAdoptedArtifactManager(null);
 		this.#managedPersistExpectedIdentity = expectedIdentity;
 		this.#commitResidentTextStoreTransition(transition);
 		this.#clearManagedTranscriptRelocationResolver();
@@ -16627,6 +16628,7 @@ export class SessionManager {
 				mtimeNs: destinationTranscript.identity.mtimeNs,
 				ctimeNs: destinationTranscript.identity.ctimeNs,
 			};
+			// Verified parent relocation preserves the same logical artifact owner.
 			this.#adoptedArtifactManager = parentArtifacts;
 			this.#managedTranscriptRelocationParentArtifacts = parentArtifacts;
 			this.#artifactManager = null;
@@ -23280,6 +23282,17 @@ export class SessionManager {
 		};
 	}
 
+	#replaceAdoptedArtifactManager(manager: ArtifactManager | null): void {
+		if (this.#adoptedArtifactManager === manager) return;
+		this.#adoptedArtifactManager = manager;
+		this.#artifactOwnerToken = Symbol("session-artifact-owner");
+	}
+
+	/** @internal Logical artifact authority survives relocation, not adoption or release. */
+	getArtifactOwnerToken(): symbol {
+		return this.#artifactOwnerToken;
+	}
+
 	/**
 	 * Adopt an externally-owned ArtifactManager. Used by subagents to share
 	 * the parent session's artifact directory and ID counter.
@@ -23288,14 +23301,14 @@ export class SessionManager {
 		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
 		this.#assertArtifactOpen();
 		if (this.#adoptedArtifactManager !== manager) this.#artifactLifecycle = Symbol("artifact-adoption");
-		this.#adoptedArtifactManager = manager;
+		this.#replaceAdoptedArtifactManager(manager);
 		if (parent) this.#stagedArtifactOwner ??= { parent, attempt: manager };
 	}
 
 	/** Release only the matching externally adopted manager. */
 	releaseArtifactManager(manager: ArtifactManager): void {
 		if (this.#adoptedArtifactManager === manager) {
-			this.#adoptedArtifactManager = null;
+			this.#replaceAdoptedArtifactManager(null);
 			this.#artifactLifecycle = Symbol("artifact-release");
 		}
 	}
@@ -23347,6 +23360,7 @@ export class SessionManager {
 		if (!this.#artifactClosing) {
 			this.#artifactClosing = true;
 			this.#artifactLifecycle = Symbol("session-artifact-close");
+			this.#artifactOwnerToken = Symbol("session-artifact-owner");
 		}
 	}
 
@@ -28953,7 +28967,7 @@ export class SessionManager {
 			this.#sessionFile = staged.finalSessionFile;
 			this.#artifactManager = parentArtifacts;
 			this.#artifactManagerSessionFile = staged.finalSessionFile;
-			this.#adoptedArtifactManager = parentArtifacts;
+			this.#replaceAdoptedArtifactManager(parentArtifacts);
 			this.#stagedCommitArtifacts = { parent: parentArtifacts, attempt: stagedManager };
 			staged.committed = true;
 			if (!staged.deferArtifactFinalize) {

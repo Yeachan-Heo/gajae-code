@@ -2,7 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getBundledModel } from "@gajae-code/ai";
-import { TempDir } from "@gajae-code/utils";
+import { getAgentDir, setAgentDir, TempDir } from "@gajae-code/utils";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import type { BashResult } from "../src/exec/bash-executor";
@@ -16,6 +16,7 @@ async function fixture(
 	managed: boolean | "explicit" = false,
 	beforeFactory?: (manager: SessionManager) => void,
 	providerSessionId?: string,
+	options?: { settings?: Settings; toolNames?: string[] },
 ) {
 	const root = TempDir.createSync("@sdk-control-move-");
 	const auth = await AuthStorage.create(":memory:");
@@ -36,11 +37,11 @@ async function fixture(
 		modelRegistry: new ModelRegistry(auth, path.join(cwd, "models.yml")),
 		agentId: `move-owner-${crypto.randomUUID()}`,
 		agentRegistry: new AgentRegistry(),
-		settings: Settings.isolated({ "compaction.enabled": false }),
+		settings: options?.settings ?? Settings.isolated({ "compaction.enabled": false }),
 		sessionManager: manager,
 		disableExtensionDiscovery: true,
 		sdkHostModeSupported: false,
-		toolNames: [],
+		toolNames: options?.toolNames ?? [],
 		skills: [],
 		rules: [],
 		contextFiles: [],
@@ -1341,3 +1342,82 @@ test("move listeners outlive views but unregister at session cleanup", async () 
 		await env.dispose();
 	}
 });
+
+test.each([
+	"managed",
+	"explicit",
+	"memory",
+])("async Bash keeps original output across a same-session moveTo (%s)", async storage => {
+	const settings = Settings.isolated({
+		"compaction.enabled": false,
+		"async.enabled": true,
+		"bash.autoBackground.enabled": false,
+		"tools.bashOutputHeadBytes": 0,
+		"tools.bashOutputTailBytes": 1,
+	});
+	const env = await fixture(storage === "explicit" ? "explicit" : storage === "managed", undefined, undefined, {
+		settings,
+		toolNames: ["bash"],
+	});
+	using destination = TempDir.createSync("@sdk-bash-move-");
+	const { session } = env;
+	const manager = session.sessionManager;
+	const quote = (value: string): string => `'${value.replace(/'/g, "'\\''")}'`;
+	const counter = path.join(env.cwd, "runs.log");
+	const ready = path.join(env.cwd, "ready");
+	const release = path.join(destination.path(), "release");
+	const expectedOutput = `${"0".repeat(59999)}1\nEND\n`;
+	const command = `printf 'run\\n' >> ${quote(counter)}; printf '%060000d' 1; touch ${quote(ready)}; while [ ! -f ${quote(release)} ]; do sleep 0.02; done; printf '\\nEND\\n'`;
+	const jobs = session.getAsyncJobManager();
+	let jobId: string | undefined;
+	const previousDir = getAgentDir();
+	try {
+		// Explicit transcripts move into the default profile via atomic rename.
+		setAgentDir(env.cwd);
+		if (storage !== "memory") await manager.ensureOnDisk();
+		const identity = manager.getSessionIdentityGeneration();
+		const generation = manager.getCwdGeneration();
+		const bash = session.getToolByName("bash");
+		if (!bash) throw new Error("Expected Bash tool");
+		const started = await bash.execute("sdk-bash-move", { command, async: true });
+		jobId = (started.details as { async?: { jobId: string } } | undefined)?.async?.jobId;
+		if (!jobId) throw new Error("Expected async Bash job");
+		const job = jobs?.getJob(jobId);
+		if (!job) throw new Error("Expected owned async Bash job");
+		let startedOutput = false;
+		for (let attempt = 0; attempt < 500; attempt += 1) {
+			if (await Bun.file(ready).exists()) {
+				startedOutput = true;
+				break;
+			}
+			await Bun.sleep(10);
+		}
+		expect(startedOutput).toBe(true);
+		await manager.moveTo(destination.path());
+		expect(manager.getCwd()).toBe(path.resolve(destination.path()));
+		expect(manager.getCwdGeneration()).toBeGreaterThan(generation);
+		expect(manager.getSessionIdentityGeneration()).toBe(identity);
+		await Bun.write(release, "release");
+		await job.promise;
+		const artifactIds = Array.from(
+			(job.resultText ?? "").matchAll(/artifact:\/\/([A-Za-z0-9_-]+)/g),
+			match => match[1],
+		);
+		const artifactManager = manager.getArtifactManager();
+		const originals: Array<string | undefined> = [];
+		for (const artifactId of artifactIds) {
+			if (artifactId) originals.push(await artifactManager?.readRange(artifactId));
+		}
+		expect(originals).toContain(expectedOutput);
+		expect((await Bun.file(counter).text()).split("\n").filter(Boolean)).toEqual(["run"]);
+	} finally {
+		setAgentDir(previousDir);
+		await Bun.write(release, "release");
+		const running = jobId ? jobs?.getJob(jobId) : undefined;
+		if (running?.status === "running") {
+			jobs?.cancel(running.id);
+			await running.promise.catch(() => undefined);
+		}
+		await env.dispose();
+	}
+}, 20_000);

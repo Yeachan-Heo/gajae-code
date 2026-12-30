@@ -284,6 +284,68 @@ describe("public SDK Task execution retains its admitted workspace across move",
 		}
 	}, 30_000);
 
+	it("revokes a completed explicit Task descriptor only when the move commits", async () => {
+		const counts = new Map<TaskLabel, number>();
+		const harness = await createHarness(async context => {
+			const label = assignmentLabel(context);
+			if (!label) return stopReply("Parent notification received.");
+			const turn = (counts.get(label) ?? 0) + 1;
+			counts.set(label, turn);
+			return turn === 1 ? bashCall(label) : yieldCall(label);
+		}, "explicit");
+		const previousDir = getAgentDir();
+		try {
+			setAgentDir(harness.root);
+			const parent = harness.session.sessionManager;
+			const id = await admit(harness, "explicit-completed", [task("A-first")]);
+			await harness.manager.getJob(id)?.promise;
+			const completed = recordFor(harness.manager, "A-first");
+			if (!completed) throw new Error("Expected the completed explicit Task record");
+			expect(completed.status).toBe("completed");
+			expect(completed.resumable).toBe(true);
+			expect(harness.manager.getResumeDescriptor(completed.subagentId)).toBeDefined();
+			expect(counts.get("A-first")).toBe(2);
+
+			const failMove = parent.registerBeforeMoveListener(() => {
+				throw new Error("withheld explicit move");
+			});
+			try {
+				await expect(parent.moveTo(harness.cwdB)).rejects.toThrow("withheld explicit move");
+			} finally {
+				failMove();
+			}
+			expect(parent.getCwd()).toBe(harness.cwdA);
+			expect(recordFor(harness.manager, "A-first")?.resumable).toBe(true);
+			expect(harness.manager.getResumeDescriptor(completed.subagentId)).toBeDefined();
+
+			const resumeDuringMove: unknown[] = [];
+			const probeMove = parent.registerBeforeMoveListener(() => {
+				resumeDuringMove.push(harness.manager.resumeSubagent(completed.subagentId, { ownerId: completed.ownerId }));
+			});
+			try {
+				await parent.moveTo(harness.cwdB);
+			} finally {
+				probeMove();
+			}
+			expect(resumeDuringMove).toEqual([{ ok: false, reason: "resume_failed" }]);
+			expect(parent.getCwd()).toBe(harness.cwdB);
+
+			const moved = recordFor(harness.manager, "A-first");
+			if (!moved) throw new Error("Expected the moved explicit Task record");
+			expect(moved.status).toBe("completed");
+			expect(moved.resumable).toBe(false);
+			expect(harness.manager.getResumeDescriptor(moved.subagentId)).toBeUndefined();
+			expect(harness.manager.resumeSubagent(moved.subagentId, { ownerId: moved.ownerId })).toEqual({
+				ok: false,
+				reason: "context_unavailable",
+			});
+			expect(counts.get("A-first")).toBe(2);
+		} finally {
+			setAgentDir(previousDir);
+			await harness.dispose();
+		}
+	}, 30_000);
+
 	for (const movePath of ["manager", "move_session"] as const) {
 		it(`keeps active and queued A tasks in A after ${movePath} while new work admitted from B runs in B`, async () => {
 			const errors: string[] = [];

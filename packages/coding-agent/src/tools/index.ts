@@ -323,7 +323,9 @@ export interface ToolSession {
 	getSessionId?: () => string | null;
 	/** Changes only when a different session identity or transcript is adopted; a cwd move keeps it. */
 	getSessionIdentityGeneration?: () => number;
-	/** Identity generations are local to one manager; a cold fork replaces that manager. */
+	/** Tracks committed cwd moves even when there is no transcript file. */
+	getCwdGeneration?: () => number;
+	/** Changes when a cold fork or artifact manager replacement changes authority. */
 	getArtifactOwnerToken?: () => symbol;
 	/** Only the session that owns the job manager may use its rollback-aware Task scope. */
 	captureTaskArtifactOwner?: () => () => boolean;

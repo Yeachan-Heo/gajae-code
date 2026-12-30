@@ -178,8 +178,15 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 		const ownerId = this.session.getAgentId?.() ?? undefined;
 		const ownerFilter = ownerId ? { ownerId } : undefined;
 		// Endpoint scope for owned-registration lookups: concurrent sessions reuse
-		// manager-local job ids (review thread P2).
-		const endpointId = this.session.getAsyncEndpointId?.() ?? this.session.getSessionId?.() ?? "local";
+		// manager-local job ids (review thread P2). Resolve it on each lookup: a
+		// provider-keyed cwd move relocates the owned manager and its registrations
+		// after the monitor starts, so the start-time key would miss both output and
+		// exit envelopes.
+		const currentEndpointId = () =>
+			AsyncJobManager.endpointIdOf(manager) ??
+			this.session.getAsyncEndpointId?.() ??
+			this.session.getSessionId?.() ??
+			"local";
 		// The logical session this monitor reports to. A session switch adopts the successor's id (or, for a copied
 		// session, only its transcript) before it cancels the predecessor's jobs, and bumps the identity generation;
 		// a cwd move relocates the transcript of the same session and keeps both. A cold fork replaces the manager
@@ -382,7 +389,7 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 			// endpoint-less fallback scan could attach a foreign session's
 			// registration (review thread P2).
 			const registration =
-				generation && !exited ? lookupOwnedRegistration(jobId, generation, endpointId) : undefined;
+				generation && !exited ? lookupOwnedRegistration(jobId, generation, currentEndpointId()) : undefined;
 			let ownedCompletion = exit === "wake" ? exitEnvelope : undefined;
 			if (registration) {
 				ownedCompletion = {
@@ -595,7 +602,7 @@ export class MonitorTool implements AgentTool<typeof monitorSchema, MonitorToolD
 					if (completionAcknowledged && persistent) {
 						const generation = manager.getJob(currentJobId)?.generation;
 						const registration = generation
-							? lookupOwnedRegistration(currentJobId, generation, endpointId)
+							? lookupOwnedRegistration(currentJobId, generation, currentEndpointId())
 							: undefined;
 						if (registration) {
 							if (getSessionNotificationSender()) retainOwnedRegistrationForMonitorNotification(registration);

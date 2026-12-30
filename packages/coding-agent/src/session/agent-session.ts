@@ -7994,7 +7994,12 @@ export class AgentSession {
 			this.#registerRuntimeStateFinalizer();
 			this.#unregisterBeforeMoveListener = this.sessionManager.registerBeforeMoveListener(async move => {
 				const admittedBeforeBarrier = this.#beginCoordinatorRescopeBarrier();
-				this.#jobMove = this.#ownedAsyncJobManager?.prepareCwdMove(
+				// Only a session that owns the manager may relocate its endpoint. A
+				// child borrowing inheritedAsyncJobManager must not move the parent's
+				// endpoint when the child's own transcript relocates.
+				const jobs = this.#disposeAsyncJobManager ? this.#ownedAsyncJobManager : undefined;
+				this.#jobMove = jobs?.prepareCwdMove(
+					this.#asyncJobEndpointId(this.sessionManager.getSessionId(), move.previousSessionFile),
 					this.#asyncJobEndpointId(this.sessionManager.getSessionId(), move.newSessionFile),
 					!this.sessionManager.isManagedDestination() &&
 						!!move.previousSessionFile &&

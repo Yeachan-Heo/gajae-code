@@ -27,7 +27,7 @@ export function rememberAsyncOutputNotice(
 	replacements.set(notice, portable);
 }
 
-function withoutOutputNotice(job: AsyncJob | undefined, text: string): string {
+export function withoutOutputNotice(job: AsyncJob | undefined, text: string): string {
 	const replacements = job && outputNotices.get(job);
 	if (!replacements) return text;
 	for (const [notice, replacement] of replacements) {

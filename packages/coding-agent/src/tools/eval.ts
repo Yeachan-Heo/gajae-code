@@ -262,15 +262,21 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		const cwd = session.cwd;
 		const settings = session.settings;
 		const sessionFile = session.getSessionFile?.() ?? null;
+		const cwdGeneration = session.getCwdGeneration?.();
+		const moved = () =>
+			session.cwd !== cwd ||
+			session.getCwdGeneration?.() !== cwdGeneration ||
+			(session.getSessionFile?.() ?? null) !== sessionFile;
 		const assertArtifactOwner = captureToolArtifactOwner(session);
 		// A nested move_session can commit in the last cell. Its result still belongs
 		// to this transcript, but never start a new cell against the retired cwd.
 		const assertResultOwner = captureToolArtifactOwner(session, { allowRelocation: true });
 		const kernelOwnerId = session.getEvalKernelOwnerId?.() ?? null;
 		const sessionId = sessionFile ? `session:${sessionFile}:cwd:${cwd}` : `cwd:${cwd}`;
-		const assertSessionOwnerUnchanged = (checkOwner = assertArtifactOwner): void => {
-			checkOwner();
-			if ((session.getEvalKernelOwnerId?.() ?? null) !== kernelOwnerId) {
+		const assertSessionOwnerUnchanged = (phase: "execute" | "result" = "execute"): void => {
+			if (phase === "execute") assertArtifactOwner();
+			else assertResultOwner();
+			if ((phase === "execute" && moved()) || (session.getEvalKernelOwnerId?.() ?? null) !== kernelOwnerId) {
 				throw new ToolError("Eval session owner changed. Cells already started may have run.");
 			}
 		};
@@ -411,16 +417,16 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				const initialPublication = session.captureArtifactPublication?.();
 				const publish: TerminalArtifactPublisher | undefined = initialPublication
 					? async content => {
-							assertSessionOwnerUnchanged(assertResultOwner);
-							const moved = (session.getSessionFile?.() ?? null) !== sessionFile;
-							if (!moved && artifactId && artifactPath) {
+							assertSessionOwnerUnchanged("result");
+							const relocated = moved();
+							if (!relocated && artifactId && artifactPath) {
 								if (!reservedBy || !session.isArtifactManagerAuthorized?.(reservedBy))
 									return { status: "unavailable" };
 								reservedBy.publishAllocatedSync(artifactId, "eval", Buffer.from(content));
 								return { status: "published", artifactId };
 							}
 							// A verified relocation retires the old reservation, not the transcript.
-							const publication = moved ? session.captureArtifactPublication?.() : initialPublication;
+							const publication = relocated ? session.captureArtifactPublication?.() : initialPublication;
 							const id = await publication?.(content, "eval");
 							return id ? { status: "published", artifactId: id } : { status: "unavailable" };
 						}
@@ -465,7 +471,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 							outputSink!.push(chunk);
 						},
 					});
-					assertSessionOwnerUnchanged(assertResultOwner);
+					assertSessionOwnerUnchanged("result");
 					const durationMs = Date.now() - startTime;
 
 					const cellStatusEvents: EvalStatusEvent[] = [];
@@ -611,7 +617,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 
 		try {
 			const result = await (session.trackEvalExecution?.(execution, sessionAbortController) ?? execution);
-			assertSessionOwnerUnchanged(assertResultOwner);
+			assertSessionOwnerUnchanged("result");
 			return result;
 		} finally {
 			signal?.removeEventListener("abort", abortFromCaller);

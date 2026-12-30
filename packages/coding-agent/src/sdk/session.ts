@@ -3585,16 +3585,7 @@ async function createRegisteredSession(
 
 		// Tools outlive a cold fork. Capture the committed owner per operation, not at SDK startup.
 		const getToolSessionManager = () => session?.toolSessionManager ?? sessionManager;
-		const artifactOwners = new WeakMap<SessionManager, symbol>();
-		const getArtifactOwnerToken = () => {
-			const owner = getToolSessionManager();
-			let token = artifactOwners.get(owner);
-			if (!token) {
-				token = Symbol("tool-artifact-owner");
-				artifactOwners.set(owner, token);
-			}
-			return token;
-		};
+		const getArtifactOwnerToken = () => getToolSessionManager().getArtifactOwnerToken();
 		const backgroundJobsEnabled = isBackgroundJobSupportEnabled(settings);
 		const asyncMaxJobs = Math.min(100, Math.max(1, settings.get("async.maxJobs") ?? 100));
 		// Only top-level sessions own an AsyncJobManager. Subagents reach the
@@ -4485,6 +4476,7 @@ async function createRegisteredSession(
 			},
 			getSessionId: () => getToolSessionManager().getSessionId(),
 			getSessionIdentityGeneration: () => getToolSessionManager().getSessionIdentityGeneration(),
+			getCwdGeneration: () => getToolSessionManager().getCwdGeneration(),
 			getArtifactOwnerToken,
 			captureTaskArtifactOwner: asyncJobManagerOwned
 				? () => {
