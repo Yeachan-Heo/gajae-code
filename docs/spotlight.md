@@ -61,26 +61,43 @@ oversized reply (over 1 MiB), or wrong-length/non-numeric reply resolves to
 
 ## What gets shaped
 
+Spotlight never makes a tool result larger than today's model-visible output.
+The effective budget is `min(per-tool window budget, bytes of today's visible
+result)`, where today's visible result includes its truncation notice when GJC
+would append one. The shaped output must also not exceed today's visible output
+in estimated tokens. With the default `tools.bashOutputTailBytes` (1 KB), a large
+Bash result already costs about 1 KB today, so Spotlight gains line relevance
+rather than reducing size; the direct token saving is mainly in search-type
+results (and in Bash runs configured with a larger tail).
+
 - **Bash**: `executeBash()` captures the processed full stream only when
   Spotlight is enabled. After the normal `OutputSink` pass, the completed result
-  is scored and ranked against an explicit 3,000-byte window budget that does
-  not depend on the baseline size. The visible output is replaced only if the
-  shaped text is smaller and token estimation shows at least 100 tokens saved
-  against the captured input. If the native shell minimizer already rewrote
-  output, its one pass stands and Spotlight does not run again. The sink's
-  persisted full artifact is unchanged; when the baseline did not truncate and
-  therefore saved no artifact, the exact captured original is saved before any
-  cut is accepted. When the baseline artifact is the raw stream and shaping uses
-  the processed stream, Spotlight checks that their line structure matches
-  before claiming artifact line numbers.
+  is scored and ranked against `min(3,000 bytes, today's visible bytes)`. If the
+  baseline did not truncate and therefore saved no artifact, the exact captured
+  original is saved before any cut is accepted. When the baseline artifact is the
+  raw stream and shaping uses the processed stream, Spotlight checks that their
+  line structure matches before claiming artifact line numbers. If the native
+  shell minimizer already rewrote output, its one pass stands and Spotlight does
+  not run again.
 - **Search-type results**: the `output-meta` wrapper runs after the existing
-  spill and inline backstop, then scores the original text against an explicit
-  2,000-byte window budget. Only a result with a single text block is eligible,
-  so images and multi-block or structured payloads are left alone. JSON
-  object/array payloads are also left alone.
+  spill and inline backstop, then scores the original text against
+  `min(2,000 bytes, today's visible bytes)`, retaining any non-truncation notice
+  in the budget. Only a result with a single text block is eligible, so images
+  and multi-block or structured payloads are left alone. JSON object/array
+  payloads are also left alone.
 - **Excluded**: `read` (including explicit line ranges and raw reads), small
   results under the effective trigger, images, structured/JSON protocol results,
   and every other tool.
+
+If today's Bash visible result is already truncated, the goal is better lines at
+the same or smaller size: Spotlight requires only that the shaped output is not
+larger in bytes or estimated tokens (no 100-token saving minimum). Where today
+shows the result in full (search results under the spill/backstop threshold, or
+Bash with a larger configured tail), Spotlight still requires at least 100
+estimated tokens saved against that visible text.
+
+If head, tail, and Bash exit/status lines alone cannot fit the effective budget
+(including markers), Spotlight returns today's result unchanged.
 
 ## Kept lines, markers, and artifacts
 
@@ -112,48 +129,53 @@ artifact, for example:
 
 The full original is always readable through the existing `artifact://<id>`
 mechanism. If the artifact cannot be saved completely (storage unavailable,
-write failure, or an incomplete capped artifact), the result is not cut. A
-shaped result records `details.meta.shaping` with the artifact ID, total/kept
+write failure, or an incomplete capped artifact), the result is not cut. A shaped result records `details.meta.shaping` with the artifact ID, total/kept
 line counts, omitted line ranges, and `tokensBefore` / `tokensAfter` measured
-with the repository's existing token-estimation heuristic; `tokensBefore` is
-the unshaped captured input and `tokensAfter` is the shaped text. Shaping occurs
-once when the result is created; earlier tool results and the prompt cache are
-never rewritten. `details.meta.shaping` also makes the generic spill/backstop
-wrapper skip a second cut.
+with the repository's existing token-estimation heuristic. `tokensBefore` is
+today's model-visible text (including its truncation notice when applicable)
+and `tokensAfter` is the final shaped model-visible text (including any retained
+notice); the full captured input size is recorded separately as
+`capturedTokensBefore`. Shaping occurs once when the result is created; earlier
+tool results and the prompt cache are never rewritten. `details.meta.shaping`
+also makes the generic spill/backstop wrapper skip a second cut.
 
 ## Synthetic fake-ranker measurements
 
 These numbers are synthetic: a deterministic fake scorer gives 0.95 to lines
 containing `needle` (every 20th line) and either `0` or `0.02` to all remaining
 lines. Search inputs also contain a `# src/file-N.ts` heading every 128 lines;
-Bash output has no forced error lines. Each row uses a fixed per-tool window
-budget of 2,000 bytes for search or 3,000 bytes for Bash and fixed context/
-head/tail rules.
+Bash output has no forced error lines. Rows were produced through the real
+`executeBash()` pipeline (with BashTool's default 1 KB tail/truncation-notice
+baseline) and the real wrapped `search` path, not by calling the line selector
+alone.
 
-| Tool | Lines | Noise score | Tokens before | Tokens after | Lines kept |
+| Tool | Lines | Noise score | Captured tokens | Shown today | Shown with Spotlight |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| search | 200 | 0 | 2,441 | 484 | 26 |
-| search | 200 | 0.02 | 2,441 | 484 | 26 |
-| search | 1000 | 0 | 12,184 | 477 | 22 |
-| search | 1000 | 0.02 | 12,184 | 477 | 22 |
-| search | 5000 | 0 | 60,944 | 477 | 23 |
-| search | 5000 | 0.02 | 60,944 | 477 | 23 |
-| bash | 200 | 0 | 2,071 | 740 | 53 |
-| bash | 200 | 0.02 | 2,071 | 740 | 53 |
-| bash | 1000 | 0 | 10,361 | 735 | 45 |
-| bash | 1000 | 0.02 | 10,361 | 735 | 45 |
-| bash | 5000 | 0 | 51,861 | 735 | 45 |
-| bash | 5000 | 0.02 | 51,861 | 735 | 45 |
+| search | 200 | 0 | 2,441 | 2,441 | 491 |
+| search | 200 | 0.02 | 2,441 | 2,441 | 491 |
+| search | 1000 | 0 | 12,184 | 3,035 | 477 |
+| search | 1000 | 0.02 | 12,184 | 3,035 | 477 |
+| search | 5000 | 0 | 60,944 | 3,024 | 480 |
+| search | 5000 | 0.02 | 60,944 | 3,024 | 480 |
+| bash | 200 | 0 | 2,072 | 279 | 271 |
+| bash | 200 | 0.02 | 2,072 | 279 | 271 |
+| bash | 1000 | 0 | 10,362 | 280 | 271 |
+| bash | 1000 | 0.02 | 10,362 | 280 | 271 |
+| bash | 5000 | 0 | 51,862 | 280 | 272 |
+| bash | 5000 | 0.02 | 51,862 | 280 | 272 |
 
 Both noise modes give the same rank order because noise lines tie with each
-other and only the relative rank within the call matters; small positive noise
-therefore no longer defeats the fixed window.
+other and only the relative rank within the call matters. The table shows the
+expected split: search saves substantial context tokens against today's visible
+output, while Bash with the default 1 KB tail keeps roughly today's size and
+improves which lines are present.
 
 ## Fallback guarantees
 
 When Spotlight is disabled, unconfigured, cancelled, timed out, returns no
-usable scores, cannot save the artifact, or would not save at least 100 tokens,
-the result is exactly the existing output path. The disabled path performs no
+usable scores, cannot save the artifact, would exceed today's visible size or
+tokens, or (for a fully visible result) would not save at least 100 tokens, the
+result is exactly the existing output path. The disabled path performs no
 scorer call and no output change.
 
 ## Attribution

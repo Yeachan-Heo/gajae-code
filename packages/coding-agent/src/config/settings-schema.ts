@@ -3013,7 +3013,7 @@ export const SETTINGS_SCHEMA = {
 			tab: "tools",
 			label: "Spotlight Output Shaping",
 			description:
-				"Rank lines of large Bash and search results against the current task and keep only relevant lines inside a fixed window, with gap markers and the full original saved as an artifact. Off by default; requires an explicit scorer URL. Outbound tool output is masked only when secrets.enabled is on.",
+				"Rank lines of large Bash and search results against the current task and keep only relevant lines, with gap markers and the full original saved as an artifact. Shaped output is never larger in bytes or tokens than today's visible result. With the default 1 KB Bash tail, Bash gains relevance rather than size; direct token savings are mainly in search-type results. Off by default; requires an explicit scorer URL. Outbound tool output is masked only when secrets.enabled is on.",
 		},
 	},
 	"spotlight.url": {

@@ -40,6 +40,8 @@ import { confineSourceWorkerRefusal } from "../tools/confine-source-worker";
 import {
 	bashArtifactSaveFailureNotice,
 	formatArtifactReference,
+	formatOutputNotice,
+	OutputMetaBuilder,
 	resolveOutputMaxColumns,
 	resolveOutputSinkHeadBytes,
 } from "../tools/output-meta";
@@ -419,6 +421,12 @@ export interface BashExecutorOptions {
 	confineNetworkMode?: ConfineNetworkMode;
 	/** Builds the per-call context for optional Spotlight shaping when the feature is enabled. */
 	spotlightContext?: SpotlightCallContext | (() => SpotlightCallContext | undefined);
+	/**
+	 * True when the caller (for example BashTool) appends the standard truncation
+	 * notice before showing a result to the model. Used so Spotlight measures and
+	 * budgets against today's model-visible text, including that notice.
+	 */
+	baselineIncludesTruncationNotice?: boolean;
 }
 
 export interface BashResult {
@@ -586,10 +594,9 @@ async function shapeBashWithSpotlight(input: {
 	config: SpotlightConfig;
 	context: SpotlightCallContext;
 	sourceText: string;
-	baseline: Pick<
-		BashResult,
-		"output" | "totalLines" | "artifactId" | "artifactTruncatedBytes" | "artifactFailureDiagnostic"
-	>;
+	baselineText: string;
+	baselineTruncated: boolean;
+	baseline: Pick<BashResult, "totalLines" | "artifactId" | "artifactTruncatedBytes" | "artifactFailureDiagnostic">;
 	artifactPublisher: TerminalArtifactPublisher | undefined;
 	signal: AbortSignal | undefined;
 }): Promise<BashSpotlightShapeResult | undefined> {
@@ -598,7 +605,7 @@ async function shapeBashWithSpotlight(input: {
 		const sourceBytes = Buffer.byteLength(input.sourceText, "utf-8");
 		if (sourceBytes === 0 || sourceBytes > DEFAULT_ARTIFACT_MAX_BYTES) return undefined;
 		if (sourceBytes < spotlightTriggerBytes(input.config, "bash")) return undefined;
-		if (Buffer.byteLength(input.baseline.output, "utf-8") <= 0) return undefined;
+		if (Buffer.byteLength(input.baselineText, "utf-8") <= 0) return undefined;
 		if (isJsonProtocolText(input.sourceText)) return undefined;
 
 		const baselineArtifactComplete =
@@ -636,7 +643,8 @@ async function shapeBashWithSpotlight(input: {
 		if (!scorer) return undefined;
 		const shaped = await shapeSpotlightResult({
 			text: input.sourceText,
-			baselineText: input.baseline.output,
+			baselineText: input.baselineText,
+			baselineTruncated: input.baselineTruncated,
 			toolKind: "bash",
 			context: input.context,
 			scorer,
@@ -1073,11 +1081,18 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			const context =
 				typeof spotlightContextOption === "function" ? spotlightContextOption() : spotlightContextOption;
 			if (context) {
+				const baselineMeta = new OutputMetaBuilder();
+				baselineMeta.truncationFromSummary(summary, { direction: "tail" });
+				const baselineText = options?.baselineIncludesTruncationNotice
+					? `${summary.output}${formatOutputNotice(baselineMeta.get())}`
+					: summary.output;
 				spotlightShape = await shapeBashWithSpotlight({
 					settings,
 					config: spotlightConfig,
 					context,
 					sourceText: spotlightSource.text,
+					baselineText,
+					baselineTruncated: summary.truncated,
 					baseline: summary,
 					artifactPublisher: options?.artifactPublisher,
 					signal: options?.signal,

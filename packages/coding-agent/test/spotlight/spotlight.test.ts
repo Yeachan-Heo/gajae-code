@@ -3,10 +3,11 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentTool, AgentToolContext, AgentToolResult } from "@gajae-code/agent-core";
+import { estimateTextTokensHeuristic } from "@gajae-code/agent-core/compaction";
 import { z } from "@gajae-code/ai";
 import type { AssistantMessage, UserMessage } from "@gajae-code/ai/core";
 import { Settings } from "../../src/config/settings";
-import { executeBash, setShellFactoryForTests } from "../../src/exec/bash-executor";
+import { type BashResult, executeBash, setShellFactoryForTests } from "../../src/exec/bash-executor";
 import { getSettingsForTab } from "../../src/modes/components/settings-defs";
 import { createReadonlySessionManager, SessionManager } from "../../src/session/session-manager";
 import { HttpSpotlightScorer, MAX_SPOTLIGHT_RESPONSE_BYTES } from "../../src/spotlight/client";
@@ -23,7 +24,13 @@ import {
 	shapeSpotlightResult,
 } from "../../src/spotlight/shape";
 import type { SpotlightCallContext, SpotlightScorer, SpotlightShapingMeta } from "../../src/spotlight/types";
-import { wrapToolWithMetaNotice } from "../../src/tools/output-meta";
+import {
+	formatOutputNotice,
+	OutputMetaBuilder,
+	resolveBashOutputSinkHeadBytes,
+	resolveBashOutputSinkTailBytes,
+	wrapToolWithMetaNotice,
+} from "../../src/tools/output-meta";
 
 interface WireBody {
 	model: string;
@@ -84,6 +91,64 @@ function scoringServer(): { url: string; requests: WireBody[] } {
 		const scores = body.items.map(item => (item.includes("needle") ? 1 : 0));
 		return Response.json({ answers: { line: { scores } }, usage: { input_tokens: 12 } });
 	});
+}
+
+function noiseScoringServer(noise: number): { url: string; requests: WireBody[] } {
+	return startScoringServer(body => {
+		const scores = body.items.map(item => (item.includes("needle") ? 0.95 : noise));
+		return Response.json({ answers: { line: { scores } }, usage: { input_tokens: 12 } });
+	});
+}
+
+function bashTodayVisible(result: BashResult): string {
+	const builder = new OutputMetaBuilder();
+	builder.truncationFromSummary(result, { direction: "tail" });
+	return `${result.output}${formatOutputNotice(builder.get())}`;
+}
+
+async function runBashModelPath(
+	command: string,
+	settings: Settings,
+	options?: { timeout?: number },
+): Promise<{ result: BashResult; saved: Map<string, string> }> {
+	const saved = new Map<string, string>();
+	const artifactPublisher = async (content: string) => {
+		const id = `bash-model-${saved.size + 1}`;
+		saved.set(id, content);
+		return { status: "published" as const, artifactId: id };
+	};
+	const result = await executeBash(command, {
+		settings,
+		spillThreshold: resolveBashOutputSinkTailBytes(settings),
+		headBytes: resolveBashOutputSinkHeadBytes(settings),
+		artifactPublisher,
+		spotlightContext: baseContext,
+		baselineIncludesTruncationNotice: true,
+		oneShot: true,
+		disableShellSnapshot: true,
+		timeout: options?.timeout ?? 15_000,
+	});
+	return { result, saved };
+}
+
+async function runSearchModelPath(
+	input: string,
+	settings: Settings,
+): Promise<{ result: AgentToolResult; text: string; shaping?: SpotlightShapingMeta }> {
+	const manager = SessionManager.inMemory();
+	const context = {
+		settings,
+		sessionManager: createReadonlySessionManager(manager),
+	} as unknown as AgentToolContext;
+	const result = await wrapToolWithMetaNotice(makeSearchTool("search", [{ type: "text", text: input }])).execute(
+		"search-model-call",
+		{},
+		undefined,
+		undefined,
+		context,
+	);
+	const meta = (result.details as { meta?: { shaping?: SpotlightShapingMeta } } | undefined)?.meta;
+	return { result, text: textOf(result), shaping: meta?.shaping };
 }
 
 function textOf(result: AgentToolResult): string {
@@ -279,7 +344,7 @@ describe("Spotlight line shaping", () => {
 			return `noise row ${String(i).padStart(3, "0")} padding padding padding`;
 		});
 		const text = `${lines.join("\n")}\n`;
-		const baselineText = lines.slice(125).join("\n");
+		const baselineText = text;
 		let savedOriginal = "";
 		const scorer: SpotlightScorer = {
 			score: async items => items.map(item => (item.includes("needle") ? 0.95 : 0.01)),
@@ -323,7 +388,7 @@ describe("Spotlight line shaping", () => {
 			return ` ${String(i).padStart(3, "0")}|noise payload padding padding padding ${i}`;
 		});
 		const text = `<untrusted-content>\n${lines.join("\n")}\n</untrusted-content>`;
-		const baselineText = `<untrusted-content>\n${lines.slice(70).join("\n")}\n</untrusted-content>`;
+		const baselineText = text;
 		const result = await shapeSpotlightResult({
 			text,
 			baselineText,
@@ -344,7 +409,7 @@ describe("Spotlight line shaping", () => {
 	test("returns null when the scorer fails, throws, cancels, or the artifact cannot be saved", async () => {
 		const lines = Array.from({ length: 120 }, (_, i) => `line ${i} padding padding padding padding`);
 		const text = lines.join("\n");
-		const baselineText = lines.slice(90).join("\n");
+		const baselineText = text;
 		const baseInput = {
 			text,
 			baselineText,
@@ -385,7 +450,7 @@ describe("Spotlight line shaping", () => {
 	test("rejects wrong-length scorer replies and selections that cannot fit the forced frame", async () => {
 		const lines = Array.from({ length: 160 }, (_, i) => `line ${i} padding padding padding padding`);
 		const text = lines.join("\n");
-		const baselineText = lines.slice(80).join("\n");
+		const baselineText = text;
 		const shaped = await shapeSpotlightResult({
 			text,
 			baselineText,
@@ -506,7 +571,7 @@ describe("Spotlight line shaping", () => {
 		const text = lines.join("\n");
 		const header = await shapeSpotlightResult({
 			text,
-			baselineText: "tiny baseline",
+			baselineText: text,
 			toolKind: "bash",
 			context: baseContext,
 			scorer: { score: async items => items.map(item => (item.includes("row 500 ") ? 1 : 0)) },
@@ -517,66 +582,49 @@ describe("Spotlight line shaping", () => {
 		expect(header!.text).toContain("row 500 padding");
 		expect(header!.meta.tokensBefore - header!.meta.tokensAfter).toBeGreaterThanOrEqual(SPOTLIGHT_MIN_SAVED_TOKENS);
 	});
-	test("synthetic fake-ranker table is deterministic, rank-based, and budget-bounded", async () => {
-		const rows: Array<{
-			kind: "search" | "bash";
-			lines: number;
-			noise: number;
-			tokensBefore: number;
-			tokensAfter: number;
-			linesKept: number;
-		}> = [];
-		for (const kind of ["search", "bash"] as const) {
-			for (const lineCount of [200, 1000, 5000]) {
-				for (const noise of [0, 0.02]) {
-					const lines = Array.from({ length: lineCount }, (_, i) => {
-						if (kind === "search") {
-							if (i % 128 === 0) return `# src/file-${i}.ts`;
-							if (i % 20 === 10) return `*${i + 1}|needle hit payload padding padding padding`;
-							return ` ${String(i + 1).padStart(4, "0")}|result row payload padding padding padding`;
-						}
-						if (i % 20 === 10) return `needle target ${i} payload padding padding padding`;
-						return `row ${String(i + 1).padStart(4, "0")} payload padding padding padding`;
-					});
-					const text =
-						kind === "search"
-							? `<untrusted-content>\n${lines.join("\n")}\n</untrusted-content>`
-							: lines.join("\n");
-					const result = await shapeSpotlightResult({
-						text,
-						toolKind: kind,
-						context: baseContext,
-						scorer: {
-							score: async items => items.map(item => (item.includes("needle") ? 0.95 : noise)),
-						},
-						artifact: { existingId: "synthetic-artifact" },
-					});
-					expect(result).not.toBeNull();
-					rows.push({
-						kind,
-						lines: lineCount,
-						noise,
-						tokensBefore: result!.meta.tokensBefore,
-						tokensAfter: result!.meta.tokensAfter,
-						linesKept: result!.meta.keptLines,
-					});
-				}
-			}
-		}
-		expect(rows).toEqual([
-			{ kind: "search", lines: 200, noise: 0, tokensBefore: 2441, tokensAfter: 484, linesKept: 26 },
-			{ kind: "search", lines: 200, noise: 0.02, tokensBefore: 2441, tokensAfter: 484, linesKept: 26 },
-			{ kind: "search", lines: 1000, noise: 0, tokensBefore: 12184, tokensAfter: 477, linesKept: 22 },
-			{ kind: "search", lines: 1000, noise: 0.02, tokensBefore: 12184, tokensAfter: 477, linesKept: 22 },
-			{ kind: "search", lines: 5000, noise: 0, tokensBefore: 60944, tokensAfter: 477, linesKept: 23 },
-			{ kind: "search", lines: 5000, noise: 0.02, tokensBefore: 60944, tokensAfter: 477, linesKept: 23 },
-			{ kind: "bash", lines: 200, noise: 0, tokensBefore: 2071, tokensAfter: 740, linesKept: 53 },
-			{ kind: "bash", lines: 200, noise: 0.02, tokensBefore: 2071, tokensAfter: 740, linesKept: 53 },
-			{ kind: "bash", lines: 1000, noise: 0, tokensBefore: 10361, tokensAfter: 735, linesKept: 45 },
-			{ kind: "bash", lines: 1000, noise: 0.02, tokensBefore: 10361, tokensAfter: 735, linesKept: 45 },
-			{ kind: "bash", lines: 5000, noise: 0, tokensBefore: 51861, tokensAfter: 735, linesKept: 45 },
-			{ kind: "bash", lines: 5000, noise: 0.02, tokensBefore: 51861, tokensAfter: 735, linesKept: 45 },
-		]);
+	test("caps the budget and token reporting at today's visible baseline", async () => {
+		const lines = Array.from({ length: 1000 }, (_, i) =>
+			i === 500 ? "needle target row 500 padding padding padding" : `row ${i} padding padding padding padding`,
+		);
+		const text = lines.join("\n");
+		const baselineText = lines.slice(930).join("\n");
+		const result = await shapeSpotlightResult({
+			text,
+			baselineText,
+			baselineTruncated: true,
+			toolKind: "bash",
+			context: baseContext,
+			scorer: { score: async items => items.map(item => (item.includes("row 500 ") ? 1 : 0)) },
+			artifact: { existingId: "baseline-1" },
+		});
+		expect(result).not.toBeNull();
+		expect(Buffer.byteLength(result!.text, "utf-8")).toBeLessThanOrEqual(Buffer.byteLength(baselineText, "utf-8"));
+		expect(result!.meta.tokensBefore).toBe(estimateTextTokensHeuristic(baselineText));
+		expect(result!.meta.capturedTokensBefore).toBe(estimateTextTokensHeuristic(text));
+		expect(result!.meta.capturedTokensBefore).toBeGreaterThan(result!.meta.tokensBefore);
+		expect(result!.meta.tokensAfter).toBeLessThanOrEqual(result!.meta.tokensBefore);
+		expect(result!.text).toContain("needle target row 500");
+	});
+
+	test("returns unchanged before saving when head/tail alone cannot fit today's visible budget", async () => {
+		const lines = Array.from({ length: 200 }, (_, i) => `row ${i} padding padding padding padding`);
+		let saved = false;
+		const result = await shapeSpotlightResult({
+			text: lines.join("\n"),
+			baselineText: "short visible baseline",
+			baselineTruncated: true,
+			toolKind: "bash",
+			context: baseContext,
+			scorer: { score: async items => items.map(() => 1) },
+			artifact: {
+				save: async () => {
+					saved = true;
+					return "art-never";
+				},
+			},
+		});
+		expect(result).toBeNull();
+		expect(saved).toBe(false);
 	});
 });
 
@@ -651,6 +699,43 @@ describe("Spotlight tool-result integration", () => {
 		expect(artifactLines[firstRange.start - 1]).toBe(bodyLines[firstRange.start - 2]);
 	});
 
+	test("search saves against today's model-visible text at default settings", async () => {
+		const server = scoringServer();
+		for (const count of [220, 400]) {
+			const bodyLines = Array.from({ length: count }, (_, i) =>
+				i === 100
+					? `*${i + 1}|needle middle answer payload padding padding padding`
+					: ` ${String(i + 1).padStart(3, "0")}|result row payload padding padding padding`,
+			);
+			const input = `<untrusted-content>\n${bodyLines.join("\n")}\n</untrusted-content>`;
+			const baseline = await runSearchModelPath(input, Settings.isolated());
+			const enabled = await runSearchModelPath(
+				input,
+				Settings.isolated({ "spotlight.enabled": true, "spotlight.url": server.url }),
+			);
+			const shaping = enabled.shaping!;
+			expect(shaping).toBeTruthy();
+			expect(shaping.tokensBefore).toBe(estimateTextTokensHeuristic(baseline.text));
+			expect(shaping.capturedTokensBefore).toBe(estimateTextTokensHeuristic(input));
+			if (count === 220) {
+				// Under the 12 KiB inline backstop, today shows the result in full.
+				expect(baseline.text).toBe(input);
+				expect(shaping.tokensBefore).toBe(shaping.capturedTokensBefore);
+			} else {
+				// Above the 12 KiB backstop, today's visible text is already truncated with a notice.
+				expect(baseline.text).not.toBe(input);
+				expect(shaping.tokensBefore).toBeLessThan(shaping.capturedTokensBefore);
+			}
+			expect(shaping.tokensAfter).toBe(estimateTextTokensHeuristic(enabled.text));
+			expect(shaping.tokensBefore - shaping.tokensAfter).toBeGreaterThanOrEqual(SPOTLIGHT_MIN_SAVED_TOKENS);
+			expect(Buffer.byteLength(enabled.text, "utf-8")).toBeLessThanOrEqual(
+				Buffer.byteLength(baseline.text, "utf-8"),
+			);
+			expect(shaping.tokensAfter).toBeLessThanOrEqual(shaping.tokensBefore);
+			expect(enabled.text).toContain("needle middle answer");
+		}
+	});
+
 	test("does not reshape or rewrite a result that is already shaped", async () => {
 		const server = scoringServer();
 		const manager = SessionManager.inMemory();
@@ -667,6 +752,7 @@ describe("Spotlight tool-result integration", () => {
 			artifactId: "art-1",
 			tokensBefore: 100,
 			tokensAfter: 20,
+			capturedTokensBefore: 100,
 			totalLines: 100,
 			keptLines: 2,
 			omittedRanges: [{ start: 2, end: 100 }],
@@ -752,6 +838,8 @@ describe("Spotlight tool-result integration", () => {
 		expect(urlDef?.description).toContain("secrets.enabled");
 		const enabledDef = defs.find(def => def.path === "spotlight.enabled");
 		expect(enabledDef?.description).toContain("secrets.enabled");
+		expect(enabledDef?.description).toContain("never larger");
+		expect(enabledDef?.description).toContain("1 KB Bash tail");
 	});
 
 	test("does not shape reads, small results, image results, or JSON protocol payloads", async () => {
@@ -958,6 +1046,63 @@ describe("Spotlight bash integration", () => {
 		expect(server.requests).toHaveLength(1);
 	});
 
+	function bashLineCommand(count: number, needleLine: number): string {
+		return `seq 1 ${count} | awk 'BEGIN{n=${needleLine}} { if ($1 == n) printf "row %04d needle payload padding padding padding\\n", $1; else printf "row %04d payload padding padding padding\\n", $1 }'`;
+	}
+
+	test("default-settings Bash stays within today's visible size and surfaces a missed middle line", async () => {
+		const server = scoringServer();
+		for (const count of [200, 1000, 5000]) {
+			const command = bashLineCommand(count, count / 2);
+			const baseline = await runBashModelPath(command, Settings.isolated());
+			const baselineVisible = bashTodayVisible(baseline.result);
+			expect(baselineVisible).not.toContain("needle payload");
+			const enabled = await runBashModelPath(
+				command,
+				Settings.isolated({ "spotlight.enabled": true, "spotlight.url": server.url }),
+			);
+			const shaping = enabled.result.shaping!;
+			expect(shaping).toBeTruthy();
+			expect(enabled.result.output).toContain("needle payload");
+			expect(Buffer.byteLength(enabled.result.output, "utf-8")).toBeLessThanOrEqual(
+				Buffer.byteLength(baselineVisible, "utf-8"),
+			);
+			expect(estimateTextTokensHeuristic(enabled.result.output)).toBeLessThanOrEqual(
+				estimateTextTokensHeuristic(baselineVisible),
+			);
+			expect(shaping.tokensBefore).toBe(estimateTextTokensHeuristic(baselineVisible));
+			expect(shaping.tokensAfter).toBe(estimateTextTokensHeuristic(enabled.result.output));
+			expect(shaping.capturedTokensBefore).toBeGreaterThan(shaping.tokensBefore);
+			// Already-truncated Bash needs only same-or-smaller size, not 100 saved tokens.
+			expect(shaping.tokensBefore - shaping.tokensAfter).toBeLessThan(SPOTLIGHT_MIN_SAVED_TOKENS);
+		}
+	}, 60_000);
+
+	test("larger configured Bash tail still requires 100 saved tokens against the full visible result", async () => {
+		const server = scoringServer();
+		const command = bashLineCommand(200, 100);
+		const baseline = await runBashModelPath(command, Settings.isolated({ "tools.bashOutputTailBytes": 32 }));
+		const baselineVisible = bashTodayVisible(baseline.result);
+		expect(baselineVisible).toBe(baseline.result.output);
+		expect(baselineVisible).toContain("needle payload");
+		const enabled = await runBashModelPath(
+			command,
+			Settings.isolated({
+				"tools.bashOutputTailBytes": 32,
+				"spotlight.enabled": true,
+				"spotlight.url": server.url,
+			}),
+		);
+		const shaping = enabled.result.shaping!;
+		expect(shaping).toBeTruthy();
+		expect(shaping.tokensBefore).toBe(estimateTextTokensHeuristic(baselineVisible));
+		expect(shaping.tokensBefore - shaping.tokensAfter).toBeGreaterThanOrEqual(SPOTLIGHT_MIN_SAVED_TOKENS);
+		expect(Buffer.byteLength(enabled.result.output, "utf-8")).toBeLessThanOrEqual(
+			Buffer.byteLength(baselineVisible, "utf-8"),
+		);
+		expect(enabled.result.output).toContain("needle payload");
+	});
+
 	test("keeps marker line numbers aligned with the raw Bash artifact for progress-bar output", async () => {
 		const server = scoringServer();
 		const saved = new Map<string, string>();
@@ -1094,4 +1239,160 @@ describe("Spotlight bash integration", () => {
 		expect(enabled.shaping).toBeUndefined();
 		expect(server.requests).toHaveLength(0);
 	});
+});
+
+describe("Spotlight synthetic real-path table", () => {
+	test("default-settings executeBash and wrapped search table is deterministic and budget-bounded", async () => {
+		const rows: Array<{
+			tool: "search" | "bash";
+			lines: number;
+			noise: number;
+			capturedTokens: number;
+			shownTodayTokens: number;
+			shownSpotlightTokens: number;
+		}> = [];
+		for (const count of [200, 1000, 5000]) {
+			const inputLines = Array.from({ length: count }, (_, i) => {
+				if (i % 128 === 0) return `# src/file-${i}.ts`;
+				if (i % 20 === 10) return `*${i + 1}|needle hit payload padding padding padding`;
+				return ` ${String(i + 1).padStart(4, "0")}|result row payload padding padding padding`;
+			});
+			const input = `<untrusted-content>\n${inputLines.join("\n")}\n</untrusted-content>`;
+			const baseline = await runSearchModelPath(input, Settings.isolated());
+			const baselineTokens = estimateTextTokensHeuristic(baseline.text);
+			for (const noise of [0, 0.02]) {
+				const server = noiseScoringServer(noise);
+				const enabled = await runSearchModelPath(
+					input,
+					Settings.isolated({ "spotlight.enabled": true, "spotlight.url": server.url }),
+				);
+				const shaping = enabled.shaping!;
+				expect(shaping).toBeTruthy();
+				expect(shaping.tokensBefore).toBe(baselineTokens);
+				expect(shaping.tokensAfter).toBe(estimateTextTokensHeuristic(enabled.text));
+				rows.push({
+					tool: "search",
+					lines: count,
+					noise,
+					capturedTokens: shaping.capturedTokensBefore,
+					shownTodayTokens: baselineTokens,
+					shownSpotlightTokens: estimateTextTokensHeuristic(enabled.text),
+				});
+			}
+			const command = `seq 1 ${count} | awk 'BEGIN{} { if (($1 - 1) % 20 == 10) printf "needle target %d payload padding padding padding\\n", $1 - 1; else printf "row %04d payload padding padding padding\\n", $1 }'`;
+			const bashBaseline = await runBashModelPath(command, Settings.isolated());
+			const bashBaselineText = bashTodayVisible(bashBaseline.result);
+			const bashBaselineTokens = estimateTextTokensHeuristic(bashBaselineText);
+			for (const noise of [0, 0.02]) {
+				const server = noiseScoringServer(noise);
+				const enabled = await runBashModelPath(
+					command,
+					Settings.isolated({ "spotlight.enabled": true, "spotlight.url": server.url }),
+				);
+				const shaping = enabled.result.shaping!;
+				expect(shaping).toBeTruthy();
+				expect(shaping.tokensBefore).toBe(bashBaselineTokens);
+				expect(shaping.tokensAfter).toBe(estimateTextTokensHeuristic(enabled.result.output));
+				rows.push({
+					tool: "bash",
+					lines: count,
+					noise,
+					capturedTokens: shaping.capturedTokensBefore,
+					shownTodayTokens: bashBaselineTokens,
+					shownSpotlightTokens: estimateTextTokensHeuristic(enabled.result.output),
+				});
+			}
+		}
+		expect(rows).toEqual([
+			{
+				tool: "search",
+				lines: 200,
+				noise: 0,
+				capturedTokens: 2441,
+				shownTodayTokens: 2441,
+				shownSpotlightTokens: 491,
+			},
+			{
+				tool: "search",
+				lines: 200,
+				noise: 0.02,
+				capturedTokens: 2441,
+				shownTodayTokens: 2441,
+				shownSpotlightTokens: 491,
+			},
+			{ tool: "bash", lines: 200, noise: 0, capturedTokens: 2072, shownTodayTokens: 279, shownSpotlightTokens: 271 },
+			{
+				tool: "bash",
+				lines: 200,
+				noise: 0.02,
+				capturedTokens: 2072,
+				shownTodayTokens: 279,
+				shownSpotlightTokens: 271,
+			},
+			{
+				tool: "search",
+				lines: 1000,
+				noise: 0,
+				capturedTokens: 12184,
+				shownTodayTokens: 3035,
+				shownSpotlightTokens: 477,
+			},
+			{
+				tool: "search",
+				lines: 1000,
+				noise: 0.02,
+				capturedTokens: 12184,
+				shownTodayTokens: 3035,
+				shownSpotlightTokens: 477,
+			},
+			{
+				tool: "bash",
+				lines: 1000,
+				noise: 0,
+				capturedTokens: 10362,
+				shownTodayTokens: 280,
+				shownSpotlightTokens: 271,
+			},
+			{
+				tool: "bash",
+				lines: 1000,
+				noise: 0.02,
+				capturedTokens: 10362,
+				shownTodayTokens: 280,
+				shownSpotlightTokens: 271,
+			},
+			{
+				tool: "search",
+				lines: 5000,
+				noise: 0,
+				capturedTokens: 60944,
+				shownTodayTokens: 3024,
+				shownSpotlightTokens: 480,
+			},
+			{
+				tool: "search",
+				lines: 5000,
+				noise: 0.02,
+				capturedTokens: 60944,
+				shownTodayTokens: 3024,
+				shownSpotlightTokens: 480,
+			},
+			{
+				tool: "bash",
+				lines: 5000,
+				noise: 0,
+				capturedTokens: 51862,
+				shownTodayTokens: 280,
+				shownSpotlightTokens: 272,
+			},
+			{
+				tool: "bash",
+				lines: 5000,
+				noise: 0.02,
+				capturedTokens: 51862,
+				shownTodayTokens: 280,
+				shownSpotlightTokens: 272,
+			},
+		]);
+	}, 60_000);
 });

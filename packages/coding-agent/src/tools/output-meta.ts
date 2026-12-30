@@ -1505,9 +1505,13 @@ async function shapeSearchResultWithSpotlight(args: {
 	if (Buffer.byteLength(sourceText, "utf-8") > DEFAULT_ARTIFACT_MAX_BYTES) return result;
 	const existingMeta: OutputMeta | undefined = result.details?.meta;
 	if (existingMeta?.shaping) return result;
-	const baselineText = singleShapeableText(result.content);
-	if (!baselineText) return result;
+	const baselineBodyText = singleShapeableText(result.content);
+	if (!baselineBodyText) return result;
 	if (existingMeta?.truncation?.artifactFailureDiagnostic && !existingMeta.truncation.artifactId) return result;
+	const { truncation: _baselineTruncation, ...restMeta } = existingMeta ?? {};
+	// Match what wrappedExecute's appendOutputNotice will show the model today.
+	const baselineVisibleText = baselineBodyText + formatOutputNotice(existingMeta);
+	const postShapeNotice = formatOutputNotice(restMeta);
 
 	const config = resolveSpotlightConfig(settings);
 	if (!config) return result;
@@ -1531,7 +1535,9 @@ async function shapeSearchResultWithSpotlight(args: {
 	const existingArtifactId = existingMeta?.truncation?.artifactId;
 	const shaped = await shapeSpotlightResult({
 		text: sourceText,
-		baselineText,
+		baselineText: baselineVisibleText,
+		baselineTruncated: existingMeta?.truncation !== undefined,
+		visibleSuffix: postShapeNotice,
 		toolKind: "search",
 		context: callContext,
 		scorer,
@@ -1558,7 +1564,6 @@ async function shapeSearchResultWithSpotlight(args: {
 	});
 	if (!shaped) return result;
 
-	const { truncation: _baselineTruncation, ...restMeta } = existingMeta ?? {};
 	const newMeta: OutputMeta = { ...restMeta, shaping: shaped.meta };
 	const newContent = result.content.map(block => (block.type === "text" ? { ...block, text: shaped.text } : block));
 	return {

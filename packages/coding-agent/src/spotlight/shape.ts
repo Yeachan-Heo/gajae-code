@@ -2,12 +2,13 @@
  * Spotlight line selection for large Bash and search tool output.
  *
  * Scores lines through a {@link SpotlightScorer}, selects them by rank inside
- * an explicit per-tool window budget, and always keeps the first and last
- * lines and Bash exit/status lines. Bash error/failure lines and search
- * structure lines are kept first but bounded when they alone exceed the
- * budget. Every gap is replaced by a marker naming the exact omitted range
- * in the artifact and the full artifact. Any failure returns null so the
- * caller keeps the existing output untouched.
+ * the smaller of the per-tool window budget and today's model-visible result,
+ * and always keeps the first and last lines and Bash exit/status lines. Bash
+ * error/failure lines and search structure lines are kept first but bounded
+ * when they alone exceed the budget. Every gap is replaced by a marker naming
+ * the exact omitted range in the artifact and the full artifact. The shaped
+ * output is never larger in bytes or estimated tokens than today's visible
+ * result. Any failure returns null so the caller keeps the existing output.
  */
 import { estimateTextTokensHeuristic } from "@gajae-code/agent-core/compaction";
 import { SPOTLIGHT_BASH_TRIGGER_BYTES, SPOTLIGHT_SEARCH_TRIGGER_BYTES } from "./config";
@@ -155,8 +156,12 @@ function lowerBound(sorted: readonly number[], value: number): number {
 
 export interface ShapeSpotlightInput {
 	readonly text: string;
-	/** Optional previous visible text kept for callers; shaping budget and token accounting use `text`. */
+	/** Today's model-visible text for this call, including its truncation notice when one is appended. */
 	readonly baselineText?: string;
+	/** True when today's visible result is already truncated (allows relevance-at-same-size for Bash). */
+	readonly baselineTruncated?: boolean;
+	/** Text retained after the shaped body by the caller (for example, a preserved limit notice). */
+	readonly visibleSuffix?: string;
 	readonly toolKind: "bash" | "search";
 	readonly context: SpotlightCallContext;
 	readonly scorer: SpotlightScorer;
@@ -188,12 +193,15 @@ interface SelectionInput {
 	readonly structureIndexes: readonly number[];
 	readonly ranked: readonly { readonly index: number; readonly score: number }[];
 	readonly scoreByIndex: ReadonlyMap<number, number>;
+	readonly budgetBytes: number;
 }
 
 interface SelectionOutcome {
 	readonly text: string;
 	readonly omittedRanges: readonly SpotlightOmittedRange[];
 	readonly keptLines: number;
+	readonly kept: Set<number>;
+	readonly removable: readonly number[];
 }
 
 function trackByRank(indexes: readonly number[], scoreByIndex: ReadonlyMap<number, number>): number[] {
@@ -208,8 +216,20 @@ function trackByRank(indexes: readonly number[], scoreByIndex: ReadonlyMap<numbe
 }
 
 function selectWithinBudget(input: SelectionInput): SelectionOutcome | null {
-	const { lines, fenced, trailingNewline, toolKind, artifactId, prefixes, alwaysKept, ranked, scoreByIndex } = input;
-	const budget = toolKind === "search" ? SPOTLIGHT_SEARCH_WINDOW_BUDGET : SPOTLIGHT_BASH_WINDOW_BUDGET;
+	const {
+		lines,
+		fenced,
+		trailingNewline,
+		toolKind,
+		artifactId,
+		prefixes,
+		alwaysKept,
+		ranked,
+		scoreByIndex,
+		budgetBytes,
+	} = input;
+	if (budgetBytes <= 0) return null;
+	const budget = budgetBytes;
 	const kept = new Set<number>(alwaysKept);
 	const keptSorted = [...alwaysKept].sort((a, b) => a - b);
 	const initial = render(lines, kept, artifactId, trailingNewline, fenced, toolKind, prefixes);
@@ -303,18 +323,27 @@ function selectWithinBudget(input: SelectionInput): SelectionOutcome | null {
 	if (kept.size >= lines.length) return null;
 	const final = render(lines, kept, artifactId, trailingNewline, fenced, toolKind, prefixes);
 	if (Buffer.byteLength(final.text, "utf-8") > budget) return null;
+	const forcedAndAlways = new Set([...alwaysKept, ...forcedIndexes]);
+	const removable = [...kept]
+		.filter(index => !forcedAndAlways.has(index))
+		.sort((a, b) => (scoreByIndex.get(a) ?? 0) - (scoreByIndex.get(b) ?? 0) || b - a);
 	return {
 		text: final.text,
 		omittedRanges: final.omittedRanges,
 		keptLines: kept.size,
+		kept,
+		removable,
 	};
 }
 
 /**
  * Shape `text` for the current call. Returns null (keep today's result) when
  * the input is below the per-tool trigger, the scorer returns no usable
- * scores, no line can be omitted, the artifact cannot be supplied, or the
- * shaped text does not measurably save at least {@link SPOTLIGHT_MIN_SAVED_TOKENS}.
+ * scores, no line can be omitted, the artifact cannot be supplied, the forced
+ * frame cannot fit, the result would exceed today's visible bytes/tokens, or a
+ * fully visible result would not measurably save at least
+ * {@link SPOTLIGHT_MIN_SAVED_TOKENS}. Already-truncated Bash only requires not
+ * being larger than today's visible result.
  */
 export async function shapeSpotlightResult(input: ShapeSpotlightInput): Promise<ShapeSpotlightSuccess | null> {
 	try {
@@ -325,6 +354,16 @@ export async function shapeSpotlightResult(input: ShapeSpotlightInput): Promise<
 			input.toolKind === "search" ? SPOTLIGHT_SEARCH_TRIGGER_BYTES : SPOTLIGHT_BASH_TRIGGER_BYTES,
 		);
 		if (sourceBytes < triggerBytes) return null;
+		const baselineText = input.baselineText ?? input.text;
+		const suffix = input.visibleSuffix ?? "";
+		const baselineVisibleBytes = Buffer.byteLength(baselineText, "utf-8");
+		const suffixBytes = Buffer.byteLength(suffix, "utf-8");
+		if (baselineVisibleBytes <= 0) return null;
+		const windowBudget = input.toolKind === "search" ? SPOTLIGHT_SEARCH_WINDOW_BUDGET : SPOTLIGHT_BASH_WINDOW_BUDGET;
+		const totalBudget = Math.min(windowBudget, baselineVisibleBytes);
+		const textBudget = totalBudget - suffixBytes;
+		if (textBudget <= 0) return null;
+
 		const { body, fenced } = unwrapUntrustedFence(input.text);
 		const { lines, trailingNewline } = splitLines(body);
 		if (lines.length <= FORCED_HEAD_LINES + FORCED_TAIL_LINES) return null;
@@ -377,6 +416,13 @@ export async function shapeSpotlightResult(input: ShapeSpotlightInput): Promise<
 			errors: buildPrefix(errorFlags),
 			structures: buildPrefix(structureFlags),
 		};
+		const tokensBefore = estimateTextTokensHeuristic(baselineText);
+		const capturedTokensBefore = estimateTextTokensHeuristic(input.text);
+		// Bash whose visible result is already truncated gains relevance at the same
+		// or smaller size; other full/visible results must save at least 100 tokens.
+		const minSavedTokens =
+			input.toolKind === "bash" && input.baselineTruncated === true ? 0 : SPOTLIGHT_MIN_SAVED_TOKENS;
+
 		const selectionInputBase = {
 			lines,
 			fenced,
@@ -388,12 +434,55 @@ export async function shapeSpotlightResult(input: ShapeSpotlightInput): Promise<
 			structureIndexes,
 			ranked,
 			scoreByIndex,
+			budgetBytes: textBudget,
 		} as const;
+
+		const applyVisibilityConstraint = (
+			outcome: SelectionOutcome,
+			artifactId: string,
+		): {
+			text: string;
+			omittedRanges: readonly SpotlightOmittedRange[];
+			keptLines: number;
+			tokensAfter: number;
+		} | null => {
+			const kept = new Set(outcome.kept);
+			let removalCursor = 0;
+			while (true) {
+				if (kept.size >= lines.length) return null;
+				const final = render(lines, kept, artifactId, trailingNewline, fenced, input.toolKind, prefixes);
+				const visible = final.text + suffix;
+				const textBytes = Buffer.byteLength(final.text, "utf-8");
+				const visibleBytes = Buffer.byteLength(visible, "utf-8");
+				const tokensAfter = estimateTextTokensHeuristic(visible);
+				const byteOk = textBytes <= textBudget && visibleBytes <= baselineVisibleBytes;
+				const tokenOk = tokensAfter <= tokensBefore && tokensBefore - tokensAfter >= minSavedTokens;
+				if (byteOk && tokenOk) {
+					return {
+						text: final.text,
+						omittedRanges: final.omittedRanges,
+						keptLines: kept.size,
+						tokensAfter,
+					};
+				}
+				let removed = false;
+				while (removalCursor < outcome.removable.length) {
+					const candidate = outcome.removable[removalCursor]!;
+					removalCursor++;
+					if (kept.delete(candidate)) {
+						removed = true;
+						break;
+					}
+				}
+				if (!removed) return null;
+			}
+		};
 
 		let artifactId = input.artifact.existingId;
 		if (!artifactId) {
 			const provisional = selectWithinBudget({ ...selectionInputBase, artifactId: PLACEHOLDER_ARTIFACT_ID });
 			if (!provisional) return null;
+			if (!applyVisibilityConstraint(provisional, PLACEHOLDER_ARTIFACT_ID)) return null;
 			if (!input.artifact.save) return null;
 			const saved = await input.artifact.save(input.text);
 			if (!saved || input.signal?.aborted) return null;
@@ -402,22 +491,21 @@ export async function shapeSpotlightResult(input: ShapeSpotlightInput): Promise<
 
 		const selected = selectWithinBudget({ ...selectionInputBase, artifactId });
 		if (!selected) return null;
-
-		const tokensBefore = estimateTextTokensHeuristic(input.text);
-		const tokensAfter = estimateTextTokensHeuristic(selected.text);
-		if (tokensBefore - tokensAfter < SPOTLIGHT_MIN_SAVED_TOKENS) return null;
+		const finalized = applyVisibilityConstraint(selected, artifactId);
+		if (!finalized) return null;
 
 		const totalLines = splitLines(input.text).lines.length;
 		return {
-			text: selected.text,
+			text: finalized.text,
 			meta: {
 				kind: "spotlight",
 				artifactId,
 				tokensBefore,
-				tokensAfter,
+				tokensAfter: finalized.tokensAfter,
+				capturedTokensBefore,
 				totalLines,
-				keptLines: selected.keptLines,
-				omittedRanges: selected.omittedRanges,
+				keptLines: finalized.keptLines,
+				omittedRanges: finalized.omittedRanges,
 			},
 		};
 	} catch {

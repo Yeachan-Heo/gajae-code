@@ -3147,6 +3147,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					onRawChunk: chunk => awaitingInput.push(chunk),
 					onMinimizedSave: originalText => publishBashOriginalArtifact(artifactPublication, originalText),
 					spotlightContext: this.#spotlightContextFor(command, toolCallId, ctx),
+					baselineIncludesTruncationNotice: true,
 					ignoreShellPrefix: this.#isolateRestrictedShell() || directMasterSpawn,
 					// Even an ordinary command name could be a destructive snapshot alias.
 					disableShellSnapshot: true,

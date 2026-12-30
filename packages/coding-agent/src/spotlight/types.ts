@@ -40,8 +40,12 @@ export interface SpotlightScorer {
 export interface SpotlightShapingMeta {
 	readonly kind: "spotlight";
 	readonly artifactId: string;
+	/** Tokens of today's model-visible output for the same call before shaping. */
 	readonly tokensBefore: number;
+	/** Tokens of the final model-visible output after shaping (including any retained notices). */
 	readonly tokensAfter: number;
+	/** Tokens of the full captured input before baseline truncation, recorded separately for diagnostics. */
+	readonly capturedTokensBefore: number;
 	readonly totalLines: number;
 	readonly keptLines: number;
 	readonly omittedRanges: ReadonlyArray<{ readonly start: number; readonly end: number }>;
