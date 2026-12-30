@@ -74,7 +74,7 @@ export function buildHotkeysMarkdown(bindings: HotkeysMarkdownBindings): string 
 		"|-----|--------|",
 		`| ${displayKey("tui.input.tab")} | Path completion / accept autocomplete |`,
 		`| ${displayAppKey("app.interrupt")} | Cancel autocomplete / interrupt active work |`,
-		`| ${displayAppKey("app.clear")} | Clear editor (first) / exit (second) |`,
+		`| ${displayAppKey("app.clear")} | Clear focused draft/autocomplete (first) / abort active work when empty / idle: exit (second) |`,
 		`| ${displayAppKey("app.exit")} | Exit (when editor is empty) |`,
 		`| ${displayAppKey("app.suspend")} | Suspend to background |`,
 		`| ${displayAppKey("app.commandPalette.open")} | Open command palette |`,
