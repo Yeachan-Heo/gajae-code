@@ -33,7 +33,9 @@ The default `2600` therefore means search starts at 2,600 bytes and Bash at
 When `secrets.enabled` is on, the complete source is redacted before it is split
 into scoring items so multiline secrets that span line items are masked, and
 context strings are redacted too. Plain and regex-configured secrets are both
-covered. A search artifact saved by Spotlight uses the same line-preserving
+covered. Spotlight captures the active secret set when the tool is admitted and
+unions it with the completion-time load, so a secrets file that is removed or
+rewritten while a command runs cannot drop redaction for that command's egress. A search artifact saved by Spotlight uses the same line-preserving
 masker before storing it; a masked copy that cannot preserve line mapping or
 exceeds the artifact byte cap is rejected rather than saved as an incomplete
 “full output”. A missing secrets file is a valid empty configuration, while any
@@ -84,9 +86,10 @@ results (and in Bash runs configured with a larger tail).
   raw stream and shaping uses the processed stream, Spotlight checks that their
   line structure matches before claiming artifact line numbers. If the native
   shell minimizer already rewrote output, its one pass stands and Spotlight does
-  not run again. Completed non-PTY ACP client-terminal Bash output goes through
-  the same eligibility, shaping, artifact, and fallback handling (skipping
-  output that the client already reports as truncated).
+  does not run again. Completed non-PTY ACP client-terminal Bash output and
+  public `AgentSession.executeBash()` / SDK direct shell output go through the
+  same eligibility, shaping, artifact, and fallback handling (skipping output
+  that the client already reports as truncated).
 - **Search-type results**: the `output-meta` wrapper runs after the existing
   spill and inline backstop, then scores the original text against
   `min(2,000 bytes, today's visible bytes)`, retaining any non-truncation notice

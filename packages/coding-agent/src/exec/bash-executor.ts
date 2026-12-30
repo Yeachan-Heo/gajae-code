@@ -29,6 +29,8 @@ import {
 import {
 	createSpotlightScorer,
 	isJsonProtocolText,
+	loadOutboundSecretSnapshot,
+	type OutboundSecretSnapshot,
 	resolveSpotlightConfig,
 	type SpotlightConfig,
 	spotlightTriggerBytes,
@@ -423,6 +425,8 @@ export interface BashExecutorOptions {
 	spotlightContext?:
 		| SpotlightCallContext
 		| (() => SpotlightCallContext | undefined | Promise<SpotlightCallContext | undefined>);
+	/** Stable secrets captured at tool admission for the Spotlight scorer and call context. */
+	spotlightSecretSnapshot?: OutboundSecretSnapshot;
 	/**
 	 * True when the caller (for example BashTool) appends the standard truncation
 	 * notice before showing a result to the model. Used so Spotlight measures and
@@ -602,6 +606,7 @@ export async function shapeBashWithSpotlight(input: {
 		columnTruncatedLines?: number;
 	};
 	artifactPublisher: TerminalArtifactPublisher | undefined;
+	secretSnapshot?: OutboundSecretSnapshot;
 	signal: AbortSignal | undefined;
 }): Promise<BashSpotlightShapeResult | undefined> {
 	try {
@@ -624,30 +629,16 @@ export async function shapeBashWithSpotlight(input: {
 			if (countSpotlightSourceNewlines(input.sourceText) !== rawNewlines) return undefined;
 		}
 
-		const scorer = await createSpotlightScorer(input.settings, input.config);
+		const scorer = await createSpotlightScorer(input.settings, input.config, input.secretSnapshot);
 		if (!scorer) return undefined;
 		// Column caps can split a regex-configured secret before whole-source redaction
 		// sees it, leaving an unmatchable prefix. Refuse scoring when cuts occurred.
 		if ((input.baseline.columnTruncatedLines ?? 0) > 0 && scorer.usesRegexRedaction()) return undefined;
 
-		let artifactId = baselineArtifactComplete ? input.baseline.artifactId : undefined;
-		if (!artifactId) {
-			if (input.baseline.artifactFailureDiagnostic || !input.artifactPublisher) return undefined;
-			const outcome = await awaitBoundedArtifactOperation(() =>
-				input.artifactPublisher!(input.sourceText, { totalBytes: sourceBytes, omittedBytes: 0 }),
-			);
-			if (outcome.status !== "settled") return undefined;
-			const published = outcome.value;
-			if (
-				published.status !== "published" ||
-				published.artifactId.length === 0 ||
-				(published.omittedBytes ?? 0) > 0
-			) {
-				return undefined;
-			}
-			artifactId = published.artifactId;
-		}
-		if (!artifactId) return undefined;
+		const existingArtifactId = baselineArtifactComplete ? input.baseline.artifactId : undefined;
+		if (!existingArtifactId && (input.baseline.artifactFailureDiagnostic || !input.artifactPublisher))
+			return undefined;
+		const artifactPublisher = input.artifactPublisher;
 
 		const shaped = await shapeSpotlightResult({
 			text: input.sourceText,
@@ -658,7 +649,29 @@ export async function shapeBashWithSpotlight(input: {
 			scorer,
 			signal: input.signal,
 			minBytes: input.config.minBytes,
-			artifact: { existingId: artifactId },
+			artifact: {
+				existingId: existingArtifactId,
+				// Publish only after scoring and a viable first selection exist, so a scorer
+				// failure cannot leave an unreferenced full-output artifact behind.
+				save: existingArtifactId
+					? undefined
+					: async (): Promise<string | undefined> => {
+							if (!artifactPublisher || input.signal?.aborted) return undefined;
+							const outcome = await awaitBoundedArtifactOperation(() =>
+								artifactPublisher(input.sourceText, { totalBytes: sourceBytes, omittedBytes: 0 }),
+							);
+							if (outcome.status !== "settled") return undefined;
+							const published = outcome.value;
+							if (
+								published.status !== "published" ||
+								published.artifactId.length === 0 ||
+								(published.omittedBytes ?? 0) > 0
+							) {
+								return undefined;
+							}
+							return published.artifactId;
+						},
+			},
 		});
 		if (!shaped) return undefined;
 		const outputBytes = Buffer.byteLength(shaped.text, "utf-8");
@@ -709,6 +722,15 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	const spotlightConfig = resolveSpotlightConfig(settings);
 	const spotlightContextOption = options?.spotlightContext;
 	const spotlightRequested = spotlightConfig !== undefined && spotlightContextOption !== undefined;
+	let spotlightSecretSnapshot = options?.spotlightSecretSnapshot;
+	let spotlightSecretSnapshotFailed = false;
+	if (spotlightRequested && settings.get("secrets.enabled") === true && spotlightSecretSnapshot === undefined) {
+		try {
+			spotlightSecretSnapshot = await loadOutboundSecretSnapshot(settings);
+		} catch {
+			spotlightSecretSnapshotFailed = true;
+		}
+	}
 
 	const commandCwd = await resolveShellCwd(options?.cwd);
 
@@ -1082,6 +1104,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		let spotlightShape: BashSpotlightShapeResult | undefined;
 		if (
 			spotlightConfig &&
+			!spotlightSecretSnapshotFailed &&
 			spotlightSource?.complete &&
 			spotlightSource.text.length > 0 &&
 			Buffer.byteLength(spotlightSource.text, "utf-8") >= spotlightTriggerBytes(spotlightConfig, "bash")
@@ -1103,6 +1126,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 					baselineTruncated: summary.truncated,
 					baseline: summary,
 					artifactPublisher: options?.artifactPublisher,
+					secretSnapshot: spotlightSecretSnapshot,
 					signal: options?.signal,
 				});
 			}

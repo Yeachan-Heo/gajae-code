@@ -2,7 +2,12 @@
  * Spotlight settings resolution and outbound scorer creation.
  */
 import type { Settings } from "../config/settings";
-import { collectEnvSecrets, createLinePreservingSecretRedactor, loadSecretsWithStatus } from "../secrets";
+import {
+	collectEnvSecrets,
+	createLinePreservingSecretRedactor,
+	loadSecretsWithStatus,
+	type SecretEntry,
+} from "../secrets";
 import { HttpSpotlightScorer } from "./client";
 
 /** Built-in search-type tools whose large text results Spotlight may shape. */
@@ -57,16 +62,63 @@ export interface OutboundRedactor {
 	hasRegex: boolean;
 }
 
+/** Secrets captured before a tool runs so later file removal cannot drop redaction. */
+export interface OutboundSecretSnapshot {
+	readonly entries: readonly SecretEntry[];
+}
+
+function mergeSecretEntries(...groups: readonly (readonly SecretEntry[])[]): SecretEntry[] {
+	const seen = new Set<string>();
+	const merged: SecretEntry[] = [];
+	for (const group of groups) {
+		for (const entry of group) {
+			const key = `${entry.type}\0${entry.content}\0${entry.flags ?? ""}`;
+			if (seen.has(key)) continue;
+			seen.add(key);
+			merged.push(entry);
+		}
+	}
+	return merged;
+}
+
 /**
- * Build the outgoing redactor from the repo's existing secrets machinery, or undefined when disabled.
- * A secrets-file read/parse/validation failure throws so the caller refuses the scorer request
- * instead of sending unredacted output. An absent file remains a valid empty configuration.
+ * Capture the stable secret set at tool admission. A load failure throws so the
+ * caller refuses Spotlight shaping for that call instead of proceeding without
+ * a redaction baseline.
  */
-export async function createOutboundRedactor(settings: Settings): Promise<OutboundRedactor | undefined> {
+export async function loadOutboundSecretSnapshot(settings: Settings): Promise<OutboundSecretSnapshot | undefined> {
 	if (settings.get("secrets.enabled") !== true) return undefined;
 	const loaded = await loadSecretsWithStatus(settings.getCwd(), settings.getAgentDir());
 	if (loaded.failed) throw new Error("secrets load failed");
-	const entries = [...loaded.entries, ...collectEnvSecrets()];
+	return { entries: mergeSecretEntries(loaded.entries, collectEnvSecrets()) };
+}
+
+/** Build the outgoing redactor from an already-captured snapshot. */
+export function createOutboundRedactorFromSnapshot(
+	snapshot: OutboundSecretSnapshot | undefined,
+): OutboundRedactor | undefined {
+	if (!snapshot || snapshot.entries.length === 0) return undefined;
+	const redactor = createLinePreservingSecretRedactor(snapshot.entries);
+	return redactor.hasSecrets()
+		? { redact: (text: string) => redactor.redact(text), hasRegex: redactor.hasRegex() }
+		: undefined;
+}
+
+/**
+ * Build the outgoing redactor from the repo's existing secrets machinery, or undefined when disabled.
+ * When a tool-start snapshot is supplied, its entries are unioned with the current load so a
+ * disappearing or rewritten secrets file cannot drop secrets that were active when the tool ran.
+ * A secrets-file read/parse/validation failure throws so the caller refuses the scorer request
+ * instead of sending unredacted output. An absent file remains a valid empty configuration.
+ */
+export async function createOutboundRedactor(
+	settings: Settings,
+	snapshot?: OutboundSecretSnapshot,
+): Promise<OutboundRedactor | undefined> {
+	if (settings.get("secrets.enabled") !== true) return undefined;
+	const loaded = await loadSecretsWithStatus(settings.getCwd(), settings.getAgentDir());
+	if (loaded.failed) throw new Error("secrets load failed");
+	const entries = mergeSecretEntries(snapshot?.entries ?? [], loaded.entries, collectEnvSecrets());
 	if (entries.length === 0) return undefined;
 	const redactor = createLinePreservingSecretRedactor(entries);
 	return redactor.hasSecrets()
@@ -81,9 +133,10 @@ export async function createOutboundRedactor(settings: Settings): Promise<Outbou
 export async function createSpotlightScorer(
 	settings: Settings,
 	config: SpotlightConfig,
+	secretSnapshot?: OutboundSecretSnapshot,
 ): Promise<HttpSpotlightScorer | undefined> {
 	try {
-		const redactor = await createOutboundRedactor(settings);
+		const redactor = await createOutboundRedactor(settings, secretSnapshot);
 		return new HttpSpotlightScorer({
 			url: config.url,
 			timeoutMs: config.timeoutMs,

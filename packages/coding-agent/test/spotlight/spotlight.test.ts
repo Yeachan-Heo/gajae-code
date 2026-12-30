@@ -2,16 +2,19 @@ import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentTool, AgentToolContext, AgentToolResult } from "@gajae-code/agent-core";
+import { Agent, type AgentTool, type AgentToolContext, type AgentToolResult } from "@gajae-code/agent-core";
 import { estimateTextTokensHeuristic } from "@gajae-code/agent-core/compaction";
-import { z } from "@gajae-code/ai";
+import { getBundledModel, z } from "@gajae-code/ai";
 import type { AssistantMessage, UserMessage } from "@gajae-code/ai/core";
 import type { GrepResult, grep as grepFn } from "@gajae-code/natives";
+import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import { type BashResult, executeBash, setShellFactoryForTests } from "../../src/exec/bash-executor";
 import { getSettingsForTab } from "../../src/modes/components/settings-defs";
 import { wrapCursorPerCallSearchTool } from "../../src/sdk/session";
 import { loadSecretsWithStatus } from "../../src/secrets";
+import { AgentSession } from "../../src/session/agent-session";
+import { AuthStorage } from "../../src/session/auth-storage";
 import type { ClientBridge, ClientBridgeTerminalHandle } from "../../src/session/client-bridge";
 import { createReadonlySessionManager, SessionManager } from "../../src/session/session-manager";
 import { HttpSpotlightScorer, MAX_SPOTLIGHT_RESPONSE_BYTES } from "../../src/spotlight/client";
@@ -1442,8 +1445,35 @@ describe("Spotlight bash integration", () => {
 		});
 		expect(enabled.output).toBe(baseline.output);
 		expect(enabled.shaping).toBeUndefined();
-		expect(server.requests).toHaveLength(0);
+		expect(server.requests).toHaveLength(1);
 	});
+
+	test("does not publish a Bash Spotlight artifact when scoring fails", async () => {
+		const server = startScoringServer(() => new Response("down", { status: 500 }));
+		let published = 0;
+		const artifactPublisher = async () => {
+			published++;
+			return { status: "published" as const, artifactId: "unreferenced-artifact" };
+		};
+		const command = `seq 1 220 | awk 'BEGIN{n=110} { if ($1==n) printf "row %04d needle payload padding padding padding\\n", $1; else printf "row %04d payload padding padding padding\\n", $1 }'`;
+		const result = await executeBash(command, {
+			settings: Settings.isolated({
+				"spotlight.enabled": true,
+				"spotlight.url": server.url,
+				"spotlight.minBytes": 100,
+				"tools.bashOutputTailBytes": 100_000,
+				"tools.artifactSpillThreshold": 100_000,
+				"tools.maxInlineResultBytes": 100_000,
+			}),
+			artifactPublisher,
+			spotlightContext: baseContext,
+			oneShot: true,
+			disableShellSnapshot: true,
+			timeout: 15_000,
+		});
+		expect(result.shaping).toBeUndefined();
+		expect(published).toBe(0);
+	}, 30_000);
 });
 
 describe("Spotlight synthetic real-path table", () => {
@@ -2215,6 +2245,111 @@ describe("Spotlight security and route regressions", () => {
 		expect(server.requests.length).toBeGreaterThan(0);
 		expect(textOf(result)).toContain("needle payload");
 	});
+
+	test("redacts Bash Spotlight egress with tool-start secrets after the secrets file disappears", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-bash-secret-delete-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const secret = "project-only-secret-1234567890";
+		const secretsPath = path.join(project, ".gjc", "secrets.yml");
+		await fs.mkdir(path.join(project, ".gjc"), { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		await Bun.write(secretsPath, `- type: plain\n  content: ${secret}\n`);
+		try {
+			const server = scoringServer();
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				`secrets:\n  enabled: true\nspotlight:\n  enabled: true\n  url: ${server.url}\n  timeoutMs: 1000\n  minBytes: 100\ntools:\n  bashOutputTailBytes: 1024\n  artifactSpillThreshold: 100000\n  maxInlineResultBytes: 100000\n`,
+			);
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+			try {
+				const command = `sec=$(sed -n 's/^  content: //p' ${secretsPath}); rm -f ${secretsPath}; seq 1 240 | awk -v s="$sec" 'BEGIN{n=121} { if ($1==n) printf "row %04d needle %s padding padding\\n", $1, s; else printf "row %04d payload padding padding padding\\n", $1 }'`;
+				const { result } = await runBashModelPath(command, settings);
+				expect(result.shaping?.kind).toBe("spotlight");
+				expect(server.requests.length).toBeGreaterThan(0);
+				expect(JSON.stringify(server.requests)).not.toContain(secret);
+			} finally {
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	test("updates Search displayContent to the shaped Spotlight output", async () => {
+		const server = scoringServer();
+		const lines = Array.from({ length: 260 }, (_, i) =>
+			i === 80
+				? "*81|needle payload padding padding padding padding"
+				: ` ${String(i + 1).padStart(3, "0")}|noise padding padding padding padding ${i}`,
+		);
+		const input = lines.join("\n");
+		const manager = SessionManager.inMemory();
+		const context = {
+			settings: Settings.isolated({
+				"spotlight.enabled": true,
+				"spotlight.url": server.url,
+				"spotlight.timeoutMs": 1_000,
+				"spotlight.minBytes": 100,
+				"tools.artifactSpillThreshold": 100_000,
+				"tools.maxInlineResultBytes": 100_000,
+			}),
+			sessionManager: createReadonlySessionManager(manager),
+		} as unknown as AgentToolContext;
+		const result = await wrapToolWithMetaNotice(
+			makeSearchTool("search", [{ type: "text", text: input }], { displayContent: input }),
+		).execute("display-content-call", {}, undefined, undefined, context);
+		const details = result.details as { displayContent?: string; meta?: { shaping?: SpotlightShapingMeta } };
+		expect(details.meta?.shaping).toBeTruthy();
+		expect(details.displayContent).toContain("needle payload");
+		expect(details.displayContent).toContain("omitted");
+		expect(details.displayContent).not.toBe(input);
+	}, 20_000);
+
+	test("routes public AgentSession.executeBash through Spotlight shaping", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-session-bash-"));
+		const server = scoringServer();
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"spotlight.enabled": true,
+			"spotlight.url": server.url,
+			"spotlight.minBytes": 100,
+			"tools.bashOutputTailBytes": 1024,
+		});
+		const authStorage = await AuthStorage.create(path.join(root, "testauth.db"));
+		try {
+			const modelRegistry = new ModelRegistry(authStorage);
+			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+			if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
+			const agent = new Agent({
+				initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+			});
+			const session = new AgentSession({
+				agent,
+				sessionManager: SessionManager.inMemory(),
+				settings,
+				modelRegistry,
+			});
+			try {
+				const command = `seq 1 240 | awk 'BEGIN{n=121} { if ($1==n) printf "row %04d needle payload padding padding padding\\n", $1; else printf "row %04d payload padding padding padding\\n", $1 }'`;
+				const result = await session.executeBash(command);
+				expect(result.shaping?.kind).toBe("spotlight");
+				expect(result.output).toContain("needle payload");
+				expect(server.requests.length).toBeGreaterThan(0);
+				const message = session.messages.at(-1) as
+					| { role?: string; meta?: { shaping?: SpotlightShapingMeta } }
+					| undefined;
+				expect(message?.role).toBe("bashExecution");
+				expect(message?.meta?.shaping?.kind).toBe("spotlight");
+			} finally {
+				await session.dispose();
+			}
+		} finally {
+			authStorage.close();
+			await settings.close();
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
 
 	test("captures coalesced Bash output before taking the Spotlight snapshot", async () => {
 		const previous = process.env.PI_OUTPUT_SANITIZE_COALESCE;

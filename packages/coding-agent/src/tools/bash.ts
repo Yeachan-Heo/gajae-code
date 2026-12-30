@@ -71,7 +71,13 @@ import {
 	registerOwnedIfLineaged,
 	unregisterOwnedRegistration,
 } from "../session/terminal-abort";
-import { createOutboundRedactor, resolveSpotlightConfig } from "../spotlight/config";
+import {
+	createOutboundRedactor,
+	createOutboundRedactorFromSnapshot,
+	loadOutboundSecretSnapshot,
+	type OutboundSecretSnapshot,
+	resolveSpotlightConfig,
+} from "../spotlight/config";
 import { buildSpotlightCallContext } from "../spotlight/context";
 import type { SpotlightCallContext } from "../spotlight/types";
 import { renderStatusLine } from "../tui";
@@ -1195,31 +1201,53 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		return result.content.find(block => block.type === "text")?.text ?? "";
 	}
 
-	#spotlightContextFor(
+	async #spotlightContextFor(
 		command: string,
 		toolCallId: string | undefined,
 		ctx: AgentToolContext | undefined,
-	): (() => Promise<SpotlightCallContext | undefined>) | undefined {
+	): Promise<
+		| {
+				readonly context: () => Promise<SpotlightCallContext | undefined>;
+				readonly secretSnapshot: OutboundSecretSnapshot | undefined;
+		  }
+		| undefined
+	> {
 		if (!this.session.settings.get("spotlight.enabled") || !ctx?.sessionManager) return undefined;
 		const sessionManager = ctx.sessionManager;
 		const settings = this.session.settings;
-		return async () => {
-			let redact: ((text: string) => string) | undefined;
-			if (settings.get("secrets.enabled") === true) {
-				try {
-					redact = (await createOutboundRedactor(settings))?.redact;
-				} catch {
-					return undefined;
-				}
+		// Pin the branch and secrets at tool admission so a long/background command cannot
+		// pick up later branch text or lose redaction when its secrets file disappears.
+		const branch = [...sessionManager.getBranch()];
+		let secretSnapshot: OutboundSecretSnapshot | undefined;
+		let admissionRedactor: ReturnType<typeof createOutboundRedactorFromSnapshot>;
+		if (settings.get("secrets.enabled") === true) {
+			try {
+				secretSnapshot = await loadOutboundSecretSnapshot(settings);
+				admissionRedactor = createOutboundRedactorFromSnapshot(secretSnapshot);
+			} catch {
+				return undefined;
 			}
-			return buildSpotlightCallContext({
-				branch: sessionManager.getBranch(),
-				toolName: "bash",
-				toolCallId,
-				params: { command },
-				source: command,
-				redact,
-			});
+		}
+		return {
+			secretSnapshot,
+			context: async () => {
+				let redact = admissionRedactor?.redact;
+				if (settings.get("secrets.enabled") === true) {
+					try {
+						redact = (await createOutboundRedactor(settings, secretSnapshot))?.redact ?? redact;
+					} catch {
+						return undefined;
+					}
+				}
+				return buildSpotlightCallContext({
+					branch,
+					toolName: "bash",
+					toolCallId,
+					params: { command },
+					source: command,
+					redact,
+				});
+			},
 		};
 	}
 
@@ -1245,6 +1273,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		activity?: BashActivityDeclaration;
 		/** Lazy Spotlight call context for shaping large Bash output when enabled. */
 		spotlightContext?: () => SpotlightCallContext | undefined | Promise<SpotlightCallContext | undefined>;
+		spotlightSecretSnapshot?: OutboundSecretSnapshot;
 	}): ManagedBashJobHandle {
 		const manager = this.#resolveOwnedJobManager();
 		if (!manager) {
@@ -1327,6 +1356,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 								onMinimizedSave: async originalText =>
 									publishBashOriginalArtifact(options.artifactPublication, originalText),
 								spotlightContext: options.spotlightContext,
+								spotlightSecretSnapshot: options.spotlightSecretSnapshot,
 							});
 					executionResult = result;
 					awaitingInput.dispose();
@@ -2161,6 +2191,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			if (!asyncManager) {
 				throw new ToolError("Async job manager unavailable for this session.");
 			}
+			const spotlightInvocation = await this.#spotlightContextFor(command, toolCallId, ctx);
 			const job = this.#startManagedBashJob({
 				await: awaitRequested,
 				command,
@@ -2178,7 +2209,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				toolCallId,
 				artifactPublication,
 				activity,
-				spotlightContext: this.#spotlightContextFor(command, toolCallId, ctx),
+				spotlightContext: spotlightInvocation?.context,
+				spotlightSecretSnapshot: spotlightInvocation?.secretSnapshot,
 			});
 			const jobGeneration = asyncManager.getJob(job.jobId)?.generation ?? job.jobId;
 			job.setBackgrounded(true);
@@ -2217,6 +2249,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				: undefined;
 			const startBackgrounded = autoBackgroundWaitMs === 0;
 			const foreground = new BashForeground();
+			const spotlightInvocation = await this.#spotlightContextFor(command, toolCallId, ctx);
 			const job = this.#startManagedBashJob({
 				command,
 				commandCwd,
@@ -2238,7 +2271,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				toolCallId,
 				artifactPublication,
 				activity,
-				spotlightContext: this.#spotlightContextFor(command, toolCallId, ctx),
+				spotlightContext: spotlightInvocation?.context,
+				spotlightSecretSnapshot: spotlightInvocation?.secretSnapshot,
 			});
 			const jobGeneration = ownedManager.getJob(job.jobId)?.generation ?? job.jobId;
 			if (startBackgrounded) {
@@ -2340,6 +2374,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		}
 		if (clientBridge?.capabilities.terminal && clientBridge.createTerminal && !pty) {
 			const clientAdmission = ownedManager?.reserveCapacity();
+			const spotlightInvocation = await this.#spotlightContextFor(command, toolCallId, ctx);
 			const clientHeadBytes = resolveBashOutputSinkHeadBytes(this.session.settings);
 			const clientTailBytes = resolveBashOutputSinkTailBytes(this.session.settings);
 			const runBoundedCleanup = async (
@@ -2766,15 +2801,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					cancelled: false,
 				};
 
-				const spotlightContextOption = this.#spotlightContextFor(command, toolCallId, ctx);
-				const spotlightConfig = spotlightContextOption ? resolveSpotlightConfig(this.session.settings) : undefined;
+				const spotlightConfig = spotlightInvocation ? resolveSpotlightConfig(this.session.settings) : undefined;
 				if (
 					!finalOutput.truncated &&
 					spotlightConfig &&
 					prepared.processedOutput?.complete &&
 					prepared.processedOutput.text.length > 0
 				) {
-					const context = await spotlightContextOption?.();
+					const context = await spotlightInvocation?.context();
 					if (context) {
 						const baselineMeta = new OutputMetaBuilder();
 						baselineMeta.truncationFromSummary(prepared.summary, { direction: "tail" });
@@ -2788,6 +2822,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							baselineTruncated: prepared.summary.truncated,
 							baseline: prepared.summary,
 							artifactPublisher: createBashArtifactPublisher(artifactPublication),
+							secretSnapshot: spotlightInvocation?.secretSnapshot,
 							signal: runSignal ?? signal,
 						});
 						if (spotlightShape) {
@@ -3037,6 +3072,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		let ptyJobId!: string;
 		let ptyOutputSeen = false;
 		let ptyOutcome: BashInteractiveResult | undefined;
+		const spotlightInvocation = interactiveUi ? undefined : await this.#spotlightContextFor(command, toolCallId, ctx);
 		const result: BashResult | BashInteractiveResult = interactiveUi
 			? await runInteractiveBashPty(interactiveUi, {
 					command,
@@ -3226,7 +3262,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					// onChunk is throttled and drops chunks; the detector needs all of them.
 					onRawChunk: chunk => awaitingInput.push(chunk),
 					onMinimizedSave: originalText => publishBashOriginalArtifact(artifactPublication, originalText),
-					spotlightContext: this.#spotlightContextFor(command, toolCallId, ctx),
+					spotlightContext: spotlightInvocation?.context,
+					spotlightSecretSnapshot: spotlightInvocation?.secretSnapshot,
 					baselineIncludesTruncationNotice: true,
 					ignoreShellPrefix: this.#isolateRestrictedShell() || directMasterSpawn,
 					// Even an ordinary command name could be a destructive snapshot alias.

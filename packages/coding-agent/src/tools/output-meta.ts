@@ -34,6 +34,7 @@ import {
 import {
 	createSpotlightScorer,
 	isJsonProtocolText,
+	type OutboundSecretSnapshot,
 	resolveSpotlightConfig,
 	SPOTLIGHT_SEARCH_TOOLS,
 	spotlightTriggerBytes,
@@ -1475,6 +1476,8 @@ interface OutputRedaction {
 	plainSecrets: readonly string[] | undefined;
 	/** Masks every configured secret type (plain and regex) while preserving line mapping. */
 	artifactMasker: ((text: string) => string) | undefined;
+	/** Stable tool-start secrets for the Spotlight scorer and call context. */
+	spotlightSecretSnapshot: OutboundSecretSnapshot | undefined;
 }
 
 async function outputRedactionFor(settings: Settings): Promise<OutputRedaction> {
@@ -1500,6 +1503,7 @@ async function outputRedactionFor(settings: Settings): Promise<OutputRedaction> 
 	return {
 		plainSecrets: plain.length > 0 ? plain : undefined,
 		artifactMasker,
+		spotlightSecretSnapshot: loaded.failed ? undefined : { entries: [...entries] },
 	};
 }
 
@@ -1573,6 +1577,7 @@ async function shapeSearchResultWithSpotlight(args: {
 	sourceAlreadyTruncated?: boolean;
 	columnTruncated?: boolean;
 	secretsActive?: boolean;
+	secretSnapshot?: OutboundSecretSnapshot;
 }): Promise<AgentToolResult> {
 	const {
 		result,
@@ -1604,7 +1609,7 @@ async function shapeSearchResultWithSpotlight(args: {
 
 	const config = resolveSpotlightConfig(settings);
 	if (!config) return result;
-	const scorer = await createSpotlightScorer(settings, config);
+	const scorer = await createSpotlightScorer(settings, config, args.secretSnapshot);
 	if (!scorer) return result;
 
 	let branch: SessionEntry[] = [];
@@ -1655,7 +1660,13 @@ async function shapeSearchResultWithSpotlight(args: {
 	return {
 		...result,
 		content: newContent,
-		details: { ...(result.details ?? {}), meta: newMeta },
+		details: {
+			...(result.details ?? {}),
+			meta: newMeta,
+			...(typeof (result.details as { displayContent?: unknown } | undefined)?.displayContent === "string"
+				? { displayContent: shaped.text }
+				: {}),
+		},
 	};
 }
 
@@ -1673,10 +1684,12 @@ async function wrappedExecute(
 		const settings = context?.settings;
 		let plainSecrets: readonly string[] | undefined;
 		let artifactMasker: ((text: string) => string) | undefined;
+		let spotlightSecretSnapshot: OutboundSecretSnapshot | undefined;
 		if (settings?.get("secrets.enabled") === true) {
 			const outputRedaction = await outputRedactionFor(settings);
 			plainSecrets = outputRedaction.plainSecrets;
 			artifactMasker = outputRedaction.artifactMasker;
+			spotlightSecretSnapshot = outputRedaction.spotlightSecretSnapshot;
 			throwIfAborted(signal);
 		}
 		const run = () => originalExecute.call(this, toolCallId, params, signal, onUpdate, context);
@@ -1733,6 +1746,7 @@ async function wrappedExecute(
 				sourceAlreadyTruncated: searchSourceAlreadyTruncated,
 				columnTruncated: searchColumnTruncated,
 				secretsActive: plainSecrets !== undefined || artifactMasker !== undefined,
+				secretSnapshot: spotlightSecretSnapshot,
 			});
 		}
 
