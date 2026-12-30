@@ -8013,11 +8013,14 @@ export class AgentSession {
 				// fence and commit-time resume revocation.
 				const endpointJobs = this.#disposeAsyncJobManager ? this.#ownedAsyncJobManager : undefined;
 				const taskJobs = this.#ownedAsyncJobManager ?? AsyncJobManager.instance();
+				// Derive the same sibling artifact directory SessionManager.moveTo
+				// relocates from the previous transcript path even while an adopted
+				// ArtifactManager hides getArtifactsDir().
 				const explicitPathStore =
 					!this.sessionManager.isManagedDestination() &&
 					move.previousSessionFile &&
 					move.previousSessionFile !== move.newSessionFile
-						? this.sessionManager.getArtifactsDir()
+						? move.previousSessionFile.slice(0, -6)
 						: null;
 				const taskPathStore = explicitPathStore ? path.resolve(explicitPathStore) : null;
 				const taskPathMove = taskPathStore ? taskJobs?.prepareTaskPathMove(taskPathStore) : undefined;

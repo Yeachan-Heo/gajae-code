@@ -817,6 +817,69 @@ describe("SDK output artifact allocation", () => {
 		}
 	});
 
+	it("close waits on an unrecovered predecessor init and reclaims its temp directory", async () => {
+		const { session, sessionManager } = await createFixture("memory");
+		const hookEntered = Promise.withResolvers<void>();
+		const releaseInit = Promise.withResolvers<void>();
+		let predecessorDir: string | undefined;
+		let firstSave: Promise<string | undefined> | undefined;
+		let disposal: Promise<void> | undefined;
+		SessionManagerTestHooks.beforeEphemeralArtifactManagerInstall = async dir => {
+			predecessorDir = dir;
+			hookEntered.resolve();
+			await releaseInit.promise;
+		};
+		try {
+			if (!session.model) throw new Error("Expected SDK model");
+			session.modelRegistry.authStorage.setRuntimeApiKey(session.model.provider, "test-key");
+			vi.spyOn(compaction, "generateHandoff").mockResolvedValue("## Goal\nContinue");
+			sessionManager.appendMessage({ role: "user", content: "prior", timestamp: 1 });
+			sessionManager.appendMessage({ role: "user", content: "continue", timestamp: 2 });
+			await sessionManager.ensureOnDisk();
+			session.agent.replaceMessages(sessionManager.buildSessionContext().messages);
+			firstSave = sessionManager.saveArtifact("first", "note");
+			await withTimeout(hookEntered.promise, 3_000, "Missing predecessor init hook");
+			if (!predecessorDir) throw new Error("Missing predecessor init directory");
+			expect(fs.existsSync(predecessorDir)).toBe(true);
+			await interceptMcpRetirement(session, async () => {
+				throw new Error("handoff MCP refused");
+			});
+			await expect(session.handoff()).rejects.toThrow("handoff MCP refused");
+			const closeEntered = Promise.withResolvers<void>();
+			let closeSettled = false;
+			const closeStrict = sessionManager.closeStrict.bind(sessionManager);
+			vi.spyOn(sessionManager, "closeStrict").mockImplementationOnce(() => {
+				closeEntered.resolve();
+				const outcome = closeStrict();
+				void outcome.then(
+					() => {
+						closeSettled = true;
+					},
+					() => {
+						closeSettled = true;
+					},
+				);
+				return outcome;
+			});
+			disposal = session.dispose();
+			await withTimeout(closeEntered.promise, 3_000, "Missing predecessor init close");
+			await Bun.sleep(0);
+			expect(closeSettled).toBe(false);
+			expect(fs.existsSync(predecessorDir)).toBe(true);
+			releaseInit.resolve();
+			await withTimeout(disposal, 3_000, "Close did not wait for predecessor init cleanup");
+			expect(closeSettled).toBe(true);
+			expect(fs.existsSync(predecessorDir)).toBe(false);
+			expect(await withTimeout(firstSave, 3_000, "Missing predecessor init save")).toBeUndefined();
+		} finally {
+			releaseInit.resolve();
+			SessionManagerTestHooks.beforeEphemeralArtifactManagerInstall = undefined;
+			if (firstSave) await firstSave;
+			if (disposal) await disposal;
+			else await session.dispose();
+		}
+	});
+
 	it.each([
 		true,
 		false,

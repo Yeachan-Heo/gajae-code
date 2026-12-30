@@ -23742,8 +23742,10 @@ export class SessionManager {
 				this.#ephemeralArtifactManager = manager;
 				this.#ephemeralArtifactDir = dir;
 				// A lazy first save that had not installed its manager yet was never
-				// exposed; do not revive its discarded init promise on rollback.
+				// exposed; do not revive its discarded init promise on rollback, but
+				// retain cleanup responsibility for the directory it created.
 				this.#ephemeralArtifactInit = manager ? init : null;
+				if (!manager && (dir || init)) this.#queueEphemeralCleanup(dir, init);
 				pending = false;
 			},
 			dispose: () => {

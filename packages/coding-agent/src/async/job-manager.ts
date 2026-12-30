@@ -1,3 +1,4 @@
+import * as path from "node:path";
 import { logger } from "@gajae-code/utils";
 import type { SessionManager } from "../session/session-manager";
 import {
@@ -722,8 +723,20 @@ export class AsyncJobManager {
 
 	readonly #movingTaskPathStores = new Set<string>();
 
+	#taskPathStoreCovers(movingRoot: string, taskPathStore: string | undefined): boolean {
+		if (taskPathStore === undefined) return false;
+		const relative = path.relative(movingRoot, taskPathStore);
+		return (
+			relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
+		);
+	}
+
 	#isTaskPathStoreMoving(taskPathStore: string | undefined): boolean {
-		return taskPathStore !== undefined && this.#movingTaskPathStores.has(taskPathStore);
+		if (taskPathStore === undefined) return false;
+		for (const movingRoot of this.#movingTaskPathStores) {
+			if (this.#taskPathStoreCovers(movingRoot, taskPathStore)) return true;
+		}
+		return false;
 	}
 
 	#taskPathStoreForSubagentId(subagentId: string): string | undefined {
@@ -736,16 +749,19 @@ export class AsyncJobManager {
 		return job ? this.#executionsByJob.get(job)?.taskPathStore : undefined;
 	}
 
-	#hasActiveWorkForTaskPathStore(taskPathStore: string): boolean {
+	#hasActiveWorkForTaskPathStore(movingRoot: string): boolean {
 		return (
 			[...this.#activeExecutions].some(
-				execution => execution.job.type === "task" && execution.taskPathStore === taskPathStore,
+				execution =>
+					execution.job.type === "task" && this.#taskPathStoreCovers(movingRoot, execution.taskPathStore),
 			) ||
 			[...this.#subagentRecords.values()].some(
-				record => record.taskPathStore === taskPathStore && !this.#isTerminalSubagentStatus(record.status),
+				record =>
+					!this.#isTerminalSubagentStatus(record.status) &&
+					this.#taskPathStoreCovers(movingRoot, record.taskPathStore),
 			) ||
-			[...this.#publicationCleanups.values()].some(
-				subagentId => this.#taskPathStoreForSubagentId(subagentId) === taskPathStore,
+			[...this.#publicationCleanups.values()].some(subagentId =>
+				this.#taskPathStoreCovers(movingRoot, this.#taskPathStoreForSubagentId(subagentId)),
 			)
 		);
 	}
@@ -783,9 +799,17 @@ export class AsyncJobManager {
 	}
 
 	/** An explicit destination promotes path-backed Task artifacts on commit. Block
-	 * before publication and revoke only the Tasks registered against this exact store. */
+	 * before publication and revoke only the Tasks registered against this moving
+	 * store or a nested store moved inside its directory. */
 	prepareTaskPathMove(taskPathStore: string): Disposable & { commit(): void } {
-		if (this.#movingTaskPathStores.has(taskPathStore) || this.#hasActiveWorkForTaskPathStore(taskPathStore)) {
+		if (
+			[...this.#movingTaskPathStores].some(
+				movingRoot =>
+					this.#taskPathStoreCovers(movingRoot, taskPathStore) ||
+					this.#taskPathStoreCovers(taskPathStore, movingRoot),
+			) ||
+			this.#hasActiveWorkForTaskPathStore(taskPathStore)
+		) {
 			throw new Error("Cannot move an explicit session while Task output is active or resumable.");
 		}
 		this.#movingTaskPathStores.add(taskPathStore);
@@ -803,20 +827,21 @@ export class AsyncJobManager {
 		};
 	}
 
-	#revokeTaskPathResumeAuthority(taskPathStore: string): void {
-		// Admission excluded running, paused and queued Tasks in this store. Every
-		// retained runner bound to its old explicit transcript is revoked here;
-		// records belonging to other stores in a shared manager keep their authority.
+	#revokeTaskPathResumeAuthority(movingRoot: string): void {
+		// Admission excluded running, paused and queued Tasks in this store tree.
+		// Every retained runner bound to its old explicit transcript (including a
+		// nested transcript inside the moved directory) is revoked here; records
+		// belonging to independent stores in a shared manager keep their authority.
 		let changed = false;
 		for (const [subagentId, descriptor] of [...this.#resumeDescriptors]) {
-			if (descriptor.taskPathStore !== taskPathStore) continue;
+			if (!this.#taskPathStoreCovers(movingRoot, descriptor.taskPathStore)) continue;
 			this.#resumeDescriptors.delete(subagentId);
 			this.#descriptorResumeRunners.delete(subagentId);
 			this.#descriptorResumeRunnerDescriptors.delete(subagentId);
 			changed = true;
 		}
 		for (const record of this.#subagentRecords.values()) {
-			if (record.taskPathStore !== taskPathStore || !record.resumable) continue;
+			if (!record.resumable || !this.#taskPathStoreCovers(movingRoot, record.taskPathStore)) continue;
 			record.resumable = false;
 			this.#touchSubagentControl(record);
 			changed = true;

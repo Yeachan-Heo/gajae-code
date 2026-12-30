@@ -4695,6 +4695,7 @@ async function createRegisteredSession(
 		toolSession.agentOutputManager = new AgentOutputManager(getArtifactsDir, {
 			parentPrefix: options.parentTaskPrefix,
 			getArtifactOwnerToken,
+			getSessionIdentityGeneration: () => getToolSessionManager().getSessionIdentityGeneration(),
 			getAuthorizedArtifactsDirs: toolSession.getAuthorizedArtifactsDirs,
 		});
 		toolSession.getTaskPool = () => taskPool;

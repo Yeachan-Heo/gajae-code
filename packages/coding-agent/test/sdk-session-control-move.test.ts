@@ -11,6 +11,7 @@ import { createAgentSession } from "../src/sdk/session";
 import { getSessionClientControls } from "../src/sdk/session-client-controls";
 import { AuthStorage } from "../src/session/auth-storage";
 import { SessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
+import type { ToolSession } from "../src/tools";
 
 async function fixture(
 	managed: boolean | "explicit" = false,
@@ -1427,3 +1428,71 @@ test.each([
 		await env.dispose();
 	}
 }, 20_000);
+
+test("explicit transcript roundtrip rescans Task output allocation", async () => {
+	const env = await fixture("explicit", undefined, undefined, { toolNames: ["job"] });
+	const { session } = env;
+	const manager = session.sessionManager;
+	let target: SessionManager | undefined;
+	try {
+		await env.auth.set("openai", { type: "api_key", key: "transcript-roundtrip-credential" });
+		manager.appendModelChange("openai/gpt-4o-mini", "default");
+		manager.appendMessage({ role: "user", content: "transcript A", timestamp: 1 });
+		await manager.ensureOnDisk();
+		const sourceId = manager.getSessionId();
+		const sourceFile = manager.getSessionFile();
+		const sourceDir = manager.getArtifactsDir();
+		if (!sourceFile || !sourceDir) throw new Error("Expected persisted explicit transcript A");
+
+		const job = session.getToolByName("job") as unknown as
+			| { materialize?: () => Promise<{ session?: ToolSession }> }
+			| undefined;
+		if (!job?.materialize) throw new Error("Expected materialized SDK job tool");
+		const toolSession = (await job.materialize()).session;
+		const outputManager = toolSession?.agentOutputManager;
+		if (!outputManager) throw new Error("Expected SDK agent output manager");
+		expect(await outputManager.allocateBatch(["Prime"])).toEqual(["0-Prime"]);
+		await fs.mkdir(sourceDir, { recursive: true });
+		await fs.writeFile(path.join(sourceDir, "0-Prime.md"), "prime output");
+
+		target = SessionManager.create(env.cwd, SessionManager.explicitDestination(path.join(env.cwd, "sessions")));
+		target.appendModelChange("openai/gpt-4o-mini", "default");
+		target.appendMessage({
+			role: "assistant",
+			content: [{ type: "text", text: "switch target" }],
+			api: "openai-completions",
+			provider: "openai",
+			model: "gpt-4o-mini",
+			stopReason: "stop",
+			timestamp: 1,
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+		});
+		await target.flush();
+		const targetFile = target.getSessionFile();
+		if (!targetFile) throw new Error("Expected persisted explicit transcript B");
+		await target.close();
+		expect(await session.switchSession(targetFile)).toBe(true);
+		expect(manager.getSessionId()).not.toBe(sourceId);
+
+		// Another session writes into transcript A's artifact directory while this
+		// session is on B. No Task runs on B, so only the transcript generation
+		// proves that returning to A must rescan instead of reusing the cached key.
+		await fs.writeFile(path.join(sourceDir, "1-Review.md"), "existing review result");
+		expect(await session.switchSession(sourceFile)).toBe(true);
+		expect(manager.getSessionId()).toBe(sourceId);
+		expect(manager.getSessionFile()).toBe(sourceFile);
+		expect(await outputManager.allocateBatch(["Review"])).toEqual(["2-Review"]);
+		expect(await fs.readFile(path.join(sourceDir, "0-Prime.md"), "utf8")).toBe("prime output");
+		expect(await fs.readFile(path.join(sourceDir, "1-Review.md"), "utf8")).toBe("existing review result");
+	} finally {
+		await target?.close();
+		await env.dispose();
+	}
+});

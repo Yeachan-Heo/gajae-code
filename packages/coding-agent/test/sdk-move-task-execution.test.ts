@@ -96,6 +96,7 @@ interface Harness {
 		storage: "managed" | "explicit";
 		agentId: string;
 		providerSessionId?: string;
+		sessionDir?: string;
 	}): Promise<AgentSession>;
 	dispose(): Promise<void>;
 }
@@ -216,7 +217,7 @@ async function createHarness(
 					options.storage === "managed"
 						? SessionManager.managedDestination(options.cwd, root)
 						: SessionManager.explicitDestination(
-								path.join(root, `child-sessions-${options.agentId}-${children.length}`),
+								options.sessionDir ?? path.join(root, `child-sessions-${options.agentId}-${children.length}`),
 							),
 				);
 				childManager.appendMessage({
@@ -820,6 +821,182 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			expect(counts.get("A-first")).toBe(1);
 		} finally {
 			releaseChild.resolve();
+			setAgentDir(previousDir);
+			await harness.dispose();
+		}
+	}, 60_000);
+
+	it("guards an adopted explicit artifact store while a Task runs and revokes it only on move commit", async () => {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const counts = new Map<TaskLabel, number>();
+		const harness = await createHarness(async context => {
+			const label = assignmentLabel(context);
+			if (!label) return stopReply("Parent notification received.");
+			const turn = (counts.get(label) ?? 0) + 1;
+			counts.set(label, turn);
+			if (turn === 1) {
+				entered.resolve();
+				await release.promise;
+			}
+			return yieldCall(label);
+		}, "explicit");
+		const previousDir = getAgentDir();
+		const parent = harness.session.sessionManager;
+		const file = parent.getSessionFile();
+		if (!file) throw new Error("Expected an explicit transcript file");
+		const artifactsDir = file.slice(0, -6);
+		await fs.mkdir(artifactsDir, { recursive: true });
+		const store = new ArtifactManager(artifactsDir);
+		try {
+			setAgentDir(harness.root);
+			parent.adoptArtifactManager(store);
+			expect(parent.getArtifactsDir()).toBeNull();
+			const id = await admit(harness, "adopted-explicit-task", [task("A-first")]);
+			await awaitExecutionBoundary(harness, id, entered.promise);
+			await expect(parent.moveTo(harness.cwdB)).rejects.toThrow("Task output is active");
+			expect(parent.getSessionFile()).toBe(file);
+			expect(parent.getCwd()).toBe(harness.cwdA);
+			release.resolve();
+			await harness.manager.getJob(id)?.promise;
+			const completed = recordFor(harness.manager, "A-first");
+			if (!completed) throw new Error("Expected the completed adopted-store Task record");
+			expect(completed.status).toBe("completed");
+			expect(completed.resumable).toBe(true);
+			expect(completed.taskPathStore).toBe(path.resolve(artifactsDir));
+			expect(harness.manager.getResumeDescriptor(completed.subagentId)).toBeDefined();
+
+			await parent.moveTo(harness.cwdB);
+			expect(parent.getCwd()).toBe(harness.cwdB);
+			const moved = recordFor(harness.manager, "A-first");
+			if (!moved) throw new Error("Expected the moved adopted-store Task record");
+			expect(moved.resumable).toBe(false);
+			expect(harness.manager.getResumeDescriptor(completed.subagentId)).toBeUndefined();
+			expect(harness.manager.resumeSubagent(completed.subagentId, { ownerId: completed.ownerId })).toEqual({
+				ok: false,
+				reason: "context_unavailable",
+			});
+			expect(counts.get("A-first")).toBe(1);
+		} finally {
+			release.resolve();
+			parent.releaseArtifactManager(store);
+			setAgentDir(previousDir);
+			await harness.dispose();
+		}
+	}, 30_000);
+
+	it("protects a nested Task store during a parent nested move and keeps an independent sibling resumable", async () => {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const counts = new Map<TaskLabel, number>();
+		const harness = await createHarness(
+			async context => {
+				const label = assignmentLabel(context);
+				if (!label) return stopReply("Parent notification received.");
+				const turn = (counts.get(label) ?? 0) + 1;
+				counts.set(label, turn);
+				if (label === "A-first" && turn === 1) {
+					entered.resolve();
+					await release.promise;
+				}
+				return yieldCall(label);
+			},
+			"explicit",
+			`${SOURCE_ID}-parent-nested-move`,
+		);
+		const previousDir = getAgentDir();
+		try {
+			setAgentDir(harness.root);
+			const parent = harness.session.sessionManager;
+			const parentFile = parent.getSessionFile();
+			if (!parentFile) throw new Error("Expected an explicit parent transcript");
+			const parentArtifactsDir = parentFile.slice(0, -6);
+			const nested = await harness.createChild({
+				cwd: harness.cwdA,
+				storage: "explicit",
+				agentId: "0-Nested",
+				providerSessionId: `${SOURCE_ID}-nested-child`,
+				sessionDir: path.join(parentArtifactsDir, "nested"),
+			});
+			const sibling = await harness.createChild({
+				cwd: harness.cwdA,
+				storage: "explicit",
+				agentId: "0-Sibling",
+				providerSessionId: `${SOURCE_ID}-sibling-child`,
+				sessionDir: `${parentArtifactsDir}-sibling`,
+			});
+
+			const nestedJob = await admitFrom(nested, "nested-active", [task("A-first")]);
+			await awaitExecutionBoundary(harness, nestedJob, entered.promise);
+			await expect(parent.moveTo(harness.cwdB)).rejects.toThrow("Task output is active");
+			expect(parent.getCwd()).toBe(harness.cwdA);
+			expect(parent.getSessionFile()).toBe(parentFile);
+			release.resolve();
+			await harness.manager.getJob(nestedJob)?.promise;
+			const nestedRecord = recordFor(harness.manager, "A-first");
+			if (!nestedRecord) throw new Error("Expected the nested Task record");
+			const nestedStore = nestedRecord.taskPathStore;
+			if (!nestedStore) throw new Error("Expected a path-backed nested Task store");
+			expect(path.relative(parentArtifactsDir, nestedStore).startsWith("..")).toBe(false);
+
+			const siblingJob = await admitFrom(sibling, "sibling-completed", [task("A-queued")]);
+			await harness.manager.getJob(siblingJob)?.promise;
+			const siblingRecord = recordFor(harness.manager, "A-queued");
+			if (!siblingRecord) throw new Error("Expected the independent sibling Task record");
+			const siblingStore = siblingRecord.taskPathStore;
+			if (!siblingStore) throw new Error("Expected a path-backed sibling Task store");
+			expect(siblingStore.startsWith(parentArtifactsDir)).toBe(true);
+			expect(path.relative(parentArtifactsDir, siblingStore).startsWith("..")).toBe(true);
+			expect(nestedRecord.status).toBe("completed");
+			expect(nestedRecord.resumable).toBe(true);
+			expect(siblingRecord.status).toBe("completed");
+			expect(siblingRecord.resumable).toBe(true);
+			expect(harness.manager.getResumeDescriptor(nestedRecord.subagentId)).toBeDefined();
+			expect(harness.manager.getResumeDescriptor(siblingRecord.subagentId)).toBeDefined();
+
+			const duringMove: unknown[] = [];
+			const probeMove = parent.registerBeforeMoveListener(() => {
+				try {
+					harness.manager.register("task", "nested-registration-probe", async () => "unexpected", {
+						taskPathStore: nestedStore,
+					});
+					duringMove.push({ registration: "allowed" });
+				} catch (error) {
+					duringMove.push({ registration: error instanceof Error ? error.message : String(error) });
+				}
+				duringMove.push({
+					resume: harness.manager.resumeSubagent(nestedRecord.subagentId, { ownerId: nestedRecord.ownerId }),
+				});
+			});
+			try {
+				await parent.moveTo(harness.cwdB);
+			} finally {
+				probeMove();
+			}
+			expect(duringMove).toEqual([
+				{ registration: "Session Task output paths are moving." },
+				{ resume: { ok: false, reason: "resume_failed" } },
+			]);
+			expect(parent.getCwd()).toBe(harness.cwdB);
+
+			const movedNested = recordFor(harness.manager, "A-first");
+			expect(movedNested?.resumable).toBe(false);
+			expect(harness.manager.getResumeDescriptor(nestedRecord.subagentId)).toBeUndefined();
+			expect(harness.manager.resumeSubagent(nestedRecord.subagentId, { ownerId: nestedRecord.ownerId })).toEqual({
+				ok: false,
+				reason: "context_unavailable",
+			});
+			const movedSibling = recordFor(harness.manager, "A-queued");
+			expect(movedSibling?.resumable).toBe(true);
+			expect(harness.manager.getResumeDescriptor(siblingRecord.subagentId)).toBeDefined();
+			const resumed = harness.manager.resumeSubagent(siblingRecord.subagentId, { ownerId: siblingRecord.ownerId });
+			expect(resumed.ok).toBe(true);
+			await harness.manager.waitForAll();
+			expect(recordFor(harness.manager, "A-queued")?.status).toBe("completed");
+			expect(counts.get("A-queued")).toBe(2);
+			expect(counts.get("A-first")).toBe(1);
+		} finally {
+			release.resolve();
 			setAgentDir(previousDir);
 			await harness.dispose();
 		}

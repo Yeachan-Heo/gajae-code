@@ -29,11 +29,18 @@ export class AgentOutputManager {
 	#nextId = 0;
 	#syncedKey: string | undefined;
 	#syncedOwnerToken: symbol | undefined;
-	#inFlightScan?: { key: string; ownerToken: symbol | undefined; next: Promise<number> };
+	#syncedSessionIdentityGeneration: number | undefined;
+	#inFlightScan?: {
+		key: string;
+		ownerToken: symbol | undefined;
+		sessionIdentityGeneration: number | undefined;
+		next: Promise<number>;
+	};
 	readonly #getArtifactsDir: () => string | null;
 	readonly #parentPrefix: string | undefined;
 	readonly #getAuthorizedArtifactsDirs: (() => readonly string[]) | undefined;
 	readonly #getArtifactOwnerToken: (() => symbol) | undefined;
+	readonly #getSessionIdentityGeneration: (() => number) | undefined;
 
 	constructor(
 		getArtifactsDir: () => string | null,
@@ -41,12 +48,14 @@ export class AgentOutputManager {
 			parentPrefix?: string;
 			getAuthorizedArtifactsDirs?: () => readonly string[];
 			getArtifactOwnerToken?: () => symbol;
+			getSessionIdentityGeneration?: () => number;
 		},
 	) {
 		this.#getArtifactsDir = getArtifactsDir;
 		this.#parentPrefix = options?.parentPrefix;
 		this.#getAuthorizedArtifactsDirs = options?.getAuthorizedArtifactsDirs;
 		this.#getArtifactOwnerToken = options?.getArtifactOwnerToken;
+		this.#getSessionIdentityGeneration = options?.getSessionIdentityGeneration;
 	}
 
 	#currentDirs(): string[] {
@@ -60,18 +69,35 @@ export class AgentOutputManager {
 		return dirs;
 	}
 
-	// Share one scan per active root set. Re-read the roots after every await,
-	// then reserve synchronously. A move must never lower the in-memory cursor.
+	// Share one scan per active artifact authority (roots, owner token, and
+	// transcript generation). Re-read them after every await, then reserve
+	// synchronously. A move must never lower the in-memory cursor.
 	async #withSynced<T>(reserve: () => T): Promise<T> {
 		for (;;) {
 			const dirs = this.#currentDirs();
 			const key = JSON.stringify(dirs);
 			const ownerToken = this.#getArtifactOwnerToken?.();
-			if (this.#syncedKey === key && this.#syncedOwnerToken === ownerToken) return reserve();
+			const sessionIdentityGeneration = this.#getSessionIdentityGeneration?.();
+			if (
+				this.#syncedKey === key &&
+				this.#syncedOwnerToken === ownerToken &&
+				this.#syncedSessionIdentityGeneration === sessionIdentityGeneration
+			)
+				return reserve();
 			this.#syncedKey = undefined;
 			this.#syncedOwnerToken = undefined;
-			if (this.#inFlightScan?.key !== key || this.#inFlightScan.ownerToken !== ownerToken) {
-				this.#inFlightScan = { key, ownerToken, next: this.#scanExistingOutputs(dirs) };
+			this.#syncedSessionIdentityGeneration = undefined;
+			if (
+				this.#inFlightScan?.key !== key ||
+				this.#inFlightScan.ownerToken !== ownerToken ||
+				this.#inFlightScan.sessionIdentityGeneration !== sessionIdentityGeneration
+			) {
+				this.#inFlightScan = {
+					key,
+					ownerToken,
+					sessionIdentityGeneration,
+					next: this.#scanExistingOutputs(dirs),
+				};
 			}
 			const scan = this.#inFlightScan;
 			try {
@@ -80,6 +106,7 @@ export class AgentOutputManager {
 					this.#nextId = Math.max(this.#nextId, next);
 					this.#syncedKey = key;
 					this.#syncedOwnerToken = ownerToken;
+					this.#syncedSessionIdentityGeneration = sessionIdentityGeneration;
 				}
 			} finally {
 				if (this.#inFlightScan === scan) this.#inFlightScan = undefined;
@@ -157,6 +184,7 @@ export class AgentOutputManager {
 		this.#nextId = 0;
 		this.#syncedKey = undefined;
 		this.#syncedOwnerToken = undefined;
+		this.#syncedSessionIdentityGeneration = undefined;
 		this.#inFlightScan = undefined;
 	}
 }
