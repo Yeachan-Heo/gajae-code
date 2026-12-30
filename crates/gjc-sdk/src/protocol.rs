@@ -1284,10 +1284,11 @@ pub mod capabilities {
 	/// Legacy inherited context installation on the owning connection. Retained
 	/// for older brokers' frame validation but no longer advertised by hosts.
 	pub const INHERITED_CONTEXT_INSTALL_V1: &str = "inherited_context_install_v1";
-	/// Versioned inherited context installation carrying explicit
-	/// process-execution authority, hosted lineage, sealed runtime credential
-	/// handoff, and client-only capability filtering. Advertised only with a
-	/// live raw frame consumer.
+	/// Versioned inherited context installation.
+	///
+	/// Carries explicit process-execution authority, hosted lineage, sealed
+	/// runtime credential handoff, and client-only capability filtering.
+	/// Advertised only with a live raw frame consumer.
 	pub const INHERITED_CONTEXT_INSTALL_V2: &str = "inherited_context_install_v2";
 }
 

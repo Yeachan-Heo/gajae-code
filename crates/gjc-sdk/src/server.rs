@@ -2509,7 +2509,7 @@ async fn handle_conn(ws: ConnectionWebSocket, state: Arc<ServerState>, cancel: C
 				.capabilities
 				.push(capabilities::SESSION_RELEASE_IDLE_V1.into());
 		}
-			hello.capabilities.extend([
+		hello.capabilities.extend([
 			capabilities::PARENT_CAPABILITY_VERIFY_V1.to_owned(),
 			capabilities::INHERITED_CONTEXT_INSTALL_V2.to_owned(),
 			capabilities::TURN_PROMPT_CORRELATION_V1.to_owned(),
@@ -3262,8 +3262,8 @@ fn valid_inherited_context(value: &serde_json::Value) -> bool {
 				.is_some_and(valid_sealed_runtime_auth),
 			_ => false,
 		} && value
-			.get("requireProjectMcpOptIn")
-			.is_none_or(|value| value.as_bool() == Some(true))
+		.get("requireProjectMcpOptIn")
+		.is_none_or(|value| value.as_bool() == Some(true))
 		&& value.get("authStore").is_some_and(hex_locator)
 		&& match auth {
 			Some("persisted") => value
@@ -3276,8 +3276,8 @@ fn valid_inherited_context(value: &serde_json::Value) -> bool {
 			}),
 			_ => false,
 		} && value
-			.get("enableMcpAutoload")
-			.is_some_and(serde_json::Value::is_boolean)
+		.get("enableMcpAutoload")
+		.is_some_and(serde_json::Value::is_boolean)
 		&& value
 			.get("agentDir")
 			.and_then(serde_json::Value::as_str)
