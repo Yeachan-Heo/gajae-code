@@ -752,6 +752,9 @@ function Test-LegacyDaemonStopResultsRetired {
             $after = $result.after
             if ($null -eq $after -or $after.kind -ne $result.kind) { return $false }
             if ($after.health -ne "stopped" -and $after.health -ne "not_configured") { return $false }
+            if ($after.configured -eq $false -or $after.health -eq "not_configured") {
+                if (-not (Test-DaemonOwnerStateAbsent -Kind $kind)) { return $false }
+            }
             continue
         }
         if ($result.ok -ne $false) { return $false }
@@ -760,6 +763,7 @@ function Test-LegacyDaemonStopResultsRetired {
             if ($phase.kind -ne $result.kind -or $phase.configured -ne $false -or $phase.health -ne "not_configured") { return $false }
             if ($phase.PSObject.Properties.Name -contains "pid" -or $phase.PSObject.Properties.Name -contains "ownerId") { return $false }
         }
+        if (-not (Test-DaemonOwnerStateAbsent -Kind $kind)) { return $false }
     }
     foreach ($kind in "telegram", "discord", "slack") {
         if (-not $seen.ContainsKey($kind)) { return $false }
@@ -818,6 +822,9 @@ function Test-LegacyStopSafeWithoutRecovery {
             $seen[[string]$status.kind] = $true
             if ($status.health -ne "not_configured" -and $status.health -ne "stopped") {
                 return $false
+            }
+            if ($status.configured -eq $false -or $status.health -eq "not_configured") {
+                if (-not (Test-DaemonOwnerStateAbsent -Kind ([string]$status.kind))) { return $false }
             }
         }
         foreach ($kind in "telegram", "discord", "slack") {
@@ -1229,6 +1236,56 @@ function Get-RecoveryIntentPath {
     }
     $agentDir = [System.IO.Path]::GetFullPath($agentDir)
     return (Join-Path (Join-Path $agentDir "notifications") "notification-recovery-intent.json")
+}
+
+function Get-RecoveryAgentDir {
+    $intentPath = Get-RecoveryIntentPath
+    $notificationsDir = Split-Path -Parent $intentPath
+    return (Split-Path -Parent $notificationsDir)
+}
+
+# v0.24.1 reports configured:false/not_configured without inspecting daemon
+# owner state, so absence of that state is the only retirement proof available.
+function Test-DaemonOwnerStateAbsent {
+    param(
+        [string]$Kind
+    )
+    try {
+        $agentDir = Get-RecoveryAgentDir
+        if ($Kind -eq "telegram") {
+            $dir = Join-Path $agentDir "notifications"
+            $paths = @(
+                (Join-Path $dir "telegram-daemon.lock"),
+                (Join-Path $dir "telegram-daemon.state.json"),
+                (Join-Path $dir "telegram-daemon.ownership")
+            )
+        } elseif ($Kind -eq "discord" -or $Kind -eq "slack") {
+            $dir = Join-Path (Join-Path (Join-Path $agentDir "sdk") "daemons") $Kind
+            $paths = @(
+                (Join-Path $dir "owner.lock"),
+                (Join-Path $dir "state.json")
+            )
+        } else {
+            return $false
+        }
+        foreach ($path in $paths) {
+            if (Test-Path -LiteralPath $path -ErrorAction Stop) { return $false }
+            if ([System.IO.File]::Exists($path) -or [System.IO.Directory]::Exists($path)) { return $false }
+            $check = Split-Path -Parent $path
+            while ($check) {
+                if (Test-Path -LiteralPath $check -ErrorAction Stop) {
+                    $item = Get-Item -LiteralPath $check -Force -ErrorAction Stop
+                    if ($item -isnot [System.IO.DirectoryInfo]) { return $false }
+                }
+                $parent = Split-Path -Parent $check
+                if (-not $parent -or $parent -eq $check) { break }
+                $check = $parent
+            }
+        }
+        return $true
+    } catch {
+        return $false
+    }
 }
 
 function Write-RecoveryIntentDirectly {

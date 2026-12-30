@@ -315,12 +315,20 @@ describe.skipIf(!powershell)("install.ps1 binary publish", () => {
 
 	test("legacy pre-publish stop accepts only structured unconfigured-provider failures", async () => {
 		const dir = await makeDir();
+		const agentDir = path.join(dir, "agent");
 		const script = [
 			`$ast = [System.Management.Automation.Language.Parser]::ParseFile('${installPs1Path}', [ref]$null, [ref]$null)`,
-			"$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-LegacyDaemonStopOnlyUnconfigured' }, $true)",
-			"Invoke-Expression $fn.Extent.Text",
+			"$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-DaemonOwnerStateAbsent' }, $true); Invoke-Expression $fn.Extent.Text",
+			"$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-LegacyDaemonStopResultsRetired' }, $true); Invoke-Expression $fn.Extent.Text",
+			"$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-LegacyDaemonStopOnlyUnconfigured' }, $true); Invoke-Expression $fn.Extent.Text",
+			"$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-LegacyDaemonStopSuccess' }, $true); Invoke-Expression $fn.Extent.Text",
+			"function Get-RecoveryAgentDir { return $env:GJC_TEST_AGENT_DIR }",
 			"$json = Get-Content -Raw $env:GJC_TEST_STOP_JSON",
-			"if (Test-LegacyDaemonStopOnlyUnconfigured -StopOutput $json) { 'ACCEPT' } else { 'REJECT' }",
+			"if ($env:GJC_TEST_STOP_MODE -eq 'success') {",
+			"  if (Test-LegacyDaemonStopSuccess -StopOutput $json) { 'ACCEPT' } else { 'REJECT' }",
+			"} else {",
+			"  if (Test-LegacyDaemonStopOnlyUnconfigured -StopOutput $json) { 'ACCEPT' } else { 'REJECT' }",
+			"}",
 		].join("\n");
 		const runtime = {
 			mode: "compiled",
@@ -367,7 +375,7 @@ describe.skipIf(!powershell)("install.ps1 binary publish", () => {
 		];
 		const unconfiguredJson = path.join(dir, "unconfigured.json");
 		await Bun.write(unconfiguredJson, JSON.stringify(envelope(unconfiguredResults)));
-		const unconfigured = await runPowershell(script, { GJC_TEST_STOP_JSON: unconfiguredJson });
+		const unconfigured = await runPowershell(script, { GJC_TEST_STOP_JSON: unconfiguredJson, GJC_TEST_AGENT_DIR: agentDir });
 		expect(unconfigured.stdout).toContain("ACCEPT");
 
 		const configuredJson = path.join(dir, "configured.json");
@@ -381,17 +389,68 @@ describe.skipIf(!powershell)("install.ps1 binary publish", () => {
 				]),
 			),
 		);
-		const configured = await runPowershell(script, { GJC_TEST_STOP_JSON: configuredJson });
+		const configured = await runPowershell(script, { GJC_TEST_STOP_JSON: configuredJson, GJC_TEST_AGENT_DIR: agentDir });
 		expect(configured.stdout).toContain("REJECT");
 
 		const missingJson = path.join(dir, "missing.json");
 		await Bun.write(missingJson, JSON.stringify(envelope(unconfiguredResults.slice(0, 2))));
-		const missing = await runPowershell(script, { GJC_TEST_STOP_JSON: missingJson });
+		const missing = await runPowershell(script, { GJC_TEST_STOP_JSON: missingJson, GJC_TEST_AGENT_DIR: agentDir });
 		expect(missing.stdout).toContain("REJECT");
 
 		const unknownCodeJson = path.join(dir, "unknown-code.json");
 		await Bun.write(unknownCodeJson, JSON.stringify(envelope(unconfiguredResults, "operation_failed")));
-		const unknownCode = await runPowershell(script, { GJC_TEST_STOP_JSON: unknownCodeJson });
+		const unknownCode = await runPowershell(script, { GJC_TEST_STOP_JSON: unknownCodeJson, GJC_TEST_AGENT_DIR: agentDir });
 		expect(unknownCode.stdout).toContain("REJECT");
+
+		const statePath = path.join(agentDir, "sdk", "daemons", "discord", "state.json");
+		await fs.mkdir(path.dirname(statePath), { recursive: true });
+		await Bun.write(
+			statePath,
+			JSON.stringify({
+				version: 1,
+				kind: "discord",
+				pid: process.pid,
+				ownerId: "old-owner",
+				identity: "old-identity",
+				incarnation: "unavailable",
+				startedAt: 1,
+				heartbeatAt: 1,
+				transportHealthy: false,
+			}),
+		);
+		const ambiguous = await runPowershell(script, {
+			GJC_TEST_STOP_JSON: unconfiguredJson,
+			GJC_TEST_AGENT_DIR: agentDir,
+		});
+		expect(ambiguous.stdout).toContain("REJECT");
+
+		await Bun.write(statePath, "{not-json");
+		const malformed = await runPowershell(script, {
+			GJC_TEST_STOP_JSON: unconfiguredJson,
+			GJC_TEST_AGENT_DIR: agentDir,
+		});
+		expect(malformed.stdout).toContain("REJECT");
+
+		const successResults = [
+			result("telegram", true, status("telegram", true, "stopped"), status("telegram", true, "stopped")),
+			result("discord", true, status("discord", false, "not_configured"), status("discord", false, "not_configured")),
+			result("slack", true, status("slack", false, "not_configured"), status("slack", false, "not_configured")),
+		];
+		const successJson = path.join(dir, "success.json");
+		await Bun.write(successJson, JSON.stringify(successResults));
+		const successWithState = await runPowershell(script, {
+			GJC_TEST_STOP_JSON: successJson,
+			GJC_TEST_AGENT_DIR: agentDir,
+			GJC_TEST_STOP_MODE: "success",
+		});
+		expect(successWithState.stdout).toContain("REJECT");
+
+		const cleanAgentDir = path.join(dir, "clean-agent");
+		const cleanSuccess = await runPowershell(script, {
+			GJC_TEST_STOP_JSON: successJson,
+			GJC_TEST_AGENT_DIR: cleanAgentDir,
+			GJC_TEST_STOP_MODE: "success",
+		});
+		expect(cleanSuccess.stdout).toContain("ACCEPT");
 	}, 60_000);
 });

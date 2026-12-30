@@ -253,6 +253,10 @@ describe("install.ps1 Windows PowerShell 5.1 compatibility", () => {
 		expect(prePublish).toContain("Test-OptOutAwareRuntime -ExePath $InstalledPath");
 		expect(prePublish).toContain("Test-OptOutAwareRuntime -ExePath $installed");
 		expect(prePublish).toContain("update update-recovery --retire-only");
+		const safeStart = installer.indexOf("function Test-LegacyStopSafeWithoutRecovery");
+		const safeEnd = installer.indexOf("function Invoke-PrePublishRetirement", safeStart);
+		expect(installer.slice(safeStart, safeEnd)).toContain("Test-DaemonOwnerStateAbsent");
+		expect(installer).toContain("function Test-DaemonOwnerStateAbsent");
 	});
 
 	test.skipIf(!pwsh)("parses without syntax errors under PowerShell", async () => {

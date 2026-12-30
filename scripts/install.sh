@@ -752,6 +752,9 @@ legacy_daemon_status_is_inactive() {
     [ "$kind_count" -eq 3 ] || return 1
     for kind in telegram discord slack; do
         printf '%s' "$compact" | grep -q "\"kind\":\"${kind}\"" || return 1
+        if printf '%s' "$compact" | grep -q "\"kind\":\"${kind}\",\"configured\":false"; then
+            daemon_owner_state_absent_for_kind "$kind" || return 1
+        fi
     done
     remaining=$(printf '%s' "$compact" | sed 's/"health":"not_configured"//g; s/"health":"stopped"//g')
     if printf '%s' "$remaining" | grep -q '"health":"'; then
@@ -785,6 +788,7 @@ legacy_daemon_stop_result_is_inactive() {
                 if (substr(after, 1, length(prefix)) != prefix) exit 1
                 tail = substr(after, length(prefix) + 1)
                 if (tail !~ /^(true|false),"health":"(stopped|not_configured)"/) exit 1
+                if (tail ~ /^false,/ || tail ~ /"health":"not_configured"/) exit 2
                 exit 0
             }
             if (substr(rest, 1, length(okFalse)) == okFalse) {
@@ -798,10 +802,22 @@ legacy_daemon_stop_result_is_inactive() {
                 if (substr(after, 1, length(expected)) != expected) exit 1
                 if (before ~ /^[^}]*"pid":/ || before ~ /^[^}]*"ownerId":/) exit 1
                 if (after ~ /^[^}]*"pid":/ || after ~ /^[^}]*"ownerId":/) exit 1
-                exit 0
+                exit 2
             }
             exit 1
         }'
+}
+
+# Exit 2 marks an unconfigured projection, which cannot expose a live or
+# ambiguous owner; prove absence of persisted owner/lock/state for that kind.
+legacy_daemon_stop_result_is_retired() {
+    result_status=0
+    legacy_daemon_stop_result_is_inactive "$1" "$2" || result_status=$?
+    case "$result_status" in
+        0) return 0 ;;
+        2) daemon_owner_state_absent_for_kind "$2" ;;
+        *) return 1 ;;
+    esac
 }
 
 legacy_daemon_stop_success_verified() {
@@ -813,7 +829,7 @@ legacy_daemon_stop_success_verified() {
     action_count=$(printf '%s' "$compact" | grep -o '"action":"stop"' | wc -l | tr -d ' ')
     [ "$action_count" -eq 3 ] || return 1
     for kind in telegram discord slack; do
-        legacy_daemon_stop_result_is_inactive "$1" "$kind" || return 1
+        legacy_daemon_stop_result_is_retired "$1" "$kind" || return 1
     done
     return 0
 }
@@ -830,7 +846,7 @@ legacy_daemon_stop_only_unconfigured_failures() {
     action_count=$(printf '%s' "$compact" | grep -o '"action":"stop"' | wc -l | tr -d ' ')
     [ "$action_count" -eq 3 ] || return 1
     for kind in telegram discord slack; do
-        legacy_daemon_stop_result_is_inactive "$1" "$kind" || return 1
+        legacy_daemon_stop_result_is_retired "$1" "$kind" || return 1
     done
     return 0
 }
@@ -924,6 +940,12 @@ run_pre_publish_retirement() {
             printf '%s\n' "$stop_output" >&2
             return 1
         fi
+        for kind in telegram discord slack; do
+            daemon_owner_state_absent_for_kind "$kind" || {
+                printf '%s\n' "$stop_output" >&2
+                return 1
+            }
+        done
     fi
     return 0
 }
@@ -1250,6 +1272,63 @@ recovery_intent_path() {
         agent_dir=$(normalize_absolute_path "${home_dir%/}/${config_name}/agent")
     fi
     printf '%s/notifications/notification-recovery-intent.json' "$agent_dir"
+}
+
+recovery_agent_dir() {
+    intent_file=$(recovery_intent_path) || return 1
+    case "$intent_file" in
+        */notifications/notification-recovery-intent.json)
+            printf '%s' "${intent_file%/notifications/notification-recovery-intent.json}"
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+# Absence must also be provable: an unreadable or non-directory path on the way
+# to owner state cannot be reported as "no state".
+daemon_state_path_is_absent() {
+    state_path="$1"
+    if [ -e "$state_path" ] || [ -L "$state_path" ]; then
+        return 1
+    fi
+    check_dir=$(dirname "$state_path")
+    while [ "$check_dir" != "/" ] && [ "$check_dir" != "." ]; do
+        if [ -e "$check_dir" ] || [ -L "$check_dir" ]; then
+            if [ ! -d "$check_dir" ] || [ ! -r "$check_dir" ] || [ ! -x "$check_dir" ]; then
+                return 1
+            fi
+        fi
+        parent_dir=$(dirname "$check_dir")
+        [ "$parent_dir" = "$check_dir" ] && break
+        check_dir="$parent_dir"
+    done
+    return 0
+}
+
+# v0.24.1 reports configured:false/not_configured without inspecting daemon
+# owner state, so absence of that state is the only retirement proof available.
+daemon_owner_state_absent_for_kind() {
+    state_kind="$1"
+    agent_dir=$(recovery_agent_dir) || return 1
+    case "$state_kind" in
+        telegram)
+            for state_path in \
+                "$agent_dir/notifications/telegram-daemon.lock" \
+                "$agent_dir/notifications/telegram-daemon.state.json" \
+                "$agent_dir/notifications/telegram-daemon.ownership"; do
+                daemon_state_path_is_absent "$state_path" || return 1
+            done
+            ;;
+        discord|slack)
+            for state_path in \
+                "$agent_dir/sdk/daemons/$state_kind/owner.lock" \
+                "$agent_dir/sdk/daemons/$state_kind/state.json"; do
+                daemon_state_path_is_absent "$state_path" || return 1
+            done
+            ;;
+        *) return 1 ;;
+    esac
+    return 0
 }
 
 # Persist the durable marker directly for base-era installed runtimes that
