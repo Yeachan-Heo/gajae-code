@@ -366,7 +366,10 @@ export async function hasSiblingTaskArtifactOwnerTranscript(
 			if (!verifyManagedDirectory(pathname, authorityRoot, stat)) return true;
 			if (entry.name.startsWith("v2-") && !parseV2ScopeBinding(storage, pathname, entry.name)) return true;
 			const names = fs.readdirSync(pathname).sort();
-			if (gcFence && pathname === path.dirname(transcriptPath)) gcFence.observeScope(names);
+			if (gcFence && pathname === path.dirname(transcriptPath)) {
+				if (totalManagedEntries + names.length > MAX_TRANSCRIPTS) return true;
+				gcFence.observeScope(names, transcriptPath);
+			}
 			if (names.some(name => name.startsWith(MANAGED_PROTOCOL_DIRECTORY) && name !== MANAGED_PROTOCOL_DIRECTORY))
 				return true;
 			totalManagedEntries += names.length;

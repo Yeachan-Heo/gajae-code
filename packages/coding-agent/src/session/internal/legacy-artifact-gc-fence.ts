@@ -34,6 +34,16 @@ export class LegacyArtifactGcFence {
 	#reason?: Refusal;
 	#replaying = false;
 	#retirementPending = false;
+	#reserved = false;
+
+	reserveSibling(): void {
+		this.#reserved = true;
+		this.protectRetirementFiles();
+	}
+
+	get reserved(): boolean {
+		return this.#reserved;
+	}
 	#plan?: ManagedGcArtifactPlan;
 	/** Installed only after complete authenticated discovery of a missing workspace. */
 	verifyHistoricalAbsence?: () => void;
@@ -61,18 +71,27 @@ export class LegacyArtifactGcFence {
 
 	/** v1 omitted the random GC detach name. Managed deletion can take over
 	 * either version and uses its own attempt names. Observe, never follow. */
-	observeScope(names: readonly string[]): void {
+	observeScope(names: readonly string[], transcriptPath?: string): void {
 		if (!this.#replaying || this.#reason) return;
 		for (const name of names) {
 			const base = name.toLowerCase().replace(/\.removing$/u, "");
+			const managed = /^\.gjc-delete-[0-9a-f]{64}-artifacts-\d+$/u.test(base);
+			const planned = this.#plan?.directory;
+			if (!managed && planned && transcriptPath && name !== path.basename(transcriptPath, ".jsonl")) {
+				const other = fs.lstatSync(path.join(path.dirname(transcriptPath), name), {
+					bigint: true,
+					throwIfNoEntry: false,
+				});
+				if (other?.isDirectory() && String(other.dev) === planned.dev && String(other.ino) === planned.ino) {
+					this.#reason = "artifact_quarantine_retained";
+					return;
+				}
+			}
 			if (base === this.#plan?.quarantineName) {
 				this.#reason = "artifact_quarantine_retained";
 				return;
 			}
-			if (
-				(!this.#plan && GC_ARTIFACT_QUARANTINE_NAME.test(base)) ||
-				/^\.gjc-delete-[0-9a-f]{64}-artifacts-\d+$/u.test(base)
-			) {
+			if ((!this.#plan && GC_ARTIFACT_QUARANTINE_NAME.test(base)) || managed) {
 				this.#reason = "artifact_quarantine_unattributed";
 				return;
 			}

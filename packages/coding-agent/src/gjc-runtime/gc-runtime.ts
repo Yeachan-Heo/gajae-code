@@ -34,6 +34,7 @@ import { SessionIndex } from "../sdk/broker/session-index";
 import { UnsupportedStateVersionError } from "../sdk/broker/state-version";
 import {
 	MANAGED_INTERNAL_DIRECTORY,
+	MANAGED_RECEIPTS_DIRECTORY,
 	MANAGED_SESSION_BINDING_FILE,
 	type ManagedScope,
 	resolveManagedScope,
@@ -64,6 +65,7 @@ import {
 	type SessionRetirementContinuation,
 	type SessionRetirementOutcome,
 } from "../session/session-retirement";
+import { SESSION_STAGING_DIRNAME } from "../session/session-staging-paths";
 import { FileSessionStorage } from "../session/session-storage";
 import { parseFirstJsonlLine } from "../session/session-transcript-header";
 import {
@@ -1267,12 +1269,31 @@ async function walkGcDiskTranscripts(input: {
 			continue;
 		}
 		// A renamed managed scope must not silently become a legacy directory.
-		const unverifiedScope =
-			!/^v2-[a-z2-7]{52}$/u.test(path.basename(directory)) &&
-			files.some(entry => {
-				const name = entry.name.toLowerCase();
-				return name === MANAGED_INTERNAL_DIRECTORY || name === MANAGED_SESSION_BINDING_FILE;
-			});
+		const managed = /^v2-[a-z2-7]{52}$/u.test(projectDir.name);
+		let unverifiedScope = files.some(entry => {
+			const name = entry.name.toLowerCase();
+			return (
+				(name.startsWith(MANAGED_INTERNAL_DIRECTORY) && (!managed || entry.name !== MANAGED_INTERNAL_DIRECTORY)) ||
+				(!managed && name === MANAGED_SESSION_BINDING_FILE)
+			);
+		});
+		if (managed && !unverifiedScope) {
+			const internal = files.find(entry => entry.name === MANAGED_INTERNAL_DIRECTORY);
+			if (!internal?.isDirectory() || internal.isSymbolicLink()) unverifiedScope = true;
+			else
+				try {
+					const roles = await fsp.readdir(path.join(directory, MANAGED_INTERNAL_DIRECTORY), {
+						withFileTypes: true,
+					});
+					unverifiedScope = roles.some(
+						role =>
+							role.name.toLowerCase().startsWith(MANAGED_RECEIPTS_DIRECTORY) &&
+							(role.name !== MANAGED_RECEIPTS_DIRECTORY || !role.isDirectory()),
+					);
+				} catch {
+					unverifiedScope = true;
+				}
+		}
 		for (const file of files) {
 			if (!file.name.endsWith(".jsonl") || !file.isFile() || file.isSymbolicLink()) continue;
 			const transcriptPath = path.join(directory, file.name);
@@ -1303,13 +1324,14 @@ async function discoverGcDiskTranscripts(sessionsRoot: string, errors: GcDiskErr
 			if (
 				unverifiedScope ||
 				sibling.startsWith(".gjc-delete-") ||
+				sibling === SESSION_STAGING_DIRNAME ||
 				sibling === MANAGED_INTERNAL_DIRECTORY ||
 				sibling === MANAGED_SESSION_BINDING_FILE ||
 				sibling === "." ||
 				sibling === ".." ||
 				!sibling
 			)
-				fence.protectRetirementFiles();
+				fence.reserveSibling();
 			const artifacts = await measureGcDiskTree(transcriptPath.slice(0, -".jsonl".length), fence);
 			transcripts.push({
 				fence,
@@ -1415,11 +1437,30 @@ async function runGcDiskSessions(input: {
 			});
 			// Use only a complete discovery. Re-resolve the binding before each
 			// action, even if the lexical cwd in an old header no longer exists.
+			const plannedDirectories = new Map<string, string>();
+			for (const { scope, receipt } of journals) {
+				const identity = receipt.artifactPlan?.directory;
+				if (identity)
+					plannedDirectories.set(
+						`${identity.dev}:${identity.ino}`,
+						path.relative(scope.sessionsRoot, receipt.transcriptPath),
+					);
+			}
 			const directRoot =
 				historicalChecks.size > 0 && path.resolve(surface.root) === (await fsp.realpath(surface.root));
 			for (const transcript of transcripts) {
 				const name = path.relative(surface.root, transcript.directory);
 				transcript.canonicalWorkspace = canonicalWorkspaces.get(name);
+				if (plannedDirectories.size && !transcript.fence.reserved) {
+					try {
+						const sibling = await fsp.lstat(transcript.path.slice(0, -".jsonl".length), { bigint: true });
+						const target = plannedDirectories.get(`${sibling.dev}:${sibling.ino}`);
+						if (target !== undefined && target !== path.relative(surface.root, transcript.path))
+							transcript.fence.reserveSibling();
+					} catch (error) {
+						if (!isEnoent(error)) transcript.fence.reserveSibling();
+					}
+				}
 				if (directRoot) transcript.fence.verifyHistoricalAbsence = historicalChecks.get(name);
 			}
 			// Filesystem aliases can still reach the same file after a spelling

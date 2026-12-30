@@ -328,6 +328,7 @@ async function planSessionRetirement(
 		partialReceipt
 			? { kind: "cleanup_pending", reason, gcContinuationReceipt: partialReceipt }
 			: { kind: "kept", reason };
+	if (guard.reserved) return { kind: "kept", reason: "retirement_journal_protected" };
 	if (formatReason && !ownerLocator) return { kind: "kept", reason: formatReason };
 	// A replacement transcript without a locator must not bypass a prior
 	// owner's journal or a failed discovery by taking the ordinary delete path.

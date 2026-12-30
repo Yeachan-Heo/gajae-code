@@ -4364,7 +4364,7 @@ async function publishRetirementState(
 					let count = 0;
 					for (let entry = directory.readSync(); entry; entry = directory.readSync()) {
 						if (++count > MANAGED_ARTIFACT_MAX_FILES) managedGcJournalCapacity();
-						fence.observeScope([entry.name]);
+						fence.observeScope([entry.name], receipt.transcriptPath);
 						if (fence.reason) throw new Error(fence.reason);
 					}
 				} finally {
