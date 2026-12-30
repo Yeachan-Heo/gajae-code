@@ -2260,6 +2260,11 @@ export async function acquireDaemonOwnership(input: {
 	const transition = await acquireTransitionLock({ fs: fsImpl, path: paths.steal, pidAlive, pidIncarnation });
 	if (!transition) return { acquired: false, attached: false, provisional: true };
 	try {
+		// Serialize with installer retirement: recheck the fence *under* the transition
+		// lock, not only before it, so a startup paused between the first check and
+		// lock acquisition cannot publish ownership after an intent was persisted.
+		if (await isDaemonStartupFenced(input.settings.getAgentDir()))
+			return { acquired: false, attached: false, blocked: true };
 		const recheckedSnapshot = await readOwnerFreshnessSnapshot({ settings: input.settings, fs: fsImpl });
 		const rechecked = recheckedSnapshot.state;
 		const recheckedLock = await readOwnershipLock(fsImpl, paths.lock);
@@ -2410,6 +2415,8 @@ export async function renewDaemonHeartbeat(input: {
 	sleep?: (ms: number) => Promise<void>;
 	stealRetries?: number;
 	stealRetryDelayMs?: number;
+	/** Captured recovery-restart grant for the daemon child's own ready publication. */
+	recoveryRestartAuthorized?: boolean;
 }): Promise<boolean> {
 	const fsImpl = input.fs ?? nodeFs;
 	const paths = daemonPaths(input.settings.getAgentDir());
@@ -2427,6 +2434,10 @@ export async function renewDaemonHeartbeat(input: {
 	});
 	if (!transition) return false;
 	try {
+		// Under the same transition lock the installer's retirement protocol holds,
+		// recheck the fence before provisional->ready ownership publication. Only a
+		// recovery restart that captured its process-tree grant may bypass it.
+		if (!input.recoveryRestartAuthorized && (await isDaemonStartupFenced(input.settings.getAgentDir()))) return false;
 		const state = await readJson<DaemonState>(fsImpl, paths.state);
 		const pid = input.pid ?? state?.pid;
 		const generation = input.generation ?? state?.generation;
@@ -4227,6 +4238,8 @@ export interface TelegramDaemonOptions {
 	adoptionIntentTtlMs?: number;
 	pid?: number;
 	pidIncarnation?: (pid: number) => string | undefined;
+	/** Process-tree grant captured before the daemon child cleared its environment. */
+	recoveryRestartAuthorized?: boolean;
 	botApi?: BotApi;
 	control?: DaemonControlHooks;
 	/** SDK-owned lifecycle service seam; production constructs it from agentDir. */
@@ -13586,6 +13599,7 @@ export class TelegramNotificationDaemon {
 				now: this.opts.now,
 				pid: this.opts.pid ?? process.pid,
 				pidIncarnation: this.opts.pidIncarnation,
+				recoveryRestartAuthorized: this.opts.recoveryRestartAuthorized,
 			});
 			if (!renewed) return;
 			ownershipProved = true;

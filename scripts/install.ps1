@@ -33,6 +33,8 @@ $MinimumBunVersion = "1.3.14"
 $BinarySha256Asset = "gajae-release-binaries.sha256"
 $BinaryManifestAsset = "gajae-release-binaries-v1.json"
 $UserAgent = "gjc-install"
+$script:TelegramTransitionLockFile = $null
+$script:TelegramTransitionLockContent = $null
 
 function Test-TrustedGithubUri {
     param([string]$Uri)
@@ -876,22 +878,48 @@ function Invoke-PrePublishRetirement {
         if ($LASTEXITCODE -eq 0) { return }
         throw "Pre-publish daemon retirement failed for $ExePath (exit $LASTEXITCODE). Run '$optOutRuntime update update-recovery --retire-only' after resolving the reported problem."
     }
-    $recoveryPath = Resolve-PrePublishRecoveryRuntime -InstalledPath $InstalledPath
-    if (-not $recoveryPath -and -not (Test-LegacyStopSafeWithoutRecovery -ExePath $ExePath)) {
-        throw "Pre-publish daemon retirement failed for $ExePath. Existing install was not changed. No installed gjc runtime supports update-recovery to restore a daemon stopped by legacy retirement, and a notification daemon is active."
+    # Serialize the legacy retirement protocol against the daemon transition
+    # lock. The runtime rechecks the pending recovery intent under this lock
+    # before publishing ownership, so intent publication here fences a startup
+    # that already passed its earlier fence check.
+    if (-not (Enter-TelegramDaemonTransitionLock -LockPath (Get-TelegramDaemonTransitionLockPath))) {
+        throw "Pre-publish daemon retirement failed for $ExePath. Existing install was not changed. The Telegram daemon transition lock is held by another process."
     }
-    # Fence ordinary daemon startup during the retirement/replacement window
-    # whenever a consent-aware session host may observe the durable intent.
-    Write-RecoveryIntentDirectly
+    try {
+        $recoveryPath = Resolve-PrePublishRecoveryRuntime -InstalledPath $InstalledPath
+        if (-not $recoveryPath -and -not (Test-LegacyStopSafeWithoutRecovery -ExePath $ExePath)) {
+            throw "Pre-publish daemon retirement failed for $ExePath. Existing install was not changed. No installed gjc runtime supports update-recovery to restore a daemon stopped by legacy retirement, and a notification daemon is active."
+        }
+        # Fence ordinary daemon startup during the retirement/replacement window
+        # whenever a consent-aware session host may observe the durable intent.
+        Write-RecoveryIntentDirectly
+    } finally {
+        Exit-TelegramDaemonTransitionLock
+    }
     try {
         $stopOutput = (& $ExePath daemon stop --all --force --json 2>&1 | Out-String)
         $stopExit = $LASTEXITCODE
-        if ($stopExit -eq 0) {
-            if (-not (Test-LegacyDaemonStopSuccess -StopOutput $stopOutput)) {
-                throw "daemon stop exited 0 without verified stopped final state`n$stopOutput"
+        # Re-enter the transition lock for the final owner-state proof while the
+        # pending intent is still present. An in-flight startup either holds this
+        # lock (we fail closed) or must acquire it before publishing ownership,
+        # where it rechecks the intent and refuses.
+        if (-not (Enter-TelegramDaemonTransitionLock -LockPath (Get-TelegramDaemonTransitionLockPath))) {
+            throw "The Telegram daemon transition lock is held by another process after legacy daemon stop."
+        }
+        try {
+            $intentPath = Get-RecoveryIntentPath
+            if (-not [System.IO.File]::Exists($intentPath)) {
+                throw "The notification recovery intent is not pending after legacy daemon stop."
             }
-        } elseif (-not (Test-LegacyDaemonStopOnlyUnconfigured -StopOutput $stopOutput)) {
-            throw "daemon stop exited $stopExit`n$stopOutput"
+            if ($stopExit -eq 0) {
+                if (-not (Test-LegacyDaemonStopSuccess -StopOutput $stopOutput)) {
+                    throw "daemon stop exited 0 without verified stopped final state`n$stopOutput"
+                }
+            } elseif (-not (Test-LegacyDaemonStopOnlyUnconfigured -StopOutput $stopOutput)) {
+                throw "daemon stop exited $stopExit`n$stopOutput"
+            }
+        } finally {
+            Exit-TelegramDaemonTransitionLock
         }
     } catch {
         throw "Pre-publish daemon retirement failed for $ExePath. Existing install was not changed. $($_.Exception.Message)"
@@ -1242,6 +1270,65 @@ function Get-RecoveryAgentDir {
     $intentPath = Get-RecoveryIntentPath
     $notificationsDir = Split-Path -Parent $intentPath
     return (Split-Path -Parent $notificationsDir)
+}
+
+function Get-TelegramDaemonTransitionLockPath {
+    $agentDir = Get-RecoveryAgentDir
+    return (Join-Path (Join-Path $agentDir "notifications") "telegram-daemon.steal")
+}
+
+function Get-DaemonProcessIncarnation {
+    param([int]$TargetProcessId)
+    try {
+        $process = Get-Process -Id $TargetProcessId -ErrorAction Stop
+        $filetime = [UInt64]($process.StartTime.ToUniversalTime().ToFileTimeUtc())
+        return "windows:$filetime"
+    } catch {
+        return $null
+    }
+}
+
+# Hold the exact Telegram daemon transition marker used by the runtime so
+# legacy retirement and ownership publication serialize on one lock.
+function Enter-TelegramDaemonTransitionLock {
+    param([string]$LockPath)
+    Exit-TelegramDaemonTransitionLock
+    $lockDir = Split-Path -Parent $LockPath
+    New-Item -ItemType Directory -Force -Path $lockDir | Out-Null
+    $incarnation = Get-DaemonProcessIncarnation -TargetProcessId $PID
+    if (-not $incarnation) { $incarnation = "shell" }
+    $epochMs = [long](([DateTime]::UtcNow - [DateTime]::new(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)).TotalMilliseconds)
+    $token = [System.Guid]::NewGuid().ToString("N")
+    $content = '{"pid":' + $PID + ',"incarnation":"' + $incarnation + '","createdAt":' + $epochMs + ',"token":"' + $token + '"}'
+    $stream = $null
+    try {
+        $stream = [System.IO.File]::Open($LockPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($content + "`n")
+        $stream.Write($bytes, 0, $bytes.Length)
+        $stream.Flush()
+        $stream.Dispose()
+        $stream = $null
+        $script:TelegramTransitionLockFile = $LockPath
+        $script:TelegramTransitionLockContent = $content
+        return $true
+    } catch {
+        if ($stream) { try { $stream.Dispose() } catch {} }
+        return $false
+    }
+}
+
+function Exit-TelegramDaemonTransitionLock {
+    try {
+        if ($script:TelegramTransitionLockFile -and [System.IO.File]::Exists($script:TelegramTransitionLockFile)) {
+            $existing = [System.IO.File]::ReadAllText($script:TelegramTransitionLockFile).TrimEnd([char[]]"`r`n")
+            if ($script:TelegramTransitionLockContent -and $existing -eq $script:TelegramTransitionLockContent) {
+                [System.IO.File]::Delete($script:TelegramTransitionLockFile)
+            }
+        }
+    } finally {
+        $script:TelegramTransitionLockFile = $null
+        $script:TelegramTransitionLockContent = $null
+    }
 }
 
 # v0.24.1 reports configured:false/not_configured without inspecting daemon

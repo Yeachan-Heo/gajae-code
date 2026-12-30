@@ -1495,6 +1495,112 @@ describe("Telegram daemon retained owner lifecycle", () => {
 		}
 	});
 
+	test("renewal refuses ready ownership publication while a recovery intent is pending under the transition lock", async () => {
+		const agentDir = tempAgentDir();
+		try {
+			const daemonSettings = settings(agentDir);
+			const paths = daemonPaths(agentDir);
+			const pid = 720;
+			const pidIncarnation = (value: number): string | undefined =>
+				value === pid || value === process.pid ? `linux:${value}` : undefined;
+			expect(
+				await acquireDaemonOwnership({
+					settings: daemonSettings,
+					tokenFingerprint: "pending-intent-fingerprint",
+					chatId: "42",
+					pid,
+					pidIncarnation,
+					now: () => 6_000,
+					randomId: () => "pending-intent-owner",
+				}),
+			).toMatchObject({ acquired: true });
+			fs.writeFileSync(
+				paths.recoveryIntent,
+				JSON.stringify({
+					schema: "gjc.notification-recovery-intent.v1",
+					version: "test",
+					generation: "pending-generation",
+					createdAt: "2026-12-30T00:00:00Z",
+				}),
+			);
+			expect(
+				await renewDaemonHeartbeat({
+					settings: daemonSettings,
+					ownerId: "pending-intent-owner",
+					acquisitionId: "pending-intent-owner",
+					pid,
+					pidIncarnation,
+					now: () => 6_000,
+				}),
+			).toBe(false);
+			expect((await readDaemonState(daemonSettings))?.ownershipPhase).toBe("provisional");
+			expect(fs.existsSync(paths.steal)).toBe(false);
+			expect(
+				await renewDaemonHeartbeat({
+					settings: daemonSettings,
+					ownerId: "pending-intent-owner",
+					acquisitionId: "pending-intent-owner",
+					pid,
+					pidIncarnation,
+					now: () => 6_000,
+					recoveryRestartAuthorized: true,
+				}),
+			).toBe(true);
+			expect((await readDaemonState(daemonSettings))?.ownershipPhase).toBe("ready");
+		} finally {
+			fs.rmSync(agentDir, { recursive: true, force: true });
+		}
+	});
+
+	test("ownership acquisition rechecks the recovery intent under the transition lock before publishing", async () => {
+		const agentDir = tempAgentDir();
+		try {
+			const daemonSettings = settings(agentDir);
+			const paths = daemonPaths(agentDir);
+			const baseFs = fs.promises as unknown as TelegramDaemonFs;
+			let injected = false;
+			const fsImpl: TelegramDaemonFs = {
+				...baseFs,
+				readEndpointFile: readNotificationEndpointFile,
+				exactUnlink: async (file, identity) =>
+					exactUnlinkNotificationFile(file, identity, `transition-test-${crypto.randomUUID()}`),
+				writeFile: async (file, data, options) => {
+					await baseFs.writeFile(file, data, options);
+					if (!injected && path.resolve(String(file)) === path.resolve(paths.steal)) {
+						injected = true;
+						await fs.promises.writeFile(
+							paths.recoveryIntent,
+							JSON.stringify({
+								schema: "gjc.notification-recovery-intent.v1",
+								version: "test",
+								generation: "raced-generation",
+								createdAt: "2026-12-30T00:00:00Z",
+							}),
+						);
+					}
+				},
+			};
+			const pid = 721;
+			const result = await acquireDaemonOwnership({
+				settings: daemonSettings,
+				tokenFingerprint: "race-fingerprint",
+				chatId: "42",
+				pid,
+				pidIncarnation: value => (value === pid || value === process.pid ? `linux:${value}` : undefined),
+				now: () => 7_000,
+				randomId: () => "race-owner",
+				fs: fsImpl,
+			});
+			expect(injected).toBe(true);
+			expect(result).toMatchObject({ acquired: false, blocked: true });
+			expect(fs.existsSync(paths.steal)).toBe(false);
+			expect(fs.existsSync(paths.lock)).toBe(false);
+			expect(fs.existsSync(paths.state)).toBe(false);
+		} finally {
+			fs.rmSync(agentDir, { recursive: true, force: true });
+		}
+	});
+
 	test("reclaims only a confirmed-dead owner lock", async () => {
 		const agentDir = tempAgentDir();
 		try {

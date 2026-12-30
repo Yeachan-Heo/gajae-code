@@ -36,6 +36,8 @@ TMP_FILES=""
 LOCK_FILE=""
 LOCK_NONCE=""
 LOCK_RECLAIM_CLAIM=""
+TRANSITION_LOCK_FILE=""
+TRANSITION_LOCK_CONTENT=""
 AUTH_HDR=""
 BACKUP_PATH=""
 DEST_PATH=""
@@ -139,6 +141,7 @@ cleanup() {
             rm -f "$tmp_file"
         done || true
     fi
+    release_telegram_daemon_transition_lock
     release_install_lock
     if [ -n "$SOURCE_CLONE_DIR" ] && [ -d "$SOURCE_CLONE_DIR" ]; then
         rm -rf "$SOURCE_CLONE_DIR"
@@ -908,8 +911,17 @@ run_pre_publish_retirement() {
         fi
         return 1
     fi
+    # Serialize the legacy retirement protocol against the daemon's own
+    # transition lock. The runtime rechecks the pending recovery intent under
+    # this same lock before publishing ownership, so intent publication here
+    # fences a startup that already passed its earlier fence check.
+    if ! acquire_telegram_daemon_transition_lock; then
+        echo "Pre-publish daemon retirement failed for ${dest}: the Telegram daemon transition lock is held by another process." >&2
+        return 1
+    fi
     if ! resolve_pre_publish_recovery_runtime >/dev/null 2>&1; then
         if ! legacy_daemon_status_is_inactive "$dest"; then
+            release_telegram_daemon_transition_lock
             echo "Pre-publish daemon retirement failed for ${dest}: no installed gjc runtime supports update-recovery to restore a daemon stopped by legacy retirement, and a notification daemon is active." >&2
             return 1
         fi
@@ -917,12 +929,33 @@ run_pre_publish_retirement() {
     # Fence ordinary daemon startup during the retirement/replacement window
     # whenever a consent-aware session host may observe the durable intent.
     persist_recovery_intent_without_runtime
+    release_telegram_daemon_transition_lock
     stop_status=0
     stop_output=$("$dest" daemon stop --all --force --json 2>&1) || stop_status=$?
+    # Re-enter the transition lock for the final owner-state proof while the
+    # pending intent is still present. An in-flight startup either holds this
+    # lock (we fail closed) or must acquire it before it can publish ownership,
+    # where it rechecks the intent and refuses.
+    if ! acquire_telegram_daemon_transition_lock; then
+        echo "Pre-publish daemon retirement failed for ${dest}: the Telegram daemon transition lock is held by another process after legacy daemon stop." >&2
+        return 1
+    fi
+    pending_intent_path=$(recovery_intent_path) || {
+        release_telegram_daemon_transition_lock
+        echo "Pre-publish daemon retirement failed for ${dest}: unable to resolve the pending notification recovery intent." >&2
+        return 1
+    }
+    if [ ! -f "$pending_intent_path" ]; then
+        release_telegram_daemon_transition_lock
+        echo "Pre-publish daemon retirement failed for ${dest}: the notification recovery intent is not pending after legacy daemon stop." >&2
+        return 1
+    fi
     if [ "$stop_status" -eq 0 ]; then
         if legacy_daemon_stop_success_verified "$stop_output"; then
+            release_telegram_daemon_transition_lock
             return 0
         fi
+        release_telegram_daemon_transition_lock
         echo "Pre-publish daemon retirement returned no verified stopped final state for ${dest}." >&2
         printf '%s\n' "$stop_output" >&2
         return 1
@@ -930,6 +963,7 @@ run_pre_publish_retirement() {
     compact=$(printf '%s' "$stop_output" | tr -d ' \t\r\n')
     if printf '%s' "$compact" | grep -q '"schema":"gjc.command-error"'; then
         if ! legacy_daemon_stop_only_unconfigured_failures "$stop_output"; then
+            release_telegram_daemon_transition_lock
             printf '%s\n' "$stop_output" >&2
             return 1
         fi
@@ -937,16 +971,19 @@ run_pre_publish_retirement() {
         unexpected=$(printf '%s\n' "$stop_output" | grep -v 'notifications are not configured' | grep -v '^[[:space:]]*$' || true)
         configured_failure=$(printf '%s\n' "$stop_output" | grep -c 'notifications are not configured' || true)
         if [ -n "$unexpected" ] || [ "$configured_failure" -eq 0 ]; then
+            release_telegram_daemon_transition_lock
             printf '%s\n' "$stop_output" >&2
             return 1
         fi
         for kind in telegram discord slack; do
             daemon_owner_state_absent_for_kind "$kind" || {
+                release_telegram_daemon_transition_lock
                 printf '%s\n' "$stop_output" >&2
                 return 1
             }
         done
     fi
+    release_telegram_daemon_transition_lock
     return 0
 }
 
@@ -1295,6 +1332,54 @@ recovery_agent_dir() {
             ;;
         *) return 1 ;;
     esac
+}
+
+# Match the runtime's canonical Linux process incarnation when /proc is
+# available. Other POSIX hosts use a non-canonical placeholder so the live
+# shell still blocks takeover without authorizing stale-marker reclamation.
+daemon_process_incarnation() {
+    tlock_stat="/proc/$1/stat"
+    [ -r "$tlock_stat" ] || return 1
+    tlock_ticks=$(awk '{ sub(/^.*\) /, ""); print $20 }' "$tlock_stat" 2>/dev/null) || return 1
+    case "$tlock_ticks" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    printf 'linux:%s' "$tlock_ticks"
+}
+
+# Hold the exact Telegram daemon transition marker used by the runtime. The
+# marker serializes legacy retirement with startup ownership publication; a
+# busy or unreadable marker fails closed instead of racing.
+acquire_telegram_daemon_transition_lock() {
+    release_telegram_daemon_transition_lock
+    tlock_agent_dir=$(recovery_agent_dir) || return 1
+    tlock_dir="$tlock_agent_dir/notifications"
+    tlock_file="$tlock_dir/telegram-daemon.steal"
+    mkdir -p "$tlock_dir" || return 1
+    tlock_pid=$$
+    tlock_incarnation=$(daemon_process_incarnation "$tlock_pid" 2>/dev/null || true)
+    [ -n "$tlock_incarnation" ] || tlock_incarnation="shell"
+    tlock_epoch=$(date +%s)
+    tlock_created_at=$((tlock_epoch * 1000))
+    tlock_token="shell-${tlock_pid}-${tlock_epoch}"
+    tlock_content=$(printf '{"pid":%s,"incarnation":"%s","createdAt":%s,"token":"%s"}' "$tlock_pid" "$tlock_incarnation" "$tlock_created_at" "$tlock_token")
+    if (umask 077; set -C; printf '%s\n' "$tlock_content" > "$tlock_file") 2>/dev/null; then
+        TRANSITION_LOCK_FILE="$tlock_file"
+        TRANSITION_LOCK_CONTENT="$tlock_content"
+        return 0
+    fi
+    return 1
+}
+
+release_telegram_daemon_transition_lock() {
+    if [ -n "${TRANSITION_LOCK_FILE:-}" ] && [ -f "$TRANSITION_LOCK_FILE" ]; then
+        tlock_existing=$(cat "$TRANSITION_LOCK_FILE" 2>/dev/null || true)
+        if [ -n "${TRANSITION_LOCK_CONTENT:-}" ] && [ "$tlock_existing" = "$TRANSITION_LOCK_CONTENT" ]; then
+            rm -f "$TRANSITION_LOCK_FILE" || true
+        fi
+    fi
+    TRANSITION_LOCK_FILE=""
+    TRANSITION_LOCK_CONTENT=""
 }
 
 # Absence must also be provable: an unsearchable or non-directory path on the way

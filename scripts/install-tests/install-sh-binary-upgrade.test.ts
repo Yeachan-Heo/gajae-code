@@ -121,8 +121,10 @@ function legacyCandidateScript(options: {
 	logPrefix?: string;
 	statusJson?: string;
 	statusExit?: number;
+	statusHook?: string;
 	stopJson: string;
 	stopExit?: number;
+	stopHook?: string;
 	recoveryFails?: boolean;
 	createStateOnStop?: string;
 }): string {
@@ -152,12 +154,14 @@ function legacyCandidateScript(options: {
 		`if [ "$1" = "update" ] && [ "$2" = "--help" ]; then echo "update-recovery"; exit 0; fi`,
 		`if [ "$1" = "update" ] && [ "$2" = "update-recovery" ] && [ "$3" != "--retire-only" ]; then ${recovery}; fi`,
 		`if [ "$1" = "daemon" ] && [ "$2" = "status" ]; then`,
+		...(options.statusHook ? [`  ${options.statusHook}`] : []),
 		"  cat <<'JSON'",
 		statusJson,
 		"JSON",
 		`  exit ${statusExit}`,
 		"fi",
 		`if [ "$1" = "daemon" ] && [ "$2" = "stop" ]; then`,
+		...(options.stopHook ? [`  ${options.stopHook}`] : []),
 		...(createStateOnStop ? [createStateOnStop] : []),
 		"  cat <<'JSON'",
 		options.stopJson,
@@ -1840,6 +1844,88 @@ exec "${realMv}" "$@"
 		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
 		const calls = fs.readFileSync(invocationLog, "utf8").trim().split("\n");
 		expect(calls).toContain("new:daemon stop --all --force --json");
+	});
+
+	test("legacy pre-publish retirement fails closed while the Telegram transition lock is held", async () => {
+		const notificationsDir = path.join(sandbox.root, ".gjc", "agent", "notifications");
+		const lockPath = path.join(notificationsDir, "telegram-daemon.steal");
+		const intentPath = path.join(notificationsDir, "notification-recovery-intent.json");
+		fs.mkdirSync(notificationsDir, { recursive: true });
+		const held = JSON.stringify({
+			pid: process.pid,
+			incarnation: `linux:${process.pid}`,
+			createdAt: Date.now(),
+			token: "held-transition",
+		});
+		fs.writeFileSync(lockPath, `${held}\n`);
+		const payload = legacyCandidateScript({
+			version: VERSION,
+			logPrefix: "new:",
+			stopJson: unconfiguredStopJson(),
+		});
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"]);
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain("pre-update daemon retirement failed");
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
+		expect(fs.existsSync(intentPath)).toBe(false);
+		expect(fs.readFileSync(lockPath, "utf8")).toBe(`${held}\n`);
+	});
+
+	test("legacy pre-publish retirement serializes intent publication and final proof on the transition lock", async () => {
+		const notificationsDir = path.join(sandbox.root, ".gjc", "agent", "notifications");
+		const lockPath = path.join(notificationsDir, "telegram-daemon.steal");
+		const intentPath = path.join(notificationsDir, "notification-recovery-intent.json");
+		const observations = path.join(sandbox.root, "transition-observations.log");
+		const payload = legacyCandidateScript({
+			version: VERSION,
+			logPrefix: "new:",
+			stopJson: unconfiguredStopJson(),
+			statusHook: `if [ -f '${lockPath}' ]; then printf 'status-lock:held\\n' >> '${observations}'; else printf 'status-lock:absent\\n' >> '${observations}'; fi`,
+			stopHook: `if [ -f '${intentPath}' ]; then printf 'stop-intent:pending\\n' >> '${observations}'; else printf 'stop-intent:absent\\n' >> '${observations}'; fi`,
+		});
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"]);
+		expect(result.exitCode).toBe(0);
+		const observed = fs.readFileSync(observations, "utf8").trim().split("\n");
+		expect(observed).toContain("status-lock:held");
+		expect(observed).toContain("stop-intent:pending");
+		expect(fs.existsSync(lockPath)).toBe(false);
+	});
+
+	test("legacy pre-publish retirement fails closed when the transition lock is taken during daemon stop", async () => {
+		const notificationsDir = path.join(sandbox.root, ".gjc", "agent", "notifications");
+		const lockPath = path.join(notificationsDir, "telegram-daemon.steal");
+		const payload = legacyCandidateScript({
+			version: VERSION,
+			logPrefix: "new:",
+			stopJson: unconfiguredStopJson(),
+			stopHook: `printf 'held-during-proof\\n' > '${lockPath}'`,
+		});
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"]);
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain("pre-update daemon retirement failed");
+		expect(result.stderr + result.stdout).toContain("transition lock");
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
 	});
 
 	test("legacy pre-publish zero-exit success accepts a stopped provider that keeps its state file", async () => {
