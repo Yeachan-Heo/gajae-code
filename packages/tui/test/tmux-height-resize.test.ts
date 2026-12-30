@@ -251,16 +251,21 @@ describe("tmux resize history accounting", () => {
 			lines = 3;
 			tui.requestRender();
 			await terminal.waitForRender();
-			// tmux has already applied the new pane grid, but the child PTY still
-			// reports 117x41 and SIGWINCH has not been delivered yet.
+			// A normal resize arms the probe window for the rest of the drag.
+			terminal.resize(100, 41);
+			tui.requestRender();
+			await terminal.waitForRender();
+			await terminal.waitForRender();
+			// tmux has already applied the next pane grid, but the child PTY still
+			// reports 100x41 and SIGWINCH has not been delivered yet.
 			terminal.resizeGridOnly(52, 20);
 			lines = 18;
 			tui.requestRender();
 			await terminal.waitForRender();
 			const early = terminal.getScrollBuffer().map(line => Bun.stripANSI(line).trim());
 			expect(early.some(line => line === "FRAME-52")).toBe(true);
-			expect(early.some(line => line === "FRAME-117")).toBe(false);
-			expect(terminal.columns).toBe(117);
+			expect(early.some(line => line === "FRAME-100")).toBe(false);
+			expect(terminal.columns).toBe(100);
 			terminal.notifyResize(52, 20);
 			tui.requestRender();
 			await terminal.waitForRender();
@@ -705,6 +710,125 @@ describe("tmux resize history accounting", () => {
 		}
 	});
 
+	it("does not probe tmux across many streamed frames without a resize", async () => {
+		let lines = 0;
+		let probes = 0;
+		let typed = "";
+		const terminal = new TmuxTerminal(80, 12);
+		const tui = new TUI(terminal, true, {
+			widthSettleMs: 0,
+			queryHostResize: async ({ signal }) => {
+				if (!(await terminal.drainOutput(signal))) return undefined;
+				return terminal.hostResizeState();
+			},
+			queryHostResizeGeometry: () => {
+				probes++;
+				const state = terminal.hostResizeState(0);
+				return { columns: state.columns, rows: state.rows };
+			},
+		});
+		const focus = {
+			invalidate() {},
+			render: () => ["[focus]"],
+			handleInput: (data: string) => {
+				typed += data;
+				tui.requestRender();
+			},
+		};
+		const body = new Container();
+		body.addChild({
+			moveToTranscriptTail() {},
+			isTranscriptSettled: () => true,
+			invalidate() {},
+			render: () => [
+				...Array.from({ length: lines }, (_, index) => ` BODY-${String(index).padStart(3, "0")}`),
+				` TYPED-${typed}`,
+			],
+		});
+		const footer = { invalidate() {}, render: () => ["[status]", "[top]", "[editor]", "[border]"] };
+		tui.addChild(body);
+		tui.addChild(footer);
+		tui.setViewportAnchorComponent(body);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportOutputSource({ identity: "probe-idle", revision: 0n });
+		tui.setFocus(focus);
+		try {
+			tui.start();
+			await terminal.waitForRender();
+			for (let frame = 0; frame < 30; frame++) {
+				lines += 1;
+				tui.requestRender();
+				if (frame % 5 === 0) terminal.emitInput("x");
+				await new Promise(resolve => setTimeout(resolve, 20));
+			}
+			await new Promise(resolve => setTimeout(resolve, 550));
+			expect(probes).toBe(0);
+			expect(typed.length).toBeGreaterThan(0);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("probes at most once per written frame during a drag and stops after the window", async () => {
+		let lines = 0;
+		let probes = 0;
+		const terminal = new TmuxTerminal(80, 12);
+		const tui = new TUI(terminal, true, {
+			widthSettleMs: 0,
+			queryHostResize: async ({ signal }) => {
+				if (!(await terminal.drainOutput(signal))) return undefined;
+				return terminal.hostResizeState();
+			},
+			queryHostResizeGeometry: () => {
+				probes++;
+				const state = terminal.hostResizeState(0);
+				return { columns: state.columns, rows: state.rows };
+			},
+		});
+		const body = new Container();
+		body.addChild({
+			moveToTranscriptTail() {},
+			isTranscriptSettled: () => true,
+			invalidate() {},
+			render: () => Array.from({ length: lines }, (_, index) => ` BODY-${String(index).padStart(3, "0")}`),
+		});
+		const footer = { invalidate() {}, render: () => ["[status]", "[top]", "[editor]", "[border]"] };
+		tui.addChild(body);
+		tui.addChild(footer);
+		tui.setViewportAnchorComponent(body);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportOutputSource({ identity: "probe-drag", revision: 0n });
+		try {
+			tui.start();
+			await terminal.waitForRender();
+			lines = 5;
+			tui.requestRender();
+			await terminal.waitForRender();
+			const probesBefore = probes;
+			const writesBefore = terminal.writeCount;
+			for (let frame = 0; frame < 8; frame++) {
+				if (frame % 2 === 0) terminal.resize(frame === 0 ? 60 : 52 + frame, 20);
+				lines += 1;
+				tui.requestRender();
+				await terminal.waitForRender();
+			}
+			const dragProbes = probes - probesBefore;
+			const dragWrites = terminal.writeCount - writesBefore;
+			expect(dragProbes).toBeGreaterThan(0);
+			expect(dragProbes).toBeLessThanOrEqual(dragWrites);
+			await new Promise(resolve => setTimeout(resolve, 550));
+			const afterWindow = probes;
+			for (let frame = 0; frame < 6; frame++) {
+				lines += 1;
+				tui.requestRender();
+				await terminal.waitForRender();
+			}
+			expect(probes).toBe(afterWindow);
+		} finally {
+			tui.stop();
+		}
+	});
+
 	it("falls back and keeps typing responsive when the geometry probe fails", async () => {
 		let lines = 0;
 		let typed = "";
@@ -754,13 +878,16 @@ describe("tmux resize history accounting", () => {
 			lines = 20;
 			tui.requestRender();
 			await terminal.waitForRender();
-			// The failed probe backs off instead of blocking every frame.
-			expect(probeCalls).toBe(1);
+			// No resize: even the geometry callback is not touched.
+			expect(probeCalls).toBe(0);
 			terminal.resize(80, 20);
 			await terminal.waitForRender();
+			// The failed probe backs off instead of blocking every frame.
+			expect(probeCalls).toBe(1);
 			terminal.emitInput("x");
 			expect(typed).toBe("x");
 			await terminal.waitForRender();
+			expect(probeCalls).toBe(1);
 			expect(queries).toBe(1);
 			const all = terminal.getScrollBuffer().map(line => Bun.stripANSI(line).trim());
 			expect(all.some(line => line.includes("TYPED-x"))).toBe(true);
@@ -806,6 +933,257 @@ describe("tmux resize history accounting", () => {
 			terminal.resize(80, 20);
 			await new Promise(resolve => setTimeout(resolve, 30));
 			expect(queries).toBe(1);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("moves an authoritative override to a third pane size seen only by the probe", async () => {
+		let lines = 0;
+		const terminal = new TmuxTerminal(117, 41);
+		const tui = new TUI(terminal, true, {
+			widthSettleMs: 0,
+			queryHostResize: async ({ signal }) => {
+				if (!(await terminal.drainOutput(signal))) return undefined;
+				return terminal.hostResizeState();
+			},
+			queryHostResizeGeometry: () => {
+				const state = terminal.hostResizeState(0);
+				return { columns: state.columns, rows: state.rows };
+			},
+		});
+		const body = new Container();
+		body.addChild({
+			moveToTranscriptTail() {},
+			isTranscriptSettled: () => true,
+			invalidate() {},
+			render: width => [
+				...Array.from({ length: lines }, (_, index) => ` SRC-${String(index).padStart(3, "0")}`),
+				` FRAME-${width}`,
+			],
+		});
+		const footer = { invalidate() {}, render: () => ["[status]", "[top]", "[editor]", "[border]"] };
+		tui.addChild(body);
+		tui.addChild(footer);
+		tui.setViewportAnchorComponent(body);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportOutputSource({ identity: "third-size", revision: 0n });
+		try {
+			tui.start();
+			await terminal.waitForRender();
+			lines = 3;
+			tui.requestRender();
+			await terminal.waitForRender();
+			// Arm the drag window, then jump to 52x20 before SIGWINCH updates the tty.
+			terminal.resize(100, 41);
+			await terminal.waitForRender();
+			terminal.resizeGridOnly(52, 20);
+			lines = 8;
+			tui.requestRender();
+			await terminal.waitForRender();
+			await terminal.waitForRender();
+			expect(terminal.getScrollBuffer().some(line => Bun.stripANSI(line).trim() === "FRAME-52")).toBe(true);
+			// The pane jumps straight to a third size before the tty sees 52x20.
+			terminal.resizeGridOnly(47, 13);
+			lines = 12;
+			tui.requestRender();
+			await terminal.waitForRender();
+			await terminal.waitForRender();
+			expect(terminal.columns).toBe(100);
+			expect(terminal.getViewport().some(line => Bun.stripANSI(line).trim() === "FRAME-47")).toBe(true);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("does not keep an override when probes are in backoff and the tty adopts a third size", async () => {
+		let lines = 0;
+		let failProbe = false;
+		let probes = 0;
+		const terminal = new TmuxTerminal(117, 41);
+		const tui = new TUI(terminal, true, {
+			widthSettleMs: 0,
+			queryHostResize: async ({ signal }) => {
+				if (!(await terminal.drainOutput(signal))) return undefined;
+				return terminal.hostResizeState();
+			},
+			queryHostResizeGeometry: () => {
+				probes++;
+				if (failProbe) throw new Error("tmux probe unavailable");
+				const state = terminal.hostResizeState(0);
+				return { columns: state.columns, rows: state.rows };
+			},
+		});
+		const body = new Container();
+		body.addChild({
+			moveToTranscriptTail() {},
+			isTranscriptSettled: () => true,
+			invalidate() {},
+			render: width => [
+				...Array.from({ length: lines }, (_, index) => ` SRC-${String(index).padStart(3, "0")}`),
+				` FRAME-${width}`,
+			],
+		});
+		const footer = { invalidate() {}, render: () => ["[status]", "[top]", "[editor]", "[border]"] };
+		tui.addChild(body);
+		tui.addChild(footer);
+		tui.setViewportAnchorComponent(body);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportOutputSource({ identity: "backoff-third-size", revision: 0n });
+		try {
+			tui.start();
+			await terminal.waitForRender();
+			lines = 3;
+			tui.requestRender();
+			await terminal.waitForRender();
+			terminal.resize(100, 41);
+			await terminal.waitForRender();
+			terminal.resizeGridOnly(52, 20);
+			lines = 8;
+			tui.requestRender();
+			await terminal.waitForRender();
+			await terminal.waitForRender();
+			expect(terminal.getScrollBuffer().some(line => Bun.stripANSI(line).trim() === "FRAME-52")).toBe(true);
+			failProbe = true;
+			// The tty finally adopts the third size while the probe is in backoff.
+			terminal.resize(47, 13);
+			lines = 12;
+			tui.requestRender();
+			await terminal.waitForRender();
+			await terminal.waitForRender();
+			expect(terminal.getViewport().some(line => Bun.stripANSI(line).trim() === "FRAME-47")).toBe(true);
+			const probesAfterResize = probes;
+			lines = 13;
+			tui.requestRender();
+			await terminal.waitForRender();
+			expect(probes).toBe(probesAfterResize);
+			expect(terminal.getViewport().some(line => Bun.stripANSI(line).trim() === "FRAME-47")).toBe(true);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("flushes settled rows without scheduling a render when stop interrupts a resize", async () => {
+		const terminal = new TmuxTerminal(80, 24);
+		let queries = 0;
+		const tui = new TUI(terminal, true, {
+			widthSettleMs: 0,
+			queryHostResize: async ({ signal }) => {
+				queries++;
+				if (!(await terminal.drainOutput(signal))) return undefined;
+				return terminal.hostResizeState();
+			},
+			queryHostResizeGeometry: () => {
+				const state = terminal.hostResizeState(0);
+				return { columns: state.columns, rows: state.rows };
+			},
+		});
+		const chat = new Container();
+		const expected: string[] = [];
+		for (let index = 0; index < 10; index++) {
+			const marker = `[b-${index}]`;
+			expected.push(marker);
+			chat.addChild({
+				moveToTranscriptTail() {},
+				isTranscriptSettled: () => true,
+				invalidate() {},
+				render: () => [`b-top-${index}`, marker, `b-bot-${index}`],
+			});
+		}
+		const status = { render: () => ["[status]"], invalidate() {} };
+		const editor = {
+			height: 2,
+			render: () => Array.from({ length: editor.height }, (_, index) => `[editor-${index}]`),
+			invalidate() {},
+		};
+		tui.addChild(chat);
+		tui.addChild(status);
+		tui.addChild(editor);
+		tui.setViewportAnchorComponent(chat);
+		tui.setBottomPinnedComponent(status);
+		tui.setViewportOutputSource({ identity: "stop-resize", revision: 0n });
+		try {
+			tui.start();
+			await terminal.waitForRender();
+			terminal.resize(70, 24);
+			await terminal.waitForRender();
+			editor.height = 24;
+			tui.setTemporaryBottomChrome(true);
+			tui.requestRender();
+			await terminal.waitForRender();
+			await terminal.waitForRender();
+			// tmux applies a further grid change before SIGWINCH while GJC exits.
+			terminal.resizeGridOnly(47, 8);
+			const queriesBefore = queries;
+			let renderRequests = 0;
+			const requestRender = tui.requestRender.bind(tui);
+			tui.requestRender = (...args: Parameters<typeof requestRender>) => {
+				renderRequests++;
+				requestRender(...args);
+			};
+			tui.stop();
+			const writesAfterStop = terminal.writeCount;
+			await new Promise(resolve => setTimeout(resolve, 60));
+			expect(queries).toBe(queriesBefore);
+			expect(renderRequests).toBe(0);
+			expect(terminal.writeCount).toBe(writesAfterStop);
+			const joined = terminal
+				.getScrollBuffer()
+				.map(line => Bun.stripANSI(line).trim())
+				.join("\n");
+			for (const marker of expected) {
+				expect(joined.split(marker).length - 1).toBe(1);
+			}
+		} finally {
+			if (tui.isRunning) tui.stop();
+		}
+	});
+
+	it("does not record a skipped manual follow frame while geometry is stale", async () => {
+		let lines = 0;
+		const terminal = new TmuxTerminal(80, 20);
+		const tui = new TUI(terminal, true, {
+			widthSettleMs: 0,
+			queryHostResize: async ({ signal }) => {
+				if (!(await terminal.drainOutput(signal))) return undefined;
+				return terminal.hostResizeState();
+			},
+			queryHostResizeGeometry: () => {
+				const state = terminal.hostResizeState(0);
+				return { columns: state.columns, rows: state.rows };
+			},
+		});
+		const body = new Container();
+		body.addChild({
+			moveToTranscriptTail() {},
+			isTranscriptSettled: () => true,
+			invalidate() {},
+			render: width =>
+				Array.from({ length: lines }, (_, index) => ` SRC-${String(index).padStart(3, "0")}-${width}`),
+		});
+		const footer = { invalidate() {}, render: () => ["[status]", "[top]", "[editor]", "[border]"] };
+		tui.addChild(body);
+		tui.addChild(footer);
+		tui.setViewportAnchorComponent(body);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportOutputSource({ identity: "follow-skip", revision: 0n });
+		try {
+			tui.start();
+			await terminal.waitForRender();
+			lines = 18;
+			tui.requestRender();
+			await terminal.waitForRender();
+			terminal.resize(70, 20);
+			await terminal.waitForRender();
+			expect(tui.scrollViewportBy(-2)).toBe(true);
+			await terminal.waitForRender();
+			terminal.resizeGridOnly(52, 20);
+			expect(tui.followLiveViewport()).toBe(false);
+			terminal.notifyResize(52, 20);
+			await terminal.waitForRender();
+			await terminal.waitForRender();
+			expect(tui.followLiveViewport()).toBe(true);
+			await terminal.waitForRender();
 		} finally {
 			tui.stop();
 		}

@@ -1408,6 +1408,7 @@ function reflowBoundaryText(line: string): string {
 }
 
 const HOST_RESIZE_QUERY_TIMEOUT_MS = 150;
+const HOST_RESIZE_PROBE_WINDOW_MS = 500;
 const HOST_RESIZE_GEOMETRY_PROBE_SLOW_MS = 40;
 const HOST_RESIZE_GEOMETRY_PROBE_BACKOFF_MS = 2000;
 
@@ -2092,7 +2093,12 @@ export class TUI extends Container {
 	#hostResizeWriteHold = false;
 	#hostResizeQueryActive = false;
 	#hostResizeGeometryProbeDisabledUntil = 0;
+	#hostResizeProbeUntil = 0;
+	#hostResizeProbeScope = 0;
+	#hostResizeProbeCacheScope = -1;
+	#hostResizeProbeCache: { columns: number; rows: number } | undefined;
 	#hostGeometryOverride: { columns: number; rows: number } | undefined;
+	#stopping = false;
 	#hostResizeEpoch = 0;
 	#hostResizeHandledEpoch = 0;
 	#lastObservedHeight = 0;
@@ -2998,6 +3004,7 @@ export class TUI extends Container {
 			pin?: "edge" | "stable";
 		},
 	): boolean {
+		this.#hostResizeProbeScope++;
 		const height = this.terminal.rows;
 		const width = this.terminal.columns;
 		if (height <= 0 || width <= 0 || this.#previousLines.length === 0) return false;
@@ -3182,6 +3189,7 @@ export class TUI extends Container {
 	}
 
 	followLiveViewport(): boolean {
+		this.#hostResizeProbeScope++;
 		if (this.#followHostHistory() && this.#manualViewportTop === undefined) return true;
 		try {
 			return this.#followLiveViewport();
@@ -3861,6 +3869,8 @@ export class TUI extends Container {
 		// activation, the self-sent SIGWINCH after resume) is not read as a reflow.
 		this.#hostGeometryOverride = undefined;
 		this.#hostResizeGeometryProbeDisabledUntil = 0;
+		this.#hostResizeProbeUntil = 0;
+		this.#stopping = false;
 		this.#lastObservedWidth = this.terminal.columns;
 		this.#lastObservedHeight = this.terminal.rows;
 		try {
@@ -4137,6 +4147,7 @@ export class TUI extends Container {
 				this.#lastObservedWidth = state.columns;
 				this.#lastObservedHeight = state.rows;
 				this.#hostGeometryOverride = { columns: state.columns, rows: state.rows };
+				this.#armHostResizeProbeWindow();
 			} else {
 				this.#hostGeometryOverride = undefined;
 				this.#hostResizeGeometryProbeDisabledUntil = performance.now() + HOST_RESIZE_GEOMETRY_PROBE_BACKOFF_MS;
@@ -4188,15 +4199,22 @@ export class TUI extends Container {
 						finish(state);
 						return;
 					}
-					// tmux applies a pane-grid resize before updating the child PTY.
-					// If the lightweight geometry probe confirms the pane state, the
-					// state is authoritative now even while the kernel winsize lags.
-					const probe = this.#probeHostResizeGeometry();
-					if (probe && state.columns === probe.columns && state.rows === probe.rows) {
-						finish(state);
-						return;
-					}
 					if (liveColumns !== queriedColumns || liveRows !== queriedRows) continue;
+				}
+				// tmux applies a pane-grid resize before updating the child PTY.
+				// If the lightweight geometry probe confirms the pane state, the
+				// state is authoritative now even while the kernel winsize lags.
+				if (state) {
+					const probe = this.#probeHostResizeGeometry(true);
+					if (probe) {
+						if (state.columns === probe.columns && state.rows === probe.rows) {
+							finish(state);
+							return;
+						}
+						// The pane moved again while the query was in flight.
+						state = undefined;
+						continue;
+					}
 				}
 				// Fall back to terminal-dimension validation for hosts without the
 				// geometry probe, and retry when a resize burst supersedes the state.
@@ -4440,6 +4458,7 @@ export class TUI extends Container {
 	}
 
 	#stop(temporary: boolean): void {
+		this.#stopping = true;
 		this.#cancelHostResizeWait();
 		if (
 			!temporary &&
@@ -4448,8 +4467,9 @@ export class TUI extends Container {
 			this.#latestRenderedLines.length > 0
 		) {
 			const frame = this.#latestRenderedLines;
-			const width = Math.max(1, this.terminal.columns);
-			const height = Math.max(1, this.terminal.rows);
+			const geometry = this.#probeHostResizeGeometry(true, true) ?? this.#effectiveTerminalGeometry();
+			const width = Math.max(1, geometry.columns);
+			const height = Math.max(1, geometry.rows);
 			if (frame.length > height) {
 				const openTop = Math.max(0, frame.length - height);
 				const transcriptEnd = Math.min(this.#latestRenderedTranscriptLineCount, frame.length);
@@ -4814,7 +4834,10 @@ export class TUI extends Container {
 		const observedHeightChanged = observedHeight !== this.#lastObservedHeight;
 		this.#lastObservedWidth = observedWidth;
 		this.#lastObservedHeight = observedHeight;
-		if (widthChanged || observedHeightChanged) this.#hostResizeEpoch++;
+		if (widthChanged || observedHeightChanged) {
+			this.#hostResizeEpoch++;
+			this.#armHostResizeProbeWindow();
+		}
 		const heightChanged = this.#previousHeight !== observedHeight;
 		if (widthChanged) this.#scheduleWidthSettleRedraw();
 		this.requestRender(heightChanged && !this.#viewportRepaintHost(), "resize");
@@ -4972,7 +4995,8 @@ export class TUI extends Container {
 
 	/** The only preparation boundary, before generation capture and all renderer reads. */
 	#renderPreparedFrame(): void {
-		if (this.#stopped || this.#preparationDisposed) return;
+		if (this.#stopped || this.#stopping || this.#preparationDisposed) return;
+		this.#hostResizeProbeScope++;
 		if (!this.terminalAvailable) {
 			this.#markTerminalUnavailable();
 			return;
@@ -5020,12 +5044,12 @@ export class TUI extends Container {
 				return;
 			}
 		}
-		if (this.#syncObservedHostGeometry()) return;
 		if (this.#hostResizeQueryActive) return;
 		if (this.#shouldStartHostResizeQuery()) {
 			this.#startHostResizeQuery();
 			return;
 		}
+		if (this.#syncObservedHostGeometry()) return;
 		const requestedGeneration = this.#renderRequestedGeneration;
 		this.#renderRequestedGeneration = 0;
 		this.#renderRequested = false;
@@ -5076,7 +5100,7 @@ export class TUI extends Container {
 	}
 
 	#requestRenderCore(force: boolean, source: string, generation: number): void {
-		if (this.#preparationDisposed) return;
+		if (this.#preparationDisposed || this.#stopping) return;
 		if (!this.terminalAvailable) {
 			this.#markTerminalUnavailable();
 			return;
@@ -5173,6 +5197,7 @@ export class TUI extends Container {
 		if (
 			this.#preparationDisposed ||
 			this.#stopped ||
+			this.#stopping ||
 			this.#renderTimer ||
 			this.#hostResizeQueryActive ||
 			!this.#renderRequested
@@ -7351,7 +7376,10 @@ export class TUI extends Container {
 		let buffer = this.#appendAnchoredHistoryAdmission("", admitted, height);
 		buffer += "\x1b[?25l";
 		buffer = this.#frameSynchronizedOutput(buffer);
-		if (this.#staleHostFrameGeometry(width, height)) return;
+		if (this.#staleHostFrameGeometry(width, height)) {
+			this.#manualAnchoredResume = pending;
+			return;
+		}
 		if (this.#writeRenderBufferAndReanchorImeCursor(buffer, null, liveLines.length)) {
 			this.#scrollbackResumeViewportTop = undefined;
 			this.#suffixContractionFrontier = false;
@@ -7522,7 +7550,7 @@ export class TUI extends Container {
 		frontierSpacerLineCount: number,
 		nextKittyPlacementSpans: KittyPlacementSpan[],
 		liveTailPresent: boolean,
-	): "done" | "continue" | "fallback" {
+	): "done" | "continue" | "fallback" | "skipped" {
 		const handoff = this.#anchoredHandoff;
 		if (!handoff) return "fallback";
 		const prefixLines = handoff.frameLines.slice(0, handoff.frontier);
@@ -7696,7 +7724,7 @@ export class TUI extends Container {
 		const cursor = this.#cursorControlSequence(cursorPos, newLines.length, cursorFromRow);
 		buffer += cursor.seq;
 		buffer = this.#frameSynchronizedOutput(buffer);
-		if (this.#staleHostFrameGeometry(width, height)) return "done";
+		if (this.#staleHostFrameGeometry(width, height)) return "skipped";
 		const writeSucceeded = this.#writeRenderBufferAndReanchorImeCursor(buffer, cursorPos, newLines.length, () => {
 			this.#previousLines = newLines;
 			this.#previousWidth = width;
@@ -7753,12 +7781,11 @@ export class TUI extends Container {
 					: undefined;
 			this.#refreshPaintedLiveViewportObservation(height);
 		});
-		if (writeSucceeded) {
-			this.#anchoredHandoff = undefined;
-			// Replaying changed output broke the old soft-wrap chain.
-			if (!frameUnchanged) this.#liveResizeSeen = true;
-			else if (newLines.length > handoff.frameLines.length) this.#retainedReflowFrame = newLines;
-		}
+		if (!writeSucceeded) return "skipped";
+		this.#anchoredHandoff = undefined;
+		// Replaying changed output broke the old soft-wrap chain.
+		if (!frameUnchanged) this.#liveResizeSeen = true;
+		else if (newLines.length > handoff.frameLines.length) this.#retainedReflowFrame = newLines;
 		return "done";
 	}
 
@@ -9369,6 +9396,7 @@ export class TUI extends Container {
 				this.#latestBodyStart = bodyStart;
 				return;
 			}
+			if (outcome === "skipped") return;
 		}
 		const naturalViewportTop = Math.max(0, newLines.length - height);
 		const priorLogicalLineCount = Math.max(this.#previousLines.length, this.#maxLinesRendered);
@@ -11097,11 +11125,19 @@ export class TUI extends Container {
 
 	#postRenderEmitter: (() => string | PostRenderEmission | null) | undefined;
 
-	#probeHostResizeGeometry(): { columns: number; rows: number } | undefined {
+	#armHostResizeProbeWindow(): void {
+		this.#hostResizeProbeUntil = performance.now() + HOST_RESIZE_PROBE_WINDOW_MS;
+	}
+
+	#probeHostResizeGeometry(fresh = false, force = false): { columns: number; rows: number } | undefined {
 		const probe = this.options.queryHostResizeGeometry;
 		if (!probe || this.options.queryHostResize === undefined) return undefined;
 		const now = performance.now();
 		if (now < this.#hostResizeGeometryProbeDisabledUntil) return undefined;
+		if (!force && (now >= this.#hostResizeProbeUntil || this.#stopping)) return undefined;
+		if (!fresh && this.#hostResizeProbeCacheScope === this.#hostResizeProbeScope && this.#hostResizeProbeCache) {
+			return this.#hostResizeProbeCache;
+		}
 		let geometry: { columns: number; rows: number } | undefined;
 		try {
 			geometry = probe();
@@ -11115,10 +11151,15 @@ export class TUI extends Container {
 		if (performance.now() - now >= HOST_RESIZE_GEOMETRY_PROBE_SLOW_MS) {
 			this.#hostResizeGeometryProbeDisabledUntil = performance.now() + HOST_RESIZE_GEOMETRY_PROBE_BACKOFF_MS;
 		}
+		if (!fresh) {
+			this.#hostResizeProbeCacheScope = this.#hostResizeProbeScope;
+			this.#hostResizeProbeCache = geometry;
+		}
 		return geometry;
 	}
 
 	#requestHostResizeFromProbe(probe: { columns: number; rows: number }): void {
+		this.#armHostResizeProbeWindow();
 		if (this.#hostResizeQueryActive) return;
 		if (this.#pendingHostResizeState?.columns === probe.columns && this.#pendingHostResizeState.rows === probe.rows)
 			return;
@@ -11157,7 +11198,7 @@ export class TUI extends Container {
 	}
 
 	#staleHostFrameGeometry(width: number, height: number): boolean {
-		if (this.options.queryHostResize === undefined) return false;
+		if (this.options.queryHostResize === undefined || this.#stopping) return false;
 		const probe = this.#probeHostResizeGeometry();
 		if (probe && (probe.columns !== width || probe.rows !== height)) {
 			this.#requestHostResizeFromProbe(probe);
