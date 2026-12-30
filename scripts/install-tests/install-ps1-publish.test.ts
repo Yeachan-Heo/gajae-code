@@ -703,6 +703,55 @@ describe.skipIf(!powershell)("install.ps1 binary publish", () => {
 		}
 	}, 60_000);
 
+	test("legacy retirement requires no installed runtime and refuses an existing one", async () => {
+		const dir = await makeDir();
+		const existing = path.join(dir, "gjc.exe");
+		const missing = path.join(dir, "missing.exe");
+		await Bun.write(existing, "old-binary");
+		const helperPrelude = [
+			`$ast = [System.Management.Automation.Language.Parser]::ParseFile('${installPs1Path}', [ref]$null, [ref]$null)`,
+			"$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-LegacyRetirementHasNoOlderRuntime' }, $true); Invoke-Expression $fn.Extent.Text",
+		];
+		const accepted = await runPowershell(
+			[
+				...helperPrelude,
+				"function Resolve-InstalledGjc { param([switch]$AllowBun) return $null }",
+				`"ACCEPT=" + (Test-LegacyRetirementHasNoOlderRuntime -InstalledPath '${missing}')`,
+			].join("\n"),
+		);
+		expect(accepted.stdout).toContain("ACCEPT=True");
+
+		const refusedDestination = await runPowershell(
+			[
+				...helperPrelude,
+				"function Resolve-InstalledGjc { param([switch]$AllowBun) return $null }",
+				`"REFUSED=" + (Test-LegacyRetirementHasNoOlderRuntime -InstalledPath '${existing}')`,
+			].join("\n"),
+		);
+		expect(refusedDestination.stdout).toContain("REFUSED=False");
+
+		const refusedResolved = await runPowershell(
+			[
+				...helperPrelude,
+				"function Resolve-InstalledGjc { param([switch]$AllowBun) return 'C:\\fake\\gjc.exe' }",
+				`"REFUSED=" + (Test-LegacyRetirementHasNoOlderRuntime -InstalledPath '${missing}')`,
+			].join("\n"),
+		);
+		expect(refusedResolved.stdout).toContain("REFUSED=False");
+
+		const fallbackRefusal = await runPowershell(
+			[
+				...helperPrelude,
+				`$ast = [System.Management.Automation.Language.Parser]::ParseFile('${installPs1Path}', [ref]$null, [ref]$null)`,
+				"$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-PrePublishRetirement' }, $true); Invoke-Expression $fn.Extent.Text",
+				"function Test-OptOutAwareRuntime { param($ExePath) return $false }",
+				"function Resolve-InstalledGjc { param([switch]$AllowBun) return $null }",
+				`try { Invoke-PrePublishRetirement -ExePath 'C:\\candidate.exe' -InstalledPath '${existing}'; 'UNEXPECTED' } catch { 'ERROR: ' + $_.Exception.Message }`,
+			].join("\n"),
+		);
+		expect(fallbackRefusal.stdout).toContain("Install the latest gjc release, which supports --retire-only.");
+	}, 60_000);
+
 	test("legacy config-name sanitizer rejects backslash-delimited parent segments", async () => {
 		const script = [
 			`$ast = [System.Management.Automation.Language.Parser]::ParseFile('${installPs1Path}', [ref]$null, [ref]$null)`,

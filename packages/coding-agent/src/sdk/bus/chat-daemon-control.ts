@@ -1298,6 +1298,73 @@ export async function captureChatDaemonOwnerLockLease(lock: string): Promise<Cha
 	}
 }
 
+/**
+ * Prove a chat daemon has no published owner after retirement while holding
+ * the shared startup exclusion, so a start already holding the guard is either
+ * observed as a live owner (refused) or has finished without publishing, and a
+ * start arriving later sees the pending recovery intent before it can publish.
+ * That serialization is why leftover lock/state files of a provably-gone owner
+ * (dead PID, or live PID with a provably different incarnation) can be accepted
+ * as retired without deleting or rewriting them.
+ */
+export async function verifyChatDaemonOwnerAbsent(input: {
+	agentDir: string;
+	kind: ChatDaemonKind;
+	pidAlive?: (pid: number) => boolean;
+	pidIncarnation?: (pid: number) => string | undefined;
+}): Promise<boolean> {
+	const pidAlive = input.pidAlive ?? defaultPidAlive;
+	const pidIncarnation = input.pidIncarnation ?? defaultPidIncarnation;
+	try {
+		return await withDaemonStartupExclusion(input.agentDir, input.kind, async () => {
+			const paths = chatDaemonPaths(input.agentDir, input.kind);
+			const lockLease = await captureChatDaemonOwnerLockLease(paths.lock);
+			if (lockLease.status === "unreadable") return false;
+			if (lockLease.status === "present") {
+				let owner: unknown;
+				try {
+					owner = JSON.parse(lockLease.lease.content);
+				} catch {
+					return false;
+				}
+				if (!isChatDaemonOwnerLock(owner)) return false;
+				if (pidAlive(owner.pid)) {
+					if (!hasProcessIncarnationAuthority(owner.incarnation)) return false;
+					const current = pidIncarnation(owner.pid);
+					if (!hasProcessIncarnationAuthority(current) || current === owner.incarnation) return false;
+				}
+			}
+			let raw: string;
+			try {
+				raw = await fs.promises.readFile(paths.state, "utf8");
+			} catch (error) {
+				return (error as NodeJS.ErrnoException).code === "ENOENT";
+			}
+			let state: unknown;
+			try {
+				state = JSON.parse(raw);
+			} catch {
+				return false;
+			}
+			if (isExactPreUpgradeUnavailableChatDaemonState(state)) return !pidAlive(state.pid);
+			if (!hasSafeChatDaemonOwnerShape(state)) return false;
+			if (
+				!hasSafeChatDaemonStateShape(state) &&
+				!isRecognizedLegacyGeneration((state as { generation?: unknown }).generation)
+			)
+				return false;
+			if (state.stoppedAt !== undefined) return true;
+			if (pidAlive(state.pid)) {
+				const current = pidIncarnation(state.pid);
+				if (!hasProcessIncarnationAuthority(current) || current === state.incarnation) return false;
+			}
+			return true;
+		});
+	} catch {
+		return false;
+	}
+}
+
 /** Convenience wrapper for existing call sites that only need the lease or `undefined` (absent or unreadable alike). */
 async function captureChatDaemonOwnerLockLeaseOrUndefined(lock: string): Promise<ChatDaemonOwnerLockLease | undefined> {
 	const result = await captureChatDaemonOwnerLockLease(lock);

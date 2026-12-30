@@ -2260,9 +2260,8 @@ export async function acquireDaemonOwnership(input: {
 	const transition = await acquireTransitionLock({ fs: fsImpl, path: paths.steal, pidAlive, pidIncarnation });
 	if (!transition) return { acquired: false, attached: false, provisional: true };
 	try {
-		// Serialize with installer retirement: recheck the fence *under* the transition
-		// lock, not only before it, so a startup paused between the first check and
-		// lock acquisition cannot publish ownership after an intent was persisted.
+		// Recheck under the transition lock: a retirement may persist its intent
+		// after the pre-lock check while this start is waiting to publish.
 		if (await isDaemonStartupFenced(input.settings.getAgentDir()))
 			return { acquired: false, attached: false, blocked: true };
 		const recheckedSnapshot = await readOwnerFreshnessSnapshot({ settings: input.settings, fs: fsImpl });
@@ -2415,7 +2414,7 @@ export async function renewDaemonHeartbeat(input: {
 	sleep?: (ms: number) => Promise<void>;
 	stealRetries?: number;
 	stealRetryDelayMs?: number;
-	/** Captured recovery-restart grant for the daemon child's own ready publication. */
+	/** Internal grant captured from the full-recovery restart before the daemon clears the env. */
 	recoveryRestartAuthorized?: boolean;
 }): Promise<boolean> {
 	const fsImpl = input.fs ?? nodeFs;
@@ -2434,9 +2433,6 @@ export async function renewDaemonHeartbeat(input: {
 	});
 	if (!transition) return false;
 	try {
-		// Under the same transition lock the installer's retirement protocol holds,
-		// recheck the fence before provisional->ready ownership publication. Only a
-		// recovery restart that captured its process-tree grant may bypass it.
 		if (!input.recoveryRestartAuthorized && (await isDaemonStartupFenced(input.settings.getAgentDir()))) return false;
 		const state = await readJson<DaemonState>(fsImpl, paths.state);
 		const pid = input.pid ?? state?.pid;
@@ -2706,6 +2702,7 @@ async function bindProvisionalDaemonPid(input: {
 	});
 	if (!transition) return false;
 	try {
+		if (await isDaemonStartupFenced(input.settings.getAgentDir())) return false;
 		const state = await readJson<DaemonState>(fsImpl, paths.state);
 		if (
 			!state ||
@@ -3046,6 +3043,74 @@ export async function readDaemonState(
 	fs: TelegramDaemonFs = nodeFs,
 ): Promise<DaemonState | undefined> {
 	return readJson<DaemonState>(fs, daemonPaths(settings.getAgentDir()).state);
+}
+
+/**
+ * Prove Telegram has no published owner after retirement. The check runs under
+ * the same transition lock every ownership publication takes, so a start that
+ * already held the lock is either observed as a live owner (refused) or has
+ * released it without publishing, and a start arriving later sees the pending
+ * recovery intent before it can publish. That serialization is why leftover
+ * lock/state files of a provably-gone owner (dead PID, or live PID with a
+ * provably different incarnation, including a provisional launcher PID) can be
+ * accepted as retired without deleting or rewriting them.
+ */
+export async function verifyTelegramDaemonOwnerAbsent(input: {
+	settings: Pick<Settings, "getAgentDir">;
+	fs?: TelegramDaemonFs;
+	pidAlive?: (pid: number) => boolean;
+	pidIncarnation?: (pid: number) => string | undefined;
+	retries?: number;
+	retryDelayMs?: number;
+}): Promise<boolean> {
+	const fsImpl = input.fs ?? nodeFs;
+	const pidAlive = input.pidAlive ?? defaultPidAlive;
+	const pidIncarnation = input.pidIncarnation ?? defaultPidIncarnation;
+	const paths = daemonPaths(input.settings.getAgentDir());
+	const transition = await acquireTransitionLock({
+		fs: fsImpl,
+		path: paths.steal,
+		pidAlive,
+		pidIncarnation,
+		retries: input.retries ?? 50,
+		retryDelayMs: input.retryDelayMs ?? 100,
+	});
+	if (!transition) return false;
+	try {
+		const lock = await readOwnershipLock(fsImpl, paths.lock);
+		if (lock.kind !== "missing") {
+			if (lock.kind !== "valid" && lock.kind !== "legacy") return false;
+			if (liveOwnershipLockDecision({ lock, pidAlive, pidIncarnation }) !== undefined) return false;
+		}
+		let raw: string;
+		try {
+			raw = await fsImpl.readFile(paths.state, "utf8");
+		} catch (error) {
+			return (error as NodeJS.ErrnoException).code === "ENOENT";
+		}
+		let state: unknown;
+		try {
+			state = JSON.parse(raw);
+		} catch {
+			return false;
+		}
+		if (isStoppedDaemonState(state)) return true;
+		if (isParentDaemonState(state)) return !pidAlive(state.pid);
+		if (!hasSafeDaemonStateShape(state)) return false;
+		if (pidAlive(state.pid)) {
+			const current = pidIncarnation(state.pid);
+			if (!isProcessIncarnation(current) || current === state.incarnation) return false;
+		}
+		// A provisional or rebound record keeps its launcher PID without a
+		// recorded incarnation; while it is alive this may still be a start in
+		// progress, so it cannot be proved gone.
+		if (state.launcherPid !== undefined && pidAlive(state.launcherPid)) return false;
+		return true;
+	} catch {
+		return false;
+	} finally {
+		await releaseDaemonTransitionLock({ fs: fsImpl, path: paths.steal, lock: transition });
+	}
 }
 
 /** Injectable readers for {@link resolveTelegramSetupPreflight}, defaulting to the real OS/state probes. */
@@ -4238,8 +4303,6 @@ export interface TelegramDaemonOptions {
 	adoptionIntentTtlMs?: number;
 	pid?: number;
 	pidIncarnation?: (pid: number) => string | undefined;
-	/** Process-tree grant captured before the daemon child cleared its environment. */
-	recoveryRestartAuthorized?: boolean;
 	botApi?: BotApi;
 	control?: DaemonControlHooks;
 	/** SDK-owned lifecycle service seam; production constructs it from agentDir. */
@@ -4267,6 +4330,8 @@ export interface TelegramDaemonOptions {
 	 * tests, and is never a provenance input supplied by notification factories.
 	 */
 	requireTelegramTopicEligibility?: boolean;
+	/** Internal full-recovery grant captured from the restart env before clearing it. */
+	recoveryRestartAuthorized?: boolean;
 	/**
 	 * Optional compare-and-set store for installations that share topic state
 	 * across hosts. When configured, every publication is fenced by it.
