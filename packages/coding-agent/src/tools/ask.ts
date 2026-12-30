@@ -172,6 +172,8 @@ export const GJC_ASK_ANSWER_DEADLINE_MS_ENV = "GJC_ASK_ANSWER_DEADLINE_MS";
  * and is treated as disabled exactly like any other invalid value.
  */
 export const MAX_ASK_ANSWER_DEADLINE_MS = 2_147_483_647;
+/** How long a pending workflow-gate ask waits for an answer channel to return before it is revoked. */
+export const ASK_ANSWER_CHANNEL_RECONNECT_GRACE_MS = 60_000;
 
 /**
  * How long a headless ask may wait for an answer before it gives up.
@@ -2021,16 +2023,30 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 				// answer cannot advance it. The answer deadline aborts it too.
 				const revokeGate = new AbortController();
 				let answerChannelLost = false;
-				const stopAnswerChannelWatch = gateEmitter.onGateAnswerChannelChanged?.(() => {
+				let channelLossTimer: NodeJS.Timeout | undefined;
+				const hasAnswerChannel = (): boolean => {
 					if (
 						gateEmitter.hasRemoteGateAnswerChannel?.() === true &&
 						(!isExecutionApprovalQuestion || gateEmitter.hasExecutionApprovalAnswerChannel?.() === true)
 					)
-						return;
+						return true;
 					const source = answerSource();
-					if (source && isWorkflowGateBridgingAskSource(this.session.getSessionId?.(), source)) return;
-					answerChannelLost = true;
-					revokeGate.abort();
+					return source !== undefined && isWorkflowGateBridgingAskSource(this.session.getSessionId?.(), source);
+				};
+				// A submitting client may disconnect and a responder may reconnect while the
+				// question is pending, so only a loss that outlasts the grace period ends it.
+				const stopAnswerChannelWatch = gateEmitter.onGateAnswerChannelChanged?.(() => {
+					if (hasAnswerChannel()) {
+						clearTimeout(channelLossTimer);
+						channelLossTimer = undefined;
+						return;
+					}
+					channelLossTimer ??= setTimeout(() => {
+						channelLossTimer = undefined;
+						if (hasAnswerChannel()) return;
+						answerChannelLost = true;
+						revokeGate.abort();
+					}, ASK_ANSWER_CHANNEL_RECONNECT_GRACE_MS);
 				});
 				try {
 					// Recheck immediately before opening the gate: the channel might have been closed
@@ -2053,6 +2069,7 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 					throw error;
 				} finally {
 					stopAnswerChannelWatch?.();
+					clearTimeout(channelLossTimer);
 					stopGateObservation?.();
 				}
 				const decoded = gateAnswerToResult(gateQuestion, answer);

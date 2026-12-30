@@ -8,6 +8,12 @@ import { deriveIdempotencyIdentity } from "../src/sdk/broker/identity";
 import { brokerShutdownSendAction } from "../src/sdk/broker/transport";
 import { SdkClient } from "../src/sdk/client/client";
 
+const BROKER_HELLO = {
+	type: "broker_hello",
+	protocolVersion: 3,
+	capabilities: ["terminal_abort_expected_sdk_run_token_v1"],
+};
+
 async function nextFrame(ws: WebSocket): Promise<Record<string, unknown>> {
 	return await new Promise((resolve, reject) => {
 		const timeout = setTimeout(() => reject(new Error("Timed out waiting for broker frame")), 2_000);
@@ -123,7 +129,7 @@ describe("SDK broker WebSocket transport", () => {
 			const wrong = new WebSocket(`${discovery.url}/?token=wrong`);
 			await new Promise<void>(resolve => wrong.addEventListener("close", () => resolve(), { once: true }));
 			const ws = await connect(`${discovery.url}/?token=${discovery.token}`);
-			expect(await nextFrame(ws)).toEqual({ type: "broker_hello", protocolVersion: 3 });
+			expect(await nextFrame(ws)).toEqual(BROKER_HELLO);
 			ws.send("{");
 			expect(await nextFrame(ws)).toEqual({
 				type: "broker_response",
@@ -184,7 +190,7 @@ describe("SDK broker WebSocket transport", () => {
 			expect(broker.ownsDiscovery).toBe(false);
 			expect(broker.hasPublishedDiscovery).toBe(false);
 			ws = await connect(`${discovery!.url}/?token=${discovery!.token}`);
-			expect(await nextFrame(ws)).toEqual({ type: "broker_hello", protocolVersion: 3 });
+			expect(await nextFrame(ws)).toEqual(BROKER_HELLO);
 			const beforeReady = nextFrame(ws);
 			ws.send(
 				JSON.stringify({
@@ -263,7 +269,7 @@ describe("SDK broker WebSocket transport", () => {
 
 			const ws = await connect(`${discovery.url}/?token=${discovery.token}`);
 			try {
-				expect(await nextFrame(ws)).toEqual({ type: "broker_hello", protocolVersion: 3 });
+				expect(await nextFrame(ws)).toEqual(BROKER_HELLO);
 				expect(
 					await lookupLifecycle(ws, {
 						id: "lookup-ok",
@@ -383,7 +389,7 @@ describe("SDK broker WebSocket transport", () => {
 		expect(Buffer.byteLength(request)).toBeLessThan(4 * 1024 * 1024);
 		const ws = await connect(`${discovery.url}/?token=${discovery.token}`);
 		try {
-			expect(await nextFrame(ws)).toEqual({ type: "broker_hello", protocolVersion: 3 });
+			expect(await nextFrame(ws)).toEqual(BROKER_HELLO);
 			const response = nextFrame(ws);
 			ws.send(request);
 			expect(await response).toEqual({
@@ -416,7 +422,7 @@ describe("SDK broker WebSocket transport", () => {
 		const discovery = await broker.start();
 
 		const ws = await connect(`${discovery.url}/?token=${discovery.token}`);
-		expect(await nextFrame(ws)).toEqual({ type: "broker_hello", protocolVersion: 3 });
+		expect(await nextFrame(ws)).toEqual(BROKER_HELLO);
 		ws.send(JSON.stringify({ type: "broker_request", id: "shutdown", operation: "broker.shutdown", input: {} }));
 		expect(await nextFrame(ws)).toEqual({
 			type: "broker_response",
@@ -435,9 +441,9 @@ describe("SDK broker WebSocket transport", () => {
 		const discovery = await broker.start();
 		try {
 			const oversizedClient = await connect(`${discovery.url}/?token=${discovery.token}`);
-			expect(await nextFrame(oversizedClient)).toEqual({ type: "broker_hello", protocolVersion: 3 });
+			expect(await nextFrame(oversizedClient)).toEqual(BROKER_HELLO);
 			const healthyClient = await connect(`${discovery.url}/?token=${discovery.token}`);
-			expect(await nextFrame(healthyClient)).toEqual({ type: "broker_hello", protocolVersion: 3 });
+			expect(await nextFrame(healthyClient)).toEqual(BROKER_HELLO);
 			const oversizedFrame = JSON.stringify({
 				type: "broker_request",
 				id: "too-large",
