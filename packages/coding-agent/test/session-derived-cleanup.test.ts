@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import * as native from "@gajae-code/natives";
+import * as natives from "@gajae-code/natives";
 import {
 	FileSessionStorage,
 	SessionDeleteVerificationError,
@@ -1391,41 +1391,50 @@ describe("session derived artifact cleanup", () => {
 
 	it("authorizes and cleans spills for a case-variant transcript spelling on win32", async () => {
 		const fixture = makeFixture("Session.jsonl");
-		const actualSpill = writeSpill(fixture, "idx", "index\n");
 		const aliasTranscript = path.join(fixture.sessionsDir, "session.jsonl");
-		const aliasSpill = `${aliasTranscript}.spill.idx`;
-		const mapAlias = (value: fs.PathLike): fs.PathLike => {
-			if (typeof value !== "string") return value;
-			if (value === aliasTranscript) return fixture.transcriptPath;
-			if (value.startsWith(`${aliasTranscript}.spill.`))
-				return `${fixture.transcriptPath}${value.slice(aliasTranscript.length)}`;
-			return value;
-		};
-		const lstatSync = fs.lstatSync.bind(fs);
-		vi.spyOn(fs, "lstatSync").mockImplementation(((pathname: fs.PathLike, options?: unknown) =>
-			lstatSync(mapAlias(pathname), options as never)) as typeof fs.lstatSync);
-		const openSync = fs.openSync.bind(fs);
-		vi.spyOn(fs, "openSync").mockImplementation(((pathname: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) =>
-			openSync(mapAlias(pathname), flags, mode)) as typeof fs.openSync);
-		vi.spyOn(native, "windowsOrdinalCaseFold").mockImplementation(value => value.toLowerCase());
-		const originalExactUnlink = native.exactUnlink;
-		vi.spyOn(native, "exactUnlink").mockImplementation((pathname, identity) =>
-			originalExactUnlink(pathname === aliasSpill ? actualSpill : pathname, identity),
-		);
-		// Prime the native loader while the host platform still matches the installed addon.
-		await fixture.storage.listFilesByMtime(fixture.sessionsDir, "*.jsonl");
+		const requestedSpill = `${aliasTranscript}.spill.idx`;
+		const listedSpill = `${fixture.transcriptPath}.spill.idx`;
+		if (process.platform !== "win32") {
+			vi.spyOn(natives, "windowsOrdinalCaseFold").mockImplementation(value => value.toUpperCase());
+		}
+		if (pathExists(aliasTranscript)) {
+			writeSpill(fixture, "idx", "index\n");
+		} else {
+			// Case sensitivity belongs to the directory, including on Windows. Model the listing
+			// and alias lookups only when needed; native unlink always uses a real requested path.
+			fs.writeFileSync(requestedSpill, "index\n");
+			const readdir = fs.readdirSync.bind(fs);
+			vi.spyOn(fs, "readdirSync").mockImplementation(((directory: fs.PathLike, options?: unknown) => {
+				if (directory !== fixture.sessionsDir || options !== undefined) return readdir(directory, options as never);
+				return readdir(directory).map(name =>
+					name === path.basename(requestedSpill) ? path.basename(listedSpill) : name,
+				);
+			}) as typeof fs.readdirSync);
+			const mapAlias = (value: fs.PathLike): fs.PathLike => {
+				if (value === aliasTranscript) return fixture.transcriptPath;
+				if (value === listedSpill) return requestedSpill;
+				return value;
+			};
+			const lstatSync = fs.lstatSync.bind(fs);
+			vi.spyOn(fs, "lstatSync").mockImplementation(((pathname: fs.PathLike, options?: unknown) =>
+				lstatSync(mapAlias(pathname), options as never)) as typeof fs.lstatSync);
+			const openSync = fs.openSync.bind(fs);
+			vi.spyOn(fs, "openSync").mockImplementation(((pathname: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) =>
+				openSync(mapAlias(pathname), flags, mode)) as typeof fs.openSync);
+		}
 		const platform = Object.getOwnPropertyDescriptor(process, "platform");
 		Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
 		try {
 			const authorization = await fixture.storage.captureSessionDerivedArtifacts(aliasTranscript);
 			expect(authorization.transcriptPath).toBe(aliasTranscript);
-			expect(authorization.spillFiles.map(spill => spill.path)).toEqual([aliasSpill]);
+			expect(authorization.spillFiles.map(spill => spill.path)).toEqual([requestedSpill]);
 			removeTranscript(fixture);
 
 			expect(await fixture.storage.deleteSessionDerivedArtifacts(aliasTranscript, authorization)).toEqual({
 				kind: "cleaned",
 			});
-			expect(pathExists(actualSpill)).toBe(false);
+			expect(pathExists(requestedSpill)).toBe(false);
+			expect(pathExists(listedSpill)).toBe(false);
 		} finally {
 			if (platform) Object.defineProperty(process, "platform", platform);
 		}
