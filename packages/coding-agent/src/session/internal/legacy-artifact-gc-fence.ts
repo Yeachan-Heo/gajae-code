@@ -57,7 +57,7 @@ type Refusal =
 	| "artifact_quarantine_retained"
 	| "artifact_directory_changed";
 
-function directoryIdentity(root: fs.BigIntStats): ManagedGcArtifactPlan["directory"] {
+function directoryIdentity(root: fs.BigIntStats): NonNullable<ManagedGcArtifactPlan["directory"]> {
 	if (!root.isDirectory() || root.isSymbolicLink()) throw new Error("artifact_namespace_check_failed");
 	return {
 		dev: String(root.dev),
@@ -121,7 +121,7 @@ export function inspectDisplacedGcTrees(
  * listing, retirement check or detach snapshot. Never cache permission to delete. */
 export class LegacyArtifactGcFence {
 	#reason?: Refusal;
-	#removed?: { transcript: string; directory: ManagedGcArtifactPlan["directory"] };
+	#removed?: { transcript: string; directory: NonNullable<ManagedGcArtifactPlan["directory"]> };
 	#capacity?: { checked: boolean; failure?: Error };
 
 	shareCapacity(state: { checked: boolean; failure?: Error }): void {
@@ -145,7 +145,13 @@ export class LegacyArtifactGcFence {
 	/** Only a successful native exact removal can prove absence without a replay scan. */
 	recordRemoval(transcript: string, root: fs.BigIntStats): void {
 		const directory = directoryIdentity(root);
-		if (this.#plan?.directory && util.isDeepStrictEqual(directory, this.#plan.directory))
+		if (
+			(this.#plan?.directory && util.isDeepStrictEqual(directory, this.#plan.directory)) ||
+			(!this.#plan &&
+				this.#initialRoot !== undefined &&
+				this.#initialRoot !== null &&
+				this.#initialRoot === `${directory.dev}:${directory.ino}`)
+		)
 			this.#removed = { transcript, directory };
 	}
 
@@ -378,7 +384,21 @@ export class LegacyArtifactGcFence {
 				}
 			}
 			const root = fs.lstatSync(directory, { bigint: true, throwIfNoEntry: false });
-			if (!root) return undefined;
+			if (!root) {
+				if (this.#initialRoot !== undefined && this.#initialRoot !== null) {
+					const planned = this.#plan?.directory;
+					const removed = this.#removed;
+					const proven = planned
+						? this.removedPlan(transcriptPath, planned)
+						: removed?.transcript === transcriptPath &&
+							`${removed.directory.dev}:${removed.directory.ino}` === this.#initialRoot;
+					if (!proven) {
+						this.#reason ??= "artifact_directory_changed";
+						return this.#reason;
+					}
+				}
+				return undefined;
+			}
 			if (!root.isDirectory() || root.isSymbolicLink()) {
 				this.#reason = "artifact_namespace_check_failed";
 				return this.#reason;

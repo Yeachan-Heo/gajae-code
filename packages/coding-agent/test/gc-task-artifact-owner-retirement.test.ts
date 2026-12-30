@@ -5000,3 +5000,154 @@ describe("journal effect capture", () => {
 		expect(fs.readFileSync(fixture.transcriptPath)).toEqual(fixtureTranscriptBytes);
 	});
 });
+
+describe("artifact root settlement proof", () => {
+	function displaceAfterRootDiscovery(root: string, displaced: string): () => boolean {
+		let injected = false;
+		const original = LegacyArtifactGcFence.prototype.bindInitialRoot;
+		vi.spyOn(LegacyArtifactGcFence.prototype, "bindInitialRoot").mockImplementation(function (
+			this: LegacyArtifactGcFence,
+			pathname: string,
+		) {
+			original.call(this, pathname);
+			if (!injected && pathname === root) {
+				injected = true;
+				fs.renameSync(root, displaced);
+			}
+		});
+		return () => injected;
+	}
+
+	it.each([
+		false,
+		true,
+	])("settlement proof: withholds an ordinary expired transcript when its initially present artifact root is renamed after discovery (prune: %s)", async prune => {
+		const fixture = makeFixture();
+		const directory = path.dirname(fixture.transcriptPath);
+		const sessionId = `ordinary-${crypto.randomUUID()}`;
+		const transcriptPath = path.join(directory, `${sessionId}.jsonl`);
+		fs.writeFileSync(
+			transcriptPath,
+			`${JSON.stringify({ type: "session", id: sessionId, cwd: fixture.cwd, version: 3 })}\n`,
+			{ mode: 0o600 },
+		);
+		const sibling = transcriptPath.slice(0, -".jsonl".length);
+		fs.mkdirSync(sibling, { mode: 0o700 });
+		const log = path.join(sibling, "3.bash.log");
+		const marker = path.join(sibling, ".artifact-id-9");
+		await Bun.write(log, "ordinary expired output", { mode: 0o600 });
+		await Bun.write(marker, "", { mode: 0o600 });
+		await backdate(log, 90);
+		await backdate(marker, 90);
+		await backdate(transcriptPath, 90);
+		writeSession(fixture.scope, "newest-session", fixture.cwd);
+		const transcriptBytes = fs.readFileSync(transcriptPath);
+		const owner = snapshotTree(fixture.ownerPath);
+		const displaced = path.join(fixture.root, "displaced-ordinary-root");
+		const injected = displaceAfterRootDiscovery(sibling, displaced);
+
+		const report = await runGc(fixture, prune);
+
+		expect(injected()).toBe(true);
+		const record = report.surfaces.sessions.records.find(item => item.path === transcriptPath);
+		expect(record).toMatchObject({
+			action: "keep",
+			reason: expect.stringContaining("artifact_directory_changed"),
+		});
+		expect(report.totals.failed).toBe(0);
+		expect(fs.existsSync(transcriptPath)).toBe(true);
+		expect(fs.readFileSync(transcriptPath)).toEqual(transcriptBytes);
+		expect(fs.existsSync(sibling)).toBe(false);
+		expect(fs.existsSync(displaced)).toBe(true);
+		expect(await Bun.file(path.join(displaced, "3.bash.log")).text()).toBe("ordinary expired output");
+		expect(fs.existsSync(path.join(displaced, ".artifact-id-9"))).toBe(true);
+		expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
+	});
+
+	it.each([
+		false,
+		true,
+	])("settlement proof: withholds a v1 prepared transcript when its initially present artifact root is renamed after discovery (prune: %s)", async prune => {
+		const fixture = makeFixture();
+		await backdate(fixture.transcriptPath, 90);
+		const sibling = fixture.transcriptPath.slice(0, -".jsonl".length);
+		fs.mkdirSync(sibling, { mode: 0o700 });
+		const log = path.join(sibling, "3.bash.log");
+		const marker = path.join(sibling, ".artifact-id-9");
+		await Bun.write(log, "v1 prepared output", { mode: 0o600 });
+		await Bun.write(marker, "", { mode: 0o600 });
+		await backdate(log, 90);
+		await backdate(marker, 90);
+		writeSession(fixture.scope, "newest-session", fixture.cwd);
+		const prepared = await publishPrepared(fixture, 1);
+		expect(prepared.receipt.state).toBe("prepared");
+		expect(prepared.receipt.artifactPlan).toBeUndefined();
+		const transcript = fs.readFileSync(fixture.transcriptPath);
+		const owner = snapshotTree(fixture.ownerPath);
+		const journal = journalRecords(fixture.scope.directoryPath);
+		expect(journal.map(entry => entry.record.state)).toEqual(["prepared"]);
+		const displaced = path.join(fixture.root, "displaced-v1-prepared-root");
+		const injected = displaceAfterRootDiscovery(sibling, displaced);
+
+		const report = await runGc(fixture, prune);
+
+		expect(injected()).toBe(true);
+		const record = report.surfaces.sessions.records.find(item => item.path === fixture.transcriptPath);
+		expect(record).toMatchObject({
+			action: "reclaim_failed",
+			phase: "artifacts",
+			reason: "retention_incomplete: artifact_directory_changed: prepared_artifact_effect_unknown",
+			error: "artifact_directory_changed: prepared_artifact_effect_unknown",
+		});
+		expect(report.totals.failed).toBeGreaterThan(0);
+		expect(fs.existsSync(fixture.transcriptPath)).toBe(true);
+		expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcript);
+		expect(fs.existsSync(sibling)).toBe(false);
+		expect(fs.existsSync(displaced)).toBe(true);
+		expect(await Bun.file(path.join(displaced, "3.bash.log")).text()).toBe("v1 prepared output");
+		expect(fs.existsSync(path.join(displaced, ".artifact-id-9"))).toBe(true);
+		expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
+		expect(journalRecords(fixture.scope.directoryPath)).toEqual(journal);
+		expect(await readManagedGcSessionRetirementReceiptReadOnly(fixture.scope, fixture.transcriptPath)).toEqual(
+			prepared.receipt,
+		);
+	});
+
+	it.each([
+		false,
+		true,
+	])("settlement proof: reports artifact_hash_budget_exceeded for a sparse artifact larger than 64 MiB in dry and prune (prune: %s)", async prune => {
+		const fixture = makeFixture();
+		const cwdB = path.join(fixture.root, "workspace-b");
+		fs.mkdirSync(cwdB, { mode: 0o700 });
+		const scopeB = managedScope(fixture.agentDir, fixture.sessionsRoot, cwdB);
+		const transcriptB = writeSession(scopeB, `gc-owner-free-${crypto.randomUUID()}`, cwdB);
+		await backdate(transcriptB, 5);
+		const artifactsB = transcriptB.slice(0, -".jsonl".length);
+		fs.mkdirSync(artifactsB, { mode: 0o700 });
+		const sparsePath = path.join(artifactsB, "3.bash.log");
+		const sparseSize = 64 * 1024 * 1024 + 1;
+		const fd = fs.openSync(sparsePath, "w", 0o600);
+		try {
+			fs.ftruncateSync(fd, sparseSize);
+		} finally {
+			fs.closeSync(fd);
+		}
+		const marker = path.join(artifactsB, ".artifact-id-9");
+		await Bun.write(marker, "", { mode: 0o600 });
+		await backdate(sparsePath, 90);
+		await backdate(marker, 90);
+		writeSession(scopeB, "newest-b", cwdB);
+
+		const report = await runGc(fixture, prune);
+		const record = report.surfaces.artifacts.records.find(item => item.path === sparsePath);
+		expect(record).toMatchObject({
+			action: "keep",
+			reason: "artifact_hash_budget_exceeded",
+			withheld: true,
+			bytes: sparseSize,
+		});
+		expect(fs.existsSync(sparsePath)).toBe(true);
+		expect(fs.lstatSync(sparsePath, { bigint: true }).size).toBe(BigInt(sparseSize));
+	});
+});

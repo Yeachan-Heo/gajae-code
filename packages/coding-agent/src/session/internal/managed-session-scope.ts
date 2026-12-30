@@ -2991,6 +2991,7 @@ export class ManagedGcArtifactJournal {
 	// One budget per disk collection, not per candidate or per lock. Even
 	// repeated invalidations by other writers cannot force unbounded rescans.
 	readonly #unverified = new Set<string>();
+	readonly #aliasReservations = new Set<string>();
 	#remainingLookups = MANAGED_GC_INVENTORY_MAX_WORK_UNITS;
 	#reserveLookups(count: number): void {
 		if (count > this.#remainingLookups) {
@@ -3033,7 +3034,7 @@ export class ManagedGcArtifactJournal {
 		const parent = managedGcDirectoryEvidence(fs.lstatSync(scope.directoryPath, { bigint: true }));
 		// A failed rebuild stays unavailable for this pass. Do not retry an
 		// incomplete or over-budget scan for every candidate in the scope.
-		if (this.#unverified.has(directory) || this.#remainingLookups === 0) return true;
+		if (this.#unverified.has(directory)) return true;
 		let index = this.#scopes.get(directory);
 		if (
 			!index ||
@@ -3041,6 +3042,7 @@ export class ManagedGcArtifactJournal {
 			index.parent.dev !== parent.dev ||
 			index.parent.ino !== parent.ino
 		) {
+			if (!this.#remainingLookups) return true;
 			this.#unverified.add(directory);
 			const inventory = managedGcReceiptDirectoryInventory(scope, store, operation);
 			const history: MutableManagedGcReceiptHistory = { encodedBytes: 0, admittedFiles: new Set() };
@@ -3090,14 +3092,23 @@ export class ManagedGcArtifactJournal {
 			)
 				throw new Error("managed_gc_scope_authority_mismatch");
 			index = { evidence: inventory.evidence, parent, paths, liveAliases: new Set(), identities, prefixes };
+			this.#reserveLookups(index.paths.size);
 			this.#refreshAliases(index, scope, parent);
 			this.#scopes.set(directory, index);
 			this.#unverified.delete(directory);
-		} else if (!managedGcSameDirectoryEvidence(index.parent, parent)) {
-			this.#unverified.add(directory);
-			this.#refreshAliases(index, scope, parent);
-			this.#unverified.delete(directory);
+		} else {
+			// Reserve the possible parent change caused by the preceding deletion
+			// in both modes. A locked second check need not reserve twice unless
+			// the parent actually changed between the two checks.
+			const changed = !managedGcSameDirectoryEvidence(index.parent, parent);
+			if (changed || !this.#aliasReservations.has(transcriptPath)) this.#reserveLookups(index.paths.size);
+			if (changed) {
+				this.#unverified.add(directory);
+				this.#refreshAliases(index, scope, parent);
+				this.#unverified.delete(directory);
+			}
 		}
+		this.#aliasReservations.add(transcriptPath);
 		const current = fs.lstatSync(transcriptPath, { bigint: true });
 		const sibling = fs.lstatSync(transcriptPath.slice(0, -".jsonl".length), { bigint: true, throwIfNoEntry: false });
 		store.assertBound();
@@ -3125,7 +3136,6 @@ export class ManagedGcArtifactJournal {
 	): void {
 		// Parent mutations can change live aliases, not the immutable journal.
 		const aliases = new Set<string>();
-		this.#reserveLookups(index.paths.size);
 		for (const [pathname, retiredRoot] of index.paths) {
 			const live = fs.lstatSync(pathname, { bigint: true, throwIfNoEntry: false });
 			if (!live) continue;

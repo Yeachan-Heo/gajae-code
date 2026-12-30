@@ -459,12 +459,12 @@ async function planSessionRetirement(
 
 	const directory = path.dirname(transcriptPath);
 	const artifactsPresent = storage.existsSync(transcriptPath.slice(0, -".jsonl".length));
-	if (
-		!artifactsPresent &&
-		gcContinuationReceipt?.state === "prepared" &&
-		gcContinuationReceipt.artifactPlan?.directory
-	)
-		return unknownPreparedEffect("artifact_removal_effect_unknown");
+	if (!artifactsPresent && gcContinuationReceipt?.state === "prepared") {
+		if (gcContinuationReceipt.artifactPlan?.directory)
+			return unknownPreparedEffect("artifact_removal_effect_unknown");
+		const refusal = guard.recheck(transcriptPath);
+		if (refusal) return unknownPreparedEffect(refusal);
+	}
 	if (ownerLocator && artifactsPresent && !gcContinuationReceipt?.artifactsRemoved) {
 		try {
 			guard.preflight(sessionsRoot);

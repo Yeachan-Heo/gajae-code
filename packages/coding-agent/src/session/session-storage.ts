@@ -1220,7 +1220,10 @@ function spillBirthtime(stat: fs.BigIntStats): bigint | undefined {
 	return typeof stat.birthtimeNs === "bigint" && stat.birthtimeNs > 0n ? stat.birthtimeNs : undefined;
 }
 
-export function captureRegularFileIdentity(pathname: string): SessionDerivedFileIdentity | undefined {
+export function captureRegularFileIdentity(
+	pathname: string,
+	maxBytes?: bigint,
+): SessionDerivedFileIdentity | undefined {
 	let pre: fs.BigIntStats;
 	try {
 		pre = fs.lstatSync(pathname, { bigint: true });
@@ -1245,6 +1248,8 @@ export function captureRegularFileIdentity(pathname: string): SessionDerivedFile
 	}
 	try {
 		const before = fs.fstatSync(fd, { bigint: true });
+		if (maxBytes !== undefined && before.size > maxBytes)
+			throw new SessionDeleteVerificationError("identity", "Derived artifact exceeds identity hash budget");
 		if (
 			!before.isFile() ||
 			before.nlink !== 1n ||

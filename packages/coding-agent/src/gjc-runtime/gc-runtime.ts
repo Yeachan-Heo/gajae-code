@@ -1075,7 +1075,10 @@ async function measureGcDiskTree(
 				continue;
 			}
 			if (entry.isDirectory()) {
-				if (fence) {
+				if (fence && visited > GC_DISK_MAX_WALK_ENTRIES) {
+					partial = true;
+					fence.reserveSibling();
+				} else if (fence) {
 					try {
 						fence.pinDescendant(child, await fsp.lstat(child, { bigint: true }));
 					} catch {
@@ -1551,10 +1554,15 @@ async function runGcDiskSessions(input: {
 				const aliases = byIdentity.get(`${Number(dev)}:${Number(ino)}`);
 				let matched = false;
 				for (const alias of aliases ?? []) {
-					if (
-						(receipt.state === "prepared" && !receipt.artifactPlan) ||
-						matchesRetirementPrefix(alias.path, { size, sha256 }, dev, ino)
-					) {
+					// The conservative inode reservation above protects rewritten
+					// aliases, but inode reuse alone cannot suppress orphan reporting.
+					// v1 has no durable tree key. A possible alias with its own
+					// sibling must remain reserved even after a header rewrite.
+					const possibleTree =
+						receipt.state === "prepared" &&
+						!receipt.artifactPlan &&
+						storage.existsSync(alias.path.slice(0, -".jsonl".length));
+					if (possibleTree || matchesRetirementPrefix(alias.path, { size, sha256 }, dev, ino)) {
 						alias.fence.protectRetirementFiles();
 						matched = true;
 					}
@@ -2227,6 +2235,10 @@ async function runGcDiskArtifacts(input: {
 	errors: GcDiskError[];
 }): Promise<void> {
 	const { surface, survivors, references, agentDir, now, prune, errors } = input;
+	// Reserve logical bytes before hashing, identically for preview and prune.
+	// Both TS and native code verify the selected contents under the index lock.
+	const maxFileBytes = 64 * 1024 * 1024;
+	let remainingHashBytes = 4 * maxFileBytes;
 	const journal = new ManagedGcArtifactJournal();
 	const sessionIndex = new SessionIndex(agentDir);
 	try {
@@ -2428,12 +2440,29 @@ async function runGcDiskArtifacts(input: {
 						withheldBytes += record.bytes;
 						continue;
 					}
+					if (record.bytes > maxFileBytes || record.bytes > remainingHashBytes) {
+						record.reason = "artifact_hash_budget_exceeded";
+						record.withheld = true;
+						withheld++;
+						withheldBytes += record.bytes;
+						continue;
+					}
+					remainingHashBytes -= record.bytes;
 					record.action = "would_reclaim";
 					record.reason = "unreferenced_by_any_live_session";
-
-					if (prune || managedCwd !== undefined) candidates.push({ record, stat });
+					candidates.push({ record, stat });
 				}
 				if (!candidates.length || !recheckRetention) continue;
+				if (formatProtection) {
+					for (const { record } of candidates) {
+						record.action = "keep";
+						record.reason = formatProtection.reason;
+						record.withheld = true;
+						withheld++;
+						withheldBytes += record.bytes;
+					}
+					continue;
+				}
 				const check = () => {
 					const reason = transcript.fence.recheck(transcript.path);
 					return transcript.fence.reserved ? "retirement_journal_protected" : (reason ?? recheckRetention());
@@ -2464,11 +2493,11 @@ async function runGcDiskArtifacts(input: {
 						}
 					}
 				};
-				if (managedCwd === undefined) {
-					await sweep();
-					continue;
-				}
 				try {
+					if (managedCwd === undefined) {
+						if (prune) await sweep();
+						continue;
+					}
 					const resolved = resolveManagedGcScopeForRead({ cwd: managedCwd, agentDir, sessionsRoot: surface.root });
 					// Both modes must verify the same scope before counting reclaimable bytes.
 					// Match only the direct project child; the profile's parent may be an alias.
@@ -2673,7 +2702,7 @@ async function removeGcDiskEntry(
 					identity.nlink !== 1n
 				)
 					return { removed: false, reason: "entry_identity_changed", withheld: true };
-				const file = captureRegularFileIdentity(target);
+				const file = captureRegularFileIdentity(target, identity.size);
 				if (
 					!file ||
 					file.dev !== identity.dev ||
@@ -2714,7 +2743,7 @@ async function removeGcDiskEntry(
 				if (!result.ok)
 					return { removed: false, reason: `entry_remove_failed: ${result.code ?? "unknown"}`, withheld: true };
 				const debris = path.join(physicalParent, quarantineName);
-				const proof = captureRegularFileIdentity(debris);
+				const proof = captureRegularFileIdentity(debris, 0n);
 				if (proof && proof.dev === identity.dev && proof.ino === identity.ino && proof.size === 0) {
 					// Renaming changes ctime. Bind only the inert zero-byte inode, its
 					// parent, single link, content and modification time across that rename.
