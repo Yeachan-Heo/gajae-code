@@ -3823,6 +3823,11 @@ export class TUI extends Container {
 			Math.min(Math.max(0, previousLines.length - 1), this.#viewportTopRow + Math.max(1, this.terminal.rows) - 1),
 		);
 		this.#shellHiddenCursorColumn = Math.max(0, this.terminal.columns - 1);
+		const observedWidth = Math.max(1, this.terminal.columns);
+		const previousPrimaryWidth =
+			this.#shellExitPrimaryWidth > 0 && observedWidth === this.#shellExitStaleWidth
+				? this.#shellExitPrimaryWidth
+				: observedWidth;
 		this.#shellExitStaleWidth = 0;
 		this.#shellExitPrimaryWidth = 0;
 		this.terminal.setAlternateScreen(true, { emit: false });
@@ -3834,10 +3839,12 @@ export class TUI extends Container {
 		this.#shellResized = false;
 		this.#shellDirty = false;
 		this.#shellResizeSteps = [];
-		this.#shellRecordedWidth = this.terminal.columns;
+		this.#shellRecordedWidth = observedWidth;
 		this.#shellRecordedHeight = this.terminal.rows;
-		this.#shellAltWidthDelta = 0;
-		this.#shellBaseWidth = this.terminal.columns;
+		const initialAltWidthDelta = observedWidth - previousPrimaryWidth;
+		this.#shellAltWidthDelta =
+			this.#usesGhosttyShellResizeModel() && Math.abs(initialAltWidthDelta) === 1 ? initialAltWidthDelta : 0;
+		this.#shellBaseWidth = previousPrimaryWidth;
 		this.#shellMinHeight = Math.max(1, this.terminal.rows);
 		this.#shellExitRenderPending = false;
 		this.#renderShellNow();
@@ -3909,12 +3916,24 @@ export class TUI extends Container {
 		this.#shellLastCursorKey = "";
 		this.#shellPendingEnterEscape = false;
 		this.#shellExitRenderPending = true;
-		if (this.#usesGhosttyShellResizeModel() && this.#shellAltWidthDelta !== 0) {
-			// The primary width is known even while the process size cache still
-			// reports the alternate-screen width. Render the exit frame at the
-			// primary width directly instead of trusting stale terminal.columns.
-			this.#shellExitStaleWidth = Math.max(1, this.#shellRecordedWidth);
-			this.#shellExitPrimaryWidth = Math.max(1, this.#shellRecordedWidth - this.#shellAltWidthDelta);
+		if (this.#usesGhosttyShellResizeModel()) {
+			if (this.#shellAltWidthDelta !== 0) {
+				// The primary width is known even while the process size cache still
+				// reports the alternate-screen width. Render the exit frame at the
+				// primary width directly instead of trusting stale terminal.columns.
+				this.#shellExitStaleWidth = Math.max(1, this.#shellRecordedWidth);
+				this.#shellExitPrimaryWidth = Math.max(1, this.#shellRecordedWidth - this.#shellAltWidthDelta);
+			} else if (Math.abs(this.terminal.columns - this.#shellRecordedWidth) === 1) {
+				// The host switched to its alternate-screen width without delivering a
+				// resize notification while the shell was open. The recorded width is
+				// still the primary width; the current terminal.columns is the stale alt
+				// width. Render the exit frame at the recorded primary width.
+				this.#shellExitStaleWidth = Math.max(1, this.terminal.columns);
+				this.#shellExitPrimaryWidth = Math.max(1, this.#shellRecordedWidth);
+			} else {
+				this.#shellExitStaleWidth = 0;
+				this.#shellExitPrimaryWidth = 0;
+			}
 		} else {
 			this.#shellExitStaleWidth = 0;
 			this.#shellExitPrimaryWidth = 0;
@@ -4177,6 +4196,7 @@ export class TUI extends Container {
 			this.#shellLastFrameRows === null || width !== this.#shellLastWidth || height !== this.#shellLastHeight;
 		const previousRows = this.#shellLastFrameRows;
 		const out: string[] = [];
+		let enterToggle: string | undefined;
 		if (this.#shellPendingEnterEscape) {
 			if (this.#usesGhosttyShellResizeModel()) {
 				// Mode 1049 saves the primary cursor. Pin it to the bottom-right cell
@@ -4185,9 +4205,9 @@ export class TUI extends Container {
 				// reflowed row of the bottom line on narrow widths, then trims and
 				// restores the same row frontier on shrink/grow instead of leaving
 				// untrimmed trailing blank rows that later overlap newly admitted output.
-				out.push(`\x1b[${Math.max(1, this.terminal.rows)};${Math.max(1, this.terminal.columns)}H\x1b[?1049h`);
+				enterToggle = `\x1b[${Math.max(1, this.terminal.rows)};${Math.max(1, this.terminal.columns)}H\x1b[?1049h`;
 			} else {
-				out.push("\x1b[?1049h");
+				enterToggle = "\x1b[?1049h";
 			}
 			this.#shellPendingEnterEscape = false;
 		}
@@ -4212,7 +4232,7 @@ export class TUI extends Container {
 		} else if (installed || this.#shellLastCursorKey !== "hidden") {
 			out.push("\x1b[?25l");
 		}
-		if (out.length === 0) {
+		if (out.length === 0 && !enterToggle) {
 			this.#shellLastFrameRows = screenRows;
 			this.#shellLastWidth = width;
 			this.#shellLastHeight = height;
@@ -4223,6 +4243,7 @@ export class TUI extends Container {
 		}
 		if (this.#synchronizedOutputBegin) out.unshift(this.#synchronizedOutputBegin);
 		if (bounceAlternate) out.unshift("\x1b[?1049l\x1b[?1049h");
+		if (enterToggle) out.unshift(enterToggle);
 		if (this.#synchronizedOutputEnd) out.push(this.#synchronizedOutputEnd);
 		const written = this.#writeTerminal(out.join(""));
 		this.#lastRenderWriteSucceeded = written;
