@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import telegramDaemonGenerationManifest from "./telegram-daemon-generation-manifest.json" with { type: "json" };
-import { BATCH_OVERHEAD_MINUTES, batchTaskShards, describeTasks, estimateTaskCost, expandWithDependents, isDarwinArm64TabWorkerSmokePath, isPackageTestPath, isSchemaContractPath, isTelegramDaemonGenerationGuardFile, isWindowsSessionPathRegressionPath, loadBuildInventory, matrixBatchIdentity, needsDarwinArm64TabWorkerSmoke, needsTelegramDaemonGenerationGuard, needsWindowsSessionPathRegression, normalizeChangedPaths, omittedPackageTestPaths, packageScriptCommand, planFullTasks, planTargetedTasks, planTasks, requiresCargoWorkspaceEmergency, resolvePackageCwd, runCommand, runCommandWithTimeout, taskTimeoutMinutes, validateAffectedAggregate, type AffectedAggregateResults, type CargoInventoryUnit, type TaskMatrixEntry, type WorkspacePackage } from "./ci-dev-affected";
+import { BATCH_OVERHEAD_MINUTES, batchTaskShards, describeTasks, estimateTaskCost, expandWithDependents, isDarwinArm64TabWorkerSmokePath, isDesktopTauriPath, isPackageTestPath, isSchemaContractPath, isTelegramDaemonGenerationGuardFile, isWindowsSessionPathRegressionPath, loadBuildInventory, matrixBatchIdentity, needsDarwinArm64TabWorkerSmoke, needsTelegramDaemonGenerationGuard, needsWindowsSessionPathRegression, normalizeChangedPaths, omittedPackageTestPaths, packageScriptCommand, planFullTasks, planTargetedTasks, planTasks, requiresCargoWorkspaceEmergency, resolvePackageCwd, runCommand, runCommandWithTimeout, taskTimeoutMinutes, validateAffectedAggregate, type AffectedAggregateResults, type CargoInventoryUnit, type TaskMatrixEntry, type WorkspacePackage } from "./ci-dev-affected";
 import fc from "fast-check";
 import { enumerateTestFiles, selectShard } from "./run-bun-test-files";
 import {
@@ -88,6 +88,87 @@ describe("planTasks command shape (issue #622)", () => {
 		expect(runTest?.cwd).toBe(resolvePackageCwd("packages/example"));
 	});
 
+});
+
+describe("desktop standalone Tauri crate coverage", () => {
+	test("PR and push plans select standalone Tauri check and test tasks for crate changes", async () => {
+		const paths = ["packages/desktop/src-tauri/src/main.rs"];
+		for (const tasks of [await planTargetedTasks(paths, [], []), await planTasks(paths, packages)]) {
+			const check = tasks.find(task => task.key === "desktop-tauri-check");
+			const runTest = tasks.find(task => task.key === "desktop-tauri-test");
+			expect(check).toBeDefined();
+			expect(runTest).toBeDefined();
+			expect(check?.command).toEqual(packageScriptCommand("check:tauri"));
+			expect(runTest?.command).toEqual(packageScriptCommand("test:tauri"));
+			expect(check?.cwd).toBe(resolvePackageCwd("packages/desktop"));
+			expect(runTest?.cwd).toBe(resolvePackageCwd("packages/desktop"));
+			const capabilities = { rust: true, nextest: false, nativeConsumer: false, nativeProducer: false };
+			expect(check?.capabilities).toEqual(capabilities);
+			expect(runTest?.capabilities).toEqual(capabilities);
+		}
+	});
+
+	test("Tauri manifest and lockfile changes select the standalone crate checks", async () => {
+		for (const changedPath of ["packages/desktop/src-tauri/Cargo.toml", "packages/desktop/src-tauri/Cargo.lock"]) {
+			expect(isDesktopTauriPath(changedPath)).toBe(true);
+			const tasks = await planTargetedTasks([changedPath], [], []);
+			expect(tasks.some(task => task.key === "desktop-tauri-check")).toBe(true);
+			expect(tasks.some(task => task.key === "desktop-tauri-test")).toBe(true);
+		}
+	});
+
+	test("non-app changes do not select standalone Tauri tasks", async () => {
+		for (const paths of [["packages/desktop/src/index.ts"], ["packages/coding-agent/src/cli.ts"]]) {
+			const pr = await planTargetedTasks(paths, [], []);
+			const push = await planTasks(paths, packages);
+			expect(pr.some(task => task.key.startsWith("desktop-tauri-"))).toBe(false);
+			expect(push.some(task => task.key.startsWith("desktop-tauri-"))).toBe(false);
+		}
+	});
+
+	test("Tauri tasks are rust fast-lane shards and do not require native addon builds", async () => {
+		const tasks = await planTargetedTasks(["packages/desktop/src-tauri/src/main.rs"], [], []);
+		const entries = await describeTasks(tasks);
+		const tauri = entries.filter(entry => entry.key.startsWith("desktop-tauri-"));
+		expect(tauri.map(entry => entry.key).sort()).toEqual(["desktop-tauri-check", "desktop-tauri-test"]);
+		expect(tauri.every(entry => entry.rust && !entry.nextest && !entry.native && !entry.nativeBuild && entry.cwd === "packages/desktop")).toBe(true);
+		const batches = batchTaskShards(tauri.map((entry, slot) => ({ ...entry, slot })));
+		expect(batches.fast.flatMap(batch => JSON.parse(batch.keys) as string[]).sort()).toEqual(["desktop-tauri-check", "desktop-tauri-test"]);
+		expect(batches.native).toEqual([]);
+	});
+
+	test("desktop package scripts target the standalone manifest and CI installs Linux Tauri deps only for Tauri shards", async () => {
+		const manifest = await Bun.file(path.join(import.meta.dir, "..", "packages", "desktop", "package.json")).json() as { scripts?: Record<string, string> };
+		expect(manifest.scripts?.["check:tauri"]).toBe("cargo check --manifest-path src-tauri/Cargo.toml --locked");
+		expect(manifest.scripts?.["test:tauri"]).toBe("cargo test --manifest-path src-tauri/Cargo.toml --locked");
+		const workflow = await Bun.file(path.join(import.meta.dir, "..", ".github", "workflows", "dev-ci.yml")).text();
+		const fastStart = workflow.indexOf("\n  affected-fast-shards:\n");
+		const fastEnd = workflow.indexOf("\n  pr-preflight:\n", fastStart);
+		expect(fastStart).toBeGreaterThan(0);
+		expect(fastEnd).toBeGreaterThan(fastStart);
+		const fastJob = workflow.slice(fastStart, fastEnd);
+		const installStart = fastJob.indexOf("- name: Install Tauri native build dependencies");
+		expect(installStart).toBeGreaterThan(0);
+		const installStep = fastJob.slice(installStart, fastJob.indexOf("- name: Generate Tauri crate icons", installStart));
+		for (const token of [
+			"if: ${{ contains(matrix.keys, 'desktop-tauri-') }}",
+			"sudo apt-get update",
+			"libwebkit2gtk-4.1-dev",
+			"libgtk-3-dev",
+			"libsoup-3.0-dev",
+			"libayatana-appindicator3-dev",
+			"librsvg2-dev",
+		]) {
+			expect(installStep).toContain(token);
+		}
+		expect(installStep).not.toContain("||");
+		const iconStep = fastJob.slice(installStart, fastJob.indexOf("- name: Run affected task shard", installStart));
+		expect(iconStep).toContain("- name: Generate Tauri crate icons");
+		expect(iconStep).toContain("working-directory: packages/desktop");
+		expect(iconStep).toContain("run: bun run icons");
+		expect(workflow.indexOf("Install Tauri native build dependencies", fastEnd)).toBe(-1);
+		expect(workflow.indexOf("Generate Tauri crate icons", fastEnd)).toBe(-1);
+	});
 });
 
 describe("dev-ci canonical-plan workflow contract", () => {

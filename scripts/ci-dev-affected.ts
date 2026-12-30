@@ -1854,6 +1854,9 @@ export async function planTasks(
 	if (paths.some(isSchemaContractPath)) {
 		addSchemaSyncTask(tasks);
 	}
+	if (paths.some(isDesktopTauriPath)) {
+		addDesktopTauriTasks(tasks);
+	}
 
 	if (rustChanged) {
 		add(tasks, "rust-check", "Rust check", ["bun", "run", "check:rs"]);
@@ -1926,6 +1929,9 @@ export async function planTargetedTasks(
 		add(tasks, "root-check", "Root TypeScript/tooling check", ["bun", "run", "ci:check:full"]);
 		addNativeBuild(tasks);
 		addWorkspaceTestTasks(tasks, packages);
+	}
+	if (relevant.some(isDesktopTauriPath)) {
+		addDesktopTauriTasks(tasks);
 	}
 
 	for (const changedPath of relevant) {
@@ -2460,6 +2466,20 @@ export function isRustPath(changedPath: string): boolean {
 		changedPath.startsWith(".cargo/") ||
 		["Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml", "rustfmt.toml", ".rustfmt.toml", "clippy.toml", ".clippy.toml"].includes(fileName)
 	);
+}
+
+// packages/desktop/src-tauri is a standalone Tauri workspace outside the root
+// Cargo workspace, so root Rust tasks never compile or test it. Select its
+// dedicated manifest checks whenever any file in that crate changes.
+export function isDesktopTauriPath(changedPath: string): boolean {
+	return changedPath === "packages/desktop/src-tauri" || changedPath.startsWith("packages/desktop/src-tauri/");
+}
+
+function addDesktopTauriTasks(tasks: Map<string, Task>): void {
+	const cwd = resolvePackageCwd("packages/desktop");
+	const capabilities: TaskCapabilities = { rust: true, nextest: false, nativeConsumer: false, nativeProducer: false };
+	add(tasks, "desktop-tauri-check", "Desktop Tauri crate check", packageScriptCommand("check:tauri"), cwd, capabilities);
+	add(tasks, "desktop-tauri-test", "Desktop Tauri crate tests", packageScriptCommand("test:tauri"), cwd, capabilities);
 }
 
 function isInstallPath(changedPath: string): boolean {
