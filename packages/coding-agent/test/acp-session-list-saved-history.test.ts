@@ -216,6 +216,7 @@ async function fakeIndexBroker(
 		...(options.hostSessionStorageModule ? { hostSessionStorageModule: options.hostSessionStorageModule } : {}),
 		...(hostSessionStorageIdentity ? { hostSessionStorageIdentity } : {}),
 		exitReceipts: 1,
+		acpParentEnrollment: 1,
 		subsessions: 1,
 		ownerId: "test-owner",
 		pid: process.pid,
