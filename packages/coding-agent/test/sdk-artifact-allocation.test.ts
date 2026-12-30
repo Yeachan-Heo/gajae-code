@@ -940,7 +940,10 @@ describe("SDK output artifact allocation", () => {
 		15_000,
 	);
 
-	it("hides child Bash links after replacing only its store while keeping the parent's same-numbered job readable", async () => {
+	it.each([
+		"parent",
+		"child",
+	] as const)("preserves only the other producer's Bash links after replacing the %s store", async change => {
 		const parentFixture = await createFixture("explicit", {
 			asyncJobs: true,
 			toolNames: ["bash", "job"],
@@ -1013,6 +1016,19 @@ describe("SDK output artifact allocation", () => {
 				}
 			}
 
+			if (change === "parent") {
+				parentSessionManager.adoptArtifactManager(
+					new ArtifactManager(path.join(parentFixture.tempDir, "replacement")),
+				);
+				for (const query of [{ list: true }, { poll: [childJob.id] }]) {
+					const snapshot = await childJobTool.execute("child-after-parent-change", query);
+					expect(textOf(snapshot)).toContain(childRef);
+					expect(JSON.stringify(snapshot.details)).toContain(childRef);
+					if ("list" in query) await startAsyncBash(parent, "new-parent-job", "parent replacement");
+				}
+				expect(await childStore.readRange(childArtifactId)).toContain("child original artifact://99999");
+				return;
+			}
 			const replacement = new ArtifactManager(path.join(childFixture.tempDir, "replacement"));
 			childSessionManager.adoptArtifactManager(replacement);
 			expect(childSessionManager.getArtifactManager()).toBe(replacement);

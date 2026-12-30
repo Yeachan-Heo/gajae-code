@@ -379,7 +379,7 @@ export class JobTool implements AgentTool<typeof jobSchema, JobToolDetails> {
 			// A job that outlived its artifact-owning endpoint keeps its raw output,
 			// but generated references to the previous session's artifacts become
 			// portable notices. Restored rollback jobs stay current and keep theirs.
-			const portable = !manager.isCurrentEndpointJob(latest);
+			const portable = !manager.isCurrentEndpointJob(latest, this.session.getArtifactOwnerToken?.());
 			const resultText =
 				latest.resultText && portable ? withoutOutputNotice(latest, latest.resultText) : latest.resultText;
 			const errorText =

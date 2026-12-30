@@ -958,7 +958,7 @@ export class SubagentTool implements AgentTool<typeof subagentSchema, SubagentTo
 		// A job that outlived its artifact-owning endpoint keeps its raw output,
 		// but generated artifact references become portable notices. Restored
 		// rollback jobs stay current and keep their references.
-		const portable = !manager.isCurrentEndpointJob(job);
+		const portable = !manager.isCurrentEndpointJob(job, this.session.getArtifactOwnerToken?.());
 		const output = previewJobOutput(job, verbosity, portable);
 		const outputRef =
 			record && !portable && verifiedOutputIds.has(record.subagentId) ? `agent://${record.subagentId}` : undefined;

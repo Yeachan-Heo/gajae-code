@@ -16156,6 +16156,10 @@ export class SessionManager {
 	 */
 	#withSessionPersistenceFenceSync<T>(operation: () => T): T {
 		this.#assertTranscriptPublicationWritable();
+		return this.#withPersistenceLockSync(operation);
+	}
+
+	#withPersistenceLockSync<T>(operation: () => T): T {
 		this.#assertStagedWritable();
 		if (this.#persistenceFenceDepth > 0) return operation();
 		this.#persistenceFenceDepth = 1;
@@ -16883,7 +16887,11 @@ export class SessionManager {
 		if (!sessionFile) return false;
 		const runtime = this.#sidecarRuntime;
 		if (!runtime?.enabled || runtime.tail.transcriptSize !== descriptor.size) return false;
-		return this.#withSessionPersistenceFenceSync(() => {
+		// Only bounded first-open supplies the discovered header ID. Its
+		// disposable marker must be built before adoption, without granting
+		// reentrant callers permission to mutate the staged transcript.
+		if (sessionIdOverride === undefined) this.#assertTranscriptPublicationWritable();
+		return this.#withPersistenceLockSync(() => {
 			const markerPath = runtime.commitPath;
 			const gen = this.#commitGen + 1;
 			const metadataDeltaCommit = this.#buildMetadataDeltaCommit();

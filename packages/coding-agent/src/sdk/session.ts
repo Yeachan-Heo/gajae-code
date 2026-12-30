@@ -4487,6 +4487,7 @@ async function createRegisteredSession(
 						const producer = getToolSessionManager();
 						return receiver => {
 							if (!current()) return false;
+							if (typeof receiver === "symbol") return receiver === producer.getArtifactOwnerToken();
 							if (!receiver || receiver === producer) return true;
 							// A shared job endpoint alone cannot make a child's artifact IDs
 							// resolvable by the session that receives ordinary completions.

@@ -29281,7 +29281,8 @@ export class AgentSession {
 					const previousEndpoint = this.#asyncJobEndpointId(previousSessionIdentity, previousSessionFile);
 					const jobs = AsyncJobManager.forEndpoint(previousEndpoint);
 					const rekey = jobs && jobs === (this.#ownedAsyncJobManager ?? AsyncJobManager.instance());
-					if (this.#ownedAsyncJobManager || rekey) await this.#settleOwnAsyncJobsBeforeArtifactRetirement();
+					// A child may have owner-scoped jobs without an endpoint of its own.
+					await this.#settleOwnAsyncJobsBeforeArtifactRetirement();
 					this.#assertJobManagerEndpointAdmission(forkedManager.getSessionId(), forkedManager.getSessionFile());
 					// A check alone would let a second manager take the key while MCP
 					// retirement is committing, after its controls can no longer roll back.
