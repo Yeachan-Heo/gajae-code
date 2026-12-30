@@ -9675,6 +9675,7 @@ export class TUI extends Container {
 				(prevViewportTop >= baseline || this.#liveOverlapEnd > 0 || lanePadding > 0);
 			const mayFillArchived =
 				!hostPullsHistory &&
+				!this.terminal.resizeRetainsHistory &&
 				visibleHardwareCursor() &&
 				!initialRender &&
 				!restartViewportRepaintPending &&
@@ -9741,6 +9742,7 @@ export class TUI extends Container {
 			if (anchoredBody && !chromeOverlayExited) {
 				const mayFillArchived =
 					!hostPullsHistory &&
+					!this.terminal.resizeRetainsHistory &&
 					visibleHardwareCursor() &&
 					!initialRender &&
 					!restartViewportRepaintPending &&

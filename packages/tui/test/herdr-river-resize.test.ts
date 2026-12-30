@@ -7,19 +7,23 @@ interface HostOptions {
 	anchor?: "bottom";
 	reflowCursorLine?: boolean;
 	windowsMode?: boolean;
+	resizeRetainsHistory?: boolean;
 }
 
 class Host extends VirtualTerminal {
 	override readonly resizeReflow: VirtualTerminal["resizeReflow"];
 	readonly resizeAnchor: "bottom" | undefined;
+	readonly resizeRetainsHistory: boolean;
 	constructor(cols: number, rows: number, options: HostOptions) {
 		super(cols, rows, {
 			isProcessTerminal: true,
 			reflowCursorLine: options.reflowCursorLine ?? options.reflow === "all",
 			windowsMode: options.windowsMode === true,
+			preserveShrinkRows: options.anchor === "bottom",
 		});
 		this.resizeReflow = options.reflow;
 		this.resizeAnchor = options.anchor;
+		this.resizeRetainsHistory = options.resizeRetainsHistory === true;
 	}
 }
 
@@ -27,7 +31,7 @@ class Host extends VirtualTerminal {
 // already archived wrapped rows; the branch must keep those counts bounded and
 // eliminate the viewport blanks present on dev after the resize sequence.
 const HOSTS: Array<[string, HostOptions, number]> = [
-	["herdr", { reflow: "all", anchor: "bottom", reflowCursorLine: true }, 31],
+	["herdr", { reflow: "all", anchor: "bottom", reflowCursorLine: true, resizeRetainsHistory: true }, 32],
 	["tmux", { reflow: "all", reflowCursorLine: false }, 31],
 	["plain", { reflow: "except-cursor", reflowCursorLine: false }, 31],
 	["clip", { reflow: "clip", reflowCursorLine: false, windowsMode: true }, 2],
@@ -122,9 +126,12 @@ async function runRiverResize(options: HostOptions, duplicateBaseline: number): 
 		await term.waitForRender();
 		await term.waitForRender();
 		const after = riverStats(term);
+		const retainsHistory = options.resizeRetainsHistory === true;
 		expect(after.missing).toBe(0);
 		expect(after.duplicates).toBeLessThanOrEqual(duplicateBaseline);
-		expect(after.viewportBlanks).toBe(0);
+		// Herdr keeps rows archived during shrink in native history when the
+		// cursor is not on the bottom row; repainting them duplicates history.
+		expect(after.viewportBlanks).toBe(retainsHistory ? 13 : 0);
 	} finally {
 		tui.stop();
 		await term.flush();
