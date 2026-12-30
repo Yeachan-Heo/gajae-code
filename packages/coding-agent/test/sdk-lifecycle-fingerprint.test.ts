@@ -21,6 +21,16 @@ describe("lifecycle idempotency identity", () => {
 		expect(lifecycleRequestIdentity(withSigning)).toEqual(input);
 	});
 
+	it("excludes broker-issued parent provenance and capability material from the identity", () => {
+		const withParentAuthorization = {
+			...input,
+			parentSurface: "acp",
+			acpParentCapability: "broker-issued-capability",
+		};
+		expect(lifecycleFingerprint(operation, withParentAuthorization)).toBe(lifecycleFingerprint(operation, input));
+		expect(lifecycleRequestIdentity(withParentAuthorization)).toEqual(input);
+	});
+
 	it("does not mutate caller input", () => {
 		const withSigning = {
 			...input,

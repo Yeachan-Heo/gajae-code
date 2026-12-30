@@ -1,5 +1,6 @@
 import { parseModelString } from "../config/model-resolver";
 import { type AgentSession, isSessionDisposalIncompleteError } from "../session/agent-session";
+import { markHostedParent, markLifecycleParent } from "../session/primary-control-surface";
 import { type CreateAgentSessionOptions, createAgentSession, type DeferredMcpConfigStartupResult } from "./session";
 import {
 	lifecycleMcpStartupTimeoutOption,
@@ -64,6 +65,8 @@ export type CreateLifecycleAgentSessionOptions = Omit<CreateAgentSessionOptions,
 	readiness?: "immediate" | "deferred";
 	/** Broker-issued lifecycle request identity published with host registration. */
 	lifecycleRequestId?: string;
+	/** Broker-issued trusted ACP parent-enrollment provenance. */
+	parentSurface?: "acp";
 };
 
 export interface SdkLifecycleStartupOwner {
@@ -112,6 +115,7 @@ export async function createLifecycleAgentSession(
 			mcpStartupTimeoutMs,
 			readiness: _readiness,
 			lifecycleRequestId: _lifecycleRequestId,
+			parentSurface,
 			...sessionOptions
 		} = options;
 		const internalOptions = {
@@ -134,6 +138,8 @@ export async function createLifecycleAgentSession(
 			[lifecycleStartupCapabilityOption]: SdkStartupCapability;
 			[lifecycleMcpStartupTimeoutOption]?: number;
 		};
+		if (parentSurface === "acp") markLifecycleParent(internalOptions);
+		if ((options as { inheritedContext?: object }).inheritedContext) markHostedParent(internalOptions);
 		const result = await createAgentSession(internalOptions);
 		if (capability.cancelled) {
 			try {
