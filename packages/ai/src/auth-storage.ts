@@ -1872,7 +1872,8 @@ class AuthStorageUsageCache implements UsageCache {
 		const payload = JSON.stringify({ value, expiresAt: entry.expiresAt });
 		const durableExpiresAt =
 			entry.value === null ? entry.expiresAt : Math.max(entry.expiresAt, Date.now() + USAGE_LAST_GOOD_RETENTION_MS);
-		this.store.setCache(`${USAGE_CACHE_PREFIX}${key}`, payload, Math.floor(durableExpiresAt / 1000));
+		// The payload holds the exact expiry; the row must not vanish before it.
+		this.store.setCache(`${USAGE_CACHE_PREFIX}${key}`, payload, Math.ceil(durableExpiresAt / 1000));
 	}
 
 	deletePrefix(prefix: string): void {
@@ -6599,6 +6600,7 @@ export class AuthStorage {
 		request: UsageRequestDescriptor,
 		timeoutMs?: number,
 		logDetails: boolean = true,
+		onRetryAfter?: (retryAt: number) => void,
 	): Promise<UsageReport | null> {
 		const resolver = this.#usageProviderResolver;
 		if (!resolver) return null;
@@ -6666,6 +6668,7 @@ export class AuthStorage {
 				{
 					fetch: this.#usageFetch,
 					logger: logDetails ? this.#usageLogger : undefined,
+					onRetryAfter,
 				},
 				requestCredentialId,
 			);
@@ -6775,7 +6778,10 @@ export class AuthStorage {
 		timeoutMs: number | undefined,
 		logDetails: boolean,
 	): Promise<UsageReport | null> {
-		const report = await this.#fetchUsageUncached(request, timeoutMs, logDetails);
+		let retryAt = 0;
+		const report = await this.#fetchUsageUncached(request, timeoutMs, logDetails, at => {
+			retryAt = at;
+		});
 		if (this.#getProviderGeneration(provider) !== credentialGeneration) return null;
 		if (report !== null && this.#acceptUsageReport(request, report)) {
 			// Success: stagger per-credential cache expiry so all accounts don't
@@ -6795,7 +6801,9 @@ export class AuthStorage {
 		const lastGood = this.#withoutRefusedReport(request, this.#readRetainedLastGoodUsage(cacheKey));
 		const backoffMs = lastGood !== null ? USAGE_FAILURE_BACKOFF_MS : USAGE_FAILURE_NEGATIVE_TTL_MS;
 		const backoffJitter = backoffMs * (Math.random() * 0.5 - 0.25);
-		this.#usageCache.set(cacheKey, { value: lastGood, expiresAt: Date.now() + backoffMs + backoffJitter });
+		// Never probe again before the provider's own `Retry-After`; the jitter then only adds to it.
+		const expiresAt = Math.max(Date.now() + backoffMs + backoffJitter, retryAt && retryAt + Math.abs(backoffJitter));
+		this.#usageCache.set(cacheKey, { value: lastGood, expiresAt });
 		return lastGood;
 	}
 

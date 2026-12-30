@@ -99,6 +99,7 @@ type Fixture = {
 	sendStopped(reason: StoppedReason): void;
 	sendToolStart(toolCallId: string): void;
 	sendToolEnd(toolCallId: string): void;
+	sendModelChanged(model: string, sessionId?: string): void;
 	sendSessionClosed(): void;
 	sendSessionTerminated(): void;
 	acknowledgeCancel(): void;
@@ -196,6 +197,7 @@ async function createFixture(options: FixtureOptions = {}): Promise<Fixture> {
 	let commandId = "";
 	let turnId = "";
 	let promptSocket: TestSocket | undefined;
+	let endpointSocket: TestSocket | undefined;
 	let server!: ReturnType<typeof Bun.serve>;
 	let deferredPromptAcknowledgement:
 		| { socket: TestSocket; id: unknown; result: { commandId: string; turnId: string; accepted: true } }
@@ -308,6 +310,20 @@ async function createFixture(options: FixtureOptions = {}): Promise<Fixture> {
 			},
 		});
 	};
+	const sendModelChanged = (model: string, frameSessionId: string = sessionId): void => {
+		if (!endpointSocket) throw new Error("Expected an endpoint socket");
+		endpointSocket.send(
+			JSON.stringify({
+				type: "event",
+				kind: "model_changed",
+				sessionId: frameSessionId,
+				payload: {
+					event_type: "model_changed",
+					event: { type: "model_changed", model },
+				},
+			}),
+		);
+	};
 	const sendSessionClosed = (): void => {
 		send({
 			type: "event",
@@ -342,6 +358,7 @@ async function createFixture(options: FixtureOptions = {}): Promise<Fixture> {
 				socket.send(JSON.stringify({ type: "hello", connectionId: "acp-prompt-watchdog" }));
 			},
 			message(socket, raw) {
+				endpointSocket = socket;
 				const frame = JSON.parse(String(raw)) as Record<string, unknown>;
 				if (frame.type === "register_provider") {
 					socket.send(
@@ -529,6 +546,7 @@ async function createFixture(options: FixtureOptions = {}): Promise<Fixture> {
 		sendStopped,
 		sendToolStart,
 		sendToolEnd,
+		sendModelChanged,
 		sendSessionClosed,
 		sendSessionTerminated,
 		acknowledgeCancel,
@@ -2125,6 +2143,34 @@ test("an ACP prompt replacing a held wait is admitted instead of conflicting", a
 	} finally {
 		fixture.sendStopped("cancelled");
 		await pending.catch(() => {});
+		fixture.dispose();
+	}
+});
+
+test("an out-of-prompt model change updates ACP gjcModel without prompt correlation", async () => {
+	const fixture = await createFixture();
+	try {
+		const boundary = fixture.updates.length;
+		fixture.sendModelChanged("openai/foreign", "foreign-session");
+		fixture.sendModelChanged("openai/gpt-5");
+		const modelUpdates = () =>
+			fixture.updates.slice(boundary).filter(update => {
+				if (update.update.sessionUpdate !== "session_info_update") return false;
+				const meta = (update.update as { _meta?: { gjcModel?: unknown } })._meta;
+				return meta?.gjcModel !== undefined;
+			});
+		await waitFor(
+			() =>
+				modelUpdates().some(
+					update => (update.update as { _meta?: { gjcModel?: string } })._meta?.gjcModel === "openai/gpt-5",
+				),
+			"idle model update",
+		);
+		expect(
+			modelUpdates().map(update => (update.update as { _meta?: { gjcModel?: string } })._meta?.gjcModel),
+		).toEqual(["openai/gpt-5"]);
+		expect(fixture.clock.pending).toBe(0);
+	} finally {
 		fixture.dispose();
 	}
 });
