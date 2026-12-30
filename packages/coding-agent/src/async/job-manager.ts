@@ -319,10 +319,39 @@ interface AsyncJobExecution {
 	readonly artifactScope: symbol;
 	readonly isProducerCurrent?: (receiver?: SessionManager | symbol) => boolean;
 	readonly taskPathStore?: string;
+	readonly ownerTranscriptFile?: string;
 	readonly physicalCompletion: Promise<void>;
 	physicallySettled: boolean;
 	/** An evicted row's lifecycle cleanup must not race its still-running runner. */
 	pendingEvictionCleanup: boolean;
+}
+
+/** One explicit transcript/Task-store authority set retired by a committed move. */
+interface TaskMoveScope {
+	readonly taskPathStore: string;
+	readonly ownerTranscriptFile?: string;
+}
+
+/** Marker attached to a child's inherited-owner predicate by the SDK. */
+export const TASK_OWNER_TRANSCRIPT = Symbol("task-owner-transcript");
+
+/**
+ * Carry the explicit transcript that owns a Task execution alongside the output
+ * predicate without changing the public `AsyncJobRegisterOptions` call shape.
+ * The presence of the symbol (even when its value is undefined for managed
+ * destinations) separates a known child owner from an absent predicate.
+ */
+export function attachTaskOwnerTranscript<T extends (receiver?: SessionManager | symbol) => boolean>(
+	predicate: T,
+	transcriptFile: string | undefined,
+): T {
+	Object.defineProperty(predicate, TASK_OWNER_TRANSCRIPT, {
+		value: transcriptFile ? path.resolve(transcriptFile) : undefined,
+		enumerable: false,
+		configurable: false,
+		writable: false,
+	});
+	return predicate;
 }
 
 interface EvictedOutputOwnershipProof {
@@ -397,6 +426,8 @@ interface ResumeQueueEntry {
 export interface AsyncJobManagerOptions {
 	/** @internal Capture transcript authority independently of endpoint routing. */
 	captureArtifactOwner?: () => () => boolean;
+	/** @internal Explicit owner transcript for tasks admitted through this manager. */
+	captureTaskOwnerTranscript?: () => string | undefined;
 	onJobComplete: (jobId: string, text: string, job?: AsyncJob) => void | Promise<void>;
 	maxRunningJobs?: number;
 	retentionMs?: number;
@@ -721,7 +752,13 @@ export class AsyncJobManager {
 		};
 	}
 
-	readonly #movingTaskPathStores = new Set<string>();
+	readonly #movingTaskMoveScopes = new Map<symbol, TaskMoveScope>();
+	/** Committed moves refuse late registrations aimed at the retired source authority. */
+	readonly #retiredTaskMoveScopes: TaskMoveScope[] = [];
+	/** Explicit owner transcript recorded at Task admission, keyed by subagent id. */
+	readonly #taskOwnerTranscripts = new Map<string, string | undefined>();
+	readonly #subagentOwnerTranscripts = new WeakMap<SubagentRecord, string>();
+	readonly #resumeDescriptorOwnerTranscripts = new WeakMap<ResumeDescriptor, string>();
 
 	#taskPathStoreCovers(movingRoot: string, taskPathStore: string | undefined): boolean {
 		if (taskPathStore === undefined) return false;
@@ -731,39 +768,157 @@ export class AsyncJobManager {
 		);
 	}
 
-	#isTaskPathStoreMoving(taskPathStore: string | undefined): boolean {
-		if (taskPathStore === undefined) return false;
-		for (const movingRoot of this.#movingTaskPathStores) {
-			if (this.#taskPathStoreCovers(movingRoot, taskPathStore)) return true;
+	#moveScopeMatches(scope: TaskMoveScope, target: { taskPathStore?: string; ownerTranscriptFile?: string }): boolean {
+		if (this.#taskPathStoreCovers(scope.taskPathStore, target.taskPathStore)) return true;
+		if (scope.ownerTranscriptFile !== undefined && target.ownerTranscriptFile === scope.ownerTranscriptFile)
+			return true;
+		return (
+			target.ownerTranscriptFile !== undefined &&
+			this.#taskPathStoreCovers(scope.taskPathStore, target.ownerTranscriptFile)
+		);
+	}
+
+	#moveScopesOverlap(left: TaskMoveScope, right: TaskMoveScope): boolean {
+		return (
+			this.#taskPathStoreCovers(left.taskPathStore, right.taskPathStore) ||
+			this.#taskPathStoreCovers(right.taskPathStore, left.taskPathStore) ||
+			(left.ownerTranscriptFile !== undefined && left.ownerTranscriptFile === right.ownerTranscriptFile) ||
+			(right.ownerTranscriptFile !== undefined &&
+				this.#taskPathStoreCovers(left.taskPathStore, right.ownerTranscriptFile)) ||
+			(left.ownerTranscriptFile !== undefined &&
+				this.#taskPathStoreCovers(right.taskPathStore, left.ownerTranscriptFile))
+		);
+	}
+
+	#isTaskAuthorityMoving(taskPathStore?: string, ownerTranscriptFile?: string): boolean {
+		if (taskPathStore === undefined && ownerTranscriptFile === undefined) return false;
+		for (const moving of this.#movingTaskMoveScopes.values()) {
+			if (this.#moveScopeMatches(moving, { taskPathStore, ownerTranscriptFile })) return true;
 		}
 		return false;
 	}
 
-	#taskPathStoreForSubagentId(subagentId: string): string | undefined {
-		const record = this.#subagentRecords.get(subagentId);
-		if (record) return record.taskPathStore;
-		for (const candidate of this.#subagentRecords.values()) {
-			if (candidate.currentJobId === subagentId) return candidate.taskPathStore;
-		}
-		const job = this.#jobs.get(subagentId);
-		return job ? this.#executionsByJob.get(job)?.taskPathStore : undefined;
+	#isTaskAuthorityRetired(taskPathStore?: string, ownerTranscriptFile?: string): boolean {
+		if (taskPathStore === undefined && ownerTranscriptFile === undefined) return false;
+		return this.#retiredTaskMoveScopes.some(scope =>
+			this.#moveScopeMatches(scope, { taskPathStore, ownerTranscriptFile }),
+		);
 	}
 
-	#hasActiveWorkForTaskPathStore(movingRoot: string): boolean {
+	#recordTaskOwnerTranscript(record: SubagentRecord): string | undefined {
+		const stored = this.#subagentOwnerTranscripts.get(record);
+		if (stored !== undefined) return stored;
+		const mapped = this.#taskOwnerTranscripts.get(record.subagentId);
+		if (mapped !== undefined) {
+			this.#subagentOwnerTranscripts.set(record, mapped);
+			return mapped;
+		}
+		if (record.currentJobId) {
+			const job = this.#jobs.get(record.currentJobId);
+			const execution = job ? this.#executionsByJob.get(job) : undefined;
+			if (execution?.ownerTranscriptFile) {
+				this.#subagentOwnerTranscripts.set(record, execution.ownerTranscriptFile);
+				return execution.ownerTranscriptFile;
+			}
+		}
+		return undefined;
+	}
+
+	#resumeDescriptorOwnerTranscript(descriptor: ResumeDescriptor): string | undefined {
+		const stored = this.#resumeDescriptorOwnerTranscripts.get(descriptor);
+		if (stored !== undefined) return stored;
+		const mapped = this.#taskOwnerTranscripts.get(descriptor.subagentId);
+		if (mapped !== undefined) {
+			this.#resumeDescriptorOwnerTranscripts.set(descriptor, mapped);
+			return mapped;
+		}
+		return undefined;
+	}
+
+	#taskAuthorityForSubagentId(subagentId: string): { taskPathStore?: string; ownerTranscriptFile?: string } {
+		const record = this.#subagentRecords.get(subagentId);
+		if (record) {
+			return {
+				taskPathStore: record.taskPathStore,
+				ownerTranscriptFile: this.#recordTaskOwnerTranscript(record),
+			};
+		}
+		for (const candidate of this.#subagentRecords.values()) {
+			if (candidate.currentJobId === subagentId) {
+				return {
+					taskPathStore: candidate.taskPathStore,
+					ownerTranscriptFile: this.#recordTaskOwnerTranscript(candidate),
+				};
+			}
+		}
+		const job = this.#jobs.get(subagentId);
+		const execution = job ? this.#executionsByJob.get(job) : undefined;
+		return {
+			taskPathStore: execution?.taskPathStore,
+			ownerTranscriptFile: execution?.ownerTranscriptFile ?? this.#taskOwnerTranscripts.get(subagentId),
+		};
+	}
+
+	#hasActiveWorkForTaskMoveScope(scope: TaskMoveScope): boolean {
 		return (
 			[...this.#activeExecutions].some(
 				execution =>
-					execution.job.type === "task" && this.#taskPathStoreCovers(movingRoot, execution.taskPathStore),
+					execution.job.type === "task" &&
+					this.#moveScopeMatches(scope, {
+						taskPathStore: execution.taskPathStore,
+						ownerTranscriptFile: execution.ownerTranscriptFile,
+					}),
 			) ||
 			[...this.#subagentRecords.values()].some(
 				record =>
 					!this.#isTerminalSubagentStatus(record.status) &&
-					this.#taskPathStoreCovers(movingRoot, record.taskPathStore),
+					this.#moveScopeMatches(scope, {
+						taskPathStore: record.taskPathStore,
+						ownerTranscriptFile: this.#recordTaskOwnerTranscript(record),
+					}),
 			) ||
 			[...this.#publicationCleanups.values()].some(subagentId =>
-				this.#taskPathStoreCovers(movingRoot, this.#taskPathStoreForSubagentId(subagentId)),
+				this.#moveScopeMatches(scope, this.#taskAuthorityForSubagentId(subagentId)),
 			)
 		);
+	}
+
+	#retireTaskMoveScope(scope: TaskMoveScope): void {
+		if (
+			this.#retiredTaskMoveScopes.some(
+				retired =>
+					retired.taskPathStore === scope.taskPathStore &&
+					retired.ownerTranscriptFile === scope.ownerTranscriptFile,
+			)
+		)
+			return;
+		this.#retiredTaskMoveScopes.push(scope);
+		while (this.#retiredTaskMoveScopes.length > 256) this.#retiredTaskMoveScopes.shift();
+	}
+
+	#rememberTaskOwnerTranscript(subagentId: string, ownerTranscriptFile: string | undefined): void {
+		if (this.#taskOwnerTranscripts.has(subagentId)) this.#taskOwnerTranscripts.delete(subagentId);
+		this.#taskOwnerTranscripts.set(subagentId, ownerTranscriptFile);
+		while (this.#taskOwnerTranscripts.size > 4096) {
+			const oldest = this.#taskOwnerTranscripts.keys().next().value;
+			if (oldest === undefined) break;
+			this.#taskOwnerTranscripts.delete(oldest);
+		}
+	}
+
+	#resolveTaskOwnerTranscript(options?: AsyncJobRegisterOptions): string | undefined {
+		const predicate = options?.isProducerCurrent as
+			| (((receiver?: SessionManager | symbol) => boolean) & { [TASK_OWNER_TRANSCRIPT]?: string })
+			| undefined;
+		if (predicate && TASK_OWNER_TRANSCRIPT in predicate) {
+			const value = predicate[TASK_OWNER_TRANSCRIPT];
+			return value ? path.resolve(value) : undefined;
+		}
+		if (this.#captureTaskOwnerTranscript) {
+			const value = this.#captureTaskOwnerTranscript();
+			return value ? path.resolve(value) : undefined;
+		}
+		return undefined;
 	}
 
 	/** A cwd move preserves the logical session, even when the provider endpoint
@@ -799,49 +954,70 @@ export class AsyncJobManager {
 	}
 
 	/** An explicit destination promotes path-backed Task artifacts on commit. Block
-	 * before publication and revoke only the Tasks registered against this moving
-	 * store or a nested store moved inside its directory. */
-	prepareTaskPathMove(taskPathStore: string): Disposable & { commit(): void } {
+	 * before publication and revoke Tasks bound to either the moving store tree
+	 * or the explicit transcript that owned their execution. */
+	prepareTaskPathMove(
+		taskPathStore: string,
+		options?: { ownerTranscriptFile?: string },
+	): Disposable & { commit(): void } {
+		const moveScope: TaskMoveScope = {
+			taskPathStore: path.resolve(taskPathStore),
+			...(options?.ownerTranscriptFile ? { ownerTranscriptFile: path.resolve(options.ownerTranscriptFile) } : {}),
+		};
 		if (
-			[...this.#movingTaskPathStores].some(
-				movingRoot =>
-					this.#taskPathStoreCovers(movingRoot, taskPathStore) ||
-					this.#taskPathStoreCovers(taskPathStore, movingRoot),
-			) ||
-			this.#hasActiveWorkForTaskPathStore(taskPathStore)
+			[...this.#movingTaskMoveScopes.values()].some(moving => this.#moveScopesOverlap(moving, moveScope)) ||
+			this.#hasActiveWorkForTaskMoveScope(moveScope)
 		) {
 			throw new Error("Cannot move an explicit session while Task output is active or resumable.");
 		}
-		this.#movingTaskPathStores.add(taskPathStore);
+		const token = Symbol("task-move-scope");
+		this.#movingTaskMoveScopes.set(token, moveScope);
 		let released = false;
+		let committed = false;
 		return {
 			commit: () => {
-				if (released) return;
-				this.#revokeTaskPathResumeAuthority(taskPathStore);
+				if (released || committed) return;
+				committed = true;
+				this.#revokeTaskPathResumeAuthority(moveScope);
+				this.#retireTaskMoveScope(moveScope);
 			},
 			[Symbol.dispose]: () => {
 				if (released) return;
 				released = true;
-				this.#movingTaskPathStores.delete(taskPathStore);
+				this.#movingTaskMoveScopes.delete(token);
 			},
 		};
 	}
 
-	#revokeTaskPathResumeAuthority(movingRoot: string): void {
-		// Admission excluded running, paused and queued Tasks in this store tree.
-		// Every retained runner bound to its old explicit transcript (including a
-		// nested transcript inside the moved directory) is revoked here; records
-		// belonging to independent stores in a shared manager keep their authority.
+	#revokeTaskPathResumeAuthority(scope: TaskMoveScope): void {
+		// Admission excluded running, paused and queued Tasks bound to this move
+		// authority. Every retained runner/record bound to the old explicit
+		// transcript (even with an external adopted store) or to a nested store
+		// moved inside the directory is revoked here; records belonging to
+		// independent sibling transcripts/stores keep their authority.
 		let changed = false;
 		for (const [subagentId, descriptor] of [...this.#resumeDescriptors]) {
-			if (!this.#taskPathStoreCovers(movingRoot, descriptor.taskPathStore)) continue;
+			if (
+				!this.#moveScopeMatches(scope, {
+					taskPathStore: descriptor.taskPathStore,
+					ownerTranscriptFile: this.#resumeDescriptorOwnerTranscript(descriptor),
+				})
+			)
+				continue;
 			this.#resumeDescriptors.delete(subagentId);
 			this.#descriptorResumeRunners.delete(subagentId);
 			this.#descriptorResumeRunnerDescriptors.delete(subagentId);
 			changed = true;
 		}
 		for (const record of this.#subagentRecords.values()) {
-			if (!record.resumable || !this.#taskPathStoreCovers(movingRoot, record.taskPathStore)) continue;
+			if (
+				!record.resumable ||
+				!this.#moveScopeMatches(scope, {
+					taskPathStore: record.taskPathStore,
+					ownerTranscriptFile: this.#recordTaskOwnerTranscript(record),
+				})
+			)
+				continue;
 			record.resumable = false;
 			this.#touchSubagentControl(record);
 			changed = true;
@@ -987,6 +1163,7 @@ export class AsyncJobManager {
 	readonly #outputRetentionBytes = DEFAULT_JOB_OUTPUT_RETENTION_BYTES;
 	readonly #onJobComplete: AsyncJobManagerOptions["onJobComplete"];
 	readonly #captureArtifactOwner: AsyncJobManagerOptions["captureArtifactOwner"];
+	readonly #captureTaskOwnerTranscript: AsyncJobManagerOptions["captureTaskOwnerTranscript"];
 	readonly #awaitedOwners = new Map<string | undefined, { barrier: AwaitedJobs; canWake: () => boolean }>();
 	readonly #maxRunningJobs: number;
 	#pendingAdmissions = 0;
@@ -1345,6 +1522,7 @@ export class AsyncJobManager {
 	constructor(options: AsyncJobManagerOptions) {
 		this.#onJobComplete = options.onJobComplete;
 		this.#captureArtifactOwner = options.captureArtifactOwner;
+		this.#captureTaskOwnerTranscript = options.captureTaskOwnerTranscript;
 		this.#maxRunningJobs = Math.max(1, Math.floor(options.maxRunningJobs ?? DEFAULT_MAX_RUNNING_JOBS));
 		this.#retentionMs = Math.max(0, Math.floor(options.retentionMs ?? DEFAULT_RETENTION_MS));
 		this.#maxDeadLetterOverflowOwners = Math.max(
@@ -1415,8 +1593,13 @@ export class AsyncJobManager {
 			throw new OwnerSubagentShutdownError();
 		}
 		if (this.#registrationClosed) throw new Error("Async job manager is shutting down");
-		if (type === "task" && this.#isTaskPathStoreMoving(options?.taskPathStore)) {
+		const taskPathStore = type === "task" ? options?.taskPathStore : undefined;
+		const ownerTranscriptFile = type === "task" ? this.#resolveTaskOwnerTranscript(options) : undefined;
+		if (type === "task" && this.#isTaskAuthorityMoving(taskPathStore, ownerTranscriptFile)) {
 			throw new Error("Session Task output paths are moving.");
+		}
+		if (type === "task" && this.#isTaskAuthorityRetired(taskPathStore, ownerTranscriptFile)) {
+			throw new Error("Session Task output path has moved.");
 		}
 		this.#bindArtifactScope();
 		const admissionToken = options?.admissionToken;
@@ -1450,11 +1633,15 @@ export class AsyncJobManager {
 		};
 		Object.defineProperty(job, "promise", { writable: false, configurable: false });
 		if (options?.lifecycle) this.#lifecycles.set(job, options.lifecycle);
+		if (type === "task" && options?.metadata?.subagent?.id) {
+			this.#rememberTaskOwnerTranscript(options.metadata.subagent.id, ownerTranscriptFile);
+		}
 		const execution: AsyncJobExecution = {
 			job,
 			artifactScope: this.#artifactScope,
 			isProducerCurrent: options?.isProducerCurrent,
-			taskPathStore: options?.taskPathStore,
+			taskPathStore,
+			...(ownerTranscriptFile ? { ownerTranscriptFile } : {}),
 			physicalCompletion: completion.promise,
 			physicallySettled: false,
 			pendingEvictionCleanup: false,
@@ -1903,7 +2090,8 @@ export class AsyncJobManager {
 						this.#liveHandles.has(record.subagentId),
 					resume:
 						available &&
-						!this.#isTaskPathStoreMoving(record.taskPathStore) &&
+						!this.#isTaskAuthorityMoving(record.taskPathStore, this.#recordTaskOwnerTranscript(record)) &&
+						!this.#isTaskAuthorityRetired(record.taskPathStore, this.#recordTaskOwnerTranscript(record)) &&
 						record.status !== "running" &&
 						record.status !== "queued" &&
 						!this.#isOwnerSubagentShutdownFenced(ownerId) &&
@@ -1943,6 +2131,13 @@ export class AsyncJobManager {
 
 	/** Register or replace the canonical record for a subagent. */
 	registerSubagentRecord(record: SubagentRecord): void {
+		const ownerTranscriptFile = this.#recordTaskOwnerTranscript(record);
+		if (this.#isTaskAuthorityMoving(record.taskPathStore, ownerTranscriptFile)) {
+			throw new Error("Session Task output paths are moving.");
+		}
+		if (this.#isTaskAuthorityRetired(record.taskPathStore, ownerTranscriptFile)) {
+			throw new Error("Session Task output path has moved.");
+		}
 		const previous = this.#subagentRecords.get(record.subagentId);
 		if (previous && previous !== record) {
 			this.#liveHandles.delete(record.subagentId);
@@ -2010,6 +2205,8 @@ export class AsyncJobManager {
 			// descriptor is owner-compatible with the record by construction.
 			resumable: hasRetainedResumeContext({ resumable: true, sessionFile, descriptor }),
 		};
+		const ownerTranscriptFile = this.#resumeDescriptorOwnerTranscript(descriptor);
+		if (ownerTranscriptFile) this.#subagentOwnerTranscripts.set(record, ownerTranscriptFile);
 		this.#touchSubagentControl(record);
 		this.#subagentRecords.set(record.subagentId, record);
 		return record;
@@ -2091,6 +2288,16 @@ export class AsyncJobManager {
 	}
 
 	registerResumeDescriptor(descriptor: ResumeDescriptor, runner?: ResumeRunner): void {
+		const ownerTranscriptFile = this.#resumeDescriptorOwnerTranscript(descriptor);
+		if (this.#isTaskAuthorityMoving(descriptor.taskPathStore, ownerTranscriptFile)) {
+			throw new Error("Session Task output paths are moving.");
+		}
+		if (this.#isTaskAuthorityRetired(descriptor.taskPathStore, ownerTranscriptFile)) {
+			throw new Error("Session Task output path has moved.");
+		}
+		if (ownerTranscriptFile) {
+			this.#resumeDescriptorOwnerTranscripts.set(descriptor, ownerTranscriptFile);
+		}
 		this.#resumeDescriptors.set(descriptor.subagentId, descriptor);
 		if (runner) {
 			this.#descriptorResumeRunners.set(descriptor.subagentId, runner);
@@ -2533,7 +2740,10 @@ export class AsyncJobManager {
 		}
 		const rec = this.getSubagentRecord(subagentId, filter);
 		if (!rec) return { ok: false, reason: "not_found" };
-		if (this.#isTaskPathStoreMoving(rec.taskPathStore)) return { ok: false, reason: "resume_failed" };
+		if (this.#isTaskAuthorityMoving(rec.taskPathStore, this.#recordTaskOwnerTranscript(rec)))
+			return { ok: false, reason: "resume_failed" };
+		if (this.#isTaskAuthorityRetired(rec.taskPathStore, this.#recordTaskOwnerTranscript(rec)))
+			return { ok: false, reason: "context_unavailable" };
 		if (this.#isOwnerSubagentShutdownFenced(rec.ownerId)) {
 			return { ok: false, status: rec.status, reason: "owner_shutdown_in_progress" };
 		}
@@ -2743,7 +2953,10 @@ export class AsyncJobManager {
 		ownedRegistrationEndpointId?: string,
 		expected?: SubagentControlExpectation,
 	): SubagentControlResult {
-		if (this.#isTaskPathStoreMoving(rec.taskPathStore)) return { ok: false, reason: "resume_failed" };
+		if (this.#isTaskAuthorityMoving(rec.taskPathStore, this.#recordTaskOwnerTranscript(rec)))
+			return { ok: false, reason: "resume_failed" };
+		if (this.#isTaskAuthorityRetired(rec.taskPathStore, this.#recordTaskOwnerTranscript(rec)))
+			return { ok: false, reason: "context_unavailable" };
 		if (this.#isOwnerSubagentShutdownFenced(rec.ownerId)) {
 			return { ok: false, status: rec.status, reason: "owner_shutdown_in_progress" };
 		}

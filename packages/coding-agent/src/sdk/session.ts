@@ -62,7 +62,13 @@ import {
 	providerSupportsAppendOnlyAuto,
 	resolveAppendOnlyMode,
 } from "../append-only-mode";
-import { type AsyncJob, AsyncJobManager, isBackgroundJobSupportEnabled, jobElapsedMs } from "../async";
+import {
+	type AsyncJob,
+	AsyncJobManager,
+	attachTaskOwnerTranscript,
+	isBackgroundJobSupportEnabled,
+	jobElapsedMs,
+} from "../async";
 import { asyncJobEndpointId as deriveAsyncJobEndpointId } from "../async/endpoint-id";
 import { prepareAsyncDeliveryText } from "../async/result-formatting";
 import { resolveBrowserBackend } from "../browser-backend";
@@ -3611,6 +3617,10 @@ async function createRegisteredSession(
 				? new AsyncJobManager({
 						maxRunningJobs: asyncMaxJobs,
 						captureArtifactOwner,
+						captureTaskOwnerTranscript: () => {
+							const manager = getToolSessionManager();
+							return manager.isManagedDestination() ? undefined : (manager.getSessionFile() ?? undefined);
+						},
 						onJobComplete: async (jobId, result, job) => {
 							if (!session) return;
 							// Mandated boundary comment (corrected turn semantics):
@@ -4485,7 +4495,10 @@ async function createRegisteredSession(
 				: () => {
 						const current = captureArtifactOwner();
 						const producer = getToolSessionManager();
-						return receiver => {
+						const ownerTranscriptFile = producer.isManagedDestination()
+							? undefined
+							: (producer.getSessionFile() ?? undefined);
+						const predicate = (receiver?: SessionManager | symbol) => {
 							if (!current()) return false;
 							if (typeof receiver === "symbol") return receiver === producer.getArtifactOwnerToken();
 							if (!receiver || receiver === producer) return true;
@@ -4494,6 +4507,7 @@ async function createRegisteredSession(
 							const store = producer.getArtifactManager();
 							return store !== null && receiver.isArtifactManagerAuthorized(store);
 						};
+						return attachTaskOwnerTranscript(predicate, ownerTranscriptFile);
 					},
 			captureTaskArtifactOwner: asyncJobManager
 				? () => {

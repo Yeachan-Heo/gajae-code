@@ -9924,6 +9924,12 @@ export type ResolveContinueRecentScopePolicy = (
 	cwd: string,
 ) => Promise<ContinueRecentScopePolicy | undefined> | ContinueRecentScopePolicy | undefined;
 
+interface AdoptedArtifactManagerMoveRelocation {
+	readonly previousManager: ArtifactManager;
+	readonly relativePath: string;
+	nextManager?: ArtifactManager;
+}
+
 export class SessionManager {
 	readonly #stateSnapshots = new WeakMap<
 		SessionManagerStateSnapshot,
@@ -10223,6 +10229,10 @@ export class SessionManager {
 	// Subagents adopt the parent's manager so artifact IDs are unique across the
 	// whole agent tree and all files land in the parent's artifacts dir.
 	#adoptedArtifactManager: ArtifactManager | null = null;
+	// The external manager object the host adopted. A move that relocates an
+	// adopted store swaps the active manager while preserving this identity so
+	// the host can still release its adoption.
+	#adoptedArtifactManagerOrigin: ArtifactManager | null = null;
 	// Filesystem-backed artifact fallback for non-persistent sessions (persist=false).
 	// The directory is created lazily on first save so artifact content is read back
 	// from disk on demand instead of being retained in memory for the session lifetime.
@@ -15264,6 +15274,11 @@ export class SessionManager {
 		let managedPublishedTranscript: ManagedFileSnapshot | null = null;
 		let residentTransition: PreparedResidentStoreTransition | undefined;
 		const hadPersistedSession = this.#ensuredOnDisk;
+		const adoptedArtifactRelocation = await this.#prepareAdoptedArtifactManagerMove(
+			previousSessionFile,
+			nextSessionFile,
+			nextDestination,
+		);
 		try {
 			await this.#runBeforeMoveListeners(moveDetails);
 		} catch (error) {
@@ -15282,6 +15297,10 @@ export class SessionManager {
 				throw error;
 			}
 			this.#persistChain = Promise.resolve();
+			if (adoptedArtifactRelocation && this.#adoptedArtifactManager !== adoptedArtifactRelocation.previousManager) {
+				await this.#runMoveAbortListeners(moveDetails);
+				throw new Error("Adopted artifact authority changed during move validation.");
+			}
 
 			const oldSessionFile = this.#sessionFile;
 			const newSessionFile = nextSessionFile!;
@@ -15540,6 +15559,19 @@ export class SessionManager {
 				discardResidentTransitionAndThrow(err);
 			}
 			this.#relocateSessionFile(newSessionFile);
+			if (adoptedArtifactRelocation) {
+				try {
+					this.#installAdoptedArtifactManagerRelocation(
+						adoptedArtifactRelocation,
+						nextDestination,
+						newSessionDir,
+						newArtifactDir,
+					);
+				} catch (error) {
+					await this.#runMoveAbortListeners(moveDetails);
+					throw error;
+				}
+			}
 		}
 		if (!publicationStarted) {
 			try {
@@ -15650,6 +15682,9 @@ export class SessionManager {
 				this.#persistErrorReported = sourceErrorReported;
 				this.#needsFullRewriteOnNextPersist = sourceRewriteDebt;
 				this.#relocateSessionFile(previousSessionFile);
+				if (adoptedArtifactRelocation) {
+					this.#restoreAdoptedArtifactManagerForMove(adoptedArtifactRelocation);
+				}
 				this.cwd = previousCwd;
 				this.sessionDir = previousSessionDir;
 				this.destination = previousDestination;
@@ -16634,6 +16669,7 @@ export class SessionManager {
 			};
 			// Verified parent relocation preserves the same logical artifact owner.
 			this.#adoptedArtifactManager = parentArtifacts;
+			this.#adoptedArtifactManagerOrigin = null;
 			this.#managedTranscriptRelocationParentArtifacts = parentArtifacts;
 			this.#artifactManager = null;
 			this.#artifactManagerSessionFile = null;
@@ -23293,6 +23329,7 @@ export class SessionManager {
 	#replaceAdoptedArtifactManager(manager: ArtifactManager | null): void {
 		if (this.#adoptedArtifactManager === manager) return;
 		this.#adoptedArtifactManager = manager;
+		this.#adoptedArtifactManagerOrigin = manager;
 		this.#artifactOwnerToken = Symbol("session-artifact-owner");
 	}
 
@@ -23315,7 +23352,7 @@ export class SessionManager {
 
 	/** Release only the matching externally adopted manager. */
 	releaseArtifactManager(manager: ArtifactManager): void {
-		if (this.#adoptedArtifactManager === manager) {
+		if (this.#adoptedArtifactManager === manager || this.#adoptedArtifactManagerOrigin === manager) {
 			this.#replaceAdoptedArtifactManager(null);
 			this.#artifactLifecycle = Symbol("artifact-release");
 		}
@@ -23327,6 +23364,149 @@ export class SessionManager {
 		if (this.#adoptedArtifactManager) this.releaseArtifactManager(this.#adoptedArtifactManager);
 	}
 
+	#adoptedArtifactMoveProofError(): never {
+		throw new Error("Cannot prove the adopted artifact store relocation for this session move.");
+	}
+
+	#adoptedArtifactMovePathContains(base: string, target: string): boolean {
+		const relative = path.relative(base, target);
+		return (
+			relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
+		);
+	}
+
+	/**
+	 * Prove before publication that an adopted store can follow this move. A
+	 * lexically nested path is not authority: the moved root, physical directory
+	 * layout, symlink safety and manager binding must all agree, or the move is
+	 * refused. External stores that do not overlap the moved artifact tree stay
+	 * untouched; their owning Task transcript is fenced independently.
+	 */
+	async #prepareAdoptedArtifactManagerMove(
+		previousSessionFile: string | undefined,
+		nextSessionFile: string | undefined,
+		nextDestination: SessionDestination,
+	): Promise<AdoptedArtifactManagerMoveRelocation | undefined> {
+		const adopted = this.#adoptedArtifactManager;
+		if (!adopted) return undefined;
+		if (!previousSessionFile || !nextSessionFile || previousSessionFile === nextSessionFile) return undefined;
+		const oldArtifactDir = path.resolve(previousSessionFile.slice(0, -6));
+		const newArtifactDir = path.resolve(nextSessionFile.slice(0, -6));
+		if (oldArtifactDir === newArtifactDir) return undefined;
+		const adoptedDir = path.resolve(adopted.dir);
+		if (!this.#adoptedArtifactMovePathContains(oldArtifactDir, adoptedDir)) {
+			if (this.#adoptedArtifactMovePathContains(adoptedDir, oldArtifactDir)) this.#adoptedArtifactMoveProofError();
+			if (this.#adoptedArtifactManager !== adopted) {
+				throw new Error("Adopted artifact authority changed during move validation.");
+			}
+			return undefined;
+		}
+		if (this.#stagedTranscriptAdoption || this.#stagedAuthorityRevoked() || !this.persist) {
+			this.#adoptedArtifactMoveProofError();
+		}
+		if (adopted.getAttemptId() !== undefined) this.#adoptedArtifactMoveProofError();
+		const managedRoot = adopted.getManagedRootAuthority();
+		const managedStore = adopted.getManagedStore();
+		if (managedRoot !== undefined && managedStore === undefined) {
+			this.#adoptedArtifactMoveProofError();
+		}
+		if (managedStore !== undefined && nextDestination.kind !== "managed") {
+			this.#adoptedArtifactMoveProofError();
+		}
+		if (managedRoot !== undefined) {
+			const adoptedRoot = managedRoot;
+			const sameRoot = (expected: ManagedDirectoryRoot): boolean =>
+				expected.canonicalPath === adoptedRoot.canonicalPath &&
+				expected.dev === adoptedRoot.dev &&
+				expected.ino === adoptedRoot.ino;
+			if (
+				(this.destination.kind === "managed" && !sameRoot(this.destination.securityContext.rootAuthority)) ||
+				(nextDestination.kind === "managed" && !sameRoot(nextDestination.securityContext.rootAuthority))
+			)
+				this.#adoptedArtifactMoveProofError();
+		}
+
+		const isMissing = (error: unknown): boolean => (error as NodeJS.ErrnoException)?.code === "ENOENT";
+		let rootStat: fs.Stats | undefined;
+		let adoptedStat: fs.Stats | undefined;
+		try {
+			rootStat = await fs.promises.lstat(oldArtifactDir);
+		} catch (error) {
+			if (!isMissing(error)) throw error;
+		}
+		try {
+			adoptedStat = await fs.promises.lstat(adoptedDir);
+		} catch (error) {
+			if (!isMissing(error)) throw error;
+		}
+		const relativePath = path.relative(oldArtifactDir, adoptedDir);
+		if (rootStat) {
+			if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) this.#adoptedArtifactMoveProofError();
+			const canonicalRoot = await fs.promises.realpath(oldArtifactDir);
+			if (adoptedStat) {
+				if (adoptedStat.isSymbolicLink() || !adoptedStat.isDirectory()) this.#adoptedArtifactMoveProofError();
+				const canonicalAdopted = await fs.promises.realpath(adoptedDir);
+				if (path.resolve(canonicalAdopted) !== path.resolve(canonicalRoot, relativePath)) {
+					this.#adoptedArtifactMoveProofError();
+				}
+			} else if (relativePath) {
+				let cursor = oldArtifactDir;
+				for (const part of relativePath.split(path.sep)) {
+					cursor = path.join(cursor, part);
+					let componentStat: fs.Stats;
+					try {
+						componentStat = await fs.promises.lstat(cursor);
+					} catch (error) {
+						if (isMissing(error)) break;
+						throw error;
+					}
+					if (componentStat.isSymbolicLink() || !componentStat.isDirectory()) {
+						this.#adoptedArtifactMoveProofError();
+					}
+				}
+			}
+		} else if (adoptedStat) {
+			this.#adoptedArtifactMoveProofError();
+		}
+		if (this.#adoptedArtifactManager !== adopted) {
+			throw new Error("Adopted artifact authority changed during move validation.");
+		}
+		return { previousManager: adopted, relativePath };
+	}
+
+	#installAdoptedArtifactManagerRelocation(
+		relocation: AdoptedArtifactManagerMoveRelocation,
+		nextDestination: SessionDestination,
+		newSessionDir: string,
+		newArtifactDir: string,
+	): void {
+		if (this.#adoptedArtifactManager !== relocation.previousManager) {
+			throw new Error("Adopted artifact authority changed during move validation.");
+		}
+		const newAdoptedDir = relocation.relativePath
+			? path.join(newArtifactDir, relocation.relativePath)
+			: newArtifactDir;
+		let nextManager: ArtifactManager;
+		if (nextDestination.kind === "managed") {
+			const store = managedStoreFromContext(nextDestination.securityContext, newSessionDir);
+			const relative = path.relative(newSessionDir, newAdoptedDir);
+			if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+				throw new Error("Adopted artifact manager relocation escaped the destination session.");
+			}
+			nextManager = new ArtifactManager(store.deriveSubtree(relative.split(path.sep).join("/")));
+		} else {
+			nextManager = new ArtifactManager(newAdoptedDir);
+		}
+		this.#adoptedArtifactManager = nextManager;
+		relocation.nextManager = nextManager;
+	}
+
+	#restoreAdoptedArtifactManagerForMove(relocation: AdoptedArtifactManagerMoveRelocation): void {
+		if (relocation.nextManager && this.#adoptedArtifactManager === relocation.nextManager) {
+			this.#adoptedArtifactManager = relocation.previousManager;
+			relocation.nextManager.getManagedStore()?.close();
+		}
+	}
 	/** Prove manager authority by exact object identity, never by pathname shape. */
 	isArtifactManagerAuthorized(manager: ArtifactManager): boolean {
 		if (

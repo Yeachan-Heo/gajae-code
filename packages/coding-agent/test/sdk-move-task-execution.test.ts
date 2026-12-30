@@ -97,6 +97,7 @@ interface Harness {
 		agentId: string;
 		providerSessionId?: string;
 		sessionDir?: string;
+		forkContext?: boolean;
 	}): Promise<AgentSession>;
 	dispose(): Promise<void>;
 }
@@ -105,6 +106,7 @@ async function createHarness(
 	handler: (context: Context) => Promise<MockResponse>,
 	storage: "managed" | "explicit" = "managed",
 	providerSessionId?: string,
+	options?: { forkContext?: boolean },
 ): Promise<Harness> {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-sdk-task-move-execution-"));
 	const cwdA = path.join(root, "workspace-a");
@@ -123,6 +125,7 @@ async function createHarness(
 		"task.maxConcurrency": 1,
 		"task.enableLsp": false,
 		"task.agentModelOverrides": { executor: `${provider}/${MODEL_ID}` },
+		...(options?.forkContext ? { "task.forkContext.enabled": true } : {}),
 		"bash.autoBackground.enabled": false,
 		"bashInterceptor.enabled": false,
 		"compaction.enabled": false,
@@ -237,6 +240,7 @@ async function createHarness(
 						"task.maxConcurrency": 1,
 						"task.enableLsp": false,
 						"task.agentModelOverrides": { executor: `${provider}/${MODEL_ID}` },
+						...(options.forkContext ? { "task.forkContext.enabled": true } : {}),
 						"bash.autoBackground.enabled": false,
 						"bashInterceptor.enabled": false,
 						"compaction.enabled": false,
@@ -868,6 +872,10 @@ describe("public SDK Task execution retains its admitted workspace across move",
 
 			await parent.moveTo(harness.cwdB);
 			expect(parent.getCwd()).toBe(harness.cwdB);
+			const movedFile = parent.getSessionFile();
+			if (!movedFile) throw new Error("Expected the moved explicit transcript file");
+			const movedArtifactsDir = movedFile.slice(0, -6);
+			expect(parent.getArtifactManager()?.dir).toBe(path.resolve(movedArtifactsDir));
 			const moved = recordFor(harness.manager, "A-first");
 			if (!moved) throw new Error("Expected the moved adopted-store Task record");
 			expect(moved.resumable).toBe(false);
@@ -877,6 +885,11 @@ describe("public SDK Task execution retains its admitted workspace across move",
 				reason: "context_unavailable",
 			});
 			expect(counts.get("A-first")).toBe(1);
+
+			const afterMoveId = await admit(harness, "adopted-explicit-task-after-move", [task("B-new")]);
+			await harness.manager.getJob(afterMoveId)?.promise;
+			expect(recordFor(harness.manager, "B-new")?.status).toBe("completed");
+			expect(counts.get("B-new")).toBe(1);
 		} finally {
 			release.resolve();
 			parent.releaseArtifactManager(store);
@@ -979,6 +992,16 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			]);
 			expect(parent.getCwd()).toBe(harness.cwdB);
 
+			let postMoveRegistration: string | undefined;
+			try {
+				harness.manager.register("task", "nested-post-move-registration-probe", async () => "unexpected", {
+					taskPathStore: nestedStore,
+				});
+			} catch (error) {
+				postMoveRegistration = error instanceof Error ? error.message : String(error);
+			}
+			expect(postMoveRegistration).toBe("Session Task output path has moved.");
+
 			const movedNested = recordFor(harness.manager, "A-first");
 			expect(movedNested?.resumable).toBe(false);
 			expect(harness.manager.getResumeDescriptor(nestedRecord.subagentId)).toBeUndefined();
@@ -997,6 +1020,169 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			expect(counts.get("A-first")).toBe(1);
 		} finally {
 			release.resolve();
+			setAgentDir(previousDir);
+			await harness.dispose();
+		}
+	}, 60_000);
+
+	it("guards an active explicit Task whose adopted store lives outside the moving tree and revokes only that transcript owner", async () => {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const counts = new Map<TaskLabel, number>();
+		const harness = await createHarness(async context => {
+			const label = assignmentLabel(context);
+			if (!label) return stopReply("Parent notification received.");
+			const turn = (counts.get(label) ?? 0) + 1;
+			counts.set(label, turn);
+			if (label === "A-first" && turn === 1) {
+				entered.resolve();
+				await release.promise;
+			}
+			return yieldCall(label);
+		}, "explicit");
+		const previousDir = getAgentDir();
+		const parent = harness.session.sessionManager;
+		const file = parent.getSessionFile();
+		if (!file) throw new Error("Expected an explicit transcript file");
+		const storeDir = path.join(harness.root, "adopted-external-store");
+		await fs.mkdir(storeDir, { recursive: true });
+		const store = new ArtifactManager(storeDir);
+		try {
+			setAgentDir(harness.root);
+			parent.adoptArtifactManager(store);
+			const id = await admit(harness, "adopted-external-task", [task("A-first")]);
+			await awaitExecutionBoundary(harness, id, entered.promise);
+			await expect(parent.moveTo(harness.cwdB)).rejects.toThrow("Task output is active");
+			expect(parent.getSessionFile()).toBe(file);
+			expect(parent.getCwd()).toBe(harness.cwdA);
+			release.resolve();
+			await harness.manager.getJob(id)?.promise;
+			const completed = recordFor(harness.manager, "A-first");
+			if (!completed) throw new Error("Expected the completed external-store Task record");
+			expect(completed.status).toBe("completed");
+			expect(completed.resumable).toBe(true);
+			expect(completed.taskPathStore).toBe(path.resolve(storeDir));
+			expect(harness.manager.getResumeDescriptor(completed.subagentId)).toBeDefined();
+
+			await parent.moveTo(harness.cwdB);
+			expect(parent.getCwd()).toBe(harness.cwdB);
+			expect(parent.getArtifactManager()?.dir).toBe(path.resolve(storeDir));
+			const moved = recordFor(harness.manager, "A-first");
+			if (!moved) throw new Error("Expected the moved external-store Task record");
+			expect(moved.resumable).toBe(false);
+			expect(harness.manager.getResumeDescriptor(completed.subagentId)).toBeUndefined();
+			expect(harness.manager.resumeSubagent(completed.subagentId, { ownerId: completed.ownerId })).toEqual({
+				ok: false,
+				reason: "context_unavailable",
+			});
+			expect(counts.get("A-first")).toBe(1);
+
+			const afterMoveId = await admit(harness, "adopted-external-task-after-move", [task("B-new")]);
+			await harness.manager.getJob(afterMoveId)?.promise;
+			expect(recordFor(harness.manager, "B-new")?.status).toBe("completed");
+			expect(counts.get("B-new")).toBe(1);
+		} finally {
+			release.resolve();
+			parent.releaseArtifactManager(store);
+			setAgentDir(previousDir);
+			await harness.dispose();
+		}
+	}, 30_000);
+
+	it("refuses a move when an adopted store overlaps the session artifact tree ambiguously", async () => {
+		const harness = await createHarness(async () => stopReply("unused"), "explicit");
+		const previousDir = getAgentDir();
+		try {
+			setAgentDir(harness.root);
+			const parent = harness.session.sessionManager;
+			const file = parent.getSessionFile();
+			if (!file) throw new Error("Expected an explicit transcript file");
+			const store = new ArtifactManager(path.dirname(file));
+			parent.adoptArtifactManager(store);
+			await expect(parent.moveTo(harness.cwdB)).rejects.toThrow(
+				"Cannot prove the adopted artifact store relocation",
+			);
+			expect(parent.getCwd()).toBe(harness.cwdA);
+			expect(parent.getSessionFile()).toBe(file);
+			parent.releaseArtifactManager(store);
+		} finally {
+			setAgentDir(previousDir);
+			await harness.dispose();
+		}
+	}, 30_000);
+
+	it("rejects a nested Task admission deferred across its parent move and after commit", async () => {
+		const harness = await createHarness(
+			async context => {
+				const label = assignmentLabel(context);
+				if (!label) return stopReply("Parent notification received.");
+				return yieldCall(label);
+			},
+			"explicit",
+			`${SOURCE_ID}-parent-nested-deferred`,
+			{ forkContext: true },
+		);
+		const previousDir = getAgentDir();
+		const forkEntered = Promise.withResolvers<void>();
+		const releaseFork = Promise.withResolvers<void>();
+		let restoreSeedSpy: (() => void) | undefined;
+		let pendingAdmission: Promise<unknown> | undefined;
+		try {
+			setAgentDir(harness.root);
+			const parent = harness.session.sessionManager;
+			const parentFile = parent.getSessionFile();
+			if (!parentFile) throw new Error("Expected an explicit parent transcript");
+			const parentArtifactsDir = parentFile.slice(0, -6);
+			const nested = await harness.createChild({
+				cwd: harness.cwdA,
+				storage: "explicit",
+				agentId: "0-Nested",
+				providerSessionId: `${SOURCE_ID}-nested-deferred`,
+				sessionDir: path.join(parentArtifactsDir, "nested-deferred"),
+				forkContext: true,
+			});
+			const originalBuildForkSeed = nested.buildForkContextSeed.bind(nested);
+			const seedSpy = vi.spyOn(nested, "buildForkContextSeed").mockImplementation(async options => {
+				forkEntered.resolve();
+				await releaseFork.promise;
+				return originalBuildForkSeed(options);
+			});
+			restoreSeedSpy = () => seedSpy.mockRestore();
+			const tool = nested.getToolForExecution("task");
+			if (!tool) throw new Error("Expected a guarded public SDK Task tool");
+			const pending = tool.execute("nested-deferred-admission", {
+				agent: "executor",
+				tasks: [{ ...task("A-first"), inheritContext: "bounded" }],
+			});
+			pendingAdmission = pending;
+			await forkEntered.promise;
+
+			await parent.moveTo(harness.cwdB);
+			expect(parent.getCwd()).toBe(harness.cwdB);
+			releaseFork.resolve();
+			const deferredResult = (await pending) as {
+				content: Array<{ type: string; text?: string }>;
+			};
+			const deferredText = deferredResult.content
+				.filter(block => block.type === "text")
+				.map(block => block.text ?? "")
+				.join("\n");
+			expect(deferredText).toContain("Session Task output path has moved.");
+
+			const postMoveResult = await tool.execute("nested-post-move-admission", {
+				agent: "executor",
+				tasks: [{ ...task("B-new"), inheritContext: "bounded" }],
+			});
+			const postMoveText = postMoveResult.content
+				.filter(block => block.type === "text")
+				.map(block => block.text ?? "")
+				.join("\n");
+			expect(postMoveText).toContain("Session Task output path has moved.");
+			expect(harness.manager.getSubagentRecords()).toHaveLength(0);
+		} finally {
+			releaseFork.resolve();
+			await pendingAdmission?.catch(() => {});
+			restoreSeedSpy?.();
 			setAgentDir(previousDir);
 			await harness.dispose();
 		}

@@ -8023,7 +8023,11 @@ export class AgentSession {
 						? move.previousSessionFile.slice(0, -6)
 						: null;
 				const taskPathStore = explicitPathStore ? path.resolve(explicitPathStore) : null;
-				const taskPathMove = taskPathStore ? taskJobs?.prepareTaskPathMove(taskPathStore) : undefined;
+				const taskPathMove = taskPathStore
+					? taskJobs?.prepareTaskPathMove(taskPathStore, {
+							ownerTranscriptFile: move.previousSessionFile ?? undefined,
+						})
+					: undefined;
 				let jobMove: (Disposable & { commit(): void }) | undefined;
 				try {
 					jobMove = endpointJobs?.prepareEndpointMove(
