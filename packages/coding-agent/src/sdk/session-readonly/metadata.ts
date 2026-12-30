@@ -7,6 +7,7 @@ import {
 	CONFINED_SESSION_VERSION,
 	type HeaderPatchRecord,
 	isHeaderPatchRecord,
+	isSupportedSessionHeader,
 	parseStoredSessionEntries,
 	type StoredSessionPatchRecord,
 } from "./format";
@@ -104,15 +105,10 @@ async function readRetainedSessionMetadataFromFile(
 		} catch {
 			return undefined;
 		}
-		if (
-			typeof parsed !== "object" ||
-			parsed === null ||
-			Array.isArray(parsed) ||
-			(parsed as { type?: unknown }).type !== "session" ||
-			typeof (parsed as { id?: unknown }).id !== "string"
-		)
-			return undefined;
+		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
 		const header = parsed as Record<string, unknown>;
+		if (header.type !== "session" || typeof header.id !== "string" || !isSupportedSessionHeader(header))
+			return undefined;
 		const stats = storage.statSync(file);
 		if (!stats.isFile) return undefined;
 		const timestamp = typeof header.timestamp === "string" ? new Date(header.timestamp) : undefined;

@@ -142,6 +142,8 @@ type ObserverCache = {
 	projectionSafe: boolean;
 	/** Absolute file offset of the first retained byte; > 0 marks a bounded tail window. */
 	windowStartOffset?: number;
+	/** Start of the cached suffix validated before accepting a deferred append. */
+	prefixValidationStartOffset?: number;
 	fileSize?: number;
 	mtimeNs?: bigint;
 	ctimeNs?: bigint;
@@ -2332,7 +2334,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			) {
 				const append = await readTranscriptSplit(
 					target.filePath,
-					existing.windowStartOffset ?? 0,
+					existing.prefixValidationStartOffset ?? existing.windowStartOffset ?? 0,
 					existing.completeOffset,
 				);
 				if (append.status === "unavailable")
@@ -2397,7 +2399,12 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 							prefixSegments = [...prefixSegments.slice(0, -1), merged];
 						}
 						const updated = this.#leafUpdate(existing, rawEntries, target.leafId);
-						if (updated && previewHasUnresolvedToolResults(updated.entries)) reloadPreview = true;
+						if (
+							updated &&
+							(existing.windowStartOffset ?? 0) > 0 &&
+							previewHasUnresolvedToolResults(updated.entries)
+						)
+							reloadPreview = true;
 						else if (updated) {
 							const cache: ObserverCache = {
 								...existing,
@@ -2454,6 +2461,18 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				if (slice.startOffset === 0) {
 					if (!candidate)
 						return { status: "unavailable", reason: "Transcript contains invalid or incomplete data." };
+					// A full read accepted despite an unresolved tool result stays cached; validate only
+					// a retained tail suffix on later appends instead of rereading the whole transcript.
+					if (previewHasUnresolvedToolResults(candidate.entries) && slice.size > DEFERRED_PREVIEW_WINDOW_BYTES) {
+						const tailStart = slice.size - DEFERRED_PREVIEW_WINDOW_BYTES;
+						const newline = slice.bytes.indexOf(0x0a, tailStart);
+						if (newline >= tailStart && newline + 1 < candidate.completeOffset) {
+							const validationStart = newline + 1;
+							const validationBytes = slice.bytes.subarray(validationStart, candidate.completeOffset);
+							candidate.prefixValidationStartOffset = validationStart;
+							candidate.prefixSegments = [{ length: validationBytes.length, digest: digest(validationBytes) }];
+						}
+					}
 					return { status: "stable", cache: candidate, preserveLayoutCache: false, changed: true };
 				}
 				if (candidate && previewHasUsableEntries(candidate, target.leafId))

@@ -1384,6 +1384,63 @@ describe("Agent Hub immediate open and deferred retained loading", () => {
 		}
 	});
 
+	test("later appends after a full orphan load stay incremental", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "full-orphan-large.jsonl");
+		const records = [
+			messageLine("intro", "INTRO-MARKER"),
+			customPadLine("pad", "intro", "P".repeat(5 * 1024 * 1024)),
+			messageLine("tail-0", "TAIL-ROW-000", "pad"),
+			messageLine("tail-1", "TAIL-ROW-001", "tail-0"),
+		];
+		const initial = transcript(records);
+		expect(Buffer.byteLength(initial)).toBeGreaterThan(5 * 1024 * 1024);
+		await Bun.write(file, initial);
+		const realOpen = fs.promises.open.bind(fs.promises);
+		let bytesRead = 0;
+		const openSpy = spyOn(fs.promises, "open").mockImplementation(async (...args) => {
+			const handle = await realOpen(...args);
+			const originalRead = handle.read.bind(handle);
+			Object.defineProperty(handle, "read", {
+				configurable: true,
+				value: async (...readArgs: Parameters<typeof handle.read>) => {
+					const result = await originalRead(...readArgs);
+					bytesRead += result.bytesRead;
+					return result;
+				},
+			});
+			return handle;
+		});
+		const registry = mainRegistry();
+		const rows = [retainedRow("child", { sessionFile: file })];
+		const overlay = hostedOverlay(registry, () => rows);
+		try {
+			const preview = () => overlay.renderHubDetail(120, 30, { previewKey: "GJC:child" }).join("\n");
+			await waitFor(() => preview().includes("TAIL-ROW-001"), 2000);
+			const orphan = toolResultLine("orphan-result", "missing-call", "FULL-ORPHAN-MARKER", "tail-1");
+			const after = messageLine("after", "AFTER-ORPHAN-MARKER", "orphan-result");
+			await Bun.write(file, `${initial}${orphan}\n${after}\n`);
+			overlay.refreshFromRegistry();
+			await waitFor(() => preview().includes("AFTER-ORPHAN-MARKER"), 2000);
+			expect(preview()).not.toContain("FULL-ORPHAN-MARKER");
+			let current = `${initial}${orphan}\n${after}\n`;
+			for (let index = 0; index < 2; index++) {
+				const id = `later-${index}`;
+				const marker = `LATER-APPEND-${index}`;
+				current += `${messageLine(id, marker, index === 0 ? "after" : `later-${index - 1}`)}\n`;
+				await Bun.write(file, current);
+				bytesRead = 0;
+				overlay.refreshFromRegistry();
+				await waitFor(() => preview().includes(marker), 3000);
+				expect(bytesRead).toBeGreaterThan(0);
+				expect(bytesRead).toBeLessThan(64 * 1024);
+			}
+		} finally {
+			openSpy.mockRestore();
+			overlay.dispose();
+		}
+	});
+
 	test("G in roster preview clears the new-output footer", async () => {
 		const directory = await tempDir();
 		const file = path.join(directory, "roster-follow.jsonl");

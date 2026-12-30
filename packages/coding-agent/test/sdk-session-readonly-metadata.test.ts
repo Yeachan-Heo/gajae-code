@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { CURRENT_SESSION_VERSION } from "../src/sdk/session-readonly/format";
+import { CONFINED_SESSION_VERSION, CURRENT_SESSION_VERSION } from "../src/sdk/session-readonly/format";
 import {
 	readRetainedSessionMetadata,
 	readSessionMetadata,
@@ -189,6 +189,28 @@ describe("readonly session metadata", () => {
 		const rows = await readRetainedSessionMetadata([file]);
 		expect(rows).toHaveLength(1);
 		expect(rows[0]).toMatchObject({ id: "unicode-child", cwd: "/original", title });
+	});
+
+	it("omits retained headers with unsupported versions or invalid v6 filesystem scope", async () => {
+		const directoryPath = await directory();
+		const header = (extra: Record<string, unknown>) =>
+			JSON.stringify({
+				type: "session",
+				cwd: "/original",
+				timestamp: "2026-01-02T03:04:05.000Z",
+				...extra,
+			});
+		const unsupported = path.join(directoryPath, "unsupported-version.jsonl");
+		const unscoped = path.join(directoryPath, "v6-without-scope.jsonl");
+		const confined = path.join(directoryPath, "v6-confined.jsonl");
+		await Bun.write(unsupported, `${header({ version: CONFINED_SESSION_VERSION + 1, id: "too-new" })}\n`);
+		await Bun.write(unscoped, `${header({ version: CONFINED_SESSION_VERSION, id: "v6-unscoped" })}\n`);
+		await Bun.write(
+			confined,
+			`${header({ version: CONFINED_SESSION_VERSION, id: "v6-confined", filesystemScope: "cwd" })}\n`,
+		);
+		const rows = await readRetainedSessionMetadata([unsupported, unscoped, confined]);
+		expect(rows.map(row => row.id)).toEqual(["v6-confined"]);
 	});
 
 	it("keeps duplicated unproven retained metadata header-only", async () => {
