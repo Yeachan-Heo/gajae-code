@@ -31,6 +31,8 @@ function violations(source: string, file: string): string[] {
 		}
 		if (!normalized.includes("coding-agent")) return;
 		if (sdkImports.has(normalized)) return;
+		// The held-title probe reads one transcript, never the whole workspace or a writer.
+		if (file === "packages/desktop-host/src/host.ts" && normalized === "@gajae-code/coding-agent/sdk/session-readonly/metadata") return;
 		if (file === "packages/desktop-host/src/entry.ts" && bootstrapImports.has(normalized)) return;
 		// Reuse the canonical worker compile inventory, not runtime internals.
 		if (file === "packages/desktop/scripts/build-host.ts" && normalized === "../../coding-agent/scripts/compile-args")
@@ -100,6 +102,7 @@ async function files(directory: string): Promise<string[]> {
 describe("desktop public SDK boundary", () => {
 	test("rejects static, dynamic, type-only, relative internals and stale RPC clients", () => {
 		for (const source of [
+			'import { readSessionMetadata } from "@gajae-code/coding-agent/sdk/session-readonly/metadata";',
 			'import { Settings } from "@gajae-code/coding-agent/config/settings";',
 			'export * from "../../coding-agent/src/modes/runtime-init";',
 			'const x = import("@gajae-code/coding-agent/modes/rpc/rpc-client");',

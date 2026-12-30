@@ -35,6 +35,7 @@ import {
 	type Peer,
 	resumeInTerminal,
 	selectInAppHost,
+	startPeer,
 } from "./ownership-peers";
 
 /**
@@ -207,6 +208,24 @@ async function fixture(options: { releaseTimings?: Partial<ReleaseTimings> } = {
 const userTexts = (session: DesktopSession) =>
 	session.messages.filter(message => message.role === "user").map(message => message.text);
 
+async function renameInTerminal(peer: Peer, title: string): Promise<void> {
+	const reader = peer.process.stdout.getReader();
+	try {
+		peer.process.stdin.write(`${title}\n`);
+		await peer.process.stdin.flush();
+		const decoder = new TextDecoder();
+		let buffered = "";
+		while (!buffered.includes("\n")) {
+			const { value, done } = await reader.read();
+			if (done) throw new Error("The terminal peer exited before answering");
+			buffered += decoder.decode(value, { stream: true });
+		}
+		expect(JSON.parse(buffered)).toEqual({ status: "renamed", title });
+	} finally {
+		reader.releaseLock();
+	}
+}
+
 /** Waits (up to 5 s) until nothing holds `sessionId`; the state it last saw is returned. */
 async function untilFree(sessionId: string): Promise<string | undefined> {
 	let state: string | undefined;
@@ -241,6 +260,61 @@ describe.if(ownershipPeersSupported)("the app and a terminal on one session", ()
 		expect(h.model.calls).toHaveLength(calls);
 		expect(await Bun.file(h.file).text()).toBe(before);
 		expect(h.snapshot().sessions.map(session => session.id)).toEqual([h.session.id]);
+	}, 60_000);
+
+	test("terminal renames reach a held conversation on focus and on the next probe without taking ownership", async () => {
+		const h = await fixture();
+		await h.restart();
+		expect(await untilFree(h.sdkSessionId)).toBe("free");
+		const terminal = await startPeer({
+			PEER_MODE: "open",
+			PEER_RENAME: "1",
+			PEER_FILE: h.file,
+			PEER_CWD: h.projectDir,
+			PEER_AGENT_DIR: h.agentDir,
+		});
+		expect(terminal.first.status).toBe("opened");
+		const shown = await h.call<DesktopSession>("session.select", { sessionId: h.session.id });
+		expect(shown.connection).toEqual({ state: "held", holder: { surface: "terminal", pid: terminal.pid } });
+		expect(shown.title).toBe("New session");
+
+		await renameInTerminal(terminal, "이름 변경");
+		await h.call("app.focus", { focused: true });
+		expect(h.snapshot().sessions[0]?.title).toBe("이름 변경");
+		using inventory = vi.spyOn(sdk, "listEmbeddedProjectSessions");
+		const title = "Parang 0.6.0 UX 구현과 릴리즈";
+		await renameInTerminal(terminal, title);
+		for (let attempt = 0; attempt < 140 && h.snapshot().sessions[0]?.title !== title; attempt++)
+			await Bun.sleep(50);
+		expect(h.snapshot().sessions[0]?.title).toBe(title);
+		expect(
+			h.frames.some(
+				frame =>
+					frame.type === "session" &&
+					frame.session.id === h.session.id &&
+					frame.session.title === title,
+			),
+		).toBe(true);
+		// The title refresh neither released the terminal's claim nor took ownership of the transcript.
+		expect(h.snapshot().sessions[0]?.connection).toEqual({
+			state: "held",
+			holder: { surface: "terminal", pid: terminal.pid },
+		});
+		expect((await probeSessionOwners([h.sdkSessionId])).get(h.sdkSessionId)).toMatchObject({
+			state: "held",
+			self: false,
+			holder: { surface: "terminal", pid: terminal.pid },
+		});
+		const afterRename = await Bun.file(h.file).text();
+		const refused = await h.request("prompt", { sessionId: h.session.id, text: "not here" });
+		expect(refused).toMatchObject({ ok: false, connectionRefusal: "held", deliveryDisposition: "refused" });
+		expect(await Bun.file(h.file).text()).toBe(afterRename);
+		await renameInTerminal(terminal, "Final title");
+		await terminal.kill();
+		expect(await untilFree(h.sdkSessionId)).toBe("free");
+		await h.call("app.focus", { focused: true });
+		expect(h.snapshot().sessions[0]).toMatchObject({ title: "Final title", connection: { state: "released" } });
+		expect(inventory).not.toHaveBeenCalled();
 	}, 60_000);
 
 	test("once the terminal is killed, the claim is free and the app opens and writes the conversation", async () => {

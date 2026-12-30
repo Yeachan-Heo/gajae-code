@@ -70,6 +70,7 @@ import {
 	setSessionOwnershipNoticeSink,
 	validateEmbeddedConfigPatch,
 } from "@gajae-code/coding-agent/sdk";
+import { readSessionMetadata } from "@gajae-code/coding-agent/sdk/session-readonly/metadata";
 import { getAgentDir, getSessionsDir, logger, pathIdentityKey, setAgentDir } from "@gajae-code/utils";
 import { createDesktopActivityController, type DesktopActivityController } from "./activity-controls";
 import type {
@@ -442,8 +443,8 @@ interface SavedSession {
 interface Discovery {
 	discovered: SavedSession[];
 	placed: Map<SavedSession, string>;
-	before: Map<SavedSession, Pick<SavedSession, "file" | "sessionId" | "lastActivityAt"> & { starRevision: number }>;
-	updates: Map<SavedSession, { createdAt: number; lastActivityAt: number; starred: boolean }>;
+	before: Map<SavedSession, Pick<SavedSession, "file" | "sessionId" | "lastActivityAt" | "title"> & { starRevision: number }>;
+	updates: Map<SavedSession, { createdAt: number; lastActivityAt: number; starred: boolean; title?: string }>;
 	starChanged: boolean;
 	/** An unplaced row's reason changed: only what it shows, nothing to save. */
 	unplacedChanged: boolean;
@@ -951,6 +952,7 @@ export class DesktopHost {
 	 * (it names the holder); never persisted.
 	 */
 	#held = new Map<string, SessionHeldError>();
+	#heldTitleStamp = new WeakMap<SessionHeldError, string>();
 	/** Held rows whose holder is a broker-launched host that Continue here can close between turns. */
 	#handover = new Set<string>();
 	/**
@@ -2021,12 +2023,54 @@ export class DesktopHost {
 		const metadata = this.#catalog.sessions.find(session => session.id === this.#selected);
 		const refusal = metadata && this.#held.get(metadata.id);
 		if (!metadata || !refusal) return;
-		const probe = (await probeSessionOwners([refusal.sessionId]).catch(() => undefined))?.get(refusal.sessionId);
+		const owner = async () => (await probeSessionOwners([refusal.sessionId]).catch(() => undefined))?.get(refusal.sessionId);
+		let probe = await owner();
+		// Read after the ownership probe so a terminal's final rename precedes the last refresh.
+		if (this.#closed || this.#held.get(metadata.id) !== refusal) return;
+		const refreshTitle = () =>
+			this.#refreshHeldTitle(metadata, refusal).catch(error => {
+				logger.debug("Desktop could not refresh a held title", { error: this.#diagnostic(error) });
+			});
+		await refreshTitle();
+		// A different terminal could have claimed the session during the metadata read.
+		if (probe?.state === "free" || (probe?.state === "held" && probe.self)) {
+			probe = await owner();
+			// A short-lived second writer can finish entirely between the two owner probes.
+			if (probe?.state === "free" && this.#held.get(metadata.id) === refusal && !this.#closed)
+				await refreshTitle();
+		}
 		if (this.#closed || this.#held.get(metadata.id) !== refusal || !probe) return;
 		if (probe.state === "free" || (probe.state === "held" && probe.self)) return this.#letGo(metadata);
 		// Another process took it meanwhile: name that one instead.
 		if (probe.state === "held" && probe.holder && probe.holder.pid !== refusal.holder?.pid)
 			await this.#markHeld(metadata, new SessionHeldError(refusal.sessionId, probe.holder));
+	}
+	/** Unchanged held conversations cost one stat, not another workspace inventory or a writer. */
+	async #refreshHeldTitle(row: SavedSession, refusal: SessionHeldError): Promise<void> {
+		const project = this.#catalog.projects.find(item => item.id === row.projectId);
+		const { file, scope } = row;
+		if (!project || project.closed || !file || this.#hasPendingDeletion(row)) return;
+		const stamp = await this.#transcriptFingerprint(file, scope);
+		if (!stamp || stamp === this.#heldTitleStamp.get(refusal)) return;
+		const [match] = await readSessionMetadata([this.#sessionPath(file, scope)]);
+		if (!match?.cwd || match.id !== refusal.sessionId || pathIdentityKey(match.cwd) !== pathIdentityKey(project.path))
+			return;
+		if (
+			(await this.#transcriptFingerprint(file, scope)) !== stamp ||
+			this.#closed ||
+			project.closed ||
+			this.#held.get(row.id) !== refusal ||
+			this.#catalogRow(row.id) !== row ||
+			row.file !== file ||
+			row.scope !== scope ||
+			this.#hasPendingDeletion(row)
+		)
+			return;
+		this.#heldTitleStamp.set(refusal, stamp);
+		const title = match.title?.trim().slice(0, 200);
+		if (!title || title === row.title) return;
+		row.title = title;
+		this.#emitRow(row);
 	}
 	/** The holder let go: the row is released, naming who closed it, until Continue here takes it. */
 	#letGo(metadata: SavedSession): void {
@@ -6444,7 +6488,7 @@ export class DesktopHost {
 		for (const row of this.#catalog.sessions) {
 			if (row.projectId !== project.id) continue;
 			const { file, sessionId, lastActivityAt } = row;
-			before.set(row, { file, sessionId, lastActivityAt, starRevision: this.#starRevisions.get(row) ?? 0 });
+			before.set(row, { file, sessionId, lastActivityAt, title: row.title, starRevision: this.#starRevisions.get(row) ?? 0 });
 		}
 		const { managed, local: desktop } = await listEmbeddedProjectSessions({
 			cwd: project.path,
@@ -6507,7 +6551,7 @@ export class DesktopHost {
 					(!existing.sessionId || existing.sessionId === session.id) &&
 					(!existing.file || path.resolve(session.path) === this.#sessionPath(existing.file, existing.scope))
 				) {
-					updates.set(existing, { createdAt, lastActivityAt, starred: session.starred });
+					updates.set(existing, { createdAt, lastActivityAt, starred: session.starred, title: session.title });
 				}
 			}
 			if (
@@ -6711,7 +6755,7 @@ export class DesktopHost {
 		if (this.#closed) return false;
 		const undo = this.#mergeDiscovered(project, discovery);
 		if (!undo) return discovery.unplacedChanged;
-		// Timestamp-only changes publish immediately but piggyback on the next catalog write.
+		// Timestamp and title changes publish immediately but piggyback on the next catalog write.
 		if (!discovery.discovered.length && !discovery.placed.size && !discovery.starChanged) return true;
 		try {
 			await this.#save();
@@ -6736,16 +6780,26 @@ export class DesktopHost {
 				prior.sessionId !== row.sessionId ||
 				this.#live.get(row.id)?.sdk.isStreaming ||
 				prior.lastActivityAt !== row.lastActivityAt ||
-				prior.starRevision !== (this.#starRevisions.get(row) ?? 0) ||
-				(row.createdAt === next.createdAt &&
-					row.lastActivityAt === next.lastActivityAt &&
-					row.starred === next.starred)
+				prior.starRevision !== (this.#starRevisions.get(row) ?? 0)
 			)
 				continue;
-			const { createdAt, lastActivityAt, starred } = row;
+			const { createdAt, lastActivityAt, starred, title } = row;
+			// A listing must not undo a newer rename or replace a live writer's own title.
+			const nextTitle =
+				prior.title === title && !this.#live.has(row.id) && !this.#opening.has(row.id) && !this.#hasPendingDeletion(row)
+					? next.title?.trim().slice(0, 200) || title
+					: title;
+			if (
+				createdAt === next.createdAt &&
+				lastActivityAt === next.lastActivityAt &&
+				starred === next.starred &&
+				title === nextTitle
+			)
+				continue;
 			if (starred !== next.starred) discovery.starChanged = true;
-			Object.assign(row, next);
+			Object.assign(row, next, { title: nextTitle });
 			reversals.push(() => {
+				if (row.title === nextTitle) row.title = title;
 				row.createdAt = createdAt;
 				if (row.lastActivityAt === next.lastActivityAt) row.lastActivityAt = lastActivityAt;
 				if (prior.starRevision === (this.#starRevisions.get(row) ?? 0)) row.starred = starred;

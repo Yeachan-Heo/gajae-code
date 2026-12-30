@@ -3843,6 +3843,27 @@ suite("mounted composer delivery recovery", () => {
 		}
 	}, 30000);
 
+	test("a terminal rename updates both the selected sidebar row and header while held", async () => {
+		const { context, page } = await fixture();
+		try {
+			await select(page);
+			const title = "Parang 0.6.0 UX 구현과 릴리즈";
+			await page.evaluate(title => {
+				const session: DesktopSession = {
+					id: "a", projectId: "p", title, status: "idle", starred: false,
+					imageInput: { supported: true, blocked: false }, operatorRunning: false,
+					controlGeneration: null, messages: [], connection: { state: "held" },
+				};
+				window.fixture.emit({ type: "session", session });
+			}, title);
+			await page.waitForSelector(".composer-area .connection-notice");
+			expect(await page.$eval(".session-row.selected .session-title", node => node.textContent)).toBe(title);
+			expect(await page.$eval("h1", node => node.textContent)).toBe(title);
+		} finally {
+			await closeFixture(context, page);
+		}
+	}, 30000);
+
 	test("a prompt refused because the conversation is read-only shows no banner, and none is left after it is writable again", async () => {
 		const { context, page } = await fixture();
 		const conversation = (state: "connected" | "released" | "held") => ({

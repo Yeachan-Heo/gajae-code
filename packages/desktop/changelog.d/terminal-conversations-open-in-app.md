@@ -4,6 +4,7 @@
 - Transcripts kept under a project's own `.gjc` folder, such as a workflow's subagent sessions, are no longer listed as conversations in the app. Resume them from the terminal.
 
 ### Fixed
+- Renaming a conversation in the terminal now updates the app sidebar and title bar even while the terminal still holds it. Other conversation titles refresh when the workspace is listed again.
 - Opening a terminal-started conversation no longer starts a background SDK broker and a session process that kept running after the app closed. A process an earlier build may have left behind is closed when its conversation is checked, only while it is idle, at most three tries per conversation; a terminal is never closed. While such a process is still busy, the app says so instead of calling it a terminal.
 - Conversations an earlier build listed from the terminal keep loading. One whose transcript no longer exists, or is kept in the project's `.gjc` folder, says so in plain words and can be removed from the list.
 - A terminal conversation in a workspace under `/tmp` or `/var/folders` on macOS, or one started from a symlinked folder, now opens, copies and deletes in the app instead of failing with "Session project does not match catalog".

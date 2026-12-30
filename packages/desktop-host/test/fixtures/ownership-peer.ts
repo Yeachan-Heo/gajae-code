@@ -38,6 +38,14 @@ if (process.env.PEER_MODE === "open") {
 			cwd && agentDir ? SessionManager.managedDestination(cwd, agentDir) : undefined,
 		);
 		report({ status: "opened", sessionId: manager.getSessionId() });
+		// An interactive peer keeps the real writer open across each rename.
+		if (process.env.PEER_RENAME) {
+			for await (const title of console) {
+				await manager.setSessionName(title, "user");
+				await manager.flush();
+				report({ status: "renamed", title: manager.getSessionName() });
+			}
+		}
 		await manager.close();
 	} catch (error) {
 		if (!(error instanceof SessionHeldError)) throw error;

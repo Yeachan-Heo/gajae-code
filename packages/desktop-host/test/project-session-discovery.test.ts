@@ -341,6 +341,37 @@ test("refreshes an existing registration idempotently and preserves desktop-owne
 	expect(selected.id).toBe(desktop.id);
 });
 
+test("terminal rename of an already discovered nonlive conversation keeps its row id and shows the latest title", async () => {
+	const h = await fixture();
+	const terminal = await h.persist("Named in the terminal");
+	await h.call("project.open", { path: h.projectDir });
+	const discovered = h.snapshot().sessions[0]!;
+	const rowId = discovered.id;
+	expect(h.snapshot().sessions.map(session => [session.id, session.title])).toEqual([
+		[rowId, "Named in the terminal"],
+	]);
+	expect(h.created).toHaveLength(0);
+	const renamed = await SessionManager.open(
+		terminal.file,
+		SessionManager.managedDestination(h.projectDir, h.agentDir),
+	);
+	cleanups.push(() => renamed.close());
+	await renamed.setSessionName("Renamed in the terminal", "user");
+	await renamed.flush();
+	await renamed.close();
+	await h.call("project.open", { path: h.projectDir });
+	expect(h.snapshot().sessions.map(session => [session.id, session.title])).toEqual([
+		[rowId, "Renamed in the terminal"],
+	]);
+	expect((await h.savedRows()).map(row => [row.id, row.title])).toEqual([[rowId, "Renamed in the terminal"]]);
+	await h.restart();
+	expect(h.snapshot().sessions.map(session => [session.id, session.title])).toEqual([
+		[rowId, "Renamed in the terminal"],
+	]);
+	expect((await h.savedRows()).map(row => [row.id, row.title])).toEqual([[rowId, "Renamed in the terminal"]]);
+	expect(h.created).toHaveLength(0);
+});
+
 test("bootstrap discovers a conversation the terminal created after the project was opened", async () => {
 	const h = await fixture();
 	const first = await h.persist("Before the project was opened");
