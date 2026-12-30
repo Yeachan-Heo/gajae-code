@@ -289,6 +289,15 @@ export function observeAgentSessionEvent(event: AgentSessionEvent): AgentWireOwn
 				semantic: false,
 				coalesceKey: null,
 			});
+		case "model_changed":
+			return obs(event, {
+				kind: "rpc_model_changed",
+				signal: null,
+				evidence: { model: str(event.model) ?? null },
+				severity: "info",
+				semantic: false,
+				coalesceKey: null,
+			});
 		case "goal_updated":
 			return obs(event, {
 				kind: "rpc_goal",
