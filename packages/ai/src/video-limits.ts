@@ -29,6 +29,12 @@ export const GOOGLE_INLINE_VIDEO_MIME_TYPES = [
 
 const GOOGLE_INLINE_VIDEO_MIME_TYPE_SET = new Set<string>(GOOGLE_INLINE_VIDEO_MIME_TYPES);
 
+/**
+ * Fallback sampled previews inside an inline-capable Google request leave room for
+ * the inline video and the rest of the serialized body under the 20 MB ceiling.
+ */
+export const GOOGLE_INLINE_VIDEO_FALLBACK_MAX_BYTES = 5 * 1024 * 1024;
+
 export function isGoogleInlineVideoMimeType(mimeType: string): boolean {
 	return GOOGLE_INLINE_VIDEO_MIME_TYPE_SET.has(mimeType.toLowerCase());
 }

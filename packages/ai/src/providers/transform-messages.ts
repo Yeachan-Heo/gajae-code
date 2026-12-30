@@ -227,6 +227,8 @@ export function transformMessages<TApi extends Api>(
 		sampledVideoFrames?: boolean;
 		/** Keep references selected for provider-level inline video while projecting the rest to sampled frames. */
 		inlineVideo?: (reference: VideoReferenceContent) => boolean;
+		/** Bound sampled fallback frames in the same request body as inline video. */
+		sampledVideoFrameBytes?: number;
 		/** Whether the resolved endpoint accepts inline audio. */
 		audioInput?: boolean;
 		/** Whether the resolved endpoint accepts the native video tool. */
@@ -244,8 +246,7 @@ export function transformMessages<TApi extends Api>(
 	const inlineVideo = options?.inlineVideo;
 	const nativeVideo = options?.nativeVideo ?? modelSupportsVideoRead(model);
 	const supportsVideo =
-		inlineVideo !== undefined ||
-		(!sampledVideoFrames && (options?.preserveVideoForResponsesReplay || nativeVideo));
+		inlineVideo !== undefined || (!sampledVideoFrames && (options?.preserveVideoForResponsesReplay || nativeVideo));
 	// Fold results into the original assistant turn before pairing. A standalone
 	// summary between parallel calls and their results breaks Anthropic adjacency.
 	const degradedVideoCalls = new Map<string, { type: "text"; text: string }>();
@@ -255,6 +256,7 @@ export function transformMessages<TApi extends Api>(
 		? projectSampledVideoFrames(messages, {
 				audio: supportsAudio,
 				...(inlineVideo ? { inlineVideo } : {}),
+				...(options?.sampledVideoFrameBytes !== undefined ? { maxFrameBytes: options.sampledVideoFrameBytes } : {}),
 			})
 		: messages;
 	// First pass: transform messages (thinking blocks, tool call ID normalization)

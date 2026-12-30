@@ -9,7 +9,7 @@ import {
 	mintProviderSafetyStop,
 	PROVIDER_SAFETY_STOP_ADAPTER_CAPABILITY,
 } from "../adapter-internals/provider-safety-stop";
-import { modelSupportsInlineVideo, modelUsesSampledVideoFrames } from "../model-thinking";
+import { modelSupportsInlineVideo, modelSupportsVideoInput, modelUsesSampledVideoFrames } from "../model-thinking";
 import { calculateCost } from "../models";
 import type {
 	Api,
@@ -30,12 +30,12 @@ import { normalizeSystemPrompts, sanitizeJsonStrings } from "../utils";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { transportFailureFacts } from "../utils/fallback-transport";
 import { finalizeErrorMessage, type RawHttpRequestDump, withHttpStatus } from "../utils/http-inspector";
+import type { InlineVideoPayload } from "../utils/inline-video";
 import {
 	finalizeProviderDispatch,
 	invokeProviderDispatchAdmission,
 	markLocalDispatchRefusal,
 } from "../utils/provider-dispatch";
-import type { InlineVideoPayload } from "../utils/inline-video";
 import { normalizeSchemaForCCA, normalizeSchemaForGoogle, toolWireSchema } from "../utils/schema";
 import { GeminiHeaderRunawayError, GeminiHeaderRunDetector, isGeminiModel } from "../utils/thinking-loop";
 import {
@@ -43,6 +43,7 @@ import {
 	markToolChoiceIncapability,
 	resolveToolChoice,
 } from "../utils/tool-choice-capability";
+import { GOOGLE_INLINE_VIDEO_FALLBACK_MAX_BYTES } from "../video-limits";
 import { GoogleFunctionCallStream } from "./google-function-call-stream";
 import type {
 	Content,
@@ -264,11 +265,12 @@ export function convertMessages<T extends GoogleApiType>(
 			? {
 					sampledVideoFrames: true,
 					inlineVideo: reference => inlineVideos?.has(reference.videoId) === true,
+					sampledVideoFrameBytes: GOOGLE_INLINE_VIDEO_FALLBACK_MAX_BYTES,
 				}
 			: {
 					sampledVideoFrames:
 						modelUsesSampledVideoFrames(model, resolvedBaseUrl) &&
-						context.tools?.some(tool => tool.name === "video_read") === true,
+						(modelSupportsVideoInput(model) || context.tools?.some(tool => tool.name === "video_read") === true),
 				},
 	);
 

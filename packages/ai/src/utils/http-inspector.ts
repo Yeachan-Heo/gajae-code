@@ -347,10 +347,10 @@ function sanitizeDumpBody(value: unknown): unknown {
 			continue;
 		}
 		if (
-			key === "inlineData" &&
+			(key === "inlineData" || key === "inline_data") &&
 			isObject(property) &&
-			typeof property.mimeType === "string" &&
-			property.mimeType.toLowerCase().startsWith("video/")
+			typeof (property.mimeType ?? property.mime_type) === "string" &&
+			((property.mimeType ?? property.mime_type) as string).toLowerCase().startsWith("video/")
 		) {
 			sanitized[key] = { ...(sanitizeDumpBody(property) as Record<string, unknown>), data: "[redacted]" };
 			continue;

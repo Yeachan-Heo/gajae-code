@@ -8678,6 +8678,9 @@ export class ModelRegistry {
 			const modalities = isRecord(value.modalities) ? value.modalities : {};
 			const inputModalities = Array.isArray(modalities.input) ? modalities.input : [];
 			const outputModalities = Array.isArray(modalities.output) ? modalities.output : [];
+			const input: Model<Api>["input"] = ["text"];
+			if (inputModalities.includes("image")) input.push("image");
+			if (inputModalities.includes("video")) input.push("video");
 			discovered.push(
 				enrichModelThinking({
 					id,
@@ -8686,7 +8689,7 @@ export class ModelRegistry {
 					provider: providerConfig.provider,
 					baseUrl,
 					reasoning: value.reasoning === true,
-					input: inputModalities.includes("image") ? ["text", "image"] : ["text"],
+					input,
 					output: outputModalities.includes("image") ? ["text", "image"] : ["text"],
 					cost: {
 						input: toPositiveNumberOrUndefined(cost.input) ?? 0,

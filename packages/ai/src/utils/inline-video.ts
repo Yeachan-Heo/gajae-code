@@ -106,7 +106,8 @@ export function collectInlineVideoReferences(messages: readonly Message[]): Vide
 			const reference = message.providerMetadata.output?.reference;
 			if (reference?.type === "video") candidates = [reference];
 		}
-		for (const reference of candidates) {
+		for (let candidateIndex = candidates.length - 1; candidateIndex >= 0; candidateIndex--) {
+			const reference = candidates[candidateIndex];
 			if (!reference || seen.has(reference.videoId)) continue;
 			seen.add(reference.videoId);
 			references.push(reference);
@@ -129,8 +130,7 @@ export async function resolveInlineVideoPayloads(args: {
 }): Promise<Map<string, InlineVideoPayload>> {
 	const limitBytes = args.limitBytes ?? GOOGLE_INLINE_VIDEO_MAX_REQUEST_BYTES;
 	const selected = new Map<string, InlineVideoPayload>();
-	let currentSize = args.measure(selected);
-	if (currentSize > limitBytes) return selected;
+	if (args.measure(selected) > limitBytes) return selected;
 	for (const reference of collectInlineVideoReferences(args.messages)) {
 		if (args.signal?.aborted) break;
 		if (!isGoogleInlineVideoMimeType(reference.mimeType)) continue;
@@ -142,10 +142,7 @@ export async function resolveInlineVideoPayloads(args: {
 		const trial = new Map(selected);
 		trial.set(reference.videoId, payload);
 		const size = args.measure(trial);
-		if (size <= limitBytes) {
-			selected.set(reference.videoId, payload);
-			currentSize = size;
-		}
+		if (size <= limitBytes) selected.set(reference.videoId, payload);
 	}
 	return selected;
 }

@@ -25,10 +25,15 @@ const JPEG = "data:image/jpeg;base64,";
 
 /** Shared newest-first replay window for preview frames in one sampled request. */
 export class SampledVideoReplayWindow {
-	#remainingFrames = 48;
-	#remainingBytes = 32 * 1024 * 1024;
+	#remainingFrames: number;
+	#remainingBytes: number;
 
 	readonly #budget = new VideoMediaBudget();
+
+	constructor(frameLimit = 48, byteLimit = 32 * 1024 * 1024) {
+		this.#remainingFrames = frameLimit;
+		this.#remainingBytes = byteLimit;
+	}
 
 	// The session can check counts before dereferencing external frame blobs.
 	canLoad(count: number): boolean {
@@ -57,10 +62,14 @@ export class SampledVideoReplayWindow {
 /** Prefer recent samples when a long conversation exceeds the replay window. */
 export function projectSampledVideoFrames(
 	messages: Message[],
-	options?: { audio?: boolean; inlineVideo?: (reference: VideoReferenceContent) => boolean },
+	options?: {
+		audio?: boolean;
+		inlineVideo?: (reference: VideoReferenceContent) => boolean;
+		maxFrameBytes?: number;
+	},
 ): Message[] {
 	const projected = messages.slice();
-	const replay = new SampledVideoReplayWindow();
+	const replay = new SampledVideoReplayWindow(48, options?.maxFrameBytes);
 	const supportsAudio = options?.audio === true;
 	const inlineVideo = options?.inlineVideo;
 	function images(frames: VideoReadMediaWireOutput["frames"]): ImageContent[] {
@@ -101,9 +110,7 @@ export function projectSampledVideoFrames(
 	function inlineParts(reference: VideoReferenceContent): TextContent[] {
 		const preview = reference.codexPreview;
 		const detail =
-			typeof preview === "object"
-				? `, ${preview.durationSeconds}s, ${preview.width}x${preview.height}`
-				: "";
+			typeof preview === "object" ? `, ${preview.durationSeconds}s, ${preview.width}x${preview.height}` : "";
 		return [
 			{
 				type: "text",
@@ -127,9 +134,7 @@ export function projectSampledVideoFrames(
 			}
 			if (inlineVideo) {
 				const { videoReferences: _private, ...rest } = msg;
-				projected[i] = inlineRefs.length
-					? { ...rest, content, videoReferences: inlineRefs }
-					: { ...rest, content };
+				projected[i] = inlineRefs.length ? { ...rest, content, videoReferences: inlineRefs } : { ...rest, content };
 			} else {
 				projected[i] = { ...msg, content };
 			}

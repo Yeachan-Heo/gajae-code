@@ -4,7 +4,7 @@
  */
 import { setTimeout as delay } from "node:timers/promises";
 import { readSseJson } from "@gajae-code/utils";
-import { modelSupportsInlineVideo, modelUsesSampledVideoFrames } from "../model-thinking";
+import { modelSupportsInlineVideo, modelSupportsVideoInput, modelUsesSampledVideoFrames } from "../model-thinking";
 import { calculateCost } from "../models";
 import type {
 	AssistantMessage,
@@ -30,6 +30,7 @@ import {
 } from "../utils/provider-dispatch";
 import { getRetryAfterMsFromHeaders, getShouldRetryFromHeaders } from "../utils/retry-after";
 import { toolWireSchema } from "../utils/schema";
+import { GOOGLE_INLINE_VIDEO_FALLBACK_MAX_BYTES } from "../video-limits";
 import { classifyGoogleInteractionsError } from "./google-interactions-errors";
 import { transformMessages } from "./transform-messages";
 import { NON_VISION_IMAGE_PLACEHOLDER } from "./vision-guard";
@@ -154,7 +155,9 @@ export const streamGoogleInteractions: StreamFunction<"google-interactions"> = (
 					signal,
 					measure: selected =>
 						Buffer.byteLength(
-							JSON.stringify(sanitizeJsonStrings(buildRequest(model, context, options, { inlineVideos: selected }))),
+							JSON.stringify(
+								sanitizeJsonStrings(buildRequest(model, context, options, { inlineVideos: selected })),
+							),
 							"utf8",
 						),
 				});
@@ -353,11 +356,12 @@ function convertMessages(
 			? {
 					sampledVideoFrames: true,
 					inlineVideo: reference => inlineVideos?.has(reference.videoId) === true,
+					sampledVideoFrameBytes: GOOGLE_INLINE_VIDEO_FALLBACK_MAX_BYTES,
 				}
 			: {
 					sampledVideoFrames:
 						modelUsesSampledVideoFrames(model, resolvedBaseUrl) &&
-						context.tools?.some(tool => tool.name === "video_read") === true,
+						(modelSupportsVideoInput(model) || context.tools?.some(tool => tool.name === "video_read") === true),
 				},
 	);
 	const steps: Step[] = [];
@@ -376,11 +380,9 @@ function convertMessages(
 				}
 			}
 			content.push(
-				...(
-					(typeof message.content === "string"
-						? [{ type: "text" as const, text: message.content.toWellFormed() }]
-						: message.content.map(block => convertContent(block, supportsImages))) as InteractionContent[]
-				),
+				...((typeof message.content === "string"
+					? [{ type: "text" as const, text: message.content.toWellFormed() }]
+					: message.content.map(block => convertContent(block, supportsImages))) as InteractionContent[]),
 			);
 			if (content.length > 0) steps.push({ type: "user_input", content });
 		} else if (message.role === "assistant") {
