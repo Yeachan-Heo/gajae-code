@@ -22,7 +22,7 @@ import {
 } from "../src/sdk/subsession-relation";
 import type { RetainedSubsessionSummary } from "../src/sdk/subsession-service";
 import { type SessionInfo, SessionManager } from "../src/session/session-manager";
-import { TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../src/task/types";
+import { TASK_SUBAGENT_EVENT_CHANNEL, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../src/task/types";
 import { EventBus } from "../src/utils/event-bus";
 import { createMainRootStub } from "./helpers/main-root-stub";
 
@@ -114,6 +114,60 @@ function customPadLine(id: string, parentId: string, text: string): string {
 		customType: "pad",
 		data: { text },
 	});
+}
+
+function assistantToolCallLine(id: string, callId: string, parentId: string | null = null): string {
+	return JSON.stringify({
+		type: "message",
+		id,
+		parentId,
+		timestamp: "2025-01-01T00:00:02.000Z",
+		message: {
+			role: "assistant",
+			content: [{ type: "toolCall", id: callId, name: "bash", arguments: { command: "echo ok" } }],
+			timestamp: 2,
+		},
+	});
+}
+
+function toolResultLine(id: string, callId: string, text: string, parentId: string | null = null): string {
+	return JSON.stringify({
+		type: "message",
+		id,
+		parentId,
+		timestamp: "2025-01-01T00:00:03.000Z",
+		message: {
+			role: "toolResult",
+			toolCallId: callId,
+			toolName: "bash",
+			content: [{ type: "text", text }],
+			isError: false,
+			timestamp: 3,
+		},
+	});
+}
+
+function numberedMessages(prefix: string, count: number): { records: string[]; lastId: string } {
+	const records: string[] = [];
+	let parentId: string | null = null;
+	for (let index = 0; index < count; index++) {
+		const id = `${prefix.toLowerCase()}-${index}`;
+		records.push(messageLine(id, `${prefix}-${String(index).padStart(3, "0")}`, parentId));
+		parentId = id;
+	}
+	return { records, lastId: parentId! };
+}
+
+function completedMessageEnd(role: "assistant" | "toolResult" = "assistant"): Record<string, unknown> {
+	return {
+		type: "message_end",
+		message: {
+			role,
+			content: [],
+			timestamp: 10,
+			...(role === "toolResult" ? { toolCallId: "call-1", toolName: "bash", isError: false } : {}),
+		},
+	};
 }
 
 function propertyTranscript(seed: number): {
@@ -239,13 +293,21 @@ async function waitFor(predicate: () => boolean, attempts = 300): Promise<void> 
 function makeControllerHarness(getEntries: () => readonly unknown[]) {
 	const handles: { component: SessionHub; hidden: boolean }[] = [];
 	const focusLog: unknown[] = [];
+	const sessionListeners = new Set<(event: unknown) => void>();
 	let focused: unknown;
+	let leafId: string | null = null;
 	const editor = { handleInput: (_data: string) => {} };
 	const parent = {
 		isDisposed: false,
 		getAgentId: () => "parent",
 		getToolByName: () => undefined,
 		extensionRunner: undefined,
+		subscribe: (listener: (event: unknown) => void) => {
+			sessionListeners.add(listener);
+			return () => {
+				sessionListeners.delete(listener);
+			};
+		},
 	};
 	const ui = {
 		showOverlay: (component: unknown) => {
@@ -270,7 +332,7 @@ function makeControllerHarness(getEntries: () => readonly unknown[]) {
 		sessionManager: {
 			getEntries,
 			getCwd: () => "/workspace",
-			getLeafId: () => null,
+			getLeafId: () => leafId,
 		},
 		keybindings: {
 			getKeys: () => ["ctrl+s"],
@@ -303,6 +365,15 @@ function makeControllerHarness(getEntries: () => readonly unknown[]) {
 		},
 		setSession(session: unknown) {
 			context.session = session;
+		},
+		emitSessionEvent(event: unknown) {
+			for (const listener of [...sessionListeners]) listener(event);
+		},
+		sessionListenerCount() {
+			return sessionListeners.size;
+		},
+		setLeafId(id: string | null) {
+			leafId = id;
 		},
 	};
 }
@@ -2049,6 +2120,340 @@ describe("Agent Hub immediate open and deferred retained loading", () => {
 			expect(selectedLine!.includes(selected!.slice("Task:".length))).toBe(true);
 		} finally {
 			overlay.dispose();
+		}
+	});
+});
+
+function markerLines(text: string): string[] {
+	return text.split("\n").filter(line => /(MAIN|CHILD|REPEAT)-/.test(line));
+}
+
+function previewTotal(text: string): number | undefined {
+	const matches = [...text.matchAll(/\[(\d+)-(\d+)\/(\d+)\]/g)];
+	const last = matches.at(-1);
+	return last ? Number(last[3]) : undefined;
+}
+
+describe("Agent Hub live transcript refresh", () => {
+	test("completed Main message refreshes the FOLLOW preview with no children", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "main-follow-live.jsonl");
+		const { records, lastId } = numberedMessages("MAIN", 40);
+		await Bun.write(file, transcript(records));
+		const registry = new SessionObserverRegistry();
+		registry.setMainSession(file);
+		const harness = makeControllerHarness(() => []);
+		harness.setLeafId(lastId);
+		const listAll = spyOn(SessionManager, "listAll").mockResolvedValue([]);
+		try {
+			const controller = new SelectorController(harness.ctx);
+			await controller.showSessionObserver(registry);
+			const sessions = harness.handles[0]!.component.sessions;
+			const preview = () => Bun.stripANSI(sessions.renderHubDetail(120, 30, { previewKey: "main" }).join("\n"));
+			try {
+				await waitFor(() => preview().includes("MAIN-039"), 1000);
+				expect(sessions.followingTail).toBe(true);
+				await Bun.write(file, transcript([...records, messageLine("main-040", "MAIN-040", lastId)]));
+				harness.setLeafId("main-040");
+				harness.emitSessionEvent(completedMessageEnd("assistant"));
+				await waitFor(() => preview().includes("MAIN-040"), 1000);
+				expect(sessions.followingTail).toBe(true);
+				expect(markerLines(preview()).at(-1)).toContain("MAIN-040");
+				harness.handles[0]!.component.handleInput("\x1b");
+				expect(harness.sessionListenerCount()).toBe(0);
+			} finally {
+				sessions.dispose();
+			}
+		} finally {
+			listAll.mockRestore();
+		}
+	});
+
+	test("completed Main tool result refreshes the open preview", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "main-tool-result.jsonl");
+		const { records, lastId } = numberedMessages("MAIN", 30);
+		const callEntry = assistantToolCallLine("call-entry", "call-1", lastId);
+		await Bun.write(file, transcript([...records, callEntry]));
+		const registry = new SessionObserverRegistry();
+		registry.setMainSession(file);
+		const harness = makeControllerHarness(() => []);
+		harness.setLeafId("call-entry");
+		const listAll = spyOn(SessionManager, "listAll").mockResolvedValue([]);
+		try {
+			const controller = new SelectorController(harness.ctx);
+			await controller.showSessionObserver(registry);
+			const sessions = harness.handles[0]!.component.sessions;
+			const preview = () => Bun.stripANSI(sessions.renderHubDetail(120, 30, { previewKey: "main" }).join("\n"));
+			try {
+				await waitFor(() => preview().includes("echo ok"), 1000);
+				expect(sessions.followingTail).toBe(true);
+				await Bun.write(
+					file,
+					transcript([
+						...records,
+						callEntry,
+						toolResultLine("result-entry", "call-1", "MAIN-TOOL-RESULT", "call-entry"),
+					]),
+				);
+				harness.setLeafId("result-entry");
+				harness.emitSessionEvent(completedMessageEnd("toolResult"));
+				await waitFor(() => preview().includes("MAIN-TOOL-RESULT"), 1000);
+				expect(sessions.followingTail).toBe(true);
+			} finally {
+				sessions.dispose();
+			}
+		} finally {
+			listAll.mockRestore();
+		}
+	});
+
+	test("Main update after paging up keeps visible rows, grows total, and G reaches newest", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "main-paged-live.jsonl");
+		const { records, lastId } = numberedMessages("MAIN", 60);
+		await Bun.write(file, transcript(records));
+		const registry = new SessionObserverRegistry();
+		registry.setMainSession(file);
+		const harness = makeControllerHarness(() => []);
+		harness.setLeafId(lastId);
+		const listAll = spyOn(SessionManager, "listAll").mockResolvedValue([]);
+		try {
+			const controller = new SelectorController(harness.ctx);
+			await controller.showSessionObserver(registry);
+			const sessions = harness.handles[0]!.component.sessions;
+			const preview = () => Bun.stripANSI(sessions.renderHubDetail(120, 24, { previewKey: "main" }).join("\n"));
+			try {
+				await waitFor(() => preview().includes("MAIN-059"), 1000);
+				sessions.scrollByLines(-8);
+				const before = preview();
+				const totalBefore = previewTotal(before);
+				const rowsBefore = markerLines(before);
+				const viewBefore = sessions.captureView();
+				expect(totalBefore).toBeDefined();
+				expect(viewBefore.scrollOffset).toBeGreaterThan(0);
+				expect(rowsBefore.length).toBeGreaterThan(0);
+				expect(sessions.followingTail).toBe(false);
+
+				await Bun.write(file, transcript([...records, messageLine("main-060", "MAIN-060", lastId)]));
+				harness.setLeafId("main-060");
+				harness.emitSessionEvent(completedMessageEnd("assistant"));
+				await waitFor(() => (previewTotal(preview()) ?? 0) > totalBefore!, 1000);
+				const after = preview();
+				expect(sessions.followingTail).toBe(false);
+				expect(markerLines(after)).toEqual(rowsBefore);
+				expect(sessions.captureView().scrollAnchorId).toBe(viewBefore.scrollAnchorId);
+
+				sessions.handleInput("G");
+				expect(sessions.followingTail).toBe(true);
+				const reached = preview();
+				expect(reached).toContain("MAIN-060");
+				expect(markerLines(reached).at(-1)).toContain("MAIN-060");
+			} finally {
+				sessions.dispose();
+			}
+		} finally {
+			listAll.mockRestore();
+		}
+	});
+
+	test("completed Main message refreshes the preview with many children", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "main-many-children.jsonl");
+		const { records, lastId } = numberedMessages("MAIN", 20);
+		await Bun.write(file, transcript(records));
+		const childIds = Array.from({ length: 500 }, (_, index) => `child-${index}`);
+		const { registry } = taskRegistry(childIds);
+		registry.setMainSession(file);
+		const harness = makeControllerHarness(() => []);
+		harness.setLeafId(lastId);
+		const listAll = spyOn(SessionManager, "listAll").mockResolvedValue([]);
+		try {
+			const controller = new SelectorController(harness.ctx);
+			await controller.showSessionObserver(registry);
+			const sessions = harness.handles[0]!.component.sessions;
+			const preview = () => Bun.stripANSI(sessions.renderHubDetail(120, 30, { previewKey: "main" }).join("\n"));
+			try {
+				await waitFor(() => preview().includes("MAIN-019"), 1000);
+				expect(sessions.followingTail).toBe(true);
+				await Bun.write(file, transcript([...records, messageLine("main-020", "MAIN-020", lastId)]));
+				harness.setLeafId("main-020");
+				harness.emitSessionEvent(completedMessageEnd("assistant"));
+				await waitFor(() => preview().includes("MAIN-020"), 1000);
+				expect(sessions.followingTail).toBe(true);
+				expect(markerLines(preview()).at(-1)).toContain("MAIN-020");
+			} finally {
+				sessions.dispose();
+			}
+		} finally {
+			listAll.mockRestore();
+		}
+	});
+
+	test("selected child tool result refreshes the FOLLOW preview", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "child-tool-result.jsonl");
+		const { records, lastId } = numberedMessages("CHILD", 30);
+		const callEntry = assistantToolCallLine("call-entry", "call-1", lastId);
+		await Bun.write(file, transcript([...records, callEntry]));
+		const bus = new EventBus();
+		const registry = new SessionObserverRegistry();
+		registry.setMainSession();
+		registry.subscribeToEventBus(bus);
+		bus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, {
+			id: "child",
+			agent: "executor",
+			status: "started",
+			sessionFile: file,
+			index: 0,
+		});
+		const harness = makeControllerHarness(() => []);
+		const listAll = spyOn(SessionManager, "listAll").mockResolvedValue([]);
+		try {
+			const controller = new SelectorController(harness.ctx);
+			await controller.showSessionObserver(registry);
+			const sessions = harness.handles[0]!.component.sessions;
+			const preview = () =>
+				Bun.stripANSI(sessions.renderHubDetail(120, 30, { previewKey: "Task:child" }).join("\n"));
+			try {
+				await waitFor(() => preview().includes("echo ok"), 1000);
+				expect(sessions.followingTail).toBe(true);
+				await Bun.write(
+					file,
+					transcript([
+						...records,
+						callEntry,
+						toolResultLine("result-entry", "call-1", "CHILD-TOOL-RESULT", "call-entry"),
+					]),
+				);
+				bus.emit(TASK_SUBAGENT_EVENT_CHANNEL, {
+					id: "child",
+					event: completedMessageEnd("toolResult"),
+				});
+				await waitFor(() => preview().includes("CHILD-TOOL-RESULT"), 1000);
+				expect(sessions.followingTail).toBe(true);
+			} finally {
+				sessions.dispose();
+			}
+		} finally {
+			listAll.mockRestore();
+		}
+	});
+
+	test("selected child update after paging keeps rows, grows total, and G reaches newest", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "child-paged-live.jsonl");
+		const { records, lastId } = numberedMessages("CHILD", 60);
+		await Bun.write(file, transcript(records));
+		const bus = new EventBus();
+		const registry = new SessionObserverRegistry();
+		registry.setMainSession();
+		registry.subscribeToEventBus(bus);
+		bus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, {
+			id: "child",
+			agent: "executor",
+			status: "started",
+			sessionFile: file,
+			index: 0,
+		});
+		const harness = makeControllerHarness(() => []);
+		const listAll = spyOn(SessionManager, "listAll").mockResolvedValue([]);
+		try {
+			const controller = new SelectorController(harness.ctx);
+			await controller.showSessionObserver(registry);
+			const sessions = harness.handles[0]!.component.sessions;
+			const preview = () =>
+				Bun.stripANSI(sessions.renderHubDetail(120, 24, { previewKey: "Task:child" }).join("\n"));
+			try {
+				await waitFor(() => preview().includes("CHILD-059"), 1000);
+				sessions.scrollByLines(-8);
+				const before = preview();
+				const totalBefore = previewTotal(before);
+				const rowsBefore = markerLines(before);
+				const viewBefore = sessions.captureView();
+				expect(totalBefore).toBeDefined();
+				expect(viewBefore.scrollOffset).toBeGreaterThan(0);
+				expect(rowsBefore.length).toBeGreaterThan(0);
+
+				await Bun.write(file, transcript([...records, messageLine("child-60", "CHILD-060", lastId)]));
+				bus.emit(TASK_SUBAGENT_EVENT_CHANNEL, {
+					id: "child",
+					event: completedMessageEnd("assistant"),
+				});
+				await waitFor(() => (previewTotal(preview()) ?? 0) > totalBefore!, 1000);
+				const after = preview();
+				expect(sessions.followingTail).toBe(false);
+				expect(markerLines(after)).toEqual(rowsBefore);
+				expect(sessions.captureView().scrollAnchorId).toBe(viewBefore.scrollAnchorId);
+
+				sessions.handleInput("G");
+				expect(sessions.followingTail).toBe(true);
+				const reached = preview();
+				expect(reached).toContain("CHILD-060");
+				expect(markerLines(reached).at(-1)).toContain("CHILD-060");
+			} finally {
+				sessions.dispose();
+			}
+		} finally {
+			listAll.mockRestore();
+		}
+	});
+
+	test("repeated Main updates read only appended bytes", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "main-repeated.jsonl");
+		const { records, lastId } = longPreviewRecords(30);
+		await Bun.write(file, transcript(records));
+		const registry = new SessionObserverRegistry();
+		registry.setMainSession(file);
+		const harness = makeControllerHarness(() => []);
+		harness.setLeafId(lastId);
+		const listAll = spyOn(SessionManager, "listAll").mockResolvedValue([]);
+		const realOpen = fs.promises.open.bind(fs.promises);
+		let bytesRead = 0;
+		const openSpy = spyOn(fs.promises, "open").mockImplementation(async (...args) => {
+			const handle = await realOpen(...args);
+			const originalRead = handle.read.bind(handle);
+			Object.defineProperty(handle, "read", {
+				configurable: true,
+				value: async (...readArgs: Parameters<typeof handle.read>) => {
+					const result = await originalRead(...readArgs);
+					bytesRead += result.bytesRead;
+					return result;
+				},
+			});
+			return handle;
+		});
+		try {
+			const controller = new SelectorController(harness.ctx);
+			await controller.showSessionObserver(registry);
+			const sessions = harness.handles[0]!.component.sessions;
+			const preview = () => Bun.stripANSI(sessions.renderHubDetail(120, 20, { previewKey: "main" }).join("\n"));
+			try {
+				await waitFor(() => preview().includes("TAIL-ROW-029"), 1000);
+				const currentRecords = [...records];
+				let parentId = lastId;
+				let cumulativeBefore = bytesRead;
+				for (let index = 0; index < 3; index++) {
+					const id = `repeat-${index}`;
+					const marker = `REPEAT-${index}`;
+					await Bun.write(file, transcript([...currentRecords, messageLine(id, marker, parentId)]));
+					currentRecords.push(messageLine(id, marker, parentId));
+					parentId = id;
+					harness.setLeafId(id);
+					harness.emitSessionEvent(completedMessageEnd("assistant"));
+					await waitFor(() => preview().includes(marker), 1000);
+					const cumulativeAfter = bytesRead;
+					expect(cumulativeAfter - cumulativeBefore).toBeGreaterThan(0);
+					expect(cumulativeAfter - cumulativeBefore).toBeLessThan(64 * 1024);
+					cumulativeBefore = cumulativeAfter;
+				}
+			} finally {
+				sessions.dispose();
+			}
+		} finally {
+			openSpy.mockRestore();
+			listAll.mockRestore();
 		}
 	});
 });

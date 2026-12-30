@@ -3726,6 +3726,7 @@ export class SelectorController {
 		let hostedError: string | undefined;
 		let cleaned = false;
 		let loadTimer: NodeJS.Timeout | undefined;
+		let offSession: (() => void) | undefined;
 		let selector: SessionObserverOverlayComponent | undefined;
 		let hub: SessionHub | undefined;
 		let overlayHandle: OverlayHandle | undefined;
@@ -3753,6 +3754,8 @@ export class SelectorController {
 				clearTimeout(loadTimer);
 				loadTimer = undefined;
 			}
+			offSession?.();
+			offSession = undefined;
 			offTask?.();
 			offTask = undefined;
 			offHosted?.();
@@ -3812,6 +3815,11 @@ export class SelectorController {
 			hub?.retryInitialTarget();
 			this.ctx.ui.requestRender();
 		};
+		if (typeof parent.subscribe === "function") {
+			offSession = parent.subscribe(event => {
+				if (event.type === "message_end") refresh();
+			});
+		}
 		offTask = registry.onChange(refresh);
 		offHosted = service?.onRosterChange(refresh);
 
