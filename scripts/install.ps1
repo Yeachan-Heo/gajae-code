@@ -643,7 +643,7 @@ function Assert-TrustedExistingRuntime {
     param([string]$Path)
     if (-not (Test-InstallerElevated)) { return }
     if (-not (Test-TrustedExistingRuntimePath -Path $Path)) {
-        throw "Refusing to execute existing gjc runtime at $Path: destination is modifiable by a less-privileged principal under an elevated install."
+        throw "Refusing to execute existing gjc runtime at ${Path}: destination is modifiable by a less-privileged principal under an elevated install."
     }
 }
 
