@@ -400,6 +400,10 @@ test("short Hub shell keeps transcript space ahead of chrome and never drops the
 			for (const row of view.lines) expect(visibleWidth(row)).toBeLessThanOrEqual(width);
 			expect(view.mainPane).not.toBeNull();
 			expect(view.mainPane!.height).toBeGreaterThanOrEqual(Math.min(height, 2));
+			if (height <= 10 && height >= 3 && width >= 24) {
+				const header = Bun.stripANSI(view.lines[0] ?? "");
+				expect(header).toContain("ctrl+x:roster/close");
+			}
 		}
 	} finally {
 		hub.dispose();

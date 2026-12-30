@@ -439,13 +439,27 @@ export class SessionHub extends Container {
 			? "Tab/Shift+Tab:tabs  j/k:scroll  PgUp/PgDn:page  g:first  G:follow  Esc:main  ?:close"
 			: `j/k:scroll  g:first  G:follow  ${this.#backHint("main")}  Tab:tabs  ?:help`;
 	}
-	#headerLines(width: number): string[] {
+	#compactLeaveHint(): string {
+		if (this.#tab === "Sessions") {
+			if (this.sessions.composing) return this.#hint();
+			if (this.sessions.onRoster) return this.#backHint("main");
+			const focus = this.#effectiveFocus();
+			if (focus === "main") {
+				const labels = [...new Set(this.observeKeys.map(key => this.#observeKeyLabel(key)))];
+				return labels.length ? `${labels.join("/")}:roster/close` : this.#closeHint();
+			}
+			return this.#backHint("roster");
+		}
+		if (this.#tab === "Jobs" && this.#jobs?.confirming) return "y:confirm  n/Esc:cancel";
+		return this.#backHint("main");
+	}
+	#headerLines(width: number, rightOverride?: string): string[] {
 		const sessions = this.sessions.hubSummary();
 		const jobs = this.#jobsData();
 		const title = `Agent Hub · Main${this.#parentLabel && this.#parentLabel !== "Main" ? ` ${clean(this.#parentLabel)}` : ""}`;
 		const hiddenMainAttention = this.#mainAttention && !this.mainLive;
 		const attention = hiddenMainAttention ? ` ${theme.fg("warning", "! Main needs input")}` : "";
-		const rightHint = this.sessions.composing || this.#jobs?.confirming ? "" : "Tab:tabs  ?:help";
+		const rightHint = this.sessions.composing || this.#jobs?.confirming ? "" : (rightOverride ?? "Tab:tabs  ?:help");
 		const tabEntries: { name: HubTab; label: string }[] = [
 			{
 				name: "Sessions",
@@ -487,7 +501,7 @@ export class SessionHub extends Container {
 		// rows for the live transcript once Main's pinned status/editor are shown.
 		// Drop borders first, then shrink the header and controls as space runs out.
 		const bordered = height >= 16;
-		const headerCount = bordered ? 3 : height >= 10 ? 1 : 0;
+		const headerCount = bordered ? 3 : height >= 3 ? 1 : 0;
 		const hintVisible = bordered || height >= 11;
 		const bodyHeight = bordered ? Math.max(1, height - 7) : Math.max(1, height - headerCount - (hintVisible ? 1 : 0));
 		const bodyTop = (bordered ? 2 : 0) + headerCount;
@@ -575,7 +589,17 @@ export class SessionHub extends Container {
 			header = this.#headerLines(width);
 			hint = truncateToWidth(theme.fg("dim", ` ${this.#hint()}`), width);
 		} else {
-			header = headerCount > 0 ? [this.#headerLines(width)[0] ?? ""] : [];
+			if (headerCount > 0) {
+				if (hintVisible) header = [this.#headerLines(width)[0] ?? ""];
+				else {
+					const leave = this.#compactLeaveHint();
+					header = [
+						visibleWidth(leave) + 8 < width
+							? (this.#headerLines(width, leave)[0] ?? "")
+							: truncateToWidth(theme.fg("dim", ` ${leave}`), width),
+					];
+				}
+			} else header = [];
 			hint = hintVisible ? truncateToWidth(theme.fg("dim", ` ${this.#hint()}`), width) : undefined;
 		}
 		const lines = [
