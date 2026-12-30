@@ -16,6 +16,7 @@ import {
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { TUI } from "@gajae-code/tui";
+import * as utils from "@gajae-code/utils";
 import { getDefaultTabWidth, setDefaultTabWidth } from "@gajae-code/utils";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal";
 
@@ -242,6 +243,41 @@ describe("Wave 2 Slice 4: AgentSession dispose, streaming delta fast path, Promp
 		expect(refs.some(ref => ref.deref() === undefined)).toBe(true);
 		// Triggering a tab-width change cleans up dead WeakRef subscriptions without throwing.
 		expect(() => setDefaultTabWidth(savedTabWidth === 4 ? 2 : 4)).not.toThrow();
+	});
+
+	it("releases a collected, undisposed TUI's tab-width listener without waiting for a width change", async () => {
+		const subscribe = utils.onDefaultTabWidthChange;
+		let released = 0;
+		const subscribeSpy = vi.spyOn(utils, "onDefaultTabWidthChange").mockImplementation(listener => {
+			const unsubscribe = subscribe(listener);
+			return () => {
+				released++;
+				unsubscribe();
+			};
+		});
+		const width = getDefaultTabWidth();
+		const refs: WeakRef<TUI>[] = [];
+		try {
+			const createAbandonedTui = (): void => {
+				const abandonedTerm = new VirtualTerminal(32, 6);
+				const abandonedTui = new TUI(abandonedTerm);
+				abandonedTui.start();
+				abandonedTui.stop();
+				disposeVirtualTerminal(abandonedTerm);
+				refs.push(new WeakRef(abandonedTui));
+			};
+			for (let i = 0; i < 8; i++) createAbandonedTui();
+			expect(subscribeSpy).toHaveBeenCalledTimes(8);
+			for (let attempt = 0; attempt < 20 && released === 0; attempt++) {
+				Bun.gc(true);
+				await Bun.sleep(5);
+			}
+		} finally {
+			subscribeSpy.mockRestore();
+		}
+		expect(getDefaultTabWidth()).toBe(width);
+		expect(released).toBeGreaterThan(0);
+		expect(released).toBeLessThanOrEqual(refs.filter(ref => ref.deref() === undefined).length);
 	});
 
 	it("TUI pure-ASCII fast path preserves exact rendering vs ANSI, copy APCs, truncation, and erase controls", async () => {
