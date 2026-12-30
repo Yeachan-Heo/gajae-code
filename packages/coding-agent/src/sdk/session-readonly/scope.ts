@@ -19,11 +19,11 @@ import {
 	identity as fileIdentity,
 	inspectManagedFileNoFollow,
 	isRefsFileSystem,
-	normalizeWindowsFileId,
 	MANAGED_ARTIFACT_MAX_FILE_BYTES,
 	MANAGED_ARTIFACT_MAX_FILES,
 	MANAGED_ARTIFACT_MAX_TOTAL_BYTES,
 	MANAGED_SESSION_READ_RANGE_MAX_BYTES,
+	normalizeWindowsFileId,
 	sameIdentity,
 	U64_MAX,
 	validateManagedArtifactTree,
@@ -1924,13 +1924,15 @@ function candidateRetiredStatIdentity(candidate: ListedManagedCandidate): Retire
 function parseRetiredTargetIdentity(
 	target: unknown,
 	platform: NodeJS.Platform,
-): {
-	stat: RetiredTargetStatIdentity;
-	sha256: string;
-	path: string;
-	volumeGuid?: string;
-	directoryFileId?: string;
-} | undefined {
+):
+	| {
+			stat: RetiredTargetStatIdentity;
+			sha256: string;
+			path: string;
+			volumeGuid?: string;
+			directoryFileId?: string;
+	  }
+	| undefined {
 	if (!target || typeof target !== "object") return undefined;
 	const value = target as { path?: unknown; sessionId?: unknown; cwd?: unknown; identity?: unknown };
 	if (!value.identity || typeof value.identity !== "object") return undefined;

@@ -61,23 +61,24 @@ const FILE_ID_B = "fedcba9876543210fedcba9876543210";
 
 const resolveVolume =
 	(canonicalPath: string, dev = 1n, ino = 42n) =>
-		() => ({
-			ok: true as const,
-			platform: "win32" as const,
-			canonicalPath,
-			dev: dev.toString(),
-			ino: ino.toString(),
-		});
+	() => ({
+		ok: true as const,
+		platform: "win32" as const,
+		canonicalPath,
+		dev: dev.toString(),
+		ino: ino.toString(),
+	});
 
-const resolveVolumeIdentity = (
-	canonicalPath: string,
-	options: {
-		readonly dev?: bigint;
-		readonly ino?: bigint;
-		readonly fileId?: string;
-		readonly fileSystem?: string;
-	} = {},
-) =>
+const resolveVolumeIdentity =
+	(
+		canonicalPath: string,
+		options: {
+			readonly dev?: bigint;
+			readonly ino?: bigint;
+			readonly fileId?: string;
+			readonly fileSystem?: string;
+		} = {},
+	) =>
 	() => ({
 		ok: true as const,
 		platform: "win32" as const,

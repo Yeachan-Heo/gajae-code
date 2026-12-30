@@ -241,8 +241,7 @@ export function validateManagedDirectoryIdentity(
 					return { match: "volume_changed", identity: expected };
 				if (observed.dev !== dev || observed.ino !== ino) return { match: "changed", identity: expected };
 				const fileIdentityFailure = windowsFileIdentityFailure(expected, observed);
-				if (fileIdentityFailure === "unavailable")
-					return { match: "volume_changed", identity: expected };
+				if (fileIdentityFailure === "unavailable") return { match: "volume_changed", identity: expected };
 				if (fileIdentityFailure === "mismatch") return { match: "changed", identity: expected };
 			} else if (observed && isRefsFileSystem(observed.fileSystem)) {
 				return { match: "volume_changed", identity: expected };
