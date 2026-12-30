@@ -75,7 +75,7 @@ function makeComposerHarness() {
 		editor,
 		editorContainer,
 		chatContainer,
-		session: {},
+		session: { getSessionAgentDir: () => "/tmp" },
 		sessionManager: { getEntries: () => [] },
 		settings: { getAgentDir: () => "/tmp" },
 		keybindings: { getKeys: () => [] },

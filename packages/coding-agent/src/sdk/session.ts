@@ -5762,6 +5762,10 @@ async function createRegisteredSession(
 									if (!session) throw new Error("Terminal abort session is not initialized.");
 									return session.getTerminalTurnEpoch();
 								},
+								getActiveSdkRunToken: () => {
+									if (!session) throw new Error("Terminal abort session is not initialized.");
+									return session.activeSdkRunToken;
+								},
 								cancelPendingPreflightForTerminalAbort: () => {
 									if (!session) throw new Error("Terminal abort session is not initialized.");
 									session.cancelPendingPreflightForTerminalAbort();
@@ -5872,6 +5876,10 @@ async function createRegisteredSession(
 								getTerminalTurnEpoch: () => {
 									if (!session) throw new Error("Terminal abort session is not initialized.");
 									return session.getTerminalTurnEpoch();
+								},
+								getActiveSdkRunToken: () => {
+									if (!session) throw new Error("Terminal abort session is not initialized.");
+									return session.activeSdkRunToken;
 								},
 								getActivePromptHandle: () => {
 									if (!session) throw new Error("Terminal abort session is not initialized.");
