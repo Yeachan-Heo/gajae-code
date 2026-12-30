@@ -1206,6 +1206,16 @@ function Get-SanitizedConfigName {
     return ($stack -join "/")
 }
 
+# Older gjc versions honored a rooted name such as "/../x" although it escapes
+# the home directory. Return the trimmed name when the value is one of those.
+function Get-EscapingLegacyConfigName {
+    param([string]$Value)
+    $trimmed = $Value.Trim()
+    if ($trimmed -notmatch '^[\\/]') { return $null }
+    if (Get-SanitizedConfigName -Value $Value) { return $null }
+    return $trimmed
+}
+
 function Test-UsableHomePath {
     param([string]$Value)
     if (-not $Value) { return $false }
@@ -1241,14 +1251,21 @@ function Get-RecoveryIntentPath {
         }
     } else {
         $configName = $null
+        $legacyName = $null
         if ($env:GJC_CONFIG_DIR -and (Test-TrustedOverrideValue -Name "GJC_CONFIG_DIR" -Value $env:GJC_CONFIG_DIR -Isolated $false)) {
             $configName = Get-SanitizedConfigName -Value $env:GJC_CONFIG_DIR
+            $legacyName = Get-EscapingLegacyConfigName -Value $env:GJC_CONFIG_DIR
         }
-        if (-not $configName -and $env:PI_CONFIG_DIR -and (Test-TrustedOverrideValue -Name "PI_CONFIG_DIR" -Value $env:PI_CONFIG_DIR -Isolated $false)) {
+        if (-not $configName -and -not $legacyName -and $env:PI_CONFIG_DIR -and (Test-TrustedOverrideValue -Name "PI_CONFIG_DIR" -Value $env:PI_CONFIG_DIR -Isolated $false)) {
             $configName = Get-SanitizedConfigName -Value $env:PI_CONFIG_DIR
+            $legacyName = Get-EscapingLegacyConfigName -Value $env:PI_CONFIG_DIR
         }
         if (-not $configName) { $configName = ".gjc" }
         $homeDir = Get-TrustedHomeDirectory
+        if ($legacyName) {
+            $legacyDir = [System.IO.Path]::GetFullPath((Join-Path (Join-Path $homeDir $legacyName) "agent"))
+            throw "GJC_CONFIG_DIR or PI_CONFIG_DIR points outside the home directory, which is no longer supported, and a daemon from an older version may still use $legacyDir. Existing install was not changed. Set GJC_CODING_AGENT_DIR to $legacyDir to keep using that directory, then retry."
+        }
         $agentDir = Join-Path (Join-Path $homeDir $configName) "agent"
     }
     $agentDir = [System.IO.Path]::GetFullPath($agentDir)

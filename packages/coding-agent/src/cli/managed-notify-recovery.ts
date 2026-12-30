@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { logger, VERSION } from "@gajae-code/utils";
+import { getEscapingLegacyAgentDir, logger, VERSION } from "@gajae-code/utils";
 import { withFileLock } from "../config/file-lock";
 import { Settings } from "../config/settings";
 import { SessionIndex } from "../sdk/broker/session-index";
@@ -277,10 +277,24 @@ export interface ManagedNotifyRecoveryOptions {
 	clearIntentOnly?: boolean;
 }
 
+/**
+ * Older versions honored a config directory name that escapes the home
+ * directory. Their daemons live under that root, which this version no longer
+ * resolves, so an update must not claim to have retired them.
+ */
+function assertNoEscapingLegacyConfigRoot(): void {
+	const agentDir = getEscapingLegacyAgentDir();
+	if (agentDir === undefined) return;
+	throw new Error(
+		`GJC_CONFIG_DIR or PI_CONFIG_DIR points outside the home directory, which is no longer supported, and a daemon from an older version may still use ${agentDir}. Set GJC_CODING_AGENT_DIR to ${agentDir} to keep using that directory, then retry the update`,
+	);
+}
+
 export async function runManagedNotifyRecovery(
 	deps: ManagedNotifyRecoveryDependencies,
 	options: ManagedNotifyRecoveryOptions = {},
 ): Promise<void> {
+	if (options.retireOnly || options.persistIntentOnly) assertNoEscapingLegacyConfigRoot();
 	const settings = await (deps.settings ?? (() => Settings.init()))();
 	await withDaemonRecoveryIntentLock(settings, async () =>
 		executeManagedNotifyRecovery(deps, options, settings, undefined),

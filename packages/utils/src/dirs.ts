@@ -153,6 +153,19 @@ function sanitizeConfigDirName(value: string | undefined): string | undefined {
 	return trimmed;
 }
 
+/**
+ * The configured name older versions honored although it escapes the home
+ * directory (`/../x`: normalizing a rooted path drops the leading `..`).
+ */
+function escapingLegacyConfigDirName(project: ProjectEnvSnapshot): string | undefined {
+	for (const key of ["GJC_CONFIG_DIR", "PI_CONFIG_DIR"]) {
+		const trimmed = trustedValue(key, project)?.trim();
+		if (!trimmed || path.normalize(trimmed).split(/[\\/]/).includes("..")) continue;
+		return sanitizeConfigDirName(trimmed) === undefined ? trimmed : undefined;
+	}
+	return undefined;
+}
+
 const AGENT_PROFILE_ENV_NAMES = new Set(["GJC_CODING_AGENT_DIR", "PI_CODING_AGENT_DIR"]);
 const SKIP_PROJECT_SETTINGS_ENV = "GJC_SKIP_PROJECT_SETTINGS";
 
@@ -448,6 +461,13 @@ class DirResolver {
 		this.refreshCategoryDirs(snapshot, isDefault);
 	}
 
+	/** See {@link getEscapingLegacyAgentDir}. */
+	get escapingLegacyAgentDir(): string | undefined {
+		if (this.#agentDirOverride) return undefined;
+		const name = escapingLegacyConfigDirName(this.#projectEnv);
+		return name === undefined ? undefined : path.join(this.#trustedHome, name, "agent");
+	}
+
 	get profileAuthority(): "default" | "custom" {
 		return this.#xdgEligible ? "default" : "custom";
 	}
@@ -701,6 +721,17 @@ export function getAgentDir(): string {
 	dirs.refreshConfigDirOverride();
 	dirs.assertHomeAvailable();
 	return dirs.agentDir;
+}
+
+/**
+ * The agent directory older versions used for a configured name that is now
+ * ignored because it escapes the home directory. Undefined when no such name is
+ * configured or an explicit agent directory is in effect.
+ */
+export function getEscapingLegacyAgentDir(): string | undefined {
+	dirs.refreshConfigDirOverride();
+	dirs.assertHomeAvailable();
+	return dirs.escapingLegacyAgentDir;
 }
 
 /** Resolver-owned profile classification, stable across HOME refreshes. */

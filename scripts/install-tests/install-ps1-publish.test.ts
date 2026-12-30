@@ -762,6 +762,8 @@ describe.skipIf(!powershell)("install.ps1 binary publish", () => {
 			"'NORMALIZED:' + $normalized",
 			"$escape = Get-SanitizedConfigName -Value '../foo'",
 			"if ($null -eq $escape -or $escape -eq '') { 'ESCAPE-REJECT' } else { 'ESCAPE-ACCEPT:' + $escape }",
+			"$legacy = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-EscapingLegacyConfigName' }, $true); Invoke-Expression $legacy.Extent.Text",
+			"foreach ($name in '/../cfg', '../foo', '/etc/gjc', '.gjc') { 'LEGACY:' + $name + '=' + (Get-EscapingLegacyConfigName -Value $name) + ';' }",
 			"$rooted = Get-SanitizedConfigName -Value '/../cfg'",
 			"if ($null -eq $rooted -or $rooted -eq '') { 'ROOTED-REJECT' } else { 'ROOTED-ACCEPT:' + $rooted }",
 		].join("\n");
@@ -770,5 +772,7 @@ describe.skipIf(!powershell)("install.ps1 binary publish", () => {
 		expect(result.stdout).toContain("NORMALIZED:bar");
 		expect(result.stdout).toContain("ESCAPE-REJECT");
 		expect(result.stdout).toContain("ROOTED-REJECT");
+		expect(result.stdout).toContain("LEGACY:/../cfg=/../cfg;");
+		for (const name of ["../foo", "/etc/gjc", ".gjc"]) expect(result.stdout).toContain(`LEGACY:${name}=;`);
 	}, 60_000);
 });

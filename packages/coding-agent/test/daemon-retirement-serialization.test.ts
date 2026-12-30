@@ -4,11 +4,15 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { runManagedNotifyRecovery, writeDaemonRecoveryIntent } from "../src/cli/managed-notify-recovery";
+import {
+	type ManagedNotifyRecoveryOptions,
+	runManagedNotifyRecovery,
+	writeDaemonRecoveryIntent,
+} from "../src/cli/managed-notify-recovery";
 import { Settings } from "../src/config/settings";
 import { processIncarnation } from "../src/sdk/broker/process-incarnation";
 import { chatDaemonPaths, verifyChatDaemonOwnerAbsent } from "../src/sdk/bus/chat-daemon-control";
-import { daemonPaths } from "../src/sdk/bus/daemon-paths";
+import { agentDirDigest, daemonPaths } from "../src/sdk/bus/daemon-paths";
 import {
 	DAEMON_RECOVERY_RESTART_ENV,
 	withDaemonRecoveryRestartAuthorization,
@@ -492,6 +496,86 @@ describe("retired daemon owner proof", () => {
 		).toBe(true);
 	});
 
+	describe("telegram owner markers beside a cleanly stopped daemon", () => {
+		async function stoppedDaemonWithMarkers(
+			markers: readonly { pid: number; raw?: string }[],
+			withState = true,
+		): Promise<string> {
+			const agentDir = await tempAgentDir();
+			if (withState)
+				await writeTelegramOwner(agentDir, {
+					state: telegramState(deadPid, `linux:${deadPid}`, { stoppedAt: 2_000 }),
+				});
+			for (const [index, { pid, raw }] of markers.entries()) {
+				const acquisitionId = `older-${index}`;
+				await Bun.write(
+					path.join(daemonPaths(agentDir).ownerRegistry, `${acquisitionId}.json`),
+					raw ??
+						JSON.stringify({
+							version: 1,
+							agentDir,
+							agentDirDigest: agentDirDigest(agentDir),
+							ownerId: acquisitionId,
+							acquisitionId,
+							pid,
+							incarnation: `linux:${pid}`,
+							createdAt: 1_000,
+							startedAt: 1_000,
+						}),
+				);
+			}
+			return agentDir;
+		}
+
+		function ownerAbsent(agentDir: string, incarnations: Record<number, string>, livePids: readonly number[] = []) {
+			return verifyTelegramDaemonOwnerAbsent({
+				settings: settingsWithAgentDir(agentDir),
+				...livenessProbe(incarnations, livePids),
+				retries: 0,
+				retryDelayMs: 0,
+			});
+		}
+
+		test("refuses a live older owner", async () => {
+			const agentDir = await stoppedDaemonWithMarkers([{ pid: livePid }]);
+			expect(await ownerAbsent(agentDir, { [livePid]: `linux:${livePid}` }, [livePid])).toBe(false);
+		});
+
+		test("refuses a live older owner without canonical state", async () => {
+			const agentDir = await stoppedDaemonWithMarkers([{ pid: livePid }], false);
+			expect(await ownerAbsent(agentDir, { [livePid]: `linux:${livePid}` }, [livePid])).toBe(false);
+		});
+
+		test("refuses a live marker whose incarnation cannot be read", async () => {
+			const agentDir = await stoppedDaemonWithMarkers([{ pid: livePid }]);
+			expect(await ownerAbsent(agentDir, {}, [livePid])).toBe(false);
+		});
+
+		test("refuses a malformed marker", async () => {
+			const agentDir = await stoppedDaemonWithMarkers([{ pid: deadPid, raw: "{not-json" }]);
+			expect(await ownerAbsent(agentDir, {})).toBe(false);
+		});
+
+		test("refuses a registry that cannot be listed", async () => {
+			const agentDir = await stoppedDaemonWithMarkers([]);
+			await Bun.write(daemonPaths(agentDir).ownerRegistry, "not a directory");
+			expect(await ownerAbsent(agentDir, {})).toBe(false);
+		});
+
+		test("finds one live owner among more markers than the orphan sweep inspects", async () => {
+			const markers = Array.from({ length: 80 }, () => ({ pid: deadPid }));
+			const dead = await stoppedDaemonWithMarkers(markers);
+			expect(await ownerAbsent(dead, {})).toBe(true);
+			const withLive = await stoppedDaemonWithMarkers([...markers, { pid: livePid }]);
+			expect(await ownerAbsent(withLive, { [livePid]: `linux:${livePid}` }, [livePid])).toBe(false);
+		});
+
+		test("accepts dead and reused-PID markers", async () => {
+			const agentDir = await stoppedDaemonWithMarkers([{ pid: deadPid }, { pid: livePid }]);
+			expect(await ownerAbsent(agentDir, { [livePid]: `linux:${anotherDeadPid}` }, [livePid])).toBe(true);
+		});
+	});
+
 	test("telegram accepts disagreeing dead owners but refuses when one is live", async () => {
 		const deadDir = await tempAgentDir();
 		await writeTelegramOwner(deadDir, {
@@ -656,4 +740,56 @@ describe("retired daemon owner proof", () => {
 			}),
 		).toBe(false);
 	});
+});
+
+describe("config root that older versions resolved outside the home directory", () => {
+	async function runRecovery(env: Record<string, string>, options: ManagedNotifyRecoveryOptions) {
+		const root = await tempAgentDir();
+		const home = path.join(root, "home", "user");
+		await fsp.mkdir(home, { recursive: true });
+		const childEnv: Record<string, string | undefined> = { ...process.env, HOME: home, USERPROFILE: home };
+		for (const key of ["GJC_CODING_AGENT_DIR", "PI_CODING_AGENT_DIR", "GJC_CONFIG_DIR", "PI_CONFIG_DIR"])
+			delete childEnv[key];
+		const source = path.resolve(import.meta.dir, "../src/cli/managed-notify-recovery.ts");
+		const child = Bun.spawn(
+			[
+				process.execPath,
+				"-e",
+				`import { runManagedNotifyRecovery } from ${JSON.stringify(source)};
+				try {
+					await runManagedNotifyRecovery({ stopDaemon: async () => {} }, ${JSON.stringify(options)});
+					console.log("RETIRED");
+				} catch (error) { console.log(error.message); }
+				process.exit(0);`,
+			],
+			{ cwd: root, env: { ...childEnv, ...env }, stdout: "pipe", stderr: "pipe" },
+		);
+		const output = await new Response(child.stdout).text();
+		await child.exited;
+		return { root, output };
+	}
+
+	test.each([
+		{ retireOnly: true },
+		{ persistIntentOnly: true },
+	])("refuses %p and names the old agent directory", async options => {
+		const { root, output } = await runRecovery({ GJC_CONFIG_DIR: "/../cfg" }, options);
+		expect(output).toContain(`Set GJC_CODING_AGENT_DIR to ${path.join(root, "home", "cfg", "agent")} `);
+		expect(output).not.toContain("RETIRED");
+	}, 30_000);
+
+	test("retires normally once the old agent directory is selected explicitly", async () => {
+		const agentDir = path.join(await tempAgentDir(), "cfg", "agent");
+		const { output } = await runRecovery(
+			{ GJC_CONFIG_DIR: "/../cfg", GJC_CODING_AGENT_DIR: agentDir },
+			{ retireOnly: true },
+		);
+		expect(output).toContain("RETIRED");
+		expect(fs.existsSync(daemonPaths(agentDir).recoveryIntent)).toBe(true);
+	}, 30_000);
+
+	test("retires normally for a rooted name that stays under the home directory", async () => {
+		const { output } = await runRecovery({ GJC_CONFIG_DIR: "/etc/gjc" }, { retireOnly: true });
+		expect(output).toContain("RETIRED");
+	}, 30_000);
 });

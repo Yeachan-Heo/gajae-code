@@ -1255,6 +1255,18 @@ sanitize_config_name() {
     printf '%s' "$trimmed"
 }
 
+# Older gjc versions honored a rooted name such as "/../x" although it escapes
+# the home directory. Print the trimmed name when the value is one of those.
+escaping_legacy_config_name() {
+    legacy_trimmed=$(printf '%s' "$1" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+    case "$legacy_trimmed" in
+        /*) ;;
+        *) return 1 ;;
+    esac
+    if sanitize_config_name "$1" >/dev/null 2>&1; then return 1; fi
+    printf '%s' "$legacy_trimmed"
+}
+
 account_home_dir() {
     if command -v getent >/dev/null 2>&1; then
         candidate=$(getent passwd "$(id -u)" 2>/dev/null | awk -F: 'NR == 1 { print $6; exit }')
@@ -1288,11 +1300,14 @@ recovery_intent_path() {
         agent_dir=$(normalize_absolute_path "$agent_dir")
     else
         config_name=""
+        legacy_name=""
         if [ -n "${GJC_CONFIG_DIR:-}" ] && value_is_trusted GJC_CONFIG_DIR "$GJC_CONFIG_DIR" 0; then
             config_name=$(sanitize_config_name "$GJC_CONFIG_DIR" 2>/dev/null || true)
+            legacy_name=$(escaping_legacy_config_name "$GJC_CONFIG_DIR" || true)
         fi
-        if [ -z "$config_name" ] && [ -n "${PI_CONFIG_DIR:-}" ] && value_is_trusted PI_CONFIG_DIR "$PI_CONFIG_DIR" 0; then
+        if [ -z "$config_name$legacy_name" ] && [ -n "${PI_CONFIG_DIR:-}" ] && value_is_trusted PI_CONFIG_DIR "$PI_CONFIG_DIR" 0; then
             config_name=$(sanitize_config_name "$PI_CONFIG_DIR" 2>/dev/null || true)
+            legacy_name=$(escaping_legacy_config_name "$PI_CONFIG_DIR" || true)
         fi
         [ -n "$config_name" ] || config_name=".gjc"
         home_dir="${HOME:-}"
@@ -1302,6 +1317,10 @@ recovery_intent_path() {
                 die "Unable to determine a trustworthy home directory for notification recovery intent."
             fi
             home_dir="$account_home"
+        fi
+        if [ -n "$legacy_name" ]; then
+            legacy_dir=$(normalize_absolute_path "${home_dir%/}/${legacy_name}/agent")
+            die "GJC_CONFIG_DIR or PI_CONFIG_DIR points outside the home directory, which is no longer supported, and a daemon from an older version may still use ${legacy_dir}. Existing install was not changed. Set GJC_CODING_AGENT_DIR to ${legacy_dir} to keep using that directory, then retry."
         fi
         agent_dir=$(normalize_absolute_path "${home_dir%/}/${config_name}/agent")
     fi
@@ -1420,7 +1439,7 @@ daemon_owner_state_absent_for_kind() {
 # Persist the durable marker directly for base-era installed runtimes that
 # predate --persist-intent-only. The live daemon is intentionally left alone.
 persist_recovery_intent_without_runtime() {
-    intent_file=$(recovery_intent_path)
+    intent_file=$(recovery_intent_path) || exit 1
     intent_dir=$(dirname "$intent_file")
     (umask 077; mkdir -p "$intent_dir") || die "Failed to create the notification recovery intent directory ${intent_dir}."
     intent_tmp="${intent_file}.tmp.$$"

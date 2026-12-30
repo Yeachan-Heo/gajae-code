@@ -1621,7 +1621,7 @@ exec "${realMv}" "$@"
 		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
 	});
 
-	test.each(["/../cfg", "//../cfg", "/foo/../../cfg"])("legacy pre-publish stop keeps rooted parent name %p under HOME", async configDir => {
+	test.each(["/../cfg", "//../cfg", "/foo/../../cfg"])("legacy pre-publish stop refuses rooted parent name %p that older versions resolved outside HOME", async configDir => {
 		writeLegacyStopInstallFixture();
 		const nestedHome = path.join(sandbox.root, "home", "user");
 		await fsp.mkdir(nestedHome, { recursive: true });
@@ -1630,14 +1630,20 @@ exec "${realMv}" "$@"
 			HOME: nestedHome,
 			GJC_CONFIG_DIR: configDir,
 		});
-		expect(result.exitCode).toBe(0);
-		expect(
-			fs.existsSync(
-				path.join(nestedHome, ".gjc", "agent", "notifications", "notification-recovery-intent.json"),
-			),
-		).toBe(true);
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain(
+			`Set GJC_CODING_AGENT_DIR to ${path.join(sandbox.root, "home", "cfg", "agent")} `,
+		);
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
 		expect(fs.existsSync(path.join(sandbox.root, "home", "cfg"))).toBe(false);
-	});
+
+		const retried = await runInstaller(["--binary"], {
+			HOME: nestedHome,
+			GJC_CONFIG_DIR: configDir,
+			GJC_CODING_AGENT_DIR: path.join(sandbox.root, "home", "cfg", "agent"),
+		});
+		expect(retried.exitCode).toBe(0);
+	}, 30_000);
 
 	test("legacy pre-publish stop accepts a cleanly stopped Telegram tombstone", async () => {
 		writeLegacyStopInstallFixture();
@@ -1790,7 +1796,7 @@ exec "${realMv}" "$@"
 			expect(result.stderr + result.stdout, label).toContain("pre-update daemon retirement failed");
 			expect(fs.existsSync(path.join(sandbox.installDir, "gjc")), label).toBe(false);
 		}
-	});
+	}, 30_000);
 
 	test("legacy pre-publish stop refuses a symlinked or unreadable Telegram tombstone", async () => {
 		writeLegacyStopInstallFixture();

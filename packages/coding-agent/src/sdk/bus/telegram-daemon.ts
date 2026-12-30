@@ -3082,6 +3082,20 @@ export async function verifyTelegramDaemonOwnerAbsent(input: {
 			if (lock.kind !== "valid" && lock.kind !== "legacy") return false;
 			if (liveOwnershipLockDecision({ lock, pidAlive, pidIncarnation }) !== undefined) return false;
 		}
+		// The canonical files describe one owner. An older owner that orphan
+		// reaping could not stop keeps only its marker, so judge every marker.
+		const { listUnretiredTelegramOwners } = await import("./telegram-daemon-owner-registry");
+		const unretired = await listUnretiredTelegramOwners(fsImpl, input.settings.getAgentDir(), {
+			pidAlive,
+			pidIncarnation,
+		});
+		if (unretired.length > 0) {
+			logger.warn("notifications: Telegram owner markers block daemon retirement", {
+				owners: unretired.slice(0, 8).map(({ acquisitionId, marker }) => ({ acquisitionId, pid: marker?.pid })),
+				total: unretired.length,
+			});
+			return false;
+		}
 		let raw: string;
 		try {
 			raw = await fsImpl.readFile(paths.state, "utf8");
