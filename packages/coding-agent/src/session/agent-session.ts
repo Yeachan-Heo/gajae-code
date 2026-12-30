@@ -31860,6 +31860,11 @@ export class AgentSession {
 		const current = { ...(this.settings.getOverride(targetPath) ?? {}) };
 		if (!installed.has(role)) installed.set(role, current[role]);
 		current[role] = value === null ? [] : structuredClone(value);
+		// Leaving the preset only reverts roles that still hold the value this session installed.
+		(modelRoles ? this.#activeProfileInstalledRoleValues : this.#activeProfileInstalledAgentOverrideValues).set(
+			role,
+			current[role],
+		);
 		publishRoleOverrideMap(this.settings, targetPath, current, [role]);
 		(modelRoles
 			? this.#activeProfileInstalledRoleEntryRevisions
@@ -31882,6 +31887,14 @@ export class AgentSession {
 		if (changed) this.#applyOverride(role, targetPath, value);
 		return true;
 	}
+	/** A cleared DEFAULT leaves no configured chain behind, so the session state has to remember it. */
+	#recordDefaultCleared(cleared: boolean): void {
+		const state = this.#bootstrapProfileState();
+		if (!state || (state.roleOverrides.modelRoles.default === null) === cleared) return;
+		if (cleared) state.roleOverrides.modelRoles.default = null;
+		else delete state.roleOverrides.modelRoles.default;
+		this.sessionManager.appendSessionModelProfileState(state);
+	}
 	setSessionModelRoleAssignments(
 		assignments: ReadonlyMap<GjcModelAssignmentTargetId, ModelSelectorValue | null>,
 	): boolean {
@@ -31897,6 +31910,7 @@ export class AgentSession {
 				const head = chain?.explicitHead ?? true;
 				const preserve = chain?.preserveGlobalProfile;
 				this.setConfiguredModelChain("default", normalized, origin, identity, head, preserve);
+				this.#recordDefaultCleared(normalized.length === 0);
 				this.#applyOverride("default", "modelRoles", stored);
 				continue;
 			}
@@ -33349,12 +33363,14 @@ export class AgentSession {
 							const state = this.#bootstrapProfileState();
 							if (state) this.sessionManager.appendSessionModelProfileState(state);
 						}
-						if (chainForRole.length > 0)
+						if (chainForRole.length > 0) {
+							this.#recordDefaultCleared(false);
 							this.#applyOverride(
 								"default",
 								"modelRoles",
 								chainForRole.length === 1 ? chainForRole[0]! : chainForRole,
 							);
+						}
 						this.#publishDefaultModelSelection(
 							model,
 							effectiveLevel,

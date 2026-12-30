@@ -925,6 +925,94 @@ describe("session-owned model profile state", () => {
 		}
 	});
 
+	it("does not carry roles changed in a session preset into a new session", async () => {
+		const settings = isolatedSettings();
+		const session = makeSession(resolveModel("claude-sonnet-4-5"), settings);
+		try {
+			await activateModelProfile(
+				{ session, modelRegistry, settings, profileName: "session-a" },
+				{ persistDefault: false },
+			);
+			session.setSessionModelRoleAssignments(new Map([["executor", "anthropic/claude-sonnet-4-6" as const]]));
+			expect(settings.get("task.agentModelOverrides")).toMatchObject({ executor: "anthropic/claude-sonnet-4-6" });
+			await saveFile(session);
+			expect(await session.newSession()).toBe(true);
+			expect(session.getActiveModelProfile()).toBeUndefined();
+			for (const role of ["executor", "planner", "critic", "architect"])
+				expect(settings.get("task.agentModelOverrides")).not.toHaveProperty(role);
+		} finally {
+			await session.dispose();
+			await settings.close();
+		}
+	});
+
+	it("restores the previous role value after leaving a resumed session preset", async () => {
+		const saved = await createSavedSession("session-a");
+		const other = makeSession(resolveModel("claude-sonnet-4-6"), isolatedSettings());
+		const settings = isolatedSettings();
+		settings.set("task.agentModelOverrides", { critic: "anthropic/claude-sonnet-4-6" });
+		let reopened: AgentSession | undefined;
+		try {
+			await other.setModel(resolveModel("claude-sonnet-4-6"), "default", {
+				cause: "user-selection",
+				selector: "anthropic/claude-sonnet-4-6",
+				thinkingLevel: ThinkingLevel.Off,
+			});
+			const otherFile = await saveFile(other);
+			reopened = await cold(settings, saved.file);
+			expect(settings.get("task.agentModelOverrides")).toMatchObject({
+				critic: "anthropic/claude-sonnet-4-5:high",
+			});
+			expect(await reopened.switchSession(otherFile)).toBe(true);
+			expect(settings.get("task.agentModelOverrides")).toEqual({ critic: "anthropic/claude-sonnet-4-6" });
+		} finally {
+			await reopened?.dispose();
+			await other.dispose();
+			await saved.session.dispose();
+			await saved.settings.close();
+			await settings.close();
+		}
+	});
+
+	it("keeps a cleared DEFAULT cleared after resume, and a later choice wins", async () => {
+		const settings = isolatedSettings();
+		const session = makeSession(resolveModel("claude-sonnet-4-5"), settings);
+		const resumedSettings = isolatedSettings();
+		const laterSettings = isolatedSettings();
+		let resumed: AgentSession | undefined;
+		let later: AgentSession | undefined;
+		try {
+			await activateModelProfile(
+				{ session, modelRegistry, settings, profileName: "session-a" },
+				{ persistDefault: false },
+			);
+			session.setSessionModelRoleAssignments(new Map([["default", null]]));
+			expect(settings.get("modelRoles").default).toEqual([]);
+			const file = await saveFile(session);
+			resumed = await cold(resumedSettings, file);
+			expect(resumed.getActiveModelProfile()).toBe("session-a");
+			expect(resumedSettings.get("modelRoles").default).toEqual([]);
+			await resumed.setModel(resolveModel("claude-sonnet-4-6"), "default", {
+				cause: "user-selection",
+				selector: "anthropic/claude-sonnet-4-6",
+				thinkingLevel: ThinkingLevel.Off,
+			});
+			await saveFile(resumed);
+			await resumed.dispose();
+			resumed = undefined;
+			later = await cold(laterSettings, file);
+			expect(later.model).toMatchObject({ id: "claude-sonnet-4-6" });
+			expect(JSON.stringify(laterSettings.get("modelRoles").default)).toContain("claude-sonnet-4-6");
+		} finally {
+			await later?.dispose();
+			await resumed?.dispose();
+			await session.dispose();
+			await settings.close();
+			await resumedSettings.close();
+			await laterSettings.close();
+		}
+	});
+
 	it("logs a warning when a saved session profile state entry is unreadable", async () => {
 		const session = makeSession(resolveModel("claude-sonnet-4-5"), isolatedSettings());
 		try {
