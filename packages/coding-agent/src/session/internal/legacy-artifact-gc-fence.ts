@@ -5,18 +5,43 @@ import * as util from "node:util";
 import { MANAGED_ARTIFACT_MAX_FILES } from "../../sdk/session-readonly/inspection";
 import { GC_ARTIFACT_QUARANTINE_NAME, type ManagedGcArtifactPlan } from "./managed-gc-retirement-codec";
 
-/** Unreadable or changing evidence can only withhold a collection. */
-export function matchesRetirementPrefix(
+/** Shared across discovery, retirement and per-file sweep. Unverifiable
+ * aliases can only withhold collection, never authorize a deletion. */
+export class RetirementPrefixBudget {
+	#remaining = 256 * 1024 * 1024;
+	#checks = MANAGED_ARTIFACT_MAX_FILES;
+	readonly #cache = new Map<string, boolean>();
+	matches(file: string, prefix: { size: number; sha256: string }, dev: bigint, ino: bigint): boolean {
+		if (this.#checks-- <= 0 || prefix.size > 64 * 1024 * 1024) return true;
+		try {
+			const stat = fs.lstatSync(file, { bigint: true });
+			if (!stat.isFile() || stat.dev !== dev || stat.ino !== ino) return true;
+			const key = `${dev}:${ino}:${stat.ctimeNs}:${stat.mtimeNs}:${stat.size}:${prefix.size}:${prefix.sha256}`;
+			const cached = this.#cache.get(key);
+			if (cached !== undefined) return cached;
+			if (prefix.size > this.#remaining) return true;
+			this.#remaining -= prefix.size;
+			const matched = matchesRetirementPrefix(file, prefix, dev, ino, stat.ctimeNs);
+			this.#cache.set(key, matched);
+			return matched;
+		} catch {
+			return true;
+		}
+	}
+}
+
+function matchesRetirementPrefix(
 	file: string,
 	prefix: { size: number; sha256: string },
 	dev: bigint,
 	ino: bigint,
+	ctimeNs: bigint,
 ): boolean {
 	try {
 		const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
 		try {
 			const stat = fs.fstatSync(fd, { bigint: true });
-			if (!stat.isFile() || stat.dev !== dev || stat.ino !== ino) return true;
+			if (!stat.isFile() || stat.dev !== dev || stat.ino !== ino || stat.ctimeNs !== ctimeNs) return true;
 			if (stat.size < BigInt(prefix.size)) return false;
 			const hash = crypto.createHash("sha256");
 			const buffer = Buffer.allocUnsafe(Math.min(65536, prefix.size));

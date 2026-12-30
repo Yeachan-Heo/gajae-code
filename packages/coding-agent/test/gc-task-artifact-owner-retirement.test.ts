@@ -4065,6 +4065,113 @@ describe("journal closed", () => {
 });
 
 describe("journal generation", () => {
+	it("journal custody guard: preserves an ordinary transcript log when the receipts role is published and renamed after discovery", async () => {
+		const fixture = makeFixture();
+		const ordinaryTranscript = writeSession(fixture.scope, `gc-owner-free-${crypto.randomUUID()}`, fixture.cwd);
+		await backdate(ordinaryTranscript, 90);
+		const ordinaryArtifacts = ordinaryTranscript.slice(0, -".jsonl".length);
+		fs.mkdirSync(ordinaryArtifacts, { mode: 0o700 });
+		const log = path.join(ordinaryArtifacts, "3.bash.log");
+		const marker = path.join(ordinaryArtifacts, ".artifact-id-9");
+		await Bun.write(log, "custody guard protected log", { mode: 0o600 });
+		await Bun.write(marker, "", { mode: 0o600 });
+		await backdate(log, 90);
+		await backdate(marker, 90);
+		const fixtureArtifacts = fixture.transcriptPath.slice(0, -".jsonl".length);
+		fs.mkdirSync(fixtureArtifacts, { mode: 0o700 });
+		const fixtureLog = path.join(fixtureArtifacts, "3.bash.log");
+		await Bun.write(fixtureLog, "late prepared output", { mode: 0o600 });
+		await backdate(fixtureLog, 90);
+		writeSession(fixture.scope, "newest-session", fixture.cwd);
+		const internal = path.join(fixture.scope.directoryPath, MANAGED_INTERNAL_DIRECTORY);
+		const receipts = path.join(internal, MANAGED_RECEIPTS_DIRECTORY);
+		const savedReceipts = path.join(internal, "saved-receipts");
+		const transcriptBytes = fs.readFileSync(ordinaryTranscript);
+		const logBytes = fs.readFileSync(log);
+		let injected = false;
+		const originalSweep = ManagedGcArtifactJournal.prototype.sweepUnjournaledGcArtifacts;
+		vi.spyOn(ManagedGcArtifactJournal.prototype, "sweepUnjournaledGcArtifacts").mockImplementation(async function (
+			this: ManagedGcArtifactJournal,
+			scope: ManagedScope,
+			transcriptPath: string,
+			sweep: (assertOwned: () => void) => Promise<void>,
+		) {
+			if (
+				!injected &&
+				scope.directoryPath === fixture.scope.directoryPath &&
+				transcriptPath === ordinaryTranscript
+			) {
+				injected = true;
+				const prepared = await publishPrepared(fixture, 2);
+				expect(prepared.receipt.state).toBe("prepared");
+				fs.renameSync(receipts, savedReceipts);
+				expect(fs.existsSync(receipts)).toBe(false);
+			}
+			return originalSweep.call(this, scope, transcriptPath, sweep);
+		});
+
+		const report = await runGc(fixture, true);
+		expect(injected).toBe(true);
+		expect(report.surfaces.sessions.records.find(item => item.path === ordinaryTranscript)).toMatchObject({
+			action: "keep",
+			reason: expect.stringContaining("retirement_journal_protected"),
+		});
+		expect(report.totals.failed).toBe(0);
+		// The sweep must not recreate an empty receipts role after the authenticated one moved.
+		expect(fs.existsSync(receipts)).toBe(false);
+		expect(fs.existsSync(ordinaryTranscript)).toBe(true);
+		expect(fs.readFileSync(ordinaryTranscript)).toEqual(transcriptBytes);
+		expect(fs.existsSync(log)).toBe(true);
+		expect(fs.readFileSync(log)).toEqual(logBytes);
+		expect(fs.existsSync(marker)).toBe(true);
+		expect(fs.existsSync(fixtureLog)).toBe(true);
+		expect(journalRecords(fixture.scope.directoryPath).map(entry => entry.record.state)).toEqual(["prepared"]);
+	});
+
+	it("journal custody guard: reuses one empty journal inventory across candidates without reopening the scope directory", async () => {
+		const fixture = makeFixture();
+		const transcripts = [fixture.transcriptPath];
+		for (let index = 0; index < 4; index++) {
+			transcripts.push(writeSession(fixture.scope, `custody-guard-candidate-${index}`, fixture.cwd));
+		}
+		const scopePath = path.resolve(fixture.scope.directoryPath);
+		const receiptsPath = path.resolve(
+			fixture.scope.directoryPath,
+			MANAGED_INTERNAL_DIRECTORY,
+			MANAGED_RECEIPTS_DIRECTORY,
+		);
+		const originalOpendir = fs.opendirSync.bind(fs);
+		let scopeOpens = 0;
+		let receiptOpens = 0;
+		vi.spyOn(fs, "opendirSync").mockImplementation(pathname => {
+			const resolved = path.resolve(String(pathname));
+			if (resolved === scopePath) scopeOpens++;
+			if (resolved === receiptsPath) receiptOpens++;
+			return originalOpendir(pathname);
+		});
+		const ensureDirectory = vi.spyOn(ManagedSessionDescendantStore.prototype, "ensureDirectory");
+		const journal = new ManagedGcArtifactJournal();
+		const swept: string[] = [];
+		let receiptOpensAfterFirst = -1;
+		for (const [index, transcriptPath] of transcripts.entries()) {
+			expect(
+				await journal.sweepUnjournaledGcArtifacts(fixture.scope, transcriptPath, async assertOwned => {
+					assertOwned();
+					swept.push(transcriptPath);
+				}),
+			).toBe(true);
+			if (index === 0) {
+				expect(receiptOpens).toBeGreaterThan(0);
+				receiptOpensAfterFirst = receiptOpens;
+			} else {
+				expect(receiptOpens).toBe(receiptOpensAfterFirst);
+			}
+		}
+		expect(swept).toEqual(transcripts);
+		expect(scopeOpens).toBe(0);
+		expect(ensureDirectory).not.toHaveBeenCalled();
+	});
+
 	it("journal generation: preserves B's nested subtree from verified detach after a round trip into A's sibling publishes a prepared reservation while B waits for its journal lock", async () => {
 		const fixture = makeFixture();
 		const cwdB = path.join(fixture.root, "workspace-b");

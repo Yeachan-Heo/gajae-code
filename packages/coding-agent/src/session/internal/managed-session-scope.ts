@@ -107,7 +107,7 @@ import {
 	captureGcArtifactPlan,
 	inspectDisplacedGcTrees,
 	LegacyArtifactGcFence,
-	matchesRetirementPrefix,
+	RetirementPrefixBudget,
 } from "./legacy-artifact-gc-fence";
 import {
 	continuationExtendsPrevious,
@@ -1935,6 +1935,19 @@ function managedGcRetirementReceiptRelativePath(
 
 const MANAGED_GC_RECEIPT_MAX_BYTES = MANAGED_SESSION_READ_RANGE_MAX_BYTES;
 
+export interface ManagedGcScopeRoleIdentity {
+	readonly dev: string;
+	readonly ino: string;
+}
+
+/** Physical role identities and placement authenticated by one discovery pass. */
+export interface ManagedGcScopeRolePin {
+	readonly directoryPath: string;
+	readonly internalDirectory: ManagedGcScopeRoleIdentity;
+	readonly locksDirectory: ManagedGcScopeRoleIdentity | undefined;
+	readonly receiptsDirectory: ManagedGcScopeRoleIdentity | undefined;
+}
+
 interface ManagedGcDirectoryEvidence {
 	readonly dev: string;
 	readonly ino: string;
@@ -2004,9 +2017,55 @@ interface ManagedGcDiscoveryScopeFence {
 	readonly scope: ManagedScope;
 	readonly scopeIdentity: { readonly dev: string; readonly ino: string };
 	readonly binding: ManagedFileSnapshot;
-	readonly internalDirectoryIdentity: { readonly dev: string; readonly ino: string };
+	readonly internalDirectoryIdentity: ManagedGcScopeRoleIdentity;
+	readonly locksDirectoryIdentity: ManagedGcScopeRoleIdentity | undefined;
 	readonly receiptInventory: ManagedGcDirectoryInventory | undefined;
 	readonly openReader: () => ManagedSessionDescendantStore;
+}
+
+function managedGcOptionalRoleIdentity(
+	store: ManagedSessionDescendantStore,
+	relativePath: string,
+): ManagedGcScopeRoleIdentity | undefined {
+	try {
+		const identity = store.captureDirectoryIdentity(relativePath);
+		return { dev: identity.dev, ino: identity.ino };
+	} catch (error) {
+		if (hasFsCode(error, "ENOENT")) return undefined;
+		throw error;
+	}
+}
+
+function managedGcSameRoleIdentity(
+	left: ManagedGcScopeRoleIdentity | undefined,
+	right: ManagedGcScopeRoleIdentity | undefined,
+): boolean {
+	if (!left || !right) return left === right;
+	return left.dev === right.dev && left.ino === right.ino;
+}
+
+function managedGcSameScopeRolePin(left: ManagedGcScopeRolePin, right: ManagedGcScopeRolePin): boolean {
+	return (
+		left.directoryPath === right.directoryPath &&
+		managedGcSameRoleIdentity(left.internalDirectory, right.internalDirectory) &&
+		managedGcSameRoleIdentity(left.locksDirectory, right.locksDirectory) &&
+		managedGcSameRoleIdentity(left.receiptsDirectory, right.receiptsDirectory)
+	);
+}
+
+function managedGcScopeRolePinFromFence(fence: ManagedGcDiscoveryScopeFence): ManagedGcScopeRolePin {
+	const receipts = fence.receiptInventory?.evidence;
+	return {
+		directoryPath: fence.scope.directoryPath,
+		internalDirectory: {
+			dev: fence.internalDirectoryIdentity.dev,
+			ino: fence.internalDirectoryIdentity.ino,
+		},
+		locksDirectory: fence.locksDirectoryIdentity
+			? { dev: fence.locksDirectoryIdentity.dev, ino: fence.locksDirectoryIdentity.ino }
+			: undefined,
+		receiptsDirectory: receipts ? { dev: receipts.dev, ino: receipts.ino } : undefined,
+	};
 }
 
 interface MutableManagedGcReceiptHistory {
@@ -2778,11 +2837,14 @@ function managedGcDiscoveryScopeFence(
 	managedGcReserveInventoryWork(operation);
 	const internalDirectoryIdentity = store.captureDirectoryIdentity(MANAGED_INTERNAL_DIRECTORY);
 	managedGcReserveInventoryWork(operation);
+	const locksDirectoryIdentity = managedGcOptionalRoleIdentity(store, MANAGED_GC_RETIREMENT_LOCKS);
+	managedGcReserveInventoryWork(operation);
 	return {
 		scope,
 		scopeIdentity,
 		binding,
 		internalDirectoryIdentity,
+		locksDirectoryIdentity,
 		receiptInventory: managedGcOptionalReceiptDirectoryInventory(scope, store, operation),
 		openReader,
 	};
@@ -2822,6 +2884,10 @@ function managedGcAssertDiscoveryScopeFence(
 			internalDirectoryIdentity.dev !== fence.internalDirectoryIdentity.dev ||
 			internalDirectoryIdentity.ino !== fence.internalDirectoryIdentity.ino
 		)
+			throw new Error("managed_gc_scope_authority_mismatch");
+		managedGcReserveInventoryWork(operation);
+		const currentLocks = managedGcOptionalRoleIdentity(store, MANAGED_GC_RETIREMENT_LOCKS);
+		if (!managedGcSameRoleIdentity(fence.locksDirectoryIdentity, currentLocks))
 			throw new Error("managed_gc_scope_authority_mismatch");
 		const currentReceipts = managedGcOptionalReceiptDirectoryInventory(fence.scope, store, operation);
 		if (
@@ -2870,10 +2936,12 @@ async function withManagedGcRetirementJournal<T>(
 		store: ManagedSessionDescendantStore,
 		lock: ManagedStorageLock,
 	) => Promise<T> | T,
+	options: { readonly createRoles?: boolean } = {},
 ): Promise<T> {
 	const trusted = managedGcTrustedScope(scope);
 	validateManagedGcTranscriptPath(scope, transcriptPath);
 	const store = managedGcScopeStore(scope, trusted);
+	const createRoles = options.createRoles !== false;
 	let lock: ManagedStorageLock | undefined;
 	let operationError: unknown;
 	let result: T | undefined;
@@ -2881,13 +2949,16 @@ async function withManagedGcRetirementJournal<T>(
 	let hasOperationError = false;
 	try {
 		store.verifyRootSecurity();
-		store.ensureDirectory(MANAGED_GC_RETIREMENT_RECEIPTS);
-		store.ensureDirectory(MANAGED_GC_RETIREMENT_LOCKS);
+		if (createRoles) {
+			store.ensureDirectory(MANAGED_GC_RETIREMENT_RECEIPTS);
+			store.ensureDirectory(MANAGED_GC_RETIREMENT_LOCKS);
+		}
 		lock = await acquireManagedLock(
 			path.join(scope.directoryPath, MANAGED_GC_RETIREMENT_LOCKS),
 			MANAGED_GC_RETIREMENT_SCOPE_LOCK_NAME,
 			trusted.root,
 			trusted.policy,
+			{ ensureDirectory: createRoles },
 		);
 		lock.assertOwned();
 		store.assertBound();
@@ -2988,10 +3059,55 @@ function readManagedGcPreparedHeader(
  * Index immutable prepared records once per stable journal, including aliases.
  * No index entry confers authority to replay or delete a session. */
 export class ManagedGcArtifactJournal {
+	constructor(readonly prefixBudget = new RetirementPrefixBudget()) {}
 	// One budget per disk collection, not per candidate or per lock. Even
 	// repeated invalidations by other writers cannot force unbounded rescans.
 	readonly #unverified = new Set<string>();
 	readonly #aliasReservations = new Set<string>();
+	readonly #rolePins = new Map<string, ManagedGcScopeRolePin>();
+
+	/** Bind the role identities authenticated by one discovery pass for this scope. */
+	pinScopeRole(pin: ManagedGcScopeRolePin): void {
+		const normalized: ManagedGcScopeRolePin = {
+			directoryPath: pin.directoryPath,
+			internalDirectory: { dev: pin.internalDirectory.dev, ino: pin.internalDirectory.ino },
+			locksDirectory: pin.locksDirectory ? { dev: pin.locksDirectory.dev, ino: pin.locksDirectory.ino } : undefined,
+			receiptsDirectory: pin.receiptsDirectory
+				? { dev: pin.receiptsDirectory.dev, ino: pin.receiptsDirectory.ino }
+				: undefined,
+		};
+		const existing = this.#rolePins.get(normalized.directoryPath);
+		if (existing && !managedGcSameScopeRolePin(existing, normalized))
+			throw new Error("managed_gc_scope_authority_mismatch");
+		this.#rolePins.set(normalized.directoryPath, normalized);
+	}
+
+	#captureScopeRolePin(scope: ManagedScope, store: ManagedSessionDescendantStore): ManagedGcScopeRolePin | undefined {
+		const internalDirectory = managedGcOptionalRoleIdentity(store, MANAGED_INTERNAL_DIRECTORY);
+		if (!internalDirectory) return undefined;
+		return {
+			directoryPath: scope.directoryPath,
+			internalDirectory,
+			locksDirectory: managedGcOptionalRoleIdentity(store, MANAGED_GC_RETIREMENT_LOCKS),
+			receiptsDirectory: managedGcOptionalRoleIdentity(store, MANAGED_GC_RETIREMENT_RECEIPTS),
+		};
+	}
+
+	#scopeRoleMatchesPin(scope: ManagedScope, store: ManagedSessionDescendantStore): boolean {
+		const captured = this.#captureScopeRolePin(scope, store);
+		if (!captured) return false;
+		const pinned = this.#rolePins.get(scope.directoryPath);
+		if (!pinned) {
+			this.#rolePins.set(scope.directoryPath, captured);
+			return captured.locksDirectory !== undefined && captured.receiptsDirectory !== undefined;
+		}
+		return (
+			pinned.locksDirectory !== undefined &&
+			pinned.receiptsDirectory !== undefined &&
+			managedGcSameScopeRolePin(pinned, captured)
+		);
+	}
+
 	#remainingLookups = MANAGED_GC_INVENTORY_MAX_WORK_UNITS;
 	#reserveLookups(count: number): void {
 		if (count > this.#remainingLookups) {
@@ -3021,12 +3137,7 @@ export class ManagedGcArtifactJournal {
 		validateManagedGcTranscriptPath(scope, transcriptPath);
 		store.verifyRootSecurity();
 		store.assertBound();
-		try {
-			store.captureDirectoryIdentity(MANAGED_GC_RETIREMENT_RECEIPTS);
-		} catch (error) {
-			if (hasFsCode(error, "ENOENT")) return false;
-			throw error;
-		}
+		if (!this.#scopeRoleMatchesPin(scope, store)) return true;
 		if (readManagedGcReceiptSnapshot(store, managedGcRetirementReceiptRelativePath(transcriptPath, "prepared")))
 			return true;
 		const directory = path.join(scope.directoryPath, MANAGED_GC_RETIREMENT_RECEIPTS);
@@ -3124,7 +3235,7 @@ export class ManagedGcArtifactJournal {
 		if (!prefix) return false;
 		// Read only possible aliases. A rename plus touch changes mtime, but
 		// unlike inode reuse it leaves the journaled content intact.
-		const matched = matchesRetirementPrefix(transcriptPath, prefix, current.dev, current.ino);
+		const matched = this.prefixBudget.matches(transcriptPath, prefix, current.dev, current.ino);
 		store.assertBound();
 		return matched;
 	}
@@ -3173,14 +3284,19 @@ export class ManagedGcArtifactJournal {
 		transcriptPath: string,
 		sweep: (assertOwned: () => void) => Promise<void>,
 	): Promise<boolean> {
-		return withManagedGcRetirementJournal(scope, transcriptPath, async (_trusted, store, lock) => {
-			if (this.#protected(scope, transcriptPath, store)) return false;
-			await sweep(() => {
-				lock.assertOwned();
-				store.assertBound();
-			});
-			return true;
-		});
+		return withManagedGcRetirementJournal(
+			scope,
+			transcriptPath,
+			async (_trusted, store, lock) => {
+				if (this.#protected(scope, transcriptPath, store)) return false;
+				await sweep(() => {
+					lock.assertOwned();
+					store.assertBound();
+				});
+				return true;
+			},
+			{ createRoles: false },
+		);
 	}
 }
 
@@ -3189,11 +3305,15 @@ export async function readManagedGcSessionRetirementReceipt(
 	scope: ManagedScope,
 	transcriptPath: string,
 ): Promise<ManagedGcSessionRetirementReceipt | undefined> {
-	const result = await withManagedGcRetirementJournal(scope, transcriptPath, (trusted, store, lock) =>
-		readManagedGcSessionRetirementReceiptUnlocked(scope, transcriptPath, trusted, store, {
-			kind: "leased-journal",
-			lock,
-		}),
+	const result = await withManagedGcRetirementJournal(
+		scope,
+		transcriptPath,
+		(trusted, store, lock) =>
+			readManagedGcSessionRetirementReceiptUnlocked(scope, transcriptPath, trusted, store, {
+				kind: "leased-journal",
+				lock,
+			}),
+		{ createRoles: false },
 	);
 	return result.receipt;
 }
@@ -3402,6 +3522,8 @@ function hasManagedGcRetirementJournalWithoutWorkspace(
 		if (onInventory) {
 			managedGcReserveInventoryWork(operation);
 			const internalDirectoryIdentity = store.captureDirectoryIdentity(MANAGED_INTERNAL_DIRECTORY);
+			managedGcReserveInventoryWork(operation);
+			const locksDirectoryIdentity = managedGcOptionalRoleIdentity(store, MANAGED_GC_RETIREMENT_LOCKS);
 			const policy: ManagedSessionSecurityPolicy =
 				scope.platform === "win32" ? "windows-existing-verify-first" : "default";
 			managedGcReserveInventoryWork(operation, 2);
@@ -3411,6 +3533,7 @@ function hasManagedGcRetirementJournalWithoutWorkspace(
 					scopeIdentity: { dev: identity.dev.toString(), ino: identity.ino.toString() },
 					binding,
 					internalDirectoryIdentity,
+					locksDirectoryIdentity,
 					receiptInventory: before,
 					openReader: () => {
 						managedGcReserveInventoryWork(operation, 2);
@@ -3471,6 +3594,8 @@ export async function discoverManagedGcSessionRetirementReceipts(input: {
 		index: ReadonlyMap<string, string>,
 		protectedTranscripts: readonly ManagedGcSessionRetirementReceipt[],
 	) => void;
+	/** Pass each pin to ManagedGcArtifactJournal.pinScopeRole before sweep or ordinary retirement. */
+	onScopeRolePins?: (pins: readonly ManagedGcScopeRolePin[]) => void;
 }): Promise<readonly { readonly scope: ManagedScope; readonly receipt: ManagedGcSessionRetirementReceipt }[]> {
 	const operation = newManagedGcInspectionOperation();
 	return discoverManagedGcSessionRetirementReceiptsWithOperation(input, operation);
@@ -3486,6 +3611,7 @@ async function discoverManagedGcSessionRetirementReceiptsWithOperation(
 			index: ReadonlyMap<string, string>,
 			protectedTranscripts: readonly ManagedGcSessionRetirementReceipt[],
 		) => void;
+		onScopeRolePins?: (pins: readonly ManagedGcScopeRolePin[]) => void;
 	},
 	operation: ManagedGcInventoryOperation,
 ): Promise<readonly { readonly scope: ManagedScope; readonly receipt: ManagedGcSessionRetirementReceipt }[]> {
@@ -3685,6 +3811,7 @@ async function discoverManagedGcSessionRetirementReceiptsWithOperation(
 	)
 		throw new Error("managed_gc_scope_authority_mismatch");
 	managedGcReserveInventoryWork(operation, result.length);
+	input.onScopeRolePins?.(scopeFences.map(managedGcScopeRolePinFromFence));
 	input.onReservations?.(reservations, protectedTranscripts);
 	if (unavailableJournal) throw new Error("managed_gc_scope_authority_mismatch");
 	return result.sort((left, right) => left.receipt.transcriptPath.localeCompare(right.receipt.transcriptPath));

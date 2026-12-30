@@ -20,6 +20,7 @@ import {
 	type ManagedScope,
 	ManagedSessionScopeTestHooks,
 } from "../src/sdk/session-readonly/scope";
+import { RetirementPrefixBudget } from "../src/session/internal/legacy-artifact-gc-fence";
 import {
 	continuationExtendsPrevious,
 	type ManagedGcSessionRetirementReceipt,
@@ -2026,6 +2027,29 @@ describe("bounded cleanup receipt replay", () => {
 });
 
 describe("managed GC receipt descriptor admission", () => {
+	it("checks a shared transcript generation once, invalidates rewrites and refuses excessive prefixes before reading", () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "gc-journal-prefix-"));
+		temporaryRoots.push(root);
+		const file = path.join(root, "old.jsonl");
+		fs.writeFileSync(file, "first");
+		const { dev, ino } = fs.lstatSync(file, { bigint: true });
+		const prefix = { size: 5, sha256: crypto.createHash("sha256").update("later").digest("hex") };
+		const budget = new RetirementPrefixBudget();
+		const reads = spyOn(fs, "readSync");
+		try {
+			expect(budget.matches(file, prefix, dev, ino)).toBe(false);
+			expect(budget.matches(file, prefix, dev, ino)).toBe(false);
+			expect(reads).toHaveBeenCalledTimes(1);
+			fs.writeFileSync(file, "later content");
+			expect(budget.matches(file, prefix, dev, ino)).toBe(true);
+			const size = 64 * 1024 * 1024 + 1;
+			fs.truncateSync(file, size);
+			expect(budget.matches(file, { ...prefix, size }, dev, ino)).toBe(true);
+			expect(reads).toHaveBeenCalledTimes(2);
+		} finally {
+			reads.mockRestore();
+		}
+	});
 	it("rejects an actual oversized receipt from descriptor size before allocating its contents", async () => {
 		const fixture = makeFixture();
 		await publishManagedGcSessionRetirementReceipt(fixture.scope, preparedReceipt(fixture));

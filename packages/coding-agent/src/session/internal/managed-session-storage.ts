@@ -5714,9 +5714,14 @@ export async function acquireManagedLock(
 	name: string,
 	root?: ManagedDirectoryRoot,
 	policy: ManagedSessionSecurityPolicy = "default",
-	options: { waitMs?: number } = {},
+	options: { waitMs?: number; ensureDirectory?: boolean } = {},
 ): Promise<ManagedStorageLock> {
-	ensureManagedDirectory(locksDirectory, root, policy);
+	if (options.ensureDirectory === false) {
+		const named = fs.lstatSync(locksDirectory, { bigint: true });
+		if (!named.isDirectory() || named.isSymbolicLink()) throw new Error("managed_lock_directory_invalid");
+	} else {
+		ensureManagedDirectory(locksDirectory, root, policy);
+	}
 	const lockPath = path.join(locksDirectory, `${name}.lock`);
 	const waitMs = options.waitMs ?? LOCK_WAIT_MS;
 	if (!Number.isFinite(waitMs) || waitMs < 0) throw new Error("invalid_lock_wait");

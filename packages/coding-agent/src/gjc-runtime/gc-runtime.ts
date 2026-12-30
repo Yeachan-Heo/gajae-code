@@ -58,7 +58,6 @@ import {
 	inspectDisplacedGcTrees,
 	isArtifactSweepResidue,
 	LegacyArtifactGcFence,
-	matchesRetirementPrefix,
 } from "../session/internal/legacy-artifact-gc-fence";
 import type { ManagedGcSessionRetirementReceipt } from "../session/internal/managed-gc-retirement-codec";
 import {
@@ -1224,6 +1223,7 @@ async function collectGcSessionReferences(agentDir: string, env: NodeJS.ProcessE
  * lives in a file the scan could not open.
  */
 interface GcDiskEvidence {
+	unverifiedProtocol?: boolean;
 	complete: boolean;
 	notes: string[];
 }
@@ -1322,7 +1322,8 @@ async function walkGcDiskTranscripts(input: {
 					unverifiedScope = true;
 				}
 		}
-		if (unverifiedScope) markGcDiskEvidenceIncomplete(evidence, "unverified_session_protocol");
+		// Protocol role errors withhold retirement, not a complete blob reference walk.
+		if (unverifiedScope) evidence.unverifiedProtocol = true;
 		for (const file of files) {
 			if (!file.name.endsWith(".jsonl") || !file.isFile() || file.isSymbolicLink()) continue;
 			const transcriptPath = path.join(directory, file.name);
@@ -1382,7 +1383,8 @@ async function discoverGcDiskTranscripts(sessionsRoot: string, errors: GcDiskErr
 			});
 		},
 	});
-	if (!evidence.complete) for (const transcript of transcripts) transcript.fence.reserveSibling();
+	if (!evidence.complete || evidence.unverifiedProtocol)
+		for (const transcript of transcripts) transcript.fence.reserveSibling();
 	return { transcripts, evidence };
 }
 
@@ -1443,6 +1445,7 @@ function orphanRetirementRecord(
 }
 
 async function runGcDiskSessions(input: {
+	journal: ManagedGcArtifactJournal;
 	discovery: GcDiskEvidence;
 	surface: GcDiskSurfaceReport;
 	transcripts: GcDiskTranscript[];
@@ -1481,6 +1484,9 @@ async function runGcDiskSessions(input: {
 			let reservations: ReadonlyMap<string, string> | undefined;
 			let unavailable = false;
 			const journals = await discoverManagedGcSessionRetirementReceipts({
+				onScopeRolePins: pins => {
+					for (const pin of pins) input.journal.pinScopeRole(pin);
+				},
 				onReservations: (index, protectedTranscripts) => {
 					reservations = index;
 					// Even if another workspace is unavailable, v1 receipts must
@@ -1488,11 +1494,20 @@ async function runGcDiskSessions(input: {
 					const byIdentity = Map.groupBy(transcripts, t => t.fileKey);
 					for (const receipt of protectedTranscripts) {
 						const { dev, ino, size, sha256 } = receipt.transcriptIdentity;
-						for (const alias of byIdentity.get(`${Number(dev)}:${Number(ino)}`) ?? []) {
+						const identity = `${Number(dev)}:${Number(ino)}`;
+						const aliases = byIdentity.get(identity) ?? [];
+						if (aliases.length > 1) {
+							// Hard links and rounded collisions are ambiguous. Reserve once
+							// rather than inspecting every alias for every historical receipt.
+							for (const alias of aliases) alias.fence.protectRetirementFiles();
+							byIdentity.delete(identity);
+							continue;
+						}
+						for (const alias of aliases) {
 							if (
 								path.resolve(alias.path) !== receipt.transcriptPath &&
 								((receipt.state === "prepared" && !receipt.artifactPlan) ||
-									matchesRetirementPrefix(alias.path, { size, sha256 }, dev, ino))
+									input.journal.prefixBudget.matches(alias.path, { size, sha256 }, dev, ino))
 							)
 								alias.fence.protectRetirementFiles();
 						}
@@ -1511,7 +1526,8 @@ async function runGcDiskSessions(input: {
 				receiptDiscoveryError = gcDiskErrorText(error);
 				return [];
 			});
-			if (!input.discovery.complete) throw new Error("retirement_journal_protected");
+			if (!input.discovery.complete || input.discovery.unverifiedProtocol)
+				throw new Error("retirement_journal_protected");
 			const plannedDirectories = reservations ?? new Map<string, string>();
 			const displaced = new Set<string>();
 			const missing = new Map(plannedDirectories);
@@ -1566,6 +1582,7 @@ async function runGcDiskSessions(input: {
 				// file. Only suppress orphan replay for a verified surviving alias.
 				const { dev, ino, size, sha256 } = receipt.transcriptIdentity;
 				const aliases = byIdentity.get(`${Number(dev)}:${Number(ino)}`);
+				if (aliases && aliases.length > 1) return false;
 				let matched = false;
 				for (const alias of aliases ?? []) {
 					// The conservative inode reservation above protects rewritten
@@ -1576,7 +1593,7 @@ async function runGcDiskSessions(input: {
 						receipt.state === "prepared" &&
 						!receipt.artifactPlan &&
 						storage.existsSync(alias.path.slice(0, -".jsonl".length));
-					if (possibleTree || matchesRetirementPrefix(alias.path, { size, sha256 }, dev, ino)) {
+					if (possibleTree || input.journal.prefixBudget.matches(alias.path, { size, sha256 }, dev, ino)) {
 						alias.fence.protectRetirementFiles();
 						matched = true;
 					}
@@ -1658,7 +1675,7 @@ async function runGcDiskSessions(input: {
 		}
 	}
 
-	const journal = new ManagedGcArtifactJournal();
+	const { journal } = input;
 	if (!prune) {
 		// Dry run must project the prune verdict, not just the policy verdict: the
 		// retention pass re-checks its own preconditions before it may call the
@@ -2394,6 +2411,7 @@ function artifactRetentionReasons(entries: Dirent[]): Map<Dirent, string> {
  * entry is reported as unverified and left alone — never followed, never removed.
  */
 async function runGcDiskArtifacts(input: {
+	journal: ManagedGcArtifactJournal;
 	surface: GcDiskSurfaceReport;
 	survivors: GcDiskTranscript[];
 	references: GcSessionReferences;
@@ -2407,7 +2425,7 @@ async function runGcDiskArtifacts(input: {
 	// Both TS and native code verify the selected contents under the index lock.
 	const maxFileBytes = 64 * 1024 * 1024;
 	let remainingHashBytes = 4 * maxFileBytes;
-	const journal = new ManagedGcArtifactJournal();
+	const { journal } = input;
 	const sessionIndex = new SessionIndex(agentDir);
 	try {
 		await sessionIndex.withLocked(async () => {
@@ -3138,7 +3156,9 @@ export async function collectGcDiskReport(input: {
 		env,
 		indexed: references.hostStorage,
 	});
+	const journal = new ManagedGcArtifactJournal();
 	const survivors = await runGcDiskSessions({
+		journal,
 		surface: surfaces.sessions,
 		transcripts: scan.transcripts,
 		discovery: scan.evidence,
@@ -3161,6 +3181,7 @@ export async function collectGcDiskReport(input: {
 		hostReferences,
 	});
 	await runGcDiskArtifacts({
+		journal,
 		surface: surfaces.artifacts,
 		survivors,
 		references,

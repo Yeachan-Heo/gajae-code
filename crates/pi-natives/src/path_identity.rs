@@ -6785,7 +6785,12 @@ pub(crate) mod platform {
 		// SAFETY: the live descriptor, where used, and NUL-terminated path remain
 		// valid.
 		let fd = unsafe {
-			libc::openat(parent_fd, name.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+			// A FIFO may have replaced the regular file since the named stat.
+			libc::openat(
+				parent_fd,
+				name.as_ptr(),
+				libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+			)
 		};
 		if fd < 0 {
 			return Err(security_code(&std::io::Error::last_os_error()));
