@@ -279,6 +279,61 @@ describe("backmerge orchestration", () => {
 		expect(await git(origin, "rev-parse", "backmerge/0.18.7")).toBe(oldTip);
 	});
 
+	test("reopens an existing backmerge branch after dev is merged into it", async () => {
+		const { origin, work } = await backmergeFixture();
+		const initial = await backmergeReleaseIntoDev("0.18.7", {
+			repoDir: work,
+			openPullRequest: recordingOpener().openPullRequest,
+		});
+		expect(initial.action).toBe("opened");
+
+		await git(work, "checkout", "dev");
+		await Bun.write(path.join(work, "new-dev.txt"), "new dev work\n");
+		await git(work, "add", "new-dev.txt");
+		await git(work, "commit", "-m", "feat: newer dev work");
+		await git(work, "push", "origin", "dev");
+		await git(work, "fetch", "origin");
+		await git(work, "checkout", "-b", "update-backmerge", "origin/backmerge/0.18.7");
+		await git(work, "merge", "--no-ff", "-m", "merge dev into backmerge", "origin/dev");
+		await git(work, "push", "origin", "HEAD:refs/heads/backmerge/0.18.7");
+		const tip = await git(origin, "rev-parse", "backmerge/0.18.7");
+		const opener = recordingOpener();
+
+		const retry = await backmergeReleaseIntoDev("0.18.7", { repoDir: work, openPullRequest: opener.openPullRequest });
+
+		expect(retry.action).toBe("opened");
+		expect(opener.opened).toHaveLength(1);
+		expect(opener.opened[0]).toMatchObject({ head: "backmerge/0.18.7", base: "dev" });
+		expect(await git(origin, "rev-parse", "backmerge/0.18.7")).toBe(tip);
+	});
+
+	test("refuses to reopen an existing backmerge branch that merged a branch outside dev", async () => {
+		const { origin, work } = await backmergeFixture();
+		const initial = await backmergeReleaseIntoDev("0.18.7", {
+			repoDir: work,
+			openPullRequest: recordingOpener().openPullRequest,
+		});
+		expect(initial.action).toBe("opened");
+
+		await git(work, "fetch", "origin");
+		await git(work, "checkout", "-b", "side-feature", "origin/dev");
+		await Bun.write(path.join(work, "side-feature.txt"), "side feature\n");
+		await git(work, "add", "side-feature.txt");
+		await git(work, "commit", "-m", "feat: side branch");
+		await git(work, "checkout", "-b", "update-backmerge", "origin/backmerge/0.18.7");
+		await git(work, "merge", "--no-ff", "-m", "merge side branch into backmerge", "side-feature");
+		await git(work, "push", "origin", "HEAD:refs/heads/backmerge/0.18.7");
+		const tip = await git(origin, "rev-parse", "backmerge/0.18.7");
+		const opener = recordingOpener();
+
+		const retry = await backmergeReleaseIntoDev("0.18.7", { repoDir: work, openPullRequest: opener.openPullRequest });
+
+		expect(retry.action).toBe("blocked");
+		expect(retry.detail).toContain("contains an additional merge after the v0.18.7 backmerge");
+		expect(opener.opened).toHaveLength(0);
+		expect(await git(origin, "rev-parse", "backmerge/0.18.7")).toBe(tip);
+	});
+
 	test("a rerun opens the pull request a failed run left behind without rebuilding the branch", async () => {
 		const { origin, work } = await backmergeFixture();
 		const failing = recordingOpener("HTTP 403: Resource not accessible by integration");
