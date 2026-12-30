@@ -39,7 +39,7 @@ export const connection = {
 	"connection.closedBody": "Nobody is writing it now. Continue here to write it in the app.",
 	"connection.releasedTitle": "Session released",
 	"connection.releasedBody":
-		"Reconnect this session here? Keep it released to continue in the terminal. Your draft is saved.",
+		"Reconnect this session here? Keep it released to continue in the terminal from its latest message. Your draft is saved.",
 	"connection.reconnect": "Reconnect",
 	"connection.reconnecting": "Reconnecting…",
 	"connection.keepReleased": "Keep released",
