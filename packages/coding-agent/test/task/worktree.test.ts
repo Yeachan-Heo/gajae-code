@@ -560,11 +560,11 @@ describe("worktree isolation helpers", () => {
 
 		await expect(committing).rejects.toThrow("Tool session owner changed");
 		expect(await runGit(repo, ["rev-parse", "HEAD"])).toBe(baseSha);
-		expect(await runGit(repo, ["rev-parse", "--verify", `refs/heads/${branchName}`])).toBe(baseSha);
+		await expect(runGit(repo, ["rev-parse", "--verify", `refs/heads/${branchName}`])).rejects.toThrow();
 		expect(await runGit(repo, ["worktree", "list", "--porcelain"])).not.toContain(branchName);
 	});
 
-	it("removes the created branch and blocks the Git commit when commit authority is cancelled during real commitToBranch message generation", async () => {
+	it("publishes no branch and blocks the Git commit when commit authority is cancelled during real commitToBranch message generation", async () => {
 		const { repo } = await createGitRepo();
 		const baseline = await captureBaseline(repo);
 		const baseSha = await runGit(repo, ["rev-parse", "HEAD"]);
@@ -633,7 +633,7 @@ describe("worktree isolation helpers", () => {
 			"CancelRace",
 			"description",
 			async () => {
-				await runGit(repo, ["update-ref", branchRef, otherCommit, baseSha]);
+				await runGit(repo, ["update-ref", branchRef, otherCommit]);
 				entered.resolve();
 				await release.promise;
 				return "AI commit";
@@ -651,6 +651,24 @@ describe("worktree isolation helpers", () => {
 		expect(await runGit(repo, ["worktree", "list", "--porcelain"])).not.toContain(branchName);
 	});
 
+	it("move settlement never advances a peer checkout created at the same baseline", async () => {
+		const { repo } = await createGitRepo();
+		const baseline = await captureBaseline(repo);
+		await Bun.write(path.join(repo, "merged.txt"), "task change\n");
+		const name = "gjc/task/PeerCheckout";
+		const linked = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-checkout-publication-"));
+		tempDirs.push(linked);
+		await expect(
+			commitToBranch(repo, baseline, "PeerCheckout", "description", async () => {
+				await runGit(repo, ["update-ref", `refs/heads/${name}`, baseline.root.headCommit]);
+				await runGit(repo, ["worktree", "add", linked, name]);
+				return "task commit";
+			}),
+		).rejects.toThrow();
+		expect(await runGit(linked, ["rev-parse", "HEAD"])).toBe(baseline.root.headCommit);
+		expect(await runGit(linked, ["status", "--porcelain"])).toBe("");
+	});
+
 	it("branch rollback preserves a concurrent publisher during commit message generation", async () => {
 		const { repo } = await createGitRepo();
 		const baseline = await captureBaseline(repo);
@@ -660,7 +678,7 @@ describe("worktree isolation helpers", () => {
 		const other = await runGit(repo, ["commit-tree", tree, "-p", baseline.root.headCommit, "-m", "other publisher"]);
 		await expect(
 			commitToBranch(repo, baseline, "PublishRace", "description", async () => {
-				await runGit(repo, ["update-ref", ref, other, baseline.root.headCommit]);
+				await runGit(repo, ["update-ref", ref, other]);
 				return "task commit";
 			}),
 		).rejects.toThrow();

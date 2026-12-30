@@ -506,21 +506,6 @@ async function retireTaskBranch(
 	return false;
 }
 
-async function cleanupCreatedBranch(
-	repoRoot: string,
-	branchRef: string,
-	createdRef: string,
-	assertOwner?: () => void,
-): Promise<void> {
-	// Ref deletion is a repository mutation: preserve the branch as recovery
-	// once authority is gone.
-	try {
-		await retireTaskBranch(repoRoot, branchRef, createdRef, assertOwner);
-	} catch {
-		// If ref identity cannot be proven, leave the branch for manual recovery.
-	}
-}
-
 /**
  * Commit task-only changes to a new branch.
  * Only root repo changes go on the branch. Nested repo patches are returned
@@ -547,59 +532,52 @@ export async function commitToBranch(
 	let commitSha: string | undefined;
 	// Only create a branch if the root repo has changes
 	if (rootPatch.trim()) {
-		const branchRef = `refs/heads/${branchName}`;
 		// Pin branch creation to the captured baseline HEAD, not the live
 		// repository HEAD, so the delta patch applies to the tree it was
-		// captured against. The same SHA bounds failure cleanup to this ref.
+		// captured against. The branch is invisible until its final commit exists.
 		const createdRef = baseline.root.headCommit.trim();
 		if (!createdRef) {
 			throw new Error(`Cannot create task branch ${branchName}: baseline HEAD commit is unavailable.`);
 		}
-		await git.branch.create(repoRoot, branchName, createdRef);
 		const tmpDir = path.join(os.tmpdir(), `gjc-branch-${Snowflake.next()}`);
 		try {
+			assertOwner?.();
+			throwIfAborted(signal);
+			await git.worktree.add(repoRoot, tmpDir, createdRef, { detach: true, signal });
+			assertOwner?.();
+			throwIfAborted(signal);
 			try {
-				assertOwner?.();
-				throwIfAborted(signal);
-				await git.worktree.add(repoRoot, tmpDir, createdRef, { detach: true, signal });
-				assertOwner?.();
-				throwIfAborted(signal);
-				try {
-					await git.patch.applyText(tmpDir, rootPatch, { assertOwner, signal });
-				} catch (err) {
-					if (err instanceof git.GitCommandError) {
-						const stderr = err.result.stderr.slice(0, 2000);
-						logger.error("commitToBranch: git apply failed", {
-							taskId,
-							exitCode: err.result.exitCode,
-							stderr,
-							patchSize: rootPatch.length,
-							patchHead: rootPatch.slice(0, 500),
-						});
-						throw new Error(`git apply failed for task ${taskId}: ${stderr}`);
-					}
-					throw err;
+				await git.patch.applyText(tmpDir, rootPatch, { assertOwner, signal });
+			} catch (err) {
+				if (err instanceof git.GitCommandError) {
+					const stderr = err.result.stderr.slice(0, 2000);
+					logger.error("commitToBranch: git apply failed", {
+						taskId,
+						exitCode: err.result.exitCode,
+						stderr,
+						patchSize: rootPatch.length,
+						patchHead: rootPatch.slice(0, 500),
+					});
+					throw new Error(`git apply failed for task ${taskId}: ${stderr}`);
 				}
-				assertOwner?.();
-				throwIfAborted(signal);
-				await git.stage.files(tmpDir);
-				const msg = (commitMessage && (await commitMessage(rootPatch))) || fallbackMessage;
-				assertOwner?.();
-				throwIfAborted(signal);
-				await git.commit(tmpDir, msg);
-				const sha = await git.ref.resolve(tmpDir, "HEAD");
-				if (!sha) throw new Error("Task commit unavailable");
-				assertOwner?.();
-				throwIfAborted(signal);
-				await git.ref.update(repoRoot, branchRef, sha, createdRef, { signal });
-				commitSha = sha;
-			} finally {
-				await git.worktree.tryRemove(repoRoot, tmpDir);
-				await fs.rm(tmpDir, { recursive: true, force: true });
+				throw err;
 			}
-		} catch (error) {
-			await cleanupCreatedBranch(repoRoot, branchRef, createdRef, assertOwner);
-			throw error;
+			assertOwner?.();
+			throwIfAborted(signal);
+			await git.stage.files(tmpDir);
+			const msg = (commitMessage && (await commitMessage(rootPatch))) || fallbackMessage;
+			assertOwner?.();
+			throwIfAborted(signal);
+			await git.commit(tmpDir, msg);
+			const sha = await git.ref.resolve(tmpDir, "HEAD");
+			if (!sha) throw new Error("Task commit unavailable");
+			assertOwner?.();
+			throwIfAborted(signal);
+			await git.branch.create(repoRoot, branchName, sha, signal);
+			commitSha = sha;
+		} finally {
+			await git.worktree.tryRemove(repoRoot, tmpDir);
+			await fs.rm(tmpDir, { recursive: true, force: true });
 		}
 	}
 
