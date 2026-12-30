@@ -13,8 +13,8 @@
  * - Dry-run by default: nothing is deleted unless `--prune`/`--force`.
  */
 
-import * as crypto from "node:crypto";
 import type { BigIntStats, Dirent, Stats } from "node:fs";
+import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { exactRemoveDirectoryTree, exactUnlink, snapshotDirectoryTree } from "@gajae-code/natives";
@@ -48,7 +48,11 @@ import {
 	listCanonicalBlobs,
 	removeCanonicalBlob,
 } from "../session/blob-store";
-import { inspectDisplacedGcTrees, LegacyArtifactGcFence } from "../session/internal/legacy-artifact-gc-fence";
+import {
+	inspectDisplacedGcTrees,
+	LegacyArtifactGcFence,
+	matchesRetirementPrefix,
+} from "../session/internal/legacy-artifact-gc-fence";
 import type { ManagedGcSessionRetirementReceipt } from "../session/internal/managed-gc-retirement-codec";
 import {
 	discoverManagedGcSessionRetirementReceipts,
@@ -1331,6 +1335,11 @@ async function discoverGcDiskTranscripts(sessionsRoot: string, errors: GcDiskErr
 				!sibling
 			)
 				fence.reserveSibling();
+			try {
+				fence.bindInitialRoot(transcriptPath.slice(0, -".jsonl".length));
+			} catch {
+				fence.reserveSibling();
+			}
 			const artifacts = await measureGcDiskTree(transcriptPath.slice(0, -".jsonl".length), fence);
 			transcripts.push({
 				fence,
@@ -1421,6 +1430,15 @@ async function runGcDiskSessions(input: {
 	let receiptDiscoveryError: string | undefined;
 	try {
 		const entries = await fsp.readdir(surface.root, { withFileTypes: true });
+		for (const entry of entries) {
+			if (!entry.isDirectory() || /^v2-[a-z2-7]{52}$/u.test(entry.name)) continue;
+			const internal = path.join(surface.root, entry.name, MANAGED_INTERNAL_DIRECTORY);
+			if (fs.lstatSync(internal, { throwIfNoEntry: false })) {
+				// An unrecognised scope may retain reservations for any destination.
+				for (const transcript of transcripts) transcript.fence.reserveSibling();
+				throw new Error("retirement_journal_protected");
+			}
+		}
 		if (entries.some(entry => entry.name.startsWith("v2-"))) {
 			// Discovery canonicalizes trusted roots; the scan may use a parent alias.
 			const byPath = new Map(
@@ -1503,15 +1521,7 @@ async function runGcDiskSessions(input: {
 				const aliases = byIdentity.get(`${Number(dev)}:${Number(ino)}`);
 				let matched = false;
 				for (const alias of aliases ?? []) {
-					const { stat, bytes } = storage.readSnapshotSync(alias.path);
-					if (
-						stat.dev === dev &&
-						stat.ino === ino &&
-						stat.size >= size &&
-						// Appends preserve the original prefix. This only withholds
-						// collection; replay still requires the exact target.
-						crypto.createHash("sha256").update(bytes.subarray(0, size)).digest("hex") === sha256
-					) {
+					if (matchesRetirementPrefix(alias.path, { size, sha256 }, dev, ino)) {
 						alias.fence.protectRetirementFiles();
 						matched = true;
 					}

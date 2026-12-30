@@ -103,7 +103,12 @@ import {
 } from "../task-artifact-owner-codec";
 import { verifyTaskArtifactOwnerPhysicalRetirement } from "../task-artifact-owner-retirement";
 import { artifactTreePayloadAbsent, artifactTreeReplayCompatible } from "./artifact-tree-replay";
-import { captureGcArtifactPlan, inspectDisplacedGcTrees, LegacyArtifactGcFence } from "./legacy-artifact-gc-fence";
+import {
+	captureGcArtifactPlan,
+	inspectDisplacedGcTrees,
+	LegacyArtifactGcFence,
+	matchesRetirementPrefix,
+} from "./legacy-artifact-gc-fence";
 import {
 	continuationExtendsPrevious,
 	type ManagedGcSessionRetirementReceipt,
@@ -3066,13 +3071,9 @@ export class ManagedGcArtifactJournal {
 		if (!prefix) return false;
 		// Read only possible aliases. A rename plus touch changes mtime, but
 		// unlike inode reuse it leaves the journaled content intact.
-		const { stat, bytes } = new FileSessionStorage().readSnapshotSync(transcriptPath);
+		const matched = matchesRetirementPrefix(transcriptPath, prefix, current.dev, current.ino);
 		store.assertBound();
-		if (stat.dev !== current.dev || stat.ino !== current.ino || BigInt(stat.size) !== current.size) return true;
-		return (
-			bytes.length >= prefix.size &&
-			createHash("sha256").update(bytes.subarray(0, prefix.size)).digest("hex") === prefix.sha256
-		);
+		return matched;
 	}
 
 	static isProtectedForPublication(

@@ -17,7 +17,11 @@ import {
 } from "../sdk/session-readonly/inspection";
 import type { ManagedScope } from "../sdk/session-readonly/scope";
 import type { SessionStorageSnapshot } from "../sdk/session-readonly/storage";
-import { captureGcArtifactPlan, LegacyArtifactGcFence } from "./internal/legacy-artifact-gc-fence";
+import {
+	captureGcArtifactPlan,
+	inspectDisplacedGcTrees,
+	LegacyArtifactGcFence,
+} from "./internal/legacy-artifact-gc-fence";
 import type {
 	ManagedGcSessionRetirementReceipt,
 	ManagedGcSessionRetirementTarget,
@@ -449,6 +453,14 @@ async function planSessionRetirement(
 
 	const directory = path.dirname(transcriptPath);
 	const artifactsPresent = storage.existsSync(transcriptPath.slice(0, -".jsonl".length));
+	if (ownerLocator && artifactsPresent && !gcContinuationReceipt?.artifactsRemoved) {
+		try {
+			inspectDisplacedGcTrees(sessionsRoot);
+		} catch (error) {
+			guard.protectRetirementFiles();
+			return continuationRefusal(`retirement_journal_protected: ${toError(error).message}`);
+		}
+	}
 	return {
 		kind: "retirable",
 		artifactsPresent,
