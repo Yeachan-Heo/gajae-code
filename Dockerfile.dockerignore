@@ -43,6 +43,7 @@ geobench/
 CPU.*
 
 # Build / test side outputs.
+packages/desktop/src-tauri/binaries/
 *.tsbuildinfo
 coverage/
 .nyc_output/

@@ -12,6 +12,7 @@ const requiredExclusions = [
 	"geobench/",
 	".gjc/state/sdk/",
 	".gjc/state/chat/sdk/",
+	"packages/desktop/src-tauri/binaries/",
 ];
 
 function stripComment(line: string): string {
