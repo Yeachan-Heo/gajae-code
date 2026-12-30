@@ -1042,6 +1042,130 @@ describe("session-owned model profile state", () => {
 		}
 	});
 
+	it("applies a cleared rollback chain's null profile state during replay", () => {
+		const manager = SessionManager.inMemory(tempDir.path());
+		const state = {
+			version: 1 as const,
+			preset: "session-a",
+			sessionScoped: true,
+			roleOverrides: { modelRoles: {}, agentModelOverrides: {} },
+		};
+		manager.appendConfiguredModelChain({
+			role: "default",
+			entries: ["anthropic/claude-sonnet-4-5"],
+			origin: "profile-activation",
+			identity: "session-a",
+			explicitHead: true,
+			cleared: false,
+			sessionModelProfileState: state,
+		});
+		manager.appendConfiguredModelChain({
+			role: "default",
+			entries: [],
+			origin: "rollback",
+			explicitHead: true,
+			cleared: true,
+			sessionModelProfileState: null,
+		});
+		const context = manager.buildSessionContext();
+		expect(context.configuredModelChains.default).toBeUndefined();
+		expect(context.sessionModelProfileState).toBeUndefined();
+	});
+
+	it("persists a DEFAULT clear with its profile state marker in one chain entry", async () => {
+		const settings = isolatedSettings();
+		const session = makeSession(resolveModel("claude-sonnet-4-5"), settings);
+		try {
+			await activateModelProfile(
+				{ session, modelRegistry, settings, profileName: "session-a" },
+				{ persistDefault: false },
+			);
+			const before = session.sessionManager.getBranch().length;
+			session.setSessionModelRoleAssignments(new Map([["default", null]]));
+			const appended = session.sessionManager.getBranch().slice(before);
+			expect(appended).toHaveLength(1);
+			const entry = appended[0];
+			expect(entry?.type).toBe("configured_model_chain");
+			if (entry?.type !== "configured_model_chain") throw new Error("Expected configured model chain entry");
+			expect(entry).toMatchObject({ role: "default", cleared: true });
+			expect(entry.sessionModelProfileState).toMatchObject({
+				preset: "session-a",
+				roleOverrides: { modelRoles: { default: null } },
+			});
+		} finally {
+			await session.dispose();
+			await settings.close();
+		}
+	});
+
+	it("persists a multi-role assignment batch in one state entry", async () => {
+		const settings = isolatedSettings();
+		const session = makeSession(resolveModel("claude-sonnet-4-5"), settings);
+		try {
+			await activateModelProfile(
+				{ session, modelRegistry, settings, profileName: "session-a" },
+				{ persistDefault: false },
+			);
+			const before = session.sessionManager.getBranch().length;
+			session.setSessionModelRoleAssignments(
+				new Map([
+					["critic", "anthropic/claude-sonnet-4-6:max"],
+					["executor", "anthropic/claude-sonnet-4-6:high"],
+				]),
+			);
+			const appended = session.sessionManager.getBranch().slice(before);
+			expect(appended).toHaveLength(1);
+			const entry = appended[0];
+			expect(entry?.type).toBe("custom");
+			if (entry?.type !== "custom") throw new Error("Expected session profile state entry");
+			expect(entry.customType).toBe("session_model_profile_state");
+			expect(entry.data).toMatchObject({
+				roleOverrides: {
+					agentModelOverrides: {
+						critic: "anthropic/claude-sonnet-4-6:max",
+						executor: "anthropic/claude-sonnet-4-6:high",
+					},
+				},
+			});
+		} finally {
+			await session.dispose();
+			await settings.close();
+		}
+	});
+
+	it("leaves runtime overrides unchanged when a batch profile-state append fails", async () => {
+		const settings = isolatedSettings();
+		const session = makeSession(resolveModel("claude-sonnet-4-5"), settings);
+		try {
+			await activateModelProfile(
+				{ session, modelRegistry, settings, profileName: "session-a" },
+				{ persistDefault: false },
+			);
+			const beforeRoles = structuredClone(settings.get("task.agentModelOverrides"));
+			const beforeDefault = structuredClone(settings.get("modelRoles").default);
+			const append = vi.spyOn(session.sessionManager, "appendConfiguredModelChain").mockImplementation(() => {
+				throw new Error("injected append failure");
+			});
+			try {
+				expect(() =>
+					session.setSessionModelRoleAssignments(
+						new Map([
+							["default", null],
+							["critic", "anthropic/claude-sonnet-4-6:max"],
+						]),
+					),
+				).toThrow("injected append failure");
+				expect(settings.get("task.agentModelOverrides")).toEqual(beforeRoles);
+				expect(settings.get("modelRoles").default).toEqual(beforeDefault);
+			} finally {
+				append.mockRestore();
+			}
+		} finally {
+			await session.dispose();
+			await settings.close();
+		}
+	});
+
 	it("reconciles session profile state embedded in an activation chain and clears it on rollback", () => {
 		const manager = SessionManager.inMemory(tempDir.path());
 		const state = {
@@ -1199,6 +1323,90 @@ describe("session-owned model profile state", () => {
 			await saved.settings.close();
 			await overrideSettings.close();
 			await laterSettings.close();
+		}
+	});
+
+	it("does not restore a saved session preset when an SDK resume passes an explicit model", async () => {
+		const saved = await createSavedSession("session-a");
+		const explicitModel = resolveModel("claude-sonnet-4-6");
+		const settings = isolatedSettings();
+		const manager = await SessionManager.open(saved.file);
+		let reopened: AgentSession | undefined;
+		try {
+			const created = await createAgentSession({
+				cwd: tempDir.path(),
+				agentDir: tempDir.path(),
+				authStorage,
+				modelRegistry,
+				settings,
+				model: explicitModel,
+				sessionManager: manager,
+				agentId: `resume-explicit-model-${crypto.randomUUID()}`,
+				agentRegistry: new AgentRegistry(),
+				disableExtensionDiscovery: true,
+				extensions: [],
+				skills: [],
+				rules: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableMCP: false,
+				enableLsp: false,
+				toolNames: [],
+				skipPythonPreflight: true,
+				deferOptionalModelRefresh: true,
+			});
+			reopened = created.session;
+			expect(reopened.getActiveModelProfile()).toBeUndefined();
+			expect(reopened.model).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-6" });
+			expect(settings.get("task.agentModelOverrides")).not.toHaveProperty("executor");
+			expect(settings.get("task.agentModelOverrides")).not.toHaveProperty("critic");
+		} finally {
+			await reopened?.dispose();
+			await saved.session.dispose();
+			await saved.settings.close();
+			await settings.close();
+		}
+	});
+
+	it("prefers an inherited active profile over a saved session preset on SDK resume", async () => {
+		const saved = await createSavedSession("session-a");
+		const settings = isolatedSettings();
+		const manager = await SessionManager.open(saved.file);
+		let reopened: AgentSession | undefined;
+		try {
+			const created = await createAgentSession({
+				cwd: tempDir.path(),
+				agentDir: tempDir.path(),
+				authStorage,
+				modelRegistry,
+				settings,
+				activeModelProfile: "session-b",
+				sessionManager: manager,
+				agentId: `resume-inherited-profile-${crypto.randomUUID()}`,
+				agentRegistry: new AgentRegistry(),
+				disableExtensionDiscovery: true,
+				extensions: [],
+				skills: [],
+				rules: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableMCP: false,
+				enableLsp: false,
+				toolNames: [],
+				skipPythonPreflight: true,
+				deferOptionalModelRefresh: true,
+			});
+			reopened = created.session;
+			expect(reopened.getActiveModelProfile()).toBe("session-b");
+			expect(settings.get("task.agentModelOverrides")).not.toHaveProperty("executor");
+			expect(settings.get("task.agentModelOverrides")).not.toHaveProperty("critic");
+		} finally {
+			await reopened?.dispose();
+			await saved.session.dispose();
+			await saved.settings.close();
+			await settings.close();
 		}
 	});
 });

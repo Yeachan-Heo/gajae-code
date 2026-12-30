@@ -31898,18 +31898,6 @@ export class AgentSession {
 	#applyOverrides(targetPath: RoleWritePath, roles: SessionRoleOverrides): void {
 		for (const [role, value] of Object.entries(roles)) this.#applyOverride(role, targetPath, value);
 	}
-	#writeOverride(role: string, targetPath: RoleWritePath, value: ModelSelectorValue | null): boolean {
-		const existing = getSessionContextForInternalRead(this.sessionManager).sessionModelProfileState;
-		const state = this.#bootstrapProfileState();
-		if (!state) return false;
-		const map =
-			targetPath === "modelRoles" ? state.roleOverrides.modelRoles : state.roleOverrides.agentModelOverrides;
-		const changed = !util.isDeepStrictEqual(map[role] ?? null, value);
-		if (changed) map[role] = value;
-		if (changed || existing === undefined) this.sessionManager.appendSessionModelProfileState(state);
-		if (changed) this.#applyOverride(role, targetPath, value);
-		return true;
-	}
 	/** A cleared DEFAULT leaves no configured chain behind, so the session state has to remember it. */
 	#recordDefaultCleared(cleared: boolean): void {
 		const state = this.#bootstrapProfileState();
@@ -31923,23 +31911,64 @@ export class AgentSession {
 	): boolean {
 		const preset = this.#sessionScopedProfileName();
 		if (!preset) return false;
+		const existing = getSessionContextForInternalRead(this.sessionManager).sessionModelProfileState;
+		const state = this.#bootstrapProfileState();
+		let stateNeedsPersist = false;
+		let defaultAssignment: { normalized: readonly string[]; stored: ModelSelectorValue } | undefined;
+		const overrides: Array<{ role: string; targetPath: RoleWritePath; value: ModelSelectorValue }> = [];
 		for (const [targetId, value] of assignments) {
 			const normalized = normalizeModelSelectorValue(value ?? undefined);
 			const stored: ModelSelectorValue = normalized.length === 1 ? normalized[0]! : normalized;
 			if (targetId === "default") {
-				const chain = this.getConfiguredModelChainState("default");
-				const origin = chain?.origin ?? "profile-activation";
-				const identity = chain?.identity ?? preset;
-				const head = chain?.explicitHead ?? true;
-				const preserve = chain?.preserveGlobalProfile;
-				this.setConfiguredModelChain("default", normalized, origin, identity, head, preserve);
-				this.#recordDefaultCleared(normalized.length === 0);
-				this.#applyOverride("default", "modelRoles", stored);
+				if (state) {
+					if (normalized.length === 0) {
+						if (state.roleOverrides.modelRoles.default !== null) {
+							state.roleOverrides.modelRoles.default = null;
+						}
+					} else if (state.roleOverrides.modelRoles.default === null) {
+						delete state.roleOverrides.modelRoles.default;
+					}
+				}
+				defaultAssignment = { normalized, stored };
 				continue;
 			}
 			const target = GJC_MODEL_ASSIGNMENT_TARGETS[targetId];
-			if (target) this.#writeOverride(targetId, target.settingsPath, stored);
+			if (!target) continue;
+			if (state) {
+				const map =
+					target.settingsPath === "modelRoles"
+						? state.roleOverrides.modelRoles
+						: state.roleOverrides.agentModelOverrides;
+				const changed = !util.isDeepStrictEqual(map[targetId] ?? null, stored);
+				if (changed) {
+					map[targetId] = stored;
+					overrides.push({ role: targetId, targetPath: target.settingsPath, value: stored });
+				}
+				// Preserve the prior route's state materialization even when the value is unchanged.
+				if (changed || existing === undefined) stateNeedsPersist = true;
+			}
 		}
+		if (defaultAssignment) {
+			const chain = this.getConfiguredModelChainState("default");
+			const origin = chain?.origin ?? "profile-activation";
+			const identity = chain?.identity ?? preset;
+			const head = chain?.explicitHead ?? true;
+			const preserve = chain?.preserveGlobalProfile;
+			// The chain and the complete resulting profile state are one replay unit.
+			this.setConfiguredModelChain(
+				"default",
+				defaultAssignment.normalized,
+				origin,
+				identity,
+				head,
+				preserve,
+				state ? { kind: "restore", state } : undefined,
+			);
+		} else if (state && stateNeedsPersist) {
+			this.sessionManager.appendSessionModelProfileState(state);
+		}
+		if (defaultAssignment) this.#applyOverride("default", "modelRoles", defaultAssignment.stored);
+		for (const override of overrides) this.#applyOverride(override.role, override.targetPath, override.value);
 		return true;
 	}
 	async restorePersistedSessionModelProfile(): Promise<{ restored: boolean; profileName?: string }> {

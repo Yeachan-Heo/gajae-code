@@ -96,6 +96,9 @@ export function normalizeConfiguredModelChainEntry(entry: unknown): ConfiguredMo
 			role: candidate.role,
 			entries: [],
 			origin: typeof candidate.origin === "string" ? candidate.origin : "session",
+			...("sessionModelProfileState" in candidate && candidate.sessionModelProfileState !== undefined
+				? { sessionModelProfileState: candidate.sessionModelProfileState }
+				: {}),
 			explicitHead: candidate.explicitHead === true,
 			cleared: true,
 		};

@@ -8561,7 +8561,11 @@ async function createRegisteredSession(
 		}
 		// Defer profile activation until explicit model pin validation occurs (#5919).
 		if (!options.deferModelProfileActivation) {
-			const restored = !interruptedMaterialization && (await session.restorePersistedSessionModelProfile()).restored;
+			const canRestorePersistedProfile =
+				!interruptedMaterialization &&
+				!hasExplicitModel &&
+				(!acceptedInheritedProfileName || acceptedInheritedProfileName === acceptedPersistedProfileName);
+			const restored = canRestorePersistedProfile && (await session.restorePersistedSessionModelProfile()).restored;
 			if (!restored && startupActiveModelProfile) session.setActiveModelProfile(startupActiveModelProfile);
 		}
 		// Materialization committed the new default chain before the interrupted session append.
