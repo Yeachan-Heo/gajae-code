@@ -277,12 +277,14 @@ trusted `CreateAgentSessionOptions.allowPersistedChildren` at construction. An
 in-memory parent cannot spawn a saved child without explicit consent; rejection
 happens before Broker enrollment or admission and explains transcript persistence
 and discoverability. Saved parents need no additional consent. CLI parsing accepts
-the invocation-only `--allow-persisted-children` switch, but it is intentionally
-hidden from help/catalogs until hosted children are usable. Environment,
-settings and spawn payloads cannot grant consent. Consent does not bypass Broker
-ownership, policy, context or capacity checks. Print keeps its explicit consent
-gate for an unsaved `--no-session` parent; interactive CLI, print/noninteractive
-and hosted ACP parents use exact runtime bootstrap provenance.
+the invocation-only `--allow-persisted-children` consent switch for unsaved
+parents; it remains hidden from help/catalogs and this contract documents it
+explicitly. Environment, settings and spawn payloads cannot grant consent.
+Consent does not bypass Broker ownership, policy, context or capacity checks.
+Print keeps its explicit consent gate for an unsaved `--no-session` parent;
+interactive CLI, print/noninteractive and hosted ACP parents use exact runtime
+bootstrap provenance; an ACP parent outlives its editor connection, and print
+keeps stdout reserved for assistant output while diagnostics stay on stderr.
 
 The discoverable `subsession` tool is limited to eligible interactive CLI,
 print/noninteractive and hosted ACP parents using the SDK WebSocket host and

@@ -657,7 +657,15 @@ export class ExtensionRunner {
 
 	emitError(error: ExtensionError): void {
 		for (const listener of this.#errorListeners) {
-			listener(error);
+			try {
+				listener(error);
+			} catch (listenerError) {
+				logger.warn("Extension error listener failed", {
+					extensionPath: error.extensionPath,
+					event: error.event,
+					error: listenerError instanceof Error ? listenerError.message : String(listenerError),
+				});
+			}
 		}
 	}
 
