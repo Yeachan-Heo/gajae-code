@@ -11,7 +11,12 @@ import { ArtifactProtocolHandler } from "../internal-urls/artifact-protocol";
 import { parseInternalUrl } from "../internal-urls/parse";
 import { InternalUrlRouter } from "../internal-urls/router";
 import type { Theme } from "../modes/theme/theme";
-import { DEFAULT_MAX_COLUMN, type TruncationResult, truncateHead } from "../session/streaming-output";
+import {
+	activeOutputRedactor,
+	DEFAULT_MAX_COLUMN,
+	type TruncationResult,
+	truncateHead,
+} from "../session/streaming-output";
 import { Ellipsis, renderStatusLine, renderTreeList, truncateToWidth } from "../tui";
 import type { ToolSession } from ".";
 import {
@@ -96,6 +101,50 @@ const searchSchema = z
 		timeout: z.number().min(0.5).max(60).default(5).describe("timeout in seconds (0.5–60)").optional(),
 	})
 	.strict();
+
+/**
+ * Search formats every match/context line with a line-number gutter, which splits
+ * a multiline secret before outbound redaction can match it. Redact each contiguous
+ * run of undecorated lines before formatting so the secret stays contiguous.
+ */
+function redactContiguousSearchLines(
+	lines: Array<{ lineNumber: number; line: string }>,
+	redact: ((text: string) => string) | undefined,
+): void {
+	if (!redact || lines.length === 0) return;
+	const byNumber = new Map<number, { lineNumber: number; line: string }>();
+	for (const line of lines) {
+		if (!byNumber.has(line.lineNumber)) byNumber.set(line.lineNumber, line);
+	}
+	const unique = [...byNumber.values()].sort((a, b) => a.lineNumber - b.lineNumber);
+	const redactedByNumber = new Map<number, string>();
+	const apply = (start: number, end: number): void => {
+		const text = unique
+			.slice(start, end)
+			.map(line => line.line)
+			.join("\n");
+		const redacted = redact(text);
+		if (redacted === text) return;
+		const parts = redacted.split("\n");
+		if (parts.length !== end - start) {
+			for (let i = start; i < end; i++) redactedByNumber.set(unique[i]!.lineNumber, "[REDACTED]");
+			return;
+		}
+		for (let i = start; i < end; i++) redactedByNumber.set(unique[i]!.lineNumber, parts[i - start]!);
+	};
+	let start = 0;
+	for (let i = 1; i < unique.length; i++) {
+		if (unique[i]!.lineNumber !== unique[i - 1]!.lineNumber + 1) {
+			apply(start, i);
+			start = i;
+		}
+	}
+	apply(start, unique.length);
+	for (const line of lines) {
+		const redacted = redactedByNumber.get(line.lineNumber);
+		if (redacted !== undefined) line.line = redacted;
+	}
+}
 
 export type SearchToolInput = z.infer<typeof searchSchema>;
 
@@ -711,6 +760,16 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 						}
 						return nextWidth;
 					}, 0);
+					const redactor = activeOutputRedactor();
+					if (redactor) {
+						const emittedLines: Array<{ lineNumber: number; line: string }> = [];
+						for (const match of fileMatches) {
+							if (match.contextBefore) emittedLines.push(...match.contextBefore);
+							emittedLines.push(match);
+							if (match.contextAfter) emittedLines.push(...match.contextAfter);
+						}
+						redactContiguousSearchLines(emittedLines, redactor);
+					}
 					let lastEmittedLine: number | undefined;
 					const gutterPad = " ".repeat(lineNumberWidth + 1);
 					for (const match of fileMatches) {
