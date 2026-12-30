@@ -48,10 +48,16 @@ import type {
 } from "../../session/client-bridge";
 import { ContextClearDeliveryError } from "../../session/context-clear";
 import {
+	HOST_SESSION_STORAGE_MODULE_ENV,
+	loadHostSessionStorage,
+	resetHostSessionStorageForTests,
+	setBrokerLaunchHostSessionStorageEnvironment,
+} from "../../session/host-session-storage";
+import {
 	PromptPreflightCancelledError,
 	QueuedSubmissionUncertainError,
 } from "../../session/internal/prompt-ingress-refusal";
-import { SessionManager } from "../../session/session-manager";
+import { hostStorageIdentityForSessionManager, SessionManager } from "../../session/session-manager";
 import { SessionHeldError } from "../../session/session-owner-holder";
 import {
 	registerOwnedRegistration,
@@ -69,6 +75,7 @@ import { closePendingAsks, openPendingAsk } from "../../tools/pending-asks";
 import { Broker } from "../broker/broker";
 import type { BrokerDiscovery } from "../broker/discovery";
 import { endpointIncarnation } from "../broker/endpoint-authority";
+import type { EnsureBrokerSettings } from "../broker/ensure";
 import { SessionIndex, type SessionIndexEvent } from "../broker/session-index";
 import { createKindAwareReconciliation } from "../bus/kind-aware-reconciliation";
 import { createPromptReconciliation } from "../bus/prompt-reconciliation";
@@ -5779,6 +5786,186 @@ describe("SessionSdkSessionRuntime", () => {
 			).rejects.toBeDefined();
 		} finally {
 			await rm(cwd, { recursive: true, force: true });
+		}
+	});
+
+	test("broker registration carries the manager's broker-verified host storage over a rejected project env", async () => {
+		const moduleFile = path.resolve(import.meta.dir, "../../../test/fixtures/host-session-storage-module.ts");
+		const previousModule = process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		const previousRejected = process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+		delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		process.env.GJC_SESSION_STORAGE_MODULE_REJECTED = "1";
+		setBrokerLaunchHostSessionStorageEnvironment({ [HOST_SESSION_STORAGE_MODULE_ENV]: moduleFile });
+		resetHostSessionStorageForTests();
+		const storage = await loadHostSessionStorage(undefined, { brokerVerifiedModule: moduleFile });
+		if (!storage) throw new Error("Expected a broker-verified host storage module");
+		const calls: EnsureBrokerSettings[] = [];
+		const harness = await brokerRegistrationHarness({
+			brokerRegistrationRequired: true,
+			lifecycleRequestId: "host-storage-registration-marker",
+			ensureBrokerImpl: async input => {
+				calls.push(input);
+				return testBrokerDiscovery;
+			},
+		});
+		let manager: SessionManager | undefined;
+		try {
+			manager = SessionManager.create(
+				harness.context.cwd,
+				SessionManager.explicitDestination(path.join(harness.context.cwd, "agent", "sessions")),
+				storage,
+			);
+			Object.assign(harness.context, { sessionManager: manager });
+			await harness.emit("session_start");
+			expect(calls).toHaveLength(1);
+			expect(calls[0]?.agentDir).toBe(path.join(harness.context.cwd, "agent"));
+			expect(calls[0]?.verifiedHostSessionStorageModule).toBe(path.resolve(moduleFile));
+			harness.recover();
+			for (let i = 0; i < 50 && calls.length < 2; i++) await Bun.sleep(10);
+			expect(calls).toHaveLength(2);
+			expect(calls[1]?.verifiedHostSessionStorageModule).toBe(path.resolve(moduleFile));
+		} finally {
+			await manager?.close().catch(() => undefined);
+			await harness.dispose();
+			resetHostSessionStorageForTests();
+			setBrokerLaunchHostSessionStorageEnvironment(undefined);
+			if (previousModule === undefined) delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+			else process.env[HOST_SESSION_STORAGE_MODULE_ENV] = previousModule;
+			if (previousRejected === undefined) delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+			else process.env.GJC_SESSION_STORAGE_MODULE_REJECTED = previousRejected;
+		}
+	});
+
+	test("broker registration re-establishes a host-store identity that failed during manager construction", async () => {
+		const moduleFile = path.resolve(
+			import.meta.dir,
+			"../../../test/fixtures/host-session-storage-identity-failure-module.ts",
+		);
+		const markerRoot = await mkdtemp(path.join(os.tmpdir(), "gjc-host-identity-marker-"));
+		const marker = path.join(markerRoot, "fail-identity");
+		await writeFile(marker, "1");
+		const previousModule = process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		const previousMarker = process.env.GJC_TEST_HOST_IDENTITY_FAIL_MARKER;
+		const previousRejected = process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+		delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+		process.env.GJC_TEST_HOST_IDENTITY_FAIL_MARKER = marker;
+		setBrokerLaunchHostSessionStorageEnvironment({ [HOST_SESSION_STORAGE_MODULE_ENV]: moduleFile });
+		resetHostSessionStorageForTests();
+		const storage = await loadHostSessionStorage(undefined, { brokerVerifiedModule: moduleFile });
+		if (!storage) throw new Error("Expected a broker-verified host storage module");
+		const harness = await brokerRegistrationHarness({
+			brokerRegistrationRequired: true,
+			lifecycleRequestId: "host-storage-identity-recapture-marker",
+			ensureBrokerImpl: async () => testBrokerDiscovery,
+		});
+		let manager: SessionManager | undefined;
+		try {
+			const agentDir = path.join(harness.context.cwd, "agent");
+			manager = SessionManager.create(
+				harness.context.cwd,
+				SessionManager.explicitDestination(path.join(agentDir, "sessions")),
+				storage,
+			);
+			expect(hostStorageIdentityForSessionManager(manager)).toBeUndefined();
+			Object.assign(harness.context, { sessionManager: manager });
+			await rm(marker, { force: true });
+			await harness.emit("session_start");
+			const rows = (await new SessionIndex(agentDir).open()).listSessions().sessions;
+			expect(rows).toHaveLength(1);
+			const row = rows[0]!;
+			expect(row.sessionId).toBe(manager.getSessionId());
+			expect(row.hostStorageModule).toBe(path.resolve(moduleFile));
+			expect(typeof row.hostStorageIdentity).toBe("string");
+			expect(row.hostStorageIdentity).toBe(hostStorageIdentityForSessionManager(manager));
+		} finally {
+			await manager?.close().catch(() => undefined);
+			await harness.dispose();
+			await rm(markerRoot, { recursive: true, force: true });
+			resetHostSessionStorageForTests();
+			setBrokerLaunchHostSessionStorageEnvironment(undefined);
+			if (previousModule === undefined) delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+			else process.env[HOST_SESSION_STORAGE_MODULE_ENV] = previousModule;
+			if (previousMarker === undefined) delete process.env.GJC_TEST_HOST_IDENTITY_FAIL_MARKER;
+			else process.env.GJC_TEST_HOST_IDENTITY_FAIL_MARKER = previousMarker;
+			if (previousRejected === undefined) delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+			else process.env.GJC_SESSION_STORAGE_MODULE_REJECTED = previousRejected;
+		}
+	});
+
+	test("broker registration refuses host_registered when the manager's host-store identity cannot be proven", async () => {
+		const moduleFile = path.resolve(
+			import.meta.dir,
+			"../../../test/fixtures/host-session-storage-identity-failure-module.ts",
+		);
+		const markerRoot = await mkdtemp(path.join(os.tmpdir(), "gjc-host-identity-marker-fail-"));
+		const marker = path.join(markerRoot, "fail-identity");
+		await writeFile(marker, "1");
+		const previousModule = process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		const previousMarker = process.env.GJC_TEST_HOST_IDENTITY_FAIL_MARKER;
+		const previousRejected = process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+		delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+		process.env.GJC_TEST_HOST_IDENTITY_FAIL_MARKER = marker;
+		setBrokerLaunchHostSessionStorageEnvironment({ [HOST_SESSION_STORAGE_MODULE_ENV]: moduleFile });
+		resetHostSessionStorageForTests();
+		const storage = await loadHostSessionStorage(undefined, { brokerVerifiedModule: moduleFile });
+		if (!storage) throw new Error("Expected a broker-verified host storage module");
+		const harness = await brokerRegistrationHarness({
+			brokerRegistrationRequired: true,
+			lifecycleRequestId: "host-storage-identity-missing-marker",
+			ensureBrokerImpl: async () => testBrokerDiscovery,
+		});
+		let manager: SessionManager | undefined;
+		try {
+			const agentDir = path.join(harness.context.cwd, "agent");
+			manager = SessionManager.create(
+				harness.context.cwd,
+				SessionManager.explicitDestination(path.join(agentDir, "sessions")),
+				storage,
+			);
+			expect(hostStorageIdentityForSessionManager(manager)).toBeUndefined();
+			Object.assign(harness.context, { sessionManager: manager });
+			await expect(harness.emit("session_start")).rejects.toThrow(
+				"Host session storage identity could not be proven",
+			);
+			const rows = (await new SessionIndex(agentDir).open()).listSessions().sessions;
+			expect(rows).toEqual([]);
+		} finally {
+			await manager?.close().catch(() => undefined);
+			await harness.dispose();
+			await rm(markerRoot, { recursive: true, force: true });
+			resetHostSessionStorageForTests();
+			setBrokerLaunchHostSessionStorageEnvironment(undefined);
+			if (previousModule === undefined) delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+			else process.env[HOST_SESSION_STORAGE_MODULE_ENV] = previousModule;
+			if (previousMarker === undefined) delete process.env.GJC_TEST_HOST_IDENTITY_FAIL_MARKER;
+			else process.env.GJC_TEST_HOST_IDENTITY_FAIL_MARKER = previousMarker;
+			if (previousRejected === undefined) delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+			else process.env.GJC_SESSION_STORAGE_MODULE_REJECTED = previousRejected;
+		}
+	});
+
+	test("broker registration does not trust host storage without a broker-verified manager", async () => {
+		const previousRejected = process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+		process.env.GJC_SESSION_STORAGE_MODULE_REJECTED = "1";
+		const calls: EnsureBrokerSettings[] = [];
+		const harness = await brokerRegistrationHarness({
+			brokerRegistrationRequired: true,
+			lifecycleRequestId: "unverified-storage-registration-marker",
+			ensureBrokerImpl: async input => {
+				calls.push(input);
+				return testBrokerDiscovery;
+			},
+		});
+		try {
+			await harness.emit("session_start");
+			expect(calls).toHaveLength(1);
+			expect(calls[0]?.verifiedHostSessionStorageModule).toBeUndefined();
+		} finally {
+			await harness.dispose();
+			if (previousRejected === undefined) delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+			else process.env.GJC_SESSION_STORAGE_MODULE_REJECTED = previousRejected;
 		}
 	});
 });
