@@ -886,8 +886,8 @@ run_pre_publish_retirement() {
     fi
     # A legacy candidate cannot serialize intent publication and its raw daemon
     # stop against startup recovery. Route retirement through any installed
-    # opt-out-aware runtime, whose --retire-only holds the shared lock across
-    # marker publication and daemon stop.
+    # opt-out-aware runtime, whose --retire-only serializes startup publication
+    # and retirement under the daemon transition lock.
     optout_runtime=""
     if [ -n "${DEST_PATH:-}" ] && [ "$DEST_PATH" != "$dest" ] && [ -x "$DEST_PATH" ]; then
         if runtime_supports_optout_recovery "$DEST_PATH"; then
@@ -902,15 +902,23 @@ run_pre_publish_retirement() {
             fi
         fi
     fi
-    if [ -n "$optout_runtime" ]; then
+	if [ -n "$optout_runtime" ]; then
         if "$optout_runtime" update update-recovery --retire-only; then
             return 0
         fi
         return 1
     fi
+    # The legacy stop cannot serialize with an old runtime's startup: v0.24.1
+    # never rechecks the pending intent after a start passes its initial check.
+    # Do not acquire the transition lock here; fail closed unless no installed
+    # gjc executable can already be mid-startup.
+    if ! legacy_retirement_has_no_installed_runtime; then
+        echo "Pre-publish daemon retirement failed for ${dest}: an older installed gjc runtime may be starting, and legacy retirement cannot serialize with it. Existing install was not changed. Install the latest gjc release, which supports --retire-only." >&2
+        return 1
+    fi
     if ! resolve_pre_publish_recovery_runtime >/dev/null 2>&1; then
         if ! legacy_daemon_status_is_inactive "$dest"; then
-            echo "Pre-publish daemon retirement failed for ${dest}: no installed gjc runtime supports update-recovery to restore a daemon stopped by legacy retirement, and a notification daemon is active." >&2
+            echo "Pre-publish daemon retirement failed for ${dest}: no installed gjc runtime supports update-recovery to restore a daemon stopped by legacy retirement, and a notification daemon is active. Existing install was not changed. Install the latest gjc release, which supports --retire-only." >&2
             return 1
         fi
     fi
@@ -967,6 +975,18 @@ resolve_installed_gjc() {
     return 1
 }
 
+# Legacy retirement may stop a v0.24.1 daemon only when no installed gjc
+# executable can be mid-startup. A clean stopped tombstone or an empty owner
+# registry carries no live or ambiguous owner and remains acceptable on a fresh
+# host; a resolvable installed runtime or an existing destination fails closed.
+legacy_retirement_has_no_installed_runtime() {
+    if [ -n "${DEST_PATH:-}" ] && [ -e "$DEST_PATH" ]; then
+        return 1
+    fi
+    installed_runtime=$(resolve_installed_gjc 2>/dev/null || true)
+    [ -z "$installed_runtime" ]
+}
+
 run_installed_recovery() {
     installed=$(resolve_installed_gjc) ||
         die "Installed gjc binary was not found for post-install daemon recovery."
@@ -996,6 +1016,10 @@ installed_runtime_consumes_recovery_intent() {
         return 0
     fi
     runtime_supports_optout_recovery "$installed"
+}
+
+runtime_supports_retire_only() {
+    "$1" update --help 2>/dev/null | grep -q "retire-only"
 }
 
 runtime_supports_intent_persistence() {
@@ -1579,6 +1603,9 @@ install_binary() {
     defer_pre_publish_retirement=0
     if ! installed_runtime_consumes_recovery_intent; then
         defer_pre_publish_retirement=1
+        if ! runtime_supports_retire_only "$DOWNLOAD_TMP"; then
+            die "Pre-update daemon retirement failed before publishing gjc ${EXPECTED_VERSION}: an older installed gjc runtime may be starting, and this release does not support --retire-only. Existing install was not changed. Install the latest gjc release, which supports --retire-only."
+        fi
         if runtime_supports_intent_persistence "$DOWNLOAD_TMP"; then
             if ! "$DOWNLOAD_TMP" update update-recovery --persist-intent-only; then
                 die "Failed to persist the pre-update notification recovery intent for gjc ${EXPECTED_VERSION}. Existing install was not changed."

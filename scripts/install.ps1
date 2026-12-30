@@ -859,8 +859,8 @@ function Invoke-PrePublishRetirement {
     }
     # A legacy candidate cannot serialize intent publication and its raw daemon
     # stop against startup recovery. Route retirement through any installed
-    # opt-out-aware runtime, whose --retire-only holds the shared lock across
-    # marker publication and daemon stop.
+    # opt-out-aware runtime, whose --retire-only serializes startup publication
+    # and retirement under the daemon transition lock.
     $optOutRuntime = $null
     if ($InstalledPath -and $InstalledPath -ne $ExePath -and (Test-Path -LiteralPath $InstalledPath)) {
         if (Test-OptOutAwareRuntime -ExePath $InstalledPath) { $optOutRuntime = $InstalledPath }
@@ -876,9 +876,12 @@ function Invoke-PrePublishRetirement {
         if ($LASTEXITCODE -eq 0) { return }
         throw "Pre-publish daemon retirement failed for $ExePath (exit $LASTEXITCODE). Run '$optOutRuntime update update-recovery --retire-only' after resolving the reported problem."
     }
+    if (-not (Test-LegacyRetirementHasNoOlderRuntime -InstalledPath $InstalledPath)) {
+        throw "Pre-publish daemon retirement failed for $ExePath: an older installed gjc runtime may be starting, and legacy retirement cannot serialize with it. Existing install was not changed. Install the latest gjc release, which supports --retire-only."
+    }
     $recoveryPath = Resolve-PrePublishRecoveryRuntime -InstalledPath $InstalledPath
     if (-not $recoveryPath -and -not (Test-LegacyStopSafeWithoutRecovery -ExePath $ExePath)) {
-        throw "Pre-publish daemon retirement failed for $ExePath. Existing install was not changed. No installed gjc runtime supports update-recovery to restore a daemon stopped by legacy retirement, and a notification daemon is active."
+        throw "Pre-publish daemon retirement failed for $ExePath. Existing install was not changed. No installed gjc runtime supports update-recovery to restore a daemon stopped by legacy retirement, and a notification daemon is active. Install the latest gjc release, which supports --retire-only."
     }
     # Fence ordinary daemon startup during the retirement/replacement window
     # whenever a consent-aware session host may observe the durable intent.
@@ -1056,6 +1059,20 @@ function Resolve-InstalledGjc {
         if ($candidate -and (Test-Path -LiteralPath $candidate)) { return $candidate }
     }
     return $null
+}
+
+# Legacy retirement is safe only when no installed gjc executable can already
+# be mid-startup. A clean stopped tombstone or empty owner registry still
+# carries no live owner on a fresh host; an existing destination or resolvable
+# runtime fails closed because an old start cannot consult the pending intent.
+function Test-LegacyRetirementHasNoOlderRuntime {
+    param(
+        [string]$InstalledPath = ""
+    )
+    if ($InstalledPath -and (Test-Path -LiteralPath $InstalledPath)) { return $false }
+    $installed = Resolve-InstalledGjc
+    if ($installed) { return $false }
+    return $true
 }
 
 function Get-DotenvLayerPathsForNode {
@@ -1363,6 +1380,21 @@ function Test-OptOutAwareRuntime {
     return $helpExit -eq 0 -and $help -match "retire-only"
 }
 
+function Test-RetireOnlySupported {
+    param(
+        [string]$ExePath
+    )
+    $help = ""
+    $helpExit = 1
+    try {
+        $help = (& $ExePath update --help | Out-String)
+        $helpExit = $LASTEXITCODE
+    } catch {
+        $helpExit = 1
+    }
+    return $helpExit -eq 0 -and $help -match "retire-only"
+}
+
 function Test-InstalledRuntimeConsumesRecoveryIntent {
     param(
         [string]$InstalledPath = ""
@@ -1615,6 +1647,9 @@ function Install-Binary {
         # after the verified replacement is published so an interrupted download
         # cannot strand them with stopped daemons and an unconsumable intent.
         $deferPrePublishRetirement = -not (Test-InstalledRuntimeConsumesRecoveryIntent -InstalledPath $OutPath)
+        if ($deferPrePublishRetirement -and -not (Test-RetireOnlySupported -ExePath $DownloadTmp)) {
+            throw "Pre-update daemon retirement failed before publishing gjc $ExpectedVersion: an older installed gjc runtime may be starting, and this release does not support --retire-only. Existing install was not changed. Install the latest gjc release, which supports --retire-only."
+        }
         if (-not $deferPrePublishRetirement) {
             # Retirement only: the verified installed binary runs full recovery
             # only after verification succeeds.

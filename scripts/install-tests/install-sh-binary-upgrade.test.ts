@@ -1347,6 +1347,56 @@ exec "${realMv}" "$@"
 		expect(calls).not.toContain("old:update update-recovery");
 	});
 
+	test("legacy candidate upgrade fails closed when the existing destination runtime may be mid-startup", async () => {
+		const existingPath = path.join(sandbox.installDir, "gjc");
+		const existing = fakeGjcScript({
+			version: "0.24.1",
+			supportsRetireOnly: false,
+			logPrefix: "old:",
+		});
+		fs.writeFileSync(existingPath, existing);
+		fs.chmodSync(existingPath, 0o755);
+		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
+		const payload = legacyCandidateScript({ version: VERSION, logPrefix: "new:", stopJson: unconfiguredStopJson() });
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"], { GJC_FAKE_GJC_LOG: invocationLog });
+		expect(result.exitCode).not.toBe(0);
+		expect(fs.readFileSync(existingPath, "utf8")).toBe(existing);
+		expect(result.stderr + result.stdout).toContain("an older installed gjc runtime may be starting");
+		expect(result.stderr + result.stdout).toContain("Install the latest gjc release, which supports --retire-only.");
+		const calls = fs.readFileSync(invocationLog, "utf8").trim().split("\n");
+		expect(calls).not.toContain("new:daemon stop --all --force --json");
+	});
+
+	test("legacy candidate upgrade fails closed when an installed runtime is resolvable outside the destination", async () => {
+		const installedPath = path.join(sandbox.root, ".bun", "bin", "gjc");
+		fs.mkdirSync(path.dirname(installedPath), { recursive: true });
+		fs.writeFileSync(installedPath, fakeGjcScript({ version: "0.24.1", supportsRetireOnly: false }));
+		fs.chmodSync(installedPath, 0o755);
+		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
+		const payload = legacyCandidateScript({ version: VERSION, logPrefix: "new:", stopJson: unconfiguredStopJson() });
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"], { GJC_FAKE_GJC_LOG: invocationLog });
+		expect(result.exitCode).not.toBe(0);
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
+		expect(result.stderr + result.stdout).toContain("an older installed gjc runtime may be starting");
+		expect(result.stderr + result.stdout).toContain("Install the latest gjc release, which supports --retire-only.");
+		const calls = fs.readFileSync(invocationLog, "utf8").trim().split("\n");
+		expect(calls).not.toContain("new:daemon stop --all --force --json");
+	});
+
 	test("fresh install accepts the real v0.24.1 daemon_mixed envelope when all providers are unconfigured", async () => {
 		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
 		const stopJson = daemonMixedErrorEnvelope([
@@ -2190,6 +2240,7 @@ exec "${realMv}" "$@"
 		const result = await runInstaller(["--binary"], { GJC_FAKE_GJC_LOG: invocationLog });
 		expect(result.exitCode).not.toBe(0);
 		expect(result.stderr + result.stdout).toContain("no installed gjc runtime supports update-recovery");
+		expect(result.stderr + result.stdout).toContain("Install the latest gjc release, which supports --retire-only.");
 		const calls = fs.readFileSync(invocationLog, "utf8").trim().split("\n");
 		expect(calls).toContain("new:daemon status --all --json");
 		expect(calls).not.toContain("new:daemon stop --all --force --json");
