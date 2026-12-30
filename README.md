@@ -499,6 +499,10 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/codebase-overview.md](docs/code
 
 Thanks to [Yeachan-Heo](https://github.com/Yeachan-Heo), [IYENTeam](https://github.com/IYENTeam), [HaD0Yun](https://github.com/HaD0Yun), [probepark](https://github.com/probepark), and [snowykr](https://github.com/snowykr). Repository maintainers and their GitHub access are listed in [MAINTAINERS.md](MAINTAINERS.md). GJC builds on lessons from a small family of agent harnesses; historical attribution lives in [NOTICE.md](NOTICE.md).
 
+## Contact
+
+Questions, partnerships or press: [contact@layofflabs.com](mailto:contact@layofflabs.com)
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
