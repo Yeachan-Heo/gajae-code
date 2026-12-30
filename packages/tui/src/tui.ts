@@ -9778,10 +9778,10 @@ export class TUI extends Container {
 		) {
 			let baselineTop = rebuiltViewport ? this.#nativeScrollbackViewportTop : this.#liveTailBaselineViewportTop;
 			const finalTop = naturalViewportTop;
-			if (rebuiltViewport && chromeOverlayExited && sameWidth && bodyStart > oldBodyStart) {
-				// A header growing while the temporary chrome tail shrinks moves the
-				// committed frontier without adding new transcript rows.
-				baselineTop = Math.min(finalTop, baselineTop + bodyStart - oldBodyStart);
+			if (rebuiltViewport && chromeOverlayExited && sameWidth && bodyStart !== oldBodyStart) {
+				// A header changing height while the temporary chrome closes moves the
+				// committed frontier without adding or removing transcript rows.
+				baselineTop = Math.max(0, Math.min(finalTop, baselineTop + bodyStart - oldBodyStart));
 			}
 			if (anchoredBody && !chromeOverlayExited) {
 				const mayFillArchived =

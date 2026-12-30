@@ -384,7 +384,10 @@ describe("temporary bottom chrome activation on unstable frames", () => {
 });
 
 describe("temporary bottom chrome exit with a compensating header height change", () => {
-	it("preserves transcript rows when the header grows as the chrome tail shrinks", async () => {
+	it.each([
+		["grows as the chrome tail shrinks", 14],
+		["shrinks further", 2],
+	] as const)("preserves transcript rows when the header %s", async (_, closedHeaderHeight) => {
 		const term = new Host(120, 24, HERDR);
 		const tui = new TUI(term, undefined, { widthSettleMs: 0 });
 		let headerHeight = 14;
@@ -432,9 +435,9 @@ describe("temporary bottom chrome exit with a compensating header height change"
 			tui.requestRender();
 			await term.waitForRender();
 			await term.waitForRender();
-			// Closing the selector grows the header back by the same amount the
-			// chrome tail shrinks, leaving the frame length unchanged.
-			headerHeight = 14;
+			// At 14 rows the header growth cancels the chrome tail shrink, so the
+			// frame length stays unchanged.
+			headerHeight = closedHeaderHeight;
 			editor.height = 4;
 			tui.setTemporaryBottomChrome(false);
 			tui.requestRender();
@@ -447,6 +450,7 @@ describe("temporary bottom chrome exit with a compensating header height change"
 		}
 	});
 });
+
 describe("temporary bottom chrome stop with an unsettled child preview", () => {
 	it("does not commit live preview rows when stop flushes a tall pinned suffix", async () => {
 		const term = new Host(120, 24, HERDR);
