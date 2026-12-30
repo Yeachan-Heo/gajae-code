@@ -1645,6 +1645,63 @@ exec "${realMv}" "$@"
 		expect(retried.exitCode).toBe(0);
 	}, 30_000);
 
+	test.each([
+		["custom", "custom"],
+		["", ".gjc"],
+	])("legacy pre-publish stop skips a rooted name no version accepted (PI_CONFIG_DIR=%p)", async (piConfigDir, expected) => {
+		writeLegacyStopInstallFixture();
+		const result = await runInstaller(["--binary"], {
+			GJC_CONFIG_DIR: "/safe\\..\\cfg",
+			PI_CONFIG_DIR: piConfigDir,
+		});
+		expect(result.stderr + result.stdout).not.toContain("points outside the home directory");
+		expect(result.exitCode).toBe(0);
+		expect(
+			await Bun.file(
+				path.join(sandbox.root, expected, "agent", "notifications", "notification-recovery-intent.json"),
+			).exists(),
+		).toBe(true);
+	}, 30_000);
+
+	test("source install refuses an escaping config root before the installed runtime retires daemons", async () => {
+		const home = path.join(sandbox.root, "home", "user");
+		const installedPath = path.join(home, ".bun", "bin", "gjc");
+		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
+		const bunLog = path.join(sandbox.root, "bun-commands.log");
+		await Bun.write(installedPath, fakeGjcScript({ version: "0.24.3" }));
+		await fsp.chmod(installedPath, 0o755);
+		const bunPath = path.join(sandbox.shimDir, "bun");
+		await Bun.write(
+			bunPath,
+			`#!/bin/sh
+if [ "$1" = "--version" ]; then echo "1.4.2"; exit 0; fi
+if [ "$1" = "pm" ]; then echo "$HOME/.bun/bin"; exit 0; fi
+if [ "$1" = "install" ]; then echo "$*" >> "$GJC_BUN_LOG"; exit 0; fi
+exit 98
+`,
+		);
+		await fsp.chmod(bunPath, 0o755);
+		const env = {
+			HOME: home,
+			GJC_CONFIG_DIR: "/../cfg",
+			GJC_FAKE_GJC_LOG: invocationLog,
+			GJC_BUN_LOG: bunLog,
+		};
+		const oldAgentDir = path.join(sandbox.root, "home", "cfg", "agent");
+
+		const refused = await runInstaller(["--source"], env);
+		expect(refused.exitCode).not.toBe(0);
+		expect(refused.stderr).toContain(`Set GJC_CODING_AGENT_DIR to ${oldAgentDir} `);
+		expect(await Bun.file(bunLog).exists()).toBe(false);
+		const calls = (await Bun.file(invocationLog).exists()) ? await Bun.file(invocationLog).text() : "";
+		expect(calls).not.toContain("--retire-only");
+
+		const retried = await runInstaller(["--source"], { ...env, GJC_CODING_AGENT_DIR: oldAgentDir });
+		expect(retried.exitCode).toBe(0);
+		expect(await Bun.file(invocationLog).text()).toContain("update update-recovery --retire-only");
+		expect(await Bun.file(bunLog).text()).toContain("install -g");
+	}, 30_000);
+
 	test("legacy pre-publish stop accepts a cleanly stopped Telegram tombstone", async () => {
 		writeLegacyStopInstallFixture();
 		const statePath = path.join(

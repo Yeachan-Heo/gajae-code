@@ -1257,6 +1257,8 @@ sanitize_config_name() {
 
 # Older gjc versions honored a rooted name such as "/../x" although it escapes
 # the home directory. Print the trimmed name when the value is one of those.
+# They normalized it as an absolute path, so a leading "/" absorbed "..", and
+# still rejected any ".." left between backslashes.
 escaping_legacy_config_name() {
     legacy_trimmed=$(printf '%s' "$1" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
     case "$legacy_trimmed" in
@@ -1264,6 +1266,9 @@ escaping_legacy_config_name() {
         *) return 1 ;;
     esac
     if sanitize_config_name "$1" >/dev/null 2>&1; then return 1; fi
+    case "$(normalize_absolute_path "$legacy_trimmed" | tr '\\' '/')/" in
+        */../*) return 1 ;;
+    esac
     printf '%s' "$legacy_trimmed"
 }
 
@@ -1471,6 +1476,9 @@ persist_recovery_intent_without_runtime() {
 # recovery after the package replacement succeeds.
 run_pre_replace_recovery() {
     installed=$(resolve_installed_gjc) || return 0
+    # The installed runtime may still accept a config root the new one rejects,
+    # so refuse here before it retires daemons the new runtime cannot find.
+    recovery_intent_path >/dev/null
     if ! runtime_supports_optout_recovery "$installed"; then
         persist_recovery_intent_without_runtime
         return 0

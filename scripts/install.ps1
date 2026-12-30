@@ -1493,6 +1493,9 @@ function Invoke-PreReplaceRecovery {
     # runtime, while the old service keeps running until replacement succeeds.
     # Runtimes that advertise retire-only persist the intent before stopping
     # daemons and never start a daemon from the soon-to-be-replaced package.
+    # The installed runtime may still accept a config root the new one rejects,
+    # so refuse here before it retires daemons the new runtime cannot find.
+    Get-RecoveryIntentPath | Out-Null
     if (-not (Test-OptOutAwareRuntime -ExePath $existingGjc)) {
         Write-RecoveryIntentDirectly
         return

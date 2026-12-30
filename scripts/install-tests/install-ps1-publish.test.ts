@@ -775,4 +775,24 @@ describe.skipIf(!powershell)("install.ps1 binary publish", () => {
 		expect(result.stdout).toContain("LEGACY:/../cfg=/../cfg;");
 		for (const name of ["../foo", "/etc/gjc", ".gjc"]) expect(result.stdout).toContain(`LEGACY:${name}=;`);
 	}, 60_000);
+
+	test("legacy config root is checked before the installed runtime retires daemons", async () => {
+		const script = [
+			`$ast = [System.Management.Automation.Language.Parser]::ParseFile('${installPs1Path}', [ref]$null, [ref]$null)`,
+			"$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-PreReplaceRecovery' }, $true); Invoke-Expression $fn.Extent.Text",
+			"function Resolve-InstalledGjc { param([switch]$AllowBun) return 'Invoke-FakeGjc' }",
+			"function Test-OptOutAwareRuntime { param($ExePath) return $true }",
+			"function Invoke-FakeGjc { Write-Output ('RETIRED:' + ($args -join ' ')); $global:LASTEXITCODE = 0 }",
+			"function Get-RecoveryIntentPath { throw 'ESCAPING-ROOT' }",
+			"try { Invoke-PreReplaceRecovery } catch { 'REFUSED:' + $_.Exception.Message }",
+			"'---'",
+			"function Get-RecoveryIntentPath { return 'INTENT-PATH' }",
+			"Invoke-PreReplaceRecovery",
+		].join("\n");
+		const [refused, accepted] = (await runPowershell(script)).stdout.split("---");
+		expect(refused).toContain("REFUSED:ESCAPING-ROOT");
+		expect(refused).not.toContain("RETIRED:");
+		expect(accepted).toContain("RETIRED:update update-recovery --retire-only");
+		expect(accepted).not.toContain("INTENT-PATH");
+	}, 60_000);
 });
