@@ -1660,6 +1660,8 @@ export interface PromptOptions {
 	 * handles of that exact logical run until prompt settles. Observer errors are contained.
 	 * Does not fire for locally handled commands or skill invocations. Not a persistence fence. */
 	onRunAccepted?: (handle: AttemptRunHandle) => void | Promise<void>;
+	/** Terminal result of this prompt's local handler only; never emitted for a transformed model prompt. */
+	onLocalCommandOutcome?: (outcome: "completed" | "failed") => void;
 	/** Skill-only: prepared metadata before the durable fence (path/lineCount/cleanedArgs). */
 	onSkillPrepared?: (meta: { name: string; path: string; lineCount?: number; cleanedArgs?: string }) => void;
 	/** Optional invocation-scoped cancellation fence used before an accepted skill starts execution. */
@@ -22477,15 +22479,26 @@ export class AgentSession {
 
 		// Handle extension commands first (execute immediately, even during streaming)
 		if (expandPromptTemplates && text.startsWith("/")) {
-			const handled = await this.#tryExecuteExtensionCommand(text, hasUsableImage);
-			if (handled) {
+			const notifyLocalOutcome = (result: "completed" | "failed") => {
+				try {
+					const observed: unknown = options?.onLocalCommandOutcome?.(result);
+					if (observed !== undefined)
+						void Promise.resolve(observed).catch(() => logger.warn("Local command observer failed"));
+				} catch {
+					logger.warn("Local command observer failed");
+				}
+			};
+			const outcome = await this.#tryExecuteExtensionCommand(text, hasUsableImage);
+			if (outcome) {
+				notifyLocalOutcome(outcome);
 				return;
 			}
 
 			// Try custom commands (TypeScript slash commands)
 			const customResult = await this.#tryExecuteCustomCommand(text, hasUsableImage);
 			if (customResult !== null) {
-				if (customResult === "") {
+				if (customResult === "" || customResult === false) {
+					notifyLocalOutcome(customResult === false ? "failed" : "completed");
 					return;
 				}
 				text = customResult;
@@ -23733,11 +23746,8 @@ export class AgentSession {
 		}
 	}
 
-	/**
-	 * Try to execute an extension command. Returns true if command was found and executed.
-	 */
-	async #tryExecuteExtensionCommand(text: string, hasImages: boolean): Promise<boolean> {
-		if (!this.#extensionRunner) return false;
+	async #tryExecuteExtensionCommand(text: string, hasImages: boolean): Promise<"completed" | "failed" | undefined> {
+		if (!this.#extensionRunner) return;
 
 		// Parse command name and args
 		const spaceIndex = text.indexOf(" ");
@@ -23745,7 +23755,7 @@ export class AgentSession {
 		const args = spaceIndex === -1 ? "" : text.slice(spaceIndex + 1);
 
 		const command = this.#extensionRunner.getCommand(commandName);
-		if (!command) return false;
+		if (!command) return;
 		if (hasImages)
 			throw Object.assign(new Error("Local slash commands do not accept image attachments."), {
 				code: "invalid_input",
@@ -23756,7 +23766,7 @@ export class AgentSession {
 
 		try {
 			await command.handler(args, ctx);
-			return true;
+			return "completed";
 		} catch (err) {
 			// Emit error via extension runner
 			this.#extensionRunner.emitError({
@@ -23764,7 +23774,7 @@ export class AgentSession {
 				event: "command",
 				error: operatorErrorMessage(err, String(err)),
 			});
-			return true;
+			return "failed";
 		}
 	}
 
@@ -23912,9 +23922,9 @@ export class AgentSession {
 
 	/**
 	 * Try to execute a custom command. Returns the prompt string if found, null otherwise.
-	 * If the command returns void, returns empty string to indicate it was handled.
+	 * An empty string signals local completion; false signals a caught command error.
 	 */
-	async #tryExecuteCustomCommand(text: string, hasImages: boolean): Promise<string | null> {
+	async #tryExecuteCustomCommand(text: string, hasImages: boolean): Promise<string | null | false> {
 		if (this.#customCommands.length === 0 && this.#mcpPromptCommands.length === 0) return null;
 
 		// Parse command name and args
@@ -23959,7 +23969,7 @@ export class AgentSession {
 				const message = err instanceof Error ? err.message : String(err);
 				logger.error("Custom command failed", { commandName, error: message });
 			}
-			return ""; // Command was handled (with error)
+			return false;
 		}
 	}
 
