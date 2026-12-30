@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { Snowflake } from "@gajae-code/utils";
 import { AsyncJobManager } from "../../src/async";
 import { Settings } from "../../src/config/settings";
+import type { HostSessionStorage } from "../../src/session/host-session-storage";
 import { TaskTool } from "../../src/task";
 import type { ExecutorOptions } from "../../src/task/executor";
 import { SessionTaskPool } from "../../src/task/task-pool";
@@ -114,8 +115,14 @@ class NestedToolSession implements ToolSession {
 		this.#sessionFile = path.join(cwd, "parent.jsonl");
 	}
 
+	hostSessionStorage?: HostSessionStorage;
+
 	getSessionFile(): string {
 		return this.#sessionFile;
+	}
+
+	getHostSessionStorage(): HostSessionStorage | undefined {
+		return this.hostSessionStorage;
 	}
 	getSessionSpawns(): string {
 		return "*";
@@ -257,5 +264,23 @@ describe("TaskTool nested admission through the session task pool", () => {
 		expect(latest?.status).toBe("aborted");
 		release.resolve();
 		await session.manager.waitForAll();
+	});
+
+	it("forwards the parent host session storage to subagent execution", async () => {
+		const session = await nestedSessionUnderBusyParent();
+		const storage = { sentinel: "host-store" } as unknown as HostSessionStorage;
+		session.hostSessionStorage = storage;
+		const runs: ExecutorOptions[] = [];
+		const runSubprocess = async (options: ExecutorOptions): Promise<SingleResult> => {
+			runs.push(options);
+			return makeResult(options);
+		};
+		const tool = await TaskTool.create(session, { runSubprocess });
+
+		await tool.execute("nested-host-storage", { agent: "architect", tasks: tasks("HostStore") } as TaskParams);
+		await session.manager.waitForAll();
+
+		expect(runs).toHaveLength(1);
+		expect(runs[0]?.hostSessionStorage).toBe(storage);
 	});
 });

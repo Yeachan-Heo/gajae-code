@@ -430,6 +430,7 @@ export interface BrokerDiscovery {
 	 */
 	filtersSessionEnv?: 1;
 	/**
+	/**
 	 * The broker was launched by a caller that filtered project dotenv values from
 	 * the embedding application's startup snapshot. Absent on a broker built
 	 * before that filter: `ensureBroker` replaces it, also when its package version
@@ -437,6 +438,23 @@ export interface BrokerDiscovery {
 	 * values to later session hosts.
 	 */
 	filtersEmbeddedLaunchEnv?: 1;
+	/**
+	 * Validated host session storage module this broker was launched with. Absent when no module
+	 * was configured and on brokers published before this field existed. A caller that configures
+	 * a module must not reuse a broker published without the same module.
+	 */
+	hostSessionStorageModule?: string;
+	/**
+	 * Effective-store identity marker read through the broker's configured host store. Absent when
+	 * no host store is configured or its backend could not be read; a caller must not reuse a
+	 * broker that cannot prove the same effective store.
+	 */
+	hostSessionStorageIdentity?: string;
+	/**
+	 * The broker was launched with host session storage configuration that was rejected or whose
+	 * provenance could not be established. Absent when unset or trusted.
+	 */
+	hostSessionStorageRejected?: 1;
 	/**
 	 * The broker serves the durable session exit-receipt operations. Absent on a
 	 * broker built before them: `ensureBroker` replaces it, also when its package

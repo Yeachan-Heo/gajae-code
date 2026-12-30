@@ -38,7 +38,7 @@ import {
 	type ManagedScope,
 	resolveManagedScope,
 } from "../sdk/session-readonly/scope";
-import type { SessionStorageSnapshot } from "../sdk/session-readonly/storage";
+import type { SessionStorageSnapshot, SessionStorageStat } from "../sdk/session-readonly/storage";
 import { artifactFileId } from "../session/artifact-filename";
 import {
 	BLOB_REFERENCE_MAX_LENGTH,
@@ -48,6 +48,12 @@ import {
 	listCanonicalBlobs,
 	removeCanonicalBlob,
 } from "../session/blob-store";
+import {
+	type HostSessionStorage,
+	type HostStorageModuleResolution,
+	loadHostSessionStorage,
+	resolveHostSessionStorageModule,
+} from "../session/host-session-storage";
 import {
 	inspectDisplacedGcTrees,
 	isArtifactSweepResidue,
@@ -1116,12 +1122,15 @@ interface GcSessionReferences {
 	ids: Set<string>;
 	complete: boolean;
 	notes: string[];
+	/** Host-storage evidence recorded by broker-launched hosts in the session index. */
+	hostStorage: "none" | "present" | "unknown";
 }
 
 async function collectGcSessionReferences(agentDir: string, env: NodeJS.ProcessEnv): Promise<GcSessionReferences> {
 	const ids = new Set<string>();
 	const notes: string[] = [];
 	let complete = true;
+	let hostStorage: GcSessionReferences["hostStorage"] = "none";
 	const incomplete = (note: string): void => {
 		complete = false;
 		if (!notes.includes(note)) notes.push(note);
@@ -1166,9 +1175,14 @@ async function collectGcSessionReferences(agentDir: string, env: NodeJS.ProcessE
 		try {
 			const index = new SessionIndex(agentDir);
 			await index.replay();
-			for (const session of index.listSessions().sessions) ids.add(session.sessionId);
+			for (const session of index.listSessions().sessions) {
+				ids.add(session.sessionId);
+				if (session.hostStorageModule !== undefined || session.hostStorageIdentity !== undefined)
+					hostStorage = "present";
+			}
 		} catch {
 			incomplete("sdk_session_index_replay_failed");
+			hostStorage = "unknown";
 		}
 	}
 
@@ -1201,7 +1215,7 @@ async function collectGcSessionReferences(agentDir: string, env: NodeJS.ProcessE
 		if (!isEnoent(error)) incomplete("legacy_local_root_parent_unreadable");
 	}
 
-	return { ids, complete, notes };
+	return { ids, complete, notes, hostStorage };
 }
 
 /**
@@ -1988,6 +2002,156 @@ async function confirmGcDiskStoreQuiet(input: {
 	return await verifyGcDiskMarkFence(input);
 }
 
+const GC_DISK_HOST_TRANSCRIPT_CHUNK_BYTES = 256 * 1024;
+const GC_DISK_HOST_TRANSCRIPT_FULL_READ_MAX_BYTES = 8 * 1024 * 1024;
+
+interface GcDiskHostBlobReferences {
+	referenced: Set<string>;
+	complete: boolean;
+	notes: string[];
+}
+
+/**
+ * Collect blob references from a broker-hosted transcript using bounded reads.
+ * Returns false when any reference cannot be proven, so the whole blob sweep
+ * withholds instead of deleting a payload this transcript may still need.
+ */
+async function collectGcDiskHostTranscriptReferences(
+	storage: HostSessionStorage,
+	file: string,
+	into: Set<string>,
+): Promise<boolean> {
+	let before: SessionStorageStat;
+	try {
+		before = storage.statSync(file);
+	} catch {
+		return false;
+	}
+	if (!before.isFile) return false;
+	if (before.size <= 0) return true;
+	const found = new Set<string>();
+	const readRangeSync = storage.readRangeSync?.bind(storage);
+	const readRange = storage.readRange?.bind(storage);
+	if (readRangeSync || readRange) {
+		const decoder = new TextDecoder("utf-8");
+		let carry = "";
+		for (let start = 0; start < before.size; start += GC_DISK_HOST_TRANSCRIPT_CHUNK_BYTES) {
+			const length = Math.min(GC_DISK_HOST_TRANSCRIPT_CHUNK_BYTES, before.size - start);
+			let bytes: Uint8Array;
+			try {
+				if (readRangeSync) {
+					try {
+						bytes = readRangeSync(file, start, length).bytes;
+					} catch {
+						if (!readRange) return false;
+						bytes = (await readRange(file, start, length)).bytes;
+					}
+				} else {
+					bytes = (await readRange!(file, start, length)).bytes;
+				}
+			} catch {
+				return false;
+			}
+			const text = carry + decoder.decode(bytes, { stream: true });
+			collectBlobReferences(text, found);
+			carry = text.slice(-BLOB_REFERENCE_MAX_LENGTH);
+		}
+		collectBlobReferences(carry + decoder.decode(), found);
+	} else {
+		if (before.size > GC_DISK_HOST_TRANSCRIPT_FULL_READ_MAX_BYTES) return false;
+		try {
+			const snapshot = storage.readSnapshotBoundedSync(file, GC_DISK_HOST_TRANSCRIPT_FULL_READ_MAX_BYTES);
+			collectBlobReferences(new TextDecoder("utf-8").decode(snapshot.bytes), found);
+		} catch {
+			return false;
+		}
+	}
+	let after: SessionStorageStat;
+	try {
+		after = storage.statSync(file);
+	} catch {
+		return false;
+	}
+	if (
+		after.size !== before.size ||
+		after.mtimeNs !== before.mtimeNs ||
+		after.dev !== before.dev ||
+		after.ino !== before.ino
+	)
+		return false;
+	for (const hash of found) into.add(hash);
+	return true;
+}
+
+/**
+ * Blob references held by host-stored transcripts, which live outside the local
+ * sessions tree the disk sweep walks. When a host store is configured or the
+ * broker index records host-bound sessions, the sweep reads those transcripts through
+ * the provider; if that evidence is unavailable or bounded reads cannot prove all
+ * references, the caller withholds every blob removal instead of pruning a payload
+ * the host transcript may still reference.
+ */
+async function collectGcDiskHostStoreBlobReferences(input: {
+	agentDir: string;
+	env: NodeJS.ProcessEnv;
+	indexed: "none" | "present" | "unknown";
+}): Promise<GcDiskHostBlobReferences> {
+	const referenced = new Set<string>();
+	const notes: string[] = [];
+	let complete = true;
+	const incomplete = (note: string): void => {
+		complete = false;
+		if (!notes.includes(note)) notes.push(note);
+	};
+	let resolution: HostStorageModuleResolution;
+	try {
+		resolution = resolveHostSessionStorageModule(input.env);
+	} catch {
+		incomplete("host_store_references_unavailable");
+		return { referenced, complete, notes };
+	}
+	const configured = resolution.kind !== "unset";
+	if (!configured && input.indexed === "none") return { referenced, complete, notes };
+	if (!configured) {
+		incomplete(
+			input.indexed === "unknown"
+				? "host_store_reference_evidence_unavailable"
+				: "host_store_references_unavailable",
+		);
+		return { referenced, complete, notes };
+	}
+	let storage: HostSessionStorage;
+	try {
+		const loading = loadHostSessionStorage(input.env, { failOnRejected: true });
+		if (!loading) {
+			incomplete("host_store_references_unavailable");
+			return { referenced, complete, notes };
+		}
+		storage = await loading;
+	} catch {
+		incomplete("host_store_load_failed");
+		return { referenced, complete, notes };
+	}
+	const root = path.resolve(getSessionsDir(input.agentDir));
+	let files: string[];
+	try {
+		files =
+			typeof storage.listFilesStrictSync === "function"
+				? storage.listFilesStrictSync(root, "*.jsonl")
+				: storage.listFilesSync(root, "*.jsonl");
+	} catch {
+		incomplete("host_store_enumeration_failed");
+		return { referenced, complete, notes };
+	}
+	for (const file of files) {
+		if (!file.endsWith(".jsonl")) continue;
+		if (!(await collectGcDiskHostTranscriptReferences(storage, file, referenced)))
+			incomplete("host_transcript_unreadable_during_mark");
+	}
+	if (!complete) referenced.clear();
+	return { referenced, complete, notes };
+}
+
 /**
  * Mark and sweep the content-addressed blob store.
  *
@@ -2022,9 +2186,13 @@ async function runGcDiskBlobs(input: {
 	now: number;
 	prune: boolean;
 	errors: GcDiskError[];
+	hostReferences: GcDiskHostBlobReferences;
 }): Promise<void> {
-	const { surface, sessionsRoot, accounted, survivors, discovery, now, prune, errors } = input;
-	const evidence: GcDiskEvidence = { complete: discovery.complete, notes: [...discovery.notes] };
+	const { surface, sessionsRoot, accounted, survivors, discovery, now, prune, errors, hostReferences } = input;
+	const evidence: GcDiskEvidence = {
+		complete: discovery.complete && hostReferences.complete,
+		notes: [...discovery.notes, ...hostReferences.notes],
+	};
 	let blobs: CanonicalBlobEntry[];
 	try {
 		blobs = await listCanonicalBlobs(surface.root, { prune });
@@ -2034,7 +2202,7 @@ async function runGcDiskBlobs(input: {
 	}
 	if (blobs.length === 0) return;
 
-	const referenced = new Set<string>();
+	const referenced = new Set<string>(hostReferences.referenced);
 	const marked = new Map<string, GcDiskMarkedTranscript>();
 	let pending = survivors.map(transcript => transcript.path);
 	for (let round = 0; ; round++) {
@@ -2965,6 +3133,11 @@ export async function collectGcDiskReport(input: {
 
 	const scan = await discoverGcDiskTranscripts(surfaces.sessions.root, errors);
 	const references = await collectGcSessionReferences(agentDir, env);
+	const hostReferences = await collectGcDiskHostStoreBlobReferences({
+		agentDir,
+		env,
+		indexed: references.hostStorage,
+	});
 	const survivors = await runGcDiskSessions({
 		surface: surfaces.sessions,
 		transcripts: scan.transcripts,
@@ -2985,6 +3158,7 @@ export async function collectGcDiskReport(input: {
 		now,
 		prune,
 		errors,
+		hostReferences,
 	});
 	await runGcDiskArtifacts({
 		surface: surfaces.artifacts,
