@@ -1138,3 +1138,190 @@ test.skipIf(!tmuxAvailable)(
 	},
 	60_000,
 );
+
+test("Herdr shell stop keeps all output with alternate width delta", async () => {
+	for (const restoreFirst of [false, true]) {
+		const term = new GhosttyHostTerminal(117, 41, { altWidthDelta: 1, deferPrimaryWidthRestore: true });
+		term.write("shell-history-0\r\nshell-history-1\r\n");
+		await term.flush();
+		const ui = new TUI(term as unknown as Terminal, true, { widthSettleMs: 0 });
+		const chat = new Container();
+		const stream = new WrappedLines([]);
+		chat.addChild(new FullWidthLine());
+		chat.addChild(stream);
+		const status = new WrappedLines(["status-0", "status-1", `${CURSOR_MARKER}[editor]`]);
+		ui.addChild(chat);
+		ui.setViewportAnchorComponent(chat);
+		ui.addChild(status);
+		ui.setBottomPinnedComponent(status);
+		ui.setViewportOutputSource({ identity: "chat", revision: 0n });
+		const markers: string[] = [];
+		let revision = 0n;
+		const push = (count: number) => {
+			for (let i = 0; i < count; i++) {
+				const id = `S${String(markers.length + 1).padStart(3, "0")}`;
+				markers.push(id);
+				stream.lines.push(`M${id}E tick ${"a".repeat(80)}`);
+			}
+			revision++;
+			ui.setViewportOutputSource({ identity: "chat", revision });
+			ui.requestRender();
+		};
+		ui.start();
+		ui.requestRender();
+		await term.waitForRender();
+		push(5);
+		await term.waitForRender();
+		ui.enterShell(makeShellHost());
+		await term.waitForRender();
+		push(70);
+		await Bun.sleep(5);
+		ui.stop();
+		if (restoreFirst) term.restorePrimaryWidth();
+		await term.flush();
+		expect(ghosttyMarkerProblems(term, markers)).toEqual([]);
+	}
+}, 60_000);
+
+test("Herdr shell stop right after exit keeps all output", async () => {
+	const term = new GhosttyHostTerminal(117, 41, { altWidthDelta: 1, deferPrimaryWidthRestore: true });
+	term.write("shell-history-0\r\nshell-history-1\r\n");
+	await term.flush();
+	const ui = new TUI(term as unknown as Terminal, true, { widthSettleMs: 0 });
+	const chat = new Container();
+	const stream = new WrappedLines([]);
+	chat.addChild(new FullWidthLine());
+	chat.addChild(stream);
+	const status = new WrappedLines(["status-0", "status-1", `${CURSOR_MARKER}[editor]`]);
+	ui.addChild(chat);
+	ui.setViewportAnchorComponent(chat);
+	ui.addChild(status);
+	ui.setBottomPinnedComponent(status);
+	ui.setViewportOutputSource({ identity: "chat", revision: 0n });
+	const markers: string[] = [];
+	let revision = 0n;
+	const push = (count: number) => {
+		for (let i = 0; i < count; i++) {
+			const id = `S${String(markers.length + 1).padStart(3, "0")}`;
+			markers.push(id);
+			stream.lines.push(`M${id}E tick ${"a".repeat(80)}`);
+		}
+		revision++;
+		ui.setViewportOutputSource({ identity: "chat", revision });
+		ui.requestRender();
+	};
+	ui.start();
+	ui.requestRender();
+	await term.waitForRender();
+	push(5);
+	await term.waitForRender();
+	ui.enterShell(makeShellHost());
+	await term.waitForRender();
+	push(70);
+	await Bun.sleep(5);
+	ui.exitShell();
+	ui.stop();
+	term.restorePrimaryWidth();
+	await term.flush();
+	expect(ghosttyMarkerProblems(term, markers)).toEqual([]);
+}, 60_000);
+
+test("Herdr shell reopen during exit keeps all output", async () => {
+	const term = new GhosttyHostTerminal(117, 41, { altWidthDelta: 1, deferPrimaryWidthRestore: true });
+	term.write("shell-history-0\r\nshell-history-1\r\n");
+	await term.flush();
+	const ui = new TUI(term as unknown as Terminal, true, { widthSettleMs: 0 });
+	const chat = new Container();
+	const stream = new WrappedLines([]);
+	chat.addChild(new FullWidthLine());
+	chat.addChild(stream);
+	const status = new WrappedLines(["status-0", "status-1", `${CURSOR_MARKER}[editor]`]);
+	ui.addChild(chat);
+	ui.setViewportAnchorComponent(chat);
+	ui.addChild(status);
+	ui.setBottomPinnedComponent(status);
+	ui.setViewportOutputSource({ identity: "chat", revision: 0n });
+	const markers: string[] = [];
+	let revision = 0n;
+	const push = (count: number) => {
+		for (let i = 0; i < count; i++) {
+			const id = `S${String(markers.length + 1).padStart(3, "0")}`;
+			markers.push(id);
+			stream.lines.push(`M${id}E tick ${"a".repeat(80)}`);
+		}
+		revision++;
+		ui.setViewportOutputSource({ identity: "chat", revision });
+		ui.requestRender();
+	};
+	ui.start();
+	ui.requestRender();
+	await term.waitForRender();
+	push(5);
+	await term.waitForRender();
+	for (let cycle = 0; cycle < 4; cycle++) {
+		ui.enterShell(makeShellHost());
+		await term.waitForRender();
+		push(cycle === 0 ? 70 : 3);
+		await Bun.sleep(5);
+		ui.exitShell();
+		push(2);
+		ui.enterShell(makeShellHost());
+		await term.waitForRender();
+		push(3);
+		await Bun.sleep(20);
+		ui.exitShell();
+		term.restorePrimaryWidth();
+		await Bun.sleep(30);
+		await term.waitForRender();
+		push(1);
+		await term.waitForRender();
+	}
+	const problems = ghosttyMarkerProblems(term, markers);
+	ui.stop();
+	expect(problems).toEqual([]);
+}, 60_000);
+
+test("Herdr shell exit resumes output when the width never returns", async () => {
+	const term = new GhosttyHostTerminal(117, 41, { altWidthDelta: 1, deferPrimaryWidthRestore: true });
+	term.write("shell-history-0\r\nshell-history-1\r\n");
+	await term.flush();
+	const ui = new TUI(term as unknown as Terminal, true, { widthSettleMs: 0 });
+	const chat = new Container();
+	const stream = new WrappedLines([]);
+	chat.addChild(new FullWidthLine());
+	chat.addChild(stream);
+	const status = new WrappedLines(["status-0", "status-1", `${CURSOR_MARKER}[editor]`]);
+	ui.addChild(chat);
+	ui.setViewportAnchorComponent(chat);
+	ui.addChild(status);
+	ui.setBottomPinnedComponent(status);
+	ui.setViewportOutputSource({ identity: "chat", revision: 0n });
+	const markers: string[] = [];
+	let revision = 0n;
+	const push = (count: number) => {
+		for (let i = 0; i < count; i++) {
+			const id = `S${String(markers.length + 1).padStart(3, "0")}`;
+			markers.push(id);
+			stream.lines.push(`M${id}E tick ${"a".repeat(80)}`);
+		}
+		revision++;
+		ui.setViewportOutputSource({ identity: "chat", revision });
+		ui.requestRender();
+	};
+	ui.start();
+	ui.requestRender();
+	await term.waitForRender();
+	push(5);
+	await term.waitForRender();
+	ui.enterShell(makeShellHost());
+	await term.waitForRender();
+	push(3);
+	await Bun.sleep(5);
+	ui.exitShell();
+	push(1);
+	await Bun.sleep(400);
+	await term.waitForRender();
+	const text = ghosttyCombined(term).join("\n");
+	ui.stop();
+	expect(text).toContain(markers.at(-1)!);
+}, 60_000);

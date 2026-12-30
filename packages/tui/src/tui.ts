@@ -2058,12 +2058,8 @@ export class TUI extends Container {
 	#shellRecordedHeight = 0;
 	#shellBaseWidth = 0;
 	#shellAltWidthDelta = 0;
-	#shellExitResizeWait = false;
-	#shellExitResizeTimer?: Timer;
-	#shellExitResizeContinuation?: () => void;
-	#shellExitResizeTargetWidth = 0;
-	#shellExitResizeTargetHeight = 0;
-	#shellExitResizePolls = 0;
+	#shellExitStaleWidth = 0;
+	#shellExitPrimaryWidth = 0;
 	#shellExitCommit:
 		| {
 				oldLines: string[];
@@ -3812,8 +3808,8 @@ export class TUI extends Container {
 			Math.min(Math.max(0, previousLines.length - 1), this.#viewportTopRow + Math.max(1, this.terminal.rows) - 1),
 		);
 		this.#shellHiddenCursorColumn = Math.max(0, this.terminal.columns - 1);
-		const pendingExitResizeWait = this.#shellExitResizeWait;
-		if (pendingExitResizeWait) this.#cancelShellExitResizeWait();
+		this.#shellExitStaleWidth = 0;
+		this.#shellExitPrimaryWidth = 0;
 		this.terminal.setAlternateScreen(true, { emit: false });
 		this.#shellPendingEnterEscape = true;
 		this.#shellLastFrameRows = null;
@@ -3826,7 +3822,7 @@ export class TUI extends Container {
 		this.#shellRecordedWidth = this.terminal.columns;
 		this.#shellRecordedHeight = this.terminal.rows;
 		this.#shellAltWidthDelta = 0;
-		if (!pendingExitResizeWait) this.#shellBaseWidth = this.terminal.columns;
+		this.#shellBaseWidth = this.terminal.columns;
 		this.#shellMinHeight = Math.max(1, this.terminal.rows);
 		this.#shellExitRenderPending = false;
 		this.#renderShellNow();
@@ -3898,6 +3894,16 @@ export class TUI extends Container {
 		this.#shellLastCursorKey = "";
 		this.#shellPendingEnterEscape = false;
 		this.#shellExitRenderPending = true;
+		if (this.#usesGhosttyShellResizeModel() && this.#shellAltWidthDelta !== 0) {
+			// The primary width is known even while the process size cache still
+			// reports the alternate-screen width. Render the exit frame at the
+			// primary width directly instead of trusting stale terminal.columns.
+			this.#shellExitStaleWidth = Math.max(1, this.#shellRecordedWidth);
+			this.#shellExitPrimaryWidth = Math.max(1, this.#shellRecordedWidth - this.#shellAltWidthDelta);
+		} else {
+			this.#shellExitStaleWidth = 0;
+			this.#shellExitPrimaryWidth = 0;
+		}
 		this.#clearShellSelection();
 		this.#clearMouseSelection();
 		this.terminal.setAlternateScreen?.(false);
@@ -3928,88 +3934,7 @@ export class TUI extends Container {
 			}
 			this.requestRender(false, "shell-exit");
 		};
-		if (!options?.sync && this.#usesGhosttyShellResizeModel() && this.#shellAltWidthDelta !== 0) {
-			// Herdr's focus scrollbar makes the primary width differ from the
-			// alternate-screen width by one column. After 1049l the process size
-			// cache stays on the alternate width until the host's resize event
-			// arrives; rendering now would paint full-width rows into a narrower
-			// primary buffer and wrap them into native scrollback. Hold the exit
-			// render until primary geometry is observed.
-			this.#beginShellExitResizeWait(queueExitRender);
-			return;
-		}
 		queueExitRender();
-	}
-
-	#beginShellExitResizeWait(continuation: () => void): void {
-		if (this.#shellExitResizeWait) this.#cancelShellExitResizeWait();
-		this.#shellExitResizeWait = true;
-		this.#shellExitResizeContinuation = continuation;
-		this.#shellExitResizeTargetWidth = this.#shellRecordedWidth - this.#shellAltWidthDelta;
-		this.#shellExitResizeTargetHeight = this.#shellRecordedHeight;
-		this.#shellExitResizePolls = 0;
-		this.#pollShellExitResizeWait();
-	}
-
-	#pollShellExitResizeWait(): void {
-		if (!this.#shellExitResizeWait) return;
-		if (
-			this.terminal.columns === this.#shellExitResizeTargetWidth &&
-			this.terminal.rows === this.#shellExitResizeTargetHeight
-		) {
-			this.#completeShellExitResizeWait();
-			return;
-		}
-		if (this.#shellExitResizePolls >= 50) {
-			this.#completeShellExitResizeWait();
-			return;
-		}
-		this.#shellExitResizePolls += 1;
-		this.terminal.refreshWindowSize?.();
-		this.#shellExitResizeTimer = setTimeout(() => {
-			this.#shellExitResizeTimer = undefined;
-			this.#pollShellExitResizeWait();
-		}, 4);
-		this.#shellExitResizeTimer.unref?.();
-	}
-
-	#maybeCompleteShellExitResizeWait(): void {
-		if (!this.#shellExitResizeWait) return;
-		if (
-			this.terminal.columns === this.#shellExitResizeTargetWidth &&
-			this.terminal.rows === this.#shellExitResizeTargetHeight
-		) {
-			this.#completeShellExitResizeWait();
-		}
-	}
-
-	#cancelShellExitResizeWait(): void {
-		this.#shellExitResizeWait = false;
-		this.#shellExitResizeContinuation = undefined;
-		if (this.#shellExitResizeTimer) {
-			clearTimeout(this.#shellExitResizeTimer);
-			this.#shellExitResizeTimer = undefined;
-		}
-	}
-
-	#releaseShellExitResizeWait(): void {
-		this.#shellExitResizeWait = false;
-		if (this.#shellExitResizeTimer) {
-			clearTimeout(this.#shellExitResizeTimer);
-			this.#shellExitResizeTimer = undefined;
-		}
-		if (this.#renderTimer) {
-			clearTimeout(this.#renderTimer);
-			this.#renderTimer = undefined;
-		}
-		this.#renderRequested = false;
-	}
-
-	#completeShellExitResizeWait(): void {
-		this.#releaseShellExitResizeWait();
-		const continuation = this.#shellExitResizeContinuation;
-		this.#shellExitResizeContinuation = undefined;
-		continuation?.();
 	}
 
 	resetShellRenderFlags(): void {
@@ -4782,7 +4707,6 @@ export class TUI extends Container {
 				data => this.#handleInput(data),
 				() => {
 					this.#liveResizeSeen = true;
-					if (this.#shellExitResizeWait) this.#maybeCompleteShellExitResizeWait();
 					const hadRasterLease = this.#rasterLeases.size > 0;
 					this.#revokeRasterLeases("resize");
 					// Only a pet raster lease needs refreshed cell metrics on resize; a
@@ -5196,8 +5120,17 @@ export class TUI extends Container {
 	}
 
 	#stop(temporary: boolean): void {
-		if (this.#shellExitResizeWait) this.#cancelShellExitResizeWait();
 		if (this.#shell) this.exitShell({ sync: true });
+		else if (this.#shellExitRenderPending && !this.#stopped && this.terminalAvailable) {
+			// A non-sync exit queued its render just before quit; flush it so rows
+			// produced while the Hub was open are admitted before teardown stops IO.
+			this.#lastRenderWriteSucceeded = false;
+			try {
+				this.#doRender();
+			} finally {
+				this.#finishScrollbackFrame();
+			}
+		}
 		if (
 			!temporary &&
 			this.#temporaryBottomChromeBaseLineCount !== undefined &&
@@ -5719,10 +5652,6 @@ export class TUI extends Container {
 			this.#markTerminalUnavailable();
 			return;
 		}
-		if (this.#shellExitResizeWait) {
-			this.#renderRequested = true;
-			return;
-		}
 		const epoch = this.#preparationEpoch;
 		if (this.#preparations.size > 0) {
 			const snapshot = this.#preparations;
@@ -5819,11 +5748,6 @@ export class TUI extends Container {
 		if (this.#preparationDisposed) return;
 		if (!this.terminalAvailable) {
 			this.#markTerminalUnavailable();
-			return;
-		}
-		if (this.#shellExitResizeWait) {
-			// Geometry from the alternate screen has not been refreshed yet.
-			this.#renderRequested = true;
 			return;
 		}
 		if (renderMetrics.enabled) renderMetrics.recordRequest(source);
@@ -9129,7 +9053,14 @@ export class TUI extends Container {
 		this.#widthSettleRenderQueued = false;
 		this.#tabWidthRepairPending = tabWidthRepairPending && this.#manualViewportTop !== undefined;
 		this.#forcedRenderQueued = false;
-		const width = this.terminal.columns;
+		const width =
+			this.#shellExitPrimaryWidth > 0 && this.terminal.columns === this.#shellExitStaleWidth
+				? this.#shellExitPrimaryWidth
+				: this.terminal.columns;
+		if (this.#shellExitPrimaryWidth > 0 && this.terminal.columns !== this.#shellExitStaleWidth) {
+			this.#shellExitStaleWidth = 0;
+			this.#shellExitPrimaryWidth = 0;
+		}
 		const height = this.terminal.rows;
 		let viewportTop = Math.max(0, this.#maxLinesRendered - height);
 		let prevViewportTop = this.#viewportTopRow;

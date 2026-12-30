@@ -150,8 +150,6 @@ export interface Terminal {
 
 	/** Enter or leave the terminal's alternate screen buffer. */
 	setAlternateScreen?(enabled: boolean, options?: { emit?: boolean }): void;
-	/** Ask the terminal host to refresh cached grid dimensions (for example after leaving mode 1049). */
-	refreshWindowSize?(): void;
 	/** True while the alternate screen buffer owns the display. */
 	readonly alternateScreenActive?: boolean;
 
@@ -444,21 +442,6 @@ export class ProcessTerminal implements Terminal {
 		if (this.#alternateScreenActive === enabled) return;
 		this.#alternateScreenActive = enabled;
 		if (this.#started && options?.emit !== false) this.#safeWrite(enabled ? "\x1b[?1049h" : "\x1b[?1049l");
-	}
-
-	refreshWindowSize(): void {
-		if (
-			process.stdout.isTTY &&
-			"_refreshSize" in process.stdout &&
-			typeof process.stdout._refreshSize === "function"
-		) {
-			process.stdout._refreshSize();
-		}
-		try {
-			if (process.platform !== "win32") process.kill(process.pid, "SIGWINCH");
-		} catch {
-			// Ignore refresh failures; the regular host resize event remains the fallback.
-		}
 	}
 
 	start(onInput: (data: string) => void, onResize: () => void): void {
