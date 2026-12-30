@@ -2049,7 +2049,7 @@ suite("mounted desktop navigation", () => {
 			expect(await page.$(".connection-state")).toBeNull();
 		} finally { await context.close(); }
 	}, 30000);
-	test("Release lets go of the conversation: Continue here replaces the composer and the draft comes back", async () => {
+	test("Release keeps the composer closed until Reconnect restores the draft", async () => {
 		const { context, page } = await fixture();
 		try {
 			await page.click('.session-select[title="Oldest conversation · Idle"]');
@@ -2058,7 +2058,8 @@ suite("mounted desktop navigation", () => {
 			await conversationAction(page, "Release");
 			await page.waitForSelector('.connection-notice[data-state="released"]');
 			expect(await page.$(".composer textarea")).toBeNull();
-			expect(await page.$eval(".connection-notice", node => node.textContent)).toContain("Released from the app");
+			expect(await page.$eval(".connection-notice", node => node.textContent)).toContain("Session released");
+			expect(await page.$$eval(".connection-notice [data-action]", nodes => nodes.map(node => node.textContent?.trim()))).toEqual(["Reconnect", "Keep released"]);
 			// A terminal continues from the latest message, not from an earlier version the app may show.
 			expect(await page.$eval(".connection-notice", node => node.textContent)).toContain("from its latest message");
 			expect(await page.$eval(".toolbar .connection-badge", node => node.textContent)).toBe("Released");

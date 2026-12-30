@@ -169,17 +169,19 @@ suite("tool cards and runs in a mounted transcript", () => {
 			const normal = await measure(14);
 			const large = await measure(20);
 			for (const [index, width] of large.sizes.entries()) expect(width / normal.sizes[index]!).toBeGreaterThan(1.35);
-			for (const offset of [...normal.offsets, ...large.offsets]) expect(Math.abs(offset)).toBeLessThanOrEqual(1);
+			for (const [label, offsets] of [["14px", normal.offsets], ["20px", large.offsets]] as const) {
+				for (const [index, offset] of offsets.entries()) expect(Math.abs(offset), `${label} ${index === 0 ? "call" : "group"} chevron`).toBeLessThanOrEqual(1);
+			}
 		} finally { await closeComponentFixture(context, page); }
 	}, 30000);
 
-	test("an open card's output keeps inside the card's rounded border", async () => {
+	test("an expanded row's output stays inside the result panel's rounded border", async () => {
 		const { context, page } = await fixture([call("1:2", "a", "failed")]);
 		try {
 			await page.click(".tool-call summary");
 			const corners = await page.$eval(".tool-call", card => {
-				const outer = getComputedStyle(card.querySelector(".tool-disclosure")!);
-				const output = getComputedStyle(card.querySelector(".tool-disclosure .bounded-output")!);
+				const outer = getComputedStyle(card.querySelector(".tool-disclosure > .tool-output")!);
+				const output = getComputedStyle(card.querySelector(".tool-output > pre.bounded-output")!);
 				const inner = Number.parseFloat(outer.borderBottomLeftRadius) - Number.parseFloat(outer.borderBottomWidth);
 				return [output.borderBottomLeftRadius, output.borderBottomRightRadius].map(value => Number.parseFloat(value) - inner);
 			});
