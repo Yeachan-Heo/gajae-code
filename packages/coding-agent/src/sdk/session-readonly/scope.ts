@@ -1233,24 +1233,26 @@ function verifiedWindowsSerialTransition(
 ): boolean {
 	if (recordedDev === liveDev) return false;
 	const transitions = verifiedWindowsSerialRenumberingsForScope(scope);
-	let current = recordedDev;
-	const visited = new Set([current]);
-	for (let hop = 0; hop <= transitions.length; hop++) {
-		const next = transitions.find(transition => {
-			if (transition.volumeGuid !== volumeGuid) return false;
-			const previous = canonicalPersistedDeviceId(transition.previousDev, platform).toString();
-			const currentDev = canonicalPersistedDeviceId(transition.currentDev, platform).toString();
-			return (
-				previous === current &&
-				isWindowsVolumeSerialDevice(previous) &&
-				isWindowsVolumeSerialDevice(currentDev) &&
-				!visited.has(currentDev)
-			);
-		});
-		if (next === undefined) return false;
-		current = canonicalPersistedDeviceId(next.currentDev, platform).toString();
-		if (current === liveDev) return true;
-		visited.add(current);
+	const outgoing = new Map<string, string[]>();
+	for (const transition of transitions) {
+		if (transition.volumeGuid !== volumeGuid) continue;
+		const previous = canonicalPersistedDeviceId(transition.previousDev, platform).toString();
+		const current = canonicalPersistedDeviceId(transition.currentDev, platform).toString();
+		if (!isWindowsVolumeSerialDevice(previous) || !isWindowsVolumeSerialDevice(current)) continue;
+		const next = outgoing.get(previous);
+		if (next === undefined) outgoing.set(previous, [current]);
+		else if (!next.includes(current)) next.push(current);
+	}
+	const queue = [recordedDev];
+	const visited = new Set(queue);
+	while (queue.length > 0) {
+		const current = queue.shift()!;
+		for (const next of outgoing.get(current) ?? []) {
+			if (next === liveDev) return true;
+			if (visited.has(next)) continue;
+			visited.add(next);
+			queue.push(next);
+		}
 	}
 	return false;
 }

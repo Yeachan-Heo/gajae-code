@@ -27,6 +27,7 @@ import {
 	receiptMatches,
 	receiptMatchStatus,
 	receiptPathFor,
+	recordVerifiedWindowsSerialRenumbering,
 	resolveManagedScope,
 	retiredTargetKeys,
 	scopeDigest,
@@ -2165,6 +2166,132 @@ describe("managed session Windows durability", () => {
 			});
 			expect(syncFs.existsSync(sourcePath)).toBe(true);
 			expect(syncFs.existsSync(destinationPath)).toBe(true);
+		} finally {
+			fstat.mockRestore();
+			lstat.mockRestore();
+			open.mockRestore();
+			ManagedSessionScopeTestHooks.platform = undefined;
+			ManagedSessionScopeTestHooks.resolveDirectoryIdentity = undefined;
+			ManagedSessionStorageTestHooks.forcePathBacked = undefined;
+		}
+	});
+
+	it("searches every reachable verified Windows serial transition path for a base-version committed migration", async () => {
+		const { cwd, sessionsRoot, scope } = await fixture();
+		const legacy = legacyDirectory(sessionsRoot, cwd);
+		const sourcePath = path.join(legacy, "base-serial-alternate.jsonl");
+		const destinationPath = path.join(scope.directoryPath, "base-serial-alternate.jsonl");
+		await fs.mkdir(legacy, { recursive: true });
+		await fs.mkdir(scope.directoryPath, { recursive: true });
+		const bytes = transcript("base-serial-alternate", cwd);
+		await Bun.write(sourcePath, bytes);
+		await Bun.write(destinationPath, bytes);
+		const volume = "\\\\?\\volume{11111111-2222-3333-4444-555555555555}";
+		const oldDev = 7n;
+		const liveDev = 9n;
+		const sessionsRootPath = path.resolve(sessionsRoot);
+		const underShiftedPath = (target: unknown): boolean => {
+			const candidate = path.resolve(String(target));
+			return candidate === sessionsRootPath || candidate.startsWith(`${sessionsRootPath}${path.sep}`);
+		};
+		const shifted = (stat: syncFs.BigIntStats): syncFs.BigIntStats =>
+			Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { dev: liveDev }) as syncFs.BigIntStats;
+		const rawLstat = syncFs.lstatSync.bind(syncFs);
+		const rawFstat = syncFs.fstatSync.bind(syncFs);
+		const rawOpen = syncFs.openSync.bind(syncFs);
+		const descriptors = new Map<number, string>();
+		const open = vi.spyOn(syncFs, "openSync").mockImplementation(((
+			target: syncFs.PathLike,
+			flags: syncFs.OpenMode,
+			mode?: syncFs.Mode,
+		) => {
+			const descriptor = rawOpen(target, flags, mode);
+			descriptors.set(descriptor, path.resolve(String(target)));
+			return descriptor;
+		}) as typeof syncFs.openSync);
+		const lstat = vi.spyOn(syncFs, "lstatSync").mockImplementation(((
+			target: syncFs.PathLike,
+			options?: syncFs.StatSyncOptions,
+		) => {
+			const stat = rawLstat(target, options) as syncFs.BigIntStats;
+			return typeof stat.dev === "bigint" && underShiftedPath(target) ? shifted(stat) : stat;
+		}) as typeof syncFs.lstatSync);
+		const fstat = vi.spyOn(syncFs, "fstatSync").mockImplementation(((
+			descriptor: number,
+			options?: syncFs.StatSyncOptions,
+		) => {
+			const stat = rawFstat(descriptor, options) as syncFs.BigIntStats;
+			return typeof stat.dev === "bigint" && underShiftedPath(descriptors.get(descriptor) ?? "")
+				? shifted(stat)
+				: stat;
+		}) as typeof syncFs.fstatSync);
+		ManagedSessionScopeTestHooks.platform = "win32";
+		ManagedSessionStorageTestHooks.forcePathBacked = true;
+		ManagedSessionScopeTestHooks.resolveDirectoryIdentity = pathname => {
+			const stat = syncFs.lstatSync(pathname, { bigint: true }) as syncFs.BigIntStats;
+			return {
+				ok: true,
+				platform: "win32",
+				canonicalPath: `${volume}\\sessions`,
+				dev: stat.dev.toString(),
+				ino: stat.ino.toString(),
+			};
+		};
+		try {
+			expect(prepareManagedSessionScopeForWriteSync(scope).kind).toBe("resolved");
+			recordVerifiedWindowsSerialRenumbering(scope, { volumeGuid: volume, previousDev: 7n, currentDev: 8n });
+			recordVerifiedWindowsSerialRenumbering(scope, { volumeGuid: volume, previousDev: 8n, currentDev: 7n });
+			recordVerifiedWindowsSerialRenumbering(scope, { volumeGuid: volume, previousDev: 7n, currentDev: 9n });
+			const source = inspectCandidate(sourcePath, "legacy");
+			const destination = inspectCandidate(destinationPath, "v2");
+			if ("code" in source || "code" in destination) throw new Error("Expected inspected receipt candidates");
+			expect(source.identity.dev).toBe(liveDev);
+			const oldSource = { ...source, identity: { ...source.identity, dev: oldDev } };
+			const receipt = receiptPathFor(scope, oldSource, "committed");
+			await fs.mkdir(path.dirname(receipt), { recursive: true });
+			await Bun.write(
+				receipt,
+				`${JSON.stringify({
+					schemaVersion: 2,
+					state: "committed",
+					policy: "copy-retain",
+					scope: scopeDigest(scope.platform, scope.canonicalCwd),
+					source: {
+						path: source.path,
+						sessionId: source.sessionId,
+						header: { id: source.sessionId, cwd: source.cwd },
+						identity: {
+							dev: oldDev.toString(),
+							ino: source.identity.ino.toString(),
+							size: source.identity.size,
+							mtimeNs: source.identity.mtimeNs.toString(),
+						},
+						sha256: source.identity.sha256,
+					},
+					destination: {
+						path: destination.path,
+						sessionId: destination.sessionId,
+						header: { id: destination.sessionId, cwd: destination.cwd },
+						identity: {
+							dev: oldDev.toString(),
+							ino: destination.identity.ino.toString(),
+							size: destination.identity.size,
+							mtimeNs: destination.identity.mtimeNs.toString(),
+						},
+						sha256: destination.identity.sha256,
+					},
+					artifactManifest: [],
+				})}\n`,
+			);
+			expect(receiptMatchStatus(receipt, source, destination, scope)).toBe("matched");
+			expect(receiptMatches(receipt, source, destination, scope)).toBe(true);
+			const listed = listManagedCandidates(scope);
+			expect(listed.kind).toBe("complete");
+			if (listed.kind !== "complete") return;
+			expect(listed.invalid).toEqual([]);
+			expect(
+				listed.owned.map(candidate => [candidate.provenance, candidate.path, candidate.migrationState]),
+			).toEqual([["v2", destinationPath, "migrated_v2"]]);
 		} finally {
 			fstat.mockRestore();
 			lstat.mockRestore();
