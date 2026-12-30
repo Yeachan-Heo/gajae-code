@@ -1224,7 +1224,7 @@ interface CommittedReceiptWindowsRebinding {
 	readonly volumeGuid: string;
 }
 
-function verifiedWindowsSerialTransition(
+export function verifiedWindowsSerialTransition(
 	scope: ManagedScope,
 	platform: NodeJS.Platform,
 	volumeGuid: string,

@@ -53,6 +53,7 @@ import {
 	validateBindingRaw,
 	validateExistingBinding,
 	verifiedWindowsSerialRenumberingsForScope,
+	verifiedWindowsSerialTransition,
 	verifyExistingManagedScopeDirectory,
 	withContentDigest,
 } from "../../sdk/session-readonly/scope";
@@ -7381,12 +7382,12 @@ function verifyWindowsSerialRebinding(
 	if (transcriptVolumeGuid !== scopeIdentity.volumeGuid) return "refused";
 	if (persistedVolumeGuid !== undefined)
 		return persistedVolumeGuid === scopeIdentity.volumeGuid ? "verified" : "refused";
-	const transitions = verifiedWindowsSerialRenumberingsForScope(scope);
-	return transitions.some(
-		transition =>
-			transition.volumeGuid === scopeIdentity.volumeGuid &&
-			canonicalPersistedDeviceId(transition.previousDev, platform) === persistedDev &&
-			canonicalPersistedDeviceId(transition.currentDev, platform) === liveDev,
+	return verifiedWindowsSerialTransition(
+		scope,
+		platform,
+		scopeIdentity.volumeGuid,
+		canonicalPersistedDeviceId(persistedDev, platform).toString(),
+		liveDev.toString(),
 	)
 		? "verified"
 		: "unverified_cold_start";
@@ -7483,9 +7484,19 @@ function candidateOperationHashes(
 	const legacy = legacyStableOperationName(source);
 	if (legacy !== undefined) hashes.add(legacy);
 	const liveDev = canonicalPersistedDeviceId(source.identity.dev, platform);
-	for (const transition of verifiedWindowsSerialRenumberingsForScope(scope)) {
-		if (canonicalPersistedDeviceId(transition.currentDev, platform) !== liveDev) continue;
-		addForDev(canonicalPersistedDeviceId(transition.previousDev, platform));
+	const transitions = verifiedWindowsSerialRenumberingsForScope(scope);
+	const reachable = new Set<bigint>([liveDev]);
+	const pending = [liveDev];
+	while (pending.length > 0) {
+		const current = pending.shift()!;
+		for (const transition of transitions) {
+			if (canonicalPersistedDeviceId(transition.currentDev, platform) !== current) continue;
+			const previous = canonicalPersistedDeviceId(transition.previousDev, platform);
+			if (reachable.has(previous)) continue;
+			reachable.add(previous);
+			addForDev(previous);
+			pending.push(previous);
+		}
 	}
 	return [...hashes];
 }
