@@ -2223,7 +2223,7 @@ async function runGcDiskArtifacts(input: {
 					record.action = "would_reclaim";
 					record.reason = "unreferenced_by_any_live_session";
 
-					if (prune) candidates.push({ record, stat });
+					if (prune || managedCwd !== undefined) candidates.push({ record, stat });
 				}
 				if (!candidates.length || !recheckRetention) continue;
 				const check = recheckRetention;
@@ -2256,12 +2256,15 @@ async function runGcDiskArtifacts(input: {
 				}
 				try {
 					const resolved = resolveManagedGcScopeForRead({ cwd: managedCwd, agentDir, sessionsRoot: surface.root });
+					// Both modes must verify the same scope before counting reclaimable bytes.
+					// Match only the direct project child; the profile's parent may be an alias.
 					if (
 						resolved.kind === "resolved" &&
-						resolved.scope.directoryPath === path.resolve(transcript.directory) &&
-						(await sweepUnjournaledGcArtifacts(resolved.scope, transcript.path, sweep))
-					)
-						continue;
+						path.relative(surface.root, transcript.directory) === resolved.scope.directoryName
+					) {
+						const canonical = path.join(resolved.scope.directoryPath, path.basename(transcript.path));
+						if (!prune || (await sweepUnjournaledGcArtifacts(resolved.scope, canonical, sweep))) continue;
+					}
 				} catch (error) {
 					errors.push({ surface: "artifacts", scope: directory, message: gcDiskErrorText(error) });
 				}

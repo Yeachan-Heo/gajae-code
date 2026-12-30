@@ -1529,7 +1529,11 @@ describe("owner-aware disk session retirement", () => {
 		).toEqual(first ? artifactPlan : undefined);
 	});
 
-	it("keeps prepared artifacts through 180-day dry-run and prune when the profile parent is aliased", async () => {
+	it.each([
+		"prepared",
+		"missing cwd",
+		"unprepared",
+	])("matches dry-run to prune when the profile parent is aliased (%s)", async mode => {
 		const fixture = makeFixture();
 		await backdate(fixture.transcriptPath, 90);
 		writeSession(fixture.scope, "newest-session", fixture.cwd);
@@ -1541,7 +1545,8 @@ describe("owner-aware disk session retirement", () => {
 		await Bun.write(marker, "", { mode: 0o600 });
 		await backdate(log, 90);
 		await backdate(marker, 90);
-		const prepared = await publishPrepared(fixture);
+		const prepared = mode === "prepared" ? await publishPrepared(fixture) : undefined;
+		if (mode === "missing cwd") fs.rmdirSync(fixture.cwd);
 		const alias = path.join(fixture.root, "profile-parent-alias");
 		fs.symlinkSync(fixture.root, alias, process.platform === "win32" ? "junction" : "dir");
 		const aliased = { ...fixture, agentDir: path.join(alias, "profile") };
@@ -1549,15 +1554,18 @@ describe("owner-aware disk session retirement", () => {
 		const journal = journalRecords(fixture.scope.directoryPath);
 		for (const prune of [false, true]) {
 			const report = await runGc(aliased, prune, 180);
-			for (const name of ["3.bash.log", ".artifact-id-9"])
-				expect(
-					report.surfaces.artifacts.records.find(record => record.id === `${fixture.sessionId}/${name}`),
-				).toMatchObject({ action: "keep" });
-			expect(snapshotTree(fixture.root)).toEqual(before);
+			const reclaim = mode === "unprepared";
+			const action = (name: string) =>
+				report.surfaces.artifacts.records.find(record => record.id === `${fixture.sessionId}/${name}`)?.action;
+			expect(action("3.bash.log")).toBe(reclaim ? (prune ? "reclaimed" : "would_reclaim") : "keep");
+			expect(action(".artifact-id-9")).toBe("keep");
+			if (prune && reclaim) expect(fs.existsSync(log)).toBe(false);
+			else expect(snapshotTree(fixture.root)).toEqual(before);
 			expect(journalRecords(fixture.scope.directoryPath)).toEqual(journal);
-			expect(await readManagedGcSessionRetirementReceiptReadOnly(fixture.scope, fixture.transcriptPath)).toEqual(
-				prepared.receipt,
-			);
+			if (prepared)
+				expect(await readManagedGcSessionRetirementReceiptReadOnly(fixture.scope, fixture.transcriptPath)).toEqual(
+					prepared.receipt,
+				);
 		}
 	});
 
