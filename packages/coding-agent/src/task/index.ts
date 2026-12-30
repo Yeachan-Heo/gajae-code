@@ -2618,13 +2618,21 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				};
 				let retainedPersistence: TaskArtifactPersistence = { effectiveArtifactsDir, parentArtifactManager };
 				const managedPersistence = parentArtifactManager?.getManagedStore()
-					? createManagedTaskPersistence(parentArtifactManager, task.id, () => {
-							this.#assertOwner();
-							retainedPersistence = this.#resolveAdmittedArtifactPersistence(retainedPersistence);
-							if (!retainedPersistence.parentArtifactManager)
-								throw new Error("Managed Task storage authority is unavailable");
-							return retainedPersistence.parentArtifactManager;
-						})
+					? createManagedTaskPersistence(
+							parentArtifactManager,
+							task.id,
+							() => {
+								this.#assertOwner();
+								retainedPersistence = this.#resolveAdmittedArtifactPersistence(retainedPersistence);
+								if (!retainedPersistence.parentArtifactManager)
+									throw new Error("Managed Task storage authority is unavailable");
+								return retainedPersistence.parentArtifactManager;
+							},
+							() => {
+								this.#assertOwner();
+								return this.#ownerSession.captureArtifactPublication?.();
+							},
+						)
 					: undefined;
 
 				const routingOutcome = routingByIndex.get(index);
@@ -3124,8 +3132,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 							const mergedBranchNames = new Set(
 								mergeResult.merged.filter(branchName => !mergeResult.failed.includes(branchName)),
 							);
-							// A commit already cherry-picked remains applied even if stash restoration
-							// conflicted or ownership was lost afterward; nested patches stay gated.
+							// A cherry-picked commit stays applied even when stash restoration
+							// conflicts or ownership is lost afterward. Nested patches remain
+							// gated until their own apply and verification proof succeeds.
 							mergedBranchesForPersistence = mergedBranchNames;
 							mergedBranchesForNestedPatches = restoreConflict ? new Set() : mergedBranchNames;
 							changesApplied = mergeResult.failed.length === 0 && !restoreConflict;
@@ -3137,11 +3146,41 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 										? `\n\nMerged ${mergeResult.merged.length} branch${mergeResult.merged.length === 1 ? "" : "es"}: ${mergeResult.merged.join(", ")}`
 										: "\n\nNo changes to apply.") + preservedPart;
 							} else {
-								const mergedPart =
-									mergeResult.merged.length > 0 ? `Merged: ${mergeResult.merged.join(", ")}.\n` : "";
-								const failedPart = `Failed: ${mergeResult.failed.join(", ")}.`;
-								const conflictPart = mergeResult.conflict ? `\nConflict: ${mergeResult.conflict}` : "";
-								mergeSummary = `\n\n<system-notification>Branch merge failed. ${mergedPart}${failedPart}${conflictPart}${preservedPart}\nUnmerged branches remain for manual resolution.</system-notification>`;
+								const summaryLines: string[] = [
+									mergeResult.failed.length === 0 && !mergeResult.conflict
+										? "Branch merge applied; stash restoration needs manual resolution."
+										: "Branch merge failed.",
+								];
+								if (mergeResult.merged.length > 0) {
+									summaryLines.push(`Merged: ${mergeResult.merged.join(", ")}.`);
+								}
+								if (mergeResult.failed.length > 0) {
+									summaryLines.push(`Failed: ${mergeResult.failed.join(", ")}.`);
+								}
+								if (mergeResult.conflict) summaryLines.push(`Conflict: ${mergeResult.conflict}`);
+								if (restoreConflict) {
+									summaryLines.push(`Stash restore conflict: ${restoreConflict}`);
+								}
+								const skippedNestedTaskIds = restoreConflict
+									? results
+											.filter(result =>
+												Boolean(
+													result.branchName &&
+														mergedBranchNames.has(result.branchName) &&
+														result.nestedPatches?.length,
+												),
+											)
+											.map(result => result.id)
+									: [];
+								if (skippedNestedTaskIds.length > 0) {
+									summaryLines.push(
+										`Nested repository patches not applied (recovery-only): ${skippedNestedTaskIds.join(", ")}.`,
+									);
+								}
+								if (mergeResult.failed.length > 0) {
+									summaryLines.push("Unmerged branches remain for manual resolution.");
+								}
+								mergeSummary = `\n\n<system-notification>${summaryLines.join("\n")}${preservedPart}</system-notification>`;
 							}
 						}
 
@@ -3155,14 +3194,17 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 								}
 								continue;
 							}
-							if (
+							const branchApplied = Boolean(
 								result.branchName &&
-								mergedBranchesForPersistence?.has(result.branchName) &&
-								result.exitCode === 0 &&
-								!result.error &&
-								!result.aborted &&
-								!result.paused
-							) {
+									mergedBranchesForPersistence?.has(result.branchName) &&
+									result.exitCode === 0 &&
+									!result.error &&
+									!result.aborted &&
+									!result.paused,
+							);
+							// A branch with nested patches is only fully applied after the nested
+							// block below applies and verifies them. Until then it stays recovery-only.
+							if (branchApplied && !result.nestedPatches?.length) {
 								result.persistence = {
 									outcome: "applied",
 									ownerWorktreeApplied: true,

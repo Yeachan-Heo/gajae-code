@@ -66,7 +66,7 @@ import type { AuthStorage } from "../session/auth-storage";
 import type { ClientBridge } from "../session/client-bridge";
 import { type HostSessionStorage, resolveConfiguredHostSessionStorageModule } from "../session/host-session-storage";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "../session/messages";
-import { SessionManager, type SessionMemoryMode } from "../session/session-manager";
+import { type SessionArtifactPublication, SessionManager, type SessionMemoryMode } from "../session/session-manager";
 import { FileSessionStorage, type SessionStorage } from "../session/session-storage";
 import { truncateTail } from "../session/streaming-output";
 import { isCanonicalGjcWorkflowSkillFilesystemAlias } from "../skill-state/canonical-skills";
@@ -496,11 +496,18 @@ export class ManagedTaskPersistence {
 	readonly #artifacts: ArtifactManager;
 	readonly #taskId: string;
 	readonly #getArtifacts: () => ArtifactManager;
+	readonly #publication?: () => SessionArtifactPublication | undefined;
 
-	constructor(artifacts: ArtifactManager, taskId: string, getArtifacts: () => ArtifactManager = () => artifacts) {
+	constructor(
+		artifacts: ArtifactManager,
+		taskId: string,
+		getArtifacts: () => ArtifactManager = () => artifacts,
+		publication?: () => SessionArtifactPublication | undefined,
+	) {
 		this.#artifacts = artifacts;
 		this.#taskId = validateAllocatedTaskId(taskId);
 		this.#getArtifacts = getArtifacts;
+		this.#publication = publication;
 		if (!artifacts.getManagedSubtreeRootAuthority())
 			throw new Error("Managed task persistence authority is unavailable");
 	}
@@ -548,23 +555,29 @@ export class ManagedTaskPersistence {
 	}
 
 	async publishOutput(rawOutput: string, metadata: Uint8Array): Promise<void> {
-		const artifacts = this.#getArtifacts();
-		artifacts.assertManagedBinding();
-		const assertPublicationOwner = () => {
-			const current = this.#getArtifacts();
-			if (current !== artifacts) throw new Error("Managed Task publication owner changed");
-			current.assertManagedBinding();
+		const publish = async () => {
+			const artifacts = this.#getArtifacts();
+			artifacts.assertManagedBinding();
+			const assertPublicationOwner = () => {
+				const current = this.#getArtifacts();
+				if (current !== artifacts) throw new Error("Managed Task publication owner changed");
+				current.assertManagedBinding();
+			};
+			await withArtifactManagerFinalizationTurn(artifacts, () => {
+				assertPublicationOwner();
+				return artifacts.publishManagedOutputGeneration(
+					`${this.#taskId}.md.selector.json`,
+					`${this.#taskId}.md`,
+					Buffer.from(rawOutput, "utf8"),
+					metadata,
+					{ assertPublicationOwner },
+				);
+			});
 		};
-		await withArtifactManagerFinalizationTurn(artifacts, () => {
-			assertPublicationOwner();
-			return artifacts.publishManagedOutputGeneration(
-				`${this.#taskId}.md.selector.json`,
-				`${this.#taskId}.md`,
-				Buffer.from(rawOutput, "utf8"),
-				metadata,
-				{ assertPublicationOwner },
-			);
-		});
+		const publication = this.#publication?.();
+		if (!publication) return publish();
+		if (!publication.withPublication) throw new Error("Managed Task publication authority is unavailable");
+		return publication.withPublication(publish);
 	}
 }
 
@@ -572,8 +585,9 @@ export function createManagedTaskPersistence(
 	artifacts: ArtifactManager,
 	taskId: string,
 	getArtifacts?: () => ArtifactManager,
+	publication?: () => SessionArtifactPublication | undefined,
 ): ManagedTaskPersistence {
-	return new ManagedTaskPersistence(artifacts, taskId, getArtifacts);
+	return new ManagedTaskPersistence(artifacts, taskId, getArtifacts, publication);
 }
 
 const MAX_REVIEW_FINDINGS_ARTIFACT_BYTES = 16 * 1024 * 1024;

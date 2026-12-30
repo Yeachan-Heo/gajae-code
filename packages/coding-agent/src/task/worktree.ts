@@ -707,8 +707,9 @@ export async function mergeTaskBranches(
 				}
 			} catch (err) {
 				// Restore conflicts mean the replayed changes clash with the user's
-				// uncommitted edits. Treat this as a merge failure, but never replace an
-				// existing partial-merge cancellation/conflict with only the restore error.
+				// uncommitted edits. Report them separately from branch application:
+				// cherry-picked commits stay in `merged` and never become `failed`.
+				// Only append to an existing partial-merge cancellation/conflict.
 				const detail =
 					err instanceof git.GitCommandError
 						? err.result.stderr.trim() || err.message
@@ -721,13 +722,7 @@ export async function mergeTaskBranches(
 					error: detail,
 					stashOid: stashEntry?.oid,
 				});
-				if (!conflictResult) {
-					conflictResult = {
-						merged,
-						failed: merged,
-						conflict: restoreConflict,
-					};
-				} else {
+				if (conflictResult) {
 					conflictResult.conflict = conflictResult.conflict
 						? `${conflictResult.conflict}\n${restoreConflict}`
 						: restoreConflict;

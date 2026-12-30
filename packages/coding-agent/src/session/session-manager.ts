@@ -3626,7 +3626,18 @@ export type SessionArtifactPublication = {
 	(content: string, toolType: string): Promise<string | undefined>;
 	/** Wait until any pending native cwd move has proved commit or rollback. */
 	awaitMoveSettlement?: () => Promise<void>;
+	/** Run a delegated managed publication under this publication owner and move barrier. */
+	withPublication?: <T>(operation: () => Promise<T>) => Promise<T>;
 };
+
+interface SessionArtifactPublicationOwner {
+	lifecycle: symbol;
+	sessionId: string;
+	sessionFile: string | undefined;
+	moveEpoch: number;
+	identityGeneration: number;
+	ownerToken: symbol;
+}
 
 export type SessionArtifactCapability = Readonly<
 	Pick<SessionManager, "allocateArtifactPath" | "saveArtifact" | "putBlob" | "captureArtifactPublication">
@@ -24275,8 +24286,10 @@ export class SessionManager {
 	 */
 	async allocateArtifactPath(toolType: string): Promise<{ id?: string; path?: string }> {
 		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
+		const publicationOwner = this.#captureArtifactPublicationOwner();
 		await this.#enterArtifactPublication();
 		try {
+			this.#assertArtifactPublicationOwner(publicationOwner);
 			const manager = this.#getOrCreateArtifactManager();
 			if (!manager || manager.getManagedStore() || manager.getAttemptId() !== undefined) return {};
 			const token = this.#syncArtifactLifecycle();
@@ -24300,8 +24313,10 @@ export class SessionManager {
 	 */
 	async saveArtifact(content: string, toolType: string): Promise<string | undefined> {
 		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
+		const publicationOwner = this.#captureArtifactPublicationOwner();
 		await this.#enterArtifactPublication();
 		try {
+			this.#assertArtifactPublicationOwner(publicationOwner);
 			return await this.#saveArtifactAdmitted(content, toolType);
 		} finally {
 			this.#leaveArtifactPublication();
@@ -24329,46 +24344,66 @@ export class SessionManager {
 		return id;
 	}
 
+	#captureArtifactPublicationOwner(): SessionArtifactPublicationOwner {
+		return {
+			lifecycle: this.#syncArtifactLifecycle(),
+			sessionId: this.#sessionId,
+			sessionFile: this.#sessionFile,
+			moveEpoch: this.#movePublicationEpoch,
+			identityGeneration: this.getSessionIdentityGeneration(),
+			ownerToken: this.#artifactOwnerToken,
+		};
+	}
+
+	#assertArtifactPublicationOwner(captured: SessionArtifactPublicationOwner, manager?: ArtifactManager | null): void {
+		this.#assertArtifactOpen();
+		if (
+			captured.moveEpoch !== this.#movePublicationEpoch &&
+			captured.sessionId === this.#sessionId &&
+			captured.identityGeneration === this.getSessionIdentityGeneration() &&
+			captured.ownerToken === this.#artifactOwnerToken
+		)
+			return;
+		if (
+			captured.lifecycle !== this.#syncArtifactLifecycle() ||
+			captured.sessionId !== this.#sessionId ||
+			captured.sessionFile !== this.#sessionFile
+		)
+			throw new Error("Session artifact continuation is no longer authorized.");
+		if (manager)
+			this.#assertArtifactContinuation(captured.lifecycle, captured.sessionId, captured.sessionFile, manager);
+	}
+
 	/** Capture artifact publication authority for one session lifecycle. */
 	captureArtifactPublication(): SessionArtifactPublication {
 		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
 		this.#assertArtifactOpen();
-		const lifecycle = this.#syncArtifactLifecycle();
-		const sessionId = this.#sessionId;
-		const sessionFile = this.#sessionFile;
-		const moveEpoch = this.#movePublicationEpoch;
-		const identityGeneration = this.getSessionIdentityGeneration();
-		const ownerToken = this.#artifactOwnerToken;
+		const owner = this.#captureArtifactPublicationOwner();
 		const manager = this.#getOrCreateArtifactManager() ?? this.#ephemeralArtifactManager;
 		if (manager && !this.#artifactPublicationBarrier)
-			this.#assertArtifactContinuation(lifecycle, sessionId, sessionFile, manager);
+			this.#assertArtifactContinuation(owner.lifecycle, owner.sessionId, owner.sessionFile, manager);
 
 		const publication: SessionArtifactPublication = async (content, toolType) => {
 			if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
 			await this.#enterArtifactPublication();
 			try {
-				this.#assertArtifactOpen();
-				if (
-					moveEpoch !== this.#movePublicationEpoch &&
-					sessionId === this.#sessionId &&
-					identityGeneration === this.getSessionIdentityGeneration() &&
-					ownerToken === this.#artifactOwnerToken
-				) {
-					return await this.#saveArtifactAdmitted(content, toolType);
-				}
-				if (
-					lifecycle !== this.#syncArtifactLifecycle() ||
-					sessionId !== this.#sessionId ||
-					sessionFile !== this.#sessionFile
-				)
-					throw new Error("Session artifact continuation is no longer authorized.");
-				if (manager) this.#assertArtifactContinuation(lifecycle, sessionId, sessionFile, manager);
+				this.#assertArtifactPublicationOwner(owner, manager);
 				return await this.#saveArtifactAdmitted(content, toolType);
 			} finally {
 				this.#leaveArtifactPublication();
 			}
 		};
 		publication.awaitMoveSettlement = () => this.#awaitMovePublicationSettlement();
+		publication.withPublication = async <T>(operation: () => Promise<T>): Promise<T> => {
+			if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
+			await this.#enterArtifactPublication();
+			try {
+				this.#assertArtifactPublicationOwner(owner, manager);
+				return await operation();
+			} finally {
+				this.#leaveArtifactPublication();
+			}
+		};
 		return publication;
 	}
 

@@ -19,6 +19,7 @@ import { ArtifactManager } from "../src/session/artifacts";
 import { AuthStorage } from "../src/session/auth-storage";
 import { ManagedSessionDescendantStore } from "../src/session/internal/managed-session-storage";
 import { SessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
+import { ManagedTaskPersistence } from "../src/task/executor";
 import type { TaskParams } from "../src/task/types";
 
 const PROVIDER = "sdk-task-move-fixture";
@@ -71,6 +72,16 @@ async function countFilesContaining(dir: string, needle: string): Promise<number
 			const contents = await fs.readFile(entryPath).catch(() => undefined);
 			if (contents?.includes(needle)) count += 1;
 		}
+	}
+	return count;
+}
+
+async function countFilesNamed(dir: string, name: string): Promise<number> {
+	let count = 0;
+	for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+		const entryPath = path.join(dir, entry.name);
+		if (entry.isDirectory()) count += await countFilesNamed(entryPath, name);
+		else if (entry.isFile() && entry.name === name) count += 1;
 	}
 	return count;
 }
@@ -1534,6 +1545,246 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			await harness.dispose();
 		}
 	}, 60_000);
+
+	it("serializes managed Task publication behind the move rewrite fence and publishes into the destination store", async () => {
+		const publishReached = Promise.withResolvers<void>();
+		const allowPublish = Promise.withResolvers<void>();
+		const taskMarker = "managed-task-commit-marker-7f6b";
+		const harness = await createHarness(async context => {
+			const label = assignmentLabel(context);
+			if (!label) return stopReply("Parent notification received.");
+			return {
+				content: [
+					{
+						type: "toolCall",
+						id: `${label}-yield`,
+						name: "yield",
+						arguments: { result: { data: { completed: true, task: taskMarker } } },
+					},
+				],
+				stopReason: "toolUse",
+			};
+		});
+		const previousDir = getAgentDir();
+		const previousRewriteFence = SessionManagerTestHooks.beforeRewriteFence;
+		const parent = harness.session.sessionManager;
+		const file = parent.getSessionFile();
+		if (!file) throw new Error("Expected a managed transcript file");
+		const rewriteEntered = Promise.withResolvers<void>();
+		const releaseRewrite = Promise.withResolvers<void>();
+		const originalPublish = ManagedTaskPersistence.prototype.publishOutput;
+		const publishSpy = vi.spyOn(ManagedTaskPersistence.prototype, "publishOutput").mockImplementation(async function (
+			this: ManagedTaskPersistence,
+			rawOutput: string,
+			metadata: Uint8Array,
+		) {
+			publishReached.resolve();
+			await allowPublish.promise;
+			return originalPublish.call(this, rawOutput, metadata);
+		});
+		let paused = false;
+		try {
+			setAgentDir(harness.root);
+			const jobId = await admit(harness, "managed-task-move-commit", [task("A-first")]);
+			await publishReached.promise;
+			const running = recordFor(harness.manager, "A-first");
+			if (!running) throw new Error("Expected the admitted managed Task record");
+			const subagentId = running.subagentId;
+			const job = harness.manager.getJob(jobId);
+			if (!job) throw new Error("Expected the admitted managed Task job");
+			let jobSettled = false;
+			const observedJob = job.promise.then(() => {
+				jobSettled = true;
+			});
+			SessionManagerTestHooks.beforeRewriteFence = async () => {
+				if (paused || !parent.hasPendingCwdMove()) return;
+				paused = true;
+				rewriteEntered.resolve();
+				await releaseRewrite.promise;
+			};
+			const moving = parent.moveTo(harness.cwdB);
+			await rewriteEntered.promise;
+			expect(parent.hasPendingCwdMove()).toBe(true);
+			allowPublish.resolve();
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(jobSettled).toBe(false);
+			expect(await countFilesNamed(harness.root, `${subagentId}.md.selector.json`)).toBe(0);
+			releaseRewrite.resolve();
+			await expect(moving).resolves.toBeUndefined();
+			await observedJob;
+			expect(jobSettled).toBe(true);
+			expect(parent.getCwd()).toBe(harness.cwdB);
+			expect(parent.getSessionFile()).not.toBe(file);
+			const completed = recordFor(harness.manager, "A-first");
+			expect(completed?.status).toBe("completed");
+			const store = parent.getArtifactManager()?.getManagedStore();
+			if (!store) throw new Error("Expected the destination managed store");
+			expect(store.readExpected(`${subagentId}.md.selector.json`)).not.toBeNull();
+			const read = harness.session.getToolByName("read");
+			if (!read) throw new Error("Expected guarded SDK read tool");
+			const persisted = await read.execute(`read-${subagentId}`, { path: `agent://${subagentId}` });
+			const text = persisted.content
+				.filter(block => block.type === "text")
+				.map(block => block.text)
+				.join("\n");
+			expect(text).toContain(taskMarker);
+			expect(await countFilesNamed(harness.root, `${subagentId}.md.selector.json`)).toBe(1);
+		} finally {
+			allowPublish.resolve();
+			releaseRewrite.resolve();
+			publishSpy.mockRestore();
+			SessionManagerTestHooks.beforeRewriteFence = previousRewriteFence;
+			setAgentDir(previousDir);
+			await harness.dispose();
+		}
+	}, 60_000);
+
+	it("serializes managed Task publication behind a failed move rewrite and publishes into the restored source store", async () => {
+		const publishReached = Promise.withResolvers<void>();
+		const allowPublish = Promise.withResolvers<void>();
+		const taskMarker = "managed-task-rollback-marker-2c41";
+		const harness = await createHarness(async context => {
+			const label = assignmentLabel(context);
+			if (!label) return stopReply("Parent notification received.");
+			return {
+				content: [
+					{
+						type: "toolCall",
+						id: `${label}-yield`,
+						name: "yield",
+						arguments: { result: { data: { completed: true, task: taskMarker } } },
+					},
+				],
+				stopReason: "toolUse",
+			};
+		});
+		const previousDir = getAgentDir();
+		const previousRewriteFence = SessionManagerTestHooks.beforeRewriteFence;
+		const parent = harness.session.sessionManager;
+		const file = parent.getSessionFile();
+		if (!file) throw new Error("Expected a managed transcript file");
+		const rewriteEntered = Promise.withResolvers<void>();
+		const releaseRewrite = Promise.withResolvers<void>();
+		const originalPublish = ManagedTaskPersistence.prototype.publishOutput;
+		const publishSpy = vi.spyOn(ManagedTaskPersistence.prototype, "publishOutput").mockImplementation(async function (
+			this: ManagedTaskPersistence,
+			rawOutput: string,
+			metadata: Uint8Array,
+		) {
+			publishReached.resolve();
+			await allowPublish.promise;
+			return originalPublish.call(this, rawOutput, metadata);
+		});
+		let paused = false;
+		try {
+			setAgentDir(harness.root);
+			const jobId = await admit(harness, "managed-task-move-rollback", [task("A-first")]);
+			await publishReached.promise;
+			const running = recordFor(harness.manager, "A-first");
+			if (!running) throw new Error("Expected the admitted managed Task record");
+			const subagentId = running.subagentId;
+			const job = harness.manager.getJob(jobId);
+			if (!job) throw new Error("Expected the admitted managed Task job");
+			let jobSettled = false;
+			const observedJob = job.promise.then(() => {
+				jobSettled = true;
+			});
+			SessionManagerTestHooks.beforeRewriteFence = async () => {
+				if (paused || !parent.hasPendingCwdMove()) return;
+				paused = true;
+				rewriteEntered.resolve();
+				await releaseRewrite.promise;
+				throw new Error("managed task settlement rewrite rejected");
+			};
+			const moving = parent.moveTo(harness.cwdB);
+			await rewriteEntered.promise;
+			expect(parent.hasPendingCwdMove()).toBe(true);
+			allowPublish.resolve();
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(jobSettled).toBe(false);
+			expect(await countFilesNamed(harness.root, `${subagentId}.md.selector.json`)).toBe(0);
+			releaseRewrite.resolve();
+			await expect(moving).rejects.toThrow("managed task settlement rewrite rejected");
+			await observedJob;
+			expect(jobSettled).toBe(true);
+			expect(parent.getCwd()).toBe(harness.cwdA);
+			expect(parent.getSessionFile()).toBe(file);
+			expect(parent.requiresMoveRecovery()).toBe(false);
+			const completed = recordFor(harness.manager, "A-first");
+			expect(completed?.status).toBe("completed");
+			const store = parent.getArtifactManager()?.getManagedStore();
+			if (!store) throw new Error("Expected the restored source managed store");
+			expect(store.readExpected(`${subagentId}.md.selector.json`)).not.toBeNull();
+			const read = harness.session.getToolByName("read");
+			if (!read) throw new Error("Expected guarded SDK read tool");
+			const persisted = await read.execute(`read-${subagentId}`, { path: `agent://${subagentId}` });
+			const text = persisted.content
+				.filter(block => block.type === "text")
+				.map(block => block.text)
+				.join("\n");
+			expect(text).toContain(taskMarker);
+			expect(await countFilesNamed(harness.root, `${subagentId}.md.selector.json`)).toBe(1);
+		} finally {
+			allowPublish.resolve();
+			releaseRewrite.resolve();
+			publishSpy.mockRestore();
+			SessionManagerTestHooks.beforeRewriteFence = previousRewriteFence;
+			setAgentDir(previousDir);
+			await harness.dispose();
+		}
+	}, 60_000);
+
+	it("enforces the artifact owner custody guard before the first await across store adoption and release", async () => {
+		const harness = await createHarness(async () => stopReply("unused"), "explicit");
+		const previousDir = getAgentDir();
+		const parent = harness.session.sessionManager;
+		const first = new ArtifactManager(path.join(harness.root, "custody-first"));
+		const second = new ArtifactManager(path.join(harness.root, "custody-second"));
+		const third = new ArtifactManager(path.join(harness.root, "custody-third"));
+		try {
+			setAgentDir(harness.root);
+			parent.adoptArtifactManager(first);
+			const releaseMarker = "custody-release-marker";
+			const releaseSave = parent.saveArtifact(releaseMarker, "sdk");
+			const releaseAllocation = parent.allocateArtifactPath("sdk");
+			parent.releaseArtifactManager(first);
+			for (const result of await Promise.allSettled([releaseSave, releaseAllocation])) {
+				expect(result.status).toBe("rejected");
+				if (result.status === "rejected")
+					expect(result.reason.message).toContain("Session artifact continuation is no longer authorized.");
+			}
+			expect(await countFilesContaining(harness.root, releaseMarker)).toBe(0);
+
+			parent.adoptArtifactManager(first);
+			const adoptMarker = "custody-adopt-marker";
+			const adoptSave = parent.saveArtifact(adoptMarker, "sdk");
+			const adoptAllocation = parent.allocateArtifactPath("sdk");
+			parent.adoptArtifactManager(second);
+			for (const result of await Promise.allSettled([adoptSave, adoptAllocation])) {
+				expect(result.status).toBe("rejected");
+				if (result.status === "rejected")
+					expect(result.reason.message).toContain("Session artifact continuation is no longer authorized.");
+			}
+			expect(await countFilesContaining(harness.root, adoptMarker)).toBe(0);
+
+			const formatMarker = "custody-format-marker";
+			const longResult = `${formatMarker}\n${"x".repeat(16_384)}`;
+			const formatting = formatAsyncResultForFollowUp(parent, longResult, true);
+			parent.adoptArtifactManager(third);
+			const formatted = await formatting;
+			expect(formatted).toContain("[Completion output storage unavailable; only the preview is available here.]");
+			expect(formatted).not.toContain("artifact://");
+			expect(await countFilesContaining(harness.root, formatMarker)).toBe(0);
+		} finally {
+			parent.releaseArtifactManager(first);
+			parent.releaseArtifactManager(second);
+			parent.releaseArtifactManager(third);
+			setAgentDir(previousDir);
+			await harness.dispose();
+		}
+	}, 30_000);
 
 	it("rebinds an adopted managed store for read and write after a failed move physical rollback", async () => {
 		const harness = await createHarness(async () => stopReply("unused"), "managed");

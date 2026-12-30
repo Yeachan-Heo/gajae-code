@@ -422,7 +422,7 @@ describe("isolated task persistence recovery", () => {
 		expect(resultText).toContain("local://subagents/");
 	});
 
-	it("keeps stash-pop-conflicted merged branches recovery-only", async () => {
+	it("stash custody guard: keeps a restore-only conflict separate from an applied branch commit", async () => {
 		mockIsolation();
 		vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(makeResult("StashConflict", 0));
 		const branchName = "gjc/task/StashConflict";
@@ -433,14 +433,49 @@ describe("isolated task persistence recovery", () => {
 		});
 		vi.spyOn(worktreeModule, "mergeTaskBranches").mockResolvedValue({
 			merged: [branchName],
-			failed: [branchName],
-			conflict: "stash pop: conflict with owner changes",
+			failed: [],
+			restoreConflict:
+				"stash restore: cherry-picked changes conflict with uncommitted edits. Run `git stash apply --index abc` and resolve manually.",
+			stashPreserved: { oid: "a".repeat(40), message: "gjc-task-merge" },
 		});
 
 		const resultText = await runTask(await TaskTool.create(createSession("branch")), [task("StashConflict")]);
 
-		expect(resultText).toContain("merge failed");
+		expect(resultText).toContain("changes persisted to the owner worktree");
+		expect(resultText).toContain(`Merged: ${branchName}.`);
+		expect(resultText).toContain("Stash restore conflict:");
+		expect(resultText).not.toContain("changes were not persisted to the owner worktree");
+		expect(resultText).not.toContain("Branch merge failed");
+	});
+
+	it("nested patch custody guard: keeps merged commit, unapplied nested patches, and stash restore conflict distinct", async () => {
+		mockIsolation();
+		vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(makeResult("NestedRestoreConflict", 0));
+		const branchName = "gjc/task/NestedRestoreConflict";
+		const nestedPatches = [{ relativePath: "vendor/nested", patch: "nested patch" }];
+		vi.spyOn(worktreeModule, "commitToBranch").mockResolvedValue({ branchName, nestedPatches });
+		vi.spyOn(worktreeModule, "captureDeltaPatch").mockResolvedValue({
+			rootPatch: "root patch",
+			nestedPatches,
+		});
+		const applyNested = vi.spyOn(worktreeModule, "applyNestedPatches").mockResolvedValue();
+		vi.spyOn(worktreeModule, "verifyNestedPatchesApplied").mockResolvedValue(true);
+		vi.spyOn(worktreeModule, "mergeTaskBranches").mockResolvedValue({
+			merged: [branchName],
+			failed: [],
+			restoreConflict:
+				"stash restore: cherry-picked changes conflict with uncommitted edits. Run `git stash apply --index abc` and resolve manually.",
+			stashPreserved: { oid: "a".repeat(40), message: "gjc-task-merge" },
+		});
+
+		const resultText = await runTask(await TaskTool.create(createSession("branch")), [task("NestedRestoreConflict")]);
+
+		expect(applyNested).not.toHaveBeenCalled();
+		expect(resultText).toContain(`Merged: ${branchName}.`);
+		expect(resultText).toContain("Stash restore conflict:");
+		expect(resultText).toContain("Nested repository patches not applied (recovery-only): NestedRestoreConflict.");
 		expect(resultText).toContain("changes were not persisted to the owner worktree");
+		expect(resultText).not.toContain("changes persisted to the owner worktree");
 		expect(resultText).toContain("local://subagents/");
 	});
 

@@ -364,6 +364,32 @@ describe("worktree isolation helpers", () => {
 		expect(await fs.readdir(repo)).not.toContain("second.txt");
 	});
 
+	it("custody guard: keeps a cherry-picked branch merged when only stash restoration conflicts", async () => {
+		const { baseBranch, repo } = await createGitRepo();
+		await runGit(repo, ["checkout", "-b", "task/restore-only"]);
+		await fs.writeFile(path.join(repo, "merged.txt"), "task branch change\n");
+		await fs.writeFile(path.join(repo, "first.txt"), "applied\n");
+		await runGit(repo, ["add", "merged.txt", "first.txt"]);
+		await runGit(repo, ["commit", "-m", "restore-only task"]);
+		await runGit(repo, ["checkout", baseBranch]);
+		await fs.writeFile(path.join(repo, "merged.txt"), "local uncommitted\n");
+
+		const result = await mergeTaskBranches(repo, [{ branchName: "task/restore-only", taskId: "restore-only" }]);
+
+		expect(result.merged).toEqual(["task/restore-only"]);
+		expect(result.failed).toEqual([]);
+		expect(result.conflict).toBeUndefined();
+		expect(result.restoreConflict).toContain("stash restore");
+		const stashEntries = (await runGit(repo, ["stash", "list", "--format=%H %s"])).split("\n");
+		const ourEntries = stashEntries.filter(line => line.includes("gjc-task-merge"));
+		expect(ourEntries).toHaveLength(1);
+		const ourOid = ourEntries[0]!.split(" ")[0]!;
+		expect(result.stashPreserved?.oid).toBe(ourOid);
+		expect(await runGit(repo, ["show", "HEAD:first.txt"])).toBe("applied");
+		expect(await runGit(repo, ["status", "--porcelain=v1"])).toContain("UU merged.txt");
+		expect(await fs.readFile(path.join(repo, "merged.txt"), "utf8")).toContain("<<<<<<<");
+	});
+
 	it("does not pop an unrelated pre-existing stash when the working tree is clean", async () => {
 		const { repo } = await createGitRepo();
 		await fs.writeFile(path.join(repo, "preexisting.txt"), "user stash\n");
