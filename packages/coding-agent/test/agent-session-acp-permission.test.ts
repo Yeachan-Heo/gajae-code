@@ -15,6 +15,7 @@ import { EditTool } from "@gajae-code/coding-agent/edit";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@gajae-code/coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@gajae-code/coding-agent/extensibility/extensions/runner";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
+import { ArtifactManager } from "@gajae-code/coding-agent/session/artifacts";
 import type {
 	ClientBridge,
 	ClientBridgePermissionOutcome,
@@ -219,6 +220,29 @@ it("permission providers conflict in either direction but filesystem bridges rem
 	session.setSdkPermissionProvider(undefined);
 	session.setClientBridge(makeBridge({ outcome: "cancelled" }));
 	expect(() => session!.setSdkPermissionProvider(provider)).toThrow("ACP permission provider");
+});
+
+it.each(["adopt", "release"])("blocks permission-approved execution after store %s", async change => {
+	const bash = makeFakeTool("bash");
+	session = await createSession([bash]);
+	const manager = session.sessionManager;
+	const external = new ArtifactManager(tempDir.path());
+	if (change === "release") manager.adoptArtifactManager(external);
+	const started = Promise.withResolvers<void>();
+	const decision = Promise.withResolvers<ClientBridgePermissionOutcome>();
+	session.setSdkPermissionProvider(() => {
+		started.resolve();
+		return decision.promise;
+	});
+	await session.setActiveToolsByName(["bash"]);
+	const tool = session.agent.state.tools.find(candidate => candidate.name === "bash")!;
+	const execution = tool.execute("call", { command: "echo hi" }, undefined, undefined as never, undefined as never);
+	await Promise.race([started.promise, execution]);
+	if (change === "adopt") manager.adoptArtifactManager(external);
+	else manager.releaseArtifactManager(external);
+	decision.resolve({ outcome: "selected", optionId: "allow_once" });
+	await expect(execution).rejects.toThrow("Tool session owner changed");
+	expect(bash.executeCalls).toBe(0);
 });
 
 it("retained tool wrappers use the current SDK permission provider", async () => {

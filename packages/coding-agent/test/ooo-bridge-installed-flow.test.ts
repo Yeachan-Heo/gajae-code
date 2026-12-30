@@ -59,7 +59,7 @@ describe("installed ooo bridge flow", () => {
 			loaded.extensions,
 			loaded.runtime,
 			"/tmp/ooo-installed-flow",
-			{} as never,
+			SessionManager.inMemory("/tmp/ooo-installed-flow"),
 			{} as never,
 		);
 		const visibleMessages: AgentMessage[] = [];
@@ -133,7 +133,7 @@ describe("installed ooo bridge flow", () => {
 			loaded.extensions,
 			loaded.runtime,
 			"/tmp/ooo-startup-overlap",
-			{} as never,
+			SessionManager.inMemory("/tmp/ooo-startup-overlap"),
 			{} as never,
 		);
 		const editor = { getText: () => "" } as InteractiveModeContext["editor"];
@@ -215,18 +215,18 @@ describe("installed ooo bridge flow", () => {
 		const disconnectSpy = vi.spyOn(runtimeMcpModule, "disconnectServer").mockResolvedValue();
 		const examplePath = path.resolve(import.meta.dirname, "../examples/extensions/ooo-bridge.ts");
 		const loaded = await loadExtensions([examplePath], "/tmp/ooo-session-controls");
-		const runner = new ExtensionRunner(
-			loaded.extensions,
-			loaded.runtime,
-			"/tmp/ooo-session-controls",
-			{} as never,
-			{} as never,
-		);
 		const authStorage = await AuthStorage.create(":memory:");
 		const modelRegistry = new ModelRegistry(authStorage);
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected bundled model");
 		const sessionManager = SessionManager.inMemory("/tmp/ooo-session-controls");
+		const runner = new ExtensionRunner(
+			loaded.extensions,
+			loaded.runtime,
+			sessionManager.getCwd(),
+			sessionManager,
+			modelRegistry,
+		);
 		const settings = Settings.isolated();
 		const session = new AgentSession({
 			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
@@ -345,11 +345,11 @@ describe("installed ooo bridge flow", () => {
 		const disconnectSpy = vi.spyOn(runtimeMcpModule, "disconnectServer").mockResolvedValue();
 		const loaded = await loadExtensions([bridgeFile], cwd);
 		expect(loaded.errors).toEqual([]);
-		const runner = new ExtensionRunner(loaded.extensions, loaded.runtime, cwd, {} as never, {} as never);
 		const authStorage = await AuthStorage.create(":memory:");
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected bundled model");
 		const sessionManager = SessionManager.inMemory(cwd);
+		const runner = new ExtensionRunner(loaded.extensions, loaded.runtime, cwd, sessionManager, {} as never);
 		const settings = Settings.isolated();
 		const session = new AgentSession({
 			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),

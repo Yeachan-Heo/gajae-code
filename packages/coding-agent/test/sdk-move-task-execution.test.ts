@@ -10,6 +10,7 @@ import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import { createAgentSession } from "../src/sdk";
 import type { AgentSession } from "../src/session/agent-session";
+import { ArtifactManager } from "../src/session/artifacts";
 import { AuthStorage } from "../src/session/auth-storage";
 import { SessionManager } from "../src/session/session-manager";
 import type { TaskParams } from "../src/task/types";
@@ -252,6 +253,28 @@ function recordFor(manager: AsyncJobManager, label: TaskLabel) {
 }
 
 describe("public SDK Task execution retains its admitted workspace across move", () => {
+	it("allocates Task numbers from an adopted store without a session artifact path", async () => {
+		const harness = await createHarness(async context => {
+			const label = assignmentLabel(context);
+			return label ? yieldCall(label) : stopReply("Parent notification received.");
+		});
+		const parent = harness.session.sessionManager;
+		const store = new ArtifactManager(path.join(harness.root, "adopted"));
+		try {
+			const existing = path.join(store.dir, "0-A-first.md");
+			await Bun.write(existing, "prior result");
+			parent.adoptArtifactManager(store);
+			expect(parent.getArtifactsDir()).toBeNull();
+			const id = await admit(harness, "adopted-task", [task("A-first")]);
+			await harness.manager.getJob(id)?.promise;
+			expect(recordFor(harness.manager, "A-first")?.subagentId).toBe("1-A-first");
+			expect(await Bun.file(existing).text()).toBe("prior result");
+		} finally {
+			parent.releaseArtifactManager(store);
+			await harness.dispose();
+		}
+	}, 30_000);
+
 	it("refuses to move an explicit session with a live path-backed Task until its writes settle", async () => {
 		const entered = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();

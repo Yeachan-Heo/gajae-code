@@ -847,9 +847,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	 */
 	async #ensureSessionLifetimeArtifacts(): Promise<{ dir: string; manager: ArtifactManager } | null> {
 		const state = sessionLifetimeArtifactsState(this.#ownerSession, this.#assertOwner);
-		if (state.authorized && state.dir && state.manager) {
-			return { dir: state.dir, manager: state.manager };
-		}
+		if (state.authorized) return this.#sharedArtifactStore();
 		if (this.session.ensureArtifactManager) {
 			const manager = await this.session.ensureArtifactManager();
 			this.#assertOwner();
@@ -924,30 +922,48 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		owned: boolean,
 		adoptIntoSessionOwner: boolean,
 	): Promise<boolean> {
-		if (state.authorized) return true;
+		if (state.authorized) return this.#sharedArtifactStore()?.manager === manager;
 		state.originalGetArtifactsDir = this.#ownerSession.getArtifactsDir;
 		state.originalGetAuthorizedArtifactsDirs = this.#ownerSession.getAuthorizedArtifactsDirs;
 		state.originalGetArtifactManager = this.#ownerSession.getArtifactManager;
 		state.originalIsArtifactManagerAuthorized = this.#ownerSession.isArtifactManagerAuthorized;
 		state.originalAgentOutputManager = this.#ownerSession.agentOutputManager;
 
-		state.installedGetArtifactsDir = () => state.originalGetArtifactsDir?.call(this.#ownerSession) ?? dir;
-		state.installedGetAuthorizedArtifactsDirs = () => {
-			const dirs: string[] = [];
-			const add = (candidate: string | null | undefined) => {
-				if (!candidate) return;
-				const normalized = path.resolve(candidate);
-				if (!dirs.includes(normalized)) dirs.push(normalized);
+		// ensureArtifactManager supplies live SDK accessors. Never pin them to
+		// the first Task's store. Only install a facade for a Task-created root.
+		if (adoptIntoSessionOwner) {
+			let withdrawn = false;
+			const useFallback = () => {
+				if (withdrawn) return false;
+				const current = state.originalGetArtifactManager?.call(this.#ownerSession);
+				if (
+					current &&
+					(current === manager ||
+						state.originalIsArtifactManagerAuthorized?.call(this.#ownerSession, current) === true)
+				)
+					withdrawn = true;
+				return !withdrawn;
 			};
-			for (const authorized of state.originalGetAuthorizedArtifactsDirs?.call(this.#ownerSession) ?? [])
-				add(authorized);
-			add(dir);
-			return dirs;
-		};
-		state.installedGetArtifactManager = () => manager;
-		state.installedIsArtifactManagerAuthorized = candidate =>
-			candidate === manager ||
-			state.originalIsArtifactManagerAuthorized?.call(this.#ownerSession, candidate) === true;
+			state.installedGetArtifactsDir = () =>
+				state.originalGetArtifactsDir?.call(this.#ownerSession) ?? (useFallback() ? dir : null);
+			state.installedGetAuthorizedArtifactsDirs = () => {
+				const dirs: string[] = [];
+				const add = (candidate: string | null | undefined) => {
+					if (!candidate) return;
+					const normalized = path.resolve(candidate);
+					if (!dirs.includes(normalized)) dirs.push(normalized);
+				};
+				for (const authorized of state.originalGetAuthorizedArtifactsDirs?.call(this.#ownerSession) ?? [])
+					add(authorized);
+				if (useFallback()) add(dir);
+				return dirs;
+			};
+			state.installedGetArtifactManager = () =>
+				useFallback() ? manager : (state.originalGetArtifactManager?.call(this.#ownerSession) ?? null);
+			state.installedIsArtifactManagerAuthorized = candidate =>
+				(candidate === manager && useFallback()) ||
+				state.originalIsArtifactManagerAuthorized?.call(this.#ownerSession, candidate) === true;
+		}
 		if (owned || !this.#ownerSession.agentOutputManager) {
 			state.installedAgentOutputManager = new AgentOutputManager(
 				() => this.#ownerSession.getArtifactsDir?.() ?? null,
@@ -961,7 +977,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		let cleanupRan = false;
 		const cleanup = async () => {
 			cleanupRan = true;
-			this.#ownerSession.releaseArtifactManager?.(manager);
+			if (adoptIntoSessionOwner) this.#ownerSession.releaseArtifactManager?.(manager);
 			if (this.#ownerSession.getArtifactsDir === state.installedGetArtifactsDir)
 				this.#ownerSession.getArtifactsDir = state.originalGetArtifactsDir;
 			if (this.#ownerSession.getAuthorizedArtifactsDirs === state.installedGetAuthorizedArtifactsDirs)
@@ -1016,10 +1032,12 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		}
 
 		state.authorized = true;
-		this.#ownerSession.getArtifactsDir = state.installedGetArtifactsDir;
-		this.#ownerSession.getAuthorizedArtifactsDirs = state.installedGetAuthorizedArtifactsDirs;
-		this.#ownerSession.getArtifactManager = state.installedGetArtifactManager;
-		this.#ownerSession.isArtifactManagerAuthorized = state.installedIsArtifactManagerAuthorized;
+		if (adoptIntoSessionOwner) {
+			this.#ownerSession.getArtifactsDir = state.installedGetArtifactsDir;
+			this.#ownerSession.getAuthorizedArtifactsDirs = state.installedGetAuthorizedArtifactsDirs;
+			this.#ownerSession.getArtifactManager = state.installedGetArtifactManager;
+			this.#ownerSession.isArtifactManagerAuthorized = state.installedIsArtifactManagerAuthorized;
+		}
 		if (state.installedAgentOutputManager) this.#ownerSession.agentOutputManager = state.installedAgentOutputManager;
 		return true;
 	}

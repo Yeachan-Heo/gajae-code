@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
 import {
+	executeReadUrl,
 	loadReadUrlCacheEntry,
 	READ_URL_CACHE_MAX_KEYS,
 	readUrlCacheTestHooks,
@@ -225,5 +226,70 @@ describe("read-URL cache bound", () => {
 		await expect(fs.lstat(artifactPath)).rejects.toMatchObject({ code: "ENOENT" });
 		expect(await fs.readdir(artifactsDir)).toEqual([]);
 		expect(readUrlCacheTestHooks.size).toBe(0);
+	});
+
+	it("refetches a cached truncated URL result when the artifact owner token changes on the same transcript", async () => {
+		const oldArtifactsDir = path.join(testDir, "old-artifacts");
+		const newArtifactsDir = path.join(testDir, "new-artifacts");
+		await fs.mkdir(oldArtifactsDir, { recursive: true });
+		await fs.mkdir(newArtifactsDir, { recursive: true });
+		let ownerToken = Symbol("old-artifact-store");
+		let artifactsDir = oldArtifactsDir;
+		let cwdGeneration = 1;
+		let nextArtifactId = 0;
+		const allocations: Array<{ id: string; path: string }> = [];
+		const session = createSession({ id: "same-transcript" });
+		session.getSessionIdentityGeneration = () => 7;
+		session.getCwdGeneration = () => cwdGeneration;
+		session.getArtifactOwnerToken = () => ownerToken;
+		session.getArtifactsDir = () => artifactsDir;
+		session.allocateOutputArtifact = async toolType => {
+			const store = artifactsDir === oldArtifactsDir ? "old" : "new";
+			const id = `${store}-${nextArtifactId++}`;
+			const artifactPath = path.join(artifactsDir, `${id}.${toolType}.log`);
+			allocations.push({ id, path: artifactPath });
+			return { id, path: artifactPath };
+		};
+		const url = "https://example.com/truncated-owner-cache";
+		const body = Array.from({ length: 400 }, (_, index) => `line-${index}`).join("\n");
+		const loadPageSpy = vi.spyOn(scrapers, "loadPage").mockImplementation(async requestedUrl => ({
+			ok: true,
+			status: 200,
+			contentType: "text/plain",
+			finalUrl: requestedUrl,
+			content: body,
+		}));
+
+		const first = await executeReadUrl(session, { path: url });
+		const firstArtifactId = first.details?.meta?.truncation?.artifactId;
+		expect(firstArtifactId).toBe(allocations[0]?.id);
+		expect(allocations[0]?.path.startsWith(oldArtifactsDir)).toBe(true);
+		expect(await Bun.file(allocations[0]!.path).text()).toContain("line-399");
+
+		// A cwd move keeps the artifact owner token, so the cached result still hits.
+		cwdGeneration += 1;
+		const cached = await executeReadUrl(session, { path: url });
+		expect(loadPageSpy).toHaveBeenCalledTimes(1);
+		expect(cached.details?.meta?.truncation?.artifactId).toBe(firstArtifactId);
+		expect(allocations).toHaveLength(1);
+
+		// Replacing the artifact store rotates only the owner token for this transcript.
+		ownerToken = Symbol("new-artifact-store");
+		artifactsDir = newArtifactsDir;
+		const refetched = await executeReadUrl(session, { path: url });
+		expect(loadPageSpy).toHaveBeenCalledTimes(2);
+		expect(allocations).toHaveLength(2);
+		const refetchedArtifactId = refetched.details?.meta?.truncation?.artifactId;
+		expect(refetchedArtifactId).toBe(allocations[1]?.id);
+		expect(refetchedArtifactId).not.toBe(firstArtifactId);
+		expect(allocations[1]?.path.startsWith(newArtifactsDir)).toBe(true);
+		expect(await Bun.file(allocations[1]!.path).text()).toContain("line-399");
+		expect(await fs.readdir(newArtifactsDir)).toEqual([path.basename(allocations[1]!.path)]);
+
+		// The new owner gets its own cache hit without another fetch or allocation.
+		const repeated = await executeReadUrl(session, { path: url });
+		expect(loadPageSpy).toHaveBeenCalledTimes(2);
+		expect(repeated.details?.meta?.truncation?.artifactId).toBe(refetchedArtifactId);
+		expect(allocations).toHaveLength(2);
 	});
 });

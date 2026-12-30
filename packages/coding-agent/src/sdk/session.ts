@@ -4672,10 +4672,10 @@ async function createRegisteredSession(
 			const manager = getToolSessionManager().getArtifactManager();
 			return manager ? [manager.dir] : [];
 		};
-		toolSession.agentOutputManager = new AgentOutputManager(
-			getArtifactsDir,
-			options.parentTaskPrefix ? { parentPrefix: options.parentTaskPrefix } : undefined,
-		);
+		toolSession.agentOutputManager = new AgentOutputManager(getArtifactsDir, {
+			parentPrefix: options.parentTaskPrefix,
+			getAuthorizedArtifactsDirs: toolSession.getAuthorizedArtifactsDirs,
+		});
 		toolSession.getTaskPool = () => taskPool;
 
 		// Create built-in tools (already wrapped with meta notice formatting)
@@ -5876,8 +5876,9 @@ async function createRegisteredSession(
 							// owning session (NOT on the public extension context).
 							terminalAbortSeams: {
 								getReconciliationStore: () => {
-									const sessionId = sessionManager.getSessionId();
-									const sessionFile = sessionManager.getSessionFile();
+									const owner = getToolSessionManager();
+									const sessionId = owner.getSessionId();
+									const sessionFile = owner.getSessionFile();
 									// session_switch/session_branch may move to a DIFFERENT transcript
 									// that retains the same copied session id: the store must be
 									// recreated (keyed by session id AND file path, including a

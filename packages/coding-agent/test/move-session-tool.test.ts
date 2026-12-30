@@ -9,6 +9,7 @@ import * as internalUrls from "@gajae-code/coding-agent/internal-urls";
 import { resolveLocalRoot, resolveLocalUrlToPath } from "@gajae-code/coding-agent/internal-urls";
 import { type CreateAgentSessionOptions, createAgentSession } from "@gajae-code/coding-agent/sdk";
 import type { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
+import { ArtifactManager } from "@gajae-code/coding-agent/session/artifacts";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "@gajae-code/coding-agent/session/messages";
 import { CONFINED_SESSION_MOVE_ERROR, SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import {
@@ -223,7 +224,10 @@ describe("move_session tool (agent-invokable session rescope)", () => {
 		}
 	}, 20_000);
 
-	it("keeps selective Stop available for an awaited result across a committed move", async () => {
+	it.each([
+		"committed move",
+		"store change",
+	])("keeps selective Stop available for an awaited result across a %s", async change => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-move-stop-"));
 		tempDirs.push(root);
 		const cwd = path.join(root, "cwd");
@@ -241,7 +245,14 @@ describe("move_session tool (agent-invokable session rescope)", () => {
 			await withTimeout(queued.promise, 3000, "Missing queued result");
 			const token = session.queuedAwaitedResultGeneration;
 			if (token === undefined) throw new Error("Missing Stop token");
-			await owner.moveTo(target);
+			if (change === "store change") {
+				const replacement = new ArtifactManager(target);
+				owner.adoptArtifactManager(replacement);
+				expect(session.queuedAwaitedResultGeneration).toBe(token);
+				owner.releaseArtifactManager(replacement);
+			} else {
+				await owner.moveTo(target);
+			}
 			expect(session.queuedAwaitedResultGeneration).toBe(token);
 			expect(session.discardQueuedAwaitedResult(token)).toBe(true);
 			expect(session.yieldQueue.hasQueuedAwaitedResult()).toBe(false);

@@ -663,8 +663,10 @@ export class ExtensionRunner {
 
 	/**
 	 * Capture the committed session owner for work that awaits around hooks.
-	 * Relocation preserves manager, id, and generation while changing the session file,
-	 * so result mediation may opt into allowing it; pre-dispatch checks keep the file identity.
+	 * Relocation preserves manager, id, generation, and artifact owner token while changing
+	 * the session file and cwd generation, so result mediation may opt into allowing it;
+	 * pre-dispatch checks keep the file and cwd generation. Adoption, release, and store
+	 * replacement rotate the artifact owner token and always invalidate the guard.
 	 * A bounded staged adoption is provisional, so neither capture nor reuse is permitted.
 	 */
 	captureSessionOwnerGuard(options: { allowRelocation?: boolean } = {}): () => void {
@@ -673,14 +675,18 @@ export class ExtensionRunner {
 		const generation = manager.getSessionIdentityGeneration();
 		const id = manager.getSessionId();
 		const file = manager.getSessionFile();
+		const cwdGeneration = manager.getCwdGeneration();
+		const artifactOwnerToken = manager.getArtifactOwnerToken();
+		const relocationAllowed = options.allowRelocation === true;
 		return () => {
 			const current = this.#getSessionManager();
 			if (
 				current !== manager ||
 				current.hasStagedTranscriptAdoption() ||
+				current.getArtifactOwnerToken() !== artifactOwnerToken ||
 				current.getSessionIdentityGeneration() !== generation ||
 				current.getSessionId() !== id ||
-				(!options.allowRelocation && current.getSessionFile() !== file)
+				(!relocationAllowed && (current.getSessionFile() !== file || current.getCwdGeneration() !== cwdGeneration))
 			) {
 				throw new ToolError("Tool session owner changed");
 			}
@@ -840,12 +846,13 @@ export class ExtensionRunner {
 		const getModel = this.#getModel;
 		const getCredentialSessionId = this.#getCredentialSessionId;
 		const sessionManager = this.#getSessionManager();
+		const cwd = sessionManager.getCwd();
 		return {
 			ui: this.#uiContext,
 			getContextUsage: () => this.#getContextUsageFn(),
 			compact: instructionsOrOptions => this.#compactFn(instructionsOrOptions),
 			hasUI: this.hasUI(),
-			cwd: this.cwd,
+			cwd,
 			sessionManager: createReadonlySessionManager(sessionManager),
 			sessionMetadata: this.sessionMetadata,
 			modelRegistry: this.modelRegistry,
@@ -1222,8 +1229,9 @@ export class ExtensionRunner {
 					signal: controller.signal,
 				}) as FunctionHookInvocation<TEvent>;
 				let active = true;
+				const hookCwd = this.#getSessionManager().getCwd();
 				const bindings: FunctionHookCapabilityBindings = {
-					cwd: this.cwd,
+					cwd: hookCwd,
 					ui: this.#uiContext,
 					sessionMetadata: this.sessionMetadata,
 					isActive: () => {
@@ -1252,7 +1260,13 @@ export class ExtensionRunner {
 						);
 					},
 					fetch: (input, init) => fetch(input, init),
-					readFile: (filePath, roots) => readConstrainedFunctionHookFile(filePath, this.cwd, roots),
+					readFile: (filePath, roots) =>
+						readConstrainedFunctionHookFile(
+							filePath,
+							hookCwd,
+							// Relative roots are fixed to the initial cwd; a move must not expand the grant.
+							roots.map(root => path.resolve(this.cwd, root)),
+						),
 				};
 				const capabilities = createFunctionHookCapabilities(effectiveGrant, bindings);
 				const next: FunctionHookNext = async nextEvent => {

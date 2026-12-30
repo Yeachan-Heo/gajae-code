@@ -1347,6 +1347,7 @@ test.each([
 	"managed",
 	"explicit",
 	"memory",
+	"memory round trip",
 ])("async Bash keeps original output across a same-session moveTo (%s)", async storage => {
 	const settings = Settings.isolated({
 		"compaction.enabled": false,
@@ -1374,7 +1375,7 @@ test.each([
 	try {
 		// Explicit transcripts move into the default profile via atomic rename.
 		setAgentDir(env.cwd);
-		if (storage !== "memory") await manager.ensureOnDisk();
+		if (!storage.startsWith("memory")) await manager.ensureOnDisk();
 		const identity = manager.getSessionIdentityGeneration();
 		const generation = manager.getCwdGeneration();
 		const bash = session.getToolByName("bash");
@@ -1395,6 +1396,11 @@ test.each([
 		expect(startedOutput).toBe(true);
 		await manager.moveTo(destination.path());
 		expect(manager.getCwd()).toBe(path.resolve(destination.path()));
+		if (storage === "memory round trip") {
+			await manager.moveTo(env.cwd);
+			expect(manager.getCwd()).toBe(env.cwd);
+			expect(manager.getSessionFile()).toBeUndefined();
+		}
 		expect(manager.getCwdGeneration()).toBeGreaterThan(generation);
 		expect(manager.getSessionIdentityGeneration()).toBe(identity);
 		await Bun.write(release, "release");

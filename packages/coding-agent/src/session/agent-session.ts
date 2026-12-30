@@ -5507,7 +5507,16 @@ export class AgentSession {
 	// A switch may temporarily load a target while the predecessor's job finishes.
 	readonly #awaitedJobs = new AwaitedJobs(job => {
 		const manager = this.toolSessionManager;
-		this.#awaitedOwners.set(job, { manager, id: manager.getSessionId() });
+		const id = manager.getSessionId();
+		const generation = manager.getSessionIdentityGeneration();
+		if (
+			this.#awaitedTranscript?.manager !== manager ||
+			this.#awaitedTranscript.id !== id ||
+			this.#awaitedTranscript.generation !== generation
+		) {
+			this.#awaitedTranscript = { manager, id, generation, jobs: new WeakSet() };
+		}
+		this.#awaitedTranscript.jobs.add(job);
 	});
 	#activeHeldAwaitedTurn = false;
 	#deferHeldAwaitedResults = false;
@@ -5516,18 +5525,20 @@ export class AgentSession {
 	/** In-process observers of awaited results entering the yield queue; one wrapper per subscription. */
 	readonly #queuedAwaitedResultListeners = new Set<{ listener: () => void }>();
 	#queuedAwaitedResultNoticeScheduled = false;
-	#awaitedOwners = new WeakMap<AsyncJob, { manager: SessionManager; id: string }>();
+	// Stop belongs to the enrolling transcript, not to the store used to publish its output.
+	#awaitedTranscript?: { manager: SessionManager; id: string; generation: number; jobs: WeakSet<AsyncJob> };
 	#queuedAwaitedToken = 0;
 	readonly #isQueuedAwaitedEntry = (entry: unknown): boolean => {
 		if (!entry || typeof entry !== "object") return false;
 		const job = (entry as { job?: AsyncJob }).job;
 		if (!job) return false;
-		const owner = this.#awaitedOwners.get(job);
+		const owner = this.#awaitedTranscript;
 		return (
 			owner?.manager === this.sessionManager &&
+			owner.jobs.has(job) &&
 			owner.id === this.sessionManager.getSessionId() &&
 			!owner.manager.hasStagedTranscriptAdoption() &&
-			this.#ownedAsyncJobManager?.isCurrentEndpointJob(job) === true
+			owner.generation === owner.manager.getSessionIdentityGeneration()
 		);
 	};
 	/** Awaited result batches taken out of the queue and not yet accepted or refused: a queue drop cannot reach them. */
@@ -10125,7 +10136,7 @@ export class AgentSession {
 		// and its parked ingress at adoption, even for sessions without an agent id.
 		this.#awaitedJobs.clear();
 		// Old rows can survive until asynchronous handoff cleanup finishes.
-		this.#awaitedOwners = new WeakMap();
+		this.#awaitedTranscript = undefined;
 		this.#awaitedResultGeneration++;
 		this.#awaitedResultPending = false;
 		this.#deferHeldAwaitedResults = false;
@@ -16116,7 +16127,25 @@ export class AgentSession {
 	}): ((rekeyed: boolean) => void) | undefined {
 		const endpoint = this.#asyncJobEndpointId(previous.sessionId, previous.sessionFile);
 		const jobs = this.#ownedAsyncJobManager ?? AsyncJobManager.instance();
-		if (jobs && AsyncJobManager.forEndpoint(endpoint) === jobs) return jobs.captureArtifactScopeRollback(endpoint);
+		const restore =
+			jobs && AsyncJobManager.forEndpoint(endpoint) === jobs
+				? jobs.captureArtifactScopeRollback(endpoint)
+				: undefined;
+		const owner = this.#awaitedTranscript;
+		if (
+			owner?.manager !== this.sessionManager ||
+			owner.id !== previous.sessionId ||
+			owner.generation !== owner.manager.getSessionIdentityGeneration()
+		)
+			return restore;
+		// Both callers verify the restored manager's id and file before invoking us.
+		return rekeyed => {
+			restore?.(rekeyed);
+			if (owner.manager === this.sessionManager) {
+				owner.generation = owner.manager.getSessionIdentityGeneration();
+				this.#awaitedTranscript = owner;
+			}
+		};
 	}
 
 	#assertJobManagerEndpointAdmission(successorSessionId: string, successorSessionFile: string | undefined): void {
@@ -18759,10 +18788,16 @@ export class AgentSession {
 		}
 	}
 
-	/** Admission can wait across a fork. A cwd move alone keeps the transcript generation. */
+	/**
+	 * Admission can wait across a fork, artifact adoption/release, or cwd move.
+	 * A store change rotates the artifact owner token, and any committed cwd move
+	 * changes the cwd generation; both retire work admitted before the wait.
+	 */
 	#captureDispatchOwner(): () => void {
 		const owner = this.#toolSessionManager;
 		const generation = owner.getSessionIdentityGeneration();
+		const artifactOwnerToken = owner.getArtifactOwnerToken();
+		const cwdGeneration = owner.getCwdGeneration();
 		// Policy and permission callbacks may consult the public manager. Never
 		// admit work while it points at a provisional cold-fork candidate.
 		if (owner !== this.sessionManager || owner.hasStagedTranscriptAdoption())
@@ -18772,7 +18807,9 @@ export class AgentSession {
 				owner !== this.sessionManager ||
 				owner !== this.#toolSessionManager ||
 				owner.hasStagedTranscriptAdoption() ||
-				generation !== owner.getSessionIdentityGeneration()
+				generation !== owner.getSessionIdentityGeneration() ||
+				artifactOwnerToken !== owner.getArtifactOwnerToken() ||
+				cwdGeneration !== owner.getCwdGeneration()
 			) {
 				throw new ToolError("Tool session owner changed");
 			}

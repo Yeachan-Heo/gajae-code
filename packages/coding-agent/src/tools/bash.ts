@@ -520,7 +520,7 @@ function captureBashArtifactPublication(session: ToolSession): SessionArtifactPu
 		allowRelocation: true,
 		denial: "Session artifact continuation is no longer authorized.",
 	});
-	let currentCwd = session.cwd;
+	// A → B → A also retires the publisher, even though both paths match.
 	let currentCwdGeneration = session.getCwdGeneration?.();
 	const tracksRelocation =
 		session.getArtifactOwnerToken?.() !== undefined &&
@@ -531,14 +531,12 @@ function captureBashArtifactPublication(session: ToolSession): SessionArtifactPu
 	let deniedRelocation: { error: unknown } | undefined;
 	return async (content, toolType) => {
 		assertOwner();
-		const cwd = session.cwd;
 		const cwdGeneration = session.getCwdGeneration?.();
 		const relocated =
 			tracksRelocation &&
 			session.isSessionDisposed?.() !== true &&
 			cwdGeneration !== undefined &&
-			cwdGeneration !== currentCwdGeneration &&
-			cwd !== currentCwd;
+			cwdGeneration !== currentCwdGeneration;
 		if (relocated && session.captureArtifactPublication) {
 			if (deniedRelocation) throw deniedRelocation.error;
 			try {
@@ -547,7 +545,6 @@ function captureBashArtifactPublication(session: ToolSession): SessionArtifactPu
 				deniedRelocation = { error };
 				throw error;
 			}
-			currentCwd = cwd;
 			currentCwdGeneration = cwdGeneration;
 		}
 		return currentPublication(content, toolType);

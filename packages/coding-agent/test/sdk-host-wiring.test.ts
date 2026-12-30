@@ -725,7 +725,13 @@ test("lifecycle teardown swallows dual owner failures without surfacing an exten
 				],
 			]),
 		};
-		const runner = new ExtensionRunner([shutdownExt as never], {} as never, cwd, {} as never, {} as never);
+		const runner = new ExtensionRunner(
+			[shutdownExt as never],
+			{} as never,
+			cwd,
+			SessionManager.inMemory(cwd),
+			{} as never,
+		);
 		runner.initialize({} as never, {} as never);
 		const surfaced: Array<{ event: string }> = [];
 		runner.onError(error => surfaced.push(error));
@@ -1827,7 +1833,13 @@ test.each([
 				],
 			]),
 		};
-		const runner = new ExtensionRunner([startupExt as never], {} as never, cwd, {} as never, {} as never);
+		const runner = new ExtensionRunner(
+			[startupExt as never],
+			{} as never,
+			cwd,
+			SessionManager.inMemory(cwd),
+			{} as never,
+		);
 		runner.initialize({} as never, {} as never);
 		const surfaced: Array<{ event: string }> = [];
 		runner.onError(error => surfaced.push(error));
@@ -1943,7 +1955,13 @@ test("SDK broker registration records an absolute lifecycle scope", async () => 
 test("ExtensionRunner forwards SDK permission providers into its production context", () => {
 	let installed: SdkPermissionProvider;
 
-	const runner = new ExtensionRunner([], {} as never, process.cwd(), {} as never, {} as never);
+	const runner = new ExtensionRunner(
+		[],
+		{} as never,
+		process.cwd(),
+		SessionManager.inMemory(process.cwd()),
+		{} as never,
+	);
 	runner.initialize(
 		{} as ExtensionActions,
 		{

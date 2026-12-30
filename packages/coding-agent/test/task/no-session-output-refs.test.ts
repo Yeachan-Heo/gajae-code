@@ -679,6 +679,96 @@ describe("task no-session output refs", () => {
 		expect(owner.isArtifactManagerAuthorized(manager!)).toBe(false);
 	});
 
+	it("delegates dynamic session artifact getters from first-task store A to adopted store B and back on release", async () => {
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [TEST_AGENT], projectAgentsDir: null });
+		let createdSessions = 0;
+		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async () =>
+			createSessionResult(createYieldingSession(`dynamic artifact output ${++createdSessions}`)),
+		);
+		const owner = SessionManager.inMemory("/tmp");
+		const session = createSession(null, `dynamic-artifacts-${Snowflake.next()}`);
+		const sessionGetArtifactsDir = () => owner.getArtifactsDir();
+		const sessionGetAuthorizedArtifactsDirs = () => {
+			const manager = owner.getArtifactManager();
+			return manager ? [manager.dir] : [];
+		};
+		const sessionGetArtifactManager = () => owner.getArtifactManager();
+		const sessionIsArtifactManagerAuthorized = (candidate: ArtifactManager) =>
+			owner.isArtifactManagerAuthorized(candidate);
+		const sessionEnsureArtifactManager = () => owner.ensureArtifactManager();
+		const sessionAdoptArtifactManager = (manager: ArtifactManager) => owner.adoptArtifactManager(manager);
+		const sessionReleaseArtifactManager = (manager: ArtifactManager) => owner.releaseArtifactManager(manager);
+		session.getArtifactsDir = sessionGetArtifactsDir;
+		session.getAuthorizedArtifactsDirs = sessionGetAuthorizedArtifactsDirs;
+		session.getArtifactManager = sessionGetArtifactManager;
+		session.isArtifactManagerAuthorized = sessionIsArtifactManagerAuthorized;
+		session.ensureArtifactManager = sessionEnsureArtifactManager;
+		session.adoptArtifactManager = sessionAdoptArtifactManager;
+		session.releaseArtifactManager = sessionReleaseArtifactManager;
+
+		const adoptedRoot = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-task-adopted-store-b-"));
+		const adoptedManager = new ArtifactManager(adoptedRoot);
+		let firstRoot: string | undefined;
+		try {
+			const tool = await TaskTool.create(session);
+			const firstText = await runDetachedTask(tool);
+			const firstId = matchAgentOutputId(firstText, "NoSession")?.[1];
+			expect(firstId).toBeTruthy();
+			const initialManager = owner.getArtifactManager();
+			expect(initialManager).toBeTruthy();
+			const rootA = initialManager!.dir;
+			firstRoot = rootA;
+			expect(session.getArtifactManager).toBe(sessionGetArtifactManager);
+			expect(session.isArtifactManagerAuthorized).toBe(sessionIsArtifactManagerAuthorized);
+			expect(session.getArtifactsDir).toBe(sessionGetArtifactsDir);
+			expect(session.getAuthorizedArtifactsDirs).toBe(sessionGetAuthorizedArtifactsDirs);
+			expect(session.getArtifactManager?.()).toBe(initialManager);
+			expect(session.isArtifactManagerAuthorized?.(initialManager!)).toBe(true);
+			expect(session.getArtifactsDir?.()).toBeNull();
+			expect((session.getAuthorizedArtifactsDirs?.() ?? []).map(dir => path.resolve(dir))).toEqual([
+				path.resolve(rootA),
+			]);
+			expect(await Bun.file(path.join(rootA, `${firstId}.md`)).exists()).toBe(true);
+
+			session.adoptArtifactManager?.(adoptedManager);
+			expect(owner.getArtifactManager()).toBe(adoptedManager);
+			expect(owner.isArtifactManagerAuthorized(initialManager!)).toBe(false);
+			expect(session.getArtifactManager?.()).toBe(adoptedManager);
+			expect(session.isArtifactManagerAuthorized?.(initialManager!)).toBe(false);
+			expect(session.isArtifactManagerAuthorized?.(adoptedManager)).toBe(true);
+			expect(session.getArtifactsDir?.()).toBeNull();
+			expect((session.getAuthorizedArtifactsDirs?.() ?? []).map(dir => path.resolve(dir))).toEqual([
+				path.resolve(adoptedRoot),
+			]);
+
+			const adoptedText = await runDetachedTask(tool);
+			const adoptedId = matchAgentOutputId(adoptedText, "NoSession")?.[1];
+			expect(adoptedId).toBeTruthy();
+			expect(adoptedId).not.toBe(firstId);
+			expect(await Bun.file(path.join(adoptedRoot, `${adoptedId}.md`)).exists()).toBe(true);
+			expect(await Bun.file(path.join(rootA, `${adoptedId}.md`)).exists()).toBe(false);
+
+			session.releaseArtifactManager?.(adoptedManager);
+			expect(owner.getArtifactManager()).toBe(initialManager);
+			expect(session.getArtifactManager?.()).toBe(initialManager);
+			expect(session.isArtifactManagerAuthorized?.(adoptedManager)).toBe(false);
+			expect(session.isArtifactManagerAuthorized?.(initialManager!)).toBe(true);
+			expect(session.getArtifactsDir?.()).toBeNull();
+			expect((session.getAuthorizedArtifactsDirs?.() ?? []).map(dir => path.resolve(dir))).toEqual([
+				path.resolve(rootA),
+			]);
+			expect(await Bun.file(path.join(rootA, `${firstId}.md`)).exists()).toBe(true);
+			expect(await Bun.file(path.join(rootA, `${adoptedId}.md`)).exists()).toBe(false);
+		} finally {
+			if (owner.getArtifactManager() === adoptedManager) owner.releaseArtifactManager(adoptedManager);
+			await session.disposeSession();
+			await owner.close();
+			await fs.rm(adoptedRoot, { recursive: true, force: true });
+		}
+		expect(firstRoot).toBeTruthy();
+		if (firstRoot) expect(await pathExists(firstRoot)).toBe(false);
+	});
+
 	it("keeps SessionManager ephemeral artifacts readable when resume rolls back after adoption", async () => {
 		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-ephemeral-resume-rollback-"));
 		const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));

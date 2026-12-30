@@ -16,6 +16,7 @@ import {
 	testSetExtensionHandlerTimeoutMs,
 } from "@gajae-code/coding-agent/extensibility/extensions";
 import type { MCPRequestOptions, MCPServerConnection, MCPToolCallResult } from "../src/runtime-mcp";
+import { SessionManager } from "../src/session/session-manager";
 
 function extensionWith(handler: ExtensionHandler<InputEvent, InputEventResult>): Extension {
 	return {
@@ -35,7 +36,7 @@ function runnerWith(handler: ExtensionHandler<InputEvent, InputEventResult>): Ex
 		[extensionWith(handler)],
 		{ flagValues: new Map(), pendingProviderRegistrations: [] } as unknown as ExtensionRuntime,
 		"/tmp",
-		{} as never,
+		SessionManager.inMemory("/tmp"),
 		{} as never,
 	);
 }

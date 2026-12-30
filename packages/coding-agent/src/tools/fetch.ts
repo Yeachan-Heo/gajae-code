@@ -1331,7 +1331,17 @@ interface ReadUrlCacheEntry {
 // a miss simply refetches, so correctness never depends on a hit.
 export const READ_URL_CACHE_MAX_KEYS = 64;
 
-const readUrlCache = new Map<string, ReadUrlCacheEntry>();
+// A transcript path alone cannot identify an adopted store. Keep the owner
+// snapshot internal; callers receive only the page, never its authority token.
+const readUrlCache = new Map<
+	string,
+	{
+		entry: ReadUrlCacheEntry;
+		artifactOwnerToken?: symbol;
+		sessionId?: string | null;
+		identityGeneration?: number;
+	}
+>();
 
 function getReadUrlCacheKey(session: ToolSession, requestedUrl: string, raw: boolean): string {
 	const sessionFile = session.getSessionFile();
@@ -1347,7 +1357,7 @@ export const readUrlCacheTestHooks = {
 	},
 	get retainedOutputChars(): number {
 		let total = 0;
-		for (const entry of new Set(readUrlCache.values())) total += entry.output.length;
+		for (const { entry } of new Set(readUrlCache.values())) total += entry.output.length;
 		return total;
 	},
 	reset(): void {
@@ -1521,8 +1531,14 @@ async function ensureReadUrlCacheArtifact(
 }
 
 function cacheReadUrlEntry(session: ToolSession, requestedUrl: string, raw: boolean, entry: ReadUrlCacheEntry): void {
-	readUrlCache.set(getReadUrlCacheKey(session, requestedUrl, raw), entry);
-	readUrlCache.set(getReadUrlCacheKey(session, entry.details.finalUrl, raw), entry);
+	const cached = {
+		entry,
+		artifactOwnerToken: session.getArtifactOwnerToken?.(),
+		sessionId: session.getSessionId?.(),
+		identityGeneration: session.getSessionIdentityGeneration?.(),
+	};
+	readUrlCache.set(getReadUrlCacheKey(session, requestedUrl, raw), cached);
+	readUrlCache.set(getReadUrlCacheKey(session, entry.details.finalUrl, raw), cached);
 	while (readUrlCache.size > READ_URL_CACHE_MAX_KEYS) {
 		const oldest = readUrlCache.keys().next().value;
 		if (oldest === undefined) break;
@@ -1579,8 +1595,16 @@ export async function loadReadUrlCacheEntry(
 	const assertOwner = captureToolArtifactOwner(session);
 	const raw = params.raw ?? false;
 	const cached = readUrlCache.get(getReadUrlCacheKey(session, params.path, raw));
-	if (options?.preferCached && cached) {
-		const prepared = options.ensureArtifact ? await ensureReadUrlCacheArtifact(session, cached, assertOwner) : cached;
+	if (
+		options?.preferCached &&
+		cached &&
+		cached.artifactOwnerToken === session.getArtifactOwnerToken?.() &&
+		cached.sessionId === session.getSessionId?.() &&
+		cached.identityGeneration === session.getSessionIdentityGeneration?.()
+	) {
+		const prepared = options.ensureArtifact
+			? await ensureReadUrlCacheArtifact(session, cached.entry, assertOwner)
+			: cached.entry;
 		assertOwner();
 		const materialized = await materializeReadUrlCacheEntry(session, prepared);
 		assertOwner();

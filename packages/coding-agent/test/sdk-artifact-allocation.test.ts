@@ -17,17 +17,22 @@ import { Snowflake, withTimeout } from "@gajae-code/utils";
 import { z } from "zod/v4";
 import { MCPManager } from "../src/runtime-mcp/manager";
 import { attachExactMcpControls, getExactMcpControls } from "../src/runtime-mcp/redaction";
+import { reconciliationStorePath } from "../src/sdk/bus/reconciliation-store";
+import * as sdkRuntime from "../src/sdk/host/session-runtime";
 import { ArtifactManager } from "../src/session/artifacts";
 import { BUILTIN_TOOL_DESCRIPTORS, LazyAgentTool, type ToolSession } from "../src/tools";
 import * as bashUrls from "../src/tools/bash-skill-urls";
 import * as scrapers from "../src/web/scrapers/types";
+import { withFixtureBrokerEnvironment } from "./helpers/fixture-broker-cleanup";
 
 type ArtifactAllocation = { id?: string; path?: string };
 const tempDirs: string[] = [];
 
 async function createFixture(
 	destinationKind: "managed" | "explicit" = "managed",
-	options: Pick<CreateAgentSessionOptions, "extensions" | "toolNames"> & { asyncJobs?: boolean } = {},
+	options: Pick<CreateAgentSessionOptions, "extensions" | "toolNames" | "notificationHostModeSupported"> & {
+		asyncJobs?: boolean;
+	} = {},
 ) {
 	const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `pi-sdk-artifact-allocation-${Snowflake.next()}-`));
 	tempDirs.push(tempDir);
@@ -52,6 +57,7 @@ async function createFixture(
 		enableLsp: false,
 		toolNames: options.toolNames ?? ["eval"],
 		extensions: options.extensions,
+		notificationHostModeSupported: options.notificationHostModeSupported,
 		workspaceTree: {
 			rootPath: cwd,
 			rendered: ".",
@@ -1272,4 +1278,29 @@ describe("SDK output artifact allocation", () => {
 			await session.dispose();
 		}
 	});
+
+	it("binds the SDK-only reconciliation store to the committed cold fork", async () => {
+		const installed = vi.spyOn(sdkRuntime, "createSdkSessionRuntimeExtension");
+		await withFixtureBrokerEnvironment(async () => {
+			const { session, sessionManager } = await createFixture("explicit", { notificationHostModeSupported: false });
+			try {
+				const store = installed.mock.calls.at(-1)?.[1].terminalAbortSeams?.getReconciliationStore;
+				if (!store) throw new Error("Missing SDK-only reconciliation binding");
+				await enableColdRetirement(session);
+				const predecessor = store();
+				expect(predecessor?.sessionId).toBe(sessionManager.getSessionId());
+				expect(await session.fork()).toBe(true);
+				expect(session.sessionManager).not.toBe(sessionManager);
+				const successor = store();
+				const file = session.sessionManager.getSessionFile();
+				if (!file) throw new Error("Missing cold fork transcript");
+				expect(successor).not.toBe(predecessor);
+				expect(successor?.sessionId).toBe(session.sessionId);
+				expect(successor?.path).toBe(reconciliationStorePath(file, session.sessionId));
+				expect(store()).toBe(successor);
+			} finally {
+				await session.dispose();
+			}
+		});
+	}, 30_000);
 });
