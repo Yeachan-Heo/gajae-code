@@ -737,6 +737,26 @@ function advertisedDiscoveryCost(item: Record<string, unknown>): Model<Api>["cos
 	return { input, output, cacheRead, cacheWrite };
 }
 
+/** Row types of the AI API (aiapi.network) catalog. Only `text` rows answer chat requests. */
+const AIAPI_CATALOG_TYPES: ReadonlySet<string> = new Set(["text", "image", "video", "audio", "embeddings"]);
+
+/**
+ * Account rates in USD per 1M tokens on an AI API (aiapi.network) row. Cached
+ * input and cache writes are billed at the input rate when the row omits them.
+ */
+function aiapiCost(item: Record<string, unknown>): Model<Api>["cost"] | undefined {
+	const price = item.price_usd;
+	if (!isRecord(price)) return undefined;
+	const input = parseNonNegativeDiscoveryRate(price.input_per_1m);
+	const output = parseNonNegativeDiscoveryRate(price.output_per_1m);
+	const cacheRead = parseNonNegativeDiscoveryRate(price.cached_input_per_1m ?? price.input_per_1m);
+	const cacheWrite = parseNonNegativeDiscoveryRate(price.cache_write_per_1m ?? price.input_per_1m);
+	if (input === undefined || output === undefined || cacheRead === undefined || cacheWrite === undefined) {
+		return undefined;
+	}
+	return { input, output, cacheRead, cacheWrite };
+}
+
 function impactRelayCapabilities(item: Record<string, unknown>): string[] {
 	if (!Array.isArray(item.capabilities)) return [];
 	return item.capabilities
@@ -1723,7 +1743,7 @@ function usesModelsListDiscovery(providerConfig: DiscoveryProviderConfig): boole
 // and authoritative refreshes replace the provider's discovered catalog.
 function usesStrictCatalogFormat(providerConfig: DiscoveryProviderConfig): boolean {
 	const format = providerConfig.discovery.catalogFormat;
-	return format === "kunavo" || format === "aigrow";
+	return format === "kunavo" || format === "aigrow" || format === "aiapi-network";
 }
 
 // Providers whose bundled catalog is only a fallback for a configured gateway:
@@ -1776,6 +1796,7 @@ function fingerprintConfiguredDiscoveryRequestShape(
 		...(usesImpactRelayCatalog(providerConfig) ? { catalogPolicy: "impact-relay-v1" } : {}),
 		...(providerConfig.discovery.catalogFormat === "kunavo" ? { kunavoCatalog: "chat-v2" } : {}),
 		...(providerConfig.discovery.catalogFormat === "aigrow" ? { aigrowCatalog: "text-v1" } : {}),
+		...(providerConfig.discovery.catalogFormat === "aiapi-network" ? { aiapiCatalog: "text-v1" } : {}),
 		...(providerConfig.discovery.outputModalities
 			? { outputModalities: [...providerConfig.discovery.outputModalities].sort() }
 			: {}),
@@ -8861,7 +8882,9 @@ export class ModelRegistry {
 		const impactRelay = usesImpactRelayCatalog(providerConfig);
 		const kunavo = providerConfig.discovery.catalogFormat === "kunavo";
 		const aigrow = providerConfig.discovery.catalogFormat === "aigrow";
+		const aiapi = providerConfig.discovery.catalogFormat === "aiapi-network";
 		let recognizedKunavoRows = 0;
+		let recognizedAiapiRows = 0;
 		let safeCatalogRows = 0;
 		let capabilityFilteredRows = 0;
 		// Safe row IDs an authoritative catalog explicitly excluded by advertised
@@ -8888,6 +8911,17 @@ export class ModelRegistry {
 				}
 				recognizedKunavoRows++;
 				if (endpoint !== "chat") continue;
+			}
+			const advertisedCapabilities = kunavo ? metadata?.capabilities : aiapi ? item.features : undefined;
+			const capabilities =
+				Array.isArray(advertisedCapabilities) && advertisedCapabilities.every(value => typeof value === "string")
+					? advertisedCapabilities
+					: undefined;
+			if (aiapi) {
+				if (typeof item.type !== "string" || !AIAPI_CATALOG_TYPES.has(item.type)) continue;
+				recognizedAiapiRows++;
+				// Agent turns send tools, so skip a row that lists its features without `tools`.
+				if (item.type !== "text" || capabilities?.includes("tools") === false) continue;
 			}
 			const id = item.id.trim();
 			// A row advertising only `openai-response`/`openai-responses` is selectable
@@ -8962,11 +8996,7 @@ export class ModelRegistry {
 				},
 			);
 			const hasEndpointReasoning = endpointReasoningConfig?.thinking !== undefined;
-			const capabilities =
-				Array.isArray(metadata?.capabilities) && metadata.capabilities.every(value => typeof value === "string")
-					? metadata.capabilities
-					: undefined;
-			const kunavoInput: Model<Api>["input"] | undefined = capabilities
+			const capabilityInput: Model<Api>["input"] | undefined = capabilities
 				? capabilities.includes("vision")
 					? ["text", "image"]
 					: ["text"]
@@ -8975,12 +9005,19 @@ export class ModelRegistry {
 			// Claude can also advertise thinking, but has no effort control here.
 			const kunavoGptEffort =
 				kunavo && api === "openai-completions" && /^gpt-\d/.test(id) && capabilities?.includes("thinking");
+			// The AI API catalog flags reasoning without naming effort levels, so offer them only for GPT
+			// models on Responses, where the levels come from GJC's own model metadata.
+			const aiapiEffort = aiapi && api === "openai-responses" && capabilities?.includes("reasoning");
 			const impactRelayReasoning = impactRelay && impactRelayAdvertisesReasoning(item);
 			const advertisesReasoning = hasEndpointReasoning || impactRelayReasoning;
 			const advertisedReasoning = advertisedDiscoveryReasoning(item);
-			const cost = impactRelay ? impactRelayCost(item) : (advertisedDiscoveryCost(item) ?? referenceModel?.cost);
+			const cost = impactRelay
+				? impactRelayCost(item)
+				: aiapi
+					? aiapiCost(item)
+					: (advertisedDiscoveryCost(item) ?? referenceModel?.cost);
 			// Model costs are mandatory. Don't publish an unknown relay rate as free or use upstream prices.
-			if (impactRelay && !cost) {
+			if ((impactRelay || aiapi) && !cost) {
 				pricingRejectedRows++;
 				continue;
 			}
@@ -8996,13 +9033,13 @@ export class ModelRegistry {
 						: advertisesReasoning
 							? true
 							: (advertisedReasoning ??
-								capabilities?.includes("thinking") ??
+								capabilities?.includes(aiapi ? "reasoning" : "thinking") ??
 								referenceModel?.reasoning ??
 								false),
 				thinking: hasEndpointReasoning
 					? (endpointReasoningConfig!.thinking as ThinkingConfig)
 					: referenceModel?.thinking,
-				input: kunavoInput ??
+				input: capabilityInput ??
 					advertisedDiscoveryInput(item) ??
 					(impactRelay ? impactRelayInput(item) : undefined) ??
 					referenceModel?.input ?? ["text"],
@@ -9032,7 +9069,7 @@ export class ModelRegistry {
 							...(kunavo ? {} : { supportsDeveloperRole: false }),
 							// An endpoint-advertised effort map is itself the capability signal; do not
 							// synthesize a false opt-out that would suppress it during finalization.
-							...(providerConfig.provider === "omlx" || kunavoGptEffort
+							...(providerConfig.provider === "omlx" || kunavoGptEffort || aiapiEffort
 								? { supportsReasoningEffort: true }
 								: hasEndpointReasoning
 									? {}
@@ -9088,10 +9125,12 @@ export class ModelRegistry {
 				discovered.length === 0 &&
 				(kunavo
 					? recognizedKunavoRows === models.length
-					: aigrow
-						? recognizedAigrowExcludedRows === models.length
-						: allRowsExcludedByPolicy ||
-							(impactRelay && validCatalogRows > 0 && pricingRejectedRows === validCatalogRows)),
+					: aiapi
+						? recognizedAiapiRows === models.length && pricingRejectedRows === 0
+						: aigrow
+							? recognizedAigrowExcludedRows === models.length
+							: allRowsExcludedByPolicy ||
+								(impactRelay && validCatalogRows > 0 && pricingRejectedRows === validCatalogRows)),
 		};
 	}
 

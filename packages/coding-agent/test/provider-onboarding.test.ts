@@ -16,6 +16,7 @@ import {
 	readModelCache,
 	writeModelCache,
 } from "@gajae-code/ai";
+import { streamAnthropic } from "@gajae-code/ai/providers/anthropic";
 import { streamOpenAICompletions } from "@gajae-code/ai/providers/openai-completions";
 import { streamOpenAIResponses } from "@gajae-code/ai/providers/openai-responses";
 import { getAgentDbPath, getAgentDir, hookFetch, logger, setAgentDir } from "@gajae-code/utils";
@@ -1922,6 +1923,263 @@ describe("provider onboarding setup core", () => {
 					"user",
 				]);
 			}
+		} finally {
+			await registry.dispose();
+			auth.close();
+		}
+	});
+
+	it("saves AI API discovery with an environment reference and no pinned model IDs", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({
+			preset: "aiapi-network",
+			modelsPath,
+			probeDiscovery: async () => {
+				throw new Error("preset adds must not probe live endpoints");
+			},
+		});
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as { providers?: Record<string, unknown> };
+		expect(result.presetName).toBe("AI API (aiapi.network)");
+		expect(result.modelIds).toEqual([]);
+		expect(result.credentialSource).toBe("env");
+		expect(parsed.providers?.["aiapi-network"]).toEqual({
+			baseUrl: "https://api.aiapi.network/v1",
+			api: "openai-completions",
+			auth: "apiKey",
+			apiKeyEnv: "AI_API_KEY",
+			discovery: {
+				type: "openai-models-list",
+				catalogFormat: "aiapi-network",
+				apiByModelPrefix: { "gpt-5": "openai-responses", "gpt-6": "openai-responses" },
+			},
+			compat: { supportsStore: false, maxTokensField: "max_tokens" },
+		});
+		expect(findProviderPreset("aiapi")?.id).toBe("aiapi-network");
+	});
+
+	it.each(["aiapi-network", "my-gateway"])("publishes only usable AI API text rows under %s", async providerId => {
+		const modelsPath = await tempModelsPath();
+		await addApiCompatibleProvider({ preset: "aiapi-network", providerId, modelsPath });
+		const auth = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		auth.setRuntimeApiKey(providerId, "test-key");
+		const price_usd = { input_per_1m: 0.5, cached_input_per_1m: 0.05, cache_write_per_1m: 0.6, output_per_1m: 2 };
+		const text = { type: "text", context_length: 200000, max_output_tokens: 64000, price_usd };
+		const chat = { ...text, id: "deepseek-v4.1-flash", owned_by: "DeepSeek", features: ["tools", "reasoning"] };
+		const image = { id: "some-image-model", type: "image", price_usd: { per_unit: 0.01, unit: "image" } };
+		let data: unknown[] = [
+			chat,
+			{ ...text, id: "gpt-6.1-terra", owned_by: "OpenAI", features: ["tools", "reasoning", "vision"] },
+			{ ...text, id: "claude-sonnet-5.6", owned_by: "Anthropic", features: ["tools", "vision"] },
+			{ ...text, id: "no-feature-list", price_usd: { input_per_1m: 1, output_per_1m: 3 } },
+			{ ...chat, id: "no-tools", features: ["reasoning"] },
+			{ ...chat, id: "no-price", price_usd: {} },
+			{ ...chat, id: "no-type", type: undefined },
+			{ ...chat, id: "unsafe\nrow" },
+			image,
+			{ id: "text-embedding-3-small", type: "embeddings", price_usd: { input_per_1m: 0.02 } },
+		];
+		using _hook = hookFetch((input, init) => {
+			const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+			if (request.url !== "https://api.aiapi.network/v1/models") throw new Error("Unexpected URL");
+			expect(request.headers.get("authorization")).toBe("Bearer test-key");
+			return Response.json({ object: "list", data });
+		});
+		const registry = new ModelRegistry(auth, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		const ids = () =>
+			registry
+				.getAll()
+				.filter(model => model.provider === providerId)
+				.map(model => model.id)
+				.sort();
+		try {
+			await registry.refreshProvider(providerId, "online");
+			expect(ids()).toEqual(["claude-sonnet-5.6", chat.id, "gpt-6.1-terra", "no-feature-list"]);
+			const deepseek = registry.find(providerId, chat.id)!;
+			expect(deepseek).toMatchObject({
+				api: "openai-completions",
+				input: ["text"],
+				reasoning: true,
+				contextWindow: 200000,
+				maxTokens: 64000,
+				cost: { input: 0.5, output: 2, cacheRead: 0.05, cacheWrite: 0.6 },
+			});
+			expect(getSupportedEfforts(deepseek)).toEqual([]);
+			const terra = registry.find(providerId, "gpt-6.1-terra")!;
+			expect(terra).toMatchObject({ api: "openai-responses", input: ["text", "image"], reasoning: true });
+			expect(getSupportedEfforts(terra)).toContain(Effort.High);
+			expect(registry.find(providerId, "claude-sonnet-5.6")).toMatchObject({
+				api: "anthropic-messages",
+				input: ["text", "image"],
+				reasoning: false,
+			});
+			expect(registry.find(providerId, "no-feature-list")?.cost).toEqual({
+				input: 1,
+				output: 3,
+				cacheRead: 1,
+				cacheWrite: 1,
+			});
+
+			// Rows with an unknown type or price cannot prove that the last good chat model is gone.
+			for (const row of [{ id: "no-type" }, { ...chat, price_usd: {} }]) {
+				data = [chat];
+				await registry.refreshProvider(providerId, "online");
+				data = [image, row];
+				await registry.refreshProvider(providerId, "online");
+				expect(ids()).toEqual([chat.id]);
+				expect(registry.getProviderDiscoveryState(providerId)).toMatchObject({ status: "cached", stale: true });
+			}
+
+			for (const rows of [[image], []]) {
+				data = [chat];
+				await registry.refreshProvider(providerId, "online");
+				expect(ids()).toEqual([chat.id]);
+				data = rows;
+				await registry.refreshProvider(providerId, "online");
+				expect(ids()).toEqual([]);
+				expect(registry.getProviderDiscoveryState(providerId)).toMatchObject({ status: "empty", stale: false });
+				await registry.refreshProvider(providerId, "offline");
+				expect(ids()).toEqual([]);
+			}
+		} finally {
+			await registry.dispose();
+			auth.close();
+		}
+	});
+
+	it("rejects cached mixed rows from a generic models list when switching to AI API offline", async () => {
+		const modelsPath = await tempModelsPath();
+		const provider = "my-gateway";
+		await addApiCompatibleProvider({ preset: "aiapi-network", providerId: provider, modelsPath });
+		const original = await Bun.file(modelsPath).text();
+		const generic = YAML.parse(original) as { providers: Record<string, { discovery: Record<string, unknown> }> };
+		delete generic.providers[provider]!.discovery.catalogFormat;
+		await Bun.write(modelsPath, JSON.stringify(generic));
+		const auth = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		auth.setRuntimeApiKey(provider, "test-key");
+		let requests = 0;
+		using _hook = hookFetch(() => {
+			requests++;
+			return Response.json({ data: [{ id: "some-image-model", type: "image" }] });
+		});
+		const open = () => new ModelRegistry(auth, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		let registry = open();
+		try {
+			await registry.refreshProvider(provider, "online");
+			expect(registry.find(provider, "some-image-model")).toBeDefined();
+			await registry.dispose();
+			await Bun.write(modelsPath, original);
+			registry = open();
+			await registry.refreshProvider(provider, "offline");
+			expect(registry.find(provider, "some-image-model")).toBeUndefined();
+			expect(requests).toBe(1);
+		} finally {
+			await registry.dispose();
+			auth.close();
+		}
+	});
+
+	it("sends AI API tool calls on the transport of each model family", async () => {
+		const modelsPath = await tempModelsPath();
+		const provider = "aiapi-network";
+		await addApiCompatibleProvider({ preset: provider, modelsPath });
+		const auth = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		auth.setRuntimeApiKey(provider, "test-key");
+		const row = { type: "text", features: ["tools", "reasoning"], price_usd: { input_per_1m: 1, output_per_1m: 2 } };
+		const requests: { url: string; body: Record<string, unknown> }[] = [];
+		using _hook = hookFetch(async (input, init) => {
+			const request = input instanceof Request ? new Request(input, init) : new Request(String(input), init);
+			if (request.url === "https://api.aiapi.network/v1/models") {
+				return Response.json({
+					data: ["deepseek-v4.1-flash", "gpt-6.1-terra", "claude-sonnet-5.6"].map(id => ({ ...row, id })),
+				});
+			}
+			requests.push({ url: request.url, body: (await request.json()) as Record<string, unknown> });
+			const call = { type: "function_call", id: "fc_1", call_id: "call_1", name: "read" };
+			const args = '{"path":"a.txt"}';
+			if (request.url.endsWith("/messages")) {
+				const block = { type: "tool_use", id: "call_1", name: "read", input: {} };
+				const usage = { input_tokens: 1, output_tokens: 1 };
+				const events = [
+					{ type: "message_start", message: { id: "msg_1", role: "assistant", content: [], usage } },
+					{ type: "content_block_start", index: 0, content_block: block },
+					{ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: args } },
+					{ type: "content_block_stop", index: 0 },
+					{ type: "message_delta", delta: { stop_reason: "tool_use" }, usage },
+					{ type: "message_stop" },
+				];
+				return new Response(
+					events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+					{ headers: { "Content-Type": "text/event-stream" } },
+				);
+			}
+			const events = request.url.endsWith("/responses")
+				? [
+						{ type: "response.output_item.added", output_index: 0, item: { ...call, arguments: "" } },
+						{ type: "response.output_item.done", output_index: 0, item: { ...call, arguments: args } },
+						{ type: "response.completed", response: { id: "resp_1", status: "completed" } },
+					]
+				: [
+						{
+							choices: [
+								{
+									index: 0,
+									delta: {
+										tool_calls: [
+											{
+												index: 0,
+												id: "call_1",
+												type: "function",
+												function: { name: "read", arguments: args },
+											},
+										],
+									},
+									finish_reason: "tool_calls",
+								},
+							],
+						},
+					];
+			return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+				headers: { "Content-Type": "text/event-stream" },
+			});
+		});
+		const registry = new ModelRegistry(auth, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		try {
+			await registry.refreshProvider(provider, "online");
+			const context = {
+				messages: [{ role: "user" as const, content: "Read a.txt", timestamp: Date.now() }],
+				tools: [
+					{
+						name: "read",
+						description: "Read a file",
+						parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+					},
+				],
+			};
+			const options = { apiKey: "test-key", reasoning: Effort.High, maxTokens: 512 };
+			const chat = registry.find(provider, "deepseek-v4.1-flash") as Model<"openai-completions">;
+			const gpt = registry.find(provider, "gpt-6.1-terra") as Model<"openai-responses">;
+			const claude = registry.find(provider, "claude-sonnet-5.6") as Model<"anthropic-messages">;
+			for (const response of [
+				await streamOpenAICompletions(chat, context, options).result(),
+				await streamOpenAIResponses(gpt, context, options).result(),
+				await streamAnthropic(claude, context, { apiKey: "test-key", maxTokens: 512 }).result(),
+			]) {
+				expect(response.stopReason).toBe("toolUse");
+				expect(response.content).toMatchObject([{ type: "toolCall", name: "read", arguments: { path: "a.txt" } }]);
+			}
+			expect(requests.map(request => request.url)).toEqual([
+				"https://api.aiapi.network/v1/chat/completions",
+				"https://api.aiapi.network/v1/responses",
+				"https://api.aiapi.network/v1/messages",
+			]);
+			expect(requests[0]!.body).toMatchObject({ model: chat.id, max_tokens: 512 });
+			expect(requests[0]!.body).not.toHaveProperty("reasoning_effort");
+			expect(requests[1]!.body).toMatchObject({
+				model: gpt.id,
+				max_output_tokens: 512,
+				reasoning: { effort: "high" },
+			});
+			expect(requests[2]!.body).toMatchObject({ model: claude.id, max_tokens: 512, tools: [{ name: "read" }] });
 		} finally {
 			await registry.dispose();
 			auth.close();
