@@ -61,6 +61,7 @@ function createHarness(
 		canContinue?: () => boolean | Promise<boolean>;
 		assertCanActivate?: GoalRuntimeHost["assertCanActivate"];
 		getOwnership?: () => string | undefined;
+		onEmit?: (event: GoalRuntimeEvent) => void | Promise<void>;
 	} = {},
 ) {
 	let state = cloneState(initial.state);
@@ -81,6 +82,7 @@ function createHarness(
 		getCurrentUsage: () => createUsage(usage),
 		emit: async event => {
 			events.push(cloneEvent(event));
+			await initial.onEmit?.(event);
 		},
 		persist: (mode, persistedState) => {
 			persists.push({ mode, state: cloneState(persistedState) });
@@ -546,6 +548,38 @@ describe("goal runtime", () => {
 		expect(harness.getState()).toMatchObject({ enabled: true, goal: { id: "goal-b", status: "active" } });
 		expect(harness.persists).toEqual([]);
 		expect(harness.events).toEqual([]);
+	});
+
+	it("rejects a guarded drop when session ownership changes during goal_updated delivery", async () => {
+		const emitEntered = Promise.withResolvers<void>();
+		const emitRelease = Promise.withResolvers<void>();
+		let owner = "session-a";
+		const harness = createHarness({
+			state: {
+				enabled: false,
+				mode: "active",
+				goal: createGoal({ id: "goal-a", status: "paused" }),
+			},
+			getOwnership: () => owner,
+			onEmit: async () => {
+				emitEntered.resolve();
+				await emitRelease.promise;
+			},
+		});
+
+		const dropping = harness.runtime.dropGoal({ expectedOwnership: "session-a", expectedGoalId: "goal-a" });
+		await emitEntered.promise;
+		owner = "session-b";
+		harness.setState({
+			enabled: true,
+			mode: "active",
+			goal: createGoal({ id: "goal-b", objective: "Destination goal", status: "active" }),
+		});
+		emitRelease.resolve();
+
+		await expect(dropping).rejects.toThrow("Goal drop ownership changed");
+		expect(harness.getState()).toMatchObject({ enabled: true, goal: { id: "goal-b", status: "active" } });
+		expect(harness.persists).toEqual([]);
 	});
 
 	it("replaces an active goal with a fresh active goal", async () => {

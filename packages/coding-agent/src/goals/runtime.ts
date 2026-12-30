@@ -477,6 +477,18 @@ export class GoalRuntime {
 				goal: dropped,
 				state: { ...state, enabled: false, goal: dropped },
 			});
+			if (guard) this.#assertDropGuard(guard);
+			const current = this.#getStateClone();
+			if (
+				!current?.goal ||
+				current.goal.id !== state.goal.id ||
+				current.goal.status !== state.goal.status ||
+				current.enabled !== state.enabled ||
+				current.mode !== state.mode ||
+				current.reason !== state.reason
+			) {
+				throw new Error("Goal drop ownership changed before removal could be committed.");
+			}
 			await this.#commitState(undefined, { persist: "none", emit: false });
 			return dropped;
 		});
