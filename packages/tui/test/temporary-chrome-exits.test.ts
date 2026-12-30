@@ -255,3 +255,121 @@ describe("temporary bottom chrome exits", () => {
 		}
 	});
 });
+
+describe("temporary bottom chrome activation on unstable frames", () => {
+	it("preserves rows when opened and closed during live output without history pull", async () => {
+		const term = new Host(120, 24, PLAIN);
+		const tui = new TUI(term, undefined, { widthSettleMs: 0 });
+		const chat = new Container();
+		const expected: string[] = [];
+		for (let index = 0; index < 7; index++) {
+			const marker = `[b-${index}]`;
+			expected.push(marker);
+			chat.addChild({
+				moveToTranscriptTail() {},
+				isTranscriptSettled: () => true,
+				invalidate() {},
+				render: () => [`b-top-${index}`, marker, `b-bot-${index}`],
+			});
+		}
+		let liveStatus = "[live-running]";
+		const live = {
+			moveToTranscriptTail() {},
+			isTranscriptSettled: () => false,
+			invalidate() {},
+			render: () => ["live-top", liveStatus, "live-bot"],
+		};
+		const status = { render: () => ["[status]"], invalidate() {} };
+		const editor = {
+			height: 2,
+			render: () => Array.from({ length: editor.height }, (_, index) => `[editor-${index}]`),
+			invalidate() {},
+		};
+		tui.addChild(chat);
+		tui.addChild(live);
+		tui.addChild(status);
+		tui.addChild(editor);
+		tui.setViewportAnchorComponent(chat);
+		tui.setBottomPinnedComponent(status);
+		tui.setViewportOutputSource({ identity: "chat", revision: 0n });
+		try {
+			tui.start();
+			await term.waitForRender();
+			editor.height = 19;
+			tui.setTemporaryBottomChrome(true);
+			liveStatus = "[live-running-2]";
+			tui.requestRender();
+			await term.waitForRender();
+			// Close while the live output is still unsettled.
+			editor.height = 2;
+			tui.setTemporaryBottomChrome(false);
+			liveStatus = "[live-running-3]";
+			tui.requestRender();
+			await term.waitForRender();
+			const lines = term.getScrollBuffer().map(line => Bun.stripANSI(line).trimEnd());
+			expect(lines.filter(line => line === "[live-running-3]")).toHaveLength(1);
+			expect(lines.filter(line => line.startsWith("[live-running"))).toEqual(["[live-running-3]"]);
+			expect(
+				lines.map(line => /\[b-\d+\]/.exec(line)?.[0]).filter((value): value is string => value !== undefined),
+			).toEqual(expected);
+			const first = lines.findIndex(line => line.length > 0);
+			const last = lines.findLastIndex(line => line.length > 0);
+			expect(lines.slice(first, last + 1).filter(line => line.length === 0)).toEqual([]);
+			expect(lines.filter(line => line === "b-top-6")).toHaveLength(1);
+			expect(lines.filter(line => line === "b-bot-6")).toHaveLength(1);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("preserves rows when opened and closed across resize without history pull", async () => {
+		const term = new Host(120, 24, PLAIN);
+		const tui = new TUI(term, undefined, { widthSettleMs: 0 });
+		const chat = new Container();
+		for (let index = 0; index < 7; index++) {
+			const lines = Array.from({ length: 5 }, (_, row) => `[r${index}-${row}]`);
+			chat.addChild({
+				moveToTranscriptTail() {},
+				isTranscriptSettled: () => true,
+				invalidate() {},
+				render: () => lines,
+			});
+		}
+		const status = { render: () => ["[status]"], invalidate() {} };
+		const editor = {
+			height: 2,
+			render: () => Array.from({ length: editor.height }, (_, index) => `[editor-${index}]`),
+			invalidate() {},
+		};
+		tui.addChild(chat);
+		tui.addChild(status);
+		tui.addChild(editor);
+		tui.setViewportAnchorComponent(chat);
+		tui.setBottomPinnedComponent(status);
+		tui.setViewportOutputSource({ identity: "chat", revision: 0n });
+		try {
+			tui.start();
+			await term.waitForRender();
+			term.resize(90, 24);
+			editor.height = 19;
+			tui.setTemporaryBottomChrome(true);
+			tui.requestRender();
+			await term.waitForRender();
+			editor.height = 2;
+			tui.setTemporaryBottomChrome(false);
+			tui.requestRender();
+			await term.waitForRender();
+			const lines = term.getScrollBuffer().map(line => Bun.stripANSI(line).trimEnd());
+			for (let index = 0; index < 7; index++) {
+				expect(lines.filter(line => line === `[r${index}-0]`)).toHaveLength(1);
+				expect(lines.filter(line => line === `[r${index}-4]`)).toHaveLength(1);
+			}
+			const first = lines.findIndex(line => line.length > 0);
+			const last = lines.findLastIndex(line => line.length > 0);
+			expect(lines.slice(first, last + 1).filter(line => line.length === 0)).toEqual([]);
+			expect(lines.slice(-3)).toEqual(["[status]", "[editor-0]", "[editor-1]"]);
+		} finally {
+			tui.stop();
+		}
+	});
+});
