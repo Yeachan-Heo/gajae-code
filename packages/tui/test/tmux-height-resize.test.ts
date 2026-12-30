@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { Container, CURSOR_MARKER, TUI } from "@gajae-code/tui";
+import { __mapHostHistoryToFrameForTest, Container, CURSOR_MARKER, TUI } from "@gajae-code/tui";
 import { TmuxTerminal } from "./tmux-terminal";
 
 function wrappedSourceLines(count: number, _width: number): string[] {
@@ -108,6 +108,153 @@ async function createTui(
 	tui.setViewportOutputSource({ identity: "chat", revision: 0n });
 	return { terminal, tui };
 }
+
+type HistoryMapItem = (width: number) => string[];
+const mapWrap = (text: string, width: number): string[] => {
+	const rows: string[] = [];
+	for (let index = 0; index < text.length; index += width) rows.push(text.slice(index, index + width));
+	return rows;
+};
+const mapPlain =
+	(text: string): HistoryMapItem =>
+	width =>
+		mapWrap(text, width);
+const mapCard =
+	(title: string, body: string[]): HistoryMapItem =>
+	width => {
+		const inner = Math.max(1, width - 4);
+		return [
+			"┌─ " + title + " " + "─".repeat(Math.max(0, width - title.length - 5)) + "┐",
+			...body.flatMap(row => mapWrap(row, inner)).map(row => "│ " + row.padEnd(inner) + " │"),
+			"└" + "─".repeat(Math.max(0, width - 2)) + "┘",
+		];
+	};
+const mapReflow = (rows: string[], width: number): string[] =>
+	rows.flatMap(row => {
+		const trimmed = row.trimEnd();
+		return trimmed.length ? mapWrap(trimmed, width) : [""];
+	});
+function runHostMapCase(
+	label: string,
+	items: HistoryMapItem[],
+	fromWidth: number,
+	toWidth: number,
+	height = 41,
+	fallbackFrontier?: number,
+) {
+	const oldRows = items.flatMap(item => item(fromWidth));
+	const newRows = items.flatMap(item => item(toWidth));
+	const physical = mapReflow(oldRows, toWidth);
+	const historySize = Math.max(0, physical.length - height);
+	const history = physical.slice(0, historySize).slice(-256);
+	let accumulated = 0;
+	let itemIndex = 0;
+	while (itemIndex < items.length) {
+		const itemRows = mapReflow(items[itemIndex]!(fromWidth), toWidth).length;
+		if (accumulated + itemRows > historySize) break;
+		accumulated += itemRows;
+		itemIndex++;
+	}
+	let low = 0;
+	for (let index = 0; index < itemIndex; index++) low += items[index]!(toWidth).length;
+	const high = low + (items[itemIndex]?.(toWidth).length ?? 0);
+	const mapped = __mapHostHistoryToFrameForTest(newRows, history, 0, newRows.length, {
+		previousLines: oldRows,
+		historySize,
+		height,
+		fallbackFrontier,
+	});
+	expect({
+		label,
+		frontier: mapped.frontier,
+		repeated: mapped.frontier < low,
+		skipped: mapped.frontier > high,
+	}).toEqual({
+		label,
+		frontier: mapped.frontier,
+		repeated: false,
+		skipped: false,
+	});
+	return mapped;
+}
+const mapIndexes = Array.from({ length: 60 }, (_, index) => index);
+const mapLong = (index: number) => `line ${index} ` + "abcdefghij".repeat(9) + ` end${index}`;
+
+describe("tmux host history mapping", () => {
+	it("maps bordered cards when the pane width changes", () => {
+		for (const [from, to] of [
+			[117, 52],
+			[52, 117],
+			[117, 100],
+		] as const) {
+			runHostMapCase(
+				`unique long ${from}->${to}`,
+				mapIndexes.map(index => mapCard(`Bash ${index}`, [mapLong(index), mapLong(index + 1000)])),
+				from,
+				to,
+			);
+			runHostMapCase(
+				`unique short ${from}->${to}`,
+				mapIndexes.map(index => mapCard(`Read ${index}`, [`file-${index}.ts`])),
+				from,
+				to,
+			);
+		}
+	});
+
+	it("maps identical bordered cards to the repeated occurrence near the expected history boundary", () => {
+		for (const [from, to] of [
+			[117, 52],
+			[52, 117],
+			[117, 100],
+		] as const) {
+			runHostMapCase(
+				`identical ${from}->${to}`,
+				mapIndexes.map(() => mapCard("Bash", ["$ bun test", "ok"])),
+				from,
+				to,
+			);
+		}
+	});
+
+	it("maps CJK bordered cards and repeated CJK rows after width changes", () => {
+		for (const [from, to] of [
+			[117, 52],
+			[52, 117],
+			[117, 100],
+		] as const) {
+			runHostMapCase(
+				`CJK unique ${from}->${to}`,
+				mapIndexes.map(index => mapCard(`셸 ${index}`, [`한국어 줄 ${index} 테스트 내용`, `日本語 ${index} 검증`])),
+				from,
+				to,
+			);
+			runHostMapCase(
+				`CJK identical ${from}->${to}`,
+				mapIndexes.map(() => mapCard("셸", ["한국어 테스트", "日本語 検証"])),
+				from,
+				to,
+			);
+		}
+	});
+
+	it("keeps the earlier frontier instead of returning zero for a rebuilt transcript", () => {
+		const oldRows = mapIndexes.flatMap(index => mapCard(`Old ${index}`, [`old body ${index}`])(117));
+		const newRows = mapIndexes.flatMap(index => mapPlain(`new transcript row ${index}`)(100));
+		const history = mapReflow(oldRows, 100).slice(0, 80);
+		const mapped = __mapHostHistoryToFrameForTest(newRows, history, 0, newRows.length, {
+			previousLines: oldRows,
+			historySize: 80,
+			height: 41,
+			fallbackFrontier: 17,
+		});
+		expect(mapped.uncertain).toBe(true);
+		expect(mapped.frontier).toBe(17);
+
+		const noContext = __mapHostHistoryToFrameForTest(newRows, history, 0, newRows.length);
+		expect(noContext.frontier).toBeGreaterThan(0);
+	});
+});
 
 describe("tmux resize history accounting", () => {
 	it("keeps every wrapped source row across a height-only shrink and grow", async () => {

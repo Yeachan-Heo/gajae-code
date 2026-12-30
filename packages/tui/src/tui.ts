@@ -1415,48 +1415,181 @@ const HOST_RESIZE_GEOMETRY_PROBE_BACKOFF_MS = 2000;
 interface HostHistoryFrameMap {
 	frontier: number;
 	prefix?: string;
+	uncertain?: boolean;
+}
+
+interface HostHistoryFrameContext {
+	previousLines?: string[];
+	previousFrontier?: number;
+	historySize?: number;
+	height?: number;
+	fallbackFrontier?: number;
 }
 
 /**
  * Map the authoritative tail of host history back onto the rendered frame.
  * Physical rows captured from tmux may wrap differently at the old width and
  * the final history row may be a fragment of a row still split into the
- * viewport, so matching runs over whitespace-stripped character streams.
+ * viewport, so matching runs over content with padding and box edges removed.
+ * A repeated match is accepted only near the position expected from the
+ * previous frame and tmux's history size; anything uncertain keeps the earlier
+ * frontier logic instead of falling back to zero.
  */
 function mapHostHistoryToFrame(
 	newLines: string[],
 	historyLines: string[],
 	leading: number,
 	transcriptLineCount: number,
+	context?: HostHistoryFrameContext,
 ): HostHistoryFrameMap {
-	const entries: Array<{ rawIndex: number; text: string }> = [];
+	const normalize = (line: string): string => reflowBoundaryText(line).replace(/[\u2500-\u257F]+/g, "");
+	const limit = Math.max(0, transcriptLineCount - leading);
+	const emptyHistoryFallback = (): HostHistoryFrameMap => {
+		const earlier = context?.fallbackFrontier ?? context?.previousFrontier;
+		if (earlier !== undefined) {
+			return { frontier: Math.max(0, Math.min(limit, earlier)), uncertain: true };
+		}
+		return { frontier: limit, uncertain: true };
+	};
+	const entries: Array<{ rawIndex: number; text: string; start: number; end: number }> = [];
 	let stream = "";
 	for (let rawIndex = 0; rawIndex < newLines.length; rawIndex++) {
-		const text = reflowBoundaryText(newLines[rawIndex] ?? "");
+		const text = normalize(newLines[rawIndex] ?? "");
 		if (text.length === 0) continue;
-		entries.push({ rawIndex, text });
+		const start = stream.length;
 		stream += text;
+		entries.push({ rawIndex, text, start, end: stream.length });
 	}
-	if (entries.length === 0) return { frontier: 0 };
-	const history = historyLines.map(reflowBoundaryText).filter(text => text.length > 0);
-	if (history.length === 0) return { frontier: 0 };
-	const longestHistoryRow = history.reduce((longest, row) => Math.max(longest, row.length), 0);
-	const resyncWindow = Math.max(64, longestHistoryRow * 2);
+	if (entries.length === 0) return emptyHistoryFallback();
+	const historyRows: string[] = [];
+	for (const line of historyLines) {
+		const text = normalize(line);
+		if (text.length > 0) historyRows.push(text);
+	}
+	if (historyRows.length === 0) return emptyHistoryFallback();
+	const historyStream = historyRows.join("");
+	if (historyStream.length === 0) return emptyHistoryFallback();
 
-	let bestPos = -1;
-	let bestMatched = 0;
-	let occurrences = 0;
+	const resultAt = (pos: number): HostHistoryFrameMap => {
+		const clamped = Math.max(0, Math.min(stream.length, pos));
+		let rawStart = newLines.length;
+		let prefix: string | undefined;
+		for (const entry of entries) {
+			if (clamped <= entry.start) {
+				rawStart = entry.rawIndex;
+				prefix = undefined;
+				break;
+			}
+			if (clamped < entry.end) {
+				rawStart = entry.rawIndex;
+				prefix = entry.text.slice(0, clamped - entry.start);
+				break;
+			}
+		}
+		const frontier = Math.max(0, Math.min(limit, rawStart - leading));
+		return prefix ? { frontier, prefix } : { frontier };
+	};
+	const unmatched = (): HostHistoryFrameMap => {
+		let pos = 0;
+		for (const row of historyRows) {
+			if (stream.startsWith(row, pos)) pos += row.length;
+		}
+		const legacy = resultAt(pos);
+		if (legacy.frontier > 0 || limit === 0) return legacy;
+		return emptyHistoryFallback();
+	};
+
+	let expectedEnd = Number.NaN;
+	const historySize = context?.historySize;
+	const paneHeight = context?.height ?? 0;
+	if (historySize !== undefined && historySize > 0 && paneHeight > 0) {
+		let contentLength = stream.length;
+		if (context?.previousLines) {
+			let previousLength = 0;
+			for (const line of context.previousLines) previousLength += normalize(line).length;
+			if (previousLength > 0) contentLength = previousLength;
+		}
+		expectedEnd = (contentLength * historySize) / (historySize + paneHeight);
+	}
+	const tolerance = Math.max(32, stream.length * 0.35);
+	const nearExpected = (pos: number): boolean =>
+		!Number.isFinite(expectedEnd) || Math.abs(pos - expectedEnd) <= tolerance;
+
+	const exactMatches: Array<{ start: number; end: number }> = [];
+	let searchFrom = 0;
+	while (exactMatches.length < 512) {
+		const found = stream.indexOf(historyStream, searchFrom);
+		if (found < 0) break;
+		exactMatches.push({ start: found, end: found + historyStream.length });
+		searchFrom = found + 1;
+	}
+	if (exactMatches.length > 0) {
+		if (exactMatches.length === 1) return resultAt(exactMatches[0]!.end);
+		let bestExact = exactMatches[0]!;
+		let bestDistance = Number.isFinite(expectedEnd) ? Math.abs(bestExact.end - expectedEnd) : 0;
+		if (Number.isFinite(expectedEnd)) {
+			for (let index = 1; index < exactMatches.length; index++) {
+				const candidate = exactMatches[index]!;
+				const distance = Math.abs(candidate.end - expectedEnd);
+				if (
+					distance < bestDistance - 0.0001 ||
+					(Math.abs(distance - bestDistance) <= 0.0001 && candidate.end > bestExact.end)
+				) {
+					bestExact = candidate;
+					bestDistance = distance;
+				}
+			}
+		}
+		if (!Number.isFinite(expectedEnd) && historyLines.length >= 256) return unmatched();
+		if (Number.isFinite(expectedEnd) && !nearExpected(bestExact.end)) return unmatched();
+		return resultAt(bestExact.end);
+	}
+
+	const longestHistoryRow = historyRows.reduce((longest, row) => Math.max(longest, row.length), 0);
+	const resyncWindow = Math.max(64, longestHistoryRow * 2);
 	const anchorRows: string[] = [];
-	for (const row of history) {
+	for (const row of historyRows) {
 		if (row.length < 3) continue;
 		if (stream.indexOf(row) >= 0) {
 			anchorRows.push(row);
 			if (anchorRows.length >= 2) break;
 		}
 	}
+	let bestPos = -1;
+	let bestMatched = 0;
+	let bestEnded = false;
+	let occurrences = 0;
+	const consider = (pos: number, matched: number, ended: boolean): void => {
+		if (bestPos < 0 || matched > bestMatched) {
+			bestPos = pos;
+			bestMatched = matched;
+			bestEnded = ended;
+			return;
+		}
+		if (matched !== bestMatched) return;
+		if (ended && !bestEnded) {
+			bestPos = pos;
+			bestEnded = true;
+			return;
+		}
+		if (!ended && bestEnded) return;
+		if (Number.isFinite(expectedEnd)) {
+			const bestDistance = Math.abs(bestPos - expectedEnd);
+			const distance = Math.abs(pos - expectedEnd);
+			if (distance < bestDistance - 0.0001 || (Math.abs(distance - bestDistance) <= 0.0001 && pos > bestPos)) {
+				bestPos = pos;
+			}
+			return;
+		}
+		if (pos > bestPos) bestPos = pos;
+	};
+	let lastSignificantIndex = -1;
+	for (let index = 0; index < historyRows.length; index++) {
+		if (historyRows[index]!.length >= 3) lastSignificantIndex = index;
+	}
 	for (const anchor of anchorRows) {
 		let from = 0;
-		while (occurrences < 128) {
+		while (occurrences < 512) {
 			const found = stream.indexOf(anchor, from);
 			if (found < 0) break;
 			from = found + 1;
@@ -1464,26 +1597,28 @@ function mapHostHistoryToFrame(
 			let pos = found + anchor.length;
 			let matched = anchor.length;
 			let started = false;
-			for (let historyIndex = 0; historyIndex < history.length; historyIndex++) {
-				const row = history[historyIndex]!;
+			let lastMatchedIndex = -1;
+			for (let historyIndex = 0; historyIndex < historyRows.length; historyIndex++) {
+				const row = historyRows[historyIndex]!;
 				if (!started) {
-					if (row === anchor) started = true;
+					if (row === anchor) {
+						started = true;
+						lastMatchedIndex = historyIndex;
+					}
 					continue;
 				}
 				if (stream.startsWith(row, pos)) {
 					pos += row.length;
 					matched += row.length;
+					lastMatchedIndex = historyIndex;
 					continue;
 				}
 				if (row.length < 3) continue;
-				// A row already cut in history cannot be repaired, but the following
-				// history rows still locate the continuation in the frame stream.
-				// Resynchronize on the nearest occurrence whose next row also lines up.
 				const windowLimit = Math.min(stream.length, pos + resyncWindow + row.length);
 				let occurrence = stream.indexOf(row, pos + 1);
 				while (occurrence >= 0 && occurrence <= windowLimit) {
 					const after = occurrence + row.length;
-					const next = history[historyIndex + 1];
+					const next = historyRows[historyIndex + 1];
 					const nextMatches =
 						next === undefined ||
 						next.length < 3 ||
@@ -1492,51 +1627,25 @@ function mapHostHistoryToFrame(
 					if (nextMatches) {
 						pos = after;
 						matched += row.length;
+						lastMatchedIndex = historyIndex;
 						break;
 					}
 					occurrence = stream.indexOf(row, occurrence + 1);
 				}
 			}
-			if (matched > bestMatched) {
-				bestMatched = matched;
-				bestPos = pos;
-			}
+			consider(pos, matched, lastSignificantIndex < 0 || lastMatchedIndex >= lastSignificantIndex);
 		}
 	}
-	if (bestPos < 0) {
-		let pos = 0;
-		for (const row of history) {
-			if (stream.startsWith(row, pos)) pos += row.length;
-		}
-		bestPos = pos;
-	}
-	const pos = Math.max(0, Math.min(stream.length, bestPos));
-	let cumulative = 0;
-	let rawStart = newLines.length;
-	let prefix: string | undefined;
-	for (let index = 0; index < entries.length; index++) {
-		const entry = entries[index]!;
-		const end = cumulative + entry.text.length;
-		if (pos < cumulative || (pos === cumulative && index === 0)) {
-			rawStart = entry.rawIndex;
-			prefix = undefined;
-			break;
-		}
-		if (pos < end) {
-			rawStart = entry.rawIndex;
-			prefix = entry.text.slice(0, pos - cumulative);
-			break;
-		}
-		if (pos === end) {
-			rawStart = entries[index + 1]?.rawIndex ?? newLines.length;
-			prefix = undefined;
-			break;
-		}
-		cumulative = end;
-	}
-	const frontier = Math.max(0, Math.min(transcriptLineCount - leading, rawStart - leading));
-	return prefix ? { frontier, prefix } : { frontier };
+	if (bestPos < 0 || bestMatched < 3) return unmatched();
+	const wholeHistory = historyLines.length < 256;
+	const strongCoverage = bestMatched >= historyStream.length * 0.5;
+	const completeTail = wholeHistory && bestEnded;
+	if (!strongCoverage && !completeTail) return unmatched();
+	if (Number.isFinite(expectedEnd) && !completeTail && !nearExpected(bestPos)) return unmatched();
+	return resultAt(bestPos);
 }
+
+export const __mapHostHistoryToFrameForTest = mapHostHistoryToFrame;
 
 type LaneHistory = { rows: string[]; top: number; width: number; offset: number };
 type AnchoredHandoffState = {
@@ -9107,6 +9216,13 @@ export class TUI extends Container {
 					hostResizeState.historyLines,
 					leading,
 					sourceTranscriptLineCount,
+					{
+						previousLines: this.#latestRenderedLines,
+						previousFrontier: this.#nativeScrollbackViewportTop,
+						historySize: hostResizeState.historySize,
+						height,
+						fallbackFrontier: this.#nativeScrollbackViewportTop,
+					},
 				);
 			}
 			if (hasStickySuffix && height > 0 && (this.#manualViewportTop === undefined || shortTool)) {
@@ -9591,15 +9707,25 @@ export class TUI extends Container {
 			this.#manualViewportTop === undefined
 		) {
 			const mapped =
-				earlyHostResize ??
-				mapHostHistoryToFrame(newLines, hostResizeState.historyLines, leading, nextTranscriptLineCount);
-			this.#nativeScrollbackViewportTop = mapped.frontier;
-			this.#archivedMasks = [];
-			this.#partialLaneRow = mapped.prefix ? { row: mapped.frontier, prefix: mapped.prefix } : undefined;
-			if (wasLiveTailActive) this.#liveTailBaselineViewportTop = mapped.frontier;
-			this.#scrollbackResumeViewportTop = mapped.frontier > naturalViewportTop ? mapped.frontier : undefined;
-			this.#suffixContractionFrontier = false;
-			mappedBody = true;
+				(earlyHostResize && !earlyHostResize.uncertain ? earlyHostResize : undefined) ??
+				mapHostHistoryToFrame(newLines, hostResizeState.historyLines, leading, nextTranscriptLineCount, {
+					previousLines: previousLogicalFrame,
+					previousFrontier: this.#nativeScrollbackViewportTop,
+					historySize: hostResizeState.historySize,
+					height,
+					fallbackFrontier: this.#nativeScrollbackViewportTop,
+				});
+			if (mapped.uncertain) {
+				mappedBody = true;
+			} else {
+				this.#nativeScrollbackViewportTop = mapped.frontier;
+				this.#archivedMasks = [];
+				this.#partialLaneRow = mapped.prefix ? { row: mapped.frontier, prefix: mapped.prefix } : undefined;
+				if (wasLiveTailActive) this.#liveTailBaselineViewportTop = mapped.frontier;
+				this.#scrollbackResumeViewportTop = mapped.frontier > naturalViewportTop ? mapped.frontier : undefined;
+				this.#suffixContractionFrontier = false;
+				mappedBody = true;
+			}
 		}
 		// A cursorless layout can temporarily trade header space for a picker.
 		// Once the header is exhausted, even an editor without an IME marker
