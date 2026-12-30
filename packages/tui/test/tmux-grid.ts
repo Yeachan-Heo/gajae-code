@@ -80,12 +80,12 @@ export class TmuxGrid {
 	rupper = 0;
 	rlower: number;
 	// parser state
-	private savedCx = 0;
-	private savedCy = 0;
-	private hasSaved = false;
-	private state: "normal" | "esc" | "csi" | "osc" | "osc_esc" | "dcs" | "dcs_esc" = "normal";
-	private csi = "";
-	private osc = "";
+	#savedCx = 0;
+	#savedCy = 0;
+	#hasSaved = false;
+	#state: "normal" | "esc" | "csi" | "osc" | "osc_esc" | "dcs" | "dcs_esc" = "normal";
+	#csi = "";
+	#osc = "";
 	constructor(sx: number, sy: number, hlimit = 5000) {
 		this.sx = sx;
 		this.sy = sy;
@@ -102,12 +102,12 @@ export class TmuxGrid {
 		copy.cy = this.cy;
 		copy.rupper = this.rupper;
 		copy.rlower = this.rlower;
-		copy.savedCx = this.savedCx;
-		copy.savedCy = this.savedCy;
-		copy.hasSaved = this.hasSaved;
-		copy.state = this.state;
-		copy.csi = this.csi;
-		copy.osc = this.osc;
+		copy.#savedCx = this.#savedCx;
+		copy.#savedCy = this.#savedCy;
+		copy.#hasSaved = this.#hasSaved;
+		copy.#state = this.#state;
+		copy.#csi = this.#csi;
+		copy.#osc = this.#osc;
 		return copy;
 	}
 	total(): number {
@@ -128,12 +128,12 @@ export class TmuxGrid {
 	getHistorySize(): number {
 		return this.hsize;
 	}
-	private ensureLine(index: number): Line {
+	#ensureLine(index: number): Line {
 		while (this.lines.length <= index) this.lines.push(new Line());
 		return this.lines[index]!;
 	}
-	private emptyLine(index: number): void {
-		this.ensureLine(index);
+	#emptyLine(index: number): void {
+		this.#ensureLine(index);
 		this.lines[index] = new Line();
 	}
 	scrollHistory(): void {
@@ -147,7 +147,7 @@ export class TmuxGrid {
 		if (count <= 0) return;
 		if (start > 0 && this.lines[start - 1]) this.lines[start - 1]!.wrapped = false;
 		for (let i = start; i < start + count; i++) {
-			this.ensureLine(i);
+			this.#ensureLine(i);
 			this.lines[i] = new Line();
 		}
 	}
@@ -317,7 +317,7 @@ export class TmuxGrid {
 				if (available > 0) {
 					const del = Math.min(available, needed);
 					// delete bottom del screen lines
-					this.viewDeleteBottom(oldh - del, del);
+					this.#viewDeleteBottom(oldh - del, del);
 				}
 				const deleted = available > 0 ? Math.min(available, oldh - sy) : 0;
 				needed -= deleted;
@@ -325,7 +325,7 @@ export class TmuxGrid {
 					this.hscrolled += needed;
 					this.hsize += needed;
 				}
-				this.adjustLines(this.hsize + sy);
+				this.#adjustLines(this.hsize + sy);
 			} else {
 				// grow
 				let needed = sy - oldh;
@@ -350,9 +350,9 @@ export class TmuxGrid {
 			this.rlower = sy - 1;
 		}
 		if (reflow) {
-			const [wx, wy] = this.gridWrapPosition(cx0, cyAbs);
-			this.gridReflow(sx);
-			const [nx, ny] = this.gridUnwrapPosition(wx, wy);
+			const [wx, wy] = this.#gridWrapPosition(cx0, cyAbs);
+			this.#gridReflow(sx);
+			const [nx, ny] = this.#gridUnwrapPosition(wx, wy);
 			cx0 !== undefined;
 			this.cx = nx;
 			cyAbs = ny;
@@ -366,7 +366,7 @@ export class TmuxGrid {
 		// clamp cursor x/y to screen (tmux sets s->cx, s->cy; sx maybe allowed? cy valid)
 		if (this.cy >= this.sy) this.cy = this.sy - 1;
 	}
-	private viewDeleteBottom(pyScreen: number, ny: number): void {
+	#viewDeleteBottom(pyScreen: number, ny: number): void {
 		if (ny <= 0) return;
 		const start = this.hsize + pyScreen;
 		for (let i = start; i < start + ny; i++) {
@@ -374,11 +374,11 @@ export class TmuxGrid {
 		}
 		if (start > 0 && this.lines[start - 1]) this.lines[start - 1]!.wrapped = false;
 	}
-	private adjustLines(n: number): void {
+	#adjustLines(n: number): void {
 		while (this.lines.length < n) this.lines.push(new Line());
 		if (this.lines.length > n) this.lines.length = n;
 	}
-	private gridWrapPosition(px: number, py: number): [number, number] {
+	#gridWrapPosition(px: number, py: number): [number, number] {
 		let ax = 0,
 			ay = 0;
 		for (let yy = 0; yy < py; yy++) {
@@ -394,7 +394,7 @@ export class TmuxGrid {
 		else ax += px;
 		return [ax, ay];
 	}
-	private gridUnwrapPosition(wx: number, wy: number): [number, number] {
+	#gridUnwrapPosition(wx: number, wy: number): [number, number] {
 		const total = this.hsize + this.sy;
 		let yy = 0,
 			ay = 0;
@@ -415,7 +415,7 @@ export class TmuxGrid {
 		}
 		return [wx, yy];
 	}
-	private gridReflow(sx: number): void {
+	#gridReflow(sx: number): void {
 		const syNew = this.sy;
 		const target: Line[] = [];
 		const add = (n: number): number => {
@@ -446,11 +446,11 @@ export class TmuxGrid {
 				continue;
 			}
 			if (width > sx) {
-				this.reflowSplit(target, yy, sx, at);
+				this.#reflowSplit(target, yy, sx, at);
 				continue;
 			}
 			if (gl.wrapped) {
-				this.reflowJoin(target, yy, sx, width, false, n);
+				this.#reflowJoin(target, yy, sx, width, false, n);
 				continue;
 			}
 			target.push(gl.copy());
@@ -462,7 +462,7 @@ export class TmuxGrid {
 		if (this.hscrolled > this.hsize) this.hscrolled = this.hsize;
 		this.lines = target.slice(0, target.length);
 	}
-	private reflowSplit(target: Line[], yy: number, sx: number, at: number): void {
+	#reflowSplit(target: Line[], yy: number, sx: number, at: number): void {
 		const gl = this.lines[yy]!;
 		const used = gl.cellused;
 		const flagsWrapped = gl.wrapped;
@@ -510,17 +510,10 @@ export class TmuxGrid {
 		gl.dead = true;
 		if (yy <= this.hscrolled) this.hscrolled += lines - 1;
 		if (width < sx && flagsWrapped) {
-			this.reflowJoin(target, yy, sx, width, true, this.hsize + this.sy);
+			this.#reflowJoin(target, yy, sx, width, true, this.hsize + this.sy);
 		}
 	}
-	private reflowJoin(
-		target: Line[],
-		yy: number,
-		sx: number,
-		width: number,
-		already: boolean,
-		sourceCount: number,
-	): void {
+	#reflowJoin(target: Line[], yy: number, sx: number, width: number, already: boolean, sourceCount: number): void {
 		let to: number;
 		let gl: Line;
 		if (!already) {
@@ -585,14 +578,14 @@ export class TmuxGrid {
 	}
 	// ---------- ANSI stream parsing ----------
 	write(data: string): void {
-		for (const ch of data) this.feed(ch);
+		for (const ch of data) this.#feed(ch);
 	}
-	private feed(ch: string): void {
+	#feed(ch: string): void {
 		const code = ch.codePointAt(0)!;
-		switch (this.state) {
+		switch (this.#state) {
 			case "normal":
 				if (code === 0x1b) {
-					this.state = "esc";
+					this.#state = "esc";
 					return;
 				}
 				if (ch === "\r") {
@@ -621,17 +614,17 @@ export class TmuxGrid {
 				return;
 			case "esc":
 				if (ch === "[") {
-					this.state = "csi";
-					this.csi = "";
+					this.#state = "csi";
+					this.#csi = "";
 					return;
 				}
 				if (ch === "]") {
-					this.state = "osc";
-					this.osc = "";
+					this.#state = "osc";
+					this.#osc = "";
 					return;
 				}
 				if (ch === "P") {
-					this.state = "dcs";
+					this.#state = "dcs";
 					return;
 				}
 				if (ch === "D") {
@@ -640,7 +633,7 @@ export class TmuxGrid {
 						this.scrollHistory();
 						this.cy = this.rlower;
 					} else if (this.cy < this.sy - 1) this.cy++;
-					this.state = "normal";
+					this.#state = "normal";
 					return;
 				}
 				if (ch === "M") {
@@ -651,22 +644,22 @@ export class TmuxGrid {
 						for (let i = h + this.sy - 1; i > h; i--) this.lines[i] = this.lines[i - 1]!.copy();
 						this.lines[h] = new Line();
 					} else if (this.cy > 0) this.cy--;
-					this.state = "normal";
+					this.#state = "normal";
 					return;
 				}
 				if (ch === "7") {
-					this.savedCx = this.cx;
-					this.savedCy = this.cy;
-					this.hasSaved = true;
-					this.state = "normal";
+					this.#savedCx = this.cx;
+					this.#savedCy = this.cy;
+					this.#hasSaved = true;
+					this.#state = "normal";
 					return;
 				}
 				if (ch === "8") {
-					if (this.hasSaved) {
-						this.cx = this.savedCx;
-						this.cy = this.savedCy;
+					if (this.#hasSaved) {
+						this.cx = this.#savedCx;
+						this.cy = this.#savedCy;
 					}
-					this.state = "normal";
+					this.#state = "normal";
 					return;
 				}
 				if (ch === "c") {
@@ -677,50 +670,50 @@ export class TmuxGrid {
 					this.cy = 0;
 					this.lines = Array.from({ length: this.sy }, () => new Line());
 					this.sx = this.sx;
-					this.state = "normal";
+					this.#state = "normal";
 					return;
 				}
 				if (ch === "(" || ch === ")" || ch === "*" || ch === "+" || ch === "=" || ch === ">" || ch === "#") {
 					// consume next char as part of sequence
-					this.state = "normal";
+					this.#state = "normal";
 					return; // not exact (should consume next); tolerate
 				}
-				this.state = "normal";
+				this.#state = "normal";
 				return;
 			case "csi": {
 				if (code >= 0x40 && code <= 0x7e) {
-					this.executeCsi(ch, this.csi);
-					this.state = "normal";
-					this.csi = "";
+					this.#executeCsi(ch, this.#csi);
+					this.#state = "normal";
+					this.#csi = "";
 				} else {
-					this.csi += ch;
+					this.#csi += ch;
 				}
 				return;
 			}
 			case "osc":
 				if (code === 0x07) {
-					this.state = "normal";
+					this.#state = "normal";
 					return;
 				}
 				if (code === 0x1b) {
-					this.state = "osc_esc";
+					this.#state = "osc_esc";
 					return;
 				}
 				return;
 			case "osc_esc":
-				if (ch === "\\") this.state = "normal";
-				else this.state = "osc";
+				if (ch === "\\") this.#state = "normal";
+				else this.#state = "osc";
 				return;
 			case "dcs":
-				if (code === 0x1b) this.state = "dcs_esc";
+				if (code === 0x1b) this.#state = "dcs_esc";
 				return;
 			case "dcs_esc":
-				if (ch === "\\") this.state = "normal";
-				else this.state = "dcs";
+				if (ch === "\\") this.#state = "normal";
+				else this.#state = "dcs";
 				return;
 		}
 	}
-	private executeCsi(final: string, body: string): void {
+	#executeCsi(final: string, body: string): void {
 		if (body.startsWith("?")) {
 			// private modes/sequences: ignore (DECTCEM, sync, sixel query etc)
 			return;
@@ -736,23 +729,23 @@ export class TmuxGrid {
 		};
 		switch (final) {
 			case "A":
-				this.up(p(0, 1));
+				this.#up(p(0, 1));
 				break;
 			case "B":
-				this.down(p(0, 1));
+				this.#down(p(0, 1));
 				break;
 			case "C":
-				this.right(p(0, 1));
+				this.#right(p(0, 1));
 				break;
 			case "D":
-				this.left(p(0, 1));
+				this.#left(p(0, 1));
 				break;
 			case "E":
-				this.down(p(0, 1));
+				this.#down(p(0, 1));
 				this.cx = 0;
 				break;
 			case "F":
-				this.up(p(0, 1));
+				this.#up(p(0, 1));
 				this.cx = 0;
 				break;
 			case "G":
@@ -809,14 +802,14 @@ export class TmuxGrid {
 				break;
 			}
 			case "s":
-				this.savedCx = this.cx;
-				this.savedCy = this.cy;
-				this.hasSaved = true;
+				this.#savedCx = this.cx;
+				this.#savedCy = this.cy;
+				this.#hasSaved = true;
 				break;
 			case "u":
-				if (this.hasSaved) {
-					this.cx = this.savedCx;
-					this.cy = this.savedCy;
+				if (this.#hasSaved) {
+					this.cx = this.#savedCx;
+					this.cy = this.#savedCy;
 				}
 				break;
 			// SGR m, DA c, DSR n, window t, cursor shape q, modes etc ignored
@@ -824,14 +817,14 @@ export class TmuxGrid {
 				break;
 		}
 	}
-	private up(ny: number): void {
+	#up(ny: number): void {
 		ny = Math.max(1, ny);
 		if (this.cy < this.rupper) ny = Math.min(ny, this.cy);
 		else ny = Math.min(ny, this.cy - this.rupper);
 		this.cy -= ny;
 		if (this.cx === this.sx) this.cx--;
 	}
-	private down(ny: number): void {
+	#down(ny: number): void {
 		ny = Math.max(1, ny);
 		if (this.cy > this.rlower) ny = Math.min(ny, this.sy - 1 - this.cy);
 		else ny = Math.min(ny, this.rlower - this.cy);
@@ -839,13 +832,13 @@ export class TmuxGrid {
 		if (this.cx === this.sx) this.cx--;
 		else if (ny === 0) return;
 	}
-	private right(nx: number): void {
+	#right(nx: number): void {
 		nx = Math.max(1, nx);
 		if (nx > this.sx - 1 - this.cx) nx = this.sx - 1 - this.cx;
 		if (nx <= 0) return;
 		this.cx += nx;
 	}
-	private left(nx: number): void {
+	#left(nx: number): void {
 		nx = Math.max(1, nx);
 		if (nx > this.cx) nx = this.cx;
 		if (nx <= 0) return;

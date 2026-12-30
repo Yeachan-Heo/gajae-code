@@ -302,6 +302,17 @@ describe("tmux host history mapping", () => {
 		expect(mapped).toEqual({ frontier: 10, uncertain: true });
 	});
 
+	it("keeps the uncertain frontier when the history-match search is truncated", () => {
+		const newRows = Array.from({ length: 1020 }, () => "x");
+		const history = Array.from({ length: 256 }, () => "x");
+		const mapped = __mapHostHistoryToFrameForTest(newRows, history, 0, newRows.length, {
+			historySize: 1000,
+			height: 20,
+			previousFrontier: 1000,
+		});
+		expect(mapped).toEqual({ frontier: 1000, uncertain: true });
+	});
+
 	it("clips mapped card header prefixes using the lane content representation", () => {
 		const frame = ["┌─ Bash card title ─┐"];
 		const mapped = __mapHostHistoryToFrameForTest(frame, ["┌─ Bash ca"], 0, frame.length);

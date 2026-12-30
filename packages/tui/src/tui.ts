@@ -1550,13 +1550,19 @@ function mapHostHistoryToFrame(
 	const hasExpectation = Number.isFinite(expectedEnd) || Number.isFinite(expectedFrontier);
 
 	const exactMatches: Array<{ start: number; end: number }> = [];
+	let exactSearchTruncated = false;
 	let searchFrom = 0;
-	while (exactMatches.length < 512) {
+	while (true) {
 		const found = stream.indexOf(historyStream, searchFrom);
 		if (found < 0) break;
+		if (exactMatches.length >= 512) {
+			exactSearchTruncated = true;
+			break;
+		}
 		exactMatches.push({ start: found, end: found + historyStream.length });
 		searchFrom = found + 1;
 	}
+	if (exactSearchTruncated) return unmatched();
 	if (exactMatches.length > 0) {
 		if (exactMatches.length === 1) return resultAt(exactMatches[0]!.end);
 		const selected = selectByExpectation(exactMatches.map(match => match.end));
@@ -1589,13 +1595,19 @@ function mapHostHistoryToFrame(
 	if (suffixLength >= Math.max(3, Math.min(16, lastHistoryRow.length))) {
 		const suffix = historyStream.slice(-suffixLength);
 		const suffixEnds: number[] = [];
+		let suffixSearchTruncated = false;
 		let searchFrom = 0;
-		while (suffixEnds.length < 512) {
+		while (true) {
 			const found = stream.indexOf(suffix, searchFrom);
 			if (found < 0) break;
+			if (suffixEnds.length >= 512) {
+				suffixSearchTruncated = true;
+				break;
+			}
 			suffixEnds.push(found + suffixLength);
 			searchFrom = found + 1;
 		}
+		if (suffixSearchTruncated) return unmatched();
 		const bestEnd = suffixEnds[0];
 		let selected = bestEnd === undefined ? undefined : selectByExpectation(suffixEnds);
 		if (!selected && bestEnd !== undefined && !hasExpectation && historyLines.length < 256) {
@@ -1663,11 +1675,16 @@ function mapHostHistoryToFrame(
 	for (let index = 0; index < historyRows.length; index++) {
 		if (historyRows[index]!.length >= 3) lastSignificantIndex = index;
 	}
+	let anchorSearchTruncated = false;
 	for (const anchor of anchorRows) {
 		let from = 0;
-		while (occurrences < 512) {
+		while (true) {
 			const found = stream.indexOf(anchor, from);
 			if (found < 0) break;
+			if (occurrences >= 512) {
+				anchorSearchTruncated = true;
+				break;
+			}
 			from = found + 1;
 			occurrences++;
 			let pos = found + anchor.length;
@@ -1711,7 +1728,9 @@ function mapHostHistoryToFrame(
 			}
 			consider(pos, matched, lastSignificantIndex < 0 || lastMatchedIndex >= lastSignificantIndex);
 		}
+		if (anchorSearchTruncated) break;
 	}
+	if (anchorSearchTruncated) return unmatched();
 	if (bestPos < 0 || bestMatched < 3) return unmatched();
 	const wholeHistory = historyLines.length < 256;
 	const strongCoverage = bestMatched >= historyStream.length * 0.5;

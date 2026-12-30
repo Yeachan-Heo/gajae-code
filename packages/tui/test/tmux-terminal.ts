@@ -131,8 +131,12 @@ export class TmuxTerminal implements Terminal {
 	}
 
 	async waitForRender(): Promise<void> {
-		await new Promise<void>(resolve => process.nextTick(resolve));
-		await new Promise<void>(resolve => setTimeout(resolve, 20));
+		const tick = Promise.withResolvers<void>();
+		process.nextTick(tick.resolve);
+		await tick.promise;
+		const delay = Promise.withResolvers<void>();
+		setTimeout(delay.resolve, 20);
+		await delay.promise;
 	}
 
 	resize(columns: number, rows: number): void {
