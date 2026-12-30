@@ -199,68 +199,68 @@ test.each(["prompt", "submit"] as const)("%s waits for the caller's durable pref
 	await evaluation?.done;
 });
 
-test.each([
-	"prompt",
-	"submit",
-] as const)("%s releases its reservation when durable persistence fails", async operation => {
-	const baseline = getPromptImageProcessBudgetSnapshot();
-	const session = buildSession();
-	const evaluation = operation === "submit" ? holdEvaluation(session) : undefined;
-	const controller = createSessionImageInput(session);
-	const failure = new Error("durable write refused");
-	const options = {
-		onPreflightAcceptCommit: async () => {
-			throw failure;
-		},
-	};
-	const pending =
-		operation === "prompt"
-			? controller.prompt("not admitted", [image()], options)
-			: controller.submitUserMessage("not admitted", [image()], { ...options, deliverAs: "followUp" });
-	await expect(pending).rejects.toBe(failure);
-	expect(providerCalls).toBe(0);
-	expect(session.getQueuedMessages().followUp).toEqual([]);
-	expect(getPromptImageProcessBudgetSnapshot()).toEqual(baseline);
-	evaluation?.release();
-	await evaluation?.done;
-});
+test.each(["prompt", "submit"] as const)(
+	"%s releases its reservation when durable persistence fails",
+	async operation => {
+		const baseline = getPromptImageProcessBudgetSnapshot();
+		const session = buildSession();
+		const evaluation = operation === "submit" ? holdEvaluation(session) : undefined;
+		const controller = createSessionImageInput(session);
+		const failure = new Error("durable write refused");
+		const options = {
+			onPreflightAcceptCommit: async () => {
+				throw failure;
+			},
+		};
+		const pending =
+			operation === "prompt"
+				? controller.prompt("not admitted", [image()], options)
+				: controller.submitUserMessage("not admitted", [image()], { ...options, deliverAs: "followUp" });
+		await expect(pending).rejects.toBe(failure);
+		expect(providerCalls).toBe(0);
+		expect(session.getQueuedMessages().followUp).toEqual([]);
+		expect(getPromptImageProcessBudgetSnapshot()).toEqual(baseline);
+		evaluation?.release();
+		await evaluation?.done;
+	},
+);
 
-test.each([
-	"prompt",
-	"submit",
-] as const)("%s rechecks cancellation after an awaited persistence fence", async operation => {
-	const baseline = getPromptImageProcessBudgetSnapshot();
-	const session = buildSession();
-	const evaluation = operation === "submit" ? holdEvaluation(session) : undefined;
-	const controller = createSessionImageInput(session);
-	const entered = deferred();
-	const commit = deferred();
-	const signal = new AbortController();
-	const options = {
-		preflightSignal: signal.signal,
-		onPreflightAcceptCommit: async () => {
-			entered.resolve();
-			await commit.promise;
-		},
-	};
-	const pending =
-		operation === "prompt"
-			? controller.prompt("cancel during commit", [image()], options)
-			: controller.submitUserMessage("cancel during commit", [image()], { ...options, deliverAs: "followUp" });
-	const rejected = pending.then(
-		() => undefined,
-		error => error,
-	);
-	await entered.promise;
-	signal.abort();
-	commit.resolve();
-	expect(await rejected).toBeDefined();
-	expect(providerCalls).toBe(0);
-	expect(session.getQueuedMessages().followUp).toEqual([]);
-	expect(getPromptImageProcessBudgetSnapshot()).toEqual(baseline);
-	evaluation?.release();
-	await evaluation?.done;
-});
+test.each(["prompt", "submit"] as const)(
+	"%s rechecks cancellation after an awaited persistence fence",
+	async operation => {
+		const baseline = getPromptImageProcessBudgetSnapshot();
+		const session = buildSession();
+		const evaluation = operation === "submit" ? holdEvaluation(session) : undefined;
+		const controller = createSessionImageInput(session);
+		const entered = deferred();
+		const commit = deferred();
+		const signal = new AbortController();
+		const options = {
+			preflightSignal: signal.signal,
+			onPreflightAcceptCommit: async () => {
+				entered.resolve();
+				await commit.promise;
+			},
+		};
+		const pending =
+			operation === "prompt"
+				? controller.prompt("cancel during commit", [image()], options)
+				: controller.submitUserMessage("cancel during commit", [image()], { ...options, deliverAs: "followUp" });
+		const rejected = pending.then(
+			() => undefined,
+			error => error,
+		);
+		await entered.promise;
+		signal.abort();
+		commit.resolve();
+		expect(await rejected).toBeDefined();
+		expect(providerCalls).toBe(0);
+		expect(session.getQueuedMessages().followUp).toEqual([]);
+		expect(getPromptImageProcessBudgetSnapshot()).toEqual(baseline);
+		evaluation?.release();
+		await evaluation?.done;
+	},
+);
 
 test("preflight persistence without core acceptance releases image capacity", async () => {
 	const baseline = getPromptImageProcessBudgetSnapshot();
@@ -483,27 +483,27 @@ test("queued admission returns the real receipt and cancel releases only its own
 	await evaluation.done;
 });
 
-test.each([
-	"prompt",
-	"submit",
-] as const)("%s cancellation before admission discards only owned staged bytes", async operation => {
-	const baseline = getPromptImageProcessBudgetSnapshot();
-	const session = buildSession();
-	const controller = createSessionImageInput(session);
-	const signal = new AbortController();
-	const pending =
-		operation === "prompt"
-			? controller.prompt("cancelled", [image()], { preflightSignal: signal.signal })
-			: controller.submitUserMessage("cancelled", [image()], {
-					deliverAs: "followUp",
-					preflightSignal: signal.signal,
-				});
-	expect(getPromptImageProcessBudgetSnapshot().concurrentFinishes).toBe(baseline.concurrentFinishes + 1);
-	signal.abort();
-	await expect(pending).rejects.toBeDefined();
-	expect(getPromptImageProcessBudgetSnapshot()).toEqual(baseline);
-	expect(providerCalls).toBe(0);
-});
+test.each(["prompt", "submit"] as const)(
+	"%s cancellation before admission discards only owned staged bytes",
+	async operation => {
+		const baseline = getPromptImageProcessBudgetSnapshot();
+		const session = buildSession();
+		const controller = createSessionImageInput(session);
+		const signal = new AbortController();
+		const pending =
+			operation === "prompt"
+				? controller.prompt("cancelled", [image()], { preflightSignal: signal.signal })
+				: controller.submitUserMessage("cancelled", [image()], {
+						deliverAs: "followUp",
+						preflightSignal: signal.signal,
+					});
+		expect(getPromptImageProcessBudgetSnapshot().concurrentFinishes).toBe(baseline.concurrentFinishes + 1);
+		signal.abort();
+		await expect(pending).rejects.toBeDefined();
+		expect(getPromptImageProcessBudgetSnapshot()).toEqual(baseline);
+		expect(providerCalls).toBe(0);
+	},
+);
 
 test("signal cancellation after admission removes the exact tracked image submission", async () => {
 	const baseline = getPromptImageProcessBudgetSnapshot();
@@ -541,25 +541,23 @@ test("concurrent preparation shares one decoder slot without deleting the winnin
 	await evaluation.done;
 });
 
-test.each([
-	"block",
-	"unsupported",
-	"model-change",
-	"resize-change",
-] as const)("%s prevents final dispatch without a provider turn", async reason => {
-	const baseline = getPromptImageProcessBudgetSnapshot();
-	const session = buildSession();
-	if (reason === "block") session.settings.set("images.blockImages", true);
-	if (reason === "unsupported") session.agent.setModel({ ...session.model!, input: ["text"] });
-	const pending = createSessionImageInput(session).prompt("image", [image()]);
-	if (reason === "model-change") session.agent.setModel({ ...session.model! });
-	if (reason === "resize-change") session.settings.set("images.autoResize", true);
-	await expect(pending).rejects.toMatchObject({
-		code: reason === "block" ? "operation_prohibited" : reason === "unsupported" ? "invalid_input" : "busy",
-	});
-	expect(getPromptImageProcessBudgetSnapshot()).toEqual(baseline);
-	expect(providerCalls).toBe(0);
-});
+test.each(["block", "unsupported", "model-change", "resize-change"] as const)(
+	"%s prevents final dispatch without a provider turn",
+	async reason => {
+		const baseline = getPromptImageProcessBudgetSnapshot();
+		const session = buildSession();
+		if (reason === "block") session.settings.set("images.blockImages", true);
+		if (reason === "unsupported") session.agent.setModel({ ...session.model!, input: ["text"] });
+		const pending = createSessionImageInput(session).prompt("image", [image()]);
+		if (reason === "model-change") session.agent.setModel({ ...session.model! });
+		if (reason === "resize-change") session.settings.set("images.autoResize", true);
+		await expect(pending).rejects.toMatchObject({
+			code: reason === "block" ? "operation_prohibited" : reason === "unsupported" ? "invalid_input" : "busy",
+		});
+		expect(getPromptImageProcessBudgetSnapshot()).toEqual(baseline);
+		expect(providerCalls).toBe(0);
+	},
+);
 
 test.each([
 	["whitespace", () => ({ ...image(), data: `${image().data}\n` })],
@@ -1048,48 +1046,48 @@ test("committed replacement permits a fresh facade but never revives its predece
 	await evaluation.done;
 });
 
-test.each([
-	"quarantined",
-	"observation-failed",
-] as const)("%s retains accepted capacity even after the late consumer finishes", async reason => {
-	const baseline = getPromptImageProcessBudgetSnapshot();
-	const started = deferred();
-	const finish = deferred();
-	const resource = deferred();
-	let handle: string | undefined;
-	let session: AgentSession;
-	session = buildSession([
-		async () => {
-			handle = session.activePromptHandle;
-			if (!handle) throw new Error("Expected actual resource identity");
-			session.agent.resourceLedger.track(handle, "post_prompt", "unfenced consumer", resource.promise);
-			started.resolve();
-			await finish.promise;
-			return { content: ["done"] };
-		},
-	]);
-	const warning = vi.spyOn(logger, "warn").mockImplementation(() => {});
-	const controller = createSessionImageInput(session);
-	const pending = controller.prompt("retain without proof", [image()]);
-	await started.promise;
-	if (!handle) throw new Error("Expected captured resource handle");
-	const retained = getPromptImageProcessBudgetSnapshot();
-	const observation = vi.spyOn(session.agent.resourceLedger, "waitForSettlement");
-	if (reason === "quarantined")
-		observation.mockResolvedValue({ status: "unfenced", reason: "quarantined", pending: [] });
-	else observation.mockRejectedValue(new Error("observation unavailable"));
-	finish.resolve();
-	await pending;
-	await tick();
-	controller.dispose();
-	resource.resolve();
-	await tick();
-	expect(getPromptImageProcessBudgetSnapshot()).toEqual(retained);
-	expect(retained.sourceBytes).toBeGreaterThan(baseline.sourceBytes);
-	expect(warning.mock.calls.some(call => String(call[0]).includes("capacity retained"))).toBe(true);
-	// Intentionally no test-only release capability: unfenced capacity is retained
-	// process-wide just as in production (one tiny image per adversarial case).
-});
+test.each(["quarantined", "observation-failed"] as const)(
+	"%s retains accepted capacity even after the late consumer finishes",
+	async reason => {
+		const baseline = getPromptImageProcessBudgetSnapshot();
+		const started = deferred();
+		const finish = deferred();
+		const resource = deferred();
+		let handle: string | undefined;
+		let session: AgentSession;
+		session = buildSession([
+			async () => {
+				handle = session.activePromptHandle;
+				if (!handle) throw new Error("Expected actual resource identity");
+				session.agent.resourceLedger.track(handle, "post_prompt", "unfenced consumer", resource.promise);
+				started.resolve();
+				await finish.promise;
+				return { content: ["done"] };
+			},
+		]);
+		const warning = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const controller = createSessionImageInput(session);
+		const pending = controller.prompt("retain without proof", [image()]);
+		await started.promise;
+		if (!handle) throw new Error("Expected captured resource handle");
+		const retained = getPromptImageProcessBudgetSnapshot();
+		const observation = vi.spyOn(session.agent.resourceLedger, "waitForSettlement");
+		if (reason === "quarantined")
+			observation.mockResolvedValue({ status: "unfenced", reason: "quarantined", pending: [] });
+		else observation.mockRejectedValue(new Error("observation unavailable"));
+		finish.resolve();
+		await pending;
+		await tick();
+		controller.dispose();
+		resource.resolve();
+		await tick();
+		expect(getPromptImageProcessBudgetSnapshot()).toEqual(retained);
+		expect(retained.sourceBytes).toBeGreaterThan(baseline.sourceBytes);
+		expect(warning.mock.calls.some(call => String(call[0]).includes("capacity retained"))).toBe(true);
+		// Intentionally no test-only release capability: unfenced capacity is retained
+		// process-wide just as in production (one tiny image per adversarial case).
+	},
+);
 
 test("owner replacement followed by ABA cannot revive the old facade", async () => {
 	const baseline = getPromptImageProcessBudgetSnapshot();
@@ -1240,9 +1238,9 @@ test("tracked media-only prompts are accepted while an empty tracked prompt is r
 	const session = buildSession();
 	const { video, audio } = await mixedMediaRefs();
 	const evaluation = holdEvaluation(session);
-	await expect(
-		session.submitUserMessage("", { deliverAs: "followUp", trackSubmission: true }),
-	).rejects.toMatchObject({ code: "invalid_input" });
+	await expect(session.submitUserMessage("", { deliverAs: "followUp", trackSubmission: true })).rejects.toMatchObject({
+		code: "invalid_input",
+	});
 	await expect(
 		session.submitUserMessage("   ", { deliverAs: "followUp", trackSubmission: true, videoReferences: [] }),
 	).rejects.toMatchObject({ code: "invalid_input" });
