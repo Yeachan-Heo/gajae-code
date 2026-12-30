@@ -1258,6 +1258,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			if (!this.#sending) this.#composer.handleInput(keyData);
 			return;
 		}
+		if (keyData === "G") this.#newOutput = false;
 		if (this.#rosterKey !== undefined) {
 			const sessions = this.#rows();
 			const index = sessions.findIndex(row => row.key === this.#rosterKey);
@@ -1321,7 +1322,6 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			this.#cycle(-1);
 			return;
 		}
-		if (keyData === "G") this.#newOutput = false;
 		if (this.#selectedKey?.startsWith("GJC:") && matchesKey(keyData, "escape")) {
 			this.#rosterKey = this.#selectedKey;
 			return;
@@ -2314,6 +2314,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			}
 		}
 
+		let reloadPreview = false;
 		if (
 			existing &&
 			(target.preview || (existing.windowStartOffset ?? 0) === 0) &&
@@ -2396,7 +2397,8 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 							prefixSegments = [...prefixSegments.slice(0, -1), merged];
 						}
 						const updated = this.#leafUpdate(existing, rawEntries, target.leafId);
-						if (updated) {
+						if (updated && previewHasUnresolvedToolResults(updated.entries)) reloadPreview = true;
+						else if (updated) {
 							const cache: ObserverCache = {
 								...existing,
 								leafId: updated.leafId,
@@ -2417,8 +2419,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 								preserveLayoutCache: updated.preserveLayoutCache,
 								changed: true,
 							};
-						}
-						if ((existing.windowStartOffset ?? 0) === 0) {
+						} else if ((existing.windowStartOffset ?? 0) === 0) {
 							const cache: ObserverCache = {
 								...existing,
 								completeOffset: existing.completeOffset + complete.bytes.length,
@@ -2442,7 +2443,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			}
 		}
 
-		if (!existing && target.preview && !target.full) {
+		if ((!existing || reloadPreview) && target.preview && !target.full) {
 			let windowBytes = DEFERRED_PREVIEW_WINDOW_BYTES;
 			for (;;) {
 				const slice = await readTranscriptSlice(target.filePath, "tail", windowBytes);

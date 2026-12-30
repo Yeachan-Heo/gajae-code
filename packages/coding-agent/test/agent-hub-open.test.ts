@@ -1328,6 +1328,90 @@ describe("Agent Hub immediate open and deferred retained loading", () => {
 		}
 	});
 
+	test("bounded preview reloads when an appended tool result lacks its call in cached history", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "append-orphan-tool-result.jsonl");
+		const assistantCalls = JSON.stringify({
+			type: "message",
+			id: "call-entry",
+			parentId: "intro",
+			timestamp: "2025-01-01T00:00:02.000Z",
+			message: {
+				role: "assistant",
+				content: [
+					{ type: "toolCall", id: "read-1", name: "read", arguments: { path: "/workspace/example.txt" } },
+					{ type: "toolCall", id: "bash-1", name: "bash", arguments: { command: "echo done" } },
+				],
+				timestamp: 2,
+			},
+		});
+		const readResult = JSON.stringify({
+			type: "message",
+			id: "read-result",
+			parentId: "pad",
+			timestamp: "2025-01-01T00:00:03.000Z",
+			message: {
+				role: "toolResult",
+				toolCallId: "read-1",
+				toolName: "read",
+				content: [{ type: "text", text: "READ-RESULT-MARKER" }],
+				isError: false,
+				timestamp: 3,
+			},
+		});
+		const initial = transcript([
+			messageLine("intro", "INTRO-MARKER"),
+			assistantCalls,
+			customPadLine("pad", "call-entry", "P".repeat(300 * 1024)),
+			readResult,
+			messageLine("tail", "PREVIEW-READY", "read-result"),
+		]);
+		await Bun.write(file, initial);
+		const registry = mainRegistry();
+		const rows = [retainedRow("child", { sessionFile: file })];
+		const overlay = hostedOverlay(registry, () => rows);
+		try {
+			const preview = () => overlay.renderHubDetail(120, 30, { previewKey: "GJC:child" }).join("\n");
+			await waitFor(() => preview().includes("PREVIEW-READY"), 1000);
+			await Bun.write(file, `${initial}${toolResultLine("bash-result", "bash-1", "BASH-RESULT-MARKER", "tail")}\n`);
+			overlay.refreshFromRegistry();
+			await waitFor(() => preview().includes("BASH-RESULT-MARKER"), 1000);
+			overlay.refreshFromRegistry();
+			await Bun.sleep(10);
+			expect(preview()).toContain("BASH-RESULT-MARKER");
+		} finally {
+			overlay.dispose();
+		}
+	});
+
+	test("G in roster preview clears the new-output footer", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "roster-follow.jsonl");
+		const { records, lastId } = numberedMessages("ROSTER", 10);
+		await Bun.write(file, transcript(records));
+		const registry = mainRegistry();
+		const rows = [retainedRow("child", { sessionFile: file })];
+		const overlay = hostedOverlay(registry, () => rows);
+		try {
+			const preview = () => overlay.renderHubDetail(120, 30, { previewKey: "GJC:child" }).join("\n");
+			await waitFor(() => preview().includes("ROSTER-009"), 1000);
+			expect(overlay.onRoster).toBe(true);
+			overlay.scrollByLines(-2);
+			expect(overlay.followingTail).toBe(false);
+			await Bun.write(file, transcript([...records, messageLine("roster-010", "ROSTER-010", lastId)]));
+			overlay.refreshFromRegistry();
+			await waitFor(() => overlay.hubNewOutput, 1000);
+			expect(preview()).toContain("New output — G to follow");
+			overlay.handleInput("G");
+			await waitFor(() => preview().includes("ROSTER-010"), 1000);
+			expect(overlay.hubNewOutput).toBe(false);
+			expect(preview()).not.toContain("New output — G to follow");
+			expect(preview()).toContain("FOLLOW");
+		} finally {
+			overlay.dispose();
+		}
+	});
+
 	test("revalidation after a forced full reload stays incremental instead of rereading the whole file", async () => {
 		const directory = await tempDir();
 		const file = path.join(directory, "full-revalidate.jsonl");
