@@ -334,7 +334,10 @@ describe("interactive background activity indicator", () => {
 			await waitFor(() => session.isBashRunning && session.isEvalRunning);
 			terminal.sendInput("\x03");
 			await waitFor(() => !session.isAwaitingIdle);
-			await waitFor(() => !session.isBashRunning);
+			// Shell teardown can outlast the UI polling window. Check cancellation,
+			// not just whether the process eventually stopped running.
+			expect((await bashRun).cancelled).toBe(true);
+			expect(session.isBashRunning).toBe(false);
 			expect(evalController.signal.aborted).toBe(true);
 			expect(mode.retryLoader).toBeUndefined();
 			expect(requests).toHaveLength(3);
