@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as crypto from "node:crypto";
-import * as fs from "node:fs";
 import * as path from "node:path";
 import { Agent, ThinkingLevel } from "@gajae-code/agent-core";
 import type { Model } from "@gajae-code/ai";
@@ -29,7 +28,7 @@ describe("session-owned model profile state", () => {
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 		authStorage.setRuntimeApiKey("anthropic", "test-key");
 		modelsPath = path.join(tempDir.path(), "models.yml");
-		fs.writeFileSync(
+		await Bun.write(
 			modelsPath,
 			`profiles:
   session-a:
@@ -484,7 +483,7 @@ describe("session-owned model profile state", () => {
 			["session-a", profileA],
 		] as const) {
 			const file = path.join(tempDir.path(), `v0243-${profileName}-${crypto.randomUUID()}.jsonl`);
-			fs.copyFileSync(fixture, file);
+			await Bun.write(file, Bun.file(fixture));
 			const settings = initialState(profileName);
 			const resumed = await cold(settings, file);
 			try {
@@ -680,7 +679,7 @@ describe("session-owned model profile state", () => {
 		const saved = await createSavedSession("session-a");
 		const settings = isolatedSettings();
 		const editedPath = path.join(tempDir.path(), "models-edited.yml");
-		fs.writeFileSync(
+		await Bun.write(
 			editedPath,
 			`profiles:
   session-a:
@@ -810,6 +809,34 @@ describe("session-owned model profile state", () => {
 		} finally {
 			await saved.session.dispose();
 			await saved.settings.close();
+		}
+	});
+
+	it("keeps a session role edit after clearContext without a new default selection", async () => {
+		const settings = isolatedSettings();
+		const session = makeSession(resolveModel("claude-sonnet-4-5"), settings);
+		const resumedSettings = isolatedSettings();
+		let resumed: AgentSession | undefined;
+		try {
+			await activateModelProfile(
+				{ session, modelRegistry, settings, profileName: "session-a" },
+				{ persistDefault: false },
+			);
+			session.setSessionModelRoleAssignments(new Map([["critic", "anthropic/claude-sonnet-4-5:high" as const]]));
+			await saveFile(session);
+			expect(await session.clearContext()).toBe(true);
+			const file = await saveFile(session);
+			resumed = await cold(resumedSettings, file);
+			expect(resumed.getActiveModelProfile()).toBe("session-a");
+			expect(resumedSettings.get("task.agentModelOverrides")).toMatchObject({
+				executor: "anthropic/claude-opus-5-6",
+				critic: "anthropic/claude-sonnet-4-5:high",
+			});
+		} finally {
+			await resumed?.dispose();
+			await session.dispose();
+			await settings.close();
+			await resumedSettings.close();
 		}
 	});
 
@@ -1096,7 +1123,7 @@ describe("session-owned model profile state", () => {
 		const settings = isolatedSettings();
 		settings.set("task.agentModelOverrides", { critic: "anthropic/claude-sonnet-4-6" });
 		const removedPath = path.join(tempDir.path(), "models-missing.yml");
-		fs.writeFileSync(removedPath, "profiles: {}\n");
+		await Bun.write(removedPath, "profiles: {}\n");
 		const missingRegistry = new ModelRegistry(authStorage, removedPath);
 		const manager = await SessionManager.open(saved.file);
 		let reopened: AgentSession | undefined;

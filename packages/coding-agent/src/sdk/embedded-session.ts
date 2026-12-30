@@ -10,7 +10,7 @@ import { type InitializeExtensionsOptions, initializeExtensions } from "../modes
 import { AgentRegistry } from "../registry/agent-registry";
 import { type PrimaryControlSurface, setPrimaryControlSurface } from "../session/primary-control-surface";
 import { assertConfinementSupported } from "../session/session-confinement";
-import { SessionManager } from "../session/session-manager";
+import { type SessionContext, SessionManager } from "../session/session-manager";
 import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/session-ownership";
 import { type SessionOwnershipMode, sessionOwnershipModeFor } from "../session/session-ownership-mode";
 import { confinedStoragePlacementRefusal } from "../tools/workspace-confine";
@@ -315,7 +315,7 @@ export async function createEmbeddedAgentSession(
 	try {
 		const authStorage = sessionOptions.authStorage;
 		let embeddedModelSelectors: string[] | undefined;
-		let persistedSessionContext: ReturnType<SessionManager["buildSessionContext"]> | undefined;
+		let persistedSessionContext: SessionContext | undefined;
 		// Leave auth construction to the SDK factory when this is the root control owner.
 		if (authStorage) {
 			registry = new ModelRegistry(authStorage, path.join(sessionOptions.agentDir, "models.yml"), settings, {

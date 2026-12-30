@@ -25902,9 +25902,6 @@ export class SessionManager {
 				origin: chain.origin,
 				identity: chain.identity,
 				...(preservesGlobalProfile(chain) ? { preserveGlobalProfile: true } : {}),
-				...(chain.sessionModelProfileState !== undefined
-					? { sessionModelProfileState: chain.sessionModelProfileState }
-					: {}),
 				explicitHead: chain.explicitHead,
 				cleared: chain.cleared,
 			});
