@@ -1284,8 +1284,9 @@ recovery_agent_dir() {
     esac
 }
 
-# Absence must also be provable: an unreadable or non-directory path on the way
-# to owner state cannot be reported as "no state".
+# Absence must also be provable: an unsearchable or non-directory path on the way
+# to owner state cannot be reported as "no state". Listing is not needed, so a
+# search-only parent such as a 0711 /home is fine.
 daemon_state_path_is_absent() {
     state_path="$1"
     if [ -e "$state_path" ] || [ -L "$state_path" ]; then
@@ -1294,7 +1295,7 @@ daemon_state_path_is_absent() {
     check_dir=$(dirname "$state_path")
     while [ "$check_dir" != "/" ] && [ "$check_dir" != "." ]; do
         if [ -e "$check_dir" ] || [ -L "$check_dir" ]; then
-            if [ ! -d "$check_dir" ] || [ ! -r "$check_dir" ] || [ ! -x "$check_dir" ]; then
+            if [ ! -d "$check_dir" ] || [ ! -x "$check_dir" ]; then
                 return 1
             fi
         fi

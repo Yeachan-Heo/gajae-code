@@ -1397,6 +1397,36 @@ exec "${realMv}" "$@"
 		}
 	});
 
+	test.skipIf(process.getuid?.() === 0)(
+		"legacy pre-publish stop needs only search permission on parents to prove owner state absent",
+		async () => {
+			const parent = path.join(sandbox.root, "search-only");
+			const agentDir = path.join(parent, "agent");
+			fs.mkdirSync(agentDir, { recursive: true });
+			const stopJson = daemonMixedErrorEnvelope([
+				daemonResult("telegram", false, false, "not_configured", "not_configured"),
+				daemonResult("discord", false, false, "not_configured", "not_configured"),
+				daemonResult("slack", false, false, "not_configured", "not_configured"),
+			]);
+			const payload = legacyCandidateScript({ version: VERSION, logPrefix: "new:", stopJson });
+			writeCurlShim(sandbox.shimDir, {
+				assets: {
+					[hostBinaryName()]: payload,
+					"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+				},
+			});
+
+			fs.chmodSync(parent, 0o311);
+			try {
+				const result = await runInstaller(["--binary"], { GJC_CODING_AGENT_DIR: agentDir });
+				expect(result.exitCode).toBe(0);
+				expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(true);
+			} finally {
+				fs.chmodSync(parent, 0o700);
+			}
+		},
+	);
+
 	test("legacy pre-publish stop honors a custom agent dir when refusing daemon owner state", async () => {
 		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
 		const agentDir = path.join(sandbox.root, "custom-agent");
