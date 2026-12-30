@@ -1221,8 +1221,8 @@ normalize_absolute_path() {
     }'
 }
 
-# Match the CLI sanitizer: path.normalize then any ".." segment split on
-# either separator falls back to the next source or the default. The accepted
+# Match the CLI sanitizer: normalize as a home-relative path (a leading "/"
+# does not absorb ".."), then any ".." segment split on either separator falls back to the next source or the default. The accepted
 # name is returned unnormalized; path.join normalization happens when the
 # home-relative agent directory is assembled.
 sanitize_config_name() {
@@ -1231,14 +1231,12 @@ sanitize_config_name() {
     [ -n "$trimmed" ] || return 1
     accepted=$(printf '%s' "$trimmed" | awk '
     {
-      rooted = (substr($0, 1, 1) == "/")
       n = split($0, parts, "/"); depth = 0; escape = 0
       for (i = 1; i <= n; i++) {
         seg = parts[i]
         if (seg == "" || seg == ".") continue
         if (seg == "..") {
           if (depth > 0) { depth--; continue }
-          if (rooted) continue
           escape = 1; break
         }
         stack[++depth] = seg
@@ -1246,7 +1244,6 @@ sanitize_config_name() {
       if (escape) { print "__ESCAPE__"; exit }
       normalized = ""
       for (j = 1; j <= depth; j++) normalized = (normalized == "" ? stack[j] : normalized "/" stack[j])
-      if (rooted) normalized = "/" normalized
       if (normalized == "") normalized = "."
       m = split(normalized, check, /[\\/]/)
       for (j = 1; j <= m; j++) {

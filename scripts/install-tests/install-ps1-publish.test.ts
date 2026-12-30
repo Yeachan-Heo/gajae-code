@@ -752,20 +752,23 @@ describe.skipIf(!powershell)("install.ps1 binary publish", () => {
 		expect(fallbackRefusal.stdout).toContain("Install the latest gjc release, which supports --retire-only.");
 	}, 60_000);
 
-	test("legacy config-name sanitizer rejects backslash-delimited parent segments", async () => {
+	test("legacy config-name sanitizer normalizes contained names and rejects escaping ones", async () => {
 		const script = [
 			`$ast = [System.Management.Automation.Language.Parser]::ParseFile('${installPs1Path}', [ref]$null, [ref]$null)`,
 			"$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-SanitizedConfigName' }, $true); Invoke-Expression $fn.Extent.Text",
 			"$backslash = Get-SanitizedConfigName -Value 'foo\\..\\bar'",
-			"if ($null -eq $backslash -or $backslash -eq '') { 'REJECT' } else { 'ACCEPT:' + $backslash }",
+			"'BACKSLASH:' + $backslash",
 			"$normalized = Get-SanitizedConfigName -Value 'foo/../bar'",
 			"'NORMALIZED:' + $normalized",
 			"$escape = Get-SanitizedConfigName -Value '../foo'",
 			"if ($null -eq $escape -or $escape -eq '') { 'ESCAPE-REJECT' } else { 'ESCAPE-ACCEPT:' + $escape }",
+			"$rooted = Get-SanitizedConfigName -Value '/../cfg'",
+			"if ($null -eq $rooted -or $rooted -eq '') { 'ROOTED-REJECT' } else { 'ROOTED-ACCEPT:' + $rooted }",
 		].join("\n");
 		const result = await runPowershell(script);
-		expect(result.stdout).toContain("REJECT");
+		expect(result.stdout).toContain("BACKSLASH:bar");
 		expect(result.stdout).toContain("NORMALIZED:bar");
 		expect(result.stdout).toContain("ESCAPE-REJECT");
+		expect(result.stdout).toContain("ROOTED-REJECT");
 	}, 60_000);
 });

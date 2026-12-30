@@ -1627,22 +1627,22 @@ exec "${realMv}" "$@"
 		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
 	});
 
-	test("legacy pre-publish stop resolves rooted parent segments like path.join", async () => {
+	test.each(["/../cfg", "//../cfg", "/foo/../../cfg"])("legacy pre-publish stop keeps rooted parent name %p under HOME", async configDir => {
 		writeLegacyStopInstallFixture();
 		const nestedHome = path.join(sandbox.root, "home", "user");
 		fs.mkdirSync(nestedHome, { recursive: true });
-		const expectedParent = path.join(sandbox.root, "home");
 
 		const result = await runInstaller(["--binary"], {
 			HOME: nestedHome,
-			GJC_CONFIG_DIR: "/../cfg",
+			GJC_CONFIG_DIR: configDir,
 		});
 		expect(result.exitCode).toBe(0);
 		expect(
 			fs.existsSync(
-				path.join(expectedParent, "cfg", "agent", "notifications", "notification-recovery-intent.json"),
+				path.join(nestedHome, ".gjc", "agent", "notifications", "notification-recovery-intent.json"),
 			),
 		).toBe(true);
+		expect(fs.existsSync(path.join(sandbox.root, "home", "cfg"))).toBe(false);
 	});
 
 	test("legacy pre-publish stop accepts a cleanly stopped Telegram tombstone", async () => {
