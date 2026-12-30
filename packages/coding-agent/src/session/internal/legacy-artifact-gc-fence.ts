@@ -43,7 +43,11 @@ export function matchesRetirementPrefix(
 
 const namespaceNames = new Set(["artifact-generation", "artifacts-v2", "next-id", "artifact-issuance", "+0.shards"]);
 export function isArtifactSweepResidue(name: string): boolean {
-	return name.startsWith(".gjc-artifact-sweep-") || name.startsWith(".gjc-sweep-empty-");
+	return (
+		name.startsWith(".gjc-artifact-sweep-") ||
+		name.startsWith(".gjc-sweep-empty-") ||
+		name.startsWith(".gjc-exact-unlink-placeholder-")
+	);
 }
 
 type Refusal =
@@ -211,6 +215,44 @@ export class LegacyArtifactGcFence {
 			this.reserveSibling();
 			return;
 		}
+	}
+
+	#transcript?: fs.Stats;
+	bindTranscript(stat: fs.Stats): void {
+		this.#transcript = stat;
+	}
+	verifyTranscript(pathname: string): void {
+		const initial = this.#transcript;
+		if (!initial) return;
+		try {
+			const current = fs.lstatSync(pathname);
+			if (
+				current.isFile() &&
+				current.dev === initial.dev &&
+				current.ino === initial.ino &&
+				current.size === initial.size &&
+				current.mtimeMs === initial.mtimeMs &&
+				current.ctimeMs === initial.ctimeMs
+			)
+				return;
+		} catch {
+			/* Unverifiable discovery evidence cannot authorize removal. */
+		}
+		this.reserveSibling();
+	}
+
+	capturePlan(transcript: string, quarantineName: string): ManagedGcArtifactPlan {
+		const plan = captureGcArtifactPlan(transcript, quarantineName);
+		const root = plan.directory;
+		if (
+			this.#initialRoot !== undefined &&
+			(this.#initialRoot !== (root ? `${root.dev}:${root.ino}` : null) ||
+				this.#rootChange?.toString() !== root?.ctimeNs)
+		) {
+			this.reserveSibling();
+			throw new Error("artifact_directory_changed");
+		}
+		return plan;
 	}
 
 	bindInitialRoot(root: string): void {

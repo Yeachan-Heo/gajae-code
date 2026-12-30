@@ -1258,9 +1258,13 @@ export function captureRegularFileIdentity(pathname: string): SessionDerivedFile
 			throw new SessionDeleteVerificationError("identity", "Derived artifact changed before identity capture");
 		const hash = createHash("sha256");
 		const buffer = Buffer.allocUnsafe(64 * 1024);
+		// A concurrent appender must not extend the work beyond the observed file.
+		const limit = Number(before.size);
+		if (!Number.isSafeInteger(limit))
+			throw new SessionDeleteVerificationError("identity", "Unrepresentable artifact size");
 		let total = 0;
-		for (;;) {
-			const read = fs.readSync(fd, buffer, 0, buffer.length, null);
+		while (total < limit) {
+			const read = fs.readSync(fd, buffer, 0, Math.min(buffer.length, limit - total), null);
 			if (read === 0) break;
 			hash.update(buffer.subarray(0, read));
 			total += read;

@@ -17,7 +17,7 @@ import {
 } from "../sdk/session-readonly/inspection";
 import type { ManagedScope } from "../sdk/session-readonly/scope";
 import type { SessionStorageSnapshot } from "../sdk/session-readonly/storage";
-import { captureGcArtifactPlan, LegacyArtifactGcFence } from "./internal/legacy-artifact-gc-fence";
+import { LegacyArtifactGcFence } from "./internal/legacy-artifact-gc-fence";
 import type {
 	ManagedGcSessionRetirementReceipt,
 	ManagedGcSessionRetirementTarget,
@@ -329,6 +329,7 @@ async function planSessionRetirement(
 		partialReceipt
 			? { kind: "cleanup_pending", reason, gcContinuationReceipt: partialReceipt }
 			: { kind: "kept", reason };
+	guard.verifyTranscript(transcriptPath);
 	guard.verifyDescendants();
 	if (guard.reserved) return { kind: "kept", reason: "retirement_journal_protected" };
 	if (formatReason && !ownerLocator) return { kind: "kept", reason: formatReason };
@@ -458,6 +459,12 @@ async function planSessionRetirement(
 
 	const directory = path.dirname(transcriptPath);
 	const artifactsPresent = storage.existsSync(transcriptPath.slice(0, -".jsonl".length));
+	if (
+		!artifactsPresent &&
+		gcContinuationReceipt?.state === "prepared" &&
+		gcContinuationReceipt.artifactPlan?.directory
+	)
+		return unknownPreparedEffect("artifact_removal_effect_unknown");
 	if (ownerLocator && artifactsPresent && !gcContinuationReceipt?.artifactsRemoved) {
 		try {
 			guard.preflight(sessionsRoot);
@@ -669,7 +676,10 @@ async function retireGcOwnerTranscript(
 				{
 					...receiptTarget,
 					state: "prepared",
-					artifactPlan: captureGcArtifactPlan(target.transcriptPath, path.basename(target.plannedArtifactsPath)),
+					artifactPlan: target.legacyArtifactGcFence.capturePlan(
+						target.transcriptPath,
+						path.basename(target.plannedArtifactsPath),
+					),
 					taskArtifactOwnerDeletionEvidence: evidence,
 				},
 				undefined,

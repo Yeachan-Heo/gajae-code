@@ -2990,9 +2990,13 @@ function readManagedGcPreparedHeader(
 export class ManagedGcArtifactJournal {
 	// One budget per disk collection, not per candidate or per lock. Even
 	// repeated invalidations by other writers cannot force unbounded rescans.
+	readonly #unverified = new Set<string>();
 	#remainingLookups = MANAGED_GC_INVENTORY_MAX_WORK_UNITS;
 	#reserveLookups(count: number): void {
-		if (count > this.#remainingLookups) managedGcJournalCapacity();
+		if (count > this.#remainingLookups) {
+			this.#remainingLookups = 0;
+			managedGcJournalCapacity();
+		}
 		this.#remainingLookups -= count;
 	}
 	readonly #scopes = new Map<
@@ -3027,6 +3031,9 @@ export class ManagedGcArtifactJournal {
 		const directory = path.join(scope.directoryPath, MANAGED_GC_RETIREMENT_RECEIPTS);
 		const evidence = managedGcDirectoryEvidence(fs.lstatSync(directory, { bigint: true }));
 		const parent = managedGcDirectoryEvidence(fs.lstatSync(scope.directoryPath, { bigint: true }));
+		// A failed rebuild stays unavailable for this pass. Do not retry an
+		// incomplete or over-budget scan for every candidate in the scope.
+		if (this.#unverified.has(directory) || this.#remainingLookups === 0) return true;
 		let index = this.#scopes.get(directory);
 		if (
 			!index ||
@@ -3034,6 +3041,7 @@ export class ManagedGcArtifactJournal {
 			index.parent.dev !== parent.dev ||
 			index.parent.ino !== parent.ino
 		) {
+			this.#unverified.add(directory);
 			const inventory = managedGcReceiptDirectoryInventory(scope, store, operation);
 			const history: MutableManagedGcReceiptHistory = { encodedBytes: 0, admittedFiles: new Set() };
 			const identities = new Set<string>();
@@ -3068,7 +3076,7 @@ export class ManagedGcArtifactJournal {
 				const file = `${identity.dev}:${identity.ino}`;
 				// Multiple recorded generations are ambiguous: withhold rather
 				// than hashing one large transcript against every historical prefix.
-				if (prefixes.has(file)) identities.add(file);
+				if (prefixes.has(file) || (!prepared.artifactPlan && names.length === 1)) identities.add(file);
 				else prefixes.set(file, identity);
 			}
 			const after = managedGcReceiptDirectoryInventory(scope, store, operation, inventory);
@@ -3084,7 +3092,12 @@ export class ManagedGcArtifactJournal {
 			index = { evidence: inventory.evidence, parent, paths, liveAliases: new Set(), identities, prefixes };
 			this.#refreshAliases(index, scope, parent);
 			this.#scopes.set(directory, index);
-		} else if (!managedGcSameDirectoryEvidence(index.parent, parent)) this.#refreshAliases(index, scope, parent);
+			this.#unverified.delete(directory);
+		} else if (!managedGcSameDirectoryEvidence(index.parent, parent)) {
+			this.#unverified.add(directory);
+			this.#refreshAliases(index, scope, parent);
+			this.#unverified.delete(directory);
+		}
 		const current = fs.lstatSync(transcriptPath, { bigint: true });
 		const sibling = fs.lstatSync(transcriptPath.slice(0, -".jsonl".length), { bigint: true, throwIfNoEntry: false });
 		store.assertBound();

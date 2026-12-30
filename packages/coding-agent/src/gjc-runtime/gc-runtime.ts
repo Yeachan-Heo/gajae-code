@@ -1334,6 +1334,7 @@ async function discoverGcDiskTranscripts(sessionsRoot: string, errors: GcDiskErr
 		visit: async (transcriptPath, directory, stat, unverifiedScope) => {
 			const fence = new LegacyArtifactGcFence();
 			fence.shareCapacity(capacity);
+			fence.bindTranscript(stat);
 			const sibling = path.basename(transcriptPath, ".jsonl").toLowerCase();
 			if (
 				unverifiedScope ||
@@ -1473,7 +1474,8 @@ async function runGcDiskSessions(input: {
 						for (const alias of byIdentity.get(`${Number(dev)}:${Number(ino)}`) ?? []) {
 							if (
 								path.resolve(alias.path) !== receipt.transcriptPath &&
-								matchesRetirementPrefix(alias.path, { size, sha256 }, dev, ino)
+								((receipt.state === "prepared" && !receipt.artifactPlan) ||
+									matchesRetirementPrefix(alias.path, { size, sha256 }, dev, ino))
 							)
 								alias.fence.protectRetirementFiles();
 						}
@@ -1549,7 +1551,10 @@ async function runGcDiskSessions(input: {
 				const aliases = byIdentity.get(`${Number(dev)}:${Number(ino)}`);
 				let matched = false;
 				for (const alias of aliases ?? []) {
-					if (matchesRetirementPrefix(alias.path, { size, sha256 }, dev, ino)) {
+					if (
+						(receipt.state === "prepared" && !receipt.artifactPlan) ||
+						matchesRetirementPrefix(alias.path, { size, sha256 }, dev, ino)
+					) {
 						alias.fence.protectRetirementFiles();
 						matched = true;
 					}
@@ -2304,6 +2309,7 @@ async function runGcDiskArtifacts(input: {
 				if (retained === undefined && entries.length > 0) {
 					for (const entry of entries) transcript.fence.observe(entry.name);
 					const inspection = inspectSessionTranscriptFormatBounded(transcript.path, transcript.fence);
+					transcript.fence.verifyTranscript(transcript.path);
 					if (transcript.fence.reserved)
 						formatProtection = { reason: "retirement_journal_protected", withheld: true };
 					else if (inspection.kind !== "supported")
@@ -2693,12 +2699,17 @@ async function removeGcDiskEntry(
 					parentIno: parent.ino,
 					directory: false,
 				});
-				if (!result.ok && result.detachedPath)
+				const recoveryPaths = [
+					result.retainedUnknownPath,
+					result.retainedPlaceholderPath,
+					result.detachedPath,
+				].filter(Boolean);
+				if (!result.ok && recoveryPaths.length)
 					return {
 						removed: false,
 						failed: true,
 						withheld: true,
-						reason: `entry_remove_failed: ${result.code ?? "unknown"}; recovery: ${result.detachedPath}`,
+						reason: `entry_remove_failed: ${result.code ?? "unknown"}; recovery: ${recoveryPaths.join(", ")}`,
 					};
 				if (!result.ok)
 					return { removed: false, reason: `entry_remove_failed: ${result.code ?? "unknown"}`, withheld: true };
