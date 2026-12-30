@@ -113,7 +113,7 @@ function createHarness(
 	const abortCompaction = vi.fn();
 	const abortHandoff = vi.fn();
 	const retryNow = vi.fn();
-	const abortRetry = vi.fn();
+	const abortRetry = vi.fn(() => true);
 	const abort = vi.fn(async () => {});
 	const abortBash = vi.fn();
 	const abortEval = vi.fn();
@@ -557,8 +557,7 @@ describe("focused menus own interrupt before background work", () => {
 					h.terminal.sendInput("\x1b");
 					if (state === "manual handoff") expect(h.spies.abortHandoff).toHaveBeenCalledTimes(1);
 					else if (state === "retry") {
-						expect(h.spies.retryNow).toHaveBeenCalledTimes(1);
-						h.terminal.sendInput("\x1b");
+						expect(h.spies.retryNow).not.toHaveBeenCalled();
 						expect(h.spies.abortRetry).toHaveBeenCalledTimes(1);
 					} else expectCompactionInterrupt(h);
 				} finally {
@@ -606,7 +605,7 @@ describe("focused menus own interrupt before background work", () => {
 		}
 	});
 
-	test("retry event does not skip backoff or prime cancellation behind a menu", async () => {
+	test("a menu consumes Esc before the next Esc cancels retry backoff", async () => {
 		const h = createHarness();
 		try {
 			await h.events.handleEvent({
@@ -620,9 +619,7 @@ describe("focused menus own interrupt before background work", () => {
 			h.terminal.sendInput("\x1b");
 			expect(m.cancel).toHaveBeenCalledTimes(1);
 			expect(h.spies.retryNow).not.toHaveBeenCalled();
-			expect(h.ctx.retryEscapePrimed).toBe(false);
-			h.terminal.sendInput("\x1b");
-			expect(h.spies.retryNow).toHaveBeenCalledTimes(1);
+			expect(h.spies.abortRetry).not.toHaveBeenCalled();
 			h.terminal.sendInput("\x1b");
 			expect(h.spies.abortRetry).toHaveBeenCalledTimes(1);
 		} finally {
@@ -738,23 +735,78 @@ describe("focused menus own interrupt before background work", () => {
 		}
 	});
 
-	test("a menu does not clear or consume an already-primed retry gesture", () => {
-		const h = createHarness();
+	test("a remapped interrupt cancels a repeated retry without starting another attempt", async () => {
+		const h = createHarness("ctrl+x");
 		try {
-			h.session.isRetrying = true;
-			h.terminal.sendInput("\x1b");
-			expect(h.spies.retryNow).toHaveBeenCalledTimes(1);
-			const m = mountMenu(h, true);
-			h.terminal.sendInput("\x1b");
-			expect(m.cancel).toHaveBeenCalledTimes(1);
-			expect(h.ctx.retryEscapePrimed).toBe(true);
-			expect(h.spies.abortRetry).not.toHaveBeenCalled();
-			h.terminal.sendInput("\x1b");
+			const originalEscape = h.editor.onEscape;
+			for (const attempt of [2, 3]) {
+				await h.events.handleEvent({
+					type: "auto_retry_start",
+					attempt,
+					maxAttempts: 3,
+					delayMs: 0,
+					errorMessage: "transient error",
+				});
+			}
+			expect(h.editor.onEscape).toBe(originalEscape);
+			const status = h.ctx.statusContainer.render(120).join(" ");
+			expect(status).toContain(` (${h.ctx.keybindings.getDisplayString("app.interrupt")} to cancel)`);
+			expect(status).not.toContain("next in 0s");
+			expect(h.ctx.retryCountdownTimer).toBeUndefined();
+			h.terminal.sendInput("\x18");
 			expect(h.spies.abortRetry).toHaveBeenCalledTimes(1);
+			expect(h.spies.retryNow).not.toHaveBeenCalled();
 		} finally {
 			h.close();
 		}
 	});
+
+	for (const live of [false, true]) {
+		test(`a remapped interrupt cancels a ${live ? "live" : "backoff"} retry while the command palette is focused`, async () => {
+			const h = createHarness("ctrl+x");
+			try {
+				if (live) {
+					h.session.isRetrying = true;
+					h.session.isStreaming = true;
+				} else {
+					await h.events.handleEvent({
+						type: "auto_retry_start",
+						attempt: 1,
+						maxAttempts: 3,
+						delayMs: 10_000,
+						errorMessage: "rate limit",
+					});
+					const status = h.ctx.statusContainer.render(120).join(" ");
+					expect(status).toContain(` (${h.ctx.keybindings.getDisplayString("app.interrupt")} to cancel)`);
+				}
+				const paletteCancelled = vi.fn();
+				h.selectors.showSelector(done => {
+					const palette = new CommandPaletteComponent(
+						[],
+						() => {},
+						() => {
+							paletteCancelled();
+							done();
+						},
+					);
+					return { component: palette, focus: palette };
+				});
+				h.terminal.sendInput("\x18");
+				if (live) {
+					expect(h.spies.abort).toHaveBeenCalledTimes(1);
+					expect(h.spies.abort).toHaveBeenCalledWith(
+						expect.objectContaining({ cause: "user_interrupt", preserveProcesses: true }),
+					);
+				} else {
+					expect(h.spies.abortRetry).toHaveBeenCalledTimes(1);
+				}
+				expect(h.spies.retryNow).not.toHaveBeenCalled();
+				expect(paletteCancelled).not.toHaveBeenCalled();
+			} finally {
+				h.close();
+			}
+		});
+	}
 
 	test("Ctrl+C retains global abort semantics while a menu is focused", () => {
 		const h = createHarness();
