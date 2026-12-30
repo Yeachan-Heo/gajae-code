@@ -733,7 +733,7 @@ describe("SDK output artifact allocation", () => {
 				});
 				try {
 					const start = await bash.execute("inline-notice", {
-						command: "printf '%02048d\\nprinted %s\\n' 5 'command text'",
+						command: "printf '%02048d\\nprinted %s%s\\n' 5 'artifact:' '//99999'",
 						async: true,
 					});
 					const jobId = (start.details as { async: { jobId: string } }).async.jobId;
@@ -742,7 +742,7 @@ describe("SDK output artifact allocation", () => {
 					expect(result.length).toBeLessThan(12_000);
 					const id = result.match(/Read artifact:\/\/(\d+) for full output/)?.[1];
 					if (!id) throw new Error(`Missing generated output reference: ${result}`);
-					expect(await sessionManager.getArtifactManager()?.readRange(id)).toContain("printed command text");
+					expect(await sessionManager.getArtifactManager()?.readRange(id)).toContain("printed artifact://99999");
 					ref = `Read artifact://${id} for full output`;
 				} finally {
 					stop();
@@ -754,7 +754,7 @@ describe("SDK output artifact allocation", () => {
 			const batch = session.yieldQueue.drainStepBoundary();
 			expect(batch).toHaveLength(1);
 			const text = JSON.stringify(batch);
-			expect(text).toContain("printed command text");
+			expect(text).toContain("printed artifact://99999");
 			expect(text.includes(ref)).toBe(mode === "rollback");
 		} finally {
 			await session.dispose();
