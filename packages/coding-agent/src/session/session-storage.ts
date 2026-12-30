@@ -4255,7 +4255,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 					"containment",
 					"Derived artifact listing escaped the transcript parent",
 				);
-			const requested = resolvedCandidate;
+			const requested = resolved + resolvedCandidate.slice(resolved.length);
 			if (!isDerivedSessionMemoryFile(requested, transcriptBase)) continue;
 			// Windows directories can be case-sensitive. A folded match is only a
 			// candidate until its transcript spelling names the same live file.
