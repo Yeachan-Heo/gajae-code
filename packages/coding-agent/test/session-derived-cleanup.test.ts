@@ -571,7 +571,7 @@ describe("session derived artifact cleanup", () => {
 			if (blockedResult.kind !== "pending") throw new Error("Expected blocked cleanup to remain pending");
 			const blockedError = expectPending(blockedResult);
 			expect(blockedError.kind).toBe("identity");
-			expect(blockedError.message).toContain("empty replacement");
+			expect(blockedError.message).toContain("Native retained placeholder evidence remains");
 			if (blockedResult.kind === "pending") expect(blockedResult.detachedPath).toBe(plannedQuarantinePath);
 			expect(fs.readFileSync(spillPath, "utf8")).toBe("");
 			expect(fs.readFileSync(plannedQuarantinePath, "utf8")).toBe("authorized-index\n");
@@ -632,7 +632,7 @@ describe("session derived artifact cleanup", () => {
 			if (blocked.kind !== "pending") throw new Error("Expected blocked cleanup to remain pending");
 			const blockedError = expectPending(blocked);
 			expect(blockedError.kind).toBe("identity");
-			expect(blockedError.message).toContain("empty replacement");
+			expect(blockedError.message).toContain("Native retained placeholder evidence remains");
 			if (blocked.kind === "pending") expect(blocked.detachedPath).toBe(second.plannedQuarantinePath);
 			expect(fs.lstatSync(first.plannedQuarantinePath, { bigint: true }).size).toBe(0n);
 			expect(fs.readFileSync(second.plannedQuarantinePath, "utf8")).toBe("tail\n");
