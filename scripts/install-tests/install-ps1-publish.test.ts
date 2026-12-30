@@ -402,6 +402,16 @@ describe.skipIf(!powershell)("install.ps1 binary publish", () => {
 		const unknownCode = await runPowershell(script, { GJC_TEST_STOP_JSON: unknownCodeJson, GJC_TEST_AGENT_DIR: agentDir });
 		expect(unknownCode.stdout).toContain("REJECT");
 
+		const ownersDir = path.join(agentDir, "notifications", "telegram-daemon-owners");
+		await fs.mkdir(ownersDir, { recursive: true });
+		await Bun.write(path.join(ownersDir, "old-owner.json"), "{}");
+		const ownerMarker = await runPowershell(script, {
+			GJC_TEST_STOP_JSON: unconfiguredJson,
+			GJC_TEST_AGENT_DIR: agentDir,
+		});
+		expect(ownerMarker.stdout).toContain("REJECT");
+		await fs.rm(ownersDir, { recursive: true });
+
 		const statePath = path.join(agentDir, "sdk", "daemons", "discord", "state.json");
 		await fs.mkdir(path.dirname(statePath), { recursive: true });
 		await Bun.write(

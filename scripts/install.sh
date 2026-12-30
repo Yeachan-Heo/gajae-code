@@ -1316,7 +1316,8 @@ daemon_owner_state_absent_for_kind() {
             for state_path in \
                 "$agent_dir/notifications/telegram-daemon.lock" \
                 "$agent_dir/notifications/telegram-daemon.state.json" \
-                "$agent_dir/notifications/telegram-daemon.ownership"; do
+                "$agent_dir/notifications/telegram-daemon.ownership" \
+                "$agent_dir/notifications/telegram-daemon-owners"; do
                 daemon_state_path_is_absent "$state_path" || return 1
             done
             ;;

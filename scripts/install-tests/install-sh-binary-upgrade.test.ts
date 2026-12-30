@@ -1427,6 +1427,36 @@ exec "${realMv}" "$@"
 		},
 	);
 
+	test("legacy pre-publish stop refuses a Telegram owner marker left without canonical state files", async () => {
+		const markerPath = path.join(
+			sandbox.root,
+			".gjc",
+			"agent",
+			"notifications",
+			"telegram-daemon-owners",
+			"old-owner.json",
+		);
+		fs.mkdirSync(path.dirname(markerPath), { recursive: true });
+		fs.writeFileSync(markerPath, "{}");
+		const stopJson = daemonMixedErrorEnvelope([
+			daemonResult("telegram", false, false, "not_configured", "not_configured"),
+			daemonResult("discord", false, false, "not_configured", "not_configured"),
+			daemonResult("slack", false, false, "not_configured", "not_configured"),
+		]);
+		const payload = legacyCandidateScript({ version: VERSION, logPrefix: "new:", stopJson });
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"]);
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain("pre-update daemon retirement failed");
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
+	});
+
 	test("legacy pre-publish stop honors a custom agent dir when refusing daemon owner state", async () => {
 		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
 		const agentDir = path.join(sandbox.root, "custom-agent");

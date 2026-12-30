@@ -1257,7 +1257,8 @@ function Test-DaemonOwnerStateAbsent {
             $paths = @(
                 (Join-Path $dir "telegram-daemon.lock"),
                 (Join-Path $dir "telegram-daemon.state.json"),
-                (Join-Path $dir "telegram-daemon.ownership")
+                (Join-Path $dir "telegram-daemon.ownership"),
+                (Join-Path $dir "telegram-daemon-owners")
             )
         } elseif ($Kind -eq "discord" -or $Kind -eq "slack") {
             $dir = Join-Path (Join-Path (Join-Path $agentDir "sdk") "daemons") $Kind
