@@ -18137,20 +18137,21 @@ mod platform {
 		}
 	}
 
-	fn copy_non_audit_sacl_policy(source: HANDLE, dest: HANDLE) -> Result<(), &'static str> {
-		for (index, info) in
+	fn copy_non_audit_sacl_policy(
+		source: HANDLE,
+		dest: HANDLE,
+		can_copy_scope: bool,
+	) -> Result<(), &'static str> {
+		for info in
 			[LABEL_SECURITY_INFORMATION, ATTRIBUTE_SECURITY_INFORMATION, SCOPE_SECURITY_INFORMATION]
-				.into_iter()
-				.enumerate()
 		{
 			let source_value = read_handle_security_snapshot(source, info, true)?;
-			if index == 2 {
-				if source_value.bytes.is_some() {
+			if source_value.bytes.is_some() {
+				if info == SCOPE_SECURITY_INFORMATION && !can_copy_scope {
 					// Preserving a central access policy scope requires
 					// ACCESS_SYSTEM_SECURITY; fail closed when it cannot be copied.
 					return Err("sacl_scope_unavailable");
 				}
-			} else if source_value.bytes.is_some() {
 				apply_security_sacl(dest, info, &source_value, false)?;
 			}
 			let dest_value = read_handle_security_snapshot(dest, info, true)?;
@@ -18317,6 +18318,9 @@ mod platform {
 				&source_sacl,
 				true,
 			)?;
+			// SACL_SECURITY_INFORMATION covers only audit ACEs; the integrity label,
+			// resource attributes, and policy scope each need their own request.
+			copy_non_audit_sacl_policy(source, dest, true)?;
 			let dest_sacl = read_handle_security_snapshot(dest, SACL_SECURITY_INFORMATION, true)?;
 			if dest_sacl != source_sacl {
 				return Err("sacl_verify_failed");
@@ -18328,7 +18332,7 @@ mod platform {
 			}
 			Ok(())
 		} else {
-			copy_non_audit_sacl_policy(source, dest)
+			copy_non_audit_sacl_policy(source, dest, false)
 		}
 	}
 	pub(super) fn apply_owner_only_path_security(
