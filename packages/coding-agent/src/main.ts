@@ -139,6 +139,8 @@ import {
 } from "./session/session-confinement";
 import { checkSessionHandover, handOverSession, type SessionHandoverWaitOptions } from "./session/session-handover";
 import {
+	establishHostStorageIdentityForSessionManager,
+	hostStorageModuleForSessionManager,
 	resolveResumableSession,
 	SESSION_OVERSIZED_RECOVERY_MESSAGE,
 	SessionArtifactCapacityError,
@@ -2461,6 +2463,8 @@ export async function registerDirectSession(
 
 	const register = async (sessionId: string): Promise<void> => {
 		const locator = await resolveSessionLocator(activeManager.getCwd(), agentDir);
+		const hostStorageModule = hostStorageModuleForSessionManager(activeManager);
+		const hostStorageIdentity = establishHostStorageIdentityForSessionManager(activeManager);
 		try {
 			await sessionIndex.append({
 				type: "host_registered",
@@ -2469,6 +2473,8 @@ export async function registerDirectSession(
 				endpointGeneration: 0,
 				pid: process.pid,
 				...(activeManager.isFilesystemConfined?.() === true ? { filesystemScope: "cwd" as const } : {}),
+				...(hostStorageModule === undefined ? {} : { hostStorageModule }),
+				...(hostStorageIdentity === undefined ? {} : { hostStorageIdentity }),
 				...(directSessionIncarnation ? { processIncarnation: directSessionIncarnation } : {}),
 				...(dependencies.masterRole && directSessionIncarnation
 					? {
