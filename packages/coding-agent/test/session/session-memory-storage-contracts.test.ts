@@ -374,6 +374,61 @@ describe("exclusive disposable build locks", () => {
 		expect(storage.existsSync(lockPath)).toBe(false);
 	});
 
+	it("reports the detached canonical append lock after a reclaim-lock hard-link refusal", async () => {
+		if (process.platform === "win32") return;
+		const home = fs.realpathSync(await makeTempDir("gjc-append-lock-reclaim-home-"));
+		const appendLocksDir = path.join(home, ".gjc", "runtime", "append-locks");
+		fs.mkdirSync(appendLocksDir, { recursive: true, mode: 0o700 });
+		const lockPath = path.join(appendLocksDir, `gjc-${"a".repeat(64)}.append-lock`);
+		const aliasPath = `${lockPath}.alias`;
+		const record = `${JSON.stringify({ pid: 2_147_483_647, incarnation: "absent:1", token: "stale" })}\n`;
+		fs.writeFileSync(lockPath, record, { mode: 0o600 });
+		vi.spyOn(os, "homedir").mockReturnValue(home);
+
+		let refused = false;
+		let quarantinePath: string | undefined;
+		const reclaimFlags: Array<boolean | undefined> = [];
+		const realExactUnlink = native.exactUnlink;
+		const exactUnlink = vi.spyOn(native, "exactUnlink").mockImplementation((target, identity) => {
+			if (target === lockPath && identity.reclaimLock === true) {
+				reclaimFlags.push(identity.reclaimLock);
+				if (!refused) {
+					refused = true;
+					if (!identity.quarantineName) throw new Error("expected quarantine name");
+					quarantinePath = path.join(appendLocksDir, identity.quarantineName);
+					// A late hard link refuses the scrub after the placeholder exchange, and
+					// the canonical placeholder is already absent when the refusal is
+					// reported (a concurrent same-parent writer removed or replaced it), so
+					// the native reports only the detached lock record.
+					fs.linkSync(lockPath, aliasPath);
+					fs.renameSync(lockPath, quarantinePath);
+					fs.writeFileSync(lockPath, "");
+					fs.unlinkSync(lockPath);
+					return { ok: false, code: "hard_link_unsupported", detachedPath: quarantinePath };
+				}
+			}
+			return realExactUnlink(target, identity);
+		});
+		try {
+			const storage = new FileSessionStorage();
+			expect(storage.acquireExclusiveLockSync!(lockPath)).toBeUndefined();
+			expect(reclaimFlags).toEqual([true]);
+			expect(quarantinePath).toBeDefined();
+			expect(fs.existsSync(lockPath)).toBe(false);
+			expect(fs.readFileSync(quarantinePath!, "utf8")).toBe(record);
+			expect(fs.readFileSync(aliasPath, "utf8")).toBe(record);
+			// The cleared canonical path lets a later acquisition recover without
+			// manual cleanup of an empty, unprovenanced placeholder.
+			const recovered = storage.acquireExclusiveLockSync!(lockPath);
+			expect(recovered).toBeDefined();
+			recovered!.releaseSync();
+			expect(fs.existsSync(lockPath)).toBe(false);
+		} finally {
+			exactUnlink.mockRestore();
+			vi.restoreAllMocks();
+		}
+	});
+
 	it("does not publish a lock before owner metadata is durable", async () => {
 		const dir = await makeTempDir("gjc-exclusive-lock-owner-write-");
 		const storage = new FileSessionStorage();
