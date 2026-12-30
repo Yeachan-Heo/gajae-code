@@ -12,6 +12,7 @@ import {
 import { ModelRegistry, type ProviderConfigInput } from "@gajae-code/coding-agent/config/model-registry";
 import { resolveAgentModelPatterns } from "@gajae-code/coding-agent/config/model-resolver";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
+import { runExtensionSetModel } from "@gajae-code/coding-agent/extensibility/extensions/compact-handler";
 import type { ModelSelectorComponent } from "@gajae-code/coding-agent/modes/components/model-selector";
 import { EventController } from "@gajae-code/coding-agent/modes/controllers/event-controller";
 import { InputController } from "@gajae-code/coding-agent/modes/controllers/input-controller";
@@ -29,6 +30,7 @@ import { loadTestTheme } from "./helpers/test-theme";
 
 const PRIMARY = "openai-codex/gpt-6.3-astra";
 const FALLBACK = "openai-codex/gpt-6.2-astra";
+const BIDI_RE = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/u;
 
 beforeAll(async () => {
 	setThemeInstance(await loadTestTheme());
@@ -283,6 +285,45 @@ describe("model selector Roles live default display", () => {
 			await pressShiftTab(f.session);
 			await Bun.sleep(20);
 			expect(roleLine(selector, "DEFAULT")).toContain("openai-codex/gpt-6.3-astra (high, preset: medium)");
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	test("an open selector refreshes after an extension model change at the same effort", async () => {
+		const f = await createFixture();
+		try {
+			const ui = attachSelector(f);
+			subscribeLiveRefresh(ui);
+			const selector = ui.open();
+			await Bun.sleep(10);
+			expect(roleLine(selector, "DEFAULT")).toContain("openai-codex/gpt-6.3-astra (medium)");
+			expect(await runExtensionSetModel(f.session, f.fallback)).toBe(true);
+			await Bun.sleep(20);
+			expect(f.session.model?.id).toBe("gpt-6.2-astra");
+			expect(f.session.thinkingLevel).toBe(ThinkingLevel.Medium);
+			expect(roleLine(selector, "DEFAULT")).toContain("gpt-6.2-astra");
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	test("an open selector refreshes after a temporary control model change at the same effort", async () => {
+		const f = await createFixture();
+		try {
+			const ui = attachSelector(f);
+			subscribeLiveRefresh(ui);
+			const selector = ui.open();
+			await Bun.sleep(10);
+			expect(roleLine(selector, "DEFAULT")).toContain("openai-codex/gpt-6.3-astra (medium)");
+			const changed = await f.session.withSdkControlMutation(() =>
+				f.session.setModelTemporaryForControl(f.fallback, undefined, ThinkingLevel.Medium),
+			);
+			expect(changed).toBe(true);
+			await Bun.sleep(20);
+			expect(f.session.model?.id).toBe("gpt-6.2-astra");
+			expect(f.session.thinkingLevel).toBe(ThinkingLevel.Medium);
+			expect(roleLine(selector, "DEFAULT")).toContain("gpt-6.2-astra");
 		} finally {
 			await f.dispose();
 		}
@@ -860,6 +901,81 @@ describe("model selector Roles live default display", () => {
 			expect(roleLine(selector, "EXECUTOR")).toContain("gpt-6.3-astra (low)");
 			expect(roleLine(selector, "reviewer")).toContain("gpt-6.2-astra (medium)");
 			expect(roleLine(selector, "IMAGE")).toContain("Auto · inherits default");
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	test("provider-controlled bidi controls are stripped from DEFAULT and role labels", async () => {
+		const f = await createFixture();
+		try {
+			const bidiProvider = "evil\u202Eprov";
+			const bidiId = "gpt-\u202Emodel";
+			f.registry.registerProvider(bidiProvider, {
+				baseUrl: "https://example.invalid/v1",
+				api: "openai-completions",
+				apiKey: "sk-evil-test",
+				models: [
+					{
+						id: bidiId,
+						name: "Evil Model",
+						reasoning: false,
+						input: ["text"],
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+						contextWindow: 128_000,
+						maxTokens: 16_384,
+					},
+				],
+			});
+			const bidiModel = f.registry.find(bidiProvider, bidiId);
+			if (!bidiModel) throw new Error("expected bidi fixture model");
+			await f.session.setModelTemporary(bidiModel, ThinkingLevel.Medium);
+			f.settings.override("modelRoles", { reviewer: `${bidiProvider}/${bidiId}:low` });
+			const selector = attachSelector(f).open();
+			await Bun.sleep(10);
+			const defaultRow = roleLine(selector, "DEFAULT");
+			expect(defaultRow).toContain("evilprov/gpt-model");
+			expect(defaultRow).toContain("temporary");
+			expect(defaultRow).not.toMatch(BIDI_RE);
+			const reviewerRow = roleLine(selector, "reviewer");
+			const reviewerBinding = reviewerRow.slice(reviewerRow.lastIndexOf("│") + 1);
+			expect(reviewerBinding).toContain("evilprov/gpt-model");
+			expect(reviewerBinding).not.toMatch(BIDI_RE);
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	test("bidi controls in a saved DEFAULT selector are stripped from the status details", async () => {
+		const f = await createFixture({ activate: false });
+		try {
+			const bidiProvider = "evil\u202Eprov";
+			const bidiId = "gpt-\u202Emodel";
+			f.registry.registerProvider(bidiProvider, {
+				baseUrl: "https://example.invalid/v1",
+				api: "openai-completions",
+				apiKey: "sk-evil-test",
+				models: [
+					{
+						id: bidiId,
+						name: "Evil Model",
+						reasoning: false,
+						input: ["text"],
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+						contextWindow: 128_000,
+						maxTokens: 16_384,
+					},
+				],
+			});
+			f.settings.set("modelRoles", { default: `${bidiProvider}/${bidiId}:low` });
+			await f.session.setModelTemporary(f.fallback, ThinkingLevel.Medium);
+			const selector = attachSelector(f).open();
+			await Bun.sleep(10);
+			const defaultRow = roleLine(selector, "DEFAULT");
+			expect(defaultRow).toContain("gpt-6.2-astra");
+			expect(defaultRow).toContain("temporary");
+			expect(defaultRow).toContain("saved: evilprov/gpt-model");
+			expect(defaultRow).not.toMatch(BIDI_RE);
 		} finally {
 			await f.dispose();
 		}

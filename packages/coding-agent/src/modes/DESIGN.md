@@ -443,8 +443,17 @@ streaming, and reflow. Pending messages, todo, and BTW therefore remain
 transcript-adjacent rather than becoming accidental fixed chrome.
 
 The transcript and Todo use the full terminal width at every breakpoint.
-IRC arrivals add a compact sender/recipient notice, not a second message body.
-Only Agent Hub’s IRC tab browses retained bodies and acknowledges unread history.
+IRC arrivals render a sender/recipient header followed by the bounded message
+body inline; the observation block is the exchange record in the main
+transcript, while Agent Hub’s IRC tab additionally browses retained bodies and
+acknowledges unread history. A successful `irc` send hides its own tool card
+only while every linked incoming/reply observation block is present in the
+same transcript for a fully delivered, non-error send; failed, partial,
+unknown-recipient, aborted, `op="list"`, pending, and missing or evicted-block
+cards stay visible. A waiting send keeps progress visible and compacts to a
+single row without repeating the body when its block is already present. The
+observation linkage is per-transcript and fail-closed, and the model-facing
+tool result is unchanged.
 
 Todo is absent when empty. Populated todos support long text, multiple phases,
 and collapsed/expanded views without overflowing the terminal.
