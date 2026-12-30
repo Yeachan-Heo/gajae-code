@@ -953,38 +953,54 @@ export class AsyncJobManager {
 		};
 	}
 
-	/** An explicit destination promotes path-backed Task artifacts on commit. Block
-	 * before publication and revoke Tasks bound to either the moving store tree
-	 * or the explicit transcript that owned their execution. */
+	/** Block a move before publication when Task output is active or resumable
+	 * on a moving path-backed store tree or explicit transcript, then revoke that
+	 * resume authority and retire the source paths on commit. Normal managed-store
+	 * Tasks have no path store and remain unaffected. */
 	prepareTaskPathMove(
 		taskPathStore: string,
-		options?: { ownerTranscriptFile?: string },
+		options?: { ownerTranscriptFile?: string; additionalTaskPathStores?: readonly string[] },
 	): Disposable & { commit(): void } {
-		const moveScope: TaskMoveScope = {
-			taskPathStore: path.resolve(taskPathStore),
-			...(options?.ownerTranscriptFile ? { ownerTranscriptFile: path.resolve(options.ownerTranscriptFile) } : {}),
-		};
+		const ownerTranscriptFile = options?.ownerTranscriptFile ? path.resolve(options.ownerTranscriptFile) : undefined;
+		const requestedStores = [taskPathStore, ...(options?.additionalTaskPathStores ?? [])].map(store =>
+			path.resolve(store),
+		);
+		const uniqueStores = [...new Set(requestedStores)];
+		const movingStores = uniqueStores.filter(
+			store => !uniqueStores.some(other => other !== store && this.#taskPathStoreCovers(other, store)),
+		);
+		const moveScopes: TaskMoveScope[] = movingStores.map(store => ({
+			taskPathStore: store,
+			...(ownerTranscriptFile ? { ownerTranscriptFile } : {}),
+		}));
 		if (
-			[...this.#movingTaskMoveScopes.values()].some(moving => this.#moveScopesOverlap(moving, moveScope)) ||
-			this.#hasActiveWorkForTaskMoveScope(moveScope)
+			moveScopes.some(
+				scope =>
+					[...this.#movingTaskMoveScopes.values()].some(moving => this.#moveScopesOverlap(moving, scope)) ||
+					this.#hasActiveWorkForTaskMoveScope(scope),
+			)
 		) {
-			throw new Error("Cannot move an explicit session while Task output is active or resumable.");
+			throw new Error("Cannot move a session while Task output is active or resumable.");
 		}
-		const token = Symbol("task-move-scope");
-		this.#movingTaskMoveScopes.set(token, moveScope);
+		const tokens = moveScopes.map(() => Symbol("task-move-scope"));
+		for (let index = 0; index < moveScopes.length; index += 1) {
+			this.#movingTaskMoveScopes.set(tokens[index]!, moveScopes[index]!);
+		}
 		let released = false;
 		let committed = false;
 		return {
 			commit: () => {
 				if (released || committed) return;
 				committed = true;
-				this.#revokeTaskPathResumeAuthority(moveScope);
-				this.#retireTaskMoveScope(moveScope);
+				for (const scope of moveScopes) {
+					this.#revokeTaskPathResumeAuthority(scope);
+					this.#retireTaskMoveScope(scope);
+				}
 			},
 			[Symbol.dispose]: () => {
 				if (released) return;
 				released = true;
-				this.#movingTaskMoveScopes.delete(token);
+				for (const token of tokens) this.#movingTaskMoveScopes.delete(token);
 			},
 		};
 	}

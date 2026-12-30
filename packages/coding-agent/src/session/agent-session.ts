@@ -3998,6 +3998,29 @@ type PendingCwdMoveReservation = {
 	taskPathMove?: Disposable & { commit(): void };
 };
 
+function canonicalizeMovePathThroughExistingAncestor(target: string): string {
+	const resolved = path.resolve(target);
+	const tail: string[] = [];
+	let current = resolved;
+	while (true) {
+		try {
+			const real = fs.realpathSync(current);
+			return tail.length === 0 ? real : path.join(real, ...tail.reverse());
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+			const parent = path.dirname(current);
+			if (parent === current) return resolved;
+			tail.push(path.basename(current));
+			current = parent;
+		}
+	}
+}
+
+function movePathContains(root: string, target: string): boolean {
+	const relative = path.relative(root, target);
+	return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+}
+
 type CompactionCandidateFailureCategory =
 	| "auth"
 	| "auth_unavailable"
@@ -8018,19 +8041,39 @@ export class AgentSession {
 				newSessionFile: string | undefined;
 			}) => {
 				const sessionId = this.sessionManager.getSessionId();
-				// Derive the same sibling artifact directory SessionManager.moveTo
-				// relocates from the previous transcript path even while an adopted
-				// ArtifactManager hides getArtifactsDir().
-				const explicitPathStore =
-					!this.sessionManager.isManagedDestination() &&
-					move.previousSessionFile &&
-					move.previousSessionFile !== move.newSessionFile
-						? move.previousSessionFile.slice(0, -6)
-						: null;
+				const sessionFileMoves =
+					Boolean(move.previousSessionFile) && move.previousSessionFile !== move.newSessionFile;
+				const managedDestination = this.sessionManager.isManagedDestination();
+				// Path-backed Tasks move with the session's artifact tree. Derive that
+				// tree from the previous transcript path even while an adopted
+				// ArtifactManager hides getArtifactsDir(). A managed session keeps its
+				// normal managed-store Tasks pathless, but an adopted path store
+				// physically inside the moving tree (possibly through an alias) must be
+				// fenced too; external stores stay untouched.
+				const taskPathStores: string[] = [];
+				let taskOwnerTranscriptFile: string | undefined;
+				if (sessionFileMoves && move.previousSessionFile) {
+					const oldArtifactDir = path.resolve(move.previousSessionFile.slice(0, -6));
+					taskPathStores.push(oldArtifactDir);
+					if (managedDestination) {
+						if (this.sessionManager.getArtifactsDir() === null) {
+							const manager = this.sessionManager.getArtifactManager();
+							if (manager && manager.getManagedStore() === undefined) {
+								const adoptedDir = path.resolve(manager.dir);
+								const oldRoot = canonicalizeMovePathThroughExistingAncestor(oldArtifactDir);
+								const adoptedRoot = canonicalizeMovePathThroughExistingAncestor(adoptedDir);
+								if (movePathContains(oldRoot, adoptedRoot)) taskPathStores.push(adoptedDir);
+							}
+						}
+					} else {
+						taskOwnerTranscriptFile = path.resolve(move.previousSessionFile);
+					}
+				}
 				return {
 					previousEndpointId: this.#asyncJobEndpointId(sessionId, move.previousSessionFile),
 					nextEndpointId: this.#asyncJobEndpointId(sessionId, move.newSessionFile),
-					taskPathStore: explicitPathStore ? path.resolve(explicitPathStore) : null,
+					taskPathStores,
+					taskOwnerTranscriptFile,
 				};
 			};
 
@@ -8054,9 +8097,13 @@ export class AgentSession {
 				// fence and commit-time resume revocation.
 				const endpointJobs = this.#disposeAsyncJobManager ? this.#ownedAsyncJobManager : undefined;
 				const taskJobs = this.#ownedAsyncJobManager ?? AsyncJobManager.instance();
-				const taskPathMove = identity.taskPathStore
-					? taskJobs?.prepareTaskPathMove(identity.taskPathStore, {
-							ownerTranscriptFile: move.previousSessionFile ?? undefined,
+				const [primaryTaskPathStore, ...additionalTaskPathStores] = identity.taskPathStores;
+				const taskPathMove = primaryTaskPathStore
+					? taskJobs?.prepareTaskPathMove(primaryTaskPathStore, {
+							...(identity.taskOwnerTranscriptFile
+								? { ownerTranscriptFile: identity.taskOwnerTranscriptFile }
+								: {}),
+							...(additionalTaskPathStores.length > 0 ? { additionalTaskPathStores } : {}),
 						})
 					: undefined;
 				let jobMove: (Disposable & { commit(): void }) | undefined;

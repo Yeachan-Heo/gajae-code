@@ -2037,4 +2037,132 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			await harness.dispose();
 		}
 	}, 60_000);
+
+	it("explicit move post-rename effect capture refuses a replaced destination transcript during rollback", async () => {
+		const harness = await createHarness(async () => stopReply("unused"), "explicit");
+		const previousDir = getAgentDir();
+		const parent = harness.session.sessionManager;
+		const file = parent.getSessionFile();
+		if (!file) throw new Error("Expected an explicit transcript file");
+		const aborts: unknown[] = [];
+		const afterMoves: unknown[] = [];
+		const removeAbort = parent.registerMoveAbortListener(move => {
+			aborts.push(move);
+		});
+		const removeAfter = parent.registerAfterMoveListener(move => {
+			afterMoves.push(move);
+		});
+		let renamedDestination: string | undefined;
+		let replaced = false;
+		const foreignTranscript = "foreign replacement after verified effect capture\n";
+		try {
+			setAgentDir(harness.root);
+			SessionManagerTestHooks.afterSessionMoveRename = (_source, destination) => {
+				renamedDestination ??= destination;
+			};
+			SessionManagerTestHooks.beforeSessionMoveDirectorySync = () => {
+				if (replaced || !renamedDestination) return;
+				replaced = true;
+				const replacement = `${renamedDestination}.replacement`;
+				fsSync.writeFileSync(replacement, foreignTranscript, { mode: 0o600 });
+				fsSync.renameSync(replacement, renamedDestination);
+				throw new Error("injected post-rename effect failure");
+			};
+			await expect(parent.moveTo(harness.cwdB)).rejects.toThrow("Failed to rollback move:");
+			SessionManagerTestHooks.afterSessionMoveRename = undefined;
+			SessionManagerTestHooks.beforeSessionMoveDirectorySync = undefined;
+			if (!renamedDestination) throw new Error("Expected the post-rename destination");
+			expect(replaced).toBe(true);
+			expect(fsSync.existsSync(file)).toBe(false);
+			expect(await fs.readFile(renamedDestination, "utf8")).toBe(foreignTranscript);
+			expect(aborts).toHaveLength(1);
+			expect(afterMoves).toHaveLength(0);
+			expect(parent.requiresMoveRecovery()).toBe(true);
+			expect(parent.getCwd()).toBe(harness.cwdA);
+			expect(parent.getSessionFile()).toBe(file);
+			await expect(parent.moveTo(harness.cwdB)).rejects.toThrow("session_move_recovery_required");
+			expect(aborts).toHaveLength(1);
+			expect(afterMoves).toHaveLength(0);
+			const journal = path.join(
+				sessionRuntimeDir(harness.cwdB, parent.getSessionId()),
+				"runtime-state-rescope.json",
+			);
+			expect(fsSync.existsSync(journal)).toBe(true);
+		} finally {
+			SessionManagerTestHooks.afterSessionMoveRename = undefined;
+			SessionManagerTestHooks.beforeSessionMoveDirectorySync = undefined;
+			removeAbort();
+			removeAfter();
+			setAgentDir(previousDir);
+			await harness.dispose();
+		}
+	}, 60_000);
+
+	it("explicit move post-rename effect capture refuses a replaced destination artifact tree during rollback", async () => {
+		const harness = await createHarness(async () => stopReply("unused"), "explicit");
+		const previousDir = getAgentDir();
+		const parent = harness.session.sessionManager;
+		const file = parent.getSessionFile();
+		if (!file) throw new Error("Expected an explicit transcript file");
+		const sourceArtifactsDir = file.slice(0, -6);
+		await fs.mkdir(sourceArtifactsDir, { recursive: true });
+		await fs.writeFile(path.join(sourceArtifactsDir, "kept.txt"), "kept before move\n", { mode: 0o600 });
+		const aborts: unknown[] = [];
+		const afterMoves: unknown[] = [];
+		const removeAbort = parent.registerMoveAbortListener(move => {
+			aborts.push(move);
+		});
+		const removeAfter = parent.registerAfterMoveListener(move => {
+			afterMoves.push(move);
+		});
+		let artifactDestination: string | undefined;
+		let movedAwayDestination: string | undefined;
+		let replaced = false;
+		const foreignArtifact = "foreign replacement after verified artifact effect capture\n";
+		try {
+			setAgentDir(harness.root);
+			SessionManagerTestHooks.afterSessionMoveRename = (source, destination) => {
+				if (source === file) return;
+				artifactDestination ??= destination;
+			};
+			SessionManagerTestHooks.beforeSessionMoveDirectorySync = directory => {
+				if (replaced || !artifactDestination) return;
+				if (directory !== path.dirname(artifactDestination)) return;
+				replaced = true;
+				movedAwayDestination = `${artifactDestination}.moved-away`;
+				fsSync.renameSync(artifactDestination, movedAwayDestination);
+				fsSync.mkdirSync(artifactDestination, { mode: 0o700 });
+				fsSync.writeFileSync(path.join(artifactDestination, "foreign.txt"), foreignArtifact, { mode: 0o600 });
+				throw new Error("injected post-rename artifact effect failure");
+			};
+			await expect(parent.moveTo(harness.cwdB)).rejects.toThrow("Failed to rollback move:");
+			SessionManagerTestHooks.afterSessionMoveRename = undefined;
+			SessionManagerTestHooks.beforeSessionMoveDirectorySync = undefined;
+			if (!artifactDestination || !movedAwayDestination)
+				throw new Error("Expected the post-rename artifact destination");
+			expect(replaced).toBe(true);
+			expect(fsSync.existsSync(sourceArtifactsDir)).toBe(false);
+			expect(await fs.readFile(path.join(artifactDestination, "foreign.txt"), "utf8")).toBe(foreignArtifact);
+			expect(await fs.readFile(path.join(movedAwayDestination, "kept.txt"), "utf8")).toBe("kept before move\n");
+			expect(aborts).toHaveLength(1);
+			expect(afterMoves).toHaveLength(0);
+			expect(parent.requiresMoveRecovery()).toBe(true);
+			expect(parent.getCwd()).toBe(harness.cwdA);
+			await expect(parent.moveTo(harness.cwdB)).rejects.toThrow("session_move_recovery_required");
+			expect(aborts).toHaveLength(1);
+			expect(afterMoves).toHaveLength(0);
+			const journal = path.join(
+				sessionRuntimeDir(harness.cwdB, parent.getSessionId()),
+				"runtime-state-rescope.json",
+			);
+			expect(fsSync.existsSync(journal)).toBe(true);
+		} finally {
+			SessionManagerTestHooks.afterSessionMoveRename = undefined;
+			SessionManagerTestHooks.beforeSessionMoveDirectorySync = undefined;
+			removeAbort();
+			removeAfter();
+			setAgentDir(previousDir);
+			await harness.dispose();
+		}
+	}, 60_000);
 });

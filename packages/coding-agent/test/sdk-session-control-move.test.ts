@@ -10,6 +10,7 @@ import type { BashResult } from "../src/exec/bash-executor";
 import { AgentRegistry } from "../src/registry/agent-registry";
 import { createAgentSession } from "../src/sdk/session";
 import { getSessionClientControls } from "../src/sdk/session-client-controls";
+import { ArtifactManager } from "../src/session/artifacts";
 import { AuthStorage } from "../src/session/auth-storage";
 import { SessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
 import type { ToolSession } from "../src/tools";
@@ -1611,6 +1612,123 @@ test("existing SDK control owner renewal rejects move recovery state", async () 
 		await env.dispose();
 	}
 });
+
+test("managed move effect capture fences relocated path-backed Task authority and keeps managed and external grants", async () => {
+	using destination = TempDir.createSync("@sdk-managed-path-task-move-");
+	using recovery = TempDir.createSync("@sdk-managed-path-task-recovery-");
+	using externalDir = TempDir.createSync("@sdk-managed-external-store-");
+	const previousDir = getAgentDir();
+	const env = await fixture(true);
+	const { session } = env;
+	const manager = session.sessionManager;
+	const jobs = session.getAsyncJobManager();
+	if (!jobs) throw new Error("Expected owned async job manager");
+	let adopted: ArtifactManager | undefined;
+	let external: ArtifactManager | undefined;
+	const startActive = (label: string, taskPathStore?: string) =>
+		jobs.register(
+			"task",
+			label,
+			async ({ signal }) => {
+				const cancelled = Promise.withResolvers<void>();
+				if (!signal.aborted) {
+					signal.addEventListener("abort", () => cancelled.resolve(), { once: true });
+					await cancelled.promise;
+				}
+				return "cancelled";
+			},
+			{ ...(taskPathStore ? { taskPathStore } : {}) },
+		);
+	try {
+		setAgentDir(env.cwd);
+		manager.appendMessage({ role: "user", content: "managed path task move fixture", timestamp: 1 });
+		await manager.ensureOnDisk();
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("Expected persisted managed transcript");
+		const oldArtifactDir = path.resolve(file.slice(0, -6));
+		const storeDir = path.join(oldArtifactDir, "nested");
+		await fs.mkdir(storeDir, { recursive: true, mode: 0o700 });
+		adopted = new ArtifactManager(storeDir);
+		manager.adoptArtifactManager(adopted);
+		expect(manager.getArtifactsDir()).toBeNull();
+
+		const activeId = startActive("managed-path-active", storeDir);
+		await expect(manager.moveTo(destination.path())).rejects.toThrow("Task output is active");
+		expect(manager.getCwd()).toBe(env.cwd);
+		jobs.cancel(activeId);
+		await jobs.getJob(activeId)?.promise.catch(() => undefined);
+
+		const externalStore = path.resolve(externalDir.path());
+		const movingRecord = {
+			subagentId: "moved-resumable",
+			currentJobId: null,
+			historicalJobIds: [],
+			status: "completed" as const,
+			sessionFile: path.join(storeDir, "moved-resumable.jsonl"),
+			resumable: true,
+			taskPathStore: storeDir,
+		};
+		const managedRecord = {
+			subagentId: "managed-resumable",
+			currentJobId: null,
+			historicalJobIds: [],
+			status: "completed" as const,
+			sessionFile: path.join(storeDir, "managed-resumable.jsonl"),
+			resumable: true,
+		};
+		const externalRecord = {
+			subagentId: "external-resumable",
+			currentJobId: null,
+			historicalJobIds: [],
+			status: "completed" as const,
+			sessionFile: path.join(externalStore, "external-resumable.jsonl"),
+			resumable: true,
+			taskPathStore: externalStore,
+		};
+		for (const record of [movingRecord, managedRecord, externalRecord]) jobs.registerSubagentRecord(record);
+		jobs.registerResumeDescriptor({ subagentId: movingRecord.subagentId, taskPathStore: storeDir, data: {} });
+		jobs.registerResumeDescriptor({ subagentId: managedRecord.subagentId, data: {} });
+		jobs.registerResumeDescriptor({
+			subagentId: externalRecord.subagentId,
+			taskPathStore: externalStore,
+			data: {},
+		});
+
+		await manager.moveTo(destination.path());
+		expect(manager.getCwd()).toBe(path.resolve(destination.path()));
+		expect(movingRecord.resumable).toBe(false);
+		expect(jobs.getResumeDescriptor(movingRecord.subagentId)).toBeUndefined();
+		expect(managedRecord.resumable).toBe(true);
+		expect(jobs.getResumeDescriptor(managedRecord.subagentId)).toBeDefined();
+		expect(externalRecord.resumable).toBe(true);
+		expect(jobs.getResumeDescriptor(externalRecord.subagentId)).toBeDefined();
+		expect(() => jobs.register("task", "late-old-store", async () => "no", { taskPathStore: storeDir })).toThrow(
+			"Session Task output path has moved.",
+		);
+
+		manager.releaseArtifactManager(adopted);
+		adopted = undefined;
+		external = new ArtifactManager(externalStore);
+		manager.adoptArtifactManager(external);
+		const externalActive = startActive("managed-external-active", externalStore);
+		const managedActive = startActive("managed-store-active");
+		await manager.moveTo(recovery.path());
+		expect(manager.getCwd()).toBe(path.resolve(recovery.path()));
+		expect(externalRecord.resumable).toBe(true);
+		expect(jobs.getResumeDescriptor(externalRecord.subagentId)).toBeDefined();
+		expect(managedRecord.resumable).toBe(true);
+		expect(jobs.getResumeDescriptor(managedRecord.subagentId)).toBeDefined();
+		jobs.cancel(externalActive);
+		jobs.cancel(managedActive);
+		await jobs.getJob(externalActive)?.promise.catch(() => undefined);
+		await jobs.getJob(managedActive)?.promise.catch(() => undefined);
+	} finally {
+		if (adopted) manager.releaseArtifactManager(adopted);
+		if (external) manager.releaseArtifactManager(external);
+		setAgentDir(previousDir);
+		await env.dispose();
+	}
+}, 30_000);
 
 test("first SDK owner renewal lookup rejects move recovery without caching a binding", async () => {
 	const env = await fixture();

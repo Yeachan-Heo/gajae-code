@@ -6739,8 +6739,24 @@ class SessionMoveIdentityUnconfirmedError extends Error {
 	}
 }
 
-async function movePathAcrossDevicesSafe(source: string, destination: string, onRenamed?: () => void): Promise<void> {
+interface CrossDeviceMoveOptions {
+	/** Refuses the rename unless the source still has this verified physical/content identity. */
+	expectedSourceIdentity?: CrossDeviceTreeIdentity;
+	/** Retains the verified destination identity even when a later durability effect fails. */
+	onVerified?: (identity: CrossDeviceTreeIdentity) => void;
+}
+
+async function movePathAcrossDevicesSafe(
+	source: string,
+	destination: string,
+	onRenamed?: () => void,
+	options?: CrossDeviceMoveOptions,
+): Promise<void> {
 	const sourceIdentity = await captureCrossDeviceTreeIdentity(source);
+	if (options?.expectedSourceIdentity !== undefined && sourceIdentity !== options.expectedSourceIdentity)
+		throw new SessionMoveIdentityUnconfirmedError(
+			"Atomic session rename did not preserve the captured source identity before rollback restore",
+		);
 	const outcome = classifyNativePublishOutcome(nativeSessionManager().renameNoReplacePath(source, destination));
 	if (outcome.ok) {
 		onRenamed?.();
@@ -6755,6 +6771,7 @@ async function movePathAcrossDevicesSafe(source: string, destination: string, on
 			);
 		}
 		if (destinationIdentity !== sourceIdentity) throw new SessionMoveIdentityUnconfirmedError();
+		options?.onVerified?.(destinationIdentity);
 		await syncSessionMoveDirectory(path.dirname(destination));
 		if (path.dirname(source) !== path.dirname(destination)) await syncSessionMoveDirectory(path.dirname(source));
 		return;
@@ -15434,6 +15451,8 @@ export class SessionManager {
 			hadSessionFile = managedMove ? false : this.#storage.existsSync(oldSessionFile);
 			let movedSessionFile = false;
 			let movedArtifactDir = false;
+			let movedSessionIdentity: CrossDeviceTreeIdentity | undefined;
+			let movedArtifactIdentity: CrossDeviceTreeIdentity | undefined;
 			try {
 				const materializedEntries = materializeResidentEntriesForReadSync(
 					this.#fileEntries,
@@ -15689,16 +15708,34 @@ export class SessionManager {
 					}
 				} else {
 					if (hadSessionFile && oldSessionFile !== newSessionFile) {
-						await movePathAcrossDevicesSafe(oldSessionFile, newSessionFile, () => {
-							movedSessionFile = true;
-						});
+						await movePathAcrossDevicesSafe(
+							oldSessionFile,
+							newSessionFile,
+							() => {
+								movedSessionFile = true;
+							},
+							{
+								onVerified: identity => {
+									movedSessionIdentity = identity;
+								},
+							},
+						);
 					}
 					try {
 						const stat = await fs.promises.stat(oldArtifactDir);
 						if (stat.isDirectory() && oldArtifactDir !== newArtifactDir) {
-							await movePathAcrossDevicesSafe(oldArtifactDir, newArtifactDir, () => {
-								movedArtifactDir = true;
-							});
+							await movePathAcrossDevicesSafe(
+								oldArtifactDir,
+								newArtifactDir,
+								() => {
+									movedArtifactDir = true;
+								},
+								{
+									onVerified: identity => {
+										movedArtifactIdentity = identity;
+									},
+								},
+							);
 						}
 					} catch (err) {
 						if (movedArtifactDir || !isEnoent(err)) throw err;
@@ -15783,8 +15820,24 @@ export class SessionManager {
 					discardResidentTransitionAndThrow(err);
 				} else {
 					try {
-						if (movedArtifactDir) await movePathAcrossDevicesSafe(newArtifactDir, oldArtifactDir);
-						if (movedSessionFile) await movePathAcrossDevicesSafe(newSessionFile, oldSessionFile);
+						if (movedArtifactDir) {
+							if (!movedArtifactIdentity)
+								throw new SessionMoveIdentityUnconfirmedError(
+									"Atomic session rename identity unavailable before rollback restore",
+								);
+							await movePathAcrossDevicesSafe(newArtifactDir, oldArtifactDir, undefined, {
+								expectedSourceIdentity: movedArtifactIdentity,
+							});
+						}
+						if (movedSessionFile) {
+							if (!movedSessionIdentity)
+								throw new SessionMoveIdentityUnconfirmedError(
+									"Atomic session rename identity unavailable before rollback restore",
+								);
+							await movePathAcrossDevicesSafe(newSessionFile, oldSessionFile, undefined, {
+								expectedSourceIdentity: movedSessionIdentity,
+							});
+						}
 					} catch (rollbackError) {
 						await this.#runMoveAbortListeners(Object.assign(moveDetails, { preserveRecoveryJournal: true }));
 						discardResidentTransitionAndThrow(
