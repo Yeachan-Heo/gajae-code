@@ -226,7 +226,12 @@ function createControllerContext(options: { settings?: Settings } = {}) {
 		isUltrafastForSubagentProvider: () => false,
 	};
 	const ctx = {
-		ui: { setFocus: vi.fn(), requestRender: vi.fn(), requestLayoutRender: vi.fn() },
+		ui: {
+			setFocus: vi.fn(),
+			requestRender: vi.fn(),
+			requestLayoutRender: vi.fn(),
+			setTemporaryBottomChrome: vi.fn(),
+		},
 		editorContainer: { clear: vi.fn(), detachChild: vi.fn(), addChild: vi.fn() },
 		editor: {},
 		settings,
@@ -284,6 +289,14 @@ describe("SelectorController model batch assignments", () => {
 	beforeAll(async () => {
 		testTheme = await loadTestTheme();
 		setThemeInstance(testTheme);
+	});
+	test("marks the model selector suffix as temporary bottom chrome until it closes", async () => {
+		const { ctx } = createControllerContext();
+		const selector = await openReadySelector(ctx);
+		expect(ctx.ui.setTemporaryBottomChrome.mock.calls).toEqual([[true]]);
+		selector.handleInput("\x1b");
+		await settleSelectorInput();
+		expect(ctx.ui.setTemporaryBottomChrome.mock.calls).toEqual([[true], [false]]);
 	});
 	test("all role agents selection writes every role-agent override and leaves DEFAULT unchanged", async () => {
 		const { ctx, settings, setModelCalls } = createControllerContext();

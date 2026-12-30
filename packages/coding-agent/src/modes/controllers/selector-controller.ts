@@ -526,9 +526,11 @@ export class SelectorController {
 			this.#statusLinePreview = undefined;
 			this.#statusLinePreviewActive = false;
 			if (this.ctx.isStopped?.()) return;
+			this.ctx.ui.setTemporaryBottomChrome?.(false);
 			this.ctx.mainRoot.restoreComposer();
 		};
 		const { component, focus } = create(done);
+		this.ctx.ui.setTemporaryBottomChrome?.(true);
 		this.ctx.mainRoot.mountTransient(component, focus);
 	}
 
