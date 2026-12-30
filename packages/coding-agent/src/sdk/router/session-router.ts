@@ -809,24 +809,6 @@ export class SessionRouter {
 		await apply;
 	}
 
-	#advertisedCapabilities(): string[] {
-		return [
-			...(this.#observer
-				? [SESSION_HOST_OBSERVER_CAPABILITY, TURN_STREAM_CAPABILITY]
-				: this.#turnStream
-					? [TURN_STREAM_CAPABILITY]
-					: []),
-			...(this.#compactTurnStream ? [TURN_STREAM_COMPACT_CAPABILITY] : []),
-			...(this.#positionedNotificationEffects ? [POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY] : []),
-			...(this.#subsessionRouter ? [SUBSESSION_ROUTER_CAPABILITY] : []),
-			...(this.#gateResponder ? [GATE_RESPONDER_CAPABILITY] : []),
-			...(this.#executionApprovalResponder && this.#secureLocalAuthority
-				? [EXECUTION_APPROVAL_RESPONDER_CAPABILITY]
-				: []),
-			...(this.#excludeNotificationsOptOut ? [NOTIFICATION_ROUTER_CAPABILITY] : []),
-		];
-	}
-
 	#bindClientHandlers(attached: AttachedSession, client: SessionRouterClient): () => void {
 		const disposeFrames = client.onFrame(frame => {
 			if (frame.type === "notifications_revoked") {
@@ -1984,7 +1966,21 @@ export class SessionRouter {
 		let transport: SdkClient | undefined;
 		let connection: Promise<SessionRouterClient>;
 		// Replay uses the host's negotiated connection capabilities, just like live delivery.
-		const capabilities = this.#advertisedCapabilities();
+		const capabilities = [
+			...(this.#observer
+				? [SESSION_HOST_OBSERVER_CAPABILITY, TURN_STREAM_CAPABILITY]
+				: this.#turnStream
+					? [TURN_STREAM_CAPABILITY]
+					: []),
+			...(this.#compactTurnStream ? [TURN_STREAM_COMPACT_CAPABILITY] : []),
+			...(this.#positionedNotificationEffects ? [POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY] : []),
+			...(this.#subsessionRouter ? [SUBSESSION_ROUTER_CAPABILITY] : []),
+			...(this.#gateResponder ? [GATE_RESPONDER_CAPABILITY] : []),
+			...(this.#executionApprovalResponder && this.#secureLocalAuthority
+				? [EXECUTION_APPROVAL_RESPONDER_CAPABILITY]
+				: []),
+			...(this.#excludeNotificationsOptOut ? [NOTIFICATION_ROUTER_CAPABILITY] : []),
+		];
 		const negotiation = capabilities.length > 0 ? { capabilities } : {};
 		if (createClient) {
 			connection = createClient({
