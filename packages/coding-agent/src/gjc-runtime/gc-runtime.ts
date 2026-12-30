@@ -1462,8 +1462,21 @@ async function runGcDiskSessions(input: {
 			let reservations: ReadonlyMap<string, string> | undefined;
 			let unavailable = false;
 			const journals = await discoverManagedGcSessionRetirementReceipts({
-				onReservations: index => {
+				onReservations: (index, protectedTranscripts) => {
 					reservations = index;
+					// Even if another workspace is unavailable, v1 receipts must
+					// still protect moved transcript aliases. This gives no replay authority.
+					const byIdentity = Map.groupBy(transcripts, t => t.fileKey);
+					for (const receipt of protectedTranscripts) {
+						const { dev, ino, size, sha256 } = receipt.transcriptIdentity;
+						for (const alias of byIdentity.get(`${Number(dev)}:${Number(ino)}`) ?? []) {
+							if (
+								path.resolve(alias.path) !== receipt.transcriptPath &&
+								matchesRetirementPrefix(alias.path, { size, sha256 }, dev, ino)
+							)
+								alias.fence.protectRetirementFiles();
+						}
+					}
 				},
 				agentDir,
 				sessionsRoot: surface.root,
@@ -2405,6 +2418,7 @@ async function runGcDiskArtifacts(input: {
 				};
 				const sweep = async (assertOwned?: () => void) => {
 					for (const { record, stat } of candidates) {
+						const generation = transcript.fence.sweepGeneration(directory);
 						const removal = await removeGcDiskEntry(record.path, stat, () => {
 							assertOwned?.();
 							return formatProtection?.reason ?? check();
@@ -2416,7 +2430,7 @@ async function runGcDiskArtifacts(input: {
 						}
 						if (removal.removed) {
 							record.action = "reclaimed";
-							transcript.fence.refreshAfterSweep(directory);
+							transcript.fence.refreshAfterSweep(directory, generation);
 						} else if (removal.failed) {
 							record.action = "reclaim_failed";
 							record.reason = removal.reason;

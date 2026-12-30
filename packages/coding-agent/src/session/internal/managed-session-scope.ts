@@ -2562,7 +2562,7 @@ function assertSameManagedGcImmutableAuthority(
 function readManagedGcSessionRetirementReceiptUnlocked(
 	scope: ManagedScope,
 	transcriptPathValue: string,
-	trusted: ManagedGcTrustedScope,
+	trusted: Pick<ManagedGcTrustedScope, "ownerContext">,
 	store: ManagedSessionDescendantStore,
 	operation: ManagedGcInventoryOperation,
 	inventory?: ManagedGcDirectoryInventory,
@@ -2993,6 +2993,8 @@ export class ManagedGcArtifactJournal {
 		{
 			evidence: ManagedGcDirectoryEvidence;
 			parent: ManagedGcDirectoryEvidence;
+			paths: Map<string, string | undefined>;
+			liveAliases: Set<string>;
 			identities: Set<string>;
 			prefixes: Map<string, ManagedGcSessionRetirementTarget["transcriptIdentity"]>;
 		}
@@ -3022,7 +3024,8 @@ export class ManagedGcArtifactJournal {
 		if (
 			!index ||
 			!managedGcSameDirectoryEvidence(index.evidence, evidence) ||
-			!managedGcSameDirectoryEvidence(index.parent, parent)
+			index.parent.dev !== parent.dev ||
+			index.parent.ino !== parent.ino
 		) {
 			const inventory = managedGcReceiptDirectoryInventory(scope, store, operation);
 			const history: MutableManagedGcReceiptHistory = { encodedBytes: 0, admittedFiles: new Set() };
@@ -3030,23 +3033,35 @@ export class ManagedGcArtifactJournal {
 			const prefixes = new Map<string, ManagedGcSessionRetirementTarget["transcriptIdentity"]>();
 			const context = taskArtifactOwnerStorageContextForScope(scope);
 			const digest = scopeDigest(scope.platform, scope.canonicalCwd);
-			for (const key of groupManagedGcReceipts(inventory, operation).keys()) {
+			const paths = new Map<string, string | undefined>();
+			for (const [key, names] of groupManagedGcReceipts(inventory, operation)) {
 				const name = `${MANAGED_GC_RETIREMENT_PREFIX}${key}-prepared.json`;
 				const header = readManagedGcPreparedHeader(scope, store, operation, name, history);
 				const target = targetFromPreparedRecord(header.value, header.transcriptPath);
 				const identity = target.transcriptIdentity;
 				const prepared = parseManagedGcRetirementReceipt(header.value, digest, context, target);
 				const sibling = prepared.artifactPlan?.directory;
-				if (sibling) identities.add(`directory:${sibling.dev}:${sibling.ino}`);
+				const directoryKey = sibling ? `directory:${sibling.dev}:${sibling.ino}` : undefined;
+				const retired =
+					directoryKey &&
+					names.some(name => name.endsWith("-owner_retired.json")) &&
+					readManagedGcSessionRetirementReceiptUnlocked(
+						scope,
+						header.transcriptPath,
+						{ ownerContext: context },
+						store,
+						operation,
+						inventory,
+						names,
+						header,
+					).receipt?.state === "owner_retired";
+				if (directoryKey && !retired) identities.add(directoryKey);
+				paths.set(header.transcriptPath, retired ? directoryKey : undefined);
 				const file = `${identity.dev}:${identity.ino}`;
 				// Multiple recorded generations are ambiguous: withhold rather
 				// than hashing one large transcript against every historical prefix.
 				if (prefixes.has(file)) identities.add(file);
 				else prefixes.set(file, identity);
-				// An old spelling can also resolve to a replacement inode on a
-				// case-insensitive volume. Never follow the leaf or authorize replay.
-				const live = fs.lstatSync(header.transcriptPath, { bigint: true, throwIfNoEntry: false });
-				if (live) identities.add(`${live.dev}:${live.ino}`);
 			}
 			const after = managedGcReceiptDirectoryInventory(scope, store, operation, inventory);
 			if (!managedGcSameReceiptDirectoryInventory(inventory, after))
@@ -3058,15 +3073,21 @@ export class ManagedGcArtifactJournal {
 				)
 			)
 				throw new Error("managed_gc_scope_authority_mismatch");
-			index = { evidence: inventory.evidence, parent, identities, prefixes };
+			index = { evidence: inventory.evidence, parent, paths, liveAliases: new Set(), identities, prefixes };
+			this.#refreshAliases(index, scope, parent);
 			this.#scopes.set(directory, index);
-		}
+		} else if (!managedGcSameDirectoryEvidence(index.parent, parent)) this.#refreshAliases(index, scope, parent);
 		const current = fs.lstatSync(transcriptPath, { bigint: true });
 		const sibling = fs.lstatSync(transcriptPath.slice(0, -".jsonl".length), { bigint: true, throwIfNoEntry: false });
 		store.assertBound();
-		if (sibling && index.identities.has(`directory:${sibling.dev}:${sibling.ino}`)) return true;
+		if (
+			sibling &&
+			(index.identities.has(`directory:${sibling.dev}:${sibling.ino}`) ||
+				index.liveAliases.has(`directory:${sibling.dev}:${sibling.ino}`))
+		)
+			return true;
 		const file = `${current.dev}:${current.ino}`;
-		if (index.identities.has(file)) return true;
+		if (index.identities.has(file) || index.liveAliases.has(file)) return true;
 		const prefix = index.prefixes.get(file);
 		if (!prefix) return false;
 		// Read only possible aliases. A rename plus touch changes mtime, but
@@ -3074,6 +3095,30 @@ export class ManagedGcArtifactJournal {
 		const matched = matchesRetirementPrefix(transcriptPath, prefix, current.dev, current.ino);
 		store.assertBound();
 		return matched;
+	}
+
+	#refreshAliases(
+		index: { paths: Map<string, string | undefined>; liveAliases: Set<string>; parent: ManagedGcDirectoryEvidence },
+		scope: ManagedScope,
+		parent: ManagedGcDirectoryEvidence,
+	): void {
+		// Parent mutations can change live aliases, not the immutable journal.
+		const aliases = new Set<string>();
+		for (const [pathname, retiredRoot] of index.paths) {
+			const live = fs.lstatSync(pathname, { bigint: true, throwIfNoEntry: false });
+			if (!live) continue;
+			aliases.add(`${live.dev}:${live.ino}`);
+			if (retiredRoot) aliases.add(retiredRoot);
+		}
+		if (
+			!managedGcSameDirectoryEvidence(
+				parent,
+				managedGcDirectoryEvidence(fs.lstatSync(scope.directoryPath, { bigint: true })),
+			)
+		)
+			throw new Error("managed_gc_scope_authority_mismatch");
+		index.liveAliases = aliases;
+		index.parent = parent;
 	}
 
 	static isProtectedForPublication(
@@ -3186,6 +3231,7 @@ function hasManagedGcRetirementJournalWithoutWorkspace(
 	operation: ManagedGcInventoryOperation,
 	onInventory?: (fence: ManagedGcDiscoveryScopeFence, hasJournal: boolean) => void,
 	reservations?: Map<string, string>,
+	protectedTranscripts?: ManagedGcSessionRetirementReceipt[],
 ): boolean {
 	managedGcReserveScopeComponentInputs(operation, scope);
 	if (
@@ -3285,7 +3331,7 @@ function hasManagedGcRetirementJournalWithoutWorkspace(
 					scope.platform === "win32" ? ("windows-existing-verify-first" as const) : ("default" as const),
 				profileAgentDir: scope.agentDir,
 			};
-			for (const key of groupManagedGcReceipts(before, operation).keys()) {
+			for (const [key, names] of groupManagedGcReceipts(before, operation)) {
 				const header = readManagedGcPreparedHeader(
 					scope,
 					store,
@@ -3300,6 +3346,23 @@ function hasManagedGcRetirementJournalWithoutWorkspace(
 					context,
 					target,
 				);
+				protectedTranscripts?.push(prepared);
+				if (
+					names.some(name => name.endsWith("-owner_retired.json")) &&
+					!fs.lstatSync(header.transcriptPath, { throwIfNoEntry: false })
+				) {
+					const terminal = readManagedGcSessionRetirementReceiptUnlocked(
+						scope,
+						header.transcriptPath,
+						{ ownerContext: context },
+						store,
+						operation,
+						before,
+						names,
+						header,
+					);
+					if (terminal.receipt?.state === "owner_retired") continue;
+				}
 				rememberReservation(reservations, scope, prepared);
 			}
 		}
@@ -3371,7 +3434,10 @@ export async function discoverManagedGcSessionRetirementReceipts(input: {
 	sessionsRoot: string;
 	historicalChecks?: Map<string, () => void>;
 	canonicalWorkspaces?: Map<string, string>;
-	onReservations?: (index: ReadonlyMap<string, string>) => void;
+	onReservations?: (
+		index: ReadonlyMap<string, string>,
+		protectedTranscripts: readonly ManagedGcSessionRetirementReceipt[],
+	) => void;
 }): Promise<readonly { readonly scope: ManagedScope; readonly receipt: ManagedGcSessionRetirementReceipt }[]> {
 	const operation = newManagedGcInspectionOperation();
 	return discoverManagedGcSessionRetirementReceiptsWithOperation(input, operation);
@@ -3383,12 +3449,16 @@ async function discoverManagedGcSessionRetirementReceiptsWithOperation(
 		sessionsRoot: string;
 		historicalChecks?: Map<string, () => void>;
 		canonicalWorkspaces?: Map<string, string>;
-		onReservations?: (index: ReadonlyMap<string, string>) => void;
+		onReservations?: (
+			index: ReadonlyMap<string, string>,
+			protectedTranscripts: readonly ManagedGcSessionRetirementReceipt[],
+		) => void;
 	},
 	operation: ManagedGcInventoryOperation,
 ): Promise<readonly { readonly scope: ManagedScope; readonly receipt: ManagedGcSessionRetirementReceipt }[]> {
 	managedGcReserveInventoryWork(operation, managedGcComponentInputAllowance(input.agentDir));
 	const reservations = new Map<string, string>();
+	const protectedTranscripts: ManagedGcSessionRetirementReceipt[] = [];
 	let unavailableJournal = false;
 	const agentDir = canonicalizeTrustedPath(input.agentDir);
 	managedGcReserveInventoryWork(operation, managedGcComponentInputAllowance(input.sessionsRoot));
@@ -3481,6 +3551,7 @@ async function discoverManagedGcSessionRetirementReceiptsWithOperation(
 					});
 				},
 				input.onReservations ? reservations : undefined,
+				protectedTranscripts,
 			);
 			unavailableJournal ||= hasJournal;
 			continue;
@@ -3538,6 +3609,7 @@ async function discoverManagedGcSessionRetirementReceiptsWithOperation(
 				const receipt = read.receipt;
 				if (!receipt) throw new Error("task_artifact_owner_continuation_state_missing");
 				managedGcReserveInventoryWork(operation);
+				if (input.onReservations) protectedTranscripts.push(receipt);
 				// Terminal journals remain for audit, but a retired, unlinked session
 				// no longer reserves an inode the filesystem is free to reuse.
 				if (
@@ -3580,7 +3652,7 @@ async function discoverManagedGcSessionRetirementReceiptsWithOperation(
 	)
 		throw new Error("managed_gc_scope_authority_mismatch");
 	managedGcReserveInventoryWork(operation, result.length);
-	input.onReservations?.(reservations);
+	input.onReservations?.(reservations, protectedTranscripts);
 	if (unavailableJournal) throw new Error("managed_gc_scope_authority_mismatch");
 	return result.sort((left, right) => left.receipt.transcriptPath.localeCompare(right.receipt.transcriptPath));
 }

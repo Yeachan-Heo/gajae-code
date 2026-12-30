@@ -5674,7 +5674,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				for (const entry of observedArtifactsTree.entries) {
 					fence.observe(entry.relativePath);
 					if (entry.kind === "directory" && entry.relativePath !== "")
-						fence.observeIdentity(entry.dev, entry.ino, true);
+						fence.observeNestedDirectory(artifactsDir, entry);
 				}
 				if (fence.reason) throw new SessionDeleteVerificationError("artifacts", fence.reason);
 			}

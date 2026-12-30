@@ -152,10 +152,17 @@ export class LegacyArtifactGcFence {
 	#initialRoot?: string | null;
 	#rootChange?: bigint;
 
-	refreshAfterSweep(directory: string): void {
+	sweepGeneration(directory: string): bigint {
+		return fs.lstatSync(path.dirname(directory), { bigint: true }).ctimeNs;
+	}
+
+	refreshAfterSweep(directory: string, generation: bigint): void {
 		try {
 			const current = fs.lstatSync(directory, { bigint: true });
-			if (this.#initialRoot === `${current.dev}:${current.ino}`) this.#rootChange = current.ctimeNs;
+			// Unlink changes the sibling itself, never its parent. A round trip
+			// through another scope changes both even when dev:ino is unchanged.
+			if (this.#initialRoot === `${current.dev}:${current.ino}` && generation === this.sweepGeneration(directory))
+				this.#rootChange = current.ctimeNs;
 			else this.reserveSibling();
 		} catch {
 			this.reserveSibling();
@@ -168,6 +175,23 @@ export class LegacyArtifactGcFence {
 		const children = this.#children;
 		if (!stat.isDirectory() || children.size >= MANAGED_ARTIFACT_MAX_FILES) this.reserveSibling();
 		else children.set(`${stat.dev}:${stat.ino}`, { path: child, ctimeNs: stat.ctimeNs });
+	}
+
+	observeNestedDirectory(
+		root: string,
+		entry: { relativePath: string; dev: string; ino: string; ctimeNs: string },
+	): void {
+		this.observeIdentity(entry.dev, entry.ino, true);
+		if (this.#initialRoot === undefined) return;
+		const initial = this.#children?.get(`${entry.dev}:${entry.ino}`);
+		if (
+			!initial ||
+			initial.path !== path.join(root, entry.relativePath) ||
+			initial.ctimeNs.toString() !== entry.ctimeNs
+		) {
+			this.reserveSibling();
+			this.#reason ??= "artifact_directory_changed";
+		}
 	}
 
 	verifyDescendants(): void {
