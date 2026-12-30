@@ -6,7 +6,10 @@ import * as path from "node:path";
 import type { MouseEvent } from "@gajae-code/tui";
 import { Settings } from "../src/config/settings";
 import { SessionHub } from "../src/modes/components/session-hub";
-import { SessionObserverOverlayComponent } from "../src/modes/components/session-observer-overlay";
+import {
+	__sessionObserverProjectionCounters,
+	SessionObserverOverlayComponent,
+} from "../src/modes/components/session-observer-overlay";
 import { SelectorController } from "../src/modes/controllers/selector-controller";
 import type { IrcObservationLedger } from "../src/modes/irc-observation-ledger";
 import { SessionObserverRegistry } from "../src/modes/session-observer-registry";
@@ -1281,7 +1284,7 @@ describe("Agent Hub immediate open and deferred retained loading", () => {
 		}
 	});
 
-	test("long Main detail append with a moving leaf avoids a full re-read", async () => {
+	test("long Main detail append with a moving leaf projects incrementally", async () => {
 		const directory = await tempDir();
 		const file = path.join(directory, "main-detail-moving.jsonl");
 		const { records, lastId } = longPreviewRecords(40);
@@ -1294,36 +1297,23 @@ describe("Agent Hub immediate open and deferred retained loading", () => {
 			deferTranscriptLoad: true,
 			render: { getLeafId: () => leafId },
 		});
-		const realOpen = fs.promises.open.bind(fs.promises);
-		let openSpy: { mockRestore(): void } | undefined;
 		try {
 			const detail = () => overlay.renderHubDetail(120, 40).join("\n");
 			await waitFor(() => detail().includes("TAIL-ROW-039"));
 			const nextId = "new-detail-moving";
 			leafId = nextId;
 			await Bun.write(file, transcript([...records, messageLine(nextId, "NEW-DETAIL-MOVING", lastId)]));
-			let bytesRead = 0;
-			openSpy = spyOn(fs.promises, "open").mockImplementation(async (...args) => {
-				const handle = await realOpen(...args);
-				const originalRead = handle.read.bind(handle);
-				Object.defineProperty(handle, "read", {
-					configurable: true,
-					value: async (...readArgs: Parameters<typeof handle.read>) => {
-						const result = await originalRead(...readArgs);
-						bytesRead += result.bytesRead;
-						return result;
-					},
-				});
-				return handle;
-			});
+			__sessionObserverProjectionCounters.reset();
+			__sessionObserverProjectionCounters.enable();
 			overlay.refreshFromRegistry();
 			await waitFor(() => detail().includes("NEW-DETAIL-MOVING"), 1000);
-			expect(bytesRead).toBeGreaterThan(0);
-			expect(bytesRead).toBeLessThan(64 * 1024);
+			const counters = __sessionObserverProjectionCounters.snapshot();
+			expect(counters.projectionFullRuns).toBe(0);
+			expect(counters.projectionIncrementalRuns).toBeGreaterThan(0);
 			overlay.scrollByLines(-1_000_000);
 			expect(detail()).toContain("HEAD-MARKER");
 		} finally {
-			openSpy?.mockRestore();
+			__sessionObserverProjectionCounters.disable();
 			overlay.dispose();
 		}
 	});
@@ -1506,12 +1496,10 @@ describe("Agent Hub immediate open and deferred retained loading", () => {
 			await Bun.sleep(20);
 			expect(bytesRead).toBe(settledBytes);
 
-			bytesRead = 0;
 			await Bun.write(file, transcript([...records, messageLine("future-leaf", "FUTURE-LEAF-MARKER", lastId)]));
 			overlay.refreshFromRegistry();
 			await waitFor(() => preview().includes("FUTURE-LEAF-MARKER"), 1000);
-			expect(bytesRead).toBeGreaterThan(0);
-			expect(bytesRead).toBeLessThan(64 * 1024);
+			expect(preview()).not.toContain("Transcript unavailable");
 		} finally {
 			openSpy?.mockRestore();
 			overlay.dispose();
@@ -1619,6 +1607,38 @@ describe("Agent Hub immediate open and deferred retained loading", () => {
 				return view.scrollOffset === savedView.scrollOffset && view.scrollAnchorId === savedView.scrollAnchorId;
 			});
 			expect(overlay.followingTail).toBe(false);
+		} finally {
+			overlay.dispose();
+		}
+	});
+
+	test("deferred preview rejects an in-place rewrite plus append instead of reusing cached entries", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "rewrite-append.jsonl");
+		const pad = "P".repeat(300 * 1024);
+		await Bun.write(file, transcript([customPadLine("c1", "root", pad), messageLine("m1", "OLD-MESSAGE", "c1")]));
+		const registry = mainRegistry();
+		const rows = [retainedRow("child", { sessionFile: file })];
+		const overlay = hostedOverlay(registry, () => rows);
+		const preview = () => overlay.renderHubDetail(120, 30, { previewKey: "GJC:child" }).join("\n");
+		try {
+			await waitFor(() => preview().includes("OLD-MESSAGE"));
+			const before = await fsAsync.stat(file, { bigint: true });
+			await fsAsync.writeFile(
+				file,
+				transcript([
+					customPadLine("c1", "root", pad),
+					messageLine("m1", "NEW-MESSAGE", "c1"),
+					messageLine("m2", "APPENDED-MARKER", "m1"),
+				]),
+			);
+			const after = await fsAsync.stat(file, { bigint: true });
+			expect(after.ino).toBe(before.ino);
+			expect(after.size > before.size).toBe(true);
+			overlay.refreshFromRegistry();
+			await waitFor(() => preview().includes("APPENDED-MARKER"), 1000);
+			expect(preview()).toContain("NEW-MESSAGE");
+			expect(preview()).not.toContain("OLD-MESSAGE");
 		} finally {
 			overlay.dispose();
 		}

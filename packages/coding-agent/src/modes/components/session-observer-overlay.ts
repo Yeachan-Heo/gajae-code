@@ -132,6 +132,7 @@ type ObserverCache = {
 	identity: FileIdentity;
 	completeOffset: number;
 	prefixDigest: string;
+	prefixSegments?: { length: number; digest: string }[];
 	rawEntries: SessionEntry[];
 	entries: SessionMessageEntry[];
 	model?: string;
@@ -2299,11 +2300,20 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				existingStat.size > existing.completeOffset &&
 				existingStat.size - existing.completeOffset <= DEFERRED_APPEND_MAX_BYTES
 			) {
-				const slice = await readTranscriptSlice(target.filePath, "range", existing.completeOffset);
-				if (slice.status === "unavailable")
+				const append = await readTranscriptSplit(
+					target.filePath,
+					existing.windowStartOffset ?? 0,
+					existing.completeOffset,
+				);
+				if (append.status === "unavailable")
 					return { status: "unavailable", reason: "Transcript file is unavailable." };
-				if (slice.status === "unstable") return { status: "unstable" };
-				if (sameIdentity(existing.identity, slice.identity)) {
+				if (append.status === "unstable") return { status: "unstable" };
+				const slice = append.status === "stable" ? append.slice : undefined;
+				if (
+					slice &&
+					sameIdentity(existing.identity, slice.identity) &&
+					matchesCachedPrefix(existing, slice.prefix)
+				) {
 					const complete = completePrefix(slice.bytes);
 					if (!complete) {
 						if (!isValidUtf8Prefix(slice.bytes))
@@ -2339,12 +2349,31 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 					if (!parsed) return { status: "unavailable", reason: "Transcript contains malformed JSONL." };
 					if (!parsed.hasPatchRecords) {
 						const rawEntries = [...existing.rawEntries, ...parsed.sessionEntries];
+						const prefixDigest = crypto
+							.createHash("sha256")
+							.update(slice.prefix)
+							.update(complete.bytes)
+							.digest("hex");
+						let prefixSegments = existing.prefixSegments;
+						if (prefixSegments) {
+							const last = prefixSegments.at(-1);
+							const previousBytes = last
+								? slice.prefix.subarray(slice.prefix.length - last.length)
+								: Buffer.alloc(0);
+							const merged = {
+								length: (last?.length ?? 0) + complete.bytes.length,
+								digest: crypto.createHash("sha256").update(previousBytes).update(complete.bytes).digest("hex"),
+							};
+							prefixSegments = [...prefixSegments.slice(0, -1), merged];
+						}
 						const updated = this.#leafUpdate(existing, rawEntries, target.leafId);
 						if (updated) {
 							const cache: ObserverCache = {
 								...existing,
 								leafId: updated.leafId,
 								completeOffset: existing.completeOffset + complete.bytes.length,
+								prefixDigest,
+								...(prefixSegments ? { prefixSegments } : {}),
 								rawEntries,
 								entries: updated.entries,
 								model: parsed.model ?? existing.model,
@@ -2364,6 +2393,8 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 							const cache: ObserverCache = {
 								...existing,
 								completeOffset: existing.completeOffset + complete.bytes.length,
+								prefixDigest,
+								...(prefixSegments ? { prefixSegments } : {}),
 								rawEntries,
 								model: parsed.model ?? existing.model,
 								fileSize: slice.size,
@@ -2540,6 +2571,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				clearTimeout(this.#olderRetryTimer);
 				this.#olderRetryTimer = undefined;
 			}
+			const prefixSegments = [{ length: bytes.length, digest: digest(bytes) }, ...(current.prefixSegments ?? [])];
 			this.#cache = {
 				...current,
 				identity: slice.identity,
@@ -2547,6 +2579,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				entries,
 				model: current.model ?? parsed.model,
 				...fullProjection(entries),
+				prefixSegments,
 				windowStartOffset: boundary,
 				fileSize: slice.size,
 				mtimeNs: slice.mtimeNs,
@@ -2861,6 +2894,76 @@ async function readTranscriptSlice(
 	}
 }
 
+type SplitTranscriptRead =
+	| {
+			status: "stable";
+			slice: {
+				identity: FileIdentity;
+				size: number;
+				prefix: Buffer;
+				bytes: Buffer;
+				mtimeNs: bigint;
+				ctimeNs: bigint;
+			};
+	  }
+	| { status: "unavailable" }
+	| { status: "unstable" }
+	| { status: "shifted" };
+
+async function readTranscriptSplit(
+	filePath: string,
+	prefixStart: number,
+	offset: number,
+): Promise<SplitTranscriptRead> {
+	try {
+		const handle = await fs.promises.open(filePath, "r");
+		try {
+			const before = await handle.stat({ bigint: true });
+			if (!before.isFile() || before.size > BigInt(Number.MAX_SAFE_INTEGER)) return { status: "unavailable" };
+			const size = Number(before.size);
+			if (offset > size || prefixStart > offset) return { status: "shifted" };
+			const prefix = Buffer.allocUnsafe(offset - prefixStart);
+			let position = 0;
+			while (position < prefix.length) {
+				const { bytesRead } = await handle.read(prefix, position, prefix.length - position, prefixStart + position);
+				if (bytesRead === 0) throw new UnstableSnapshotError("Short session file read");
+				position += bytesRead;
+			}
+			const bytes = Buffer.allocUnsafe(size - offset);
+			position = 0;
+			while (position < bytes.length) {
+				const { bytesRead } = await handle.read(bytes, position, bytes.length - position, offset + position);
+				if (bytesRead === 0) throw new UnstableSnapshotError("Short session file read");
+				position += bytesRead;
+			}
+			const after = await handle.stat({ bigint: true });
+			if (
+				before.dev !== after.dev ||
+				before.ino !== after.ino ||
+				before.size !== after.size ||
+				before.mtimeNs !== after.mtimeNs ||
+				before.ctimeNs !== after.ctimeNs
+			)
+				return { status: "unstable" };
+			return {
+				status: "stable",
+				slice: {
+					identity: { dev: before.dev, ino: before.ino },
+					size,
+					prefix,
+					bytes,
+					mtimeNs: before.mtimeNs,
+					ctimeNs: before.ctimeNs,
+				},
+			};
+		} finally {
+			await handle.close();
+		}
+	} catch (error) {
+		return error instanceof UnstableSnapshotError ? { status: "unstable" } : { status: "unavailable" };
+	}
+}
+
 function cacheWindowedEntries(
 	filePath: string,
 	slice: StableTranscriptSlice,
@@ -2878,6 +2981,7 @@ function cacheWindowedEntries(
 				identity: slice.identity,
 				completeOffset: slice.size,
 				prefixDigest: digest(Buffer.alloc(0)),
+				prefixSegments: [],
 				rawEntries: [],
 				entries: [],
 				...fullProjection([]),
@@ -2899,6 +3003,7 @@ function cacheWindowedEntries(
 			identity: slice.identity,
 			completeOffset: windowStartOffset,
 			prefixDigest: digest(Buffer.alloc(0)),
+			prefixSegments: [],
 			rawEntries: [],
 			entries: [],
 			...fullProjection([]),
@@ -2918,7 +3023,8 @@ function cacheWindowedEntries(
 		leafId,
 		identity: slice.identity,
 		completeOffset: windowStartOffset + complete.bytes.length,
-		prefixDigest: digest(Buffer.alloc(0)),
+		prefixDigest: digest(complete.bytes),
+		prefixSegments: [{ length: complete.bytes.length, digest: digest(complete.bytes) }],
 		rawEntries: parsed.sessionEntries,
 		entries,
 		model: parsed.model,
@@ -2939,6 +3045,17 @@ function previewHasUsableEntries(cache: ObserverCache, leafId: string | null | u
 	if (cache.entries.length === 0) return false;
 	if (leafId !== undefined && !cache.rawEntries.some(entry => entry.id === leafId)) return false;
 	return true;
+}
+
+function matchesCachedPrefix(cache: ObserverCache, prefix: Buffer): boolean {
+	if (!cache.prefixSegments) return digest(prefix) === cache.prefixDigest;
+	let offset = 0;
+	for (const segment of cache.prefixSegments) {
+		if (segment.length < 0 || offset + segment.length > prefix.length) return false;
+		if (digest(prefix.subarray(offset, offset + segment.length)) !== segment.digest) return false;
+		offset += segment.length;
+	}
+	return offset === prefix.length;
 }
 
 function sameIdentity(left: FileIdentity, right: FileIdentity): boolean {
