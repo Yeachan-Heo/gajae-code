@@ -217,6 +217,12 @@ export class EventController {
 				this.ctx.refreshModelSelectorConfiguration?.();
 				this.ctx.ui.requestRender();
 			},
+			model_changed: async () => {
+				this.ctx.statusLine.invalidate();
+				this.ctx.updateEditorBorderColor();
+				this.ctx.refreshModelSelectorConfiguration?.();
+				this.ctx.ui.requestRender();
+			},
 			goal_updated: async () => {},
 		} satisfies AgentSessionEventHandlers;
 	}
