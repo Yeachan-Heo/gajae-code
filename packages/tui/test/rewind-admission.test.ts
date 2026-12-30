@@ -63,7 +63,15 @@ describe("rewind admission", () => {
 		const tmux = appleTerminal({ GJC_TMUX_LAUNCHED: "1", TMUX: "/tmp/tmux-501/default,123,0" });
 		expect(tmux.resizeReflow).toBe("all");
 		expect(tmux.resizeAnchor).toBeUndefined();
-		expect(appleTerminal({ TERM_PROGRAM: "herdr" }).resizeAnchor).toBe("bottom");
+		expect(tmux.reflowCursorLine).toBe(false);
+		const herdr = appleTerminal({ TERM_PROGRAM: "herdr" });
+		expect(herdr.resizeReflow).toBe("all");
+		expect(herdr.resizeAnchor).toBe("bottom");
+		expect(herdr.reflowCursorLine).toBe(true);
+		expect(herdr.resizeRetainsHistory).toBe(true);
+		const herdrUnderTmux = appleTerminal({ TERM_PROGRAM: "herdr", TMUX: "/tmp/tmux-501/default,123,0" });
+		expect(herdrUnderTmux.reflowCursorLine).toBe(false);
+		expect(herdrUnderTmux.resizeRetainsHistory).toBe(false);
 	});
 
 	for (const mode of [

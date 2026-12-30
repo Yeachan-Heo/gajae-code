@@ -2,13 +2,17 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { ArtifactManager } from "./artifacts";
+import { discoverManagedGcSessionRetirementReceipts } from "./internal/managed-session-scope";
 import { acquireManagedLock, type ManagedSessionDescendantStore } from "./internal/managed-session-storage";
 import {
-	locatorFromManifest,
+	captureOwnerVolumeIdentity,
 	newSessionRootStore,
 	type OwnerManifest,
+	type OwnerStoreOpenOptions,
 	openOwnerStore,
-	readOwnerManifest,
+	openOwnerStoreWithLocator,
+	ownerPlatform,
+	reconcileOwnerLocatorManifest,
 } from "./internal/task-artifact-owner-access";
 import type { NativeDirectoryTreeSnapshot } from "./session-storage";
 import {
@@ -130,6 +134,7 @@ export function restoreManagedTaskArtifactOwner(
 	context: TaskArtifactOwnerStorageContext,
 	sessionId: string,
 	locatorValue: unknown,
+	options?: OwnerStoreOpenOptions,
 ): ManagedTaskArtifactOwner {
 	const locator = parseTaskArtifactOwnerLocator(locatorValue);
 	if (!locator) throw new Error("task_artifact_owner_locator_missing");
@@ -137,8 +142,8 @@ export function restoreManagedTaskArtifactOwner(
 	const state: FailureState = { failed: false, value: undefined };
 	let result: ManagedTaskArtifactOwner | undefined;
 	try {
-		const ownerStore = openOwnerStore(context, rootStore, locator, sessionId);
-		result = taskArtifactOwnerFromStore(locator, ownerStore);
+		const opened = openOwnerStoreWithLocator(context, rootStore, locator, sessionId, options);
+		result = taskArtifactOwnerFromStore(opened.locator, opened.store);
 	} catch (error) {
 		recordFailure(state, error, "Restoring the task artifact owner failed.");
 	}
@@ -149,6 +154,26 @@ export function restoreManagedTaskArtifactOwner(
 	}
 	if (!result) throw new Error("task_artifact_owner_unavailable");
 	return result;
+}
+
+async function hasPendingTaskArtifactOwnerRetirement(
+	context: TaskArtifactOwnerStorageContext,
+	sessionId: string,
+	ownerId: string,
+): Promise<boolean> {
+	try {
+		const journals = await discoverManagedGcSessionRetirementReceipts({
+			agentDir: context.profileAgentDir,
+			sessionsRoot: context.sessionsRoot,
+		});
+		return journals.some(
+			({ receipt }) =>
+				receipt.sessionId === sessionId || receipt.taskArtifactOwnerDeletionEvidence.locator.ownerId === ownerId,
+		);
+	} catch {
+		// An unauthenticated inventory cannot prove the manifest is outside pending retirement evidence.
+		return true;
+	}
 }
 
 /** Establish or restore the logical-session owner under the captured managed sessions authority. */
@@ -171,10 +196,14 @@ export async function ensureManagedTaskArtifactOwner(
 
 	let result: ManagedTaskArtifactOwner | undefined;
 	const state: FailureState = { failed: false, value: undefined };
+	let ownerLockOptions: OwnerStoreOpenOptions = { assertLockOwned: () => lock.assertOwned() };
 	try {
 		lock.assertOwned();
+		if (ownerPlatform() === "win32" && (await hasPendingTaskArtifactOwnerRetirement(context, sessionId, ownerId))) {
+			ownerLockOptions = { assertLockOwned: () => lock.assertOwned(), skipLegacyVolumeGuidEnrollment: true };
+		}
 		if (locator) {
-			result = restoreManagedTaskArtifactOwner(context, sessionId, locator);
+			result = restoreManagedTaskArtifactOwner(context, sessionId, locator, ownerLockOptions);
 		} else {
 			const rootStore = newSessionRootStore(context);
 			let ownerStore: ManagedSessionDescendantStore | undefined;
@@ -192,17 +221,11 @@ export async function ensureManagedTaskArtifactOwner(
 				}
 
 				if (existingDirectory) {
-					const identity = rootStore.captureDirectoryIdentity(ownerRelative);
-					const existingLocator: TaskArtifactOwnerLocator = {
-						schemaVersion: OWNER_SCHEMA_VERSION,
-						ownerId,
-						directoryDev: identity.dev,
-						directoryIno: identity.ino,
-					};
-					const manifest: OwnerManifest = readOwnerManifest(rootStore, existingLocator);
+					const restored = reconcileOwnerLocatorManifest(context, rootStore, ownerId);
+					const restoredLocator = restored.locator;
+					const manifest: OwnerManifest = restored.manifest;
 					if (manifest.sessionId !== sessionId) throw new Error("task_artifact_owner_session_mismatch");
-					const restoredLocator = locatorFromManifest(manifest);
-					const restoredStore = openOwnerStore(context, rootStore, restoredLocator, sessionId);
+					const restoredStore = openOwnerStore(context, rootStore, restoredLocator, sessionId, ownerLockOptions);
 					result = taskArtifactOwnerFromStore(restoredLocator, restoredStore);
 				} else {
 					let legacySource: { relativePath: string; snapshot: NativeDirectoryTreeSnapshot } | undefined;
@@ -229,6 +252,9 @@ export async function ensureManagedTaskArtifactOwner(
 						directoryDev: identity.dev.toString(),
 						directoryIno: identity.ino.toString(),
 					};
+					const ownerVolumeIdentity = captureOwnerVolumeIdentity(ownerPath);
+					const directoryVolumeGuid = ownerVolumeIdentity?.volumeGuid;
+					const directoryFileId = ownerVolumeIdentity?.fileId;
 					ownerStore = rootStore.deriveSubtree(ownerRelative);
 					if (legacySource) {
 						await copyLegacyArtifactTree(
@@ -242,7 +268,15 @@ export async function ensureManagedTaskArtifactOwner(
 					lock.assertOwned();
 					await ownerStore.publishNoReplace(
 						OWNER_MANIFEST,
-						Buffer.from(`${JSON.stringify({ ...createdLocator, sessionId })}\n`, "utf8"),
+						Buffer.from(
+							`${JSON.stringify({
+								...createdLocator,
+								sessionId,
+								...(directoryVolumeGuid === undefined ? {} : { directoryVolumeGuid }),
+								...(directoryFileId === undefined ? {} : { directoryFileId }),
+							})}\n`,
+							"utf8",
+						),
 					);
 					const verifiedStore = openOwnerStore(context, rootStore, createdLocator, sessionId);
 					try {

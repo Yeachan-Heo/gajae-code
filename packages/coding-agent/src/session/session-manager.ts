@@ -120,6 +120,7 @@ import {
 	sessionVersionForScope,
 } from "../sdk/session-readonly/format";
 import {
+	canonicalDeviceId,
 	canonicalFileId,
 	captureManagedFileNoFollow,
 	captureManagedFilePrefixNoFollow,
@@ -8992,7 +8993,7 @@ export function readAuthorizedProjectSessionTranscript(
 				if (expected.size > BigInt(maxBytes)) return undefined;
 				captured = captureManagedFilePrefixNoFollow(candidate, maxBytes + 1);
 				if (
-					captured.identity.dev !== BigInt.asUintN(64, expected.dev) ||
+					captured.identity.dev !== canonicalDeviceId(expected.dev) ||
 					captured.identity.ino !== BigInt.asUintN(64, expected.ino) ||
 					captured.identity.nlink !== expected.nlink ||
 					captured.identity.size !== Number(expected.size) ||
@@ -16705,11 +16706,34 @@ export class SessionManager {
 		if (this.#managedTranscriptStoreCache) {
 			if (this.#managedTranscriptStoreCache.directory !== sessionDir)
 				throw new Error("Managed transcript store transition was not verified");
-			return this.#managedTranscriptStoreCache.store;
+			const store = this.#managedTranscriptStoreCache.store;
+			this.#refreshManagedStoreSerialRebinding(store);
+			return store;
 		}
 		const store = managedStoreFromContext(this.destination.securityContext, sessionDir);
 		this.#managedTranscriptStoreCache = { directory: sessionDir, store };
+		this.#refreshManagedStoreSerialRebinding(store);
 		return store;
+	}
+	#refreshManagedStoreSerialRebinding(store: ManagedSessionDescendantStore): void {
+		if (store.subtreeRootAuthority.volumeGuid === undefined) return;
+		store.assertBound();
+		const reconcile = (dev: bigint): bigint => store.reconcileVerifiedSerialDevice(dev);
+		const expectedIdentity = this.#managedPersistExpectedIdentity;
+		if (expectedIdentity) {
+			const dev = reconcile(expectedIdentity.dev);
+			if (dev !== expectedIdentity.dev) this.#managedPersistExpectedIdentity = { ...expectedIdentity, dev };
+		}
+		const range = this.#managedRangeExpectedDescriptor;
+		if (range) {
+			const dev = reconcile(range.dev);
+			if (dev !== range.dev) this.#managedRangeExpectedDescriptor = { ...range, dev };
+		}
+		const bounded = this.#boundedManagedSource;
+		if (bounded && bounded.store === store) {
+			const dev = reconcile(bounded.descriptor.dev);
+			if (dev !== bounded.descriptor.dev) bounded.descriptor = { ...bounded.descriptor, dev };
+		}
 	}
 	#releaseManagedSidecarCache(): void {
 		this.#managedSidecarAuthorityStore?.close();
@@ -16833,6 +16857,7 @@ export class SessionManager {
 			boundedManagedSource &&
 			path.resolve(filePath) === path.resolve(boundedManagedSource.path)
 		) {
+			this.#refreshManagedStoreSerialRebinding(boundedManagedSource.store);
 			return boundedManagedSource.store.readRangeExpectedSync(
 				path.basename(filePath),
 				start,
@@ -16873,6 +16898,7 @@ export class SessionManager {
 			boundedManagedSource &&
 			path.resolve(filePath) === path.resolve(boundedManagedSource.path)
 		) {
+			this.#refreshManagedStoreSerialRebinding(boundedManagedSource.store);
 			const descriptor = boundedManagedSource.store.descriptorExpected(path.basename(filePath));
 			if (!descriptor || !sameDescriptor(boundedManagedSource.descriptor, descriptor))
 				throw new Error("source_changed");
@@ -21135,7 +21161,7 @@ export class SessionManager {
 			sourceDescriptor = closed;
 			explicitAppendExpectation = {
 				...closed,
-				dev: canonicalFileId(sourceDescriptor.dev),
+				dev: canonicalDeviceId(sourceDescriptor.dev),
 				ino: canonicalFileId(sourceDescriptor.ino),
 				nlink: 1n,
 				sha256,
@@ -21360,7 +21386,7 @@ export class SessionManager {
 							const left = storage.statSync(this.#sessionFile);
 							attempted = !sameSessionStorageStat(stage.explicitAppendExpectation, {
 								...left,
-								dev: canonicalFileId(left.dev),
+								dev: canonicalDeviceId(left.dev),
 								ino: canonicalFileId(left.ino),
 							});
 							throw writeError;
@@ -25353,11 +25379,13 @@ export class SessionManager {
 	 */
 	assertTranscriptUnchanged(): void {
 		if (this.#persistError instanceof ManagedAppendIdentityMismatchError) throw this.#persistError;
-		const expected = this.#managedPersistExpectedIdentity;
 		const sessionFile = this.#sessionFile;
-		if (this.destination.kind !== "managed" || !expected || !sessionFile) return;
+		if (this.destination.kind !== "managed" || !this.#managedPersistExpectedIdentity || !sessionFile) return;
+		const store = this.#managedTranscriptStore(sessionFile);
+		const expected = this.#managedPersistExpectedIdentity;
+		if (!expected) return;
 		const relativePath = path.basename(sessionFile);
-		const observed = this.#managedTranscriptStore(sessionFile).captureBoundedAppendExpectation(relativePath);
+		const observed = store.captureBoundedAppendExpectation(relativePath);
 		if (!observed) return;
 		if (
 			observed.dev !== expected.dev.toString() ||
@@ -28104,6 +28132,13 @@ export class SessionManager {
 			if (opened.code === "artifact_capacity_exceeded") throw new SessionArtifactCapacityError(opened.message);
 			if (opened.code === "migration_busy") throw new SessionMigrationBusyError();
 			throw new Error(`Could not open managed session: ${opened.message}`);
+		}
+		if (opened.recovery) {
+			logger.warn("Managed session opened in recovery mode with unresolved legacy artifacts", {
+				code: opened.recovery.code,
+				receiptPath: opened.recovery.receiptPath,
+				message: opened.recovery.message,
+			});
 		}
 		assertManagedDestinationBound();
 		return opened.path;
