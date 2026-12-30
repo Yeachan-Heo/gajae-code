@@ -110,11 +110,13 @@ import {
 	SessionIndex,
 	type SessionLocatorV2,
 } from "./sdk/broker/session-index";
+import { daemonPaths } from "./sdk/bus/daemon-paths";
 import {
 	type CreateAgentSessionOptions,
 	type CreateAgentSessionResult,
 	createAgentSession,
 	discoverAuthStorage,
+	ModelSettingsLockedError,
 } from "./sdk/session";
 import type { ResumeSessionIdentity } from "./sdk/session-readonly/storage";
 import type { SpawnRelationV1 } from "./sdk/subsession-relation";
@@ -192,6 +194,19 @@ import { installHerdrReporter } from "./utils/herdr-pane";
 const MANAGED_OWNER_SUPERVISOR_ARG = "--internal-managed-owner-supervisor";
 const MANAGED_OWNER_CHILD_TOKEN_ENV = "GJC_MANAGED_OWNER_CHILD_TOKEN";
 const TMUX_OWNER_ISOLATION_ARG = "--internal-tmux-owner-isolation";
+
+async function recoverPendingNotificationDaemonRetirement(settingsInstance: Settings): Promise<void> {
+	const intentPath = daemonPaths(settingsInstance.getAgentDir()).recoveryIntent;
+	if (!(await Bun.file(intentPath).exists())) return;
+	try {
+		const { recoverPendingDaemonRetirement } = await import("./cli/managed-notify-recovery");
+		await recoverPendingDaemonRetirement(settingsInstance);
+	} catch (error) {
+		logger.warn("Pending post-update notification recovery unavailable", {
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
+}
 
 async function checkForNewVersion(
 	currentVersion: string,
@@ -3159,6 +3174,9 @@ export async function runRootCommand(
 
 	// Initialize discovery system with settings for provider persistence
 	logger.time("initializeWithSettings", initializeWithSettings, settingsInstance);
+	// A prior updater may have been interrupted after retiring notification
+	// daemons but before recovering them from the installed runtime.
+	await recoverPendingNotificationDaemonRetirement(settingsInstance);
 
 	// Plan mode switches to the `plan` model role; --plan / GJC_PLAN_MODEL override it
 	// for this run only (ephemeral, not persisted).
@@ -3619,6 +3637,23 @@ export async function runRootCommand(
 			if (!deps.suppressProcessExit) await postmortem.cleanup();
 		}
 	} else {
+		let createdSession: CreateAgentSessionResult;
+		try {
+			createdSession = await createSession(sessionOptions, { skipPostCreateModelRefresh: hasRootStartupProfile });
+		} catch (error) {
+			if (!(error instanceof ModelSettingsLockedError)) throw error;
+			process.stderr.write(`${error.message}\n`);
+			if (!deps.suppressProcessExit) process.exitCode = 1;
+			await sessionManager?.close().catch(closeError => {
+				logger.warn("Failed to close session manager after model settings lock startup error", {
+					error: closeError instanceof Error ? closeError.message : String(closeError),
+				});
+			});
+			authStorage.close();
+			stopThemeWatcher();
+			await postmortem.cleanup();
+			return;
+		}
 		const {
 			session,
 			setToolUIContext,
@@ -3628,7 +3663,7 @@ export async function runRootCommand(
 			startDeferredMcpConfig,
 			startDeferredMemoryBackend,
 			eventBus,
-		} = await createSession(sessionOptions, { skipPostCreateModelRefresh: hasRootStartupProfile });
+		} = createdSession;
 		liveSession = session;
 		applyCliRuntimeApiKeyOverride(authStorage, parsedArgs.apiKey, session.model);
 		// Herdr integration: report gjc lifecycle state when running in a herdr TUI

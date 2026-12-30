@@ -20,6 +20,7 @@ import {
 	DEFAULT_SESSION_RETENTION_MAX_AGE_MS,
 	SessionIndex,
 } from "../src/sdk/broker/session-index";
+import { SESSION_INDEX_EVENT_VERSION } from "../src/sdk/broker/state-version";
 import { SessionManager } from "../src/session/session-manager";
 
 const DAY_MS = 24 * 60 * 60 * 1_000;
@@ -191,6 +192,7 @@ async function fakeIndexBroker(agentDir: string, sessions: unknown[]): Promise<F
 		version: 1,
 		protocolVersion: 3,
 		packageGeneration: packageJson.version,
+		sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
 		exitReceipts: 1,

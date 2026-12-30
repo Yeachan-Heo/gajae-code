@@ -40,6 +40,7 @@ import type { ToolExecutionHandle } from "./components/tool-execution";
 import type { StatusLineComponent } from "./components/tool-status-header";
 import type { EventController } from "./controllers/event-controller";
 import type { IrcObservationLedger } from "./irc-observation-ledger";
+import type { IrcObservationPresence } from "./irc-observation-presence";
 import type { MainRoot } from "./main-root";
 import type { OAuthManualInputManager } from "./oauth-manual-input";
 import type { PromptSuggestionController } from "./prompt-suggestion-controller";
@@ -230,6 +231,8 @@ export interface InteractiveModeContext {
 	/** Toggle only the current session; absent in ACP/lightweight test contexts. */
 	setCurrentSessionNotificationsEnabled?(enabled: boolean): Promise<NotificationSessionReconcileResult | undefined>;
 	readonly ircLedger: IrcObservationLedger;
+	/** Per-surface rendered IRC observation presence for send-card suppression. */
+	readonly ircObservationPresence?: IrcObservationPresence;
 	// State
 	isInitialized: boolean;
 	isBackgrounded: boolean;
