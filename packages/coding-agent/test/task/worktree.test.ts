@@ -10,6 +10,7 @@ import {
 	captureBaseline,
 	captureDeltaPatch,
 	cleanupIsolation,
+	commitToBranch,
 	ensureIsolation,
 	getGitNoIndexNullPath,
 	getRepoRoot,
@@ -427,5 +428,211 @@ describe("worktree isolation helpers", () => {
 		expect(forwardRepos).toEqual([nestedDirs[0]!]);
 		expect(await fs.readFile(path.join(nestedDirs[0]!, "value.txt"), "utf8")).toBe("base-0\n");
 		expect(await fs.readFile(path.join(nestedDirs[1]!, "value.txt"), "utf8")).toBe("base-1\n");
+	});
+
+	it("blocks branch creation when commit authority is lost during real commitToBranch capture", async () => {
+		const { repo } = await createGitRepo();
+		await fs.writeFile(path.join(repo, "merged.txt"), "baseline dirty\n");
+		const baseline = await captureBaseline(repo);
+		await fs.writeFile(path.join(repo, "merged.txt"), "task change\n");
+
+		let ownerCurrent = true;
+		const assertOwner = () => {
+			if (!ownerCurrent) throw new Error("Tool session owner changed");
+		};
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const realApplyText = gitUtils.patch.applyText.bind(gitUtils.patch);
+		let paused = false;
+		vi.spyOn(gitUtils.patch, "applyText").mockImplementation(async (cwd, patch, options = {}) => {
+			if (!paused && options.cached && !options.assertOwner) {
+				paused = true;
+				entered.resolve();
+				await release.promise;
+			}
+			await realApplyText(cwd, patch, options);
+		});
+		const branchCreate = vi.spyOn(gitUtils.branch, "create");
+
+		const committing = commitToBranch(repo, baseline, "CaptureAuthority", "description", undefined, assertOwner);
+		await entered.promise;
+		ownerCurrent = false;
+		release.resolve();
+
+		await expect(committing).rejects.toThrow("Tool session owner changed");
+		expect(branchCreate).not.toHaveBeenCalled();
+		expect(await runGit(repo, ["branch", "--format=%(refname:short)"])).not.toContain("gjc/task/CaptureAuthority");
+	});
+
+	it("preserves a pre-existing branch ref when commitToBranch cannot claim commit authority", async () => {
+		const { repo } = await createGitRepo();
+		const baseline = await captureBaseline(repo);
+		await fs.writeFile(path.join(repo, "merged.txt"), "task change\n");
+		const branchName = "gjc/task/ExistingAuthority";
+		await runGit(repo, ["branch", branchName]);
+		const before = await runGit(repo, ["rev-parse", branchName]);
+
+		await expect(commitToBranch(repo, baseline, "ExistingAuthority", "description")).rejects.toThrow();
+
+		expect(await runGit(repo, ["rev-parse", branchName])).toBe(before);
+	});
+
+	it("blocks the Git commit when commit authority is lost during real commitToBranch message generation", async () => {
+		const { repo } = await createGitRepo();
+		const baseline = await captureBaseline(repo);
+		const baseSha = await runGit(repo, ["rev-parse", "HEAD"]);
+		await fs.writeFile(path.join(repo, "merged.txt"), "task change\n");
+		const branchName = "gjc/task/MessageOwner";
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let ownerCurrent = true;
+		const assertOwner = () => {
+			if (!ownerCurrent) throw new Error("Tool session owner changed");
+		};
+
+		const committing = commitToBranch(
+			repo,
+			baseline,
+			"MessageOwner",
+			"description",
+			async () => {
+				entered.resolve();
+				await release.promise;
+				return "AI commit";
+			},
+			assertOwner,
+		);
+		await entered.promise;
+		ownerCurrent = false;
+		release.resolve();
+
+		await expect(committing).rejects.toThrow("Tool session owner changed");
+		expect(await runGit(repo, ["rev-parse", "HEAD"])).toBe(baseSha);
+		expect(await runGit(repo, ["rev-parse", "--verify", `refs/heads/${branchName}`])).toBe(baseSha);
+		expect(await runGit(repo, ["worktree", "list", "--porcelain"])).not.toContain(branchName);
+	});
+
+	it("removes the created branch and blocks the Git commit when commit authority is cancelled during real commitToBranch message generation", async () => {
+		const { repo } = await createGitRepo();
+		const baseline = await captureBaseline(repo);
+		const baseSha = await runGit(repo, ["rev-parse", "HEAD"]);
+		await fs.writeFile(path.join(repo, "merged.txt"), "task change\n");
+		const branchName = "gjc/task/MessageCancel";
+		const controller = new AbortController();
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+
+		const committing = commitToBranch(
+			repo,
+			baseline,
+			"MessageCancel",
+			"description",
+			async () => {
+				entered.resolve();
+				await release.promise;
+				return "AI commit";
+			},
+			undefined,
+			controller.signal,
+		);
+		await entered.promise;
+		controller.abort();
+		release.resolve();
+
+		await expect(committing).rejects.toThrow("Operation aborted");
+		expect(await runGit(repo, ["rev-parse", "HEAD"])).toBe(baseSha);
+		await expect(runGit(repo, ["rev-parse", "--verify", `refs/heads/${branchName}`])).rejects.toThrow();
+		expect(await runGit(repo, ["worktree", "list", "--porcelain"])).not.toContain(branchName);
+	});
+
+	it("revalidates commit authority inside real git.patch.applyText after staging before Git executes", async () => {
+		const { repo } = await createGitRepo();
+		await fs.writeFile(path.join(repo, "merged.txt"), "changed version\n");
+		const patchText = `${await runGit(repo, ["diff", "--", "merged.txt"])}\n`;
+		await runGit(repo, ["checkout", "--", "merged.txt"]);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const realApply = gitUtils.patch.apply.bind(gitUtils.patch);
+		const apply = vi.spyOn(gitUtils.patch, "apply").mockImplementation(async (cwd, patchPath, options = {}) => {
+			entered.resolve();
+			await release.promise;
+			await realApply(cwd, patchPath, options);
+		});
+		let ownerCurrent = true;
+		const assertOwner = () => {
+			if (!ownerCurrent) throw new Error("Tool session owner changed");
+		};
+
+		const applying = gitUtils.patch.applyText(repo, patchText, { assertOwner });
+		await entered.promise;
+		ownerCurrent = false;
+		release.resolve();
+
+		await expect(applying).rejects.toThrow("Tool session owner changed");
+		expect(apply).toHaveBeenCalledTimes(1);
+		expect(await fs.readFile(path.join(repo, "merged.txt"), "utf8")).toBe("base version\n");
+	});
+
+	it("revalidates commit authority cancellation inside real git.patch.applyText after staging before Git executes", async () => {
+		const { repo } = await createGitRepo();
+		await fs.writeFile(path.join(repo, "merged.txt"), "changed version\n");
+		const patchText = `${await runGit(repo, ["diff", "--", "merged.txt"])}\n`;
+		await runGit(repo, ["checkout", "--", "merged.txt"]);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const realApply = gitUtils.patch.apply.bind(gitUtils.patch);
+		const apply = vi.spyOn(gitUtils.patch, "apply").mockImplementation(async (cwd, patchPath, options = {}) => {
+			entered.resolve();
+			await release.promise;
+			await realApply(cwd, patchPath, options);
+		});
+		const controller = new AbortController();
+
+		const applying = gitUtils.patch.applyText(repo, patchText, { signal: controller.signal });
+		await entered.promise;
+		controller.abort();
+		release.resolve();
+
+		await expect(applying).rejects.toThrow("Operation aborted");
+		expect(apply).toHaveBeenCalledTimes(1);
+		expect(await fs.readFile(path.join(repo, "merged.txt"), "utf8")).toBe("base version\n");
+	});
+
+	it.each([
+		"cancelled",
+		"owner-changed",
+	] as const)("revalidates commit authority inside real git.stash.push after refs lookup when %s", async mode => {
+		const { repo } = await createGitRepo();
+		await fs.writeFile(path.join(repo, "merged.txt"), "dirty change\n");
+		const realResolve = gitUtils.ref.resolve.bind(gitUtils.ref);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let paused = false;
+		vi.spyOn(gitUtils.ref, "resolve").mockImplementation(async (cwd, refName, signal) => {
+			if (!paused && refName === "refs/stash") {
+				paused = true;
+				entered.resolve();
+				await release.promise;
+			}
+			return await realResolve(cwd, refName, signal);
+		});
+		const controller = new AbortController();
+		let ownerCurrent = true;
+		const assertOwner = () => {
+			if (!ownerCurrent) throw new Error("Tool session owner changed");
+		};
+
+		const pushing = gitUtils.stash.push(repo, "gjc-task-merge", {
+			signal: controller.signal,
+			assertOwner,
+		});
+		await entered.promise;
+		if (mode === "cancelled") controller.abort();
+		else ownerCurrent = false;
+		release.resolve();
+
+		await expect(pushing).rejects.toThrow(mode === "cancelled" ? "Operation aborted" : "Tool session owner changed");
+		expect(await runGit(repo, ["stash", "list"])).toBe("");
+		expect(await fs.readFile(path.join(repo, "merged.txt"), "utf8")).toBe("dirty change\n");
 	});
 });

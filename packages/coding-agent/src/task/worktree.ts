@@ -6,6 +6,7 @@ import * as path from "node:path";
 import type * as natives from "@gajae-code/natives";
 
 import { getWorktreeDir, getWorktreesDir, hashPath, logger, Snowflake } from "@gajae-code/utils";
+import { throwIfAborted } from "../tools/tool-errors";
 import * as git from "../utils/git";
 import { allocateDisjointIsolationDir, assertIsolationTeardownTarget, removeIsolationDirectory } from "./isolation-dir";
 
@@ -268,6 +269,7 @@ export async function applyNestedPatches(
 	repoRoot: string,
 	patches: NestedRepoPatch[],
 	assertOwner?: () => void,
+	signal?: AbortSignal,
 ): Promise<void> {
 	const byRepo = new Map<string, NestedRepoPatch[]>();
 	for (const patch of patches) {
@@ -298,7 +300,8 @@ export async function applyNestedPatches(
 	try {
 		for (const entry of prepared) {
 			assertOwner?.();
-			await git.patch.applyText(entry.nestedDir, entry.combinedPatch);
+			throwIfAborted(signal);
+			await git.patch.applyText(entry.nestedDir, entry.combinedPatch, { assertOwner, signal });
 			applied.push(entry);
 		}
 	} catch (error) {
@@ -476,6 +479,34 @@ export interface CommitToBranchResult {
 }
 
 /**
+ * Remove only the exact branch ref this call created. A failed `branch.create`
+ * never reaches this cleanup, and a ref moved by another writer no longer
+ * matches `createdRef`, so neither pre-existing nor repurposed refs are deleted.
+ */
+async function cleanupCreatedBranch(
+	repoRoot: string,
+	branchName: string,
+	branchRef: string,
+	createdRef: string | null,
+	assertOwner?: () => void,
+): Promise<void> {
+	if (!createdRef) return;
+	// Ref deletion is a repository mutation: preserve the branch as recovery
+	// once authority is gone.
+	try {
+		assertOwner?.();
+	} catch {
+		return;
+	}
+	try {
+		const currentRef = await git.ref.resolve(repoRoot, branchRef);
+		if (currentRef === createdRef) await git.branch.tryDelete(repoRoot, branchName);
+	} catch {
+		// If ref identity cannot be proven, leave the branch for manual recovery.
+	}
+}
+
+/**
  * Commit task-only changes to a new branch.
  * Only root repo changes go on the branch. Nested repo patches are returned
  * separately since the parent git can't track files inside gitlinks.
@@ -486,9 +517,13 @@ export async function commitToBranch(
 	taskId: string,
 	description: string | undefined,
 	commitMessage?: (diff: string) => Promise<string | null>,
+	assertOwner?: () => void,
+	signal?: AbortSignal,
 ): Promise<CommitToBranchResult | null> {
 	const { rootPatch, nestedPatches } = await captureDeltaPatch(isolationDir, baseline);
 	if (!rootPatch.trim() && nestedPatches.length === 0) return null;
+	assertOwner?.();
+	throwIfAborted(signal);
 
 	const repoRoot = baseline.root.repoRoot;
 	const branchName = `gjc/task/${taskId}`;
@@ -496,32 +531,49 @@ export async function commitToBranch(
 
 	// Only create a branch if the root repo has changes
 	if (rootPatch.trim()) {
+		const branchRef = `refs/heads/${branchName}`;
+		// The branch starts at the captured baseline HEAD. Recording that expected
+		// SHA before creation detects a concurrent writer that repurposes the ref.
+		const createdRef = baseline.root.headCommit.trim() || null;
 		await git.branch.create(repoRoot, branchName);
 		const tmpDir = path.join(os.tmpdir(), `gjc-branch-${Snowflake.next()}`);
 		try {
-			await git.worktree.add(repoRoot, tmpDir, branchName);
 			try {
-				await git.patch.applyText(tmpDir, rootPatch);
-			} catch (err) {
-				if (err instanceof git.GitCommandError) {
-					const stderr = err.result.stderr.slice(0, 2000);
-					logger.error("commitToBranch: git apply failed", {
-						taskId,
-						exitCode: err.result.exitCode,
-						stderr,
-						patchSize: rootPatch.length,
-						patchHead: rootPatch.slice(0, 500),
-					});
-					throw new Error(`git apply failed for task ${taskId}: ${stderr}`);
+				assertOwner?.();
+				throwIfAborted(signal);
+				await git.worktree.add(repoRoot, tmpDir, branchName);
+				assertOwner?.();
+				throwIfAborted(signal);
+				try {
+					await git.patch.applyText(tmpDir, rootPatch, { assertOwner, signal });
+				} catch (err) {
+					if (err instanceof git.GitCommandError) {
+						const stderr = err.result.stderr.slice(0, 2000);
+						logger.error("commitToBranch: git apply failed", {
+							taskId,
+							exitCode: err.result.exitCode,
+							stderr,
+							patchSize: rootPatch.length,
+							patchHead: rootPatch.slice(0, 500),
+						});
+						throw new Error(`git apply failed for task ${taskId}: ${stderr}`);
+					}
+					throw err;
 				}
-				throw err;
+				assertOwner?.();
+				throwIfAborted(signal);
+				await git.stage.files(tmpDir);
+				const msg = (commitMessage && (await commitMessage(rootPatch))) || fallbackMessage;
+				assertOwner?.();
+				throwIfAborted(signal);
+				await git.commit(tmpDir, msg);
+			} finally {
+				await git.worktree.tryRemove(repoRoot, tmpDir);
+				await fs.rm(tmpDir, { recursive: true, force: true });
 			}
-			await git.stage.files(tmpDir);
-			const msg = (commitMessage && (await commitMessage(rootPatch))) || fallbackMessage;
-			await git.commit(tmpDir, msg);
-		} finally {
-			await git.worktree.tryRemove(repoRoot, tmpDir);
-			await fs.rm(tmpDir, { recursive: true, force: true });
+		} catch (error) {
+			await cleanupCreatedBranch(repoRoot, branchName, branchRef, createdRef, assertOwner);
+			throw error;
 		}
 	}
 
@@ -543,6 +595,7 @@ export async function mergeTaskBranches(
 	repoRoot: string,
 	branches: Array<{ branchName: string; taskId: string; description?: string }>,
 	assertOwner?: () => void,
+	signal?: AbortSignal,
 ): Promise<MergeBranchResult> {
 	const merged: string[] = [];
 	const failed: string[] = [];
@@ -550,13 +603,18 @@ export async function mergeTaskBranches(
 	// Stash dirty working tree so cherry-pick can operate on a clean HEAD.
 	// Without this, cherry-pick refuses to run when uncommitted changes exist.
 	assertOwner?.();
-	const didStash = await git.stash.push(repoRoot, "gjc-task-merge");
+	throwIfAborted(signal);
+	const didStash =
+		assertOwner || signal
+			? await git.stash.push(repoRoot, "gjc-task-merge", { assertOwner, signal })
+			: await git.stash.push(repoRoot, "gjc-task-merge");
 
 	let conflictResult: MergeBranchResult | undefined;
 
 	try {
 		for (const { branchName } of branches) {
 			assertOwner?.();
+			throwIfAborted(signal);
 			try {
 				await git.cherryPick(repoRoot, branchName);
 			} catch (err) {

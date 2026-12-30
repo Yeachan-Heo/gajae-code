@@ -42,7 +42,7 @@ import { splitSelectorThinkingSuffix } from "../thinking";
 import { captureToolArtifactOwner } from "../tools/artifact-owner";
 import { formatBytes, formatDuration } from "../tools/render-utils";
 import { renderTaskDescription } from "../tools/session-descriptions";
-import { ToolError } from "../tools/tool-errors";
+import { ToolError, throwIfAborted } from "../tools/tool-errors";
 import { escapeXmlAttribute } from "../utils/xml-escape";
 import {
 	type AgentDefinition,
@@ -2875,6 +2875,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						!capturedResult.paused;
 					if (mergeMode === "branch" && taskSucceeded) {
 						try {
+							this.#assertOwner();
+							throwIfAborted(signal);
 							const commitMsg =
 								commitStyle === "ai" && session.modelRegistry
 									? async (diff: string) => {
@@ -2892,6 +2894,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 								task.id,
 								task.description,
 								commitMsg,
+								this.#assertOwner,
+								signal,
 							);
 							const producedChanges = Boolean(commitResult?.branchName || commitResult?.nestedPatches.length);
 							capturedResult = {
@@ -2902,9 +2906,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 							};
 						} catch (mergeErr) {
 							this.#assertOwner();
-							// Agent succeeded but branch commit failed — clean up stale branch
-							const branchName = `gjc/task/${task.id}`;
-							await git.branch.tryDelete(repoRoot, branchName);
+							// commitToBranch only removes the exact ref it created; never
+							// force-delete a pre-existing Task branch from this catch path.
 							const msg = mergeErr instanceof Error ? mergeErr.message : String(mergeErr);
 							capturedResult = { ...capturedResult, error: `Merge failed: ${msg}` };
 						}
@@ -3072,6 +3075,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			if (isIsolated && repoRoot) {
 				try {
 					this.#assertOwner();
+					throwIfAborted(signal);
 					if (mergeMode === "branch") {
 						// Branch mode: merge task branches sequentially
 						const branchEntries = results
@@ -3081,10 +3085,17 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						if (branchEntries.length === 0) {
 							changesApplied = true;
 							hadAnyChanges = false;
-							mergeSummary = "\n\nNo changes to apply.";
+							const branchErrors = results
+								.map(result => result.error)
+								.filter((error): error is string => Boolean(error));
+							mergeSummary =
+								branchErrors.length > 0
+									? `\n\n<system-notification>No branches were applied. ${branchErrors.join("; ")}</system-notification>`
+									: "\n\nNo changes to apply.";
 						} else {
 							this.#assertOwner();
-							const mergeResult = await mergeTaskBranches(repoRoot, branchEntries, this.#assertOwner);
+							throwIfAborted(signal);
+							const mergeResult = await mergeTaskBranches(repoRoot, branchEntries, this.#assertOwner, signal);
 							mergedBranchesForNestedPatches = new Set(
 								mergeResult.merged.filter(branchName => !mergeResult.failed.includes(branchName)),
 							);
@@ -3136,6 +3147,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						const allBranches = branchEntries.map(b => b.branchName);
 						if (changesApplied) {
 							this.#assertOwner();
+							throwIfAborted(signal);
 							await cleanupTaskBranches(repoRoot, allBranches);
 						}
 					} else {
@@ -3173,13 +3185,20 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 									changesApplied = true;
 									hadAnyChanges = false;
 								} else {
+									throwIfAborted(signal);
 									changesApplied = await git.patch.canApplyText(repoRoot, combinedPatch);
 									if (changesApplied) {
 										this.#assertOwner();
+										throwIfAborted(signal);
 										try {
-											await git.patch.applyText(repoRoot, combinedPatch);
+											await git.patch.applyText(repoRoot, combinedPatch, {
+												assertOwner: this.#assertOwner,
+												signal,
+											});
 											hadAnyChanges = true;
 										} catch {
+											this.#assertOwner();
+											throwIfAborted(signal);
 											changesApplied = false;
 											hadAnyChanges = false;
 										}
@@ -3285,7 +3304,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				if (allNestedPatches.length > 0) {
 					try {
 						this.#assertOwner();
-						await applyNestedPatches(repoRoot, allNestedPatches, this.#assertOwner);
+						throwIfAborted(signal);
+						await applyNestedPatches(repoRoot, allNestedPatches, this.#assertOwner, signal);
 						if (!baseline || !(await verifyNestedPatchesApplied(repoRoot, baseline, allNestedPatches))) {
 							throw new Error("Nested repository persistence proof failed");
 						}
@@ -3316,6 +3336,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						}
 						mergeSummary +=
 							"\n\n<system-notification>Some nested repository patches failed to apply; affected tasks remain recovery-only.</system-notification>";
+						this.#assertOwner();
+						if (signal?.aborted) mergeSummary += "\nOperation aborted";
 					}
 				}
 			}

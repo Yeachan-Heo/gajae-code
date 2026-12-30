@@ -95,6 +95,13 @@ export interface PatchOptions {
 	readonly reverse?: boolean;
 	readonly env?: Record<string, string | undefined>;
 	readonly signal?: AbortSignal;
+	/** Revalidated immediately before the Git effect, after staging awaits. */
+	readonly assertOwner?: () => void;
+}
+
+export interface StashPushOptions {
+	readonly signal?: AbortSignal;
+	readonly assertOwner?: () => void;
 }
 
 export interface RestoreOptions {
@@ -1570,6 +1577,8 @@ export const worktree = {
 export const patch = {
 	/** Apply a patch file. */
 	async apply(cwd: string, patchPath: string, options: PatchOptions = {}): Promise<void> {
+		options.assertOwner?.();
+		throwIfAborted(options.signal);
 		await runEffect(cwd, buildApplyArgs(patchPath, options), { env: options.env, signal: options.signal });
 	},
 
@@ -1578,6 +1587,8 @@ export const patch = {
 		if (!patchText.trim()) return;
 		const tempPath = await writeTempPatch(patchText);
 		try {
+			options.assertOwner?.();
+			throwIfAborted(options.signal);
 			await patch.apply(cwd, tempPath, options);
 		} finally {
 			await fs.promises.rm(path.dirname(tempPath), { recursive: true, force: true });
@@ -1635,9 +1646,11 @@ export const cherryPick = Object.assign(
 
 export const stash = {
 	/** Stash working tree + index changes. Returns true when git created a new stash entry. */
-	async push(cwd: string, message?: string): Promise<boolean> {
+	async push(cwd: string, message?: string, options: StashPushOptions = {}): Promise<boolean> {
 		ensureAvailable();
 		const previousStash = await ref.resolve(cwd, "refs/stash");
+		options.assertOwner?.();
+		throwIfAborted(options.signal);
 		const args = ["stash", "push", "--include-untracked"];
 		if (message) args.push("-m", message);
 		await runEffect(cwd, args);

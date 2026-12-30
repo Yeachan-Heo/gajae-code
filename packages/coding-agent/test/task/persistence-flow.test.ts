@@ -394,7 +394,7 @@ describe("isolated task persistence recovery", () => {
 
 		const resultText = await runTask(await TaskTool.create(createSession("branch")), [task("BranchNested")]);
 
-		expect(applyNested).toHaveBeenCalledWith("/repo", nestedPatches, expect.any(Function));
+		expect(applyNested).toHaveBeenCalledWith("/repo", nestedPatches, expect.any(Function), expect.any(AbortSignal));
 		expect(resultText).toContain("changes persisted to the owner worktree");
 		expect(resultText).not.toContain("merge failed");
 	});
@@ -835,7 +835,7 @@ describe("isolated task persistence recovery", () => {
 
 			expect(resultText).toContain("Tool session owner changed");
 			expect(stashPush).toHaveBeenCalledTimes(1);
-			expect(stashPush).toHaveBeenCalledWith("/repo", "gjc-task-merge");
+			expect(stashPush).toHaveBeenCalledWith("/repo", "gjc-task-merge", expect.any(Object));
 			expect(stashPop).toHaveBeenCalledTimes(1);
 			expect(stashPop).toHaveBeenCalledWith("/repo", { index: true });
 			expect(cherryPick).toHaveBeenCalledTimes(barrier === "stash" ? 0 : 1);
@@ -843,6 +843,97 @@ describe("isolated task persistence recovery", () => {
 			release.resolve();
 			owner.releaseArtifactManager(storeB);
 			await owner.close();
+		}
+	});
+
+	it("blocks the root patch effect when commit authority is cancelled during canApplyText preflight", async () => {
+		mockIsolation();
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(makeResult("RootCancel", 0));
+		vi.spyOn(worktreeModule, "captureDeltaPatch").mockResolvedValue({
+			rootPatch: "root patch",
+			nestedPatches: [],
+		});
+		const canApply = vi.spyOn(git.patch, "canApplyText").mockImplementation(async () => {
+			entered.resolve();
+			await release.promise;
+			return true;
+		});
+		const applyText = vi.spyOn(git.patch, "applyText").mockResolvedValue();
+		const verifyRoot = vi.spyOn(worktreeModule, "verifyRootPatchesApplied").mockResolvedValue(true);
+		const manager = new AsyncJobManager({ onJobComplete: async () => {} });
+		AsyncJobManager.setInstance(manager);
+		try {
+			const tool = await TaskTool.create(createSession());
+			const started = await tool.execute("tool-call", {
+				agent: "executor",
+				tasks: [task("RootCancel")],
+				isolated: true,
+			});
+			const jobId = started.details?.async?.jobId;
+			if (!jobId) throw new Error("Expected detached task job id");
+			const job = manager.getJob(jobId);
+			if (!job) throw new Error("Expected owned task job");
+			await entered.promise;
+			expect(manager.cancel(jobId)).toBe(true);
+			release.resolve();
+			await manager.waitForAll();
+			const resultText = job.resultText ?? job.errorText ?? "";
+
+			expect(canApply).toHaveBeenCalledTimes(1);
+			expect(applyText).not.toHaveBeenCalled();
+			expect(verifyRoot).not.toHaveBeenCalled();
+			expect(resultText).toContain("Operation aborted");
+			expect(resultText).toContain("local://subagents/");
+		} finally {
+			release.resolve();
+			await manager.dispose({ timeoutMs: 100 });
+		}
+	});
+
+	it("blocks the nested patch effect when commit authority is cancelled during real applyNestedPatches preflight", async () => {
+		mockIsolation();
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const nestedPatches = [{ relativePath: "vendor/nested", patch: "nested patch" }];
+		vi.spyOn(fs, "access").mockResolvedValue(undefined);
+		vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(makeResult("NestedCancel", 0));
+		vi.spyOn(worktreeModule, "captureDeltaPatch").mockResolvedValue({ rootPatch: "", nestedPatches });
+		const canApply = vi.spyOn(git.patch, "canApplyText").mockImplementation(async () => {
+			entered.resolve();
+			await release.promise;
+			return true;
+		});
+		const applyText = vi.spyOn(git.patch, "applyText").mockResolvedValue();
+		const verifyNested = vi.spyOn(worktreeModule, "verifyNestedPatchesApplied").mockResolvedValue(true);
+		const manager = new AsyncJobManager({ onJobComplete: async () => {} });
+		AsyncJobManager.setInstance(manager);
+		try {
+			const tool = await TaskTool.create(createSession());
+			const started = await tool.execute("tool-call", {
+				agent: "executor",
+				tasks: [task("NestedCancel")],
+				isolated: true,
+			});
+			const jobId = started.details?.async?.jobId;
+			if (!jobId) throw new Error("Expected detached task job id");
+			const job = manager.getJob(jobId);
+			if (!job) throw new Error("Expected owned task job");
+			await entered.promise;
+			expect(manager.cancel(jobId)).toBe(true);
+			release.resolve();
+			await manager.waitForAll();
+			const resultText = job.resultText ?? job.errorText ?? "";
+
+			expect(canApply).toHaveBeenCalledTimes(1);
+			expect(applyText).not.toHaveBeenCalled();
+			expect(verifyNested).not.toHaveBeenCalled();
+			expect(resultText).toContain("Operation aborted");
+			expect(resultText).toContain("local://subagents/");
+		} finally {
+			release.resolve();
+			await manager.dispose({ timeoutMs: 100 });
 		}
 	});
 });
