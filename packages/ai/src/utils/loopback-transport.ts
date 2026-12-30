@@ -5,6 +5,7 @@ import * as net from "node:net";
 import type { Readable, Transform } from "node:stream";
 import * as zlib from "node:zlib";
 import type { FetchImpl, Provider } from "../types";
+import { isLocalhostSubdomain, isLoopbackUrlHostname } from "./provider-input";
 
 /**
  * Transport that reaches a loopback endpoint directly instead of through the
@@ -20,28 +21,6 @@ import type { FetchImpl, Provider } from "../types";
  * caller sees the 3xx status).
  */
 
-function parseIpv6Hextets(host: string): number[] | undefined {
-	if (net.isIP(host) !== 6) return undefined;
-	const doubleColon = host.indexOf("::");
-	if (doubleColon !== host.lastIndexOf("::")) return undefined;
-	const parseSide = (value: string): number[] | undefined => {
-		if (!value) return [];
-		const parts = value.split(":");
-		if (parts.some(part => !/^[0-9a-f]{1,4}$/i.test(part))) return undefined;
-		return parts.map(part => Number.parseInt(part, 16));
-	};
-	if (doubleColon < 0) {
-		const hextets = parseSide(host);
-		return hextets?.length === 8 ? hextets : undefined;
-	}
-	const left = parseSide(host.slice(0, doubleColon));
-	const right = parseSide(host.slice(doubleColon + 2));
-	if (!left || !right) return undefined;
-	const missing = 8 - left.length - right.length;
-	if (missing < 1) return undefined;
-	return [...left, ...new Array<number>(missing).fill(0), ...right];
-}
-
 export function isLoopbackHost(hostname: string): boolean {
 	// A fully qualified name may carry the root label (`localhost.`); the URL
 	// parser preserves it, and it still resolves to loopback, so normalize it
@@ -52,13 +31,11 @@ export function isLoopbackHost(hostname: string): boolean {
 		.replace(/^\[|\]$/g, "")
 		.replace(/\.$/, "");
 	if (host === "localhost") return true;
-	if (net.isIP(host) === 4) return host.split(".", 1)[0] === "127";
-	const hextets = parseIpv6Hextets(host);
-	if (!hextets) return false;
-	const isIpv6Loopback = hextets.slice(0, 7).every(part => part === 0) && hextets[7] === 1;
-	const isIpv4MappedLoopback =
-		hextets.slice(0, 5).every(part => part === 0) && hextets[5] === 0xffff && hextets[6]! >> 8 === 0x7f;
-	return isIpv6Loopback || isIpv4MappedLoopback;
+	// Node's own literal parser stays the gate for any input that did not come
+	// from a URL, so the shared pure classifier cannot widen what counts as an
+	// address literal (for example a leading-zero octet such as `127.00.0.1`).
+	if (net.isIP(host) === 0) return false;
+	return isLoopbackUrlHostname(host);
 }
 
 /**
@@ -68,13 +45,7 @@ export function isLoopbackHost(hostname: string): boolean {
  * request fails instead of falling back to the proxy-aware `fetch`.
  */
 export function isDirectLoopbackHost(hostname: string): boolean {
-	if (isLoopbackHost(hostname)) return true;
-	return /\.localhost$/.test(
-		hostname
-			.toLowerCase()
-			.replace(/^\[|\]$/g, "")
-			.replace(/\.$/, ""),
-	);
+	return isLoopbackHost(hostname) || isLocalhostSubdomain(hostname);
 }
 
 /** Whether discovery dials this http(s) URL over the direct loopback socket (see {@link isDirectLoopbackHost}). */
