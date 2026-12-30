@@ -221,6 +221,8 @@ export interface UsageFetchContext {
 	fetch: typeof fetch;
 	logger?: UsageLogger;
 	retryWait?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
+	/** The fetch gave up on a `Retry-After` response; the provider expects no request before `retryAt` (epoch ms). */
+	onRetryAfter?: (retryAt: number) => void;
 }
 
 /** Provider implementation for fetching usage information. */
