@@ -16,6 +16,7 @@ import {
 	readHumanCancellationGoalId,
 	readStoppedHistoryState,
 	stoppedHistoryFencePath,
+	ultragoalStopFenceLockPath,
 } from "./ultragoal-cancellation";
 import {
 	appendLedger,
@@ -273,6 +274,7 @@ export async function cancelUltragoalRun(
 		}
 		// Only the live host can distinguish a first confirmation from cleanup retry.
 		const holdPath = humanCancellationPath(cwd, sessionId);
+		const fenceLockPath = ultragoalStopFenceLockPath(cwd, sessionId);
 		const { eventId, cancelledAt } = confirmation;
 		// An early-startup retry may run before saved-goal restoration captures the
 		// live goal ID. Preserve and re-publish any existing identity-bearing hold
@@ -289,7 +291,7 @@ export async function cancelUltragoalRun(
 			// a writer that already passed its hold check must either commit before this
 			// fence is visible or recheck and refuse after the shared lock is released.
 			await withWorkflowStateLock(
-				holdPath,
+				fenceLockPath,
 				async () => {
 					await writeJsonAtomic(holdPath, await createHumanCancellationMarker(cwd, sessionId, goalId), {
 						cwd,

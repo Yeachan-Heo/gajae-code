@@ -4,10 +4,19 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getAgentDir, getAgentProfileAuthority, getTrustedHomeDir, resolveEquivalentPath } from "@gajae-code/utils";
 import { signHostEvidenceEnvelope, verifyHostEvidenceStatus } from "../config/machine-identity";
-import { sessionUltragoalDir } from "./session-layout";
+import { sessionStateDir, sessionUltragoalDir } from "./session-layout";
 
 export function humanCancellationPath(cwd: string, sessionId: string): string {
 	return path.join(sessionUltragoalDir(cwd, sessionId), "human-cancellation.json");
+}
+
+/**
+ * Shared per-session lock serializing stop-marker publication with hold-aware
+ * state writes. It sits beside mode state, not under the Ultragoal plan
+ * directory, so acquiring it never makes an absent plan directory look present.
+ */
+export function ultragoalStopFenceLockPath(cwd: string, sessionId: string): string {
+	return path.join(sessionStateDir(cwd, sessionId), "ultragoal-stop-fence");
 }
 
 export function publicationGenerationPath(cwd: string, sessionId: string): string {

@@ -116,7 +116,7 @@ import {
 	writeArtifact,
 	writeGuardedWorkflowEnvelopeAtomic,
 } from "./state-writer";
-import { humanCancellationPath, isUltragoalRunHeld } from "./ultragoal-cancellation";
+import { isUltragoalRunHeld, ultragoalStopFenceLockPath } from "./ultragoal-cancellation";
 import { bindUltragoalPlanningToCompletedPlan, readUltragoalPlanSnapshot } from "./ultragoal-runtime";
 import {
 	anchorInputFileArgs,
@@ -1387,7 +1387,7 @@ async function withHoldAwareStateWriteLock<T>(
 			if (sessionId === undefined) return await write();
 			const cwd = options.cwd ?? process.cwd();
 			return await withWorkflowStateLock(
-				humanCancellationPath(cwd, sessionId),
+				ultragoalStopFenceLockPath(cwd, sessionId),
 				async () => {
 					if (await isUltragoalRunHeld(cwd, sessionId)) {
 						throw new StateCommandError(
@@ -1441,7 +1441,7 @@ export async function reconcileWorkflowSkillState(options: {
 			// Serialize the final hold decision and state publication with stop-fence
 			// publication, not only the mode-state lock.
 			return await withWorkflowStateLock(
-				humanCancellationPath(options.cwd, sessionId),
+				ultragoalStopFenceLockPath(options.cwd, sessionId),
 				() => reconcileWorkflowSkillStateUnlocked(options, sessionId),
 				{ cwd: options.cwd },
 			);

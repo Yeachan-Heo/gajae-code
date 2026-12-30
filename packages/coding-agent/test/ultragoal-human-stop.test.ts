@@ -37,6 +37,7 @@ import {
 	readStoppedHistoryState,
 	stoppedHistoryFenceExists,
 	stoppedHistoryFencePath,
+	ultragoalStopFenceLockPath,
 } from "../src/gjc-runtime/ultragoal-cancellation";
 import { formatUltragoalNudgeMessage, isUltragoalPauseBlocked } from "../src/gjc-runtime/ultragoal-guard";
 import { cancelUltragoalRun, registerHumanGoalStopAbortHost } from "../src/gjc-runtime/ultragoal-human-stop-service";
@@ -4145,12 +4146,13 @@ describe("human-authoritative Ultragoal stop", () => {
 		const goalId = h.session.getGoalModeState()!.goal.id;
 		const previous = process.env.GJC_SESSION_ID;
 		const holdPath = humanCancellationPath(cwd, sessionId);
+		const fencePath = ultragoalStopFenceLockPath(cwd, sessionId);
 		const lock = stateWriter.withWorkflowStateLock;
 		const entered = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
 		let gated = false;
 		const spy = vi.spyOn(stateWriter, "withWorkflowStateLock").mockImplementation(async (file, fn, options) => {
-			if (!gated && file === holdPath) {
+			if (!gated && file === fencePath) {
 				gated = true;
 				entered.resolve();
 				await release.promise;
@@ -4167,7 +4169,7 @@ describe("human-authoritative Ultragoal stop", () => {
 			// Publish a force-stop fence under the shared lock while the writer waits
 			// for it, after the writer's earlier hold observation already passed.
 			await stateWriter.withWorkflowStateLock(
-				holdPath,
+				fencePath,
 				async () => {
 					await stateWriter.writeJsonAtomic(
 						holdPath,
