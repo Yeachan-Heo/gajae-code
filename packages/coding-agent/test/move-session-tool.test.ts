@@ -8,6 +8,7 @@ import { Settings } from "@gajae-code/coding-agent/config/settings";
 import * as internalUrls from "@gajae-code/coding-agent/internal-urls";
 import { resolveLocalRoot, resolveLocalUrlToPath } from "@gajae-code/coding-agent/internal-urls";
 import { type CreateAgentSessionOptions, createAgentSession } from "@gajae-code/coding-agent/sdk";
+import type { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "@gajae-code/coding-agent/session/messages";
 import { CONFINED_SESSION_MOVE_ERROR, SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import {
@@ -91,6 +92,20 @@ describe("move_session tool (agent-invokable session rescope)", () => {
 		});
 	}
 
+	async function enableColdRetirement(session: AgentSession) {
+		const { sessionManager } = session;
+		for (let index = 0; index < 4; index++)
+			sessionManager.appendMessage({ role: "user", content: `cold prefix ${index}`, timestamp: index + 1 });
+		const firstKept = sessionManager.appendMessage({ role: "user", content: "retained fork tail", timestamp: 5 });
+		sessionManager.appendCompaction("cold prefix summary", undefined, firstKept, 64);
+		await sessionManager.ensureOnDisk();
+		await sessionManager.flush();
+		session.agent.replaceMessages(sessionManager.buildSessionContext().messages);
+		session.settings.set("sessionMemory.mode", "enabled");
+		expect(sessionManager.getSessionMemoryStats().coldRetirementActive).toBe(true);
+		expect(sessionManager.getSessionMemoryStats().coldEntriesRetired).toBeGreaterThan(0);
+	}
+
 	it("exposes move_session in a top-level session and moves tool cwd", async () => {
 		const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `gjc-move-session-${Snowflake.next()}-`));
 		tempDirs.push(tempDir);
@@ -164,6 +179,143 @@ describe("move_session tool (agent-invokable session rescope)", () => {
 			await session.dispose();
 		}
 	}, 20_000);
+
+	it("fork reserves the source cwd until cancellation and refuses an already admitted move", async () => {
+		const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-fork-move-"));
+		tempDirs.push(tempDir);
+		const cwd = path.join(tempDir, "root");
+		const target = path.join(cwd, "target");
+		fs.mkdirSync(target, { recursive: true });
+		const manager = SessionManager.create(cwd, SessionManager.managedDestination(cwd, tempDir));
+		let admissions = 0;
+		const { session } = await makeSession(cwd, manager, {
+			extensions: [
+				api => {
+					api.on("session_before_switch", async () => {
+						admissions++;
+						await expect(manager.moveTo(target)).rejects.toThrow("cwd is busy during fork");
+						return { cancel: true };
+					});
+				},
+			] satisfies CreateAgentSessionOptions["extensions"],
+		});
+		try {
+			await enableColdRetirement(session);
+			await manager.runExclusiveCwdMoveTransition(async () => {
+				await expect(session.fork()).rejects.toThrow("cwd is busy during fork");
+			});
+			expect(admissions).toBe(0);
+			expect(await session.fork()).toBe(false);
+			expect(admissions).toBe(1);
+			expect(manager.getCwd()).toBe(cwd);
+			await manager.moveTo(target);
+			expect(manager.getCwd()).toBe(target);
+		} finally {
+			await session.dispose();
+		}
+	}, 20_000);
+
+	it("moves only the committed cold fork successor through retained tools and result hooks", async () => {
+		const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `gjc-move-session-${Snowflake.next()}-`));
+		tempDirs.push(tempDir);
+		const cwdA = path.join(tempDir, "root");
+		const repoB = path.join(cwdA, "repo-b");
+		fs.mkdirSync(repoB, { recursive: true });
+		const original = SessionManager.create(cwdA, SessionManager.managedDestination(cwdA, tempDir));
+		let resultHookCalls = 0;
+		let hookSessionFile: string | undefined;
+		let hookCwd: string | undefined;
+		const { session } = await makeSession(cwdA, original, {
+			toolNames: ["move_session", "bash", "read"],
+			extensions: [
+				api => {
+					api.registerFunctionHook(
+						"tool_result",
+						async (_invocation, _capabilities, next) => {
+							resultHookCalls += 1;
+							hookSessionFile = session.sessionManager.getSessionFile();
+							hookCwd = session.sessionManager.getCwd();
+							return await next();
+						},
+						{ capabilities: ["tool.inspect"], target: "move_session" },
+					);
+				},
+			] satisfies CreateAgentSessionOptions["extensions"],
+		});
+		try {
+			const moveTool = session.getToolByName("move_session");
+			const bashTool = session.getToolByName("bash");
+			const readTool = session.getToolByName("read");
+			if (!moveTool || !bashTool || !readTool)
+				throw new Error("Expected retained move_session, bash, and read tools");
+
+			await enableColdRetirement(session);
+			const originalFile = original.getSessionFile();
+			if (!originalFile) throw new Error("Expected the cold retirement source session file");
+			const originalCwd = original.getCwd();
+			setProjectDir(originalCwd);
+			expect(SessionManager.claimProcessCwdOwnership(original)).toBe(true);
+			expect(session.sessionManager).toBe(original);
+			expect(await session.fork()).toBe(true);
+			const successor = session.sessionManager;
+			expect(successor).not.toBe(original);
+			expect(session.toolSessionManager).toBe(successor);
+			expect(SessionManager.isProcessCwdOwner(successor)).toBe(true);
+			expect(SessionManager.isProcessCwdOwner(original)).toBe(false);
+			const forkFile = successor.getSessionFile();
+			if (!forkFile) throw new Error("Expected the cold fork session file");
+			expect(forkFile).not.toBe(originalFile);
+			expect(successor.getCwd()).toBe(originalCwd);
+			expect(original.getCwd()).toBe(originalCwd);
+			expect(original.getSessionFile()).toBe(originalFile);
+
+			const artifactId = await successor.saveArtifact("artifact survives cold fork move\n", "note");
+			if (!artifactId) throw new Error("Expected a saved artifact before the cold fork move");
+			const artifactPathBefore = await successor.getArtifactPath(artifactId);
+			if (!artifactPathBefore) throw new Error("Expected an artifact path before the cold fork move");
+			const readBefore = await readTool.execute("read-cold-fork-artifact-before", {
+				path: `artifact://${artifactId}`,
+			});
+			expect(textContent(readBefore)).toContain("artifact survives cold fork move");
+			expect(readBefore.details).toMatchObject({ resolvedPath: artifactPathBefore });
+
+			const target = fs.realpathSync(repoB);
+			const result = await moveTool.execute("move-cold-fork-successor", { path: repoB });
+			expect(textContent(result)).toContain(target);
+			expect(successor.getCwd()).toBe(target);
+			expect(process.cwd()).toBe(target);
+			expect(original.getCwd()).toBe(originalCwd);
+			const movedFile = successor.getSessionFile();
+			if (!movedFile) throw new Error("Expected the moved cold fork session file");
+			expect(movedFile).not.toBe(forkFile);
+			expect(movedFile).not.toBe(originalFile);
+			expect(fs.existsSync(movedFile)).toBe(true);
+			expect(original.getSessionFile()).toBe(originalFile);
+			expect(resultHookCalls).toBe(1);
+			expect(hookSessionFile).toBe(movedFile);
+			expect(hookCwd).toBe(target);
+
+			const pwd = await bashTool.execute("pwd-after-cold-fork-move", { command: "pwd" });
+			expect(textContent(pwd)).toContain(target);
+
+			const artifactPathAfter = await successor.getArtifactPath(artifactId);
+			if (!artifactPathAfter) throw new Error("Expected an artifact path after the cold fork move");
+			expect(artifactPathAfter).not.toBe(artifactPathBefore);
+			const readAfter = await readTool.execute("read-cold-fork-artifact-after", {
+				path: `artifact://${artifactId}`,
+			});
+			expect(textContent(readAfter)).toContain("artifact survives cold fork move");
+			expect(readAfter.details).toMatchObject({ resolvedPath: artifactPathAfter });
+
+			await expect(moveTool.execute("move-cold-fork-again", { path: repoB })).rejects.toThrow(
+				/already been rescoped/,
+			);
+			expect(successor.getCwd()).toBe(target);
+			expect(successor.getSessionFile()).toBe(movedFile);
+		} finally {
+			await session.dispose();
+		}
+	}, 30_000);
 
 	it.each([
 		false,

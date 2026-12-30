@@ -202,6 +202,20 @@ async function createHarness(handler: (context: Context) => Promise<MockResponse
 	}
 }
 
+async function enableColdRetirement(session: AgentSession) {
+	const { sessionManager } = session;
+	for (let index = 0; index < 4; index++)
+		sessionManager.appendMessage({ role: "user", content: `cold prefix ${index}`, timestamp: index + 1 });
+	const firstKept = sessionManager.appendMessage({ role: "user", content: "retained fork tail", timestamp: 5 });
+	sessionManager.appendCompaction("cold prefix summary", undefined, firstKept, 64);
+	await sessionManager.ensureOnDisk();
+	await sessionManager.flush();
+	session.agent.replaceMessages(sessionManager.buildSessionContext().messages);
+	session.settings.set("sessionMemory.mode", "enabled");
+	expect(sessionManager.getSessionMemoryStats().coldRetirementActive).toBe(true);
+	expect(sessionManager.getSessionMemoryStats().coldEntriesRetired).toBeGreaterThan(0);
+}
+
 async function admit(harness: Harness, callId: string, tasks: TaskParams["tasks"]) {
 	const tool = harness.session.getToolForExecution("task");
 	if (!tool) throw new Error("Expected a guarded public SDK Task tool");
@@ -422,6 +436,47 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			expect(await Bun.file(path.join(harness.cwdA, "A-pause-resumed.cwd")).text()).toBe(`${harness.cwdA}\n`);
 		} finally {
 			releasePause.resolve();
+			await harness?.dispose();
+		}
+	}, 60_000);
+
+	it("runs a Task in B after loading its implementation before a cold fork and moving the successor manager", async () => {
+		const counts = new Map<TaskLabel, number>();
+		let harness: Harness | undefined;
+		try {
+			harness = await createHarness(async context => {
+				const label = assignmentLabel(context);
+				if (!label) return stopReply("Parent notification received.");
+				if (label !== "B-new") throw new Error(`Unexpected Task assignment after cold fork: ${label}`);
+				const turn = (counts.get(label) ?? 0) + 1;
+				counts.set(label, turn);
+				if (turn === 1) return bashCall(label);
+				return yieldCall(label);
+			});
+			await enableColdRetirement(harness.session);
+			const registered = harness.session.getToolByName("task") as unknown as {
+				materialize?: () => Promise<unknown>;
+			};
+			if (!registered?.materialize) throw new Error("Expected a lazy SDK Task implementation");
+			await registered.materialize();
+
+			const predecessorManager = harness.session.sessionManager;
+			expect(await harness.session.fork()).toBe(true);
+			const successorManager = harness.session.sessionManager;
+			expect(successorManager).not.toBe(predecessorManager);
+			await successorManager.moveTo(harness.cwdB);
+			expect(harness.session.sessionManager.getCwd()).toBe(harness.cwdB);
+
+			await admit(harness, "admit-b-after-cold-fork", [task("B-new")]);
+			await harness.manager.waitForAll();
+			const completed = recordFor(harness.manager, "B-new");
+			if (completed?.status !== "completed") {
+				throw new Error(`Task admitted after cold fork did not complete: ${JSON.stringify(completed)}`);
+			}
+			expect(await Bun.file(path.join(harness.cwdB, "B-new.out")).text()).toBe("sentinel-B\n");
+			expect(await Bun.file(path.join(harness.cwdB, "B-new.cwd")).text()).toBe(`${harness.cwdB}\n`);
+			expect(await Bun.file(path.join(harness.cwdA, "B-new.out")).exists()).toBe(false);
+		} finally {
 			await harness?.dispose();
 		}
 	}, 60_000);

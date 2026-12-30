@@ -10070,6 +10070,7 @@ export class SessionManager {
 	/** Serializes model, SDK, and ACP cwd transitions; dispose joins this tail. */
 	#cwdTransitionTail: Promise<void> = Promise.resolve();
 	#cwdTransitionOwner: symbol | undefined;
+	#forkCwdReserved?: symbol;
 	#cwdMoveAdmissionClosing = false;
 	#cwdMoveAdmissionClosed = false;
 	#pendingCwdMoveAdmissions = new Set<AbortController>();
@@ -14667,7 +14668,21 @@ export class SessionManager {
 		}
 	}
 
+	/** @internal A fork copies a pinned location. Refuse overlap rather than
+	 * waiting on a move which may itself be awaiting the fork's caller. */
+	reserveCwdForFork(): Disposable {
+		if (this.#forkCwdReserved || this.hasPendingCwdMove()) throw new Error("Session cwd is busy during fork.");
+		const token = Symbol("fork-cwd");
+		this.#forkCwdReserved = token;
+		return {
+			[Symbol.dispose]: () => {
+				if (this.#forkCwdReserved === token) this.#forkCwdReserved = undefined;
+			},
+		};
+	}
+
 	async runExclusiveCwdMoveTransition<T>(fn: () => Promise<T>): Promise<T> {
+		if (this.#forkCwdReserved) throw new Error("Session cwd is busy during fork.");
 		if (this.#cwdMoveAdmissionClosing || this.#cwdMoveAdmissionClosed)
 			throw new Error("Session cwd move admission is closed.");
 		const transitionOwner = this.#cwdTransitionOwner;
@@ -15108,6 +15123,7 @@ export class SessionManager {
 	}
 
 	async #moveTo(newCwd: string, options?: SessionCwdMoveOptions): Promise<void> {
+		if (this.#forkCwdReserved) throw new Error("Session cwd is busy during fork.");
 		if (this.#strictClosePending && !this.#ownsCwdTransition()) throw new Error("Session manager is closing.");
 		if (!this.#ownsCwdTransition()) {
 			return this.runExclusiveCwdMoveTransition(() => this.moveTo(newCwd, options));
