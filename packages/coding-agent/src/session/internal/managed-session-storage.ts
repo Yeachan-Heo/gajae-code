@@ -1525,6 +1525,11 @@ export function managedDirectoryRoot(configuredRoot: string): ManagedDirectoryRo
 	const canonicalPath = fs.realpathSync.native(configuredRoot);
 	const stat = fs.lstatSync(canonicalPath, { bigint: true });
 	if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`Unsafe managed root: ${configuredRoot}`);
+	return managedDirectoryRootFromStat(canonicalPath, stat);
+}
+
+/** Bind a prechecked directory stat to its full native identity, including Windows ReFS identifiers. */
+export function managedDirectoryRootFromStat(canonicalPath: string, stat: fs.BigIntStats): ManagedDirectoryRoot {
 	const identity = captureManagedDirectoryIdentity(
 		canonicalPath,
 		stat,
@@ -2302,7 +2307,11 @@ export class ManagedSessionDescendantStore {
 				!named.isSymbolicLink() &&
 				canonicalDeviceId(named.dev, platform) === this.#subtreeRoot.dev &&
 				canonicalFileId(named.ino) === this.#subtreeRoot.ino;
-			if (!numericMatch || (platform === "win32" && (this.#subtreeRoot.volumeGuid !== undefined || this.#subtreeRoot.fileId !== undefined))) {
+			if (
+				!numericMatch ||
+				(platform === "win32" &&
+					(this.#subtreeRoot.volumeGuid !== undefined || this.#subtreeRoot.fileId !== undefined))
+			) {
 				if (!named.isDirectory() || named.isSymbolicLink())
 					throw new Error("Managed descendant root binding changed");
 				const validation = validateManagedDirectoryIdentity(

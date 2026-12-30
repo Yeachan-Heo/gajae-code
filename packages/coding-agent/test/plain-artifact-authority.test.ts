@@ -10,7 +10,12 @@ import { ArtifactManager } from "@gajae-code/coding-agent/session/artifacts";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
 import { ReadTool } from "@gajae-code/coding-agent/tools/read";
-import { MANAGED_ARTIFACT_MAX_FILE_BYTES } from "../src/sdk/session-readonly/inspection";
+import {
+	canonicalDeviceId,
+	canonicalFileId,
+	MANAGED_ARTIFACT_MAX_FILE_BYTES,
+} from "../src/sdk/session-readonly/inspection";
+import { ManagedSessionScopeTestHooks } from "../src/sdk/session-readonly/scope";
 import { bindArtifactRoot } from "../src/session/internal/artifact-reader";
 import { assertManagedDirectoryRoot } from "../src/session/internal/managed-session-storage";
 
@@ -82,6 +87,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+	ManagedSessionScopeTestHooks.platform = undefined;
+	ManagedSessionScopeTestHooks.resolveDirectoryIdentity = undefined;
 	vi.restoreAllMocks();
 	InternalUrlRouter.resetForTests();
 	fs.rmSync(tempDir, { recursive: true, force: true });
@@ -525,6 +532,14 @@ describe("ReadTool plain artifact URL authority", () => {
 						dev: -1n,
 					}) as fs.BigIntStats;
 				}) as typeof fs.lstatSync);
+				const rawStat = rawLstat(root, { bigint: true }) as fs.BigIntStats;
+				ManagedSessionScopeTestHooks.resolveDirectoryIdentity = () => ({
+					ok: true,
+					platform: "win32",
+					canonicalPath: root,
+					dev: canonicalDeviceId(-1n, "win32").toString(),
+					ino: canonicalFileId(rawStat.ino).toString(),
+				});
 				try {
 					const bound = bindArtifactRoot(root);
 					if (!bound) throw new Error("Missing explicit artifact root");
@@ -536,6 +551,37 @@ describe("ReadTool plain artifact URL authority", () => {
 			} finally {
 				if (platform) Object.defineProperty(process, "platform", platform);
 			}
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"captures full native ReFS identity when binding explicit artifact roots",
+		() => {
+			const root = createPlainRoot("refs-windows-artifacts");
+			const stat = fs.lstatSync(root, { bigint: true });
+			const fileId = "0123456789abcdef0123456789abcdef";
+			const volumeGuid = "\\\\?\\Volume{11111111-2222-3333-4444-555555555555}";
+			ManagedSessionScopeTestHooks.platform = "win32";
+			ManagedSessionScopeTestHooks.resolveDirectoryIdentity = () => ({
+				ok: true,
+				platform: "win32",
+				canonicalPath: `${volumeGuid}\\artifacts`,
+				dev: canonicalDeviceId(stat.dev, "win32").toString(),
+				ino: canonicalFileId(stat.ino).toString(),
+				fileId,
+				fileSystem: "ReFS",
+			});
+			const bound = bindArtifactRoot(root);
+			if (!bound) throw new Error("Missing explicit artifact root");
+			expect(bound).toEqual({
+				canonicalPath: root,
+				dev: canonicalDeviceId(stat.dev, "win32"),
+				ino: canonicalFileId(stat.ino),
+				fileId,
+				fileSystem: "ReFS",
+				volumeGuid: volumeGuid.toLowerCase(),
+			});
+			expect(() => assertManagedDirectoryRoot(bound)).not.toThrow();
 		},
 	);
 });
