@@ -80,6 +80,11 @@ describe("Rust scope guard", () => {
 			expect(allowed.stderr).toBe("");
 			expect(allowed.stdout).toContain("packages/desktop/src-tauri");
 
+			await Bun.write(path.join(fixture, "packages/unrelated/src-tauri/Cargo.toml"), '[package]\nname = "unrelated"\n');
+			const unrelatedManifest = await run();
+			expect(unrelatedManifest.exitCode).toBe(0);
+			expect(unrelatedManifest.stderr).toBe("");
+
 			await Bun.write(sibling, "fn business_logic() {}\n");
 			const outside = await run();
 			expect(outside.exitCode).toBe(1);

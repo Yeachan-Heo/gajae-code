@@ -96,7 +96,7 @@ const errors: string[] = [];
 
 const crateFiles = [
 	...(await collectRelativeMatches("crates/*/Cargo.toml")),
-	...(await collectRelativeMatches("packages/*/src-tauri/Cargo.toml")),
+	...(await collectRelativeMatches("packages/desktop/src-tauri/Cargo.toml")),
 ].sort();
 for (const cargoTomlPath of crateFiles) {
 	const crateDir = path.posix.dirname(cargoTomlPath);
