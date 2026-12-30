@@ -455,6 +455,43 @@ describe("retired daemon owner proof", () => {
 		).toBe(false);
 	});
 
+	test.each([
+		"ready",
+		"provisional",
+	] as const)("telegram accepts a reused %s owner pid that is also its launcher", async phase => {
+		const agentDir = await tempAgentDir();
+		const recorded = `linux:${livePid}`;
+		await writeTelegramOwner(agentDir, {
+			state: telegramState(livePid, recorded, { ownershipPhase: phase, launcherPid: livePid }),
+			lock: telegramLock(livePid, recorded),
+		});
+		expect(
+			await verifyTelegramDaemonOwnerAbsent({
+				settings: settingsWithAgentDir(agentDir),
+				...livenessProbe({ [livePid]: `linux:${anotherDeadPid}` }, [livePid]),
+				retries: 0,
+				retryDelayMs: 0,
+			}),
+		).toBe(true);
+	});
+
+	test("telegram accepts a dead ready owner while its launcher session is still open", async () => {
+		const agentDir = await tempAgentDir();
+		const incarnation = `linux:${deadPid}`;
+		await writeTelegramOwner(agentDir, {
+			state: telegramState(deadPid, incarnation, { launcherPid }),
+			lock: telegramLock(deadPid, incarnation),
+		});
+		expect(
+			await verifyTelegramDaemonOwnerAbsent({
+				settings: settingsWithAgentDir(agentDir),
+				...livenessProbe({ [deadPid]: incarnation }, [launcherPid]),
+				retries: 0,
+				retryDelayMs: 0,
+			}),
+		).toBe(true);
+	});
+
 	test("telegram accepts disagreeing dead owners but refuses when one is live", async () => {
 		const deadDir = await tempAgentDir();
 		await writeTelegramOwner(deadDir, {

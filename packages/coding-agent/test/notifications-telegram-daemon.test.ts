@@ -1,6 +1,7 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
+import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { logger } from "@gajae-code/utils";
@@ -1548,7 +1549,7 @@ describe("Telegram daemon retained owner lifecycle", () => {
 			).toBe(true);
 			expect((await readDaemonState(daemonSettings))?.ownershipPhase).toBe("ready");
 		} finally {
-			fs.rmSync(agentDir, { recursive: true, force: true });
+			await fsp.rm(agentDir, { recursive: true, force: true });
 		}
 	});
 
@@ -1597,7 +1598,7 @@ describe("Telegram daemon retained owner lifecycle", () => {
 			expect(fs.existsSync(paths.lock)).toBe(false);
 			expect(fs.existsSync(paths.state)).toBe(false);
 		} finally {
-			fs.rmSync(agentDir, { recursive: true, force: true });
+			await fsp.rm(agentDir, { recursive: true, force: true });
 		}
 	});
 

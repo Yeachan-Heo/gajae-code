@@ -3101,10 +3101,17 @@ export async function verifyTelegramDaemonOwnerAbsent(input: {
 			const current = pidIncarnation(state.pid);
 			if (!isProcessIncarnation(current) || current === state.incarnation) return false;
 		}
-		// A provisional or rebound record keeps its launcher PID without a
-		// recorded incarnation; while it is alive this may still be a start in
-		// progress, so it cannot be proved gone.
-		if (state.launcherPid !== undefined && pidAlive(state.launcherPid)) return false;
+		// Until the child publishes ready, a separate live launcher may still be
+		// starting it, and its PID has no recorded incarnation to disprove. Ready
+		// records keep the launcher PID only as history, and a launcher PID equal
+		// to the owner PID was already judged above.
+		if (
+			state.ownershipPhase !== "ready" &&
+			state.launcherPid !== undefined &&
+			state.launcherPid !== state.pid &&
+			pidAlive(state.launcherPid)
+		)
+			return false;
 		return true;
 	} catch {
 		return false;
