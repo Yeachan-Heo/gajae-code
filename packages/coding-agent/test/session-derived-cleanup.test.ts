@@ -561,8 +561,9 @@ describe("session derived artifact cleanup", () => {
 			expect(fs.readFileSync(unrelatedSpill, "utf8")).toBe("foreign\n");
 
 			fs.chmodSync(plannedQuarantinePath, 0o600);
-			// The exchange left an unproven empty inode at the original path; it is not
-			// native creation proof, so the retry preserves both files and stays pending.
+			// Native cleanup reported the exchange placeholder. Its pathname alone cannot
+			// authorize deleting the current inode, so retry must preserve both files.
+			expect(pending.retainedPlaceholderPath).toBe(spillPath);
 			const blockedResult = await fixture.storage.deleteSessionDerivedArtifacts(
 				fixture.transcriptPath,
 				authorization,
@@ -571,8 +572,9 @@ describe("session derived artifact cleanup", () => {
 			if (blockedResult.kind !== "pending") throw new Error("Expected blocked cleanup to remain pending");
 			const blockedError = expectPending(blockedResult);
 			expect(blockedError.kind).toBe("identity");
-			expect(blockedError.message).toContain("empty replacement");
-			if (blockedResult.kind === "pending") expect(blockedResult.detachedPath).toBe(plannedQuarantinePath);
+			expect(blockedError.message).toBe("Native retained placeholder evidence remains");
+			expect(blockedResult.retainedPlaceholderPath).toBe(spillPath);
+			expect(blockedResult.detachedPath).toBe(plannedQuarantinePath);
 			expect(fs.readFileSync(spillPath, "utf8")).toBe("");
 			expect(fs.readFileSync(plannedQuarantinePath, "utf8")).toBe("authorized-index\n");
 
@@ -612,6 +614,7 @@ describe("session derived artifact cleanup", () => {
 			if (pending.kind !== "pending") throw new Error("Expected second spill to remain pending");
 			expect(pending.spillPath).toBe(spillB);
 			expect(pending.detachedPath).toBe(second.plannedQuarantinePath);
+			expect(pending.retainedPlaceholderPath).toBe(spillB);
 			expect(pending.completedSpills).toEqual([
 				{ spillPath: spillA, plannedQuarantinePath: first.plannedQuarantinePath },
 			]);
@@ -632,8 +635,9 @@ describe("session derived artifact cleanup", () => {
 			if (blocked.kind !== "pending") throw new Error("Expected blocked cleanup to remain pending");
 			const blockedError = expectPending(blocked);
 			expect(blockedError.kind).toBe("identity");
-			expect(blockedError.message).toContain("empty replacement");
-			if (blocked.kind === "pending") expect(blocked.detachedPath).toBe(second.plannedQuarantinePath);
+			expect(blockedError.message).toBe("Native retained placeholder evidence remains");
+			expect(blocked.retainedPlaceholderPath).toBe(spillB);
+			expect(blocked.detachedPath).toBe(second.plannedQuarantinePath);
 			expect(fs.lstatSync(first.plannedQuarantinePath, { bigint: true }).size).toBe(0n);
 			expect(fs.readFileSync(second.plannedQuarantinePath, "utf8")).toBe("tail\n");
 
