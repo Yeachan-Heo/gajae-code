@@ -114,7 +114,7 @@ describe("session-owned model profile state", () => {
 		return { session, settings, file, model: opus };
 	}
 
-	async function cold(settings: Settings, file?: string, mpreset?: string) {
+	async function cold(settings: Settings, file?: string, mpreset?: string, startupModel?: Model) {
 		const manager = file ? await SessionManager.open(file) : SessionManager.create(tempDir.path(), tempDir.path());
 		const created = await createAgentSession({
 			cwd: tempDir.path(),
@@ -122,6 +122,7 @@ describe("session-owned model profile state", () => {
 			authStorage,
 			modelRegistry,
 			settings,
+			...(startupModel ? { model: startupModel } : {}),
 			sessionManager: manager,
 			agentId: `profile-resume-${crypto.randomUUID()}`,
 			agentRegistry: new AgentRegistry(),
@@ -144,10 +145,11 @@ describe("session-owned model profile state", () => {
 			modelRegistry,
 			parsedArgs: {
 				default: undefined,
-				model: undefined,
+				model: startupModel ? `${startupModel.provider}/${startupModel.id}` : undefined,
 				mpreset,
 				thinking: undefined,
 			} as never,
+			startupModel,
 			isInteractive: false,
 			hasInteractiveTerminal: false,
 			initialMessage: undefined,
@@ -1164,6 +1166,39 @@ describe("session-owned model profile state", () => {
 			await saved.session.dispose();
 			await saved.settings.close();
 			await settings.close();
+		}
+	});
+
+	it("records a profile clear when a startup --model override replaces a session-only preset", async () => {
+		const saved = await createSavedSession("session-a");
+		const override = resolveModel("claude-sonnet-4-6");
+		const overrideSettings = isolatedSettings();
+		const laterSettings = isolatedSettings();
+		let overridden: AgentSession | undefined;
+		let later: AgentSession | undefined;
+		try {
+			overridden = await cold(overrideSettings, saved.file, undefined, override);
+			expect(overridden.getActiveModelProfile()).toBeUndefined();
+			expect(overridden.model).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-6" });
+			expect(overridden.getConfiguredModelChainState("default")?.origin).toBe("startup-override");
+			expect(overridden.getSessionModelProfileState()?.preset).toBeNull();
+			expect(overrideSettings.get("task.agentModelOverrides")).not.toHaveProperty("executor");
+			await saveFile(overridden);
+			await overridden.dispose();
+			overridden = undefined;
+
+			later = await cold(laterSettings, saved.file);
+			expect(later.getActiveModelProfile()).toBeUndefined();
+			expect(later.model).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-6" });
+			expect(laterSettings.get("task.agentModelOverrides")).not.toHaveProperty("executor");
+			expect(laterSettings.get("task.agentModelOverrides")).not.toHaveProperty("critic");
+		} finally {
+			await overridden?.dispose();
+			await later?.dispose();
+			await saved.session.dispose();
+			await saved.settings.close();
+			await overrideSettings.close();
+			await laterSettings.close();
 		}
 	});
 });

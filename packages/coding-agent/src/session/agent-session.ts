@@ -32702,7 +32702,10 @@ export class AgentSession {
 					this.#sessionLocalModelSelection = true;
 				} else {
 					if (clearsProfile) this.#publishConcreteDefaultProfileState(materialized);
-					else this.#resetSessionScopedModelProfileState({ preserveDefaultConfiguredChain: true });
+					else {
+						if (options.cause === "startup-override") this.#recordProfileCleared();
+						this.#resetSessionScopedModelProfileState({ preserveDefaultConfiguredChain: true });
+					}
 					const origin = options.cause === "startup-override" ? "startup-override" : "model_selection";
 					const effectiveLevel = thinkingLevel ?? getModelDefaultThinkingLevel(model) ?? this.thinkingLevel;
 					this.setConfiguredModelChain(
