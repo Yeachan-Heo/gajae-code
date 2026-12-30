@@ -1593,6 +1593,37 @@ describe("Agent Hub immediate open and deferred retained loading", () => {
 		}
 	});
 
+	test("returning to a preview restores its saved scroll view after the deferred load", async () => {
+		const directory = await tempDir();
+		const fileA = path.join(directory, "a-scrolled.jsonl");
+		const fileB = path.join(directory, "b-scrolled.jsonl");
+		const recordsA = Array.from({ length: 60 }, (_, index) =>
+			messageLine(`a${index}`, `ALINE-${String(index).padStart(2, "0")}`),
+		);
+		await Bun.write(fileA, transcript(recordsA));
+		await Bun.write(fileB, transcript([messageLine("b1", "B-MARKER")]));
+		const registry = mainRegistry();
+		const rows = [retainedRow("a", { sessionFile: fileA }), retainedRow("b", { sessionFile: fileB })];
+		const overlay = hostedOverlay(registry, () => rows);
+		const preview = (key: string) => overlay.renderHubDetail(120, 20, { previewKey: key }).join("\n");
+		try {
+			await waitFor(() => preview("GJC:a").includes("ALINE-59"));
+			overlay.scrollByLines(-5);
+			const savedView = overlay.captureView();
+			expect(savedView.scrollOffset).toBeGreaterThan(0);
+			expect(overlay.followingTail).toBe(false);
+			await waitFor(() => preview("GJC:b").includes("B-MARKER"));
+			preview("GJC:a");
+			await waitFor(() => {
+				const view = overlay.captureView();
+				return view.scrollOffset === savedView.scrollOffset && view.scrollAnchorId === savedView.scrollAnchorId;
+			});
+			expect(overlay.followingTail).toBe(false);
+		} finally {
+			overlay.dispose();
+		}
+	});
+
 	test("rows arriving asynchronously keep the selected roster row visible", async () => {
 		const { registry } = taskRegistry(["a", "b"]);
 		let rows: RetainedSubsessionSummary[] = [];

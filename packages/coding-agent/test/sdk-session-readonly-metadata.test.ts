@@ -172,6 +172,25 @@ describe("readonly session metadata", () => {
 		expect(prefixRequests.every(maxBytes => maxBytes <= SESSION_LIST_HEADER_MAX_BYTES)).toBe(true);
 	});
 
+	it("reads a retained header whose prefix is truncated mid multi-byte text within a few characters", async () => {
+		const title = "가".repeat(1500);
+		const header = JSON.stringify({
+			type: "session",
+			version: CURRENT_SESSION_VERSION,
+			id: "unicode-child",
+			cwd: "/original",
+			timestamp: "2026-01-02T03:04:05.000Z",
+			title,
+		});
+		expect(Buffer.byteLength(header, "utf8")).toBeGreaterThan(SESSION_LIST_PREFIX_BYTES);
+		expect(header.length).toBeLessThan(SESSION_LIST_PREFIX_BYTES);
+		const file = path.join(await directory(), "unicode-prefix.jsonl");
+		await Bun.write(file, `${header}\n`);
+		const rows = await readRetainedSessionMetadata([file]);
+		expect(rows).toHaveLength(1);
+		expect(rows[0]).toMatchObject({ id: "unicode-child", cwd: "/original", title });
+	});
+
 	it("omits unreadable selected paths without creating their parent directory", async () => {
 		const parent = path.join(await directory(), "missing-parent");
 		expect(await readSessionMetadata([path.join(parent, "missing.jsonl")])).toEqual([]);

@@ -91,10 +91,10 @@ async function readRetainedSessionMetadataFromFile(
 	try {
 		let text = await storage.readTextPrefix(file, SESSION_LIST_PREFIX_BYTES);
 		let newline = text.indexOf("\n");
-		if (newline === -1 && text.length >= SESSION_LIST_PREFIX_BYTES) {
+		if (newline === -1 && Buffer.byteLength(text, "utf8") >= SESSION_LIST_PREFIX_BYTES) {
 			text = await storage.readTextPrefix(file, SESSION_LIST_HEADER_MAX_BYTES);
 			newline = text.indexOf("\n");
-			if (newline === -1 && text.length >= SESSION_LIST_HEADER_MAX_BYTES) return undefined;
+			if (newline === -1 && Buffer.byteLength(text, "utf8") >= SESSION_LIST_HEADER_MAX_BYTES) return undefined;
 		}
 		const line = newline === -1 ? text : text.slice(0, newline);
 		if (!line) return undefined;

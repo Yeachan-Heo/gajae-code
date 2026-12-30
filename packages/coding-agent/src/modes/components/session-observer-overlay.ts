@@ -2163,18 +2163,18 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 					else this.#applyDeferredLoadError(result.reason);
 				} else {
 					const previous = this.#cache;
-					const keepView =
-						previous && previous.path === result.cache.path && !this.followingTail
-							? this.captureView()
-							: undefined;
+					const sameSource = previous?.path === result.cache.path;
+					const keepView = sameSource && !this.followingTail ? this.captureView() : undefined;
+					const savedView = sameSource ? undefined : this.#views.get(target.sourceKey);
 					this.#previewLoading = false;
 					this.#previewError = undefined;
 					if (result.changed || previous !== result.cache) {
-						const preserve = result.preserveLayoutCache && previous?.path === result.cache.path;
+						const preserve = result.preserveLayoutCache && sameSource;
 						if (!preserve) this.resetSourceState();
 						this.#cache = result.cache;
 						this.refresh(undefined, preserve);
 						if (keepView && this.canRestoreView(keepView)) this.restoreView(keepView);
+						else if (savedView) this.restoreView(savedView);
 						this.#trackOutput();
 					}
 					this.#requestRender();
