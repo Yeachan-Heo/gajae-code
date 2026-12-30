@@ -236,6 +236,8 @@ function stripTerminalEraseControls(bytes: string): string {
 export const __stripTerminalEraseControlsForTest = stripTerminalEraseControls;
 type InputListenerResult = { consume?: boolean; data?: string } | undefined;
 type InputListener = (data: string) => InputListenerResult;
+/** Observes non-clear input held by host-history paging before it is replayed. */
+type QueuedInputListener = (data: string) => void;
 type PostRenderEmission = {
 	payload: string;
 	onWritten?: () => void;
@@ -1712,6 +1714,7 @@ export class TUI extends Container {
 	#focusedComponent: Component | null = null;
 	#focusedInAnchorCache: { anchor: Component; focused: Component; treeVersion: number; inside: boolean } | undefined;
 	#inputListeners = new Set<InputListener>();
+	#queuedInputListeners = new Set<QueuedInputListener>();
 	#viewportAnchorRenderCache:
 		| {
 				component: Component;
@@ -2144,7 +2147,18 @@ export class TUI extends Container {
 			this.#multiClickIntervalMs = options.multiClickIntervalMs;
 		}
 		this.#imeCursorActive = !this.#showHardwareCursor && this.#useImeBlockCursor;
-		const weakSelf = new WeakRef(this);
+		this.#unsubscribeTabWidthChange = TUI.#subscribeTabWidthChange(new WeakRef(this));
+		// A TUI dropped without dispose() is collectable; drop its listener too rather
+		// than waiting for a tab-width change that may never come.
+		TUI.#tabWidthListenerCleanup.register(this, this.#unsubscribeTabWidthChange, this);
+	}
+
+	static readonly #tabWidthListenerCleanup = new FinalizationRegistry<() => void>(unsubscribe => unsubscribe());
+
+	// Subscribe outside the constructor: a listener created there would share the
+	// constructor's lexical environment, which also holds `this`, so the module-level
+	// listener set would pin every TUI that was never disposed.
+	static #subscribeTabWidthChange(weakSelf: WeakRef<TUI>): () => void {
 		let unsubscribeTabWidth: (() => void) | undefined;
 		unsubscribeTabWidth = onDefaultTabWidthChange(() => {
 			const self = weakSelf.deref();
@@ -2155,7 +2169,7 @@ export class TUI extends Container {
 			}
 			self.#onTabWidthChange();
 		});
-		this.#unsubscribeTabWidthChange = unsubscribeTabWidth;
+		return unsubscribeTabWidth;
 	}
 
 	#onTabWidthChange(): void {
@@ -2197,6 +2211,7 @@ export class TUI extends Container {
 		this.#settleRenderCommitWaiters(false);
 		this.#unsubscribeTabWidthChange?.();
 		this.#unsubscribeTabWidthChange = undefined;
+		TUI.#tabWidthListenerCleanup.unregister(this);
 		this.#finalizeRasterLeases("terminal-loss");
 		super.dispose();
 	}
@@ -3901,6 +3916,13 @@ export class TUI extends Container {
 			this.#inputListeners.delete(listener);
 		};
 	}
+	/** Notified when input is queued behind host-history paging instead of dispatched. */
+	addQueuedInputListener(listener: QueuedInputListener): () => void {
+		this.#queuedInputListeners.add(listener);
+		return () => {
+			this.#queuedInputListeners.delete(listener);
+		};
+	}
 	drainInput(maxMs: number, quiescenceMs: number): Promise<void> {
 		return this.terminal.drainInput(maxMs, quiescenceMs);
 	}
@@ -4777,6 +4799,7 @@ export class TUI extends Container {
 				!matchesKey(data, "pageDown"))
 		) {
 			this.#hostInput.push(data);
+			for (const listener of this.#queuedInputListeners) listener(data);
 			if (
 				this.#hostInput.length === 1 ||
 				(this.#hostScrollNeedsReset &&
