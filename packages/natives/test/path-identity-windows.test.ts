@@ -1356,6 +1356,10 @@ setTimeout(() => { try { fs.closeSync(fd); } catch {} process.exit(0); }, Number
 		const direct = canonicalExistingDirectoryIdentity(mixedCase);
 		const caseAlias = canonicalExistingDirectoryIdentity(path.join(root, "mixedcase"));
 		expect(direct.ok).toBe(true);
+		if (direct.ok) {
+			expect(direct.fileId).toMatch(/^[0-9a-f]{32}$/);
+			expect(direct.fileSystem).toBeDefined();
+		}
 		expect(caseAlias).toEqual(direct);
 	});
 

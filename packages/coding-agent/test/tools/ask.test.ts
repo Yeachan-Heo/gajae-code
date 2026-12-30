@@ -246,6 +246,39 @@ describe("ordinary attended ask public bridge", () => {
 		expect(listPendingAsks(sessionId)).toEqual([]);
 	});
 
+	it("marks hook selector chrome temporary until it closes", async () => {
+		const editor = new Container();
+		const editorContainer = new Container();
+		editorContainer.addChild(editor);
+		const setTemporaryBottomChrome = vi.fn();
+		const ctx = {
+			editor,
+			editorContainer,
+			ui: {
+				terminal: { rows: 40, columns: 100 },
+				setFocus: () => {},
+				requestRender: () => {},
+				getShowHardwareCursor: () => false,
+				setTemporaryBottomChrome,
+			},
+		} as unknown as InteractiveModeContext;
+		const context = ctx as unknown as {
+			editor: unknown;
+			editorContainer: { clear(): void; addChild(child: unknown): void; detachChild?(child: unknown): void };
+			ui: { setFocus(component: unknown): void; requestRender(force?: boolean): void };
+			mainRoot?: unknown;
+		};
+		context.mainRoot = createMainRootStub({ editor: context.editor, editorContainer, ui: context.ui });
+		const controller = new ExtensionUiController(ctx);
+		const promise = controller.showHookSelector("Confirm?", ["Yes", "No"]);
+		for (let attempt = 0; attempt < 200 && !ctx.hookSelector; attempt++) await Bun.sleep(1);
+		expect(ctx.hookSelector).toBeDefined();
+		expect(setTemporaryBottomChrome.mock.calls).toEqual([[true]]);
+		ctx.hookSelector!.handleInput("\x1b");
+		await promise;
+		expect(setTemporaryBottomChrome.mock.calls).toEqual([[true], [false]]);
+	});
+
 	it("answers the real attended selector without replacing notification sources", async () => {
 		let localAborted = false;
 		let notificationAborted = false;

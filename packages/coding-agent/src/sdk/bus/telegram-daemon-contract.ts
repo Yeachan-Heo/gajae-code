@@ -361,10 +361,11 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * attached notification-extension fencing over the merged dev generation 259.
  * Generation 261 carries the host-session-storage binding and notification-extension
  * host-storage fencing over the merged dev generation 260.
- * Generation 262 re-fences Telegram daemon startup publication under the
- * transition lock and retired-owner proofs over the merged dev generation 261.
+ * Generation 262 was assigned independently on dev.
+ * Generation 263 re-fences Telegram daemon startup publication under the
+ * transition lock and retired-owner proofs over the merged dev generation 262.
  */
-export const DAEMON_GENERATION = 262;
+export const DAEMON_GENERATION = 263;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7

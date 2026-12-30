@@ -4,7 +4,7 @@ import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as native from "@gajae-code/natives";
-import { MANAGED_ARTIFACT_MAX_FILE_BYTES } from "../src/sdk/session-readonly/inspection";
+import { canonicalDeviceId, MANAGED_ARTIFACT_MAX_FILE_BYTES } from "../src/sdk/session-readonly/inspection";
 import { ArtifactManager } from "../src/session/artifacts";
 import { ManagedSessionDescendantStore, managedDirectoryRoot } from "../src/session/internal/managed-session-storage";
 
@@ -384,3 +384,79 @@ describe("managed artifact leaf access without full tree capture", () => {
 });
 
 const ARTIFACT_TEST_STREAM_BYTES = 2 * 64 * 1024 + 17;
+
+describe("path-backed staged artifact reads with Windows signed device ids", () => {
+	it("accepts an unchanged staging root whose device id is sign-extended", async () => {
+		const root = await fsp.mkdtemp(path.join(os.tmpdir(), "gjc-artifact-signed-device-"));
+		directories.push(root);
+		await fsp.chmod(root, 0o700);
+		const stagingDir = path.join(root, "parent", ".staging", "signed-device");
+		const stagingParent = path.dirname(stagingDir);
+		const parent = new ArtifactManager(path.join(root, "parent"));
+		const platform = Object.getOwnPropertyDescriptor(process, "platform");
+		const lstatSync = fs.lstatSync.bind(fs);
+		const canonicalWinDev = canonicalDeviceId(-1n, "win32");
+		let windowsReadPlatform = false;
+		const signed = (stat: fs.BigIntStats, dev: bigint) =>
+			Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { dev }) as fs.BigIntStats;
+		const canonicalIdentity = native.canonicalExistingDirectoryIdentity;
+		const identitySpy = vi.spyOn(native, "canonicalExistingDirectoryIdentity").mockImplementation(pathname => {
+			const result = canonicalIdentity(typeof pathname === "string" ? pathname : Buffer.from(pathname));
+			return path.resolve(String(pathname)) === stagingDir && result.ok
+				? { ...result, platform: "win32", dev: "-1" }
+				: result;
+		});
+		const lstatSpy = vi.spyOn(fs, "lstatSync").mockImplementation(((
+			target: fs.PathLike,
+			options?: fs.StatSyncOptions,
+		) => {
+			const stat = lstatSync(target, options) as fs.BigIntStats | undefined;
+			if (!stat || typeof stat.dev !== "bigint" || !stat.isDirectory()) return stat;
+			const resolved = path.resolve(String(target));
+			if (resolved !== stagingParent && !resolved.startsWith(`${stagingParent}${path.sep}`)) return stat;
+			return signed(stat, windowsReadPlatform ? -1n : canonicalWinDev);
+		}) as typeof fs.lstatSync);
+		const snapshotDirectoryTree = native.snapshotDirectoryTree;
+		const snapshotSpy = vi.spyOn(native, "snapshotDirectoryTree").mockImplementation(pathname => {
+			const result = snapshotDirectoryTree(pathname);
+			if (!result.ok || !result.snapshot) return result;
+			const resolved = path.resolve(String(pathname));
+			if (resolved !== stagingParent && !resolved.startsWith(`${stagingParent}${path.sep}`)) return result;
+			const dev = canonicalWinDev.toString();
+			return {
+				...result,
+				snapshot: {
+					...result.snapshot,
+					rootDev: dev,
+					entries: result.snapshot.entries.map(entry => (entry.kind === "directory" ? { ...entry, dev } : entry)),
+				},
+			};
+		});
+		try {
+			const staging = await parent.createAttemptStaging("signed-device");
+			const id = await staging.save("signed-device payload", "tool");
+			expect(path.resolve(staging.dir)).toBe(path.resolve(stagingDir));
+			Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+			windowsReadPlatform = true;
+			const verifyPath = vi
+				.spyOn(native, "verifyOwnerOnlyPathSecurity")
+				.mockReturnValue({ ok: true } as unknown as native.NativeOwnerOnlySecurityResult);
+			const verifyExpected = vi
+				.spyOn(native, "verifyOwnerOnlyPathSecurityExpected")
+				.mockReturnValue({ ok: true } as unknown as native.NativeOwnerOnlySecurityResult);
+			try {
+				expect(await staging.readRange(id)).toBe("signed-device payload");
+				const stream = await staging.openReadStream(id);
+				expect(new TextDecoder().decode(await readStream(stream))).toBe("signed-device payload");
+			} finally {
+				verifyExpected.mockRestore();
+				verifyPath.mockRestore();
+			}
+		} finally {
+			snapshotSpy.mockRestore();
+			lstatSpy.mockRestore();
+			identitySpy.mockRestore();
+			if (platform) Object.defineProperty(process, "platform", platform);
+		}
+	});
+});
