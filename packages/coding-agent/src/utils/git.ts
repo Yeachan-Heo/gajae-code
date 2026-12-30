@@ -118,6 +118,15 @@ export interface StashRecovery {
 	readonly message: string;
 }
 
+/** Recovery coordinates when a stash push ran but its entry could not be proven. */
+export interface StashUnverified {
+	readonly marker: string;
+	readonly message: string;
+	readonly reason: string;
+}
+
+export type StashPushResult = StashEntry | false | StashUnverified;
+
 export interface StashRestoreOptions {
 	readonly index?: boolean;
 	readonly signal?: AbortSignal;
@@ -1709,8 +1718,7 @@ interface StashListEntry {
 }
 
 async function listStashEntries(cwd: string, signal?: AbortSignal): Promise<StashListEntry[]> {
-	const output = await tryText(cwd, ["stash", "list", "--format=%H%x00%s"], { readOnly: true, signal });
-	if (!output) return [];
+	const output = await runText(cwd, ["stash", "list", "--format=%H%x00%s"], { readOnly: true, signal });
 	return output.split("\n").flatMap(line => {
 		const separator = line.indexOf("\0");
 		if (separator <= 0) return [];
@@ -1728,9 +1736,11 @@ async function stashSubject(cwd: string, oid: string, signal?: AbortSignal): Pro
 export const stash = {
 	/**
 	 * Stash working tree + index changes. Returns the created entry with its exact
-	 * oid and unique marker, or false when git created no new stash entry.
+	 * oid and unique marker, false only when no new entry was created and that
+	 * absence was proven by a successful list plus unchanged refs/stash, or a
+	 * recovery marker when creation could not be confirmed.
 	 */
-	async push(cwd: string, message?: string, options: StashPushOptions = {}): Promise<StashEntry | false> {
+	async push(cwd: string, message?: string, options: StashPushOptions = {}): Promise<StashPushResult> {
 		ensureAvailable();
 		const previousStash = await ref.resolve(cwd, "refs/stash");
 		options.assertOwner?.();
@@ -1739,10 +1749,35 @@ export const stash = {
 		const stashMessage = message ? `${message} ${marker}` : marker;
 		const args = ["stash", "push", "--include-untracked", "-m", stashMessage];
 		await runEffect(cwd, args);
-		const entries = await listStashEntries(cwd);
-		const owned = entries.find(entry => entry.subject.includes(marker));
-		if (!owned || previousStash === owned.oid) return false;
-		return { oid: owned.oid, marker, message: stashMessage };
+		let entries: StashListEntry[] | undefined;
+		let listFailure: string | undefined;
+		try {
+			entries = await listStashEntries(cwd);
+		} catch (err) {
+			listFailure = err instanceof Error ? err.message : String(err);
+		}
+		const currentStash = await ref.resolve(cwd, "refs/stash");
+		if (entries) {
+			const owned = entries.find(entry => entry.subject.includes(marker));
+			if (owned && previousStash !== owned.oid) {
+				return { oid: owned.oid, marker, message: stashMessage };
+			}
+			// Proven no-op: the list succeeded without a new marker and the stash ref did not move.
+			if (currentStash === previousStash) return false;
+		}
+		if (currentStash && currentStash !== previousStash) {
+			const subject = await stashSubject(cwd, currentStash);
+			if (subject?.includes(marker)) {
+				return { oid: currentStash, marker, message: stashMessage };
+			}
+		}
+		return {
+			marker,
+			message: stashMessage,
+			reason: listFailure
+				? `stash list failed: ${listFailure}`
+				: `could not match ownership marker in stash evidence (refs/stash ${currentStash ?? "absent"} vs previous ${previousStash ?? "absent"})`,
+		};
 	},
 	/** Pop the most recent stash entry, optionally restoring its staged state. */
 	async pop(cwd: string, options?: { index?: boolean }): Promise<void> {

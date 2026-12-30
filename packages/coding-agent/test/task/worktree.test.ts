@@ -276,15 +276,28 @@ describe("worktree isolation helpers", () => {
 			tempDirs.push(linked);
 			await runGit(repo, ["worktree", "add", "--detach", linked, "HEAD"]);
 
-			const slow = await slowMatchingGit((command, cwd) => cwd === repo && command.includes("cherry-pick"));
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const realCherryPick = gitUtils.cherryPick;
+			const cherryPick = vi.spyOn(gitUtils, "cherryPick").mockImplementation(
+				Object.assign(
+					async (cwd: string, revision: string, signal?: AbortSignal) => {
+						entered.resolve();
+						await release.promise;
+						await realCherryPick(cwd, revision, signal);
+					},
+					{ abort: realCherryPick.abort },
+				),
+			);
 			try {
 				const merging = mergeTaskBranches(repo, [{ branchName: taskBranch, taskId: "linked-race" }]);
-				await slow.started;
+				await entered.promise;
 				await fs.writeFile(path.join(linked, "foreign.txt"), "foreign stash\n");
 				await runGit(linked, ["stash", "push", "--include-untracked", "-m", "foreign-linked-worktree"]);
 				const foreignStashOid = await runGit(linked, ["rev-parse", "refs/stash"]);
-				await slow.release();
+				release.resolve();
 				const result = await merging;
+				expect(cherryPick).toHaveBeenCalledTimes(1);
 
 				expect(result.merged).toEqual([taskBranch]);
 				expect(result.failed).toEqual([]);
@@ -303,7 +316,7 @@ describe("worktree isolation helpers", () => {
 				expect(await fs.readdir(repo)).not.toContain("foreign.txt");
 				expect(await runGit(linked, ["status", "--porcelain=v1"])).toBe("");
 			} finally {
-				await slow.release();
+				release.resolve();
 			}
 		},
 	);
@@ -1062,5 +1075,148 @@ describe("worktree isolation helpers", () => {
 		await expect(pushing).rejects.toThrow(mode === "cancelled" ? "Operation aborted" : "Tool session owner changed");
 		expect(await runGit(repo, ["stash", "list"])).toBe("");
 		expect(await fs.readFile(path.join(repo, "merged.txt"), "utf8")).toBe("dirty change\n");
+	});
+
+	it("stash evidence proof: returns a recovery marker instead of a false no-op when stash list cannot be read", async () => {
+		const { repo } = await createGitRepo();
+		expect(await gitUtils.stash.push(repo, "gjc-task-merge")).toBe(false);
+
+		await fs.writeFile(path.join(repo, "merged.txt"), "dirty change\n");
+		const realSpawn = Bun.spawn.bind(Bun);
+		let failEvidence = true;
+		vi.spyOn(Bun, "spawn").mockImplementation(((command: string[], options?: Record<string, unknown>) => {
+			if (
+				failEvidence &&
+				Array.isArray(command) &&
+				command[0] === "git" &&
+				typeof options?.cwd === "string" &&
+				options.cwd === repo &&
+				((command.includes("stash") && command.includes("list")) ||
+					(command.includes("show") && command.includes("--format=%s")))
+			) {
+				return realSpawn(["git", "rev-parse", "--verify", "refs/gjc-missing-evidence"], options as never);
+			}
+			return realSpawn(command, options as never);
+		}) as unknown as typeof Bun.spawn);
+
+		const pushed = await gitUtils.stash.push(repo, "gjc-task-merge");
+		failEvidence = false;
+		expect(pushed).not.toBe(false);
+		if (pushed === false || "oid" in pushed) throw new Error("expected unverified stash recovery marker");
+		expect(pushed.marker).toMatch(/^gjc-stash-owner:/);
+		expect(pushed.message).toContain(pushed.marker);
+		const listed = await runGit(repo, ["stash", "list", "--format=%H %s"]);
+		expect(listed).toContain(pushed.marker);
+		expect(await fs.readFile(path.join(repo, "merged.txt"), "utf8")).toBe("base version\n");
+	});
+
+	it("stash evidence proof: confirms the created stash OID by subject when stash list fails", async () => {
+		const { repo } = await createGitRepo();
+		await fs.writeFile(path.join(repo, "merged.txt"), "dirty change\n");
+		const realSpawn = Bun.spawn.bind(Bun);
+		let failList = true;
+		vi.spyOn(Bun, "spawn").mockImplementation(((command: string[], options?: Record<string, unknown>) => {
+			if (
+				failList &&
+				Array.isArray(command) &&
+				command[0] === "git" &&
+				typeof options?.cwd === "string" &&
+				options.cwd === repo &&
+				command.includes("stash") &&
+				command.includes("list")
+			) {
+				return realSpawn(["git", "rev-parse", "--verify", "refs/gjc-missing-evidence"], options as never);
+			}
+			return realSpawn(command, options as never);
+		}) as unknown as typeof Bun.spawn);
+
+		const pushed = await gitUtils.stash.push(repo, "gjc-task-merge");
+		failList = false;
+		if (pushed === false || !("oid" in pushed)) throw new Error("expected confirmed stash OID");
+		expect(pushed.oid).toBe(await runGit(repo, ["rev-parse", "refs/stash"]));
+		expect(pushed.marker).toMatch(/^gjc-stash-owner:/);
+		expect(await runGit(repo, ["stash", "list", "--format=%H %s"])).toContain(pushed.marker);
+	});
+
+	it("stash evidence proof: blocks cherry-pick and returns the recovery marker when stash evidence is unreadable", async () => {
+		const { baseBranch, repo } = await createGitRepo();
+		const taskBranch = "task/blocked-stash-evidence";
+		await runGit(repo, ["checkout", "-b", taskBranch]);
+		await fs.writeFile(path.join(repo, "task.txt"), "must not apply\n");
+		await runGit(repo, ["add", "task.txt"]);
+		await runGit(repo, ["commit", "-m", "task change"]);
+		await runGit(repo, ["checkout", baseBranch]);
+		await fs.writeFile(path.join(repo, "merged.txt"), "dirty change\n");
+
+		const realSpawn = Bun.spawn.bind(Bun);
+		let failEvidence = true;
+		vi.spyOn(Bun, "spawn").mockImplementation(((command: string[], options?: Record<string, unknown>) => {
+			if (
+				failEvidence &&
+				Array.isArray(command) &&
+				command[0] === "git" &&
+				typeof options?.cwd === "string" &&
+				options.cwd === repo &&
+				((command.includes("stash") && command.includes("list")) ||
+					(command.includes("show") && command.includes("--format=%s")))
+			) {
+				return realSpawn(["git", "rev-parse", "--verify", "refs/gjc-missing-evidence"], options as never);
+			}
+			return realSpawn(command, options as never);
+		}) as unknown as typeof Bun.spawn);
+
+		const result = await mergeTaskBranches(repo, [{ branchName: taskBranch, taskId: "blocked" }]);
+		failEvidence = false;
+		expect(result.merged).toEqual([]);
+		expect(result.failed).toEqual([taskBranch]);
+		expect(result.stashUnverified?.marker).toMatch(/^gjc-stash-owner:/);
+		expect(result.conflict).toContain(result.stashUnverified!.marker);
+		const listed = await runGit(repo, ["stash", "list", "--format=%H %s"]);
+		expect(listed).toContain(result.stashUnverified!.marker);
+		expect(await fs.readdir(repo)).not.toContain("task.txt");
+		expect(await fs.readFile(path.join(repo, "merged.txt"), "utf8")).toBe("base version\n");
+	});
+
+	it("settlement proof: preserves the applied first commit and stash restore conflict when ownership is lost", async () => {
+		const { baseBranch, repo } = await createGitRepo();
+		await runGit(repo, ["checkout", "-b", "task/first"]);
+		await fs.writeFile(path.join(repo, "merged.txt"), "task branch change\n");
+		await fs.writeFile(path.join(repo, "first.txt"), "applied\n");
+		await runGit(repo, ["add", "merged.txt", "first.txt"]);
+		await runGit(repo, ["commit", "-m", "first task"]);
+		await runGit(repo, ["checkout", baseBranch]);
+		await runGit(repo, ["checkout", "-b", "task/second"]);
+		await fs.writeFile(path.join(repo, "second.txt"), "not applied\n");
+		await runGit(repo, ["add", "second.txt"]);
+		await runGit(repo, ["commit", "-m", "second task"]);
+		await runGit(repo, ["checkout", baseBranch]);
+		await fs.writeFile(path.join(repo, "merged.txt"), "local uncommitted\n");
+
+		const result = await mergeTaskBranches(
+			repo,
+			[
+				{ branchName: "task/first", taskId: "first" },
+				{ branchName: "task/second", taskId: "second" },
+			],
+			() => {
+				if (fsSync.existsSync(path.join(repo, "first.txt"))) {
+					throw new Error("Tool session owner changed");
+				}
+			},
+		);
+
+		expect(result.merged).toEqual(["task/first"]);
+		expect(result.failed).toEqual(["task/second"]);
+		expect(result.conflict).toContain("Tool session owner changed");
+		expect(result.conflict).toContain("stash restore");
+		expect(result.restoreConflict).toContain("stash restore");
+		const stashEntries = (await runGit(repo, ["stash", "list", "--format=%H %s"])).split("\n");
+		const ourEntries = stashEntries.filter(line => line.includes("gjc-task-merge"));
+		expect(ourEntries).toHaveLength(1);
+		const ourOid = ourEntries[0]!.split(" ")[0]!;
+		expect(result.stashPreserved?.oid).toBe(ourOid);
+		expect(await fs.readFile(path.join(repo, "merged.txt"), "utf8")).toContain("<<<<<<<");
+		expect(await fs.readFile(path.join(repo, "first.txt"), "utf8")).toBe("applied\n");
+		expect(await fs.readdir(repo)).not.toContain("second.txt");
 	});
 });

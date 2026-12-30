@@ -7,6 +7,7 @@ import type * as natives from "@gajae-code/natives";
 
 import { getWorktreeDir, getWorktreesDir, hashPath, logger, Snowflake } from "@gajae-code/utils";
 import { throwIfAborted } from "../tools/tool-errors";
+import type { StashEntry, StashUnverified } from "../utils/git";
 import * as git from "../utils/git";
 import { allocateDisjointIsolationDir, assertIsolationTeardownTarget, removeIsolationDirectory } from "./isolation-dir";
 
@@ -596,6 +597,8 @@ export interface MergeBranchResult {
 	stashPreserved?: { oid: string; message: string };
 	/** Failure restoring this call's stashed changes; reported even beside another conflict. */
 	restoreConflict?: string;
+	/** Stash push could not be proven; no cherry-pick ran and this marker identifies the entry. */
+	stashUnverified?: StashUnverified;
 }
 
 /**
@@ -620,7 +623,22 @@ export async function mergeTaskBranches(
 		assertOwner || signal
 			? await git.stash.push(repoRoot, "gjc-task-merge", { assertOwner, signal })
 			: await git.stash.push(repoRoot, "gjc-task-merge");
-	const stashEntry = pushedStash || undefined;
+	let stashEntry: StashEntry | undefined;
+	if (pushedStash) {
+		if (!("oid" in pushedStash)) {
+			logger.warn("Stash push could not be verified; blocking task merge before any cherry-pick", {
+				marker: pushedStash.marker,
+				reason: pushedStash.reason,
+			});
+			return {
+				merged: [],
+				failed: branches.map(branch => branch.branchName),
+				conflict: `Stash push could not be verified; no task branches were cherry-picked. Recovery marker: ${pushedStash.marker} (${pushedStash.reason}).`,
+				stashUnverified: pushedStash,
+			};
+		}
+		stashEntry = pushedStash;
+	}
 
 	let conflictResult: MergeBranchResult | undefined;
 	let stashPreserved: { oid: string; message: string } | undefined;
@@ -628,7 +646,20 @@ export async function mergeTaskBranches(
 
 	try {
 		for (const { branchName, commitSha } of branches) {
-			assertOwner?.();
+			try {
+				assertOwner?.();
+			} catch (err) {
+				const detail = err instanceof Error ? err.message : String(err);
+				conflictResult = {
+					merged,
+					failed: branches.slice(merged.length).map(branch => branch.branchName),
+					conflict:
+						merged.length > 0
+							? `Ownership lost after partial merge: ${detail}`
+							: `Ownership lost before merge: ${detail}`,
+				};
+				break;
+			}
 			if (signal?.aborted && merged.length) {
 				conflictResult = {
 					merged,

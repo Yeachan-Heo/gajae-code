@@ -3074,6 +3074,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			let hadAnyChanges = false;
 			let rootPatchTexts: string[] = [];
 			let mergedBranchesForNestedPatches: Set<string> | null = null;
+			let mergedBranchesForPersistence: Set<string> | null = null;
 			let mergePhaseFailed = false;
 			const setRecoveryAvailable = (result: SingleResult): void => {
 				if (!result.recoveryRef) return;
@@ -3117,11 +3118,13 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 								mergeResult.stashPreserved && !restoreConflict
 									? `\n\nStash entry preserved: ${mergeResult.stashPreserved.oid} (${mergeResult.stashPreserved.message}). Another stash entry owns the shared stack top; remove this entry manually only after verifying the restored changes.`
 									: "";
-							mergedBranchesForNestedPatches = new Set(
-								restoreConflict
-									? []
-									: mergeResult.merged.filter(branchName => !mergeResult.failed.includes(branchName)),
+							const mergedBranchNames = new Set(
+								mergeResult.merged.filter(branchName => !mergeResult.failed.includes(branchName)),
 							);
+							// A commit already cherry-picked remains applied even if stash restoration
+							// conflicted or ownership was lost afterward; nested patches stay gated.
+							mergedBranchesForPersistence = mergedBranchNames;
+							mergedBranchesForNestedPatches = restoreConflict ? new Set() : mergedBranchNames;
 							changesApplied = mergeResult.failed.length === 0 && !restoreConflict;
 							hadAnyChanges = changesApplied && mergeResult.merged.length > 0;
 
@@ -3151,7 +3154,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 							}
 							if (
 								result.branchName &&
-								mergedBranchesForNestedPatches?.has(result.branchName) &&
+								mergedBranchesForPersistence?.has(result.branchName) &&
 								result.exitCode === 0 &&
 								!result.error &&
 								!result.aborted &&
