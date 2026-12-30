@@ -6936,26 +6936,37 @@ function cleanupCompletedRecordMatches(
 
 type CleanupCompletionResult = { readonly completed: true } | { readonly completed: false; readonly message: string };
 
-function reconcileSpillJournalTargetDevices(
+export function reconcileSpillJournalTargetDevices(
 	journal: SessionDerivedSpillJournal,
-	target: RetiredTarget,
+	target: {
+		readonly persistedDev?: bigint;
+		readonly identity: { readonly dev: bigint };
+	},
 	platform: NodeJS.Platform,
 ): SessionDerivedSpillJournal {
-	if (target.persistedDev === undefined || target.persistedDev === target.identity.dev) return journal;
-	let persisted: bigint;
-	let live: bigint;
-	try {
-		persisted = canonicalPersistedDeviceId(target.persistedDev, platform);
-		live = canonicalPersistedDeviceId(target.identity.dev, platform);
-	} catch {
-		return journal;
+	// Pre-upgrade journals can retain legacy signed or sign-extended Windows
+	// device encodings even when the volume serial itself did not change.
+	let persisted: bigint | undefined;
+	let live: bigint | undefined;
+	if (target.persistedDev !== undefined) {
+		try {
+			persisted = canonicalPersistedDeviceId(target.persistedDev, platform);
+			live = canonicalPersistedDeviceId(target.identity.dev, platform);
+		} catch {
+			persisted = undefined;
+			live = undefined;
+		}
 	}
 	const rebind = (value: bigint): bigint => {
+		let canonical: bigint;
 		try {
-			return canonicalPersistedDeviceId(value, platform) === persisted ? live : value;
+			canonical = canonicalPersistedDeviceId(value, platform);
 		} catch {
 			return value;
 		}
+		return persisted !== undefined && live !== undefined && persisted !== live && canonical === persisted
+			? live
+			: canonical;
 	};
 	return {
 		...journal,

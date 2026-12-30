@@ -4,6 +4,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as native from "@gajae-code/natives";
+import { reconcileSpillJournalTargetDevices } from "../src/session/internal/managed-session-scope";
+import { bindManagedSpillJournal, parseManagedSpillJournal } from "../src/session/internal/managed-spill-cleanup";
 import {
 	FileSessionStorage,
 	SessionDeleteVerificationError,
@@ -1537,6 +1539,60 @@ describe("session derived artifact cleanup", () => {
 			lstat.mockRestore();
 			close.mockRestore();
 			open.mockRestore();
+		}
+	});
+
+	it("normalizes legacy Windows spill journal devices without serial rebinding", async () => {
+		const fixture = makeFixture();
+		const spillPath = writeSpill(fixture, "idx", "authorized-index\n");
+		const authorization = await authorize(fixture, [spillPath]);
+		const transcriptStat = fs.lstatSync(fixture.transcriptPath, { bigint: true });
+		const transcriptIdentity = {
+			canonicalPath: path.resolve(fixture.transcriptPath),
+			sessionId: "session-id",
+			dev: transcriptStat.dev,
+			ino: transcriptStat.ino,
+			size: Number(transcriptStat.size),
+			mtimeMs: Number(transcriptStat.mtimeMs),
+			mtimeNs: transcriptStat.mtimeNs,
+			sha256: sha256File(fixture.transcriptPath),
+		};
+		const target = { path: fixture.transcriptPath, sessionId: "session-id", identity: transcriptIdentity };
+		const journal = bindManagedSpillJournal(authorization, target);
+		if (!journal) throw new Error("Expected a managed spill journal");
+		const canonicalSerial = 0xf1234567n;
+		const signedSerial = BigInt.asIntN(32, canonicalSerial);
+		const liveSerial = 0x89abcdefn;
+		for (const legacySerial of [signedSerial, BigInt.asUintN(64, signedSerial)]) {
+			const raw = JSON.parse(
+				JSON.stringify(journal, (_key, value: unknown) => (typeof value === "bigint" ? value.toString() : value)),
+			) as Record<string, unknown>;
+			const legacyDev = legacySerial.toString();
+			(raw.targetIdentity as Record<string, unknown>).dev = legacyDev;
+			(raw.parentIdentity as Record<string, unknown>).dev = legacyDev;
+			for (const spill of raw.spillFiles as Array<{ identity: Record<string, unknown> }>) {
+				spill.identity.dev = legacyDev;
+			}
+			const parsed = parseManagedSpillJournal(raw, {
+				...target,
+				identity: { ...transcriptIdentity, dev: legacySerial },
+			});
+			const unchanged = reconcileSpillJournalTargetDevices(
+				parsed,
+				{ persistedDev: canonicalSerial, identity: { dev: canonicalSerial } },
+				"win32",
+			);
+			expect(unchanged.targetIdentity.dev).toBe(canonicalSerial);
+			expect(unchanged.parentIdentity.dev).toBe(canonicalSerial);
+			expect(unchanged.spillFiles.map(spill => spill.identity.dev)).toEqual([canonicalSerial]);
+			const rebound = reconcileSpillJournalTargetDevices(
+				parsed,
+				{ persistedDev: canonicalSerial, identity: { dev: liveSerial } },
+				"win32",
+			);
+			expect(rebound.targetIdentity.dev).toBe(liveSerial);
+			expect(rebound.parentIdentity.dev).toBe(liveSerial);
+			expect(rebound.spillFiles.map(spill => spill.identity.dev)).toEqual([liveSerial]);
 		}
 	});
 });
