@@ -6,6 +6,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { runManagedNotifyRecovery, writeDaemonRecoveryIntent } from "../src/cli/managed-notify-recovery";
 import { Settings } from "../src/config/settings";
+import { processIncarnation } from "../src/sdk/broker/process-incarnation";
+import { chatDaemonPaths, verifyChatDaemonOwnerAbsent } from "../src/sdk/bus/chat-daemon-control";
 import { daemonPaths } from "../src/sdk/bus/daemon-paths";
 import {
 	DAEMON_RECOVERY_RESTART_ENV,
@@ -24,6 +26,7 @@ import {
 	renewDaemonHeartbeat,
 	SERVING_EPOCH,
 	type TelegramDaemonFs,
+	verifyTelegramDaemonOwnerAbsent,
 } from "../src/sdk/bus/telegram-daemon";
 
 const BOT_TOKEN = "1234567890:ABCDEFghijkLmnOpQrsTuvWxYz012345678";
@@ -121,6 +124,7 @@ describe("daemon retirement publication serialization", () => {
 		const agentDir = await tempAgentDir();
 		const settings = settingsWithAgentDir(agentDir);
 		const paths = daemonPaths(agentDir);
+		const liveIncarnation = processIncarnation(process.pid);
 		await fsp.mkdir(paths.dir, { recursive: true, mode: 0o700 });
 		const realFs = testTelegramFs();
 		const held = await acquireTransitionLock({ fs: realFs, path: paths.steal });
@@ -146,7 +150,7 @@ describe("daemon retirement publication serialization", () => {
 				paths.lock,
 				`${JSON.stringify({
 					pid: process.pid,
-					incarnation: "linux:123456",
+					incarnation: liveIncarnation,
 					ownerId: "late-owner",
 					acquisitionId: "late-owner",
 					startedAt: 1_000,
@@ -157,7 +161,7 @@ describe("daemon retirement publication serialization", () => {
 				paths.state,
 				`${JSON.stringify({
 					pid: process.pid,
-					incarnation: "linux:123456",
+					incarnation: liveIncarnation,
 					ownerId: "late-owner",
 					acquisitionId: "late-owner",
 					ownershipPhase: "ready",
@@ -236,5 +240,390 @@ describe("daemon retirement publication serialization", () => {
 			if (previous === undefined) delete process.env[DAEMON_RECOVERY_RESTART_ENV];
 			else process.env[DAEMON_RECOVERY_RESTART_ENV] = previous;
 		}
+	});
+});
+
+const SELF_INCARNATION = "linux:999999";
+
+function livenessProbe(incarnations: Record<number, string>, livePids: readonly number[] = []) {
+	const live = new Set(livePids);
+	return {
+		pidAlive: (pid: number) => pid === process.pid || live.has(pid),
+		pidIncarnation: (pid: number) => (pid === process.pid ? SELF_INCARNATION : incarnations[pid]),
+	};
+}
+
+function telegramState(pid: number, incarnation: string, overrides: Record<string, unknown> = {}) {
+	return {
+		pid,
+		incarnation,
+		ownerId: "owner-1",
+		acquisitionId: "owner-1",
+		ownershipPhase: "ready",
+		tokenFingerprint: "fingerprint",
+		chatId: "42",
+		startedAt: 1_000,
+		heartbeatAt: 1_000,
+		version: 1,
+		generation: DAEMON_GENERATION,
+		servingEpoch: SERVING_EPOCH,
+		...overrides,
+	};
+}
+
+function telegramLock(pid: number, incarnation: string) {
+	return {
+		pid,
+		incarnation,
+		ownerId: "owner-1",
+		acquisitionId: "owner-1",
+		startedAt: 1_000,
+	};
+}
+
+async function writeTelegramOwner(
+	agentDir: string,
+	files: { state?: unknown; lock?: unknown; rawState?: string; rawLock?: string },
+): Promise<void> {
+	const paths = daemonPaths(agentDir);
+	await fsp.mkdir(paths.dir, { recursive: true, mode: 0o700 });
+	if (files.rawState !== undefined) await fsp.writeFile(paths.state, files.rawState, { mode: 0o600 });
+	else if (files.state !== undefined)
+		await fsp.writeFile(paths.state, `${JSON.stringify(files.state)}\n`, { mode: 0o600 });
+	if (files.rawLock !== undefined) await fsp.writeFile(paths.lock, files.rawLock, { mode: 0o600 });
+	else if (files.lock !== undefined)
+		await fsp.writeFile(paths.lock, `${JSON.stringify(files.lock)}\n`, { mode: 0o600 });
+}
+
+function chatState(
+	kind: "discord" | "slack",
+	pid: number,
+	incarnation: string,
+	overrides: Record<string, unknown> = {},
+) {
+	return {
+		version: 1,
+		kind,
+		pid,
+		ownerId: "owner-1",
+		identity: "identity-1",
+		incarnation,
+		startedAt: 1_000,
+		heartbeatAt: 1_000,
+		transportHealthy: true,
+		generation: 1,
+		...overrides,
+	};
+}
+
+function chatLock(pid: number, incarnation: string) {
+	return { version: 1, pid, incarnation, createdAt: 1_000, ownerId: "owner-1" };
+}
+
+async function writeChatOwner(
+	agentDir: string,
+	kind: "discord" | "slack",
+	files: { state?: unknown; lock?: unknown; rawState?: string; rawLock?: string },
+): Promise<void> {
+	const paths = chatDaemonPaths(agentDir, kind);
+	await fsp.mkdir(paths.dir, { recursive: true, mode: 0o700 });
+	if (files.rawState !== undefined) await fsp.writeFile(paths.state, files.rawState, { mode: 0o600 });
+	else if (files.state !== undefined)
+		await fsp.writeFile(paths.state, `${JSON.stringify(files.state)}\n`, { mode: 0o600 });
+	if (files.rawLock !== undefined) await fsp.writeFile(paths.lock, files.rawLock, { mode: 0o600 });
+	else if (files.lock !== undefined)
+		await fsp.writeFile(paths.lock, `${JSON.stringify(files.lock)}\n`, { mode: 0o600 });
+}
+
+describe("retired daemon owner proof", () => {
+	const deadPid = 3_999_991;
+	const anotherDeadPid = 3_999_992;
+	const livePid = 3_999_993;
+	const launcherPid = 3_999_994;
+
+	test("telegram accepts a dead owner with leftover lock and state", async () => {
+		const agentDir = await tempAgentDir();
+		const incarnation = `linux:${deadPid}`;
+		await writeTelegramOwner(agentDir, {
+			state: telegramState(deadPid, incarnation),
+			lock: telegramLock(deadPid, incarnation),
+		});
+		expect(
+			await verifyTelegramDaemonOwnerAbsent({
+				settings: settingsWithAgentDir(agentDir),
+				...livenessProbe({ [deadPid]: incarnation }),
+				retries: 0,
+				retryDelayMs: 0,
+			}),
+		).toBe(true);
+		expect(fs.existsSync(daemonPaths(agentDir).lock)).toBe(true);
+		expect(fs.existsSync(daemonPaths(agentDir).state)).toBe(true);
+	});
+
+	test("telegram accepts a dead owner with state only", async () => {
+		const agentDir = await tempAgentDir();
+		const incarnation = `linux:${deadPid}`;
+		await writeTelegramOwner(agentDir, { state: telegramState(deadPid, incarnation) });
+		expect(
+			await verifyTelegramDaemonOwnerAbsent({
+				settings: settingsWithAgentDir(agentDir),
+				...livenessProbe({ [deadPid]: incarnation }),
+				retries: 0,
+				retryDelayMs: 0,
+			}),
+		).toBe(true);
+	});
+
+	test("telegram accepts a live pid with a provably different incarnation", async () => {
+		const agentDir = await tempAgentDir();
+		await writeTelegramOwner(agentDir, {
+			state: telegramState(deadPid, `linux:${deadPid}`),
+			lock: telegramLock(deadPid, `linux:${deadPid}`),
+		});
+		expect(
+			await verifyTelegramDaemonOwnerAbsent({
+				settings: settingsWithAgentDir(agentDir),
+				...livenessProbe({ [deadPid]: `linux:${anotherDeadPid}` }, [deadPid]),
+				retries: 0,
+				retryDelayMs: 0,
+			}),
+		).toBe(true);
+	});
+
+	test("telegram refuses a live matching owner or unreadable incarnation", async () => {
+		const agentDir = await tempAgentDir();
+		const incarnation = `linux:${livePid}`;
+		await writeTelegramOwner(agentDir, {
+			state: telegramState(livePid, incarnation),
+			lock: telegramLock(livePid, incarnation),
+		});
+		expect(
+			await verifyTelegramDaemonOwnerAbsent({
+				settings: settingsWithAgentDir(agentDir),
+				...livenessProbe({ [livePid]: incarnation }, [livePid]),
+				retries: 0,
+				retryDelayMs: 0,
+			}),
+		).toBe(false);
+		expect(
+			await verifyTelegramDaemonOwnerAbsent({
+				settings: settingsWithAgentDir(agentDir),
+				pidAlive: pid => pid === process.pid || pid === livePid,
+				pidIncarnation: pid => (pid === process.pid ? SELF_INCARNATION : undefined),
+				retries: 0,
+				retryDelayMs: 0,
+			}),
+		).toBe(false);
+	});
+
+	test("telegram refuses malformed lock or state files", async () => {
+		const malformedStateDir = await tempAgentDir();
+		await writeTelegramOwner(malformedStateDir, { rawState: "{not-json" });
+		expect(
+			await verifyTelegramDaemonOwnerAbsent({
+				settings: settingsWithAgentDir(malformedStateDir),
+				...livenessProbe({ [deadPid]: `linux:${deadPid}` }),
+				retries: 0,
+				retryDelayMs: 0,
+			}),
+		).toBe(false);
+		const malformedLockDir = await tempAgentDir();
+		await writeTelegramOwner(malformedLockDir, {
+			state: telegramState(deadPid, `linux:${deadPid}`),
+			rawLock: "{not-json",
+		});
+		expect(
+			await verifyTelegramDaemonOwnerAbsent({
+				settings: settingsWithAgentDir(malformedLockDir),
+				...livenessProbe({ [deadPid]: `linux:${deadPid}` }),
+				retries: 0,
+				retryDelayMs: 0,
+			}),
+		).toBe(false);
+	});
+
+	test("telegram refuses a provisional start whose launcher is still alive", async () => {
+		const agentDir = await tempAgentDir();
+		const childIncarnation = `linux:${deadPid}`;
+		await writeTelegramOwner(agentDir, {
+			state: telegramState(deadPid, childIncarnation, {
+				ownershipPhase: "provisional",
+				launcherPid,
+			}),
+			lock: telegramLock(deadPid, childIncarnation),
+		});
+		expect(
+			await verifyTelegramDaemonOwnerAbsent({
+				settings: settingsWithAgentDir(agentDir),
+				...livenessProbe({ [deadPid]: childIncarnation }, [launcherPid]),
+				retries: 0,
+				retryDelayMs: 0,
+			}),
+		).toBe(false);
+	});
+
+	test("telegram accepts disagreeing dead owners but refuses when one is live", async () => {
+		const deadDir = await tempAgentDir();
+		await writeTelegramOwner(deadDir, {
+			state: telegramState(deadPid, `linux:${deadPid}`),
+			lock: telegramLock(anotherDeadPid, `linux:${anotherDeadPid}`),
+		});
+		expect(
+			await verifyTelegramDaemonOwnerAbsent({
+				settings: settingsWithAgentDir(deadDir),
+				...livenessProbe({ [deadPid]: `linux:${deadPid}`, [anotherDeadPid]: `linux:${anotherDeadPid}` }),
+				retries: 0,
+				retryDelayMs: 0,
+			}),
+		).toBe(true);
+		const liveDir = await tempAgentDir();
+		const liveIncarnation = `linux:${livePid}`;
+		await writeTelegramOwner(liveDir, {
+			state: telegramState(deadPid, `linux:${deadPid}`),
+			lock: telegramLock(livePid, liveIncarnation),
+		});
+		expect(
+			await verifyTelegramDaemonOwnerAbsent({
+				settings: settingsWithAgentDir(liveDir),
+				...livenessProbe({ [deadPid]: `linux:${deadPid}`, [livePid]: liveIncarnation }, [livePid]),
+				retries: 0,
+				retryDelayMs: 0,
+			}),
+		).toBe(false);
+	});
+
+	test("chat accepts a dead owner with leftover lock and state", async () => {
+		const agentDir = await tempAgentDir();
+		const incarnation = `linux:${deadPid}`;
+		await writeChatOwner(agentDir, "discord", {
+			state: chatState("discord", deadPid, incarnation),
+			lock: chatLock(deadPid, incarnation),
+		});
+		expect(
+			await verifyChatDaemonOwnerAbsent({
+				agentDir,
+				kind: "discord",
+				...livenessProbe({ [deadPid]: incarnation }),
+			}),
+		).toBe(true);
+		expect(fs.existsSync(chatDaemonPaths(agentDir, "discord").lock)).toBe(true);
+		expect(fs.existsSync(chatDaemonPaths(agentDir, "discord").state)).toBe(true);
+	});
+
+	test("chat accepts a dead owner with state only", async () => {
+		const agentDir = await tempAgentDir();
+		const incarnation = `linux:${deadPid}`;
+		await writeChatOwner(agentDir, "discord", { state: chatState("discord", deadPid, incarnation) });
+		expect(
+			await verifyChatDaemonOwnerAbsent({
+				agentDir,
+				kind: "discord",
+				...livenessProbe({ [deadPid]: incarnation }),
+			}),
+		).toBe(true);
+	});
+
+	test("chat accepts a live pid with a provably different incarnation", async () => {
+		const agentDir = await tempAgentDir();
+		const incarnation = `linux:${deadPid}`;
+		await writeChatOwner(agentDir, "discord", {
+			state: chatState("discord", deadPid, incarnation),
+			lock: chatLock(deadPid, incarnation),
+		});
+		expect(
+			await verifyChatDaemonOwnerAbsent({
+				agentDir,
+				kind: "discord",
+				...livenessProbe({ [deadPid]: `linux:${anotherDeadPid}` }, [deadPid]),
+			}),
+		).toBe(true);
+	});
+
+	test("chat refuses a live matching owner, unreadable incarnation, or live lock", async () => {
+		const agentDir = await tempAgentDir();
+		const incarnation = `linux:${livePid}`;
+		await writeChatOwner(agentDir, "discord", {
+			state: chatState("discord", livePid, incarnation),
+			lock: chatLock(livePid, incarnation),
+		});
+		expect(
+			await verifyChatDaemonOwnerAbsent({
+				agentDir,
+				kind: "discord",
+				...livenessProbe({ [livePid]: incarnation }, [livePid]),
+			}),
+		).toBe(false);
+		expect(
+			await verifyChatDaemonOwnerAbsent({
+				agentDir,
+				kind: "discord",
+				pidAlive: pid => pid === livePid,
+				pidIncarnation: () => undefined,
+			}),
+		).toBe(false);
+		const liveLockDir = await tempAgentDir();
+		await writeChatOwner(liveLockDir, "discord", {
+			state: chatState("discord", deadPid, `linux:${deadPid}`),
+			lock: chatLock(livePid, incarnation),
+		});
+		expect(
+			await verifyChatDaemonOwnerAbsent({
+				agentDir: liveLockDir,
+				kind: "discord",
+				...livenessProbe({ [deadPid]: `linux:${deadPid}`, [livePid]: incarnation }, [livePid]),
+			}),
+		).toBe(false);
+	});
+
+	test("chat refuses malformed lock or state files", async () => {
+		const malformedStateDir = await tempAgentDir();
+		await writeChatOwner(malformedStateDir, "discord", { rawState: "{not-json" });
+		expect(
+			await verifyChatDaemonOwnerAbsent({
+				agentDir: malformedStateDir,
+				kind: "discord",
+				...livenessProbe({ [deadPid]: `linux:${deadPid}` }),
+			}),
+		).toBe(false);
+		const malformedLockDir = await tempAgentDir();
+		await writeChatOwner(malformedLockDir, "discord", {
+			state: chatState("discord", deadPid, `linux:${deadPid}`),
+			rawLock: "{not-json",
+		});
+		expect(
+			await verifyChatDaemonOwnerAbsent({
+				agentDir: malformedLockDir,
+				kind: "discord",
+				...livenessProbe({ [deadPid]: `linux:${deadPid}` }),
+			}),
+		).toBe(false);
+	});
+
+	test("chat accepts disagreeing dead owners but refuses when one is live", async () => {
+		const deadDir = await tempAgentDir();
+		await writeChatOwner(deadDir, "discord", {
+			state: chatState("discord", deadPid, `linux:${deadPid}`),
+			lock: chatLock(anotherDeadPid, `linux:${anotherDeadPid}`),
+		});
+		expect(
+			await verifyChatDaemonOwnerAbsent({
+				agentDir: deadDir,
+				kind: "discord",
+				...livenessProbe({ [deadPid]: `linux:${deadPid}`, [anotherDeadPid]: `linux:${anotherDeadPid}` }),
+			}),
+		).toBe(true);
+		const liveDir = await tempAgentDir();
+		const liveIncarnation = `linux:${livePid}`;
+		await writeChatOwner(liveDir, "discord", {
+			state: chatState("discord", deadPid, `linux:${deadPid}`),
+			lock: chatLock(livePid, liveIncarnation),
+		});
+		expect(
+			await verifyChatDaemonOwnerAbsent({
+				agentDir: liveDir,
+				kind: "discord",
+				...livenessProbe({ [deadPid]: `linux:${deadPid}`, [livePid]: liveIncarnation }, [livePid]),
+			}),
+		).toBe(false);
 	});
 });

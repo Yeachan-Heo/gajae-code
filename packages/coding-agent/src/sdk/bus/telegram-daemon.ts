@@ -3048,8 +3048,12 @@ export async function readDaemonState(
 /**
  * Prove Telegram has no published owner after retirement. The check runs under
  * the same transition lock every ownership publication takes, so a start that
- * already held the lock is either observed as an owner or has already released
- * it without publishing; a start arriving later sees the pending intent.
+ * already held the lock is either observed as a live owner (refused) or has
+ * released it without publishing, and a start arriving later sees the pending
+ * recovery intent before it can publish. That serialization is why leftover
+ * lock/state files of a provably-gone owner (dead PID, or live PID with a
+ * provably different incarnation, including a provisional launcher PID) can be
+ * accepted as retired without deleting or rewriting them.
  */
 export async function verifyTelegramDaemonOwnerAbsent(input: {
 	settings: Pick<Settings, "getAgentDir">;
@@ -3060,18 +3064,24 @@ export async function verifyTelegramDaemonOwnerAbsent(input: {
 	retryDelayMs?: number;
 }): Promise<boolean> {
 	const fsImpl = input.fs ?? nodeFs;
+	const pidAlive = input.pidAlive ?? defaultPidAlive;
+	const pidIncarnation = input.pidIncarnation ?? defaultPidIncarnation;
 	const paths = daemonPaths(input.settings.getAgentDir());
 	const transition = await acquireTransitionLock({
 		fs: fsImpl,
 		path: paths.steal,
-		pidAlive: input.pidAlive,
-		pidIncarnation: input.pidIncarnation,
+		pidAlive,
+		pidIncarnation,
 		retries: input.retries ?? 50,
 		retryDelayMs: input.retryDelayMs ?? 100,
 	});
 	if (!transition) return false;
 	try {
-		if ((await readOwnershipLock(fsImpl, paths.lock)).kind !== "missing") return false;
+		const lock = await readOwnershipLock(fsImpl, paths.lock);
+		if (lock.kind !== "missing") {
+			if (lock.kind !== "valid" && lock.kind !== "legacy") return false;
+			if (liveOwnershipLockDecision({ lock, pidAlive, pidIncarnation }) !== undefined) return false;
+		}
 		let raw: string;
 		try {
 			raw = await fsImpl.readFile(paths.state, "utf8");
@@ -3084,7 +3094,18 @@ export async function verifyTelegramDaemonOwnerAbsent(input: {
 		} catch {
 			return false;
 		}
-		return isStoppedDaemonState(state);
+		if (isStoppedDaemonState(state)) return true;
+		if (isParentDaemonState(state)) return !pidAlive(state.pid);
+		if (!hasSafeDaemonStateShape(state)) return false;
+		if (pidAlive(state.pid)) {
+			const current = pidIncarnation(state.pid);
+			if (!isProcessIncarnation(current) || current === state.incarnation) return false;
+		}
+		// A provisional or rebound record keeps its launcher PID without a
+		// recorded incarnation; while it is alive this may still be a start in
+		// progress, so it cannot be proved gone.
+		if (state.launcherPid !== undefined && pidAlive(state.launcherPid)) return false;
+		return true;
 	} catch {
 		return false;
 	} finally {
