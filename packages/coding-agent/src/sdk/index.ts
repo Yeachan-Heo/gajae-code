@@ -105,6 +105,7 @@ export type {
 	Q10ThinkingEffort,
 	Q10ThinkingMode,
 } from "./models";
+export { canDisableModelThinking as modelSupportsThinkingOff } from "./models";
 export * from "./notification-setup";
 export * from "./notification-setup-contract";
 export * from "./operator-controls";
