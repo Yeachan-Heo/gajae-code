@@ -1401,6 +1401,9 @@ function isAstraCodexVideoEndpoint(model: ApiModel<Api>, resolvedBaseUrl?: strin
  */
 export function modelSupportsSampledVideoFrames(model: ApiModel<Api> | null | undefined): boolean {
 	if (!model?.input.includes("image")) return false;
+	// Kiro wire messages carry images only on userInputMessage (max 4, 3.75 MB base64) and
+	// its tool results are text-only, so sampled video frames cannot be delivered reliably.
+	if (model.provider === "kiro" || model.api === "kiro-codewhisperer-stream") return false;
 	return model.output === undefined || model.output.includes("text");
 }
 

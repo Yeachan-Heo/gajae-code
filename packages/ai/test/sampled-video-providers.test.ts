@@ -1,4 +1,9 @@
 import { describe, expect, test } from "bun:test";
+import {
+	modelSupportsSampledVideoFrames,
+	modelSupportsVideoAttachments,
+	modelUsesSampledVideoFrames,
+} from "../src/model-thinking";
 import { getBundledModel } from "../src/models";
 import { resolveOpenAICompat } from "../src/openai-completions-compat";
 import { convertAnthropicMessages } from "../src/providers/anthropic";
@@ -144,6 +149,14 @@ describe("sampled video across provider wire formats", () => {
 		expect(raw).toContain("Sound was not included");
 		expect(raw).not.toMatch(/input_video_reference|video_read_call|data:audio/);
 		expect(raw).not.toMatch(/sourcePath|sourceIdentity|secret|codexPreview/);
+	});
+
+	test("Kiro routes do not advertise sampled video because its wire serializers drop frames", () => {
+		const model = getBundledModel("kiro", "claude-sonnet-4.5") as Model<"kiro-codewhisperer-stream">;
+		expect(model.input).toContain("image");
+		expect(modelSupportsSampledVideoFrames(model)).toBe(false);
+		expect(modelUsesSampledVideoFrames(model)).toBe(false);
+		expect(modelSupportsVideoAttachments(model)).toBe(false);
 	});
 
 	test("text-only models receive no sampled frames", () => {
