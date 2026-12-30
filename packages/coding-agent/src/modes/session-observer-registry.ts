@@ -184,8 +184,12 @@ export function projectLiveEvent(
 ): boolean {
 	if ((event.type === "message_start" || event.type === "message_update") && event.message.role === "assistant") {
 		session.liveMessage = event.message;
-	} else if ((event.type === "message_end" && event.message.role === "assistant") || event.type === "agent_end") {
+	} else if (event.type === "message_end") {
+		if (event.message.role === "assistant") session.liveMessage = undefined;
+		if (event.message.role === "toolResult") session.liveTools?.delete(event.message.toolCallId);
+	} else if (event.type === "agent_end") {
 		session.liveMessage = undefined;
+		session.liveTools?.clear();
 	} else if (event.type === "tool_execution_start" || event.type === "tool_execution_update") {
 		session.liveTools ??= new Map();
 		const tools = session.liveTools;
@@ -213,6 +217,5 @@ export function projectLiveEvent(
 		tools.set(event.toolCallId, tool);
 	} else if (event.type === "tool_execution_end") session.liveTools?.delete(event.toolCallId);
 	else return false;
-	if (event.type === "agent_end") session.liveTools?.clear();
 	return true;
 }

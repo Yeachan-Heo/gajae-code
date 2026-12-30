@@ -7,6 +7,7 @@ import {
 	CONFINED_SESSION_VERSION,
 	type HeaderPatchRecord,
 	isHeaderPatchRecord,
+	isSupportedSessionHeader,
 	parseStoredSessionEntries,
 	type StoredSessionPatchRecord,
 } from "./format";
@@ -77,6 +78,82 @@ export async function readSessionListPrefix(
 	} finally {
 		await handle.close();
 	}
+}
+
+/**
+ * Read only the bounded header of a transcript for retained-child reconciliation.
+ * Roster resolution needs id, cwd, and spawn provenance; it does not need recaps,
+ * title/starred patches, or message summaries, so this never walks the transcript.
+ */
+async function readRetainedSessionMetadataFromFile(
+	file: string,
+	storage: SessionStorageReader,
+): Promise<SessionMetadata | undefined> {
+	try {
+		let text = await storage.readTextPrefix(file, SESSION_LIST_PREFIX_BYTES);
+		let newline = text.indexOf("\n");
+		if (newline === -1 && Buffer.byteLength(text, "utf8") >= SESSION_LIST_PREFIX_BYTES) {
+			text = await storage.readTextPrefix(file, SESSION_LIST_HEADER_MAX_BYTES);
+			newline = text.indexOf("\n");
+			if (newline === -1 && Buffer.byteLength(text, "utf8") >= SESSION_LIST_HEADER_MAX_BYTES) return undefined;
+		}
+		const line = newline === -1 ? text : text.slice(0, newline);
+		if (!line) return undefined;
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(line);
+		} catch {
+			return undefined;
+		}
+		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
+		const header = parsed as Record<string, unknown>;
+		if (header.type !== "session" || typeof header.id !== "string" || !isSupportedSessionHeader(header))
+			return undefined;
+		const stats = storage.statSync(file);
+		if (!stats.isFile) return undefined;
+		const timestamp = typeof header.timestamp === "string" ? new Date(header.timestamp) : undefined;
+		const created = timestamp && !Number.isNaN(timestamp.getTime()) ? timestamp : stats.mtime;
+		const spawnProvenance = isSpawnRelationV1(header.spawnProvenance) ? header.spawnProvenance : undefined;
+		return {
+			path: file,
+			id: header.id as string,
+			cwd: typeof header.cwd === "string" ? header.cwd : "",
+			title: typeof header.title === "string" ? header.title : undefined,
+			starred: header.starred === true,
+			...(spawnProvenance === undefined ? {} : { spawnProvenance }),
+			created,
+			modified: stats.mtime,
+			messageCount: 0,
+			messageCountIsEstimate: true,
+			size: stats.size,
+			firstMessage: "",
+			allMessagesText: "",
+		};
+	} catch {
+		return undefined;
+	}
+}
+
+/** Inspect header-only retained transcript candidates without reading transcript bodies. */
+export async function readRetainedSessionMetadata(
+	files: readonly string[],
+	storage: SessionStorageReader = new FileSessionReader(),
+): Promise<SessionMetadata[]> {
+	const workerCount = getSessionListWorkerCount(files.length);
+	const worker = async (startIndex: number): Promise<SessionMetadata[]> => {
+		const sessions: SessionMetadata[] = [];
+		for (let i = startIndex; i < files.length; i += workerCount) {
+			const session = await readRetainedSessionMetadataFromFile(files[i]!, storage);
+			if (session) sessions.push(session);
+		}
+		return sessions;
+	};
+	const sessions =
+		workerCount === 1
+			? await worker(0)
+			: (await Promise.all(Array.from({ length: workerCount }, (_, index) => worker(index)))).flat();
+	sessions.sort((a, b) => b.modified.getTime() - a.modified.getTime());
+	return sessions;
 }
 
 export async function readSessionListTrailingPatches(
