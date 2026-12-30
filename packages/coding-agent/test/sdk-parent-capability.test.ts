@@ -15,6 +15,7 @@ import type { SdkFrame } from "../src/sdk/host/types";
 import {
 	credentialStoreFingerprint,
 	INHERITED_CONTEXT_INSTALL_V2,
+	INHERITED_PROJECT_PLUGIN_POLICY,
 	type InheritedContextV2,
 	isInheritedContextV1,
 	isInheritedContextV2,
@@ -23,7 +24,11 @@ import { trackTempDirs } from "./helpers/tracked-temp-dirs";
 
 const temporary = trackTempDirs();
 
-async function fixture(parentFrameSupported = true, negotiatedCapabilities?: readonly string[]) {
+async function fixture(
+	parentFrameSupported = true,
+	negotiatedCapabilities?: readonly string[],
+	disableProjectPlugins = false,
+) {
 	const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-capability-"));
 	const cwd = path.join(root, "workspace");
 	await fs.mkdir(cwd);
@@ -40,6 +45,7 @@ async function fixture(parentFrameSupported = true, negotiatedCapabilities?: rea
 		readOnly: false,
 		plan: false,
 		processExecution: true,
+		...(disableProjectPlugins ? { disableProjectPlugins: true as const } : {}),
 	};
 	const grant = await createParentCapabilityGrant(
 		"parent-session",
@@ -334,6 +340,47 @@ describe("private live parent enrollment", () => {
 			expect(
 				modern.clientHellos.some(
 					frame => Array.isArray(frame.capabilities) && frame.capabilities.includes(INHERITED_CONTEXT_INSTALL_V2),
+				),
+			).toBe(true);
+		} finally {
+			await modern.dispose();
+		}
+	});
+
+	it("rejects a project-plugin policy for peers that did not negotiate the extension", async () => {
+		for (const negotiated of [[], [INHERITED_CONTEXT_INSTALL_V2]] as const) {
+			const legacy = await fixture(true, negotiated, true);
+			try {
+				expect(
+					await verifyParentCapability(legacy.index, {
+						...legacy.input,
+						contextRequired: true,
+					}),
+				).toBeUndefined();
+				const result = legacy.responses.find(frame => frame.type === "parent_capability_verify_result");
+				expect(result).toMatchObject({ ok: false, error: "unsupported_project_plugin_policy" });
+				expect("context" in result!).toBe(false);
+				expect(JSON.stringify(legacy.responses)).not.toContain('"context"');
+				expect(JSON.stringify(legacy.responses)).not.toContain("disableProjectPlugins");
+			} finally {
+				await legacy.dispose();
+			}
+		}
+	});
+
+	it("delivers a project-plugin policy to a peer that negotiated the extension", async () => {
+		const modern = await fixture(true, [INHERITED_CONTEXT_INSTALL_V2, INHERITED_PROJECT_PLUGIN_POLICY], true);
+		try {
+			const verified = await verifyParentCapability(modern.index, {
+				...modern.input,
+				contextRequired: true,
+			});
+			expect(verified?.context && isInheritedContextV2(verified.context)).toBe(true);
+			expect(verified?.context?.disableProjectPlugins).toBe(true);
+			expect(
+				modern.clientHellos.some(
+					frame =>
+						Array.isArray(frame.capabilities) && frame.capabilities.includes(INHERITED_PROJECT_PLUGIN_POLICY),
 				),
 			).toBe(true);
 		} finally {

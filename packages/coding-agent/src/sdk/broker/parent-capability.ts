@@ -4,6 +4,7 @@ import * as path from "node:path";
 import {
 	INHERITED_CONTEXT_INSTALL_V1,
 	INHERITED_CONTEXT_INSTALL_V2,
+	INHERITED_PROJECT_PLUGIN_POLICY,
 	type InheritedContext,
 	inheritedContextForVersion,
 	isInheritedContext,
@@ -203,7 +204,11 @@ async function challengeHost(
 						JSON.stringify({
 							type: "hello",
 							protocolVersion: 3,
-							capabilities: [INHERITED_CONTEXT_INSTALL_V1, INHERITED_CONTEXT_INSTALL_V2],
+							capabilities: [
+								INHERITED_CONTEXT_INSTALL_V1,
+								INHERITED_CONTEXT_INSTALL_V2,
+								INHERITED_PROJECT_PLUGIN_POLICY,
+							],
 						}),
 					);
 					socket?.send(JSON.stringify({ type: "parent_capability_verify", id: input.nonce, ...input }));

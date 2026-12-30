@@ -44,6 +44,7 @@ import {
 import { createDefaultSdkHostModelResolver, type SdkHostModelResolver } from "../host/model-pin";
 import {
 	INHERITED_CONTEXT_INSTALL_V2,
+	INHERITED_PROJECT_PLUGIN_POLICY,
 	type InheritedContext,
 	inheritedContextForVersion,
 	inheritedContextFrame,
@@ -4497,6 +4498,9 @@ export class Broker {
 						sessionId: prep.childId,
 						pinned: pinnedRegistration,
 						frameWithCapabilities: (id, _row, capabilities) => {
+							if (context.disableProjectPlugins && !capabilities.has(INHERITED_PROJECT_PLUGIN_POLICY)) {
+								throw new Error("Unsupported inherited project plugin policy");
+							}
 							const childContext = inheritedContextForVersion(
 								{
 									...context,

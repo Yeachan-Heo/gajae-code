@@ -63,6 +63,8 @@ export function inheritedContextProcessExecution(activeToolNames: readonly strin
 
 export const INHERITED_CONTEXT_INSTALL_V1 = "inherited_context_install_v1";
 export const INHERITED_CONTEXT_INSTALL_V2 = "inherited_context_install_v2";
+/** Optional policy extension: legacy V1 and V2 validators reject unfamiliar fields. */
+export const INHERITED_PROJECT_PLUGIN_POLICY = "inherited_project_plugin_policy_v1";
 
 /** Remove tools a hosted child must never be authorized to execute. */
 export function filterInheritedContextTools(activeToolNames: readonly string[]): string[] {
