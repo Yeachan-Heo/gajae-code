@@ -757,7 +757,17 @@ function anthropicModelHasRealXHighEffort<TApi extends Api>(model: ApiModel<TApi
 	return false;
 }
 
+function isGeminiModelId(modelId: string): boolean {
+	const id = getCanonicalModelId(modelId).toLowerCase();
+	return id === "gemini" || id.startsWith("gemini-") || id.startsWith("gemini.") || id.startsWith("gemini_");
+}
+
 function applyGeneratedModelPolicy(model: ApiModel<Api>, parsedModel: ParsedModel): void {
+	if (isGeminiModelId(model.id) && !model.input.includes("video")) {
+		// All Gemini models accept video input on the Gemini API.
+		// https://ai.google.dev/gemini-api/docs/video-understanding
+		model.input = [...model.input, "video"];
+	}
 	if ((isAstraVideoEndpoint(model) || isAstraCodexVideoEndpoint(model)) && !model.input.includes("audio")) {
 		model.input = [...model.input, "audio"];
 	}
@@ -1357,6 +1367,64 @@ function isAstraVideoEndpoint(model: ApiModel<Api>, resolvedBaseUrl?: string): b
 	return true;
 }
 
+const GOOGLE_OFFICIAL_HOST = "generativelanguage.googleapis.com";
+const GOOGLE_OFFICIAL_API_PATH = "/v1beta";
+
+/** Exact official Google API endpoint. Any custom host, path, or credential redirect stays unverified. */
+function isOfficialGoogleApiBase(baseUrl: string | undefined): boolean {
+	const trimmed = baseUrl?.trim();
+	if (!trimmed) return true;
+	let url: URL | null;
+	try {
+		url = URL.parse(trimmed);
+	} catch {
+		return false;
+	}
+	if (
+		!url ||
+		url.protocol !== "https:" ||
+		url.host !== GOOGLE_OFFICIAL_HOST ||
+		url.username ||
+		url.password ||
+		url.search ||
+		url.hash
+	) {
+		return false;
+	}
+	return url.pathname.replace(/\/+$/, "") === GOOGLE_OFFICIAL_API_PATH;
+}
+
+/**
+ * Whether the catalog declares inline video input for this model.
+ * The capability alone never authorizes transmission on an unverified route.
+ */
+export function modelSupportsVideoInput(model: ApiModel<Api> | null | undefined): boolean {
+	return model?.input.includes("video") ?? false;
+}
+
+/**
+ * Inline video is verified only for Gemini on the official Google APIs:
+ * `google-generative-ai` (GenerateContent inlineData) and `google-interactions`
+ * (Interactions `type: "video"` content). Vertex AI stays on sampled frames because
+ * this route is not verified against an official video-input contract.
+ * https://ai.google.dev/gemini-api/docs/video-understanding
+ */
+export function modelSupportsInlineVideo(
+	model: ApiModel<Api> | null | undefined,
+	resolvedBaseUrl?: string,
+): boolean {
+	if (!modelSupportsVideoInput(model)) return false;
+	if (model.wireModelId !== undefined && model.wireModelId !== model.id) return false;
+	const verifiedRoute =
+		(model.provider === "google" && model.api === "google-generative-ai") ||
+		(model.provider === "google-ai-ultra" && model.api === "google-interactions");
+	if (!verifiedRoute) return false;
+	for (const baseUrl of [model.baseUrl, resolvedBaseUrl]) {
+		if (!isOfficialGoogleApiBase(baseUrl)) return false;
+	}
+	return true;
+}
+
 /** Check both catalog and resolved endpoint: credentials can redirect an otherwise official model. */
 export function modelSupportsVideoRead(model: ApiModel<Api> | null | undefined, resolvedBaseUrl?: string): boolean {
 	return (
@@ -1443,7 +1511,11 @@ export function modelUsesSampledVideoFrames(
 	resolvedBaseUrl?: string,
 	options?: SampledVideoFrameOptions,
 ): boolean {
-	return modelSupportsSampledVideoFrames(model, options) && !modelSupportsVideoRead(model, resolvedBaseUrl);
+	return (
+		modelSupportsSampledVideoFrames(model, options) &&
+		!modelSupportsVideoRead(model, resolvedBaseUrl) &&
+		!modelSupportsInlineVideo(model, resolvedBaseUrl)
+	);
 }
 
 /** Only verified Astra routes accept inline sound. Never infer support from an alias or an image capability. */
@@ -1456,7 +1528,11 @@ export function modelSupportsVideoAttachments(
 	model: ApiModel<Api> | null | undefined,
 	resolvedBaseUrl?: string,
 ): boolean {
-	return modelSupportsVideoRead(model, resolvedBaseUrl) || modelSupportsSampledVideoFrames(model);
+	return (
+		modelSupportsVideoRead(model, resolvedBaseUrl) ||
+		modelSupportsInlineVideo(model, resolvedBaseUrl) ||
+		modelSupportsSampledVideoFrames(model)
+	);
 }
 
 /** The endpoints whose operators ship the experimental persistent contract. */

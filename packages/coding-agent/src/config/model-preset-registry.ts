@@ -456,9 +456,9 @@ const RegistryPresetSchema = z
 		api: z.string().min(1).max(128).regex(PROFILE_ID_PATTERN),
 		reasoning: z.boolean(),
 		input: z
-			.array(z.enum(["text", "image", "audio"]))
+			.array(z.enum(["text", "image", "audio", "video"]))
 			.min(1)
-			.max(3)
+			.max(4)
 			.refine(values => new Set(values).size === values.length, "Expected unique input modalities."),
 		output: z
 			.array(z.enum(["text", "image"]))

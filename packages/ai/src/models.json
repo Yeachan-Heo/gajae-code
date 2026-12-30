@@ -6943,7 +6943,8 @@
       "id": "google/gemini-2.5-pro",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 2.5 Pro",
@@ -11640,7 +11641,8 @@
       "id": "gemini-3-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 3 Flash",
@@ -11665,7 +11667,8 @@
       "id": "gemini-3-pro",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 3 Pro",
@@ -11694,7 +11697,8 @@
       "id": "gemini-3.1-pro",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 3.1 Pro Preview",
@@ -11723,7 +11727,8 @@
       "id": "gemini-3.5-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 3.5 Flash",
@@ -11747,7 +11752,8 @@
       },
       "id": "gemini-3.6-flash-high",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 3.6 Flash",
@@ -11766,7 +11772,8 @@
       },
       "id": "gemini-3.6-flash-low",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 3.6 Flash Low",
@@ -11785,7 +11792,8 @@
       },
       "id": "gemini-3.6-flash-medium",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 3.6 Flash Medium",
@@ -11804,7 +11812,8 @@
       },
       "id": "gemini-3.6-flash-minimal",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 3.6 Flash Minimal",
@@ -11823,7 +11832,8 @@
       },
       "id": "gemini-3.7-flash-high",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 3.7 Flash",
@@ -11842,7 +11852,8 @@
       },
       "id": "gemini-3.7-flash-low",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 3.7 Flash Low",
@@ -11861,7 +11872,8 @@
       },
       "id": "gemini-3.7-flash-medium",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 3.7 Flash Medium",
@@ -16641,7 +16653,8 @@
       "id": "gemini-2.5-pro",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 2.5 Pro",
@@ -16669,7 +16682,8 @@
       "id": "gemini-3-flash-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 3 Flash Preview",
@@ -16697,7 +16711,8 @@
       "id": "gemini-3-pro-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 3 Pro Preview",
@@ -16725,7 +16740,8 @@
       "id": "gemini-3.1-pro-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 3.1 Pro Preview",
@@ -16753,7 +16769,8 @@
       "id": "gemini-3.5-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 3.5 Flash",
@@ -16781,7 +16798,8 @@
       "id": "gemini-3.6-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 3.6 Flash",
@@ -16809,7 +16827,8 @@
       "id": "gemini-3.7-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 3.7 Flash",
@@ -16837,7 +16856,8 @@
       "id": "gemini-3.8-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 3.8 Flash",
@@ -16865,7 +16885,8 @@
       "id": "gemini-4-argon",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 4 Argon",
@@ -18321,7 +18342,8 @@
       "id": "gemini-1.5-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 8192,
       "name": "Gemini 1.5 Flash",
@@ -18341,7 +18363,8 @@
       "id": "gemini-1.5-flash-8b",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 8192,
       "name": "Gemini 1.5 Flash-8B",
@@ -18361,7 +18384,8 @@
       "id": "gemini-1.5-pro",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 8192,
       "name": "Gemini 1.5 Pro",
@@ -18381,7 +18405,8 @@
       "id": "gemini-2.0-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 8192,
       "name": "Gemini 2.0 Flash",
@@ -18401,7 +18426,8 @@
       "id": "gemini-2.0-flash-lite",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 8192,
       "name": "Gemini 2.0 Flash-Lite",
@@ -18421,7 +18447,8 @@
       "id": "gemini-2.5-computer-use-preview-10-2025",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 2.5 Computer Use Preview 10-2025",
@@ -18446,7 +18473,8 @@
       "id": "gemini-2.5-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 2.5 Flash",
@@ -18471,7 +18499,8 @@
       "id": "gemini-2.5-flash-lite",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 2.5 Flash-Lite",
@@ -18496,7 +18525,8 @@
       "id": "gemini-2.5-flash-lite-preview-06-17",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 2.5 Flash Lite Preview 06-17",
@@ -18521,7 +18551,8 @@
       "id": "gemini-2.5-flash-lite-preview-09-2025",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 2.5 Flash Lite Preview 09-25",
@@ -18546,7 +18577,8 @@
       "id": "gemini-2.5-flash-preview-04-17",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 2.5 Flash Preview 04-17",
@@ -18571,7 +18603,8 @@
       "id": "gemini-2.5-flash-preview-05-20",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 2.5 Flash Preview 05-20",
@@ -18596,7 +18629,8 @@
       "id": "gemini-2.5-flash-preview-09-2025",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 2.5 Flash Preview 09-25",
@@ -18621,7 +18655,8 @@
       "id": "gemini-2.5-pro",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 2.5 Pro",
@@ -18646,7 +18681,8 @@
       "id": "gemini-2.5-pro-preview-05-06",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 2.5 Pro Preview 05-06",
@@ -18671,7 +18707,8 @@
       "id": "gemini-2.5-pro-preview-06-05",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 2.5 Pro Preview 06-05",
@@ -18696,7 +18733,8 @@
       "id": "gemini-3-flash-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 3 Flash Preview",
@@ -18721,7 +18759,8 @@
       "id": "gemini-3-pro-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 3 Pro Preview",
@@ -18750,7 +18789,8 @@
       "id": "gemini-3.1-flash-lite",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 3.1 Flash Lite",
@@ -18775,7 +18815,8 @@
       "id": "gemini-3.1-flash-lite-image",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 4096,
       "name": "Nano Banana 2 Lite",
@@ -18800,7 +18841,8 @@
       "id": "gemini-3.1-flash-lite-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 3.1 Flash Lite Preview",
@@ -18825,7 +18867,8 @@
       "id": "gemini-3.1-flash-live-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 3.1 Flash Live Preview",
@@ -18850,7 +18893,8 @@
       "id": "gemini-3.1-pro-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 3.1 Pro Preview",
@@ -18879,7 +18923,8 @@
       "id": "gemini-3.1-pro-preview-customtools",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 3.1 Pro Preview Custom Tools",
@@ -18908,7 +18953,8 @@
       "id": "gemini-3.5-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 3.5 Flash",
@@ -18933,7 +18979,8 @@
       "id": "gemini-3.5-flash-lite",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 3.5 Flash Lite",
@@ -18958,7 +19005,8 @@
       "id": "gemini-3.6-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 3.6 Flash",
@@ -18983,7 +19031,8 @@
       "id": "gemini-3.7-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 3.7 Flash",
@@ -19008,7 +19057,8 @@
       "id": "gemini-3.8-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 3.8 Flash",
@@ -19033,7 +19083,8 @@
       "id": "gemini-4-argon",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 4 Argon",
@@ -19058,7 +19109,8 @@
       "id": "gemini-4-carbon",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 32768,
       "name": "Gemini 4 Carbon",
@@ -19086,7 +19138,8 @@
       "id": "gemini-flash-latest",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini Flash Latest",
@@ -19111,7 +19164,8 @@
       "id": "gemini-flash-lite-latest",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini Flash-Lite Latest",
@@ -19136,7 +19190,8 @@
       "id": "gemini-live-2.5-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 8000,
       "name": "Gemini Live 2.5 Flash",
@@ -19160,7 +19215,8 @@
       },
       "id": "gemini-live-2.5-flash-preview-native-audio",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini Live 2.5 Flash Preview Native Audio",
@@ -19185,7 +19241,8 @@
       "id": "gemini-robotics-er-1.6-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini Robotics-ER 1.6 Preview",
@@ -19357,7 +19414,8 @@
       "id": "gemini-3.5-flash-lite",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 3.5 Flash-Lite",
@@ -19382,7 +19440,8 @@
       "id": "gemini-4-carbon",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 4 Carbon",
@@ -19407,7 +19466,8 @@
       "id": "gemini-4-hydrogen",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 4 Hydrogen",
@@ -19432,7 +19492,8 @@
       "id": "gemini-4-neon",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 4 Neon",
@@ -19459,7 +19520,8 @@
       "id": "gemini-1.5-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 8192,
       "name": "Gemini 1.5 Flash",
@@ -19479,7 +19541,8 @@
       "id": "gemini-1.5-flash-8b",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 8192,
       "name": "Gemini 1.5 Flash-8B",
@@ -19499,7 +19562,8 @@
       "id": "gemini-1.5-pro",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 8192,
       "name": "Gemini 1.5 Pro",
@@ -19519,7 +19583,8 @@
       "id": "gemini-2.0-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 8192,
       "name": "Gemini 2.0 Flash",
@@ -19539,7 +19604,8 @@
       "id": "gemini-2.0-flash-lite",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 8192,
       "name": "Gemini 2.0 Flash-Lite",
@@ -19559,7 +19625,8 @@
       "id": "gemini-2.5-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 2.5 Flash",
@@ -19584,7 +19651,8 @@
       "id": "gemini-2.5-flash-lite",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 2.5 Flash-Lite",
@@ -19609,7 +19677,8 @@
       "id": "gemini-2.5-flash-lite-preview-09-2025",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 2.5 Flash Lite Preview 09-25",
@@ -19634,7 +19703,8 @@
       "id": "gemini-2.5-pro",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 2.5 Pro",
@@ -19659,7 +19729,8 @@
       "id": "gemini-3-flash-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 3 Flash Preview",
@@ -19684,7 +19755,8 @@
       "id": "gemini-3-pro-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 3 Pro Preview",
@@ -19713,7 +19785,8 @@
       "id": "gemini-3.1-pro-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 3.1 Pro Preview",
@@ -19742,7 +19815,8 @@
       "id": "gemini-3.1-pro-preview-customtools",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 3.1 Pro Preview Custom Tools",
@@ -19771,7 +19845,8 @@
       "id": "gemini-4-carbon",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 4 Carbon",
@@ -23166,7 +23241,8 @@
       },
       "id": "google/gemini-2.0-flash-001",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "Google: Gemini 2.0 Flash (retires Jun 1)",
@@ -23185,7 +23261,8 @@
       },
       "id": "google/gemini-2.0-flash-lite-001",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "Google: Gemini 2.0 Flash Lite (retires Jun 1)",
@@ -23205,7 +23282,8 @@
       "id": "google/gemini-2.5-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65535,
       "name": "Google: Gemini 2.5 Flash (retires Oct 20)",
@@ -23230,7 +23308,8 @@
       "id": "google/gemini-2.5-flash-image",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 8192,
       "name": "Google: Nano Banana (Gemini 2.5 Flash Image)",
@@ -23250,7 +23329,8 @@
       "id": "google/gemini-2.5-flash-lite",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65535,
       "name": "Google: Gemini 2.5 Flash Lite (retires Oct 20)",
@@ -23274,7 +23354,8 @@
       },
       "id": "google/gemini-2.5-flash-lite-preview-09-2025",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "Google: Gemini 2.5 Flash Lite Preview 09-2025",
@@ -23294,7 +23375,8 @@
       "id": "google/gemini-2.5-pro",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini 2.5 Pro (retires Oct 20)",
@@ -23319,7 +23401,8 @@
       "id": "google/gemini-2.5-pro-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini 2.5 Pro Preview 06-05",
@@ -23343,7 +23426,8 @@
       },
       "id": "google/gemini-2.5-pro-preview-05-06",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "Google: Gemini 2.5 Pro Preview 05-06",
@@ -23363,7 +23447,8 @@
       "id": "google/gemini-3-flash-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini 3 Flash Preview",
@@ -23388,7 +23473,8 @@
       "id": "google/gemini-3-pro-image",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 32768,
       "name": "Google: Nano Banana Pro (Gemini 3 Pro Image)",
@@ -23417,7 +23503,8 @@
       "id": "google/gemini-3-pro-image-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 32768,
       "name": "Google: Nano Banana Pro (Gemini 3 Pro Image Preview)",
@@ -23446,7 +23533,8 @@
       "id": "google/gemini-3-pro-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 3 Pro Preview",
@@ -23475,7 +23563,8 @@
       "id": "google/gemini-3.1-flash-image",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 32768,
       "name": "Google: Nano Banana 2 (Gemini 3.1 Flash Image)",
@@ -23500,7 +23589,8 @@
       "id": "google/gemini-3.1-flash-image-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 58982,
       "name": "Google: Nano Banana 2 (Gemini 3.1 Flash Image Preview)",
@@ -23525,7 +23615,8 @@
       "id": "google/gemini-3.1-flash-lite",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini 3.1 Flash Lite",
@@ -23550,7 +23641,8 @@
       "id": "google/gemini-3.1-flash-lite-image",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 58982,
       "name": "Google: Nano Banana 2 Lite (Gemini 3.1 Flash Lite Image)",
@@ -23575,7 +23667,8 @@
       "id": "google/gemini-3.1-flash-lite-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini 3.1 Flash Lite Preview",
@@ -23600,7 +23693,8 @@
       "id": "google/gemini-3.1-pro-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini 3.1 Pro Preview",
@@ -23629,7 +23723,8 @@
       "id": "google/gemini-3.1-pro-preview-customtools",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini 3.1 Pro Preview Custom Tools",
@@ -23658,7 +23753,8 @@
       "id": "google/gemini-3.5-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini 3.5 Flash",
@@ -23683,7 +23779,8 @@
       "id": "google/gemini-3.5-flash-lite",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini 3.5 Flash Lite",
@@ -23708,7 +23805,8 @@
       "id": "google/gemini-3.6-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini 3.6 Flash",
@@ -23733,7 +23831,8 @@
       "id": "google/gemini-3.7-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini 3.7 Flash",
@@ -23758,7 +23857,8 @@
       "id": "google/gemini-3.8-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini 3.8 Flash (50% off)",
@@ -23783,7 +23883,8 @@
       "id": "google/gemini-4-argon",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini 4 Argon (50% off)",
@@ -33549,7 +33650,8 @@
       "id": "~google/gemini-flash-latest",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini Flash Latest",
@@ -33574,7 +33676,8 @@
       "id": "~google/gemini-pro-latest",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini Pro Latest",
@@ -41849,7 +41952,8 @@
       },
       "id": "gemini-2.0-flash-001",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "gemini-2.0-flash-001",
@@ -41869,7 +41973,8 @@
       "id": "gemini-2.0-flash-lite",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 8192,
       "name": "Gemini 2.0 Flash-Lite",
@@ -41888,7 +41993,8 @@
       },
       "id": "gemini-2.0-flash-thinking-exp-01-21",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "gemini-2.0-flash-thinking-exp-01-21",
@@ -41907,7 +42013,8 @@
       },
       "id": "gemini-2.0-flash-thinking-exp-1219",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "gemini-2.0-flash-thinking-exp-1219",
@@ -41926,7 +42033,8 @@
       },
       "id": "gemini-2.0-pro-exp-02-05",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "gemini-2.0-pro-exp-02-05",
@@ -41945,7 +42053,8 @@
       },
       "id": "gemini-2.0-pro-reasoner",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "gemini-2.0-pro-reasoner",
@@ -41965,7 +42074,8 @@
       "id": "gemini-2.5-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 2.5 Flash",
@@ -41985,7 +42095,8 @@
       "id": "gemini-2.5-flash-lite",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 2.5 Flash-Lite",
@@ -42004,7 +42115,8 @@
       },
       "id": "gemini-2.5-flash-lite-preview-06-17",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "gemini-2.5-flash-lite-preview-06-17",
@@ -42023,7 +42135,8 @@
       },
       "id": "gemini-2.5-flash-lite-preview-09-2025",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "gemini-2.5-flash-lite-preview-09-2025",
@@ -42042,7 +42155,8 @@
       },
       "id": "gemini-2.5-flash-lite-preview-09-2025-thinking",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "gemini-2.5-flash-lite-preview-09-2025-thinking",
@@ -42061,7 +42175,8 @@
       },
       "id": "gemini-2.5-flash-nothinking",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "gemini-2.5-flash-nothinking",
@@ -42080,7 +42195,8 @@
       },
       "id": "gemini-2.5-flash-preview-04-17",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "gemini-2.5-flash-preview-04-17",
@@ -42099,7 +42215,8 @@
       },
       "id": "gemini-2.5-flash-preview-05-20",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "gemini-2.5-flash-preview-05-20",
@@ -42118,7 +42235,8 @@
       },
       "id": "gemini-2.5-flash-preview-09-2025",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "gemini-2.5-flash-preview-09-2025",
@@ -42137,7 +42255,8 @@
       },
       "id": "gemini-2.5-flash-preview-09-2025-thinking",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "gemini-2.5-flash-preview-09-2025-thinking",
@@ -42157,7 +42276,8 @@
       "id": "gemini-2.5-pro",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 2.5 Pro",
@@ -42176,7 +42296,8 @@
       },
       "id": "gemini-2.5-pro-exp-03-25",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "gemini-2.5-pro-exp-03-25",
@@ -42195,7 +42316,8 @@
       },
       "id": "gemini-2.5-pro-preview-03-25",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "gemini-2.5-pro-preview-03-25",
@@ -42214,7 +42336,8 @@
       },
       "id": "gemini-2.5-pro-preview-05-06",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "gemini-2.5-pro-preview-05-06",
@@ -42233,7 +42356,8 @@
       },
       "id": "gemini-2.5-pro-preview-06-05",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "gemini-2.5-pro-preview-06-05",
@@ -42253,7 +42377,8 @@
       "id": "gemini-3-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 3 Flash",
@@ -42273,7 +42398,8 @@
       "id": "gemini-3-flash-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 3 Flash Preview",
@@ -42293,7 +42419,8 @@
       "id": "gemini-3-pro",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 3 Pro",
@@ -42313,7 +42440,8 @@
       "id": "gemini-3-pro-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 3 Pro Preview",
@@ -42332,7 +42460,8 @@
       },
       "id": "gemini-3-pro-preview-thinking",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "gemini-3-pro-preview-thinking",
@@ -42351,7 +42480,8 @@
       },
       "id": "gemini-exp-1206",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "gemini-exp-1206",
@@ -42884,7 +43014,8 @@
       },
       "id": "google/gemini-2.0-flash",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "google/gemini-2.0-flash",
@@ -42903,7 +43034,8 @@
       },
       "id": "google/gemini-2.0-flash-lite-001",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "google/gemini-2.0-flash-lite-001",
@@ -42923,7 +43055,8 @@
       "id": "google/gemini-2.5-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 2.5 Flash",
@@ -42943,7 +43076,8 @@
       "id": "google/gemini-2.5-flash-lite",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 2.5 Flash Lite",
@@ -42963,7 +43097,8 @@
       "id": "google/gemini-2.5-pro",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 2.5 Pro",
@@ -42983,7 +43118,8 @@
       "id": "google/gemini-3-flash-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 3 Flash Preview",
@@ -43002,7 +43138,8 @@
       },
       "id": "google/gemini-3-flash-preview-thinking",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "google/gemini-3-flash-preview-thinking",
@@ -43021,7 +43158,8 @@
       },
       "id": "google/gemini-3-pro-image-preview",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "google/gemini-3-pro-image-preview",
@@ -43040,7 +43178,8 @@
       },
       "id": "google/gemini-3-pro-preview",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "google/gemini-3-pro-preview",
@@ -43060,7 +43199,8 @@
       "id": "google/gemini-3.1-flash-lite-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65530,
       "name": "Gemini 3.1 Flash Lite Preview",
@@ -43080,7 +43220,8 @@
       "id": "google/gemini-3.1-pro-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 3.1 Pro Preview",
@@ -43099,7 +43240,8 @@
       },
       "id": "google/gemini-3.1-pro-preview-customtools",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "google/gemini-3.1-pro-preview-customtools",
@@ -43118,7 +43260,8 @@
       },
       "id": "google/gemini-3.1-pro-preview-high",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "google/gemini-3.1-pro-preview-high",
@@ -43137,7 +43280,8 @@
       },
       "id": "google/gemini-3.1-pro-preview-low",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "google/gemini-3.1-pro-preview-low",
@@ -43156,7 +43300,8 @@
       },
       "id": "google/gemini-flash-1.5",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "google/gemini-flash-1.5",
@@ -43175,7 +43320,8 @@
       },
       "id": "google/gemini-flash-latest",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "google/gemini-flash-latest",
@@ -43194,7 +43340,8 @@
       },
       "id": "google/gemini-flash-lite-latest",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "google/gemini-flash-lite-latest",
@@ -43213,7 +43360,8 @@
       },
       "id": "google/gemini-pro-latest",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "google/gemini-pro-latest",
@@ -58951,7 +59099,8 @@
       },
       "id": "gemini-2.0-flash-001",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "gemini-2.0-flash-001",
@@ -58971,7 +59120,8 @@
       "id": "gemini-2.0-flash-lite",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 8192,
       "name": "Gemini 2.0 Flash-Lite",
@@ -58990,7 +59140,8 @@
       },
       "id": "gemini-2.0-flash-thinking-exp-01-21",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "gemini-2.0-flash-thinking-exp-01-21",
@@ -59009,7 +59160,8 @@
       },
       "id": "gemini-2.0-flash-thinking-exp-1219",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "gemini-2.0-flash-thinking-exp-1219",
@@ -59028,7 +59180,8 @@
       },
       "id": "gemini-2.0-pro-exp-02-05",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "gemini-2.0-pro-exp-02-05",
@@ -59047,7 +59200,8 @@
       },
       "id": "gemini-2.0-pro-reasoner",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "gemini-2.0-pro-reasoner",
@@ -59067,7 +59221,8 @@
       "id": "gemini-2.5-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 2.5 Flash",
@@ -59092,7 +59247,8 @@
       "id": "gemini-2.5-flash-lite",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 2.5 Flash-Lite",
@@ -59117,7 +59273,8 @@
       "id": "gemini-2.5-flash-lite-preview-06-17",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 2.5 Flash Lite Preview 06-17",
@@ -59142,7 +59299,8 @@
       "id": "gemini-2.5-flash-lite-preview-09-2025",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 2.5 Flash Lite Preview 09-25",
@@ -59166,7 +59324,8 @@
       },
       "id": "gemini-2.5-flash-lite-preview-09-2025-thinking",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "gemini-2.5-flash-lite-preview-09-2025-thinking",
@@ -59185,7 +59344,8 @@
       },
       "id": "gemini-2.5-flash-nothinking",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "gemini-2.5-flash-nothinking",
@@ -59205,7 +59365,8 @@
       "id": "gemini-2.5-flash-preview-04-17",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 2.5 Flash Preview 04-17",
@@ -59230,7 +59391,8 @@
       "id": "gemini-2.5-flash-preview-05-20",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 2.5 Flash Preview 05-20",
@@ -59255,7 +59417,8 @@
       "id": "gemini-2.5-flash-preview-09-2025",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 2.5 Flash Preview 09-25",
@@ -59279,7 +59442,8 @@
       },
       "id": "gemini-2.5-flash-preview-09-2025-thinking",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "gemini-2.5-flash-preview-09-2025-thinking",
@@ -59307,7 +59471,8 @@
       "id": "gemini-2.5-pro",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 2.5 Pro",
@@ -59326,7 +59491,8 @@
       },
       "id": "gemini-2.5-pro-exp-03-25",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "gemini-2.5-pro-exp-03-25",
@@ -59345,7 +59511,8 @@
       },
       "id": "gemini-2.5-pro-preview-03-25",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "gemini-2.5-pro-preview-03-25",
@@ -59365,7 +59532,8 @@
       "id": "gemini-2.5-pro-preview-05-06",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 2.5 Pro Preview 05-06",
@@ -59390,7 +59558,8 @@
       "id": "gemini-2.5-pro-preview-06-05",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 2.5 Pro Preview 06-05",
@@ -59418,7 +59587,8 @@
       "id": "gemini-3-pro-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 3 Pro Preview",
@@ -59446,7 +59616,8 @@
       },
       "id": "gemini-3-pro-preview-thinking",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "gemini-3-pro-preview-thinking",
@@ -59465,7 +59636,8 @@
       },
       "id": "gemini-exp-1206",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "gemini-exp-1206",
@@ -59846,7 +60018,8 @@
       "id": "google/gemini-3-flash-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 3 Flash Preview",
@@ -59870,7 +60043,8 @@
       },
       "id": "google/gemini-3-flash-preview-thinking",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "google/gemini-3-flash-preview-thinking",
@@ -59890,7 +60064,8 @@
       "id": "google/gemini-3.1-flash-lite",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 3.1 Flash Lite",
@@ -59915,7 +60090,8 @@
       "id": "google/gemini-3.1-flash-lite-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65530,
       "name": "Gemini 3.1 Flash Lite Preview",
@@ -59935,7 +60111,8 @@
       "id": "google/gemini-3.1-pro-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 3.1 Pro Preview",
@@ -59964,7 +60141,8 @@
       "id": "google/gemini-3.1-pro-preview-customtools",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini 3.1 Pro Preview Custom Tools",
@@ -59992,7 +60170,8 @@
       },
       "id": "google/gemini-3.1-pro-preview-high",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "google/gemini-3.1-pro-preview-high",
@@ -60011,7 +60190,8 @@
       },
       "id": "google/gemini-3.1-pro-preview-low",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "google/gemini-3.1-pro-preview-low",
@@ -60031,7 +60211,8 @@
       "id": "google/gemini-3.5-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 3.5 Flash",
@@ -60055,7 +60236,8 @@
       },
       "id": "google/gemini-3.5-flash-thinking",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "google/gemini-3.5-flash-thinking",
@@ -60074,7 +60256,8 @@
       },
       "id": "google/gemini-flash-1.5",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "google/gemini-flash-1.5",
@@ -60093,7 +60276,8 @@
       },
       "id": "google/gemini-flash-latest",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "google/gemini-flash-latest",
@@ -60112,7 +60296,8 @@
       },
       "id": "google/gemini-flash-lite-latest",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "google/gemini-flash-lite-latest",
@@ -60131,7 +60316,8 @@
       },
       "id": "google/gemini-pro-latest",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "google/gemini-pro-latest",
@@ -72486,7 +72672,8 @@
       "reasoning": true,
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "cost": {
         "input": 4,
@@ -73276,7 +73463,8 @@
       "id": "gemini-3-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 3 Flash",
@@ -73301,7 +73489,8 @@
       "id": "gemini-3-pro",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 3 Pro",
@@ -73330,7 +73519,8 @@
       "id": "gemini-3.1-pro",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 3.1 Pro Preview",
@@ -73359,7 +73549,8 @@
       "id": "gemini-3.5-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 3.5 Flash",
@@ -73384,7 +73575,8 @@
       "id": "gemini-3.5-flash-lite",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 3.5 Flash Lite",
@@ -73409,7 +73601,8 @@
       "id": "gemini-3.6-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 3.6 Flash",
@@ -73434,7 +73627,8 @@
       "id": "gemini-3.7-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 3.7 Flash",
@@ -73459,7 +73653,8 @@
       "id": "gemini-3.8-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 3.8 Flash",
@@ -73484,7 +73679,8 @@
       "id": "gemini-4-argon",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 4 Argon",
@@ -75457,7 +75653,8 @@
       "id": "google/gemini-2.5-pro",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 2.5 Pro",
@@ -77782,7 +77979,8 @@
       "id": "google/gemini-2.0-flash-001",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 8192,
       "name": "Google: Gemini 2.0 Flash",
@@ -77802,7 +78000,8 @@
       "id": "google/gemini-2.0-flash-lite-001",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 8192,
       "name": "Google: Gemini 2.0 Flash Lite",
@@ -77822,7 +78021,8 @@
       "id": "google/gemini-2.5-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65535,
       "name": "Google: Gemini 2.5 Flash",
@@ -77847,7 +78047,8 @@
       "id": "google/gemini-2.5-flash-lite",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65535,
       "name": "Google: Gemini 2.5 Flash Lite",
@@ -77872,7 +78073,8 @@
       "id": "google/gemini-2.5-flash-lite-preview-09-2025",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65535,
       "name": "Google: Gemini 2.5 Flash Lite Preview 09-2025",
@@ -77897,7 +78099,8 @@
       "id": "google/gemini-2.5-flash-lite:batch",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65535,
       "name": "Google: Gemini 2.5 Flash Lite (batch)",
@@ -77922,7 +78125,8 @@
       "id": "google/gemini-2.5-flash-preview-09-2025",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini 2.5 Flash Preview 09-2025",
@@ -77947,7 +78151,8 @@
       "id": "google/gemini-2.5-flash:batch",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65535,
       "name": "Google: Gemini 2.5 Flash (batch)",
@@ -77972,7 +78177,8 @@
       "id": "google/gemini-2.5-pro",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini 2.5 Pro",
@@ -77997,7 +78203,8 @@
       "id": "google/gemini-2.5-pro-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini 2.5 Pro Preview 06-05",
@@ -78022,7 +78229,8 @@
       "id": "google/gemini-2.5-pro-preview-05-06",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65535,
       "name": "Google: Gemini 2.5 Pro Preview 05-06",
@@ -78047,7 +78255,8 @@
       "id": "google/gemini-2.5-pro:batch",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini 2.5 Pro (batch)",
@@ -78072,7 +78281,8 @@
       "id": "google/gemini-3-flash-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini 3 Flash Preview",
@@ -78097,7 +78307,8 @@
       "id": "google/gemini-3-flash-preview:batch",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini 3 Flash Preview (batch)",
@@ -78122,7 +78333,8 @@
       "id": "google/gemini-3-pro-image",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 32768,
       "name": "Google: Nano Banana Pro (Gemini 3 Pro Image)",
@@ -78151,7 +78363,8 @@
       "id": "google/gemini-3-pro-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 3 Pro Preview",
@@ -78180,7 +78393,8 @@
       "id": "google/gemini-3.1-flash-lite",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini 3.1 Flash Lite",
@@ -78205,7 +78419,8 @@
       "id": "google/gemini-3.1-flash-lite-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini 3.1 Flash Lite Preview",
@@ -78230,7 +78445,8 @@
       "id": "google/gemini-3.1-flash-lite:batch",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini 3.1 Flash Lite (batch)",
@@ -78255,7 +78471,8 @@
       "id": "google/gemini-3.1-pro-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini 3.1 Pro Preview",
@@ -78284,7 +78501,8 @@
       "id": "google/gemini-3.1-pro-preview-customtools",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini 3.1 Pro Preview Custom Tools",
@@ -78313,7 +78531,8 @@
       "id": "google/gemini-3.1-pro-preview:batch",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini 3.1 Pro Preview (batch)",
@@ -78342,7 +78561,8 @@
       "id": "google/gemini-3.5-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini 3.5 Flash",
@@ -78367,7 +78587,8 @@
       "id": "google/gemini-3.5-flash-lite",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini 3.5 Flash Lite",
@@ -78392,7 +78613,8 @@
       "id": "google/gemini-3.5-flash-lite:batch",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini 3.5 Flash Lite (batch)",
@@ -78417,7 +78639,8 @@
       "id": "google/gemini-3.5-flash:batch",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini 3.5 Flash (batch)",
@@ -78442,7 +78665,8 @@
       "id": "google/gemini-3.6-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini 3.6 Flash",
@@ -78467,7 +78691,8 @@
       "id": "google/gemini-3.6-flash:batch",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini 3.6 Flash (batch)",
@@ -78492,7 +78717,8 @@
       "id": "google/gemini-3.7-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini 3.7 Flash",
@@ -78517,7 +78743,8 @@
       "id": "google/gemini-3.7-flash:batch",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini 3.7 Flash (batch)",
@@ -78542,7 +78769,8 @@
       "id": "google/gemini-3.8-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini 3.8 Flash",
@@ -78567,7 +78795,8 @@
       "id": "google/gemini-3.8-flash:batch",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini 3.8 Flash (batch)",
@@ -78592,7 +78821,8 @@
       "id": "google/gemini-4-argon",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini 4 Argon",
@@ -78617,7 +78847,8 @@
       "id": "google/gemini-4-argon:batch",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini 4 Argon (batch)",
@@ -88463,7 +88694,8 @@
       "id": "~google/gemini-flash-latest",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini Flash Latest",
@@ -88488,7 +88720,8 @@
       "id": "~google/gemini-pro-latest",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Google: Gemini Pro Latest",
@@ -90828,7 +91061,8 @@
       },
       "id": "gemini-3-1-pro-preview",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "gemini-3-1-pro-preview",
@@ -90850,7 +91084,8 @@
       },
       "id": "gemini-3-5-flash",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "gemini-3-5-flash",
@@ -90872,7 +91107,8 @@
       },
       "id": "gemini-3-5-flash-lite",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "gemini-3-5-flash-lite",
@@ -90894,7 +91130,8 @@
       },
       "id": "gemini-3-6-flash",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "gemini-3-6-flash",
@@ -90916,7 +91153,8 @@
       },
       "id": "gemini-3-7-flash",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "gemini-3-7-flash",
@@ -90938,7 +91176,8 @@
       },
       "id": "gemini-3-8-flash",
       "input": [
-        "text"
+        "text",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "gemini-3-8-flash",
@@ -90961,7 +91200,8 @@
       "id": "gemini-3-flash-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 3 Flash Preview",
@@ -90989,7 +91229,8 @@
       "id": "gemini-3-pro-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 3 Pro Preview",
@@ -95386,7 +95627,8 @@
       "id": "google/gemini-2.0-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 8192,
       "name": "Gemini 2.0 Flash",
@@ -95406,7 +95648,8 @@
       "id": "google/gemini-2.0-flash-lite",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 8192,
       "name": "Gemini 2.0 Flash Lite",
@@ -95426,7 +95669,8 @@
       "id": "google/gemini-2.5-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65535,
       "name": "Gemini 2.5 Flash",
@@ -95451,7 +95695,8 @@
       "id": "google/gemini-2.5-flash-lite",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65535,
       "name": "Gemini 2.5 Flash Lite",
@@ -95476,7 +95721,8 @@
       "id": "google/gemini-2.5-flash-lite-preview-09-2025",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 2.5 Flash Lite Preview 09-2025",
@@ -95501,7 +95747,8 @@
       "id": "google/gemini-2.5-flash-preview-09-2025",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 2.5 Flash Preview 09-2025",
@@ -95526,7 +95773,8 @@
       "id": "google/gemini-2.5-pro",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65535,
       "name": "Gemini 2.5 Pro",
@@ -95551,7 +95799,8 @@
       "id": "google/gemini-3-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65000,
       "name": "Gemini 3 Flash",
@@ -95576,7 +95825,8 @@
       "id": "google/gemini-3-pro-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 3 Pro Preview",
@@ -95605,7 +95855,8 @@
       "id": "google/gemini-3.1-flash-lite",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65000,
       "name": "Gemini 3.1 Flash Lite",
@@ -95630,7 +95881,8 @@
       "id": "google/gemini-3.1-flash-lite-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65000,
       "name": "Gemini 3.1 Flash Lite Preview",
@@ -95650,7 +95902,8 @@
       "id": "google/gemini-3.1-pro-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 3.1 Pro Preview",
@@ -95679,7 +95932,8 @@
       "id": "google/gemini-3.5-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 3.5 Flash",
@@ -95704,7 +95958,8 @@
       "id": "google/gemini-3.5-flash-lite",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65000,
       "name": "Gemini 3.5 Flash Lite",
@@ -95729,7 +95984,8 @@
       "id": "google/gemini-3.6-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 3.6 Flash",
@@ -95754,7 +96010,8 @@
       "id": "google/gemini-3.7-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65535,
       "name": "Gemini 3.7 Flash",
@@ -95779,7 +96036,8 @@
       "id": "google/gemini-3.8-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65535,
       "name": "Gemini 3.8 Flash",
@@ -95804,7 +96062,8 @@
       "id": "google/gemini-4-argon",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 4 Argon",
@@ -104419,7 +104678,8 @@
       "id": "google/gemini-2.0-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "Google: Gemini 2.0 Flash",
@@ -104439,7 +104699,8 @@
       "id": "google/gemini-2.0-flash-lite-001",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "Google: Gemini 2.0 Flash Lite",
@@ -104459,7 +104720,8 @@
       "id": "google/gemini-2.5-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 2.5 Flash",
@@ -104484,7 +104746,8 @@
       "id": "google/gemini-2.5-flash-lite",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 2.5 Flash Lite",
@@ -104504,7 +104767,8 @@
       "id": "google/gemini-2.5-pro",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 2.5 Pro",
@@ -104529,7 +104793,8 @@
       "id": "google/gemini-3-flash-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 3 Flash Preview",
@@ -104554,7 +104819,8 @@
       "id": "google/gemini-3-pro-image-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 3 Pro Image Preview",
@@ -104583,7 +104849,8 @@
       "id": "google/gemini-3-pro-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 3 Pro Preview",
@@ -104612,7 +104879,8 @@
       "id": "google/gemini-3.1-flash-lite",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 3.1 Flash Lite",
@@ -104637,7 +104905,8 @@
       "id": "google/gemini-3.1-flash-lite-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65530,
       "name": "Gemini 3.1 Flash Lite Preview",
@@ -104657,7 +104926,8 @@
       "id": "google/gemini-3.1-pro-preview",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 64000,
       "name": "Gemini 3.1 Pro Preview",
@@ -104686,7 +104956,8 @@
       "id": "google/gemini-3.5-flash",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 65536,
       "name": "Gemini 3.5 Flash",
@@ -104711,7 +104982,8 @@
       "id": "google/gemini-3.5-flash-free",
       "input": [
         "text",
-        "image"
+        "image",
+        "video"
       ],
       "maxTokens": 8888,
       "name": "Google: Gemini 3.5 Flash Free",

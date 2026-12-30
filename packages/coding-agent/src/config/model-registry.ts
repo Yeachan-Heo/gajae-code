@@ -5781,14 +5781,15 @@ export class ModelRegistry {
 			merged[existingIndex] = {
 				...existingWithoutStreamIdleTimeout,
 				...registryMetadataWithoutStreamIdleTimeout,
-				// Older signed presets predate audio. Preserve a bundled capability on the
-				// same transport; explicit user overrides are still applied afterwards.
-				input:
-					registryApiMatchesEffectiveTransport &&
-					existing.input.includes("audio") &&
-					!registryModel.input.includes("audio")
-						? [...registryModel.input, "audio"]
-						: registryModel.input,
+				// Older signed presets predate audio/video. Preserve bundled capabilities on
+				// the same transport; explicit user overrides are still applied afterwards.
+				input: (() => {
+					if (!registryApiMatchesEffectiveTransport) return registryModel.input;
+					const preserved = (["audio", "video"] as const).filter(
+						kind => existing.input.includes(kind) && !registryModel.input.includes(kind),
+					);
+					return preserved.length > 0 ? [...registryModel.input, ...preserved] : registryModel.input;
+				})(),
 				...(streamIdleTimeoutMs !== undefined ? { streamIdleTimeoutMs } : {}),
 				api: explicitTransport?.api ?? existing.api,
 				baseUrl: existing.baseUrl,
