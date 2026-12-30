@@ -15538,7 +15538,7 @@ export class SessionManager {
 				await this.#runMoveAbortListeners(moveDetails);
 				discardResidentTransitionAndThrow(err);
 			}
-			this.#sessionFile = newSessionFile;
+			this.#relocateSessionFile(newSessionFile);
 		}
 		if (!publicationStarted) {
 			try {
@@ -15648,7 +15648,7 @@ export class SessionManager {
 				this.#closeRetryOriginError = sourceRetryError;
 				this.#persistErrorReported = sourceErrorReported;
 				this.#needsFullRewriteOnNextPersist = sourceRewriteDebt;
-				this.#sessionFile = previousSessionFile;
+				this.#relocateSessionFile(previousSessionFile);
 				this.cwd = previousCwd;
 				this.sessionDir = previousSessionDir;
 				this.destination = previousDestination;
@@ -16616,7 +16616,7 @@ export class SessionManager {
 			this.#managedTranscriptRelocationFileOrigin ??= currentSessionFile;
 			this.destination = nextDestination;
 			this.sessionDir = nextDirectory;
-			this.#sessionFile = nextSessionFile;
+			this.#relocateSessionFile(nextSessionFile);
 			this.#managedTranscriptStoreCache = { directory: nextDirectory, store: nextStore };
 			this.#managedPersistExpectedIdentity = { ...destinationTranscript.identity };
 			this.#managedRangeExpectedDescriptor = {
@@ -22791,6 +22791,13 @@ export class SessionManager {
 		const receipt = this.#forkPublication;
 		if (!receipt || receipt.file !== this.#sessionFile || receipt.sessionId !== this.#sessionId) return undefined;
 		return { ...receipt, identity: { ...receipt.identity } };
+	}
+
+	// Moving a transcript (including a verified move rollback) preserves its
+	// generation, but a later adoption must compare against its current location.
+	#relocateSessionFile(file: string | undefined): void {
+		this.#sessionFile = file;
+		if (this.#committedIdentity) this.#committedIdentity.file = file;
 	}
 
 	#noteCommittedIdentityChange(previousId: string, previousFile: string | undefined): void {

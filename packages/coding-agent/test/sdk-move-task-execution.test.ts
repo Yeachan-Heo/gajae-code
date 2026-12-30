@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { type Context, registerCustomApi, unregisterCustomApis } from "@gajae-code/ai/core";
 import { createMockModel, type MockCall, type MockResponse } from "@gajae-code/ai/providers/mock";
-import { logger } from "@gajae-code/utils";
+import { getAgentDir, logger, setAgentDir } from "@gajae-code/utils";
 import { AsyncJobManager } from "../src/async";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
@@ -92,7 +92,10 @@ interface Harness {
 	dispose(): Promise<void>;
 }
 
-async function createHarness(handler: (context: Context) => Promise<MockResponse>): Promise<Harness> {
+async function createHarness(
+	handler: (context: Context) => Promise<MockResponse>,
+	storage: "managed" | "explicit" = "managed",
+): Promise<Harness> {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-sdk-task-move-execution-"));
 	const cwdA = path.join(root, "workspace-a");
 	const cwdB = path.join(cwdA, "workspace-b");
@@ -142,7 +145,12 @@ async function createHarness(handler: (context: Context) => Promise<MockResponse
 
 	let session: Harness["session"] | undefined;
 	try {
-		const sessionManager = SessionManager.create(cwdA, SessionManager.managedDestination(cwdA, root));
+		const sessionManager = SessionManager.create(
+			cwdA,
+			storage === "managed"
+				? SessionManager.managedDestination(cwdA, root)
+				: SessionManager.explicitDestination(path.join(root, "sessions")),
+		);
 		sessionManager.appendMessage({ role: "user", content: "session move execution fixture", timestamp: Date.now() });
 		await sessionManager.ensureOnDisk();
 		({ session } = await createAgentSession({
@@ -244,6 +252,38 @@ function recordFor(manager: AsyncJobManager, label: TaskLabel) {
 }
 
 describe("public SDK Task execution retains its admitted workspace across move", () => {
+	it("refuses to move an explicit session with a live path-backed Task until its writes settle", async () => {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const harness = await createHarness(async context => {
+			const label = assignmentLabel(context);
+			if (!label) return stopReply("Parent notification received.");
+			entered.resolve();
+			await release.promise;
+			return yieldCall(label);
+		}, "explicit");
+		const previousDir = getAgentDir();
+		try {
+			setAgentDir(harness.root);
+			const parent = harness.session.sessionManager;
+			const file = parent.getSessionFile();
+			const id = await admit(harness, "explicit-task", [task("A-first")]);
+			await awaitExecutionBoundary(harness, id, entered.promise);
+			await expect(parent.moveTo(harness.cwdB)).rejects.toThrow("Task output is active");
+			expect(parent.getSessionFile()).toBe(file);
+			expect(parent.getCwd()).toBe(harness.cwdA);
+			release.resolve();
+			await harness.manager.getJob(id)?.promise;
+			expect(recordFor(harness.manager, "A-first")?.status).toBe("completed");
+			await parent.moveTo(harness.cwdB);
+			expect(parent.getCwd()).toBe(harness.cwdB);
+		} finally {
+			release.resolve();
+			setAgentDir(previousDir);
+			await harness.dispose();
+		}
+	}, 30_000);
+
 	for (const movePath of ["manager", "move_session"] as const) {
 		it(`keeps active and queued A tasks in A after ${movePath} while new work admitted from B runs in B`, async () => {
 			const errors: string[] = [];

@@ -3,6 +3,7 @@ import {
 	lookupOwnedRegistration,
 	migrateOwnedAttemptSaturationsForEndpoint,
 	registerOwnedRegistration,
+	relocateOwnedEndpoint,
 	resolveToolLineage,
 	retireOwnedRegistrationForDeadLetter,
 	unregisterOwnedRegistration,
@@ -689,6 +690,50 @@ export class AsyncJobManager {
 		};
 	}
 
+	#movingExplicitTaskPaths = false;
+
+	/** A cwd move preserves the logical session, even when the provider endpoint
+	 * includes its file. Reserve the new key before any filesystem publication.
+	 * Active managed children can follow their retained parent; path-backed
+	 * children cannot transfer open files into a managed destination. */
+	prepareCwdMove(next: string, explicitPaths: boolean): Disposable & { commit(): void } {
+		const previous = AsyncJobManager.endpointIdOf(this);
+		if (
+			explicitPaths &&
+			(this.#movingExplicitTaskPaths ||
+				this.#publicationCleanups.size ||
+				[...this.#activeExecutions].some(execution => execution.job.type === "task") ||
+				[...this.#subagentRecords.values()].some(record => !this.#isTerminalSubagentStatus(record.status)))
+		) {
+			throw new Error("Cannot move an explicit session while Task output is active or resumable.");
+		}
+		const reservation = previous && previous !== next ? this.reserveSuccessorEndpoint(next) : undefined;
+		if (explicitPaths) this.#movingExplicitTaskPaths = true;
+		let released = false;
+		return {
+			commit: () => {
+				if (released || !reservation || !previous || AsyncJobManager.forEndpoint(previous) !== this) return;
+				relocateOwnedEndpoint(previous, next);
+				for (const entry of this.#resumeQueue) {
+					if (entry.admissionEndpointId === previous) entry.admissionEndpointId = next;
+					if (entry.ownedRegistrationEndpointId === previous) entry.ownedRegistrationEndpointId = next;
+				}
+				for (const { queued } of this.#subagentRecords.values()) {
+					if (queued?.admissionEndpointId === previous) queued.admissionEndpointId = next;
+					if (queued?.ownedRegistrationEndpointId === previous) queued.ownedRegistrationEndpointId = next;
+				}
+				AsyncJobManager.#byEndpoint.delete(previous);
+				AsyncJobManager.#byEndpoint.set(next, this);
+			},
+			[Symbol.dispose]: () => {
+				if (released) return;
+				released = true;
+				if (explicitPaths) this.#movingExplicitTaskPaths = false;
+				reservation?.[Symbol.dispose]();
+			},
+		};
+	}
+
 	/** Register a manager for a top-level session endpoint so concurrent
 	 *  sessions' owned work can be settled in the ABORTING endpoint's manager
 	 *  instead of the last-created process-global instance (review thread P1).
@@ -1253,6 +1298,7 @@ export class AsyncJobManager {
 			throw new OwnerSubagentShutdownError();
 		}
 		if (this.#registrationClosed) throw new Error("Async job manager is shutting down");
+		if (type === "task" && this.#movingExplicitTaskPaths) throw new Error("Session Task output paths are moving.");
 		this.#bindArtifactScope();
 		const admissionToken = options?.admissionToken;
 		if (admissionToken) {

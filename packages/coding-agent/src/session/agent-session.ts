@@ -5446,6 +5446,7 @@ export class AgentSession {
 	#unregisterRuntimeStateFinalizer?: () => void;
 	#coordinatorRuntimeStateFileOverrideForTests: string | undefined = undefined;
 	readonly #bindMoveListeners: () => void;
+	#jobMove?: Disposable & { commit(): void };
 	#unregisterBeforeMoveListener?: () => void;
 	#unregisterMoveAbortListener?: () => void;
 	#unregisterMovePublicationListener?: () => void;
@@ -5506,7 +5507,7 @@ export class AgentSession {
 	// A switch may temporarily load a target while the predecessor's job finishes.
 	readonly #awaitedJobs = new AwaitedJobs(job => {
 		const manager = this.toolSessionManager;
-		this.#awaitedOwners.set(job, { manager, id: manager.getSessionId(), file: manager.getSessionFile() });
+		this.#awaitedOwners.set(job, { manager, id: manager.getSessionId() });
 	});
 	#activeHeldAwaitedTurn = false;
 	#deferHeldAwaitedResults = false;
@@ -5515,7 +5516,7 @@ export class AgentSession {
 	/** In-process observers of awaited results entering the yield queue; one wrapper per subscription. */
 	readonly #queuedAwaitedResultListeners = new Set<{ listener: () => void }>();
 	#queuedAwaitedResultNoticeScheduled = false;
-	#awaitedOwners = new WeakMap<AsyncJob, { manager: SessionManager; id: string; file: string | undefined }>();
+	#awaitedOwners = new WeakMap<AsyncJob, { manager: SessionManager; id: string }>();
 	#queuedAwaitedToken = 0;
 	readonly #isQueuedAwaitedEntry = (entry: unknown): boolean => {
 		if (!entry || typeof entry !== "object") return false;
@@ -5525,7 +5526,7 @@ export class AgentSession {
 		return (
 			owner?.manager === this.sessionManager &&
 			owner.id === this.sessionManager.getSessionId() &&
-			owner.file === this.sessionManager.getSessionFile() &&
+			!owner.manager.hasStagedTranscriptAdoption() &&
 			this.#ownedAsyncJobManager?.isCurrentEndpointJob(job) === true
 		);
 	};
@@ -7993,6 +7994,12 @@ export class AgentSession {
 			this.#registerRuntimeStateFinalizer();
 			this.#unregisterBeforeMoveListener = this.sessionManager.registerBeforeMoveListener(async move => {
 				const admittedBeforeBarrier = this.#beginCoordinatorRescopeBarrier();
+				this.#jobMove = this.#ownedAsyncJobManager?.prepareCwdMove(
+					this.#asyncJobEndpointId(this.sessionManager.getSessionId(), move.newSessionFile),
+					!this.sessionManager.isManagedDestination() &&
+						!!move.previousSessionFile &&
+						move.previousSessionFile !== move.newSessionFile,
+				);
 				await Promise.allSettled([
 					...admittedBeforeBarrier.eventHandlers,
 					...admittedBeforeBarrier.releasedBarrierPersists,
@@ -8017,6 +8024,8 @@ export class AgentSession {
 				});
 			});
 			this.#unregisterMoveAbortListener = this.sessionManager.registerMoveAbortListener(async move => {
+				this.#jobMove?.[Symbol.dispose]();
+				this.#jobMove = undefined;
 				const moveId = this.#coordinatorRescopeMoveId;
 				try {
 					if (moveId && !move.preserveRecoveryJournal) {
@@ -8056,6 +8065,11 @@ export class AgentSession {
 			// fence refuses every later persist) and rebinds the postmortem finalizer, which
 			// otherwise keeps writing terminal state to the launch root's cwd/session file.
 			this.#unregisterAfterMoveListener = this.sessionManager.registerAfterMoveListener(async move => {
+				{
+					using jobMove = this.#jobMove;
+					this.#jobMove = undefined;
+					jobMove?.commit();
+				}
 				invalidateTaskForMove?.(move.newCwd);
 				try {
 					await relocateRestartCleanupPointer({
@@ -16550,6 +16564,8 @@ export class AgentSession {
 		this.#unregisterRuntimeStateFinalizer = undefined;
 		this.#unregisterBeforeMoveListener?.();
 		this.#unregisterBeforeMoveListener = undefined;
+		this.#jobMove?.[Symbol.dispose]();
+		this.#jobMove = undefined;
 		this.#unregisterMoveAbortListener?.();
 		this.#unregisterMoveAbortListener = undefined;
 		this.#unregisterMovePublicationListener?.();

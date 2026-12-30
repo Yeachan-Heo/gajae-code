@@ -21,6 +21,7 @@ import {
 	setProjectDir,
 	withTimeout,
 } from "@gajae-code/utils";
+import { asyncJobEndpointId } from "../src/async/endpoint-id";
 import { FileLockTestHooks } from "../src/config/file-lock";
 import { sessionRuntimeDir } from "../src/gjc-runtime/session-layout";
 import {
@@ -28,6 +29,11 @@ import {
 	persistCoordinatorRuntimeStateFromEvent,
 	prepareCoordinatorRuntimeStateRescope,
 } from "../src/gjc-runtime/session-state-sidecar";
+import {
+	lookupOwnedRegistration,
+	registerOwnedRegistration,
+	settleOwnedCompletionRegistration,
+} from "../src/session/terminal-abort";
 import { syncSkillActiveState } from "../src/skill-state/active-state";
 import { moveSessionToolRenderer } from "../src/tools/move-session";
 
@@ -177,6 +183,135 @@ describe("move_session tool (agent-invokable session rescope)", () => {
 			expect(sessionManager.getSessionId()).toBe(sessionId);
 			expect(sessionManager.getSessionIdentityGeneration()).toBe(generation);
 		} finally {
+			await session.dispose();
+		}
+	}, 20_000);
+
+	it.each(["original", "moved"])("uses the moved file as the baseline for same-ID adoption (%s)", async target => {
+		const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-move-identity-"));
+		tempDirs.push(tempDir);
+		const cwd = path.join(tempDir, "root");
+		const next = path.join(cwd, "repo");
+		fs.mkdirSync(next, { recursive: true });
+		const owner = SessionManager.create(cwd, SessionManager.managedDestination(cwd, tempDir));
+		const { session } = await makeSession(cwd, owner, {
+			settings: Settings.isolated({ "async.enabled": true }),
+			toolNames: ["move_session"],
+		});
+		try {
+			await owner.ensureOnDisk();
+			await owner.flush();
+			const original = owner.getSessionFile();
+			const jobs = session.getAsyncJobManager();
+			if (!original || !jobs) throw new Error("Missing persisted session or job manager");
+			const backup = await Bun.file(original).bytes();
+			const id = owner.getSessionId();
+			const generation = owner.getSessionIdentityGeneration();
+			const prior = jobs.captureTaskArtifactOwner();
+			await owner.moveTo(next);
+			const moved = owner.getSessionFile();
+			if (!moved || moved === original) throw new Error("Expected a relocated transcript");
+			expect(prior()).toBe(true);
+			const current = jobs.captureTaskArtifactOwner();
+			if (target === "original") await Bun.write(original, backup, { mode: 0o600 });
+			await owner.setSessionFile(target === "original" ? original : moved);
+			expect(owner.getSessionId()).toBe(id);
+			expect(current()).toBe(target === "moved");
+			expect(owner.getSessionIdentityGeneration()).toBe(target === "moved" ? generation : generation + 1);
+		} finally {
+			await session.dispose();
+		}
+	}, 20_000);
+
+	it("keeps selective Stop available for an awaited result across a committed move", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-move-stop-"));
+		tempDirs.push(root);
+		const cwd = path.join(root, "cwd");
+		const target = path.join(cwd, "repo");
+		fs.mkdirSync(target, { recursive: true });
+		const owner = SessionManager.create(cwd, SessionManager.managedDestination(cwd, root));
+		const { session } = await makeSession(cwd, owner, { settings: Settings.isolated({ "async.enabled": true }) });
+		try {
+			await owner.ensureOnDisk();
+			const jobs = session.getAsyncJobManager();
+			if (!jobs) throw new Error("Missing async jobs");
+			const queued = Promise.withResolvers<void>();
+			session.onQueuedAwaitedResult(queued.resolve);
+			jobs.register("bash", "awaited", async () => "done", { ownerId: session.getAgentId(), await: true });
+			await withTimeout(queued.promise, 3000, "Missing queued result");
+			const token = session.queuedAwaitedResultGeneration;
+			if (token === undefined) throw new Error("Missing Stop token");
+			await owner.moveTo(target);
+			expect(session.queuedAwaitedResultGeneration).toBe(token);
+			expect(session.discardQueuedAwaitedResult(token)).toBe(true);
+			expect(session.yieldQueue.hasQueuedAwaitedResult()).toBe(false);
+		} finally {
+			await session.dispose();
+		}
+	}, 20_000);
+
+	it("reserves the provider endpoint across move, abort and a subsequent cold fork", async () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-move-provider-"));
+		tempDirs.push(root);
+		const cwd = path.join(root, "cwd");
+		const target = path.join(cwd, "repo");
+		fs.mkdirSync(target, { recursive: true });
+		const owner = SessionManager.create(cwd, SessionManager.managedDestination(cwd, root));
+		const providerSessionId = crypto.randomUUID();
+		const { session } = await makeSession(cwd, owner, {
+			providerSessionId,
+			settings: Settings.isolated({ "async.enabled": true }),
+		});
+		const other = new AsyncJobManager({ onJobComplete: async () => {} });
+		const release = Promise.withResolvers<string>();
+		try {
+			await owner.ensureOnDisk();
+			const jobs = session.getAsyncJobManager();
+			if (!jobs) throw new Error("Missing async jobs");
+			const endpoint = (manager: SessionManager) =>
+				asyncJobEndpointId(providerSessionId, manager.getSessionId(), manager.getSessionFile());
+			const before = endpoint(owner);
+			expect(AsyncJobManager.forEndpoint(before)).toBe(jobs);
+			let next = "";
+			const stop = owner.registerBeforeMoveListener(move => {
+				next = asyncJobEndpointId(providerSessionId, owner.getSessionId(), move.newSessionFile);
+				expect(AsyncJobManager.registerForEndpoint(next, other)).toBe(false);
+				throw new Error("cancel prepared move");
+			});
+			await expect(owner.moveTo(target)).rejects.toThrow("cancel prepared move");
+			stop();
+			expect(AsyncJobManager.registerForEndpoint(next, other)).toBe(true);
+			await expect(owner.moveTo(target)).rejects.toThrow(/endpoint .*unavailable/);
+			expect(owner.getCwd()).toBe(cwd);
+			AsyncJobManager.unregisterForEndpoint(next, other);
+			const id = jobs.register("bash", "live", () => release.promise);
+			const job = jobs.getJob(id)!;
+			const registration = {
+				endpointId: before,
+				endpointGeneration: 1,
+				promptAttemptEpoch: 1,
+				lineageIdHash: crypto.randomUUID(),
+				jobId: id,
+				jobGeneration: job.generation,
+			};
+			registerOwnedRegistration(registration);
+			await owner.moveTo(target);
+			expect(endpoint(owner)).toBe(next);
+			expect(AsyncJobManager.forEndpoint(before)).toBeUndefined();
+			expect(AsyncJobManager.forEndpoint(next)).toBe(jobs);
+			expect(jobs.isCurrentEndpointJob(job)).toBe(true);
+			expect(lookupOwnedRegistration(id, job.generation, next)).toBe(registration);
+			expect(lookupOwnedRegistration(id, job.generation, before)).toBeUndefined();
+			settleOwnedCompletionRegistration(registration);
+			release.resolve("settled");
+			await job.promise;
+			await enableColdRetirement(session);
+			expect(await session.fork()).toBe(true);
+			expect(AsyncJobManager.forEndpoint(next)).toBeUndefined();
+			expect(AsyncJobManager.forEndpoint(endpoint(session.sessionManager))).toBe(jobs);
+		} finally {
+			release.resolve("closing");
+			await other.dispose();
 			await session.dispose();
 		}
 	}, 20_000);

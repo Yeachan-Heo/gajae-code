@@ -4486,7 +4486,15 @@ async function createRegisteredSession(
 			getSessionId: () => getToolSessionManager().getSessionId(),
 			getSessionIdentityGeneration: () => getToolSessionManager().getSessionIdentityGeneration(),
 			getArtifactOwnerToken,
-			captureTaskArtifactOwner: asyncJobManagerOwned ? () => asyncJobManager!.captureTaskArtifactOwner() : undefined,
+			captureTaskArtifactOwner: asyncJobManagerOwned
+				? () => {
+						const owner = getToolSessionManager();
+						const path = owner.isManagedDestination() ? undefined : owner.getSessionFile();
+						const current = asyncJobManager!.captureTaskArtifactOwner();
+						// Explicit paths cannot follow a relocation that completed during admission.
+						return () => current() && (!path || owner.getSessionFile() === path);
+					}
+				: undefined,
 			// Subagents inherit the parent's manager; its registered endpoint is
 			// authoritative for owned-registration keying and endpoint-first
 			// manager lookup (the child's own id is never registered), so tools
