@@ -244,6 +244,37 @@ describe("SDK output artifact allocation", () => {
 		}
 	});
 
+	it("forks without reserving an unrelated closing job manager's endpoint", async () => {
+		const { session } = await createFixture("explicit", { parentTaskPrefix: "0-Child" });
+		const previous = AsyncJobManager.instance();
+		const foreign = new AsyncJobManager({ onJobComplete: async () => {} });
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<string>();
+		try {
+			await enableColdRetirement(session);
+			expect(AsyncJobManager.forEndpoint(session.sessionId)).toBeUndefined();
+			AsyncJobManager.setInstance(foreign);
+			foreign.register("bash", "unrelated", async () => {
+				started.resolve();
+				return release.promise;
+			});
+			await withTimeout(started.promise, 2000, "Foreign job did not start");
+			const closing = foreign.dispose({ timeoutMs: 5000 });
+			try {
+				expect(AsyncJobManager.instance()).toBe(foreign);
+				expect(await session.fork()).toBe(true);
+				expect(AsyncJobManager.forEndpoint(session.sessionId)).toBeUndefined();
+			} finally {
+				release.resolve("done");
+				await closing;
+			}
+		} finally {
+			release.resolve("done");
+			AsyncJobManager.setInstance(previous);
+			await session.dispose();
+		}
+	});
+
 	it("allocates output from a retained eval tool in the committed cold fork", async () => {
 		const { session, sessionManager: original } = await createFixture("explicit");
 		try {

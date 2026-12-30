@@ -547,14 +547,21 @@ export class ManagedTaskPersistence {
 	async publishOutput(rawOutput: string, metadata: Uint8Array): Promise<void> {
 		const artifacts = this.#getArtifacts();
 		artifacts.assertManagedBinding();
-		await withArtifactManagerFinalizationTurn(artifacts, () =>
-			artifacts.publishManagedOutputGeneration(
+		const assertPublicationOwner = () => {
+			const current = this.#getArtifacts();
+			if (current !== artifacts) throw new Error("Managed Task publication owner changed");
+			current.assertManagedBinding();
+		};
+		await withArtifactManagerFinalizationTurn(artifacts, () => {
+			assertPublicationOwner();
+			return artifacts.publishManagedOutputGeneration(
 				`${this.#taskId}.md.selector.json`,
 				`${this.#taskId}.md`,
 				Buffer.from(rawOutput, "utf8"),
 				metadata,
-			),
-		);
+				{ assertPublicationOwner },
+			);
+		});
 	}
 }
 

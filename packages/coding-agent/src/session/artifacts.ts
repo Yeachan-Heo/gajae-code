@@ -526,7 +526,9 @@ export class ArtifactManager {
 		outputFilenamePrefix: string,
 		outputInput: Uint8Array,
 		metadataInput: Uint8Array,
+		options?: { assertPublicationOwner?: () => void },
 	): Promise<void> {
+		const assertPublicationOwner = options?.assertPublicationOwner;
 		const outputBytes = this.#publicationBytes(outputInput);
 		const metadataBytes = this.#publicationBytes(metadataInput);
 		if (!isSafeFilename(selectorFilename) || !isSafeFilename(outputFilenamePrefix)) {
@@ -540,6 +542,9 @@ export class ArtifactManager {
 		}
 		using _write = this.#beginWrite();
 		await this.#ensureDir();
+		// Re-check the logical owner after every await so a replaced store receives
+		// no new generation files and never publishes this selector.
+		assertPublicationOwner?.();
 		this.#assertNamespace();
 		if (!this.#store) throw new Error("Managed output generation requires retained authority");
 
@@ -564,10 +569,13 @@ export class ArtifactManager {
 		};
 
 		// Immutable generations are not visible until the selector is replaced.
+		assertPublicationOwner?.();
 		this.#assertNamespace();
 		await this.#store.publishNoReplace(outputFilename, outputBytes);
+		assertPublicationOwner?.();
 		this.#assertNamespace();
 		await this.#store.publishNoReplace(metadataFilename, metadataBytes);
+		assertPublicationOwner?.();
 		this.#assertNamespace();
 		const stagedOutput = this.#store.readExpected(outputFilename);
 		const stagedMetadata = this.#store.readExpected(metadataFilename);
@@ -582,6 +590,7 @@ export class ArtifactManager {
 			throw new Error("managed_output_generation_verification_failed");
 		}
 
+		assertPublicationOwner?.();
 		this.#assertNamespace();
 		await this.#store.replace(selectorFilename, Buffer.from(JSON.stringify(generation), "utf8"));
 		this.#assertNamespace();

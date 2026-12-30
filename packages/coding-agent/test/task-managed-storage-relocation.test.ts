@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -286,6 +286,104 @@ describe("managed Task storage follows only the original logical owner's relocat
 		} finally {
 			SessionManagerTestHooks.beforePersistPatchFence = previousHook;
 			await dispose(f, "session_persistence_lifecycle_changed");
+		}
+	});
+
+	it("rechecks the publication owner after the finalization wait and leaves no stale files or selector in the previous store", async () => {
+		const f = await fixture();
+		const target = SessionManager.create(f.cwdB, SessionManager.managedDestination(f.cwdB, f.root));
+		const firstEntered = Promise.withResolvers<void>();
+		const releaseFirst = Promise.withResolvers<void>();
+		const realPublish = f.originalArtifacts.publishManagedOutputGeneration.bind(f.originalArtifacts);
+		let publishCalls = 0;
+		const publishSpy = vi
+			.spyOn(f.originalArtifacts, "publishManagedOutputGeneration")
+			.mockImplementation(async (...args) => {
+				publishCalls += 1;
+				if (publishCalls === 1) {
+					firstEntered.resolve();
+					await releaseFirst.promise;
+				}
+				return realPublish(...args);
+			});
+		try {
+			await target.ensureOnDisk();
+			const targetArtifacts = target.getArtifactManager();
+			if (!targetArtifacts) throw new Error("Expected managed target artifacts");
+			await targetArtifacts.save("replacement sentinel", "fixture");
+			const holder = createManagedTaskPersistence(f.originalArtifacts, "0-holder");
+			const waiting = createManagedTaskPersistence(f.originalArtifacts, "1-waiting", () => {
+				const current = f.parent.getArtifactManager();
+				if (!current) throw new Error("Expected managed parent artifacts");
+				return current;
+			});
+			const before = (await fs.readdir(f.originalArtifacts.dir)).sort();
+			const first = holder.publishOutput("holder output", Buffer.from('{"role":"holder"}', "utf8"));
+			await firstEntered.promise;
+			const second = waiting.publishOutput("stale output", Buffer.from('{"role":"stale"}', "utf8"));
+			f.parent.adoptArtifactManager(targetArtifacts);
+			releaseFirst.resolve();
+			await first;
+			await expect(second).rejects.toThrow("Managed Task publication owner changed");
+			const after = (await fs.readdir(f.originalArtifacts.dir)).sort();
+			const added = after.filter(name => !before.includes(name));
+			expect(added.length).toBeGreaterThan(0);
+			expect(added.some(name => name.startsWith("0-holder."))).toBe(true);
+			expect(after.some(name => name.includes("1-waiting"))).toBe(false);
+			expect(await Bun.file(path.join(f.originalArtifacts.dir, "1-waiting.md.selector.json")).exists()).toBe(false);
+		} finally {
+			releaseFirst.resolve();
+			publishSpy.mockRestore();
+			try {
+				await target.close();
+			} finally {
+				await dispose(f);
+			}
+		}
+	});
+
+	it("withholds the selector when the publication owner is replaced during async generation writes", async () => {
+		const f = await fixture();
+		const target = SessionManager.create(f.cwdB, SessionManager.managedDestination(f.cwdB, f.root));
+		try {
+			await target.ensureOnDisk();
+			const targetArtifacts = target.getArtifactManager();
+			if (!targetArtifacts) throw new Error("Expected managed target artifacts");
+			await targetArtifacts.save("replacement sentinel", "fixture");
+			const store = f.originalArtifacts.getManagedStore();
+			if (!store) throw new Error("Expected managed original store");
+			const persistence = createManagedTaskPersistence(f.originalArtifacts, "2-midway", () => {
+				const current = f.parent.getArtifactManager();
+				if (!current) throw new Error("Expected managed parent artifacts");
+				return current;
+			});
+			const realPublish = store.publishNoReplace.bind(store);
+			let writes = 0;
+			const publishSpy = vi
+				.spyOn(store, "publishNoReplace")
+				.mockImplementation(async (relativePath, bytes, onPublished) => {
+					const result = await realPublish(relativePath, bytes, onPublished);
+					writes += 1;
+					if (writes === 2) f.parent.adoptArtifactManager(targetArtifacts);
+					return result;
+				});
+			try {
+				await expect(
+					persistence.publishOutput("stale output", Buffer.from('{"role":"stale"}', "utf8")),
+				).rejects.toThrow("Managed Task publication owner changed");
+				expect(writes).toBe(2);
+				expect(await Bun.file(path.join(f.originalArtifacts.dir, "2-midway.md.selector.json")).exists()).toBe(
+					false,
+				);
+			} finally {
+				publishSpy.mockRestore();
+			}
+		} finally {
+			try {
+				await target.close();
+			} finally {
+				await dispose(f);
+			}
 		}
 	});
 });

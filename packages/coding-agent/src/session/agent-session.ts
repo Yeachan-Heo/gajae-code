@@ -29278,13 +29278,18 @@ export class AgentSession {
 						getManagedLegacyLocalMigrationSource: () => forkedManager.getManagedLegacyLocalMigrationSource(),
 						getSessionId: () => forkedManager.getSessionId(),
 					});
-					await this.#settleOwnAsyncJobsBeforeArtifactRetirement();
-					const jobs = this.#ownedAsyncJobManager ?? AsyncJobManager.instance();
+					const previousEndpoint = this.#asyncJobEndpointId(previousSessionIdentity, previousSessionFile);
+					const jobs = AsyncJobManager.forEndpoint(previousEndpoint);
+					const rekey = jobs && jobs === (this.#ownedAsyncJobManager ?? AsyncJobManager.instance());
+					if (this.#ownedAsyncJobManager || rekey) await this.#settleOwnAsyncJobsBeforeArtifactRetirement();
+					this.#assertJobManagerEndpointAdmission(forkedManager.getSessionId(), forkedManager.getSessionFile());
 					// A check alone would let a second manager take the key while MCP
 					// retirement is committing, after its controls can no longer roll back.
-					using _endpoint = jobs?.reserveSuccessorEndpoint(
-						this.#asyncJobEndpointId(forkedManager.getSessionId(), forkedManager.getSessionFile()),
-					);
+					using _endpoint = rekey
+						? jobs.reserveSuccessorEndpoint(
+								this.#asyncJobEndpointId(forkedManager.getSessionId(), forkedManager.getSessionFile()),
+							)
+						: undefined;
 					exactRetirement = await this.#prepareExactMcpControlRetirement(previousManager.getSessionId(), true);
 					if (exactRetirement && !exactRetirement.canCommit())
 						throw new Error("Exact MCP control retirement changed before session adoption");
