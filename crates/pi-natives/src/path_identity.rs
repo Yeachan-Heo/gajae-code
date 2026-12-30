@@ -6829,66 +6829,14 @@ pub(crate) mod platform {
 		Ok(name.starts_with(b"nfs"))
 	}
 
-	/// On NFS, a post-digest `fstat` can still report an unexpired cached
-	/// `st_nlink == 1` after another client created a hard link to the inode.
-	/// Force a server-coherent attribute fetch for the link count before
-	/// in-place truncation, and refuse when that proof is unavailable.
-	#[cfg(all(target_os = "linux", target_env = "gnu"))]
-	fn verify_post_hash_link_count_fresh(fd: libc::c_int) -> Result<(), &'static str> {
-		#[cfg(test)]
-		let is_nfs = EMULATE_NFS_ATTRIBUTE_CACHE.get() || file_is_on_nfs(fd)?;
-		#[cfg(not(test))]
-		let is_nfs = file_is_on_nfs(fd)?;
-		if !is_nfs {
-			return Ok(());
-		}
-		#[cfg(test)]
-		if let Some(emulated) = EMULATED_NFS_FRESH_NLINK.get() {
-			return match emulated {
-				-1 => Err("identity_unavailable"),
-				1 => Ok(()),
-				_ => Err("hard_link_unsupported"),
-			};
-		}
-		// SAFETY: zero is a valid initialized representation for `statx` output.
-		let mut info: libc::statx = unsafe { std::mem::zeroed() };
-		// SAFETY: `fd` is live and `info` is writable; an empty pathname with
-		// `AT_EMPTY_PATH` queries the open descriptor itself.
-		let result = unsafe {
-			libc::statx(
-				fd,
-				c"".as_ptr(),
-				libc::AT_EMPTY_PATH | libc::AT_STATX_FORCE_SYNC,
-				libc::STATX_NLINK,
-				&mut info,
-			)
-		};
-		if result != 0 || info.stx_mask & libc::STATX_NLINK == 0 {
-			return Err("identity_unavailable");
-		}
-		if info.stx_nlink != 1 {
-			return Err("hard_link_unsupported");
-		}
-		Ok(())
-	}
-
-	#[cfg(all(target_os = "linux", not(target_env = "gnu")))]
-	fn verify_post_hash_link_count_fresh(fd: libc::c_int) -> Result<(), &'static str> {
-		#[cfg(test)]
-		let is_nfs = EMULATE_NFS_ATTRIBUTE_CACHE.get() || file_is_on_nfs(fd)?;
-		#[cfg(not(test))]
-		let is_nfs = file_is_on_nfs(fd)?;
-		if is_nfs {
-			return Err("identity_unavailable");
-		}
-		Ok(())
-	}
-
-	/// Darwin has no forced server-attribute refresh equivalent to Linux
-	/// `STATX_FORCE_SYNC`, so any NFS descriptor fails closed rather than risk a
-	/// cached `st_nlink == 1` during truncation.
-	#[cfg(target_os = "macos")]
-	fn verify_post_hash_link_count_fresh(fd: libc::c_int) -> Result<(), &'static str> {
+	/// In-place truncation requires excluding concurrent writers from the final
+	/// payload proof through `ftruncate`. NFS offers no client-enforceable
+	/// exclusion: advisory locks are ignored by other clients, and a
+	/// server-synchronized `statx` for `STATX_NLINK` can itself widen the window
+	/// while a writer modifies the payload of a single-link inode. Refuse every
+	/// NFS file instead of authorizing truncation from a link-count query alone.
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	fn verify_in_place_truncation_non_nfs(fd: libc::c_int) -> Result<(), &'static str> {
 		#[cfg(test)]
 		let is_nfs = EMULATE_NFS_ATTRIBUTE_CACHE.get() || file_is_on_nfs(fd)?;
 		#[cfg(not(test))]
@@ -6900,7 +6848,7 @@ pub(crate) mod platform {
 	}
 
 	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-	fn verify_post_hash_link_count_fresh(_fd: libc::c_int) -> Result<(), &'static str> {
+	fn verify_in_place_truncation_non_nfs(_fd: libc::c_int) -> Result<(), &'static str> {
 		Err("identity_unavailable")
 	}
 
@@ -6985,7 +6933,7 @@ pub(crate) mod platform {
 			if final_stat.st_nlink != 1 {
 				return Err("hard_link_unsupported");
 			}
-			verify_post_hash_link_count_fresh(fd)?;
+			verify_in_place_truncation_non_nfs(fd)?;
 			// SAFETY: `fd` is the live, revalidated, single-link transcript
 			// descriptor.
 			if unsafe { libc::ftruncate(fd, 0) } != 0 {
@@ -7526,6 +7474,7 @@ pub(crate) mod platform {
 				return Err("durability_failed");
 			}
 			validate()?;
+			verify_in_place_truncation_non_nfs(fd)?;
 			// SAFETY: fd is the live, twice-revalidated, single-link payload
 			// descriptor.
 			if unsafe { libc::ftruncate(fd, 0) } != 0 {
@@ -9366,14 +9315,10 @@ pub(crate) mod platform {
 		/// POSIX write lock rejects a read-only destination descriptor with EBADF.
 		pub(super) static EMULATE_NFS_REMOTE_FLOCK: std::cell::Cell<bool> =
 			const { std::cell::Cell::new(false) };
-		/// Emulates Linux NFS attribute caching where the local `fstat` result can
-		/// report a stale link count until a fresh server query is made.
+		/// Emulates NFS attribute caching where the local `fstat` result can report
+		/// a stale link count or payload metadata.
 		pub(super) static EMULATE_NFS_ATTRIBUTE_CACHE: std::cell::Cell<bool> =
 			const { std::cell::Cell::new(false) };
-		/// Overrides the fresh NFS link-count query; `Some(-1)` simulates an
-		/// unavailable fresh query.
-		pub(super) static EMULATED_NFS_FRESH_NLINK: std::cell::Cell<Option<i64>> =
-			const { std::cell::Cell::new(None) };
 	}
 
 	/// Open and exclusively lock the destination inode of an exact replacement.
@@ -10937,7 +10882,7 @@ pub(crate) mod platform {
 								Err("identity_mismatch")
 							} else if final_stat.st_nlink != 1 {
 								Err("hard_link_unsupported")
-							} else if let Err(code) = verify_post_hash_link_count_fresh(writable) {
+							} else if let Err(code) = verify_in_place_truncation_non_nfs(writable) {
 								Err(code)
 							} else {
 								// SAFETY: `writable` is the live, revalidated, single-link file descriptor.
@@ -20597,7 +20542,6 @@ mod exact_unlink_placeholder_tests {
 			platform::set_after_tree_file_link_check_hook(None);
 			platform::set_after_file_hash_hook(None);
 			platform::EMULATE_NFS_ATTRIBUTE_CACHE.set(false);
-			platform::EMULATED_NFS_FRESH_NLINK.set(None);
 		}
 	}
 
@@ -22066,10 +22010,10 @@ mod exact_unlink_placeholder_tests {
 	}
 
 	#[test]
-	fn single_file_scrub_requires_fresh_nfs_link_count_after_hash() {
+	fn single_file_scrub_refuses_nfs_in_place_truncation() {
 		let _guard = exchange_hook_test_guard();
 		let root = std::env::temp_dir().join(format!(
-			"gjc-single-nfs-link-cache-{}-{}",
+			"gjc-single-nfs-refusal-{}-{}",
 			std::process::id(),
 			SystemTime::now()
 				.duration_since(UNIX_EPOCH)
@@ -22078,59 +22022,7 @@ mod exact_unlink_placeholder_tests {
 		));
 		fs::create_dir(&root).expect("create temporary directory");
 		let target = root.join("target");
-		let payload = b"nfs stale attribute cache payload";
-		fs::write(&target, payload).expect("write target payload");
-		let metadata = fs::metadata(&target).expect("stat target");
-		let identity = ExactFileIdentity {
-			dev:               metadata.dev(),
-			ino:               metadata.ino(),
-			nlink:             Some(metadata.nlink()),
-			parent_dev:        None,
-			parent_ino:        None,
-			size:              metadata.size(),
-			mtime_ns:          metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000,
-			ctime_ns:          None,
-			directory:         false,
-			detach_only:       false,
-			quarantine_name:   Some(".quarantine".to_owned()),
-			sha256:            Some(sha256(payload)),
-			allow_hard_link:   false,
-			require_hard_link: false,
-		};
-		// The local fstat still reports nlink == 1 (attribute cache), while another
-		// NFS client has already linked the inode and a fresh server query sees 2.
-		platform::EMULATE_NFS_ATTRIBUTE_CACHE.set(true);
-		platform::EMULATED_NFS_FRESH_NLINK.set(Some(2));
-		let result = platform::exact_unlink(&target, &identity);
-		assert!(!result.ok);
-		assert_eq!(result.code.as_deref(), Some("hard_link_unsupported"));
-		assert_eq!(
-			result.retained_placeholder_path.as_deref(),
-			Some(target.to_string_lossy().as_ref())
-		);
-		let placeholder = fs::metadata(&target).expect("stat retained placeholder");
-		assert!(placeholder.is_file());
-		assert_eq!(placeholder.len(), 0);
-		let detached = root.join(".quarantine");
-		assert_eq!(result.detached_path.as_deref(), Some(detached.to_string_lossy().as_ref()));
-		assert_eq!(fs::read(&detached).expect("retained original"), payload);
-		fs::remove_dir_all(root).expect("remove temporary directory");
-	}
-
-	#[test]
-	fn single_file_scrub_refuses_when_nfs_fresh_link_count_is_unavailable() {
-		let _guard = exchange_hook_test_guard();
-		let root = std::env::temp_dir().join(format!(
-			"gjc-single-nfs-link-unavailable-{}-{}",
-			std::process::id(),
-			SystemTime::now()
-				.duration_since(UNIX_EPOCH)
-				.expect("system time")
-				.as_nanos(),
-		));
-		fs::create_dir(&root).expect("create temporary directory");
-		let target = root.join("target");
-		let payload = b"nfs unavailable fresh proof payload";
+		let payload = b"nfs refusal payload";
 		fs::write(&target, payload).expect("write target payload");
 		let metadata = fs::metadata(&target).expect("stat target");
 		let identity = ExactFileIdentity {
@@ -22150,7 +22042,6 @@ mod exact_unlink_placeholder_tests {
 			require_hard_link: false,
 		};
 		platform::EMULATE_NFS_ATTRIBUTE_CACHE.set(true);
-		platform::EMULATED_NFS_FRESH_NLINK.set(Some(-1));
 		let result = platform::exact_unlink(&target, &identity);
 		assert!(!result.ok);
 		assert_eq!(result.code.as_deref(), Some("identity_unavailable"));
@@ -22168,10 +22059,81 @@ mod exact_unlink_placeholder_tests {
 	}
 
 	#[test]
-	fn tree_scrub_requires_fresh_nfs_link_count_after_hash() {
+	fn single_file_scrub_preserves_post_hash_write_on_nfs() {
 		let _guard = exchange_hook_test_guard();
 		let root = std::env::temp_dir().join(format!(
-			"gjc-tree-nfs-link-cache-{}-{}",
+			"gjc-single-nfs-post-hash-write-{}-{}",
+			std::process::id(),
+			SystemTime::now()
+				.duration_since(UNIX_EPOCH)
+				.expect("system time")
+				.as_nanos(),
+		));
+		fs::create_dir(&root).expect("create temporary directory");
+		let target = root.join("target");
+		let payload = b"nfs concurrent write payload";
+		fs::write(&target, payload).expect("write target payload");
+		let metadata = fs::metadata(&target).expect("stat target");
+		let mtime_ns = metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000;
+		let identity = ExactFileIdentity {
+			dev: metadata.dev(),
+			ino: metadata.ino(),
+			nlink: Some(metadata.nlink()),
+			parent_dev: None,
+			parent_ino: None,
+			size: metadata.size(),
+			mtime_ns,
+			ctime_ns: None,
+			directory: false,
+			detach_only: false,
+			quarantine_name: Some(".quarantine".to_owned()),
+			sha256: Some(sha256(payload)),
+			allow_hard_link: false,
+			require_hard_link: false,
+		};
+		let replacement = vec![b'X'; payload.len()];
+		let (entered_tx, entered_rx) = mpsc::channel();
+		let (resume_tx, resume_rx) = mpsc::channel();
+		platform::set_after_file_hash_hook(Some((entered_tx, resume_rx)));
+		let target_for_unlink = target.clone();
+		let identity_for_unlink = identity.clone();
+		let unlink = thread::spawn(move || {
+			platform::EMULATE_NFS_ATTRIBUTE_CACHE.set(true);
+			platform::exact_unlink(&target_for_unlink, &identity_for_unlink)
+		});
+		entered_rx.recv().expect("wait for post-hash boundary");
+		let detached = root.join(".quarantine");
+		fs::write(&detached, &replacement).expect("write concurrent payload");
+		// Emulate an NFS attribute cache that hides the writer's timestamp change from
+		// the final fstat, so only the NFS refusal stands between the write and
+		// in-place truncation.
+		let writer = fs::OpenOptions::new()
+			.write(true)
+			.open(&detached)
+			.expect("open detached payload");
+		writer
+			.set_times(fs::FileTimes::new().set_modified(
+				UNIX_EPOCH
+					+ std::time::Duration::from_nanos(
+						u64::try_from(mtime_ns).expect("non-negative mtime"),
+					),
+			))
+			.expect("restore payload mtime");
+		resume_tx.send(()).expect("resume post-hash check");
+		let result = unlink.join().expect("single-file scrub thread");
+		platform::set_after_file_hash_hook(None);
+		assert!(!result.ok);
+		assert_eq!(result.code.as_deref(), Some("identity_unavailable"));
+		assert_eq!(fs::read(&detached).expect("read concurrent payload"), replacement);
+		assert_eq!(result.detached_path.as_deref(), Some(detached.to_string_lossy().as_ref()));
+		fs::remove_dir_all(root).expect("remove temporary directory");
+	}
+
+	#[test]
+	fn tree_scrub_refuses_nfs_in_place_truncation() {
+		let _guard = exchange_hook_test_guard();
+		let root = std::env::temp_dir().join(format!(
+			"gjc-tree-nfs-refusal-{}-{}",
 			std::process::id(),
 			SystemTime::now()
 				.duration_since(UNIX_EPOCH)
@@ -22181,16 +22143,15 @@ mod exact_unlink_placeholder_tests {
 		fs::create_dir(&root).expect("create temporary directory");
 		let target = root.join("target");
 		fs::create_dir(&target).expect("create target");
-		let payload = b"nfs cached tree link payload";
+		let payload = b"nfs cached tree payload";
 		fs::write(target.join("payload.bin"), payload).expect("write payload");
 		let snapshot = platform::snapshot_directory_tree(&target)
 			.snapshot
 			.expect("snapshot target");
 		platform::EMULATE_NFS_ATTRIBUTE_CACHE.set(true);
-		platform::EMULATED_NFS_FRESH_NLINK.set(Some(2));
 		let result = platform::exact_remove_directory_tree_with_mode(&target, &snapshot, None, false);
 		assert!(!result.ok);
-		assert_eq!(result.code.as_deref(), Some("hard_link_unsupported"));
+		assert_eq!(result.code.as_deref(), Some("identity_unavailable"));
 		let detached = fs::read_dir(&root)
 			.expect("list root")
 			.map(|entry| entry.expect("read entry").path())
