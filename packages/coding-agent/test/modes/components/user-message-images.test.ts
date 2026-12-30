@@ -487,6 +487,61 @@ describe("UserMessageComponent inline images through the real TUI", () => {
 		}
 	});
 
+	it("follows the viewport height cap when only the terminal height changes", async () => {
+		settings.set("tui.maxInlineImageRows", 0);
+		setTerminalImageProtocol(ImageProtocol.Kitty);
+		resetKittyTransmissions();
+		const transmissions: string[] = [];
+		setKittyTransmitWriter(sequence => transmissions.push(sequence));
+		const originalRows = Object.getOwnPropertyDescriptor(process.stdout, "rows");
+		const terminal = new VirtualTerminal(80, 30, { isProcessTerminal: true });
+		Object.defineProperty(process.stdout, "rows", { configurable: true, get: () => terminal.rows });
+		const tui = new TUI(terminal, undefined, { widthSettleMs: 0 });
+		const message = userMessage([{ type: "text", text: "hi [image 1]" }, image(RED_PNG, "image/png")], {
+			synthetic: false,
+		});
+		const components = buildTranscriptComponents([message], makeHost()).components;
+		for (const component of components) tui.addChild(component);
+		tui.addChild(new Text("LATER_ROW", 1, 0));
+		const placements = (): Array<{ id: string; rows: number }> =>
+			[
+				...terminal
+					.getWriteLog()
+					.join("")
+					.matchAll(/\x1b_Ga=p[^\x1b]*/g),
+			].map(([sequence]) => ({
+				id: /[,;]p=(\d+)/.exec(sequence)?.[1] ?? "",
+				rows: Number(/r=(\d+)/.exec(sequence)?.[1]),
+			}));
+		try {
+			tui.start();
+			await terminal.waitForRender();
+			expect(placements().at(-1)?.rows).toBe(18);
+			for (const [height, expected] of [
+				[10, 6],
+				[30, 18],
+			] as const) {
+				terminal.resize(80, height);
+				await terminal.waitForRender();
+				await terminal.waitForRender();
+				expect(placements().at(-1)?.rows).toBe(expected);
+				const rows = plain(terminal.getScrollBuffer());
+				const later = rows.findLastIndex(line => line.includes("LATER_ROW"));
+				const user = rows.findLastIndex(line => line.includes("hi [image 1]"));
+				expect(later - user).toBeGreaterThan(expected);
+				expect(later - user).toBeLessThan(expected + 4);
+			}
+			// The same placement is resized in place, and its data is sent once.
+			expect(new Set(placements().map(placement => placement.id)).size).toBe(1);
+			expect(transmissions).toHaveLength(1);
+		} finally {
+			for (const component of components) component.dispose?.();
+			tui.stop();
+			if (originalRows) Object.defineProperty(process.stdout, "rows", originalRows);
+			else Reflect.deleteProperty(process.stdout, "rows");
+		}
+	});
+
 	it("keeps preview rows aligned with later content when the transcript occupies native scrollback", async () => {
 		settings.set("tui.maxInlineImageRows", 4);
 		setTerminalImageProtocol(ImageProtocol.Kitty);

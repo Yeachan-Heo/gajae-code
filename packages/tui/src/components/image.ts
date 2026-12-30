@@ -34,6 +34,8 @@ export interface ImageOptions {
 	maxHeightCells?: number;
 	filename?: string;
 	refetch?: () => string;
+	/** Current size caps. Read again after each invalidation, so a cached Image follows a terminal resize. */
+	resolveLimits?: () => Pick<ImageOptions, "maxWidthCells" | "maxHeightCells">;
 }
 
 export class Image implements Component, KittyImageSource {
@@ -118,7 +120,8 @@ export class Image implements Component, KittyImageSource {
 			return this.#cachedLines;
 		}
 
-		const cap = this.#options.maxWidthCells;
+		const limits = this.#options.resolveLimits?.() ?? this.#options;
+		const cap = limits.maxWidthCells;
 		const maxWidth = cap != null && cap > 0 ? Math.min(width - 2, cap) : width - 2;
 
 		let lines: string[];
@@ -134,7 +137,7 @@ export class Image implements Component, KittyImageSource {
 				}
 				const result = renderImage(base64Data, this.#dimensions, {
 					maxWidthCells: maxWidth,
-					maxHeightCells: this.#options.maxHeightCells,
+					maxHeightCells: limits.maxHeightCells,
 					imageId: this.#kittyImageId,
 					placementId: this.#kittyPlacementId,
 				});

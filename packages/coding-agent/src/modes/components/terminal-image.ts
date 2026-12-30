@@ -40,7 +40,7 @@ export function convertImageToPng(data: string): Promise<string> {
 
 /** Create a terminal Image with the shared inline-image size limits and refetch hook. */
 export function createTerminalImage(data: string, mimeType: string, fallbackColor: (text: string) => string): Image {
-	return new Image(data, mimeType, { fallbackColor }, { ...resolveImageOptions(), refetch: () => data });
+	return new Image(data, mimeType, { fallbackColor }, { resolveLimits: resolveImageOptions, refetch: () => data });
 }
 
 /**
