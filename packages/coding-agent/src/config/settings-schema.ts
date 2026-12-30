@@ -3013,7 +3013,7 @@ export const SETTINGS_SCHEMA = {
 			tab: "tools",
 			label: "Spotlight Output Shaping",
 			description:
-				"Rank lines of large Bash and search results against the current task and keep only relevant lines, with gap markers and the full original saved as an artifact. Off by default; requires an explicit scorer URL.",
+				"Rank lines of large Bash and search results against the current task and keep only relevant lines inside a fixed window, with gap markers and the full original saved as an artifact. Off by default; requires an explicit scorer URL. Outbound tool output is masked only when secrets.enabled is on.",
 		},
 	},
 	"spotlight.url": {
@@ -3023,7 +3023,7 @@ export const SETTINGS_SCHEMA = {
 			tab: "tools",
 			label: "Spotlight scorer URL",
 			description:
-				"HTTP endpoint that receives tool output lines for relevance ranking. Empty disables shaping. Prefer a loopback server such as http://127.0.0.1:PORT; a non-loopback URL sends tool output off this machine, so only set one you trust.",
+				"HTTP endpoint that receives tool output lines for relevance ranking. Empty disables shaping. Prefer a loopback server such as http://127.0.0.1:PORT; a non-loopback URL sends tool output off this machine, so only set one you trust. Outbound masking applies only when secrets.enabled is on.",
 		},
 	},
 	"spotlight.timeoutMs": {
@@ -3045,16 +3045,15 @@ export const SETTINGS_SCHEMA = {
 	},
 	"spotlight.minBytes": {
 		type: "number",
-		default: 4_096,
+		default: 2_600,
 		ui: {
 			tab: "tools",
 			label: "Spotlight minimum size (bytes)",
 			description:
-				"Results smaller than this are left untouched. Applies to the full captured result before shaping.",
+				"Minimum trigger floor. Search results trigger at max(this floor, 2,600 bytes) and Bash output at max(this floor, 3,900 bytes); smaller results are left untouched.",
 			options: [
-				{ value: "1024", label: "1 KB" },
-				{ value: "2048", label: "2 KB" },
-				{ value: "4096", label: "4 KB" },
+				{ value: "2600", label: "2.6 KB (search trigger)" },
+				{ value: "3900", label: "3.9 KB (Bash trigger)" },
 				{ value: "8192", label: "8 KB" },
 				{ value: "16384", label: "16 KB" },
 				{ value: "65536", label: "64 KB" },

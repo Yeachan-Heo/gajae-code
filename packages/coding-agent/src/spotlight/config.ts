@@ -8,10 +8,21 @@ import { HttpSpotlightScorer } from "./client";
 /** Built-in search-type tools whose large text results Spotlight may shape. */
 export const SPOTLIGHT_SEARCH_TOOLS: ReadonlySet<string> = new Set(["search", "find", "ast_grep"]);
 
+/** Per-tool value triggers (bytes) and the default `spotlight.minBytes` floor. */
+export const SPOTLIGHT_BASH_TRIGGER_BYTES = 3_900;
+export const SPOTLIGHT_SEARCH_TRIGGER_BYTES = 2_600;
+export const SPOTLIGHT_MIN_BYTES_DEFAULT = SPOTLIGHT_SEARCH_TRIGGER_BYTES;
+
+export type SpotlightToolKind = "bash" | "search";
 export interface SpotlightConfig {
 	readonly url: string;
 	readonly timeoutMs: number;
 	readonly minBytes: number;
+}
+
+/** Effective shaping trigger: the configured floor raised to the tool's own trigger. */
+export function spotlightTriggerBytes(config: Pick<SpotlightConfig, "minBytes">, kind: SpotlightToolKind): number {
+	return Math.max(config.minBytes, kind === "search" ? SPOTLIGHT_SEARCH_TRIGGER_BYTES : SPOTLIGHT_BASH_TRIGGER_BYTES);
 }
 
 /**
@@ -31,7 +42,7 @@ export function resolveSpotlightConfig(settings: Settings | undefined): Spotligh
 		return undefined;
 	}
 	const timeoutMs = Math.max(1, Math.trunc(settings.get("spotlight.timeoutMs") ?? 2_000));
-	const minBytes = Math.max(1, Math.trunc(settings.get("spotlight.minBytes") ?? 4_096));
+	const minBytes = Math.max(1, Math.trunc(settings.get("spotlight.minBytes") ?? SPOTLIGHT_MIN_BYTES_DEFAULT));
 	return { url, timeoutMs, minBytes };
 }
 

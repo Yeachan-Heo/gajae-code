@@ -10,6 +10,7 @@ import type { SpotlightCallContext, SpotlightScorer } from "./types";
 
 const DEFAULT_MODEL = "gjc-spotlight";
 const THINKING = "low";
+export const MAX_SPOTLIGHT_RESPONSE_BYTES = 1_048_576;
 
 export interface HttpSpotlightScorerOptions {
 	url: string;
@@ -25,6 +26,57 @@ function isHttpUrl(value: string): boolean {
 		return parsed.protocol === "http:" || parsed.protocol === "https:";
 	} catch {
 		return false;
+	}
+}
+
+/** Read a response body without buffering more than `maxBytes`; null means the body exceeded the bound. */
+async function readBoundedResponseText(response: Response, maxBytes: number): Promise<string | null> {
+	const declared = response.headers.get("content-length");
+	if (declared) {
+		const declaredBytes = Number(declared);
+		if (Number.isFinite(declaredBytes) && declaredBytes > maxBytes) {
+			try {
+				await response.body?.cancel();
+			} catch {
+				// body already closed
+			}
+			return null;
+		}
+	}
+	if (!response.body) {
+		const text = await response.text();
+		return Buffer.byteLength(text, "utf-8") > maxBytes ? null : text;
+	}
+	const reader = response.body.getReader();
+	const decoder = new TextDecoder();
+	let bytes = 0;
+	let text = "";
+	try {
+		while (true) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			if (!value) continue;
+			bytes += value.byteLength;
+			if (bytes > maxBytes) {
+				try {
+					await reader.cancel();
+				} catch {
+					// body already closed
+				}
+				return null;
+			}
+			text += decoder.decode(value, { stream: true });
+		}
+		text += decoder.decode();
+		return text;
+	} catch {
+		return null;
+	} finally {
+		try {
+			reader.releaseLock();
+		} catch {
+			// reader already released
+		}
 	}
 }
 
@@ -99,8 +151,10 @@ export class HttpSpotlightScorer implements SpotlightScorer {
 				headers: { "content-type": "application/json" },
 				body: JSON.stringify(payload),
 				signal: requestSignal,
+				redirect: "error",
 			});
-			const text = await response.text();
+			const text = await readBoundedResponseText(response, MAX_SPOTLIGHT_RESPONSE_BYTES);
+			if (text === null) return null;
 			if (!response.ok) return null;
 			return parseScores(text, items.length);
 		} catch {

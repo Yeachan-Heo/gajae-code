@@ -1,30 +1,47 @@
 /**
  * Spotlight line selection for large Bash and search tool output.
  *
- * Scores non-forced lines through a {@link SpotlightScorer}, keeps the highest
- * scored lines that fit inside the existing result budget, and always keeps
- * head, tail, error/failure/status, and search-structure lines. Every gap is
- * replaced by a marker naming the omitted line range and the full artifact.
- * Any failure returns null so the caller keeps the existing output untouched.
+ * Scores lines through a {@link SpotlightScorer}, selects them by rank inside
+ * an explicit per-tool window budget, and always keeps the first and last
+ * lines and Bash exit/status lines. Bash error/failure lines and search
+ * structure lines are kept first but bounded when they alone exceed the
+ * budget. Every gap is replaced by a marker naming the exact omitted range
+ * in the artifact and the full artifact. Any failure returns null so the
+ * caller keeps the existing output untouched.
  */
 import { estimateTextTokensHeuristic } from "@gajae-code/agent-core/compaction";
+import { SPOTLIGHT_BASH_TRIGGER_BYTES, SPOTLIGHT_SEARCH_TRIGGER_BYTES } from "./config";
 import type { SpotlightCallContext, SpotlightOmittedRange, SpotlightScorer, SpotlightShapingMeta } from "./types";
 
 const FENCE_OPEN = "<untrusted-content>\n";
 const FENCE_CLOSE = "\n</untrusted-content>";
 const FORCED_HEAD_LINES = 3;
 const FORCED_TAIL_LINES = 3;
-const MARKER_RESERVE_BYTES = 110;
+const CONTEXT_RADIUS = 1;
 const PLACEHOLDER_ARTIFACT_ID = "0".repeat(24);
+
+export const SPOTLIGHT_BASH_WINDOW_BUDGET = 3_000;
+export const SPOTLIGHT_SEARCH_WINDOW_BUDGET = 2_000;
+export const SPOTLIGHT_MIN_SAVED_TOKENS = 100;
 
 const ERROR_OR_FAILURE_PATTERN =
 	/\b(?:errors?|fail(?:ed|ing|s|ure|ures)?|fatal|exception|panic|traceback|denied|refused|aborted|segmentation\s+fault|assert(?:ion)?\s+failed|not\s+found|no\s+such\s+file|cannot|can't|unable)\b/i;
 const STATUS_PATTERN = /\b(?:exit\s+(?:code|status)|exited\s+with|command\s+exited|status\s*[:=]\s*-?\d+)\b/i;
 const SEARCH_STRUCTURE_PATTERN = /^\s*(?:#{1,6}\s|Showing files\b|Skipped\b)/;
 
-function isForcedLine(line: string, toolKind: "bash" | "search"): boolean {
-	if (ERROR_OR_FAILURE_PATTERN.test(line) || STATUS_PATTERN.test(line)) return true;
-	return toolKind === "search" && SEARCH_STRUCTURE_PATTERN.test(line);
+interface FlagPrefixes {
+	readonly errors: readonly number[];
+	readonly structures: readonly number[];
+}
+
+function buildPrefix(flags: readonly boolean[]): number[] {
+	const prefix = Array.from<number>({ length: flags.length + 1 }).fill(0);
+	for (let i = 0; i < flags.length; i++) prefix[i + 1] = prefix[i]! + (flags[i] ? 1 : 0);
+	return prefix;
+}
+
+function countFlags(prefix: readonly number[], start: number, end: number): number {
+	return prefix[end + 1]! - prefix[start]!;
 }
 
 function unwrapUntrustedFence(text: string): { body: string; fenced: boolean } {
@@ -48,12 +65,58 @@ function splitLines(body: string): { lines: string[]; trailingNewline: boolean }
 	return { lines: parts, trailingNewline };
 }
 
+function countNewlines(text: string): number {
+	let count = 0;
+	for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) count++;
+	return count;
+}
+
+function markerLineNumber(index0: number, fenced: boolean): number {
+	// A fenced result has `<untrusted-content>` on artifact line 1, so body line i is artifact line i + 2.
+	return index0 + 2 + (fenced ? 0 : -1);
+}
+
+function markerText(
+	start0: number,
+	end0: number,
+	artifactId: string,
+	options: {
+		readonly fenced: boolean;
+		readonly toolKind: "bash" | "search";
+		readonly prefixes: FlagPrefixes;
+	},
+): string {
+	const start = markerLineNumber(start0, options.fenced);
+	const end = markerLineNumber(end0, options.fenced);
+	const parts: string[] = [start === end ? `line ${start} omitted` : `lines ${start}-${end} omitted`];
+	if (options.toolKind === "bash") {
+		const omittedErrors = countFlags(options.prefixes.errors, start0, end0);
+		if (omittedErrors > 0) {
+			parts.push(
+				omittedErrors === 1 ? "1 error/failure line omitted" : `${omittedErrors} error/failure lines omitted`,
+			);
+		}
+	} else {
+		const omittedStructures = countFlags(options.prefixes.structures, start0, end0);
+		if (omittedStructures > 0) {
+			parts.push(
+				omittedStructures === 1
+					? "1 structure/notice line omitted"
+					: `${omittedStructures} structure/notice lines omitted`,
+			);
+		}
+	}
+	return `… [${parts.join(", ")} · full output: artifact://${artifactId}]`;
+}
+
 function render(
 	lines: readonly string[],
 	kept: ReadonlySet<number>,
 	artifactId: string,
 	trailingNewline: boolean,
 	fenced: boolean,
+	toolKind: "bash" | "search",
+	prefixes: FlagPrefixes,
 ): { text: string; omittedRanges: SpotlightOmittedRange[] } {
 	const pieces: string[] = [];
 	const omittedRanges: SpotlightOmittedRange[] = [];
@@ -67,10 +130,11 @@ function render(
 		const start = i;
 		while (i < lines.length && !kept.has(i)) i++;
 		const end = i - 1;
-		omittedRanges.push({ start: start + 1, end: end + 1 });
-		const count = end - start + 1;
-		const label = count === 1 ? `line ${start + 1}` : `lines ${start + 1}-${end + 1}`;
-		pieces.push(`… [${label} omitted · full output: artifact://${artifactId}]`);
+		omittedRanges.push({
+			start: markerLineNumber(start, fenced),
+			end: markerLineNumber(end, fenced),
+		});
+		pieces.push(markerText(start, end, artifactId, { fenced, toolKind, prefixes }));
 	}
 	let body = pieces.join("\n");
 	if (trailingNewline) body += "\n";
@@ -78,10 +142,21 @@ function render(
 	return { text: body, omittedRanges };
 }
 
+function lowerBound(sorted: readonly number[], value: number): number {
+	let lo = 0;
+	let hi = sorted.length;
+	while (lo < hi) {
+		const mid = (lo + hi) >>> 1;
+		if (sorted[mid]! < value) lo = mid + 1;
+		else hi = mid;
+	}
+	return lo;
+}
+
 export interface ShapeSpotlightInput {
 	readonly text: string;
-	/** Today's visible result text; shaping is adopted only when it saves tokens against this. */
-	readonly baselineText: string;
+	/** Optional previous visible text kept for callers; shaping budget and token accounting use `text`. */
+	readonly baselineText?: string;
 	readonly toolKind: "bash" | "search";
 	readonly context: SpotlightCallContext;
 	readonly scorer: SpotlightScorer;
@@ -91,6 +166,8 @@ export interface ShapeSpotlightInput {
 		/** Save `text` as an artifact when no artifact exists yet. */
 		readonly save?: (original: string) => Promise<string | undefined>;
 	};
+	/** User-configured minimum captured bytes; per-tool trigger bytes still apply. */
+	readonly minBytes?: number;
 	signal?: AbortSignal;
 }
 
@@ -99,102 +176,255 @@ export interface ShapeSpotlightSuccess {
 	readonly meta: SpotlightShapingMeta;
 }
 
+interface SelectionInput {
+	readonly lines: readonly string[];
+	readonly fenced: boolean;
+	readonly trailingNewline: boolean;
+	readonly toolKind: "bash" | "search";
+	readonly artifactId: string;
+	readonly prefixes: FlagPrefixes;
+	readonly alwaysKept: ReadonlySet<number>;
+	readonly errorIndexes: readonly number[];
+	readonly structureIndexes: readonly number[];
+	readonly ranked: readonly { readonly index: number; readonly score: number }[];
+	readonly scoreByIndex: ReadonlyMap<number, number>;
+}
+
+interface SelectionOutcome {
+	readonly text: string;
+	readonly omittedRanges: readonly SpotlightOmittedRange[];
+	readonly keptLines: number;
+}
+
+function trackByRank(indexes: readonly number[], scoreByIndex: ReadonlyMap<number, number>): number[] {
+	const unique = [...new Set(indexes)].sort((a, b) => a - b);
+	if (unique.length <= 1) return unique;
+	const first = unique[0]!;
+	const last = unique[unique.length - 1]!;
+	const middle = unique
+		.slice(1, -1)
+		.sort((a, b) => (scoreByIndex.get(b) ?? -Infinity) - (scoreByIndex.get(a) ?? -Infinity) || a - b);
+	return [first, last, ...middle];
+}
+
+function selectWithinBudget(input: SelectionInput): SelectionOutcome | null {
+	const { lines, fenced, trailingNewline, toolKind, artifactId, prefixes, alwaysKept, ranked, scoreByIndex } = input;
+	const budget = toolKind === "search" ? SPOTLIGHT_SEARCH_WINDOW_BUDGET : SPOTLIGHT_BASH_WINDOW_BUDGET;
+	const kept = new Set<number>(alwaysKept);
+	const keptSorted = [...alwaysKept].sort((a, b) => a - b);
+	const initial = render(lines, kept, artifactId, trailingNewline, fenced, toolKind, prefixes);
+	let footprint = Buffer.byteLength(initial.text, "utf-8");
+	if (footprint > budget || kept.size >= lines.length) return null;
+
+	const markerPieceCost = (start: number, end: number): number =>
+		Buffer.byteLength(markerText(start, end, artifactId, { fenced, toolKind, prefixes }), "utf-8") + 1;
+	const linePieceCost = (index: number): number => Buffer.byteLength(lines[index]!, "utf-8") + 1;
+
+	const deltaForGroup = (group: readonly number[]): number => {
+		let delta = 0;
+		let previousAdded: number | undefined;
+		for (const j of group) {
+			const pos = lowerBound(keptSorted, j);
+			const nextKept = pos < keptSorted.length ? keptSorted[pos]! : lines.length;
+			const basePrev = pos > 0 ? keptSorted[pos - 1]! : -1;
+			const prevKept = previousAdded !== undefined && previousAdded > basePrev ? previousAdded : basePrev;
+			const before = markerPieceCost(prevKept + 1, nextKept - 1);
+			let after = linePieceCost(j);
+			if (prevKept + 1 <= j - 1) after += markerPieceCost(prevKept + 1, j - 1);
+			if (j + 1 <= nextKept - 1) after += markerPieceCost(j + 1, nextKept - 1);
+			delta += after - before;
+			previousAdded = j;
+		}
+		return delta;
+	};
+
+	const tryAddGroup = (group: readonly number[]): boolean => {
+		const unique = [...new Set(group)]
+			.filter(index => index >= 0 && index < lines.length && !kept.has(index))
+			.sort((a, b) => a - b);
+		if (unique.length === 0) return true;
+		const delta = deltaForGroup(unique);
+		if (footprint + delta > budget) return false;
+		for (const index of unique) {
+			kept.add(index);
+			keptSorted.splice(lowerBound(keptSorted, index), 0, index);
+		}
+		footprint += delta;
+		return true;
+	};
+
+	const isBashError = (index: number): boolean => ERROR_OR_FAILURE_PATTERN.test(lines[index]!);
+
+	const addWithContext = (index: number): boolean => {
+		if (kept.has(index)) return true;
+		if (toolKind === "search") return tryAddGroup([index]);
+		const group = [index];
+		for (let offset = -CONTEXT_RADIUS; offset <= CONTEXT_RADIUS; offset++) {
+			if (offset === 0) continue;
+			const neighbor = index + offset;
+			if (neighbor < 0 || neighbor >= lines.length || kept.has(neighbor)) continue;
+			// Omitted forced errors were already budgeted in priority order; do not smuggle them back as context.
+			if (isBashError(neighbor)) continue;
+			group.push(neighbor);
+		}
+		if (tryAddGroup(group)) return true;
+		return tryAddGroup([index]);
+	};
+
+	const forcedIndexes = toolKind === "bash" ? input.errorIndexes : input.structureIndexes;
+	for (const index of trackByRank(forcedIndexes, scoreByIndex)) {
+		if (kept.has(index)) continue;
+		// Forced lines claim budget before context so first/last/best-ranked errors stay prioritized.
+		tryAddGroup([index]);
+	}
+
+	const forcedSet = new Set(forcedIndexes);
+	for (const entry of ranked) {
+		if (alwaysKept.has(entry.index) || forcedSet.has(entry.index) || kept.has(entry.index)) continue;
+		addWithContext(entry.index);
+	}
+
+	if (toolKind === "bash") {
+		// One extra context pass around lines that were already forced/always kept or selected without their neighbours.
+		const owners = [...kept].sort(
+			(a, b) => (scoreByIndex.get(b) ?? -Infinity) - (scoreByIndex.get(a) ?? -Infinity) || a - b,
+		);
+		for (const owner of owners) {
+			for (let offset = -CONTEXT_RADIUS; offset <= CONTEXT_RADIUS; offset++) {
+				if (offset === 0) continue;
+				const neighbor = owner + offset;
+				if (neighbor < 0 || neighbor >= lines.length || kept.has(neighbor)) continue;
+				if (isBashError(neighbor)) continue;
+				tryAddGroup([neighbor]);
+			}
+		}
+	}
+
+	if (kept.size >= lines.length) return null;
+	const final = render(lines, kept, artifactId, trailingNewline, fenced, toolKind, prefixes);
+	if (Buffer.byteLength(final.text, "utf-8") > budget) return null;
+	return {
+		text: final.text,
+		omittedRanges: final.omittedRanges,
+		keptLines: kept.size,
+	};
+}
+
 /**
  * Shape `text` for the current call. Returns null (keep today's result) when
- * the scorer returns no usable scores, no line can be omitted, the artifact
- * cannot be supplied, or the shaped text does not measurably save tokens.
+ * the input is below the per-tool trigger, the scorer returns no usable
+ * scores, no line can be omitted, the artifact cannot be supplied, or the
+ * shaped text does not measurably save at least {@link SPOTLIGHT_MIN_SAVED_TOKENS}.
  */
 export async function shapeSpotlightResult(input: ShapeSpotlightInput): Promise<ShapeSpotlightSuccess | null> {
 	try {
 		if (input.signal?.aborted) return null;
-		if (Buffer.byteLength(input.baselineText, "utf-8") <= 0) return null;
+		const sourceBytes = Buffer.byteLength(input.text, "utf-8");
+		const triggerBytes = Math.max(
+			input.minBytes ?? 0,
+			input.toolKind === "search" ? SPOTLIGHT_SEARCH_TRIGGER_BYTES : SPOTLIGHT_BASH_TRIGGER_BYTES,
+		);
+		if (sourceBytes < triggerBytes) return null;
 		const { body, fenced } = unwrapUntrustedFence(input.text);
 		const { lines, trailingNewline } = splitLines(body);
 		if (lines.length <= FORCED_HEAD_LINES + FORCED_TAIL_LINES) return null;
 
-		const forced = new Set<number>();
-		for (let i = 0; i < Math.min(FORCED_HEAD_LINES, lines.length); i++) forced.add(i);
-		for (let i = Math.max(0, lines.length - FORCED_TAIL_LINES); i < lines.length; i++) forced.add(i);
-		for (let i = 0; i < lines.length; i++) {
-			if (!forced.has(i) && isForcedLine(lines[i]!, input.toolKind)) forced.add(i);
+		const alwaysKept = new Set<number>();
+		for (let i = 0; i < FORCED_HEAD_LINES; i++) alwaysKept.add(i);
+		for (let i = lines.length - FORCED_TAIL_LINES; i < lines.length; i++) alwaysKept.add(i);
+		if (input.toolKind === "bash") {
+			for (let i = 0; i < lines.length; i++) {
+				if (!alwaysKept.has(i) && STATUS_PATTERN.test(lines[i]!)) alwaysKept.add(i);
+			}
 		}
 
-		const candidates: number[] = [];
+		const itemIndexes: number[] = [];
 		for (let i = 0; i < lines.length; i++) {
-			if (!forced.has(i) && lines[i]!.trim().length > 0) candidates.push(i);
+			if (alwaysKept.has(i)) continue;
+			if (lines[i]!.trim().length === 0) continue;
+			itemIndexes.push(i);
 		}
-		if (candidates.length === 0) return null;
+		if (itemIndexes.length === 0) return null;
 
 		const scores = await input.scorer.score(
-			candidates.map(index => lines[index]!),
+			itemIndexes.map(index => lines[index]!),
 			input.context,
 			input.signal,
 		);
-		if (input.signal?.aborted || !scores || scores.length !== candidates.length) return null;
+		if (input.signal?.aborted || !scores || scores.length !== itemIndexes.length) return null;
 		if (!scores.every(score => typeof score === "number" && Number.isFinite(score))) return null;
 
-		const ranked = candidates
+		const scoreByIndex = new Map<number, number>();
+		for (let i = 0; i < itemIndexes.length; i++) scoreByIndex.set(itemIndexes[i]!, scores[i]!);
+		const ranked = itemIndexes
 			.map((index, order) => ({ index, score: scores[order]! }))
-			.filter(entry => entry.score > 0)
 			.sort((a, b) => b.score - a.score || a.index - b.index);
 
-		const baselineBytes = Buffer.byteLength(input.baselineText, "utf-8");
-		const limit = baselineBytes - 1;
-		const forcedRender = render(lines, forced, PLACEHOLDER_ARTIFACT_ID, trailingNewline, fenced);
-		if (Buffer.byteLength(forcedRender.text, "utf-8") > limit) return null;
-
-		const kept = new Set(forced);
-		let estimatedBytes = Buffer.byteLength(forcedRender.text, "utf-8");
-		for (const entry of ranked) {
-			const lineBytes = Buffer.byteLength(lines[entry.index]!, "utf-8");
-			if (estimatedBytes + lineBytes + MARKER_RESERVE_BYTES > limit) continue;
-			kept.add(entry.index);
-			estimatedBytes += lineBytes + MARKER_RESERVE_BYTES;
+		const errorFlags = input.toolKind === "bash" ? lines.map(line => ERROR_OR_FAILURE_PATTERN.test(line)) : [];
+		const structureFlags = input.toolKind === "search" ? lines.map(line => SEARCH_STRUCTURE_PATTERN.test(line)) : [];
+		const errorIndexes: number[] = [];
+		const structureIndexes: number[] = [];
+		if (input.toolKind === "bash") {
+			for (let i = 0; i < lines.length; i++) {
+				if (!alwaysKept.has(i) && errorFlags[i] && lines[i]!.trim().length > 0) errorIndexes.push(i);
+			}
+		} else {
+			for (let i = 0; i < lines.length; i++) {
+				if (!alwaysKept.has(i) && structureFlags[i]) structureIndexes.push(i);
+			}
 		}
+		const prefixes: FlagPrefixes = {
+			errors: buildPrefix(errorFlags),
+			structures: buildPrefix(structureFlags),
+		};
+		const selectionInputBase = {
+			lines,
+			fenced,
+			trailingNewline,
+			toolKind: input.toolKind,
+			prefixes,
+			alwaysKept,
+			errorIndexes,
+			structureIndexes,
+			ranked,
+			scoreByIndex,
+		} as const;
 
-		if (kept.size >= lines.length) return null;
-		const planned = render(lines, kept, PLACEHOLDER_ARTIFACT_ID, trailingNewline, fenced);
-		if (Buffer.byteLength(planned.text, "utf-8") > limit) return null;
-
-		// Only save the artifact once a plausible selection exists; if saving fails, do not cut.
 		let artifactId = input.artifact.existingId;
 		if (!artifactId) {
+			const provisional = selectWithinBudget({ ...selectionInputBase, artifactId: PLACEHOLDER_ARTIFACT_ID });
+			if (!provisional) return null;
 			if (!input.artifact.save) return null;
 			const saved = await input.artifact.save(input.text);
-			if (!saved) return null;
+			if (!saved || input.signal?.aborted) return null;
 			artifactId = saved;
 		}
-		if (input.signal?.aborted) return null;
 
-		const rankedOptional = ranked.filter(entry => kept.has(entry.index)).reverse(); // lowest score first
-		const tokensBefore = estimateTextTokensHeuristic(input.baselineText);
-		let current = render(lines, kept, artifactId, trailingNewline, fenced);
-		let currentBytes = Buffer.byteLength(current.text, "utf-8");
-		let tokensAfter = estimateTextTokensHeuristic(current.text);
-		while ((currentBytes > limit || tokensAfter >= tokensBefore) && rankedOptional.length > 0) {
-			const drop = rankedOptional.shift();
-			if (!drop) break;
-			kept.delete(drop.index);
-			current = render(lines, kept, artifactId, trailingNewline, fenced);
-			currentBytes = Buffer.byteLength(current.text, "utf-8");
-			tokensAfter = estimateTextTokensHeuristic(current.text);
-		}
-		if (currentBytes > limit || tokensAfter >= tokensBefore) return null;
-		if (current.omittedRanges.length === 0) return null;
+		const selected = selectWithinBudget({ ...selectionInputBase, artifactId });
+		if (!selected) return null;
 
+		const tokensBefore = estimateTextTokensHeuristic(input.text);
+		const tokensAfter = estimateTextTokensHeuristic(selected.text);
+		if (tokensBefore - tokensAfter < SPOTLIGHT_MIN_SAVED_TOKENS) return null;
+
+		const totalLines = splitLines(input.text).lines.length;
 		return {
-			text: current.text,
+			text: selected.text,
 			meta: {
 				kind: "spotlight",
 				artifactId,
 				tokensBefore,
 				tokensAfter,
-				totalLines: lines.length,
-				keptLines: kept.size,
-				omittedRanges: current.omittedRanges,
+				totalLines,
+				keptLines: selected.keptLines,
+				omittedRanges: selected.omittedRanges,
 			},
 		};
 	} catch {
 		return null;
 	}
+}
+
+export function countSpotlightSourceNewlines(text: string): number {
+	return countNewlines(text);
 }

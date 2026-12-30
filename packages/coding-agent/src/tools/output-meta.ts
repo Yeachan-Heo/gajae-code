@@ -32,6 +32,7 @@ import {
 	isJsonProtocolText,
 	resolveSpotlightConfig,
 	SPOTLIGHT_SEARCH_TOOLS,
+	spotlightTriggerBytes,
 } from "../spotlight/config";
 import { buildSpotlightCallContext } from "../spotlight/context";
 import { shapeSpotlightResult } from "../spotlight/shape";
@@ -1473,6 +1474,12 @@ async function outputRedactionFor(settings: Settings): Promise<readonly string[]
 	return plain.length > 0 ? plain : undefined;
 }
 
+function countNewlineCharacters(text: string): number {
+	let count = 0;
+	for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) count++;
+	return count;
+}
+
 function singleShapeableText(content: readonly (TextContent | ImageContent)[]): string | undefined {
 	let text: string | undefined;
 	for (const block of content) {
@@ -1492,8 +1499,9 @@ async function shapeSearchResultWithSpotlight(args: {
 	signal: AbortSignal | undefined;
 	context: AgentToolContext | undefined;
 	settings: Settings;
+	plainSecrets?: readonly string[];
 }): Promise<AgentToolResult> {
-	const { result, sourceText, toolName, context, settings } = args;
+	const { result, sourceText, toolName, context, settings, plainSecrets } = args;
 	if (Buffer.byteLength(sourceText, "utf-8") > DEFAULT_ARTIFACT_MAX_BYTES) return result;
 	const existingMeta: OutputMeta | undefined = result.details?.meta;
 	if (existingMeta?.shaping) return result;
@@ -1528,12 +1536,19 @@ async function shapeSearchResultWithSpotlight(args: {
 		context: callContext,
 		scorer,
 		signal: args.signal,
+		minBytes: config.minBytes,
 		artifact: {
-			existingId: existingArtifactId,
+			// A baseline artifact may hold unmasked output; when secret masking is active,
+			// publish a fresh masked copy and name that artifact in the markers.
+			existingId: plainSecrets ? undefined : existingArtifactId,
 			save: capability
 				? async (original): Promise<string | undefined> => {
 						try {
-							return await capability.saveArtifact(original, toolName);
+							const savedText = plainSecrets ? maskExcerptSecrets(original, plainSecrets) : original;
+							if (plainSecrets && countNewlineCharacters(savedText) !== countNewlineCharacters(original)) {
+								return undefined;
+							}
+							return await capability.saveArtifact(savedText, toolName);
 						} catch {
 							return undefined;
 						}
@@ -1577,7 +1592,11 @@ async function wrappedExecute(
 		let spotlightSource: string | undefined;
 		if (settings && spotlightConfig && SPOTLIGHT_SEARCH_TOOLS.has(this.name)) {
 			const single = singleShapeableText(result.content);
-			if (single && Buffer.byteLength(single, "utf-8") >= spotlightConfig.minBytes && !isJsonProtocolText(single)) {
+			if (
+				single &&
+				Buffer.byteLength(single, "utf-8") >= spotlightTriggerBytes(spotlightConfig, "search") &&
+				!isJsonProtocolText(single)
+			) {
 				spotlightSource = single;
 			}
 		}
@@ -1599,6 +1618,7 @@ async function wrappedExecute(
 				signal,
 				context,
 				settings,
+				plainSecrets,
 			});
 		}
 

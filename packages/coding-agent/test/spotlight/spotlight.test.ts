@@ -1,16 +1,28 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import type { AgentTool, AgentToolContext, AgentToolResult } from "@gajae-code/agent-core";
 import { z } from "@gajae-code/ai";
 import type { AssistantMessage, UserMessage } from "@gajae-code/ai/core";
 import { Settings } from "../../src/config/settings";
-import { executeBash } from "../../src/exec/bash-executor";
+import { executeBash, setShellFactoryForTests } from "../../src/exec/bash-executor";
 import { getSettingsForTab } from "../../src/modes/components/settings-defs";
 import { createReadonlySessionManager, SessionManager } from "../../src/session/session-manager";
-import { HttpSpotlightScorer } from "../../src/spotlight/client";
-import { resolveSpotlightConfig, SPOTLIGHT_SEARCH_TOOLS } from "../../src/spotlight/config";
+import { HttpSpotlightScorer, MAX_SPOTLIGHT_RESPONSE_BYTES } from "../../src/spotlight/client";
+import {
+	resolveSpotlightConfig,
+	SPOTLIGHT_MIN_BYTES_DEFAULT,
+	SPOTLIGHT_SEARCH_TOOLS,
+	spotlightTriggerBytes,
+} from "../../src/spotlight/config";
 import { buildSpotlightCallContext } from "../../src/spotlight/context";
-import { shapeSpotlightResult } from "../../src/spotlight/shape";
-import type { SpotlightCallContext, SpotlightScorer } from "../../src/spotlight/types";
+import {
+	SPOTLIGHT_BASH_WINDOW_BUDGET,
+	SPOTLIGHT_MIN_SAVED_TOKENS,
+	shapeSpotlightResult,
+} from "../../src/spotlight/shape";
+import type { SpotlightCallContext, SpotlightScorer, SpotlightShapingMeta } from "../../src/spotlight/types";
 import { wrapToolWithMetaNotice } from "../../src/tools/output-meta";
 
 interface WireBody {
@@ -48,6 +60,7 @@ function startScoringServer(handler: (body: WireBody) => Response | Promise<Resp
 }
 
 afterEach(() => {
+	setShellFactoryForTests(undefined);
 	while (servers.length > 0) {
 		const server = servers.pop();
 		try {
@@ -158,6 +171,26 @@ describe("Spotlight HTTP client", () => {
 		}
 	});
 
+	test("does not follow redirects", async () => {
+		const target = startScoringServer(() => Response.json({ answers: { line: { scores: [1] } } }));
+		const redirect = startScoringServer(() => new Response(null, { status: 302, headers: { location: target.url } }));
+		const scorer = new HttpSpotlightScorer({ url: redirect.url, timeoutMs: 1_000 });
+		expect(await scorer.score(["one"], baseContext)).toBeNull();
+		expect(redirect.requests).toHaveLength(1);
+		expect(target.requests).toHaveLength(0);
+	});
+
+	test("rejects an oversized response body", async () => {
+		const oversized = JSON.stringify({
+			answers: { line: { scores: [1] } },
+			padding: "x".repeat(MAX_SPOTLIGHT_RESPONSE_BYTES),
+		});
+		const server = startScoringServer(() => new Response(oversized, { status: 200 }));
+		const scorer = new HttpSpotlightScorer({ url: server.url, timeoutMs: 1_000 });
+		expect(Buffer.byteLength(oversized, "utf-8")).toBeGreaterThan(MAX_SPOTLIGHT_RESPONSE_BYTES);
+		expect(await scorer.score(["one"], baseContext)).toBeNull();
+	});
+
 	test("returns null on cancellation and pre-aborted signals", async () => {
 		const server = startScoringServer(async () => {
 			await Bun.sleep(300);
@@ -183,7 +216,10 @@ describe("Spotlight HTTP client", () => {
 			resolveSpotlightConfig(
 				Settings.isolated({ "spotlight.enabled": true, "spotlight.url": "http://127.0.0.1:9/score" }),
 			),
-		).toEqual({ url: "http://127.0.0.1:9/score", timeoutMs: 2_000, minBytes: 4_096 });
+		).toEqual({ url: "http://127.0.0.1:9/score", timeoutMs: 2_000, minBytes: SPOTLIGHT_MIN_BYTES_DEFAULT });
+		expect(SPOTLIGHT_MIN_BYTES_DEFAULT).toBe(2_600);
+		expect(spotlightTriggerBytes({ minBytes: SPOTLIGHT_MIN_BYTES_DEFAULT }, "search")).toBe(2_600);
+		expect(spotlightTriggerBytes({ minBytes: SPOTLIGHT_MIN_BYTES_DEFAULT }, "bash")).toBe(3_900);
 	});
 
 	test("builds bounded call context from branch messages and tool intent", () => {
@@ -269,7 +305,7 @@ describe("Spotlight line shaping", () => {
 		expect(result!.text).toContain("needle row with the answer");
 		expect(result!.text).toContain("artifact://art-shape-1");
 		expect(result!.text).toContain("omitted");
-		expect(result!.text).not.toContain("noise row 010");
+		expect(result!.text).not.toContain("noise row 150");
 		expect(result!.meta).toMatchObject({
 			kind: "spotlight",
 			artifactId: "art-shape-1",
@@ -279,12 +315,12 @@ describe("Spotlight line shaping", () => {
 		expect(result!.meta.tokensBefore).toBeGreaterThan(result!.meta.tokensAfter);
 	});
 
-	test("preserves the untrusted fence and search structural lines", async () => {
-		const lines = Array.from({ length: 120 }, (_, i) => {
+	test("preserves the untrusted fence and search structural lines without forcing match content", async () => {
+		const lines = Array.from({ length: 220 }, (_, i) => {
 			if (i === 0) return "# src/file.ts";
-			if (i === 30) return "*31|needle match line";
-			if (i === 80) return "error: failed to open file";
-			return ` ${String(i).padStart(3, "0")}|noise ${i}`;
+			if (i === 30) return "*31|needle match line padding padding padding";
+			if (i === 80) return "error: failed to open file padding padding padding";
+			return ` ${String(i).padStart(3, "0")}|noise payload padding padding padding ${i}`;
 		});
 		const text = `<untrusted-content>\n${lines.join("\n")}\n</untrusted-content>`;
 		const baselineText = `<untrusted-content>\n${lines.slice(70).join("\n")}\n</untrusted-content>`;
@@ -300,8 +336,9 @@ describe("Spotlight line shaping", () => {
 		expect(result!.text.startsWith("<untrusted-content>\n")).toBe(true);
 		expect(result!.text.endsWith("\n</untrusted-content>")).toBe(true);
 		expect(result!.text).toContain("# src/file.ts");
-		expect(result!.text).toContain("*31|needle match line");
-		expect(result!.text).toContain("error: failed to open file");
+		expect(result!.text).toContain("*31|needle match line padding padding padding");
+		// A search content line matching the failure regex is ranked like any other line, not forced.
+		expect(result!.text).not.toContain("error: failed to open file");
 	});
 
 	test("returns null when the scorer fails, throws, cancels, or the artifact cannot be saved", async () => {
@@ -345,8 +382,8 @@ describe("Spotlight line shaping", () => {
 		).toBeNull();
 	});
 
-	test("rejects wrong-length scorer replies and non-saving selections", async () => {
-		const lines = Array.from({ length: 100 }, (_, i) => `line ${i} padding padding padding padding`);
+	test("rejects wrong-length scorer replies and selections that cannot fit the forced frame", async () => {
+		const lines = Array.from({ length: 160 }, (_, i) => `line ${i} padding padding padding padding`);
 		const text = lines.join("\n");
 		const baselineText = lines.slice(80).join("\n");
 		const shaped = await shapeSpotlightResult({
@@ -358,15 +395,188 @@ describe("Spotlight line shaping", () => {
 			artifact: { save: async () => "art-1" },
 		});
 		expect(shaped).toBeNull();
-		const noSaving = await shapeSpotlightResult({
-			text,
-			baselineText: "line 0",
+		const hugeFrameLines = Array.from({ length: 8 }, (_, i) => `line ${i} ${"x".repeat(640)}`);
+		const noRoom = await shapeSpotlightResult({
+			text: hugeFrameLines.join("\n"),
 			toolKind: "bash",
 			context: baseContext,
 			scorer: { score: async items => items.map(() => 1) },
 			artifact: { save: async () => "art-1" },
 		});
-		expect(noSaving).toBeNull();
+		expect(noRoom).toBeNull();
+	});
+	test("bounds forced Bash error lines, keeps first/last/best-ranked and reports omitted error counts", async () => {
+		const lines = Array.from({ length: 1000 }, (_, i) => {
+			if (i < 3) return `head line ${i}`;
+			if (i >= 997) return `tail line ${i}`;
+			if (i === 700) return "exit code: 1";
+			if (i === 500) return `error: best-error row ${i} padding padding padding`;
+			return `error: row ${String(i).padStart(4, "0")} padding padding padding`;
+		});
+		const result = await shapeSpotlightResult({
+			text: lines.join("\n"),
+			toolKind: "bash",
+			context: baseContext,
+			scorer: { score: async items => items.map(item => (item.includes("best-error") ? 1 : 0.01)) },
+			artifact: { existingId: "bash-errors-1" },
+		});
+		expect(result).not.toBeNull();
+		expect(result!.text).toContain("head line 0");
+		expect(result!.text).toContain("tail line 999");
+		expect(result!.text).toContain("exit code: 1");
+		expect(result!.text).toContain("error: row 0003");
+		expect(result!.text).toContain("error: row 0996");
+		expect(result!.text).toContain("error: best-error row 500");
+		expect(result!.text).toMatch(/\d+ error\/failure lines? omitted/);
+		expect(result!.meta.keptLines).toBeLessThan(1000);
+		expect(result!.meta.omittedRanges.length).toBeGreaterThan(0);
+	});
+
+	test("shapes a search result made entirely of lines matching an error pattern", async () => {
+		const lines = Array.from(
+			{ length: 1000 },
+			(_, i) => `*${i + 1}|throw new Error("match ${i} padding padding padding")`,
+		);
+		const text = `<untrusted-content>\n${lines.join("\n")}\n</untrusted-content>`;
+		const result = await shapeSpotlightResult({
+			text,
+			toolKind: "search",
+			context: baseContext,
+			scorer: { score: async items => items.map(() => 0) },
+			artifact: { existingId: "search-errors-1" },
+		});
+		expect(result).not.toBeNull();
+		expect(result!.text).toContain("omitted");
+		expect(result!.text).toContain("artifact://search-errors-1");
+		expect(Buffer.byteLength(result!.text, "utf-8")).toBeLessThanOrEqual(2_000);
+	});
+
+	test("selects by rank inside the fixed budget and is not swayed by small positive noise", async () => {
+		for (const kind of ["search", "bash"] as const) {
+			const lines = Array.from({ length: 1000 }, (_, i) => {
+				if (i < 3) return `${kind} head ${i}`;
+				if (i >= 997) return `${kind} tail ${i}`;
+				if (i % 20 === 0) return `needle target row ${i} padding padding padding`;
+				return `row ${i} padding padding padding padding padding`;
+			});
+			const text =
+				kind === "search" ? `<untrusted-content>\n${lines.join("\n")}\n</untrusted-content>` : lines.join("\n");
+			const results = [];
+			for (const noise of [0, 0.02]) {
+				results.push(
+					await shapeSpotlightResult({
+						text,
+						toolKind: kind,
+						context: baseContext,
+						scorer: {
+							score: async items => items.map(item => (item.includes("needle") ? 0.9 : noise)),
+						},
+						artifact: { existingId: "rank-noise-1" },
+					}),
+				);
+			}
+			expect(results[0]).not.toBeNull();
+			expect(results[1]).not.toBeNull();
+			expect(results[0]!.text).toBe(results[1]!.text);
+			expect(results[0]!.meta.keptLines).toBeLessThan(120);
+			expect(results[0]!.text.length).toBeLessThan(text.length);
+		}
+	});
+
+	test("keeps one line of context around a highly ranked Bash line when it fits", async () => {
+		const lines = Array.from({ length: 200 }, (_, i) => {
+			if (i === 120) return "needle selected row 120 padding padding padding";
+			return `row ${i} padding padding padding padding padding`;
+		});
+		const result = await shapeSpotlightResult({
+			text: lines.join("\n"),
+			toolKind: "bash",
+			context: baseContext,
+			scorer: { score: async items => items.map(item => (item.includes("needle") ? 1 : 0.1)) },
+			artifact: { existingId: "context-1" },
+		});
+		expect(result).not.toBeNull();
+		expect(result!.text).toContain("needle selected row 120");
+		expect(result!.text).toContain("row 119 padding");
+		expect(result!.text).toContain("row 121 padding");
+	});
+
+	test("uses the per-tool window budget rather than the baseline size", async () => {
+		const lines = Array.from({ length: 1000 }, (_, i) => `row ${i} padding padding padding padding`);
+		const text = lines.join("\n");
+		const header = await shapeSpotlightResult({
+			text,
+			baselineText: "tiny baseline",
+			toolKind: "bash",
+			context: baseContext,
+			scorer: { score: async items => items.map(item => (item.includes("row 500 ") ? 1 : 0)) },
+			artifact: { existingId: "budget-1" },
+		});
+		expect(header).not.toBeNull();
+		expect(Buffer.byteLength(header!.text, "utf-8")).toBeLessThanOrEqual(SPOTLIGHT_BASH_WINDOW_BUDGET);
+		expect(header!.text).toContain("row 500 padding");
+		expect(header!.meta.tokensBefore - header!.meta.tokensAfter).toBeGreaterThanOrEqual(SPOTLIGHT_MIN_SAVED_TOKENS);
+	});
+	test("synthetic fake-ranker table is deterministic, rank-based, and budget-bounded", async () => {
+		const rows: Array<{
+			kind: "search" | "bash";
+			lines: number;
+			noise: number;
+			tokensBefore: number;
+			tokensAfter: number;
+			linesKept: number;
+		}> = [];
+		for (const kind of ["search", "bash"] as const) {
+			for (const lineCount of [200, 1000, 5000]) {
+				for (const noise of [0, 0.02]) {
+					const lines = Array.from({ length: lineCount }, (_, i) => {
+						if (kind === "search") {
+							if (i % 128 === 0) return `# src/file-${i}.ts`;
+							if (i % 20 === 10) return `*${i + 1}|needle hit payload padding padding padding`;
+							return ` ${String(i + 1).padStart(4, "0")}|result row payload padding padding padding`;
+						}
+						if (i % 20 === 10) return `needle target ${i} payload padding padding padding`;
+						return `row ${String(i + 1).padStart(4, "0")} payload padding padding padding`;
+					});
+					const text =
+						kind === "search"
+							? `<untrusted-content>\n${lines.join("\n")}\n</untrusted-content>`
+							: lines.join("\n");
+					const result = await shapeSpotlightResult({
+						text,
+						toolKind: kind,
+						context: baseContext,
+						scorer: {
+							score: async items => items.map(item => (item.includes("needle") ? 0.95 : noise)),
+						},
+						artifact: { existingId: "synthetic-artifact" },
+					});
+					expect(result).not.toBeNull();
+					rows.push({
+						kind,
+						lines: lineCount,
+						noise,
+						tokensBefore: result!.meta.tokensBefore,
+						tokensAfter: result!.meta.tokensAfter,
+						linesKept: result!.meta.keptLines,
+					});
+				}
+			}
+		}
+		expect(rows).toEqual([
+			{ kind: "search", lines: 200, noise: 0, tokensBefore: 2441, tokensAfter: 484, linesKept: 26 },
+			{ kind: "search", lines: 200, noise: 0.02, tokensBefore: 2441, tokensAfter: 484, linesKept: 26 },
+			{ kind: "search", lines: 1000, noise: 0, tokensBefore: 12184, tokensAfter: 477, linesKept: 22 },
+			{ kind: "search", lines: 1000, noise: 0.02, tokensBefore: 12184, tokensAfter: 477, linesKept: 22 },
+			{ kind: "search", lines: 5000, noise: 0, tokensBefore: 60944, tokensAfter: 477, linesKept: 23 },
+			{ kind: "search", lines: 5000, noise: 0.02, tokensBefore: 60944, tokensAfter: 477, linesKept: 23 },
+			{ kind: "bash", lines: 200, noise: 0, tokensBefore: 2071, tokensAfter: 740, linesKept: 53 },
+			{ kind: "bash", lines: 200, noise: 0.02, tokensBefore: 2071, tokensAfter: 740, linesKept: 53 },
+			{ kind: "bash", lines: 1000, noise: 0, tokensBefore: 10361, tokensAfter: 735, linesKept: 45 },
+			{ kind: "bash", lines: 1000, noise: 0.02, tokensBefore: 10361, tokensAfter: 735, linesKept: 45 },
+			{ kind: "bash", lines: 5000, noise: 0, tokensBefore: 51861, tokensAfter: 735, linesKept: 45 },
+			{ kind: "bash", lines: 5000, noise: 0.02, tokensBefore: 51861, tokensAfter: 735, linesKept: 45 },
+		]);
 	});
 });
 
@@ -420,9 +630,7 @@ describe("Spotlight tool-result integration", () => {
 		expect(text).toContain("needle match in line 391");
 		expect(text).toContain("omitted");
 		expect(text).not.toContain("noise padding padding padding padding 50");
-		const meta = (
-			result.details as { meta?: { shaping?: { artifactId: string; tokensBefore: number; tokensAfter: number } } }
-		)?.meta;
+		const meta = (result.details as { meta?: { shaping?: SpotlightShapingMeta } } | undefined)?.meta;
 		expect(meta?.shaping?.artifactId).toBeTruthy();
 		expect(meta!.shaping!.tokensBefore).toBeGreaterThan(meta!.shaping!.tokensAfter);
 		expect(text).toContain(`artifact://${meta!.shaping!.artifactId}`);
@@ -435,6 +643,12 @@ describe("Spotlight tool-result integration", () => {
 		const artifactPath = await manager.getArtifactPath(meta!.shaping!.artifactId);
 		expect(artifactPath).toBeTruthy();
 		expect(await Bun.file(artifactPath!).text()).toBe(originalText);
+		const artifactLines = originalText.split("\n");
+		expect(meta!.shaping!.totalLines).toBe(artifactLines.length);
+		const firstRange = meta!.shaping!.omittedRanges[0]!;
+		expect(firstRange.start).toBeGreaterThanOrEqual(2);
+		expect(text).toMatch(new RegExp(`lines? ${firstRange.start}(?:-${firstRange.end})? omitted`));
+		expect(artifactLines[firstRange.start - 1]).toBe(bodyLines[firstRange.start - 2]);
 	});
 
 	test("does not reshape or rewrite a result that is already shaped", async () => {
@@ -535,6 +749,9 @@ describe("Spotlight tool-result integration", () => {
 		}
 		const urlDef = defs.find(def => def.path === "spotlight.url");
 		expect(urlDef?.description).toContain("non-loopback");
+		expect(urlDef?.description).toContain("secrets.enabled");
+		const enabledDef = defs.find(def => def.path === "spotlight.enabled");
+		expect(enabledDef?.description).toContain("secrets.enabled");
 	});
 
 	test("does not shape reads, small results, image results, or JSON protocol payloads", async () => {
@@ -611,6 +828,63 @@ describe("Spotlight tool-result integration", () => {
 		}
 	});
 
+	test("masks secrets in the newly saved search artifact and outbound scorer request only when secrets.enabled is on", async () => {
+		const secret = "sk-spotlight-test-secret-123456789";
+		const previousSecret = process.env.SPOTLIGHT_TEST_SECRET;
+		const previousAgentDir = process.env.GJC_CODING_AGENT_DIR;
+		const tempAgentDir = fs.mkdtempSync(path.join(os.tmpdir(), "spotlight-secret-agent-"));
+		process.env.SPOTLIGHT_TEST_SECRET = secret;
+		process.env.GJC_CODING_AGENT_DIR = tempAgentDir;
+		try {
+			const lines = Array.from({ length: 260 }, (_, i) =>
+				i === 40
+					? `*41|needle leaked ${secret} padding padding padding`
+					: ` ${String(i + 1).padStart(3, "0")}|noise padding padding padding padding ${i}`,
+			);
+			const input = lines.join("\n");
+			for (const enabled of [true, false]) {
+				const server = scoringServer();
+				const manager = SessionManager.inMemory();
+				const context = {
+					settings: Settings.isolated({
+						"secrets.enabled": enabled,
+						"spotlight.enabled": true,
+						"spotlight.url": server.url,
+						"spotlight.timeoutMs": 1_000,
+						"spotlight.minBytes": 100,
+						"tools.artifactSpillThreshold": 100_000,
+						"tools.maxInlineResultBytes": 100_000,
+					}),
+					sessionManager: createReadonlySessionManager(manager),
+				} as unknown as AgentToolContext;
+				const result = await wrapToolWithMetaNotice(
+					makeSearchTool("search", [{ type: "text", text: input }]),
+				).execute("secret-call", {}, undefined, undefined, context);
+				const shaping = (result.details as { meta?: { shaping?: SpotlightShapingMeta } } | undefined)?.meta
+					?.shaping;
+				expect(shaping).toBeTruthy();
+				const artifactPath = await manager.getArtifactPath(shaping!.artifactId);
+				expect(artifactPath).toBeTruthy();
+				const artifactText = await Bun.file(artifactPath!).text();
+				const requestJson = JSON.stringify(server.requests);
+				if (enabled) {
+					expect(artifactText).not.toContain(secret);
+					expect(artifactText).toContain("[REDACTED]");
+					expect(requestJson).not.toContain(secret);
+				} else {
+					expect(artifactText).toContain(secret);
+					expect(requestJson).toContain(secret);
+				}
+			}
+		} finally {
+			if (previousSecret === undefined) delete process.env.SPOTLIGHT_TEST_SECRET;
+			else process.env.SPOTLIGHT_TEST_SECRET = previousSecret;
+			if (previousAgentDir === undefined) delete process.env.GJC_CODING_AGENT_DIR;
+			else process.env.GJC_CODING_AGENT_DIR = previousAgentDir;
+			fs.rmSync(tempAgentDir, { recursive: true, force: true });
+		}
+	});
+
 	test("cancellation keeps the baseline result unchanged", async () => {
 		const server = startScoringServer(async () => {
 			await Bun.sleep(400);
@@ -682,6 +956,117 @@ describe("Spotlight bash integration", () => {
 		expect(raw).toContain("row 180");
 		expect(raw).not.toContain("omitted");
 		expect(server.requests).toHaveLength(1);
+	});
+
+	test("keeps marker line numbers aligned with the raw Bash artifact for progress-bar output", async () => {
+		const server = scoringServer();
+		const saved = new Map<string, string>();
+		const artifactPublisher = async (content: string) => {
+			const id = `progress-art-${saved.size + 1}`;
+			saved.set(id, content);
+			return { status: "published" as const, artifactId: id };
+		};
+		const command = `for i in $(seq 1 900); do if [ "$i" = 750 ]; then printf "row %04d needle padding padding padding\\rprogress %04d\\033[K\\n" "$i" "$i"; else printf "row %04d padding padding padding padding padding\\rprogress %04d\\033[K\\n" "$i" "$i"; fi; done`;
+		const result = await executeBash(command, {
+			settings: Settings.isolated({
+				"spotlight.enabled": true,
+				"spotlight.url": server.url,
+				"spotlight.timeoutMs": 5_000,
+				"tools.artifactHeadBytes": 0,
+			}),
+			artifactPublisher,
+			spotlightContext: { ...baseContext, source: command },
+			oneShot: true,
+			disableShellSnapshot: true,
+			timeout: 15_000,
+		});
+		expect(result.shaping?.kind).toBe("spotlight");
+		expect(result.output).toContain("row 0001 padding");
+		expect(result.output).toContain("row 0750 needle");
+		expect(result.output).toContain("row 0900 padding");
+		const raw = saved.get(result.shaping!.artifactId)!;
+		expect(raw).toContain("\r");
+		expect(raw).toContain("\x1b[K");
+		const artifactLines = raw.split("\n");
+		if (artifactLines.at(-1) === "") artifactLines.pop();
+		expect(artifactLines.length).toBe(900);
+		for (const range of result.shaping!.omittedRanges) {
+			expect(range.start).toBeGreaterThanOrEqual(1);
+			expect(range.end).toBeLessThanOrEqual(artifactLines.length);
+			expect(artifactLines[range.start - 1]!).toContain(`row ${String(range.start).padStart(4, "0")} `);
+			expect(artifactLines[range.end - 1]!).toContain(`row ${String(range.end).padStart(4, "0")} `);
+		}
+	}, 20_000);
+
+	test("leaves a minimized Bash result to the minimizer and makes no Spotlight line claims", async () => {
+		const server = scoringServer();
+		const originalText = Array.from(
+			{ length: 200 },
+			(_, i) => `original raw row ${i} padding padding padding padding`,
+		).join("\n");
+		const minimizedText = "minimized output line 1\nminimized output line 2\n";
+		setShellFactoryForTests(() => ({
+			run: async () => ({
+				exitCode: 0,
+				cancelled: false,
+				timedOut: false,
+				minimized: {
+					filter: "probe",
+					text: minimizedText,
+					originalText,
+					inputBytes: Buffer.byteLength(originalText),
+					outputBytes: Buffer.byteLength(minimizedText),
+				},
+			}),
+			abort: async () => undefined,
+			close: async () => undefined,
+		}));
+		let savedOriginal: string | undefined;
+		const result = await executeBash("unused", {
+			settings: Settings.isolated({
+				"spotlight.enabled": true,
+				"spotlight.url": server.url,
+				"spotlight.timeoutMs": 1_000,
+			}),
+			oneShot: true,
+			disableShellSnapshot: true,
+			spotlightContext: baseContext,
+			onMinimizedSave: async original => {
+				savedOriginal = original;
+				return { status: "saved", artifactId: "minimized-art", complete: true } as const;
+			},
+			timeout: 5_000,
+		});
+		expect(savedOriginal).toBe(originalText);
+		expect(result.shaping).toBeUndefined();
+		expect(result.output).toContain("minimized output line 1");
+		expect(result.output).toContain("[raw output: artifact://minimized-art]");
+		expect(result.output).not.toMatch(/lines? \d+(?:-\d+)? omitted/);
+		expect(server.requests).toHaveLength(0);
+	});
+
+	test("is byte-identical to today when Bash Spotlight is off and makes no requests", async () => {
+		const server = scoringServer();
+		const command = `for i in $(seq 1 160); do printf "row %03d padding padding padding padding padding padding\\n" "$i"; done`;
+		const options = {
+			spotlightContext: baseContext,
+			oneShot: true,
+			disableShellSnapshot: true,
+			timeout: 10_000,
+		};
+		const baseline = await executeBash(command, { ...options, settings: Settings.isolated() });
+		const enabledButOff = await executeBash(command, {
+			...options,
+			settings: Settings.isolated({
+				"spotlight.enabled": false,
+				"spotlight.url": server.url,
+				"spotlight.minBytes": 1,
+			}),
+		});
+		expect(enabledButOff.output).toBe(baseline.output);
+		expect(enabledButOff.shaping).toBeUndefined();
+		expect(baseline.shaping).toBeUndefined();
+		expect(server.requests).toHaveLength(0);
 	});
 
 	test("falls back byte-identically when the bash artifact is unavailable", async () => {

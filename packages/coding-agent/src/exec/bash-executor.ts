@@ -31,8 +31,9 @@ import {
 	isJsonProtocolText,
 	resolveSpotlightConfig,
 	type SpotlightConfig,
+	spotlightTriggerBytes,
 } from "../spotlight/config";
-import { shapeSpotlightResult } from "../spotlight/shape";
+import { countSpotlightSourceNewlines, shapeSpotlightResult } from "../spotlight/shape";
 import type { SpotlightCallContext, SpotlightShapingMeta } from "../spotlight/types";
 import { type ConfineNetworkMode, sandboxedShellCommand } from "../tools/confine-sandbox";
 import { confineSourceWorkerRefusal } from "../tools/confine-source-worker";
@@ -585,7 +586,10 @@ async function shapeBashWithSpotlight(input: {
 	config: SpotlightConfig;
 	context: SpotlightCallContext;
 	sourceText: string;
-	baseline: Pick<BashResult, "output" | "artifactId" | "artifactTruncatedBytes" | "artifactFailureDiagnostic">;
+	baseline: Pick<
+		BashResult,
+		"output" | "totalLines" | "artifactId" | "artifactTruncatedBytes" | "artifactFailureDiagnostic"
+	>;
 	artifactPublisher: TerminalArtifactPublisher | undefined;
 	signal: AbortSignal | undefined;
 }): Promise<BashSpotlightShapeResult | undefined> {
@@ -593,15 +597,23 @@ async function shapeBashWithSpotlight(input: {
 		if (input.signal?.aborted) return undefined;
 		const sourceBytes = Buffer.byteLength(input.sourceText, "utf-8");
 		if (sourceBytes === 0 || sourceBytes > DEFAULT_ARTIFACT_MAX_BYTES) return undefined;
+		if (sourceBytes < spotlightTriggerBytes(input.config, "bash")) return undefined;
 		if (Buffer.byteLength(input.baseline.output, "utf-8") <= 0) return undefined;
 		if (isJsonProtocolText(input.sourceText)) return undefined;
 
-		let artifactId = input.baseline.artifactId;
 		const baselineArtifactComplete =
-			artifactId !== undefined &&
+			input.baseline.artifactId !== undefined &&
 			(input.baseline.artifactTruncatedBytes ?? 0) <= 0 &&
 			input.baseline.artifactFailureDiagnostic === undefined;
-		if (artifactId && !baselineArtifactComplete) return undefined;
+		if (input.baseline.artifactId && !baselineArtifactComplete) return undefined;
+		if (baselineArtifactComplete) {
+			// The baseline artifact is the raw stream while shaping lines come from the
+			// processed stream. Only claim artifact line numbers when both line structures match.
+			const rawNewlines = Math.max(0, input.baseline.totalLines - 1);
+			if (countSpotlightSourceNewlines(input.sourceText) !== rawNewlines) return undefined;
+		}
+
+		let artifactId = baselineArtifactComplete ? input.baseline.artifactId : undefined;
 		if (!artifactId) {
 			if (input.baseline.artifactFailureDiagnostic || !input.artifactPublisher) return undefined;
 			const outcome = await awaitBoundedArtifactOperation(() =>
@@ -609,8 +621,13 @@ async function shapeBashWithSpotlight(input: {
 			);
 			if (outcome.status !== "settled") return undefined;
 			const published = outcome.value;
-			if (published.status !== "published") return undefined;
-			if (published.artifactId.length === 0 || (published.omittedBytes ?? 0) > 0) return undefined;
+			if (
+				published.status !== "published" ||
+				published.artifactId.length === 0 ||
+				(published.omittedBytes ?? 0) > 0
+			) {
+				return undefined;
+			}
 			artifactId = published.artifactId;
 		}
 		if (!artifactId) return undefined;
@@ -624,6 +641,7 @@ async function shapeBashWithSpotlight(input: {
 			context: input.context,
 			scorer,
 			signal: input.signal,
+			minBytes: input.config.minBytes,
 			artifact: { existingId: artifactId },
 		});
 		if (!shaped) return undefined;
@@ -631,7 +649,7 @@ async function shapeBashWithSpotlight(input: {
 		return {
 			text: shaped.text,
 			meta: shaped.meta,
-			artifactId,
+			artifactId: shaped.meta.artifactId,
 			outputLines: outputLineCount(shaped.text),
 			outputBytes,
 		};
@@ -1050,7 +1068,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			spotlightConfig &&
 			spotlightSource?.complete &&
 			spotlightSource.text.length > 0 &&
-			Buffer.byteLength(spotlightSource.text, "utf-8") >= spotlightConfig.minBytes
+			Buffer.byteLength(spotlightSource.text, "utf-8") >= spotlightTriggerBytes(spotlightConfig, "bash")
 		) {
 			const context =
 				typeof spotlightContextOption === "function" ? spotlightContextOption() : spotlightContextOption;

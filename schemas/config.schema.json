@@ -2463,12 +2463,12 @@
 			"properties": {
 				"enabled": {
 					"type": "boolean",
-					"description": "Rank lines of large Bash and search results against the current task and keep only relevant lines, with gap markers and the full original saved as an artifact. Off by default; requires an explicit scorer URL.",
+					"description": "Rank lines of large Bash and search results against the current task and keep only relevant lines inside a fixed window, with gap markers and the full original saved as an artifact. Off by default; requires an explicit scorer URL. Outbound tool output is masked only when secrets.enabled is on.",
 					"default": false
 				},
 				"url": {
 					"type": "string",
-					"description": "HTTP endpoint that receives tool output lines for relevance ranking. Empty disables shaping. Prefer a loopback server such as http://127.0.0.1:PORT; a non-loopback URL sends tool output off this machine, so only set one you trust."
+					"description": "HTTP endpoint that receives tool output lines for relevance ranking. Empty disables shaping. Prefer a loopback server such as http://127.0.0.1:PORT; a non-loopback URL sends tool output off this machine, so only set one you trust. Outbound masking applies only when secrets.enabled is on."
 				},
 				"timeoutMs": {
 					"type": "number",
@@ -2477,8 +2477,8 @@
 				},
 				"minBytes": {
 					"type": "number",
-					"description": "Results smaller than this are left untouched. Applies to the full captured result before shaping.",
-					"default": 4096
+					"description": "Minimum trigger floor. Search results trigger at max(this floor, 2,600 bytes) and Bash output at max(this floor, 3,900 bytes); smaller results are left untouched.",
+					"default": 2600
 				}
 			},
 			"additionalProperties": false
