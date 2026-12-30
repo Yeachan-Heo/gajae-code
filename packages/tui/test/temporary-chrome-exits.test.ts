@@ -569,7 +569,7 @@ describe("temporary bottom chrome across suspend and restart", () => {
 			const tui = new TUI(term, undefined, { widthSettleMs: 0 });
 			const chat = new Container();
 			const expected: string[] = [];
-			let revision = 0n;
+			const revision = 0n;
 			const addCard = (prefix: string, index: number) => {
 				const marker = `[${prefix}-${index}]`;
 				expected.push(marker);
