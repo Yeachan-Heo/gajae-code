@@ -3265,7 +3265,8 @@ function managedGcAssertDiscoveryScopeFence(
 		if (
 			!currentScope.isDirectory() ||
 			currentScope.isSymbolicLink() ||
-			currentScope.dev.toString() !== fence.scopeIdentity.dev ||
+			canonicalDeviceId(currentScope.dev, managedScopePlatform(fence.scope)).toString() !==
+				fence.scopeIdentity.dev ||
 			currentScope.ino.toString() !== fence.scopeIdentity.ino
 		)
 			throw new Error("managed_gc_scope_authority_mismatch");
