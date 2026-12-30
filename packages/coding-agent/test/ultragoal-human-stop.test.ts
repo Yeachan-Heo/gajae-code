@@ -2048,6 +2048,111 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect(await h.session.isGoalRunCancelled()).toBe(false);
 	});
 
+	test("inline cleanup retry cannot cancel a successor session turn after a session switch", async () => {
+		const h = await harness("steer", false, true, { goal: "user" });
+		const cwd = h.root.path();
+		const parentId = h.manager.getSessionId();
+		const saved = h.session.getGoalModeState()!;
+		const marker = inlineGoalCancellationPath(cwd, parentId, saved.goal.id);
+		const write = stateWriter.writeJsonAtomic;
+		let failedCleanup = false;
+		const writeSpy = vi.spyOn(stateWriter, "writeJsonAtomic").mockImplementation(async (...args) => {
+			if (
+				!failedCleanup &&
+				args[0] === marker &&
+				(args[1] as { publicationPending?: boolean }).publicationPending === undefined
+			) {
+				failedCleanup = true;
+				throw new Error("inline cleanup write failed");
+			}
+			return write(...args);
+		});
+		try {
+			await expect(h.stop()).rejects.toMatchObject({ cancelled: true });
+		} finally {
+			writeSpy.mockRestore();
+		}
+		expect(failedCleanup).toBe(true);
+		expect(await Bun.file(marker).json()).toMatchObject({ held: true, publicationPending: true });
+
+		await h.manager.ensureOnDisk();
+		const holdEntered = Promise.withResolvers<void>();
+		const holdRelease = Promise.withResolvers<void>();
+		const hold = humanCancellationPath(cwd, parentId);
+		const realLstat = fs.lstat;
+		let armed = true;
+		const lstatSpy = vi.spyOn(fs, "lstat").mockImplementation((async (...args: Parameters<typeof realLstat>) => {
+			if (armed && String(args[0]) === hold) {
+				armed = false;
+				holdEntered.resolve();
+				await holdRelease.promise;
+			}
+			return realLstat(...args);
+		}) as typeof fs.lstat);
+
+		const jobManager = new AsyncJobManager({ onJobComplete: async () => {} });
+		const previousManager = AsyncJobManager.instance();
+		AsyncJobManager.setInstance(jobManager);
+		vi.spyOn(AsyncJobManager, "endpointIdOf").mockImplementation(() => h.manager.getSessionId());
+		let registration: TurnRegistrationKey | undefined;
+		let toolCallId: string | undefined;
+		let destinationId: string | undefined;
+		let jobId: string | undefined;
+		let jobGeneration: string | undefined;
+		let successor: Promise<unknown> | undefined;
+		try {
+			const retried = h.stop();
+			await holdEntered.promise;
+			expect(await h.session.fork()).toBe(true);
+			destinationId = h.manager.getSessionId();
+			expect(destinationId).not.toBe(parentId);
+			successor = h.session.prompt("Successor turn in destination session").catch(() => {});
+			await h.started.promise;
+			toolCallId = `inline-cleanup-successor-${crypto.randomUUID()}`;
+			await h.session.agent.beforeToolCall?.(
+				{ toolCall: { id: toolCallId, name: "bash" } } as never,
+				new AbortController().signal,
+			);
+			const binding = resolveToolLineage(toolCallId, destinationId);
+			expect(binding).toBeDefined();
+			jobId = jobManager.register(
+				"bash",
+				"destination background job",
+				({ signal }) => {
+					const pending = Promise.withResolvers<string>();
+					if (signal.aborted) pending.resolve("cancelled");
+					else signal.addEventListener("abort", () => pending.resolve("cancelled"), { once: true });
+					return pending.promise;
+				},
+				{},
+			);
+			const job = jobManager.getJob(jobId)!;
+			jobGeneration = job.generation;
+			registration = {
+				endpointGeneration: binding!.endpointGeneration,
+				lineageIdHash: binding!.lineageIdHash,
+				promptAttemptEpoch: binding!.promptAttemptEpoch,
+				endpointId: destinationId,
+				jobId,
+				jobGeneration,
+			};
+			registerOwnedRegistration(registration, { isJobTerminal: () => false });
+			holdRelease.resolve();
+			await retried;
+			expect(lookupOwnedRegistration(jobId, jobGeneration, destinationId)).toEqual(registration);
+			expect(jobManager.getJob(jobId)?.status).not.toBe("cancelled");
+		} finally {
+			holdRelease.resolve();
+			lstatSpy.mockRestore();
+			if (successor) await h.session.abort();
+			if (registration) unregisterOwnedRegistration(registration);
+			if (toolCallId && destinationId) unbindToolLineage(toolCallId, destinationId);
+			if (jobId) jobManager.cancel(jobId);
+			await jobManager.dispose({ timeoutMs: 100 }).catch(() => {});
+			AsyncJobManager.setInstance(previousManager);
+		}
+	}, 15000);
+
 	test("idle force-drop only settles registrations owned by the stopped goal", async () => {
 		const h = await harness("steer", false, false, { goal: "user" });
 		const sessionId = h.manager.getSessionId();

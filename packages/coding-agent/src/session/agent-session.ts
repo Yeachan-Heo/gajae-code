@@ -21231,7 +21231,13 @@ export class AgentSession {
 
 	async #abortLocalGoalTurn(
 		identity: GoalStopIdentity,
-		options: { turnHandle?: string; expectedEpoch?: number; lineageIdHash?: string; settleOnly?: boolean } = {},
+		options: {
+			turnHandle?: string;
+			expectedEpoch?: number;
+			lineageIdHash?: string;
+			settleOnly?: boolean;
+			preserveCapturedScope?: boolean;
+		} = {},
 	) {
 		// A late fallback must stay bound to the original turn: when the caller
 		// captured a handle and a successor now owns the session, do not abort it.
@@ -21247,8 +21253,14 @@ export class AgentSession {
 			// The foreground run may have ended while a goal-owned Bash/task job
 			// stays backgrounded; enumerate and settle the run's owned work
 			// instead of returning uncertainty with the process still running.
-			const lineageIdHash = options.lineageIdHash ?? this.#turnLineageIdHash;
-			const attemptEpoch = options.lineageIdHash !== undefined ? options.expectedEpoch : this.getTerminalTurnEpoch();
+			const lineageIdHash = options.preserveCapturedScope
+				? options.lineageIdHash
+				: (options.lineageIdHash ?? this.#turnLineageIdHash);
+			const attemptEpoch = options.preserveCapturedScope
+				? options.expectedEpoch
+				: options.lineageIdHash !== undefined
+					? options.expectedEpoch
+					: this.getTerminalTurnEpoch();
 			const exactTurnJobs =
 				lineageIdHash !== undefined && attemptEpoch !== undefined
 					? findOwnedRegistrationsForTurn(lineageIdHash, attemptEpoch)
@@ -21453,7 +21465,13 @@ export class AgentSession {
 		};
 		const abortLocally = async (
 			primary?: unknown,
-			options?: { turnHandle?: string; expectedEpoch?: number; lineageIdHash?: string; settleOnly?: boolean },
+			options?: {
+				turnHandle?: string;
+				expectedEpoch?: number;
+				lineageIdHash?: string;
+				settleOnly?: boolean;
+				preserveCapturedScope?: boolean;
+			},
 		): Promise<unknown> => {
 			const local = await this.#abortLocalGoalTurn(identity, options);
 			if (abortStopped(local)) return local;
@@ -21551,6 +21569,10 @@ export class AgentSession {
 			}
 		};
 		const onExistingCommit = () => {
+			// A cleanup retry can resume after the await inside cancelUltragoalRun
+			// while another session has taken over this runtime. Never dispatch an
+			// abort or settlement against that destination session.
+			if (!sameSession()) return;
 			// The fence already committed on an earlier attempt. If that attempt's
 			// abort did not settle the same live turn, retry the session-local
 			// terminal abort now; a retry after a stopped turn must not re-abort.
@@ -21569,6 +21591,7 @@ export class AgentSession {
 					expectedEpoch: stopTurnScope?.attemptEpoch,
 					lineageIdHash: stopTurnScope?.lineageIdHash,
 					settleOnly: true,
+					preserveCapturedScope: true,
 				}),
 			);
 		};
