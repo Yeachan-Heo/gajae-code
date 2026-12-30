@@ -136,6 +136,126 @@ describe("GoalModeController", () => {
 		expect(stops).toBe(0);
 	});
 
+	function forceDropRearmHarness() {
+		let sessionId = "session-a";
+		let cwd = "/repo-a";
+		let cancelled = false;
+		const confirmEntered = Promise.withResolvers<void>();
+		const confirmResult = Promise.withResolvers<boolean>();
+		const errors: string[] = [];
+		const goal: Goal = {
+			id: "goal",
+			objective: "Finish",
+			status: "active",
+			tokensUsed: 0,
+			timeUsedSeconds: 0,
+			createdAt: 1,
+			updatedAt: 1,
+		};
+		const manager = {
+			getSessionId: () => sessionId,
+			getCwd: () => cwd,
+		} as SessionManager;
+		const makeSession = () =>
+			({
+				sessionManager: manager,
+				settings: {
+					get: (key: string) =>
+						key === "goal.enabled" ? true : key === "goal.continuationModes" ? ["interactive"] : undefined,
+				},
+				getGoalModeState: () => ({ enabled: true, mode: "active", goal }),
+				isGoalRunCancelled: async () => cancelled,
+				isAwaitingJobs: false,
+				isStreaming: false,
+				isCompacting: false,
+				goalRuntime: { buildContinuationPromptIfAllowed: async () => "Continue" },
+			}) as unknown as AgentSession;
+		let session = makeSession();
+		const controller = new GoalModeController({
+			get session() {
+				return session;
+			},
+			sessionManager: manager,
+			modeGate: new ModeGate(),
+			planModeActive: false,
+			inputCallback: () => {},
+			hasPendingSubmission: false,
+			hasPendingImages: false,
+			editorText: "",
+			startPendingSubmission: input => ({ ...input, cancelled: false, started: false }),
+			showStatus: () => {},
+			showWarning: () => {},
+			showError: message => errors.push(message),
+			showHookConfirm: () => {
+				confirmEntered.resolve();
+				return confirmResult.promise;
+			},
+			showHookSelector: async () => undefined,
+			showHookEditor: async () => undefined,
+			updateGoalModeStatus: () => {},
+		});
+		controller.setEnabledForCompatibility(true);
+		return {
+			controller,
+			goal,
+			errors,
+			confirmEntered: confirmEntered.promise,
+			approve: () => confirmResult.resolve(true),
+			commitStop: () => {
+				cancelled = true;
+			},
+			switchSession: () => {
+				sessionId = "session-b";
+				cwd = "/repo-b";
+				session = makeSession();
+			},
+			initialSession: session,
+		};
+	}
+
+	test("a rejected force drop does not re-arm continuation after a session switch", async () => {
+		const h = forceDropRearmHarness();
+		let stops = 0;
+		bindInteractiveGoalStop(h.initialSession, () => async () => ++stops);
+		const rearm = spyOn(globalThis, "setTimeout");
+		try {
+			const command = h.controller.handleCommand("drop --force");
+			await h.confirmEntered;
+			h.switchSession();
+			h.approve();
+			await command;
+			expect(h.errors).toEqual(["Goal stop session changed. Confirm again."]);
+			expect(stops).toBe(0);
+			expect(rearm).not.toHaveBeenCalled();
+		} finally {
+			rearm.mockRestore();
+			h.controller.cancelContinuation();
+		}
+	});
+
+	test("a committed force-drop rejection does not re-arm continuation", async () => {
+		const h = forceDropRearmHarness();
+		bindInteractiveGoalStop(h.initialSession, () => async onValidated => {
+			onValidated?.();
+			h.commitStop();
+			throw Object.assign(new Error("Human cancellation was recorded, but cleanup failed."), {
+				cancelled: true,
+			});
+		});
+		const rearm = spyOn(globalThis, "setTimeout");
+		try {
+			const command = h.controller.handleCommand("drop --force");
+			await h.confirmEntered;
+			h.approve();
+			await command;
+			expect(h.errors).toEqual(["Human cancellation was recorded, but cleanup failed."]);
+			expect(rearm).not.toHaveBeenCalled();
+		} finally {
+			rearm.mockRestore();
+			h.controller.cancelContinuation();
+		}
+	});
+
 	for (const change of ["session", "cwd", "goal", "run", "cleared", "unchanged"] as const) {
 		test(`delayed stop exits only the confirmed goal: ${change}`, async () => {
 			const { session, controller, approval, errors, warnings, scope } = stopHarness();

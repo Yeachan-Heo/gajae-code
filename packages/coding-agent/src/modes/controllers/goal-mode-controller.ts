@@ -868,6 +868,44 @@ export class GoalModeController {
 		this.scheduleContinuation();
 	}
 
+	async #shouldRearmRejectedForceDrop(
+		session: AgentSession,
+		sessionId: string,
+		cwd: string,
+		goal: Goal | undefined,
+		error: unknown,
+	): Promise<boolean> {
+		if (typeof error === "object" && error !== null && (error as { cancelled?: unknown }).cancelled === true)
+			return false;
+		if (!goal || !this.#enabled || this.#paused) return false;
+		if (!this.#isSameLogicalSession(session, sessionId, cwd)) return false;
+		const goalSource = goal.provenance?.source;
+		const goalRunId = goal.provenance?.source === "ultragoal" ? goal.provenance.runId : undefined;
+		const state = session.getGoalModeState();
+		const current = state?.goal;
+		if (!state?.enabled || !current || current.status !== "active") return false;
+		if (
+			current.id !== goal.id ||
+			current.provenance?.source !== goalSource ||
+			(current.provenance?.source === "ultragoal" && current.provenance.runId !== goalRunId)
+		)
+			return false;
+		try {
+			if (await session.isGoalRunCancelled({ goal: current })) return false;
+		} catch {
+			return false;
+		}
+		if (!this.#isSameLogicalSession(session, sessionId, cwd)) return false;
+		const latest = session.getGoalModeState();
+		return (
+			latest?.enabled === true &&
+			latest.goal.status === "active" &&
+			latest.goal.id === goal.id &&
+			latest.goal.provenance?.source === goalSource &&
+			(latest.goal.provenance?.source !== "ultragoal" || latest.goal.provenance.runId === goalRunId)
+		);
+	}
+
 	async #drop(force = false): Promise<void> {
 		if (force) {
 			const session = this.ctx.session;
@@ -884,14 +922,22 @@ export class GoalModeController {
 			this.cancelContinuation();
 			this.#goalStopConfirmationPending = true;
 			let result: { execution?: { turn?: string; ownedWork?: string } } | undefined;
+			let failure: { error: unknown } | undefined;
 			try {
 				result = (await confirmInteractiveGoalStop(
 					() => this.ctx.session,
 					() => this.ctx.showHookConfirm("Stop and drop this goal?", confirmationDetail),
 					() => this.cancelContinuation(),
 				)) as { execution?: { turn?: string; ownedWork?: string } } | undefined;
+			} catch (error) {
+				failure = { error };
 			} finally {
 				this.#goalStopConfirmationPending = false;
+			}
+			if (failure) {
+				if (await this.#shouldRearmRejectedForceDrop(session, sessionId, cwd, goal, failure.error))
+					await this.scheduleContinuation();
+				throw failure.error;
 			}
 			if (!result) {
 				if (

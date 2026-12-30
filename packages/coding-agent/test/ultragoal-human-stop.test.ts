@@ -3521,6 +3521,77 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect(h.aborts()).toBe(1);
 	});
 
+	test("pre-commit force-drop marker failure re-arms the scheduled continuation", async () => {
+		const h = await harness("steer", false, true, { goal: "user" });
+		let continuation: (() => void) | undefined;
+		const timer = vi.spyOn(globalThis, "setTimeout").mockImplementation(((callback: () => void) => {
+			continuation = callback;
+			return 1;
+		}) as unknown as typeof setTimeout);
+		try {
+			await h.goal.scheduleContinuation();
+		} finally {
+			timer.mockRestore();
+		}
+		expect(continuation).toBeDefined();
+		const saved = h.session.getGoalModeState()!;
+		const marker = inlineGoalCancellationPath(h.manager.getCwd(), h.manager.getSessionId(), saved.goal.id);
+		const write = stateWriter.writeJsonAtomic;
+		const markerFailure = vi.spyOn(stateWriter, "writeJsonAtomic").mockImplementation(async (...args) => {
+			if (args[0] === marker) throw new Error("inline cancellation failed");
+			return write(...args);
+		});
+		const rearm = vi.spyOn(globalThis, "setTimeout");
+		try {
+			await h.goal.handleCommand("drop --force");
+			expect(rearm).toHaveBeenCalledTimes(1);
+		} finally {
+			markerFailure.mockRestore();
+			rearm.mockRestore();
+			h.goal.cancelContinuation();
+		}
+		expect(h.errors).toEqual(["inline cancellation failed"]);
+		expect(h.aborts()).toBe(0);
+		expect(h.session.getGoalModeState()).toEqual(saved);
+	});
+
+	test("committed force-drop cleanup failure does not re-arm continuation", async () => {
+		const h = await harness("steer", false, true, { goal: "user" });
+		let continuation: (() => void) | undefined;
+		const timer = vi.spyOn(globalThis, "setTimeout").mockImplementation(((callback: () => void) => {
+			continuation = callback;
+			return 1;
+		}) as unknown as typeof setTimeout);
+		try {
+			await h.goal.scheduleContinuation();
+		} finally {
+			timer.mockRestore();
+		}
+		expect(continuation).toBeDefined();
+		const write = stateWriter.writeJsonAtomic;
+		let failed = false;
+		const cleanupFailure = vi.spyOn(stateWriter, "writeJsonAtomic").mockImplementation(async (...args) => {
+			if (!failed && path.basename(String(args[0])) === "stopped-history.json") {
+				failed = true;
+				throw new Error("simulated cleanup failure");
+			}
+			return write(...args);
+		});
+		const rearm = vi.spyOn(globalThis, "setTimeout");
+		try {
+			await h.goal.handleCommand("drop --force");
+			expect(failed).toBe(true);
+			expect(rearm).not.toHaveBeenCalled();
+		} finally {
+			cleanupFailure.mockRestore();
+			rearm.mockRestore();
+			h.goal.cancelContinuation();
+		}
+		expect(h.errors).toHaveLength(1);
+		expect(h.errors[0]).toContain("Human cancellation was recorded, but cleanup failed");
+		expect(h.session.getGoalModeState()).toBeUndefined();
+	});
+
 	test("pending continuation callback and pending create request cannot recreate a cancelled run", async () => {
 		const h = await harness();
 		let continuation: (() => void) | undefined;
