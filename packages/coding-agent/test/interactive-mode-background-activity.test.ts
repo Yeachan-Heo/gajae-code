@@ -321,6 +321,35 @@ describe("interactive background activity indicator", () => {
 		}
 	});
 
+	it("Ctrl+C stops a live retry request and aborts independent Bash and Eval work", async () => {
+		const response = Promise.withResolvers<void>();
+		const { requests, run, firstTool, continuedTool, terminal } = await startContinuingRun("retry", response.promise);
+		const bashRun = session.executeBash("sleep 30", undefined, { excludeFromContext: true });
+		const evalGate = Promise.withResolvers<string>();
+		const evalController = new AbortController();
+		const evalRun = session.trackEvalExecution(evalGate.promise, evalController);
+		try {
+			firstTool.resolve("first tool complete");
+			await waitFor(() => requests.length === 3 && session.isAwaitingIdle);
+			await waitFor(() => session.isBashRunning && session.isEvalRunning);
+			terminal.sendInput("\x03");
+			await waitFor(() => !session.isAwaitingIdle);
+			await waitFor(() => !session.isBashRunning);
+			expect(evalController.signal.aborted).toBe(true);
+			expect(mode.retryLoader).toBeUndefined();
+			expect(requests).toHaveLength(3);
+		} finally {
+			response.resolve();
+			session.abortBash();
+			session.abortEval();
+			evalGate.resolve("cleanup");
+			continuedTool.resolve("cleanup");
+			await bashRun;
+			await evalRun;
+			await run;
+		}
+	});
+
 	it("one Esc stops an ordinary streaming retry after agent_start cleared its loader while independent Bash and Eval keep running", async () => {
 		const response = Promise.withResolvers<void>();
 		const { events, requests, run, firstTool, continuedTool, terminal } = await startContinuingRun(

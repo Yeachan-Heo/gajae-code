@@ -1804,6 +1804,48 @@ describe("InputController escape behavior", () => {
 		}
 	}
 
+	for (const processFlag of ["isBashRunning", "isEvalRunning"] as const) {
+		it(`Ctrl+C during a live retry cancels the retry and aborts an independent ${processFlag}`, () => {
+			const { ctx, inputListeners, spies } = createContext();
+			Object.assign(ctx.session, {
+				isRetrying: true,
+				isStreaming: true,
+				[processFlag]: true,
+			});
+			const controller = new InputController(ctx);
+
+			controller.setupKeyHandlers();
+			expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+
+			expect(spies.abort).toHaveBeenCalledTimes(1);
+			expect(spies.abort).toHaveBeenCalledWith(expect.objectContaining({ cause: "user_interrupt" }));
+			const abortOptions = spies.abort.mock.calls[0]?.[0] as { preserveProcesses?: boolean } | undefined;
+			expect(abortOptions?.preserveProcesses).not.toBe(true);
+			if (processFlag === "isBashRunning") {
+				expect(spies.abortBash).toHaveBeenCalledTimes(1);
+				expect(spies.abortEval).not.toHaveBeenCalled();
+			} else {
+				expect(spies.abortEval).toHaveBeenCalledTimes(1);
+				expect(spies.abortBash).not.toHaveBeenCalled();
+			}
+		});
+	}
+
+	it("Ctrl+C during a retry backoff aborts active Bash and Eval work while cancelling the retry", () => {
+		const { ctx, inputListeners, spies } = createContext();
+		Object.assign(ctx.session, { isRetrying: true, isBashRunning: true, isEvalRunning: true });
+		ctx.retryLoader = {} as InteractiveModeContext["retryLoader"];
+		const controller = new InputController(ctx);
+
+		controller.setupKeyHandlers();
+		expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+
+		expect(spies.abortRetry).toHaveBeenCalledTimes(1);
+		expect(spies.abortBash).toHaveBeenCalledTimes(1);
+		expect(spies.abortEval).toHaveBeenCalledTimes(1);
+		expect(spies.abort).not.toHaveBeenCalled();
+	});
+
 	it("does not consume Esc when a stale retry loader has no retry lifecycle", () => {
 		const { ctx, inputListeners, spies } = createContext();
 		ctx.retryLoader = {} as InteractiveModeContext["retryLoader"];

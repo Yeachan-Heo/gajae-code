@@ -551,6 +551,53 @@ describe("focused menus own interrupt before background work", () => {
 		}
 	});
 
+	for (const live of [false, true]) {
+		test(`a remapped interrupt cancels a ${live ? "live" : "backoff"} retry while the command palette is focused`, async () => {
+			const h = createHarness("ctrl+x");
+			try {
+				if (live) {
+					h.session.isRetrying = true;
+					h.session.isStreaming = true;
+				} else {
+					await h.events.handleEvent({
+						type: "auto_retry_start",
+						attempt: 1,
+						maxAttempts: 3,
+						delayMs: 10_000,
+						errorMessage: "rate limit",
+					});
+					const status = h.ctx.statusContainer.render(120).join(" ");
+					expect(status).toContain(` (${h.ctx.keybindings.getDisplayString("app.interrupt")} to cancel)`);
+				}
+				const paletteCancelled = vi.fn();
+				h.selectors.showSelector(done => {
+					const palette = new CommandPaletteComponent(
+						[],
+						() => {},
+						() => {
+							paletteCancelled();
+							done();
+						},
+					);
+					return { component: palette, focus: palette };
+				});
+				h.terminal.sendInput("\x18");
+				if (live) {
+					expect(h.spies.abort).toHaveBeenCalledTimes(1);
+					expect(h.spies.abort).toHaveBeenCalledWith(
+						expect.objectContaining({ cause: "user_interrupt", preserveProcesses: true }),
+					);
+				} else {
+					expect(h.spies.abortRetry).toHaveBeenCalledTimes(1);
+				}
+				expect(h.spies.retryNow).not.toHaveBeenCalled();
+				expect(paletteCancelled).not.toHaveBeenCalled();
+			} finally {
+				h.close();
+			}
+		});
+	}
+
 	test("Ctrl+C retains global abort semantics while a menu is focused", () => {
 		const h = createHarness();
 		try {

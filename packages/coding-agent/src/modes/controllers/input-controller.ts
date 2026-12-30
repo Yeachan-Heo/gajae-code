@@ -68,7 +68,12 @@ import {
 import { invalidateSessionTitleGeneration } from "../../utils/session-title-generation";
 import { generateSessionTitle, setSessionTerminalTitle } from "../../utils/title-generator";
 import { ActionRegistry, APP_ACTION_METADATA } from "../action-registry";
-import { CommandPalette, type CommandPaletteAction, type CommandPaletteEntry } from "../components/command-palette";
+import {
+	CommandPalette,
+	type CommandPaletteAction,
+	CommandPaletteComponent,
+	type CommandPaletteEntry,
+} from "../components/command-palette";
 import type { PasteTextContext } from "../components/custom-editor";
 import { QueuePaneComponent } from "../components/queue-pane";
 import { type QueuedMessageMoveDirection, QueuedMessageSelectorComponent } from "../components/queued-message-selector";
@@ -543,25 +548,43 @@ export class InputController {
 		return true;
 	}
 
-	#handleRetryInterrupt(): boolean {
+	#focusedCommandPalette(): boolean {
+		return this.ctx.ui.getFocusedComponent?.() instanceof CommandPaletteComponent;
+	}
+
+	#handleRetryInterrupt(options?: { abortProcesses?: boolean }): boolean {
 		const session = this.ctx.session;
 		const wasRetrying = session.isRetrying;
+		const abortProcesses = options?.abortProcesses === true;
 		if (!this.ctx.retryLoader && !wasRetrying) return false;
+		const abortProcessesForClear = (): void => {
+			if (!abortProcesses) return;
+			// app.clear is a global work abort, so independent Bash/Eval executions
+			// are cancelled alongside the retry instead of being preserved.
+			if (session.isBashRunning) session.abortBash();
+			if (session.isEvalRunning) session.abortEval();
+		};
 		if (session.isStreaming) {
 			// A live retry request (even after agent_start cleared the loader) needs a
 			// session interrupt. Independent Bash/Eval executions keep their own
-			// interrupt path.
-			this.restoreQueuedMessagesToEditor({ abort: true, preserveProcesses: true });
+			// interrupt path unless the caller asked to abort them.
+			abortProcessesForClear();
+			this.restoreQueuedMessagesToEditor({ abort: true, preserveProcesses: !abortProcesses });
 			return true;
 		}
 		// Read isRetrying before abortRetry(): a cancelled backoff resolves the
 		// retry promise and clears that flag.
-		if (session.abortRetry()) return true;
+		if (session.abortRetry()) {
+			abortProcessesForClear();
+			return true;
+		}
 		if (wasRetrying) {
 			// The backoff controller cleared before the continuation was accepted;
-			// abort the session without taking over Bash/Eval so later requests are
-			// refused by the advanced generation.
-			this.restoreQueuedMessagesToEditor({ abort: true, preserveProcesses: true });
+			// abort the session so later requests are refused by the advanced
+			// generation; the interrupt path still preserves Bash/Eval while clear
+			// aborts them.
+			abortProcessesForClear();
+			this.restoreQueuedMessagesToEditor({ abort: true, preserveProcesses: !abortProcesses });
 			return true;
 		}
 		// A stale retry loader with no retry lifecycle left cannot cancel
@@ -575,11 +598,13 @@ export class InputController {
 		modes?: boolean;
 		maintenance?: boolean;
 		streaming?: boolean;
+		retryAbortsProcesses?: boolean;
 	}): boolean {
-		// Retry interruption owns the key ahead of independent Bash/Eval processes.
+		// Retry interruption owns the key ahead of independent Bash/Eval processes,
+		// preserving them for the interrupt path; clear opts into aborting them.
 		// After agent_start clears the loader, isRetrying still identifies the live
 		// request until its terminal agent_end resolves the retry lifecycle.
-		if (this.#handleRetryInterrupt()) return true;
+		if (this.#handleRetryInterrupt({ abortProcesses: options.retryAbortsProcesses === true })) return true;
 		if (options.loading && this.ctx.loadingAnimation) {
 			if (this.ctx.cancelPendingSubmission()) {
 				return true;
@@ -714,6 +739,13 @@ export class InputController {
 			// Clear (Ctrl+C by default) remains a global abort, even if the same
 			// key is also configured as interrupt.
 			if (isInterruptKey && !isClearKey && focusedUiOwnsInterrupt(this.ctx, data)) {
+				// The command palette handles Escape itself but sends any other key
+				// to its search field. A remapped app.interrupt advertised as the
+				// retry-cancel key must still cancel an active retry from there.
+				if (!matchesKey(data, "escape") && this.#focusedCommandPalette() && this.#handleRetryInterrupt()) {
+					this.#resetEscapeGestures();
+					return { consume: true };
+				}
 				this.#resetEscapeGestures();
 				return undefined;
 			}
@@ -734,6 +766,7 @@ export class InputController {
 						modes: true,
 						maintenance: true,
 						streaming: true,
+						retryAbortsProcesses: true,
 					})
 				) {
 					this.#resetEscapeGestures();
