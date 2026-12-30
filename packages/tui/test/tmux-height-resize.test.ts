@@ -1,5 +1,12 @@
 import { describe, expect, it } from "bun:test";
-import { __mapHostHistoryToFrameForTest, Container, CURSOR_MARKER, TUI } from "@gajae-code/tui";
+import {
+	__clipUncommittedLaneRowForTest,
+	__mapHostHistoryToFrameForTest,
+	Container,
+	CURSOR_MARKER,
+	type HostResizeState,
+	TUI,
+} from "@gajae-code/tui";
 import { TmuxTerminal } from "./tmux-terminal";
 
 function wrappedSourceLines(count: number, _width: number): string[] {
@@ -280,6 +287,27 @@ describe("tmux host history mapping", () => {
 			fallbackFrontier: 17,
 		});
 		expect(mapped).toEqual({ frontier: 0 });
+	});
+
+	it("keeps the known frontier when repeated rows have different lengths", () => {
+		const newRows = [...Array.from({ length: 10 }, () => "x"), ...Array.from({ length: 10 }, () => "x".repeat(40))];
+		const history = Array.from({ length: 10 }, () => "x");
+		const mapped = __mapHostHistoryToFrameForTest(newRows, history, 0, newRows.length, {
+			previousLines: newRows,
+			previousFrontier: 10,
+			historySize: 10,
+			height: 10,
+			fallbackFrontier: 10,
+		});
+		expect(mapped).toEqual({ frontier: 10, uncertain: true });
+	});
+
+	it("clips mapped card header prefixes using the lane content representation", () => {
+		const frame = ["┌─ Bash card title ─┐"];
+		const mapped = __mapHostHistoryToFrameForTest(frame, ["┌─ Bash ca"], 0, frame.length);
+		expect(mapped).toEqual({ frontier: 0, prefix: "Bashca" });
+		const clipped = __clipUncommittedLaneRowForTest(frame[0]!, 40, 40, mapped.prefix!);
+		expect(clipped).toBe("rd title ─┐");
 	});
 });
 
@@ -707,10 +735,7 @@ describe("tmux resize history accounting", () => {
 
 	it("flushes held output and cancels the wait on stop", async () => {
 		let lines = 0;
-		let started!: () => void;
-		const queryStarted = new Promise<void>(resolve => {
-			started = resolve;
-		});
+		const { promise: queryStarted, resolve: started } = Promise.withResolvers<void>();
 		let signalSeen: AbortSignal | undefined;
 		const terminal = new TmuxTerminal(80, 12);
 		const written: string[] = [];
@@ -763,10 +788,7 @@ describe("tmux resize history accounting", () => {
 
 	it("flushes held output when the host resize query rejects", async () => {
 		let lines = 0;
-		let started!: () => void;
-		const queryStarted = new Promise<void>(resolve => {
-			started = resolve;
-		});
+		const { promise: queryStarted, resolve: started } = Promise.withResolvers<void>();
 		let rejectQuery!: (error: Error) => void;
 		const terminal = new TmuxTerminal(80, 12);
 		const written: string[] = [];
@@ -779,9 +801,9 @@ describe("tmux resize history accounting", () => {
 			widthSettleMs: 0,
 			queryHostResize: () => {
 				started();
-				return new Promise((_resolve, reject) => {
-					rejectQuery = reject;
-				});
+				const query = Promise.withResolvers<HostResizeState | undefined>();
+				rejectQuery = query.reject;
+				return query.promise;
 			},
 		});
 		const body = new Container();
@@ -821,22 +843,19 @@ describe("tmux resize history accounting", () => {
 	it("accepts typing during the resize wait and renders it after the query settles", async () => {
 		let lines = 0;
 		let typed = "";
-		let started!: () => void;
-		const queryStarted = new Promise<void>(resolve => {
-			started = resolve;
-		});
+		const { promise: queryStarted, resolve: started } = Promise.withResolvers<void>();
 		let releaseQuery!: () => void;
 		const terminal = new TmuxTerminal(80, 12);
 		const tui = new TUI(terminal, true, {
 			widthSettleMs: 0,
 			queryHostResize: ({ signal }) => {
 				started();
-				return new Promise(resolve => {
-					releaseQuery = () => {
-						if (signal.aborted) resolve(undefined);
-						else resolve(terminal.hostResizeState());
-					};
-				});
+				const query = Promise.withResolvers<HostResizeState | undefined>();
+				releaseQuery = () => {
+					if (signal.aborted) query.resolve(undefined);
+					else query.resolve(terminal.hostResizeState());
+				};
+				return query.promise;
 			},
 		});
 		const focus = {

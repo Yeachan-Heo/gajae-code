@@ -1409,6 +1409,10 @@ function reflowBoundaryText(line: string): string {
 	return Bun.stripANSI(line).replace(/\s+/g, "");
 }
 
+function reflowContentText(line: string): string {
+	return reflowBoundaryText(line).replace(/[\u2500-\u257F]+/g, "");
+}
+
 const HOST_RESIZE_QUERY_TIMEOUT_MS = 150;
 const HOST_RESIZE_PROBE_WINDOW_MS = 500;
 const HOST_RESIZE_GEOMETRY_PROBE_SLOW_MS = 40;
@@ -1444,7 +1448,7 @@ function mapHostHistoryToFrame(
 	transcriptLineCount: number,
 	context?: HostHistoryFrameContext,
 ): HostHistoryFrameMap {
-	const normalize = (line: string): string => reflowBoundaryText(line).replace(/[\u2500-\u257F]+/g, "");
+	const normalize = (line: string): string => reflowContentText(line);
 	const limit = Math.max(0, transcriptLineCount - leading);
 	if (context?.historySize === 0 && historyLines.length === 0) return { frontier: 0 };
 	const emptyHistoryFallback = (): HostHistoryFrameMap => {
@@ -1500,6 +1504,7 @@ function mapHostHistoryToFrame(
 	};
 
 	let expectedEnd = Number.NaN;
+	let expectedFrontier = Number.NaN;
 	const historySize = context?.historySize;
 	const paneHeight = context?.height ?? 0;
 	if (historySize !== undefined && historySize > 0 && paneHeight > 0) {
@@ -1510,10 +1515,39 @@ function mapHostHistoryToFrame(
 			if (previousLength > 0) contentLength = previousLength;
 		}
 		expectedEnd = (contentLength * historySize) / (historySize + paneHeight);
+		expectedFrontier = (newLines.length * historySize) / (historySize + paneHeight) - leading;
+	} else if (context?.previousFrontier !== undefined) {
+		expectedFrontier = context.previousFrontier;
 	}
 	const tolerance = Math.max(32, stream.length * 0.35);
 	const nearExpected = (pos: number): boolean =>
 		!Number.isFinite(expectedEnd) || Math.abs(pos - expectedEnd) <= tolerance;
+	const rowTolerance = Math.max(2, Math.max(1, newLines.length) * 0.35);
+	const nearExpectedRow = (frontier: number): boolean =>
+		!Number.isFinite(expectedFrontier) || Math.abs(frontier - expectedFrontier) <= rowTolerance;
+	const sameResult = (left: HostHistoryFrameMap, right: HostHistoryFrameMap): boolean =>
+		left.frontier === right.frontier && (left.prefix ?? "") === (right.prefix ?? "");
+	const selectByExpectation = (positions: number[]): { pos: number; result: HostHistoryFrameMap } | undefined => {
+		if (positions.length === 0) return undefined;
+		let best: Array<{ pos: number; result: HostHistoryFrameMap }> = [];
+		let bestDistance = Number.POSITIVE_INFINITY;
+		for (const pos of positions) {
+			const result = resultAt(pos);
+			const distance = Number.isFinite(expectedFrontier)
+				? Math.abs(result.frontier - expectedFrontier)
+				: Number.isFinite(expectedEnd)
+					? Math.abs(pos - expectedEnd)
+					: 0;
+			if (distance < bestDistance - 0.0001) {
+				bestDistance = distance;
+				best = [{ pos, result }];
+			} else if (Math.abs(distance - bestDistance) <= 0.0001) {
+				if (!best.some(candidate => sameResult(candidate.result, result))) best.push({ pos, result });
+			}
+		}
+		return best.length === 1 ? best[0] : undefined;
+	};
+	const hasExpectation = Number.isFinite(expectedEnd) || Number.isFinite(expectedFrontier);
 
 	const exactMatches: Array<{ start: number; end: number }> = [];
 	let searchFrom = 0;
@@ -1525,24 +1559,18 @@ function mapHostHistoryToFrame(
 	}
 	if (exactMatches.length > 0) {
 		if (exactMatches.length === 1) return resultAt(exactMatches[0]!.end);
-		let bestExact = exactMatches[0]!;
-		let bestDistance = Number.isFinite(expectedEnd) ? Math.abs(bestExact.end - expectedEnd) : 0;
-		if (Number.isFinite(expectedEnd)) {
-			for (let index = 1; index < exactMatches.length; index++) {
-				const candidate = exactMatches[index]!;
-				const distance = Math.abs(candidate.end - expectedEnd);
-				if (
-					distance < bestDistance - 0.0001 ||
-					(Math.abs(distance - bestDistance) <= 0.0001 && candidate.end > bestExact.end)
-				) {
-					bestExact = candidate;
-					bestDistance = distance;
-				}
-			}
+		const selected = selectByExpectation(exactMatches.map(match => match.end));
+		if (!selected) {
+			if (!hasExpectation && historyLines.length < 256) return resultAt(exactMatches[0]!.end);
+			return unmatched();
 		}
-		if (!Number.isFinite(expectedEnd) && historyLines.length >= 256) return unmatched();
-		if (Number.isFinite(expectedEnd) && !nearExpected(bestExact.end)) return unmatched();
-		return resultAt(bestExact.end);
+		if (!hasExpectation && historyLines.length >= 256) return unmatched();
+		if (Number.isFinite(expectedFrontier)) {
+			if (!nearExpectedRow(selected.result.frontier)) return unmatched();
+		} else if (Number.isFinite(expectedEnd) && !nearExpected(selected.pos)) {
+			return unmatched();
+		}
+		return selected.result;
 	}
 
 	const lastHistoryRow = historyRows[historyRows.length - 1]!;
@@ -1568,26 +1596,20 @@ function mapHostHistoryToFrame(
 			suffixEnds.push(found + suffixLength);
 			searchFrom = found + 1;
 		}
-		let bestEnd = suffixEnds[0];
-		if (bestEnd !== undefined) {
-			if (Number.isFinite(expectedEnd)) {
-				let bestDistance = Math.abs(bestEnd - expectedEnd);
-				for (let index = 1; index < suffixEnds.length; index++) {
-					const candidate = suffixEnds[index]!;
-					const distance = Math.abs(candidate - expectedEnd);
-					if (
-						distance < bestDistance - 0.0001 ||
-						(Math.abs(distance - bestDistance) <= 0.0001 && candidate > bestEnd)
-					) {
-						bestEnd = candidate;
-						bestDistance = distance;
-					}
-				}
-			}
+		const bestEnd = suffixEnds[0];
+		let selected = bestEnd === undefined ? undefined : selectByExpectation(suffixEnds);
+		if (!selected && bestEnd !== undefined && !hasExpectation && historyLines.length < 256) {
+			selected = { pos: bestEnd, result: resultAt(bestEnd) };
+		}
+		if (selected !== undefined) {
 			const uniqueStrong = suffixEnds.length === 1 && suffixLength >= 16;
 			const coveredSuffix = suffixLength >= historyStream.length * 0.5;
-			const allowed = Number.isFinite(expectedEnd) ? nearExpected(bestEnd) : historyLines.length < 256;
-			if ((uniqueStrong || coveredSuffix) && allowed) return resultAt(bestEnd);
+			const allowed = Number.isFinite(expectedFrontier)
+				? nearExpectedRow(selected.result.frontier)
+				: Number.isFinite(expectedEnd)
+					? nearExpected(selected.pos)
+					: historyLines.length < 256;
+			if ((uniqueStrong || coveredSuffix) && allowed) return selected.result;
 		}
 	}
 
@@ -1619,6 +1641,14 @@ function mapHostHistoryToFrame(
 			return;
 		}
 		if (!ended && bestEnded) return;
+		if (Number.isFinite(expectedFrontier)) {
+			const bestDistance = Math.abs(resultAt(bestPos).frontier - expectedFrontier);
+			const distance = Math.abs(resultAt(pos).frontier - expectedFrontier);
+			if (distance < bestDistance - 0.0001 || (Math.abs(distance - bestDistance) <= 0.0001 && pos > bestPos)) {
+				bestPos = pos;
+			}
+			return;
+		}
 		if (Number.isFinite(expectedEnd)) {
 			const bestDistance = Math.abs(bestPos - expectedEnd);
 			const distance = Math.abs(pos - expectedEnd);
@@ -1687,9 +1717,15 @@ function mapHostHistoryToFrame(
 	const strongCoverage = bestMatched >= historyStream.length * 0.5;
 	const completeTail = wholeHistory && bestEnded;
 	if (!strongCoverage && !completeTail) return unmatched();
-	if (Number.isFinite(expectedEnd) && !completeTail && !nearExpected(bestPos)) return unmatched();
+	if (Number.isFinite(expectedFrontier)) {
+		if (!completeTail && !nearExpectedRow(resultAt(bestPos).frontier)) return unmatched();
+	} else if (Number.isFinite(expectedEnd) && !completeTail && !nearExpected(bestPos)) {
+		return unmatched();
+	}
 	return resultAt(bestPos);
 }
+
+export const __clipUncommittedLaneRowForTest = clipUncommittedLaneRow;
 
 export const __mapHostHistoryToFrameForTest = mapHostHistoryToFrame;
 
@@ -1720,6 +1756,24 @@ function laneText(line: string, width: number): string {
 // laneText removes whitespace, so this cannot collide with a wrapped fragment.
 function boundaryText(line: string, width: number): string {
 	return laneText(line, width) || "\n";
+}
+
+// Match mapped prefixes against the same whitespace-free, box-free content
+// representation that mapHostHistoryToFrame uses.
+function laneContentText(line: string, width: number): string {
+	return laneText(line, width).replace(/[\u2500-\u257F]+/g, "");
+}
+
+function clipUncommittedLaneRow(line: string, width: number, laneWidth: number, prefix: string): string {
+	if (!laneContentText(line, laneWidth).startsWith(prefix)) return line;
+	const plain = Bun.stripANSI(sliceByColumn(line, 0, laneWidth, false));
+	let end = /^\s*│.*│\s*$/u.test(plain) ? plain.indexOf("│") + 1 : 0;
+	let remaining = prefix.length;
+	while (remaining && end < plain.length) {
+		const char = plain[end++];
+		if (!/\s/.test(char) && !/[\u2500-\u257F]/.test(char)) remaining--;
+	}
+	return sliceByColumn(line, visibleWidth(plain.slice(0, end)), width, false);
 }
 
 // A fold can interrupt the prefix but leave the conversation across the
@@ -7326,14 +7380,7 @@ export class TUI extends Container {
 		const partial = this.#partialLaneRow;
 		if (!partial || partial.row !== row) return line;
 		const laneWidth = this.#liveLaneWidth ?? width;
-		if (!laneText(line, laneWidth).startsWith(partial.prefix)) return line;
-		const plain = Bun.stripANSI(sliceByColumn(line, 0, laneWidth, false));
-		let end = /^\s*│.*│\s*$/u.test(plain) ? plain.indexOf("│") + 1 : 0;
-		let remaining = partial.prefix.length;
-		while (remaining && end < plain.length) {
-			if (!/\s/.test(plain[end++])) remaining--;
-		}
-		return sliceByColumn(line, visibleWidth(plain.slice(0, end)), width, false);
+		return clipUncommittedLaneRow(line, width, laneWidth, partial.prefix);
 	}
 
 	#beginScrollbackFrame(): boolean {
