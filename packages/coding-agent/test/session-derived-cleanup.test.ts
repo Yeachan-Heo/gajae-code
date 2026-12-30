@@ -1462,6 +1462,7 @@ describe("session derived artifact cleanup", () => {
 	it("normalizes signed Windows device observations against a rebound spill authorization", async () => {
 		const fixture = makeFixture();
 		const spillPath = writeSpill(fixture, "idx", "authorized-index\n");
+		const scrubbedSpillPath = writeSpill(fixture, "tail", "scrubbed-index\n");
 		// Prime the native loader while the host platform still matches the installed addon.
 		await fixture.storage.listFilesByMtime(fixture.sessionsDir, "*.jsonl");
 		const canonicalDev = 0xf1234567n;
@@ -1527,13 +1528,18 @@ describe("session derived artifact cleanup", () => {
 		try {
 			const authorization = await fixture.storage.captureSessionDerivedArtifacts(fixture.transcriptPath);
 			expect(authorization.parentIdentity.dev).toBe(canonicalDev);
-			expect(authorization.spillFiles).toHaveLength(1);
-			expect(authorization.spillFiles[0]?.identity.dev).toBe(canonicalDev);
+			expect(authorization.spillFiles).toHaveLength(2);
+			expect(authorization.spillFiles.every(spill => spill.identity.dev === canonicalDev)).toBe(true);
+			const scrubbed = authorization.spillFiles.find(spill => spill.path === scrubbedSpillPath);
+			if (!scrubbed) throw new Error("Expected scrubbed spill authorization");
+			fs.renameSync(scrubbedSpillPath, scrubbed.plannedQuarantinePath);
+			fs.truncateSync(scrubbed.plannedQuarantinePath, 0);
 			removeTranscript(fixture);
 			expect(await fixture.storage.deleteSessionDerivedArtifacts(fixture.transcriptPath, authorization)).toEqual({
 				kind: "cleaned",
 			});
 			expect(pathExists(spillPath)).toBe(false);
+			expect(fs.lstatSync(scrubbed.plannedQuarantinePath, { bigint: true }).size).toBe(0n);
 		} finally {
 			if (platform) Object.defineProperty(process, "platform", platform);
 			unlink.mockRestore();

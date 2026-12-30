@@ -1744,7 +1744,7 @@ function reproveDerivedScrubbedDurability(
 		!after.isFile() ||
 		after.isSymbolicLink() ||
 		after.nlink !== 1n ||
-		after.dev !== expected.dev ||
+		canonicalDeviceId(after.dev) !== expected.dev ||
 		after.ino !== expected.ino ||
 		after.size !== 0n
 	)
@@ -2113,7 +2113,7 @@ function fsyncVerifiedParentDirectorySync(
 	const fd = fs.openSync(pathname, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | (fs.constants.O_NOFOLLOW ?? 0));
 	try {
 		const opened = fs.fstatSync(fd, { bigint: true });
-		if (!opened.isDirectory() || opened.dev !== expected.dev || opened.ino !== expected.ino)
+		if (!opened.isDirectory() || canonicalDeviceId(opened.dev) !== expected.dev || opened.ino !== expected.ino)
 			throw new SessionDeleteVerificationError("stat", "Exact transcript deletion rejected: parent_mismatch");
 		fs.fsyncSync(fd);
 	} finally {
