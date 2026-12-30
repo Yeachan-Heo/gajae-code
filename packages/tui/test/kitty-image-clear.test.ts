@@ -132,6 +132,35 @@ describe("kitty image residency across screen clears", () => {
 		}
 	});
 
+	it("frees a replaced image without a full clear", async () => {
+		const term = new VirtualTerminal(40, 8);
+		setKittyTransmitWriter(sequence => term.write(sequence));
+		const tui = new TUI(term);
+		tui.start();
+		const replaced: WeakRef<Image>[] = [];
+		const replaceImage = () => {
+			const image = makeImage();
+			replaced.push(new WeakRef(image));
+			tui.clear();
+			tui.addChild(image);
+			tui.requestRender();
+		};
+
+		try {
+			for (let i = 0; i < 20; i++) {
+				replaceImage();
+				await settle(term, 30);
+			}
+			Bun.gc(true);
+			await settle(term, 30);
+			Bun.gc(true);
+			// The renderer may still hold the last frames; older images must be gone.
+			expect(replaced.filter(ref => ref.deref()).length).toBeLessThan(10);
+		} finally {
+			tui.stop();
+		}
+	});
+
 	it("does not retransmit on a normal repaint", async () => {
 		const term = new VirtualTerminal(40, 8);
 		setKittyTransmitWriter(sequence => term.write(sequence));

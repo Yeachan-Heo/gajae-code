@@ -546,18 +546,31 @@ export function encodeKitty(
 
 /** Kitty image ids already uploaded to the terminal in this process. */
 const transmittedKittyImageIds = new Set<number>();
-/**
- * Last base64 payload transmitted for each image id. A terminal-side clear can
- * discard the stored pixels even while a component still holds the rendered
- * placement lines, so the payload is retained to restore the image data after
- * the clear without re-rendering the component.
- */
-const kittyImagePayloads = new Map<number, string>();
 
-/** Test hook: forget which kitty image ids were transmitted and their payloads. */
+/** Owner of a kitty placement that can supply its image data again after a clear. */
+export interface KittyImageSource {
+	kittyImageData(): string | undefined;
+}
+
+/**
+ * Live image components by placement id. Held weakly so a replaced or removed
+ * image, and its payload, is freed without waiting for a full-screen clear.
+ */
+const kittyImageSources = new Map<number, WeakRef<KittyImageSource>>();
+const kittyImageSourceCleanup = new FinalizationRegistry<number>(placementId => {
+	if (!kittyImageSources.get(placementId)?.deref()) kittyImageSources.delete(placementId);
+});
+
+export function registerKittyImageSource(placementId: number, source: KittyImageSource): void {
+	if (kittyImageSources.get(placementId)?.deref() === source) return;
+	kittyImageSources.set(placementId, new WeakRef(source));
+	kittyImageSourceCleanup.register(source, placementId);
+}
+
+/** Test hook: forget which kitty image ids were transmitted and who placed them. */
 export function resetKittyTransmissions(): void {
 	transmittedKittyImageIds.clear();
-	kittyImagePayloads.clear();
+	kittyImageSources.clear();
 }
 
 /** True while the terminal is believed to hold the data for this kitty image id. */
@@ -611,27 +624,22 @@ export function encodeKittyPlacement(options: {
 /**
  * Resets residency state after the terminal receives a clear escape that can
  * make kitty discard stored image data (`CSI 2 J` / `CSI 3 J`), then emits a
- * fresh `a=t` transmit for every distinct placement image that still has a
- * retained payload. The caller must emit the returned escapes after the clear
+ * fresh `a=t` transmit for every distinct placement image whose component can
+ * still supply its data. The caller must emit the returned escapes after the clear
  * and before the frame's placement lines so each placement references live
  * data in the right order.
  */
 export function restoreKittyImagesAfterClear(placements: readonly KittyPlacementReference[]): string {
 	if (TERMINAL.imageProtocol !== ImageProtocol.Kitty) return "";
 	transmittedKittyImageIds.clear();
-	const needed = new Set<number>();
 	let output = "";
 	for (const placement of placements) {
 		const imageId = placement.imageId;
-		if (needed.has(imageId)) continue;
-		needed.add(imageId);
-		const payload = kittyImagePayloads.get(imageId);
-		if (payload === undefined) continue;
+		if (transmittedKittyImageIds.has(imageId)) continue;
+		const payload = kittyImageSources.get(placement.placementId)?.deref()?.kittyImageData();
+		if (!payload) continue;
 		output += encodeKittyTransmit(payload, imageId);
 		transmittedKittyImageIds.add(imageId);
-	}
-	for (const imageId of kittyImagePayloads.keys()) {
-		if (!needed.has(imageId)) kittyImagePayloads.delete(imageId);
 	}
 	return output;
 }
@@ -944,7 +952,6 @@ export function renderImage(
 			(options.onTransmit ?? kittyTransmitWriter)(encodeKittyTransmit(base64Data, imageId));
 			transmittedKittyImageIds.add(imageId);
 		}
-		kittyImagePayloads.set(imageId, base64Data);
 		const sequence = encodeKittyPlacement({ imageId, placementId, columns: fit.columns, rows: fit.rows });
 		return { sequence, rows: fit.rows, cursorNeutral: true };
 	}

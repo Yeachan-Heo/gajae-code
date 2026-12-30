@@ -6,7 +6,9 @@ import {
 	isCursorNeutralImagePermittedInFallback,
 	isKittyImageTransmitted,
 	isTerminalGraphicsFallbackActive,
+	type KittyImageSource,
 	kittyImageId,
+	registerKittyImageSource,
 	renderImage,
 	TERMINAL,
 } from "../terminal-capabilities";
@@ -34,7 +36,7 @@ export interface ImageOptions {
 	refetch?: () => string;
 }
 
-export class Image implements Component {
+export class Image implements Component, KittyImageSource {
 	#base64Data?: string;
 	#mimeType: string;
 	#dimensions: ImageDimensions;
@@ -74,6 +76,11 @@ export class Image implements Component {
 
 	get retainedBase64DataForTest(): string | undefined {
 		return this.#base64Data;
+	}
+
+	/** Image data for a retransmit after a terminal clear; a refetched copy is not kept. */
+	kittyImageData(): string | undefined {
+		return this.#base64Data ?? this.#options.refetch?.();
 	}
 
 	#fallbackLines(): string[] {
@@ -135,6 +142,7 @@ export class Image implements Component {
 				if (result) {
 					// Return `rows` lines so the TUI accounts for the image height.
 					if (result.cursorNeutral) {
+						registerKittyImageSource(this.#kittyPlacementId, this);
 						cachedKittyImageId = this.#kittyImageId;
 						// Kitty a=p,C=1 placements neither move the cursor nor carry
 						// pixel data, so the escape lives on the FIRST row — the image
