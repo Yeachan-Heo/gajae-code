@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { type Component, Container, TUI, type TuiShellHost, type TuiShellView } from "../src/tui";
+import type { Terminal, TerminalAppearance } from "../src/terminal";
+import { type Component, Container, CURSOR_MARKER, TUI, type TuiShellHost, type TuiShellView } from "../src/tui";
 import { VirtualTerminal } from "./virtual-terminal";
 
 const plain = (lines: string[]): string[] => lines.map(line => Bun.stripANSI(line).trimEnd());
@@ -66,8 +67,213 @@ function makeShellHost(): TuiShellHost {
 	};
 }
 
-async function waitForShellRender(term: VirtualTerminal): Promise<void> {
+async function waitForShellRender(term: VirtualTerminal | GhosttyHostTerminal): Promise<void> {
 	await term.waitForRender();
+}
+
+class GhosttyPrimaryTerminal extends VirtualTerminal {
+	override readonly resizeReflow: Terminal["resizeReflow"] = "all";
+	readonly resizeAnchor = "bottom" as const;
+	constructor(cols: number, rows: number) {
+		super(cols, rows, { isProcessTerminal: true, reflowCursorLine: true });
+	}
+}
+
+function cursorScreen(t: VirtualTerminal): { row: number; col: number } {
+	const total = t.getScrollBuffer().length;
+	const pos = t.getCursorPosition();
+	return { row: Math.max(0, Math.min(t.rows - 1, pos.row - (total - t.rows))), col: pos.col };
+}
+
+async function ghosttyHeight(t: VirtualTerminal, newRows: number): Promise<void> {
+	const oldRows = t.rows;
+	if (newRows === oldRows) return;
+	const cur = cursorScreen(t);
+	const pos = t.getCursorPosition();
+	if (newRows < oldRows) {
+		const delta = oldRows - newRows;
+		const viewport = t.getViewport().map(line => line.trimEnd());
+		let blank = 0;
+		for (let index = viewport.length - 1; index > cur.row && blank < delta && viewport[index] === ""; index--)
+			blank++;
+		const scroll = delta - blank;
+		if (scroll > 0) {
+			t.write(`\x1b[${oldRows};1H${"\n".repeat(scroll)}`);
+			await t.flush();
+		}
+		const newRow = Math.max(0, Math.min(newRows - 1, cur.row - scroll));
+		t.write(`\x1b[${newRow + 1};${pos.col + 1}H`);
+		await t.flush();
+		t.resize(t.columns, newRows);
+		await t.flush();
+		t.write(`\x1b[${newRow + 1};${pos.col + 1}H`);
+		await t.flush();
+	} else {
+		t.resize(t.columns, newRows);
+		await t.flush();
+	}
+}
+
+async function ghosttyResize(t: VirtualTerminal, cols: number, rows: number): Promise<void> {
+	const oldCols = t.columns;
+	const oldRows = t.rows;
+	if (cols === oldCols && rows === oldRows) return;
+	if (cols < oldCols) {
+		if (rows !== oldRows) await ghosttyHeight(t, rows);
+		if (cols !== oldCols) {
+			t.resize(cols, t.rows);
+			await t.flush();
+		}
+	} else if (cols > oldCols) {
+		t.resize(cols, t.rows);
+		await t.flush();
+		if (rows !== oldRows) await ghosttyHeight(t, rows);
+	} else if (rows !== oldRows) {
+		await ghosttyHeight(t, rows);
+	}
+}
+
+// Host model for Herdr 0.9.5's libghostty-vt pane: the hidden primary screen is
+// resized even while the alternate screen is active, and mode 1049 saves and
+// restores the primary cursor through the reflow.
+class GhosttyHostTerminal implements Terminal {
+	readonly resizeReflow: Terminal["resizeReflow"] = "all";
+	readonly reflowCursorLine = true;
+	readonly resizePullsHistory = false;
+	readonly resizeAnchor = "bottom" as const;
+	readonly isProcessTerminal = true;
+	readonly available = true;
+	readonly kittyProtocolActive = false;
+	readonly appearance: TerminalAppearance | undefined = undefined;
+	readonly primary: GhosttyPrimaryTerminal;
+	#requestedAlt = false;
+	#screenAlt = false;
+	#cols: number;
+	#rows: number;
+	#onInput?: (data: string) => void;
+	#onResize?: () => void;
+	#pendingResize: Promise<void> = Promise.resolve();
+
+	constructor(cols: number, rows: number) {
+		this.primary = new GhosttyPrimaryTerminal(cols, rows);
+		this.#cols = cols;
+		this.#rows = rows;
+	}
+	get alternateScreenActive(): boolean {
+		return this.#requestedAlt || this.#screenAlt;
+	}
+	start(onInput: (data: string) => void, onResize: () => void): void {
+		this.#onInput = onInput;
+		this.#onResize = onResize;
+	}
+	stop(): void {
+		this.#onInput = undefined;
+		this.#onResize = undefined;
+	}
+	async drainInput(): Promise<void> {}
+	setAlternateScreen(enabled: boolean, options?: { emit?: boolean }): void {
+		this.#requestedAlt = enabled;
+		if (options?.emit !== false) this.write(enabled ? "\x1b[?1049h" : "\x1b[?1049l");
+	}
+	write(data: string): void {
+		let rest = data;
+		while (rest.length > 0) {
+			const enter = rest.indexOf("\x1b[?1049h");
+			const leave = rest.indexOf("\x1b[?1049l");
+			let next = -1;
+			let mode: "enter" | "leave" | null = null;
+			if (enter >= 0 && (leave < 0 || enter < leave)) {
+				next = enter;
+				mode = "enter";
+			} else if (leave >= 0) {
+				next = leave;
+				mode = "leave";
+			}
+			if (next < 0) {
+				if (!this.#screenAlt) this.primary.write(rest);
+				break;
+			}
+			const segment = rest.slice(0, next);
+			if (!this.#screenAlt && segment.length > 0) this.primary.write(segment);
+			this.#screenAlt = mode === "enter";
+			rest = rest.slice(next + 8);
+		}
+	}
+	get columns(): number {
+		return this.#cols;
+	}
+	get rows(): number {
+		return this.#rows;
+	}
+	moveBy(lines: number): void {
+		if (!this.#screenAlt) this.primary.moveBy(lines);
+	}
+	hideCursor(): void {
+		if (!this.#screenAlt) this.primary.hideCursor();
+	}
+	showCursor(): void {
+		if (!this.#screenAlt) this.primary.showCursor();
+	}
+	clearLine(): void {
+		if (!this.#screenAlt) this.primary.clearLine();
+	}
+	clearFromCursor(): void {
+		if (!this.#screenAlt) this.primary.clearFromCursor();
+	}
+	clearScreen(): void {
+		if (!this.#screenAlt) this.primary.clearScreen();
+	}
+	setTitle(title: string): void {
+		this.primary.setTitle(title);
+	}
+	setProgress(active: boolean): void {
+		this.primary.setProgress(active);
+	}
+	onAppearanceChange(): void {}
+	resize(cols: number, rows: number): void {
+		const next = this.#pendingResize.then(() => ghosttyResize(this.primary, cols, rows));
+		this.#pendingResize = next;
+		this.#cols = cols;
+		this.#rows = rows;
+		this.#onResize?.();
+	}
+	sendInput(data: string): void {
+		this.#onInput?.(data);
+	}
+	getViewport(): string[] {
+		return this.primary.getViewport();
+	}
+	getScrollBuffer(): string[] {
+		return this.primary.getScrollBuffer();
+	}
+	async waitForRender(): Promise<void> {
+		await this.#pendingResize;
+		await this.primary.waitForRender();
+	}
+	async flush(): Promise<void> {
+		await this.#pendingResize;
+		await this.primary.flush();
+	}
+}
+
+function ghosttyCombined(term: GhosttyHostTerminal): string[] {
+	const all = plain(term.getScrollBuffer());
+	return [...all.slice(0, -term.rows), ...plain(term.getViewport())];
+}
+
+function ghosttyMarkerProblems(term: GhosttyHostTerminal, markers: string[]): string[] {
+	const joined = ghosttyCombined(term).join("\n");
+	const problems: string[] = [];
+	let previousPosition = -1;
+	for (const marker of markers) {
+		const first = joined.indexOf(marker);
+		const second = first < 0 ? -1 : joined.indexOf(marker, first + 1);
+		if (first < 0) problems.push(`missing-${marker}`);
+		else if (second >= 0) problems.push(`duplicate-${marker}`);
+		else if (first < previousPosition) problems.push(`order-${marker}`);
+		previousPosition = first;
+	}
+	return problems;
 }
 
 test("fixed-size shell cycles keep settled Main markers once and in order", async () => {
@@ -249,6 +455,89 @@ test("reporter resize sequence keeps Main markers once and in order", async () =
 		}
 		expect(failures).toEqual([]);
 	}
+}, 60_000);
+
+test("direct Herdr hidden-normal resize keeps Main markers once and in order", async () => {
+	const term = new GhosttyHostTerminal(117, 41);
+	term.write("shell-history-0\r\nshell-history-1\r\n");
+	await term.flush();
+	const ui = new TUI(term as unknown as Terminal, true, { widthSettleMs: 0 });
+	const chat = new Container();
+	const card = new WrappedLines(["CARD-line-0", "CARD-line-1"]);
+	const fillerIds = Array.from({ length: 40 }, (_, i) => `F${String(i).padStart(3, "0")}`);
+	const stream = new WrappedLines([]);
+	chat.addChild(new WrappedLines(["PROMPT-1", "PROMPT-2"]));
+	chat.addChild(card);
+	chat.addChild(new WrappedLines(fillerIds.map(id => `M${id}E older main output`)));
+	chat.addChild(stream);
+	const status = new WrappedLines(["status-0", `${CURSOR_MARKER}[editor]`, "editor-border", "controls"]);
+	ui.addChild(chat);
+	ui.setViewportAnchorComponent(chat);
+	ui.addChild(status);
+	ui.setBottomPinnedComponent(status);
+	ui.setViewportOutputSource({ identity: "chat", revision: 0n });
+	const markers = [...fillerIds];
+	let revision = 0n;
+	const push = (count: number) => {
+		for (let i = 0; i < count; i++) {
+			const id = `S${String(markers.length).padStart(3, "0")}`;
+			markers.push(id);
+			stream.lines.push(`M${id}E RIVER 한글 wrap ${"a".repeat(60)}`);
+		}
+		revision++;
+		ui.setViewportOutputSource({ identity: "chat", revision });
+		ui.requestRender();
+	};
+	const host = makeShellHost();
+	const failures: string[] = [];
+	ui.start();
+	ui.requestRender();
+	await waitForShellRender(term);
+	push(5);
+	await waitForShellRender(term);
+	try {
+		ui.enterShell(host);
+		await waitForShellRender(term);
+		card.lines = ["CARD-line-0"];
+		status.lines = ["status-new-0", `${CURSOR_MARKER}[editor]`, "editor-border", "controls", "controls-2"];
+		push(2);
+		await waitForShellRender(term);
+		for (const [cols, rows] of [
+			[52, 20],
+			[47, 13],
+			[119, 42],
+			[50, 19],
+			[117, 41],
+			[50, 19],
+			[117, 41],
+			[50, 19],
+			[117, 41],
+		] as const) {
+			term.resize(cols, rows);
+			ui.requestResizeRender();
+			await waitForShellRender(term);
+			push(2);
+			await waitForShellRender(term);
+		}
+		ui.exitShell();
+		await waitForShellRender(term);
+		failures.push(...ghosttyMarkerProblems(term, markers).map(problem => `exit:${problem}`));
+		push(3);
+		await waitForShellRender(term);
+		failures.push(...ghosttyMarkerProblems(term, markers).map(problem => `post:${problem}`));
+		for (let cycle = 0; cycle < 10; cycle++) {
+			ui.enterShell(host);
+			await waitForShellRender(term);
+			push(2);
+			await waitForShellRender(term);
+			ui.exitShell();
+			await waitForShellRender(term);
+			failures.push(...ghosttyMarkerProblems(term, markers).map(problem => `cycle-${cycle}:${problem}`));
+		}
+	} finally {
+		ui.stop();
+	}
+	expect(failures).toEqual([]);
 }, 60_000);
 
 test("small shell Main pane keeps a transcript row above an overflowing pinned suffix", async () => {
