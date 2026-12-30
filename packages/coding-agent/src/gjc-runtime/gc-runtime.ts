@@ -1201,6 +1201,7 @@ function markGcDiskEvidenceIncomplete(evidence: GcDiskEvidence, note: string): v
 interface GcDiskTranscript {
 	fence: LegacyArtifactGcFence;
 	fileKey: string;
+	canonicalWorkspace?: string;
 	sessionId: string;
 	path: string;
 	directory: string;
@@ -1311,6 +1312,7 @@ function sessionRetirementContinuation(
 	sessionsRoot: string,
 	transcriptPath: string,
 	agentDir: string,
+	canonicalWorkspace?: string,
 ): SessionRetirementContinuation | undefined {
 	let snapshot: SessionStorageSnapshot;
 	try {
@@ -1322,7 +1324,7 @@ function sessionRetirementContinuation(
 	if (header?.type !== "session" || typeof header.id !== "string" || typeof header.cwd !== "string") return undefined;
 	// A locator-less replacement can still share a journaled sibling.
 	if (!/^v2-[a-z2-7]{52}$/u.test(path.basename(path.dirname(transcriptPath)))) return undefined;
-	const resolved = resolveManagedGcScopeForRead({ cwd: header.cwd, agentDir, sessionsRoot });
+	const resolved = resolveManagedGcScopeForRead({ cwd: canonicalWorkspace ?? header.cwd, agentDir, sessionsRoot });
 	if (
 		resolved.kind !== "resolved" ||
 		path.resolve(resolved.scope.sessionsRoot) !== path.resolve(sessionsRoot) ||
@@ -1380,7 +1382,17 @@ async function runGcDiskSessions(input: {
 			const byPath = new Map(
 				transcripts.map(transcript => [path.relative(surface.root, transcript.path), transcript]),
 			);
-			const journals = await discoverManagedGcSessionRetirementReceipts({ agentDir, sessionsRoot: surface.root });
+			const canonicalWorkspaces = new Map<string, string>();
+			const journals = await discoverManagedGcSessionRetirementReceipts({
+				agentDir,
+				sessionsRoot: surface.root,
+				canonicalWorkspaces,
+			});
+			// Use only a complete discovery. Re-resolve the binding before each
+			// action, even if the lexical cwd in an old header no longer exists.
+			for (const transcript of transcripts) {
+				transcript.canonicalWorkspace = canonicalWorkspaces.get(path.relative(surface.root, transcript.directory));
+			}
 			// Filesystem aliases can still reach the same file after a spelling
 			// change. A rounded stat collision can only withhold, never authorize.
 			const byIdentity = Map.groupBy(transcripts, transcript => transcript.fileKey);
@@ -1518,7 +1530,13 @@ async function runGcDiskSessions(input: {
 		for (const item of classified) {
 			if (item.record.action !== "would_reclaim") continue;
 			try {
-				const continuation = sessionRetirementContinuation(storage, surface.root, item.transcript.path, agentDir);
+				const continuation = sessionRetirementContinuation(
+					storage,
+					surface.root,
+					item.transcript.path,
+					agentDir,
+					item.transcript.canonicalWorkspace,
+				);
 				const probe = await probeSessionRetirement(
 					storage,
 					surface.root,
@@ -1580,7 +1598,13 @@ async function runGcDiskSessions(input: {
 		}
 		let outcome: SessionRetirementOutcome;
 		try {
-			const continuation = sessionRetirementContinuation(storage, surface.root, item.transcript.path, agentDir);
+			const continuation = sessionRetirementContinuation(
+				storage,
+				surface.root,
+				item.transcript.path,
+				agentDir,
+				item.transcript.canonicalWorkspace,
+			);
 			outcome = await retireSessionTranscript(
 				storage,
 				surface.root,
@@ -2175,7 +2199,8 @@ async function runGcDiskArtifacts(input: {
 						formatProtection = { reason: "retirement_journal_protected", withheld: true };
 					else {
 						recheckRetention = inspection.recheck;
-						if (/^v2-[a-z2-7]{52}$/u.test(path.basename(transcript.directory))) managedCwd = inspection.cwd;
+						if (/^v2-[a-z2-7]{52}$/u.test(path.basename(transcript.directory)))
+							managedCwd = transcript.canonicalWorkspace ?? inspection.cwd;
 					}
 				}
 

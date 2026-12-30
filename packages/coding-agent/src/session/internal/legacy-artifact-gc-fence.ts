@@ -60,18 +60,20 @@ export class LegacyArtifactGcFence {
 	/** v1 omitted the random GC detach name. Managed deletion can take over
 	 * either version and uses its own attempt names. Observe, never follow. */
 	observeScope(names: readonly string[]): void {
-		if (
-			this.#replaying &&
-			!this.#reason &&
-			names.some(name => {
-				const base = name.toLowerCase().replace(/\.removing$/u, "");
-				return (
-					(!this.#plan && GC_ARTIFACT_QUARANTINE_NAME.test(base)) ||
-					/^\.gjc-delete-[0-9a-f]{64}-artifacts-\d+$/u.test(base)
-				);
-			})
-		) {
-			this.#reason = "artifact_quarantine_unattributed";
+		if (!this.#replaying || this.#reason) return;
+		for (const name of names) {
+			const base = name.toLowerCase().replace(/\.removing$/u, "");
+			if (base === this.#plan?.quarantineName) {
+				this.#reason = "artifact_quarantine_retained";
+				return;
+			}
+			if (
+				(!this.#plan && GC_ARTIFACT_QUARANTINE_NAME.test(base)) ||
+				/^\.gjc-delete-[0-9a-f]{64}-artifacts-\d+$/u.test(base)
+			) {
+				this.#reason = "artifact_quarantine_unattributed";
+				return;
+			}
 		}
 	}
 

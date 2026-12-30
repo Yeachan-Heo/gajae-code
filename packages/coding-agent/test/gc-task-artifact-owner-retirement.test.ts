@@ -1948,11 +1948,15 @@ describe("owner-aware disk session retirement", () => {
 		}
 	});
 
-	it("journal final: preserves an owner_retired transcript and journal when a quarantine appears before the sibling recheck", async () => {
+	it.each([
+		"managed",
+		"planned",
+		"planned.removing",
+	] as const)("journal final: preserves an owner_retired transcript and journal when a quarantine appears before the sibling recheck (%s)", async kind => {
 		const fixture = makeFixture();
 		await backdate(fixture.transcriptPath, 90);
 		writeSession(fixture.scope, "newest-session", fixture.cwd);
-		await publishArtifactsRemoved(fixture);
+		const { receipt } = await publishPrepared(fixture, kind === "managed" ? 1 : 2);
 
 		// Model the completed native outcome even on hosts that retain the
 		// scrubbed namespace. Physical absence is verified by the real journal.
@@ -1990,7 +1994,9 @@ describe("owner-aware disk session retirement", () => {
 
 		const quarantine = path.join(
 			fixture.scope.directoryPath,
-			`.gjc-delete-${crypto.randomBytes(32).toString("hex")}-artifacts-1.removing`,
+			kind === "managed"
+				? `.gjc-delete-${crypto.randomBytes(32).toString("hex")}-artifacts-1.removing`
+				: `${receipt.artifactPlan!.quarantineName}${kind === "planned" ? "" : ".removing"}`,
 		);
 		let insideDelete = false;
 		let injected = false;
@@ -2011,8 +2017,9 @@ describe("owner-aware disk session retirement", () => {
 		vi.spyOn(LegacyArtifactGcFence.prototype, "recheck").mockImplementation(function (
 			this: LegacyArtifactGcFence,
 			transcriptPath: string,
+			requireAbsent?: boolean,
 		) {
-			const refusal = originalRecheck.call(this, transcriptPath);
+			const refusal = originalRecheck.call(this, transcriptPath, requireAbsent);
 			if (insideDelete && refusal === undefined && !injected) {
 				injected = true;
 				fs.mkdirSync(quarantine, { mode: 0o700 });
@@ -2025,11 +2032,15 @@ describe("owner-aware disk session retirement", () => {
 		const report = await runGc(fixture, true);
 
 		expect(injected).toBe(true);
+		const expectedError =
+			kind === "managed"
+				? "cleanup_pending_task_artifact_owner: artifact_quarantine_unattributed"
+				: "gc_task_artifact_owner_continuation_failed: artifact_quarantine_retained";
 		expect(report.surfaces.sessions.records.find(item => item.path === fixture.transcriptPath)).toMatchObject({
 			action: "reclaim_failed",
 			phase: "artifacts",
-			reason: "retention_incomplete: cleanup_pending_task_artifact_owner: artifact_quarantine_unattributed",
-			error: "cleanup_pending_task_artifact_owner: artifact_quarantine_unattributed",
+			reason: `retention_incomplete: ${expectedError}`,
+			error: expectedError,
 			task_artifact_owner_retired: true,
 		});
 		expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcript);
@@ -2153,6 +2164,42 @@ describe("owner-aware disk session retirement", () => {
 			expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
 			expect(journalRecords(fixture.scope.directoryPath)).toEqual(journal);
 			expect(journal.map(entry => entry.record.state)).toEqual(["prepared"]);
+		}
+	});
+
+	it.each([
+		30, 180,
+	])("journal final: uses the verified workspace after losing only its lexical alias (age %s)", async age => {
+		const fixture = makeFixture(5);
+		const alias = path.join(fixture.root, "old-cwd");
+		fs.symlinkSync(fixture.cwd, alias, "junction");
+		writeSession(fixture.scope, fixture.sessionId, alias, undefined, 5);
+		fs.unlinkSync(alias);
+		await backdate(fixture.transcriptPath, 90);
+		writeSession(fixture.scope, "newest-session", fixture.cwd);
+		const sibling = fixture.transcriptPath.slice(0, -6);
+		fs.mkdirSync(sibling, { mode: 0o700 });
+		const log = path.join(sibling, "3.bash.log");
+		await Bun.write(log, "expired log", { mode: 0o600 });
+		await Bun.write(path.join(sibling, ".artifact-id-9"), "", { mode: 0o600 });
+		await backdate(log, 90);
+		for (const prune of [false, true]) {
+			const report = await runGc(fixture, prune, age);
+			const records = age === 30 ? report.surfaces.sessions.records : report.surfaces.artifacts.records;
+			const record = records.find(row => row.path === (age === 30 ? fixture.transcriptPath : log));
+			if (prune && age === 30 && record?.action === "reclaim_failed") {
+				// A native scrub may durably detach the directory but retain its
+				// namespace. The transcript must then survive for recovery.
+				expect(record.reason).toBe(
+					"retention_incomplete: cleanup_pending_artifacts: Exact detached artifact removal rejected: cleanup_pending",
+				);
+				expect(fs.existsSync(sibling)).toBe(false);
+				expect(fs.existsSync(fixture.transcriptPath)).toBe(true);
+				continue;
+			}
+			expect(record?.action).toBe(prune ? "reclaimed" : "would_reclaim");
+			expect(fs.existsSync(log)).toBe(!prune);
+			expect(fs.existsSync(fixture.transcriptPath)).toBe(!prune || age === 180);
 		}
 	});
 

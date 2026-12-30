@@ -3301,13 +3301,14 @@ function hasManagedGcRetirementJournalWithoutWorkspace(
 export async function discoverManagedGcSessionRetirementReceipts(input: {
 	agentDir: string;
 	sessionsRoot: string;
+	canonicalWorkspaces?: Map<string, string>;
 }): Promise<readonly { readonly scope: ManagedScope; readonly receipt: ManagedGcSessionRetirementReceipt }[]> {
 	const operation = newManagedGcInspectionOperation();
 	return discoverManagedGcSessionRetirementReceiptsWithOperation(input, operation);
 }
 
 async function discoverManagedGcSessionRetirementReceiptsWithOperation(
-	input: { agentDir: string; sessionsRoot: string },
+	input: { agentDir: string; sessionsRoot: string; canonicalWorkspaces?: Map<string, string> },
 	operation: ManagedGcInventoryOperation,
 ): Promise<readonly { readonly scope: ManagedScope; readonly receipt: ManagedGcSessionRetirementReceipt }[]> {
 	managedGcReserveInventoryWork(operation, managedGcComponentInputAllowance(input.agentDir));
@@ -3394,6 +3395,7 @@ async function discoverManagedGcSessionRetirementReceiptsWithOperation(
 		if (resolved.kind !== "resolved" || resolved.scope.directoryPath !== scopePath)
 			throw new Error("managed_gc_scope_authority_mismatch");
 		const scope = resolved.scope;
+		input.canonicalWorkspaces?.set(entry.name, scope.canonicalCwd);
 		managedGcReserveScopeComponentInputs(operation, scope);
 		const trusted = managedGcTrustedScope(scope);
 		managedGcReserveInventoryWork(operation, 2);
