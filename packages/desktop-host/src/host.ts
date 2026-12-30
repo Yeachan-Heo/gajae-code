@@ -1,4 +1,5 @@
 import * as crypto from "node:crypto";
+import type * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -2398,10 +2399,13 @@ export class DesktopHost {
 	#transcriptIdentity(metadata: SavedSession): string | undefined {
 		return metadata.sessionId ?? (metadata.managed ? metadata.id : undefined);
 	}
+	#statFingerprint(stat: nodeFs.Stats): string {
+		return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+	}
 	async #transcriptFingerprint(file: string, scope?: SessionScope): Promise<string | undefined> {
 		try {
 			const stat = await fs.stat(this.#sessionPath(file, scope));
-			return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+			return this.#statFingerprint(stat);
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
 			throw error;
@@ -3919,42 +3923,50 @@ export class DesktopHost {
 		this.#completedTasks.add(id);
 		this.#emit({ type: "task-completed", id, sessionId });
 	}
+	#captureSessionGuard(live: LiveSession): () => boolean {
+		const { sdk } = live;
+		const { sessionId, sessionManager: manager } = sdk;
+		const managerId = manager.getSessionId();
+		const sessionFile = manager.getSessionFile();
+		const identityGeneration = manager.getSessionIdentityGeneration();
+		const generation = sdk.sessionLifecycle.generation;
+		return () => {
+			const lifecycle = sdk.sessionLifecycle;
+			return (
+				live.sdk === sdk &&
+				!this.#closed &&
+				this.#live.get(live.metadata.id) === live &&
+				!this.#retiredLive.has(live) &&
+				this.#catalog.sessions.includes(live.metadata) &&
+				!lifecycle.disposed &&
+				!lifecycle.transitioning &&
+				lifecycle.generation === generation &&
+				live.sdk.sessionManager === manager &&
+				live.sdk.sessionId === sessionId &&
+				manager.getSessionId() === managerId &&
+				manager.getSessionFile() === sessionFile &&
+				manager.getSessionIdentityGeneration() === identityGeneration
+			);
+		};
+	}
 	#localTaskCompletion(
 		live: LiveSession,
 	): (scope: { lineage: string; generation: number; attemptId: string }) => void {
-		const sdk = live.sdk;
+		const current = this.#captureSessionGuard(live);
 		const metadata = live.metadata;
 		const desktopSessionId = metadata.id;
-		const sessionId = sdk.sessionId;
-		const manager = sdk.sessionManager;
-		const managerId = manager.getSessionId();
-		const file = manager.getSessionFile();
-		const identityGeneration = manager.getSessionIdentityGeneration();
-		const generation = sdk.sessionLifecycle.generation;
+		const manager = live.sdk.sessionManager;
 		const cwd = manager.getCwd();
 		const project = this.#catalog.projects.find(item => item.id === metadata.projectId);
 		return scope => {
-			const lifecycle = sdk.sessionLifecycle;
 			if (
-				this.#closed ||
-				this.#live.get(metadata.id) !== live ||
-				this.#retiredLive.has(live) ||
-				!this.#catalog.sessions.includes(metadata) ||
+				!current() ||
 				!project ||
 				!this.#catalog.projects.includes(project) ||
 				project.closed ||
 				project.id !== metadata.projectId ||
 				!this.#inProject(project, cwd) ||
-				lifecycle.disposed ||
-				lifecycle.transitioning ||
-				lifecycle.generation !== generation ||
-				live.sdk !== sdk ||
-				sdk.sessionId !== sessionId ||
 				metadata.id !== desktopSessionId ||
-				sdk.sessionManager !== manager ||
-				manager.getSessionId() !== managerId ||
-				manager.getSessionFile() !== file ||
-				manager.getSessionIdentityGeneration() !== identityGeneration ||
 				manager.getCwd() !== cwd ||
 				typeof scope.lineage !== "string" ||
 				!scope.lineage.trim() ||
@@ -4817,7 +4829,7 @@ export class DesktopHost {
 	async #loadReadOnly(metadata: SavedSession): Promise<ReadOnlyView> {
 		const file = metadata.file ? this.#sessionPath(metadata.file, metadata.scope) : undefined;
 		const stat = file ? await fs.stat(file).catch(() => undefined) : undefined;
-		const stamp = stat ? `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}` : "";
+		const stamp = stat ? this.#statFingerprint(stat) : "";
 		const cached = this.#readOnly.get(metadata.id);
 		if (cached && cached.stamp === stamp) return cached;
 		const view = metadata.view;
@@ -6918,29 +6930,7 @@ export class DesktopHost {
 		const controller = new AbortController();
 		live.titleAbort = controller;
 		const manager = live.sdk.sessionManager;
-		const sessionId = live.sdk.sessionId;
-		const managerId = manager.getSessionId();
-		const sessionFile = manager.getSessionFile();
-		const identityGeneration = manager.getSessionIdentityGeneration();
-		const generation = live.sdk.sessionLifecycle.generation;
-		const current = () => {
-			const lifecycle = live.sdk.sessionLifecycle;
-			return (
-				!controller.signal.aborted &&
-				!this.#closed &&
-				!this.#retiredLive.has(live) &&
-				this.#live.get(live.metadata.id) === live &&
-				this.#catalog.sessions.includes(live.metadata) &&
-				!lifecycle.disposed &&
-				!lifecycle.transitioning &&
-				lifecycle.generation === generation &&
-				live.sdk.sessionManager === manager &&
-				live.sdk.sessionId === sessionId &&
-				manager.getSessionId() === managerId &&
-				manager.getSessionFile() === sessionFile &&
-				manager.getSessionIdentityGeneration() === identityGeneration
-			);
-		};
+		const current = this.#captureSessionGuard(live);
 		void (async () => {
 			try {
 				const result = await live.sdk.generateAutoSessionTitle(text, { signal: controller.signal });
@@ -6948,7 +6938,7 @@ export class DesktopHost {
 					console.error("Desktop automatic session title generation failed");
 					return;
 				}
-				if (result.kind !== "applied" || !current()) return;
+				if (result.kind !== "applied" || controller.signal.aborted || !current()) return;
 				const title = manager.getSessionName()?.slice(0, 200);
 				if (!title || title === live.metadata.title) return;
 				// The SDK header already durably owns this title. Update the display
