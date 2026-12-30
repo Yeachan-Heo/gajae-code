@@ -1693,6 +1693,7 @@ export default function Showcase() {
 							sessionId="showcase"
 							attachments={attachments}
 							supportsImageInput
+							mediaInput={{ video: true, audio: true }}
 							onChange={(_session, update) => setAttachments(update)}
 						/>
 					}
@@ -1701,6 +1702,7 @@ export default function Showcase() {
 							sessionId="showcase"
 							attachments={attachments}
 							supportsImageInput
+							mediaInput={{ video: true, audio: true }}
 							onChange={(_session, update) => setAttachments(update)}
 						/>
 					}

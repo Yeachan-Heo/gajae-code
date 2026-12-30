@@ -1,7 +1,9 @@
 /** Browser-safe attachment transport. No filesystem paths, SDK objects or persistence. */
 export type DesktopAttachment =
 	| { kind: "text"; name: string; text: string }
-	| { kind: "image"; name: string; mimeType: DesktopAttachmentImageMime; data: string };
+	| { kind: "image"; name: string; mimeType: DesktopAttachmentImageMime; data: string }
+	| { kind: "video"; name: string; uploadId: string }
+	| { kind: "audio"; name: string; uploadId: string };
 
 /** Mirrors the public SDK's supported source formats; the host checks its canonical set. */
 export type DesktopAttachmentImageMime = "image/png" | "image/jpeg" | "image/gif" | "image/webp";
@@ -15,6 +17,35 @@ export const DESKTOP_ATTACHMENT_IMAGE_MIMES: readonly DesktopAttachmentImageMime
 export const DESKTOP_ATTACHMENT_REQUEST_BYTES = 8 * 1024 * 1024;
 export const DESKTOP_ATTACHMENT_MAX_COUNT = 16;
 export const DESKTOP_ATTACHMENT_NAME_BYTES = 255;
+/** Maximum source bytes of one uploaded video or audio attachment. */
+export const DESKTOP_MEDIA_MAX_BYTES = 256 * 1024 * 1024;
+
+/** Mirrors the SDK's standalone media extension sets; `.webm` is resolved by MIME at the call site. */
+const DESKTOP_VIDEO_EXTENSIONS: readonly string[] = [".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi", ".wmv"];
+const DESKTOP_AUDIO_EXTENSIONS: readonly string[] = [
+	".mp3",
+	".wav",
+	".m4a",
+	".ogg",
+	".opus",
+	".flac",
+	".aac",
+	".aiff",
+	".aif",
+	".wma",
+];
+
+/** Classifies a display basename into the SDK media kind; `.webm` is audio only with an audio MIME. */
+export function desktopMediaKind(name: string, mime?: string): "video" | "audio" | undefined {
+	const lower = name.toLowerCase();
+	const dot = lower.lastIndexOf(".");
+	if (dot < 0) return undefined;
+	const extension = lower.slice(dot);
+	if (extension === ".webm") return mime?.toLowerCase().startsWith("audio/") ? "audio" : "video";
+	if (DESKTOP_VIDEO_EXTENSIONS.includes(extension)) return "video";
+	if (DESKTOP_AUDIO_EXTENSIONS.includes(extension)) return "audio";
+	return undefined;
+}
 
 export interface DesktopAttachmentPromptRequest {
 	id: string;

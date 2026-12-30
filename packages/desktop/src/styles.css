@@ -1,3 +1,5 @@
+@import "./attachment-preview.css";
+
 /* Fallback palette only: applyTheme() writes the selected bundled TUI theme at runtime. */
 :root {
 	color-scheme: dark;

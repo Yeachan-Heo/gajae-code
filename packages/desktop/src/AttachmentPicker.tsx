@@ -1,22 +1,28 @@
 import {
 	DESKTOP_ATTACHMENT_MAX_COUNT,
 	DESKTOP_ATTACHMENT_REQUEST_BYTES,
+	DESKTOP_MEDIA_MAX_BYTES,
 	type DesktopAttachment,
 	desktopAttachmentJsonBytes,
+	desktopMediaKind,
 	isDesktopAttachmentImageMime,
 	validateDesktopAttachmentName,
 	validateDesktopAttachmentText,
 } from "@gajae-code/desktop-host/attachment-protocol";
 import { FileUp, Paperclip, X } from "lucide-react";
-import { useRef } from "react";
+import { useEffect, useRef, useState } from "react";
+import { AttachmentPreview } from "./AttachmentPreview";
+import { request } from "./bridge";
 import { Button } from "./components";
 import { t } from "./i18n";
 
+type LocalMedia = { kind: "video" | "audio"; name: string; file: File };
+type DraftAttachment = Exclude<DesktopAttachment, { uploadId: string }> | LocalMedia;
 type DraftIdentity = { id: string; name: string; size: number };
 export type DesktopAttachmentDraft = DraftIdentity &
 	(
 		| { status: "reading"; attachment?: never; error?: never }
-		| { status: "ready"; attachment: DesktopAttachment; error?: never }
+		| { status: "ready"; attachment: DraftAttachment; error?: never }
 		| { status: "error"; attachment?: never; error: string }
 	);
 
@@ -24,6 +30,7 @@ export interface AttachmentPickerProps {
 	sessionId: string;
 	attachments: DesktopAttachmentDraft[];
 	supportsImageInput: boolean;
+	mediaInput?: { video: boolean; audio: boolean };
 	imagesBlocked?: boolean;
 	disabled?: boolean;
 	/** Apply to the named session, not whichever session happens to be selected on completion. */
@@ -62,9 +69,15 @@ function encodeBase64(bytes: Uint8Array): string {
 /** File comes from the operator's picker, paste or drop; no path strings or host filesystem access. */
 export async function readDesktopAttachmentFile(
 	file: File,
-	options: { supportsImageInput: boolean; imagesBlocked?: boolean },
-): Promise<DesktopAttachment> {
+	options: Pick<AttachmentPickerProps, "supportsImageInput" | "imagesBlocked" | "mediaInput">,
+): Promise<DraftAttachment> {
 	validateDesktopAttachmentName(file.name);
+	const kind = desktopMediaKind(file.name, file.type);
+	if (kind) {
+		if (!file.size || file.size > DESKTOP_MEDIA_MAX_BYTES) throw new Error(t("support.attachmentMediaSize"));
+		if (!options.mediaInput?.[kind]) throw new Error(t("support.attachmentMediaUnavailable", { kind }));
+		return { kind, name: file.name, file };
+	}
 	if (file.size > DESKTOP_ATTACHMENT_REQUEST_BYTES) throw new Error(t("support.attachmentFileTooLarge"));
 	const declaredMime = file.type.toLowerCase();
 	const extension = file.name.split(".").pop()?.toLowerCase() ?? "";
@@ -103,7 +116,7 @@ export async function readDesktopAttachmentFile(
 }
 
 /** Parent must call before sending: pending/error chips cannot become silent attachment drops. */
-export function readyDesktopAttachments(drafts: DesktopAttachmentDraft[]): DesktopAttachment[] {
+export function readyDesktopAttachments(drafts: DesktopAttachmentDraft[]): DraftAttachment[] {
 	if (drafts.some(draft => draft.status === "reading")) throw new Error(t("support.attachmentWaitForRead"));
 	if (drafts.some(draft => draft.status === "error")) throw new Error(t("support.attachmentRemoveErrors"));
 	if (drafts.length > DESKTOP_ATTACHMENT_MAX_COUNT) throw new Error(t("support.attachmentTooMany"));
@@ -111,6 +124,40 @@ export function readyDesktopAttachments(drafts: DesktopAttachmentDraft[]): Deskt
 	if (desktopAttachmentJsonBytes(attachments) > DESKTOP_ATTACHMENT_REQUEST_BYTES)
 		throw new Error(t("support.attachmentTotalTooLarge"));
 	return attachments;
+}
+
+/** Keep the user's File in IndexedDB; only host-issued IDs cross the prompt boundary. */
+export async function uploadDesktopAttachments(
+	drafts: DesktopAttachmentDraft[],
+	owner: { sessionId: string; sessionGeneration: number | null; writerId?: string },
+): Promise<DesktopAttachment[]> {
+	const result: DesktopAttachment[] = [];
+	for (const item of readyDesktopAttachments(drafts)) {
+		if (!("file" in item)) {
+			result.push(item);
+			continue;
+		}
+		const { file, name, kind } = item;
+		if (!owner.writerId || !(file instanceof Blob) || !file.size) throw new Error(t("support.attachmentReadFailed"));
+		let uploadId: string | undefined;
+		const chunk = 512 * 1024;
+		for (let offset = 0; offset < file.size; offset += chunk) {
+			const data = encodeBase64(new Uint8Array(await file.slice(offset, offset + chunk).arrayBuffer()));
+			const response = await request<{ uploadId: string }>("media.upload", {
+				...owner,
+				kind,
+				name,
+				size: file.size,
+				offset,
+				data,
+				uploadId,
+			});
+			uploadId = response.uploadId;
+		}
+		if (!uploadId) throw new Error(t("support.attachmentReadFailed"));
+		result.push({ kind, name, uploadId });
+	}
+	return result;
 }
 
 /** Replaces only a still-owned draft: removing/resetting a pending read cannot resurrect it. */
@@ -165,7 +212,7 @@ function formatSize(size: number): string {
 }
 
 export function addDesktopAttachmentFiles(
-	{ sessionId, attachments, supportsImageInput, imagesBlocked, disabled, onChange }: AttachmentPickerProps,
+	{ sessionId, attachments, supportsImageInput, mediaInput, imagesBlocked, disabled, onChange }: AttachmentPickerProps,
 	files: File[],
 ): void {
 	if (disabled || !files.length) return;
@@ -181,8 +228,11 @@ export function addDesktopAttachmentFiles(
 	const exceedsSelectionLimit = (current: DesktopAttachmentDraft[]) =>
 		files.length > DESKTOP_ATTACHMENT_MAX_COUNT ||
 		current.length + drafts.length > DESKTOP_ATTACHMENT_MAX_COUNT ||
+		current.reduce((bytes, draft) => bytes + (desktopMediaKind(draft.name) ? 0 : draft.size), 0) +
+			selected.reduce((bytes, file) => bytes + (desktopMediaKind(file.name) ? 0 : file.size), 0) >
+			DESKTOP_ATTACHMENT_REQUEST_BYTES ||
 		current.reduce((bytes, draft) => bytes + draft.size, 0) + selected.reduce((bytes, file) => bytes + file.size, 0) >
-			DESKTOP_ATTACHMENT_REQUEST_BYTES;
+			2 * DESKTOP_MEDIA_MAX_BYTES;
 	const selectionError: DesktopAttachmentDraft = {
 		id: `selection-error-${crypto.randomUUID()}`,
 		name: t("support.attachmentSelectionName"),
@@ -205,7 +255,7 @@ export function addDesktopAttachmentFiles(
 			const draft = drafts[index];
 			let result: DesktopAttachmentDraft;
 			try {
-				const attachment = await readDesktopAttachmentFile(file, { supportsImageInput, imagesBlocked });
+				const attachment = await readDesktopAttachmentFile(file, { supportsImageInput, imagesBlocked, mediaInput });
 				result = { id: draft.id, name: draft.name, size: draft.size, status: "ready", attachment };
 			} catch (error) {
 				result = {
@@ -225,6 +275,7 @@ export function AttachmentPicker({
 	sessionId,
 	attachments,
 	supportsImageInput,
+	mediaInput,
 	imagesBlocked,
 	disabled,
 	onChange,
@@ -233,7 +284,7 @@ export function AttachmentPicker({
 	const pending = attachments.some(draft => draft.status === "reading");
 	const addFiles = (files: File[]) =>
 		addDesktopAttachmentFiles(
-			{ sessionId, attachments, supportsImageInput, imagesBlocked, disabled, onChange },
+			{ sessionId, attachments, supportsImageInput, mediaInput, imagesBlocked, disabled, onChange },
 			files,
 		);
 	return (
@@ -281,10 +332,29 @@ export function AttachmentDropOverlay() {
 	);
 }
 
+function MediaPreview({
+	attachment,
+	...props
+}: {
+	attachment: LocalMedia;
+	onRemove: () => void;
+	removeLabel: string;
+	disabled?: boolean;
+}) {
+	const [src, setSrc] = useState<string>();
+	useEffect(() => {
+		const url = URL.createObjectURL(attachment.file);
+		setSrc(url);
+		return () => URL.revokeObjectURL(url);
+	}, [attachment.file]);
+	return src ? <AttachmentPreview {...props} kind={attachment.kind} name={attachment.name} src={src} /> : null;
+}
+
 export function AttachmentList({
 	sessionId,
 	attachments,
 	supportsImageInput,
+	mediaInput,
 	imagesBlocked,
 	disabled,
 	onChange,
@@ -298,14 +368,38 @@ export function AttachmentList({
 			aria-busy={attachments.some(draft => draft.status === "reading")}
 		>
 			{attachments.map(draft => {
-				const unavailable = draft.status === "ready" && draft.attachment.kind === "image" && !imagesAvailable;
+				const remove = {
+					onRemove: () => onChange(sessionId, current => current.filter(item => item.id !== draft.id)),
+					removeLabel: t("support.attachmentRemove", { name: draft.name }),
+					disabled,
+				};
+				const item = draft.attachment;
+				if (item?.kind === "image" && imagesAvailable)
+					return (
+						<AttachmentPreview
+							key={draft.id}
+							{...remove}
+							kind="image"
+							name={draft.name}
+							src={`data:${item.mimeType};base64,${item.data}`}
+						/>
+					);
+				if (item && "file" in item && mediaInput?.[item.kind])
+					return <MediaPreview key={draft.id} {...remove} attachment={item} />;
+				const unavailable = item && item.kind !== "text";
 				return (
 					<li key={draft.id} className={`attachment-chip attachment-${unavailable ? "error" : draft.status}`}>
 						<span className="attachment-name">{draft.name}</span>
 						<small>{formatSize(draft.size)}</small>
 						{draft.status === "reading" && <small>{t("support.attachmentReadingShort")}</small>}
 						{draft.status === "error" && <small role="alert">{draft.error}</small>}
-						{unavailable && <small role="alert">{t("support.attachmentImageUnavailable")}</small>}
+						{unavailable && (
+							<small role="alert">
+								{item.kind === "image"
+									? t("support.attachmentImageUnavailable")
+									: t("support.attachmentMediaUnavailable", { kind: item.kind })}
+							</small>
+						)}
 						<Button
 							aria-label={t("support.attachmentRemove", { name: draft.name })}
 							title={t("support.attachmentRemove", { name: draft.name })}

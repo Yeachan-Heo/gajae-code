@@ -79,7 +79,7 @@ import {
 	addDesktopAttachmentFiles,
 	type DesktopAttachmentDraft,
 	desktopTransferFiles,
-	readyDesktopAttachments,
+	uploadDesktopAttachments,
 } from "./AttachmentPicker";
 import gajaeMark from "./assets/gajae-mark.png";
 import { BtwDialog } from "./BtwDialog";
@@ -1994,7 +1994,11 @@ export default function App() {
 		}
 		const queued = session.status === "running" || session.status === "waiting";
 		void run(queued ? `enqueue:${sessionId}` : sessionId, async () => {
-			const attachments = readyDesktopAttachments(ownedAttachments);
+			const attachments = await uploadDesktopAttachments(ownedAttachments, {
+				sessionId,
+				sessionGeneration,
+				writerId: session.writerId,
+			});
 			const id = crypto.randomUUID();
 			const params = {
 				sessionId,
@@ -3526,6 +3530,7 @@ export default function App() {
 				attachments: attachmentsRef.current[session.id] ?? [],
 				supportsImageInput: session.imageInput?.supported === true,
 				imagesBlocked: session.imageInput?.blocked,
+				mediaInput: session.mediaInput,
 				onChange: changeAttachments,
 			},
 			files,
@@ -3921,6 +3926,7 @@ export default function App() {
 														attachments={attachmentDrafts[session.id] ?? []}
 														supportsImageInput={session.imageInput?.supported === true}
 														imagesBlocked={session.imageInput?.blocked}
+														mediaInput={session.mediaInput}
 														disabled={!connected || busyDrafts[session.id]}
 														onChange={changeAttachments}
 													/>
@@ -3931,6 +3937,7 @@ export default function App() {
 														attachments={attachmentDrafts[session.id] ?? []}
 														supportsImageInput={session.imageInput?.supported === true}
 														imagesBlocked={session.imageInput?.blocked}
+														mediaInput={session.mediaInput}
 														disabled={!connected || busyDrafts[session.id]}
 														onChange={changeAttachments}
 													/>
@@ -3947,6 +3954,8 @@ export default function App() {
 													attachmentDrafts[session.id]?.some(
 														draft =>
 															draft.status !== "ready" ||
+															("file" in draft.attachment &&
+																!session.mediaInput?.[draft.attachment.kind]) ||
 															(draft.attachment.kind === "image" &&
 																(session.imageInput?.supported !== true ||
 																	session.imageInput?.blocked === true)),

@@ -50,6 +50,31 @@ function paddedPng(byteLength: number): Buffer {
 	]);
 }
 
+/** A decodable 0.1s mono 16-bit PCM WAV with deterministic non-trivial bytes. */
+function wavBytes(): Buffer {
+	const sampleRate = 8_000;
+	const samples = 800;
+	const data = Buffer.alloc(samples * 2);
+	for (let index = 0; index < samples; index++) {
+		data.writeInt16LE(Math.round(Math.sin((index / sampleRate) * Math.PI * 2 * 440) * 4_000), index * 2);
+	}
+	const header = Buffer.alloc(44);
+	header.write("RIFF", 0, "ascii");
+	header.writeUInt32LE(36 + data.length, 4);
+	header.write("WAVE", 8, "ascii");
+	header.write("fmt ", 12, "ascii");
+	header.writeUInt32LE(16, 16);
+	header.writeUInt16LE(1, 20);
+	header.writeUInt16LE(1, 22);
+	header.writeUInt32LE(sampleRate, 24);
+	header.writeUInt32LE(sampleRate * 2, 28);
+	header.writeUInt16LE(2, 32);
+	header.writeUInt16LE(16, 34);
+	header.write("data", 36, "ascii");
+	header.writeUInt32LE(data.length, 40);
+	return Buffer.concat([header, data]);
+}
+
 describe("desktop automatic session titles", () => {
 	let environment: NodeJS.ProcessEnv;
 	let agentDir: string;
@@ -77,7 +102,7 @@ describe("desktop automatic session titles", () => {
 
 	async function fixture(
 		inputHandler?: (text: string) => { handled?: boolean; text?: string },
-		setup?: { model?: ReturnType<typeof createMockModel>; autoResize?: boolean },
+		setup?: { model?: ReturnType<typeof createMockModel>; autoResize?: boolean; toolNames?: string[] },
 	) {
 		const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-desktop-title-")));
 		const dataDir = path.join(directory, "app");
@@ -113,7 +138,7 @@ describe("desktop automatic session titles", () => {
 						Object.assign(overrides, {
 							model: setup.model,
 							systemPrompt: ["Test"],
-							toolNames: [],
+							toolNames: setup.toolNames ?? [],
 							skills: [],
 							rules: [],
 							contextFiles: [],
@@ -688,5 +713,206 @@ describe("desktop automatic session titles", () => {
 		const bootstrappedRow = bootstrapped.sessions.find(row => row.id === h.session.id);
 		if (!bootstrappedRow) throw new Error("Expected the selected session in the bootstrap snapshot");
 		expectSourcePreview(bootstrappedRow);
+	});
+
+	test("media upload binds the live owner and generation and refuses renderer paths", async () => {
+		const h = await fixture();
+		spies.push(
+			vi.spyOn(h.sdk, "canReadVideo").mockReturnValue(true),
+			vi.spyOn(h.sdk, "canReadAudio").mockReturnValue(true),
+		);
+		const row = h.snapshot().sessions.find(item => item.id === h.session.id);
+		const writerId = row?.writerId;
+		const generation = row?.controlGeneration;
+		if (!writerId || generation === null || generation === undefined) throw new Error("Missing live session owner");
+		const bytes = Buffer.from(Array.from({ length: 96 }, (_, index) => (index * 37 + 11) & 0xff));
+		const upload = await h.call<{ uploadId: string }>("media.upload", {
+			sessionId: h.session.id,
+			sessionGeneration: generation,
+			writerId,
+			kind: "video",
+			name: "clip.mp4",
+			size: bytes.length,
+			offset: 0,
+			data: bytes.toString("base64"),
+		});
+		expect(Object.keys(upload)).toEqual(["uploadId"]);
+		expect(upload.uploadId).toMatch(/^[0-9a-f-]{36}$/);
+
+		await expect(
+			h.call("media.upload", {
+				sessionId: h.session.id,
+				sessionGeneration: generation,
+				writerId: "stale-writer",
+				kind: "audio",
+				name: "voice.wav",
+				size: 1,
+				offset: 0,
+				data: "AA==",
+			}),
+		).rejects.toThrow("The session changed. Select the attachment again.");
+		await expect(
+			h.call("media.upload", {
+				sessionId: h.session.id,
+				sessionGeneration: generation + 1,
+				writerId,
+				kind: "audio",
+				name: "voice.wav",
+				size: 1,
+				offset: 0,
+				data: "AA==",
+			}),
+		).rejects.toThrow("The session changed. Select the attachment again.");
+		await expect(
+			h.call("media.upload", {
+				sessionId: h.session.id,
+				sessionGeneration: generation,
+				writerId,
+				kind: "video",
+				name: "clip.mp4",
+				size: bytes.length,
+				offset: 0,
+				data: bytes.toString("base64"),
+				path: "/renderer-only/clip.mp4",
+			}),
+		).rejects.toThrow("Unknown upload field");
+	});
+
+	test("uploaded video and audio reach the real SDK as verified references with exact bytes and mixed images", async () => {
+		process.env.GJC_NO_TITLE = "1";
+		const model = createMockModel({
+			id: "gpt-6.3-astra",
+			provider: "openai",
+			handler: async () => ({ content: ["done"] }),
+		});
+		Object.defineProperty(model, "api", { value: "openai-responses" });
+		Object.defineProperty(model, "baseUrl", { value: "https://api.openai.com/v1" });
+		Object.defineProperty(model, "input", { value: ["text", "image", "audio"] });
+		Object.defineProperty(model, "compat", { value: { supportsVideoRead: true } });
+		const h = await fixture(undefined, { model, autoResize: false, toolNames: ["read", "video_read"] });
+		h.sdk.agent.streamFn = model.stream;
+		spies.push(
+			vi.spyOn(h.sdk, "canReadVideo").mockReturnValue(true),
+			vi.spyOn(h.sdk, "canReadAudio").mockReturnValue(true),
+		);
+		const row = h.snapshot().sessions.find(item => item.id === h.session.id);
+		const writerId = row?.writerId;
+		const generation = row?.controlGeneration;
+		if (!writerId || generation === null || generation === undefined) throw new Error("Missing live session owner");
+		const videoBytes = Buffer.from(Array.from({ length: 137 }, (_, index) => (index * 29 + 7) & 0xff));
+		const audioBytes = wavBytes();
+		const imageBytes = paddedPng(4_000);
+		const imageBase64 = imageBytes.toString("base64");
+		const rendererPath = "/renderer-private/clip.mp4";
+
+		const uploadVideo = await h.call<{ uploadId: string }>("media.upload", {
+			sessionId: h.session.id,
+			sessionGeneration: generation,
+			writerId,
+			kind: "video",
+			name: "clip.mp4",
+			size: videoBytes.length,
+			offset: 0,
+			data: videoBytes.toString("base64"),
+		});
+		const uploadAudio = await h.call<{ uploadId: string }>("media.upload", {
+			sessionId: h.session.id,
+			sessionGeneration: generation,
+			writerId,
+			kind: "audio",
+			name: "voice.wav",
+			size: audioBytes.length,
+			offset: 0,
+			data: audioBytes.toString("base64"),
+		});
+		expect(Object.keys(uploadVideo)).toEqual(["uploadId"]);
+		expect(Object.keys(uploadAudio)).toEqual(["uploadId"]);
+		expect(uploadVideo.uploadId).toMatch(/^[0-9a-f-]{36}$/);
+		expect(uploadAudio.uploadId).toMatch(/^[0-9a-f-]{36}$/);
+
+		await expect(
+			h.call("prompt", {
+				sessionId: h.session.id,
+				text: "must not accept a renderer path",
+				attachments: [{ kind: "video", name: "clip.mp4", uploadId: uploadVideo.uploadId, path: rendererPath }],
+			}),
+		).rejects.toThrow("Unknown attachment input field");
+
+		const promptSpy = vi.spyOn(h.sdk, "prompt");
+		spies.push(promptSpy);
+		const promptText = "inspect the attached media";
+		await h.call("prompt", {
+			sessionId: h.session.id,
+			text: promptText,
+			attachments: [
+				{ kind: "video", name: "clip.mp4", uploadId: uploadVideo.uploadId },
+				{ kind: "audio", name: "voice.wav", uploadId: uploadAudio.uploadId },
+				{ kind: "image", name: "capture.png", mimeType: "image/png", data: imageBase64 },
+			],
+		});
+
+		expect(promptSpy).toHaveBeenCalledTimes(1);
+		const [sdkText, rawOptions] = promptSpy.mock.calls[0] ?? [];
+		expect(sdkText).toBe(promptText);
+		const promptOptions = rawOptions as unknown as {
+			images?: Array<{ type: string; mimeType: string; data: string }>;
+			videoReferences?: Array<{
+				type: string;
+				videoId: string;
+				mimeType: string;
+				sourcePath: string;
+				sourceIdentity: string;
+			}>;
+			audioAttachments?: Array<{ sourcePath: string; sourceIdentity: string; mimeType: string }>;
+		};
+		const mediaRoot = await fs.realpath(path.join(h.dataDir, "media"));
+		const videoRef = promptOptions.videoReferences?.[0];
+		const audioRef = promptOptions.audioAttachments?.[0];
+		if (!videoRef || !audioRef) throw new Error("Prompt options did not carry media references");
+		expect(promptOptions.videoReferences).toHaveLength(1);
+		expect(promptOptions.audioAttachments).toHaveLength(1);
+		expect(promptOptions.images?.map(({ type, mimeType, data }) => ({ type, mimeType, data }))).toEqual([
+			{ type: "image", mimeType: "image/png", data: imageBase64 },
+		]);
+
+		expect(videoRef).toMatchObject({ type: "video", mimeType: "video/mp4" });
+		expect(typeof videoRef.videoId).toBe("string");
+		expect(typeof videoRef.sourceIdentity).toBe("string");
+		expect(videoRef.sourcePath).toBe(path.join(mediaRoot, uploadVideo.uploadId, "clip.mp4"));
+		expect(videoRef.sourcePath.startsWith(mediaRoot + path.sep)).toBe(true);
+		expect(videoRef.sourcePath).not.toContain(rendererPath);
+		expect(await fs.readFile(videoRef.sourcePath)).toEqual(videoBytes);
+
+		expect(audioRef).toMatchObject({ mimeType: "audio/wav" });
+		expect(typeof audioRef.sourceIdentity).toBe("string");
+		expect(audioRef.sourcePath).toBe(path.join(mediaRoot, uploadAudio.uploadId, "voice.wav"));
+		expect(audioRef.sourcePath.startsWith(mediaRoot + path.sep)).toBe(true);
+		expect(audioRef.sourcePath).not.toContain(rendererPath);
+		expect((await fs.readFile(audioRef.sourcePath)).equals(audioBytes)).toBe(true);
+
+		const transcriptUser = h.sdk.messages.find(message => message.role === "user");
+		if (transcriptUser?.role !== "user" || !Array.isArray(transcriptUser.content))
+			throw new Error("Missing real SDK user message");
+		expect(transcriptUser.content.flatMap(part => (part.type === "text" ? [part.text] : [])).join("\n")).toContain(
+			promptText,
+		);
+		expect(
+			transcriptUser.content.flatMap(part =>
+				part.type === "image" ? [{ type: part.type, mimeType: part.mimeType, data: part.data }] : [],
+			),
+		).toEqual([{ type: "image", mimeType: "image/png", data: imageBase64 }]);
+		expect(transcriptUser.videoReferences).toHaveLength(1);
+		expect(transcriptUser.videoReferences?.[0]).toMatchObject({
+			type: "video",
+			videoId: videoRef.videoId,
+			mimeType: "video/mp4",
+			sourcePath: videoRef.sourcePath,
+			sourceIdentity: videoRef.sourceIdentity,
+		});
+		const preparedAudio = transcriptUser.audioAttachments?.[0];
+		if (!preparedAudio) throw new Error("Missing prepared audio attachment");
+		expect(preparedAudio.audio_url).toBe(`data:audio/wav;base64,${audioBytes.toString("base64")}`);
+		expect(preparedAudio.durationSeconds ?? 0).toBeGreaterThan(0);
+		expect(JSON.stringify(transcriptUser)).not.toContain(rendererPath);
 	});
 });

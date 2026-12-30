@@ -18,11 +18,13 @@ import {
 	captureSessionView,
 	checkSessionHandover,
 	createAgentSession,
+	createAudioReference,
 	createEmbeddedAgentSession,
 	createSdkComposerObservation,
 	createSdkDiffObservation,
 	createSdkPreferenceControls,
 	createSessionImageInput,
+	createVideoReference,
 	deleteEmbeddedFork,
 	deleteEmbeddedSession,
 	type EmbeddedAgentSessionResult,
@@ -83,7 +85,7 @@ import type {
 	DesktopActivityScope,
 } from "./activity-protocol";
 import { AssistantBodies } from "./assistant-bodies";
-import { prepareDesktopAttachmentInput } from "./attachment-input";
+import { type PreparedDesktopAttachmentInput, prepareDesktopAttachmentInput } from "./attachment-input";
 import { createDesktopBtwController, type DesktopBtwController } from "./btw-controls";
 import { DesktopComposerCompletion, readDesktopCompletionInput } from "./composer-completion";
 import { DeliveryJournal } from "./delivery-journal";
@@ -94,6 +96,7 @@ import {
 	type DesktopGatePresenter,
 } from "./gate-presentation";
 import { createDesktopMcpController, type DesktopMcpController } from "./mcp-controls";
+import { DesktopMediaStore } from "./media-store";
 import {
 	type AnchoredNotice,
 	anchorNotices,
@@ -173,6 +176,7 @@ import { projectToolCatalog } from "./tool-catalog";
 import { observeToolEvent, projectLiveToolCalls, projectToolDetail } from "./tool-projection";
 
 type AgentSession = CreateAgentSessionResult["session"];
+type MediaOptions = Pick<NonNullable<Parameters<AgentSession["prompt"]>[1]>, "videoReferences" | "audioAttachments">;
 type SessionManager = AgentSession["sessionManager"];
 type ModelRegistry = AgentSession["modelRegistry"];
 type AuthStorage = ModelRegistry["authStorage"];
@@ -844,6 +848,7 @@ function bounded<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
 
 export class DesktopHost {
 	#dataDir: string;
+	readonly #media: DesktopMediaStore;
 	/** Resolved SDK transcript root shared with the terminal; empty until initialization. */
 	#managedSessionsRoot = "";
 	get dataDir(): string {
@@ -1013,6 +1018,7 @@ export class DesktopHost {
 
 	constructor(options: HostOptions) {
 		this.#dataDir = path.resolve(options.dataDir ?? desktopDataDir());
+		this.#media = new DesktopMediaStore(this.#dataDir);
 		this.#emit = (frame, projected = false, preferenceOutcome) => {
 			// Owned controller DTOs are already redacted. Rewriting them here would
 			// corrupt opaque references/enums and invalidate exact gate display proofs.
@@ -1886,6 +1892,7 @@ export class DesktopHost {
 			secretEpoch: this.#secretEpoch,
 			...(live ? { writerId: live.writerId } : {}),
 			...(live ? { promptEditing: true as const } : {}),
+			...(live ? { mediaInput: { video: live.sdk.canReadVideo(), audio: live.sdk.canReadAudio() } } : {}),
 			imageInput: live
 				? {
 						supported: live.sdk.model?.input.includes("image") === true,
@@ -4004,6 +4011,28 @@ export class DesktopHost {
 			this.#taskCompleted(desktopSessionId, ["local", scope.lineage, scope.generation, scope.attemptId]);
 		};
 	}
+	async #mediaOptions(live: LiveSession, media: PreparedDesktopAttachmentInput["media"]): Promise<MediaOptions> {
+		const options: MediaOptions = {};
+		const current = this.#captureSessionGuard(live);
+		for (const { kind, uploadId, name } of media ?? []) {
+			if (!current() || !(kind === "video" ? live.sdk.canReadVideo() : live.sdk.canReadAudio()))
+				throw new Error(`The current session cannot accept ${kind} input.`);
+			const file = await this.#media.take(live.writerId, uploadId, kind, name, live.sdk.sessionLifecycle.generation);
+			if (kind === "video") {
+				const reference = await createVideoReference(file);
+				if (!reference) throw new Error("Select the video again.");
+				options.videoReferences ??= [];
+				options.videoReferences.push(reference);
+			} else {
+				const reference = await createAudioReference(file, /\.webm$/i.test(name) ? { mimeType: "audio/webm" } : {});
+				if (!reference) throw new Error("Select the audio file again.");
+				options.audioAttachments ??= [];
+				options.audioAttachments.push(reference);
+			}
+		}
+		if (!current()) throw new Error("The session changed. Select the attachment again.");
+		return options;
+	}
 	async #promptDelivery(
 		live: LiveSession,
 		id: string,
@@ -4014,6 +4043,7 @@ export class DesktopHost {
 		alreadyBegun = false,
 		allowGateMutation = false,
 		editEntryId?: string,
+		media?: PreparedDesktopAttachmentInput["media"],
 	): Promise<void> {
 		let completeTask = this.#localTaskCompletion(live);
 		// Only a Stop that arrived after this prompt's request interrupts it.
@@ -4106,8 +4136,12 @@ export class DesktopHost {
 					{ entryId: editEntryId, action: "edit", body: text, ...(images.length ? { images } : {}) },
 					options,
 				);
-			else if (images.length) await createSessionImageInput(live.sdk).prompt(text, images, options);
-			else await live.sdk.prompt(text, options);
+			else {
+				const inputOptions = media ? { ...options, ...(await this.#mediaOptions(live, media)) } : options;
+				if (media && stopped()) throw new Error("Prompt stopped before it started");
+				if (images.length) await createSessionImageInput(live.sdk).prompt(text, images, inputOptions);
+				else await live.sdk.prompt(text, inputOptions);
+			}
 			await live.sdk.waitForIdle();
 		} catch (error) {
 			await settleTerminalView();
@@ -5635,6 +5669,7 @@ export class DesktopHost {
 			"model.set",
 			"thinking.set",
 			"diff.get",
+			"media.upload",
 			"tools.list",
 			"tools.set",
 			"tool.detail",
@@ -5955,13 +5990,25 @@ export class DesktopHost {
 				text => this.#redact(text),
 				this.#secrets,
 			);
+		if (method === "media.upload") {
+			if (
+				params.writerId !== live.writerId ||
+				params.sessionGeneration !== live.sdk.sessionLifecycle.generation ||
+				live.gateMutation
+			)
+				throw new Error("The session changed. Select the attachment again.");
+			if (!(params.kind === "video" ? live.sdk.canReadVideo() : live.sdk.canReadAudio()))
+				throw new Error("This media input is unavailable in the current session.");
+			return this.#media.upload(live.writerId, params);
+		}
 		if (method === "diff.get") return this.#diff(live);
 		if (method === "prompt") {
 			if (live.gateMutation) throw new Error("Send the message after the session change finishes.");
 			await this.#awaitStartup(live);
 			if (!attachmentInput) throw new Error("Prompt attachment envelope was not validated");
 			let { text, images } = attachmentInput;
-			const { editEntryId } = attachmentInput;
+			const { editEntryId, media } = attachmentInput;
+			if (media && !text.trim()) text = media.some(item => item.kind === "video") ? "[Video]" : "[Audio]";
 			if (live.gateMutation) throw new Error("Send the message after the session change finishes.");
 			if (live.operator?.isBusy()) throw new Error("Send the message after the command finishes.");
 			const commandName = /^\s*\/([^\s/]+)(?:\s|$)/.exec(text)?.[1]?.toLowerCase();
@@ -6048,9 +6095,11 @@ export class DesktopHost {
 				});
 				let submission: QueuedInputSubmission;
 				try {
+					const inputOptions = media ? { ...options, ...(await this.#mediaOptions(live, media)) } : options;
+					if (media && stopped()) throw new Error("Prompt stopped before it started");
 					submission = images.length
-						? await createSessionImageInput(live.sdk).submitUserMessage(text, images, options)
-						: await live.sdk.submitUserMessage(text, { ...options, trackSubmission: true });
+						? await createSessionImageInput(live.sdk).submitUserMessage(text, images, inputOptions)
+						: await live.sdk.submitUserMessage(text, { ...inputOptions, trackSubmission: true });
 				} catch (error) {
 					unsubscribeTerminal();
 					// A Stop cancelled this steer's pending admission. As for a prompt Stop caught before
@@ -6235,6 +6284,7 @@ export class DesktopHost {
 						true,
 						false,
 						editEntryId,
+						media,
 					);
 					return null;
 				},
@@ -7202,6 +7252,7 @@ export class DesktopHost {
 		};
 		for (const live of this.#live.values()) live.titleAbort?.abort();
 		if (this.#init) await this.#init.catch(() => {});
+		await attempt(() => this.#media.close());
 		if (this.#unsubscribeAuth) {
 			this.#unsubscribeAuth();
 			this.#unsubscribeAuth = undefined;

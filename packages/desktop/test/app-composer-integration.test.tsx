@@ -283,6 +283,7 @@ async function fixture(observeRecoveryNotices = false): Promise<{ context: Brows
 					return;
 				}
 				let result: unknown;
+				if (request.method === "media.upload") result = { uploadId: request.params.uploadId ?? crypto.randomUUID() };
 				if (request.method === "session.select") {
 					const sessionId = request.params.sessionId;
 					if (sessionId !== "a" && sessionId !== "b" && sessionId !== "created") throw new Error("Unknown fixture session");
@@ -4241,11 +4242,12 @@ suite("mounted composer delivery recovery", () => {
 				darkened: true,
 				passive: "none",
 				icon: true,
-				text: "Drop files hereUp to 16 files · 8 MiB total",
+				text: "Drop files hereUp to 16 files · 8 MiB for text and images · 256 MiB per video or audio file",
 			});
 			await cdp.send("Input.dispatchDragEvent", { type: "drop", ...box, data });
 			await page.waitForFunction(() => document.querySelectorAll(".attachment-ready").length === 2);
 			await expectPromptAttachments();
+			expect(await page.$eval('.attachment-preview[data-kind="image"]', tile => tile.textContent)).toBe("capture.png");
 			expect(await page.$(".attachment-drop-overlay")).toBeNull();
 			expect(page.url()).toBe(`${origin}/`);
 			const folder = { items: [], files: [directory], dragOperationsMask: 1 };
@@ -4292,6 +4294,34 @@ suite("mounted composer delivery recovery", () => {
 			await cdp.detach();
 			await closeFixture(context, page);
 			await fs.rm(directory, { recursive: true, force: true });
+		}
+	}, 30000);
+
+	test("video and audio upload in bounded chunks before a media-only prompt", async () => {
+		const { context, page } = await fixture();
+		try {
+			await select(page);
+			await page.evaluate(session => window.fixture.emit({ type: "session", session }), responseSession({ writerId: "active", mediaInput: { video: true, audio: true } }));
+			await page.evaluate(() => {
+				const transfer = new DataTransfer();
+				transfer.items.add(new File([new Uint8Array(524289)], "clip.mp4", { type: "video/mp4" }));
+				transfer.items.add(new File(["audio"], "voice.wav", { type: "audio/wav" }));
+				const input = document.querySelector<HTMLInputElement>('.attachment-picker input[type="file"]')!;
+				input.files = transfer.files;
+				input.dispatchEvent(new Event("change", { bubbles: true }));
+			});
+			await page.waitForFunction(() => document.querySelectorAll(".attachment-preview").length === 2);
+			const sent = await send(page, "");
+			const chunks = await page.evaluate(() => window.fixture.requests().filter(row => row.method === "media.upload").map(row => row.params));
+			expect(chunks.map(row => [row.writerId, row.sessionGeneration, row.offset, String(row.data).length])).toEqual([
+				["active", 1, 0, 699052], ["active", 1, 524288, 4], ["active", 1, 0, 8],
+			]);
+			expect(sent.params.attachments).toEqual([
+				{ kind: "video", name: "clip.mp4", uploadId: chunks[1].uploadId },
+				{ kind: "audio", name: "voice.wav", uploadId: expect.any(String) },
+			]);
+		} finally {
+			await closeFixture(context, page);
 		}
 	}, 30000);
 

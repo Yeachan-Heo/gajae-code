@@ -86,6 +86,7 @@ export const DESKTOP_METHODS = [
 	"tools.list",
 	"tools.set",
 	"tool.detail",
+	"media.upload",
 	"goal.operate",
 	"shutdown",
 ] as const;
@@ -269,6 +270,8 @@ export interface DesktopSession {
 	model?: string;
 	/** Null until the actual session is opened; display metadata grants no image authority. */
 	imageInput: { supported: boolean; blocked: boolean } | null;
+	/** Active-model native video/audio input support; absent reads as both unsupported. */
+	mediaInput?: { video: boolean; audio: boolean };
 	/** True while a canonical SDK operator execution promise remains unsettled. */
 	operatorRunning: boolean;
 	/** Display sequencing only; never authorizes an SDK control. */

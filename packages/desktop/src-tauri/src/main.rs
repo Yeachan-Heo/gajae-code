@@ -578,6 +578,7 @@ fn encode_engine_request(request: &Value) -> Result<Vec<u8>, String> {
 			| "session.release"
 			| "session.continue"
 			| "app.focus"
+			| "media.upload"
 			| "prompt"
 			| "abort"
 			| "models.list"

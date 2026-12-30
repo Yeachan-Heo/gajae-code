@@ -14,8 +14,18 @@ export interface PreparedDesktopAttachmentInput {
 	text: string;
 	/** Raw canonical source bytes; dispatch only through createSessionImageInput(session). */
 	images: ImageContent[];
+	/** Opaque uploaded media references; present only when the prompt carried media. */
+	media?: Array<{ kind: "video" | "audio"; name: string; uploadId: string }>;
 	/** Validated prompt edit target; resolved against the session tree by the host. */
 	editEntryId?: string;
+}
+
+const MEDIA_UPLOAD_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+type DesktopMediaAttachment = Extract<DesktopAttachment, { kind: "video" | "audio" }>;
+
+function isMediaAttachment(attachment: DesktopAttachment): attachment is DesktopMediaAttachment {
+	return attachment.kind === "video" || attachment.kind === "audio";
 }
 
 function object(value: unknown, fields: readonly string[]): Record<string, unknown> {
@@ -26,7 +36,7 @@ function object(value: unknown, fields: readonly string[]): Record<string, unkno
 }
 
 function attachment(value: unknown): DesktopAttachment {
-	const input = object(value, ["kind", "name", "text", "mimeType", "data"]);
+	const input = object(value, ["kind", "name", "text", "mimeType", "data", "uploadId"]);
 	validateDesktopAttachmentName(input.name);
 	if (input.kind === "text") {
 		object(input, ["kind", "name", "text"]);
@@ -40,6 +50,12 @@ function attachment(value: unknown): DesktopAttachment {
 		if (typeof input.data !== "string") throw new Error("Image data must be canonical base64.");
 		desktopAttachmentBase64Bytes(input.data);
 		return { kind: "image", name: input.name, mimeType: input.mimeType, data: input.data };
+	}
+	if (input.kind === "video" || input.kind === "audio") {
+		object(input, ["kind", "name", "uploadId"]);
+		if (typeof input.uploadId !== "string" || !MEDIA_UPLOAD_ID.test(input.uploadId))
+			throw new Error("Media upload id must be an opaque UUID.");
+		return { kind: input.kind, name: input.name, uploadId: input.uploadId };
 	}
 	throw new Error("Unsupported attachment kind.");
 }
@@ -81,6 +97,8 @@ export function validateDesktopAttachmentPromptRequest(value: unknown): DesktopA
 	)
 		throw new Error("Too many attachments; at most 16 files can be selected.");
 	const attachments = (params.attachments as unknown[] | undefined)?.map(attachment);
+	if (typeof editEntryId === "string" && attachments?.some(isMediaAttachment))
+		throw new Error("Media attachments cannot replace an edited prompt.");
 	return {
 		id: request.id,
 		method: "prompt",
@@ -106,15 +124,22 @@ export function prepareDesktopAttachmentInput(value: unknown): PreparedDesktopAt
 	const attachments = request.params.attachments ?? [];
 	const images: ImageContent[] = [];
 	const textFiles: string[] = [];
+	const media: Array<{ kind: "video" | "audio"; name: string; uploadId: string }> = [];
 	for (const input of attachments) {
 		if (input.kind === "image") images.push({ type: "image", mimeType: input.mimeType, data: input.data });
-		else
+		else if (input.kind === "text")
 			textFiles.push(
 				`--- Attached UTF-8 file: ${JSON.stringify(input.name)} ---\n${input.text}\n--- End attached file ---`,
 			);
+		else media.push({ kind: input.kind, name: input.name, uploadId: input.uploadId });
 	}
 	const text = [request.params.text, ...textFiles].filter(part => part.length > 0).join("\n\n");
-	if (!text.trim() && images.length === 0) throw new Error("Prompt must not be empty.");
+	if (!text.trim() && images.length === 0 && media.length === 0) throw new Error("Prompt must not be empty.");
 	const { editEntryId } = request.params;
-	return editEntryId === undefined ? { text, images } : { text, images, editEntryId };
+	return {
+		text,
+		images,
+		...(media.length > 0 ? { media } : {}),
+		...(editEntryId === undefined ? {} : { editEntryId }),
+	};
 }
