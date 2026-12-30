@@ -16191,7 +16191,9 @@ export class AgentSession {
 			this.#scheduledHiddenNextTurnGeneration = undefined;
 			this.#abortActiveMidRunBarriers();
 			this.abortCompaction();
-			this.abortRetry();
+			// A live fallback has left backoff. Disposal disconnects the agent_end
+			// bridge below, so no terminal event can release its waiting prompt.
+			if (!this.abortRetry()) this.#resolveRetry();
 			this.#quarantineAgentRunResources();
 			this.agent.abort();
 			this.agent.setMainAttemptScopeObserver(undefined);
