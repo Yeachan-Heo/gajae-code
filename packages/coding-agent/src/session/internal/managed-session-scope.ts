@@ -6701,7 +6701,7 @@ async function continueDetachedArtifactCleanup(
 			},
 			transcriptParentIdentity: (() => {
 				const parent = fs.lstatSync(path.dirname(target.path), { bigint: true });
-				return { dev: parent.dev, ino: parent.ino };
+				return { dev: canonicalDeviceId(parent.dev, managedScopePlatform(scope)), ino: parent.ino };
 			})(),
 			expectedArtifactsIdentity: pendingEvidence.expectedArtifactsIdentity,
 			expectedArtifactsTree: pendingEvidence.expectedArtifactsTree,
@@ -9848,7 +9848,7 @@ async function deleteManagedSessionCandidateInternal(
 					},
 					transcriptParentIdentity: (() => {
 						const parent = fs.lstatSync(path.dirname(target.path), { bigint: true });
-						return { dev: parent.dev, ino: parent.ino };
+						return { dev: canonicalDeviceId(parent.dev, managedScopePlatform(scope)), ino: parent.ino };
 					})(),
 					expectedArtifactsIdentity: initialRetainedProof?.identity ?? active.expectedArtifactsIdentity,
 					expectedArtifactsTree: initialRetainedProof?.tree ?? active.expectedArtifactsTree,

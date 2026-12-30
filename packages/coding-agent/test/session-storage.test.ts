@@ -5747,6 +5747,61 @@ describe("FileSessionStorage.deleteSessionVerified artifact-first", () => {
 		}
 	});
 
+	it.skipIf(process.platform === "win32")(
+		"normalizes a signed Windows transcript parent identity supplied to verified deletion",
+		async () => {
+			const transcriptPath = await createTranscript("signed-transcript-parent");
+			const parentPath = path.dirname(transcriptPath);
+			const parentStat = fs.lstatSync(parentPath, { bigint: true });
+			const transcriptIdentity = verifiedIdentity(transcriptPath);
+			const platform = Object.getOwnPropertyDescriptor(process, "platform");
+			const rawLstat = fs.lstatSync.bind(fs);
+			const exactUnlink = native.exactUnlink;
+			try {
+				Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+				const lstat = vi.spyOn(fs, "lstatSync").mockImplementation(((
+					target: fs.PathLike,
+					options?: fs.StatSyncOptions,
+				) => {
+					const observed = rawLstat(target, options) as fs.BigIntStats | undefined;
+					if (!observed || typeof observed.dev !== "bigint" || path.resolve(String(target)) !== parentPath)
+						return observed;
+					return Object.assign(Object.create(Object.getPrototypeOf(observed)), observed, {
+						dev: -1n,
+					}) as fs.BigIntStats;
+				}) as typeof fs.lstatSync);
+				const unlink = vi
+					.spyOn(native, "exactUnlink")
+					.mockImplementation((pathname, identity) =>
+						exactUnlink(pathname, { ...identity, parentDev: parentStat.dev }),
+					);
+				try {
+					const target: VerifiedSessionDeleteTarget = {
+						sessionsRoot: tempDir,
+						transcriptPath,
+						sessionId: "session-id",
+						cwd: tempDir,
+						transcriptIdentity,
+						transcriptParentIdentity: { dev: -1n, ino: parentStat.ino },
+						artifactsAbsentAtAuthorization: true,
+						plannedArtifactsPath: path.join(tempDir, ".gjc-delete-signed-parent-artifacts"),
+						plannedTranscriptPath: path.join(tempDir, ".gjc-delete-signed-parent-transcript"),
+					};
+					const first = await storage.deleteSessionVerified(target);
+					expect(first.kind).toBe("artifacts_removed");
+					const second = await storage.deleteSessionVerified({ ...target, artifactsRemoved: true });
+					expect(second.kind).toBe("deleted");
+					expect(fs.existsSync(transcriptPath)).toBe(false);
+				} finally {
+					unlink.mockRestore();
+					lstat.mockRestore();
+				}
+			} finally {
+				if (platform) Object.defineProperty(process, "platform", platform);
+			}
+		},
+	);
+
 	it("accepts additive quarantine provenance before artifact-root detach", async () => {
 		const transcriptPath = await createTranscript("additive-quarantine-artifacts");
 		const artifactsDir = transcriptPath.slice(0, -6);

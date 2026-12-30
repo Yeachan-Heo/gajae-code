@@ -5273,15 +5273,22 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		};
 
 		const parentIdentity = this.#directoryIdentity(path.dirname(transcriptPath));
+		const suppliedTranscriptParentIdentity = transcriptParentIdentity
+			? {
+					dev: canonicalDeviceId(transcriptParentIdentity.dev),
+					ino: transcriptParentIdentity.ino,
+				}
+			: undefined;
 		if (
-			transcriptParentIdentity &&
-			(parentIdentity.dev !== transcriptParentIdentity.dev || parentIdentity.ino !== transcriptParentIdentity.ino)
+			suppliedTranscriptParentIdentity &&
+			(parentIdentity.dev !== suppliedTranscriptParentIdentity.dev ||
+				parentIdentity.ino !== suppliedTranscriptParentIdentity.ino)
 		)
 			throw new SessionDeleteVerificationError(
 				"identity",
 				"Transcript parent identity does not match authorization",
 			);
-		const authorizedTranscriptParentIdentity = transcriptParentIdentity ?? parentIdentity;
+		const authorizedTranscriptParentIdentity = suppliedTranscriptParentIdentity ?? parentIdentity;
 		let initial: { snapshot: SessionStorageSnapshot } | undefined;
 		if (ownerTranscriptDeletedValue === true && pathPresentNoFollow(transcriptPath))
 			throw new SessionDeleteVerificationError("artifacts", "task_artifact_owner_transcript_deleted_mismatch");
