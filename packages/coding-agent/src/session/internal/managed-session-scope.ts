@@ -103,7 +103,7 @@ import {
 } from "../task-artifact-owner-codec";
 import { verifyTaskArtifactOwnerPhysicalRetirement } from "../task-artifact-owner-retirement";
 import { artifactTreePayloadAbsent, artifactTreeReplayCompatible } from "./artifact-tree-replay";
-import { captureGcArtifactPlan } from "./legacy-artifact-gc-fence";
+import { captureGcArtifactPlan, LegacyArtifactGcFence } from "./legacy-artifact-gc-fence";
 import {
 	continuationExtendsPrevious,
 	type ManagedGcSessionRetirementReceipt,
@@ -2922,21 +2922,94 @@ async function withManagedGcRetirementJournal<T>(
 	return result as T;
 }
 
-/** Serialize the managed per-file sweep with preparation. Never infer absence
- * from a prior discovery pass: another collector can prepare in the meantime. */
-export async function sweepUnjournaledGcArtifacts(
+function readManagedGcPreparedHeader(
 	scope: ManagedScope,
-	transcriptPath: string,
-	sweep: (assertOwned: () => void) => Promise<void>,
-): Promise<boolean> {
-	return withManagedGcRetirementJournal(scope, transcriptPath, async (_trusted, store, lock) => {
-		if (store.descriptorExpected(managedGcRetirementReceiptRelativePath(transcriptPath, "prepared"))) return false;
-		await sweep(() => {
-			lock.assertOwned();
-			store.assertBound();
+	store: ManagedSessionDescendantStore,
+	operation: ManagedGcInventoryOperation,
+	name: string,
+	history: MutableManagedGcReceiptHistory,
+): { transcriptPath: string; snapshot: ManagedFileSnapshot; value: unknown; history: MutableManagedGcReceiptHistory } {
+	const relative = `${MANAGED_GC_RETIREMENT_RECEIPTS}/${name}`;
+	const snapshot = readManagedGcReceiptSnapshot(store, relative, history);
+	if (!snapshot) throw new Error("task_artifact_owner_continuation_state_missing");
+	let value: unknown;
+	try {
+		value = JSON.parse(snapshot.bytes.toString("utf8"));
+	} catch {
+		throw new Error("task_artifact_owner_continuation_corrupt");
+	}
+	const transcriptPath =
+		value && typeof value === "object" ? (value as Record<string, unknown>).transcriptPath : undefined;
+	if (typeof transcriptPath !== "string") throw new Error("task_artifact_owner_continuation_authority_mismatch");
+	managedGcReserveInventoryWork(operation, managedGcComponentInputAllowance(transcriptPath));
+	validateManagedGcTranscriptPath(scope, transcriptPath);
+	if (managedGcRetirementReceiptRelativePath(transcriptPath, "prepared") !== relative)
+		throw new Error("task_artifact_owner_continuation_authority_mismatch");
+	return { transcriptPath, snapshot, value, history };
+}
+
+/** Per disk-GC pass. Receipt keys hash the spelling, not the filesystem identity.
+ * Index immutable prepared records once per stable journal, including aliases.
+ * No index entry confers authority to replay or delete a session. */
+export class ManagedGcArtifactJournal {
+	readonly #scopes = new Map<string, { evidence: ManagedGcDirectoryEvidence; identities: Set<string> }>();
+
+	#protected(scope: ManagedScope, transcriptPath: string, store: ManagedSessionDescendantStore): boolean {
+		validateManagedGcTranscriptPath(scope, transcriptPath);
+		store.verifyRootSecurity();
+		store.assertBound();
+		try {
+			store.captureDirectoryIdentity(MANAGED_GC_RETIREMENT_RECEIPTS);
+		} catch (error) {
+			if (hasFsCode(error, "ENOENT")) return false;
+			throw error;
+		}
+		if (readManagedGcReceiptSnapshot(store, managedGcRetirementReceiptRelativePath(transcriptPath, "prepared")))
+			return true;
+		const directory = path.join(scope.directoryPath, MANAGED_GC_RETIREMENT_RECEIPTS);
+		const evidence = managedGcDirectoryEvidence(fs.lstatSync(directory, { bigint: true }));
+		let index = this.#scopes.get(directory);
+		if (!index || !managedGcSameDirectoryEvidence(index.evidence, evidence)) {
+			const operation = newManagedGcInspectionOperation();
+			const inventory = managedGcReceiptDirectoryInventory(scope, store, operation);
+			const history: MutableManagedGcReceiptHistory = { encodedBytes: 0, admittedFiles: new Set() };
+			const identities = new Set<string>();
+			for (const entry of inventory.entries) {
+				if (!entry.name.endsWith("-prepared.json")) continue;
+				const header = readManagedGcPreparedHeader(scope, store, operation, entry.name, history);
+				const { dev, ino } = targetFromPreparedRecord(header.value, header.transcriptPath).transcriptIdentity;
+				identities.add(`${dev}:${ino}`);
+			}
+			const after = managedGcReceiptDirectoryInventory(scope, store, operation, inventory);
+			if (!managedGcSameReceiptDirectoryInventory(inventory, after))
+				throw new Error("managed_gc_scope_authority_mismatch");
+			index = { evidence: inventory.evidence, identities };
+			this.#scopes.set(directory, index);
+		}
+		const current = fs.lstatSync(transcriptPath, { bigint: true });
+		store.assertBound();
+		return index.identities.has(`${current.dev}:${current.ino}`);
+	}
+
+	isProtected(scope: ManagedScope, transcriptPath: string): boolean {
+		const store = managedGcScopeReader(scope, managedGcTrustedScope(scope));
+		return managedGcWithClosedReader(store, () => this.#protected(scope, transcriptPath, store));
+	}
+
+	async sweepUnjournaledGcArtifacts(
+		scope: ManagedScope,
+		transcriptPath: string,
+		sweep: (assertOwned: () => void) => Promise<void>,
+	): Promise<boolean> {
+		return withManagedGcRetirementJournal(scope, transcriptPath, async (_trusted, store, lock) => {
+			if (this.#protected(scope, transcriptPath, store)) return false;
+			await sweep(() => {
+				lock.assertOwned();
+				store.assertBound();
+			});
+			return true;
 		});
-		return true;
-	});
+	}
 }
 
 /** Read the prepared authority first, then strictly validate every later receipt against it. */
@@ -2957,6 +3030,7 @@ export async function readManagedGcSessionRetirementReceipt(
 export async function readManagedGcSessionRetirementReceiptReadOnly(
 	scope: ManagedScope,
 	transcriptPath: string,
+	replayFence?: LegacyArtifactGcFence,
 ): Promise<ManagedGcSessionRetirementReceipt | undefined> {
 	const operation = newManagedGcInspectionOperation();
 	managedGcReserveScopeComponentInputs(operation, scope);
@@ -2983,14 +3057,17 @@ export async function readManagedGcSessionRetirementReceiptReadOnly(
 		}
 		if (receiptDirectoryPresent) {
 			const inventory = managedGcReceiptDirectoryInventory(scope, store, operation);
-			receipt = readManagedGcSessionRetirementReceiptUnlocked(
+			const read = readManagedGcSessionRetirementReceiptUnlocked(
 				scope,
 				transcriptPath,
 				trusted,
 				store,
 				operation,
 				inventory,
-			).receipt;
+			);
+			receipt = read.receipt;
+			// The detach plan is immutable and lives only in the first record.
+			if (read.prepared) replayFence?.beginPreparedReplay(read.prepared.artifactPlan);
 			const after = managedGcReceiptDirectoryInventory(scope, store, operation, inventory);
 			if (!managedGcSameReceiptDirectoryInventory(inventory, after))
 				throw new Error("task_artifact_owner_continuation_authority_mismatch");
@@ -3304,36 +3381,16 @@ async function discoverManagedGcSessionRetirementReceiptsWithOperation(
 					encodedBytes: 0,
 					admittedFiles: new Set<string>(),
 				};
-				const preparedFile = readManagedGcReceiptSnapshot(
-					store,
-					`${MANAGED_GC_RETIREMENT_RECEIPTS}/${preparedName}`,
-					bootstrapHistory,
-				);
-				if (!preparedFile) throw new Error("task_artifact_owner_continuation_state_missing");
-				let preparedValue: unknown;
-				try {
-					preparedValue = JSON.parse(preparedFile.bytes.toString("utf8"));
-				} catch {
-					throw new Error("task_artifact_owner_continuation_corrupt");
-				}
-				const transcriptPath =
-					preparedValue && typeof preparedValue === "object"
-						? (preparedValue as Record<string, unknown>).transcriptPath
-						: undefined;
-				if (typeof transcriptPath === "string") {
-					managedGcReserveInventoryWork(operation, managedGcComponentInputAllowance(transcriptPath));
-				}
-				if (typeof transcriptPath !== "string" || managedGcRetirementTranscriptKey(transcriptPath) !== key)
-					throw new Error("task_artifact_owner_continuation_authority_mismatch");
+				const header = readManagedGcPreparedHeader(scope, store, operation, preparedName, bootstrapHistory);
 				const read = readManagedGcSessionRetirementReceiptUnlocked(
 					scope,
-					transcriptPath,
+					header.transcriptPath,
 					trusted,
 					store,
 					operation,
 					receiptInventory,
 					group,
-					{ snapshot: preparedFile, value: preparedValue, history: bootstrapHistory },
+					header,
 				);
 				const receipt = read.receipt;
 				if (!receipt) throw new Error("task_artifact_owner_continuation_state_missing");
@@ -4191,6 +4248,13 @@ export async function publishManagedGcSessionRetirementReceipt(
 			);
 		}
 		const relativePath = managedGcRetirementReceiptRelativePath(receipt.transcriptPath, receipt.state, attempt);
+		if (receipt.state === "artifacts_removed" && currentRead.prepared?.artifactPlan) {
+			// Detach can finish before this collector acquires the journal lock.
+			const fence = new LegacyArtifactGcFence();
+			fence.beginPreparedReplay(currentRead.prepared.artifactPlan);
+			const refusal = fence.recheck(receipt.transcriptPath);
+			if (refusal) throw new Error(refusal);
+		}
 		publishManagedGcReceiptNoReplace(store, lock, relativePath, record);
 		const persistedRead = readManagedGcSessionRetirementReceiptUnlocked(
 			scope,

@@ -64,7 +64,11 @@ export class LegacyArtifactGcFence {
 		if (
 			this.#legacyReplay &&
 			!this.#reason &&
-			names.some(name => GC_ARTIFACT_QUARANTINE_NAME.test(name.toLowerCase().replace(/\.removing$/u, "")))
+			names.some(name => {
+				// Managed delete and disk GC both wrote v1 prepared receipts.
+				const base = name.toLowerCase().replace(/\.removing$/u, "");
+				return GC_ARTIFACT_QUARANTINE_NAME.test(base) || /^\.gjc-delete-[0-9a-f]{64}-artifacts-\d+$/u.test(base);
+			})
 		) {
 			this.#reason = "artifact_quarantine_unattributed";
 		}

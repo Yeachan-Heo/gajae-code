@@ -356,13 +356,12 @@ async function planSessionRetirement(
 			gcContinuationReceipt = await readManagedGcSessionRetirementReceiptReadOnly(
 				continuation.managedScope,
 				transcriptPath,
+				guard,
 			);
 			if (gcContinuationReceipt) {
 				if (!sameManagedGcTarget(gcContinuationReceipt, managedTarget))
 					return { kind: "kept", reason: "task_artifact_owner_continuation_transcript_replaced" };
 				if (gcContinuationReceipt.artifactsRemoved) partialReceipt = gcContinuationReceipt;
-				if (gcContinuationReceipt.state === "prepared")
-					guard.beginPreparedReplay(gcContinuationReceipt.artifactPlan);
 			}
 			if (formatReason) {
 				// A previous collector could have crashed after deletion but before
@@ -389,6 +388,8 @@ async function planSessionRetirement(
 					verifyTaskArtifactOwnerPhysicalRetirement(ownerContext, ownerEvidence, outcome);
 				}
 			} else {
+				// Discovery matched this file by identity, but not by the exact journal key.
+				if (guard.retirementPending) return { kind: "kept", reason: "retirement_journal_protected" };
 				ownerEvidence = captureTaskArtifactOwnerDeletionEvidence(ownerContext, header.id, ownerLocator);
 				if (!ownerEvidence) return { kind: "kept", reason: "task_artifact_owner_continuation_evidence_missing" };
 			}
@@ -400,9 +401,12 @@ async function planSessionRetirement(
 				managedGcProtocolScopeInspectorForScope(continuation.managedScope),
 				guard,
 			);
-			if (gcContinuationReceipt?.state === "prepared") {
+			if (gcContinuationReceipt) {
 				const refusal = guard.recheck(transcriptPath);
-				if (refusal) return unknownPreparedEffect(refusal);
+				if (refusal)
+					return gcContinuationReceipt.state === "prepared"
+						? unknownPreparedEffect(refusal)
+						: continuationRefusal(refusal);
 			}
 			if (shared)
 				return {
@@ -744,9 +748,11 @@ export async function retireOrphanSessionTranscript(
 			path.dirname(receipt.transcriptPath) !== continuation.managedScope.directoryPath
 		)
 			return { kind: "kept", reason: "task_artifact_owner_continuation_authority_mismatch" };
+		const guard = new LegacyArtifactGcFence();
 		const currentReceipt = await readManagedGcSessionRetirementReceiptReadOnly(
 			continuation.managedScope,
 			receipt.transcriptPath,
+			guard,
 		);
 		if (!currentReceipt || !util.isDeepStrictEqual(currentReceipt, receipt))
 			return { kind: "kept", reason: "task_artifact_owner_continuation_state_changed" };
@@ -761,6 +767,7 @@ export async function retireOrphanSessionTranscript(
 				evidence.locator,
 				ownerContext,
 				managedGcProtocolScopeInspectorForScope(continuation.managedScope),
+				guard,
 			)
 		)
 			return cleanupPending(
@@ -775,7 +782,7 @@ export async function retireOrphanSessionTranscript(
 			receipt,
 			ownerContext,
 			evidence,
-			new LegacyArtifactGcFence(),
+			guard,
 		);
 		ownerOutcome = progress.outcome;
 		ownerRetired = progress.kind === "owner_retired";

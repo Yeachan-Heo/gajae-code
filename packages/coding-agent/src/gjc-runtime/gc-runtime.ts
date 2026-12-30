@@ -46,8 +46,8 @@ import { LegacyArtifactGcFence } from "../session/internal/legacy-artifact-gc-fe
 import type { ManagedGcSessionRetirementReceipt } from "../session/internal/managed-gc-retirement-codec";
 import {
 	discoverManagedGcSessionRetirementReceipts,
+	ManagedGcArtifactJournal,
 	resolveManagedGcScopeForRead,
-	sweepUnjournaledGcArtifacts,
 } from "../session/internal/managed-session-scope";
 import { taskArtifactOwnerLocatorFromTranscriptBytes } from "../session/internal/task-artifact-owner-transcript";
 import {
@@ -1199,6 +1199,7 @@ function markGcDiskEvidenceIncomplete(evidence: GcDiskEvidence, note: string): v
 /** One managed session transcript plus its sibling artifact directory. */
 interface GcDiskTranscript {
 	fence: LegacyArtifactGcFence;
+	fileKey: string;
 	sessionId: string;
 	path: string;
 	directory: string;
@@ -1287,6 +1288,7 @@ async function discoverGcDiskTranscripts(sessionsRoot: string, errors: GcDiskErr
 			const artifacts = await measureGcDiskTree(transcriptPath.slice(0, -".jsonl".length), fence);
 			transcripts.push({
 				fence,
+				fileKey: `${stat.dev}:${stat.ino}`,
 				sessionId: path.basename(transcriptPath, ".jsonl"),
 				path: transcriptPath,
 				directory,
@@ -1381,18 +1383,49 @@ async function runGcDiskSessions(input: {
 				transcripts.map(transcript => [path.relative(surface.root, transcript.path), transcript]),
 			);
 			const journals = await discoverManagedGcSessionRetirementReceipts({ agentDir, sessionsRoot: surface.root });
+			// Filesystem aliases can still reach the same file after a spelling
+			// change. A rounded stat collision can only withhold, never authorize.
+			const byIdentity = Map.groupBy(transcripts, transcript => transcript.fileKey);
 			orphanReceipts = journals.filter(({ scope, receipt }) => {
 				const live = byPath.get(path.relative(scope.sessionsRoot, receipt.transcriptPath));
 				// The age policy may change between a failed detach and replay. Even
 				// a non-candidate's directory can be bound by a durable receipt.
 				if (live) live.fence.protectRetirementFiles();
-				return !live && !storage.existsSync(receipt.transcriptPath);
+				const { dev, ino } = receipt.transcriptIdentity;
+				const aliases = byIdentity.get(`${Number(dev)}:${Number(ino)}`);
+				for (const alias of aliases ?? []) alias.fence.protectRetirementFiles();
+				return !live && !aliases && !storage.existsSync(receipt.transcriptPath);
 			});
 		}
 	} catch (error) {
 		if (!isEnoent(error)) receiptDiscoveryError = gcDiskErrorText(error);
+		// Global owner discovery may fail for a single missing workspace. Allow
+		// independent ordinary cleanup only with local proof of journal absence.
+		const journal = new ManagedGcArtifactJournal();
 		for (const transcript of transcripts) {
-			if (path.basename(transcript.directory).startsWith("v2-")) transcript.fence.protectRetirementFiles();
+			if (!path.basename(transcript.directory).startsWith("v2-")) continue;
+			try {
+				const inspection = inspectSessionTranscriptFormatBounded(transcript.path, transcript.fence);
+				if (inspection.kind === "supported") {
+					const resolved = resolveManagedGcScopeForRead({
+						cwd: inspection.cwd,
+						agentDir,
+						sessionsRoot: surface.root,
+					});
+					if (
+						resolved.kind === "resolved" &&
+						path.relative(surface.root, transcript.directory) === resolved.scope.directoryName &&
+						!journal.isProtected(
+							resolved.scope,
+							path.join(resolved.scope.directoryPath, path.basename(transcript.path)),
+						)
+					)
+						continue;
+				}
+			} catch {
+				// No proof of absence in this scope.
+			}
+			transcript.fence.protectRetirementFiles();
 		}
 	}
 	const maxAgeMs = policy.sessions_max_age_days * GC_DISK_DAY_MS;
@@ -2039,6 +2072,7 @@ async function runGcDiskArtifacts(input: {
 	errors: GcDiskError[];
 }): Promise<void> {
 	const { surface, survivors, references, agentDir, now, prune, errors } = input;
+	const journal = new ManagedGcArtifactJournal();
 	const sessionIndex = new SessionIndex(agentDir);
 	try {
 		await sessionIndex.withLocked(async () => {
@@ -2263,7 +2297,10 @@ async function runGcDiskArtifacts(input: {
 						path.relative(surface.root, transcript.directory) === resolved.scope.directoryName
 					) {
 						const canonical = path.join(resolved.scope.directoryPath, path.basename(transcript.path));
-						if (!prune || (await sweepUnjournaledGcArtifacts(resolved.scope, canonical, sweep))) continue;
+						const eligible = prune
+							? await journal.sweepUnjournaledGcArtifacts(resolved.scope, canonical, sweep)
+							: !journal.isProtected(resolved.scope, canonical);
+						if (eligible) continue;
 					}
 				} catch (error) {
 					errors.push({ surface: "artifacts", scope: directory, message: gcDiskErrorText(error) });
