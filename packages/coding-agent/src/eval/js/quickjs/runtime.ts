@@ -37,9 +37,10 @@ import QUICKJS_PRELUDE_SOURCE from "./prelude.txt" with { type: "text" };
 export const QUICKJS_MEMORY_LIMIT_BYTES = 256 * 1024 * 1024;
 /**
  * Guest stack cap. QuickJS raises a catchable `stack overflow` before the wasm frames exhaust
- * the host thread's stack (1 MiB already overflows a Bun worker thread first).
+ * the host thread's stack. On Linux arm64 even 512 KiB can exhaust a Bun worker
+ * first, discarding the entire context instead of failing just the cell.
  */
-const QUICKJS_MAX_STACK_BYTES = 512 * 1024;
+const QUICKJS_MAX_STACK_BYTES = (process.platform === "linux" && process.arch === "arm64" ? 256 : 512) * 1024;
 /** Cap for draining a finished cell's queued guest reactions with host calls disabled. */
 const BOUNDARY_DRAIN_TIMEOUT_MS = 250;
 

@@ -575,10 +575,11 @@ describe("eval js quickjs sandbox", () => {
 
 		it("turns unbounded recursion into a guest error", async () => {
 			fresh();
+			expect((await run("globalThis.beforeRecursion = 'alive'")).exitCode).toBe(0);
 			const result = await run("(function f() { return f() + 1; })()");
 			expect(result.exitCode).toBe(1);
 			expect(result.output).toContain("InternalError: stack overflow");
-			expect((await run("'alive'")).output.trim()).toBe("alive");
+			expect((await run("beforeRecursion")).output.trim()).toBe("alive");
 		});
 
 		it("fails a cell awaiting a promise nothing can settle instead of hanging", async () => {
