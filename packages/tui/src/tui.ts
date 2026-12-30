@@ -3874,6 +3874,12 @@ export class TUI extends Container {
 		}
 		this.#shellKittyPlacements = [];
 		this.#shell = undefined;
+		if (!resized && this.#usesGhosttyShellResizeModel()) {
+			// Mode 1049 restores the primary cursor we pinned to the bottom-right
+			// cell before entering the shell; resync the tracked hardware cursor
+			// before the normal shell-exit render resumes differential writes.
+			this.#hardwareCursorRow = this.#shellHiddenCursorRow;
+		}
 		this.#shellMainRect = null;
 		this.#shellLastFrameRows = null;
 		this.#shellLastWidth = 0;

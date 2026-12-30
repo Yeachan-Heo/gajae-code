@@ -526,6 +526,9 @@ test("direct Herdr hidden-normal resize keeps Main markers once and in order", a
 		await waitForShellRender(term);
 		failures.push(...ghosttyMarkerProblems(term, markers).map(problem => `post:${problem}`));
 		for (let cycle = 0; cycle < 10; cycle++) {
+			push(1);
+			await waitForShellRender(term);
+			failures.push(...ghosttyMarkerProblems(term, markers).map(problem => `cycle-${cycle}:closed:${problem}`));
 			ui.enterShell(host);
 			await waitForShellRender(term);
 			push(2);
@@ -538,6 +541,95 @@ test("direct Herdr hidden-normal resize keeps Main markers once and in order", a
 		ui.stop();
 	}
 	expect(failures).toEqual([]);
+}, 60_000);
+
+test("direct Herdr resize then streaming shell cycles keeps the restored cursor pinned frontier", async () => {
+	const term = new GhosttyHostTerminal(117, 41);
+	term.write("shell-history-0\r\nshell-history-1\r\n");
+	await term.flush();
+	const ui = new TUI(term as unknown as Terminal, true, { widthSettleMs: 0 });
+	const chat = new Container();
+	const card = new WrappedLines(["CARD-line-0", "CARD-line-1"]);
+	const fillerIds = Array.from({ length: 40 }, (_, i) => `F${String(i).padStart(3, "0")}`);
+	const stream = new WrappedLines([]);
+	chat.addChild(new WrappedLines(["PROMPT-1", "PROMPT-2"]));
+	chat.addChild(card);
+	chat.addChild(new WrappedLines(fillerIds.map(id => `M${id}E older main output`)));
+	chat.addChild(stream);
+	const status = new WrappedLines(["status-0", `${CURSOR_MARKER}[editor]`, "editor-border", "controls"]);
+	ui.addChild(chat);
+	ui.setViewportAnchorComponent(chat);
+	ui.addChild(status);
+	ui.setBottomPinnedComponent(status);
+	ui.setViewportOutputSource({ identity: "chat", revision: 0n });
+	const markers = [...fillerIds];
+	let revision = 0n;
+	const push = () => {
+		const id = `S${String(markers.length).padStart(3, "0")}`;
+		markers.push(id);
+		stream.lines.push(`M${id}E RIVER-tick-${markers.length} 한글 wrap ${"a".repeat(80)}`);
+		revision++;
+		ui.setViewportOutputSource({ identity: "chat", revision });
+		ui.requestRender();
+	};
+	const host = makeShellHost();
+	const failures: string[] = [];
+	ui.start();
+	ui.requestRender();
+	await waitForShellRender(term);
+	push();
+	await waitForShellRender(term);
+	let streaming = true;
+	const timer = setInterval(() => {
+		if (streaming) push();
+	}, 8);
+	try {
+		ui.enterShell(host);
+		await waitForShellRender(term);
+		for (const [cols, rows] of [
+			[52, 20],
+			[47, 13],
+			[119, 42],
+			[50, 19],
+			[117, 41],
+			[50, 19],
+			[117, 41],
+			[50, 19],
+			[117, 41],
+		] as const) {
+			term.resize(cols, rows);
+			ui.requestResizeRender();
+			await waitForShellRender(term);
+			await Bun.sleep(5);
+		}
+		ui.exitShell();
+		await waitForShellRender(term);
+		for (let cycle = 0; cycle < 9; cycle++) {
+			await Bun.sleep(20);
+			ui.enterShell(host);
+			await waitForShellRender(term);
+			await Bun.sleep(20);
+			ui.exitShell();
+			await waitForShellRender(term);
+		}
+		streaming = false;
+		clearInterval(timer);
+		await Bun.sleep(10);
+		ui.requestRender();
+		await waitForShellRender(term);
+		await waitForShellRender(term);
+		failures.push(...ghosttyMarkerProblems(term, markers).map(problem => `settled:${problem}`));
+	} finally {
+		clearInterval(timer);
+		ui.stop();
+	}
+	expect(failures).toEqual([]);
+	const finalLines = plain(term.getScrollBuffer()).map(line => line.trimEnd());
+	expect(finalLines.filter(line => line.trim() === "[editor]")).toHaveLength(1);
+	expect(finalLines.filter(line => line.trim() === "status-0")).toHaveLength(1);
+	const lastMarker = finalLines.findLastIndex(line => /RIVER-tick-\d+/.test(line));
+	expect(finalLines.findIndex(line => line.trim() === "status-0")).toBeGreaterThan(lastMarker);
+	expect(finalLines.findIndex(line => line.trim() === "[editor]")).toBeGreaterThan(lastMarker);
 }, 60_000);
 
 test("small shell Main pane keeps a transcript row above an overflowing pinned suffix", async () => {
