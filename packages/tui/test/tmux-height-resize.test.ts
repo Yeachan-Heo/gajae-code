@@ -254,6 +254,33 @@ describe("tmux host history mapping", () => {
 		const noContext = __mapHostHistoryToFrameForTest(newRows, history, 0, newRows.length);
 		expect(noContext.frontier).toBeGreaterThan(0);
 	});
+
+	it("keeps the earlier frontier when only a prefix of reflowed history matches", () => {
+		const newRows = mapIndexes.flatMap(index =>
+			mapPlain(`new transcript row ${index} ` + "abcdefghij".repeat(8))(100),
+		);
+		const history = [...newRows.slice(0, 2), "stale reflow row ".repeat(120)];
+		const mapped = __mapHostHistoryToFrameForTest(newRows, history, 0, newRows.length, {
+			previousLines: newRows,
+			historySize: 80,
+			height: 41,
+			fallbackFrontier: 17,
+		});
+		expect(mapped.uncertain).toBe(true);
+		expect(mapped.frontier).toBe(17);
+	});
+
+	it("resets the frontier to zero when tmux reports authoritative empty history", () => {
+		const newRows = mapIndexes.flatMap(index => mapPlain(`new transcript row ${index}`)(100));
+		const mapped = __mapHostHistoryToFrameForTest(newRows, [], 0, newRows.length, {
+			previousLines: newRows,
+			previousFrontier: 17,
+			historySize: 0,
+			height: 41,
+			fallbackFrontier: 17,
+		});
+		expect(mapped).toEqual({ frontier: 0 });
+	});
 });
 
 describe("tmux resize history accounting", () => {
@@ -568,7 +595,7 @@ describe("tmux resize history accounting", () => {
 			await terminal.waitForRender();
 			corruptHistory = true;
 			terminal.resize(80, 16);
-			await new Promise(resolve => setTimeout(resolve, 60));
+			await Bun.sleep(60);
 			await terminal.waitForRender();
 			const all = terminal.getScrollBuffer().map(line => Bun.stripANSI(line).trim());
 			const bodies = all.filter(line => /^BODY-\d{3}$/u.test(line));
@@ -611,7 +638,7 @@ describe("tmux resize history accounting", () => {
 			await terminal.waitForRender();
 			const started = performance.now();
 			terminal.resize(80, 20);
-			await new Promise(resolve => setTimeout(resolve, 240));
+			await Bun.sleep(240);
 			await terminal.waitForRender();
 			const elapsed = performance.now() - started;
 			expect(queries).toBe(1);
@@ -638,7 +665,7 @@ describe("tmux resize history accounting", () => {
 			queryHostResize: async ({ signal }) => {
 				queries++;
 				const state = terminal.hostResizeState();
-				await new Promise<void>(resolve => setTimeout(resolve, 30));
+				await Bun.sleep(30);
 				if (signal.aborted) return undefined;
 				return state;
 			},
@@ -663,9 +690,9 @@ describe("tmux resize history accounting", () => {
 			tui.requestRender();
 			await terminal.waitForRender();
 			terminal.resize(80, 20);
-			await new Promise(resolve => setTimeout(resolve, 10));
+			await Bun.sleep(10);
 			terminal.resize(80, 24);
-			await new Promise(resolve => setTimeout(resolve, 200));
+			await Bun.sleep(200);
 			await terminal.waitForRender();
 			expect(queries).toBeGreaterThanOrEqual(2);
 			const all = terminal.getScrollBuffer().map(line => Bun.stripANSI(line).trim());
@@ -784,7 +811,7 @@ describe("tmux resize history accounting", () => {
 			expect(ack.status).toBe("written");
 			expect(written.some(data => data.includes("HELD-CRASH"))).toBe(false);
 			rejectQuery(new Error("query crash"));
-			await new Promise(resolve => setTimeout(resolve, 30));
+			await Bun.sleep(30);
 			expect(written.some(data => data.includes("HELD-CRASH"))).toBe(true);
 		} finally {
 			tui.stop();
@@ -848,7 +875,7 @@ describe("tmux resize history accounting", () => {
 			terminal.emitInput("x");
 			expect(typed).toBe("x");
 			releaseQuery();
-			await new Promise(resolve => setTimeout(resolve, 50));
+			await Bun.sleep(50);
 			await terminal.waitForRender();
 			const all = terminal.getScrollBuffer().map(line => Bun.stripANSI(line).trim());
 			expect(all.some(line => line.includes("TYPED-x"))).toBe(true);
@@ -906,9 +933,9 @@ describe("tmux resize history accounting", () => {
 				lines += 1;
 				tui.requestRender();
 				if (frame % 5 === 0) terminal.emitInput("x");
-				await new Promise(resolve => setTimeout(resolve, 20));
+				await Bun.sleep(20);
 			}
-			await new Promise(resolve => setTimeout(resolve, 550));
+			await Bun.sleep(550);
 			expect(probes).toBe(0);
 			expect(typed.length).toBeGreaterThan(0);
 		} finally {
@@ -963,7 +990,7 @@ describe("tmux resize history accounting", () => {
 			const dragWrites = terminal.writeCount - writesBefore;
 			expect(dragProbes).toBeGreaterThan(0);
 			expect(dragProbes).toBeLessThanOrEqual(dragWrites);
-			await new Promise(resolve => setTimeout(resolve, 550));
+			await Bun.sleep(550);
 			const afterWindow = probes;
 			for (let frame = 0; frame < 6; frame++) {
 				lines += 1;
@@ -1075,10 +1102,10 @@ describe("tmux resize history accounting", () => {
 			tui.requestRender();
 			await terminal.waitForRender();
 			terminal.notifyResize(80, 12);
-			await new Promise(resolve => setTimeout(resolve, 30));
+			await Bun.sleep(30);
 			expect(queries).toBe(0);
 			terminal.resize(80, 20);
-			await new Promise(resolve => setTimeout(resolve, 30));
+			await Bun.sleep(30);
 			expect(queries).toBe(1);
 		} finally {
 			tui.stop();
@@ -1270,7 +1297,7 @@ describe("tmux resize history accounting", () => {
 			};
 			tui.stop();
 			const writesAfterStop = terminal.writeCount;
-			await new Promise(resolve => setTimeout(resolve, 60));
+			await Bun.sleep(60);
 			expect(queries).toBe(queriesBefore);
 			expect(renderRequests).toBe(0);
 			expect(terminal.writeCount).toBe(writesAfterStop);

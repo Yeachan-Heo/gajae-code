@@ -1446,6 +1446,7 @@ function mapHostHistoryToFrame(
 ): HostHistoryFrameMap {
 	const normalize = (line: string): string => reflowBoundaryText(line).replace(/[\u2500-\u257F]+/g, "");
 	const limit = Math.max(0, transcriptLineCount - leading);
+	if (context?.historySize === 0 && historyLines.length === 0) return { frontier: 0 };
 	const emptyHistoryFallback = (): HostHistoryFrameMap => {
 		const earlier = context?.fallbackFrontier ?? context?.previousFrontier;
 		if (earlier !== undefined) {
@@ -1492,12 +1493,9 @@ function mapHostHistoryToFrame(
 		return prefix ? { frontier, prefix } : { frontier };
 	};
 	const unmatched = (): HostHistoryFrameMap => {
-		let pos = 0;
-		for (const row of historyRows) {
-			if (stream.startsWith(row, pos)) pos += row.length;
-		}
-		const legacy = resultAt(pos);
-		if (legacy.frontier > 0 || limit === 0) return legacy;
+		// Matching rows are not proof of a contiguous frontier. A width reflow can
+		// preserve an early prefix and diverge later, so keep the uncertain fallback
+		// instead of treating a partial row match as committed history.
 		return emptyHistoryFallback();
 	};
 
@@ -1545,6 +1543,52 @@ function mapHostHistoryToFrame(
 		if (!Number.isFinite(expectedEnd) && historyLines.length >= 256) return unmatched();
 		if (Number.isFinite(expectedEnd) && !nearExpected(bestExact.end)) return unmatched();
 		return resultAt(bestExact.end);
+	}
+
+	const lastHistoryRow = historyRows[historyRows.length - 1]!;
+	let lowSuffix = 1;
+	let highSuffix = historyStream.length;
+	let suffixLength = 0;
+	while (lowSuffix <= highSuffix) {
+		const middle = Math.floor((lowSuffix + highSuffix) / 2);
+		if (stream.indexOf(historyStream.slice(-middle)) >= 0) {
+			suffixLength = middle;
+			lowSuffix = middle + 1;
+		} else {
+			highSuffix = middle - 1;
+		}
+	}
+	if (suffixLength >= Math.max(3, Math.min(16, lastHistoryRow.length))) {
+		const suffix = historyStream.slice(-suffixLength);
+		const suffixEnds: number[] = [];
+		let searchFrom = 0;
+		while (suffixEnds.length < 512) {
+			const found = stream.indexOf(suffix, searchFrom);
+			if (found < 0) break;
+			suffixEnds.push(found + suffixLength);
+			searchFrom = found + 1;
+		}
+		let bestEnd = suffixEnds[0];
+		if (bestEnd !== undefined) {
+			if (Number.isFinite(expectedEnd)) {
+				let bestDistance = Math.abs(bestEnd - expectedEnd);
+				for (let index = 1; index < suffixEnds.length; index++) {
+					const candidate = suffixEnds[index]!;
+					const distance = Math.abs(candidate - expectedEnd);
+					if (
+						distance < bestDistance - 0.0001 ||
+						(Math.abs(distance - bestDistance) <= 0.0001 && candidate > bestEnd)
+					) {
+						bestEnd = candidate;
+						bestDistance = distance;
+					}
+				}
+			}
+			const uniqueStrong = suffixEnds.length === 1 && suffixLength >= 16;
+			const coveredSuffix = suffixLength >= historyStream.length * 0.5;
+			const allowed = Number.isFinite(expectedEnd) ? nearExpected(bestEnd) : historyLines.length < 256;
+			if ((uniqueStrong || coveredSuffix) && allowed) return resultAt(bestEnd);
+		}
 	}
 
 	const longestHistoryRow = historyRows.reduce((longest, row) => Math.max(longest, row.length), 0);
@@ -2219,7 +2263,7 @@ export class TUI extends Container {
 	#lastObservedHeight = 0;
 	#hostResizeQueryToken = 0;
 	#hostResizeController: AbortController | undefined;
-	#hostResizeTimeout: ReturnType<typeof setTimeout> | undefined;
+	#hostResizeTimeout: Timer | undefined;
 	#pendingHostResizeState: HostResizeState | undefined;
 	#pendingHostOffset: number | undefined;
 	#hostInput: string[] = [];
@@ -4347,7 +4391,7 @@ export class TUI extends Container {
 				}
 				// Fall back to terminal-dimension validation for hosts without the
 				// geometry probe, and retry when a resize burst supersedes the state.
-				await new Promise<void>(resolve => setTimeout(resolve, 5));
+				await Bun.sleep(5);
 			}
 			finish(undefined);
 		};

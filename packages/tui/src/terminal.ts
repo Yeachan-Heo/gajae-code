@@ -35,7 +35,7 @@ const TERMINAL_PROGRESS_CLEAR_SEQUENCE = "\x1b]9;4;0;\x07";
 
 /**
  * Capability-probe reply shapes that only this layer solicits (OSC 11 background
- * color, the Mode 2031 appearance DSR, and the Kitty keyboard-flags report).
+ * color, the Mode 2031 appearance DSR, the DSR status report, and the Kitty keyboard-flags report).
  * These are terminal-to-host replies and are NEVER legitimate user input, so a
  * reply that arrives outside its pending-query window is dropped defensively.
  *
@@ -49,6 +49,7 @@ export const PROBE_REPLY_PATTERNS: ReadonlyArray<{ name: string; issuedProbe: st
 		pattern: /^\x1b\]11;rgba?:[0-9a-fA-F]{1,4}\/[0-9a-fA-F]{1,4}\/[0-9a-fA-F]{1,4}(?:\x07|\x1b\\)$/,
 	},
 	{ name: "mode2031-dsr", issuedProbe: "\x1b[?2031h", pattern: /^\x1b\[\?997;[12]n$/ },
+	{ name: "dsr-status", issuedProbe: "\x1b[5n", pattern: /^\x1b\[\d+n$/ },
 	{ name: "kitty-flags", issuedProbe: "\x1b[?u", pattern: /^\x1b\[\?\d+u$/ },
 ];
 
@@ -380,16 +381,16 @@ export class ProcessTerminal implements Terminal {
 	#modifyOtherKeysActive = false;
 	#modifyOtherKeysTimeout?: Timer;
 	#stdinBuffer?: StdinBuffer;
-	#pendingCursorReport?: {
+	#pendingOutputDrain?: {
 		resolve: (ok: boolean) => void;
-		timer: ReturnType<typeof setTimeout>;
+		timer: Timer;
 		signal?: AbortSignal;
 		onAbort?: () => void;
 		buffer: string;
 	};
-	#lateCursorReports = 0;
-	#lateCursorReportBuffer = "";
-	#lateCursorReportTimer?: ReturnType<typeof setTimeout>;
+	#lateOutputDrains = 0;
+	#lateOutputDrainBuffer = "";
+	#lateOutputDrainTimer?: Timer;
 	#stdinDataHandler?: (data: string | Buffer) => void;
 	#dead = false;
 	#writeLogPath = $pickenv("GJC_TUI_WRITE_LOG", "PI_TUI_WRITE_LOG") || "";
@@ -417,7 +418,7 @@ export class ProcessTerminal implements Terminal {
 	// stdin.
 	#osc11QueryWatchdog?: Timer;
 	#mode2031DebounceTimer?: Timer;
-	#progressTimer?: ReturnType<typeof setInterval>;
+	#progressTimer?: Timer;
 	#mouseEnabled = false;
 	#started: boolean | undefined; // undefined before the first start; false after stop().
 
@@ -622,50 +623,50 @@ export class ProcessTerminal implements Terminal {
 	 * This is done here (after stdinBuffer parsing) rather than on raw stdin
 	 * to handle the case where the response arrives split across multiple events.
 	 */
-	#finishCursorReport(ok: boolean): void {
-		const pending = this.#pendingCursorReport;
+	#finishOutputDrain(ok: boolean): void {
+		const pending = this.#pendingOutputDrain;
 		if (!pending) return;
-		this.#pendingCursorReport = undefined;
+		this.#pendingOutputDrain = undefined;
 		clearTimeout(pending.timer);
 		if (pending.signal && pending.onAbort) pending.signal.removeEventListener("abort", pending.onAbort);
 		if (!ok) {
-			// A timed-out or aborted drain may still receive its CSI row;col R
-			// later. Swallow that late reply instead of feeding it to the editor.
-			this.#lateCursorReports++;
-			if (this.#lateCursorReportTimer) clearTimeout(this.#lateCursorReportTimer);
-			this.#lateCursorReportTimer = setTimeout(() => {
-				this.#lateCursorReportTimer = undefined;
-				this.#lateCursorReports = 0;
-				this.#lateCursorReportBuffer = "";
+			// A timed-out or aborted drain may still receive its DSR status
+			// reply later. Swallow that late reply instead of feeding it to the editor.
+			this.#lateOutputDrains++;
+			if (this.#lateOutputDrainTimer) clearTimeout(this.#lateOutputDrainTimer);
+			this.#lateOutputDrainTimer = setTimeout(() => {
+				this.#lateOutputDrainTimer = undefined;
+				this.#lateOutputDrains = 0;
+				this.#lateOutputDrainBuffer = "";
 			}, 1000);
-			this.#lateCursorReportTimer.unref?.();
+			this.#lateOutputDrainTimer.unref?.();
 		}
 		pending.resolve(ok);
 	}
 
 	drainOutput(signal?: AbortSignal): Promise<boolean> {
-		if (!this.#started || this.#dead || this.#pendingCursorReport) return Promise.resolve(false);
+		if (!this.#started || this.#dead || this.#pendingOutputDrain) return Promise.resolve(false);
 		if (signal?.aborted) return Promise.resolve(false);
-		return new Promise<boolean>(resolve => {
-			const pending = {
-				resolve,
-				timer: setTimeout(() => this.#finishCursorReport(false), 150),
-				signal,
-				onAbort: () => this.#finishCursorReport(false),
-				buffer: "",
-			};
-			this.#pendingCursorReport = pending;
-			if (signal) signal.addEventListener("abort", pending.onAbort, { once: true });
-			this.#safeWrite("\x1b[6n");
-		});
+		const { promise, resolve } = Promise.withResolvers<boolean>();
+		const pending = {
+			resolve,
+			timer: setTimeout(() => this.#finishOutputDrain(false), 150),
+			signal,
+			onAbort: () => this.#finishOutputDrain(false),
+			buffer: "",
+		};
+		this.#pendingOutputDrain = pending;
+		if (signal) signal.addEventListener("abort", pending.onAbort, { once: true });
+		this.#safeWrite("\x1b[5n");
+		return promise;
 	}
 
-	#consumeLateCursorReport(): void {
-		this.#lateCursorReportBuffer = "";
-		if (this.#lateCursorReports > 0) this.#lateCursorReports--;
-		if (this.#lateCursorReports === 0 && this.#lateCursorReportTimer) {
-			clearTimeout(this.#lateCursorReportTimer);
-			this.#lateCursorReportTimer = undefined;
+	#consumeLateOutputDrain(): void {
+		this.#lateOutputDrainBuffer = "";
+		if (this.#lateOutputDrains > 0) this.#lateOutputDrains--;
+		if (this.#lateOutputDrains === 0 && this.#lateOutputDrainTimer) {
+			clearTimeout(this.#lateOutputDrainTimer);
+			this.#lateOutputDrainTimer = undefined;
 		}
 	}
 
@@ -685,9 +686,11 @@ export class ProcessTerminal implements Terminal {
 		// DA1 (Primary Device Attributes) response: \x1b[?...c
 		const da1ResponsePattern = /^\x1b\[\?[\d;]*c$/;
 
-		// Cursor position report: \x1b[row;colR. Only consumed while our own
-		// drain output probe is pending; otherwise existing input rules apply.
-		const cursorReportPattern = /^\x1b\[\d+;\d+R$/;
+		// Terminal status report: \x1b[statusn (the reply to DSR CSI 5n).
+		// Unlike a cursor position report this shape cannot collide with a key.
+		const statusReportPattern = /^\x1b\[\d+n$/;
+		const statusPrefixPattern = /^\x1b\[[\d;]*$/u;
+		const statusBufferPattern = /^\x1b\[[\d;]*n?$/u;
 
 		// Private CSI partial: \x1b[?<digits/semicolons>... — incomplete probe response
 		// that the StdinBuffer flushed before the terminator arrived (split across
@@ -696,38 +699,38 @@ export class ProcessTerminal implements Terminal {
 
 		// Forward individual sequences to the input handler
 		this.#stdinBuffer.on("data", (sequence: string) => {
-			const pendingReport = this.#pendingCursorReport;
-			if (pendingReport) {
-				if (cursorReportPattern.test(sequence)) {
-					this.#finishCursorReport(true);
+			const pendingDrain = this.#pendingOutputDrain;
+			if (pendingDrain) {
+				if (statusReportPattern.test(sequence)) {
+					this.#finishOutputDrain(true);
 					return;
 				}
-				if (pendingReport.buffer || /^\x1b\[[\d;]*$/u.test(sequence)) {
-					pendingReport.buffer += sequence;
-					if (!/^\x1b\[[\d;]*[R]?$/u.test(pendingReport.buffer) || pendingReport.buffer.length > 32) {
-						pendingReport.buffer = "";
-					} else if (cursorReportPattern.test(pendingReport.buffer)) {
-						this.#finishCursorReport(true);
+				if (pendingDrain.buffer || statusPrefixPattern.test(sequence)) {
+					pendingDrain.buffer += sequence;
+					if (!statusBufferPattern.test(pendingDrain.buffer) || pendingDrain.buffer.length > 32) {
+						pendingDrain.buffer = "";
+					} else if (statusReportPattern.test(pendingDrain.buffer)) {
+						this.#finishOutputDrain(true);
 						return;
-					} else if (/^\x1b\[[\d;]*$/u.test(pendingReport.buffer)) {
+					} else if (statusPrefixPattern.test(pendingDrain.buffer)) {
 						return;
 					}
 				}
-			} else if (this.#lateCursorReports > 0) {
-				if (cursorReportPattern.test(sequence)) {
-					this.#consumeLateCursorReport();
+			} else if (this.#lateOutputDrains > 0) {
+				if (statusReportPattern.test(sequence)) {
+					this.#consumeLateOutputDrain();
 					return;
 				}
-				if (this.#lateCursorReportBuffer || /^\x1b\[[\d;]*$/u.test(sequence)) {
-					this.#lateCursorReportBuffer += sequence;
-					if (cursorReportPattern.test(this.#lateCursorReportBuffer)) {
-						this.#consumeLateCursorReport();
+				if (this.#lateOutputDrainBuffer || statusPrefixPattern.test(sequence)) {
+					this.#lateOutputDrainBuffer += sequence;
+					if (statusReportPattern.test(this.#lateOutputDrainBuffer)) {
+						this.#consumeLateOutputDrain();
 						return;
 					}
-					if (/^\x1b\[[\d;]*$/u.test(this.#lateCursorReportBuffer) && this.#lateCursorReportBuffer.length <= 32) {
+					if (statusPrefixPattern.test(this.#lateOutputDrainBuffer) && this.#lateOutputDrainBuffer.length <= 32) {
 						return;
 					}
-					this.#lateCursorReportBuffer = "";
+					this.#lateOutputDrainBuffer = "";
 				}
 			}
 			// Reassemble split private CSI responses (DA1, kitty keyboard, Mode 2031).
@@ -1191,7 +1194,7 @@ export class ProcessTerminal implements Terminal {
 		this.#osc11ResponseBuffer = "";
 		this.#privateCsiResponseBuffer = "";
 		this.#pendingDa1Sentinels = 0;
-		this.#finishCursorReport(false);
+		this.#finishOutputDrain(false);
 
 		// Disable Kitty keyboard protocol if not already done by drainInput()
 		if (this.#kittyProtocolActive) {

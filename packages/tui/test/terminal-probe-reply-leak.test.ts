@@ -156,28 +156,48 @@ describe("ProcessTerminal probe-reply leaks", () => {
 		const pending = terminal!.drainOutput();
 		process.stdin.emit("data", Buffer.from("x"));
 		await sleep(20);
-		process.stdin.emit("data", Buffer.from("\x1b[1;1R"));
+		process.stdin.emit("data", Buffer.from("\x1b[0n"));
 		expect(await pending).toBe(true);
 		await sleep(20);
 		expect(received).toContain("x");
 		expectNoLeak(["x"]);
 	});
 
-	it("drops a cursor report that arrives after a drain output timeout", async () => {
-		expect(await terminal!.drainOutput()).toBe(false);
+	it("preserves F3 and Ctrl-F3 while a drain output probe is pending", async () => {
+		const pending = terminal!.drainOutput();
 		process.stdin.emit("data", Buffer.from("\x1b[1;1R"));
+		process.stdin.emit("data", Buffer.from("\x1b[1;5R"));
+		await sleep(20);
+		process.stdin.emit("data", Buffer.from("\x1b[0n"));
+		expect(await pending).toBe(true);
+		await sleep(20);
+		expectNoLeak(["\x1b[1;1R", "\x1b[1;5R"]);
+	});
+
+	it("drops a status report that arrives after a drain output timeout", async () => {
+		expect(await terminal!.drainOutput()).toBe(false);
+		process.stdin.emit("data", Buffer.from("\x1b[0n"));
 		await sleep(50);
 		expectNoLeak();
 	});
 
-	it("drops a split cursor report that arrives after the drain is aborted", async () => {
+	it("preserves Ctrl-F3 during late-report suppression", async () => {
+		expect(await terminal!.drainOutput()).toBe(false);
+		process.stdin.emit("data", Buffer.from("\x1b[1;5R"));
+		await sleep(20);
+		process.stdin.emit("data", Buffer.from("\x1b[0n"));
+		await sleep(50);
+		expectNoLeak(["\x1b[1;5R"]);
+	});
+
+	it("drops a split status report that arrives after the drain is aborted", async () => {
 		const controller = new AbortController();
 		const pending = terminal!.drainOutput(controller.signal);
 		controller.abort();
 		expect(await pending).toBe(false);
-		process.stdin.emit("data", Buffer.from("\x1b[1;"));
+		process.stdin.emit("data", Buffer.from("\x1b[0"));
 		await sleep(15);
-		process.stdin.emit("data", Buffer.from("1R"));
+		process.stdin.emit("data", Buffer.from("n"));
 		await sleep(60);
 		expectNoLeak();
 	});
