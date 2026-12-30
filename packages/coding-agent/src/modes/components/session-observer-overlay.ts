@@ -154,6 +154,7 @@ type DeferredLoadTarget = {
 	preview: boolean;
 	generation: number;
 	retries: number;
+	full?: boolean;
 };
 
 type DeferredLoadResult =
@@ -2076,7 +2077,12 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		this.#previewError = undefined;
 	}
 
-	#requestDeferredLoad(filePath: string, leafId: string | null | undefined, sourceKey: string): void {
+	#requestDeferredLoad(
+		filePath: string,
+		leafId: string | null | undefined,
+		sourceKey: string,
+		options: { full?: boolean } = {},
+	): void {
 		const preview = this.#rosterKey !== undefined;
 		const active = this.#inFlightDeferredLoad ?? this.#desiredDeferredLoad;
 		if (
@@ -2085,7 +2091,8 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			active.filePath === filePath &&
 			(active.leafId ?? null) === (leafId ?? null) &&
 			active.sourceKey === sourceKey &&
-			active.preview === preview
+			active.preview === preview &&
+			!options.full
 		) {
 			if (this.#inFlightDeferredLoad) this.#revalidateAfterDeferredLoad = true;
 			else this.#scheduleDeferredPump(0);
@@ -2098,6 +2105,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			preview,
 			generation: ++this.#loadGeneration,
 			retries: 0,
+			...(options.full ? { full: true } : {}),
 		};
 		this.#previewLoading = !this.#cache || this.#cache.path !== filePath;
 		this.#previewError = undefined;
@@ -2244,7 +2252,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	}
 
 	async #loadDeferredTarget(target: DeferredLoadTarget): Promise<DeferredLoadResult> {
-		const existing = this.#cache && this.#cache.path === target.filePath ? this.#cache : undefined;
+		const existing = !target.full && this.#cache && this.#cache.path === target.filePath ? this.#cache : undefined;
 		const coversRequestedWindow = target.preview || (existing?.windowStartOffset ?? 0) === 0;
 		let existingStat: TranscriptStat | undefined;
 		if (
@@ -2413,7 +2421,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			}
 		}
 
-		if (!existing && target.preview) {
+		if (!existing && target.preview && !target.full) {
 			let windowBytes = DEFERRED_PREVIEW_WINDOW_BYTES;
 			for (;;) {
 				const slice = await readTranscriptSlice(target.filePath, "tail", windowBytes);
@@ -2577,6 +2585,11 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			const remainder = bytes.subarray(complete.bytes.length);
 			if (!isValidUtf8Prefix(remainder)) return;
 			const parsed = parseCompleteEntries(complete.bytes, { migrate: true });
+			if (parsed?.hasPatchRecords) {
+				if (sourceKey) this.#requestDeferredLoad(filePath, current.leafId, sourceKey, { full: true });
+				else this.#scheduleOlderRetry();
+				return;
+			}
 			if (!parsed || boundary >= endBoundary) {
 				if (slice.startOffset === 0) return;
 				chunk = Math.max(chunk * 2, chunk + 1);
@@ -3035,6 +3048,7 @@ function cacheWindowedEntries(
 	if (!isValidUtf8Prefix(remainder)) return null;
 	const parsed = parseCompleteEntries(complete.bytes, { migrate: true });
 	if (!parsed) return null;
+	if (parsed.hasPatchRecords && windowStartOffset > 0) return null;
 	const entries = contextMessageEntries(parsed.sessionEntries, leafId);
 	return {
 		path: filePath,

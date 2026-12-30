@@ -1032,6 +1032,42 @@ describe("Agent Hub immediate open and deferred retained loading", () => {
 		}
 	});
 
+	test("bounded preview preserves entry_patch replacements inside a headerless window", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "window-entry-patch.jsonl");
+		const header = JSON.stringify({
+			type: "session",
+			version: 5,
+			id: "patch-window-session",
+			timestamp: "2025-01-01T00:00:00.000Z",
+			cwd: "/workspace",
+		});
+		const pad = JSON.stringify({
+			type: "custom",
+			id: "c1",
+			parentId: null,
+			timestamp: "2025-01-01T00:00:01.000Z",
+			customType: "pad",
+			data: { text: "P".repeat(300 * 1024) },
+		});
+		const patched = JSON.stringify({
+			type: "entry_patch",
+			entryId: "m1",
+			patch: { message: { role: "user", content: "NEW-MESSAGE", timestamp: 2 } },
+		});
+		await Bun.write(file, `${[header, pad, messageLine("m1", "OLD-MESSAGE", "c1"), patched].join("\n")}\n`);
+		const registry = mainRegistry();
+		const rows = [retainedRow("child", { sessionFile: file })];
+		const overlay = hostedOverlay(registry, () => rows);
+		const preview = () => overlay.renderHubDetail(120, 30, { previewKey: "GJC:child" }).join("\n");
+		try {
+			await waitFor(() => preview().includes("NEW-MESSAGE"), 1000);
+			expect(preview()).not.toContain("OLD-MESSAGE");
+		} finally {
+			overlay.dispose();
+		}
+	});
+
 	test("same-size rewrite reloads instead of merging older history with the stale suffix", async () => {
 		const directory = await tempDir();
 		const file = path.join(directory, "rewrite-older.jsonl");
