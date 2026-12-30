@@ -500,3 +500,134 @@ describe("temporary bottom chrome stop with an unsettled child preview", () => {
 		}
 	});
 });
+
+describe("temporary bottom chrome coalesced activation", () => {
+	it("preserves rows when a transcript revision and selector mount share one frame", async () => {
+		for (const options of [HERDR, TMUX, PLAIN]) {
+			const term = new Host(120, 24, options);
+			const tui = new TUI(term, undefined, { widthSettleMs: 0 });
+			const chat = new Container();
+			const expected: string[] = [];
+			let revision = 0n;
+			const addCard = (prefix: string, index: number) => {
+				const marker = `[${prefix}-${index}]`;
+				expected.push(marker);
+				chat.addChild({
+					moveToTranscriptTail() {},
+					isTranscriptSettled: () => true,
+					invalidate() {},
+					render: () => [`${prefix}-top-${index}`, marker, `${prefix}-bot-${index}`],
+				});
+			};
+			for (let index = 0; index < 7; index++) addCard("b", index);
+			const status = { render: () => ["[status]"], invalidate() {} };
+			const editor = {
+				height: 2,
+				render: () => Array.from({ length: editor.height }, (_, index) => `[editor-${index}]`),
+				invalidate() {},
+			};
+			tui.addChild(chat);
+			tui.addChild(status);
+			tui.addChild(editor);
+			tui.setViewportAnchorComponent(chat);
+			tui.setBottomPinnedComponent(status);
+			tui.setViewportOutputSource({ identity: "chat", revision });
+			try {
+				tui.start();
+				await term.waitForRender();
+				// Coalesce a semantic transcript revision with selector mounting before
+				// the queued frame paints, so the source is still pending on mount.
+				addCard("b", 10);
+				revision += 1n;
+				tui.setViewportOutputSource({ identity: "chat", revision });
+				editor.height = 12;
+				tui.setTemporaryBottomChrome(true);
+				tui.requestRender();
+				await term.waitForRender();
+				// Multiline growth while the selector remains open.
+				editor.height = 19;
+				tui.requestRender();
+				await term.waitForRender();
+				editor.height = 2;
+				tui.setTemporaryBottomChrome(false);
+				tui.requestRender();
+				await term.waitForRender();
+				const lines = term.getScrollBuffer().map(line => Bun.stripANSI(line).trimEnd());
+				expectMarkersOnceInOrder(lines, expected);
+				expect(lines.filter(line => line.startsWith("[editor-"))).toEqual(["[editor-0]", "[editor-1]"]);
+			} finally {
+				tui.stop();
+			}
+		}
+	});
+});
+
+describe("temporary bottom chrome across suspend and restart", () => {
+	it("keeps a mounted hook editor's rows out of native scrollback after multiline growth", async () => {
+		for (const options of [HERDR, TMUX, PLAIN]) {
+			const term = new Host(120, 24, options);
+			const tui = new TUI(term, undefined, { widthSettleMs: 0 });
+			const chat = new Container();
+			const expected: string[] = [];
+			let revision = 0n;
+			const addCard = (prefix: string, index: number) => {
+				const marker = `[${prefix}-${index}]`;
+				expected.push(marker);
+				chat.addChild({
+					moveToTranscriptTail() {},
+					isTranscriptSettled: () => true,
+					invalidate() {},
+					render: () => [`${prefix}-top-${index}`, marker, `${prefix}-bot-${index}`],
+				});
+			};
+			for (let index = 0; index < 6; index++) addCard("b", index);
+			const status = { render: () => ["[status]"], invalidate() {} };
+			const editor = {
+				height: 2,
+				render: () => Array.from({ length: editor.height }, (_, index) => `[hook-editor-${index}]`),
+				invalidate() {},
+			};
+			tui.addChild(chat);
+			tui.addChild(status);
+			tui.addChild(editor);
+			tui.setViewportAnchorComponent(chat);
+			tui.setBottomPinnedComponent(status);
+			tui.setViewportOutputSource({ identity: "chat", revision });
+			try {
+				tui.start();
+				await term.waitForRender();
+				// Hook editor mounts and takes temporary-chrome ownership once.
+				editor.height = 3;
+				tui.setTemporaryBottomChrome(true);
+				tui.requestRender();
+				await term.waitForRender();
+				// Ctrl+G external-editor handoff suspends and restarts the TUI while
+				// the hook editor stays mounted; no component reasserts ownership.
+				tui.suspend();
+				await term.flush();
+				tui.start();
+				await term.waitForRender();
+				// Later multiline growth after the restart repaint saturates the screen.
+				editor.height = 30;
+				tui.requestRender();
+				await term.waitForRender();
+				const grownLines = term.getScrollBuffer().map(line => Bun.stripANSI(line).trimEnd());
+				expect(grownLines.slice(0, -term.rows).filter(line => line.startsWith("[hook-editor-"))).toEqual([]);
+				editor.height = 2;
+				tui.setTemporaryBottomChrome(false);
+				tui.requestRender();
+				await term.waitForRender();
+				const lines = term.getScrollBuffer().map(line => Bun.stripANSI(line).trimEnd());
+				expectMarkersOnceInOrder(lines, expected);
+				const history = lines.slice(0, -term.rows);
+				expect(history.filter(line => line.startsWith("[hook-editor-"))).toEqual([]);
+				expect(lines.filter(line => line.startsWith("[hook-editor-"))).toEqual([
+					"[hook-editor-0]",
+					"[hook-editor-1]",
+				]);
+			} finally {
+				if (tui.isRunning) tui.stop();
+			}
+		}
+	});
+});

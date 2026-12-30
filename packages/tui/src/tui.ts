@@ -1675,6 +1675,9 @@ export class TUI extends Container {
 	// Neither is a new turn whose rows should be appended to native history.
 	#inspectionSource: { output: ViewportOutputSource; kind: "tools" | "suffix" } | undefined;
 	#paintedOutputSource: ViewportOutputSource | null = null;
+	// True when #latestRenderedLines was actually painted, even if its output
+	// source has since advanced ahead of the queued frame.
+	#latestRenderedFramePainted = false;
 	#latestRenderedPlacementOwners = new Map<string, KittyPlacementOwner>();
 	#kittyPlacementSpans: KittyPlacementSpan[] = [];
 	#latestRaw: string[] = [];
@@ -2586,6 +2589,7 @@ export class TUI extends Container {
 		this.#latestBodyRows = 0;
 		this.#inspectionSource = undefined;
 		this.#paintedOutputSource = null;
+		this.#latestRenderedFramePainted = false;
 		this.#transcriptIdentityResetPending = true;
 		this.#manualOutputNotice = false;
 		this.#paintedManualOutputNotice = false;
@@ -3129,6 +3133,7 @@ export class TUI extends Container {
 					this.#foldedHistory = undefined;
 				}
 				this.#paintedOutputSource = this.#viewportOutputSource;
+				this.#latestRenderedFramePainted = true;
 				this.#latestRenderedFrontierSpacerLineCount = liveFrontierSpacerLineCount;
 				if (
 					!this.#inspectionSource &&
@@ -4408,10 +4413,12 @@ export class TUI extends Container {
 		this.#latestRawAnchorProvenance = undefined;
 		this.#liveAdmissionRows = [];
 		this.#liveOverlapEnd = 0;
-		this.#temporaryBottomChromeBaseLineCount = undefined;
-		this.#temporaryBottomChromeRequested = false;
-		this.#temporaryBottomChromeExtraLines = 0;
-		this.#temporaryBottomChromeReset = false;
+		if (!temporary) {
+			this.#temporaryBottomChromeBaseLineCount = undefined;
+			this.#temporaryBottomChromeRequested = false;
+			this.#temporaryBottomChromeExtraLines = 0;
+			this.#temporaryBottomChromeReset = false;
+		}
 		this.#archivedMasks = [];
 		this.#layoutSpareRaw = null;
 		this.#layoutSpareRendered = null;
@@ -4448,6 +4455,7 @@ export class TUI extends Container {
 		this.#latestBodyRows = 0;
 		this.#inspectionSource = undefined;
 		this.#paintedOutputSource = null;
+		this.#latestRenderedFramePainted = false;
 		this.#manualFrontierSpacerLineCount = 0;
 		this.#resizeRenderQueued = false;
 		this.#resizeRenderMutationQueued = false;
@@ -7741,6 +7749,7 @@ export class TUI extends Container {
 
 	#refreshPaintedLiveViewportObservation(height: number): void {
 		this.#paintedOutputSource = this.#viewportOutputSource;
+		this.#latestRenderedFramePainted = true;
 		const selectableStart = Math.max(this.#leadingToolRows, this.#liveOverlapEnd);
 		this.#liveCommittedRowsMeta = {
 			viewportTop: this.#viewportTopRow,
@@ -8891,6 +8900,12 @@ export class TUI extends Container {
 			newLines.length - (bodyStart + leading + (anchoredBody?.length ?? 0)) - frontierSpacerLineCount,
 		);
 		const hasBottomChrome = hasStickySuffix && pinnedChildIndex < this.children.length - 1;
+		const paintedSourcePending =
+			this.#paintedOutputSource === this.#viewportOutputSource ||
+			(this.#latestRenderedFramePainted &&
+				this.#paintedOutputSource !== null &&
+				this.#viewportOutputSource !== null &&
+				this.#paintedOutputSource.identity === this.#viewportOutputSource.identity);
 		const chromeBaselineCaptured =
 			hasBottomChrome &&
 			!initialRender &&
@@ -8901,7 +8916,7 @@ export class TUI extends Container {
 			this.#manualViewportTop === undefined &&
 			anchoredBody !== undefined &&
 			this.#viewportOutputSource !== undefined &&
-			this.#paintedOutputSource === this.#viewportOutputSource &&
+			paintedSourcePending &&
 			nextTailLineCount > previousTailLineCount;
 		let chromeOverlayActive = false;
 		let chromeOverlayExited = false;
@@ -8934,6 +8949,7 @@ export class TUI extends Container {
 		const previousRawFrame = this.#latestRaw;
 		const previousRenderedLength = previousLogicalFrame.length;
 		this.#latestRenderedLines = newLines;
+		this.#latestRenderedFramePainted = false;
 		this.#latestRenderedTranscriptLineCount = nextTranscriptLineCount;
 		this.#latestRenderedSuffixLineCount = nextSuffixLineCount;
 		const latestPreviewStart = preview?.start ?? transcriptPreviewStart;
