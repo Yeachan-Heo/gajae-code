@@ -181,7 +181,7 @@ import {
 } from "./managed-task-dag";
 import { reconcileRunningManagedVerification, verifyManagedTaskAttempt } from "./managed-task-verification";
 import { createMasterCapabilityVerifier, readEndpoint } from "./master-capability";
-import { verifyParentCapability } from "./parent-capability";
+import { UnsupportedProjectPluginPolicyError, verifyParentCapability } from "./parent-capability";
 import { type BrokerConnectionIdentity, type ParentConnectionLease, ParentConnections } from "./parent-connections";
 import {
 	isProcessIncarnation,
@@ -2568,7 +2568,8 @@ export class Broker {
 			)
 				return error("not_owned", "Parent and child must use the same persisted authentication profile.");
 			parent = { connection: connection!, lease: authorized.lease, context: authorized.host.context };
-		} catch {
+		} catch (cause) {
+			if (cause instanceof UnsupportedProjectPluginPolicyError) return error("unavailable", cause.message);
 			return error(
 				"not_owned",
 				"Parent connection or inherited context was denied. Re-enroll a live parent using persisted auth login without runtime keys, selectors or client-backed tools.",
@@ -2654,7 +2655,8 @@ export class Broker {
 			)
 				return error("not_owned", "Parent and child must use the same persisted authentication profile.");
 			parent = { connection: connection!, lease: authorized.lease, context: authorized.host.context };
-		} catch {
+		} catch (cause) {
+			if (cause instanceof UnsupportedProjectPluginPolicyError) return error("unavailable", cause.message);
 			return error(
 				"not_owned",
 				"Parent connection or inherited context was denied. Re-enroll a live parent using persisted auth login without runtime keys, selectors or client-backed tools.",
@@ -3960,7 +3962,7 @@ export class Broker {
 		// ambiguous, never an ordinary pre-effect failure.
 		let launchedProof: SpawnSubstrateProof | undefined;
 		let pinnedRegistration: SpawnHostRegistration | undefined;
-		let contextInstallationPending = false;
+		let contextInstallFailure: string | undefined;
 		let hostStorageProbeCleanup: (() => void) | undefined;
 		try {
 			if (current.state === "prepared") {
@@ -4489,7 +4491,8 @@ export class Broker {
 				pinnedRegistration = registration.registration;
 				if (admission.parent) {
 					const { lease, connection, context } = admission.parent;
-					contextInstallationPending = true;
+					contextInstallFailure =
+						"Inherited child context was not installed. Update host support for inherited_context_install_v2 and retry with a live parent using persisted auth.";
 					lease.assertCurrent(connection);
 					const authorityKey = await getSecureLocalAuthority(this.settings.agentDir);
 					const binding = { childId: prep.childId, leaseId: lease.id, grantEpoch: lease.epoch };
@@ -4499,7 +4502,8 @@ export class Broker {
 						pinned: pinnedRegistration,
 						frameWithCapabilities: (id, _row, capabilities) => {
 							if (context.disableProjectPlugins && !capabilities.has(INHERITED_PROJECT_PLUGIN_POLICY)) {
-								throw new Error("Unsupported inherited project plugin policy");
+								contextInstallFailure = `Inherited child context was not installed. Update the child host to support ${INHERITED_PROJECT_PLUGIN_POLICY}.`;
+								throw new Error(contextInstallFailure);
 							}
 							const childContext = inheritedContextForVersion(
 								{
@@ -4519,7 +4523,7 @@ export class Broker {
 					});
 					lease.assertCurrent(connection);
 					if (installed.frame?.ok !== true) throw new Error("Inherited child context installation was denied.");
-					contextInstallationPending = false;
+					contextInstallFailure = undefined;
 				}
 				// Taken now, while the registration is fresh, so attribution never depends
 				// on where a symlinked spelling points later.
@@ -4785,9 +4789,7 @@ export class Broker {
 					const failure: SpawnSubstrateFailure = {
 						substrateKind: launchedProof?.substrateKind ?? "headless",
 						code: "child_registration_failed",
-						message: contextInstallationPending
-							? "Inherited child context was not installed. Update host support for inherited_context_install_v2 and retry with a live parent using persisted auth."
-							: "session.spawn child host failed before registration",
+						message: contextInstallFailure ?? "session.spawn child host failed before registration",
 					};
 					try {
 						await store.persistTransition(lifecycleIdentity, {

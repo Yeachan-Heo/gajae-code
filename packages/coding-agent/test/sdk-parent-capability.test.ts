@@ -351,12 +351,12 @@ describe("private live parent enrollment", () => {
 		for (const negotiated of [[], [INHERITED_CONTEXT_INSTALL_V2]] as const) {
 			const legacy = await fixture(true, negotiated, true);
 			try {
-				expect(
-					await verifyParentCapability(legacy.index, {
+				await expect(
+					verifyParentCapability(legacy.index, {
 						...legacy.input,
 						contextRequired: true,
 					}),
-				).toBeUndefined();
+				).rejects.toThrow("unsupported_project_plugin_policy");
 				const result = legacy.responses.find(frame => frame.type === "parent_capability_verify_result");
 				expect(result).toMatchObject({ ok: false, error: "unsupported_project_plugin_policy" });
 				expect("context" in result!).toBe(false);

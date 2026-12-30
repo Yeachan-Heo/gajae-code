@@ -52,6 +52,12 @@ export class ParentCapabilityUnsupportedError extends Error {
 	}
 }
 
+export class UnsupportedProjectPluginPolicyError extends Error {
+	constructor() {
+		super(`unsupported_project_plugin_policy: update the broker to support ${INHERITED_PROJECT_PLUGIN_POLICY}.`);
+	}
+}
+
 export interface ParentCapabilityGrant {
 	readonly epoch: string;
 	readonly capability: string;
@@ -213,6 +219,15 @@ async function challengeHost(
 					);
 					socket?.send(JSON.stringify({ type: "parent_capability_verify", id: input.nonce, ...input }));
 				} else if (sent && frame.type === "parent_capability_verify_result") {
+					if (
+						input.contextRequired === true &&
+						frame.id === input.nonce &&
+						frame.ok === false &&
+						frame.error === "unsupported_project_plugin_policy"
+					) {
+						result.reject(new UnsupportedProjectPluginPolicyError());
+						return;
+					}
 					result.resolve(
 						frame.id === input.nonce &&
 							frame.ok === true &&
@@ -234,7 +249,8 @@ async function challengeHost(
 		});
 		return await result.promise;
 	} catch (error) {
-		if (error instanceof ParentCapabilityUnsupportedError) throw error;
+		if (error instanceof ParentCapabilityUnsupportedError || error instanceof UnsupportedProjectPluginPolicyError)
+			throw error;
 		return undefined;
 	} finally {
 		clearTimeout(timer);
@@ -277,7 +293,8 @@ export async function verifyParentCapability(
 			...(allowed.context ? { context: allowed.context } : {}),
 		};
 	} catch (error) {
-		if (error instanceof ParentCapabilityUnsupportedError) throw error;
+		if (error instanceof ParentCapabilityUnsupportedError || error instanceof UnsupportedProjectPluginPolicyError)
+			throw error;
 		return undefined;
 	}
 }
