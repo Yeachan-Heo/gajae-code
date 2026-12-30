@@ -110,6 +110,7 @@ async function launch(
 	options: {
 		projectTerminal?: (event: AgentSessionEvent) => AgentSessionEvent | undefined;
 		handledInput?: boolean;
+		extensionSource?: string;
 		followUpMode?: "all" | "one-at-a-time";
 	} = {},
 ) {
@@ -118,9 +119,11 @@ async function launch(
 	const cwd = path.join(directory, "project");
 	await fs.mkdir(cwd);
 	await setModelPresetRegistryDisabled({ agentDir: path.join(dataDir, "agent"), disabled: true });
-	const extensionPath = path.join(directory, "handled-input.ts");
-	if (options.handledInput)
-		await Bun.write(extensionPath, 'export default api => { api.on("input", async () => ({ handled: true })); };\n');
+	const extensionSource =
+		options.extensionSource ??
+		(options.handledInput ? 'export default api => { api.on("input", async () => ({ handled: true })); };\n' : undefined);
+	const extensionPath = path.join(directory, "fixture-extension.ts");
+	if (extensionSource) await Bun.write(extensionPath, extensionSource);
 	const frames: DesktopFrame[] = [];
 	const terminals: AgentSessionEvent[] = [];
 	const launchedAt = performance.now();
@@ -227,8 +230,8 @@ async function launch(
 				});
 			});
 			const eventBus = new EventBus();
-			const extensionsResult = await loadExtensions(options.handledInput ? [extensionPath] : [], cwd, eventBus);
-			const runner = options.handledInput
+			const extensionsResult = await loadExtensions(extensionSource ? [extensionPath] : [], cwd, eventBus);
+			const runner = extensionSource
 				? new ExtensionRunner(
 						extensionsResult.extensions,
 						extensionsResult.runtime,
@@ -663,6 +666,91 @@ test("accepted-only work, extension-handled input, pure builtins and retry boole
 	await plain.call("prompt", { sessionId: plain.session.id, text: "accepted only" });
 	expect((await plain.snapshot()).deliveries.at(-1)?.disposition).toBe("unknown");
 	expect(plain.completions()).toEqual([]);
+});
+
+test("successful extension slash command completes delivery without a regular turn or replay", async () => {
+	const h = await launch({
+		extensionSource: `
+			export default api => {
+				let invocations = 0;
+				api.registerCommand("release-check", {
+					description: "Write a local release check report",
+					handler: async (args, ctx) => {
+						invocations++;
+						await Bun.write(ctx.cwd + "/command-result.json", JSON.stringify({ invocations, args, cwd: ctx.cwd }));
+					},
+				});
+			};
+		`,
+	});
+	const result = await h.call(
+		"prompt",
+		{ sessionId: h.session.id, text: "/release-check --dry-run" },
+		"extension-command-success",
+	);
+	expect(result).toBeNull();
+	expect(await Bun.file(path.join(h.project.path, "command-result.json")).json()).toEqual({
+		invocations: 1,
+		args: "--dry-run",
+		cwd: h.project.path,
+	});
+	expect(h.streamCount()).toBe(0);
+	expect(h.terminals).toEqual([]);
+	expect(h.completions()).toEqual([]);
+	const history = await h.call<{ total: number; messages: unknown[] }>("history.get", { sessionId: h.session.id });
+	expect(history.total).toBe(0);
+	expect(history.messages).toEqual([]);
+	const receipt = (await h.snapshot()).deliveries.find(delivery => delivery.id === "extension-command-success");
+	expect(receipt).toEqual({
+		id: "extension-command-success",
+		sessionId: h.session.id,
+		disposition: "completed",
+	});
+});
+
+test("caught extension slash command error fails delivery without a regular turn or replay", async () => {
+	const h = await launch({
+		extensionSource: `
+			export default api => {
+				let invocations = 0;
+				api.registerCommand("release-fail", {
+					description: "Fail a local release check",
+					handler: async (args, ctx) => {
+						invocations++;
+						await Bun.write(ctx.cwd + "/command-result.json", JSON.stringify({ invocations, args, cwd: ctx.cwd }));
+						throw new Error("release check exploded");
+					},
+				});
+			};
+		`,
+	});
+	const outcome = await observe(
+		h.call(
+			"prompt",
+			{ sessionId: h.session.id, text: "/release-fail --force" },
+			"extension-command-failure",
+		),
+	);
+	expect(outcome.ok).toBe(false);
+	if (!outcome.ok) expect((outcome.error as Error).message).toBe("Local command failed");
+	expect(await Bun.file(path.join(h.project.path, "command-result.json")).json()).toEqual({
+		invocations: 1,
+		args: "--force",
+		cwd: h.project.path,
+	});
+	expect(h.streamCount()).toBe(0);
+	expect(h.terminals).toEqual([]);
+	expect(h.completions()).toEqual([]);
+	const history = await h.call<{ total: number; messages: unknown[] }>("history.get", { sessionId: h.session.id });
+	expect(history.total).toBe(0);
+	expect(history.messages).toEqual([]);
+	const receipt = (await h.snapshot()).deliveries.find(delivery => delivery.id === "extension-command-failure");
+	expect(receipt).toEqual({
+		id: "extension-command-failure",
+		sessionId: h.session.id,
+		disposition: "failed",
+		error: "Local command failed",
+	});
 });
 
 for (const state of ["generation", "transitioning", "disposed", "session-identity", "cwd"] as const) {

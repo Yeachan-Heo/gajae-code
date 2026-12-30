@@ -3,16 +3,16 @@ import {
 	AuthorizationBrokerManagedError,
 	AuthorizationKeyRejectedError,
 	type AuthorizationProviderStatus,
-	type ProviderEndpointState,
+	type ProviderCatalogStatus,
 	ProviderSetupError,
 	type ProviderSetupErrorCode,
 } from "@gajae-code/coding-agent/sdk";
-import type { DesktopAuthErrorCode, DesktopCatalogStatus } from "../src/protocol";
+import type { DesktopAuthErrorCode } from "../src/protocol";
 import {
-	keyRequiredBeforeAnyRequest,
 	listsProvider,
 	ProviderRequestFailure,
 	projectAuthProvider,
+	projectSetupSaved,
 	providerRequestFailure,
 } from "../src/provider-auth";
 
@@ -77,37 +77,28 @@ describe("providerRequestFailure", () => {
 	});
 });
 
-describe("keyRequiredBeforeAnyRequest", () => {
-	const after = (catalogStatus: DesktopCatalogStatus, keyless: boolean | undefined, configured: boolean | undefined) =>
-		keyRequiredBeforeAnyRequest(
-			{ provider: "vllm", catalogRefreshed: false, catalogStatus },
+describe("projectSetupSaved", () => {
+	const status = (catalogStatus: ProviderCatalogStatus, keyRequiredBeforeRequest?: true) =>
+		projectSetupSaved(
 			{
 				provider: "vllm",
-				fields: [],
-				values: {},
-				source: {},
-				...(keyless === undefined ? {} : { keyless }),
-			} as ProviderEndpointState,
-			(configured === undefined ? undefined : { provider: "vllm", configured }) as
-				| AuthorizationProviderStatus
-				| undefined,
+				saved: true,
+				catalogRefreshed: false,
+				catalogStatus,
+				...(keyRequiredBeforeRequest ? { keyRequiredBeforeRequest } : {}),
+			},
+			true,
 		).catalogStatus;
 
-	test("a save that asked no server because no key is in effect needs a key, under either SDK status", () => {
-		expect(after("unreachable", false, false)).toBe("key_required");
-		expect(after("unauthenticated", false, false)).toBe("key_required");
+	test("a save that requested nothing for want of a key needs a key, under either SDK status", () => {
+		expect(status("unreachable", true)).toBe("key_required");
+		expect(status("unauthenticated", true)).toBe("key_required");
 	});
 
-	test("a status that came from a real request stands", () => {
-		// A key is in effect, so the server was asked: it refused the key, or did not answer.
-		expect(after("unauthenticated", false, true)).toBe("unauthenticated");
-		expect(after("unreachable", false, true)).toBe("unreachable");
-		// Asked without a key (a local address), or a provider with no keyless rule at all.
-		expect(after("unauthenticated", true, false)).toBe("unauthenticated");
-		expect(after("unreachable", undefined, false)).toBe("unreachable");
-		// The provider list could not be read: nothing is known about its credential.
-		expect(after("unauthenticated", false, undefined)).toBe("unauthenticated");
-		expect(after("empty", false, false)).toBe("empty");
+	test("an absent keyRequiredBeforeRequest leaves the SDK's status standing", () => {
+		expect(status("unreachable")).toBe("unreachable");
+		expect(status("unauthenticated")).toBe("unauthenticated");
+		expect(status("empty")).toBe("empty");
 	});
 });
 

@@ -10,7 +10,6 @@ import {
 	isExactCustomProviderId,
 	nameProviders,
 	normalizeApiKeyDraft,
-	onThisComputer,
 	type ProviderGroups,
 	projectProviders,
 	providerMethods,
@@ -18,8 +17,6 @@ import {
 	searchProviders,
 	settledCatalogAnswer,
 	shouldShowProviderOnboarding,
-	urlSuffix,
-	validEndpointUrl,
 	visibleFlow,
 } from "../src/provider-status";
 
@@ -209,7 +206,7 @@ describe("provider status projection", () => {
 		expect(providerMethods(provider("ollama", { methods: local }))).toEqual(local);
 	});
 
-	test("derives a custom provider id and accepts only http(s) endpoint addresses", () => {
+	test("derives a custom provider id and keeps an SDK-valid id exactly", () => {
 		expect(customProviderId("  My Company Gateway!  ")).toBe("my-company-gateway");
 		expect(customProviderId("Café LLM")).toBe("cafe-llm");
 		expect(customProviderId("한국어")).toBe("");
@@ -230,16 +227,6 @@ describe("provider status projection", () => {
 			expect(isExactCustomProviderId(typed)).toBe(false);
 			expect(customProviderId(typed)).toBe(id);
 		}
-		for (const ok of ["https://llm.example.com/v1", "http://127.0.0.1:11434"])
-			expect(validEndpointUrl(ok)).toBe(true);
-		for (const bad of ["llm.example.com", "ftp://x.example", "https://user:pw@x.example", ""])
-			expect(validEndpointUrl(bad)).toBe(false);
-		// The SDK refuses a query or a fragment in an endpoint, so the form names them before sending.
-		expect(urlSuffix("https://llm.example.com/v1?tenant=a")).toBe("query");
-		expect(urlSuffix("https://llm.example.com/v1?")).toBe("query");
-		expect(urlSuffix("https://llm.example.com/v1#models")).toBe("fragment");
-		expect(urlSuffix("https://llm.example.com/v1#")).toBe("fragment");
-		expect(urlSuffix("https://llm.example.com/v1")).toBeUndefined();
 	});
 
 	test("keeps a submitted custom provider as a draft without its key", () => {
@@ -281,23 +268,6 @@ describe("provider status projection", () => {
 		]);
 		const named = nameProviders([provider("qa-local"), provider("anthropic", { name: "Anthropic" })], typed);
 		expect(named.map(item => item.name)).toEqual(["QA Local", "Anthropic"]);
-	});
-
-	test("treats localhost names and loopback addresses as this computer", () => {
-		for (const host of ["localhost", "LOCALHOST.", "ollama.localhost", "127.0.0.1", "127.1.2.3", "[::1]"])
-			expect(onThisComputer(host)).toBe(true);
-		for (const host of ["localhost.example.com", "128.0.0.1", "192.168.1.10", "127.0.0.256", "[::2]", "example"])
-			expect(onThisComputer(host)).toBe(false);
-		// IPv4-mapped loopback, as the URL parser writes it; any other mapped address is remote.
-		for (const url of ["http://[::ffff:127.0.0.1]:8080", "http://[::ffff:127.9.8.7]", "http://[0:0:0:0:0:0:0:1]"])
-			expect(onThisComputer(new URL(url).hostname)).toBe(true);
-		for (const url of [
-			"http://[::ffff:10.0.0.1]",
-			"http://[::ffff:128.0.0.1]",
-			"http://[::127.0.0.1]",
-			"http://[1::1]",
-		])
-			expect(onThisComputer(new URL(url).hostname)).toBe(false);
 	});
 
 	test("normalizes API key drafts with the SDK's storage rule", () => {

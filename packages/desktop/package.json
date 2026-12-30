@@ -17,6 +17,7 @@
     "fmt": "biome format --write src test"
   },
   "dependencies": {
+    "@gajae-code/ai": "workspace:*",
     "@gajae-code/desktop-host": "workspace:*",
     "@tauri-apps/api": "^2.0.0",
     "entities": "catalog:",

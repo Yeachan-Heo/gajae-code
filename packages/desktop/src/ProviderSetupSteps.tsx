@@ -1,3 +1,4 @@
+import { isDirectLoopbackUrlHostname, urlSuffix, validEndpointUrl } from "@gajae-code/ai/utils/provider-input";
 import type {
 	DesktopCustomProviderInput,
 	DesktopPresetAddInput,
@@ -13,12 +14,9 @@ import {
 	customProviderId,
 	isExactCustomProviderId,
 	type OpenAiApiFormat,
-	onThisComputer,
 	type ProviderCustomState,
 	type ProviderImportState,
 	type ProviderPresetsState,
-	urlSuffix,
-	validEndpointUrl,
 } from "./provider-status";
 
 const originNames: [prefix: string, name: MessageKey][] = [
@@ -184,7 +182,7 @@ export function ImportStep({
 export function serverAddressAllowed(value: string): boolean {
 	if (!validEndpointUrl(value) || urlSuffix(value)) return false;
 	const url = new URL(value.trim());
-	return url.protocol === "https:" || onThisComputer(url.hostname);
+	return url.protocol === "https:" || isDirectLoopbackUrlHostname(url.hostname);
 }
 
 /**

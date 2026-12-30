@@ -176,31 +176,15 @@ export function projectEndpoint(value: ProviderEndpointState): DesktopProviderEn
 	};
 }
 
-/**
- * The SDK requests nothing from a server that takes a key only off this computer (vLLM, SGLang)
- * until a key resolves for the saved address. It reports that save as `unreachable`, or as
- * `unauthenticated` where it names the missing key itself. Either is `key_required` here: the
- * endpoint is read back as not keyless (`keyless: false`) and no credential is in effect for it, so
- * no server was asked and no key was refused. With a credential in effect both statuses stand.
- */
-export function keyRequiredBeforeAnyRequest(
-	saved: DesktopProviderSetupResult,
-	endpoint: ProviderEndpointState,
-	status: AuthorizationProviderStatus | undefined,
-): DesktopProviderSetupResult {
-	const unasked = saved.catalogStatus === "unreachable" || saved.catalogStatus === "unauthenticated";
-	return unasked && endpoint.keyless === false && status?.configured === false
-		? { ...saved, catalogStatus: "key_required" }
-		: saved;
-}
-
 export function projectSetupSaved(value: ProviderSetupSaved, catalogRefreshed: boolean): DesktopProviderSetupResult {
-	// The SDK's reason wins: it says why the provider's own list is missing. Without one, a false
-	// result means the app's model lists failed to refresh after the save.
+	// The SDK's reason wins: it says why the provider's own list is missing, and flags when nothing
+	// was requested for want of a key. Without either, a false result means the app's model lists
+	// failed to refresh after the save.
+	const status = value.keyRequiredBeforeRequest ? "key_required" : value.catalogStatus;
 	return {
 		provider: value.provider,
 		catalogRefreshed: value.catalogRefreshed && catalogRefreshed,
-		...(!value.catalogRefreshed && value.catalogStatus ? { catalogStatus: value.catalogStatus } : {}),
+		...(!value.catalogRefreshed && status ? { catalogStatus: status } : {}),
 		...(value.credential ? { credential: value.credential } : {}),
 		...(value.shadowedBy ? { shadowedBy: value.shadowedBy } : {}),
 	};

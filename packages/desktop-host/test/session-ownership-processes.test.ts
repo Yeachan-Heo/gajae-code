@@ -399,6 +399,69 @@ describe.if(ownershipPeersSupported)("the app and a terminal on one session", ()
 		});
 	}, 60_000);
 
+	test.each(["held", "released"] as const)(
+		"a fork of a %s conversation refuses a transcript replaced at its path by another identity",
+		async state => {
+			const h = await fixture();
+			if (state === "held") {
+				await h.restart();
+				await holdInTerminal(h.sdkSessionId);
+				await h.call("session.select", { sessionId: h.session.id });
+			} else {
+				const released = await h.call<{ released: boolean }>("session.release", {
+					sessionId: h.session.id,
+				});
+				expect(released.released).toBe(true);
+			}
+			expect(h.snapshot().sessions.find(session => session.id === h.session.id)?.connection?.state).toBe(state);
+
+			const catalogPath = path.join(path.dirname(h.agentDir), "catalog.json");
+			const beforeCatalog = (await Bun.file(catalogPath).json()) as {
+				sessions: Array<{ id: string; file?: string; scope?: string; sessionId?: string }>;
+			};
+			const original = beforeCatalog.sessions.find(row => row.id === h.session.id)!;
+			expect(original.sessionId).toBe(h.sdkSessionId);
+
+			// A different, valid transcript now holds the bytes at this conversation's recorded path.
+			const replacementDirectory = path.join(path.dirname(h.agentDir), "replacement");
+			const replacement = SessionManager.create(h.projectDir, replacementDirectory);
+			replacement.appendMessage({
+				role: "user",
+				content: [{ type: "text", text: "replacement turn" }],
+				timestamp: Date.now(),
+			});
+			await replacement.ensureOnDisk();
+			await replacement.flush();
+			const replacementId = replacement.getSessionId();
+			const replacementBytes = await Bun.file(replacement.getSessionFile()!).text();
+			await replacement.close();
+			expect(replacementId).not.toBe(h.sdkSessionId);
+			await Bun.write(h.file, replacementBytes);
+
+			const from = h.frames.length;
+			const refused = await h.request("session.fork", { sessionId: h.session.id });
+			expect(refused.ok).toBe(false);
+			// No fork was published: no child row, live session frame or snapshot escaped.
+			const childFrames = h.frames.slice(from).filter(frame =>
+				frame.type === "session"
+					? frame.session.id !== h.session.id
+					: frame.type === "snapshot" &&
+					  frame.snapshot.sessions.some(session => session.id !== h.session.id),
+			);
+			expect(childFrames).toEqual([]);
+			expect(h.snapshot().sessions.map(session => session.id)).toEqual([h.session.id]);
+			const afterCatalog = (await Bun.file(catalogPath).json()) as {
+				sessions: Array<{ id: string; file?: string; scope?: string; sessionId?: string }>;
+			};
+			expect(afterCatalog.sessions.map(row => row.id)).toEqual(beforeCatalog.sessions.map(row => row.id));
+			expect(afterCatalog.sessions.find(row => row.id === h.session.id)).toEqual(original);
+			// The replacement transcript at the path was left exactly as it was.
+			expect(await Bun.file(h.file).text()).toBe(replacementBytes);
+			expect(h.snapshot().sessions.find(session => session.id === h.session.id)?.connection?.state).toBe(state);
+		},
+		60_000,
+	);
+
 	test("Continue here is offered only for a broker-launched host, and closes it between turns", async () => {
 		const h = await fixture();
 		await h.restart();

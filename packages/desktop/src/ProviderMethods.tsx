@@ -1,3 +1,4 @@
+import { urlSuffix, validEndpointUrl } from "@gajae-code/ai/utils/provider-input";
 import type {
 	DesktopAuthAccount,
 	DesktopAuthErrorCode,
@@ -8,13 +9,7 @@ import { Eye, EyeOff, TriangleAlert } from "lucide-react";
 import { type InputHTMLAttributes, type ReactNode, type RefObject, useEffect, useId, useRef, useState } from "react";
 import { Button, ErrorBanner } from "./components";
 import { type MessageKey, t } from "./i18n";
-import {
-	type ProviderAccountsState,
-	type ProviderEndpointState,
-	type ProviderRow,
-	urlSuffix,
-	validEndpointUrl,
-} from "./provider-status";
+import { type ProviderAccountsState, type ProviderEndpointState, type ProviderRow } from "./provider-status";
 
 const errorWords: Record<DesktopAuthErrorCode, MessageKey> = {
 	invalid_key: "providers.errorInvalidKey",

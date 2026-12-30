@@ -35,6 +35,17 @@ const toggle: Model = {
 	thinking: { mode: "effort", minLevel: Effort.High, maxLevel: Effort.High },
 };
 const alwaysOn: Model = { ...toggle, id: "MiniMax-M2.7", thinking: undefined };
+const noOff: Model = {
+	...reasoning,
+	id: "no-off",
+	thinking: {
+		mode: "budget",
+		minLevel: Effort.Low,
+		maxLevel: Effort.Max,
+		levels: [Effort.Low, Effort.High, Effort.Max],
+		supportsOff: false,
+	},
+};
 
 describe("desktop public model capability mapping", () => {
 	test("keeps discrete public effort membership and detached wire metadata", () => {
@@ -121,6 +132,21 @@ describe("desktop public model capability mapping", () => {
 		expect(validateModelThinking(toggle, "high")).toBe(Effort.High);
 		for (const value of ["off", "low", "high", "inherit"])
 			expect(() => validateModelThinking(alwaysOn, value)).toThrow("Unsupported thinking level");
+	});
+
+	test("supportsOff:false models omit Off and reject it for sessions and models", () => {
+		const session = { model: noOff, thinkingLevel: Effort.Low, getThinkingScopeForControl: () => "session" as const };
+		const expected: Effort[] = [Effort.Low, Effort.High, Effort.Max];
+		expect(projectDesktopModel(noOff).thinking).toEqual({
+			mode: "budget",
+			options: expected.map(level => projectDesktopThinkingOption(level)),
+		});
+		expect(projectDesktopThinking(session)).toMatchObject({ available: true });
+		expect(projectDesktopThinking(session).options.map(option => option.value)).toEqual(expected);
+		expect(() => validateSessionThinking(session, "off")).toThrow("Unsupported thinking level");
+		expect(() => validateModelThinking(noOff, "off")).toThrow("Unsupported thinking level");
+		expect(validateSessionThinking(session, "high")).toBe(Effort.High);
+		expect(validateModelThinking(noOff, "max")).toBe(Effort.Max);
 	});
 
 	test("malformed capability metadata fails closed rather than guessing levels", () => {

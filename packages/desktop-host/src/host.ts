@@ -48,6 +48,7 @@ import {
 	ProviderSetupControls,
 	probeSessionOwners,
 	type QueuedInputSubmission,
+	readEmbeddedSessionMetadata,
 	readEmbeddedTranscriptHistory,
 	readEmbeddedTranscriptTail,
 	resolveManagedSessionScope,
@@ -72,7 +73,6 @@ import {
 	setSessionOwnershipNoticeSink,
 	validateEmbeddedConfigPatch,
 } from "@gajae-code/coding-agent/sdk";
-import { readSessionMetadata } from "@gajae-code/coding-agent/sdk/session-readonly/metadata";
 import { getAgentDir, getSessionsDir, logger, pathIdentityKey, setAgentDir } from "@gajae-code/utils";
 import { createDesktopActivityController, type DesktopActivityController } from "./activity-controls";
 import type {
@@ -152,7 +152,6 @@ import { MAX_FRAME_BYTES, PROTOCOL_VERSION } from "./protocol";
 import {
 	isAccountRemoved,
 	isProviderStatusList,
-	keyRequiredBeforeAnyRequest,
 	listsProvider,
 	ProviderRequestFailure,
 	projectAccountRemoved,
@@ -1485,18 +1484,7 @@ export class DesktopHost {
 				case "provider.endpoint.set": {
 					const result = await setup.execute(method, { ...params });
 					if (Array.isArray(result) || !("saved" in result)) throw new Error("Invalid provider setup response");
-					const saved = projectSetupSaved(result, await refreshed());
-					const unasked = saved.catalogStatus === "unreachable" || saved.catalogStatus === "unauthenticated";
-					if (method !== "provider.endpoint.set" || !unasked) return saved;
-					// The save stands whatever these reads say: a failed one leaves the SDK's reason.
-					try {
-						const endpoint = await setup.execute("provider.endpoint.get", { provider: saved.provider });
-						if (Array.isArray(endpoint) || !("values" in endpoint)) return saved;
-						const status = (await this.#authorizationProviders()).find(item => item.provider === saved.provider);
-						return keyRequiredBeforeAnyRequest(saved, endpoint, status);
-					} catch {
-						return saved;
-					}
+					return projectSetupSaved(result, await refreshed());
 				}
 			}
 		} catch (error) {
@@ -2064,7 +2052,7 @@ export class DesktopHost {
 		if (!project || project.closed || !file || this.#hasPendingDeletion(row)) return;
 		const stamp = await this.#transcriptFingerprint(file, scope);
 		if (!stamp || stamp === this.#heldTitleStamp.get(refusal)) return;
-		const [match] = await readSessionMetadata([this.#sessionPath(file, scope)]);
+		const match = await readEmbeddedSessionMetadata(this.#sessionPath(file, scope));
 		if (!match?.cwd || match.id !== refusal.sessionId || pathIdentityKey(match.cwd) !== pathIdentityKey(project.path))
 			return;
 		if (
@@ -3236,9 +3224,19 @@ export class DesktopHost {
 	async #forkCopy(
 		source: SavedSession,
 		sourceFile: string,
-		assertSource: () => void,
+		assertOwner: () => void,
 		entryId?: string,
 	): Promise<DesktopForkResult> {
+		const expectedSourceSessionId = this.#transcriptIdentity(source);
+		if (!expectedSourceSessionId) throw new Error("Source session changed while forking");
+		const { file, scope, projectId } = source;
+		const assertSource = () => {
+			assertOwner();
+			if (source.file !== file || source.scope !== scope || source.projectId !== projectId ||
+				this.#transcriptIdentity(source) !== expectedSourceSessionId)
+				throw new Error("Source session changed while forking");
+		};
+		assertSource();
 		const project = this.#catalog.projects.find(item => item.id === source.projectId)!;
 		const directory = await this.#sessionDirectory(project.path, source);
 		if (source.scope !== "managed") await fs.mkdir(directory, { recursive: true, mode: 0o700 });
@@ -3291,8 +3289,10 @@ export class DesktopHost {
 			if (receipt.sessionId === releasedAncestor && this.#unrelease(releasedAncestor)) await this.#save();
 		};
 		try {
+			assertSource();
 			manager = await forkEmbeddedSession({
 				file: sourceFile,
+				expectedSourceSessionId,
 				cwd: project.path,
 				owner: APP_OWNER,
 				...(source.scope === "managed" ? { agentDir: this.agentDir, managed: true as const } : { directory }),
@@ -4069,10 +4069,15 @@ export class DesktopHost {
 			});
 		});
 		let journalFailed = false;
+		let localOutcome: "completed" | "failed" | undefined;
 		const options: {
 			onPreflightAcceptCommit: () => Promise<void>;
 			onRunAccepted: (handle: AttemptRunHandle) => void;
+			onLocalCommandOutcome: (outcome: "completed" | "failed") => void;
 		} = {
+			onLocalCommandOutcome: outcome => {
+				localOutcome = outcome;
+			},
 			onRunAccepted: handle => {
 				const firstRun = run.started === undefined;
 				run.started = handle;
@@ -4156,6 +4161,14 @@ export class DesktopHost {
 		// SDK idle is distinct from durable terminal delivery. Retirement may now take
 		// the final view while this request continues to own its pending journal write.
 		settleView();
+		if (localOutcome && !accepted && !run.started && latchedCopy(live.sdk) !== "uncertain") {
+			if (localOutcome === "failed") {
+				await this.#delivery(id, { disposition: "failed", error: "Local command failed" });
+				throw new Error("Local command failed");
+			}
+			await this.#delivery(id, { disposition: "completed" });
+			return;
+		}
 		const owned = run.started ? terminals.get(scopeKey(run.started.scope)) : undefined;
 		if (owned?.assistant === "error" || owned?.assistant === "aborted" || owned?.reason === "cancelled") {
 			// A user Stop whose prompt text is already in the transcript is a cancellation, not

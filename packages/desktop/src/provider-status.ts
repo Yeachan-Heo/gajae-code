@@ -1,3 +1,4 @@
+import { CUSTOM_PROVIDER_ID } from "@gajae-code/ai/utils/provider-input";
 import type {
 	DesktopAuthAccount,
 	DesktopAuthErrorCode,
@@ -163,9 +164,6 @@ export function customProviderDraft(input: DesktopCustomProviderInput, name: str
 	};
 }
 
-/** The provider id grammar the SDK's `provider.custom.add` accepts (`CUSTOM_ID` in provider-setup-controls). */
-const CUSTOM_PROVIDER_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
-
 /** The typed name, without surrounding space, is already an id the SDK accepts, so it is kept exactly. */
 export function isExactCustomProviderId(name: string): boolean {
 	return CUSTOM_PROVIDER_ID.test(name.trim());
@@ -186,64 +184,6 @@ export function customProviderId(name: string): string {
 		.replace(/^-+|-+$/gu, "")
 		.slice(0, 64)
 		.replace(/-+$/u, "");
-}
-
-/**
- * The part of an address the SDK refuses in an endpoint: a query (`?…`) or a fragment (`#…`), checked
- * in that order on the raw text, so an empty `?` or `#` counts too.
- */
-export function urlSuffix(value: string): "query" | "fragment" | undefined {
-	if (value.includes("?")) return "query";
-	if (value.includes("#")) return "fragment";
-	return undefined;
-}
-
-/**
- * A host name that addresses this computer, where provider setup accepts plain http: `localhost`
- * and any `*.localhost` name, `127.x.x.x`, `::1` and IPv4-mapped `127.x.x.x` (the SDK's
- * direct-loopback rule). The URL parser's brackets and a trailing root dot are ignored.
- */
-export function onThisComputer(hostname: string): boolean {
-	const host = hostname
-		.toLowerCase()
-		.replace(/^\[|\]$/g, "")
-		.replace(/\.$/, "");
-	if (host === "localhost" || host.endsWith(".localhost")) return true;
-	if (/^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(host)) return true;
-	const hextets = ipv6Hextets(host);
-	if (!hextets) return false;
-	// `::1`, or an IPv4-mapped 127.0.0.0/8 address (`::ffff:127.0.0.1` parses as `::ffff:7f00:1`).
-	const zeros = (count: number) => hextets.slice(0, count).every(part => part === 0);
-	return (zeros(7) && hextets[7] === 1) || (zeros(5) && hextets[5] === 0xffff && hextets[6]! >> 8 === 0x7f);
-}
-
-/** The eight groups of an IPv6 address in the URL parser's hex form (at most one `::`), else undefined. */
-function ipv6Hextets(host: string): number[] | undefined {
-	const halves = host.split("::");
-	if (halves.length > 2) return undefined;
-	const side = (text: string): number[] | undefined => {
-		if (!text) return [];
-		const parts = text.split(":");
-		return parts.every(part => /^[0-9a-f]{1,4}$/.test(part))
-			? parts.map(part => Number.parseInt(part, 16))
-			: undefined;
-	};
-	const left = side(halves[0]!);
-	if (!left) return undefined;
-	if (halves.length === 1) return left.length === 8 ? left : undefined;
-	const right = side(halves[1]!);
-	if (!right || left.length + right.length > 7) return undefined;
-	return [...left, ...new Array<number>(8 - left.length - right.length).fill(0), ...right];
-}
-
-/** An http(s) address without credentials, as an endpoint field or custom provider takes it. */
-export function validEndpointUrl(value: string): boolean {
-	try {
-		const url = new URL(value.trim());
-		return (url.protocol === "https:" || url.protocol === "http:") && !url.username && !url.password;
-	} catch {
-		return false;
-	}
 }
 
 /** The flow still runs: it is authorizing or waiting on an answer. */
