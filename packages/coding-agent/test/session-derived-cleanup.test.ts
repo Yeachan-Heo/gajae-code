@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as native from "@gajae-code/natives";
 import {
 	FileSessionStorage,
 	SessionDeleteVerificationError,
@@ -1392,14 +1393,25 @@ describe("session derived artifact cleanup", () => {
 		const fixture = makeFixture("Session.jsonl");
 		const actualSpill = writeSpill(fixture, "idx", "index\n");
 		const aliasTranscript = path.join(fixture.sessionsDir, "session.jsonl");
-		const mapAlias = (value: fs.PathLike): fs.PathLike =>
-			typeof value === "string" && value === aliasTranscript ? fixture.transcriptPath : value;
+		const aliasSpill = `${aliasTranscript}.spill.idx`;
+		const mapAlias = (value: fs.PathLike): fs.PathLike => {
+			if (typeof value !== "string") return value;
+			if (value === aliasTranscript) return fixture.transcriptPath;
+			if (value.startsWith(`${aliasTranscript}.spill.`))
+				return `${fixture.transcriptPath}${value.slice(aliasTranscript.length)}`;
+			return value;
+		};
 		const lstatSync = fs.lstatSync.bind(fs);
 		vi.spyOn(fs, "lstatSync").mockImplementation(((pathname: fs.PathLike, options?: unknown) =>
 			lstatSync(mapAlias(pathname), options as never)) as typeof fs.lstatSync);
 		const openSync = fs.openSync.bind(fs);
 		vi.spyOn(fs, "openSync").mockImplementation(((pathname: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) =>
 			openSync(mapAlias(pathname), flags, mode)) as typeof fs.openSync);
+		vi.spyOn(native, "windowsOrdinalCaseFold").mockImplementation(value => value.toLowerCase());
+		const originalExactUnlink = native.exactUnlink;
+		vi.spyOn(native, "exactUnlink").mockImplementation((pathname, identity) =>
+			originalExactUnlink(pathname === aliasSpill ? actualSpill : pathname, identity),
+		);
 		// Prime the native loader while the host platform still matches the installed addon.
 		await fixture.storage.listFilesByMtime(fixture.sessionsDir, "*.jsonl");
 		const platform = Object.getOwnPropertyDescriptor(process, "platform");
@@ -1407,7 +1419,7 @@ describe("session derived artifact cleanup", () => {
 		try {
 			const authorization = await fixture.storage.captureSessionDerivedArtifacts(aliasTranscript);
 			expect(authorization.transcriptPath).toBe(aliasTranscript);
-			expect(authorization.spillFiles.map(spill => spill.path)).toEqual([actualSpill]);
+			expect(authorization.spillFiles.map(spill => spill.path)).toEqual([aliasSpill]);
 			removeTranscript(fixture);
 
 			expect(await fixture.storage.deleteSessionDerivedArtifacts(aliasTranscript, authorization)).toEqual({
