@@ -24,6 +24,7 @@ import type {
 } from "./internal/managed-gc-retirement-codec";
 import {
 	bindManagedGcSessionRetirementTarget,
+	ManagedGcArtifactJournal,
 	managedGcProtocolScopeInspectorForScope,
 	publishManagedGcSessionRetirementReceipt,
 	readManagedGcSessionRetirementReceiptReadOnly,
@@ -330,7 +331,20 @@ async function planSessionRetirement(
 	if (formatReason && !ownerLocator) return { kind: "kept", reason: formatReason };
 	// A replacement transcript without a locator must not bypass a prior
 	// owner's journal or a failed discovery by taking the ordinary delete path.
-	if (!ownerLocator && guard.retirementPending) return { kind: "kept", reason: "retirement_journal_protected" };
+	const historical = !continuation && /^v2-[a-z2-7]{52}$/u.test(path.basename(path.dirname(transcriptPath)));
+	if (!ownerLocator) {
+		// Historical scopes without a live workspace cannot acquire journal
+		// authority. Only a transcript-only deletion can proceed there.
+		if (historical && guard.recheckRemoved(transcriptPath))
+			return { kind: "kept", reason: "retirement_journal_protected" };
+		if (
+			guard.retirementPending ||
+			(continuation && new ManagedGcArtifactJournal().isProtected(continuation.managedScope, transcriptPath))
+		) {
+			guard.protectRetirementFiles();
+			return { kind: "kept", reason: "retirement_journal_protected" };
+		}
+	}
 	if (ownerLocator) {
 		if (!continuation) return { kind: "kept", reason: "task_artifact_owner_context_missing" };
 		try {
@@ -442,6 +456,7 @@ async function planSessionRetirement(
 				sha256: crypto.createHash("sha256").update(snapshot.bytes).digest("hex"),
 			},
 			legacyArtifactGcFence: guard,
+			...(historical ? { artifactsAbsentAtAuthorization: true as const } : {}),
 			plannedArtifactsPath: path.join(
 				directory,
 				gcContinuationReceipt?.artifactPlan?.quarantineName ?? `.gjc-delete-gc-${crypto.randomUUID()}-artifacts`,
@@ -539,7 +554,7 @@ async function advanceManagedGcOwnerRetirement(
 		previousContinuation = verifyTaskArtifactOwnerRetirementContinuation(context, evidence, previous.continuation);
 	}
 	// Both live and orphaned journals yield while checking sibling owners.
-	const refusal = guard.recheck(receipt.transcriptPath);
+	const refusal = guard.recheckRemoved(receipt.transcriptPath);
 	if (refusal) throw new Error(refusal);
 	const outcome = retireTaskArtifactOwner(context, evidence, previousContinuation);
 	if (outcome.kind === "completed") {
@@ -655,7 +670,7 @@ async function retireGcOwnerTranscript(
 			// durably advancing past the only record of uncertain artifact effects.
 			if (!receipt.artifactPlan && (await sharedOrUnverified()))
 				return unknownPreparedEffect("artifact_quarantine_scope_unverified");
-			const retained = target.legacyArtifactGcFence.recheck(target.transcriptPath);
+			const retained = target.legacyArtifactGcFence.recheckRemoved(target.transcriptPath);
 			if (retained) return unknownPreparedEffect(retained);
 			artifactsRemoved = true;
 			receipt = await publishManagedGcSessionRetirementReceipt(continuation.managedScope, {
@@ -839,17 +854,39 @@ export async function retireSessionTranscript(
 		);
 	}
 	if (plan.taskArtifactOwnerLocator && continuation) return retireGcOwnerTranscript(storage, plan, continuation);
+	if (!continuation) return retireOrdinaryTranscript(storage, plan);
 
+	// A concurrent preparation can supersede the read-only plan. Serialize
+	// both phases with publication, not just the per-file sweep.
+	let result: SessionRetirementOutcome | undefined;
+	const swept = await new ManagedGcArtifactJournal().sweepUnjournaledGcArtifacts(
+		continuation.managedScope,
+		transcriptPath,
+		async assertOwned => {
+			result = await retireOrdinaryTranscript(storage, plan, assertOwned);
+		},
+	);
+	if (!swept) guard.protectRetirementFiles();
+	return result ?? { kind: "kept", reason: "retirement_journal_protected" };
+}
+
+async function retireOrdinaryTranscript(
+	storage: FileSessionStorage,
+	plan: Extract<SessionRetirementPlan, { kind: "retirable" }>,
+	assertOwned?: () => void,
+): Promise<SessionRetirementOutcome> {
 	let artifactsRemoved = false;
 	try {
 		// Phase 1 removes the sibling artifact directory (or proves it absent);
 		// phase 2 unlinks the transcript only against the same bound identity.
+		assertOwned?.();
 		const artifacts = await storage.deleteSessionVerified(plan.target);
 		if (artifacts.kind === "deleted") return { kind: "retired" };
 		if (artifacts.kind === "cleanup_pending") {
 			return { kind: "cleanup_pending", reason: `cleanup_pending_${artifacts.phase}: ${artifacts.error.message}` };
 		}
 		artifactsRemoved = plan.artifactsPresent;
+		assertOwned?.();
 		const deletion = await storage.deleteSessionVerified({ ...plan.target, artifactsRemoved: true });
 		if (deletion.kind === "deleted") return { kind: "retired" };
 		if (deletion.kind === "cleanup_pending") {

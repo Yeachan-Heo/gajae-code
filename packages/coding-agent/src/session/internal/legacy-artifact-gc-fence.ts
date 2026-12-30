@@ -83,7 +83,12 @@ export class LegacyArtifactGcFence {
 		if (namespaceNames.has(name)) this.#reason = "artifact_namespace_present";
 	}
 
-	recheck(transcriptPath: string): Refusal | undefined {
+	/** Once the artifact phase finishes, even a marker-free sibling is unexpected. */
+	recheckRemoved(transcriptPath: string): Refusal | undefined {
+		return this.recheck(transcriptPath, true);
+	}
+
+	recheck(transcriptPath: string, requireAbsent = false): Refusal | undefined {
 		if (this.#reason) return this.#reason;
 		const directory = transcriptPath.slice(0, -".jsonl".length);
 		try {
@@ -111,6 +116,7 @@ export class LegacyArtifactGcFence {
 				}
 			}
 			this.checkDirectory(root);
+			if (requireAbsent) this.#reason ??= "artifact_directory_changed";
 		} catch {
 			this.#reason = "artifact_namespace_check_failed";
 		}

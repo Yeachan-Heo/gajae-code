@@ -50,7 +50,7 @@ import {
 	ManagedGcArtifactJournal,
 	resolveManagedGcScopeForRead,
 } from "../session/internal/managed-session-scope";
-import { taskArtifactOwnerLocatorFromTranscriptBytes } from "../session/internal/task-artifact-owner-transcript";
+
 import {
 	inspectSessionTranscriptFormatBounded,
 	probeSessionRetirement,
@@ -1289,7 +1289,7 @@ async function discoverGcDiskTranscripts(sessionsRoot: string, errors: GcDiskErr
 			const artifacts = await measureGcDiskTree(transcriptPath.slice(0, -".jsonl".length), fence);
 			transcripts.push({
 				fence,
-				fileKey: `${stat.dev}:${stat.ino}:${stat.size}`,
+				fileKey: `${stat.dev}:${stat.ino}`,
 				sessionId: path.basename(transcriptPath, ".jsonl"),
 				path: transcriptPath,
 				directory,
@@ -1320,11 +1320,8 @@ function sessionRetirementContinuation(
 	}
 	const header = parseFirstJsonlLine(snapshot.bytes);
 	if (header?.type !== "session" || typeof header.id !== "string" || typeof header.cwd !== "string") return undefined;
-	try {
-		if (!taskArtifactOwnerLocatorFromTranscriptBytes(snapshot.bytes, header.id)) return undefined;
-	} catch {
-		return undefined;
-	}
+	// A locator-less replacement can still share a journaled sibling.
+	if (!/^v2-[a-z2-7]{52}$/u.test(path.basename(path.dirname(transcriptPath)))) return undefined;
 	const resolved = resolveManagedGcScopeForRead({ cwd: header.cwd, agentDir, sessionsRoot });
 	if (
 		resolved.kind !== "resolved" ||
@@ -1396,16 +1393,17 @@ async function runGcDiskSessions(input: {
 				// An unlinked transcript's inode can already belong to a different
 				// file. Only suppress orphan replay for a verified surviving alias.
 				const { dev, ino, size, sha256 } = receipt.transcriptIdentity;
-				const aliases = byIdentity.get(`${Number(dev)}:${Number(ino)}:${size}`);
+				const aliases = byIdentity.get(`${Number(dev)}:${Number(ino)}`);
 				let matched = false;
 				for (const alias of aliases ?? []) {
 					const { stat, bytes } = storage.readSnapshotSync(alias.path);
 					if (
 						stat.dev === dev &&
 						stat.ino === ino &&
-						stat.size === size &&
-						// A metadata-only touch must not release a renamed transcript.
-						crypto.createHash("sha256").update(bytes).digest("hex") === sha256
+						stat.size >= size &&
+						// Appends preserve the original prefix. This only withholds
+						// collection; replay still requires the exact target.
+						crypto.createHash("sha256").update(bytes.subarray(0, size)).digest("hex") === sha256
 					) {
 						alias.fence.protectRetirementFiles();
 						matched = true;

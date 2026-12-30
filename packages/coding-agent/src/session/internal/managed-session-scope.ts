@@ -2985,7 +2985,12 @@ function readManagedGcPreparedHeader(
 export class ManagedGcArtifactJournal {
 	readonly #scopes = new Map<
 		string,
-		{ evidence: ManagedGcDirectoryEvidence; parent: ManagedGcDirectoryEvidence; identities: Set<string> }
+		{
+			evidence: ManagedGcDirectoryEvidence;
+			parent: ManagedGcDirectoryEvidence;
+			identities: Set<string>;
+			prefixes: Map<string, ManagedGcSessionRetirementTarget["transcriptIdentity"]>;
+		}
 	>();
 
 	#protected(scope: ManagedScope, transcriptPath: string, store: ManagedSessionDescendantStore): boolean {
@@ -3013,15 +3018,16 @@ export class ManagedGcArtifactJournal {
 			const inventory = managedGcReceiptDirectoryInventory(scope, store, operation);
 			const history: MutableManagedGcReceiptHistory = { encodedBytes: 0, admittedFiles: new Set() };
 			const identities = new Set<string>();
+			const prefixes = new Map<string, ManagedGcSessionRetirementTarget["transcriptIdentity"]>();
 			for (const key of groupManagedGcReceipts(inventory, operation).keys()) {
 				const name = `${MANAGED_GC_RETIREMENT_PREFIX}${key}-prepared.json`;
 				const header = readManagedGcPreparedHeader(scope, store, operation, name, history);
-				const { dev, ino, size, sha256 } = targetFromPreparedRecord(
-					header.value,
-					header.transcriptPath,
-				).transcriptIdentity;
-				identities.add(`${dev}:${ino}:${size}`);
-				identities.add(`${dev}:${ino}:${size}:${sha256}`);
+				const identity = targetFromPreparedRecord(header.value, header.transcriptPath).transcriptIdentity;
+				const file = `${identity.dev}:${identity.ino}`;
+				// Multiple recorded generations are ambiguous: withhold rather
+				// than hashing one large transcript against every historical prefix.
+				if (prefixes.has(file)) identities.add(file);
+				else prefixes.set(file, identity);
 				// An old spelling can also resolve to a replacement inode on a
 				// case-insensitive volume. Never follow the leaf or authorize replay.
 				const live = fs.lstatSync(header.transcriptPath, { bigint: true, throwIfNoEntry: false });
@@ -3037,21 +3043,24 @@ export class ManagedGcArtifactJournal {
 				)
 			)
 				throw new Error("managed_gc_scope_authority_mismatch");
-			index = { evidence: inventory.evidence, parent, identities };
+			index = { evidence: inventory.evidence, parent, identities, prefixes };
 			this.#scopes.set(directory, index);
 		}
 		const current = fs.lstatSync(transcriptPath, { bigint: true });
 		store.assertBound();
 		const file = `${current.dev}:${current.ino}`;
 		if (index.identities.has(file)) return true;
-		const candidate = `${file}:${current.size}`;
-		if (!index.identities.has(candidate)) return false;
+		const prefix = index.prefixes.get(file);
+		if (!prefix) return false;
 		// Read only possible aliases. A rename plus touch changes mtime, but
 		// unlike inode reuse it leaves the journaled content intact.
 		const { stat, bytes } = new FileSessionStorage().readSnapshotSync(transcriptPath);
 		store.assertBound();
 		if (stat.dev !== current.dev || stat.ino !== current.ino || BigInt(stat.size) !== current.size) return true;
-		return index.identities.has(`${candidate}:${createHash("sha256").update(bytes).digest("hex")}`);
+		return (
+			bytes.length >= prefix.size &&
+			createHash("sha256").update(bytes.subarray(0, prefix.size)).digest("hex") === prefix.sha256
+		);
 	}
 
 	isProtected(scope: ManagedScope, transcriptPath: string): boolean {
@@ -4318,7 +4327,10 @@ async function publishRetirementState(
 					directory.closeSync();
 				}
 			}
-			const refusal = fence.recheck(receipt.transcriptPath);
+			const refusal =
+				producer === "disk-gc"
+					? fence.recheckRemoved(receipt.transcriptPath)
+					: fence.recheck(receipt.transcriptPath);
 			if (refusal) throw new Error(refusal);
 		}
 		publishManagedGcReceiptNoReplace(store, lock, relativePath, record);
