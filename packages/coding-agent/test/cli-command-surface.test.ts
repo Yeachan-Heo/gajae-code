@@ -165,6 +165,7 @@ process.exitCode = await child.exited;`;
 			"auth-gateway",
 			"skills",
 			"session",
+			"attach",
 			"accounts",
 			"harness",
 			"coordinator",
