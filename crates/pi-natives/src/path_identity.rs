@@ -3717,6 +3717,10 @@ pub(crate) mod platform {
 	> = OnceLock::new();
 
 	#[cfg(test)]
+	static AFTER_FILE_HASH_HOOK: OnceLock<Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>> =
+		OnceLock::new();
+
+	#[cfg(test)]
 	pub(super) fn set_exact_replace_after_exchange_hook(
 		hook: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
 	) {
@@ -3805,6 +3809,14 @@ pub(crate) mod platform {
 		hook: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
 	) {
 		*AFTER_TREE_FILE_LINK_CHECK_HOOK
+			.get_or_init(|| Mutex::new(None))
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
+	}
+
+	#[cfg(all(test, target_os = "linux"))]
+	pub(super) fn set_after_file_hash_hook(hook: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>) {
+		*AFTER_FILE_HASH_HOOK
 			.get_or_init(|| Mutex::new(None))
 			.lock()
 			.unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
@@ -3943,6 +3955,19 @@ pub(crate) mod platform {
 		{
 			entered.send(()).expect("tree file mutation hook receiver");
 			resume.recv().expect("tree file mutation hook resume");
+		}
+	}
+
+	#[cfg(test)]
+	fn pause_after_file_hash_for_test() {
+		if let Some((entered, resume)) = AFTER_FILE_HASH_HOOK
+			.get_or_init(|| Mutex::new(None))
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner())
+			.take()
+		{
+			entered.send(()).expect("file hash hook receiver");
+			resume.recv().expect("file hash hook resume");
 		}
 	}
 
@@ -6683,6 +6708,62 @@ pub(crate) mod platform {
 		}
 	}
 
+	#[allow(clippy::unnecessary_cast, reason = "libc stat field widths differ between Unix targets")]
+	const fn exchange_placeholder_stat_matches(
+		stat: &libc::stat,
+		expected: ExchangePlaceholderIdentity,
+	) -> bool {
+		let expected_kind = if expected.directory {
+			libc::S_IFDIR
+		} else {
+			libc::S_IFREG
+		};
+		stat.st_mode & libc::S_IFMT == expected_kind
+			&& stat.st_dev as u64 == expected.dev
+			&& stat.st_ino as u64 == expected.ino
+			&& (expected.directory || stat.st_size == 0)
+	}
+
+	enum ScrubPlaceholderReconciliation {
+		Cleared,
+		RetainedPlaceholder(CString),
+		RetainedUnknown(CString),
+	}
+
+	/// Observe this call's exchange placeholder after a post-exchange scrub
+	/// refusal without mutating any pathname. POSIX cannot bind an unlink to a
+	/// verified descriptor, so claiming or unlinking either the mutable
+	/// canonical name or a private cleanup name after a prior `fstatat` can move
+	/// or delete a concurrent same-parent replacement published in the
+	/// check-to-mutation window. The placeholder is therefore left at the
+	/// canonical name and reported as retained; a concurrent successor at that
+	/// name is left exactly where it is. The detached original record stays at
+	/// its quarantine path for the caller's receipt.
+	fn reconcile_scrub_refusal_placeholder(
+		parent_fd: libc::c_int,
+		name: &CString,
+		placeholder: ExchangePlaceholderIdentity,
+	) -> ScrubPlaceholderReconciliation {
+		// SAFETY: zero is a valid initialized representation for this output struct.
+		let mut current: libc::stat = unsafe { std::mem::zeroed() };
+		// SAFETY: the descriptor and CString are live; the output struct is writable.
+		if unsafe { libc::fstatat(parent_fd, name.as_ptr(), &mut current, libc::AT_SYMLINK_NOFOLLOW) }
+			!= 0
+		{
+			return if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+				ScrubPlaceholderReconciliation::Cleared
+			} else {
+				ScrubPlaceholderReconciliation::RetainedUnknown(name.clone())
+			};
+		}
+		if exchange_placeholder_stat_matches(&current, placeholder) {
+			ScrubPlaceholderReconciliation::RetainedPlaceholder(name.clone())
+		} else {
+			// A successor owns the canonical name; the placeholder is gone.
+			ScrubPlaceholderReconciliation::Cleared
+		}
+	}
+
 	fn digest_exact_file(file: &File, size: u64) -> Result<[u8; 32], &'static str> {
 		let metadata = file.metadata().map_err(|_| "io_error")?;
 		if !metadata.is_file() || metadata.len() != size {
@@ -6718,6 +6799,57 @@ pub(crate) mod platform {
 		Retain,
 		RemovePredecessor,
 		ReclaimLock,
+	}
+
+	#[cfg(target_os = "linux")]
+	const NFS_SUPER_MAGIC: libc::c_long = 0x6969;
+
+	#[cfg(target_os = "linux")]
+	fn file_is_on_nfs(fd: libc::c_int) -> Result<bool, &'static str> {
+		// SAFETY: libc::statfs is a plain C structure fstatfs fully initializes.
+		let mut info: libc::statfs = unsafe { std::mem::zeroed() };
+		// SAFETY: `fd` is a live descriptor owned by the caller and `info` is writable.
+		if unsafe { libc::fstatfs(fd, &mut info) } != 0 {
+			return Err("io_error");
+		}
+		Ok(info.f_type as libc::c_long == NFS_SUPER_MAGIC)
+	}
+
+	#[cfg(target_os = "macos")]
+	fn file_is_on_nfs(fd: libc::c_int) -> Result<bool, &'static str> {
+		// SAFETY: libc::statfs is a plain C structure fstatfs fully initializes.
+		let mut info: libc::statfs = unsafe { std::mem::zeroed() };
+		// SAFETY: `fd` is a live descriptor owned by the caller and `info` is writable.
+		if unsafe { libc::fstatfs(fd, &mut info) } != 0 {
+			return Err("io_error");
+		}
+		// SAFETY: fstatfs writes a NUL-terminated filesystem type name into
+		// `f_fstypename`.
+		let name = unsafe { std::ffi::CStr::from_ptr(info.f_fstypename.as_ptr()) }.to_bytes();
+		Ok(name.starts_with(b"nfs"))
+	}
+
+	/// In-place truncation requires excluding concurrent writers from the final
+	/// payload proof through `ftruncate`. NFS offers no client-enforceable
+	/// exclusion: advisory locks are ignored by other clients, and a
+	/// server-synchronized `statx` for `STATX_NLINK` can itself widen the window
+	/// while a writer modifies the payload of a single-link inode. Refuse every
+	/// NFS file instead of authorizing truncation from a link-count query alone.
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	fn verify_in_place_truncation_non_nfs(fd: libc::c_int) -> Result<(), &'static str> {
+		#[cfg(test)]
+		let is_nfs = EMULATE_NFS_ATTRIBUTE_CACHE.get() || file_is_on_nfs(fd)?;
+		#[cfg(not(test))]
+		let is_nfs = file_is_on_nfs(fd)?;
+		if is_nfs {
+			return Err("identity_unavailable");
+		}
+		Ok(())
+	}
+
+	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+	fn verify_in_place_truncation_non_nfs(_fd: libc::c_int) -> Result<(), &'static str> {
+		Err("identity_unavailable")
 	}
 
 	fn scrub_regular_file_openat(
@@ -6774,7 +6906,35 @@ pub(crate) mod platform {
 			};
 			validate()?;
 			validate()?;
-			// SAFETY: `fd` is the live, twice-revalidated, single-link transcript
+			#[cfg(test)]
+			pause_after_file_hash_for_test();
+			// Recheck the link count and identity after the last digest pass and
+			// immediately before truncation. A hard link created while hashing must
+			// keep its shared bytes. POSIX has no atomic link-count-and-truncate
+			// operation: a link created after this fstat and before ftruncate still
+			// shares the truncated inode. Closing that residual window requires not
+			// truncating the retained file in place, which the retained-deletion
+			// empty-file proof depends on, so it remains a documented separate gap.
+			// SAFETY: zero is a valid initialized representation for `fstat` output.
+			let mut final_stat: libc::stat = unsafe { std::mem::zeroed() };
+			// SAFETY: `fd` is live and `final_stat` is writable for the duration of the
+			// call.
+			if unsafe { libc::fstat(fd, &mut final_stat) } != 0 {
+				return Err(security_code(&std::io::Error::last_os_error()));
+			}
+			if final_stat.st_mode & libc::S_IFMT != libc::S_IFREG
+				|| final_stat.st_dev as u64 != identity.dev
+				|| final_stat.st_ino as u64 != identity.ino
+				|| final_stat.st_size as u64 != identity.size
+				|| stat_mtime_ns(&final_stat) != i128::from(identity.mtime_ns)
+			{
+				return Err("identity_mismatch");
+			}
+			if final_stat.st_nlink != 1 {
+				return Err("hard_link_unsupported");
+			}
+			verify_in_place_truncation_non_nfs(fd)?;
+			// SAFETY: `fd` is the live, revalidated, single-link transcript
 			// descriptor.
 			if unsafe { libc::ftruncate(fd, 0) } != 0 {
 				return Err(security_code(&std::io::Error::last_os_error()));
@@ -7314,6 +7474,7 @@ pub(crate) mod platform {
 				return Err("durability_failed");
 			}
 			validate()?;
+			verify_in_place_truncation_non_nfs(fd)?;
 			// SAFETY: fd is the live, twice-revalidated, single-link payload
 			// descriptor.
 			if unsafe { libc::ftruncate(fd, 0) } != 0 {
@@ -7734,7 +7895,38 @@ pub(crate) mod platform {
 		// detached regular file. Durable zero-length retained entries are then
 		// reconciled as internal placeholders without preserving transcript bytes.
 		if let Err(code) = scrub_regular_file_openat(parent_fd, &quarantine, identity, disposition) {
-			return NativeExactUnlinkResult::detached_failure(code, detached_path);
+			// Fail closed without mutating the mutable quarantine pathname by name: a
+			// concurrent same-parent mutator can replace that leaf between any check and
+			// exchange/unlink. Report the retained detached artifact instead, while
+			// reconciling only this call's verified empty exchange placeholder so a
+			// later lock acquisition is not stranded behind an unattributable empty file.
+			let retained_path = |retained: &CString| {
+				path
+					.parent()
+					.unwrap_or_else(|| Path::new("."))
+					.join(retained.to_string_lossy().as_ref())
+					.to_string_lossy()
+					.into_owned()
+			};
+			return match reconcile_scrub_refusal_placeholder(parent_fd, &name, placeholder) {
+				ScrubPlaceholderReconciliation::Cleared => {
+					NativeExactUnlinkResult::detached_failure(code, detached_path)
+				},
+				ScrubPlaceholderReconciliation::RetainedPlaceholder(retained_name) => {
+					NativeExactUnlinkResult::detached_failure_with_placeholder(
+						code,
+						detached_path,
+						retained_path(&retained_name),
+					)
+				},
+				ScrubPlaceholderReconciliation::RetainedUnknown(retained_name) => {
+					NativeExactUnlinkResult::detached_failure_with_unknown(
+						code,
+						detached_path,
+						retained_path(&retained_name),
+					)
+				},
+			};
 		}
 		match remove_exchange_placeholder(parent_fd, &name, placeholder) {
 			ExchangePlaceholderRemoval::Removed => NativeExactUnlinkResult::success(),
@@ -9149,6 +9341,10 @@ pub(crate) mod platform {
 		/// Emulates Linux NFS remote `flock` emulation, where the converted
 		/// POSIX write lock rejects a read-only destination descriptor with EBADF.
 		pub(super) static EMULATE_NFS_REMOTE_FLOCK: std::cell::Cell<bool> =
+			const { std::cell::Cell::new(false) };
+		/// Emulates NFS attribute caching where the local `fstat` result can report
+		/// a stale link count or payload metadata.
+		pub(super) static EMULATE_NFS_ATTRIBUTE_CACHE: std::cell::Cell<bool> =
 			const { std::cell::Cell::new(false) };
 	}
 
@@ -10680,30 +10876,57 @@ pub(crate) mod platform {
 							&& commit_stat.st_size as u64
 								== expected_child.size.parse().ok().unwrap_or(u64::MAX)
 							&& stat_mtime_ns(&commit_stat)
-								== expected_child.mtime_ns.parse().ok().unwrap_or(i128::MIN)
+								== expected_child.mtime_ns.parse().ok().unwrap_or(i128::MIN);
+						let digest_matches = commit_matches
 							&& digest_fd(writable).is_ok_and(|digest| {
 								expected_child
 									.sha256
 									.as_deref()
 									.is_some_and(|expected| hex_digest(digest) == expected)
 							});
-						if !commit_matches {
-							Err("identity_mismatch")
-						} else if commit_stat.st_nlink != 1 {
-							Err("hard_link_unsupported")
-						} else {
-							// SAFETY: `writable` is the live, revalidated, single-link file descriptor.
-							let truncate_result = unsafe { libc::ftruncate(writable, 0) };
-							if truncate_result != 0 {
-								Err(security_code(&std::io::Error::last_os_error()))
+						if digest_matches {
+							#[cfg(test)]
+							pause_after_file_hash_for_test();
+							// Recheck identity and link count after the last digest pass and
+							// immediately before truncation. A hard link created while hashing must
+							// keep its shared bytes. POSIX has no atomic link-count-and-truncate
+							// operation: a link created after this fstat and before ftruncate still
+							// shares the truncated inode. Closing that residual window requires not
+							// truncating the retained file in place, which the retained-deletion
+							// empty-file proof depends on, so it remains documented.
+							// SAFETY: zero is a valid initialized representation for this output
+							// struct.
+							let mut final_stat: libc::stat = unsafe { std::mem::zeroed() };
+							// SAFETY: `writable` is live and `final_stat` is writable.
+							let final_matches = unsafe { libc::fstat(writable, &mut final_stat) } == 0
+								&& final_stat.st_dev == child_stat.st_dev
+								&& final_stat.st_ino == child_stat.st_ino
+								&& final_stat.st_size as u64
+									== expected_child.size.parse().ok().unwrap_or(u64::MAX)
+								&& stat_mtime_ns(&final_stat)
+									== expected_child.mtime_ns.parse().ok().unwrap_or(i128::MIN);
+							if !final_matches {
+								Err("identity_mismatch")
+							} else if final_stat.st_nlink != 1 {
+								Err("hard_link_unsupported")
+							} else if let Err(code) = verify_in_place_truncation_non_nfs(writable) {
+								Err(code)
 							} else {
-								// SAFETY: `writable` remains live after successful truncation.
-								if unsafe { libc::fsync(writable) } != 0 {
+								// SAFETY: `writable` is the live, revalidated, single-link file descriptor.
+								let truncate_result = unsafe { libc::ftruncate(writable, 0) };
+								if truncate_result != 0 {
 									Err(security_code(&std::io::Error::last_os_error()))
 								} else {
-									Ok(())
+									// SAFETY: `writable` remains live after successful truncation.
+									if unsafe { libc::fsync(writable) } != 0 {
+										Err(security_code(&std::io::Error::last_os_error()))
+									} else {
+										Ok(())
+									}
 								}
 							}
+						} else {
+							Err("identity_mismatch")
 						}
 					});
 					// SAFETY: this branch owns `writable` exactly once.
@@ -20376,6 +20599,8 @@ mod exact_unlink_placeholder_tests {
 			platform::set_after_tree_scrub_hook(None);
 			platform::set_before_tree_child_rename_hook(None);
 			platform::set_after_tree_file_link_check_hook(None);
+			platform::set_after_file_hash_hook(None);
+			platform::EMULATE_NFS_ATTRIBUTE_CACHE.set(false);
 		}
 	}
 
@@ -21435,6 +21660,563 @@ mod exact_unlink_placeholder_tests {
 			fs::read(detached.join("payload.bin")).expect("read retained artifact"),
 			b"substituted payload"
 		);
+		fs::remove_dir_all(root).expect("remove temporary directory");
+	}
+
+	#[test]
+	fn single_file_scrub_refusal_reports_detached_original_without_rollback() {
+		let _guard = exchange_hook_test_guard();
+		let root = std::env::temp_dir().join(format!(
+			"gjc-single-late-hard-link-{}-{}",
+			std::process::id(),
+			SystemTime::now()
+				.duration_since(UNIX_EPOCH)
+				.expect("system time")
+				.as_nanos(),
+		));
+		fs::create_dir(&root).expect("create temporary directory");
+		let target = root.join("target");
+		let payload = b"late shared payload";
+		fs::write(&target, payload).expect("write target payload");
+		let metadata = fs::metadata(&target).expect("stat target");
+		let identity = ExactFileIdentity {
+			dev:               metadata.dev(),
+			ino:               metadata.ino(),
+			nlink:             Some(metadata.nlink()),
+			parent_dev:        None,
+			parent_ino:        None,
+			size:              metadata.size(),
+			mtime_ns:          metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000,
+			ctime_ns:          None,
+			directory:         false,
+			detach_only:       false,
+			quarantine_name:   Some(".quarantine".to_owned()),
+			sha256:            Some(sha256(payload)),
+			allow_hard_link:   false,
+			require_hard_link: false,
+		};
+		let (entered_tx, entered_rx) = mpsc::channel();
+		let (resume_tx, resume_rx) = mpsc::channel();
+		platform::set_after_file_hash_hook(Some((entered_tx, resume_rx)));
+		let target_for_unlink = target.clone();
+		let identity_for_unlink = identity.clone();
+		let unlink =
+			thread::spawn(move || platform::exact_unlink(&target_for_unlink, &identity_for_unlink));
+		entered_rx.recv().expect("wait for post-hash boundary");
+		let detached = root.join(".quarantine");
+		let alias = root.join("late-alias.bin");
+		fs::hard_link(&detached, &alias).expect("link late alias");
+		resume_tx.send(()).expect("resume post-hash check");
+		let result = unlink.join().expect("single-file scrub thread");
+		platform::set_after_file_hash_hook(None);
+		assert!(!result.ok);
+		assert_eq!(result.code.as_deref(), Some("hard_link_unsupported"));
+		assert_eq!(result.detached_path.as_deref(), Some(detached.to_string_lossy().as_ref()));
+		assert_eq!(result.retained_successor_path, None);
+		assert_eq!(
+			result.retained_placeholder_path.as_deref(),
+			Some(target.to_string_lossy().as_ref())
+		);
+		assert_eq!(fs::read(&alias).expect("read external alias"), payload);
+		assert_eq!(fs::read(&detached).expect("read retained original"), payload);
+		// Name-based cleanup cannot bind an unlink to the verified placeholder inode,
+		// so the refusal leaves the empty placeholder at the canonical name and
+		// reports it as retained instead of risking a concurrent successor's
+		// replacement.
+		let placeholder = fs::metadata(&target).expect("stat retained placeholder");
+		assert!(placeholder.is_file());
+		assert_eq!(placeholder.len(), 0);
+		let placeholder_debris: Vec<_> = fs::read_dir(&root)
+			.expect("list root")
+			.map(|entry| entry.expect("read entry").file_name())
+			.filter(|name| {
+				name
+					.to_string_lossy()
+					.starts_with(".gjc-exact-unlink-placeholder-")
+			})
+			.collect();
+		assert!(placeholder_debris.is_empty(), "{placeholder_debris:?}");
+		fs::remove_dir_all(root).expect("remove temporary directory");
+	}
+
+	#[test]
+	fn single_file_scrub_refusal_preserves_concurrent_canonical_successor() {
+		let _guard = exchange_hook_test_guard();
+		let root = std::env::temp_dir().join(format!(
+			"gjc-single-rollback-successor-{}-{}",
+			std::process::id(),
+			SystemTime::now()
+				.duration_since(UNIX_EPOCH)
+				.expect("system time")
+				.as_nanos(),
+		));
+		fs::create_dir(&root).expect("create temporary directory");
+		let target = root.join("target");
+		let payload = b"late shared payload";
+		fs::write(&target, payload).expect("write target payload");
+		let metadata = fs::metadata(&target).expect("stat target");
+		let identity = ExactFileIdentity {
+			dev:               metadata.dev(),
+			ino:               metadata.ino(),
+			nlink:             Some(metadata.nlink()),
+			parent_dev:        None,
+			parent_ino:        None,
+			size:              metadata.size(),
+			mtime_ns:          metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000,
+			ctime_ns:          None,
+			directory:         false,
+			detach_only:       false,
+			quarantine_name:   Some(".quarantine".to_owned()),
+			sha256:            Some(sha256(payload)),
+			allow_hard_link:   false,
+			require_hard_link: false,
+		};
+		let (hash_entered_tx, hash_entered_rx) = mpsc::channel();
+		let (hash_resume_tx, hash_resume_rx) = mpsc::channel();
+		platform::set_after_file_hash_hook(Some((hash_entered_tx, hash_resume_rx)));
+		let target_for_unlink = target.clone();
+		let identity_for_unlink = identity.clone();
+		let unlink =
+			thread::spawn(move || platform::exact_unlink(&target_for_unlink, &identity_for_unlink));
+		hash_entered_rx.recv().expect("wait for post-hash boundary");
+		let detached = root.join(".quarantine");
+		let alias = root.join("late-alias.bin");
+		// The scrub has exchanged the canonical owner for its empty placeholder. A
+		// concurrent successor may replace that placeholder while the scrub refuses the
+		// later hard link; the refusal must leave the successor untouched.
+		fs::remove_file(&target).expect("remove exchange placeholder");
+		fs::write(&target, b"concurrent successor").expect("publish canonical successor");
+		let successor = fs::metadata(&target).expect("stat successor");
+		fs::hard_link(&detached, &alias).expect("link late alias");
+		hash_resume_tx.send(()).expect("resume post-hash check");
+		let result = unlink.join().expect("single-file scrub thread");
+		platform::set_after_file_hash_hook(None);
+		assert!(!result.ok);
+		assert_eq!(result.code.as_deref(), Some("hard_link_unsupported"));
+		assert_eq!(result.retained_successor_path, None);
+		assert_eq!(result.retained_placeholder_path, None);
+		assert_eq!(result.detached_path.as_deref(), Some(detached.to_string_lossy().as_ref()));
+		let preserved = fs::metadata(&target).expect("stat preserved successor");
+		assert_eq!((preserved.dev(), preserved.ino()), (successor.dev(), successor.ino()));
+		assert_eq!(fs::read(&target).expect("read preserved successor"), b"concurrent successor");
+		assert_eq!(fs::read(&alias).expect("read external alias"), payload);
+		assert_eq!(fs::read(&detached).expect("read retained original"), payload);
+		let rollback_debris: Vec<_> = fs::read_dir(&root)
+			.expect("list root")
+			.map(|entry| entry.expect("read entry").file_name())
+			.filter(|name| name.to_string_lossy().starts_with(".gjc-exact-unlink-"))
+			.collect();
+		assert!(rollback_debris.is_empty(), "{rollback_debris:?}");
+		fs::remove_dir_all(root).expect("remove temporary directory");
+	}
+
+	#[test]
+	fn single_file_scrub_refusal_leaves_a_substituted_quarantine_leaf_untouched() {
+		let _guard = exchange_hook_test_guard();
+		let root = std::env::temp_dir().join(format!(
+			"gjc-single-substituted-quarantine-{}-{}",
+			std::process::id(),
+			SystemTime::now()
+				.duration_since(UNIX_EPOCH)
+				.expect("system time")
+				.as_nanos(),
+		));
+		fs::create_dir(&root).expect("create temporary directory");
+		let target = root.join("target");
+		let payload = b"late shared payload";
+		fs::write(&target, payload).expect("write target payload");
+		let metadata = fs::metadata(&target).expect("stat target");
+		let identity = ExactFileIdentity {
+			dev:               metadata.dev(),
+			ino:               metadata.ino(),
+			nlink:             Some(metadata.nlink()),
+			parent_dev:        None,
+			parent_ino:        None,
+			size:              metadata.size(),
+			mtime_ns:          metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000,
+			ctime_ns:          None,
+			directory:         false,
+			detach_only:       false,
+			quarantine_name:   Some(".quarantine".to_owned()),
+			sha256:            Some(sha256(payload)),
+			allow_hard_link:   false,
+			require_hard_link: false,
+		};
+		let (hash_entered_tx, hash_entered_rx) = mpsc::channel();
+		let (hash_resume_tx, hash_resume_rx) = mpsc::channel();
+		platform::set_after_file_hash_hook(Some((hash_entered_tx, hash_resume_rx)));
+		let target_for_unlink = target.clone();
+		let identity_for_unlink = identity.clone();
+		let unlink =
+			thread::spawn(move || platform::exact_unlink(&target_for_unlink, &identity_for_unlink));
+		hash_entered_rx.recv().expect("wait for post-hash boundary");
+		let detached = root.join(".quarantine");
+		let alias = root.join("late-alias.bin");
+		let moved = root.join("moved-original.bin");
+		// A concurrent same-parent mutator moves the quarantine leaf aside and fills
+		// the vacant name with an unrelated inode while the scrub still holds the
+		// original descriptor open. The later hard-link refusal must not exchange or
+		// unlink by name.
+		fs::hard_link(&detached, &alias).expect("link late alias");
+		fs::rename(&detached, &moved).expect("move quarantine leaf aside");
+		let unrelated = b"unrelated replacement";
+		fs::write(&detached, unrelated).expect("substitute quarantine leaf");
+		let replacement = fs::metadata(&detached).expect("stat replacement");
+		hash_resume_tx.send(()).expect("resume post-hash check");
+		let result = unlink.join().expect("single-file scrub thread");
+		platform::set_after_file_hash_hook(None);
+		assert!(!result.ok);
+		assert_eq!(result.code.as_deref(), Some("hard_link_unsupported"));
+		assert_eq!(result.detached_path.as_deref(), Some(detached.to_string_lossy().as_ref()));
+		assert_eq!(result.retained_successor_path, None);
+		assert_eq!(
+			result.retained_placeholder_path.as_deref(),
+			Some(target.to_string_lossy().as_ref())
+		);
+		let placeholder = fs::metadata(&target).expect("stat retained placeholder");
+		assert!(placeholder.is_file());
+		assert_eq!(placeholder.len(), 0);
+		let retained = fs::metadata(&detached).expect("stat substituted quarantine leaf");
+		assert_eq!((retained.dev(), retained.ino()), (replacement.dev(), replacement.ino()));
+		assert_eq!(fs::read(&detached).expect("read substituted quarantine leaf"), unrelated);
+		assert_eq!(fs::read(&moved).expect("read moved original"), payload);
+		assert_eq!(fs::read(&alias).expect("read external alias"), payload);
+		fs::remove_dir_all(root).expect("remove temporary directory");
+	}
+
+	#[test]
+	fn append_lock_reclaim_scrub_refusal_reports_detached_original_without_rollback() {
+		let _guard = exchange_hook_test_guard();
+		let root = std::env::temp_dir().join(format!(
+			"gjc-append-lock-reclaim-{}-{}",
+			std::process::id(),
+			SystemTime::now()
+				.duration_since(UNIX_EPOCH)
+				.expect("system time")
+				.as_nanos(),
+		));
+		fs::create_dir(&root).expect("create temporary directory");
+		let target = root.join("gjc-append-lock.append-lock");
+		let payload = b"{\"pid\":2147483647,\"token\":\"stale\"}\n";
+		fs::write(&target, payload).expect("write target payload");
+		let metadata = fs::metadata(&target).expect("stat target");
+		let identity = ExactFileIdentity {
+			dev:               metadata.dev(),
+			ino:               metadata.ino(),
+			nlink:             Some(metadata.nlink()),
+			parent_dev:        None,
+			parent_ino:        None,
+			size:              metadata.size(),
+			mtime_ns:          metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000,
+			ctime_ns:          None,
+			directory:         false,
+			detach_only:       false,
+			quarantine_name:   Some(".quarantine".to_owned()),
+			sha256:            Some(sha256(payload)),
+			allow_hard_link:   false,
+			require_hard_link: false,
+		};
+		let (entered_tx, entered_rx) = mpsc::channel();
+		let (resume_tx, resume_rx) = mpsc::channel();
+		platform::set_after_file_hash_hook(Some((entered_tx, resume_rx)));
+		let target_for_unlink = target.clone();
+		let identity_for_unlink = identity.clone();
+		let unlink = thread::spawn(move || {
+			platform::unlink_append_lock(&target_for_unlink, &identity_for_unlink)
+		});
+		entered_rx.recv().expect("wait for post-hash boundary");
+		let detached = root.join(".quarantine");
+		let alias = root.join("late-alias.append-lock");
+		fs::hard_link(&detached, &alias).expect("link late alias");
+		resume_tx.send(()).expect("resume post-hash check");
+		let result = unlink.join().expect("append-lock scrub thread");
+		platform::set_after_file_hash_hook(None);
+		assert!(!result.ok);
+		assert_eq!(result.code.as_deref(), Some("hard_link_unsupported"));
+		assert_eq!(result.detached_path.as_deref(), Some(detached.to_string_lossy().as_ref()));
+		assert_eq!(result.retained_successor_path, None);
+		assert_eq!(
+			result.retained_placeholder_path.as_deref(),
+			Some(target.to_string_lossy().as_ref())
+		);
+		assert_eq!(fs::read(&alias).expect("read external alias"), payload);
+		assert_eq!(fs::read(&detached).expect("read retained lock"), payload);
+		let placeholder = fs::metadata(&target).expect("stat retained placeholder");
+		assert!(placeholder.is_file());
+		assert_eq!(placeholder.len(), 0);
+		fs::remove_dir_all(root).expect("remove temporary directory");
+	}
+
+	#[test]
+	fn append_lock_reclaim_scrub_refusal_preserves_concurrent_canonical_successor() {
+		let _guard = exchange_hook_test_guard();
+		let root = std::env::temp_dir().join(format!(
+			"gjc-append-lock-reclaim-successor-{}-{}",
+			std::process::id(),
+			SystemTime::now()
+				.duration_since(UNIX_EPOCH)
+				.expect("system time")
+				.as_nanos(),
+		));
+		fs::create_dir(&root).expect("create temporary directory");
+		let target = root.join("gjc-append-lock.append-lock");
+		let payload = b"{\"pid\":2147483647,\"token\":\"stale\"}\n";
+		fs::write(&target, payload).expect("write target payload");
+		let metadata = fs::metadata(&target).expect("stat target");
+		let identity = ExactFileIdentity {
+			dev:               metadata.dev(),
+			ino:               metadata.ino(),
+			nlink:             Some(metadata.nlink()),
+			parent_dev:        None,
+			parent_ino:        None,
+			size:              metadata.size(),
+			mtime_ns:          metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000,
+			ctime_ns:          None,
+			directory:         false,
+			detach_only:       false,
+			quarantine_name:   Some(".quarantine".to_owned()),
+			sha256:            Some(sha256(payload)),
+			allow_hard_link:   false,
+			require_hard_link: false,
+		};
+		let (hash_entered_tx, hash_entered_rx) = mpsc::channel();
+		let (hash_resume_tx, hash_resume_rx) = mpsc::channel();
+		platform::set_after_file_hash_hook(Some((hash_entered_tx, hash_resume_rx)));
+		let target_for_unlink = target.clone();
+		let identity_for_unlink = identity.clone();
+		let unlink = thread::spawn(move || {
+			platform::unlink_append_lock(&target_for_unlink, &identity_for_unlink)
+		});
+		hash_entered_rx.recv().expect("wait for post-hash boundary");
+		let detached = root.join(".quarantine");
+		let alias = root.join("late-alias.append-lock");
+		// Publish a successor over the exchange placeholder while the scrub refuses the
+		// later hard link; the refusal must leave that canonical successor untouched.
+		fs::remove_file(&target).expect("remove exchange placeholder");
+		fs::write(&target, b"concurrent lock successor").expect("publish canonical successor");
+		let successor = fs::metadata(&target).expect("stat successor");
+		fs::hard_link(&detached, &alias).expect("link late alias");
+		hash_resume_tx.send(()).expect("resume post-hash check");
+		let result = unlink.join().expect("append-lock scrub thread");
+		platform::set_after_file_hash_hook(None);
+		assert!(!result.ok);
+		assert_eq!(result.code.as_deref(), Some("hard_link_unsupported"));
+		assert_eq!(result.retained_successor_path, None);
+		assert_eq!(result.retained_placeholder_path, None);
+		assert_eq!(result.detached_path.as_deref(), Some(detached.to_string_lossy().as_ref()));
+		let preserved = fs::metadata(&target).expect("stat preserved successor");
+		assert_eq!((preserved.dev(), preserved.ino()), (successor.dev(), successor.ino()));
+		assert_eq!(
+			fs::read(&target).expect("read preserved successor"),
+			b"concurrent lock successor"
+		);
+		assert_eq!(fs::read(&alias).expect("read external alias"), payload);
+		assert_eq!(fs::read(&detached).expect("read retained original"), payload);
+		let rollback_debris: Vec<_> = fs::read_dir(&root)
+			.expect("list root")
+			.map(|entry| entry.expect("read entry").file_name())
+			.filter(|name| name.to_string_lossy().starts_with(".gjc-exact-unlink-"))
+			.collect();
+		assert!(rollback_debris.is_empty(), "{rollback_debris:?}");
+		fs::remove_dir_all(root).expect("remove temporary directory");
+	}
+
+	#[test]
+	fn tree_scrub_rechecks_hard_links_after_hash_before_truncate() {
+		let _guard = exchange_hook_test_guard();
+		let root = std::env::temp_dir().join(format!(
+			"gjc-tree-post-hash-hard-link-{}-{}",
+			std::process::id(),
+			SystemTime::now()
+				.duration_since(UNIX_EPOCH)
+				.expect("system time")
+				.as_nanos(),
+		));
+		fs::create_dir(&root).expect("create temporary directory");
+		let target = root.join("target");
+		fs::create_dir(&target).expect("create target");
+		fs::write(target.join("payload.bin"), b"post-hash shared payload").expect("write payload");
+		let snapshot = platform::snapshot_directory_tree(&target)
+			.snapshot
+			.expect("snapshot target");
+		let (entered_tx, entered_rx) = mpsc::channel();
+		let (resume_tx, resume_rx) = mpsc::channel();
+		platform::set_after_file_hash_hook(Some((entered_tx, resume_rx)));
+		let target_for_remove = target.clone();
+		let removal = thread::spawn(move || {
+			platform::exact_remove_directory_tree_with_mode(&target_for_remove, &snapshot, None, false)
+		});
+		entered_rx.recv().expect("wait for post-hash boundary");
+		let detached = fs::read_dir(&root)
+			.expect("list root")
+			.map(|entry| entry.expect("read entry").path())
+			.find(|entry| entry.is_dir() && entry.join("payload.bin").exists())
+			.expect("find detached root");
+		let alias = root.join("late-alias.bin");
+		fs::hard_link(detached.join("payload.bin"), &alias).expect("link late alias");
+		resume_tx.send(()).expect("resume post-hash check");
+		let result = removal.join().expect("tree scrub thread");
+		platform::set_after_file_hash_hook(None);
+		assert!(!result.ok);
+		assert_eq!(result.code.as_deref(), Some("hard_link_unsupported"));
+		assert_eq!(result.payload_durable, None);
+		assert_eq!(fs::read(&alias).expect("read external alias"), b"post-hash shared payload");
+		assert_eq!(
+			fs::read(detached.join("payload.bin")).expect("read retained artifact"),
+			b"post-hash shared payload"
+		);
+		fs::remove_dir_all(root).expect("remove temporary directory");
+	}
+
+	#[test]
+	fn single_file_scrub_refuses_nfs_in_place_truncation() {
+		let _guard = exchange_hook_test_guard();
+		let root = std::env::temp_dir().join(format!(
+			"gjc-single-nfs-refusal-{}-{}",
+			std::process::id(),
+			SystemTime::now()
+				.duration_since(UNIX_EPOCH)
+				.expect("system time")
+				.as_nanos(),
+		));
+		fs::create_dir(&root).expect("create temporary directory");
+		let target = root.join("target");
+		let payload = b"nfs refusal payload";
+		fs::write(&target, payload).expect("write target payload");
+		let metadata = fs::metadata(&target).expect("stat target");
+		let identity = ExactFileIdentity {
+			dev:               metadata.dev(),
+			ino:               metadata.ino(),
+			nlink:             Some(metadata.nlink()),
+			parent_dev:        None,
+			parent_ino:        None,
+			size:              metadata.size(),
+			mtime_ns:          metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000,
+			ctime_ns:          None,
+			directory:         false,
+			detach_only:       false,
+			quarantine_name:   Some(".quarantine".to_owned()),
+			sha256:            Some(sha256(payload)),
+			allow_hard_link:   false,
+			require_hard_link: false,
+		};
+		platform::EMULATE_NFS_ATTRIBUTE_CACHE.set(true);
+		let result = platform::exact_unlink(&target, &identity);
+		assert!(!result.ok);
+		assert_eq!(result.code.as_deref(), Some("identity_unavailable"));
+		assert_eq!(
+			result.retained_placeholder_path.as_deref(),
+			Some(target.to_string_lossy().as_ref())
+		);
+		let placeholder = fs::metadata(&target).expect("stat retained placeholder");
+		assert!(placeholder.is_file());
+		assert_eq!(placeholder.len(), 0);
+		let detached = root.join(".quarantine");
+		assert_eq!(result.detached_path.as_deref(), Some(detached.to_string_lossy().as_ref()));
+		assert_eq!(fs::read(&detached).expect("retained original"), payload);
+		fs::remove_dir_all(root).expect("remove temporary directory");
+	}
+
+	#[test]
+	fn single_file_scrub_preserves_post_hash_write_on_nfs() {
+		let _guard = exchange_hook_test_guard();
+		let root = std::env::temp_dir().join(format!(
+			"gjc-single-nfs-post-hash-write-{}-{}",
+			std::process::id(),
+			SystemTime::now()
+				.duration_since(UNIX_EPOCH)
+				.expect("system time")
+				.as_nanos(),
+		));
+		fs::create_dir(&root).expect("create temporary directory");
+		let target = root.join("target");
+		let payload = b"nfs concurrent write payload";
+		fs::write(&target, payload).expect("write target payload");
+		let metadata = fs::metadata(&target).expect("stat target");
+		let mtime_ns = metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000;
+		let identity = ExactFileIdentity {
+			dev: metadata.dev(),
+			ino: metadata.ino(),
+			nlink: Some(metadata.nlink()),
+			parent_dev: None,
+			parent_ino: None,
+			size: metadata.size(),
+			mtime_ns,
+			ctime_ns: None,
+			directory: false,
+			detach_only: false,
+			quarantine_name: Some(".quarantine".to_owned()),
+			sha256: Some(sha256(payload)),
+			allow_hard_link: false,
+			require_hard_link: false,
+		};
+		let replacement = vec![b'X'; payload.len()];
+		let (entered_tx, entered_rx) = mpsc::channel();
+		let (resume_tx, resume_rx) = mpsc::channel();
+		platform::set_after_file_hash_hook(Some((entered_tx, resume_rx)));
+		let target_for_unlink = target.clone();
+		let identity_for_unlink = identity.clone();
+		let unlink = thread::spawn(move || {
+			platform::EMULATE_NFS_ATTRIBUTE_CACHE.set(true);
+			platform::exact_unlink(&target_for_unlink, &identity_for_unlink)
+		});
+		entered_rx.recv().expect("wait for post-hash boundary");
+		let detached = root.join(".quarantine");
+		fs::write(&detached, &replacement).expect("write concurrent payload");
+		// Emulate an NFS attribute cache that hides the writer's timestamp change from
+		// the final fstat, so only the NFS refusal stands between the write and
+		// in-place truncation.
+		let writer = fs::OpenOptions::new()
+			.write(true)
+			.open(&detached)
+			.expect("open detached payload");
+		writer
+			.set_times(fs::FileTimes::new().set_modified(
+				UNIX_EPOCH
+					+ std::time::Duration::from_nanos(
+						u64::try_from(mtime_ns).expect("non-negative mtime"),
+					),
+			))
+			.expect("restore payload mtime");
+		resume_tx.send(()).expect("resume post-hash check");
+		let result = unlink.join().expect("single-file scrub thread");
+		platform::set_after_file_hash_hook(None);
+		assert!(!result.ok);
+		assert_eq!(result.code.as_deref(), Some("identity_unavailable"));
+		assert_eq!(fs::read(&detached).expect("read concurrent payload"), replacement);
+		assert_eq!(result.detached_path.as_deref(), Some(detached.to_string_lossy().as_ref()));
+		fs::remove_dir_all(root).expect("remove temporary directory");
+	}
+
+	#[test]
+	fn tree_scrub_refuses_nfs_in_place_truncation() {
+		let _guard = exchange_hook_test_guard();
+		let root = std::env::temp_dir().join(format!(
+			"gjc-tree-nfs-refusal-{}-{}",
+			std::process::id(),
+			SystemTime::now()
+				.duration_since(UNIX_EPOCH)
+				.expect("system time")
+				.as_nanos(),
+		));
+		fs::create_dir(&root).expect("create temporary directory");
+		let target = root.join("target");
+		fs::create_dir(&target).expect("create target");
+		let payload = b"nfs cached tree payload";
+		fs::write(target.join("payload.bin"), payload).expect("write payload");
+		let snapshot = platform::snapshot_directory_tree(&target)
+			.snapshot
+			.expect("snapshot target");
+		platform::EMULATE_NFS_ATTRIBUTE_CACHE.set(true);
+		let result = platform::exact_remove_directory_tree_with_mode(&target, &snapshot, None, false);
+		assert!(!result.ok);
+		assert_eq!(result.code.as_deref(), Some("identity_unavailable"));
+		let detached = fs::read_dir(&root)
+			.expect("list root")
+			.map(|entry| entry.expect("read entry").path())
+			.find(|entry| entry.is_dir() && entry.join("payload.bin").exists())
+			.expect("find detached root");
+		assert_eq!(fs::read(detached.join("payload.bin")).expect("read retained payload"), payload);
 		fs::remove_dir_all(root).expect("remove temporary directory");
 	}
 
