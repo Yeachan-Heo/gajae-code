@@ -4138,6 +4138,57 @@ describe("human-authoritative Ultragoal stop", () => {
 		}
 	});
 
+	test("a state write waiting for the shared stop fence rechecks the hold after acquiring it", async () => {
+		const h = await harness();
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		const goalId = h.session.getGoalModeState()!.goal.id;
+		const previous = process.env.GJC_SESSION_ID;
+		const holdPath = humanCancellationPath(cwd, sessionId);
+		const lock = stateWriter.withWorkflowStateLock;
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let gated = false;
+		const spy = vi.spyOn(stateWriter, "withWorkflowStateLock").mockImplementation(async (file, fn, options) => {
+			if (!gated && file === holdPath) {
+				gated = true;
+				entered.resolve();
+				await release.promise;
+			}
+			return lock(file, fn, options);
+		});
+		process.env.GJC_SESSION_ID = sessionId;
+		const write = runNativeStateCommand(
+			["ultragoal", "write", "--input", '{"active":true,"current_phase":"active"}'],
+			cwd,
+		);
+		try {
+			await entered.promise;
+			// Publish a force-stop fence under the shared lock while the writer waits
+			// for it, after the writer's earlier hold observation already passed.
+			await stateWriter.withWorkflowStateLock(
+				holdPath,
+				async () => {
+					await stateWriter.writeJsonAtomic(
+						holdPath,
+						await createHumanCancellationMarker(cwd, sessionId, goalId),
+						{ cwd, durable: true },
+					);
+				},
+				{ cwd },
+			);
+			release.resolve();
+			const result = await write;
+			expect(result.status).not.toBe(0);
+			expect(result.stderr).toContain("Ultragoal is on hold");
+		} finally {
+			release.resolve();
+			spy.mockRestore();
+			if (previous === undefined) delete process.env.GJC_SESSION_ID;
+			else process.env.GJC_SESSION_ID = previous;
+		}
+	});
+
 	test("an identity-less startup retry preserves the saved goal's hold identity", async () => {
 		const h = await harness("steer", true, true, { goal: "user" });
 		const cwd = h.root.path();

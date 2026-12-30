@@ -1385,15 +1385,18 @@ async function withHoldAwareStateWriteLock<T>(
 		filePath,
 		async () => {
 			if (sessionId === undefined) return await write();
-			if (await isUltragoalRunHeld(options.cwd ?? process.cwd(), sessionId)) {
-				throw new StateCommandError(
-					2,
-					"Ultragoal is on hold; refusing state mutation. Start a new run in a new session.",
-				);
-			}
+			const cwd = options.cwd ?? process.cwd();
 			return await withWorkflowStateLock(
-				humanCancellationPath(options.cwd ?? process.cwd(), sessionId),
-				write,
+				humanCancellationPath(cwd, sessionId),
+				async () => {
+					if (await isUltragoalRunHeld(cwd, sessionId)) {
+						throw new StateCommandError(
+							2,
+							"Ultragoal is on hold; refusing state mutation. Start a new run in a new session.",
+						);
+					}
+					return await write();
+				},
 				options,
 			);
 		},
