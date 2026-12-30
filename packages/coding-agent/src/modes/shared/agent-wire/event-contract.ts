@@ -54,6 +54,7 @@ const AGENT_SESSION_EVENT_TYPE_REGISTRY: Record<AgentWireEventType, true> = {
 	notice: true,
 	model_fallback_switched: true,
 	thinking_level_changed: true,
+	model_changed: true,
 	goal_updated: true,
 };
 
