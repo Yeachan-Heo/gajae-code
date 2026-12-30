@@ -583,15 +583,16 @@ async function retireGcOwnerTranscript(
 	let ownerOutcome = receipt?.taskArtifactOwnerRetirementOutcome;
 	let ownerRetired = receipt?.state === "owner_retired";
 	try {
-		const shared = await hasSiblingTaskArtifactOwnerTranscript(
-			storage,
-			target.transcriptPath,
-			locator,
-			ownerContext,
-			managedGcProtocolScopeInspectorForScope(continuation.managedScope),
-			target.legacyArtifactGcFence,
-		);
-		if (shared)
+		const sharedOrUnverified = () =>
+			hasSiblingTaskArtifactOwnerTranscript(
+				storage,
+				target.transcriptPath,
+				locator,
+				ownerContext,
+				managedGcProtocolScopeInspectorForScope(continuation.managedScope),
+				target.legacyArtifactGcFence,
+			);
+		if (await sharedOrUnverified())
 			return artifactsRemoved
 				? cleanupPending("task_artifact_owner_shared_with_sibling_transcript", evidence, ownerOutcome, ownerRetired)
 				: { kind: "kept", reason: "task_artifact_owner_shared_with_sibling_transcript" };
@@ -604,6 +605,8 @@ async function retireGcOwnerTranscript(
 				: { kind: "kept", reason: refusal };
 		}
 		if (!receipt) {
+			// A publication failure may be reported after the prepared record is durable.
+			target.legacyArtifactGcFence.protectRetirementFiles();
 			receipt = await publishManagedGcSessionRetirementReceipt(continuation.managedScope, {
 				...receiptTarget,
 				state: "prepared",
@@ -639,6 +642,11 @@ async function retireGcOwnerTranscript(
 			if (artifactPhase.kind !== "artifacts_removed") {
 				return { kind: "kept", reason: "task_artifact_owner_continuation_artifact_phase_incomplete" };
 			}
+			// A legacy detach name cannot be tested by point lookup. Revalidate
+			// the bounded sibling inventory after the last storage await, before
+			// durably advancing past the only record of uncertain artifact effects.
+			if (!receipt.artifactPlan && (await sharedOrUnverified()))
+				return unknownPreparedEffect("artifact_quarantine_scope_unverified");
 			const retained = target.legacyArtifactGcFence.recheck(target.transcriptPath);
 			if (retained) return unknownPreparedEffect(retained);
 			artifactsRemoved = true;
@@ -649,15 +657,7 @@ async function retireGcOwnerTranscript(
 				artifactsRemoved: true,
 			});
 		}
-		if (
-			await hasSiblingTaskArtifactOwnerTranscript(
-				storage,
-				target.transcriptPath,
-				locator,
-				ownerContext,
-				managedGcProtocolScopeInspectorForScope(continuation.managedScope),
-			)
-		)
+		if (await sharedOrUnverified())
 			return cleanupPending(
 				"task_artifact_owner_shared_with_sibling_transcript",
 				evidence,
@@ -684,15 +684,7 @@ async function retireGcOwnerTranscript(
 				progress.outcome,
 				false,
 			);
-		if (
-			await hasSiblingTaskArtifactOwnerTranscript(
-				storage,
-				target.transcriptPath,
-				locator,
-				ownerContext,
-				managedGcProtocolScopeInspectorForScope(continuation.managedScope),
-			)
-		)
+		if (await sharedOrUnverified())
 			return cleanupPending("task_artifact_owner_shared_with_sibling_transcript", evidence, ownerOutcome, true);
 
 		const deletion = await storage.deleteSessionVerified(

@@ -33,9 +33,20 @@ export function captureGcArtifactPlan(transcriptPath: string, quarantineName: st
 export class LegacyArtifactGcFence {
 	#reason?: Refusal;
 	#legacyReplay = false;
+	#retirementPending = false;
 	#plan?: ManagedGcArtifactPlan;
 
+	/** The per-file sweep must not mutate the identity held by a retirement journal. */
+	protectRetirementFiles(): void {
+		this.#retirementPending = true;
+	}
+
+	get retirementPending(): boolean {
+		return this.#retirementPending;
+	}
+
 	beginPreparedReplay(plan: ManagedGcArtifactPlan | undefined): void {
+		this.protectRetirementFiles();
 		this.#legacyReplay = !plan;
 		this.#plan = plan;
 	}

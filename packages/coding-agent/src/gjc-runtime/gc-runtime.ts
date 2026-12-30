@@ -1375,21 +1375,21 @@ async function runGcDiskSessions(input: {
 	try {
 		const entries = await fsp.readdir(surface.root, { withFileTypes: true });
 		if (entries.some(entry => entry.name.startsWith("v2-"))) {
-			orphanReceipts = (
-				await discoverManagedGcSessionRetirementReceipts({
-					agentDir,
-					sessionsRoot: surface.root,
-				})
-			).filter(
-				item =>
-					!storage.existsSync(item.receipt.transcriptPath) &&
-					!transcripts.some(
-						transcript => path.resolve(transcript.path) === path.resolve(item.receipt.transcriptPath),
-					),
-			);
+			const byPath = new Map(transcripts.map(transcript => [path.resolve(transcript.path), transcript]));
+			const journals = await discoverManagedGcSessionRetirementReceipts({ agentDir, sessionsRoot: surface.root });
+			orphanReceipts = journals.filter(({ receipt }) => {
+				const live = byPath.get(path.resolve(receipt.transcriptPath));
+				// The age policy may change between a failed detach and replay. Even
+				// a non-candidate's directory can be bound by a durable receipt.
+				if (live) live.fence.protectRetirementFiles();
+				return !live && !storage.existsSync(receipt.transcriptPath);
+			});
 		}
 	} catch (error) {
 		if (!isEnoent(error)) receiptDiscoveryError = gcDiskErrorText(error);
+		for (const transcript of transcripts) {
+			if (path.basename(transcript.directory).startsWith("v2-")) transcript.fence.protectRetirementFiles();
+		}
 	}
 	const maxAgeMs = policy.sessions_max_age_days * GC_DISK_DAY_MS;
 
@@ -2115,8 +2115,11 @@ async function runGcDiskArtifacts(input: {
 				if (retained === undefined && entries.length > 0) {
 					for (const entry of entries) transcript.fence.observe(entry.name);
 					const inspection = inspectSessionTranscriptFormatBounded(transcript.path, transcript.fence);
-					if (inspection.kind === "supported") recheckRetention = inspection.recheck;
-					else formatProtection = { reason: inspection.reason, withheld: inspection.kind === "failed" };
+					if (inspection.kind !== "supported")
+						formatProtection = { reason: inspection.reason, withheld: inspection.kind === "failed" };
+					else if (transcript.fence.retirementPending)
+						formatProtection = { reason: "retirement_journal_protected", withheld: true };
+					else recheckRetention = inspection.recheck;
 				}
 
 				const keep =

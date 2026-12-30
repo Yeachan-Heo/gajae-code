@@ -178,12 +178,12 @@ function snapshotTree(root: string): string[] {
 	return result;
 }
 
-async function runGc(fixture: Fixture, prune: boolean) {
+async function runGc(fixture: Fixture, prune: boolean, maxAgeDays = 30) {
 	return collectGcDiskReport({
 		agentDir: fixture.agentDir,
 		env: gcEnv(fixture),
 		policy: resolveGcDiskPolicy({
-			sessions_max_age_days: 30,
+			sessions_max_age_days: maxAgeDays,
 			sessions_max_total_bytes: 0,
 			natives_keep_versions: 100,
 			backups_max_age_days: 3650,
@@ -328,6 +328,13 @@ describe("owner-aware disk session retirement", () => {
 		writeSession(fixture.scope, "newest-session", fixture.cwd);
 		const transcript = fs.readFileSync(fixture.transcriptPath);
 		const owner = snapshotTree(fixture.ownerPath);
+		const sibling = fixture.transcriptPath.slice(0, -6);
+		fs.mkdirSync(sibling, { mode: 0o700 });
+		const log = path.join(sibling, "3.bash.log");
+		await Bun.write(log, "still bound", { mode: 0o600 });
+		await Bun.write(path.join(sibling, ".artifact-id-9"), "", { mode: 0o600 });
+		await backdate(log, 90);
+		const originalTree = snapshotTree(sibling);
 		let injected = false;
 		let obstructionPath: string | undefined;
 		const originalDelete = FileSessionStorage.prototype.deleteSessionVerified;
@@ -372,7 +379,20 @@ describe("owner-aware disk session retirement", () => {
 		expect(receipt?.artifactsRemoved).toBeUndefined();
 		if (!obstructionPath) throw new Error("fixture_obstruction_missing");
 		fs.rmSync(obstructionPath, { recursive: true });
+		expect(snapshotTree(sibling)).toEqual(originalTree);
+		for (const prune of [false, true]) {
+			const kept = await runGc(fixture, prune, 180);
+			expect(kept.surfaces.artifacts.records.find(item => item.path === log)).toMatchObject({
+				action: "keep",
+				reason: "retirement_journal_protected",
+			});
+			expect(snapshotTree(sibling)).toEqual(originalTree);
+		}
 		const retry = await runGc(fixture, true);
+		expect(retry.surfaces.sessions.records.find(item => item.path === fixture.transcriptPath)?.reason).not.toContain(
+			"artifact_directory_changed",
+		);
+		expect(fs.existsSync(log)).toBe(false);
 		expect(
 			retry.surfaces.sessions.records.find(record => record.path === fixture.transcriptPath)?.reason,
 		).not.toContain("task_artifact_owner_shared_with_sibling_transcript");
@@ -866,6 +886,39 @@ describe("owner-aware disk session retirement", () => {
 			});
 			expect(snapshotTree(fixture.root)).toEqual(before);
 		}
+	});
+
+	it("blocks a legacy quarantine arriving after the artifact phase returns", async () => {
+		const fixture = makeFixture(5);
+		await backdate(fixture.transcriptPath, 90);
+		writeSession(fixture.scope, "newest-session", fixture.cwd);
+		const { receipt } = await publishPrepared(fixture);
+		const owner = snapshotTree(fixture.ownerPath);
+		const retained = path.join(
+			fixture.scope.directoryPath,
+			`.gjc-delete-gc-${crypto.randomUUID()}-artifacts.removing`,
+		);
+		const original = FileSessionStorage.prototype.deleteSessionVerified;
+		vi.spyOn(FileSessionStorage.prototype, "deleteSessionVerified").mockImplementationOnce(async function (
+			this: FileSessionStorage,
+			...args: Parameters<typeof original>
+		) {
+			const phase = await original.call(this, ...args);
+			fs.mkdirSync(retained, { mode: 0o700 });
+			await Bun.write(path.join(retained, "next-id"), "42", { mode: 0o600 });
+			return phase;
+		});
+		const report = await runGc(fixture, true);
+		expect(report.surfaces.sessions.records.find(item => item.path === fixture.transcriptPath)).toMatchObject({
+			action: "reclaim_failed",
+			phase: "artifacts",
+			error: expect.stringContaining("prepared_artifact_effect_unknown"),
+		});
+		expect(await Bun.file(path.join(retained, "next-id")).text()).toBe("42");
+		expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
+		expect(await readManagedGcSessionRetirementReceiptReadOnly(fixture.scope, fixture.transcriptPath)).toEqual(
+			receipt,
+		);
 	});
 
 	it("rejects a detached namespace-bearing quarantine arriving after legacy replay admission", async () => {
