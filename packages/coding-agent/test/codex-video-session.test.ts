@@ -158,6 +158,34 @@ test.skipIf(!Bun.which("ffmpeg") || !Bun.which("ffprobe"))(
 					await session.waitForIdle();
 				}
 			}
+			// Tracked follow-up submissions must keep prepared video on the actual user message,
+			// not just in session.prompt's streamingBehavior queue snapshot.
+			hold = { started: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
+			const trackedActive = session.prompt("Hold this turn for tracked follow-up");
+			try {
+				await hold.started.promise;
+				await session.submitUserMessage("Tracked queued video", {
+					deliverAs: "followUp",
+					trackSubmission: true,
+					videoReferences: videos,
+				});
+			} finally {
+				hold.release.resolve();
+				hold = undefined;
+				await trackedActive;
+				await session.waitForIdle();
+			}
+			const trackedMessage = session.agent.state.messages.findLast(
+				message => message.role === "user" && JSON.stringify(message.content).includes("Tracked queued video"),
+			);
+			if (!trackedMessage) throw new Error("Missing tracked follow-up user message");
+			if (trackedMessage.role !== "user") throw new Error("Unexpected tracked follow-up message role");
+			const trackedVideo = trackedMessage.videoReferences?.[0];
+			expect(trackedVideo).toMatchObject({ videoId: videos[0].videoId });
+			const trackedPreview = trackedVideo?.codexPreview;
+			if (!trackedPreview || typeof trackedPreview === "string") throw new Error("Missing prepared video preview");
+			expect(trackedPreview.frames.length).toBeGreaterThan(0);
+			expect(trackedPreview.frames[0]?.image_url).toStartWith("data:image/jpeg;base64,");
 			settings.set("images.blockImages", true);
 			await session.prompt("No images");
 			expect(requests.at(-1)).not.toContain("base64");
