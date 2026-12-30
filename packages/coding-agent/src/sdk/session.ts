@@ -2263,7 +2263,7 @@ async function createRegisteredSession(
 		// capturing the launch root. Before the manager exists the launch cwd is the
 		// only truth available, and it is also the manager's initial cwd.
 		let liveSessionManager: SessionManager | undefined;
-		const getLiveCwd = (): string => liveSessionManager?.getCwd() ?? cwd;
+		const getLiveCwd = (): string => (session?.toolSessionManager ?? liveSessionManager)?.getCwd() ?? cwd;
 		const runtimeServices = createOptionalRuntimeServices(settings, options.runtimeServices, { cwd: getLiveCwd });
 		modelRegistry.applyConfiguredModelBindings(settings);
 		logger.time("initializeWithSettings", initializeWithSettings, settings);
@@ -4117,13 +4117,13 @@ async function createRegisteredSession(
 				: undefined;
 		const toolSession: ToolSession = {
 			get cwd() {
-				return sessionManager.getCwd();
+				return getLiveCwd();
 			},
 			get filesystemRoot() {
-				return sessionManager.isFilesystemConfined() ? sessionManager.getCwd() : undefined;
+				return getToolSessionManager().isFilesystemConfined() ? getLiveCwd() : undefined;
 			},
 			get confineNetworkMode() {
-				return sessionManager.isFilesystemConfined() ? (options.confineNetwork ?? "none") : undefined;
+				return getToolSessionManager().isFilesystemConfined() ? (options.confineNetwork ?? "none") : undefined;
 			},
 			hasUI: options.hasUI ?? false,
 			profileAuthority,
@@ -4200,7 +4200,8 @@ async function createRegisteredSession(
 										"Cannot rescope a session with caller-owned MCP authority; recreate the session at the target cwd.",
 									);
 								}
-								return sessionManager.runExclusiveCwdMoveTransition(async () => {
+								const moveManager = getToolSessionManager();
+								return moveManager.runExclusiveCwdMoveTransition(async () => {
 									if (moveConsumed) {
 										throw new Error(
 											"This session has already been rescoped; only one agent-invoked move is allowed per session.",
@@ -4211,7 +4212,7 @@ async function createRegisteredSession(
 											"A workflow skill is active in this session; finish or exit it before rescoping.",
 										);
 									}
-									const from = sessionManager.getCwd();
+									const from = moveManager.getCwd();
 									const sourceHandle = await SessionManager.openNoFollowDirectory(from);
 									const sourceOpened = await sourceHandle.stat({ bigint: true });
 									if (!sourceOpened.isDirectory()) {
@@ -4313,7 +4314,7 @@ async function createRegisteredSession(
 										// `process.cwd() === from`: sibling sessions launched at the same
 										// root both satisfy that, so acting on it would chdir the process
 										// and clear process-global caches underneath the sibling.
-										const ownsProcessCwd = SessionManager.isProcessCwdOwner(sessionManager);
+										const ownsProcessCwd = SessionManager.isProcessCwdOwner(moveManager);
 										const restoreLaunchRoot = async (failure: unknown): Promise<never> => {
 											const restoreErrors: Error[] = [];
 											if (ownsProcessCwd) {
@@ -4394,17 +4395,17 @@ async function createRegisteredSession(
 												await restoreLaunchRoot(rescopeFailure);
 											}
 											try {
-												await sessionManager.flush();
+												await moveManager.flush();
 												// Commit last: `moveTo` re-validates the pinned identity through
 												// the still-open handle at the state-changing boundary.
-												await sessionManager.moveTo(canonicalTarget, {
+												await moveManager.moveTo(canonicalTarget, {
 													expectedIdentity,
 													targetHandle,
 													expectedSourceIdentity: { dev: sourceOpened.dev, ino: sourceOpened.ino },
 													sourceHandle,
 												});
 											} catch (error) {
-												const committedCwd = sessionManager.getCwd();
+												const committedCwd = moveManager.getCwd();
 												const stayedAtLaunchRoot = path.resolve(committedCwd) === path.resolve(from);
 												if (stayedAtLaunchRoot) await restoreLaunchRoot(error);
 												// SessionManager can publish the durable move before a later metadata
@@ -4429,7 +4430,7 @@ async function createRegisteredSession(
 											// Cwd-derived read-only state the prompt and subagents consume.
 											// Best-effort by design: the move is committed, and a failed
 											// re-discovery must not present a committed move as a failure.
-											await applyRescopedReadState(sessionManager.getCwd());
+											await applyRescopedReadState(moveManager.getCwd());
 											try {
 												await session?.refreshSshTool({ activateIfAvailable: true });
 											} catch (error) {
@@ -4437,10 +4438,10 @@ async function createRegisteredSession(
 												// on its next activation attempt.
 												logger.warn("Committed session rescope could not refresh the SSH tool", {
 													error: safeErrorForLog(error),
-													cwd: sessionManager.getCwd(),
+													cwd: moveManager.getCwd(),
 												});
 											}
-											return { from, to: sessionManager.getCwd() };
+											return { from, to: moveManager.getCwd() };
 										} finally {
 											await targetHandle.close().catch(() => {});
 										}
@@ -6758,7 +6759,7 @@ async function createRegisteredSession(
 			const { loadSshTool } = await import("../tools/ssh");
 			const sshTool = (await loadSshTool({
 				...toolSession,
-				cwd: sessionManager.getCwd(),
+				cwd: getLiveCwd(),
 			})) as unknown as AgentTool | null;
 			if (!sshTool) return null;
 			const wrapped = wrapToolWithMetaNotice(sshTool);
@@ -6787,7 +6788,7 @@ async function createRegisteredSession(
 					getToolContext: () => toolContextStore.getContext(),
 					emitEvent: event => cursorEventEmitter?.(event),
 					createEventEmitter: () => agent.createExternalEventEmitterForCurrentRun(),
-					filesystemRoot: () => (sessionManager.isFilesystemConfined() ? sessionManager.getCwd() : undefined),
+					filesystemRoot: () => toolSession.filesystemRoot,
 				});
 			}
 			return cursorExecHandlersInstance;
@@ -7328,11 +7329,12 @@ async function createRegisteredSession(
 				.map(tool =>
 					guardToolForUltragoalAsk(
 						tool,
-						() => sessionManager.getCwd(),
+						getLiveCwd,
 						// AgentSession reuses this proxy rather than installing a second ask guard.
 						() => ({
-							sessionId: sessionManager.getSessionId?.() ?? null,
-							skipProjectSettings: sessionManager.isFilesystemConfined() || settings.skipsProjectSettings,
+							sessionId: getToolSessionManager().getSessionId(),
+							skipProjectSettings:
+								getToolSessionManager().isFilesystemConfined() || settings.skipsProjectSettings,
 						}),
 						toolSession.getSessionAgentDir,
 					),
@@ -8387,6 +8389,7 @@ async function createRegisteredSession(
 				await session?.refreshBaseSystemPrompt();
 			},
 			reloadSshTool,
+			invalidateTaskForMove: taskFacade ? cwd => taskFacade.invalidateForSessionMove(cwd) : undefined,
 			requestedToolNames: requestedToolNameSet,
 			strictToolAllowlist: options.strictToolAllowlist,
 			explicitEmptyToolSelection: hasExplicitEmptyToolSelection,
@@ -8726,12 +8729,6 @@ async function createRegisteredSession(
 				unregisterSubsessionMoveListener?.();
 				unregisterSubsessionMoveListener = undefined;
 			});
-		}
-		if (taskFacade) {
-			const unregisterTaskMoveListener = sessionManager.registerAfterMoveListener(move =>
-				taskFacade.invalidateForSessionMove(move.newCwd),
-			);
-			session.registerToolSessionCleanup(unregisterTaskMoveListener);
 		}
 		const cleanupOwnedManager = cleanupOwnedMcpManager;
 		const sessionOwnedMcpManager = ownsMcpManager ? mcpManager : undefined;

@@ -1455,6 +1455,8 @@ export interface AgentSessionConfig {
 	skipIgnoreFiles?: boolean;
 	/** Called after a lazy first-turn scan publishes the resolved tree to the stable prompt builder. */
 	onWorkspaceTreeReady?: (tree: WorkspaceTree) => void | Promise<void>;
+	/** Drop the SDK's cwd-bound Task implementation after a committed move. */
+	invalidateTaskForMove?: (cwd: string) => void;
 	/** Rebuild the SSH tool from current capability discovery results. */
 	reloadSshTool?: () => Promise<AgentTool | null>;
 	requestedToolNames?: ReadonlySet<string>;
@@ -5442,6 +5444,7 @@ export class AgentSession {
 	#unregisterResourceGc?: () => void;
 	#unregisterRuntimeStateFinalizer?: () => void;
 	#coordinatorRuntimeStateFileOverrideForTests: string | undefined = undefined;
+	readonly #bindMoveListeners: () => void;
 	#unregisterBeforeMoveListener?: () => void;
 	#unregisterMoveAbortListener?: () => void;
 	#unregisterMovePublicationListener?: () => void;
@@ -7980,119 +7983,99 @@ export class AgentSession {
 				cwd: () => this.sessionManager.getCwd(),
 			});
 		}
-		this.#registerRuntimeStateFinalizer();
-		this.#unregisterBeforeMoveListener = this.sessionManager.registerBeforeMoveListener(async move => {
-			const admittedBeforeBarrier = this.#beginCoordinatorRescopeBarrier();
-			await Promise.allSettled([
-				...admittedBeforeBarrier.eventHandlers,
-				...admittedBeforeBarrier.releasedBarrierPersists,
-			]);
-			this.#bindPendingAgentEndToRescopeBarrier();
-			await this.#drainUnbarrieredCoordinatorPersists();
-			this.#advanceCoordinatorPersistGeneration();
-			const moveId = crypto.randomUUID();
-			this.#coordinatorRescopeMoveId = moveId;
-			await prepareCoordinatorRuntimeStateRescope({
-				moveId,
-				sessionId: this.sessionId,
-				previousCwd: move.previousCwd,
-				newCwd: move.newCwd,
-				previousCwdIdentity: move.previousCwdIdentity,
-				newCwdIdentity: move.newCwdIdentity,
-				previousSessionFile: move.previousSessionFile ?? null,
-				newSessionFile: move.newSessionFile ?? null,
-				// The rescope family must decide pin-vs-derived from the marker THIS session
-				// owns, never from the ambient pin (#5473).
-				stateFile: this.#runtimeStateMarkerFile({ sessionId: this.sessionId, cwd: move.previousCwd }),
-			});
-		});
-		this.#unregisterMoveAbortListener = this.sessionManager.registerMoveAbortListener(async move => {
-			const moveId = this.#coordinatorRescopeMoveId;
-			try {
-				if (moveId && !move.preserveRecoveryJournal) {
-					await clearCoordinatorRuntimeStateRescope(
-						{
-							sessionId: this.sessionId,
-							cwd: move.newCwd,
-							sessionFile: move.newSessionFile ?? null,
-							stateFile: this.#runtimeStateMarkerFile({ sessionId: this.sessionId, cwd: move.newCwd }),
-						},
-						moveId,
-						move.previousCwd,
-					);
-				}
-			} finally {
-				this.#coordinatorRescopeMoveId = undefined;
-				this.#endCoordinatorRescopeBarrier();
-			}
-		});
-		this.#unregisterMovePublicationListener = this.sessionManager.registerMovePublicationListener(async move => {
-			const moveId = this.#coordinatorRescopeMoveId;
-			if (!moveId) throw new Error("Coordinator rescope publication has no prepared move identity.");
-			await markCoordinatorRuntimeStateRescopePublishing(
-				{
+		const invalidateTaskForMove = config.invalidateTaskForMove;
+		this.#bindMoveListeners = () => {
+			this.#unregisterBeforeMoveListener?.();
+			this.#unregisterMoveAbortListener?.();
+			this.#unregisterMovePublicationListener?.();
+			this.#unregisterAfterMoveListener?.();
+			this.#registerRuntimeStateFinalizer();
+			this.#unregisterBeforeMoveListener = this.sessionManager.registerBeforeMoveListener(async move => {
+				const admittedBeforeBarrier = this.#beginCoordinatorRescopeBarrier();
+				await Promise.allSettled([
+					...admittedBeforeBarrier.eventHandlers,
+					...admittedBeforeBarrier.releasedBarrierPersists,
+				]);
+				this.#bindPendingAgentEndToRescopeBarrier();
+				await this.#drainUnbarrieredCoordinatorPersists();
+				this.#advanceCoordinatorPersistGeneration();
+				const moveId = crypto.randomUUID();
+				this.#coordinatorRescopeMoveId = moveId;
+				await prepareCoordinatorRuntimeStateRescope({
+					moveId,
 					sessionId: this.sessionId,
-					cwd: move.newCwd,
-					sessionFile: move.newSessionFile ?? null,
-					stateFile: this.#runtimeStateMarkerFile({ sessionId: this.sessionId, cwd: move.newCwd }),
-				},
-				move.previousCwd,
-				moveId,
-			);
-		});
-		// Every committed rescope (`move_session`, `/move`, SDK/ACP `session.cwd.move`) funnels
-		// through SessionManager.moveTo, so one after-move listener covers all surfaces: it
-		// relocates the coordinator-shared runtime state to the new cwd (otherwise the identity
-		// fence refuses every later persist) and rebinds the postmortem finalizer, which
-		// otherwise keeps writing terminal state to the launch root's cwd/session file.
-		this.#unregisterAfterMoveListener = this.sessionManager.registerAfterMoveListener(async move => {
-			try {
-				await relocateRestartCleanupPointer({
 					previousCwd: move.previousCwd,
 					newCwd: move.newCwd,
-					sessionId: this.sessionId,
-					agentDir: this.getSessionAgentDir(),
-					previousSessionFile: move.previousSessionFile,
-					nextSessionFile: this.sessionManager.getSessionFile() ?? undefined,
+					previousCwdIdentity: move.previousCwdIdentity,
+					newCwdIdentity: move.newCwdIdentity,
+					previousSessionFile: move.previousSessionFile ?? null,
+					newSessionFile: move.newSessionFile ?? null,
+					// The rescope family must decide pin-vs-derived from the marker THIS session
+					// owns, never from the ambient pin (#5473).
+					stateFile: this.#runtimeStateMarkerFile({ sessionId: this.sessionId, cwd: move.previousCwd }),
 				});
-			} catch (error) {
-				logger.warn("Failed to relocate restart cleanup authority after session move", {
-					error: error instanceof Error ? error.message : String(error),
-				});
-			}
-			try {
-				// A move can promote an explicit --session-dir destination to managed
-				// storage without changing the session id. Its local root changes from
-				// artifacts/local to scratch, so complete migration before releasing
-				// the rescope barrier or allowing the next prompt's sync resolver.
-				await initializeLocalRoot(this.#localProtocolOptions());
-				const relocated = await relocateCoordinatorRuntimeStateForRescope(
-					{
-						sessionId: this.sessionId,
-						cwd: move.newCwd,
-						sessionFile: this.sessionManager.getSessionFile() ?? null,
-						previousSessionFile: move.previousSessionFile ?? null,
-						stateFile: this.#runtimeStateMarkerFile({ sessionId: this.sessionId, cwd: move.newCwd }),
-					},
-					move.previousCwd,
-				);
-				if (!relocated) throw new Error("Coordinator runtime state rescope was refused.");
-				await clearCoordinatorRuntimeStateRescope(
-					{
-						sessionId: this.sessionId,
-						cwd: move.newCwd,
-						sessionFile: this.sessionManager.getSessionFile() ?? null,
-						stateFile: this.#runtimeStateMarkerFile({ sessionId: this.sessionId, cwd: move.newCwd }),
-					},
-					this.#coordinatorRescopeMoveId,
-					move.previousCwd,
-				);
-			} catch (error) {
-				// Publication has already committed, so the move-abort listener cannot
-				// recover this state. Retry coordinator relocation independently of the
-				// failed local-root gate so later persists cannot remain behind a barrier
-				// that no longer has a rollback path.
+			});
+			this.#unregisterMoveAbortListener = this.sessionManager.registerMoveAbortListener(async move => {
+				const moveId = this.#coordinatorRescopeMoveId;
 				try {
+					if (moveId && !move.preserveRecoveryJournal) {
+						await clearCoordinatorRuntimeStateRescope(
+							{
+								sessionId: this.sessionId,
+								cwd: move.newCwd,
+								sessionFile: move.newSessionFile ?? null,
+								stateFile: this.#runtimeStateMarkerFile({ sessionId: this.sessionId, cwd: move.newCwd }),
+							},
+							moveId,
+							move.previousCwd,
+						);
+					}
+				} finally {
+					this.#coordinatorRescopeMoveId = undefined;
+					this.#endCoordinatorRescopeBarrier();
+				}
+			});
+			this.#unregisterMovePublicationListener = this.sessionManager.registerMovePublicationListener(async move => {
+				const moveId = this.#coordinatorRescopeMoveId;
+				if (!moveId) throw new Error("Coordinator rescope publication has no prepared move identity.");
+				await markCoordinatorRuntimeStateRescopePublishing(
+					{
+						sessionId: this.sessionId,
+						cwd: move.newCwd,
+						sessionFile: move.newSessionFile ?? null,
+						stateFile: this.#runtimeStateMarkerFile({ sessionId: this.sessionId, cwd: move.newCwd }),
+					},
+					move.previousCwd,
+					moveId,
+				);
+			});
+			// Every committed rescope (`move_session`, `/move`, SDK/ACP `session.cwd.move`) funnels
+			// through SessionManager.moveTo, so one after-move listener covers all surfaces: it
+			// relocates the coordinator-shared runtime state to the new cwd (otherwise the identity
+			// fence refuses every later persist) and rebinds the postmortem finalizer, which
+			// otherwise keeps writing terminal state to the launch root's cwd/session file.
+			this.#unregisterAfterMoveListener = this.sessionManager.registerAfterMoveListener(async move => {
+				invalidateTaskForMove?.(move.newCwd);
+				try {
+					await relocateRestartCleanupPointer({
+						previousCwd: move.previousCwd,
+						newCwd: move.newCwd,
+						sessionId: this.sessionId,
+						agentDir: this.getSessionAgentDir(),
+						previousSessionFile: move.previousSessionFile,
+						nextSessionFile: this.sessionManager.getSessionFile() ?? undefined,
+					});
+				} catch (error) {
+					logger.warn("Failed to relocate restart cleanup authority after session move", {
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
+				try {
+					// A move can promote an explicit --session-dir destination to managed
+					// storage without changing the session id. Its local root changes from
+					// artifacts/local to scratch, so complete migration before releasing
+					// the rescope barrier or allowing the next prompt's sync resolver.
+					await initializeLocalRoot(this.#localProtocolOptions());
 					const relocated = await relocateCoordinatorRuntimeStateForRescope(
 						{
 							sessionId: this.sessionId,
@@ -8103,7 +8086,7 @@ export class AgentSession {
 						},
 						move.previousCwd,
 					);
-					if (!relocated) throw new Error("Coordinator runtime state rescope recovery was refused.");
+					if (!relocated) throw new Error("Coordinator runtime state rescope was refused.");
 					await clearCoordinatorRuntimeStateRescope(
 						{
 							sessionId: this.sessionId,
@@ -8114,20 +8097,49 @@ export class AgentSession {
 						this.#coordinatorRescopeMoveId,
 						move.previousCwd,
 					);
-				} catch (recoveryError) {
-					logger.error("Failed to recover coordinator runtime state after committed session move", {
-						cwd: move.newCwd,
-						error: String(error),
-						recoveryError: String(recoveryError),
-					});
+				} catch (error) {
+					// Publication has already committed, so the move-abort listener cannot
+					// recover this state. Retry coordinator relocation independently of the
+					// failed local-root gate so later persists cannot remain behind a barrier
+					// that no longer has a rollback path.
+					try {
+						const relocated = await relocateCoordinatorRuntimeStateForRescope(
+							{
+								sessionId: this.sessionId,
+								cwd: move.newCwd,
+								sessionFile: this.sessionManager.getSessionFile() ?? null,
+								previousSessionFile: move.previousSessionFile ?? null,
+								stateFile: this.#runtimeStateMarkerFile({ sessionId: this.sessionId, cwd: move.newCwd }),
+							},
+							move.previousCwd,
+						);
+						if (!relocated) throw new Error("Coordinator runtime state rescope recovery was refused.");
+						await clearCoordinatorRuntimeStateRescope(
+							{
+								sessionId: this.sessionId,
+								cwd: move.newCwd,
+								sessionFile: this.sessionManager.getSessionFile() ?? null,
+								stateFile: this.#runtimeStateMarkerFile({ sessionId: this.sessionId, cwd: move.newCwd }),
+							},
+							this.#coordinatorRescopeMoveId,
+							move.previousCwd,
+						);
+					} catch (recoveryError) {
+						logger.error("Failed to recover coordinator runtime state after committed session move", {
+							cwd: move.newCwd,
+							error: String(error),
+							recoveryError: String(recoveryError),
+						});
+					}
+					throw error;
+				} finally {
+					this.#registerRuntimeStateFinalizer();
+					this.#coordinatorRescopeMoveId = undefined;
+					this.#endCoordinatorRescopeBarrier();
 				}
-				throw error;
-			} finally {
-				this.#registerRuntimeStateFinalizer();
-				this.#coordinatorRescopeMoveId = undefined;
-				this.#endCoordinatorRescopeBarrier();
-			}
-		});
+			});
+		};
+		this.#bindMoveListeners();
 		// Power assertions are taken per turn (see #beginInFlight); nothing acquired here.
 		this.#evalKernelOwnerId = config.evalKernelOwnerId ?? `agent-session:${Snowflake.next()}`;
 		this.#recoveryHydrationContext = config.recoveryHydrationContext;
@@ -29139,6 +29151,7 @@ export class AgentSession {
 		// it with handoff and the other transitions via the shared lease.
 		this.#beginSessionTransition("fork");
 		try {
+			using _sourceCwd = this.sessionManager.reserveCwdForFork();
 			const previousSessionFile = this.sessionFile;
 			const previousWorkflowGateSessionId = this.sessionId;
 			const previousSessionIdentity = this.sessionManager.getSessionId();
@@ -29188,6 +29201,7 @@ export class AgentSession {
 					undefined,
 					{ confined: previousManager.isFilesystemConfined() },
 				);
+				using _candidateCwd = forkedManager.reserveCwdForFork();
 				forkedManager.setRestartSeedProjectionPolicy(this.getSessionAgentDir(), this.#obfuscator);
 				let exactRetirement: PreparedExactMcpRetirement | undefined;
 				let adopted = false;
@@ -29263,6 +29277,11 @@ export class AgentSession {
 					throw error;
 				}
 				this.#toolSessionManager = forkedManager;
+				if (SessionManager.isProcessCwdOwner(previousManager)) {
+					SessionManager.releaseProcessCwdOwnership(previousManager);
+					SessionManager.claimProcessCwdOwnership(forkedManager);
+				}
+				this.#bindMoveListeners();
 				this.retireSessionAgentModelOverrides();
 				this.#commitSessionTransition();
 				this.#dropCopiedRestartSeedMessages();
