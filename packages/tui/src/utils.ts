@@ -94,7 +94,13 @@ export function truncateToWidth(
 	// the Rust `unwrap_or`s.
 	const safeText = typeof text === "string" ? text : String(text ?? "");
 	const safeWidth = Number.isFinite(maxWidth) ? Math.max(0, Math.trunc(maxWidth)) : 0;
-	if (safeText.includes(CURSOR_MARKER) && visibleWidthRaw(safeText) <= safeWidth) return safeText;
+	if (safeText.includes(CURSOR_MARKER)) {
+		const textWidth = visibleWidthRaw(safeText);
+		if (textWidth <= safeWidth) {
+			if (pad === true && textWidth < safeWidth) return `${safeText}${" ".repeat(safeWidth - textWidth)}`;
+			return safeText;
+		}
+	}
 	let resolvedEllipsis: Ellipsis | null | undefined | string = ellipsisKind;
 	if (typeof resolvedEllipsis === "string") {
 		resolvedEllipsis = resolvedEllipsis === "" ? Ellipsis.Omit : Ellipsis.Unicode;

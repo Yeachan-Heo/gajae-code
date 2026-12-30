@@ -749,7 +749,19 @@ export class AttachedSession {
 		if (this.#disposed || this.#connectionState === "closed") return;
 		if (this.#controlMode === enabled) return;
 		this.#controlMode = enabled;
+		this.#syncRouterResponderCapabilities();
 		this.#emitChange();
+	}
+
+	#syncRouterResponderCapabilities(): void {
+		const router = this.#router;
+		if (!router) return;
+		void router
+			.updateResponderCapabilities({
+				gateResponder: this.#controlMode,
+				executionApprovalResponder: this.#controlMode,
+			})
+			.catch(error => logger.warn(`Attached session responder capability renegotiation failed: ${String(error)}`));
 	}
 
 	async start(): Promise<void> {
@@ -934,8 +946,8 @@ export class AttachedSession {
 		router = new SessionRouter({
 			agentDir: this.#agentDir,
 			observer: true,
-			gateResponder: true,
-			executionApprovalResponder: true,
+			gateResponder: this.#controlMode,
+			executionApprovalResponder: this.#controlMode,
 			sessionIds: [this.sessionId],
 			requiredEndpointIncarnation: hostedChild.endpointIncarnation,
 			deps: {
@@ -1543,22 +1555,44 @@ export class AttachedSession {
 		const transport = this.#requireTransport();
 		let attempt: AbortAttempt | undefined;
 		if (transport.operatorAbort) {
-			attempt = this.#abortAttempts.get(scope);
-			if (!attempt) {
-				let expectedSdkRunToken = activeTurnExpectedToken(this.#activeTurn);
-				if (!expectedSdkRunToken) {
-					await this.#refreshInfo({ throwOnFailure: false });
+			const cached = this.#abortAttempts.get(scope);
+			let expectedSdkRunToken = activeTurnExpectedToken(this.#activeTurn);
+			if (cached) {
+				// An unresolved abort attempt belongs to the run it was issued for. A known
+				// successor token already proves it cannot be reused; otherwise confirm the
+				// current authoritative run before replaying the same key.
+				if (!expectedSdkRunToken || expectedSdkRunToken === cached.expectedSdkRunToken) {
+					try {
+						await this.#refreshInfo({ throwOnFailure: true });
+					} catch {
+						if (this.#running) {
+							throw new AttachedSessionError(
+								"abort_target_unavailable",
+								"Cannot confirm the active turn before retrying an unresolved cancellation.",
+							);
+						}
+						this.#abortAttempts.delete(scope);
+						return { ok: true, aborted: false, turn: "no_active_turn" };
+					}
 					expectedSdkRunToken = activeTurnExpectedToken(this.#activeTurn);
 				}
-				if (!expectedSdkRunToken) {
-					if (this.#running) {
-						throw new AttachedSessionError(
-							"abort_target_unavailable",
-							"Cannot cancel the active turn because its authoritative run identity is unavailable.",
-						);
-					}
-					return { ok: true, aborted: false, turn: "no_active_turn" };
+			} else if (!expectedSdkRunToken) {
+				await this.#refreshInfo({ throwOnFailure: false });
+				expectedSdkRunToken = activeTurnExpectedToken(this.#activeTurn);
+			}
+			if (!expectedSdkRunToken) {
+				if (cached) this.#abortAttempts.delete(scope);
+				if (this.#running) {
+					throw new AttachedSessionError(
+						"abort_target_unavailable",
+						"Cannot cancel the active turn because its authoritative run identity is unavailable.",
+					);
 				}
+				return { ok: true, aborted: false, turn: "no_active_turn" };
+			}
+			if (cached && cached.expectedSdkRunToken === expectedSdkRunToken) {
+				attempt = cached;
+			} else {
 				attempt = {
 					idempotencyKey: `gjc:attach:turn.abort:${scope}:${randomUUID()}`,
 					expectedSdkRunToken,

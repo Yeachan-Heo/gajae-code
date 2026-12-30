@@ -1046,13 +1046,13 @@ describe("attached session model", () => {
 		await attached.stop();
 	});
 
-	test("advertises gate and execution-approval responder capabilities", async () => {
+	test("advertises gate and execution-approval responder capabilities only while control mode is active", async () => {
 		const repo = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-attach-responder-"));
 		const agentDir = path.join(repo, ".gjc", "agent");
 		const sessionId = "responder-session";
 		const endpointMtimeMs = await writeAttachEndpoint(repo, sessionId);
 		await getSecureLocalAuthority(agentDir);
-		let capabilities: readonly string[] | undefined;
+		const capabilities: Array<readonly string[] | undefined> = [];
 		const attached = new AttachedSession({
 			agentDir,
 			sessionId,
@@ -1061,7 +1061,7 @@ describe("attached session model", () => {
 			routerDeps: {
 				createIndex: () => attachRouterIndex(repo, sessionId, endpointMtimeMs),
 				createClient: async authority => {
-					capabilities = authority.capabilities;
+					capabilities.push(authority.capabilities);
 					return attachRouterClient(sessionId, repo);
 				},
 				setInterval: (() => 0) as unknown as typeof setInterval,
@@ -1070,7 +1070,17 @@ describe("attached session model", () => {
 		});
 		try {
 			await attached.start();
-			expect(capabilities).toEqual(expect.arrayContaining(["gate_responder_v1", "execution_approval_responder_v1"]));
+			expect(capabilities).toHaveLength(1);
+			expect(capabilities[0]).not.toContain("gate_responder_v1");
+			expect(capabilities[0]).not.toContain("execution_approval_responder_v1");
+			attached.setControlMode(true);
+			await waitFor(() => capabilities.length === 2, "control-mode capability renegotiation did not reconnect");
+			expect(capabilities[1]).toContain("gate_responder_v1");
+			expect(capabilities[1]).toContain("execution_approval_responder_v1");
+			attached.setControlMode(false);
+			await waitFor(() => capabilities.length === 3, "read-only capability renegotiation did not reconnect");
+			expect(capabilities[2]).not.toContain("gate_responder_v1");
+			expect(capabilities[2]).not.toContain("execution_approval_responder_v1");
 		} finally {
 			await attached.stop().catch(() => {});
 			await fs.rm(repo, { recursive: true, force: true });
@@ -2338,6 +2348,36 @@ describe("attached session model", () => {
 			connectSpy.mockRestore();
 			await attached.stop().catch(() => {});
 			await fs.rm(repo, { recursive: true, force: true });
+		}
+	});
+
+	test("refuses to reuse an unresolved cancellation key when the active run cannot be confirmed", async () => {
+		const transport = new FakeTransport();
+		const attached = new AttachedSession({
+			agentDir: "/unused",
+			sessionId: "child-1",
+			pollIntervalMs: 0,
+			controlMode: true,
+			transport,
+		});
+		try {
+			await attached.start();
+			await attached.prompt(attached.handle, "first", "turn-a");
+			transport.operatorAbortHandler = () => {
+				throw new SdkClientError("timeout", "Cancellation response was lost.");
+			};
+			await expect(attached.cancelActiveTurn("turn")).rejects.toThrow("Cancellation response was lost.");
+			expect(transport.operatorAborts).toHaveLength(1);
+			transport.queryHandler = query => {
+				if (query === "session.info") throw new Error("session info unavailable");
+				return undefined;
+			};
+			await expect(attached.cancelActiveTurn("turn")).rejects.toMatchObject({
+				code: "abort_target_unavailable",
+			});
+			expect(transport.operatorAborts).toHaveLength(1);
+		} finally {
+			await attached.stop();
 		}
 	});
 });

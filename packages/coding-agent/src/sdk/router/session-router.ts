@@ -421,7 +421,8 @@ type AttachedSession = {
 	/** No-follow endpoint identity proven before this attachment became current. */
 	readonly endpointIdentity: SessionEndpointIdentity;
 	readonly runEpoch: number;
-	readonly client: SessionRouterClient;
+	client: SessionRouterClient;
+	disposeClient?: () => void;
 	readonly indexed: IndexedSession;
 	readonly cursor: { seq: number };
 	readonly barrier: ReplayBarrier;
@@ -704,7 +705,7 @@ type AdoptedSession = {
 export class SessionRouter {
 	readonly #agentDir: string;
 	readonly #secureLocalOperations: ReadonlySet<SecureLocalOperation>;
-	readonly #executionApprovalResponder: boolean;
+	#executionApprovalResponder: boolean;
 	#secureLocalAuthority: string | undefined;
 	readonly #sensitivePending = new Map<AttachedSession, Set<string>>();
 	readonly #sessionIds: ReadonlySet<string> | undefined;
@@ -713,7 +714,7 @@ export class SessionRouter {
 	readonly #observer: boolean;
 	readonly #subsessionRouter: boolean;
 	readonly #excludeNotificationsOptOut: boolean;
-	readonly #gateResponder: boolean;
+	#gateResponder: boolean;
 	readonly #turnStream: boolean;
 	readonly #compactTurnStream: boolean;
 	readonly #positionedNotificationEffects: boolean;
@@ -740,6 +741,7 @@ export class SessionRouter {
 	#stopTimer: (() => void) | undefined;
 	#reconcileTail: Promise<void> = Promise.resolve();
 	#reconcilePending: { readonly runEpoch: number; force: boolean } | undefined;
+	#capabilityUpdateTail: Promise<void> = Promise.resolve();
 	#attachmentTails = new Map<string, Promise<boolean>>();
 	/**
 	 * Set when a live indexed session failed to attach; keeps the idle gate
@@ -779,6 +781,149 @@ export class SessionRouter {
 		this.#deps = options.deps ?? {};
 		this.#correlateFrame = options.correlateFrame ?? fallbackCorrelation;
 		this.#index = this.#deps.createIndex?.(options.agentDir) ?? new DefaultSessionIndex(options.agentDir);
+	}
+
+	/**
+	 * Advertise responder roles only while the local attachment can answer them,
+	 * and renegotiate live connections so the host observes the current set.
+	 */
+	async updateResponderCapabilities(options: {
+		gateResponder: boolean;
+		executionApprovalResponder?: boolean;
+	}): Promise<void> {
+		const gateResponder = options.gateResponder === true;
+		const executionApprovalResponder = options.executionApprovalResponder ?? gateResponder;
+		if (this.#gateResponder === gateResponder && this.#executionApprovalResponder === executionApprovalResponder)
+			return;
+		this.#gateResponder = gateResponder;
+		this.#executionApprovalResponder = executionApprovalResponder;
+		const apply = this.#capabilityUpdateTail
+			.catch(() => undefined)
+			.then(async () => {
+				if (this.#executionApprovalResponder && !this.#secureLocalAuthority)
+					this.#secureLocalAuthority = await tryGetSecureLocalAuthority(this.#agentDir);
+				const attachments = [...this.#sessions.values()];
+				await Promise.all(attachments.map(attached => this.#renegotiateClientCapabilities(attached)));
+			});
+		this.#capabilityUpdateTail = apply.catch(() => undefined);
+		await apply;
+	}
+
+	#advertisedCapabilities(): string[] {
+		return [
+			...(this.#observer
+				? [SESSION_HOST_OBSERVER_CAPABILITY, TURN_STREAM_CAPABILITY]
+				: this.#turnStream
+					? [TURN_STREAM_CAPABILITY]
+					: []),
+			...(this.#compactTurnStream ? [TURN_STREAM_COMPACT_CAPABILITY] : []),
+			...(this.#positionedNotificationEffects ? [POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY] : []),
+			...(this.#subsessionRouter ? [SUBSESSION_ROUTER_CAPABILITY] : []),
+			...(this.#gateResponder ? [GATE_RESPONDER_CAPABILITY] : []),
+			...(this.#executionApprovalResponder && this.#secureLocalAuthority
+				? [EXECUTION_APPROVAL_RESPONDER_CAPABILITY]
+				: []),
+			...(this.#excludeNotificationsOptOut ? [NOTIFICATION_ROUTER_CAPABILITY] : []),
+		];
+	}
+
+	#bindClientHandlers(attached: AttachedSession, client: SessionRouterClient): () => void {
+		const disposeFrames = client.onFrame(frame => {
+			if (frame.type === "notifications_revoked") {
+				// Live-only host revocation bypasses replay and dispatch so retirement
+				// takes effect even while the persisted index row is still stale.
+				if (this.#excludeNotificationsOptOut && frame.sessionId === attached.sessionId)
+					this.#schedule(this.#retireAttachment(attached, "removed"));
+				return;
+			}
+			const responseId = typeof frame.id === "string" ? frame.id : frame.requestId;
+			const wrapped =
+				frame.type === "control_command_result" && typeof frame.message === "string"
+					? tryParseJson(frame.message)
+					: undefined;
+			const reply =
+				wrapped !== null && typeof wrapped === "object" && !Array.isArray(wrapped)
+					? (wrapped as Record<string, unknown>)
+					: undefined;
+			const wrappedId = typeof reply?.id === "string" ? reply.id : reply?.requestId;
+			const sensitiveIds = this.#sensitivePending.get(attached);
+			// Ordinary native command results are notification events. SDK reply
+			// envelopes (including late/duplicate wrapped replies) remain private
+			// without retaining settled IDs or secret-bearing response caches.
+			if (
+				frame.type === "control_response" ||
+				frame.type === "query_response" ||
+				reply?.type === "control_response" ||
+				reply?.type === "query_response" ||
+				(typeof responseId === "string" && sensitiveIds?.has(responseId)) ||
+				(typeof wrappedId === "string" && sensitiveIds?.has(wrappedId))
+			)
+				return;
+			const task =
+				frame.type === "event_replay_result" && frame.seq === undefined
+					? this.#deliverOutOfBandFrame(attached, frame)
+					: this.#enqueueFrame(attached, frame, "live");
+			this.#schedule(task);
+		});
+		const disposeReconnect = client.onReconnect?.(() => {
+			attached.barrier.held ??= [];
+			this.#schedule(this.#reinitializeAttachment(attached));
+		});
+		return () => {
+			disposeFrames();
+			disposeReconnect?.();
+		};
+	}
+
+	async #renegotiateClientCapabilities(attached: AttachedSession): Promise<void> {
+		const previous = this.#attachmentTails.get(attached.sessionId) ?? Promise.resolve(true);
+		const task = previous
+			.catch(() => false)
+			.then(async () => {
+				if (this.#sessions.get(attached.sessionId) !== attached || !this.#attachmentLive(attached)) return false;
+				const nextClient = await this.#createAttachedClient(attached.indexed, attached.endpoint, this.#runEpoch);
+				if (!nextClient) return false;
+				if (this.#sessions.get(attached.sessionId) !== attached || !this.#attachmentLive(attached)) {
+					await nextClient.close().catch(() => undefined);
+					return false;
+				}
+				const proven = await this.#readProvenEndpoint(attached.indexed).catch(() => null);
+				if (
+					!proven ||
+					proven.endpoint.url !== attached.endpoint.url ||
+					proven.endpoint.token !== attached.endpoint.token ||
+					proven.endpoint.pid !== attached.pid ||
+					!sameEndpointIdentity(attached.endpointIdentity, proven.identity)
+				) {
+					await nextClient.close().catch(() => undefined);
+					await this.#retireAttachment(attached, proven ? "replaced_same_generation" : undefined);
+					return false;
+				}
+				const previousClient = attached.client;
+				const disposePrevious = attached.disposeClient;
+				attached.barrier.held ??= [];
+				attached.disposeClient = undefined;
+				disposePrevious?.();
+				attached.client = nextClient;
+				attached.disposeClient = this.#bindClientHandlers(attached, nextClient);
+				if (nextClient !== previousClient) {
+					await previousClient
+						.close()
+						.catch(error =>
+							logger.warn(
+								`SDK session old client close failed after capability renegotiation for ${attached.sessionId}: ${String(error)}`,
+							),
+						);
+				}
+				await this.#reinitializeAttachment(attached);
+				return true;
+			});
+		this.#attachmentTails.set(attached.sessionId, task);
+		try {
+			await task;
+		} finally {
+			if (this.#attachmentTails.get(attached.sessionId) === task) this.#attachmentTails.delete(attached.sessionId);
+		}
 	}
 
 	/** Provider-local cleanup outcomes; core authority never depends on these. */
@@ -1839,21 +1984,7 @@ export class SessionRouter {
 		let transport: SdkClient | undefined;
 		let connection: Promise<SessionRouterClient>;
 		// Replay uses the host's negotiated connection capabilities, just like live delivery.
-		const capabilities = [
-			...(this.#observer
-				? [SESSION_HOST_OBSERVER_CAPABILITY, TURN_STREAM_CAPABILITY]
-				: this.#turnStream
-					? [TURN_STREAM_CAPABILITY]
-					: []),
-			...(this.#compactTurnStream ? [TURN_STREAM_COMPACT_CAPABILITY] : []),
-			...(this.#positionedNotificationEffects ? [POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY] : []),
-			...(this.#subsessionRouter ? [SUBSESSION_ROUTER_CAPABILITY] : []),
-			...(this.#gateResponder ? [GATE_RESPONDER_CAPABILITY] : []),
-			...(this.#executionApprovalResponder && this.#secureLocalAuthority
-				? [EXECUTION_APPROVAL_RESPONDER_CAPABILITY]
-				: []),
-			...(this.#excludeNotificationsOptOut ? [NOTIFICATION_ROUTER_CAPABILITY] : []),
-		];
+		const capabilities = this.#advertisedCapabilities();
 		const negotiation = capabilities.length > 0 ? { capabilities } : {};
 		if (createClient) {
 			connection = createClient({
@@ -2105,50 +2236,6 @@ export class SessionRouter {
 			() => attached,
 			notificationCursor,
 		);
-		const disposeFrames = client.onFrame(frame => {
-			if (!attached) return;
-			if (frame.type === "notifications_revoked") {
-				// Live-only host revocation bypasses replay and dispatch so retirement
-				// takes effect even while the persisted index row is still stale.
-				if (this.#excludeNotificationsOptOut && frame.sessionId === attached.sessionId)
-					this.#schedule(this.#retireAttachment(attached, "removed"));
-				return;
-			}
-			const responseId = typeof frame.id === "string" ? frame.id : frame.requestId;
-			const wrapped =
-				frame.type === "control_command_result" && typeof frame.message === "string"
-					? tryParseJson(frame.message)
-					: undefined;
-			const reply =
-				wrapped !== null && typeof wrapped === "object" && !Array.isArray(wrapped)
-					? (wrapped as Record<string, unknown>)
-					: undefined;
-			const wrappedId = typeof reply?.id === "string" ? reply.id : reply?.requestId;
-			const sensitiveIds = this.#sensitivePending.get(attached);
-			// Ordinary native command results are notification events. SDK reply
-			// envelopes (including late/duplicate wrapped replies) remain private
-			// without retaining settled IDs or secret-bearing response caches.
-			if (
-				frame.type === "control_response" ||
-				frame.type === "query_response" ||
-				reply?.type === "control_response" ||
-				reply?.type === "query_response" ||
-				(typeof responseId === "string" && sensitiveIds?.has(responseId)) ||
-				(typeof wrappedId === "string" && sensitiveIds?.has(wrappedId))
-			)
-				return;
-			const task =
-				frame.type === "event_replay_result" && frame.seq === undefined
-					? this.#deliverOutOfBandFrame(attached, frame)
-					: this.#enqueueFrame(attached, frame, "live");
-			this.#schedule(task);
-		});
-		const disposeReconnect = client.onReconnect?.(() => {
-			if (attached) {
-				attached.barrier.held ??= [];
-				this.#schedule(this.#reinitializeAttachment(attached));
-			}
-		});
 		attached = {
 			initializingPublication: false,
 			replayPending: false,
@@ -2176,8 +2263,8 @@ export class SessionRouter {
 			published: false,
 			publication,
 			dispose: () => {
-				disposeFrames();
-				disposeReconnect?.();
+				attached?.disposeClient?.();
+				attached!.disposeClient = undefined;
 				barrier.detached = true;
 				this.#notifyAttachment(capability);
 				this.#attachmentListeners.delete(capability);
@@ -2188,6 +2275,7 @@ export class SessionRouter {
 				barrier.held = undefined;
 			},
 		};
+		attached.disposeClient = this.#bindClientHandlers(attached, client);
 		// Re-check at publication (#4730 review): the endpoint must STILL be the
 		// file authority validated. Fail closed on stat error or any identity
 		// change instead of publishing an attachment bound to a successor.

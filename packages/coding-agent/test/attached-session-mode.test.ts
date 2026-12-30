@@ -741,7 +741,29 @@ describe("attached session terminal mode", () => {
 		await cancelCtx.dispose();
 	});
 
-	test("reuses an unresolved cancellation key and turn binding until the abort resolves", async () => {
+	test("reuses an unresolved cancellation key while the same turn remains authoritative", async () => {
+		const ctx = await setup({ controlMode: true });
+		let calls = 0;
+		ctx.transport.operatorAbortHandler = () => {
+			calls += 1;
+			if (calls === 1) throw new AttachedSessionError("ambiguous", "Cancellation response was lost.");
+			return { aborted: true, turn: "stopped" };
+		};
+		try {
+			await ctx.attached.prompt(ctx.attached.handle, "first", "turn-a");
+			await expect(ctx.attached.cancelActiveTurn("turn")).rejects.toThrow("Cancellation response was lost.");
+			await ctx.attached.cancelActiveTurn("turn");
+			const attempts = ctx.transport.operatorAbortOptions;
+			expect(attempts).toHaveLength(2);
+			expect(attempts[0]?.options?.idempotencyKey).toBe(attempts[1]?.options?.idempotencyKey);
+			expect(attempts[0]?.options?.expectedSdkRunToken).toBe("cmd-turn-a:turn-turn-a");
+			expect(attempts[1]?.options?.expectedSdkRunToken).toBe("cmd-turn-a:turn-turn-a");
+		} finally {
+			await ctx.dispose();
+		}
+	});
+
+	test("does not replay an unresolved cancellation key for a successor turn", async () => {
 		const ctx = await setup({ controlMode: true });
 		let calls = 0;
 		ctx.transport.operatorAbortHandler = () => {
@@ -756,14 +778,8 @@ describe("attached session terminal mode", () => {
 			await ctx.attached.cancelActiveTurn("turn");
 			const attempts = ctx.transport.operatorAbortOptions;
 			expect(attempts).toHaveLength(2);
-			expect(attempts[0]?.options?.idempotencyKey).toBe(attempts[1]?.options?.idempotencyKey);
-			expect(attempts[0]?.options?.expectedSdkRunToken).toBe("cmd-turn-a:turn-turn-a");
-			expect(attempts[1]?.options?.expectedSdkRunToken).toBe("cmd-turn-a:turn-turn-a");
-			await ctx.attached.prompt(ctx.attached.handle, "third", "turn-c");
-			await ctx.attached.cancelActiveTurn("turn");
-			expect(attempts).toHaveLength(3);
-			expect(attempts[2]?.options?.idempotencyKey).not.toBe(attempts[1]?.options?.idempotencyKey);
-			expect(attempts[2]?.options?.expectedSdkRunToken).toBe("cmd-turn-c:turn-turn-c");
+			expect(attempts[1]?.options?.idempotencyKey).not.toBe(attempts[0]?.options?.idempotencyKey);
+			expect(attempts[1]?.options?.expectedSdkRunToken).toBe("cmd-turn-b:turn-turn-b");
 		} finally {
 			await ctx.dispose();
 		}

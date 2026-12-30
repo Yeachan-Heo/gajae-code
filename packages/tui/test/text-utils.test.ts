@@ -43,6 +43,9 @@ describe("text utils", () => {
 		expect(truncated).toContain(CURSOR_MARKER);
 		expect(truncated.includes("…")).toBe(false);
 		expect(visibleWidth(truncated)).toBe(80);
+		const padded = truncateToWidth(`ab${CURSOR_MARKER}cd`, 8, Ellipsis.Unicode, true);
+		expect(padded).toBe(`ab${CURSOR_MARKER}cd    `);
+		expect(visibleWidth(padded)).toBe(8);
 	});
 
 	it("ignores OSC hyperlinks in visible width", () => {
