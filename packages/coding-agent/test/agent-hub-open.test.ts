@@ -2194,6 +2194,41 @@ describe("Agent Hub immediate open and deferred retained loading", () => {
 		}
 	});
 
+	test("returning to a bounded preview reloads its saved older scroll anchor", async () => {
+		const directory = await tempDir();
+		const fileA = path.join(directory, "a-bounded-anchor.jsonl");
+		const fileB = path.join(directory, "b-bounded-anchor.jsonl");
+		const { records } = longPreviewRecords();
+		await Bun.write(fileA, transcript(records));
+		await Bun.write(fileB, transcript([messageLine("b1", "B-MARKER")]));
+		const registry = mainRegistry();
+		const rows = [retainedRow("a", { sessionFile: fileA }), retainedRow("b", { sessionFile: fileB })];
+		const overlay = hostedOverlay(registry, () => rows);
+		const preview = (key: string) => overlay.renderHubDetail(120, 20, { previewKey: key }).join("\n");
+		try {
+			await waitFor(() => preview("GJC:a").includes("TAIL-ROW-039"), 1000);
+			overlay.scrollByLines(-1_000_000);
+			for (let attempt = 0; attempt < 200; attempt++) {
+				if (preview("GJC:a").includes("HEAD-MARKER")) break;
+				overlay.handleInput("g");
+				await Bun.sleep(2);
+			}
+			await waitFor(() => preview("GJC:a").includes("HEAD-MARKER"), 2000);
+			const savedView = overlay.captureView();
+			expect(savedView.scrollAnchorId).toBeDefined();
+			expect(overlay.followingTail).toBe(false);
+			await waitFor(() => preview("GJC:b").includes("B-MARKER"), 1000);
+			preview("GJC:a");
+			await waitFor(() => {
+				const view = overlay.captureView();
+				return view.scrollOffset === savedView.scrollOffset && view.scrollAnchorId === savedView.scrollAnchorId;
+			}, 2000);
+			expect(preview("GJC:a")).toContain("HEAD-MARKER");
+		} finally {
+			overlay.dispose();
+		}
+	});
+
 	test("deferred preview rejects an in-place rewrite plus append instead of reusing cached entries", async () => {
 		const directory = await tempDir();
 		const file = path.join(directory, "rewrite-append.jsonl");

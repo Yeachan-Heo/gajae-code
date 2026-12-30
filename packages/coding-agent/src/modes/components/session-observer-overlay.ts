@@ -738,7 +738,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		this.resetSourceState();
 		this.#refreshCurrentSource();
 		const view = this.#views.get(key);
-		if (view && !this.#detail) this.restoreView(view);
+		if (view && !this.#detail && this.canRestoreView(view)) this.restoreView(view);
 	}
 	dispose() {
 		this.#disposed = true;
@@ -2203,7 +2203,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 						this.#cache = result.cache;
 						this.refresh(undefined, preserve);
 						if (keepView && this.canRestoreView(keepView)) this.restoreView(keepView);
-						else if (savedView) this.restoreView(savedView);
+						else if (savedView && this.canRestoreView(savedView)) this.restoreView(savedView);
 						this.#trackOutput();
 					}
 					this.#requestRender();
@@ -2451,6 +2451,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		}
 
 		if ((!existing || reloadPreview) && target.preview && !target.full) {
+			const savedView = this.#views.get(target.sourceKey);
 			let windowBytes = DEFERRED_PREVIEW_WINDOW_BYTES;
 			for (;;) {
 				const slice = await readTranscriptSlice(target.filePath, "tail", windowBytes);
@@ -2475,7 +2476,11 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 					}
 					return { status: "stable", cache: candidate, preserveLayoutCache: false, changed: true };
 				}
-				if (candidate && previewHasUsableEntries(candidate, target.leafId))
+				if (
+					candidate &&
+					previewHasUsableEntries(candidate, target.leafId) &&
+					(savedView === undefined || cacheCanRestoreView(candidate, savedView))
+				)
 					return { status: "stable", cache: candidate, preserveLayoutCache: false, changed: true };
 				const next = Math.min(slice.size, Math.max(windowBytes * 2, windowBytes + 1));
 				if (next <= windowBytes) {
@@ -3126,6 +3131,26 @@ function previewHasUnresolvedToolResults(entries: readonly SessionMessageEntry[]
 		}
 	}
 	return false;
+}
+
+function messageHasToolCallId(entry: SessionMessageEntry, callId: string): boolean {
+	const message = entry.message;
+	if (message.role === "assistant")
+		return message.content.some(block => block.type === "toolCall" && block.id === callId);
+	return message.role === "toolResult" && message.toolCallId === callId;
+}
+
+function cacheExposesViewAnchor(cache: ObserverCache, anchorId: string | undefined): boolean {
+	if (anchorId === undefined) return true;
+	if (anchorId.startsWith("tool:")) {
+		const callId = anchorId.slice("tool:".length);
+		return cache.entries.some(entry => messageHasToolCallId(entry, callId));
+	}
+	return cache.entries.some(entry => entry.id === anchorId || anchorId.startsWith(`${entry.id}:`));
+}
+
+function cacheCanRestoreView(cache: ObserverCache, view: TranscriptViewState): boolean {
+	return cacheExposesViewAnchor(cache, view.selectedEntryId) && cacheExposesViewAnchor(cache, view.scrollAnchorId);
 }
 
 function previewHasUsableEntries(cache: ObserverCache, leafId: string | null | undefined): boolean {
