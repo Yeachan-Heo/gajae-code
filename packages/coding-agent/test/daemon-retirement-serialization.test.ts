@@ -758,8 +758,8 @@ describe("config root that older versions resolved outside the home directory", 
 				`import { runManagedNotifyRecovery } from ${JSON.stringify(source)};
 				try {
 					await runManagedNotifyRecovery({ stopDaemon: async () => {} }, ${JSON.stringify(options)});
-					console.log("RETIRED");
-				} catch (error) { console.log(error.message); }
+					process.stdout.write("RETIRED");
+				} catch (error) { process.stdout.write(error.message); }
 				process.exit(0);`,
 			],
 			{ cwd: root, env: { ...childEnv, ...env }, stdout: "pipe", stderr: "pipe" },

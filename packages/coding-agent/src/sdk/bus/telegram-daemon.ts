@@ -54,6 +54,7 @@ import {
 	type TelegramDaemonControlDeps,
 	TelegramDaemonController,
 } from "./telegram-daemon-control";
+import { listUnretiredTelegramOwners } from "./telegram-daemon-owner-registry";
 import { type TelegramSetupPreflight, withTelegramSetupLease } from "./telegram-setup";
 
 export {
@@ -3084,7 +3085,6 @@ export async function verifyTelegramDaemonOwnerAbsent(input: {
 		}
 		// The canonical files describe one owner. An older owner that orphan
 		// reaping could not stop keeps only its marker, so judge every marker.
-		const { listUnretiredTelegramOwners } = await import("./telegram-daemon-owner-registry");
 		const unretired = await listUnretiredTelegramOwners(fsImpl, input.settings.getAgentDir(), {
 			pidAlive,
 			pidIncarnation,
