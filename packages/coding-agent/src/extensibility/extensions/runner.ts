@@ -661,8 +661,12 @@ export class ExtensionRunner {
 		}
 	}
 
-	/** Capture the committed session owner for work that awaits before tool dispatch. */
-	captureSessionOwnerGuard(): () => void {
+	/**
+	 * Capture the committed session owner for work that awaits around hooks.
+	 * Relocation preserves manager, id, and generation while changing the session file,
+	 * so result mediation may opt into allowing it; pre-dispatch checks keep the file identity.
+	 */
+	captureSessionOwnerGuard(options: { allowRelocation?: boolean } = {}): () => void {
 		const manager = this.#getSessionManager();
 		const generation = manager.getSessionIdentityGeneration();
 		const id = manager.getSessionId();
@@ -673,7 +677,7 @@ export class ExtensionRunner {
 				current !== manager ||
 				current.getSessionIdentityGeneration() !== generation ||
 				current.getSessionId() !== id ||
-				current.getSessionFile() !== file
+				(!options.allowRelocation && current.getSessionFile() !== file)
 			) {
 				throw new ToolError("Tool session owner changed");
 			}
@@ -1056,6 +1060,7 @@ export class ExtensionRunner {
 		parentSignal: AbortSignal,
 		ext: Extension,
 		controller: AbortController,
+		assertOwner?: () => void,
 		onHandlerStarted?: (settlement: Promise<void>) => void,
 	): Promise<
 		{ status: "ok"; value: unknown } | { status: "timeout" } | { status: "error"; error: string; stack?: string }
@@ -1075,7 +1080,10 @@ export class ExtensionRunner {
 		const resolveAbort = () => resolveAborted("aborted");
 		if (parentSignal.aborted) resolveAborted("aborted");
 		else parentSignal.addEventListener("abort", resolveAbort, { once: true });
-		const hookPromise = Promise.resolve().then(() => hook(childInvocation, capabilities, next));
+		const hookPromise = Promise.resolve().then(() => {
+			assertOwner?.();
+			return hook(childInvocation, capabilities, next);
+		});
 		onHandlerStarted?.(
 			hookPromise.then(
 				() => {},
@@ -1122,6 +1130,7 @@ export class ExtensionRunner {
 			signal?: AbortSignal;
 			correlationId?: string;
 			scope?: AttemptScopeRef;
+			assertOwner?: () => void;
 			onHandlerStarted?: (settlement: Promise<void>) => void;
 			legacyHandler?: (handler: IndexedHandler, event: TEvent) => Promise<FunctionHookDispatchResult<TEvent>>;
 		} = {},
@@ -1141,6 +1150,7 @@ export class ExtensionRunner {
 		const parentSignal = options.signal ?? new AbortController().signal;
 		const eventId = randomUUID();
 		const correlationId = options.correlationId ?? eventId;
+		const assertOwner = options.assertOwner;
 		return await this.#functionHookDepth.run(functionHookDepth + 1, async () => {
 			const invoke = async (
 				index: number,
@@ -1154,11 +1164,13 @@ export class ExtensionRunner {
 						currentEvent,
 						"Function hook chain aborted",
 					) as FunctionHookDispatchResult<TEvent>;
+				assertOwner?.();
 				const indexed = handlers[index];
 				if (!indexed) return { action: "continue", event: currentEvent, transformed: false };
 				const registration = getFunctionHookRegistration(indexed.handler);
 				if (!registration) {
 					const legacyDispatch = await options.legacyHandler!(indexed, currentEvent);
+					if (!chainSignal.aborted) assertOwner?.();
 					if (legacyDispatch.action !== "continue") return legacyDispatch;
 					const downstream = await invoke(index + 1, legacyDispatch.event, removedCapabilities, chainSignal);
 					return legacyDispatch.transformed === true && downstream.action === "continue"
@@ -1211,7 +1223,11 @@ export class ExtensionRunner {
 					cwd: this.cwd,
 					ui: this.#uiContext,
 					sessionMetadata: this.sessionMetadata,
-					isActive: () => active && !chainSignal.aborted && !controller.signal.aborted,
+					isActive: () => {
+						if (!active || chainSignal.aborted || controller.signal.aborted) return false;
+						assertOwner?.();
+						return true;
+					},
 					emitMessage: (message, options) => {
 						const { triggerTurn: _triggerTurn, deliverAs: _deliverAs, ...payload } = message;
 						this.runtime.sendMessage(
@@ -1296,8 +1312,17 @@ export class ExtensionRunner {
 					chainSignal,
 					indexed.ext,
 					controller,
+					assertOwner,
 					options.onHandlerStarted,
 				);
+				try {
+					if (!chainSignal.aborted) assertOwner?.();
+				} catch (error) {
+					active = false;
+					chainSignal.removeEventListener("abort", abortFromChain);
+					controller.abort(error);
+					throw error;
+				}
 				if (outcome.status === "timeout") {
 					controller.abort(new Error("Function hook invocation timed out"));
 					active = false;
@@ -1328,10 +1353,15 @@ export class ExtensionRunner {
 						this.#appendFunctionHookAudit(registration, invocation, "error", reason);
 						return failureResult(reason);
 					}
-					const nextResult = (await nextPromise) as FunctionHookDispatchResult<TEvent>;
-					controller.abort(new Error("Function hook invocation completed"));
-					active = false;
-					chainSignal.removeEventListener("abort", abortFromChain);
+					let nextResult: FunctionHookDispatchResult<TEvent>;
+					try {
+						nextResult = (await nextPromise) as FunctionHookDispatchResult<TEvent>;
+						if (!chainSignal.aborted) assertOwner?.();
+					} finally {
+						active = false;
+						chainSignal.removeEventListener("abort", abortFromChain);
+						controller.abort(new Error("Function hook invocation completed"));
+					}
 					this.#appendFunctionHookAudit(registration, invocation, "continue", undefined, effectiveGrant);
 					return nextResult;
 				}
@@ -1579,8 +1609,8 @@ export class ExtensionRunner {
 				signal: options.signal,
 				correlationId: options.correlationId,
 				scope,
+				assertOwner: options.assertOwner,
 				legacyHandler: async (indexed, currentEvent) => {
-					options.assertOwner?.();
 					ctx ??= this.createContext();
 					const result = (await this.#runHandlerWithTimeout(
 						indexed.handler,
@@ -1589,7 +1619,6 @@ export class ExtensionRunner {
 						indexed.ext,
 						extensionHandlerTimeoutMs,
 					)) as ToolResultEventResult | undefined;
-					options.assertOwner?.();
 					let transformed = false;
 					if (result?.content !== undefined) {
 						currentEvent.content = result.content;
@@ -1629,7 +1658,7 @@ export class ExtensionRunner {
 	async emitToolCall(
 		event: ToolCallEvent,
 		scope?: AttemptScopeRef,
-		options: { signal?: AbortSignal; correlationId?: string } = {},
+		options: { signal?: AbortSignal; correlationId?: string; assertOwner?: () => void } = {},
 	): Promise<ToolCallEventResult | undefined> {
 		const ctx = this.createContext();
 		let legacyResult: ToolCallEventResult | undefined;

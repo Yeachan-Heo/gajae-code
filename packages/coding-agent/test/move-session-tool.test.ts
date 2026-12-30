@@ -7,7 +7,7 @@ import { AsyncJobManager } from "@gajae-code/coding-agent/async";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import * as internalUrls from "@gajae-code/coding-agent/internal-urls";
 import { resolveLocalRoot, resolveLocalUrlToPath } from "@gajae-code/coding-agent/internal-urls";
-import { createAgentSession } from "@gajae-code/coding-agent/sdk";
+import { type CreateAgentSessionOptions, createAgentSession } from "@gajae-code/coding-agent/sdk";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "@gajae-code/coding-agent/session/messages";
 import { CONFINED_SESSION_MOVE_ERROR, SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import {
@@ -115,6 +115,51 @@ describe("move_session tool (agent-invokable session rescope)", () => {
 			const bashTool = session.getToolByName("bash")!;
 			const pwd = await bashTool.execute("pwd-after-move-session", { command: "pwd" });
 			expect(textContent(pwd)).toContain(cwdB);
+		} finally {
+			await session.dispose();
+		}
+	}, 20_000);
+
+	it("runs result hooks after a same-session move_session relocation", async () => {
+		const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `gjc-move-session-${Snowflake.next()}-`));
+		tempDirs.push(tempDir);
+		const cwdA = path.join(tempDir, "root");
+		const cwdB = path.join(cwdA, "repo-b");
+		fs.mkdirSync(cwdB, { recursive: true });
+		const sessionManager = SessionManager.create(cwdA, SessionManager.managedDestination(cwdA, tempDir));
+		let resultHookCalls = 0;
+		let hookSessionFile: string | undefined;
+		const { session } = await makeSession(cwdA, sessionManager, {
+			toolNames: ["move_session"],
+			extensions: [
+				api => {
+					api.registerFunctionHook(
+						"tool_result",
+						async (_invocation, _capabilities, next) => {
+							resultHookCalls += 1;
+							hookSessionFile = sessionManager.getSessionFile();
+							return await next();
+						},
+						{ capabilities: ["tool.inspect"], target: "move_session" },
+					);
+				},
+			] satisfies CreateAgentSessionOptions["extensions"],
+		});
+		try {
+			await sessionManager.ensureOnDisk();
+			const sessionId = sessionManager.getSessionId();
+			const generation = sessionManager.getSessionIdentityGeneration();
+			const fileBefore = sessionManager.getSessionFile();
+			const moveTool = session.getToolByName("move_session")!;
+			const result = await moveTool.execute("move-result-hook", { path: cwdB });
+
+			expect(textContent(result)).toContain(cwdB);
+			expect(sessionManager.getCwd()).toBe(cwdB);
+			expect(resultHookCalls).toBe(1);
+			expect(hookSessionFile).toBe(sessionManager.getSessionFile());
+			expect(sessionManager.getSessionFile()).not.toBe(fileBefore);
+			expect(sessionManager.getSessionId()).toBe(sessionId);
+			expect(sessionManager.getSessionIdentityGeneration()).toBe(generation);
 		} finally {
 			await session.dispose();
 		}

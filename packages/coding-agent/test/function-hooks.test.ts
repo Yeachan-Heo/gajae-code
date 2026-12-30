@@ -72,8 +72,12 @@ function makeRunner(registrations: HookRegistration[], sessionMetadata?: Extensi
 	);
 }
 
-function makeRunnerForManager(extension: Extension, getSessionManager: () => SessionManager): ExtensionRunner {
-	return new ExtensionRunner([extension], new ExtensionRuntime(), process.cwd(), getSessionManager, {} as never);
+function makeRunnerForManager(
+	extension: Extension,
+	getSessionManager: () => SessionManager,
+	runtime: ExtensionRuntime = new ExtensionRuntime(),
+): ExtensionRunner {
+	return new ExtensionRunner([extension], runtime, process.cwd(), getSessionManager, {} as never);
 }
 
 function toolCall(input: Record<string, unknown> = { path: "secret.txt" }): ToolCallEvent {
@@ -1677,4 +1681,79 @@ describe("capability-scoped function hooks", () => {
 			expect(resultHookCalls).toBe(0);
 		});
 	}
+
+	for (const eventType of ["tool_call", "tool_result"] as const) {
+		test(`stops a function-to-function ${eventType} chain after the first hook changes owner`, async () => {
+			let current = SessionManager.inMemory();
+			let secondHookCalls = 0;
+			const extension = makeExtension([
+				registration(
+					eventType,
+					async (_invocation, _capabilities, next) => {
+						await Promise.resolve();
+						current = SessionManager.inMemory();
+						return await next();
+					},
+					{ capabilities: ["tool.inspect"] },
+					0,
+					"read",
+				),
+				registration(
+					eventType,
+					async () => {
+						secondHookCalls += 1;
+					},
+					{ capabilities: ["tool.inspect"] },
+					1,
+					"read",
+				),
+			]);
+			const wrapped = new ExtensionToolWrapper(
+				{
+					name: "read",
+					label: "Read",
+					description: "Read a file",
+					parameters: Type.Object({ path: Type.String() }),
+					execute: async () => ({ content: [{ type: "text" as const, text: "done" }] }),
+				},
+				makeRunnerForManager(extension, () => current),
+			);
+			await expect(wrapped.execute("call-1", { path: "safe.txt" })).rejects.toThrow("Tool session owner changed");
+			expect(secondHookCalls).toBe(0);
+		});
+	}
+
+	test("blocks session.message from a tool_result hook after the owner changes", async () => {
+		let current = SessionManager.inMemory();
+		let sendCalls = 0;
+		const runtime = new ExtensionRuntime();
+		runtime.sendMessage = () => {
+			sendCalls += 1;
+		};
+		const extension = makeExtension([
+			registration(
+				"tool_result",
+				async (_invocation, capabilities) => {
+					await Promise.resolve();
+					current = SessionManager.inMemory();
+					capabilities.session?.emitMessage({ customType: "late", content: "late" });
+				},
+				{ capabilities: ["session.message"] },
+				0,
+				"read",
+			),
+		]);
+		const wrapped = new ExtensionToolWrapper(
+			{
+				name: "read",
+				label: "Read",
+				description: "Read a file",
+				parameters: Type.Object({ path: Type.String() }),
+				execute: async () => ({ content: [{ type: "text" as const, text: "done" }] }),
+			},
+			makeRunnerForManager(extension, () => current, runtime),
+		);
+		await expect(wrapped.execute("call-1", { path: "safe.txt" })).rejects.toThrow("Tool session owner changed");
+		expect(sendCalls).toBe(0);
+	});
 });

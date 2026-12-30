@@ -141,9 +141,13 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		};
 		const hasToolCallHandlers = this.runner.hasHandlers("tool_call");
 		const deliversToolResult = this.runner.hasHandlers("tool_result");
-		// Pin the invocation owner before either hook runs; both hook phases share it.
-		const assertOwner =
+		// Tool-call mediation and pre-dispatch require the exact session file.
+		// Result mediation may follow a same-session relocation (same manager, id, generation).
+		const assertEntryOwner =
 			hasToolCallHandlers || deliversToolResult ? this.runner.captureSessionOwnerGuard() : undefined;
+		const resultOwnerGuard = deliversToolResult
+			? this.runner.captureSessionOwnerGuard({ allowRelocation: true })
+			: undefined;
 
 		// Emit tool_call event - extensions can block execution
 		if (hasToolCallHandlers) {
@@ -151,6 +155,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				const callResult = (await this.runner.emitToolCall(toolCallEvent, scope, {
 					signal,
 					correlationId: toolCallId,
+					assertOwner: assertEntryOwner,
 				})) as ToolCallEventResult | undefined;
 
 				if (signal?.aborted) throw toolAbortReason(signal, "Tool call aborted during Function Hook mediation");
@@ -182,7 +187,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		}
 
 		// A hook may await across a cold fork; reject stale ownership before dispatch.
-		assertOwner?.();
+		assertEntryOwner?.();
 
 		// Execute the actual tool
 		let result: AgentToolResult<TDetails>;
@@ -208,7 +213,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		if (deliversToolResult) {
 			const assertResultOwner = (): void => {
 				try {
-					assertOwner?.();
+					resultOwnerGuard?.();
 				} catch (ownerError) {
 					throw executionError ?? ownerError;
 				}
@@ -227,7 +232,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						isError: !!executionError,
 					},
 					scope,
-					{ signal, correlationId: toolCallId, assertOwner },
+					{ signal, correlationId: toolCallId, assertOwner: resultOwnerGuard },
 				);
 			} catch (err) {
 				if (signal?.aborted) throw toolAbortReason(signal, "Tool result mediation aborted");
