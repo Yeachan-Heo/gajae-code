@@ -364,6 +364,7 @@ import {
 	ModelProfileApplyCommittedError,
 	type ModelProfileMaterializationChainSnapshot,
 	ModelProfileOwnershipConflictError,
+	type ModelProfileRoleWriteSettingsPath,
 	modelProfileRoleWriteKey,
 	modelProfileRoleWriteRolesForPatches,
 	readDurableModelProfileMaterializationReceipt,
@@ -375,6 +376,7 @@ import {
 	readSettingsDurableWriteEpoch,
 	withModelProfileMaterializationReceiptDigest,
 } from "../config/model-profile-ownership";
+import { type SessionModelProfileState, snapshotModelProfileRoles } from "../config/model-profile-session-state";
 import { type ModelProfileDefinition, resolveProfileBindings } from "../config/model-profiles";
 import {
 	GJC_MODEL_ASSIGNMENT_TARGETS,
@@ -4036,6 +4038,9 @@ function allowedModelChainRegistry(modelRegistry: ModelRegistry, allowedModels: 
 	};
 }
 
+type SessionRoleOverrides = Readonly<Record<string, ModelSelectorValue | null>>;
+type RoleWritePath = ModelProfileRoleWriteSettingsPath;
+
 export class AgentSession {
 	readonly #inheritedContext: InheritedContextGate | undefined;
 	#inheritedCredentialBoundary: CredentialBoundary | undefined;
@@ -4112,6 +4117,7 @@ export class AgentSession {
 		| { manager: SessionManager; identity: number; sessionId: string; revision: symbol }
 		| undefined;
 	#activeProfileInstalledRoles = new Map<string, ModelSelectorValue | undefined>();
+	#restoredPersistentSessionProfileName: string | undefined;
 	#activeProfileInstalledAgentOverrides = new Map<string, ModelSelectorValue | undefined>();
 	#activeProfileInstalledRoleValues = new Map<string, ModelSelectorValue>();
 	#activeProfileInstalledAgentOverrideValues = new Map<string, ModelSelectorValue>();
@@ -29422,7 +29428,7 @@ export class AgentSession {
 		this.#activeModelProfile = name;
 		this.#activatedModelProfile = activatedByThisProcess ? name : undefined;
 		this.#activatedModelProfileProjectSourced = activatedByThisProcess && projectSourced;
-		if (name !== undefined) {
+		if (name !== undefined && (activatedByThisProcess || name !== this.#unavailableModelProfile)) {
 			this.#unavailableModelProfile = undefined;
 		}
 	}
@@ -30871,6 +30877,7 @@ export class AgentSession {
 
 	#resetSessionScopedModelProfileState(options?: { preserveDefaultConfiguredChain?: boolean; force?: boolean }): void {
 		this.#sessionLocalModelSelection = false;
+		this.#restoredPersistentSessionProfileName = undefined;
 		const persistedProfile = this.settings.get("modelProfile.default");
 		if (
 			!options?.force &&
@@ -30878,6 +30885,10 @@ export class AgentSession {
 			this.#modelProfileNamesMatch(persistedProfile, this.getActiveModelProfile())
 		)
 			return;
+		const sessionScopedCleanup =
+			this.getActiveModelProfile() !== undefined &&
+			(persistedProfile === undefined ||
+				!this.#modelProfileNamesMatch(persistedProfile, this.getActiveModelProfile()));
 		const hadInstalledKeys =
 			this.#activeProfileInstalledRoles.size > 0 || this.#activeProfileInstalledAgentOverrides.size > 0;
 		if (hadInstalledKeys) {
@@ -30885,7 +30896,7 @@ export class AgentSession {
 			let modelRolesChanged = false;
 			const modelRolesClaimedKeys: string[] = [];
 			for (const [role, baseline] of this.#activeProfileInstalledRoles) {
-				if (this.#activeProfileManualModelRoles.has(role)) continue;
+				if (this.#activeProfileManualModelRoles.has(role) && !sessionScopedCleanup) continue;
 				const installed = this.#activeProfileInstalledRoleValues.get(role);
 				if (
 					installed !== undefined &&
@@ -30928,7 +30939,7 @@ export class AgentSession {
 			let agentOverridesChanged = false;
 			const agentOverridesClaimedKeys: string[] = [];
 			for (const [role, baseline] of this.#activeProfileInstalledAgentOverrides) {
-				if (this.#activeProfileManualAgentModelOverrides.has(role)) continue;
+				if (this.#activeProfileManualAgentModelOverrides.has(role) && !sessionScopedCleanup) continue;
 				const installed = this.#activeProfileInstalledAgentOverrideValues.get(role);
 				if (
 					installed !== undefined &&
@@ -30973,6 +30984,10 @@ export class AgentSession {
 			this.#activeProfileInstalledAgentOverrideValues.clear();
 			this.#activeProfileInstalledRoleEntryRevisions.clear();
 			this.#activeProfileInstalledAgentOverrideEntryRevisions.clear();
+			if (sessionScopedCleanup) {
+				this.#activeProfileManualModelRoles.clear();
+				this.#activeProfileManualAgentModelOverrides.clear();
+			}
 			this.#activeProfileConfiguredAgentModelOverrides.clear();
 			this.#activeProfileActivationRoleWrites = {};
 			this.#activeProfileActivationDurableRoles = undefined;
@@ -31521,6 +31536,7 @@ export class AgentSession {
 			);
 			this.clearProfileInstalledOverrides();
 		}
+		this.#recordProfileCleared();
 		this.#resetSessionScopedModelProfileState({ preserveDefaultConfiguredChain: true, force: true });
 	}
 
@@ -31747,13 +31763,190 @@ export class AgentSession {
 		}
 	}
 
-	/**
-	 * Drop a session-only profile marker and the runtime role overrides its
-	 * activation installed. Exposed for the extension `setModel` seam so a
-	 * concrete pick clears session-only profiles without materializing them
-	 * globally. Cleanup never owns or rewrites durable profile state.
-	 */
+	#sessionScopedProfileName(): string | undefined {
+		const active = this.getActiveModelProfile();
+		if (!active) return undefined;
+		const state = getSessionContextForInternalRead(this.sessionManager).sessionModelProfileState;
+		const configured = this.settings.get("modelProfile.default");
+		const durableAbsent = configured === undefined || !this.#modelProfileNamesMatch(configured, active);
+		if (state?.preset && this.#modelProfileNamesMatch(state.preset, active)) {
+			if (state.sessionScoped) return active;
+			if (state.sessionScoped === false)
+				return this.#restoredPersistentSessionProfileName !== undefined && durableAbsent ? active : undefined;
+		}
+		return durableAbsent ? active : undefined;
+	}
+
+	isSessionScopedModelProfileSelection(): boolean {
+		return this.#sessionScopedProfileName() !== undefined;
+	}
+
+	#sessionProfileState(preset: string, sessionScoped: boolean): SessionModelProfileState {
+		const name = resolveModelProfileName(preset, this.#modelRegistry.getModelProfiles?.() ?? new Map());
+		const configured = this.settings.get("modelProfile.default");
+		const definition = this.#modelRegistry.getModelProfile?.(name);
+		const durable = configured !== undefined && this.#modelProfileNamesMatch(configured, name);
+		return {
+			version: 1,
+			preset: name,
+			sessionScoped: sessionScoped && !durable,
+			...(definition ? { presetRoles: snapshotModelProfileRoles(definition) } : {}),
+			roleOverrides: { modelRoles: {}, agentModelOverrides: {} },
+		};
+	}
+
+	recordActivatedModelProfile(profileName: string, sessionScoped = true): void {
+		if (!this.sessionManager.isReadOnlySnapshot())
+			this.sessionManager.appendSessionModelProfileState(this.#sessionProfileState(profileName, sessionScoped));
+	}
+
+	#recordProfileCleared(): void {
+		if (this.sessionManager.isReadOnlySnapshot()) return;
+		const state = getSessionContextForInternalRead(this.sessionManager).sessionModelProfileState;
+		if (state?.preset === null) return;
+		const chain = getSessionContextForInternalRead(this.sessionManager).configuredModelChains.default;
+		const hasProfileChain = chain?.origin === "profile-activation" && chain.identity !== undefined;
+		if (state === undefined && this.getActiveModelProfile() === undefined && !hasProfileChain) return;
+		const roleOverrides = { modelRoles: {}, agentModelOverrides: {} };
+		this.sessionManager.appendSessionModelProfileState({ version: 1, preset: null, roleOverrides });
+	}
+
+	#bootstrapProfileState(): SessionModelProfileState | undefined {
+		const context = getSessionContextForInternalRead(this.sessionManager);
+		if (context.sessionModelProfileState) return structuredClone(context.sessionModelProfileState);
+		const chain = context.configuredModelChains.default;
+		const preset = chain?.origin === "profile-activation" ? chain.identity : this.getActiveModelProfile();
+		return preset ? this.#sessionProfileState(preset, this.#sessionScopedProfileName() !== undefined) : undefined;
+	}
+
+	#applyOverride(role: string, targetPath: RoleWritePath, value: ModelSelectorValue | null): void {
+		const installed =
+			targetPath === "modelRoles" ? this.#activeProfileInstalledRoles : this.#activeProfileInstalledAgentOverrides;
+		const current = { ...(this.settings.getOverride(targetPath) ?? {}) };
+		if (!installed.has(role)) installed.set(role, current[role]);
+		current[role] = value === null ? [] : structuredClone(value);
+		publishRoleOverrideMap(this.settings, targetPath, current, [role]);
+		const revisions =
+			targetPath === "modelRoles"
+				? this.#activeProfileInstalledRoleEntryRevisions
+				: this.#activeProfileInstalledAgentOverrideEntryRevisions;
+		revisions.set(role, this.settings.getOverrideEntryRevision(targetPath, role));
+		this.markProfileRoleOverrideManual(targetPath, role);
+	}
+
+	#applyOverrides(targetPath: RoleWritePath, roles: SessionRoleOverrides): void {
+		for (const [role, value] of Object.entries(roles)) this.#applyOverride(role, targetPath, value);
+	}
+
+	#writeOverride(role: string, targetPath: RoleWritePath, value: ModelSelectorValue | null): boolean {
+		const existing = getSessionContextForInternalRead(this.sessionManager).sessionModelProfileState;
+		const state = this.#bootstrapProfileState();
+		if (!state) return false;
+		const map =
+			targetPath === "modelRoles" ? state.roleOverrides.modelRoles : state.roleOverrides.agentModelOverrides;
+		const changed = !util.isDeepStrictEqual(map[role] ?? null, value);
+		if (changed) map[role] = value;
+		if (changed || existing === undefined) this.sessionManager.appendSessionModelProfileState(state);
+		if (changed) this.#applyOverride(role, targetPath, value);
+		return true;
+	}
+
+	setSessionModelRoleAssignments(
+		assignments: ReadonlyMap<GjcModelAssignmentTargetId, ModelSelectorValue | null>,
+	): boolean {
+		const preset = this.#sessionScopedProfileName();
+		if (!preset) return false;
+		for (const [targetId, value] of assignments) {
+			const normalized = normalizeModelSelectorValue(value ?? undefined);
+			const stored: ModelSelectorValue = normalized.length === 1 ? normalized[0]! : normalized;
+			if (targetId === "default") {
+				const chain = this.getConfiguredModelChainState("default");
+				this.setConfiguredModelChain(
+					"default",
+					normalized,
+					chain?.origin ?? "profile-activation",
+					chain?.identity ?? preset,
+					chain?.explicitHead ?? true,
+					chain?.preserveGlobalProfile,
+				);
+				this.#applyOverride("default", "modelRoles", stored);
+				continue;
+			}
+			const target = GJC_MODEL_ASSIGNMENT_TARGETS[targetId];
+			if (target) this.#writeOverride(targetId, target.settingsPath, stored);
+		}
+		return true;
+	}
+
+	async restorePersistedSessionModelProfile(options?: {
+		forSwitch?: boolean;
+		preserveLiveProfileBindings?: boolean;
+	}): Promise<{ restored: boolean; profileName?: string }> {
+		if (this.settings.get("session.resumeModelBehavior") === "useCurrentDefault") return { restored: false };
+		const context = getSessionContextForInternalRead(this.sessionManager);
+		const { sessionModelProfileState: state, configuredModelChains } = context;
+		const chain = configuredModelChains.default;
+		const rawPreset = state ? state.preset : chain?.origin === "profile-activation" ? (chain.identity ?? null) : null;
+		if (!rawPreset) return { restored: false };
+		const configured = this.settings.get("modelProfile.default");
+		const matchesGlobal = configured !== undefined && this.#modelProfileNamesMatch(configured, rawPreset);
+		if (!options?.forSwitch && state?.sessionScoped !== true && matchesGlobal) return { restored: false };
+		const resolved = resolveModelProfileName(rawPreset, this.#modelRegistry.getModelProfiles?.() ?? new Map());
+		const definition = this.#modelRegistry.getModelProfile?.(resolved);
+		if (!state && definition === undefined) return { restored: false };
+		const snapshot = state?.presetRoles;
+		const missing = definition === undefined;
+		const changed =
+			definition !== undefined &&
+			snapshot !== undefined &&
+			!util.isDeepStrictEqual(snapshot, snapshotModelProfileRoles(definition));
+		const liveProfile = missing || changed ? undefined : resolved;
+		let liveApplied =
+			options?.preserveLiveProfileBindings === true &&
+			liveProfile !== undefined &&
+			this.getActivatedModelProfile() === liveProfile;
+		let liveError: string | undefined;
+		if (!liveApplied && liveProfile !== undefined) {
+			try {
+				liveApplied =
+					(await this.#applyRestoredProfileRuntimeBindings(liveProfile, () => true)).status === "applied";
+			} catch (error) {
+				liveError = error instanceof Error ? error.message : String(error);
+			}
+		}
+		if (!liveApplied) {
+			const fallback = snapshot ?? (definition ? snapshotModelProfileRoles(definition) : undefined);
+			this.setActiveModelProfile(resolved, false, false);
+			if (missing || liveError !== undefined) this.setUnavailableModelProfile(rawPreset);
+			if (fallback) {
+				this.#applyOverrides("modelRoles", {
+					...fallback.modelRoles,
+					...(fallback.defaultSelector !== undefined ? { default: fallback.defaultSelector } : {}),
+				});
+				this.#applyOverrides("task.agentModelOverrides", fallback.agentModelOverrides);
+			}
+			const reason = missing ? "is no longer defined" : changed ? "changed" : "could not be restored live";
+			const warning = `Saved session model preset "${rawPreset}" ${liveError !== undefined ? `is unavailable: ${liveError}` : reason}; keeping saved choices.`;
+			logger.warn("Session model profile could not be fully restored", { message: warning });
+			this.configWarnings.push(warning);
+			this.emitNotice("warning", warning, "model-profile-restore");
+		}
+		if (chain?.entries.length && !state?.roleOverrides.modelRoles.default && chain.origin === "profile-activation")
+			this.#applyOverride(
+				"default",
+				"modelRoles",
+				chain.entries.length === 1 ? chain.entries[0]! : [...chain.entries],
+			);
+		if (state) {
+			this.#applyOverrides("modelRoles", state.roleOverrides.modelRoles);
+			this.#applyOverrides("task.agentModelOverrides", state.roleOverrides.agentModelOverrides);
+		}
+		this.#restoredPersistentSessionProfileName = resolved;
+		return { restored: true, profileName: rawPreset };
+	}
+
 	clearSessionOnlyModelProfileState(): void {
+		this.#recordProfileCleared();
 		this.#resetSessionScopedModelProfileState();
 	}
 
@@ -32787,15 +32980,20 @@ export class AgentSession {
 		materialized: boolean,
 		recordUsage = true,
 		canonicalizeRoleOverrides = false,
+		preserveSessionProfile = false,
 	): void {
 		this.#clearActiveRetryFallback();
 		// Concrete model selection clears session-scoped profile state (#5919).
 		// IMPORTANT: This is called AFTER durable persistence completes, so the
 		// session-scoped updates occur during the promotion phase after ownership
 		// is committed. Session ownership is captured in the promotion logic above.
-		this.#publishConcreteDefaultProfileState(materialized);
+		if (!preserveSessionProfile) this.#publishConcreteDefaultProfileState(materialized);
 		const roleOverrides = this.settings.getOverride("modelRoles");
-		if (roleOverrides && (canonicalizeRoleOverrides || Object.hasOwn(roleOverrides, "default"))) {
+		if (
+			!preserveSessionProfile &&
+			roleOverrides &&
+			(canonicalizeRoleOverrides || Object.hasOwn(roleOverrides, "default"))
+		) {
 			const published: Record<string, ModelSelectorValue> = {};
 			const claimedKeys: string[] = [];
 			for (const [role, value] of Object.entries(roleOverrides)) {
@@ -33068,6 +33266,70 @@ export class AgentSession {
 					const preparedSystemPrompt = await this.#prepareDefaultModelSelectionPrompt(model);
 					if (this.sessionId !== expectedSessionId) {
 						throw new Error("Session changed while selecting model");
+					}
+					const sessionScopedPreset = this.#sessionScopedProfileName();
+					if (sessionScopedPreset) {
+						const actualOwnership = readDurableModelProfileOwnership(this.settings);
+						if (!util.isDeepStrictEqual(actualOwnership, observedAtRequest))
+							throw new ModelProfileOwnershipConflictError(
+								observedAtRequest.version,
+								actualOwnership.version,
+								actualOwnership.marker,
+							);
+						const requestedChain = options?.roleCycle?.chain ?? options?.selectionIntent?.chain;
+						const chainForRole = normalizeModelSelectorValue(
+							requestedChain ?? [formatModelSelectorValue(`${model.provider}/${model.id}`, effectiveLevel)],
+						);
+						this.#assertRecoveryPublicationSafe();
+						const sessionStage = await this.sessionManager.stageDefaultModelSelection(
+							`${model.provider}/${model.id}`,
+							effectiveLevel,
+							{
+								appendThinkingLevel: true,
+								appendTemporaryModelChange:
+									options?.roleCycle === undefined && options?.selectionIntent === undefined,
+								configuredDefaultChain: chainForRole,
+								selectionRole: options?.roleCycle?.role,
+								configuredDefaultChainIdentity: sessionScopedPreset,
+								configuredDefaultChainOrigin: "profile-activation",
+							},
+						);
+						const sessionPromotion = this.sessionManager.promoteDefaultModelSelection(sessionStage);
+						if (sessionPromotion.kind !== "promoted") {
+							if (sessionPromotion.kind === "not_promoted")
+								await this.sessionManager.discardDefaultModelSelectionStage(sessionStage).catch(() => {});
+							throw (
+								sessionPromotion.error ??
+								new Error("Default model selection was superseded before session promotion")
+							);
+						}
+						const requested = requestedAssignments as Map<GjcModelAssignmentTargetId, ModelSelectorValue | null>;
+						if (options?.roleCycle && options.roleCycle.role !== "default") {
+							const role = options.roleCycle.role as GjcModelAssignmentTargetId;
+							if (GJC_MODEL_ASSIGNMENT_TARGETS[role]) requested.set(role, chainForRole);
+						}
+						if (requested.size > 0) this.setSessionModelRoleAssignments(requested);
+						else if (!getSessionContextForInternalRead(this.sessionManager).sessionModelProfileState) {
+							const state = this.#bootstrapProfileState();
+							if (state) this.sessionManager.appendSessionModelProfileState(state);
+						}
+						if (chainForRole.length > 0)
+							this.#applyOverride(
+								"default",
+								"modelRoles",
+								chainForRole.length === 1 ? chainForRole[0]! : chainForRole,
+							);
+						this.#publishDefaultModelSelection(
+							model,
+							effectiveLevel,
+							preparedSystemPrompt,
+							false,
+							options?.recordUsage,
+							options?.roleCycle !== undefined,
+							true,
+						);
+						options?.onAfterMutation?.();
+						return { provider: model.provider, modelId: model.id, thinkingLevel: effectiveLevel };
 					}
 					const durableRoleBaseline = this.#captureDurableModelRoleBaseline();
 					const materializationPreviousChain = this.getConfiguredModelChainState("default");
@@ -43563,6 +43825,7 @@ export class AgentSession {
 			const previousSessionLocalModelSelection = this.#sessionLocalModelSelection;
 			const previousThinkingLevel = this.#thinkingLevel;
 			const previousActiveModelProfile = this.#activeModelProfile;
+			const previousRestoredPersistentSessionProfileName = this.#restoredPersistentSessionProfileName;
 			const previousModelRolesOverride = structuredClone(this.settings.getOverride("modelRoles"));
 			const previousAgentModelOverridesOverride = structuredClone(
 				this.settings.getOverride("task.agentModelOverrides"),
@@ -43806,11 +44069,13 @@ export class AgentSession {
 					targetActiveModelProfile === configuredProfileIdentity &&
 					liveProfileIdentity === targetActiveModelProfile;
 				let targetProfileRuntimeInstalled = !switchingToDifferentSession || retainsDurableProfileLayer;
-				if (switchingToDifferentSession && !retainsDurableProfileLayer)
+				if (switchingToDifferentSession && !retainsDurableProfileLayer) {
 					this.#resetSessionScopedModelProfileState({
 						preserveDefaultConfiguredChain: true,
 						force: true,
 					});
+				}
+				if (switchingToDifferentSession) this.#restoredPersistentSessionProfileName = undefined;
 				let settingsDefaultEntries = normalizeModelSelectorValue(this.#effectiveModelRoleValue("default"));
 				// Profile materialization commits durable ownership and role settings
 				// first, then appends the matching session chain. A crash in that window
@@ -43862,6 +44127,15 @@ export class AgentSession {
 				if (persistedChainIsStale) {
 					targetActiveModelProfile = undefined;
 					targetProfileRuntimeInstalled = false;
+				} else if (switchingToDifferentSession) {
+					const restoredSessionProfile = await this.restorePersistedSessionModelProfile({
+						forSwitch: true,
+						preserveLiveProfileBindings: retainsDurableProfileLayer,
+					});
+					if (restoredSessionProfile.restored) {
+						targetActiveModelProfile = restoredSessionProfile.profileName;
+						targetProfileRuntimeInstalled = true;
+					}
 				}
 				const defaultEntries =
 					resumeModelBehavior === "useCurrentDefault" || persistedChainIsStale
@@ -44499,6 +44773,7 @@ export class AgentSession {
 				this.#activeProfileProxyPolicyKey = previousActiveProfileProxyPolicyKey;
 				this.#preProfileModel = previousPreProfileModel;
 				this.#activeModelProfile = previousActiveModelProfile;
+				this.#restoredPersistentSessionProfileName = previousRestoredPersistentSessionProfileName;
 				if (!auditRecovery) this.#restoreWorkflowGateEmitter(suspendedWorkflowGateEmitter);
 				this.#rekeyHindsightMemoryForCurrentSessionId();
 				let restoreMcpError: unknown;

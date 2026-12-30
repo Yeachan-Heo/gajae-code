@@ -710,6 +710,9 @@ async function applyStartupModelProfilesWithPolicy(
 	// deferred `--model <pattern>` path resolved inside createAgentSession.
 	const explicitModel = args.parsedArgs.model ? (args.startupModel ?? args.session.model) : undefined;
 	const defaultProfile = args.settings.get("modelProfile.default");
+	const restoredChain = args.session.getConfiguredModelChainState?.("default");
+	const restoredSessionProfile =
+		restoredChain && !restoredChain.preserveGlobalProfile && restoredChain.origin !== "legacy_session";
 	const defaultProfileResolution = args.settings.getResolutionSnapshot()["modelProfile.default"];
 	const defaultProfileProjectSourced =
 		defaultProfile !== undefined &&
@@ -727,7 +730,11 @@ async function applyStartupModelProfilesWithPolicy(
 		profilePassFailures = [];
 		unhandledProfileName = undefined;
 		let applied = true;
-		if (defaultProfile && (!profileNames || profileNames.has(defaultProfile))) {
+		if (
+			defaultProfile &&
+			!(restoredSessionProfile && args.parsedArgs.mpreset === undefined) &&
+			(!profileNames || profileNames.has(defaultProfile))
+		) {
 			applied =
 				(await applyProfile(defaultProfile, false, {
 					thinkingLevelOverride: args.settings.has("defaultThinkingLevel")

@@ -81,6 +81,11 @@ import {
 	readConfiguredModelChainEntryId,
 	validateModelProfileOwnershipMarker,
 } from "../config/model-profile-ownership";
+import {
+	SESSION_MODEL_PROFILE_STATE_ENTRY,
+	type SessionModelProfileState,
+	validateSessionModelProfileState,
+} from "../config/model-profile-session-state";
 import { EDIT_SNAPSHOT_EXTERNALIZED_NOTICE, editSnapshotReceipt } from "../edit/renderer";
 import type { TtsrInjectionRecord } from "../export/ttsr";
 import {
@@ -1260,6 +1265,7 @@ export interface DefaultModelSelectionEntriesOptions {
 	readonly appendTemporaryModelChange?: boolean;
 	readonly configuredDefaultChain?: readonly string[];
 	readonly configuredDefaultChainIdentity?: string;
+	readonly configuredDefaultChainOrigin?: string;
 	readonly preserveGlobalProfile?: true;
 	readonly selectionRole?: string;
 }
@@ -2815,6 +2821,7 @@ export interface SessionContext {
 	models: Record<string, string>;
 	/** Configured fallback chains for model roles on the active branch. */
 	configuredModelChains: Record<string, ConfiguredModelChain>;
+	sessionModelProfileState?: SessionModelProfileState;
 	/** Effective-branch profile owner decision; absent means the legacy inherit marker. */
 	modelProfileOwnershipMarker?: ModelProfileOwnershipMarker;
 
@@ -3974,6 +3981,7 @@ function projectSessionContext(
 	let serviceTier: ServiceTier | undefined;
 	const models: Record<string, string> = {};
 	const configuredModelChains: Record<string, ConfiguredModelChain> = {};
+	let sessionModelProfileState: SessionModelProfileState | undefined;
 	let modelProfileOwnershipMarker: ModelProfileOwnershipMarker | undefined;
 
 	let compaction: CompactionEntry | null = null;
@@ -4025,6 +4033,10 @@ function projectSessionContext(
 			const validated = validateModelProfileOwnershipMarker(entry.data);
 			if (!validated) throw new InvalidModelProfileOwnershipError();
 			modelProfileOwnershipMarker = validated;
+		} else if (entry.type === "custom" && entry.customType === SESSION_MODEL_PROFILE_STATE_ENTRY) {
+			const validated = validateSessionModelProfileState(entry.data);
+			if (validated) sessionModelProfileState = validated;
+			else logger.warn("Ignored unreadable session_model_profile_state entry", { entryId: entry.id });
 		} else if (entry.type === "service_tier_change") {
 			serviceTier = entry.serviceTier ?? undefined;
 		} else if (entry.type === "message" && entry.message.role === "assistant") {
@@ -4443,6 +4455,7 @@ function projectSessionContext(
 		serviceTier,
 		models,
 		configuredModelChains,
+		...(sessionModelProfileState ? { sessionModelProfileState } : {}),
 		...(modelProfileOwnershipMarker ? { modelProfileOwnershipMarker } : {}),
 
 		injectedTtsrRules,
@@ -4491,6 +4504,7 @@ function cloneSessionContext(context: SessionContext): SessionContext {
 			? { ...context.modelProfileOwnershipMarker }
 			: undefined,
 		configuredModelChains: cloneConfiguredModelChains(context.configuredModelChains),
+		sessionModelProfileState: structuredClone(context.sessionModelProfileState),
 
 		injectedTtsrRules: [...context.injectedTtsrRules],
 		injectedTtsrRuleRecords: cloneTtsrRuleRecords(context.injectedTtsrRuleRecords),
@@ -20940,7 +20954,7 @@ export class SessionManager {
 				timestamp: new Date().toISOString(),
 				role: "default",
 				entries: [...options.configuredDefaultChain],
-				origin: "model_selection",
+				origin: options.configuredDefaultChainOrigin ?? "model_selection",
 				...(options.configuredDefaultChainIdentity ? { identity: options.configuredDefaultChainIdentity } : {}),
 				...(options.preserveGlobalProfile === true && options.configuredDefaultChain.length > 0
 					? { preserveGlobalProfile: true }
@@ -25598,6 +25612,10 @@ export class SessionManager {
 		return this.appendCustomEntry(MODEL_PROFILE_OWNERSHIP_ENTRY, validated);
 	}
 
+	appendSessionModelProfileState(state: SessionModelProfileState): string {
+		return this.appendCustomEntry(SESSION_MODEL_PROFILE_STATE_ENTRY, state);
+	}
+
 	/**
 	 * Persist a model-generated recap as a `session_recap` custom entry on the active
 	 * branch. Commits only when `input.sourceEntryId` is still the last conversation
@@ -25734,8 +25752,12 @@ export class SessionManager {
 	 */
 	appendContextClearEntry(data?: Record<string, unknown>): string {
 		const ownershipMarker = this.getModelProfileOwnershipMarker();
+		const context = this.buildSessionContext();
 		const id = this.#appendContextClearRootWithId(data, this.#generateEntryId());
 		if (ownershipMarker) this.appendModelProfileOwnershipMarker(ownershipMarker);
+		if (context.sessionModelProfileState) this.appendSessionModelProfileState(context.sessionModelProfileState);
+		for (const chain of Object.values(context.configuredModelChains))
+			if (chain.origin !== "legacy_session") this.appendConfiguredModelChain(chain);
 		return id;
 	}
 

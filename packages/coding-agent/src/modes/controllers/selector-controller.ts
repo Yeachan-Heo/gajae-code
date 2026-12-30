@@ -2183,6 +2183,11 @@ export class SelectorController {
 						const role = change.role as GjcModelAssignmentTargetId;
 						const target = GJC_MODEL_ASSIGNMENT_TARGETS[role];
 						if (!target || target.settingsPath !== change.target) return false;
+						if (
+							this.ctx.session.isSessionScopedModelProfileSelection?.() &&
+							this.ctx.session.setSessionModelRoleAssignments?.(new Map([[role, change.chain]])) === true
+						)
+							return true;
 						const observedOwnership = readDurableModelProfileOwnership(this.ctx.settings);
 						const validateCurrent = (current?: Readonly<Record<string, unknown>>) => {
 							if (this.ctx.session.getActiveModelProfile?.() !== change.profileIdentity) {

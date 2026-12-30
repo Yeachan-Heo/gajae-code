@@ -395,7 +395,7 @@ describe("AgentSession switchSession resumeModelBehavior", () => {
 		expect(settings.get("task.agentModelOverrides").executor).toBe(sonnetSelector);
 	});
 
-	it("clears a saved profile marker when its runtime layer is removed during cross-file resume", async () => {
+	it("restores a saved profile marker and reports it unavailable during cross-file resume when its runtime layer cannot be rebuilt", async () => {
 		const sonnet = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 		const opus = getBundledModel("anthropic", "claude-opus-4-8")!;
 		const settings = Settings.isolated({
@@ -422,8 +422,9 @@ describe("AgentSession switchSession resumeModelBehavior", () => {
 		session.noteProfileInstalledOverrides(["default"], ["executor"], sonnet);
 
 		expect(await session.switchSession(sessionFile)).toBe(true);
-		expect(session.getActiveModelProfile()).toBeUndefined();
-		expect(settings.getOverride("task.agentModelOverrides")).toEqual({});
+		expect(session.getActiveModelProfile()).toBe("codex-medium");
+		expect(session.getUnavailableModelProfile()).toBe("codex-medium");
+		expect(settings.getOverride("task.agentModelOverrides")?.executor).toEqual(expect.any(String));
 	});
 
 	it("retains a matching durable profile's runtime role layer across a cross-file resume", async () => {

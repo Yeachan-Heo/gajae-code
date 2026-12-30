@@ -117,6 +117,11 @@ type ModelProfileActivationSession = Pick<
 	clearProfileInstalledOverrides?: () => void;
 	/** Current profile-installed override keys, for deriving the activation base. */
 	getProfileInstalledOverrideKeys?: () => { modelRoles: readonly string[]; agentModelOverrides: readonly string[] };
+	recordActivatedModelProfile?: (profileName: string, sessionScoped?: boolean) => void;
+	isSessionScopedModelProfileSelection?: () => boolean;
+	setSessionModelRoleAssignments?: (
+		assignments: ReadonlyMap<GjcModelAssignmentTargetId, ModelSelectorValue | null>,
+	) => boolean;
 	/** Profile-installed baselines, preserved when a refreshed profile drops an assignment. */
 	getProfileInstalledOverrideState?: () => AgentSessionProfileInstalledOverrideState;
 	restoreProfileInstalledOverrideState?: (state: AgentSessionProfileInstalledOverrideState) => void;
@@ -425,6 +430,8 @@ export interface MaterializeModelProfileAssignmentsOptions {
 		| "dispose"
 		| "sessionLifecycle"
 		| "getUserModelSelectionRevision"
+		| "isSessionScopedModelProfileSelection"
+		| "setSessionModelRoleAssignments"
 	>;
 	settings: Pick<
 		Settings,
@@ -1301,6 +1308,12 @@ export async function materializeActiveModelProfileAssignment(
 export async function materializeActiveModelProfileAssignments(
 	options: MaterializeModelProfileAssignmentsOptions,
 ): Promise<boolean> {
+	if (options.session.isSessionScopedModelProfileSelection?.()) {
+		const assignments = new Map<GjcModelAssignmentTargetId, ModelSelectorValue | null>();
+		for (const [role, value] of getMaterializedAssignments(options.assignments)) assignments.set(role, value ?? null);
+		for (const role of options.clearRoles ?? []) assignments.set(role, null);
+		return options.session.setSessionModelRoleAssignments?.(assignments) === true;
+	}
 	const materializedAssignments = getMaterializedAssignments(options.assignments);
 	const clearRoles = options.clearRoles ?? [];
 	const includesDefault =
@@ -3383,6 +3396,11 @@ export async function applyPreparedModelProfileActivation(
 ): Promise<void> {
 	if (options.persistDefault) {
 		await persistPreparedModelProfileActivation(prepared, options);
+		try {
+			prepared.session.recordActivatedModelProfile?.(prepared.profileName, false);
+		} catch (error) {
+			logger.warn("Failed to persist session model profile state", { error: String(error) });
+		}
 		return;
 	}
 	let activationStage = "model preparation";
@@ -3548,6 +3566,7 @@ export async function applyPreparedModelProfileActivation(
 			assertProfileSessionIdentity(prepared);
 			options.signal?.throwIfAborted();
 			if (options.isCurrent?.() === false) throw new ModelProfileActivationSupersededError();
+			prepared.session.recordActivatedModelProfile?.(prepared.profileName, true);
 		}
 	} catch (error) {
 		const activationWasCancelled =
