@@ -4,7 +4,7 @@
 - The catalog records which root a transcript lives under and the SDK transcript identity, so reopening, discovery and deletion resolve the recorded file without duplicating a conversation. Catalogs written before this change keep opening from their existing private directory.
 - A recorded managed transcript is deleted through the SDK's own managed deletion contract before its derived sidecars are cleaned up, and a conversation whose transcript another surface already removed can still be deleted instead of leaving a row that can never be opened.
 - A conversation creation that never publishes now removes the transcript it created, and only after its writer is proven stopped.
-- Deleting an unopened conversation whose transcript was removed elsewhere also cleans SDK-owned derived artifacts after durable catalog removal; missing JSONL no longer skips artifact cleanup.
+- When a managed transcript was already missing at deletion time, the app now retries interrupted cleanup on startup. It removes the catalog entry only after the SDK confirms completion. Unverified files keep cleanup pending, and a replacement transcript is not deleted.
 
 ### Fixed
 
@@ -18,4 +18,4 @@
 
 ### Notes
 
-- Storage is shared; runtime ownership is not. Neither surface holds an exclusive writer lease for a transcript: the app checks the SDK broker for another live owner before it writes, and Disconnect hands a conversation to the terminal. Stop or disconnect a conversation in one surface before continuing it in the other.
+- Storage is shared. With session ownership enforced, use **Release** to hand the conversation to another process, or **Fork into a new conversation** to work in a separate copy. Stop ends a turn without releasing ownership.

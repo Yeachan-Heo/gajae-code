@@ -2349,8 +2349,13 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		expect((await h.restart()).sessions.map(row => row.id)).toEqual([h.source.id]);
 	});
 
-	test("a failed save after a completed deletion reports it without bringing the row back", async () => {
+	async function interruptFinalDeletionSave(transcript: "present" | "already absent") {
 		const h = await launch();
+		if (transcript === "already absent") {
+			await h.close();
+			await h.restart();
+			await fs.rm(h.sourceFile);
+		}
 		const catalogPath = path.join(h.dataDir, "catalog.json");
 		const rename = fs.rename;
 		let catalogWrites = 0;
@@ -2368,13 +2373,60 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 			save.mockRestore();
 		}
 		expect(await Bun.file(h.sourceFile).exists()).toBe(false);
-		// The intent save stands; startup sees the transcript gone and clears the row and intent.
+		expect((await h.call<DesktopSnapshot>("bootstrap")).sessions).toEqual([]);
+		await expect(h.close()).rejects.toThrow("Desktop shutdown failed");
 		const saved: SavedCatalog = await Bun.file(catalogPath).json();
 		expect(saved.sessions.map(session => session.id)).toEqual([h.source.id]);
 		expect(saved.pendingDeletes?.map(deletion => deletion.id)).toEqual([h.source.id]);
-		expect((await h.call<DesktopSnapshot>("bootstrap")).sessions).toEqual([]);
-		await expect(h.close()).rejects.toThrow("Desktop shutdown failed");
+		const intent = saved.pendingDeletes![0]!;
+		expect(intent.sessionId).toBe(h.sdk.sessionManager.getSessionId());
+		if (transcript === "already absent") expect(intent.transcriptFingerprint).toBeUndefined();
+		else expect(intent.transcriptFingerprint).toEqual(expect.any(String));
+		return { h, catalogPath };
+	}
+
+	test.each(["present", "already absent"] as const)(
+		"a failed save after a completed deletion reports it without bringing the row back (transcript %s)",
+		async transcript => {
+			const { h, catalogPath } = await interruptFinalDeletionSave(transcript);
+			expect((await h.restart()).sessions).toEqual([]);
+			const saved: SavedCatalog = await Bun.file(catalogPath).json();
+			expect(saved.sessions).toEqual([]);
+			expect(saved.pendingDeletes).toBeUndefined();
+		},
+	);
+
+	test("startup preserves an unknown spill and retries the missing transcript deletion once it is gone", async () => {
+		const h = await launch();
+		await h.close();
+		await h.restart();
+		await fs.rm(h.sourceFile);
+		const spill = `${h.sourceFile}.spill.unknown`;
+		await Bun.write(spill, "unapproved payload");
+		await expect(h.call("session.delete", { sessionId: h.source.id })).rejects.toThrow();
+		await h.close();
+		const catalogPath = path.join(h.dataDir, "catalog.json");
+		const saved: SavedCatalog = await Bun.file(catalogPath).json();
+		expect(saved.pendingDeletes?.map(item => item.id)).toEqual([h.source.id]);
+		expect(saved.pendingDeletes![0]!.transcriptFingerprint).toBeUndefined();
+		expect((await h.restart()).sessions.map(row => row.id)).toEqual([h.source.id]);
+		expect(await Bun.file(spill).text()).toBe("unapproved payload");
+		const retained: SavedCatalog = await Bun.file(catalogPath).json();
+		expect(retained.sessions.map(row => row.id)).toEqual([h.source.id]);
+		expect(retained.pendingDeletes).toEqual(saved.pendingDeletes);
+		await h.close();
+		await fs.rm(spill);
 		expect((await h.restart()).sessions).toEqual([]);
+		const cleaned: SavedCatalog = await Bun.file(catalogPath).json();
+		expect(cleaned.sessions).toEqual([]);
+		expect(cleaned.pendingDeletes).toBeUndefined();
+	});
+
+	test("startup preserves a same-ID transcript restored after a deletion requested without a fingerprint", async () => {
+		const { h } = await interruptFinalDeletionSave("already absent");
+		await Bun.write(h.sourceFile, h.sourceBytes);
+		expect((await h.restart()).sessions.map(row => row.id)).toEqual([h.source.id]);
+		expect(await Bun.file(h.sourceFile).text()).toBe(h.sourceBytes);
 	});
 
 	test.each([

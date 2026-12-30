@@ -52,6 +52,7 @@ import {
 	resolveManagedSessionScope,
 	resolveSessionOwnership,
 	restoreSessionView,
+	resumeMissingManagedSessionDeletion,
 	type SdkComposerObservation,
 	type SdkPreferenceOutcome,
 	SdkRevisionError,
@@ -2518,7 +2519,9 @@ export class DesktopHost {
 				changed = true;
 				continue;
 			}
-			if (deletion.transcriptFingerprint === undefined) {
+			// An intent recorded while absent can only resume managed cleanup for its exact catalog row.
+			// Without a fingerprint it must never authorize deletion of a file that appears later.
+			if (deletion.transcriptFingerprint === undefined && (!metadata || deletion.scope !== "managed")) {
 				console.error("Desktop refused to replay a pending deletion without transcript identity evidence");
 				this.#removePendingDeletion(deletion);
 				changed = true;
@@ -2532,7 +2535,12 @@ export class DesktopHost {
 				continue;
 			}
 			if (currentFingerprint !== undefined && currentFingerprint !== deletion.transcriptFingerprint) {
-				const currentId = await this.#transcriptSessionId(deletion.file, deletion.scope);
+				// An absence-only intent proves nothing about a newly occupied name. Do not
+				// follow a replacement link or use its header to discard the row and receipts.
+				const currentId =
+					deletion.transcriptFingerprint === undefined
+						? undefined
+						: await this.#transcriptSessionId(deletion.file, deletion.scope);
 				if (currentId !== undefined && currentId !== expectedSessionId) {
 					console.error("Desktop refused to replay a pending deletion after the path was replaced");
 					this.#discardStaleDeletion(metadata, deletion);
@@ -2549,14 +2557,24 @@ export class DesktopHost {
 				// An absent private transcript retains its former no-authority behavior. An absent
 				// managed transcript still asks the SDK to confirm cleanup, including resuming an
 				// approved deletion recorded before an interruption.
-				const needsDelete = currentFingerprint !== undefined || deletion.scope === "managed";
-				if (needsDelete) await this.#deleteTranscript(deletion.file, deletion.scope, expectedSessionId);
+				if (currentFingerprint !== undefined) {
+					await this.#deleteTranscript(deletion.file, deletion.scope, expectedSessionId);
+				} else if (deletion.scope === "managed") {
+					await resumeMissingManagedSessionDeletion(
+						this.#sessionPath(deletion.file, deletion.scope),
+						expectedSessionId,
+					);
+				}
 			} catch (error) {
 				deletionError = error;
 			}
 			if (deletionError) {
 				const mismatch = identityRefusal(deletionError);
-				if (mismatch && (await this.#staleTranscriptProven(deletion.file, deletion.scope, expectedSessionId))) {
+				if (
+					currentFingerprint !== undefined &&
+					mismatch &&
+					(await this.#staleTranscriptProven(deletion.file, deletion.scope, expectedSessionId))
+				) {
 					this.#discardStaleDeletion(metadata, deletion);
 					if (metadata) await this.#forgetDeliveries(metadata);
 					changed = true;
@@ -2655,7 +2673,14 @@ export class DesktopHost {
 					}
 					throw new Error(MISSING_TRANSCRIPT_IDENTITY);
 				}
-				await this.#deleteTranscript(deletion.file, deletion.scope, expectedSessionId);
+				if (current === undefined && deletion.scope === "managed") {
+					await resumeMissingManagedSessionDeletion(
+						this.#sessionPath(deletion.file, deletion.scope),
+						expectedSessionId,
+					);
+				} else {
+					await this.#deleteTranscript(deletion.file, deletion.scope, expectedSessionId);
+				}
 			}
 		} catch (error) {
 			deletionError = error;
@@ -2675,6 +2700,7 @@ export class DesktopHost {
 				throw held;
 			}
 			if (
+				current !== undefined &&
 				identityRefusal(deletionError) &&
 				expectedSessionId !== undefined &&
 				(await this.#staleTranscriptProven(deletion.file, deletion.scope, expectedSessionId))
