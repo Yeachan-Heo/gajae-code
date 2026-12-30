@@ -14,6 +14,7 @@ import { hookFetch, TempDir } from "@gajae-code/utils";
 import { YAML } from "bun";
 import { ModelRegistry } from "../src/config/model-registry";
 import { createEmbeddedAgentSession } from "../src/sdk";
+import { SessionManager } from "../src/session/session-manager";
 
 function rateLimited(model: Model) {
 	const stream = new AssistantMessageEventStream();
@@ -273,6 +274,115 @@ test("an API-key pinned startup keeps cold same-provider role discovery", async 
 			expect(result?.role).toBe("smol");
 			expect(embedded.session.model).toMatchObject({ provider: "google", id: "cold-model" });
 			expect(discoveryCalls).toEqual([["google", "online-if-uncached", embedded.session.credentialSessionId]]);
+		} finally {
+			await embedded.session.dispose();
+			await embedded.releaseResources();
+		}
+	} finally {
+		discovery.mockRestore();
+		authStorage.close();
+	}
+});
+
+test("an identity-only legacy transcript discovers its profile's cold role provider before restore", async () => {
+	using root = TempDir.createSync("@gjc-embedded-legacy-profile-role-");
+	const cwd = path.join(root.path(), "project");
+	const agentDir = path.join(root.path(), "agent");
+	await Promise.all([fs.mkdir(cwd), fs.mkdir(agentDir)]);
+	const primary = getBundledModel("openai", "gpt-4o-mini");
+	if (!primary) throw new Error("Expected bundled primary model");
+	const primarySelector = `${primary.provider}/${primary.id}`;
+	const coldProvider = "embedded-legacy-secondary";
+	const coldModel = "cold-role-model";
+	const coldSelector = `${coldProvider}/${coldModel}`;
+	const profileName = "legacy-role-profile";
+	await Bun.write(
+		path.join(agentDir, "models.yml"),
+		YAML.stringify({
+			providers: {
+				[coldProvider]: {
+					baseUrl: `https://${coldProvider}.example.test/v1`,
+					api: "openai-responses",
+					discovery: { type: "openai-models-list" },
+					models: [],
+				},
+			},
+			profiles: {
+				[profileName]: {
+					required_providers: [primary.provider],
+					model_mapping: { default: primarySelector, executor: coldSelector },
+				},
+			},
+		}),
+	);
+	const sessionDir = path.join(root.path(), "sessions");
+	const legacyManager = SessionManager.create(cwd, sessionDir);
+	legacyManager.appendConfiguredModelChain({
+		role: "default",
+		entries: [primarySelector],
+		origin: "profile-activation",
+		identity: profileName,
+		explicitHead: true,
+	});
+	await legacyManager.ensureOnDisk();
+	await legacyManager.flush();
+	const legacyFile = legacyManager.getSessionFile();
+	if (!legacyFile) throw new Error("Expected persisted legacy session file");
+	await legacyManager.close();
+
+	const authStorage = await AuthStorage.create(path.join(root.path(), "auth.db"));
+	authStorage.setRuntimeApiKey(primary.provider, "synthetic-primary-key");
+	authStorage.setRuntimeApiKey(coldProvider, "synthetic-cold-key");
+	const discoveryCalls: Array<[string, string]> = [];
+	const originalRefreshProvider = ModelRegistry.prototype.refreshProvider;
+	const discovery = vi.spyOn(ModelRegistry.prototype, "refreshProvider").mockImplementation(async function (
+		this: ModelRegistry,
+		provider: string,
+		strategy = "online-if-uncached",
+		id?: string,
+	) {
+		if (strategy === "offline") return originalRefreshProvider.call(this, provider, strategy, id);
+		discoveryCalls.push([provider, strategy]);
+		if (provider === coldProvider) {
+			this.registerProvider(coldProvider, {
+				baseUrl: `https://${coldProvider}.example.test/v1`,
+				apiKey: "synthetic-cold-key",
+				api: "openai-responses",
+				models: [
+					{
+						id: coldModel,
+						name: "Cold Role Model",
+						reasoning: false,
+						input: ["text"],
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+						contextWindow: 128000,
+						maxTokens: 8192,
+					},
+				],
+			});
+		}
+	});
+	try {
+		const embedded = await createEmbeddedAgentSession({
+			cwd,
+			agentDir,
+			authStorage,
+			storage: { directory: sessionDir, file: legacyFile },
+			systemPrompt: ["Trusted prompt"],
+			trustedPromptOnly: true,
+			disableExtensionDiscovery: true,
+			enableMCP: false,
+			enableLsp: false,
+			slashCommands: [],
+		});
+		try {
+			expect(discoveryCalls.filter(([provider]) => provider === coldProvider)).toEqual([
+				[coldProvider, "online-if-uncached"],
+			]);
+			expect(embedded.session.getActiveModelProfile()).toBe(profileName);
+			expect(embedded.session.getUnavailableModelProfile()).toBeUndefined();
+			expect(embedded.session.getAgentModelOverrides().executor).toBe(coldSelector);
+			expect(embedded.session.model).toMatchObject({ provider: primary.provider, id: primary.id });
 		} finally {
 			await embedded.session.dispose();
 			await embedded.releaseResources();

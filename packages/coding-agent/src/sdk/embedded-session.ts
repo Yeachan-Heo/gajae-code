@@ -1,6 +1,8 @@
 import * as path from "node:path";
 import { pathIdentityKey } from "@gajae-code/utils";
 import { releaseSettingsScope } from "../capability";
+import { resolveModelProfileName } from "../config/model-profile-contract";
+import type { ModelProfileDefinition } from "../config/model-profiles";
 import { ModelRegistry } from "../config/model-registry";
 import { normalizeModelSelectorValue } from "../config/model-selector-value";
 import { Settings } from "../config/settings";
@@ -90,6 +92,25 @@ function assertSessionProject(cwd: string | undefined, expectedCwd: string): voi
 	// A linked project folder or macOS /var alias can give the same directory different spellings.
 	if (!cwd || pathIdentityKey(cwd) !== pathIdentityKey(expectedCwd))
 		throw new Error("Session project does not match catalog");
+}
+
+/**
+ * The legacy session profile identity `restorePersistedSessionModelProfile` will restore from a
+ * profile-activation default chain when the transcript has no session profile state and no global
+ * preset. Embedded discovery must include its role mappings before restore preflight runs.
+ */
+function legacyRestorableModelProfile(
+	registry: ModelRegistry,
+	settings: Settings,
+	context: SessionContext | undefined,
+): ModelProfileDefinition | undefined {
+	if (!context || context.sessionModelProfileState !== undefined) return undefined;
+	if (settings.get("session.resumeModelBehavior") === "useCurrentDefault") return undefined;
+	if (settings.get("modelProfile.default") !== undefined) return undefined;
+	const chain = context.configuredModelChains.default;
+	if (chain?.origin !== "profile-activation" || !chain.identity) return undefined;
+	const resolved = resolveModelProfileName(chain.identity, registry.getModelProfiles());
+	return registry.getModelProfile(resolved);
 }
 
 /** Admit either an explicit local writer or the canonical verified managed/shared-session writer. */
@@ -326,6 +347,7 @@ export async function createEmbeddedAgentSession(
 			await registry.refreshStatic();
 			const profile = registry.getModelProfiles().get(settings.get("modelProfile.default") ?? "");
 			const persistedContext = controlOnly ? undefined : manager.buildSessionContext();
+			const legacyProfile = legacyRestorableModelProfile(registry, settings, persistedContext);
 			const persistedProfileState = persistedContext?.sessionModelProfileState;
 			const persistedSelectors = [
 				...(persistedProfileState?.presetRoles?.defaultSelector !== undefined
@@ -346,6 +368,7 @@ export async function createEmbeddedAgentSession(
 				? []
 				: [
 						...Object.values(profile?.modelMapping ?? {}),
+						...Object.values(legacyProfile?.modelMapping ?? {}),
 						...Object.values(settings.get("modelRoles") ?? {}),
 						...Object.values(settings.get("task.agentModelOverrides") ?? {}),
 						...persistedSelectors,
