@@ -72,11 +72,32 @@ function childFor(sessionId: string, relationValue?: SpawnRelationV1): Subsessio
 	};
 }
 
-function sessionFile(id: string, messages: string[]): string {
+function sessionFile(id: string, messages: string[], cwd = `/workspace/${id}`): string {
 	return `${[
-		JSON.stringify({ type: "session", version: 3, id, timestamp: "2025-01-01T00:00:00.000Z" }),
+		JSON.stringify({ type: "session", version: 3, id, cwd, timestamp: "2025-01-01T00:00:00.000Z" }),
 		...messages,
 	].join("\n")}\n`;
+}
+
+function sessionCwdFile(
+	id: string,
+	cwd: string,
+	options: { patchCwd?: string; spawnProvenance?: SpawnRelationV1; body?: string } = {},
+): string {
+	const records = [
+		JSON.stringify({
+			type: "session",
+			version: 5,
+			id,
+			cwd,
+			timestamp: "2025-01-01T00:00:00.000Z",
+			...(options.spawnProvenance === undefined ? {} : { spawnProvenance: options.spawnProvenance }),
+		}),
+	];
+	if (options.body !== undefined) records.push(messageRecord(`${id}-body`, options.body));
+	if (options.patchCwd !== undefined)
+		records.push(JSON.stringify({ type: "header_patch", patch: { cwd: options.patchCwd } }));
+	return `${records.join("\n")}\n`;
 }
 
 function messageRecord(id: string, text: string): string {
@@ -420,8 +441,14 @@ describe("durable subsession graph and recovery", () => {
 		);
 		const closedFile = path.join(temp.path(), "closed.jsonl");
 		const offlineFile = path.join(temp.path(), "offline.jsonl");
-		await Bun.write(closedFile, sessionFile("closed-child", [messageRecord("m1", "closed history")]));
-		await Bun.write(offlineFile, sessionFile("offline-child", [messageRecord("m2", "offline history")]));
+		await Bun.write(
+			closedFile,
+			sessionFile("closed-child", [messageRecord("m1", "closed history")], "/workspace/closed"),
+		);
+		await Bun.write(
+			offlineFile,
+			sessionFile("offline-child", [messageRecord("m2", "offline history")], "/workspace/offline"),
+		);
 		const closedRelation = relation({
 			childSessionId: "closed-child",
 			label: "Closed child",
@@ -528,7 +555,10 @@ describe("durable subsession graph and recovery", () => {
 			SessionManager.explicitDestination(path.join(temp.path(), "parent-sessions")),
 		);
 		const retainedFile = path.join(temp.path(), "worktree-child.jsonl");
-		await Bun.write(retainedFile, sessionFile("worktree-child", [messageRecord("m1", "kept history")]));
+		await Bun.write(
+			retainedFile,
+			sessionFile("worktree-child", [messageRecord("m1", "kept history")], "/workspace/removed-worktree"),
+		);
 		const worktreeRelation = relation({
 			childSessionId: "worktree-child",
 			label: "Removed worktree child",
@@ -911,7 +941,10 @@ describe("durable subsession graph and recovery", () => {
 			SessionManager.explicitDestination(path.join(temp.path(), "parent-sessions")),
 		);
 		const linkedFile = path.join(temp.path(), "linked-child.jsonl");
-		await Bun.write(linkedFile, sessionFile("linked-child", [messageRecord("m1", "linked history")]));
+		await Bun.write(
+			linkedFile,
+			sessionFile("linked-child", [messageRecord("m1", "linked history")], "C:\\workspace\\linked-child"),
+		);
 		const linked = relation({
 			childSessionId: "linked-child",
 			label: "Windows child",
@@ -1044,6 +1077,10 @@ describe("durable subsession graph and recovery", () => {
 			{ sessionManager: parent, agentDir: temp.path() },
 		);
 		try {
+			await Bun.write(wrongWorkspace, sessionCwdFile("duplicate-child", "/workspace/other"));
+			await Bun.write(matchingWorkspace, sessionCwdFile("duplicate-child", "/workspace/duplicate-child"));
+			await Bun.write(matchingProvenance, sessionCwdFile("duplicate-child", "/workspace/other"));
+			await Bun.write(copiedAmbiguous, sessionCwdFile("duplicate-child", "/workspace/duplicate-child"));
 			inventory.mockResolvedValue([
 				{ id: "duplicate-child", path: wrongWorkspace, cwd: "/workspace/other" } as never,
 				{ id: "duplicate-child", path: matchingWorkspace, cwd: "/workspace/duplicate-child" } as never,
@@ -1127,6 +1164,201 @@ describe("durable subsession graph and recovery", () => {
 		}
 	});
 
+	test("resolves a sole unproven child whose trailing cwd patch moves into the relation workspace", async () => {
+		using temp = TempDir.createSync("@gjc-sole-moved-in-");
+		const parent = SessionManager.create(
+			temp.path(),
+			SessionManager.explicitDestination(path.join(temp.path(), "parent-sessions")),
+		);
+		const linked = relation({ childSessionId: "moved-in-child", label: "Moved in child" });
+		parent.appendCustomEntry(SUBSESSION_LINK_CUSTOM_TYPE, linked);
+		const file = path.join(temp.path(), "moved-in.jsonl");
+		await Bun.write(
+			file,
+			sessionCwdFile("moved-in-child", "/workspace/other", {
+				patchCwd: "/workspace/moved-in-child",
+			}),
+		);
+		const candidate = { id: "moved-in-child", path: file, cwd: "/workspace/other" } as never;
+		const scoped = spyOn(SessionManager, "listManagedForResumePickerReadOnly").mockResolvedValue([]);
+		const inventory = spyOn(SessionManager, "listAll").mockResolvedValue([candidate]);
+		const service = new SubsessionService(
+			{ spawn: async () => childFor("unused") },
+			{
+				connect: async () => {},
+				assertCurrent: () => {},
+				close: async () => {},
+				relations: async () => ({ ok: true, result: { relations: [{ relation: linked }] } }),
+			},
+			{ sessionManager: parent, agentDir: temp.path() },
+		);
+		try {
+			expect(await resolveRetainedTranscriptLinks(parent.getEntries(), temp.path())).toMatchObject([
+				{ hostState: "offline", sessionFile: file },
+			]);
+			expect(await service.loadRetainedChildren()).toMatchObject([
+				{ sessionId: "moved-in-child", hostState: "offline", sessionFile: file },
+			]);
+			scoped.mockResolvedValue([candidate]);
+			inventory.mockResolvedValue([]);
+			expect(await service.loadRetainedChildren()).toMatchObject([
+				{ sessionId: "moved-in-child", hostState: "offline", sessionFile: file },
+			]);
+		} finally {
+			scoped.mockRestore();
+			inventory.mockRestore();
+			await service.dispose();
+		}
+	});
+
+	test("does not match a sole unproven child whose trailing cwd patch moves away", async () => {
+		using temp = TempDir.createSync("@gjc-sole-moved-away-");
+		const parent = SessionManager.create(
+			temp.path(),
+			SessionManager.explicitDestination(path.join(temp.path(), "parent-sessions")),
+		);
+		const linked = relation({ childSessionId: "moved-away-child", label: "Moved away child" });
+		parent.appendCustomEntry(SUBSESSION_LINK_CUSTOM_TYPE, linked);
+		const file = path.join(temp.path(), "moved-away.jsonl");
+		await Bun.write(
+			file,
+			sessionCwdFile("moved-away-child", "/workspace/moved-away-child", {
+				patchCwd: "/workspace/elsewhere",
+			}),
+		);
+		const scoped = spyOn(SessionManager, "listManagedForResumePickerReadOnly").mockResolvedValue([]);
+		const inventory = spyOn(SessionManager, "listAll").mockResolvedValue([
+			{ id: "moved-away-child", path: file, cwd: "/workspace/moved-away-child" } as never,
+		]);
+		try {
+			const resolved = await resolveRetainedTranscriptLinks(parent.getEntries(), temp.path());
+			expect(resolved[0]).toMatchObject({ hostState: "unavailable" });
+			expect(resolved[0]?.sessionFile).toBeUndefined();
+		} finally {
+			scoped.mockRestore();
+			inventory.mockRestore();
+		}
+	});
+
+	test("does not match an unreadable unproven candidate", async () => {
+		using temp = TempDir.createSync("@gjc-unreadable-candidate-");
+		const parent = SessionManager.create(
+			temp.path(),
+			SessionManager.explicitDestination(path.join(temp.path(), "parent-sessions")),
+		);
+		const linked = relation({ childSessionId: "unreadable-child", label: "Unreadable child" });
+		parent.appendCustomEntry(SUBSESSION_LINK_CUSTOM_TYPE, linked);
+		const missing = path.join(temp.path(), "missing-transcript.jsonl");
+		const scoped = spyOn(SessionManager, "listManagedForResumePickerReadOnly").mockResolvedValue([]);
+		const inventory = spyOn(SessionManager, "listAll").mockResolvedValue([
+			{ id: "unreadable-child", path: missing, cwd: "/workspace/unreadable-child" } as never,
+		]);
+		try {
+			const resolved = await resolveRetainedTranscriptLinks(parent.getEntries(), temp.path());
+			expect(resolved[0]).toMatchObject({ hostState: "unavailable" });
+			expect(resolved[0]?.sessionFile).toBeUndefined();
+		} finally {
+			scoped.mockRestore();
+			inventory.mockRestore();
+		}
+	});
+
+	test("resolves duplicate unproven candidates split across scoped and agent path lists", async () => {
+		using temp = TempDir.createSync("@gjc-split-path-lists-");
+		const parent = SessionManager.create(
+			temp.path(),
+			SessionManager.explicitDestination(path.join(temp.path(), "parent-sessions")),
+		);
+		const linked = relation({ childSessionId: "split-duplicate-child", label: "Split duplicate child" });
+		parent.appendCustomEntry(SUBSESSION_LINK_CUSTOM_TYPE, linked);
+		const scopedFile = path.join(temp.path(), "scoped.jsonl");
+		const agentFile = path.join(temp.path(), "agent.jsonl");
+		await Bun.write(
+			scopedFile,
+			sessionCwdFile("split-duplicate-child", "/workspace/split-duplicate-child", {
+				patchCwd: "/workspace/other",
+			}),
+		);
+		await Bun.write(
+			agentFile,
+			sessionCwdFile("split-duplicate-child", "/workspace/other", {
+				patchCwd: "/workspace/split-duplicate-child",
+			}),
+		);
+		const scoped = spyOn(SessionManager, "listManagedForResumePickerReadOnly").mockResolvedValue([
+			{ id: "split-duplicate-child", path: scopedFile, cwd: "/workspace/split-duplicate-child" } as never,
+		]);
+		const inventory = spyOn(SessionManager, "listAll").mockResolvedValue([
+			{ id: "split-duplicate-child", path: agentFile, cwd: "/workspace/other" } as never,
+		]);
+		const service = new SubsessionService(
+			{ spawn: async () => childFor("unused") },
+			{
+				connect: async () => {},
+				assertCurrent: () => {},
+				close: async () => {},
+				relations: async () => ({ ok: true, result: { relations: [{ relation: linked }] } }),
+			},
+			{ sessionManager: parent, agentDir: temp.path() },
+		);
+		try {
+			expect(await service.loadRetainedChildren()).toMatchObject([
+				{ sessionId: "split-duplicate-child", hostState: "offline", sessionFile: agentFile },
+			]);
+		} finally {
+			scoped.mockRestore();
+			inventory.mockRestore();
+			await service.dispose();
+		}
+	});
+
+	test("unrelated duplicates and provenance-bearing sessions cause no full metadata read", async () => {
+		using temp = TempDir.createSync("@gjc-no-full-metadata-read-");
+		const parent = SessionManager.create(
+			temp.path(),
+			SessionManager.explicitDestination(path.join(temp.path(), "parent-sessions")),
+		);
+		const linked = relation({ childSessionId: "proven-child", label: "Proven child" });
+		parent.appendCustomEntry(SUBSESSION_LINK_CUSTOM_TYPE, linked);
+		const unrelatedA = path.join(temp.path(), "unrelated-a.jsonl");
+		const unrelatedB = path.join(temp.path(), "unrelated-b.jsonl");
+		const provenFile = path.join(temp.path(), "proven.jsonl");
+		const body = "X".repeat(80 * 1024);
+		await Bun.write(unrelatedA, sessionCwdFile("unrelated-dup", "/workspace/unrelated", { body }));
+		await Bun.write(unrelatedB, sessionCwdFile("unrelated-dup", "/workspace/unrelated", { body }));
+		await Bun.write(
+			provenFile,
+			sessionCwdFile("proven-child", "/workspace/proven-child", { spawnProvenance: linked, body }),
+		);
+		const inventory = spyOn(SessionManager, "listAll").mockImplementation(async () =>
+			readRetainedSessionMetadata([unrelatedA, unrelatedB, provenFile]),
+		);
+		const realOpen = fs.open.bind(fs);
+		let largeReads = 0;
+		const openSpy = spyOn(fs, "open").mockImplementation((async (...args: Parameters<typeof fs.open>) => {
+			const handle = await realOpen(...args);
+			const originalRead = handle.read.bind(handle);
+			Object.defineProperty(handle, "read", {
+				configurable: true,
+				value: async (...readArgs: Parameters<typeof handle.read>) => {
+					const result = await originalRead(...readArgs);
+					if (result.bytesRead > 4096) largeReads++;
+					return result;
+				},
+			});
+			return handle;
+		}) as typeof fs.open);
+		try {
+			expect(await resolveRetainedTranscriptLinks(parent.getEntries(), temp.path())).toMatchObject([
+				{ sessionId: "proven-child", hostState: "offline", sessionFile: provenFile },
+			]);
+			expect(largeReads).toBe(0);
+		} finally {
+			openSpy.mockRestore();
+			inventory.mockRestore();
+		}
+	});
+
 	test("inventory cache keys case-only Windows workspace paths separately", async () => {
 		using temp = TempDir.createSync("@gjc-case-cache-");
 		const parent = SessionManager.create(
@@ -1151,6 +1383,11 @@ describe("durable subsession graph and recovery", () => {
 			cwd: item.workspace.cwd,
 			spawnProvenance: item,
 		}));
+		for (const session of seeded)
+			await Bun.write(
+				session.path,
+				sessionCwdFile(session.id, session.cwd, { spawnProvenance: session.spawnProvenance }),
+			);
 		const scopedCalls: string[] = [];
 		const scoped = spyOn(SessionManager, "listManagedForResumePickerReadOnly").mockImplementation(async cwd => {
 			scopedCalls.push(cwd);
@@ -1198,6 +1435,8 @@ describe("durable subsession graph and recovery", () => {
 		const scoped = spyOn(SessionManager, "listManagedForResumePickerReadOnly").mockResolvedValue([]);
 		const inventory = spyOn(SessionManager, "listAll");
 		try {
+			await Bun.write(wrongFile, sessionCwdFile("foreign-child", "/workspace/unrelated"));
+			await Bun.write(provenFile, sessionCwdFile("foreign-child", "/workspace/unrelated"));
 			inventory.mockResolvedValue([{ id: "foreign-child", path: wrongFile, cwd: "/workspace/unrelated" } as never]);
 			const unrelated = await resolveRetainedTranscriptLinks(parent.getEntries(), temp.path());
 			expect(unrelated[0]).toMatchObject({ hostState: "unavailable" });

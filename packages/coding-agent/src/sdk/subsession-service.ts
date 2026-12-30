@@ -6,6 +6,7 @@ import type { AsyncJobAdmission, AsyncJobManager } from "../async/job-manager";
 import { type SessionInfo, SessionManager } from "../session/session-manager";
 import type { SubsessionParentConnection } from "./lifecycle/parent-connection";
 import type { CreateAgentSessionOptions } from "./session";
+import { readSessionMetadata } from "./session-readonly/metadata";
 import {
 	cloneSpawnRelation,
 	isSpawnRelationV1,
@@ -678,17 +679,22 @@ export class SubsessionService {
 			}
 			return inventory;
 		};
+		const readEffectiveCwd = createEffectiveCwdReader();
 		for (const { relation } of selected) scopedInventory(relation.workspace.cwd);
 		let agentInventory: Promise<readonly SessionInfo[]> | undefined;
 		const findRetainedSessionFile = async (relation: SpawnRelationV1): Promise<string | undefined> => {
-			const scoped = selectRetainedTranscriptPath(await scopedInventory(relation.workspace.cwd), relation);
+			const scoped = await selectRetainedTranscriptPath(
+				await scopedInventory(relation.workspace.cwd),
+				relation,
+				readEffectiveCwd,
+			);
 			if (scoped) return scoped;
 			// Worktree children keep their transcript in the agent-scoped managed root even
 			// after the worktree directory is moved or removed, so resolve by stable ID.
 			agentInventory ??= SessionManager.listAll(undefined, this.#agentDir, {
 				retainedHeadersOnly: true,
 			}).catch(() => []);
-			return selectRetainedTranscriptPath(await agentInventory, relation);
+			return selectRetainedTranscriptPath(await agentInventory, relation, readEffectiveCwd);
 		};
 		const next = new Map<string, RetainedSubsessionSummary>();
 		const liveChildren = new Map(
@@ -902,7 +908,28 @@ function relationWorkspaceMatches(cwd: string, relation: SpawnRelationV1): boole
 	return locators.some(locator => equivalentLocator(cwd, locator));
 }
 
-function selectRetainedTranscriptPath(sessions: readonly SessionInfo[], relation: SpawnRelationV1): string | undefined {
+type EffectiveCwdReader = (filePath: string) => Promise<string | undefined>;
+
+function createEffectiveCwdReader(): EffectiveCwdReader {
+	const cache = new Map<string, Promise<string | undefined>>();
+	return filePath => {
+		let pending = cache.get(filePath);
+		if (!pending) {
+			pending = readSessionMetadata([filePath]).then(
+				rows => (rows.length === 1 ? rows[0]!.cwd : undefined),
+				() => undefined,
+			);
+			cache.set(filePath, pending);
+		}
+		return pending;
+	};
+}
+
+async function selectRetainedTranscriptPath(
+	sessions: readonly SessionInfo[],
+	relation: SpawnRelationV1,
+	readEffectiveCwd: EffectiveCwdReader,
+): Promise<string | undefined> {
 	const candidates = sessions.filter(session => session.id === relation.childSessionId);
 	if (candidates.length === 0) return undefined;
 	if (candidates.length === 1) {
@@ -910,13 +937,19 @@ function selectRetainedTranscriptPath(sessions: readonly SessionInfo[], relation
 		if (only.spawnProvenance !== undefined) {
 			return relationProvenanceMatches(only.spawnProvenance, relation) ? only.path : undefined;
 		}
-		return relationWorkspaceMatches(only.cwd, relation) ? only.path : undefined;
+		const cwd = await readEffectiveCwd(only.path);
+		return cwd !== undefined && relationWorkspaceMatches(cwd, relation) ? only.path : undefined;
 	}
 	const proven = candidates.filter(session => relationProvenanceMatches(session.spawnProvenance, relation));
 	if (proven.length > 0) return proven.length === 1 ? proven[0]!.path : undefined;
 	const unproven = candidates.filter(session => session.spawnProvenance === undefined);
-	const workspaceMatches = unproven.filter(session => relationWorkspaceMatches(session.cwd, relation));
-	return workspaceMatches.length === 1 ? workspaceMatches[0]!.path : undefined;
+	const workspaceMatches: string[] = [];
+	for (const candidate of unproven) {
+		const cwd = await readEffectiveCwd(candidate.path);
+		if (cwd === undefined) continue;
+		if (relationWorkspaceMatches(cwd, relation)) workspaceMatches.push(candidate.path);
+	}
+	return workspaceMatches.length === 1 ? workspaceMatches[0] : undefined;
 }
 
 /** Resolve durable parent transcript links against the read-only managed transcript inventory. */
@@ -929,15 +962,18 @@ export async function resolveRetainedTranscriptLinks(
 	const inventory = await SessionManager.listAll(undefined, agentDir, {
 		retainedHeadersOnly: true,
 	}).catch(() => []);
-	return links.map(relation => {
-		const sessionFile = selectRetainedTranscriptPath(inventory, relation);
-		return {
+	const readEffectiveCwd = createEffectiveCwdReader();
+	const resolved: RetainedSubsessionSummary[] = [];
+	for (const relation of links) {
+		const sessionFile = await selectRetainedTranscriptPath(inventory, relation, readEffectiveCwd);
+		resolved.push({
 			sessionId: relation.childSessionId,
 			label: relation.label ?? "Hosted session",
 			cwd: relation.workspace.cwd,
 			hostState: sessionFile ? "offline" : "unavailable",
 			relation,
 			...(sessionFile === undefined ? {} : { sessionFile }),
-		};
-	});
+		});
+	}
+	return resolved;
 }

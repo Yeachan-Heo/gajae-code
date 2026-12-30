@@ -191,7 +191,7 @@ describe("readonly session metadata", () => {
 		expect(rows[0]).toMatchObject({ id: "unicode-child", cwd: "/original", title });
 	});
 
-	it("resolves trailing cwd header patches for ambiguous unproven retained candidates", async () => {
+	it("keeps duplicated unproven retained metadata header-only", async () => {
 		const directoryPath = await directory();
 		const first = path.join(directoryPath, "first.jsonl");
 		const second = path.join(directoryPath, "second.jsonl");
@@ -210,7 +210,7 @@ describe("readonly session metadata", () => {
 		const rows = await readRetainedSessionMetadata([first, second]);
 		expect(rows).toHaveLength(2);
 		expect(Object.fromEntries(rows.map(row => [row.path, row.cwd]))).toEqual({
-			[first]: "/effective-a",
+			[first]: "/stale-a",
 			[second]: "/effective-b",
 		});
 	});
