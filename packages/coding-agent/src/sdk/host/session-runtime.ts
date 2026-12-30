@@ -9128,6 +9128,22 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		// Extension message_update hooks are queued while final/tool hooks are not.
 		// Use only the synchronous session boundary so those paths cannot reorder or duplicate content.
 		const disposeStream = ctx.onSessionEvent?.(event => {
+			if (event.type === "model_changed") {
+				// Model identity is session state, not prompt content: publish it as a
+				// session-scoped frame so idle controls and extensions reach SDK and ACP
+				// observers without an active turn or correlation.
+				try {
+					runtime.emitEvent({
+						kind: "model_changed",
+						sessionId: ctx.sessionManager.getSessionId(),
+						payload: toAgentWireEventPayload(event),
+					});
+				} catch (error) {
+					logger.warn("sdk: model_changed publication failed", {
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
+			}
 			if (STREAMED_TURN_EVENT_TYPES.has(event.type)) streamTurnEvent(event, ctx);
 		});
 		const disposeGate = (): void => {
