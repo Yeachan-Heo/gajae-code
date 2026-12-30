@@ -104,9 +104,9 @@ export interface ProviderSetupSaved {
 	/** The saved endpoint does not apply: an environment endpoint takes precedence (Azure). */
 	shadowedBy?: "env";
 	/**
-	 * The saved endpoint needs a key before any request to it: the save had no credential for it,
-	 * so discovery did not contact the address. Set only by `provider.endpoint.set`, with a catalog
-	 * outcome `unauthenticated` or `unreachable`; never inferred from later credential state.
+	 * The saved endpoint needs a key before any request to it: discovery did not contact the address.
+	 * Set only by `provider.endpoint.set` from the refresh itself; never inferred from later credential
+	 * state.
 	 */
 	keyRequiredBeforeRequest?: true;
 	/** The changed provider's catalog was fetched from its address and lists models. */
@@ -122,7 +122,9 @@ export interface ProviderSetupSaved {
  */
 export type ProviderCatalogStatus = "unreachable" | "unauthenticated" | "empty" | "stale" | "config_error";
 
-type CatalogOutcome = { catalogRefreshed: true } | { catalogRefreshed: false; catalogStatus: ProviderCatalogStatus };
+type CatalogOutcome =
+	| { catalogRefreshed: true }
+	| { catalogRefreshed: false; catalogStatus: ProviderCatalogStatus; keyRequiredBeforeRequest?: true };
 
 const DISCOVERY_CATALOG_STATUS: Readonly<Record<ProviderDiscoveryStatus, ProviderCatalogStatus | undefined>> = {
 	ok: undefined,
@@ -746,7 +748,11 @@ export class ProviderSetupControls {
 			if (!this.#current()) return { catalogRefreshed: false, catalogStatus: "unreachable" };
 			await registry.refreshProvider(provider, "online", this.#credentialSessionId);
 		} catch {
-			return { catalogRefreshed: false, catalogStatus: "unreachable" };
+			return {
+				catalogRefreshed: false,
+				catalogStatus: "unreachable",
+				...(needsKey ? { keyRequiredBeforeRequest: true } : {}),
+			};
 		}
 		if (!this.#current()) return { catalogRefreshed: false, catalogStatus: "unreachable" };
 		if (registry.getError()?.id === "models") return { catalogRefreshed: false, catalogStatus: "config_error" };
@@ -754,9 +760,21 @@ export class ProviderSetupControls {
 		// bundled descriptor keep no state: only a fetch from the configured endpoint is a refresh, as
 		// bundled entries or a stale cached catalog would list models after a failed one too.
 		const state = registry.getProviderDiscoveryState(provider);
-		if (needsKey && state?.status === "idle") return { catalogRefreshed: false, catalogStatus: "unauthenticated" };
+		if (state?.status === "unauthenticated" || (needsKey && state?.status === "idle"))
+			return {
+				catalogRefreshed: false,
+				catalogStatus: "unauthenticated",
+				keyRequiredBeforeRequest: true,
+			};
 		const catalogStatus = state ? DISCOVERY_CATALOG_STATUS[state.status] : this.#descriptorCatalogStatus(provider);
-		return catalogStatus ? { catalogRefreshed: false, catalogStatus } : { catalogRefreshed: true };
+		if (!catalogStatus) return { catalogRefreshed: true };
+		return {
+			catalogRefreshed: false,
+			catalogStatus,
+			...(needsKey && state === undefined && catalogStatus === "unreachable"
+				? { keyRequiredBeforeRequest: true }
+				: {}),
+		};
 	}
 
 	#descriptorCatalogStatus(provider: string): ProviderCatalogStatus | undefined {
@@ -1191,15 +1209,10 @@ export class ProviderSetupControls {
 		}
 		const shadowed = spec.envFirst && spec.env() !== undefined;
 		const catalog = await this.#refresh(provider, commit, needsKey);
-		const keyRequiredBeforeRequest =
-			needsKey &&
-			!catalog.catalogRefreshed &&
-			(catalog.catalogStatus === "unauthenticated" || catalog.catalogStatus === "unreachable");
 		return {
 			provider,
 			saved: true,
 			...(shadowed ? { shadowedBy: "env" } : {}),
-			...(keyRequiredBeforeRequest ? { keyRequiredBeforeRequest: true } : {}),
 			...catalog,
 		};
 	}
