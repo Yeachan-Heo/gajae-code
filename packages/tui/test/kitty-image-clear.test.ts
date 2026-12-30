@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import {
+	type CellDimensions,
 	type Component,
 	extractKittyPlacementReferences,
 	getCellDimensions,
@@ -47,7 +48,7 @@ function makeImage(): Image {
 
 describe("kitty image residency across screen clears", () => {
 	const originalProtocol = TERMINAL.imageProtocol;
-	let originalCellDims: ReturnType<typeof getCellDimensions>;
+	let originalCellDims: CellDimensions;
 
 	beforeEach(() => {
 		originalCellDims = { ...getCellDimensions() };
