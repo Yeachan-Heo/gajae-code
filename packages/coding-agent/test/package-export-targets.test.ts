@@ -37,13 +37,17 @@ describe("coding-agent package export targets", () => {
 		expect(missing).toEqual([]);
 	});
 
-	it("explicitly blocks the removed role-editor component subpaths", async () => {
+	it("explicitly blocks removed component subpaths", async () => {
 		const exportsMap = await readExportMap();
-		// Both modules were deleted in favour of the roles-first /model flow. The
-		// generic "./modes/components/*" pattern still covers every other component,
-		// so the removed subpaths must stay explicitly blocked instead of resolving
-		// to a wildcard target that no longer exists.
-		const removed = ["./modes/components/model-role-editor", "./modes/components/role-model-picker"];
+		// These modules were deleted in favour of retained flows. The generic
+		// "./modes/components/*" pattern still covers every other component, so
+		// removed subpaths must stay explicitly blocked instead of resolving to a
+		// wildcard target that no longer exists.
+		const removed = [
+			"./modes/components/model-role-editor",
+			"./modes/components/role-model-picker",
+			"./modes/components/sessions-dashboard",
+		];
 		for (const subpath of removed) {
 			expect(exportsMap[subpath]).toBeNull();
 			const relativeTarget = subpath.replace("./", "src/");

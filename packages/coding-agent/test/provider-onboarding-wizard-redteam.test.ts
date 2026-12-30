@@ -16,6 +16,7 @@ import { initTheme } from "@gajae-code/coding-agent/modes/theme/theme";
 import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/types";
 import { addApiCompatibleProvider, type ProviderSetupInput } from "@gajae-code/coding-agent/setup/provider-onboarding";
 import { getAgentDir, setAgentDir } from "@gajae-code/utils";
+import { createMainRootStub } from "./helpers/main-root-stub";
 
 const originalAgentDir = getAgentDir();
 let tempAgentDir: string | undefined;
@@ -218,9 +219,9 @@ describe("provider onboarding wizard red-team", () => {
 			const refreshModes: (string | undefined)[] = [];
 			const events: string[] = [];
 			const originalRefresh = registry.refresh.bind(registry);
-			registry.refresh = async mode => {
+			registry.refresh = async (mode, ...rest) => {
 				refreshModes.push(mode);
-				await originalRefresh(mode);
+				await originalRefresh(mode, ...rest);
 				events.push(`refresh:${mode}`);
 			};
 			let configChanged = 0;
@@ -322,11 +323,11 @@ describe("provider onboarding wizard red-team", () => {
 				"",
 			].join("\n");
 			const originalRefresh = registry.refresh.bind(registry);
-			registry.refresh = async (mode, credentialSessionId) => {
-				// Simulate the written file becoming unloadable before the refresh
-				// reads it; the registry's own loader reports the error.
-				await Bun.write(modelsPath, broken);
-				await originalRefresh(mode, credentialSessionId);
+			registry.refresh = async (mode, credentialSessionId, written) => {
+				// The refresh is queued before rename. Corrupt the committed file, not
+				// the predecessor that the wizard is about to replace.
+				const corrupt = Promise.resolve(written).then(() => Bun.write(modelsPath, broken));
+				await Promise.all([corrupt, originalRefresh(mode, credentialSessionId, corrupt)]);
 			};
 
 			const ctx = createControllerContext(registry, () => undefined);
@@ -421,7 +422,7 @@ function createControllerContext(
 	const children: unknown[] = [];
 	const editor = {};
 	const statuses: string[] = [];
-	return {
+	const ctx = {
 		ui: {
 			focused: undefined as unknown,
 			requestRender: () => undefined,
@@ -461,6 +462,20 @@ function createControllerContext(
 		statuses: string[];
 		ui: { focused?: unknown; requestRender: () => void; setFocus: (component: unknown) => void };
 	};
+	const context = ctx as unknown as {
+		editor: unknown;
+		editorContainer: { clear(): void; addChild(child: unknown): void; detachChild?(child: unknown): void };
+		ui: { setFocus(component: unknown): void; requestRender(): void };
+		restoreComposer?: () => void;
+		mainRoot?: unknown;
+	};
+	context.mainRoot = createMainRootStub({
+		editor: context.editor,
+		editorContainer: context.editorContainer,
+		ui: context.ui,
+		getRestoreComposer: () => context.restoreComposer,
+	});
+	return ctx;
 }
 
 // Deliberately minimal: role collections (cycleOrder, modelRoles, modelTags) resolve to undefined

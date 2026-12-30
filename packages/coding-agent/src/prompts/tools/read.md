@@ -1,7 +1,7 @@
-Read files, directories, archives, SQLite databases, images, documents, internal resources, and web URLs through a single `path` string.
+Read files, directories, archives, SQLite databases, images, audio, video, documents, internal resources, and web URLs through a single `path` string.
 
 <instruction>
-- One tool for filesystem, archives, SQLite, images, documents (PDF/DOCX/PPTX/XLSX/RTF/EPUB/ipynb), internal URIs, and web URLs (reader-mode by default).
+- One tool for filesystem, archives, SQLite, images, audio, video, documents (PDF/DOCX/PPTX/XLSX/RTF/EPUB/ipynb), internal URIs, and web URLs (reader-mode by default).
 - You SHOULD parallelize independent reads when exploring related files.
 - You SHOULD reach for `read` — not a browser/puppeteer tool — for fetching web content.
 </instruction>
@@ -48,6 +48,14 @@ Extracts text from PDF, Word, PowerPoint, Excel, RTF, and EPUB. Notebooks (`.ipy
 # Images
 
 Reading an image path returns the image itself for visual inspection by a vision-capable model.
+
+# Audio
+
+Reading an audio file attaches it to the conversation when the active model supports native audio input. Append `:<start>-<end>` to attach only a clip, using seconds or unit timestamps (e.g. `voice.mp3:0-10`, `call.mp3:1:30-2:15`, `clip.wav:90s-2m`). Audio-only `.webm` files use the same audio path. When native audio input is unavailable or media is blocked, the read returns a text summary without attaching audio.
+
+# Video
+
+With Astra and `video_read` enabled, read an exact workspace video path for a preview or native reference. Use `demo.mp4:0` for the first frame (zero-based), `demo.mp4:5s` or `demo.mp4:0:05` for a timestamp, or `demo.mp4:2-6` for sampled frames. Previews are silent. Use the returned `video_id` with `video_read` for audio or more detail.
 
 # Archives
 

@@ -168,4 +168,15 @@ describe("RenderMetrics red-team coverage", () => {
 		expect(snapshot.fullRedrawCauses["terminal height changed"]).toBe(MAX_LABEL_MAP_ENTRIES * 4);
 		expect(snapshot.fullRedrawCauses.other).toBeUndefined();
 	});
+
+	it("reset clears collected data while preserving enabled state", () => {
+		const metrics = new RenderMetrics(true);
+		metrics.recordRender(5);
+		metrics.recordRequest("input");
+		metrics.reset();
+		const snapshot = metrics.snapshot();
+		expect(snapshot.renderCount).toBe(0);
+		expect(Object.keys(snapshot.requestSources)).toHaveLength(0);
+		expect(snapshot.enabled).toBe(true);
+	});
 });

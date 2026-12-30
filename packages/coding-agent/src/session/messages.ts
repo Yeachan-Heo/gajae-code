@@ -13,11 +13,13 @@ import {
 } from "@gajae-code/agent-core/compaction/messages";
 import type {
 	AssistantMessage,
+	AudioAttachment,
 	ImageContent,
 	Message,
 	MessageAttribution,
 	TextContent,
 	ToolResultMessage,
+	VideoReferenceContent,
 } from "@gajae-code/ai/core";
 import { SILENT_ABORT_MARKER } from "@gajae-code/ai/providers/transform-messages";
 
@@ -397,6 +399,10 @@ export interface FileMentionMessage {
 		/** Why the file contents were omitted from auto-read. */
 		skippedReason?: "tooLarge";
 		image?: ImageContent;
+		/** Native video reference for a model that accepts video input. */
+		video?: VideoReferenceContent;
+		/** Inline audio attachment for a model that accepts audio input. */
+		audio?: AudioAttachment;
 		/** Set when this mention duplicated a recently shown path (compact note, no full body). */
 		duplicate?: boolean;
 		/** Set when a stale entry was pruned to a digest notice (never silently deleted). */
@@ -647,9 +653,17 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
 					const content: (TextContent | ImageContent)[] = [
 						{ type: "text" as const, text: `<system-reminder>\n${fileContents}\n</system-reminder>` },
 					];
+					const videoReferences: VideoReferenceContent[] = [];
+					const audioAttachments: AudioAttachment[] = [];
 					for (const file of m.files) {
 						if (file.image) {
 							content.push(file.image);
+						}
+						if (file.video) {
+							videoReferences.push(file.video);
+						}
+						if (file.audio) {
+							audioAttachments.push(file.audio);
 						}
 					}
 					return {
@@ -657,6 +671,8 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
 						content,
 						attribution: "user",
 						timestamp: m.timestamp,
+						...(videoReferences.length > 0 ? { videoReferences } : {}),
+						...(audioAttachments.length > 0 ? { audioAttachments } : {}),
 					};
 				}
 				case "user":
@@ -665,12 +681,21 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
 					return { ...m, attribution: m.attribution ?? "agent" };
 				case "assistant":
 					return m;
-				case "toolResult":
-					return {
-						...m,
-						content: frameDebugToolResult(m as ToolResultMessage),
-						attribution: m.attribution ?? "agent",
+				case "toolResult": {
+					const toolResult = m as ToolResultMessage;
+					const converted: ToolResultMessage = {
+						role: "toolResult",
+						toolCallId: toolResult.toolCallId,
+						toolName: toolResult.toolName,
+						content: frameDebugToolResult(toolResult),
+						isError: toolResult.isError,
+						attribution: toolResult.attribution ?? "agent",
+						timestamp: toolResult.timestamp,
 					};
+					if (toolResult.providerMetadata !== undefined) converted.providerMetadata = toolResult.providerMetadata;
+					if (toolResult.prunedAt !== undefined) converted.prunedAt = toolResult.prunedAt;
+					return converted;
+				}
 				default:
 					m satisfies never;
 					return undefined;

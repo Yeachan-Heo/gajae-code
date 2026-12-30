@@ -21,6 +21,7 @@ import {
 } from "../../modes/components/read-tool-group";
 import { TodoReminderComponent } from "../../modes/components/todo-reminder";
 import {
+	hubReceiptOptions,
 	providerToolDisplayResult,
 	ToolExecutionComponent,
 	type ToolExecutionHandle,
@@ -41,16 +42,14 @@ import type { AgentSessionEvent } from "../../session/agent-session";
 import { type CustomMessage, isSilentAbort, readPendingDisplayTag } from "../../session/messages";
 import { transferSessionMessageIdentity } from "../../session/session-manager";
 import type { ResolveToolDetails } from "../../tools/resolve";
-import { computeIrcSplitWidths, getIrcSidebarSemanticToken } from "../components/irc-sidebar";
-import type { IrcObservationLifetime } from "../irc-observation-ledger";
+import { hostCommandCwd } from "../../tools/workspace-confine";
 import { interruptHint } from "../shared";
 import { buildAbortDisplayMessage } from "../utils/abort-message";
 import { emitHostStatus } from "../utils/host-status";
 import { consumeInjectedOptimisticSignature } from "../utils/injected-user-submission";
 import { parseIrcMessage } from "../utils/irc-message";
 import { ringTerminalBell } from "../utils/terminal-bell";
-
-import { addChatChild, argsWithPartialJson } from "../utils/ui-helpers";
+import { addChatChild, argsWithPartialJson, rememberSettledTask } from "../utils/ui-helpers";
 
 type AgentSessionEventKind = AgentSessionEvent["type"];
 
@@ -163,11 +162,11 @@ export class EventController {
 	#renderedCustomMessages = new Set<string>();
 	#lastIntent: string | undefined = undefined;
 	#backgroundToolCallIds = new Set<string>();
+	#liveIrcToolComponents = new Set<ToolExecutionComponent>();
 	#readToolCallArgs = new Map<string, Record<string, unknown>>();
 	#readToolCallAssistantComponents = new Map<string, AssistantMessageComponent>();
 	#lastAssistantComponent: AssistantMessageComponent | undefined = undefined;
 	#idleCompactionTimer?: NodeJS.Timeout;
-	#ircExpiryTimers = new Map<string, NodeJS.Timeout>();
 	#renderedIrcComponents = new Map<string, readonly Component[]>();
 	#toolIntentCache = new Map<string, { args: unknown; intent: string | undefined }>();
 	#thinkingContentIndices = new Set<number>();
@@ -212,7 +211,18 @@ export class EventController {
 			subagent_steer_message: e => this.#handleSubagentSteerMessage(e),
 			notice: e => this.#handleNotice(e),
 			model_fallback_switched: e => this.#handleModelFallbackSwitched(e),
-			thinking_level_changed: async () => {},
+			thinking_level_changed: async () => {
+				this.ctx.statusLine.invalidate();
+				this.ctx.updateEditorBorderColor();
+				this.ctx.refreshModelSelectorConfiguration?.();
+				this.ctx.ui.requestRender();
+			},
+			model_changed: async () => {
+				this.ctx.statusLine.invalidate();
+				this.ctx.updateEditorBorderColor();
+				this.ctx.refreshModelSelectorConfiguration?.();
+				this.ctx.ui.requestRender();
+			},
 			goal_updated: async () => {},
 		} satisfies AgentSessionEventHandlers;
 	}
@@ -239,7 +249,6 @@ export class EventController {
 			this.ctx.retryLoader.stop();
 			this.ctx.retryLoader = undefined;
 		}
-		this.clearIrcExpiryTimers();
 	}
 
 	#cancelAssistantTextPresentation(): void {
@@ -496,6 +505,8 @@ export class EventController {
 		emitHostStatus("working");
 		this.ctx.promptSuggestion?.onAgentStart();
 		this.#lastIntent = undefined;
+		for (const component of this.#liveIrcToolComponents) component.settleIrcObservationWait();
+		this.#liveIrcToolComponents.clear();
 		this.#readToolCallArgs.clear();
 		this.#readToolCallAssistantComponents.clear();
 		this.#lastAssistantComponent = undefined;
@@ -520,12 +531,8 @@ export class EventController {
 		const parsed = parseIrcMessage(message);
 		if (!parsed) return;
 		const arrival = this.ctx.captureIrcArrivalSnapshot();
-		const rightWidth = arrival.panelVisible
-			? computeIrcSplitWidths(this.ctx.ui.terminal?.columns ?? 0).rightWidth
-			: 0;
-		const beforeToken = rightWidth > 0 ? getIrcSidebarSemanticToken(this.ctx.ircLedger, rightWidth) : "";
 		const anchorEntryId = this.ctx.sessionManager.getLeafId() ?? undefined;
-		const record = this.ctx.ircLedger.observe(parsed, arrival.panelVisible, anchorEntryId);
+		const record = this.ctx.ircLedger.observe(parsed, anchorEntryId);
 		const evictedInlineRemoved = this.#cleanupIrcObservationIds(this.ctx.ircLedger.drainEvictedObservationIds());
 		if (!record) return;
 		const signature = `irc:${record.observationId}`;
@@ -534,10 +541,8 @@ export class EventController {
 		this.#resetReadGroup();
 		const components = this.ctx.addLiveIrcObservationToChat(record, arrival);
 		this.#renderedIrcComponents.set(record.observationId, components);
-		this.#scheduleIrcExpiry(record.observationId, record, components);
 		this.ctx.ui.requestRender();
-		const afterToken = rightWidth > 0 ? getIrcSidebarSemanticToken(this.ctx.ircLedger, rightWidth) : "";
-		if (components.length > 0 || evictedInlineRemoved || (rightWidth > 0 && beforeToken !== afterToken)) {
+		if (components.length > 0 || evictedInlineRemoved) {
 			this.#recordVisibleTranscriptMutation();
 		}
 	}
@@ -545,27 +550,16 @@ export class EventController {
 	#cleanupIrcObservationIds(observationIds: readonly string[]): boolean {
 		const removedComponents = new Set<Component>();
 		for (const observationId of observationIds) {
-			const timer = this.#ircExpiryTimers.get(observationId);
-			if (timer) clearTimeout(timer);
-			this.#ircExpiryTimers.delete(observationId);
-			for (const component of this.#renderedIrcComponents.get(observationId) ?? []) {
+			const liveComponents = this.#renderedIrcComponents.get(observationId);
+			for (const component of liveComponents ?? []) {
 				removedComponents.add(component);
 			}
 			this.#renderedIrcComponents.delete(observationId);
+			if (liveComponents) this.ctx.ircObservationPresence?.markAbsent(observationId);
 			for (const component of this.ctx.removeRenderedIrcInlineComponents(observationId) ?? []) {
 				removedComponents.add(component);
 			}
 			this.#renderedCustomMessages.delete(`irc:${observationId}`);
-		}
-		for (const component of removedComponents) this.ctx.chatContainer.removeChild(component);
-		return removedComponents.size > 0;
-	}
-
-	#cleanupExpiredIrcInlineComponents(observationId: string): boolean {
-		const removedComponents = new Set<Component>(this.#renderedIrcComponents.get(observationId));
-		this.#renderedIrcComponents.delete(observationId);
-		for (const component of this.ctx.removeRenderedIrcInlineComponents(observationId) ?? []) {
-			removedComponents.add(component);
 		}
 		for (const component of removedComponents) this.ctx.chatContainer.removeChild(component);
 		return removedComponents.size > 0;
@@ -577,7 +571,13 @@ export class EventController {
 				this.#observeIrcMessage(event.message);
 				return;
 			}
-			const signature = `${event.message.role}:${event.message.customType}:${event.message.timestamp}`;
+			let signature = `${event.message.role}:${event.message.customType}:${event.message.timestamp}`;
+			// Separate delivery batches can be created in the same millisecond.
+			if (event.message.role === "custom" && event.message.customType === "async-result") {
+				const details = event.message.details as { jobs?: { jobId?: string }[]; jobId?: string } | undefined;
+				const ids = Array.isArray(details?.jobs) ? details.jobs.map(job => job?.jobId) : [details?.jobId];
+				signature += `:${JSON.stringify(ids)}`;
+			}
 			if (this.#renderedCustomMessages.has(signature)) {
 				return;
 			}
@@ -670,15 +670,7 @@ export class EventController {
 		this.#observeIrcMessage(event.message);
 	}
 
-	clearIrcExpiryTimers(): void {
-		for (const timer of this.#ircExpiryTimers.values()) {
-			clearTimeout(timer);
-		}
-		this.#ircExpiryTimers.clear();
-	}
-
-	resetIrcObservations(): void {
-		this.clearIrcExpiryTimers();
+	resetIrcSession(): void {
 		const observationIds = new Set<string>(this.#renderedIrcComponents.keys());
 		for (const observationId of this.ctx.ircLedger.drainEvictedObservationIds()) observationIds.add(observationId);
 		this.#cleanupIrcObservationIds([...observationIds]);
@@ -689,86 +681,7 @@ export class EventController {
 		for (const signature of this.#renderedCustomMessages) {
 			if (signature.startsWith("irc:")) this.#renderedCustomMessages.delete(signature);
 		}
-	}
-
-	reconcileIrcExpiryTimers(
-		componentsByObservationId: Map<string, readonly Component[]>,
-		transcriptOnlyObservationIds: Iterable<string> = [],
-	): void {
-		this.clearIrcExpiryTimers();
-		this.#renderedIrcComponents.clear();
-		const now = Date.now();
-		const inlineProjection = this.ctx.ircLedger.getInlineProjection(now);
-		const isInlineAlive = (lifetime: IrcObservationLifetime): boolean =>
-			lifetime.mode === "persistent" || now < lifetime.expiresAt!;
-		const evictedCleanupIds = this.ctx.ircLedger.drainEvictedObservationIds().filter(observationId => {
-			if (!componentsByObservationId.has(observationId)) return true;
-			const released = this.ctx.ircLedger.getReleasedLifetime(observationId);
-			return !released || !isInlineAlive(released);
-		});
-		if (this.#cleanupIrcObservationIds(evictedCleanupIds)) {
-			this.#recordVisibleTranscriptMutation();
-		}
-		const projectedObservationIds = new Set(inlineProjection.map(record => record.observationId));
-		for (const [observationId, components] of componentsByObservationId) {
-			if (projectedObservationIds.has(observationId)) continue;
-			const released = this.ctx.ircLedger.getReleasedLifetime(observationId);
-			if (released && isInlineAlive(released)) {
-				this.#renderedIrcComponents.set(observationId, components);
-				if (!this.#scheduleIrcExpiry(observationId, released, components)) {
-					componentsByObservationId.delete(observationId);
-				}
-				continue;
-			}
-			for (const component of components) {
-				this.ctx.chatContainer.removeChild(component);
-			}
-			componentsByObservationId.delete(observationId);
-		}
-		for (const record of inlineProjection) {
-			const components = componentsByObservationId.get(record.observationId);
-			if (!components) continue;
-			this.#renderedIrcComponents.set(record.observationId, components);
-			// #scheduleIrcExpiry owns the single expiry clock read: a record that
-			// crossed its deadline while projection/reconciliation ran above is
-			// cleaned up there (old timers were already cleared, so silently
-			// skipping the timer would leave the row inline indefinitely).
-			if (!this.#scheduleIrcExpiry(record.observationId, record, components)) {
-				componentsByObservationId.delete(record.observationId);
-			}
-		}
-		for (const observationId of transcriptOnlyObservationIds)
-			this.#renderedCustomMessages.add(`irc:${observationId}`);
-	}
-
-	/**
-	 * Arms the removal timer for an ephemeral record using a single clock read.
-	 * Returns false when the record's deadline has already elapsed — in that
-	 * case the rendered components are removed from the chat container and
-	 * {@link #renderedIrcComponents} here, and the caller must drop its own
-	 * bookkeeping entry. Persistent records always return true (no timer).
-	 */
-	#scheduleIrcExpiry(
-		observationId: string,
-		lifetime: IrcObservationLifetime,
-		components: readonly Component[],
-	): boolean {
-		if (lifetime.mode !== "ephemeral" || components.length === 0 || this.#ircExpiryTimers.has(observationId)) {
-			return true;
-		}
-		const remainingMs = lifetime.expiresAt! - Date.now();
-		if (remainingMs <= 0) {
-			if (this.#cleanupExpiredIrcInlineComponents(observationId)) this.#observeVisibleTranscriptMutation();
-			return false;
-		}
-		const timer = setTimeout(() => {
-			this.#ircExpiryTimers.delete(observationId);
-			if (this.#cleanupExpiredIrcInlineComponents(observationId)) this.#observeVisibleTranscriptMutation();
-			this.ctx.ui.requestRender();
-		}, remainingMs);
-		timer.unref?.();
-		this.#ircExpiryTimers.set(observationId, timer);
-		return true;
+		this.ctx.ircObservationPresence?.reset();
 	}
 
 	async #handleSubagentSteerMessage(
@@ -795,6 +708,7 @@ export class EventController {
 		this.ctx.showStatus(`Fallback model: ${event.from} → ${event.to}`);
 		this.ctx.statusLine.invalidate();
 		this.ctx.updateEditorBorderColor();
+		this.ctx.refreshModelSelectorConfiguration?.();
 	}
 
 	async #handleNotice(event: Extract<AgentSessionEvent, { type: "notice" }>): Promise<void> {
@@ -888,8 +802,11 @@ export class EventController {
 						renderArgs,
 						{
 							showImages: settings.get("terminal.showImages"),
+							...hubReceiptOptions(content.name, this.ctx),
 							editFuzzyThreshold: settings.get("edit.fuzzyThreshold"),
 							editAllowFuzzy: settings.get("edit.fuzzyMatch"),
+							ircObservationPresence: this.ctx.ircObservationPresence,
+							ircSendLive: content.name === "irc",
 							onVisibleTranscriptMutation: () => this.#observeVisibleTranscriptMutation(),
 						},
 						tool,
@@ -899,6 +816,7 @@ export class EventController {
 					);
 					component.setExpanded(this.ctx.toolOutputExpanded);
 					this.ctx.pendingTools.set(content.id, component);
+					if (content.name === "irc") this.#liveIrcToolComponents.add(component);
 					addChatChild(this.ctx, component);
 					this.#recordVisibleTranscriptMutation();
 				} else {
@@ -1023,8 +941,11 @@ export class EventController {
 				event.args,
 				{
 					showImages: settings.get("terminal.showImages"),
+					...hubReceiptOptions(event.toolName, this.ctx),
 					editFuzzyThreshold: settings.get("edit.fuzzyThreshold"),
 					editAllowFuzzy: settings.get("edit.fuzzyMatch"),
+					ircObservationPresence: this.ctx.ircObservationPresence,
+					ircSendLive: event.toolName === "irc",
 					onVisibleTranscriptMutation: () => this.#observeVisibleTranscriptMutation(),
 				},
 				tool,
@@ -1034,6 +955,7 @@ export class EventController {
 			);
 			component.setExpanded(this.ctx.toolOutputExpanded);
 			this.ctx.pendingTools.set(event.toolCallId, component);
+			if (event.toolName === "irc") this.#liveIrcToolComponents.add(component);
 			addChatChild(this.ctx, component);
 			this.#recordVisibleTranscriptMutation();
 
@@ -1048,11 +970,9 @@ export class EventController {
 		if (component) {
 			const asyncState = (event.partialResult.details as { async?: { state?: string } } | undefined)?.async?.state;
 			const isFinalAsyncState = asyncState === "completed" || asyncState === "failed";
-			component.updateResult(
-				{ ...event.partialResult, isError: asyncState === "failed" },
-				!isFinalAsyncState,
-				event.toolCallId,
-			);
+			const result = { ...event.partialResult, isError: asyncState === "failed" };
+			component.updateResult(result, !isFinalAsyncState, event.toolCallId);
+			if (isFinalAsyncState && event.toolName === "task") rememberSettledTask(this.ctx.ui, event.toolCallId, result);
 			this.#consumeToolVisibleChange(component);
 
 			if (isFinalAsyncState) {
@@ -1169,6 +1089,8 @@ export class EventController {
 		this.#backgroundToolCallIds = new Set(
 			Array.from(this.#backgroundToolCallIds).filter(toolCallId => this.ctx.pendingTools.has(toolCallId)),
 		);
+		for (const component of this.#liveIrcToolComponents) component.settleIrcObservationWait();
+		this.#liveIrcToolComponents.clear();
 		this.#readToolCallArgs.clear();
 		this.#readToolCallAssistantComponents.clear();
 		this.#lastAssistantComponent = undefined;
@@ -1242,11 +1164,11 @@ export class EventController {
 		) {
 			this.ctx.showStatus(event.errorMessage);
 		} else if (event.errorMessage) {
-			this.ctx.showWarning(event.errorMessage);
+			if (!event.suppressFailureWarning) this.ctx.showWarning(event.errorMessage);
 		} else if (isHandoffAction) {
 			// Reset BEFORE rebuild so the new session's transcript is not replayed
-			// from the old ledger and then cleared out from under its timers.
-			this.ctx.resetIrcSidebarSession();
+			// from the old ledger.
+			this.ctx.resetIrcSession();
 			this.ctx.rebuildChatFromMessages("replace-identity");
 			this.ctx.statusLine.invalidate();
 			this.ctx.updateEditorTopBorder();
@@ -1425,7 +1347,7 @@ export class EventController {
 
 		try {
 			const proc = Bun.spawn(completionNotifyShellCommand(command), {
-				cwd: payload.cwd,
+				cwd: hostCommandCwd(payload.cwd),
 				env: {
 					...projectSafeSpawnEnv(),
 					...buildCompletionNotifyEnv(payload),

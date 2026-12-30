@@ -12,6 +12,7 @@ import type {
 	AuthCredentialSnapshot,
 	AuthCredentialSnapshotEntry,
 	MCPOAuthRefreshClient,
+	UsageAccessDenialEntry,
 } from "../auth-storage";
 import type { UsageReport } from "../usage";
 
@@ -26,6 +27,9 @@ export const AUTH_BROKER_REPLACE_RECEIPT_VERSION = "1";
 /** Requests the broker-process epoch on mutation acknowledgments so clients can bind readback. */
 export const AUTH_BROKER_MUTATION_EPOCH_HEADER = "X-GJC-Auth-Broker-Mutation-Epoch";
 export const AUTH_BROKER_MUTATION_EPOCH_VERSION = "1";
+/** Sent by clients that accept `denied` in usage responses; older clients reject unknown response fields. */
+export const AUTH_BROKER_USAGE_DENIALS_HEADER = "X-GJC-Auth-Broker-Usage-Denials";
+export const AUTH_BROKER_USAGE_DENIALS_VERSION = "1";
 
 /** Requests the durable broker-database incarnation on snapshots; base clients receive the old shape. */
 export const AUTH_BROKER_SNAPSHOT_INCARNATION_HEADER = "X-GJC-Auth-Broker-Snapshot-Incarnation";
@@ -88,6 +92,8 @@ export interface SnapshotResponse extends Omit<AuthCredentialSnapshot, "credenti
 export interface UsageResponse {
 	generatedAt: number;
 	reports: UsageReport[];
+	/** Accounts whose usage request the provider refused; absent when the broker does not report refusals. */
+	denied?: UsageAccessDenialEntry[];
 }
 
 /** POST /v1/credential/:id/refresh response body. */
@@ -159,6 +165,44 @@ export interface CredentialReadbackResponse {
 	status: CredentialReadbackStatus;
 	/** Present only when the client requested mutation-epoch binding. */
 	epoch?: string;
+}
+
+/** POST /v1/credential/bind-origin request body. */
+export interface CredentialBindOriginRequest {
+	provider: string;
+	baseUrl: string;
+	/** Hold a provider credential-write guard across an endpoint commit; returned as `guard`. */
+	hold?: boolean;
+}
+
+/** POST /v1/credential/bind-origin response body. */
+export interface CredentialBindOriginResponse {
+	bound: number;
+	/** Opaque guard token when the request asked to hold the provider write guard. */
+	guard?: string;
+}
+
+/** POST /v1/credential/bind-origin/check request body. */
+export interface CredentialOriginGuardCheckRequest {
+	provider: string;
+	baseUrl: string;
+	guard: string;
+}
+
+/** POST /v1/credential/bind-origin/check response body. */
+export interface CredentialOriginGuardCheckResponse {
+	bound: number;
+}
+
+/** POST /v1/credential/bind-origin/release request body. */
+export interface CredentialOriginGuardReleaseRequest {
+	provider: string;
+	guard: string;
+}
+
+/** POST /v1/credential/bind-origin/release response body. */
+export interface CredentialOriginGuardReleaseResponse {
+	ok: true;
 }
 
 /**

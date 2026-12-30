@@ -8,7 +8,6 @@
  * files, no IRC, no network tools, no shell, and file tools confined to the
  * workspace. Only the runtime collects Git evidence, not the critic.
  */
-import * as path from "node:path";
 import { toolParametersOwnIntentField } from "@gajae-code/ai/utils/intent-field";
 import { prompt, Snowflake } from "@gajae-code/utils";
 import { isAuthenticatedOrKeyless } from "../config/model-auth";
@@ -24,7 +23,6 @@ import premiseAuditSystemPrompt from "../prompts/system/fresh-audit-premise-audi
 import { AgentRegistry } from "../registry/agent-registry";
 import type { AgentSession } from "../session/agent-session";
 import type { ArtifactManager } from "../session/artifacts";
-import { publishManagedFileNoReplaceSync } from "../session/internal/managed-session-storage";
 import type { SessionArtifactPublication, SessionEntry } from "../session/session-manager";
 import { DEFAULT_ARTIFACT_MAX_BYTES } from "../session/streaming-output";
 import { getBundledAgent } from "../task/agents";
@@ -336,8 +334,7 @@ function requestImageStore(session: AgentSession, publish: SessionArtifactPublic
 			const match = /^artifact:\/\/(\d+)$/.exec(artifact);
 			if (!match) return undefined;
 			assertFreshAuditSessionIdentity(session, identity);
-			const artifactPath = await session.sessionManager.getArtifactPath(match[1]);
-			const data = artifactPath ? await Bun.file(artifactPath).text() : undefined;
+			const data = await session.sessionManager.readArtifactText(match[1]);
 			assertFreshAuditSessionIdentity(session, identity);
 			return data;
 		},
@@ -427,7 +424,7 @@ function assertAuditNotCancelled(signal?: AbortSignal): void {
 // read from the artifact store until we have checked the audited branch at the commit point.
 class FreshAuditArtifactStage {
 	#manager?: ArtifactManager;
-	#artifacts = new Map<string, string>();
+	#artifacts = new Map<string, { type: string; content: string }>();
 
 	constructor(
 		private readonly session: AgentSession,
@@ -458,7 +455,7 @@ class FreshAuditArtifactStage {
 		if (!manager) throw new Error("Session artifacts are unavailable; the fresh audit was not persisted.");
 		const { id } = await manager.allocatePath(type);
 		this.#check();
-		this.#artifacts.set(`${id}.${type}.log`, content);
+		this.#artifacts.set(id, { type, content });
 		return id;
 	}
 
@@ -468,15 +465,12 @@ class FreshAuditArtifactStage {
 		// Reservation awaited filesystem I/O; re-check the branch and signal at publication.
 		this.#check();
 		const sessionManager = this.session.sessionManager;
-		const store = manager.getManagedStore();
 		const published: string[] = [];
 		try {
 			// No await between the identity check, file publication and transcript append.
-			for (const [name, content] of this.#artifacts) {
-				const bytes = Buffer.from(content, "utf8");
-				if (store) store.publishNoReplaceSync(name, bytes);
-				else publishManagedFileNoReplaceSync(path.join(manager.dir, name), bytes);
-				published.push(name);
+			for (const [id, { type, content }] of this.#artifacts) {
+				manager.publishAllocatedSync(id, type, Buffer.from(content, "utf8"));
+				published.push(`${id}.${type}.log`);
 			}
 			sessionManager.appendCustomEntry(FRESH_AUDIT_ENTRY_TYPE, entry);
 		} catch (error) {
@@ -778,11 +772,13 @@ function workspaceMatchesDigest(bundle: FreshAuditEvidenceBundle): boolean {
 export async function loadFreshAuditRecord(session: AgentSession, artifact: string): Promise<FreshAuditRecord> {
 	const match = /^artifact:\/\/(\d+)$/.exec(artifact);
 	if (!match) throw new Error(`Invalid audit artifact reference: ${artifact}`);
-	const artifactPath = await session.sessionManager.getArtifactPath(match[1]);
-	if (!artifactPath) throw new Error(`${artifact} not found in this session.`);
+	const identity = captureFreshAuditSessionIdentity(session);
+	const text = await session.sessionManager.readArtifactText(match[1]);
+	assertFreshAuditSessionIdentity(session, identity);
+	if (text === undefined) throw new Error(`${artifact} not found in this session.`);
 	let record: FreshAuditRecord;
 	try {
-		record = JSON.parse(await Bun.file(artifactPath).text()) as FreshAuditRecord;
+		record = JSON.parse(text) as FreshAuditRecord;
 	} catch {
 		throw new Error(`${artifact} is not a fresh-audit record.`);
 	}

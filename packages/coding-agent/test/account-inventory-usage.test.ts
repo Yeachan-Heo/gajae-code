@@ -45,6 +45,7 @@ function makeAuthStorage(overrides: Partial<AuthStorage> = {}): AuthStorage {
 		listCredentialRemovalTargets: () => [],
 		getCachedCredentialHealth: () => ({ status: "unknown", reason: null }),
 		getCachedUsageReport: () => undefined,
+		getUsageAccessDenial: () => undefined,
 		getSessionCredentialRowId: () => 1,
 		hasRuntimeApiKey: () => false,
 		hasConfigApiKey: () => false,
@@ -86,6 +87,51 @@ const modelRegistry = {
 };
 
 describe("account inventory usage", () => {
+	it("marks an account whose provider refuses usage data", () => {
+		stubEnvKey("openai-codex", undefined);
+		const authStorage = makeAuthStorage({ getUsageAccessDenial: () => ({ deniedAt: NOW }) });
+
+		const row = buildAccountInventorySnapshot({ authStorage, modelRegistry, nowMs: NOW }).rows[0];
+
+		expect(row?.usageAccessDenied).toEqual({ deniedAt: NOW });
+	});
+
+	it("replaces cached quota with the refusal an explicit check just received, and the reverse", async () => {
+		stubEnvKey("openai-codex", undefined);
+		const cached: CachedUsageReport = {
+			report: usageReport(),
+			fetchedAt: NOW,
+			freshUntil: NOW + 60_000,
+			retainUntil: NOW + 120_000,
+			freshness: "fresh",
+		};
+		let denied = false;
+		const checked = { id: 1, provider: "openai-codex", type: "oauth" as const };
+		const refused = await checkAccountInventory({
+			authStorage: makeAuthStorage({
+				getCachedUsageReport: () => cached,
+				getUsageAccessDenial: () => (denied ? { deniedAt: NOW } : undefined),
+				checkCredentials: async () => {
+					denied = true;
+					return [{ ...checked, ok: false, reason: "usage access denied (HTTP 403)" }];
+				},
+			}),
+			modelRegistry,
+		});
+		expect(refused.rows[0]).toMatchObject({ health: { status: "failed" }, usageAccessDenied: { deniedAt: NOW } });
+		expect(refused.rows[0]?.usage).toBeUndefined();
+
+		const restored = await checkAccountInventory({
+			authStorage: makeAuthStorage({
+				getUsageAccessDenial: () => ({ deniedAt: NOW }),
+				checkCredentials: async () => [{ ...checked, ok: true, report: usageReport() }],
+			}),
+			modelRegistry,
+		});
+		expect(restored.rows[0]?.usageAccessDenied).toBeUndefined();
+		expect(restored.rows[0]?.usage).toBeDefined();
+	});
+
 	it("uses the provider base URL to retrieve cached usage for a stored credential", () => {
 		// A resolvable provider env key must not disturb the stored credential's
 		// cached usage lookup even though it adds a synthetic row.

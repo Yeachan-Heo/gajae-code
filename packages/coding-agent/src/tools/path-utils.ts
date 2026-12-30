@@ -1,37 +1,58 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import * as url from "node:url";
 import { isEnoent } from "@gajae-code/utils/fs-error";
 import { peekFile } from "@gajae-code/utils/peek-file";
+import type { Settings } from "../config/settings";
 import { InternalUrlRouter } from "../internal-urls";
 import type { MCPManager } from "../runtime-mcp/manager";
+import { expandTilde } from "../utils/expand-tilde";
+import type { CredentialBoundary } from "./credential-boundary";
 import { ToolError } from "./tool-errors";
 import type { WorkspaceConfinement } from "./workspace-confine";
+import { getActiveWorkspaceConfinement, runWithWorkspaceConfine } from "./workspace-confine-context";
 
-/**
- * The confinement of the session whose tool call is running, if any.
- *
- * AgentSession wraps each tool execution of a confined session in
- * {@link runWithWorkspaceConfine}, so tool code does not thread the instance
- * through every signature. Outside that scope (ordinary sessions) the helpers
- * below fall through to plain filesystem calls.
- */
-const activeConfinement = new AsyncLocalStorage<WorkspaceConfinement>();
+const activeCredentialBoundary = new AsyncLocalStorage<CredentialBoundary>();
 
-/** Run `fn` with `confinement` as the active boundary for every helper below. */
-export function runWithWorkspaceConfine<T>(confinement: WorkspaceConfinement, fn: () => T): T {
-	return activeConfinement.run(confinement, fn);
+export { expandTilde, getActiveWorkspaceConfinement, runWithWorkspaceConfine };
+
+/** Run `fn` with the hosted child's shared-credential-database boundary active. */
+export function runWithCredentialBoundary<T>(boundary: CredentialBoundary, fn: () => T): T {
+	return activeCredentialBoundary.run(boundary, fn);
 }
 
-/** The active session boundary, or `undefined` for an ordinary session. */
-export function getActiveWorkspaceConfinement(): WorkspaceConfinement | undefined {
-	return activeConfinement.getStore();
+/** The active credential boundary, or `undefined` for an ordinary session. */
+export function getActiveCredentialBoundary(): CredentialBoundary | undefined {
+	return activeCredentialBoundary.getStore();
+}
+
+function credentialBoundaryError(original?: string): ToolError {
+	return new ToolError(
+		original
+			? `Access to the shared credential database is prohibited in a hosted child session: ${original}.`
+			: "Access to the shared credential database is prohibited in a hosted child session.",
+	);
+}
+
+/** Throw when the active hosted-child boundary protects `absolutePath`. */
+export async function assertPathAllowedByCredentialBoundary(
+	absolutePath: string,
+	boundary: CredentialBoundary | undefined = activeCredentialBoundary.getStore(),
+): Promise<void> {
+	if (boundary && (await boundary.isProtected(absolutePath))) throw credentialBoundaryError(absolutePath);
+}
+
+function assertPathAllowedLexicallyByCredentialBoundary(
+	absolutePath: string,
+	boundary: CredentialBoundary | undefined = activeCredentialBoundary.getStore(),
+): void {
+	if (boundary?.isProtectedLexically(absolutePath)) throw credentialBoundaryError(absolutePath);
 }
 
 function assertInsideActiveWorkspace(resolved: string, original: string): void {
-	const confinement = activeConfinement.getStore();
+	assertPathAllowedLexicallyByCredentialBoundary(resolved);
+	const confinement = getActiveWorkspaceConfinement();
 	if (!confinement?.escapes(resolved)) return;
 	throw new ToolError(
 		`Path escapes the confined session root (${confinement.root}): ${original}. This session can only use its cwd and descendants.`,
@@ -40,7 +61,8 @@ function assertInsideActiveWorkspace(resolved: string, original: string): void {
 
 /** Reject a lexically admitted path whose real target leaves the confined root. */
 export async function assertRealpathInsideActiveWorkspace(resolved: string): Promise<void> {
-	const confinement = activeConfinement.getStore();
+	await assertPathAllowedByCredentialBoundary(resolved);
+	const confinement = getActiveWorkspaceConfinement();
 	if (!confinement || !(await confinement.realpathEscapes(resolved))) return;
 	throw new ToolError(
 		`Path resolves outside the confined session root (${confinement.root}): ${resolved}. This session can only use its cwd and descendants.`,
@@ -49,7 +71,8 @@ export async function assertRealpathInsideActiveWorkspace(resolved: string): Pro
 
 /** Read a file as text; confined sessions read through the pinned walk. */
 export async function readFileTextInsideActiveWorkspace(absolutePath: string): Promise<string> {
-	const confinement = activeConfinement.getStore();
+	await assertPathAllowedByCredentialBoundary(absolutePath);
+	const confinement = getActiveWorkspaceConfinement();
 	if (!confinement) return readTextFromDisk(absolutePath);
 	const handle = await confinement.openFile(absolutePath);
 	try {
@@ -63,7 +86,8 @@ export async function readFileTextInsideActiveWorkspace(absolutePath: string): P
 
 /** Open an existing file for reading; confined sessions open it through the pinned walk. */
 export async function openFileInsideActiveWorkspace(absolutePath: string): Promise<fs.promises.FileHandle> {
-	const confinement = activeConfinement.getStore();
+	await assertPathAllowedByCredentialBoundary(absolutePath);
+	const confinement = getActiveWorkspaceConfinement();
 	if (!confinement) return fs.promises.open(absolutePath, "r");
 	return confinement.openFile(absolutePath);
 }
@@ -74,7 +98,8 @@ export async function peekFileInsideActiveWorkspace<T>(
 	maxBytes: number,
 	op: (header: Uint8Array) => T,
 ): Promise<T> {
-	const confinement = activeConfinement.getStore();
+	await assertPathAllowedByCredentialBoundary(absolutePath);
+	const confinement = getActiveWorkspaceConfinement();
 	if (!confinement) return peekFile(absolutePath, maxBytes, op);
 	const handle = await confinement.openFile(absolutePath);
 	try {
@@ -106,7 +131,8 @@ async function confinedPathKind(confinement: WorkspaceConfinement, absolutePath:
 
 /** Look up what a path names; confined sessions look it up through the pinned walk. */
 export async function pathKindInsideActiveWorkspace(absolutePath: string): Promise<WorkspacePathKind> {
-	const confinement = activeConfinement.getStore();
+	await assertPathAllowedByCredentialBoundary(absolutePath);
+	const confinement = getActiveWorkspaceConfinement();
 	if (confinement) return confinedPathKind(confinement, absolutePath);
 	try {
 		return (await fs.promises.stat(absolutePath)).isDirectory() ? "directory" : "file";
@@ -124,7 +150,8 @@ export async function pathKindInsideActiveWorkspace(absolutePath: string): Promi
 export async function statInsideActiveWorkspace(
 	absolutePath: string,
 ): Promise<{ isDirectory: boolean; size: number; specialKind: string | undefined }> {
-	const confinement = activeConfinement.getStore();
+	await assertPathAllowedByCredentialBoundary(absolutePath);
+	const confinement = getActiveWorkspaceConfinement();
 	if (!confinement) {
 		const stat = await fs.promises.stat(absolutePath);
 		return { isDirectory: stat.isDirectory(), size: stat.size, specialKind: specialFileKind(stat) };
@@ -158,7 +185,8 @@ export interface SearchBaseKind {
  * that is, or was swapped for, an outside symlink and report whether its target exists.
  */
 export async function statSearchBase(absolutePath: string): Promise<SearchBaseKind | undefined> {
-	const confinement = activeConfinement.getStore();
+	await assertPathAllowedByCredentialBoundary(absolutePath);
+	const confinement = getActiveWorkspaceConfinement();
 	if (!confinement) {
 		try {
 			const stat = await fs.promises.stat(absolutePath);
@@ -181,14 +209,16 @@ export async function existsInsideActiveWorkspace(
 	absolutePath: string,
 	unconfinedExists: (absolutePath: string) => Promise<boolean>,
 ): Promise<boolean> {
-	const confinement = activeConfinement.getStore();
+	await assertPathAllowedByCredentialBoundary(absolutePath);
+	const confinement = getActiveWorkspaceConfinement();
 	if (!confinement) return unconfinedExists(absolutePath);
 	return (await confinedPathKind(confinement, absolutePath)) !== "missing";
 }
 
 /** Read a file's bytes; confined sessions read through the pinned walk. */
 export async function readFileBytesInsideActiveWorkspace(absolutePath: string): Promise<Uint8Array> {
-	const confinement = activeConfinement.getStore();
+	await assertPathAllowedByCredentialBoundary(absolutePath);
+	const confinement = getActiveWorkspaceConfinement();
 	if (!confinement) {
 		const kind = specialFileKind(await fs.promises.stat(absolutePath));
 		if (kind) throw new Error(`Cannot open '${absolutePath}': it is a ${kind}, not a regular file or directory.`);
@@ -206,7 +236,8 @@ export async function readFileBytesInsideActiveWorkspace(absolutePath: string): 
 
 /** Replace a file; confined sessions publish atomically through the pinned walk. */
 export async function writeFileTextInsideActiveWorkspace(absolutePath: string, content: string): Promise<void> {
-	const confinement = activeConfinement.getStore();
+	await assertPathAllowedByCredentialBoundary(absolutePath);
+	const confinement = getActiveWorkspaceConfinement();
 	if (!confinement) {
 		await Bun.write(absolutePath, content);
 		return;
@@ -221,12 +252,14 @@ export async function writeFileTextInsideActiveWorkspace(absolutePath: string, c
  * write). An ordinary session admits everything here.
  */
 export async function assertWritableInsideActiveWorkspace(absolutePath: string, followFinal: boolean): Promise<void> {
-	await activeConfinement.getStore()?.assertWritable(absolutePath, followFinal);
+	await assertPathAllowedByCredentialBoundary(absolutePath);
+	await getActiveWorkspaceConfinement()?.assertWritable(absolutePath, followFinal);
 }
 
 /** Remove a file; confined sessions unlink through the pinned walk. */
 export async function unlinkInsideActiveWorkspace(absolutePath: string): Promise<void> {
-	const confinement = activeConfinement.getStore();
+	await assertPathAllowedByCredentialBoundary(absolutePath);
+	const confinement = getActiveWorkspaceConfinement();
 	if (!confinement) {
 		await fs.promises.unlink(absolutePath);
 		return;
@@ -236,7 +269,8 @@ export async function unlinkInsideActiveWorkspace(absolutePath: string): Promise
 
 /** Create a directory tree; confined sessions create it through the pinned walk. */
 export async function mkdirInsideActiveWorkspace(absolutePath: string): Promise<void> {
-	const confinement = activeConfinement.getStore();
+	await assertPathAllowedByCredentialBoundary(absolutePath);
+	const confinement = getActiveWorkspaceConfinement();
 	if (!confinement) {
 		await fs.promises.mkdir(absolutePath, { recursive: true });
 		return;
@@ -369,7 +403,9 @@ function normalizeAtPrefix(filePath: string): string {
 }
 
 function stripFileUrl(filePath: string): string {
-	if (!filePath.toLowerCase().startsWith("file://")) return filePath;
+	if (filePath.length < 7 || filePath.charCodeAt(4) !== 0x3a) return filePath;
+	const c0 = filePath.charCodeAt(0);
+	if ((c0 !== 0x66 && c0 !== 0x46) || !filePath.slice(0, 7).toLowerCase().startsWith("file://")) return filePath;
 
 	try {
 		return url.fileURLToPath(filePath);
@@ -378,16 +414,161 @@ function stripFileUrl(filePath: string): string {
 	}
 }
 
-export function expandTilde(filePath: string, home?: string): string {
-	const h = home ?? os.homedir();
-	if (filePath === "~") return h;
-	if (filePath.startsWith("~/") || filePath.startsWith("~\\")) {
-		return h + filePath.slice(1);
+/** Whether a `file:` URL names a non-local authority (anything except empty or localhost). */
+export function hasNonLocalFileUrlAuthority(filePath: string): boolean {
+	if (!/^file:/i.test(filePath)) return false;
+	try {
+		const parsed = new URL(filePath);
+		if (parsed.protocol !== "file:") return false;
+		const host = parsed.hostname.toLowerCase();
+		return host.length > 0 && host !== "localhost";
+	} catch {
+		// An unparseable file URL cannot be proven local; reject it under a local-only policy.
+		return true;
 	}
-	if (filePath.startsWith("~")) {
-		return path.join(h, filePath.slice(1));
+}
+
+/** Whether a path names a UNC/network-share target (including extended and `@`-shorthand forms). */
+export function isNetworkSharePath(filePath: string): boolean {
+	const stripped = filePath.startsWith("@") ? filePath.slice(1) : filePath;
+	// Extended namespaces are recognized with either separator style on every
+	// platform: `\\?\\UNC\...` and `//?/UNC/...` are network shares, while
+	// `\\?\\X:\...` / `//?/X:/...` address a local drive.
+	const extended = stripped.replace(/\//g, "\\");
+	if (/^(?:\\\\\?|\\\?\?)\\UNC\\/i.test(extended)) return true;
+	if (/^(?:\\\\\?|\\\?\?)\\[A-Za-z]:/.test(extended)) return false;
+	// `\\?\Volume{GUID}\...` addresses a local volume, not a UNC share.
+	if (/^(?:\\\\\?|\\\?\?)\\Volume\{[^}\\]+\}(?:\\|$)/i.test(extended)) return false;
+	if (/^\\Device\\Mup\\/i.test(extended)) return true;
+	// Backslash-prefixed UNC syntax is never a local POSIX path, so keep rejecting
+	// it across platforms (Windows terminals can still receive it verbatim).
+	if (stripped.startsWith("\\\\")) return true;
+	// POSIX treats a leading `//` as an ordinary local path; only Windows maps it
+	// to a UNC network share.
+	return process.platform === "win32" && stripped.startsWith("//");
+}
+
+/** Whether a raw tool-input path must be refused under a local-only (fetch-disabled) policy. */
+export function isLocalOnlyReadBlockedPath(rawPath: string): boolean {
+	const normalized = normalizePathLikeInput(rawPath);
+	if (normalized.length === 0) return false;
+	if (hasNonLocalFileUrlAuthority(normalized) || isNetworkSharePath(normalized)) return true;
+	// Tools such as find normalize Windows separators to `/`; check that admitted
+	// form too so `\\server\share` cannot slip through as `//server/share` on Windows.
+	return isNetworkSharePath(normalized.replace(/\\/g, "/"));
+}
+
+/** Reject network-share/remote file inputs when URL reads are disabled (local-only policy). */
+export function assertLocalOnlyReadPaths(rawPaths: readonly string[], fetchEnabled: boolean): void {
+	if (fetchEnabled) return;
+	for (const rawPath of rawPaths) {
+		if (isLocalOnlyReadBlockedPath(rawPath)) {
+			throw localOnlyReadError();
+		}
 	}
-	return filePath;
+}
+
+const MAX_LOCAL_ONLY_TARGET_LINK_HOPS = 40;
+
+type LocalOnlyTargetResolution = "local" | "remote" | "missing";
+
+function localOnlyReadError(): ToolError {
+	return new ToolError("URL reads are disabled by settings. Only local file reads are allowed.");
+}
+
+function isMissingLookupError(error: unknown): boolean {
+	const code = (error as NodeJS.ErrnoException | undefined)?.code;
+	return code === "ENOENT" || code === "ENOTDIR";
+}
+
+const PATH_COMPONENT_SEPARATORS = process.platform === "win32" ? /[\\/]+/ : /\/+/;
+
+function localOnlyReadInspectionPath(rawPath: string, cwd: string): string {
+	const expanded = expandPath(normalizeLocalScheme(rawPath));
+	if (/^\/+$/.test(expanded)) return path.resolve(cwd);
+	if (path.isAbsolute(expanded)) return expanded;
+	const base = path.resolve(cwd);
+	return base.endsWith(path.sep) ? `${base}${expanded}` : `${base}${path.sep}${expanded}`;
+}
+
+/**
+ * Resolve a target component by component without lexical `..` folding, reading
+ * symlink/junction targets with readlink so an unreachable UNC target is still
+ * seen and refused without opening it.
+ */
+async function resolveLocalOnlyTarget(absolutePath: string): Promise<LocalOnlyTargetResolution> {
+	if (!path.isAbsolute(absolutePath)) return "remote";
+	const parsed = path.parse(absolutePath);
+	if (parsed.root.length === 0 || isLocalOnlyReadBlockedPath(parsed.root)) return "remote";
+	let current = path.resolve(parsed.root);
+	let components = absolutePath.slice(parsed.root.length).split(PATH_COMPONENT_SEPARATORS).filter(Boolean);
+	let hops = 0;
+	while (components.length > 0) {
+		const component = components.shift() as string;
+		if (component === ".") continue;
+		if (component === "..") {
+			current = path.dirname(current);
+			continue;
+		}
+		const next = path.join(current, component);
+		if (isLocalOnlyReadBlockedPath(next)) return "remote";
+		let stats: fs.Stats;
+		try {
+			stats = await fs.promises.lstat(next);
+		} catch (error) {
+			if (!isMissingLookupError(error)) return "remote";
+			return components.includes("..") ? "remote" : "missing";
+		}
+		if (!stats.isSymbolicLink()) {
+			current = next;
+			continue;
+		}
+		if (++hops > MAX_LOCAL_ONLY_TARGET_LINK_HOPS) return "remote";
+		let linkTarget: string;
+		try {
+			linkTarget = await fs.promises.readlink(next);
+		} catch {
+			return "remote";
+		}
+		if (isLocalOnlyReadBlockedPath(linkTarget)) return "remote";
+		const linkRoot = path.parse(linkTarget).root;
+		if (linkRoot.length > 0) {
+			if (!path.isAbsolute(linkTarget)) return "remote";
+			if (isLocalOnlyReadBlockedPath(linkRoot)) return "remote";
+			current = path.resolve(linkRoot);
+		}
+		const linkComponents = linkTarget.slice(linkRoot.length).split(PATH_COMPONENT_SEPARATORS).filter(Boolean);
+		components = [...linkComponents, ...components];
+	}
+	if (isLocalOnlyReadBlockedPath(current)) return "remote";
+	try {
+		const canonical = await fs.promises.realpath(current);
+		return isLocalOnlyReadBlockedPath(canonical) ? "remote" : "local";
+	} catch (error) {
+		return isMissingLookupError(error) ? "missing" : "remote";
+	}
+}
+
+/**
+ * Reject network-share/remote resolved targets when URL reads are disabled.
+ * Checks each component before probing the target so a local-looking symlink or
+ * Windows junction cannot route a read to a UNC share.
+ */
+export async function assertLocalOnlyReadPathsResolved(
+	rawPaths: readonly string[],
+	cwd: string,
+	fetchEnabled: boolean,
+): Promise<void> {
+	if (fetchEnabled) return;
+	for (const rawPath of rawPaths) {
+		if (isInternalUrlPath(rawPath)) continue;
+		if (isLocalOnlyReadBlockedPath(rawPath)) throw localOnlyReadError();
+		const absolutePath = resolveToCwd(rawPath, cwd);
+		if (isLocalOnlyReadBlockedPath(absolutePath)) throw localOnlyReadError();
+		const inspectionPath = localOnlyReadInspectionPath(rawPath, cwd);
+		if (isLocalOnlyReadBlockedPath(inspectionPath)) throw localOnlyReadError();
+		if ((await resolveLocalOnlyTarget(inspectionPath)) === "remote") throw localOnlyReadError();
+	}
 }
 
 export function expandPath(filePath: string): string {
@@ -535,10 +716,13 @@ function assertNotInternalUrl(expanded: string, original: string): void {
 }
 
 export function normalizeLocalScheme(filePath: string): string {
-	return filePath.replace(/^(local:)\/(?!\/)/, "$1//");
+	return filePath.startsWith("local:/") && !filePath.startsWith("local://")
+		? `local://${filePath.slice(7)}`
+		: filePath;
 }
 
 export function isInternalUrlPath(filePath: string): boolean {
+	if (!filePath.includes(":")) return false;
 	const normalized = normalizeLocalScheme(filePath);
 	const expandedAndNormalized = normalizeLocalScheme(expandPath(normalized));
 	for (const prefix of TOP_LEVEL_INTERNAL_URL_PREFIXES) {
@@ -575,16 +759,31 @@ export function formatPathRelativeToCwd(
 	cwd: string,
 	options: { trailingSlash?: boolean } = {},
 ): string {
-	const resolvedCwd = path.resolve(cwd);
-	const normalized = normalizeLocalScheme(filePath);
-	if (isInternalUrlPath(normalized)) {
+	const hasColon = filePath.includes(":");
+	const normalized = hasColon ? normalizeLocalScheme(filePath) : filePath;
+	if (hasColon && isInternalUrlPath(normalized)) {
 		return normalized;
 	}
+	const resolvedCwd = path.resolve(cwd);
 	const expanded = expandPath(normalized);
 	const resolvedPath = path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(cwd, expanded);
-	const relative = path.relative(resolvedCwd, resolvedPath);
-	const isWithinCwd = relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
-	let displayPath = normalizePosixPath(isWithinCwd ? relative || "." : resolvedPath);
+	let displayPath: string;
+	if (process.platform !== "win32" && resolvedPath.startsWith(resolvedCwd)) {
+		if (resolvedPath.length === resolvedCwd.length) {
+			displayPath = ".";
+		} else if (resolvedCwd === "/") {
+			displayPath = resolvedPath.slice(1);
+		} else if (resolvedPath.charCodeAt(resolvedCwd.length) === 0x2f) {
+			displayPath = resolvedPath.slice(resolvedCwd.length + 1);
+		} else {
+			displayPath = normalizePosixPath(resolvedPath);
+		}
+		if (displayPath.includes("\\")) displayPath = displayPath.replace(/\\/g, "/");
+	} else {
+		const relative = path.relative(resolvedCwd, resolvedPath);
+		const isWithinCwd = relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+		displayPath = normalizePosixPath(isWithinCwd ? relative || "." : resolvedPath);
+	}
 	if (options.trailingSlash && displayPath !== "." && !displayPath.endsWith("/")) {
 		displayPath += "/";
 	}
@@ -718,7 +917,7 @@ export function combineSearchGlobs(prefixGlob?: string, suffixGlob?: string): st
 }
 
 function normalizePosixPath(filePath: string): string {
-	return filePath.replace(/\\/g, "/");
+	return filePath.includes("\\") ? filePath.replace(/\\/g, "/") : filePath;
 }
 
 function joinRelativeGlob(basePath: string | undefined, globPattern: string): string {
@@ -768,6 +967,7 @@ async function resolveSearchPathItems(
 	pathItems: string[],
 	cwd: string,
 	suffixGlob?: string,
+	captured?: ReadonlySet<string>,
 ): Promise<ResolvedMultiSearchPath | undefined> {
 	if (pathItems.length < 1) {
 		return undefined;
@@ -775,7 +975,7 @@ async function resolveSearchPathItems(
 
 	const parsedItems = await Promise.all(
 		pathItems.map(async item => {
-			const parsedPath = parseSearchPath(item);
+			const parsedPath: ParsedSearchPath = captured?.has(item) ? { basePath: item } : parseSearchPath(item);
 			const absoluteBasePath = resolveToCwd(parsedPath.basePath, cwd);
 			const stat = await statSearchBase(absoluteBasePath);
 			if (!stat) throw new ToolError(`Path not found: ${item}`);
@@ -802,12 +1002,14 @@ async function resolveSearchPathItems(
 	});
 	const rootPath = path.parse(commonBasePath).root;
 	const isDegenerateRoot = commonBasePath === rootPath && parsedItems.length > 1;
-	const targets = isDegenerateRoot
-		? parsedItems.map(item => ({
-				basePath: item.absoluteBasePath,
-				glob: item.parsedPath.glob ? combineSearchGlobs(item.parsedPath.glob, suffixGlob) : suffixGlob,
-			}))
-		: undefined;
+	// A captured artifact must stay an exact input, never become a disk glob.
+	const targets =
+		isDegenerateRoot || (!allExactFiles && captured?.size)
+			? parsedItems.map(item => ({
+					basePath: item.absoluteBasePath,
+					glob: item.parsedPath.glob ? combineSearchGlobs(item.parsedPath.glob, suffixGlob) : suffixGlob,
+				}))
+			: undefined;
 
 	return {
 		basePath: commonBasePath,
@@ -924,7 +1126,7 @@ export function resolveReadPath(filePath: string, cwd: string): string {
 	const resolved = resolveToCwd(filePath, cwd);
 	// A confined session probes spellings only beneath its root: through an outside
 	// symlink, which spelling exists would describe outside files.
-	const confinement = activeConfinement.getStore();
+	const confinement = getActiveWorkspaceConfinement();
 	const fileExists = confinement ? (candidate: string) => confinement.existsBeneathRootSync(candidate) : pathExists;
 	const shellEscapedVariant = tryShellEscapedPath(resolved);
 	const baseCandidates = shellEscapedVariant !== resolved ? [resolved, shellEscapedVariant] : [resolved];
@@ -971,11 +1173,14 @@ export function resolveReadPath(filePath: string, cwd: string): string {
 export interface ToolScopeOptions {
 	rawPaths: string[];
 	cwd: string;
+	settings?: Settings;
 	mcpManager?: MCPManager;
 	getArtifactsDir?: () => string | null;
 	getAuthorizedArtifactsDirs?: () => readonly string[];
 	/** Verb used in the "Cannot {action} internal URL without a backing file: …" message. */
 	internalUrlAction: string;
+	/** Bind an artifact to its generation before resolving the rest of a mixed search. */
+	captureArtifactPath?: (url: string) => Promise<string>;
 	/** Collect absolute paths flagged immutable by their internal-URL handler. */
 	trackImmutableSources?: boolean;
 	/** Honor `exactFilePaths` from {@link resolveExplicitSearchPaths} (search-only). */
@@ -1008,6 +1213,8 @@ export interface ToolScopeResolution {
 export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<ToolScopeResolution> {
 	const { rawPaths: inputs, cwd, internalUrlAction, getArtifactsDir, getAuthorizedArtifactsDirs } = opts;
 	opts.signal?.throwIfAborted();
+	const fetchEnabled = opts.settings?.get("fetch.enabled") ?? true;
+	assertLocalOnlyReadPaths(inputs, fetchEnabled);
 	const rawPaths = inputs.map(normalizePathLikeInput);
 	if (rawPaths.some(rawPath => rawPath.length === 0)) {
 		throw new ToolError("`paths` must contain non-empty paths or globs");
@@ -1015,6 +1222,9 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 	const internalRouter = InternalUrlRouter.instance();
 	const resolvedPathInputs: string[] = [];
 	const immutableSourcePaths = new Set<string>();
+	const captured = new Set<string>();
+	const parseInput = (input: string): ParsedSearchPath =>
+		captured.has(input) ? { basePath: input } : parseSearchPath(input);
 	for (const rawPath of rawPaths) {
 		opts.signal?.throwIfAborted();
 		if (!internalRouter.canHandle(rawPath)) {
@@ -1024,8 +1234,18 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 		if (hasGlobPathChars(rawPath)) {
 			throw new ToolError(`Glob patterns are not supported for internal URLs: ${rawPath}`);
 		}
+		if (opts.captureArtifactPath && /^artifact:\/\//i.test(rawPath)) {
+			const file = await opts.captureArtifactPath(rawPath);
+			opts.signal?.throwIfAborted();
+			// A spelling rewrite would lose the capture and route this target to disk grep.
+			if (resolveToCwd(file, cwd) !== file) throw new ToolError("Artifact search path changed");
+			captured.add(file);
+			resolvedPathInputs.push(file);
+			continue;
+		}
 		const resource = await internalRouter.resolve(rawPath, {
 			cwd,
+			settings: opts.settings,
 			getArtifactsDir,
 			getAuthorizedArtifactsDirs,
 			mcpManager: opts.mcpManager,
@@ -1040,11 +1260,13 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 		}
 		resolvedPathInputs.push(resource.sourcePath);
 	}
+	assertLocalOnlyReadPaths(resolvedPathInputs, fetchEnabled);
+	await assertLocalOnlyReadPathsResolved(resolvedPathInputs, cwd, fetchEnabled);
 
 	let missingPaths: string[] = [];
 	let effectivePaths = resolvedPathInputs;
 	if (resolvedPathInputs.length > 1) {
-		const partition = await partitionExistingPaths(resolvedPathInputs, cwd, parseSearchPath);
+		const partition = await partitionExistingPaths(resolvedPathInputs, cwd, parseInput);
 		opts.signal?.throwIfAborted();
 		if (partition.valid.length === 0) {
 			throw new ToolError(`Path not found: ${partition.missing.join(", ")}`);
@@ -1059,12 +1281,12 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 	let multiTargets: ResolvedSearchTarget[] | undefined;
 	let exactFilePaths: string[] | undefined;
 	if (effectivePaths.length === 1) {
-		const parsedPath = parseSearchPath(effectivePaths[0] ?? ".");
+		const parsedPath = parseInput(effectivePaths[0] ?? ".");
 		searchPath = resolveToCwd(parsedPath.basePath, cwd);
 		globFilter = parsedPath.glob;
 		scopePath = formatPathRelativeToCwd(searchPath, cwd);
 	} else {
-		const multiSearchPath = await resolveExplicitSearchPaths(effectivePaths, cwd);
+		const multiSearchPath = await resolveSearchPathItems([...new Set(effectivePaths)], cwd, undefined, captured);
 		if (!multiSearchPath) {
 			throw new ToolError("`paths` must contain at least one path or glob");
 		}
@@ -1086,7 +1308,10 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 		...(exactFilePaths ?? []),
 		...(multiTargets?.map(target => target.basePath) ?? []),
 	];
-	for (const target of confinedTargets) await assertRealpathInsideActiveWorkspace(target);
+	for (const target of confinedTargets) {
+		await assertRealpathInsideActiveWorkspace(target);
+		await assertLocalOnlyReadPathsResolved([target], cwd, fetchEnabled);
+	}
 
 	let isDirectory: boolean;
 	try {

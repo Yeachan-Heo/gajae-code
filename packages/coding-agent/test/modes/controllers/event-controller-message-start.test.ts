@@ -283,9 +283,6 @@ function createIrcContext() {
 		chatContainer,
 		settings: { get: () => true },
 		captureIrcArrivalSnapshot: () => ({
-			panelVisible: true,
-			panelRequestedVisible: true,
-			sidebarAvailable: true,
 			resolvedToggleKey: "Alt+I",
 		}),
 		ircLedger: new IrcObservationLedger(),
@@ -305,13 +302,13 @@ function createIrcContext() {
 	return { ctx, chatContainer, requestRender, addMessageToChat, addLiveIrcObservationToChat };
 }
 
-describe("EventController IRC expiry", () => {
+describe("EventController IRC notices", () => {
 	afterEach(() => {
 		vi.useRealTimers();
 		vi.restoreAllMocks();
 	});
 
-	it("renders IRC messages immediately and removes their components after the TTL", async () => {
+	it("retains a single compact notice beyond the old TTL without scheduling a redraw", async () => {
 		vi.useFakeTimers();
 		const message = createIrcMessage(1);
 		const { ctx, chatContainer, requestRender } = createIrcContext();
@@ -320,17 +317,13 @@ describe("EventController IRC expiry", () => {
 		await controller.handleEvent({ type: "irc_message", message });
 
 		expect(chatContainer.children).toHaveLength(2);
-		expect(requestRender).toHaveBeenCalledTimes(1);
-
-		vi.advanceTimersByTime(9_999);
+		expect(ctx.ircLedger.unreadCount).toBe(1);
+		vi.advanceTimersByTime(10_001);
 		expect(chatContainer.children).toHaveLength(2);
-
-		vi.advanceTimersByTime(1);
-		expect(chatContainer.children).toHaveLength(0);
-		expect(requestRender).toHaveBeenCalledTimes(2);
+		expect(requestRender).toHaveBeenCalledTimes(1);
 	});
 
-	it("does not schedule duplicate expiry for duplicate IRC events", async () => {
+	it("does not duplicate notices or unread counts for duplicate IRC events", async () => {
 		vi.useFakeTimers();
 		const message = createIrcMessage(2);
 		const { ctx, chatContainer, addLiveIrcObservationToChat } = createIrcContext();
@@ -342,10 +335,10 @@ describe("EventController IRC expiry", () => {
 		expect(addLiveIrcObservationToChat).toHaveBeenCalledTimes(1);
 		expect(chatContainer.children).toHaveLength(2);
 		vi.advanceTimersByTime(10_000);
-		expect(chatContainer.children).toHaveLength(0);
+		expect(ctx.ircLedger.unreadCount).toBe(1);
 	});
 
-	it("clears pending IRC expiry timers on dispose", async () => {
+	it("does not mutate visible notices after disposal", async () => {
 		vi.useFakeTimers();
 		const message = createIrcMessage(3);
 		const { ctx, chatContainer, requestRender } = createIrcContext();

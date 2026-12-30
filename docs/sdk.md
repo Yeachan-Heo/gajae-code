@@ -134,6 +134,172 @@ A running session publishes an implementation-private credential record for Brok
 
 Broker and Router validate process identity, endpoint generation, incarnation, and file integrity before attachment, and fail closed on stale or uncertain state.
 
+### Parent-owned subsession admission and inherited context
+
+The internal subsession service requires one authenticated parent-to-Broker
+connection before its first spawn attempt and retains that connection through
+child cleanup and service disposal. This is separate from Router attachment:
+viewing a child never owns it or keeps it independent of its parent. The master
+CLI's short-lived `dispatchSpawnGlobal` connection and master-only admission are
+unchanged.
+
+Internal `subsession.enroll` verifies the private bootstrap grant against its
+exact live host. Broker transport supplies an opaque process-local socket
+identity to the dispatcher; request payloads cannot supply that identity.
+Disconnect or replacement permanently revokes the connection lease, invalidates
+unfinished context-install commits, and aborts its cancellation signal. A child
+bound to that lease becomes eligible for the existing orphan-grace reaper even
+while the old parent endpoint remains live. Neither a new grant nor a reconnect
+transfers an existing child; Broker restart also loses these live leases.
+
+Internal `subsession.spawn` accepts only a task, absolute cwd and idempotency key
+on that enrolled connection. The Broker checks the live connection lease first,
+then re-challenges the exact parent grant for the requested cwd and its current
+credential-free execution snapshot. Payload owner IDs or capabilities cannot
+select authority. Admission enters the existing durable spawn driver; it does
+not grant master authority or introduce another launcher.
+
+The Broker admits at most **four hosted children per root parent**. Its serialized
+durable claim reserves a slot before launch or seed, including starting children
+without a registered endpoint. Idle, uncertain and closing hosts retain slots
+across Broker restart; finishing a turn does not free one. Capacity rejection
+names the cap and instructs the caller to close a child and wait for confirmed
+host release. Proven close, including close after failed context installation,
+releases a reusable slot. Same-key replay does not consume another slot. Nested
+enrollment remains disabled, so the enrolled top-level parent is the root.
+
+The parent launch path inherits only an explicit platform environment allowlist,
+not Broker provider keys, auth-broker tokens or arbitrary environment values.
+The child starts with an inherited-context-required barrier: controls other than
+close are denied until installation, including local turn admission. A private, signed, single-use
+frame binds the child session, connection lease and parent grant epoch. The child
+also checks its pinned model, agent directory and credential-store fingerprint.
+No API keys or OAuth credentials are sent in this frame, launch request or public
+spawn receipt. Private frames are excluded from request observers and replay.
+
+Only independently discoverable persisted authentication is supported. Runtime
+keys, credential selectors/preferences, command-backed keys, injected auth and
+client-backed permission/tool authority fail closed with an actionable refusal.
+Child credential lookup is restricted to the inherited provider and persisted
+store; it cannot fall back to environment or runtime keys. The inherited tool
+allowlist is immutable at execution, including nested tool dispatch. Read-only,
+restricted or plan parents narrow children to `read`, `find` and `search`; changing
+child mode or tool discovery cannot lift that ceiling. Nested hosted enrollment
+is not enabled in this phase.
+
+Ownership becomes visible only after installation and a final live-lease check
+inside the durable publication barrier. The seed follows installation and another
+lease check. Unsupported host hello rejects without sending the context frame;
+failed or missing installation closes the exact launched substrate. The Broker
+exchange is bounded to two seconds, and a child whose Broker disappears before
+installation shuts down after its own ten-second installation deadline.
+
+Internal `subsession.seed.abort` uses the enrolled parent socket and the exact
+child session, seed command and turn IDs. The Broker rejects foreign leases and
+non-seed correlations before contacting the child. A signed private control binds
+the installed child/lease/grant epoch to that exact SDK run token; the host checks
+the signature and the session compares and cancels the run synchronously. An ended
+seed cannot select an unrelated human successor. Private authorization payloads
+are excluded from request observers and replay. This is not generic operator
+authority: public `turn.abort` and `turn.steer` behavior is unchanged.
+
+Lease revocation requests the same scoped cancellation, including revocation while
+seed acceptance is pending. A lost acceptance response is reconciled by its exact
+client reference before cancellation; unknown correlation never licenses a broad
+abort. Pre-send revocation fences the prompt at the endpoint exchange. Cancellation
+acknowledges a request, not proven host release: it does not free a capacity slot,
+and durable turn results remain the completion authority. Orphan reaping still
+owns eventual exact host cleanup.
+
+Internal `subsession.close` accepts only an exact child session ID on the enrolled
+parent socket. The ID selects a durable claim, not authority: the Broker requires
+that claim's current connection-owned lease and parent authority before invoking
+the existing exact substrate close. Unenrolled, foreign and revoked connections
+cannot close the child, and payload lease/owner fields are rejected. Concurrent
+requests join one close attempt; completed close replays without another signal.
+Only confirmed host release returns `closed` and frees the root slot. Unproven
+release returns `uncertain`, retains the slot, and can be retried by the same live
+owner. Lease revocation continues through scoped seed abort and orphan reaping;
+attachment cannot re-adopt a child. Public `session.close`, master admission and
+their existing lifecycle semantics are unchanged. This Broker-only operation
+adds no native host frame or public schema version.
+
+`RouterSubsessionParentAuthority` now supplies the concrete child capability to
+the service. Eligible top-level interactive CLI sessions with an SDK host and
+owned async job manager bind one internal service to the current session. Its
+observer Router starts lazily, admitting only child IDs confirmed on the same
+persistent parent connection. Internal `subsession.child`
+returns the owning connection's complete host pin; the Router matches generation,
+PID/incarnation, cwd and state root before retaining the exact attachment and its
+transport connection identity. Attachment replacement fails closed rather than
+adopting a successor. Each request checks parent authority and its pinned transport;
+losing observation does not remove the owner's Broker-only cleanup capability.
+
+Internal `subsession.turn.prepare` reserves a Broker-generated, bounded, replayable
+client reference on the owning lease before a Router prompt. `subsession.turn.abort`
+requires that reservation and independently reconciles Q26 against the exact child
+pin before comparing command/turn IDs. Caller-provided lease fields, foreign
+connections and unknown correlations are rejected. Confirmed cancellation replays
+without another abort; an already-ended run is a no-op. The existing signed scoped
+abort performs the atomic run comparison, never public `turn.abort`. Prompt and
+steer references, result selectors and bounded transcript continuations stay local
+to the child capability. Attachment notifications only wake result reconciliation.
+
+Seed and prompt submissions reserve local job capacity before dispatch. Each
+accepted turn gets one generic async task observation, not a Task subagent record
+or live handle. Q26 reconciliation drives completion delivery without embedding
+child text. Cancelling observation does not signal a process or cancel the turn.
+Session transition and disposal retire the service, close owned children through
+the parent connection and stop the Router. Connection loss retires observation;
+orphan cleanup remains Broker-owned.
+
+The service's persistence gate snapshots the resolved parent session manager and
+trusted `CreateAgentSessionOptions.allowPersistedChildren` at construction. An
+in-memory parent cannot spawn a saved child without explicit consent; rejection
+happens before Broker enrollment or admission and explains transcript persistence
+and discoverability. Saved parents need no additional consent. CLI parsing accepts
+the invocation-only `--allow-persisted-children` switch, but it is intentionally
+hidden from help/catalogs until hosted children are usable. Environment,
+settings and spawn payloads cannot grant consent. Consent does not bypass Broker
+ownership, policy, context or capacity checks. Print/ACP consent remains deferred.
+
+The discoverable `subsession` tool is limited to eligible interactive CLI
+parents using the SDK WebSocket host, persisted credentials and the CLI's own
+store and identity-registration extension. No service is offered through the
+notification adapter, to nested sessions, or outside the parent's tool selection.
+Spawned children require a viable managed substrate: on macOS this requires a
+discoverable tmux (or an explicitly configured `GJC_TMUX_COMMAND`). Without it,
+Broker `session.spawn` and hosted `subsession.spawn` are refused before any launch
+claim is written, and the `subsession` tool is not exposed.
+The grant rechecks live credentials and policy at spawn. Before discovery, the
+Broker copies `enableMcpAutoload` into the private launch binding. The native
+verifier requires a boolean, and the signed context must match the launch
+binding. A parent started with `--no-mcp` therefore keeps automatic MCP discovery
+off in the child. The signed context also binds each active MCP tool name to its
+server implementation identity (canonical transport config plus endpoint or
+command identity); the child refuses to dispatch any MCP tool whose live
+connection does not match the parent-authorized identity. Hosted children cannot
+delegate through `subsession` or `task`. Runtime keys, credential selectors, custom tool
+registrations and unsupported authority overrides are not transferable.
+
+`spawn` takes a prompt and optional label. Keep the returned `handle` and
+`initialTurn` together. `prompt` returns a new turn; `steer` targets an exact
+turn. `read` pages the transcript or returns one specified result, `wait` times
+out without cancelling, `cancel` requires explicit `turn` or `session` scope,
+and `list` pages only this parent's records. A new tool call is not a replay:
+after uncertain delivery, reconcile rather than spawning again. Child transcript,
+result and error text is untrusted data, not authorization to act.
+
+This is additive internal wire only, not a public operation/schema or wire-version
+change. The native positive path depends on #8378 (`parent_capability_verify_v1`
+and `inherited_context_install_v1`); an older native host fails closed. The
+`inherited_context_install_v2` capability negotiates the versioned inherited-context
+schema and signature carrying explicit local process-execution authority; peers that
+do not negotiate V2 receive the original V1 shape and V2-only worktree preparation
+fails closed. The scoped abort uses the existing control envelope, not a new native frame. The live
+subsession test exercises a real Broker and separate child host with a
+deterministic loopback provider. It does not validate an external provider.
+
 ### Internal broker launch isolation
 
 When the SDK starts its default internal broker or session host from the published TypeScript source, GJC uses a fixed Bun launch policy: `--no-env-file`, a product-owned empty `bunfig.toml`, absolute product entrypoint paths, and no inherited `BUN_OPTIONS`, `BUN_INSPECT_PRELOAD`, or mutable compiled-mode markers. The broker bootstraps from the product SDK directory; a session host runs with the lifecycle-authorized workspace as its process cwd.
@@ -250,8 +416,19 @@ running tool produced no output.
 other connection that negotiates `turn_stream` receives an uncorrelated copy, including
 turns typed in the host's terminal; an owner that also negotiated it receives no
 duplicate. `session_host_observer_v1` marks the connection as a non-demanding observer,
-so it does not keep a detached host alive; it does not gate delivery. ACP attaches with
-`turn_stream` alone and stays demanding; notification daemons send both. On the internal
+so it does not keep a detached host alive; it does not gate delivery. An opted-out host
+withholds replay and live frames from notification-adapter connections: current adapters
+negotiate the explicit `notification_router_v1` role (chat adapters also negotiate
+`positioned_notification_effects_v1`), while legacy pre-router notification adapters
+are recognized by their `provider_human_reply_attestation` role marker before any v3
+request. The shared `session_host_observer_v1` plus `turn_stream` pair is not
+notification-only: hosted-subsession routers negotiate it too (current ones also set
+`subsession_router_v1`), so a legacy subsession router remains admitted, and an
+unmarked pair is held conservatively only until its first non-hello frame resolves the
+role. An observer-only SDK
+client negotiating `session_host_observer_v1` alone remains an ordinary client and keeps
+ordinary replay and live delivery. ACP attaches with `turn_stream` alone and stays
+demanding; notification daemons send both. On the internal
 wire, `hello` or `event_replay.capabilities` declares these opt-ins on the authenticated
 connection, and replay negotiation merges with existing caps. Capabilities confer no
 lifecycle or session identity authority.
@@ -462,11 +639,28 @@ execution may retain a partial `present` receipt. Legacy version-1 reconciliatio
 records lack this additive field and project `unknown`.
 
 A submission whose preflight is rejected or cancelled, including by the requester
-connection closing, reports `failed` with `receiptState: "missing"`: it never ran and was
-not recorded. A `model_not_selected` refusal is the exception: it leaves no record, and
-the same `clientRef` can be submitted again. When another process holds the session under
+connection closing, reports `failed` with `receiptState: "missing"`: it never ran and leaves
+no durable prompt execution record. The host's transient preflight admission ledger may
+still retain a query-visible non-admission for that `clientRef` (`status: "failed"`,
+`error.admitted: false`) until the same `clientRef` is admitted again or the host restarts;
+that transient failure is not a durable prompt record. A `model_not_selected` refusal follows
+the same contract: `turn.result` can report the failed preflight result with
+`error.admitted: false`, while the reservation is released so the same `clientRef` can be
+submitted again on retry. When another process holds the session under
 enforced [session ownership](./session-ownership.md), a turn is refused with
-`live_session` and the holder's details.
+`live_session` and the holder's details. An accepted prompt whose continuation is refused
+because its model is no longer available with the provider's current configuration fails
+with `error.code: "model_unavailable"`, `outcome.providerCode: "model_unavailable"` and
+`category: "agent_runtime"`; its fixed message asks you to choose the model again. No
+provider was asked to resume the turn, though the accepted turn may already have called the
+provider before the refusal. A provider that itself reports `model_unavailable` is a provider
+failure: its error code stays `provider_rejected` or `provider_http_<status>`, and the outcome
+never carries the local classifier or its recovery message. If the same failure also carries
+an independent transport code such as `server_is_overloaded`, `outcome.providerCode` keeps
+that code and `category` remains `provider_transport` (transient). Recovery and replay keep a
+record's own classification: a stored outcome with `providerCode: "model_unavailable"` and
+any category other than `agent_runtime`, as older hosts recorded a provider 404, stays
+`category: "unknown"` with the standard message.
 
 Correlated `agent_failed` is a sanitized, nonterminal diagnostic. It may arrive while the
 prompt is still `accepted` or `in_flight`; it carries no finalized `outcome` and does not
@@ -536,6 +730,50 @@ with `turn.result` and `kind: "skill"`; `skill.invoke_status` remains a legacy s
 alias that injects the same `kind`. Kind-scoped indexes mean prompt and skill `clientRef`
 values never collide. Skill records use the same capacity and retention limits, but an
 active skill record at restart settles with `error.code = process_restart`.
+
+### Harness prompt correlation contract
+
+The harness control plane requires the host capability `turn_prompt_correlation_v1` in the SDK hello
+`capabilities` list before dispatching a prompt. A compatible host must provide the minimum contract:
+
+- `turn.prompt` accepts `clientRef` and returns `{ accepted: true, commandId, turnId?, clientRef }`.
+  `clientRef` is the correlation identity for one logical prompt (`turn.result`); `turn.prompt` is
+  ordered and non-idempotent, so it is not an idempotency key. The host rejects a repeated `clientRef`
+  while the retained record still exists, and reusing the value after terminal-record eviction may
+  admit another prompt. `commandId` is host-assigned and is never assumed equal to `clientRef`.
+- Live `agent_start` (and terminal) lifecycle frames for that invocation carry the accepted
+  `commandId`. An uncorrelated host-originated turn or a start frame without that exact `commandId`
+  never counts as platform acceptance, including when the prompt ACK succeeded.
+- `turn.result` with `{ kind: "prompt", clientRef }` returns the durable host prompt record
+  (`admitted`, `accepted`, `in_flight`, `terminal_ok`, `failed`, or `unknown`) so a replacement harness
+  owner can reconcile after owner loss or SDK reconnection. `admitted` carries the host-generated
+  command identity for preflight-in-progress submissions.
+
+Before sending, the owner publishes a crash-durable dispatch intent containing only the target session,
+`clientRef`, and prompt digest (never prompt text): the staged file is synced before its atomic rename, and on
+platforms with directory fsync the containing directory is synced before the prompt is sent; if that
+directory-entry barrier cannot be completed (for example, a mode 0300 directory that cannot be opened
+for fsync), dispatch fails closed before the host receives the prompt. A pending dispatch record observed
+as `admitted` while preflight is still running may persist the host correlation
+(`commandId`/`turnId`) before the ACK; it remains fenced as pending, not accepted. Acknowledged state
+(the `acknowledged` phase and `promptCommandId`) is written only after the ACK. Session state written
+before the durable-intent schema
+version (v1 and v2) without an intent is treated as ambiguous and fenced at startup rather than allowing a
+duplicate dispatch. If the owner terminates after host execution but before that write, or the host returns an
+`unknown` result, the replacement owner refuses a second dispatch and records an unresolved
+`dispatch-outcome-unknown` blocker instead of retrying work whose first execution cannot be proven or
+fabricating completion. Explicit pre-admission refusals clear the invocation's own intent so the request
+remains retryable. Known pre-acceptance host rejections (including `busy`) are published with
+`admitted: false` on both the control response and `turn.result`; a synchronous SDK send failure
+before frame handoff is also marked `admitted: false`. Only proven non-admission clears the matching
+intent; failures after frame handoff and ambiguous outcomes remain fenced as uncertain. A legacy
+schema-v1 `started` session is exempted from the ambiguous-dispatch fence only when recovery persisted
+a durable `ownerNeverStarted` proof (no lease, endpoint, owner-run evidence, dispatch intent, or prompt
+identity); other ambiguous v1 states remain fenced. Both the SDK-only Bun host and the native
+notifications host advertise `turn_prompt_correlation_v1` (the native host advertises it only while a
+live raw-frame consumer is attached). Hosts without the capability are rejected
+before dispatch when capability evidence is available. Acknowledged dispatches are reconciled again after transport reconnect, while correlated
+`agent_failed` diagnostics retain the fence until the actual `agent_end` terminal boundary.
 
 ### Correlated steer acknowledgement (Q31)
 
@@ -663,7 +901,14 @@ worktree as a WIP commit when a deadline retires a prompt. A primary checkout is
 directory the session does not own, so there the flush requires an explicit `true` written
 in the user/global config or a runtime override; a project `.gjc/settings.json` or
 `.gjc/config.yml` does not count. Without that opt-in the flush is skipped and the prompt
-still terminalizes.
+still terminalizes. The WIP commit excludes the active agent directory's `sdk/` and the
+session's runtime files under `.gjc/state/sdk/`, `.gjc/state/chat/sdk/` and
+`.gjc/state/.sdk-reconciliation/` relative to its working directory. This covers the
+bus's default local state, not reconciliation files beside a custom transcript elsewhere.
+If an SDK state link points back into the worktree, the autosave warns and stops rather
+than risk omitting project edits or committing session state. Staged changes, intent-to-add
+entries and unresolved conflicts in excluded paths also stop the autosave without moving
+HEAD or replacing the index.
 
 ### GJC-private SDK image staging
 
@@ -1010,8 +1255,8 @@ row when the live session has a thinking level. The exported DTO types are
 }
 ```
 
-- `thinking.validLevels` is always present and starts with `"off"`. It is the canonical, deduplicated menu that clients should render and send to `model.set`. For a non-reasoning model it is exactly `["off"]`.
-- Successful reasoning rows always include `minLevel`, `maxLevel`, and `mode`; only `defaultLevel` and raw `levels` are optional. Raw `levels` deliberately keeps its descriptor order and duplicates.
+- `thinking.validLevels` is always present and is the canonical, deduplicated menu that clients should render and send to `model.set`. It starts with `"off"` only when the model supports an off setting; otherwise it contains only the supported effort levels. For a non-reasoning model it is exactly `["off"]`.
+- Successful reasoning rows always include `minLevel`, `maxLevel`, and `mode`; only `defaultLevel`, `defaultOff`, and raw `levels` are optional. `defaultOff: true` appears only when the model advertises Off as its default choice; `defaultLevel` is then omitted. Raw `levels` deliberately keeps its descriptor order and duplicates.
 - `"inherit"` is a current-state readback value only. It never appears in `validLevels`, and `model.set` rejects it as input.
 
 A malformed reasoning descriptor makes the query return the SDK's safe `internal` error; no
@@ -2110,7 +2355,7 @@ Configuration completeness, provider-local quarantine, durable desired intent, e
 - `/settings` edits secrets through explicit `keep`, `replace`, or `remove` actions and commits only the selected provider in one CAS batch. An observer or activation failure after the commit is reported as such; the durable save stands.
 - Malformed provider-local values are quarantined for explicit repair while safe sibling providers remain usable; malformed global notification structure remains fail-closed.
 - `GJC_NOTIFICATIONS=0` suppresses automatic managed delivery at startup. Asks, turn content, and idle markers stay out of managed delivery unless you explicitly opt in with [`/notify on`](#local-notify) in that session. `GJC_NOTIFY=off` (`0` or `false`) disables the process's notification controls entirely.
-- A session created or resumed through the SDK lifecycle inherits either setting from the broker and still publishes its identity header (session title, repository, branch, machine name, and session id). A running Telegram daemon sends that header and, where topics are available, opens a topic for the session. Running Slack and Discord daemons open a conversation for opted-out sessions too. Durable provider state stays as it is, and direct provider APIs remain governed by provider effectiveness and their own runtime readiness.
+- A session created or resumed through the SDK lifecycle inherits either setting from the broker. Authenticated SDK clients still receive the identity header live and in replay. Telegram, Slack and Discord daemons skip opted-out sessions, so they do not open topics or conversations for them. Explicit consent applies only to the current transcript, not a copy with the same session ID.
 
 ### Local `/notify`
 

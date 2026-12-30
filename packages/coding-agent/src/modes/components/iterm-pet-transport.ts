@@ -64,9 +64,6 @@ export type PetTmuxTopology = Readonly<{
 	clientVersion?: string;
 }>;
 const text = (v: Uint8Array | string) => (typeof v === "string" ? v : new TextDecoder().decode(v));
-export function hasItermFileCapability(v: Uint8Array | string): boolean {
-	return parseITerm2CapabilityReply(v) === "complete-f";
-}
 export function consumeCapabilityInput(callback: (data: Uint8Array | string) => void) {
 	const marker = "\x1b]1337;Capabilities";
 	const maxFragment = 8192;

@@ -15,6 +15,7 @@ import { initTheme } from "../src/modes/theme/theme";
 import type { CompactionQueuedMessage, ComposerSubmissionOptions, InteractiveModeContext } from "../src/modes/types";
 import type { QueuedMessageEditEntry } from "../src/session/agent-session";
 import { ManagedAppendIdentityMismatchError } from "../src/session/internal/managed-session-storage";
+import * as externalEditor from "../src/utils/external-editor";
 import type { LoadedPastedImageBatch, LoadPastedImageBatchOptions } from "../src/utils/pasted-image-loading";
 import { formatPastedImageReference } from "../src/utils/pasted-image-path";
 
@@ -23,7 +24,7 @@ afterEach(() => {
 });
 
 function pasteTextContext(signal = new AbortController().signal): PasteTextContext {
-	return { signal, commit: commit => commit() };
+	return { signal, commit: commit => commit(), waitForChoice: choose => choose() };
 }
 type FakeEditor = {
 	onEscape?: () => void;
@@ -64,8 +65,9 @@ type FakeEditor = {
 
 async function createContext(options?: {
 	busyPromptMode?: "steer" | "queue";
+	cwd?: string;
 	followUpKeys?: string[];
-	ircSidebarToggleKeys?: string[];
+	ircHubOpenKeys?: string[];
 	oauthCopyKeys?: string[];
 }) {
 	let editorText = "";
@@ -75,7 +77,7 @@ async function createContext(options?: {
 		"app.message.queue": ["alt+enter"],
 		"app.message.followUp": options?.followUpKeys ?? [],
 		"app.message.dequeue": ["alt+up", "alt+down"],
-		"app.irc.sidebar.toggle": options?.ircSidebarToggleKeys ?? ["alt+i"],
+		"app.hub.irc.open": options?.ircHubOpenKeys ?? ["alt+i"],
 		"tui.select.confirm": ["enter"],
 		"tui.select.cancel": ["escape"],
 		"tui.editor.deleteCharBackward": ["backspace"],
@@ -97,17 +99,10 @@ async function createContext(options?: {
 	const copyOAuthUrl = vi.fn(async () => {});
 	const onInputCallback = vi.fn();
 	const showHookSelector = vi.fn(async () => "Attach images" as string | undefined);
-	const toggleIrcSidebar = vi.fn();
+	const showSessionObserver = vi.fn(async () => {});
 	const startPendingSubmission = vi.fn(
 		(
-			input: {
-				text: string;
-				images?: InteractiveModeContext["pendingImages"];
-				imageSlots?: readonly number[];
-				originalDraft?: { text: string; images?: InteractiveModeContext["pendingImages"] };
-				customType?: string;
-				display?: boolean;
-			},
+			input: Parameters<InteractiveModeContext["startPendingSubmission"]>[0],
 			_options?: ComposerSubmissionOptions,
 		) => ({
 			...input,
@@ -278,7 +273,7 @@ async function createContext(options?: {
 		} as unknown as InteractiveModeContext["settings"],
 		sessionManager: {
 			getCwd() {
-				return "/";
+				return options?.cwd ?? "/";
 			},
 			getSessionName() {
 				return "test-session";
@@ -326,7 +321,7 @@ async function createContext(options?: {
 		showUserMessageSelector: vi.fn(),
 		showSessionSelector: vi.fn(),
 		handleSTTToggle: vi.fn(),
-		toggleIrcSidebar,
+		showSessionObserver,
 		showDebugSelector: vi.fn(),
 		showHistorySearch: vi.fn(),
 		toggleThinkingBlockVisibility: vi.fn(),
@@ -367,7 +362,7 @@ async function createContext(options?: {
 			getQueuedMessageEntries,
 			removeQueuedMessageForEditing,
 			moveQueuedMessageForEditing,
-			toggleIrcSidebar,
+			showSessionObserver,
 		},
 		queues: {
 			compactionQueuedMessages,
@@ -382,6 +377,91 @@ beforeAll(() => {
 });
 
 describe("InputController keybinding setup", () => {
+	it("finishes Windows key delivery before handing inherited stdin to the editor", async () => {
+		const { ctx, editor } = await createContext();
+		const controller = new InputController(ctx);
+		const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+		const events: string[] = [];
+		ctx.ui.suspend = () => {
+			events.push("suspend");
+		};
+		ctx.ui.start = () => {
+			events.push("resume");
+		};
+		const command = vi.spyOn(externalEditor, "getEditorCommand").mockReturnValue("test-editor");
+		const open = vi.spyOn(externalEditor, "openInEditor").mockImplementation(async (_, draft) => `${draft} edited`);
+		try {
+			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+			setImmediate(() => events.push("read finished"));
+			editor.setText("draft");
+			const handoff = controller.openExternalEditor();
+			editor.setText("draft x");
+			await handoff;
+			expect(events).toEqual(["read finished", "suspend", "resume"]);
+			expect(editor.getText()).toBe("draft x edited");
+		} finally {
+			Object.defineProperty(process, "platform", platform);
+			open.mockRestore();
+			command.mockRestore();
+		}
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"resumes and preserves the edited draft if closing the controlling tty fails",
+		async () => {
+			const { ctx, editor } = await createContext();
+			const controller = new InputController(ctx);
+			const tty = await fs.open(import.meta.path, "r");
+			const events: string[] = [];
+			ctx.ui.suspend = () => {
+				events.push("suspend");
+			};
+			ctx.ui.start = () => {
+				events.push("start");
+			};
+			ctx.showWarning = message => {
+				events.push(message);
+			};
+			const command = vi.spyOn(externalEditor, "getEditorCommand").mockReturnValue("test-editor");
+			const open = vi.spyOn(externalEditor, "openInEditor").mockResolvedValue("edited draft");
+			const openTty = vi.spyOn(fs, "open").mockResolvedValueOnce(tty);
+			const close = vi.spyOn(tty, "close").mockRejectedValueOnce(new Error("tty close failed"));
+			try {
+				await controller.openExternalEditor();
+				expect(openTty).toHaveBeenCalledWith("/dev/tty", "r+");
+				expect(events).toEqual(["suspend", "start", expect.stringContaining("tty close failed")]);
+				expect(ctx.ui.requestRender).toHaveBeenCalled();
+				expect(editor.getText()).toBe("edited draft");
+			} finally {
+				close.mockRestore();
+				openTty.mockRestore();
+				open.mockRestore();
+				command.mockRestore();
+				await tty.close();
+			}
+		},
+	);
+
+	it("propagates a failed terminal restart instead of showing an editor warning", async () => {
+		const { ctx } = await createContext();
+		const controller = new InputController(ctx);
+		const restart = new Error("cannot restart terminal");
+		ctx.ui.suspend = vi.fn();
+		ctx.ui.start = () => {
+			throw restart;
+		};
+		ctx.showWarning = vi.fn();
+		const command = vi.spyOn(externalEditor, "getEditorCommand").mockReturnValue("test-editor");
+		const open = vi.spyOn(externalEditor, "openInEditor").mockResolvedValue(null);
+		try {
+			await expect(controller.openExternalEditor()).rejects.toBe(restart);
+			expect(ctx.showWarning).not.toHaveBeenCalled();
+		} finally {
+			open.mockRestore();
+			command.mockRestore();
+		}
+	});
+
 	it("reports model, streaming, and unfinished action availability", async () => {
 		const { InputController, ctx } = await createContext();
 		const session = ctx.session as unknown as {
@@ -523,7 +603,7 @@ describe("InputController keybinding setup", () => {
 		}
 	});
 
-	it("registers the default IRC sidebar shortcut and consumes its dispatch", async () => {
+	it("registers the default IRC hub shortcut and consumes its dispatch", async () => {
 		const { InputController, ctx, editor, spies } = await createContext();
 		const controller = new InputController(ctx);
 
@@ -536,11 +616,12 @@ describe("InputController keybinding setup", () => {
 		const handler = registration?.[1] as () => boolean;
 
 		expect(handler()).toBe(true);
-		expect(spies.toggleIrcSidebar).toHaveBeenCalledTimes(1);
+		expect(spies.showSessionObserver).toHaveBeenCalledTimes(1);
+		expect(spies.showSessionObserver).toHaveBeenCalledWith("IRC");
 	});
 
-	it("dispatches only a remapped IRC sidebar shortcut", async () => {
-		const { InputController, ctx, editor, spies } = await createContext({ ircSidebarToggleKeys: ["ctrl+alt+i"] });
+	it("dispatches only a remapped IRC hub shortcut", async () => {
+		const { InputController, ctx, editor, spies } = await createContext({ ircHubOpenKeys: ["ctrl+alt+i"] });
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
@@ -551,14 +632,40 @@ describe("InputController keybinding setup", () => {
 		expect(registration).toBeDefined();
 		expect(editor.setCustomKeyHandler).not.toHaveBeenCalledWith("alt+i", expect.any(Function));
 		expect((registration?.[1] as () => boolean)()).toBe(true);
-		expect(spies.toggleIrcSidebar).toHaveBeenCalledTimes(1);
+		expect(spies.showSessionObserver).toHaveBeenCalledTimes(1);
+		expect(spies.showSessionObserver).toHaveBeenCalledWith("IRC");
 	});
 
-	it("does not register a sidebar handler when the shortcut is explicitly unbound", async () => {
-		const { InputController, ctx, editor } = await createContext({ ircSidebarToggleKeys: [] });
+	it("does not register an IRC hub handler when the shortcut is explicitly unbound", async () => {
+		const { InputController, ctx, editor } = await createContext({ ircHubOpenKeys: [] });
 		new InputController(ctx).setupKeyHandlers();
 
 		expect(editor.setCustomKeyHandler).not.toHaveBeenCalledWith("alt+i", expect.any(Function));
+	});
+
+	it("opens the Sessions and IRC hub tabs from the palette even when the IRC shortcut is unbound", async () => {
+		const { InputController, ctx, spies } = await createContext({ ircHubOpenKeys: [] });
+		const showCommandPalette = vi.fn<NonNullable<InteractiveModeContext["showCommandPalette"]>>();
+		ctx.showCommandPalette = showCommandPalette;
+		const controller = new InputController(ctx);
+
+		controller.setupKeyHandlers();
+		controller.openCommandPalette();
+
+		const actions = showCommandPalette.mock.calls[0]?.[1];
+		const sessions = actions?.find(action => action.id === "app.session.observe");
+		const irc = actions?.find(action => action.id === "app.hub.irc.open");
+		if (!sessions || !irc) throw new Error("Expected Sessions and IRC hub palette actions");
+
+		await sessions.handler();
+		expect(spies.showSessionObserver).toHaveBeenNthCalledWith(1);
+		await irc.handler();
+		expect(spies.showSessionObserver).toHaveBeenNthCalledWith(2, "IRC");
+		expect(spies.showSessionObserver).toHaveBeenCalledTimes(2);
+		ctx.editor.setText("retain draft");
+		await showCommandPalette.mock.calls[0][2]("hub");
+		expect(spies.showSessionObserver).toHaveBeenNthCalledWith(3, "Sessions");
+		expect(ctx.editor.getText()).toBe("retain draft");
 	});
 
 	it("registers an explicit queue action separately from immediate submit", async () => {
@@ -1225,7 +1332,6 @@ describe("InputController keybinding setup", () => {
 
 		extension.resolve();
 		await firstSubmit;
-		// An input hook ran, so each submission also carries the pre-hook draft a retry restores.
 		expect(spies.startPendingSubmission.mock.calls[0]?.[0]).toEqual({
 			text: "describe [image 1]",
 			images: [firstImage],
@@ -1705,6 +1811,38 @@ describe("InputController pasted image path transactions", () => {
 		expect(handled).toBe(false);
 		expect(editor.getText()).toBe("");
 		expect(ctx.pendingImages).toHaveLength(0);
+	});
+});
+
+describe("InputController pasted media path transactions", () => {
+	it("inserts one path immediately and redraws multiple paths on Esc after a long choice", async () => {
+		const { InputController, ctx, spies } = await createContext({ cwd: "/workspace" });
+		Object.assign(ctx.session, { canReadVideo: () => true, canReadAudio: () => true });
+		const editor = new CustomEditor(defaultEditorTheme);
+		ctx.editor = editor;
+		const choice = Promise.withResolvers<string | undefined>();
+		spies.showHookSelector.mockReturnValueOnce(choice.promise);
+		new InputController(ctx).setupKeyHandlers();
+		const single = "'/workspace/.ovis/mixed-20261228-154938-a90a57fd.mp4' ";
+		const many = "clip.mp4 voice.wav";
+		vi.useFakeTimers();
+		try {
+			editor.handleInput(`\x1b[200~${single}\x1b[201~`);
+			expect(editor.getText()).toBe(single);
+			expect(spies.showHookSelector).not.toHaveBeenCalled();
+			editor.handleInput(`\x1b[200~${many}\x1b[201~`);
+			expect(spies.showHookSelector).toHaveBeenCalledTimes(1);
+			vi.advanceTimersByTime(30000);
+			expect(editor.getText()).toBe(single);
+			const rendered = Promise.withResolvers<string>();
+			using render = vi.spyOn(ctx.ui, "requestRender").mockImplementation(() => rendered.resolve(editor.getText()));
+			choice.resolve(undefined);
+			expect(await rendered.promise).toBe(single + many);
+			expect(render).toHaveBeenCalledTimes(1);
+		} finally {
+			vi.useRealTimers();
+			editor.dispose();
+		}
 	});
 });
 

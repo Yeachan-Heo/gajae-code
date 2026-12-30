@@ -2,7 +2,8 @@ import * as fs from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import * as path from "node:path";
 import type { ThinkingLevel } from "@gajae-code/agent-core";
-import { directoryCaseSensitive, type FileType as FileTypeEnum, type glob as globFn } from "@gajae-code/natives";
+import type { FileType as FileTypeEnum } from "@gajae-code/natives";
+import * as piNatives from "@gajae-code/natives";
 import {
 	CONFIG_DIR_NAME,
 	getConfigDirName,
@@ -30,27 +31,9 @@ import { parseRuleConditionAndScope, type Rule, type RuleFrontmatter } from "../
 import type { Skill, SkillFrontmatter } from "../capability/skill";
 import type { LoadContext, LoadResult, LoadResultRefusal, SourceMeta } from "../capability/types";
 import { resolveRefuseInstallLoadersPolicy } from "../config/skill-settings-defaults";
-import type { ForkContextPolicy } from "../task/types";
+import type { ForkContextPolicy, UrlReadsPolicy } from "../task/types";
 import { parseThinkingLevel } from "../thinking";
-
-type DiscoveryNativeModule = {
-	FileType: typeof FileTypeEnum;
-	glob: typeof globFn;
-};
-
-let discoveryNativeModule: DiscoveryNativeModule | undefined;
-let discoveryNativeLoad: Promise<DiscoveryNativeModule> | undefined;
-
-async function discoveryNatives(): Promise<DiscoveryNativeModule> {
-	if (discoveryNativeModule) return discoveryNativeModule;
-	discoveryNativeLoad ??= Promise.resolve(
-		require("@gajae-code/natives") as { FileType: typeof FileTypeEnum; glob: typeof globFn },
-	).then(mod => {
-		discoveryNativeModule = { FileType: mod.FileType, glob: mod.glob };
-		return discoveryNativeModule;
-	});
-	return await discoveryNativeLoad;
-}
+import { recoveryProjectReader } from "./recovery-project-files";
 
 /**
  * Standard paths for each config source.
@@ -201,6 +184,11 @@ export function getProjectPath(ctx: LoadContext, source: SourceId, subpath: stri
 	if (!paths.projectDir) return null;
 
 	return path.join(ctx.cwd, paths.projectDir, subpath);
+}
+
+export function readProjectSettingsFile(ctx: LoadContext, file: string): Promise<string | null> {
+	const reader = recoveryProjectReader(ctx);
+	return reader ? reader(path.resolve(file)) : readFile(file, getReadOptions(ctx, "project"));
 }
 
 /** Build the filesystem authority for a provider read. */
@@ -372,6 +360,7 @@ export interface ParsedAgentFields {
 	blocking?: boolean;
 	hide?: boolean;
 	forkContext?: ForkContextPolicy;
+	urlReads?: UrlReadsPolicy;
 	bashAllowedPrefixes?: string[];
 }
 
@@ -427,6 +416,7 @@ export function parseAgentFields(frontmatter: Record<string, unknown>): ParsedAg
 	const blocking = parseBoolean(frontmatter.blocking);
 	const hide = parseBoolean(frontmatter.hide);
 	const forkContext = parseForkContextPolicy(frontmatter.forkContext);
+	const urlReads = parseUrlReadsPolicy(frontmatter.urlReads);
 	const autoloadSkills = parseArrayOrCSV(frontmatter.autoloadSkills)
 		?.map(s => s.trim())
 		.filter(Boolean);
@@ -445,6 +435,7 @@ export function parseAgentFields(frontmatter: Record<string, unknown>): ParsedAg
 		autoloadSkills,
 		hide,
 		forkContext,
+		urlReads,
 		bashAllowedPrefixes,
 	};
 }
@@ -456,13 +447,20 @@ function parseForkContextPolicy(value: unknown): ForkContextPolicy | undefined {
 	return undefined;
 }
 
+function parseUrlReadsPolicy(value: unknown): UrlReadsPolicy | undefined {
+	if (value === undefined) return undefined;
+	if (value === "forbidden" || value === "allowed") return value;
+	logger.warn("Invalid agent urlReads frontmatter; expected 'allowed' or 'forbidden', ignoring", { value });
+	return undefined;
+}
+
 async function globIf(
 	dir: string,
 	pattern: string,
 	fileType: FileTypeEnum,
 	recursive: boolean = true,
 ): Promise<Array<{ path: string }>> {
-	const { glob } = await discoveryNatives();
+	const { glob } = piNatives;
 	try {
 		const result = await glob({ pattern, path: dir, gitignore: true, hidden: false, fileType, recursive });
 		return result.matches;
@@ -1476,7 +1474,7 @@ export async function loadFilesFromDir<T>(
 	// Use native glob for fast scanning with gitignore support
 	let matches: Array<{ path: string }>;
 	try {
-		const { glob, FileType } = await discoveryNatives();
+		const { glob, FileType } = piNatives;
 		const result = await glob({
 			pattern,
 			path: scanDir,
@@ -1582,7 +1580,7 @@ export async function discoverExtensionModulePaths(
 	const readOptions = getReadOptions(ctx, scope);
 	const discoveryDir = await canonicalizePathWithinHome(ctx, dir, undefined, scope);
 	if (!discoveryDir) return [];
-	const { FileType } = await discoveryNatives();
+	const { FileType } = piNatives;
 	// Find all candidate files in parallel using glob
 	const [directFiles, indexFiles, packageJsonFiles] = await Promise.all([
 		// 1. Direct *.ts or *.js files
@@ -2013,7 +2011,7 @@ function windowsDirectoryIsCaseSensitive(directory: string): boolean {
 	while (true) {
 		try {
 			fs.statSync(current);
-			return directoryCaseSensitive(current) === true;
+			return piNatives.directoryCaseSensitive(current) === true;
 		} catch {
 			const parent = path.win32.dirname(current);
 			if (parent === current) return false;

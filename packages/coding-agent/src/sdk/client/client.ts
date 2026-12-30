@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { PROVIDER_HUMAN_REPLY_ATTESTATION_TYPE, providerHumanReplyProof } from "../provider-human-reply-proof";
 import { SECURE_LOCAL_PROOF_FIELD, secureLocalFrameOperation } from "../secure-local-controls";
 import { lifecycleFingerprint } from "./lifecycle-fingerprint";
 
@@ -9,6 +10,10 @@ export type SdkErrorCode =
 	| "unavailable"
 	| "timeout"
 	| "connection_closed"
+	| "host_unreachable"
+	| "dns_failure"
+	| "network_timeout"
+	| "connection_reset"
 	| "uncertain_after_send"
 	| "endpoint_credential_forbidden"
 	| (string & {});
@@ -33,13 +38,16 @@ export class SdkClientError extends Error {
 		message: string,
 		details?: unknown,
 		reconnect?: SdkReconnectExhaustedDetails,
-		options: { transport?: boolean } = {},
+		options: { transport?: boolean; admitted?: false } = {},
 	) {
 		super(message);
 		this.name = "SdkClientError";
 		this.code = code;
 		this.details = details;
-		if (details !== null && typeof details === "object" && (details as { admitted?: unknown }).admitted === false)
+		if (
+			options.admitted === false ||
+			(details !== null && typeof details === "object" && (details as { admitted?: unknown }).admitted === false)
+		)
 			this.admitted = false;
 		this.transport = options.transport === true;
 		if (reconnect) this.reconnect = reconnect;
@@ -58,19 +66,83 @@ export async function bounded<T>(promise: Promise<T>, timeoutMs: number, message
 	}
 }
 
+/** Typed socket connection failures produced by SdkClient; each remains a transport failure downstream. */
+export const TYPED_CONNECTION_FAILURE_CODES: ReadonlySet<string> = new Set([
+	"host_unreachable",
+	"dns_failure",
+	"network_timeout",
+	"connection_reset",
+]);
+
+export function isTypedConnectionFailureCode(code: string | undefined): boolean {
+	return code !== undefined && TYPED_CONNECTION_FAILURE_CODES.has(code);
+}
+
+function connectionFailureCode(token: string): SdkErrorCode | undefined {
+	const upper = token.toUpperCase();
+	if (upper === "ENOTFOUND" || upper === "EAI_AGAIN" || upper === "EAI_NODATA" || upper === "EAI_NONAME")
+		return "dns_failure";
+	if (upper === "ECONNREFUSED" || upper === "EHOSTUNREACH" || upper === "ENETUNREACH" || upper === "EADDRNOTAVAIL")
+		return "host_unreachable";
+	if (upper === "ETIMEDOUT" || upper === "ETIME") return "network_timeout";
+	if (upper === "ECONNRESET" || upper === "ECONNABORTED" || upper === "EPIPE") return "connection_reset";
+	if (/\b(getaddrinfo|dns)\b/i.test(token)) return "dns_failure";
+	if (/\b(ECONNREFUSED|EHOSTUNREACH|ENETUNREACH)\b/i.test(token)) return "host_unreachable";
+	if (/\b(ETIMEDOUT|timed out|timeout)\b/i.test(token)) return "network_timeout";
+	if (/\b(ECONNRESET|ECONNABORTED|EPIPE|connection reset|socket connection was closed unexpectedly)\b/i.test(token))
+		return "connection_reset";
+	return undefined;
+}
+
+function classifySocketFailure(value: unknown): SdkErrorCode | undefined {
+	const detail = value as { error?: unknown; message?: unknown; reason?: unknown; cause?: unknown } | undefined;
+	const candidates: unknown[] = [value, detail?.error, detail?.message, detail?.reason];
+	const nested = detail?.error as { cause?: unknown; message?: unknown; code?: unknown } | undefined;
+	if (nested && typeof nested === "object") candidates.push(nested.code, nested.message, nested.cause);
+	if (detail?.cause !== undefined) candidates.push(detail.cause);
+	for (const candidate of candidates) {
+		if (candidate === undefined || candidate === null) continue;
+		if (typeof candidate === "string") {
+			const code = connectionFailureCode(candidate);
+			if (code) return code;
+			continue;
+		}
+		if (typeof candidate !== "object") continue;
+		try {
+			const code = (candidate as { code?: unknown }).code;
+			if (typeof code === "string") {
+				const classified = connectionFailureCode(code);
+				if (classified) return classified;
+			}
+			const message = (candidate as { message?: unknown }).message;
+			if (typeof message === "string") {
+				const classified = connectionFailureCode(message);
+				if (classified) return classified;
+			}
+		} catch {
+			// Hostile error getters are not a classified transport failure.
+		}
+	}
+	return undefined;
+}
+
 function transportError(
 	code: SdkErrorCode,
 	message: string,
 	details?: unknown,
 	reconnect?: SdkReconnectExhaustedDetails,
+	options: { admitted?: false } = {},
 ): SdkClientError {
-	return new SdkClientError(code, message, details, reconnect, { transport: true });
+	return new SdkClientError(code, message, details, reconnect, { transport: true, ...options });
 }
 
 /** A prepared transport operation failed before any wire handoff. */
 export class SdkPreparedDispatchError extends SdkClientError {
 	constructor(error: SdkClientError) {
-		super(error.code, error.message, error.details, error.reconnect, { transport: error.transport });
+		super(error.code, error.message, error.details, error.reconnect, {
+			transport: error.transport,
+			...(error.admitted === false ? { admitted: false as const } : {}),
+		});
 		this.name = "SdkPreparedDispatchError";
 	}
 }
@@ -105,6 +177,8 @@ export interface SdkClientOptions {
 	deadline?: number;
 	/** Optional client capabilities sent in the protocol hello handshake. */
 	capabilities?: readonly string[];
+	/** Notification-provider credential used to attest this connection for human-blocked replies. */
+	providerHumanReplyCredential?: string;
 
 	reconnectAttempts?: number;
 	reconnectBackoffMs?: number;
@@ -190,6 +264,7 @@ type Cycle = {
 };
 type Incarnation = {
 	idleReleaseV1?: boolean;
+	capabilities?: ReadonlySet<string>;
 	readonly generation: number;
 	readonly cycle: Cycle;
 	readonly socket: WebSocket;
@@ -318,6 +393,7 @@ export class SdkClient {
 	readonly #closeGraceMs: number;
 	readonly #deadline?: number;
 	readonly #capabilities?: readonly string[];
+	readonly #providerHumanReplyCredential?: string;
 	#currentSocketRecord: Incarnation | null = null;
 	#opening: Cycle | null = null;
 	#cycleGeneration = 0;
@@ -328,7 +404,12 @@ export class SdkClient {
 	#frameHandlers = new Set<SdkFrameHandler>();
 	#reconnectHandlers = new Set<SdkReconnectHandler>();
 	#reconnectFailedHandlers = new Set<SdkReconnectFailedHandler>();
+	#disconnectHandlers = new Set<() => void>();
 	#closePromise: Promise<void> | undefined;
+	#deferredSettlements: Array<() => void> = [];
+	#deferredFrameEvents: Array<{ correlated: boolean; settle?: () => void; observe?: () => void }> = [];
+	#settlementFlushScheduled = false;
+	#frameObserverFlushScheduled = false;
 
 	#closed = false;
 	connectionId?: string;
@@ -341,6 +422,10 @@ export class SdkClient {
 		this.#deadline =
 			typeof options.deadline === "number" && Number.isFinite(options.deadline) ? options.deadline : undefined;
 		this.#capabilities = options.capabilities;
+		this.#providerHumanReplyCredential =
+			typeof options.providerHumanReplyCredential === "string" && options.providerHumanReplyCredential.length > 0
+				? options.providerHumanReplyCredential
+				: undefined;
 
 		this.#reconnectAttempts = options.reconnectAttempts ?? 3;
 		this.#reconnectBackoffMs = options.reconnectBackoffMs ?? 25;
@@ -370,6 +455,12 @@ export class SdkClient {
 	onReconnect(handler: SdkReconnectHandler): () => void {
 		this.#reconnectHandlers.add(handler);
 		return () => this.#reconnectHandlers.delete(handler);
+	}
+
+	/** Synchronous loss of the authenticated socket, before any later reconnect. */
+	onDisconnect(handler: () => void): () => void {
+		this.#disconnectHandlers.add(handler);
+		return () => this.#disconnectHandlers.delete(handler);
 	}
 
 	onReconnectFailed(handler: SdkReconnectFailedHandler): () => void {
@@ -435,6 +526,12 @@ export class SdkClient {
 	get supportsIdleRelease(): boolean {
 		const current = this.#currentSocketRecord;
 		return current?.idleReleaseV1 === true && this.#isActive(current);
+	}
+
+	/** Whether the current authenticated host hello advertised a capability. */
+	hasHostCapability(capability: string): boolean {
+		const current = this.#currentSocketRecord;
+		return this.#isActive(current) && current?.capabilities?.has(capability) === true;
 	}
 
 	async control(
@@ -626,7 +723,8 @@ export class SdkClient {
 		const sentIdempotencyKey =
 			typeof serializedFrame.idempotencyKey === "string" ? serializedFrame.idempotencyKey : undefined;
 		const isSpawn = sentOperation === "session.spawn";
-		const sensitive = secureLocalFrameOperation(serializedFrame) !== undefined;
+		const sensitive =
+			sentOperation === "subsession.enroll" || secureLocalFrameOperation(serializedFrame) !== undefined;
 		if (sensitive && this.#sensitivePending.size >= 256)
 			throw new SdkClientError("unavailable", "Too many pending secure-local SDK requests.");
 		const sentFingerprint =
@@ -768,8 +866,11 @@ export class SdkClient {
 				this.#sentRecords.delete(id);
 				const sendError =
 					error instanceof SdkClientError
-						? error
-						: transportError("unavailable", "SDK WebSocket send failed", error);
+						? new SdkClientError(error.code, error.message, error.details, error.reconnect, {
+								transport: error.transport,
+								admitted: false,
+							})
+						: transportError("unavailable", "SDK WebSocket send failed", error, undefined, { admitted: false });
 				this.#settlePending(
 					id,
 					pending,
@@ -921,12 +1022,26 @@ export class SdkClient {
 		}
 		cycle.phase = "complete";
 		if (this.#opening === cycle) this.#opening = null;
-		const error = transportError(
-			"reconnect_exhausted",
-			"SDK WebSocket reconnect attempts exhausted",
-			lastError,
-			diagnostics("attempts_exhausted"),
-		);
+		const typedFailure =
+			lastError instanceof SdkClientError &&
+			lastError.transport &&
+			TYPED_CONNECTION_FAILURE_CODES.has(lastError.code)
+				? new SdkClientError(
+						lastError.code,
+						lastError.message,
+						lastError.details,
+						diagnostics("attempts_exhausted"),
+						{ transport: true },
+					)
+				: undefined;
+		const error =
+			typedFailure ??
+			transportError(
+				"reconnect_exhausted",
+				"SDK WebSocket reconnect attempts exhausted",
+				lastError,
+				diagnostics("attempts_exhausted"),
+			);
 		this.#notifyReconnectFailedHandlers(error);
 		throw error;
 	}
@@ -1005,7 +1120,8 @@ export class SdkClient {
 			incarnation.openTimer = setTimeout(() => this.#onOpenTimeout(incarnation, timeoutMs), timeoutMs);
 			incarnation.openTimer.unref?.();
 		} catch (error) {
-			deferred.reject(error);
+			const typed = classifySocketFailure(error);
+			deferred.reject(typed ? transportError(typed, error instanceof Error ? error.message : String(error)) : error);
 		}
 		return deferred.promise;
 	}
@@ -1055,10 +1171,16 @@ export class SdkClient {
 		let failureMessage = "SDK WebSocket connection closed";
 		if (detail?.error instanceof Error) failureMessage = detail.error.message;
 		else if (typeof detail?.message === "string") failureMessage = detail.message;
+		const classified =
+			detail?.error instanceof SdkClientError && detail.error.transport
+				? undefined
+				: classifySocketFailure(detail?.error ?? event);
 		const error =
 			detail?.error instanceof SdkClientError && detail.error.transport
 				? detail.error
-				: transportError("connection_closed", failureMessage);
+				: classified
+					? transportError(classified, failureMessage)
+					: transportError("connection_closed", failureMessage);
 		if (incarnation.phase === "opening") incarnation.rejectOpen?.(error);
 		if (incarnation.phase === "hello") incarnation.rejectHello?.(error);
 		this.#retire(
@@ -1084,6 +1206,8 @@ export class SdkClient {
 				error instanceof SdkClientError
 					? error
 					: new SdkClientError("protocol_error", "SDK server sent malformed frame.", error),
+				false,
+				true,
 			);
 			return;
 		}
@@ -1094,7 +1218,7 @@ export class SdkClient {
 				return;
 			}
 			if (incarnation.phase === "hello" && this.#isCandidate(incarnation.cycle, incarnation)) {
-				this.#acceptHello(incarnation, frame);
+				this.#acceptHello(incarnation, frame, true);
 				if (this.#isActive(incarnation)) this.#notifyFrameHandlers(frame);
 				return;
 			}
@@ -1107,6 +1231,7 @@ export class SdkClient {
 				return;
 			incarnation.connectionId = frame.connectionId;
 			this.connectionId = frame.connectionId;
+			if (!this.#sendProviderHumanReplyAttestation(incarnation, frame.connectionId)) return;
 			this.#notifyReconnectHandlers();
 		}
 		if (!this.#isActive(incarnation)) return;
@@ -1114,6 +1239,7 @@ export class SdkClient {
 			typeof frame.id === "string" ? frame.id : typeof frame.requestId === "string" ? frame.requestId : undefined;
 		let sensitive = false;
 		let correlated = false;
+		let deferredResponseSettlement: (() => void) | undefined;
 		if (id) {
 			const pending = this.#pending.get(id);
 			if (pending?.incarnation === incarnation) {
@@ -1125,11 +1251,75 @@ export class SdkClient {
 					frame.ok === false || frame.status === "error" ? errorFrom(frame) : frame,
 					false,
 					true,
+					run => {
+						deferredResponseSettlement = run;
+					},
 				);
 			}
 		}
-		if (sensitive || (!correlated && (frame.type === "control_response" || frame.type === "query_response"))) return;
-		this.#notifyFrameHandlers(frame);
+		if (correlated) {
+			const observe = sensitive ? undefined : () => this.#notifyFrameHandlers(frame);
+			this.#enqueueDeferredFrameEvent({
+				correlated: true,
+				settle: deferredResponseSettlement,
+				observe,
+			});
+			return;
+		}
+		if (sensitive || frame.type === "control_response" || frame.type === "query_response") return;
+		this.#enqueueDeferredFrameEvent({ correlated: false, observe: () => this.#notifyFrameHandlers(frame) });
+	}
+
+	/**
+	 * Bun's WebSocket receiver only resets its frame buffer after message listeners
+	 * and their microtasks unwind. Settling request promises inside a listener lets
+	 * continuations run re-entrantly against the half-reset receiver, corrupting
+	 * framing for the next frame (protocol close 1002). Yield to a macrotask first.
+	 */
+	#deferMessageSettlement(settle: () => void): void {
+		this.#deferredSettlements.push(settle);
+		if (this.#settlementFlushScheduled) return;
+		this.#settlementFlushScheduled = true;
+		void Bun.sleep(0).then(() => {
+			this.#settlementFlushScheduled = false;
+			for (const run of this.#deferredSettlements.splice(0)) run();
+			this.#scheduleDeferredFrameEvents();
+		});
+	}
+
+	#enqueueDeferredFrameEvent(event: { correlated: boolean; settle?: () => void; observe?: () => void }): void {
+		const deferred =
+			this.#settlementFlushScheduled ||
+			this.#deferredSettlements.length > 0 ||
+			this.#frameObserverFlushScheduled ||
+			this.#deferredFrameEvents.length > 0;
+		if (deferred || event.correlated) {
+			this.#deferredFrameEvents.push(event);
+			this.#scheduleDeferredFrameEvents();
+			return;
+		}
+		event.observe?.();
+	}
+
+	#scheduleDeferredFrameEvents(): void {
+		if (this.#frameObserverFlushScheduled || this.#deferredFrameEvents.length === 0) return;
+		this.#frameObserverFlushScheduled = true;
+		void Bun.sleep(0).then(() => {
+			this.#frameObserverFlushScheduled = false;
+			if (this.#settlementFlushScheduled) return;
+			// Process one FIFO slice: ordinary frames flush together, while each correlated
+			// response settles and notifies in its own macrotask so its promise continuations
+			// run after the response observer but before later frame observers.
+			while (this.#deferredFrameEvents.length > 0) {
+				const event = this.#deferredFrameEvents.shift()!;
+				event.settle?.();
+				event.observe?.();
+				if (event.correlated) {
+					this.#scheduleDeferredFrameEvents();
+					return;
+				}
+			}
+		});
 	}
 
 	#notifyFrameHandlers(frame: Frame): void {
@@ -1162,24 +1352,50 @@ export class SdkClient {
 		}
 	}
 
-	#acceptHello(incarnation: Incarnation, frame: Frame): void {
+	#sendProviderHumanReplyAttestation(incarnation: Incarnation, connectionId: string | undefined): boolean {
+		if (!connectionId || !this.#providerHumanReplyCredential) return true;
+		try {
+			incarnation.socket.send(
+				JSON.stringify({
+					type: PROVIDER_HUMAN_REPLY_ATTESTATION_TYPE,
+					connectionId,
+					proof: providerHumanReplyProof(this.#providerHumanReplyCredential, this.#token, connectionId),
+				}),
+			);
+			return true;
+		} catch (error) {
+			this.#onSocketFailure(incarnation, error as Event);
+			return false;
+		}
+	}
+
+	#acceptHello(incarnation: Incarnation, frame: Frame, deferSettlement = false): void {
 		if (!this.#isCandidate(incarnation.cycle, incarnation) || incarnation.phase !== "hello") return;
 		if (incarnation.helloTimer) clearTimeout(incarnation.helloTimer);
 		const connectionId =
 			typeof frame.connectionId === "string" && frame.connectionId.length > 0 ? frame.connectionId : undefined;
 		const reconnecting = this.connectionId !== undefined && this.connectionId !== connectionId;
 		incarnation.connectionId = connectionId;
-		incarnation.idleReleaseV1 =
-			Array.isArray(frame.capabilities) && frame.capabilities.includes("session.release_idle.v1");
+		const capabilities = new Set(
+			Array.isArray(frame.capabilities)
+				? frame.capabilities.filter((value): value is string => typeof value === "string")
+				: [],
+		);
+		incarnation.capabilities = capabilities;
+		incarnation.idleReleaseV1 = capabilities.has("session.release_idle.v1");
 		this.connectionId = connectionId;
 		incarnation.phase = "active";
 		this.#currentSocketRecord = incarnation;
 		incarnation.cycle.phase = "complete";
 		if (this.#opening === incarnation.cycle) this.#opening = null;
+		if (!this.#sendProviderHumanReplyAttestation(incarnation, connectionId)) return;
 		const resolveHello = incarnation.resolveHello;
 		incarnation.resolveHello = undefined;
 		incarnation.rejectHello = undefined;
-		resolveHello?.();
+		if (deferSettlement && resolveHello) this.#deferMessageSettlement(resolveHello);
+		else resolveHello?.();
+		// Replay consumers must hold live frames immediately, even when the hello
+		// promise settles on a later task to avoid re-entering Bun's receiver.
 		if (reconnecting) this.#notifyReconnectHandlers();
 	}
 
@@ -1189,12 +1405,18 @@ export class SdkClient {
 		result: unknown,
 		transportFailure = false,
 		responseReceived = false,
+		deferSettlement: boolean | ((run: () => void) => void) = false,
 	): void {
 		if (this.#pending.get(id) !== pending) return;
 		this.#pending.delete(id);
 		this.#sensitivePending.delete(id);
 		clearTimeout(pending.timer);
 		if (responseReceived) pending.onResponse?.();
+		const settle = (run: () => void): void => {
+			if (typeof deferSettlement === "function") deferSettlement(run);
+			else if (deferSettlement) this.#deferMessageSettlement(run);
+			else run();
+		};
 		if (result instanceof Error) {
 			const errorResult =
 				!pending.sent &&
@@ -1203,26 +1425,31 @@ export class SdkClient {
 				!(result instanceof SdkPreparedDispatchError)
 					? new SdkPreparedDispatchError(result)
 					: result;
-			if (transportFailure && pending.sent && errorResult instanceof SdkClientError)
-				pending.reject(
-					new SdkClientError(
-						"uncertain_after_send",
-						"SDK request outcome is uncertain after the frame was sent.",
-						this.#sentRecords.get(id),
-					),
+			if (transportFailure && pending.sent && errorResult instanceof SdkClientError) {
+				const error = new SdkClientError(
+					"uncertain_after_send",
+					"SDK request outcome is uncertain after the frame was sent.",
+					this.#sentRecords.get(id),
 				);
-			else {
+				settle(() => pending.reject(error));
+			} else {
 				this.#sentRecords.delete(id);
-				pending.reject(errorResult);
+				settle(() => pending.reject(errorResult));
 			}
 			return;
 		}
 		this.#sentRecords.delete(id);
-		pending.resolve(result);
+		settle(() => pending.resolve(result));
 	}
-	#rejectPendingFor(incarnation: Incarnation, error: SdkClientError, transportFailure = false): void {
+	#rejectPendingFor(
+		incarnation: Incarnation,
+		error: SdkClientError,
+		transportFailure = false,
+		deferSettlement = false,
+	): void {
 		for (const [id, pending] of this.#pending)
-			if (pending.incarnation === incarnation) this.#settlePending(id, pending, error, transportFailure);
+			if (pending.incarnation === incarnation)
+				this.#settlePending(id, pending, error, transportFailure, false, deferSettlement);
 	}
 	#retire(incarnation: Incarnation, error: SdkClientError, closeSocket: boolean, transportFailure = false): void {
 		if (incarnation.tornDown) return;
@@ -1239,6 +1466,15 @@ export class SdkClient {
 		if (this.#currentSocketRecord === incarnation) this.#currentSocketRecord = null;
 		if (incarnation.cycle.candidate === incarnation) incarnation.cycle.candidate = null;
 		this.#teardown(incarnation, closeSocket);
+		if (phase === "active") {
+			for (const handler of [...this.#disconnectHandlers]) {
+				try {
+					handler();
+				} catch {
+					/* A listener must not block transport retirement. */
+				}
+			}
+		}
 	}
 	#teardown(incarnation: Incarnation, closeSocket: boolean): void {
 		if (incarnation.tornDown) return;

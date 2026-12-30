@@ -7,7 +7,7 @@ import type {
 	NativeBrokerRestartIntentIdentity,
 	NativeRetainedBrokerPublication,
 } from "@gajae-code/natives";
-import { retainBrokerPublication as retainBrokerPublicationFn } from "@gajae-code/natives";
+import * as piNatives from "@gajae-code/natives";
 import { BROKER_ARTIFACT_PATHS, canonicalServiceRootDigest } from "../service-artifact-paths";
 
 import { processIncarnation } from "./process-incarnation";
@@ -221,7 +221,7 @@ function describeWithheldPublicationAuthority(agentDir: string): string | undefi
 
 function requireRetainedBrokerPublication(agentDir: string): NativeRetainedBrokerPublication {
 	try {
-		return retainBrokerPublicationFn(agentDir);
+		return piNatives.retainBrokerPublication(agentDir);
 	} catch (error) {
 		// Fail closed exactly as before; only name the condition on the way out.
 		const obstruction = nativeRetainedObstruction(error);
@@ -393,6 +393,8 @@ export interface BrokerDiscovery {
 	version: typeof SDK_STATE_VERSION;
 	protocolVersion: 3;
 	packageGeneration: string;
+	/** Absent on pre-v5 brokers, which cannot replay new host registrations. */
+	sessionIndexVersion?: number;
 	/**
 	 * The runtime image this broker launches internal SDK processes with. Present
 	 * whenever the publisher could classify its own runtime, including when that
@@ -442,6 +444,14 @@ export interface BrokerDiscovery {
 	 * rejects them as `unknown_operation`.
 	 */
 	exitReceipts?: 1;
+	/**
+	 * The broker serves the hosted-subsession operations (enrollment, spawn, turn
+	 * control). Absent on a broker built before them: `ensureBroker` replaces it,
+	 * also when its package version is the same, so hosted subsessions are not
+	 * routed to a transport that rejects `subsession.enroll` as
+	 * `unknown_operation` after the grant is already revoked.
+	 */
+	subsessions?: 1;
 	host: "127.0.0.1";
 	port: number;
 	url: string;

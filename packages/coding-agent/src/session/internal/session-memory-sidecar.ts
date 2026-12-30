@@ -40,24 +40,6 @@ export const LABELS_PINS_BUDGET_BYTES = 64 * 1024;
 export const REDUCER_BUDGET_BYTES = 4 * 1024 * 1024;
 /** Guardrail: values over this are demoted to disk-ref descriptors. */
 export const MAX_REDUCER_INLINE_BYTES = 4 * 1024;
-/** Guardrail: max resident string length. */
-export const MAX_REDUCER_STRING_BYTES = 4 * 1024;
-/** Guardrail: max distinct roles. */
-export const MAX_ROLES = 64;
-/** Guardrail: max chain entries per role. */
-export const MAX_CHAIN_ENTRIES = 32;
-/** Guardrail: max TTSR rules. */
-export const MAX_TTSR_RULES = 256;
-/** Guardrail: max MCP names. */
-export const MAX_MCP_NAMES = 4096;
-/** Guardrail: max chars per MCP name. */
-export const MAX_MCP_NAME_CHARS = 256;
-/** Guardrail: modeData ≤ 64 KiB. */
-export const MODE_DATA_MAX_BYTES = 64 * 1024;
-/** Guardrail: compaction summary ≤ 64 KiB. */
-export const COMPACTION_SUMMARY_MAX_BYTES = 64 * 1024;
-/** preserveData.openaiRemoteCompaction ≤ 8 MiB (always a disk ref). */
-export const OPENAI_REMOTE_COMPACTION_MAX_BYTES = 8 * 1024 * 1024;
 
 /** Fixed-size index block cache (steady-state). */
 export const BLOCK_CACHE_BUDGET_BYTES = 8 * 1024 * 1024;
@@ -65,8 +47,6 @@ export const BLOCK_CACHE_BUDGET_BYTES = 8 * 1024 * 1024;
 export const ENTRY_CACHE_BUDGET_BYTES = 28 * 1024 * 1024;
 /** Tail journal buffer/index (steady-state). */
 export const TAIL_BUFFER_BUDGET_BYTES = 4 * 1024 * 1024;
-/** Bounded forward-scan window for transcript-ahead recovery (R2.4). */
-export const INDEX_TAIL_SCAN_MAX_BYTES = 4 * 1024 * 1024;
 /** Maximum ordinal-index records retained transiently for one cold branch activation. */
 export const COLD_BRANCH_PREFETCH_MAX_INDEX_ENTRIES = 16 * 1024;
 
@@ -404,19 +384,42 @@ const DERIVED_PREFIXES = ["build-", "dict-", "capture-", "fork-", "overlay-", "p
  * `*.spill.parent-*` (persistent parent→children buckets),
  * `*.spill.metadata-*` (persistent metadata-delta section), and any
  * `*.spill.*.tmp`. Used at every fork/delete/sweep/Memory-parity callsite so
- * ad-hoc filters cannot drift.
+ * ad-hoc filters cannot drift. When the owning transcript path is known, classify
+ * only the suffix after that literal transcript basename so transcript names that
+ * themselves contain `.spill.` remain classifiable.
  */
-export function isDerivedSessionMemoryFile(pathname: string): boolean {
-	const base = pathname.slice(Math.max(pathname.lastIndexOf("/"), pathname.lastIndexOf("\\")) + 1);
-	const idx = base.indexOf(SPILL_SEGMENT);
-	if (idx === -1) return false;
-	const rest = base.slice(idx + SPILL_SEGMENT.length);
-	if (rest.length === 0) return false;
-	if (DERIVED_SUFFIXES.has(rest)) return true;
-	for (const prefix of DERIVED_PREFIXES) {
-		if (rest.startsWith(prefix) && rest.length > prefix.length) return true;
+function pathBasename(pathname: string): string {
+	return pathname.slice(Math.max(pathname.lastIndexOf("/"), pathname.lastIndexOf("\\")) + 1);
+}
+
+export function isDerivedSessionMemoryFile(
+	pathname: string,
+	transcriptPath?: string,
+	options?: { readonly caseInsensitive?: boolean },
+): boolean {
+	const caseInsensitive = options?.caseInsensitive ?? process.platform === "win32";
+	const fold = (value: string): string => (caseInsensitive ? value.toLowerCase() : value);
+	const base = pathBasename(pathname);
+	const foldedBase = fold(base);
+	let rest: string;
+	if (transcriptPath !== undefined) {
+		const prefix = `${pathBasename(transcriptPath)}${SPILL_SEGMENT}`;
+		if (!foldedBase.startsWith(fold(prefix))) return false;
+		rest = base.slice(prefix.length);
+	} else {
+		const idx = foldedBase.indexOf(SPILL_SEGMENT);
+		if (idx === -1) return false;
+		rest = base.slice(idx + SPILL_SEGMENT.length);
 	}
-	if (rest.endsWith(".tmp") && rest.length > ".tmp".length) return true;
+	// A shared prefix never authorizes another transcript or its sidecars,
+	// even when the sibling name starts with a recognized spill prefix.
+	if (!rest || /\.jsonl(?:\.spill\.|$)/i.test(rest)) return false;
+	const foldedRest = fold(rest);
+	if (DERIVED_SUFFIXES.has(foldedRest)) return true;
+	for (const prefix of DERIVED_PREFIXES) {
+		if (foldedRest.startsWith(prefix) && foldedRest.length > prefix.length) return true;
+	}
+	if (foldedRest.endsWith(".tmp") && foldedRest.length > ".tmp".length) return true;
 	return false;
 }
 
@@ -714,11 +717,6 @@ export function hashChain(parts: ReadonlyArray<bigint | number | string | Uint8A
 		hash.update(length).update(bytes);
 	}
 	return hash.digest("hex");
-}
-
-/** First tail checksum: `C0 = H(baseDigest ‖ baseEndOffset ‖ seq0 ‖ lineDigest0)`. */
-export function computeC0(base: BaseAnchor, seq0: number, lineDigest0: string): string {
-	return hashChain([base.baseDigest, base.baseEndOffset, seq0, lineDigest0]);
 }
 
 /** Checksum one complete tail record, including every field used for ordering or lookup. */

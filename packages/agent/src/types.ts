@@ -15,6 +15,7 @@ import type {
 	Tool,
 	ToolChoice,
 	ToolResultMessage,
+	ToolResultProviderMetadata,
 	TransportFailureFacts,
 	TSchema,
 	UserMessage,
@@ -253,11 +254,32 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	canonicalEventAcknowledgment?: boolean;
 	model: Model;
 	/**
+	 * Synchronous admission check immediately before each provider stream invocation. Throwing
+	 * rejects the request with zero provider I/O; the error propagates from the run. A returned
+	 * cleanup function runs once that provider attempt's stream lifecycle settles.
+	 */
+	beforeProviderRequest?: (model: Model) => (() => void) | undefined;
+	/**
+	 * Resolve the model used for the next provider request after credentials and context
+	 * transformation, before request normalization and {@link beforeProviderRequest}. Lets a session
+	 * adopt current request/context metadata for the same dispatch destination without swapping
+	 * endpoints. Receives the prepared context whose history and prompt messages this request will
+	 * send and, when available, the pre-transform messages so anchored usage can be validated
+	 * against transformed history.
+	 */
+	resolveProviderRequestModel?: (
+		model: Model,
+		context: AgentContext,
+		sourceMessages?: readonly AgentMessage[],
+	) => Model;
+	/**
 	 * Supplies a fresh opaque token at each concrete managed transport invocation.
 	 * The callback runs at the stream boundary so controller accounting matches
 	 * upstream request count, including multi-step tool turns.
 	 */
 	nextFallbackAttempt?: (model: Model) => SimpleStreamOptions["fallbackAttempt"];
+	/** Undo the provisional charge when dispatch refuses a token before sending. */
+	onManagedAttemptRefused?: () => void;
 	/** Called after a managed upstream request is accepted and committed. */
 	onManagedAttemptAccepted?: () => void | Promise<void>;
 
@@ -431,6 +453,13 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	shouldPause?: () => boolean | "awaited_jobs";
 	/** Optional host-owned wait. Returned messages resume this run; undefined keeps the ordinary pause. */
 	holdAwaitedJobs?: (signal: AbortSignal) => Promise<AgentMessage[] | undefined>;
+	/**
+	 * Publish a tool progress update produced after its originating run stream ended.
+	 * Background jobs retain their tool callback past `agent_end`; without this sink
+	 * those final states never reach session listeners or the transcript UI.
+	 * Agent defers delivery until the stream's original queued events drain.
+	 */
+	onLateToolUpdate?: (event: Extract<AgentEvent, { type: "tool_execution_update" }>) => void;
 	/**
 	 * Hook fired right before the loop would exit.
 	 *
@@ -739,6 +768,9 @@ export interface AgentToolResult<T = any, _TInput = unknown> {
 	// Marks a non-throwing failure (e.g. an aggregator catching per-entry errors).
 	// agent-loop honors this and surfaces it as a tool error on the wire.
 	isError?: boolean;
+	// Provider-native metadata required to faithfully replay this result.
+	// Kept separate from sanitized content/details (e.g. client-executed video_read media).
+	providerMetadata?: ToolResultProviderMetadata;
 }
 
 // Callback for streaming tool execution updates

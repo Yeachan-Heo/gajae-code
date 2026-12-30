@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import path from "node:path";
@@ -24,7 +24,16 @@ type PinnedCommitRecovery = {
 	depth: number;
 };
 
-const temp = () => fs.mkdtemp(path.join(process.env.TMPDIR ?? "/tmp", "gjc-sdk-rollback-"));
+const tempRoots: string[] = [];
+const temp = async () => {
+	const root = await fs.mkdtemp(path.join(process.env.TMPDIR ?? "/tmp", "gjc-sdk-rollback-"));
+	tempRoots.push(root);
+	return root;
+};
+
+afterEach(async () => {
+	for (const root of tempRoots.splice(0)) await fs.rm(root, { recursive: true, force: true });
+});
 
 async function command(
 	argv: string[],
@@ -342,7 +351,7 @@ test("v1 SDK state transforms to a rollback directory and is executable by the p
 				{
 					path: path.join("sdk", "sessions", "index.jsonl"),
 					field: "version",
-					reason: "session index format 4 is not readable by the rollback target",
+					reason: "session index omitted because the rollback target requires a fresh index",
 				},
 			],
 			copied: expect.any(Array),

@@ -9,6 +9,7 @@ import type { AcpClientPeer } from "../src/modes/acp/acp-connection";
 import { AcpSdkAdapter, acpMcpLaunchFailure } from "../src/sdk/acp";
 import { brokerProcessIncarnation, writeBrokerDiscovery } from "../src/sdk/broker/discovery";
 import { SessionIndex } from "../src/sdk/broker/session-index";
+import { SESSION_INDEX_EVENT_VERSION } from "../src/sdk/broker/state-version";
 import { SdkClient } from "../src/sdk/client";
 
 type TestServer = {
@@ -96,9 +97,11 @@ async function createSessionListBroker(
 		version: 1,
 		protocolVersion: 3,
 		packageGeneration: packageJson.version,
+		sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
 		exitReceipts: 1,
+		subsessions: 1,
 		ownerId: "test-owner",
 		pid: process.pid,
 		host: "127.0.0.1",
@@ -308,9 +311,11 @@ async function createEphemeralRouterFixture(
 		version: 1,
 		protocolVersion: 3,
 		packageGeneration: packageJson.version,
+		sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
 		exitReceipts: 1,
+		subsessions: 1,
 		ownerId: "test-owner",
 		pid: process.pid,
 		incarnation: processIncarnation,
@@ -798,9 +803,11 @@ test("production ACP routes zero-session SDK globals through the broker adapter"
 		version: 1,
 		protocolVersion: 3,
 		packageGeneration: packageJson.version,
+		sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
 		exitReceipts: 1,
+		subsessions: 1,
 		ownerId: "test-owner",
 		pid: process.pid,
 		host: "127.0.0.1",
@@ -1384,9 +1391,11 @@ test("production ACP preserves lifecycle, turn, replay, and connection ownership
 		version: 1,
 		protocolVersion: 3,
 		packageGeneration: packageJson.version,
+		sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
 		exitReceipts: 1,
+		subsessions: 1,
 		ownerId: "test-owner",
 		pid: process.pid,
 		incarnation: processIncarnation,

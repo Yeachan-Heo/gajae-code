@@ -96,6 +96,16 @@ URL selectors are parsed separately in `packages/coding-agent/src/tools/fetch.ts
 
 ## Modes / Variants
 
+### Local videos
+
+With [GPT-6.3 Astra](../models.md#local-video-with-gpt-63-astra), `read` and the built-in `video_read` enabled, use an exact local workspace path. A bare `demo.mp4` provides metadata and a video ID, plus a silent preview on Codex. `demo.mp4:0` selects the first decoded frame (zero-based), `demo.mp4:5s` or `demo.mp4:0:05` selects a timestamp, and `demo.mp4:2-6` samples up to eight frames from the interval in seconds. Frame numbers select decoded frames; displayed times can be approximate. Use the ID, never the path, with `video_read` for sound or further frames.
+
+`read` does not attach videos by suffix match, across workspace boundaries, in confinement, or when images are blocked. It does not copy the original video. Moving, replacing or deleting it prevents further decoding from that ID. Previously saved samples can still replay within the active branch and transport.
+
+### Local recordings
+
+For supported [Astra audio inputs](../models.md#local-audio-with-gpt-63-astra), `voice.wav` attaches the recording and `voice.wav:0-15` attaches only the first 15 seconds. Time starts at zero. Decimal seconds, `:1:30-2:15` and `:90s-2m` are also valid. Each clip is limited to 20 minutes. The visible result contains a summary; the private audio is sent separately after the tool results. Unsupported models, blocked media and confined sessions receive text only.
+
 ### Local text files
 - No selector: if summarization is enabled and the file is small enough, `#trySummarize()` calls `summarizeCode()`.
   - Guards: file size `<= 2 MiB` (`MAX_SUMMARY_BYTES`), line count `<= 20_000` (`MAX_SUMMARY_LINES`).
@@ -261,7 +271,7 @@ Notes: ...
   - Uses `session.internalRouter` for internal URLs.
   - Uses `session.allocateOutputArtifact()` for cached/truncated URL output.
 - Background work / cancellation
-  - Most branches honor `AbortSignal`; the tool itself is marked `nonAbortable = true`, but helper paths still call `throwIfAborted(signal)`.
+  - `read` receives the dispatch `AbortSignal`. Cancellation is cooperative: audio and video reads stop and reap the active `ffprobe` or `ffmpeg` process; synchronous operations may finish before observing the signal.
 
 ## Limits & Caps
 - Shared text truncation defaults from `packages/coding-agent/src/session/streaming-output.ts`:

@@ -25,9 +25,9 @@ import {
 	matchesAppInterrupt,
 	matchesSelectCancel,
 } from "../../modes/utils/keybinding-matchers";
-import { getEditorCommand, openInEditor } from "../../utils/external-editor";
 import { CountdownTimer } from "./countdown-timer";
 import { DynamicBorder } from "./dynamic-border";
+import { HookEditorHandoff } from "./hook-editor-handoff";
 
 export interface HookSelectorOptions {
 	tui?: TUI;
@@ -399,6 +399,7 @@ export class HookSelectorComponent extends Container {
 	#onInputModeChange: HookSelectorOptions["onInputModeChange"];
 	#inputArea: Container;
 	#inlineEditor: Editor | undefined;
+	readonly #handoff = new HookEditorHandoff();
 	#helpTextComponent: Text;
 	#baseHelpText: string;
 	#tui: TUI | undefined;
@@ -657,20 +658,20 @@ export class HookSelectorComponent extends Container {
 		// Escape backs out to option selection instead of cancelling the dialog,
 		// so a stray Esc never throws away the question context.
 		if (matchesKey(keyData, "escape") || matchesAppInterrupt(keyData)) {
-			this.#exitInputMode();
+			this.#handoff.finish(() => this.#exitInputMode());
 			return;
 		}
 		if (matchesAppExternalEditor(keyData)) {
-			void this.#openExternalEditor(editor);
+			if (this.#tui) void this.#handoff.open(this.#tui, editor);
 			return;
 		}
 		// A bare LF is the newline chord (Ctrl+J, Shift+Enter→LF terminal mappings).
 		if (!isBareLineFeed(keyData) && (matchesKey(keyData, "enter") || matchesKey(keyData, "return"))) {
-			const text = editor.getExpandedText();
-			if (this.#activeInput?.allowEmpty === false && text.trim() === "") {
-				return;
-			}
-			this.#activeInput?.onSubmit(text);
+			this.#handoff.finish(() => {
+				const text = editor.getExpandedText();
+				if (this.#activeInput?.allowEmpty === false && text.trim() === "") return;
+				this.#activeInput?.onSubmit(text);
+			});
 			return;
 		}
 		editor.handleInput(keyData);
@@ -735,24 +736,8 @@ export class HookSelectorComponent extends Container {
 		this.invalidate();
 	}
 
-	async #openExternalEditor(editor: Editor): Promise<void> {
-		const editorCmd = getEditorCommand();
-		if (!editorCmd || !this.#tui) return;
-
-		const currentText = editor.getExpandedText();
-		try {
-			this.#tui.suspend();
-			const result = await openInEditor(editorCmd, currentText);
-			if (result !== null) {
-				editor.setText(result);
-			}
-		} finally {
-			this.#tui.start();
-			this.#tui.requestRender(true);
-		}
-	}
-
 	dispose(): void {
+		this.#handoff.dispose();
 		this.#countdown?.dispose();
 	}
 }

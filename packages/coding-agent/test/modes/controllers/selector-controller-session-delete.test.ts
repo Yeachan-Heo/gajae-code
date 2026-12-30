@@ -9,6 +9,7 @@ import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/type
 import type { SessionInfo } from "@gajae-code/coding-agent/session/session-manager";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { FileSessionStorage } from "@gajae-code/coding-agent/session/session-storage";
+import { createMainRootStub } from "../../helpers/main-root-stub";
 
 type TestContext = InteractiveModeContext & {
 	editorContainer: {
@@ -167,13 +168,26 @@ function createContext(currentSessionFile: string): {
 		resetAssistantTextPresentation: vi.fn(() => {
 			calls.push("resetAssistantTextPresentation");
 		}),
-		resetIrcSidebarSession: vi.fn(() => {
-			calls.push("resetIrcSidebarSession");
+		resetIrcSession: vi.fn(() => {
+			calls.push("resetIrcSession");
 		}),
 
 		showHookConfirm,
 		shutdown: vi.fn(async () => undefined),
 	} as unknown as TestContext;
+	const context = ctx as unknown as {
+		editor: unknown;
+		editorContainer: typeof editorContainer;
+		ui: { setFocus(component: unknown): void; requestRender(): void };
+		restoreComposer?: () => void;
+		mainRoot?: unknown;
+	};
+	context.mainRoot = createMainRootStub({
+		editor: context.editor,
+		editorContainer,
+		ui: context.ui,
+		getRestoreComposer: () => context.restoreComposer,
+	});
 
 	return {
 		ctx,
@@ -523,7 +537,7 @@ describe("SelectorController session deletion", () => {
 			"editorContainer.addChild",
 			"ui.requestRender",
 			"session.newSession",
-			"resetIrcSidebarSession",
+			"resetIrcSession",
 			"resetAssistantTextPresentation",
 			"loadingAnimation.stop",
 			"statusContainer.clear",
@@ -600,7 +614,7 @@ describe("SelectorController session deletion", () => {
 		expect(deleteSessionWithArtifacts).toHaveBeenCalledWith(activeSessionPath);
 		expect(calls).toEqual([
 			"session.newSession",
-			"resetIrcSidebarSession",
+			"resetIrcSession",
 			"resetAssistantTextPresentation",
 			"loadingAnimation.stop",
 			"statusContainer.clear",

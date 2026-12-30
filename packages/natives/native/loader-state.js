@@ -581,11 +581,11 @@ function detectAvx2Support() {
 	}
 
 	if (process.platform === "darwin") {
-		const leaf7 = runCommand("sysctl", ["-n", "machdep.cpu.leaf7_features"]);
+		const leaf7 = runCommand("/usr/sbin/sysctl", ["-n", "machdep.cpu.leaf7_features"]);
 		if (leaf7 && /\bAVX2\b/i.test(leaf7)) {
 			return true;
 		}
-		const features = runCommand("sysctl", ["-n", "machdep.cpu.features"]);
+		const features = runCommand("/usr/sbin/sysctl", ["-n", "machdep.cpu.features"]);
 		return Boolean(features && /\bAVX2\b/i.test(features));
 	}
 
@@ -825,10 +825,10 @@ export function validateLoadedBindings(ctx, bindings, candidate) {
 				"release than this loader — reinstall to re-sync.",
 		);
 	}
-	if (typeof bindings.__piNativesPublishOutcomeV1 !== "function") {
+	if (typeof bindings.__piNativesPublishOutcomeV3 !== "function") {
 		throw new Error(
-			`Loaded ${candidate} but it lacks retained-publish capability sentinel ` +
-			"`__piNativesPublishOutcomeV1`; trying the next compatible artifact.",
+			`Loaded ${candidate} but it lacks publication-receipt capability sentinel ` +
+			"`__piNativesPublishOutcomeV3`; trying the next compatible artifact.",
 		);
 	}
 	if (typeof bindings.__gjcInstallTokioRuntime !== "function") {
@@ -852,6 +852,31 @@ export function validateLoadedBindings(ctx, bindings, candidate) {
 	// contract sentinel, independent of the wrapper's generated status enum.
 	if (typeof bindings.pruneFileLock !== "function" || typeof bindings.__piNativesTwoPassPruneV1 !== "function") {
 		throw new Error(`Loaded ${candidate} but it lacks required two-pass sidecar pruning capability.`);
+	}
+	if (typeof bindings.__piNativesConfinedFsV1 !== "function") {
+		throw new Error(`Loaded ${candidate} but it lacks required confined filesystem capability.`);
+	}
+	if (typeof bindings.publishLinkedFileNoReplace !== "function") {
+		throw new Error(`Loaded ${candidate} but it lacks required link receipt capability \`publishLinkedFileNoReplace\`.`);
+	}
+	if (typeof bindings.publishLinkedFileNoReplaceAsync !== "function") {
+		throw new Error(`Loaded ${candidate} but it lacks required link receipt capability \`publishLinkedFileNoReplaceAsync\`.`);
+	}
+	const root = bindings.RecoveryFsRoot;
+	if (typeof root !== "function" || typeof root.prototype?.renameManagedFileNoReplaceAsync !== "function") {
+		throw new Error(
+			`Loaded ${candidate} but it lacks required retained rename capability \`RecoveryFsRoot.prototype.renameManagedFileNoReplaceAsync\`.`,
+		);
+	}
+	if (typeof bindings.exactUnlinkRetained !== "function") {
+		throw new Error(
+			`Loaded ${candidate} but it lacks required retained unlink capability \`exactUnlinkRetained\`.`,
+		);
+	}
+	if (typeof bindings.windowsPayloadAbsentExpected !== "function") {
+		throw new Error(
+			`Loaded ${candidate} but it lacks required Windows payload absence capability \`windowsPayloadAbsentExpected\`.`,
+		);
 	}
 }
 

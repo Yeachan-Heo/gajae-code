@@ -720,49 +720,49 @@ describe("Settings", () => {
 			expect(compaction.maintenancePruningMinSavingsTokens).toBe(12000);
 		});
 	});
-	describe("IRC sidebar default", () => {
-		it("materializes irc.sidebar.enabled=true when the setting is omitted", () => {
+	describe("nested GitHub cache settings", () => {
+		it("materializes github.cache.enabled=true when the setting is omitted", () => {
 			const settings = Settings.isolated();
-			expect(settings.get("irc.sidebar.enabled")).toBe(true);
+			expect(settings.get("github.cache.enabled")).toBe(true);
 		});
 
 		it("preserves an explicit false value across restart", async () => {
-			await writeSettings({ irc: { sidebar: { enabled: false } } });
+			await writeSettings({ github: { cache: { enabled: false } } });
 			let settings = await Settings.init({ cwd: projectDir, agentDir });
-			expect(settings.get("irc.sidebar.enabled")).toBe(false);
+			expect(settings.get("github.cache.enabled")).toBe(false);
 
 			resetSettingsForTest();
 			settings = await Settings.init({ cwd: projectDir, agentDir });
-			expect(settings.get("irc.sidebar.enabled")).toBe(false);
+			expect(settings.get("github.cache.enabled")).toBe(false);
 		});
 
 		it("lets project settings override the user default", async () => {
-			await writeSettings({ irc: { sidebar: { enabled: true } } });
+			await writeSettings({ github: { cache: { enabled: true } } });
 			await Bun.write(
 				path.join(getProjectAgentDir(projectDir), "settings.json"),
-				JSON.stringify({ irc: { sidebar: { enabled: false } } }),
+				JSON.stringify({ github: { cache: { enabled: false } } }),
 			);
 
 			const settings = await Settings.init({ cwd: projectDir, agentDir });
-			expect(settings.get("irc.sidebar.enabled")).toBe(false);
+			expect(settings.get("github.cache.enabled")).toBe(false);
 		});
 
 		it("falls back without overwriting a corrupt project value", async () => {
-			await writeSettings({ irc: { sidebar: { enabled: false } } });
+			await writeSettings({ github: { cache: { enabled: false } } });
 			const projectSettingsPath = path.join(getProjectAgentDir(projectDir), "settings.json");
-			await Bun.write(projectSettingsPath, '{"irc":{"sidebar":{"enabled":');
+			await Bun.write(projectSettingsPath, '{"github":{"cache":{"enabled":');
 
 			const settings = await Settings.init({ cwd: projectDir, agentDir });
-			expect(settings.get("irc.sidebar.enabled")).toBe(false);
-			expect(await Bun.file(projectSettingsPath).text()).toBe('{"irc":{"sidebar":{"enabled":');
+			expect(settings.get("github.cache.enabled")).toBe(false);
+			expect(await Bun.file(projectSettingsPath).text()).toBe('{"github":{"cache":{"enabled":');
 		});
 
 		it("keeps the generated JSON schema default in sync with the settings source", async () => {
 			const schema = JSON.parse(
 				await Bun.file(new URL("../../../schemas/config.schema.json", import.meta.url)).text(),
 			);
-			const sidebarDefault = schema?.properties?.irc?.properties?.sidebar?.properties?.enabled?.default;
-			expect(sidebarDefault).toBe(true);
+			const cacheDefault = schema?.properties?.github?.properties?.cache?.properties?.enabled?.default;
+			expect(cacheDefault).toBe(true);
 		});
 	});
 	describe("causally ordered atomic persistence", () => {
@@ -1271,6 +1271,37 @@ describe("Settings", () => {
 			await settings.close();
 		}
 	});
+
+	for (const outcome of ["commit failure", "explicit rollback"]) {
+		it(`restores explicit model role removals after config reload ${outcome}`, async () => {
+			await writeSettings({ configSchemaVersion: 2 });
+			const settings = await Settings.loadReadonly({ cwd: projectDir, agentDir });
+			try {
+				settings.override("modelRoles", { plan: "anthropic/claude-opus-4-5" });
+				const publication = settings.override("modelRoles", {}, Symbol(), {
+					claimedKeys: [],
+					claimOmissions: true,
+				});
+				settings.override("modelRoles", {}, Symbol(), { claimedKeys: ["plan"] });
+				await writeSettings({ configSchemaVersion: 2, display: { tabWidth: 7 } });
+				const candidate = await stageConfigReload(settings);
+				const commitSync = () => {
+					settings.overrideModelRoles({ plan: "openai/gpt-5.2-codex" });
+					expect(settings.getModelRole("plan")).toBe("openai/gpt-5.2-codex");
+					if (outcome === "commit failure") throw new Error("model commit rejected");
+				};
+				if (outcome === "commit failure") {
+					expect(() => settings.publishGlobalConfigReload(candidate, commitSync)).toThrow("model commit rejected");
+				} else {
+					settings.publishGlobalConfigReload(candidate, commitSync).rollback();
+				}
+				expect(settings.getOverride("modelRoles")).toEqual({});
+				expect(settings.rollbackOverrideReplacement("modelRoles", publication).removedKeys?.has("plan")).toBe(true);
+			} finally {
+				await settings.close();
+			}
+		});
+	}
 
 	it("rejects deletion of a previously accepted global config", async () => {
 		await writeSettings({ configSchemaVersion: 2, display: { tabWidth: 5 } });

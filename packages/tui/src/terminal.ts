@@ -4,6 +4,13 @@ import type { reassertRawTty as reassertRawTtyFn } from "@gajae-code/natives";
 import { $env, $flag, $pickenv } from "@gajae-code/utils";
 import { setKittyProtocolActive } from "./keys";
 import { StdinBuffer } from "./stdin-buffer";
+import {
+	detectTerminalId,
+	isPaseoEmbedder,
+	isUnderPsmux,
+	isUnderTerminalMultiplexer,
+	isUnderTmux,
+} from "./terminal-capabilities";
 import { flushTerminalOutput, terminalWriterIsDead, writeTerminalOutput } from "./terminal-writer";
 
 type NativeReassertRawTty = typeof reassertRawTtyFn;
@@ -166,6 +173,12 @@ export interface Terminal {
 	// True for the real process stdin/stdout terminal (not virtual test terminals).
 	readonly isProcessTerminal?: boolean;
 
+	// A missing profile does not mean cells were clipped. Only adapters
+	// that know their backend discards the right edge should specify clip.
+	readonly resizeReflow?: "all" | "except-cursor" | "clip";
+	// Vertical retention is independent of wrapping. Unspecified hosts track the cursor.
+	readonly resizeAnchor?: "top" | "bottom";
+
 	// Get terminal dimensions
 	get columns(): number;
 	get rows(): number;
@@ -313,10 +326,28 @@ function unsubscribeFromStdinErrors(subscriber: (err: Error) => void): void {
 type Osc11QuerySource = "startup" | "poll" | "mode2031";
 type Osc11QueuedSource = Exclude<Osc11QuerySource, "startup">;
 
+function detectResizeReflow(): Terminal["resizeReflow"] {
+	// A multiplexer owns the pane's history and can reflow independently
+	// of the outer host. Never inherit its cursor-line exception.
+	if (isUnderTmux()) return "all";
+	if (isUnderTerminalMultiplexer()) return undefined;
+	if (isAppleTerminal() || $env.TERM_PROGRAM === "herdr") return "all";
+	const id = detectTerminalId();
+	if (isPaseoEmbedder() || id === "vscode") return "except-cursor";
+	if (id === "base" || id === "trueColor") return undefined;
+	return "all";
+}
+
 /**
  * Real terminal using process.stdin/stdout
  */
 export class ProcessTerminal implements Terminal {
+	readonly resizeReflow: Terminal["resizeReflow"] = detectResizeReflow();
+	readonly resizeAnchor: Terminal["resizeAnchor"] = isUnderPsmux()
+		? "top"
+		: $env.TERM_PROGRAM === "herdr" && !isUnderTerminalMultiplexer()
+			? "bottom"
+			: undefined;
 	#wasRaw = false;
 	#inputHandler?: (data: string) => void;
 	#resizeHandler?: () => void;
@@ -353,7 +384,7 @@ export class ProcessTerminal implements Terminal {
 	#mode2031DebounceTimer?: Timer;
 	#progressTimer?: ReturnType<typeof setInterval>;
 	#mouseEnabled = false;
-	#started = false;
+	#started: boolean | undefined; // undefined before the first start; false after stop().
 
 	get isProcessTerminal(): boolean {
 		return true;
@@ -390,6 +421,7 @@ export class ProcessTerminal implements Terminal {
 	start(onInput: (data: string) => void, onResize: () => void): void {
 		this.#inputHandler = onInput;
 		this.#resizeHandler = onResize;
+		const restarting = this.#started === false;
 		this.#started = true;
 
 		// Register for emergency cleanup
@@ -420,7 +452,18 @@ export class ProcessTerminal implements Terminal {
 				: "\x1b[?1000l\x1b[?1002l\x1b[?1006l\x1b[?1007l",
 		);
 
-		// Set up resize handler immediately
+		// On Windows Bun's getWindowSize() still returns the pre-suspend
+		// dimensions until the queued console resize event runs. Refresh the
+		// TTY cache before attaching our listener or painting the first frame.
+		if (
+			restarting &&
+			process.platform === "win32" &&
+			process.stdout.isTTY &&
+			"_refreshSize" in process.stdout &&
+			typeof process.stdout._refreshSize === "function"
+		) {
+			process.stdout._refreshSize();
+		}
 		process.stdout.on("resize", this.#resizeHandler);
 		if (this.#stdoutErrorHandlerCleanupTimer) {
 			clearTimeout(this.#stdoutErrorHandlerCleanupTimer);

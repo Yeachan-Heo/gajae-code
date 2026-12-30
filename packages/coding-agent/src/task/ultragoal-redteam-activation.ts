@@ -26,10 +26,6 @@ const EXECUTOR_QA_EVIDENCE =
 /** Common Ultragoal skill spawn phrasing: "executor QA/red-team lane". */
 const EXECUTOR_QA_LANE = /\bexecutor\b[\s\S]{0,48}\b(?:qa|red[-\s]?team)\s+lane\b/i;
 
-export function isExecutorExecutionMode(value: unknown): value is ExecutorExecutionMode {
-	return value === "default" || value === "ultragoal-red-team";
-}
-
 /**
  * Parse a caller-supplied mode. Unknown values fail closed to `undefined`
  * so the assignment heuristic (or default off) still applies — never invent on.

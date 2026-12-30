@@ -25,6 +25,8 @@ import {
 
 export { resolveModelProfileName } from "./model-profile-contract";
 
+import { modelProfileMaterializationTranscriptIdentity } from "./model-profile-materialization-evidence";
+
 import {
 	buildDurableModelProfileRoleWritePatch,
 	type ConfiguredModelChainEntryLike,
@@ -65,7 +67,7 @@ import {
 	splitSelectorThinkingSuffix,
 } from "./model-resolver";
 import { type ModelSelectorValue, normalizeModelSelectorValue } from "./model-selector-value";
-import type { Settings, SettingsAtomicPatch } from "./settings";
+import { publishRoleOverrideMap, type Settings, type SettingsAtomicPatch } from "./settings";
 
 type UserCanonicalVariantSelection = {
 	revision: number;
@@ -79,6 +81,7 @@ type ModelProfileActivationSession = Pick<
 	credentialSessionId?: string;
 	sessionManager?: {
 		getSessionId?: () => string;
+		getSessionFile?: () => string | undefined;
 		getBranch?: () => readonly ConfiguredModelChainEntryLike[];
 		getModelProfileMaterializationKey?: () => string | undefined;
 		getModelProfileMaterializationTranscriptIdentity?: () => string | undefined;
@@ -108,6 +111,7 @@ type ModelProfileActivationSession = Pick<
 		},
 		manual?: { modelRoles: readonly string[]; agentModelOverrides: readonly string[] },
 		configuredDefaultChain?: readonly string[],
+		ownership?: ProfileInstalledOverrideOwnership,
 	) => void;
 	/** Drop the recorded profile-installed override keys (e.g. after materialization). */
 	clearProfileInstalledOverrides?: () => void;
@@ -159,14 +163,23 @@ type ConfiguredModelChainState = {
 	origin: string;
 	identity?: string;
 	explicitHead: boolean;
+	preserveGlobalProfile?: true;
+};
+
+export type PublishedOverrideSnapshot = {
+	override: Readonly<Record<string, ModelSelectorValue>> | undefined;
+	revision: symbol;
+	previousReplacement: symbol | undefined;
+	previousRemovedKeys?: ReadonlySet<string>;
+	entryRevisions: ReadonlyMap<string, symbol>;
 };
 
 type PublishedModelProfileActivationState = {
+	modelRolesPublication: PublishedOverrideSnapshot | undefined;
+	agentModelOverridesPublication: PublishedOverrideSnapshot | undefined;
 	model: Model<Api> | undefined;
 	thinkingLevel: ThinkingLevel | undefined;
 	thinkingIntentRevision: number | undefined;
-	modelRolesOverride: Readonly<Record<string, ModelSelectorValue>> | undefined;
-	agentModelOverridesOverride: Readonly<Record<string, ModelSelectorValue>> | undefined;
 	defaultChainState: ConfiguredModelChainState | undefined;
 	defaultFallbackRuntimeState: DefaultFallbackRuntimeState | undefined;
 	activeModelProfile: string | undefined;
@@ -221,6 +234,13 @@ export interface PrepareModelProfileActivationOptions {
 	signal?: AbortSignal;
 	profileName: string;
 }
+export interface ProfileInstalledOverrideOwnership {
+	modelRolesOverrideRevision?: symbol;
+	agentModelOverridesOverrideRevision?: symbol;
+	modelRoleEntryRevisions?: ReadonlyMap<string, symbol>;
+	agentModelOverrideEntryRevisions?: ReadonlyMap<string, symbol>;
+}
+
 export interface ApplyModelProfileActivationOptions {
 	persistDefault?: boolean;
 	thinkingLevelOverride?: ThinkingLevel;
@@ -246,6 +266,9 @@ export interface PreparedModelProfileActivation {
 		| "get"
 		| "getGlobal"
 		| "getOverride"
+		| "getOverrideEntryRevisions"
+		| "rollbackOverrideReplacement"
+		| "getOverrideRevision"
 		| "override"
 		| "set"
 		| "unset"
@@ -276,6 +299,10 @@ export interface PreparedModelProfileActivation {
 	previousPersistedAgentModelOverrides: Record<string, ModelSelectorValue> | undefined;
 	previousModelRolesOverride: Record<string, ModelSelectorValue> | undefined;
 	previousAgentModelOverridesOverride: Record<string, ModelSelectorValue> | undefined;
+	previousModelRolesOverrideRevision: symbol | undefined;
+	previousAgentModelOverridesOverrideRevision: symbol | undefined;
+	previousModelRoleEntryRevisions: ReadonlyMap<string, symbol>;
+	previousAgentModelOverrideEntryRevisions: ReadonlyMap<string, symbol>;
 	previousDefaultProfileOverride: string | undefined;
 	previousPersistedDefaultProfile: string | undefined;
 	baseAgentModelOverrides: Record<string, ModelSelectorValue>;
@@ -296,6 +323,7 @@ export interface PreparedModelProfileActivation {
 	previousDefaultFallbackRuntimeState: DefaultFallbackRuntimeState | undefined;
 	defaultModel: Model<Api> | undefined;
 	defaultThinkingLevel: ThinkingLevel | undefined;
+	defaultExplicitThinkingLevel: boolean;
 	/** Full configured default fallback chain with resolvable entries clamped. */
 	defaultChain: readonly string[];
 	/** Index of the authenticated default-chain entry selected for activation. */
@@ -893,6 +921,9 @@ async function commitMaterializedProfileAssignments(
 	);
 	const sessionId = options.session.sessionId;
 	const materializationSessionId = options.session.sessionManager?.getSessionId?.() ?? sessionId;
+	const materializationTranscriptIdentity = modelProfileMaterializationTranscriptIdentity(
+		options.session.sessionManager?.getSessionFile?.(),
+	);
 	const previousModel = options.session.model;
 	const previousThinking = options.session.thinkingLevel;
 	const previousActiveProfile = options.session.getActiveModelProfile?.();
@@ -962,8 +993,7 @@ async function commitMaterializedProfileAssignments(
 						writesChain && previousChain
 							? createModelProfileMaterializationReceiptDigest({
 									sessionId: materializationSessionId,
-									transcriptIdentity:
-										options.session.sessionManager?.getModelProfileMaterializationTranscriptIdentity?.(),
+									transcriptIdentity: materializationTranscriptIdentity,
 									previousChainEntryId,
 									ownershipVersion: observed.version + 1,
 									previousChain,
@@ -1014,15 +1044,17 @@ async function commitMaterializedProfileAssignments(
 			}
 			const current = options.settings.getOverride(path);
 			if (!current) return;
+			const owned = installedKeys(path);
+			const claimedKeys = new Set(owned);
 			const remaining: Record<string, ModelSelectorValue> = { ...current };
-			for (const role of installedKeys(path)) delete remaining[role];
+			for (const role of owned) delete remaining[role];
 			for (const role of assigned) {
 				if (!Object.hasOwn(remaining, role)) continue;
+				claimedKeys.add(role);
 				if (Object.hasOwn(nextDurable, role)) remaining[role] = nextDurable[role];
 				else delete remaining[role];
 			}
-			if (Object.keys(remaining).length > 0) options.settings.override(path, remaining);
-			else options.settings.clearOverride(path);
+			publishRoleOverrideMap(options.settings, path, remaining, [...claimedKeys]);
 		};
 		publishRuntimeRoles("modelRoles", committedModelRoles, assignedRoles.modelRoles);
 		publishRuntimeRoles("task.agentModelOverrides", committedAgentModelOverrides, assignedRoles.agentModelOverrides);
@@ -1124,16 +1156,16 @@ export async function commitModelAssignments(
 		const { settingsPath } = GJC_MODEL_ASSIGNMENT_TARGETS[role];
 		const overrides = settings.getOverride(settingsPath);
 		if (overrides && (settingsPath !== "modelRoles" || Object.hasOwn(overrides, role))) {
-			settings.override(settingsPath, { ...overrides, [role]: selector });
+			settings.override(settingsPath, { ...overrides, [role]: selector }, Symbol(), { claimedKeys: [role] });
 		}
 	}
 	for (const role of clearRoles) {
 		const { settingsPath } = GJC_MODEL_ASSIGNMENT_TARGETS[role];
 		const overrides = settings.getOverride(settingsPath);
-		if (!overrides || (settingsPath === "modelRoles" && !Object.hasOwn(overrides, role))) continue;
+		if (!overrides) continue;
 		const next = { ...overrides };
 		delete next[role];
-		settings.override(settingsPath, next);
+		settings.override(settingsPath, next, Symbol(), { claimedKeys: [role] });
 	}
 }
 
@@ -2656,6 +2688,10 @@ export async function prepareModelProfileActivation(
 			previousPersistedAgentModelOverrides: applySettings.getGlobal("task.agentModelOverrides"),
 			previousModelRolesOverride: applySettings.getOverride("modelRoles"),
 			previousAgentModelOverridesOverride: applySettings.getOverride("task.agentModelOverrides"),
+			previousModelRolesOverrideRevision: applySettings.getOverrideRevision("modelRoles"),
+			previousAgentModelOverridesOverrideRevision: applySettings.getOverrideRevision("task.agentModelOverrides"),
+			previousModelRoleEntryRevisions: applySettings.getOverrideEntryRevisions("modelRoles"),
+			previousAgentModelOverrideEntryRevisions: applySettings.getOverrideEntryRevisions("task.agentModelOverrides"),
 			previousDefaultProfileOverride: applySettings.getOverride("modelProfile.default"),
 			previousPersistedDefaultProfile: applySettings.getGlobal("modelProfile.default"),
 			previousDefaultChain: options.session.getConfiguredModelChain("default"),
@@ -2671,6 +2707,7 @@ export async function prepareModelProfileActivation(
 
 			defaultModel,
 			defaultThinkingLevel,
+			defaultExplicitThinkingLevel: defaultResolution.explicitThinkingLevel,
 			defaultActiveIndex,
 			defaultResolutionSkips,
 			defaultChain,
@@ -2757,13 +2794,86 @@ function sameSerializedValue(left: unknown, right: unknown): boolean {
 	return JSON.stringify(left) === JSON.stringify(right);
 }
 
-function restoreConcurrentProfileOverrides(
+export function snapshotOverridePublication(publication: {
+	revision: symbol;
+	previousReplacement: symbol | undefined;
+	previousRemovedKeys?: ReadonlySet<string>;
+	value: unknown;
+	entryRevisions: ReadonlyMap<string, symbol>;
+}): PublishedOverrideSnapshot {
+	return {
+		override: publication.value as Readonly<Record<string, ModelSelectorValue>> | undefined,
+		revision: publication.revision,
+		previousReplacement: publication.previousReplacement,
+		previousRemovedKeys: publication.previousRemovedKeys,
+		entryRevisions: publication.entryRevisions,
+	};
+}
+
+function preservedOverrideEntryRevisions(
+	override: Readonly<Record<string, ModelSelectorValue>> | undefined,
+	previousEntryRevisions: ReadonlyMap<string, symbol>,
+): ReadonlyMap<string, symbol> | undefined {
+	if (override === undefined) return undefined;
+	const entryRevisions = new Map<string, symbol>();
+	for (const key of Object.keys(override)) {
+		entryRevisions.set(key, previousEntryRevisions.get(key) ?? Symbol());
+	}
+	return entryRevisions;
+}
+
+export function overrideOwnershipMatches(
+	desired: Readonly<Record<string, ModelSelectorValue>> | undefined,
+	desiredEntryRevisions: ReadonlyMap<string, symbol> | undefined,
+	current: Readonly<Record<string, ModelSelectorValue>> | undefined,
+	currentEntryRevisions: ReadonlyMap<string, symbol>,
+): boolean {
+	if (!util.isDeepStrictEqual(desired, current)) return false;
+	if (desired === undefined) return true;
+	const keys = Object.keys(desired);
+	if (desiredEntryRevisions === undefined || currentEntryRevisions.size !== keys.length) return false;
+	for (const key of keys) {
+		if (desiredEntryRevisions.get(key) !== currentEntryRevisions.get(key)) return false;
+	}
+	return true;
+}
+
+export function restoredOverrideMatchesPrevious(
+	restored: {
+		override: Readonly<Record<string, ModelSelectorValue>> | undefined;
+		entryRevisions: ReadonlyMap<string, symbol> | undefined;
+	},
+	previous: Readonly<Record<string, ModelSelectorValue>> | undefined,
+	previousEntryRevisions: ReadonlyMap<string, symbol>,
+): boolean {
+	if (!util.isDeepStrictEqual(restored.override, previous)) return false;
+	if (previous === undefined) return true;
+	if (restored.entryRevisions === undefined) return false;
+	const keys = Object.keys(previous);
+	if (restored.entryRevisions.size !== keys.length) return false;
+	for (const key of keys) {
+		const previousToken = previousEntryRevisions.get(key);
+		if (previousToken !== undefined && restored.entryRevisions.get(key) !== previousToken) return false;
+	}
+	return true;
+}
+
+export function restoreConcurrentProfileOverrides(
 	previous: Readonly<Record<string, ModelSelectorValue>> | undefined,
 	activated: Readonly<Record<string, ModelSelectorValue>> | undefined,
 	current: Readonly<Record<string, ModelSelectorValue>> | undefined,
-): Readonly<Record<string, ModelSelectorValue>> | undefined {
-	if (sameSerializedValue(current, activated)) return previous;
-	const restored = { ...(previous ?? {}) };
+	previousEntryRevisions: ReadonlyMap<string, symbol> = new Map(),
+	currentEntryRevisions: ReadonlyMap<string, symbol> = new Map(),
+	activatedEntryRevisions?: ReadonlyMap<string, symbol>,
+	{ ownsOmissions, removedKeys }: { ownsOmissions: boolean; removedKeys?: ReadonlySet<string> } = {
+		ownsOmissions: true,
+	},
+): {
+	override: Readonly<Record<string, ModelSelectorValue>> | undefined;
+	entryRevisions: ReadonlyMap<string, symbol> | undefined;
+} {
+	const restored: Record<string, ModelSelectorValue> = {};
+	const entryRevisions = new Map<string, symbol>();
 	const keys = new Set([
 		...Object.keys(previous ?? {}),
 		...Object.keys(activated ?? {}),
@@ -2772,23 +2882,194 @@ function restoreConcurrentProfileOverrides(
 	for (const key of keys) {
 		const wasActivated = activated !== undefined && Object.hasOwn(activated, key);
 		const isCurrent = current !== undefined && Object.hasOwn(current, key);
-		if (wasActivated === isCurrent && sameSerializedValue(activated?.[key], current?.[key])) continue;
-		const currentValue = current?.[key];
-		if (isCurrent && currentValue !== undefined) restored[key] = currentValue;
-		else delete restored[key];
+		const activatedToken = activatedEntryRevisions?.get(key);
+		const currentToken = currentEntryRevisions.get(key);
+		const ownedByActivation =
+			isCurrent &&
+			wasActivated &&
+			(activatedEntryRevisions === undefined
+				? sameSerializedValue(activated?.[key], current?.[key])
+				: activatedToken !== undefined && currentToken === activatedToken);
+		if (ownedByActivation) {
+			if (previous !== undefined && Object.hasOwn(previous, key)) {
+				restored[key] = previous[key]!;
+				entryRevisions.set(key, previousEntryRevisions.get(key) ?? Symbol());
+			}
+			continue;
+		}
+		if (isCurrent) {
+			restored[key] = current![key]!;
+			entryRevisions.set(key, currentToken ?? Symbol());
+			continue;
+		}
+		if (
+			ownsOmissions &&
+			!removedKeys?.has(key) &&
+			!wasActivated &&
+			previous !== undefined &&
+			Object.hasOwn(previous, key)
+		) {
+			restored[key] = previous[key]!;
+			entryRevisions.set(key, previousEntryRevisions.get(key) ?? Symbol());
+		}
 	}
-	return Object.keys(restored).length > 0 || previous !== undefined ? restored : undefined;
+	const baseline = ownsOmissions ? previous : current;
+	const override = Object.keys(restored).length > 0 || baseline !== undefined ? restored : undefined;
+	return { override, entryRevisions: override === undefined ? undefined : entryRevisions };
+}
+
+type ProfileOverrideRollback = {
+	publication: PublishedOverrideSnapshot;
+	previous: Readonly<Record<string, ModelSelectorValue>> | undefined;
+	previousEntryRevisions: ReadonlyMap<string, symbol>;
+};
+
+// A newer publication may still roll back to a cancelled predecessor. Keep its undo data
+// only while that predecessor's unique replacement token is reachable, never the session.
+const cancelledProfileOverrides = new WeakMap<symbol, ProfileOverrideRollback>();
+
+export function rollbackProfilePublication(
+	settings: Pick<Settings, "rollbackOverrideReplacement">,
+	path: "modelRoles" | "task.agentModelOverrides",
+	publication: PublishedOverrideSnapshot | undefined,
+	previous: Readonly<Record<string, ModelSelectorValue>> | undefined,
+	previousEntryRevisions: ReadonlyMap<string, symbol>,
+	current: Readonly<Record<string, ModelSelectorValue>> | undefined,
+	currentEntryRevisions: ReadonlyMap<string, symbol>,
+) {
+	if (!publication) return { override: current, entryRevisions: currentEntryRevisions };
+	let undo: ProfileOverrideRollback = { publication, previous, previousEntryRevisions };
+	for (;;) {
+		const { revision, previousReplacement, override, entryRevisions } = undo.publication;
+		const ownership = settings.rollbackOverrideReplacement(path, undo.publication);
+		if (!ownership.ownsOmissions) {
+			// The successor owns its entire snapshot, including inherited entries.
+			cancelledProfileOverrides.set(revision, undo);
+			return { override: current, entryRevisions: currentEntryRevisions };
+		}
+		const restored = restoreConcurrentProfileOverrides(
+			undo.previous,
+			override,
+			current,
+			undo.previousEntryRevisions,
+			currentEntryRevisions,
+			entryRevisions,
+			ownership,
+		);
+		// Fold cancelled predecessors into the same write so listeners never observe a cancelled profile.
+		const predecessor = previousReplacement && cancelledProfileOverrides.get(previousReplacement);
+		if (!predecessor) return restored;
+		cancelledProfileOverrides.delete(predecessor.publication.revision);
+		undo = predecessor;
+		current = restored.override;
+		currentEntryRevisions = restored.entryRevisions ?? new Map();
+	}
+}
+
+// The installed-role baseline belongs to one session, unlike the shared Settings maps.
+// Only a matching installed snapshot can link two publications of that session.
+const cancelledProfileInstallations = new WeakMap<
+	symbol,
+	{
+		published: AgentSessionProfileInstalledOverrideState;
+		previous: AgentSessionProfileInstalledOverrideState;
+	}
+>();
+
+function rollbackProfileInstallation(
+	prepared: PreparedModelProfileActivation,
+	markerMatches: boolean,
+): AgentSessionProfileInstalledOverrideState | undefined {
+	let previous = prepared.previousProfileInstalledOverrideState;
+	if (!previous) return undefined;
+	const publication = prepared.publishedState;
+	if (!publication) return markerMatches ? previous : undefined;
+	const published = publication.profileInstalledOverrideState;
+	const revision = publication.modelRolesPublication?.revision;
+	const tracked = revision !== undefined && published?.modelRolesOverrideRevision === revision;
+	const current = prepared.session.getProfileInstalledOverrideState?.();
+	if (!util.isDeepStrictEqual(current, published)) {
+		if (tracked && current?.modelRolesOverrideRevision !== revision) {
+			cancelledProfileInstallations.set(revision, { published, previous });
+		}
+		return undefined;
+	}
+	if (!tracked && !markerMatches) return undefined;
+	while (previous.modelRolesOverrideRevision) {
+		const predecessor = cancelledProfileInstallations.get(previous.modelRolesOverrideRevision);
+		if (!predecessor || !util.isDeepStrictEqual(previous, predecessor.published)) break;
+		cancelledProfileInstallations.delete(previous.modelRolesOverrideRevision);
+		previous = predecessor.previous;
+	}
+	return previous;
+}
+
+// A shared role becomes visible to sibling sessions inside Settings.override(),
+// before delegation sync and before installation is confirmed. Bind provenance
+// to the entry token up front, independently of authority to undo the write.
+interface ProfileAgentRoute {
+	profile: string;
+	baselineRevision?: symbol;
+}
+const profileAgentRoutes = new WeakMap<symbol, ProfileAgentRoute>();
+
+export function profileAgentRoute(revision: symbol | undefined): ProfileAgentRoute | undefined {
+	return revision === undefined ? undefined : profileAgentRoutes.get(revision);
+}
+
+export function publishProfileAgentOverrides(
+	prepared: PreparedModelProfileActivation,
+	revision = Symbol(),
+	claimOmissions = true,
+) {
+	const claimedKeys = Object.keys(prepared.agentModelOverrides);
+	const entryRevisions = new Map<string, symbol>();
+	for (const role of claimedKeys) {
+		const token = Symbol();
+		entryRevisions.set(role, token);
+		const previous = prepared.previousAgentModelOverrideEntryRevisions.get(role);
+		const installed = prepared.previousProfileInstalledOverrideState;
+		const baseline = prepared.baseAgentModelOverrides[role];
+		let baselineRevision: symbol | undefined;
+		if (baseline !== undefined) {
+			if (
+				installed?.agentModelOverrides.has(role) &&
+				selectorValuesEqual(baseline, installed.agentModelOverrides.get(role))
+			) {
+				// Reapplying our own route keeps the original baseline, not our last publication.
+				baselineRevision = profileAgentRoute(
+					installed.installedAgentModelOverrideEntryRevisions?.get(role),
+				)?.baselineRevision;
+			} else if (
+				profileAgentRoute(previous) &&
+				selectorValuesEqual(baseline, prepared.previousAgentModelOverridesOverride?.[role])
+			) {
+				baselineRevision = previous;
+			}
+		}
+		profileAgentRoutes.set(token, { profile: prepared.profileName, baselineRevision });
+	}
+	return prepared.settings.override(
+		"task.agentModelOverrides",
+		{ ...prepared.baseAgentModelOverrides, ...prepared.agentModelOverrides },
+		revision,
+		{ claimedKeys, claimOmissions, entryRevisions },
+	);
 }
 
 function capturePublishedModelProfileActivationState(
 	prepared: PreparedModelProfileActivation,
+	publishedOverrides: {
+		modelRoles?: PublishedOverrideSnapshot;
+		agentModelOverrides?: PublishedOverrideSnapshot;
+	} = {},
 ): PublishedModelProfileActivationState {
 	return {
+		modelRolesPublication: publishedOverrides.modelRoles,
+		agentModelOverridesPublication: publishedOverrides.agentModelOverrides,
 		model: prepared.session.model,
 		thinkingLevel: prepared.session.thinkingLevel,
 		thinkingIntentRevision: prepared.session.getThinkingLevelMutationRevision?.(),
-		modelRolesOverride: prepared.settings.getOverride("modelRoles"),
-		agentModelOverridesOverride: prepared.settings.getOverride("task.agentModelOverrides"),
 		defaultChainState: prepared.session.getConfiguredModelChainState?.("default"),
 		defaultFallbackRuntimeState: prepared.session.getDefaultFallbackRuntimeState?.(),
 		activeModelProfile: prepared.session.getActiveModelProfile?.(),
@@ -2879,14 +3160,18 @@ export function publishPreparedModelProfileActivation(
 		prepared.session.setThinkingLevel?.(options.thinkingLevelOverride);
 		prepared.thinkingLevelPublished = true;
 	}
-	prepared.settings.override("modelRoles", {
-		...prepared.baseModelRoles,
-		...prepared.modelRoles,
-	});
-	prepared.settings.override("task.agentModelOverrides", {
-		...prepared.baseAgentModelOverrides,
-		...prepared.agentModelOverrides,
-	});
+	const modelRolesPublication = prepared.settings.override(
+		"modelRoles",
+		{
+			...prepared.baseModelRoles,
+			...prepared.modelRoles,
+		},
+		Symbol(),
+		{ claimedKeys: Object.keys(prepared.modelRoles), claimOmissions: true },
+	);
+	const agentModelOverridesPublication = publishProfileAgentOverrides(prepared);
+	const publishedModelRoles = snapshotOverridePublication(modelRolesPublication);
+	const publishedAgentModelOverrides = snapshotOverridePublication(agentModelOverridesPublication);
 	prepared.session.setActiveModelProfile?.(prepared.profileName, true, prepared.projectSourcedDefault);
 	prepared.session.noteProfileInstalledOverrides?.(
 		Object.keys(prepared.modelRoles),
@@ -2899,8 +3184,21 @@ export function publishPreparedModelProfileActivation(
 			agentModelOverrides: [...prepared.manualAgentModelOverrides],
 		},
 		prepared.defaultChain,
+		{
+			...(publishedModelRoles.revision !== undefined
+				? { modelRolesOverrideRevision: publishedModelRoles.revision }
+				: {}),
+			...(publishedAgentModelOverrides.revision !== undefined
+				? { agentModelOverridesOverrideRevision: publishedAgentModelOverrides.revision }
+				: {}),
+			modelRoleEntryRevisions: publishedModelRoles.entryRevisions,
+			agentModelOverrideEntryRevisions: publishedAgentModelOverrides.entryRevisions,
+		},
 	);
-	prepared.publishedState = capturePublishedModelProfileActivationState(prepared);
+	prepared.publishedState = capturePublishedModelProfileActivationState(prepared, {
+		modelRoles: publishedModelRoles,
+		agentModelOverrides: publishedAgentModelOverrides,
+	});
 }
 
 /**
@@ -3097,8 +3395,8 @@ export async function applyPreparedModelProfileActivation(
 	let resumeDefaultChanged = false;
 	let activatedDefaultChainState: ConfiguredModelChainState | undefined;
 	let activatedFallbackRuntimeState: DefaultFallbackRuntimeState | undefined;
-	let activatedModelRolesOverride: unknown;
-	let activatedAgentModelOverridesOverride: unknown;
+	let activatedModelRolesPublication: PublishedOverrideSnapshot | undefined;
+	let activatedAgentModelOverridesPublication: PublishedOverrideSnapshot | undefined;
 	let activatedProfileInstalledOverrideState: AgentSessionProfileInstalledOverrideState | undefined;
 	let activatedResumeDefaultModel: string | undefined;
 
@@ -3170,18 +3468,20 @@ export async function applyPreparedModelProfileActivation(
 		}
 		if (!options.deferRuntimePublication) {
 			activationStage = "model role overrides";
-			prepared.settings.override("modelRoles", {
-				...prepared.baseModelRoles,
-				...prepared.modelRoles,
-			});
-			activatedModelRolesOverride = prepared.settings.getOverride("modelRoles");
+			const modelRolesPublication = prepared.settings.override(
+				"modelRoles",
+				{
+					...prepared.baseModelRoles,
+					...prepared.modelRoles,
+				},
+				Symbol(),
+				{ claimedKeys: Object.keys(prepared.modelRoles), claimOmissions: true },
+			);
+			activatedModelRolesPublication = snapshotOverridePublication(modelRolesPublication);
 			modelRolesChanged = true;
 			activationStage = "agent role overrides";
-			prepared.settings.override("task.agentModelOverrides", {
-				...prepared.baseAgentModelOverrides,
-				...prepared.agentModelOverrides,
-			});
-			activatedAgentModelOverridesOverride = prepared.settings.getOverride("task.agentModelOverrides");
+			const agentModelOverridesPublication = publishProfileAgentOverrides(prepared);
+			activatedAgentModelOverridesPublication = snapshotOverridePublication(agentModelOverridesPublication);
 			overridesChanged = true;
 		}
 		if (options.isCurrent && !options.isCurrent()) throw new ModelProfileActivationSupersededError();
@@ -3200,6 +3500,20 @@ export async function applyPreparedModelProfileActivation(
 					agentModelOverrides: [...prepared.manualAgentModelOverrides],
 				},
 				prepared.defaultChain,
+				{
+					...(activatedModelRolesPublication?.revision !== undefined
+						? { modelRolesOverrideRevision: activatedModelRolesPublication.revision }
+						: {}),
+					...(activatedAgentModelOverridesPublication?.revision !== undefined
+						? { agentModelOverridesOverrideRevision: activatedAgentModelOverridesPublication.revision }
+						: {}),
+					...(activatedModelRolesPublication !== undefined
+						? { modelRoleEntryRevisions: activatedModelRolesPublication.entryRevisions }
+						: {}),
+					...(activatedAgentModelOverridesPublication !== undefined
+						? { agentModelOverrideEntryRevisions: activatedAgentModelOverridesPublication.entryRevisions }
+						: {}),
+				},
 			);
 			activatedProfileInstalledOverrideState = prepared.session.getProfileInstalledOverrideState?.();
 		}
@@ -3221,7 +3535,12 @@ export async function applyPreparedModelProfileActivation(
 			prepared.session.setThinkingLevel?.(options.thinkingLevelOverride);
 			prepared.thinkingLevelPublished = true;
 		}
-		prepared.publishedState = capturePublishedModelProfileActivationState(prepared);
+		prepared.publishedState = capturePublishedModelProfileActivationState(prepared, {
+			...(activatedModelRolesPublication ? { modelRoles: activatedModelRolesPublication } : {}),
+			...(activatedAgentModelOverridesPublication
+				? { agentModelOverrides: activatedAgentModelOverridesPublication }
+				: {}),
+		});
 		if (!options.deferRuntimePublication) {
 			options.onRuntimePublished?.();
 			activationStage = "session tool refresh";
@@ -3273,32 +3592,89 @@ export async function applyPreparedModelProfileActivation(
 				rollbackErrors.push({ stage, error: rollbackError });
 			}
 		};
-		if (
-			modelRolesChanged &&
-			identityIsCurrent() &&
-			(selectionIsCurrent() ||
-				sameSerializedValue(prepared.settings.getOverride("modelRoles"), activatedModelRolesOverride))
-		) {
-			restore("restore model role overrides", () =>
-				prepared.previousModelRolesOverride === undefined
-					? prepared.settings.clearOverride("modelRoles")
-					: prepared.settings.override("modelRoles", prepared.previousModelRolesOverride),
+		if (modelRolesChanged && identityIsCurrent()) {
+			const currentModelRoles = prepared.settings.getOverride("modelRoles");
+			const currentModelRoleEntryRevisions = prepared.settings.getOverrideEntryRevisions("modelRoles");
+			const restoredModelRoles = rollbackProfilePublication(
+				prepared.settings,
+				"modelRoles",
+				activatedModelRolesPublication,
+				prepared.previousModelRolesOverride,
+				prepared.previousModelRoleEntryRevisions,
+				currentModelRoles,
+				currentModelRoleEntryRevisions,
 			);
+			if (
+				!overrideOwnershipMatches(
+					restoredModelRoles.override,
+					restoredModelRoles.entryRevisions,
+					currentModelRoles,
+					currentModelRoleEntryRevisions,
+				)
+			) {
+				const restoredRevision = restoredOverrideMatchesPrevious(
+					restoredModelRoles,
+					prepared.previousModelRolesOverride,
+					prepared.previousModelRoleEntryRevisions,
+				)
+					? prepared.previousModelRolesOverrideRevision
+					: Symbol();
+				restore("restore model role overrides", () =>
+					restoredModelRoles.override === undefined
+						? prepared.settings.clearOverride("modelRoles", { preserveReplacement: true })
+						: prepared.settings.override("modelRoles", restoredModelRoles.override, restoredRevision, {
+								claimedKeys: Object.keys(restoredModelRoles.override),
+								...(restoredModelRoles.entryRevisions
+									? { entryRevisions: restoredModelRoles.entryRevisions }
+									: {}),
+							}),
+				);
+			}
 		}
-		if (
-			overridesChanged &&
-			identityIsCurrent() &&
-			(selectionIsCurrent() ||
-				sameSerializedValue(
-					prepared.settings.getOverride("task.agentModelOverrides"),
-					activatedAgentModelOverridesOverride,
-				))
-		) {
-			restore("restore agent role overrides", () =>
-				prepared.previousAgentModelOverridesOverride === undefined
-					? prepared.settings.clearOverride("task.agentModelOverrides")
-					: prepared.settings.override("task.agentModelOverrides", prepared.previousAgentModelOverridesOverride),
+		if (overridesChanged && identityIsCurrent()) {
+			const currentAgentModelOverrides = prepared.settings.getOverride("task.agentModelOverrides");
+			const currentAgentModelOverrideEntryRevisions =
+				prepared.settings.getOverrideEntryRevisions("task.agentModelOverrides");
+			const restoredAgentModelOverrides = rollbackProfilePublication(
+				prepared.settings,
+				"task.agentModelOverrides",
+				activatedAgentModelOverridesPublication,
+				prepared.previousAgentModelOverridesOverride,
+				prepared.previousAgentModelOverrideEntryRevisions,
+				currentAgentModelOverrides,
+				currentAgentModelOverrideEntryRevisions,
 			);
+			if (
+				!overrideOwnershipMatches(
+					restoredAgentModelOverrides.override,
+					restoredAgentModelOverrides.entryRevisions,
+					currentAgentModelOverrides,
+					currentAgentModelOverrideEntryRevisions,
+				)
+			) {
+				const restoredRevision = restoredOverrideMatchesPrevious(
+					restoredAgentModelOverrides,
+					prepared.previousAgentModelOverridesOverride,
+					prepared.previousAgentModelOverrideEntryRevisions,
+				)
+					? prepared.previousAgentModelOverridesOverrideRevision
+					: Symbol();
+				restore("restore agent role overrides", () =>
+					restoredAgentModelOverrides.override === undefined
+						? prepared.settings.clearOverride("task.agentModelOverrides", { preserveReplacement: true })
+						: prepared.settings.override(
+								"task.agentModelOverrides",
+								restoredAgentModelOverrides.override,
+								restoredRevision,
+								{
+									claimedKeys: Object.keys(restoredAgentModelOverrides.override),
+									...(restoredAgentModelOverrides.entryRevisions
+										? { entryRevisions: restoredAgentModelOverrides.entryRevisions }
+										: {}),
+								},
+							),
+				);
+			}
 		}
 		if (modelMutationStarted && selectionIsCurrent()) {
 			modelRollbackSelectionWasCurrent = selectionIsCurrent();
@@ -3346,6 +3722,7 @@ export async function applyPreparedModelProfileActivation(
 					previousChain?.origin ?? "rollback",
 					previousChain?.identity,
 					previousChain?.explicitHead ?? true,
+					previousChain?.preserveGlobalProfile,
 				),
 			);
 		}
@@ -3458,40 +3835,108 @@ export async function rollbackPreparedModelProfileActivation(
 					publishedState.activatedModelProfile,
 				));
 
+	// Role ownership follows publication tokens, not the displayed profile: a different
+	// profile may already be visible while both activations are still cancellable.
 	const currentModelRolesOverride = prepared.settings.getOverride("modelRoles");
-	const restoredModelRolesOverride =
-		publishedState && canRollbackPublishedProfile()
-			? restoreConcurrentProfileOverrides(
+	const currentModelRoleEntryRevisions = prepared.settings.getOverrideEntryRevisions("modelRoles");
+	const restoredModelRoles =
+		publishedState && sessionIsBound()
+			? rollbackProfilePublication(
+					prepared.settings,
+					"modelRoles",
+					publishedState.modelRolesPublication,
 					prepared.previousModelRolesOverride,
-					publishedState.modelRolesOverride,
+					prepared.previousModelRoleEntryRevisions,
 					currentModelRolesOverride,
+					currentModelRoleEntryRevisions,
 				)
 			: publishedState === undefined && selectionIsCurrent()
-				? prepared.previousModelRolesOverride
-				: currentModelRolesOverride;
-	if (!util.isDeepStrictEqual(restoredModelRolesOverride, currentModelRolesOverride)) {
+				? {
+						override: prepared.previousModelRolesOverride,
+						entryRevisions: preservedOverrideEntryRevisions(
+							prepared.previousModelRolesOverride,
+							prepared.previousModelRoleEntryRevisions,
+						),
+					}
+				: { override: currentModelRolesOverride, entryRevisions: currentModelRoleEntryRevisions };
+	if (
+		!overrideOwnershipMatches(
+			restoredModelRoles.override,
+			restoredModelRoles.entryRevisions,
+			currentModelRolesOverride,
+			currentModelRoleEntryRevisions,
+		)
+	) {
+		const restoredModelRolesOverride = restoredModelRoles.override;
+		const restoredRevision = restoredOverrideMatchesPrevious(
+			restoredModelRoles,
+			prepared.previousModelRolesOverride,
+			prepared.previousModelRoleEntryRevisions,
+		)
+			? (prepared.previousModelRolesOverrideRevision ?? Symbol())
+			: Symbol();
 		restore("restore model role overrides", () =>
 			restoredModelRolesOverride === undefined
-				? prepared.settings.clearOverride("modelRoles")
-				: prepared.settings.override("modelRoles", restoredModelRolesOverride),
+				? prepared.settings.clearOverride("modelRoles", { preserveReplacement: true })
+				: prepared.settings.override("modelRoles", restoredModelRolesOverride, restoredRevision, {
+						claimedKeys: Object.keys(restoredModelRolesOverride),
+						...(restoredModelRoles.entryRevisions ? { entryRevisions: restoredModelRoles.entryRevisions } : {}),
+					}),
 		);
 	}
 	const currentAgentModelOverridesOverride = prepared.settings.getOverride("task.agentModelOverrides");
-	const restoredAgentModelOverridesOverride =
-		publishedState && canRollbackPublishedProfile()
-			? restoreConcurrentProfileOverrides(
+	const currentAgentModelOverrideEntryRevisions =
+		prepared.settings.getOverrideEntryRevisions("task.agentModelOverrides");
+	const restoredAgentModelOverrides =
+		publishedState && sessionIsBound()
+			? rollbackProfilePublication(
+					prepared.settings,
+					"task.agentModelOverrides",
+					publishedState.agentModelOverridesPublication,
 					prepared.previousAgentModelOverridesOverride,
-					publishedState.agentModelOverridesOverride,
+					prepared.previousAgentModelOverrideEntryRevisions,
 					currentAgentModelOverridesOverride,
+					currentAgentModelOverrideEntryRevisions,
 				)
 			: publishedState === undefined && selectionIsCurrent()
-				? prepared.previousAgentModelOverridesOverride
-				: currentAgentModelOverridesOverride;
-	if (!util.isDeepStrictEqual(restoredAgentModelOverridesOverride, currentAgentModelOverridesOverride)) {
+				? {
+						override: prepared.previousAgentModelOverridesOverride,
+						entryRevisions: preservedOverrideEntryRevisions(
+							prepared.previousAgentModelOverridesOverride,
+							prepared.previousAgentModelOverrideEntryRevisions,
+						),
+					}
+				: { override: currentAgentModelOverridesOverride, entryRevisions: currentAgentModelOverrideEntryRevisions };
+	if (
+		!overrideOwnershipMatches(
+			restoredAgentModelOverrides.override,
+			restoredAgentModelOverrides.entryRevisions,
+			currentAgentModelOverridesOverride,
+			currentAgentModelOverrideEntryRevisions,
+		)
+	) {
+		const restoredAgentModelOverridesOverride = restoredAgentModelOverrides.override;
+		const restoredRevision = restoredOverrideMatchesPrevious(
+			restoredAgentModelOverrides,
+			prepared.previousAgentModelOverridesOverride,
+			prepared.previousAgentModelOverrideEntryRevisions,
+		)
+			? (prepared.previousAgentModelOverridesOverrideRevision ?? Symbol())
+			: Symbol();
 		restore("restore agent role overrides", () =>
 			restoredAgentModelOverridesOverride === undefined
-				? prepared.settings.clearOverride("task.agentModelOverrides")
-				: prepared.settings.override("task.agentModelOverrides", restoredAgentModelOverridesOverride),
+				? prepared.settings.clearOverride("task.agentModelOverrides", { preserveReplacement: true })
+				: prepared.settings.override(
+						"task.agentModelOverrides",
+						restoredAgentModelOverridesOverride,
+						restoredRevision,
+						{
+							claimedKeys: Object.keys(restoredAgentModelOverridesOverride),
+							...(restoredAgentModelOverrides.entryRevisions
+								? { entryRevisions: restoredAgentModelOverrides.entryRevisions }
+								: {}),
+						},
+					),
 		);
 	}
 	if (!options.preserveDefaultModelSelection) {
@@ -3562,6 +4007,7 @@ export async function rollbackPreparedModelProfileActivation(
 					previousChain?.origin ?? "rollback",
 					previousChain?.identity,
 					previousChain?.explicitHead ?? true,
+					previousChain?.preserveGlobalProfile,
 				),
 			);
 		}
@@ -3586,13 +4032,9 @@ export async function rollbackPreparedModelProfileActivation(
 			prepared.session.setThinkingLevel?.(prepared.previousThinkingLevel),
 		);
 	}
-	const shouldRestoreInstalledOverrides =
-		prepared.previousProfileInstalledOverrideState !== undefined &&
-		canRollbackPublishedProfile() &&
-		canRestorePublishedState(
-			prepared.session.getProfileInstalledOverrideState?.(),
-			publishedState?.profileInstalledOverrideState,
-		);
+	const restoredInstallation = sessionIsBound()
+		? rollbackProfileInstallation(prepared, canRollbackPublishedProfile())
+		: undefined;
 	// Check installed ownership before changing markers, but restore it afterwards:
 	// changing profile identity clears manual tracking in the marker setter.
 	if (
@@ -3608,9 +4050,9 @@ export async function rollbackPreparedModelProfileActivation(
 			),
 		);
 	}
-	if (shouldRestoreInstalledOverrides) {
+	if (restoredInstallation) {
 		restore("restore installed role tracking", () =>
-			prepared.session.restoreProfileInstalledOverrideState?.(prepared.previousProfileInstalledOverrideState!),
+			prepared.session.restoreProfileInstalledOverrideState?.(restoredInstallation),
 		);
 	}
 	restore("restore canonical model variant", () =>
@@ -3672,24 +4114,32 @@ export async function applyModelProfileRuntimeBindings(
 	const prepared = await prepareModelProfileActivation(options);
 	const previousModelRolesOverride = prepared.settings.getOverride("modelRoles");
 	const previousAgentModelOverridesOverride = prepared.settings.getOverride("task.agentModelOverrides");
+	const previousModelRolesOverrideRevision = prepared.settings.getOverrideRevision("modelRoles");
+	const previousAgentModelOverridesOverrideRevision =
+		prepared.settings.getOverrideRevision("task.agentModelOverrides");
+	const previousModelRoleEntryRevisions = prepared.settings.getOverrideEntryRevisions("modelRoles");
+	const previousAgentModelOverrideEntryRevisions =
+		prepared.settings.getOverrideEntryRevisions("task.agentModelOverrides");
 	const previousActiveModelProfile = prepared.session.getActiveModelProfile?.();
 	const previousActivatedModelProfile = prepared.session.getActivatedModelProfile?.();
 	const previousProfileInstalledOverrideState = prepared.session.getProfileInstalledOverrideState?.();
-	let activatedModelRolesOverride: Readonly<Record<string, ModelSelectorValue>> | undefined;
-	let activatedAgentModelOverridesOverride: Readonly<Record<string, ModelSelectorValue>> | undefined;
+	let activatedModelRolesPublication: PublishedOverrideSnapshot | undefined;
+	let activatedAgentModelOverridesPublication: PublishedOverrideSnapshot | undefined;
 	try {
 		if (isCurrent && !isCurrent()) return;
 		assertProfileSessionIdentity(prepared);
-		prepared.settings.override("modelRoles", {
-			...prepared.baseModelRoles,
-			...prepared.modelRoles,
-		});
-		activatedModelRolesOverride = prepared.settings.getOverride("modelRoles");
-		prepared.settings.override("task.agentModelOverrides", {
-			...prepared.baseAgentModelOverrides,
-			...prepared.agentModelOverrides,
-		});
-		activatedAgentModelOverridesOverride = prepared.settings.getOverride("task.agentModelOverrides");
+		activatedModelRolesPublication = snapshotOverridePublication(
+			prepared.settings.override(
+				"modelRoles",
+				{
+					...prepared.baseModelRoles,
+					...prepared.modelRoles,
+				},
+				Symbol(),
+				{ claimedKeys: Object.keys(prepared.modelRoles), claimOmissions: true },
+			),
+		);
+		activatedAgentModelOverridesPublication = snapshotOverridePublication(publishProfileAgentOverrides(prepared));
 		prepared.session.setActiveModelProfile?.(prepared.profileName, true, prepared.projectSourcedDefault);
 		try {
 			await prepared.session.syncEagerDelegation?.();
@@ -3701,21 +4151,82 @@ export async function applyModelProfileRuntimeBindings(
 		}
 		assertProfileSessionIdentity(prepared);
 		if (isCurrent && !isCurrent()) {
-			const restoredModelRolesOverride = restoreConcurrentProfileOverrides(
+			const currentModelRoles = prepared.settings.getOverride("modelRoles");
+			const currentModelRoleEntryRevisions = prepared.settings.getOverrideEntryRevisions("modelRoles");
+			const restoredModelRoles = rollbackProfilePublication(
+				prepared.settings,
+				"modelRoles",
+				activatedModelRolesPublication,
 				previousModelRolesOverride,
-				activatedModelRolesOverride,
-				prepared.settings.getOverride("modelRoles"),
+				previousModelRoleEntryRevisions,
+				currentModelRoles,
+				currentModelRoleEntryRevisions,
 			);
-			if (restoredModelRolesOverride === undefined) prepared.settings.clearOverride("modelRoles");
-			else prepared.settings.override("modelRoles", restoredModelRolesOverride);
-			const restoredAgentModelOverridesOverride = restoreConcurrentProfileOverrides(
+			if (
+				!overrideOwnershipMatches(
+					restoredModelRoles.override,
+					restoredModelRoles.entryRevisions,
+					currentModelRoles,
+					currentModelRoleEntryRevisions,
+				)
+			) {
+				const restoredRevision = restoredOverrideMatchesPrevious(
+					restoredModelRoles,
+					previousModelRolesOverride,
+					previousModelRoleEntryRevisions,
+				)
+					? (previousModelRolesOverrideRevision ?? Symbol())
+					: Symbol();
+				if (restoredModelRoles.override === undefined)
+					prepared.settings.clearOverride("modelRoles", { preserveReplacement: true });
+				else
+					prepared.settings.override("modelRoles", restoredModelRoles.override, restoredRevision, {
+						claimedKeys: Object.keys(restoredModelRoles.override),
+						...(restoredModelRoles.entryRevisions ? { entryRevisions: restoredModelRoles.entryRevisions } : {}),
+					});
+			}
+			const currentAgentModelOverrides = prepared.settings.getOverride("task.agentModelOverrides");
+			const currentAgentModelOverrideEntryRevisions =
+				prepared.settings.getOverrideEntryRevisions("task.agentModelOverrides");
+			const restoredAgentModelOverrides = rollbackProfilePublication(
+				prepared.settings,
+				"task.agentModelOverrides",
+				activatedAgentModelOverridesPublication,
 				previousAgentModelOverridesOverride,
-				activatedAgentModelOverridesOverride,
-				prepared.settings.getOverride("task.agentModelOverrides"),
+				previousAgentModelOverrideEntryRevisions,
+				currentAgentModelOverrides,
+				currentAgentModelOverrideEntryRevisions,
 			);
-			if (restoredAgentModelOverridesOverride === undefined)
-				prepared.settings.clearOverride("task.agentModelOverrides");
-			else prepared.settings.override("task.agentModelOverrides", restoredAgentModelOverridesOverride);
+			if (
+				!overrideOwnershipMatches(
+					restoredAgentModelOverrides.override,
+					restoredAgentModelOverrides.entryRevisions,
+					currentAgentModelOverrides,
+					currentAgentModelOverrideEntryRevisions,
+				)
+			) {
+				const restoredRevision = restoredOverrideMatchesPrevious(
+					restoredAgentModelOverrides,
+					previousAgentModelOverridesOverride,
+					previousAgentModelOverrideEntryRevisions,
+				)
+					? (previousAgentModelOverridesOverrideRevision ?? Symbol())
+					: Symbol();
+				if (restoredAgentModelOverrides.override === undefined)
+					prepared.settings.clearOverride("task.agentModelOverrides", { preserveReplacement: true });
+				else
+					prepared.settings.override(
+						"task.agentModelOverrides",
+						restoredAgentModelOverrides.override,
+						restoredRevision,
+						{
+							claimedKeys: Object.keys(restoredAgentModelOverrides.override),
+							...(restoredAgentModelOverrides.entryRevisions
+								? { entryRevisions: restoredAgentModelOverrides.entryRevisions }
+								: {}),
+						},
+					);
+			}
 			if (prepared.session.getActiveModelProfile?.() === prepared.profileName) {
 				prepared.session.setActiveModelProfile?.(
 					previousActiveModelProfile,
@@ -3739,7 +4250,8 @@ export async function applyModelProfileRuntimeBindings(
 		prepared.session.noteProfileInstalledOverrides?.(
 			Object.keys(prepared.modelRoles),
 			Object.keys(prepared.agentModelOverrides),
-			prepared.previousModel,
+			// A resumed session-only selection is not a global fallback for /new.
+			prepared.previousDefaultChainState?.preserveGlobalProfile ? undefined : prepared.previousModel,
 			{ modelRoles: prepared.baseModelRoles, agentModelOverrides: prepared.baseAgentModelOverrides },
 			{ modelRoles: prepared.modelRoles, agentModelOverrides: prepared.agentModelOverrides },
 			{
@@ -3747,6 +4259,20 @@ export async function applyModelProfileRuntimeBindings(
 				agentModelOverrides: [...prepared.manualAgentModelOverrides],
 			},
 			prepared.defaultChain,
+			{
+				...(activatedModelRolesPublication?.revision !== undefined
+					? { modelRolesOverrideRevision: activatedModelRolesPublication.revision }
+					: {}),
+				...(activatedAgentModelOverridesPublication?.revision !== undefined
+					? { agentModelOverridesOverrideRevision: activatedAgentModelOverridesPublication.revision }
+					: {}),
+				...(activatedModelRolesPublication !== undefined
+					? { modelRoleEntryRevisions: activatedModelRolesPublication.entryRevisions }
+					: {}),
+				...(activatedAgentModelOverridesPublication !== undefined
+					? { agentModelOverrideEntryRevisions: activatedAgentModelOverridesPublication.entryRevisions }
+					: {}),
+			},
 		);
 	} finally {
 		if (profileSessionIdentityIsCurrent(prepared)) {

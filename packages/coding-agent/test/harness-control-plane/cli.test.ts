@@ -4,6 +4,8 @@ import { lstat, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { harnessStateRoot } from "../../src/gjc-runtime/session-layout";
+import { callEndpoint } from "../../src/harness-control-plane/control-endpoint";
+import { RuntimeOwner } from "../../src/harness-control-plane/owner";
 import { acquireLease } from "../../src/harness-control-plane/session-lease";
 import {
 	appendEvent,
@@ -368,6 +370,105 @@ describe("gjc harness CLI (foundation)", () => {
 		}
 	});
 
+	it("does not promote an earlier completion over a pending command after owner loss", async () => {
+		await initCleanGitWorkspace();
+		const started = runHarness(["start", "--input", JSON.stringify({ harness: "gajae-code", workspace })]);
+		const sessionId = started.json.evidence.handle.sessionId as string;
+		const state = await readSessionState(root, sessionId);
+		if (!state) throw new Error("missing seeded state");
+		await writeSessionState(root, {
+			...state,
+			lifecycle: "submitted",
+			promptStartPending: true,
+			promptCommandId: "new",
+		});
+		await appendSignal(sessionId, 1, "completed");
+		const observed = runHarness(["observe", "--session", sessionId]);
+		expect(observed.code).toBe(0);
+		expect(observed.json.state.lifecycle).toBe("submitted");
+		expect(observed.json.evidence.completedOwnerExited).toBeUndefined();
+		expect(observed.json.evidence.observation.observedSignals).not.toContain("completed");
+		expect((await readSessionState(root, sessionId))?.lifecycle).toBe("submitted");
+	});
+
+	it("restores a legacy no-detach start as idle and accepts its first submit", async () => {
+		const started = runHarness(["start", "--input", JSON.stringify({ harness: "gajae-code", workspace })]);
+		expect(started.json.evidence.ownerRuntime).toBe("manual");
+		const sessionId = started.json.evidence.handle.sessionId as string;
+		const state = await readSessionState(root, sessionId);
+		if (!state) throw new Error("missing seeded state");
+		// Preserve the actual no-detach handles and remove only the newer idle marker.
+		delete state.promptCommandId;
+		await writeSessionState(root, state);
+		const owner = new RuntimeOwner({
+			root,
+			sessionId,
+			transport: {
+				getState: async () => ({ isStreaming: false, steeringQueueDepth: 0, followupQueueDepth: 0 }),
+				eventCursor: () => 0,
+				sendPrompt: async () => ({ commandId: "first", ack: true }),
+				waitForAgentStart: async () => ({ cursor: 1 }),
+				close: async () => {},
+			},
+		});
+		try {
+			const { socketPath } = await owner.start({ restore: true, tmuxSessionName: null });
+			expect(await readSessionState(root, sessionId)).toMatchObject({
+				lifecycle: "observing",
+				promptCommandId: null,
+			});
+			expect(await callEndpoint(socketPath, { verb: "submit", input: { prompt: "first" } })).toMatchObject({
+				evidence: { accepted: true, commandId: "first" },
+			});
+		} finally {
+			await owner.stop();
+		}
+	});
+
+	for (const laterAcceptance of [true, false]) {
+		const history = laterAcceptance ? "with" : "without";
+		it(`observe ignores a legacy turn's earlier completion ${history} a later acceptance`, async () => {
+			await initCleanGitWorkspace();
+			const started = runHarness(["start", "--input", JSON.stringify({ harness: "gajae-code", workspace })]);
+			const sessionId = started.json.evidence.handle.sessionId as string;
+			const state = await readSessionState(root, sessionId);
+			if (!state) throw new Error("missing seeded state");
+			state.lifecycle = "observing";
+			delete state.promptCommandId;
+			await writeSessionState(root, state);
+			await appendEvent(root, sessionId, {
+				eventId: "evt-earlier-completed",
+				cursor: 1,
+				createdAt: "2026-06-03T00:00:01.000Z",
+				severity: "info",
+				kind: "rpc_agent_completed",
+				state: { sessionId, lifecycle: "finalizing", harness: "gajae-code", ownerLive: true, blockers: [] },
+				evidence: { signal: "completed", outcome: "completed" },
+				nextAllowedActions: [],
+				writer: { ownerId: "owner-exited", leaseEpoch: 1 },
+			});
+			if (laterAcceptance) await appendSignal(sessionId, 2, "prompt-accepted");
+
+			// Only later activity triggers the owner-vanished transition on the first observe.
+			const expectedLifecycle = laterAcceptance ? "blocked" : "observing";
+			for (let attempt = 0; attempt < 2; attempt++) {
+				const observed = runHarness(["observe", "--session", sessionId]);
+				expect(observed.code).toBe(0);
+				assertContract(observed.json);
+				expect(observed.json.state.lifecycle).toBe(expectedLifecycle);
+				if (laterAcceptance) expect(observed.json.state.blockers).toContain("owner-vanished:clean");
+				expect(observed.json.evidence.completedOwnerExited).toBeUndefined();
+				expect(observed.json.evidence.terminalResult).toBeUndefined();
+				const signals = observed.json.evidence.observation.observedSignals;
+				expect(signals).not.toContain("completed");
+				if (laterAcceptance) expect(signals).toContain("prompt-accepted");
+				const persisted = await readSessionState(root, sessionId);
+				expect(persisted?.lifecycle).toBe(expectedLifecycle);
+				expect(persisted?.completionEventId).toBeUndefined();
+			}
+		});
+	}
+
 	it("observe exposes durable completion evidence after the owner has exited", async () => {
 		const started = runHarness(["start", "--input", JSON.stringify({ harness: "gajae-code", workspace })]);
 		const sessionId = started.json.evidence.handle.sessionId as string;
@@ -414,19 +515,21 @@ describe("gjc harness CLI (foundation)", () => {
 		expect(state).toBeTruthy();
 		if (!state) throw new Error("missing seeded state");
 		state.lifecycle = "observing";
+		state.promptCommandId = "cmd-without-signal";
+		state.completionEventId = "evt-completed-without-signal";
 		state.updatedAt = "2026-06-03T00:00:00.000Z";
 		await writeSessionState(root, state);
 		await appendSignal(sessionId, 1, "prompt-accepted");
 		await appendSignal(sessionId, 2, "tool-call");
 		await appendSignal(sessionId, 3, "streaming");
 		await appendEvent(root, sessionId, {
-			eventId: "evt-completed-without-signal",
+			eventId: state.completionEventId,
 			cursor: 4,
 			createdAt: "2026-06-03T00:00:04.000Z",
 			severity: "info",
 			kind: "rpc_agent_completed",
 			state: { sessionId, lifecycle: "finalizing", harness: "gajae-code", ownerLive: true, blockers: [] },
-			evidence: { outcome: "completed" },
+			evidence: { outcome: "completed", commandId: state.promptCommandId },
 			nextAllowedActions: [],
 			writer: { ownerId: "owner-exited", leaseEpoch: 1 },
 		});
@@ -465,16 +568,18 @@ describe("gjc harness CLI (foundation)", () => {
 		if (!state) throw new Error("missing seeded state");
 		state.lifecycle = "blocked";
 		state.blockers = ["owner-vanished:dirty"];
+		state.promptCommandId = "cmd-clean";
+		state.completionEventId = "evt-completed-clean";
 		state.updatedAt = "2026-06-03T00:00:00.000Z";
 		await writeSessionState(root, state);
 		await appendEvent(root, sessionId, {
-			eventId: "evt-completed-clean",
+			eventId: state.completionEventId,
 			cursor: 1,
 			createdAt: "2026-06-03T00:00:01.000Z",
 			severity: "info",
 			kind: "rpc_agent_completed",
 			state: { sessionId, lifecycle: "finalizing", harness: "gajae-code", ownerLive: true, blockers: [] },
-			evidence: { outcome: "completed" },
+			evidence: { outcome: "completed", commandId: state.promptCommandId },
 			nextAllowedActions: [],
 			writer: { ownerId: "owner-exited", leaseEpoch: 1 },
 		});
@@ -719,7 +824,7 @@ describe("gjc harness CLI (foundation)", () => {
 		expect(monitored.json.evidence.ownerExit.lastRpcActivityAt).toBeNull();
 	});
 
-	it("submit is blocked (accepted:false, owner-not-live) and never echoed-as-accepted", () => {
+	it("submit is blocked (accepted:false, owner-not-started) and never echoed-as-accepted", () => {
 		const started = runHarness(["start", "--input", JSON.stringify({ harness: "gajae-code", workspace })]);
 		const sessionId = started.json.evidence.handle.sessionId as string;
 		const res = runHarness(["submit", "--session", sessionId, "--input", JSON.stringify({ prompt: "hi" })]);
@@ -727,7 +832,7 @@ describe("gjc harness CLI (foundation)", () => {
 		assertContract(res.json);
 		expect(res.json.ok).toBe(false);
 		expect(res.json.evidence.accepted).toBe(false);
-		expect(res.json.evidence.reason).toBe("owner-not-live");
+		expect(res.json.evidence.reason).toBe("owner-not-started");
 	});
 
 	it("classify (pure, no session) maps a dirty vanish to restart-preserve-delta", () => {
@@ -800,7 +905,7 @@ describe("gjc harness CLI (foundation)", () => {
 		expect(res.json.evidence.accepted).toBe(false);
 		expect(res.json.evidence.submitted).toBe(false);
 		// Not the misleading bare gate: an explicit, distinct startup-death reason.
-		expect(res.json.evidence.reason).toBe("owner-died-before-first-prompt");
+		expect(res.json.evidence.reason).toBe("owner-startup-failed");
 		expect(res.json.evidence.guidance).toContain("recover");
 		expect(res.json.evidence.ownerExit).toMatchObject({
 			reason: "owner-died-before-first-prompt",

@@ -135,6 +135,26 @@ describe("runChangelogFlow changelog persistence", () => {
 		}
 	});
 
+	it("redacts echoed SearchApi assignments before writing and staging CHANGELOG.md", async () => {
+		const key = "opaque-searchapi-value-12345";
+		scriptCompleteSimple({ Added: [`document SEARCHAPI_API_KEY=${key}`] });
+		const cwd = await initRepo();
+		for (const entry of [await runFlow(cwd), await stagedChangelog(cwd)]) {
+			expect(entry).not.toContain(key);
+			expect(entry).toContain("- document SEARCHAPI_API_KEY=[REDACTED_SECRET]");
+		}
+	});
+
+	it("redacts SerpApi assignments before writing and staging CHANGELOG.md", async () => {
+		scriptCompleteSimple({ Added: ['document SERPAPI_API_KEY=example-value and SERPAPI_API_KEY="other-value"'] });
+		const cwd = await initRepo();
+		for (const entry of [await runFlow(cwd), await stagedChangelog(cwd)]) {
+			expect(entry).toContain(
+				'- document SERPAPI_API_KEY=[REDACTED_SECRET] and SERPAPI_API_KEY="[REDACTED_SECRET]"',
+			);
+		}
+	});
+
 	it("redacts echoed Context.dev JSON and YAML key-value fields before writing and staging CHANGELOG.md", async () => {
 		const key = "ctxt_live_test_secret";
 		scriptCompleteSimple({

@@ -19,6 +19,7 @@ import { MCPCommandController } from "../src/modes/controllers/runtime-mcp-comma
 import { PromptActionAutocompleteProvider } from "../src/modes/prompt-action-autocomplete";
 import * as smitheryAuth from "../src/runtime-mcp/smithery-auth";
 import * as openUtils from "../src/utils/open";
+import { createMainRootStub } from "./helpers/main-root-stub";
 
 beforeAll(async () => {
 	resetSettingsForTest();
@@ -100,6 +101,19 @@ function createHarness(interrupt: KeyId | KeyId[] = "escape", clear: KeyId | Key
 			ui.setFocus(editor);
 		},
 	} as unknown as InteractiveModeContext;
+	const context = ctx as unknown as {
+		editor: unknown;
+		editorContainer: typeof editorContainer;
+		ui: { setFocus(component: unknown): void; requestRender(force?: boolean): void };
+		restoreComposer?: () => void;
+		mainRoot?: unknown;
+	};
+	context.mainRoot = createMainRootStub({
+		editor: context.editor,
+		editorContainer,
+		ui: context.ui,
+		getRestoreComposer: () => context.restoreComposer,
+	});
 	const input = new InputController(ctx);
 	input.setupKeyHandlers();
 	const events = new EventController(ctx);

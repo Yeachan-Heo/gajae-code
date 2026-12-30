@@ -47,6 +47,25 @@ import {
 } from "../model-thinking";
 import { calculateCost } from "../models";
 import { readProviderDiagnostic } from "../provider-diagnostic";
+import {
+	ANTHROPIC_COMPACTION_INSTRUCTIONS_MAX_CHARS,
+	isAnthropicInvalidRequestStatus,
+	isAnthropicThinkingSignatureInvalidError,
+} from "../utils/anthropic-compaction-helpers";
+
+import {
+	ANTHROPIC_PROVIDER_SESSION_STATE_KEY,
+	clearAnthropicFastModeFallback,
+	normalizeAnthropicBaseUrl,
+} from "../utils/provider-session-helpers";
+
+export {
+	ANTHROPIC_COMPACTION_INSTRUCTIONS_MAX_CHARS,
+	clearAnthropicFastModeFallback,
+	isAnthropicThinkingSignatureInvalidError,
+	normalizeAnthropicBaseUrl,
+};
+
 import { isUsageLimitError } from "../rate-limit-utils";
 import { getEnvApiKey, OUTPUT_FALLBACK_BUFFER } from "../stream";
 import type {
@@ -59,7 +78,6 @@ import type {
 	ImageContent,
 	Message,
 	Model,
-	ProviderDispatch,
 	ProviderSessionState,
 	RedactedThinkingContent,
 	ServiceTier,
@@ -111,9 +129,15 @@ import {
 	isCompleteJson,
 	parseJsonWithRepair,
 	parseStreamingJson,
+	shouldRefreshStreamingPartialJson,
 } from "../utils/json-parse";
 import { parseGitHubCopilotApiKey } from "../utils/oauth/github-copilot";
 import { GLM_ZCODE_ANTHROPIC_BASE_URL } from "../utils/oauth/glm-zcode";
+import {
+	invokeProviderDispatchAdmission,
+	markLocalDispatchRefusal,
+	wrapFetchForProviderDispatch,
+} from "../utils/provider-dispatch";
 import { notifyProviderResponse } from "../utils/provider-response";
 import { isCopilotTransientModelError } from "../utils/retry";
 import { getHeadersFromError, getRetryAfterMsFromHeaders, getShouldRetryFromHeaders } from "../utils/retry-after";
@@ -163,20 +187,6 @@ export type AnthropicHeaderOptions = {
 	 */
 	zcodeSourceHeaders?: boolean;
 };
-
-export function normalizeAnthropicBaseUrl(baseUrl?: string): string | undefined {
-	const trimmed = baseUrl?.trim();
-	if (!trimmed) {
-		return undefined;
-	}
-	// Normalize the path only: a slash or `/v1` inside a signed query is data.
-	const suffixStart = trimmed.search(/[?#]/);
-	const path = suffixStart === -1 ? trimmed : trimmed.slice(0, suffixStart);
-	const suffix = suffixStart === -1 ? "" : trimmed.slice(suffixStart);
-	const withoutTrailingSlashes = path.replace(/\/+$/, "");
-	const origin = withoutTrailingSlashes.endsWith("/v1") ? withoutTrailingSlashes.slice(0, -3) : withoutTrailingSlashes;
-	return `${origin}${suffix}`;
-}
 
 /**
  * Splits a normalized base URL into the query-free base handed to the SDK and the raw
@@ -439,8 +449,6 @@ type AnthropicSamplingParams = MessageCreateParamsStreaming & {
 const ANTHROPIC_STOP_SEQUENCES_MAX = 4;
 let warnedStopSequencesTrim = false;
 
-const ANTHROPIC_PROVIDER_SESSION_STATE_KEY = "anthropic-messages";
-
 /**
  * Scope of a classified replayed-thinking repair currently applied to this
  * session: `latest` drops native thinking from the newest assistant turn, `all`
@@ -549,23 +557,6 @@ function getAnthropicProviderSessionState(
 	return created;
 }
 
-/**
- * Clears the in-session "server rejected fast mode" sticky flag. Call when the
- * caller is explicitly re-arming `serviceTier: "priority"` (e.g. user toggled
- * `/fast on` after a previous turn auto-disabled it) so the next request
- * actually carries `speed: "fast"` again. No-op when the map or state entry
- * hasn't been materialized yet.
- */
-export function clearAnthropicFastModeFallback(
-	providerSessionState: Map<string, ProviderSessionState> | undefined,
-): void {
-	if (!providerSessionState) return;
-	const state = providerSessionState.get(ANTHROPIC_PROVIDER_SESSION_STATE_KEY) as
-		| AnthropicProviderSessionState
-		| undefined;
-	if (state) state.fastModeDisabled = false;
-}
-
 function isAnthropicStrictGrammarTooLargeError(error: unknown): boolean {
 	if (extractHttpStatusFromError(error) !== 400) return false;
 	const message = error instanceof Error ? error.message : String(error);
@@ -598,18 +589,6 @@ export function isAnthropicFastModeUnsupportedError(error: unknown): boolean {
 	return false;
 }
 
-/**
- * Proxies (e.g. CLIProxyAPI) can deliver Anthropic's 400 body as an in-stream
- * SSE `error` event on an HTTP 200 response; the thrown error then carries no
- * HTTP status at all (issue #3900). Accept both the direct 400 and the
- * statusless SSE shape — the strict `invalid_request_error` message checks in
- * each matcher keep the statusless branch from claiming unrelated failures.
- */
-function isAnthropicInvalidRequestStatus(error: unknown): boolean {
-	const status = extractHttpStatusFromError(error);
-	return status === 400 || status === undefined;
-}
-
 export function isAnthropicThinkingBlockMutationError(error: unknown): boolean {
 	if (!isAnthropicInvalidRequestStatus(error)) return false;
 	const message = error instanceof Error ? error.message : String(error);
@@ -618,23 +597,6 @@ export function isAnthropicThinkingBlockMutationError(error: unknown): boolean {
 		/thinking|redacted_thinking/i.test(message) &&
 		/latest assistant message/i.test(message) &&
 		/cannot be modified/i.test(message)
-	);
-}
-
-/**
- * 400 shape where a replayed `thinking`/`redacted_thinking` block fails signature
- * validation, e.g. `messages.5.content.24: Invalid \`signature\` in \`thinking\` block`.
- * Unlike the latest-assistant mutation error above, the cited block can sit anywhere
- * in the replayed history, so recovery must repair every assistant message rather
- * than only the latest one.
- */
-export function isAnthropicThinkingSignatureInvalidError(error: unknown): boolean {
-	if (!isAnthropicInvalidRequestStatus(error)) return false;
-	const message = error instanceof Error ? error.message : String(error);
-	return (
-		/invalid_request_error/i.test(message) &&
-		/thinking|redacted_thinking/i.test(message) &&
-		/invalid\s+`?signature`?/i.test(message)
 	);
 }
 
@@ -1180,6 +1142,17 @@ export const stripClaudeToolPrefix = (name: string, prefixOverride: string = cla
 	return name.slice(prefixOverride.length);
 };
 
+// Decode once, just as we do for tool_use. Hooks may have removed tools or replaced the choice.
+function oauthToolAdmission(params: MessageCreateParamsStreaming) {
+	const choice = params.tool_choice;
+	return {
+		canonicalNames: (params.tools ?? []).flatMap(tool =>
+			"name" in tool && typeof tool.name === "string" ? [stripClaudeToolPrefix(tool.name)] : [],
+		),
+		toolChoice: choice?.type === "tool" ? { ...choice, name: stripClaudeToolPrefix(choice.name) } : choice,
+	};
+}
+
 // Anthropic requires image `data` to be standard (RFC 4648) base64: the standard
 // alphabet only, correct quartet grouping, and padding (when present) confined to
 // a trailing `=`/`==`. A resident image whose blob went missing bakes a
@@ -1277,7 +1250,7 @@ export interface AnthropicCompactionRequest {
 	instructions?: string;
 }
 
-export const ANTHROPIC_COMPACTION_INSTRUCTIONS_MAX_CHARS = 16_384;
+/** Maximum character length for Anthropic server-side compaction instructions (re-exported from utils/anthropic-compaction-helpers). */
 
 export type AnthropicEffort = "low" | "medium" | "high" | "xhigh" | "max";
 export type AnthropicThinkingDisplay = "summarized" | "omitted";
@@ -1358,7 +1331,7 @@ export type AnthropicClientOptionsArgs = {
 	isOAuth?: boolean;
 	hasTools?: boolean;
 	onSseEvent?: AnthropicOptions["onSseEvent"];
-	onProviderDispatch?: (dispatch: ProviderDispatch) => void;
+	onProviderDispatch?: StreamOptions["onProviderDispatch"];
 	fetch?: FetchImpl;
 	requestMaxRetries?: number;
 	maxRetryDelayMs?: number;
@@ -1736,42 +1709,6 @@ function requestBodyBuffer(body: RequestInit["body"]): Buffer | undefined {
 	if (body instanceof ArrayBuffer) return Buffer.from(body);
 	if (ArrayBuffer.isView(body)) return Buffer.from(body.buffer, body.byteOffset, body.byteLength);
 	return undefined;
-}
-
-/** Detached copy of a readable request body; `undefined` for absent or non-inspectable (stream, blob, form) bodies. */
-function copyDispatchBody(body: RequestInit["body"]): string | Uint8Array | undefined {
-	if (typeof body === "string") return body;
-	if (body instanceof ArrayBuffer) return new Uint8Array(body.slice(0));
-	if (ArrayBuffer.isView(body)) return new Uint8Array(new Uint8Array(body.buffer, body.byteOffset, body.byteLength));
-	return undefined;
-}
-
-/**
- * Reports each actual HTTP send to `onProviderDispatch` as a detached copy and
- * lets a throw reject the send before it reaches `baseFetch`. Request bodies are
- * never consumed: only a string/ArrayBuffer/view `init.body` is copied.
- */
-function wrapAnthropicFetchForProviderDispatch(
-	baseFetch: FetchImpl,
-	api: Api,
-	onProviderDispatch: (dispatch: ProviderDispatch) => void,
-): FetchImpl {
-	return Object.assign(
-		async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-			const request = input instanceof Request ? input : undefined;
-			// Fetch semantics: `init.headers` replaces the Request's headers instead of merging with them.
-			const headers = new Headers(init?.headers ?? request?.headers);
-			onProviderDispatch({
-				api,
-				url: request ? request.url : String(input),
-				method: (init?.method ?? request?.method ?? "GET").toUpperCase(),
-				headers,
-				body: copyDispatchBody(init?.body),
-			});
-			return baseFetch(input, init);
-		},
-		baseFetch.preconnect ? { preconnect: baseFetch.preconnect } : {},
-	);
 }
 
 /**
@@ -2603,9 +2540,20 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 						? event => options.onSseEvent!(event, model, options?.attemptScope)
 						: undefined,
 					onProviderDispatch: dispatchObserver
-						? dispatch => {
+						? async dispatch => {
 								try {
-									dispatchObserver(dispatch);
+									const finalize = await invokeProviderDispatchAdmission(dispatchObserver, dispatch);
+									if (!finalize) return undefined;
+									return () => {
+										try {
+											finalize();
+										} catch (error) {
+											activeAbortTracker.abortLocally(
+												error instanceof Error ? error : new Error(String(error)),
+											);
+											throw error;
+										}
+									};
 								} catch (error) {
 									// A rejected dispatch is terminal: aborting the request signal stops
 									// the SDK's own connection-error retry, and the local abort reason
@@ -2716,7 +2664,13 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 				if (replacementPayload !== undefined) {
 					nextParams = replacementPayload as typeof nextParams;
 				}
-				options?.onPayloadObserved?.(nextParams, model, options?.attemptScope, options?.signal);
+				options?.onPayloadObserved?.(
+					nextParams,
+					model,
+					options.attemptScope,
+					options.signal,
+					isOAuthToken ? oauthToolAdmission(nextParams) : undefined,
+				);
 				// The compaction request exists to summarize the thinking and persisted
 				// conversation it was sent. A payload hook may shape non-message fields,
 				// but the signed blocks and conversation content must survive unchanged.
@@ -2811,6 +2765,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 			const summarizedThinking =
 				(params.thinking as { display?: AnthropicThinkingDisplay } | undefined)?.display === "summarized";
 			const reasoningBuffers = new WeakMap<object, string>();
+			const toolCallLastParsedLength = new WeakMap<ToolCall, number>();
 			const getBlockByAnthropicIndex = (anthropicIndex: number) => {
 				const block = blocksByAnthropicIndex.get(anthropicIndex);
 				if (!block) return { block: undefined, contentIndex: -1 };
@@ -3166,7 +3121,17 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 									}
 									const jsonDelta = rawJsonDelta;
 									block.partialJson += jsonDelta;
-									block.arguments = parseStreamingJson(block.partialJson);
+									const lastParsedArgsLength = toolCallLastParsedLength.get(block) ?? 0;
+									if (
+										shouldRefreshStreamingPartialJson(
+											block.partialJson.length,
+											lastParsedArgsLength,
+											jsonDelta.length,
+										)
+									) {
+										block.arguments = parseStreamingJson(block.partialJson);
+										toolCallLastParsedLength.set(block, block.partialJson.length);
+									}
 									stream.push({
 										type: "toolcall_delta",
 										contentIndex: index,
@@ -3242,6 +3207,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 										captureUnicodeEscapeEvidence(block, block.partialJson);
 									}
 									delete (block as { partialJson?: string }).partialJson;
+									toolCallLastParsedLength.delete(block);
 									stream.push({
 										type: "toolcall_end",
 										contentIndex: index,
@@ -3825,10 +3791,18 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 					block.incompleteArguments = true;
 					block.incompleteArgumentsReason = "truncated";
 					if (block.partialJson.trim()) {
-						block.arguments = parseStreamingJson(block.partialJson);
+						const parsedArguments: unknown = parseStreamingJson(block.partialJson);
+						if (
+							parsedArguments !== null &&
+							typeof parsedArguments === "object" &&
+							!Array.isArray(parsedArguments)
+						) {
+							block.arguments = parsedArguments as Record<string, unknown>;
+						}
 						captureUnicodeEscapeEvidence(block, block.partialJson);
 					}
 					delete (block as { partialJson?: string }).partialJson;
+					toolCallLastParsedLength.delete(block);
 				}
 			}
 			blocksByAnthropicIndex.clear();
@@ -3868,10 +3842,25 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 			stream.end();
 		} catch (error) {
 			for (const block of output.content) {
+				if (block.type === "toolCall") {
+					const partialJson = (block as { partialJson?: string }).partialJson;
+					if (typeof partialJson === "string" && partialJson.trim()) {
+						const parsedArguments: unknown = parseStreamingJson(partialJson);
+						if (
+							parsedArguments !== null &&
+							typeof parsedArguments === "object" &&
+							!Array.isArray(parsedArguments)
+						) {
+							block.arguments = parsedArguments as Record<string, unknown>;
+						}
+						captureUnicodeEscapeEvidence(block, partialJson);
+					}
+				}
 				delete (block as { index?: number }).index;
 				delete (block as { partialJson?: string }).partialJson;
 			}
 			const localAbortReason = activeAbortTracker.getLocalAbortReason();
+			markLocalDispatchRefusal(output, localAbortReason);
 			output.stopReason = activeAbortTracker.wasCallerAbort() ? "aborted" : "error";
 			output.errorStatus = extractHttpStatusFromError(localAbortReason ?? error);
 			// Additive provider classification. A caller abort or a local managed
@@ -3997,7 +3986,7 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 	// Innermost: observes the final wire request after gzip, header decoration and
 	// SDK retries. The bounded-rate-limit wrapper only post-processes responses.
 	const dispatchFetch = args.onProviderDispatch
-		? wrapAnthropicFetchForProviderDispatch(baseFetch, model.api, args.onProviderDispatch)
+		? wrapFetchForProviderDispatch(baseFetch, model.api, args.onProviderDispatch)
 		: baseFetch;
 	const boundedFetch = wrapAnthropicFetchForBoundedRateLimits(dispatchFetch, args.maxRetryDelayMs);
 	const gzipFetch = wrapAnthropicFetchForGzip(boundedFetch);

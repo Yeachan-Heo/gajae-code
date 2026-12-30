@@ -139,6 +139,8 @@ static MANAGED_REPLACEMENT_ID: AtomicU64 = AtomicU64::new(0);
 #[cfg(all(test, target_os = "linux"))]
 #[derive(Clone, Copy)]
 enum RetainedPublishFault {
+	PassRename,
+	AliasStart(u64),
 	Rename(i32),
 	Unlink(i32),
 	ReplacementCandidateUnlink(i32),
@@ -152,6 +154,16 @@ thread_local! {
 }
 
 #[cfg(all(test, target_os = "linux"))]
+thread_local! {
+	/// Test-only failure injected after an immutable artifact's anonymous inode has
+	/// been written, synced, and verified, before the link that first exposes it.
+	static BEFORE_IMMUTABLE_ARTIFACT_LINK: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+	/// Test-only hook run after the immutable artifact parent directory sync and
+	/// before the post-sync identity re-check.
+	static AFTER_IMMUTABLE_ARTIFACT_PARENT_SYNC: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+#[cfg(all(test, target_os = "linux"))]
 fn set_retained_publish_faults(faults: impl IntoIterator<Item = RetainedPublishFault>) {
 	RETAINED_PUBLISH_FAULTS
 		.with(|configured| *configured.borrow_mut() = faults.into_iter().collect());
@@ -162,6 +174,10 @@ fn take_retained_publish_fault(rename: bool) -> Option<Option<i32>> {
 	RETAINED_PUBLISH_FAULTS.with(|configured| {
 		let mut configured = configured.borrow_mut();
 		match configured.front().copied() {
+			Some(RetainedPublishFault::PassRename) if rename => {
+				configured.pop_front();
+				Some(None)
+			},
 			Some(RetainedPublishFault::Rename(code)) if rename => {
 				configured.pop_front();
 				Some(Some(code))
@@ -281,20 +297,27 @@ impl NoReplacePrimitive {
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
 enum FileNoReplaceError {
+	RetirementUnavailable(std::io::Error),
 	PreMutation(std::io::Error),
 	PostMutation(std::io::Error),
+	LinkSync { failures: Vec<RecoveryFsPublishSyncFailure>, retirement: Option<std::io::Error> },
+	TerminalIdentity,
 }
 
 #[cfg(target_os = "linux")]
 impl FileNoReplaceError {
 	fn raw_os_error(&self) -> Option<i32> {
 		match self {
-			Self::PreMutation(error) | Self::PostMutation(error) => error.raw_os_error(),
+			Self::RetirementUnavailable(error)
+			| Self::PreMutation(error)
+			| Self::PostMutation(error) => error.raw_os_error(),
+			Self::LinkSync { failures, .. } => failures.first().and_then(|failure| failure.os_code),
+			Self::TerminalIdentity => Some(libc::ESTALE),
 		}
 	}
 
 	const fn committed(&self) -> bool {
-		matches!(self, Self::PostMutation(_))
+		!matches!(self, Self::PreMutation(_) | Self::RetirementUnavailable(_))
 	}
 }
 
@@ -320,8 +343,24 @@ fn linkat_no_replace(
 	source_name: &CString,
 	destination_parent: &File,
 	destination_name: &CString,
+	expected: Option<&RecoveryFsIdentity>,
 	release_source_authority: impl FnOnce(),
 ) -> Result<(), FileNoReplaceError> {
+	let stale = || std::io::Error::from_raw_os_error(libc::ESTALE);
+	// Claim the retirement directory before linking. PID reuse can leave an
+	// entire run of old slots occupied; none of them authorizes cleanup.
+	let private = claim_link_retirement(source_parent, destination_name)
+		.map_err(FileNoReplaceError::RetirementUnavailable)?;
+	let source = open_owner_only_link(source_parent, source_name)
+		.map_err(|_| FileNoReplaceError::PreMutation(stale()))?;
+	let original =
+		statat(source_parent, source_name).map_err(|_| FileNoReplaceError::PreMutation(stale()))?;
+	let pinned = regular_identity(&source).map_err(|_| FileNoReplaceError::PreMutation(stale()))?;
+	if !stat_matches_regular_identity(&original, &pinned)
+		|| expected.is_some_and(|identity| !stat_matches_regular_identity(&original, identity))
+	{
+		return Err(FileNoReplaceError::PreMutation(stale()));
+	}
 	// SAFETY: both parents own valid fds and both names are live NUL-terminated
 	// strings for this syscall; flags are 0, so a symlink source is linked as-is.
 	let linked = unsafe {
@@ -336,20 +375,241 @@ fn linkat_no_replace(
 	if linked != 0 {
 		return Err(FileNoReplaceError::PreMutation(std::io::Error::last_os_error()));
 	}
-	// Publication has committed: the destination is an independent link to the
-	// verified inode. Only now may the staged descriptor be released, and it must
-	// be released before the unlink below (see the note above).
+	let verify_pair = |parent: &File,
+	                   name: &CString,
+	                   peer_parent: &File,
+	                   peer_name: &CString|
+	 -> std::io::Result<()> {
+		let alias = statat(parent, name).map_err(|_| stale())?;
+		let published = statat(peer_parent, peer_name).map_err(|_| stale())?;
+		// Both link and rename may change ctime. Compare it across the two
+		// names within each observation, not against the pre-link timestamp.
+		for stat in [&alias, &published] {
+			if stat.st_dev != original.st_dev
+				|| stat.st_ino != original.st_ino
+				|| stat.st_mode != original.st_mode
+				|| stat.st_uid != original.st_uid
+				|| stat.st_gid != original.st_gid
+				|| stat.st_size != original.st_size
+				|| stat_mtime_ns(stat) != stat_mtime_ns(&original)
+				|| stat_ctime_ns(stat) != stat_ctime_ns(&published)
+				|| stat.st_nlink != 2
+			{
+				return Err(stale());
+			}
+		}
+		Ok(())
+	};
+	verify_pair(source_parent, source_name, destination_parent, destination_name)
+		.map_err(FileNoReplaceError::PostMutation)?;
+	drop(source);
 	release_source_authority();
 	#[cfg(test)]
 	if let Some(code) = take_post_link_unlink_fault() {
 		return Err(FileNoReplaceError::PostMutation(std::io::Error::from_raw_os_error(code)));
 	}
-	// SAFETY: the source parent fd and name remain valid; the destination now
-	// owns an independent hard link to the same inode.
-	let unlinked = unsafe { libc::unlinkat(source_parent.as_raw_fd(), source_name.as_ptr(), 0) };
-	if unlinked != 0 {
-		return Err(FileNoReplaceError::PostMutation(std::io::Error::last_os_error()));
+	// The link is already committed. Try to persist it first, but a sync failure
+	// must not strand a second link that permanently disqualifies managed reads.
+	// Report that failure even if the verified retirement later syncs the parent.
+	let mut failures = Vec::new();
+	let compensate = if let Err(error) = sync_parent(destination_parent) {
+		failures.push(sync_failure("destination_parent_sync", "destination", &error));
+		// Across directories, persisting the disappearance of the source before the
+		// destination is durable risks losing both names. Keep the original name and
+		// retire only the verified new link. The publication was still observable.
+		let shared = source_parent.metadata().and_then(|src| {
+			destination_parent
+				.metadata()
+				.map(|dst| src.dev() == dst.dev() && src.ino() == dst.ino())
+		});
+		!matches!(shared, Ok(true))
+	} else {
+		false
+	};
+	let (alias_parent, alias, survivor_parent, survivor) = if compensate {
+		(destination_parent, destination_name, source_parent, source_name)
+	} else {
+		(source_parent, source_name, destination_parent, destination_name)
+	};
+	// A successful hard link proves both names are on the same mount. The
+	// reserved source-side slot can also isolate the destination on rollback.
+	let retirement = retire_private_file(
+		alias_parent,
+		alias,
+		private,
+		|parent, name| verify_pair(parent, name, survivor_parent, survivor),
+		|directory| {
+			if let Err(error) = sync_parent(directory)
+				&& failures.len() < 4
+			{
+				failures.push(
+					if compensate && directory.as_raw_fd() == destination_parent.as_raw_fd() {
+						sync_failure("destination_parent_sync", "destination", &error)
+					} else {
+						sync_failure("source_parent_sync", "source", &error)
+					},
+				);
+			}
+		},
+	);
+	if !failures.is_empty() {
+		return Err(FileNoReplaceError::LinkSync { failures, retirement: retirement.err() });
 	}
+	retirement.map_err(FileNoReplaceError::PostMutation)?;
+	let terminal =
+		statat(survivor_parent, survivor).map_err(|_| FileNoReplaceError::TerminalIdentity)?;
+	if !stat_matches_regular_identity_after_rename(&terminal, &pinned) {
+		return Err(FileNoReplaceError::TerminalIdentity);
+	}
+	Ok(())
+}
+
+#[cfg(target_os = "linux")]
+struct RetirementSlot<'a> {
+	parent:   &'a File,
+	name:     CString,
+	isolated: File,
+	removed:  bool,
+}
+
+#[cfg(target_os = "linux")]
+impl<'a> RetirementSlot<'a> {
+	fn claim(parent: &'a File, private: &str) -> std::io::Result<Self> {
+		let name = CString::new(private)?;
+		// SAFETY: the retained parent and generated single component are live.
+		if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
+			return Err(std::io::Error::last_os_error());
+		}
+		let stale = || std::io::Error::from_raw_os_error(libc::ESTALE);
+		let isolated = open_existing_directory(parent, private).map_err(|_| stale())?;
+		// Owner-only parents can pass SGID to the child. Do not grant even
+		// empty-directory cleanup authority until the policy check succeeds.
+		crate::path_identity::platform::verify_retained_owner_only_directory(&isolated)
+			.map_err(|_| stale())?;
+		let slot = Self { parent, name, isolated, removed: false };
+		slot.verify_binding()?;
+		if !tree_names(slot.isolated.as_raw_fd())
+			.map_err(|_| stale())?
+			.is_empty()
+		{
+			return Err(stale());
+		}
+		Ok(slot)
+	}
+
+	fn verify_binding(&self) -> std::io::Result<()> {
+		let metadata = self.isolated.metadata()?;
+		let named = statat(self.parent, &self.name)
+			.map_err(|_| std::io::Error::from_raw_os_error(libc::ESTALE))?;
+		if named.st_dev != metadata.dev() || named.st_ino != metadata.ino() {
+			return Err(std::io::Error::from_raw_os_error(libc::ESTALE));
+		}
+		Ok(())
+	}
+
+	fn remove_empty(&mut self) -> std::io::Result<()> {
+		crate::path_identity::platform::verify_retained_owner_only_directory(&self.isolated)
+			.map_err(|_| std::io::Error::from_raw_os_error(libc::ESTALE))?;
+		self.verify_binding()?;
+		// SAFETY: only remove the verified empty directory, never its contents.
+		if unsafe { libc::unlinkat(self.parent.as_raw_fd(), self.name.as_ptr(), libc::AT_REMOVEDIR) }
+			!= 0
+		{
+			return Err(std::io::Error::last_os_error());
+		}
+		self.removed = true;
+		Ok(())
+	}
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for RetirementSlot<'_> {
+	fn drop(&mut self) {
+		// On rejected publication preserve the original error and any evidence.
+		if !self.removed {
+			let _ = self.remove_empty();
+		}
+	}
+}
+
+#[cfg(target_os = "linux")]
+const LINK_SLOT_ATTEMPTS: u64 = 32;
+
+#[cfg(target_os = "linux")]
+fn claim_link_retirement<'a>(
+	parent: &'a File,
+	destination: &CString,
+) -> std::io::Result<RetirementSlot<'a>> {
+	let start = MANAGED_REPLACEMENT_ID.fetch_add(LINK_SLOT_ATTEMPTS, Ordering::Relaxed);
+	#[cfg(test)]
+	let start = RETAINED_PUBLISH_FAULTS.with(|queue| {
+		let mut faults = queue.borrow_mut();
+		if let Some(RetainedPublishFault::AliasStart(id)) = faults.front().copied() {
+			faults.pop_front();
+			id
+		} else {
+			start
+		}
+	});
+	for offset in 0..LINK_SLOT_ATTEMPTS {
+		let private =
+			format!(".gjc-link-alias-{}-{}", std::process::id(), start.wrapping_add(offset));
+		if private.as_bytes() == destination.as_bytes() {
+			continue;
+		}
+		match RetirementSlot::claim(parent, &private) {
+			Err(error) if error.raw_os_error() == Some(libc::EEXIST) => {},
+			result => return result,
+		}
+	}
+	// EEXIST is reserved for a real destination conflict.
+	Err(std::io::Error::from_raw_os_error(libc::EAGAIN))
+}
+
+#[cfg(target_os = "linux")]
+fn retire_private_file(
+	parent: &File,
+	name: &CString,
+	mut slot: RetirementSlot<'_>,
+	verify: impl Fn(&File, &CString) -> std::io::Result<()>,
+	mut record_sync: impl FnMut(&File),
+) -> std::io::Result<()> {
+	let stale = || std::io::Error::from_raw_os_error(libc::ESTALE);
+	let alias = CString::new("alias")?;
+	let isolated = &slot.isolated;
+	slot.verify_binding()?;
+	crate::path_identity::platform::verify_retained_owner_only_directory(isolated)
+		.map_err(|_| stale())?;
+	verify(parent, name)?;
+	// Only this operation uses the newly claimed directory. Plain renameat
+	// needs neither rename flag. Never unlink through the public source name:
+	// a racing replacement must survive, even if moved into isolation.
+	if !tree_names(isolated.as_raw_fd())
+		.map_err(|_| stale())?
+		.is_empty()
+	{
+		return Err(stale());
+	}
+	// SAFETY: both retained directories and single-component names are live.
+	if unsafe {
+		libc::renameat(parent.as_raw_fd(), name.as_ptr(), isolated.as_raw_fd(), alias.as_ptr())
+	} != 0
+	{
+		return Err(std::io::Error::last_os_error());
+	}
+	// A second failure on the same mount must not stop us between detach and
+	// unlink either. Identity failures, unlike sync failures, still stop here.
+	record_sync(isolated);
+	record_sync(parent);
+	verify(isolated, &alias)?;
+	// SAFETY: only the proven alias inside the retained private directory is
+	// removed.
+	if unsafe { libc::unlinkat(isolated.as_raw_fd(), alias.as_ptr(), 0) } != 0 {
+		return Err(std::io::Error::last_os_error());
+	}
+	record_sync(isolated);
+	slot.remove_empty()?;
+	record_sync(slot.parent);
 	Ok(())
 }
 
@@ -564,10 +824,14 @@ fn exchange_managed_replacement(
 	candidate_name: &CString,
 	destination_parent: &File,
 	destination_name: &CString,
+	mode: ReplacementMode,
 	release_destination_authority: impl FnOnce(),
 ) -> Result<(), &'static str> {
 	#[cfg(test)]
 	if let Some(Some(code)) = take_retained_publish_fault(true) {
+		if mode == ReplacementMode::AtomicControl {
+			return Err(atomic_rename_error(Some(code)));
+		}
 		return if rename_flags_unsupported(Some(code)) {
 			exchange_through_link(
 				candidate_parent,
@@ -594,7 +858,11 @@ fn exchange_managed_replacement(
 	{
 		return Ok(());
 	}
-	if !rename_flags_unsupported(std::io::Error::last_os_error().raw_os_error()) {
+	let errno = std::io::Error::last_os_error().raw_os_error();
+	if mode == ReplacementMode::AtomicControl {
+		return Err(atomic_rename_error(errno));
+	}
+	if !rename_flags_unsupported(errno) {
 		return Err("io_error");
 	}
 	exchange_through_link(
@@ -623,6 +891,7 @@ fn rename_file_no_replace(
 	source_name: &CString,
 	destination_parent: &File,
 	destination_name: &CString,
+	expected: Option<&RecoveryFsIdentity>,
 	release_source_authority: impl FnOnce(),
 ) -> Result<NoReplacePrimitive, FileNoReplaceError> {
 	match renameat2_no_replace(source_parent, source_name, destination_parent, destination_name) {
@@ -632,6 +901,7 @@ fn rename_file_no_replace(
 			source_name,
 			destination_parent,
 			destination_name,
+			expected,
 			release_source_authority,
 		)
 		.map(|()| NoReplacePrimitive::Linkat),
@@ -649,8 +919,15 @@ fn rename_replacement_candidate_no_replace(
 	source_name: &CString,
 	destination_parent: &File,
 	destination_name: &CString,
+	mode: ReplacementMode,
 	release_source_authority: impl FnOnce(),
 ) -> Result<(), &'static str> {
+	#[cfg(test)]
+	if mode == ReplacementMode::AtomicControl
+		&& let Some(errno) = CONTROL_REFRESH_ERRNO.with(|fault| fault.take())
+	{
+		return Err(atomic_rename_error(Some(errno)));
+	}
 	#[cfg(test)]
 	let injected_unlink_error = take_replacement_candidate_unlink_fault();
 	#[cfg(not(test))]
@@ -671,9 +948,16 @@ fn rename_replacement_candidate_no_replace(
 		if renamed == 0 {
 			return Ok(());
 		}
-		if !rename_flags_unsupported(std::io::Error::last_os_error().raw_os_error()) {
+		let errno = std::io::Error::last_os_error().raw_os_error();
+		if mode == ReplacementMode::AtomicControl {
+			return Err(atomic_rename_error(errno));
+		}
+		if !rename_flags_unsupported(errno) {
 			return Err("io_error");
 		}
+	}
+	if mode == ReplacementMode::AtomicControl {
+		return Err("atomic_unavailable");
 	}
 	let source_before = statat(source_parent, source_name)?;
 	if !reaper_owner_file_stat(&source_before) {
@@ -852,7 +1136,14 @@ fn rename_reaper_quarantine_no_replace(
 		return Err(FileNoReplaceError::PreMutation(std::io::Error::from_raw_os_error(libc::EIO)));
 	}
 	let expected_inode = (source_stat.st_dev, source_stat.st_ino);
-	match rename_file_no_replace(recovery, source_name, recovery, quarantine_name, || {}) {
+	match rename_file_no_replace(
+		recovery,
+		source_name,
+		recovery,
+		quarantine_name,
+		Some(expected_identity),
+		|| {},
+	) {
 		Err(FileNoReplaceError::PostMutation(error)) => {
 			if rollback_owner_only_link_pair(
 				recovery,
@@ -1057,7 +1348,7 @@ impl RecoveryFsResult {
 
 /// Bounded, path-free diagnostic evidence for one retained publication.
 #[napi(object)]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct RecoveryFsPublishSyncFailure {
 	pub phase:       String,
 	pub parent_role: String,
@@ -1078,11 +1369,9 @@ enum RetainedPublishError {
 		code:      &'static str,
 		primitive: NoReplacePrimitive,
 	},
-	PostMutationIo {
-		code:      &'static str,
-		phase:     &'static str,
-		primitive: NoReplacePrimitive,
-		os_code:   Option<i32>,
+	LinkRetirement {
+		os_code:  Option<i32>,
+		failures: Vec<RecoveryFsPublishSyncFailure>,
 	},
 	SyncFailures(Vec<RecoveryFsPublishSyncFailure>),
 	PostMutationSyncFailures {
@@ -1100,12 +1389,32 @@ impl From<&'static str> for RetainedPublishError {
 
 #[cfg(target_os = "linux")]
 fn retained_file_publish_error(error: FileNoReplaceError) -> RetainedPublishError {
-	if error.committed() {
-		return RetainedPublishError::PostMutationIo {
-			code:      "io_error",
-			phase:     "source_unlink",
+	if let FileNoReplaceError::RetirementUnavailable(cause) = error {
+		return if cause.kind() == std::io::ErrorKind::PermissionDenied {
+			"permission_denied".into()
+		} else {
+			"retirement_unavailable".into()
+		};
+	}
+	if let FileNoReplaceError::LinkSync { failures, retirement } = error {
+		if let Some(failure) = retirement {
+			return RetainedPublishError::LinkRetirement { os_code: failure.raw_os_error(), failures };
+		}
+		return RetainedPublishError::PostMutationSyncFailures {
+			failures,
 			primitive: NoReplacePrimitive::Linkat,
-			os_code:   error.raw_os_error(),
+		};
+	}
+	if matches!(error, FileNoReplaceError::TerminalIdentity) {
+		return RetainedPublishError::PostMutationCode {
+			code:      "post_mutation_identity_mismatch",
+			primitive: NoReplacePrimitive::Linkat,
+		};
+	}
+	if error.committed() {
+		return RetainedPublishError::LinkRetirement {
+			os_code:  error.raw_os_error(),
+			failures: Vec::new(),
 		};
 	}
 	match error.raw_os_error() {
@@ -1280,6 +1589,24 @@ fn finish_retained_publish(success: RetainedPublishSuccess) -> RecoveryFsPublish
 		},
 		|identity| RecoveryFsPublishResult::success(identity, success.primitive),
 	)
+}
+
+#[cfg(target_os = "linux")]
+fn publish_link_retirement_failure(
+	os_code: Option<i32>,
+	failures: Vec<RecoveryFsPublishSyncFailure>,
+) -> RecoveryFsPublishResult {
+	let mut result = publish_post_mutation_failure_with_primitive(
+		"io_error",
+		"source_unlink",
+		NoReplacePrimitive::Linkat,
+		os_code,
+	);
+	if !failures.is_empty() {
+		"partial".clone_into(&mut result.diagnostic.collection_state);
+		result.diagnostic.sync_failures = Some(failures);
+	}
+	result
 }
 
 #[cfg(target_os = "linux")]
@@ -1689,6 +2016,25 @@ impl RecoveryFsRoot {
 		}
 	}
 
+	/// Publish one immutable artifact leaf directly beneath this retained root.
+	/// The bytes are written and synced in an anonymous `O_TMPFILE` inode and
+	/// then linked no-replace through a pinned procfs fd, so an interrupted
+	/// write never leaves a named staging file behind.
+	#[napi]
+	pub fn publish_immutable_artifact(&self, name: String, data: Uint8Array) -> RecoveryFsResult {
+		#[cfg(target_os = "linux")]
+		{
+			with_root(&self.root, |root| {
+				publish_immutable_artifact(root, &name, data.as_ref()).map(RecoveryFsResult::success)
+			})
+		}
+		#[cfg(not(target_os = "linux"))]
+		{
+			let _ = (name, data);
+			RecoveryFsResult::failure("unsupported_platform")
+		}
+	}
+
 	/// Atomically replace one exact regular file with a newly written managed
 	/// artifact. The destination must retain the supplied identity throughout
 	/// authorization.
@@ -1734,6 +2080,53 @@ impl RecoveryFsRoot {
 				expected_sha256,
 			);
 			RecoveryFsResult::failure("unsupported_platform")
+		}
+	}
+
+	/// Exchange a fixed-width owner-only control leaf without a link fallback.
+	#[napi]
+	pub fn replace_managed_atomic_owner_only(
+		&self,
+		relative_path: String,
+		data: Uint8Array,
+		expected_dev: String,
+		expected_ino: String,
+		expected_size: String,
+		expected_mtime_ns: String,
+		expected_ctime_ns: String,
+		expected_sha256: String,
+	) -> RecoveryFsResult {
+		#[cfg(target_os = "linux")]
+		{
+			with_root_and_recovery(&self.root, &self.recovery, &self.reaper, |root, recovery| {
+				replace_managed_inner(
+					ReplacementMode::AtomicControl,
+					root,
+					recovery,
+					&relative_path,
+					data.as_ref(),
+					&expected_dev,
+					&expected_ino,
+					&expected_size,
+					&expected_mtime_ns,
+					&expected_ctime_ns,
+					&expected_sha256,
+				)
+			})
+		}
+		#[cfg(not(target_os = "linux"))]
+		{
+			let _ = (
+				relative_path,
+				data,
+				expected_dev,
+				expected_ino,
+				expected_size,
+				expected_mtime_ns,
+				expected_ctime_ns,
+				expected_sha256,
+			);
+			RecoveryFsResult::failure("atomic_unavailable")
 		}
 	}
 
@@ -1900,6 +2293,110 @@ impl RecoveryFsRoot {
 		}
 	}
 
+	/// Issue a direct-child control file without ever creating a second link.
+	#[napi]
+	pub fn rename_managed_file_atomic_no_replace(
+		&self,
+		source_relative_path: String,
+		destination_relative_path: String,
+		expected_dev: String,
+		expected_ino: String,
+		expected_size: String,
+		expected_mtime_ns: String,
+		expected_ctime_ns: String,
+		expected_sha256: String,
+	) -> RecoveryFsPublishResult {
+		#[cfg(target_os = "linux")]
+		{
+			with_root_publish(&self.root, |root| {
+				publish_managed_file(
+					root,
+					&source_relative_path,
+					&destination_relative_path,
+					&expected_dev,
+					&expected_ino,
+					&expected_size,
+					&expected_mtime_ns,
+					&expected_ctime_ns,
+					&expected_sha256,
+					FileRenameMode::AtomicOnly,
+				)
+			})
+		}
+		#[cfg(not(target_os = "linux"))]
+		{
+			let _ = (
+				source_relative_path,
+				destination_relative_path,
+				expected_dev,
+				expected_ino,
+				expected_size,
+				expected_mtime_ns,
+				expected_ctime_ns,
+				expected_sha256,
+			);
+			RecoveryFsPublishResult::failure(
+				"not_committed",
+				"not_attempted",
+				"atomic_unavailable",
+				"preflight",
+				"atomic_unavailable",
+				None,
+			)
+		}
+	}
+
+	/// Retain the descriptor before queueing so a later close cannot revoke
+	/// this move or block on its hashing, rename, and durability checks.
+	#[napi]
+	pub fn rename_managed_file_no_replace_async(
+		&self,
+		source_relative_path: String,
+		destination_relative_path: String,
+		expected_dev: String,
+		expected_ino: String,
+		expected_size: String,
+		expected_mtime_ns: String,
+		expected_ctime_ns: String,
+		expected_sha256: String,
+	) -> crate::task::Promise<RecoveryFsPublishResult> {
+		#[cfg(target_os = "linux")]
+		let root = self
+			.root
+			.lock()
+			.as_ref()
+			.ok_or("closed")
+			.and_then(|file| file.try_clone().map_err(|_| "io_error"));
+		#[cfg(not(target_os = "linux"))]
+		let result = self.rename_managed_file_no_replace(
+			source_relative_path,
+			destination_relative_path,
+			expected_dev,
+			expected_ino,
+			expected_size,
+			expected_mtime_ns,
+			expected_ctime_ns,
+			expected_sha256,
+		);
+		crate::task::blocking("rename_managed_file_no_replace", (), move |_| {
+			#[cfg(target_os = "linux")]
+			let result = root.map_or_else(publish_preflight_failure, |root| {
+				rename_managed_file_no_replace(
+					&root,
+					&source_relative_path,
+					&destination_relative_path,
+					&expected_dev,
+					&expected_ino,
+					&expected_size,
+					&expected_mtime_ns,
+					&expected_ctime_ns,
+					&expected_sha256,
+				)
+			});
+			Ok(result)
+		})
+	}
+
 	/// Snapshot a managed directory tree entirely through the retained root.
 	#[napi]
 	pub fn snapshot_managed_tree(
@@ -1964,6 +2461,40 @@ impl RecoveryFsRoot {
 				"atomic_unavailable",
 				"preflight",
 				"unsupported_platform",
+				None,
+			)
+		}
+	}
+
+	/// Issue a managed tree without exposing a temporary destination directory.
+	#[napi]
+	pub fn rename_managed_tree_atomic_no_replace(
+		&self,
+		source_relative_path: String,
+		destination_relative_path: String,
+		expected: crate::path_identity::NativeDirectoryTreeSnapshot,
+	) -> RecoveryFsPublishResult {
+		#[cfg(target_os = "linux")]
+		{
+			with_root_publish(&self.root, |root| {
+				publish_managed_tree(
+					root,
+					&source_relative_path,
+					&destination_relative_path,
+					&expected,
+					TreeRenameMode::AtomicOnly,
+				)
+			})
+		}
+		#[cfg(not(target_os = "linux"))]
+		{
+			let _ = (source_relative_path, destination_relative_path, expected);
+			RecoveryFsPublishResult::failure(
+				"not_committed",
+				"not_attempted",
+				"atomic_unavailable",
+				"preflight",
+				"atomic_unavailable",
 				None,
 			)
 		}
@@ -2140,9 +2671,43 @@ impl RecoveryFsRoot {
 /// other platform returns a durable unsupported-platform result.
 #[napi]
 pub fn open_recovery_fs_root(path: String) -> napi::Result<RecoveryFsRoot> {
+	open_recovery_root(&path, None)
+}
+
+/// Open a managed root whose descriptor matches the captured directory
+/// identity.
+///
+/// When `require_owner_only` is set, the root must also be owner-only. Check
+/// before touching the recovery sidecar. Callers clear `require_owner_only`
+/// only for a configured root that managed storage deliberately leaves at its
+/// own mode.
+#[napi]
+pub fn open_recovery_fs_root_expected(
+	path: String,
+	expected_dev: String,
+	expected_ino: String,
+	require_owner_only: bool,
+) -> napi::Result<RecoveryFsRoot> {
+	open_recovery_root(&path, Some((&expected_dev, &expected_ino, require_owner_only)))
+}
+
+fn open_recovery_root(
+	path: &str,
+	expected: Option<(&str, &str, bool)>,
+) -> napi::Result<RecoveryFsRoot> {
 	#[cfg(target_os = "linux")]
 	{
-		let root = open_root(Path::new(&path)).map_err(napi::Error::from_reason)?;
+		let root = open_root(Path::new(path)).map_err(napi::Error::from_reason)?;
+		if let Some((dev, ino, require_owner_only)) = expected {
+			let retained = identity(&root).map_err(napi::Error::from_reason)?;
+			if retained.dev != dev || retained.ino != ino {
+				return Err(napi::Error::from_reason("identity_mismatch"));
+			}
+			if require_owner_only {
+				crate::path_identity::platform::verify_retained_owner_only_directory(&root)
+					.map_err(napi::Error::from_reason)?;
+			}
+		}
 		let reaper = Arc::new(Mutex::new(RecoveryReaperState::default()));
 		let mut recovery_error = None;
 		let recovery = match open_existing_directory(&root, ".gjc-recovery") {
@@ -2172,7 +2737,7 @@ pub fn open_recovery_fs_root(path: String) -> napi::Result<RecoveryFsRoot> {
 	}
 	#[cfg(not(target_os = "linux"))]
 	{
-		let _ = path;
+		let _ = (path, expected);
 		Err(napi::Error::from_reason("unsupported_platform"))
 	}
 }
@@ -2226,12 +2791,21 @@ fn read_with_limit(
 	Ok(RecoveryFsResult::data(before, data))
 }
 
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+	static AFTER_DIGEST_READ: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
 #[cfg(target_os = "linux")]
 fn digest_hex(file: &File) -> Result<String, &'static str> {
 	use std::fmt::Write as _;
 	let mut reader = file.try_clone().map_err(|_| "io_error")?;
 	reader.seek(SeekFrom::Start(0)).map_err(|_| "io_error")?;
 	let digest = crate::path_identity::digest_reader(&mut reader).map_err(|_| "io_error")?;
+	#[cfg(test)]
+	if let Some(hook) = AFTER_DIGEST_READ.with(|slot| slot.take()) {
+		hook();
+	}
 	let mut encoded = String::with_capacity(digest.len() * 2);
 	for byte in digest {
 		write!(&mut encoded, "{byte:02x}").map_err(|_| "io_error")?;
@@ -2749,7 +3323,17 @@ fn create(
 	data: &[u8],
 	max_content_bytes: u64,
 ) -> Result<RecoveryFsResult, &'static str> {
-	use std::os::fd::{AsRawFd, FromRawFd};
+	create_inner(root, relative_path, data, max_content_bytes, false)
+}
+
+#[cfg(target_os = "linux")]
+fn create_inner(
+	root: &File,
+	relative_path: &str,
+	data: &[u8],
+	max_content_bytes: u64,
+	preserve_on_failure: bool,
+) -> Result<RecoveryFsResult, &'static str> {
 	if data.len() as u64 > max_content_bytes {
 		return Err("content_too_large");
 	}
@@ -2784,6 +3368,10 @@ fn create(
 				.map_err(|error| io_error_code(&error, "fsync_failed"))
 		});
 	if let Err(code) = written {
+		if preserve_on_failure {
+			// An atomic control candidate name may no longer denote our descriptor.
+			return Err(code);
+		}
 		// The file this call created holds a partial copy at best. Remove it, so a
 		// caller retrying a full device does not leave one per attempt; a removal
 		// that cannot be confirmed is reported instead of the retryable code.
@@ -2822,13 +3410,7 @@ fn same_expected(
 	ctime_ns: &str,
 	sha256: &str,
 ) -> Result<bool, &'static str> {
-	let identity = regular_identity(file)?;
-	Ok(identity.dev == dev
-		&& identity.ino == ino
-		&& identity.size == size
-		&& identity.mtime_ns == mtime_ns
-		&& identity.ctime_ns == ctime_ns
-		&& digest_hex(file)? == sha256)
+	ReplacementMode::Managed.matches(file, dev, ino, size, mtime_ns, Some(ctime_ns), sha256)
 }
 
 #[cfg(target_os = "linux")]
@@ -2864,12 +3446,7 @@ fn same_expected_after_rename(
 	mtime_ns: &str,
 	sha256: &str,
 ) -> Result<bool, &'static str> {
-	let identity = regular_identity(file)?;
-	Ok(identity.dev == dev
-		&& identity.ino == ino
-		&& identity.size == size
-		&& identity.mtime_ns == mtime_ns
-		&& digest_hex(file)? == sha256)
+	ReplacementMode::Managed.matches(file, dev, ino, size, mtime_ns, None, sha256)
 }
 
 #[cfg(target_os = "linux")]
@@ -3840,7 +4417,7 @@ fn reap_managed_recovery_candidate(
 	{
 		// Restore an unexpected object when the original name remains free; if it
 		// does not, preserve it under the fresh managed-family quarantine name.
-		let _ = rename_file_no_replace(recovery, &quarantine, recovery, name, || {});
+		let _ = rename_file_no_replace(recovery, &quarantine, recovery, name, None, || {});
 		return ReaperCandidateResult::Preserved;
 	}
 	let Ok(final_named_stat) = statat(recovery, &quarantine) else {
@@ -4014,6 +4591,50 @@ fn rename_managed_file_no_replace(
 	ctime_ns: &str,
 	sha256: &str,
 ) -> RecoveryFsPublishResult {
+	publish_managed_file(
+		root,
+		source,
+		destination,
+		dev,
+		ino,
+		size,
+		mtime_ns,
+		ctime_ns,
+		sha256,
+		FileRenameMode::AllowLink,
+	)
+}
+
+#[cfg(target_os = "linux")]
+enum FileRenameMode {
+	AllowLink,
+	AtomicOnly,
+}
+
+#[cfg(target_os = "linux")]
+fn publish_managed_file(
+	root: &File,
+	source: &str,
+	destination: &str,
+	dev: &str,
+	ino: &str,
+	size: &str,
+	mtime_ns: &str,
+	ctime_ns: &str,
+	sha256: &str,
+	mode: FileRenameMode,
+) -> RecoveryFsPublishResult {
+	if matches!(mode, FileRenameMode::AtomicOnly) {
+		for path in [source, destination] {
+			if path.contains('/') || !matches!(segments(path), Ok(parts) if parts.len() == 1) {
+				return publish_preflight_failure("invalid_request");
+			}
+		}
+		if let Err(code) = crate::path_identity::platform::verify_retained_owner_only_directory(root)
+		{
+			return publish_preflight_failure(code);
+		}
+	}
 	match rename_managed_file_no_replace_inner(
 		root,
 		source,
@@ -4024,6 +4645,7 @@ fn rename_managed_file_no_replace(
 		mtime_ns,
 		ctime_ns,
 		sha256,
+		mode,
 	) {
 		Ok(success) => finish_retained_publish(success),
 		Err(RetainedPublishError::SyncFailures(failures)) => {
@@ -4045,8 +4667,11 @@ fn rename_managed_file_no_replace(
 		Err(RetainedPublishError::PostMutationCode { code, primitive }) => {
 			publish_post_mutation_failure_with_primitive(code, "terminal_identity", primitive, None)
 		},
-		Err(RetainedPublishError::PostMutationIo { code, phase, primitive, os_code }) => {
-			publish_post_mutation_failure_with_primitive(code, phase, primitive, os_code)
+		Err(RetainedPublishError::LinkRetirement { os_code, failures }) => {
+			publish_link_retirement_failure(os_code, failures)
+		},
+		Err(RetainedPublishError::Code("retirement_unavailable")) => {
+			publish_preflight_failure("io_error")
 		},
 		Err(RetainedPublishError::Code(code)) => publish_unknown_failure(code, "terminal_identity"),
 	}
@@ -4063,6 +4688,7 @@ fn rename_managed_file_no_replace_inner(
 	mtime_ns: &str,
 	ctime_ns: &str,
 	sha256: &str,
+	mode: FileRenameMode,
 ) -> Result<RetainedPublishSuccess, RetainedPublishError> {
 	let source_file = open_existing(root, source, false)?;
 	crate::path_identity::platform::verify_created_owner_only_file(&source_file)?;
@@ -4071,17 +4697,42 @@ fn rename_managed_file_no_replace_inner(
 	}
 	let (source_parent, source_name) = open_parent(root, source)?;
 	let (destination_parent, destination_name) = open_parent(root, destination)?;
+	let source_identity = regular_identity(&source_file)?;
+	if source_identity.ctime_ns != ctime_ns
+		|| !stat_matches_regular_identity(&statat(&source_parent, &source_name)?, &source_identity)
+	{
+		return Err("identity_mismatch".into());
+	}
 	// The staged descriptor stays open across publication and is released only
 	// between the fallback's link and its staging unlink, so NFS removes the
 	// staging name instead of silly-renaming it. See `linkat_no_replace`.
-	let result = rename_file_no_replace(
-		&source_parent,
-		&source_name,
-		&destination_parent,
-		&destination_name,
-		move || drop(source_file),
-	);
-	let primitive = result.map_err(retained_file_publish_error)?;
+	let primitive = match mode {
+		FileRenameMode::AllowLink => rename_file_no_replace(
+			&source_parent,
+			&source_name,
+			&destination_parent,
+			&destination_name,
+			Some(&source_identity),
+			move || drop(source_file),
+		)
+		.map_err(retained_file_publish_error)?,
+		// A crash between linkat and retirement would leave a two-link counter.
+		FileRenameMode::AtomicOnly => {
+			if let Err(error) = renameat2_no_replace(
+				&source_parent,
+				&source_name,
+				&destination_parent,
+				&destination_name,
+			) {
+				let errno = error.raw_os_error();
+				if rename_flags_unsupported(errno) || errno == Some(libc::EOPNOTSUPP) {
+					return Err("atomic_unavailable".into());
+				}
+				return Err(retained_file_publish_error(FileNoReplaceError::PreMutation(error)));
+			}
+			NoReplacePrimitive::Renameat2
+		},
+	};
 	// The namespace mutation is authoritative immediately after renameat2 returns
 	// success. Every following failure is therefore committed-but-unproven.
 	let post_mutation_code = |code| RetainedPublishError::PostMutationCode { code, primitive };
@@ -4163,13 +4814,24 @@ fn remove_managed(
 	)? {
 		return Err("identity_mismatch");
 	}
-	let authorized_identity = regular_identity(&authorized)?;
 	let recovery_parent = recovery_directory(root, recovery)?;
 	let quarantine = CString::new(managed_recovery_name(
 		".gjc-managed-remove",
 		MANAGED_REPLACEMENT_ID.fetch_add(1, Ordering::Relaxed),
 	)?)
 	.map_err(|_| "io_error")?;
+	// Rename changes ctime. Prove both the descriptor and the name still match
+	// the original receipt after hashing, before losing that generation signal.
+	let authorized_identity = regular_identity(&authorized)?;
+	if authorized_identity.dev != expected_dev
+		|| authorized_identity.ino != expected_ino
+		|| authorized_identity.size != expected_size
+		|| authorized_identity.mtime_ns != expected_mtime_ns
+		|| authorized_identity.ctime_ns != expected_ctime_ns
+		|| !stat_matches_regular_identity(&statat(&source_parent, &name)?, &authorized_identity)
+	{
+		return Err("identity_mismatch");
+	}
 	// The parent is retained, the names are validated, and the quarantine publish
 	// is atomic no-replace: renameat2(RENAME_NOREPLACE) where supported, else a
 	// linkat(2) fallback for filesystems (e.g. NFS) that reject rename flags.
@@ -4179,10 +4841,14 @@ fn remove_managed(
 	// than silly-renamed. Keeping it open past the unlink would leave the detached
 	// object double-linked on NFS, and every subsequent proof below would fail as
 	// `rollback_unavailable` even though the detach committed correctly.
-	if let Err(error) =
-		rename_file_no_replace(&source_parent, &name, &recovery_parent, &quarantine, move || {
-			drop(authorized);
-		}) {
+	if let Err(error) = rename_file_no_replace(
+		&source_parent,
+		&name,
+		&recovery_parent,
+		&quarantine,
+		Some(&authorized_identity),
+		move || drop(authorized),
+	) {
 		if error.committed() {
 			return Err("rollback_unavailable");
 		}
@@ -4395,6 +5061,9 @@ thread_local! {
 	/// Runs once inside the next `replace_managed` on this thread, while it holds
 	/// the transcript lock, after its identity re-check and before its swap.
 	static BEFORE_MANAGED_REPLACE_EXCHANGE: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+	static CONTROL_REFRESH_ERRNO: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+	static BEFORE_CONTROL_CANDIDATE_DISCARD: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+	static AFTER_CONTROL_RECOVERY_SYNC: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
 /// Every time `lock_managed_transcript` found the lock held, the `(dev, ino)`
@@ -4480,6 +5149,126 @@ fn discard_managed_candidate(parent: &File, name: &CString) {
 }
 
 #[cfg(target_os = "linux")]
+const MAX_CONTROL_BYTES: usize = 44;
+
+#[cfg(target_os = "linux")]
+fn atomic_rename_error(errno: Option<i32>) -> &'static str {
+	if rename_flags_unsupported(errno) || errno == Some(libc::EOPNOTSUPP) {
+		"atomic_unavailable"
+	} else {
+		"io_error"
+	}
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplacementMode {
+	Managed,
+	AtomicControl,
+}
+
+#[cfg(target_os = "linux")]
+impl ReplacementMode {
+	fn digest(self, file: &File) -> Result<String, &'static str> {
+		if self == Self::Managed {
+			return digest_hex(file);
+		}
+		let before = regular_identity(file)?;
+		crate::path_identity::platform::verify_created_owner_only_file(file)?;
+		// Bound even a concurrent append, independent of the observed st_size.
+		let mut reader = file;
+		reader.seek(SeekFrom::Start(0)).map_err(|_| "io_error")?;
+		let mut bytes = Vec::with_capacity(MAX_CONTROL_BYTES + 1);
+		reader
+			.take((MAX_CONTROL_BYTES + 1) as u64)
+			.read_to_end(&mut bytes)
+			.map_err(|_| "io_error")?;
+		#[cfg(test)]
+		if let Some(hook) = AFTER_DIGEST_READ.with(|slot| slot.take()) {
+			hook();
+		}
+		if bytes.len() > MAX_CONTROL_BYTES
+			|| before.size != bytes.len().to_string()
+			|| regular_identity(file)? != before
+		{
+			return Err("identity_mismatch");
+		}
+		Ok(hex_digest(Sha256::digest(bytes).into()))
+	}
+
+	fn matches(
+		self,
+		file: &File,
+		dev: &str,
+		ino: &str,
+		size: &str,
+		mtime_ns: &str,
+		ctime_ns: Option<&str>,
+		sha256: &str,
+	) -> Result<bool, &'static str> {
+		let identity = regular_identity(file)?;
+		Ok(identity.dev == dev
+			&& identity.ino == ino
+			&& identity.size == size
+			&& identity.mtime_ns == mtime_ns
+			&& ctime_ns.is_none_or(|ctime| identity.ctime_ns == ctime)
+			&& self.digest(file)? == sha256
+			&& (self == Self::Managed || regular_identity(file)? == identity))
+	}
+}
+
+#[cfg(target_os = "linux")]
+fn discard_unsupported_control_candidate(
+	parent: &File,
+	name: &CString,
+	file: &File,
+	identity: &RecoveryFsIdentity,
+	digest: &str,
+) {
+	#[cfg(test)]
+	if let Some(hook) = BEFORE_CONTROL_CANDIDATE_DISCARD.with(|hook| hook.borrow_mut().take()) {
+		hook();
+	}
+	// Both the first refresh and exchange can be unsupported. Retire only
+	// this candidate, preserving the original error on any cleanup failure.
+	let private = format!(
+		".gjc-control-retire-{}-{}",
+		std::process::id(),
+		MANAGED_REPLACEMENT_ID.fetch_add(1, Ordering::Relaxed)
+	);
+	let verify = |directory: &File, leaf: &CString| {
+		let stale = || std::io::Error::from_raw_os_error(libc::ESTALE);
+		crate::path_identity::platform::verify_retained_owner_only_directory(directory)
+			.map_err(|_| stale())?;
+		if ReplacementMode::AtomicControl.digest(file).as_deref() != Ok(digest) {
+			return Err(stale());
+		}
+		let current = regular_identity(file).map_err(|_| stale())?;
+		let named = statat(directory, leaf).map_err(|_| stale())?;
+		// Private rename advances ctime; the retained FD and the detached
+		// name must agree on the new generation as well as the original inode.
+		if !stat_matches_regular_identity(&named, &current)
+			|| !stat_matches_regular_identity_after_rename(&named, identity)
+			|| (directory.as_raw_fd() == parent.as_raw_fd() && &current != identity)
+		{
+			return Err(stale());
+		}
+		Ok(())
+	};
+	// Cleanup is best effort, but still sync every transition. The original
+	// unsupported-primitive error remains authoritative for this candidate.
+	if verify(parent, name).is_err() {
+		return;
+	}
+	let Ok(slot) = RetirementSlot::claim(parent, &private) else {
+		return;
+	};
+	let _ = retire_private_file(parent, name, slot, verify, |directory| {
+		let _ = directory.sync_all();
+	});
+}
+
+#[cfg(target_os = "linux")]
 fn replace_managed(
 	root: &File,
 	recovery: Option<&File>,
@@ -4492,30 +5281,98 @@ fn replace_managed(
 	expected_ctime_ns: &str,
 	expected_sha256: &str,
 ) -> Result<RecoveryFsResult, &'static str> {
-	let recovery_parent = recovery_directory(root, recovery)?;
-	let authorized = open_existing(root, relative_path, false)?;
-	// Unlocked: a stale writer is refused before it builds a candidate. The check
-	// that decides is repeated under the lock below.
-	if !same_expected(
-		&authorized,
+	replace_managed_inner(
+		ReplacementMode::Managed,
+		root,
+		recovery,
+		relative_path,
+		data,
 		expected_dev,
 		expected_ino,
 		expected_size,
 		expected_mtime_ns,
 		expected_ctime_ns,
 		expected_sha256,
-	)? {
+	)
+}
+
+#[cfg(target_os = "linux")]
+fn verify_control_name(root: &File, name: &CString, authorized: &File) -> Result<(), &'static str> {
+	let named = statat(root, name)?;
+	let opened = authorized.metadata().map_err(|_| "io_error")?;
+	if named.st_dev != opened.dev() || named.st_ino != opened.ino() {
 		return Err("identity_mismatch");
 	}
-	let candidate = (0..16)
+	Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn replace_managed_inner(
+	mode: ReplacementMode,
+	root: &File,
+	recovery: Option<&File>,
+	relative_path: &str,
+	data: &[u8],
+	expected_dev: &str,
+	expected_ino: &str,
+	expected_size: &str,
+	expected_mtime_ns: &str,
+	expected_ctime_ns: &str,
+	expected_sha256: &str,
+) -> Result<RecoveryFsResult, &'static str> {
+	use crate::path_identity::platform::verify_retained_owner_only_directory;
+	let atomic = mode == ReplacementMode::AtomicControl;
+	if atomic {
+		if relative_path.contains('/') || segments(relative_path)?.len() != 1 {
+			return Err("invalid_path");
+		}
+		if data.len() > MAX_CONTROL_BYTES {
+			return Err("content_too_large");
+		}
+		if expected_size != data.len().to_string() {
+			return Err("identity_mismatch");
+		}
+		verify_retained_owner_only_directory(root)?;
+	}
+	let recovery_parent = recovery_directory(root, recovery)?;
+	if atomic {
+		verify_retained_owner_only_directory(&recovery_parent)?;
+	}
+	let authorized = open_existing(root, relative_path, false)?;
+	// A control record fits in 44 bytes. Lock before staging so unsupported locks
+	// and stale waiters leave no in-flight candidate for a live publisher.
+	if atomic {
+		if is_nfs(&authorized)? || !lock_managed_transcript(&authorized)? {
+			return Err("atomic_unavailable");
+		}
+		// Exchange preserves the displaced inode at a recovery name. Its link
+		// count and even its ctime can still match the waiting writer's FD.
+		let leaf = CString::new(relative_path).map_err(|_| "invalid_path")?;
+		verify_control_name(root, &leaf, &authorized)?;
+	}
+	let predecessor_matches = || {
+		mode.matches(
+			&authorized,
+			expected_dev,
+			expected_ino,
+			expected_size,
+			expected_mtime_ns,
+			Some(expected_ctime_ns),
+			expected_sha256,
+		)
+	};
+	if !predecessor_matches()? {
+		return Err("identity_mismatch");
+	}
+	let (candidate, created_identity) = (0..16)
 		.find_map(|_| {
 			let name = managed_recovery_name(
 				".gjc-managed-replace",
 				MANAGED_REPLACEMENT_ID.fetch_add(1, Ordering::Relaxed),
 			)
 			.ok()?;
-			match create(&recovery_parent, &name, data, MAX_MANAGED_CONTENT_BYTES) {
-				Ok(_) => Some(Ok(name)),
+			match create_inner(&recovery_parent, &name, data, MAX_MANAGED_CONTENT_BYTES, atomic) {
+				Ok(created) => Some(Ok((name, created.identity))),
 				Err("already_exists") => None,
 				Err(error) => Some(Err(error)),
 			}
@@ -4526,7 +5383,9 @@ fn replace_managed(
 	let staging_identity = regular_identity(&staging_file)?;
 	crate::path_identity::platform::verify_created_owner_only_file(&staging_file)?;
 	let candidate_digest = hex_digest(Sha256::digest(data).into());
-	if digest_hex(&staging_file)? != candidate_digest {
+	if (atomic && created_identity.as_ref() != Some(&staging_identity))
+		|| mode.digest(&staging_file)? != candidate_digest
+	{
 		return Err("identity_mismatch");
 	}
 	let staging_candidate = candidate;
@@ -4539,21 +5398,46 @@ fn replace_managed(
 	)?;
 	let staging_name = CString::new(staging_candidate).map_err(|_| "io_error")?;
 	let candidate_name = CString::new(candidate.clone()).map_err(|_| "io_error")?;
-	rename_replacement_candidate_no_replace(
+	if atomic
+		&& !stat_matches_regular_identity(
+			&statat(&recovery_parent, &staging_name)?,
+			&staging_identity,
+		) {
+		return Err("identity_mismatch");
+	}
+	// Only the managed link fallback releases the FD during refresh. Keep the
+	// control FD as cleanup authority until the syscall outcome is known.
+	let mut staging_authority = Some(staging_file);
+	let refresh = rename_replacement_candidate_no_replace(
 		&recovery_parent,
 		&staging_name,
 		&recovery_parent,
 		&candidate_name,
-		move || drop(staging_file),
-	)?;
+		mode,
+		|| drop(staging_authority.take()),
+	);
+	if let (true, Err("atomic_unavailable"), Some(file)) =
+		(atomic, refresh, staging_authority.as_ref())
+	{
+		discard_unsupported_control_candidate(
+			&recovery_parent,
+			&staging_name,
+			file,
+			&staging_identity,
+			&candidate_digest,
+		);
+	}
+	drop(staging_authority);
+	refresh?;
 	let candidate_file = open_existing(&recovery_parent, &candidate, false)?;
 	let candidate_identity = regular_identity(&candidate_file)?;
-	if !same_expected_after_rename(
+	if !mode.matches(
 		&candidate_file,
 		&staging_identity.dev,
 		&staging_identity.ino,
 		&staging_identity.size,
 		&staging_identity.mtime_ns,
+		None,
 		&candidate_digest,
 	)? {
 		return Err("identity_mismatch");
@@ -4561,24 +5445,18 @@ fn replace_managed(
 	crate::path_identity::platform::verify_created_owner_only_file(&candidate_file)?;
 	let candidate_parent = recovery_parent;
 	let (destination_parent, destination_name) = open_parent(root, relative_path)?;
-	// The candidate is built and synced; only the re-check and the swap run under
-	// the lock, held on `authorized` until the exchange drops it after `renameat2`.
+	// Ordinary replacements acquire the lock after staging; control records
+	// already hold it. Keep `authorized` locked through `renameat2`.
 	// A managed append to this inode can neither land between the re-check and the
 	// swap, where the swap would displace it out of the live transcript, nor write
 	// the displaced inode afterwards. The link fallback releases `authorized`
 	// before its rename (see `exchange_managed_replacement`), so on a mount without
 	// rename flags the swap step itself stays unserialized.
 	let fenced = (|| {
-		lock_managed_transcript(&authorized)?;
-		if !same_expected(
-			&authorized,
-			expected_dev,
-			expected_ino,
-			expected_size,
-			expected_mtime_ns,
-			expected_ctime_ns,
-			expected_sha256,
-		)? {
+		if !atomic {
+			lock_managed_transcript(&authorized)?;
+		}
+		if !predecessor_matches()? {
 			return Err("identity_mismatch");
 		}
 		// Another writer may have swapped the name since `authorized` was opened.
@@ -4590,12 +5468,31 @@ fn replace_managed(
 		Ok(())
 	})();
 	if let Err(code) = fenced {
-		discard_managed_candidate(&candidate_parent, &candidate_name);
+		if !atomic {
+			discard_managed_candidate(&candidate_parent, &candidate_name);
+		}
 		return Err(code);
 	}
 	#[cfg(test)]
 	if let Some(hook) = BEFORE_MANAGED_REPLACE_EXCHANGE.with(|hook| hook.borrow_mut().take()) {
 		hook();
+	}
+	if atomic {
+		verify_retained_owner_only_directory(root)?;
+		verify_retained_owner_only_directory(&destination_parent)?;
+		verify_retained_owner_only_directory(&candidate_parent)?;
+		let predecessor = regular_identity(&authorized)?;
+		if mode.digest(&candidate_file)? != candidate_digest
+			|| !predecessor_matches()?
+			|| !stat_matches_regular_identity(
+				&statat(&candidate_parent, &candidate_name)?,
+				&candidate_identity,
+			) || !stat_matches_regular_identity(
+			&statat(&destination_parent, &destination_name)?,
+			&predecessor,
+		) {
+			return Err("identity_mismatch");
+		}
 	}
 	// The descriptor proving the destination's identity is held across the
 	// exchange, matching the authority `renameat2` would have carried. On the
@@ -4606,15 +5503,28 @@ fn replace_managed(
 	// costs no provability, because the object is already reachable through the
 	// fallback's temporary name, and the checks below re-prove it from the
 	// candidate name against the identity verified before publication.
-	exchange_managed_replacement(
+	let mut authority = Some(authorized);
+	let exchange = exchange_managed_replacement(
 		&candidate_parent,
 		&candidate_name,
 		&destination_parent,
 		&destination_name,
-		move || {
-			drop(authorized);
-		},
-	)?;
+		mode,
+		|| drop(authority.take()),
+	);
+	// Only a definitive refusal of this exchange leaves a disposable candidate.
+	// An ambiguous failure or a later failure may leave rollback evidence there.
+	if atomic && exchange == Err("atomic_unavailable") {
+		discard_unsupported_control_candidate(
+			&candidate_parent,
+			&candidate_name,
+			&candidate_file,
+			&candidate_identity,
+			&candidate_digest,
+		);
+	}
+	drop(authority);
+	exchange?;
 	let verified =
 		(|| -> Result<(RecoveryFsIdentity, RecoveryFsIdentity, File, File), &'static str> {
 			let displaced = open_existing(
@@ -4628,15 +5538,16 @@ fn replace_managed(
 			let named_candidate = regular_identity(&candidate_file)?;
 			if named_candidate.dev != candidate_identity.dev
 				|| named_candidate.ino != candidate_identity.ino
-				|| digest_hex(&candidate_file)? != candidate_digest
+				|| mode.digest(&candidate_file)? != candidate_digest
 				|| replacement_identity.dev != candidate_identity.dev
 				|| replacement_identity.ino != candidate_identity.ino
-				|| !same_expected_after_rename(
+				|| !mode.matches(
 					&displaced,
 					expected_dev,
 					expected_ino,
 					expected_size,
 					expected_mtime_ns,
+					None,
 					expected_sha256,
 				)? {
 				return Err("identity_mismatch");
@@ -4665,10 +5576,19 @@ fn replace_managed(
 	let terminal_replacement =
 		statat(&destination_parent, &destination_name).map_err(|_| "io_error")?;
 	let terminal_displaced = statat(&candidate_parent, &candidate_name).map_err(|_| "io_error")?;
+	let terminal_digest = |file: &File| {
+		mode.digest(file).map_err(|code| {
+			if atomic {
+				"identity_changed_after_write"
+			} else {
+				code
+			}
+		})
+	};
 	if terminal_replacement_identity != replacement_identity
 		|| terminal_displaced_identity != displaced_identity
-		|| digest_hex(&replacement)? != candidate_digest
-		|| digest_hex(&displaced)? != expected_sha256
+		|| terminal_digest(&replacement)? != candidate_digest
+		|| terminal_digest(&displaced)? != expected_sha256
 		|| !stat_matches_regular_identity(&terminal_replacement, &terminal_replacement_identity)
 		|| !stat_matches_regular_identity(&terminal_displaced, &terminal_displaced_identity)
 	{
@@ -4682,11 +5602,33 @@ fn replace_managed(
 		MANAGED_REPLACEMENT_ID.fetch_add(1, Ordering::Relaxed),
 	)?;
 	let completed_candidate_name = CString::new(completed_candidate).map_err(|_| "io_error")?;
-	if rename_file_no_replace(
+	if atomic {
+		verify_retained_owner_only_directory(&destination_parent)
+			.map_err(|_| "rollback_unavailable")?;
+		verify_retained_owner_only_directory(&candidate_parent)
+			.map_err(|_| "rollback_unavailable")?;
+		let live = statat(&destination_parent, &destination_name)
+			.map_err(|_| "identity_changed_after_write")?;
+		if !stat_matches_regular_identity(&live, &replacement_identity) {
+			return Err("identity_changed_after_write");
+		}
+		let named = statat(&candidate_parent, &candidate_name).map_err(|_| "rollback_unavailable")?;
+		if !stat_matches_regular_identity(&named, &displaced_identity) {
+			return Err("rollback_unavailable");
+		}
+		renameat2_no_replace(
+			&candidate_parent,
+			&candidate_name,
+			&candidate_parent,
+			&completed_candidate_name,
+		)
+		.map_err(|_| "rollback_unavailable")?;
+	} else if rename_file_no_replace(
 		&candidate_parent,
 		&candidate_name,
 		&candidate_parent,
 		&completed_candidate_name,
+		Some(&terminal_displaced_identity),
 		move || drop(displaced),
 	)
 	.is_err()
@@ -4696,6 +5638,10 @@ fn replace_managed(
 	candidate_parent
 		.sync_all()
 		.map_err(|_| "rollback_unavailable")?;
+	#[cfg(test)]
+	if atomic && let Some(hook) = AFTER_CONTROL_RECOVERY_SYNC.with(|hook| hook.borrow_mut().take()) {
+		hook();
+	}
 	// These check the displaced predecessor's recovery file, not the live
 	// transcript: the rewrite has already landed, so a failure is not a refusal
 	// before the write.
@@ -4705,6 +5651,21 @@ fn replace_managed(
 		|| !reaper_owner_file_stat(&terminal_completed)
 	{
 		return Err("identity_changed_after_write");
+	}
+	if atomic {
+		// Completing and syncing the recovery name can outlive the last check of
+		// the live counter. Prove both its contents and its name before returning
+		// a reservation. The exchange committed; never undo it on a mismatch.
+		verify_retained_owner_only_directory(&destination_parent)
+			.map_err(|_| "identity_changed_after_write")?;
+		if terminal_digest(&replacement)? != candidate_digest {
+			return Err("identity_changed_after_write");
+		}
+		let live = statat(&destination_parent, &destination_name)
+			.map_err(|_| "identity_changed_after_write")?;
+		if !stat_matches_regular_identity(&live, &replacement_identity) {
+			return Err("identity_changed_after_write");
+		}
 	}
 	// Publication is committed and the displaced object remains recoverable under
 	// a terminal name. The reaper retains it for the configured TTL, then removes
@@ -4735,8 +5696,11 @@ fn install(root: &File, source: &str, destination: &str) -> RecoveryFsPublishRes
 		Err(RetainedPublishError::PostMutationCode { code, primitive }) => {
 			publish_post_mutation_failure_with_primitive(code, "terminal_identity", primitive, None)
 		},
-		Err(RetainedPublishError::PostMutationIo { code, phase, primitive, os_code }) => {
-			publish_post_mutation_failure_with_primitive(code, phase, primitive, os_code)
+		Err(RetainedPublishError::LinkRetirement { os_code, failures }) => {
+			publish_link_retirement_failure(os_code, failures)
+		},
+		Err(RetainedPublishError::Code("retirement_unavailable")) => {
+			publish_preflight_failure("io_error")
 		},
 		Err(RetainedPublishError::Code(code)) => publish_unknown_failure(code, "terminal_identity"),
 	}
@@ -4759,6 +5723,7 @@ fn install_inner(
 		&source_name,
 		&destination_parent,
 		&destination_name,
+		Some(&source_identity),
 		move || drop(source_file),
 	);
 	let primitive = result.map_err(retained_file_publish_error)?;
@@ -4785,6 +5750,259 @@ fn install_inner(
 	)
 	.map_err(|error| bind_post_mutation_error(error, primitive))?;
 	Ok(RetainedPublishSuccess { result: RecoveryFsResult::success(installed_identity), primitive })
+}
+
+#[cfg(target_os = "linux")]
+/// Validate the immutable artifact leaf grammar shared with the TypeScript
+/// publisher: one canonical decimal id (`0` or a nonzero digit followed by
+/// digits) plus `.intent`, `.body`, `.ref`, or `.commit`. The accepted set is a
+/// single path component, so the retained root never needs traversal and no
+/// accepted name can denote another directory.
+fn immutable_artifact_name(name: &str) -> Result<CString, &'static str> {
+	let Some((number, suffix)) = name.split_once('.') else {
+		return Err("invalid_path");
+	};
+	if !matches!(suffix, "intent" | "body" | "ref" | "commit")
+		|| number.is_empty()
+		|| number.as_bytes().iter().any(|byte| !byte.is_ascii_digit())
+		|| (number.len() > 1 && number.starts_with('0'))
+	{
+		return Err("invalid_path");
+	}
+	CString::new(name).map_err(|_| "invalid_path")
+}
+
+#[cfg(target_os = "linux")]
+/// Map an `O_TMPFILE` open failure to a durable fail-closed result code. A
+/// filesystem that does not implement anonymous temporary inodes has no safe
+/// fallback: a named staging file would reintroduce the unbounded residue this
+/// publication path exists to remove.
+fn immutable_artifact_open_error(error: &std::io::Error) -> &'static str {
+	match error.raw_os_error() {
+		Some(libc::EOPNOTSUPP | libc::EINVAL | libc::ENOSYS) => "unsupported_filesystem",
+		Some(libc::EACCES | libc::EPERM) => "permission_denied",
+		Some(libc::ENOSPC | libc::EDQUOT) => "no_space",
+		_ => "io_error",
+	}
+}
+
+#[cfg(target_os = "linux")]
+/// Do not require `CAP_DAC_READ_SEARCH` for `linkat(AT_EMPTY_PATH)`. Start at
+/// the kernel procfs root, not an arbitrary fd directory or a proc subtree.
+/// Resolve the current thread's fd directory without crossing a mount or
+/// following a magic link. Linux `proc_thread_self_get_link` returns the
+/// relative string `<tgid>/task/<tid>` in the proc mount's PID namespace.
+/// Unlike the numeric fd entries, it does not jump via `nd_jump_link`.
+/// Keep `RESOLVE_NO_MAGICLINKS` here, but not `RESOLVE_NO_SYMLINKS`.
+fn artifact_fd_directory(proc_root: &File) -> Result<File, &'static str> {
+	let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+	// SAFETY: proc_root remains open and stat is writable for the syscall.
+	if unsafe { libc::fstatfs(proc_root.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+		return Err("unsupported_filesystem");
+	}
+	// SAFETY: fstatfs succeeded above.
+	let stat = unsafe { stat.assume_init() };
+	if stat.f_type != libc::PROC_SUPER_MAGIC
+		|| proc_root.metadata().map_err(|_| "io_error")?.ino() != 1
+	{
+		return Err("unsupported_filesystem");
+	}
+	// SAFETY: open_how is the kernel integer-only ABI, initialized to zero
+	// as required for all unused and future fields.
+	let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+	how.flags = (libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64;
+	how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_XDEV | libc::RESOLVE_NO_MAGICLINKS;
+	// SAFETY: retained root, static relative name and a live open_how of the
+	// supplied size.
+	let fd = unsafe {
+		libc::syscall(
+			libc::SYS_openat2,
+			proc_root.as_raw_fd(),
+			c"thread-self/fd".as_ptr(),
+			&how,
+			std::mem::size_of_val(&how),
+		)
+	};
+	if fd < 0 {
+		return Err("unsupported_filesystem");
+	}
+	// SAFETY: successful openat2 returned a new owned descriptor.
+	Ok(unsafe { File::from_raw_fd(fd as libc::c_int) })
+}
+
+#[cfg(target_os = "linux")]
+fn immutable_artifact_link_error(error: &std::io::Error) -> &'static str {
+	match error.raw_os_error() {
+		Some(libc::EEXIST) => "already_exists",
+		Some(libc::EACCES | libc::EPERM) => "permission_denied",
+		Some(libc::ENOSPC | libc::EDQUOT) => "no_space",
+		Some(libc::ENOENT | libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL) => {
+			"unsupported_filesystem"
+		},
+		_ => "io_error",
+	}
+}
+
+#[cfg(target_os = "linux")]
+/// Verify the anonymous inode itself before anything is linked: regular,
+/// still single-unlinked (`st_nlink == 0`), owner-only, exact size, and the
+/// exact digest the caller supplied.
+fn verify_anonymous_immutable_inode(
+	inode: &File,
+	expected_size: u64,
+	expected_digest: &str,
+) -> Result<(), &'static str> {
+	crate::path_identity::platform::verify_created_owner_only_file(inode)?;
+	let stat = inode.metadata().map_err(|_| "io_error")?;
+	if stat.nlink() != 0
+		|| stat.size() != expected_size
+		|| stat.mode() & 0o7777 != 0o600
+		|| digest_hex(inode)? != expected_digest
+	{
+		return Err("identity_mismatch");
+	}
+	Ok(())
+}
+
+#[cfg(target_os = "linux")]
+/// Compare the retained inode descriptor with the directory entry that first
+/// made it visible. Both observations must agree on dev/ino, size, single-link
+/// state, owner-only mode/owner security, and digest; the ACL and content
+/// checks use the original descriptor. Never reopen or remove a substitute.
+fn verify_published_immutable_artifact(
+	root: &File,
+	name: &CString,
+	inode: &File,
+	expected_size: u64,
+	expected_digest: &str,
+) -> Result<RecoveryFsIdentity, &'static str> {
+	let mut identity = regular_identity(inode).map_err(|_| "identity_mismatch")?;
+	crate::path_identity::platform::verify_retained_owner_only_directory(root)?;
+	crate::path_identity::platform::verify_created_owner_only_file(inode)?;
+	if identity.size != expected_size.to_string()
+		|| digest_hex(inode)? != expected_digest
+		|| regular_identity(inode)? != identity
+	{
+		return Err("identity_mismatch");
+	}
+	let named = statat(root, name).map_err(|_| "identity_mismatch")?;
+	if named.st_mode & 0o7777 != 0o600 || !stat_matches_regular_identity(&named, &identity) {
+		return Err("identity_mismatch");
+	}
+	identity.sha256 = Some(expected_digest.to_owned());
+	Ok(identity)
+}
+
+#[cfg(target_os = "linux")]
+/// Publish one immutable artifact leaf beneath the retained root without
+/// creating any named staging file. An `O_TMPFILE` inode is written, synced,
+/// and verified anonymously, then revealed by one no-replace `linkat`.
+///
+/// Safety rationale:
+/// - `O_TMPFILE` has no directory entry, so a failure during write, sync, or
+///   anonymous verification leaves no `.gjc-publish-*` residue behind.
+/// - `O_TMPFILE` is deliberately opened without `O_EXCL`: the kernel marks an
+///   `O_TMPFILE` inode as linkable only when `O_EXCL` was not supplied.
+/// - `linkat` without replacement semantics fails with `EEXIST` when the leaf
+///   already exists; no existing artifact is ever overwritten.
+/// - Everything after the link is committed-but-maybe-uncertain. Failures are
+///   reported without unlinking or retrying, because deleting a name after the
+///   link could remove another publisher's artifact and a retry could create a
+///   second visibility point.
+/// - The numeric source is resolved from a retained kernel fd directory. The
+///   owned anonymous file stays live; no path fallback or retry is allowed.
+fn publish_immutable_artifact(
+	root: &File,
+	name: &str,
+	data: &[u8],
+) -> Result<RecoveryFsIdentity, &'static str> {
+	if data.len() as u64 > MAX_MANAGED_CONTENT_BYTES {
+		return Err("content_too_large");
+	}
+	let leaf = immutable_artifact_name(name)?;
+	crate::path_identity::platform::verify_retained_owner_only_directory(root)?;
+	let expected_digest = hex_digest(Sha256::digest(data).into());
+	let expected_size = data.len() as u64;
+	// O_TMPFILE allocates an unnamed inode in the retained root's filesystem.
+	// O_CLOEXEC keeps the descriptor from leaking into child processes, and no
+	// O_EXCL keeps the inode linkable by this owner.
+	// SAFETY: the retained root fd is live, the `.` pathname is a static directory
+	// name, and the fixed flags and mode form a valid O_TMPFILE request.
+	let fd = unsafe {
+		libc::openat(
+			root.as_raw_fd(),
+			c".".as_ptr(),
+			libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC,
+			0o600,
+		)
+	};
+	if fd < 0 {
+		return Err(immutable_artifact_open_error(&std::io::Error::last_os_error()));
+	}
+	// SAFETY: successful openat transferred a uniquely owned descriptor.
+	let mut anonymous = unsafe { File::from_raw_fd(fd) };
+	crate::path_identity::platform::secure_created_owner_only_file(&anonymous)?;
+	anonymous
+		.write_all(data)
+		.map_err(|error| io_error_code(&error, "io_error"))?;
+	anonymous
+		.sync_all()
+		.map_err(|error| io_error_code(&error, "fsync_failed"))?;
+	verify_anonymous_immutable_inode(&anonymous, expected_size, &expected_digest)?;
+	crate::path_identity::platform::verify_retained_owner_only_directory(root)?;
+	#[cfg(test)]
+	if let Some(code) = BEFORE_IMMUTABLE_ARTIFACT_LINK.with(|fault| fault.take()) {
+		// Test-only boundary: the anonymous inode is fully written, synced, and
+		// verified, but no directory entry has been created yet.
+		return Err(code);
+	}
+	use std::os::unix::fs::OpenOptionsExt;
+	let proc_root = File::options()
+		.read(true)
+		.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_PATH)
+		.open("/proc")
+		.map_err(|_| "unsupported_filesystem")?;
+	let sources = artifact_fd_directory(&proc_root)?;
+	let source = CString::new(anonymous.as_raw_fd().to_string()).map_err(|_| "invalid_path")?;
+	// SAFETY: both directory fds and the anonymous file are live. Only the
+	// source fd magic link is followed, never a destination entry.
+	let linked = unsafe {
+		libc::linkat(
+			sources.as_raw_fd(),
+			source.as_ptr(),
+			root.as_raw_fd(),
+			leaf.as_ptr(),
+			libc::AT_SYMLINK_FOLLOW,
+		)
+	};
+	if linked != 0 {
+		return Err(immutable_artifact_link_error(&std::io::Error::last_os_error()));
+	}
+	// The link is the first visibility point; from here every failure is
+	// reported without cleanup or retry.
+	let published = verify_published_immutable_artifact(
+		root,
+		&leaf,
+		&anonymous,
+		expected_size,
+		&expected_digest,
+	)?;
+	sync_parent(root).map_err(|error| io_error_code(&error, "fsync_failed"))?;
+	#[cfg(test)]
+	if let Some(hook) = AFTER_IMMUTABLE_ARTIFACT_PARENT_SYNC.with(|hook| hook.borrow_mut().take()) {
+		hook();
+	}
+	let identity = verify_published_immutable_artifact(
+		root,
+		&leaf,
+		&anonymous,
+		expected_size,
+		&expected_digest,
+	)?;
+	if identity != published {
+		return Err("identity_mismatch");
+	}
+	Ok(identity)
 }
 
 #[cfg(target_os = "linux")]
@@ -5167,7 +6385,24 @@ fn rename_managed_tree_no_replace(
 	destination: &str,
 	expected: &crate::path_identity::NativeDirectoryTreeSnapshot,
 ) -> RecoveryFsPublishResult {
-	match rename_managed_tree_no_replace_inner(root, source, destination, expected) {
+	publish_managed_tree(root, source, destination, expected, TreeRenameMode::AllowMkdirClaim)
+}
+
+#[cfg(target_os = "linux")]
+enum TreeRenameMode {
+	AllowMkdirClaim,
+	AtomicOnly,
+}
+
+#[cfg(target_os = "linux")]
+fn publish_managed_tree(
+	root: &File,
+	source: &str,
+	destination: &str,
+	expected: &crate::path_identity::NativeDirectoryTreeSnapshot,
+	mode: TreeRenameMode,
+) -> RecoveryFsPublishResult {
+	match rename_managed_tree_no_replace_inner(root, source, destination, expected, mode) {
 		Ok(success) => finish_retained_publish(success),
 		Err(RetainedPublishError::SyncFailures(failures)) => {
 			publish_post_mutation_sync_failures(failures)
@@ -5188,8 +6423,8 @@ fn rename_managed_tree_no_replace(
 		Err(RetainedPublishError::PostMutationCode { code, primitive }) => {
 			publish_post_mutation_failure_with_primitive(code, "terminal_identity", primitive, None)
 		},
-		Err(RetainedPublishError::PostMutationIo { code, phase, primitive, os_code }) => {
-			publish_post_mutation_failure_with_primitive(code, phase, primitive, os_code)
+		Err(RetainedPublishError::LinkRetirement { os_code, failures }) => {
+			publish_link_retirement_failure(os_code, failures)
 		},
 		Err(RetainedPublishError::Code(code)) => publish_unknown_failure(code, "terminal_identity"),
 	}
@@ -5201,6 +6436,7 @@ fn rename_managed_tree_no_replace_inner(
 	source: &str,
 	destination: &str,
 	expected: &crate::path_identity::NativeDirectoryTreeSnapshot,
+	mode: TreeRenameMode,
 ) -> Result<RetainedPublishSuccess, RetainedPublishError> {
 	let before = snapshot_managed_tree(root, source)?
 		.snapshot
@@ -5210,16 +6446,29 @@ fn rename_managed_tree_no_replace_inner(
 	}
 	let (source_parent, source_name) = open_parent(root, source)?;
 	let (destination_parent, destination_name) = open_parent(root, destination)?;
-	let primitive = match rename_tree_no_replace(
-		&source_parent,
-		&source_name,
-		&destination_parent,
-		&destination_name,
-	) {
+	let renamed = match mode {
+		TreeRenameMode::AllowMkdirClaim => rename_tree_no_replace(
+			&source_parent,
+			&source_name,
+			&destination_parent,
+			&destination_name,
+		),
+		TreeRenameMode::AtomicOnly => {
+			renameat2_no_replace(&source_parent, &source_name, &destination_parent, &destination_name)
+				.map(|()| NoReplacePrimitive::Renameat2)
+		},
+	};
+	let primitive = match renamed {
 		Ok(primitive) => primitive,
 		Err(error) => {
+			let errno = error.raw_os_error();
+			if matches!(mode, TreeRenameMode::AtomicOnly)
+				&& (rename_flags_unsupported(errno) || errno == Some(libc::EOPNOTSUPP))
+			{
+				return Err("atomic_unavailable".into());
+			}
 			return Err(
-				match error.raw_os_error() {
+				match errno {
 					Some(libc::EEXIST) => "already_exists",
 					Some(libc::ENOSYS) => "atomic_unavailable",
 					Some(libc::EINVAL) => "invalid_request",
@@ -5549,6 +6798,320 @@ mod tests {
 
 	fn file_digest(contents: &[u8]) -> String {
 		hex_digest(Sha256::digest(contents).into())
+	}
+
+	fn control_fixture() -> (TempDir, File, RecoveryFsIdentity) {
+		control_leaf_fixture("counter")
+	}
+
+	fn control_leaf_fixture(name: &str) -> (TempDir, File, RecoveryFsIdentity) {
+		let temporary = TempDir::new();
+		let root = temporary.root();
+		root
+			.set_permissions(fs::Permissions::from_mode(0o700))
+			.expect("owner-only root");
+		let identity = managed_file(&root, name, b"0001");
+		(temporary, root, identity)
+	}
+
+	fn swap_control(
+		root: &File,
+		identity: &RecoveryFsIdentity,
+		path: &str,
+		data: &[u8],
+	) -> Result<RecoveryFsResult, &'static str> {
+		replace_managed_inner(
+			ReplacementMode::AtomicControl,
+			root,
+			None,
+			path,
+			data,
+			&identity.dev,
+			&identity.ino,
+			&identity.size,
+			&identity.mtime_ns,
+			&identity.ctime_ns,
+			&file_digest(b"0001"),
+		)
+	}
+
+	#[test]
+	fn atomic_control_discards_only_definitively_unsupported_refreshes() {
+		let (temporary, root, identity) = control_fixture();
+		let recovery = temporary.0.join(".gjc-recovery");
+		fs::create_dir_all(&recovery).expect("existing recovery directory");
+		fs::set_permissions(&recovery, fs::Permissions::from_mode(0o2700)).expect("setgid recovery");
+		for code in [libc::EINVAL, libc::ENOSYS, libc::EOPNOTSUPP] {
+			CONTROL_REFRESH_ERRNO.with(|fault| fault.set(Some(code)));
+			let result = swap_control(&root, &identity, "counter", b"0002");
+			assert_eq!(result.err(), Some("atomic_unavailable"));
+			assert_eq!(fs::read_dir(&recovery).expect("recovery").count(), 0);
+		}
+		CONTROL_REFRESH_ERRNO.with(|fault| fault.set(Some(libc::EIO)));
+		assert_eq!(swap_control(&root, &identity, "counter", b"0002").err(), Some("io_error"));
+		let mut entries = fs::read_dir(recovery).expect("recovery");
+		let candidate = entries.next().expect("candidate").expect("entry").path();
+		assert_eq!(fs::read(candidate).expect("preserved candidate"), b"0002");
+		assert!(entries.next().is_none());
+		let file = File::open(temporary.0.join("counter")).expect("live predecessor");
+		assert!(regular_identity(&file).expect("identity") == identity);
+		assert_eq!(fs::read(temporary.0.join("counter")).expect("counter"), b"0001");
+	}
+
+	#[test]
+	fn atomic_control_rejects_unsupported_exchange_without_fallback() {
+		let (temporary, root, identity) = control_fixture();
+		let recovery = temporary.0.join(".gjc-recovery");
+		for code in [libc::EINVAL, libc::ENOSYS, libc::EOPNOTSUPP] {
+			set_retained_publish_faults([RetainedPublishFault::Rename(code)]);
+			let result = swap_control(&root, &identity, "counter", b"0002");
+			assert_eq!(result.err(), Some("atomic_unavailable"));
+			assert_eq!(fs::read_dir(&recovery).expect("recovery").count(), 0);
+			let file = File::open(temporary.0.join("counter")).expect("live predecessor");
+			assert!(regular_identity(&file).expect("identity") == identity);
+			assert_eq!(fs::read(temporary.0.join("counter")).expect("counter"), b"0001");
+		}
+	}
+
+	#[test]
+	fn atomic_control_unsupported_exchange_preserves_replaced_candidate() {
+		set_retained_publish_faults([RetainedPublishFault::Rename(libc::EOPNOTSUPP)]);
+		assert_replaced_control_candidate_preserved();
+	}
+
+	#[test]
+	fn atomic_control_unsupported_refresh_preserves_replaced_candidate() {
+		CONTROL_REFRESH_ERRNO.with(|fault| fault.set(Some(libc::EOPNOTSUPP)));
+		assert_replaced_control_candidate_preserved();
+	}
+
+	fn assert_replaced_control_candidate_preserved() {
+		let (temporary, root, identity) = control_fixture();
+		let recovery = temporary.0.join(".gjc-recovery");
+		let directory = temporary.0.clone();
+		write_reaper_file(&directory, "competitor", b"0002", 0o600);
+		let competitor = File::open(directory.join("competitor")).expect("competitor");
+		BEFORE_CONTROL_CANDIDATE_DISCARD.with(|hook| {
+			*hook.borrow_mut() = Some(Box::new(move || {
+				let candidate = fs::read_dir(directory.join(".gjc-recovery"))
+					.expect("recovery")
+					.next()
+					.expect("candidate")
+					.expect("entry")
+					.path();
+				fs::rename(directory.join("competitor"), candidate).expect("replace candidate");
+			}));
+		});
+		let result = swap_control(&root, &identity, "counter", b"0002");
+		assert_eq!(result.err(), Some("atomic_unavailable"));
+		let mut entries = fs::read_dir(recovery).expect("recovery");
+		let candidate = entries.next().expect("candidate").expect("entry").path();
+		let survivor = File::open(candidate).expect("survivor");
+		let expected = regular_identity(&competitor).expect("competitor identity");
+		assert!(regular_identity(&survivor).expect("survivor identity") == expected);
+		assert!(entries.next().is_none());
+		assert_eq!(fs::read(temporary.0.join("counter")).expect("counter"), b"0001");
+	}
+
+	#[test]
+	fn atomic_control_ambiguous_exchange_preserves_candidate() {
+		let (temporary, root, identity) = control_fixture();
+		set_retained_publish_faults([RetainedPublishFault::Rename(libc::EIO)]);
+		assert_eq!(swap_control(&root, &identity, "counter", b"0002").err(), Some("io_error"));
+		let mut entries = fs::read_dir(temporary.0.join(".gjc-recovery")).expect("recovery");
+		let candidate = entries.next().expect("candidate").expect("entry").path();
+		assert_eq!(fs::read(candidate).expect("preserved candidate"), b"0002");
+		assert!(entries.next().is_none());
+		assert_eq!(fs::read(temporary.0.join("counter")).expect("counter"), b"0001");
+	}
+
+	#[test]
+	fn atomic_control_checks_a_waited_predecessor_before_creating_a_candidate() {
+		let (temporary, root, identity) = control_fixture();
+		let path = temporary.0.join("counter");
+		let holder = File::open(&path).expect("lock predecessor");
+		assert!(lock_managed_transcript(&holder).expect("lock"));
+		let before = managed_transcript_lock_contention(&path);
+		let waiter = std::thread::spawn(move || swap_control(&root, &identity, "counter", b"0002"));
+		let deadline = Instant::now() + Duration::from_secs(5);
+		while managed_transcript_lock_contention(&path) == before
+			&& !waiter.is_finished()
+			&& Instant::now() < deadline
+		{
+			std::thread::sleep(Duration::from_millis(1));
+		}
+		assert!(managed_transcript_lock_contention(&path) > before);
+		let directory = temporary.root();
+		let live = CString::new("counter").expect("leaf");
+		let winner = CString::new("winner").expect("candidate");
+		write_reaper_file(&temporary.0, "winner", b"0003", 0o600);
+		exchange_managed_replacement(
+			&directory,
+			&winner,
+			&directory,
+			&live,
+			ReplacementMode::AtomicControl,
+			|| (),
+		)
+		.expect("commit competing generation");
+		// The predecessor still has one link. No saved timestamp is involved in this
+		// check.
+		assert_eq!(holder.metadata().expect("predecessor").nlink(), 1);
+		assert_eq!(verify_control_name(&directory, &live, &holder), Err("identity_mismatch"));
+		verify_control_name(&directory, &winner, &holder).expect("displaced predecessor");
+		drop(holder);
+		assert_eq!(waiter.join().expect("waiter").err(), Some("identity_mismatch"));
+		assert_eq!(fs::read(&path).expect("winner"), b"0003");
+		assert_eq!(
+			fs::read_dir(temporary.0.join(".gjc-recovery"))
+				.expect("recovery")
+				.count(),
+			0
+		);
+	}
+
+	#[test]
+	fn atomic_control_rejects_same_width_rewrite_after_recovery_sync() {
+		let (temporary, root, identity) = control_fixture();
+		let counter = temporary.0.join("counter");
+		AFTER_CONTROL_RECOVERY_SYNC.with(|hook| {
+			*hook.borrow_mut() = Some(Box::new(move || {
+				assert_eq!(fs::read(&counter).expect("published"), b"0002");
+				fs::write(counter, b"0003").expect("edit counter");
+			}));
+		});
+		let result = swap_control(&root, &identity, "counter", b"0002");
+		assert_eq!(fs::read(temporary.0.join("counter")).expect("edited"), b"0003");
+		assert_eq!(result.err(), Some("identity_changed_after_write"));
+	}
+
+	#[test]
+	fn atomic_control_rejects_identical_successor_after_recovery_sync() {
+		let (temporary, root, identity) = control_fixture();
+		let directory = temporary.0.clone();
+		write_reaper_file(&directory, "successor", b"0002", 0o600);
+		let successor = File::open(directory.join("successor")).expect("successor");
+		AFTER_CONTROL_RECOVERY_SYNC.with(|hook| {
+			*hook.borrow_mut() = Some(Box::new(move || {
+				fs::rename(directory.join("counter"), directory.join("published")).expect("move live");
+				fs::rename(directory.join("successor"), directory.join("counter"))
+					.expect("replace live");
+			}));
+		});
+		let result = swap_control(&root, &identity, "counter", b"0002");
+		let live = File::open(temporary.0.join("counter")).expect("live");
+		assert_eq!(
+			live.metadata().expect("live metadata").ino(),
+			successor.metadata().expect("successor metadata").ino()
+		);
+		assert_eq!(fs::read(temporary.0.join("published")).expect("published"), b"0002");
+		let mut recovery = fs::read_dir(temporary.0.join(".gjc-recovery")).expect("recovery");
+		let evidence = recovery.next().expect("predecessor").expect("entry");
+		assert_eq!(fs::read(evidence.path()).expect("predecessor"), b"0001");
+		assert!(recovery.next().is_none());
+		assert_eq!(result.err(), Some("identity_changed_after_write"));
+	}
+
+	#[test]
+	fn atomic_control_failed_completion_never_restores_the_old_counter() {
+		let (temporary, root, identity) = control_fixture();
+		set_retained_publish_faults([
+			RetainedPublishFault::PassRename,
+			RetainedPublishFault::Rename(libc::EIO),
+		]);
+		let result = swap_control(&root, &identity, "counter", b"0002");
+		assert_eq!(result.err(), Some("rollback_unavailable"));
+		assert_eq!(fs::read(temporary.0.join("counter")).expect("advanced"), b"0002");
+		let reopened = temporary.root();
+		assert_eq!(
+			swap_control(&reopened, &identity, "counter", b"0003").err(),
+			Some("identity_mismatch")
+		);
+		assert_eq!(fs::read(temporary.0.join("counter")).expect("unchanged"), b"0002");
+	}
+
+	#[test]
+	fn atomic_control_stale_name_preserves_competing_file() {
+		let (temporary, root, identity) = control_fixture();
+		let directory = temporary.0.clone();
+		BEFORE_MANAGED_REPLACE_EXCHANGE.with(|hook| {
+			*hook.borrow_mut() = Some(Box::new(move || {
+				fs::rename(directory.join("counter"), directory.join("old")).expect("move counter");
+				write_reaper_file(&directory, "counter", b"0003", 0o600);
+			}));
+		});
+		let result = swap_control(&root, &identity, "counter", b"0002");
+		assert_eq!(result.err(), Some("identity_mismatch"));
+		assert_eq!(fs::read(temporary.0.join("counter")).expect("competitor"), b"0003");
+		assert_eq!(fs::read(temporary.0.join("old")).expect("predecessor"), b"0001");
+	}
+
+	#[test]
+	fn atomic_control_rejects_non_owner_only_files_and_directories() {
+		for path in ["", "counter", ".gjc-recovery"] {
+			let (temporary, root, _) = control_fixture();
+			ensure_managed_directory(&root, ".gjc-recovery").expect("recovery");
+			let mode = if path == "counter" { 0o640 } else { 0o750 };
+			fs::set_permissions(temporary.0.join(path), fs::Permissions::from_mode(mode))
+				.expect("grant group access");
+			let counter = File::open(temporary.0.join("counter")).expect("counter");
+			let identity = regular_identity(&counter).expect("current identity");
+			let result = swap_control(&root, &identity, "counter", b"0002");
+			assert_eq!(result.err(), Some("mode_mismatch"));
+			assert_eq!(fs::read(temporary.0.join("counter")).expect("counter"), b"0001");
+		}
+	}
+
+	#[test]
+	fn atomic_control_checks_leaf_width_and_ctime_before_staging() {
+		let (temporary, root, mut identity) = control_fixture();
+		for (path, data, code) in [
+			("./counter", &b"0002"[..], "invalid_path"),
+			("counter", &b"002"[..], "identity_mismatch"),
+			("counter", &[0; 45][..], "content_too_large"),
+		] {
+			assert_eq!(swap_control(&root, &identity, path, data).err(), Some(code));
+		}
+		identity.ctime_ns = "0".to_owned();
+		let result = swap_control(&root, &identity, "counter", b"0002");
+		assert_eq!(result.err(), Some("identity_mismatch"));
+		assert_eq!(
+			fs::read_dir(temporary.0.join(".gjc-recovery"))
+				.expect("recovery")
+				.count(),
+			0
+		);
+	}
+
+	#[test]
+	fn atomic_control_exchanges_under_lock_and_retains_predecessor() {
+		let (temporary, root, identity) = control_fixture();
+		let peer = File::open(temporary.0.join("counter")).expect("peer descriptor");
+		BEFORE_MANAGED_REPLACE_EXCHANGE.with(|hook| {
+			*hook.borrow_mut() = Some(Box::new(move || {
+				// SAFETY: peer owns a separate open file description for the predecessor.
+				let rc = unsafe { libc::flock(peer.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+				assert_eq!(rc, -1);
+				assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EWOULDBLOCK));
+			}));
+		});
+		let result = swap_control(&root, &identity, "counter", b"0002").expect("exchange");
+		let counter = File::open(temporary.0.join("counter")).expect("new counter");
+		assert!(result.identity == Some(regular_identity(&counter).expect("identity")));
+		assert_eq!(fs::read(temporary.0.join("counter")).expect("counter"), b"0002");
+		let mut recovery = fs::read_dir(temporary.0.join(".gjc-recovery")).expect("recovery");
+		let evidence = recovery
+			.next()
+			.expect("retained predecessor")
+			.expect("entry");
+		assert!(
+			evidence
+				.file_name()
+				.to_string_lossy()
+				.starts_with(".gjc-managed-replace-complete-")
+		);
+		assert_eq!(fs::read(evidence.path()).expect("predecessor"), b"0001");
+		assert!(recovery.next().is_none());
 	}
 
 	fn recovery_name(family: &str, pid: u32, counter: u64, created_at_secs: u64) -> String {
@@ -6477,6 +8040,76 @@ mod tests {
 		assert!(!rename_flags_unsupported(None));
 	}
 
+	fn issue_counter(root: &File, identity: &RecoveryFsIdentity) -> RecoveryFsPublishResult {
+		publish_managed_file(
+			root,
+			"candidate",
+			"counter",
+			&identity.dev,
+			&identity.ino,
+			&identity.size,
+			&identity.mtime_ns,
+			&identity.ctime_ns,
+			&file_digest(b"0001"),
+			FileRenameMode::AtomicOnly,
+		)
+	}
+
+	#[test]
+	fn atomic_counter_issuance_never_links_or_reclassifies_ambiguous_errors() {
+		for (errno, code, state) in [
+			(libc::EINVAL, "atomic_unavailable", "not_committed"),
+			(libc::ENOSYS, "atomic_unavailable", "not_committed"),
+			(libc::EOPNOTSUPP, "atomic_unavailable", "not_committed"),
+			(libc::EIO, "io_error", "unknown"),
+			(libc::EINTR, "interrupted", "unknown"),
+		] {
+			let (temporary, root, identity) = control_leaf_fixture("candidate");
+			set_retained_publish_faults([RetainedPublishFault::Rename(errno)]);
+			let result = issue_counter(&root, &identity);
+			assert!(!result.ok);
+			assert_eq!(result.code.as_deref(), Some(code));
+			assert_eq!(result.mutation_state, state);
+			assert!(!temporary.0.join("counter").exists());
+			let candidate = fs::metadata(temporary.0.join("candidate")).expect("candidate");
+			assert_eq!(std::os::unix::fs::MetadataExt::nlink(&candidate), 1);
+		}
+	}
+
+	#[test]
+	fn atomic_counter_issuance_rejects_insecure_root() {
+		let (temporary, root, identity) = control_leaf_fixture("candidate");
+		root
+			.set_permissions(fs::Permissions::from_mode(0o755))
+			.expect("open permissions");
+		let result = issue_counter(&root, &identity);
+		assert!(!result.ok);
+		assert_eq!(result.mutation_state, "not_committed");
+		assert!(!temporary.0.join("counter").exists());
+		assert_eq!(fs::read(temporary.0.join("candidate")).expect("candidate"), b"0001");
+	}
+
+	#[test]
+	fn atomic_counter_issuance_preserves_existing_counter() {
+		let (temporary, root, identity) = control_leaf_fixture("candidate");
+		managed_file(&root, "counter", b"0002");
+		let result = issue_counter(&root, &identity);
+		assert_eq!(result.code.as_deref(), Some("already_exists"));
+		assert_eq!(result.mutation_state, "not_committed");
+		assert_eq!(fs::read(temporary.0.join("counter")).expect("counter"), b"0002");
+		assert_eq!(fs::read(temporary.0.join("candidate")).expect("candidate"), b"0001");
+	}
+
+	#[test]
+	fn atomic_counter_issuance_moves_candidate_in_one_rename() {
+		let (temporary, root, identity) = control_leaf_fixture("candidate");
+		let result = issue_counter(&root, &identity);
+		assert!(result.ok, "{:?}", result.code);
+		assert_eq!(result.primitive, "renameat2_noreplace");
+		assert!(!temporary.0.join("candidate").exists());
+		assert_eq!(fs::read(temporary.0.join("counter")).expect("counter"), b"0001");
+	}
+
 	#[test]
 	fn file_publish_falls_back_to_linkat_when_rename_flags_unsupported() {
 		for unsupported in [libc::EINVAL, libc::ENOSYS] {
@@ -6540,6 +8173,159 @@ mod tests {
 		assert_eq!(
 			fs::read(temporary.0.join("destination")).expect("published destination"),
 			b"payload"
+		);
+	}
+
+	#[test]
+	fn linkat_skips_stale_retirement_slots_before_publishing() {
+		let temporary = TempDir::new();
+		let root = temporary.root();
+		let source = managed_file(&root, "source", b"payload");
+		let stale = temporary
+			.0
+			.join(format!(".gjc-link-alias-{}-0", std::process::id()));
+		fs::create_dir(&stale).unwrap();
+		fs::write(stale.join("alias"), b"previous").unwrap();
+		let empty = temporary
+			.0
+			.join(format!(".gjc-link-alias-{}-1", std::process::id()));
+		fs::create_dir(&empty).unwrap();
+		let pinned = File::open(&empty).unwrap();
+		set_retained_publish_faults([
+			RetainedPublishFault::Rename(libc::EINVAL),
+			RetainedPublishFault::AliasStart(0),
+		]);
+		let result = install(&root, "source", "destination");
+		assert!(result.ok);
+		assert_eq!(result.primitive, "linkat_noreplace");
+		let published = open_existing(&root, "destination", false).expect("managed read");
+		let receipt = result.identity.unwrap();
+		assert_eq!(receipt.ino, source.ino);
+		assert_eq!(receipt.nlink, "1");
+		assert_eq!(receipt.ctime_ns, regular_identity(&published).unwrap().ctime_ns);
+		assert_eq!(digest_hex(&published).unwrap(), file_digest(b"payload"));
+		assert!(!temporary.0.join("source").exists());
+		assert_eq!(fs::read(stale.join("alias")).unwrap(), b"previous");
+		assert_eq!(fs::metadata(empty).unwrap().ino(), pinned.metadata().unwrap().ino());
+		assert_eq!(fs::read_dir(&temporary.0).unwrap().count(), 3);
+	}
+
+	#[test]
+	fn linkat_exhausted_retirement_slots_never_publish_or_report_destination_conflict() {
+		let temporary = TempDir::new();
+		let root = temporary.root();
+		let source = managed_file(&root, "source", b"payload");
+		for id in 0..LINK_SLOT_ATTEMPTS {
+			fs::create_dir(
+				temporary
+					.0
+					.join(format!(".gjc-link-alias-{}-{id}", std::process::id())),
+			)
+			.unwrap();
+		}
+		set_retained_publish_faults([
+			RetainedPublishFault::Rename(libc::ENOSYS),
+			RetainedPublishFault::AliasStart(0),
+		]);
+		let result = rename_managed_file_no_replace(
+			&root,
+			"source",
+			"destination",
+			&source.dev,
+			&source.ino,
+			&source.size,
+			&source.mtime_ns,
+			&source.ctime_ns,
+			&file_digest(b"payload"),
+		);
+		assert_eq!(result.mutation_state, "not_committed");
+		assert_eq!(result.reason, "io_failure");
+		assert!(result.identity.is_none());
+		assert!(!temporary.0.join("destination").exists());
+		let retained = open_existing(&root, "source", false).expect("original is readable");
+		assert_eq!(regular_identity(&retained).unwrap().ctime_ns, source.ctime_ns);
+		assert_eq!(fs::read_dir(&temporary.0).unwrap().count() as u64, LINK_SLOT_ATTEMPTS + 1);
+	}
+
+	#[test]
+	fn linkat_sync_failure_keeps_one_readable_name_without_losing_a_cross_parent_source() {
+		for cross_parent in [false, true] {
+			let temporary = TempDir::new();
+			let root = temporary.root();
+			let destination = if cross_parent {
+				ensure_managed_directory(&root, "nested").expect("destination parent");
+				"nested/destination"
+			} else {
+				"destination"
+			};
+			let contents = b"committed-payload";
+			let original = managed_file(&root, "source", contents);
+			set_retained_publish_faults([
+				RetainedPublishFault::Rename(libc::EINVAL),
+				RetainedPublishFault::Sync(Some(libc::EIO)),
+				RetainedPublishFault::Sync(cross_parent.then_some(libc::ENOSPC)),
+				RetainedPublishFault::Sync(cross_parent.then_some(libc::EIO)),
+			]);
+			let result = if cross_parent {
+				rename_managed_file_no_replace(
+					&root,
+					"source",
+					destination,
+					&original.dev,
+					&original.ino,
+					&original.size,
+					&original.mtime_ns,
+					&original.ctime_ns,
+					&file_digest(contents),
+				)
+			} else {
+				install(&root, "source", destination)
+			};
+			assert_unsynced(&result, "destination", if cross_parent { 3 } else { 1 });
+			assert_eq!(result.primitive, "linkat_noreplace");
+			assert_eq!(result.phase, "destination_parent_sync");
+			assert_eq!(result.diagnostic.os_code, Some(libc::EIO));
+			assert!(result.identity.is_none());
+			let survivor = if cross_parent {
+				assert_eq!(fs::read_dir(temporary.0.join("nested")).unwrap().count(), 0);
+				assert_eq!(result.diagnostic.sync_failures.unwrap()[1].os_code, Some(libc::ENOSPC));
+				"source"
+			} else {
+				assert!(!temporary.0.join("source").exists());
+				destination
+			};
+			let file = open_existing(&root, survivor, false).expect("reopen surviving file");
+			let current = regular_identity(&file).expect("single-link survivor");
+			assert_eq!(current.ino, original.ino);
+			assert_eq!(current.nlink, "1");
+			assert_eq!(digest_hex(&file).expect("read committed bytes"), file_digest(contents));
+			assert_eq!(
+				fs::read_dir(&temporary.0).expect("parent").count(),
+				if cross_parent { 2 } else { 1 }
+			);
+		}
+	}
+
+	#[test]
+	fn linkat_detach_sync_failure_is_not_an_unlink_failure() {
+		let temporary = TempDir::new();
+		let root = temporary.root();
+		managed_file(&root, "source", b"payload");
+		set_retained_publish_faults([
+			RetainedPublishFault::Rename(libc::EINVAL),
+			RetainedPublishFault::Sync(None),
+			RetainedPublishFault::Sync(Some(libc::ENOSPC)),
+		]);
+		let result = install(&root, "source", "destination");
+		assert_unsynced(&result, "source", 1);
+		assert_eq!(result.phase, "source_parent_sync");
+		assert_eq!(result.diagnostic.os_code, Some(libc::ENOSPC));
+		assert!(!temporary.0.join("source").exists());
+		assert_eq!(
+			fs::metadata(temporary.0.join("destination"))
+				.unwrap()
+				.nlink(),
+			1
 		);
 	}
 
@@ -6614,6 +8400,13 @@ mod tests {
 		assert_eq!(result.code.as_deref(), Some("already_exists"));
 		assert_eq!(result.reason, "destination_exists");
 		assert_eq!(result.mutation_state, "not_committed");
+		// Rejected linkat must also release its preclaimed empty slot.
+		assert_eq!(
+			fs::read_dir(temporary.0.join("source-parent"))
+				.unwrap()
+				.count(),
+			1
+		);
 		// Neither the staging source nor the committed destination is disturbed.
 		assert_eq!(
 			fs::read(temporary.0.join("source-parent/source")).expect("source retained"),
@@ -6650,15 +8443,16 @@ mod tests {
 		let destination_name = CString::new("destination").expect("destination name");
 
 		fs::write(dir.join("source"), b"payload").expect("seed source");
-		linkat_no_replace(&parent, &source_name, &parent, &destination_name, || ())
+		linkat_no_replace(&parent, &source_name, &parent, &destination_name, None, || ())
 			.expect("link publish on the real filesystem");
 		assert_eq!(fs::read(dir.join("destination")).expect("published destination"), b"payload");
 		assert!(!dir.join("source").exists(), "staging source removed after publish");
 
 		fs::write(dir.join("collision"), b"other").expect("seed collision source");
 		let collision_name = CString::new("collision").expect("collision name");
-		let error = linkat_no_replace(&parent, &collision_name, &parent, &destination_name, || ())
-			.expect_err("no-replace must refuse an existing destination");
+		let error =
+			linkat_no_replace(&parent, &collision_name, &parent, &destination_name, None, || ())
+				.expect_err("no-replace must refuse an existing destination");
 		assert_eq!(error.raw_os_error(), Some(libc::EEXIST));
 		assert!(dir.join("collision").exists(), "source is untouched on collision");
 		assert_eq!(
@@ -6667,6 +8461,111 @@ mod tests {
 		);
 
 		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn retained_link_preserves_source_replaced_after_publication() {
+		let temporary = TempDir::new();
+		let parent = temporary.root();
+		let source = CString::new("source").expect("source name");
+		let destination = CString::new("destination").expect("destination name");
+		let original = managed_file(&parent, "source", b"A");
+		let replacement = managed_file(&parent, "replacement", b"B");
+		set_retained_publish_faults([RetainedPublishFault::Rename(libc::EINVAL)]);
+		let result =
+			rename_file_no_replace(&parent, &source, &parent, &destination, Some(&original), || {
+				fs::rename(temporary.0.join("replacement"), temporary.0.join("source"))
+					.expect("replace the source after linkat");
+			});
+		assert!(matches!(result, Err(FileNoReplaceError::PostMutation(_))));
+		assert!(stat_matches_regular_identity_after_rename(
+			&statat(&parent, &source).expect("replacement source"),
+			&replacement
+		));
+		assert!(stat_matches_regular_identity_after_rename(
+			&statat(&parent, &destination).expect("original destination"),
+			&original
+		));
+	}
+
+	#[test]
+	fn linkat_sync_failure_does_not_unlink_a_substituted_source() {
+		let temporary = TempDir::new();
+		let parent = temporary.root();
+		let source = CString::new("source").unwrap();
+		let destination = CString::new("destination").unwrap();
+		let original = managed_file(&parent, "source", b"original");
+		let successor = managed_file(&parent, "replacement", b"new");
+		set_retained_publish_faults([RetainedPublishFault::Sync(Some(libc::EIO))]);
+		let result =
+			linkat_no_replace(&parent, &source, &parent, &destination, Some(&original), || {
+				fs::rename(temporary.0.join("replacement"), temporary.0.join("source")).unwrap();
+			});
+		let error = result.expect_err("reject the substituted source");
+		let RetainedPublishError::LinkRetirement { os_code, failures } =
+			retained_file_publish_error(error)
+		else {
+			panic!("missing retirement error");
+		};
+		let outcome = publish_link_retirement_failure(os_code, failures);
+		assert_eq!(outcome.phase, "source_unlink");
+		assert_eq!(outcome.diagnostic.os_code, Some(libc::ESTALE));
+		assert_eq!(outcome.diagnostic.sync_failures.unwrap()[0].os_code, Some(libc::EIO));
+		assert!(stat_matches_regular_identity_after_rename(
+			&statat(&parent, &source).unwrap(),
+			&successor
+		));
+		assert!(stat_matches_regular_identity_after_rename(
+			&statat(&parent, &destination).unwrap(),
+			&original
+		));
+	}
+
+	#[test]
+	fn retained_alias_preserves_a_replacement_moved_into_isolation() {
+		let temporary = TempDir::new();
+		let parent = temporary.root();
+		let source = CString::new("source").expect("source name");
+		let dir = &temporary.0;
+		fs::write(dir.join("source"), b"A").expect("seed source");
+		fs::hard_link(dir.join("source"), dir.join("destination")).expect("publish A");
+		fs::write(dir.join("replacement"), b"B").expect("seed replacement");
+		let original = statat(&parent, &source).expect("initial pair");
+		let result = retire_private_file(
+			&parent,
+			&source,
+			RetirementSlot::claim(&parent, "private").unwrap(),
+			|directory, name| {
+				let named = statat(directory, name).expect("observe current alias");
+				if named.st_ino != original.st_ino || named.st_nlink != 2 {
+					return Err(std::io::Error::from_raw_os_error(libc::ESTALE));
+				}
+				// Replace A just after observing the public pair, before renameat.
+				fs::rename(dir.join("replacement"), dir.join("source"))
+			},
+			|directory| directory.sync_all().unwrap(),
+		);
+		assert_eq!(result.expect_err("reject isolated B").raw_os_error(), Some(libc::ESTALE));
+		assert_eq!(fs::read(dir.join("private/alias")).expect("preserved evidence"), b"B");
+		assert_eq!(fs::read(dir.join("destination")).expect("published file"), b"A");
+	}
+
+	#[test]
+	fn retained_alias_collision_does_not_reuse_a_private_directory() {
+		let temporary = TempDir::new();
+		let parent = temporary.root();
+		let source = CString::new("source").expect("source name");
+		let dir = &temporary.0;
+		fs::write(dir.join("source"), b"A").expect("seed source");
+		fs::hard_link(dir.join("source"), dir.join("destination")).expect("publish A");
+		fs::create_dir(dir.join("occupied")).expect("claim directory");
+		fs::write(dir.join("occupied/alias"), b"B").expect("seed collision");
+		let error = RetirementSlot::claim(&parent, "occupied")
+			.err()
+			.expect("refuse to enter occupied directory");
+		assert_eq!(error.raw_os_error(), Some(libc::EEXIST));
+		assert_eq!(fs::read(dir.join("occupied/alias")).expect("read collision"), b"B");
+		assert_eq!(statat(&parent, &source).expect("untouched source").st_nlink, 2);
 	}
 
 	/// The staged descriptor must be released between the publishing link and
@@ -6678,12 +8577,16 @@ mod tests {
 	fn linkat_fallback_releases_source_authority_between_link_and_unlink() {
 		let temporary = TempDir::new();
 		let parent = temporary.root();
+		parent
+			.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o2700))
+			.expect("setgid parent");
+		assert_eq!(parent.metadata().unwrap().mode() & 0o7777, 0o2700);
 		let source_name = CString::new("source").expect("source name");
 		let destination_name = CString::new("destination").expect("destination name");
 		fs::write(temporary.0.join("source"), b"payload").expect("seed source");
 
 		let observed = Cell::new(None);
-		linkat_no_replace(&parent, &source_name, &parent, &destination_name, || {
+		linkat_no_replace(&parent, &source_name, &parent, &destination_name, None, || {
 			observed.set(Some((
 				temporary.0.join("destination").exists(),
 				temporary.0.join("source").exists(),
@@ -6698,6 +8601,17 @@ mod tests {
 			 name is unlinked"
 		);
 		assert!(!temporary.0.join("source").exists(), "staging name removed after release");
+		assert_eq!(
+			statat(&parent, &destination_name)
+				.expect("destination")
+				.st_nlink,
+			1
+		);
+		assert_eq!(
+			fs::read_dir(&temporary.0).expect("parent").count(),
+			1,
+			"private directory retired"
+		);
 	}
 
 	/// Opt-in end-to-end regression for the managed publish path on a filesystem
@@ -6787,6 +8701,56 @@ mod tests {
 		assert!(!dir.join("staged").exists(), "staging name removed after publish");
 
 		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn remove_managed_preserves_source_when_only_ctime_changes_during_digest() {
+		let temporary = TempDir::new();
+		let root = temporary.root();
+		let contents = b"staged";
+		let identity = managed_file(&root, "staged", contents);
+		let source = temporary.0.join("staged");
+		let alias = temporary.0.join("alias");
+		let original_ctime = identity.ctime_ns.clone();
+		AFTER_DIGEST_READ.with(|slot| {
+			*slot.borrow_mut() = Some(Box::new(move || {
+				// Repeat on coarse clocks until the round trip advances ctime.
+				let start = std::time::Instant::now();
+				let file = File::open(&source).expect("open source");
+				loop {
+					fs::hard_link(&source, &alias).expect("link source");
+					fs::remove_file(&alias).expect("unlink alias");
+					if regular_identity(&file).expect("inspect source").ctime_ns != original_ctime {
+						break;
+					}
+					assert!(start.elapsed().as_secs() < 3, "ctime did not advance");
+				}
+			}));
+		});
+		let result = remove_managed(
+			&root,
+			None,
+			"staged",
+			&identity.dev,
+			&identity.ino,
+			&identity.size,
+			&identity.mtime_ns,
+			&identity.ctime_ns,
+			&file_digest(contents),
+		);
+		assert!(matches!(result, Err("identity_mismatch")));
+		let retained = open_existing(&root, "staged", false).expect("original name retained");
+		let current = regular_identity(&retained).expect("inspect retained source");
+		assert_ne!(current.ctime_ns, identity.ctime_ns);
+		assert_eq!(current.dev, identity.dev);
+		assert_eq!(current.ino, identity.ino);
+		assert_eq!(current.nlink, "1");
+		assert_eq!(current.size, identity.size);
+		assert_eq!(current.mtime_ns, identity.mtime_ns);
+		assert_eq!(digest_hex(&retained).expect("hash retained source"), file_digest(contents));
+		let recovery = temporary.0.join(".gjc-recovery");
+		assert_eq!(fs::read_dir(recovery).expect("list recovery").count(), 0);
+		assert_eq!(fs::read_dir(&temporary.0).expect("list root").count(), 2);
 	}
 
 	/// Opt-in companion to the publish case: detaching must survive the same
@@ -6893,6 +8857,84 @@ mod tests {
 			.expect("snapshot tree")
 			.snapshot
 			.expect("tree snapshot present")
+	}
+
+	#[test]
+	fn atomic_tree_issuance_leaves_names_untouched_when_unsupported() {
+		for errno in [libc::EINVAL, libc::ENOSYS, libc::EOPNOTSUPP] {
+			let temporary = TempDir::new();
+			let root = temporary.root();
+			let expected = managed_tree(&root, "source");
+			set_retained_publish_faults([RetainedPublishFault::Rename(errno)]);
+			let result = publish_managed_tree(
+				&root,
+				"source",
+				"destination",
+				&expected,
+				TreeRenameMode::AtomicOnly,
+			);
+			assert!(!result.ok);
+			assert_eq!(result.code.as_deref(), Some("atomic_unavailable"));
+			assert_eq!(result.mutation_state, "not_committed");
+			assert_eq!(result.durability_state, "not_attempted");
+			assert_eq!(
+				snapshot_managed_tree(&root, "source")
+					.expect("source")
+					.snapshot
+					.as_ref(),
+				Some(&expected)
+			);
+			assert!(
+				!temporary
+					.0
+					.join("destination")
+					.try_exists()
+					.expect("destination")
+			);
+		}
+	}
+
+	#[test]
+	fn atomic_tree_issuance_preserves_existing_empty_directory() {
+		let temporary = TempDir::new();
+		let root = temporary.root();
+		let expected = managed_tree(&root, "source");
+		ensure_managed_directory(&root, "destination").expect("occupy destination");
+		let before = snapshot_managed_tree(&root, "destination").expect("before");
+		let result = publish_managed_tree(
+			&root,
+			"source",
+			"destination",
+			&expected,
+			TreeRenameMode::AtomicOnly,
+		);
+		assert!(!result.ok);
+		assert_eq!(result.code.as_deref(), Some("already_exists"));
+		assert_eq!(result.mutation_state, "not_committed");
+		let after = snapshot_managed_tree(&root, "destination").expect("after");
+		assert_eq!(after.snapshot, before.snapshot);
+		assert!(temporary.0.join("source/nested/leaf").is_file());
+	}
+
+	#[test]
+	fn atomic_tree_issuance_moves_the_complete_tree() {
+		let temporary = TempDir::new();
+		let root = temporary.root();
+		let expected = managed_tree(&root, "source");
+		let result = publish_managed_tree(
+			&root,
+			"source",
+			"destination",
+			&expected,
+			TreeRenameMode::AtomicOnly,
+		);
+		assert!(result.ok, "{:?}", result.code);
+		assert_eq!(result.primitive, "renameat2_noreplace");
+		assert!(!temporary.0.join("source").exists());
+		assert_eq!(
+			fs::read(temporary.0.join("destination/nested/leaf")).expect("published leaf"),
+			b"leaf-contents"
+		);
 	}
 
 	/// `linkat` cannot hard-link a directory, so the file fallback does not
@@ -7318,6 +9360,7 @@ mod tests {
 			&source_name,
 			&parent,
 			&destination_name,
+			ReplacementMode::Managed,
 			|| (),
 		);
 
@@ -7474,5 +9517,176 @@ mod tests {
 					.starts_with(".gjc-managed-exchange-")),
 			"a failed replacement must not leave its rollback link behind"
 		);
+	}
+
+	fn immutable_root(temporary: &TempDir) -> RecoveryFsRoot {
+		fs::set_permissions(&temporary.0, fs::Permissions::from_mode(0o700))
+			.expect("owner-only immutable root");
+		open_recovery_fs_root(temporary.0.to_string_lossy().into_owned())
+			.expect("open immutable root")
+	}
+
+	fn publish_immutable(root: &RecoveryFsRoot, name: &str, data: &[u8]) -> RecoveryFsResult {
+		root.publish_immutable_artifact(name.to_owned(), Uint8Array::from(data.to_vec()))
+	}
+
+	#[test]
+	fn immutable_artifact_resolves_thread_self_with_magic_links_disabled() {
+		let root = File::open("/proc").expect("proc root");
+		let relative = fs::read_link("/proc/thread-self").expect("thread link");
+		assert!(relative.is_relative());
+		let expected = fs::metadata(Path::new("/proc").join(relative).join("fd")).expect("thread fd");
+		let directory = artifact_fd_directory(&root).expect("resolve thread-self/fd");
+		let actual = directory.metadata().expect("retained fd directory");
+		assert_eq!((actual.dev(), actual.ino()), (expected.dev(), expected.ino()));
+	}
+
+	#[test]
+	fn immutable_artifact_refuses_imitation_and_subtree_proc_roots() {
+		let fake = TempDir::new();
+		for root in [fake.root(), File::open("/proc/thread-self").expect("proc thread")] {
+			assert_eq!(artifact_fd_directory(&root).unwrap_err(), "unsupported_filesystem");
+		}
+	}
+
+	#[test]
+	fn immutable_artifact_rejects_noncanonical_names() {
+		for invalid in [
+			"",
+			"0",
+			"0.txt",
+			"00.body",
+			"01.body",
+			".body",
+			"1.",
+			"1.intent.body",
+			"1.body/extra",
+			"./1.body",
+			"/1.body",
+			"1.Body",
+			" 1.body",
+			"1.body ",
+			"1.body\0",
+		] {
+			let temporary = TempDir::new();
+			let root = immutable_root(&temporary);
+			let result = publish_immutable(&root, invalid, b"payload");
+			assert!(!result.ok, "{invalid:?} must be rejected");
+			assert_eq!(
+				fs::read_dir(&temporary.0).expect("root entries").count(),
+				0,
+				"{invalid:?} must not create a directory entry"
+			);
+		}
+	}
+
+	#[test]
+	fn immutable_artifact_rejects_non_owner_only_root_before_publishing() {
+		let temporary = TempDir::new();
+		fs::set_permissions(&temporary.0, fs::Permissions::from_mode(0o755))
+			.expect("group-readable root");
+		let root = open_recovery_fs_root(temporary.0.to_string_lossy().into_owned())
+			.expect("open immutable root");
+		let result = publish_immutable(&root, "0.body", b"payload");
+		assert!(!result.ok);
+		assert_eq!(result.code.as_deref(), Some("mode_mismatch"));
+		assert_eq!(fs::read_dir(&temporary.0).expect("root entries").count(), 0);
+	}
+
+	#[test]
+	fn immutable_artifact_failure_after_anonymous_writing_never_links_or_cleans() {
+		let temporary = TempDir::new();
+		let root = immutable_root(&temporary);
+		BEFORE_IMMUTABLE_ARTIFACT_LINK.with(|fault| fault.set(Some("io_error")));
+
+		let result = publish_immutable(&root, "7.intent", b"journal bytes");
+
+		assert!(!result.ok);
+		assert_eq!(result.code.as_deref(), Some("io_error"));
+		assert_eq!(
+			fs::read_dir(&temporary.0).expect("root entries").count(),
+			0,
+			"an anonymous inode must vanish without a named staging file"
+		);
+	}
+
+	#[test]
+	fn immutable_artifact_collision_preserves_the_existing_entry() {
+		let temporary = TempDir::new();
+		let root = immutable_root(&temporary);
+		let existing = temporary.0.join("0.body");
+		fs::write(&existing, b"existing").expect("seed existing artifact");
+		let before = fs::metadata(&existing).expect("existing metadata");
+
+		let result = publish_immutable(&root, "0.body", b"replacement body");
+
+		assert!(!result.ok);
+		assert_eq!(result.code.as_deref(), Some("already_exists"));
+		assert_eq!(fs::read(&existing).expect("existing contents"), b"existing");
+		let after = fs::metadata(&existing).expect("existing metadata after");
+		assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+		assert_eq!(fs::read_dir(&temporary.0).expect("root entries").count(), 1);
+	}
+
+	#[test]
+	fn immutable_artifact_publishes_verified_identity_with_digest() {
+		let temporary = TempDir::new();
+		let root = immutable_root(&temporary);
+		let payload = b"immutable body bytes";
+
+		let result = publish_immutable(&root, "12.body", payload);
+
+		assert!(result.ok, "publish failed: {:?}", result.code);
+		let identity = result.identity.expect("published identity");
+		let metadata = fs::metadata(temporary.0.join("12.body")).expect("published metadata");
+		assert_eq!(fs::read(temporary.0.join("12.body")).expect("published contents"), payload);
+		assert_eq!(identity.dev, metadata.dev().to_string());
+		assert_eq!(identity.ino, metadata.ino().to_string());
+		assert_eq!(identity.nlink, "1");
+		assert_eq!(identity.size, payload.len().to_string());
+		assert_eq!(identity.sha256.as_deref(), Some(file_digest(payload).as_str()));
+		assert_eq!(metadata.nlink(), 1);
+		assert!(metadata.is_file());
+		assert_eq!(metadata.mode() & 0o7777, 0o600);
+		// SAFETY: geteuid has no preconditions and only reads the effective user ID.
+		assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+		assert_eq!(fs::read_dir(&temporary.0).expect("root entries").count(), 1);
+	}
+
+	#[test]
+	fn immutable_artifact_parent_sync_failure_keeps_the_published_entry() {
+		let temporary = TempDir::new();
+		let root = immutable_root(&temporary);
+		set_retained_publish_faults([RetainedPublishFault::Sync(Some(libc::EIO))]);
+
+		let result = publish_immutable(&root, "1.ref", b"proof bytes");
+
+		assert!(!result.ok);
+		assert_eq!(result.code.as_deref(), Some("fsync_failed"));
+		assert_eq!(fs::read(temporary.0.join("1.ref")).expect("published entry"), b"proof bytes");
+		assert_eq!(fs::read_dir(&temporary.0).expect("root entries").count(), 1);
+	}
+
+	#[test]
+	fn immutable_artifact_replacement_after_parent_sync_fails_post_sync_check() {
+		let temporary = TempDir::new();
+		let root = immutable_root(&temporary);
+		let target = temporary.0.join("0.body");
+		let hook_target = target.clone();
+		let replacement = temporary.0.join("replacement");
+		let hook_replacement = replacement.clone();
+		AFTER_IMMUTABLE_ARTIFACT_PARENT_SYNC.with(|hook| {
+			*hook.borrow_mut() = Some(Box::new(move || {
+				fs::write(&hook_replacement, b"replaced").expect("write replacement");
+				fs::rename(&hook_replacement, &hook_target).expect("replace published entry");
+			}));
+		});
+
+		let result = publish_immutable(&root, "0.body", b"original body");
+
+		assert!(!result.ok);
+		assert_eq!(result.code.as_deref(), Some("identity_mismatch"));
+		assert_eq!(fs::read(&target).expect("replacement remains"), b"replaced");
+		assert_eq!(fs::read_dir(&temporary.0).expect("root entries").count(), 1);
 	}
 }

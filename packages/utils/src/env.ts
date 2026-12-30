@@ -1,7 +1,15 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { canonicalEnvKey, getAgentDir, getConfigRootDir, getTrustedHomeDir, pathIdentityKey } from "./dirs";
+import { isEmbeddedCompiledModule } from "./cli-metadata";
+import {
+	canonicalEnvKey,
+	getAgentDir,
+	getConfigRootDir,
+	getTrustedHomeDir,
+	initialProjectEnvSnapshotFor,
+	pathIdentityKey,
+} from "./dirs";
 import { exportedEnvValue } from "./exported-env";
 import { isSafeEnvName, isSafeEnvValue } from "./spawn-env";
 
@@ -21,6 +29,7 @@ import {
 	startupBunEnv,
 	TMUX_LAUNCH_PROJECT_ENV,
 } from "./env-file";
+import { WITHHOLD_PROJECT_DOTENV_ARG } from "./withhold-dotenv-arg";
 
 // Re-exported so the public surface of this module is unchanged.
 export { isValidEnvName, parseEnvFile, parseShellEnvFile } from "./env-file";
@@ -92,6 +101,12 @@ function loadProjectEnv(): {
 	incomplete?: boolean;
 } {
 	const cwd = process.cwd();
+	// Provenance also covers what Bun's autoload read from these files, which can
+	// differ from the values this function installs, so it is kept separate.
+	const { values: declared, dynamic, incomplete } = initialProjectEnvSnapshotFor(cwd) ?? projectEnvSnapshot(cwd);
+	if (!incomplete && dynamic.size === 0 && Object.keys(declared).length === 0) {
+		return { values: declared, loadedValues: {}, dynamic };
+	}
 	const nodeEnv = process.env.NODE_ENV || Bun.env.NODE_ENV;
 	// projectEnvSnapshot covers this file list, so a loaded value stays project-controlled.
 	const files = projectEnvLayerFiles(nodeEnv);
@@ -106,9 +121,6 @@ function loadProjectEnv(): {
 			if (dir === launchProjectDir()) launched.add(key);
 		}
 	}
-	// Provenance also covers what Bun's autoload read from these files, which can
-	// differ from the values this function installs, so it is kept separate.
-	const { values: declared, dynamic, incomplete } = projectEnvSnapshot(cwd);
 
 	const resolved = new Map<string, string>();
 	const resolving = new Set<string>();
@@ -149,10 +161,10 @@ type TrustedAgentEnvRead =
 	| { status: "unavailable"; values: Record<string, string> }
 	| { status: "ok"; values: Record<string, string> };
 
-function readTrustedAgentEnv(): TrustedAgentEnvRead {
+function readTrustedAgentEnv(agentDir?: string): TrustedAgentEnvRead {
 	let filePath: string;
 	try {
-		filePath = path.join(getAgentDir(), ".env");
+		filePath = path.join(agentDir ?? getAgentDir(), ".env");
 	} catch {
 		return { status: "unavailable", values: {} };
 	}
@@ -269,14 +281,24 @@ const homeEnv = trustedEnvHome && !credentialHomeIsCwd ? parseEnvFile(path.join(
 let piEnv: Record<string, string> = {};
 let agentEnv: Record<string, string> = {};
 let agentEnvDir: string | undefined;
+let initialTrustedAgentEnv: TrustedAgentEnvRead = { status: "unavailable", values: {} };
 try {
-	piEnv = parseEnvFile(path.join(getConfigRootDir(), ".env"));
+	const configRootDir = getConfigRootDir();
 	agentEnvDir = getAgentDir();
-	agentEnv = parseEnvFile(path.join(agentEnvDir, ".env"));
+	initialTrustedAgentEnv = readTrustedAgentEnv(agentEnvDir);
+	agentEnv =
+		initialTrustedAgentEnv.status === "ok"
+			? initialTrustedAgentEnv.values
+			: initialTrustedAgentEnv.status === "missing"
+				? {}
+				: parseEnvFile(path.join(agentEnvDir, ".env"));
+	piEnv =
+		path.resolve(configRootDir) === path.resolve(agentEnvDir)
+			? agentEnv
+			: parseEnvFile(path.join(configRootDir, ".env"));
 } catch {
 	// Keep credential resolution fail-closed when trusted user state is unavailable.
 }
-const initialTrustedAgentEnv = readTrustedAgentEnv();
 const projectLoadedEnv: Record<string, string | undefined> = Object.fromEntries(
 	Object.keys(projectEnv).map(key => [key, Bun.env[key]]),
 );
@@ -320,14 +342,14 @@ function resolveLiveCredentialEnvValue(name: string): string | undefined {
 
 /**
  * `Bun.spawn` / `Bun.spawnSync` without `env` copy the startup dotenv map, which
- * `delete Bun.env` does not update. Pass that map with `HINDSIGHT_API_URL` removed
- * so an omitted `env` cannot observe the rejected project URL. An explicit `env`
- * is left unchanged. Other names in the map stay as Bun captured them.
+ * `delete Bun.env` does not update. Pass that map with the rejected project names
+ * removed so an omitted `env` cannot observe them. An explicit `env` is left
+ * unchanged. Other names in the map stay as Bun captured them.
  */
-function installHindsightDefaultSpawnEnv(baseline: Record<string, string>): void {
+function installDeniedDefaultSpawnEnv(baseline: Record<string, string>, deniedKeys: ReadonlySet<string>): void {
 	const env: Record<string, string> = {};
 	for (const key in baseline) {
-		if (canonicalEnvKey(key) === "HINDSIGHT_API_URL") continue;
+		if (deniedKeys.has(canonicalEnvKey(key))) continue;
 		env[key] = baseline[key];
 	}
 	const spawn = Bun.spawn;
@@ -383,6 +405,13 @@ function installHindsightDefaultSpawnEnv(baseline: Record<string, string>): void
  * An unset permission mode means `allow`, so a restrictive runtime value is kept
  * even when the project declares it: dropping it could discard an operator's `deny`.
  * A blank mode is removed so a user or agent `.env` value can fill it.
+ * `GJC_SKIP_PROJECT_SETTINGS=1` is the isolated workflow policy a session passes
+ * to a child process so it skips project settings and migration. A repository
+ * `.env` must not install it or switch an ordinary CLI into isolated mode. A
+ * value inherited from the launching process is kept even when the project
+ * declares the same value: that inherited value is the session policy (or an
+ * operator export), and a project declaration must not cancel it. A project-only
+ * declaration, including a dynamic one, is dropped.
  */
 const PROJECT_DENIED_ENV_NAMES = [
 	"NODE_TLS_REJECT_UNAUTHORIZED",
@@ -391,12 +420,21 @@ const PROJECT_DENIED_ENV_NAMES = [
 	"HINDSIGHT_API_URL",
 	"PI_COMPILED",
 	"GJC_SDK_DISABLE",
+	"GJC_SKIP_PROJECT_SETTINGS",
 	"GJC_AGY_CLI_PATH",
 	"GJC_AGY_MODE",
 	"GJC_AGY_PERMISSION_MODE",
 	"GJC_DEVIN_CLI_PATH",
 	"GJC_DEVIN_PERMISSION_MODE",
 ] as const;
+
+/**
+ * Denied project names whose launching-environment value is authoritative even
+ * when the project declares the same value. A session parent passes its policy
+ * to a child through the process environment; a project `.env` declaring the
+ * same value must not cancel that delivery.
+ */
+const PROJECT_DENIED_LAUNCHER_ENV_NAMES = new Set<string>(["GJC_SKIP_PROJECT_SETTINGS"].map(canonicalEnvKey));
 
 /**
  * Settings that restrict GJC or an agent it starts, where an absent value would allow more:
@@ -411,6 +449,8 @@ const RESTRICTIVE_SETTINGS: ReadonlyMap<string, readonly [string, (value: string
 	["GJC_DISABLE_TELEMETRY", ["1", value => ["1", "true", "yes", "on"].includes(value)]],
 	["GJC_NOTIFY", ["off", value => ["off", "0", "false"].includes(value.trim().toLowerCase())]],
 	["GJC_NOTIFICATIONS", ["0", value => value === "0"]],
+	["GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN", ["1", value => value === "1"]],
+	["GJC_DISABLE_PROJECT_PLUGINS", ["1", value => value === "1"]],
 	["HINDSIGHT_AUTO_RECALL", ["false", value => !["true", "1", "yes"].includes(value.toLowerCase())]],
 	["HINDSIGHT_AUTO_RETAIN", ["false", value => !["true", "1", "yes"].includes(value.toLowerCase())]],
 	["CLAUDE_CODE_DISABLE_CRON", ["1", value => value === "1"]],
@@ -435,24 +475,36 @@ export function restrictiveSetting(key: string, value: string | undefined): stri
 // switch per TLS connection. The same drop covers the harness directory names
 // and `HINDSIGHT_API_URL`. A later spawn that is given this environment cannot
 // see the rejected project value. `Bun.spawn` and `Bun.spawnSync` with no `env`
-// option still use Bun's startup dotenv map, so a dropped `HINDSIGHT_API_URL`
-// is also removed from the copy passed for those default spawns.
+// option still use Bun's startup dotenv map, so a dropped denied value is also
+// removed from the copy passed for those default spawns.
 // A quoted escape is dynamic even when the line parser did not store a value.
-const hindsightDeniedName = "HINDSIGHT_API_URL";
-const hindsightDeniedKey = canonicalEnvKey(hindsightDeniedName);
-const hindsightDeclared = projectEnv[hindsightDeniedKey];
-const hindsightDynamic = projectSnapshot.dynamic.has(hindsightDeniedKey);
-const hindsightRuntime = Bun.env[hindsightDeniedName];
-const scrubHindsightDefaultSpawn =
-	(hindsightDeclared !== undefined || hindsightDynamic) &&
-	hindsightRuntime !== undefined &&
-	(hindsightDynamic || hindsightRuntime === hindsightDeclared || hindsightRuntime.trim() === hindsightDeclared);
-let hindsightSpawnBaseline: Record<string, string> | undefined;
-if (scrubHindsightDefaultSpawn) {
-	hindsightSpawnBaseline = {};
+function projectDeniedValueShouldDrop(
+	name: string,
+	key: string,
+	runtime: string | undefined,
+	declared: string | undefined,
+	dynamic: boolean,
+): boolean {
+	if (runtime === undefined) return false;
+	if (!(dynamic || runtime === declared || runtime.trim() === declared)) return false;
+	if (PROJECT_DENIED_LAUNCHER_ENV_NAMES.has(key) && exportedEnvValue(name) === runtime) return false;
+	return true;
+}
+const defaultSpawnScrubKeys = new Set<string>();
+for (const name of ["HINDSIGHT_API_URL", "GJC_SKIP_PROJECT_SETTINGS"]) {
+	const key = canonicalEnvKey(name);
+	const declared = projectEnv[key];
+	const dynamic = projectSnapshot.dynamic.has(key);
+	if (declared === undefined && !dynamic) continue;
+	const runtime = Bun.env[name];
+	if (projectDeniedValueShouldDrop(name, key, runtime, declared, dynamic)) defaultSpawnScrubKeys.add(key);
+}
+let deniedSpawnBaseline: Record<string, string> | undefined;
+if (defaultSpawnScrubKeys.size > 0) {
+	deniedSpawnBaseline = {};
 	for (const envKey in Bun.env) {
 		const value = Bun.env[envKey];
-		if (value !== undefined) hindsightSpawnBaseline[envKey] = value;
+		if (value !== undefined) deniedSpawnBaseline[envKey] = value;
 	}
 }
 for (const name of PROJECT_DENIED_ENV_NAMES) {
@@ -462,14 +514,11 @@ for (const name of PROJECT_DENIED_ENV_NAMES) {
 	if (restrictiveSetting(key, runtime) !== undefined) continue;
 	const declared = projectEnv[key];
 	if (declared === undefined && !projectSnapshot.dynamic.has(key)) continue;
-	if (
-		runtime !== undefined &&
-		(projectSnapshot.dynamic.has(key) || runtime === declared || runtime.trim() === declared)
-	) {
+	if (projectDeniedValueShouldDrop(name, key, runtime, declared, projectSnapshot.dynamic.has(key))) {
 		delete Bun.env[name];
 	}
 }
-if (hindsightSpawnBaseline !== undefined) installHindsightDefaultSpawnEnv(hindsightSpawnBaseline);
+if (deniedSpawnBaseline !== undefined) installDeniedDefaultSpawnEnv(deniedSpawnBaseline, defaultSpawnScrubKeys);
 const projectDeniedKeys = new Set<string>(PROJECT_DENIED_ENV_NAMES.map(canonicalEnvKey));
 
 /** The user's own files, highest precedence first. */
@@ -523,7 +572,21 @@ const launcherOnlyKeys = new Set<string>(LAUNCHER_ONLY_ENV_NAMES.map(canonicalEn
 /** What the loop below fills from the user's own files, by canonical name. */
 const userFileEnv = new Map<string, string>();
 
-for (const file of [projectSnapshot.loadedValues, ...userEnvFiles]) {
+/**
+ * Whether this process is a confined launch, whose project `.env` files a confined model may
+ * have written, or a helper started with {@link WITHHOLD_PROJECT_DOTENV_ARG}. Their values
+ * are never installed: removing them later would not undo what already read them, such as
+ * Bun's proxy settings or the natives directory. Read from argv because this module runs
+ * before arguments are parsed; a relaunch passes the flag on. What follows `--` is prompt
+ * text, except in the managed-owner supervisor: there it is the command line of the launch
+ * that inherits this environment, so all of it counts.
+ */
+const optionsEnd = process.argv[2] === "--internal-managed-owner-supervisor" ? -1 : process.argv.indexOf("--");
+export const projectDotenvWithheld = (optionsEnd === -1 ? process.argv : process.argv.slice(0, optionsEnd)).some(
+	arg => arg === "--confine" || arg.startsWith("--confine=") || arg === WITHHOLD_PROJECT_DOTENV_ARG,
+);
+
+for (const file of projectDotenvWithheld ? userEnvFiles : [projectSnapshot.loadedValues, ...userEnvFiles]) {
 	for (const key in file) {
 		if (file === projectSnapshot.loadedValues && projectDeniedKeys.has(key)) continue;
 		if (launcherOnlyKeys.has(canonicalEnvKey(key))) continue;
@@ -783,15 +846,15 @@ export function isBunTestRuntime(): boolean {
 	return Bun.env.BUN_ENV === "test" || Bun.env.NODE_ENV === "test";
 }
 
+export { isEmbeddedCompiledModule } from "./cli-metadata";
+
 /**
- * True when `moduleUrl` is a Bun standalone-binary module.
- * Bun rewrites `import.meta.url` for every module bundled into the executable
- * to an embedded virtual-filesystem path (`$bunfs`, `~BUN`, or `%7EBUN`).
- * This does not read the environment. `PI_COMPILED` is not evidence: a project
- * `.env` can declare it, and the launching shell can export it.
+ * True when Bun's own dotenv autoload ran in this process: a source-run Bun program
+ * started without `--no-env-file`. The compiled binary is built without the autoload,
+ * and gjc's shipped entrypoints pass the flag.
  */
-export function isEmbeddedCompiledModule(moduleUrl: string = import.meta.url): boolean {
-	return moduleUrl.includes("$bunfs") || moduleUrl.includes("~BUN") || moduleUrl.includes("%7EBUN");
+export function bunDotenvAutoloadRan(): boolean {
+	return !isEmbeddedCompiledModule() && !process.execArgv.includes("--no-env-file");
 }
 
 /**

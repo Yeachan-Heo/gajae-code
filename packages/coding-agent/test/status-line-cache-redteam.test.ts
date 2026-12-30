@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:te
 import * as fs from "node:fs";
 import { getProjectDir, setProjectDir } from "@gajae-code/utils";
 import { resetSettingsForTest, Settings } from "../src/config/settings";
+import * as statusLineGh from "../src/modes/components/status-line/gh";
 import { StatusLineComponent } from "../src/modes/components/tool-status-header";
 import { EMPTY_JOBS_SNAPSHOT } from "../src/modes/jobs-observer";
 import { initTheme, theme } from "../src/modes/theme/theme";
@@ -13,6 +14,9 @@ beforeEach(async () => {
 	resetSettingsForTest();
 	await Settings.init({ inMemory: true });
 	await initTheme();
+	// The `pr` segment would otherwise spawn a real `gh pr view` per lookup; it
+	// outlives the test and writes gh state into the isolated HOME after cleanup.
+	spyOn(statusLineGh, "lookupCurrentPrCached").mockResolvedValue(null);
 });
 
 afterEach(() => {
@@ -349,11 +353,14 @@ describe("StatusLineComponent cache red-team coverage", () => {
 		spyOn(git.head, "resolveSync").mockImplementation(() => refHead("feature/mutation"));
 		const component = makeComponent();
 		const original = component.render(160);
+		const afterFirst = component.getCacheStatsForTest();
 		const expected = [...original];
 		original.splice(0, original.length, "CORRUPTED");
 		const rerendered = component.render(160);
+		const afterSecond = component.getCacheStatsForTest();
 		expect(rerendered).toEqual(expected);
 		expect(rerendered).not.toContain("CORRUPTED");
+		expect(afterSecond.rowHits).toBe(afterFirst.rowHits + 1);
 	});
 
 	it("does not freeze time-based animation-like segments behind the rendered-row cache", () => {

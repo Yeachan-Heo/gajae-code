@@ -1,9 +1,14 @@
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type AgentMessage, ThinkingLevel } from "@gajae-code/agent-core";
 import type { ImageContent } from "@gajae-code/ai/core";
 import type { ClipboardImage } from "@gajae-code/natives";
-import { type AutocompleteProvider, getKeybindings, matchesKey, type SlashCommand } from "@gajae-code/tui";
+import {
+	type AutocompleteProvider,
+	getKeybindings,
+	type Keybinding,
+	matchesKey,
+	type SlashCommand,
+} from "@gajae-code/tui";
 import { $pickenv, logger, sanitizeText } from "@gajae-code/utils";
 import { type AppKeybinding, KEYBINDINGS } from "../../config/keybindings";
 import { isSettingsInitialized, settings } from "../../config/settings";
@@ -39,9 +44,17 @@ import {
 	readMacFileUrlsFromClipboard,
 	readTextFromClipboard,
 } from "../../utils/clipboard";
-import { getEditorCommand, openInEditor } from "../../utils/external-editor";
+import { getEditorCommand, openInEditor, withExternalEditor } from "../../utils/external-editor";
+import { extractFileMentions } from "../../utils/file-mentions";
 import { ensureSupportedImageInput, ImageInputTooLargeError } from "../../utils/image-loading";
 import { resizeImage } from "../../utils/image-resize";
+import {
+	audioFilePathsFromList,
+	formatPastedAudioMention,
+	isPastedVideo,
+	parsePastedAudioPaths,
+	pastedMediaKind,
+} from "../../utils/pasted-audio-path";
 import { loadPastedImageBatch, PastedImageBatchError } from "../../utils/pasted-image-loading";
 import {
 	decodePastedPathCandidate,
@@ -80,7 +93,6 @@ const QUEUE_SELECTOR_NAVIGATION_ACTIONS = [
  * binding now dispatches instead of only being rendered by the selector.
  */
 export const AVAILABILITY_GATED_NAV_PALETTE_ACTIONS = [
-	"app.session.dashboard",
 	"app.transcript.browse",
 	"app.transcript.prevTurn",
 	"app.transcript.nextTurn",
@@ -91,6 +103,12 @@ export const AVAILABILITY_GATED_NAV_PALETTE_ACTIONS = [
 interface Expandable {
 	setExpanded(expanded: boolean): void;
 	setManuallyExpanded?(expanded: boolean): void;
+}
+
+type PastedMediaLabel = "audio" | "media";
+
+function pastedMediaLabel(mediaPaths: readonly string[]): PastedMediaLabel {
+	return mediaPaths.some(isPastedVideo) ? "media" : "audio";
 }
 
 export const INTERACTIVE_ABORT_CLEANUP_TIMEOUT_MS = 5_000;
@@ -222,17 +240,15 @@ export class InputController {
 			"app.session.observe": async () => {
 				await this.ctx.showSessionObserver();
 			},
-			"app.session.dashboard": () => this.ctx.showSessionsDashboard(),
 			"app.transcript.browse": () => this.ctx.showTranscriptViewer(),
-			"app.jobs.open": () => this.ctx.showJobsOverlay(),
 			"app.plan.toggle": () => this.ctx.planModeController.handleCommand(),
 			"app.mode.cycle": () => this.ctx.planModeController.handleCommand(),
 			"app.history.search": () => this.ctx.showHistorySearch(),
 			"app.stt.toggle": () => this.ctx.handleSTTToggle(),
-			"app.irc.sidebar.toggle": () => this.ctx.toggleIrcSidebar(),
+			"app.hub.irc.open": () => this.ctx.showSessionObserver("IRC"),
 			"app.transcript.prevTurn": () => this.#jumpTranscriptTurn(-1),
 			"app.transcript.nextTurn": () => this.#jumpTranscriptTurn(1),
-			"app.tasks.toggle": () => this.ctx.showTasksPane(),
+			"app.tasks.toggle": () => this.ctx.showSessionObserver("Jobs"),
 			"app.todo.toggle": () => this.ctx.toggleTodoExpansion(),
 			"app.queue.togglePane": () => this.toggleQueuePane(),
 			"app.message.sendNow": () => this.sendNow(),
@@ -451,7 +467,7 @@ export class InputController {
 			// Focused overlays own cancellation. In particular, a user remap of
 			// copyOAuthUrl to Ctrl+C/Escape must not steal the wizard's interrupt.
 			if (data === "\x03" || matchesAppInterrupt(data)) return;
-			if (this.ctx.keybindings.getKeys("app.clipboard.copyOAuthUrl").some(key => matchesKey(data, key))) {
+			if (this.#matchesKeybinding(data, "app.clipboard.copyOAuthUrl")) {
 				this.#executeAction("app.clipboard.copyOAuthUrl");
 				return { consume: true };
 			}
@@ -474,12 +490,20 @@ export class InputController {
 		this.ctx.lastEscapeTime = 0;
 	}
 
+	#matchesKeybinding(data: string, keybinding: Keybinding): boolean {
+		const kb = this.ctx.keybindings;
+		if (typeof kb.matches === "function") {
+			return kb.matches(data, keybinding);
+		}
+		return kb.getKeys(keybinding).some(key => matchesKey(data, key));
+	}
+
 	#matchesInterruptKey(data: string): boolean {
-		return this.ctx.keybindings.getKeys("app.interrupt").some(key => matchesKey(data, key));
+		return this.#matchesKeybinding(data, "app.interrupt");
 	}
 
 	#matchesClearKey(data: string): boolean {
-		return this.ctx.keybindings.getKeys("app.clear").some(key => matchesKey(data, key));
+		return this.#matchesKeybinding(data, "app.clear");
 	}
 
 	#hasHookDialog(): boolean {
@@ -667,6 +691,10 @@ export class InputController {
 		}
 		this.#globalInterruptUnsubscribe?.();
 		this.#globalInterruptUnsubscribe = this.ctx.ui.addInputListener(data => {
+			const kb = this.ctx.keybindings;
+			if (typeof kb.hasAnyMatch === "function" && !kb.hasAnyMatch(data)) {
+				return undefined;
+			}
 			const isInterruptKey = this.#matchesInterruptKey(data);
 			const isClearKey = this.#matchesClearKey(data);
 			if (!isInterruptKey && !isClearKey) {
@@ -855,7 +883,7 @@ export class InputController {
 				const now = Date.now();
 				if (now - this.ctx.lastEscapeTime < EMPTY_EDITOR_DOUBLE_ESCAPE_WINDOW_MS) {
 					if (action === "tree") {
-						this.ctx.showTreeSelector();
+						void this.ctx.showTreeSelector();
 					} else {
 						this.ctx.showUserMessageSelector();
 					}
@@ -941,6 +969,7 @@ export class InputController {
 		this.#registerCommandPaletteAction("app.clipboard.copyPrompt", copyPrompt);
 		this.#registerCommandPaletteAction("app.clipboard.copyOAuthUrl", () => this.ctx.copyOAuthUrl(), true);
 		this.ctx.editor.onPasteText = (text, context) => this.handleTextPaste(text, context);
+		this.ctx.editor.onAsyncPasteRestored = () => this.ctx.ui.requestRender();
 		this.ctx.editor.onPastePendingInputCleared = (reason, restoredInputCount) => {
 			const reasonText = reason === "timeout" ? "timed out" : "exceeded the input queue limit";
 			this.ctx.showWarning(
@@ -981,9 +1010,13 @@ export class InputController {
 		// Wire up extension shortcuts
 		this.registerExtensionShortcuts();
 
-		for (const key of this.ctx.keybindings.getKeys("app.irc.sidebar.toggle")) {
+		for (const action of ["app.session.observe", "app.tasks.toggle", "app.hub.irc.open"] as const)
+			this.#registerCommandPaletteAction(action, async () => {
+				await this.actionRegistry.executeFresh(action);
+			});
+		for (const key of this.ctx.keybindings.getKeys("app.hub.irc.open")) {
 			this.ctx.editor.setCustomKeyHandler(key, () => {
-				this.#executeAction("app.irc.sidebar.toggle");
+				this.#executeAction("app.hub.irc.open");
 				return true;
 			});
 		}
@@ -1007,7 +1040,7 @@ export class InputController {
 			});
 		}
 		const showTree = () => {
-			this.ctx.showTreeSelector();
+			void this.ctx.showTreeSelector();
 			return undefined;
 		};
 		this.#registerCommandPaletteAction("app.session.tree", showTree);
@@ -1039,7 +1072,7 @@ export class InputController {
 				return true;
 			});
 		}
-		// Six navigation actions that shipped with a registry callback and an
+		// Five navigation actions that shipped with a registry callback and an
 		// availability predicate but no curated palette entry and no key dispatch.
 		// The palette handler routes through `#executeAction` so the registry's
 		// availability check is enforced on selection as well as on listing, and
@@ -1075,11 +1108,6 @@ export class InputController {
 		for (const key of this.ctx.keybindings.getKeys("app.session.observe")) {
 			this.ctx.editor.setCustomKeyHandler(key, () => {
 				this.#executeAction("app.session.observe");
-			});
-		}
-		for (const key of this.ctx.keybindings.getKeys("app.jobs.open")) {
-			this.ctx.editor.setCustomKeyHandler(key, () => {
-				this.#executeAction("app.jobs.open");
 			});
 		}
 		for (const key of this.ctx.keybindings.getKeys("app.tasks.toggle")) {
@@ -1450,7 +1478,7 @@ export class InputController {
 					() =>
 						this.ctx.session.prompt(text, {
 							...promptOptions,
-							...(rewrittenSkillCandidate ? { inputRewritten: true } : {}),
+							...(rewrittenSkillCandidate ? { inputRewritten: true, originalInputText: draftText } : {}),
 							onPendingSubmissionChange: () => this.#refreshPendingSubmissions(),
 						}),
 					{
@@ -1598,12 +1626,9 @@ export class InputController {
 			},
 			formatKeyHint: key => this.ctx.keybindings.formatKeyHint(key),
 			formatSelectAction: action => this.ctx.keybindings.getDisplayString(action),
-			matchesSelectAction: (keyData, action) =>
-				this.ctx.keybindings.getKeys(action).some(key => matchesKey(keyData, key)),
+			matchesSelectAction: (keyData, action) => this.#matchesKeybinding(keyData, action),
 			resolveSelectNavigation: keyData =>
-				QUEUE_SELECTOR_NAVIGATION_ACTIONS.find(action =>
-					this.ctx.keybindings.getKeys(action).some(key => matchesKey(keyData, key)),
-				),
+				QUEUE_SELECTOR_NAVIGATION_ACTIONS.find(action => this.#matchesKeybinding(keyData, action)),
 			onSelect: entry => {
 				const restored = this.#restoreQueuedMessageToEditor(entry);
 				close();
@@ -1816,12 +1841,9 @@ export class InputController {
 				},
 				formatKeyHint: key => this.ctx.keybindings.formatKeyHint(key),
 				formatSelectAction: action => this.ctx.keybindings.getDisplayString(action),
-				matchesSelectAction: (keyData, action) =>
-					this.ctx.keybindings.getKeys(action).some(key => matchesKey(keyData, key)),
+				matchesSelectAction: (keyData, action) => this.#matchesKeybinding(keyData, action),
 				resolveSelectNavigation: keyData =>
-					QUEUE_SELECTOR_NAVIGATION_ACTIONS.find(action =>
-						this.ctx.keybindings.getKeys(action).some(key => matchesKey(keyData, key)),
-					),
+					QUEUE_SELECTOR_NAVIGATION_ACTIONS.find(action => this.#matchesKeybinding(keyData, action)),
 			},
 		);
 		// The composer is reusable across overlays; detach it before clearing so
@@ -2330,6 +2352,7 @@ export class InputController {
 					text,
 					() =>
 						this.ctx.session.followUp(text, images, {
+							...(rewrittenSkillCandidate ? { inputRewritten: true, originalInputText: draft } : {}),
 							followUpQueuePolicy: "sequential",
 						}),
 					{ imageCount: images?.length ?? 0 },
@@ -2366,7 +2389,7 @@ export class InputController {
 					text,
 					() =>
 						this.ctx.session.prompt(text, {
-							...(rewrittenSkillCandidate ? { inputRewritten: true } : {}),
+							...(rewrittenSkillCandidate ? { inputRewritten: true, originalInputText: draft } : {}),
 							streamingBehavior: "followUp",
 							images,
 							followUpQueuePolicy: "sequential",
@@ -2394,7 +2417,7 @@ export class InputController {
 						streamingBehavior: "followUp",
 						images,
 						followUpQueuePolicy: "sequential",
-						...(rewrittenSkillCandidate ? { inputRewritten: true } : {}),
+						...(rewrittenSkillCandidate ? { inputRewritten: true, originalInputText: draft } : {}),
 						onPendingSubmissionChange: () => this.#refreshPendingSubmissions(),
 						onPreflightAccepted: () => {
 							accepted = true;
@@ -2628,18 +2651,148 @@ export class InputController {
 		if (this.ctx.isBashMode || this.ctx.isPythonMode) return false;
 		// Cmd+V on an image-only clipboard arrives as an empty bracketed paste in some
 		// terminals: read the image from the clipboard instead of inserting nothing.
-		if (text.length === 0) return this.handleImagePaste();
-		const parsed = parsePastedImagePaths(text, { cwd: this.ctx.sessionManager.getCwd() });
-		if (!parsed) return false;
-		if (parsed.kind === "too-many") {
-			this.ctx.showStatus(`Cannot attach more than ${parsed.maxCandidates} pasted images.`);
+		if (text.length === 0) return this.handleImagePaste(context);
+		const parsedImages = parsePastedImagePaths(text, { cwd: this.ctx.sessionManager.getCwd() });
+		if (parsedImages) {
+			if (parsedImages.kind === "too-many") {
+				this.ctx.showStatus(`Cannot attach more than ${parsedImages.maxCandidates} pasted images.`);
+				return false;
+			}
+			return this.#attachPastedImagePaths(
+				parsedImages.paths,
+				parsedImages.requiresConfirmation ? "confirm" : "clipboard-temp",
+				context,
+			);
+		}
+		return this.#handlePastedMediaText(text, context);
+	}
+
+	#pastedMediaBlocked(): boolean {
+		return (
+			(isSettingsInitialized() && settings.get("images.blockImages") === true) ||
+			this.ctx.settings?.get("images.blockImages") === true
+		);
+	}
+
+	#canReadPastedAudio(): boolean {
+		return this.ctx.session?.canReadAudio?.() === true;
+	}
+
+	#canReadPastedVideo(): boolean {
+		return this.ctx.session?.canReadVideo?.() === true;
+	}
+
+	#canAttachPastedMediaPath(mediaPath: string): boolean {
+		if (this.#pastedMediaBlocked()) return false;
+		const kind = pastedMediaKind(mediaPath);
+		if (kind === "audio") return this.#canReadPastedAudio();
+		if (kind === "video") return this.#canReadPastedVideo();
+		if (kind === "webm") return this.#canReadPastedAudio() || this.#canReadPastedVideo();
+		return false;
+	}
+
+	#canAttachPastedMediaPaths(mediaPaths: readonly string[]): boolean {
+		return mediaPaths.every(mediaPath => this.#canAttachPastedMediaPath(mediaPath));
+	}
+
+	#formatPastedMediaMention(mediaPath: string, cwd = this.ctx.sessionManager.getCwd()): string | undefined {
+		if (!this.#canAttachPastedMediaPath(mediaPath)) return undefined;
+		return formatPastedAudioMention(mediaPath, { cwd });
+	}
+
+	#formatPastedMediaMentions(
+		mediaPaths: readonly string[],
+		cwd = this.ctx.sessionManager.getCwd(),
+	): string[] | undefined {
+		const mentions: string[] = [];
+		for (const mediaPath of mediaPaths) {
+			const mention = this.#formatPastedMediaMention(mediaPath, cwd);
+			if (!mention) return undefined;
+			mentions.push(mention);
+		}
+		return mentions;
+	}
+
+	#showPastedMediaStatus(mediaPaths: readonly string[], count: number): void {
+		const kind = pastedMediaLabel(mediaPaths);
+		try {
+			this.ctx.showStatus(
+				count === 1
+					? `Added ${kind} path: ${sanitizeText(path.basename(mediaPaths[0] ?? ""))}`
+					: `Added ${count} ${kind} paths`,
+				{ dim: true },
+			);
+		} catch (error) {
+			logger.warn("Pasted media prepared but status rendering failed", { error: String(error) });
+		}
+		this.ctx.ui.requestRender();
+	}
+
+	#handlePastedMediaText(text: string, context: PasteTextContext): boolean | Promise<boolean> {
+		const parsed = parsePastedAudioPaths(text, { cwd: this.ctx.sessionManager.getCwd() });
+		return parsed ? this.#attachPastedMediaPaths(parsed.paths, context) : false;
+	}
+
+	async #attachPastedMediaPaths(mediaPaths: readonly string[], context: PasteTextContext): Promise<boolean> {
+		const cwd = this.ctx.sessionManager.getCwd();
+		const sessionId = this.ctx.sessionManager.getSessionId?.();
+		const mentions = this.#formatPastedMediaMentions(mediaPaths, cwd);
+		if (!mentions) return false;
+		const editor = this.ctx.editor;
+		const editorText = editor.getText();
+		const signal = context.signal;
+		const kind = pastedMediaLabel(mediaPaths);
+		try {
+			const action = `Attach ${kind}`;
+			const notice =
+				kind === "media"
+					? "Media may send audio or video frames to the model."
+					: "Only attach files you intend to send to the model.";
+			const selection = await context.waitForChoice(() =>
+				this.ctx.showHookSelector(
+					`Attach ${mediaPaths.length} pasted ${kind} files?\n${notice}`,
+					[action, "Paste paths literally"],
+					{ signal, helpText: "Enter: choose · Esc: paste paths literally" },
+				),
+			);
+			if (selection !== action) return false;
+			signal.throwIfAborted();
+			return context.commit(() => {
+				if (
+					this.ctx.editor !== editor ||
+					editor.getText() !== editorText ||
+					cwd !== this.ctx.sessionManager.getCwd() ||
+					this.ctx.sessionManager.getSessionId?.() !== sessionId ||
+					!this.#canAttachPastedMediaPaths(mediaPaths)
+				)
+					return false;
+				this.ctx.editor.insertText(`${editorText ? " " : ""}${mentions.join(" ")} `);
+				this.#showPastedMediaStatus(mediaPaths, mentions.length);
+				return true;
+			});
+		} catch {
+			if (signal.aborted) return false;
+			this.ctx.showStatus(`Failed to attach pasted ${kind}`);
 			return false;
 		}
-		return this.#attachPastedImagePaths(
-			parsed.paths,
-			parsed.requiresConfirmation ? "confirm" : "clipboard-temp",
-			context,
-		);
+	}
+
+	#insertFinderMediaPaths(mediaPaths: readonly string[]): boolean {
+		const mentions = this.#formatPastedMediaMentions(mediaPaths);
+		if (!mentions) {
+			const literal = mediaPaths.join(" ");
+			// A file name such as `clip @.env.mp4` would read another file on submission.
+			if (extractFileMentions(literal).length > 0) {
+				this.ctx.showStatus("Path not pasted: a file name contains an @ mention. Rename the file and try again.");
+				return true;
+			}
+			this.ctx.editor.insertText(literal);
+			this.ctx.ui.requestRender();
+			return true;
+		}
+		this.ctx.editor.insertText(`${this.ctx.editor.getText() ? " " : ""}${mentions.join(" ")} `);
+		this.#showPastedMediaStatus(mediaPaths, mentions.length);
+		return true;
 	}
 
 	/**
@@ -2653,7 +2806,12 @@ export class InputController {
 		imagePaths: readonly string[],
 		access: "clipboard-temp" | "confirm" | "user-selected",
 		context: PasteTextContext,
+		finderMedia: readonly string[] = [],
 	): Promise<boolean> {
+		const mediaLabel = pastedMediaLabel(finderMedia) === "media" ? "Media" : "Audio";
+		const finderMediaCwd = finderMedia.length ? this.ctx.sessionManager.getCwd() : undefined;
+		const finderMediaEligible = finderMedia.map(file => this.#canAttachPastedMediaPath(file));
+		const sessionId = this.ctx.sessionManager.getSessionId?.();
 		const signal = context.signal;
 		const editor = this.ctx.editor;
 		const editorText = editor.getText();
@@ -2661,13 +2819,16 @@ export class InputController {
 		const pendingImageCount = pendingImages.length;
 		try {
 			if (access === "confirm") {
-				const selection = await this.ctx.showHookSelector(
-					`Attach ${imagePaths.length} pasted images?\nOnly attach files you intend to send to the model.`,
-					["Attach images", "Paste paths literally"],
-					{ signal, helpText: "Enter: choose · Esc: paste paths literally" },
+				const selection = await context.waitForChoice(() =>
+					this.ctx.showHookSelector(
+						`Attach ${imagePaths.length} pasted images?\nOnly attach files you intend to send to the model.`,
+						["Attach images", "Paste paths literally"],
+						{ signal, helpText: "Enter: choose · Esc: paste paths literally" },
+					),
 				);
 				signal.throwIfAborted();
 				if (selection !== "Attach images") return false;
+				if (this.ctx.sessionManager.getSessionId?.() !== sessionId) return false;
 			}
 
 			const loaded = await this.#loadPastedImageBatch({
@@ -2682,7 +2843,8 @@ export class InputController {
 					this.ctx.editor !== editor ||
 					editor.getText() !== editorText ||
 					this.ctx.pendingImages !== pendingImages ||
-					pendingImages.length !== pendingImageCount
+					pendingImages.length !== pendingImageCount ||
+					this.ctx.sessionManager.getSessionId?.() !== sessionId
 				) {
 					return false;
 				}
@@ -2691,6 +2853,17 @@ export class InputController {
 				const references = loaded.sourcePaths.map((sourcePath, index) =>
 					formatPastedImageReference(`[image ${firstImageNumber + index}]`, sourcePath),
 				);
+				// Commit both subsets together, rechecking the workspace and model after image decoding.
+				let attachedMedia = 0;
+				if (finderMediaCwd !== undefined && finderMediaCwd === this.ctx.sessionManager.getCwd()) {
+					for (const [index, file] of finderMedia.entries()) {
+						if (!finderMediaEligible[index]) continue;
+						const mention = this.#formatPastedMediaMention(file, finderMediaCwd);
+						if (!mention) continue;
+						references.push(mention);
+						attachedMedia++;
+					}
+				}
 				try {
 					editor.insertText(`${references.join(" ")} `);
 					this.ctx.pendingImages = [...pendingImages, ...loaded.images];
@@ -2706,12 +2879,14 @@ export class InputController {
 				}
 
 				try {
-					this.ctx.showStatus(
+					const imageStatus =
 						loaded.images.length === 1
 							? `Attached image: ${path.basename(loaded.sourcePaths[0] ?? "")}`
-							: `Attached ${loaded.images.length} images`,
-						{ dim: true },
-					);
+							: `Attached ${loaded.images.length} images`;
+					const omitted = finderMedia.length - attachedMedia;
+					const mediaStatus = attachedMedia ? ` · Added ${mediaLabel.toLowerCase()} paths: ${attachedMedia}` : "";
+					const warning = omitted ? ` · ${mediaLabel} not attached: ${omitted}` : "";
+					this.ctx.showStatus(imageStatus + mediaStatus + warning, { dim: !omitted });
 					this.ctx.ui.requestRender();
 				} catch (error) {
 					logger.warn("Pasted images attached but status rendering failed", { error: String(error) });
@@ -2720,12 +2895,14 @@ export class InputController {
 			});
 		} catch (error) {
 			if (signal.aborted) return false;
-			if (error instanceof ImageInputTooLargeError || error instanceof PastedImageBatchError) {
-				this.ctx.showStatus(error.message);
-				return false;
-			}
+			const reason =
+				error instanceof ImageInputTooLargeError || error instanceof PastedImageBatchError
+					? error.message
+					: imagePaths.length === 1
+						? "Failed to attach pasted image"
+						: "Failed to attach pasted images";
 			this.ctx.showStatus(
-				imagePaths.length === 1 ? "Failed to attach pasted image" : "Failed to attach pasted images",
+				finderMedia.length ? `${reason} · ${mediaLabel} not attached: ${finderMedia.length}` : reason,
 			);
 			return false;
 		}
@@ -3132,14 +3309,26 @@ export class InputController {
 
 	/**
 	 * Ctrl+V / Cmd+V smart paste. Order matters: macOS pasteboard file URLs first (a Finder-copied
-	 * image also carries a generic file-icon bitmap), then the bitmap, then clipboard text, inserted
-	 * verbatim.
+	 * image also carries a generic file-icon bitmap; audio and video files become @mentions or literal paths),
+	 * then the bitmap, then clipboard text, inserted verbatim.
 	 */
-	async handleImagePaste(): Promise<boolean> {
+	async handleImagePaste(context: PasteTextContext = this.#unguardedPasteContext()): Promise<boolean> {
 		try {
-			const filePaths = imageFilePathsFromList(await this.#clipboard.readMacFileUrls());
+			const editor = this.ctx.editor;
+			const cwd = this.ctx.sessionManager.getCwd();
+			const sessionId = this.ctx.sessionManager.getSessionId?.();
+			const current = () =>
+				!context.signal.aborted &&
+				this.ctx.editor === editor &&
+				this.ctx.sessionManager.getCwd() === cwd &&
+				this.ctx.sessionManager.getSessionId?.() === sessionId;
+			const fileUrls = await this.#clipboard.readMacFileUrls();
+			if (!current()) return false;
+			const filePaths = imageFilePathsFromList(fileUrls);
+			const mediaFilePaths = audioFilePathsFromList(fileUrls);
 			if (filePaths.length > 0)
-				return await this.#attachPastedImagePaths(filePaths, "user-selected", this.#unguardedPasteContext());
+				return await this.#attachPastedImagePaths(filePaths, "user-selected", context, mediaFilePaths);
+			if (mediaFilePaths.length > 0) return this.#insertFinderMediaPaths(mediaFilePaths);
 
 			// Start the text bridge alongside the image bridge: either can shell out, so serial awaits
 			// would stall an empty clipboard by their sum. Settle-mark it so an image-read throw that
@@ -3150,14 +3339,20 @@ export class InputController {
 				() => {},
 			);
 			const image = await this.#clipboard.readImage();
-			if (image) return await this.#attachClipboardImage(image);
+			if (!current()) return false;
+			if (image) return await this.#attachClipboardImage(image, current);
 
 			const text = await textPromise;
+			if (!current()) return false;
 			if (!text) {
 				this.ctx.showStatus("Clipboard is empty");
 				return false;
 			}
-			this.ctx.editor.insertText(text);
+			if (await this.#handlePastedMediaText(text, context)) {
+				return true;
+			}
+			if (!current()) return false;
+			editor.insertText(text);
 			this.ctx.ui.requestRender();
 			return true;
 		} catch {
@@ -3168,10 +3363,10 @@ export class InputController {
 
 	/** Paste context for keybinding-driven pastes, which have no editor transaction to abort or commit. */
 	#unguardedPasteContext(): PasteTextContext {
-		return { signal: new AbortController().signal, commit: commit => commit() };
+		return { signal: new AbortController().signal, waitForChoice: choose => choose(), commit: commit => commit() };
 	}
 
-	async #attachClipboardImage(image: ClipboardImage): Promise<boolean> {
+	async #attachClipboardImage(image: ClipboardImage, current: () => boolean): Promise<boolean> {
 		let imageData = await ensureSupportedImageInput({
 			type: "image",
 			data: image.data.toBase64(),
@@ -3194,6 +3389,7 @@ export class InputController {
 			}
 		}
 
+		if (!current()) return false;
 		this.ctx.pendingImages = [
 			...this.ctx.pendingImages,
 			{
@@ -3298,6 +3494,11 @@ export class InputController {
 			return;
 		}
 
+		if (name === "hub" || name === "jobs" || name === "monitors") {
+			restoreComposer();
+			this.ctx.showSessionObserver(name === "hub" ? "Sessions" : "Jobs");
+			return;
+		}
 		if (this.ctx.editor.getText() || this.ctx.pendingImages.length > 0) {
 			this.ctx.showStatus("Send or clear the draft before running a palette command.");
 			return;
@@ -3473,7 +3674,7 @@ export class InputController {
 				}
 			}
 		}
-		this.ctx.ui.requestRender();
+		this.ctx.ui.requestRender(false, "tools.expansion");
 	}
 
 	toggleThinkingBlockVisibility(): void {
@@ -3514,25 +3715,6 @@ export class InputController {
 		this.ctx.showStatus(`Thinking blocks: ${this.ctx.hideThinkingBlock ? "hidden" : "visible"}`);
 	}
 
-	#getEditorTerminalPath(): string | null {
-		if (process.platform === "win32") {
-			return null;
-		}
-		return "/dev/tty";
-	}
-
-	async #openEditorTerminalHandle(): Promise<fs.FileHandle | null> {
-		const terminalPath = this.#getEditorTerminalPath();
-		if (!terminalPath) {
-			return null;
-		}
-		try {
-			return await fs.open(terminalPath, "r+");
-		} catch {
-			return null;
-		}
-	}
-
 	async openExternalEditor(): Promise<void> {
 		const editorCmd = getEditorCommand();
 		if (!editorCmd) {
@@ -3540,33 +3722,22 @@ export class InputController {
 			return;
 		}
 
-		const currentText = this.ctx.editor.getExpandedText?.() ?? this.ctx.editor.getText();
-
-		let ttyHandle: fs.FileHandle | null = null;
-		try {
-			ttyHandle = await this.#openEditorTerminalHandle();
-			this.ctx.ui.suspend();
-
-			const stdio: [number | "inherit", number | "inherit", number | "inherit"] = ttyHandle
-				? [ttyHandle.fd, ttyHandle.fd, ttyHandle.fd]
-				: ["inherit", "inherit", "inherit"];
-
-			const result = await openInEditor(editorCmd, currentText, { extension: ".gjc.md", stdio });
-			if (result !== null) {
-				this.ctx.editor.setText(result);
-			}
-		} catch (error) {
-			this.ctx.showWarning(
-				`Failed to open external editor: ${error instanceof Error ? error.message : String(error)}`,
-			);
-		} finally {
-			if (ttyHandle) {
-				await ttyHandle.close();
-			}
-
-			this.ctx.ui.start();
-			this.ctx.ui.requestRender();
-		}
+		await withExternalEditor(
+			this.ctx.ui,
+			async stdio => {
+				const { editor } = this.ctx;
+				const currentText = editor.getExpandedText?.() ?? editor.getText();
+				const result = await openInEditor(editorCmd, currentText, { extension: ".gjc.md", stdio });
+				if (result !== null) editor.setText(result);
+			},
+			{
+				useTty: true,
+				onError: error =>
+					this.ctx.showWarning(
+						`External editor failed: ${error instanceof Error ? error.message : String(error)}`,
+					),
+			},
+		);
 	}
 
 	registerExtensionShortcuts(): void {

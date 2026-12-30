@@ -176,6 +176,12 @@ describe("red-team provider chain resolution", () => {
 		await expect(chainIds(undefined, { preferred: "tavily" })).resolves.toEqual(["duckduckgo"]);
 	});
 
+	it("uses keyless WebRouter only when selected, never in auto", async () => {
+		await expect(chainIds(undefined, { preferred: "webrouter" })).resolves.toEqual(["webrouter", "duckduckgo"]);
+		await expect(chainIds(undefined, { fallback: ["webrouter"] })).resolves.toEqual(["webrouter", "duckduckgo"]);
+		await expect(chainIds(undefined)).resolves.toEqual(["duckduckgo"]);
+	});
+
 	it("uses keyless Keenable only when selected, never in auto", async () => {
 		await expect(chainIds(undefined, { preferred: "keenable" })).resolves.toEqual(["keenable", "duckduckgo"]);
 		await expect(chainIds(undefined, { fallback: ["keenable"] })).resolves.toEqual(["keenable", "duckduckgo"]);
@@ -230,6 +236,32 @@ describe("red-team provider chain resolution", () => {
 		]);
 		await expect(chainIds(undefined, { preferred: "tinyfish" })).resolves.toEqual(["duckduckgo"]);
 		await expect(chainIds(undefined, { auth: ["tinyfish"] })).resolves.toEqual(["duckduckgo"]);
+	});
+
+	it("uses keyed SearchApi only when selected with credentials, never in auto", async () => {
+		await expect(chainIds(undefined, { preferred: "searchapi", auth: ["searchapi"] })).resolves.toEqual([
+			"searchapi",
+			"duckduckgo",
+		]);
+		await expect(chainIds(undefined, { fallback: ["searchapi"], auth: ["searchapi"] })).resolves.toEqual([
+			"searchapi",
+			"duckduckgo",
+		]);
+		await expect(chainIds(undefined, { preferred: "searchapi" })).resolves.toEqual(["duckduckgo"]);
+		await expect(chainIds(undefined, { auth: ["searchapi"] })).resolves.toEqual(["duckduckgo"]);
+	});
+
+	it("only uses SerpApi when explicitly selected with its own credentials", async () => {
+		await expect(chainIds(undefined, { preferred: "serpapi", auth: ["serpapi"] })).resolves.toEqual([
+			"serpapi",
+			"duckduckgo",
+		]);
+		await expect(chainIds(undefined, { fallback: ["serpapi"], auth: ["serpapi"] })).resolves.toEqual([
+			"serpapi",
+			"duckduckgo",
+		]);
+		await expect(chainIds(undefined, { preferred: "serpapi", auth: ["searchapi"] })).resolves.toEqual(["duckduckgo"]);
+		await expect(chainIds(undefined, { auth: ["serpapi"] })).resolves.toEqual(["duckduckgo"]);
 	});
 
 	it("does not inject openai-compatible in a generic no-credential context", async () => {

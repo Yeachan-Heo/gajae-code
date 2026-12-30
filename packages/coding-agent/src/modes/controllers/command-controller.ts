@@ -8,29 +8,15 @@ import { type Keybinding, Loader, Markdown, padding, Spacer, Text, visibleWidth 
 import { formatBytes, formatDuration, sanitizeDisplayLine, setProjectDir } from "@gajae-code/utils";
 import { canonicalEnvKey, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { resolveAppendOnlyMode } from "../../append-only-mode";
-import { jobElapsedMs } from "../../async";
 import { reset as resetCapabilities } from "../../capability";
 import type { KeybindingsManager } from "../../config/keybindings";
 import { clearClaudePluginRootsCache } from "../../discovery/helpers";
 import { loadCustomShare } from "../../export/custom-share";
 import type { CompactOptions } from "../../extensibility/extensions/types";
-import {
-	FRESH_AUDIT_SHARED_MESSAGE_TYPE,
-	type FreshAuditResult,
-	isFreshAuditRunning,
-	parseFreshAuditArgs,
-	renderFreshAuditMarkdown,
-	runFreshAudit,
-} from "../../fresh-audit/audit";
-import { endsAuditReply } from "../../fresh-audit/compaction";
-import { continueWithAudit, renderAuditShare } from "../../fresh-audit/continue";
-import { FRESH_AUDIT_ENTRY_TYPE, type FreshAuditEntryData } from "../../fresh-audit/evidence";
-import { type RestartFromAuditResult, renderRestartReport, restartFromAuditWithOwner } from "../../fresh-audit/restart";
-import {
-	captureFreshAuditTransitionIdentity,
-	type FreshAuditTransitionIdentity,
-	matchesFreshAuditTransitionIdentity,
-} from "../../fresh-audit/seed-transition";
+import type { FreshAuditResult } from "../../fresh-audit/audit";
+import type { FreshAuditEntryData } from "../../fresh-audit/evidence";
+import type { RestartFromAuditResult } from "../../fresh-audit/restart";
+import type { FreshAuditTransitionIdentity } from "../../fresh-audit/seed-transition";
 import type { HindsightApi, HindsightSessionState } from "../../hindsight";
 import { BashExecutionComponent } from "../../modes/components/bash-execution";
 import { BorderedLoader } from "../../modes/components/bordered-loader";
@@ -47,15 +33,16 @@ import {
 import { computeContextBreakdown, renderContextUsage } from "../../modes/utils/context-usage";
 import { buildHotkeysMarkdown, formatHotkeyMarkdownCode } from "../../modes/utils/hotkeys-markdown";
 import { buildToolsMarkdown } from "../../modes/utils/tools-markdown";
-import type { AsyncJobSnapshotItem } from "../../session/agent-session";
 import type { AuthStorage } from "../../session/auth-storage";
 import { computeCacheMissCostSummary, formatCacheMissSummaryLines } from "../../session/cache-economics";
 import { ContextClearDeliveryError } from "../../session/context-clear";
 import { operatorErrorMessage } from "../../session/operator-error-message";
 import type { NewSessionOptions } from "../../session/session-manager";
+import type { UsageDeniedAccount } from "../../slash-commands/helpers/usage-report";
 import { outputMeta } from "../../tools/output-meta";
 import { resolveToCwd, stripOuterDoubleQuotes } from "../../tools/path-utils";
 import { replaceTabs } from "../../tools/render-utils";
+import { WorkspaceConfinement } from "../../tools/workspace-confine";
 import { getDisplayChangelogEntries } from "../../utils/changelog";
 import { copyToClipboard } from "../../utils/clipboard";
 import { openPath } from "../../utils/open";
@@ -105,6 +92,9 @@ export function buildHelpMarkdown(keybindings: Pick<KeybindingsManager, "getAcce
 	const selectModelKey = formatHotkeyMarkdownCode(displayKey("app.model.select"));
 	const queueMessageKey = formatHotkeyMarkdownCode(displayKey("app.message.queue"));
 	const dequeueMessageKey = formatHotkeyMarkdownCode(displayKey("app.message.dequeue"));
+	const observeSessionsKey = formatHotkeyMarkdownCode(displayKey("app.session.observe"));
+	const tasksKey = formatHotkeyMarkdownCode(displayKey("app.tasks.toggle"));
+	const ircKey = formatHotkeyMarkdownCode(displayKey("app.hub.irc.open"));
 	const autocompleteNavigationKeys = formatHotkeyMarkdownCode(
 		`${displayKey("tui.select.up")}/${displayKey("tui.select.down")}`,
 		false,
@@ -128,6 +118,16 @@ export function buildHelpMarkdown(keybindings: Pick<KeybindingsManager, "getAcce
 		`| Queue a message for the next turn | ${queueMessageKey} |`,
 		`| Select or edit a queued message | ${dequeueMessageKey} |`,
 		"| Show all shortcuts | `?` on an empty prompt or `/hotkeys` |",
+		"",
+		"**Agent Hub**",
+		"",
+		"Open `/hub [sessions|jobs|irc] [id]` to browse sessions, jobs, and IRC.",
+		"",
+		"| Action | How |",
+		"|---|---|",
+		`| Agent Hub: Sessions | ${observeSessionsKey} or \`/hub sessions\` |`,
+		`| Agent Hub: Jobs | ${tasksKey} or \`/hub jobs\` |`,
+		`| Agent Hub: IRC | ${ircKey} or \`/hub irc\` |`,
 		"",
 		"**Finding commands**",
 		"",
@@ -418,7 +418,8 @@ export class CommandController {
 		try {
 			const filePath = await this.ctx.session.exportToHtml(arg);
 			this.ctx.showStatus(`Session exported to: ${filePath}`);
-			this.openInBrowser(filePath);
+			// In a confined root the model could swap the file for a program before it opens.
+			if (WorkspaceConfinement.rootContaining(path.resolve(filePath)) === undefined) this.openInBrowser(filePath);
 		} catch (error: unknown) {
 			this.ctx.showError(`Failed to export session: ${error instanceof Error ? error.message : "Unknown error"}`);
 		}
@@ -836,48 +837,7 @@ export class CommandController {
 		this.ctx.ui.requestRender();
 	}
 
-	async handleJobsCommand(): Promise<void> {
-		const snapshot = this.ctx.session.getAsyncJobSnapshot({ recentLimit: 5 });
-		if (!snapshot) {
-			this.ctx.showWarning("Async background jobs are unavailable in this session.");
-			return;
-		}
-
-		const now = Date.now();
-		const lineWidth = Math.max(24, (this.ctx.ui.terminal.columns ?? 100) - 24);
-		let info = `${theme.bold("Background Jobs")}\n\n`;
-		info += `${theme.fg("dim", "Running:")} ${snapshot.running.length}\n`;
-
-		if (snapshot.running.length === 0 && snapshot.recent.length === 0) {
-			info += `\n${theme.fg("dim", "No async jobs yet.")}\n`;
-			this.ctx.chatContainer.addChild(new Spacer(1));
-			this.ctx.chatContainer.addChild(new Text(info, 1, 0));
-			this.ctx.ui.requestRender();
-			return;
-		}
-
-		if (snapshot.running.length > 0) {
-			info += `\n${theme.bold("Running Jobs")}\n`;
-			for (const job of snapshot.running) {
-				info += `${renderJobLine(job, now)}\n`;
-				info += `  ${theme.fg("dim", truncateJobLabel(job.label, lineWidth))}\n`;
-			}
-		}
-
-		if (snapshot.recent.length > 0) {
-			info += `\n${theme.bold("Recent Jobs")}\n`;
-			for (const job of snapshot.recent) {
-				info += `${renderJobLine(job, now)}\n`;
-				info += `  ${theme.fg("dim", truncateJobLabel(job.label, lineWidth))}\n`;
-			}
-		}
-
-		this.ctx.chatContainer.addChild(new Spacer(1));
-		this.ctx.chatContainer.addChild(new Text(info.trimEnd(), 1, 0));
-		this.ctx.ui.requestRender();
-	}
-
-	async handleUsageCommand(reports?: UsageReport[] | null): Promise<void> {
+	async handleUsageCommand(reports?: UsageReport[] | null, denied: UsageDeniedAccount[] = []): Promise<void> {
 		let usageReports = reports ?? null;
 		if (!usageReports) {
 			const provider = this.ctx.session as { fetchUsageReports?: () => Promise<UsageReport[] | null> };
@@ -903,7 +863,10 @@ export class CommandController {
 		}
 
 		const availableWidth = Math.max(40, (this.ctx.ui.terminal.columns ?? 100) - 2);
-		const output = renderUsageReports(usageReports, theme, Date.now(), availableWidth);
+		const output = [
+			renderUsageReports(usageReports, theme, Date.now(), availableWidth),
+			...renderUsageDeniedAccounts(denied, theme),
+		].join("\n");
 		this.ctx.chatContainer.addChild(new Spacer(1));
 		this.ctx.chatContainer.addChild(new Text(output, 1, 0));
 		this.ctx.ui.requestRender();
@@ -1282,7 +1245,7 @@ export class CommandController {
 		clearInteractiveActivityLoaders(this.ctx);
 
 		stopInteractiveActivityIndicator(this.ctx, { foregroundSettled: true });
-		this.ctx.resetIrcSidebarSession();
+		this.ctx.resetIrcSession();
 		this.ctx.resetObserverRegistry();
 		setSessionTerminalTitle(this.ctx.sessionManager.getSessionName(), this.ctx.sessionManager.getCwd());
 
@@ -1493,6 +1456,7 @@ export class CommandController {
 			this.ctx.pendingBashComponents.push(this.ctx.bashComponent);
 		} else {
 			this.ctx.chatContainer.addChild(this.ctx.bashComponent);
+			this.ctx.recordVisibleTranscriptMutation?.();
 		}
 		this.ctx.ui.requestRender();
 
@@ -1534,6 +1498,7 @@ export class CommandController {
 			if (this.ctx.pendingMessagesContainer.hasLiveChild(bashComponent)) {
 				this.ctx.pendingMessagesContainer.detachChild(bashComponent);
 				addChatChild(this.ctx, bashComponent);
+				this.ctx.recordVisibleTranscriptMutation?.();
 			}
 			syncPendingExecutionComponents(this.ctx);
 		}
@@ -1552,6 +1517,7 @@ export class CommandController {
 			this.ctx.pendingPythonComponents.push(this.ctx.pythonComponent);
 		} else {
 			this.ctx.chatContainer.addChild(this.ctx.pythonComponent);
+			this.ctx.recordVisibleTranscriptMutation?.();
 		}
 		this.ctx.ui.requestRender();
 
@@ -1727,7 +1693,7 @@ export class CommandController {
 				this.ctx.showError("Handoff cancelled");
 				return;
 			}
-			this.ctx.resetIrcSidebarSession();
+			this.ctx.resetIrcSession();
 
 			// Rebuild chat from the new session (which now contains the handoff document)
 			this.ctx.rebuildChatFromMessages("replace-identity");
@@ -1778,6 +1744,25 @@ export class CommandController {
 		args: string,
 		captureSessionSwitchCleanup?: () => (kind: "successor" | "rollback") => void,
 	): Promise<void> {
+		const [
+			{
+				FRESH_AUDIT_SHARED_MESSAGE_TYPE,
+				isFreshAuditRunning,
+				parseFreshAuditArgs,
+				renderFreshAuditMarkdown,
+				runFreshAudit,
+			},
+			{ endsAuditReply },
+			{ continueWithAudit, renderAuditShare },
+			{ FRESH_AUDIT_ENTRY_TYPE },
+			{ captureFreshAuditTransitionIdentity, matchesFreshAuditTransitionIdentity },
+		] = await Promise.all([
+			import("../../fresh-audit/audit"),
+			import("../../fresh-audit/compaction"),
+			import("../../fresh-audit/continue"),
+			import("../../fresh-audit/evidence"),
+			import("../../fresh-audit/seed-transition"),
+		]);
 		const parsed = parseFreshAuditArgs(args);
 		if (parsed.kind === "error") {
 			this.ctx.showError(parsed.message);
@@ -1948,6 +1933,8 @@ export class CommandController {
 		sourceIdentity: FreshAuditTransitionIdentity,
 		captureSessionSwitchCleanup?: () => (kind: "successor" | "rollback") => void,
 	): Promise<void> {
+		const [{ renderRestartReport, restartFromAuditWithOwner }, { matchesFreshAuditTransitionIdentity }] =
+			await Promise.all([import("../../fresh-audit/restart"), import("../../fresh-audit/seed-transition")]);
 		const manager = session.sessionManager;
 		const isCurrent = (identity: FreshAuditTransitionIdentity) =>
 			this.ctx.session === session &&
@@ -2084,19 +2071,6 @@ export class CommandController {
 
 const BAR_WIDTH_MAX = 24;
 const BAR_WIDTH_MIN = 4;
-
-function renderJobLine(job: AsyncJobSnapshotItem, now: number): string {
-	const duration = formatDuration(jobElapsedMs(job, now));
-	const status = formatJobStatus(job.status);
-	return `${theme.fg("dim", job.id)} ${theme.fg("dim", `[${job.type}]`)} ${status} ${theme.fg("dim", `(${duration})`)}`;
-}
-
-function formatJobStatus(status: AsyncJobSnapshotItem["status"]): string {
-	if (status === "running") return theme.fg("warning", "running");
-	if (status === "completed") return theme.fg("success", "completed");
-	if (status === "cancelled") return theme.fg("dim", "cancelled");
-	return theme.fg("error", "failed");
-}
 
 function truncateJobLabel(label: string, maxWidth: number): string {
 	if (visibleWidth(label) <= maxWidth) return label;
@@ -2485,6 +2459,16 @@ interface UsageLimitGroup {
 	windowLabel: string;
 	limits: UsageLimit[];
 	reports: UsageReport[];
+}
+
+/** Panel lines for accounts the provider refuses usage data for. */
+export function renderUsageDeniedAccounts(accounts: UsageDeniedAccount[], uiTheme: typeof theme): string[] {
+	if (accounts.length === 0) return [];
+	return [
+		"",
+		uiTheme.bold(uiTheme.fg("error", "Usage access denied (HTTP 403)")),
+		...accounts.map(account => `  ${formatProviderName(account.provider)}: ${account.label}`),
+	];
 }
 
 export function renderUsageReports(

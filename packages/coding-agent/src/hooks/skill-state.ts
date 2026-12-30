@@ -151,6 +151,10 @@ export interface RecordSkillActivationInput {
 	turnId?: string;
 	nowIso?: string;
 	stateDir?: string;
+	/** The session's effective agent directory, for profile-scoped settings. */
+	agentDir?: string;
+	/** Whether the session's Settings instance disables project-scope discovery. */
+	skipProjectSettings?: boolean;
 }
 
 export interface StopHookInput {
@@ -238,10 +242,6 @@ export function detectSkillKeywords(text: string): SkillKeywordMatch[] {
 
 export function detectPrimarySkillKeyword(text: string): SkillKeywordMatch | null {
 	return detectSkillKeywords(text)[0] ?? null;
-}
-
-export function resolveGjcStateDir(cwd: string, stateDir?: string): string {
-	return stateDir ? path.resolve(cwd, stateDir) : path.join(cwd, GJC_STATE_DIR);
 }
 
 async function resolveBoundarySessionId(cwd: string, sessionId?: string): Promise<string> {
@@ -395,6 +395,8 @@ interface SeedSkillActivationStateInput {
 	args?: string;
 	/** The session's effective agent directory, for profile-scoped settings. */
 	agentDir?: string;
+	/** Whether the session's Settings instance disables project-scope discovery. */
+	skipProjectSettings?: boolean;
 }
 
 interface SeedSkillActivationWrite {
@@ -478,6 +480,7 @@ async function seedSkillActivationState(
 			resolved = await resolveSkillActivationAmbiguityThreshold(input.cwd, {
 				args: input.args,
 				agentDir: input.agentDir,
+				skipProjectSettings: input.skipProjectSettings,
 			});
 		} catch (error) {
 			logger.warn(`gjc skill-state: deep-interview threshold resolution failed; seeding the default: ${error}`);
@@ -849,6 +852,8 @@ export interface EnsureWorkflowSkillActivationInput {
 	args?: string;
 	/** The session's effective agent directory, forwarded to the activation seed. */
 	agentDir?: string;
+	/** Whether the session's Settings instance disables project-scope discovery. */
+	skipProjectSettings?: boolean;
 }
 
 export interface WorkflowSkillActivationSeed {
@@ -892,6 +897,7 @@ export async function ensureWorkflowSkillActivationSeed(
 		activeSubskills: input.activeSubskills,
 		args: input.args,
 		agentDir: input.agentDir,
+		skipProjectSettings: input.skipProjectSettings,
 	});
 	const state = seed.state;
 	return {

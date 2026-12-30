@@ -1,4 +1,5 @@
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
+import { hostCommandCwd } from "../tools/workspace-confine";
 
 const DEFAULT_GH_TIMEOUT_MS = 5_000;
 
@@ -31,7 +32,13 @@ export async function runGhDefault(args: string[], options?: { timeoutMs?: numbe
 	const timeoutMs = options?.timeoutMs ?? DEFAULT_GH_TIMEOUT_MS;
 	let timedOut = false;
 	try {
-		const proc = Bun.spawn([ghPath, ...args], { env: ghSpawnEnv(), stdout: "pipe", stderr: "pipe", stdin: "ignore" });
+		const proc = Bun.spawn([ghPath, ...args], {
+			cwd: hostCommandCwd(),
+			env: ghSpawnEnv(),
+			stdout: "pipe",
+			stderr: "pipe",
+			stdin: "ignore",
+		});
 		const timer = setTimeout(() => {
 			timedOut = true;
 			proc.kill();

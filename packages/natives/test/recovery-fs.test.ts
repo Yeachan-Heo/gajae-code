@@ -4,7 +4,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { openRecoveryFsRoot } from "../native/index.js";
+import { openRecoveryFsRoot, openRecoveryFsRootExpected } from "../native/index.js";
 
 const temporaryDirectories: string[] = [];
 
@@ -12,6 +12,21 @@ async function temporaryDirectory(): Promise<string> {
 	const directory = await fs.mkdtemp(path.join(os.tmpdir(), "pi-recovery-fs-"));
 	temporaryDirectories.push(directory);
 	return directory;
+}
+
+async function seedExpiredCompletedPredecessor(root: string): Promise<{
+	recovery: string;
+	artifact: string;
+	name: string;
+}> {
+	const recovery = path.join(root, ".gjc-recovery");
+	await fs.mkdir(recovery, { mode: 0o700 });
+	const expired = Math.floor(Date.now() / 1000) - 3 * 60 * 60;
+	const name = `.gjc-managed-replace-complete-${process.pid}-0-${expired}`;
+	const artifact = path.join(recovery, name);
+	await fs.writeFile(artifact, "abandoned");
+	await fs.chmod(artifact, 0o600);
+	return { recovery, artifact, name };
 }
 
 afterEach(async () => {
@@ -51,11 +66,7 @@ describe.skipIf(process.platform !== "linux")("native recovery filesystem author
 
 	it("reaps expired completed-predecessor bytes and reports them on root open", async () => {
 		const root = await temporaryDirectory();
-		const recovery = path.join(root, ".gjc-recovery");
-		await fs.mkdir(recovery, { mode: 0o700 });
-		const expired = Math.floor(Date.now() / 1000) - 3 * 60 * 60;
-		const artifact = path.join(recovery, `.gjc-managed-replace-complete-${process.pid}-0-${expired}`);
-		await fs.writeFile(artifact, "abandoned", { mode: 0o600 });
+		const { artifact } = await seedExpiredCompletedPredecessor(root);
 		const authority = openRecoveryFsRoot(root);
 		try {
 			expect(authority.recoveryReaperMetrics()).toMatchObject({
@@ -65,6 +76,60 @@ describe.skipIf(process.platform !== "linux")("native recovery filesystem author
 				totalFailures: "0",
 			});
 			await expect(fs.access(artifact)).rejects.toThrow();
+		} finally {
+			authority.close();
+		}
+	});
+
+	it("checks directory identity and owner-only permissions before reaping", async () => {
+		const parent = await temporaryDirectory();
+		const root = path.join(parent, "root");
+		await fs.mkdir(root, { mode: 0o700 });
+		const prior = await fs.stat(root, { bigint: true });
+		await fs.rename(root, path.join(parent, "displaced"));
+		await fs.mkdir(root, { mode: 0o700 });
+		const { recovery, artifact, name } = await seedExpiredCompletedPredecessor(root);
+		const current = await fs.stat(root, { bigint: true });
+		const open = (dev: bigint, ino: bigint) => openRecoveryFsRootExpected(root, dev.toString(), ino.toString(), true);
+		expect(() => open(prior.dev, prior.ino)).toThrow("identity_mismatch");
+		expect(() => open(current.dev + 1n, current.ino)).toThrow("identity_mismatch");
+		await fs.chmod(root, 0o755);
+		expect(() => open(current.dev, current.ino)).toThrow("mode_mismatch");
+		expect(await fs.readdir(recovery)).toEqual([name]);
+		expect(await Bun.file(artifact).text()).toBe("abandoned");
+		await fs.chmod(root, 0o700);
+		const authority = open(current.dev, current.ino);
+		try {
+			expect(authority.recoveryReaperMetrics()).toMatchObject({
+				ok: true,
+				totalReapedFiles: "1",
+				totalReapedBytes: "9",
+				totalFailures: "0",
+			});
+			expect(await Bun.file(artifact).exists()).toBe(false);
+		} finally {
+			authority.close();
+		}
+	});
+
+	it("checks only directory identity before reaping when owner-only is not required", async () => {
+		const parent = await temporaryDirectory();
+		const root = path.join(parent, "root");
+		await fs.mkdir(root, { mode: 0o700 });
+		const prior = await fs.stat(root, { bigint: true });
+		await fs.rename(root, path.join(parent, "displaced"));
+		await fs.mkdir(root, { mode: 0o700 });
+		const { recovery, artifact, name } = await seedExpiredCompletedPredecessor(root);
+		await fs.chmod(root, 0o755);
+		const current = await fs.stat(root, { bigint: true });
+		const open = (dev: bigint, ino: bigint) =>
+			openRecoveryFsRootExpected(root, dev.toString(), ino.toString(), false);
+		expect(() => open(prior.dev, prior.ino)).toThrow("identity_mismatch");
+		expect(await fs.readdir(recovery)).toEqual([name]);
+		const authority = open(current.dev, current.ino);
+		try {
+			expect(authority.recoveryReaperMetrics()).toMatchObject({ ok: true, totalReapedFiles: "1" });
+			expect(await Bun.file(artifact).exists()).toBe(false);
 		} finally {
 			authority.close();
 		}
@@ -329,6 +394,42 @@ describe.skipIf(process.platform !== "linux")("native recovery filesystem author
 		});
 		expect(await fs.readFile(path.join(retained, "nested/empty/destination"), "utf8")).toBe("trusted");
 		expect(authority.close()).toMatchObject({ ok: true });
+	});
+
+	it("pins an admitted async move across root replacement and close, without admitting later calls", async () => {
+		const parent = await temporaryDirectory();
+		const root = path.join(parent, "root");
+		const retained = path.join(parent, "retained");
+		await fs.mkdir(root, { mode: 0o700 });
+		const authority = openRecoveryFsRoot(root);
+		const { identity } = authority.createManaged("source", Buffer.from("trusted"));
+		if (!identity) throw new Error("Expected managed identity");
+		await fs.rename(root, retained);
+		await fs.mkdir(root, { mode: 0o700 });
+		await fs.writeFile(path.join(root, "source"), "replacement");
+		const move = () =>
+			authority.renameManagedFileNoReplaceAsync(
+				"source",
+				"destination",
+				identity.dev,
+				identity.ino,
+				identity.size,
+				identity.mtimeNs,
+				identity.ctimeNs,
+				createHash("sha256").update("trusted").digest("hex"),
+			);
+		let settled = false;
+		const pending = move().finally(() => {
+			settled = true;
+		});
+		expect(authority.close().ok).toBe(true);
+		await Promise.resolve();
+		expect(settled).toBe(false);
+		expect(await pending).toMatchObject({ ok: true, identity: { ino: identity.ino, nlink: "1" } });
+		expect(await move()).toMatchObject({ ok: false, code: "closed", mutationState: "not_committed" });
+		expect(await fs.readFile(path.join(retained, "destination"), "utf8")).toBe("trusted");
+		expect(await fs.readdir(root)).toEqual(["source"]);
+		expect(await fs.readFile(path.join(root, "source"), "utf8")).toBe("replacement");
 	});
 
 	it("refuses managed rename when the supplied source identity is stale", async () => {

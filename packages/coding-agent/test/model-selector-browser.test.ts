@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { getBundledModel } from "@gajae-code/ai";
+import { getBundledModel, type Model } from "@gajae-code/ai";
 import type { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import {
@@ -17,6 +17,7 @@ const KEY = {
 } as const;
 
 const MODEL_CURSOR = "›";
+const BIDI_RE = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/u;
 
 let previous: typeof theme;
 beforeEach(async () => {
@@ -112,6 +113,36 @@ function expectAssignHeader(
 	expect(rawLines[index]).toContain(slot);
 }
 
+type BrowserFixture = {
+	selector: ModelSelectorComponent;
+	settings: Settings;
+	selections: ModelSelectorSelection[];
+	press: (...keys: string[]) => void;
+	raw: (width?: number) => string[];
+	lines: (width?: number) => string[];
+	render: (width?: number) => string;
+	cancelled: () => number;
+	models: Model[];
+};
+
+function expectNarrowCategory(b: BrowserFixture, label: string, width = 60): { plain: string; raw: string } {
+	const rawLines = b.selector.render(width);
+	for (const line of rawLines) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+	const plainLines = stripAnsiLines(rawLines);
+	let index = plainLines.findIndex(line => line.includes("Models · "));
+	const titled = index >= 0;
+	if (!titled) {
+		const assignIndex = plainLines.findIndex(line => line.includes("Assign"));
+		if (assignIndex >= 0) index = assignIndex + 1;
+	}
+	expect(index).toBeGreaterThanOrEqual(0);
+	const header = { plain: plainLines[index]!, raw: rawLines[index]! };
+	if (titled) expect(header.plain).toContain(`Models · ${label}`);
+	else expect(header.plain.trim()).toMatch(new RegExp(`^${label}`));
+	expect(header.raw).toContain(theme.fg("accent", label));
+	return header;
+}
+
 async function browser(
 	temporaryOnly = true,
 	reasoning = false,
@@ -119,7 +150,7 @@ async function browser(
 	rows = 26,
 	columns = 110,
 	extraProviders = 0,
-) {
+): Promise<BrowserFixture> {
 	const base = reasoning ? getBundledModel("openai", "o3") : getBundledModel("openai", "gpt-4o");
 	const models = ["alpha", "beta"].map(provider => ({
 		...base,
@@ -188,6 +219,30 @@ async function browser(
 	const render = (width = 110) => lines(width).join("\n");
 	return { selector, settings, selections, press, raw, lines, render, cancelled: () => cancelled, models };
 }
+
+test("Roles keeps the Scopes sidebar, Auto wording, and mock footer keymap", async () => {
+	const b = await browser(false);
+	const rendered = b.render(110);
+	expect(rendered).toContain("Scopes");
+	expect(rendered).toContain("Roles");
+	expect(rendered).toContain("All models");
+	expect(rendered).toContain("ALPHA");
+	expect(rendered).toContain("Auto · inherits default");
+	expect(b.lines(110).at(-2)).toContain("Enter pick · F2 presets · Esc cancel · ↑↓ move · Type to search all");
+});
+
+test("compact Roles layout keeps the primary footer keymap visible", async () => {
+	const b = await browser(false, false, 0, 15, 110);
+	const rendered = b.render(110);
+	expect(rendered).toContain("Enter pick · F2 presets · Esc cancel · ↑↓ move · Type to search all");
+});
+
+test("narrow compact Roles layout keeps the complete wrapped primary keymap visible", async () => {
+	const b = await browser(false, false, 0, 14, 60);
+	const rendered = b.render(60);
+	expect(rendered).toContain("Enter pick · F2 presets · Esc cancel · ↑↓ move");
+	expect(rendered).toContain("Type to search all");
+});
 
 test("Roles opens the exact executor assignment and applies once without a second target menu", async () => {
 	const b = await browser(false);
@@ -356,7 +411,7 @@ test("Browse rail paging steps by visible selectable rows instead of the content
 		.map(railCell)
 		.filter((cell): cell is { plain: string; raw: string } => cell !== undefined)
 		.map(cell => cell.plain.trim())
-		.filter(label => label !== "" && label !== "Browse" && label !== "Providers");
+		.filter(label => label !== "" && label !== "Scopes" && label !== "Browse" && label !== "Providers");
 	expect(visibleItems).toHaveLength(18);
 	expect(railCursorLabels(before)).toEqual(["Roles"]);
 	b.press("\x1b[6~");
@@ -534,7 +589,7 @@ test("short action menus follow the selection even when the cursor matches label
 test("compact tabs accept Right before the first render", async () => {
 	const b = await browser(false, false, 0, 26, 80);
 	b.press(KEY.right);
-	expect(b.render(80)).toContain("Models · All models");
+	expect(b.render(80)).toContain("Models · Presets");
 });
 
 test("PageDown before the first render uses the visible role count on a short terminal", async () => {
@@ -549,7 +604,7 @@ test("short scoped menus preserve Escape and narrow pickers advertise Tab", asyn
 	expect(b.lines(32).at(-2)).toContain("Esc back");
 	for (const temporary of [true, false]) {
 		const picker = await browser(temporary);
-		expect(picker.render(80)).toContain("Tab next category");
+		expect(picker.render(80)).toContain(temporary ? "Tab next category" : "←/→ category · Tab/Shift+Tab next/prev");
 	}
 });
 
@@ -596,6 +651,107 @@ test("Tab and Shift+Tab follow visible Browse order, including presets and provi
 	expect(b.selections).toEqual([]);
 });
 
+test("narrow Tab and Shift+Tab follow the same Browse order and wrap", async () => {
+	const b = await browser(false, false, 0, 26, 60);
+	expectNarrowCategory(b, "Roles");
+	for (const label of ["Presets", "All models", "Recent", "Canonical", "ALPHA", "BETA", "Roles"]) {
+		b.press("\t");
+		expectNarrowCategory(b, label);
+	}
+	b.press("\x1b[Z");
+	const wrapped = expectNarrowCategory(b, "BETA");
+	expect(wrapped.raw).toContain(theme.getFgAnsi("accent"));
+	for (const label of ["ALPHA", "Canonical", "Recent", "All models", "Presets", "Roles"]) {
+		b.press("\x1b[Z");
+		expectNarrowCategory(b, label);
+	}
+	expect(b.selections).toEqual([]);
+});
+
+test("narrow left and right cycle categories in Browse order", async () => {
+	const b = await browser(false, false, 0, 26, 60);
+	b.press(KEY.right);
+	expectNarrowCategory(b, "Presets");
+	b.press("\t");
+	expectNarrowCategory(b, "All models");
+	b.press(KEY.right);
+	expectNarrowCategory(b, "Recent");
+	b.press(KEY.left);
+	expectNarrowCategory(b, "All models");
+	b.press(KEY.left);
+	expectNarrowCategory(b, "Presets");
+	b.press("\x1b[Z");
+	expectNarrowCategory(b, "Roles");
+	b.press(KEY.left);
+	expectNarrowCategory(b, "BETA");
+	b.press(KEY.right);
+	expectNarrowCategory(b, "Roles");
+	expect(b.selections).toEqual([]);
+});
+
+test("narrow Presets exposes its category and leaves through Tab and Shift+Tab", async () => {
+	const b = await browser(false, false, 0, 26, 60);
+	b.press("\t");
+	const presets = expectNarrowCategory(b, "Presets");
+	expect(presets.raw).toContain(theme.bold(theme.fg("accent", "Presets")));
+	expect(b.render(60)).toContain("Model presets");
+	b.press("\t");
+	expectNarrowCategory(b, "All models");
+	b.press("\x1b[Z");
+	expectNarrowCategory(b, "Presets");
+	b.press("\x1b[Z");
+	expectNarrowCategory(b, "Roles");
+});
+
+test("resizing between wide and narrow while in Presets keeps Browse order and category visibility", async () => {
+	const b = await browser(false);
+	b.press(KEY.left, "\t");
+	expect(railCursorLabels(b.raw(110))).toEqual(["Presets"]);
+	expectNarrowCategory(b, "Presets");
+	expect(b.render(60)).not.toContain("← Browse");
+	b.press("\x1b[Z");
+	expectNarrowCategory(b, "Roles");
+	b.press("\t");
+	expectNarrowCategory(b, "Presets");
+	b.press("\t");
+	expectNarrowCategory(b, "All models");
+	const wide = b.raw(110);
+	expect(expectActiveRail(findRailLine(wide, "All models")).plain).toContain("All models");
+});
+
+test("narrow category cycling preserves the role assignment in progress", async () => {
+	const b = await browser(false, false, 0, 26, 60);
+	b.press(KEY.down, "\r");
+	expectAssignHeader(b.raw(60), "EXECUTOR", "accent", "primary model");
+	for (const label of ["Recent", "Canonical", "ALPHA", "BETA", "Roles", "Presets", "All models"]) {
+		b.press("\t");
+		if (label !== "Roles") expectAssignHeader(b.raw(60), "EXECUTOR", "accent", "primary model");
+		expectNarrowCategory(b, label);
+	}
+	expect(b.selections).toEqual([]);
+	b.press("\r", "\r");
+	expect(b.selections).toEqual([expect.objectContaining({ role: "executor", selector: "beta/shared" })]);
+});
+
+test("narrow category hints match the real keys and stay bounded at 60 and 28 columns", async () => {
+	for (const width of [60, 28]) {
+		const b = await browser(false, false, 0, 26, width);
+		const roles = b.render(width);
+		expect(roles).toContain("←/→ category");
+		expect(roles).toContain("Tab/Shift+Tab next/prev");
+		for (const label of ["Presets", "All models", "Recent", "Canonical", "ALPHA", "BETA", "Roles"]) {
+			b.press("\t");
+			const raw = b.selector.render(width);
+			for (const line of raw) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+			const rendered = stripAnsiLines(raw).join("\n");
+			if (label === "Presets") {
+				expect(rendered).toContain("Tab/Shift+Tab next/prev");
+				expect(rendered).not.toContain("Tab browse");
+			}
+		}
+	}
+});
+
 test("cycling through Presets preserves the assignment target and cycling through Roles preserves search", async () => {
 	const role = await browser(false);
 	role.press(KEY.down, "\r", "\x1b[Z");
@@ -624,4 +780,83 @@ test("role target stays prominent while tabbing across model categories", async 
 	expectActiveRail(findRailLine(b.raw(), "ALPHA"));
 	expect(b.render()).toContain("Orchid");
 	expect(b.selections).toEqual([]);
+});
+
+test("bidi controls in provider IDs and model names are stripped while selection keeps raw IDs", async () => {
+	const base = getBundledModel("openai", "gpt-4o");
+	const rawProvider = "evil\u202Eprov\u2066";
+	const rawModelName = "Model\u202Ename\u2066";
+	const models = [
+		{ ...base, provider: rawProvider, id: "bidi-model", name: rawModelName, reasoning: false },
+		{ ...base, provider: "plain", id: "plain-model", name: "Plain Model", reasoning: false },
+	];
+	const registry = {
+		getAll: () => models,
+		getAvailable: () => models,
+		getError: () => undefined,
+		getModelProfiles: () => new Map(),
+		getCanonicalModelSelections: () => [],
+		getDiscoverableProviders: () => [],
+		hasConfiguredProviderAuth: () => true,
+	} as unknown as ModelRegistry;
+	const settings = Settings.isolated({});
+	const selections: ModelSelectorSelection[] = [];
+	const selector = new ModelSelectorComponent(
+		{ terminal: { rows: 26, columns: 110 }, requestRender() {} } as unknown as TUI,
+		models[0],
+		settings,
+		registry,
+		models.map(model => ({ model })),
+		selection => selections.push(selection),
+		() => {},
+		{ temporaryOnly: true, rolesFirst: true },
+	);
+	await Bun.sleep(0);
+	const rendered = stripAnsiLines(selector.render(110)).join("\n");
+	expect(rendered).not.toMatch(BIDI_RE);
+	expect(rendered).toContain("evilprov/bidi-model");
+	expect(rendered).toContain("Modelname");
+	selector.handleInput("\r");
+	expect(selections).toEqual([
+		expect.objectContaining({
+			selector: `${rawProvider}/bidi-model`,
+			model: expect.objectContaining({ provider: rawProvider, id: "bidi-model" }),
+		}),
+	]);
+});
+
+test("provider display names with bidi controls are stripped from sidebar tabs", async () => {
+	const base = getBundledModel("openai", "gpt-4o");
+	const bidiProvider = "evil\u202Eprov\u2066";
+	const displayProvider = "display";
+	const displayName = "Display\u202Ename\u2066";
+	const models = [
+		{ ...base, provider: bidiProvider, id: "bidi-model", name: "Bidi Model", reasoning: false },
+		{ ...base, provider: displayProvider, id: "display-model", name: "Display Model", reasoning: false },
+	];
+	const registry = {
+		getAll: () => models,
+		getAvailable: () => models,
+		getError: () => undefined,
+		getModelProfiles: () => new Map(),
+		getCanonicalModelSelections: () => [],
+		getDiscoverableProviders: () => [],
+		getProviderDisplayName: (provider: string) => (provider === displayProvider ? displayName : undefined),
+		hasConfiguredProviderAuth: () => true,
+	} as unknown as ModelRegistry;
+	const selector = new ModelSelectorComponent(
+		{ terminal: { rows: 26, columns: 110 }, requestRender() {} } as unknown as TUI,
+		models[0],
+		Settings.isolated({ modelRoles: { default: `${bidiProvider}/bidi-model` } }),
+		registry,
+		models.map(model => ({ model })),
+		() => {},
+		() => {},
+		{ temporaryOnly: false, rolesFirst: true },
+	);
+	await Bun.sleep(0);
+	const rendered = stripAnsiLines(selector.render(110)).join("\n");
+	expect(rendered).not.toMatch(BIDI_RE);
+	expect(rendered).toContain("EVILPROV");
+	expect(rendered).toContain("Displayname");
 });

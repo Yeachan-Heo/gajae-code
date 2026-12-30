@@ -1,97 +1,115 @@
-/**
- * Protocol handler for artifact:// URLs.
- *
- * Resolves artifact IDs only against artifacts directories explicitly authorized
- * by the caller's ResolveContext. SSH output artifacts are marked untrusted so
- * ReadTool wraps the selected text after applying selectors and truncation.
- *
- * URL form:
- * - artifact://<id> - Full artifact content
- *
- * Pagination is handled by the read tool via offset/limit parameters.
- */
+/** Resolve numeric artifact IDs only within the current, explicitly authorized roots. */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { isEnoent } from "@gajae-code/utils";
+import { findArtifactFilename } from "../session/artifact-filename";
+import { bindArtifactRoot, type ExplicitArtifactRead, openVerifiedArtifact } from "../session/internal/artifact-reader";
+import { assertManagedDirectoryRoot } from "../session/internal/managed-session-storage";
 import { authorizedArtifactsDirsFromContext } from "./registry-helpers";
 import type { InternalResource, InternalUrl, ProtocolHandler, ResolveContext } from "./types";
+
+const MAX_ARTIFACT_READ_BYTES = 16 * 1024 * 1024;
 
 export class ArtifactProtocolHandler implements ProtocolHandler {
 	readonly scheme = "artifact";
 	readonly immutable = true;
 
-	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
+	/** Keep the exact generation available to consumers that must not reopen sourcePath. */
+	async capture(url: InternalUrl, context?: ResolveContext) {
 		const id = url.rawHost || url.hostname;
-		if (!id) {
-			throw new Error("artifact:// URL requires a numeric ID: artifact://0");
-		}
-		if (!/^\d+$/.test(id)) {
-			throw new Error(`artifact:// ID must be numeric, got: ${id}`);
-		}
-
+		if (!id) throw new Error("artifact:// URL requires a numeric ID: artifact://0");
+		if (!/^\d+$/.test(id)) throw new Error(`artifact:// ID must be numeric, got: ${id}`);
 		const dirs = authorizedArtifactsDirsFromContext(context);
-
-		if (dirs.length === 0) {
-			throw new Error("No session - artifacts unavailable");
-		}
-
-		let foundPath: string | undefined;
-		let anyDirExists = false;
-
-		for (const dir of dirs) {
-			let files: string[];
+		if (dirs.length === 0) throw new Error("No session - artifacts unavailable");
+		const managed = context?.managedArtifactReader;
+		const root = managed && path.resolve(managed.root);
+		const bindings = dirs.filter(dir => dir !== root).map(dir => ({ dir, binding: bindArtifactRoot(dir) }));
+		const assertAuthority = () => {
+			const current = authorizedArtifactsDirsFromContext(context);
+			if (
+				(root && !dirs.includes(root)) ||
+				current.length !== dirs.length ||
+				!dirs.every(dir => current.includes(dir))
+			)
+				throw new Error("Session artifact read is not authorized");
+			managed?.assertAuthorized();
+			for (const { dir, binding } of bindings) {
+				if (binding) assertManagedDirectoryRoot(binding);
+				else if (bindArtifactRoot(dir)) throw new Error("artifact_root_changed");
+			}
+		};
+		assertAuthority();
+		const captured = managed ? await managed.capture(id) : null;
+		let explicit: ExplicitArtifactRead | undefined;
+		let foundPath = captured && root ? path.join(root, captured.filename) : undefined;
+		// A secondary root can make a managed result ambiguous but never supply its bytes.
+		for (const { dir, binding } of bindings) {
+			if (!binding) continue;
+			let filename: string | undefined;
 			try {
-				files = await fs.readdir(dir);
-				anyDirExists = true;
-			} catch (err) {
-				if (isEnoent(err)) continue;
-				throw err;
+				filename = await findArtifactFilename(await fs.opendir(dir), id, {
+					alreadyFound: foundPath !== undefined,
+				});
+			} catch (error) {
+				// A rename can race opendir itself. Prefer the authority failure
+				// over a transient lookup error from the displaced directory.
+				assertAuthority();
+				throw error;
 			}
-			for (const f of files) {
-				if (f.endsWith(".meta.json")) continue;
-				if (f.startsWith(`${id}.`)) {
-					if (foundPath) throw new Error(`artifact://${id} ambiguous id in authorized artifacts`);
-					foundPath = path.join(dir, f);
-				}
+			assertManagedDirectoryRoot(binding);
+			if (!filename) continue;
+			foundPath = path.join(dir, filename);
+			if (!managed) {
+				assertAuthority();
+				explicit = openVerifiedArtifact(binding, filename);
 			}
 		}
+		if (!managed && !bindings.some(entry => entry.binding)) throw new Error("No artifacts directory found");
+		if (!foundPath || (!captured && !explicit)) throw new Error(`artifact://${id} not found`);
+		const size = captured?.size ?? explicit!.size;
+		assertAuthority();
+		const readBytes = (start: number, endExclusive: number) => {
+			assertAuthority();
+			const content = captured
+				? captured.readBytes({ start, endExclusive })
+				: explicit!.readRange(start, endExclusive - start);
+			assertAuthority();
+			return content;
+		};
+		return {
+			sourcePath: foundPath,
+			size,
+			readBytes,
+			validate() {
+				readBytes(0, 0);
+			},
+			close() {
+				explicit?.close();
+			},
+		};
+	}
 
-		if (!anyDirExists) {
-			throw new Error("No artifacts directory found");
-		}
-
-		if (!foundPath) {
-			throw new Error(`artifact://${id} not found`);
-		}
-
-		const file = Bun.file(foundPath);
-		const fullSize = file.size;
+	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
+		const artifact = await this.capture(url, context);
+		const { size, sourcePath: foundPath } = artifact;
 		const range = url.searchParams.get("range");
 		let start = 0;
-		let end = fullSize;
+		let end = size;
 		if (range !== null) {
 			const match = range.match(/^(\d+)(?:-(\d*))?$/);
 			if (!match) throw new Error(`Invalid artifact range: ${range}`);
 			start = Number(match[1]);
-			end = match[2] ? Number(match[2]) + 1 : fullSize;
+			end = match[2] ? Number(match[2]) + 1 : size;
 			if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start > end)
 				throw new Error(`Invalid artifact range: ${range}`);
 		}
-
-		// Explicit ranges are applied before materialization and are not widened by
-		// the default ceiling. Bare reads remain bounded so a large artifact cannot
-		// unexpectedly allocate an unbounded string in the protocol handler.
-		const boundedEnd = Math.min(fullSize, end);
-		const MAX_ARTIFACT_READ_BYTES = 16 * 1024 * 1024;
-		let content: string;
-		if (range !== null) {
-			content = await file.slice(start, boundedEnd).text();
-		} else if (fullSize > MAX_ARTIFACT_READ_BYTES) {
-			const prefix = await file.slice(0, MAX_ARTIFACT_READ_BYTES).text();
-			content = `${prefix}\n\n[Artifact truncated: first ${MAX_ARTIFACT_READ_BYTES} of ${fullSize} bytes shown; use ?range=start-end for a bounded slice.]`;
-		} else {
-			content = await file.text();
-		}
+		const truncated = range === null && size > MAX_ARTIFACT_READ_BYTES;
+		const endExclusive = truncated ? MAX_ARTIFACT_READ_BYTES : Math.min(size, end);
+		start = Math.min(start, size);
+		let content = new TextDecoder().decode(artifact.readBytes(start, endExclusive));
+		if (context?.bindArtifactDelivery) context.bindArtifactDelivery(artifact.validate);
+		else artifact.close();
+		if (truncated)
+			content += `\n\n[Artifact truncated: first ${MAX_ARTIFACT_READ_BYTES} of ${size} bytes shown; use ?range=start-end for a bounded slice.]`;
 		return {
 			url: url.href,
 			content,

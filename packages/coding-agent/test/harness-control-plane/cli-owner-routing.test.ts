@@ -57,6 +57,7 @@ function seed(workspace: string): SessionState {
 		schemaVersion: SESSION_SCHEMA_VERSION,
 		sessionId: SID,
 		lifecycle: "started",
+		promptCommandId: null,
 		harness: "gajae-code",
 		handle: { sessionId: SID, harness: "gajae-code", workspace, branch: "feat/x" } as SessionHandle,
 		retries: {},
@@ -359,7 +360,7 @@ describe("gjc harness CLI -> live owner routing", () => {
 		expect((res.json?.state as Record<string, unknown>).ownerLive).toBe(false);
 		expect((res.json?.evidence as Record<string, unknown>).accepted).toBe(false);
 		expect((res.json?.evidence as Record<string, unknown>).submitted).toBe(false);
-		expect((res.json?.evidence as Record<string, unknown>).reason).toBe("owner-not-live");
+		expect((res.json?.evidence as Record<string, unknown>).reason).toBe("owner-socket-unreachable");
 		expect(res.json?.nextAllowedActions).toContainEqual({
 			verb: "submit",
 			available: false,

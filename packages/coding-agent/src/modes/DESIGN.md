@@ -25,9 +25,7 @@ compaction limit, and `n` names a new role. The footer displays `Cycle:` and
 `Compaction:`; image rows explain availability-only alternatives. Each edit
 commits atomically (with a `Saving…` notice and an error notice on failure), and
 Esc cancels the current picker or name entry without changing settings.
-`/modelpreset` uses the compact hook selector for saved
-names only, without the F2 catalog or preview, and is unavailable over ACP. Tab
-opens the browser from F2. At 90 cells the assignment browser pairs a windowed
+Tab opens the browser from F2. At 90 cells the assignment browser pairs a windowed
 provider rail with search, results and selected model details. The picker
 supports Ctrl+V image-input and Ctrl+R reasoning filters, Ctrl+P pinned
 comparison, and catalog cost/context plus session tok/s details. Below that
@@ -42,24 +40,88 @@ thinking menus in their existing flows; browsing never saves an assignment.
 This feature extends the **existing design system**: the Session Observer frame,
 transcript navigation, semantic theme roles, and shared single-line `Input`.
 Ctrl+S retains its configured global observer binding; no global key is added.
+The Sessions roster counts retained Task and GJC children, excluding Main.
+Selection, viewer position and drafts use source-qualified identities, not row offsets.
+GJC detail pins the owned child handle, displays host state and cwd above the
+shared transcript, and enables steering only for a confirmed in-flight turn.
+Loading, lost authority and delivery uncertainty use explicit status text.
+Escape leaves the hosted composer, then detail, then roster. A missing
+target stays unavailable until explicit navigation.
+The hub opens on the roster even without children. Its single tab line uses
+accent and brackets for active focus, plain labels and counts for inactive tabs;
+trim hints before names at narrow widths. Tab/Right and Shift+Tab/Left move
+between Sessions, Jobs and IRC without resetting detail or scroll anchors.
+Input and local No-first confirmations take precedence. Escape or the observer
+binding backs out one level at a time. Only entering Jobs acknowledges failures;
+the list keeps delivery errors. IRC scrolls bounded retained observations, marks
+only visible bodies read and distinguishes empty history from omitted content.
+All transitions are immediate within one overlay, without replacing the editor.
+Agent Hub receipts use the current observer binding and `/hub sessions` in
+the original tool card. Slash and palette entries use the same overlay.
+`?` toggles inline navigation help; child input and confirmation replace
+navigation hints with local actions. Missing or ambiguous links stay on the
+list with an explicit notice, never selecting another child by label.
 Within the observer, `s` opens a bounded roster including Main Session, arrows or
-j/k select, and Enter focuses. Main Session or Escape returns to the untouched
-main editor while background work continues. Existing bracket/arrow cycling
+j/k select, and Enter focuses. Main Session or roster Escape returns to the untouched
+main editor while background work continues. Existing bracket cycling
 remains available. Transcript rows follow live assistant and tool updates.
 
-`i` opens a single-line steer composer for the named child. Input owns navigation
-until Escape cancels or Enter queues the message. Sending is single-flight;
-success explicitly says queued, and failure retains the draft and displays the
-error. Missing, completed, aborted, and paused children cannot receive a steer.
-There is no fallback to the main editor and no implicit resume. The roster shows
-status words independent of color and scrolls a 15-row window. Composer/status
-rows replace footer space rather than growing the full-screen overlay. Long and
-CJK labels use the existing cell-width truncation; Input uses its existing
-grapheme-aware horizontal scrolling. No animation or new theme tokens are added.
+`i` opens a single-line steer composer for a running named child, or a prompt
+composer for an idle open hosted child. Input owns navigation until Escape
+cancels or Enter submits; labels name the exact target and operation, for
+example `Steer review-2 · GJC`, `Prompt review-2 · GJC · idle`, or
+`Steer review-2 · Task`. Sending is single-flight and shows `Sending…` with
+navigation locked and Enter disabled. Accepted hosted steers use queued
+wording until the next steering boundary and prompt acceptance names the turn
+reference; rejected sends retain the draft and show the sanitized reason beside
+the composer. Ambiguous delivery retains the draft, marks delivery unconfirmed,
+and reconciles the same request identity before resubmission. Missing,
+completed, aborted, and paused children, closed hosts, lost attachments, and
+read-only targets name their cause and cannot receive input. There is no
+fallback to the main editor and no implicit resume.
+
+The unified hub frame has sharp borders, the title `Agent Hub · Main <agent>`,
+and one tab line (`[Sessions N !A] Jobs N IRC N unread`) where brackets and
+`selectedBg` mark the active tab and `!N` marks attention. The active tab's
+summary spells out counts by state; Sessions distinguishes Running, Waiting,
+Finished, Error, Paused, Closed, Cancelled, and Unavailable without relying on
+color, and an open idle hosted row says `Finished · prompt available`. At wide
+widths (100+ cells) Sessions renders the roster and focused transcript side by
+side; at narrow widths the focused transcript replaces the roster and focused
+Escape returns to the roster with the same selection. A selected roster preview
+in wide mode is not a second focused editor, and the roster window centers the
+selected identity without letting new arrivals steal it. Roster labels use cell
+width truncation before source/status badges so CJK and long labels never hide
+state.
+
+Wide and narrow layouts both preserve per-target drafts, fold state, and
+manual/follow position across tab switches and resizes. Following shows
+`FOLLOW`; manual scrolling suspends follow, keeps the anchor when events or the
+composer arrive, and bounds new-output guidance to `New output — G to follow`
+until `G` resumes follow or `g` selects the beginning. The mouse wheel scrolls
+the content under the pointer by three rows: the wide Sessions preview or
+focused transcript, the visible transcript in narrow layout, the Jobs list, and
+IRC history. Wheel over the Sessions roster never scrolls its preview, and
+previewing does not change focus or selection. The shared transcript viewer
+remains the single scroll owner, and Jobs session-backed Task or hosted
+observation jobs are deduplicated into Sessions instead of appearing as Jobs
+rows. Jobs confirmation stays local and non-destructive; failure evidence
+remains visible while acknowledgement happens only on entering Jobs. IRC marks
+only actually presented bodies read and renders explicit elision markers for
+bounded history.
 
 The focused-session tests exercise roster, live, completion, and failure states
-with fake lifecycle events. Captures must retain ANSI styling and identify the
-fixture source; they do not establish a live provider/network run.
+with fake lifecycle events. `test/fixtures/tui/agent-hub-showcase.ts` drives the
+production hub, transcript, Jobs, and IRC renderers with deterministic
+controller events and a fixed clock. Capture with
+`bun packages/coding-agent/scripts/capture-agent-hub-showcase.ts --out <dir>`
+and verify with
+`bun packages/coding-agent/scripts/verify-agent-hub-showcase.ts --out <dir>`;
+artifacts follow the `docs/ui-design-visual-qa.md` contract (`terminal.txt`,
+ANSI-preserving `terminal-ansi.txt`, `terminal.html`, `metadata.json`, and a
+manifest covering 80x24, 120x36, 160x48, ASCII/no-color, narrow CJK, and
+scrolling top/middle/bottom states). Captures must retain ANSI styling and
+identify the fixture source; they do not establish a live provider/network run.
 
 ## Workflow branch and sources
 
@@ -360,13 +422,12 @@ textual state without SGR. Korean, Japanese, Chinese, and mixed CJK/Latin prose
 must wrap at semantic phrase boundaries, never through an action/status label or
 short identifier; a semantic CJK break is a visual-QA failure.
 
-### Direct-root anatomy, IRC lane, and pin boundary
+### Direct-root anatomy, transcript width, and pin boundary
 
 The production root has one ordered, direct-child anatomy. Do not wrap, reorder,
 or independently pin these regions:
 
-1. `ircSplitView` is the viewport anchor and owns the transcript (and the IRC
-   sidebar when effective);
+1. `chatContainer` is the sole viewport anchor and owns the full-width transcript;
 2. `pendingMessagesContainer`, `statusContainer`, `todoContainer`, and
    `btwContainer` follow the anchor **before** the pin boundary;
 3. `statusLine` is the pin boundary; and
@@ -381,17 +442,22 @@ later direct composer child remain below that boundary during manual history,
 streaming, and reflow. Pending messages, todo, and BTW therefore remain
 transcript-adjacent rather than becoming accidental fixed chrome.
 
-IRC has one shared work-lane geometry. At **64 cells or narrower** the IRC lane
-is ineffective and transcript/todo use the full width. At **65 cells** it is
-exactly **32 / 3 / 30** cells (left work lane / separator / IRC lane). At wider
-sizes the same split calculation applies; todo uses the left work lane whenever
-IRC is effective, including empty, streaming, and long IRC histories. Todo
-does not create a second sidebar, a separately rounded width, or a different
-collapse rule.
+The transcript and Todo use the full terminal width at every breakpoint.
+IRC arrivals render a sender/recipient header followed by the bounded message
+body inline; the observation block is the exchange record in the main
+transcript, while Agent Hub’s IRC tab additionally browses retained bodies and
+acknowledges unread history. A successful `irc` send hides its own tool card
+only while every linked incoming/reply observation block is present in the
+same transcript for a fully delivered, non-error send; failed, partial,
+unknown-recipient, aborted, `op="list"`, pending, and missing or evicted-block
+cards stay visible. A waiting send keeps progress visible and compacts to a
+single row without repeating the body when its block is already present. The
+observation linkage is per-transcript and fail-closed, and the model-facing
+tool result is unchanged.
 
 Todo is absent when empty. Populated todos support long text, multiple phases,
-and collapsed/expanded views without crossing the separator or overflowing
-their work lane. The active phase is retained in collapsed view; expanded view
+and collapsed/expanded views without overflowing the terminal.
+The active phase is retained in collapsed view; expanded view
 keeps phase/task order. IRC empty, streaming, and long states preserve the
 same root order and pin boundary.
 
@@ -402,7 +468,7 @@ A zero-row transcript capacity is valid. Neither reservation nor degradation
 may hide focus/cursor geometry, move an anchor into pinned chrome, or turn a
 resize into a follow/manual state change. Manual and follow paths, streaming
 updates, width growth/shrink, and height growth/shrink preserve the anchor
-semantics; resize must recompute the shared IRC/todo lane before rendering.
+semantics; resize must reflow transcript and Todo before rendering.
 
 All lane measurement, clipping, and wrapping is ANSI-aware terminal-cell
 measurement. Terminal graphics may be shown only where the effective layout

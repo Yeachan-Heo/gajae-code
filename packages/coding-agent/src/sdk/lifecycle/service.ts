@@ -12,6 +12,7 @@ import {
 	searchRowV1,
 	sessionOwnershipV1,
 } from "../broker/session-scope";
+import { isTypedConnectionFailureCode } from "../client/client";
 import {
 	normalizeSdkRevisionInput,
 	type SdkRevisionInput,
@@ -30,6 +31,7 @@ import {
 	sessionListSavedSessionRecap,
 	traverseSessionList,
 } from "../session-list";
+import type { SpawnRelationV1 } from "../subsession-relation";
 
 export type { SessionBindingAuthority, SessionEndpointAuthority } from "../session-authority";
 
@@ -286,6 +288,7 @@ export interface SessionLifecycleListEntry {
 	readonly locator?: { readonly cwd: string; readonly worktreeRoot: string | null; readonly stateRoot: string };
 	readonly role?: "master";
 	readonly spawnedBy?: { readonly masterSessionId: string };
+	readonly spawnRelation?: SpawnRelationV1;
 }
 
 export interface SessionLifecycleListResult {
@@ -969,6 +972,7 @@ function listResult(value: unknown): SessionLifecycleListResult | undefined {
 			locator?: { cwd: string; worktreeRoot: string | null; stateRoot: string };
 			role?: "master";
 			spawnedBy?: { masterSessionId: string };
+			spawnRelation?: SpawnRelationV1;
 		} = { sessionId: entry.sessionId, ...sessionEndpointProjection(entry), ...sessionOwnershipV1(entry) };
 		if (typeof entry.live === "boolean") item.live = entry.live;
 		if (typeof entry.terminalUncertain === "boolean") item.terminalUncertain = entry.terminalUncertain;
@@ -1033,6 +1037,7 @@ function scopedSearchRows(sessions: readonly SessionLifecycleListEntry[]): SdkSe
 				...(session.endpointGeneration === undefined ? {} : { endpointGeneration: session.endpointGeneration }),
 				...(session.role === undefined ? {} : { role: session.role }),
 				...(session.spawnedBy === undefined ? {} : { spawnedBy: session.spawnedBy }),
+				...(session.spawnRelation === undefined ? {} : { spawnRelation: session.spawnRelation }),
 			}),
 		);
 	}
@@ -1142,13 +1147,17 @@ const TRANSPORT_ERROR_CODES = new Set([
 	"protocol_error",
 ]);
 
+function isTransportErrorCode(code: string): boolean {
+	return TRANSPORT_ERROR_CODES.has(code) || isTypedConnectionFailureCode(code);
+}
+
 function certaintyForThrownError(error: {
 	readonly code: string;
 	readonly requestSent?: boolean;
 }): SessionLifecycleCertainty {
 	if (error.code === "uncertain_after_send") return "uncertain";
 	if (error.code === "protocol_error") return error.requestSent === false ? "retryable" : "uncertain";
-	if (!TRANSPORT_ERROR_CODES.has(error.code)) return certaintyForBrokerCode(error.code);
+	if (!isTransportErrorCode(error.code)) return certaintyForBrokerCode(error.code);
 	if (error.requestSent === false) return "retryable";
 	if (error.requestSent === true || error.code === "connection_closed") return "uncertain";
 	return "retryable";
@@ -1234,7 +1243,7 @@ export class SessionLifecycleService {
 			const error = brokerError(thrown) ?? brokerErrorFromThrown(thrown);
 			if (error) {
 				const mapped = lookupStatusForError(error.code);
-				const transport = TRANSPORT_ERROR_CODES.has(error.code);
+				const transport = isTransportErrorCode(error.code);
 				return lookupFailure(
 					identity,
 					transport ? "unavailable" : mapped.status,

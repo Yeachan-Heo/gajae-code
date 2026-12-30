@@ -2,7 +2,19 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import {
+	cloneSpawnRelation,
+	isPersistedAbsolutePath,
+	isSpawnRelationV1,
+	SPAWN_RELATION_VERSION,
+	type SpawnRelationV1,
+	spawnRelationId,
+} from "../subsession-relation";
 import { canonicalJson } from "./canonical-json";
+import type { SpawnSubstrateAvailability } from "./spawn-substrate";
+
+/** Nested hosted enrollment is disabled; the enrolled top-level parent is the root. */
+export const HOSTED_CHILDREN_PER_ROOT = 4;
 
 export type SpawnClaimV2 = {
 	version: 2;
@@ -10,7 +22,11 @@ export type SpawnClaimV2 = {
 	lifecycleIdentity: string;
 	/** Opaque binding of the raw selector request, retained for catalog-independent replay. */
 	requestBindingMac?: string;
+	/** Persisted before launch, including children without registration/authority yet. */
+	parentRootSessionId?: string;
 	bindingMac: string;
+	/** Durable worktree intent and pre-effect ownership, persisted before preparation. */
+	worktree?: SpawnWorktreeIntentV1;
 	state:
 		| "prepared"
 		| "substrate_starting"
@@ -24,12 +40,29 @@ export type SpawnClaimV2 = {
 	failure?: SpawnSubstrateFailure;
 	preSendLease?: { epoch: string; status: "owned" | "consumed" };
 	childId?: string;
+	/** Launch cwd committed before substrate launch so exact recovery can locate an unproved launch. */
+	launchCwd?: string;
 	/** Launch proof retained while registration is still unbound so a later retry can re-prove or close it. */
 	substrateProof?: SpawnSubstrateProof;
 	seed?: SeedDeliveryV2;
 	authorityRef?: string;
 	createdAt: number;
 	updatedAt: number;
+};
+
+export type SpawnWorktreeIntentV1 = {
+	version: 1;
+	repoRoot: string;
+	worktreePath: string;
+	detached: boolean;
+	baseRef: string;
+	branchName?: string;
+	/** Whether a matching worktree was already registered before preparation. */
+	existedBefore: boolean;
+	/** Whether the target branch already existed before preparation. */
+	branchExistedBefore: boolean;
+	/** Claim-specific proof persisted before preparation and written into a created worktree. */
+	ownershipProof?: string;
 };
 
 export type SpawnSubstrateFailure = {
@@ -87,16 +120,28 @@ export type SpawnLifecycleOwnerResolution =
 	| { ok: false; code: "owner_deadline" | "owner_unsupported" | "owner_proof_failed" | "owner_ambiguous" };
 
 export interface SpawnSubstrateProvider {
-	launch(
-		spec: SpawnSubstrateLaunchSpec,
-	): Promise<
+	/** Whether this host can reach a viable managed substrate for spawned children. */
+	availability?(): SpawnSubstrateAvailability;
+	launch(spec: SpawnSubstrateLaunchSpec): Promise<
 		| { ok: true; proof: SpawnSubstrateProof }
-		| { ok: false; code: "substrate_unavailable" | "substrate_proof_failed"; message: string }
+		| {
+				ok: false;
+				code: "substrate_unavailable" | "substrate_proof_failed";
+				message: string;
+				/** True when launch may have left a substrate that exact cleanup did not prove gone. */
+				cleanupUnproven?: boolean;
+		  }
 	>;
 	verify(proof: SpawnSubstrateProof): Promise<"verified" | "mismatch" | "gone">;
 	/** Live-only host mapping; the substrate proof remains cleanup authority. */
 	resolveLifecycleOwner(proof: SpawnSubstrateProof, deadlineAt: number): Promise<SpawnLifecycleOwnerResolution>;
 	close(proof: SpawnSubstrateProof): Promise<{ ok: boolean; code?: string }>;
+	/**
+	 * Exact crash recovery for a claim interrupted before launch proof was persisted.
+	 * Returns `absent` only when no launch effect for this locator can exist;
+	 * `found` with the exact substrate proof when one exists; otherwise `uncertain`.
+	 */
+	recoverLaunch?(locator: SpawnLaunchLocator): Promise<SpawnLaunchRecovery>;
 }
 
 export type SpawnAuthorityCloseState = "active" | "close_requested" | "closed" | "uncertain";
@@ -112,6 +157,13 @@ export type SpawnAuthorityV1 = {
 	claimId: string;
 	childId: string;
 	ownerSessionId: string;
+	/** Absent for existing master authorities. Parent ownership pins one host incarnation. */
+	ownerKind?: "parent";
+	ownerEndpointGeneration?: number;
+	ownerPid?: number;
+	ownerIncarnation?: string;
+	ownerCwd?: string;
+	ownerStateRoot?: string;
 	lifecycleIdentity: string;
 	substrateKind: SpawnSubstrateProof["substrateKind"];
 	providerIdentity: string;
@@ -143,6 +195,8 @@ export type SpawnAuthorityV1 = {
 	 */
 	endpointStateRootIdentity?: string;
 	closeState: SpawnAuthorityCloseState;
+	/** Durable parent→child relation, committed before seed delivery. */
+	relation?: SpawnRelationV1;
 	orphanedAt?: number;
 	orphanRecoveredAt?: number;
 	closeRequestedAt?: number;
@@ -154,6 +208,19 @@ export type SpawnAuthorityV1 = {
 /** The spawning master of one child session id and the canonical state roots its host registered in. */
 export type SpawnOwnerRecord = { ownerSessionId: string; stateRoots: ReadonlySet<string> };
 
+/** One child's spawn relation with the canonical state roots that child host registered in. */
+export type SpawnRelationRecord = { relation: SpawnRelationV1; stateRoots: ReadonlySet<string> };
+
+export type SpawnLaunchLocator = {
+	childSessionId: string;
+	cwd: string;
+};
+
+export type SpawnLaunchRecovery =
+	| { kind: "absent" }
+	| { kind: "found"; proof: SpawnSubstrateProof }
+	| { kind: "uncertain" };
+
 export type SpawnClaimTransition = {
 	claimId: string;
 	from: SpawnClaimV2["state"];
@@ -162,6 +229,8 @@ export type SpawnClaimTransition = {
 	leaseEpoch?: string;
 	/** The fresh child ID is committed before substrate launch. */
 	childId?: string;
+	/** The exact launch cwd is committed with the pre-launch transition. */
+	launchCwd?: string;
 	/** Launch proof may be appended to the pre-registration state for later reconciliation. */
 	substrateProof?: SpawnSubstrateProof;
 	/** Required for seed and terminal state transitions that carry Q26 facts. */
@@ -192,6 +261,8 @@ export type SpawnClaimDecision =
 	| { kind: "terminal"; claim: SpawnClaimV2 }
 	| { kind: "terminal_uncertain"; claim: SpawnClaimV2 }
 	| { kind: "idempotency_conflict"; claim: SpawnClaimV2 }
+	| { kind: "capacity"; cap: number }
+	| { kind: "worktree_in_use"; claim: SpawnClaimV2 }
 	| { kind: "managed_key_conflict" };
 
 type StoredClaim = {
@@ -222,6 +293,17 @@ export interface SpawnAuthorityStoreOptions {
 	afterSyncForTest?: (write: SpawnAuthorityDurableWrite) => Promise<void> | void;
 	/** Test-only hook between the file barrier and the parent-directory barrier. */
 	beforeDirectorySyncForTest?: (write: SpawnAuthorityDurableWrite) => Promise<void> | void;
+}
+
+function claimReservesWorktree(claim: SpawnClaimV2, authority: SpawnAuthorityV1 | undefined): boolean {
+	if (!claim.worktree) return false;
+	if (claim.state === "closed") return false;
+	// Hold the canonical target reservation for the claim's whole lifetime. Worktree
+	// preparation finishes before the host is indexed, and index visibility can lag
+	// or fail independently of the durable authority, so only a proven closed
+	// authority or an explicitly rejected pre-launch claim releases the target.
+	if (authority !== undefined) return authority.closeState !== "closed";
+	return claim.state !== "pre_send_rejected";
 }
 
 const CLAIM_STATES = new Set<SpawnClaimV2["state"]>([
@@ -255,11 +337,14 @@ const CLAIM_KEYS = new Set([
 	"claimId",
 	"lifecycleIdentity",
 	"requestBindingMac",
+	"parentRootSessionId",
 	"bindingMac",
+	"worktree",
 	"state",
 	"failure",
 	"preSendLease",
 	"childId",
+	"launchCwd",
 	"substrateProof",
 	"seed",
 	"authorityRef",
@@ -282,6 +367,12 @@ const AUTHORITY_KEYS = new Set([
 	"claimId",
 	"childId",
 	"ownerSessionId",
+	"ownerKind",
+	"ownerEndpointGeneration",
+	"ownerPid",
+	"ownerIncarnation",
+	"ownerCwd",
+	"ownerStateRoot",
 	"lifecycleIdentity",
 	"substrateKind",
 	"providerIdentity",
@@ -297,6 +388,7 @@ const AUTHORITY_KEYS = new Set([
 	"endpointStateRoot",
 	"endpointStateRootIdentity",
 	"closeState",
+	"relation",
 	"orphanedAt",
 	"orphanRecoveredAt",
 	"closeRequestedAt",
@@ -325,6 +417,16 @@ function hasOnlyKeys(value: Record<string, unknown>, keys: Set<string>): boolean
 
 function isOpaque(value: unknown): value is string {
 	return typeof value === "string" && value.length > 0 && value.length <= 512;
+}
+
+function isLaunchCwd(value: unknown): value is string {
+	return (
+		typeof value === "string" &&
+		value.length > 0 &&
+		value.length <= 4096 &&
+		!value.includes("\0") &&
+		path.isAbsolute(value)
+	);
 }
 
 export function isTimestamp(value: unknown): value is number {
@@ -414,6 +516,18 @@ export function isSpawnAuthorityV1(value: unknown): value is SpawnAuthorityV1 {
 		isOpaque(authority.claimId) &&
 		isOpaque(authority.childId) &&
 		isOpaque(authority.ownerSessionId) &&
+		(authority.ownerKind === "parent"
+			? isPositiveInteger(authority.ownerEndpointGeneration) &&
+				isPositiveInteger(authority.ownerPid) &&
+				isOpaque(authority.ownerIncarnation) &&
+				isOpaque(authority.ownerCwd) &&
+				isOpaque(authority.ownerStateRoot)
+			: authority.ownerKind === undefined &&
+				authority.ownerEndpointGeneration === undefined &&
+				authority.ownerPid === undefined &&
+				authority.ownerIncarnation === undefined &&
+				authority.ownerCwd === undefined &&
+				authority.ownerStateRoot === undefined) &&
 		isOpaque(authority.lifecycleIdentity) &&
 		typeof authority.substrateKind === "string" &&
 		SUBSTRATE_KINDS.has(authority.substrateKind as SpawnSubstrateProof["substrateKind"]) &&
@@ -433,6 +547,11 @@ export function isSpawnAuthorityV1(value: unknown): value is SpawnAuthorityV1 {
 			(authority.pid !== undefined && authority.processIncarnation !== undefined)) &&
 		typeof authority.closeState === "string" &&
 		CLOSE_STATES.has(authority.closeState as SpawnAuthorityCloseState) &&
+		(authority.relation === undefined ||
+			(isSpawnRelationV1(authority.relation) &&
+				authority.ownerKind === "parent" &&
+				authority.relation.parentSessionId === authority.ownerSessionId &&
+				authority.relation.childSessionId === authority.childId)) &&
 		(authority.orphanedAt === undefined || isTimestamp(authority.orphanedAt)) &&
 		(authority.orphanRecoveredAt === undefined || isTimestamp(authority.orphanRecoveredAt)) &&
 		(authority.closeRequestedAt === undefined || isTimestamp(authority.closeRequestedAt)) &&
@@ -448,7 +567,12 @@ export function isSpawnAuthorityV1(value: unknown): value is SpawnAuthorityV1 {
 function hasClaimStateShape(claim: SpawnClaimV2): boolean {
 	switch (claim.state) {
 		case "prepared":
-			return claim.childId === undefined && claim.seed === undefined && claim.authorityRef === undefined;
+			return (
+				claim.childId === undefined &&
+				claim.substrateProof === undefined &&
+				claim.seed === undefined &&
+				claim.authorityRef === undefined
+			);
 		case "substrate_starting":
 			return claim.childId !== undefined && claim.seed === undefined && claim.authorityRef === undefined;
 		case "authority_active":
@@ -489,6 +613,7 @@ export function isSpawnClaimV2(value: unknown): value is SpawnClaimV2 {
 		claim.version === 2 &&
 		isOpaque(claim.claimId) &&
 		isOpaque(claim.lifecycleIdentity) &&
+		(claim.parentRootSessionId === undefined || isOpaque(claim.parentRootSessionId)) &&
 		(claim.requestBindingMac === undefined ||
 			(typeof claim.requestBindingMac === "string" && /^[0-9a-f]{64}$/i.test(claim.requestBindingMac))) &&
 		/^[0-9a-f]{64}$/i.test(String(claim.bindingMac)) &&
@@ -503,6 +628,8 @@ export function isSpawnClaimV2(value: unknown): value is SpawnClaimV2 {
 				((lease as { status?: unknown }).status === "owned" ||
 					(lease as { status?: unknown }).status === "consumed"))) &&
 		(claim.childId === undefined || isOpaque(claim.childId)) &&
+		(claim.worktree === undefined || isSpawnWorktreeIntentV1(claim.worktree)) &&
+		(claim.launchCwd === undefined || isLaunchCwd(claim.launchCwd)) &&
 		(claim.substrateProof === undefined || isSpawnSubstrateProof(claim.substrateProof)) &&
 		(claim.seed === undefined || isSeed(claim.seed)) &&
 		(claim.authorityRef === undefined || isOpaque(claim.authorityRef)) &&
@@ -550,6 +677,35 @@ function sameAuthorityBinding(left: SpawnAuthorityV1, right: SpawnAuthorityV1): 
 	return authorityBinding(left) === authorityBinding(right);
 }
 
+function hasParentOwnershipEvidence(authority: SpawnAuthorityV1, claim: SpawnClaimV2 | undefined): boolean {
+	return (
+		authority.ownerKind === "parent" ||
+		(claim?.parentRootSessionId !== undefined && claim.parentRootSessionId === authority.ownerSessionId)
+	);
+}
+
+function legacyRelationForAuthority(
+	authority: SpawnAuthorityV1,
+	claim: SpawnClaimV2 | undefined,
+	fallbackCwd?: string,
+): SpawnRelationV1 | undefined {
+	if (authority.relation) return authority.relation;
+	// Ordinary session.spawn authorities can carry the same owner/cwd fields; only
+	// persisted parent ownership evidence may project them as hosted children.
+	if (!hasParentOwnershipEvidence(authority, claim)) return undefined;
+	const cwd = authority.endpointCwd ?? authority.ownerCwd ?? fallbackCwd;
+	if (!cwd || !isPersistedAbsolutePath(cwd)) return undefined;
+	return {
+		version: SPAWN_RELATION_VERSION,
+		relationId: spawnRelationId(authority.lifecycleIdentity),
+		parentSessionId: authority.ownerSessionId,
+		rootSessionId: claim?.parentRootSessionId ?? authority.ownerSessionId,
+		childSessionId: authority.childId,
+		createdAt: authority.createdAt,
+		workspace: { cwd, worktreeRoot: null },
+	};
+}
+
 function sameSeedIdentity(left: SeedDeliveryV2, right: SeedDeliveryV2): boolean {
 	return left.version === right.version && left.clientRef === right.clientRef;
 }
@@ -560,15 +716,53 @@ function cloneAuthority(authority: SpawnAuthorityV1 | undefined): SpawnAuthority
 		: {
 				...authority,
 				...(authority.stateFileProof === undefined ? {} : { stateFileProof: { ...authority.stateFileProof } }),
+				...(authority.relation === undefined ? {} : { relation: cloneSpawnRelation(authority.relation) }),
 			};
 }
 
 function cloneClaim(claim: SpawnClaimV2): SpawnClaimV2 {
 	return {
 		...claim,
+		...(claim.worktree === undefined ? {} : { worktree: { ...claim.worktree } }),
 		...(claim.preSendLease === undefined ? {} : { preSendLease: { ...claim.preSendLease } }),
 		...(claim.seed === undefined ? {} : { seed: { ...claim.seed } }),
 	};
+}
+
+function isAbsolutePathValue(value: unknown): value is string {
+	return typeof value === "string" && value.length > 0 && value.length <= 4096 && isPersistedAbsolutePath(value);
+}
+
+function isSpawnWorktreeIntentV1(value: unknown): value is SpawnWorktreeIntentV1 {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+	const intent = value as Record<string, unknown>;
+	return (
+		hasOnlyKeys(
+			intent,
+			new Set([
+				"version",
+				"repoRoot",
+				"worktreePath",
+				"detached",
+				"baseRef",
+				"branchName",
+				"existedBefore",
+				"branchExistedBefore",
+				"ownershipProof",
+			]),
+		) &&
+		intent.version === 1 &&
+		isAbsolutePathValue(intent.repoRoot) &&
+		isAbsolutePathValue(intent.worktreePath) &&
+		typeof intent.detached === "boolean" &&
+		isOpaque(intent.baseRef) &&
+		(intent.branchName === undefined ||
+			(typeof intent.branchName === "string" && intent.branchName.length > 0 && intent.branchName.length <= 256)) &&
+		typeof intent.existedBefore === "boolean" &&
+		typeof intent.branchExistedBefore === "boolean" &&
+		(intent.ownershipProof === undefined ||
+			(typeof intent.ownershipProof === "string" && /^[A-Za-z0-9_-]{16,128}$/.test(intent.ownershipProof)))
+	);
 }
 
 /** Caller-owned, in-memory replay state shared by the store and read-only inspection. */
@@ -697,6 +891,23 @@ export function validateSpawnAuthorityJournalAliases(state: SpawnAuthorityJourna
 		if (state.latest.has(alias)) throw new Error("Spawn authority journal aliases an ordinary claim.");
 }
 
+const spawnAuthorityFileOperations = new Map<string, Promise<void>>();
+
+async function withSpawnAuthorityFileLock<T>(file: string, operation: () => Promise<T>): Promise<T> {
+	const key = path.resolve(file);
+	const prior = spawnAuthorityFileOperations.get(key) ?? Promise.resolve();
+	const completion = Promise.withResolvers<void>();
+	const gate = prior.then(() => completion.promise);
+	spawnAuthorityFileOperations.set(key, gate);
+	await prior;
+	try {
+		return await operation();
+	} finally {
+		completion.resolve();
+		if (spawnAuthorityFileOperations.get(key) === gate) spawnAuthorityFileOperations.delete(key);
+	}
+}
+
 /**
  * Append-only source of spawn-effect authority. It deliberately records no request
  * input: the opaque identity and raw/canonical structural binding MACs are its
@@ -735,6 +946,52 @@ export class SpawnAuthorityStore {
 
 	authority(lifecycleIdentity: string): SpawnAuthorityV1 | undefined {
 		return cloneAuthority(this.#authorities.get(lifecycleIdentity));
+	}
+
+	/** Durable parent projections, newest first, with unique relation identities. */
+	relationsForParent(
+		parentSessionId: string,
+		fallbackCwd?: string,
+	): readonly { relation: SpawnRelationV1; closeState: SpawnAuthorityCloseState }[] {
+		const byId = new Map<string, { relation: SpawnRelationV1; closeState: SpawnAuthorityCloseState }>();
+		for (const authority of this.#authorities.values()) {
+			const relation =
+				authority.relation ??
+				legacyRelationForAuthority(authority, this.#latest.get(authority.lifecycleIdentity), fallbackCwd);
+			if (!relation || relation.parentSessionId !== parentSessionId) continue;
+			byId.set(relation.relationId, {
+				relation: cloneSpawnRelation(relation),
+				closeState: authority.closeState,
+			});
+		}
+		return [...byId.values()].sort((left, right) => right.relation.createdAt - left.relation.createdAt);
+	}
+
+	/** Unique durable relation per child session id with the canonical roots that child registered in. */
+	spawnRelationsByChild(): ReadonlyMap<string, SpawnRelationRecord> {
+		const relations = new Map<string, { relation: SpawnRelationV1; stateRoots: Set<string> }>();
+		const conflicted = new Set<string>();
+		for (const authority of this.#authorities.values()) {
+			const relation = legacyRelationForAuthority(
+				authority,
+				this.#latest.get(authority.lifecycleIdentity),
+				undefined,
+			);
+			if (!relation) continue;
+			const prior = relations.get(relation.childSessionId);
+			if (prior !== undefined && prior.relation.relationId !== relation.relationId) {
+				conflicted.add(relation.childSessionId);
+				continue;
+			}
+			const entry = prior ?? { relation: cloneSpawnRelation(relation), stateRoots: new Set<string>() };
+			if (authority.endpointStateRootIdentity !== undefined)
+				entry.stateRoots.add(authority.endpointStateRootIdentity);
+			relations.set(relation.childSessionId, entry);
+		}
+		for (const childId of conflicted) relations.delete(childId);
+		const records = new Map<string, SpawnRelationRecord>();
+		for (const [childId, entry] of relations) records.set(childId, entry);
+		return records;
 	}
 
 	/**
@@ -844,16 +1101,34 @@ export class SpawnAuthorityStore {
 		});
 	}
 
+	#worktreeReservationConflict(
+		lifecycleIdentity: string,
+		worktreeIntent: SpawnWorktreeIntentV1,
+	): SpawnClaimV2 | undefined {
+		const target = path.resolve(worktreeIntent.worktreePath);
+		for (const candidate of this.#latest.values()) {
+			if (candidate.lifecycleIdentity === lifecycleIdentity || !candidate.worktree) continue;
+			if (path.resolve(candidate.worktree.worktreePath) !== target) continue;
+			if (!claimReservesWorktree(candidate, this.#authorities.get(candidate.lifecycleIdentity))) continue;
+			return candidate;
+		}
+		return undefined;
+	}
+
 	async claimOrJoin(
 		lifecycleIdentity: string,
 		bindingMac: string | undefined,
 		requestBindingMac = bindingMac,
+		parentRootSessionId?: string,
+		worktreeIntent?: SpawnWorktreeIntentV1,
 	): Promise<SpawnClaimDecision> {
 		if (
 			!isOpaque(lifecycleIdentity) ||
+			(parentRootSessionId !== undefined && !isOpaque(parentRootSessionId)) ||
 			(bindingMac !== undefined && !/^[0-9a-f]{64}$/i.test(bindingMac)) ||
 			requestBindingMac === undefined ||
-			!/^[0-9a-f]{64}$/i.test(requestBindingMac)
+			!/^[0-9a-f]{64}$/i.test(requestBindingMac) ||
+			(worktreeIntent !== undefined && !isSpawnWorktreeIntentV1(worktreeIntent))
 		)
 			throw new Error("Invalid opaque spawn claim key.");
 		return await this.#serial(async () => {
@@ -861,12 +1136,36 @@ export class SpawnAuthorityStore {
 			const current = this.#latest.get(lifecycleIdentity);
 			if (!current) {
 				if (bindingMac === undefined) throw new Error("A canonical spawn binding is required for a new claim.");
+				if (worktreeIntent) {
+					const conflict = this.#worktreeReservationConflict(lifecycleIdentity, worktreeIntent);
+					if (conflict) return { kind: "worktree_in_use", claim: cloneClaim(conflict) };
+				}
+				if (parentRootSessionId !== undefined) {
+					let occupied = 0;
+					for (const claim of this.#latest.values()) {
+						const authority = this.#authorities.get(claim.lifecycleIdentity);
+						const root =
+							claim.parentRootSessionId ??
+							(authority?.ownerKind === "parent" ? authority.ownerSessionId : undefined);
+						if (root !== parentRootSessionId) continue;
+						// Terminal seed results are NOT host release. Uncertain/closing hosts retain slots.
+						if (
+							authority
+								? authority.closeState !== "closed"
+								: claim.state !== "closed" && claim.state !== "pre_send_rejected"
+						)
+							occupied++;
+					}
+					if (occupied >= HOSTED_CHILDREN_PER_ROOT) return { kind: "capacity", cap: HOSTED_CHILDREN_PER_ROOT };
+				}
 				const now = Date.now();
 				const claim: SpawnClaimV2 = {
 					version: 2,
 					claimId: randomBytes(24).toString("base64url"),
 					lifecycleIdentity,
 					requestBindingMac,
+					...(parentRootSessionId === undefined ? {} : { parentRootSessionId }),
+					...(worktreeIntent === undefined ? {} : { worktree: { ...worktreeIntent } }),
 					bindingMac,
 					state: "prepared",
 					preSendLease: { epoch: randomBytes(24).toString("base64url"), status: "owned" },
@@ -883,14 +1182,22 @@ export class SpawnAuthorityStore {
 					: timingSafeEqual(Buffer.from(current.requestBindingMac, "hex"), Buffer.from(requestBindingMac, "hex"));
 			if (
 				!requestMatches ||
+				current.parentRootSessionId !== parentRootSessionId ||
 				(bindingMac !== undefined &&
 					!timingSafeEqual(Buffer.from(current.bindingMac, "hex"), Buffer.from(bindingMac, "hex")))
 			)
 				return { kind: "idempotency_conflict", claim: cloneClaim(current) };
 			if (this.#active.has(lifecycleIdentity)) return { kind: "in_progress", claim: cloneClaim(current) };
 			if (isRecoverablePreSend(current)) {
+				if (current.worktree === undefined && worktreeIntent !== undefined) {
+					const conflict = this.#worktreeReservationConflict(lifecycleIdentity, worktreeIntent);
+					if (conflict) return { kind: "worktree_in_use", claim: cloneClaim(conflict) };
+				}
 				const rotated: SpawnClaimV2 = {
 					...current,
+					...(current.worktree === undefined && worktreeIntent !== undefined
+						? { worktree: { ...worktreeIntent } }
+						: {}),
 					preSendLease: { epoch: randomBytes(24).toString("base64url"), status: "owned" },
 					updatedAt: claimTimestampAfter(current.updatedAt),
 				};
@@ -912,6 +1219,7 @@ export class SpawnAuthorityStore {
 	async persistTransition(
 		lifecycleIdentity: string,
 		transition: SpawnClaimTransition,
+		authorize?: () => void,
 	): Promise<SpawnAuthorityTransitionResult> {
 		return await this.#serial(async () => {
 			const current = this.#latest.get(lifecycleIdentity);
@@ -934,13 +1242,18 @@ export class SpawnAuthorityStore {
 						(transition.substrateProof !== undefined && !isSpawnSubstrateProof(transition.substrateProof)) ||
 						(current.state === "prepared" && transition.substrateProof !== undefined) ||
 						(current.state === "substrate_starting" && transition.substrateProof === undefined) ||
-						(current.state === "substrate_starting" && transition.childId !== current.childId)
+						(current.state === "substrate_starting" && transition.childId !== current.childId) ||
+						(current.state === "prepared" &&
+							transition.launchCwd !== undefined &&
+							!isLaunchCwd(transition.launchCwd)) ||
+						(current.state === "substrate_starting" && transition.launchCwd !== undefined)
 					)
 						throw new SpawnAuthorityTransitionError("invalid_transition");
 					next = {
 						...current,
 						state: "substrate_starting",
 						childId: transition.childId,
+						...(transition.launchCwd === undefined ? {} : { launchCwd: transition.launchCwd }),
 						...(transition.substrateProof === undefined ? {} : { substrateProof: transition.substrateProof }),
 					};
 					break;
@@ -952,6 +1265,8 @@ export class SpawnAuthorityStore {
 						!isSpawnAuthorityV1(authority) ||
 						authority.claimId !== current.claimId ||
 						authority.lifecycleIdentity !== current.lifecycleIdentity ||
+						(current.parentRootSessionId !== undefined &&
+							(authority.ownerKind !== "parent" || authority.ownerSessionId !== current.parentRootSessionId)) ||
 						authority.childId !== transition.childId ||
 						authority.closeState !== "active" ||
 						current.childId !== transition.childId ||
@@ -1098,7 +1413,7 @@ export class SpawnAuthorityStore {
 			next = { ...next, updatedAt: claimTimestampAfter(current.updatedAt) };
 			if (!isSpawnClaimV2(next) || (nextAuthority !== undefined && !matchingAuthority(next, nextAuthority)))
 				throw new SpawnAuthorityTransitionError("invalid_transition");
-			await this.#append(next, nextAuthority);
+			await this.#append(next, nextAuthority, authorize);
 			return {
 				claim: cloneClaim(next),
 				...(nextAuthority === undefined ? {} : { authority: cloneAuthority(nextAuthority)! }),
@@ -1184,18 +1499,22 @@ export class SpawnAuthorityStore {
 		}
 	}
 
-	async #append(claim: SpawnClaimV2, authority?: SpawnAuthorityV1): Promise<void> {
+	async #append(claim: SpawnClaimV2, authority?: SpawnAuthorityV1, authorize?: () => void): Promise<void> {
 		if (!isSpawnClaimV2(claim) || (authority !== undefined && !matchingAuthority(claim, authority)))
 			throw new Error("Refusing to persist invalid spawn authority evidence.");
 		const write: SpawnAuthorityDurableWrite = { claim, ...(authority === undefined ? {} : { authority }) };
 		const row: StoredClaim = { version: 1, ...write, integrity: claimIntegrity(this.#identityKey, claim, authority) };
-		await this.#appendRow(row, write);
-		this.#latest.set(claim.lifecycleIdentity, claim);
-		if (authority) this.#authorities.set(claim.lifecycleIdentity, authority);
-		else this.#authorities.delete(claim.lifecycleIdentity);
+		const publish = (): void => {
+			authorize?.();
+			this.#latest.set(claim.lifecycleIdentity, claim);
+			if (authority) this.#authorities.set(claim.lifecycleIdentity, authority);
+			else this.#authorities.delete(claim.lifecycleIdentity);
+		};
+		await this.#appendRow(row, write, authorize ? publish : undefined);
+		if (!authorize) publish();
 	}
 
-	async #appendRow(row: unknown, write?: SpawnAuthorityDurableWrite): Promise<void> {
+	async #appendRow(row: unknown, write?: SpawnAuthorityDurableWrite, publish?: () => void): Promise<void> {
 		// The row is appended before the durability barrier, so a barrier failure
 		// can leave a physically written line that in-memory state never accepted.
 		// A retry would then append a second row for the same claim and reopen
@@ -1233,6 +1552,12 @@ export class SpawnAuthorityStore {
 						await directory.close();
 					}
 				}
+				if (publish) {
+					if (write) await this.#options.afterSyncForTest?.(write);
+					// The final authorization and visibility change have no await between them.
+					// Revocation while fsync was pending rolls the unpublished record back.
+					publish();
+				}
 			} catch (error) {
 				try {
 					await handle.truncate(priorSize);
@@ -1250,18 +1575,20 @@ export class SpawnAuthorityStore {
 		} finally {
 			await handle.close();
 		}
-		if (write) await this.#options.afterSyncForTest?.(write);
+		if (write && !publish) await this.#options.afterSyncForTest?.(write);
 	}
 
 	async #serial<T>(operation: () => Promise<T>): Promise<T> {
-		const prior = this.#tail;
-		const completion = Promise.withResolvers<void>();
-		this.#tail = prior.then(() => completion.promise);
-		await prior;
-		try {
-			return await operation();
-		} finally {
-			completion.resolve();
-		}
+		return await withSpawnAuthorityFileLock(this.#file, async () => {
+			const prior = this.#tail;
+			const completion = Promise.withResolvers<void>();
+			this.#tail = prior.then(() => completion.promise);
+			await prior;
+			try {
+				return await operation();
+			} finally {
+				completion.resolve();
+			}
+		});
 	}
 }

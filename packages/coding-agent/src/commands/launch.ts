@@ -2,10 +2,9 @@
  * Root command for the coding agent CLI.
  */
 
-import { APP_NAME, getAgentDir, setProjectDir } from "@gajae-code/utils";
+import { APP_NAME, getAgentDir, getProjectDir, setProjectDir, VERSION } from "@gajae-code/utils";
 import { Args, Command } from "@gajae-code/utils/cli";
-import { startupProjectEnvSnapshot } from "@gajae-code/utils/env";
-import { assertLocalLaunchArgs, parseArgs } from "../cli/args";
+import { assertLocalLaunchArgs, type Args as LaunchArgs, parseArgs } from "../cli/args";
 import { ROOT_LAUNCH_FLAGS } from "../cli/root-flags";
 import { asConfigDirectoryError, ConfigDirectoryError } from "../config/machine-identity";
 import { writeCoordinatorAtomic } from "../coordinator-mcp/durability";
@@ -24,11 +23,11 @@ import {
 	GJC_COORDINATOR_SESSION_STATE_FILE_ENV,
 	GJC_TMUX_OWNER_GENERATION_ENV,
 } from "../gjc-runtime/session-state-sidecar";
-import { CONFINE_PROJECT_ENV_INCOMPLETE_ERROR, dropProjectSuppliedDotenvEnv, runRootCommand } from "../main";
 import { assertMasterLaunchArgs } from "../master-mode/context";
 import { prepareAcpTerminalAuthArgs } from "../modes/acp/terminal-auth";
 import { type IndexedSession, SessionIndex } from "../sdk/broker/session-index";
 import { worktreeOccupant } from "../sdk/broker/worktree-occupancy";
+import type { AuthStorage } from "../session/auth-storage";
 import { isConfinementSupported } from "../session/session-confinement";
 import { sandboxExecAvailable } from "../tools/confine-sandbox";
 
@@ -121,6 +120,24 @@ async function reserveLaunchWorktreePreflight(
 	}
 }
 
+function shouldConsiderDefaultTmuxLaunch(parsed: LaunchArgs, env: NodeJS.ProcessEnv = process.env): boolean {
+	if (env.GJC_TMUX_LAUNCHED === "1") return false;
+	const rawPolicy = env.GJC_LAUNCH_POLICY?.trim().toLowerCase();
+	if (rawPolicy === "direct") return false;
+	if (rawPolicy !== "tmux" && (env.GJC_NO_TMUX === "1" || env.GJC_NO_TMUX === "true")) return false;
+	const interactiveRoot =
+		Boolean(process.stdin.isTTY) &&
+		Boolean(process.stdout.isTTY) &&
+		!parsed.help &&
+		!parsed.version &&
+		!parsed.print &&
+		parsed.mode === undefined &&
+		parsed.export === undefined &&
+		parsed.listModels === undefined;
+	if (!interactiveRoot) return false;
+	return parsed.tmux === true || Boolean(env.TMUX && env.TMUX_PANE?.trim());
+}
+
 export default class Index extends Command {
 	static description = "Red-claw AI coding assistant";
 	static hidden = true;
@@ -162,6 +179,10 @@ export default class Index extends Command {
 		const parsed = parseArgs([...args], "deferred");
 		if (parsed.mode !== "acp") assertLocalLaunchArgs(parsed);
 		assertMasterLaunchArgs(parsed);
+		if (parsed.version && !parsed.confine) {
+			process.stdout.write(`${VERSION}\n`);
+			return;
+		}
 		// Let the root command report unsupported confinement before reserving a worktree or starting tmux.
 		if (
 			parsed.help ||
@@ -171,13 +192,15 @@ export default class Index extends Command {
 					parsed.mode === "acp" ||
 					parseLaunchWorktreeMode(args).mode.enabled))
 		) {
+			const { runRootCommand } = await import("../main");
 			await runRootCommand(parsed, args);
 			return;
 		}
 		// The launch failure record and the tmux launch below read GJC_* coordinator and
 		// tmux values, which a confined root's dotenv must not supply.
-		if (parsed.confine && !dropProjectSuppliedDotenvEnv(process.env, startupProjectEnvSnapshot())) {
-			process.stderr.write(`${CONFINE_PROJECT_ENV_INCOMPLETE_ERROR}\n`);
+		const confineEnvRefusal = parsed.confine ? (await import("../main")).confineLaunchEnvRefusal() : undefined;
+		if (confineEnvRefusal) {
+			process.stderr.write(`${confineEnvRefusal}\n`);
 			process.exitCode = 1;
 			return;
 		}
@@ -211,17 +234,86 @@ export default class Index extends Command {
 			const launchParsed = parseArgs(launch.args, "deferred");
 			if (launchParsed.mode !== "acp") assertLocalLaunchArgs(launchParsed);
 			assertMasterLaunchArgs(launchParsed);
-			if (
-				launchDefaultTmuxIfNeeded({
-					parsed: launchParsed,
-					rawArgs: launch.args,
-					cwd: launch.cwd,
-					worktreeBranch: launch.worktree.enabled && !launch.worktree.detached ? launch.worktree.branchName : null,
-					project: launch.cwd,
-					launchProjectDir: launch.worktree.enabled ? launchProjectDir : undefined,
-				})
-			)
+			if (shouldConsiderDefaultTmuxLaunch(launchParsed)) {
+				if (
+					launchDefaultTmuxIfNeeded({
+						parsed: launchParsed,
+						rawArgs: launch.args,
+						cwd: launch.cwd,
+						worktreeBranch:
+							launch.worktree.enabled && !launch.worktree.detached ? launch.worktree.branchName : null,
+						project: launch.cwd,
+						launchProjectDir: launch.worktree.enabled ? launchProjectDir : undefined,
+					})
+				)
+					return;
+			}
+			// Fast path: `--list-models` (and `gjc models`) never runs an agent session,
+			// TUI, MCP servers, or edit tools, so avoid loading `main.ts` and the session graph.
+			if (launchParsed.listModels !== undefined && !launchParsed.confine) {
+				const [
+					{ discoverAuthStorage },
+					{ resolveStartupAuthConfig },
+					{ ModelRegistry },
+					{ runListModelsCommand },
+					{ BUNDLED_GROK_BUILD_EXTENSION_ID, getBundledGrokBuildExtensionFactory },
+				] = await Promise.all([
+					import("../session/discover-auth-storage"),
+					import("../session/startup-auth-config"),
+					import("../config/model-registry"),
+					import("../cli/list-models"),
+					import("../defaults/gjc-grok-cli"),
+				]);
+				const agentDir = getAgentDir();
+				const startupAuthConfig = await resolveStartupAuthConfig(agentDir);
+				let authStorage: AuthStorage;
+				try {
+					authStorage = await discoverAuthStorage(agentDir, startupAuthConfig);
+				} catch (error) {
+					if (!(error instanceof ConfigDirectoryError)) throw error;
+					process.stderr.write(`${error.operatorMessage}\n`);
+					process.exitCode = 1;
+					return;
+				}
+				const modelRegistry = new ModelRegistry(authStorage);
+				try {
+					await modelRegistry.refresh("online-if-uncached");
+					const searchPattern = typeof launchParsed.listModels === "string" ? launchParsed.listModels : undefined;
+					await runListModelsCommand({
+						modelRegistry,
+						cwd: getProjectDir(),
+						extensionFactories: [
+							{
+								factory: getBundledGrokBuildExtensionFactory(),
+								name: BUNDLED_GROK_BUILD_EXTENSION_ID,
+								provideCodingAgentModule: false,
+							},
+						],
+						settingsExtensions: [],
+						disabledExtensionIds: [],
+						disableExtensionDiscovery: true,
+						searchPattern,
+					});
+				} finally {
+					modelRegistry.dispose();
+					authStorage.close();
+				}
+				process.exit(0);
+			}
+			if (launchParsed.export && !launchParsed.confine) {
+				try {
+					const { exportFromFile } = await import("../export/html");
+					const outputPath = launchParsed.messages.length > 0 ? launchParsed.messages[0] : undefined;
+					const result = await exportFromFile(launchParsed.export, outputPath);
+					process.stdout.write(`Exported to: ${result}\n`);
+				} catch (error: unknown) {
+					const message = error instanceof Error ? error.message : "Failed to export session";
+					process.stderr.write(`Error: ${message}\n`);
+					process.exitCode = 1;
+				}
 				return;
+			}
+			const { runRootCommand } = await import("../main");
 			await runRootCommand(launchParsed, launch.args);
 		} finally {
 			await reservation?.release();

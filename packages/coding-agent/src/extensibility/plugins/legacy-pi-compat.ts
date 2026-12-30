@@ -2,11 +2,7 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as url from "node:url";
-import {
-	applyOwnerOnlyPathSecurity,
-	verifyOwnerOnlyPathSecurity,
-	verifyOwnerOnlyPathSecurityExpected,
-} from "@gajae-code/natives";
+import * as piNatives from "@gajae-code/natives";
 import { isEnoent, postmortem } from "@gajae-code/utils";
 import {
 	assertOwnerProtectedPosixTempParent,
@@ -341,7 +337,7 @@ function retainMirrorRoot(root: PrivateMirrorRoot): void {
 }
 
 function assertPrivateMirrorRootWindows(root: PrivateMirrorRoot): void {
-	const verified = verifyOwnerOnlyPathSecurityExpected(root.path, "directory", root.dev, root.ino);
+	const verified = piNatives.verifyOwnerOnlyPathSecurityExpected(root.path, "directory", root.dev, root.ino);
 	if (verified?.ok !== true) throw new Error("Legacy extension mirror root changed or is no longer owner-private");
 }
 
@@ -356,7 +352,7 @@ async function assertPrivateMirrorRoot(root: PrivateMirrorRoot): Promise<void> {
 		throw new Error("Legacy extension mirror root changed or is no longer owner-private");
 	}
 	if (process.platform === "darwin") {
-		const verified = verifyOwnerOnlyPathSecurity(root.path, "directory");
+		const verified = piNatives.verifyOwnerOnlyPathSecurity(root.path, "directory");
 		if (verified?.ok !== true) {
 			throw new Error("Legacy extension mirror root changed or is no longer owner-private");
 		}
@@ -456,7 +452,7 @@ async function createPrivateMirrorRoot(): Promise<PrivateMirrorRoot> {
 	const rootPath = await fs.mkdtemp(ownedTempRootTemplate(tempRoot, "legacy_pi_mirrors"));
 	try {
 		if (process.platform === "win32") {
-			const applied = applyOwnerOnlyPathSecurity(rootPath, "directory");
+			const applied = piNatives.applyOwnerOnlyPathSecurity(rootPath, "directory");
 			if (applied?.ok !== true) throw new Error("Legacy extension mirror root is not owner-private");
 			const stat = await fs.lstat(rootPath, { bigint: true });
 			if (!stat.isDirectory() || stat.isSymbolicLink())
@@ -467,7 +463,7 @@ async function createPrivateMirrorRoot(): Promise<PrivateMirrorRoot> {
 		}
 		if (process.platform === "darwin") {
 			// Clear and verify any inherited extended ACLs before mirroring files under the root.
-			const applied = applyOwnerOnlyPathSecurity(rootPath, "directory");
+			const applied = piNatives.applyOwnerOnlyPathSecurity(rootPath, "directory");
 			if (applied?.ok !== true) throw new Error("Legacy extension mirror root is not owner-private");
 		} else {
 			await fs.chmod(rootPath, 0o700);
@@ -477,7 +473,7 @@ async function createPrivateMirrorRoot(): Promise<PrivateMirrorRoot> {
 		if (!stat.isDirectory() || stat.isSymbolicLink() || !ownedByCurrentUser || (stat.mode & 0o777n) !== 0o700n)
 			throw new Error("Legacy extension mirror root is not owner-private");
 		if (process.platform === "darwin") {
-			const verified = verifyOwnerOnlyPathSecurity(rootPath, "directory");
+			const verified = piNatives.verifyOwnerOnlyPathSecurity(rootPath, "directory");
 			if (verified?.ok !== true) throw new Error("Legacy extension mirror root is not owner-private");
 		}
 		return { path: rootPath, dev: stat.dev, ino: stat.ino };

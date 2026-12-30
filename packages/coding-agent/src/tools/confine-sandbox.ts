@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { confinedSandboxKill } from "@gajae-code/natives";
+import * as piNatives from "@gajae-code/natives";
 import { logger, postmortem } from "@gajae-code/utils";
 import { isProcessIncarnation, processIncarnation } from "../sdk/broker/process-incarnation";
 import {
@@ -53,7 +53,7 @@ export function endConfinedContainerProcesses(dir: string): boolean {
 	const home = path.join(dir, "home");
 	if (!fs.existsSync(home)) return true;
 	try {
-		confinedSandboxKill(home, dir);
+		piNatives.confinedSandboxKill(home, dir);
 		return true;
 	} catch (error) {
 		logger.warn("Could not end the processes of a confined shell container", { dir, error: String(error) });
@@ -458,6 +458,8 @@ export function confineWalkProfile(root: string, writable = false): string {
 		"(allow file-map-executable)",
 		'(allow file-read* (literal "/"))',
 		`(allow file-read* (subpath ${quote(confinedRoot)}))`,
+		// The root-owned links in front of `/private`: a root there may be spelled through them.
+		'(allow file-read* (literal "/etc") (literal "/var") (literal "/tmp"))',
 		...ancestors.map(dir => `(allow file-read-metadata (literal ${quote(dir)}))`),
 		...ancestors.flatMap(dir =>
 			ANCESTOR_IGNORE_FILES.map(name => `(allow file-read* (literal ${quote(path.join(dir, name))}))`),

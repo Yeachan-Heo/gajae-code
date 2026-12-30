@@ -13,6 +13,12 @@
 			"additionalProperties": {
 				"type": "object",
 				"properties": {
+					"displayName": {
+						"type": "string",
+						"minLength": 1,
+						"pattern": "^(?![\\s\\S]*[\\u0000-\\u001f\\u007f-\\u009f])[^\\s](?:[\\s\\S]*[^\\s])?$",
+						"maxLength": 120
+					},
 					"baseUrl": {
 						"type": "string",
 						"minLength": 1
@@ -75,6 +81,9 @@
 								"type": "boolean"
 							},
 							"supportsUltrafastTier": {
+								"type": "boolean"
+							},
+							"supportsVideoRead": {
 								"type": "boolean"
 							},
 							"supportsMultipleSystemMessages": {
@@ -293,6 +302,7 @@
 									"type": "string",
 									"enum": [
 										"openai-completions",
+										"openai-responses",
 										"anthropic-messages"
 									]
 								}
@@ -330,6 +340,9 @@
 							"type"
 						],
 						"additionalProperties": false
+					},
+					"disableImplicitDiscovery": {
+						"type": "boolean"
 					},
 					"requestTransform": {
 						"type": "object",
@@ -460,6 +473,9 @@
 												"persistent"
 											]
 										},
+										"defaultOff": {
+											"type": "boolean"
+										},
 										"levels": {
 											"type": "array",
 											"items": {
@@ -474,6 +490,9 @@
 													"persistent"
 												]
 											}
+										},
+										"supportsOff": {
+											"type": "boolean"
 										}
 									},
 									"required": [
@@ -481,7 +500,37 @@
 										"maxLevel",
 										"mode"
 									],
-									"additionalProperties": false
+									"additionalProperties": false,
+									"anyOf": [
+										{
+											"not": {
+												"required": [
+													"defaultOff"
+												]
+											}
+										},
+										{
+											"properties": {
+												"defaultOff": {
+													"const": false
+												}
+											},
+											"required": [
+												"defaultOff"
+											]
+										},
+										{
+											"properties": {
+												"defaultLevel": false,
+												"supportsOff": {
+													"const": true
+												}
+											},
+											"required": [
+												"defaultOff"
+											]
+										}
+									]
 								},
 								"input": {
 									"type": "array",
@@ -489,7 +538,8 @@
 										"type": "string",
 										"enum": [
 											"text",
-											"image"
+											"image",
+											"audio"
 										]
 									}
 								},
@@ -566,6 +616,9 @@
 											"type": "boolean"
 										},
 										"supportsUltrafastTier": {
+											"type": "boolean"
+										},
+										"supportsVideoRead": {
 											"type": "boolean"
 										},
 										"supportsMultipleSystemMessages": {
@@ -872,6 +925,9 @@
 												"persistent"
 											]
 										},
+										"defaultOff": {
+											"type": "boolean"
+										},
 										"levels": {
 											"type": "array",
 											"items": {
@@ -886,6 +942,9 @@
 													"persistent"
 												]
 											}
+										},
+										"supportsOff": {
+											"type": "boolean"
 										}
 									},
 									"required": [
@@ -893,7 +952,37 @@
 										"maxLevel",
 										"mode"
 									],
-									"additionalProperties": false
+									"additionalProperties": false,
+									"anyOf": [
+										{
+											"not": {
+												"required": [
+													"defaultOff"
+												]
+											}
+										},
+										{
+											"properties": {
+												"defaultOff": {
+													"const": false
+												}
+											},
+											"required": [
+												"defaultOff"
+											]
+										},
+										{
+											"properties": {
+												"defaultLevel": false,
+												"supportsOff": {
+													"const": true
+												}
+											},
+											"required": [
+												"defaultOff"
+											]
+										}
+									]
 								},
 								"input": {
 									"type": "array",
@@ -901,7 +990,8 @@
 										"type": "string",
 										"enum": [
 											"text",
-											"image"
+											"image",
+											"audio"
 										]
 									}
 								},
@@ -972,6 +1062,9 @@
 											"type": "boolean"
 										},
 										"supportsUltrafastTier": {
+											"type": "boolean"
+										},
+										"supportsVideoRead": {
 											"type": "boolean"
 										},
 										"supportsMultipleSystemMessages": {

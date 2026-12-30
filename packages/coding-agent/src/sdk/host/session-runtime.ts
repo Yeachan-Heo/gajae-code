@@ -4,13 +4,14 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
 	isContinuingMidRunMaintenanceOutcome,
+	isLateToolUpdateEvent,
 	isNonDispatchedToolEvent,
 	type RunSettlementProof,
 	ThinkingLevel,
 } from "@gajae-code/agent-core";
 import type { AttemptScope } from "@gajae-code/agent-core/attempt-scope";
 import type { Api, ImageContent, Model, ProviderDiagnostic } from "@gajae-code/ai/core";
-import { logger } from "@gajae-code/utils";
+import { isLocalModelRefusal, logger, MODEL_UNAVAILABLE_CODE, markLocalModelRefusal } from "@gajae-code/utils";
 import { AsyncJobManager } from "../../async";
 import {
 	getProxyRoutableProviders,
@@ -49,6 +50,7 @@ import {
 	isOwnedAttemptRegistrationIncomplete,
 	settleOwnedWork,
 } from "../../session/terminal-abort";
+import { MODEL_UNAVAILABLE_RECOVERY_MESSAGE } from "../../setup/model-onboarding-guidance";
 import { parseThinkingLevel } from "../../thinking";
 import { answerPendingAsk, closePendingAsks, listPendingAsks } from "../../tools/pending-asks";
 import { endpointIncarnation, readEndpointFile } from "../broker/endpoint-authority";
@@ -89,24 +91,30 @@ import {
 } from "../prompt-deadline-manager";
 import {
 	assistantFailureCode,
+	failedOutcomePrimaryCode,
 	failedPromptOutcome,
 	failureEvidence,
 	failureProviderDiagnostic,
 	formatPromptFailureForLocalLog,
+	hasLocalRefusalEvidence,
 	isPreservedProviderFailure,
+	markRefusalNotAdmitted,
 	PROMPT_FAILURE_MESSAGE_SUBMISSION,
 	type PromptFailureEvidence,
 	providerDiagnosticField,
 	publicTerminalOutcome,
 	publishedPromptFailure,
 	rephaseFailedOutcome,
+	sanitizeDurablePromptFailure,
 	sanitizePromptFailure,
+	sanitizePromptFailureRecord,
 } from "../prompt-failure";
 import type { SdkPromptTerminalOutcome } from "../prompt-status";
 import { TOOL_CALL_BOUNDARY_GRACE_MS, waitForToolCallBoundary } from "../prompt-tool-boundary";
 import { containsSecretConfigKey, validateRequiredPromptText } from "../protocol/adapter-validation";
 import { OPERATIONS } from "../protocol/operation-registry";
 import { MAX_DURABLE_TERMINAL_RESERVATIONS } from "../protocol/terminal-abort-contract";
+import { PROVIDER_HUMAN_REPLY_ATTESTATION_TYPE } from "../provider-human-reply-proof";
 import { type ReceiptState, reduceReceiptState } from "../receipt-state";
 import {
 	createKindAwareReconciliation,
@@ -140,8 +148,11 @@ import {
 } from "./control/runtime-gate";
 import { ExternalPermissionRuntime } from "./external-permissions";
 import {
+	canDeliverSdkEvent,
 	EXECUTION_APPROVAL_RESPONDER_CAPABILITY,
 	GATE_RESPONDER_CAPABILITY,
+	isAmbiguousLegacyNotificationAdapterCapabilities,
+	isNotificationAdapterCapabilities,
 	SessionSdkHost,
 	type SessionSdkHostOptions,
 	TURN_STREAM_CAPABILITY,
@@ -404,6 +415,13 @@ export interface SessionSdkRuntimeOptions
 	configOverrides?: Map<string, unknown>;
 	/** Stable master lineage identity retained across session switches/branches. */
 	masterOwnerSessionId?: string;
+	/**
+	 * Live-event delivery boundary for `connectionEventBlocked`: while active,
+	 * publication avoids transport-wide broadcast and targets only positively
+	 * classified eligible connections, so an authenticated socket that has not
+	 * yet sent an inbound frame cannot bypass the filter.
+	 */
+	connectionEventFenceActive?: () => boolean;
 }
 
 export interface SdkOnlyInvocationRecord extends InvocationCorrelation {
@@ -413,7 +431,7 @@ export interface SdkOnlyInvocationRecord extends InvocationCorrelation {
 	acceptedAt: number;
 	startedAt?: number;
 	terminalAt?: number;
-	error?: { code: string; message: string };
+	error?: { code: string; message: string; admitted?: false };
 	content?: TurnResultContent;
 	receiptState?: Exclude<ReceiptState, "absent">;
 	outcome?: unknown;
@@ -572,14 +590,32 @@ function isStringArray(value: unknown): value is string[] {
 	return Array.isArray(value) && value.every((item: unknown) => typeof item === "string");
 }
 
+function sdkFrameKind(frame: SdkFrame): string {
+	return typeof frame.kind === "string" ? frame.kind : typeof frame.type === "string" ? frame.type : "event";
+}
+
+// Both the native notification adapter and the SDK-only adapter forward the
+// exact verifier. Associate teardown with that enrollment, never a reusable ID.
+type ParentVerifier = NonNullable<SessionSdkHostOptions["parentCapabilityVerify"]>;
+const parentCleanups = new WeakMap<ParentVerifier, () => Promise<void>>();
+
+export function registerParentHostCleanup(verify: ParentVerifier, cleanup: () => Promise<void>): void {
+	parentCleanups.set(verify, cleanup);
+}
+
 export class SessionSdkSessionRuntime {
+	readonly #closeParent?: () => Promise<void>;
 	readonly host: SessionSdkHost;
 	readonly transport: SessionSdkTransport;
 	readonly #connectionCapabilities = new Map<string, ReadonlySet<string>>();
 	readonly #connectionIds = new Set<string>();
+	readonly #providerAttestedConnections = new Set<string>();
+	readonly #legacyRoleResolvedConnections = new Set<string>();
 	readonly #btwControllers = new Map<string, Set<AbortController>>();
 	#btwStopping = false;
 	readonly #connectionCapabilitiesProvider: (connectionId: string) => ReadonlySet<string> | undefined;
+	readonly #connectionEventBlocked?: (connectionId: string, kind: string) => boolean;
+	readonly #connectionEventFenceActive?: () => boolean;
 	readonly #connectionDisposer?: () => void;
 	readonly #malformedDisposer?: () => void;
 	readonly #capabilitiesDisposer?: () => void;
@@ -588,7 +624,10 @@ export class SessionSdkSessionRuntime {
 	readonly #connectionStateListeners = new Set<() => void>();
 
 	constructor(options: SessionSdkRuntimeOptions) {
+		if (options.parentCapabilityVerify) this.#closeParent = parentCleanups.get(options.parentCapabilityVerify);
 		this.transport = options.transport;
+		this.#connectionEventBlocked = options.connectionEventBlocked;
+		this.#connectionEventFenceActive = options.connectionEventFenceActive;
 		this.#connectionCapabilitiesProvider =
 			options.connectionCapabilities ?? (connectionId => this.#connectionCapabilities.get(connectionId));
 		this.host = new SessionSdkHost({
@@ -626,6 +665,12 @@ export class SessionSdkSessionRuntime {
 			onFrame: handler =>
 				options.transport.onFrame((connectionId, frame) => {
 					this.#connectionIds.add(connectionId);
+					if (frame.type === PROVIDER_HUMAN_REPLY_ATTESTATION_TYPE && frame.connectionId === connectionId) {
+						this.#providerAttestedConnections.add(connectionId);
+						this.#legacyRoleResolvedConnections.delete(connectionId);
+					} else if (frame.type !== "hello" && !this.#providerAttestedConnections.has(connectionId)) {
+						this.#legacyRoleResolvedConnections.add(connectionId);
+					}
 					if (
 						!options.connectionCapabilities &&
 						frame.type === "event_replay" &&
@@ -643,6 +688,8 @@ export class SessionSdkSessionRuntime {
 		this.#connectionDisposer = options.transport.onConnectionClose?.(connectionId => {
 			this.#connectionIds.delete(connectionId);
 			this.#connectionCapabilities.delete(connectionId);
+			this.#providerAttestedConnections.delete(connectionId);
+			this.#legacyRoleResolvedConnections.delete(connectionId);
 			for (const controller of this.#btwControllers.get(connectionId) ?? []) controller.abort();
 			options.onDisconnected?.(connectionId);
 			this.host.handleDisconnect(connectionId);
@@ -685,7 +732,22 @@ export class SessionSdkSessionRuntime {
 				? frame
 				: { kind: typeof frame.type === "string" ? frame.type : "event", payload: frame };
 		const event = this.host.emitEvent(eventInput);
-		this.transport.broadcastFrame?.(event);
+		const kind = String(event.kind);
+		const connectionEventBlocked = this.#connectionEventBlocked;
+		if (connectionEventBlocked === undefined || this.#connectionEventFenceActive?.() === false) {
+			this.transport.broadcastFrame?.(event);
+			return;
+		}
+		// Live delivery and replay must share the same per-connection fence: a
+		// blocked notification adapter -- and any authenticated socket the host
+		// has not positively classified yet -- must not receive this frame through
+		// the transport-wide broadcast while ordinary SDK clients continue to.
+		const recipients = [...this.#connectionIds].filter(
+			connectionId =>
+				connectionEventBlocked(connectionId, kind) !== true &&
+				canDeliverSdkEvent(kind, this.#connectionCapabilitiesProvider(connectionId)),
+		);
+		this.sendFrameToConnections(recipients, event);
 	}
 
 	/**
@@ -700,6 +762,7 @@ export class SessionSdkSessionRuntime {
 	 * disturb the turn producing the content.
 	 */
 	sendFrameTo(connectionId: string, frame: SdkFrame): void {
+		if (this.#connectionEventBlocked?.(connectionId, sdkFrameKind(frame)) === true) return;
 		try {
 			const result = this.transport.sendFrame(connectionId, frame);
 			if (result instanceof Promise) result.catch(() => undefined);
@@ -713,13 +776,35 @@ export class SessionSdkSessionRuntime {
 		return this.#connectionCapabilitiesProvider(connectionId)?.has(capability) === true;
 	}
 
+	/** Snapshot negotiated capabilities for one connection, if still live. */
+	connectionCapabilities(connectionId: string): ReadonlySet<string> | undefined {
+		return this.#connectionCapabilitiesProvider(connectionId);
+	}
+
+	/**
+	 * Resolve the opt-out delivery role. Explicit notification markers and
+	 * provider-attested legacy adapters are blocked; an unmarked legacy
+	 * observer+turn-stream connection stays conservatively blocked only until
+	 * its first non-hello frame identifies a subsession router or ordinary SDK
+	 * client.
+	 */
+	connectionHasNotificationAdapterRole(connectionId: string): boolean {
+		if (this.#providerAttestedConnections.has(connectionId)) return true;
+		const capabilities = this.#connectionCapabilitiesProvider(connectionId);
+		if (isNotificationAdapterCapabilities(capabilities)) return true;
+		return (
+			isAmbiguousLegacyNotificationAdapterCapabilities(capabilities) &&
+			!this.#legacyRoleResolvedConnections.has(connectionId)
+		);
+	}
+
 	/** Snapshot connections that negotiated every capability in the requirement set. */
-	connectionIdsWithCapabilities(required: readonly string[]): string[] {
+	connectionIdsWithCapabilities(required: readonly string[], kind?: string): string[] {
 		return [...this.#connectionIds].flatMap(connectionId => {
 			const capabilities = this.#connectionCapabilitiesProvider(connectionId);
-			return capabilities !== undefined && required.every(capability => capabilities.has(capability))
-				? [connectionId]
-				: [];
+			if (capabilities === undefined || !required.every(capability => capabilities.has(capability))) return [];
+			if (kind !== undefined && this.#connectionEventBlocked?.(connectionId, kind) === true) return [];
+			return [connectionId];
 		});
 	}
 
@@ -736,7 +821,9 @@ export class SessionSdkSessionRuntime {
 			// Same contract as sendFrameTo: delivery failure never disturbs the turn.
 			return;
 		}
+		const kind = sdkFrameKind(frame);
 		for (const connectionId of recipients) {
+			if (this.#connectionEventBlocked?.(connectionId, kind) === true) continue;
 			try {
 				this.transport.sendSerializedFrame(connectionId, serialized);
 			} catch {
@@ -751,7 +838,7 @@ export class SessionSdkSessionRuntime {
 		frame: SdkFrame,
 		excluding: ReadonlySet<string> = new Set(),
 	): void {
-		const recipients = this.connectionIdsWithCapabilities(required).filter(
+		const recipients = this.connectionIdsWithCapabilities(required, sdkFrameKind(frame)).filter(
 			connectionId => !excluding.has(connectionId),
 		);
 		this.sendFrameToConnections(recipients, frame);
@@ -762,7 +849,20 @@ export class SessionSdkSessionRuntime {
 	}
 
 	async startHost(): Promise<"started" | "already"> {
-		return await this.host.start();
+		try {
+			return await this.host.start();
+		} catch (error) {
+			await this.#cleanupFailedParentStartup(error);
+			throw error;
+		}
+	}
+
+	async #cleanupFailedParentStartup(error: unknown): Promise<void> {
+		try {
+			await this.#closeParent?.();
+		} catch (cleanupError) {
+			throw new AggregateError([error, cleanupError], "SDK parent startup cleanup failed.");
+		}
 	}
 
 	async startTransport(): Promise<{ url: string }> {
@@ -786,6 +886,9 @@ export class SessionSdkSessionRuntime {
 		this.#transportStartPromise = startPromise;
 		try {
 			return await startPromise;
+		} catch (error) {
+			await this.#cleanupFailedParentStartup(error);
+			throw error;
 		} finally {
 			if (this.#transportStartPromise === startPromise) this.#transportStartPromise = undefined;
 		}
@@ -819,6 +922,11 @@ export class SessionSdkSessionRuntime {
 	}
 
 	async stop(options: { allowLockContention?: boolean; unregisterReason?: "detached_idle" } = {}): Promise<void> {
+		// Revoke synchronously, but never skip endpoint teardown on a child cleanup failure.
+		const parentCleanup = this.#closeParent?.().then(
+			() => undefined,
+			(error: unknown) => ({ error }),
+		);
 		this.abortBtwQuestions();
 		this.#connectionDisposer?.();
 		this.#capabilitiesDisposer?.();
@@ -832,13 +940,17 @@ export class SessionSdkSessionRuntime {
 			await this.host.reverse.dispose();
 		}
 		this.#transportStarted = false;
+		let transportError: unknown;
 		try {
 			await this.transport.stop();
 		} catch (error) {
-			if (hostError !== undefined) throw new AggregateError([hostError, error], "SDK runtime shutdown failed.");
-			throw error;
+			transportError = error;
 		}
-		if (hostError !== undefined) throw hostError;
+		const parentFailure = await parentCleanup;
+		const failures: unknown[] = [hostError, transportError].filter(error => error !== undefined);
+		if (parentFailure) failures.push(parentFailure.error);
+		if (failures.length > 1) throw new AggregateError(failures, "SDK runtime shutdown failed.");
+		if (failures.length) throw failures[0];
 	}
 
 	/**
@@ -895,6 +1007,8 @@ export interface CreateSdkSessionRuntimeOptions {
 	agentDir: string;
 	/** Temporary session intent retained on every broker registration. */
 	ephemeral?: boolean;
+	/** Session opted out of managed notification delivery; notification daemons skip attachment. */
+	notificationsOptOut?: boolean;
 	/** Lifecycle-owned sessions require broker publication before they become usable. */
 	brokerRegistrationRequired?: boolean;
 	/** Trusted broker-issued lifecycle marker bound to lifecycle host index events. */
@@ -917,6 +1031,10 @@ export interface CreateSdkSessionRuntimeOptions {
 	configOverrides?: Map<string, unknown>;
 	/** In-memory master capability for private broker verification only. */
 	masterCapability?: string;
+	/** Trusted bootstrap enrollment; never exposed through ExtensionContext. */
+	parentCapabilityVerify?: SessionSdkHostOptions["parentCapabilityVerify"];
+	inheritedContext?: SessionSdkHostOptions["inheritedContext"];
+	abortInheritedSeed?: SessionSdkHostOptions["abortInheritedSeed"];
 	/** Opaque direct-role epoch this effective host may adopt. */
 	masterAttestationEpoch?: string;
 	/** Stable master lineage identity retained across session switches/branches. */
@@ -1029,7 +1147,15 @@ const EMPTY_PROMPT_FAILURE = { code: "prompt_failed", message: "Prompt submissio
  * classifier so a failed terminal can never be quarantined on reload.
  */
 function canonicalFailedOutcome(
-	failure?: { code?: unknown; message?: unknown; providerCode?: unknown; providerDiagnostic?: unknown },
+	failure?: {
+		code?: unknown;
+		message?: unknown;
+		category?: unknown;
+		providerCode?: unknown;
+		providerDiagnostic?: unknown;
+		admitted?: unknown;
+		localRefusal?: unknown;
+	},
 	provenance: "agent_failed" | "deadline" = "agent_failed",
 	evidence: PromptFailureEvidence = {},
 	providerCode?: string,
@@ -1038,7 +1164,7 @@ function canonicalFailedOutcome(
 	const deadline = provenance === "deadline" || failure?.code === "prompt_deadline_exceeded";
 	const known = typeof failure?.code === "string" ? failure.code : undefined;
 	const explicit = providerCode ?? (typeof failure?.providerCode === "string" ? failure.providerCode : undefined);
-	return failedPromptOutcome({
+	const outcome = failedPromptOutcome({
 		code: deadline ? "prompt_deadline_exceeded" : "prompt_failed",
 		provenance: deadline ? "deadline" : "agent_failed",
 		...(explicit !== undefined
@@ -1046,9 +1172,11 @@ function canonicalFailedOutcome(
 			: known !== undefined && known !== "prompt_failed" && known !== "prompt_deadline_exceeded"
 				? { providerCode: known }
 				: {}),
+		localRefusal: hasLocalRefusalEvidence(failure),
 		evidence,
 		...providerDiagnosticField(providerDiagnostic ?? failure?.providerDiagnostic),
 	});
+	return failure?.admitted === false ? { ...outcome, admitted: false } : outcome;
 }
 
 function canonicalTerminalOutcome(
@@ -1073,7 +1201,12 @@ function canonicalTerminalOutcome(
 		}
 		if (candidate.kind === "failed")
 			return canonicalFailedOutcome(
-				{ code: candidate.code, message: (outcome as { message?: unknown }).message },
+				{
+					code: candidate.code,
+					message: (outcome as { message?: unknown }).message,
+					category: (outcome as { category?: unknown }).category,
+					localRefusal: (outcome as { localRefusal?: unknown }).localRefusal,
+				},
 				candidate.provenance === "deadline" ? "deadline" : "agent_failed",
 				evidence,
 				typeof candidate.providerCode === "string" ? candidate.providerCode : undefined,
@@ -1092,7 +1225,7 @@ interface InvocationRecord extends InvocationCorrelation {
 	deadlineRecoveryPending?: boolean;
 	startedAt?: number;
 	terminalAt?: number;
-	error?: { code: string; message: string };
+	error?: { code: string; message: string; admitted?: false };
 	content?: TurnResultContent;
 	receiptState?: Exclude<ReceiptState, "absent">;
 	outcome?: unknown;
@@ -1479,8 +1612,10 @@ export function createInvocationReconciliation(
 				} as InvocationRecord;
 				mutationRevision = Math.max(mutationRevision, record.revision);
 				// Never re-hydrate a failure reason that could contain provider secrets
-				// into a fresh process (origin/dev sanitization preserved).
-				if (record.status === "failed") record.error = sanitizePromptFailure(record.error);
+				// into a fresh process (origin/dev sanitization preserved). Sanitize an
+				// in-flight diagnostic too so a legacy promoted `model_unavailable`
+				// primary never survives recovery as the reserved local token.
+				if (record.error !== undefined) record.error = sanitizePromptFailureRecord(record.error);
 				records.set(key(kind, candidate), canonicalizeHydratedDiagnostics(record));
 			}
 			cleanup();
@@ -1519,7 +1654,7 @@ export function createInvocationReconciliation(
 					record.terminalAt = Date.now();
 					record.error = { code: "process_restart", message: "Reconciliation incomplete after process restart." };
 				}
-				if (record.status === "failed") record.error = sanitizePromptFailure(record.error);
+				if (record.error !== undefined) record.error = sanitizePromptFailureRecord(record.error);
 				record.revision = typeof record.revision === "number" ? record.revision : ++mutationRevision;
 				mutationRevision = Math.max(mutationRevision, record.revision);
 				records.set(key(record.kind, record), canonicalizeHydratedDiagnostics({ ...record }));
@@ -1852,7 +1987,7 @@ export function createInvocationReconciliation(
 				// claimed the terminal. Enrich the settled record instead of dropping it;
 				// never resurrect (status/terminalAt untouched), and first reason wins.
 				if (frame.type === "agent_failed") {
-					const failure = sanitizePromptFailure(frame.error);
+					const failure = sanitizePromptFailureRecord(frame.error);
 					// Attribution first: a same-code late frame may fill a MISSING
 					// diagnostic on the settled terminal without touching status,
 					// terminalAt, receipt, owner or the primary classifier. A
@@ -1926,7 +2061,7 @@ export function createInvocationReconciliation(
 					turnId: correlation.turnId,
 					error: formatPromptFailureForLocalLog(frame.error),
 				});
-				const failure = sanitizePromptFailure(frame.error);
+				const failure = sanitizePromptFailureRecord(frame.error);
 				if (next.error === undefined || (next.error.code === "agent_failed" && failure.code !== "agent_failed"))
 					next.error = failure;
 			} else {
@@ -1981,7 +2116,12 @@ export function createInvocationReconciliation(
 					) as InvocationOutcome;
 					if (next.error === undefined)
 						next.error = { code: incomingOutcome.code, message: incomingOutcome.message };
-					else next.error = { code: next.error.code, message: incomingOutcome.message };
+					else
+						next.error = {
+							code: next.error.code,
+							message: incomingOutcome.message,
+							...(next.error.admitted === false ? { admitted: false as const } : {}),
+						};
 					next.status = "failed";
 				} else if (next.error !== undefined) {
 					next.outcome = canonicalFailedOutcome(
@@ -2009,7 +2149,11 @@ export function createInvocationReconciliation(
 					);
 				if ((next.outcome as SdkPromptTerminalOutcome | undefined)?.kind === "failed") {
 					const failed = next.outcome as Extract<SdkPromptTerminalOutcome, { kind: "failed" }>;
-					next.error = { code: next.error?.code ?? failed.code, message: failed.message };
+					next.error = {
+						code: next.error?.code ?? failed.code,
+						message: failed.message,
+						...(next.error?.admitted === false ? { admitted: false as const } : {}),
+					};
 				}
 				next.receiptState = reduceReceiptState(
 					next.receiptState,
@@ -2299,7 +2443,11 @@ export function createInvocationReconciliation(
 						: priorFailure !== undefined &&
 								(resolvedOutcome.code === "prompt_deadline_exceeded" ||
 									priorFailure.code !== "prompt_deadline_exceeded")
-							? { code: priorFailure.code, message: resolvedOutcome.message }
+							? {
+									code: priorFailure.code,
+									message: resolvedOutcome.message,
+									...(priorFailure.admitted === false ? { admitted: false as const } : {}),
+								}
 							: { code: resolvedOutcome.code, message: resolvedOutcome.message };
 			} else if (kind === "prompt") {
 				// Evidence-based empty predicate (exact-head review P1/P2): the same
@@ -2998,9 +3146,15 @@ function rejectionRecoveryIntent(error: unknown): {
  * after retry/fallback policy has settled, so this is the safe boundary at which
  * to publish the additive failure diagnostic before terminal reconciliation.
  */
-export function providerFailureFromAgentEnd(
-	event: unknown,
-): { code: string; message: string; providerCode?: string; providerDiagnostic?: ProviderDiagnostic } | undefined {
+export function providerFailureFromAgentEnd(event: unknown):
+	| {
+			code: string;
+			message: string;
+			providerCode?: string;
+			providerDiagnostic?: ProviderDiagnostic;
+			localRefusal?: true;
+	  }
+	| undefined {
 	try {
 		if (!event || typeof event !== "object") return undefined;
 		const messages = (event as { messages?: unknown }).messages;
@@ -3026,6 +3180,16 @@ export function providerFailureFromAgentEnd(
 			return undefined;
 		}
 		if (stopReason !== "error") return undefined;
+		// Admission and dispatch both mark local refusals; a provider's errorCode alone is not evidence.
+		if (isLocalModelRefusal(lastAssistant)) {
+			const refusal = {
+				code: MODEL_UNAVAILABLE_CODE,
+				message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE,
+				localRefusal: true as const,
+			};
+			markLocalModelRefusal(refusal);
+			return refusal;
+		}
 		let errorKind: unknown;
 		try {
 			errorKind = assistant.errorKind;
@@ -3257,6 +3421,13 @@ function createControlSurface(
 	askEphemeralQuestion?: EphemeralQuestionRunner,
 	/** Connections of accepted own-run submissions whose agent_start has not adopted them yet. */
 	pendingRunOwnerConnectionIds?: () => ReadonlyArray<string | undefined>,
+	/** Retains a supervised retry owner until a refused steer's durable rejection commits. */
+	scheduleSteerRefusalRecovery?: (
+		clientRef: string,
+		error: unknown,
+		correlation: InvocationCorrelation,
+		onPersisted: () => void,
+	) => void,
 ): ControlSurface {
 	const normalizePromptImages = (value: unknown): ImageContent[] => {
 		if (!Array.isArray(value)) return [];
@@ -3277,7 +3448,7 @@ function createControlSurface(
 	type InternalSendOptions = NonNullable<Parameters<ExtensionAPI["sendUserMessage"]>[1]> & {
 		holdAwaitedJobs?: boolean;
 		sdkRunCapability?: SdkRunCapability;
-		expectedSdkRunToken?: string;
+		expectedSdkRunToken?: string | null;
 		/** undefined: unbounded; string: exact captured run; null: no active run, reject. */
 		expectedPromptHandle?: string | null;
 		onQueuedRunStartFailed?: (failure: QueuedRunStartFailure) => void;
@@ -3433,9 +3604,11 @@ function createControlSurface(
 		if (clientRef === undefined) return undefined;
 		const trimmed = clientRef.trim();
 		if (!trimmed || trimmed.length > 128)
-			throw Object.assign(new Error("clientRef must be a non-empty string of at most 128 characters."), {
-				code: "invalid_input",
-			});
+			throw markRefusalNotAdmitted(
+				Object.assign(new Error("clientRef must be a non-empty string of at most 128 characters."), {
+					code: "invalid_input",
+				}),
+			);
 		return trimmed;
 	};
 	const submit = async (
@@ -3466,7 +3639,11 @@ function createControlSurface(
 		const correlation = newCorrelation();
 		// Preflight (a pre-prompt compaction, for example) can outlast the client's
 		// acknowledgement budget; the admission stays observable until it settles.
-		reconciliation.admit(kind, retainedClientRef, correlation);
+		try {
+			reconciliation.admit(kind, retainedClientRef, correlation);
+		} catch (error) {
+			throw markRefusalNotAdmitted(error);
+		}
 		onCreated?.(correlation);
 		const sdkRunToken = `${correlation.commandId}:${correlation.turnId}`;
 		const sdkRunCapability = createSdkRunCapability(sdkRunToken);
@@ -3481,7 +3658,7 @@ function createControlSurface(
 			});
 		};
 		const publishFailure = (error: unknown): void => {
-			const failure = sanitizePromptFailure(error);
+			const failure = sanitizePromptFailureRecord(error);
 			publishLifecycleFrame?.({
 				type: "agent_failed",
 				sessionId: ctx.sessionManager.getSessionId(),
@@ -3532,7 +3709,10 @@ function createControlSurface(
 			if (settled) return false; // Already settled and not accepted, didn't cancel
 			settled = true;
 			preflight.reject(
-				Object.assign(new Error("Prompt preflight was cancelled before execution."), { code: "busy" }),
+				Object.assign(new Error("Prompt preflight was cancelled before execution."), {
+					code: "busy",
+					admitted: false as const,
+				}),
 			);
 			return true; // Successfully cancelled
 		};
@@ -3712,7 +3892,8 @@ function createControlSurface(
 											error?: { code?: unknown; message?: unknown };
 										};
 										const outcome = canonicalTerminalOutcome(settledRecord.outcome, settledRecord.error);
-										if (outcome?.kind === "failed") publishFailure(settledRecord.error ?? outcome);
+										if (outcome?.kind === "failed")
+											publishFailure(sanitizeDurablePromptFailure(settledRecord.error ?? outcome));
 										else if (outcome) publishTerminal(outcome);
 									}
 									retirePendingOwner?.(kind, correlation, "always");
@@ -3878,12 +4059,18 @@ function createControlSurface(
 				...(retainedClientRef === undefined ? {} : { clientRef: retainedClientRef }),
 				...(acceptedFields?.() ?? {}),
 			};
-		} catch (error) {
+		} catch (caught) {
+			const uncertainQueued = isQueuedSubmissionUncertainError(caught);
+			const error = accepted || uncertainQueued ? caught : markRefusalNotAdmitted(caught);
 			if (!accepted) preflightController.abort();
 			if (!submission) settleAcceptedImageSubmission?.(correlation);
 			releaseAcceptedImage?.(correlation);
 			retireAcceptedQueueCancellation(acceptedQueueCancellations, correlation);
-			if (!accepted) reconciliation.release(kind, retainedClientRef, { cause: error });
+			// An uncertain queued submission may still be delivered: keep its
+			// admission reserved so turn.result continues reporting the same clientRef
+			// until delivery or a terminal outcome resolves it, instead of recording
+			// a definite non-admission that would let the harness retry it.
+			if (!accepted && !uncertainQueued) reconciliation.release(kind, retainedClientRef, { cause: error });
 			throw error;
 		} finally {
 			// Issue #7853: Keep the preflight in the set until the submission completes
@@ -4955,6 +5142,8 @@ function createControlSurface(
 		// owned and terminalized under the steer's correlation like a promoted prompt.
 		const dispatch = (correlation: InvocationCorrelation) => {
 			const sdkRunToken = `${correlation.commandId}:${correlation.turnId}`;
+			let runStartRefusalHandled = false;
+			let runStartRefusalPending = false;
 			return sendSdkUserMessage(text, {
 				deliverAs: "steer",
 				sdkRunCapability: createSdkRunCapability(sdkRunToken),
@@ -4964,6 +5153,54 @@ function createControlSurface(
 					// never reaches a run, so it is never registered.
 					onAccepted("steer", correlation, requesterConnectionId, false, sdkRunToken);
 					void onPromotedTurn?.("steer", correlation, requesterConnectionId, sdkRunToken, promotion);
+				},
+				onQueuedRunStartFailed: failure => {
+					if (failure.disposition !== "not-started" || runStartRefusalHandled) return;
+					if (runStartRefusalPending) return;
+					const failureError = failure.error;
+					const publishRunStartRefusal = () => {
+						const publishedFailure = publishedPromptFailure(failureError);
+						publishLifecycleFrame?.({
+							type: "agent_failed",
+							sessionId: ctx.sessionManager.getSessionId(),
+							...correlation,
+							error: publishedFailure,
+						});
+						publishLifecycleFrame?.({
+							type: "agent_end",
+							sessionId: ctx.sessionManager.getSessionId(),
+							...correlation,
+							outcome: canonicalFailedOutcome(publishedFailure),
+						});
+						runStartRefusalHandled = true;
+						runStartRefusalPending = false;
+					};
+					// A queued steer promoted to its own run had a pending correlation registered
+					// before start admission refused it. Retire that owner immediately, or a later
+					// tokenless run would inherit it.
+					retirePendingOwner?.("steer", correlation, "always");
+					if (clientRef === undefined) {
+						publishRunStartRefusal();
+						return;
+					}
+					runStartRefusalPending = true;
+					if (scheduleSteerRefusalRecovery) {
+						scheduleSteerRefusalRecovery(clientRef, failureError, correlation, publishRunStartRefusal);
+						return;
+					}
+					// Fallback for surfaces assembled without the supervised owner: only mark the
+					// refusal handled once the durable rejection actually commits.
+					void steerReconciliation.refuseSteer(clientRef, failureError, correlation).then(
+						() => publishRunStartRefusal(),
+						error => {
+							runStartRefusalPending = false;
+							logger.error("SDK steer run-start refusal persistence failed", {
+								commandId: correlation.commandId,
+								turnId: correlation.turnId,
+								error: sanitizePromptFailure(error),
+							});
+						},
+					);
 				},
 				...(expectedSdkRunToken === undefined ? {} : { expectedSdkRunToken }),
 				...(expectedPromptHandle === undefined ? {} : { expectedPromptHandle }),
@@ -4991,7 +5228,8 @@ function createControlSurface(
 			return { accepted: false, ...settled };
 		}
 		try {
-			return { accepted: true, ...(await durable.settleSteer(clientRef, "accepted")) };
+			const settled = await durable.settleSteer(clientRef, "accepted");
+			return { accepted: settled.status === "accepted", ...settled };
 		} catch (error) {
 			// The steer is already queued in the session. A failed acceptance write
 			// must not become a durable rejection that invites a second delivery:
@@ -5004,13 +5242,7 @@ function createControlSurface(
 		}
 	};
 	return {
-		prompt: async (text, images, clientRef, stagedImages, holdAwaitedJobs) => {
-			const invalid = validateRequiredPromptText("turn.prompt", { text, images, stagedImages });
-			if (invalid) throw Object.assign(new Error(invalid.message), { code: invalid.code });
-			if (stagedImages !== undefined && images !== undefined)
-				throw Object.assign(new Error("Direct and staged images cannot be mixed."), { code: "invalid_input" });
-			if (stagedImages !== undefined && !imageUploads)
-				throw Object.assign(new Error("Image uploads are unavailable."), { code: "operation_prohibited" });
+		prompt: async (text, images, clientRef, stagedImages, holdAwaitedJobs, expectedSdkRunToken) => {
 			let reservation: { images: ImageContent[]; release: () => void } | undefined;
 			let imageCorrelation: InvocationCorrelation | undefined;
 			try {
@@ -5018,6 +5250,20 @@ function createControlSurface(
 					"prompt",
 					clientRef,
 					({ queuedAtDispatch, sdkRunCapability, ...options }) => {
+						// Pre-check rejections run inside the admitted submission boundary so
+						// they are recorded as turn.result failures with admitted:false.
+						const invalid = validateRequiredPromptText("turn.prompt", { text, images, stagedImages });
+						if (invalid) throw Object.assign(new Error(invalid.message), { code: invalid.code });
+						if (expectedSdkRunToken === null && ctx.isIdle?.() === false)
+							throw Object.assign(new Error("Session is not idle."), { code: "busy" });
+						if (stagedImages !== undefined && images !== undefined)
+							throw Object.assign(new Error("Direct and staged images cannot be mixed."), {
+								code: "invalid_input",
+							});
+						if (stagedImages !== undefined && !imageUploads)
+							throw Object.assign(new Error("Image uploads are unavailable."), {
+								code: "operation_prohibited",
+							});
 						// submit has reserved reconciliation/clientRef before consuming staged IDs.
 						if (stagedImages !== undefined) {
 							reservation = imageUploads!.redeem(sdkControlRequesterContext.getStore(), stagedImages);
@@ -5036,6 +5282,7 @@ function createControlSurface(
 								sdkRunCapability,
 								holdAwaitedJobs,
 								...(queuedAtDispatch ? { queuedAtDispatch: true } : {}),
+								...(expectedSdkRunToken === undefined ? {} : { expectedSdkRunToken }),
 							},
 						);
 					},
@@ -5531,6 +5778,18 @@ function quiescingFrame(frame: Record<string, unknown>): Record<string, unknown>
 	return undefined;
 }
 
+/** Refuse inbound control/query dispatch from a notification adapter on an opted-out host. */
+export function notificationOptOutFrame(frame: Record<string, unknown>): Record<string, unknown> | undefined {
+	const error = {
+		code: "operation_prohibited",
+		message: "Notification adapters cannot dispatch controls to an opted-out session.",
+	};
+	const id = typeof frame.id === "string" ? frame.id : "";
+	if (frame.type === "control_request") return { type: "control_response", id, ok: false, error };
+	if (frame.type === "query_request") return { type: "query_response", id, ok: false, error };
+	return undefined;
+}
+
 /** Both transports must prove the same lifecycle, endpoint and receipt authority.
  * Registration happens after hello is installed, so pin the live owner per request. */
 export function createIdleReleaseHandler(options: {
@@ -5707,8 +5966,25 @@ export function createIdleReleaseHandler(options: {
 	};
 }
 
+/** Mirrors hard notification env opt-outs locally so the SDK host stays decoupled from notification adapters. */
+function isNotificationsEnvOptedOut(env: NodeJS.ProcessEnv): boolean {
+	if (env.GJC_NOTIFICATIONS === "0") return true;
+	const notify = env.GJC_NOTIFY?.trim().toLowerCase();
+	return notify === "off" || notify === "0" || notify === "false";
+}
+
+/** True when this SDK-only host must withhold delivery from notification-adapter connections. */
+function isNotificationAdapterConnection(
+	runtime: Pick<SessionSdkSessionRuntime, "connectionHasNotificationAdapterRole"> | undefined,
+	connectionId: string,
+): boolean {
+	return runtime?.connectionHasNotificationAdapterRole(connectionId) ?? false;
+}
+
 /** Install a complete SDK host for a session when notifications are inactive. */
 export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: CreateSdkSessionRuntimeOptions): void {
+	const notificationsOptedOut = (): boolean =>
+		options.notificationsOptOut === true || isNotificationsEnvOptedOut(process.env);
 	let sdkRuntimeGeneration = 0;
 	let retireProviderInstallations: (() => void) | undefined;
 	const acceptedImages = new Map<
@@ -5931,12 +6207,21 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 	const retiredLifecycleOwnerTimers = new Map<RuntimeState, ReturnType<typeof setTimeout>>();
 	const skillRecoveryControllers = new Map<string, AbortController>();
 	const skillTerminalRecoveryControllers = new Map<string, AbortController>();
+	const steerRefusalRecoveryTasks = new Map<string, Promise<void>>();
+	const steerRefusalRecoveryControllers = new Map<string, AbortController>();
 	const ambiguousLifecycleIdentities = new Set<string>();
 	const lifecycleRunOwners = new Map<
 		string,
 		{ state: RuntimeState; batch?: LifecycleBatch; correlationKey?: string }
 	>();
 	const lifecycleScopeOwners = new WeakMap<AttemptScope, { state: RuntimeState; batch: LifecycleBatch }>();
+	/**
+	 * Attempt scopes observed on streamed session events of the active run. A run
+	 * mints a new main-attempt scope per turn; remembering each scope's batch lets
+	 * late tool updates keep their originating invocation instead of borrowing a
+	 * successor's mutable activeInvocation.
+	 */
+	const streamedTurnScopeOwners = new WeakMap<AttemptScope, { state: RuntimeState; batch: LifecycleBatch }>();
 	const lifecycleCorrelationKey = (correlation: InvocationCorrelation): string =>
 		`${correlation.commandId}:${correlation.turnId}`;
 	const sessionIdentityForContext = (ctx: ExtensionContext): string | undefined => {
@@ -6312,7 +6597,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			// correlation. Whether it also counts as demand is the observer capability's
 			// concern, not delivery's.
 			const observers = current.runtime
-				.connectionIdsWithCapabilities([TURN_STREAM_CAPABILITY])
+				.connectionIdsWithCapabilities([TURN_STREAM_CAPABILITY], event.type)
 				.filter(connectionId => !delivered.has(connectionId));
 			if (observers.length === 0) return;
 			if (!isMessageUpdate) {
@@ -6633,12 +6918,16 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 							// The cached reason is the only surviving copy of this failure after
 							// both earlier writes failed, so replay it whole: dropping the carrier
 							// here loses the classification exactly when durability was in doubt.
-							error: Object.assign(new Error(unrecorded.message), {
-								code: unrecorded.code,
-								...(unrecorded.providerDiagnostic === undefined
-									? {}
-									: { providerDiagnostic: unrecorded.providerDiagnostic }),
-							}),
+							error: (() => {
+								const wrapped = Object.assign(new Error(unrecorded.message), {
+									code: unrecorded.code,
+									...(unrecorded.providerDiagnostic === undefined
+										? {}
+										: { providerDiagnostic: unrecorded.providerDiagnostic }),
+								});
+								if (isLocalModelRefusal(unrecorded)) markLocalModelRefusal(wrapped);
+								return wrapped;
+							})(),
 						} as never);
 						current.unrecordedFailureReasons?.delete(recoveryKey);
 					}
@@ -6789,12 +7078,16 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 							try {
 								await current.reconciliation.noteTransition(invocation.kind, invocation.correlation, {
 									type: "agent_failed",
-									error: Object.assign(new Error(unrecorded.message), {
-										code: unrecorded.code,
-										...(unrecorded.providerDiagnostic === undefined
-											? {}
-											: { providerDiagnostic: unrecorded.providerDiagnostic }),
-									}),
+									error: (() => {
+										const wrapped = Object.assign(new Error(unrecorded.message), {
+											code: unrecorded.code,
+											...(unrecorded.providerDiagnostic === undefined
+												? {}
+												: { providerDiagnostic: unrecorded.providerDiagnostic }),
+										});
+										if (isLocalModelRefusal(unrecorded)) markLocalModelRefusal(wrapped);
+										return wrapped;
+									})(),
 								} as never);
 								current.unrecordedFailureReasons?.delete(reasonKey);
 							} catch (error) {
@@ -7325,6 +7618,9 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		// lease after claiming the terminal outcome, leaving that claim pending
 		// instead of durably finalizing it.
 		if (isNonDispatchedToolEvent(event)) return;
+		// A detached late update belongs to its launching run, not the active
+		// prompt on another connection: it must not renew that prompt's lease.
+		if (event.type === "tool_execution_update" && isLateToolUpdateEvent(event)) return;
 		// Tool events do not carry an SDK run token. Prefer the lifecycle-active
 		// runtime for the current session so a retained predecessor cannot make a
 		// live replacement look ambiguous and suppress its lease renewal.
@@ -7393,10 +7689,15 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		"tool_execution_end",
 	]);
 	const streamTurnEvent = (event: AgentSessionEvent | null | undefined, ctx: ExtensionContext): void => {
+		// Content bypasses the lifecycle replay ring and must never interrupt its producer.
+		if (!event || typeof event.type !== "string" || !STREAMED_TURN_EVENT_TYPES.has(event.type)) return;
 		const current = lifecycleStateForContext(ctx, "agent_start");
 		const activeInvocation = current?.activeInvocation;
 		if (!current) return;
-		const streamConnections = current.runtime.connectionIdsWithCapabilities([TURN_STREAM_CAPABILITY]);
+		const streamConnections = current.runtime.connectionIdsWithCapabilities(
+			[TURN_STREAM_CAPABILITY],
+			typeof event?.type === "string" ? event.type : "event",
+		);
 		const batch = activeInvocation
 			? current.openLifecycleBatches.find(candidate =>
 					candidate.invocations.some(
@@ -7406,14 +7707,32 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 					),
 				)
 			: undefined;
-		const invocations = batch
-			? [...batch.invocations, ...batch.attachedInvocations]
-			: current.lifecycleActive
-				? (current.attachedInvocations ?? [])
-				: [];
+		const activeBatch =
+			batch ?? current.openLifecycleBatches.find(candidate => candidate.epoch === current.lifecycleEpoch);
+		const eventScope = (event as AgentSessionEvent & { scope?: AttemptScope }).scope;
+		// An explicitly late callback is detached even when it has no attempt scope.
+		let correlatedInvocation = event.type !== "tool_execution_update" || !isLateToolUpdateEvent(event);
+		if (correlatedInvocation && eventScope) {
+			if (event.type === "tool_execution_update") {
+				// A detached background task update retains the scope of the turn
+				// that dispatched it. Correlate it only while that originating batch
+				// is the active one; otherwise route it as an uncorrelated event so a
+				// successor invocation never inherits the predecessor's tool data.
+				const scopeOwner = lifecycleScopeOwners.get(eventScope) ?? streamedTurnScopeOwners.get(eventScope);
+				correlatedInvocation =
+					scopeOwner !== undefined && scopeOwner.state === current && scopeOwner.batch === activeBatch;
+			} else if (activeBatch && !lifecycleScopeOwners.has(eventScope) && !streamedTurnScopeOwners.has(eventScope)) {
+				streamedTurnScopeOwners.set(eventScope, { state: current, batch: activeBatch });
+			}
+		}
+		const invocations = !correlatedInvocation
+			? []
+			: batch
+				? [...batch.invocations, ...batch.attachedInvocations]
+				: current.lifecycleActive
+					? (current.attachedInvocations ?? [])
+					: [];
 		if (invocations.length === 0 && streamConnections.length === 0) return;
-		// Content bypasses the lifecycle replay ring and must never interrupt its producer.
-		if (!event || typeof event.type !== "string" || !STREAMED_TURN_EVENT_TYPES.has(event.type)) return;
 		if (
 			(event.type === "message_start" || event.type === "message_end") &&
 			event.message.role === "custom" &&
@@ -7440,7 +7759,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		// publishes the correlated start frame, while this subscription is
 		// synchronous. Hold content until that start is on the wire so no consumer
 		// sees turn content before the turn it belongs to.
-		if (batch && !batch.startPublished) {
+		if (batch && !batch.startPublished && correlatedInvocation) {
 			batch.heldContent.push({ event: event as AgentSessionEvent, recipients: invocations });
 			if (batch.heldContent.length > MAX_HELD_CONTENT_EVENTS) {
 				if (!batch.heldContentDropped) {
@@ -7885,7 +8204,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 				deadlineManager.noteTerminalTransition(
 					correlation,
 					pendingOutcome.kind === "failed"
-						? { code: pendingOutcome.providerCode ?? pendingOutcome.code, message: pendingOutcome.message }
+						? { code: failedOutcomePrimaryCode(pendingOutcome), message: pendingOutcome.message }
 						: undefined,
 					{ outcome: pendingOutcome },
 					true,
@@ -7934,6 +8253,51 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		const inputGate = { quiescing: false };
 		const lifecycleOwnerHolder: { state?: RuntimeState; quiescing: boolean } = { quiescing: false };
 		const skillRecoveryTasks = new Map<string, Promise<void>>();
+		const scheduleSteerRefusalRecovery = (
+			clientRef: string,
+			error: unknown,
+			correlation: InvocationCorrelation,
+			onPersisted: () => void,
+		): void => {
+			const key = lifecycleCorrelationKey(correlation);
+			if (steerRefusalRecoveryTasks.has(key)) return;
+			const controller = new AbortController();
+			steerRefusalRecoveryControllers.set(key, controller);
+			const task = (async (): Promise<void> => {
+				let delayMs = 25;
+				for (;;) {
+					if (controller.signal.aborted) return;
+					try {
+						await steerReconciliation.refuseSteer(clientRef, error, correlation);
+						onPersisted();
+						return;
+					} catch (persistError) {
+						if (controller.signal.aborted) return;
+						logger.error("SDK steer run-start refusal persistence failed", {
+							commandId: correlation.commandId,
+							turnId: correlation.turnId,
+							error: sanitizePromptFailure(persistError),
+						});
+						const wait = Promise.withResolvers<void>();
+						const timer = setTimeout(wait.resolve, delayMs);
+						timer.unref();
+						const onAbort = () => {
+							clearTimeout(timer);
+							wait.resolve();
+						};
+						controller.signal.addEventListener("abort", onAbort, { once: true });
+						await wait.promise;
+						controller.signal.removeEventListener("abort", onAbort);
+						delayMs = Math.min(delayMs * 2, 1_000);
+					}
+				}
+			})();
+			steerRefusalRecoveryTasks.set(key, task);
+			void task.finally(() => {
+				steerRefusalRecoveryTasks.delete(key);
+				steerRefusalRecoveryControllers.delete(key);
+			});
+		};
 		const scheduleSkillRecovery = (
 			correlation: InvocationCorrelation,
 			failureIntent?: { code: string; message: string; providerDiagnostic?: ProviderDiagnostic },
@@ -7953,12 +8317,16 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 								type: "agent_failed",
 								// The intent is the only surviving copy of this failure at this
 								// point, so replay it whole; the consumer revalidates the carrier.
-								error: Object.assign(new Error(intent?.message ?? "skill invocation failed"), {
-									code: intent?.code ?? "skill_failed",
-									...(intent?.providerDiagnostic === undefined
-										? {}
-										: { providerDiagnostic: intent.providerDiagnostic }),
-								}),
+								error: (() => {
+									const wrapped = Object.assign(new Error(intent?.message ?? "skill invocation failed"), {
+										code: intent?.code ?? "skill_failed",
+										...(intent?.providerDiagnostic === undefined
+											? {}
+											: { providerDiagnostic: intent.providerDiagnostic }),
+									});
+									if (intent !== undefined && isLocalModelRefusal(intent)) markLocalModelRefusal(wrapped);
+									return wrapped;
+								})(),
 							} as never);
 							failureRecorded = true;
 						}
@@ -8008,17 +8376,24 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 					// 1. Record the failure reason durably FIRST. If this write fails,
 					// never fall through to agent_end: the record still has no error,
 					// so the terminal boundary would classify it terminal_ok.
+					const wrappedError = Object.assign(new Error(error.message), { code: error.code });
+					if (isLocalModelRefusal(error)) markLocalModelRefusal(wrappedError);
 					await reconciliation.noteTransition(kind, correlation, {
 						type: "agent_failed",
-						error: Object.assign(new Error(error.message), { code: error.code }),
+						error: wrappedError,
 					} as never);
 				} catch (reasonError) {
 					if (remaining <= 1) {
 						// Prompts use the deadline lease; skills have no prompt lease and
 						// must use their kind-aware durable retry owner instead.
-						if (kind === "skill")
-							scheduleSkillRecovery(correlation, { code: error.code, message: error.message });
-						else
+						if (kind === "skill") {
+							// The recovery replay rebuilds its wrapped failure from this intent,
+							// so it must keep the local-refusal carrier or the reserved
+							// `model_unavailable` code re-classifies as a provider rejection.
+							const intent = { code: error.code, message: error.message };
+							if (isLocalModelRefusal(error)) markLocalModelRefusal(intent);
+							scheduleSkillRecovery(correlation, intent);
+						} else
 							deadlineManager.noteTerminalTransition(correlation, { code: error.code, message: error.message });
 						logger.error("SDK abandoned submission failed to record its failure reason", {
 							kind,
@@ -8035,7 +8410,9 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 					// 2. Terminal boundary. The durable error from step 1 makes this
 					// classify as failed, never terminal_ok.
 					await reconciliation.noteTransition(kind, correlation, { type: "agent_end" });
-					const failure = sanitizePromptFailure(Object.assign(new Error(error.message), { code: error.code }));
+					const wrappedFailure = Object.assign(new Error(error.message), { code: error.code });
+					if (isLocalModelRefusal(error)) markLocalModelRefusal(wrappedFailure);
+					const failure = sanitizePromptFailure(wrappedFailure);
 					runtime.emitEvent({
 						type: "agent_failed",
 						sessionId,
@@ -8386,6 +8763,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			// threaded from the owning session (NOT on the public context).
 			options.askEphemeralQuestion,
 			() => pending.map(entry => entry.connectionId),
+			scheduleSteerRefusalRecovery,
 		);
 		// The person at this terminal did not stop the turn, so say who did.
 		const attributeOperatorTerminalAbort = createOperatorTerminalAbortAttribution(message =>
@@ -8497,6 +8875,11 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		runtime = new SessionSdkSessionRuntime({
 			secureLocalAuthority,
 			transport,
+			connectionEventBlocked: connectionId =>
+				notificationsOptedOut() && isNotificationAdapterConnection(runtime, connectionId),
+			connectionQueryResponseBlocked: connectionId =>
+				notificationsOptedOut() && isNotificationAdapterConnection(runtime, connectionId),
+			connectionEventFenceActive: notificationsOptedOut,
 			onBrokerRegistered: options.onBrokerRegistered,
 			allocateEventGeneration: (sessionId, floor) =>
 				allocateSessionEventGeneration(options.agentDir, sessionId, floor),
@@ -8512,8 +8895,25 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 					expectedEpoch: options.masterAttestationEpoch,
 					replay: consumedMasterNonces,
 				}),
-			onFrameAdmission: (_connectionId, frame) =>
-				inputGate.quiescing ? quiescingFrame(frame as Record<string, unknown>) : undefined,
+			parentCapabilityVerify: options.parentCapabilityVerify,
+			inheritedContext: options.inheritedContext,
+			abortInheritedSeed: token => {
+				const pending = acceptedQueueCancellations.get(token);
+				if (pending && (pending.disposition === "preflight" || pending.disposition === "queued")) {
+					pending.controller.abort();
+					// Promotion can win cancellation; the session seam still compares this exact token.
+					options.abortInheritedSeed?.(token);
+					return true;
+				}
+				return options.abortInheritedSeed?.(token) ?? false;
+			},
+			onFrameAdmission: (connectionId, frame) => {
+				if (notificationsOptedOut() && isNotificationAdapterConnection(runtime, connectionId)) {
+					const rejected = notificationOptOutFrame(frame as Record<string, unknown>);
+					if (rejected !== undefined) return rejected;
+				}
+				return inputGate.quiescing ? quiescingFrame(frame as Record<string, unknown>) : undefined;
+			},
 			releaseIdle: createIdleReleaseHandler({
 				ctx,
 				sessionId,
@@ -8546,6 +8946,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 							!owner.lifecycleTasks.size &&
 							!hasQueuedTerminalRecovery(owner) &&
 							!skillRecoveryTasks.size &&
+							!steerRefusalRecoveryTasks.size &&
 							!inFlightGateResolutions.size &&
 							!ambiguousLifecycleIdentities.has(sessionIdentity),
 						fence() {
@@ -8727,6 +9128,22 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		// Extension message_update hooks are queued while final/tool hooks are not.
 		// Use only the synchronous session boundary so those paths cannot reorder or duplicate content.
 		const disposeStream = ctx.onSessionEvent?.(event => {
+			if (event.type === "model_changed") {
+				// Model identity is session state, not prompt content: publish it as a
+				// session-scoped frame so idle controls and extensions reach SDK and ACP
+				// observers without an active turn or correlation.
+				try {
+					runtime.emitEvent({
+						kind: "model_changed",
+						sessionId: ctx.sessionManager.getSessionId(),
+						payload: toAgentWireEventPayload(event),
+					});
+				} catch (error) {
+					logger.warn("sdk: model_changed publication failed", {
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
+			}
 			if (STREAMED_TURN_EVENT_TYPES.has(event.type)) streamTurnEvent(event, ctx);
 		});
 		const disposeGate = (): void => {
@@ -8837,6 +9254,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 								processIncarnation: effectiveIncarnation,
 								direct,
 							});
+							const notificationsOptOut = notificationsOptedOut();
 							const published = await index.append({
 								type: "host_registered",
 								...input,
@@ -8848,6 +9266,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 									? { filesystemScope: "cwd" as const }
 									: {}),
 								...(options.ephemeral ? { ephemeral: true } : {}),
+								notificationsOptOut,
 								...(options.lifecycleRequestId ? { lifecycleRequestId: options.lifecycleRequestId } : {}),
 								...(masterRole ? { masterRole } : {}),
 							});
@@ -9031,10 +9450,12 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		active = runtimeOwner;
 		try {
 			publishedEndpointUrl = (await runtime.start()).url;
-			// Required lifecycle hosts remain fail-closed; optional hosts publish locally
-			// and recover broker availability outside the extension watchdog.
+			// Parent enrollment reads the broker index immediately after session_start.
+			// Join its initial publication without imposing lifecycle request requirements.
+			// Other optional hosts register outside the extension watchdog.
+			const awaitRegistration = options.brokerRegistrationRequired || options.parentCapabilityVerify !== undefined;
 			const registration = registerBroker();
-			if (options.brokerRegistrationRequired) await registration;
+			if (awaitRegistration) await registration;
 			// Await the startup runtime image capture before arming recovery.
 			// This ensures replacement detection works correctly on the first recovery check.
 			await startupImageCapture;
@@ -9044,7 +9465,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 				if (brokerRecoveryStopped) return;
 				startBrokerRecovery();
 			};
-			if (options.brokerRegistrationRequired) armBrokerRecovery();
+			if (awaitRegistration) armBrokerRecovery();
 			else void registration.then(armBrokerRecovery);
 			if (active === runtimeOwner)
 				options.onRuntimeReady?.(sessionId, () => active === runtimeOwner && !inputGate.quiescing);
@@ -9151,6 +9572,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		if (cancelSkillRecovery) {
 			for (const controller of skillRecoveryControllers.values()) controller.abort();
 			for (const controller of skillTerminalRecoveryControllers.values()) controller.abort();
+			for (const controller of steerRefusalRecoveryControllers.values()) controller.abort();
 		}
 		activePromptOwnerHolder.connectionIds = undefined;
 		activePromptOwnerHolder.lifecycleEpoch = undefined;

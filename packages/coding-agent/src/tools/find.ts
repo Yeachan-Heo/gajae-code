@@ -24,8 +24,11 @@ import { confinedGlob } from "./confine-walk";
 import { applyListLimit } from "./list-limit";
 import { formatFullOutputReference, type OutputMeta } from "./output-meta";
 import {
+	assertLocalOnlyReadPaths,
+	assertLocalOnlyReadPathsResolved,
 	assertRealpathInsideActiveWorkspace,
 	formatPathRelativeToCwd,
+	getActiveCredentialBoundary,
 	getActiveWorkspaceConfinement,
 	hasGlobPathChars,
 	normalizeFindPathInput,
@@ -33,6 +36,7 @@ import {
 	partitionExistingPaths,
 	resolveExplicitFindPatterns,
 	resolveToCwd,
+	runWithCredentialBoundary,
 	statSearchBase,
 } from "./path-utils";
 import {
@@ -169,12 +173,30 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 		onUpdate?: AgentToolUpdateCallback<FindToolDetails>,
 		_context?: AgentToolContext,
 	): Promise<AgentToolResult<FindToolDetails>> {
+		const boundary = this.session.credentialBoundary;
+		if (!boundary || getActiveCredentialBoundary()) {
+			return this.#execute(_toolCallId, params, signal, onUpdate, _context);
+		}
+		return runWithCredentialBoundary(boundary, () => this.#execute(_toolCallId, params, signal, onUpdate, _context));
+	}
+
+	async #execute(
+		_toolCallId: string,
+		params: z.infer<typeof findSchema>,
+		signal?: AbortSignal,
+		onUpdate?: AgentToolUpdateCallback<FindToolDetails>,
+		_context?: AgentToolContext,
+	): Promise<AgentToolResult<FindToolDetails>> {
 		const { paths, limit, hidden, gitignore, timeout } = params;
 
 		return untilAborted(signal, async () => {
+			const credentialBoundary = getActiveCredentialBoundary();
 			const formatScopePath = (targetPath: string): string => formatPathRelativeToCwd(targetPath, this.session.cwd);
+			const fetchEnabled = this.session.settings?.get("fetch.enabled") ?? true;
+			assertLocalOnlyReadPaths(paths, fetchEnabled);
 			validateFindPathInputs(paths);
 			const rawPatterns = paths.map(normalizeFindPathInput);
+			assertLocalOnlyReadPaths(rawPatterns, fetchEnabled);
 			const internalRouter = InternalUrlRouter.instance();
 			const normalizedPatterns: string[] = [];
 			for (const rawPattern of rawPatterns) {
@@ -187,6 +209,7 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 				}
 				const resource = await internalRouter.resolve(rawPattern, {
 					cwd: this.session.cwd,
+					settings: this.session.settings,
 					getArtifactsDir: this.session.getArtifactsDir,
 					mcpManager: this.session.getMcpManager?.(),
 					getAuthorizedArtifactsDirs: this.session.getAuthorizedArtifactsDirs,
@@ -196,9 +219,11 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 				}
 				normalizedPatterns.push(resource.sourcePath);
 			}
+			assertLocalOnlyReadPaths(normalizedPatterns, fetchEnabled);
 			if (normalizedPatterns.some(pattern => pattern.length === 0)) {
 				throw new ToolError("`paths` must contain non-empty globs or paths");
 			}
+			await assertLocalOnlyReadPathsResolved(normalizedPatterns, this.session.cwd, fetchEnabled);
 
 			// Tolerate missing entries in a multi-path call: skip ones whose base
 			// directory is gone, and only error if every entry is missing. Single
@@ -220,6 +245,7 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 			const hasGlob = multiPattern ? true : (parsedPattern?.hasGlob ?? false);
 			const globPattern = multiPattern?.globPattern ?? parsedPattern?.globPattern ?? "**/*";
 			const searchPath = resolveToCwd(multiPattern?.basePath ?? parsedPattern?.basePath ?? ".", this.session.cwd);
+			await assertLocalOnlyReadPathsResolved([searchPath], this.session.cwd, fetchEnabled);
 			await assertRealpathInsideActiveWorkspace(searchPath);
 			const scopePath = multiPattern?.scopePath ?? formatScopePath(searchPath);
 
@@ -317,7 +343,19 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 					ignore: ["**/node_modules/**", "**/.git/**"],
 					limit: effectiveLimit,
 				});
-				const relativized = results.map(p => formatMatchPath(p));
+				const filteredResults = credentialBoundary
+					? (
+							await Promise.all(
+								results.map(async candidate => {
+									const absolute = path.isAbsolute(candidate)
+										? candidate
+										: path.resolve(searchPath, candidate);
+									return (await credentialBoundary.isProtected(absolute)) ? undefined : candidate;
+								}),
+							)
+						).filter((candidate): candidate is string => candidate !== undefined)
+					: results;
+				const relativized = filteredResults.map(p => formatMatchPath(p));
 
 				return buildResult(relativized);
 			}
@@ -371,6 +409,8 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 			const onMatch = (err: Error | null, match: natives.GlobMatch | null) => {
 				if (err || terminal || combinedSignal.aborted || !match?.path) return;
 				if (skipSymlinks && match.fileType !== nativeBindings.FileType.File) return;
+				const absoluteMatchPath = path.isAbsolute(match.path) ? match.path : path.resolve(searchPath, match.path);
+				if (credentialBoundary?.isProtectedLexically(absoluteMatchPath)) return;
 				const relativePath = formatMatchPath(match.path, match.fileType);
 				retainUpdateMatch(relativePath, match.mtime ?? 0);
 				emitUpdate();
@@ -442,6 +482,10 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 			for (const match of matches) {
 				throwIfAborted(signal);
 				if (!match.path) {
+					continue;
+				}
+				const absoluteMatchPath = path.isAbsolute(match.path) ? match.path : path.resolve(searchPath, match.path);
+				if (credentialBoundary && (await credentialBoundary.isProtected(absoluteMatchPath))) {
 					continue;
 				}
 

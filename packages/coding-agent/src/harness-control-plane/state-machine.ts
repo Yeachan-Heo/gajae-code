@@ -31,14 +31,9 @@ export function canTransition(from: HarnessLifecycle, to: HarnessLifecycle): boo
 	return TRANSITIONS[from]?.includes(to) ?? false;
 }
 
-export function assertTransition(from: HarnessLifecycle, to: HarnessLifecycle): void {
-	if (from === to) return;
-	if (!canTransition(from, to)) {
-		throw new Error(`invalid_transition:${from}->${to}`);
-	}
-}
-
 export interface NextAllowedActionsOptions {
+	/** Restored commands awaiting terminal evidence or an unresolved dispatch fence. */
+	recoveryFence?: string | null;
 	/** Additional live-owner/RPC readiness gate for submit, e.g. rpc-not-idle. */
 	submitUnavailableReason?: string | null;
 }
@@ -80,14 +75,17 @@ export function nextAllowedActions(
 	add("start", false, "session-already-exists");
 
 	// `submit` is owner-routed: it requires a live owner, a submit-ready lifecycle,
-	// and (for owner-observed responses) an idle/routable RPC backend.
-	const submitReason = submitUnavailableReason(lifecycle, ownerLive, options.submitUnavailableReason ?? null);
+	// and (for owner-observed responses) an idle/routable RPC backend. An unresolved
+	// dispatch fence overrides every submit-readiness signal.
+	const submitReason =
+		options.recoveryFence ?? submitUnavailableReason(lifecycle, ownerLive, options.submitUnavailableReason ?? null);
 	add("submit", submitReason === null, submitReason ?? undefined);
 
 	// `recover` handles a dead/failed owner, so it is available without a live owner.
-	add("recover", !terminal, terminal ? `lifecycle-terminal:${lifecycle}` : undefined);
-	add("validate", !terminal, terminal ? `lifecycle-terminal:${lifecycle}` : undefined);
-	add("finalize", !terminal, terminal ? `lifecycle-terminal:${lifecycle}` : undefined);
+	const actionReason = terminal ? `lifecycle-terminal:${lifecycle}` : (options.recoveryFence ?? null);
+	add("recover", !actionReason, actionReason ?? undefined);
+	add("validate", !actionReason, actionReason ?? undefined);
+	add("finalize", !actionReason, actionReason ?? undefined);
 	add("retire", lifecycle !== "retired", lifecycle === "retired" ? "already-retired" : undefined);
 
 	return actions;

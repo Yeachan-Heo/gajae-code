@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { nativeProcessBindings } from "@gajae-code/utils/native-process";
 import { __setBinaryResolverForTests, __setExecutableIdentityResolverForTests } from "../src/gjc-runtime/psmux-detect";
 import type { ManagedTmuxLaunchProof } from "../src/gjc-runtime/tmux-sessions";
 import type { SpawnSubstrateLaunchSpec, SpawnSubstrateProof } from "../src/sdk/broker/spawn-authority";
@@ -9,6 +11,7 @@ import {
 	createSpawnSubstrateProvider,
 	type SpawnLifecycleProcess,
 	type SpawnSubstrateProviderDependencies,
+	signalExactHeadless,
 } from "../src/sdk/broker/spawn-substrate";
 
 const temporaryDirectories: string[] = [];
@@ -288,15 +291,17 @@ describe("lifecycle owner resolution", () => {
 		let status = "running";
 		const reference: SpawnLifecycleProcess = {
 			pid: 701,
-			incarnation: "darwin:701",
+			incarnation: "linux:701",
 			ppid: 1,
 			status: () => status,
 			children: () => [],
 		};
 		const provider = createSpawnSubstrateProvider(
 			managedDependencies({
+				platform: "linux",
 				selectMultiplexer: () => "none",
 				startHeadless: () => ({ pid: 701, terminate() {} }),
+				processIncarnation: () => "linux:701",
 				now: () => 0,
 				openLifecycleProcess: () => reference,
 			}),
@@ -305,7 +310,7 @@ describe("lifecycle owner resolution", () => {
 		if (!launched.ok) throw new Error("fixture launch failed");
 		expect(await provider.resolveLifecycleOwner(launched.proof, 125)).toEqual({
 			ok: true,
-			owner: { pid: 701, incarnation: "darwin:701" },
+			owner: { pid: 701, incarnation: "linux:701" },
 		});
 		status = "exited";
 		expect(await provider.resolveLifecycleOwner(launched.proof, 125)).toEqual({
@@ -359,6 +364,7 @@ describe("Broker spawn substrate provider", () => {
 			inheritedEnv: {
 				FOO_BAR: "retained",
 				"FOO-BAR": "dropped",
+				"ProgramFiles(x86)": "windows-only",
 				TOO_LARGE: "x".repeat(4097),
 			},
 			env: { CHILD_SETTING: "enabled" },
@@ -367,7 +373,72 @@ describe("Broker spawn substrate provider", () => {
 		expect(receivedEnvironment).toMatchObject({ FOO_BAR: "retained", CHILD_SETTING: "enabled" });
 		expect(receivedEnvironment?.["FOO-BAR"]).toBeUndefined();
 		expect(receivedEnvironment?.TOO_LARGE).toBeUndefined();
-		expect(drops).toEqual([["FOO-BAR", "TOO_LARGE"]]);
+		expect(receivedEnvironment?.["ProgramFiles(x86)"]).toBeUndefined();
+		expect(drops).toEqual([["FOO-BAR", "ProgramFiles(x86)", "TOO_LARGE"]]);
+	});
+
+	it("passes filtered inherited values, including PATH, into the managed pane launch with child precedence", async () => {
+		const specs: SpawnSubstrateLaunchSpec[] = [];
+		const provider = createSpawnSubstrateProvider(
+			managedDependencies({
+				launchManaged: spec => {
+					specs.push(spec);
+					return managedProof();
+				},
+				onInheritedEnvironmentDrop: () => {},
+			}),
+		);
+		expect(
+			await provider.launch({
+				...launchSpec(),
+				inheritedEnv: { PATH: "/inherited/bin", HOME: "/home/fixture", "BAD-NAME": "dropped" },
+				env: { CHILD_SETTING: "enabled" },
+			}),
+		).toEqual({ ok: true, proof: substrateProof() });
+		expect(specs[0]?.env).toEqual({
+			PATH: "/inherited/bin",
+			HOME: "/home/fixture",
+			CHILD_SETTING: "enabled",
+		});
+		expect(
+			await provider.launch({
+				...launchSpec(),
+				inheritedEnv: { PATH: "/inherited/bin", HOME: "/home/fixture" },
+				env: { PATH: "/child/bin" },
+			}),
+		).toMatchObject({ ok: true });
+		expect(specs[1]?.env).toEqual({ PATH: "/child/bin", HOME: "/home/fixture" });
+	});
+
+	it("allows ProgramFiles(x86) only as a bounded inherited Windows entry", async () => {
+		const key = "ProgramFiles(x86)";
+		const directory = "C:\\Program Files (x86)";
+		const environments: NodeJS.ProcessEnv[] = [];
+		const drops: string[][] = [];
+		const provider = createSpawnSubstrateProvider({
+			platform: "win32",
+			env: { [key]: directory, "ProgramFiles(x64)": "unsupported" },
+			onInheritedEnvironmentDrop: names => drops.push([...names]),
+			startHeadless: (_spec, environment) => {
+				environments.push(environment);
+				throw new Error("stop after capturing the launch environment");
+			},
+		});
+		const spec = { ...launchSpec("C:\\workspace"), env: { CHILD_SETTING: "enabled" } };
+		await provider.launch(spec);
+		for (const value of ["bad\0value", "x".repeat(4097)]) {
+			await provider.launch({ ...spec, inheritedEnv: { [key]: value } });
+		}
+		expect(await provider.launch({ ...spec, env: { [key]: directory } })).toMatchObject({
+			ok: false,
+			code: "substrate_proof_failed",
+		});
+		expect(environments).toEqual([
+			{ [key]: directory, CHILD_SETTING: "enabled" },
+			{ CHILD_SETTING: "enabled" },
+			{ CHILD_SETTING: "enabled" },
+		]);
+		expect(drops).toEqual([["ProgramFiles(x64)"], [key], [key]]);
 	});
 
 	it("launches tmux with the settings that verify and close use, and keeps them out of a headless session", async () => {
@@ -383,6 +454,7 @@ describe("Broker spawn substrate provider", () => {
 		let failLaunch = false;
 		const provider = createSpawnSubstrateProvider(
 			managedDependencies({
+				platform: "linux",
 				// The broker read these from the user's own files, so a session does not inherit them.
 				env: { ...settings, OWN_FILE_VALUE: "not-inherited" },
 				launchManaged: (_spec, environment) => {
@@ -523,7 +595,7 @@ describe("Broker spawn substrate provider", () => {
 
 	it.each([
 		["win32", true],
-		["darwin", false],
+		["linux", false],
 	] as const)("%s headless publication tolerates an unflushable directory handle: %p", async (platform, published) => {
 		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), `gjc-spawn-${platform}-dirsync-`));
 		temporaryDirectories.push(cwd);
@@ -562,6 +634,7 @@ describe("Broker spawn substrate provider", () => {
 				ok: false,
 				code: "substrate_proof_failed",
 				message: "The selected spawn substrate could not be proven exactly.",
+				cleanupUnproven: true,
 			});
 			expect(directoryOpens).toHaveLength(1);
 			expect(terminated).toBeTrue();
@@ -582,6 +655,7 @@ describe("Broker spawn substrate provider", () => {
 			ok: false,
 			code: "substrate_proof_failed",
 			message: "The selected spawn substrate could not be proven exactly.",
+			cleanupUnproven: true,
 		});
 		expect(terminated).toBeTrue();
 	});
@@ -603,6 +677,7 @@ describe("Broker spawn substrate provider", () => {
 			ok: false,
 			code: "substrate_proof_failed",
 			message: "tmux substrate launch failed: tag round-trip failed; tmux substrate cleanup could not be verified",
+			cleanupUnproven: true,
 		});
 		expect(headlessStarted).toBeFalse();
 	});
@@ -628,6 +703,7 @@ describe("Broker spawn substrate provider", () => {
 			code: "substrate_proof_failed",
 			message:
 				"tmux substrate launch failed: gjc_tmux_managed_launch_proof_failed_cleanup_failed; tmux substrate cleanup failed: gjc_tmux_managed_launch_proof_failed_cleanup_failed",
+			cleanupUnproven: true,
 		});
 		expect(headlessStarted).toBeFalse();
 	});
@@ -638,7 +714,8 @@ describe("Broker spawn substrate provider", () => {
 		let headlessStarted = false;
 		const provider = createSpawnSubstrateProvider(
 			managedDependencies({
-				processIncarnation: pid => (pid === 701 ? undefined : `darwin:${pid}`),
+				platform: "linux",
+				processIncarnation: pid => (pid === 701 ? undefined : `linux:${pid}`),
 				startHeadless: () => {
 					headlessStarted = true;
 					return { pid: 999, terminate() {} };
@@ -671,6 +748,7 @@ describe("Broker spawn substrate provider", () => {
 			code: "substrate_proof_failed",
 			message:
 				"tmux substrate launch failed: exact substrate proof failed; tmux substrate cleanup failed: managed child remained live",
+			cleanupUnproven: true,
 		});
 		expect(headlessStarted).toBeFalse();
 	});
@@ -720,10 +798,10 @@ describe("Broker spawn substrate provider", () => {
 		temporaryDirectories.push(cwd);
 		let terminated = false;
 		const provider = createSpawnSubstrateProvider({
-			platform: "darwin",
+			platform: "linux",
 			selectMultiplexer: () => "none",
 			startHeadless: () => ({ pid: 991, terminate: () => (terminated = true) }),
-			processIncarnation: () => "darwin:991",
+			processIncarnation: () => "linux:991",
 		});
 		const result = await provider.launch({
 			...launchSpec(cwd),
@@ -735,7 +813,7 @@ describe("Broker spawn substrate provider", () => {
 		expect(result.proof).toMatchObject({
 			substrateKind: "headless",
 			pid: 991,
-			processIncarnation: "darwin:991",
+			processIncarnation: "linux:991",
 		});
 		const stateFile = result.proof.stateFileProof?.stateFile;
 		expect(typeof stateFile).toBe("string");
@@ -745,15 +823,184 @@ describe("Broker spawn substrate provider", () => {
 		expect(terminated).toBeFalse();
 	});
 
+	it("proves an unproved launch absent and returns the exact persisted launch proof", async () => {
+		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-spawn-substrate-cwd-"));
+		const launchStateRoot = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-spawn-launch-state-"));
+		temporaryDirectories.push(cwd, launchStateRoot);
+		const provider = createSpawnSubstrateProvider({
+			platform: "linux",
+			selectMultiplexer: () => "none",
+			startHeadless: () => ({ pid: 995, terminate() {} }),
+			processIncarnation: () => "linux:995",
+			launchStateRoot,
+		});
+		expect(await provider.recoverLaunch!({ childSessionId: "absent-child", cwd })).toEqual({ kind: "absent" });
+		const launched = await provider.launch({ ...launchSpec(cwd), childSessionId: "launched-child" });
+		expect(launched.ok).toBeTrue();
+		if (!launched.ok) throw new Error("headless substrate did not launch");
+		expect(await provider.recoverLaunch!({ childSessionId: "launched-child", cwd })).toEqual({
+			kind: "found",
+			proof: launched.proof,
+		});
+
+		const interrupted = createSpawnSubstrateProvider({
+			platform: "linux",
+			selectMultiplexer: () => "none",
+			startHeadless: () => {
+				throw new Error("launch interrupted before process start");
+			},
+			processIncarnation: () => "linux:996",
+			launchStateRoot,
+		});
+		const failed = await interrupted.launch({ ...launchSpec(cwd), childSessionId: "pending-child" });
+		expect(failed.ok).toBeFalse();
+		expect(await interrupted.recoverLaunch!({ childSessionId: "pending-child", cwd })).toEqual({ kind: "absent" });
+		const pendingRecoveryDirectory = path.join(
+			launchStateRoot,
+			"sdk",
+			"spawn-launches",
+			createHash("sha256").update("pending-child", "utf8").digest("hex"),
+		);
+		await expect(fs.stat(pendingRecoveryDirectory)).rejects.toMatchObject({ code: "ENOENT" });
+	});
+
+	it("reclaims only proven pre-dispatch launch markers and keeps ambiguous markers uncertain", async () => {
+		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-spawn-substrate-cwd-"));
+		const launchStateRoot = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-spawn-launch-state-"));
+		temporaryDirectories.push(cwd, launchStateRoot);
+		const provider = createSpawnSubstrateProvider({
+			platform: "linux",
+			selectMultiplexer: () => "none",
+			launchStateRoot,
+		});
+		const writeMarker = async (childSessionId: string, name: string, value: unknown) => {
+			const directory = path.join(
+				launchStateRoot,
+				"sdk",
+				"spawn-launches",
+				createHash("sha256").update(childSessionId, "utf8").digest("hex"),
+			);
+			await fs.mkdir(directory, { recursive: true });
+			await fs.writeFile(path.join(directory, name), `${JSON.stringify(value)}\n`);
+		};
+
+		await writeMarker("pre-dispatch-child", "pending.json", {
+			version: 2,
+			phase: "pre_dispatch",
+			childSessionId: "pre-dispatch-child",
+		});
+		expect(await provider.recoverLaunch!({ childSessionId: "pre-dispatch-child", cwd })).toEqual({
+			kind: "absent",
+		});
+
+		await writeMarker("legacy-pending-child", "pending.json", {
+			version: 1,
+			childSessionId: "legacy-pending-child",
+		});
+		expect(await provider.recoverLaunch!({ childSessionId: "legacy-pending-child", cwd })).toEqual({
+			kind: "uncertain",
+		});
+
+		await writeMarker("dispatched-child", "pending.json", {
+			version: 2,
+			phase: "pre_dispatch",
+			childSessionId: "dispatched-child",
+		});
+		await writeMarker("dispatched-child", "dispatched.json", {
+			version: 1,
+			childSessionId: "dispatched-child",
+		});
+		expect(await provider.recoverLaunch!({ childSessionId: "dispatched-child", cwd })).toEqual({
+			kind: "uncertain",
+		});
+	});
+
+	it("recovers a pre-proof headless launch from the child's exact lifecycle identity", async () => {
+		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-spawn-lifecycle-identity-"));
+		const launchStateRoot = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-spawn-lifecycle-state-"));
+		temporaryDirectories.push(cwd, launchStateRoot);
+		const childSessionId = "recovered-child";
+		let incarnation: string | undefined = "linux:1201";
+		const provider = createSpawnSubstrateProvider({
+			platform: "linux",
+			selectMultiplexer: () => "none",
+			launchStateRoot,
+			processIncarnation: pid => (pid === 1201 ? incarnation : undefined),
+			isProcessGone: pid => pid === 1201 && incarnation === undefined,
+			signalHeadless: () => {
+				incarnation = undefined;
+				return true;
+			},
+			sleep: async () => {},
+		});
+		const recoveryDirectory = path.join(
+			launchStateRoot,
+			"sdk",
+			"spawn-launches",
+			createHash("sha256").update(childSessionId, "utf8").digest("hex"),
+		);
+		await fs.mkdir(recoveryDirectory, { recursive: true });
+		await fs.writeFile(
+			path.join(recoveryDirectory, "pending.json"),
+			`${JSON.stringify({ version: 2, phase: "pre_dispatch", childSessionId })}\n`,
+		);
+		await fs.writeFile(
+			path.join(recoveryDirectory, "dispatched.json"),
+			`${JSON.stringify({ version: 1, childSessionId })}\n`,
+		);
+		expect(await provider.recoverLaunch!({ childSessionId, cwd })).toEqual({ kind: "uncertain" });
+
+		const lifecycleDirectory = path.join(cwd, ".gjc", "state", "sdk");
+		await fs.mkdir(lifecycleDirectory, { recursive: true });
+		const readyPath = path.join(lifecycleDirectory, `${childSessionId}.lifecycle.ready.json`);
+		await fs.writeFile(
+			readyPath,
+			`${JSON.stringify({ pid: 1201, effectMarker: "effect-identity", incarnation: "linux:1201" })}\n`,
+		);
+		const recovered = await provider.recoverLaunch!({ childSessionId, cwd });
+		expect(recovered).toEqual({
+			kind: "found",
+			proof: {
+				substrateKind: "headless",
+				providerIdentity: "lifecycle:1201:linux:1201",
+				pid: 1201,
+				processIncarnation: "linux:1201",
+				stateFileProof: { stateFile: readyPath, childSessionId },
+			},
+		});
+		if (recovered.kind !== "found") throw new Error("expected lifecycle launch proof");
+		expect(await provider.verify(recovered.proof)).toBe("verified");
+		expect(await provider.close(recovered.proof)).toEqual({ ok: true });
+		expect(await provider.verify(recovered.proof)).toBe("gone");
+	});
+
+	it("requires a viable managed substrate on Darwin and allows headless elsewhere", () => {
+		const unavailable = createSpawnSubstrateProvider({
+			platform: "darwin",
+			selectMultiplexer: () => "none",
+		});
+		expect(unavailable.availability?.()).toMatchObject({ ok: false, code: "substrate_unavailable" });
+		const available = createSpawnSubstrateProvider({
+			platform: "darwin",
+			selectMultiplexer: () => "tmux",
+		});
+		expect(available.availability?.()).toEqual({ ok: true });
+		const linux = createSpawnSubstrateProvider({
+			platform: "linux",
+			selectMultiplexer: () => "none",
+		});
+		expect(linux.availability?.()).toEqual({ ok: true });
+	});
+
 	it("returns gone only after the durable headless proof matches an absent process", async () => {
 		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-spawn-substrate-"));
 		temporaryDirectories.push(cwd);
 		let live = true;
 		const provider = createSpawnSubstrateProvider({
-			platform: "darwin",
+			platform: "linux",
 			selectMultiplexer: () => "none",
 			startHeadless: () => ({ pid: 992, terminate() {} }),
-			processIncarnation: () => (live ? "darwin:992" : undefined),
+			processIncarnation: () => (live ? "linux:992" : undefined),
 			isProcessGone: () => true,
 		});
 		const launched = await provider.launch(launchSpec(cwd));
@@ -764,6 +1011,55 @@ describe("Broker spawn substrate provider", () => {
 		expect(await provider.close(launched.proof)).toEqual({ ok: false, code: "substrate_gone" });
 	});
 
+	it("rejects a Darwin headless launch before dispatch and clears the pending marker", async () => {
+		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-spawn-substrate-"));
+		const launchStateRoot = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-spawn-launch-state-"));
+		temporaryDirectories.push(cwd, launchStateRoot);
+		let starts = 0;
+		const provider = createSpawnSubstrateProvider({
+			platform: "darwin",
+			selectMultiplexer: () => "none",
+			startHeadless: () => {
+				starts++;
+				return { pid: 997, terminate() {} };
+			},
+			processIncarnation: () => "darwin:997",
+			launchStateRoot,
+		});
+		const result = await provider.launch({ ...launchSpec(cwd), childSessionId: "darwin-headless" });
+		expect(result).toMatchObject({ ok: false, code: "substrate_unavailable" });
+		expect(starts).toBe(0);
+		expect(await provider.recoverLaunch!({ childSessionId: "darwin-headless", cwd })).toEqual({ kind: "absent" });
+
+		const fallback = createSpawnSubstrateProvider({
+			platform: "darwin",
+			selectMultiplexer: () => "tmux",
+			launchManaged: () => {
+				throw new Error("planned_spawn_failed");
+			},
+			startHeadless: () => {
+				starts++;
+				return { pid: 998, terminate() {} };
+			},
+			processIncarnation: () => "darwin:998",
+		});
+		const fallbackResult = await fallback.launch(launchSpec(cwd));
+		expect(fallbackResult.ok).toBeFalse();
+		expect(starts).toBe(0);
+	});
+
+	it("fails closed for a Darwin headless process with no atomic identity-bound signal", async () => {
+		const child = Bun.spawn(["sleep", "30"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+		try {
+			const reference = nativeProcessBindings().Process.fromPid(child.pid);
+			expect(reference).not.toBeNull();
+			expect(signalExactHeadless(child.pid, reference!.incarnation, "darwin", "SIGTERM")).toBe(false);
+		} finally {
+			child.kill();
+			await child.exited;
+		}
+	});
+
 	it("leaves a SIGTERM-trapping headless incarnation pending until its exit is observed", async () => {
 		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-spawn-substrate-"));
 		temporaryDirectories.push(cwd);
@@ -771,10 +1067,10 @@ describe("Broker spawn substrate provider", () => {
 		let killTerminates = false;
 		const signals: Array<"SIGTERM" | "SIGKILL"> = [];
 		const provider = createSpawnSubstrateProvider({
-			platform: "darwin",
+			platform: "linux",
 			selectMultiplexer: () => "none",
 			startHeadless: () => ({ pid: 993, terminate() {} }),
-			processIncarnation: () => (live ? "darwin:993" : undefined),
+			processIncarnation: () => (live ? "linux:993" : undefined),
 			isProcessGone: () => !live,
 			signalHeadless: (_pid, _incarnation, _platform, signal) => {
 				signals.push(signal);
@@ -802,10 +1098,10 @@ describe("Broker spawn substrate provider", () => {
 		let live = true;
 		let stateFile: string | undefined;
 		const provider = createSpawnSubstrateProvider({
-			platform: "darwin",
+			platform: "linux",
 			selectMultiplexer: () => "none",
 			startHeadless: () => ({ pid: 994, terminate() {} }),
-			processIncarnation: () => (live ? "darwin:994" : undefined),
+			processIncarnation: () => (live ? "linux:994" : undefined),
 			isProcessGone: () => !live,
 			signalHeadless: () => {
 				live = false;

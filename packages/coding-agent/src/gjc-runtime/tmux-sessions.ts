@@ -3,11 +3,12 @@ import * as crypto from "node:crypto";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { type Process, verifyOwnerOnlyPathSecurity } from "@gajae-code/natives";
+import type { Process } from "@gajae-code/natives";
+import * as piNatives from "@gajae-code/natives";
 import { startupProjectEnvSnapshot } from "@gajae-code/utils/env";
 import { canonicalEnvKey, type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { nativeProcessBindings } from "@gajae-code/utils/native-process";
-import { hasMacOSMallocEnv, macOSMallocEnvUnsetArgs } from "../cli/malloc-env-guard";
+import { hasMacOSMallocEnv } from "../cli/malloc-env-guard";
 import { observeProcessIncarnation, type ProcessIncarnationObservation } from "../sdk/broker/process-incarnation";
 import {
 	managedDirectoryRoot,
@@ -153,7 +154,9 @@ function managedOwnerSupervisorArgv(platform: NodeJS.Platform): string[] {
 	// The macOS pane process must stay the pinned supervisor PID. Bun's cwd `.env`
 	// autoload could reintroduce the malloc variables the pane scrubs and make the
 	// CLI malloc guard re-exec below the pane PID; a compiled binary never loads it.
-	return platform === "darwin" ? [process.execPath, "--no-env-file", entry] : [process.execPath, entry];
+	return platform === "darwin"
+		? [process.execPath, "--config=/dev/null", "--no-env-file", entry]
+		: [process.execPath, entry];
 }
 
 function validManagedLaunchSpec(spec: ManagedTmuxLaunchSpec, platform: NodeJS.Platform): boolean {
@@ -788,16 +791,6 @@ export function listTmuxSessionsForGc(env: NodeJS.ProcessEnv = process.env): Gjc
 	return { tagged, untagged };
 }
 
-export function findGjcTmuxSessionByBranch(
-	branch: string,
-	env: NodeJS.ProcessEnv = process.env,
-	project?: string | null,
-): GjcTmuxSessionStatus | undefined {
-	return listGjcTmuxSessions(env).find(
-		session => session.branch === branch && (!project || session.project === project),
-	);
-}
-
 export function findGjcTmuxSessionByName(
 	sessionName: string,
 	env: NodeJS.ProcessEnv = process.env,
@@ -1035,11 +1028,14 @@ export function createGjcTmuxSession(
 				})
 			: (() => {
 					// The pane process must stay the exact supervisor; never let the CLI malloc
-					// guard re-exec it below the pane PID.
-					const unsetArgs = launch && platform === "darwin" ? `${macOSMallocEnvUnsetArgs().join(" ")} ` : "";
-					return `exec env ${unsetArgs}${Object.entries(childEnvironment)
+					// guard re-exec it below the pane PID. Hosted children launch with a clean
+					// environment so unrelated variables retained by a shared tmux server cannot
+					// leak past the broker's inherited-environment allowlist.
+					const scrubMacOSMalloc = launch && platform === "darwin";
+					const envPrefix = launch ? "exec env -i " : "exec env ";
+					return `${envPrefix}${Object.entries(childEnvironment)
 						// An explicit spawn override must not re-add what the scrub removed.
-						.filter(([name]) => !unsetArgs || !hasMacOSMallocEnv({ [name]: "" }))
+						.filter(([name]) => !scrubMacOSMalloc || !hasMacOSMallocEnv({ [name]: "" }))
 						.map(([name, value]) => `${name}=${shellQuote(value)}`)
 						.join(" ")} ${invocation.map(shellQuote).join(" ")}`;
 				})();
@@ -1320,6 +1316,49 @@ function cleanupCreatedManagedGjcTmuxSession(
 		session.ownerGeneration,
 		proof?.psmuxIncarnation ?? session.psmuxIncarnation,
 	);
+}
+
+/**
+ * Finds the exact managed launch proof for a Broker child session id. Used only
+ * for crash recovery when the Broker crashed before persisting the proof; throws
+ * when the matching session cannot be proven exactly.
+ */
+export function findManagedGjcTmuxLaunchProofBySessionId(
+	sessionId: string,
+	env: NodeJS.ProcessEnv = process.env,
+): ManagedTmuxLaunchProof | "ambiguous" | undefined {
+	const sessions = listGjcTmuxSessions(env).filter(session => session.sessionId === sessionId);
+	if (sessions.length === 0) return undefined;
+	if (sessions.length > 1) return "ambiguous";
+	const session = sessions[0]!;
+	const sessionEnv =
+		effectiveSessionEnvironments.get(session) ?? environmentForProviderAuthority(env, session.providerAuthority);
+	const identity = proveGjcTmuxSessionMutationTarget(session.name, sessionEnv, session.providerAuthority);
+	if (
+		!session.nativeSessionId ||
+		session.nativeSessionId !== identity.nativeSessionId ||
+		!session.ownerGeneration ||
+		!session.sessionStateFile ||
+		session.panePids.length !== 1
+	)
+		throw new Error("gjc_tmux_managed_launch_proof_unavailable");
+	const proof: ManagedTmuxLaunchProof = {
+		name: session.name,
+		nativeSessionId: identity.nativeSessionId,
+		serverPid: identity.serverPid,
+		serverStartTime: identity.serverStartTime,
+		ownerGeneration: session.ownerGeneration,
+		sessionId,
+		sessionStateFile: session.sessionStateFile,
+		pid: session.panePids[0]!,
+		providerIdentity: providerIdentity(
+			session.providerAuthority ?? resolveGjcTmuxProviderContext({ env: sessionEnv }),
+		),
+		psmuxIncarnation: identity.psmuxIncarnation,
+	};
+	if (verifyManagedGjcTmuxSession(proof, sessionEnv) !== "verified")
+		throw new Error("gjc_tmux_managed_launch_proof_mismatch");
+	return proof;
 }
 
 /** Launches one Broker-owned child through the managed owner path and returns only re-proof inputs. */
@@ -2103,7 +2142,8 @@ function proveCooperativeSupervisorBinding(identity: ExactOwnerIdentity): Manage
 	// The generation's own index names its one binding, so retained history of
 	// earlier generations in the shared lifecycle root never bounds discovery.
 	const paths = lifecyclePaths(identity.stateDir, identity.sessionId, identity.generation);
-	if (!verifyOwnerOnlyPathSecurity(paths.root, "directory").ok) throw new Error("managed_owner_binding_untrusted");
+	if (!piNatives.verifyOwnerOnlyPathSecurity(paths.root, "directory").ok)
+		throw new Error("managed_owner_binding_untrusted");
 	try {
 		fsSync.lstatSync(paths.supervisorIndexFile);
 	} catch (error) {

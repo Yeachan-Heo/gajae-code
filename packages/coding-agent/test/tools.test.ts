@@ -9,6 +9,7 @@ import { getBundledModel } from "@gajae-code/ai";
 import { AsyncJobManager } from "@gajae-code/coding-agent/async";
 import { DEFAULT_BASH_INTERCEPTOR_RULES, Settings } from "@gajae-code/coding-agent/config/settings";
 import { EditTool } from "@gajae-code/coding-agent/edit";
+import * as bashExecutor from "@gajae-code/coding-agent/exec/bash-executor";
 import { type CreateAgentSessionResult, createAgentSession } from "@gajae-code/coding-agent/sdk";
 import { saveAgentBashOriginalArtifact } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
@@ -2208,6 +2209,160 @@ function b() {
 			expect(artifact).toContain("HEAD");
 			expect(hasInteriorMiddleLine(artifact)).toBe(true);
 		});
+
+		for (const mode of ["foreground", "folded", "async"] as const) {
+			for (const status of ["completed", "failed"] as const) {
+				it(`settles a ${status} ${mode} bash job while its final observer is pending`, async () => {
+					const deliveries: string[] = [];
+					const manager = new AsyncJobManager({
+						maxRunningJobs: 1,
+						onJobComplete: (_id, text) => {
+							deliveries.push(text);
+						},
+					});
+					AsyncJobManager.setInstance(manager);
+					const observer = Promise.withResolvers<void>();
+					const updates: Array<{ text: string; state?: string; hadCapacity: boolean }> = [];
+					try {
+						const tool = new BashTool(
+							createTestToolSession(
+								testDir,
+								Settings.isolated({ "async.enabled": true, "bash.autoBackground.enabled": false }),
+								{
+									registerForegroundFoldParticipant: adapter => {
+										if (mode === "folded") foldViaAdapter(adapter);
+										return () => {};
+									},
+								},
+							),
+						);
+						// Silent commands produce only the final update, including in the foreground.
+						const execution = tool.execute(
+							"pending-observer",
+							{ command: status === "completed" ? "true" : "exit 7", async: mode === "async" },
+							undefined,
+							update => {
+								updates.push({
+									text: getTextOutput(update),
+									state: update.details?.async?.state,
+									hadCapacity: manager.hasCapacity(),
+								});
+								return observer.promise;
+							},
+						);
+						const expected = status === "completed" ? "(no output)" : "Command exited with code 7";
+						if (mode === "foreground" && status === "failed") {
+							await expect(execution).rejects.toThrow(expected);
+						} else {
+							const result = await execution;
+							if (mode === "foreground") expect(getTextOutput(result)).toContain(expected);
+							else expect(result.details?.async?.state).toBe("running");
+						}
+						const id = manager.getJobsSnapshot().jobs[0]?.id;
+						const job = id && manager.getJob(id);
+						if (!job) throw new Error("expected a managed bash job");
+						const settled = await Promise.race([job.promise.then(() => true), Bun.sleep(2000).then(() => false)]);
+						expect(settled).toBe(true);
+						expect(job.status).toBe(status);
+						expect(manager.hasCapacity()).toBe(true);
+						expect(updates).toEqual([
+							{
+								text: expect.stringContaining(expected),
+								state: mode === "foreground" ? undefined : status,
+								hadCapacity: false,
+							},
+						]);
+						await manager.drainDeliveries({ timeoutMs: 1000 });
+						expect(deliveries).toEqual(mode === "foreground" ? [] : [expect.stringContaining(expected)]);
+					} finally {
+						// A late rejection must still be handled by the manager's progress wrapper.
+						if (updates.length) observer.reject(new Error("observer disconnected"));
+						else observer.resolve();
+						await manager.dispose();
+					}
+				});
+			}
+		}
+
+		for (const winner of ["chord", "timer", "completion", "abort"] as const) {
+			for (const exitCode of [0, 7]) {
+				it(`delivers exactly once when ${winner} wins the managed bash race (exit ${exitCode})`, async () => {
+					const deliveries: string[] = [];
+					const manager = new AsyncJobManager({
+						onJobComplete: (_id, text) => {
+							deliveries.push(text);
+						},
+					});
+					const controller = new AbortController();
+					const registered = Promise.withResolvers<FoldAdapter>();
+					const timerRequested = Promise.withResolvers<void>();
+					const timerResponse = Promise.withResolvers<boolean>();
+					const command = Promise.withResolvers<bashExecutor.BashResult>();
+					const started = Promise.withResolvers<void>();
+					const spy = vi.spyOn(bashExecutor, "executeBash").mockImplementation(() => {
+						started.resolve();
+						return command.promise;
+					});
+					try {
+						const tool = new BashTool(
+							createTestToolSession(
+								testDir,
+								Settings.isolated({
+									"bash.autoBackground.enabled": winner === "timer",
+									"bash.autoBackground.thresholdMs": 10,
+								}),
+								{
+									getAsyncJobManager: () => manager,
+									registerForegroundFoldParticipant: adapter => {
+										registered.resolve(adapter);
+										return () => {};
+									},
+									requestForegroundBashBackground: () => {
+										timerRequested.resolve();
+										return timerResponse.promise;
+									},
+								},
+							),
+						);
+						const execution = tool.execute("fold-race", { command: "true" }, controller.signal);
+						const adapter = await registered.promise;
+						await started.promise;
+						// Queue the winning callback immediately before the executor continuation,
+						// with no yield for a derived promise or the foreground waiter to resume.
+						if (winner === "timer") {
+							await timerRequested.promise;
+							timerResponse.resolve(false);
+						} else if (winner === "chord") queueMicrotask(() => foldViaAdapter(adapter));
+						else if (winner === "abort") queueMicrotask(() => controller.abort());
+						command.resolve({
+							output: "",
+							exitCode,
+							cancelled: false,
+							truncated: false,
+							totalBytes: 0,
+							totalLines: 0,
+							outputBytes: 0,
+							outputLines: 0,
+						});
+						if (winner === "completion" || winner === "abort") queueMicrotask(() => foldViaAdapter(adapter));
+						const expected = exitCode ? "Command exited with code 7" : "(no output)";
+						const folded = winner === "chord" || winner === "timer";
+						if (folded) expect((await execution).details?.async?.state).toBe("running");
+						else if (winner === "abort") await expect(execution).rejects.toThrow(/abort/i);
+						else if (exitCode) await expect(execution).rejects.toThrow(expected);
+						else expect(getTextOutput(await execution)).toContain(expected);
+						const job = manager.getJob(adapter.jobId);
+						if (!job) throw new Error("expected managed job");
+						await job.promise;
+						await manager.drainDeliveries({ timeoutMs: 1000 });
+						expect(deliveries).toEqual(folded ? [expect.stringContaining(expected)] : []);
+					} finally {
+						spy.mockRestore();
+						await manager.dispose();
+					}
+				});
+			}
+		}
 
 		it("should keep short commands inline when auto-background is enabled", async () => {
 			const deliveries: string[] = [];

@@ -53,13 +53,16 @@ pub struct NotificationEndpoint {
 pub struct ReplyEvent {
 	/// The transient action/presentation id being answered. This is not the
 	/// durable workflow gate id.
-	pub id:               String,
+	pub id:                   String,
 	/// JSON-encoded `ReplyAnswer` (number, string, or `{selected,custom}`).
-	pub answer_json:      String,
+	pub answer_json:          String,
 	/// Optional idempotency key supplied by the client.
-	pub idempotency_key:  Option<String>,
+	pub idempotency_key:      Option<String>,
 	/// One-shot receipt binding this callback to the atomically claimed reply.
-	pub reply_receipt_id: String,
+	pub reply_receipt_id:     String,
+	/// True only when the claiming connection supplied server-verified provider
+	/// provenance for human-blocked replies.
+	pub provider_human_reply: bool,
 }
 
 /// Opaque in-process presentation capability.
@@ -300,6 +303,28 @@ impl NotificationServer {
 		*self.on_connection_close.lock() = Some(callback);
 	}
 
+	/// Configure provider credentials accepted as server-side proof of provider
+	/// provenance for human-blocked ask replies. May be called before or after
+	/// [`Self::start`]; replacing credentials clears provenance on connections
+	/// attested with a removed credential.
+	#[napi]
+	pub fn configure_provider_human_reply_credentials(
+		&self,
+		credentials: Vec<String>,
+	) -> Result<()> {
+		let handle = self.handle.lock().clone();
+		if let Some(handle) = handle {
+			handle.set_provider_human_reply_credentials(credentials);
+			return Ok(());
+		}
+		let mut guard = self.config.lock();
+		let config = guard
+			.as_mut()
+			.ok_or_else(|| Error::from_reason("notification server already started"))?;
+		config.set_provider_human_reply_credentials(credentials);
+		Ok(())
+	}
+
 	/// Bind the loopback endpoint and start serving. Resolves with the bound
 	/// endpoint info once the socket is bound.
 	///
@@ -339,11 +364,12 @@ impl NotificationServer {
 			let task = napi::tokio::task::spawn_blocking(move || {
 				while let Some(reply) = rx.blocking_recv() {
 					let event = ReplyEvent {
-						id:               reply.reply.id,
-						answer_json:      serde_json::to_string(&reply.reply.answer)
+						id:                   reply.reply.id,
+						answer_json:          serde_json::to_string(&reply.reply.answer)
 							.unwrap_or_else(|_| "null".to_owned()),
-						idempotency_key:  reply.reply.idempotency_key,
-						reply_receipt_id: reply.reply_receipt_id,
+						idempotency_key:      reply.reply.idempotency_key,
+						reply_receipt_id:     reply.reply_receipt_id,
+						provider_human_reply: reply.provider_human_reply,
 					};
 					if tsfn.call(Ok(event), ThreadsafeFunctionCallMode::Blocking) != napi::Status::Ok {
 						break;
@@ -521,6 +547,17 @@ impl NotificationServer {
 		Ok(())
 	}
 
+	fn parse_requires_provider_human_reply(needed_json: &str) -> bool {
+		serde_json::from_str::<serde_json::Value>(needed_json)
+			.ok()
+			.and_then(|value| {
+				value
+					.get("requiresProviderHumanReply")
+					.and_then(serde_json::Value::as_bool)
+			})
+			.unwrap_or(false)
+	}
+
 	/// Register an ask and return an opaque in-process capability. Pass it
 	/// unchanged to [`Self::retire_if_unclaimed`]; do not construct, persist,
 	/// inspect, or treat it as workflow-gate authority. A supplied
@@ -534,6 +571,7 @@ impl NotificationServer {
 	) -> Result<PresentationLease> {
 		let workflow = decode_workflow_gate_action_needed(&needed_json)
 			.map_err(|e| Error::from_reason(format!("invalid arbitrated ActionNeeded: {e}")))?;
+		let requires_provider_human_reply = Self::parse_requires_provider_human_reply(&needed_json);
 		let handle = self.handle()?;
 		let mut arbitrated_presentation = self.arbitrated_presentation.lock();
 		if is_current_arbitrated_presentation(
@@ -547,11 +585,20 @@ impl NotificationServer {
 		}
 		if let Some(workflow) = workflow {
 			handle
-				.register_workflow_gate_ask(workflow.action, workflow.workflow_gate_id, repliable)
+				.register_workflow_gate_ask_with_provider_human_reply(
+					workflow.action,
+					workflow.workflow_gate_id,
+					repliable,
+					requires_provider_human_reply,
+				)
 				.map_err(|error| Error::from_reason(error.to_string()))?;
 		} else {
 			handle
-				.try_register_ask(parse_needed(&needed_json)?, repliable)
+				.try_register_ask_with_provider_human_reply(
+					parse_needed(&needed_json)?,
+					repliable,
+					requires_provider_human_reply,
+				)
 				.map_err(|error| Error::from_reason(error.to_string()))?;
 		}
 		let identity = handle.current_identity();

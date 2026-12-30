@@ -38,6 +38,8 @@ pub mod doctor_link;
 
 pub mod edit;
 pub mod fd;
+#[cfg(unix)]
+pub(crate) mod file_acl;
 pub mod file_lock;
 pub mod fs_cache;
 pub mod glob;
@@ -66,6 +68,8 @@ pub mod prof;
 pub mod ps;
 pub mod pty;
 pub mod recovery_fs;
+pub mod registry_verify;
+pub mod resident_cache;
 pub mod shell;
 pub mod summary;
 pub mod task;
@@ -291,15 +295,23 @@ pub const fn pi_natives_version_sentinel() {}
 /// Publish-result wire-contract sentinel.
 ///
 /// The loader requires this in addition to the release sentinel, so a
-/// same-version modern artifact built before the retained-publish contract
-/// cannot be selected over a compatible baseline.
-#[napi(js_name = "__piNativesPublishOutcomeV1")]
+/// same-version addon cannot rename a file before the caller discovers that
+/// it ignores the expected source or lacks a terminal replacement receipt.
+#[napi(js_name = "__piNativesPublishOutcomeV3")]
 pub const fn pi_natives_publish_outcome_sentinel() {}
 
 /// Distinguishes mark-before-remove pruning from the same-signature one-pass
 /// API.
 #[napi(js_name = "__piNativesTwoPassPruneV1")]
 pub const fn pi_natives_two_pass_prune_sentinel() {}
+
+/// Confined filesystem capability sentinel.
+///
+/// The loader and embedder require this sentinel so a same-version artifact
+/// whose confined writes publish without the exclusive or exchange rename
+/// fails closed.
+#[napi(js_name = "__piNativesConfinedFsV1")]
+pub const fn pi_natives_confined_fs_sentinel() {}
 
 /// Returns the operating system's canonical path for the running executable.
 /// Unlike argv, this is not supplied by the process caller.

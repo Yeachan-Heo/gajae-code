@@ -2,6 +2,12 @@ import { logger } from "@gajae-code/utils";
 import { AUTOROUTING_INACTIVE_WARNING } from "../../config/autorouting-contract";
 import { isFileLockAcquireTimeout } from "../../config/file-lock";
 import { findOperatorMessage } from "../../session/operator-error-message";
+import type { ParentCapabilityAnswer, ParentCapabilityChallenge } from "../broker/parent-capability";
+import {
+	INHERITED_CONTEXT_INSTALL_V2,
+	type InheritedContextGate,
+	SCOPED_SEED_ABORT_OPERATION,
+} from "../inherited-context";
 import {
 	EXECUTION_APPROVAL_PROOF_FIELD,
 	markVerifiedExecutionApproval,
@@ -106,6 +112,14 @@ export interface SessionSdkHostOptions extends HostEndpointAdapters {
 	onReverseCancel?: (requestId: string, reason: "provider_disconnected" | "lease_released") => void;
 	/** Best-effort capabilities mirrored from the native transport for out-of-band consumers. */
 	connectionCapabilities?: (connectionId: string) => ReadonlySet<string> | undefined;
+	/** Replay-delivery gate for connections whose host-local notification consent is revoked. */
+	connectionEventBlocked?: (connectionId: string, kind: string) => boolean;
+	/**
+	 * Post-handler directed query-response gate. Re-checked after an admitted
+	 * query resolves so a notification adapter whose consent is revoked in flight
+	 * receives a rejection instead of the stale result.
+	 */
+	connectionQueryResponseBlocked?: (connectionId: string) => boolean;
 	/** Readiness publication mode; defaults to the stock immediate contract. */
 	readiness?: SessionReadinessMode;
 	/**
@@ -134,6 +148,11 @@ export interface SessionSdkHostOptions extends HostEndpointAdapters {
 		nonce: string;
 		attestationEpoch: string;
 	};
+	/** Trusted parent enrollment only; private frames never enter request observers or replay. */
+	parentCapabilityVerify?: (frame: ParentCapabilityChallenge) => Promise<ParentCapabilityAnswer>;
+	inheritedContext?: InheritedContextGate;
+	/** Session-owned atomic compare-and-cancel seam; not exposed through public control dispatch. */
+	abortInheritedSeed?: (expectedSdkRunToken: string) => boolean;
 }
 
 /** Shared by the replay filter and transport live broadcasts: a connection
@@ -171,7 +190,60 @@ export const EXECUTION_APPROVAL_RESPONDER_CAPABILITY = "execution_approval_respo
  * of every frame its positioned envelope already reached.
  */
 export const POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY = "positioned_notification_effects_v1";
+/**
+ * Explicit notification-adapter role that must honor opt-out consent. A host
+ * withholds live and replayed session frames from this connection while its
+ * local opt-out is revoked, independently of a stale persisted index row.
+ */
+export const NOTIFICATION_ROUTER_CAPABILITY = "notification_router_v1";
 export const CLIENT_PING_PONG_CAPABILITY = "client_ping_pong";
+/**
+ * Explicit notification-adapter markers that classify a connection on their
+ * own: the current router role, the notification-specific positioned-effects
+ * capability, and a provider-attested legacy adapter (which sends
+ * `provider_human_reply_attestation` before any v3 request). Shared feature
+ * capabilities negotiable by ordinary SDK clients (tool activity, ping/pong,
+ * ask controls, ephemeral turns, turn streaming) never classify a client as a
+ * notification adapter on their own.
+ */
+export const NOTIFICATION_ADAPTER_CAPABILITIES: readonly string[] = [
+	NOTIFICATION_ROUTER_CAPABILITY,
+	POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY,
+];
+/**
+ * Shared observer and turn-stream pair negotiated by both legacy notification
+ * daemons and legacy hosted-subsession routers. It is ambiguous by itself: a
+ * base-version parent router connecting to a new opted-out child must remain
+ * admitted, while a legacy notification adapter is recognized separately by
+ * its provider attestation or its explicit notification marker.
+ */
+export const LEGACY_NOTIFICATION_ADAPTER_CAPABILITIES: readonly string[] = [
+	SESSION_HOST_OBSERVER_CAPABILITY,
+	TURN_STREAM_CAPABILITY,
+];
+/**
+ * Explicit role for the internal parent-side subsession router. It shares the
+ * non-demanding observer and turn-stream capabilities with legacy notification
+ * daemons, so it must be excluded from the ambiguous legacy signature to keep
+ * hosted child control/query RPCs admitted on an opted-out host.
+ */
+export const SUBSESSION_ROUTER_CAPABILITY = "subsession_router_v1";
+
+/** True when negotiated capabilities identify a notification-adapter connection. */
+export function isNotificationAdapterCapabilities(capabilities: ReadonlySet<string> | undefined): boolean {
+	if (capabilities === undefined) return false;
+	return NOTIFICATION_ADAPTER_CAPABILITIES.some(capability => capabilities.has(capability));
+}
+
+/** True when capabilities match the shared legacy pair and nothing explicitly resolves the role. */
+export function isAmbiguousLegacyNotificationAdapterCapabilities(
+	capabilities: ReadonlySet<string> | undefined,
+): boolean {
+	if (capabilities === undefined) return false;
+	if (NOTIFICATION_ADAPTER_CAPABILITIES.some(capability => capabilities.has(capability))) return false;
+	if (capabilities.has(SUBSESSION_ROUTER_CAPABILITY)) return false;
+	return LEGACY_NOTIFICATION_ADAPTER_CAPABILITIES.every(capability => capabilities.has(capability));
+}
 export const CAP_GATED_FRAME_KINDS: ReadonlyMap<string, string> = new Map([
 	["tool_activity", TOOL_ACTIVITY_CAPABILITY],
 	["reasoning_summary", TOOL_ACTIVITY_CAPABILITY],
@@ -475,7 +547,12 @@ export class SessionSdkHost {
 			this.#started = true;
 			const disposer = this.#options.onFrame((connectionId, frame) => {
 				if (!this.#started || this.#stopping) return;
-				if (!secureLocalFrameOperation(frame)) this.#options.onFrameAdmitted?.(connectionId, frame);
+				if (
+					!secureLocalFrameOperation(frame) &&
+					frame.type !== "parent_capability_verify" &&
+					frame.type !== "inherited_context_install"
+				)
+					this.#options.onFrameAdmitted?.(connectionId, frame);
 				this.#dispatches++;
 				void this.#onFrame(connectionId, frame).finally(() => {
 					this.#dispatches--;
@@ -789,6 +866,7 @@ export class SessionSdkHost {
 					return;
 				}
 			}
+			const scopedSeedAbort = frame.type === "control_request" && frame.operation === SCOPED_SEED_ABORT_OPERATION;
 			if (Object.hasOwn(frame, EXECUTION_APPROVAL_PROOF_FIELD)) {
 				const grant =
 					typeof connectionId === "string" &&
@@ -812,9 +890,12 @@ export class SessionSdkHost {
 				}
 				if (frame.type === "control_request") markVerifiedExecutionApproval(frame as Record<string, unknown>);
 			}
-			const admissionFrame = sensitive
-				? { type: frame.type, id: frame.id, operation: frame.operation, query: frame.query }
-				: frame;
+			const admissionFrame =
+				frame.type === "parent_capability_verify" || frame.type === "inherited_context_install"
+					? { type: frame.type, id: frame.id }
+					: sensitive || scopedSeedAbort
+						? { type: frame.type, id: frame.id, operation: frame.operation, query: frame.query }
+						: frame;
 			if (this.#releasing) {
 				const error = { code: "busy", message: "Idle release in progress; retry after resolving the endpoint." };
 				await this.#send(
@@ -836,6 +917,43 @@ export class SessionSdkHost {
 				return;
 			}
 			switch (frame.type) {
+				case "inherited_context_install": {
+					const ok = this.#options.inheritedContext?.install(frame) ?? false;
+					await this.#sendBestEffort(connectionId, {
+						type: "inherited_context_install_result",
+						id: typeof frame.id === "string" ? frame.id : "",
+						ok,
+					});
+					break;
+				}
+				case "parent_capability_verify": {
+					const capabilities = this.#options.connectionCapabilities?.(connectionId);
+					const contextVersion = capabilities?.has(INHERITED_CONTEXT_INSTALL_V2) ? 2 : 1;
+					let result: ParentCapabilityAnswer = { ok: false, nonce: "", epoch: "" };
+					try {
+						result =
+							(await this.#options.parentCapabilityVerify?.({
+								nonce: frame.nonce,
+								ownerSessionId: frame.ownerSessionId,
+								epoch: frame.epoch,
+								capability: frame.capability,
+								cwd: frame.cwd,
+								contextRequired: frame.contextRequired,
+								contextVersion,
+							})) ?? result;
+					} catch {
+						// Verification failures never expose callback or credential payloads.
+					}
+					await this.#sendBestEffort(connectionId, {
+						type: "parent_capability_verify_result",
+						id: typeof frame.id === "string" ? frame.id : "",
+						ok: result.ok,
+						nonce: result.nonce,
+						epoch: result.epoch,
+						...(result.context ? { context: result.context } : {}),
+					});
+					break;
+				}
 				case "master_capability_verify": {
 					const result = this.#options.masterCapabilityVerify?.({
 						nonce: frame.nonce,
@@ -852,6 +970,40 @@ export class SessionSdkHost {
 					break;
 				}
 				case "control_request": {
+					if (scopedSeedAbort) {
+						const token = this.#options.inheritedContext?.seedAbortRun(frame.input);
+						const available = this.#options.abortInheritedSeed;
+						await this.#sendBestEffort(connectionId, {
+							type: "control_response",
+							id: requiredString(frame, "id"),
+							...(token && available
+								? { ok: true, result: { status: available(token) ? "cancelled" : "stale_turn" } }
+								: {
+										ok: false,
+										error: {
+											code: "not_owned",
+											message: "Scoped seed abort authority is unavailable or invalid.",
+										},
+									}),
+						});
+						break;
+					}
+					if (
+						this.#options.inheritedContext &&
+						!this.#options.inheritedContext.installed &&
+						frame.operation !== "session.close"
+					) {
+						await this.#sendBestEffort(connectionId, {
+							type: "control_response",
+							id: requiredString(frame, "id"),
+							ok: false,
+							error: {
+								code: "operation_prohibited",
+								message: "Inherited context must be installed before accepting controls.",
+							},
+						});
+						break;
+					}
 					if (!sensitive) this.#observeRequest("control", connectionId, frame);
 					// Deferred readiness withholds `session_ready`, but the control
 					// dispatcher was still reachable, so the pre-activation interval made
@@ -967,7 +1119,11 @@ export class SessionSdkHost {
 					const sinceSeq = rawSeq;
 					const replay = this.events.replay(sinceSeq, sinceGeneration);
 					const capabilities = this.#options.connectionCapabilities?.(connectionId) ?? EMPTY_CAPABILITIES;
-					const events = replay.events.filter(event => canDeliverSdkEvent(String(event.kind), capabilities));
+					const events = replay.events.filter(
+						event =>
+							canDeliverSdkEvent(String(event.kind), capabilities) &&
+							this.#options.connectionEventBlocked?.(connectionId, String(event.kind)) !== true,
+					);
 					const result: EventReplayResult = {
 						type: "event_replay_result",
 						id,
@@ -994,8 +1150,21 @@ export class SessionSdkHost {
 				case "query_request": {
 					if (!sensitive) this.#observeRequest("query", connectionId, frame);
 					const result = await this.#options.query?.(connectionId, frame);
-					if (result !== undefined)
-						await this.#send(connectionId, { type: "query_response", ...(result as SdkFrame) });
+					if (result !== undefined) {
+						if (this.#options.connectionQueryResponseBlocked?.(connectionId) === true) {
+							await this.#send(connectionId, {
+								type: "query_response",
+								id: typeof frame.id === "string" ? frame.id : "",
+								ok: false,
+								error: {
+									code: "operation_prohibited",
+									message: "Notification adapters cannot receive query results after consent revocation.",
+								},
+							});
+						} else {
+							await this.#send(connectionId, { type: "query_response", ...(result as SdkFrame) });
+						}
+					}
 					break;
 				}
 				case "register_provider": {

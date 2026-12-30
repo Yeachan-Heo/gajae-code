@@ -289,6 +289,15 @@ export function observeAgentSessionEvent(event: AgentSessionEvent): AgentWireOwn
 				semantic: false,
 				coalesceKey: null,
 			});
+		case "model_changed":
+			return obs(event, {
+				kind: "rpc_model_changed",
+				signal: null,
+				evidence: { model: str(event.model) ?? null },
+				severity: "info",
+				semantic: false,
+				coalesceKey: null,
+			});
 		case "goal_updated":
 			return obs(event, {
 				kind: "rpc_goal",
@@ -298,15 +307,23 @@ export function observeAgentSessionEvent(event: AgentSessionEvent): AgentWireOwn
 				semantic: false,
 				coalesceKey: null,
 			});
-		case "agent_end":
+		case "agent_end": {
+			const outcome = recordObject((event as unknown as { outcome?: unknown }).outcome);
+			const outcomeKind = outcome ? boundedToken(outcome.kind) : undefined;
+			const outcomeAdmitted = outcome?.admitted === false ? false : undefined;
 			return obs(event, {
 				kind: "rpc_agent_completed",
 				signal: "completed",
-				evidence: { stopReason: str(event.stopReason) ?? "completed" },
+				evidence: {
+					stopReason: str(event.stopReason) ?? "completed",
+					...(outcomeKind === undefined ? {} : { outcomeKind }),
+					...(outcomeAdmitted === undefined ? {} : { outcomeAdmitted }),
+				},
 				severity: "info",
 				semantic: true,
 				coalesceKey: null,
 			});
+		}
 		default:
 			return assertNeverEvent(event);
 	}

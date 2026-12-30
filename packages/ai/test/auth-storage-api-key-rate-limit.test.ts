@@ -41,6 +41,36 @@ describe("AuthStorage api-key usage-limit fallback", () => {
 		}
 	});
 
+	for (const envSourced of [false, true]) {
+		const source = envSourced ? "stored keys over an env override" : "stored keys";
+
+		it(`rotates ${source} only for the limited model or an unknown model`, async () => {
+			if (!authStorage) throw new Error("test setup failed");
+			if (envSourced) authStorage.setConfigApiKey("zai", "dummy-env-key", { envSourced: true });
+			const sessionId = "zai-model-scope";
+			const limited = { modelId: "model-a" };
+			const first = await authStorage.getApiKey("zai", sessionId, limited);
+			expect(first).toBeDefined();
+			const result = await authStorage.markUsageLimitReached("zai", sessionId, limited);
+			expect(result.state).toBe("marked");
+
+			expect(await authStorage.getApiKey("zai", sessionId, { modelId: "model-b" })).toBe(first);
+			const retry = await authStorage.getApiKey("zai", sessionId, limited);
+			expect(retry).toBeDefined();
+			expect(retry).not.toBe(first);
+			expect(await authStorage.getApiKey("zai", sessionId)).toBe(retry);
+		});
+
+		it(`keeps ${source} available when peeking for another model`, async () => {
+			if (!authStorage) throw new Error("test setup failed");
+			if (envSourced) authStorage.setConfigApiKey("zai", "dummy-env-key", { envSourced: true });
+			const marked = await authStorage.markUsageLimitReachedMatching("zai", "zai-key-1", { modelId: "model-a" });
+			expect(marked).toBe(true);
+
+			expect(await authStorage.peekApiKey("zai", { modelId: "model-b" })).toBe("zai-key-1");
+		});
+	}
+
 	it("switches an api-key session away from the credential that hit a usage limit", async () => {
 		if (!authStorage) throw new Error("test setup failed");
 
@@ -49,7 +79,7 @@ describe("AuthStorage api-key usage-limit fallback", () => {
 		const failedRowId = authStorage.getSessionCredentialRowId("zai", sessionId)!;
 
 		const result = await authStorage.markUsageLimitReached("zai", sessionId, { retryAfterMs: 60_000 });
-		const retryKey = await authStorage.getApiKey("zai", sessionId);
+		const retryKey = await authStorage.getApiKey("zai", sessionId, { modelId: "model-b" });
 
 		expect(result).toEqual({
 			state: "marked",

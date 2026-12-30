@@ -80,6 +80,7 @@ export function agentSessionEventType(event: AgentSessionEvent): AgentWireEventT
 		case "notice":
 		case "model_fallback_switched":
 		case "thinking_level_changed":
+		case "model_changed":
 		case "goal_updated":
 			return event.type;
 		default:
@@ -245,24 +246,4 @@ export class AgentWireCompactEventEncoder {
 		}
 		return this.#sequencer.next("event", payload);
 	}
-}
-
-export function toAgentWireCompactEventFrame(
-	event: AgentSessionEvent,
-	encoder: AgentWireCompactEventEncoder,
-): AgentWireCompactEventFrame {
-	return encoder.frame(event);
-}
-
-/**
- * Serialize a `workflow_gate` event into a sequenced wire frame (#321). The
- * gate_id is stamped as the correlation id so the answer (posted to the
- * ui-responses endpoint) can be matched, and the monotonic `seq` gives replay
- * while `frame_id` + gate_id give idempotency.
- */
-export function toAgentWireWorkflowGateFrame(
-	gate: import("./workflow-gate-types").WorkflowGate,
-	sequencer: AgentWireFrameSequencer,
-): AgentWireFrameEnvelope<"workflow_gate", import("./workflow-gate-types").WorkflowGate> {
-	return sequencer.next("workflow_gate", gate, gate.gate_id);
 }

@@ -24,6 +24,7 @@ import type { AgentSession, AgentSessionEvent } from "../session/agent-session";
 import type { HistoryStorage } from "../session/history-storage";
 import type { SessionContext, SessionManager } from "../session/session-manager";
 import type { CredentialAutoImportOptions } from "../setup/credential-auto-import";
+import type { UsageDeniedAccount } from "../slash-commands/helpers/usage-report";
 import type { LspStartupServerInfo } from "../tools";
 import type { AssistantMessageComponent } from "./components/assistant-message";
 import type { BashExecutionComponent } from "./components/bash-execution";
@@ -34,10 +35,13 @@ import type { PetMode } from "./components/gajae-pet-widget";
 import type { HookEditorComponent } from "./components/hook-editor";
 import type { HookInputComponent } from "./components/hook-input";
 import type { HookSelectorComponent } from "./components/hook-selector";
+import type { HubTab } from "./components/session-hub";
 import type { ToolExecutionHandle } from "./components/tool-execution";
 import type { StatusLineComponent } from "./components/tool-status-header";
 import type { EventController } from "./controllers/event-controller";
 import type { IrcObservationLedger } from "./irc-observation-ledger";
+import type { IrcObservationPresence } from "./irc-observation-presence";
+import type { MainRoot } from "./main-root";
 import type { OAuthManualInputManager } from "./oauth-manual-input";
 import type { PromptSuggestionController } from "./prompt-suggestion-controller";
 import type { Theme } from "./theme/theme";
@@ -202,16 +206,13 @@ export type TodoPhase = {
 };
 
 export type IrcArrivalSnapshot = Readonly<{
-	panelVisible: boolean;
-	/** User-requested open state; may be true while the panel yields at narrow widths. */
-	panelRequestedVisible: boolean;
-	sidebarAvailable: boolean;
 	resolvedToggleKey: string | null;
 }>;
 
 export interface InteractiveModeContext {
 	// UI access
 	ui: TUI;
+	mainRoot: MainRoot;
 	chatContainer: Container;
 	pendingMessagesContainer: Container;
 	statusContainer: Container;
@@ -239,6 +240,8 @@ export interface InteractiveModeContext {
 	/** Toggle only the current session; absent in ACP/lightweight test contexts. */
 	setCurrentSessionNotificationsEnabled?(enabled: boolean): Promise<NotificationSessionReconcileResult | undefined>;
 	readonly ircLedger: IrcObservationLedger;
+	/** Per-surface rendered IRC observation presence for send-card suppression. */
+	readonly ircObservationPresence?: IrcObservationPresence;
 	// State
 	isInitialized: boolean;
 	isBackgrounded: boolean;
@@ -380,7 +383,7 @@ export interface InteractiveModeContext {
 	resetRenderedIrcInlineComponents(): readonly (readonly Component[])[];
 	renderSessionContext(
 		sessionContext: SessionContext,
-		options?: { updateFooter?: boolean; populateHistory?: boolean },
+		options?: { updateFooter?: boolean; populateHistory?: boolean; preserveBackgroundTools?: boolean },
 	): void;
 	rebuildInitialMessages(
 		policy: TranscriptRebuildPolicy,
@@ -402,19 +405,17 @@ export interface InteractiveModeContext {
 	reloadTodos(): Promise<void>;
 	toggleTodoExpansion(): void;
 
-	// IRC sidebar
-	toggleIrcSidebar(): void;
+	// IRC history
 	captureIrcArrivalSnapshot(): IrcArrivalSnapshot;
-	applyIrcSidebarAvailability(enabled: boolean): void;
-	resetIrcSidebarSession(): void;
+	resetIrcSession(): void;
 	// Command handling
 	handleExportCommand(text: string): Promise<void>;
 	handleShareCommand(): Promise<void>;
 	handleCopyCommand(): void;
 	handleTodoCommand(args: string): Promise<void>;
 	handleSessionCommand(): Promise<void>;
-	handleJobsCommand(): Promise<void>;
-	handleUsageCommand(reports?: UsageReport[] | null): Promise<void>;
+
+	handleUsageCommand(reports?: UsageReport[] | null, denied?: UsageDeniedAccount[]): Promise<void>;
 	handleChangelogCommand(showFull?: boolean): Promise<void>;
 	handleHotkeysCommand(): void;
 	handleHelpCommand(): void;
@@ -463,23 +464,22 @@ export interface InteractiveModeContext {
 	showCustomizationDashboard(): void;
 	showAgentsDashboard(): void;
 	showModelSelector(options?: { temporaryOnly?: boolean; smartRoutingOnly?: boolean }): void;
+	/** Refresh an open model selector after live session state changes. */
+	refreshModelSelectorConfiguration?(): void;
 	setAutoroutingEnabled(enabled: boolean): Promise<void>;
 	showEffortSelector(): void;
 	showProviderOnboarding(): void;
 	showFrictionlessOnboarding(): Promise<void>;
 	showPluginSelector(mode?: "install" | "uninstall"): void;
 	showUserMessageSelector(): void;
-	showTreeSelector(): void;
+	showTreeSelector(): void | Promise<void>;
 	showSessionSelector(): void;
-	showSessionsDashboard(): void;
 	handleResumeSession(sessionPath: string): Promise<void>;
 	handleSessionDeleteCommand(): Promise<void>;
 	showOAuthSelector(mode: "login" | "logout", providerId?: string, options?: OAuthSelectorOptions): Promise<void>;
 	showHookConfirm(title: string, message: string): Promise<boolean>;
 	showDebugSelector(): void;
-	showSessionObserver(): void;
-	showJobsOverlay(): void;
-	showTasksPane(): void;
+	showSessionObserver(tab?: HubTab, id?: string): void;
 	showTranscriptViewer(): void;
 	isTranscriptViewerOpen(): boolean;
 	refreshTranscriptViewer(): void;

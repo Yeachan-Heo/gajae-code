@@ -1,10 +1,19 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { YAML } from "bun";
 import { parseSetupArgs, printSetupHelp, runSetupCommand } from "../src/cli/setup-cli";
 import Setup from "../src/commands/setup";
+import { ConfigError } from "../src/config/config-file";
+import {
+	markProviderReloadPending,
+	prepareProviderReloadRecovery,
+	providerReloadPending,
+} from "../src/config/internal/provider-commit";
+import { ModelsConfigFile } from "../src/config/model-registry";
 import { buildHermesSetupSpec, runHermesSetup } from "../src/setup/hermes-setup";
 import { addApiCompatibleProvider, PROVIDER_PRESETS } from "../src/setup/provider-onboarding";
 
@@ -165,6 +174,222 @@ describe("setup CLI parsing", () => {
 		expect(parsed.providers["custom-minimax"]?.models.map(model => model.id)).toEqual(["custom-model"]);
 	});
 
+	it("persists the restart marker for CLI provider setup, --force replacement, and validation failures", async () => {
+		tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-setup-cli-"));
+		const modelsPath = path.join(tempRoot, "models.yml");
+		vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+		vi.spyOn(process, "exit").mockImplementation((() => {
+			throw new Error("exit");
+		}) as never);
+		const setup = (model: string, force = false) =>
+			runSetupCommand({
+				component: "provider",
+				flags: {
+					json: true,
+					force,
+					compat: "openai",
+					provider: "marked-provider",
+					baseUrl: "https://example.invalid/v1",
+					apiKeyEnv: "MARKED_PROVIDER_KEY",
+					model: [model],
+					modelsPath,
+				},
+			});
+
+		await setup("first-model");
+		expect(providerReloadPending(modelsPath)).toBe(true);
+		const recover = await prepareProviderReloadRecovery(modelsPath);
+		if (!recover) throw new Error("expected pending provider reload recovery");
+		const current = recover(true);
+		expect(current?.()).toBe(true);
+		expect(providerReloadPending(modelsPath)).toBe(false);
+
+		await expect(setup("duplicate-model")).rejects.toThrow("exit");
+		expect(providerReloadPending(modelsPath)).toBe(false);
+
+		await setup("replacement-model", true);
+		expect(providerReloadPending(modelsPath)).toBe(true);
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as {
+			providers: Record<string, { models: Array<{ id: string }> }>;
+		};
+		expect(parsed.providers["marked-provider"]?.models.map(model => model.id)).toEqual(["replacement-model"]);
+	});
+
+	it("retires only the superseded generation marker after a confirmed --force replacement", async () => {
+		tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-setup-cli-"));
+		const root = tempRoot;
+		const modelsPath = path.join(root, "models.yml");
+		const markers = () => fsSync.readdirSync(root).filter(name => name.startsWith(".gjc-provider-reload-"));
+		const unrelatedMarker = ".gjc-provider-reload-unrelated";
+		await fs.mkdir(path.join(root, unrelatedMarker));
+		const otherModelsPath = path.join(root, "other-models.yml");
+		const otherStaged = path.join(root, "other-staged.yml");
+		await Bun.write(otherStaged, "providers: {}\n");
+		markProviderReloadPending(otherStaged).settled();
+		const initial = markers().filter(name => name !== unrelatedMarker);
+		expect(initial).toHaveLength(1);
+		const otherMarker = initial[0]!;
+		fsSync.renameSync(otherStaged, otherModelsPath);
+		expect(providerReloadPending(otherModelsPath)).toBe(true);
+		vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+		vi.spyOn(process, "exit").mockImplementation((() => {
+			throw new Error("exit");
+		}) as never);
+		const setup = (model: string, force = false) =>
+			runSetupCommand({
+				component: "provider",
+				flags: {
+					json: true,
+					force,
+					compat: "openai",
+					provider: "retentive-provider",
+					baseUrl: "https://example.invalid/v1",
+					apiKeyEnv: "RETENTIVE_PROVIDER_KEY",
+					model: [model],
+					modelsPath,
+				},
+			});
+
+		await setup("first-model");
+		expect(providerReloadPending(modelsPath)).toBe(true);
+		const firstMarkers = markers().filter(name => name !== unrelatedMarker && name !== otherMarker);
+		expect(firstMarkers).toHaveLength(1);
+		const supersededMarker = firstMarkers[0]!;
+
+		await setup("replacement-model", true);
+		expect(providerReloadPending(modelsPath)).toBe(true);
+		const replacementMarkers = markers().filter(
+			name => name !== unrelatedMarker && name !== otherMarker && name !== supersededMarker,
+		);
+		expect(replacementMarkers).toHaveLength(1);
+		expect(markers()).not.toContain(supersededMarker);
+		expect(markers()).toContain(otherMarker);
+		expect(providerReloadPending(otherModelsPath)).toBe(true);
+		expect(markers()).toContain(unrelatedMarker);
+	});
+
+	it.each([
+		true,
+		false,
+	])("retires superseded setup evidence only after a confirmed --force rollback (rename succeeds: %s)", async succeeds => {
+		tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-setup-cli-"));
+		const root = tempRoot;
+		const modelsPath = path.join(root, "models.yml");
+		const markers = () => fsSync.readdirSync(root).filter(name => name.startsWith(".gjc-provider-reload-"));
+		vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+		vi.spyOn(process, "exit").mockImplementation((() => {
+			throw new Error("exit");
+		}) as never);
+		const setup = (model: string, force: boolean) =>
+			runSetupCommand({
+				component: "provider",
+				flags: {
+					json: true,
+					force,
+					compat: "openai",
+					provider: "rollback-provider",
+					baseUrl: "https://example.invalid/v1",
+					apiKeyEnv: "ROLLBACK_PROVIDER_KEY",
+					model: [model],
+					modelsPath,
+				},
+			});
+		await setup("first-model", false);
+		expect(providerReloadPending(modelsPath)).toBe(true);
+		const prior = markers();
+		const config = ModelsConfigFile.relocate(modelsPath);
+		vi.spyOn(ModelsConfigFile, "relocate").mockReturnValue(config);
+		let stagedPending = false;
+		let replacement: string[] = [];
+		vi.spyOn(config, "tryLoad").mockImplementation(() => {
+			replacement = markers().filter(name => !prior.includes(name));
+			const rename = fsSync.renameSync;
+			vi.spyOn(fsSync, "renameSync").mockImplementationOnce((from, to) => {
+				stagedPending = providerReloadPending(String(from));
+				if (!succeeds) throw new Error("rollback failed");
+				rename(from, to);
+			});
+			return {
+				status: "error",
+				error: new ConfigError("models", undefined, { stage: "Validate", err: new Error("loader-refused") }),
+			};
+		});
+		await expect(setup("second-model", true)).rejects.toThrow("exit");
+		expect(stagedPending).toBe(true);
+		expect(replacement).toHaveLength(1);
+		expect(await Bun.file(modelsPath).text()).toContain(succeeds ? "first-model" : "second-model");
+		expect(providerReloadPending(modelsPath)).toBe(true);
+		if (succeeds) {
+			expect(markers()).toHaveLength(1);
+			expect(markers()).not.toContain(prior[0]);
+			expect(markers()).not.toContain(replacement[0]);
+		} else {
+			expect(markers()).toHaveLength(2);
+			expect(markers()).toContain(prior[0]);
+			expect(markers()).toContain(replacement[0]);
+		}
+		const recover = await prepareProviderReloadRecovery(modelsPath);
+		expect(recover?.(true)?.()).toBe(true);
+		expect(markers()).toEqual(succeeds ? [] : prior);
+	});
+
+	it.each([
+		"remove",
+		"restore",
+		"failed",
+	])("retains the provider marker only for an unconfirmed rollback (%s)", async rollback => {
+		tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-setup-cli-"));
+		const root = tempRoot;
+		const modelsPath = path.join(root, "models.yml");
+		const unrelatedMarker = ".gjc-provider-reload-unrelated";
+		await fs.mkdir(path.join(root, unrelatedMarker));
+		const stdout = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+		vi.spyOn(process, "exit").mockImplementation((() => {
+			throw new Error("exit");
+		}) as never);
+		if (rollback !== "remove") await Bun.write(modelsPath, "providers: {}\n");
+		const config = ModelsConfigFile.relocate(modelsPath);
+		let pendingAtValidation = false;
+		vi.spyOn(ModelsConfigFile, "relocate").mockReturnValue(config);
+		vi.spyOn(config, "tryLoad").mockImplementation(() => {
+			pendingAtValidation = providerReloadPending(modelsPath);
+			if (rollback === "failed") vi.spyOn(fs, "rename").mockRejectedValueOnce(new Error("rollback failed"));
+			return {
+				status: "error",
+				error: new ConfigError("models", undefined, { stage: "Validate", err: new Error("loader-refused") }),
+			};
+		});
+
+		await expect(
+			runSetupCommand({
+				component: "provider",
+				flags: {
+					json: true,
+					compat: "openai",
+					provider: "rollback-provider",
+					baseUrl: "https://example.invalid/v1",
+					apiKeyEnv: "ROLLBACK_PROVIDER_KEY",
+					model: ["rollback-model"],
+					modelsPath,
+				},
+			}),
+		).rejects.toThrow("exit");
+
+		expect(pendingAtValidation).toBe(true);
+		const output = stdout.mock.calls.map(call => String(call[0])).join("");
+		const markers = (await fs.readdir(root)).filter(name => name.startsWith(".gjc-provider-reload-"));
+		if (rollback === "failed") {
+			expect(output).toContain("could not restore the previous provider settings");
+			expect(providerReloadPending(modelsPath)).toBe(true);
+			expect(markers).toContain(unrelatedMarker);
+		} else {
+			expect(output).toContain("restored the previous provider settings");
+			expect(markers).toEqual([unrelatedMarker]);
+			if (rollback === "restore") expect(YAML.parse(await Bun.file(modelsPath).text())).toEqual({ providers: {} });
+			else expect(await Bun.file(modelsPath).exists()).toBe(false);
+		}
+	});
+
 	it("reports failure instead of JSON success when the merged models config cannot load", async () => {
 		tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-setup-cli-"));
 		const modelsPath = path.join(tempRoot, "models.yml");
@@ -206,6 +431,7 @@ describe("setup CLI parsing", () => {
 		expect(output).not.toContain('"providerId"');
 		// The atomic rename never ran, so the pre-existing broken file is untouched.
 		expect(await Bun.file(modelsPath).text()).toBe(broken);
+		expect(providerReloadPending(modelsPath)).toBe(false);
 	});
 
 	describe("Hermes setup", () => {

@@ -1,5 +1,7 @@
 You MUST summarize the conversation above into a structured context checkpoint handoff summary for another LLM to resume task.
 
+The whole summary MUST stay within {{summaryTokenBudget}} tokens. The Verified findings section MUST stay within {{verifiedFindingsTokenBudget}} tokens.
+
 IMPORTANT: If conversation ends with unanswered question to user or imperative/request awaiting user response (e.g., "Please run command and paste output"), you MUST preserve that exact question/request.
 
 You MUST use this format (sections can be omitted if not applicable):
@@ -24,6 +26,11 @@ You MUST use this format (sections can be omitted if not applicable):
 
 ## Key Decisions
 - **[Decision]**: [Brief rationale]
+
+## Verified findings
+- path:lines -> [What the source lines show; include "checked, no problem" only when the check found no issue]
+
+Record an entry only when its source evidence appears in this conversation. Entries are unverified notes, not proof: re-check a listed line range before relying on a "checked, no problem" entry, and do not skip re-reading solely because an entry exists. Keep only findings that still matter for the remaining work: merge entries about the same file or conclusion, and drop entries that are superseded, whose lines were edited later in the conversation, or that belong to finished work. Order entries least useful first and most useful or newest last. Keep the section within {{verifiedFindingsTokenBudget}} tokens.
 
 ## Next Steps
 1. [Ordered list of next actions]

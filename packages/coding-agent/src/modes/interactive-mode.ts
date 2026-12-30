@@ -3,9 +3,11 @@ import type { CompactionOutcome } from "@gajae-code/agent-core/compaction";
 import type { AssistantMessage, ImageContent, Message, UsageReport } from "@gajae-code/ai/core";
 import type { Component, EditorTheme, SlashCommand } from "@gajae-code/tui";
 import {
-	Container,
+	type Container,
+	clearGajaePetGifCache,
 	clearRenderCache,
 	getRenderCacheRetainedBytes,
+	isUnderTerminalMultiplexer,
 	Loader,
 	onImageProtocolChanged,
 	ProcessTerminal,
@@ -64,10 +66,13 @@ import type { SessionContext, SessionManager } from "../session/session-manager"
 import { getRecentSessions, getSessionMessageEntryId } from "../session/session-manager";
 import { SessionHeldError } from "../session/session-ownership";
 import { createDefaultPaseoAnnounceDependencies, startPaseoAnnouncement } from "../setup/paseo/announce";
+import type { UsageDeniedAccount } from "../slash-commands/helpers/usage-report";
 import type { LspStartupServerInfo } from "../tools";
+import { registerMemoryPressureCacheClearer } from "../tools/resource-gc";
 import { formatPhaseDisplayName } from "../tools/todo-write";
 import { copyToClipboard } from "../utils/clipboard";
 import type { EventBus } from "../utils/event-bus";
+import { createHerdrHistoryScroller } from "../utils/herdr-pane";
 import { restoreSubmittedImageReferences } from "../utils/pasted-image-path";
 import { getSessionAccentAnsi, getSessionAccentHex } from "../utils/session-color";
 import { popTerminalTitle, pushTerminalTitle, setSessionTerminalTitle } from "../utils/title-generator";
@@ -80,12 +85,6 @@ import { GajaePetWidget, type PetMode } from "./components/gajae-pet-widget";
 import type { HookEditorComponent } from "./components/hook-editor";
 import type { HookInputComponent } from "./components/hook-input";
 import type { HookSelectorComponent } from "./components/hook-selector";
-import {
-	computeIrcSplitWidths,
-	getIrcSidebarSemanticToken,
-	IrcLeftLaneComponent,
-	IrcSplitViewComponent,
-} from "./components/irc-sidebar";
 import { createNativePetTransport, type ItermPetTransport } from "./components/iterm-pet-transport";
 import {
 	getItermPetAvailability,
@@ -96,6 +95,7 @@ import {
 	setVerifiedItermPetAvailability,
 	warnWhenPetCapabilitySettled,
 } from "./components/pet-capability";
+import type { HubTab } from "./components/session-hub";
 import type { ToolExecutionHandle } from "./components/tool-execution";
 import { StatusLineComponent } from "./components/tool-status-header";
 import { composeToolText } from "./components/tool-transcript-format";
@@ -118,7 +118,9 @@ import { SSHCommandController } from "./controllers/ssh-command-controller";
 import type { SttModeController } from "./controllers/stt-controller";
 import { TodoCommandController } from "./controllers/todo-command-controller";
 import { IrcObservationLedger } from "./irc-observation-ledger";
+import { IrcObservationPresence } from "./irc-observation-presence";
 import { JobsObserver } from "./jobs-observer";
+import { MainRoot } from "./main-root";
 import { OAuthManualInputManager } from "./oauth-manual-input";
 import { PromptSuggestionController } from "./prompt-suggestion-controller";
 import { SessionObserverRegistry } from "./session-observer-registry";
@@ -250,7 +252,7 @@ export function resolveActivityIndicatorMessage(
 const WELCOME_RESERVED_CONTAINER_CHILD_LIMIT = 8;
 const COMPOSER_RIGHT_GUTTER_WIDTH = 1;
 
-const IRC_SIDEBAR_TOGGLE_SHADOWING_ACTIONS: readonly AppKeybinding[] = [
+const IRC_HUB_SHADOWING_ACTIONS: readonly AppKeybinding[] = [
 	"app.plan.toggle",
 	"app.session.new",
 	"app.session.tree",
@@ -260,7 +262,7 @@ const IRC_SIDEBAR_TOGGLE_SHADOWING_ACTIONS: readonly AppKeybinding[] = [
 	"app.stt.toggle",
 	"app.clipboard.copyLine",
 	"app.session.observe",
-	"app.jobs.open",
+	"app.tasks.toggle",
 	"app.tool.backgroundFold",
 ];
 
@@ -420,20 +422,44 @@ export class InteractiveMode implements InteractiveModeContext {
 	historyStorage?: HistoryStorage;
 	#historyStorageLoad?: Promise<HistoryStorage | undefined>;
 	readonly ircLedger = new IrcObservationLedger();
+	readonly ircObservationPresence = new IrcObservationPresence();
 
 	ui: TUI;
-	chatContainer: Container;
-	pendingMessagesContainer: Container;
-	statusContainer: Container;
-	todoContainer: Container;
-	btwContainer: Container;
-	editor: CustomEditor;
-	editorContainer: Container;
-	hookWidgetContainerAbove: Container;
-	hookWidgetContainerBelow: Container;
-	petFloorContainer: Container = new Container();
+	mainRoot: MainRoot;
+	get chatContainer(): Container {
+		return this.mainRoot.chatContainer;
+	}
+	get pendingMessagesContainer(): Container {
+		return this.mainRoot.pendingMessagesContainer;
+	}
+	get statusContainer(): Container {
+		return this.mainRoot.statusContainer;
+	}
+	get todoContainer(): Container {
+		return this.mainRoot.todoContainer;
+	}
+	get btwContainer(): Container {
+		return this.mainRoot.btwContainer;
+	}
+	get editor(): CustomEditor {
+		return this.mainRoot.editor;
+	}
+	get editorContainer(): Container {
+		return this.mainRoot.editorContainer;
+	}
+	get hookWidgetContainerAbove(): Container {
+		return this.mainRoot.hookWidgetContainerAbove;
+	}
+	get hookWidgetContainerBelow(): Container {
+		return this.mainRoot.hookWidgetContainerBelow;
+	}
+	get petFloorContainer(): Container {
+		return this.mainRoot.petFloorContainer;
+	}
 	petWidget: GajaePetWidget | undefined;
-	statusLine: StatusLineComponent;
+	get statusLine(): StatusLineComponent {
+		return this.mainRoot.statusLine;
+	}
 
 	isInitialized = false;
 	isBackgrounded = false;
@@ -604,9 +630,6 @@ export class InteractiveMode implements InteractiveModeContext {
 	#eventBus?: EventBus;
 	#eventBusUnsubscribers: Array<() => void> = [];
 	#welcomeComponent?: WelcomeComponent;
-	#ircSplitView: IrcSplitViewComponent;
-	#ircSidebarAvailable = false;
-	#ircSidebarRequestedVisible = false;
 	#topBorderClearedEditors = new WeakSet<object>();
 
 	constructor(
@@ -731,6 +754,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		this.ui = new TUI(new ProcessTerminal(), settings.get("showHardwareCursor"), {
 			enableMouse: settings.get("mouse.enabled"),
+			scrollHistory: isUnderTerminalMultiplexer() ? undefined : createHerdrHistoryScroller(),
 			copySelection: async text => {
 				try {
 					await copyToClipboard(text);
@@ -752,13 +776,26 @@ export class InteractiveMode implements InteractiveModeContext {
 			});
 		}
 		this.ui.setClearOnShrink(settings.get("clearOnShrink"));
-		this.chatContainer = new Container();
-		this.#ircSplitView = new IrcSplitViewComponent(this.chatContainer, this.ircLedger, () => theme);
-		this.pendingMessagesContainer = new Container();
-		this.statusContainer = new Container();
-		this.todoContainer = new Container();
-		this.btwContainer = new Container();
-		this.editor = new CustomEditor(getEditorTheme());
+		const statusLine = new StatusLineComponent(session, {
+			version: this.#version,
+			focusDomain: "composer",
+			keyDisplayContext: this.#keyDisplayContext,
+			onUpdate: () => {
+				this.updateEditorChrome();
+				this.ui.requestRender();
+			},
+		});
+		const editor = new CustomEditor(getEditorTheme());
+		this.mainRoot = new MainRoot({
+			host: this.ui,
+			editor,
+			statusLine,
+			restoreComposerMount: () => {
+				if (!this.petWidget) return false;
+				this.petWidget.remountComposer();
+				return true;
+			},
+		});
 		configureDefaultComposerChrome(this.editor);
 		this.editor.setPlaceholder(this.#getComposerPlaceholder());
 		this.editor.setUseTerminalCursor(this.ui.getShowHardwareCursor());
@@ -774,24 +811,11 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#syncEditorMaxHeight();
 			this.updateEditorChrome();
 			this.editor.invalidate();
-			this.#invalidateIrcSidebarRender();
+			clearRenderCache();
 			this.ui.requestResizeRender();
 		};
 		process.stdout.on("resize", this.#resizeHandler);
 		this.editor.setHistoryStorageLoader(() => this.ensureHistoryStorage());
-		this.hookWidgetContainerAbove = new Container();
-		this.hookWidgetContainerBelow = new Container();
-		this.editorContainer = new Container();
-		this.editorContainer.addChild(this.editor);
-		this.statusLine = new StatusLineComponent(session, {
-			version: this.#version,
-			focusDomain: "composer",
-			keyDisplayContext: this.#keyDisplayContext,
-			onUpdate: () => {
-				this.updateEditorChrome();
-				this.ui.requestRender();
-			},
-		});
 		this.statusLine.setAutoCompactEnabled(session.autoCompactionEnabled);
 		this.#eventBusUnsubscribers.push(
 			this.session.subscribeCommittedSessionSwitch(() => {
@@ -901,7 +925,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		// Get current model info for welcome screen
 		const modelName = this.session.model?.name ?? "Unknown";
-		const providerName = this.session.model?.provider ?? "Unknown";
+		const providerName = this.session.model ? this.#providerDisplayLabel(this.session.model.provider) : "Unknown";
 
 		// Session history is display-only. Never hold the editor and keyboard behind
 		// transcript I/O; populate the welcome trail after the interactive surface exists.
@@ -942,20 +966,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#welcomeComponent.playIntro(() => this.ui.requestRender());
 		}
 
-		this.ui.addChild(this.#ircSplitView);
-		this.ui.setViewportAnchorComponent(this.#ircSplitView);
-
-		this.ui.addChild(this.pendingMessagesContainer);
-		this.ui.addChild(this.statusContainer);
-		this.ui.addChild(this.todoContainer);
-		this.ui.addChild(this.btwContainer);
-		this.ui.addChild(this.statusLine); // Main status rail + hook statuses; composer chrome is rendered by the editor.
-		this.ui.addChild(this.hookWidgetContainerAbove);
-		this.ui.addChild(this.editorContainer);
-		this.ui.addChild(this.petFloorContainer);
-		this.ui.addChild(this.hookWidgetContainerBelow);
-		this.ui.setBottomPinnedComponent(this.statusLine);
-		this.ui.setFocus(this.editor);
+		this.mainRoot.mount();
+		this.mainRoot.focusComposer();
 		this.ui.setViewportOutputSource({
 			identity: this.#viewportOutputIdentity,
 			revision: this.#viewportOutputRevision,
@@ -1056,8 +1068,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		await this.#startConfigHotReload();
 		if (this.#stopped) return;
 		this.syncActivityIndicator();
-		if (this.settings.get("tasksPane.defaultVisible")) this.showTasksPane();
-		this.#syncIrcSidebarAvailabilityFromSettings();
 		this.ui.requestRender(true);
 		if (this.#welcomeComponent) {
 			const welcomeComponent = this.#welcomeComponent;
@@ -1227,11 +1237,18 @@ export class InteractiveMode implements InteractiveModeContext {
 				void this.#handleGoalSessionEvent(event);
 			}),
 		);
+		// Shed re-computable TUI caches when the memory guard triggers GC under RSS pressure.
+		this.#stopListeners.add(
+			registerMemoryPressureCacheClearer(() => {
+				if (this.#stopped) return;
+				clearRenderCache();
+				clearGajaePetGifCache();
+			}),
+		);
 		// Set up theme file watcher
 		onThemeChange(() => {
 			if (this.#stopped) return;
 			clearRenderCache();
-			this.#ircSplitView.invalidateTheme();
 			configureDefaultComposerChrome(this.editor);
 			this.editor.setPlaceholder(this.#getComposerPlaceholder());
 			this.ui.invalidate();
@@ -1557,6 +1574,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		return container.render(width).length;
 	}
 
+	#providerDisplayLabel(provider: string): string {
+		return this.session.modelRegistry.getProviderDisplayName?.(provider) ?? provider;
+	}
+
 	updateEditorChrome(): void {
 		if (this.isBashMode) {
 			this.editor.borderColor = this.isBashNoContext
@@ -1584,9 +1605,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#setComposerTopBorder();
 		// Every live model switch (/model, profiles, cycling, fallback) refreshes the
 		// editor chrome; keep the welcome model/provider pills on the same signal.
+		const model = this.session.model;
 		this.#welcomeComponent?.setModel(
-			this.session.model?.name ?? "Unknown",
-			this.session.model?.provider ?? "Unknown",
+			model?.name ?? "Unknown",
+			model ? this.#providerDisplayLabel(model.provider) : "Unknown",
 		);
 		this.ui.requestRender();
 	}
@@ -1660,17 +1682,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	restoreComposer(): void {
-		if (this.petWidget) {
-			this.petWidget.remountComposer();
-		} else {
-			this.editorContainer.clear();
-			this.editorContainer.addChild(this.editor);
-		}
-		// Re-mounting after a cancelled action must invalidate the editor so the
-		// inline prompt suggestion is rendered again on the restored composer.
-		this.editor.invalidate();
-		this.ui.setFocus(this.editor);
-		this.ui.requestRender();
+		this.mainRoot.restoreComposer();
 	}
 
 	#createPetWidget(editor: CustomEditor): GajaePetWidget {
@@ -1694,7 +1706,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.resetAssistantTextPresentation();
 		this.chatContainer.clear();
 		const context = this.session.buildDisplaySessionContext();
-		this.renderSessionContext(context);
+		this.#uiHelpers.renderSessionContext(context, {
+			preserveBackgroundTools: policy === "reconcile-same-transcript",
+		});
 	}
 
 	#sanitizeTodoText(text: string): string {
@@ -1726,10 +1740,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	#addTodoContent(lines: string[]): void {
-		const content = new Text(lines.join("\n"), 1, 0);
-		this.todoContainer.addChild(
-			new IrcLeftLaneComponent(content, width => this.#ircSplitView.effectiveSidebarVisible(width)),
-		);
+		this.todoContainer.addChild(new Text(lines.join("\n"), 1, 0));
 	}
 
 	#renderTodoList(): void {
@@ -1870,7 +1881,6 @@ export class InteractiveMode implements InteractiveModeContext {
 				if (signal.aborted || this.#stopped || this.#isShuttingDown || !result.applied) return;
 				this.#selectorController.refreshConfiguration();
 				this.#syncEditorMaxHeight();
-				this.#syncIrcSidebarAvailabilityFromSettings();
 				this.updateEditorChrome();
 				this.showStatus(
 					result.settingsChanged
@@ -1964,6 +1974,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#subprocessTeardownUnsubscribe();
 		}
 		if (wasInitialized) this.ui.stop();
+		this.ui.dispose();
 		this.isInitialized = false;
 	}
 
@@ -2104,10 +2115,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		const petMode = settings.get("pet.mode");
 		this.petWidget?.dispose();
 
-		this.editorContainer.clear();
-		this.editor = nextEditor;
-		this.editorContainer.addChild(nextEditor);
-		this.ui.setFocus(nextEditor);
+		this.mainRoot.replaceEditor(nextEditor);
+		this.mainRoot.focus(nextEditor);
 
 		this.petWidget = this.#createPetWidget(nextEditor);
 		this.petWidget.setMode(petMode);
@@ -2391,13 +2400,9 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	renderSessionContext(
 		sessionContext: SessionContext,
-		options?: { updateFooter?: boolean; populateHistory?: boolean },
+		options?: { updateFooter?: boolean; populateHistory?: boolean; preserveBackgroundTools?: boolean },
 	): void {
-		const transcriptOnlyIrcObservationIds = this.#uiHelpers.renderSessionContext(sessionContext, options);
-		this.#eventController.reconcileIrcExpiryTimers(
-			this.#uiHelpers.getRenderedIrcInlineComponents(),
-			transcriptOnlyIrcObservationIds,
-		);
+		this.#uiHelpers.renderSessionContext(sessionContext, options);
 	}
 
 	rebuildInitialMessages(
@@ -2407,7 +2412,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	): void {
 		if (!this.#initialTranscriptPainted) return;
 		prepareTranscriptRebuild(this.ui, policy);
-		this.#uiHelpers.renderInitialMessages(prebuiltContext, options);
+		this.#uiHelpers.renderInitialMessages(prebuiltContext, {
+			...options,
+			preserveBackgroundTools: policy === "reconcile-same-transcript",
+		});
 	}
 	renderInitialMessages(prebuiltContext?: SessionContext, options?: { preserveExistingChat?: boolean }): void {
 		this.#uiHelpers.renderInitialMessages(prebuiltContext, options);
@@ -2459,12 +2467,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#commandController.handleSessionCommand();
 	}
 
-	handleJobsCommand(): Promise<void> {
-		return this.#commandController.handleJobsCommand();
-	}
-
-	handleUsageCommand(reports?: UsageReport[] | null): Promise<void> {
-		return this.#commandController.handleUsageCommand(reports);
+	handleUsageCommand(reports?: UsageReport[] | null, denied?: UsageDeniedAccount[]): Promise<void> {
+		return this.#commandController.handleUsageCommand(reports, denied);
 	}
 
 	async handleChangelogCommand(showFull = false): Promise<void> {
@@ -2562,17 +2566,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#selectorController.showDebugSelector();
 	}
 
-	showSessionObserver(): void {
-		const sessions = this.#observerRegistry.getSessions();
-		if (sessions.length <= 1) {
-			this.showStatus("No active subagent sessions");
-			return;
-		}
-		this.#selectorController.showSessionObserver(this.#observerRegistry);
-	}
-
-	showSessionsDashboard(): void {
-		void this.#selectorController.showSessionsDashboard();
+	showSessionObserver(tab?: HubTab, id?: string): void {
+		void this.#selectorController.showSessionObserver(this.#observerRegistry, this.#jobsObserver, tab, id);
 	}
 
 	isTranscriptViewerOpen(): boolean {
@@ -2679,22 +2674,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		return identityMap;
 	}
 
-	showJobsOverlay(): void {
-		if (!this.#jobsObserver) {
-			this.showStatus("Background jobs are unavailable in this session");
-			return;
-		}
-		this.#selectorController.showJobsOverlay(this.#jobsObserver);
-	}
-
-	showTasksPane(): void {
-		if (!this.#tasksAggregator) {
-			this.showStatus("Tasks are unavailable in this session");
-			return;
-		}
-		this.#selectorController.showTasksPane(this.#tasksAggregator);
-	}
-
 	resetObserverRegistry(): void {
 		this.#observerRegistry.resetSessions();
 		this.#observerRegistry.setMainSession(this.sessionManager.getSessionFile() ?? undefined);
@@ -2791,6 +2770,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#selectorController.showModelSelector(options);
 	}
 
+	refreshModelSelectorConfiguration(): void {
+		this.#selectorController.refreshConfiguration();
+	}
+
 	setAutoroutingEnabled(enabled: boolean): Promise<void> {
 		return this.#selectorController.setAutoroutingEnabled(enabled);
 	}
@@ -2815,8 +2798,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#selectorController.showUserMessageSelector(() => this.#prepareSessionSwitch(cleanupPreviousSessionUi));
 	}
 
-	showTreeSelector(): void {
-		this.#selectorController.showTreeSelector();
+	showTreeSelector(): Promise<void> {
+		return this.#selectorController.showTreeSelector();
 	}
 
 	showSessionSelector(): void {
@@ -2961,12 +2944,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#inputController.setToolsExpanded(expanded);
 	}
 
-	#resolveEffectiveIrcSidebarToggleKey(): string | null {
-		for (const key of this.keybindings.getKeys("app.irc.sidebar.toggle")) {
+	#resolveEffectiveIrcHubKey(): string | null {
+		for (const key of this.keybindings.getKeys("app.hub.irc.open")) {
 			if (this.editor.hasActionKey(key)) continue;
-			const shadowed = IRC_SIDEBAR_TOGGLE_SHADOWING_ACTIONS.some(action =>
-				this.keybindings.getKeys(action).includes(key),
-			);
+			const shadowed = IRC_HUB_SHADOWING_ACTIONS.some(action => this.keybindings.getKeys(action).includes(key));
 			if (!shadowed) return key;
 		}
 		return null;
@@ -2974,56 +2955,13 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	captureIrcArrivalSnapshot(): IrcArrivalSnapshot {
 		return {
-			panelVisible: this.#ircSplitView.effectiveSidebarVisible(this.ui.terminal.columns),
-			panelRequestedVisible: this.#ircSidebarRequestedVisible,
-			sidebarAvailable: this.#ircSidebarAvailable,
-			resolvedToggleKey: this.#resolveEffectiveIrcSidebarToggleKey(),
+			resolvedToggleKey: this.#resolveEffectiveIrcHubKey(),
 		};
 	}
-	toggleIrcSidebar(): void {
-		if (
-			!this.#ircSidebarAvailable ||
-			this.settings.get("irc.enabled") !== true ||
-			this.settings.get("irc.sidebar.enabled") !== true
-		)
-			return;
-		this.#ircSidebarRequestedVisible = !this.#ircSidebarRequestedVisible;
-		this.#ircSplitView.setVisible(this.#ircSidebarRequestedVisible);
-		this.#invalidateIrcSidebarRender();
-		this.ui.requestRender();
-	}
-
-	applyIrcSidebarAvailability(enabled: boolean): void {
-		this.#ircSidebarAvailable = enabled;
-		this.#ircSplitView.setVisible(enabled && this.#ircSidebarRequestedVisible);
-		this.#invalidateIrcSidebarRender();
-		this.ui.requestRender();
-	}
-
-	#syncIrcSidebarAvailabilityFromSettings(): void {
-		this.applyIrcSidebarAvailability(
-			this.settings.get("irc.enabled") === true && this.settings.get("irc.sidebar.enabled") === true,
-		);
-	}
-
-	resetIrcSidebarSession(): void {
-		const sidebarVisible = this.#ircSplitView.effectiveSidebarVisible(this.ui.terminal.columns);
-		const rightWidth = computeIrcSplitWidths(this.ui.terminal.columns).rightWidth;
-		const beforeToken = sidebarVisible ? getIrcSidebarSemanticToken(this.ircLedger, rightWidth) : "";
+	resetIrcSession(): void {
 		this.ircLedger.reset({ retireCurrentSessionIdentities: true });
-		this.#ircSplitView.resetSource();
-		const afterToken = sidebarVisible ? getIrcSidebarSemanticToken(this.ircLedger, rightWidth) : "";
-		this.#eventController.resetIrcObservations();
-		this.#ircSidebarRequestedVisible = false;
-		this.#ircSplitView.setVisible(false);
-		this.#uiHelpers.resetIrcSidebarHint();
-		this.#syncIrcSidebarAvailabilityFromSettings();
-		if (sidebarVisible && beforeToken !== afterToken) this.recordVisibleTranscriptMutation();
-	}
-
-	#invalidateIrcSidebarRender(): void {
-		clearRenderCache();
-		this.#ircSplitView.invalidate();
+		this.#eventController.resetIrcSession();
+		this.#uiHelpers.resetIrcHint();
 	}
 
 	toggleThinkingBlockVisibility(): void {

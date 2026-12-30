@@ -2,6 +2,12 @@
 
 Run `/hotkeys` inside an `gjc` session to see the active chords for your current build. The list reflects any remaps loaded from disk and any bindings added by extensions.
 
+## Agent Hub
+
+`/hub` or `app.session.observe` (default `Ctrl+S`) opens Sessions. Use `/hub sessions <id>` with a Task ID or the owned handle from a GJC receipt. `/hub jobs [id]`, `/jobs`, `/monitors` and `Alt+T` open Jobs. `/hub irc` or `app.hub.irc.open` (default `Alt+I`) opens IRC. The palette also lists the three tabs.
+
+Use `?` for inline navigation help. Escape backs out one level at a time. The child input owns text and Tab while composing; leave it before switching tabs.
+
 ## Customize keybindings
 
 User remaps live in `~/.gjc/agent/keybindings.json`. The file is a JSON object whose keys are keybinding action IDs and whose values are either one chord string or an array of chord strings. It is not read from `~/.gjc/agent/config.yml`, and there is no nested `keybindings` object.
@@ -63,7 +69,7 @@ Set an action to an empty array to disable it:
 | `app.clipboard.pasteText` | _(none)_ | Paste text from configured clipboard transport (`clipboard.transport: ssh`); command palette only |
 | `app.clipboard.copyPrompt` | `alt+shift+c` | Copy the whole prompt |
 | `app.stt.toggle` | `alt+h` | Toggle speech-to-text recording |
-| `app.irc.sidebar.toggle` | `alt+i` | Toggle IRC sidebar |
+| `app.hub.irc.open` | `alt+i` | Open Agent Hub: IRC |
 
 For setup, microphone permissions, first-use behavior, and troubleshooting, see [Speech-to-text](./speech-to-text.md).
 
@@ -73,7 +79,7 @@ On macOS, Option+Q queues a message for the next turn when the active terminal p
 
 When messages are queued, use Option+Up/Down on macOS (Alt+Up/Down on Windows) to open the queue and select a message. In the queue, Return edits the selected message, Forward Delete (`⌦`; Fn+Delete on compact Mac keyboards) removes it, Control+Up/Down reorders it within its delivery group, and Escape closes the queue. Reordering does not convert compaction, steer, and follow-up messages into one another.
 
-In the main GJC composer, plain `PageUp` / `PageDown` page the visible transcript lane instead of browsing prompt history; the status line and composer remain fixed at the bottom while manually scrolled. When GJC owns mouse input (`mouse.enabled: true`), the wheel moves the transcript by three rows per notch. Ordinary typing or paste keeps editor focus and returns to live output before editing; use `Up` / `Down` or `Ctrl+R` for prompt history. Autocomplete and selector surfaces still use `PageUp` / `PageDown` for list paging while they have focus.
+In the main GJC composer, plain `PageUp` / `PageDown` page the visible transcript lane instead of browsing prompt history; the status line and composer remain fixed at the bottom while manually scrolled. When GJC owns mouse input (`mouse.enabled: true`), the wheel moves the transcript by three rows per notch. In Agent Hub, the wheel scrolls the content under the pointer: the Sessions right-hand preview or focused transcript (or the visible transcript in narrow layouts), the Jobs list, and IRC history. Wheel over the Sessions roster never scrolls its preview. Ordinary typing or paste keeps editor focus and returns to live output before editing; use `Up` / `Down` or `Ctrl+R` for prompt history. Autocomplete and selector surfaces still use `PageUp` / `PageDown` for list paging while they have focus.
 
 ## Auditing default-key collisions
 
@@ -166,8 +172,6 @@ Authoritative inventory of the keybinding registry, one row per action. Generate
 | `app.session.fork` | alt+shift+f | composer |
 | `app.session.resume` | alt+shift+r | composer |
 | `app.session.observe` | ctrl+s | composer |
-| `app.session.dashboard` | _(none)_ | composer |
-| `app.jobs.open` | alt+j | composer |
 | `app.session.togglePath` | ctrl+p | selector |
 | `app.session.toggleSort` | ctrl+s | selector |
 | `app.session.rename` | ctrl+r | selector |
@@ -178,7 +182,7 @@ Authoritative inventory of the keybinding registry, one row per action. Generate
 | `app.plan.toggle` | alt+shift+p | composer |
 | `app.history.search` | ctrl+r | composer |
 | `app.stt.toggle` | alt+h | composer |
-| `app.irc.sidebar.toggle` | alt+i | composer |
+| `app.hub.irc.open` | alt+i | composer |
 | `app.transcript.browse` | _(none)_ | composer |
 | `app.transcript.prevTurn` | _(none)_ | composer |
 | `app.transcript.nextTurn` | _(none)_ | composer |

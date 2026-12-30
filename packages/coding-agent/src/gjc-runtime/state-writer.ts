@@ -4,7 +4,7 @@ import { constants as fsConstants, type Stats } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { flushDirectoryEntryPath } from "@gajae-code/natives";
+import * as piNatives from "@gajae-code/natives";
 import { sanitizeDisplayLine } from "@gajae-code/utils/sanitize-text";
 import { type FileLockOptions, withFileLock } from "../config/file-lock";
 import { captureManagedFileNoFollowBounded } from "../sdk/session-readonly/inspection";
@@ -915,7 +915,7 @@ async function flushWindowsPublicationDirectory(directoryPath: string): Promise<
 		await hook(directoryPath);
 		return;
 	}
-	const result = flushDirectoryEntryPath(directoryPath);
+	const result = piNatives.flushDirectoryEntryPath(directoryPath);
 	if (!result.ok) {
 		throw new Error(`durable publication directory barrier failed: ${result.code ?? "io_error"}`);
 	}
@@ -1987,18 +1987,6 @@ export async function rebuildActiveSnapshot(
 	return snapshotPath;
 }
 
-export async function mergeActiveState(
-	cwd: string,
-	sessionScope: string | ActiveSessionScope | undefined,
-	skill: string,
-	entry: SkillActiveEntry,
-	options?: StateWriterOptions,
-): Promise<ActiveEntryWriteResult> {
-	const entryWrite = await writeActiveEntry(cwd, sessionScope, skill, entry, options);
-	const snapshotPath = await rebuildActiveSnapshot(cwd, sessionScope, options);
-	return { entryPath: entryWrite.path, snapshotPath };
-}
-
 export async function writeArtifact(
 	targetPath: string,
 	content: string,
@@ -2044,22 +2032,6 @@ export async function softDelete(
 	);
 }
 
-export async function hardPruneJson(
-	targetPaths: readonly string[],
-	selector: HardPruneSelector,
-	options?: StateWriterOptions,
-): Promise<string[]> {
-	const targets: GenericHardPruneTarget[] = targetPaths.map(targetPath => ({ path: targetPath, category: "prune" }));
-	return hardPrune(
-		targets,
-		async context => {
-			const value = await context.readJson();
-			return selector({ path: context.path, value });
-		},
-		options,
-	);
-}
-
 export async function hardPrune(
 	targets: readonly GenericHardPruneTarget[],
 	selector: GenericHardPruneSelector,
@@ -2102,32 +2074,6 @@ export async function hardPrune(
 		});
 	}
 	return removed;
-}
-
-export async function forceOverwrite(
-	targetPath: string,
-	rawValue: unknown,
-	options?: ForceOverwriteOptions,
-): Promise<string> {
-	const auditOptions = {
-		...options,
-		audit: options?.audit ?? { category: "force", verb: "force-overwrite", owner: "gjc-state-cli", forced: true },
-	};
-	if (options?.raw === true) {
-		const filePath = resolveGjcTarget(targetPath, cwdForOptions(options));
-		await atomicWrite(filePath, jsonText(rawValue));
-		await maybeAudit(filePath, auditOptions);
-		return filePath;
-	}
-	return writeJsonAtomic(
-		targetPath,
-		{
-			forced: true,
-			forced_at: new Date().toISOString(),
-			value: rawValue,
-		},
-		auditOptions,
-	);
 }
 
 export async function appendAuditEntry(

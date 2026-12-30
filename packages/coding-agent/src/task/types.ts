@@ -14,6 +14,7 @@ import type { NestedRepoPatch } from "./worktree";
 /** Source of an agent definition */
 export type AgentSource = "bundled" | "user" | "project";
 export type ForkContextPolicy = "forbidden" | "allowed";
+export type UrlReadsPolicy = "forbidden" | "allowed";
 export type ForkContextMode = "none" | "receipt" | "last-turn" | "bounded" | "full";
 
 const parsePositiveIntegerEnvironment = (keys: string[], defaultValue: number): number => {
@@ -261,6 +262,7 @@ export interface AgentDefinition {
 	autoloadSkills?: string[];
 	hide?: boolean;
 	forkContext?: ForkContextPolicy;
+	urlReads?: UrlReadsPolicy;
 	bashAllowedPrefixes?: string[];
 	source: AgentSource;
 	filePath?: string;

@@ -51,12 +51,10 @@ import {
 	MODEL_ONBOARDING_API_PROVIDER_COMMAND,
 } from "../setup/model-onboarding-guidance";
 import {
-	addApiCompatibleProvider,
-	assertProviderConfigLoaded,
+	addLiveApiCompatibleProvider,
 	formatProviderPresetList,
 	formatProviderSetupResult,
 	parseProviderCompatibility,
-	reloadAndRefreshDiscoveryCatalog,
 } from "../setup/provider-onboarding";
 import { parseThinkingLevel } from "../thinking";
 import { getDisplayChangelogEntries } from "../utils/changelog";
@@ -82,7 +80,7 @@ import { commandConsumed, errorMessage, parseSlashCommand, parseSubcommand, usag
 import { renderProgressReportLines, renderProgressReportText } from "./helpers/progress-report";
 import { buildProviderAuthStatusText } from "./helpers/provider-auth-status";
 import { handleSshAcp } from "./helpers/ssh";
-import { buildUsageReportText, collectCachedUsageReports } from "./helpers/usage-report";
+import { buildUsageReportText, collectCachedUsageReports, collectUsageDeniedAccounts } from "./helpers/usage-report";
 import type {
 	BuiltinSlashCommand,
 	ParsedSlashCommand,
@@ -311,7 +309,7 @@ function providerSetupUsage(): string {
 	return [
 		"Provider onboarding",
 		"Presets: /provider add --preset <id> [--force]",
-		"Preset IDs and aliases include minimax, zai, alibaba, cline, command-code, goat, ionet, runcrate, cheaper-inference, standardcompute, uberllm, martllm, requesty, llmtr, worldrouter, teamorouter, atlara, aigrow, airub, straitly, impact-relay, hopscotch, morse, kunavo, bf16, and xindu.",
+		"Preset IDs and aliases include minimax, zai, alibaba, cline, command-code, goat, ionet, runcrate, cheaper-inference, standardcompute, uberllm, martllm, requesty, llmtr, worldrouter, teamorouter, atlara, aigrow, airub, straitly, impact-relay, hopscotch, morse, kunavo, bf16, xindu, droprouter, flatkey, gmicloud, haryai, voight, oaklm, and trustedrouter.",
 		`API providers: ${MODEL_ONBOARDING_API_PROVIDER_COMMAND} [--force]`,
 		`Available presets:\n${formatProviderPresetList()}`,
 		"Credential status: /provider status",
@@ -1378,26 +1376,6 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		},
 	},
 	{
-		name: "modelpreset",
-		description: "Switch to a saved model preset for this session",
-		acp: false,
-		handleTui: async (_command, runtime) => {
-			const { ctx } = runtime;
-			ctx.editor.setText("");
-			const names = [...ctx.session.modelRegistry.getModelProfiles().values()]
-				.filter(profile => profile.source === "user")
-				.map(profile => profile.name)
-				.sort();
-			if (!names.length) {
-				ctx.showStatus("No model presets saved. Open /model and press F2 to create one.");
-				return;
-			}
-			const picked = await ctx.showHookSelector("Switch to model preset", names);
-			if (picked === undefined) return;
-			return switchSessionPreset(toSlashCommandRuntime(runtime), picked);
-		},
-	},
-	{
 		name: "effort",
 		description: "Show or set model reasoning effort",
 		acpDescription: "Show or set model reasoning effort",
@@ -1727,8 +1705,28 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		},
 	},
 	{
+		name: "hub",
+		description: "Open Agent Hub: Sessions, Jobs or IRC",
+		allowArgs: true,
+		subcommands: [
+			{ name: "sessions", description: "Inspect Task or GJC children", usage: "[id]" },
+			{ name: "jobs", description: "Inspect background jobs", usage: "[id]" },
+			{ name: "irc", description: "Browse IRC history" },
+		],
+		handleTui: (command, runtime) => {
+			const [name = "sessions", id, extra] = command.args.split(/\s+/).filter(Boolean);
+			const tab = name === "sessions" ? "Sessions" : name === "jobs" ? "Jobs" : name === "irc" ? "IRC" : undefined;
+			if (!tab || extra || (tab === "IRC" && id)) {
+				runtime.ctx.showError("Usage: /hub sessions [id] | /hub jobs [id] | /hub irc");
+				return;
+			}
+			if (canClearComposer(runtime)) runtime.ctx.editor.setText("");
+			runtime.ctx.showSessionObserver(tab, id);
+		},
+	},
+	{
 		name: "jobs",
-		description: "Show async background jobs status",
+		description: "Open Agent Hub: Jobs",
 		acpDescription: "Show background jobs",
 		handle: async (_command, runtime) => {
 			const snapshot = runtime.session.getAsyncJobSnapshot({ recentLimit: 5 });
@@ -1757,9 +1755,9 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 			await runtime.output(lines.join("\n"));
 			return commandConsumed();
 		},
-		handleTui: async (_command, runtime) => {
-			await runtime.ctx.handleJobsCommand();
-			runtime.ctx.editor.setText("");
+		handleTui: (_command, runtime) => {
+			if (canClearComposer(runtime)) runtime.ctx.editor.setText("");
+			runtime.ctx.showSessionObserver("Jobs");
 		},
 	},
 	{
@@ -1839,7 +1837,7 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 				// the per-credential health verdict, not the bars.
 				const cached = args === "" ? collectCachedUsageReports(adapted) : [];
 				if (cached.length > 0) {
-					await runtime.ctx.handleUsageCommand(cached);
+					await runtime.ctx.handleUsageCommand(cached, collectUsageDeniedAccounts(adapted));
 				} else {
 					await adapted.output(await buildUsageReportText(adapted, { check: args === "check" }));
 				}
@@ -2066,17 +2064,17 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 	},
 	{
 		name: "monitors",
-		description: "Open the monitor/cron jobs overlay",
+		description: "Open Agent Hub: Jobs (monitors and cron)",
 		handleTui: (_command, runtime) => {
-			runtime.ctx.showJobsOverlay();
-			runtime.ctx.editor.setText("");
+			if (canClearComposer(runtime)) runtime.ctx.editor.setText("");
+			runtime.ctx.showSessionObserver("Jobs");
 		},
 	},
 	{
 		name: "tree",
 		description: "Navigate session tree (switch branches)",
-		handleTui: (_command, runtime) => {
-			runtime.ctx.showTreeSelector();
+		handleTui: async (_command, runtime) => {
+			await runtime.ctx.showTreeSelector();
 			runtime.ctx.editor.setText("");
 		},
 	},
@@ -2139,31 +2137,19 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 				);
 			}
 			try {
-				const result = await addApiCompatibleProvider({
-					compatibility: parsed.compat ? parseProviderCompatibility(parsed.compat) : undefined,
-					preset: parsed.preset,
-					providerId: parsed.provider,
-					baseUrl: parsed.baseUrl,
-					apiKeyEnv: parsed.apiKeyEnv,
-					models: parsed.models,
-					discover: parsed.discover,
-					force: parsed.force,
-				});
-				let recoveryHint: string | null = null;
-				if (result.discoveryEnabled && !result.preset) {
-					recoveryHint = await reloadAndRefreshDiscoveryCatalog(
-						runtime.session.modelRegistry,
-						result.providerId,
-						runtime.session.credentialSessionId,
-					);
-				} else {
-					await runtime.session.modelRegistry.refresh("offline", runtime.session.credentialSessionId);
-				}
-				assertProviderConfigLoaded(
+				const { result, recoveryHint } = await addLiveApiCompatibleProvider(
+					{
+						compatibility: parsed.compat ? parseProviderCompatibility(parsed.compat) : undefined,
+						preset: parsed.preset,
+						providerId: parsed.provider,
+						baseUrl: parsed.baseUrl,
+						apiKeyEnv: parsed.apiKeyEnv,
+						models: parsed.models,
+						discover: parsed.discover,
+						force: parsed.force,
+					},
 					runtime.session.modelRegistry,
-					result.providerId,
-					result.modelsPath,
-					result.credentialSource,
+					runtime.session.credentialSessionId,
 				);
 				await runtime.output(
 					recoveryHint
@@ -2205,32 +2191,20 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 					if (parsed.rejectedRawApiKey) {
 						throw new Error("Provider setup rejects raw --api-key values; use --api-key-env <ENV> instead.");
 					}
-					const result = await addApiCompatibleProvider({
-						compatibility: parsed.compat ? parseProviderCompatibility(parsed.compat) : undefined,
-						preset: parsed.preset,
-						providerId: parsed.provider,
-						baseUrl: parsed.baseUrl,
-						apiKeyEnv: parsed.apiKeyEnv,
-						models: parsed.models,
-						discover: parsed.discover,
-						force: parsed.force,
-						authStorage: runtime.ctx.session.modelRegistry.authStorage,
-					});
-					let recoveryHint: string | null = null;
-					if (result.discoveryEnabled && !result.preset) {
-						recoveryHint = await reloadAndRefreshDiscoveryCatalog(
-							runtime.ctx.session.modelRegistry,
-							result.providerId,
-							runtime.ctx.session.credentialSessionId,
-						);
-					} else {
-						await runtime.ctx.session.modelRegistry.refresh("offline", runtime.ctx.session.credentialSessionId);
-					}
-					assertProviderConfigLoaded(
+					const { result, recoveryHint } = await addLiveApiCompatibleProvider(
+						{
+							compatibility: parsed.compat ? parseProviderCompatibility(parsed.compat) : undefined,
+							preset: parsed.preset,
+							providerId: parsed.provider,
+							baseUrl: parsed.baseUrl,
+							apiKeyEnv: parsed.apiKeyEnv,
+							models: parsed.models,
+							discover: parsed.discover,
+							force: parsed.force,
+							authStorage: runtime.ctx.session.modelRegistry.authStorage,
+						},
 						runtime.ctx.session.modelRegistry,
-						result.providerId,
-						result.modelsPath,
-						result.credentialSource,
+						runtime.ctx.session.credentialSessionId,
 					);
 					runtime.ctx.showStatus(
 						recoveryHint
