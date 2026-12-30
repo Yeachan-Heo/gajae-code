@@ -427,6 +427,11 @@ function ToolCallRow({
 	const Body = tool.family === "todo" ? TodoToolBody : tool.family === "tool-search" ? ToolSearchBody : undefined;
 	const output = <ToolOutput message={message} />;
 	const detail = state?.kind === "ready" ? state.detail : undefined;
+	// Search results and todos have their own body and may have no shared details.
+	const showDetails =
+		open &&
+		state &&
+		(!detail || detail.truncated || detail.command !== undefined || detail.diff?.length || detail.args !== undefined);
 	// A stopped call reaches the Host as an errored result, but cancelling is not a failure.
 	const failed = message.isError === true && tool.status !== "cancelled";
 	return (
@@ -450,12 +455,12 @@ function ToolCallRow({
 					</span>
 				</summary>
 				{/* Nothing is requested or rendered for a closed card. */}
-				{open && state && (
+				{showDetails && (
 					<div className="tool-call-details">
 						<ToolCallDetails family={tool.family} state={state} />
 					</div>
 				)}
-				{state && open && Body === undefined && (
+				{showDetails && Body === undefined && (
 					<span className="tool-detail-heading tool-output-heading">{t("tools.detailOutput")}</span>
 				)}
 				{Body ? <Body message={message} detail={detail} output={output} /> : output}

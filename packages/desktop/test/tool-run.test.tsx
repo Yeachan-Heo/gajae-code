@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { DesktopMessage } from "@gajae-code/desktop-host/protocol";
-import type { DesktopToolCall } from "@gajae-code/desktop-host/tool-protocol";
+import type { DesktopToolCall, DesktopToolDetail } from "@gajae-code/desktop-host/tool-protocol";
 import type { Browser, BrowserContext, Page } from "puppeteer-core";
 import { browserPath, closeComponentFixture, componentFixture, componentReady } from "./component-fixture";
 import { startViteBrowser, VITE_BROWSER_SETUP_TIMEOUT_MS, type ViteBrowser } from "./vite-browser";
@@ -33,7 +33,7 @@ declare global {
 }
 
 /** The transcript map App renders (grouped entries in `data-transcript-message` wrappers, keyed through the same run memory) with a counting detail loader. */
-async function fixture(initial: DesktopMessage[]): Promise<{ context: BrowserContext; page: Page }> {
+async function fixture(initial: DesktopMessage[], detail?: DesktopToolDetail): Promise<{ context: BrowserContext; page: Page }> {
 	const { context, page } = await componentFixture(browser, origin);
 	try {
 		await componentReady(page, async () => {
@@ -45,7 +45,7 @@ async function fixture(initial: DesktopMessage[]): Promise<{ context: BrowserCon
 				import { groupTranscript, ToolRun, useTranscriptRuns } from '/src/transcript-groups.tsx';
 				const h = React.createElement;
 				const loads = [];
-				const source = { load: async callId => { loads.push(callId); return { callId, command: 'command ' + loads.length }; } };
+				const source = { load: async callId => { loads.push(callId); return ${JSON.stringify(detail ?? null)} ?? { callId, command: 'command ' + loads.length }; } };
 				let update;
 				function Fixture() {
 					const [messages, setMessages] = React.useState(${JSON.stringify(initial)});
@@ -79,6 +79,27 @@ const tag = (page: Page, selector: string) =>
 	page.$eval(selector, node => { (node as HTMLElement).dataset.fixtureTag = "kept"; });
 
 suite("tool cards and runs in a mounted transcript", () => {
+	test("expanded tool search shows its results directly below the summary without a blank panel", async () => {
+		const message = call("call:s", "s", "done", "tool-search");
+		message.toolName = "search_tool_bm25";
+		const { context, page } = await fixture([message], {
+			callId: "s",
+			toolSearch: { query: "web search engine internet query web_search", activated: ["web_search"],
+				matches: [{ name: "web_search", label: "Web Search", description: "Search the web" }], total: 1 },
+		});
+		try {
+			await page.click(".tool-call summary");
+			await page.waitForSelector(".tool-search-body", { visible: true });
+			for (const width of [1280, 390]) {
+				await page.setViewport({ width, height: 800 });
+				const gap = await page.$eval(".tool-search-body", body => body.getBoundingClientRect().top - body.parentElement!.querySelector("summary")!.getBoundingClientRect().bottom);
+				expect(gap).toBe(6);
+				expect(await page.$(".tool-call-details")).toBeNull();
+				expect(await page.$eval(".tool-search-body", body => body.textContent)).toContain("Web Search");
+			}
+		} finally { await closeComponentFixture(context, page); }
+	}, 30000);
+
 	test("details load on first open, again when the status changes, and the card is never remounted", async () => {
 		const { context, page } = await fixture([call("call:a", "a", "running")]);
 		try {
