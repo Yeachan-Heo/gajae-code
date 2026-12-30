@@ -3093,10 +3093,26 @@ function hasRequestedLeaf(leafId: string | null | undefined): leafId is string {
 	return typeof leafId === "string";
 }
 
+function previewHasUnresolvedToolResults(entries: readonly SessionMessageEntry[]): boolean {
+	const called = new Set<string>();
+	for (const entry of entries) {
+		const message = entry.message;
+		if (message.role === "assistant") {
+			for (const block of message.content) {
+				if (block.type === "toolCall") called.add(block.id);
+			}
+		} else if (message.role === "toolResult" && message.toolName !== "read") {
+			if (!called.has(message.toolCallId)) return true;
+		}
+	}
+	return false;
+}
+
 function previewHasUsableEntries(cache: ObserverCache, leafId: string | null | undefined): boolean {
 	if (leafId === null) return true;
 	if (cache.entries.length === 0) return false;
 	if (leafId !== undefined && !cache.rawEntries.some(entry => entry.id === leafId)) return false;
+	if (previewHasUnresolvedToolResults(cache.entries)) return false;
 	return true;
 }
 

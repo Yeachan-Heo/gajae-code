@@ -1301,6 +1301,33 @@ describe("Agent Hub immediate open and deferred retained loading", () => {
 		}
 	});
 
+	test("bounded preview expands past a tail whose retained tool result lacks its call", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "window-orphan-tool-result.jsonl");
+		await Bun.write(
+			file,
+			transcript([
+				messageLine("intro", "INTRO-MARKER"),
+				assistantToolCallLine("call-entry", "call-1", "intro"),
+				customPadLine("pad", "call-entry", "P".repeat(300 * 1024)),
+				toolResultLine("result-entry", "call-1", "RETAINED-TOOL-RESULT", "pad"),
+			]),
+		);
+		const registry = mainRegistry();
+		const rows = [retainedRow("child", { sessionFile: file })];
+		const overlay = hostedOverlay(registry, () => rows);
+		try {
+			const preview = () => overlay.renderHubDetail(120, 30, { previewKey: "GJC:child" }).join("\n");
+			await waitFor(() => preview().includes("RETAINED-TOOL-RESULT"), 1000);
+			expect(preview()).not.toContain("No transcript entries yet");
+			overlay.refreshFromRegistry();
+			await Bun.sleep(10);
+			expect(preview()).toContain("RETAINED-TOOL-RESULT");
+		} finally {
+			overlay.dispose();
+		}
+	});
+
 	test("revalidation after a forced full reload stays incremental instead of rereading the whole file", async () => {
 		const directory = await tempDir();
 		const file = path.join(directory, "full-revalidate.jsonl");
