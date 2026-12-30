@@ -18,6 +18,7 @@ import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/sessio
 import { FileSessionStorage, SessionDeleteVerificationError } from "../session/session-storage";
 import type { CreateAgentSessionResult } from "./session";
 import { parseStoredSessionEntriesStrict } from "./session-readonly/format";
+import { readSessionMetadata } from "./session-readonly/metadata";
 
 function embeddedOwnership(owner: { readonly surface: SessionOwnerSurface } | undefined): {
 	surface: SessionOwnerSurface;
@@ -28,6 +29,20 @@ function embeddedOwnership(owner: { readonly surface: SessionOwnerSurface } | un
 /** Read-only previews may traverse unknown entry kinds without displaying their contents. */
 export interface EmbeddedTranscriptReadOptions {
 	unknownEntries?: "topology";
+}
+
+/** A transcript header's identity, without conversation text or session-management state. */
+export interface EmbeddedSessionMetadata {
+	readonly id: string;
+	readonly cwd: string;
+	readonly title?: string;
+}
+
+/** Read one transcript's header metadata without opening a session or exposing its messages. */
+export async function readEmbeddedSessionMetadata(file: string): Promise<EmbeddedSessionMetadata | undefined> {
+	const [metadata] = await readSessionMetadata([file]);
+	if (!metadata) return undefined;
+	return { id: metadata.id, cwd: metadata.cwd, ...(metadata.title === undefined ? {} : { title: metadata.title }) };
 }
 
 /** Where a transcript stands on disk relative to one open session's copy of it. */

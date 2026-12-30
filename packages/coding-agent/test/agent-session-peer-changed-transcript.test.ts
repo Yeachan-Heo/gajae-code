@@ -44,6 +44,7 @@ const COMPACTION_HOOK_SOURCE = [
 	'\tpi.registerCommand("r5-status", { handler: async () => { globalThis.__r5StatusRuns = (globalThis.__r5StatusRuns ?? 0) + 1; } });',
 	'\tpi.registerCommand("r5-trigger", { handler: async () => { pi.sendMessage({ customType: "r5", content: "triggered turn", display: false }, { triggerTurn: true }); } });',
 	'\tpi.registerCommand("r5-compact", { handler: async (_args, ctx) => { await ctx.compact(); } });',
+	'\tpi.registerCommand("r5-fail", { handler: async (args) => { throw new Error("secret-error-marker:" + args); } });',
 	'\tpi.on("before_agent_start", async () => { globalThis.__r5BeforeAgentStart = (globalThis.__r5BeforeAgentStart ?? 0) + 1; });',
 	'\tpi.on("session_before_compact", async event => ({',
 	"\t\tcompaction: {",
@@ -475,6 +476,48 @@ describe("AgentSession on a transcript another process changed", () => {
 
 		expect(runs.__r5StatusRuns).toBe(1);
 		expect(harness.counts()).toEqual(before);
+	});
+
+	it("reports a handled extension slash command outcome as completed exactly once", async () => {
+		const harness = await setup({ withHooks: true });
+		const runs = globalThis as { __r5StatusRuns?: number };
+		runs.__r5StatusRuns = 0;
+		const secretArgs = "secret-args-marker";
+		const outcomes: string[] = [];
+
+		await harness.session.prompt(`/r5-status ${secretArgs}`, {
+			onLocalCommandOutcome: (outcome: string) => outcomes.push(outcome),
+		});
+
+		expect(runs.__r5StatusRuns).toBe(1);
+		expect(outcomes).toEqual(["completed"]);
+		expect(JSON.stringify(outcomes)).not.toContain(secretArgs);
+	});
+
+	it("reports a caught extension slash command throw as failed without args or error", async () => {
+		const harness = await setup({ withHooks: true });
+		const secretArgs = "secret-args-marker";
+		const secretError = "secret-error-marker";
+		const outcomes: unknown[] = [];
+
+		await harness.session.prompt(`/r5-fail ${secretArgs}`, {
+			onLocalCommandOutcome: (outcome: unknown) => outcomes.push(outcome),
+		});
+
+		expect(outcomes).toEqual(["failed"]);
+		expect(JSON.stringify(outcomes)).not.toContain(secretArgs);
+		expect(JSON.stringify(outcomes)).not.toContain(secretError);
+	});
+
+	it("does not report a local command outcome for an ordinary model prompt", async () => {
+		const harness = await setup({ withHooks: true });
+		const outcomes: unknown[] = [];
+
+		await harness.session.prompt("ordinary model prompt", {
+			onLocalCommandOutcome: (outcome: unknown) => outcomes.push(outcome),
+		});
+
+		expect(outcomes).toEqual([]);
 	});
 
 	it("refuses a skill on a stuck session before resolving it", async () => {
