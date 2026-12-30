@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { BigIntStats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -36,7 +36,6 @@ import {
 } from "../host/control/runtime-gate";
 import { createDefaultSdkHostModelResolver, type SdkHostModelResolver } from "../host/model-pin";
 import {
-	INHERITED_CONTEXT_INSTALL_V1,
 	INHERITED_CONTEXT_INSTALL_V2,
 	type InheritedContext,
 	inheritedContextForVersion,
@@ -97,6 +96,7 @@ import {
 	readBrokerRestartIntent,
 	redactBrokerDiscovery,
 	rollbackBrokerDiscoveryIfCurrent,
+	writeAcpParentBootstrap,
 } from "./discovery";
 import {
 	endpointIncarnation,
@@ -1342,6 +1342,10 @@ const BROKER_TASK_ARTIFACT_OWNER_CLEANUP_FIELDS = [
 ] as const;
 
 export function normalizeBrokerInput(operation: string, input: Record<string, unknown>): InputNormalization {
+	if (input.parentSurface !== undefined)
+		return error("invalid_input", "parentSurface is broker-issued and cannot be selected by clients.");
+	if (input.acpParentCapability !== undefined)
+		return error("invalid_input", "acpParentCapability is broker-issued and cannot be selected by clients.");
 	if (operation === "session.revise") {
 		const request = brokerSessionRevisionRequest(input);
 		return isBrokerResponse(request) ? request : { input: { ...request } };
@@ -2329,6 +2333,8 @@ export class Broker {
 	readonly #parentSpawnPending = new WeakMap<BrokerConnectionIdentity, Map<string, Set<Promise<void>>>>();
 	readonly #parentTurns = new Map<string, Map<string, string>>();
 	readonly #parentTurnCancellations = new Map<string, Promise<BrokerResponse>>();
+	readonly #acpParentCapabilityKey = randomBytes(32);
+	readonly #acpParentBootstrap = randomBytes(32).toString("base64url");
 	discovery: BrokerDiscovery | null = null;
 	#lock: string;
 	#owner = randomBytes(12).toString("hex");
@@ -2653,7 +2659,7 @@ export class Broker {
 		if (!store) return error("unavailable", "spawn authority is unavailable");
 		const claim = store.claim(lifecycleIdentity);
 		if (!claim) return { ok: true, result: { status: "closed" } };
-		if (claim.parentRootSessionId !== parent.lease.host.ownerSessionId)
+		if ((claim.parentSessionId ?? claim.parentRootSessionId) !== parent.lease.host.ownerSessionId)
 			return error("not_owned", "Child is not owned by this parent connection.");
 		const authority = store.authority(lifecycleIdentity);
 		if (authority) {
@@ -3091,6 +3097,11 @@ export class Broker {
 	): Promise<BrokerResponse> {
 		const key = await getBrokerIdentityKey(this.settings.agentDir);
 		admission.parent?.lease.assertCurrent(admission.parent.connection);
+		const parentRootSessionId = admission.parent
+			? (admission.parent.context.rootSessionId ?? admission.parent.lease.host.ownerSessionId)
+			: undefined;
+		const parentSessionId = admission.parent?.lease.host.ownerSessionId;
+		const parentDepth = admission.parent ? (admission.parent.context.depth ?? 0) : 0;
 		const authority = this.#spawnAuthority;
 		if (!authority) return error("unavailable", "spawn authority is unavailable");
 		const requestBindingMac = spawnBindingMac(
@@ -3168,8 +3179,10 @@ export class Broker {
 					lifecycleIdentity,
 					existingBindingMac,
 					existingBindingMac ?? requestBindingMac,
-					admission.parent ? admission.ownerSessionId : undefined,
+					parentRootSessionId,
 					worktreeIntent,
+					parentDepth,
+					parentSessionId,
 				);
 				if (decision.kind === "owner") {
 					setOwner(true);
@@ -3193,8 +3206,10 @@ export class Broker {
 						lifecycleIdentity,
 						undefined,
 						requestBindingMac,
-						admission.parent ? admission.ownerSessionId : undefined,
+						parentRootSessionId,
 						worktreeIntent,
+						parentDepth,
+						parentSessionId,
 					);
 					if (decision.kind === "owner") {
 						setOwner(true);
@@ -3211,8 +3226,10 @@ export class Broker {
 						lifecycleIdentity,
 						bindingMac,
 						requestBindingMac,
-						admission.parent ? admission.ownerSessionId : undefined,
+						parentRootSessionId,
 						worktreeIntent,
+						parentDepth,
+						parentSessionId,
 					);
 				}
 			}
@@ -3221,6 +3238,11 @@ export class Broker {
 				return error(
 					"capacity",
 					`Hosted child cap ${decision.cap} reached for this root. Close an existing child and wait for confirmed host release to free a slot; finishing its turn does not free a slot.`,
+				);
+			if (decision.kind === "depth")
+				return error(
+					"capacity",
+					`Hosted child depth limit ${decision.maxDepth} reached for this root. Nested children inherit the root ownership and concurrency budget.`,
 				);
 			if (decision.kind === "worktree_in_use")
 				return error(
@@ -3986,7 +4008,10 @@ export class Broker {
 							version: SPAWN_RELATION_VERSION,
 							relationId: spawnRelationId(lifecycleIdentity),
 							parentSessionId: admission.parent.lease.host.ownerSessionId,
-							rootSessionId: current.parentRootSessionId ?? admission.parent.lease.host.ownerSessionId,
+							rootSessionId:
+								current.parentRootSessionId ??
+								admission.parent.context.rootSessionId ??
+								admission.parent.lease.host.ownerSessionId,
 							childSessionId: childId,
 							...(admission.label === undefined ? {} : { label: admission.label }),
 							...(admission.spawningToolCallId === undefined
@@ -4455,14 +4480,18 @@ export class Broker {
 						pinned: pinnedRegistration,
 						frameWithCapabilities: (id, _row, capabilities) => {
 							const childContext = inheritedContextForVersion(
-								context,
+								{
+									...context,
+									rootSessionId: context.rootSessionId ?? lease.host.ownerSessionId,
+									depth: (context.depth ?? 0) + 1,
+								},
 								capabilities.has(INHERITED_CONTEXT_INSTALL_V2) ? 2 : 1,
 							);
 							return { ...inheritedContextFrame(authorityKey, binding, childContext), id };
 						},
 						responseType: "inherited_context_install_result",
 						timeoutMs: 2_000,
-						requiredCapability: INHERITED_CONTEXT_INSTALL_V1,
+						requiredCapability: INHERITED_CONTEXT_INSTALL_V2,
 						signal: lease.signal,
 						beforeSend: () => lease.assertCurrent(connection),
 					});
@@ -4735,7 +4764,7 @@ export class Broker {
 						substrateKind: launchedProof?.substrateKind ?? "headless",
 						code: "child_registration_failed",
 						message: contextInstallationPending
-							? "Inherited child context was not installed. Update host support for inherited_context_install_v1 and retry with a live parent using persisted auth."
+							? "Inherited child context was not installed. Update host support for inherited_context_install_v2 and retry with a live parent using persisted auth."
 							: "session.spawn child host failed before registration",
 					};
 					try {
@@ -6356,6 +6385,7 @@ export class Broker {
 			const incarnation = brokerProcessIncarnation(process.pid);
 			if (!incarnation) throw new Error("Broker process incarnation is unavailable.");
 			const token = newBrokerToken();
+			await writeAcpParentBootstrap(this.settings.agentDir, this.#acpParentBootstrap);
 			this.#transport = new BrokerTransport(this, token, this.settings.port);
 			const port = await this.#transport.start();
 			this.#throwIfStartupAborted();
@@ -6378,6 +6408,7 @@ export class Broker {
 				filtersSessionEnv: 1,
 				...(this.settings.embeddedLaunchEnvVerified ? { filtersEmbeddedLaunchEnv: 1 as const } : {}),
 				exitReceipts: 1,
+				acpParentEnrollment: 1,
 				subsessions: 1,
 				host: "127.0.0.1",
 				port,
@@ -6621,6 +6652,37 @@ export class Broker {
 	}
 	status(): RedactedBrokerDiscovery | null {
 		return this.discovery ? redactBrokerDiscovery(this.discovery) : null;
+	}
+
+	/** Verify the private bootstrap credential written for the ACP adapter only. */
+	acceptsAcpParentBootstrap(value: unknown): boolean {
+		return (
+			typeof value === "string" &&
+			value.length === this.#acpParentBootstrap.length &&
+			timingSafeEqual(Buffer.from(value), Buffer.from(this.#acpParentBootstrap))
+		);
+	}
+
+	/** Mint one unforgeable, broker-issued ACP parent-enrollment capability. */
+	issueAcpParentCapability(): string {
+		const nonce = randomBytes(24).toString("base64url");
+		return `${nonce}.${createHmac("sha256", this.#acpParentCapabilityKey)
+			.update(`acp-parent-enrollment-v1:${nonce}`)
+			.digest("base64url")}`;
+	}
+
+	#acceptsAcpParentCapability(value: unknown): boolean {
+		if (typeof value !== "string" || value.length > 128) return false;
+		const dot = value.indexOf(".");
+		if (dot !== 32 || dot !== value.lastIndexOf(".")) return false;
+		const nonce = value.slice(0, dot);
+		const presented = value.slice(dot + 1);
+		if (!/^[A-Za-z0-9_-]{32}$/.test(nonce) || !/^[A-Za-z0-9_-]{43}$/.test(presented)) return false;
+		const expected = createHmac("sha256", this.#acpParentCapabilityKey)
+			.update(`acp-parent-enrollment-v1:${nonce}`)
+			.digest();
+		const actual = Buffer.from(presented, "base64url");
+		return actual.length === expected.length && timingSafeEqual(actual, expected);
 	}
 	#fence(kind: BrokerFenceReason): void {
 		if (this.#publicationState === "stopping") return;
@@ -7536,6 +7598,18 @@ export class Broker {
 		connection?: BrokerConnectionIdentity,
 	): Promise<BrokerResponse> {
 		if (this.#stopping) return error("broker_restarting", "broker is stopping");
+		if (input.parentSurface !== undefined)
+			return error("invalid_input", "parentSurface is broker-issued and cannot be selected by clients.");
+		let acpParentLaunch = false;
+		if (Object.hasOwn(input, "acpParentCapability")) {
+			if (operation !== "session.create" && operation !== "session.fork" && operation !== "session.resume")
+				return error("invalid_input", "acpParentCapability is only accepted for lifecycle session launches.");
+			if (!this.#acceptsAcpParentCapability(input.acpParentCapability))
+				return error("not_owned", "ACP parent enrollment capability is invalid.");
+			const { acpParentCapability: _acpParentCapability, ...rest } = input;
+			input = rest;
+			acpParentLaunch = true;
+		}
 		if (operation === "subsession.enroll") {
 			if (
 				Object.keys(input).some(key => !["ownerSessionId", "epoch", "capability", "cwd"].includes(key)) ||
@@ -7620,6 +7694,7 @@ export class Broker {
 		const normalization = normalizeBrokerInput(operation, input);
 		if (isBrokerResponse(normalization)) return normalization;
 		input = normalization.input;
+		if (acpParentLaunch) input = { ...input, parentSurface: "acp" };
 		if (operation === "session.release_idle") {
 			if (
 				!closeTargetAuthority(input).endpointIncarnation ||
