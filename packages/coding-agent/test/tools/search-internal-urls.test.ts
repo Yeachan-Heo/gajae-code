@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -6,6 +7,7 @@ import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { InternalUrlRouter, LocalProtocolHandler } from "@gajae-code/coding-agent/internal-urls";
 import { ArtifactManager } from "@gajae-code/coding-agent/session/artifacts";
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
+import { AstGrepTool } from "@gajae-code/coding-agent/tools/ast-grep";
 import { FindTool } from "@gajae-code/coding-agent/tools/find";
 import { SearchTool } from "@gajae-code/coding-agent/tools/search";
 import type { GrepOptions, GrepResult, grep as grepFn } from "@gajae-code/natives";
@@ -534,4 +536,50 @@ describe("SearchTool internal URL resolution", () => {
 		expect(calls.map(call => path.resolve(call.path))).toEqual([path.resolve(tmpDir, "mixed.txt")]);
 		expect(successorReads()).toBe(0);
 	});
+
+	for (const toolName of ["search", "find", "ast_grep"] as const) {
+		it(`prevents ${toolName} from using successor directories for delayed agent:// paths`, async () => {
+			const content = "agent needle line\n";
+			const bytes = Buffer.from(content);
+			await Bun.write(path.join(artifactsDir, "0-task.md"), bytes);
+			await Bun.write(
+				path.join(artifactsDir, "0-task.md.meta.json"),
+				JSON.stringify({
+					id: "0-task",
+					kind: "agent-output",
+					sizeBytes: bytes.byteLength,
+					lineCount: 1,
+					sha256: createHash("sha256").update(bytes).digest("hex"),
+					createdAt: "2026-01-01T00:00:00.000Z",
+				}),
+			);
+			await Bun.write(path.join(artifactsDir, "5.bash.log"), "second target\n");
+			const original = Symbol();
+			let owner = original;
+			let successorDirReads = 0;
+			const session = createSession({
+				getSessionId: () => "same-session",
+				getSessionIdentityGeneration: () => 7,
+				getArtifactOwnerToken: () => owner,
+				getArtifactsDir: () => {
+					if (owner !== original) successorDirReads++;
+					return artifactsDir;
+				},
+				getAuthorizedArtifactsDirs: () => {
+					if (owner !== original) successorDirReads++;
+					return [artifactsDir];
+				},
+			});
+			const paths = ["agent://0-task", "artifact://5"];
+			const pending =
+				toolName === "find"
+					? new FindTool(session).execute("test-call", { paths })
+					: toolName === "ast_grep"
+						? new AstGrepTool(session).execute("test-call", { paths, pat: "needle" })
+						: new SearchTool(session).execute("test-call", { paths, pattern: "needle" });
+			owner = Symbol();
+			await expect(pending).rejects.toThrow("Session artifact read is not authorized");
+			expect(successorDirReads).toBe(0);
+		});
+	}
 });

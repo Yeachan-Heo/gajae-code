@@ -1,6 +1,52 @@
 import type { ToolSession } from ".";
 import { ToolError } from "./tool-errors";
 
+const ARTIFACT_OWNER_URL = /^(?:artifact|agent):\/\//i;
+
+interface ArtifactDirectories {
+	getArtifactsDir: () => string | null;
+	getAuthorizedArtifactsDirs: () => readonly string[];
+}
+
+interface ToolArtifactUrlOwner extends ArtifactDirectories {
+	assert: () => void;
+}
+
+/** Protocol readers can ask for the roots again after I/O. Check before invoking either getter. */
+export function guardArtifactDirectories(
+	source: Partial<ArtifactDirectories>,
+	assert: () => void,
+): ArtifactDirectories {
+	return {
+		getArtifactsDir() {
+			assert();
+			return source.getArtifactsDir?.() ?? null;
+		},
+		getAuthorizedArtifactsDirs() {
+			assert();
+			return source.getAuthorizedArtifactsDirs?.() ?? [];
+		},
+	};
+}
+
+function isArtifactOwnerUrl(input: string): boolean {
+	const trimmed = input.trim();
+	const unquoted =
+		trimmed.length > 1 && trimmed.startsWith('"') && trimmed.endsWith('"') ? trimmed.slice(1, -1) : trimmed;
+	return ARTIFACT_OWNER_URL.test(unquoted);
+}
+
+/** Bind the initiating owner to artifact-backed URL reads and the directory getters they consult. */
+export function captureArtifactUrlOwner(
+	session: ToolSession,
+	paths: readonly string[],
+	options?: { allowRelocation?: boolean; denial?: string },
+): ToolArtifactUrlOwner | undefined {
+	if (!paths.some(isArtifactOwnerUrl)) return undefined;
+	const assert = captureToolArtifactOwner(session, options);
+	return { assert, ...guardArtifactDirectories(session, assert) };
+}
+
 /** Pin the initiating session across work that precedes output allocation. */
 export function captureToolArtifactOwner(
 	session: ToolSession,
