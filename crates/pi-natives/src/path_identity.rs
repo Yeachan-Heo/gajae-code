@@ -19775,16 +19775,20 @@ mod platform {
 			fs::write(&destination, b"old bytes").expect("write destination file");
 			let expected_source = identity(&staged);
 			let expected_destination = identity(&destination);
-			let mut attributes = fs::metadata(&destination)
-				.expect("stat destination file")
-				.permissions();
-			attributes.set_readonly(true);
-			fs::set_permissions(&destination, attributes).expect("set destination readonly");
-			let mut attributes = fs::metadata(&destination)
-				.expect("stat destination file")
-				.permissions();
-			attributes.set_readonly(false);
-			fs::set_permissions(&destination, attributes).expect("clear destination readonly");
+			// ChangeTime follows the system clock tick, so a toggle inside the snapshot's
+			// tick leaves it unchanged. Repeat until the metadata generation advances.
+			let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+			while identity(&destination).ctime_ns == expected_destination.ctime_ns {
+				assert!(std::time::Instant::now() < deadline, "destination ChangeTime did not advance");
+				std::thread::sleep(std::time::Duration::from_millis(20));
+				for readonly in [true, false] {
+					let mut attributes = fs::metadata(&destination)
+						.expect("stat destination file")
+						.permissions();
+					attributes.set_readonly(readonly);
+					fs::set_permissions(&destination, attributes).expect("toggle destination readonly");
+				}
+			}
 			let result =
 				exact_replace_path(&staged, &destination, &expected_source, &expected_destination);
 			assert!(!result.ok);
