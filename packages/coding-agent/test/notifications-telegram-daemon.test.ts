@@ -1514,7 +1514,7 @@ describe("Telegram daemon retained owner lifecycle", () => {
 					randomId: () => "pending-intent-owner",
 				}),
 			).toMatchObject({ acquired: true });
-			fs.writeFileSync(
+			await Bun.write(
 				paths.recoveryIntent,
 				JSON.stringify({
 					schema: "gjc.notification-recovery-intent.v1",
@@ -1568,7 +1568,7 @@ describe("Telegram daemon retained owner lifecycle", () => {
 					await baseFs.writeFile(file, data, options);
 					if (!injected && path.resolve(String(file)) === path.resolve(paths.steal)) {
 						injected = true;
-						await fs.promises.writeFile(
+						await Bun.write(
 							paths.recoveryIntent,
 							JSON.stringify({
 								schema: "gjc.notification-recovery-intent.v1",

@@ -1354,7 +1354,7 @@ exec "${realMv}" "$@"
 			supportsRetireOnly: false,
 			logPrefix: "old:",
 		});
-		fs.writeFileSync(existingPath, existing);
+		await Bun.write(existingPath, existing);
 		fs.chmodSync(existingPath, 0o755);
 		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
 		const payload = legacyCandidateScript({ version: VERSION, logPrefix: "new:", stopJson: unconfiguredStopJson() });
@@ -1367,17 +1367,17 @@ exec "${realMv}" "$@"
 
 		const result = await runInstaller(["--binary"], { GJC_FAKE_GJC_LOG: invocationLog });
 		expect(result.exitCode).not.toBe(0);
-		expect(fs.readFileSync(existingPath, "utf8")).toBe(existing);
+		expect((await Bun.file(existingPath).text())).toBe(existing);
 		expect(result.stderr + result.stdout).toContain("an older installed gjc runtime may be starting");
 		expect(result.stderr + result.stdout).toContain("Install the latest gjc release, which supports --retire-only.");
-		const calls = fs.readFileSync(invocationLog, "utf8").trim().split("\n");
+		const calls = (await Bun.file(invocationLog).text()).trim().split("\n");
 		expect(calls).not.toContain("new:daemon stop --all --force --json");
 	});
 
 	test("legacy candidate upgrade fails closed when an installed runtime is resolvable outside the destination", async () => {
 		const installedPath = path.join(sandbox.root, ".bun", "bin", "gjc");
 		fs.mkdirSync(path.dirname(installedPath), { recursive: true });
-		fs.writeFileSync(installedPath, fakeGjcScript({ version: "0.24.1", supportsRetireOnly: false }));
+		await Bun.write(installedPath, fakeGjcScript({ version: "0.24.1", supportsRetireOnly: false }));
 		fs.chmodSync(installedPath, 0o755);
 		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
 		const payload = legacyCandidateScript({ version: VERSION, logPrefix: "new:", stopJson: unconfiguredStopJson() });
@@ -1393,7 +1393,7 @@ exec "${realMv}" "$@"
 		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
 		expect(result.stderr + result.stdout).toContain("an older installed gjc runtime may be starting");
 		expect(result.stderr + result.stdout).toContain("Install the latest gjc release, which supports --retire-only.");
-		const calls = fs.readFileSync(invocationLog, "utf8").trim().split("\n");
+		const calls = (await Bun.file(invocationLog).text()).trim().split("\n");
 		expect(calls).not.toContain("new:daemon stop --all --force --json");
 	});
 
@@ -1415,7 +1415,7 @@ exec "${realMv}" "$@"
 		const result = await runInstaller(["--binary"], { GJC_FAKE_GJC_LOG: invocationLog });
 		expect(result.exitCode).toBe(0);
 		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(true);
-		const calls = fs.readFileSync(invocationLog, "utf8").trim().split("\n");
+		const calls = (await Bun.file(invocationLog).text()).trim().split("\n");
 		expect(calls).toContain("new:daemon stop --all --force --json");
 		expect(calls).toContain("new:update update-recovery");
 	});
@@ -1424,7 +1424,7 @@ exec "${realMv}" "$@"
 		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
 		const statePath = path.join(sandbox.root, ".gjc", "agent", "sdk", "daemons", "discord", "state.json");
 		fs.mkdirSync(path.dirname(statePath), { recursive: true });
-		fs.writeFileSync(
+		await Bun.write(
 			statePath,
 			JSON.stringify({
 				version: 1,
@@ -1455,7 +1455,7 @@ exec "${realMv}" "$@"
 		expect(result.exitCode).not.toBe(0);
 		expect(result.stderr + result.stdout).toContain("pre-update daemon retirement failed");
 		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
-		const calls = fs.readFileSync(invocationLog, "utf8").trim().split("\n");
+		const calls = (await Bun.file(invocationLog).text()).trim().split("\n");
 		expect(calls).toContain("new:daemon status --all --json");
 		expect(calls).not.toContain("new:daemon stop --all --force --json");
 	});
@@ -1482,7 +1482,7 @@ exec "${realMv}" "$@"
 			"telegram-daemon.state.json",
 		);
 		fs.mkdirSync(path.dirname(malformedPath), { recursive: true });
-		fs.writeFileSync(malformedPath, "{not-json");
+		await Bun.write(malformedPath, "{not-json");
 		const malformed = await runInstaller(["--binary"]);
 		expect(malformed.exitCode).not.toBe(0);
 		expect(malformed.stderr + malformed.stdout).toContain("pre-update daemon retirement failed");
@@ -1490,7 +1490,7 @@ exec "${realMv}" "$@"
 
 		const unreadablePath = path.join(sandbox.root, ".gjc", "agent", "sdk", "daemons", "slack", "state.json");
 		fs.mkdirSync(path.dirname(unreadablePath), { recursive: true });
-		fs.writeFileSync(unreadablePath, "{}");
+		await Bun.write(unreadablePath, "{}");
 		fs.chmodSync(unreadablePath, 0o000);
 		try {
 			const unreadable = await runInstaller(["--binary"]);
@@ -1542,7 +1542,7 @@ exec "${realMv}" "$@"
 			"old-owner.json",
 		);
 		fs.mkdirSync(path.dirname(markerPath), { recursive: true });
-		fs.writeFileSync(markerPath, "{}");
+		await Bun.write(markerPath, "{}");
 		const stopJson = daemonMixedErrorEnvelope([
 			daemonResult("telegram", false, false, "not_configured", "not_configured"),
 			daemonResult("discord", false, false, "not_configured", "not_configured"),
@@ -1598,7 +1598,7 @@ exec "${realMv}" "$@"
 			"telegram-daemon.state.json",
 		);
 		fs.mkdirSync(path.dirname(statePath), { recursive: true });
-		fs.writeFileSync(statePath, JSON.stringify(stoppedTelegramState({ stoppedAt: undefined })));
+		await Bun.write(statePath, JSON.stringify(stoppedTelegramState({ stoppedAt: undefined })));
 
 		const result = await runInstaller(["--binary"], { GJC_CONFIG_DIR: "foo\\..\\bar" });
 		expect(result.exitCode).not.toBe(0);
@@ -1616,7 +1616,7 @@ exec "${realMv}" "$@"
 			"telegram-daemon.state.json",
 		);
 		fs.mkdirSync(path.dirname(statePath), { recursive: true });
-		fs.writeFileSync(statePath, JSON.stringify(stoppedTelegramState({ stoppedAt: undefined })));
+		await Bun.write(statePath, JSON.stringify(stoppedTelegramState({ stoppedAt: undefined })));
 
 		const result = await runInstaller(["--binary"], {
 			GJC_CONFIG_DIR: "foo\\..\\bar",
@@ -1655,7 +1655,7 @@ exec "${realMv}" "$@"
 			"telegram-daemon.state.json",
 		);
 		fs.mkdirSync(path.dirname(statePath), { recursive: true });
-		fs.writeFileSync(statePath, `${JSON.stringify(stoppedTelegramState(), null, 2)}\n`);
+		await Bun.write(statePath, `${JSON.stringify(stoppedTelegramState(), null, 2)}\n`);
 
 		const result = await runInstaller(["--binary"]);
 		expect(result.exitCode).toBe(0);
@@ -1666,7 +1666,7 @@ exec "${realMv}" "$@"
 		writeLegacyStopInstallFixture();
 		const notificationsDir = path.join(sandbox.root, ".gjc", "agent", "notifications");
 		fs.mkdirSync(path.join(notificationsDir, "telegram-daemon-owners"), { recursive: true });
-		fs.writeFileSync(
+		await Bun.write(
 			path.join(notificationsDir, "telegram-daemon.state.json"),
 			`${JSON.stringify(stoppedTelegramState(), null, 2)}\n`,
 		);
@@ -1690,7 +1690,7 @@ exec "${realMv}" "$@"
 		writeLegacyStopInstallFixture();
 		const discordState = path.join(sandbox.root, ".gjc", "agent", "sdk", "daemons", "discord", "state.json");
 		fs.mkdirSync(path.dirname(discordState), { recursive: true });
-		fs.writeFileSync(discordState, `${JSON.stringify(stoppedChatState("discord"))}\n`);
+		await Bun.write(discordState, `${JSON.stringify(stoppedChatState("discord"))}\n`);
 
 		const discord = await runInstaller(["--binary"]);
 		expect(discord.exitCode).toBe(0);
@@ -1700,7 +1700,7 @@ exec "${realMv}" "$@"
 
 		const slackState = path.join(sandbox.root, ".gjc", "agent", "sdk", "daemons", "slack", "state.json");
 		fs.mkdirSync(path.dirname(slackState), { recursive: true });
-		fs.writeFileSync(slackState, `${JSON.stringify(stoppedChatState("slack"))}\n`);
+		await Bun.write(slackState, `${JSON.stringify(stoppedChatState("slack"))}\n`);
 
 		const slack = await runInstaller(["--binary"]);
 		expect(slack.exitCode).toBe(0);
@@ -1712,7 +1712,7 @@ exec "${realMv}" "$@"
 		const notificationsDir = path.join(sandbox.root, ".gjc", "agent", "notifications");
 		fs.mkdirSync(notificationsDir, { recursive: true });
 		const statePath = path.join(notificationsDir, "telegram-daemon.state.json");
-		fs.writeFileSync(statePath, `${JSON.stringify(stoppedTelegramState(), null, 2)}\n`);
+		await Bun.write(statePath, `${JSON.stringify(stoppedTelegramState(), null, 2)}\n`);
 
 		const artifacts = [
 			path.join(notificationsDir, "telegram-daemon.lock"),
@@ -1721,7 +1721,7 @@ exec "${realMv}" "$@"
 		];
 		for (const artifact of artifacts) {
 			fs.mkdirSync(path.dirname(artifact), { recursive: true });
-			fs.writeFileSync(artifact, "{}\n");
+			await Bun.write(artifact, "{}\n");
 			try {
 				const result = await runInstaller(["--binary"]);
 				expect(result.exitCode).not.toBe(0);
@@ -1734,7 +1734,7 @@ exec "${realMv}" "$@"
 		fs.rmSync(path.join(notificationsDir, "telegram-daemon-owners"), { recursive: true, force: true });
 
 		fs.mkdirSync(path.join(notificationsDir, "telegram-daemon-owners"), { recursive: true });
-		fs.writeFileSync(path.join(notificationsDir, "telegram-daemon-owners", ".hidden"), "x");
+		await Bun.write(path.join(notificationsDir, "telegram-daemon-owners", ".hidden"), "x");
 		const hidden = await runInstaller(["--binary"]);
 		expect(hidden.exitCode).not.toBe(0);
 		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
@@ -1745,8 +1745,8 @@ exec "${realMv}" "$@"
 		for (const kind of ["discord", "slack"] as const) {
 			const dir = path.join(sandbox.root, ".gjc", "agent", "sdk", "daemons", kind);
 			fs.mkdirSync(dir, { recursive: true });
-			fs.writeFileSync(path.join(dir, "state.json"), `${JSON.stringify(stoppedChatState(kind))}\n`);
-			fs.writeFileSync(path.join(dir, "owner.lock"), "{}\n");
+			await Bun.write(path.join(dir, "state.json"), `${JSON.stringify(stoppedChatState(kind))}\n`);
+			await Bun.write(path.join(dir, "owner.lock"), "{}\n");
 			const result = await runInstaller(["--binary"]);
 			expect(result.exitCode).not.toBe(0);
 			expect(result.stderr + result.stdout).toContain("pre-update daemon retirement failed");
@@ -1794,7 +1794,7 @@ exec "${realMv}" "$@"
 			],
 		];
 		for (const [label, content] of variants) {
-			fs.writeFileSync(statePath, content);
+			await Bun.write(statePath, content);
 			const result = await runInstaller(["--binary"]);
 			expect(result.exitCode, label).not.toBe(0);
 			expect(result.stderr + result.stdout, label).toContain("pre-update daemon retirement failed");
@@ -1807,7 +1807,7 @@ exec "${realMv}" "$@"
 		const notificationsDir = path.join(sandbox.root, ".gjc", "agent", "notifications");
 		fs.mkdirSync(notificationsDir, { recursive: true });
 		const targetPath = path.join(sandbox.root, "stopped-target.json");
-		fs.writeFileSync(targetPath, `${JSON.stringify(stoppedTelegramState(), null, 2)}\n`);
+		await Bun.write(targetPath, `${JSON.stringify(stoppedTelegramState(), null, 2)}\n`);
 		const statePath = path.join(notificationsDir, "telegram-daemon.state.json");
 		fs.symlinkSync(targetPath, statePath);
 		const symlinked = await runInstaller(["--binary"]);
@@ -1816,7 +1816,7 @@ exec "${realMv}" "$@"
 		fs.rmSync(statePath, { force: true });
 
 		if (process.getuid?.() !== 0) {
-			fs.writeFileSync(statePath, `${JSON.stringify(stoppedTelegramState(), null, 2)}\n`);
+			await Bun.write(statePath, `${JSON.stringify(stoppedTelegramState(), null, 2)}\n`);
 			fs.chmodSync(statePath, 0o000);
 			try {
 				const unreadable = await runInstaller(["--binary"]);
@@ -1839,7 +1839,7 @@ exec "${realMv}" "$@"
 		const agentDir = path.join(sandbox.root, "custom-agent");
 		const statePath = path.join(agentDir, "sdk", "daemons", "discord", "state.json");
 		fs.mkdirSync(path.dirname(statePath), { recursive: true });
-		fs.writeFileSync(statePath, "{}");
+		await Bun.write(statePath, "{}");
 		const stopJson = daemonMixedErrorEnvelope([
 			daemonResult("telegram", false, false, "not_configured", "not_configured"),
 			daemonResult("discord", false, false, "not_configured", "not_configured"),
@@ -1888,7 +1888,7 @@ exec "${realMv}" "$@"
 		expect(result.exitCode).not.toBe(0);
 		expect(result.stderr + result.stdout).toContain("pre-update daemon retirement failed");
 		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
-		const calls = fs.readFileSync(invocationLog, "utf8").trim().split("\n");
+		const calls = (await Bun.file(invocationLog).text()).trim().split("\n");
 		expect(calls).toContain("new:daemon stop --all --force --json");
 	});
 
@@ -1945,7 +1945,7 @@ exec "${realMv}" "$@"
 		expect(result.exitCode).not.toBe(0);
 		expect(result.stderr + result.stdout).toContain("pre-update daemon retirement failed");
 		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
-		const calls = fs.readFileSync(invocationLog, "utf8").trim().split("\n");
+		const calls = (await Bun.file(invocationLog).text()).trim().split("\n");
 		expect(calls).toContain("new:daemon stop --all --force --json");
 	});
 
@@ -1967,7 +1967,7 @@ exec "${realMv}" "$@"
 		expect(result.exitCode).not.toBe(0);
 		expect(result.stderr + result.stdout).toContain("pre-update daemon retirement failed");
 		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
-		const calls = fs.readFileSync(invocationLog, "utf8").trim().split("\n");
+		const calls = (await Bun.file(invocationLog).text()).trim().split("\n");
 		expect(calls).toContain("new:daemon stop --all --force --json");
 		expect(calls).not.toContain("new:update update-recovery");
 	});
@@ -1994,7 +1994,7 @@ exec "${realMv}" "$@"
 		expect(result.exitCode).not.toBe(0);
 		expect(result.stderr + result.stdout).toContain("pre-update daemon retirement failed");
 		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
-		const calls = fs.readFileSync(invocationLog, "utf8").trim().split("\n");
+		const calls = (await Bun.file(invocationLog).text()).trim().split("\n");
 		expect(calls).toContain("new:daemon stop --all --force --json");
 		expect(calls).not.toContain("new:update update-recovery");
 	});

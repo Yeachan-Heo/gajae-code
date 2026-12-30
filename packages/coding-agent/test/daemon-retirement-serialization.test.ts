@@ -89,7 +89,6 @@ describe("daemon retirement publication serialization", () => {
 			},
 		});
 
-		let blocked: Awaited<ReturnType<typeof acquireDaemonOwnership>> | undefined;
 		const start = acquireDaemonOwnership({
 			settings,
 			tokenFingerprint: "fingerprint",
@@ -99,9 +98,6 @@ describe("daemon retirement publication serialization", () => {
 			pid: 4242,
 			pidIncarnation,
 			ownerId: "start-owner",
-		}).then(result => {
-			blocked = result;
-			return result;
 		});
 		try {
 			await paused.promise;
@@ -112,7 +108,6 @@ describe("daemon retirement publication serialization", () => {
 				attached: false,
 				blocked: true,
 			});
-			expect(blocked).toMatchObject({ acquired: false, attached: false, blocked: true });
 			expect(fs.existsSync(paths.lock)).toBe(false);
 			expect(fs.existsSync(paths.state)).toBe(false);
 		} finally {
@@ -146,7 +141,7 @@ describe("daemon retirement publication serialization", () => {
 			await stopEntered.promise;
 			// The simulated start already holds the transition lock and publishes
 			// owner artifacts before releasing it.
-			await fsp.writeFile(
+			await Bun.write(
 				paths.lock,
 				`${JSON.stringify({
 					pid: process.pid,
@@ -157,7 +152,7 @@ describe("daemon retirement publication serialization", () => {
 				})}\n`,
 				{ mode: 0o600 },
 			);
-			await fsp.writeFile(
+			await Bun.write(
 				paths.state,
 				`${JSON.stringify({
 					pid: process.pid,
@@ -287,12 +282,11 @@ async function writeTelegramOwner(
 ): Promise<void> {
 	const paths = daemonPaths(agentDir);
 	await fsp.mkdir(paths.dir, { recursive: true, mode: 0o700 });
-	if (files.rawState !== undefined) await fsp.writeFile(paths.state, files.rawState, { mode: 0o600 });
+	if (files.rawState !== undefined) await Bun.write(paths.state, files.rawState, { mode: 0o600 });
 	else if (files.state !== undefined)
-		await fsp.writeFile(paths.state, `${JSON.stringify(files.state)}\n`, { mode: 0o600 });
-	if (files.rawLock !== undefined) await fsp.writeFile(paths.lock, files.rawLock, { mode: 0o600 });
-	else if (files.lock !== undefined)
-		await fsp.writeFile(paths.lock, `${JSON.stringify(files.lock)}\n`, { mode: 0o600 });
+		await Bun.write(paths.state, `${JSON.stringify(files.state)}\n`, { mode: 0o600 });
+	if (files.rawLock !== undefined) await Bun.write(paths.lock, files.rawLock, { mode: 0o600 });
+	else if (files.lock !== undefined) await Bun.write(paths.lock, `${JSON.stringify(files.lock)}\n`, { mode: 0o600 });
 }
 
 function chatState(
@@ -327,12 +321,11 @@ async function writeChatOwner(
 ): Promise<void> {
 	const paths = chatDaemonPaths(agentDir, kind);
 	await fsp.mkdir(paths.dir, { recursive: true, mode: 0o700 });
-	if (files.rawState !== undefined) await fsp.writeFile(paths.state, files.rawState, { mode: 0o600 });
+	if (files.rawState !== undefined) await Bun.write(paths.state, files.rawState, { mode: 0o600 });
 	else if (files.state !== undefined)
-		await fsp.writeFile(paths.state, `${JSON.stringify(files.state)}\n`, { mode: 0o600 });
-	if (files.rawLock !== undefined) await fsp.writeFile(paths.lock, files.rawLock, { mode: 0o600 });
-	else if (files.lock !== undefined)
-		await fsp.writeFile(paths.lock, `${JSON.stringify(files.lock)}\n`, { mode: 0o600 });
+		await Bun.write(paths.state, `${JSON.stringify(files.state)}\n`, { mode: 0o600 });
+	if (files.rawLock !== undefined) await Bun.write(paths.lock, files.rawLock, { mode: 0o600 });
+	else if (files.lock !== undefined) await Bun.write(paths.lock, `${JSON.stringify(files.lock)}\n`, { mode: 0o600 });
 }
 
 describe("retired daemon owner proof", () => {
