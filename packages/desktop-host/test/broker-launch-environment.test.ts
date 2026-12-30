@@ -24,9 +24,6 @@ test("a broker the Host launches gets the user's environment, without the deskto
 		HOME: "/Users/someone",
 		ANTHROPIC_API_KEY: "user-key",
 		GJC_SESSION_OWNERSHIP: "observe",
-		// Desktop's broker-owned project-MCP consent policy reaches lifecycle children,
-		// but shared independent clients keep normal project plugin behavior.
-		GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN: "1",
 		// The agent directory the Host resolved, so the broker and the app share one.
 		GJC_CODING_AGENT_DIR: "/agents/desktop",
 		PI_CODING_AGENT_DIR: "/agents/desktop",
@@ -34,6 +31,17 @@ test("a broker the Host launches gets the user's environment, without the deskto
 	// Nothing the Host sets for itself reaches the broker.
 	expect(broker).not.toHaveProperty("GJC_LOG_DIR");
 	expect(broker).not.toHaveProperty("USERPROFILE");
+});
+
+test("a shared broker preserves a caller-supplied project-MCP restriction", () => {
+	const caller = { ...inherited(), GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN: "1" };
+	const prepared: Record<string, string | undefined> = { ...caller };
+	const agentDir = prepareDesktopEnvironment(prepared, "/data");
+	// The Host sanitizes its own environment, including the caller's restriction...
+	expect(prepared).not.toHaveProperty("GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN");
+	const broker = brokerLaunchEnvironment(caller, prepared, agentDir);
+	// ...but a restriction the broker inherited from its caller survives unchanged.
+	expect(broker.GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN).toBe("1");
 });
 
 test("both Host preparation passes retain only restrictive ACP permission settings", () => {
