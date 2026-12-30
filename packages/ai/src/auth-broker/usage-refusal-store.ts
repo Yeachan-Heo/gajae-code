@@ -24,9 +24,10 @@ interface RefusalRow {
 	direct: number;
 	ended: number;
 	/**
-	 * `denied_at` of the refusal whose end this client could verify. Clients without this column also set
-	 * `ended` for a report that only looked newer, so `ended` alone proves nothing. Holding the time rather
-	 * than a flag keeps it from applying to a later refusal such a client writes to the same row.
+	 * `denied_at` of the refusal once it is over: the end was verified, or the refusal had expired or was for
+	 * a replaced token. Clients without this column also set `ended` for a report that only looked newer, so
+	 * `ended` alone proves nothing. Holding the time rather than a flag keeps it from applying to a later
+	 * refusal such a client writes to the same row.
 	 */
 	proven_at?: number;
 }
@@ -49,12 +50,13 @@ export class UsageRefusalStore {
 		if (this.#closed) return undefined;
 		// A lock held elsewhere must not delay a read, nor may a failed merge hide what the file has.
 		this.#mergeUnsaved(0);
-		const read = (db: Database) =>
-			db
-				.query<RefusalRow, [string, string, number]>(
-					"SELECT * FROM usage_refusals WHERE authority = ? AND key = ? AND denied_at > ?",
-				)
-				.get(this.#authority, key, Date.now() - USAGE_REFUSAL_RETENTION_MS);
+		const read = (db: Database) => {
+			// Not cached: a cached statement can keep the old column names after another process adds `proven_at`.
+			using statement = db.prepare<RefusalRow, [string, string, number]>(
+				"SELECT * FROM usage_refusals WHERE authority = ? AND key = ? AND denied_at > ?",
+			);
+			return statement.get(this.#authority, key, Date.now() - USAGE_REFUSAL_RETENTION_MS);
+		};
 		const saved = this.#db || fs.existsSync(this.#file) ? this.#onDisk(read) : undefined;
 		const unsaved = this.#unsaved && read(this.#unsaved);
 		const row = saved && unsaved ? (unsaved.denied_at > saved.denied_at ? unsaved : saved) : (saved ?? unsaved);

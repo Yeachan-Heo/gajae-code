@@ -645,6 +645,29 @@ describe("Claude usage access denial", () => {
 		});
 	});
 
+	it("sees an end written by a client that had to add the column first", () => {
+		const file = path.join(root, "refusals.db");
+		const refusal = { deniedAt: now, token: "a", direct: true };
+		const first = new UsageRefusalStore(file, "broker");
+		first.record("k", refusal);
+		first.close();
+		const earlier = new Database(file);
+		earlier.run("ALTER TABLE usage_refusals DROP COLUMN proven_at");
+		earlier.close();
+		const reader = new UsageRefusalStore(file, "broker");
+		const writer = new UsageRefusalStore(file, "broker");
+		try {
+			expect(reader.get("k")).toMatchObject({ ended: false });
+			writer.end("k", refusal);
+			expect(reader.get("k")).toMatchObject({ ended: true });
+			reader.record("k", { ...refusal, deniedAt: now + 1 });
+			expect(writer.get("k")).toMatchObject({ deniedAt: now + 1, ended: false });
+		} finally {
+			reader.close();
+			writer.close();
+		}
+	});
+
 	it("ends a refusal by a successful check while the broker sends no refusals", async () => {
 		await withBroker(async connect => {
 			const { local } = await connect();
