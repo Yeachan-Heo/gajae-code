@@ -377,6 +377,8 @@ type AsyncResultEntry = {
 	jobId: string;
 	generation: string;
 	result: string;
+	/** The queue may be held across a fork after storage succeeded. */
+	preview?: string;
 	job: AsyncJob | undefined;
 	durationMs: number | undefined;
 	/** Exact owned-completion origin when the job is registered left-running work of a terminal turn. */
@@ -3668,10 +3670,11 @@ async function createRegisteredSession(
 							const owner = getToolSessionManager();
 							const canPublish = () => job !== undefined && asyncJobManager!.isCurrentEndpointJob(job);
 							const allowArtifact = !deniedOwnedDelivery && canPublish();
-							let formattedResult = await formatAsyncResultForFollowUp(owner, result, allowArtifact);
-							if (allowArtifact && (!canPublish() || owner !== getToolSessionManager())) {
-								formattedResult = await formatAsyncResultForFollowUp(owner, result, false);
-							}
+							const formattedResult = await formatAsyncResultForFollowUp(owner, result, allowArtifact);
+							const preview =
+								allowArtifact && formattedResult !== result
+									? await formatAsyncResultForFollowUp(owner, result, false)
+									: undefined;
 							if (
 								foldDisposition.kind === "receipt" &&
 								job &&
@@ -3680,10 +3683,8 @@ async function createRegisteredSession(
 								return;
 							// A folded job's result must arrive with its receipt so the wake turn
 							// completes the original task rather than merely reporting output.
-							const deliveredResult =
-								foldDisposition.kind === "receipt"
-									? `${formattedResult}\n\n${describeFoldReceipt(foldDisposition.receipt)}`
-									: formattedResult;
+							const suffix =
+								foldDisposition.kind === "receipt" ? `\n\n${describeFoldReceipt(foldDisposition.receipt)}` : "";
 							// Exactly one transcript notice per completion: a retried delivery
 							// reuses the same job object, so the claim guards against repeats.
 							if (
@@ -3702,7 +3703,8 @@ async function createRegisteredSession(
 							session.yieldQueue.enqueue<AsyncResultEntry>("async-result", {
 								jobId,
 								generation: job?.generation ?? "",
-								result: deliveredResult,
+								result: (preview !== undefined && !canPublish() ? preview : formattedResult) + suffix,
+								...(preview !== undefined ? { preview: preview + suffix } : {}),
 								job,
 								durationMs,
 								...(foldDisposition.kind === "receipt" ? { foldReceipt: true } : {}),
@@ -8789,7 +8791,17 @@ async function createRegisteredSession(
 					(entry.ownedCompletion === undefined || classifyOwnedEnvelope(entry.ownedCompletion) === "ordinary"),
 				build: entries => {
 					try {
-						return buildAsyncResultBatchMessage(entries);
+						// Revalidate on every build (including retries), not just when the
+						// saved reference first entered a held transition queue.
+						return buildAsyncResultBatchMessage(
+							entries.map(entry =>
+								entry.preview !== undefined &&
+								entry.job &&
+								!sessionAsyncJobManager.isCurrentEndpointJob(entry.job)
+									? { ...entry, result: entry.preview }
+									: entry,
+							),
+						);
 					} finally {
 						for (const entry of entries) sessionAsyncJobManager.releaseDeliveryClaim(entry.generation);
 					}

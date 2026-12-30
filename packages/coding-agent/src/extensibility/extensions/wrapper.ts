@@ -21,7 +21,7 @@ import type { Theme } from "../../modes/theme/theme";
 import { ToolAbortError } from "../../tools/tool-errors";
 import { applyToolProxy } from "../tool-proxy";
 import { type ExtensionRunner, isFailedToolResultMediation } from "./runner";
-import type { RegisteredTool, ToolCallEventResult } from "./types";
+import type { RegisteredTool, ToolCallEventResult, ToolResultEventResult } from "./types";
 
 function toolAbortReason(signal: AbortSignal | undefined, fallback: string): Error {
 	return signal?.reason instanceof Error ? signal.reason : new ToolAbortError(fallback);
@@ -139,10 +139,14 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			toolCallId,
 			input: params as Record<string, unknown>,
 		};
+		const hasToolCallHandlers = this.runner.hasHandlers("tool_call");
+		const deliversToolResult = this.runner.hasHandlers("tool_result");
+		// Pin the invocation owner before either hook runs; both hook phases share it.
+		const assertOwner =
+			hasToolCallHandlers || deliversToolResult ? this.runner.captureSessionOwnerGuard() : undefined;
+
 		// Emit tool_call event - extensions can block execution
-		let assertOwner: (() => void) | undefined;
-		if (this.runner.hasHandlers("tool_call")) {
-			assertOwner = this.runner.captureSessionOwnerGuard();
+		if (hasToolCallHandlers) {
 			try {
 				const callResult = (await this.runner.emitToolCall(toolCallEvent, scope, {
 					signal,
@@ -184,7 +188,6 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		let result: AgentToolResult<TDetails>;
 		let executionError: Error | undefined;
 		const mediatesToolResult = this.runner.hasToolResultMediation(this.tool.name);
-		const deliversToolResult = this.runner.hasHandlers("tool_result");
 		const effectiveOnUpdate = mediatesToolResult ? undefined : onUpdate;
 
 		try {
@@ -203,20 +206,36 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		// Emit tool_result event - extensions can modify the result and error status
 		if (signal?.aborted) throw toolAbortReason(signal, "Tool execution aborted");
 		if (deliversToolResult) {
-			const resultResult = await this.runner.emitToolResult(
-				{
-					type: "tool_result",
-					toolName: this.tool.name,
-					toolCallId,
-					input: params as Record<string, unknown>,
-					content: result.content,
-					details: result.details,
-					isError: !!executionError,
-				},
-				scope,
-				{ signal, correlationId: toolCallId },
-			);
+			const assertResultOwner = (): void => {
+				try {
+					assertOwner?.();
+				} catch (ownerError) {
+					throw executionError ?? ownerError;
+				}
+			};
+			assertResultOwner();
+			let resultResult: ToolResultEventResult | undefined;
+			try {
+				resultResult = await this.runner.emitToolResult(
+					{
+						type: "tool_result",
+						toolName: this.tool.name,
+						toolCallId,
+						input: params as Record<string, unknown>,
+						content: result.content,
+						details: result.details,
+						isError: !!executionError,
+					},
+					scope,
+					{ signal, correlationId: toolCallId, assertOwner },
+				);
+			} catch (err) {
+				if (signal?.aborted) throw toolAbortReason(signal, "Tool result mediation aborted");
+				assertResultOwner();
+				throw err;
+			}
 			if (signal?.aborted) throw toolAbortReason(signal, "Tool result mediation aborted");
+			assertResultOwner();
 
 			if (resultResult) {
 				const modifiedContent: (TextContent | ImageContent)[] = Object.hasOwn(resultResult, "content")

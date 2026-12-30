@@ -766,7 +766,7 @@ export class AsyncJobManager {
 			if (!successorOwner.#disposed || !successorOwner.#disposalSettled) return false;
 			AsyncJobManager.#byEndpoint.delete(successorEndpointId);
 		}
-		manager.#invalidateSubagentControlScope();
+		manager.#invalidateSubagentControlScope(true);
 		AsyncJobManager.#byEndpoint.delete(predecessorEndpointId);
 		AsyncJobManager.#byEndpoint.set(successorEndpointId, manager);
 		migrateOwnedAttemptSaturationsForEndpoint(predecessorEndpointId, successorEndpointId);
@@ -1255,7 +1255,7 @@ export class AsyncJobManager {
 		if (this.#registrationClosed) throw new Error("Async job manager is shutting down");
 		// A transcript may already have changed while the endpoint is still waiting
 		// for MCP retirement. Never mix registrations on the two sides of that gap.
-		if (this.#isArtifactOwnerCurrent && !this.#isArtifactOwnerCurrent()) this.rotateArtifactScope();
+		if (this.#isArtifactOwnerCurrent && !this.#isArtifactOwnerCurrent()) this.#rotateArtifactScope();
 		this.#isArtifactOwnerCurrent ??= this.#captureArtifactOwner?.();
 		const admissionToken = options?.admissionToken;
 		if (admissionToken) {
@@ -1563,8 +1563,10 @@ export class AsyncJobManager {
 
 	// ── Subagent control plane (pause / resume / steer support) ──────────
 
-	#invalidateSubagentControlScope(): void {
-		this.rotateArtifactScope();
+	#invalidateSubagentControlScope(rekey = false): void {
+		// In-place adoption may already have admitted jobs for the successor
+		// while MCP retirement was pending. Routing must not retire those jobs.
+		if (!rekey || !this.#isArtifactOwnerCurrent?.()) this.#rotateArtifactScope();
 		this.#subagentControlScope = `${this.#subagentControlIdentity}:scope:${++this.#subagentControlScopeSeq}`;
 	}
 
@@ -1577,8 +1579,7 @@ export class AsyncJobManager {
 		return this.#subagentControlScope;
 	}
 
-	/** @internal A different transcript may share the routing key and retain its control facade. */
-	rotateArtifactScope(): void {
+	#rotateArtifactScope(): void {
 		this.#artifactScope = Symbol("artifact-endpoint");
 		this.#isArtifactOwnerCurrent = undefined;
 	}

@@ -72,6 +72,10 @@ function makeRunner(registrations: HookRegistration[], sessionMetadata?: Extensi
 	);
 }
 
+function makeRunnerForManager(extension: Extension, getSessionManager: () => SessionManager): ExtensionRunner {
+	return new ExtensionRunner([extension], new ExtensionRuntime(), process.cwd(), getSessionManager, {} as never);
+}
+
 function toolCall(input: Record<string, unknown> = { path: "secret.txt" }): ToolCallEvent {
 	return {
 		type: "tool_call",
@@ -1597,4 +1601,80 @@ describe("capability-scoped function hooks", () => {
 
 		expect(store.isClean(scope)).toBe(false);
 	});
+
+	for (const first of ["function", "legacy"]) {
+		test(`stops tool_result mediation after the ${first} hook changes owner`, async () => {
+			let current = SessionManager.inMemory();
+			const changeOwner = async () => {
+				await Promise.resolve();
+				current = SessionManager.inMemory();
+			};
+			const extension = makeExtension([]);
+			const handlers =
+				first === "function"
+					? makeExtension([
+							registration(
+								"tool_result",
+								async (_invocation, _capabilities, next) => {
+									await changeOwner();
+									return await next();
+								},
+								{ capabilities: ["tool.inspect"] },
+								0,
+								"read",
+							),
+						]).handlers.get("tool_result")!
+					: [changeOwner];
+			let legacyCalls = 0;
+			extension.handlers.set("tool_result", [
+				...handlers,
+				async () => {
+					legacyCalls++;
+				},
+			]);
+			const wrapped = new ExtensionToolWrapper(
+				{
+					name: "read",
+					label: "Read",
+					description: "Read a file",
+					parameters: Type.Object({ path: Type.String() }),
+					execute: async () => ({ content: [{ type: "text" as const, text: "done" }] }),
+				},
+				makeRunnerForManager(extension, () => current),
+			);
+			await expect(wrapped.execute("call-1", { path: "safe.txt" })).rejects.toThrow("Tool session owner changed");
+			expect(legacyCalls).toBe(0);
+		});
+	}
+
+	for (const failure of [new TypeError("typed failure"), new ToolAbortError("caller cancelled")]) {
+		test(`preserves ${failure.message} on owner change before tool_result`, async () => {
+			let current = SessionManager.inMemory();
+			const controller = new AbortController();
+			const extension = makeExtension([]);
+			let resultHookCalls = 0;
+			extension.handlers.set("tool_result", [
+				async () => {
+					resultHookCalls++;
+				},
+			]);
+			const wrapped = new ExtensionToolWrapper(
+				{
+					name: "read",
+					label: "Read",
+					description: "Read a file",
+					parameters: Type.Object({ path: Type.String() }),
+					execute: async () => {
+						current = SessionManager.inMemory();
+						if (!(failure instanceof ToolAbortError)) throw failure;
+						controller.abort(failure);
+						return { content: [{ type: "text" as const, text: "done" }] };
+					},
+				},
+				makeRunnerForManager(extension, () => current),
+			);
+			await expect(wrapped.execute("call-1", { path: "safe.txt" }, controller.signal)).rejects.toBe(failure);
+			expect(resultHookCalls).toBe(0);
+		});
+	}
 });

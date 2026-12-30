@@ -1570,15 +1570,17 @@ export class ExtensionRunner {
 	async emitToolResult(
 		event: ToolResultEvent,
 		scope?: AttemptScopeRef,
-		options: { signal?: AbortSignal; correlationId?: string } = {},
+		options: { signal?: AbortSignal; correlationId?: string; assertOwner?: () => void } = {},
 	): Promise<ToolResultEventResult | undefined> {
 		let ctx: ExtensionContext | undefined;
 		const functionDispatch = await this.emitFunctionHooks(
 			{ ...event },
 			{
-				...options,
+				signal: options.signal,
+				correlationId: options.correlationId,
 				scope,
 				legacyHandler: async (indexed, currentEvent) => {
+					options.assertOwner?.();
 					ctx ??= this.createContext();
 					const result = (await this.#runHandlerWithTimeout(
 						indexed.handler,
@@ -1587,6 +1589,7 @@ export class ExtensionRunner {
 						indexed.ext,
 						extensionHandlerTimeoutMs,
 					)) as ToolResultEventResult | undefined;
+					options.assertOwner?.();
 					let transformed = false;
 					if (result?.content !== undefined) {
 						currentEvent.content = result.content;

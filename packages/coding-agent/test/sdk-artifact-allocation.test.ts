@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as compaction from "@gajae-code/agent-core/compaction";
 import { getBundledModel } from "@gajae-code/ai";
 import { AsyncJobManager } from "@gajae-code/coding-agent/async";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
@@ -525,6 +526,154 @@ describe("SDK output artifact allocation", () => {
 		}
 	});
 
+	it("keeps a successor job registered during branch retirement after routing catches up", async () => {
+		const { session, sessionManager } = await createFixture("explicit", { asyncJobs: true });
+		const release = Promise.withResolvers<string>();
+		try {
+			const jobs = session.getAsyncJobManager();
+			if (!jobs) throw new Error("Expected async jobs");
+			const delivered = captureAsyncDelivery(session, jobs);
+			const endpoint = sessionManager.getSessionId();
+			sessionManager.appendMessage({ role: "user", content: "base", timestamp: 1 });
+			const branch = sessionManager.appendMessage({ role: "user", content: "branch", timestamp: 2 });
+			await interceptMcpRetirement(session, async () => {
+				expect(sessionManager.getSessionId()).not.toBe(endpoint);
+				expect(AsyncJobManager.forEndpoint(endpoint)).toBe(jobs);
+				jobs.register("bash", "successor", () => release.promise);
+			});
+			expect((await session.branch(branch)).cancelled).toBe(false);
+			expect(AsyncJobManager.forEndpoint(sessionManager.getSessionId())).toBe(jobs);
+			const output = "successor job\n".repeat(1_200);
+			release.resolve(output);
+			const text = await withTimeout(delivered, 3_000, "Missing successor job");
+			const id = text.match(/artifact:\/\/(\d+)/)?.[1];
+			if (!id) throw new Error("Missing successor job artifact after rekey");
+			expect(await sessionManager.getArtifactManager()?.readRange(id)).toBe(output);
+		} finally {
+			release.resolve("closing");
+			await session.dispose();
+		}
+	});
+
+	it("restores earlier deliveries after a rejected handoff retirement", async () => {
+		const { session, sessionManager } = await createFixture("explicit", { asyncJobs: true });
+		const release = Promise.withResolvers<string>();
+		try {
+			const jobs = session.getAsyncJobManager();
+			if (!jobs || !session.model) throw new Error("Expected SDK jobs and model");
+			session.modelRegistry.authStorage.setRuntimeApiKey(session.model.provider, "test-key");
+			vi.spyOn(compaction, "generateHandoff").mockResolvedValue("## Goal\nContinue");
+			sessionManager.appendMessage({ role: "user", content: "prior", timestamp: 1 });
+			sessionManager.appendMessage({ role: "user", content: "continue", timestamp: 2 });
+			await sessionManager.ensureOnDisk();
+			session.agent.replaceMessages(sessionManager.buildSessionContext().messages);
+			const endpoint = sessionManager.getSessionId();
+			const generation = sessionManager.getSessionIdentityGeneration();
+			await interceptMcpRetirement(session, async () => {
+				expect(sessionManager.getSessionId()).not.toBe(endpoint);
+				throw new Error("handoff MCP refused");
+			});
+			const delivered = captureAsyncDelivery(session, jobs);
+			jobs.register("bash", "prior", () => release.promise);
+			await expect(session.handoff()).rejects.toThrow("handoff MCP refused");
+			expect(sessionManager.getSessionId()).toBe(endpoint);
+			expect(sessionManager.getSessionIdentityGeneration()).toBeGreaterThan(generation);
+			const output = "before handoff\n".repeat(1_200);
+			release.resolve(output);
+			const text = await withTimeout(delivered, 3_000, "Missing completion after handoff");
+			const id = text.match(/artifact:\/\/(\d+)/)?.[1];
+			if (!id) throw new Error("Missing artifact after handoff rollback");
+			expect(await sessionManager.getArtifactManager()?.readRange(id)).toBe(output);
+		} finally {
+			release.resolve("closing");
+			await session.dispose();
+		}
+	});
+
+	it("drops a queued predecessor reference when building a real batch after a cold fork", async () => {
+		const { session, sessionManager } = await createFixture("explicit", { asyncJobs: true });
+		const release = Promise.withResolvers<string>();
+		try {
+			await enableColdRetirement(session);
+			const jobs = session.getAsyncJobManager();
+			if (!jobs) throw new Error("Expected async jobs");
+			const output = "prior queued output\n".repeat(900);
+			jobs.register("bash", "queued", () => release.promise);
+			await interceptMcpRetirement(session, async () => {
+				expect(session.toolSessionManager).toBe(sessionManager);
+				expect(session.sessionManager).not.toBe(sessionManager);
+				const save = vi.spyOn(sessionManager, "saveArtifact");
+				const queued = Promise.withResolvers<void>();
+				const stop = jobs.onChange(() => {
+					if (session.yieldQueue.has("async-result")) queued.resolve();
+				});
+				try {
+					release.resolve(output);
+					await withTimeout(queued.promise, 3_000, "Missing queued completion");
+				} finally {
+					stop();
+				}
+				expect(save).toHaveBeenCalledWith(output, "async");
+			});
+			expect(await session.fork()).toBe(true);
+			const batch = session.yieldQueue.drainStepBoundary();
+			expect(batch).toHaveLength(1);
+			expect(JSON.stringify(batch)).toContain("prior queued output");
+			expect(JSON.stringify(batch)).not.toContain("artifact://");
+		} finally {
+			release.resolve("closing");
+			await session.dispose();
+		}
+	});
+
+	it("rejects a stale permission reply before caching or dispatching in the cold fork", async () => {
+		const { session, sessionManager } = await createFixture("explicit", { asyncJobs: true, toolNames: ["bash"] });
+		const entered = Promise.withResolvers<void>();
+		const closing = Promise.withResolvers<void>();
+		const proceed = Promise.withResolvers<void>();
+		let fork: Promise<boolean> | undefined;
+		try {
+			await enableColdRetirement(session);
+			const jobs = session.getAsyncJobManager();
+			if (!jobs) throw new Error("Expected async jobs");
+			session.setSdkPermissionMode("prompt");
+			let prompts = 0;
+			session.setSdkPermissionProvider(async () => {
+				prompts++;
+				entered.resolve();
+				await proceed.promise;
+				return { outcome: "selected", optionId: prompts === 1 ? "allow_always" : "reject_once" };
+			});
+			const tool = session.getToolForExecution("bash");
+			if (!tool) throw new Error("Expected guarded Bash");
+			const register = vi.spyOn(jobs, "register");
+			const close = sessionManager.close.bind(sessionManager);
+			vi.spyOn(sessionManager, "close").mockImplementationOnce(async () => {
+				closing.resolve();
+				await close();
+			});
+			const run = (id: string) => tool.execute(id, { command: "printf owner", async: true });
+			const pending = run("prior");
+			await withTimeout(entered.promise, 3_000, "Missing permission request");
+			fork = session.fork();
+			await withTimeout(closing.promise, 3_000, "Missing predecessor close");
+			expect(session.toolSessionManager).not.toBe(sessionManager);
+			proceed.resolve();
+			await expect(pending).rejects.toThrow("Tool session owner changed");
+			expect(await fork).toBe(true);
+			await expect(run("fresh")).rejects.toThrow("rejected by user");
+			expect(prompts).toBe(2);
+			expect(register).not.toHaveBeenCalled();
+		} finally {
+			proceed.resolve();
+			try {
+				await fork;
+			} finally {
+				await session.dispose();
+			}
+		}
+	});
+
 	it("rejects dispatch after a delayed tool hook crosses a cold fork", async () => {
 		const entered = Promise.withResolvers<void>();
 		const proceed = Promise.withResolvers<void>();
@@ -718,6 +867,53 @@ describe("SDK output artifact allocation", () => {
 			await session.dispose();
 		}
 	});
+
+	for (const delay of ["tool", "result hook"]) {
+		it(`does not let a result hook cross a cold fork while the ${delay} waits`, async () => {
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const owners: string[] = [];
+			const { session, sessionManager } = await createFixture("explicit", {
+				toolNames: ["delayed_owner"],
+				extensions: [
+					api => {
+						api.registerTool({
+							name: "delayed_owner",
+							label: "Delayed owner",
+							description: "Delay output",
+							parameters: z.object({}),
+							execute: async () => {
+								if (delay === "tool") {
+									entered.resolve();
+									await release.promise;
+								}
+								return { content: [{ type: "text", text: "original result" }] };
+							},
+						});
+						api.on("tool_result", async (_event, ctx) => {
+							owners.push(ctx.sessionManager.getSessionId());
+							entered.resolve();
+							await release.promise;
+						});
+					},
+				],
+			});
+			try {
+				await enableColdRetirement(session);
+				const tool = session.getToolByName("delayed_owner");
+				if (!tool) throw new Error("Missing extension tool");
+				const pending = tool.execute("prior", {});
+				await withTimeout(entered.promise, 3_000, "Missing extension invocation");
+				expect(await session.fork()).toBe(true);
+				release.resolve();
+				await expect(pending).rejects.toThrow("Tool session owner changed");
+				expect(owners).toEqual(delay === "tool" ? [] : [sessionManager.getSessionId()]);
+			} finally {
+				release.resolve();
+				await session.dispose();
+			}
+		});
+	}
 
 	it("binds each extension invocation to its own committed artifact owner", async () => {
 		const owners: ReadonlySessionManager[] = [];

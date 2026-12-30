@@ -14558,6 +14558,7 @@ export class AgentSession {
 					const callSignal = signal
 						? AbortSignal.any([signal, scope.abortController.signal])
 						: scope.abortController.signal;
+					const assertOwner = this.#captureDispatchOwner();
 					const claimed = await this.#ttsrBeforeNestedToolCall(target, scope, callName, args, callSignal);
 					try {
 						// Dispatch fence, immediately before the call with no await between:
@@ -14566,6 +14567,7 @@ export class AgentSession {
 						// parked further in.
 						this.#assertNestedToolScopeActive(scope);
 						if (callSignal.aborted) throw new ToolAbortError();
+						assertOwner();
 					} catch (error) {
 						// This call never dispatched, so its claims have no result to fold into.
 						// Once dispatched, the parent result and cancellation paths own settlement.
@@ -16066,6 +16068,15 @@ export class AgentSession {
 		return deriveAsyncJobEndpointId(this.#asyncJobProviderSessionId, sessionId, sessionFile);
 	}
 
+	#captureJobArtifactRollback(previous: {
+		sessionId: string;
+		sessionFile?: string;
+	}): ((rekeyed: boolean) => void) | undefined {
+		const endpoint = this.#asyncJobEndpointId(previous.sessionId, previous.sessionFile);
+		const jobs = this.#ownedAsyncJobManager ?? AsyncJobManager.instance();
+		if (jobs && AsyncJobManager.forEndpoint(endpoint) === jobs) return jobs.captureArtifactScopeRollback(endpoint);
+	}
+
 	#assertJobManagerEndpointAdmission(successorSessionId: string, successorSessionFile: string | undefined): void {
 		const successorEndpointId = this.#asyncJobEndpointId(successorSessionId, successorSessionFile);
 		const ownManager = this.#ownedAsyncJobManager ?? AsyncJobManager.instance();
@@ -16097,13 +16108,6 @@ export class AgentSession {
 		const ownManager = this.#ownedAsyncJobManager ?? AsyncJobManager.instance();
 		if (predecessorOwner !== undefined && predecessorOwner !== ownManager) return;
 		if (predecessorOwner !== undefined) {
-			if (
-				previousEndpointId === currentEndpointId &&
-				(previousSessionFile !== this.sessionManager.getSessionFile() ||
-					previousSessionId !== this.sessionManager.getSessionId())
-			) {
-				predecessorOwner.rotateArtifactScope();
-			}
 			const rekeyed = AsyncJobManager.rekeyForEndpoint(previousEndpointId, currentEndpointId, predecessorOwner);
 			if (!rekeyed) {
 				// The successor endpoint is owned by a FOREIGN live manager. A
@@ -18711,6 +18715,17 @@ export class AgentSession {
 		}
 	}
 
+	/** Admission can wait across a fork. A cwd move alone keeps the transcript generation. */
+	#captureDispatchOwner(): () => void {
+		const owner = this.#toolSessionManager;
+		const generation = owner.getSessionIdentityGeneration();
+		return () => {
+			if (owner !== this.#toolSessionManager || generation !== owner.getSessionIdentityGeneration()) {
+				throw new ToolError("Tool session owner changed");
+			}
+		};
+	}
+
 	/** Wrap guarded tools so SDK permission modes remain fail-closed without a reverse provider. */
 	#wrapToolForAcpPermission<T extends AgentTool>(tool: T): T {
 		if (!PERMISSION_REQUIRED_TOOLS.has(tool.name)) return tool;
@@ -18785,6 +18800,7 @@ export class AgentSession {
 					type PermissionRaceResult =
 						| { kind: "permission"; outcome: ClientBridgePermissionOutcome }
 						| { kind: "aborted" };
+					const assertOwner = this.#captureDispatchOwner();
 					const permissionSignals = [this.#permissionEpoch.signal];
 					if (signal) permissionSignals.push(signal);
 					if (inheritedEpoch) permissionSignals.push(inheritedEpoch);
@@ -18823,6 +18839,7 @@ export class AgentSession {
 					if (outcome.outcome === "cancelled") {
 						throw new ToolAbortError("Permission request cancelled");
 					}
+					assertOwner();
 					const selectedOption = PERMISSION_OPTIONS_BY_ID.get(outcome.optionId);
 					if (!selectedOption) {
 						throw new ToolError(`Tool permission response used unknown option ID: ${outcome.optionId}`);
@@ -18853,9 +18870,11 @@ export class AgentSession {
 					onUpdate: never,
 					ctx: never,
 				) => {
-					return await this.sessionManager.runWithCwdReadLease(async () => {
+					const assertOwner = this.#captureDispatchOwner();
+					return await this.#toolSessionManager.runWithCwdReadLease(async () => {
 						// Lease admission can wait for a writer; fence before the target starts.
 						if (signal?.aborted) throw new ToolAbortError();
+						assertOwner();
 						const admittedGeneration = this.sessionManager.getCwdGeneration();
 						const result = await target.execute(toolCallId, args as never, signal, onUpdate, ctx);
 						// The lease keeps writers out for the whole execution, so this can
@@ -18913,6 +18932,7 @@ export class AgentSession {
 					onUpdate: never,
 					ctx: never,
 				) => {
+					const assertOwner = this.#captureDispatchOwner();
 					if (target.name === "debug") {
 						await assertDebugExecutionMutationAllowed({
 							cwd: this.sessionManager.getCwd(),
@@ -18931,6 +18951,7 @@ export class AgentSession {
 					// Permission-required tools let the permission wrapper report its own
 					// cancellation reason just inside this guard.
 					if (signal?.aborted && !PERMISSION_REQUIRED_TOOLS.has(target.name)) throw new ToolAbortError();
+					assertOwner();
 					return await target.execute(toolCallId, args as never, signal, onUpdate, ctx);
 				};
 			},
@@ -35040,6 +35061,7 @@ export class AgentSession {
 			await this.sessionManager.flush();
 			const rollbackSessionState = await this.sessionManager.captureRollbackState();
 			const rollbackSessionAgentModels = this.getSessionAgentModelOverrideState();
+			let restoreArtifactScope: ((rekeyed: boolean) => void) | undefined;
 			let retiredSessionAgentModelRevision: number | undefined;
 			const rollbackAgentMessages = [...this.agent.state.messages];
 			const rollbackSteeringMessages = [...this.#steeringMessages];
@@ -35090,6 +35112,7 @@ export class AgentSession {
 				if (exactRetirement && !exactRetirement.canCommit())
 					throw new Error("Exact MCP control retirement changed before session adoption");
 
+				restoreArtifactScope = this.#captureJobArtifactRollback(rollbackSessionState);
 				// Handoff can roll back after adoption. Keep an existing predecessor grant
 				// fenced until retirement succeeds; never recreate it on rollback.
 				if (exactRetirement) {
@@ -35217,13 +35240,12 @@ export class AgentSession {
 					this.sessionManager.getSessionFile() !== rollbackSessionState.sessionFile
 				) {
 					revokeExactMcpControls(this);
-				}
-				if (
-					retiredSessionAgentModelRevision !== undefined &&
-					this.sessionManager.getSessionId() === rollbackSessionState.sessionId &&
-					this.sessionManager.getSessionFile() === rollbackSessionState.sessionFile
-				) {
-					this.#restoreSessionAgentModelOverrides(rollbackSessionAgentModels, retiredSessionAgentModelRevision);
+				} else {
+					// Handoff only rekeys after the reversible window closes.
+					restoreArtifactScope?.(false);
+					if (retiredSessionAgentModelRevision !== undefined) {
+						this.#restoreSessionAgentModelOverrides(rollbackSessionAgentModels, retiredSessionAgentModelRevision);
+					}
 				}
 				this.#syncAgentSessionId(rollbackSessionState.sessionId);
 				this.#rekeyHindsightMemoryForCurrentSessionId();
@@ -43684,14 +43706,7 @@ export class AgentSession {
 					: undefined;
 				if (conventionalRetirement && !conventionalRetirement.canCommit())
 					throw new Error("Session MCP reset ownership changed before session switch load");
-				const previousEndpoint = this.#asyncJobEndpointId(
-					previousSessionState.sessionId,
-					previousSessionState.sessionFile,
-				);
-				const jobs = this.#ownedAsyncJobManager ?? AsyncJobManager.instance();
-				if (jobs && AsyncJobManager.forEndpoint(previousEndpoint) === jobs) {
-					restoreArtifactScope = jobs.captureArtifactScopeRollback(previousEndpoint);
-				}
+				restoreArtifactScope = this.#captureJobArtifactRollback(previousSessionState);
 				assertAuditIdentity();
 				await switchManager().setSessionFile(sessionPath, {
 					deferEphemeralArtifactRetirement: switchingToDifferentSession,
