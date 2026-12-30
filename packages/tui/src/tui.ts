@@ -6636,7 +6636,8 @@ export class TUI extends Container {
 		const physical: { row: number; column: number }[] = [];
 		// Above the border the host grows below the cursor, so the added
 		// rows do not absorb reflow. Only a bottom cursor can pull history.
-		const bottom = oldCursor === top + oldHeight - 1;
+		const bottom =
+			oldCursor === top + oldHeight - 1 || (this.terminal.resizePullsHistory === true && height > oldHeight);
 		const capacity = this.#handoffHeight || !bottom ? Math.min(oldHeight, height) : height;
 		// When the old page was entirely pinned, the only visible body may
 		// be a fragment pulled from history. Include those candidate rows
@@ -7929,6 +7930,7 @@ export class TUI extends Container {
 		let viewportTop = Math.max(0, this.#maxLinesRendered - height);
 		let prevViewportTop = this.#viewportTopRow;
 		let hardwareCursorRow = this.#hardwareCursorRow;
+		const hostPullsHistory = this.terminal.resizePullsHistory === true;
 		const hostPulledOnHeightGrowth =
 			frontierPreviousHeight > 0 &&
 			height > frontierPreviousHeight &&
@@ -8293,7 +8295,10 @@ export class TUI extends Container {
 				height > frontierPreviousHeight
 			) {
 				const growth = height - frontierPreviousHeight;
-				if (hardwareCursorRow === oldBottom && (!narrowerReflow || this.terminal.reflowCursorLine === true)) {
+				if (
+					(hardwareCursorRow === oldBottom || hostPullsHistory) &&
+					(!narrowerReflow || this.terminal.reflowCursorLine === true || hostPullsHistory)
+				) {
 					// The host pulls recent body rows, then any archived blanks,
 					// then older text. Only text moves the admission boundary.
 					let remaining = growth;
@@ -8310,6 +8315,7 @@ export class TUI extends Container {
 					}
 					this.#nativeScrollbackViewportTop = Math.max(0, frontier - remaining);
 				} else if (
+					!hostPullsHistory &&
 					(width > frontierPreviousWidth || (narrowerReflow && hardwareCursorRow < oldBottom)) &&
 					frontierPreviousHeight < this.#ownedTerminalRows &&
 					this.#nativeScrollbackViewportTop > 0 &&
@@ -8368,8 +8374,7 @@ export class TUI extends Container {
 			if (narrowerReflow) {
 				const hostPulled =
 					height > frontierPreviousHeight &&
-					hardwareCursorRow === oldBottom &&
-					this.terminal.reflowCursorLine === true;
+					(hostPullsHistory || (hardwareCursorRow === oldBottom && this.terminal.reflowCursorLine === true));
 				const displaced = this.#displacedViewportRows(
 					frontierPreviousWidth,
 					width,
@@ -9664,6 +9669,7 @@ export class TUI extends Container {
 				!restartViewportRepaintPending &&
 				this.#handoffHeight === 0 &&
 				((heightGrewWithoutHostPull && baseline - naturalViewportTop <= height - frontierPreviousHeight) ||
+					(hostPullsHistory && height > frontierPreviousHeight) ||
 					(this.#archivedViewportFill && !hostPulledOnHeightGrowth));
 			if (mayFillArchived) this.#archivedViewportFill = true;
 			this.#liveOverlapEnd = overlap && !mayFillArchived ? baseline : 0;
@@ -9729,6 +9735,7 @@ export class TUI extends Container {
 					!restartViewportRepaintPending &&
 					this.#handoffHeight === 0 &&
 					((heightGrewWithoutHostPull && baselineTop - finalTop <= height - frontierPreviousHeight) ||
+						(hostPullsHistory && height > frontierPreviousHeight) ||
 						(this.#archivedViewportFill && !hostPulledOnHeightGrowth));
 				if (mayFillArchived) this.#archivedViewportFill = true;
 				this.#liveOverlapEnd = mayFillArchived ? 0 : overlapEnd(baselineTop);

@@ -21,29 +21,40 @@ export class VirtualTerminal implements Terminal {
 	private _rows: number;
 
 	#isProcessTerminal = false;
+	#pullHistoryOnHeightGrowth = false;
+	#xtermOptions: { reflowCursorLine?: boolean; windowsMode?: boolean };
 
 	constructor(
 		columns = 80,
 		rows = 24,
-		options: { isProcessTerminal?: boolean; reflowCursorLine?: boolean; windowsMode?: boolean } = {},
+		options: {
+			isProcessTerminal?: boolean;
+			reflowCursorLine?: boolean;
+			windowsMode?: boolean;
+			pullHistoryOnHeightGrowth?: boolean;
+		} = {},
 	) {
-		const { isProcessTerminal, ...xtermOptions } = options;
+		const { isProcessTerminal, pullHistoryOnHeightGrowth, ...xtermOptions } = options;
 		this.#isProcessTerminal = isProcessTerminal === true;
+		this.#pullHistoryOnHeightGrowth = pullHistoryOnHeightGrowth === true;
+		this.#xtermOptions = xtermOptions;
 		this.resizeReflow = options.windowsMode === true ? "clip" : "except-cursor";
 		this.reflowCursorLine = options.reflowCursorLine === true;
 		this._columns = columns;
 		this._rows = rows;
 
 		// Create xterm instance with specified dimensions
-		this.xterm = new XtermTerminal({
-			...xtermOptions,
+		this.xterm = this.#createXterm(columns, rows);
+	}
+
+	#createXterm(columns: number, rows: number): XtermTerminalType {
+		return new XtermTerminal({
+			...this.#xtermOptions,
 			cols: columns,
-			rows: rows,
+			rows,
 			// Disable all interactive features for testing
 			disableStdin: true,
 			allowProposedApi: true,
-			...(options.reflowCursorLine !== undefined ? { reflowCursorLine: options.reflowCursorLine } : {}),
-			...(options.windowsMode !== undefined ? { windowsMode: options.windowsMode } : {}),
 		});
 	}
 
@@ -174,12 +185,38 @@ export class VirtualTerminal implements Terminal {
 	 * Resize the terminal
 	 */
 	resize(columns: number, rows: number): void {
+		const oldColumns = this._columns;
+		const oldRows = this._rows;
+		if (!this.#pullHistoryOnHeightGrowth || rows <= oldRows) {
+			this._columns = columns;
+			this._rows = rows;
+			this.xterm.resize(columns, rows);
+			if (this.resizeHandler) {
+				this.resizeHandler();
+			}
+			return;
+		}
+		// Emulate tmux height growth: reflow the existing rows at the new width
+		// first, then pull the newest history rows into the top of the enlarged
+		// viewport without changing the total number of lines stored.
+		if (columns !== oldColumns) this.xterm.resize(columns, oldRows);
+		const before = this.xterm.buffer.active;
+		const lines: string[] = [];
+		for (let i = 0; i < before.length; i++) lines.push(before.getLine(i)?.translateToString(true) ?? "");
+		const oldBase = before.baseY;
+		const oldCursorY = before.cursorY;
+		const oldCursorX = before.cursorX;
+		const pulled = Math.min(rows - oldRows, oldBase);
+		const next = this.#createXterm(columns, rows);
+		if (lines.length > 0) {
+			next.write(lines.join("\r\n"));
+			const cursorRow = Math.min(rows - 1, oldCursorY + pulled);
+			next.write(`\x1b[${cursorRow + 1};${oldCursorX + 1}H`);
+		}
+		this.xterm = next;
 		this._columns = columns;
 		this._rows = rows;
-		this.xterm.resize(columns, rows);
-		if (this.resizeHandler) {
-			this.resizeHandler();
-		}
+		if (this.resizeHandler) this.resizeHandler();
 	}
 
 	/**

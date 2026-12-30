@@ -178,6 +178,8 @@ export interface Terminal {
 	readonly resizeReflow?: "all" | "except-cursor" | "clip";
 	/** Host wraps the cursor line during resize reflow; bottom cursor pulls history. */
 	readonly reflowCursorLine?: boolean;
+	/** Host restores recent scrollback rows into the viewport whenever height grows. */
+	readonly resizePullsHistory?: boolean;
 	// Vertical retention is independent of wrapping. Unspecified hosts track the cursor.
 	readonly resizeAnchor?: "top" | "bottom";
 
@@ -345,6 +347,7 @@ function detectResizeReflow(): Terminal["resizeReflow"] {
  */
 export class ProcessTerminal implements Terminal {
 	readonly resizeReflow: Terminal["resizeReflow"] = detectResizeReflow();
+	readonly resizePullsHistory: Terminal["resizePullsHistory"] = isUnderTmux();
 	readonly resizeAnchor: Terminal["resizeAnchor"] = isUnderPsmux()
 		? "top"
 		: $env.TERM_PROGRAM === "herdr" && !isUnderTerminalMultiplexer()
