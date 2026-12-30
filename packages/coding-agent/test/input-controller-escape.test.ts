@@ -30,7 +30,7 @@ import {
 } from "@gajae-code/coding-agent/session/session-manager";
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
 import { SubagentTool } from "@gajae-code/coding-agent/tools/implementations";
-import { Container, type SlashCommand } from "@gajae-code/tui";
+import { Container, type KeyId, matchesKey, type SlashCommand, setKittyProtocolActive } from "@gajae-code/tui";
 import { TempDir } from "@gajae-code/utils";
 import { ExtensionRuntime } from "../src/extensibility/extensions/loader";
 import { ExtensionRunner } from "../src/extensibility/extensions/runner";
@@ -81,6 +81,7 @@ type FakeEditor = {
 	setActionKeys(action: string, keys: string[]): void;
 	setCustomKeyHandler(key: string, handler: () => void): void;
 	clearCustomKeyHandlers(): void;
+	isShowingAutocomplete: Mock<() => boolean>;
 };
 
 type FakeInputListenerResult = { consume?: boolean; data?: string } | undefined;
@@ -148,6 +149,7 @@ function createContext(options: { interruptKeys?: string[]; clearKeys?: string[]
 		abortRetry: ReturnType<typeof vi.fn>;
 		retryNow: ReturnType<typeof vi.fn>;
 		showStatus: ReturnType<typeof vi.fn>;
+		getFocusedComponent: Mock<() => unknown>;
 	};
 } {
 	let editorText = "";
@@ -216,7 +218,9 @@ function createContext(options: { interruptKeys?: string[]; clearKeys?: string[]
 		setActionKeys: vi.fn(),
 		setCustomKeyHandler: vi.fn(),
 		clearCustomKeyHandlers: vi.fn(),
+		isShowingAutocomplete: vi.fn(() => false),
 	};
+	const getFocusedComponent = vi.fn((): unknown => editor);
 
 	let ctx!: InteractiveModeContext;
 	const clearEditor = vi.fn(() => {
@@ -234,7 +238,7 @@ function createContext(options: { interruptKeys?: string[]; clearKeys?: string[]
 	ctx = {
 		settings: { get: () => undefined } as unknown as InteractiveModeContext["settings"],
 		editor: editor as unknown as InteractiveModeContext["editor"],
-		ui: { requestRender, addInputListener } as unknown as InteractiveModeContext["ui"],
+		ui: { requestRender, addInputListener, getFocusedComponent } as unknown as InteractiveModeContext["ui"],
 		loadingAnimation: undefined,
 		autoCompactionLoader: undefined,
 		retryLoader: undefined,
@@ -279,10 +283,15 @@ function createContext(options: { interruptKeys?: string[]; clearKeys?: string[]
 						? (options.clearKeys ?? ["ctrl+c"])
 						: [],
 			getDisplayString: () => "",
+			hasAnyMatch: (data: string) => {
+				const keys = [...(options.interruptKeys ?? ["escape"]), ...(options.clearKeys ?? ["ctrl+c"])] as KeyId[];
+				return keys.some(key => matchesKey(data, key));
+			},
 		} as unknown as InteractiveModeContext["keybindings"],
 		pendingImages: [],
 		lastEscapeTime: 0,
 		lastComposerClearEscapeTime: 0,
+		lastSigintTime: 0,
 		clearEditor,
 		shutdown,
 		isBashMode: false,
@@ -343,6 +352,17 @@ function createContext(options: { interruptKeys?: string[]; clearKeys?: string[]
 			clearEditor,
 			shutdown,
 			showStatus,
+			getFocusedComponent,
+		},
+	};
+}
+
+function createFakeClock(start = 10_000) {
+	let now = start;
+	return {
+		now: () => now,
+		advance: (ms: number) => {
+			now += ms;
 		},
 	};
 }
@@ -1790,7 +1810,7 @@ describe("InputController escape behavior", () => {
 		expect(spies.abort).toHaveBeenCalledTimes(1);
 		expect(spies.abort).toHaveBeenCalledWith(expect.objectContaining({ cause: "user_interrupt" }));
 	});
-	it("globally aborts an active workflow stream on Ctrl+C without clearing the composer", () => {
+	it("clears only a focused draft on Ctrl+C while work runs and leaves the work untouched", () => {
 		const { ctx, editor, inputListeners, spies } = createContext();
 		(ctx.session as { isStreaming: boolean }).isStreaming = true;
 		editor.setText("draft message");
@@ -1800,10 +1820,578 @@ describe("InputController escape behavior", () => {
 		const result = inputListeners[0]?.("\x03");
 
 		expect(result).toEqual({ consume: true });
+		expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+		expect(editor.getText()).toBe("");
+		expect(editor.addToHistory).not.toHaveBeenCalled();
+		expect(spies.abort).not.toHaveBeenCalled();
+		expect(spies.abortBash).not.toHaveBeenCalled();
+		expect(spies.abortEval).not.toHaveBeenCalled();
+		expect(spies.abortCompaction).not.toHaveBeenCalled();
+		expect(spies.abortRetry).not.toHaveBeenCalled();
+		expect(spies.retryNow).not.toHaveBeenCalled();
+		expect(spies.clearQueue).not.toHaveBeenCalled();
+		expect(spies.cancelPendingSubmission).not.toHaveBeenCalled();
+		expect(ctx.lastSigintTime).toBe(0);
+	});
+
+	it("keeps Ctrl+C as a work abort when the composer is empty", () => {
+		const { ctx, editor, inputListeners, spies } = createContext();
+		(ctx.session as { isStreaming: boolean }).isStreaming = true;
+		const controller = new InputController(ctx);
+
+		controller.setupKeyHandlers();
+		const result = inputListeners[0]?.("\x03");
+
+		expect(result).toEqual({ consume: true });
 		expect(spies.abort).toHaveBeenCalledTimes(1);
 		expect(spies.abort).toHaveBeenCalledWith(expect.objectContaining({ cause: "user_interrupt" }));
 		expect(spies.clearEditor).not.toHaveBeenCalled();
-		expect(editor.getText()).toBe("draft message");
+		expect(editor.getText()).toBe("");
+	});
+
+	it("clears pending images with no text on Ctrl+C while work runs without aborting it", () => {
+		const { ctx, inputListeners, spies } = createContext();
+		(ctx.session as { isStreaming: boolean }).isStreaming = true;
+		ctx.pendingImages = [{ type: "image", data: "", mimeType: "image/png" } as never];
+		const controller = new InputController(ctx);
+
+		controller.setupKeyHandlers();
+		expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+		expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+		expect(ctx.pendingImages).toEqual([]);
+		expect(spies.abort).not.toHaveBeenCalled();
+	});
+
+	it("clears a collapsed paste marker draft on Ctrl+C without aborting running work", () => {
+		const { ctx, editor, inputListeners, spies } = createContext();
+		(ctx.session as { isStreaming: boolean }).isStreaming = true;
+		editor.setText("[paste #1 +12 lines]");
+		const controller = new InputController(ctx);
+
+		controller.setupKeyHandlers();
+		expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+		expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+		expect(editor.getText()).toBe("");
+		expect(spies.abort).not.toHaveBeenCalled();
+	});
+
+	it("treats whitespace-only text as an empty composer and aborts running work on Ctrl+C", () => {
+		const { ctx, editor, inputListeners, spies } = createContext();
+		(ctx.session as { isStreaming: boolean }).isStreaming = true;
+		editor.setText("   \t ");
+		const controller = new InputController(ctx);
+
+		controller.setupKeyHandlers();
+		expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+		expect(spies.abort).toHaveBeenCalledTimes(1);
+		expect(spies.clearEditor).not.toHaveBeenCalled();
+	});
+
+	it("clears a draft on Ctrl+C without touching queued steers and follow-ups while streaming", () => {
+		const { ctx, editor, inputListeners, spies } = createContext();
+		(ctx.session as { isStreaming: boolean }).isStreaming = true;
+		setQueueCounts(ctx, { steering: 1, followUp: 1 });
+		editor.setText("draft while queue exists");
+		const controller = new InputController(ctx);
+
+		controller.setupKeyHandlers();
+		expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+		expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+		expect(spies.abort).not.toHaveBeenCalled();
+		expect(spies.clearQueue).not.toHaveBeenCalled();
+		expect(ctx.session.pendingMessageCounts).toEqual({ steering: 1, followUp: 1, nextTurn: 0 });
+	});
+
+	it("clears a draft without cancelling a pending submission that has not started", () => {
+		const { ctx, editor, inputListeners, spies } = createContext();
+		ctx.loadingAnimation = {} as InteractiveModeContext["loadingAnimation"];
+		spies.hasPendingSubmission.mockReturnValue(true);
+		spies.cancelPendingSubmission.mockReturnValue(true);
+		editor.setText("draft beside pending submission");
+		const controller = new InputController(ctx);
+
+		controller.setupKeyHandlers();
+		expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+		expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+		expect(spies.cancelPendingSubmission).not.toHaveBeenCalled();
+		expect(spies.abort).not.toHaveBeenCalled();
+	});
+
+	it("still cancels a pending submission on Ctrl+C when the composer is empty", () => {
+		const { ctx, inputListeners, spies } = createContext();
+		ctx.loadingAnimation = {} as InteractiveModeContext["loadingAnimation"];
+		spies.hasPendingSubmission.mockReturnValue(true);
+		spies.cancelPendingSubmission.mockReturnValue(true);
+		const controller = new InputController(ctx);
+
+		controller.setupKeyHandlers();
+		expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+		expect(spies.cancelPendingSubmission).toHaveBeenCalledTimes(1);
+		expect(spies.abort).not.toHaveBeenCalled();
+	});
+
+	for (const state of [
+		"manual compaction",
+		"auto compaction loader",
+		"handoff",
+		"retry loader",
+		"retry backoff",
+		"running bash",
+		"running eval",
+	] as const) {
+		it(`clears a draft instead of interrupting ${state}`, () => {
+			const { ctx, editor, inputListeners, spies } = createContext();
+			if (state === "manual compaction") (ctx.session as { isCompacting: boolean }).isCompacting = true;
+			if (state === "auto compaction loader")
+				ctx.autoCompactionLoader = { stop() {} } as InteractiveModeContext["autoCompactionLoader"];
+			if (state === "handoff") (ctx.session as { isGeneratingHandoff: boolean }).isGeneratingHandoff = true;
+			if (state === "retry loader") ctx.retryLoader = {} as InteractiveModeContext["retryLoader"];
+			if (state === "retry backoff")
+				(ctx.session as { isRetrying: boolean; isStreaming: boolean }).isRetrying = true;
+			if (state === "running bash") (ctx.session as { isBashRunning: boolean }).isBashRunning = true;
+			if (state === "running eval") (ctx.session as { isEvalRunning: boolean }).isEvalRunning = true;
+			editor.setText("draft during work");
+			const controller = new InputController(ctx);
+
+			controller.setupKeyHandlers();
+			expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+			expect(editor.getText()).toBe("");
+			expect(spies.abort).not.toHaveBeenCalled();
+			expect(spies.abortCompaction).not.toHaveBeenCalled();
+			expect(spies.abortHandoff).not.toHaveBeenCalled();
+			expect(spies.abortBash).not.toHaveBeenCalled();
+			expect(spies.abortEval).not.toHaveBeenCalled();
+			expect(spies.abortRetry).not.toHaveBeenCalled();
+			expect(spies.retryNow).not.toHaveBeenCalled();
+		});
+	}
+
+	for (const mode of ["bash", "python"] as const) {
+		it(`clears a ${mode}-mode draft without aborting running work`, () => {
+			const { ctx, editor, inputListeners, spies } = createContext();
+			(ctx.session as { isStreaming: boolean }).isStreaming = true;
+			if (mode === "bash") {
+				ctx.isBashMode = true;
+				editor.setText("!ls -la");
+			} else {
+				ctx.isPythonMode = true;
+				editor.setText("$1 + 1");
+			}
+			const controller = new InputController(ctx);
+
+			controller.setupKeyHandlers();
+			expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+			expect(editor.getText()).toBe("");
+			expect(spies.abort).not.toHaveBeenCalled();
+			expect(spies.abortBash).not.toHaveBeenCalled();
+			expect(spies.abortEval).not.toHaveBeenCalled();
+		});
+	}
+
+	it("clears the draft on a Ctrl+C press and aborts running work on a deliberate second press without exiting", () => {
+		const clock = createFakeClock();
+		const { ctx, editor, inputListeners, spies } = createContext();
+		(ctx.session as { isStreaming: boolean }).isStreaming = true;
+		editor.setText("draft message");
+		const controller = new InputController(ctx, { now: clock.now });
+
+		controller.setupKeyHandlers();
+		expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+		expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+		expect(spies.abort).not.toHaveBeenCalled();
+		expect(spies.shutdown).not.toHaveBeenCalled();
+
+		clock.advance(750);
+		expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+		expect(spies.abort).toHaveBeenCalledTimes(1);
+		expect(spies.abort).toHaveBeenCalledWith(expect.objectContaining({ cause: "user_interrupt" }));
+		expect(spies.shutdown).not.toHaveBeenCalled();
+	});
+
+	it("does not exit when work ends between a draft-clearing press and the next Ctrl+C", async () => {
+		const clock = createFakeClock();
+		const { ctx, editor, inputListeners, spies } = createContext();
+		(ctx.session as { isStreaming: boolean }).isStreaming = true;
+		editor.setText("draft message");
+		const controller = new InputController(ctx, { now: clock.now });
+
+		controller.setupKeyHandlers();
+		expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+		expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+		expect(ctx.lastSigintTime).toBe(0);
+
+		(ctx.session as { isStreaming: boolean }).isStreaming = false;
+		clock.advance(750);
+		const second = inputListeners[0]?.("\x03");
+		if (!second?.consume) editor.onClear?.();
+		await Bun.sleep(0);
+		expect(spies.shutdown).not.toHaveBeenCalled();
+		expect(ctx.lastSigintTime).toBeGreaterThan(0);
+
+		const third = inputListeners[0]?.("\x03");
+		if (!third?.consume) editor.onClear?.();
+		await Bun.sleep(0);
+		expect(spies.shutdown).toHaveBeenCalledTimes(1);
+	});
+
+	it("keeps one physical Kitty Ctrl+C press to one action across press, repeat, and release", () => {
+		setKittyProtocolActive(true);
+		try {
+			const { ctx, editor, inputListeners, spies } = createContext();
+			(ctx.session as { isStreaming: boolean }).isStreaming = true;
+			editor.setText("draft message");
+			const controller = new InputController(ctx);
+			controller.setupKeyHandlers();
+
+			const press = "\x1b[99;5u";
+			const repeat = "\x1b[99;5:2u";
+			const release = "\x1b[99;5:3u";
+
+			expect(inputListeners[0]?.(press)).toEqual({ consume: true });
+			expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+			expect(editor.getText()).toBe("");
+			expect(spies.abort).not.toHaveBeenCalled();
+			for (const followUpEvent of [repeat, release, repeat]) {
+				const result = inputListeners[0]?.(followUpEvent);
+				if (!result?.consume && followUpEvent !== release) editor.onClear?.();
+			}
+			expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+			expect(spies.abort).not.toHaveBeenCalled();
+			expect(spies.shutdown).not.toHaveBeenCalled();
+
+			expect(inputListeners[0]?.(press)).toEqual({ consume: true });
+			expect(spies.abort).toHaveBeenCalledTimes(1);
+			expect(spies.shutdown).not.toHaveBeenCalled();
+		} finally {
+			setKittyProtocolActive(false);
+		}
+	});
+
+	it("swallows Kitty repeat events so idle Ctrl+C does not arm or trigger double-press exit", () => {
+		setKittyProtocolActive(true);
+		try {
+			const { ctx, editor, inputListeners, spies } = createContext();
+			editor.setText("draft message");
+			const controller = new InputController(ctx);
+			controller.setupKeyHandlers();
+
+			const press = "\x1b[99;5u";
+			const repeat = "\x1b[99;5:2u";
+			const release = "\x1b[99;5:3u";
+			const first = inputListeners[0]?.(press);
+			if (!first?.consume) editor.onClear?.();
+			expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+			expect(spies.shutdown).not.toHaveBeenCalled();
+
+			const repeated = inputListeners[0]?.(repeat);
+			if (!repeated?.consume) editor.onClear?.();
+			expect(repeated).toEqual({ consume: true });
+			expect(inputListeners[0]?.(release)).toBeUndefined();
+			expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+			expect(spies.shutdown).not.toHaveBeenCalled();
+		} finally {
+			setKittyProtocolActive(false);
+		}
+	});
+
+	describe("legacy Ctrl+C repeat handling", () => {
+		function setup(options?: { interruptKeys?: string[]; clearKeys?: string[] }) {
+			const clock = createFakeClock();
+			const harness = createContext(options);
+			(harness.ctx.session as { isStreaming: boolean }).isStreaming = true;
+			harness.editor.setText("draft message");
+			const controller = new InputController(harness.ctx, { now: clock.now });
+			controller.setupKeyHandlers();
+			return { ...harness, clock };
+		}
+
+		it("swallows a fast OS repeat burst and only aborts after a longer gap", () => {
+			const { clock, editor, inputListeners, spies } = setup();
+			expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+			for (let index = 0; index < 20; index++) {
+				clock.advance(30);
+				expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			}
+			expect(editor.getText()).toBe("");
+			expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+			expect(spies.abort).not.toHaveBeenCalled();
+			expect(spies.shutdown).not.toHaveBeenCalled();
+
+			clock.advance(151);
+			expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			expect(spies.abort).toHaveBeenCalledTimes(1);
+			expect(spies.abort).toHaveBeenCalledWith(expect.objectContaining({ cause: "user_interrupt" }));
+		});
+
+		it("accepts a slow OS initial repeat delay and slow repeat interval as one hold", () => {
+			const { clock, inputListeners, spies } = setup();
+			expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+
+			clock.advance(650);
+			expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			for (let index = 0; index < 3; index++) {
+				clock.advance(140);
+				expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			}
+			expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+			expect(spies.abort).not.toHaveBeenCalled();
+			expect(spies.shutdown).not.toHaveBeenCalled();
+		});
+
+		it("treats the onset and continuation bounds as exclusive new-press thresholds", () => {
+			const onset = setup();
+			expect(onset.inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			onset.clock.advance(699);
+			expect(onset.inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			onset.clock.advance(149);
+			expect(onset.inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			expect(onset.spies.abort).not.toHaveBeenCalled();
+
+			const onsetAtBoundary = setup();
+			expect(onsetAtBoundary.inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			onsetAtBoundary.clock.advance(700);
+			expect(onsetAtBoundary.inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			expect(onsetAtBoundary.spies.abort).toHaveBeenCalledTimes(1);
+
+			const continuationAtBoundary = setup();
+			expect(continuationAtBoundary.inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			continuationAtBoundary.clock.advance(30);
+			expect(continuationAtBoundary.inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			continuationAtBoundary.clock.advance(150);
+			expect(continuationAtBoundary.inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			expect(continuationAtBoundary.spies.abort).toHaveBeenCalledTimes(1);
+		});
+
+		it("aborts on a deliberate second press after the onset window", () => {
+			const { clock, inputListeners, spies } = setup();
+			expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+			expect(spies.abort).not.toHaveBeenCalled();
+
+			clock.advance(750);
+			expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+			expect(spies.abort).toHaveBeenCalledTimes(1);
+			expect(spies.shutdown).not.toHaveBeenCalled();
+		});
+
+		it("does not roll the onset window so repeated deliberate presses reach the abort", () => {
+			const { clock, inputListeners, spies } = setup();
+			expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+
+			clock.advance(400);
+			expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			expect(spies.abort).not.toHaveBeenCalled();
+
+			clock.advance(400);
+			expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			expect(spies.abort).toHaveBeenCalledTimes(1);
+			expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+		});
+
+		it("swallows a hammered legacy hold without aborting", () => {
+			const { clock, inputListeners, spies } = setup();
+			expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			for (let index = 0; index < 200; index++) {
+				clock.advance(10);
+				expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			}
+			expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+			expect(spies.abort).not.toHaveBeenCalled();
+			expect(spies.shutdown).not.toHaveBeenCalled();
+		});
+
+		it("ends the hold when an unbound key is typed so the next press clears the new draft", () => {
+			const { clock, editor, inputListeners, spies } = setup();
+			expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+			// `x` is not bound to any default action, so hasAnyMatch returns false
+			// and the earlier fast path must not keep the legacy hold armed.
+			expect(inputListeners[0]?.("x")).toBeUndefined();
+			editor.setText("x");
+			clock.advance(20);
+			expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			expect(editor.getText()).toBe("");
+			expect(spies.clearEditor).toHaveBeenCalledTimes(2);
+			expect(spies.abort).not.toHaveBeenCalled();
+		});
+
+		it("ends the hold when new text is typed or a different key is pressed", () => {
+			const typing = setup();
+			expect(typing.inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			expect(typing.inputListeners[0]?.("x")).toBeUndefined();
+			typing.editor.setText("x");
+			typing.clock.advance(20);
+			// A new press clears the newly typed draft instead of being swallowed as repeat.
+			expect(typing.inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			expect(typing.spies.clearEditor).toHaveBeenCalledTimes(2);
+			expect(typing.spies.abort).not.toHaveBeenCalled();
+
+			const otherKey = setup();
+			expect(otherKey.inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			expect(otherKey.inputListeners[0]?.("\t")).toBeUndefined();
+			otherKey.clock.advance(20);
+			expect(otherKey.inputListeners[0]?.("\x03")).toEqual({ consume: true });
+			expect(otherKey.spies.abort).toHaveBeenCalledTimes(1);
+			expect(otherKey.spies.clearEditor).toHaveBeenCalledTimes(1);
+		});
+
+		it("does not arm the legacy hold when Kitty key metadata is active", () => {
+			setKittyProtocolActive(true);
+			try {
+				const { inputListeners, spies } = setup();
+				const press = "\x1b[99;5u";
+				expect(inputListeners[0]?.(press)).toEqual({ consume: true });
+				expect(inputListeners[0]?.(press)).toEqual({ consume: true });
+				expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+				expect(spies.abort).toHaveBeenCalledTimes(1);
+			} finally {
+				setKittyProtocolActive(false);
+			}
+		});
+
+		it("keeps the legacy hold policy under Windows Terminal style input", () => {
+			const saved = {
+				WT_SESSION: process.env.WT_SESSION,
+				SSH_CONNECTION: process.env.SSH_CONNECTION,
+				SSH_CLIENT: process.env.SSH_CLIENT,
+				SSH_TTY: process.env.SSH_TTY,
+			};
+			process.env.WT_SESSION = "gjc-test";
+			delete process.env.SSH_CONNECTION;
+			delete process.env.SSH_CLIENT;
+			delete process.env.SSH_TTY;
+			try {
+				const { clock, inputListeners, spies } = setup();
+				expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+				clock.advance(45);
+				expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+				clock.advance(45);
+				expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+				expect(spies.abort).not.toHaveBeenCalled();
+				clock.advance(750);
+				expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+				expect(spies.abort).toHaveBeenCalledTimes(1);
+			} finally {
+				for (const [key, value] of Object.entries(saved)) {
+					if (value === undefined) delete process.env[key];
+					else process.env[key] = value;
+				}
+			}
+		});
+	});
+
+	it("clears a draft on remapped and multiple clear bindings while work runs", () => {
+		const clock = createFakeClock();
+		const { ctx, editor, inputListeners, spies } = createContext({ clearKeys: ["ctrl+x", "ctrl+c"] });
+		(ctx.session as { isStreaming: boolean }).isStreaming = true;
+		editor.setText("draft message");
+		const controller = new InputController(ctx, { now: clock.now });
+
+		controller.setupKeyHandlers();
+		expect(inputListeners[0]?.("\x18")).toEqual({ consume: true });
+		expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+		expect(spies.abort).not.toHaveBeenCalled();
+		editor.setText("second draft");
+		expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+		expect(spies.clearEditor).toHaveBeenCalledTimes(2);
+		expect(spies.abort).not.toHaveBeenCalled();
+		clock.advance(750);
+		expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+		expect(spies.abort).toHaveBeenCalledTimes(1);
+	});
+
+	it("gives a key bound to both app.clear and app.interrupt clear precedence over the draft and work", () => {
+		const clock = createFakeClock();
+		const { ctx, editor, inputListeners, spies } = createContext({
+			interruptKeys: ["escape", "ctrl+c"],
+			clearKeys: ["ctrl+c"],
+		});
+		(ctx.session as { isStreaming: boolean }).isStreaming = true;
+		editor.setText("draft message");
+		const controller = new InputController(ctx, { now: clock.now });
+
+		controller.setupKeyHandlers();
+		expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+		expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+		expect(spies.abort).not.toHaveBeenCalled();
+		clock.advance(750);
+		expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+		expect(spies.abort).toHaveBeenCalledTimes(1);
+	});
+
+	it("does not clear a hidden draft when focus is outside the composer", () => {
+		const { ctx, editor, inputListeners, spies } = createContext();
+		(ctx.session as { isStreaming: boolean }).isStreaming = true;
+		editor.setText("hidden draft");
+		spies.getFocusedComponent.mockReturnValue({ handleInput: vi.fn() });
+		const controller = new InputController(ctx);
+
+		controller.setupKeyHandlers();
+		expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+		expect(spies.abort).toHaveBeenCalledTimes(1);
+		expect(spies.clearEditor).not.toHaveBeenCalled();
+		expect(editor.getText()).toBe("hidden draft");
+	});
+
+	it("clears a draft with autocomplete showing while work runs, then aborts on the next Ctrl+C", () => {
+		const clock = createFakeClock();
+		const { ctx, editor, inputListeners, spies } = createContext();
+		(ctx.session as { isStreaming: boolean }).isStreaming = true;
+		editor.setText("Inspect this #");
+		editor.isShowingAutocomplete.mockReturnValue(true);
+		const controller = new InputController(ctx, { now: clock.now });
+
+		controller.setupKeyHandlers();
+		// Autocomplete belongs to the composer: clear wins over abort and leaves the draft empty.
+		expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+		expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+		expect(editor.getText()).toBe("");
+		expect(spies.abort).not.toHaveBeenCalled();
+		// The next press sees an empty composer and retains the work-abort path.
+		clock.advance(750);
+		expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+		expect(spies.abort).toHaveBeenCalledTimes(1);
+	});
+
+	it("keeps BTW and inline hook input precedence over draft clearing", () => {
+		const btw = createContext();
+		btw.spies.hasActiveBtw.mockReturnValue(true);
+		(btw.ctx.session as { isStreaming: boolean }).isStreaming = true;
+		btw.editor.setText("draft behind btw");
+		new InputController(btw.ctx).setupKeyHandlers();
+		expect(btw.inputListeners[0]?.("\x03")).toEqual({ consume: true });
+		expect(btw.spies.handleBtwEscape).toHaveBeenCalledTimes(1);
+		expect(btw.spies.abort).not.toHaveBeenCalled();
+		expect(btw.spies.clearEditor).not.toHaveBeenCalled();
+
+		const hook = createContext();
+		(hook.ctx.session as { isStreaming: boolean }).isStreaming = true;
+		hook.editor.setText("draft behind hook input");
+		hook.ctx.hookSelector = { hasActiveInlineInput: () => true } as InteractiveModeContext["hookSelector"];
+		new InputController(hook.ctx).setupKeyHandlers();
+		expect(hook.inputListeners[0]?.("\x03")).toBeUndefined();
+		expect(hook.spies.abort).not.toHaveBeenCalled();
+		expect(hook.spies.clearEditor).not.toHaveBeenCalled();
+		expect(hook.editor.getText()).toBe("draft behind hook input");
+	});
+
+	it("keeps Ctrl+C aborting a workflow stream while a hook dialog has focus", () => {
+		const { ctx, inputListeners, spies } = createContext();
+		(ctx.session as { isStreaming: boolean }).isStreaming = true;
+		ctx.hookSelector = {} as InteractiveModeContext["hookSelector"];
+		spies.getFocusedComponent.mockReturnValue({ handleInput: vi.fn() });
+		const controller = new InputController(ctx);
+
+		controller.setupKeyHandlers();
+		expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+		expect(spies.abort).toHaveBeenCalledTimes(1);
+		expect(spies.clearEditor).not.toHaveBeenCalled();
 	});
 	it("falls through to the editor for idle Ctrl+C clear and double-press shutdown", async () => {
 		const { ctx, editor, inputListeners, spies } = createContext();
