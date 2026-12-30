@@ -228,8 +228,7 @@ interface CacheEntry {
 	expiresAtSec: number;
 }
 
-interface UsageCacheEntry {
-	reports: UsageReport[];
+interface UsageCacheEntry extends Pick<UsageResponse, "reports" | "denied"> {
 	fetchedAt: number;
 }
 
@@ -1915,9 +1914,10 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	/**
 	 * A broker that sends no `denied` list may also date a report by when a later profile lookup finished, so
 	 * its reports cannot show that a refused account recovered. Leave those out until this client gets an
-	 * answer itself, the account signs in again, or the broker is updated.
+	 * answer itself, the account signs in again, or the broker is updated. Cached responses are filtered again
+	 * when read, because the refusal can be newer than the response.
 	 */
-	#withoutUnprovenRecoveries({ reports, denied }: UsageResponse): UsageReport[] {
+	#withoutUnprovenRecoveries({ reports, denied }: Pick<UsageResponse, "reports" | "denied">): UsageReport[] {
 		if (denied) return reports;
 		const credentials = this.#snapshot.credentials.flatMap(entry =>
 			entry.credential.type === "oauth" ? [{ entry, credential: entry.credential }] : [],
@@ -1985,7 +1985,8 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 	#loadUsageReports(provider?: Provider): Promise<UsageReport[] | null> {
 		if (provider) {
 			const cached = this.#scopedUsageCache.get(provider);
-			if (cached && Date.now() - cached.fetchedAt < USAGE_CACHE_TTL_MS) return Promise.resolve(cached.reports);
+			if (cached && Date.now() - cached.fetchedAt < USAGE_CACHE_TTL_MS)
+				return Promise.resolve(this.#withoutUnprovenRecoveries(cached));
 			const failedAt = this.#scopedUsageFailures.get(provider);
 			if (failedAt !== undefined && Date.now() - failedAt < USAGE_CACHE_TTL_MS) return Promise.resolve(null);
 			const existing = this.#scopedUsageInflight.get(provider);
@@ -1996,7 +1997,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 				.then(body => {
 					const reports = this.#withoutUnprovenRecoveries(body);
 					if (this.#usageCacheEpoch === epoch) {
-						this.#scopedUsageCache.set(provider, { reports, fetchedAt: Date.now() });
+						this.#scopedUsageCache.set(provider, { reports, denied: body.denied, fetchedAt: Date.now() });
 						this.#scopedUsageFailures.delete(provider);
 						this.#recordUsageDenials(body, provider);
 						this.#recordUsageReports(reports, epoch, body.denied !== undefined);
@@ -2021,7 +2022,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		}
 		const cached = this.#usageCache;
 		if (cached && Date.now() - cached.fetchedAt < USAGE_CACHE_TTL_MS) {
-			return Promise.resolve(cached.reports);
+			return Promise.resolve(this.#withoutUnprovenRecoveries(cached));
 		}
 		if (this.#usageInflight) return this.#usageInflight;
 		const epoch = this.#usageCacheEpoch;
@@ -2030,7 +2031,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			.then(body => {
 				const reports = this.#withoutUnprovenRecoveries(body);
 				if (this.#usageCacheEpoch === epoch) {
-					this.#usageCache = { reports, fetchedAt: Date.now() };
+					this.#usageCache = { reports, denied: body.denied, fetchedAt: Date.now() };
 					this.#recordUsageDenials(body, undefined);
 					this.#recordUsageReports(reports, epoch, body.denied !== undefined);
 				}

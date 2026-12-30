@@ -654,6 +654,31 @@ describe("Claude usage access denial", () => {
 	});
 
 	it.each([
+		"scoped",
+		"aggregate",
+	])("filters a cached %s response from an older broker after a refusal", async route => {
+		await withBroker(async connect => {
+			const { client, remote, local } = await connect();
+			respond.lapsed = () => usage(7);
+			const { reports } = await client.fetchUsage(undefined, "anthropic");
+			const unowned = { ...reports[0]!, metadata: {} };
+			const answer = vi
+				.spyOn(client, "fetchUsage")
+				.mockResolvedValue({ generatedAt: now, reports: [...reports, unowned] });
+			const read = () =>
+				route === "scoped" ? remote.fetchUsageReportsForProvider("anthropic") : remote.fetchUsageReports();
+			expect(await read()).toHaveLength(3);
+
+			now += 1_000;
+			respond.lapsed = () => status(403);
+			await checkAll(local);
+			expect(denial("lapsed", local)).toEqual({ deniedAt: now });
+			expect((await read())?.map(entry => entry.metadata?.orgId)).toEqual(["org-healthy"]);
+			expect(answer).toHaveBeenCalledTimes(1);
+		});
+	});
+
+	it.each([
 		["without its report", false],
 		["with its report", true],
 	])("does not restore an earlier release's report after a crash between a recovery %s and its save", async (_label, reported) => {
