@@ -4795,6 +4795,26 @@ function retainedTreeSnapshotEquals(
 	);
 }
 
+/** Compare copied tree content only; copy restoration allocates new inodes where rename identity stays exact. */
+function retainedTreeSnapshotContentEquals(
+	left: native.NativeDirectoryTreeSnapshot,
+	right: native.NativeDirectoryTreeSnapshot,
+): boolean {
+	return (
+		left.entries.length === right.entries.length &&
+		left.entries.every((entry, index) => {
+			const other = right.entries[index];
+			return (
+				other !== undefined &&
+				entry.relativePath === other.relativePath &&
+				entry.kind === other.kind &&
+				entry.size === other.size &&
+				entry.sha256 === other.sha256
+			);
+		})
+	);
+}
+
 function retainedTreeSnapshotEqualsAfterRename(
 	left: native.NativeDirectoryTreeSnapshot,
 	right: native.NativeDirectoryTreeSnapshot,
@@ -9930,6 +9950,11 @@ interface AdoptedArtifactManagerMoveRelocation {
 	readonly relativePath: string;
 	readonly sourceArtifactDir: string;
 	nextManager?: ArtifactManager;
+}
+
+interface ManagedMoveSourceRestore {
+	readonly restoredTranscript: ManagedFileSnapshot | null;
+	readonly artifactsRekeyed: boolean;
 }
 
 interface AdoptedArtifactMoveLease {
@@ -15294,7 +15319,7 @@ export class SessionManager {
 		const managedMove = this.destination.kind === "managed" && nextDestination.kind === "managed";
 		let managedSourceStore: ManagedSessionDescendantStore | undefined;
 		let managedDestinationStore: ManagedSessionDescendantStore | undefined;
-		let rollbackManagedMove: (() => Promise<void>) | undefined;
+		let rollbackManagedMove: (() => Promise<ManagedMoveSourceRestore>) | undefined;
 		let managedTranscript: ManagedFileSnapshot | null = null;
 		let managedPublishedTranscript: ManagedFileSnapshot | null = null;
 		let residentTransition: PreparedResidentStoreTransition | undefined;
@@ -15412,6 +15437,54 @@ export class SessionManager {
 					throw new Error("artifact_destination_mismatch");
 				destination.fsyncTree();
 			};
+			const restoreManagedSource = async (): Promise<ManagedMoveSourceRestore> => {
+				const sourceStore = managedSourceStore;
+				const destinationStore = managedDestinationStore;
+				if (!sourceStore || !destinationStore) throw new Error("managed_move_authority_unavailable");
+				if (managedArtifacts && !managedPublishedArtifacts) {
+					try {
+						managedPublishedArtifacts = destinationStore.captureTree(path.basename(newArtifactDir));
+					} catch (captureError) {
+						if (!(captureError instanceof Error) || captureError.message !== "not_found") throw captureError;
+					}
+				}
+				let artifactsRekeyed = false;
+				const sourceArtifactsSnapshot = managedArtifacts;
+				const publishedArtifactsSnapshot = managedPublishedArtifacts;
+				if (sourceArtifactsSnapshot && publishedArtifactsSnapshot) {
+					let sourceArtifacts: native.NativeDirectoryTreeSnapshot | undefined;
+					try {
+						sourceArtifacts = sourceStore.captureTree(path.basename(oldArtifactDir));
+					} catch (captureError) {
+						if (!(captureError instanceof Error) || captureError.message !== "not_found") throw captureError;
+					}
+					if (!sourceArtifacts || !retainedTreeSnapshotEquals(sourceArtifacts, sourceArtifactsSnapshot)) {
+						if (sourceArtifacts) sourceStore.removeTreeExpected(path.basename(oldArtifactDir), sourceArtifacts);
+						await copyManagedTree(
+							destinationStore,
+							path.basename(newArtifactDir),
+							sourceStore,
+							path.basename(oldArtifactDir),
+							publishedArtifactsSnapshot,
+						);
+						// The restored namespace has a new directory identity, even at the same path.
+						this.#artifactManager = null;
+						this.#artifactManagerSessionFile = null;
+						artifactsRekeyed = true;
+						const restored = sourceStore.captureTree(path.basename(oldArtifactDir));
+						if (!retainedTreeSnapshotContentEquals(restored, sourceArtifactsSnapshot))
+							throw new Error("managed_move_source_restore_mismatch");
+					}
+				}
+				if (managedTranscript && !sourceStore.readExpected(path.basename(oldSessionFile)))
+					await sourceStore.publishNoReplace(path.basename(oldSessionFile), managedTranscript.bytes);
+				const restoredTranscript = sourceStore.readExpected(path.basename(oldSessionFile));
+				let transcriptMatches = restoredTranscript === null;
+				if (managedTranscript)
+					transcriptMatches = restoredTranscript?.bytes.equals(managedTranscript.bytes) === true;
+				if (!transcriptMatches) throw new ManagedAppendIdentityMismatchError(path.basename(oldSessionFile));
+				return { restoredTranscript, artifactsRekeyed };
+			};
 			try {
 				// The move republishes this session's transcript at its new path, if it has one on disk.
 				// Checked before any publication effect, so the strict seam refuses with nothing moved.
@@ -15431,24 +15504,7 @@ export class SessionManager {
 						throw new Error("managed_move_destination_unavailable");
 					managedSourceStore = this.#managedTranscriptStore(oldSessionFile);
 					managedDestinationStore = managedStoreFromContext(nextDestination.securityContext, newSessionDir);
-					rollbackManagedMove = async () => {
-						if (!managedSourceStore || !managedDestinationStore)
-							throw new Error("managed_move_authority_unavailable");
-						if (managedArtifacts && managedPublishedArtifacts) {
-							await copyManagedTree(
-								managedDestinationStore,
-								path.basename(newArtifactDir),
-								managedSourceStore,
-								path.basename(oldArtifactDir),
-								managedPublishedArtifacts,
-							);
-							// The restored namespace has a new directory identity, even at the same path.
-							this.#artifactManager = null;
-							this.#artifactManagerSessionFile = null;
-						}
-						if (managedTranscript && !managedSourceStore.readExpected(path.basename(oldSessionFile)))
-							await managedSourceStore.publishNoReplace(path.basename(oldSessionFile), managedTranscript.bytes);
-					};
+					rollbackManagedMove = restoreManagedSource;
 					managedTranscript = managedSourceStore.readExpected(path.basename(oldSessionFile));
 					hadSessionFile = managedTranscript !== null;
 					// The move adopts the copied transcript and rewrites it from resident entries: bytes
@@ -15540,47 +15596,17 @@ export class SessionManager {
 					);
 				}
 			} catch (err) {
+				let artifactsRekeyed = false;
+				let managedRollbackCompleted = false;
+				let restoredTranscript: ManagedFileSnapshot | null = null;
 				if (managedMove && managedDestinationStore) {
 					try {
-						if (managedArtifacts && !managedPublishedArtifacts) {
-							try {
-								managedPublishedArtifacts = managedDestinationStore.captureTree(path.basename(newArtifactDir));
-							} catch (captureError) {
-								if (!(captureError instanceof Error) || captureError.message !== "not_found")
-									throw captureError;
-							}
-						}
-						if (managedSourceStore && managedArtifacts && managedPublishedArtifacts) {
-							let sourceArtifacts: native.NativeDirectoryTreeSnapshot | undefined;
-							try {
-								sourceArtifacts = managedSourceStore.captureTree(path.basename(oldArtifactDir));
-							} catch (captureError) {
-								if (!(captureError instanceof Error) || captureError.message !== "not_found")
-									throw captureError;
-							}
-							if (!sourceArtifacts || !retainedTreeSnapshotEquals(sourceArtifacts, managedArtifacts)) {
-								if (sourceArtifacts)
-									managedSourceStore.removeTreeExpected(path.basename(oldArtifactDir), sourceArtifacts);
-								await copyManagedTree(
-									managedDestinationStore,
-									path.basename(newArtifactDir),
-									managedSourceStore,
-									path.basename(oldArtifactDir),
-									managedPublishedArtifacts,
-								);
-								this.#artifactManager = null;
-								this.#artifactManagerSessionFile = null;
-								const restored = managedSourceStore.captureTree(path.basename(oldArtifactDir));
-								if (!retainedTreeSnapshotEqualsAfterRename(restored, managedArtifacts))
-									throw new Error("managed_move_source_restore_mismatch");
-							}
-						}
-						if (
-							managedSourceStore &&
-							managedTranscript &&
-							!managedSourceStore.readExpected(path.basename(oldSessionFile))
-						)
-							await managedSourceStore.publishNoReplace(path.basename(oldSessionFile), managedTranscript.bytes);
+						const rollback = rollbackManagedMove;
+						if (!rollback) throw new Error("managed_move_authority_unavailable");
+						const restored = await rollback();
+						artifactsRekeyed = restored.artifactsRekeyed;
+						restoredTranscript = restored.restoredTranscript;
+						managedRollbackCompleted = true;
 					} catch (rollbackErr) {
 						await this.#runMoveAbortListeners({ ...moveDetails, preserveRecoveryJournal: true });
 						discardResidentTransitionAndThrow(
@@ -15600,8 +15626,23 @@ export class SessionManager {
 						);
 					}
 				}
+				if (managedRollbackCompleted) {
+					this.#managedPersistExpectedIdentity = restoredTranscript?.identity;
+					if (previousPersistIdentity && this.#managedPersistExpectedIdentity) {
+						this.#managedRollbackIdentity = Object.freeze({
+							sessionId: this.#sessionId,
+							sessionFile: oldSessionFile,
+							before: Object.freeze({ ...previousPersistIdentity }),
+							after: Object.freeze({ ...this.#managedPersistExpectedIdentity }),
+						});
+					}
+				}
 				if (adoptedArtifactRelocation) {
-					this.#restoreAdoptedArtifactManagerForMove(adoptedArtifactRelocation, managedSourceStore);
+					this.#restoreAdoptedArtifactManagerForMove(
+						adoptedArtifactRelocation,
+						managedSourceStore,
+						artifactsRekeyed,
+					);
 				}
 				await this.#runMoveAbortListeners(moveDetails);
 				discardResidentTransitionAndThrow(err);
@@ -15698,12 +15739,19 @@ export class SessionManager {
 			} else if (sourceFailure?.handedOff) this.#noteUncertainTranscriptWrite();
 			if (rollbackManagedMove) {
 				let restored: ManagedFileSnapshot | null;
+				let artifactsRekeyed = false;
 				try {
-					await rollbackManagedMove().catch(rollbackError => {
-						if (toError(rollbackError).message !== "cleanup_pending") throw rollbackError;
-					});
 					if (!managedSourceStore || !previousSessionFile) throw new Error("managed_move_authority_unavailable");
-					restored = managedSourceStore.readExpected(path.basename(previousSessionFile));
+					const outcome = await rollbackManagedMove().catch(rollbackError => {
+						if (toError(rollbackError).message !== "cleanup_pending") throw rollbackError;
+						return undefined;
+					});
+					if (outcome) {
+						restored = outcome.restoredTranscript;
+						artifactsRekeyed = outcome.artifactsRekeyed;
+					} else {
+						restored = managedSourceStore.readExpected(path.basename(previousSessionFile));
+					}
 					if (managedTranscript ? !restored?.bytes.equals(managedTranscript.bytes) : restored !== null)
 						throw new ManagedAppendIdentityMismatchError(path.basename(previousSessionFile));
 				} catch (rollbackError) {
@@ -15719,7 +15767,11 @@ export class SessionManager {
 				this.#needsFullRewriteOnNextPersist = sourceRewriteDebt;
 				this.#relocateSessionFile(previousSessionFile);
 				if (adoptedArtifactRelocation) {
-					this.#restoreAdoptedArtifactManagerForMove(adoptedArtifactRelocation, managedSourceStore);
+					this.#restoreAdoptedArtifactManagerForMove(
+						adoptedArtifactRelocation,
+						managedSourceStore,
+						artifactsRekeyed,
+					);
 				}
 				this.cwd = previousCwd;
 				this.sessionDir = previousSessionDir;
@@ -23609,27 +23661,30 @@ export class SessionManager {
 	#restoreAdoptedArtifactManagerForMove(
 		relocation: AdoptedArtifactManagerMoveRelocation,
 		sourceManagedStore?: ManagedSessionDescendantStore,
+		artifactsRekeyed = false,
 	): void {
-		if (relocation.nextManager && this.#adoptedArtifactManager === relocation.nextManager) {
-			let restored = relocation.previousManager;
-			if (relocation.previousManager.getManagedStore() && sourceManagedStore) {
-				// A managed rollback copies the tree back into a recreated directory, so the
-				// previous manager's retained inode is stale. Rebind the active authority to
-				// the restored source while preserving the original host release handle.
-				const restoredArtifactDir = relocation.relativePath
-					? path.join(relocation.sourceArtifactDir, relocation.relativePath)
-					: relocation.sourceArtifactDir;
-				const relative = path.relative(sourceManagedStore.dir, restoredArtifactDir);
-				if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
-					throw new Error("Restored adopted artifact store escaped the source session.");
-				}
-				restored = new ArtifactManager(sourceManagedStore.deriveSubtree(relative.split(path.sep).join("/")));
-				this.#artifactManager = null;
-				this.#artifactManagerSessionFile = null;
+		const nextManager = relocation.nextManager;
+		const installed = nextManager !== undefined && this.#adoptedArtifactManager === nextManager;
+		const activePrevious = this.#adoptedArtifactManager === relocation.previousManager;
+		if (!installed && !(artifactsRekeyed && activePrevious)) return;
+		let restored = relocation.previousManager;
+		if ((installed || artifactsRekeyed) && relocation.previousManager.getManagedStore() && sourceManagedStore) {
+			// A managed rollback copies the tree back into a recreated directory, so the
+			// previous manager's retained inode is stale. Rebind the active authority to
+			// the restored source while preserving the original host release handle.
+			const restoredArtifactDir = relocation.relativePath
+				? path.join(relocation.sourceArtifactDir, relocation.relativePath)
+				: relocation.sourceArtifactDir;
+			const relative = path.relative(sourceManagedStore.dir, restoredArtifactDir);
+			if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+				throw new Error("Restored adopted artifact store escaped the source session.");
 			}
-			this.#adoptedArtifactManager = restored;
-			relocation.nextManager.getManagedStore()?.close();
+			restored = new ArtifactManager(sourceManagedStore.deriveSubtree(relative.split(path.sep).join("/")));
+			this.#artifactManager = null;
+			this.#artifactManagerSessionFile = null;
 		}
+		this.#adoptedArtifactManager = restored;
+		if (installed) nextManager?.getManagedStore()?.close();
 	}
 	/** Prove manager authority by exact object identity, never by pathname shape. */
 	isArtifactManagerAuthorized(manager: ArtifactManager): boolean {

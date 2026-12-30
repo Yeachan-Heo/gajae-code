@@ -13,6 +13,7 @@ import { createAgentSession } from "../src/sdk";
 import type { AgentSession } from "../src/session/agent-session";
 import { ArtifactManager } from "../src/session/artifacts";
 import { AuthStorage } from "../src/session/auth-storage";
+import { ManagedSessionDescendantStore } from "../src/session/internal/managed-session-storage";
 import { SessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
 import type { TaskParams } from "../src/task/types";
 
@@ -1432,6 +1433,80 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			if (!writtenId) throw new Error("Expected a new artifact after rollback");
 			expect(await parent.readArtifactText(writtenId)).toBe("written after failed move physical");
 			expect(await rebound.readRange(writtenId)).toBe("written after failed move physical");
+			expect(await fs.readFile(file, "utf8")).toContain("session move execution fixture");
+			parent.appendMessage({
+				role: "user",
+				content: "transcript after failed move metadata",
+				timestamp: Date.now(),
+			});
+			await parent.flush();
+			expect(await fs.readFile(file, "utf8")).toContain("transcript after failed move metadata");
+			parent.releaseArtifactManager(original);
+			expect(parent.isArtifactManagerAuthorized(rebound)).toBe(false);
+			expect(parent.isArtifactManagerAuthorized(original)).toBe(false);
+		} finally {
+			if (original) parent.releaseArtifactManager(original);
+			setAgentDir(previousDir);
+			await harness.dispose();
+		}
+	}, 60_000);
+
+	it("restores the transcript and rebinds an adopted store when destination artifact derivation fails", async () => {
+		const harness = await createHarness(async () => stopReply("unused"), "managed");
+		const previousDir = getAgentDir();
+		const parent = harness.session.sessionManager;
+		const file = parent.getSessionFile();
+		if (!file) throw new Error("Expected a managed transcript file");
+		let original: ArtifactManager | undefined;
+		try {
+			setAgentDir(harness.root);
+			original = parent.getArtifactManager() ?? undefined;
+			if (!original) throw new Error("Expected a managed artifact manager");
+			const originalManagedStore = original.getManagedStore();
+			if (!originalManagedStore) throw new Error("Expected managed adopted artifact authority");
+			parent.adoptArtifactManager(original);
+			const existingId = await parent.saveArtifact("retained before derive failure", "sdk");
+			if (!existingId) throw new Error("Expected a retained artifact before the failed move");
+			const originalTranscript = await fs.readFile(file, "utf8");
+			const sourceSessionDir = path.dirname(originalManagedStore.dir);
+			const originalDerive = ManagedSessionDescendantStore.prototype.deriveSubtree;
+			let destinationDeriveFailed = false;
+			const deriveFailure = vi
+				.spyOn(ManagedSessionDescendantStore.prototype, "deriveSubtree")
+				.mockImplementation(function (this: ManagedSessionDescendantStore, relativePath: string) {
+					if (this.dir !== sourceSessionDir) {
+						destinationDeriveFailed = true;
+						throw new Error("destination artifact derive rejected");
+					}
+					return originalDerive.call(this, relativePath);
+				});
+			try {
+				await expect(parent.moveTo(harness.cwdB)).rejects.toThrow("destination artifact derive rejected");
+			} finally {
+				deriveFailure.mockRestore();
+			}
+			expect(destinationDeriveFailed).toBe(true);
+			expect(parent.getCwd()).toBe(harness.cwdA);
+			expect(parent.getSessionFile()).toBe(file);
+			expect(await fs.readFile(file, "utf8")).toBe(originalTranscript);
+			const rebound = parent.getArtifactManager();
+			if (!rebound) throw new Error("Expected a rebound adopted manager");
+			expect(rebound).not.toBe(original);
+			expect(rebound.getManagedStore()).toBeDefined();
+			expect(parent.isArtifactManagerAuthorized(rebound)).toBe(true);
+			expect(parent.isArtifactManagerAuthorized(original)).toBe(false);
+			expect(await parent.readArtifactText(existingId)).toBe("retained before derive failure");
+			const writtenId = await parent.saveArtifact("written after derive failure", "sdk");
+			if (!writtenId) throw new Error("Expected a new artifact after rollback");
+			expect(await parent.readArtifactText(writtenId)).toBe("written after derive failure");
+			expect(await rebound.readRange(writtenId)).toBe("written after derive failure");
+			parent.appendMessage({
+				role: "user",
+				content: "transcript after derive failure",
+				timestamp: Date.now(),
+			});
+			await parent.flush();
+			expect(await fs.readFile(file, "utf8")).toContain("transcript after derive failure");
 			parent.releaseArtifactManager(original);
 			expect(parent.isArtifactManagerAuthorized(rebound)).toBe(false);
 			expect(parent.isArtifactManagerAuthorized(original)).toBe(false);
