@@ -1405,8 +1405,16 @@ async function unlinkOwnedStaging(staging: string, dev: bigint, ino: bigint): Pr
  * Publish text at an explicit artifact path the way `ArtifactManager.save` does:
  * a temp file opened with `O_NOFOLLOW` and mode 0600, then rename. A symlink is
  * not followed. A pre-existing regular file is replaced, so mode 0644 is not kept.
+ * When `assertOwner` is provided, every staging await is fenced and the final
+ * rename is synchronous after the last owner check so publication cannot land
+ * on a path retired by a concurrent session change.
  */
-export async function publishExplicitArtifactText(destination: string, text: string): Promise<void> {
+export async function publishExplicitArtifactText(
+	destination: string,
+	text: string,
+	assertOwner?: () => void,
+): Promise<void> {
+	assertOwner?.();
 	const bytes = Buffer.from(text, "utf8");
 	const parent = path.dirname(destination);
 	// Bun.write created a missing parent. Match that when the allocated path's
@@ -1415,8 +1423,10 @@ export async function publishExplicitArtifactText(destination: string, text: str
 		await fs.lstat(parent);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		assertOwner?.();
 		await fs.mkdir(parent, { recursive: true, mode: 0o700 });
 	}
+	assertOwner?.();
 	// Keep the staging component a fixed length. A destination basename near NAME_MAX
 	// plus a UUID would make the temp name longer than the filesystem allows.
 	const staging = path.join(parent, `.artifact-${randomUUID()}.staging`);
@@ -1433,15 +1443,21 @@ export async function publishExplicitArtifactText(destination: string, text: str
 		const opened = await handle.stat({ bigint: true });
 		stagedDev = opened.dev;
 		stagedIno = opened.ino;
+		assertOwner?.();
 		if (process.platform !== "win32") await handle.chmod(0o600);
+		assertOwner?.();
 		await handle.writeFile(bytes);
+		assertOwner?.();
 		await handle.sync();
+		assertOwner?.();
 		const staged = await handle.stat({ bigint: true });
+		assertOwner?.();
 		if (process.platform !== "win32" && (Number(staged.mode) & 0o777) !== 0o600) {
 			throw new Error("artifact_publish_mode");
 		}
 		await handle.close();
 		handle = undefined;
+		assertOwner?.();
 
 		let existing: nodeFs.Stats | undefined;
 		try {
@@ -1452,8 +1468,16 @@ export async function publishExplicitArtifactText(destination: string, text: str
 		if (existing?.isSymbolicLink()) throw new Error("artifact_destination_symlink");
 		if (existing && !existing.isFile()) throw new Error("artifact_destination_not_file");
 
-		await fs.rename(staging, destination);
+		// Final owner check and publication share one synchronous turn. A fork
+		// during staging or sync therefore cannot rename into the retired path.
+		if (assertOwner) {
+			assertOwner();
+			nodeFs.renameSync(staging, destination);
+		} else {
+			await fs.rename(staging, destination);
+		}
 		const named = await fs.lstat(destination, { bigint: true });
+		assertOwner?.();
 		if (
 			!named.isFile() ||
 			named.isSymbolicLink() ||
@@ -1481,7 +1505,8 @@ async function persistReadUrlArtifact(
 	const { path: artifactPath, id } = (await session.allocateOutputArtifact?.("read")) ?? {};
 	assertOwner();
 	if (!artifactPath) return undefined;
-	await publishExplicitArtifactText(artifactPath, wrapUntrustedContent(output));
+	await publishExplicitArtifactText(artifactPath, wrapUntrustedContent(output), assertOwner);
+	assertOwner();
 	return id;
 }
 

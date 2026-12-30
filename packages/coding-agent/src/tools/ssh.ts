@@ -212,6 +212,7 @@ function frameShrunkRemoteOutput(output: string, settings: Settings | undefined)
 
 /** Store the full remote text. Never write an already-shortened excerpt.
  * The command has already finished, so a rejected reservation must not discard it.
+ * Session-owned publication takes precedence over a preallocated path.
  */
 async function storeFullRemoteOutput(
 	session: ToolSession,
@@ -219,6 +220,16 @@ async function storeFullRemoteOutput(
 	artifactPublication: SessionArtifactPublication | undefined,
 	assertOwner: () => void,
 ): Promise<string | undefined> {
+	if (artifactPublication) {
+		try {
+			assertOwner();
+			const artifactId = await artifactPublication(output, "ssh");
+			assertOwner();
+			return artifactId;
+		} catch {
+			return undefined;
+		}
+	}
 	let allocated: { id?: string; path?: string } | undefined;
 	try {
 		assertOwner();
@@ -232,15 +243,10 @@ async function storeFullRemoteOutput(
 			await Bun.write(allocated.path, output);
 			return allocated.id;
 		} catch {
-			// Fall through to the session-owned publisher when a writable path failed.
+			// Writable-path callers keep their path-backed fallback.
 		}
 	}
-	if (!artifactPublication) return undefined;
-	try {
-		return await artifactPublication(output, "ssh");
-	} catch {
-		return undefined;
-	}
+	return undefined;
 }
 
 function createSshArtifactPublisher(
@@ -254,6 +260,23 @@ function createSshArtifactPublisher(
 			return info.omittedBytes > 0
 				? { status: "published", artifactId, omittedBytes: info.omittedBytes }
 				: { status: "published", artifactId };
+		} catch (error) {
+			return { status: "failed", diagnostic: error instanceof Error ? error.message : String(error) };
+		}
+	};
+}
+
+function withSshArtifactOwner(
+	publisher: TerminalArtifactPublisher | undefined,
+	assertOwner: () => void,
+): TerminalArtifactPublisher | undefined {
+	if (!publisher) return undefined;
+	return async (content, info) => {
+		try {
+			assertOwner();
+			const published = await publisher(content, info);
+			assertOwner();
+			return published;
 		} catch (error) {
 			return { status: "failed", diagnostic: error instanceof Error ? error.message : String(error) };
 		}
@@ -367,7 +390,15 @@ export class SshTool implements AgentTool<typeof sshSchema, SSHToolDetails> {
 		const artifactPublication = this.session.captureArtifactPublication?.();
 
 		const tailBuffer = new TailBuffer(DEFAULT_MAX_BYTES);
-		const { path: artifactPath, id: artifactId } = (await this.session.allocateOutputArtifact?.("ssh")) ?? {};
+		let artifactPath: string | undefined;
+		let artifactId: string | undefined;
+		// SDK sessions bind publication to the current artifact owner, so never
+		// reserve a writable path before execution. Path-only callers keep their path.
+		if (!artifactPublication) {
+			const allocated = (await this.session.allocateOutputArtifact?.("ssh")) ?? {};
+			artifactPath = allocated.path;
+			artifactId = allocated.id;
+		}
 		assertOwner();
 
 		const result = await executeSSH(hostConfig, remoteCommand, {
@@ -377,21 +408,35 @@ export class SshTool implements AgentTool<typeof sshSchema, SSHToolDetails> {
 			compatEnabled: hostInfo.compatEnabled,
 			artifactPath,
 			artifactId,
-			artifactPublisher: createSshArtifactPublisher(artifactPublication),
+			artifactPublisher: withSshArtifactOwner(createSshArtifactPublisher(artifactPublication), assertOwner),
 			onChunk: streamTailUpdates(tailBuffer, onUpdate),
 		});
 
 		const remote = result.output ?? "";
-		let storedArtifactId = result.artifactId;
+		const ownerIsCurrent = (): boolean => {
+			try {
+				assertOwner();
+				return true;
+			} catch {
+				return false;
+			}
+		};
+		let ownerCurrent = ownerIsCurrent();
+		let storedArtifactId = ownerCurrent ? result.artifactId : undefined;
+		if (remote && exceedsInlineCap(remote, outputSettings) && !storedArtifactId && ownerCurrent) {
+			if (hasCompleteRemoteOutput(result, remote)) {
+				storedArtifactId = await storeFullRemoteOutput(this.session, remote, artifactPublication, assertOwner);
+				ownerCurrent = ownerIsCurrent();
+				if (!ownerCurrent) storedArtifactId = undefined;
+			}
+		}
+		const deliveredResult = ownerCurrent ? result : { ...result, artifactId: undefined };
 		let framed: RemoteFrame | undefined;
 		if (!remote) {
 			framed = undefined;
 		} else if (!exceedsInlineCap(remote, outputSettings)) {
 			framed = frameFullRemoteOutput(remote);
 		} else {
-			if (!storedArtifactId && hasCompleteRemoteOutput(result, remote)) {
-				storedArtifactId = await storeFullRemoteOutput(this.session, remote, artifactPublication, assertOwner);
-			}
 			framed = storedArtifactId ? frameShrunkRemoteOutput(remote, outputSettings) : frameFullRemoteOutput(remote);
 		}
 		// The artifact id stays in truncation metadata. A line after the closing
@@ -427,7 +472,7 @@ export class SshTool implements AgentTool<typeof sshSchema, SSHToolDetails> {
 				artifactId: storedArtifactId,
 			});
 		} else {
-			resultBuilder.truncationFromSummary(result, { direction: "tail" });
+			resultBuilder.truncationFromSummary(deliveredResult, { direction: "tail" });
 		}
 
 		if (result.exitCode !== 0 && result.exitCode !== undefined) {

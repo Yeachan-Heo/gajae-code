@@ -176,4 +176,54 @@ describe("read-URL cache bound", () => {
 		expect(allocations).toEqual([]);
 		expect(readUrlCacheTestHooks.size).toBe(0);
 	});
+
+	it("does not publish or cache a URL artifact when the session generation changes before publication", async () => {
+		const artifactsDir = path.join(testDir, "url-artifacts");
+		await fs.mkdir(artifactsDir, { recursive: true });
+		const artifactPath = path.join(artifactsDir, "0.read.log");
+		let identityGeneration = 0;
+		const session = createSession();
+		session.getSessionFile = () => path.join(testDir, "original.jsonl");
+		session.getSessionId = () => "original";
+		session.getArtifactsDir = () => artifactsDir;
+		session.getSessionIdentityGeneration = () => identityGeneration;
+		session.allocateOutputArtifact = async () => ({ id: "0", path: artifactPath });
+
+		vi.spyOn(scrapers, "loadPage").mockImplementation(async requestedUrl => ({
+			ok: true,
+			status: 200,
+			contentType: "text/plain",
+			finalUrl: requestedUrl,
+			content: "content for publication fence",
+		}));
+
+		const publicationBoundary = Promise.withResolvers<void>();
+		const releasePublication = Promise.withResolvers<void>();
+		const originalLstat = fs.lstat.bind(fs);
+		let paused = false;
+		vi.spyOn(fs, "lstat").mockImplementation((async (...args: Parameters<typeof fs.lstat>) => {
+			if (!paused && String(args[0]) === artifactPath) {
+				paused = true;
+				publicationBoundary.resolve();
+				await releasePublication.promise;
+			}
+			return originalLstat(...args);
+		}) as typeof fs.lstat);
+
+		const pending = loadReadUrlCacheEntry(session, { path: "https://example.com/publication-fence" }, undefined, {
+			preferCached: true,
+			ensureArtifact: true,
+		});
+		await publicationBoundary.promise;
+		identityGeneration += 1;
+		releasePublication.resolve();
+
+		await expect(pending).rejects.toThrow(/Tool session owner changed/);
+		expect(paused).toBe(true);
+		// A failed post-staging owner check must not rename into the retired path
+		// or leave its staging file behind, so no stale artifact URL can be cited.
+		await expect(fs.lstat(artifactPath)).rejects.toMatchObject({ code: "ENOENT" });
+		expect(await fs.readdir(artifactsDir)).toEqual([]);
+		expect(readUrlCacheTestHooks.size).toBe(0);
+	});
 });

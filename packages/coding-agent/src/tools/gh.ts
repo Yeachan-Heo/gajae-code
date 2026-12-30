@@ -2551,7 +2551,8 @@ async function saveArtifactText(
 		return undefined;
 	}
 
-	await publishExplicitArtifactText(artifactPath, text);
+	await publishExplicitArtifactText(artifactPath, text, assertOwner);
+	assertOwner();
 	return artifactId;
 }
 

@@ -1532,11 +1532,27 @@ describe("github tool", () => {
 	it.each([
 		"logs",
 		"allocation",
+		"publication",
 	] as const)("rejects a deferred run_watch artifact when the session owner changes during %s", async phase => {
 		const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "gh-run-watch-owner-"));
+		const artifactPath = path.join(artifactsDir, "0-github.md");
 		let sessionId = "owner-a";
 		let identityGeneration = 0;
 		let allocations = 0;
+		let paused = false;
+		const publicationBoundary = Promise.withResolvers<void>();
+		const releasePublication = Promise.withResolvers<void>();
+		if (phase === "publication") {
+			const originalLstat = fs.lstat.bind(fs);
+			vi.spyOn(fs, "lstat").mockImplementation((async (...args: Parameters<typeof fs.lstat>) => {
+				if (!paused && String(args[0]) === artifactPath) {
+					paused = true;
+					publicationBoundary.resolve();
+					await releasePublication.promise;
+				}
+				return originalLstat(...args);
+			}) as typeof fs.lstat);
+		}
 
 		vi.spyOn(git.github, "json")
 			.mockResolvedValueOnce({
@@ -1589,14 +1605,22 @@ describe("github tool", () => {
 		};
 
 		try {
-			await expect(
-				new GithubTool(session).execute("run-watch-owner", {
-					op: "run_watch",
-					run: "https://github.com/owner/repo/actions/runs/77",
-					tail: 3,
-				}),
-			).rejects.toThrow("Tool session owner changed");
-			expect(allocations).toBe(phase === "allocation" ? 1 : 0);
+			const pending = new GithubTool(session).execute("run-watch-owner", {
+				op: "run_watch",
+				run: "https://github.com/owner/repo/actions/runs/77",
+				tail: 3,
+			});
+			if (phase === "publication") {
+				await publicationBoundary.promise;
+				identityGeneration += 1;
+				releasePublication.resolve();
+			}
+			await expect(pending).rejects.toThrow("Tool session owner changed");
+			expect(paused).toBe(phase === "publication");
+			expect(allocations).toBe(phase === "logs" ? 0 : 1);
+			if (phase === "publication") {
+				await expect(fs.lstat(artifactPath)).rejects.toMatchObject({ code: "ENOENT" });
+			}
 			expect(await fs.readdir(artifactsDir)).toEqual([]);
 		} finally {
 			await safeRm(artifactsDir, { recursive: true, force: true });
