@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as util from "node:util";
+import { MANAGED_ARTIFACT_MAX_FILES } from "../../sdk/session-readonly/inspection";
 import { GC_ARTIFACT_QUARANTINE_NAME, type ManagedGcArtifactPlan } from "./managed-gc-retirement-codec";
 
 const namespaceNames = new Set(["artifact-generation", "artifacts-v2", "next-id", "artifact-issuance", "+0.shards"]);
@@ -28,6 +29,42 @@ export function captureGcArtifactPlan(transcriptPath: string, quarantineName: st
 	return { quarantineName, directory: root ? directoryIdentity(root) : null };
 }
 
+/** A missing planned root is not proof of deletion. Only walk for outstanding
+ * reservations, never follow links, and refuse an incomplete inventory. */
+export function inspectDisplacedGcTrees(
+	sessionsRoot: string,
+	reservations: ReadonlyMap<string, string>,
+	observe: (source: string, location: string) => void,
+): void {
+	if (!reservations.size) return;
+	const pending = [sessionsRoot];
+	let remaining = MANAGED_ARTIFACT_MAX_FILES;
+	while (pending.length) {
+		const current = pending.pop()!;
+		const before = fs.lstatSync(current, { bigint: true });
+		if (!before.isDirectory()) throw new Error("artifact_directory_changed");
+		const directory = fs.opendirSync(current);
+		try {
+			for (let entry = directory.readSync(); entry; entry = directory.readSync()) {
+				if (--remaining < 0) throw new Error("managed_gc_journal_capacity_exceeded");
+				if (!entry.isDirectory()) continue;
+				const child = path.join(current, entry.name);
+				const stat = fs.lstatSync(child, { bigint: true });
+				if (!stat.isDirectory()) throw new Error("artifact_directory_changed");
+				const source = reservations.get(`${stat.dev}:${stat.ino}`);
+				const location = path.relative(sessionsRoot, child);
+				if (source && `${location}.jsonl` !== source) observe(source, location);
+				pending.push(child);
+			}
+		} finally {
+			directory.closeSync();
+		}
+		const after = fs.lstatSync(current, { bigint: true });
+		if (before.dev !== after.dev || before.ino !== after.ino || before.ctimeNs !== after.ctimeNs)
+			throw new Error("artifact_directory_changed");
+	}
+}
+
 /** One sibling, one GC pass. A later miss cannot undo evidence from an earlier
  * listing, retirement check or detach snapshot. Never cache permission to delete. */
 export class LegacyArtifactGcFence {
@@ -35,6 +72,21 @@ export class LegacyArtifactGcFence {
 	#replaying = false;
 	#retirementPending = false;
 	#reserved = false;
+	#reservations?: ReadonlyMap<string, string>;
+	#source?: string;
+
+	bindReservations(index: ReadonlyMap<string, string>, source: string): void {
+		this.#reservations = index;
+		this.#source = source;
+	}
+
+	observeIdentity(dev: string, ino: string, nested = false): void {
+		const source = this.#reservations?.get(`${dev}:${ino}`);
+		if (source && (nested || source !== this.#source)) {
+			this.reserveSibling();
+			this.#reason ??= "artifact_directory_changed";
+		}
+	}
 
 	reserveSibling(): void {
 		this.#reserved = true;
@@ -64,6 +116,7 @@ export class LegacyArtifactGcFence {
 	}
 
 	checkDirectory(root: fs.BigIntStats): Refusal | undefined {
+		this.observeIdentity(String(root.dev), String(root.ino));
 		if (this.#plan && !util.isDeepStrictEqual(directoryIdentity(root), this.#plan.directory))
 			this.#reason ??= "artifact_directory_changed";
 		return this.#reason;

@@ -48,7 +48,7 @@ import {
 	listCanonicalBlobs,
 	removeCanonicalBlob,
 } from "../session/blob-store";
-import { LegacyArtifactGcFence } from "../session/internal/legacy-artifact-gc-fence";
+import { inspectDisplacedGcTrees, LegacyArtifactGcFence } from "../session/internal/legacy-artifact-gc-fence";
 import type { ManagedGcSessionRetirementReceipt } from "../session/internal/managed-gc-retirement-codec";
 import {
 	discoverManagedGcSessionRetirementReceipts,
@@ -1449,6 +1449,7 @@ async function runGcDiskSessions(input: {
 			});
 			const plannedDirectories = reservations ?? new Map<string, string>();
 			const displaced = new Set<string>();
+			const missing = new Map(plannedDirectories);
 			const directRoot =
 				historicalChecks.size > 0 && path.resolve(surface.root) === (await fsp.realpath(surface.root));
 			for (const transcript of transcripts) {
@@ -1456,9 +1457,11 @@ async function runGcDiskSessions(input: {
 				transcript.canonicalWorkspace = canonicalWorkspaces.get(name);
 				if (unavailable && !canonicalWorkspaces.has(name) && /^v2-/u.test(name)) transcript.fence.reserveSibling();
 				if (plannedDirectories.size) {
+					transcript.fence.bindReservations(plannedDirectories, path.relative(surface.root, transcript.path));
 					try {
 						const sibling = await fsp.lstat(transcript.path.slice(0, -".jsonl".length), { bigint: true });
 						const target = plannedDirectories.get(`${sibling.dev}:${sibling.ino}`);
+						missing.delete(`${sibling.dev}:${sibling.ino}`);
 						if (target !== undefined && target !== path.relative(surface.root, transcript.path)) {
 							transcript.fence.reserveSibling();
 							byPath.get(target)?.fence.reserveSibling();
@@ -1469,6 +1472,19 @@ async function runGcDiskSessions(input: {
 					}
 				}
 				if (directRoot) transcript.fence.verifyHistoricalAbsence = historicalChecks.get(name);
+			}
+			try {
+				inspectDisplacedGcTrees(surface.root, missing, (source, location) => {
+					displaced.add(source);
+					// Direct siblings in the source scope already have exact replay
+					// diagnostics (including v1 managed-delete takeover).
+					if (path.dirname(source) !== path.dirname(location)) byPath.get(source)?.fence.reserveSibling();
+					const [scope, sibling] = location.split(path.sep);
+					if (scope && sibling) byPath.get(path.join(scope, `${sibling}.jsonl`))?.fence.reserveSibling();
+				});
+			} catch (error) {
+				for (const transcript of transcripts) transcript.fence.reserveSibling();
+				throw error;
 			}
 			// Filesystem aliases can still reach the same file after a spelling
 			// change. A rounded stat collision can only withhold, never authorize.
@@ -2272,7 +2288,9 @@ async function runGcDiskArtifacts(input: {
 				if (retained === undefined && entries.length > 0) {
 					for (const entry of entries) transcript.fence.observe(entry.name);
 					const inspection = inspectSessionTranscriptFormatBounded(transcript.path, transcript.fence);
-					if (inspection.kind !== "supported")
+					if (transcript.fence.reserved)
+						formatProtection = { reason: "retirement_journal_protected", withheld: true };
+					else if (inspection.kind !== "supported")
 						formatProtection = { reason: inspection.reason, withheld: inspection.kind === "failed" };
 					else if (transcript.fence.retirementPending)
 						formatProtection = { reason: "retirement_journal_protected", withheld: true };
@@ -2379,7 +2397,10 @@ async function runGcDiskArtifacts(input: {
 					if (prune || managedCwd !== undefined) candidates.push({ record, stat });
 				}
 				if (!candidates.length || !recheckRetention) continue;
-				const check = recheckRetention;
+				const check = () => {
+					const reason = transcript.fence.recheck(transcript.path);
+					return transcript.fence.reserved ? "retirement_journal_protected" : (reason ?? recheckRetention());
+				};
 				const sweep = async (assertOwned?: () => void) => {
 					for (const { record, stat } of candidates) {
 						const removal = await removeGcDiskEntry(record.path, stat, () => {

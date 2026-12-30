@@ -103,7 +103,7 @@ import {
 } from "../task-artifact-owner-codec";
 import { verifyTaskArtifactOwnerPhysicalRetirement } from "../task-artifact-owner-retirement";
 import { artifactTreePayloadAbsent, artifactTreeReplayCompatible } from "./artifact-tree-replay";
-import { captureGcArtifactPlan, LegacyArtifactGcFence } from "./legacy-artifact-gc-fence";
+import { captureGcArtifactPlan, inspectDisplacedGcTrees, LegacyArtifactGcFence } from "./legacy-artifact-gc-fence";
 import {
 	continuationExtendsPrevious,
 	type ManagedGcSessionRetirementReceipt,
@@ -4414,6 +4414,15 @@ async function publishRetirementState(
 			const fence = new LegacyArtifactGcFence();
 			fence.beginPreparedReplay(currentRead.prepared.artifactPlan);
 			if (producer === "disk-gc") {
+				const planned = currentRead.prepared.artifactPlan?.directory;
+				if (planned) {
+					const reserved = new Map([
+						[`${planned.dev}:${planned.ino}`, path.relative(scope.sessionsRoot, receipt.transcriptPath)],
+					]);
+					inspectDisplacedGcTrees(scope.sessionsRoot, reserved, () => {
+						throw new Error("artifact_quarantine_retained");
+					});
+				}
 				// A managed delete may take over either version while we wait.
 				// Bound the final inspection, including unrelated directory entries.
 				const directory = fs.opendirSync(scope.directoryPath);

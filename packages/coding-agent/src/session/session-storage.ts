@@ -5671,7 +5671,11 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			if (changed) throw new SessionDeleteVerificationError("artifacts", changed);
 			const observedArtifactsTree = snapshotDirectoryTree(artifactsDir);
 			if (fence) {
-				for (const entry of observedArtifactsTree.entries) fence.observe(entry.relativePath);
+				for (const entry of observedArtifactsTree.entries) {
+					fence.observe(entry.relativePath);
+					if (entry.dev !== observedArtifactsTree.rootDev || entry.ino !== observedArtifactsTree.rootIno)
+						fence.observeIdentity(entry.dev, entry.ino, true);
+				}
 				if (fence.reason) throw new SessionDeleteVerificationError("artifacts", fence.reason);
 			}
 			if (expectedArtifactsTree && JSON.stringify(observedArtifactsTree) !== JSON.stringify(expectedArtifactsTree))
