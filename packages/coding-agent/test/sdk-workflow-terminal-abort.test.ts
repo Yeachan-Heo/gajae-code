@@ -46,7 +46,6 @@ for (const notifications of [false, true]) {
 			let responder: SdkClient | undefined;
 			let emitter: WorkflowGateEmitter | undefined;
 			let stopObserving: (() => void) | undefined;
-			let responder: SdkClient | undefined;
 			try {
 				for (const key of NOTIFICATION_ENV_KEYS) delete process.env[key];
 				if (notifications) process.env.GJC_NOTIFICATIONS = "1";
@@ -215,15 +214,6 @@ for (const notifications of [false, true]) {
 					expect(emitter?.listPendingGates?.().map(gate => gate.gate_id)).toContain(gateId);
 				}
 
-				// Losing the last answer channel cancels Ask independently of terminal
-				// abort. Keep a non-submitting responder while testing turn ownership.
-				if (!notifications) {
-					responder = await SdkClient.connect(endpoint.url, endpoint.token, {
-						timeoutMs: 3_000,
-						reconnectAttempts: 0,
-						capabilities: ["gate_responder_v1"],
-					});
-				}
 				// Like the CLI, the submitting client disconnects after acknowledgement.
 				// A different ordinary client must not gain ownership of its live turn.
 				await client.close();
@@ -310,7 +300,6 @@ for (const notifications of [false, true]) {
 					() => emitter?.fence?.(),
 					() => stopObserving?.(),
 					() => client?.close(),
-					() => responder?.close(),
 					() => operator?.close(),
 					() => responder?.close(),
 					() => vi.restoreAllMocks(),
