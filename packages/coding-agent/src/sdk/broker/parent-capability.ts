@@ -53,8 +53,8 @@ export class ParentCapabilityUnsupportedError extends Error {
 }
 
 export class UnsupportedProjectPluginPolicyError extends Error {
-	constructor() {
-		super(`unsupported_project_plugin_policy: update the broker to support ${INHERITED_PROJECT_PLUGIN_POLICY}.`);
+	constructor(peer: "parent host" | "broker") {
+		super(`unsupported_project_plugin_policy: update the ${peer} to support ${INHERITED_PROJECT_PLUGIN_POLICY}.`);
 	}
 }
 
@@ -205,6 +205,11 @@ async function challengeHost(
 						result.reject(new ParentCapabilityUnsupportedError());
 						return;
 					}
+					// An older parent cannot distinguish an unrestricted session from an omitted policy.
+					if (input.contextRequired === true && !frame.capabilities.includes(INHERITED_PROJECT_PLUGIN_POLICY)) {
+						result.reject(new UnsupportedProjectPluginPolicyError("parent host"));
+						return;
+					}
 					sent = true;
 					socket?.send(
 						JSON.stringify({
@@ -225,7 +230,7 @@ async function challengeHost(
 						frame.ok === false &&
 						frame.error === "unsupported_project_plugin_policy"
 					) {
-						result.reject(new UnsupportedProjectPluginPolicyError());
+						result.reject(new UnsupportedProjectPluginPolicyError("broker"));
 						return;
 					}
 					result.resolve(

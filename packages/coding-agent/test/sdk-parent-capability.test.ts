@@ -25,7 +25,7 @@ import { trackTempDirs } from "./helpers/tracked-temp-dirs";
 const temporary = trackTempDirs();
 
 async function fixture(
-	parentFrameSupported = true,
+	parentFrameSupported: boolean | "legacy" = true,
 	negotiatedCapabilities?: readonly string[],
 	disableProjectPlugins = false,
 ) {
@@ -78,7 +78,12 @@ async function fixture(
 					JSON.stringify({
 						type: "hello",
 						protocolVersion: 3,
-						capabilities: parentFrameSupported ? ["parent_capability_verify_v1"] : [],
+						capabilities: parentFrameSupported
+							? [
+									"parent_capability_verify_v1",
+									...(parentFrameSupported === "legacy" ? [] : [INHERITED_PROJECT_PLUGIN_POLICY]),
+								]
+							: [],
 					}),
 				);
 			},
@@ -260,6 +265,19 @@ describe("private live parent enrollment", () => {
 			);
 			expect(f.observed).toEqual([]);
 			expect(f.responses).toEqual([]);
+		} finally {
+			await f.dispose();
+		}
+	});
+	it("allows legacy enrollment but refuses context before challenging a policy-unaware parent", async () => {
+		const f = await fixture("legacy");
+		try {
+			expect(await verifyParentCapability(f.index, f.input)).toBeDefined();
+			const challenges = f.observed.length;
+			await expect(verifyParentCapability(f.index, { ...f.input, contextRequired: true })).rejects.toThrow(
+				"update the parent host",
+			);
+			expect(f.observed).toHaveLength(challenges);
 		} finally {
 			await f.dispose();
 		}
