@@ -9576,6 +9576,7 @@ interface SessionManagerStateSnapshot {
 	fileEntries: readonly FileEntry[];
 	materializedFileEntries: readonly FileEntry[];
 	adoptedArtifactManager: ArtifactManager | null;
+	adoptedArtifactReleaseHandle: ArtifactManager | null;
 	coldRestoreFile?: string;
 	/** Explicit persistence identity for snapshot serialization safety. Preserved across cross-manager adoptions. */
 	readonly explicitPersistIdentity?: ExplicitPersistIdentity;
@@ -9928,6 +9929,11 @@ interface AdoptedArtifactManagerMoveRelocation {
 	readonly previousManager: ArtifactManager;
 	readonly relativePath: string;
 	nextManager?: ArtifactManager;
+}
+
+interface AdoptedArtifactMoveLease {
+	readonly manager: ArtifactManager | null;
+	readonly releaseHandle: ArtifactManager | null;
 }
 
 export class SessionManager {
@@ -11029,6 +11035,10 @@ export class SessionManager {
 		if (snapshot.adoptedArtifactManager !== null && !(snapshot.adoptedArtifactManager instanceof ArtifactManager)) {
 			throw new Error("Session rollback adopted artifact manager is not live.");
 		}
+		const releaseHandle = snapshot.adoptedArtifactReleaseHandle ?? snapshot.adoptedArtifactManager;
+		if (releaseHandle !== null && !(releaseHandle instanceof ArtifactManager)) {
+			throw new Error("Session rollback adopted artifact manager is not live.");
+		}
 		// Preserve explicit identity from cross-manager adoptions. The identity is now
 		// stored as an enumerable property on the snapshot so it survives documented
 		// caller-adjusted copies (spread, JSON round-trip, structuredClone, etc.).
@@ -11074,6 +11084,7 @@ export class SessionManager {
 			snapshot.titleHistoryPolicyTrusted !== issued.titleHistoryPolicyTrusted ||
 			snapshot.coldRestoreFile !== issued.coldRestoreFile ||
 			snapshot.adoptedArtifactManager !== issued.adoptedArtifactManager ||
+			snapshot.adoptedArtifactReleaseHandle !== issued.adoptedArtifactReleaseHandle ||
 			snapshot.flushed !== issued.flushed ||
 			snapshot.ensuredOnDisk !== issued.ensuredOnDisk ||
 			snapshot.needsFullRewriteOnNextPersist !== issued.needsFullRewriteOnNextPersist ||
@@ -11137,6 +11148,7 @@ export class SessionManager {
 				fileEntries: [],
 				materializedFileEntries: [],
 				adoptedArtifactManager: this.#adoptedArtifactManager,
+				adoptedArtifactReleaseHandle: this.#adoptedArtifactManagerOrigin,
 				coldRestoreFile: this.#sessionFile,
 			});
 		}
@@ -11292,7 +11304,12 @@ export class SessionManager {
 			this.#residentBlobRevision++;
 			this.#artifactManager = null;
 			this.#artifactManagerSessionFile = null;
-			this.#replaceAdoptedArtifactManager(issued.adoptedArtifactManager);
+			this.#restoreAdoptedArtifactManager(
+				issued.adoptedArtifactManager,
+				issued.adoptedArtifactManager === null
+					? null
+					: (issued.adoptedArtifactReleaseHandle ?? issued.adoptedArtifactManager),
+			);
 			this.#artifactLifecycle = Symbol("session-artifact-rollback");
 			installed = true;
 			this.#noteCommittedIdentityChange(predecessorId, predecessorFile);
@@ -11348,6 +11365,7 @@ export class SessionManager {
 				entry.type === "session" ? { ...entry } : entry,
 			),
 			adoptedArtifactManager: this.#adoptedArtifactManager,
+			adoptedArtifactReleaseHandle: this.#adoptedArtifactManagerOrigin,
 		});
 	}
 
@@ -11416,7 +11434,12 @@ export class SessionManager {
 			this.#managedPersistExpectedIdentity = restoredIdentity;
 			this.#artifactManager = null;
 			this.#artifactManagerSessionFile = null;
-			this.#replaceAdoptedArtifactManager(issued.adoptedArtifactManager);
+			this.#restoreAdoptedArtifactManager(
+				issued.adoptedArtifactManager,
+				issued.adoptedArtifactManager === null
+					? null
+					: (issued.adoptedArtifactReleaseHandle ?? issued.adoptedArtifactManager),
+			);
 			this.#artifactLifecycle = Symbol("session-artifact-rollback");
 			this.#commitResidentTextStoreTransition(prepared);
 			this.#noteCommittedIdentityChange(previousId, previousFile);
@@ -13355,6 +13378,7 @@ export class SessionManager {
 				artifactManager: this.#artifactManager,
 				artifactManagerSessionFile: this.#artifactManagerSessionFile,
 				adoptedArtifactManager: this.#adoptedArtifactManager,
+				adoptedArtifactManagerOrigin: this.#adoptedArtifactManagerOrigin,
 			};
 			this.#applyFreshSessionMetadata(fresh);
 			try {
@@ -13383,7 +13407,7 @@ export class SessionManager {
 				this.#managedPersistExpectedIdentity = previous.managedPersistExpectedIdentity;
 				this.#artifactManager = previous.artifactManager;
 				this.#artifactManagerSessionFile = previous.artifactManagerSessionFile;
-				this.#replaceAdoptedArtifactManager(previous.adoptedArtifactManager);
+				this.#restoreAdoptedArtifactManager(previous.adoptedArtifactManager, previous.adoptedArtifactManagerOrigin);
 				prepared.dispose();
 				throw error;
 			}
@@ -15274,13 +15298,23 @@ export class SessionManager {
 		let managedPublishedTranscript: ManagedFileSnapshot | null = null;
 		let residentTransition: PreparedResidentStoreTransition | undefined;
 		const hadPersistedSession = this.#ensuredOnDisk;
-		const adoptedArtifactRelocation = await this.#prepareAdoptedArtifactManagerMove(
-			previousSessionFile,
-			nextSessionFile,
-			nextDestination,
-		);
+		this.#uncommittedCwdMoveOwner = owner;
+		const adoptedArtifactMoveLease = this.#captureAdoptedArtifactMoveLease();
+		let adoptedArtifactRelocation: AdoptedArtifactManagerMoveRelocation | undefined;
+		try {
+			adoptedArtifactRelocation = await this.#prepareAdoptedArtifactManagerMove(
+				previousSessionFile,
+				nextSessionFile,
+				nextDestination,
+			);
+			this.#assertAdoptedArtifactMoveLease(adoptedArtifactMoveLease);
+		} catch (error) {
+			if (this.#uncommittedCwdMoveOwner === owner) this.#uncommittedCwdMoveOwner = undefined;
+			throw error;
+		}
 		try {
 			await this.#runBeforeMoveListeners(moveDetails);
+			this.#assertAdoptedArtifactMoveLease(adoptedArtifactMoveLease);
 		} catch (error) {
 			await this.#runMoveAbortListeners(moveDetails);
 			throw error;
@@ -15297,7 +15331,7 @@ export class SessionManager {
 				throw error;
 			}
 			this.#persistChain = Promise.resolve();
-			if (adoptedArtifactRelocation && this.#adoptedArtifactManager !== adoptedArtifactRelocation.previousManager) {
+			if (!this.#adoptedArtifactMoveLeaseMatches(adoptedArtifactMoveLease)) {
 				await this.#runMoveAbortListeners(moveDetails);
 				throw new Error("Adopted artifact authority changed during move validation.");
 			}
@@ -15383,6 +15417,7 @@ export class SessionManager {
 				if (oldSessionFile !== newSessionFile && this.#storage.existsSync(oldSessionFile))
 					this.#ownershipClaims.checkWrite("session move");
 				await this.#runMovePublicationListeners(moveDetails);
+				this.#assertAdoptedArtifactMoveLease(adoptedArtifactMoveLease);
 				publicationStarted = true;
 			} catch (error) {
 				residentTransition?.dispose();
@@ -15494,6 +15529,15 @@ export class SessionManager {
 					await this.#assertCwdTargetIdentity(resolvedCwd, options);
 					targetIdentityRevalidated = true;
 				}
+				this.#assertAdoptedArtifactMoveLease(adoptedArtifactMoveLease);
+				if (adoptedArtifactRelocation) {
+					this.#installAdoptedArtifactManagerRelocation(
+						adoptedArtifactRelocation,
+						nextDestination,
+						newSessionDir,
+						newArtifactDir,
+					);
+				}
 			} catch (err) {
 				if (managedMove && managedDestinationStore) {
 					try {
@@ -15555,27 +15599,18 @@ export class SessionManager {
 						);
 					}
 				}
+				if (adoptedArtifactRelocation) {
+					this.#restoreAdoptedArtifactManagerForMove(adoptedArtifactRelocation);
+				}
 				await this.#runMoveAbortListeners(moveDetails);
 				discardResidentTransitionAndThrow(err);
 			}
 			this.#relocateSessionFile(newSessionFile);
-			if (adoptedArtifactRelocation) {
-				try {
-					this.#installAdoptedArtifactManagerRelocation(
-						adoptedArtifactRelocation,
-						nextDestination,
-						newSessionDir,
-						newArtifactDir,
-					);
-				} catch (error) {
-					await this.#runMoveAbortListeners(moveDetails);
-					throw error;
-				}
-			}
 		}
 		if (!publicationStarted) {
 			try {
 				await this.#runMovePublicationListeners(moveDetails);
+				this.#assertAdoptedArtifactMoveLease(adoptedArtifactMoveLease);
 				publicationStarted = true;
 			} catch (error) {
 				await this.#runMoveAbortListeners(moveDetails);
@@ -23333,6 +23368,37 @@ export class SessionManager {
 		this.#artifactOwnerToken = Symbol("session-artifact-owner");
 	}
 
+	#assertArtifactAdoptionMoveAllowed(): void {
+		if (this.#uncommittedCwdMoveOwner !== undefined)
+			throw new Error("Adopted artifact authority changed during move validation.");
+	}
+
+	#captureAdoptedArtifactMoveLease(): AdoptedArtifactMoveLease {
+		return {
+			manager: this.#adoptedArtifactManager,
+			releaseHandle: this.#adoptedArtifactManagerOrigin,
+		};
+	}
+
+	#adoptedArtifactMoveLeaseMatches(lease: AdoptedArtifactMoveLease): boolean {
+		return (
+			this.#adoptedArtifactManager === lease.manager && this.#adoptedArtifactManagerOrigin === lease.releaseHandle
+		);
+	}
+
+	#assertAdoptedArtifactMoveLease(lease: AdoptedArtifactMoveLease): void {
+		if (!this.#adoptedArtifactMoveLeaseMatches(lease))
+			throw new Error("Adopted artifact authority changed during move validation.");
+	}
+
+	/** Restore adopted authority together with the original handle its host may release. */
+	#restoreAdoptedArtifactManager(manager: ArtifactManager | null, releaseHandle: ArtifactManager | null): void {
+		if (this.#adoptedArtifactManager === manager && this.#adoptedArtifactManagerOrigin === releaseHandle) return;
+		this.#adoptedArtifactManager = manager;
+		this.#adoptedArtifactManagerOrigin = releaseHandle;
+		this.#artifactOwnerToken = Symbol("session-artifact-owner");
+	}
+
 	/** @internal Logical artifact authority survives relocation, not adoption or release. */
 	getArtifactOwnerToken(): symbol {
 		return this.#artifactOwnerToken;
@@ -23345,6 +23411,7 @@ export class SessionManager {
 	adoptArtifactManager(manager: ArtifactManager, parent?: ArtifactManager): void {
 		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
 		this.#assertArtifactOpen();
+		this.#assertArtifactAdoptionMoveAllowed();
 		if (this.#adoptedArtifactManager !== manager) this.#artifactLifecycle = Symbol("artifact-adoption");
 		this.#replaceAdoptedArtifactManager(manager);
 		if (parent) this.#stagedArtifactOwner ??= { parent, attempt: manager };
@@ -23353,6 +23420,7 @@ export class SessionManager {
 	/** Release only the matching externally adopted manager. */
 	releaseArtifactManager(manager: ArtifactManager): void {
 		if (this.#adoptedArtifactManager === manager || this.#adoptedArtifactManagerOrigin === manager) {
+			this.#assertArtifactAdoptionMoveAllowed();
 			this.#replaceAdoptedArtifactManager(null);
 			this.#artifactLifecycle = Symbol("artifact-release");
 		}

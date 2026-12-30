@@ -1187,4 +1187,156 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			await harness.dispose();
 		}
 	}, 60_000);
+
+	it("fences a move lease adoption from the unadopted state during beforeMove", async () => {
+		const harness = await createHarness(async () => stopReply("unused"), "explicit");
+		const previousDir = getAgentDir();
+		try {
+			setAgentDir(harness.root);
+			const parent = harness.session.sessionManager;
+			const file = parent.getSessionFile();
+			if (!file) throw new Error("Expected an explicit transcript file");
+			const artifactsDir = file.slice(0, -6);
+			await fs.mkdir(artifactsDir, { recursive: true, mode: 0o700 });
+			await Bun.write(path.join(artifactsDir, "source-artifact.txt"), "source\n");
+			const candidate = new ArtifactManager(artifactsDir);
+			const remove = parent.registerBeforeMoveListener(() => {
+				parent.adoptArtifactManager(candidate);
+			});
+			try {
+				await expect(parent.moveTo(harness.cwdB)).rejects.toThrow(
+					"Adopted artifact authority changed during move validation.",
+				);
+			} finally {
+				remove();
+			}
+			expect(parent.getCwd()).toBe(harness.cwdA);
+			expect(parent.getSessionFile()).toBe(file);
+			expect(parent.isArtifactManagerAuthorized(candidate)).toBe(false);
+			expect(await Bun.file(path.join(artifactsDir, "source-artifact.txt")).text()).toBe("source\n");
+		} finally {
+			setAgentDir(previousDir);
+			await harness.dispose();
+		}
+	}, 30_000);
+
+	it("fences a move lease release during publication before physical relocation", async () => {
+		const harness = await createHarness(async () => stopReply("unused"), "explicit");
+		const previousDir = getAgentDir();
+		const parent = harness.session.sessionManager;
+		const file = parent.getSessionFile();
+		if (!file) throw new Error("Expected an explicit transcript file");
+		const artifactsDir = file.slice(0, -6);
+		await fs.mkdir(artifactsDir, { recursive: true, mode: 0o700 });
+		await Bun.write(path.join(artifactsDir, "kept.txt"), "kept\n");
+		const store = new ArtifactManager(artifactsDir);
+		try {
+			setAgentDir(harness.root);
+			parent.adoptArtifactManager(store);
+			const remove = parent.registerMovePublicationListener(() => {
+				parent.releaseArtifactManager(store);
+			});
+			try {
+				await expect(parent.moveTo(harness.cwdB)).rejects.toThrow(
+					"Adopted artifact authority changed during move validation.",
+				);
+			} finally {
+				remove();
+			}
+			expect(parent.getCwd()).toBe(harness.cwdA);
+			expect(parent.getSessionFile()).toBe(file);
+			expect(parent.isArtifactManagerAuthorized(store)).toBe(true);
+			expect(await Bun.file(path.join(artifactsDir, "kept.txt")).text()).toBe("kept\n");
+			parent.releaseArtifactManager(store);
+			expect(parent.isArtifactManagerAuthorized(store)).toBe(false);
+		} finally {
+			parent.releaseArtifactManager(store);
+			setAgentDir(previousDir);
+			await harness.dispose();
+		}
+	}, 30_000);
+
+	it("keeps the original release handle across a move lease rollback snapshot after switch failure", async () => {
+		const harness = await createHarness(async () => stopReply("unused"), "explicit");
+		const previousDir = getAgentDir();
+		const parent = harness.session.sessionManager;
+		const file = parent.getSessionFile();
+		if (!file) throw new Error("Expected an explicit transcript file");
+		const artifactsDir = file.slice(0, -6);
+		await fs.mkdir(artifactsDir, { recursive: true, mode: 0o700 });
+		await fs.chmod(artifactsDir, 0o700);
+		await Bun.write(path.join(artifactsDir, "kept.txt"), "kept\n");
+		const store = new ArtifactManager(artifactsDir);
+		try {
+			setAgentDir(harness.root);
+			parent.adoptArtifactManager(store);
+			await parent.moveTo(harness.cwdB);
+			expect(parent.getCwd()).toBe(harness.cwdB);
+			const movedFile = parent.getSessionFile();
+			if (!movedFile) throw new Error("Expected the moved explicit transcript file");
+			const movedManager = parent.getArtifactManager();
+			if (!movedManager) throw new Error("Expected the relocated adopted manager");
+			expect(movedManager.dir).toBe(path.resolve(movedFile.slice(0, -6)));
+
+			const other = SessionManager.create(
+				harness.cwdA,
+				SessionManager.managedDestination(harness.cwdA, harness.root),
+			);
+			other.appendMessage({ role: "user", content: "switch target", timestamp: 1 });
+			await other.ensureOnDisk();
+			await other.flush();
+			const target = other.getSessionFile();
+			if (!target) throw new Error("Missing switch target");
+			await other.close();
+			const originalStage = parent.stageAdoptedArtifactManagerForTransition.bind(parent);
+			const stage = vi.spyOn(parent, "stageAdoptedArtifactManagerForTransition").mockImplementationOnce(() => {
+				originalStage();
+				throw new Error("reject switch after moved adoption");
+			});
+			try {
+				await expect(harness.session.switchSession(target)).rejects.toThrow("reject switch after moved adoption");
+			} finally {
+				stage.mockRestore();
+			}
+			expect(parent.getCwd()).toBe(harness.cwdB);
+			expect(parent.getSessionFile()).toBe(movedFile);
+			expect(parent.isArtifactManagerAuthorized(movedManager)).toBe(true);
+			parent.releaseArtifactManager(store);
+			expect(parent.isArtifactManagerAuthorized(movedManager)).toBe(false);
+		} finally {
+			parent.releaseArtifactManager(store);
+			setAgentDir(previousDir);
+			await harness.dispose();
+		}
+	}, 60_000);
+
+	it.skipIf(process.platform !== "linux")(
+		"rolls back the physical move when move lease rebinding rejects an insecure adopted root",
+		async () => {
+			const harness = await createHarness(async () => stopReply("unused"), "explicit");
+			const previousDir = getAgentDir();
+			const parent = harness.session.sessionManager;
+			const file = parent.getSessionFile();
+			if (!file) throw new Error("Expected an explicit transcript file");
+			const artifactsDir = file.slice(0, -6);
+			await fs.mkdir(artifactsDir, { recursive: true });
+			await Bun.write(path.join(artifactsDir, "kept.txt"), "kept\n");
+			const store = new ArtifactManager(artifactsDir);
+			try {
+				setAgentDir(harness.root);
+				parent.adoptArtifactManager(store);
+				await fs.chmod(artifactsDir, 0o755);
+				await expect(parent.moveTo(harness.cwdB)).rejects.toThrow("mode_mismatch");
+				expect(parent.getCwd()).toBe(harness.cwdA);
+				expect(parent.getSessionFile()).toBe(file);
+				expect(parent.isArtifactManagerAuthorized(store)).toBe(true);
+				expect(await Bun.file(path.join(artifactsDir, "kept.txt")).text()).toBe("kept\n");
+			} finally {
+				parent.releaseArtifactManager(store);
+				setAgentDir(previousDir);
+				await harness.dispose();
+			}
+		},
+		60_000,
+	);
 });
