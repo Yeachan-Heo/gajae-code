@@ -244,7 +244,8 @@ interface PersistedPresentation {
 		checkedAt?: number;
 		retainUntil: number;
 	};
-	usage?: CachedUsagePresentation;
+	/** `acceptedAfterRefusal`: `deniedAt` of the refusal known when this client accepted this report. */
+	usage?: CachedUsagePresentation & { acceptedAfterRefusal?: number };
 }
 
 interface PresentationSidecarFile {
@@ -419,10 +420,19 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 				if (record.usage && (!Number.isFinite(record.usage.retainUntil) || record.usage.retainUntil <= now)) {
 					delete record.usage;
 				}
-				// A process that did not see the refusal may have written older usage back, and an older release
-				// may have saved a report that only looked newer. A verified end is saved before its report.
+				// A process that did not see the refusal may have written older usage back, and an older release may
+				// have saved a report that only looked newer. The end of the refusal says nothing about which report
+				// is on disk, so the report itself must show that it was accepted after this refusal.
 				const refusal = this.#usageRefusals.get(key);
-				if (record.usage && refusal && !(refusal.ended && record.usage.fetchedAt > refusal.deniedAt))
+				if (
+					record.usage &&
+					refusal &&
+					!(
+						refusal.ended &&
+						record.usage.acceptedAfterRefusal === refusal.deniedAt &&
+						record.usage.fetchedAt > refusal.deniedAt
+					)
+				)
 					delete record.usage;
 				if (!record.health && !record.usage) continue;
 				this.#persistedPresentations.set(key, record);
@@ -1745,7 +1755,7 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			provider: observation.provider,
 			identityDigest: observation.identityDigest,
 		};
-		persisted.usage = stored;
+		persisted.usage = refusal ? { ...stored, acceptedAfterRefusal: refusal.deniedAt } : stored;
 		this.#persistedPresentations.set(key, persisted);
 		if (refusal && !refusal.ended) this.#usageRefusals.end(key, refusal);
 		this.#queuePresentationWrite();
@@ -1916,7 +1926,11 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 			credentials.filter(({ entry }) => this.#isUsageRefused(entry)).map(({ entry }) => entry.id),
 		);
 		if (refused.size === 0) return reports;
+		const refusedProviders = new Set(
+			credentials.flatMap(({ entry }) => (refused.has(entry.id) ? [entry.provider] : [])),
+		);
 		return reports.filter(report => {
+			if (!refusedProviders.has(report.provider)) return true;
 			const matches = credentials.filter(({ entry, credential }) =>
 				matchUsageReport([report], entry.provider, credential, this.#usageMatchContext(entry.provider)),
 			);
@@ -1926,7 +1940,8 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 				({ credential }) => email && credential.email?.trim().toLowerCase() === email,
 			);
 			const owners = sameEmail.length > 0 ? sameEmail : matches;
-			return owners.length === 0 || owners.some(({ entry }) => !refused.has(entry.id));
+			// A report without a known owner may be the refused account's, so it is left out too.
+			return owners.some(({ entry }) => !refused.has(entry.id));
 		});
 	}
 

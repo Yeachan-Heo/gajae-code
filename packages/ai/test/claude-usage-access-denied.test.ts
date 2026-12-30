@@ -580,9 +580,17 @@ describe("Claude usage access denial", () => {
 				metadata: { email: credential(name).email, orgId: `org-${name}` },
 			});
 			const reports = [report("lapsed"), report("healthy")];
-			const answer = vi.spyOn(client, "fetchUsage").mockResolvedValue({ generatedAt: now, reports });
+			// Claude can omit every identity field, and another provider's report is not affected.
+			const unowned = { ...report("lapsed"), metadata: {} };
+			const other = { ...unowned, provider: "openai-codex" as const };
+			const answer = vi
+				.spyOn(client, "fetchUsage")
+				.mockResolvedValue({ generatedAt: now, reports: [...reports, unowned, other] });
 			const read = () => local.fetchUsageReports(kind === "scoped" ? { provider: "anthropic" } : undefined);
-			expect((await read())?.map(entry => entry.metadata?.orgId)).toEqual(["org-healthy"]);
+			expect((await read())?.map(entry => entry.metadata?.orgId ?? entry.provider)).toEqual([
+				"org-healthy",
+				"openai-codex",
+			]);
 			expect(await remote.getUsageReport("anthropic", credential("lapsed"))).toBeNull();
 			expect(await remote.getUsageReport("anthropic", credential("healthy"))).not.toBeNull();
 			expect(denial("lapsed", local)).toEqual({ deniedAt });
@@ -642,6 +650,57 @@ describe("Claude usage access denial", () => {
 			expect(store.get("row")).toMatchObject({ deniedAt: deniedAt + 1, ended: false });
 			store.close();
 			earlier.close();
+		});
+	});
+
+	it.each([
+		["without its report", false],
+		["with its report", true],
+	])("does not restore an earlier release's report after a crash between a recovery %s and its save", async (_label, reported) => {
+		await withBroker(async connect => {
+			const { client, remote, local } = await connect();
+			// Only a refusal the broker reported can end without a report.
+			if (reported) await checkAll(local);
+			else {
+				await checkAll(storage);
+				await local.fetchUsageReports({ provider: "anthropic" });
+			}
+			const deniedAt = now;
+			expect(denial("lapsed", local)).toEqual({ deniedAt });
+			now += 1_000;
+			respond.lapsed = () => usage(7);
+			await checkAll(local);
+			await remote.flushPresentationPersistence();
+			const earlier = new Database(path.join(root, "presentations-usage-refusals.db"));
+			earlier.run("ALTER TABLE usage_refusals DROP COLUMN proven_at");
+			earlier.close();
+			const saved = JSON.parse(await fs.readFile(sidecar(), "utf8"));
+			for (const records of Object.values<Record<string, { usage?: { acceptedAfterRefusal?: number } }>>(
+				saved.authorities,
+			))
+				for (const record of Object.values(records)) delete record.usage?.acceptedAfterRefusal;
+			const stale = JSON.stringify(saved);
+			await fs.writeFile(sidecar(), stale);
+
+			const second = await connect();
+			expect(denial("lapsed", second.local)).toEqual({ deniedAt });
+			now += 20_000;
+			const answer = await client.fetchUsage(undefined, "anthropic");
+			vi.spyOn(second.client, "fetchUsage").mockResolvedValue({
+				generatedAt: now,
+				reports: reported ? answer.reports : [],
+				denied: [],
+			});
+			await second.local.fetchUsageReports({ provider: "anthropic" });
+			expect(denial("lapsed", second.local)).toBeUndefined();
+			await second.remote.flushPresentationPersistence();
+
+			// The process died after the end was committed and before the sidecar was replaced.
+			await fs.writeFile(sidecar(), stale);
+			const third = await connect();
+			expect(denial("lapsed", third.local)).toBeUndefined();
+			expect(third.local.getCachedUsageReport("anthropic", rowId("lapsed"))).toBeUndefined();
+			expect(third.local.getCachedUsageReport("anthropic", rowId("healthy"))).toBeDefined();
 		});
 	});
 
