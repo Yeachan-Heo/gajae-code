@@ -159,7 +159,6 @@ function installDeterministicProvider(host: ProductionSdkHost): { calls: () => n
 		agent: { streamFn: unknown };
 	};
 	if (!session.model) throw new Error("Host session has no model to pin to the deterministic provider");
-	Object.defineProperty(session.model, "api", { value: "attach-pty-fixture", configurable: true });
 	session.agent.streamFn = mock.stream;
 	return { calls: () => calls };
 }
