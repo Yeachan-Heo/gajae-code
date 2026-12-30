@@ -2,13 +2,53 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { deflateSync } from "node:zlib";
+import { registerCustomApi } from "@gajae-code/ai";
+import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { setModelPresetRegistryDisabled } from "@gajae-code/coding-agent/config/model-preset-registry";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { type CreateAgentSessionResult, createAgentSession } from "@gajae-code/coding-agent/sdk";
 import * as titleGenerator from "@gajae-code/coding-agent/utils/title-generator";
 import { getAgentDir, setAgentDir } from "@gajae-code/utils";
 import { DesktopHost } from "../src/host";
-import type { DesktopFrame, DesktopProject, DesktopRequest, DesktopSession } from "../src/protocol";
+import { IMAGE_PREVIEW_BYTES } from "../src/message-projection";
+import type { DesktopFrame, DesktopProject, DesktopRequest, DesktopSession, DesktopSnapshot } from "../src/protocol";
+
+const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+
+function chunk(type: string, data = Buffer.alloc(0)): Buffer {
+	const name = Buffer.from(type, "ascii");
+	let crc = 0xffffffff;
+	for (const byte of Buffer.concat([name, data])) {
+		crc ^= byte;
+		for (let bit = 0; bit < 8; bit++) crc = crc & 1 ? (crc >>> 1) ^ 0xedb88320 : crc >>> 1;
+	}
+	const length = Buffer.alloc(4);
+	length.writeUInt32BE(data.length);
+	const checksum = Buffer.alloc(4);
+	checksum.writeUInt32BE((crc ^ 0xffffffff) >>> 0);
+	return Buffer.concat([length, name, data, checksum]);
+}
+
+/** A decodable 1x1 PNG with the exact requested source byte length. */
+function paddedPng(byteLength: number): Buffer {
+	const header = Buffer.alloc(13);
+	header.writeUInt32BE(1, 0);
+	header.writeUInt32BE(1, 4);
+	header[8] = 8;
+	header[9] = 2;
+	const source = Buffer.concat([
+		PNG_SIGNATURE,
+		chunk("IHDR", header),
+		chunk("IDAT", deflateSync(Buffer.alloc(4))),
+		chunk("IEND"),
+	]);
+	return Buffer.concat([
+		source.subarray(0, -12),
+		chunk("ruSt", Buffer.alloc(byteLength - source.length - 12)),
+		source.subarray(-12),
+	]);
+}
 
 describe("desktop automatic session titles", () => {
 	let environment: NodeJS.ProcessEnv;
@@ -35,7 +75,10 @@ describe("desktop automatic session titles", () => {
 		}
 	});
 
-	async function fixture(inputHandler?: (text: string) => { handled?: boolean; text?: string }) {
+	async function fixture(
+		inputHandler?: (text: string) => { handled?: boolean; text?: string },
+		setup?: { model?: ReturnType<typeof createMockModel>; autoResize?: boolean },
+	) {
 		const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-desktop-title-")));
 		const dataDir = path.join(directory, "app");
 		const projectDir = path.join(directory, "project");
@@ -55,19 +98,37 @@ describe("desktop automatic session titles", () => {
 					if (frame.type === "session" && frame.session.title === "Generated title") titlePublished.resolve();
 				},
 				createSession: async options => {
-					const result = await createAgentSession(
-						Object.assign(options, {
-							extensions: [
-								extension => {
-									extension.on("session_start", () => {
-										extensionStarts++;
-										extensionStarted.resolve();
-									});
-									if (inputHandler) extension.on("input", event => inputHandler(event.text));
-								},
-							],
-						} satisfies typeof options),
-					);
+					const overrides: Partial<typeof options> = {
+						extensions: [
+							extension => {
+								extension.on("session_start", () => {
+									extensionStarts++;
+									extensionStarted.resolve();
+								});
+								if (inputHandler) extension.on("input", event => inputHandler(event.text));
+							},
+						],
+					};
+					if (setup?.model) {
+						Object.assign(overrides, {
+							model: setup.model,
+							systemPrompt: ["Test"],
+							toolNames: [],
+							skills: [],
+							rules: [],
+							contextFiles: [],
+							promptTemplates: [],
+							slashCommands: [],
+							enableMcpAutoload: false,
+							enableLsp: false,
+							skipPythonPreflight: true,
+							deferOptionalModelRefresh: true,
+						} satisfies Partial<typeof options>);
+					}
+					const result = await createAgentSession(Object.assign(options, overrides));
+					if (setup?.model)
+						result.session.modelRegistry.authStorage.setRuntimeApiKey(setup.model.provider, "fixture-only");
+					if (setup?.autoResize === false) result.session.settings.set("images.autoResize", false);
 					sessions.push(result);
 					return result;
 				},
@@ -518,5 +579,114 @@ describe("desktop automatic session titles", () => {
 		expect(h.snapshot().sessions[0]?.title).toBe("New session");
 		expect(h.snapshot().deliveries.at(-1)?.disposition).toBe("unknown");
 		expect(error).toHaveBeenCalledWith("Desktop automatic session title generation failed");
+	});
+
+	test("selected session keeps its inline image preview across title and snapshot frames under a shared budget", async () => {
+		const promptStarted = Promise.withResolvers<void>();
+		const api = "session-titles-image-test";
+		const model = createMockModel({
+			id: "image-model",
+			provider: api,
+			handler: async () => {
+				promptStarted.resolve();
+				return { content: ["done"] };
+			},
+		});
+		Object.defineProperty(model, "api", { value: api });
+		Object.defineProperty(model, "input", { value: ["text", "image"] });
+		registerCustomApi(api, model.stream, api);
+		const valid = paddedPng(135_000).toString("base64");
+		const oversized = paddedPng(200_000).toString("base64");
+		expect(valid.length).toBe(180_000);
+		expect(valid.length).toBeLessThanOrEqual(IMAGE_PREVIEW_BYTES);
+		expect(oversized.length).toBeGreaterThan(IMAGE_PREVIEW_BYTES);
+
+		const h = await fixture(undefined, { model, autoResize: false });
+		await h.extensionStarted;
+		await h.call("session.create", { projectId: h.project.id });
+		await h.call("session.create", { projectId: h.project.id });
+		await h.call("session.select", { sessionId: h.session.id });
+		const rows = h.snapshot().sessions;
+		expect(rows).toHaveLength(3);
+		expect(valid.length).toBeGreaterThan(Math.floor(500_000 / rows.length));
+
+		delete process.env.GJC_NO_TITLE;
+		delete process.env.PI_NO_TITLE;
+		const published = Promise.withResolvers<void>();
+		const title = vi.spyOn(h.sdk, "generateAutoSessionTitle").mockImplementation(async () => {
+			await promptStarted.promise;
+			await h.sdk.setSessionName("Generated title", "auto");
+			published.resolve();
+			return { kind: "applied", title: "Generated title" };
+		});
+		spies.push(title);
+
+		const promptText = "describe these captures";
+		const frameStart = h.frames.length;
+		await h.call("prompt", {
+			sessionId: h.session.id,
+			text: promptText,
+			attachments: [
+				{ kind: "image", name: "valid.png", mimeType: "image/png", data: valid },
+				{ kind: "image", name: "oversized.png", mimeType: "image/png", data: oversized },
+			],
+		});
+		await published.promise;
+		await h.titlePublished;
+		const bootstrapped = await h.call<DesktopSnapshot>("bootstrap");
+
+		const transcriptUser = h.sdk.messages.find(message => message.role === "user");
+		if (!transcriptUser || !Array.isArray(transcriptUser.content)) throw new Error("Missing image prompt message");
+		expect(transcriptUser.content.flatMap(part => (part.type === "image" ? [part.data] : []))).toEqual([
+			valid,
+			oversized,
+		]);
+
+		const hasPrompt = (session: DesktopSession) =>
+			session.messages.some(message => message.role === "user" && message.text.includes(promptText));
+		const expectSourcePreview = (session: DesktopSession) => {
+			const message = session.messages.find(item => item.role === "user" && item.text.includes(promptText));
+			if (!message) throw new Error("Expected the image prompt in this frame");
+			const blocks = message.blocks ?? [];
+			expect(blocks.filter(block => block.type === "image")).toEqual([
+				{ type: "image", mimeType: "image/png", data: valid },
+			]);
+			expect(blocks.flatMap(block => (block.type === "image-unavailable" ? [block.reason] : []))).toEqual([
+				"Image is too large to preview.",
+			]);
+			expect(JSON.stringify(session)).not.toContain(oversized);
+		};
+
+		const frames = h.frames.slice(frameStart);
+		const sessionFrames = frames.filter(
+			(frame): frame is Extract<DesktopFrame, { type: "session" }> =>
+				frame.type === "session" && frame.session.id === h.session.id && hasPrompt(frame.session),
+		);
+		const snapshotFrames = frames.filter(
+			(frame): frame is Extract<DesktopFrame, { type: "snapshot" }> => frame.type === "snapshot",
+		);
+		expect(sessionFrames.length).toBeGreaterThan(0);
+		expect(
+			snapshotFrames.some(frame => frame.snapshot.sessions.some(row => row.id === h.session.id && hasPrompt(row))),
+		).toBe(true);
+
+		for (const frame of sessionFrames) expectSourcePreview(frame.session);
+		for (const frame of snapshotFrames) {
+			const row = frame.snapshot.sessions.find(session => session.id === h.session.id && hasPrompt(session));
+			if (row) expectSourcePreview(row);
+		}
+		const titled = sessionFrames.filter(frame => frame.session.title === "Generated title");
+		expect(titled.length).toBeGreaterThan(0);
+		for (const frame of titled) expectSourcePreview(frame.session);
+		const titledSnapshot = snapshotFrames.find(frame =>
+			frame.snapshot.sessions.some(
+				row => row.id === h.session.id && row.title === "Generated title" && hasPrompt(row),
+			),
+		);
+		if (!titledSnapshot) throw new Error("Expected a title snapshot containing the image prompt");
+		expectSourcePreview(titledSnapshot.snapshot.sessions.find(row => row.id === h.session.id)!);
+		const bootstrappedRow = bootstrapped.sessions.find(row => row.id === h.session.id);
+		if (!bootstrappedRow) throw new Error("Expected the selected session in the bootstrap snapshot");
+		expectSourcePreview(bootstrappedRow);
 	});
 });

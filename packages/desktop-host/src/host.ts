@@ -2144,7 +2144,10 @@ export class DesktopHost {
 		return this.#dto(metadata);
 	}
 	snapshot(): DesktopSnapshot {
-		return {
+		// A snapshot replaces the entire displayed transcript. Keep the foreground projection
+		// identical to a session frame; only background rows share the compact history budget.
+		const compactBudget = Math.floor(500_000 / Math.max(1, this.#catalog.sessions.length));
+		const snapshot: DesktopSnapshot = {
 			protocolVersion: PROTOCOL_VERSION,
 			projects: this.#catalog.projects.filter(project => !project.closed).map(project => ({ ...project })),
 			sessions: this.#catalog.sessions
@@ -2153,11 +2156,18 @@ export class DesktopHost {
 						!this.#pendingForks.has(session.id) &&
 						this.#catalog.projects.some(project => project.id === session.projectId && !project.closed),
 				)
-				.map(session => this.#dto(session, Math.floor(500_000 / Math.max(1, this.#catalog.sessions.length)))),
+				.map(session => this.#dto(session, session.id === this.#selected ? undefined : compactBudget)),
 			models: this.#registry?.getAvailable().map(projectDesktopModel) ?? [],
 			capabilities: CAPABILITIES.map(capability => ({ ...capability })),
 			deliveries: this.#deliveries.list(),
 		};
+		// Leave room for the response envelope (including a JSON-escaped 128-unit request ID).
+		const selected = snapshot.sessions.find(session => session.id === this.#selected);
+		if (selected?.messages.length && Buffer.byteLength(JSON.stringify(snapshot)) > MAX_FRAME_BYTES - 1024) {
+			const row = this.#catalogRow(selected.id);
+			if (row) Object.assign(selected, this.#dto(row, compactBudget));
+		}
+		return snapshot;
 	}
 	#publishSnapshot(): void {
 		this.#emit({ type: "snapshot", snapshot: this.snapshot() });
@@ -6776,7 +6786,7 @@ export class DesktopHost {
 		];
 		for (const metadata of shown) {
 			const row = snapshot.sessions.find(session => session.id === metadata.id);
-			if (!row) continue;
+			if (!row || (metadata.id === this.#selected && !row.historyTruncated)) continue;
 			const full = this.#dto(metadata);
 			if (JSON.stringify(full.messages) !== JSON.stringify(row.messages))
 				this.#emit({ type: "session", session: full });

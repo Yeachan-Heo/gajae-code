@@ -929,14 +929,17 @@ test.if(ownershipPeersSupported)(
 		const selected = await h.call<DesktopSession>("session.select", { sessionId: terminal.id });
 		expect(selected.connection?.state).toBe("held");
 		expect(selected.messages).toHaveLength(100);
-		expect(h.snapshot().sessions[0]?.messages.length).toBeLessThan(100);
+		expect(h.snapshot().sessions[0]?.messages).toHaveLength(100);
 		const from = h.frames.length;
 		await h.call("bootstrap");
 		await h.refreshed();
 		// Apply the frames in order, as the app does: the snapshot replaces rows, session frames follow.
 		let shown: DesktopSession | undefined;
 		for (const frame of h.frames.slice(from)) {
-			if (frame.type === "snapshot") shown = frame.snapshot.sessions.find(session => session.id === terminal.id);
+			if (frame.type === "snapshot") {
+				shown = frame.snapshot.sessions.find(session => session.id === terminal.id);
+				expect(shown?.messages).toHaveLength(100);
+			}
 			if (frame.type === "session" && frame.session.id === terminal.id) shown = frame.session;
 		}
 		expect(shown?.messages).toHaveLength(100);
