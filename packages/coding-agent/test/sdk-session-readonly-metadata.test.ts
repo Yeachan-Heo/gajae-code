@@ -191,6 +191,30 @@ describe("readonly session metadata", () => {
 		expect(rows[0]).toMatchObject({ id: "unicode-child", cwd: "/original", title });
 	});
 
+	it("resolves trailing cwd header patches for ambiguous unproven retained candidates", async () => {
+		const directoryPath = await directory();
+		const first = path.join(directoryPath, "first.jsonl");
+		const second = path.join(directoryPath, "second.jsonl");
+		const header = (cwd: string) =>
+			JSON.stringify({
+				type: "session",
+				version: CURRENT_SESSION_VERSION,
+				id: "duplicate-retained",
+				cwd,
+				timestamp: "2026-01-02T03:04:05.000Z",
+			});
+		const pad = JSON.stringify({ type: "custom", id: "pad", data: { text: "x".repeat(80_000) } });
+		const patch = JSON.stringify({ type: "header_patch", patch: { cwd: "/effective-a" } });
+		await Bun.write(first, `${[header("/stale-a"), pad, patch].join("\n")}\n`);
+		await Bun.write(second, `${[header("/effective-b"), pad].join("\n")}\n`);
+		const rows = await readRetainedSessionMetadata([first, second]);
+		expect(rows).toHaveLength(2);
+		expect(Object.fromEntries(rows.map(row => [row.path, row.cwd]))).toEqual({
+			[first]: "/effective-a",
+			[second]: "/effective-b",
+		});
+	});
+
 	it("omits unreadable selected paths without creating their parent directory", async () => {
 		const parent = path.join(await directory(), "missing-parent");
 		expect(await readSessionMetadata([path.join(parent, "missing.jsonl")])).toEqual([]);

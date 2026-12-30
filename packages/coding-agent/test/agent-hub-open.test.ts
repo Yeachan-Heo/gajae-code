@@ -116,6 +116,83 @@ function customPadLine(id: string, parentId: string, text: string): string {
 	});
 }
 
+function propertyTranscript(seed: number): {
+	content: string;
+	firstMarker: string;
+	lastMarker: string;
+	patchedMarker?: string;
+} {
+	let state = (seed + 1) >>> 0;
+	const next = () => {
+		state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+		return state / 4294967296;
+	};
+	const header = JSON.stringify({
+		type: "session",
+		version: 5,
+		id: `property-${seed}`,
+		timestamp: "2025-01-01T00:00:00.000Z",
+		cwd: `/workspace/property-${seed}`,
+	});
+	const records: string[] = [header];
+	let parentId: string | null = null;
+	const count = 4 + Math.floor(next() * 4);
+	const firstMarker = `PROP-${seed}-FIRST`;
+	const lastMarker = `PROP-${seed}-LAST`;
+	let patchedMarker: string | undefined;
+	for (let index = 0; index < count; index++) {
+		const id = `m${index}`;
+		let content =
+			index === 0
+				? firstMarker
+				: index === count - 1
+					? lastMarker
+					: `PROP-${seed}-MID-${index}-${"가나다😀".repeat(1 + Math.floor(next() * 12))}`;
+		if (index === 1) content += `${"long-line-".repeat(700)}${"한글".repeat(400)}`;
+		records.push(
+			JSON.stringify({
+				type: "message",
+				id,
+				parentId,
+				timestamp: "2025-01-01T00:00:01.000Z",
+				message: { role: "user", content, timestamp: 1000 + index },
+			}),
+		);
+		parentId = id;
+		if (index === 0) {
+			if (seed % 2 === 0) {
+				patchedMarker = `PROP-${seed}-PATCHED`;
+				records.push(
+					JSON.stringify({
+						type: "entry_patch",
+						entryId: "m0",
+						patch: { message: { role: "user", content: patchedMarker, timestamp: 2000 } },
+					}),
+				);
+			}
+			records.push(customPadLine("pad", parentId, "P".repeat(260 * 1024 + Math.floor(next() * 40 * 1024))));
+			parentId = "pad";
+		}
+	}
+	records.push(
+		JSON.stringify({
+			type: "header_patch",
+			patch: { cwd: `/workspace/property-${seed}-moved`, title: `Property ${seed}`, starred: seed % 2 === 0 },
+		}),
+	);
+	let content = `${records.join("\n")}\n`;
+	if (seed % 10 !== 0) {
+		// Leave a torn final line for most cases; it must not affect either reader.
+		content += `{"type":"message","id":"partial","parentId":${JSON.stringify(parentId)}`;
+	}
+	return {
+		content,
+		firstMarker: patchedMarker ?? firstMarker,
+		lastMarker,
+		...(patchedMarker ? { patchedMarker } : {}),
+	};
+}
+
 function longPreviewRecords(tailCount = 40): { records: string[]; lastId: string } {
 	const records = [
 		messageLine("m1", "HEAD-MARKER"),
@@ -1106,6 +1183,169 @@ describe("Agent Hub immediate open and deferred retained loading", () => {
 		}
 	});
 
+	test("bounded preview keeps a header_patch in the tail window without reading the whole transcript", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "window-header-patch.jsonl");
+		const header = JSON.stringify({
+			type: "session",
+			version: 5,
+			id: "header-patch-window-session",
+			timestamp: "2025-01-01T00:00:00.000Z",
+			cwd: "/workspace",
+		});
+		const { records } = longPreviewRecords(40);
+		const headerPatch = JSON.stringify({
+			type: "header_patch",
+			patch: { cwd: "/workspace/moved", title: "Patched title" },
+		});
+		await Bun.write(file, `${[header, ...records, headerPatch].join("\n")}\n`);
+		const fileSize = (await fsAsync.stat(file)).size;
+		expect(fileSize).toBeGreaterThan(256 * 1024);
+		const registry = mainRegistry();
+		const rows = [retainedRow("child", { sessionFile: file })];
+		const realOpen = fs.promises.open.bind(fs.promises);
+		let bytesRead = 0;
+		const openSpy = spyOn(fs.promises, "open").mockImplementation(async (...args) => {
+			const handle = await realOpen(...args);
+			const originalRead = handle.read.bind(handle);
+			Object.defineProperty(handle, "read", {
+				configurable: true,
+				value: async (...readArgs: Parameters<typeof handle.read>) => {
+					const result = await originalRead(...readArgs);
+					bytesRead += result.bytesRead;
+					return result;
+				},
+			});
+			return handle;
+		});
+		const overlay = hostedOverlay(registry, () => rows);
+		try {
+			const preview = () => overlay.renderHubDetail(120, 30, { previewKey: "GJC:child" }).join("\n");
+			await waitFor(() => preview().includes("TAIL-ROW-039"), 1000);
+			expect(bytesRead).toBeLessThanOrEqual(256 * 1024);
+			expect(preview()).not.toContain("HEAD-MARKER");
+		} finally {
+			openSpy.mockRestore();
+			overlay.dispose();
+		}
+	});
+
+	test("revalidation after a forced full reload stays incremental instead of rereading the whole file", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "full-revalidate.jsonl");
+		const header = JSON.stringify({
+			type: "session",
+			version: 5,
+			id: "full-revalidate-session",
+			timestamp: "2025-01-01T00:00:00.000Z",
+			cwd: "/workspace",
+		});
+		const patched = JSON.stringify({
+			type: "entry_patch",
+			entryId: "m1",
+			patch: { message: { role: "user", content: "HEAD-PATCHED", timestamp: 2 } },
+		});
+		const records = [
+			messageLine("m1", "HEAD-MARKER"),
+			patched,
+			customPadLine("c1", "m1", "P".repeat(300 * 1024)),
+			messageLine("m2", "MIDDLE-MARKER", "c1"),
+			customPadLine("c2", "m2", "Q".repeat(40 * 1024)),
+		];
+		let parentId = "c2";
+		for (let index = 0; index < 40; index++) {
+			const id = `t${index}`;
+			records.push(messageLine(id, `TAIL-ROW-${String(index).padStart(3, "0")}`, parentId));
+			parentId = id;
+		}
+		await Bun.write(file, `${[header, ...records].join("\n")}\n`);
+		const fileSize = (await fsAsync.stat(file)).size;
+		const registry = mainRegistry();
+		const rows = [retainedRow("child", { sessionFile: file })];
+		const realOpen = fs.promises.open.bind(fs.promises);
+		let fullReads = 0;
+		const gateFullRead = { pending: true };
+		const fullReadStarted = Promise.withResolvers<void>();
+		const releaseFullRead = Promise.withResolvers<void>();
+		const openSpy = spyOn(fs.promises, "open").mockImplementation(async (...args) => {
+			const handle = await realOpen(...args);
+			const originalRead = handle.read.bind(handle);
+			Object.defineProperty(handle, "read", {
+				configurable: true,
+				value: async (...readArgs: Parameters<typeof handle.read>) => {
+					const length = Number((readArgs as unknown as [unknown, unknown, number?, unknown?])[2] ?? 0);
+					const isFullRead = length >= fileSize - 16;
+					if (isFullRead && gateFullRead.pending) {
+						gateFullRead.pending = false;
+						fullReadStarted.resolve();
+						await releaseFullRead.promise;
+					}
+					const result = await originalRead(...readArgs);
+					if (isFullRead && result.bytesRead > 0) fullReads++;
+					return result;
+				},
+			});
+			return handle;
+		});
+		const overlay = hostedOverlay(registry, () => rows);
+		try {
+			const preview = () => overlay.renderHubDetail(120, 30, { previewKey: "GJC:child" }).join("\n");
+			await waitFor(() => preview().includes("TAIL-ROW-039"), 1000);
+			overlay.scrollByLines(-1_000_000);
+			for (let attempt = 0; attempt < 200; attempt++) {
+				overlay.handleInput("g");
+				await Bun.sleep(2);
+				if (fullReads > 0 || !gateFullRead.pending) break;
+			}
+			await Promise.race([fullReadStarted.promise, Bun.sleep(1000)]);
+			expect(gateFullRead.pending).toBe(false);
+			overlay.refreshFromRegistry();
+			overlay.refreshFromRegistry();
+			releaseFullRead.resolve();
+			await Bun.sleep(200);
+			expect(fullReads).toBe(1);
+		} finally {
+			releaseFullRead.resolve();
+			openSpy.mockRestore();
+			overlay.dispose();
+		}
+	});
+
+	test("permanently malformed appended line keeps preview, shows an error, backs off, and recovers", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "malformed-append.jsonl");
+		const initial = transcript([messageLine("m1", "GOOD-MARKER")]);
+		await Bun.write(file, initial);
+		const registry = mainRegistry();
+		const rows = [retainedRow("child", { sessionFile: file })];
+		const overlay = hostedOverlay(registry, () => rows);
+		const realOpen = fs.promises.open.bind(fs.promises);
+		const openTimes: number[] = [];
+		const openSpy = spyOn(fs.promises, "open").mockImplementation(async (...args) => {
+			openTimes.push(Date.now());
+			return realOpen(...args);
+		});
+		try {
+			const preview = () => overlay.renderHubDetail(120, 30, { previewKey: "GJC:child" }).join("\n");
+			await waitFor(() => preview().includes("GOOD-MARKER"), 1000);
+			await Bun.write(file, `${initial}{"type":"message", broken json\n`);
+			overlay.refreshFromRegistry();
+			await waitFor(() => preview().includes("Transcript error:"), 1000);
+			expect(preview()).toContain("GOOD-MARKER");
+			expect(preview()).toContain("malformed JSONL");
+			openTimes.length = 0;
+			await waitFor(() => openTimes.length >= 4, 2000);
+			expect(openTimes[2]! - openTimes[0]!).toBeGreaterThanOrEqual(400);
+			const recovered = transcript([messageLine("m1", "GOOD-MARKER"), messageLine("m2", "RECOVERED-MARKER")]);
+			await Bun.write(file, recovered);
+			await waitFor(() => preview().includes("RECOVERED-MARKER"), 2500);
+			expect(preview()).not.toContain("Transcript error:");
+		} finally {
+			openSpy.mockRestore();
+			overlay.dispose();
+		}
+	});
+
 	test("same-size rewrite reloads instead of merging older history with the stale suffix", async () => {
 		const directory = await tempDir();
 		const file = path.join(directory, "rewrite-older.jsonl");
@@ -1744,6 +1984,51 @@ describe("Agent Hub immediate open and deferred retained loading", () => {
 			expect(preview()).not.toContain("OLD-MESSAGE");
 		} finally {
 			overlay.dispose();
+		}
+	});
+
+	test("property: windowed tail reads and older-history loads match a full read", async () => {
+		for (let seed = 0; seed < 8; seed++) {
+			const directory = await tempDir();
+			const file = path.join(directory, `property-${seed}.jsonl`);
+			const generated = propertyTranscript(seed);
+			await Bun.write(file, generated.content);
+			const registry = mainRegistry();
+			const rows = [retainedRow("child", { sessionFile: file })];
+			const fullOverlay = new SessionObserverOverlayComponent(registry, () => {}, ["ctrl+s"], {
+				startOnRoster: true,
+				deferTranscriptLoad: false,
+				hosted: () => rows,
+			});
+			const windowedOverlay = hostedOverlay(registry, () => rows);
+			try {
+				const normalize = (text: string) =>
+					text
+						.split("\n")
+						.map(line => line.replace(/\s*(?:FOLLOW|G:follow)\s*$/, "").trimEnd())
+						.join("\n");
+				const fullText = () =>
+					normalize(Bun.stripANSI(fullOverlay.renderHubDetail(120, 1200, { previewKey: "GJC:child" }).join("\n")));
+				const windowedText = () =>
+					normalize(
+						Bun.stripANSI(windowedOverlay.renderHubDetail(120, 1200, { previewKey: "GJC:child" }).join("\n")),
+					);
+				const full = fullText();
+				expect(full).toContain(generated.lastMarker);
+				await waitFor(() => windowedText().includes(generated.lastMarker), 1000);
+				let current = windowedText();
+				for (let attempt = 0; attempt < 250 && current !== full; attempt++) {
+					windowedOverlay.handleInput("g");
+					await Bun.sleep(2);
+					current = windowedText();
+				}
+				expect(current).toBe(full);
+				if (generated.patchedMarker) expect(current).toContain(generated.patchedMarker);
+				expect(current).not.toContain("Transcript unavailable");
+			} finally {
+				fullOverlay.dispose();
+				windowedOverlay.dispose();
+			}
 		}
 	});
 

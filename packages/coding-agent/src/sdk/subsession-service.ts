@@ -668,7 +668,7 @@ export class SubsessionService {
 			.sort((left, right) => left.relation.createdAt - right.relation.createdAt);
 		const scopedInventories = new Map<string, Promise<readonly SessionInfo[]>>();
 		const scopedInventory = (cwd: string): Promise<readonly SessionInfo[]> => {
-			const key = normalizePathForComparison(cwd);
+			const key = path.resolve(cwd);
 			let inventory = scopedInventories.get(key);
 			if (!inventory) {
 				inventory = SessionManager.listManagedForResumePickerReadOnly(cwd, this.#agentDir, undefined, [], {

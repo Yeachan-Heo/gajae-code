@@ -166,6 +166,7 @@ const DEFERRED_PREVIEW_WINDOW_BYTES = 256 * 1024;
 const DEFERRED_APPEND_MAX_BYTES = 2 * 1024 * 1024;
 const DEFERRED_READ_RETRIES = 3;
 const DEFERRED_RETRY_STEADY_MS = 250;
+const DEFERRED_RETRY_BACKOFF_MAX_MS = 4000;
 
 type ProjectionState = Pick<
 	ObserverCache,
@@ -1082,6 +1083,14 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			const info = [task?.agent, row.activity].filter(Boolean).join(" · ");
 			if (info) header.push(truncateToWidth(theme.fg("dim", singleLine(info)), width));
 		}
+		if (this.#previewError && this.#cache) {
+			header.push(
+				truncateToWidth(
+					theme.fg("error", `Transcript error: ${singleLine(this.#previewError).slice(0, 160)}`),
+					width,
+				),
+			);
+		}
 		const noticeLines = this.#notice
 			? wrapTextWithAnsi(sanitizeText(this.#notice), Math.max(1, width)).slice(0, 3)
 			: [];
@@ -1964,7 +1973,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			this.#clearSource();
 			return false;
 		}
-		if (parsed.hasPatchRecords) {
+		if (parsed.hasEntryPatchRecords) {
 			const candidate = cacheEntries(cache.path, asFullSnapshot(snapshot), leafId);
 			if (!candidate) {
 				this.#clearSource();
@@ -2108,7 +2117,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			...(options.full ? { full: true } : {}),
 		};
 		this.#previewLoading = !this.#cache || this.#cache.path !== filePath;
-		this.#previewError = undefined;
+		if (!this.#cache || this.#cache.path !== filePath) this.#previewError = undefined;
 		this.#scheduleDeferredPump(0);
 	}
 
@@ -2132,7 +2141,11 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	#scheduleRetainedPreviewRetry(target: DeferredLoadTarget, steady: boolean): void {
 		if (this.#disposed) return;
 		const retries = target.retries + 1;
-		const delay = !steady && target.retries < DEFERRED_READ_RETRIES ? 25 : DEFERRED_RETRY_STEADY_MS;
+		const delay = steady
+			? Math.min(DEFERRED_RETRY_BACKOFF_MAX_MS, DEFERRED_RETRY_STEADY_MS * 2 ** Math.min(target.retries, 4))
+			: target.retries < DEFERRED_READ_RETRIES
+				? 25
+				: DEFERRED_RETRY_STEADY_MS;
 		this.#previewLoading = false;
 		this.#desiredDeferredLoad = {
 			...target,
@@ -2168,8 +2181,13 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 						this.#applyDeferredLoadError("Transcript is changing too quickly.");
 					}
 				} else if (result.status === "unavailable") {
-					if (retainedPreview) this.#scheduleRetainedPreviewRetry(target, true);
-					else this.#applyDeferredLoadError(result.reason);
+					if (retainedPreview) {
+						this.#previewError = result.reason;
+						this.#scheduleRetainedPreviewRetry(target, true);
+						this.#requestRender();
+					} else {
+						this.#applyDeferredLoadError(result.reason);
+					}
 				} else {
 					const previous = this.#cache;
 					const sameSource = previous?.path === result.cache.path;
@@ -2192,7 +2210,10 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		} catch (error) {
 			if (!this.#disposed && target.generation === this.#loadGeneration && this.#selectedKey === target.sourceKey) {
 				if (this.#cache?.path === target.filePath) {
+					this.#previewError =
+						error instanceof Error && error.message ? error.message : "Transcript could not be loaded.";
 					this.#scheduleRetainedPreviewRetry(target, true);
+					this.#requestRender();
 				} else {
 					this.#applyDeferredLoadError(
 						error instanceof Error && error.message ? error.message : "Transcript could not be loaded.",
@@ -2213,7 +2234,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				this.#selectedKey === finished.sourceKey &&
 				!this.#desiredDeferredLoad
 			) {
-				this.#desiredDeferredLoad = { ...finished, retries: 0 };
+				this.#desiredDeferredLoad = { ...finished, retries: 0, full: false };
 			}
 			if (this.#desiredDeferredLoad && !this.#disposed) this.#scheduleDeferredPump(0);
 		}
@@ -2355,7 +2376,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 						return { status: "unavailable", reason: "Transcript contains invalid UTF-8." };
 					const parsed = parseCompleteEntries(complete.bytes);
 					if (!parsed) return { status: "unavailable", reason: "Transcript contains malformed JSONL." };
-					if (!parsed.hasPatchRecords) {
+					if (!parsed.hasEntryPatchRecords) {
 						const rawEntries = [...existing.rawEntries, ...parsed.sessionEntries];
 						const prefixDigest = crypto
 							.createHash("sha256")
@@ -2585,7 +2606,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			const remainder = bytes.subarray(complete.bytes.length);
 			if (!isValidUtf8Prefix(remainder)) return;
 			const parsed = parseCompleteEntries(complete.bytes, { migrate: true });
-			if (parsed?.hasPatchRecords || parsed?.needsMigration) {
+			if (parsed?.hasEntryPatchRecords || parsed?.needsMigration) {
 				if (sourceKey) this.#requestDeferredLoad(filePath, current.leafId, sourceKey, { full: true });
 				else this.#scheduleOlderRetry();
 				return;
@@ -3048,7 +3069,7 @@ function cacheWindowedEntries(
 	if (!isValidUtf8Prefix(remainder)) return null;
 	const parsed = parseCompleteEntries(complete.bytes, { migrate: true });
 	if (!parsed) return null;
-	if ((parsed.hasPatchRecords || parsed.needsMigration) && windowStartOffset > 0) return null;
+	if ((parsed.hasEntryPatchRecords || parsed.needsMigration) && windowStartOffset > 0) return null;
 	const entries = contextMessageEntries(parsed.sessionEntries, leafId);
 	return {
 		path: filePath,
@@ -3118,20 +3139,15 @@ function headerlessEntriesNeedMigration(entries: readonly SessionEntry[]): boole
 function parseCompleteEntries(
 	bytes: Buffer,
 	options: { migrate?: boolean } = {},
-): { sessionEntries: SessionEntry[]; model?: string; hasPatchRecords: boolean; needsMigration: boolean } | null {
+): { sessionEntries: SessionEntry[]; model?: string; hasEntryPatchRecords: boolean; needsMigration: boolean } | null {
 	try {
 		const text = FATAL_UTF8_DECODER.decode(bytes);
-		let hasPatchRecords = false;
+		let hasEntryPatchRecords = false;
 		for (const line of text.split("\n")) {
 			if (!line.trim()) continue;
 			const record: unknown = JSON.parse(line);
-			if (
-				record !== null &&
-				typeof record === "object" &&
-				"type" in record &&
-				(record.type === "entry_patch" || record.type === "header_patch")
-			)
-				hasPatchRecords = true;
+			if (record !== null && typeof record === "object" && "type" in record && record.type === "entry_patch")
+				hasEntryPatchRecords = true;
 		}
 		const parsed = parseSessionEntries(text);
 		if (options.migrate && parsed.some(entry => entry.type === "session")) migrateSessionEntries(parsed);
@@ -3139,7 +3155,7 @@ function parseCompleteEntries(
 		return {
 			sessionEntries,
 			model: modelFromEntries(parsed),
-			hasPatchRecords,
+			hasEntryPatchRecords,
 			needsMigration: headerlessEntriesNeedMigration(sessionEntries),
 		};
 	} catch {

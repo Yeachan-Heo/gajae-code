@@ -156,6 +156,29 @@ export async function readRetainedSessionMetadata(
 		workerCount === 1
 			? await worker(0)
 			: (await Promise.all(Array.from({ length: workerCount }, (_, index) => worker(index)))).flat();
+	const byId = new Map<string, SessionMetadata[]>();
+	for (const session of sessions) {
+		const group = byId.get(session.id);
+		if (group) group.push(session);
+		else byId.set(session.id, [session]);
+	}
+	// A stale header cwd can only misroute ambiguous, unproven candidates. Resolve
+	// trailing cwd patches through the full metadata reader just for those files so
+	// the common single-candidate or provenance-bearing list stays header-only.
+	const ambiguousUnproven = sessions.filter(
+		session => session.spawnProvenance === undefined && (byId.get(session.id)?.length ?? 0) > 1,
+	);
+	if (ambiguousUnproven.length > 0) {
+		const effectiveRows = await readSessionMetadata(
+			ambiguousUnproven.map(session => session.path),
+			storage,
+		);
+		const effectiveByPath = new Map(effectiveRows.map(row => [row.path, row]));
+		for (const session of ambiguousUnproven) {
+			// An unreadable candidate cannot be trusted to match a workspace: fail closed.
+			session.cwd = effectiveByPath.get(session.path)?.cwd ?? "";
+		}
+	}
 	sessions.sort((a, b) => b.modified.getTime() - a.modified.getTime());
 	return sessions;
 }

@@ -14,7 +14,7 @@ import { initTheme } from "../src/modes/theme/theme";
 import { deriveLifecycleDeadlines } from "../src/sdk/broker/lifecycle";
 import { PersistentParentBrokerConnection } from "../src/sdk/lifecycle/parent-connection";
 import { createLifecycleAgentSession } from "../src/sdk/lifecycle-session";
-import { readSessionMetadata } from "../src/sdk/session-readonly/metadata";
+import { readRetainedSessionMetadata, readSessionMetadata } from "../src/sdk/session-readonly/metadata";
 import { bindSessionSubsessions, createSubsessionService } from "../src/sdk/subsession-bootstrap";
 import {
 	isSpawnRelationV1,
@@ -1076,6 +1076,109 @@ describe("durable subsession graph and recovery", () => {
 			expect(retained[0]?.hostState).toBe("unavailable");
 			expect(retained[0]?.sessionFile).toBeUndefined();
 		} finally {
+			scoped.mockRestore();
+			inventory.mockRestore();
+			await service.dispose();
+		}
+	});
+
+	test("disambiguates duplicate unproven transcripts by effective trailing cwd patches", async () => {
+		using temp = TempDir.createSync("@gjc-duplicate-patched-cwd-");
+		const parent = SessionManager.create(
+			temp.path(),
+			SessionManager.explicitDestination(path.join(temp.path(), "parent-sessions")),
+		);
+		const duplicate = relation({
+			childSessionId: "patched-duplicate-child",
+			label: "Patched duplicate child",
+			workspace: {
+				cwd: "/workspace/patched-duplicate-child",
+				worktreeRoot: null,
+			},
+		});
+		parent.appendCustomEntry(SUBSESSION_LINK_CUSTOM_TYPE, duplicate);
+		const stalePath = path.join(temp.path(), "stale-header.jsonl");
+		const movedPath = path.join(temp.path(), "moved-header.jsonl");
+		const header = (cwd: string) =>
+			JSON.stringify({
+				type: "session",
+				version: 5,
+				id: "patched-duplicate-child",
+				cwd,
+				timestamp: "2025-01-01T00:00:00.000Z",
+			});
+		const patch = (cwd: string) => JSON.stringify({ type: "header_patch", patch: { cwd } });
+		await Bun.write(
+			stalePath,
+			`${[header("/workspace/patched-duplicate-child"), patch("/workspace/other")].join("\n")}\n`,
+		);
+		await Bun.write(
+			movedPath,
+			`${[header("/workspace/other"), patch("/workspace/patched-duplicate-child")].join("\n")}\n`,
+		);
+		const inventory = spyOn(SessionManager, "listAll").mockImplementation(async () =>
+			readRetainedSessionMetadata([stalePath, movedPath]),
+		);
+		try {
+			const resolved = await resolveRetainedTranscriptLinks(parent.getEntries(), temp.path());
+			expect(resolved[0]).toMatchObject({ hostState: "offline", sessionFile: movedPath });
+		} finally {
+			inventory.mockRestore();
+		}
+	});
+
+	test("inventory cache keys case-only Windows workspace paths separately", async () => {
+		using temp = TempDir.createSync("@gjc-case-cache-");
+		const parent = SessionManager.create(
+			temp.path(),
+			SessionManager.explicitDestination(path.join(temp.path(), "parent-sessions")),
+		);
+		const upperRelation = relation({
+			childSessionId: "case-upper",
+			label: "Case upper",
+			workspace: { cwd: "C:\\workspace\\CaseA", worktreeRoot: null },
+		});
+		const lowerRelation = relation({
+			childSessionId: "case-lower",
+			label: "Case lower",
+			workspace: { cwd: "C:\\workspace\\casea", worktreeRoot: null },
+		});
+		parent.appendCustomEntry(SUBSESSION_LINK_CUSTOM_TYPE, upperRelation);
+		parent.appendCustomEntry(SUBSESSION_LINK_CUSTOM_TYPE, lowerRelation);
+		const seeded = [upperRelation, lowerRelation].map((item, index) => ({
+			id: item.childSessionId,
+			path: path.join(temp.path(), `child-${index}.jsonl`),
+			cwd: item.workspace.cwd,
+			spawnProvenance: item,
+		}));
+		const scopedCalls: string[] = [];
+		const scoped = spyOn(SessionManager, "listManagedForResumePickerReadOnly").mockImplementation(async cwd => {
+			scopedCalls.push(cwd);
+			return seeded.filter(session => session.cwd === cwd) as never;
+		});
+		const inventory = spyOn(SessionManager, "listAll").mockResolvedValue(seeded as never);
+		const service = new SubsessionService(
+			{ spawn: async () => childFor("unused") },
+			{
+				connect: async () => {},
+				assertCurrent: () => {},
+				close: async () => {},
+				relations: async () => ({
+					ok: true,
+					result: { relations: [{ relation: upperRelation }, { relation: lowerRelation }] },
+				}),
+			},
+			{ sessionManager: parent, agentDir: temp.path() },
+		);
+		const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
+		try {
+			Object.defineProperty(process, "platform", { ...platformDescriptor, value: "win32" });
+			const retained = await service.loadRetainedChildren();
+			expect(retained.map(child => child.sessionId)).toEqual(["case-lower", "case-upper"]);
+			expect(scopedCalls).toContain("C:\\workspace\\CaseA");
+			expect(scopedCalls).toContain("C:\\workspace\\casea");
+		} finally {
+			Object.defineProperty(process, "platform", platformDescriptor);
 			scoped.mockRestore();
 			inventory.mockRestore();
 			await service.dispose();
