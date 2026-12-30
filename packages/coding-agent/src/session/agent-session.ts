@@ -24314,6 +24314,19 @@ export class AgentSession {
 			allowCancelAndSubmit: options?.allowCancelAndSubmit,
 		});
 		assertImagePlaceholdersHavePayload(text, images);
+		// The tracked submitter already owns the FIFO reservation. Taking another one
+		// here would wait on ourselves; prepare before publishing the queued message.
+		const sources = options?.videoReferences;
+		const videoReferences = sources?.length
+			? await this.#prepareVideoAttachments(sources, options?.reservationSignal)
+			: undefined;
+		if (sources?.length) {
+			if (options?.reservationSignal?.aborted) throw promptPreflightCancelledError();
+			this.#assertExternalSessionIngress({
+				allowTrackedSuccessor: options?.allowDuringSessionTransition,
+				allowCancelAndSubmit: options?.allowCancelAndSubmit,
+			});
+		}
 		const audioRequested = options?.claimsGenuineUserIntent === true;
 		const audioMentionPaths = audioRequested ? this.#queuedAudioMentionPaths(text, options.originalInputText) : [];
 		const audioSources = audioRequested ? options?.audioAttachments : undefined;
@@ -24336,10 +24349,12 @@ export class AgentSession {
 		const message = {
 			role: "user" as const,
 			content,
+			...(videoReferences ? { videoReferences } : {}),
 			...(preparedAudio?.attachments.length ? { audioAttachments: preparedAudio.attachments } : {}),
 			attribution: "user" as const,
 			timestamp: Date.now(),
 		};
+		if (sources?.length) this.#queuedVideoSources.set(message, sources);
 		return this.#queueFollowUpMessage(message, text || (images && images.length > 0 ? "[Image]" : ""), {
 			...options,
 			audioPrepared: true,
