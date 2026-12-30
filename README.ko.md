@@ -519,6 +519,10 @@ bun run dev:doctor     # 링크 검증
 
 [Yeachan-Heo](https://github.com/Yeachan-Heo), [IYENTeam](https://github.com/IYENTeam), [HaD0Yun](https://github.com/HaD0Yun), [probepark](https://github.com/probepark), [snowykr](https://github.com/snowykr)에게 감사드립니다. 저장소 유지관리자와 GitHub 접근 권한은 [MAINTAINERS.md](MAINTAINERS.md)에 정리되어 있습니다. GJC는 작은 에이전트 하네스 계보에서 얻은 교훈 위에 세워졌으며, 역사적 어트리뷰션은 [NOTICE.md](NOTICE.md)에 있습니다.
 
+## 문의
+
+문의, 협업, 취재: [contact@layofflabs.com](mailto:contact@layofflabs.com)
+
 ## 라이선스
 
 MIT. [LICENSE](LICENSE) 참고.
