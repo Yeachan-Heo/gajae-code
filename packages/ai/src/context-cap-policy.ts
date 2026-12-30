@@ -114,6 +114,9 @@ export function applyFinalCodexGpt56ContextCap<TApi extends Api>(
 		if (userOverride !== undefined && isPositiveFiniteNumber(userOverride)) {
 			return model;
 		}
+		if (model.contextWindow === policy.enforced) {
+			return model;
+		}
 		return { ...model, contextWindow: policy.enforced };
 	});
 }

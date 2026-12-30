@@ -426,6 +426,81 @@ describe("AuthStorage usage cache: last-good failure fallback", () => {
 		expect(second?.[0]?.limits[0]?.amount.used).toBe(42);
 	});
 
+	it("serves last-good at once when a 429 asks to wait past the request timeout", async () => {
+		storage.close();
+		let calls = 0;
+		storage = new AuthStorage(store, {
+			usageProviderResolver: provider => (provider === "anthropic" ? claudeUsage.claudeUsageProvider : undefined),
+			usageRequestTimeoutMs: 3_000,
+			usageFetch: (async (input: string | URL | Request) => {
+				if (!String(input).endsWith("/usage")) return new Response("{}", { status: 404 });
+				calls += 1;
+				if (calls > 1) return new Response("{}", { status: 429, headers: { "retry-after": "60" } });
+				return Response.json({ five_hour: { utilization: 42 } });
+			}) as unknown as typeof fetch,
+		});
+		await storage.reload();
+		expect(anthropicReports(await storage.fetchUsageReports())).toHaveLength(1);
+		expireCachePayloads(store);
+
+		const startedAt = performance.now();
+		const reports = anthropicReports(await storage.fetchUsageReports());
+		expect(performance.now() - startedAt).toBeLessThan(1_500);
+		expect(calls).toBe(2);
+		expect(reports[0]?.limits[0]?.amount.used).toBe(42);
+	});
+
+	it.each([
+		["with", true],
+		["without", false],
+	])("does not ask again before a 429's Retry-After (%s a last-good report)", async (_label, hasLastGood) => {
+		storage.close();
+		let calls = 0;
+		let limited = !hasLastGood;
+		const open = async () => {
+			const opened = new AuthStorage(store, {
+				usageProviderResolver: provider => (provider === "anthropic" ? claudeUsage.claudeUsageProvider : undefined),
+				usageRequestTimeoutMs: 3_000,
+				usageFetch: (async (input: string | URL | Request) => {
+					if (!String(input).endsWith("/usage")) return new Response("{}", { status: 404 });
+					calls += 1;
+					if (limited) return new Response("{}", { status: 429, headers: { "retry-after": "60" } });
+					return Response.json({ five_hour: { utilization: 42 } });
+				}) as unknown as typeof fetch,
+			});
+			await opened.reload();
+			return opened;
+		};
+		storage = await open();
+		if (hasLastGood) {
+			await storage.fetchUsageReports();
+			expireCachePayloads(store);
+			limited = true;
+		}
+		// The shortest cool-down: jitter must not cut into the provider's wait.
+		vi.spyOn(Math, "random").mockReturnValue(0);
+		const setCache = vi.spyOn(store, "setCache");
+		const limitedAt = Date.now();
+		await storage.fetchUsageReports();
+		// The row, stored in whole seconds, must last as long as the expiry inside it.
+		expect(setCache).toHaveBeenCalled();
+		for (const [, payload, expiresAtSec] of setCache.mock.calls)
+			expect(expiresAtSec * 1000).toBeGreaterThanOrEqual(JSON.parse(payload).expiresAt);
+		const before = calls;
+		limited = false;
+
+		const clock = vi.spyOn(Date, "now").mockReturnValue(limitedAt + 58_500);
+		const shown = hasLastGood ? 1 : 0;
+		expect(anthropicReports(await storage.fetchUsageReports())).toHaveLength(shown);
+		const sibling = await open();
+		expect(anthropicReports(await sibling.fetchUsageReports())).toHaveLength(shown);
+		expect(calls).toBe(before);
+
+		clock.mockReturnValue(limitedAt + 80_000);
+		expect(anthropicReports(await storage.fetchUsageReports())).toHaveLength(1);
+		expect(calls).toBe(before + 1);
+	});
+
 	it("does not resurrect a last-good report older than the retention window on failure", async () => {
 		let calls = 0;
 		const goldReport = makeReport("a@example.com");
@@ -1282,5 +1357,141 @@ describe("AuthStorage usage cache durable payload", () => {
 			}),
 			{ seed: 535, numRuns: 64 },
 		);
+	});
+});
+
+describe("store usage report backoff clearing", () => {
+	const MODEL_A = "claude-sonnet-4-5";
+	const MODEL_B = "claude-opus-4-1";
+
+	it("clears usage-limit backoffs from a fresh per-credential store report for the requested row", async () => {
+		const rows = [oauthRow(1, "a@example.com"), oauthRow(2, "b@example.com")];
+		const store: AuthCredentialStore = {
+			...makeStore(rows),
+			getUsageReport: async () => makeReport("a@example.com"),
+		};
+		const storage = new AuthStorage(store, {
+			rankingStrategyResolver: () => ({
+				findWindowLimits: () => ({}),
+				windowDefaults: { primaryMs: 3_600_000, secondaryMs: 86_400_000 },
+			}),
+		});
+		await storage.reload();
+		try {
+			for (const row of rows) {
+				await storage.markUsageLimitReached("anthropic", undefined, {
+					rowId: row.id,
+					retryAfterMs: 3_600_000,
+					modelId: MODEL_A,
+				});
+			}
+			expect(storage.isCredentialAvailable("anthropic", rows[0]!.id, MODEL_A)).toBe(false);
+			expect(storage.isCredentialAvailable("anthropic", rows[1]!.id, MODEL_A)).toBe(false);
+
+			// Marking row 1 for another model fetches a healthy store report and clears
+			// only row 1's stale model-scoped block.
+			await storage.markUsageLimitReached("anthropic", undefined, {
+				rowId: rows[0]!.id,
+				retryAfterMs: 60_000,
+				modelId: MODEL_B,
+			});
+
+			expect(storage.getCredentialBackoff("anthropic", rows[0]!.id, MODEL_A)).toBeUndefined();
+			expect(storage.isCredentialAvailable("anthropic", rows[0]!.id, MODEL_A)).toBe(true);
+			expect(storage.isCredentialAvailable("anthropic", rows[0]!.id, MODEL_B)).toBe(false);
+			expect(storage.isCredentialAvailable("anthropic", rows[1]!.id, MODEL_A)).toBe(false);
+		} finally {
+			storage.close();
+		}
+	});
+
+	it("does not clear a backoff from a stale per-credential store report", async () => {
+		const rows = [oauthRow(1, "a@example.com")];
+		const stale = makeReport("a@example.com");
+		stale.fetchedAt = Date.now() - 10 * 60_000;
+		const store: AuthCredentialStore = {
+			...makeStore(rows),
+			getUsageReport: async () => stale,
+		};
+		const storage = new AuthStorage(store, {
+			rankingStrategyResolver: () => ({
+				findWindowLimits: () => ({}),
+				windowDefaults: { primaryMs: 3_600_000, secondaryMs: 86_400_000 },
+			}),
+		});
+		await storage.reload();
+		try {
+			await storage.markUsageLimitReached("anthropic", undefined, {
+				rowId: rows[0]!.id,
+				retryAfterMs: 3_600_000,
+				modelId: MODEL_A,
+			});
+			await storage.markUsageLimitReached("anthropic", undefined, {
+				rowId: rows[0]!.id,
+				retryAfterMs: 60_000,
+				modelId: MODEL_B,
+			});
+
+			expect(storage.isCredentialAvailable("anthropic", rows[0]!.id, MODEL_A)).toBe(false);
+		} finally {
+			storage.close();
+		}
+	});
+
+	for (const scoped of [true, false]) {
+		it(`clears usage-limit backoffs from a fresh ${scoped ? "provider-scoped" : "aggregate"} store report`, async () => {
+			const rows = [oauthRow(1, "a@example.com"), oauthRow(2, "b@example.com")];
+			const reports = () => [makeReport("a@example.com"), makeReport("b@example.com")];
+			const store: AuthCredentialStore = scoped
+				? { ...makeStore(rows), fetchUsageReportsForProvider: async () => reports() }
+				: { ...makeStore(rows), fetchUsageReports: async () => reports() };
+			const storage = new AuthStorage(store, { rankingStrategyResolver: () => undefined });
+			await storage.reload();
+			try {
+				for (const row of rows) {
+					await storage.markUsageLimitReached("anthropic", undefined, {
+						rowId: row.id,
+						retryAfterMs: 3_600_000,
+					});
+					expect(storage.isCredentialAvailable("anthropic", row.id, MODEL_A)).toBe(false);
+				}
+
+				const fetched = await storage.fetchUsageReports(scoped ? { provider: "anthropic" } : undefined);
+				expect(fetched).toHaveLength(2);
+				expect(storage.isCredentialAvailable("anthropic", rows[0]!.id, MODEL_A)).toBe(true);
+				expect(storage.isCredentialAvailable("anthropic", rows[1]!.id, MODEL_A)).toBe(true);
+			} finally {
+				storage.close();
+			}
+		});
+	}
+
+	it("does not clear backoffs from stale or ambiguous aggregate store reports", async () => {
+		const rows = [oauthRow(1, "a@example.com"), oauthRow(2, "b@example.com")];
+		const stale = makeReport("a@example.com");
+		stale.fetchedAt = Date.now() - 10 * 60_000;
+		const anonymous = makeReport("b@example.com");
+		delete anonymous.metadata;
+		const store: AuthCredentialStore = {
+			...makeStore(rows),
+			fetchUsageReportsForProvider: async () => [stale, anonymous],
+		};
+		const storage = new AuthStorage(store, { rankingStrategyResolver: () => undefined });
+		await storage.reload();
+		try {
+			for (const row of rows) {
+				await storage.markUsageLimitReached("anthropic", undefined, {
+					rowId: row.id,
+					retryAfterMs: 3_600_000,
+				});
+			}
+
+			await storage.fetchUsageReports({ provider: "anthropic" });
+
+			expect(storage.isCredentialAvailable("anthropic", rows[0]!.id, MODEL_A)).toBe(false);
+			expect(storage.isCredentialAvailable("anthropic", rows[1]!.id, MODEL_A)).toBe(false);
+		} finally {
+			storage.close();
+		}
 	});
 });

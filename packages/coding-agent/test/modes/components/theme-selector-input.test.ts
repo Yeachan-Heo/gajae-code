@@ -5,6 +5,7 @@ import { SelectorController } from "@gajae-code/coding-agent/modes/controllers/s
 import * as themeModule from "@gajae-code/coding-agent/modes/theme/theme";
 import { initTheme, previewTheme, restoreThemePreview, theme } from "@gajae-code/coding-agent/modes/theme/theme";
 import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/types";
+import { createMainRootStub } from "../../helpers/main-root-stub";
 
 const THEMES = ["red-claw", "blue-crab"];
 const ORIGINAL_COLORTERM = Bun.env.COLORTERM;
@@ -144,6 +145,11 @@ describe("ThemeSelectorComponent input handling", () => {
 			updateEditorTopBorder: vi.fn(),
 			showError: vi.fn(),
 		} as unknown as InteractiveModeContext;
+		(ctx as unknown as { mainRoot: unknown }).mainRoot = createMainRootStub({
+			editor: ctx.editor,
+			editorContainer,
+			ui: ctx.ui,
+		});
 		const controller = new SelectorController(ctx);
 
 		controller.showThemeSelector();
@@ -194,6 +200,11 @@ describe("ThemeSelectorComponent input handling", () => {
 		restore.mockResolvedValueOnce({ success: false, error: "missing selected theme" });
 		restore.mockResolvedValueOnce({ success: true });
 
+		(ctx as unknown as { mainRoot: unknown }).mainRoot = createMainRootStub({
+			editor: ctx.editor,
+			editorContainer,
+			ui: ctx.ui,
+		});
 		const controller = new SelectorController(ctx);
 		controller.showThemeSelector();
 		for (let i = 0; i < 10 && editorContainer.children.length === 0; i++) {

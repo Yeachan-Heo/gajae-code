@@ -1,8 +1,7 @@
 import { createHash } from "node:crypto";
 import * as fsSync from "node:fs";
+import * as path from "node:path";
 import * as util from "node:util";
-import { logger } from "@gajae-code/utils";
-import { withAtomicYamlConfigTransaction } from "./atomic-yaml-patch";
 import { resolveModelProfileName } from "./model-profile-contract";
 import { normalizeModelSelectorValue } from "./model-selector-value";
 import type { SettingsAtomicPatch } from "./settings";
@@ -287,21 +286,30 @@ function normalizeMaterializationChainEntryId(value: string | undefined): string
 	return typeof value === "string" && value.trim() !== "" ? value : undefined;
 }
 
-function normalizeMaterializationTranscriptIdentity(value: string | undefined): string | undefined {
-	return typeof value === "string" && value.trim() !== "" ? value : undefined;
+function normalizeMaterializationTranscriptPath(value: string): string {
+	try {
+		return fsSync.realpathSync(path.resolve(value));
+	} catch {
+		return path.resolve(value);
+	}
 }
 
-function modelProfileMaterializationReceiptDigest(input: {
-	sessionId: string;
-	transcriptIdentity: string;
-	previousChainEntryId: string | undefined;
-	previousChain: ModelProfileMaterializationChainSnapshot;
-	committedDefaultEntries: readonly string[];
-	ownershipVersion: number;
-}): number {
+type ModelProfileMaterializationReceiptDigestVersion = "v1" | "v2";
+
+function modelProfileMaterializationReceiptDigest(
+	input: {
+		sessionId: string;
+		transcriptIdentity: string;
+		previousChainEntryId: string | undefined;
+		previousChain: ModelProfileMaterializationChainSnapshot;
+		committedDefaultEntries: readonly string[];
+		ownershipVersion: number;
+	},
+	version: ModelProfileMaterializationReceiptDigestVersion = "v2",
+): number {
 	const chain = normalizeMaterializationChain(input.previousChain);
 	const payload = JSON.stringify([
-		"gjc.model-profile.materialization-receipt.v1",
+		`gjc.model-profile.materialization-receipt.${version}`,
 		input.sessionId,
 		input.transcriptIdentity,
 		input.previousChainEntryId ?? null,
@@ -320,22 +328,21 @@ function modelProfileMaterializationReceiptDigest(input: {
 
 export function createModelProfileMaterializationReceiptDigest(input: {
 	sessionId: string | undefined;
-	transcriptIdentity: string | undefined;
+	transcriptIdentity?: string;
 	previousChainEntryId?: string;
 	ownershipVersion: number;
 	previousChain: ModelProfileMaterializationChainSnapshot | undefined;
 	committedDefaultEntries: readonly string[];
 }): number | undefined {
 	if (!input.sessionId || input.sessionId.trim() === "") return undefined;
-	const transcriptIdentity = normalizeMaterializationTranscriptIdentity(input.transcriptIdentity);
-	if (!transcriptIdentity) return undefined;
+	if (!input.transcriptIdentity || input.transcriptIdentity.trim() === "") return undefined;
 	if (!Number.isSafeInteger(input.ownershipVersion) || input.ownershipVersion < 0) return undefined;
 	if (!input.previousChain) return undefined;
 	const committedDefaultEntries = normalizeModelSelectorValue(input.committedDefaultEntries);
 	if (committedDefaultEntries.length === 0) return undefined;
 	return modelProfileMaterializationReceiptDigest({
 		sessionId: input.sessionId,
-		transcriptIdentity,
+		transcriptIdentity: input.transcriptIdentity,
 		previousChainEntryId: normalizeMaterializationChainEntryId(input.previousChainEntryId),
 		previousChain: input.previousChain,
 		committedDefaultEntries,
@@ -377,7 +384,8 @@ export function withModelProfileMaterializationReceiptDigest(
 
 export function isInterruptedModelProfileMaterialization(input: {
 	sessionId: string | undefined;
-	transcriptIdentity: string | undefined;
+	transcriptIdentity?: string;
+	legacyTranscriptIdentity?: string;
 	persistedChain: ModelProfileMaterializationChainSnapshot | undefined;
 	persistedChainEntryId?: string;
 	ownership: DurableModelProfileOwnership | undefined;
@@ -385,27 +393,48 @@ export function isInterruptedModelProfileMaterialization(input: {
 	currentDefaultEntries: readonly string[];
 }): boolean {
 	if (!input.sessionId || input.sessionId.trim() === "") return false;
-	const transcriptIdentity = normalizeMaterializationTranscriptIdentity(input.transcriptIdentity);
-	if (!transcriptIdentity) return false;
+	if (!input.transcriptIdentity || input.transcriptIdentity.trim() === "") return false;
 	if (!input.persistedChain) return false;
 	const ownership = input.ownership;
 	if (ownership?.marker.kind !== "cleared") return false;
 	const currentDefaultEntries = normalizeModelSelectorValue(input.currentDefaultEntries);
 	if (currentDefaultEntries.length === 0) return false;
 	const persisted = normalizeMaterializationChain(input.persistedChain);
-	if (input.receiptDigest === undefined) return false;
-	const expectedDigest = bindModelProfileMaterializationReceiptDigest(
-		modelProfileMaterializationReceiptDigest({
-			sessionId: input.sessionId,
-			transcriptIdentity,
-			previousChainEntryId: normalizeMaterializationChainEntryId(input.persistedChainEntryId),
-			previousChain: persisted,
-			committedDefaultEntries: currentDefaultEntries,
-			ownershipVersion: ownership.version,
-		}),
-		input.receiptDigest.defaultRoleGeneration,
-	);
-	return expectedDigest === input.receiptDigest.digest;
+	const receiptDigest = input.receiptDigest;
+	if (receiptDigest === undefined) return false;
+	const digestInput = {
+		sessionId: input.sessionId,
+		transcriptIdentity: input.transcriptIdentity,
+		previousChainEntryId: normalizeMaterializationChainEntryId(input.persistedChainEntryId),
+		previousChain: persisted,
+		committedDefaultEntries: currentDefaultEntries,
+		ownershipVersion: ownership.version,
+	};
+	const matchesDigest = (version: ModelProfileMaterializationReceiptDigestVersion, transcriptIdentity: string) =>
+		bindModelProfileMaterializationReceiptDigest(
+			modelProfileMaterializationReceiptDigest({ ...digestInput, transcriptIdentity }, version),
+			receiptDigest.defaultRoleGeneration,
+		) === receiptDigest.digest;
+	// The v2 digest canonicalizes the transcript path and adds its own domain
+	// prefix.
+	if (matchesDigest("v2", input.transcriptIdentity)) return true;
+	// Legacy v1 receipts bound the caller-spelled transcript path because the old
+	// producer did not resolve the final basename. We only know the canonical
+	// name and the current caller's spelling. A different historical spelling
+	// is not stored; never guess it or relax the binding for a copied file.
+	const v1TranscriptIdentities = new Set<string>([input.transcriptIdentity]);
+	if (
+		typeof input.legacyTranscriptIdentity === "string" &&
+		input.legacyTranscriptIdentity.trim() !== "" &&
+		normalizeMaterializationTranscriptPath(input.legacyTranscriptIdentity) ===
+			normalizeMaterializationTranscriptPath(input.transcriptIdentity)
+	) {
+		v1TranscriptIdentities.add(input.legacyTranscriptIdentity);
+	}
+	for (const transcriptIdentity of v1TranscriptIdentities) {
+		if (matchesDigest("v1", transcriptIdentity)) return true;
+	}
+	return false;
 }
 
 function readDurableModelProfileDefaultEntriesFromRaw(raw: Readonly<Record<string, unknown>>): string[] {
@@ -413,35 +442,6 @@ function readDurableModelProfileDefaultEntriesFromRaw(raw: Readonly<Record<strin
 	if (typeof value === "string") return normalizeModelSelectorValue(value);
 	if (!Array.isArray(value) || !value.every(entry => typeof entry === "string")) return [];
 	return normalizeModelSelectorValue(value);
-}
-
-/** Serialize the final check and synchronous transcript append with durable settings writers. */
-export async function withMaterializationEvidence(
-	settings: ModelProfileMaterializationEvidenceSettings,
-	publish: (snapshot: Readonly<Record<string, unknown>> | undefined) => void,
-): Promise<void> {
-	const path = settings.getGlobalConfigPath();
-	if (path === null) return publish(undefined);
-	let entered = false;
-	let completed = false;
-	try {
-		await withAtomicYamlConfigTransaction(path, async ({ current }) => {
-			entered = true;
-			publish(current);
-			completed = true;
-		});
-	} catch (error) {
-		// Never downgrade a transcript failure (including an aggregate with a release error).
-		if (entered && !completed) throw error;
-		// Unavailable evidence skips optional recovery. A release error after publication
-		// must not roll back an adopted session or retry its already committed append.
-		logger.warn(
-			completed
-				? "Could not release profile recovery lock"
-				: "Skipping profile recovery: durable evidence unavailable",
-			{ error },
-		);
-	}
 }
 
 /**
@@ -457,6 +457,7 @@ export function isCurrentInterruptedModelProfileMaterialization(input: {
 	durableSnapshot: Readonly<Record<string, unknown>> | undefined;
 	sessionId: string | undefined;
 	transcriptIdentity: string | undefined;
+	legacyTranscriptIdentity?: string;
 	persistedChain: ModelProfileMaterializationChainSnapshot | undefined;
 	persistedChainEntryId?: string;
 	currentDefaultEntries: readonly string[];
@@ -486,6 +487,7 @@ export function isCurrentInterruptedModelProfileMaterialization(input: {
 		return isInterruptedModelProfileMaterialization({
 			sessionId: input.sessionId,
 			transcriptIdentity: input.transcriptIdentity,
+			legacyTranscriptIdentity: input.legacyTranscriptIdentity,
 			persistedChain: input.persistedChain,
 			persistedChainEntryId: input.persistedChainEntryId,
 			ownership,
@@ -499,6 +501,7 @@ export function isCurrentInterruptedModelProfileMaterialization(input: {
 	return isInterruptedModelProfileMaterialization({
 		sessionId: input.sessionId,
 		transcriptIdentity: input.transcriptIdentity,
+		legacyTranscriptIdentity: input.legacyTranscriptIdentity,
 		persistedChain: input.persistedChain,
 		persistedChainEntryId: input.persistedChainEntryId,
 		ownership: readDurableModelProfileOwnership(settings),
@@ -689,11 +692,13 @@ export class ModelProfileApplyCommittedError extends Error {
 
 	constructor(
 		readonly profileName: string,
-		readonly committedVersion: number,
+		readonly committedVersion: number | undefined,
 		cause: unknown,
 	) {
 		super(
-			`Model-profile ownership for "${profileName}" was durably committed at version ${committedVersion}, but could not be applied. The requesting session is fail-closed; the durable version was not compensated.`,
+			committedVersion === undefined
+				? `The session default for "${profileName}" was committed but could not be fully applied. The requesting session is fail-closed.`
+				: `Model-profile ownership for "${profileName}" was durably committed at version ${committedVersion}, but could not be applied. The requesting session is fail-closed; the durable version was not compensated.`,
 			{ cause },
 		);
 		this.name = "ModelProfileApplyCommittedError";

@@ -232,6 +232,13 @@ export declare class NotificationServer {
    */
   onConnectionClose(callback: (err: null | Error, connectionId: string) => void): void
   /**
+   * Configure provider credentials accepted as server-side proof of provider
+   * provenance for human-blocked ask replies. May be called before or after
+   * [`Self::start`]; replacing credentials clears provenance on connections
+   * attested with a removed credential.
+   */
+  configureProviderHumanReplyCredentials(credentials: Array<string>): void
+  /**
    * Bind the loopback endpoint and start serving. Resolves with the bound
    * endpoint info once the socket is bound.
    *
@@ -555,11 +562,20 @@ export declare class RecoveryFsRoot {
   /** Create one managed artifact with the managed-storage size bound. */
   createManaged(relativePath: string, data: Uint8Array): RecoveryFsResult
   /**
+   * Publish one immutable artifact leaf directly beneath this retained root.
+   * The bytes are written and synced in an anonymous `O_TMPFILE` inode and
+   * then linked no-replace through a pinned procfs fd, so an interrupted
+   * write never leaves a named staging file behind.
+   */
+  publishImmutableArtifact(name: string, data: Uint8Array): RecoveryFsResult
+  /**
    * Atomically replace one exact regular file with a newly written managed
    * artifact. The destination must retain the supplied identity throughout
    * authorization.
    */
   replaceManaged(relativePath: string, data: Uint8Array, expectedDev: string, expectedIno: string, expectedSize: string, expectedMtimeNs: string, expectedCtimeNs: string, expectedSha256: string): RecoveryFsResult
+  /** Exchange a fixed-width owner-only control leaf without a link fallback. */
+  replaceManagedAtomicOwnerOnly(relativePath: string, data: Uint8Array, expectedDev: string, expectedIno: string, expectedSize: string, expectedMtimeNs: string, expectedCtimeNs: string, expectedSha256: string): RecoveryFsResult
   /**
    * Synchronously append one record to an exact retained managed file without
    * replacing its inode or creating recovery copies.
@@ -578,6 +594,13 @@ export declare class RecoveryFsRoot {
    * rename, and the move is rolled back on a mismatch.
    */
   renameManagedFileNoReplace(sourceRelativePath: string, destinationRelativePath: string, expectedDev: string, expectedIno: string, expectedSize: string, expectedMtimeNs: string, expectedCtimeNs: string, expectedSha256: string): RecoveryFsPublishResult
+  /** Issue a direct-child control file without ever creating a second link. */
+  renameManagedFileAtomicNoReplace(sourceRelativePath: string, destinationRelativePath: string, expectedDev: string, expectedIno: string, expectedSize: string, expectedMtimeNs: string, expectedCtimeNs: string, expectedSha256: string): RecoveryFsPublishResult
+  /**
+   * Retain the descriptor before queueing so a later close cannot revoke
+   * this move or block on its hashing, rename, and durability checks.
+   */
+  renameManagedFileNoReplaceAsync(sourceRelativePath: string, destinationRelativePath: string, expectedDev: string, expectedIno: string, expectedSize: string, expectedMtimeNs: string, expectedCtimeNs: string, expectedSha256: string): Promise<RecoveryFsPublishResult>
   /** Snapshot a managed directory tree entirely through the retained root. */
   snapshotManagedTree(relativePath: string): NativeDirectoryTreeResult
   /**
@@ -585,6 +608,8 @@ export declare class RecoveryFsRoot {
    * authority.
    */
   renameManagedTreeNoReplace(sourceRelativePath: string, destinationRelativePath: string, expected: NativeDirectoryTreeSnapshot): RecoveryFsPublishResult
+  /** Issue a managed tree without exposing a temporary destination directory. */
+  renameManagedTreeAtomicNoReplace(sourceRelativePath: string, destinationRelativePath: string, expected: NativeDirectoryTreeSnapshot): RecoveryFsPublishResult
   /** Remove an exact managed directory tree through retained authority. */
   removeManagedTree(relativePath: string, expected: NativeDirectoryTreeSnapshot): RecoveryFsRetainedCleanupResult
   /**
@@ -687,13 +712,22 @@ export declare class TtyWriter {
 export declare function __gjcInstallTokioRuntime(): void
 
 /**
+ * Confined filesystem capability sentinel.
+ *
+ * The loader and embedder require this sentinel so a same-version artifact
+ * whose confined writes publish without the exclusive or exchange rename
+ * fails closed.
+ */
+export declare function __piNativesConfinedFsV1(): void
+
+/**
  * Publish-result wire-contract sentinel.
  *
  * The loader requires this in addition to the release sentinel, so a
- * same-version modern artifact built before the retained-publish contract
- * cannot be selected over a compatible baseline.
+ * same-version addon cannot rename a file before the caller discovers that
+ * it ignores the expected source or lacks a terminal replacement receipt.
  */
-export declare function __piNativesPublishOutcomeV1(): void
+export declare function __piNativesPublishOutcomeV3(): void
 
 /**
  * Distinguishes mark-before-remove pruning from the same-signature one-pass
@@ -719,7 +753,7 @@ export declare function __piNativesTwoPassPruneV1(): void
  * `packages/natives/native/index.js` (which derives the name from
  * `package.json#version`).
  */
-export declare function __piNativesV0_24_0(): void
+export declare function __piNativesV0_24_1(): void
 
 /**
  * Apply conservative pre-execution rewrites to a bash command.
@@ -1081,33 +1115,48 @@ export declare function confinedOpenRead(root: string, rootId: string, relative:
 
 /**
  * Kill every process of the current user that runs under a confined-shell
- * profile granting `inside` but not `outside`, and return how many were
- * signalled.
+ * profile granting `inside` but not `outside`, and return how many
+ * distinct processes were signalled.
+ *
+ * On macOS each match is sent `SIGKILL` bound to the incarnation whose profile
+ * was checked (its pid and pid version). Where that primitive is unavailable,
+ * the call fails with an `Unsupported` error when a matching process exists
+ * and signals nothing.
+ *
+ * The calling process is always excluded from the sweep and must run outside
+ * the target profile; a caller that matches the target profile is left alive.
  *
  * `inside` is an existing directory only the profile grants (the container's
  * home) and `outside` an existing directory the profile denies but an
  * unsandboxed process may read (the directory that holds the container). Both
- * must be canonical. A process is checked again immediately before its
- * `SIGKILL`, and the scan repeats until a pass finds none, so children forked
- * during the sweep are caught too. Other platforms have no confined shell and
- * return zero.
+ * must be canonical. The scan repeats until a pass finds none, so children
+ * forked during the sweep are caught too. Other platforms have no confined
+ * shell and return zero.
  */
 export declare function confinedSandboxKill(inside: string, outside: string): number
 
 /**
  * Remove the file `relative` beneath `root` through the pinned parent
  * descriptor.
+ *
+ * A symlink at a parent component fails the operation. A symlink at the final
+ * component is removed itself and never followed, so its target, inside the
+ * root or not, is left untouched.
  */
 export declare function confinedUnlink(root: string, rootId: string, relative: string): void
 
 /**
  * Atomically replace or create `relative` beneath `root` with `data`.
  *
- * The bytes are staged in an exclusively created sibling temp file opened
- * through the pinned parent descriptor, synced, and published with
- * `renameat` against that same descriptor. An existing target keeps its
- * mode. A symlinked, hard-linked, or non-regular target is rejected. Missing
- * parent directories are created only when `create_parents` is set.
+ * The bytes are staged through the pinned parent descriptor, synced, and
+ * renamed into place through that same descriptor. A new file is staged
+ * beside its final name; a replacement is staged in an owner-only directory
+ * there, and keeps the target's mode, ownership, and ACL. A symlinked,
+ * hard-linked, or non-regular target is rejected. Missing parent directories
+ * are created only when `create_parents` is set. A destination that another
+ * process created or replaced while the bytes were staged is kept, and the
+ * call fails. That is checked immediately before the rename; a save that lands
+ * in between is overwritten, as with ordinary user-file writes.
  */
 export declare function confinedWriteFileAtomic(root: string, rootId: string, relative: string, data: Buffer, createParents: boolean): void
 
@@ -1342,14 +1391,24 @@ export declare function encodeSixel(bytes: Uint8Array, targetWidthPx: number, ta
 export declare function exactRemoveDirectoryTree(path: string, snapshot: NativeDirectoryTreeSnapshot, parentIdentity?: NativeDirectoryParentIdentity | undefined | null, detachOnly?: boolean | undefined | null): NativeExactUnlinkResult
 
 /**
+ * Unix exact replacement requiring predecessor ctime and owner-only security
+ * on the destination parent and locked predecessor immediately before
+ * exchange.
+ */
+export declare function exactReplaceOwnerOnlyPath(sourcePath: string, destinationPath: string, expectedSource: NativeExactFileIdentity, expectedDestination: NativeExactFileIdentity): NativeExactUnlinkResult
+
+/**
  * Atomically replace a staged regular file only after validating the exact
  * staged source and expected destination.
  *
  * Both identities must describe regular files in the same retained parent, not
  * directories or detach-only requests. Publication uses an atomic namespace
  * exchange so a substituted source or destination is never overwritten.
+ * `transientRetryLimit` bounds retries of the pre-mutation Windows destination
+ * open (default 29 retries). Passing `0` performs one open attempt without
+ * waiting.
  */
-export declare function exactReplacePath(sourcePath: string, destinationPath: string, expectedSource: NativeExactFileIdentity, expectedDestination: NativeExactFileIdentity): NativeExactUnlinkResult
+export declare function exactReplacePath(sourcePath: string, destinationPath: string, expectedSource: NativeExactFileIdentity, expectedDestination: NativeExactFileIdentity, transientRetryLimit?: number | undefined | null): NativeExactUnlinkResult
 
 /**
  * Atomically replace an in-place executable (or other running-process
@@ -1450,6 +1509,21 @@ export declare function exactUnlinkDirectDetached(path: string, identity: Native
  * unlink protocol.
  */
 export declare function exactUnlinkOpenFile(path: string, callerFd: number, quarantineName: string): NativeExactUnlinkResult
+
+/**
+ * Quarantine and scrub one regular, single-link payload in its original
+ * parent, preserving the original inode as durable zero-byte proof.
+ *
+ * This never uses the exchange placeholder protocol. The caller must bind the
+ * parent, link count, byte hash and ctime; aliases, missing parent evidence,
+ * unbound metadata or filesystems without no-replace rename fail closed. When
+ * `path` already names the quarantine entry (same basename), the caller must
+ * supply a newly captured exact identity including the detached file's ctime;
+ * that generation and hash are revalidated before an authorized zero-byte
+ * payload may complete or any nonempty payload is scrubbed. Named Windows data
+ * streams and stream-specifying paths fail closed before mutation.
+ */
+export declare function exactUnlinkRetained(path: string, identity: NativeExactFileIdentity): NativeExactUnlinkResult
 
 /**
  * Execute a brush shell command.
@@ -1603,8 +1677,9 @@ export declare enum FileType {
  * Waits at most `timeout_ms` for another holder. This is the inode-level fence
  * shared by plain transcript appends and [`exact_replace_path`]'s destination
  * lock, independent of any per-home lock namespace. Returns `""` on success,
- * `"busy"` when the wait ran out, `"io_error"` for any other failure, or
- * `"unsupported"` on platforms with no advisory flock.
+ * `"busy"` when the wait ran out, `"ENOLCK"` if lock resources remain
+ * unavailable after up to two short retries, `"io_error"` for other failures,
+ * or `"unsupported"` on platforms with no advisory flock.
  */
 export declare function flockExclusiveFd(fd: number, timeoutMs: number): string
 
@@ -2528,15 +2603,24 @@ export interface NativeExactFileIdentity {
   requireHardLink?: boolean
   /** Best-effort Unix cleanup of receipt-free append locks after scrubbing. */
   reclaimLock?: boolean
+  /**
+   * Retire an owner-only publication through an exclusive private directory
+   * without requiring rename flags. Requires a complete single-link receipt.
+   */
+  retirePublication?: boolean
 }
 
 /** Typed result of an identity-bound regular-file deletion or directory detach. */
 export interface NativeExactUnlinkResult {
+  /** Terminal generation of a verified replacement, after staging cleanup. */
+  identity?: RecoveryFsIdentity
   ok: boolean
   code?: string
   /**
-   * True only when retained directory payloads were descriptor-scrubbed and
-   * every file plus containing directory namespace was fsynced before return.
+   * True only when every retained directory payload or retained regular-file
+   * payload was descriptor-scrubbed to zero bytes (or already matched an
+   * authorized zero-byte identity) and every retained file plus containing
+   * directory namespace was fsynced before return.
    */
   payloadDurable?: boolean
   /**
@@ -2586,6 +2670,7 @@ export interface NativeExactUnlinkResult {
 /** Dedicated result for an atomic no-replace namespace publication. */
 export interface NativeNoReplaceResult {
   ok: boolean
+  identity?: RecoveryFsIdentity
   code?: string
   mutationState: string
   durabilityState: string
@@ -2804,6 +2889,17 @@ export interface NotificationEndpoint {
  * other platform returns a durable unsupported-platform result.
  */
 export declare function openRecoveryFsRoot(path: string): RecoveryFsRoot
+
+/**
+ * Open a managed root whose descriptor matches the captured directory
+ * identity.
+ *
+ * When `require_owner_only` is set, the root must also be owner-only. Check
+ * before touching the recovery sidecar. Callers clear `require_owner_only`
+ * only for a configured root that managed storage deliberately leaves at its
+ * own mode.
+ */
+export declare function openRecoveryFsRootExpected(path: string, expectedDev: string, expectedIno: string, requireOwnerOnly: boolean): RecoveryFsRoot
 
 /** Parsed Kitty keyboard protocol sequence result for a Kitty input sequence. */
 export interface ParsedKittyResult {
@@ -3068,6 +3164,18 @@ export interface PtyStartOptions {
 export declare function ptyTimeoutCount(): bigint
 
 /**
+ * Synchronous variant for publication paths that must complete before
+ * returning.
+ */
+export declare function publishLinkedFileNoReplace(sourcePath: string, destinationPath: string, expected: NativeExactFileIdentity): NativeNoReplaceResult
+
+/**
+ * Publish closed staging and return authority for the final single-link
+ * generation. The caller remains responsible for syncing the parent directory.
+ */
+export declare function publishLinkedFileNoReplaceAsync(sourcePath: string, destinationPath: string, expected: NativeExactFileIdentity): Promise<NativeNoReplaceResult>
+
+/**
  * Write a content-addressed resident-cache blob under `dir` with owner-only
  * `0600` permissions and `O_NOFOLLOW`, or verify an existing `EEXIST` blob in
  * place without copying bytes back into JavaScript.
@@ -3238,8 +3346,11 @@ export declare function renameNoReplacePath(sourcePath: string, destinationPath:
  * pool thread instead of the agent's event loop: await timeouts, sibling
  * subagents, and watchdogs keep running, and a hung publication degrades to
  * one unresolved receipt rather than a frozen process.
+ * When requested, success requires a terminal single-link regular file
+ * identity. An expected source binds the worker to the caller's single-link
+ * generation, independently of whether a terminal identity is requested.
  */
-export declare function renameNoReplacePathAsync(sourcePath: string, destinationPath: string): Promise<NativeNoReplaceResult>
+export declare function renameNoReplacePathAsync(sourcePath: string, destinationPath: string, captureIdentity?: boolean | undefined | null, expectedSource?: NativeExactFileIdentity | undefined | null): Promise<NativeNoReplaceResult>
 
 /**
  * Render Mermaid diagram text (flowchart, state, sequence, class, ER, or
@@ -3278,6 +3389,11 @@ export interface ReplyEvent {
   idempotencyKey?: string
   /** One-shot receipt binding this callback to the atomically claimed reply. */
   replyReceiptId: string
+  /**
+   * True only when the claiming connection supplied server-verified provider
+   * provenance for human-blocked replies.
+   */
+  providerHumanReply: boolean
 }
 
 /**
@@ -3611,6 +3727,12 @@ export interface WindowsJobMemoryProbeResult {
  * expansions.
  */
 export declare function windowsOrdinalCaseFold(value: string): string
+
+/**
+ * Read-only proof for a retained Windows file or directory. A zero-length
+ * default stream alone cannot establish that there is no remaining payload.
+ */
+export declare function windowsPayloadAbsentExpected(path: string, dev: bigint, ino: bigint, directory: boolean): boolean
 
 /** Profiling results returned to JavaScript. */
 export interface WorkProfile {

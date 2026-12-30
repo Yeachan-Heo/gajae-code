@@ -7,7 +7,11 @@ import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { Terminal } from "@xterm/headless";
 import type { FileSink } from "bun";
 import { initTheme } from "../src/modes/theme/theme";
+import { getBrokerIdentityKey } from "../src/sdk/broker/identity";
+import { SpawnAuthorityStore } from "../src/sdk/broker/spawn-authority";
 import { getSecureLocalAuthority } from "../src/sdk/secure-local-authority";
+import { type SpawnRelationV1, spawnRelationId } from "../src/sdk/subsession-relation";
+import { SessionManager } from "../src/session/session-manager";
 import { claimSessionOwner, SessionOwnershipTestHooks } from "../src/session/session-ownership";
 import { createFixtureBrokerEnvironment } from "./helpers/fixture-broker-cleanup";
 import { type ProductionSdkHost, startProductionSdkHost } from "./helpers/sdk-production-host";
@@ -155,7 +159,6 @@ function installDeterministicProvider(host: ProductionSdkHost): { calls: () => n
 		agent: { streamFn: unknown };
 	};
 	if (!session.model) throw new Error("Host session has no model to pin to the deterministic provider");
-	Object.defineProperty(session.model, "api", { value: "attach-pty-fixture", configurable: true });
 	session.agent.streamFn = mock.stream;
 	return { calls: () => calls };
 }
@@ -171,6 +174,68 @@ function seedTranscript(host: ProductionSdkHost, count: number): void {
 			timestamp: index + 1,
 		});
 	}
+}
+
+async function enrollHostedChild(root: string, sessionId: string): Promise<void> {
+	const agentDir = path.join(root, ".gjc", "agent");
+	const stateRoot = path.join(root, ".gjc", "state");
+	fs.mkdirSync(stateRoot, { recursive: true });
+	const canonicalRoot = fs.realpathSync(root);
+	const canonicalStateRoot = fs.realpathSync(stateRoot);
+	const store = new SpawnAuthorityStore(agentDir, await getBrokerIdentityKey(agentDir));
+	await store.open();
+	const lifecycleIdentity = `attach-pty-hosted-child:${sessionId}`;
+	const parentSessionId = "attach-pty-parent";
+	const joined = await store.claimOrJoin(lifecycleIdentity, "a".repeat(64), "b".repeat(64), parentSessionId);
+	if (joined.kind !== "owner") throw new Error(`Fixture hosted-child claim was not owned: ${joined.kind}`);
+	const now = Date.now();
+	const relation: SpawnRelationV1 = {
+		version: 1,
+		relationId: spawnRelationId(lifecycleIdentity),
+		parentSessionId,
+		rootSessionId: parentSessionId,
+		childSessionId: sessionId,
+		createdAt: now,
+		workspace: { cwd: canonicalRoot, worktreeRoot: null },
+	};
+	const started = await store.persistTransition(lifecycleIdentity, {
+		claimId: joined.claim.claimId,
+		from: "prepared",
+		to: "substrate_starting",
+		childId: sessionId,
+		launchCwd: canonicalRoot,
+	});
+	await store.persistTransition(lifecycleIdentity, {
+		claimId: started.claim.claimId,
+		from: "substrate_starting",
+		to: "authority_active",
+		childId: sessionId,
+		authority: {
+			version: 1,
+			authorityId: "attach-pty-authority",
+			claimId: started.claim.claimId,
+			childId: sessionId,
+			ownerSessionId: parentSessionId,
+			ownerKind: "parent",
+			ownerEndpointGeneration: 1,
+			ownerPid: process.pid,
+			ownerIncarnation: `attach-pty-parent-${process.pid}`,
+			ownerCwd: canonicalRoot,
+			ownerStateRoot: canonicalStateRoot,
+			lifecycleIdentity,
+			substrateKind: "headless",
+			providerIdentity: "attach-pty-fixture",
+			pid: process.pid,
+			processIncarnation: `attach-pty-child-${process.pid}`,
+			endpointCwd: canonicalRoot,
+			endpointStateRoot: canonicalStateRoot,
+			endpointStateRootIdentity: canonicalStateRoot,
+			closeState: "active",
+			relation,
+			createdAt: now,
+			updatedAt: now,
+		},
+	});
 }
 
 beforeAll(() => initTheme());
@@ -191,7 +256,14 @@ describe.skipIf(!enabled)("gjc attach two-PTY integration", () => {
 		const priorOpenAiKey = process.env.OPENAI_API_KEY;
 		process.env.OPENAI_API_KEY = "fixture-key";
 		await getSecureLocalAuthority(agentDir);
-		const host = await startProductionSdkHost(root, { sessionWiredNotificationsHost: true });
+		const sessionManager = SessionManager.inMemory(root);
+		const enrolledSessionId = sessionManager.getSessionId();
+		await enrollHostedChild(root, enrolledSessionId);
+		const host = await startProductionSdkHost(root, {
+			sessionManager,
+			sessionWiredNotificationsHost: true,
+		});
+		expect(host.sessionId).toBe(enrolledSessionId);
 		const provider = installDeterministicProvider(host);
 		seedTranscript(host, 30);
 		const env = attachEnv(root, agentDir);

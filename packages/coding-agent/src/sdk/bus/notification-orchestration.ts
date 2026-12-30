@@ -319,6 +319,8 @@ export interface NotificationRuntimeController {
 	clearBlockedRuntime(): Promise<unknown>;
 	/** Headless callers with no session return undefined; session adapters return the full result. */
 	reconcileCurrentSession(): Promise<NotificationSessionReconcileResult | undefined>;
+	/** Refresh the active endpoint's accepted provider reply credentials before daemon reconnect. */
+	syncProviderReplyCredentials?(): Promise<void> | void;
 }
 
 export interface TelegramPostCommitActivation {
@@ -438,6 +440,7 @@ async function restoreBlockedConfiguration(input: {
 		};
 	};
 	try {
+		await input.activation.controller.syncProviderReplyCredentials?.();
 		reconnect = await input.activation.reconnect();
 		if (reconnect === "blocked_identity") {
 			if ((await input.activation.controller.enterBlockedRuntime()) === false) {
@@ -465,6 +468,7 @@ async function reconcileCommittedTelegramConfigurationUnsafe(input: {
 	activation: TelegramPostCommitActivation;
 	inactiveMarkerToClear?: TelegramActivationMarker;
 }): Promise<PostCommitTelegramActivationResult> {
+	await input.activation.controller.syncProviderReplyCredentials?.();
 	const reconnect = await input.activation.reconnect();
 	if (reconnect === "blocked_identity") {
 		if ((await input.activation.controller.enterBlockedRuntime()) === false) {
@@ -657,6 +661,8 @@ export type NotificationProviderConfigurationMutation =
 	| SlackProviderConfigurationMutation;
 
 export interface NotificationProviderRuntimeAuthority {
+	/** Update the active endpoint's accepted provider reply credentials from current config. */
+	syncProviderReplyCredentials?(): Promise<void> | void;
 	activate(provider: NotificationProvider): Promise<void>;
 	deactivate(provider: NotificationProvider): Promise<void>;
 }
@@ -764,6 +770,12 @@ export async function mutateNotificationProvider(input: {
 	} catch {
 		return { status: "commit_failed" };
 	}
+	let syncFailed = false;
+	try {
+		await input.runtime?.syncProviderReplyCredentials?.();
+	} catch {
+		syncFailed = true;
+	}
 	let observerFailed = false;
 	try {
 		await input.notifyConfigChanged?.();
@@ -774,12 +786,16 @@ export async function mutateNotificationProvider(input: {
 	try {
 		if (activate || desiredEnabled === true) {
 			await input.runtime.activate(provider);
-			return { status: "activated", receipt, observerFailed };
+			return syncFailed
+				? { status: "activation_failed", receipt, observerFailed }
+				: { status: "activated", receipt, observerFailed };
 		}
 		if (desiredEnabled === false) {
 			await input.runtime.deactivate(provider);
 		}
-		return { status: "saved", receipt, observerFailed };
+		return syncFailed
+			? { status: "deactivation_failed", receipt, observerFailed }
+			: { status: "saved", receipt, observerFailed };
 	} catch {
 		return {
 			status: activate || desiredEnabled === true ? "activation_failed" : "deactivation_failed",
@@ -843,6 +859,12 @@ export async function removeNotificationProvider(input: {
 	} catch {
 		return { status: input.provider === "telegram" ? "commit_failed_after_teardown" : "commit_failed" };
 	}
+	let syncFailed = false;
+	try {
+		await input.runtime.syncProviderReplyCredentials?.();
+	} catch {
+		syncFailed = true;
+	}
 	let observerFailed = false;
 	try {
 		await input.notifyConfigChanged?.();
@@ -856,6 +878,7 @@ export async function removeNotificationProvider(input: {
 			return { status: "deactivation_failed", receipt, observerFailed };
 		}
 	}
+	if (syncFailed) return { status: "deactivation_failed", receipt, observerFailed };
 	return { status: "removed", receipt, observerFailed };
 }
 
@@ -890,6 +913,12 @@ export async function setGlobalNotificationsEnabled(input: {
 	} catch {
 		return { status: "commit_failed" };
 	}
+	let syncFailed = false;
+	try {
+		await input.runtime?.syncProviderReplyCredentials?.();
+	} catch {
+		syncFailed = true;
+	}
 	let observerFailed = false;
 	try {
 		await input.notifyConfigChanged?.();
@@ -909,6 +938,9 @@ export async function setGlobalNotificationsEnabled(input: {
 				failed.push(provider);
 			}
 		}
+		if (syncFailed)
+			for (const provider of ["telegram", "discord", "slack"] as const)
+				if (!failed.includes(provider)) failed.push(provider);
 		return failed.length === 0
 			? { status: "saved", receipt, observerFailed }
 			: { status: "global_activation_partial", receipt, failed, observerFailed };
@@ -920,6 +952,9 @@ export async function setGlobalNotificationsEnabled(input: {
 			failed.push(provider);
 		}
 	}
+	if (syncFailed)
+		for (const provider of ["telegram", "discord", "slack"] as const)
+			if (!failed.includes(provider)) failed.push(provider);
 	return failed.length === 0
 		? { status: "saved", receipt, observerFailed }
 		: { status: "global_deactivation_partial", receipt, failed, observerFailed };

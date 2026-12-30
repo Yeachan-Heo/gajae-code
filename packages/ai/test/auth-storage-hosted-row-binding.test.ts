@@ -56,4 +56,33 @@ describe("AuthStorage effective hosted credential row", () => {
 			);
 		});
 	});
+
+	test("drops a cached resolution after the session switches credentials", async () => {
+		const storage = await createStorage();
+		const oauth = (suffix: string) => ({
+			type: "oauth" as const,
+			access: `access-${suffix}`,
+			refresh: `refresh-${suffix}`,
+			expires: Date.now() + 60 * 60_000,
+			email: `${suffix}@example.test`,
+		});
+		await storage.set("anthropic", [oauth("first"), oauth("second")]);
+		storage.switchSessionCredential("anthropic", "parent-session", {
+			kind: "email",
+			value: "first@example.test",
+		});
+		const resolved = await storage.getApiKeyWithCredentialRowId("anthropic", "parent-session");
+		expect(resolved.apiKey).toBe("access-first");
+		const firstRow = storage.getEffectivePersistedCredentialRowId("anthropic", "parent-session");
+		expect(firstRow).toBe(resolved.credentialRowId);
+
+		storage.switchSessionCredential("anthropic", "parent-session", {
+			kind: "email",
+			value: "second@example.test",
+		});
+		const secondRow = storage.getEffectivePersistedCredentialRowId("anthropic", "parent-session");
+		expect(secondRow).toBeDefined();
+		expect(secondRow).not.toBe(firstRow);
+		expect(secondRow).toBe(storage.getSessionCredentialRowId("anthropic", "parent-session"));
+	});
 });

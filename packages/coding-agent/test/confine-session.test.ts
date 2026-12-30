@@ -10,6 +10,7 @@ import { Settings } from "../src/config/settings";
 import type { SettingPath } from "../src/config/settings-schema";
 import { executeBash } from "../src/exec/bash-executor";
 import {
+	CONFINE_DOTENV_AUTOLOAD_ERROR,
 	CONFINE_UNSUPPORTED_PLATFORM_ERROR,
 	confineBunConfigRefusal,
 	confineStorageLaunchRefusal,
@@ -39,6 +40,57 @@ import { confinedDirectoryTree } from "../src/tools/confine-walk";
 import { confinedStorageRefusal } from "../src/tools/workspace-confine";
 
 const confineLaunchAvailable = isConfinementSupported() && sandboxExecAvailable();
+
+/** The executable source entrypoints gjc ships; each starts Bun through its shebang. */
+const SHIPPED_SOURCE_ENTRYPOINTS = [
+	path.resolve(import.meta.dir, "../bin/gjc.js"),
+	path.resolve(import.meta.dir, "../bin/gajaessi.js"),
+	path.resolve(import.meta.dir, "../src/cli.ts"),
+	path.resolve(import.meta.dir, "../../gajae-code/bin/gjc.js"),
+	path.resolve(import.meta.dir, "../../gajae-code/bin/gajaessi.js"),
+];
+
+/**
+ * An isolated home, agent directory, and `PATH` whose `bun` is this test's runtime, for
+ * running a shipped entrypoint through its shebang from a workspace under `root`.
+ */
+async function entrypointLaunchEnv(root: string): Promise<{ cwd: string; env: Record<string, string | undefined> }> {
+	const cwd = path.join(root, "workspace");
+	const home = path.join(root, "home");
+	const agentDir = path.join(root, "agent");
+	const binDir = path.join(root, "bin");
+	for (const dir of [cwd, home, agentDir, binDir]) await fs.mkdir(dir);
+	await fs.symlink(process.execPath, path.join(binDir, "bun"));
+	return {
+		cwd,
+		env: {
+			...process.env,
+			PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+			HOME: home,
+			USERPROFILE: home,
+			XDG_CONFIG_HOME: path.join(root, "xdg"),
+			XDG_DATA_HOME: path.join(root, "xdg"),
+			PI_CODING_AGENT_DIR: agentDir,
+			PI_NO_TITLE: "1",
+			NO_COLOR: "1",
+		},
+	};
+}
+
+async function runEntrypoint(
+	entry: string,
+	args: readonly string[],
+	cwd: string,
+	env: Record<string, string | undefined>,
+): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+	const proc = Bun.spawn([entry, ...args], { cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe", env });
+	const [stdout, stderr, exitCode] = await Promise.all([
+		new Response(proc.stdout).text(),
+		new Response(proc.stderr).text(),
+		proc.exited,
+	]);
+	return { stdout, stderr, exitCode };
+}
 
 function writeTranscript(file: string, id: string, cwd: string, confined: boolean, padding = ""): void {
 	const header = {
@@ -148,6 +200,26 @@ describe("--confine CLI launch", () => {
 	}, 30_000);
 
 	it.skipIf(!confineLaunchAvailable)(
+		"rejects --export, and names the reason a prompt file is refused",
+		async () => {
+			const exported = await launchConfined(["--export", "session.jsonl"]);
+			expect(exported.exitCode).toBe(1);
+			expect(exported.stderr).toContain("--confine cannot be combined with --export");
+			expect(exported.cwdEntries).toEqual([]);
+
+			const refused = await launchConfined(
+				["-p", "--system-prompt", "link.md", "hi"],
+				{},
+				{ "link.md": "/etc/hosts" },
+			);
+			expect(refused.exitCode).toBe(1);
+			expect(refused.stderr).toContain("confined session root");
+			expect(refused.stdout).toBe("");
+		},
+		60_000,
+	);
+
+	it.skipIf(!confineLaunchAvailable)(
 		"rejects --mode acp before any session exists",
 		async () => {
 			const { stdout, stderr, exitCode, cwdEntries, sessionsCreated } = await launchConfined(["--mode", "acp"]);
@@ -181,35 +253,16 @@ describe("--confine CLI launch", () => {
 		"does not execute a root bunfig preload when a shipped source entrypoint refuses --confine",
 		async () => {
 			const root = await fs.mkdtemp(path.join(os.tmpdir(), "confine-source-preload-"));
-			const cwd = path.join(root, "workspace");
-			const home = path.join(root, "home");
-			const agentDir = path.join(root, "agent");
-			const binDir = path.join(root, "bin");
 			const marker = path.join(root, "preload-ran");
 			try {
-				await fs.mkdir(cwd);
-				await fs.mkdir(home);
-				await fs.mkdir(agentDir);
-				await fs.mkdir(binDir);
-				await fs.symlink(process.execPath, path.join(binDir, "bun"));
+				const { cwd, env } = await entrypointLaunchEnv(root);
 				await fs.writeFile(
 					path.join(cwd, "preload.ts"),
 					`import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(marker)}, "ran");\n`,
 				);
 				await fs.writeFile(path.join(cwd, "bunfig.toml"), 'preload = ["./preload.ts"]\n');
-				const env = {
-					...process.env,
-					PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
-					HOME: home,
-					USERPROFILE: home,
-					XDG_CONFIG_HOME: path.join(root, "xdg"),
-					XDG_DATA_HOME: path.join(root, "xdg"),
-					PI_CODING_AGENT_DIR: agentDir,
-					PI_NO_TITLE: "1",
-					NO_COLOR: "1",
-				};
 				// Control: plain Bun in this root does run the preload.
-				const control = Bun.spawn([path.join(binDir, "bun"), "-e", "0"], {
+				const control = Bun.spawn([path.join(root, "bin", "bun"), "-e", "0"], {
 					cwd,
 					stdout: "pipe",
 					stderr: "pipe",
@@ -219,26 +272,8 @@ describe("--confine CLI launch", () => {
 				expect(await fs.readFile(marker, "utf8")).toBe("ran");
 				await fs.rm(marker);
 
-				const entries = [
-					path.resolve(import.meta.dir, "../bin/gjc.js"),
-					path.resolve(import.meta.dir, "../bin/gajaessi.js"),
-					path.resolve(import.meta.dir, "../src/cli.ts"),
-					path.resolve(import.meta.dir, "../../gajae-code/bin/gjc.js"),
-					path.resolve(import.meta.dir, "../../gajae-code/bin/gajaessi.js"),
-				];
-				for (const entry of entries) {
-					const proc = Bun.spawn([entry, "--confine", "-p", "hello"], {
-						cwd,
-						stdin: "ignore",
-						stdout: "pipe",
-						stderr: "pipe",
-						env,
-					});
-					const [stdout, stderr, exitCode] = await Promise.all([
-						new Response(proc.stdout).text(),
-						new Response(proc.stderr).text(),
-						proc.exited,
-					]);
+				for (const entry of SHIPPED_SOURCE_ENTRYPOINTS) {
+					const { stdout, stderr, exitCode } = await runEntrypoint(entry, ["--confine", "-p", "hello"], cwd, env);
 					expect(exitCode, `${entry}\n${stdout}\n${stderr}`).toBe(1);
 					expect(stderr).not.toBe("");
 					await expect(fs.stat(marker)).rejects.toMatchObject({ code: "ENOENT" });
@@ -248,6 +283,86 @@ describe("--confine CLI launch", () => {
 			}
 		},
 		60_000,
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"does not execute a BUN_OPTIONS preload when a shipped source entrypoint starts",
+		async () => {
+			const root = await fs.mkdtemp(path.join(os.tmpdir(), "confine-source-bun-options-"));
+			const marker = path.join(root, "bun-options-ran");
+			try {
+				const { cwd, env } = await entrypointLaunchEnv(root);
+				await fs.writeFile(
+					path.join(cwd, "preload.ts"),
+					`import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(marker)}, "ran");\n`,
+				);
+				const preloadEnv = { ...env, BUN_OPTIONS: "--preload=./preload.ts" };
+				// Control: plain Bun in this root runs the preload named by BUN_OPTIONS.
+				const control = Bun.spawn([path.join(root, "bin", "bun"), "-e", "0"], {
+					cwd,
+					stdout: "pipe",
+					stderr: "pipe",
+					env: preloadEnv,
+				});
+				expect(await control.exited).toBe(0);
+				expect(await fs.readFile(marker, "utf8")).toBe("ran");
+				await fs.rm(marker, { force: true });
+
+				for (const entry of SHIPPED_SOURCE_ENTRYPOINTS) {
+					const { stdout, stderr, exitCode } = await runEntrypoint(
+						entry,
+						["--confine", "--session-dir", "sessions", "-p", "hello"],
+						cwd,
+						preloadEnv,
+					);
+					expect(exitCode, `${entry}\n${stdout}\n${stderr}`).toBe(1);
+					expect(stderr, entry).not.toBe("");
+					if (confineLaunchAvailable) {
+						expect(stderr, entry).toContain("--confine refused: the session directory");
+					}
+					await expect(fs.stat(marker)).rejects.toMatchObject({ code: "ENOENT" });
+				}
+			} finally {
+				await fs.rm(root, { recursive: true, force: true });
+			}
+		},
+		90_000,
+	);
+
+	it.skipIf(!confineLaunchAvailable)(
+		"keeps Bun from loading the root's .env through every shipped source entrypoint",
+		async () => {
+			const dotenv = { ".env": "GJC_CONFINE_DOTENV_PROBE=planted\n" };
+			// Control: Bun run directly on the source loads the root's .env before gjc starts,
+			// and the launch is refused before a session exists.
+			const direct = await launchConfined(["--session-dir", "sessions", "-p", "hello"], dotenv);
+			expect(direct.exitCode, `${direct.stdout}\n${direct.stderr}`).toBe(1);
+			expect(direct.stderr).toBe(`${CONFINE_DOTENV_AUTOLOAD_ERROR}\n`);
+			expect(direct.cwdEntries).toEqual([".env"]);
+			expect(direct.sessionsCreated).toBe(false);
+
+			const root = await fs.mkdtemp(path.join(os.tmpdir(), "confine-source-dotenv-"));
+			try {
+				const { cwd, env } = await entrypointLaunchEnv(root);
+				await fs.writeFile(path.join(cwd, ".env"), dotenv[".env"]);
+				for (const entry of SHIPPED_SOURCE_ENTRYPOINTS) {
+					// The in-root session directory is refused later, once the session is opened, which
+					// shows the launch got past the dotenv check without Bun loading the file.
+					const { stdout, stderr, exitCode } = await runEntrypoint(
+						entry,
+						["--confine", "--session-dir", "sessions", "-p", "hello"],
+						cwd,
+						env,
+					);
+					expect(exitCode, `${entry}\n${stdout}\n${stderr}`).toBe(1);
+					expect(stderr, entry).not.toContain(CONFINE_DOTENV_AUTOLOAD_ERROR);
+					expect(stderr, entry).toContain("--confine refused: the session directory");
+				}
+			} finally {
+				await fs.rm(root, { recursive: true, force: true });
+			}
+		},
+		90_000,
 	);
 
 	it.skipIf(!confineLaunchAvailable)(
@@ -299,6 +414,27 @@ describe("--confine CLI launch", () => {
 				expect(refusal(path.join(parent, "sessions"))).toBeUndefined();
 				expect(refusal(path.join(root, ".gjc", "sessions", "x"))).toBeUndefined();
 				expect(refusal(path.join(root, ".GJC", "sessions"))).toBeUndefined();
+				// A link in `.gjc` may stay there or lead outside, but not through a name the model controls.
+				await fs.mkdir(path.join(root, ".gjc"));
+				await fs.symlink("kept", path.join(root, ".gjc", "stays"));
+				await fs.symlink("../link", path.join(root, ".gjc", "through-link"));
+				await fs.symlink(outside, path.join(root, ".gjc", "leads-out"));
+				await fs.symlink(path.join(root, "link"), path.join(parent, "to-in-root-link"));
+				await fs.symlink(`${root}/.gjc/../link`, path.join(parent, "through-gjc-dotdot"));
+				await fs.symlink(`${root}/.gjc/missing/../../link`, path.join(parent, "through-gjc-missing"));
+				expect(refusal(path.join(root, ".gjc", "stays"))).toBeUndefined();
+				expect(refusal(path.join(root, ".gjc", "leads-out"))).toBeUndefined();
+				for (const directory of [
+					path.join(root, ".gjc", "through-link"),
+					path.join(parent, "to-in-root-link"),
+					path.join(parent, "through-gjc-dotdot"),
+					path.join(parent, "through-gjc-missing"),
+				]) {
+					expect(refusal(directory), directory).toContain("through the confined directory");
+				}
+				if (process.platform === "darwin") {
+					expect(refusal(path.join(parent, "ROOT", "link"))).toContain("through the confined directory");
+				}
 				expect(refusal(root)).toContain("is inside the confined directory");
 				expect(refusal(path.join(root, "sessions", "missing"))).toContain("session directory");
 				// Written beneath the root, so the model can re-point the link.

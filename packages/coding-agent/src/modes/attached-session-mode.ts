@@ -25,6 +25,8 @@ function connectionLabel(state: AttachedSession["connectionState"]): string {
 			return "reconnecting…";
 		case "unavailable":
 			return "unavailable";
+		case "reopen_required":
+			return "reopen required";
 		case "closed":
 			return "closed";
 	}
@@ -76,6 +78,7 @@ export class AttachTerminalComponent implements Component {
 				tabs: ATTACH_HUB_TABS,
 				title: `Attach · ${clean(attached.label)}`,
 				banner: () => this.#bannerLines(),
+				compactBanner: width => this.#compactStatus(width),
 			},
 		);
 		this.#unsubscribe = attached.onChange(() => {
@@ -119,6 +122,26 @@ export class AttachTerminalComponent implements Component {
 		this.#requestRender();
 	}
 
+	#compactStatus(width: number): string {
+		const state = this.#attached.connectionState;
+		const mode = this.#attached.controlMode ? "CONTROL" : "READ-ONLY";
+		const pending = this.#attached.pendingCount;
+		const stateText = `[${connectionLabel(state)}]`;
+		const stateColor =
+			state === "attached" ? "success" : state === "reconnecting" || state === "connecting" ? "warning" : "error";
+		const modeColor = this.#attached.controlMode ? "success" : "warning";
+		const available = Math.max(1, width);
+		const full = `${stateText} ${mode} · p:pending(${pending}) x:cancel X:close c:toggle`;
+		const standard = `${stateText} ${mode} · p:pending(${pending}) x:cancel X:close`;
+		if (full.length <= available) {
+			return `${theme.fg(stateColor, stateText)} ${theme.fg(modeColor, mode)} · p:pending(${pending}) x:cancel X:close c:toggle`;
+		}
+		if (standard.length <= available) {
+			return `${theme.fg(stateColor, stateText)} ${theme.fg(modeColor, mode)} · p:pending(${pending}) x:cancel X:close`;
+		}
+		return `${theme.fg(stateColor, stateText)} ${theme.fg(modeColor, mode)} p:${pending} x:cancel X:close`;
+	}
+
 	#bannerLines(): string[] {
 		const state = this.#attached.connectionState;
 		const mode = this.#attached.controlMode ? "CONTROL" : "READ-ONLY";
@@ -134,6 +157,19 @@ export class AttachTerminalComponent implements Component {
 		if (state === "connecting") {
 			lines.push(
 				theme.fg("warning", "Session host not ready; retrying until it becomes available. Esc/Ctrl+C detaches."),
+			);
+		}
+		if (state === "reconnecting") {
+			lines.push(
+				theme.fg(
+					"warning",
+					"Session connection interrupted; retrying and refreshing the snapshot. Esc/Ctrl+C detaches.",
+				),
+			);
+		}
+		if (state === "reopen_required") {
+			lines.push(
+				theme.fg("error", "Session host changed or its hosted relation is gone; detach and run a new attach."),
 			);
 		}
 		if (this.#attached.historyGap) {
@@ -288,8 +324,10 @@ export async function runAttachedSessionTerminal(
 		try {
 			await attached.start();
 		} catch (error) {
-			if (!(error instanceof AttachedSessionError && error.code === "timeout")) throw error;
-			// The router keeps retrying in the background; keep the terminal open in its connecting state.
+			const retryingTimeout = error instanceof AttachedSessionError && error.code === "timeout";
+			const retryingSnapshot = attached.connectionState === "reconnecting";
+			if (!retryingTimeout && !retryingSnapshot) throw error;
+			// The router keeps retrying in the background; keep the terminal open in its retrying state.
 		}
 		component = new AttachTerminalComponent(
 			attached,

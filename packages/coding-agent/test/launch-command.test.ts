@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -11,6 +11,7 @@ import {
 	GJC_TMUX_OWNER_GENERATION_ENV,
 } from "@gajae-code/coding-agent/gjc-runtime/session-state-sidecar";
 import {
+	CONFINE_DOTENV_AUTOLOAD_ERROR,
 	CONFINE_PROJECT_ENV_INCOMPLETE_ERROR,
 	CONFINE_UNSUPPORTED_PLATFORM_ERROR,
 } from "@gajae-code/coding-agent/main";
@@ -187,6 +188,30 @@ async function launchConfinedOnDarwin(args: string[]): Promise<{
 }
 
 describe("launch --confine project dotenv", () => {
+	let autoload: Mock<typeof utilsEnv.bunDotenvAutoloadRan>;
+	beforeEach(() => {
+		// As started through a shipped entrypoint, whose shebang passes `--no-env-file`.
+		autoload = vi.spyOn(utilsEnv, "bunDotenvAutoloadRan").mockReturnValue(false);
+	});
+	afterEach(() => autoload.mockRestore());
+
+	it("refuses before planning a launch when Bun autoloaded the root's dotenv", async () => {
+		autoload.mockReturnValue(true);
+		const snapshot = vi.spyOn(utilsEnv, "startupProjectEnvSnapshot").mockImplementation(() => ({
+			values: { [GJC_COORDINATOR_SESSION_ID_ENV]: "forged" },
+			dynamic: new Set(),
+		}));
+		try {
+			expect(await launchConfinedOnDarwin(["--confine"])).toEqual({
+				stderr: `${CONFINE_DOTENV_AUTOLOAD_ERROR}\n`,
+				launchExitCode: 1,
+				planCalls: 0,
+			});
+		} finally {
+			snapshot.mockRestore();
+		}
+	});
+
 	it("drops project dotenv coordinator values before a launch failure is recorded", async () => {
 		await using outside = await TempDir.create("@gjc-launch-confine-env-");
 		const stateFile = path.join(outside.path(), "victim.json");

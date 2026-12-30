@@ -613,6 +613,51 @@ describe("BashTool ACP terminal fold", () => {
 		expect(releaseCalls).toBe(1);
 	});
 
+	it("releases the only ACP slot without waiting for async progress and absorbs late rejections", async () => {
+		const exit = Promise.withResolvers<ClientBridgeTerminalExitStatus>();
+		const update = Promise.withResolvers<void>();
+		const handle: ClientBridgeTerminalHandle = {
+			terminalId: "term-late-observer",
+			waitForExit: () => exit.promise,
+			currentOutput: async () => ({ output: "original output\n", truncated: false }),
+			kill: async () => {},
+			release: async () => {},
+		};
+		const bridge: ClientBridge = { capabilities: { terminal: true }, createTerminal: async () => handle };
+		const h = makeHarness(bridge, { maxRunningJobs: 1 });
+		const release = spyOn(handle, "release");
+		const kill = spyOn(handle, "kill");
+		const create = spyOn(bridge, "createTerminal");
+		let polled = false;
+		const execution = new BashTool(h.session).execute(
+			"call-late-observer",
+			{ command: "echo original" },
+			undefined,
+			frame => {
+				if (!frame.content.length) return Promise.reject(new Error("initial observer rejected"));
+				polled = true;
+				return update.promise;
+			},
+		);
+		try {
+			await waitFor(() => polled);
+			expect(h.manager.hasCapacity()).toBe(false);
+			exit.resolve({ exitCode: 0, signal: null });
+			const result = await execution;
+			expect(result.content.find(block => block.type === "text")?.text).toContain("original output");
+			await waitFor(() => h.manager.hasCapacity());
+			update.reject(new Error("late observer rejected"));
+			await Bun.sleep(0);
+			expect(release).toHaveBeenCalledTimes(1);
+			expect(kill).not.toHaveBeenCalled();
+			expect(create).toHaveBeenCalledTimes(1);
+		} finally {
+			update.resolve();
+			exit.resolve({ exitCode: 0, signal: null });
+			await h.manager.dispose();
+		}
+	});
+
 	it("kills and retains output when ACP progress update throws", async () => {
 		const exit = Promise.withResolvers<{ exitCode: number; signal: null }>();
 		let killCalls = 0;

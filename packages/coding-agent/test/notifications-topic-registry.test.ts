@@ -781,7 +781,7 @@ test("preserves a no-provenance endpoint claim before a held create can stage it
 	await creating;
 	expect(reg.endpointAuthority(binding)).toEqual({ state: "unique", sessionId: "B" });
 });
-test("publishes exact durable authority generation 250 at serving epoch 88", () => {
+test("publishes exact durable authority generation 260 at serving epoch 88", () => {
 	// Generation 58: parser-valid durable-fence promotion and rollback.
 	// Generation 152: a thrown steady heartbeat renewal in the run loop is
 	// contained instead of terminating the daemon (#4200).
@@ -846,10 +846,22 @@ test("publishes exact durable authority generation 250 at serving epoch 88", () 
 	// Generation 230 composes that native ownership policy with retained replay and SDK notification-authority bindings.
 	// Generation 244 keeps headless notification asks on durable workflow gates when the interactive source bridges them.
 	// Generation 245 recovers abandoned Telegram daemon reload reservations after failed completion writes.
-	// Generation 246 reclaims scrubbed append lock files after release on Unix.
-	// Generation 249 merges hosted subsession parent lifecycle changes with current dev daemon generation.
-	// Generation 250 carries the attach operator-abort expectedSdkRunToken binding.
-	expect(DAEMON_GENERATION).toBe(250);
+	// Generation 246 reclaims scrubbed append lock files after release on Unix and carries hosted subsession parent lifecycle and notification authority changes.
+	// Generation 247 retires daemons for host tool capability changes and negotiates provider human-reply provenance for human-blocked asks.
+	// Generation 248 forwards conditional turn.abort through the broker and attests provider credential provenance.
+	// Generation 249 fences notification-adapter controls while local opt-out consent is revoked and retires opt-out-blind daemons before replacement.
+	// Generation 250 keeps router delivery fenced across same-ID transcript switches.
+	// Generation 251 retires daemons across both the opt-out lifecycle lineage and the #8819 native process/resident-cache hot-path port.
+	// Generation 252 merges the provider human-reply and credential-attestation contract into that opt-out lifecycle lineage.
+	// Generation 253 carries the hosted subsession/opt-out lifecycle fences and keeps notification attachments live across slow frames and idle re-attach.
+	// Generation 254 is the first merged fence carrying both the opt-out lifecycle and slow-frame/idle re-attach contracts, and adds terminal publication identity to native authority.
+	// Generation 255 verifies the staged transcript generation before native moves.
+	// Generation 256 keeps model admission refusals distinct from provider failures.
+	// Generation 257 re-fences the notification opt-out lifecycle over the merged dev generation 256.
+	// Generation 258 was assigned independently on dev.
+	// Generation 259 re-fences the notification opt-out lifecycle over the merged dev generation 258.
+	// Generation 260 carries the attach operator-abort expectedSdkRunToken binding and attached notification-extension fencing over the merged dev generation 259.
+	expect(DAEMON_GENERATION).toBe(260);
 	expect(SERVING_EPOCH).toBe(88);
 });
 test("archives pending topics into retained inactive records", async () => {

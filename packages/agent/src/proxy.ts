@@ -12,7 +12,7 @@ import {
 	type StopReason,
 	stripCredentialIds,
 	type ToolCall,
-} from "@gajae-code/ai";
+} from "@gajae-code/ai/core";
 import { calculateCost } from "@gajae-code/ai/models";
 import { captureUnicodeEscapeEvidence, parseStreamingJson } from "@gajae-code/ai/utils/json-parse";
 import { readSseJson } from "@gajae-code/utils";

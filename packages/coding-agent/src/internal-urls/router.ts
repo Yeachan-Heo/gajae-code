@@ -5,7 +5,7 @@
  * `InternalUrlRouter.instance()`. Handlers are stateless; per-session and
  * shared state lives in `./state.ts`.
  */
-import { getActiveWorkspaceConfinement } from "../tools/path-utils";
+import { getActiveWorkspaceConfinement } from "../tools/workspace-confine-context";
 import { AgentProtocolHandler } from "./agent-protocol";
 import { ArtifactProtocolHandler } from "./artifact-protocol";
 import { EmbeddedProtocolHandler } from "./embedded-protocol";
@@ -29,6 +29,12 @@ const CONFINED_UNAVAILABLE_SCHEMES: ReadonlyMap<string, string> = new Map([
 	["issue", "it reads GitHub with the host's gh credentials"],
 	["pr", "it reads GitHub with the host's gh credentials"],
 ]);
+
+function urlReadsDisabled(context: ResolveContext | undefined): boolean {
+	const raw = context?.settings as { get?: unknown } | undefined;
+	if (!raw || typeof raw !== "object" || typeof raw.get !== "function") return false;
+	return (raw.get as (key: string) => unknown).call(raw, "fetch.enabled") === false;
+}
 
 export class InternalUrlRouter {
 	static #instance: InternalUrlRouter | undefined;
@@ -91,6 +97,9 @@ export class InternalUrlRouter {
 		const confinedReason = CONFINED_UNAVAILABLE_SCHEMES.get(scheme);
 		if (confinedReason !== undefined && getActiveWorkspaceConfinement()) {
 			throw new Error(`${scheme}:// is unavailable in a confined session: ${confinedReason}.`);
+		}
+		if (handler.remoteBacked && urlReadsDisabled(context)) {
+			throw new Error("URL reads are disabled by settings.");
 		}
 		const resource = await handler.resolve(parsed as InternalUrl, context);
 		return { ...resource, immutable: resource.immutable ?? handler.immutable };

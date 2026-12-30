@@ -3,6 +3,7 @@ import { ensureWorkflowSettingsMigrated } from "../config/settings";
 import {
 	GJC_SESSION_FILE_ENV,
 	GJC_SESSION_ID_ENV,
+	GJC_SKIP_PROJECT_SETTINGS_ENV,
 	isUltragoalCreateGoalsInvocation,
 	readUltragoalGjcObjective,
 	writeCurrentSessionGoalModeState,
@@ -31,10 +32,11 @@ export default class Ultragoal extends Command {
 			process.exitCode = help.status;
 			return;
 		}
-		await ensureWorkflowSettingsMigrated(process.cwd());
+		const skipProjectSettings = process.env[GJC_SKIP_PROJECT_SETTINGS_ENV] === "1";
+		if (!skipProjectSettings) await ensureWorkflowSettingsMigrated(process.cwd());
 		const isReviewStart = this.argv.includes("review") && this.argv.includes("review-start");
 		const shouldActivateGoalMode = isUltragoalCreateGoalsInvocation(this.argv);
-		const result = await runNativeUltragoalCommand(this.argv);
+		const result = await runNativeUltragoalCommand(this.argv, process.cwd(), { skipProjectSettings });
 		if (result.stdout) process.stdout.write(result.stdout);
 		if (result.stderr) process.stderr.write(result.stderr);
 		process.exitCode = result.status;

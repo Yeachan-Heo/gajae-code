@@ -188,6 +188,7 @@ async function preloadRequestImages(
 	session: AgentSession,
 	record: FreshAuditRecord,
 	recordedSeeds: ReadonlySet<string>,
+	copied: boolean,
 ): Promise<Map<string, string>> {
 	const store = freshAuditImageStore(session);
 	const carried = carriedImageLocations(session, recordedSeeds);
@@ -197,7 +198,10 @@ async function preloadRequestImages(
 			const cached = payloads.get(ref.sha256);
 			if (cached !== undefined && verifyImagePayload(ref, cached)) continue;
 			let data: string | undefined;
-			for (const artifact of new Set([ref.artifact, ...(carried.get(ref.sha256) ?? [])])) {
+			// A copied record retains predecessor IDs, which may now name unrelated output.
+			const local = carried.get(ref.sha256) ?? [];
+			const candidates = copied ? [...local, ref.artifact] : [ref.artifact, ...local];
+			for (const artifact of new Set(candidates)) {
 				const loaded = await store.load(artifact);
 				if (loaded !== undefined && verifyImagePayload(ref, loaded)) {
 					data = loaded;
@@ -585,7 +589,7 @@ async function restartFromAuditExclusive(
 	// exact allocated URI before any copied record or restart seed is published.
 	const prospectiveArtifact = "artifact://0";
 	assertProspectiveSeed(prospectiveArtifact);
-	const payloads = await preloadRequestImages(session, record, recordedSeeds);
+	const payloads = await preloadRequestImages(session, record, recordedSeeds, recorded.copiedFrom !== undefined);
 	assertStillSource();
 	// Managed persistence is writer-bound. For explicit files do not rewrite
 	// the candidate before proving it matches the transcript already loaded.

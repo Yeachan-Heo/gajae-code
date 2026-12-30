@@ -7,10 +7,10 @@ import { formatNumber } from "@gajae-code/utils";
 import type { ModelRegistry } from "../config/model-registry";
 import {
 	discoverAndLoadExtensions,
-	type ExtensionFactory,
 	loadExtensionFromFactory,
 	loadExtensions,
-} from "../extensibility/extensions";
+} from "../extensibility/extensions/loader";
+import type { ExtensionFactory } from "../extensibility/extensions/types";
 import { EventBus } from "../utils/event-bus";
 
 interface ProviderRow {
@@ -140,7 +140,7 @@ export interface RunListModelsOptions {
 	/** CLI-supplied extension paths (e.g. from `-e <path>`). */
 	additionalExtensionPaths?: string[];
 	/** In-process extension factories to load without filesystem discovery. */
-	extensionFactories?: Array<{ factory: ExtensionFactory; name: string }>;
+	extensionFactories?: Array<{ factory: ExtensionFactory; name: string; provideCodingAgentModule?: boolean }>;
 	/** Extension paths configured under `extensions:` in user settings. */
 	settingsExtensions?: string[];
 	/** Disabled extension ids from settings (`disabledExtensions`). */
@@ -179,8 +179,15 @@ export async function runListModelsCommand(options: RunListModelsOptions): Promi
 				eventBus,
 				disabledExtensionIds,
 			);
-	for (const { factory, name } of extensionFactories) {
-		const extension = await loadExtensionFromFactory(factory, cwd, eventBus, extensionsResult.runtime, name);
+	for (const { factory, name, provideCodingAgentModule } of extensionFactories) {
+		const extension = await loadExtensionFromFactory(
+			factory,
+			cwd,
+			eventBus,
+			extensionsResult.runtime,
+			name,
+			provideCodingAgentModule === undefined ? undefined : { provideCodingAgentModule },
+		);
 		extensionsResult.extensions.push(extension);
 	}
 

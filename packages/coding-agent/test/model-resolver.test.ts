@@ -1131,34 +1131,7 @@ describe("parseModelString", () => {
 	});
 });
 
-const codexDefaultModels: Model<"anthropic-messages">[] = [
-	{
-		id: "gpt-5.4",
-		name: "GPT-5.4",
-		api: "anthropic-messages",
-		provider: "openai-codex",
-		baseUrl: "https://chatgpt.com/backend-api",
-		reasoning: true,
-		thinking: { mode: "effort", minLevel: Effort.Low, maxLevel: Effort.XHigh },
-		input: ["text"],
-		cost: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 1000000,
-		maxTokens: 128000,
-	},
-	{
-		id: "gpt-5.5",
-		name: "GPT-5.5",
-		api: "anthropic-messages",
-		provider: "openai-codex",
-		baseUrl: "https://chatgpt.com/backend-api",
-		reasoning: true,
-		thinking: { mode: "effort", minLevel: Effort.Low, maxLevel: Effort.XHigh, defaultLevel: Effort.XHigh },
-		input: ["text"],
-		cost: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 272000,
-		maxTokens: 128000,
-	},
-];
+const codexDefaultModels = [getBundledModel("openai-codex", "gpt-5.5"), getBundledModel("openai-codex", "gpt-6.2-sol")];
 
 const codexDefaultRegistry = {
 	getAvailable: () => codexDefaultModels,
@@ -1168,7 +1141,7 @@ const codexDefaultRegistry = {
 };
 
 describe("OpenAI Codex default resolution", () => {
-	test("fresh startup prefers gpt-5.5 over gpt-5.4 when no persisted default exists", async () => {
+	test("fresh startup prefers Sol over an earlier GPT-5.5 catalog entry", async () => {
 		const result = await findInitialModel({
 			scopedModels: [],
 			isContinuing: false,
@@ -1176,8 +1149,18 @@ describe("OpenAI Codex default resolution", () => {
 		});
 
 		expect(result.model?.provider).toBe("openai-codex");
+		expect(result.model?.id).toBe("gpt-6.2-sol");
+	});
+
+	test("an explicit Codex model takes precedence over the provider default", async () => {
+		const result = await findInitialModel({
+			defaultProvider: "openai-codex",
+			defaultModelId: "gpt-5.5",
+			scopedModels: [],
+			isContinuing: false,
+			modelRegistry: codexDefaultRegistry,
+		});
 		expect(result.model?.id).toBe("gpt-5.5");
-		expect(result.model?.thinking?.defaultLevel).toBe(Effort.XHigh);
 	});
 
 	test("does not replace an unavailable configured default with another provider's baseline", async () => {

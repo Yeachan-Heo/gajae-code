@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { Settings } from "../../../src/config/settings";
 import { invalidate } from "../../../src/discovery";
 import { issueSessionMcpControlGrant } from "../../../src/runtime-mcp/session-controls-grant";
+import { SDK_BROKER_AUTOSTART_ENV } from "../../../src/sdk/broker/ensure";
 import {
 	type CreateAgentSessionOptions,
 	type CreateAgentSessionResult,
@@ -49,6 +50,19 @@ export async function runCleanups(): Promise<void> {
 }
 
 export function makeCase(): Case {
+	// Each session's SDK host registers with a broker for its agent dir, which
+	// autostarts a detached broker that outlives the test and keeps writing into
+	// the case directory. These tests do not use the broker: attach-only mode makes
+	// registration a logged no-op instead.
+	const previousAutostart = process.env[SDK_BROKER_AUTOSTART_ENV];
+	process.env[SDK_BROKER_AUTOSTART_ENV] = "0";
+	cleanups.push({
+		run: () => {
+			if (previousAutostart === undefined) delete process.env[SDK_BROKER_AUTOSTART_ENV];
+			else process.env[SDK_BROKER_AUTOSTART_ENV] = previousAutostart;
+		},
+		deletesEvidence: false,
+	});
 	const base = realpathSync(mkdtempSync(join(tmpdir(), "gjc-msc-case-")));
 	const agentDir = join(base, "agent");
 	const cwd = join(base, "proj");

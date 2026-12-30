@@ -271,7 +271,7 @@ test("model.set executes every Q10-advertised selection and persists the public 
 	expect(freshSession.model?.id).toBe(persistedSelection.modelId);
 	expect(freshSession.thinkingLevel).toBe(persistedSelection.thinkingLevel);
 }, 30000);
-test("session-only profile restores the starting model without a durable default", async () => {
+async function setupSessionProfileFixture() {
 	tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-sdk-session-profile-successor-"));
 	const agentDir = path.join(tempDir, "agent");
 	const fixtureEnv = createFixtureBrokerEnvironment(tempDir, agentDir);
@@ -293,6 +293,11 @@ test("session-only profile restores the starting model without a durable default
 	});
 
 	await fs.mkdir(agentDir, { recursive: true });
+	return { cwd: tempDir, agentDir, authStorage, cleanup: fixtureCleanup };
+}
+
+test("session-only profile restores the starting model without a durable default", async () => {
+	const { cwd: tempDir, agentDir, authStorage, cleanup: fixtureCleanup } = await setupSessionProfileFixture();
 	await fs.writeFile(
 		path.join(agentDir, "models.yml"),
 		YAML.stringify({
@@ -372,6 +377,48 @@ test("session-only profile restores the starting model without a durable default
 	// A failure leaks the session-only profile model and lets /new invent a durable default.
 	expect(session.model?.id).toBe("initial-model");
 	expect(settings.getGlobal("modelRoles")).toBeUndefined();
+}, 30000);
+test("session-only Astra profile restores the inferred Codex default on a new session", async () => {
+	const { cwd, agentDir, authStorage, cleanup } = await setupSessionProfileFixture();
+	authStorage.setRuntimeApiKey("openai-codex", "test-key");
+	const settings = await Settings.init({ cwd, agentDir });
+	settings.override("startup.networkPrewarm", false);
+	settings.override("enabledModels", ["openai-codex/*"]);
+	const modelRegistry = new ModelRegistry(authStorage, path.join(agentDir, "models.yml"));
+	const sessionManager = SessionManager.inMemory(cwd);
+	const { session } = await createAgentSession({
+		cwd,
+		agentDir,
+		authStorage,
+		modelRegistry,
+		settings,
+		sessionManager,
+		disableExtensionDiscovery: true,
+		extensions: [],
+		skills: [],
+		contextFiles: [],
+		promptTemplates: [],
+		slashCommands: [],
+		enableMCP: false,
+		enableLsp: false,
+	});
+	registerFixtureRuntime(cleanup, {
+		key: `session:${session.sessionId}`,
+		requiredOwner: "runtime-and-broker",
+		dispose: () => session.dispose(),
+	});
+
+	const startingModel = session.model;
+	await session.setDefaultModelProfileForControl("astra-default", { persistDefault: false });
+	expect(session.getActiveModelProfile()).toBe("astra-default");
+	expect(session.model?.id).toBe("gpt-6.3-astra");
+
+	expect(await session.newSession()).toBe(true);
+	expect(session.getActiveModelProfile()).toBeUndefined();
+	expect(session.model?.id).toBe(startingModel?.id);
+	expect(sessionManager.buildSessionContext().models.default).toBe("openai-codex/gpt-6.2-sol");
+	expect(settings.getGlobal("modelRoles")).toBeUndefined();
+	expect(settings.getGlobal("modelProfile.default")).toBeUndefined();
 }, 30000);
 test("selecting a synthetic gajae-code profile remains session-scoped across concrete selection and restart", async () => {
 	tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-sdk-synthetic-profile-"));

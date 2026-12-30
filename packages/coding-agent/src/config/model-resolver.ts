@@ -12,7 +12,6 @@ import {
 	type Model,
 	modelsAreEqual,
 } from "@gajae-code/ai/core";
-
 import { logger } from "@gajae-code/utils";
 import chalk from "chalk";
 import { parseThinkingLevel, resolveThinkingLevelForModel, splitSelectorThinkingSuffix } from "../thinking";
@@ -21,6 +20,7 @@ import { compareEquivalentModelVariants, getFinalSlashSegmentAliasKey } from "./
 import { type ModelProfileDefinition, PROXY_ROUTABLE_PROVIDER_IDS } from "./model-profiles";
 import { MODEL_ROLE_IDS, type ModelRegistry, type ModelRole } from "./model-registry";
 import { type ModelSelectorValue, normalizeModelSelectorValue } from "./model-selector-value";
+import { parseModelString } from "./model-string";
 import type { Settings } from "./settings";
 
 /** Default model IDs for each known provider */
@@ -48,22 +48,7 @@ export interface ScopedModel extends ScopedModelSelection {
 
 export type { SelectorThinkingSuffix } from "../thinking";
 export { splitSelectorThinkingSuffix } from "../thinking";
-
-/**
- * Parse a model string in "provider/modelId" format.
- * Returns undefined if the format is invalid.
- */
-export function parseModelString(
-	modelStr: string,
-): { provider: string; id: string; thinkingLevel?: ThinkingLevel } | undefined {
-	const slashIdx = modelStr.indexOf("/");
-	if (slashIdx <= 0) return undefined;
-	const provider = modelStr.slice(0, slashIdx);
-	const suffix = splitSelectorThinkingSuffix(modelStr);
-	return suffix.thinkingLevel
-		? { provider, id: suffix.selector.slice(slashIdx + 1), thinkingLevel: suffix.thinkingLevel }
-		: { provider, id: modelStr.slice(slashIdx + 1) };
-}
+export { parseModelString } from "./model-string";
 
 export function resolveStartupModelRefreshSelectors(
 	options: {
@@ -178,12 +163,23 @@ function getOpenRouterFallbackModelIds(modelId: string): string[] {
 	return orderedCandidates;
 }
 
+// Provenance from an OpenRouter route/date-suffix alias clone back to the published catalog row
+// it was derived from. ModelRegistry uses this to keep the alias catalog-owned across refreshes.
+const resolverAliasSources = new WeakMap<Model<Api>, Model<Api>>();
+
+/** The published source row behind a resolver-created alias clone, if `model` is one. */
+export function getResolverAliasSource(model: Model<Api>): Model<Api> | undefined {
+	return resolverAliasSources.get(model);
+}
+
 function cloneModelWithRequestedId(model: Model<Api>, requestedId: string): Model<Api> {
-	return {
+	const clone: Model<Api> = {
 		...model,
 		id: requestedId,
 		...(model.name === model.id ? { name: requestedId } : {}),
 	};
+	resolverAliasSources.set(clone, model);
+	return clone;
 }
 
 const providerModelIndexes = new WeakMap<
@@ -1063,6 +1059,7 @@ export function resolveModelOverride(
 			matchPreferences,
 			modelRegistry,
 			sessionId,
+			credentialSessionId,
 			aliasIntent,
 		});
 		if (model) {
@@ -1206,7 +1203,10 @@ async function resolveModelChainEntries(
 			}
 			let key: string | undefined;
 			try {
-				key = await modelRegistry.getApiKey(candidate.model, credentialSessionId, { signal: options?.signal });
+				key = await modelRegistry.getApiKey(candidate.model, credentialSessionId, {
+					signal: options?.signal,
+					applyAuthHeaders: false,
+				});
 			} catch (error) {
 				// OAuth selection can invalidate a pin after the preflight check.
 				if (!options?.isCredentialUnavailable?.(candidate.model.provider)) throw error;
@@ -1419,6 +1419,7 @@ export function resolveRoleSelection(
 	settings: Settings,
 	availableModels: Model<Api>[],
 	modelRegistry?: CanonicalModelRegistry,
+	credentialSessionId?: string,
 ): { model: Model<Api>; thinkingLevel?: ThinkingLevel } | undefined {
 	const matchPreferences = { usageOrder: settings.getStorage()?.getModelUsageOrder() };
 	for (const role of roles) {
@@ -1426,6 +1427,7 @@ export function resolveRoleSelection(
 			settings,
 			matchPreferences,
 			modelRegistry,
+			credentialSessionId,
 		});
 		if (resolved.model && (role === "image" || !isImageOnlyModel(resolved.model))) {
 			return { model: resolved.model, thinkingLevel: resolved.thinkingLevel };
@@ -1438,6 +1440,7 @@ function resolveExactCanonicalScopePattern(
 	pattern: string,
 	modelRegistry: Pick<ModelRegistry, "getCanonicalVariants">,
 	availableModels: Model<Api>[],
+	credentialSessionId?: string,
 ): { models: Model<Api>[]; thinkingLevel?: ThinkingLevel; explicitThinkingLevel: boolean } | undefined {
 	// Exact concrete selectors must win before a suffix is interpreted as thinking.
 	// This preserves canonical/OpenRouter model IDs that themselves contain colons.
@@ -1454,7 +1457,7 @@ function resolveExactCanonicalScopePattern(
 	const explicitThinkingLevel = thinkingLevel !== undefined;
 
 	const variants = modelRegistry
-		.getCanonicalVariants(canonicalId, { availableOnly: true, candidates: availableModels })
+		.getCanonicalVariants(canonicalId, { availableOnly: true, candidates: availableModels, credentialSessionId })
 		.map(variant => variant.model);
 	if (variants.length === 0) {
 		return undefined;
@@ -1525,7 +1528,12 @@ function resolveModelScopeSync(
 			continue;
 		}
 
-		const exactCanonical = resolveExactCanonicalScopePattern(pattern, modelRegistry, availableModels);
+		const exactCanonical = resolveExactCanonicalScopePattern(
+			pattern,
+			modelRegistry,
+			availableModels,
+			credentialSessionId,
+		);
 		if (exactCanonical) {
 			for (const model of exactCanonical.models) {
 				addScopedModel({
@@ -1543,6 +1551,7 @@ function resolveModelScopeSync(
 		const { model, thinkingLevel, warning, explicitThinkingLevel } = resolveSelector(pattern, availableModels, {
 			modelRegistry,
 			preferences,
+			credentialSessionId,
 		});
 
 		if (warning) {
@@ -1587,23 +1596,56 @@ export async function resolveModelScope(
  * model matches any pattern — callers MUST treat this as "no usable model"
  * rather than falling back to the global default (see issue #1022).
  */
+export function resolveAllowedModelsForEnabledPatternsSync(
+	patterns: readonly string[] | undefined,
+	modelRegistry: Pick<ModelRegistry, "getAvailable" | "getCanonicalVariants">,
+	preferences?: ModelMatchPreferences,
+	credentialSessionId?: string,
+): Model<Api>[] {
+	const available = modelRegistry.getAvailable(credentialSessionId);
+	if (!patterns || patterns.length === 0) {
+		return available;
+	}
+	const scoped = resolveModelScopeSync([...patterns], modelRegistry, preferences, credentialSessionId);
+	if (scoped.length === 0) {
+		return [];
+	}
+	const allowed = new Set(scoped.map(entry => `${entry.model.provider}/${entry.model.id}`));
+	return available.filter(model => allowed.has(`${model.provider}/${model.id}`));
+}
+
+export function isModelAllowedByEnabledPatternsSync(
+	model: Model<Api>,
+	patterns: readonly string[] | undefined,
+	modelRegistry: Pick<ModelRegistry, "getAvailable" | "getCanonicalVariants">,
+	preferences?: ModelMatchPreferences,
+	credentialSessionId?: string,
+): boolean {
+	const available = modelRegistry.getAvailable(credentialSessionId);
+	if (!available.some(candidate => modelsAreEqual(candidate, model))) return false;
+	if (!patterns || patterns.length === 0) return true;
+	const registryView: Pick<ModelRegistry, "getAvailable" | "getCanonicalVariants"> = {
+		getAvailable: () => available,
+		getCanonicalVariants: (canonicalId, options) =>
+			modelRegistry.getCanonicalVariants(canonicalId, { ...options, candidates: available }),
+	};
+	return resolveModelScopeSync([...patterns], registryView, preferences, credentialSessionId).some(entry =>
+		modelsAreEqual(entry.model, model),
+	);
+}
+
 export function resolveAllowedModelsSync(
 	modelRegistry: Pick<ModelRegistry, "getAvailable" | "getCanonicalVariants">,
 	settings: Settings | undefined,
 	preferences?: ModelMatchPreferences,
 	credentialSessionId?: string,
 ): Model<Api>[] {
-	const available = modelRegistry.getAvailable(credentialSessionId);
-	const patterns = settings?.get("enabledModels");
-	if (!patterns || patterns.length === 0) {
-		return available;
-	}
-	const scoped = resolveModelScopeSync(patterns, modelRegistry, preferences, credentialSessionId);
-	if (scoped.length === 0) {
-		return [];
-	}
-	const allowed = new Set(scoped.map(entry => `${entry.model.provider}/${entry.model.id}`));
-	return available.filter(model => allowed.has(`${model.provider}/${model.id}`));
+	return resolveAllowedModelsForEnabledPatternsSync(
+		settings?.get("enabledModels"),
+		modelRegistry,
+		preferences,
+		credentialSessionId,
+	);
 }
 
 export async function resolveAllowedModels(

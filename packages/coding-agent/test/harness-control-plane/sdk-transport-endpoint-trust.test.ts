@@ -15,6 +15,8 @@ const replay = {
 };
 const client = {
 	onFrame(): void {},
+	onReconnect: () => () => {},
+	onDisconnect: () => () => {},
 	onReconnectFailed(): void {},
 	request: async (): Promise<unknown> => replay,
 	query: async (): Promise<unknown> => ({}),

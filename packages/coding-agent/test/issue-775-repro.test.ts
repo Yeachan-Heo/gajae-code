@@ -86,6 +86,31 @@ describe("issue #775: per-model defaultLevel", () => {
 		expect(session.thinkingLevel).toBe(Effort.XHigh);
 	});
 
+	it("setModel adopts an advertised defaultOff when present", async () => {
+		const sonnet = getSonnet();
+		const opus = getOpus();
+		const opusWithDefaultOff: Model = {
+			...opus,
+			thinking: {
+				mode: "effort",
+				minLevel: Effort.Low,
+				maxLevel: Effort.High,
+				levels: [Effort.Low, Effort.High],
+				supportsOff: true,
+				defaultOff: true,
+			},
+		};
+
+		const settings = Settings.isolated({ defaultThinkingLevel: Effort.Medium });
+		await createSession(sonnet, settings);
+		expect(session.thinkingLevel).toBe(Effort.Low);
+
+		await session.setModel(opusWithDefaultOff);
+
+		expect(session.thinkingLevel).toBe(ThinkingLevel.Off);
+		expect(session.agent.disableReasoning).toBe(true);
+	});
+
 	it("setModel preserves current level when model has no defaultLevel", async () => {
 		const sonnet = getSonnet();
 		const opus = getOpus();

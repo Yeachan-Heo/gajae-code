@@ -1,0 +1,390 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import * as fsSync from "node:fs";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import type { VideoReferenceContent } from "@gajae-code/ai/core";
+import { Settings } from "../src/config/settings";
+import type { ToolSession } from "../src/tools";
+import { ReadTool } from "../src/tools/read";
+import { ToolError } from "../src/tools/tool-errors";
+
+const JPEG_PREFIX = "data:image/jpeg;base64,";
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const VIDEO_ID_RE = /video_id=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i;
+
+type VideoFrame = { timestamp_seconds: number; image_url: string };
+type VideoFileOutput = { reference: VideoReferenceContent; frames?: VideoFrame[] | null };
+
+const hasMediaBinaries = Bun.which("ffmpeg") !== null && Bun.which("ffprobe") !== null;
+
+function runFfmpeg(args: string[]): void {
+	const result = Bun.spawnSync(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", ...args], {
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	if (result.exitCode !== 0) {
+		throw new Error(`Generated fixture ffmpeg failed: ${new TextDecoder().decode(result.stderr)}`);
+	}
+}
+
+function canEncodeFixture(args: string[]): boolean {
+	if (!hasMediaBinaries) return false;
+	const dir = fsSync.mkdtempSync(path.join(os.tmpdir(), "read-video-ffmpeg-probe-"));
+	try {
+		const result = Bun.spawnSync(
+			["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", ...args, path.join(dir, "probe")],
+			{ stdout: "pipe", stderr: "pipe" },
+		);
+		return result.exitCode === 0;
+	} finally {
+		fsSync.rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+function symlinkCreationAllowed(): boolean {
+	const dir = fsSync.mkdtempSync(path.join(os.tmpdir(), "read-video-symlink-probe-"));
+	try {
+		fsSync.symlinkSync(dir, path.join(dir, "link"));
+		return true;
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "EPERM" || code === "EACCES") return false;
+		throw error;
+	} finally {
+		fsSync.rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+const canEncodeWebm = canEncodeFixture([
+	"-f",
+	"lavfi",
+	"-i",
+	"sine=frequency=440:duration=0.5",
+	"-c:a",
+	"libopus",
+	"-f",
+	"webm",
+]);
+const canCreateSymlink = symlinkCreationAllowed();
+
+let tempDir = "";
+let workspaceDir = "";
+let outsideDir = "";
+let videoPath = "";
+let outsideVideoPath = "";
+
+beforeAll(async () => {
+	tempDir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "read-video-")));
+	workspaceDir = path.join(tempDir, "workspace");
+	outsideDir = path.join(tempDir, "outside");
+	await fs.mkdir(workspaceDir);
+	await fs.mkdir(outsideDir);
+	if (hasMediaBinaries) {
+		videoPath = path.join(workspaceDir, "clip.mp4");
+		outsideVideoPath = path.join(outsideDir, "outside.mp4");
+		runFfmpeg([
+			"-f",
+			"lavfi",
+			"-i",
+			"testsrc=size=64x48:rate=5:duration=2",
+			"-f",
+			"lavfi",
+			"-i",
+			"sine=frequency=440:sample_rate=24000:duration=2",
+			"-c:v",
+			"mpeg4",
+			"-q:v",
+			"5",
+			"-c:a",
+			"aac",
+			"-b:a",
+			"64k",
+			"-shortest",
+			videoPath,
+		]);
+		videoPath = await fs.realpath(videoPath);
+		await fs.copyFile(videoPath, outsideVideoPath);
+		outsideVideoPath = await fs.realpath(outsideVideoPath);
+	}
+});
+
+afterAll(async () => {
+	if (tempDir) await fs.rm(tempDir, { recursive: true, force: true });
+});
+
+function createSession(
+	cwd: string,
+	options: {
+		canReadVideo?: boolean;
+		useCodexVideoFrames?: boolean;
+		canReadAudio?: boolean;
+		settings?: Record<string, unknown>;
+	} = {},
+): ToolSession {
+	return {
+		cwd,
+		hasUI: false,
+		getSessionFile: () => path.join(cwd, "session.jsonl"),
+		getSessionSpawns: () => "*",
+		getArtifactsDir: () => path.join(cwd, "artifacts"),
+		allocateOutputArtifact: async (toolType: string) => ({
+			id: `video-${toolType}`,
+			path: path.join(cwd, `video-${toolType}.log`),
+		}),
+		settings: Settings.isolated({ "read.summarize.enabled": false, ...options.settings }),
+		...(options.canReadVideo !== undefined ? { canReadVideo: () => options.canReadVideo === true } : {}),
+		...(options.useCodexVideoFrames !== undefined
+			? { useCodexVideoFrames: () => options.useCodexVideoFrames === true }
+			: {}),
+		...(options.canReadAudio !== undefined ? { canReadAudio: () => options.canReadAudio === true } : {}),
+	} as unknown as ToolSession;
+}
+
+function textOutput(result: { content: Array<{ type: string; text?: string }> }): string {
+	return result.content
+		.filter(block => block.type === "text")
+		.map(block => block.text ?? "")
+		.join("\n");
+}
+
+function expectTextOnly(result: { content: Array<{ type: string; text?: string }> }): void {
+	expect(result.content.length).toBeGreaterThan(0);
+	for (const block of result.content) {
+		expect(block.type).toBe("text");
+		expect(block.text ?? "").not.toContain("data:image");
+		expect(block.text ?? "").not.toContain("base64");
+	}
+}
+
+function runRead(session: ToolSession, pathArg: string, toolCallId = "read-video-test") {
+	return new ReadTool(session).execute(toolCallId, { path: pathArg });
+}
+
+function expectVideoFile(result: {
+	content: Array<{ type: string; text?: string }>;
+	providerMetadata?: unknown;
+}): VideoFileOutput {
+	const meta = result.providerMetadata as unknown as
+		| { type?: string; execution?: string; output?: VideoFileOutput }
+		| undefined;
+	expect(meta?.type).toBe("video_file");
+	expect(meta?.execution).toBe("client");
+	if (!meta?.output) throw new Error("Expected video_file providerMetadata output");
+	return meta.output;
+}
+
+function expectNoMedia(result: { content: Array<{ type: string; text?: string }>; providerMetadata?: unknown }): void {
+	expect(result.providerMetadata).toBeUndefined();
+	expectTextOnly(result);
+	expect(textOutput(result).trim().length).toBeGreaterThan(0);
+}
+
+function expectVideoId(text: string, videoId: string): void {
+	expect(videoId).toMatch(UUID_RE);
+	const match = VIDEO_ID_RE.exec(text);
+	expect(match?.[1]).toBe(videoId);
+}
+
+function expectJpegFrames(frames: VideoFrame[] | null | undefined, bounds: { min: number; max: number }): VideoFrame[] {
+	expect(Array.isArray(frames)).toBe(true);
+	if (!Array.isArray(frames)) throw new Error("Expected video frames");
+	expect(frames.length).toBeGreaterThanOrEqual(bounds.min);
+	expect(frames.length).toBeLessThanOrEqual(bounds.max);
+	for (const frame of frames) {
+		expect(Number.isFinite(frame.timestamp_seconds)).toBe(true);
+		expect(frame.image_url.startsWith(JPEG_PREFIX)).toBe(true);
+		expect(frame.image_url.length).toBeGreaterThan(JPEG_PREFIX.length);
+	}
+	return frames;
+}
+
+function expectCodexPreviewFrames(reference: VideoReferenceContent): VideoFrame[] {
+	const preview = reference.codexPreview;
+	expect(preview !== undefined && typeof preview === "object").toBe(true);
+	if (!preview || typeof preview === "string") throw new Error("Expected a prepared Codex preview");
+	expect(preview.durationSeconds).toBeGreaterThan(0);
+	return preview.frames;
+}
+
+describe("read tool video files", () => {
+	test.skipIf(!hasMediaBinaries)("bare native read returns only a video reference and a video_id line", async () => {
+		const result = await runRead(createSession(workspaceDir, { canReadVideo: true }), "clip.mp4");
+		const output = expectVideoFile(result);
+
+		expect(output.frames).toBeUndefined();
+		expect(output.reference.codexPreview).toBeUndefined();
+		expect(output.reference.type).toBe("video");
+		expect(output.reference.mimeType).toBe("video/mp4");
+		expect(output.reference.sourcePath).toBe(videoPath);
+		expectVideoId(textOutput(result), output.reference.videoId);
+		expectTextOnly(result);
+	});
+
+	test.skipIf(!hasMediaBinaries)("bare Codex read keeps frames in reference.codexPreview only", async () => {
+		const session = createSession(workspaceDir, { canReadVideo: true, useCodexVideoFrames: true });
+		const result = await runRead(session, "clip.mp4");
+		const output = expectVideoFile(result);
+
+		expect(output.frames).toBeUndefined();
+		const frames = expectJpegFrames(expectCodexPreviewFrames(output.reference), { min: 1, max: 8 });
+		expect(frames.length).toBeGreaterThan(0);
+		expectVideoId(textOutput(result), output.reference.videoId);
+		expectTextOnly(result);
+	});
+
+	test.skipIf(!hasMediaBinaries)(":0 selects exactly one frame", async () => {
+		const result = await runRead(createSession(workspaceDir, { canReadVideo: true }), "clip.mp4:0");
+		const output = expectVideoFile(result);
+
+		expect(output.reference.codexPreview).toBeUndefined();
+		const frames = expectJpegFrames(output.frames, { min: 1, max: 1 });
+		expect(frames[0]!.timestamp_seconds).toBeGreaterThanOrEqual(0);
+		expect(frames[0]!.timestamp_seconds).toBeLessThan(0.5);
+		expectVideoId(textOutput(result), output.reference.videoId);
+		expectTextOnly(result);
+	});
+
+	test.skipIf(!hasMediaBinaries)("distinguishes explicit frame indexes from timestamps", async () => {
+		const session = createSession(workspaceDir, { canReadVideo: true });
+		for (const suffix of ["f3", "frame3"]) {
+			const result = expectVideoFile(await runRead(session, `clip.mp4:${suffix}`));
+			expect(result.frames?.[0]?.timestamp_seconds).toBeCloseTo(0.6, 3);
+		}
+	});
+
+	test.skipIf(!hasMediaBinaries)(":0:01 and :1s select one frame at one second", async () => {
+		const session = createSession(workspaceDir, { canReadVideo: true });
+		for (const pathArg of ["clip.mp4:0:01", "clip.mp4:1s"]) {
+			const result = await runRead(session, pathArg);
+			const output = expectVideoFile(result);
+
+			expect(output.reference.codexPreview).toBeUndefined();
+			const frames = expectJpegFrames(output.frames, { min: 1, max: 1 });
+			expect(Math.abs(frames[0]!.timestamp_seconds - 1)).toBeLessThan(0.5);
+			expectVideoId(textOutput(result), output.reference.videoId);
+			expectTextOnly(result);
+		}
+	});
+
+	test.skipIf(!hasMediaBinaries)(":0-1 returns bounded frames inside the requested interval", async () => {
+		const result = await runRead(createSession(workspaceDir, { canReadVideo: true }), "clip.mp4:0-1");
+		const output = expectVideoFile(result);
+
+		expect(output.reference.codexPreview).toBeUndefined();
+		const frames = expectJpegFrames(output.frames, { min: 1, max: 8 });
+		for (const frame of frames) {
+			expect(frame.timestamp_seconds).toBeGreaterThanOrEqual(0);
+			expect(frame.timestamp_seconds).toBeLessThan(1);
+		}
+		expectVideoId(textOutput(result), output.reference.videoId);
+		expectTextOnly(result);
+	});
+
+	test.skipIf(!hasMediaBinaries)("Codex explicit selection stores selected frames in codexPreview only", async () => {
+		const session = createSession(workspaceDir, { canReadVideo: true, useCodexVideoFrames: true });
+		const result = await runRead(session, "clip.mp4:0-1");
+		const output = expectVideoFile(result);
+
+		expect(output.frames).toBeUndefined();
+		const frames = expectJpegFrames(expectCodexPreviewFrames(output.reference), { min: 1, max: 8 });
+		for (const frame of frames) {
+			expect(frame.timestamp_seconds).toBeGreaterThanOrEqual(0);
+			expect(frame.timestamp_seconds).toBeLessThan(1);
+		}
+		expectVideoId(textOutput(result), output.reference.videoId);
+		expectTextOnly(result);
+	});
+
+	test.skipIf(!hasMediaBinaries)("rejects a negative video selector with ToolError", async () => {
+		const tool = new ReadTool(createSession(workspaceDir, { canReadVideo: true }));
+
+		await expect(tool.execute("read-video-negative", { path: "clip.mp4:-1" })).rejects.toBeInstanceOf(ToolError);
+	});
+
+	test.skipIf(!hasMediaBinaries)("out-of-range frame and interval selectors return no video metadata", async () => {
+		const session = createSession(workspaceDir, { canReadVideo: true });
+		for (const pathArg of ["clip.mp4:999", "clip.mp4:5-9"]) {
+			const result = await runRead(session, pathArg);
+			expectNoMedia(result);
+		}
+	});
+
+	test.skipIf(!hasMediaBinaries)("rejects outside-workspace paths without video metadata", async () => {
+		const session = createSession(workspaceDir, { canReadVideo: true });
+		for (const pathArg of [outsideVideoPath, "../outside/outside.mp4"]) {
+			const result = await runRead(session, pathArg);
+			expectNoMedia(result);
+		}
+	});
+
+	test.skipIf(!hasMediaBinaries || !canCreateSymlink)(
+		"rejects an outside symlink without video metadata",
+		async () => {
+			const linkPath = path.join(workspaceDir, "outside-link.mp4");
+			await fs.symlink(outsideVideoPath, linkPath);
+			try {
+				const result = await runRead(createSession(workspaceDir, { canReadVideo: true }), "outside-link.mp4");
+				expectNoMedia(result);
+			} finally {
+				await fs.rm(linkPath, { force: true });
+			}
+		},
+	);
+
+	test.skipIf(!hasMediaBinaries)(
+		"returns text without video metadata when video capability is unavailable",
+		async () => {
+			const sessions = [createSession(workspaceDir), createSession(workspaceDir, { canReadVideo: false })];
+			for (const session of sessions) {
+				for (const pathArg of ["clip.mp4", "clip.mp4:0-1"]) {
+					const result = await runRead(session, pathArg);
+					expectNoMedia(result);
+				}
+			}
+		},
+	);
+
+	test.skipIf(!hasMediaBinaries)("honors images.blockImages for native and Codex video reads", async () => {
+		const sessions = [
+			createSession(workspaceDir, {
+				canReadVideo: true,
+				settings: { "images.blockImages": true },
+			}),
+			createSession(workspaceDir, {
+				canReadVideo: true,
+				useCodexVideoFrames: true,
+				settings: { "images.blockImages": true },
+			}),
+		];
+		for (const session of sessions) {
+			const result = await runRead(session, "clip.mp4:0-1");
+			expectNoMedia(result);
+		}
+	});
+
+	test.skipIf(!canEncodeWebm)("preserves audio-only WebM reads on the audio path", async () => {
+		const voicePath = path.join(workspaceDir, "voice.webm");
+		runFfmpeg(["-f", "lavfi", "-i", "sine=frequency=440:duration=0.5", "-c:a", "libopus", "-f", "webm", voicePath]);
+		try {
+			for (const codexVideoFrames of [false, true]) {
+				const session = createSession(workspaceDir, {
+					canReadVideo: true,
+					useCodexVideoFrames: codexVideoFrames,
+					canReadAudio: true,
+				});
+				const result = await runRead(session, "voice.webm");
+				const meta = result.providerMetadata as unknown as
+					| { type?: string; execution?: string; output?: { audio_url?: string } }
+					| undefined;
+
+				expect(meta?.type).toBe("audio_read");
+				expect(meta?.execution).toBe("client");
+				expect(meta?.output?.audio_url?.startsWith("data:audio/")).toBe(true);
+				expectTextOnly(result);
+			}
+		} finally {
+			await fs.rm(voicePath, { force: true });
+		}
+	});
+});

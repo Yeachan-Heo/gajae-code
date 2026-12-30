@@ -2,6 +2,7 @@ import { describe, expect, it, spyOn } from "bun:test";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Broker } from "../src/sdk/broker/broker";
+import { readBrokerDiscovery } from "../src/sdk/broker/discovery";
 import { getBrokerIdentityKey } from "../src/sdk/broker/identity";
 import type { VerifiedParentHost } from "../src/sdk/broker/parent-capability";
 import type { IndexedSession } from "../src/sdk/broker/session-index";
@@ -25,7 +26,12 @@ function parentRow(): IndexedSession {
 	};
 }
 
-async function fixture(bindChild = true, initialCloseState: SpawnAuthorityV1["closeState"] = "active", graceMs = 0) {
+async function fixture(
+	bindChild = true,
+	initialCloseState: SpawnAuthorityV1["closeState"] = "active",
+	graceMs = 0,
+	options: { skipStart?: boolean; beforeStart?: (broker: Broker) => void } = {},
+) {
 	const agentDir = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-reaper-"));
 	const key = await getBrokerIdentityKey(agentDir);
 	const store = new SpawnAuthorityStore(agentDir, key);
@@ -119,7 +125,8 @@ async function fixture(bindChild = true, initialCloseState: SpawnAuthorityV1["cl
 	};
 	const lease = await broker.parentConnections.enroll(connection, enrollment, async () => host);
 	if (bindChild) broker.parentConnections.bindChild(connection, lease, authority.lifecycleIdentity);
-	await broker.start();
+	options.beforeStart?.(broker);
+	if (!options.skipStart) await broker.start();
 	return {
 		broker,
 		connection,
@@ -130,6 +137,7 @@ async function fixture(bindChild = true, initialCloseState: SpawnAuthorityV1["cl
 		closed,
 		authority,
 		store,
+		agentDir,
 		async current() {
 			const reopened = new SpawnAuthorityStore(agentDir, key);
 			await reopened.open();
@@ -143,6 +151,27 @@ async function fixture(bindChild = true, initialCloseState: SpawnAuthorityV1["cl
 }
 
 describe("parent-owned spawn reaping", () => {
+	it("refuses startup publication when the orphan reaper cannot refresh the session index", async () => {
+		let refresh: ReturnType<typeof spyOn> | undefined;
+		const f = await fixture(false, "active", 120_000, {
+			skipStart: true,
+			beforeStart: broker => {
+				refresh = spyOn(broker.index, "refresh").mockRejectedValue(new Error("index lock unavailable"));
+			},
+		});
+		try {
+			await expect(f.broker.start()).rejects.toThrow(
+				"could not refresh the session index to fence orphaned spawn authorities before publication",
+			);
+			expect(f.broker.ownsDiscovery).toBe(false);
+			expect(f.broker.hasPublishedDiscovery).toBe(false);
+			expect(await readBrokerDiscovery(f.agentDir)).toBeNull();
+		} finally {
+			refresh?.mockRestore();
+			await f.dispose();
+		}
+	});
+
 	it("closes an accepted parent-owned child during hard-restart startup before any reaper pass", async () => {
 		const f = await fixture(false, "active", 120_000);
 		try {

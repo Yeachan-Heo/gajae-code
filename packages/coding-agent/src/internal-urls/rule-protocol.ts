@@ -6,7 +6,7 @@
  */
 import { pathIsWithin } from "@gajae-code/utils";
 import { getActiveRules, getActiveRulesConfinedRoot, type Rule } from "../capability/rule";
-import { getActiveWorkspaceConfinement } from "../tools/path-utils";
+import { getActiveWorkspaceConfinement } from "../tools/workspace-confine-context";
 import type { InternalResource, InternalUrl, ProtocolHandler, ResolveContext } from "./types";
 
 export class RuleProtocolHandler implements ProtocolHandler {

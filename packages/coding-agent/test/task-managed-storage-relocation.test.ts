@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { isEmbeddedWriteUncertain } from "../src/sdk/embedding";
 import type { ArtifactManager } from "../src/session/artifacts";
 import { SessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
 import { createManagedTaskPersistence } from "../src/task/executor";
@@ -108,6 +109,9 @@ describe("managed Task storage follows only the original logical owner's relocat
 			);
 			expect(f.child.getSessionFile()).toBe(f.originalChildFile);
 			expect(await Bun.file(path.join(artifacts.dir, filename)).text()).toBe(changed);
+			// The move is checked before the append, so nothing can have been written.
+			expect(f.child.getLatchedPersistenceFailure()).toBeDefined();
+			expect(isEmbeddedWriteUncertain({ sessionManager: f.child })).toBe(false);
 		} finally {
 			await dispose(f, "managed_transcript_relocation_destination_identity_mismatch");
 		}

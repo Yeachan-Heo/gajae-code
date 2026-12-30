@@ -7,6 +7,15 @@ Use it when you want direct access to agent state, event streaming, tool wiring,
 
 For process-isolated control, use a managed SDK-core adapter backed by `SessionRouter`; raw endpoint discovery and direct WebSocket clients are not public integration surfaces.
 
+## Local host utilities
+
+Import these helpers from `@gajae-code/coding-agent/sdk`:
+
+- `getEmbeddedAvailableModels(session)` filters the current local catalog by the session's credential pins. It does not refresh providers or change the selection.
+- `validateEmbeddedConfigPatch(patch)` returns path-specific validation issues without writing settings. Validation does not authorize a write.
+- `operatorErrorMessage(error, fallback)` formats local operator guidance. It is not a credential redactor; mask sensitive values before displaying or logging the result.
+- `registerEmbeddedProcessCleanup(name, cleanup)` registers a synchronous or asynchronous callback with the process-wide shutdown handler. Ordinary process exit does not wait for returned promises. Use a unique name and call the returned function to unregister. This is not a replacement for session disposal.
+
 ## Installation
 
 ```bash
@@ -121,6 +130,38 @@ cannot be overtaken. A caller that holds an active YAML lease cannot flush that 
 gets `Cannot flush Settings for busy atomic YAML file`; `flush()` resolves after a failed
 background save while `flushOrThrow()` rejects.
 
+### Project-isolated settings scope
+
+`skipProjectSettings: true` is a `SettingsOptions` flag.
+`Settings.loadForScope({ cwd, agentDir, skipProjectSettings: true })` loads the
+global profile (`config.yml`, agent DB initialization and agent-directory legacy
+migrations) but skips project-scope discovery and both the config-root and
+project workflow migrations. `settings.skipsProjectSettings` reports the scope,
+and `snapshot()`, `snapshotForCwd(cwd)` and `cloneForCwd(cwd)` preserve it.
+
+```ts
+const settings = await Settings.loadForScope({
+  cwd,
+  agentDir,
+  skipProjectSettings: true,
+});
+await settings.close();
+```
+
+- Project settings discovery and project workflow migrations are skipped.
+  The selected agent profile is still read and its legacy settings may be migrated.
+- Config-root workflow migration is skipped because its collision check inspects
+  `<cwd>/.gjc/settings.json`; a config-root source that collides with the
+  workspace is left untouched.
+- `skipProjectSettings: true` rejects before opening the agent database or
+  reading either profile when `agentDir` resolves to `<cwd>/.gjc`, the project
+  settings directory. `snapshotForCwd(cwd)` and `cloneForCwd(cwd)` enforce the
+  same boundary for their target `cwd`. The check compares resolved paths
+  without filesystem access. Callers must supply a distinct agent profile:
+  symlinks and case aliases can still point to the same physical files.
+- Omitting `skipProjectSettings` keeps normal project discovery and migration,
+  including when `agentDir` resolves to the project settings directory.
+
 ### Required vs optional inputs
 
 Typically you must provide only what you want to control:
@@ -230,6 +271,15 @@ Construct an interaction service for one session ID, admit a renderer with
 reportRuntimeError, onShutdown })` to initialize extension/function-hook context
 and emit `session_start`; it is not a repeatable UI setter.
 
+Pass `drainStartupOnDispose: true` to `initializeExtensions` to keep extension
+modules and the model registry alive until startup handlers settle, even when
+an event times out. This does not extend the public disposal deadline. Browser
+tabs and leases may be reclaimed at that deadline. If `session.dispose()` raises
+`SessionDisposalIncompleteError`, wait for `session.awaitDisposeCompletion()`
+before releasing resources the session borrowed from the host.
+The drain itself has no time limit: later cleanup does not start until every
+startup handler settles, so handlers must not wait forever.
+
 `subscribe()` and `snapshot()` expose bounded detached pending requests. Replies
 require matching session, connection and request IDs. Reconnect rotates responder
 authority while retaining pending requests. Unsupported terminal/dialog callbacks
@@ -279,6 +329,20 @@ until the actual hook/execution promise settles. Hooks are not forcibly stopped,
 their side effects are not undone, and hook errors still propagate after an abort;
 a cancellation request is not proof that extension work was cleaned up.
 
+## Project inventory and transcript forks
+
+`modelSupportsThinkingOff(model)` checks whether a model permits disabling reasoning, including advertised `supportsOff: false` and always-on models. Pass the model with its effective base URL: native MiniMax M2.x is always on, while M3 supports toggling. A model ID alone does not establish a native route. Use this check before offering Off on a configurable model; it does not imply that reasoning controls are available.
+
+`readEmbeddedSessionMetadata(file)` projects one caller-selected transcript to `{ id, cwd, title? }` using the same display rules as the session picker, or returns `undefined` when metadata is unavailable. The title may fall back to a summary. This neither claims a writer nor returns message lists. Validate identity and scope before display; this is not authorization for writes or deletion.
+
+`listEmbeddedProjectSessions({ cwd, agentDir, directory })` returns two independent read-only inventories. It rejects an empty `agentDir` or `directory` before listing either inventory; `agentDir` is never treated as an implicit default-profile alias. `managed` uses the project's resume picker policy, including project sessions. `local` lists the explicitly supplied session directory; callers must scope this directory themselves. Listing does not claim a writer or recover a session. Results can contain raw transcript text (including `firstMessage` and `allMessagesText`); redact it before display or logging.
+
+`forkEmbeddedSession({ file, cwd, directory })` copies the complete captured transcript, including inactive branches, to a new session. Use `{ file, cwd, managed: true, agentDir }` for a managed destination. The source is read without claiming it. Pass `expectedSourceSessionId` when forking a catalog row: a mismatch with the captured transcript rejects before destination setup, even if the path now points to another valid session. The destination uses the caller's `owner.surface` or the current process surface. The caller must close the returned `SessionManager` or transfer it to a session that owns its lifetime. A failed capture rejects before destination setup. Destination setup, malformed schema, oversized input, and source identity revalidation failures before publication leave no destination transcript and are reported as ordinary retryable errors rather than `EmbeddedForkOutcomeUnknownError`. Even invalid entries can trigger managed scope setup or permission repair. In the same managed scope, a repair that changes the captured source identity invalidates the capture. `EmbeddedForkOutcomeUnknownError` means publication started and cannot be ruled out (including when a source identity check fails during or after publication): reconcile the destination files before retrying. `forkEmbeddedSession` uses `forkFromCaptured`'s default `shadow` session-memory mode, which skips the bounded fork path; transcripts above the 128 MiB eager hydration limit are rejected as `oversized` even though capture accepts larger transcripts. An empty inventory alone is not proof of absence, because reads can fail. The SDK does not roll back published evidence or automatically retry. A successful fork follows the session manager's normal terminal behavior, including a best-effort update of the `--continue` breadcrumb when a terminal ID exists.
+
+For a successful captured fork, `manager.getForkPublication()` returns the staged writer's original `ForkPublication` (final file, session ID, managed flag and file identity), or `undefined` without file-backed writer evidence. The result is a copy, not a fresh stat. Appends and replacements do not update it. Switching to another session discards it; reopening a transcript does not recreate it. It is not authorization to delete a transcript or its artifacts.
+
+When branching from a captured fork, a committed file-backed successor gets its own writer receipt. A branch before the first turn may instead reserve a path without creating a transcript. `hasUnpublishedForkReservation()` distinguishes that state from a failed write. After releasing the manager, `discardReservedForkArtifacts()` removes only the original empty local artifact tree of a never-attempted reservation. It never removes a transcript that appeared at that path.
+
 ## Session manager behavior (persistent vs in-memory)
 
 `AgentSession` always uses a `SessionManager`; behavior depends on which factory you use.
@@ -298,6 +362,22 @@ console.log(session.sessionFile); // absolute .jsonl path
 - Persists conversation/messages/state deltas to session files.
 - Supports resume/open/list/fork workflows.
 - `session.sessionFile` is defined.
+
+For a read-only preview, `readEmbeddedTranscriptHistory(file, { entryId, whenTail })` returns the messages, displayed leaf, transcript ID and newest entry without opening a writer or updating the file. Save `whenTail` alongside the selection: if another surface appends, the preview follows the new tail. An unknown selection also falls back to the tail. Without `whenTail`, a strict ancestor of the tail follows newer entries; `isEmbeddedAncestor` exposes this check.
+
+To include fresh-audit restart requests, pass a `RestartSeedProjectionPolicy` as the third argument: `readEmbeddedTranscriptHistory(file, undefined, { agentDir, mask })` previews the newest entry. Use the trusted profile's absolute `agentDir` and its current `SecretObfuscator` (explicitly `mask: undefined` when disabled). An existing SDK session exposes these as `session.getSessionAgentDir()` and `session.secretObfuscator`. Never derive them from the transcript or its location. Without a policy, reserved restart seeds are omitted. With one, the preview includes only seeds verified against the profile's receipts and accepted by its masking policy; seeds requiring external image bytes remain omitted. The check uses an isolated copy of the current mask, including previously learned matches. New matches do not affect the active session. This check does not redact other messages.
+
+Check `history.restartSeedOmitted` before displaying a preview as complete. It is `true` when a reserved restart seed was filtered from the selected conversation, including when no policy was supplied. Other messages remain available. The flag does not attest that the omitted seed was genuine. It is absent when nothing was filtered, including when a seed occurs only on another branch.
+
+Both previews require stable entry IDs: legacy version 1 and unversioned transcripts return `undefined`. Invalid JSON on a non-empty line, malformed patches, and patches appearing before their header or target message also yield `undefined` rather than a partial or stale conversation. Both previews accept at most 65,536 empty lines and 262,144 JSONL records per transcript, counting the header and patch records before applying patches. Before parsing each record, both previews also limit nesting to 128 levels and count each opening object or array and each comma outside strings. The limit is 65,536 per record and 4,194,304 per transcript. Exceeding any limit returns `undefined`. Stored image references are not expanded into image bytes. Both read one nonblocking descriptor, reject non-regular or oversized files before reading, and enforce the eager-read size cap on the bytes read.
+
+`readEmbeddedTranscriptHistory` returns `undefined` rather than a partial conversation if the displayed branch encounters a missing parent or a cycle before reaching a `null` parent. It also returns `undefined` when a stored patch record is malformed, or when a built-in message role lacks its required fields or has malformed content blocks. User, developer and custom message content (including `custom_message` entries) must be a string or an array of text/image blocks; assistant content is text, thinking, redacted-thinking or tool-call blocks; tool results also require `toolCallId`, `toolName` and boolean `isError`. Apps can extend `AgentMessage` roles through declaration merging; the preview passes those extension roles through after only checking that the message is an object with a string `role` and numeric `timestamp`, without interpreting its fields.
+
+`readEmbeddedTranscriptTail(session)` checks the committed tail without moving the open session's cursor. It reads one nonblocking descriptor under the eager-read size cap and returns `undefined` for an oversized, changing, or non-regular transcript, or when its persisted entry IDs are unavailable. This is a display hint, not authorization to write: a filesystem that cannot distinguish same-size rewrites by its timestamps can serve a stale result. An unavailable transcript or mismatched session identity yields `undefined`, not an empty conversation.
+
+`isEmbeddedAppendRefused(session)` reports a write refused because another writer changed the transcript before publication. `isEmbeddedWriteUncertain(session)` reports a write that may already have taken effect, including a latched write failure, a successful replacement followed by a conflicting read-back, or a disk-full append handed to storage. Disk-full uncertainty does not latch an error, so a later write can still retry, and it clears after a successful full rewrite repairs the transcript. Both predicates can be false even when further writes are blocked: relocation checks or serialization can fail before any transcript mutation. Do not automatically replay a write. Reopen and reconcile the transcript first. Neither predicate grants permission to write.
+
+Both readers reject unknown entry kinds by default. For a read-only display of a transcript from a newer writer, pass `{ unknownEntries: "topology" }` as the second argument to `readEmbeddedTranscriptTail` or the fourth to `readEmbeddedTranscriptHistory`. Unknown nodes retain their IDs and parent links but do not contribute messages. `unknownEntries: true` in the result signals an incomplete projection, even when the held and committed IDs match. This does not enable resume or writes. Malformed known entries remain subject to the same checks.
 
 ### In-memory
 
@@ -344,7 +424,12 @@ try {
 
 - `owner: { surface }` names this process to others while it holds the session `createAgentSession` creates (default `sdk`). For a supplied manager, pass the same `{ surface }` as the factory's last argument; `{ surface }` is the only supported form of that argument.
 - `probeSessionOwners` never takes a claim and never creates files. A held session it reports as `self: true` is one this process holds; opening it again shares that claim.
+- `sessionOwnerHolderPhrase(error.holder)` names the holder for display, for example `the Gajae Code app (pid 4242)`; a malformed or unknown holder reads as `another gjc process`.
+- **Continue here** takes a session from a broker-launched host between turns. `resolveSessionOwnership({ surface })` names the caller's surface (or `"exempt"` for a manager that never claims). `checkSessionHandover(error, agentDir, options?)` returns `{ error, target }`: `error` is `undefined` when a wait or recheck finds the session free or held by this process, and `target` is present when the holder is a live broker-launched host the caller can close. `handOverSession(error, agentDir, ownership)` closes a discovered host between turns and then attempts to claim the session for the caller, returning `{ kind: "closed", claim }` or `{ kind: "refused", message }`; a host running a turn refuses with `SESSION_HANDOVER_BUSY_MESSAGE`. `closed` does not prove a host exited: the session may already have been free. `claim` can be absent on fail-open, under `"exempt"` or `off`, or when `observe` or a relaxed live mode permits proceeding despite a conflict or failed check. These modes do not prevent closing a discovered host. If present, the caller keeps `claim` until an open or switch under the same ownership takes its own claim, and releases it with `claim?.release()` in a `finally` on success, failure or cancellation.
+- Under `enforce`, a claim that cannot lock (Windows, a filesystem without locks, a stalled lock) fails open and raises one notice per process (once per install on an unsupported platform such as Windows). Without a registered sink it goes to stderr, so an embedding whose stderr nobody reads registers `setSessionOwnershipNoticeSink(message => …)` before its first session opens and shows the message itself; `observe` and `off` stay quiet. The sink is best-effort and non-blocking: the notice is delivered once without waiting for the sink, and a synchronous exception or a returned promise rejection is neither propagated nor logged, so existing `void` callbacks (including `async` functions) remain compatible. A session's own notices (a turn that runs without a claim, an automatic compaction that did not run) arrive as `notice` events on `subscribe`.
 - Remote control does not open a second writer: ACP `session/load` and `gjc sdk session send` attach to the holder's endpoint.
+
+For a failed transcript write, `isTranscriptBusy(error)` identifies contention before the write, and `findSessionOwnershipError(error)` returns the `SessionOwnershipError` when the owners directory failed a check. Show the ownership error's `operatorMessage` and let the user retry after resolving the cause. These helpers follow wrappers that only re-raise a refusal. Do not treat a failed rollback, an aggregate of failures, or an uncertain write as permission to repeat the write.
 
 **A process that serves several sessions** (an application with one endpoint per session) must not be closed for one of them:
 - Initialize the session's extensions with an `onSessionClose` handler (`InitializeExtensionsOptions`) to answer a broker `session.close` of the session in place. Throw an error with `code: "busy"` to refuse an `ifIdle` close; otherwise resolve, and dispose the session once the SDK calls `onShutdown`. Only that session's endpoint registration carries the broker-private close marker, and it carries no process identity, so no broker, of any version, can verify the process to signal it. The broker closes such a session only through its endpoint, never signals the process, and answers `close_refused` when the owner cannot take the close.
@@ -352,6 +437,53 @@ try {
 - A broker that predates this refuses every close of such a session. Publish endpoints only while `brokerSupportsOwnerSessionClose(agentDir)` is true (it starts the broker on demand, which can take seconds, so bound the wait and reuse the answer), so a remote close is answered by the owner; leave `sdkHostModeSupported` off otherwise.
 - `sdkEndpointAttachedClients(sessionId)` counts the clients attached to the session's endpoint, leaving out observer-only sockets (an idle chat daemon). Use it to keep a session open while a remote client is attached. `session.isSdkRunActive` tells whether the run in progress carries a remote client's message received through the endpoint, rather than only the process's own prompts, its queued messages or an extension's turns. It is true from `agent_start` for a run a remote prompt started, and from the moment a remote steer or follow-up is consumed into a running run; read it at `agent_start` and at `turn_start` to see both.
 - A process that sanitizes its own `process.env` can save a startup snapshot and pass it to `setBrokerLaunchEnvironment(env)` before changing directories. The SDK filters project `.env` values from the snapshot using the same rules as a terminal launch. The broker can outlive the process and launch hosts for sessions in other projects.
+
+## Embedded session deletion
+
+After releasing the writer and durably removing the catalog reference, a trusted host can call `deleteEmbeddedSession(file, { expectedSessionId, owner, managed: true })` for a managed transcript. Omit `managed` for an operator-selected explicit directory. Supply the absolute `.jsonl` path and the ID recorded before release, not an ID read back from the path at deletion time. The ID identifies a session, not a particular historical version of its bytes.
+
+For a fork that the host has not published to its catalog, retain the writer's `getForkPublication()` result. After releasing the writer and rolling back any catalog reference, `deleteEmbeddedFork(receipt, owner)` checks the exact file generation as well as its ID. Never reconstruct the receipt by reopening the file or fall back to ID-only deletion after a refusal. The SDK exports `SessionDeleteVerificationError` to identify a verification failure and `safeManagedCandidateSessionId` to validate catalog IDs before use.
+
+Use a fresh managed path for each new session, including when a lifecycle launcher reuses a preallocated ID. After a completed retirement, `deleteEmbeddedSession` treats the same path and ID as a retry. If that path is occupied again, it refuses deletion with an identity error and preserves the new transcript and siblings. An ID-only call cannot distinguish a delayed retry from a request to delete the successor.
+
+When the host observed a missing managed transcript, use `resumeMissingManagedSessionDeletion(file, expectedSessionId)` with the original absolute path and recorded ID. This operation resumes only matching recorded cleanup or verifies that no payload needs removal. It cannot start a new deletion if a transcript appeared since the host checked, even with the same ID. Keep unresolved cleanup pending; never fall back to `deleteEmbeddedSession` on refusal.
+
+A missing managed transcript does not authorize sibling cleanup. Managed deletion records the identities of the spill files it inspected before retirement. After an interruption, managed scope recovery uses that record before marking cleanup complete. It does not rescan for new files or authorize replacements. An older deletion record without spill evidence cannot authorize this cleanup. Even if that record says cleanup completed, a retry reports pending cleanup when an untracked spill remains. A record for a different session ID cannot establish completion either: a missing path with residual payload stays pending, without deleting that payload.
+
+For an explicit transcript, the first call records its authorized generations before removal. If the transcript was already absent, only its reserved artifact directory and spill names are eligible for that first capture under the path lock. On Windows, a case variant of a spill must resolve to the same file through the requested spelling. Tree deletion refuses named streams on files or directories because they are not part of the authorized snapshot. On Windows, writers and repairs acquire the distinct legacy lowercase lock keys for all ordinal-equivalent spellings, in sorted order. If a name would require more than 64 keys, the operation fails before acquiring any of them rather than leaving an older writer unprotected. Do not reuse that namespace for unrelated data. A dangling link is not absence. Reserved staging paths and staged artifact trees are not eligible for absence-based cleanup.
+
+Retry with the same trusted home, absolute path, session ID and storage mode. The runtime keeps private plans and completion records under `.gjc/runtime/explicit-deletions` and managed retry references under `.gjc/runtime/managed-spill-retries`. Before publishing the private plan, the SDK durably creates a `.gjc-retired-*` marker beside the explicit transcript. If publication is interrupted or the plan is lost, the marker blocks another capture for the retired ID. A marker alone never permits removal; preserve the files for manual reconciliation in that case. With no transcript, any retirement at that path prevents recapture, even under a different ID. A new live session at the same path can be deleted only after its distinct ID and file identity are verified. A path-only marker without ID evidence still blocks recapture. Tree removal has a separate completion receipt, so spill recovery does not depend on a scrubbed directory remaining on disk. Empty quarantine files can remain as proof that the exact payload was scrubbed; do not remove them during recovery. Do not reconstruct a missing plan from empty files. For an older verified POSIX retirement with a recorded plan but no retry pointer, recovery can sync the original empty quarantine in place if its device and inode match and its creation time predates retirement. Missing or ambiguous generation evidence leaves cleanup pending. This never authorizes sibling cleanup.
+
+Ownership enforcement rejects competing holders; observe mode records contention without blocking, and off mode does not claim the session. A cleanup failure can follow transcript removal; inspect state before retrying. This helper does not replace managed verified deletion with independent identity evidence.
+
+## Embedded session factory
+
+`createEmbeddedAgentSession(options)` owns a session's creation, initialization and scoped resource cleanup for applications embedding the SDK. It extends `createAgentSession()` options with required `cwd` and `agentDir`, plus `storage`:
+
+- `{ directory, file? }` opens or creates a transcript in that directory;
+- `{ managed: true, file? }` resolves the canonical managed destination inside the SDK;
+- `{ persist: false }` creates an in-memory session;
+- `{ manager }` adopts an already open/claimed `SessionManager` without opening or re-claiming it. The manager keeps its existing path, destination and claim surface (`owner` is not applied to it), and the SDK closes it on failure and through the returned session's disposal.
+
+Every storage variant refuses a transcript whose recorded directory does not match `cwd` (`Session project does not match catalog`) and runs the applicable managed `local://` migration barrier before constructing the session. Only managers the factory builds are opened or claimed under `owner` (default `sdk`); a supplied `file` is opened under that surface. `createSession` can be injected to replace the SDK constructor in integration tests.
+
+Embedded roots have separate IRC registries by default. To let trusted roots communicate, pass the same `agentRegistry` and a distinct `agentId` for each root. Use `AgentRegistry.global()` to join the process-wide SDK registry. The ID defaults to `parentTaskPrefix` when supplied, otherwise `0-Main`. An explicitly shared registry requires distinct IDs across `createAgentSession()` and `createEmbeddedAgentSession()`. Either factory rejects a collision with the other during startup or while registered, including when an ordinary session uses the implicit global registry (`Agent ID "<id>" is already in use in this registry`). A failed factory releases its reservation. Teardown removes only the session's own registration, never a replacement. After removal the ID is reusable; the host retains the registry.
+
+Task IDs are local to a root session. If two roots start a child with the same task ID, the second child gets a distinct live IRC address (for example `0-Review-2`). Use the registry roster for messaging and the original task ID for task control and artifacts.
+
+With a supplied `authStorage`, discovery runs after credential replay. The initial offline lookup is scoped to the target provider or pinned default when known. Without a target, it reads the catalog without renewing OAuth credentials. A missing OAuth `modelPattern` is discovered through its selected account, not through the workspace default. Other configured providers can supply role and fallback models using existing credentials. If renewal is needed for a missing model, role cycling and managed fallback retry discovery in the session's credential scope when they reach that provider. This includes a missing role on the pinned provider even when its startup model was already available offline.
+
+`primaryControlSurface: "cli"` keeps the embedding's own UI as the session's primary control surface. Remote clients such as ACP then attach beside it without installing their own permission provider, and their close only detaches. The default stays `"sdk"`.
+
+Use `controlOnly: true` with `storage: { persist: false }` for a settings and model-catalog owner. It skips project settings, command and extension discovery, MCP autoload, and default profile activation. `refreshModels(strategy)` refreshes the global catalog rather than a conversation's credential scope. Command refresh, branch and revision are unavailable. This is not a sandbox for untrusted callers.
+
+For a conversation, `revise(input, options)` binds the request to the factory's session. Do not supply a `sessionId`. `branch(entryId)` returns the selected text and whether branching was cancelled. Only a successful branch through this handle renews its authority for the successor. Replacing the session out of band requires a new handle.
+
+When branching a private copy, pass `branchPending: true` to defer applying the default profile. After publishing the fork durably and making it live, call `await embedded.applyPublishedForkProfile?.()` once and surface any returned warning. A full copy can be published without calling `branch`. Once branching starts, cancellation or failure discards the pending profile. The host is responsible for confirming publication and must not apply a profile on rollback.
+
+`initializeUI(options)` binds the host UI through SDK-owned extension initialization; it runs once per extension runner and later calls only rebind the UI context. It may await an interactive `session_start`. A scheduled attempt that never starts because the session changed is not cached, so a later call after the transition settles can initialize. `refreshCommands()` and `refreshModels(strategy)` refresh discovery through the same factory owner and reject a retired session identity. `releaseResources()` joins actual session disposal and any model refresh already in progress before closing the embedding's scoped registry and settings; it is idempotent and retries after a failed close. If session teardown finishes in a way that does not permit dependency release, it rejects without closing the scoped registry/settings; a cancellation acknowledgement alone is not resource-settlement proof. Dispose the session first.
+
+Initialization failures clean up before rejecting: the factory observes both the disposal request and completion results, closes the session manager, disposes a constructed session, and releases scoped dependencies independently, preserving the original failure and aggregating cleanup failures (deduplicating the same failure). When cleanup is incomplete, including deferred dependency release or a failed scoped close, the thrown `EmbeddedSessionInitializationError` exposes `releaseResources()` to retry joining teardown and releasing scoped dependencies. A successful `releaseResources()` does not certify transcript durability; observe session disposal separately.
 
 ## Model and auth wiring
 
@@ -373,6 +505,81 @@ error rather than an inferred profile. If publication fails after an ownership
 commit, the durable winner is retained and the requesting session closes;
 reopen and inspect the committed state instead of retrying the old mutation.
 These are in-process controls, not additional transport mutation authority.
+
+For an SDK model selection (`model.select`) with `scope: "session"`, passing
+`preserveGlobalProfile: true` keeps the durable global profile ownership,
+`modelRoles`, `task.agentModelOverrides` and `defaultThinkingLevel` unchanged.
+It also leaves shared `Settings` and model-registry role bindings untouched, so
+sessions sharing those instances and sibling sessions keep their active profile
+and effective task roles. The selected model is still recorded as the session's
+resume default, canonical variant and `model_selection` default chain, marked as
+a preserved global-profile pick so a direct SDK reopen restores the selected
+model for that session; only the requesting session's live model changes. The
+selected model and explicit `preserveGlobalProfile: true` flag are written together in that
+`model_selection` chain entry before the resume-default `model_change`, so an
+interrupted append cannot separate the flag from the chain. An older selection's
+`identity` string alone never opts into preservation. If the SDK verifies
+that a failed bounded managed append was rolled back to the previous transcript,
+`model.select` rejects with `preference_failed`. An unverified rollback instead
+reports `recovery-required` with `unknown` durability.
+
+If an exact replacement of a plain transcript is confirmed published but a later
+sync or cleanup fails, the SDK closes the stale session and reports
+`committed-unapplied` with `session` durability and no global version. Reopen the
+transcript to inspect the selection rather than retrying the write. Publication
+does not guarantee that the directory entry survived a power loss.
+
+Starting a new session in that `AgentSession`,
+including after such a reopen, restores the configured global default profile,
+its effective default selection (including any configured proxy routing) and its
+roles; if profile default candidates cannot resolve, the configured profile
+chain is retained for later managed fallback while the Settings default model
+executes the first and subsequent requests. The runtime fallback places the
+Settings default after those candidates, does not persist it into the profile
+chain, and reconsiders candidates skipped as unavailable on later turns; a
+profile validation failure such as an unavailable required proxy does not fall
+back to the profile's raw selectors, including task routes installed by a sibling
+on shared Settings. Restoration keeps the selected entry's explicit thinking
+level and rechecks a Settings default changed during resolution before publishing.
+Candidates that failed an actual request
+remain governed by the managed fallback policy and are not retried by this
+reconsideration, so `retry.fallbackRevertPolicy: "never"` keeps the fallback
+model sticky; a resolution switch event is emitted only when the active model
+actually changes. If a concurrent global profile change occurs
+while that restore is in progress, ownership is verified before and after role
+preparation and again before the default model and chain are published. Roles
+restored by an in-flight restore are temporarily visible in shared `Settings`
+until that verification completes; a stale restore then rolls back the override
+paths it still owns and publishes neither its model nor its chain, and the
+current global default is re-resolved and used. Model role writes claim only the
+keys they set, so a reset still clears untouched profile roles. A rollback restores
+only overrides still owned by its own revision, preserving a sibling's
+same-valued or newer write, and releases the stale session-local profile cache
+without clearing shared overrides. If that global profile has not yet been
+activated in the process, the new-session boundary activates its runtime role
+bindings before restoring the default. If profile ownership keeps changing
+through the bounded restore retries, or no usable model can be resolved for the
+restore, `newSession()` rejects after adopting the successor identity; the
+successor does not record the predecessor's concrete model, keeps its pending
+restore state, and rejects requests with a busy error until a later
+`newSession()` call succeeds after ownership stabilizes and a usable model
+resolves. That retry restores the configured global default profile, chain, and
+`model_change`. The pending restore state belongs to that successor: a committed
+`switchSession()` to a different session file clears it and admits input for the
+restored target, while a cancelled or failed switch that leaves the pending
+successor active keeps it blocked.
+`preserveGlobalProfile` is rejected with `scope: "global"`, and omitting it keeps
+the existing behavior where a concrete session selection supersedes and
+materializes a durable profile.
+
+This guarantee covers the SDK selection and a direct SDK reopen
+(`createAgentSession` / `SessionManager.open`) that restores the persisted
+`model_selection` chain; in both cases `newSession()` restores the configured
+global default model and profile rather than the preserved pick. Root CLI startup
+and broker `session.resume` apply their startup profile policy after restoring a
+session; that startup profile application is a separate contract and may
+re-apply the global profile default model on resume, outside this session-local
+selection scope.
 
 ### Live session task-role selections
 
@@ -436,14 +643,89 @@ keeps its queue slot during this window and runs once the restore releases. A re
 that sees such a commit releases, waits for the reload, and repeats cleanup and
 discovery against the committed config. If the latest commit's reload failed or left a
 models.yml config error, the restore fails startup instead of using the previous configuration,
-until a later commit or full reload succeeds without one. If any commit was pending when the
-restore started, was queued after the model was selected, or interrupted its
-selection (including a settings fallback or a late recovery after extensions load), the SDK rebinds the exact
-selected provider/model to the committed catalog before building the agent. It never
-reselects another model there. A discovered model must also be listed by the provider's
-current endpoint; if it was not, the SDK fetches that provider's catalog once. Startup
-fails if the model is missing, has no current-endpoint listing, is no longer
-authenticated, or changed API.
+until a later commit or full reload succeeds without one. A commit pending when the
+restore is acquired, or queued after its cleanup and discovery but before a model is
+selected, is treated as an interrupted saved-chain selection: only a model resolved from
+the saved chain may survive, and the SDK rebinds that exact provider/model to the
+committed catalog before building the agent. A fallback chosen outside the saved chain
+after such a commit (settings fallback, recovery, or first-available fallback) fails
+startup instead. If no model is selected at all, such as when an unavailable saved
+credential pin leaves the session model-less with its re-pin diagnostic, startup still
+returns that model-less session instead of failing. A commit queued after the model was
+already selected — for example during extension loading after a settings fallback —
+rebinds the exact selected provider/model to the committed catalog, and if that model
+came from the saved chain and the commit removed it, may use a still-valid persisted
+successor from that chain. A successor must match its saved selector, keep an available
+credential pin, authenticate, and keep the selected model's API. Static catalog entries
+need no endpoint listing. Discovered successors require a current listing for the
+session's credential. The SDK rebuilds model-dependent prompt guidance before the
+first turn when the model selector or intent-field support changes.
+
+Provider setup creates an empty private `.gjc-provider-reload-*` directory beside
+the staged configuration before rename. Its name identifies the file, not the
+credential. A new registry that sees that pending generation cannot silently
+substitute an unrelated default for a missing saved model. A completed reload
+removes its own marker. If the offline setup reload lacks only the configured listing
+for the provider being added, its successful online setup probe can finish publication
+for the same registry, credential scope and file generation. A targeted probe cannot
+clear another provider's incomplete listing. CLI resume without an explicit credential selector attempts one
+`online-if-uncached` reload before saved-model selection if setup was interrupted.
+Failed discovery for an enabled, configured provider keeps the marker in place.
+A credential-scoped publication (including a targeted setup probe) can establish
+its own listing, but cannot retire a file-wide marker for other readers. Incomplete
+recovery, including disabled configured providers, does not authorize fallback.
+An adopted, verified newer listing counts as publication, not as a second live fetch.
+The SDK's saved-chain discovery opt-in does not authorize this full reload. A caller managing its own registry
+can explicitly run `await registry.refresh("online")` or `online-if-uncached`.
+Once the setup lock is available, a complete unscoped reload of that same file generation
+can retire its marker. An offline refresh, a failed load or disposal alone cannot recover it.
+A new configuration file does not inherit the old marker. A writer predating this
+protocol left no durable publication evidence. After an interrupted upgrade, an
+unmarked file cannot distinguish a completed legacy setup from an interrupted one.
+Even without a marker, automatic recovery outside an exhausted saved chain must
+verify a current listing for every configured provider it skips and confirm the
+recovered model in the destination listing. Before accepting an automatic cross-provider
+fallback, startup checks `models.yml` under the setup lock and compares its generation
+again after releasing the lock and before publishing the session. A concurrent
+replacement can require retrying the restore, even if the writer already finished
+its own reload. An unavailable listing does not mean
+that a model was withdrawn. If the provider of a concrete saved model is no
+longer registered and the selector cannot identify a current provider, an ordinary
+resume opens the conversation without a model. `modelFallbackMessage` identifies
+the missing model. Select a replacement with `/model` or `session.setModel(...)`
+before sending a prompt. An available successor in the saved chain still takes priority. A chain of unresolved selectors without a concrete saved
+model can still use the configured default. This cross-provider check does not
+require a new listing for an ordinary fallback inside the same provider.
+An explicit credential preference is not an automatic provider switch. Standalone CLI setup,
+including `--force`, records the marker before replacing the file. For custom setup
+writers, import `reloadAtCommit` from `@gajae-code/coding-agent/setup/provider-onboarding`.
+`reloadAtCommit(...).hold(stagedFile)` records the generation; `hold()`
+alone orders the in-process reload but provides no restart marker. If a failed
+replacement rolls back to a configuration with a pending reload, setup marks
+the newly staged rollback file before making it visible.
+While a restart marker remains unresolved, a saved dynamic model also needs listing
+evidence for the resumed credential. A fresh authoritative cache with the same
+request shape, endpoint and account can supply that evidence offline. A row discovered under another credential
+cannot authorize it, even when the model ID matches and both keys are usable.
+Shared restores also detect offline and static catalog reloads. Checking a saved
+model's listing or credential does not attach that credential to shared catalog rows.
+
+A provider configuration change may evict cached models before discovery finishes.
+For a still-registered provider, even an absent row does not prove
+removal: a current listing must exclude the selected model. A failed or missing listing
+blocks startup instead of authorizing a successor. On a caller-owned registry
+without `refreshSavedModelProviders: true`, saved-model restore and its commit checks
+never trigger cleanup, discovery, provider refresh, or a restore reservation themselves;
+a provider-setup control sharing that registry may still perform its own post-commit
+refresh. The SDK still waits for the pending commit reload to
+finish and rejects a failed reload before considering the catalog; only a saved-chain
+model or a removed saved model's valid successor already listed there is kept. A
+discovered model must also be listed by the provider's current endpoint; if it was not,
+the SDK fetches that provider's catalog once only when mutation is allowed. Startup fails
+if no eligible candidate remains, including when a discovered model lacks a required
+listing, authentication is lost, or the selected model changes API. A late recovery
+that re-resolves the same provider/id with a different API also fails instead of
+masking the change.
 Extensions that hold a restore reservation (`reserveSavedModelRestore`) must not await a
 same-scope refresh queued after a commit while they hold it: the commit waits for the
 holder and the refresh waits for the commit.
@@ -520,10 +802,11 @@ paths, endpoint replies and exception text are not included.
 | --- | --- | --- |
 | `provider.presets.list` | `{}` | `[{ id, name, description, compatibility, baseUrl, requiresBaseUrl, needsKey, keyStored, provider, configured, configuredBaseUrl }]` |
 | `provider.preset.add` | `{ presetId, apiKey?, baseUrl?, replace?, keepStoredKey? }` | `{ provider, saved, credential, catalogRefreshed, catalogStatus? }` |
-| `provider.custom.add` | `{ id, compatibility, api?, baseUrl, apiKey, models?, discover?, replace?, keepStoredKey? }` | `{ provider, saved, credential, catalogRefreshed, catalogStatus? }` |
+| `provider.custom.add` | `{ id, displayName?, compatibility, api?, baseUrl, apiKey, models?, discover?, replace?, keepStoredKey? }` | `{ provider, saved, credential, catalogRefreshed, catalogStatus? }` |
 | `provider.endpoint.get` | `{ provider }` | `{ provider, fields, values, source, keyless? }` |
-| `provider.endpoint.set` | `{ provider, values, keepStoredKey? }` | `{ provider, saved, shadowedBy?, catalogRefreshed, catalogStatus? }` |
+| `provider.endpoint.set` | `{ provider, values, keepStoredKey? }` | `{ provider, saved, shadowedBy?, catalogRefreshed, catalogStatus?, keyRequiredBeforeRequest? }` |
 
+- `provider.endpoint.set` reports `keyRequiredBeforeRequest: true` when the saved address required a missing key before discovery and the catalog result was `unauthenticated` or `unreachable`. Do not infer this reason by reading credentials after the save.
 - A pasted key is stored in `agent.db` with `credential: store`, replacing the
   provider's stored key. If the provider has signed-in (OAuth) accounts the add
   is refused with `signed_in_accounts` and they are left alone, with nothing
@@ -553,7 +836,11 @@ paths, endpoint replies and exception text are not included.
   also declares it): that is refused with `invalid_input`.
   `api` is `openai-responses` (default) or `openai-completions` for an OpenAI
   provider, `anthropic-messages` for an Anthropic one; listed and discovered
-  models use it. `discover: true` with no `models` listed probes `/v1/models`
+  models use it. `displayName` is optional (1–120 visible characters) and is
+  stored as `displayName` on the models.yml provider entry, so provider status
+  and the TUI picker show it after a reload. Replacing a provider without
+  `displayName` keeps the entry's existing display name. `discover: true` with
+  no `models` listed probes `/v1/models`
   before writing and fails with `discovery_failed` when that finds no models;
   with `models` listed nothing is probed before the write, the add is saved, and
   the catalog fetch after it (see `catalogStatus`) reports whether discovery
@@ -671,8 +958,11 @@ Residuals (known, not handled by these controls):
   rename refuses the move, and a key committed after it is indistinguishable
   from one deliberately saved for the new address, so it is used there.
 - On a broker another client's write is not ordered with the commit; there every
-  origin change needs confirmation instead. Closing that would need credentials
-  bound to an origin, which these controls do not have.
+  origin change needs confirmation first. Confirmed endpoint moves bind legacy
+  unbound credentials to the prior origin and hold a broker-side provider
+  credential-write guard through the `models.yml` commit, so concurrent
+  originless uploads cannot land between binding and publication. A broker that
+  lacks the origin-binding routes is refused with an upgrade-required error.
 - On `custom.add` and a keyed `preset.add` such a key is replaced by the new
   key; on a keyless `preset.add` it outranks the preset's environment reference.
 - An add writes `models.yml` before storing its key (#8202, above).
@@ -808,6 +1098,29 @@ canonical user-selected image bytes. Its `prompt(text, images, options)` and
 budget; creating another controller does not reset that budget. The queued
 method returns the same tracked submission receipt described above.
 
+Both methods accept optional `videoReferences` and `audioAttachments` alongside
+`images`. Build them with the SDK-exported `createVideoReference(filePath)` and
+`createAudioReference(filePath, { mimeType? })` helpers: they resolve an existing
+regular file to a local `VideoReferenceContent` or `AudioFileReference` with a
+canonical path and file identity, returning `undefined` for missing or
+unsupported paths. `AudioFileReference` is exported from the SDK entry point.
+The controller forwards these arrays explicitly with its own image payload and
+caller options; it does not pass arbitrary option keys through, load paths or
+URLs, or abort media preparation separately from `preflightSignal`. A
+non-array media option is rejected with `invalid_input` before image staging.
+
+Media references are bounded by the existing image admission guard and quota:
+the current model must still accept images and `images.blockImages` still
+applies to every mixed-media call. Preparing or attaching video and audio stays
+owned by `AgentSession` under the same invocation preflight signal and admission
+fence, including for queued submissions. Whether video is attached, omitted, or
+previewed and whether unsupported audio produces an in-band diagnostic follows
+the active model, session settings, and media limits; the SDK controller neither
+decodes nor bypasses those rules. Keep each canonical source file unchanged and
+available until the prompt is admitted or its queued submission is removed or
+executed. This is a trusted local-SDK surface, not a remote RPC or extension
+input contract, and reference paths/identities are never sent to providers.
+
 `dispose()` is permanent: the factory keeps returning that same revoked
 controller, and every later `prompt`/`submitUserMessage` on it rejects with
 `resource_gone`. Call it only when the session goes away — a newer committed
@@ -820,11 +1133,38 @@ input; it does not execute a local command handler.
 
 Both methods accept `onPreflightAcceptCommit?: () => void | Promise<void>`.
 The SDK awaits this callback before admitting the input. A rejected callback
-prevents admission and releases only that invocation's image reservation.
-Cancellation and controller ownership are rechecked after an awaited callback.
-Use this fence to persist an embedder-owned delivery record before execution
-can begin, not as proof that execution or transcript persistence has happened:
-subsequent cancellation or ingress checks can still prevent a run.
+prevents admission, skips `onRunAccepted` and the requested response run, and
+releases only that invocation's image reservation. Pre-prompt maintenance can
+already have run, including a provider call and transcript entry for compaction. Cancellation and controller ownership are
+rechecked after an awaited callback. Use this fence to persist an
+embedder-owned delivery record before execution can begin, not as proof that
+execution or transcript persistence has happened: subsequent cancellation or
+ingress checks can still prevent a run.
+
+`AgentSession.prompt(text, { onLocalCommandOutcome })` reports `"completed"` or `"failed"` to that invocation when an extension or custom slash command handles the input locally. A caught handler exception reports `"failed"`; a command transformed into a model prompt follows the ordinary run callbacks instead. Observer errors do not change the outcome. This is not a durable acceptance fence or proof of a model turn.
+
+Direct `prompt` also accepts `onRunAccepted?: (handle: AttemptRunHandle) => void | Promise<void>`.
+It fires only after a run is accepted — after `onPreflightAcceptCommit` resolves
+and before `agent_start` and the response provider request — and may fire again for replacement
+handles of that same logical run. Errors from `onRunAccepted` are contained by
+`AgentSession` and do not fail the prompt.
+
+For a prompt edit, `reviseSession(session, input, runtime)` forwards these two
+callbacks from the host-owned `runtime`, never from request input. If a competing
+turn lands while the commit callback is pending, the revision refuses the edit
+without rolling back that turn. Selecting an existing answer starts no run and
+invokes neither callback.
+
+`getEmbeddedPromptRevision(session, entryId)` reads the prompt's zero-based
+`index`, sibling `count`, and optional `previous` and `next` entry IDs without
+moving the session. Only answered branches are navigation targets. An unanswered
+prompt at the current leaf can show navigation to earlier answers, but it is not
+a target from another prompt. The helper returns `undefined` for a single choice,
+a missing prompt, or a transitioning or disposed session. On an active cold
+transcript, branches that cannot use bounded cold activation are omitted,
+including branches that would require eager hydration; selecting one directly
+returns `invalid_input` without changing the leaf. Re-read it after a
+branch change; the result is display metadata, not permission to select a branch.
 
 Retain the original text and attachment payload independently of redacted
 presentation DTOs until a correlated outcome is known. `removed` and its
@@ -913,31 +1253,17 @@ Use `setToolUIContext(...)` only if your embedder provides UI capabilities that 
 ## Minimal controlled embed example
 
 ```ts
-import {
-  createAgentSession,
-  discoverAuthStorage,
-  ModelRegistry,
-  SessionManager,
-  Settings,
-} from "@gajae-code/coding-agent";
+import { createEmbeddedAgentSession, createSdkPreferenceControls } from "@gajae-code/coding-agent/sdk";
 
-const authStorage = await discoverAuthStorage();
-const modelRegistry = new ModelRegistry(authStorage);
-await modelRegistry.refresh();
-
-const settings = Settings.isolated({
-  "compaction.enabled": true,
-  "retry.enabled": true,
-});
-
-const { session } = await createAgentSession({
-  authStorage,
-  modelRegistry,
-  settings,
-  sessionManager: SessionManager.inMemory(),
+const embedded = await createEmbeddedAgentSession({
+  cwd: projectDirectory,
+  agentDir: configurationDirectory,
+  storage: { persist: false },
   toolNames: ["read", "search", "find", "edit", "write"],
   enableLsp: true,
 });
+const { session } = embedded;
+const preferences = createSdkPreferenceControls(session);
 
 session.subscribe((event) => {
   if (
@@ -948,6 +1274,20 @@ session.subscribe((event) => {
   }
 });
 
-await session.prompt("Find all TODO comments in this repo and propose fixes.");
-await session.dispose();
+try {
+  await preferences.patchConfig({
+    scope: "session",
+    patch: { "compaction.enabled": true, "retry.enabled": true },
+  });
+  await session.prompt("Find all TODO comments in this repo and propose fixes.");
+} finally {
+  preferences.dispose();
+  const cleanup = await Promise.allSettled([
+    (async () => session.dispose())(),
+    embedded.releaseResources(),
+  ]);
+  const failures = cleanup.flatMap(result => (result.status === "rejected" ? [result.reason] : []));
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1) throw new AggregateError(failures, "Embedding session cleanup failed");
+}
 ```

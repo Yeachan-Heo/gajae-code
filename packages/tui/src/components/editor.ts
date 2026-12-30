@@ -33,6 +33,8 @@ const SLASH_COMMAND_SELECT_LIST_LAYOUT: SelectListLayoutOptions = {
 	maxPrimaryColumnWidth: 32,
 };
 
+const MAX_UNDO_STACK_SIZE = 200;
+
 const NON_ASCII_PATTERN = /[^\x00-\x7f]/;
 
 function isAsciiText(str: string): boolean {
@@ -1290,6 +1292,17 @@ export class Editor implements Component, Focusable {
 			this.#jumpMode = null;
 		}
 
+		// Fast path for ordinary single-byte printable ASCII characters:
+		// when not buffering a bracketed paste and no keybinding claims this key,
+		// skip all sequential shortcut checks and insert directly.
+		if (data.length === 1 && !this.#pasteHandler.hasPendingFrame) {
+			const code = data.charCodeAt(0);
+			if (code >= 0x20 && code <= 0x7e && !kb.hasAnyMatch(data)) {
+				this.#insertCharacter(data);
+				return;
+			}
+		}
+
 		// Handle bracketed paste mode
 		const paste =
 			data === "\x1b" && !this.#pasteHandler.hasPendingFrame
@@ -2002,7 +2015,19 @@ export class Editor implements Component, Focusable {
 	setText(text: string): void {
 		this.#historyIndex = -1; // Exit history browsing mode
 		this.#resetKillSequence();
+		const wasAutocompleting = this.isShowingAutocomplete();
+		this.#cancelAutocomplete();
 		this.#setTextInternal(text);
+		if (wasAutocompleting) this.onAutocompleteUpdate?.();
+	}
+
+	/** Reset the input buffer and paste state without invoking submission handlers. */
+	clear(): void {
+		const wasAutocompleting = this.isShowingAutocomplete();
+		this.#cancelAutocomplete();
+		this.#resetInputState();
+		if (wasAutocompleting) this.onAutocompleteUpdate?.();
+		if (this.onChange) this.onChange("");
 	}
 
 	#exitHistoryForEditing(): void {
@@ -2279,11 +2304,8 @@ export class Editor implements Component, Focusable {
 		return this.#state.cursorCol > 0 && currentLine[this.#state.cursorCol - 1] === "\\";
 	}
 
-	#submitValue(): void {
+	#resetInputState(): void {
 		this.#resetKillSequence();
-
-		const result = this.#expandPasteMarkers(this.#state.lines.join("\n")).trim();
-
 		this.#state = { lines: [""], cursorLine: 0, cursorCol: 0 };
 		this.#bumpDocumentVersion();
 		this.#pastes.clear();
@@ -2292,7 +2314,11 @@ export class Editor implements Component, Focusable {
 		this.#scrollOffset = 0;
 		this.#undoStack.length = 0;
 		this.#wrappedLineCache.length = 0;
+	}
 
+	#submitValue(): void {
+		const result = this.#expandPasteMarkers(this.#state.lines.join("\n")).trim();
+		this.#resetInputState();
 		if (this.onSubmit) this.onSubmit(result);
 		if (this.onChange) this.onChange("");
 	}
@@ -2480,6 +2506,9 @@ export class Editor implements Component, Focusable {
 
 	#recordUndoState(): void {
 		if (this.#suspendUndo) return;
+		if (this.#undoStack.length >= MAX_UNDO_STACK_SIZE) {
+			this.#undoStack.shift();
+		}
 		this.#undoStack.push({
 			lines: [...this.#state.lines],
 			cursorLine: this.#state.cursorLine,

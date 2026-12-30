@@ -9,6 +9,7 @@ import {
 	auditPath,
 	modeStatePath,
 	sessionActivityPath,
+	sessionPlansDir,
 } from "@gajae-code/coding-agent/gjc-runtime/session-layout";
 import { isUltragoalAskBlocked, isUltragoalPauseBlocked } from "@gajae-code/coding-agent/gjc-runtime/ultragoal-guard";
 import {
@@ -23,8 +24,9 @@ import {
 	recordUltragoalHumanBlockedAskReserved,
 } from "@gajae-code/coding-agent/gjc-runtime/ultragoal-runtime";
 import { initTheme } from "@gajae-code/coding-agent/modes/theme/theme";
-import type { ToolSession } from "@gajae-code/coding-agent/tools";
+import type { AskAnswerRequest, AskAnswerSourceResult, ToolSession } from "@gajae-code/coding-agent/tools";
 import { AskTool, isBuiltinAskTool } from "@gajae-code/coding-agent/tools/ask";
+import { getAskAnswerSource, registerAskAnswerSource } from "@gajae-code/coding-agent/tools/ask-answer-registry";
 import { BUILTIN_TOOL_DESCRIPTORS, LazyAgentTool } from "@gajae-code/coding-agent/tools/descriptors";
 import { wrapToolWithMetaNotice } from "@gajae-code/coding-agent/tools/output-meta";
 import { listPendingAsks } from "@gajae-code/coding-agent/tools/pending-asks";
@@ -33,6 +35,7 @@ import {
 	guardToolForUltragoalAsk,
 	isHumanBlockedAskReceiptCurrent,
 } from "@gajae-code/coding-agent/tools/ultragoal-ask-guard";
+import { attestHostAskAnswerSource } from "../../src/session/internal/ask-source-attestation";
 
 const TEST_SESSION_ID = "ultragoal-ask-guard-test-session";
 const ORIGINAL_GJC_SESSION_ID = process.env.GJC_SESSION_ID;
@@ -107,6 +110,43 @@ async function writeActiveDeepInterviewState(cwd: string, sessionId: string): Pr
 		modeStatePath(cwd, sessionId, "deep-interview"),
 		`${JSON.stringify({ active: true, current_phase: "interviewing", session_id: sessionId }, null, 2)}\n`,
 	);
+}
+
+function sha256(content: string): string {
+	return new Bun.CryptoHasher("sha256").update(content).digest("hex");
+}
+
+async function writeReviewedRalplanFinal(cwd: string, sessionId: string): Promise<void> {
+	const runId = "2026-01-01-0000-abcd";
+	const runDir = path.join(sessionPlansDir(cwd, sessionId), "ralplan", runId);
+	await fs.mkdir(runDir, { recursive: true });
+	const statePath = modeStatePath(cwd, sessionId, "ralplan");
+	await fs.mkdir(path.dirname(statePath), { recursive: true });
+	await Bun.write(
+		statePath,
+		`${JSON.stringify({ run_id: runId, skill: "ralplan", active: true, current_phase: "final" })}\n`,
+	);
+	const stages = [
+		{ stage: "planner", stageN: 1, body: "plan\n" },
+		{ stage: "architect", stageN: 2, body: "architect pass\n" },
+		{ stage: "critic", stageN: 3, body: "critic pass\n" },
+		{ stage: "final", stageN: 4, body: "final\n" },
+	];
+	const rows: string[] = [];
+	for (const stage of stages) {
+		const filePath = path.join(runDir, `stage-${String(stage.stageN).padStart(2, "0")}-${stage.stage}.md`);
+		await Bun.write(filePath, stage.body);
+		rows.push(
+			JSON.stringify({
+				stage: stage.stage,
+				stage_n: stage.stageN,
+				path: filePath,
+				created_at: "2026-01-01T00:00:00.000Z",
+				sha256: sha256(stage.body),
+			}),
+		);
+	}
+	await Bun.write(path.join(runDir, "index.jsonl"), `${rows.join("\n")}\n`);
 }
 
 function stubAskTool(execute: () => Promise<void>): AgentTool {
@@ -1415,6 +1455,167 @@ describe("ultragoal ask guard with a verified human-only blocker", () => {
 		expect(await answeredAskRows(cwd)).toBe(1);
 	});
 
+	it("rejects a caller-labeled interactive source for a human-blocked ask and keeps the attended UI authoritative", async () => {
+		const cwd = await tempDir();
+		process.env.GJC_SESSION_ID = TEST_SESSION_ID;
+		await createUltragoalPlan({ cwd, brief: "Implement the story" });
+		await recordVerifiedHumanBlock(cwd);
+		const awaitAnswer = vi.fn(async () => "Vault");
+		const dispose = registerAskAnswerSource(TEST_SESSION_ID, { awaitAnswer });
+		let localSelectCalled = false;
+		const tool = askTool(cwd, { getAskAnswerSource: () => getAskAnswerSource(TEST_SESSION_ID) });
+		const context = {
+			hasUI: true,
+			ui: {
+				select: async () => {
+					localSelectCalled = true;
+					return "Vault";
+				},
+				editor: async () => undefined,
+			},
+			abort: () => {},
+		} as unknown as AgentToolContext;
+
+		try {
+			const result = await tool.execute("call-1", QUESTION, undefined, undefined, context);
+			expect(awaitAnswer).not.toHaveBeenCalled();
+			expect(localSelectCalled).toBe(true);
+			expect(listPendingAsks(TEST_SESSION_ID)).toHaveLength(0);
+			expect(result.content).toEqual([{ type: "text", text: "User selected: Vault" }]);
+			expect(await answeredAskRows(cwd)).toBe(1);
+		} finally {
+			dispose();
+		}
+	});
+
+	it("keeps protocol sources out of a human-blocked ask", async () => {
+		const cwd = await tempDir();
+		process.env.GJC_SESSION_ID = TEST_SESSION_ID;
+		await createUltragoalPlan({ cwd, brief: "Implement the story" });
+		await recordVerifiedHumanBlock(cwd);
+		const protocol = { awaitAnswer: vi.fn(async () => "Vault") };
+		const dispose = registerAskAnswerSource(TEST_SESSION_ID, protocol, "protocol");
+		const tool = askTool(cwd, { getAskAnswerSource: () => getAskAnswerSource(TEST_SESSION_ID) });
+		const select = vi.fn(async () => "Vault");
+
+		try {
+			const result = await tool.execute("call-1", QUESTION, undefined, undefined, createContext(select));
+			expect(protocol.awaitAnswer).not.toHaveBeenCalled();
+			expect(select).toHaveBeenCalledTimes(1);
+			expect(result.content).toEqual([{ type: "text", text: "User selected: Vault" }]);
+		} finally {
+			dispose();
+		}
+	});
+
+	it("ignores both caller-labeled interactive and protocol sources for a human-blocked ask", async () => {
+		const cwd = await tempDir();
+		process.env.GJC_SESSION_ID = TEST_SESSION_ID;
+		await createUltragoalPlan({ cwd, brief: "Implement the story" });
+		await recordVerifiedHumanBlock(cwd);
+		const awaitAnswer = vi.fn(async () => "Vault");
+		const protocol = { awaitAnswer: vi.fn(async () => "Vault") };
+		const disposeInteractive = registerAskAnswerSource(TEST_SESSION_ID, { awaitAnswer }, "interactive");
+		const disposeProtocol = registerAskAnswerSource(TEST_SESSION_ID, protocol, "protocol");
+		let localSelectCalled = false;
+		const tool = askTool(cwd, { getAskAnswerSource: () => getAskAnswerSource(TEST_SESSION_ID) });
+		const context = {
+			hasUI: true,
+			ui: {
+				select: async () => {
+					localSelectCalled = true;
+					return "Vault";
+				},
+				editor: async () => undefined,
+			},
+			abort: () => {},
+		} as unknown as AgentToolContext;
+
+		try {
+			const result = await tool.execute("call-1", QUESTION, undefined, undefined, context);
+			expect(protocol.awaitAnswer).not.toHaveBeenCalled();
+			expect(awaitAnswer).not.toHaveBeenCalled();
+			expect(localSelectCalled).toBe(true);
+			expect(listPendingAsks(TEST_SESSION_ID)).toHaveLength(0);
+			expect(result.content).toEqual([{ type: "text", text: "User selected: Vault" }]);
+		} finally {
+			disposeProtocol();
+			disposeInteractive();
+		}
+	});
+
+	it("replaces a human-blocked interactive selector on inline editor entry without publishing a pending ask", async () => {
+		const cwd = await tempDir();
+		process.env.GJC_SESSION_ID = TEST_SESSION_ID;
+		await createUltragoalPlan({ cwd, brief: "Implement the story" });
+		await recordVerifiedHumanBlock(cwd);
+		const calls: Array<{
+			request: AskAnswerRequest;
+			signal?: AbortSignal;
+			resolve: (result: AskAnswerSourceResult) => void;
+		}> = [];
+		let changeMode: ((mode: "selector" | "custom_editor" | "clarification_editor") => void) | undefined;
+		const ready = Promise.withResolvers<void>();
+		const source = attestHostAskAnswerSource({
+			awaitAnswer: vi.fn(async () => undefined),
+			awaitAnswerRequest: vi.fn((request: AskAnswerRequest, signal?: AbortSignal) => {
+				return new Promise<AskAnswerSourceResult>(resolve => {
+					calls.push({ request, signal, resolve });
+					signal?.addEventListener("abort", () => resolve(undefined), { once: true });
+					if (changeMode) ready.resolve();
+				});
+			}),
+		});
+		const dispose = registerAskAnswerSource(TEST_SESSION_ID, source, "interactive");
+		const tool = askTool(cwd, { getAskAnswerSource: () => getAskAnswerSource(TEST_SESSION_ID) });
+		const context = {
+			hasUI: true,
+			ui: {
+				select: async (
+					_prompt: string,
+					_options: string[],
+					dialogOptions?: {
+						signal?: AbortSignal;
+						onInputModeChange?: (mode: "selector" | "custom_editor" | "clarification_editor") => void;
+					},
+				) => {
+					changeMode = dialogOptions?.onInputModeChange;
+					if (calls.length > 0) ready.resolve();
+					return await new Promise<string | undefined>(resolve => {
+						dialogOptions?.signal?.addEventListener("abort", () => resolve(undefined), { once: true });
+					});
+				},
+				editor: async () => undefined,
+			},
+			abort: () => {},
+		} as unknown as AgentToolContext;
+		const execution = tool.execute("call-1", QUESTION, undefined, undefined, context);
+
+		try {
+			await ready.promise;
+			expect(calls).toHaveLength(1);
+			expect(calls[0]!.request).toMatchObject({ interaction: "selector", humanBlocked: true });
+			expect(listPendingAsks(TEST_SESSION_ID)).toHaveLength(0);
+
+			changeMode!("custom_editor");
+			expect(calls).toHaveLength(2);
+			expect(calls[0]!.signal?.aborted).toBe(true);
+			expect(calls[1]!.request).toMatchObject({
+				interaction: "custom_editor",
+				options: [],
+				humanBlocked: true,
+				editor: { title: "Enter your response:", prefill: "" },
+			});
+			expect(listPendingAsks(TEST_SESSION_ID)).toHaveLength(0);
+
+			calls[1]!.resolve("The staging vault");
+			const result = await execution;
+			expect(result.content).toEqual([{ type: "text", text: "User provided custom input: The staging vault" }]);
+		} finally {
+			dispose();
+		}
+	});
+
 	it("reports a timeout as no answer and records no interview round for it", async () => {
 		const cwd = await tempDir();
 		process.env.GJC_SESSION_ID = TEST_SESSION_ID;
@@ -1480,6 +1681,55 @@ describe("ultragoal ask guard with a verified human-only blocker", () => {
 		expect(select).toHaveBeenCalledTimes(1);
 		expect(await answeredAskRows(cwd)).toBe(1);
 		expect((await isUltragoalPauseBlocked(cwd, { sessionId: TEST_SESSION_ID })).askSpent).toBe(true);
+	});
+});
+
+const RALPLAN_APPROVAL_ASK = {
+	questions: [
+		{
+			id: "gate",
+			question: "Approve this final for execution?",
+			options: [{ label: "Approve" }],
+			workflowGate: { stage: "ralplan", kind: "approval" },
+		},
+	],
+};
+
+describe("ultragoal ask guard ralplan approval isolation", () => {
+	it("admits a valid final from the isolated profile when project autoHandoff conflicts", async () => {
+		const cwd = await tempDir();
+		process.env.GJC_SESSION_ID = TEST_SESSION_ID;
+		await createUltragoalPlan({ cwd, brief: "Implement the repair", sessionId: TEST_SESSION_ID });
+		await writeReviewedRalplanFinal(cwd, TEST_SESSION_ID);
+		await fs.mkdir(path.join(cwd, ".gjc"), { recursive: true });
+		await Bun.write(path.join(cwd, ".gjc", "config.yml"), "gjc:\n  ralplan:\n    autoHandoff: ultragoal\n");
+		const profileDir = path.join(cwd, ".agent-profile");
+		await fs.mkdir(profileDir, { recursive: true });
+		await Bun.write(path.join(profileDir, "config.yml"), "gjc:\n  ralplan:\n    autoHandoff: off\n");
+
+		const execute = vi.fn(async () => {});
+		const guarded = guardToolForUltragoalAsk(
+			stubAskTool(execute),
+			() => cwd,
+			() => ({ sessionId: TEST_SESSION_ID, skipProjectSettings: true }),
+			() => profileDir,
+		);
+
+		await guarded.execute("call-1", RALPLAN_APPROVAL_ASK, undefined, undefined, undefined as never);
+		expect(execute).toHaveBeenCalledTimes(1);
+
+		// Without isolation the project setting still wins and the approval is refused.
+		const unisolatedExecute = vi.fn(async () => {});
+		const unisolated = guardToolForUltragoalAsk(
+			stubAskTool(unisolatedExecute),
+			() => cwd,
+			() => ({ sessionId: TEST_SESSION_ID }),
+			() => profileDir,
+		);
+		await expect(
+			unisolated.execute("call-2", RALPLAN_APPROVAL_ASK, undefined, undefined, undefined as never),
+		).rejects.toThrow(/ralplan autoHandoff is "ultragoal"/);
+		expect(unisolatedExecute).not.toHaveBeenCalled();
 	});
 });
 

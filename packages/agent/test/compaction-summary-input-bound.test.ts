@@ -64,6 +64,15 @@ function makeAssistantMessage(text: string): AssistantMessage {
 	};
 }
 
+function findingRow(index: number): string {
+	const id = String(index).padStart(3, "0");
+	return `- src/file${id}.ts:1-10 -> checked, no problem (${id})`;
+}
+
+function findingRows(count: number): string[] {
+	return Array.from({ length: count }, (_, index) => findingRow(index));
+}
+
 /** Spy on completeSimple, capturing the request Context (messages) it receives. */
 function spyCompleteSimple(): Context[] {
 	const captured: Context[] = [];
@@ -225,6 +234,263 @@ describe("generateSummary request stays within the context window", () => {
 		expect(previous).toContain("- Latest step");
 		const budgetTokens = Math.floor((MODEL.contextWindow - Math.floor(0.8 * 2_000) - 4096) * 0.6);
 		expect(Math.ceil(promptText.length / HEURISTIC_BYTES_PER_TOKEN)).toBeLessThanOrEqual(budgetTokens + 2_000);
+	});
+
+	it("keeps all Verified findings when the previous summary is cut", async () => {
+		const captured = spyCompleteSimple();
+		const summary = [
+			"## Goal\nShip the fix",
+			`## Notes\n${"p".repeat(30_000)}`,
+			"## Verified findings\n- src/app.ts:10-20 -> checked, no problem\n- src/auth.ts:44 -> missing null guard",
+			`## More notes\n${"q".repeat(30_000)}`,
+			"## Progress\n- Latest step",
+		].join("\n\n");
+		const messages: AgentMessage[] = [
+			{ role: "user", content: "u".repeat(30_000), timestamp: Date.now() },
+			makeAssistantMessage("a".repeat(30_000)),
+		];
+
+		await generateSummary(messages, MODEL, 2_000, "test-key", undefined, undefined, summary);
+
+		expect(captured).toHaveLength(1);
+		const promptText = (captured[0].messages[0].content as Array<{ type: "text"; text: string }>)[0].text;
+		const previous = promptText.slice(promptText.indexOf("<previous-summary>"));
+		expect(previous).toContain("characters of the previous summary elided");
+		expect(previous).toContain("## Verified findings");
+		expect(previous).toContain("- src/app.ts:10-20 -> checked, no problem");
+		expect(previous).toContain("- src/auth.ts:44 -> missing null guard");
+		expect(previous).toContain("## Goal\nShip the fix");
+		expect(previous).toContain("## Progress\n- Latest step");
+		const budgetTokens = Math.floor((MODEL.contextWindow - Math.floor(0.8 * 2_000) - 4096) * 0.6);
+		expect(Math.ceil(promptText.length / HEURISTIC_BYTES_PER_TOKEN)).toBeLessThanOrEqual(budgetTokens + 2_000);
+	});
+
+	it("recovers an oversized stored previous summary by trimming its Verified findings", async () => {
+		const captured = spyCompleteSimple();
+		const rows = findingRows(400);
+		const summary = [
+			"## Goal\nShip the fix",
+			"## Constraints & Preferences\n- User language: Korean",
+			`## Verified findings\n${rows.join("\n")}`,
+			"## Progress\n- Latest step",
+		].join("\n\n");
+		const messages: AgentMessage[] = [
+			{ role: "user", content: "u".repeat(30_000), timestamp: Date.now() },
+			makeAssistantMessage("a".repeat(30_000)),
+		];
+
+		await generateSummary(messages, MODEL, 2_000, "test-key", undefined, undefined, summary);
+
+		expect(captured).toHaveLength(1);
+		const promptText = (captured[0].messages[0].content as Array<{ type: "text"; text: string }>)[0].text;
+		const previous = promptText.slice(promptText.indexOf("<previous-summary>"));
+		expect(previous).toContain("## Verified findings");
+		expect(previous).toContain(findingRow(399));
+		expect(previous).not.toContain(findingRow(0));
+		expect(previous).toContain("Older Verified findings omitted to fit the summary budget.");
+		expect(previous).toContain("## Goal\nShip the fix");
+		expect(previous).toContain("- User language: Korean");
+		expect(previous).toContain("## Progress\n- Latest step");
+		const totalInputBudget = Math.floor((MODEL.contextWindow - Math.floor(0.8 * 2_000) - 4_096) * 0.6);
+		const previousSummaryBudget = Math.floor(totalInputBudget / 2);
+		const framed = previous.match(/<untrusted-content>\n([\s\S]*?)\n<\/untrusted-content>/);
+		expect(framed).not.toBeNull();
+		expect(estimateTextTokensHeuristic(framed![1])).toBeLessThanOrEqual(previousSummaryBudget);
+	});
+
+	it("keeps all Verified findings when the generated summary is oversized", async () => {
+		const oversizedSummary = [
+			"## Goal\nShip the fix",
+			`## Notes\n${"p".repeat(30_000)}`,
+			"## Verified findings\n- src/app.ts:10-20 -> checked, no problem\n- src/auth.ts:44 -> missing null guard",
+			`## More notes\n${"q".repeat(30_000)}`,
+			"## Progress\n- Latest step",
+		].join("\n\n");
+		vi.spyOn(ai, "completeSimple").mockResolvedValue(makeAssistantMessage(oversizedSummary));
+		const messages: AgentMessage[] = [{ role: "user", content: "Fix the build", timestamp: Date.now() }];
+
+		const result = await generateSummary(messages, MODEL, 2_000, "test-key");
+
+		const maxTokens = Math.floor(0.8 * 2_000);
+		expect(estimateTextTokensHeuristic(result)).toBeLessThanOrEqual(maxTokens);
+		expect(result).toContain("## Verified findings");
+		expect(result).toContain("- src/app.ts:10-20 -> checked, no problem");
+		expect(result).toContain("- src/auth.ts:44 -> missing null guard");
+	});
+
+	it("drops oldest Verified findings and keeps newest when the generated summary is oversized", async () => {
+		const rows = findingRows(200);
+		const oversizedSummary = [
+			"## Goal\nShip the fix",
+			"## Constraints & Preferences\n- User language: Korean\n- Never throw on findings",
+			"## Progress\n- Latest step",
+			`## Verified findings\n${rows.join("\n")}`,
+			"## Next Steps\n1. Ship it",
+			"## Critical Context\n- Keep this",
+		].join("\n\n");
+		vi.spyOn(ai, "completeSimple").mockResolvedValue(makeAssistantMessage(oversizedSummary));
+		const messages: AgentMessage[] = [{ role: "user", content: "Fix the build", timestamp: Date.now() }];
+
+		const result = await generateSummary(messages, MODEL, 2_000, "test-key");
+
+		const maxTokens = Math.floor(0.8 * 2_000);
+		expect(estimateTextTokensHeuristic(result)).toBeLessThanOrEqual(maxTokens);
+		expect(result).toContain("## Goal\nShip the fix");
+		expect(result).toContain("- User language: Korean");
+		expect(result).toContain("- Never throw on findings");
+		expect(result).toContain("## Progress\n- Latest step");
+		expect(result).toContain("## Next Steps\n1. Ship it");
+		expect(result).toContain("## Critical Context\n- Keep this");
+		expect(result).toContain("## Verified findings");
+		expect(result).toContain(findingRow(199));
+		expect(result).not.toContain(findingRow(0));
+		expect(result.match(/Older Verified findings omitted/g)?.length).toBe(1);
+	});
+
+	it("keeps repeated compactions with a growing Verified findings list within budget and one omission note", async () => {
+		let generated = "";
+		vi.spyOn(ai, "completeSimple").mockImplementation(async () => makeAssistantMessage(generated));
+		const messages: AgentMessage[] = [{ role: "user", content: "Fix the build", timestamp: Date.now() }];
+		const maxTokens = Math.floor(0.8 * 2_000);
+		let previousSummary: string | undefined;
+		let previousResult = "";
+
+		for (let round = 0; round < 5; round++) {
+			const rows = findingRows(150 + round * 50);
+			const note = previousResult.includes("Older Verified findings omitted")
+				? "Older Verified findings omitted to fit the summary budget.\n"
+				: "";
+			generated = [
+				"## Goal\nShip the fix",
+				"## Constraints & Preferences\n- User language: Korean",
+				`## Verified findings\n${note}${rows.join("\n")}`,
+				"## Progress\n- Latest step",
+			].join("\n\n");
+
+			const result = await generateSummary(
+				messages,
+				MODEL,
+				2_000,
+				"test-key",
+				undefined,
+				undefined,
+				previousSummary,
+			);
+
+			expect(estimateTextTokensHeuristic(result)).toBeLessThanOrEqual(maxTokens);
+			expect(result).toContain(findingRow(rows.length - 1));
+			expect(result.match(/Older Verified findings omitted/g)?.length).toBe(1);
+			previousSummary = result;
+			previousResult = result;
+		}
+	});
+
+	it("truncates one oversized Verified findings entry instead of failing", async () => {
+		const hugeEntry = `- src/huge.ts:1-100 -> ${"x".repeat(40_000)}`;
+		const oversizedSummary = [
+			"## Goal\nShip the fix",
+			"## Constraints & Preferences\n- User language: Korean",
+			`## Verified findings\n${hugeEntry}`,
+			"## Progress\n- Latest step",
+		].join("\n\n");
+		vi.spyOn(ai, "completeSimple").mockResolvedValue(makeAssistantMessage(oversizedSummary));
+		const messages: AgentMessage[] = [{ role: "user", content: "Fix the build", timestamp: Date.now() }];
+
+		const result = await generateSummary(messages, MODEL, 2_000, "test-key");
+
+		const maxTokens = Math.floor(0.8 * 2_000);
+		expect(estimateTextTokensHeuristic(result)).toBeLessThanOrEqual(maxTokens);
+		expect(result).toContain("## Goal\nShip the fix");
+		expect(result).toContain("- User language: Korean");
+		expect(result).toContain("## Progress\n- Latest step");
+		expect(result).toContain("## Verified findings");
+		expect(result).toContain("- src/huge.ts:1-100 -> ");
+		expect(result).toContain("…");
+		expect(result).not.toContain(hugeEntry);
+	});
+
+	it("leaves a fitting summary unchanged even when Verified findings exceed their share", async () => {
+		const fittingSummary = [
+			"## Goal\nShip the fix",
+			"## Constraints & Preferences\n- User language: Korean",
+			"## Progress\n- Latest step",
+			`## Verified findings\n${findingRows(35).join("\n")}`,
+		].join("\n\n");
+		const maxTokens = Math.floor(0.8 * 2_000);
+		expect(estimateTextTokensHeuristic(fittingSummary)).toBeLessThanOrEqual(maxTokens);
+		const findingsTokens = estimateTextTokensHeuristic(findingRows(35).join("\n"));
+		expect(findingsTokens).toBeGreaterThan(Math.floor(maxTokens * 0.25));
+		vi.spyOn(ai, "completeSimple").mockResolvedValue(makeAssistantMessage(fittingSummary));
+		const messages: AgentMessage[] = [{ role: "user", content: "Fix the build", timestamp: Date.now() }];
+
+		const result = await generateSummary(messages, MODEL, 2_000, "test-key");
+
+		expect(result).toBe(fittingSummary);
+	});
+
+	it("leaves a custom prompt unchanged and still trims oversized findings", async () => {
+		const hugeEntry = `- src/huge.ts:1-100 -> ${"x".repeat(40_000)}`;
+		const oversizedSummary = ["## Goal\nShip the fix", `## Verified findings\n${hugeEntry}`].join("\n\n");
+		const prompts: string[] = [];
+		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context) => {
+			const content = (context as Context).messages[0].content;
+			if (Array.isArray(content)) {
+				prompts.push(
+					content
+						.filter((block): block is { type: "text"; text: string } => block.type === "text")
+						.map(block => block.text)
+						.join(""),
+				);
+			}
+			return makeAssistantMessage(oversizedSummary);
+		});
+		const messages: AgentMessage[] = [{ role: "user", content: "Fix the build", timestamp: Date.now() }];
+
+		const result = await generateSummary(messages, MODEL, 2_000, "test-key", undefined, undefined, undefined, {
+			promptOverride: "Custom summary prompt only.",
+		});
+
+		expect(prompts).toHaveLength(1);
+		expect(prompts[0]).toContain("Custom summary prompt only.");
+		expect(prompts[0]).not.toContain("The whole summary MUST stay within");
+		expect(estimateTextTokensHeuristic(result)).toBeLessThanOrEqual(Math.floor(0.8 * 2_000));
+		expect(result).toContain("- src/huge.ts:1-100 -> ");
+	});
+
+	it("handles multi-line entries, several sections, fenced headings, CRLF, and Korean text", async () => {
+		const eol = "\r\n";
+		const oldEntry = [
+			"- src/old.ts:1-20 -> 이전 결과",
+			"  continuation of old finding",
+			"  checked, no problem",
+		].join(eol);
+		const newestEntry = [
+			"- src/new.ts:30-40 -> 최신 결과",
+			"  continuation of new finding",
+			"  checked, no problem",
+		].join(eol);
+		const oversizedSummary = [
+			["## Goal", "한국어 요약을 유지한다"].join(eol),
+			["## Constraints & Preferences", "- User language: Korean"].join(eol),
+			["## Notes", "```md", "## Verified findings", "- fenced heading is not a section", "```"].join(eol),
+			["## Verified findings", oldEntry, ...findingRows(160)].join(eol),
+			["## Verified findings", newestEntry].join(eol),
+			["## Progress", "- 최신 진행"].join(eol),
+		].join(eol + eol);
+		vi.spyOn(ai, "completeSimple").mockResolvedValue(makeAssistantMessage(oversizedSummary));
+		const messages: AgentMessage[] = [{ role: "user", content: "Fix the build", timestamp: Date.now() }];
+
+		const result = await generateSummary(messages, MODEL, 2_000, "test-key");
+
+		expect(estimateTextTokensHeuristic(result)).toBeLessThanOrEqual(Math.floor(0.8 * 2_000));
+		expect(result).toContain("한국어 요약을 유지한다");
+		expect(result).toContain("최신 진행");
+		expect(result).toContain("```md\r\n## Verified findings\r\n- fenced heading is not a section\r\n```");
+		expect(result).toContain(newestEntry);
+		expect(result).not.toContain("src/old.ts:1-20 ->");
+		expect(result).toContain("Older Verified findings omitted to fit the summary budget.");
+		expect(result.match(/Older Verified findings omitted/g)?.length).toBe(1);
+		expect(result).toContain("\r\n");
 	});
 
 	it("uses a positive output cap on a small window instead of expanding to the model default", async () => {

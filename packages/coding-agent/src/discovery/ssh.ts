@@ -11,7 +11,7 @@ import { readFile } from "../capability/fs";
 import { type SSHHost, sshCapability } from "../capability/ssh";
 import type { LoadContext, LoadResult, SourceMeta } from "../capability/types";
 import { validateSshDestination } from "../ssh/utils";
-import { expandTilde } from "../tools/path-utils";
+import { expandTilde } from "../utils/expand-tilde";
 import { canonicalizePathWithinHome, createSourceMeta, expandEnvVarsDeep, getReadOptions } from "./helpers";
 
 const PROVIDER_ID = "ssh-json";

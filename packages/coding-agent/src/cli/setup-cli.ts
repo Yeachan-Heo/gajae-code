@@ -18,7 +18,11 @@ import {
 	readGjcManagedCodexHooksStatus,
 } from "../hooks/codex-native-hooks-config";
 import { theme } from "../modes/theme/theme";
-import { formatCredentialAutoImportResult, runExternalCredentialAutoImport } from "../setup/credential-auto-import";
+import {
+	type AnthropicCredentialBaseUrlResolver,
+	formatCredentialAutoImportResult,
+	runExternalCredentialAutoImport,
+} from "../setup/credential-auto-import";
 import {
 	formatDiscoverySummary,
 	getAutoImportOAuthCredentialSkips,
@@ -35,9 +39,12 @@ import type { PaseoSetupFlags, PaseoSetupOutcome } from "../setup/paseo/paseo-se
 import { checkExitCode } from "../setup/paseo/result-types";
 import {
 	addApiCompatibleProvider,
+	commitProviderSetupRename,
 	formatProviderPresetList,
 	formatProviderSetupResult,
+	type ProviderSetupRenameCleanup,
 	parseProviderCompatibility,
+	resolveAnthropicCredentialBaseUrlForSetup,
 } from "../setup/provider-onboarding";
 
 export type SetupComponent =
@@ -440,23 +447,35 @@ async function handleProviderSetup(flags: {
 				`Missing required provider setup option(s): ${missing.join(", ")}. Or use --preset <preset>.\nAvailable presets:\n${formatProviderPresetList()}`,
 			);
 		}
-		const result = await addApiCompatibleProvider({
-			compatibility: flags.compat ? parseProviderCompatibility(flags.compat) : undefined,
-			preset: flags.preset,
-			providerId: flags.provider,
-			baseUrl: flags.baseUrl,
-			apiKeyEnv: flags.apiKeyEnv,
-			models: flags.model,
-			modelsPath: flags.modelsPath,
-			force: flags.force,
-			discover: flags.discover,
-		});
-		if (flags.json) {
-			process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-			return;
+		let reloadMarker: ProviderSetupRenameCleanup | undefined;
+		try {
+			const result = await addApiCompatibleProvider({
+				compatibility: flags.compat ? parseProviderCompatibility(flags.compat) : undefined,
+				preset: flags.preset,
+				providerId: flags.provider,
+				baseUrl: flags.baseUrl,
+				apiKeyEnv: flags.apiKeyEnv,
+				models: flags.model,
+				modelsPath: flags.modelsPath,
+				force: flags.force,
+				discover: flags.discover,
+				onConfigRolledBack: () => {
+					reloadMarker?.rollback();
+				},
+				commit: (rename, stagedFile) => {
+					if (!stagedFile) throw new Error("Provider setup requires a staged config before rename.");
+					reloadMarker = commitProviderSetupRename(rename, stagedFile);
+				},
+			});
+			if (flags.json) {
+				process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+				return;
+			}
+			process.stdout.write(`${chalk.green(`${theme.status.success} Provider configured`)}\n`);
+			process.stdout.write(`${chalk.dim(formatProviderSetupResult(result))}\n`);
+		} finally {
+			reloadMarker?.settled();
 		}
-		process.stdout.write(`${chalk.green(`${theme.status.success} Provider configured`)}\n`);
-		process.stdout.write(`${chalk.dim(formatProviderSetupResult(result))}\n`);
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		if (flags.json) {
@@ -775,6 +794,7 @@ export interface CredentialsSetupDependencies {
 	openStore?: typeof SqliteAuthCredentialStore.open;
 	createAuthStorage?: (store: SqliteAuthCredentialStore) => AuthStorage;
 	discover?: Parameters<typeof runExternalCredentialAutoImport>[0]["discover"];
+	resolveAnthropicCredentialBaseUrl?: AnthropicCredentialBaseUrlResolver;
 }
 
 export async function handleCredentialsSetup(
@@ -790,6 +810,8 @@ export async function handleCredentialsSetup(
 	const store = await (deps.openStore ?? SqliteAuthCredentialStore.open)(getAgentDbPath());
 	const authStorage = deps.createAuthStorage?.(store) ?? new AuthStorage(store);
 	await authStorage.reload();
+	const resolveAnthropicCredentialBaseUrl =
+		deps.resolveAnthropicCredentialBaseUrl ?? resolveAnthropicCredentialBaseUrlForSetup;
 	try {
 		const preview = await runExternalCredentialAutoImport({
 			authStorage: {
@@ -802,6 +824,7 @@ export async function handleCredentialsSetup(
 			},
 			discover: deps.discover,
 			discoveryOptions,
+			resolveAnthropicCredentialBaseUrl,
 			trigger: "setup-cli",
 		});
 		const result = preview.discovery ?? { importable: [], skipped: [], environment: [] };
@@ -868,6 +891,7 @@ export async function handleCredentialsSetup(
 			authStorage,
 			discover: deps.discover,
 			discoveryOptions,
+			resolveAnthropicCredentialBaseUrl,
 			trigger: "setup-cli",
 		});
 
@@ -959,6 +983,14 @@ ${chalk.bold("Provider example:")}
   ${APP_NAME} setup provider --preset kunavo
   ${APP_NAME} setup provider --preset bf16
   ${APP_NAME} setup provider --preset xindu
+  ${APP_NAME} setup provider --preset droprouter
+  ${APP_NAME} setup provider --preset flatkey
+  ${APP_NAME} setup provider --preset gmicloud
+  ${APP_NAME} setup provider --preset haryai
+  ${APP_NAME} setup provider --preset voight
+  ${APP_NAME} setup provider --preset nodecode
+  ${APP_NAME} setup provider --preset oaklm
+  ${APP_NAME} setup provider --preset trustedrouter
   ${APP_NAME} setup provider --preset litellm --base-url https://litellm.example.com/v1
   ${APP_NAME} setup provider --preset openai-compatible-proxy --base-url https://gateway.example.com/v1
   MY_PROVIDER_KEY=sk-... ${APP_NAME} setup provider --compat openai --provider my-oai --base-url https://api.example.com/v1 --api-key-env MY_PROVIDER_KEY --model gpt-example

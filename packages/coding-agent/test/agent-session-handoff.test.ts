@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
 import * as compactionModule from "@gajae-code/agent-core/compaction";
-import type { AssistantMessage, ToolCall } from "@gajae-code/ai";
+import type { AssistantMessage, ProviderSessionState, ToolCall } from "@gajae-code/ai";
 import { getBundledModel } from "@gajae-code/ai/models";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { createAppendOnlyContextManager } from "@gajae-code/coding-agent/append-only-mode";
@@ -1602,5 +1602,204 @@ describe("AgentSession handoff", () => {
 
 		gate.resolve();
 		await compactPromise.catch(() => {});
+	});
+
+	it("finishes a Codex handoff after a model switch and applies the new model to the successor", async () => {
+		const codexModel = getBundledModel("openai-codex", "gpt-6.3-astra");
+		const nextModel = getBundledModel("openai", "gpt-4o");
+		if (!codexModel || !nextModel) throw new Error("Expected bundled Codex and OpenAI models");
+		authStorage.setRuntimeApiKey("openai-codex", "test-key");
+		authStorage.setRuntimeApiKey("openai", "test-key");
+		session.agent.setModel(codexModel);
+
+		let codexStateClosed = false;
+		session.providerSessionState.set("openai-codex-responses", {
+			close: () => {
+				codexStateClosed = true;
+			},
+		} satisfies ProviderSessionState);
+
+		const handoffText = "## Goal\nContinue after model switch";
+		const handoffStarted = Promise.withResolvers<void>();
+		const modelSwitchFinished = Promise.withResolvers<void>();
+		let handoffModelId: string | undefined;
+		let stateAliveWhenGenerationSettled = false;
+		vi.spyOn(compactionModule, "generateHandoff").mockImplementation(async (_messages, model, _apiKey, _options) => {
+			handoffModelId = model.id;
+			handoffStarted.resolve();
+			await modelSwitchFinished.promise;
+			stateAliveWhenGenerationSettled = !codexStateClosed;
+			if (codexStateClosed) {
+				throw new Error("Handoff generation failed: Codex websocket transport error: websocket closed (1000)");
+			}
+			return handoffText;
+		});
+
+		const previousSessionId = session.sessionId;
+		const handoffPromise = session.handoff();
+		await handoffStarted.promise;
+		await session.setModel(nextModel, "default", { cause: "user-selection" });
+		modelSwitchFinished.resolve();
+
+		const result = await handoffPromise;
+		expect(result?.document).toBe(handoffText);
+		expect(handoffModelId).toBe(codexModel.id);
+		expect(stateAliveWhenGenerationSettled).toBe(true);
+		expect(codexStateClosed).toBe(true);
+		expect(session.sessionId).not.toBe(previousSessionId);
+		expect(session.model?.provider).toBe(nextModel.provider);
+		expect(session.model?.id).toBe(nextModel.id);
+		expect(sessionManager.buildSessionContext().models.default).toBe(`${nextModel.provider}/${nextModel.id}`);
+	});
+
+	it("keeps the new model on the current session when a handoff is cancelled after switching", async () => {
+		const codexModel = getBundledModel("openai-codex", "gpt-6.3-astra");
+		const nextModel = getBundledModel("openai", "gpt-4o");
+		if (!codexModel || !nextModel) throw new Error("Expected bundled Codex and OpenAI models");
+		authStorage.setRuntimeApiKey("openai-codex", "test-key");
+		authStorage.setRuntimeApiKey("openai", "test-key");
+		session.agent.setModel(codexModel);
+
+		let codexStateClosed = false;
+		session.providerSessionState.set("openai-codex-responses", {
+			close: () => {
+				codexStateClosed = true;
+			},
+		} satisfies ProviderSessionState);
+
+		const handoffStarted = Promise.withResolvers<void>();
+		vi.spyOn(compactionModule, "generateHandoff").mockImplementation(
+			async (_messages, _model, _apiKey, _options, signal) => {
+				handoffStarted.resolve();
+				await waitForAbort(signal!);
+				return "unreachable";
+			},
+		);
+
+		const previousSessionId = session.sessionId;
+		const handoffPromise = session.handoff();
+		await handoffStarted.promise;
+		await session.setModel(nextModel, "default", { cause: "user-selection" });
+		session.abortHandoff();
+
+		await expect(handoffPromise).rejects.toThrow(/Handoff cancelled/);
+		expect(session.sessionId).toBe(previousSessionId);
+		expect(session.model?.provider).toBe(nextModel.provider);
+		expect(session.model?.id).toBe(nextModel.id);
+		expect(sessionManager.buildSessionContext().models.default).toBe(`${nextModel.provider}/${nextModel.id}`);
+		expect(codexStateClosed).toBe(true);
+	});
+
+	it("keeps a Codex compaction provider state alive across a model switch", async () => {
+		session.settings.set("compaction.keepRecentTokens", 1);
+		const codexModel = getBundledModel("openai-codex", "gpt-6.3-astra");
+		const nextModel = getBundledModel("openai", "gpt-4o");
+		if (!codexModel || !nextModel) throw new Error("Expected bundled Codex and OpenAI models");
+		authStorage.setRuntimeApiKey("openai-codex", "test-key");
+		authStorage.setRuntimeApiKey("openai", "test-key");
+		session.agent.setModel(codexModel);
+
+		const assistant: AssistantMessage = {
+			role: "assistant",
+			content: [{ type: "text", text: "large response" }],
+			api: codexModel.api,
+			provider: codexModel.provider,
+			model: codexModel.id,
+			stopReason: "stop",
+			usage: {
+				input: 4000,
+				output: 100,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 4100,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			timestamp: Date.now(),
+		};
+		sessionManager.appendMessage({ role: "user", content: "u".repeat(8000), timestamp: Date.now() });
+		sessionManager.appendMessage(assistant);
+		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+
+		const branch = sessionManager.getBranch();
+		const firstKeptEntryId = branch[branch.length - 1]!.id;
+		let codexStateClosed = false;
+		session.providerSessionState.set("openai-codex-responses", {
+			close: () => {
+				codexStateClosed = true;
+			},
+		} satisfies ProviderSessionState);
+		const compactionStarted = Promise.withResolvers<void>();
+		const modelSwitchFinished = Promise.withResolvers<void>();
+		let stateAliveWhenCompactionSettled = false;
+		vi.spyOn(compactionModule, "compact").mockImplementation(async () => {
+			compactionStarted.resolve();
+			await modelSwitchFinished.promise;
+			stateAliveWhenCompactionSettled = !codexStateClosed;
+			if (codexStateClosed) {
+				throw new Error("Codex websocket transport error: websocket closed (1000)");
+			}
+			return {
+				summary: "compacted",
+				shortSummary: "short",
+				firstKeptEntryId,
+				tokensBefore: 4100,
+				details: {},
+			};
+		});
+
+		const compactPromise = session.compact();
+		await compactionStarted.promise;
+		await session.setModel(nextModel, "default", { cause: "user-selection" });
+		modelSwitchFinished.resolve();
+
+		await expect(compactPromise).resolves.toBeDefined();
+		expect(stateAliveWhenCompactionSettled).toBe(true);
+		expect(codexStateClosed).toBe(true);
+		expect(session.model?.provider).toBe(nextModel.provider);
+		expect(session.model?.id).toBe(nextModel.id);
+	});
+
+	it("persists the live model when it changes again after the successor model snapshot", async () => {
+		const initialModel = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const nextModel = getBundledModel("openai", "gpt-4o");
+		if (!initialModel || !nextModel) throw new Error("Expected bundled Anthropic and OpenAI models");
+		authStorage.setRuntimeApiKey("openai", "test-key");
+		session.agent.setModel(initialModel);
+
+		const handoffText = "## Goal\nContinue after a second model switch";
+		const handoffStarted = Promise.withResolvers<void>();
+		const modelSwitchFinished = Promise.withResolvers<void>();
+		vi.spyOn(compactionModule, "generateHandoff").mockImplementation(async () => {
+			handoffStarted.resolve();
+			await modelSwitchFinished.promise;
+			return handoffText;
+		});
+
+		// Pause handoff after successor preparation (which snapshots the model)
+		// but before commit, so a second selection lands inside the race window.
+		const stagingPaused = Promise.withResolvers<void>();
+		const stagingRelease = Promise.withResolvers<void>();
+		const originalInitializeLocalRoot = internalUrls.initializeLocalRoot;
+		vi.spyOn(internalUrls, "initializeLocalRoot").mockImplementationOnce(async options => {
+			stagingPaused.resolve();
+			await stagingRelease.promise;
+			return await originalInitializeLocalRoot(options);
+		});
+
+		const previousSessionId = session.sessionId;
+		const handoffPromise = session.handoff();
+		await handoffStarted.promise;
+		await session.setModel(nextModel, "default", { cause: "user-selection" });
+		modelSwitchFinished.resolve();
+		await stagingPaused.promise;
+		await session.setModel(initialModel, "default", { cause: "user-selection" });
+		stagingRelease.resolve();
+
+		const result = await handoffPromise;
+		expect(result?.document).toBe(handoffText);
+		expect(session.sessionId).not.toBe(previousSessionId);
+		expect(session.model?.provider).toBe(initialModel.provider);
+		expect(session.model?.id).toBe(initialModel.id);
+		expect(sessionManager.buildSessionContext().models.default).toBe(`${initialModel.provider}/${initialModel.id}`);
 	});
 });

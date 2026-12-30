@@ -15,6 +15,7 @@ import { initTheme } from "../src/modes/theme/theme";
 import type { CompactionQueuedMessage, ComposerSubmissionOptions, InteractiveModeContext } from "../src/modes/types";
 import type { QueuedMessageEditEntry } from "../src/session/agent-session";
 import { ManagedAppendIdentityMismatchError } from "../src/session/internal/managed-session-storage";
+import * as externalEditor from "../src/utils/external-editor";
 import type { LoadedPastedImageBatch, LoadPastedImageBatchOptions } from "../src/utils/pasted-image-loading";
 import { formatPastedImageReference } from "../src/utils/pasted-image-path";
 
@@ -23,7 +24,7 @@ afterEach(() => {
 });
 
 function pasteTextContext(signal = new AbortController().signal): PasteTextContext {
-	return { signal, commit: commit => commit() };
+	return { signal, commit: commit => commit(), waitForChoice: choose => choose() };
 }
 type FakeEditor = {
 	onEscape?: () => void;
@@ -64,6 +65,7 @@ type FakeEditor = {
 
 async function createContext(options?: {
 	busyPromptMode?: "steer" | "queue";
+	cwd?: string;
 	followUpKeys?: string[];
 	ircHubOpenKeys?: string[];
 	oauthCopyKeys?: string[];
@@ -225,7 +227,6 @@ async function createContext(options?: {
 		autoCompactionLoader: undefined,
 		retryLoader: undefined,
 		autoCompactionEscapeHandler: undefined,
-		retryEscapeHandler: undefined,
 		session: {
 			isStreaming: false,
 			isCompacting: false,
@@ -271,7 +272,7 @@ async function createContext(options?: {
 		} as unknown as InteractiveModeContext["settings"],
 		sessionManager: {
 			getCwd() {
-				return "/";
+				return options?.cwd ?? "/";
 			},
 			getSessionName() {
 				return "test-session";
@@ -375,6 +376,91 @@ beforeAll(() => {
 });
 
 describe("InputController keybinding setup", () => {
+	it("finishes Windows key delivery before handing inherited stdin to the editor", async () => {
+		const { ctx, editor } = await createContext();
+		const controller = new InputController(ctx);
+		const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+		const events: string[] = [];
+		ctx.ui.suspend = () => {
+			events.push("suspend");
+		};
+		ctx.ui.start = () => {
+			events.push("resume");
+		};
+		const command = vi.spyOn(externalEditor, "getEditorCommand").mockReturnValue("test-editor");
+		const open = vi.spyOn(externalEditor, "openInEditor").mockImplementation(async (_, draft) => `${draft} edited`);
+		try {
+			Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+			setImmediate(() => events.push("read finished"));
+			editor.setText("draft");
+			const handoff = controller.openExternalEditor();
+			editor.setText("draft x");
+			await handoff;
+			expect(events).toEqual(["read finished", "suspend", "resume"]);
+			expect(editor.getText()).toBe("draft x edited");
+		} finally {
+			Object.defineProperty(process, "platform", platform);
+			open.mockRestore();
+			command.mockRestore();
+		}
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"resumes and preserves the edited draft if closing the controlling tty fails",
+		async () => {
+			const { ctx, editor } = await createContext();
+			const controller = new InputController(ctx);
+			const tty = await fs.open(import.meta.path, "r");
+			const events: string[] = [];
+			ctx.ui.suspend = () => {
+				events.push("suspend");
+			};
+			ctx.ui.start = () => {
+				events.push("start");
+			};
+			ctx.showWarning = message => {
+				events.push(message);
+			};
+			const command = vi.spyOn(externalEditor, "getEditorCommand").mockReturnValue("test-editor");
+			const open = vi.spyOn(externalEditor, "openInEditor").mockResolvedValue("edited draft");
+			const openTty = vi.spyOn(fs, "open").mockResolvedValueOnce(tty);
+			const close = vi.spyOn(tty, "close").mockRejectedValueOnce(new Error("tty close failed"));
+			try {
+				await controller.openExternalEditor();
+				expect(openTty).toHaveBeenCalledWith("/dev/tty", "r+");
+				expect(events).toEqual(["suspend", "start", expect.stringContaining("tty close failed")]);
+				expect(ctx.ui.requestRender).toHaveBeenCalled();
+				expect(editor.getText()).toBe("edited draft");
+			} finally {
+				close.mockRestore();
+				openTty.mockRestore();
+				open.mockRestore();
+				command.mockRestore();
+				await tty.close();
+			}
+		},
+	);
+
+	it("propagates a failed terminal restart instead of showing an editor warning", async () => {
+		const { ctx } = await createContext();
+		const controller = new InputController(ctx);
+		const restart = new Error("cannot restart terminal");
+		ctx.ui.suspend = vi.fn();
+		ctx.ui.start = () => {
+			throw restart;
+		};
+		ctx.showWarning = vi.fn();
+		const command = vi.spyOn(externalEditor, "getEditorCommand").mockReturnValue("test-editor");
+		const open = vi.spyOn(externalEditor, "openInEditor").mockResolvedValue(null);
+		try {
+			await expect(controller.openExternalEditor()).rejects.toBe(restart);
+			expect(ctx.showWarning).not.toHaveBeenCalled();
+		} finally {
+			open.mockRestore();
+			command.mockRestore();
+		}
+	});
+
 	it("reports model, streaming, and unfinished action availability", async () => {
 		const { InputController, ctx } = await createContext();
 		const session = ctx.session as unknown as {
@@ -1724,6 +1810,38 @@ describe("InputController pasted image path transactions", () => {
 		expect(handled).toBe(false);
 		expect(editor.getText()).toBe("");
 		expect(ctx.pendingImages).toHaveLength(0);
+	});
+});
+
+describe("InputController pasted media path transactions", () => {
+	it("inserts one path immediately and redraws multiple paths on Esc after a long choice", async () => {
+		const { InputController, ctx, spies } = await createContext({ cwd: "/workspace" });
+		Object.assign(ctx.session, { canReadVideo: () => true, canReadAudio: () => true });
+		const editor = new CustomEditor(defaultEditorTheme);
+		ctx.editor = editor;
+		const choice = Promise.withResolvers<string | undefined>();
+		spies.showHookSelector.mockReturnValueOnce(choice.promise);
+		new InputController(ctx).setupKeyHandlers();
+		const single = "'/workspace/.ovis/mixed-20261228-154938-a90a57fd.mp4' ";
+		const many = "clip.mp4 voice.wav";
+		vi.useFakeTimers();
+		try {
+			editor.handleInput(`\x1b[200~${single}\x1b[201~`);
+			expect(editor.getText()).toBe(single);
+			expect(spies.showHookSelector).not.toHaveBeenCalled();
+			editor.handleInput(`\x1b[200~${many}\x1b[201~`);
+			expect(spies.showHookSelector).toHaveBeenCalledTimes(1);
+			vi.advanceTimersByTime(30000);
+			expect(editor.getText()).toBe(single);
+			const rendered = Promise.withResolvers<string>();
+			using render = vi.spyOn(ctx.ui, "requestRender").mockImplementation(() => rendered.resolve(editor.getText()));
+			choice.resolve(undefined);
+			expect(await rendered.promise).toBe(single + many);
+			expect(render).toHaveBeenCalledTimes(1);
+		} finally {
+			vi.useRealTimers();
+			editor.dispose();
+		}
 	});
 });
 

@@ -37,20 +37,46 @@ export const INHERITED_CONTEXT_DENIED_TOOLS: ReadonlySet<string> = new Set([
 	"task",
 ]);
 
+/**
+ * Parent tools that grant local process-execution authority for Broker-side
+ * worktree preparation. Only tools that execute local processes or code belong
+ * here: remote-command tools such as `ssh` and orchestration tools such as
+ * `subsession`, `subagent`, or `task` do not authorize local package
+ * installation or repository-controlled lifecycle scripts.
+ */
+export const INHERITED_CONTEXT_EXECUTION_TOOLS: ReadonlySet<string> = new Set([
+	"bash",
+	"bisect",
+	"computer",
+	"debug",
+	"eval",
+	"lsp",
+	"monitor",
+	"python",
+	"recipe",
+]);
+
+/** Derive local process-execution authority from the parent's pre-filter active tools. */
+export function inheritedContextProcessExecution(activeToolNames: readonly string[]): boolean {
+	return activeToolNames.some(name => INHERITED_CONTEXT_EXECUTION_TOOLS.has(name));
+}
+
+export const INHERITED_CONTEXT_INSTALL_V1 = "inherited_context_install_v1";
+export const INHERITED_CONTEXT_INSTALL_V2 = "inherited_context_install_v2";
+
 /** Remove tools a hosted child must never be authorized to execute. */
 export function filterInheritedContextTools(activeToolNames: readonly string[]): string[] {
 	return activeToolNames.filter(name => !INHERITED_CONTEXT_DENIED_TOOLS.has(name));
 }
 
-/** Credential-free, process-private snapshot; never part of a public spawn receipt. */
-export interface InheritedContext {
-	version: 1;
+interface InheritedContextBase {
 	agentDir: string;
 	auth: "persisted" | "runtime";
 	authStore: string;
 	/** Persisted credential row the parent binds; absent for sealed runtime credentials. */
 	credentialRowId?: number;
 	enableMcpAutoload: boolean;
+	requireProjectMcpOptIn?: true;
 	modelId: string;
 	tools: string[];
 	/** Active MCP tool name -> parent-authorized server implementation identity. */
@@ -63,6 +89,33 @@ export interface InheritedContext {
 	depth?: number;
 }
 
+/** The original V1 wire contract; it carries no explicit process-execution bit. */
+export interface InheritedContextV1 extends InheritedContextBase {
+	version: 1;
+}
+
+/** V2 adds an explicit, signed local process-execution authority bit. */
+export interface InheritedContextV2 extends InheritedContextBase {
+	version: 2;
+	processExecution: boolean;
+}
+
+/** Credential-free, process-private snapshot; never part of a public spawn receipt. */
+export type InheritedContext = InheritedContextV1 | InheritedContextV2;
+
+/** V1 contexts carry no explicit local execution authority, so they fail closed. */
+export function inheritedContextGrantsProcessExecution(context: InheritedContext): boolean {
+	return context.version === 2 && context.processExecution === true;
+}
+
+/** Project a context onto the wire version a negotiated peer supports. */
+export function inheritedContextForVersion(context: InheritedContext, version: 1 | 2): InheritedContext {
+	if (version === 2) return context;
+	if (context.version === 1) return context;
+	const { processExecution: _processExecution, ...common } = context;
+	return { ...common, version: 1 };
+}
+
 export interface InheritedContextBinding {
 	childId: string;
 	leaseId: string;
@@ -73,6 +126,17 @@ export interface InheritedLaunchBinding extends InheritedContextBinding {
 	/** Persisted credential row to bind; absent when the parent authorizes sealed runtime credentials. */
 	credentialRowId?: number;
 	enableMcpAutoload: boolean;
+	requireProjectMcpOptIn?: true;
+}
+
+/** Only pre-discovery authority crosses the launch boundary, never the parent's tool list. */
+export function inheritedLaunchPolicy(context: InheritedContext) {
+	const credentialRowId = context.credentialRowId;
+	return {
+		...(credentialRowId === undefined ? {} : { credentialRowId }),
+		enableMcpAutoload: context.enableMcpAutoload,
+		...(context.requireProjectMcpOptIn ? { requireProjectMcpOptIn: true as const } : {}),
+	};
 }
 
 function isCredentialRowId(value: unknown): value is number {
@@ -81,9 +145,10 @@ function isCredentialRowId(value: unknown): value is number {
 
 export function isInheritedLaunchBinding(value: unknown): value is InheritedLaunchBinding {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-	const { enableMcpAutoload, credentialRowId, ...binding } = value as Record<string, unknown>;
+	const { enableMcpAutoload, requireProjectMcpOptIn, credentialRowId, ...binding } = value as Record<string, unknown>;
 	return (
 		typeof enableMcpAutoload === "boolean" &&
+		(requireProjectMcpOptIn === undefined || requireProjectMcpOptIn === true) &&
 		(credentialRowId === undefined || isCredentialRowId(credentialRowId)) &&
 		isInheritedContextBinding(binding)
 	);
@@ -176,32 +241,35 @@ export function openRuntimeAuth(key: string, sealed: SealedRuntimeAuth): Inherit
 	}
 }
 
-export function isInheritedContext(value: unknown): value is InheritedContext {
-	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-	const item = value as Record<string, unknown>;
+const INHERITED_CONTEXT_KEYS = [
+	"version",
+	"agentDir",
+	"auth",
+	"authStore",
+	"credentialRowId",
+	"enableMcpAutoload",
+	"requireProjectMcpOptIn",
+	"modelId",
+	"tools",
+	"mcpTools",
+	"readOnly",
+	"plan",
+	"runtimeAuth",
+	"clientOnlyCapabilities",
+	"rootSessionId",
+	"depth",
+] as const;
+
+function isInheritedContextCommon(item: Record<string, unknown>): boolean {
+	const auth = item.auth;
 	return (
-		Object.keys(item).every(key =>
-			[
-				"version",
-				"agentDir",
-				"auth",
-				"authStore",
-				"credentialRowId",
-				"enableMcpAutoload",
-				"modelId",
-				"tools",
-				"mcpTools",
-				"readOnly",
-				"plan",
-				"runtimeAuth",
-				"clientOnlyCapabilities",
-				"rootSessionId",
-				"depth",
-			].includes(key),
-		) &&
-		item.version === 1 &&
-		(item.auth === "persisted" || item.auth === "runtime") &&
-		(item.auth === "runtime" ? isSealedRuntimeAuth(item.runtimeAuth) : item.runtimeAuth === undefined) &&
+		(auth === "persisted" || auth === "runtime") &&
+		(auth === "runtime" ? isSealedRuntimeAuth(item.runtimeAuth) : item.runtimeAuth === undefined) &&
+		(auth === "persisted"
+			? isCredentialRowId(item.credentialRowId)
+			: item.credentialRowId === undefined || isCredentialRowId(item.credentialRowId)) &&
+		typeof item.enableMcpAutoload === "boolean" &&
+		(item.requireProjectMcpOptIn === undefined || item.requireProjectMcpOptIn === true) &&
 		(item.clientOnlyCapabilities === undefined ||
 			(Array.isArray(item.clientOnlyCapabilities) &&
 				item.clientOnlyCapabilities.length <= 32 &&
@@ -214,8 +282,6 @@ export function isInheritedContext(value: unknown): value is InheritedContext {
 				item.rootSessionId.length <= 256)) &&
 		(item.depth === undefined ||
 			(typeof item.depth === "number" && Number.isInteger(item.depth) && item.depth >= 0 && item.depth <= 64)) &&
-		typeof item.enableMcpAutoload === "boolean" &&
-		(item.credentialRowId === undefined || isCredentialRowId(item.credentialRowId)) &&
 		typeof item.authStore === "string" &&
 		/^[a-f0-9]{64}$/.test(item.authStore) &&
 		typeof item.modelId === "string" &&
@@ -230,6 +296,33 @@ export function isInheritedContext(value: unknown): value is InheritedContext {
 		item.tools.every(tool => typeof tool === "string" && /^[A-Za-z0-9_.:-]{1,256}$/.test(tool)) &&
 		isInheritedMcpToolBindings(item.mcpTools)
 	);
+}
+
+export function isInheritedContextV1(value: unknown): value is InheritedContextV1 {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+	const item = value as Record<string, unknown>;
+	return (
+		item.version === 1 &&
+		Object.keys(item).every(key => (INHERITED_CONTEXT_KEYS as readonly string[]).includes(key)) &&
+		isInheritedContextCommon(item)
+	);
+}
+
+export function isInheritedContextV2(value: unknown): value is InheritedContextV2 {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+	const item = value as Record<string, unknown>;
+	return (
+		item.version === 2 &&
+		Object.keys(item).every(
+			key => key === "processExecution" || (INHERITED_CONTEXT_KEYS as readonly string[]).includes(key),
+		) &&
+		typeof item.processExecution === "boolean" &&
+		isInheritedContextCommon(item)
+	);
+}
+
+export function isInheritedContext(value: unknown): value is InheritedContext {
+	return isInheritedContextV1(value) || isInheritedContextV2(value);
 }
 
 function isInheritedMcpToolBindings(value: unknown): value is Record<string, string> {
@@ -260,33 +353,44 @@ export function isInheritedContextBinding(value: unknown): value is InheritedCon
 }
 
 function signature(key: string, binding: InheritedContextBinding, context: InheritedContext): string {
-	return createHmac("sha256", Buffer.from(key, "hex"))
-		.update(
-			JSON.stringify([
-				"inherited-context-v1",
-				binding.childId,
-				binding.leaseId,
-				binding.grantEpoch,
-				context.version,
-				context.agentDir,
-				context.auth,
-				context.authStore,
-				context.credentialRowId,
-				context.enableMcpAutoload,
-				context.modelId,
-				context.tools,
-				canonicalMcpToolBindings(context.mcpTools),
-				context.readOnly,
-				context.plan,
-				context.runtimeAuth?.iv ?? null,
-				context.runtimeAuth?.tag ?? null,
-				context.runtimeAuth?.ciphertext ?? null,
-				context.clientOnlyCapabilities ?? null,
-				context.rootSessionId ?? null,
-				context.depth ?? null,
-			]),
-		)
-		.digest("hex");
+	const common = [
+		binding.childId,
+		binding.leaseId,
+		binding.grantEpoch,
+		context.version,
+		context.agentDir,
+		context.auth,
+		context.authStore,
+		context.credentialRowId,
+		context.enableMcpAutoload,
+		context.modelId,
+		context.tools,
+		canonicalMcpToolBindings(context.mcpTools),
+		context.readOnly,
+		context.plan,
+	];
+	const extension = [
+		...(context.runtimeAuth ? [context.runtimeAuth.iv, context.runtimeAuth.tag, context.runtimeAuth.ciphertext] : []),
+		...(context.clientOnlyCapabilities !== undefined ? [context.clientOnlyCapabilities] : []),
+		...(context.rootSessionId !== undefined ? [context.rootSessionId] : []),
+		...(context.depth !== undefined ? [context.depth] : []),
+	];
+	const payload =
+		context.version === 1
+			? [
+					"inherited-context-v1",
+					...common,
+					...(context.requireProjectMcpOptIn ? ["requireProjectMcpOptIn"] : []),
+					...extension,
+				]
+			: [
+					"inherited-context-v2",
+					...common,
+					context.processExecution,
+					...(context.requireProjectMcpOptIn ? ["requireProjectMcpOptIn"] : []),
+					...extension,
+				];
+	return createHmac("sha256", Buffer.from(key, "hex")).update(JSON.stringify(payload)).digest("hex");
 }
 
 export function inheritedContextFrame(
@@ -303,10 +407,7 @@ export function inheritedContextFrame(
 	};
 }
 
-/**
- * Signed tool allowlist for a hosted child at `childDepth`. A child may spawn
- * only while its own children remain inside the Broker's root depth budget.
- */
+/** Signed tool allowlist for a hosted child at `childDepth`. A child may spawn only while its own children remain inside the Broker's root depth budget. */
 const CLIENT_ROUTED_TOOL_CAPABILITIES: Record<string, string> = {
 	read: "fs.readTextFile",
 	write: "fs.writeTextFile",
@@ -375,6 +476,10 @@ export class InheritedContextGate {
 
 	get enableMcpAutoload(): boolean {
 		return this.#binding.enableMcpAutoload;
+	}
+
+	get requireProjectMcpOptIn(): boolean {
+		return this.#binding.requireProjectMcpOptIn === true;
 	}
 
 	get credentialRowId(): number | undefined {
@@ -459,10 +564,9 @@ export class InheritedContextGate {
 			binding.grantEpoch !== this.#binding.grantEpoch ||
 			frame.context.agentDir !== this.#agentDir ||
 			frame.context.authStore !== this.#authStore ||
-			(frame.context.credentialRowId !== undefined &&
-				this.credentialRowId !== undefined &&
-				frame.context.credentialRowId !== this.credentialRowId) ||
+			frame.context.credentialRowId !== this.credentialRowId ||
 			frame.context.enableMcpAutoload !== this.enableMcpAutoload ||
+			frame.context.requireProjectMcpOptIn !== this.#binding.requireProjectMcpOptIn ||
 			frame.context.modelId !== this.#modelId ||
 			typeof frame.signature !== "string" ||
 			!/^[a-f0-9]{64}$/.test(frame.signature)
@@ -475,14 +579,15 @@ export class InheritedContextGate {
 			runtimeAuth = openRuntimeAuth(this.#key, frame.context.runtimeAuth);
 			if (!runtimeAuth) return false;
 		}
-		this.#context = {
+		const context: InheritedContext = {
 			...frame.context,
 			tools: [...frame.context.tools],
 			mcpTools: { ...frame.context.mcpTools },
 		};
+		this.#context = context;
 		this.#runtimeAuth = runtimeAuth;
 		this.#installation.resolve(true);
-		for (const listener of this.#installListeners) listener(this.#context, this.#runtimeAuth);
+		for (const listener of this.#installListeners) listener(context, this.#runtimeAuth);
 		return true;
 	}
 
@@ -503,7 +608,7 @@ export class InheritedContextGate {
 		if (!this.installed) throw new Error("Inherited context must be installed before accepting a turn.");
 	}
 
-	assertTool(name: string, mcpServerIdentity?: string | null): void {
+	assertTool(name: string, mcpServerIdentity?: string | null, builtinProvenance = false): void {
 		this.assertTurn();
 		const context = this.#context!;
 		const clientCapability = CLIENT_ROUTED_TOOL_CAPABILITIES[name];
@@ -515,7 +620,7 @@ export class InheritedContextGate {
 		if (
 			!context.tools.includes(name) ||
 			(clientCapability !== undefined && context.clientOnlyCapabilities?.includes(clientCapability) === true) ||
-			((context.readOnly || context.plan) && !["read", "find", "search"].includes(name))
+			((context.readOnly || context.plan) && (!["read", "find", "search"].includes(name) || !builtinProvenance))
 		)
 			throw new Error("Tool execution is prohibited by inherited parent restrictions.");
 		const expectedMcpIdentity = Object.hasOwn(context.mcpTools, name) ? context.mcpTools[name] : undefined;

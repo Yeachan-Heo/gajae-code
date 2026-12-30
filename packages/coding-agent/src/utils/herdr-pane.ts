@@ -22,6 +22,7 @@
  */
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
+import * as net from "node:net";
 import * as path from "node:path";
 import { getTrustedAgentFile, getTrustedHomeDir, logger } from "@gajae-code/utils";
 import { nativeProcessBindings } from "@gajae-code/utils/native-process";
@@ -524,6 +525,117 @@ function buildOwnerMarker(paneId: string, pid: number, incarnation: string | und
 	return JSON.stringify(marker);
 }
 
+function isPrivateSocketDirectory(socketDirectory: string): boolean {
+	try {
+		const directory = fs.lstatSync(socketDirectory);
+		const uid = process.getuid?.();
+		if (directory.isDirectory() && uid !== undefined && directory.uid === uid && !(directory.mode & 0o022)) {
+			return true;
+		}
+		logger.debug("herdr socket directory is not user-private", { socketDirectory });
+	} catch (error) {
+		logger.debug("herdr socket directory inspection failed", { error: String(error) });
+	}
+	return false;
+}
+
+function isLocalPaneSocket(socketPath: string): boolean {
+	if (!path.isAbsolute(socketPath) || path.normalize(socketPath) !== socketPath) return false;
+	if (!isPrivateSocketDirectory(path.dirname(socketPath))) return false;
+	try {
+		const socket = fs.lstatSync(socketPath);
+		return socket.isSocket() && socket.uid === process.getuid?.();
+	} catch {
+		return false;
+	}
+}
+
+const SCROLL_TIMEOUT_MS = 500;
+const MAX_SCROLL_RESPONSE_BYTES = 64 * 1024;
+
+function readScrollOffset(line: string, id: string, paneId: string): number | undefined {
+	try {
+		const reply = JSON.parse(line) as {
+			id?: unknown;
+			error?: unknown;
+			result?: {
+				type?: unknown;
+				pane?: { pane_id?: unknown; scroll?: { offset_from_bottom: number; max_offset_from_bottom: number } };
+			};
+		};
+		const pane = reply.result?.pane;
+		const scroll = pane?.scroll;
+		if (
+			reply.id === id &&
+			reply.error == null &&
+			reply.result?.type === "pane_info" &&
+			pane?.pane_id === paneId &&
+			scroll !== undefined &&
+			Number.isSafeInteger(scroll.offset_from_bottom) &&
+			Number.isSafeInteger(scroll.max_offset_from_bottom) &&
+			scroll.offset_from_bottom >= 0 &&
+			scroll.offset_from_bottom <= scroll.max_offset_from_bottom
+		)
+			return scroll.offset_from_bottom;
+	} catch {
+		return undefined;
+	}
+}
+
+/** One absolute scroll request per call. The TUI owns ordering and coalescing. */
+export function createHerdrHistoryScroller(
+	options: HerdrReporterOptions = {},
+): ((offsetFromBottom: number) => Promise<number | "unsent" | undefined>) | undefined {
+	const pane = resolveHerdrPaneEnvironment(options);
+	if (!pane?.socketPath || !isLocalPaneSocket(pane.socketPath)) return undefined;
+	const { paneId, socketPath } = pane;
+	return async offsetFromBottom => {
+		// A server handoff may have replaced the path since the last input.
+		if (!Number.isSafeInteger(offsetFromBottom) || offsetFromBottom < 0 || !isLocalPaneSocket(socketPath))
+			return "unsent";
+		const id = crypto.randomUUID();
+		const request = { id, method: "pane.scroll", params: { pane_id: paneId, offset_from_bottom: offsetFromBottom } };
+		const { promise, resolve } = Promise.withResolvers<number | "unsent" | undefined>();
+		const socket = new net.Socket();
+		let attemptedWrite = false;
+		const fail = () => {
+			socket.destroy();
+			resolve(attemptedWrite ? undefined : "unsent");
+		};
+		const timer = setTimeout(fail, SCROLL_TIMEOUT_MS);
+		try {
+			const chunks: Buffer[] = [];
+			let bytes = 0;
+			socket.once("error", fail);
+			socket.once("close", fail);
+			socket.once("end", fail);
+			socket.on("data", (chunk: Buffer) => {
+				const newline = chunk.indexOf(10);
+				const part = newline < 0 ? chunk : chunk.subarray(0, newline);
+				bytes += part.length;
+				if (bytes > MAX_SCROLL_RESPONSE_BYTES) return fail();
+				chunks.push(part);
+				if (newline >= 0) resolve(readScrollOffset(Buffer.concat(chunks).toString("utf8"), id, paneId));
+			});
+			socket.connect(socketPath, () => {
+				if (socket.destroyed) return;
+				try {
+					attemptedWrite = true;
+					socket.write(`${JSON.stringify(request)}\n`);
+				} catch {
+					fail();
+				}
+			});
+			return await promise;
+		} catch {
+			return attemptedWrite ? undefined : "unsent";
+		} finally {
+			clearTimeout(timer);
+			socket.destroy();
+		}
+	};
+}
+
 /**
  * Watch for the Herdr server being replaced under a live pane.
  *
@@ -555,23 +667,7 @@ function watchSocketReplacement(socketPath: string, onReplaced: () => void): () 
 	};
 
 	const socketDirectory = path.dirname(socketPath);
-	try {
-		const directory = fs.lstatSync(socketDirectory);
-		const uid = process.getuid?.();
-		if (
-			!directory.isDirectory() ||
-			directory.isSymbolicLink() ||
-			uid === undefined ||
-			directory.uid !== uid ||
-			directory.mode & 0o022
-		) {
-			logger.debug("herdr socket directory is not user-private", { socketDirectory });
-			return () => {};
-		}
-	} catch (error) {
-		logger.debug("herdr socket directory inspection failed", { error: String(error) });
-		return () => {};
-	}
+	if (!isPrivateSocketDirectory(socketDirectory)) return () => {};
 
 	let seen: string | undefined;
 	let settle: NodeJS.Timeout | undefined;

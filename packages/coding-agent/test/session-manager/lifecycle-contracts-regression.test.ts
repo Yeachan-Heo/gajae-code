@@ -346,7 +346,22 @@ describe("lifecycle contracts regression (PR #6428)", () => {
 					// Scenario 1b: cross-manager restore
 					const managerB = SessionManager.create(root.path(), root.path(), storage);
 					try {
+						const previousId = managerB.getSessionId();
+						const malformed: SessionStateSnapshot = JSON.parse(
+							JSON.stringify({
+								...transformedSnapshot,
+								plainDiskFullRepairPending: true,
+								plainDiskFullRepairExpected: { sessionFile: sessionFileA, stat: null },
+							}),
+						);
+						expect(() => managerB.restoreState(malformed)).toThrow("Invalid session snapshot stat.");
+						expect(managerB.getSessionId()).toBe(previousId);
 						managerB.restoreState(transformedSnapshot);
+						const baseline = snapshotA.plainKnownTranscriptStat;
+						if (!baseline) throw new Error(`${testCase.name}: Missing transcript baseline`);
+						expect(baseline.stat.ino).toBe(explicitIdentity.ino);
+						expect(baseline.stat.mtimeNs).toBe(explicitIdentity.mtimeNs);
+						expect(managerB.captureState().plainKnownTranscriptStat).toEqual(baseline);
 						expect(managerB.getSessionId()).toBe(snapshotA.sessionId);
 						expect(managerB.getSessionFile()).toBe(sessionFileA);
 						managerB.appendMessage({ role: "user", content: "response", timestamp: 2 });

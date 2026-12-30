@@ -195,7 +195,8 @@ describe("AgentSession deep-interview continuation", () => {
 
 	it("schedules one wake for an empty non-admitted steer fallback", async () => {
 		const wake = Promise.withResolvers<void>();
-		const continueQueuedSpy = vi.spyOn(session.agent, "continueQueuedMessages").mockImplementation(async () => {
+		const continueQueuedSpy = vi.spyOn(session.agent, "continueQueuedMessages").mockImplementation(async options => {
+			options?.onRunAccepted?.(undefined as never, { consumedQueuedMessages: [] });
 			wake.resolve();
 			session.agent.clearFollowUpQueue();
 		});
@@ -215,7 +216,8 @@ describe("AgentSession deep-interview continuation", () => {
 		const secondWake = Promise.withResolvers<void>();
 		const queuedAtWake: string[][] = [];
 		let wakeCount = 0;
-		const continueQueuedSpy = vi.spyOn(session.agent, "continueQueuedMessages").mockImplementation(async () => {
+		const continueQueuedSpy = vi.spyOn(session.agent, "continueQueuedMessages").mockImplementation(async options => {
+			options?.onRunAccepted?.(undefined as never, { consumedQueuedMessages: [] });
 			queuedAtWake.push([...session.getQueuedMessages().followUp]);
 			wakeCount++;
 			if (wakeCount === 1) firstWake.resolve();
@@ -818,8 +820,11 @@ describe("AgentSession deep-interview continuation", () => {
 
 	it("resets the attempt budget on a genuine user prompt", async () => {
 		await activateWorkflow("deep-interview");
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-		const continueQueuedSpy = vi.spyOn(session.agent, "continueQueuedMessages").mockImplementation(async () => {
+		const continueSpy = vi.spyOn(session.agent, "continue").mockImplementation(async options => {
+			options?.onRunAccepted?.(undefined as never, { consumedQueuedMessages: [] });
+		});
+		const continueQueuedSpy = vi.spyOn(session.agent, "continueQueuedMessages").mockImplementation(async options => {
+			options?.onRunAccepted?.(undefined as never, { consumedQueuedMessages: [] });
 			session.agent.clearFollowUpQueue();
 		});
 
@@ -929,7 +934,8 @@ describe("AgentSession deep-interview continuation", () => {
 	it("supersedes an old stop when a genuine queued user input arrives before agent_end", async () => {
 		await activateWorkflow("deep-interview");
 		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-		const continueQueuedSpy = vi.spyOn(session.agent, "continueQueuedMessages").mockImplementation(async () => {
+		const continueQueuedSpy = vi.spyOn(session.agent, "continueQueuedMessages").mockImplementation(async options => {
+			options?.onRunAccepted?.(undefined as never, { consumedQueuedMessages: [] });
 			session.clearQueue();
 		});
 		const assistantMessage = { ...createAssistantMessage("Round recorded."), timestamp: 100 };
@@ -970,7 +976,8 @@ describe("AgentSession deep-interview continuation", () => {
 	it("keeps a superseded assistant stop terminal after a newer user turn starts", async () => {
 		await activateWorkflow("deep-interview");
 		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-		const continueQueuedSpy = vi.spyOn(session.agent, "continueQueuedMessages").mockImplementation(async () => {
+		const continueQueuedSpy = vi.spyOn(session.agent, "continueQueuedMessages").mockImplementation(async options => {
+			options?.onRunAccepted?.(undefined as never, { consumedQueuedMessages: [] });
 			session.clearQueue();
 		});
 		const assistantMessage = { ...createAssistantMessage("Round recorded."), timestamp: 100 };
@@ -1314,9 +1321,12 @@ describe("AgentSession deep-interview continuation", () => {
 
 	it("claims genuine ingress exactly once while synthetic and agent-attributed streaming inputs cannot supersede", async () => {
 		await activateWorkflow("deep-interview");
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
+		const continueSpy = vi.spyOn(session.agent, "continue").mockImplementation(async options => {
+			options?.onRunAccepted?.(undefined as never, { consumedQueuedMessages: [] });
+		});
 		const queuedBatches: string[][] = [];
-		const continueQueuedSpy = vi.spyOn(session.agent, "continueQueuedMessages").mockImplementation(async () => {
+		const continueQueuedSpy = vi.spyOn(session.agent, "continueQueuedMessages").mockImplementation(async options => {
+			options?.onRunAccepted?.(undefined as never, { consumedQueuedMessages: [] });
 			queuedBatches.push([...session.getQueuedMessages().followUp]);
 			session.clearQueue();
 		});

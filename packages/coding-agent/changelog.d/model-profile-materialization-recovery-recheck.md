@@ -1,0 +1,7 @@
+### Fixed
+
+- Interrupted model-profile materialization recovery now rechecks the durable receipt, target chain, and current durable `enabledModels` policy before persisting the recovered default, so a newer default or enabled-model narrowing from another process during SDK startup or `switchSession` is not overwritten by a stale recovery publication. A startup or session switch whose recovered model evidence is invalidated or unavailable now fails closed before the first turn, and receipts bind the canonical originating transcript path so copied transcripts cannot authorize recovery into another file.
+- Recovery rechecks disabled providers, supports stable symlinked project settings, and refuses non-regular settings files. Failed startup cannot unregister a newer session with the same agent ID.
+- Older v1 receipts can be verified against the canonical name or the spelling used to reopen the file. If a different historical spelling is unknown, the saved chain is retained; reopen with the original spelling to recover it.
+- Profile recovery respects enabled models and chat capabilities. Returning to an older branch after a completed recovery no longer reapplies the recovered default.
+- Recovery receipts now persist and verify the default-role generation they were bound to. A ledger written before receipts existed cannot prove an interruption and retains the saved chain. The generic settings fallback also stays inside the enabled chat set instead of installing an excluded model when the committed default is rejected.

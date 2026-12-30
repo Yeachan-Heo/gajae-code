@@ -1,14 +1,18 @@
 import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
+import type { AgentToolContext } from "@gajae-code/agent-core";
+import { Settings } from "../src/config/settings";
 import type { ClientBridge, ClientBridgeTerminalHandle } from "../src/session/client-bridge";
-import { truncateHeadBytes, truncateTailBytes } from "../src/session/streaming-output";
+import { SessionManager } from "../src/session/session-manager";
+import { DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes, truncateTailBytes } from "../src/session/streaming-output";
 import type { ToolSession } from "../src/tools";
 import { BashTool } from "../src/tools/bash";
+import { formatTruncationFooter, wrapToolWithMetaNotice } from "../src/tools/output-meta";
 import { stubBashExecutorSettings } from "./helpers/tool-session-settings";
 
 interface SessionOptions {
 	tailKiB?: number;
 	headKiB?: number;
-	saveArtifact?: (content: string, type: string) => Promise<string>;
+	saveArtifact?: (content: string, type: string) => Promise<string | undefined>;
 }
 
 function makeSession(bridge: ClientBridge, options: SessionOptions = {}): ToolSession {
@@ -234,6 +238,166 @@ describe("BashTool ACP terminal routing", () => {
 		expect(result.details?.meta?.truncation?.direction).toBe("middle");
 	});
 
+	it("preserves a non-zero ACP exit when artifact save throws a non-string Error.message", async () => {
+		const stubText = `HEAD\n${"middle line\n".repeat(300)}TAIL\n`;
+		const manager = SessionManager.inMemory();
+		const malformed = new Error("unused");
+		Object.defineProperty(malformed, "message", { value: 42 });
+		const saveArtifact = spyOn(manager, "saveArtifact").mockRejectedValue(malformed);
+		const handle: ClientBridgeTerminalHandle = {
+			terminalId: "term-malformed-save-error",
+			waitForExit: async () => ({ exitCode: 7, signal: null }),
+			currentOutput: async () => ({ output: stubText, truncated: false }),
+			kill: async () => {},
+			release: async () => {},
+		};
+		const bridge: ClientBridge = {
+			capabilities: { terminal: true },
+			createTerminal: async () => handle,
+		};
+		const session = makeSession(bridge, {
+			tailKiB: 1,
+			saveArtifact: (content, type) => manager.saveArtifact(content, type),
+		});
+		const tool = wrapToolWithMetaNotice(new BashTool(session));
+		const settings = Settings.isolated({
+			"tools.bashOutputTailBytes": 1,
+			"tools.bashOutputHeadBytes": 0,
+			"tools.maxInlineResultBytes": 12,
+		});
+
+		let caught: unknown;
+		try {
+			await tool.execute("call-malformed-save-error", { command: "wide-output && exit 7" }, undefined, undefined, {
+				settings,
+				sessionManager: manager,
+			} as unknown as AgentToolContext);
+		} catch (error) {
+			caught = error;
+		} finally {
+			await manager.close();
+		}
+
+		expect(caught).toBeInstanceOf(Error);
+		const message = caught instanceof Error ? caught.message : "";
+		expect(message).toContain("Command exited with code 7");
+		expect(message).not.toContain("is not a function");
+		expect(message).not.toContain("artifact://");
+		expect(saveArtifact).toHaveBeenCalledTimes(1);
+	});
+
+	for (const saved of [true, false]) {
+		it(`keeps the initial ACP cut after redaction alone shrinks the excerpt (saved=${saved})`, async () => {
+			// A unique final unit prevents overlapping matches across adjacent values.
+			const secret = `${"private-".repeat(7)}end-mark`;
+			const output = "x".repeat(2048) + secret.repeat(32);
+			const manager = SessionManager.inMemory();
+			const save = spyOn(manager, "saveArtifact").mockResolvedValue(saved ? "23" : undefined);
+			const session = makeSession(
+				{
+					capabilities: { terminal: true },
+					createTerminal: async () => ({
+						terminalId: "masked-original",
+						waitForExit: async () => ({ exitCode: 0, signal: null }),
+						currentOutput: async () => ({ output, truncated: false }),
+						kill: async () => {},
+						release: async () => {},
+					}),
+				},
+				{ tailKiB: 2, saveArtifact: (content, type) => manager.saveArtifact(content, type) },
+			);
+			const before = process.env.GJC_ACP_OUTPUT_TEST_SECRET;
+			try {
+				process.env.GJC_ACP_OUTPUT_TEST_SECRET = secret;
+				const settings = Settings.isolated({
+					"tools.bashOutputTailBytes": 2,
+					"tools.bashOutputHeadBytes": 0,
+					"tools.maxInlineResultBytes": 1,
+					"secrets.enabled": true,
+				});
+				const result = await wrapToolWithMetaNotice(new BashTool(session)).execute(
+					"masked",
+					{ command: "wide-output" },
+					undefined,
+					undefined,
+					{ settings, sessionManager: manager } as unknown as AgentToolContext,
+				);
+				const text = result.content.find(block => block.type === "text")?.text ?? "";
+				const truncation = result.details?.meta?.truncation;
+				if (!truncation) throw new Error("missing initial ACP truncation");
+				expect(save).toHaveBeenCalledTimes(1);
+				expect(text).toContain("[REDACTED]".repeat(32));
+				expect(text).not.toContain(secret);
+				expect(truncation.shownRange).toBeUndefined();
+				expect(text).toContain("of rendered output after truncation");
+				expect(formatTruncationFooter(truncation)).toContain("of rendered output after truncation");
+				expect(text.match(/artifact:\/\/23|Bash output artifact unavailable/g)).toHaveLength(1);
+			} finally {
+				if (before === undefined) delete process.env.GJC_ACP_OUTPUT_TEST_SECRET;
+				else process.env.GJC_ACP_OUTPUT_TEST_SECRET = before;
+				await manager.close();
+			}
+		});
+	}
+
+	it("keeps a partial ACP artifact reference once after the inline backstop", async () => {
+		const tailSentinel = "ACP-PARTIAL-TAIL";
+		const output = `${"a".repeat(DEFAULT_ARTIFACT_MAX_BYTES + 4096)}\n${tailSentinel}\n`;
+		const omittedBytes = Buffer.byteLength(output, "utf-8") - DEFAULT_ARTIFACT_MAX_BYTES;
+		const manager = SessionManager.inMemory();
+		const saveArtifact = spyOn(manager, "saveArtifact").mockResolvedValue("acp-partial-output");
+		const handle: ClientBridgeTerminalHandle = {
+			terminalId: "term-partial-save",
+			waitForExit: async () => ({ exitCode: 0, signal: null }),
+			currentOutput: async () => ({ output, truncated: false }),
+			kill: async () => {},
+			release: async () => {},
+		};
+		const bridge: ClientBridge = {
+			capabilities: { terminal: true },
+			createTerminal: async () => handle,
+		};
+		const session = makeSession(bridge, {
+			tailKiB: 20,
+			saveArtifact: (content, type) => manager.saveArtifact(content, type),
+		});
+		const tool = wrapToolWithMetaNotice(new BashTool(session));
+		const settings = Settings.isolated({
+			"tools.bashOutputTailBytes": 20,
+			"tools.bashOutputHeadBytes": 0,
+			"tools.maxInlineResultBytes": 12,
+		});
+
+		const result = await tool
+			.execute("call-partial-save", { command: "wide-output" }, undefined, undefined, {
+				settings,
+				sessionManager: manager,
+			} as unknown as AgentToolContext)
+			.finally(async () => {
+				await manager.close();
+			});
+		const text = result.content.find(block => block.type === "text")?.text ?? "";
+
+		expect(saveArtifact.mock.calls).toEqual([[output, "bash-original"]]);
+		expect(result.details?.meta?.truncation?.artifactId).toBe("acp-partial-output");
+		expect(result.details?.meta?.truncation?.artifactTruncatedBytes).toBe(omittedBytes);
+		expect(result.details?.meta?.truncation?.outputBytes).toBeLessThanOrEqual(12 * 1024);
+		expect(text).toContain(tailSentinel);
+		expect(text).toContain("for retained output");
+		const truncation = result.details?.meta?.truncation;
+		if (!truncation) throw new Error("missing ACP excerpt metadata");
+		expect(truncation.shownRange).toBeUndefined();
+		expect(text).toContain("of rendered output after truncation");
+		expect(text).not.toContain("Showing lines");
+		expect(formatTruncationFooter(truncation)).toContain("of rendered output after truncation");
+		expect(text).toContain("omitted by the artifact storage cap");
+		expect(text.match(/artifact:\/\/acp-partial-output/gu)).toHaveLength(1);
+		expect(text.match(/for retained output/gu)).toHaveLength(1);
+		expect(text.match(/omitted by the artifact storage cap/gu)).toHaveLength(1);
+		expect(text).not.toContain("for full output");
+		expect(JSON.stringify(result)).not.toContain("for full output");
+	});
+
 	it("surfaces bounded artifact-save diagnostics without inventing a URI", async () => {
 		const stubText = `HEAD\n${"middle\n".repeat(800)}TAIL\n`;
 		const saveArtifact = mock(async (_content: string, _type: string): Promise<string> => {
@@ -285,6 +449,156 @@ describe("BashTool ACP terminal routing", () => {
 		expect(text).not.toContain("artifact://");
 		expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
 	});
+
+	for (const unavailable of [false, true]) {
+		it(`does not retry an ${unavailable ? "unavailable" : "unsettled"} ACP original save through the result wrapper`, async () => {
+			const tailSentinel = "ACP-WRAPPED-TAIL";
+			const line = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
+			const lineCount = Math.floor((40 * 1024 - tailSentinel.length - 1) / line.length);
+			const remainder = 40 * 1024 - tailSentinel.length - 1 - lineCount * line.length;
+			const output = `${line.repeat(lineCount)}${"x".repeat(remainder)}${tailSentinel}\n`;
+			expect(Buffer.byteLength(output)).toBe(40 * 1024);
+
+			const manager = SessionManager.inMemory();
+			const pendingSave = Promise.withResolvers<string | undefined>();
+			if (unavailable) pendingSave.resolve(undefined);
+			let saveCalls = 0;
+			const saveArtifact = spyOn(manager, "saveArtifact").mockImplementation(async () => {
+				saveCalls += 1;
+				if (saveCalls > 1) return "false-second-save-artifact";
+				return await pendingSave.promise;
+			});
+			const handle: ClientBridgeTerminalHandle = {
+				terminalId: "term-unsettled-original-save",
+				waitForExit: async () => ({ exitCode: 0, signal: null }),
+				currentOutput: async () => ({ output, truncated: false }),
+				kill: async () => {},
+				release: async () => {},
+			};
+			const bridge: ClientBridge = {
+				capabilities: { terminal: true },
+				createTerminal: async () => handle,
+			};
+			const session = makeSession(bridge, {
+				tailKiB: 20,
+				saveArtifact: (content, type) => manager.saveArtifact(content, type),
+			});
+			const tool = wrapToolWithMetaNotice(new BashTool(session));
+			const settings = Settings.isolated({
+				"tools.bashOutputTailBytes": 20,
+				"tools.bashOutputHeadBytes": 0,
+				"tools.maxInlineResultBytes": 12,
+			});
+
+			const result = await tool
+				.execute("call-unsettled-original-save", { command: "wide-output" }, undefined, undefined, {
+					settings,
+					sessionManager: manager,
+				} as unknown as AgentToolContext)
+				.finally(async () => {
+					pendingSave.resolve(undefined);
+					await manager.close();
+				});
+			const text = result.content.find(block => block.type === "text")?.text ?? "";
+
+			expect(saveCalls).toBe(1);
+			expect(saveArtifact.mock.calls).toEqual([[output, "bash-original"]]);
+			expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
+			expect(result.details?.meta?.truncation?.artifactFailureDiagnostic).toBe(
+				unavailable
+					? "unavailable: full original output could not be stored because artifact storage is unavailable."
+					: "failed: artifact save timed out after 1000ms",
+			);
+			expect(result.details?.meta?.truncation?.outputBytes).toBeLessThanOrEqual(12 * 1024);
+			expect(text).toContain(tailSentinel);
+			expect(text).toContain(
+				unavailable
+					? "Bash output artifact unavailable:"
+					: "Bash output artifact save failed: artifact save timed out after 1000ms",
+			);
+			expect(text.match(/Bash output artifact (?:save failed|unavailable)/gu)).toHaveLength(1);
+			expect(text).not.toContain("artifact://");
+			expect(text).not.toContain("false-second-save-artifact");
+			expect(JSON.stringify(result)).not.toContain("artifact://");
+			expect(JSON.stringify(result)).not.toContain("false-second-save-artifact");
+		}, 10_000);
+	}
+
+	it("shows the save timeout and final-read recovery failure once with a one-line tail excerpt", async () => {
+		const tailSentinel = "ACP-WRAPPED-TAIL";
+		const line = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
+		const lineCount = Math.floor((40 * 1024 - tailSentinel.length - 1) / line.length);
+		const remainder = 40 * 1024 - tailSentinel.length - 1 - lineCount * line.length;
+		const output = `${line.repeat(lineCount)}${"x".repeat(remainder)}${tailSentinel}\n`;
+		expect(Buffer.byteLength(output)).toBe(40 * 1024);
+
+		const pendingExit = Promise.withResolvers<{ exitCode: number | null; signal: string | null }>();
+		const manager = SessionManager.inMemory();
+		const pendingSave = Promise.withResolvers<string | undefined>();
+		let saveCalls = 0;
+		const saveArtifact = spyOn(manager, "saveArtifact").mockImplementation(async () => {
+			saveCalls += 1;
+			if (saveCalls > 1) return "false-second-save-artifact";
+			return await pendingSave.promise;
+		});
+		let reads = 0;
+		const handle: ClientBridgeTerminalHandle = {
+			terminalId: "term-poll-snapshot-final-read-failure",
+			waitForExit: async () => pendingExit.promise,
+			currentOutput: async () => {
+				reads += 1;
+				if (reads === 1) {
+					setTimeout(() => pendingExit.resolve({ exitCode: 0, signal: null }), 0);
+					return { output, truncated: false };
+				}
+				throw new Error("terminal final read failed");
+			},
+			kill: async () => {},
+			release: async () => {},
+		};
+		const bridge: ClientBridge = {
+			capabilities: { terminal: true },
+			createTerminal: async () => handle,
+		};
+		const session = makeSession(bridge, {
+			tailKiB: 20,
+			saveArtifact: (content, type) => manager.saveArtifact(content, type),
+		});
+		const tool = wrapToolWithMetaNotice(new BashTool(session));
+		const settings = Settings.isolated({
+			"tools.bashOutputTailBytes": 20,
+			"tools.bashOutputHeadBytes": 0,
+			"tools.artifactTailLines": 1,
+			"tools.maxInlineResultBytes": 12,
+		});
+
+		const result = await tool
+			.execute("call-poll-snapshot-final-read-failure", { command: "wide-output" }, undefined, undefined, {
+				settings,
+				sessionManager: manager,
+			} as unknown as AgentToolContext)
+			.finally(async () => {
+				pendingSave.resolve(undefined);
+				pendingExit.resolve({ exitCode: 0, signal: null });
+				await manager.close();
+			});
+		const text = result.content.find(block => block.type === "text")?.text ?? "";
+
+		expect(reads).toBe(2);
+		expect(saveCalls).toBe(1);
+		expect(saveArtifact.mock.calls).toEqual([[output, "bash-original"]]);
+		expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
+		expect(result.details?.meta?.truncation?.artifactFailureDiagnostic).toBe(
+			"failed: artifact save timed out after 1000ms",
+		);
+		expect(result.details?.meta?.truncation?.outputBytes).toBeLessThanOrEqual(12 * 1024);
+		expect(text.match(/artifact save timed out after 1000ms/gu) ?? []).toHaveLength(1);
+		expect(text.match(/Terminal output recovery failed: terminal final read failed/gu) ?? []).toHaveLength(1);
+		expect(text).not.toContain("artifact://");
+		expect(text).not.toContain("false-second-save-artifact");
+		expect(JSON.stringify(result)).not.toContain("artifact://");
+		expect(JSON.stringify(result)).not.toContain("false-second-save-artifact");
+	}, 10_000);
 
 	it("does not label already-truncated client output as a full artifact", async () => {
 		const stubText = `REMOTE-PARTIAL\n${"middle\n".repeat(400)}TAIL\n`;

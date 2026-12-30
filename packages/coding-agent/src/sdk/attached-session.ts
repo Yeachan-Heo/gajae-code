@@ -2,9 +2,14 @@ import { randomUUID } from "node:crypto";
 import type { AgentEvent } from "@gajae-code/agent-core";
 import { isRecord, logger } from "@gajae-code/utils";
 import { ensureBroker } from "./broker/ensure";
+import { cancellableSleep } from "./broker/startup-budget";
 import { readSdkBrokerDiscovery, SdkClient, SdkClientError } from "./client";
 import { createBrokerSessionLifecycleService } from "./lifecycle/broker-client";
 import type { SessionLifecycleService } from "./lifecycle/service";
+import {
+	EXPECTED_SDK_RUN_TOKEN_PATTERN,
+	TERMINAL_ABORT_EXPECTED_RUN_TOKEN_CAPABILITY,
+} from "./protocol/terminal-abort-contract";
 import {
 	type SessionAttachment,
 	SessionRouter,
@@ -13,10 +18,17 @@ import {
 	type SessionRouterFrame,
 } from "./router";
 import { SESSION_REQUEST_TIMEOUT_MS } from "./session-reconnect";
+import { isSpawnRelationV1, relationMatchesChild } from "./subsession-relation";
 import type { HostedFocusTarget, SubsessionTurn } from "./subsession-service";
 import type { TurnResultPage } from "./turn-result";
 
-export type AttachedConnectionState = "connecting" | "attached" | "reconnecting" | "unavailable" | "closed";
+export type AttachedConnectionState =
+	| "connecting"
+	| "attached"
+	| "reconnecting"
+	| "unavailable"
+	| "reopen_required"
+	| "closed";
 
 export class AttachedSessionError extends Error {
 	constructor(
@@ -114,6 +126,14 @@ interface ActiveTurn {
 	clientRef?: string;
 	commandId?: string;
 	turnId?: string;
+	runToken?: string;
+}
+
+function activeTurnExpectedToken(active: ActiveTurn | undefined): string | undefined {
+	if (!active) return undefined;
+	if (active.runToken) return active.runToken;
+	if (active.commandId && active.turnId) return `${active.commandId}:${active.turnId}`;
+	return undefined;
 }
 
 interface BufferedFrame {
@@ -136,6 +156,10 @@ const MAX_TRANSCRIPT_PAGES = 64;
 const MAX_PENDING_PAGES = 64;
 const DEFAULT_POLL_INTERVAL_MS = 1000;
 const DEFAULT_ATTACHMENT_READY_TIMEOUT_MS = 15_000;
+const MAX_INITIAL_HOSTED_REBINDS = 3;
+const INITIAL_SNAPSHOT_RETRY_INITIAL_MS = 200;
+const HOST_RECOVERY_RETRY_INITIAL_MS = 100;
+const RECOVERY_RETRY_MAX_MS = 2_000;
 const ATTACH_LIFECYCLE_ACTOR = { id: "gjc-attach", namespace: "gjc:attach" } as const;
 
 function errorFromRecord(
@@ -149,6 +173,36 @@ function errorFromRecord(
 	const code = typeof record.code === "string" ? record.code : fallbackCode;
 	const message = typeof record.message === "string" && record.message.length > 0 ? record.message : fallbackMessage;
 	return new AttachedSessionError(code, message);
+}
+
+function isRetryableInitialSnapshotError(error: unknown): boolean {
+	if (error instanceof SessionRouterError) return true;
+	if (error instanceof SdkClientError) {
+		return (
+			error.code === "timeout" ||
+			error.code === "unavailable" ||
+			error.code === "uncertain_after_send" ||
+			error.code === "connection_closed"
+		);
+	}
+	if (!(error instanceof AttachedSessionError)) return false;
+	return (
+		error.code === "ambiguous" ||
+		error.code === "timeout" ||
+		error.code === "unavailable" ||
+		error.code === "uncertain_after_send" ||
+		error.code === "connection_closed" ||
+		error.code === "session_unavailable"
+	);
+}
+
+function isDefinitiveHostedAuthorityError(error: unknown): boolean {
+	return (
+		error instanceof AttachedSessionError &&
+		(error.code === "session_unavailable" ||
+			error.code === "not_hosted_child" ||
+			error.detail?.certainty === "terminal")
+	);
 }
 
 function isUnresolvedAbortError(error: unknown): boolean {
@@ -232,17 +286,24 @@ function parseCheckpoint(response: Record<string, unknown>): {
 	};
 }
 
-function parseRunState(info: Record<string, unknown>): { running?: boolean; failed?: boolean } {
+function parseRunState(info: Record<string, unknown>): {
+	running?: boolean;
+	failed?: boolean;
+	activeSdkRunToken?: string;
+} {
 	const run = recordField(info, "run");
 	const status = stringField(info, "status") ?? (run ? stringField(run, "status") : undefined);
 	const runState = run ? stringField(run, "state") : undefined;
 	const streaming = typeof info.streaming === "boolean" ? info.streaming : undefined;
 	const failed = status === "failed" || status === "error" || info.lastError !== undefined;
-	if (streaming === true) return { running: true, failed: false };
+	const token = run ? stringField(run, "activeSdkRunToken") : undefined;
+	const activeSdkRunToken = token !== undefined && EXPECTED_SDK_RUN_TOKEN_PATTERN.test(token) ? token : undefined;
+	const tokenField = activeSdkRunToken === undefined ? {} : { activeSdkRunToken };
+	if (streaming === true) return { running: true, failed: false, ...tokenField };
 	if (runState === "running" || runState === "compacting" || runState === "retrying" || runState === "settling")
-		return { running: true, failed: false };
-	if (runState === "idle" || status === "idle") return { running: false, failed };
-	return { running: undefined, failed };
+		return { running: true, failed: false, ...tokenField };
+	if (runState === "idle" || status === "idle") return { running: false, failed, ...tokenField };
+	return { running: undefined, failed, ...tokenField };
 }
 
 function parseAskInteraction(item: Record<string, unknown>): AttachedAskInteraction | undefined {
@@ -552,10 +613,14 @@ export class AttachedSession {
 	#lifecycle: SessionLifecycleService | undefined;
 	#closeAuthority: { endpointGeneration: number; endpointIncarnation: string } | undefined;
 	#closeAuthorityStale = false;
+	#authorizedHostedChild: { relationId: string; endpointIncarnation: string } | undefined;
 	#routerDeps: SessionRouterDeps | undefined;
 	#attachmentReadyTimeoutMs: number;
 	#router: SessionRouter | undefined;
 	#routerStarted = false;
+	#hostRecovery: Promise<void> | undefined;
+	#snapshotRecovery: Promise<void> | undefined;
+	#recoveryAbort = new AbortController();
 	#startInFlight = false;
 
 	#connectionState: AttachedConnectionState = "connecting";
@@ -570,8 +635,12 @@ export class AttachedSession {
 	#historyGap = false;
 	#historyGapReason: string | undefined;
 	#snapshotInFlight = false;
+	#snapshotFlight: Promise<void> | undefined;
 	#snapshotDirty = false;
+	#snapshotDirtyThrowOnFailure = false;
 	#snapshotSelection = 0;
+	#snapshotLoaded = false;
+	#focusAfterSnapshot = false;
 	#bufferedFrames: BufferedFrame[] = [];
 	#lastRingGeneration: number | undefined;
 	#lastRingSeq = 0;
@@ -580,6 +649,7 @@ export class AttachedSession {
 	#lastRunFailed = false;
 	#lastTurnStatus: string | undefined;
 	#activeTurn: ActiveTurn | undefined;
+	#activeTurnEpoch = 0;
 	#lastFrameGeneration: number | undefined;
 
 	#pending: AttachedInteraction[] = [];
@@ -679,7 +749,19 @@ export class AttachedSession {
 		if (this.#disposed || this.#connectionState === "closed") return;
 		if (this.#controlMode === enabled) return;
 		this.#controlMode = enabled;
+		this.#syncRouterResponderCapabilities();
 		this.#emitChange();
+	}
+
+	#syncRouterResponderCapabilities(): void {
+		const router = this.#router;
+		if (!router) return;
+		void router
+			.updateResponderCapabilities({
+				gateResponder: this.#controlMode,
+				executionApprovalResponder: this.#controlMode,
+			})
+			.catch(error => logger.warn(`Attached session responder capability renegotiation failed: ${String(error)}`));
 	}
 
 	async start(): Promise<void> {
@@ -688,80 +770,63 @@ export class AttachedSession {
 		try {
 			if (!this.#transport) {
 				if (!this.#routerDeps) await ensureBroker({ agentDir: this.#agentDir });
-				this.#router = new SessionRouter({
-					agentDir: this.#agentDir,
-					observer: true,
-					gateResponder: true,
-					executionApprovalResponder: true,
-					sessionIds: [this.sessionId],
-					deps: {
-						...this.#routerDeps,
-						onFrame: (attachment, frame) => {
-							try {
-								this.ingestFrame(frame, attachment.generation, attachment.isCurrent());
-							} catch (error) {
-								logger.warn(`Attached session frame handling failed: ${String(error)}`);
-							}
-						},
-						onAttachmentReady: attachment => {
-							this.receiveAttachment(attachment.generation, false);
-						},
-						onSessionRemoved: (_attachment, reason) => {
-							if (reason === "removed") this.markUnavailable();
-							else this.markReconnecting();
-						},
-					},
-				});
+				const lifecycle = this.#lifecycle ?? createBrokerSessionLifecycleService(this.#agentDir);
+				let hostedChild: { relationId: string; endpointGeneration: number; endpointIncarnation: string };
+				try {
+					hostedChild = await this.#requireHostedChildAuthority(lifecycle);
+				} catch (error) {
+					if (
+						error instanceof AttachedSessionError &&
+						(error.code === "session_unavailable" || error.code === "not_hosted_child")
+					)
+						this.#connectionState = "unavailable";
+					throw error;
+				}
+				this.#authorizedHostedChild = {
+					relationId: hostedChild.relationId,
+					endpointIncarnation: hostedChild.endpointIncarnation,
+				};
+				this.#router = this.#createHostedRouter(hostedChild);
 				this.#transport = this.#createRouterTransport();
 			}
+			let retrySnapshot = false;
 			try {
 				if (this.#router) await this.#router.start();
 				this.#routerStarted = this.#router !== undefined;
 				if (this.#router) {
-					let attachment = this.#router.attachment(this.sessionId);
-					if (!attachment) {
-						if (this.#router.attachmentState(this.sessionId) === "absent") {
-							this.#connectionState = "unavailable";
-							throw this.#unavailableError();
-						}
-						const ready = await this.#waitForRouterAttachment(this.#router);
-						if (ready === "absent") {
-							this.#connectionState = "unavailable";
-							throw this.#unavailableError();
-						}
-						if (ready === "timeout") {
-							const late = this.#router.attachment(this.sessionId);
-							if (late) {
-								attachment = late;
-							} else if (this.#router.attachmentState(this.sessionId) === "absent") {
-								this.#connectionState = "unavailable";
-								throw this.#unavailableError();
-							} else {
-								throw new AttachedSessionError(
-									"timeout",
-									`Timed out waiting for SDK session ${this.sessionId} to attach; background retries continue.`,
-								);
-							}
-						} else {
-							attachment = ready;
-						}
-					}
+					const attachment = await this.#awaitInitialRouterAttachment();
 					this.#attachmentGeneration = attachment.generation;
 				}
 				this.#connectionState = "attached";
 				await this.#refreshInfo({ throwOnFailure: false });
-				await this.refreshSnapshot({ throwOnFailure: true });
+				try {
+					await this.refreshSnapshot({ throwOnFailure: true });
+				} catch (error) {
+					if (!isRetryableInitialSnapshotError(error)) throw error;
+					retrySnapshot = true;
+					throw error;
+				}
 				await this.refreshPending().catch(error => {
 					logger.warn(`Attached session pending refresh failed: ${String(error)}`);
 				});
 				this.#startPolling();
 				this.#emitChange();
 			} catch (error) {
+				if (retrySnapshot) {
+					// Retain the Router while snapshot recovery is active, but reacquire the
+					// idempotent snapshot independently of socket reconnect so a lost reply on
+					// an open socket cannot strand attach.
+					this.#connectionState = "reconnecting";
+					this.#startPolling();
+					this.#emitChange();
+					this.#startInitialSnapshotRecovery();
+					throw error;
+				}
 				const keepRouter =
 					error instanceof AttachedSessionError &&
 					error.code === "timeout" &&
 					this.#router?.attachmentState(this.sessionId) === "pending";
-				this.#connectionState = this.#connectionState === "unavailable" ? "unavailable" : "connecting";
+				this.#recordStartFailureState();
 				if (this.#routerStarted && !keepRouter) {
 					await this.#router?.stop().catch(() => {});
 					this.#routerStarted = false;
@@ -771,6 +836,372 @@ export class AttachedSession {
 		} finally {
 			this.#startInFlight = false;
 		}
+	}
+
+	async #awaitInitialRouterAttachment(): Promise<SessionAttachment> {
+		let rebinds = 0;
+		for (;;) {
+			const router = this.#router;
+			if (!router) throw this.#unavailableError();
+			let attachment = router.attachment(this.sessionId);
+			if (!attachment) {
+				if (router.attachmentState(this.sessionId) !== "absent") {
+					const ready = await this.#waitForRouterAttachment(router);
+					if (ready === "timeout") {
+						const late = router.attachment(this.sessionId);
+						if (late) {
+							attachment = late;
+						} else if (router.attachmentState(this.sessionId) !== "absent") {
+							throw new AttachedSessionError(
+								"timeout",
+								`Timed out waiting for SDK session ${this.sessionId} to attach; background retries continue.`,
+							);
+						}
+					} else if (ready !== "absent") {
+						attachment = ready;
+					}
+				}
+			}
+			if (attachment) return attachment;
+			if (this.#router !== router || this.#isInactive()) {
+				this.#connectionState = "unavailable";
+				throw this.#unavailableError();
+			}
+			if (rebinds >= MAX_INITIAL_HOSTED_REBINDS) {
+				this.#connectionState = "unavailable";
+				throw this.#unavailableError();
+			}
+			const rebound = await this.#rebindInitialHostedRouter(router);
+			if (!rebound) {
+				this.#connectionState = "unavailable";
+				throw this.#unavailableError();
+			}
+			rebinds += 1;
+		}
+	}
+
+	/**
+	 * Recover the initial startup race where the durable hosted child re-registers
+	 * between the authority read and the Router's first index refresh. The Router is
+	 * pinned to the incarnation authority proved; only a fresh authority read for
+	 * the same durable relation may move that pin.
+	 */
+	async #rebindInitialHostedRouter(previousRouter: SessionRouter): Promise<boolean> {
+		const pinned = this.#authorizedHostedChild;
+		const lifecycle = this.#lifecycle ?? createBrokerSessionLifecycleService(this.#agentDir);
+		let authority: { relationId: string; endpointGeneration: number; endpointIncarnation: string };
+		try {
+			authority = await this.#requireHostedChildAuthority(lifecycle);
+		} catch (error) {
+			if (
+				error instanceof AttachedSessionError &&
+				(error.code === "session_unavailable" || error.code === "not_hosted_child")
+			)
+				this.#connectionState = "unavailable";
+			throw error;
+		}
+		if (!pinned || authority.relationId !== pinned.relationId) {
+			this.#connectionState = "unavailable";
+			throw new AttachedSessionError(
+				"not_hosted_child",
+				`Session ${this.sessionId} has a conflicting Broker hosted-child relation; attach is refused.`,
+			);
+		}
+		if (authority.endpointIncarnation === pinned.endpointIncarnation) return false;
+		this.#router = undefined;
+		this.#routerStarted = false;
+		await previousRouter
+			.stop()
+			.catch(error => logger.warn(`Attached session initial rebind stop failed: ${String(error)}`));
+		if (this.#isInactive()) return false;
+		this.#authorizedHostedChild = {
+			relationId: authority.relationId,
+			endpointIncarnation: authority.endpointIncarnation,
+		};
+		this.#closeAuthority = undefined;
+		this.#closeAuthorityStale = false;
+		const router = this.#createHostedRouter(authority);
+		this.#router = router;
+		try {
+			await router.start();
+		} catch (error) {
+			if (this.#router === router) {
+				this.#router = undefined;
+				this.#routerStarted = false;
+				await router.stop().catch(() => {});
+			}
+			throw error;
+		}
+		if (this.#router !== router) return false;
+		this.#routerStarted = true;
+		return true;
+	}
+
+	#createHostedRouter(hostedChild: {
+		relationId: string;
+		endpointGeneration: number;
+		endpointIncarnation: string;
+	}): SessionRouter {
+		let router!: SessionRouter;
+		router = new SessionRouter({
+			agentDir: this.#agentDir,
+			observer: true,
+			gateResponder: this.#controlMode,
+			executionApprovalResponder: this.#controlMode,
+			sessionIds: [this.sessionId],
+			requiredEndpointIncarnation: hostedChild.endpointIncarnation,
+			deps: {
+				...this.#routerDeps,
+				onFrame: (attachment, frame) => {
+					if (this.#router !== router) return;
+					try {
+						this.ingestFrame(frame, attachment.generation, attachment.isCurrent());
+					} catch (error) {
+						logger.warn(`Attached session frame handling failed: ${String(error)}`);
+					}
+				},
+				onAttachmentReady: attachment => {
+					if (this.#router !== router) return;
+					this.receiveAttachment(attachment.generation, false);
+				},
+				onSessionRemoved: (_attachment, reason) => {
+					if (this.#router !== router) return;
+					if (reason === "removed") void this.#recoverHostedReplacement();
+					else this.markReconnecting();
+				},
+			},
+		});
+		return router;
+	}
+
+	#recordStartFailureState(): void {
+		if (this.#connectionState !== "unavailable") this.#connectionState = "connecting";
+	}
+
+	#isInactive(): boolean {
+		return this.#disposed || this.#connectionState === "closed";
+	}
+
+	#startInitialSnapshotRecovery(): void {
+		if (this.#snapshotRecovery) return;
+		const recovery = this.#recoverInitialSnapshot().finally(() => {
+			if (this.#snapshotRecovery === recovery) this.#snapshotRecovery = undefined;
+		});
+		this.#snapshotRecovery = recovery;
+	}
+
+	async #recoverInitialSnapshot(): Promise<void> {
+		let retryDelay = INITIAL_SNAPSHOT_RETRY_INITIAL_MS;
+		while (!this.#isInactive() && this.#connectionState === "reconnecting") {
+			await cancellableSleep(retryDelay, this.#recoveryAbort.signal);
+			if (this.#isInactive() || this.#connectionState !== "reconnecting") return;
+			try {
+				await this.refreshSnapshot({ throwOnFailure: true });
+				if (this.#isInactive() || this.#connectionState !== "reconnecting") return;
+				this.#connectionState = "attached";
+				this.#startPolling();
+				this.#emitFocus(undefined);
+				this.#emitChange();
+				void this.refreshPending().catch(error => {
+					logger.warn(`Attached session pending refresh failed: ${String(error)}`);
+				});
+				return;
+			} catch (error) {
+				if (this.#isInactive() || this.#connectionState !== "reconnecting") return;
+				if (!isRetryableInitialSnapshotError(error)) {
+					logger.warn(`Attached session initial snapshot recovery failed: ${String(error)}`);
+					const router = this.#router;
+					this.#router = undefined;
+					if (router && this.#routerStarted) {
+						this.#routerStarted = false;
+						await router
+							.stop()
+							.catch(stopError =>
+								logger.warn(`Attached session snapshot failure router stop failed: ${String(stopError)}`),
+							);
+					}
+					if (this.#isInactive()) return;
+					this.#connectionState = "unavailable";
+					this.#emitFocus(undefined);
+					this.#emitChange();
+					return;
+				}
+			}
+			retryDelay = Math.min(RECOVERY_RETRY_MAX_MS, retryDelay * 2);
+		}
+	}
+
+	#recoverHostedReplacement(): Promise<void> {
+		if (this.#hostRecovery) return this.#hostRecovery;
+		const recovery = (async () => {
+			if (this.#isInactive()) return;
+			this.markReconnecting();
+			let retryDelay = HOST_RECOVERY_RETRY_INITIAL_MS;
+			for (;;) {
+				if (this.#isInactive()) return;
+				const lifecycle = this.#lifecycle ?? createBrokerSessionLifecycleService(this.#agentDir);
+				let authority: { relationId: string; endpointGeneration: number; endpointIncarnation: string };
+				try {
+					authority = await this.#requireHostedChildAuthority(lifecycle);
+				} catch (error) {
+					if (this.#isInactive()) return;
+					if (isDefinitiveHostedAuthorityError(error)) {
+						await this.#markReopenRequired();
+						return;
+					}
+					logger.warn(`Attached session host recovery lookup failed; retrying: ${String(error)}`);
+					await cancellableSleep(retryDelay, this.#recoveryAbort.signal);
+					retryDelay = Math.min(RECOVERY_RETRY_MAX_MS, retryDelay * 2);
+					continue;
+				}
+				if (this.#isInactive()) return;
+				if (!this.#authorizedHostedChild || authority.relationId !== this.#authorizedHostedChild.relationId) {
+					await this.#markReopenRequired();
+					return;
+				}
+				try {
+					await this.#rebindHostedRouter(authority);
+					return;
+				} catch (error) {
+					if (this.#isInactive()) return;
+					logger.warn(`Attached session host router rebind failed; retrying: ${String(error)}`);
+					this.markReconnecting();
+					await cancellableSleep(retryDelay, this.#recoveryAbort.signal);
+					retryDelay = Math.min(RECOVERY_RETRY_MAX_MS, retryDelay * 2);
+				}
+			}
+		})();
+		const tracked = recovery.finally(() => {
+			if (this.#hostRecovery === tracked) this.#hostRecovery = undefined;
+		});
+		this.#hostRecovery = tracked;
+		return tracked;
+	}
+
+	async #rebindHostedRouter(authority: {
+		relationId: string;
+		endpointGeneration: number;
+		endpointIncarnation: string;
+	}): Promise<void> {
+		const previousRouter = this.#router;
+		this.#router = undefined;
+		if (previousRouter && this.#routerStarted) {
+			this.#routerStarted = false;
+			await previousRouter
+				.stop()
+				.catch(error => logger.warn(`Attached session old router stop failed: ${String(error)}`));
+		}
+		if (this.#isInactive()) return;
+		this.#authorizedHostedChild = {
+			relationId: authority.relationId,
+			endpointIncarnation: authority.endpointIncarnation,
+		};
+		this.#closeAuthority = undefined;
+		this.#closeAuthorityStale = false;
+		const router = this.#createHostedRouter(authority);
+		this.#router = router;
+		try {
+			await router.start();
+			if (this.#router !== router) return;
+			this.#routerStarted = true;
+			let attachment = router.attachment(this.sessionId);
+			if (!attachment) {
+				const ready = await this.#waitForRouterAttachment(router);
+				if (ready === "timeout") {
+					if (this.#router === router) this.markReconnecting();
+					return;
+				}
+				if (ready === "absent") {
+					await this.#markReopenRequired();
+					return;
+				}
+				attachment = ready;
+			}
+			if (this.#router !== router) return;
+			if (this.#connectionState !== "attached" || this.#attachmentGeneration !== attachment.generation)
+				this.receiveAttachment(attachment.generation, true);
+		} catch (error) {
+			if (this.#router === router) {
+				this.#router = undefined;
+				this.#routerStarted = false;
+				await router.stop().catch(() => {});
+			}
+			throw error;
+		}
+	}
+
+	async #markReopenRequired(): Promise<void> {
+		const router = this.#router;
+		this.#router = undefined;
+		if (router && this.#routerStarted) {
+			this.#routerStarted = false;
+			await router.stop().catch(error => logger.warn(`Attached session router stop failed: ${String(error)}`));
+		}
+		if (this.#isInactive()) return;
+		this.#connectionState = "reopen_required";
+		this.#running = false;
+		this.#emitFocus(undefined);
+		this.#emitChange();
+	}
+
+	async #requireHostedChildAuthority(
+		lifecycle: SessionLifecycleService,
+		options: { requireLive?: boolean } = {},
+	): Promise<{ relationId: string; endpointGeneration: number; endpointIncarnation: string }> {
+		const listed = await lifecycle.list({
+			actor: ATTACH_LIFECYCLE_ACTOR,
+			capability: "session.list",
+			target: { resolveSessionId: this.sessionId },
+		});
+		if (!listed.ok)
+			throw new AttachedSessionError(listed.error.code, listed.error.message, { certainty: listed.certainty });
+		if (!("sessions" in listed.result)) {
+			throw new AttachedSessionError(
+				"malformed_response",
+				"Broker returned a scoped result for hosted-child lookup.",
+			);
+		}
+		const rows = listed.result.sessions.filter(session => session.sessionId === this.sessionId);
+		if (rows.length === 0) {
+			throw new AttachedSessionError(
+				"session_unavailable",
+				`SDK session ${this.sessionId} is unavailable. Start or resume it first, or check the session id.`,
+			);
+		}
+		if (rows.length !== 1) {
+			throw new AttachedSessionError(
+				"not_hosted_child",
+				`Session ${this.sessionId} has conflicting Broker hosted-child relations; attach is refused.`,
+			);
+		}
+		const row = rows[0]!;
+		if (options.requireLive !== false && (row.live !== true || row.terminalUncertain === true)) {
+			throw new AttachedSessionError(
+				"session_unavailable",
+				`SDK session ${this.sessionId} is unavailable. Start or resume it first, or check the session id.`,
+			);
+		}
+		const relation = row.spawnRelation;
+		if (relation === undefined || !isSpawnRelationV1(relation) || !relationMatchesChild(relation, this.sessionId)) {
+			throw new AttachedSessionError(
+				"not_hosted_child",
+				`Session ${this.sessionId} has no authoritative Broker hosted-child relation; attach is refused.`,
+			);
+		}
+		if (
+			typeof row.endpointGeneration !== "number" ||
+			!Number.isSafeInteger(row.endpointGeneration) ||
+			row.endpointGeneration <= 0 ||
+			typeof row.endpointIncarnation !== "string" ||
+			!/^[a-f0-9]{64}$/u.test(row.endpointIncarnation)
+		) {
+			throw new AttachedSessionError("session_unavailable", "Hosted-child endpoint authority is unavailable.");
+		}
+		return {
+			relationId: relation.relationId,
+			endpointGeneration: row.endpointGeneration,
+			endpointIncarnation: row.endpointIncarnation,
+		};
 	}
 
 	#unavailableError(): AttachedSessionError {
@@ -801,6 +1232,7 @@ export class AttachedSession {
 			clearInterval(this.#pollTimer);
 			this.#pollTimer = undefined;
 		}
+		this.#recoveryAbort.abort();
 		this.#snapshotSelection += 1;
 		this.#bufferedFrames = [];
 		this.#transport = undefined;
@@ -823,10 +1255,12 @@ export class AttachedSession {
 			this.#generation += 1;
 			this.#snapshotSelection += 1;
 			this.#transcript = [];
+			this.#snapshotLoaded = false;
+			this.#focusAfterSnapshot = true;
 			this.#lastRingGeneration = undefined;
 			this.#lastRingSeq = 0;
 			this.#bufferedFrames = [];
-			this.#activeTurn = undefined;
+			this.#replaceActiveTurn(undefined);
 			this.#lastTurnStatus = undefined;
 			this.#lastRunFailed = false;
 			this.#running = false;
@@ -1121,14 +1555,47 @@ export class AttachedSession {
 		const transport = this.#requireTransport();
 		let attempt: AbortAttempt | undefined;
 		if (transport.operatorAbort) {
-			attempt = this.#abortAttempts.get(scope);
-			if (!attempt) {
-				const active = this.#activeTurn;
-				const expectedSdkRunToken =
-					active?.commandId && active.turnId ? `${active.commandId}:${active.turnId}` : undefined;
+			const cached = this.#abortAttempts.get(scope);
+			let expectedSdkRunToken = activeTurnExpectedToken(this.#activeTurn);
+			if (cached) {
+				// An unresolved abort attempt belongs to the run it was issued for. A known
+				// successor token already proves it cannot be reused; otherwise confirm the
+				// current authoritative run before replaying the same key.
+				if (!expectedSdkRunToken || expectedSdkRunToken === cached.expectedSdkRunToken) {
+					try {
+						await this.#refreshInfo({ throwOnFailure: true });
+					} catch {
+						if (this.#running) {
+							throw new AttachedSessionError(
+								"abort_target_unavailable",
+								"Cannot confirm the active turn before retrying an unresolved cancellation.",
+							);
+						}
+						this.#abortAttempts.delete(scope);
+						return { ok: true, aborted: false, turn: "no_active_turn" };
+					}
+					expectedSdkRunToken = activeTurnExpectedToken(this.#activeTurn);
+				}
+			} else if (!expectedSdkRunToken) {
+				await this.#refreshInfo({ throwOnFailure: false });
+				expectedSdkRunToken = activeTurnExpectedToken(this.#activeTurn);
+			}
+			if (!expectedSdkRunToken) {
+				if (cached) this.#abortAttempts.delete(scope);
+				if (this.#running) {
+					throw new AttachedSessionError(
+						"abort_target_unavailable",
+						"Cannot cancel the active turn because its authoritative run identity is unavailable.",
+					);
+				}
+				return { ok: true, aborted: false, turn: "no_active_turn" };
+			}
+			if (cached && cached.expectedSdkRunToken === expectedSdkRunToken) {
+				attempt = cached;
+			} else {
 				attempt = {
 					idempotencyKey: `gjc:attach:turn.abort:${scope}:${randomUUID()}`,
-					...(expectedSdkRunToken ? { expectedSdkRunToken } : {}),
+					expectedSdkRunToken,
 				};
 				this.#abortAttempts.set(scope, attempt);
 			}
@@ -1208,10 +1675,12 @@ export class AttachedSession {
 		if (this.#transcript.length === 0 && this.#connectionState === "unavailable") {
 			throw new AttachedSessionError("session_unavailable", "The attached session is unavailable.");
 		}
+		const incomplete =
+			!this.#snapshotLoaded && (this.#connectionState === "attached" || this.#connectionState === "reconnecting");
 		return {
 			entries: this.#transcript,
-			truncated: this.#historyGap,
-			retentionGap: this.#historyGap,
+			truncated: this.#historyGap || incomplete,
+			retentionGap: this.#historyGap || incomplete,
 		};
 	}
 
@@ -1222,6 +1691,7 @@ export class AttachedSession {
 	#resultStatus(): "unknown" | "admitted" | "accepted" | "in_flight" | "terminal_ok" | "failed" {
 		if (this.#disposed || this.#connectionState === "closed") return "unknown";
 		if (this.#connectionState === "unavailable") return "unknown";
+		if (this.#connectionState === "reopen_required") return "unknown";
 		if (this.#connectionState === "reconnecting") return "unknown";
 		if (this.#running || this.#lastTurnStatus === "in_flight" || this.#lastTurnStatus === "admitted") {
 			return "in_flight";
@@ -1245,7 +1715,7 @@ export class AttachedSession {
 		if (!commandId || !turnId) {
 			throw new AttachedSessionError("malformed_response", "Session host did not return a prompt turn identity.");
 		}
-		this.#activeTurn = { clientRef, commandId, turnId };
+		this.#replaceActiveTurn({ clientRef, commandId, turnId });
 		this.#lastTurnStatus = "in_flight";
 		this.#lastRunFailed = false;
 		this.#running = true;
@@ -1260,8 +1730,8 @@ export class AttachedSession {
 			throw new AttachedSessionError("session_unavailable", "The attached session is unavailable.");
 		}
 		const input: Record<string, unknown> = { text, clientRef: key };
-		const active = this.#activeTurn;
-		if (active?.commandId && active.turnId) input.expectedSdkRunToken = `${active.commandId}:${active.turnId}`;
+		const expectedSdkRunToken = activeTurnExpectedToken(this.#activeTurn);
+		if (expectedSdkRunToken) input.expectedSdkRunToken = expectedSdkRunToken;
 		const result = await this.#control("turn.steer", input, { idempotencyKey: key });
 		if (result.accepted === false) {
 			const reason =
@@ -1340,6 +1810,18 @@ export class AttachedSession {
 			reconnectAttempts: 0,
 		});
 		try {
+			if (
+				options?.expectedSdkRunToken !== undefined &&
+				!client.supportsCapability(TERMINAL_ABORT_EXPECTED_RUN_TOKEN_CAPABILITY)
+			) {
+				return {
+					ok: false,
+					error: {
+						code: "operator_control_unsupported",
+						message: "The session host does not support token-bound cancellation.",
+					},
+				};
+			}
 			const response = await client.global(
 				"session.control",
 				{
@@ -1379,29 +1861,19 @@ export class AttachedSession {
 		const lifecycle = this.#lifecycle ?? createBrokerSessionLifecycleService(this.#agentDir);
 		let authority = this.#closeAuthority;
 		if (!authority) {
-			const listed = await lifecycle.list({
-				actor: ATTACH_LIFECYCLE_ACTOR,
-				capability: "session.list",
-				target: { resolveSessionId: this.sessionId },
-			});
-			if (!listed.ok) throw new AttachedSessionError(listed.error.code, listed.error.message);
-			if (!("sessions" in listed.result)) {
-				throw new AttachedSessionError("malformed_response", "Broker returned a scoped result for session close.");
-			}
-			const row = listed.result.sessions.find(session => session.sessionId === this.sessionId);
-			if (!row) throw new AttachedSessionError("not_found", `Session ${this.sessionId} was not found.`);
+			const current = await this.#requireHostedChildAuthority(lifecycle, { requireLive: false });
 			if (
-				typeof row.endpointGeneration !== "number" ||
-				!Number.isSafeInteger(row.endpointGeneration) ||
-				row.endpointGeneration <= 0 ||
-				typeof row.endpointIncarnation !== "string" ||
-				!/^[a-f0-9]{64}$/u.test(row.endpointIncarnation)
+				this.#authorizedHostedChild !== undefined &&
+				current.relationId !== this.#authorizedHostedChild.relationId
 			) {
-				throw new AttachedSessionError("session_unavailable", "Session close authority is unavailable.");
+				throw new AttachedSessionError(
+					"not_hosted_child",
+					`Session ${this.sessionId} has a conflicting Broker hosted-child relation; close is refused.`,
+				);
 			}
 			authority = {
-				endpointGeneration: row.endpointGeneration,
-				endpointIncarnation: row.endpointIncarnation,
+				endpointGeneration: current.endpointGeneration,
+				endpointIncarnation: current.endpointIncarnation,
 			};
 			this.#closeAuthority = authority;
 			this.#closeAuthorityStale = false;
@@ -1445,8 +1917,12 @@ export class AttachedSession {
 	}
 
 	async #refreshInfo(options: { throwOnFailure: boolean }): Promise<void> {
+		const activeTurnEpoch = this.#activeTurnEpoch;
 		try {
 			const raw = await this.#query("session.info");
+			// A turn event or accepted prompt can advance the active turn while
+			// session.info is in flight; discard the stale sampled identity.
+			if (activeTurnEpoch !== this.#activeTurnEpoch) return;
 			const info = resultRecord(raw);
 			const label =
 				stringField(info, "name") ??
@@ -1459,7 +1935,18 @@ export class AttachedSession {
 			const model = stringField(info, "model") ?? stringField(recordField(info, "model") ?? {}, "id");
 			if (model) this.#model = model;
 			const run = parseRunState(info);
-			if (run.running !== undefined && !this.#activeTurn) this.#setRunning(run.running);
+			if (run.activeSdkRunToken) {
+				if (activeTurnExpectedToken(this.#activeTurn) !== run.activeSdkRunToken) {
+					this.#replaceActiveTurn({
+						...(this.#activeTurn?.clientRef ? { clientRef: this.#activeTurn.clientRef } : {}),
+						runToken: run.activeSdkRunToken,
+					});
+				}
+			} else if (this.#activeTurn?.runToken && run.running === false) {
+				this.#replaceActiveTurn(undefined);
+			}
+			if (run.running !== undefined && (!this.#activeTurn || this.#activeTurn.runToken !== undefined))
+				this.#setRunning(run.running);
 			if (run.failed === true) this.#lastRunFailed = true;
 			this.#emitChange();
 		} catch (error) {
@@ -1468,30 +1955,61 @@ export class AttachedSession {
 		}
 	}
 
-	async refreshSnapshot(options: { throwOnFailure: boolean }): Promise<void> {
-		if (this.#disposed) return;
-		if (this.#connectionState !== "attached" && this.#connectionState !== "connecting") return;
-		if (this.#snapshotInFlight) {
+	#canRefreshSnapshot(): boolean {
+		return (
+			!this.#disposed &&
+			(this.#connectionState === "attached" ||
+				this.#connectionState === "connecting" ||
+				this.#connectionState === "reconnecting")
+		);
+	}
+
+	refreshSnapshot(options: { throwOnFailure: boolean }): Promise<void> {
+		if (!this.#canRefreshSnapshot()) return Promise.resolve();
+		if (this.#snapshotFlight) {
 			this.#snapshotDirty = true;
-			return;
+			if (options.throwOnFailure) this.#snapshotDirtyThrowOnFailure = true;
+			return this.#snapshotFlight;
 		}
-		this.#snapshotInFlight = true;
-		try {
-			await this.#readSnapshotOnce(options.throwOnFailure);
-		} finally {
-			this.#snapshotInFlight = false;
-			const buffered = this.#bufferedFrames;
-			this.#bufferedFrames = [];
-			for (const entry of buffered) {
-				if (!entry.current || entry.generation !== this.#attachmentGeneration) continue;
-				this.#applyFrame(entry.frame, entry.generation);
-			}
-			if (this.#snapshotDirty) {
-				this.#snapshotDirty = false;
-				if (!this.#disposed && this.#connectionState === "attached") {
-					void this.refreshSnapshot({ throwOnFailure: false }).catch(() => {});
+		const flight = this.#drainSnapshotRefresh(options.throwOnFailure).finally(() => {
+			if (this.#snapshotFlight === flight) this.#snapshotFlight = undefined;
+		});
+		this.#snapshotFlight = flight;
+		return flight;
+	}
+
+	async #drainSnapshotRefresh(throwOnFailure: boolean): Promise<void> {
+		let shouldThrow = throwOnFailure;
+		for (;;) {
+			this.#snapshotDirty = false;
+			this.#snapshotDirtyThrowOnFailure = false;
+			let failure: unknown;
+			let failed = false;
+			this.#snapshotInFlight = true;
+			try {
+				await this.#readSnapshotOnce(shouldThrow);
+			} catch (error) {
+				failed = true;
+				failure = error;
+			} finally {
+				this.#snapshotInFlight = false;
+				const buffered = this.#bufferedFrames;
+				this.#bufferedFrames = [];
+				for (const entry of buffered) {
+					if (!entry.current || entry.generation !== this.#attachmentGeneration) continue;
+					this.#applyFrame(entry.frame, entry.generation);
 				}
 			}
+			if (failed) {
+				if (this.#snapshotDirty && this.#canRefreshSnapshot()) {
+					this.#snapshotDirty = false;
+					this.#snapshotDirtyThrowOnFailure = false;
+					void this.refreshSnapshot({ throwOnFailure: false }).catch(() => {});
+				}
+				throw failure;
+			}
+			if (!this.#snapshotDirty || !this.#canRefreshSnapshot()) return;
+			if (this.#snapshotDirtyThrowOnFailure) shouldThrow = true;
 		}
 	}
 
@@ -1585,7 +2103,11 @@ export class AttachedSession {
 		if (!complete) gap = true;
 		if (this.#disposed || selection !== this.#snapshotSelection) return;
 		if (generation !== this.#attachmentGeneration) return;
-		this.#transcript = [...entries.values()];
+		const transcript = [...entries.values()];
+		const transcriptChanged = !sameTranscript(this.#transcript, transcript);
+		const previousGap = this.#historyGap;
+		this.#transcript = transcript;
+		this.#snapshotLoaded = true;
 		if (gap) this.#markHistoryGap("Some earlier session transcript was unavailable.");
 		else {
 			this.#historyGap = false;
@@ -1600,6 +2122,10 @@ export class AttachedSession {
 			}
 		}
 		this.#emitChange();
+		if (this.#focusAfterSnapshot || transcriptChanged || previousGap !== this.#historyGap) {
+			this.#focusAfterSnapshot = false;
+			this.#emitFocus(undefined);
+		}
 	}
 
 	#applyFrame(frame: SessionRouterFrame, generation: number): void {
@@ -1622,11 +2148,11 @@ export class AttachedSession {
 	#applyEventFrame(frame: SessionRouterFrame): void {
 		const name = frame.name ?? (typeof frame.body.type === "string" ? frame.body.type : undefined);
 		if (frame.commandId && frame.turnId) {
-			this.#activeTurn = {
+			this.#replaceActiveTurn({
 				commandId: frame.commandId,
 				turnId: frame.turnId,
 				...(this.#activeTurn?.clientRef ? { clientRef: this.#activeTurn.clientRef } : {}),
-			};
+			});
 		}
 		if (name === "workflow_gate") {
 			void this.refreshPending().catch(() => {});
@@ -1643,6 +2169,8 @@ export class AttachedSession {
 			return;
 		}
 		if (name === "agent_end" || name === "turn_end") {
+			if (this.#activeTurn?.runToken !== undefined && !this.#activeTurn.commandId && !this.#activeTurn.turnId)
+				this.#replaceActiveTurn(undefined);
 			this.#setRunning(false);
 			if (event) this.#emitFocus(event);
 			else this.#emitFocus(undefined);
@@ -1715,6 +2243,11 @@ export class AttachedSession {
 		this.#pollTimer.unref?.();
 	}
 
+	#replaceActiveTurn(next: ActiveTurn | undefined): void {
+		this.#activeTurn = next;
+		this.#activeTurnEpoch += 1;
+	}
+
 	#isCurrentActiveTurn(queried: ActiveTurn): boolean {
 		const current = this.#activeTurn;
 		if (!current) return false;
@@ -1754,7 +2287,7 @@ export class AttachedSession {
 			const terminal = status === "terminal_ok" || status === "failed" || status === "unknown";
 			if (terminal) {
 				this.#setRunning(false);
-				this.#activeTurn = undefined;
+				this.#replaceActiveTurn(undefined);
 			} else if (status === "in_flight" || status === "admitted" || status === "accepted") {
 				this.#setRunning(true);
 			}
@@ -1798,6 +2331,19 @@ class SnapshotRetentionGap extends Error {
 		super(message);
 		this.name = "SnapshotRetentionGap";
 	}
+}
+
+function sameTranscript(
+	previous: readonly { id: string; text: string }[],
+	next: readonly { id: string; text: string }[],
+): boolean {
+	if (previous.length !== next.length) return false;
+	for (let index = 0; index < previous.length; index += 1) {
+		const before = previous[index];
+		const after = next[index];
+		if (!before || !after || before.id !== after.id || before.text !== after.text) return false;
+	}
+	return true;
 }
 
 function sameInteractions(previous: readonly AttachedInteraction[], next: readonly AttachedInteraction[]): boolean {

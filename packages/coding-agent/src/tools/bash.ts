@@ -10,7 +10,7 @@ import { AsyncJobManager, type FoldReason } from "../async";
 import { type BashArtifactSaveResult, type BashResult, executeBash } from "../exec/bash-executor";
 import { NON_INTERACTIVE_ENV } from "../exec/non-interactive-env";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
-import { buildGjcRuntimeSessionEnv } from "../gjc-runtime/goal-mode-request";
+import { buildGjcRuntimeSessionEnv, GJC_SKIP_PROJECT_SETTINGS_ENV } from "../gjc-runtime/goal-mode-request";
 import {
 	MANAGED_OWNER_PREDECESSOR_GENERATION_ENV,
 	MANAGED_OWNER_PREDECESSOR_INCARNATION_ENV,
@@ -47,7 +47,11 @@ import type {
 import type { FoldAdapter } from "../session/fold-coordinator";
 import type { SessionArtifactPublication } from "../session/session-manager";
 import {
+	awaitBoundedArtifactOperation,
+	boundArtifactSaveDiagnostic,
+	DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS,
 	DEFAULT_ARTIFACT_MAX_BYTES,
+	ORIGINAL_ARTIFACT_UNAVAILABLE,
 	OutputSink,
 	type OutputSummary,
 	streamTailUpdates,
@@ -82,8 +86,10 @@ import { expandInternalUrls, type InternalUrlExpansionOptions } from "./bash-ski
 import { longSleepAdvisory } from "./bash-sleep-advisory";
 import { checkComposerBashPolicy } from "./composer-bash-policy";
 import {
+	bashArtifactSaveFailureNotice,
 	formatArtifactReference,
 	formatStyledTruncationWarning,
+	hasBashArtifactFailureNotice,
 	type OutputMeta,
 	resolveBashOutputSinkHeadBytes,
 	resolveBashOutputSinkTailBytes,
@@ -117,7 +123,6 @@ import { clampTimeout, TOOL_TIMEOUTS } from "./tool-timeouts";
 
 export const BASH_DEFAULT_PREVIEW_LINES = 10;
 const BASH_ERROR_MAX_BYTES = 4096;
-const ARTIFACT_SAVE_DIAGNOSTIC_MAX_BYTES = 256;
 const BASH_ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const MASTER_CAPABILITY_ENV = "GJC_MASTER_CAPABILITY";
 // Managed-owner env vars that must be scrubbed from child processes.
@@ -168,10 +173,10 @@ const READ_ONLY_BASH_ENV: Record<string, string> = {
 
 export type BashOriginalArtifactSaveResult = BashArtifactSaveResult;
 
-function boundArtifactSaveDiagnostic(error: unknown): string {
-	const message = (error instanceof Error ? error.message : String(error)).replace(/\s+/gu, " ").trim();
-	const normalized = message || "unknown storage error";
-	return truncateHeadBytes(normalized, ARTIFACT_SAVE_DIAGNOSTIC_MAX_BYTES).text;
+function failedArtifactSaveDiagnostic(diagnostic: string): string {
+	return diagnostic.startsWith("failed:") || diagnostic.startsWith("unavailable:")
+		? diagnostic
+		: `failed: ${diagnostic}`;
 }
 
 function summarizeOriginalArtifactSave(
@@ -195,9 +200,9 @@ function artifactSaveResultNotice(
 	result: BashOriginalArtifactSaveResult,
 	hasAlternateCompleteArtifact = false,
 ): string | undefined {
-	if (result.status === "failed") return `Bash output artifact save failed: ${result.diagnostic}`;
+	if (result.status === "failed") return bashArtifactSaveFailureNotice(result.diagnostic);
 	if (result.status === "unavailable" && !hasAlternateCompleteArtifact) {
-		return "Bash output artifact unavailable: full original output could not be stored because artifact storage is unavailable.";
+		return `Bash output artifact unavailable: ${ORIGINAL_ARTIFACT_UNAVAILABLE}`;
 	}
 	return undefined;
 }
@@ -295,6 +300,10 @@ function artifactWriterFailureNotice(result: BashResult | BashInteractiveResult)
 	return `Bash output artifact writer failed: ${normalized}`;
 }
 
+function hasArtifactFailureNotice(text: string, result: BashResult | BashInteractiveResult): boolean {
+	return hasBashArtifactFailureNotice(text, artifactFailureDiagnosticForResult(result));
+}
+
 function completeOutputArtifactAvailable(
 	result: Pick<OutputSummary, "artifactId" | "artifactTruncatedBytes" | "artifactFailureDiagnostic">,
 ): boolean {
@@ -347,7 +356,7 @@ function formatBashFailureMessage(
 	const reference = artifactReferenceForResult(result);
 	if (reference && !artifactReferenceIsReachable(text, result)) suffixParts.push(reference);
 	const writerNotice = artifactWriterFailureNotice(result);
-	if (writerNotice) suffixParts.push(writerNotice);
+	if (writerNotice && !hasArtifactFailureNotice(bodyText, result)) suffixParts.push(writerNotice);
 	if (statusCause) suffixParts.push(statusCause);
 	const suffix = suffixParts.join("\n\n");
 	const separator = bodyText.length > 0 && suffix.length > 0 ? "\n\n" : "";
@@ -400,6 +409,11 @@ async function prepareClientTerminalOutput(
 	if (locallyTruncated && !current.truncated) {
 		artifactSaveResult = await saveBashOriginalArtifact(artifactPublication, current.output);
 		if (artifactSaveResult.status === "saved") appendRawArtifactFooter(summary, artifactSaveResult);
+		else if (artifactSaveResult.status === "failed") {
+			summary.artifactFailureDiagnostic = failedArtifactSaveDiagnostic(artifactSaveResult.diagnostic);
+		} else {
+			summary.artifactFailureDiagnostic = `unavailable: ${ORIGINAL_ARTIFACT_UNAVAILABLE}`;
+		}
 	}
 	const artifactSaveNotice = artifactSaveResult
 		? artifactSaveResultNotice(artifactSaveResult, completeOutputArtifactAvailable(summary))
@@ -475,11 +489,11 @@ function appendArtifactDetails(text: string, result: BashResult | BashInteractiv
 	const reference = artifactReferenceForResult(result);
 	if (reference && !artifactReferenceIsReachable(text, result)) suffixParts.push(reference);
 	const writerNotice = artifactWriterFailureNotice(result);
-	if (writerNotice && !text.includes(writerNotice)) suffixParts.push(writerNotice);
+	if (writerNotice && !hasArtifactFailureNotice(text, result)) suffixParts.push(writerNotice);
 	return suffixParts.length > 0 ? `${text}${text.endsWith("\n") ? "" : "\n"}${suffixParts.join("\n\n")}` : text;
 }
 
-async function saveBashOriginalArtifact(
+async function publishBashOriginalArtifact(
 	artifactPublication: SessionArtifactPublication | undefined,
 	originalText: string,
 ): Promise<BashOriginalArtifactSaveResult> {
@@ -490,6 +504,26 @@ async function saveBashOriginalArtifact(
 	} catch (error) {
 		return { status: "failed", diagnostic: boundArtifactSaveDiagnostic(error) };
 	}
+}
+
+async function saveBashOriginalArtifact(
+	artifactPublication: SessionArtifactPublication | undefined,
+	originalText: string,
+): Promise<BashOriginalArtifactSaveResult> {
+	if (!artifactPublication) return { status: "unavailable" };
+	const timeoutMs = DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS;
+	const outcome = await awaitBoundedArtifactOperation(() => artifactPublication(originalText, "bash-original"));
+	if (outcome.status === "timed-out") {
+		return { status: "failed", diagnostic: `artifact save timed out after ${timeoutMs}ms` };
+	}
+	if (outcome.status === "busy") {
+		return { status: "failed", diagnostic: "artifact save skipped: pending artifact operation limit reached" };
+	}
+	if (outcome.status === "failed") {
+		return { status: "failed", diagnostic: boundArtifactSaveDiagnostic(outcome.error) };
+	}
+	const artifactId = outcome.value;
+	return artifactId ? summarizeOriginalArtifactSave(artifactId, originalText) : { status: "unavailable" };
 }
 
 function createBashArtifactPublisher(
@@ -664,6 +698,23 @@ type ManagedBashJobCompletion =
 			error: unknown;
 			result?: BashResult | BashInteractiveResult;
 	  };
+
+// Claim the foreground synchronously, before the manager can enqueue delivery.
+// The terminal result stays separate because abort still needs it after cancellation.
+type BashForegroundOutcome = { kind: "running"; reason: FoldReason } | { kind: "aborted" } | { kind: "terminal" };
+
+class BashForeground {
+	readonly #outcome = Promise.withResolvers<BashForegroundOutcome>();
+	readonly promise = this.#outcome.promise;
+	#settled = false;
+
+	settle(outcome: BashForegroundOutcome): "resolved" | "already-settled" {
+		if (this.#settled) return "already-settled";
+		this.#settled = true;
+		this.#outcome.resolve(outcome);
+		return "resolved";
+	}
+}
 
 interface ManagedBashJobHandle {
 	jobId: string;
@@ -1028,15 +1079,18 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			options.artifactReferenceInBody || shortArtifactInBody
 				? appendArtifactDetails(this.#formatResultOutput(result), result)
 				: this.#formatResultOutput(result);
+		const notices = options.notices?.filter(Boolean) ?? [];
+		const preliminaryText = [baseBody, ...(notices.length > 0 ? ["", ...notices] : [])].join("\n");
 		const writerNotice = artifactWriterFailureNotice(result);
 		const body =
-			writerNotice && !baseBody.includes(writerNotice)
+			writerNotice && !hasArtifactFailureNotice(preliminaryText, result)
 				? `${baseBody}${baseBody.endsWith("\n") ? "" : "\n"}${writerNotice}`
 				: baseBody;
 		const outputLines = [body];
-		const notices = options.notices?.filter(Boolean) ?? [];
 		if (notices.length > 0) outputLines.push("", ...notices);
 		const outputText = outputLines.join("\n");
+		const artifactFailureOwnedByBody =
+			artifactFailureDiagnosticForResult(result) !== undefined && hasArtifactFailureNotice(outputText, result);
 		const details: BashToolDetails = { timeoutSeconds: timeoutSec };
 		if (options.requestedTimeoutSec !== undefined && options.requestedTimeoutSec !== timeoutSec) {
 			details.requestedTimeoutSeconds = options.requestedTimeoutSec;
@@ -1053,6 +1107,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			.truncationFromSummary(result, {
 				direction: "tail",
 				...(shortArtifactInBody ? { noticeOwner: "body" } : {}),
+				...(artifactFailureOwnedByBody ? { artifactFailureNoticeOwner: "body" } : {}),
 			});
 		this.#buildResultText(result, timeoutSec, outputText);
 		return resultBuilder.done();
@@ -1122,7 +1177,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		directMasterSpawn: boolean;
 		onUpdate?: AgentToolUpdateCallback<BashToolDetails>;
 		startBackgrounded: boolean;
-		onCompletion?: () => void;
+		onCompletion?: (jobId: string, backgrounded: boolean) => void;
 		/** Immutable attempt-scoped tool call id, when executed via a tool call. */
 		toolCallId?: string;
 		artifactPublication: SessionArtifactPublication | undefined;
@@ -1208,7 +1263,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 									awaitingInput.push(chunk);
 								},
 								onMinimizedSave: async originalText =>
-									saveBashOriginalArtifact(options.artifactPublication, originalText),
+									publishBashOriginalArtifact(options.artifactPublication, originalText),
 							});
 					executionResult = result;
 					awaitingInput.dispose();
@@ -1220,17 +1275,18 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					});
 					const finalText = this.#extractTextResult(finalResult);
 					latestText = finalText;
-					options.onCompletion?.();
+					options.onCompletion?.(jobId, backgrounded);
 					completion.resolve({ kind: "completed", result: finalResult });
-					await reportProgress(finalText, completedDetails(jobId));
+					// The manager catches observer errors; never tie job lifetime to UI progress.
+					void reportProgress(finalText, completedDetails(jobId));
 					return finalText;
 				} catch (error) {
 					awaitingInput.dispose();
 					const message = error instanceof Error ? error.message : String(error);
 					latestText = message;
-					options.onCompletion?.();
+					options.onCompletion?.(jobId, backgrounded);
 					completion.resolve({ kind: "failed", error, result: executionResult });
-					await reportProgress(message, failedDetails(jobId));
+					void reportProgress(message, failedDetails(jobId));
 					throw error;
 				}
 			},
@@ -1293,74 +1349,61 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	 * Race a managed job against the auto-background threshold, an explicit fold
 	 * (chord / SDK control / steer), and abort. A steer that arrives once the
 	 * command has run for {@link STEER_FOLD_GRACE_MS} requests a `steer` fold,
-	 * which settles this wait through the same `backgroundRequest` path as the
+	 * which settles this wait through the same foreground claim as the
 	 * chord; a steer inside the grace window is ignored here and consumed at the
 	 * ordinary tool boundary once the command finishes.
 	 */
 	async #waitForManagedBashJob(
 		job: ManagedBashJobHandle,
 		thresholdMs: number | undefined,
-		signal?: AbortSignal,
-		backgroundRequest?: Promise<FoldReason>,
-		foldAdapter?: FoldAdapter,
+		signal: AbortSignal | undefined,
+		foreground: BashForeground,
+		foldAdapter: FoldAdapter,
 	): Promise<ManagedBashJobCompletion | { kind: "running"; reason: FoldReason } | { kind: "aborted" }> {
-		if (signal?.aborted) {
-			return { kind: "aborted" };
-		}
-
+		const onAbort = () => foreground.settle({ kind: "aborted" });
+		if (signal?.aborted) onAbort();
+		else signal?.addEventListener("abort", onAbort, { once: true });
+		const fallback = () => {
+			if (foreground.settle({ kind: "running", reason: "timer" }) === "resolved") job.setBackgrounded(true);
+		};
 		const startedAt = Date.now();
-		const threshold =
-			thresholdMs === undefined ? undefined : Promise.withResolvers<{ kind: "running"; reason: FoldReason }>();
 		const thresholdTimer =
-			threshold === undefined
+			thresholdMs === undefined
 				? undefined
 				: setTimeout(
 						() => {
 							const requestFold = this.session.requestForegroundBashBackground;
-							if (!foldAdapter || !requestFold) {
-								threshold.resolve({ kind: "running", reason: "timer" });
+							if (!requestFold) {
+								fallback();
 								return;
 							}
 							void requestFold("timer", foldAdapter)
 								.then(folded => {
-									if (!folded) threshold.resolve({ kind: "running", reason: "timer" });
+									if (!folded) fallback();
 								})
 								.catch(error => {
 									logger.warn("Timer-triggered fold failed", {
 										jobId: foldAdapter.jobId,
 										error: error instanceof Error ? error.message : String(error),
 									});
-									threshold.resolve({ kind: "running", reason: "timer" });
+									fallback();
 								});
 						},
-						Math.max(0, thresholdMs ?? 0),
+						Math.max(0, thresholdMs),
 					);
-		const waiters: Array<
-			Promise<ManagedBashJobCompletion | { kind: "running"; reason: FoldReason } | { kind: "aborted" }>
-		> = [job.completion];
-		if (threshold) waiters.push(threshold.promise);
-		if (backgroundRequest) {
-			waiters.push(backgroundRequest.then(reason => ({ kind: "running" as const, reason })));
-		}
-
-		let onAbort: (() => void) | undefined;
-		if (signal) {
-			const aborted = Promise.withResolvers<{ kind: "aborted" }>();
-			onAbort = () => aborted.resolve({ kind: "aborted" });
-			signal.addEventListener("abort", onAbort, { once: true });
-			waiters.push(aborted.promise);
-		}
-
-		const stopSteerWatch =
-			backgroundRequest && foldAdapter
-				? watchSteerForFold(this.session, startedAt, fold => fold("steer", foldAdapter), foldAdapter.jobId)
-				: () => {};
+		const stopSteerWatch = watchSteerForFold(
+			this.session,
+			startedAt,
+			fold => fold("steer", foldAdapter),
+			foldAdapter.jobId,
+		);
 		try {
-			return await Promise.race(waiters);
+			const outcome = await foreground.promise;
+			return outcome.kind === "terminal" ? await job.completion : outcome;
 		} finally {
 			stopSteerWatch();
 			if (thresholdTimer !== undefined) clearTimeout(thresholdTimer);
-			if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+			signal?.removeEventListener("abort", onAbort);
 		}
 	}
 
@@ -1516,6 +1559,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			},
 			sessionCwd: this.session.cwd,
 			sessionAgentDir,
+			settings: this.session.settings,
 		};
 		command = await expandInternalUrls(command, {
 			...internalUrlOptions,
@@ -1569,17 +1613,21 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// under its own variable on every bash env so a master-owned child can
 		// still read its OWN id from GJC_SESSION_ID (issue #5374).
 		const masterOwnerSessionId = this.session.getMasterOwnerSessionId?.();
+		const skipProjectSettings =
+			this.session.settings?.skipsProjectSettings === true || this.session.filesystemRoot !== undefined;
 		const commandEnvOverrides = masterCommandEnvOverrides(expandedEnv, directMasterSpawn);
 		const resolvedEnv = {
 			...buildGjcRuntimeSessionEnv({
 				sessionFile: null,
 				sessionId: this.session.getSessionId?.(),
 				cwd: this.session.cwd,
+				skipProjectSettings,
 			}),
 			...(sessionAgentDir && (!explicitAgentDirOverride || directMasterSpawn)
 				? { GJC_CODING_AGENT_DIR: sessionAgentDir }
 				: {}),
 			...commandEnvOverrides,
+			[GJC_SKIP_PROJECT_SETTINGS_ENV]: skipProjectSettings ? "1" : "0",
 			...(masterCapability ? { [MASTER_CAPABILITY_ENV]: masterCapability } : {}),
 			...(masterOwnerSessionId ? { [MASTER_OWNER_SESSION_ENV]: masterOwnerSessionId } : {}),
 			...(this.session.bashRestrictionProfile === "read-only" ? READ_ONLY_BASH_ENV : {}),
@@ -1931,7 +1979,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							cursorOffset = slice.nextOffset;
 							dispatchLines(slice.text);
 						},
-						onMinimizedSave: async originalText => saveBashOriginalArtifact(artifactPublication, originalText),
+						onMinimizedSave: originalText => publishBashOriginalArtifact(artifactPublication, originalText),
 					});
 					flushTrailingLine();
 					const resultText = appendArtifactDetails(result.output || "(no output)", result);
@@ -1972,9 +2020,18 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			activity,
 		}: BashToolInput,
 		signal?: AbortSignal,
-		onUpdate?: AgentToolUpdateCallback<BashToolDetails>,
+		observer?: AgentToolUpdateCallback<BashToolDetails>,
 		ctx?: AgentToolContext,
 	): Promise<AgentToolResult<BashToolDetails>> {
+		// A void callback may still return a promise. Keep synchronous throws on
+		// their existing cleanup path, but never await or leak an async rejection.
+		const onUpdate: AgentToolUpdateCallback<BashToolDetails> | undefined = observer
+			? frame => {
+					const pending: unknown = observer(frame);
+					if (pending !== undefined)
+						void Promise.resolve(pending).catch(() => logger.warn("Bash progress observer rejected"));
+				}
+			: undefined;
 		if (awaitRequested && !asyncRequested) throw new ToolError("await:true requires async:true.");
 
 		if (asyncRequested && !this.#asyncEnabled) {
@@ -2095,7 +2152,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				? this.#resolveAutoBackgroundWaitMs(timeoutMs)
 				: undefined;
 			const startBackgrounded = autoBackgroundWaitMs === 0;
-			let managedForegroundSettled = false;
+			const foreground = new BashForeground();
 			const job = this.#startManagedBashJob({
 				command,
 				commandCwd,
@@ -2109,8 +2166,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				directMasterSpawn,
 				onUpdate,
 				startBackgrounded,
-				onCompletion: () => {
-					managedForegroundSettled = true;
+				onCompletion: (jobId, backgrounded) => {
+					if (backgrounded) return;
+					foreground.settle({ kind: "terminal" });
+					ownedManager.acknowledgeDeliveries([jobId]);
 				},
 				toolCallId,
 				artifactPublication,
@@ -2126,16 +2185,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					activity,
 				});
 			}
-			const backgroundRequest = Promise.withResolvers<FoldReason>();
-			// Exactly one party may settle the foreground caller. detachObserver (the
-			// fold won) and resolveForegroundObserver (a completion was handed back
-			// after a failed fold) share this flag, so a race cannot double-settle.
-			let foregroundSettled = false;
-			const settleForeground = (): "resolved" | "already-settled" => {
-				if (foregroundSettled || managedForegroundSettled) return "already-settled";
-				foregroundSettled = true;
-				return "resolved";
-			};
 			const managedFoldAdapter: FoldAdapter = {
 				kind: "bash-managed",
 				jobId: job.jobId,
@@ -2156,15 +2205,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					return current?.generation === jobGeneration ? current : undefined;
 				},
 				detachObserver: receipt => {
-					const outcome = settleForeground();
+					const outcome = foreground.settle({ kind: "running", reason: receipt.reason });
 					if (outcome === "resolved") {
 						job.setBackgrounded(true);
 						ownedManager.markBackgrounded(job.jobId, jobGeneration, receipt.reason);
-						backgroundRequest.resolve(receipt.reason);
 					}
 					return outcome;
 				},
-				resolveForegroundObserver: () => settleForeground(),
+				resolveForegroundObserver: () => foreground.settle({ kind: "terminal" }),
 			};
 			const unregisterBackgroundRequest = this.session.registerForegroundFoldParticipant?.(managedFoldAdapter);
 			let waitResult: ManagedBashJobCompletion | { kind: "running"; reason: FoldReason } | { kind: "aborted" };
@@ -2173,14 +2221,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					job,
 					autoBackgroundWaitMs,
 					signal,
-					backgroundRequest.promise,
+					foreground,
 					managedFoldAdapter,
 				);
 			} finally {
 				unregisterBackgroundRequest?.();
 			}
 			if (waitResult.kind === "completed") {
-				ownedManager.acknowledgeDeliveries([job.jobId]);
 				unregisterForegroundOwnedBash(
 					ownedManager,
 					job.jobId,
@@ -2189,7 +2236,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				return waitResult.result;
 			}
 			if (waitResult.kind === "failed") {
-				ownedManager.acknowledgeDeliveries([job.jobId]);
 				unregisterForegroundOwnedBash(
 					ownedManager,
 					job.jobId,
@@ -2200,7 +2246,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			if (waitResult.kind === "aborted") {
 				ownedManager.cancel(job.jobId);
 				const terminal = await job.completion;
-				ownedManager.acknowledgeDeliveries([job.jobId]);
 				unregisterForegroundOwnedBash(
 					ownedManager,
 					job.jobId,
@@ -2686,12 +2731,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			const bridgeEndpointId = this.session.getAsyncEndpointId?.() ?? this.session.getSessionId?.() ?? "local";
 			const bridgeLabel = command.length > 120 ? `${command.slice(0, 117)}...` : command;
 			const bridgeCompletion = Promise.withResolvers<ManagedBashJobCompletion>();
-			let bridgeForegroundSettled = false;
-			const settleBridgeForeground = (): "resolved" | "already-settled" => {
-				if (bridgeForegroundSettled) return "already-settled";
-				bridgeForegroundSettled = true;
-				return "resolved";
-			};
+			const bridgeForeground = new BashForeground();
 
 			try {
 				bridgeJobId = bridgeManager.register(
@@ -2702,7 +2742,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							const result = await runToCompletion(runSignal);
 							const finalText = this.#extractTextResult(result);
 							latestText = finalText;
-							if (!bridgeBackgrounded) settleBridgeForeground();
+							bridgeForeground.settle({ kind: "terminal" });
 							bridgeCompletion.resolve({ kind: "completed", result });
 							await reportProgress(
 								finalText,
@@ -2717,7 +2757,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						} catch (error) {
 							const message = error instanceof Error ? error.message : String(error);
 							latestText = message;
-							if (!bridgeBackgrounded) settleBridgeForeground();
+							bridgeForeground.settle({ kind: "terminal" });
 							bridgeCompletion.resolve({ kind: "failed", error });
 							await reportProgress(
 								message,
@@ -2773,7 +2813,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			void bridgeHandle.completion.finally(unregisterOwnerCleanup);
 			registerOwnedIfLineaged(bridgeManager, toolCallId, bridgeJobId, bridgeEndpointId);
 
-			const bridgeFoldRequest = Promise.withResolvers<FoldReason>();
 			const bridgeOriginatingTurn = ctx?.attemptScope !== undefined;
 			const bridgeFoldAdapter: FoldAdapter = {
 				kind: "client-terminal",
@@ -2793,15 +2832,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					return current?.generation === bridgeGeneration ? current : undefined;
 				},
 				detachObserver: receipt => {
-					const outcome = settleBridgeForeground();
+					const outcome = bridgeForeground.settle({ kind: "running", reason: receipt.reason });
 					if (outcome === "resolved") {
 						bridgeHandle.setBackgrounded(true);
 						bridgeManager.markBackgrounded(bridgeJobId, bridgeGeneration, receipt.reason);
-						bridgeFoldRequest.resolve(receipt.reason);
 					}
 					return outcome;
 				},
-				resolveForegroundObserver: () => settleBridgeForeground(),
+				resolveForegroundObserver: () => bridgeForeground.settle({ kind: "terminal" }),
 			};
 			const unregisterBridgeFold = this.session.registerForegroundFoldParticipant?.(bridgeFoldAdapter);
 
@@ -2811,7 +2849,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					bridgeHandle,
 					this.#autoBackgroundEnabled ? this.#resolveAutoBackgroundWaitMs(timeoutMs) : undefined,
 					signal,
-					bridgeFoldRequest.promise,
+					bridgeForeground,
 					bridgeFoldAdapter,
 				);
 			} finally {
@@ -3080,7 +3118,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					onChunk: streamTailUpdates(tailBuffer, onUpdate),
 					// onChunk is throttled and drops chunks; the detector needs all of them.
 					onRawChunk: chunk => awaitingInput.push(chunk),
-					onMinimizedSave: async originalText => saveBashOriginalArtifact(artifactPublication, originalText),
+					onMinimizedSave: originalText => publishBashOriginalArtifact(artifactPublication, originalText),
 					ignoreShellPrefix: this.#isolateRestrictedShell() || directMasterSpawn,
 					// Even an ordinary command name could be a destructive snapshot alias.
 					disableShellSnapshot: true,

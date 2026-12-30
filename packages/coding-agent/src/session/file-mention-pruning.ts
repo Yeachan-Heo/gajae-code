@@ -6,6 +6,7 @@
  * explicit digest notice (never silently deleted) so context shrinks without
  * losing the reference.
  */
+import type { AudioAttachment } from "@gajae-code/ai/core";
 import type { FileMentionMessage } from "./messages";
 import type { SessionEntry, SessionMessageEntry } from "./session-manager";
 
@@ -14,9 +15,26 @@ export interface FileMentionPruneResult {
 	bytesSaved: number;
 }
 
+function audioAttachmentSummary(audio: AudioAttachment): string {
+	const parts: string[] = [];
+	if (
+		typeof audio.durationSeconds === "number" &&
+		Number.isFinite(audio.durationSeconds) &&
+		audio.durationSeconds >= 0
+	) {
+		parts.push(`${Number(audio.durationSeconds.toFixed(2))}s`);
+	}
+	const mimeType = /^data:([a-z0-9.+-]+\/[a-z0-9.+-]+)[;,]/.exec(audio.audio_url)?.[1];
+	const format = mimeType ?? audio.format?.type ?? audio.codec;
+	if (format) parts.push(format.toLowerCase());
+	return parts.join(", ");
+}
+
 /** Notice injected in place of a superseded file-mention body. */
-export function stalefileMentionNotice(path: string): string {
-	return `(pruned: a newer view of \`${path}\` appears later in the conversation; use the read tool to fetch it again)`;
+export function stalefileMentionNotice(path: string, audio?: AudioAttachment): string {
+	const summary = audio ? audioAttachmentSummary(audio) : "";
+	const detached = audio ? ` ${summary ? `Audio attachment (${summary})` : "Audio attachment"} was detached;` : "";
+	return `(pruned: a newer view of \`${path}\` appears later in the conversation;${detached} use the read tool to fetch it again)`;
 }
 
 export function pruneStaleFileMentions(
@@ -46,15 +64,20 @@ export function pruneStaleFileMentions(
 		const msg = entry.message as FileMentionMessage;
 		let mutated = false;
 		for (const file of msg.files) {
-			if (file.duplicate || file.pruned || !file.content) continue;
+			if (file.duplicate || file.pruned || (!file.content && !file.audio)) continue;
 			const latest = latestShownIndex.get(resolveAbs(file.path));
 			if (latest !== undefined && latest > i) {
-				const notice = stalefileMentionNotice(file.path);
-				bytesSaved += Math.max(0, Buffer.byteLength(file.content, "utf-8") - Buffer.byteLength(notice, "utf-8"));
+				const audio = file.audio;
+				const notice = stalefileMentionNotice(file.path, audio);
+				const removedBytes =
+					Buffer.byteLength(file.content, "utf-8") + (audio ? Buffer.byteLength(audio.audio_url, "utf-8") : 0);
+				bytesSaved += Math.max(0, removedBytes - Buffer.byteLength(notice, "utf-8"));
 				file.content = notice;
 				file.pruned = true;
 				file.image = undefined;
+				file.audio = undefined;
 				file.lineCount = undefined;
+				// Keep file.video: the body was superseded, but the attachment reference remains valid.
 				mutated = true;
 			}
 		}

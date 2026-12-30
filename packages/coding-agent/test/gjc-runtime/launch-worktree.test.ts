@@ -32,7 +32,7 @@ function testSlug(value: string): string {
 		.replace(/[^a-z0-9]+/g, "-")
 		.replace(/-+/g, "-")
 		.replace(/^-|-$/g, "");
-	const prefix = readable || "default";
+	const prefix = (readable || "default").slice(0, 183).replace(/-+$/g, "") || "default";
 	const digest = crypto.createHash("sha256").update(value).digest("hex").slice(0, 8);
 	return `${prefix}-${digest}`;
 }
@@ -133,6 +133,28 @@ describe("default launch worktrees", () => {
 			mode: { enabled: false },
 			remainingArgs: ["--", "--worktree", "feature/demo"],
 		});
+	});
+
+	it("bounds long named worktree slugs to a filesystem-safe component", async () => {
+		const repo = await createRepo("gjc-launch-long-worktree-name-");
+		const longName = "a".repeat(247);
+		run("git", ["check-ref-format", "--branch", longName], repo);
+
+		const plan = planLaunchWorktree(repo, { enabled: true, detached: false, name: longName });
+		if (!plan.enabled) throw new Error("expected enabled worktree plan");
+		const component = path.basename(plan.worktreePath);
+		expect(Buffer.byteLength(component, "utf8")).toBeLessThanOrEqual(255);
+		expect(component).toBe(testSlug(longName));
+		expect(component.endsWith(`-${crypto.createHash("sha256").update(longName).digest("hex").slice(0, 8)}`)).toBe(
+			true,
+		);
+
+		const worktree = ensureLaunchWorktree(plan);
+		expect(worktree.enabled).toBe(true);
+		if (!worktree.enabled) throw new Error("expected enabled worktree");
+		expect(await fs.realpath(worktree.worktreePath)).toBe(
+			await fs.realpath(path.join(repo, ".worktrees", component)),
+		);
 	});
 
 	it("creates and reuses a detached launch worktree inside the source repo", async () => {

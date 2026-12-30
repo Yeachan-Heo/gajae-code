@@ -174,6 +174,9 @@ test("a hosted child's descendant grant stays within its installed inherited too
 	await fs.mkdir(agentDir, { recursive: true });
 	const auth = await AuthStorage.create(getAgentDbPath(agentDir));
 	await auth.set("anthropic", { type: "api_key", key: "persisted-hosted-parent" });
+	const credentialRow = auth.listCredentialInventory("anthropic").find(item => item.credentialKind === "api_key");
+	if (!credentialRow) throw new Error("Expected stored API key row");
+	const credentialRowId = credentialRow.id;
 	auth.close();
 	const settings = Settings.isolated({ "compaction.enabled": false, "goal.enabled": false });
 	const key = await getSecureLocalAuthority(agentDir);
@@ -182,7 +185,12 @@ test("a hosted child's descendant grant stays within its installed inherited too
 		leaseId: "lease-hosted-allowlist",
 		grantEpoch: "grant-hosted-allowlist",
 	};
-	const gate = new InheritedContextGate(key, { ...binding, enableMcpAutoload: true }, agentDir, modelId);
+	const gate = new InheritedContextGate(
+		key,
+		{ ...binding, credentialRowId, enableMcpAutoload: true },
+		agentDir,
+		modelId,
+	);
 	const grants: ParentCapabilityGrant[] = [];
 	const createGrant = parentCapability.createParentCapabilityGrant;
 	const grantSpy = spyOn(parentCapability, "createParentCapabilityGrant").mockImplementation(async (...args) => {
@@ -219,6 +227,7 @@ test("a hosted child's descendant grant stays within its installed inherited too
 			agentDir,
 			auth: "persisted" as const,
 			authStore: credentialStoreFingerprint(startup.credentialStoreIdentity),
+			credentialRowId,
 			enableMcpAutoload: true,
 			modelId,
 			tools: ["read", "subsession"],

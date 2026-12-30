@@ -52,6 +52,7 @@ function seed(workspace: string): SessionState {
 		schemaVersion: SESSION_SCHEMA_VERSION,
 		sessionId: SID,
 		lifecycle: "started",
+		promptCommandId: null,
 		harness: "gajae-code",
 		handle: { sessionId: SID, harness: "gajae-code", workspace } as SessionHandle,
 		retries: {},

@@ -427,10 +427,12 @@ describe("verified storage consumes task artifact owners", () => {
 		const nativeRemoval = recordActualOwnerRemoval();
 		const target = targetFor(fixture);
 		const recoveryOpen = vi.spyOn(native, "openRecoveryFsRoot");
+		const expectedOpen = vi.spyOn(native, "openRecoveryFsRootExpected");
 		const retain = vi.spyOn(native.RecoveryFsRoot.prototype, "retainManagedDirectory");
 		const before = filesystemSnapshot(fixture.root);
 		const result = await fixture.storage.deleteSessionVerified(target);
 		expect(recoveryOpen).not.toHaveBeenCalled();
+		expect(expectedOpen).not.toHaveBeenCalled();
 		expect(retain).not.toHaveBeenCalled();
 		expect(result.kind).toBe("cleanup_pending");
 		expect(result).toMatchObject({ kind: "cleanup_pending", phase: "task_artifact_owner", artifactsRemoved: false });

@@ -28,6 +28,7 @@ import {
 	PROVIDER_SAFETY_STOP_ADAPTER_CAPABILITY,
 } from "../adapter-internals/provider-safety-stop";
 import { codexToolCanonicalName, codexToolWireName } from "../codex-tools";
+import { modelSupportsAudioInput, modelSupportsCodexVideoFrames } from "../model-thinking";
 import { calculateCost, IMAGE_ONLY_CHAT_MESSAGE, isImageOnlyModel } from "../models";
 import { getEnvApiKey } from "../stream";
 import {
@@ -60,6 +61,7 @@ import {
 	normalizeSystemPrompts,
 	sanitizeOpenAIResponsesHistoryItemsForReplay,
 } from "../utils";
+import { hasCodexVideo, projectCodexVideoFrames } from "../utils/codex-video";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import {
 	SERVER_OVERLOADED_PROVIDER_CODE,
@@ -73,6 +75,16 @@ import {
 	iterateWithIdleTimeout,
 } from "../utils/idle-iterator";
 import { captureUnicodeEscapeEvidence, parseStreamingJson } from "../utils/json-parse";
+import { audioInputPart, hasResponsesAudio } from "../utils/openai-responses-audio";
+import { finalizeVideoInput } from "../utils/openai-responses-video";
+import {
+	finalizeProviderDispatch,
+	invokeProviderDispatch,
+	isLocalDispatchRefusalError,
+	markLocalDispatchRefusal,
+	type ProviderDispatchFinalizer,
+} from "../utils/provider-dispatch";
+import { CODEX_NON_RETRYABLE_EVENT_MESSAGE, isExplicitCodexTerminalVeto } from "../utils/provider-session-helpers";
 import { resolveRetryBudget } from "../utils/retry-budget";
 import {
 	adaptSchemaForStrict,
@@ -211,14 +223,9 @@ const CODEX_NON_RETRYABLE_EVENT_CODES = new Set([
 	// (the request-boundary sanitizer, not a provider retry, is the recovery path).
 	"invalid_prompt",
 ]);
-const CODEX_NON_RETRYABLE_EVENT_MESSAGE =
-	/invalid[_ -]function[_ -]parameters|invalid schema for function|invalid[_ -]tool[_ -]schema|schema must have type ["']?object["']?|request blocked[^\n]*invalid[_ -]prompt|code=invalid[_ -]prompt/i;
-const CODEX_EXPLICIT_TERMINAL_VETO_CODES = new Set([
-	"invalid_function_parameters",
-	"invalid_schema",
-	"invalid_tool_schema",
-	"invalid_prompt",
-]);
+
+export { isExplicitCodexTerminalVeto };
+
 const CODEX_RETRYABLE_EVENT_MESSAGE =
 	/processing your request|retry your request|temporar(?:y|ily)|overloaded|service.?unavailable|internal error|server error/i;
 const CODEX_ACCOUNT_MODEL_UNAVAILABLE_MESSAGE = /\bnot supported when using codex with a chatgpt account\b/i;
@@ -595,6 +602,7 @@ interface CodexRequestContext {
 	websocketState?: CodexWebSocketSessionState;
 	transformedBody: RequestBody;
 	rawRequestDump: RawHttpRequestDump;
+	omitMediaInput?: boolean;
 }
 
 async function retryCodexInitialTransportWithoutToolChoice(
@@ -632,7 +640,8 @@ async function retryCodexInitialTransportWithoutToolChoice(
 		options,
 		requestContext.websocketState,
 	);
-	requestContext.rawRequestDump = { ...requestContext.rawRequestDump, body: next.requestBodyForState };
+	if (!requestContext.omitMediaInput)
+		requestContext.rawRequestDump = { ...requestContext.rawRequestDump, body: next.requestBodyForState };
 	return { ...next, toolChoiceFallbackApplied: true };
 }
 
@@ -1074,6 +1083,7 @@ async function buildCodexRequestContext(
 	const baseUrl = model.baseUrl || CODEX_BASE_URL;
 	const url = resolveCodexResponsesUrl(baseUrl);
 	const promptCacheKey = normalizeOpenAIResponsesPromptCacheKey(options?.sessionId);
+	const withVideo = hasCodexVideo(model, context);
 	let transformedBody = await buildTransformedCodexRequestBody(model, context, options);
 	const replacementPayload = await options?.onPayload?.(
 		transformedBody,
@@ -1084,7 +1094,32 @@ async function buildCodexRequestContext(
 	if (replacementPayload !== undefined) {
 		transformedBody = replacementPayload as typeof transformedBody;
 	}
-	options?.onPayloadObserved?.(transformedBody, model, options?.attemptScope, options?.signal);
+	if (
+		withVideo &&
+		(transformedBody.model !== "gpt-6.3-astra" ||
+			!Array.isArray(transformedBody.tools) ||
+			!transformedBody.tools.some(t => t.type === "function" && t.name === "video_read"))
+	) {
+		throw new Error("A request hook changed the model or disabled the local video tool. Video frames were not sent.");
+	}
+	const withAudio = Array.isArray(transformedBody.input) && hasResponsesAudio(transformedBody.input);
+	if ((withVideo || withAudio) && Array.isArray(transformedBody.input)) {
+		transformedBody = {
+			...transformedBody,
+			input: finalizeVideoInput(transformedBody.input, false, {
+				sampledFrames: withVideo,
+				messages: context.messages,
+				audio: transformedBody.model === "gpt-6.3-astra" && modelSupportsAudioInput(model, url),
+			}),
+		};
+	}
+	// Never hand an observer a mutable reference to the validated media request.
+	options?.onPayloadObserved?.(
+		withVideo || withAudio ? structuredCloneJSON(transformedBody) : transformedBody,
+		model,
+		options?.attemptScope,
+		options?.signal,
+	);
 
 	const requestHeaders = { ...(model.headers ?? {}), ...(options?.headers ?? {}) };
 	const rawRequestDump: RawHttpRequestDump = {
@@ -1093,7 +1128,10 @@ async function buildCodexRequestContext(
 		model: model.id,
 		method: "POST",
 		url,
-		body: transformedBody,
+		body:
+			withVideo || withAudio
+				? { ...transformedBody, input: withVideo ? "[Video input omitted]" : "[Audio input omitted]" }
+				: transformedBody,
 	};
 
 	const providerSessionState = getCodexProviderSessionState(options?.providerSessionState);
@@ -1130,6 +1168,7 @@ async function buildCodexRequestContext(
 		providerSessionState,
 		websocketState,
 		transformedBody,
+		omitMediaInput: withVideo || withAudio,
 		rawRequestDump,
 	};
 }
@@ -1174,7 +1213,7 @@ export async function buildTransformedCodexRequestBody(
 	const requestServiceTier = resolveCodexRequestServiceTier(model, options?.serviceTier);
 	if (requestServiceTier) params.service_tier = requestServiceTier;
 	if (context.tools && context.tools.length > 0) {
-		params.tools = convertOpenAICodexResponsesTools(context.tools, model);
+		params.tools = convertOpenAICodexResponsesTools(context.tools, model, hasCodexVideo(model, context));
 		if (options?.toolChoice) {
 			const resolvedToolChoice = resolveToolChoice(model, options.toolChoice);
 			if (resolvedToolChoice.degraded && resolvedToolChoice.supportSource === "runtime") {
@@ -1247,6 +1286,7 @@ async function openInitialCodexEventStream(
 					websocketRetries,
 				);
 			} catch (error) {
+				if (isLocalDispatchRefusalError(error)) throw error;
 				const websocketError = error instanceof Error ? error : new Error(String(error));
 				lastWebsocketError = websocketError;
 				const isFatal = isCodexWebSocketFatalError(websocketError);
@@ -1314,6 +1354,21 @@ async function openCodexWebSocketTransport(
 		retry,
 		retryBudget: getCodexWebSocketRetryBudget(options),
 	});
+	const dispatchWebSocketRequest = async (
+		request: Record<string, unknown>,
+	): Promise<ProviderDispatchFinalizer | undefined> => {
+		if (!options?.onProviderDispatch) return undefined;
+		return invokeProviderDispatch(options.onProviderDispatch, {
+			api: model.api,
+			url: toWebSocketUrl(requestContext.url),
+			method: "POST",
+			headers: new Headers(websocketHeaders),
+			body: JSON.stringify(withCodexRoutingFieldsFirst(request)),
+		});
+	};
+	// Fence the WebSocket handshake and payload before any network I/O. A local
+	// refusal is terminal and must not fall back to SSE.
+	let finalizeWebSocketDispatch = await dispatchWebSocketRequest(websocketRequest);
 	// Get the WebSocket connection. If it reconnects (closed, idle eviction, token
 	// refresh, or routing-hint change), canAppend will be reset to false.
 	const connection = await getOrCreateCodexWebSocketConnection(
@@ -1323,6 +1378,7 @@ async function openCodexWebSocketTransport(
 		websocketHeaders,
 		requestSetup.requestSignal,
 		options,
+		() => finalizeProviderDispatch(finalizeWebSocketDispatch),
 	);
 	// If the socket reconnected, discard any delta built against the old socket
 	// and replay the full transformed body instead.
@@ -1330,6 +1386,7 @@ async function openCodexWebSocketTransport(
 		websocketRequest = buildCodexWebSocketRequestWithoutStats(requestContext.transformedBody, websocketState);
 		// A reconnect occurred, so the final request was NOT built with canAppend.
 		canAppendBeforeRequest = false;
+		finalizeWebSocketDispatch = await dispatchWebSocketRequest(websocketRequest);
 	}
 	// Record stats for the final request that will be sent, including whether a reconnect occurred.
 	recordCodexWebSocketRequestStats(websocketState, websocketRequest, canAppendBeforeRequest);
@@ -1340,6 +1397,7 @@ async function openCodexWebSocketTransport(
 		requestSetup.firstEventTimeoutMs,
 		getCodexWebSocketIdleTimeoutMs(model, options?.streamIdleTimeoutMs, options?.reasoning === "persistent"),
 		options?.onStreamCreated,
+		() => finalizeProviderDispatch(finalizeWebSocketDispatch),
 	);
 	return { eventStream, requestBodyForState, transport: "websocket", sentPreviousResponseId };
 }
@@ -1358,6 +1416,7 @@ async function openCodexSseTransport(
 }> {
 	const eventStream = requestSetup.wrapCodexSseStream(
 		await openCodexSseEventStream(
+			model.api,
 			requestContext.url,
 			requestContext.requestHeaders,
 			requestContext.accountId,
@@ -1542,6 +1601,7 @@ async function processCodexResponseStream(
 			}
 			return { firstTokenTime };
 		} catch (error) {
+			if (isLocalDispatchRefusalError(error)) throw error;
 			if (await trySalvageCodexFinalizedToolCalls(context, runtime, error)) {
 				return { firstTokenTime };
 			}
@@ -2701,6 +2761,7 @@ async function recoverCodexStreamError(
 	runtime: CodexStreamRuntime,
 	error: unknown,
 ): Promise<boolean> {
+	if (isLocalDispatchRefusalError(error)) return false;
 	if (isCodexFirstEventTimeout(error)) return false;
 	// Neither provider retries nor websocket recovery may replace published output.
 	if (runtime.eventsReleased) return false;
@@ -2839,7 +2900,11 @@ async function tryRetryWithoutForcedToolChoice(
 	if (websocketState) {
 		websocketState.lastTransport = next.transport;
 	}
-	context.requestContext.rawRequestDump = { ...context.requestContext.rawRequestDump, body: next.requestBodyForState };
+	if (!context.requestContext.omitMediaInput)
+		context.requestContext.rawRequestDump = {
+			...context.requestContext.rawRequestDump,
+			body: next.requestBodyForState,
+		};
 	return true;
 }
 
@@ -3168,6 +3233,7 @@ async function handleCodexStreamFailure(
 		resetCodexSessionMetadata(context.requestContext.websocketState);
 	}
 	output.stopReason = context.options?.signal?.aborted ? "aborted" : "error";
+	markLocalDispatchRefusal(output, error);
 	output.errorStatus = extractHttpStatusFromError(error);
 	const transportFailure = transportFailureFacts(error);
 	const codexError = error instanceof CodexProviderStreamError ? error : undefined;
@@ -3225,6 +3291,7 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 			try {
 				initialTransport = await openInitialCodexEventStream(model, streamOptions, requestSetup, requestContext);
 			} catch (error) {
+				if (isLocalDispatchRefusalError(error)) throw error;
 				if (streamOptions.fallbackManaged || streamOptions.disableProviderRetries) throw error;
 				initialTransport = await retryCodexInitialTransportWithoutToolChoice(
 					model,
@@ -3859,6 +3926,7 @@ class CodexWebSocketConnection {
 		firstEventTimeoutMs?: number,
 		idleTimeoutMs = this.#idleTimeoutMs,
 		onStreamCreated?: () => void,
+		beforeSend?: () => void,
 	): AsyncGenerator<Record<string, unknown>> {
 		if (!this.#socket || this.#socket.readyState !== WebSocket.OPEN) {
 			throw createCodexWebSocketTransportError("websocket connection is unavailable");
@@ -3881,6 +3949,7 @@ class CodexWebSocketConnection {
 
 		try {
 			onStreamCreated?.();
+			beforeSend?.();
 			this.#socket.send(JSON.stringify(withCodexRoutingFieldsFirst(request)));
 			let sawFirstProgress = false;
 			const startedAt = Date.now();
@@ -3991,6 +4060,7 @@ async function getOrCreateCodexWebSocketConnection(
 	headers: Headers,
 	signal?: AbortSignal,
 	options?: Pick<OpenAICodexResponsesOptions, "streamFirstEventTimeoutMs" | "streamIdleTimeoutMs" | "reasoning">,
+	beforeConnect?: () => void,
 ): Promise<CodexWebSocketConnection> {
 	const headerRecord = headersToRecord(headers);
 	if (state.connection?.isOpen()) {
@@ -4016,6 +4086,7 @@ async function getOrCreateCodexWebSocketConnection(
 		options?.streamIdleTimeoutMs,
 		options?.reasoning === "persistent",
 	);
+	beforeConnect?.();
 	state.connection = new CodexWebSocketConnection(url, headerRecord, {
 		idleTimeoutMs,
 		onHandshakeHeaders: handshakeHeaders => {
@@ -4027,6 +4098,7 @@ async function getOrCreateCodexWebSocketConnection(
 }
 
 async function openCodexSseEventStream(
+	api: Api,
 	url: string,
 	requestHeaders: Record<string, string> | undefined,
 	accountId: string | undefined,
@@ -4037,7 +4109,7 @@ async function openCodexSseEventStream(
 	signal?: AbortSignal,
 	onSseEvent?: OpenAICodexResponsesOptions["onSseEvent"],
 	fetchOverride?: FetchImpl,
-	options?: Pick<OpenAICodexResponsesOptions, "requestMaxRetries" | "onStreamCreated">,
+	options?: Pick<OpenAICodexResponsesOptions, "requestMaxRetries" | "onStreamCreated" | "onProviderDispatch">,
 ): Promise<AsyncGenerator<Record<string, unknown>>> {
 	const headers = createCodexHeaders(requestHeaders, accountId, apiKey, sessionId, "sse", state, {
 		model: body.model,
@@ -4051,10 +4123,13 @@ async function openCodexSseEventStream(
 		sentModelsEtagHeader: headers.has(X_MODELS_ETAG_HEADER),
 	});
 	options?.onStreamCreated?.();
+	const serializedBody = JSON.stringify(body);
+	const dispatch = options?.onProviderDispatch;
+	let finalizeDispatch: ProviderDispatchFinalizer | undefined;
 	const response = await fetchWithRetry(url, {
 		method: "POST",
 		headers,
-		body: JSON.stringify(body),
+		body: serializedBody,
 		signal,
 		maxAttempts: resolveRetryBudget(options?.requestMaxRetries, CODEX_MAX_RETRIES) + 1,
 		defaultDelayMs: (attempt, error) =>
@@ -4063,6 +4138,25 @@ async function openCodexSseEventStream(
 				: CODEX_RETRY_DELAY_MS * (attempt + 1),
 		maxDelayMs: CODEX_RATE_LIMIT_BUDGET_MS,
 		fetch: fetchOverride,
+		...(dispatch ? { redirect: "error" as const } : {}),
+		prepareInit: dispatch
+			? async () => {
+					finalizeDispatch = await invokeProviderDispatch(dispatch, {
+						api,
+						url,
+						method: "POST",
+						headers: new Headers(headers),
+						body: serializedBody,
+					});
+					return {};
+				}
+			: undefined,
+		beforeFetch: dispatch
+			? () => {
+					finalizeProviderDispatch(finalizeDispatch);
+					finalizeDispatch = undefined;
+				}
+			: undefined,
 	});
 	logCodexDebug("codex response", {
 		url: response.url,
@@ -4211,7 +4305,8 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 		return `${normalizedCallId}|${normalizedItemId}`;
 	};
 
-	const transformedMessages = transformMessages(context.messages, model, normalizeToolCallId);
+	const source = hasCodexVideo(model, context) ? projectCodexVideoFrames(context.messages) : context.messages;
+	const transformedMessages = transformMessages(source, model, normalizeToolCallId);
 	let msgIndex = 0;
 	// Track call_ids that originated as custom tool calls so paired tool-result
 	// messages can be replayed as `custom_tool_call_output` rather than
@@ -4242,8 +4337,10 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 		if (msg.role === "user" || msg.role === "developer") {
 			const providerPayload = (msg as { providerPayload?: AssistantMessage["providerPayload"] }).providerPayload;
 			const historyItems = getOpenAIResponsesHistoryItems(providerPayload, model.provider);
+			const normalizedContent = normalizeInputMessageContent(model, msg.content);
+			if (msg.role === "user" && msg.audioAttachments)
+				normalizedContent.push(...msg.audioAttachments.map(audioInputPart));
 			if (historyItems) {
-				const normalizedContent = normalizeInputMessageContent(model, msg.content);
 				if (normalizedContent.length > 0) {
 					messages.push({ role: msg.role, content: normalizedContent });
 				}
@@ -4259,7 +4356,6 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 				continue;
 			}
 
-			const normalizedContent = normalizeInputMessageContent(model, msg.content);
 			if (normalizedContent.length === 0) continue;
 			messages.push({ role: msg.role, content: normalizedContent });
 			msgIndex += 1;
@@ -4315,7 +4411,9 @@ function convertMessages(model: Model<"openai-codex-responses">, context: Contex
 	}
 	flushPendingToolResults();
 
-	return repairOrphanResponsesToolOutputs(messages);
+	return repairOrphanResponsesToolOutputs(
+		finalizeVideoInput(messages, false, { audio: modelSupportsAudioInput(model), messages: context.messages }),
+	);
 }
 
 function normalizeInputMessageContent(
@@ -4367,32 +4465,35 @@ type CodexToolPayload =
 export function convertOpenAICodexResponsesTools(
 	tools: Tool[],
 	model: Model<"openai-codex-responses">,
+	includeVideoFrames = false,
 ): CodexToolPayload[] {
 	const allowFreeform = supportsFreeformApplyPatchCodex(model);
-	const payloads = tools.map((tool): CodexToolPayload => {
-		if (allowFreeform && tool.customFormat) {
+	const payloads = tools
+		.filter(tool => tool.name !== "video_read" || (includeVideoFrames && modelSupportsCodexVideoFrames(model)))
+		.map((tool): CodexToolPayload => {
+			if (allowFreeform && tool.customFormat) {
+				return {
+					type: "custom",
+					name: tool.customWireName ?? tool.name,
+					description: tool.description || "",
+					format: {
+						type: "grammar",
+						syntax: tool.customFormat.syntax,
+						definition: compactGrammarDefinition(tool.customFormat.syntax, tool.customFormat.definition),
+					},
+				};
+			}
+			const strict = !!(!NO_STRICT && tool.strict);
+			const baseParameters = sanitizeSchemaForOpenAIResponses(flattenToolRootCombinators(toolWireSchema(tool)));
+			const { schema: parameters, strict: effectiveStrict } = adaptSchemaForStrict(baseParameters, strict);
 			return {
-				type: "custom",
-				name: tool.customWireName ?? tool.name,
+				type: "function",
+				name: codexToolWireName(tool.name),
 				description: tool.description || "",
-				format: {
-					type: "grammar",
-					syntax: tool.customFormat.syntax,
-					definition: compactGrammarDefinition(tool.customFormat.syntax, tool.customFormat.definition),
-				},
+				parameters,
+				strict: effectiveStrict,
 			};
-		}
-		const strict = !!(!NO_STRICT && tool.strict);
-		const baseParameters = sanitizeSchemaForOpenAIResponses(flattenToolRootCombinators(toolWireSchema(tool)));
-		const { schema: parameters, strict: effectiveStrict } = adaptSchemaForStrict(baseParameters, strict);
-		return {
-			type: "function",
-			name: codexToolWireName(tool.name),
-			description: tool.description || "",
-			parameters,
-			strict: effectiveStrict,
-		};
-	});
+		});
 	// Tool definitions bypass the `input`/`instructions` sanitizers, so a
 	// leaked Harmony marker in an MCP/skill tool description or schema string
 	// makes the gate reject every request (bare `Request blocked`).
@@ -4474,13 +4575,6 @@ function isCodexDeterministicVeto(code: string, message: string): boolean {
 	return (
 		(code && CODEX_NON_RETRYABLE_EVENT_CODES.has(code)) ||
 		(!!message && CODEX_NON_RETRYABLE_EVENT_MESSAGE.test(message))
-	);
-}
-
-export function isExplicitCodexTerminalVeto(code?: string, providerMessage?: string): boolean {
-	return (
-		CODEX_EXPLICIT_TERMINAL_VETO_CODES.has(code?.toLowerCase() ?? "") ||
-		CODEX_NON_RETRYABLE_EVENT_MESSAGE.test(providerMessage ?? "")
 	);
 }
 

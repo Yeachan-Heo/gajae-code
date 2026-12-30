@@ -1501,7 +1501,7 @@ await writeFile(${JSON.stringify(resultFile)}, JSON.stringify({ connected, marke
 			if (!paneCommand) throw new Error("managed create did not build a pane command");
 			expect(paneCommand).toStartWith("exec env -i ");
 			expect(paneCommand).toContain(
-				`'${process.execPath}' '--no-env-file' '${entry}' '--internal-managed-owner-supervisor' '--' 'child-command'`,
+				`'${process.execPath}' '--config=/dev/null' '--no-env-file' '${entry}' '--internal-managed-owner-supervisor' '--' 'child-command'`,
 			);
 			// tmux runs the pane command through `sh -c` in the pane cwd; `exec` keeps its PID.
 			const childEnv: Record<string, string | undefined> = { ...process.env };

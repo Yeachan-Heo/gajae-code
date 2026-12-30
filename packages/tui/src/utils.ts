@@ -94,7 +94,13 @@ export function truncateToWidth(
 	// the Rust `unwrap_or`s.
 	const safeText = typeof text === "string" ? text : String(text ?? "");
 	const safeWidth = Number.isFinite(maxWidth) ? Math.max(0, Math.trunc(maxWidth)) : 0;
-	if (safeText.includes(CURSOR_MARKER) && visibleWidthRaw(safeText) <= safeWidth) return safeText;
+	if (safeText.includes(CURSOR_MARKER)) {
+		const textWidth = visibleWidthRaw(safeText);
+		if (textWidth <= safeWidth) {
+			if (pad === true && textWidth < safeWidth) return `${safeText}${" ".repeat(safeWidth - textWidth)}`;
+			return safeText;
+		}
+	}
 	let resolvedEllipsis: Ellipsis | null | undefined | string = ellipsisKind;
 	if (typeof resolvedEllipsis === "string") {
 		resolvedEllipsis = resolvedEllipsis === "" ? Ellipsis.Omit : Ellipsis.Unicode;
@@ -600,6 +606,25 @@ const HANGUL_JAMO_REGEX = /[\u1100-\u11ff\ua960-\ua97f\ud7b0-\ud7ff]/;
  * terminal form while keeping the component/source strings unchanged.
  */
 export function normalizeTerminalOutput(str: string): string {
+	// Fast path: skip regex allocation/execution when no code unit falls in the
+	// Hangul Jamo or Thai/Lao AM normalization ranges (covers all printable ASCII,
+	// ANSI-styled ASCII, and precomposed CJK/Unicode).
+	let needsNormalize = false;
+	for (let i = 0; i < str.length; i++) {
+		const code = str.charCodeAt(i);
+		if (code < 0x0e33) continue;
+		if (
+			code === 0x0e33 ||
+			code === 0x0eb3 ||
+			(code >= 0x1100 && code <= 0x11ff) ||
+			(code >= 0xa960 && code <= 0xa97f) ||
+			(code >= 0xd7b0 && code <= 0xd7ff)
+		) {
+			needsNormalize = true;
+			break;
+		}
+	}
+	if (!needsNormalize) return str;
 	let normalized = str;
 	if (HANGUL_JAMO_REGEX.test(normalized)) normalized = normalized.normalize("NFC");
 	if (!THAI_LAO_AM_REGEX.test(normalized)) return normalized;

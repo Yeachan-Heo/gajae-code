@@ -49,6 +49,10 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 		"internal plan-mode rollback when plan tool activation fails; not a user-facing SDK control seam",
 	"agent_session:publishRestartCleanupWarning":
 		"internal restart-recovery warning delivery shared by live recovery and open-time recovery; not a user-facing SDK control seam",
+	"agent_session:canReadVideo":
+		"local workspace video capability check for the built-in video tool and prompt editor; not an SDK operation",
+	"agent_session:canReadAudio":
+		"model audio-input check used by local media tools and the prompt editor; not an SDK operation",
 	"agent_session:settleOwnedJobsForWorkspaceSnapshot":
 		"internal print-mode recoverable-patch cleanup barrier that settles owned jobs writing into captured workspace scopes; not a user-facing SDK control seam",
 	"slash_command:routing":
@@ -93,8 +97,6 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 	"slash_command:tutorial": "visual/local-only onboarding selector, not a user-facing SDK control seam",
 	"slash_command:transcript": "visual/local-only transcript viewer, not a user-facing SDK control seam",
 	"slash_command:sessions": "visual/local-only sessions dashboard, not a user-facing SDK control seam",
-	"slash_command:modelpreset":
-		"interactive saved-profile selector; terminal-only handleTui surface is not dispatched through ACP or the public SDK",
 	"slash_command:star":
 		"local transcript-discovery metadata command; no SDK operation counterpart or runtime/retention authority",
 	"slash_command:unstar":

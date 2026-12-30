@@ -35,6 +35,18 @@
 
 export const PROMPT_CLIENT_REF_MAX_LENGTH = 128;
 
+/**
+ * Minimum host contract required by harness prompt dispatch:
+ * - `turn.prompt` accepts `clientRef` and returns `accepted: true` with the host-generated
+ *   `commandId` (never assumed equal to `clientRef`) and echoed `clientRef`;
+ * - live `agent_start`/`agent_end` frames for the invocation carry that `commandId`; and
+ * - `turn.result` with `{ kind: "prompt", clientRef }` reports the durable prompt record so
+ *   a replacement harness owner can reconcile after owner loss.
+ *
+ * Harness dispatch rejects a host that does not advertise this capability before sending.
+ */
+export const TURN_PROMPT_CORRELATION_CAPABILITY = "turn_prompt_correlation_v1";
+
 export interface TurnPromptImageInput {
 	data: string;
 	mimeType?: string;
@@ -44,6 +56,8 @@ export interface TurnPromptImageInput {
 export type TurnPromptInput = {
 	text: string;
 	clientRef?: string;
+	/** Exact active SDK turn (`commandId:turnId`) or null to require an idle host. */
+	expectedSdkRunToken?: string | null;
 } & (
 	| { images?: TurnPromptImageInput[]; stagedImages?: never }
 	| { images?: never; stagedImages: Array<{ id: string }> }
@@ -102,6 +116,10 @@ export type SdkPromptTerminalOutcome =
 			category: SdkPromptFailureCategory;
 			/** Bounded safe provider/transport classifier when the provider supplied one. */
 			providerCode?: string;
+			/** Present as false only when the failure proved the submission was never admitted. */
+			admitted?: false;
+			/** Authenticated local model_unavailable refusal carried from the live terminal boundary. */
+			localRefusal?: true;
 			/**
 			 * Bounded provider failure family, present only when the provider adapter
 			 * classified the failure from its own structured metadata. Purely

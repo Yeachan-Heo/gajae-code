@@ -36,7 +36,10 @@ function isolateBlobDir(): void {
 function blobFiles(): string[] {
 	const blobsDir = getBlobsDir();
 	if (!fs.existsSync(blobsDir)) return [];
-	return fs.readdirSync(blobsDir).map(name => path.join(blobsDir, name));
+	return fs
+		.readdirSync(blobsDir)
+		.filter(name => /^[0-9a-f]{64}$/.test(name))
+		.map(name => path.join(blobsDir, name));
 }
 
 afterEach(() => {

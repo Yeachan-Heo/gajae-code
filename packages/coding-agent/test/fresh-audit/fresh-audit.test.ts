@@ -20,6 +20,7 @@ import {
 	FRESH_AUDIT_OUTPUT_SCHEMA,
 	FRESH_AUDIT_SHARED_MESSAGE_TYPE,
 	type FreshAuditVerdict,
+	freshAuditImageStore,
 	isolateCriticForPremiseAudit,
 	loadFreshAuditRecord,
 	parseFreshAuditArgs,
@@ -93,6 +94,7 @@ import {
 	SessionManager,
 	SessionManagerTestHooks,
 } from "../../src/session/session-manager";
+import { DEFAULT_ARTIFACT_MAX_BYTES } from "../../src/session/streaming-output";
 import * as active from "../../src/skill-state/active-state";
 import {
 	listActiveSkills,
@@ -1825,6 +1827,33 @@ describe("/fresh-audit runtime", () => {
 		expect(calls[0].task).toContain(first.artifact);
 	});
 
+	it("keeps an attempt usable after a rejected audit append rolls back its body", async () => {
+		const parent = await ctx.sessionManager.ensureArtifactManager();
+		if (!parent) throw new Error("missing parent manager");
+		const attempt = await parent.createAttemptStaging("audit-rollback");
+		ctx.sessionManager.adoptArtifactManager(attempt, parent);
+		const append = vi.spyOn(ctx.sessionManager, "appendCustomEntry").mockImplementationOnce(() => {
+			throw new Error("audit append rejected");
+		});
+		try {
+			await expect(
+				runFreshAudit(ctx.session, {
+					runCritic: recordingRunner().runner,
+					resolveCritic: async () => forkAllowedCritic(),
+				}),
+			).rejects.toThrow("audit append rejected");
+		} finally {
+			append.mockRestore();
+		}
+		const reserved = attempt.getAllocatedIds();
+		expect(reserved.length).toBeGreaterThan(0);
+		const next = await attempt.save("survived", "read");
+		expect(reserved).not.toContain(next);
+		const mapping = await parent.commitAttemptStaging(attempt, "audit-rollback");
+		for (const id of reserved) expect(await parent.exists(mapping.get(id)!)).toBe(false);
+		expect(await parent.readRange(mapping.get(next)!)).toBe("survived");
+	});
+
 	it("fails closed without persisting when the critic fails or breaks the output contract", async () => {
 		await expect(
 			runFreshAudit(ctx.session, {
@@ -1954,6 +1983,94 @@ describe("/fresh-audit runtime", () => {
 		expect(replaced.artifact).not.toBe(first.artifact);
 		expect(replaced.sha256).toBe(first.sha256);
 		expect(await readArtifact(ctx.session, replaced.artifact)).toBe(IMAGE.data);
+	});
+
+	it("loads audit records and request images without reopening artifacts through getArtifactPath", async () => {
+		ctx.sessionManager.appendMessage({ role: "user", content: [IMAGE], timestamp: Date.now() });
+		const audit = await runFreshAudit(ctx.session, {
+			runCritic: recordingRunner().runner,
+			resolveCritic: async () => forkAllowedCritic(),
+		});
+		const image = audit.record.bundle.userRequests.entries.flatMap(entry => entry.images ?? [])[0];
+		if (!image) throw new Error("image ref missing");
+		const expectedRecord = JSON.parse(JSON.stringify(audit.record));
+		const store = freshAuditImageStore(ctx.session);
+		const getArtifactPath = vi
+			.spyOn(ctx.sessionManager, "getArtifactPath")
+			.mockRejectedValue(new Error("unexpected path lookup"));
+		try {
+			expect(await loadFreshAuditRecord(ctx.session, audit.artifact)).toEqual(expectedRecord);
+			expect(await store.load(image.artifact)).toBe(IMAGE.data);
+			expect(getArtifactPath).not.toHaveBeenCalled();
+		} finally {
+			getArtifactPath.mockRestore();
+		}
+	});
+
+	for (const link of ["symlink", "hardlink"] as const) {
+		it.skipIf(process.platform === "win32")(
+			`fails to load a stored request image after its artifact is replaced with a ${link}`,
+			async () => {
+				ctx.sessionManager.appendMessage({ role: "user", content: [IMAGE], timestamp: Date.now() });
+				const audit = await runFreshAudit(ctx.session, {
+					runCritic: recordingRunner().runner,
+					resolveCritic: async () => forkAllowedCritic(),
+				});
+				const image = audit.record.bundle.userRequests.entries.flatMap(entry => entry.images ?? [])[0];
+				if (!image) throw new Error("image ref missing");
+				const store = freshAuditImageStore(ctx.session);
+				expect(await store.load(image.artifact)).toBe(IMAGE.data);
+
+				const imagePath = await ctx.sessionManager.getArtifactPath(image.artifact.slice("artifact://".length));
+				if (!imagePath) throw new Error("image artifact missing");
+				const outside = path.join(ctx.tempDir, "outside-image");
+				await Bun.write(outside, IMAGE.data);
+				await fsPromises.unlink(imagePath);
+				if (link === "symlink") await fsPromises.symlink(outside, imagePath);
+				else await fsPromises.link(outside, imagePath);
+
+				await expect(store.load(image.artifact)).rejects.toThrow();
+			},
+		);
+	}
+
+	it.each([
+		"session change",
+		"authority revocation",
+	] as const)("refuses a record read when %s happens during artifact lookup", async scenario => {
+		const audit = await runFreshAudit(ctx.session, {
+			runCritic: recordingRunner().runner,
+			resolveCritic: async () => forkAllowedCritic(),
+		});
+		const original = ctx.sessionManager.getArtifactManager();
+		const realOpendir = fsPromises.opendir.bind(fsPromises);
+		let mutated = false;
+		const opendir = vi.spyOn(fsPromises, "opendir").mockImplementation((async (
+			...args: Parameters<typeof realOpendir>
+		) => {
+			if (!mutated && String(args[0]) === original?.dir) {
+				mutated = true;
+				if (scenario === "session change") {
+					expect(await ctx.session.newSession()).toBe(true);
+				} else {
+					const dir = original?.dir ?? ctx.sessionManager.getArtifactsDir();
+					if (!dir) throw new Error("artifact directory missing");
+					ctx.sessionManager.adoptArtifactManager(new ArtifactManager(dir));
+				}
+			}
+			return realOpendir(...args);
+		}) as typeof fsPromises.opendir);
+		try {
+			await expect(loadFreshAuditRecord(ctx.session, audit.artifact)).rejects.toThrow(
+				/Session artifact continuation is no longer authorized/,
+			);
+			expect(mutated).toBe(true);
+		} finally {
+			opendir.mockRestore();
+			if (scenario === "authority revocation" && original) {
+				ctx.sessionManager.adoptArtifactManager(original);
+			}
+		}
 	});
 });
 
@@ -5454,6 +5571,24 @@ describe("fresh-audit publication and sharing", () => {
 		}
 	});
 
+	it("uses the verified seed image when the original ID now belongs to oversized output", async () => {
+		await submit(true);
+		const { session, sessionManager } = ctx;
+		await sessionManager.saveArtifact("first", "bash");
+		await sessionManager.saveArtifact("second", "bash");
+		const audit = await runFreshAudit(session);
+		const image = audit.record.bundle.userRequests.entries[0]?.images?.[0];
+		const first = await sdkModule.restartFromAuditArtifact(session, audit.artifact);
+		if (!first || !image) throw new Error("Expected a copied audit with an image");
+		const collision = await sessionManager.saveArtifact("x".repeat(DEFAULT_ARTIFACT_MAX_BYTES + 1), "bash");
+		if (collision === undefined) throw new Error("Missing unrelated output");
+		expect(`artifact://${collision}`).toBe(image.artifact);
+		await expect(sessionManager.readArtifactText(collision)).rejects.toThrow("artifact_capacity_exceeded");
+		const second = await sdkModule.restartFromAuditArtifact(session, first.artifact);
+		expect(second?.previousSessionId).toBe(first.sessionId);
+		expect(restartSeeds(session)[0]?.content).toContainEqual(IMAGE);
+	});
+
 	it("seeds a clean session durably before successor hooks and carries the same request after moving and reopening", async () => {
 		await submit(true);
 		const { session, sessionManager } = ctx;
@@ -8205,14 +8340,14 @@ describe("fresh-audit publication and sharing", () => {
 		const audit = await runFreshAudit(session);
 		const entered = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
-		const getPath = sessionManager.getArtifactPath.bind(sessionManager);
-		vi.spyOn(sessionManager, "getArtifactPath").mockImplementation(async id => {
-			const file = await getPath(id);
+		const readText = sessionManager.readArtifactText.bind(sessionManager);
+		vi.spyOn(sessionManager, "readArtifactText").mockImplementation(async id => {
+			const text = await readText(id);
 			if (`artifact://${id}` === audit.artifact) {
 				entered.resolve();
 				await release.promise;
 			}
-			return file;
+			return text;
 		});
 		const restart = sdkModule.restartFromAuditArtifact(session, audit.artifact);
 		try {
@@ -8329,13 +8464,13 @@ describe("fresh-audit publication and sharing", () => {
 		const sourceId = sessionManager.getSessionId();
 		const entered = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
-		const getPath = sessionManager.getArtifactPath.bind(sessionManager);
+		const readText = sessionManager.readArtifactText.bind(sessionManager);
 		const tui = view(() => {
-			vi.spyOn(sessionManager, "getArtifactPath").mockImplementation(async id => {
-				const file = await getPath(id);
+			vi.spyOn(sessionManager, "readArtifactText").mockImplementation(async id => {
+				const text = await readText(id);
 				entered.resolve();
 				await release.promise;
-				return file;
+				return text;
 			});
 			return RESTART_CHOICE;
 		});

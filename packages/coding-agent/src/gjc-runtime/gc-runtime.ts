@@ -33,8 +33,10 @@ import { SessionIndex } from "../sdk/broker/session-index";
 import { UnsupportedStateVersionError } from "../sdk/broker/state-version";
 import { type ManagedScope, resolveManagedScope } from "../sdk/session-readonly/scope";
 import type { SessionStorageSnapshot } from "../sdk/session-readonly/storage";
+import { artifactFileId } from "../session/artifact-filename";
 import {
 	BLOB_REFERENCE_MAX_LENGTH,
+	blobReuseLeaseIsFresh,
 	type CanonicalBlobEntry,
 	collectBlobReferences,
 	listCanonicalBlobs,
@@ -47,6 +49,7 @@ import {
 } from "../session/internal/managed-session-scope";
 import { taskArtifactOwnerLocatorFromTranscriptBytes } from "../session/internal/task-artifact-owner-transcript";
 import {
+	inspectSessionTranscriptFormatBounded,
 	probeSessionRetirement,
 	retireOrphanSessionTranscript,
 	retireSessionTranscript,
@@ -749,7 +752,9 @@ export function gcHelpText(): string {
 		"reports reclaimable bytes per surface. Live, referenced, permission-denied or",
 		"otherwise ambiguous state is always KEPT and the report says why. Session tool",
 		"artifacts (`*.<tool>.log`, `.artifact-id-*`, evicted output) are reported per",
-		"family. Managed worktrees under ~/.gjc/wt are never touched.",
+		"family. A surviving session keeps its highest ID claim, any higher legacy",
+		"payload at the allocation ceiling, and ambiguous or out-of-range IDs.",
+		"Managed worktrees under ~/.gjc/wt are never touched.",
 		"",
 	].join("\n");
 }
@@ -1461,7 +1466,7 @@ async function runGcDiskSessions(input: {
 					if (probe.taskArtifactOwnerNamespaceRetained) item.record.task_artifact_owner_namespace_retained = true;
 					continue;
 				}
-				if (probe.kind === "cleanup_pending") {
+				if (probe.kind === "cleanup_pending" || probe.kind === "effect_unknown") {
 					item.record.action = "reclaim_failed";
 					item.record.reason = `retention_incomplete: ${probe.reason}`;
 					item.record.error = probe.reason;
@@ -1524,10 +1529,9 @@ async function runGcDiskSessions(input: {
 			if (outcome.taskArtifactOwnerRetired) item.record.task_artifact_owner_retired = true;
 			continue;
 		}
-		if (outcome.kind === "cleanup_pending") {
-			// The transcript survives but its artifact tree was already detached or
-			// partially removed. Reporting that as a plain keep would hide a
-			// destructive partial failure behind a green exit code.
+		if (outcome.kind === "cleanup_pending" || outcome.kind === "effect_unknown") {
+			// The transcript survives, but removal was partial or the collector
+			// stopped before recording its effect. Neither is an ordinary keep.
 			item.record.action = "reclaim_failed";
 			item.record.reason = `retention_incomplete: ${outcome.reason}`;
 			item.record.error = outcome.reason;
@@ -1560,7 +1564,7 @@ async function runGcDiskSessions(input: {
 		}
 		try {
 			const outcome = await retireOrphanSessionTranscript(storage, surface.root, { managedScope: scope }, receipt);
-			if (outcome.kind === "cleanup_pending") {
+			if (outcome.kind === "cleanup_pending" || outcome.kind === "effect_unknown") {
 				record.action = "reclaim_failed";
 				record.reason = `retention_incomplete: ${outcome.reason}`;
 				record.error = outcome.reason;
@@ -1803,7 +1807,7 @@ async function runGcDiskBlobs(input: {
 	const evidence: GcDiskEvidence = { complete: discovery.complete, notes: [...discovery.notes] };
 	let blobs: CanonicalBlobEntry[];
 	try {
-		blobs = await listCanonicalBlobs(surface.root);
+		blobs = await listCanonicalBlobs(surface.root, { prune });
 	} catch (error) {
 		errors.push({ surface: "blobs", scope: surface.root, message: gcDiskErrorText(error) });
 		return;
@@ -1855,6 +1859,7 @@ async function runGcDiskBlobs(input: {
 		};
 		if (referenced.has(blob.hash)) record.reason = "referenced_by_surviving_session";
 		else if (now - blob.mtimeMs < GC_DISK_BLOB_GRACE_MS) record.reason = "within_write_grace_window";
+		else if (await blobReuseLeaseIsFresh(surface.root, blob.hash, now)) record.reason = "reused_pending_reference";
 		else if (!evidence.complete) {
 			record.reason = `withheld_evidence_incomplete: ${evidence.notes.join(", ")}`;
 			record.withheld = true;
@@ -1936,6 +1941,51 @@ function countGcDiskArtifactFamily(families: Map<string, GcDiskFamilyUsage>, nam
 	}
 	usage.count++;
 	usage.bytes += bytes;
+}
+
+/** Preserve the observed allocation floor, not a proof of historical issuance.
+ * Older publishers could leave payloads above every claim. Until a claim covers
+ * the highest visible ID, deleting its last name would let a reopen reuse it.
+ * Lookup compares spellings, so never resolve ambiguity by pruning one peer. */
+function artifactRetentionReasons(entries: Dirent[]): Map<Dirent, string> {
+	const keep = new Map<Dirent, string>();
+	const firstPayload = new Map<string, Dirent>();
+	let highestClaim: Dirent | undefined;
+	let claimId = -1;
+	let payloadId = -1;
+	for (const entry of entries) {
+		const spelling = artifactFileId(entry.name);
+		const digits = spelling ?? /^\.artifact-id-(\d+)$/.exec(entry.name)?.[1];
+		if (digits === undefined) continue;
+		const id = Number(digits);
+		if (!Number.isSafeInteger(id)) {
+			keep.set(entry, "artifact_id_out_of_range");
+			continue;
+		}
+		if (spelling !== undefined) {
+			// Even a non-regular peer affects lookup, but cannot stand in for
+			// a regular file when determining the allocation floor.
+			const peer = firstPayload.get(spelling);
+			if (peer) {
+				keep.set(peer, "artifact_id_ambiguous");
+				keep.set(entry, "artifact_id_ambiguous");
+			} else firstPayload.set(spelling, entry);
+		}
+		if (!entry.isFile() || entry.isSymbolicLink()) continue;
+		if (spelling !== undefined) {
+			payloadId = Math.max(payloadId, id);
+		} else if (id > claimId) {
+			claimId = id;
+			highestClaim = entry;
+		}
+	}
+	if (highestClaim) keep.set(highestClaim, "artifact_id_high_water_mark");
+	if (payloadId > claimId) {
+		for (const [spelling, entry] of firstPayload) {
+			if (Number(spelling) === payloadId && !keep.has(entry)) keep.set(entry, "artifact_id_high_water_mark");
+		}
+	}
+	return keep;
 }
 
 /**
@@ -2032,11 +2082,25 @@ async function runGcDiskArtifacts(input: {
 							? "most_recent_resumable_session"
 							: undefined;
 
+				// Do not select a winner from a partial view or build an unbounded ID map.
+				if (entries.length > GC_DISK_MAX_WALK_ENTRIES - surface.records.length) {
+					errors.push({ surface: "artifacts", scope: directory, message: "artifact_walk_capped" });
+					continue;
+				}
+				// Only survivors that would otherwise lose artifacts get a header
+				// check. A future/unsupported format or a failed bounded no-follow
+				// check protects the whole directory, just as it protects the transcript.
+				let formatProtection: { reason: string; withheld: boolean } | undefined;
+				let transcriptCurrent: (() => boolean) | undefined;
+				if (retained === undefined && entries.length > 0) {
+					const inspection = inspectSessionTranscriptFormatBounded(transcript.path);
+					if (inspection.kind === "supported") transcriptCurrent = inspection.isCurrent;
+					else formatProtection = { reason: inspection.reason, withheld: inspection.kind === "failed" };
+				}
+
+				const keep =
+					retained === undefined && formatProtection === undefined ? artifactRetentionReasons(entries) : undefined;
 				for (const entry of entries) {
-					if (surface.records.length >= GC_DISK_MAX_WALK_ENTRIES) {
-						errors.push({ surface: "artifacts", scope: directory, message: "artifact_walk_capped" });
-						break;
-					}
 					const target = path.join(directory, entry.name);
 					const record: GcDiskRecord = {
 						surface: "artifacts",
@@ -2082,6 +2146,16 @@ async function runGcDiskArtifacts(input: {
 					surface.records.push(record);
 					countGcDiskArtifactFamily(families, entry.name, stat.size);
 
+					if (formatProtection) {
+						record.reason = formatProtection.reason;
+						if (formatProtection.withheld) {
+							record.withheld = true;
+							withheld++;
+							withheldBytes += record.bytes;
+						}
+						continue;
+					}
+
 					if (retained !== undefined) {
 						record.reason = retained;
 						if (!references.complete) {
@@ -2091,15 +2165,37 @@ async function runGcDiskArtifacts(input: {
 						}
 						continue;
 					}
+					const reason = keep?.get(entry);
+					if (reason && entry.name.startsWith(".artifact-id-")) {
+						record.reason = reason;
+						continue;
+					}
 					if (now - stat.mtimeMs < GC_DISK_BLOB_GRACE_MS) {
 						record.reason = "within_write_grace_window";
+						continue;
+					}
+					if (reason) {
+						record.reason = reason;
+						continue;
+					}
+					if (!transcriptCurrent || (!prune && !transcriptCurrent())) {
+						formatProtection = { reason: "transcript_changed", withheld: true };
+						record.reason = formatProtection.reason;
+						record.withheld = true;
+						withheld++;
+						withheldBytes += record.bytes;
 						continue;
 					}
 					record.action = "would_reclaim";
 					record.reason = "unreferenced_by_any_live_session";
 
 					if (!prune) continue;
-					const removal = await removeGcDiskEntry(target, stat);
+					const removal = await removeGcDiskEntry(target, stat, transcriptCurrent);
+					if (!removal.removed && removal.reason === "transcript_changed") {
+						formatProtection = { reason: removal.reason, withheld: true };
+						withheld++;
+						withheldBytes += record.bytes;
+					}
 					if (removal.removed) record.action = "reclaimed";
 					else if (removal.failed) {
 						record.action = "reclaim_failed";
@@ -2248,6 +2344,7 @@ async function runGcDiskNatives(input: {
 async function removeGcDiskEntry(
 	target: string,
 	expected: Stats,
+	transcriptCurrent?: () => boolean,
 ): Promise<{ removed: true } | { removed: false; reason: string; failed?: true; withheld?: true }> {
 	let current: Stats;
 	try {
@@ -2262,6 +2359,10 @@ async function removeGcDiskEntry(
 	}
 	if (current.mtimeMs !== expected.mtimeMs) return { removed: false, reason: "entry_changed" };
 
+	// Check the session generation after the last awaited lookup, not only
+	// when entering the directory. This is not a lock across processes.
+	if (transcriptCurrent && !transcriptCurrent())
+		return { removed: false, reason: "transcript_changed", withheld: true };
 	if (!current.isDirectory()) {
 		try {
 			await fsp.rm(target, { force: false });

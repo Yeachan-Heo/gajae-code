@@ -1,6 +1,9 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { SessionManager } from "../../src/session/session-manager";
-import { MemorySessionStorage } from "../../src/session/session-storage";
+import { FileSessionStorage, MemorySessionStorage } from "../../src/session/session-storage";
 
 function transcript(sessionId: string, role: string): string {
 	const records = [
@@ -200,5 +203,38 @@ describe("session memory rollout", () => {
 		await reopened.close();
 		expect(orphans.every(orphan => !storage.existsSync(orphan))).toBe(true);
 		expect(storage.existsSync(commitPath)).toBe(true);
+	});
+	it("sweeps orphaned file-storage sidecar staging files without synchronous directory scans", async () => {
+		const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-orphan-sweep-file-"));
+		try {
+			const storage = new FileSessionStorage();
+			const sessionFile = path.join(tempDir, "orphan-sweep.jsonl");
+			storage.writeTextSync(sessionFile, transcript("orphan-sweep-file", "reviewer"));
+			const destination = SessionManager.explicitDestination(tempDir);
+			const built = await SessionManager.open(sessionFile, destination, storage, "copy-retain", "shadow");
+			await built.close();
+			const root = sessionFile.slice(0, -6);
+			const commitPath = `${root}/.session-memory.spill.commit`;
+			const orphans = [
+				`${root}/.session-memory.spill.commit.crash.tmp`,
+				`${root}/.session-memory.spill.capture-crash`,
+				`${root}/.session-memory.spill.fork-crash`,
+				`${root}/.session-memory.spill.overlay-crash`,
+			];
+			for (const orphan of orphans) storage.writeTextSync(orphan, "derived crash debris");
+			const readdirSyncSpy = spyOn(fs, "readdirSync");
+			try {
+				const reopened = await SessionManager.open(sessionFile, destination, storage, "copy-retain", "shadow");
+				expect(reopened.getSessionMemoryStats().coldIndexBytes).toBeGreaterThan(0);
+				await reopened.close();
+				expect(readdirSyncSpy.mock.calls.filter(([entry]) => String(entry).startsWith(tempDir))).toEqual([]);
+			} finally {
+				readdirSyncSpy.mockRestore();
+			}
+			expect(orphans.every(orphan => !storage.existsSync(orphan))).toBe(true);
+			expect(storage.existsSync(commitPath)).toBe(true);
+		} finally {
+			fs.rmSync(tempDir, { recursive: true, force: true });
+		}
 	});
 });

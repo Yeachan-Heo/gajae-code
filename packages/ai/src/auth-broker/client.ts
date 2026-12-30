@@ -11,10 +11,14 @@ import type { AuthCredential } from "../auth-storage";
 import type { Provider } from "../types";
 import { isBrokerRestrictedLocalInferenceCredential } from "./local-inference-credentials";
 import type {
+	CredentialBindOriginResponse,
 	CredentialDisableRequest,
 	CredentialDisableResponse,
 	CredentialIfAbsentUploadResponse,
 	CredentialMetadataResponse,
+	CredentialOriginGuardCheckResponse,
+	CredentialOriginGuardReleaseRequest,
+	CredentialOriginGuardReleaseResponse,
 	CredentialReadbackRequest,
 	CredentialReadbackResponse,
 	CredentialRefreshRequest,
@@ -38,11 +42,16 @@ import {
 	AUTH_BROKER_REPLACE_RECEIPT_VERSION,
 	AUTH_BROKER_SNAPSHOT_INCARNATION_HEADER,
 	AUTH_BROKER_SNAPSHOT_INCARNATION_VERSION,
+	AUTH_BROKER_USAGE_DENIALS_HEADER,
+	AUTH_BROKER_USAGE_DENIALS_VERSION,
 } from "./types";
 import {
+	credentialBindOriginResponseSchema,
 	credentialDisableResponseSchema,
 	credentialIfAbsentUploadResponseSchema,
 	credentialMetadataResponseSchema,
+	credentialOriginGuardCheckResponseSchema,
+	credentialOriginGuardReleaseResponseSchema,
 	credentialReadbackResponseSchema,
 	credentialRefreshResponseSchema,
 	credentialReplaceResponseSchema,
@@ -103,6 +112,17 @@ export class AuthBrokerCredentialMetadataUnsupportedError extends AuthBrokerErro
 	constructor(message = "Auth broker does not support /v1/credentials/metadata") {
 		super(message, { status: 404 });
 		this.name = "AuthBrokerCredentialMetadataUnsupportedError";
+	}
+}
+
+/** Thrown when a broker responds 404 to the credential origin-binding routes. */
+export class AuthBrokerOriginBindingUnsupportedError extends AuthBrokerError {
+	constructor(
+		message = "Upgrade the auth broker to support binding legacy credentials before an endpoint move.",
+		opts: { cause?: unknown } = {},
+	) {
+		super(message, { status: 404, cause: opts.cause });
+		this.name = "AuthBrokerOriginBindingUnsupportedError";
 	}
 }
 
@@ -361,7 +381,11 @@ export class AuthBrokerClient {
 		// the broker can ship new shapes ahead of the client. `raw` is accepted
 		// but normally stripped by the broker before send.
 		const path = provider ? `/v1/usage/scoped?provider=${encodeURIComponent(provider)}` : "/v1/usage";
-		return this.#request("GET", path, { schema: usageResponseSchema, signal }) as Promise<UsageResponse>;
+		return this.#request("GET", path, {
+			schema: usageResponseSchema,
+			headers: { [AUTH_BROKER_USAGE_DENIALS_HEADER]: AUTH_BROKER_USAGE_DENIALS_VERSION },
+			signal,
+		}) as Promise<UsageResponse>;
 	}
 
 	async refreshCredential(
@@ -505,6 +529,60 @@ export class AuthBrokerClient {
 			maxRetries: 0,
 			signal,
 		}) as Promise<CredentialReplaceResponse>;
+	}
+
+	async bindCredentialsToOrigin(
+		provider: string,
+		baseUrl: string,
+		signal?: AbortSignal,
+	): Promise<CredentialBindOriginResponse> {
+		return this.#request("POST", "/v1/credential/bind-origin", {
+			body: { provider, baseUrl },
+			schema: credentialBindOriginResponseSchema,
+			maxRetries: 0,
+			signal,
+		}) as Promise<CredentialBindOriginResponse>;
+	}
+
+	/** Bind unbound rows and hold a broker-side provider credential-write guard for the endpoint commit. */
+	async bindCredentialsToOriginHeld(
+		provider: string,
+		baseUrl: string,
+		signal?: AbortSignal,
+	): Promise<CredentialBindOriginResponse & { guard: string }> {
+		return this.#request("POST", "/v1/credential/bind-origin", {
+			body: { provider, baseUrl, hold: true },
+			schema: credentialBindOriginResponseSchema,
+			maxRetries: 0,
+			signal,
+		}) as Promise<CredentialBindOriginResponse & { guard: string }>;
+	}
+
+	async checkCredentialOriginGuard(
+		provider: string,
+		baseUrl: string,
+		guard: string,
+		signal?: AbortSignal,
+	): Promise<CredentialOriginGuardCheckResponse> {
+		return this.#request("POST", "/v1/credential/bind-origin/check", {
+			body: { provider, baseUrl, guard },
+			schema: credentialOriginGuardCheckResponseSchema,
+			maxRetries: 0,
+			signal,
+		}) as Promise<CredentialOriginGuardCheckResponse>;
+	}
+
+	async releaseCredentialOriginGuard(
+		provider: string,
+		guard: string,
+		signal?: AbortSignal,
+	): Promise<CredentialOriginGuardReleaseResponse> {
+		return this.#request("POST", "/v1/credential/bind-origin/release", {
+			body: { provider, guard } satisfies CredentialOriginGuardReleaseRequest,
+			schema: credentialOriginGuardReleaseResponseSchema,
+			maxRetries: 0,
+			signal,
+		}) as Promise<CredentialOriginGuardReleaseResponse>;
 	}
 
 	async #request<TSchema extends ZodType>(

@@ -5,10 +5,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { NativeNoReplaceResult } from "@gajae-code/natives";
 import * as native from "@gajae-code/natives";
-import { MANAGED_ARTIFACT_MAX_FILES } from "../src/sdk/session-readonly/inspection";
+import { canonicalFileId, MANAGED_ARTIFACT_MAX_FILES } from "../src/sdk/session-readonly/inspection";
 import { ArtifactManager } from "../src/session/artifacts";
 import {
 	ManagedSessionDescendantStore,
+	ManagedSessionStorageTestHooks,
 	managedDirectoryRoot,
 	publishManagedFileNoReplace,
 	publishManagedFileNoReplaceSync,
@@ -47,6 +48,64 @@ async function waitFor(condition: () => Promise<boolean>, timeoutMs = 10_000): P
 		await Bun.sleep(25);
 	}
 	throw new Error("condition not met before timeout");
+}
+
+async function withForcePathBacked<T>(forcePathBacked: boolean, run: () => Promise<T>): Promise<T> {
+	const previous = ManagedSessionStorageTestHooks.forcePathBacked;
+	ManagedSessionStorageTestHooks.forcePathBacked = forcePathBacked;
+	try {
+		return await run();
+	} finally {
+		if (previous === undefined) delete ManagedSessionStorageTestHooks.forcePathBacked;
+		else ManagedSessionStorageTestHooks.forcePathBacked = previous;
+	}
+}
+
+type PublicationStage = "claim" | "payload";
+
+interface PublicationScanTrace {
+	claim: { dirs: string[]; entries: string[] };
+	payload: { dirs: string[]; entries: string[] };
+	untracked: { dirs: string[]; entries: string[] };
+}
+
+async function tracePublicationScans(
+	run: (markStage: (stage?: PublicationStage) => void) => Promise<void>,
+): Promise<PublicationScanTrace> {
+	const trace: PublicationScanTrace = {
+		claim: { dirs: [], entries: [] },
+		payload: { dirs: [], entries: [] },
+		untracked: { dirs: [], entries: [] },
+	};
+	let stage: PublicationStage | undefined;
+	const realOpendirSync = fs.opendirSync;
+	// Whole-directory arrays (including recursive ones) are never part of
+	// the streaming receipt budget, even if no opendirSync calls occur.
+	const readdir = vi.spyOn(fs, "readdirSync");
+	const opendir = vi.spyOn(fs, "opendirSync").mockImplementation((target, options) => {
+		const directory = realOpendirSync(target, options);
+		const bucket = trace[stage ?? "untracked"];
+		bucket.dirs.push(path.resolve(String(target)));
+		return {
+			readSync: () => {
+				const entry = directory.readSync();
+				if (entry) bucket.entries.push(entry.name);
+				return entry;
+			},
+			closeSync: () => directory.closeSync(),
+		} as unknown as typeof directory;
+	});
+	try {
+		await run(nextStage => {
+			stage = nextStage;
+		});
+		expect(readdir).not.toHaveBeenCalled();
+		for (const [, options] of opendir.mock.calls) expect(options?.recursive).not.toBe(true);
+	} finally {
+		opendir.mockRestore();
+		readdir.mockRestore();
+	}
+	return trace;
 }
 
 describe("async native no-replace publication boundary (issue #4394)", () => {
@@ -113,6 +172,80 @@ describe("async native no-replace publication boundary (issue #4394)", () => {
 			expect(await fsp.readFile(syncDestination)).toEqual(Buffer.from(bytes));
 		});
 	});
+
+	it("closes the Windows writer but retains the POSIX security descriptor through strict rename", async () => {
+		await withTempDir("gjc-strict-writer-", async dir => {
+			const destination = path.join(dir, "session.jsonl");
+			const open = fsp.open;
+			const rename = native.renameNoReplacePathAsync;
+			let writer: fsp.FileHandle | undefined;
+			const opened = vi.spyOn(fsp, "open").mockImplementation(async (...args) => {
+				const handle = await open(...args);
+				if (String(args[0]).endsWith(".staging")) writer = handle;
+				return handle;
+			});
+			const renamed = vi.spyOn(native, "renameNoReplacePathAsync").mockImplementation((...args) => {
+				if (process.platform === "win32") expect(writer?.fd).toBe(-1);
+				else expect(writer?.fd).toBeGreaterThanOrEqual(0);
+				expect(args[2]).toBe(true);
+				expect(args[3]?.size).toBe(3n);
+				return rename(...args);
+			});
+			try {
+				const receipts: bigint[] = [];
+				await publishManagedFileNoReplace(destination, Buffer.from("{}\n"), undefined, undefined, "default", id => {
+					receipts.push(id.ino);
+				});
+				expect(renamed).toHaveBeenCalledTimes(1);
+				expect(writer?.fd).toBe(-1);
+				expect(receipts).toEqual([canonicalFileId((await fsp.stat(destination, { bigint: true })).ino)]);
+				expect(await fsp.readdir(dir)).toEqual(["session.jsonl"]);
+			} finally {
+				renamed.mockRestore();
+				opened.mockRestore();
+			}
+		});
+	});
+
+	it.skipIf(process.platform !== "linux")(
+		"awaits retained rename across a timer turn before issuing a receipt",
+		async () => {
+			await withTempDir("gjc-retained-move-", async dir => {
+				const store = new ManagedSessionDescendantStore(managedDirectoryRoot(dir), path.join(dir, "session"));
+				const rename = native.RecoveryFsRoot.prototype.renameManagedFileNoReplaceAsync;
+				const events: string[] = [];
+				const delayed = vi
+					.spyOn(native.RecoveryFsRoot.prototype, "renameManagedFileNoReplaceAsync")
+					.mockImplementation(async function (this: native.RecoveryFsRoot, ...args: Parameters<typeof rename>) {
+						events.push("started");
+						await Bun.sleep(0);
+						events.push("timer");
+						const result = await rename.apply(this, args);
+						events.push("native result");
+						return result;
+					});
+				try {
+					store.publishNoReplaceSync("source", Buffer.from("transcript\n"));
+					const source = store.readExpected("source");
+					if (!source) throw new Error("missing staged transcript");
+					const pending = store.moveFileNoReplace("source", "session.jsonl", source).then(receipt => {
+						events.push("receipt");
+						return receipt;
+					});
+					await Promise.resolve();
+					expect(events).toEqual(["started"]);
+					const receipt = await pending;
+					expect(events).toEqual(["started", "timer", "native result", "receipt"]);
+					expect(store.readExpected("session.jsonl")).toEqual(receipt);
+					expect(receipt.bytes).toEqual(source.bytes);
+					expect(store.readExpected("source")).toBeNull();
+				} finally {
+					delayed.mockRestore();
+					store.close();
+				}
+			});
+		},
+	);
 
 	it("reports pre-mutation access denial as an actionable managed permission error", async () => {
 		await withTempDir("gjc-async-publish-access-denied-", async dir => {
@@ -395,6 +528,25 @@ describe("scrubbed protocol remnant reaping (issue #4394)", () => {
 		expect(await reapScrubbedProtocolRemnants(missing)).toEqual({ reaped: 0, failures: 0 });
 	});
 
+	it("never reaps a successor after a pass starts in the original directory", async () => {
+		await withTempDir("gjc-remnant-successor-", async dir => {
+			const sessionDir = path.join(dir, "session");
+			const successor = path.join(dir, "next");
+			await fsp.mkdir(sessionDir, { mode: 0o700 });
+			await fsp.mkdir(successor, { mode: 0o700 });
+			const name = `${REMNANT_PREFIX}aged`;
+			await seedRemnant(sessionDir, name, 60 * 60 * 1000);
+			await seedRemnant(successor, name, 60 * 60 * 1000);
+			const bound = managedDirectoryRoot(sessionDir);
+			const pass = reapScrubbedProtocolRemnants(sessionDir, 0, bound);
+			fs.renameSync(sessionDir, `${sessionDir}.old`);
+			fs.renameSync(successor, sessionDir);
+			expect(await pass).toEqual({ reaped: 0, failures: 0 });
+			expect(fs.existsSync(path.join(sessionDir, name))).toBe(true);
+			expect(fs.existsSync(path.join(`${sessionDir}.old`, name))).toBe(true);
+		});
+	});
+
 	it("store mutations schedule best-effort reaping of the bound per-session directory", async () => {
 		await withTempDir("gjc-remnant-store-", async dir => {
 			const sessionDir = path.join(dir, "session");
@@ -633,3 +785,184 @@ describe("managed output generation publication over the async boundary", () => 
 		});
 	});
 });
+
+const malformedPeerReceipts = [
+	{ kind: "pending", name: ".gjc-replace-receipt-pending-1", bytes: Buffer.from("garbage") },
+	{ kind: "cleanup", name: ".gjc-replace-cleanup-1-2-receipt-3-4.json", bytes: Buffer.from("not a receipt") },
+] as const;
+
+const publicationModes =
+	process.platform === "linux"
+		? [
+				{ label: "forced path-backed", forcePathBacked: true },
+				{ label: "Linux retained", forcePathBacked: false },
+			]
+		: [{ label: "forced path-backed", forcePathBacked: true }];
+
+for (const mode of publicationModes) {
+	describe(`managed ArtifactManager receipt reconciliation (${mode.label})`, () => {
+		it.serial("measures claim and payload publication scan scope on a warm save", async () => {
+			await withTempDir("gjc-managed-warm-save-", async dir => {
+				const artifactsDir = path.join(dir, "artifacts");
+				await withForcePathBacked(mode.forcePathBacked, async () => {
+					const store = new ManagedSessionDescendantStore(managedDirectoryRoot(dir), artifactsDir);
+					try {
+						const manager = new ArtifactManager(store);
+						// Warm the allocator first so the measured save only crosses the
+						// managed claim/payload publication paths, not cold initialization.
+						const seedId = await manager.save("warm seed", "task");
+						const priorId = await manager.save("ordinary sibling", "task");
+						const beforeNames = fs.readdirSync(artifactsDir);
+						const publicationOrder: string[] = [];
+						let claimName: string | undefined;
+						let bodyName: string | undefined;
+						const trace = await tracePublicationScans(async markStage => {
+							const realPublish = store.publishNoReplace.bind(store);
+							const publish = vi
+								.spyOn(store, "publishNoReplace")
+								.mockImplementation(async (relativePath, bytes, onPublished) => {
+									publicationOrder.push(relativePath);
+									const isClaim = relativePath.startsWith(".artifact-id-");
+									markStage(isClaim ? "claim" : "payload");
+									try {
+										if (!isClaim) {
+											if (!claimName) throw new Error("claim publication was not observed");
+											// The body publication must begin only after the claim is durable
+											// and before the body name exists.
+											expect(fs.existsSync(path.join(artifactsDir, claimName))).toBe(true);
+											expect(fs.existsSync(path.join(artifactsDir, relativePath))).toBe(false);
+										}
+										await realPublish(relativePath, bytes, onPublished);
+										if (isClaim) {
+											claimName = relativePath;
+											expect(fs.existsSync(path.join(artifactsDir, claimName))).toBe(true);
+										} else {
+											bodyName = relativePath;
+										}
+									} finally {
+										markStage(undefined);
+									}
+								});
+							try {
+								await manager.save("target output", "task");
+							} finally {
+								publish.mockRestore();
+							}
+						});
+						if (!claimName || !bodyName) throw new Error("warm save did not publish claim and body");
+						const publishedClaim = claimName;
+						const publishedBody = bodyName;
+						expect(publishedClaim).toMatch(/^\.artifact-id-\d+$/);
+						expect(publishedBody).toMatch(/^\d+\.task\.log$/);
+						const id = /^\.artifact-id-(\d+)$/.exec(publishedClaim)?.[1];
+						expect(publishedBody).toBe(`${id}.task.log`);
+						expect(publicationOrder).toEqual([publishedClaim, publishedBody]);
+						for (const name of beforeNames) expect(fs.existsSync(path.join(artifactsDir, name))).toBe(true);
+						expect(await fsp.readFile(path.join(artifactsDir, `${seedId}.task.log`), "utf8")).toBe("warm seed");
+						expect(await fsp.readFile(path.join(artifactsDir, `${priorId}.task.log`), "utf8")).toBe(
+							"ordinary sibling",
+						);
+						expect(fs.statSync(path.join(artifactsDir, publishedClaim)).size).toBe(0);
+						expect(await fsp.readFile(path.join(artifactsDir, publishedBody), "utf8")).toBe("target output");
+						expect(fs.readdirSync(artifactsDir).filter(name => name.includes(".staging"))).toEqual([]);
+
+						// At most one flat receipt pass per publication, never another
+						// sync traversal outside the two writes. A smaller scope is OK.
+						expect(trace.untracked.dirs).toEqual([]);
+						for (const stage of ["claim", "payload"] as const) {
+							const { dirs, entries } = trace[stage];
+							const allowed = new Set(beforeNames);
+							if (stage === "payload") allowed.add(publishedClaim);
+							expect(dirs.length).toBeLessThanOrEqual(1);
+							for (const opened of dirs) expect(opened).toBe(path.resolve(store.dir));
+							for (const name of entries) expect(allowed.delete(name)).toBe(true);
+						}
+
+						// An ordinary flat-root ArtifactManager is a distinct publication
+						// cost: it does not run managed receipt reconciliation scans.
+						const plainManager = new ArtifactManager(path.join(dir, "plain-artifacts"));
+						await plainManager.save("plain seed", "task");
+						const plainTrace = await tracePublicationScans(async () => {
+							await plainManager.save("plain target", "task");
+						});
+						expect(plainTrace.untracked.dirs).toEqual([]);
+					} finally {
+						store.close();
+					}
+				});
+			});
+		});
+
+		it.serial("fails closed when a peer inserts a malformed receipt between claim and body", async () => {
+			for (const malformed of malformedPeerReceipts) {
+				await withTempDir(`gjc-managed-peer-${malformed.kind}-`, async dir => {
+					const artifactsDir = path.join(dir, "artifacts");
+					await withForcePathBacked(mode.forcePathBacked, async () => {
+						const store = new ManagedSessionDescendantStore(managedDirectoryRoot(dir), artifactsDir);
+						try {
+							const manager = new ArtifactManager(store);
+							const seedId = await manager.save("warm seed", "task");
+							const beforeNames = fs.readdirSync(artifactsDir).sort();
+							const receiptPath = path.join(artifactsDir, malformed.name);
+							let claimName: string | undefined;
+							let claimIno: bigint | undefined;
+							let receiptIno: bigint | undefined;
+							const realPublish = store.publishNoReplace.bind(store);
+							const publish = vi
+								.spyOn(store, "publishNoReplace")
+								.mockImplementation(async (relativePath, bytes, onPublished) => {
+									await realPublish(relativePath, bytes, onPublished);
+									if (!relativePath.startsWith(".artifact-id-")) return;
+									claimName = relativePath;
+									const claimPath = path.join(artifactsDir, relativePath);
+									expect(fs.existsSync(claimPath)).toBe(true);
+									claimIno = fs.statSync(claimPath, { bigint: true }).ino;
+									// An independent peer drops this malformed receipt after the
+									// claim committed and before the body publication starts.
+									await fsp.writeFile(receiptPath, malformed.bytes, { mode: 0o600 });
+									receiptIno = fs.statSync(receiptPath, { bigint: true }).ino;
+								});
+							try {
+								await expect(manager.save("blocked body", "task")).rejects.toThrow(
+									"managed_replace_cleanup_receipt_invalid",
+								);
+							} finally {
+								publish.mockRestore();
+							}
+							if (!claimName) throw new Error("claim publication was not observed");
+							if (claimIno === undefined || receiptIno === undefined)
+								throw new Error("peer receipt was not injected after the claim");
+							const preservedClaim = claimName;
+							const bodyName = `${preservedClaim.slice(".artifact-id-".length)}.task.log`;
+							const claimPath = path.join(artifactsDir, preservedClaim);
+							expect(fs.existsSync(claimPath)).toBe(true);
+							expect(fs.statSync(claimPath, { bigint: true }).ino).toEqual(claimIno);
+							expect(fs.statSync(claimPath).size).toBe(0);
+							expect(fs.existsSync(path.join(artifactsDir, bodyName))).toBe(false);
+							expect(fs.readdirSync(artifactsDir).sort()).toEqual(
+								[...beforeNames, preservedClaim, malformed.name].sort(),
+							);
+							expect(fs.statSync(receiptPath, { bigint: true }).ino).toEqual(receiptIno);
+							expect(await fsp.readFile(receiptPath)).toEqual(malformed.bytes);
+							expect(await fsp.readFile(path.join(artifactsDir, `${seedId}.task.log`), "utf8")).toBe(
+								"warm seed",
+							);
+
+							// The retained evidence keeps every later mutation fail-closed without
+							// removing the claim or cleanup receipt.
+							await expect(manager.save("retry body", "task")).rejects.toThrow(
+								"managed_replace_cleanup_receipt_invalid",
+							);
+							expect(fs.readdirSync(artifactsDir).sort()).toEqual(
+								[...beforeNames, preservedClaim, malformed.name].sort(),
+							);
+							expect(await fsp.readFile(receiptPath)).toEqual(malformed.bytes);
+						} finally {
+							store.close();
+						}
+					});
+				});
+			}
+		});
+	});
+}

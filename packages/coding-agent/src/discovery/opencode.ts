@@ -39,6 +39,7 @@ import {
 	getReadOptions,
 	getUserPath,
 	loadFilesFromDir,
+	readProjectSettingsFile,
 	scanSkillsFromDir,
 } from "./helpers";
 
@@ -238,7 +239,7 @@ async function loadSettings(ctx: LoadContext): Promise<LoadResult<SettingsCapabi
 		"project",
 	);
 	if (projectConfigPath) {
-		const content = await readFile(projectConfigPath, getReadOptions(ctx, "project"));
+		const content = await readProjectSettingsFile(ctx, projectConfigPath);
 		if (content) {
 			const parsed = tryParseJson<Record<string, unknown>>(content);
 			if (parsed) {

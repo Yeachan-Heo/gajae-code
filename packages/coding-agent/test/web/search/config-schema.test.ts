@@ -23,6 +23,7 @@ describe("web search config schema", () => {
 		expect(fallback.items?.enum).toContain("exa");
 		expect(fallback.items?.enum).toContain("xai");
 		expect(fallback.items?.enum).toContain("insane");
+		expect(fallback.items?.enum).toContain("serpapi");
 		expect(fallback.items?.enum).not.toContain("openai-compatible");
 		expect(isConfigurableSearchProviderId("openai-compatible")).toBe(false);
 		expect(isSearchProviderPreference("openai-compatible")).toBe(false);
@@ -57,6 +58,12 @@ describe("web search config schema", () => {
 		);
 		expect(webSearch.values).toContain("tinyfish");
 		expect(webSearch.ui?.options).toContainEqual(expect.objectContaining({ value: "tinyfish", label: "TinyFish" }));
+		expect(webSearch.values).toContain("searchapi");
+		expect(webSearch.ui?.options).toContainEqual(expect.objectContaining({ value: "searchapi", label: "SearchApi" }));
+		expect(webSearch.values).toContain("serpapi");
+		expect(webSearch.ui?.options).toContainEqual(expect.objectContaining({ value: "serpapi", label: "SerpApi" }));
+		expect(webSearch.values).toContain("webrouter");
+		expect(webSearch.ui?.options).toContainEqual(expect.objectContaining({ value: "webrouter", label: "WebRouter" }));
 		expect(webSearch.default).toBe("auto");
 	});
 

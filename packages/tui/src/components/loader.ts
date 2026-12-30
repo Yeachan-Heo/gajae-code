@@ -1,6 +1,5 @@
 import { type AnimationRegistration, registerAnimationCallback } from "../animation-scheduler";
 import { isRemoteTerminalSession, isUnderTerminalMultiplexer } from "../terminal-capabilities";
-import type { TUI } from "../tui";
 import { Text } from "./text";
 
 const SPINNER_ADVANCE_MS = 80;
@@ -14,6 +13,11 @@ const SPINNER_ADVANCE_MS = 80;
  * output churn. The field remains accepted for downstream callers while they
  * migrate to an explicit animation policy.
  */
+export interface LoaderHost {
+	requestRender?(force?: boolean, source?: string): void;
+	requestLayoutRender?(source?: string): void;
+}
+
 export interface LoaderOptions {
 	timeDependentColor?: boolean;
 	/** Request a layout-only repaint when the loader is outside the transcript anchor. */
@@ -45,12 +49,12 @@ export class Loader extends Text {
 	#frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 	#currentFrame = 0;
 	#animation?: AnimationRegistration;
-	#ui: TUI | null = null;
+	#ui: LoaderHost | null = null;
 	#lastSpinnerTick = 0;
 	#lastDisplayed?: string;
 
 	constructor(
-		ui: TUI,
+		ui: LoaderHost,
 		private spinnerColorFn: (str: string) => string,
 		private messageColorFn: (str: string) => string,
 		private message: string = "Loading...",
@@ -110,7 +114,7 @@ export class Loader extends Text {
 		this.#lastDisplayed = next;
 		this.setText(next);
 		__loaderPerfCounters.renderRequests += 1;
-		if (this.options.renderScope === "layout") this.#ui?.requestLayoutRender("loader");
-		else this.#ui?.requestRender(false, "loader");
+		if (this.options.renderScope === "layout") this.#ui?.requestLayoutRender?.("loader");
+		else this.#ui?.requestRender?.(false, "loader");
 	}
 }

@@ -5,7 +5,10 @@ import { zodToWireSchema } from "../packages/ai/src/utils/schema/wire";
 import { AUTOROUTING_SELECTOR_MAX_LENGTH } from "../packages/coding-agent/src/config/autorouting-contract";
 import { SETTINGS_SCHEMA } from "../packages/coding-agent/src/config/settings-schema";
 import { PREFERENCE_ACCOUNT_PATTERN } from "../packages/coding-agent/src/session/startup-auth-config";
-import { ModelsConfigSchema } from "../packages/coding-agent/src/config/models-config-schema";
+import {
+	ModelsConfigSchema,
+	PROVIDER_DISPLAY_NAME_MAX_LENGTH,
+} from "../packages/coding-agent/src/config/models-config-schema";
 
 type JsonSchema = boolean | JsonSchemaObject;
 
@@ -80,7 +83,19 @@ function createModelsJsonSchema(): JsonSchemaObject {
 	// fields the safe-integer ceiling is contract, so re-encode it explicitly on
 	// the two `maxTokens` leaves after the noise filter ran.
 	stampMaxTokensSafeCeiling(schema);
+	stampProviderDisplayNameMaxLength(schema);
 	return schema;
+}
+
+/** `z.toJSONSchema` drops custom `.refine` checks; the models.yml display name cap is JSON Schema `maxLength`. */
+function stampProviderDisplayNameMaxLength(schema: JsonSchemaObject): void {
+	const providers = schema.properties?.providers;
+	if (!providers || typeof providers !== "object" || Array.isArray(providers)) return;
+	const entry = providers.additionalProperties;
+	if (!entry || typeof entry !== "object" || Array.isArray(entry)) return;
+	const displayName = entry.properties?.displayName;
+	if (!displayName || typeof displayName !== "object" || Array.isArray(displayName)) return;
+	displayName.maxLength = PROVIDER_DISPLAY_NAME_MAX_LENGTH;
 }
 
 function stampMaxTokensSafeCeiling(node: unknown): void {

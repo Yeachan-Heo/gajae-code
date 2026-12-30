@@ -585,6 +585,64 @@ describe("model profile activation", () => {
 		}
 	});
 
+	test("a preserved session selection reports post-promotion refresh failure as committed", async () => {
+		const failure = new Error("prompt refresh failed");
+		const editTool: AgentTool = {
+			name: "edit",
+			label: "Edit",
+			description: "Edit files",
+			parameters: z.object({}),
+			execute: async () => ({ content: [] }),
+		};
+		let failOnce = true;
+		const fixture = controlProfileFixture(undefined, {
+			tools: [editTool],
+			rebuildSystemPrompt: async () => {
+				if (failOnce) {
+					failOnce = false;
+					throw failure;
+				}
+				return { systemPrompt: ["Restored prompt"] };
+			},
+		});
+		try {
+			fixture.manager.appendMessage({ role: "user", content: "fixture transcript", timestamp: 1 });
+			await fixture.manager.ensureOnDisk();
+			const file = fixture.manager.getSessionFile();
+			if (!file) throw new Error("Expected durable session file");
+			await expect(
+				fixture.session.setModelTemporary(model("provider-c", "default"), ThinkingLevel.Low, {
+					persistAsSessionDefault: true,
+					cause: "user-selection",
+					preserveGlobalProfile: true,
+				}),
+			).rejects.toMatchObject({
+				code: "model_profile_apply_committed",
+				cause: failure,
+			});
+			expect(fixture.session.sessionLifecycle.disposed).toBe(true);
+			await fixture.session.dispose();
+			const reopened = await SessionManager.open(file);
+			try {
+				expect(reopened.buildSessionContext().models.default).toBe("provider-c/default");
+				const branch = reopened.getBranch();
+				const chain = branch.findLastIndex(entry => entry.type === "configured_model_chain");
+				expect(chain).toBeGreaterThanOrEqual(0);
+				expect(chain).toBeLessThan(
+					branch.findLastIndex(entry => entry.type === "model_change" && (entry.role ?? "default") === "default"),
+				);
+			} finally {
+				await reopened.close();
+			}
+			expect(readDurableModelProfileOwnership(fixture.settings)).toMatchObject({
+				version: 0,
+				marker: { kind: "inherit" },
+			});
+		} finally {
+			await fixture.dispose();
+		}
+	});
+
 	for (const selection of ["default", "temporary"] as const) {
 		test(`${selection} publication cannot compensate a newer owner committed after its durable clear`, async () => {
 			const fixture = controlProfileFixture();
@@ -2393,6 +2451,7 @@ describe("model profile activation", () => {
 		const baselineAgentModelOverrides = { architect: "provider-c/manual-architect" };
 		settings.override("modelRoles", baselineModelRoles);
 		settings.override("task.agentModelOverrides", baselineAgentModelOverrides);
+		const baselineModelRoleEntryRevisions = settings.getOverrideEntryRevisions("modelRoles");
 		const noteProfileInstalledOverrides = vi.fn();
 		Object.assign(session, { noteProfileInstalledOverrides });
 
@@ -2403,6 +2462,12 @@ describe("model profile activation", () => {
 			profileName: "profile-a",
 		});
 
+		const expectedOwnership = {
+			modelRolesOverrideRevision: settings.getOverrideRevision("modelRoles"),
+			agentModelOverridesOverrideRevision: settings.getOverrideRevision("task.agentModelOverrides"),
+			modelRoleEntryRevisions: settings.getOverrideEntryRevisions("modelRoles"),
+			agentModelOverrideEntryRevisions: settings.getOverrideEntryRevisions("task.agentModelOverrides"),
+		};
 		expect(noteProfileInstalledOverrides).toHaveBeenCalledWith(
 			[],
 			["executor", "architect"],
@@ -2417,7 +2482,356 @@ describe("model profile activation", () => {
 			},
 			{ modelRoles: [], agentModelOverrides: [] },
 			["provider-a/default:high"],
+			expectedOwnership,
 		);
+		expect(expectedOwnership.modelRoleEntryRevisions.get("planner")).toBe(
+			baselineModelRoleEntryRevisions.get("planner"),
+		);
+	});
+
+	test("model role writes claim only selected keys and leave profile siblings removable on reset", async () => {
+		const { settings, session, dispose } = controlProfileFixture();
+		try {
+			const roles = { default: "provider-a/default", plan: "provider-a/plan", critic: "provider-a/critic" };
+			const installed = settings.override("modelRoles", roles).entryRevisions;
+			session.noteProfileInstalledOverrides(Object.keys(roles), [], undefined);
+
+			settings.overrideModelRoles({ critic: "provider-c/architect" });
+			const critic = settings.getOverrideEntryRevision("modelRoles", "critic");
+			expect(critic).not.toBe(installed.get("critic"));
+			expect(settings.getOverrideEntryRevision("modelRoles", "plan")).toBe(installed.get("plan"));
+			settings.setModelRole("plan", roles.plan);
+			expect(settings.getOverrideEntryRevision("modelRoles", "plan")).not.toBe(installed.get("plan"));
+			expect(settings.getOverrideEntryRevision("modelRoles", "default")).toBe(installed.get("default"));
+			expect(settings.getOverrideEntryRevision("modelRoles", "critic")).toBe(critic);
+
+			session.clearSessionOnlyModelProfileState();
+			expect(settings.getOverride("modelRoles")).toEqual({ plan: roles.plan, critic: "provider-c/architect" });
+			expect(settings.getGlobal("modelRoles")).toEqual({ plan: roles.plan });
+		} finally {
+			await dispose();
+		}
+	});
+
+	test("committing and clearing one role leaves sibling profile overrides removable on reset", async () => {
+		const { settings, session, dispose } = controlProfileFixture();
+		try {
+			const path = "task.agentModelOverrides";
+			const roles = { executor: "provider-a/executor", architect: "provider-a/architect" };
+			const installed = settings.override(path, roles).entryRevisions;
+			session.noteProfileInstalledOverrides([], Object.keys(roles), undefined);
+
+			await commitModelAssignments(settings, new Map([["executor", "provider-c/executor"]]));
+			expect(settings.getOverride(path)?.executor).toBe("provider-c/executor");
+			expect(settings.getOverrideEntryRevision(path, "executor")).not.toBe(installed.get("executor"));
+			expect(settings.getOverrideEntryRevision(path, "architect")).toBe(installed.get("architect"));
+
+			await commitModelAssignments(settings, new Map(), undefined, undefined, ["executor"]);
+			expect(settings.getOverride(path)).toEqual({ architect: roles.architect });
+			expect(settings.getOverrideEntryRevision(path, "executor")).toBeUndefined();
+			expect(settings.getOverrideEntryRevision(path, "architect")).toBe(installed.get("architect"));
+
+			session.clearSessionOnlyModelProfileState();
+			expect(settings.getOverride(path)?.architect).toBeUndefined();
+		} finally {
+			await dispose();
+		}
+	});
+
+	test("setAgentModelOverride preserves sibling runtime override ownership tokens", () => {
+		const settings = Settings.isolated();
+		const plannerToken = Symbol("planner");
+		const architectToken = Symbol("architect");
+		settings.override(
+			"task.agentModelOverrides",
+			{ planner: "provider-c/planner", architect: "provider-a/architect" },
+			Symbol(),
+			{
+				claimedKeys: ["planner", "architect"],
+				entryRevisions: new Map([
+					["planner", plannerToken],
+					["architect", architectToken],
+				]),
+			},
+		);
+
+		settings.setAgentModelOverride("executor", "provider-c/user-executor");
+
+		expect(settings.getOverride("task.agentModelOverrides")).toEqual({
+			planner: "provider-c/planner",
+			architect: "provider-a/architect",
+			executor: "provider-c/user-executor",
+		});
+		const entryRevisions = settings.getOverrideEntryRevisions("task.agentModelOverrides");
+		expect(entryRevisions.get("planner")).toBe(plannerToken);
+		expect(entryRevisions.get("architect")).toBe(architectToken);
+		expect(entryRevisions.get("executor")).toBeDefined();
+		expect(entryRevisions.get("executor")).not.toBe(plannerToken);
+		expect(entryRevisions.get("executor")).not.toBe(architectToken);
+	});
+
+	test.each(["replace", "clear"] as const)("preserves synchronous sibling %s during agent selection", action => {
+		const settings = Settings.isolated();
+		const key = "task.agentModelOverrides";
+		settings.override(key, { planner: "provider-a/old" });
+		let token: symbol | undefined;
+		let notified = false;
+		const unsubscribe = settings.onChanged(path => {
+			if (path !== key || notified) return;
+			notified = true;
+			if (action === "clear") settings.clearOverride(key);
+			else {
+				settings.override(key, { planner: "provider-c/new" });
+				token = settings.getOverrideEntryRevisions(key).get("planner");
+			}
+		});
+		try {
+			settings.setAgentModelOverride("executor", "provider-c/user");
+		} finally {
+			unsubscribe();
+		}
+		expect(notified).toBe(true);
+		if (action === "clear") expect(settings.getOverride(key)).toBeUndefined();
+		else {
+			expect(settings.getOverride(key)).toEqual({ planner: "provider-c/new", executor: "provider-c/user" });
+			expect(token).toBeDefined();
+			expect(settings.getOverrideEntryRevisions(key).get("planner")).toBe(token);
+		}
+	});
+
+	test.each([false, true])("keeps a newer nested selection with prior runtime map: %s", hadMap => {
+		const settings = Settings.isolated();
+		const key = "task.agentModelOverrides";
+		if (hadMap) settings.override(key, { planner: "provider-a/old" });
+		let nestedToken: symbol | undefined;
+		const stop = settings.onChanged(path => {
+			if (path !== key) return;
+			stop();
+			settings.override(key, { planner: "provider-a/current" });
+			settings.setAgentModelOverride("executor", "provider-c/newer");
+			nestedToken = settings.getOverrideEntryRevision(key, "executor");
+		});
+		settings.setAgentModelOverride("executor", "provider-a/older");
+		expect(nestedToken).toBeDefined();
+		expect(settings.getOverrideEntryRevision(key, "executor")).toBe(nestedToken);
+		expect(settings.getOverride(key)).toEqual({ planner: "provider-a/current", executor: "provider-c/newer" });
+	});
+
+	for (const change of ["sibling replacement", "unrelated role edit", "no edit"] as const) {
+		test(`preserved profile rollback respects ${change} during delegation sync`, async () => {
+			const settings = Settings.isolated();
+			const previousRoles = settings.override("modelRoles", { plan: "provider-a/plan" });
+			const previousAgents = settings.override("task.agentModelOverrides", { planner: "provider-a/planner" });
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const session = Object.assign(fakeSession(), {
+				getProfileInstalledOverrideKeys: () => ({ modelRoles: ["plan"], agentModelOverrides: ["planner"] }),
+				async syncEagerDelegation() {
+					entered.resolve();
+					await release.promise;
+				},
+			});
+			const prepared = await prepareModelProfileActivation({
+				session,
+				settings,
+				modelRegistry: fakeRegistry() as never,
+				profileName: "profile-a",
+				preserveManualOverrides: true,
+			});
+			let current = true;
+			const activation = applyPreparedModelProfileActivation(prepared, {
+				preserveDefaultModelSelection: true,
+				isCurrent: () => current,
+			});
+			try {
+				await entered.promise;
+				expect(settings.getOverride("modelRoles")).not.toHaveProperty("plan");
+				expect(settings.getOverride("task.agentModelOverrides")).not.toHaveProperty("planner");
+				if (change === "sibling replacement") {
+					await activateModelProfile({
+						session: fakeSession(),
+						settings,
+						modelRegistry: fakeRegistry() as never,
+						profileName: "profile-a",
+					});
+				} else if (change === "unrelated role edit") {
+					settings.overrideModelRoles({ critic: "provider-c/critic" });
+					settings.setAgentModelOverride("critic", "provider-c/critic");
+				}
+				const roles = settings.getOverride("modelRoles");
+				const agents = settings.getOverride("task.agentModelOverrides");
+				const roleRevision = settings.getOverrideRevision("modelRoles");
+				const agentRevision = settings.getOverrideRevision("task.agentModelOverrides");
+				current = false;
+				release.resolve();
+				await activation;
+				if (change === "sibling replacement") {
+					expect(settings.getOverride("modelRoles")).toEqual(roles);
+					expect(settings.getOverride("task.agentModelOverrides")).toEqual(agents);
+					expect(settings.getOverrideRevision("modelRoles")).toBe(roleRevision);
+					expect(settings.getOverrideRevision("task.agentModelOverrides")).toBe(agentRevision);
+				} else {
+					const edits: Record<string, string> =
+						change === "unrelated role edit" ? { critic: "provider-c/critic" } : {};
+					expect(settings.getOverride("modelRoles")).toEqual({ ...previousRoles.value, ...edits });
+					expect(settings.getOverride("task.agentModelOverrides")).toEqual({ ...previousAgents.value, ...edits });
+					expect(settings.getOverrideEntryRevision("modelRoles", "plan")).toBe(
+						previousRoles.entryRevisions.get("plan"),
+					);
+				}
+			} finally {
+				release.resolve();
+				await activation;
+				await settings.close();
+			}
+		});
+	}
+
+	for (const edit of ["none", "before B", "during B", "clear planner during B", "same session"] as const) {
+		test.each(["A then B", "B then A"] as const)(`nested profile rollback: %s, edit ${edit}`, async order => {
+			const settings = Settings.isolated();
+			const roles = settings.override("modelRoles", { plan: "provider-a/plan" });
+			const agents = settings.override("task.agentModelOverrides", { planner: "provider-a/planner" });
+			const editCritic = () => {
+				settings.overrideModelRoles({ critic: "provider-c/critic" });
+				settings.setAgentModelOverride("critic", "provider-c/critic");
+			};
+			const sharedSession = edit === "same session" ? fakeSession() : undefined;
+			const start = (sibling: boolean) => {
+				const entered = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				let current = true;
+				const session = Object.assign(sharedSession ?? fakeSession(), {
+					getProfileInstalledOverrideKeys: () => ({ modelRoles: ["plan"], agentModelOverrides: ["planner"] }),
+					async syncEagerDelegation() {
+						entered.resolve();
+						await release.promise;
+					},
+				});
+				// A role-only sibling leaves the model map and its entry tokens unchanged.
+				const profileName = sibling && sharedSession ? "profile-b" : "profile-a";
+				const roleOnly: ModelProfileDefinition = {
+					name: profileName,
+					source: "user",
+					requiredProviders: ["provider-b"],
+					modelMapping: { executor: "provider-b/executor" },
+				};
+				const registry =
+					sibling && (edit === "during B" || sharedSession)
+						? fakeRegistry({ profiles: [roleOnly] })
+						: fakeRegistry();
+				const activation = activateModelProfile(
+					{
+						session,
+						settings,
+						modelRegistry: registry as never,
+						profileName,
+						preserveManualOverrides: true,
+					},
+					{ preserveDefaultModelSelection: true, isCurrent: () => current },
+				);
+				return {
+					entered: Promise.race([entered.promise, activation]),
+					cancel() {
+						current = false;
+						release.resolve();
+						return activation;
+					},
+				};
+			};
+			const a = start(false);
+			try {
+				await a.entered;
+				const owner = settings.getOverrideReplacementRevision("modelRoles");
+				const agentOwner = settings.getOverrideReplacementRevision("task.agentModelOverrides");
+				if (edit === "before B") editCritic();
+				const b = start(true);
+				try {
+					await b.entered;
+					expect(settings.getOverrideReplacementRevision("modelRoles")).not.toBe(owner);
+					if (edit === "during B") editCritic();
+					if (sharedSession) expect(sharedSession.getActiveModelProfile()).toBe("profile-b");
+					if (edit === "clear planner during B" || sharedSession) {
+						const overrides = settings.getOverride("task.agentModelOverrides");
+						expect(overrides).not.toHaveProperty("planner");
+						settings.override("task.agentModelOverrides", { ...overrides }, Symbol(), {
+							claimedKeys: ["planner"],
+						});
+					}
+					if (order === "A then B") {
+						const bOwner = settings.getOverrideReplacementRevision("modelRoles");
+						const bAgentOwner = settings.getOverrideReplacementRevision("task.agentModelOverrides");
+						await a.cancel();
+						expect(settings.getOverrideReplacementRevision("modelRoles")).toBe(bOwner);
+						expect(settings.getOverrideReplacementRevision("task.agentModelOverrides")).toBe(bAgentOwner);
+						expect(settings.getOverride("modelRoles")).not.toHaveProperty("plan");
+						expect(settings.getOverride("task.agentModelOverrides")).not.toHaveProperty("planner");
+					}
+				} finally {
+					await b.cancel();
+				}
+				if (order === "B then A") {
+					expect(settings.getOverrideReplacementRevision("modelRoles")).toBe(owner);
+					expect(settings.getOverrideReplacementRevision("task.agentModelOverrides")).toBe(agentOwner);
+					await a.cancel();
+				}
+				const edits: Record<string, string> =
+					edit === "before B" || edit === "during B" ? { critic: "provider-c/critic" } : {};
+				expect(settings.getOverride("modelRoles")).toEqual({ ...roles.value, ...edits });
+				expect(settings.getOverride("task.agentModelOverrides")).toEqual(
+					edit === "clear planner during B" || sharedSession ? {} : { ...agents.value, ...edits },
+				);
+				expect(settings.getOverrideReplacementRevision("modelRoles")).toBe(roles.revision);
+				expect(settings.getOverrideReplacementRevision("task.agentModelOverrides")).toBe(agents.revision);
+			} finally {
+				await a.cancel();
+				await settings.close();
+			}
+		});
+	}
+
+	test.each([
+		"A then B",
+		"B then A",
+	])("cancelled profile tracking allows the next executor assignment: %s", async order => {
+		const { session, settings, registry, dispose } = controlProfileFixture();
+		const start = async (profileName: string) => {
+			const prepared = await prepareModelProfileActivation({
+				session,
+				settings,
+				modelRegistry: registry as never,
+				profileName,
+				preserveManualOverrides: true,
+			});
+			await applyPreparedModelProfileActivation(prepared, { preserveDefaultModelSelection: true });
+			return () =>
+				rollbackPreparedModelProfileActivation(prepared, {
+					preserveDefaultModelSelection: true,
+					isCurrent: () => false,
+				});
+		};
+		try {
+			const initial = session.getProfileInstalledOverrideState();
+			const cancelA = await start("profile-a");
+			const cancelB = await start("profile-b");
+			expect(settings.getOverride("task.agentModelOverrides")?.executor).toBe("provider-c/executor");
+			if (order === "A then B") {
+				const successor = session.getProfileInstalledOverrideState();
+				await cancelA();
+				expect(session.getProfileInstalledOverrideState()).toEqual(successor);
+				await cancelB();
+			} else {
+				await cancelB();
+				await cancelA();
+			}
+			expect(settings.getOverride("task.agentModelOverrides")?.executor).toBeUndefined();
+			const restored = session.getProfileInstalledOverrideState();
+			await start("roles-only");
+			expect(settings.getOverride("task.agentModelOverrides")?.executor).toBe("provider-b/executor");
+			expect(restored).toEqual(initial);
+		} finally {
+			await dispose();
+		}
 	});
 
 	test("restores recovered runtime bindings when selection changes during delegation sync", async () => {
@@ -2432,6 +2846,7 @@ describe("model profile activation", () => {
 		const previousAgentModelOverridesOverride = { planner: "provider-c/old-planner" };
 		settings.override("modelRoles", previousModelRolesOverride);
 		settings.override("task.agentModelOverrides", previousAgentModelOverridesOverride);
+		const previousAgentModelOverrideEntryRevisions = settings.getOverrideEntryRevisions("task.agentModelOverrides");
 		const syncStarted = Promise.withResolvers<void>();
 		const allowSync = Promise.withResolvers<void>();
 		let syncCalls = 0;
@@ -2453,6 +2868,7 @@ describe("model profile activation", () => {
 		await syncStarted.promise;
 		selectionIsCurrent = false;
 		settings.setAgentModelOverride("executor", "provider-c/user-executor");
+		const userExecutorEntryRevision = settings.getOverrideEntryRevisions("task.agentModelOverrides").get("executor");
 		allowSync.resolve();
 		await activation;
 
@@ -2461,6 +2877,12 @@ describe("model profile activation", () => {
 			...previousAgentModelOverridesOverride,
 			executor: "provider-c/user-executor",
 		});
+		const restoredAgentModelOverrideEntryRevisions = settings.getOverrideEntryRevisions("task.agentModelOverrides");
+		expect(restoredAgentModelOverrideEntryRevisions.get("planner")).toBe(
+			previousAgentModelOverrideEntryRevisions.get("planner"),
+		);
+		expect(restoredAgentModelOverrideEntryRevisions.get("executor")).toBe(userExecutorEntryRevision);
+		expect(restoredAgentModelOverrideEntryRevisions.has("architect")).toBe(false);
 		expect(session.getActiveModelProfile()).toBe("previous-profile");
 		expect(noteProfileInstalledOverrides).not.toHaveBeenCalled();
 		expect(syncEagerDelegation).toHaveBeenCalledTimes(2);

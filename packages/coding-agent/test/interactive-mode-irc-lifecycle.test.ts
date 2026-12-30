@@ -80,7 +80,7 @@ describe("InteractiveMode IRC startup/reset lifecycle", () => {
 		mode.addLiveIrcObservationToChat(message, arrival);
 		mode.addLiveIrcObservationToChat({ ...message, observationId: "second" }, arrival);
 		expect(render().match(/opens Agent Hub: IRC/g)).toHaveLength(1);
-		expect(render()).not.toContain(message.text);
+		expect(render()).toContain(message.text);
 
 		mode.resetIrcSession();
 		expect(mode.ircLedger.getHistoryRecords()).toEqual([]);

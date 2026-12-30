@@ -5,9 +5,22 @@ import * as path from "node:path";
 import { AuthStorage } from "@gajae-code/ai/core";
 import { getAgentDbPath } from "@gajae-code/utils";
 import { AsyncJobManager } from "../src/async/job-manager";
+import {
+	DependencyPreparationTimeoutError,
+	ensureLaunchWorktree,
+	type GjcLaunchWorktreePlan,
+	planLaunchWorktree,
+	releasePreparedWorktreeBackup,
+} from "../src/gjc-runtime/launch-worktree";
+import { reserveLaunchWorktree } from "../src/gjc-runtime/launch-worktree-reservation";
 import { Broker, type SpawnQ26Reconciliation, type SpawnRegistrationRequest } from "../src/sdk/broker/broker";
-import { getBrokerIdentityKey } from "../src/sdk/broker/identity";
-import { readSessionLifecycleLaunchRequest, setEnsureLaunchWorktreeForTest } from "../src/sdk/broker/lifecycle";
+import { deriveIdempotencyIdentity, getBrokerIdentityKey } from "../src/sdk/broker/identity";
+import {
+	prepareBrokerLaunchWorktree,
+	readSessionLifecycleLaunchRequest,
+	setEnsureLaunchWorktreeForTest,
+	setEnsureReusableNodeModulesForTest,
+} from "../src/sdk/broker/lifecycle";
 import { createParentCapabilityGrant, type ParentCapabilityChallenge } from "../src/sdk/broker/parent-capability";
 import type { BrokerConnectionIdentity, ParentConnectionLease } from "../src/sdk/broker/parent-connections";
 import { processIncarnation } from "../src/sdk/broker/process-incarnation";
@@ -27,8 +40,10 @@ import { createSdkWebSocketTransport } from "../src/sdk/host/websocket-transport
 import {
 	credentialStoreFingerprint,
 	hostedChildToolAllowlist,
+	INHERITED_CONTEXT_INSTALL_V2,
 	type InheritedContext,
 	InheritedContextGate,
+	type InheritedContextV2,
 } from "../src/sdk/inherited-context";
 import { PersistentParentBrokerConnection } from "../src/sdk/lifecycle/parent-connection";
 import { SessionRouter } from "../src/sdk/router/session-router";
@@ -86,8 +101,8 @@ async function fixture(
 		"providers:\n  fixture:\n    baseUrl: http://127.0.0.1:1/v1\n    credential: store\n    api: openai-completions\n    models:\n      - id: child\n        name: Child\n        contextWindow: 32768\n        maxTokens: 4096\n",
 	);
 	const incarnation = processIncarnation(process.pid)!;
-	const context: InheritedContext = {
-		version: 1,
+	const context: InheritedContextV2 = {
+		version: 2,
 		agentDir: root,
 		auth: "persisted",
 		authStore: credentialStoreFingerprint("test-store"),
@@ -98,6 +113,7 @@ async function fixture(
 		mcpTools: {},
 		readOnly: false,
 		plan: false,
+		processExecution: true,
 	};
 	let contextDenied = false;
 	const grant = await createParentCapabilityGrant(
@@ -181,6 +197,9 @@ async function fixture(
 				await challenge(frame);
 				return grant.verify(frame);
 			},
+			// This fixture's broker advertises the current inherited-context version
+			// through the parent handshake; production wires the transport map here.
+			connectionCapabilities: () => new Set([INHERITED_CONTEXT_INSTALL_V2]),
 			query: async (_connection, frame) => {
 				if (frame.query === "turn.result") return { id: frame.id, ok: true, result: routerResult };
 				return {
@@ -408,6 +427,7 @@ async function fixture(
 		context,
 		client,
 		observed,
+		rows,
 		preInstallResponses,
 		seedAttempts,
 		seedAborts,
@@ -528,6 +548,75 @@ async function fixture(
 	};
 }
 
+async function createGitWorkspace(root: string) {
+	const cwd = path.join(root, "workspace");
+	await fs.mkdir(cwd, { recursive: true });
+	const run = (...args: string[]) => {
+		const result = Bun.spawnSync(["git", ...args], {
+			cwd,
+			stdout: "pipe",
+			stderr: "pipe",
+			env: {
+				...process.env,
+				GIT_CONFIG_NOSYSTEM: "1",
+				GIT_AUTHOR_NAME: "Test",
+				GIT_AUTHOR_EMAIL: "test@example.invalid",
+				GIT_COMMITTER_NAME: "Test",
+				GIT_COMMITTER_EMAIL: "test@example.invalid",
+			},
+		});
+		if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr.toString()}`);
+		return result.stdout.toString();
+	};
+	run("init", "-q", "-b", "main");
+	await Bun.write(path.join(cwd, ".gitignore"), "/.worktrees/\n");
+	await Bun.write(path.join(cwd, "README.md"), "fixture\n");
+	run("add", ".gitignore", "README.md");
+	run("commit", "-q", "-m", "init");
+	return { cwd, run };
+}
+
+async function seedUnprovedWorktreeClaim(
+	root: string,
+	cwd: string,
+	name: string,
+	prepare: (plan: GjcLaunchWorktreePlan) => void | Promise<void> = plan => {
+		ensureLaunchWorktree(plan);
+	},
+) {
+	const planned = planLaunchWorktree(cwd, { enabled: true, detached: false, name });
+	if (!planned.enabled) throw new Error("expected worktree plan");
+	const ownershipProof = `${name}-ownership-proof`;
+	const plan = { ...planned, ownershipProof };
+	const store = new SpawnAuthorityStore(root, await getBrokerIdentityKey(root));
+	await store.open();
+	const claim = await store.claimOrJoin(`${name}-claim`, "a".repeat(64), "a".repeat(64), "parent-session", {
+		version: 1,
+		repoRoot: path.resolve(planned.repoRoot),
+		worktreePath: path.resolve(planned.worktreePath),
+		detached: planned.detached,
+		baseRef: planned.baseRef,
+		branchName: planned.branchName!,
+		existedBefore: false,
+		branchExistedBefore: false,
+		ownershipProof,
+	});
+	if (claim.kind !== "owner") throw new Error("expected worktree claim owner");
+	await prepare(plan);
+	await store.persistTransition(`${name}-claim`, {
+		claimId: claim.claim.claimId,
+		from: "prepared",
+		to: "substrate_starting",
+		childId: `${name}-child`,
+		launchCwd: plan.worktreePath,
+	});
+	return {
+		plan,
+		claim,
+		sidecar: path.join(path.dirname(plan.worktreePath), `.gjc-owner-${path.basename(plan.worktreePath)}`),
+	};
+}
+
 describe("connection-owned parent spawn admission", () => {
 	it("bootstraps lazily with invocation consent, only attaching verified children until parent disposal", async () => {
 		const f = await fixture("supported", "bootstrap");
@@ -546,6 +635,7 @@ describe("connection-owned parent spawn admission", () => {
 		options.allowPersistedChildren = true;
 		let filter: ((id: string) => boolean) | undefined;
 		const service = createSubsessionService(options, config => {
+			expect(config.subsessionRouter).toBe(true);
 			filter = config.attachFilter;
 			return new SessionRouter({ ...config, deps: { createIndex: () => f.broker.index } });
 		});
@@ -650,6 +740,45 @@ describe("connection-owned parent spawn admission", () => {
 			expect(prompts()).toHaveLength(before + 1);
 			expect(request.mock.calls.some(call => (call[1] as { query?: string }).query === "turn.result")).toBe(true);
 			// The same logical prompt returns the reconciled turn without replaying turn.prompt.
+			expect(await child.prompt("continue", "next")).toEqual(turn);
+			expect(prompts()).toHaveLength(before + 1);
+		} finally {
+			request.mockRestore();
+			await f.dispose();
+		}
+	});
+
+	it("keeps an admitted prompt uncertain until acceptance and reconciles without replay", async () => {
+		const f = await fixture("supported", true);
+		const authority = new RouterSubsessionParentAuthority(f.parentConnection, f.router, f.cwd);
+		const originalRequest = f.router.request.bind(f.router);
+		const correlation = { commandId: "router-command", turnId: "router-turn" };
+		let wireRef: string | undefined;
+		const request = spyOn(f.router, "request").mockImplementation(
+			async (...args: Parameters<SessionRouter["request"]>) => {
+				const response = await originalRequest(...args);
+				const frame = args[1] as { operation?: string; input?: { clientRef?: string } };
+				if (!wireRef && frame.operation === "turn.prompt") {
+					wireRef = frame.input?.clientRef;
+					f.setRouterResult({ status: "admitted", clientRef: wireRef, ...correlation });
+					throw new SdkClientError("uncertain_after_send", "lost admitted reply", { operation: "turn.prompt" });
+				}
+				return response;
+			},
+		);
+		try {
+			const child = await authority.spawn({ requestKey: "prompt-reconcile-admitted", prompt: "start" });
+			const prompts = () => f.seedAttempts.filter(frame => frame.operation === "turn.prompt");
+			const before = prompts().length;
+			await expect(child.prompt("continue", "next")).rejects.toMatchObject({ code: "uncertain_after_send" });
+			expect(wireRef).toBeDefined();
+			expect(request.mock.calls.some(call => (call[1] as { query?: string }).query === "turn.result")).toBe(true);
+			await expect(child.prompt("continue", "next")).rejects.toMatchObject({ code: "uncertain_after_send" });
+			expect(prompts()).toHaveLength(before + 1);
+			f.setRouterResult({ status: "accepted", clientRef: wireRef, ...correlation });
+			const turn = await child.prompt("continue", "next");
+			expect(turn).toMatchObject({ clientRef: "next", ...correlation });
+			expect(prompts()).toHaveLength(before + 1);
 			expect(await child.prompt("continue", "next")).toEqual(turn);
 			expect(prompts()).toHaveLength(before + 1);
 		} finally {
@@ -1509,6 +1638,186 @@ describe("connection-owned parent spawn admission", () => {
 		}
 	});
 
+	it("reconciles a proven-unlaunched worktree and backup before closing its no-proof parent claim", async () => {
+		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-worktree-absent-"));
+		const { cwd } = await createGitWorkspace(root);
+		const { plan, sidecar } = await seedUnprovedWorktreeClaim(root, cwd, "unproved-worktree");
+		expect(await fs.stat(plan.worktreePath)).toBeTruthy();
+		expect(await fs.stat(sidecar)).toBeTruthy();
+		const f = await fixture("supported", false, root, false, false, { kind: "absent" });
+		try {
+			const claim = (await f.store()).claims().find(c => c.lifecycleIdentity === "unproved-worktree-claim");
+			expect(claim?.state).toBe("closed");
+			expect(await fs.stat(plan.worktreePath).catch(() => null)).toBeNull();
+			expect(await fs.stat(sidecar).catch(() => null)).toBeNull();
+			const branch = Bun.spawnSync(["git", "show-ref", "--verify", "--quiet", `refs/heads/${plan.branchName}`], {
+				cwd,
+			});
+			expect(branch.exitCode).not.toBe(0);
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("retains a no-proof parent claim when its worktree holds user changes", async () => {
+		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-worktree-dirty-"));
+		const { cwd } = await createGitWorkspace(root);
+		const { plan } = await seedUnprovedWorktreeClaim(root, cwd, "dirty-worktree");
+		await Bun.write(path.join(plan.worktreePath, "user-notes.txt"), "keep these files\n");
+		const f = await fixture("supported", false, root, false, false, { kind: "absent" });
+		try {
+			const claim = (await f.store()).claims().find(c => c.lifecycleIdentity === "dirty-worktree-claim");
+			expect(claim?.state).not.toBe("closed");
+			expect(await Bun.file(path.join(plan.worktreePath, "user-notes.txt")).text()).toBe("keep these files\n");
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("reconciles claim-created dependency output before closing a proven-unlaunched parent claim", async () => {
+		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-worktree-deps-"));
+		const { cwd, run } = await createGitWorkspace(root);
+		await Bun.write(path.join(cwd, ".gitignore"), "/.worktrees/\nnode_modules/\n");
+		run("add", ".gitignore");
+		run("commit", "-q", "-m", "ignore node_modules");
+		setEnsureReusableNodeModulesForTest(undefined, async (_sourceRoot, worktreePath) => {
+			await fs.mkdir(path.join(worktreePath, "node_modules"), { recursive: true });
+			await Bun.write(path.join(worktreePath, "node_modules", "fixture.js"), "claim dependency\n");
+			return "present";
+		});
+		let plan!: GjcLaunchWorktreePlan;
+		try {
+			({ plan } = await seedUnprovedWorktreeClaim(root, cwd, "dependency-worktree", async value => {
+				const receipt = await prepareBrokerLaunchWorktree(value, { deadlineAt: Date.now() + 10_000 });
+				expect(receipt.created).toBe(true);
+			}));
+			releasePreparedWorktreeBackup(plan);
+		} finally {
+			setEnsureReusableNodeModulesForTest(undefined, undefined);
+		}
+		expect(await Bun.file(path.join(plan.worktreePath, "node_modules", "fixture.js")).text()).toBe(
+			"claim dependency\n",
+		);
+		const f = await fixture("supported", false, root, false, false, { kind: "absent" });
+		try {
+			const claim = (await f.store()).claims().find(c => c.lifecycleIdentity === "dependency-worktree-claim");
+			expect(claim?.state).toBe("closed");
+			expect(await fs.stat(plan.worktreePath).catch(() => null)).toBeNull();
+			const branch = Bun.spawnSync(["git", "show-ref", "--verify", "--quiet", `refs/heads/${plan.branchName}`], {
+				cwd,
+			});
+			expect(branch.exitCode).not.toBe(0);
+			const reservation = await reserveLaunchWorktree(root, plan.worktreePath);
+			expect(reservation).not.toBeNull();
+			await reservation!.release();
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("reconciles claim-created nested workspace dependency output before closing a proven-unlaunched parent claim", async () => {
+		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-worktree-nested-deps-"));
+		const { cwd, run } = await createGitWorkspace(root);
+		await Bun.write(path.join(cwd, ".gitignore"), "/.worktrees/\nnode_modules/\n");
+		await Bun.write(
+			path.join(cwd, "package.json"),
+			JSON.stringify({ name: "workspace-root", private: true, workspaces: ["packages/*"] }),
+		);
+		await fs.mkdir(path.join(cwd, "packages", "a"), { recursive: true });
+		await Bun.write(
+			path.join(cwd, "packages", "a", "package.json"),
+			JSON.stringify({ name: "@scope/a", version: "1.0.0" }),
+		);
+		run("add", ".gitignore", "package.json", "packages/a/package.json");
+		run("commit", "-q", "-m", "ignore nested node_modules");
+		setEnsureReusableNodeModulesForTest(undefined, async (_sourceRoot, worktreePath) => {
+			await fs.mkdir(path.join(worktreePath, "node_modules"), { recursive: true });
+			await Bun.write(path.join(worktreePath, "node_modules", "fixture.js"), "claim dependency\n");
+			await fs.mkdir(path.join(worktreePath, "packages", "a", "node_modules", "y"), { recursive: true });
+			await Bun.write(path.join(worktreePath, "packages", "a", "node_modules", "y", "i"), "nested dependency\n");
+			return "present";
+		});
+		let plan!: GjcLaunchWorktreePlan;
+		try {
+			({ plan } = await seedUnprovedWorktreeClaim(root, cwd, "nested-dependency-worktree", async value => {
+				const receipt = await prepareBrokerLaunchWorktree(value, { deadlineAt: Date.now() + 10_000 });
+				expect(receipt.created).toBe(true);
+			}));
+			releasePreparedWorktreeBackup(plan);
+		} finally {
+			setEnsureReusableNodeModulesForTest(undefined, undefined);
+		}
+		await fs.rm(path.join(plan.worktreePath, "node_modules"), { recursive: true, force: true });
+		expect(await Bun.file(path.join(plan.worktreePath, "packages", "a", "node_modules", "y", "i")).text()).toBe(
+			"nested dependency\n",
+		);
+		const f = await fixture("supported", false, root, false, false, { kind: "absent" });
+		try {
+			const claim = (await f.store()).claims().find(c => c.lifecycleIdentity === "nested-dependency-worktree-claim");
+			expect(claim?.state).toBe("closed");
+			expect(await fs.stat(plan.worktreePath).catch(() => null)).toBeNull();
+			const branch = Bun.spawnSync(["git", "show-ref", "--verify", "--quiet", `refs/heads/${plan.branchName}`], {
+				cwd,
+			});
+			expect(branch.exitCode).not.toBe(0);
+			const reservation = await reserveLaunchWorktree(root, plan.worktreePath);
+			expect(reservation).not.toBeNull();
+			await reservation!.release();
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("preserves unrelated ignored work while reconciling claim dependency output", async () => {
+		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-worktree-deps-dirty-"));
+		const { cwd, run } = await createGitWorkspace(root);
+		await Bun.write(path.join(cwd, ".gitignore"), "/.worktrees/\nnode_modules/\nlocal.env\n");
+		await Bun.write(
+			path.join(cwd, "package.json"),
+			JSON.stringify({ name: "workspace-root", private: true, workspaces: ["packages/*"] }),
+		);
+		await fs.mkdir(path.join(cwd, "packages", "a"), { recursive: true });
+		await Bun.write(
+			path.join(cwd, "packages", "a", "package.json"),
+			JSON.stringify({ name: "@scope/a", version: "1.0.0" }),
+		);
+		run("add", ".gitignore", "package.json", "packages/a/package.json");
+		run("commit", "-q", "-m", "ignore node_modules and local env");
+		setEnsureReusableNodeModulesForTest(undefined, async (_sourceRoot, worktreePath) => {
+			await fs.mkdir(path.join(worktreePath, "node_modules"), { recursive: true });
+			await Bun.write(path.join(worktreePath, "node_modules", "fixture.js"), "claim dependency\n");
+			await fs.mkdir(path.join(worktreePath, "packages", "a", "node_modules"), { recursive: true });
+			await Bun.write(
+				path.join(worktreePath, "packages", "a", "node_modules", "fixture.js"),
+				"nested claim dependency\n",
+			);
+			return "present";
+		});
+		let plan!: GjcLaunchWorktreePlan;
+		try {
+			({ plan } = await seedUnprovedWorktreeClaim(root, cwd, "dependency-dirty-worktree", async value => {
+				const receipt = await prepareBrokerLaunchWorktree(value, { deadlineAt: Date.now() + 10_000 });
+				expect(receipt.created).toBe(true);
+			}));
+			releasePreparedWorktreeBackup(plan);
+		} finally {
+			setEnsureReusableNodeModulesForTest(undefined, undefined);
+		}
+		await Bun.write(path.join(plan.worktreePath, "local.env"), "USER_DATA=keep\n");
+		const f = await fixture("supported", false, root, false, false, { kind: "absent" });
+		try {
+			const claim = (await f.store()).claims().find(c => c.lifecycleIdentity === "dependency-dirty-worktree-claim");
+			expect(claim?.state).not.toBe("closed");
+			expect(await Bun.file(path.join(plan.worktreePath, "local.env")).text()).toBe("USER_DATA=keep\n");
+			expect(await fs.stat(path.join(plan.worktreePath, "node_modules")).catch(() => null)).toBeNull();
+			expect(
+				await fs.stat(path.join(plan.worktreePath, "packages", "a", "node_modules")).catch(() => null),
+			).toBeNull();
+		} finally {
+			await f.dispose();
+		}
+	});
+
 	it("closes the exact recovered substrate for a no-proof parent launch before admitting replacements", async () => {
 		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-found-"));
 		const store = new SpawnAuthorityStore(root, await getBrokerIdentityKey(root));
@@ -1997,6 +2306,8 @@ describe("connection-owned parent spawn admission", () => {
 				GJC_NOTIFY: "off",
 				GJC_NOTIFICATIONS: "0",
 				GJC_SPAWNED_BY_SESSION: "parent-session",
+				GJC_SPAWNED_BY_STATE_ROOT: path.join(f.root, "parent-state"),
+				GJC_PARENT_SDK_ENDPOINT: path.join(f.root, "parent-state", "sdk", "parent-session.json"),
 			});
 			expect(f.environment.GJC_NOTIFICATIONS_TOKEN).toBeUndefined();
 			expect(f.environment.PUPPETEER_EXECUTABLE_PATH).toBeUndefined();
@@ -2093,6 +2404,126 @@ describe("connection-owned parent spawn admission", () => {
 			).toMatchObject({ relation });
 		} finally {
 			await reopened.dispose();
+		}
+	});
+
+	it("withholds spawn relation evidence from ambiguous or root-mismatched same-id rows", async () => {
+		const f = await fixture();
+		try {
+			await f.spawn("relation-root-fence");
+			const child = f.rows.find(row => row.sessionId === f.childId)!;
+			const relationFor = async () => {
+				const response = await f.broker.handleRequest("session.list", {});
+				if (!response.ok) throw new Error("session.list failed");
+				const result = response.result as {
+					sessions: Array<{ sessionId: string; spawnRelation?: unknown }>;
+				};
+				return result.sessions.find(row => row.sessionId === f.childId)?.spawnRelation;
+			};
+			expect(await relationFor()).toMatchObject({ childSessionId: f.childId });
+			child.ambiguous = true;
+			expect(await relationFor()).toBeUndefined();
+			child.ambiguous = false;
+			const locator = child.locator;
+			child.locator = { ...locator, stateRoot: path.join(f.root, "unrelated-state-root") };
+			expect(await relationFor()).toBeUndefined();
+			child.locator = locator;
+			expect(await relationFor()).toBeDefined();
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("reserves an explicit parent spawn worktree against other launch reservations", async () => {
+		const f = await fixture("supported", false, undefined, false, true);
+		const planned = planLaunchWorktree(f.cwd, { enabled: true, detached: false, name: "reserved-path" });
+		if (!planned.enabled) throw new Error("expected worktree plan");
+		let held: Awaited<ReturnType<typeof reserveLaunchWorktree>> = null;
+		try {
+			held = await reserveLaunchWorktree(f.root, planned.worktreePath);
+			expect(held).not.toBeNull();
+			await expect(
+				f.owner.global(
+					"subsession.spawn",
+					{ task: "blocked shared worktree", cwd: f.cwd, worktree: { name: "reserved-path" } },
+					{ idempotencyKey: "worktree-reserved-path" },
+				),
+			).rejects.toMatchObject({ code: "worktree_in_use" });
+			expect(f.counts.launches).toBe(0);
+			await held!.release();
+			held = null;
+			await expect(
+				f.owner.global(
+					"subsession.spawn",
+					{ task: "allowed shared worktree", cwd: f.cwd, worktree: { name: "reserved-path" } },
+					{ idempotencyKey: "worktree-reserved-path" },
+				),
+			).resolves.toMatchObject({ ok: true });
+			const released = await reserveLaunchWorktree(f.root, planned.worktreePath);
+			expect(released).not.toBeNull();
+			await released!.release();
+		} finally {
+			await held?.release();
+			await f.dispose();
+		}
+	});
+
+	it("keeps a prepared worktree claim unresolved when runtime reconciliation cannot prove cleanup", async () => {
+		const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-cleanup-guard-"));
+		const cwd = path.join(root, "workspace");
+		await fs.mkdir(cwd, { recursive: true });
+		await Bun.write(path.join(cwd, ".gitignore"), "/.worktrees/\n");
+		await Bun.write(path.join(cwd, "README.md"), "fixture\n");
+		for (const args of [
+			["init", "-q", "-b", "main"],
+			["add", ".gitignore", "README.md"],
+			["commit", "-q", "-m", "init"],
+		]) {
+			const result = Bun.spawnSync(["git", ...args], {
+				cwd,
+				stdout: "pipe",
+				stderr: "pipe",
+				env: {
+					...process.env,
+					GIT_CONFIG_NOSYSTEM: "1",
+					GIT_AUTHOR_NAME: "Test",
+					GIT_AUTHOR_EMAIL: "test@example.invalid",
+					GIT_COMMITTER_NAME: "Test",
+					GIT_COMMITTER_EMAIL: "test@example.invalid",
+				},
+			});
+			if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+		}
+		const planned = planLaunchWorktree(cwd, { enabled: true, detached: false, name: "cleanup-unproven" });
+		if (!planned.enabled) throw new Error("expected worktree plan");
+		await fs.mkdir(planned.worktreePath, { recursive: true });
+		await Bun.write(path.join(planned.worktreePath, "user-notes.txt"), "keep");
+		const identity = await deriveIdempotencyIdentity(root, "subsession.spawn", "parent-session:prepared-cleanup");
+		const store = new SpawnAuthorityStore(root, await getBrokerIdentityKey(root));
+		await store.open();
+		await store.claimOrJoin(identity, "d".repeat(64), "d".repeat(64), "parent-session", {
+			version: 1,
+			repoRoot: path.resolve(planned.repoRoot),
+			worktreePath: path.resolve(planned.worktreePath),
+			detached: planned.detached,
+			baseRef: planned.baseRef,
+			...(planned.branchName ? { branchName: planned.branchName } : {}),
+			existedBefore: false,
+			branchExistedBefore: false,
+			ownershipProof: "cleanup-unproven-proof",
+		});
+		const f = await fixture("supported", false, root);
+		try {
+			const response = await f.owner.global(
+				"subsession.spawn.reconcile",
+				{ cwd: f.cwd },
+				{ idempotencyKey: "prepared-cleanup" },
+			);
+			expect(response).toMatchObject({ ok: true, result: { status: "uncertain" } });
+			expect((await f.store()).claims().find(claim => claim.lifecycleIdentity === identity)?.state).toBe("prepared");
+			await expect(Bun.file(path.join(planned.worktreePath, "user-notes.txt")).text()).resolves.toBe("keep");
+		} finally {
+			await f.dispose();
 		}
 	});
 
@@ -2268,6 +2699,44 @@ describe("connection-owned parent spawn admission", () => {
 		});
 	}
 
+	it("blocks model-triggered worktree preparation without parent process-execution authority", async () => {
+		const f = await fixture("supported", false, undefined, false, true);
+		let prepared = 0;
+		let installed = 0;
+		setEnsureLaunchWorktreeForTest(undefined, async plan => {
+			prepared += 1;
+			return {
+				enabled: true as const,
+				cwd: plan.worktreePath,
+				created: true,
+				reused: false,
+				createdBranch: false,
+			};
+		});
+		setEnsureReusableNodeModulesForTest(undefined, async () => {
+			installed += 1;
+			return "present";
+		});
+		try {
+			f.context.tools = ["read", "write", "subsession"];
+			f.context.processExecution = false;
+			await expect(
+				f.owner.global(
+					"subsession.spawn",
+					{ task: "no-exec-authority worktree", cwd: f.cwd, worktree: true },
+					{ idempotencyKey: "worktree-no-exec-authority" },
+				),
+			).rejects.toMatchObject({ code: "spawn_failed" });
+			expect(prepared).toBe(0);
+			expect(installed).toBe(0);
+			expect(f.counts.launches).toBe(0);
+		} finally {
+			setEnsureReusableNodeModulesForTest(undefined, undefined);
+			setEnsureLaunchWorktreeForTest(undefined, undefined);
+			await f.dispose();
+		}
+	});
+
 	it("releases durable child capacity after failed model-triggered worktree preparation", async () => {
 		const f = await fixture("supported", false, undefined, false, true);
 		setEnsureLaunchWorktreeForTest(undefined, async () => {
@@ -2294,6 +2763,108 @@ describe("connection-owned parent spawn admission", () => {
 		}
 	});
 
+	it("prepares reusable node_modules for parent-spawned worktrees", async () => {
+		const f = await fixture("supported", false, undefined, false, true);
+		const calls: Array<{ sourceRoot: string; worktreePath: string; signal: AbortSignal; deadlineAt: number }> = [];
+		setEnsureLaunchWorktreeForTest(undefined, async plan => {
+			await fs.mkdir(plan.worktreePath, { recursive: true });
+			return {
+				enabled: true as const,
+				cwd: plan.worktreePath,
+				created: true,
+				reused: false,
+				createdBranch: true,
+				...(plan.branchName ? { branch: plan.branchName } : {}),
+			};
+		});
+		setEnsureReusableNodeModulesForTest(undefined, async (sourceRoot, worktreePath, options) => {
+			calls.push({ sourceRoot, worktreePath, signal: options.signal, deadlineAt: options.deadlineAt });
+			return "present";
+		});
+		try {
+			const response = await f.owner.global(
+				"subsession.spawn",
+				{ task: "dependency-ready child", cwd: f.cwd, worktree: { name: "prepare-deps" } },
+				{ idempotencyKey: "worktree-prepare-deps" },
+			);
+			expect(response).toMatchObject({ ok: true });
+			expect(calls).toHaveLength(1);
+			const planned = planLaunchWorktree(f.cwd, { enabled: true, detached: false, name: "prepare-deps" });
+			if (!planned.enabled) throw new Error("expected worktree plan");
+			expect(calls[0]!.sourceRoot).toBe(path.resolve(planned.repoRoot));
+			expect(calls[0]!.worktreePath).toBe(path.resolve(planned.worktreePath));
+			expect(calls[0]!.signal.aborted).toBe(false);
+			expect(calls[0]!.deadlineAt).toBeGreaterThan(Date.now());
+		} finally {
+			setEnsureReusableNodeModulesForTest(undefined, undefined);
+			setEnsureLaunchWorktreeForTest(undefined, undefined);
+			await f.dispose();
+		}
+	});
+
+	it("removes a created worktree when dependency preparation times out", async () => {
+		const f = await fixture("supported", false, undefined, false, true);
+		const planned = planLaunchWorktree(f.cwd, { enabled: true, detached: false, name: "dependency-timeout" });
+		if (!planned.enabled) throw new Error("expected worktree plan");
+		setEnsureReusableNodeModulesForTest(undefined, async () => {
+			throw new DependencyPreparationTimeoutError();
+		});
+		try {
+			await expect(
+				f.owner.global(
+					"subsession.spawn",
+					{ task: "dependency timeout", cwd: f.cwd, worktree: { name: "dependency-timeout" } },
+					{ idempotencyKey: "worktree-dependency-timeout" },
+				),
+			).rejects.toMatchObject({ code: "dependency_preparation_timeout" });
+			expect(f.counts.launches).toBe(0);
+			await expect(fs.stat(planned.worktreePath)).rejects.toMatchObject({ code: "ENOENT" });
+			const branches = Bun.spawnSync(["git", "branch", "--list", "dependency-timeout"], {
+				cwd: f.cwd,
+				stdout: "pipe",
+			});
+			expect(branches.stdout.toString().trim()).toBe("");
+			const store = await f.store();
+			expect(store.claims().every(claim => claim.state === "closed")).toBe(true);
+			await expect(f.spawn("after-dependency-timeout")).resolves.toMatchObject({ ok: true });
+		} finally {
+			setEnsureReusableNodeModulesForTest(undefined, undefined);
+			await f.dispose();
+		}
+	});
+
+	it("retains a dirty worktree when parent-spawn dependency preparation fails", async () => {
+		const f = await fixture("supported", false, undefined, false, true);
+		const planned = planLaunchWorktree(f.cwd, {
+			enabled: true,
+			detached: false,
+			name: "dependency-race",
+		});
+		if (!planned.enabled) throw new Error("expected worktree plan");
+		setEnsureReusableNodeModulesForTest(undefined, async (_sourceRoot, worktreePath) => {
+			await Bun.write(path.join(worktreePath, "user-save.txt"), "important\n");
+			throw new DependencyPreparationTimeoutError();
+		});
+		try {
+			await expect(
+				f.owner.global(
+					"subsession.spawn",
+					{ task: "dependency race", cwd: f.cwd, worktree: { name: "dependency-race" } },
+					{ idempotencyKey: "worktree-dependency-race" },
+				),
+			).rejects.toMatchObject({ code: "terminal_uncertain" });
+			expect(f.counts.launches).toBe(0);
+			expect(await Bun.file(path.join(planned.worktreePath, "user-save.txt")).text()).toBe("important\n");
+			const store = await f.store();
+			expect(store.claims().find(claim => claim.state === "prepared")?.worktree?.worktreePath).toBe(
+				path.resolve(planned.worktreePath),
+			);
+		} finally {
+			setEnsureReusableNodeModulesForTest(undefined, undefined);
+			await f.dispose();
+		}
+	});
+
 	it.skipIf(process.platform === "win32")(
 		"does not run a configured post-checkout hook during model-triggered worktree preparation",
 		async () => {
@@ -2312,6 +2883,56 @@ describe("connection-owned parent spawn admission", () => {
 				expect(response.ok).toBe(true);
 				await expect(fs.stat(response.result.cwd)).resolves.toBeTruthy();
 				expect(await fs.stat(marker).catch(() => null)).toBeNull();
+			} finally {
+				await f.dispose();
+			}
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"does not run configured Git smudge or process filters during model-triggered worktree preparation",
+		async () => {
+			const f = await fixture("supported", false, undefined, false, true);
+			try {
+				const smudgeMarker = path.join(f.root, "smudge-filter-ran");
+				const processMarker = path.join(f.root, "process-filter-ran");
+				const run = (...args: string[]) => {
+					const result = Bun.spawnSync(["git", ...args], {
+						cwd: f.cwd,
+						stdout: "pipe",
+						stderr: "pipe",
+						env: {
+							...process.env,
+							GIT_CONFIG_NOSYSTEM: "1",
+							GIT_AUTHOR_NAME: "Test",
+							GIT_AUTHOR_EMAIL: "test@example.invalid",
+							GIT_COMMITTER_NAME: "Test",
+							GIT_COMMITTER_EMAIL: "test@example.invalid",
+						},
+					});
+					if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr.toString()}`);
+					return result.stdout.toString();
+				};
+				await Bun.write(path.join(f.cwd, ".gitattributes"), "*.txt filter=gjcsmudge\n*.proc filter=gjcprocess\n");
+				await Bun.write(path.join(f.cwd, "filtered.txt"), "raw text\n");
+				await Bun.write(path.join(f.cwd, "filtered.proc"), "raw process\n");
+				run("add", ".gitattributes", "filtered.txt", "filtered.proc");
+				run("commit", "-q", "-m", "add filtered files");
+				run("config", "filter.gjcsmudge.smudge", `cat; echo ran >> "${smudgeMarker}"`);
+				run("config", "filter.gjcsmudge.required", "true");
+				run("config", "filter.gjcprocess.process", `sh -c 'echo ran >> "${processMarker}"; exit 1'`);
+				run("config", "filter.gjcprocess.required", "true");
+				const response = (await f.owner.global(
+					"subsession.spawn",
+					{ task: "filter-safe worktree", cwd: f.cwd, worktree: true },
+					{ idempotencyKey: "worktree-filter-safe" },
+				)) as { ok: true; result: { cwd: string } };
+				expect(response.ok).toBe(true);
+				await expect(fs.stat(response.result.cwd)).resolves.toBeTruthy();
+				expect(await fs.stat(smudgeMarker).catch(() => null)).toBeNull();
+				expect(await fs.stat(processMarker).catch(() => null)).toBeNull();
+				expect(await Bun.file(path.join(response.result.cwd, "filtered.txt")).text()).toBe("raw text\n");
+				expect(await Bun.file(path.join(response.result.cwd, "filtered.proc")).text()).toBe("raw process\n");
 			} finally {
 				await f.dispose();
 			}

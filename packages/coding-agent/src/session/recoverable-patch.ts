@@ -32,6 +32,7 @@ import { applyOwnerOnlyPathSecurity, verifyOwnerOnlyPathSecurity } from "@gajae-
 import type { ProjectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { trustedCoordinatorEnv } from "../gjc-runtime/sidecar-bootstrap-env";
+import { hostGitRefusal } from "../tools/workspace-confine";
 import { gitVersionAtLeastInertRead, inertGitExecutable, inertSpawnEnv } from "../utils/git";
 
 const GIT_NULL_PATH = process.platform === "win32" ? "NUL" : "/dev/null";
@@ -187,8 +188,12 @@ let pinnedGitSupportsInertRead: boolean | undefined;
  * versions ignore the inert-read config overrides and a configured clean or
  * process filter on a tracked file could execute. Mirrors the shared async
  * inert-read preflight in utils/git.ts against the same pinned executable.
+ * No recovery Git runs in a confined root either: its hooks, which these overrides
+ * leave on, are the model's to write ({@link hostGitRefusal}).
  */
-function assertInertReadGit(): void {
+function assertInertReadGit(workspace: string): void {
+	const refusal = hostGitRefusal(workspace);
+	if (refusal) throw new Error(refusal);
 	if (pinnedGitSupportsInertRead === undefined) {
 		const output = execFileSync(resolveTrustedGit().binary, ["--version"], {
 			env: trustedGitEnv({
@@ -205,7 +210,7 @@ function assertInertReadGit(): void {
 }
 
 function git(workspace: string, args: string[], env?: Record<string, string | undefined>): string {
-	assertInertReadGit();
+	assertInertReadGit(workspace);
 	return execFileSync(resolveTrustedGit().binary, [...NEUTRAL_GIT_CONFIG_ARGS, ...args], {
 		env: trustedGitEnv(env),
 		cwd: workspace,
@@ -220,7 +225,7 @@ function sha256(input: string | Buffer): string {
 }
 
 function gitBuffer(workspace: string, args: string[], env?: Record<string, string | undefined>): Buffer {
-	assertInertReadGit();
+	assertInertReadGit(workspace);
 	return execFileSync(resolveTrustedGit().binary, [...NEUTRAL_GIT_CONFIG_ARGS, ...args], {
 		env: trustedGitEnv(env),
 		cwd: workspace,

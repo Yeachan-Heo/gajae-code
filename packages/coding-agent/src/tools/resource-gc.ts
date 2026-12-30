@@ -22,7 +22,7 @@ import { computeMemoryGuardDomain } from "../runtime/memory-domain";
 import { chooseMemoryGuardAction, MemoryGuardHost, resolveMemoryGuardPolicy } from "../runtime/memory-guard";
 import type { MemoryGuardPolicy } from "../runtime/memory-guard-contract";
 import { resolveEffectiveMemoryLimit } from "../runtime/memory-limit";
-import { listTabsForGc, releaseTabIfGcEligible, type TabGcSnapshot } from "./browser/tab-supervisor";
+import { listTabsForGcIfLoaded, releaseTabIfGcEligibleIfLoaded, type TabGcSnapshot } from "./browser/owner-cleanup";
 import { cleanupStaleScreenshotFallbackDirs, hasCreatedScreenshotFallbackDir } from "./computer-gc";
 
 /**
@@ -87,8 +87,28 @@ export interface ResourceGcDeps {
 	screenshotArmed: () => boolean;
 }
 
+const memoryPressureCacheClearers = new Set<() => void>();
+
+/**
+ * Register a best-effort cache clearer invoked before GC under memory pressure
+ * (e.g. TUI markdown/highlight/GIF LRU caches). Returns an idempotent unregister hook.
+ */
+export function registerMemoryPressureCacheClearer(clearer: () => void): () => void {
+	memoryPressureCacheClearers.add(clearer);
+	return () => {
+		memoryPressureCacheClearers.delete(clearer);
+	};
+}
+
 /** Request collection without synchronously stopping the main event loop. */
 export function requestMemoryPressureGc(): void {
+	for (const clearer of [...memoryPressureCacheClearers]) {
+		try {
+			clearer();
+		} catch {
+			// Best-effort cache shedding must not block memory-pressure GC.
+		}
+	}
 	Bun.gc(false);
 }
 
@@ -99,8 +119,8 @@ const defaultDeps: ResourceGcDeps = {
 	memorySnapshot: () => sampleMemoryPressure(),
 	runGc: requestMemoryPressureGc,
 	logWarn: (msg, meta) => logger.warn(msg, meta),
-	listTabs: () => listTabsForGc(),
-	releaseTab: (name, policy) => releaseTabIfGcEligible(name, policy),
+	listTabs: () => listTabsForGcIfLoaded(),
+	releaseTab: (name, policy) => releaseTabIfGcEligibleIfLoaded(name, policy),
 	cleanupScreenshots: opts => cleanupStaleScreenshotFallbackDirs(opts),
 	screenshotArmed: () => hasCreatedScreenshotFallbackDir(),
 };

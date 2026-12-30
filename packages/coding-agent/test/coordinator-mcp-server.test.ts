@@ -71,10 +71,11 @@ import {
 	startFixtureBrokerWithLeaseForTest,
 } from "../src/sdk/broker/ensure";
 import type { SessionIndex } from "../src/sdk/broker/session-index";
-import { UnsupportedStateVersionError } from "../src/sdk/broker/state-version";
+import { SESSION_INDEX_EVENT_VERSION, UnsupportedStateVersionError } from "../src/sdk/broker/state-version";
 import { SdkClient, SdkClientError } from "../src/sdk/client/client";
 import { resolveSdkHostModel, type SdkHostModelRegistryLoader } from "../src/sdk/host/model-pin";
 import { type SessionRouterClient, SessionRouterError } from "../src/sdk/router";
+import { MODEL_UNAVAILABLE_CODE, MODEL_UNAVAILABLE_RECOVERY_MESSAGE } from "../src/setup/model-onboarding-guidance";
 import { writeDurableCoordinatorSession } from "./helpers/coordinator-session-fixture";
 import { installExactIdentityNatives } from "./helpers/exact-identity-natives";
 import {
@@ -302,9 +303,11 @@ function testBrokerDiscovery(): BrokerDiscovery {
 		version: 1,
 		protocolVersion: 3,
 		packageGeneration: packageJson.version,
+		sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
 		acpParentEnrollment: 1,
+		subsessions: 1,
 		ownerId: "test-owner",
 		pid: process.pid,
 		incarnation: brokerProcessIncarnation(process.pid) ?? "test-incarnation",
@@ -649,9 +652,11 @@ async function createSdkControlServer(
 		version: 1,
 		protocolVersion: 3,
 		packageGeneration: packageJson.version,
+		sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
 		acpParentEnrollment: 1,
+		subsessions: 1,
 		ownerId: "test",
 		pid: process.pid,
 		incarnation: brokerProcessIncarnation(process.pid) ?? "test-incarnation",
@@ -974,6 +979,34 @@ describe("Coordinator MCP canonical SDK controls", () => {
 			allow_mutation: true,
 		});
 		expect(response).toMatchObject({ ok: false, error: { code: "unavailable", admitted: false } });
+		expect(controls.filter(control => control.operation === "turn.prompt")).toHaveLength(1);
+	}, 20_000);
+
+	it("maps a local model_unavailable refusal to fixed guidance and replays it under the same key", async () => {
+		const root = await tempRoot();
+		const controls: SdkControl[] = [];
+		const raw = "provider raw secret-token https://controller.example.test/private";
+		const server = await createSdkControlServer(root, controls, [], undefined, undefined, undefined, undefined, {
+			controlResult: control =>
+				control.operation === "turn.prompt"
+					? { ok: false, error: { code: MODEL_UNAVAILABLE_CODE, message: raw } }
+					: undefined,
+		});
+		await registerSdkSession(server, root);
+		const args = {
+			session_id: "visible-session",
+			prompt: "stale selected model",
+			idempotency_key: "model-unavailable-guidance",
+			allow_mutation: true,
+		};
+		const response = await server.callTool("gjc_coordinator_send_prompt", args);
+		expect(response).toEqual({
+			ok: false,
+			error: { code: MODEL_UNAVAILABLE_CODE, message: MODEL_UNAVAILABLE_RECOVERY_MESSAGE },
+		});
+		expect(JSON.stringify(response)).not.toContain("secret-token");
+		const replay = await server.callTool("gjc_coordinator_send_prompt", args);
+		expect(replay).toEqual(response);
 		expect(controls.filter(control => control.operation === "turn.prompt")).toHaveLength(1);
 	}, 20_000);
 

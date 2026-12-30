@@ -11,7 +11,7 @@ import {
 	resolveSdkInternalSpawnCommand,
 	sdkInternalRuntimeImageForTest,
 } from "../src/sdk/broker/runtime";
-import { SDK_STATE_VERSION } from "../src/sdk/broker/state-version";
+import { SDK_STATE_VERSION, SESSION_INDEX_EVENT_VERSION } from "../src/sdk/broker/state-version";
 
 const currentGeneration = (packageJson as { version: string }).version;
 /** Real brokers are spawned here; give them the budget the other broker suites use. */
@@ -37,6 +37,7 @@ function discoveryWithRuntime(runtime: string | undefined): BrokerDiscovery {
 		exitReceipts: 1,
 		acpParentEnrollment: 1,
 		subsessions: 1,
+		sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 		runtime,
 		ownerId: "owner-fixture",
 		pid: process.pid,

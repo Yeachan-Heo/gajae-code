@@ -33,6 +33,7 @@ import {
 	getReadOptions,
 	getUserPath,
 	loadFilesFromDir,
+	readProjectSettingsFile,
 } from "./helpers";
 
 const PROVIDER_ID = "cursor";
@@ -96,9 +97,7 @@ async function loadSettings(ctx: LoadContext): Promise<LoadResult<Settings>> {
 	]);
 
 	const userContentPromise = userPath ? readFile(userPath, getReadOptions(ctx, "user")) : Promise.resolve(null);
-	const projectContentPromise = projectPath
-		? readFile(projectPath, getReadOptions(ctx, "project"))
-		: Promise.resolve(null);
+	const projectContentPromise = projectPath ? readProjectSettingsFile(ctx, projectPath) : Promise.resolve(null);
 
 	const userContent = await userContentPromise;
 	if (userContent && userPath) {

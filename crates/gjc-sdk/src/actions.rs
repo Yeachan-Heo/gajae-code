@@ -66,7 +66,8 @@ impl std::error::Error for ActionRegistrationError {}
 #[derive(Debug, Clone)]
 struct PendingAction {
 	repliable: bool,
-	claim:     Option<Claim>,
+	claim: Option<Claim>,
+	requires_provider_human_reply: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -81,8 +82,11 @@ struct Claim {
 /// An atomically claimed reply that may be forwarded to the host exactly once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimedReply {
-	pub reply:            Reply,
-	pub reply_receipt_id: String,
+	pub reply:                Reply,
+	pub reply_receipt_id:     String,
+	/// True only when the claiming connection supplied server-verified provider
+	/// provenance for human-blocked replies.
+	pub provider_human_reply: bool,
 }
 
 /// Authenticated connection provenance retained for a claimed reply receipt.
@@ -199,7 +203,19 @@ impl ActionRegistry {
 		needed: ActionNeeded,
 		repliable: bool,
 	) -> Result<(), ActionRegistrationError> {
-		self.register(needed, None, repliable)
+		self.try_register_ask_with_provider_human_reply(needed, repliable, false)
+	}
+
+	/// Register an `ask` that may only be claimed by a connection with verified
+	/// provider human-reply provenance when `requires_provider_human_reply` is
+	/// true.
+	pub fn try_register_ask_with_provider_human_reply(
+		&mut self,
+		needed: ActionNeeded,
+		repliable: bool,
+		requires_provider_human_reply: bool,
+	) -> Result<(), ActionRegistrationError> {
+		self.register(needed, None, repliable, requires_provider_human_reply)
 	}
 
 	/// Register an ask whose wire presentation carries durable workflow-gate
@@ -235,23 +251,44 @@ impl ActionRegistry {
 		wire_discriminator: WorkflowGateWireDiscriminator,
 		repliable: bool,
 	) -> Result<(), ActionRegistrationError> {
+		self.try_register_workflow_gate_ask_with_discriminator_and_provider(
+			needed,
+			workflow_gate_id,
+			wire_discriminator,
+			repliable,
+			false,
+		)
+	}
+
+	pub(crate) fn try_register_workflow_gate_ask_with_discriminator_and_provider(
+		&mut self,
+		needed: ActionNeeded,
+		workflow_gate_id: String,
+		wire_discriminator: WorkflowGateWireDiscriminator,
+		repliable: bool,
+		requires_provider_human_reply: bool,
+	) -> Result<(), ActionRegistrationError> {
 		let identity =
 			WorkflowGateRegistrationIdentity::new(wire_discriminator, &needed, &workflow_gate_id);
 		if let Some(current) = &self.workflow_gate_registration {
 			if current == &identity {
 				if self.buffered_ask.as_ref() == Some(&needed)
-					&& self
-						.pending
-						.get(&needed.id)
-						.is_some_and(|pending| pending.repliable == repliable)
-				{
+					&& self.pending.get(&needed.id).is_some_and(|pending| {
+						pending.repliable == repliable
+							&& pending.requires_provider_human_reply == requires_provider_human_reply
+					}) {
 					return Ok(());
 				}
 			} else if current.action_id == needed.id {
 				return Err(ActionRegistrationError::CorrelatedPresentationCollision);
 			}
 		}
-		self.register(needed, Some((workflow_gate_id, identity)), repliable)
+		self.register(
+			needed,
+			Some((workflow_gate_id, identity)),
+			repliable,
+			requires_provider_human_reply,
+		)
 	}
 
 	fn register(
@@ -259,6 +296,7 @@ impl ActionRegistry {
 		needed: ActionNeeded,
 		workflow_gate: Option<(String, WorkflowGateRegistrationIdentity)>,
 		repliable: bool,
+		requires_provider_human_reply: bool,
 	) -> Result<(), ActionRegistrationError> {
 		debug_assert_eq!(needed.kind, ActionKind::Ask);
 		// Generic wire replies carry only the action id, not an epoch. Reusing an
@@ -279,9 +317,11 @@ impl ActionRegistry {
 			workflow_gate.map_or((None, None), |(id, identity)| (Some(id), Some(identity)));
 		self.workflow_gate_id = workflow_gate_id;
 		self.workflow_gate_registration = workflow_gate_registration;
-		self
-			.pending
-			.insert(needed.id, PendingAction { repliable, claim: None });
+		self.pending.insert(needed.id, PendingAction {
+			repliable,
+			claim: None,
+			requires_provider_human_reply,
+		});
 		Ok(())
 	}
 
@@ -530,6 +570,25 @@ impl ActionRegistry {
 		authorized: bool,
 		resolver_available: bool,
 	) -> ClaimOutcome {
+		self.claim_reply_with_provider(
+			reply,
+			connection_id,
+			generation,
+			authorized,
+			resolver_available,
+			false,
+		)
+	}
+
+	pub fn claim_reply_with_provider(
+		&mut self,
+		reply: &Reply,
+		connection_id: &str,
+		generation: &str,
+		authorized: bool,
+		resolver_available: bool,
+		provider_human_reply: bool,
+	) -> ClaimOutcome {
 		if !authorized {
 			return ClaimOutcome::Reject(RejectReason::Unauthorized);
 		}
@@ -551,6 +610,9 @@ impl ActionRegistry {
 		};
 		if !pending.repliable || !resolver_available {
 			return ClaimOutcome::Reject(RejectReason::ResolverUnavailable);
+		}
+		if pending.requires_provider_human_reply && !provider_human_reply {
+			return ClaimOutcome::Reject(RejectReason::Unauthorized);
 		}
 		if let Some(claim) = &pending.claim {
 			return if claim.connection_id == connection_id
@@ -577,8 +639,9 @@ impl ActionRegistry {
 			generation:    generation.to_owned(),
 		});
 		ClaimOutcome::Forward(ClaimedReply {
-			reply:            reply.clone(),
+			reply: reply.clone(),
 			reply_receipt_id: receipt_id,
+			provider_human_reply,
 		})
 	}
 
@@ -601,6 +664,32 @@ impl ActionRegistry {
 			return ClaimOutcome::Reject(RejectReason::InvalidAnswer);
 		}
 		self.claim_reply(reply, connection_id, generation, authorized, resolver_available)
+	}
+
+	pub fn claim_reply_if_delivered_with_provider(
+		&mut self,
+		delivered: Option<&ActionIdentity>,
+		reply: &Reply,
+		connection_id: &str,
+		generation: &str,
+		authorized: bool,
+		resolver_available: bool,
+		provider_human_reply: bool,
+	) -> ClaimOutcome {
+		if self
+			.controlled_identity_for(&reply.id)
+			.is_some_and(|current| delivered != Some(&current))
+		{
+			return ClaimOutcome::Reject(RejectReason::InvalidAnswer);
+		}
+		self.claim_reply_with_provider(
+			reply,
+			connection_id,
+			generation,
+			authorized,
+			resolver_available,
+			provider_human_reply,
+		)
 	}
 
 	/// Return the authenticated origin bound to a receipt, including after the
@@ -836,6 +925,24 @@ mod tests {
 		let out2 = reg2.apply_reply(&reply("a2", ReplyAnswer::Index(0)), true, false);
 		assert_eq!(out2, ReplyOutcome::Rejected(RejectReason::ResolverUnavailable));
 		assert!(reg2.is_pending("a2"));
+	}
+
+	#[test]
+	fn provider_required_claim_rejects_unproven_without_consuming_action() {
+		let mut reg = ActionRegistry::new();
+		reg.try_register_ask_with_provider_human_reply(ask("a1"), true, true)
+			.expect("register");
+		let incoming = reply("a1", ReplyAnswer::Index(0));
+		assert_eq!(
+			reg.claim_reply(&incoming, "c1", "g1", true, true),
+			ClaimOutcome::Reject(RejectReason::Unauthorized)
+		);
+		assert!(!reg.has_claim_for_action("a1"));
+		assert!(reg.is_pending("a1"));
+		match reg.claim_reply_with_provider(&incoming, "c2", "g2", true, true, true) {
+			ClaimOutcome::Forward(claim) => assert!(claim.provider_human_reply),
+			other => panic!("expected provider claim, got {other:?}"),
+		}
 	}
 
 	#[test]

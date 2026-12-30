@@ -1,4 +1,5 @@
 import { getAgentDir, getSessionsDir } from "@gajae-code/utils";
+import type { FilesystemScope } from "../session/session-confinement";
 import {
 	bindManagedCandidateDigest,
 	listManagedCandidates,
@@ -42,6 +43,8 @@ export interface LogicalSessionCandidate {
 	readonly sessionId: string;
 	readonly path: string;
 	readonly cwd: string;
+	/** Filesystem scope recorded in the transcript header; absent for an ordinary session. */
+	filesystemScope?: FilesystemScope;
 	readonly provenance: "v2" | "legacy";
 	readonly identity: Readonly<ResumeSessionIdentity>;
 	readonly migrationState: "native_v2" | "legacy_unmigrated" | "migrated_v2";
@@ -76,6 +79,7 @@ function toPublicCandidate(candidate: ManagedCandidate): LogicalSessionCandidate
 		sessionId: candidate.sessionId,
 		path: candidate.path,
 		cwd: candidate.cwd,
+		...(candidate.filesystemScope === undefined ? {} : { filesystemScope: candidate.filesystemScope }),
 		provenance: candidate.provenance,
 		identity: { ...candidate.identity },
 		migrationState: candidate.migrationState,

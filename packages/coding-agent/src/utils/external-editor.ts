@@ -6,7 +6,10 @@ import { spawn } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { $pickCredentialEnv } from "@gajae-code/utils";
+import * as timers from "node:timers/promises";
+import type { TUI } from "@gajae-code/tui";
+import { $pickCredentialEnv, logger } from "@gajae-code/utils";
+import { hostCommandCwd, WorkspaceConfinement } from "../tools/workspace-confine";
 
 /** Returns the user's preferred editor command, or undefined if not configured. */
 export function getEditorCommand(): string | undefined {
@@ -21,6 +24,55 @@ export interface OpenInEditorOptions {
 	stdio?: [number | "inherit", number | "inherit", number | "inherit"];
 	/** Keep the file's trailing newline instead of trimming it from the returned text. */
 	trimTrailingNewline?: boolean;
+}
+
+/** Read and apply the draft inside `run`: input can still arrive until suspension. */
+export async function withExternalEditor(
+	ui: Pick<TUI, "suspend" | "start" | "requestRender">,
+	run: (stdio: NonNullable<OpenInEditorOptions["stdio"]>) => Promise<void>,
+	options: { useTty?: boolean; forceRender?: boolean; onError?: (error: unknown) => void },
+): Promise<void> {
+	let tty: fs.FileHandle | undefined;
+	// Let the read that carried Ctrl-G finish first. Later keys in it still belong to the
+	// draft, and on Windows pausing stdin during delivery can stop input after resume().
+	await timers.setImmediate();
+	if (options.useTty && process.platform !== "win32") {
+		try {
+			tty = await fs.open("/dev/tty", "r+");
+		} catch {
+			// No controlling terminal: inherit the parent streams instead.
+		}
+	}
+
+	let suspended = false;
+	const failures: unknown[] = [];
+	try {
+		ui.suspend();
+		suspended = true;
+		await run(tty ? [tty.fd, tty.fd, tty.fd] : ["inherit", "inherit", "inherit"]);
+	} catch (error) {
+		failures.push(error);
+	}
+	try {
+		if (tty) await tty.close();
+	} catch (error) {
+		failures.push(error);
+	}
+	// Terminal recovery failures are fatal, not editor warnings. Never try
+	// to report a recoverable editor error through a still-stopped UI.
+	if (suspended) {
+		try {
+			ui.start();
+			ui.requestRender(options.forceRender);
+		} catch (error) {
+			if (!failures.length) throw error;
+			throw new AggregateError([...failures, error], "Failed to resume after external editing");
+		}
+	}
+	for (const error of failures) {
+		if (options.onError) options.onError(error);
+		else logger.warn("External editor handoff failed", { error: String(error) });
+	}
 }
 
 /** Remove one platform-standard trailing line terminator from editor content. */
@@ -118,6 +170,12 @@ export async function openInEditor(
 	content: string,
 	options?: OpenInEditorOptions,
 ): Promise<string | null> {
+	const confinedRoot = WorkspaceConfinement.rootContaining(process.cwd());
+	if (confinedRoot !== undefined) {
+		throw new Error(
+			`--confine refused: the external editor runs a program by name on the host, and PATH may resolve it to a file the model controls in the confined directory ${confinedRoot}. Edit without the external editor in a confined session.`,
+		);
+	}
 	const ext = options?.extension ?? ".md";
 	// Random directory plus an exclusive create: a preexisting symlink under the
 	// temp directory is not opened, and the draft is not left world-readable.
@@ -144,6 +202,8 @@ export async function openInEditor(
 		const child = spawn(editor, [...editorArgs, tmpFile], {
 			stdio,
 			shell: shouldUseExternalEditorShell(editor),
+			// Editors such as Vim with `exrc` run a configuration file from their directory.
+			cwd: hostCommandCwd(),
 		});
 		const { promise, reject, resolve } = Promise.withResolvers<number>();
 		child.once("exit", (code, signal) => resolve(code ?? (signal ? -1 : 0)));

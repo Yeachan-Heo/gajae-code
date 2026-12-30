@@ -19,6 +19,7 @@ import { SessionManager } from "@gajae-code/coding-agent/session/session-manager
 import { applyStartupModelProfiles } from "../src/main";
 import { executeAcpBuiltinSlashCommand } from "../src/slash-commands/acp-builtins";
 import type { AcpBuiltinCommandRuntime } from "../src/slash-commands/types";
+import { createMainRootStub } from "./helpers/main-root-stub";
 import { loadTestTheme } from "./helpers/test-theme";
 
 // `gjc --model openai-codex/gpt-5.5` installs a run-scoped startup override that
@@ -185,7 +186,20 @@ function openModelSelector(env: Env): ModelSelectorComponent {
 		notifyConfigChanged: vi.fn(async () => {}),
 		restoreComposer: vi.fn(),
 	};
-	new SelectorController(ctx as never).showModelSelector();
+	const context = ctx as unknown as {
+		editor: unknown;
+		editorContainer: { clear(): void; addChild(child: unknown): void; detachChild?(child: unknown): void };
+		ui: { setFocus(component: unknown): void; requestRender(): void };
+		restoreComposer?: () => void;
+		mainRoot?: unknown;
+	};
+	context.mainRoot = createMainRootStub({
+		editor: context.editor,
+		editorContainer: context.editorContainer,
+		ui: context.ui,
+		getRestoreComposer: () => context.restoreComposer,
+	});
+	new SelectorController(context as never).showModelSelector();
 	const selector = addChild.mock.calls[0]?.[0] as ModelSelectorComponent | undefined;
 	if (!selector) throw new Error("Expected the model selector to mount");
 	return selector;
@@ -243,14 +257,14 @@ function failProfileAgentOverridesInstall(env: Env): { failures: () => number } 
 	const override = env.settings.override.bind(env.settings);
 	let armed = true;
 	let failures = 0;
-	spyOn(env.settings, "override").mockImplementation(((settingPath: string, value: unknown) => {
-		if (armed && settingPath === "task.agentModelOverrides") {
+	spyOn(env.settings, "override").mockImplementation((...args) => {
+		if (armed && args[0] === "task.agentModelOverrides") {
 			armed = false;
 			failures++;
 			throw new Error("injected agent override install failure");
 		}
-		(override as (p: string, v: unknown) => void)(settingPath, value);
-	}) as typeof env.settings.override);
+		return override(...args);
+	});
 	return { failures: () => failures };
 }
 

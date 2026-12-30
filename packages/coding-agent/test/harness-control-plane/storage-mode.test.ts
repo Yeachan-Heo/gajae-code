@@ -196,6 +196,34 @@ describe("harness storage mode", () => {
 		},
 	);
 
+	it.skipIf(skipPosix || process.getuid?.() === 0)(
+		"requires a directory-entry barrier before publishing a durable dispatch intent",
+		async () => {
+			const root = await tempDir();
+			const paths = sessionPaths(root, "h-0300-durable");
+			await fs.mkdir(paths.dir, { recursive: true, mode: 0o700 });
+			await writeSessionState(root, state("h-0300-durable"));
+			const before = await fs.readFile(paths.state, "utf8");
+			await fs.chmod(paths.dir, 0o300);
+			try {
+				let failure: unknown;
+				try {
+					await writeSessionState(
+						root,
+						{ ...state("h-0300-durable"), lifecycle: "submitted" },
+						{ requireDirectorySync: true },
+					);
+				} catch (error) {
+					failure = error;
+				}
+				expect((failure as NodeJS.ErrnoException | undefined)?.code).toMatch(/^(EACCES|EPERM)$/);
+				expect(await fs.readFile(paths.state, "utf8")).toBe(before);
+			} finally {
+				await fs.chmod(paths.dir, 0o700);
+			}
+		},
+	);
+
 	it("still allows a second event append on a regular file", async () => {
 		const root = await tempDir();
 		await writeSessionState(root, state("h-append"));

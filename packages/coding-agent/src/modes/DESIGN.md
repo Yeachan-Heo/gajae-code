@@ -25,9 +25,7 @@ compaction limit, and `n` names a new role. The footer displays `Cycle:` and
 `Compaction:`; image rows explain availability-only alternatives. Each edit
 commits atomically (with a `Saving…` notice and an error notice on failure), and
 Esc cancels the current picker or name entry without changing settings.
-`/modelpreset` uses the compact hook selector for saved
-names only, without the F2 catalog or preview, and is unavailable over ACP. Tab
-opens the browser from F2. At 90 cells the assignment browser pairs a windowed
+Tab opens the browser from F2. At 90 cells the assignment browser pairs a windowed
 provider rail with search, results and selected model details. The picker
 supports Ctrl+V image-input and Ctrl+R reasoning filters, Ctrl+P pinned
 comparison, and catalog cost/context plus session tok/s details. Below that
@@ -100,8 +98,12 @@ Wide and narrow layouts both preserve per-target drafts, fold state, and
 manual/follow position across tab switches and resizes. Following shows
 `FOLLOW`; manual scrolling suspends follow, keeps the anchor when events or the
 composer arrive, and bounds new-output guidance to `New output — G to follow`
-until `G` resumes follow or `g` selects the beginning. The shared transcript
-viewer remains the single scroll owner, and Jobs session-backed Task or hosted
+until `G` resumes follow or `g` selects the beginning. The mouse wheel scrolls
+the content under the pointer by three rows: the wide Sessions preview or
+focused transcript, the visible transcript in narrow layout, the Jobs list, and
+IRC history. Wheel over the Sessions roster never scrolls its preview, and
+previewing does not change focus or selection. The shared transcript viewer
+remains the single scroll owner, and Jobs session-backed Task or hosted
 observation jobs are deduplicated into Sessions instead of appearing as Jobs
 rows. Jobs confirmation stays local and non-destructive; failure evidence
 remains visible while acknowledgement happens only on entering Jobs. IRC marks
@@ -518,8 +520,17 @@ streaming, and reflow. Pending messages, todo, and BTW therefore remain
 transcript-adjacent rather than becoming accidental fixed chrome.
 
 The transcript and Todo use the full terminal width at every breakpoint.
-IRC arrivals add a compact sender/recipient notice, not a second message body.
-Only Agent Hub’s IRC tab browses retained bodies and acknowledges unread history.
+IRC arrivals render a sender/recipient header followed by the bounded message
+body inline; the observation block is the exchange record in the main
+transcript, while Agent Hub’s IRC tab additionally browses retained bodies and
+acknowledges unread history. A successful `irc` send hides its own tool card
+only while every linked incoming/reply observation block is present in the
+same transcript for a fully delivered, non-error send; failed, partial,
+unknown-recipient, aborted, `op="list"`, pending, and missing or evicted-block
+cards stay visible. A waiting send keeps progress visible and compacts to a
+single row without repeating the body when its block is already present. The
+observation linkage is per-transcript and fail-closed, and the model-facing
+tool result is unchanged.
 
 Todo is absent when empty. Populated todos support long text, multiple phases,
 and collapsed/expanded views without overflowing the terminal.

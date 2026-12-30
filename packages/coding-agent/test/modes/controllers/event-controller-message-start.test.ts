@@ -316,10 +316,10 @@ describe("EventController IRC notices", () => {
 
 		await controller.handleEvent({ type: "irc_message", message });
 
-		expect(chatContainer.children).toHaveLength(1);
+		expect(chatContainer.children).toHaveLength(2);
 		expect(ctx.ircLedger.unreadCount).toBe(1);
 		vi.advanceTimersByTime(10_001);
-		expect(chatContainer.children).toHaveLength(1);
+		expect(chatContainer.children).toHaveLength(2);
 		expect(requestRender).toHaveBeenCalledTimes(1);
 	});
 
@@ -333,7 +333,7 @@ describe("EventController IRC notices", () => {
 		await controller.handleEvent({ type: "irc_message", message });
 
 		expect(addLiveIrcObservationToChat).toHaveBeenCalledTimes(1);
-		expect(chatContainer.children).toHaveLength(1);
+		expect(chatContainer.children).toHaveLength(2);
 		vi.advanceTimersByTime(10_000);
 		expect(ctx.ircLedger.unreadCount).toBe(1);
 	});
@@ -348,7 +348,7 @@ describe("EventController IRC notices", () => {
 		controller.dispose();
 		vi.advanceTimersByTime(10_000);
 
-		expect(chatContainer.children).toHaveLength(1);
+		expect(chatContainer.children).toHaveLength(2);
 		expect(requestRender).toHaveBeenCalledTimes(1);
 	});
 });

@@ -1,8 +1,9 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { SessionManager } from "../../src/session/session-manager";
+import { DEFAULT_ARTIFACT_MAX_BYTES } from "../../src/session/streaming-output";
 import type { ToolSession } from "../../src/tools";
 import { RenderMermaidTool } from "../../src/tools/render-mermaid";
 
@@ -30,6 +31,41 @@ function idClaims(dir: string): string[] {
 }
 
 describe("artifact path allocation for managed sessions", () => {
+	it("returns complete bounded text and rejects revocation after managed capture", async () => {
+		const session = await managedSession();
+		try {
+			const manager = session.getArtifactManager();
+			if (!manager) throw new Error("Expected a managed artifact manager");
+			const id = await session.saveArtifact("evidence", "fresh-audit");
+			if (id === undefined) throw new Error("Expected an audit record");
+			expect(await session.readArtifactText(id)).toBe("evidence");
+			expect(await session.readArtifactText("123")).toBeUndefined();
+			const original = manager.captureManagedRead.bind(manager);
+			const authorize = vi.spyOn(session, "isArtifactManagerAuthorized");
+			const capture = vi.spyOn(manager, "captureManagedRead").mockImplementationOnce(async key => {
+				const result = await original(key);
+				authorize.mockReturnValue(false);
+				return result;
+			});
+			try {
+				await expect(session.readArtifactText(id)).rejects.toThrow("no longer authorized");
+				expect(capture).toHaveBeenCalledTimes(1);
+			} finally {
+				capture.mockRestore();
+				authorize.mockRestore();
+			}
+			const full = `${"x".repeat(DEFAULT_ARTIFACT_MAX_BYTES - 1)}!`;
+			const exact = await session.saveArtifact(full, "fresh-audit");
+			if (exact === undefined) throw new Error("Expected an artifact at the size limit");
+			expect((await session.readArtifactText(exact))?.at(-1)).toBe("!");
+			const oversized = await manager.save(`${full}x`, "fresh-audit", { maxBytes: DEFAULT_ARTIFACT_MAX_BYTES + 1 });
+			await expect(session.readArtifactText(oversized)).rejects.toThrow("artifact_capacity_exceeded");
+		} finally {
+			await session.close();
+		}
+		await expect(session.readArtifactText("0")).rejects.toThrow("closing");
+	});
+
 	it("reserves no artifact id when no writable path can be returned", async () => {
 		const session = await managedSession();
 		try {

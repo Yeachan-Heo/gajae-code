@@ -57,13 +57,12 @@ describe("application keybinding domains", () => {
 		for (const action of APP_ACTION_METADATA) expect(table).toContain(`\`${action.id}\``);
 	});
 
-	it("gates exactly the six documented navigation ids", () => {
+	it("gates exactly the five documented navigation ids", () => {
 		// Literal contract: deriving this from the production list would let an
 		// accidentally removed id slip through unnoticed.
 		const expected: readonly AppKeybinding[] = [
 			"app.message.sendNow",
 			"app.queue.togglePane",
-			"app.session.dashboard",
 			"app.transcript.browse",
 			"app.transcript.nextTurn",
 			"app.transcript.prevTurn",

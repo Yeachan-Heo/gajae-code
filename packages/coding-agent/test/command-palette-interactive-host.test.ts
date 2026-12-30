@@ -475,23 +475,23 @@ describe("command palette InteractiveMode host", () => {
 		editor.setText("preserve this action draft");
 		editor.handleInput("\u001b[D");
 		const cursor = editor.getCursor();
-		const failure = new Error("dashboard action failed");
-		vi.spyOn(host.mode, "showSessionsDashboard").mockImplementation(() => {
+		const failure = new Error("resume action failed");
+		vi.spyOn(host.mode, "showSessionSelector").mockImplementation(() => {
 			throw failure;
 		});
 		const showError = vi.spyOn(host.mode, "showError");
 
 		const palette = await openPalette(host);
-		expect(palette.getEntries().some(entry => entry.id === "action:app.session.dashboard")).toBe(true);
-		select(palette, "sessions dashboard");
-		await waitFor(() => showError.mock.calls.length === 1, "the dashboard action error");
+		expect(palette.getEntries().some(entry => entry.id === "action:app.session.resume")).toBe(true);
+		select(palette, "resume session");
+		await waitFor(() => showError.mock.calls.length === 1, "the resume action error");
 
 		expect(host.mode.editor).toBe(editor);
 		expect(editor.getText()).toBe("preserve this action draft");
 		expect(editor.getCursor()).toEqual(cursor);
 		expect(host.mode.editorContainer.children).toEqual([editor]);
 		expect(host.focus).toHaveBeenLastCalledWith(editor);
-		expect(showError).toHaveBeenCalledWith(expect.stringContaining("dashboard action failed"));
+		expect(showError).toHaveBeenCalledWith(expect.stringContaining("resume action failed"));
 	});
 
 	it("allows a draft palette and blocks overlapping palette commands without leaking a modal", async () => {

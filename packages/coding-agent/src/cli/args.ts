@@ -2,11 +2,11 @@
  * CLI argument parsing
  */
 import * as path from "node:path";
-import { ThinkingLevel } from "@gajae-code/agent-core";
+import { ThinkingLevel } from "@gajae-code/agent-core/thinking";
 import { $pickenv, logger } from "@gajae-code/utils";
 import { CliParseError } from "@gajae-code/utils/cli";
 import { parseThinkingLevel } from "../thinking";
-import { BUILTIN_TOOLS } from "../tools";
+import { BUILTIN_TOOL_NAME_SET, BUILTIN_TOOL_NAMES } from "../tools/builtin-tool-names";
 import type { ConfineNetworkMode } from "../tools/confine-sandbox";
 import {
 	type ConsumerLaunchFlagName,
@@ -320,6 +320,7 @@ export function parseArgs(args: string[], authority: ParseArgsAuthority = "local
 			if (hasInlineValue) throw new CliParseError("--allow-persisted-children does not accept a value");
 			result.allowPersistedChildren = true;
 		} else if (arg === "--confine") {
+			if (hasInlineValue) throw new CliParseError("--confine takes no value");
 			result.confine = true;
 		} else if (arg === "--confine-network") {
 			const mode = takeFlagValue(args, i++, "--confine-network");
@@ -368,12 +369,12 @@ export function parseArgs(args: string[], authority: ParseArgsAuthority = "local
 				.filter(Boolean);
 			const validTools: string[] = [];
 			for (const name of toolNames) {
-				if (name in BUILTIN_TOOLS) {
+				if (BUILTIN_TOOL_NAME_SET.has(name)) {
 					validTools.push(name);
 				} else {
 					logger.warn("Unknown tool passed to --tools", {
 						tool: name,
-						validTools: Object.keys(BUILTIN_TOOLS),
+						validTools: [...BUILTIN_TOOL_NAMES],
 					});
 				}
 			}

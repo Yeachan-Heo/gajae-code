@@ -1,5 +1,23 @@
-import { dlopen, FFIType, ptr } from "bun:ffi";
+import * as BunFfi from "bun:ffi";
 import { readFileSync } from "node:fs";
+
+interface DarwinLibSystemHandle {
+	readonly symbols: {
+		getenv(name: Buffer): { toString(): string } | null | undefined;
+	};
+}
+
+let darwinLibSystem: DarwinLibSystemHandle | undefined;
+
+function getDarwinLibSystem(): DarwinLibSystemHandle {
+	if (!darwinLibSystem) {
+		const { dlopen, FFIType } = BunFfi;
+		darwinLibSystem = dlopen("/usr/lib/libSystem.B.dylib", {
+			getenv: { args: [FFIType.cstring], returns: FFIType.cstring },
+		}) as DarwinLibSystemHandle;
+	}
+	return darwinLibSystem;
+}
 
 /**
  * This process's environment as it started, where Bun loaded no `.env` file into it: in a compiled
@@ -36,14 +54,9 @@ export function exportedEnvValue(name: string): string | undefined | null {
 			return linuxEntries.find(entry => entry.startsWith(`${name}=`))?.slice(name.length + 1);
 		}
 		if (process.platform === "darwin") {
-			const system = dlopen("/usr/lib/libSystem.B.dylib", {
-				getenv: { args: [FFIType.cstring], returns: FFIType.cstring },
-			});
-			try {
-				return system.symbols.getenv(Buffer.from(`${name}\0`))?.toString();
-			} finally {
-				system.close();
-			}
+			return getDarwinLibSystem()
+				.symbols.getenv(Buffer.from(`${name}\0`))
+				?.toString();
 		}
 		if (process.platform === "win32" && startupEnv === undefined) return windowsStartupEnvValue(name);
 	} catch {
@@ -65,6 +78,7 @@ export function exportedEnvValue(name: string): string | undefined | null {
  */
 function windowsStartupEnvValue(name: string): string | undefined | null {
 	try {
+		const { dlopen, ptr } = BunFfi;
 		const kernel32 = dlopen("kernel32.dll", {
 			GetEnvironmentVariableW: { args: ["ptr", "ptr", "u32"], returns: "u32" },
 			GetLastError: { args: [], returns: "u32" },

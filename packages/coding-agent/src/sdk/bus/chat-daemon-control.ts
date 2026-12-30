@@ -29,6 +29,7 @@ import { resolveGjcRuntimeSpawnInfo } from "../../daemon/runtime";
 import { isProcessIncarnation, processIncarnation } from "../broker/process-incarnation";
 import { CHAT_DAEMON_DIRECTORY, CHAT_DAEMON_FILES, canonicalServiceRootDigest } from "../service-artifact-paths";
 import { getNotificationConfig, isDiscordComplete, isProviderEffectivelyEnabled, isSlackComplete } from "./config";
+import { isDaemonStartupFenced } from "./daemon-recovery-fence";
 import { withDaemonStartupExclusion } from "./daemon-startup-exclusion";
 import { type DoctorDaemonControlRequest, isDoctorDaemonControlRequest } from "./doctor-daemon-restart";
 
@@ -149,14 +150,41 @@ export type ChatDaemonAction = "stop" | "reload";
  * Discord generation 96 / Slack generation 103 negotiate gate-responder and replay
  * capabilities on Router session attachments, so a pre-upgrade owner cannot retain the
  * earlier attachment contract.
- * Discord generation 97 / Slack generation 104 pass those negotiated attachment
- * capabilities to custom router clients as well as the default SDK client.
- * Discord generation 98 / Slack generation 105 gate the execution-approval
- * responder capability on Secure Local authority.
+ * Discord generation 97 / Slack generation 104 retire owners that ignore session opt-outs and pass those negotiated attachment
+ * capabilities to custom router clients as well as the default SDK client, and
+ * negotiate the provider human-reply capability so human-blocked asks only accept
+ * provider-verified chat replies.
+ * Discord generation 98 / Slack generation 105 enforce notification opt-out consent at
+ * delivery, permit configless stop of unconfigured daemons, and replace the client-advertised
+ * capability with a connection-bound provider credential attestation verified by
+ * the session server.
+ * Discord generation 99 / Slack generation 106 were independently assigned by the
+ * opt-out lifecycle and provider human-reply lineages; generation 100 / Slack 107 is
+ * the first merged fence carrying both contracts.
+ * Discord generation 101 treats typed connection-failure codes as definite
+ * pre-send SDK failures so an unreachable owner endpoint is not misclassified as
+ * ambiguous delivery, while Slack generation 108 re-fences the notification opt-out
+ * lifecycle declarations after the merged branch converged on generation 100 / 107.
+ * Discord generation 102 / Slack generation 108 keep SessionRouter notification
+ * timeout budgets monotonic across provider-wait pauses and re-attachment.
+ * Discord generation 103 / Slack generation 109 re-fence the merged notification
+ * opt-out lifecycle and slow-frame/idle re-attach contracts.
+ * Discord generation 104 / Slack generation 110 were assigned independently on dev
+ * while the opt-out lifecycle lineage carried generation 103 / Slack 109.
+ * Discord generation 105 / Slack generation 111 re-fence the notification opt-out
+ * lifecycle and slow-frame/idle re-attach contracts after merging dev generations
+ * 104 / 110.
+ * Discord generation 106 / Slack generation 112 were assigned independently on dev
+ * while the opt-out lifecycle lineage carried generation 105 / Slack 111.
+ * Discord generation 107 / Slack generation 113 re-fence the notification opt-out
+ * lifecycle and slow-frame/idle re-attach contracts after merging dev generations
+ * 106 / 112.
+ * Discord generation 108 / Slack generation 114 carry the Secure Local authority
+ * gate on attached-session Router execution-approval responder negotiation.
  */
 export const CHAT_DAEMON_GENERATIONS: Readonly<Record<ChatDaemonKind, number>> = {
-	discord: 99,
-	slack: 106,
+	discord: 108,
+	slack: 114,
 };
 
 export function chatDaemonGeneration(kind: ChatDaemonKind): number {
@@ -645,7 +673,7 @@ export class ChatDaemonController implements BuiltInDaemonController {
 		};
 	}
 	async stop(opts: DaemonOperationOptions = {}): Promise<DaemonOperationResult> {
-		return await this.operate("stop", opts);
+		return await withDaemonStartupExclusion(this.settings.getAgentDir(), this.kind, () => this.operate("stop", opts));
 	}
 	async reload(opts: DaemonOperationOptions = {}): Promise<DaemonOperationResult> {
 		return await this.operate("reload", opts);
@@ -654,6 +682,8 @@ export class ChatDaemonController implements BuiltInDaemonController {
 		if (!this.effectivelyEnabled()) return "disabled";
 		const identity = this.identity();
 		if (!identity) return "disabled";
+		if (await isDaemonStartupFenced(this.settings.getAgentDir()))
+			throw new Error(`${this.kind} daemon startup is fenced while a pending notification recovery is active`);
 		const existing = await readChatDaemonState(this.settings.getAgentDir(), this.kind);
 		const classification = this.classify(existing, identity);
 		if (classification === "malformed" || classification === "unauthorized")
@@ -682,7 +712,17 @@ export class ChatDaemonController implements BuiltInDaemonController {
 	private async operate(action: ChatDaemonAction, opts: DaemonOperationOptions): Promise<DaemonOperationResult> {
 		const before = await this.status();
 		const warnings = before.runtime.warning ? [before.runtime.warning] : [];
-		if (!before.configured)
+		if (action === "reload" && (await isDaemonStartupFenced(this.settings.getAgentDir())))
+			return this.result(
+				action,
+				false,
+				`${this.kind} daemon startup is fenced while a pending notification recovery is active`,
+				before,
+				before,
+				warnings,
+			);
+		const configlessStop = !before.configured && action === "stop";
+		if (!before.configured && !configlessStop)
 			return this.result(action, false, `${this.kind} notifications are not configured`, before, before, warnings);
 		if (action === "reload" && !this.effectivelyEnabled() && !opts.allowDisabledNoop) {
 			return this.result(action, false, `${this.kind} notifications are not enabled`, before, before, warnings);
@@ -697,25 +737,28 @@ export class ChatDaemonController implements BuiltInDaemonController {
 				warnings,
 			);
 		const state = await readChatDaemonState(this.settings.getAgentDir(), this.kind);
-		const classification = this.classify(state, this.identity());
-		if (classification === "newer")
-			return this.result(
-				action,
-				false,
-				`${this.kind} daemon is newer than this controller; upgrade this controller before ${action}`,
-				before,
-				before,
-				warnings,
-			);
-		if (classification === "malformed" || classification === "unauthorized")
-			return this.result(
-				action,
-				false,
-				`${this.kind} daemon ownership changed; refusing to signal`,
-				before,
-				await this.status(),
-				warnings,
-			);
+		const identity = this.identity();
+		const classification = this.classify(state, identity);
+		if (!configlessStop) {
+			if (classification === "newer")
+				return this.result(
+					action,
+					false,
+					`${this.kind} daemon is newer than this controller; upgrade this controller before ${action}`,
+					before,
+					before,
+					warnings,
+				);
+			if (classification === "malformed" || classification === "unauthorized")
+				return this.result(
+					action,
+					false,
+					`${this.kind} daemon ownership changed; refusing to signal`,
+					before,
+					await this.status(),
+					warnings,
+				);
+		}
 		if (!state || !this.isSignalableMatchingOwner(state)) {
 			if (action === "stop") {
 				if (state && this.isAmbiguouslyLiveState(state))
@@ -745,7 +788,7 @@ export class ChatDaemonController implements BuiltInDaemonController {
 				warnings,
 			);
 		}
-		if (state.identity !== this.identity() || !this.ownsCapturedState(state, before))
+		if (!configlessStop && (state.identity !== identity || !this.ownsCapturedState(state, before)))
 			return this.result(
 				action,
 				false,
@@ -764,10 +807,11 @@ export class ChatDaemonController implements BuiltInDaemonController {
 			incarnation: state.incarnation,
 			createdAt: Date.now(),
 		});
-		if (!(await this.signalIfOwner(state, "SIGTERM"))) return this.ownerChanged(action, requestId, before, warnings);
+		if (!(await this.signalIfOwner(state, "SIGTERM", !configlessStop)))
+			return this.ownerChanged(action, requestId, before, warnings);
 		let dead = await this.waitForDeath(state.pid, opts.gracefulTimeoutMs ?? DEFAULT_GRACEFUL_TIMEOUT_MS);
 		if (!dead && opts.force) {
-			if (!(await this.signalIfOwner(state, "SIGKILL")))
+			if (!(await this.signalIfOwner(state, "SIGKILL", !configlessStop)))
 				return this.ownerChanged(action, requestId, before, warnings);
 			dead = await this.waitForDeath(state.pid, opts.killTimeoutMs ?? DEFAULT_KILL_TIMEOUT_MS);
 		}
@@ -910,19 +954,23 @@ export class ChatDaemonController implements BuiltInDaemonController {
 			this.isSignalableMatchingOwner(state)
 		);
 	}
-	private async signalIfOwner(state: ChatDaemonState, signal: NodeJS.Signals): Promise<boolean> {
+	private async signalIfOwner(
+		state: ChatDaemonState,
+		signal: NodeJS.Signals,
+		requireConfiguredIdentity = true,
+	): Promise<boolean> {
 		const current = await readChatDaemonState(this.settings.getAgentDir(), this.kind);
 		const identity = this.identity();
 		const classification = this.classify(current, identity);
 		if (
-			!identity ||
 			!current ||
 			current.ownerId !== state.ownerId ||
 			current.pid !== state.pid ||
 			current.identity !== state.identity ||
 			current.incarnation !== state.incarnation ||
 			current.generation !== state.generation ||
-			(classification !== "compatible" && classification !== "replaceable") ||
+			(requireConfiguredIdentity &&
+				(!identity || (classification !== "compatible" && classification !== "replaceable"))) ||
 			!this.isSignalableMatchingOwner(current)
 		)
 			return false;
@@ -975,6 +1023,7 @@ export class ChatDaemonController implements BuiltInDaemonController {
 		if (!this.effectivelyEnabled()) return false;
 		const identity = this.identity();
 		if (!identity) return false;
+		if (await isDaemonStartupFenced(this.settings.getAgentDir())) return false;
 		const paths = chatDaemonPaths(this.settings.getAgentDir(), this.kind);
 		await fs.promises.mkdir(paths.dir, { recursive: true, mode: 0o700 });
 		const existing = await readChatDaemonState(this.settings.getAgentDir(), this.kind);
@@ -1065,6 +1114,7 @@ export interface AcquireChatDaemonOwnershipInput {
  * of a non-reentrant lock.
  */
 async function acquireChatDaemonOwnershipLocked(input: AcquireChatDaemonOwnershipInput): Promise<boolean> {
+	if (await isDaemonStartupFenced(input.agentDir)) return false;
 	const paths = chatDaemonPaths(input.agentDir, input.kind);
 	const pid = input.pid ?? process.pid;
 	const probe: ChatDaemonOwnershipProbe = {
@@ -1134,6 +1184,7 @@ async function acquireChatDaemonOwnershipLocked(input: AcquireChatDaemonOwnershi
  * a nested reacquisition of itself.
  */
 export async function acquireChatDaemonOwnership(input: AcquireChatDaemonOwnershipInput): Promise<boolean> {
+	if (await isDaemonStartupFenced(input.agentDir)) return false;
 	return await withDaemonStartupExclusion(input.agentDir, input.kind, () => acquireChatDaemonOwnershipLocked(input));
 }
 

@@ -8,6 +8,11 @@
 		"lastChangelogVersion": {
 			"type": "string"
 		},
+		"legacyFallbackTails": {
+			"type": "object",
+			"additionalProperties": true,
+			"default": {}
+		},
 		"auth": {
 			"type": "object",
 			"properties": {
@@ -2762,7 +2767,10 @@
 						"specstream",
 						"sofya",
 						"contextdev",
-						"tinyfish"
+						"tinyfish",
+						"searchapi",
+						"serpapi",
+						"webrouter"
 					],
 					"default": "auto"
 				},
@@ -2792,7 +2800,10 @@
 							"specstream",
 							"sofya",
 							"contextdev",
-							"tinyfish"
+							"tinyfish",
+							"searchapi",
+							"serpapi",
+							"webrouter"
 						]
 					},
 					"description": "Ordered fallback web search providers after the active model native provider",
@@ -3258,7 +3269,10 @@
 						"specstream",
 						"sofya",
 						"contextdev",
-						"tinyfish"
+						"tinyfish",
+						"searchapi",
+						"serpapi",
+						"webrouter"
 					],
 					"description": "Provider for web search tool",
 					"default": "auto"

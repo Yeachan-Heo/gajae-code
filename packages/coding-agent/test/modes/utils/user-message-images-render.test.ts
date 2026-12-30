@@ -12,6 +12,7 @@ const photo = { type: "image" as const, mimeType: "image/jpeg", data: "blob:sha2
 function renderUser(
 	content: Exclude<UserMessage["content"], string>,
 	role: "user" | "developer" = "user",
+	audioAttachments?: UserMessage["audioAttachments"],
 ): { rendered: string; history: string[] } {
 	const chatContainer = new Container();
 	const history: string[] = [];
@@ -23,11 +24,22 @@ function renderUser(
 		editor: { addToHistory: (text: string) => history.push(text) },
 		getUserMessageText: (message: Message) => helpers.getUserMessageText(message),
 	} as unknown as InteractiveModeContext);
-	helpers.addMessageToChat({ role, content, timestamp: Date.now() }, { populateHistory: true });
+	helpers.addMessageToChat(
+		{ role, content, timestamp: Date.now(), ...(audioAttachments ? { audioAttachments } : {}) },
+		{ populateHistory: true },
+	);
 	return { rendered: Bun.stripANSI(chatContainer.render(120).join("\n")), history };
 }
 
 describe("user message images in the transcript", () => {
+	it("renders a bounded waveform without the recording or marker in editor history", () => {
+		const { rendered, history } = renderUser([{ type: "text", text: "Listen" }], "user", [
+			{ audio_url: "data:audio/wav;base64,QUJD", durationSeconds: 2.5, waveform: [0, 1, 0] },
+		]);
+		expect(rendered).toContain("[audio: audio/wav, 2.5s, ▁█▁]");
+		expect(rendered).not.toMatch(/base64|QUJD/);
+		expect(history).toEqual(["Listen"]);
+	});
 	it("marks an image a remote client attached without naming it in the text", () => {
 		const { rendered, history } = renderUser([{ type: "text", text: "is this visible?" }, photo]);
 

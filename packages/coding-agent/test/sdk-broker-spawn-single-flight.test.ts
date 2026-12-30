@@ -1475,6 +1475,7 @@ it("shared agent roots recover dead locks across config profiles despite a retai
 			filtersSessionEnv: 1,
 			filtersEmbeddedLaunchEnv: 1,
 			acpParentEnrollment: 1,
+			subsessions: 1,
 			ownerId: "dead-broker",
 			pid: deadPid,
 			incarnation: `dead:${deadPid}`,

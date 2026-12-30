@@ -405,6 +405,57 @@ describe("provider diagnostic across SDK reconciliation boundaries", () => {
 		});
 	});
 
+	test("preserves authenticated local refusal classification through durable terminal normalization", async () => {
+		const authenticated = failedPromptOutcome({
+			code: "prompt_failed",
+			provenance: "agent_failed",
+			providerCode: "model_unavailable",
+			localRefusal: true,
+			evidence: {},
+		});
+		const unauthenticated = failedPromptOutcome({
+			code: "prompt_failed",
+			provenance: "agent_failed",
+			providerCode: "model_unavailable",
+			evidence: {},
+		});
+		await withTempSession(async sessionFile => {
+			const store = createReconciliationStore({ sessionFile, sessionId: "refusal", now: () => 1_000 });
+			const reconciliation = createInvocationReconciliation({ store });
+			reconciliation.admit("prompt", "ref");
+			await reconciliation.noteAccepted("prompt", correlation, "ref");
+			await reconciliation.noteTransition("prompt", correlation, { type: "agent_start" });
+			await reconciliation.noteTransition("prompt", correlation, {
+				type: "agent_end",
+				outcome: authenticated,
+			} as never);
+
+			const result = reconciliation.lookupResult("prompt", { clientRef: "ref" }) as {
+				status: string;
+				outcome?: { kind?: string; category?: string; localRefusal?: boolean };
+			};
+			expect(result.status).toBe("failed");
+			expect(result.outcome).toMatchObject({ kind: "failed", category: "agent_runtime", localRefusal: true });
+		});
+		await withTempSession(async sessionFile => {
+			const store = createReconciliationStore({ sessionFile, sessionId: "spoofed", now: () => 1_000 });
+			const reconciliation = createInvocationReconciliation({ store });
+			reconciliation.admit("prompt", "ref");
+			await reconciliation.noteAccepted("prompt", correlation, "ref");
+			await reconciliation.noteTransition("prompt", correlation, { type: "agent_start" });
+			await reconciliation.noteTransition("prompt", correlation, {
+				type: "agent_end",
+				outcome: unauthenticated,
+			} as never);
+
+			const result = reconciliation.lookupResult("prompt", { clientRef: "ref" }) as {
+				outcome?: { kind?: string; category?: string; localRefusal?: boolean };
+			};
+			expect(result.outcome).toMatchObject({ kind: "failed", category: "unknown" });
+			expect(result.outcome?.localRefusal).toBeUndefined();
+		});
+	});
+
 	test("admits a late missing-to-valid enrichment but never rewrites a settled terminal", async () => {
 		const failure = await adapterFailure(401, "authentication_error");
 		await withTempSession(async sessionFile => {

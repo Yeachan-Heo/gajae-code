@@ -6,12 +6,15 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { selectCanaryTests } from "./ci-risk-canary-manifest";
 
-const repoRoot = path.join(import.meta.dir, "..");
+// A dispatch runs the workflow revision's validator outside the candidate checkout.
+const repoRoot = Bun.env.GITHUB_EVENT_NAME === "workflow_dispatch" ? process.cwd() : path.join(import.meta.dir, "..");
 const SOURCE_SHA = /^[a-f0-9]{40}$/;
 
 export interface VirtualIntegrationInputs {
 	readonly headSha: string;
 	readonly baseSha: string;
+	readonly mergeBaseSha: string;
+	readonly planBases: readonly string[];
 	readonly baseShaOverride?: string;
 	readonly baseRunId: string;
 	readonly baseConclusion: string;
@@ -31,8 +34,15 @@ export interface AuthorityBase {
 	readonly baseConclusion: string;
 }
 
+export const GREEN_DEV_RUNS_PER_PAGE = 100;
+// GitHub caps filtered Actions run searches (branch/event/status/...) at 1,000
+// results. Once that window is exhausted, selection queries candidate commits
+// directly by head_sha so an older reachable green push is still found.
+export const GREEN_DEV_RUNS_SEARCH_LIMIT = 1000;
+
 export interface VirtualIntegrationEvidence {
-	readonly schemaVersion: 1;
+	readonly schemaVersion: 2;
+	readonly mergeBaseSha: string;
 	readonly subject: "ci-virtual-integration";
 	readonly headSha: string;
 	readonly baseSha: string;
@@ -69,24 +79,18 @@ export function parseGreenDevRuns(value: unknown): GreenDevRun[] {
 	}));
 }
 
-function requiredEnv(name: string): string {
-	const value = Bun.env[name]?.trim();
+type Environment = Readonly<Record<string, string | undefined>>;
+
+function requiredEnv(name: string, env: Environment = Bun.env): string {
+	const value = env[name]?.trim();
 	if (!value) throw virtualIntegrationError(`missing ${name}`);
 	return value;
 }
-/**
- * Select the authoritative terminal-green dev push to use as the virtual-merge
- * base. The candidate head is integrated against the newest reachable green
- * dev state, not the stale PR event base — so cross-PR regressions from
- * intervening merges are caught and a red event base never blocks a healthy
- * candidate. `ancestorsOfHead` is the commit set that `git merge-base
- * --is-ancestor` proved contains the head; green runs are newest-first.
- *
- * Fail closed unless at least one green run is a reachable ancestor. This is
- * a pure function so the selection contract is fully unit-testable.
- */
-export function selectAuthorityBase(greenRuns: readonly GreenDevRun[], ancestorsOfHead: ReadonlySet<string>): AuthorityBase {
-	if (!Array.isArray(greenRuns)) throw virtualIntegrationError("green run list unavailable");
+
+function firstReachableGreenRun(
+	greenRuns: readonly GreenDevRun[],
+	ancestorsOfHead: ReadonlySet<string>,
+): GreenDevRun | undefined {
 	for (const run of greenRuns) {
 		if (
 			run?.conclusion === "success" &&
@@ -95,11 +99,88 @@ export function selectAuthorityBase(greenRuns: readonly GreenDevRun[], ancestors
 			Number.isInteger(run.databaseId) &&
 			ancestorsOfHead.has(run.headSha)
 		) {
-			return {
-				baseSha: run.headSha,
-				baseRunId: String(run.databaseId),
-				baseConclusion: run.conclusion,
-			};
+			return run;
+		}
+	}
+	return undefined;
+}
+
+function authorityBaseFromRun(run: GreenDevRun): AuthorityBase {
+	return {
+		baseSha: run.headSha,
+		baseRunId: String(run.databaseId),
+		baseConclusion: run.conclusion,
+	};
+}
+
+/**
+ * Select the newest terminal-green dev push in the candidate's history.
+ * This authority is distinct from the fresh dev snapshot merged for PRs.
+ *
+ * Fail closed unless at least one green run is a reachable ancestor. This is
+ * a pure function so the selection contract is fully unit-testable.
+ */
+export function selectAuthorityBase(greenRuns: readonly GreenDevRun[], ancestorsOfHead: ReadonlySet<string>): AuthorityBase {
+	if (!Array.isArray(greenRuns)) throw virtualIntegrationError("green run list unavailable");
+	const run = firstReachableGreenRun(greenRuns, ancestorsOfHead);
+	if (!run) throw virtualIntegrationError("no reachable terminal-green dev push for the candidate head");
+	return authorityBaseFromRun(run);
+}
+
+export interface CommitRunLookup {
+	readonly candidateCommits: () => Promise<readonly string[]>;
+	readonly fetchCommitRuns: (headSha: string) => Promise<unknown>;
+}
+
+/**
+ * Resolve the newest terminal-green dev run by querying candidate commits
+ * directly with the workflow-runs `head_sha` filter. Candidate commits must be
+ * ordered newest-first (for example, the first-parent history of dev filtered
+ * to the candidate head's ancestors).
+ */
+export async function selectAuthorityBaseByCommit(
+	fetchCommitRuns: (headSha: string) => Promise<unknown>,
+	candidateCommits: readonly string[],
+	ancestorsOfHead: ReadonlySet<string>,
+): Promise<AuthorityBase> {
+	const requested = new Set<string>();
+	for (const headSha of candidateCommits) {
+		if (!SOURCE_SHA.test(headSha) || !ancestorsOfHead.has(headSha) || requested.has(headSha)) continue;
+		requested.add(headSha);
+		const runs = parseGreenDevRuns(await fetchCommitRuns(headSha)).filter(run => run.headSha === headSha);
+		const run = firstReachableGreenRun(runs, ancestorsOfHead);
+		if (run) return authorityBaseFromRun(run);
+	}
+	throw virtualIntegrationError("no reachable terminal-green dev push for the candidate head");
+}
+
+/**
+ * Page through newest-first filtered dev run pages until a reachable terminal
+ * green push appears. The first page is enough on the normal path; later pages
+ * are requested only when no candidate has been found yet. A short or empty
+ * page ends the search. When GitHub's 1,000-run filtered search window is
+ * exhausted and a commit lookup is supplied, selection continues by querying
+ * candidate commits directly so older reachable green pushes remain usable.
+ */
+export async function selectAuthorityBasePaged(
+	fetchPage: (page: number) => Promise<unknown>,
+	ancestorsOfHead: ReadonlySet<string>,
+	commitLookup?: CommitRunLookup,
+): Promise<AuthorityBase> {
+	let scanned = 0;
+	for (let page = 1; ; page++) {
+		const runs = parseGreenDevRuns(await fetchPage(page));
+		const run = firstReachableGreenRun(runs, ancestorsOfHead);
+		if (run) return authorityBaseFromRun(run);
+		scanned += runs.length;
+		if (runs.length < GREEN_DEV_RUNS_PER_PAGE) {
+			if (commitLookup && runs.length === 0 && scanned >= GREEN_DEV_RUNS_SEARCH_LIMIT) {
+				return selectAuthorityBaseByCommit(commitLookup.fetchCommitRuns, await commitLookup.candidateCommits(), ancestorsOfHead);
+			}
+			break;
+		}
+		if (commitLookup && scanned >= GREEN_DEV_RUNS_SEARCH_LIMIT) {
+			return selectAuthorityBaseByCommit(commitLookup.fetchCommitRuns, await commitLookup.candidateCommits(), ancestorsOfHead);
 		}
 	}
 	throw virtualIntegrationError("no reachable terminal-green dev push for the candidate head");
@@ -108,6 +189,8 @@ export function selectAuthorityBase(greenRuns: readonly GreenDevRun[], ancestors
 export function assertVirtualIntegrationInputs(inputs: VirtualIntegrationInputs): void {
 	if (typeof inputs.headSha !== "string" || !SOURCE_SHA.test(inputs.headSha)) throw virtualIntegrationError("malformed head SHA");
 	if (typeof inputs.baseSha !== "string" || !SOURCE_SHA.test(inputs.baseSha)) throw virtualIntegrationError("malformed base SHA");
+	if (!SOURCE_SHA.test(inputs.mergeBaseSha)) throw virtualIntegrationError("malformed merge base SHA");
+	if (!inputs.planBases.length || inputs.planBases.some(base => !SOURCE_SHA.test(base))) throw virtualIntegrationError("malformed plan base SHA");
 	if (inputs.checkedOutHead !== inputs.headSha) throw virtualIntegrationError("stale head");
 	if (inputs.baseReachable !== true) throw virtualIntegrationError("stale base");
 	if (inputs.baseShaOverride !== undefined && inputs.baseShaOverride !== inputs.baseSha) throw virtualIntegrationError("base override mismatch");
@@ -118,10 +201,11 @@ export function assertVirtualIntegrationInputs(inputs: VirtualIntegrationInputs)
 export function buildVirtualIntegrationEvidence(inputs: VirtualIntegrationInputs, mergeTreeSha: string, canaryTasks: readonly string[]): VirtualIntegrationEvidence {
 	if (typeof mergeTreeSha !== "string" || !SOURCE_SHA.test(mergeTreeSha)) throw virtualIntegrationError("malformed merge identity");
 	return {
-		schemaVersion: 1,
+		schemaVersion: 2,
 		subject: "ci-virtual-integration",
 		headSha: inputs.headSha,
 		baseSha: inputs.baseSha,
+		mergeBaseSha: inputs.mergeBaseSha,
 		baseRunId: inputs.baseRunId,
 		mergeTreeSha,
 		canaryTasks: [...canaryTasks],
@@ -134,6 +218,7 @@ export function canonicalVirtualIntegrationEvidence(evidence: VirtualIntegration
 		subject: evidence.subject,
 		headSha: evidence.headSha,
 		baseSha: evidence.baseSha,
+		mergeBaseSha: evidence.mergeBaseSha,
 		baseRunId: evidence.baseRunId,
 		mergeTreeSha: evidence.mergeTreeSha,
 		canaryTasks: [...evidence.canaryTasks],
@@ -148,9 +233,11 @@ export function parseCanonicalVirtualIntegrationEvidence(raw: string): VirtualIn
 		throw virtualIntegrationError("malformed evidence");
 	}
 	if (!isRecord(decoded)) throw virtualIntegrationError("malformed evidence");
-	exactKeys(decoded, ["schemaVersion", "subject", "headSha", "baseSha", "baseRunId", "mergeTreeSha", "canaryTasks"]);
+	exactKeys(decoded, ["schemaVersion", "subject", "headSha", "baseSha", "mergeBaseSha", "baseRunId", "mergeTreeSha", "canaryTasks"]);
 	if (
-		decoded.schemaVersion !== 1 ||
+		decoded.schemaVersion !== 2 ||
+		typeof decoded.mergeBaseSha !== "string" ||
+		!SOURCE_SHA.test(decoded.mergeBaseSha) ||
 		decoded.subject !== "ci-virtual-integration" ||
 		typeof decoded.headSha !== "string" ||
 		!SOURCE_SHA.test(decoded.headSha) ||
@@ -164,10 +251,11 @@ export function parseCanonicalVirtualIntegrationEvidence(raw: string): VirtualIn
 		!decoded.canaryTasks.every(task => typeof task === "string")
 	) throw virtualIntegrationError("malformed evidence");
 	const evidence: VirtualIntegrationEvidence = {
-		schemaVersion: 1,
+		schemaVersion: 2,
 		subject: "ci-virtual-integration",
 		headSha: decoded.headSha,
 		baseSha: decoded.baseSha,
+		mergeBaseSha: decoded.mergeBaseSha,
 		baseRunId: decoded.baseRunId,
 		mergeTreeSha: decoded.mergeTreeSha,
 		canaryTasks: [...decoded.canaryTasks],
@@ -176,15 +264,40 @@ export function parseCanonicalVirtualIntegrationEvidence(raw: string): VirtualIn
 	return evidence;
 }
 
-async function checkedOutHead(): Promise<string> {
-	const result = await $`git rev-parse HEAD`.cwd(repoRoot).quiet().nothrow();
-	if (result.exitCode !== 0) throw virtualIntegrationError("checked-out head unavailable");
-	return result.stdout.toString().trim();
-}
-
-async function baseIsReachable(baseSha: string): Promise<boolean> {
-	const result = await $`git rev-parse --verify origin/ci-virtual-base`.cwd(repoRoot).quiet().nothrow();
-	return result.exitCode === 0 && result.stdout.toString().trim() === baseSha;
+async function integrationInputs(repoDir: string, env: Environment): Promise<VirtualIntegrationInputs> {
+	const event = requiredEnv("GITHUB_EVENT_NAME", env);
+	if (event !== "pull_request" && event !== "workflow_dispatch") throw virtualIntegrationError("unsupported event");
+	const baseSha = requiredEnv("CI_VI_BASE_SHA", env);
+	const mergeBaseSha = requiredEnv("CI_VI_MERGE_BASE_SHA", env);
+	const planBases = event === "pull_request"
+		? [requiredEnv("CI_VI_PLAN_BASE_SHA", env), requiredEnv("CI_VI_TARGET_BASE_SHA", env)]
+		: [baseSha];
+	const baseShaOverride = env.CI_VI_BASE_SHA_OVERRIDE?.trim();
+	const head = await gitIn(repoDir, ["rev-parse", "HEAD"]);
+	const green = await gitIn(repoDir, ["rev-parse", "--verify", "refs/remotes/origin/ci-virtual-base"]);
+	const inputs = {
+		headSha: requiredEnv("CI_VI_HEAD_SHA", env),
+		baseSha,
+		mergeBaseSha,
+		planBases,
+		...(baseShaOverride ? { baseShaOverride } : {}),
+		baseRunId: requiredEnv("CI_VI_BASE_RUN_ID", env),
+		baseConclusion: requiredEnv("CI_VI_BASE_CONCLUSION", env),
+		checkedOutHead: head.stdout.trim(),
+		baseReachable: green.exitCode === 0 && green.stdout.trim() === baseSha,
+	};
+	assertVirtualIntegrationInputs(inputs);
+	if (event === "pull_request") {
+		const dev = await gitIn(repoDir, ["rev-parse", "--verify", "refs/remotes/origin/ci-virtual-dev"]);
+		if (dev.exitCode !== 0 || dev.stdout.trim() !== mergeBaseSha) throw virtualIntegrationError("stale dev snapshot");
+	} else if (mergeBaseSha !== baseSha) {
+		throw virtualIntegrationError("dispatch must merge against terminal-green base");
+	}
+	for (const tip of new Set([inputs.headSha, mergeBaseSha])) {
+		const ancestor = await gitIn(repoDir, ["merge-base", "--is-ancestor", baseSha, tip]);
+		if (ancestor.exitCode !== 0) throw virtualIntegrationError("terminal-green base is not an ancestor");
+	}
+	return inputs;
 }
 
 // Git helpers accept an explicit cwd so tests can drive real fixture repos
@@ -222,7 +335,7 @@ export async function createVirtualMergeWorktree(
 		"--no-edit",
 		headSha,
 	]);
-	if (merge.exitCode !== 0) throw virtualIntegrationError("merge conflicts with the terminal-green base");
+	if (merge.exitCode !== 0) throw virtualIntegrationError("merge conflicts with the integration snapshot");
 	const tree = await gitIn(targetDir, ["rev-parse", "HEAD^{tree}"]);
 	if (tree.exitCode !== 0) throw virtualIntegrationError("merge identity unavailable");
 	const mergeTreeSha = tree.stdout.trim();
@@ -230,18 +343,29 @@ export async function createVirtualMergeWorktree(
 	return mergeTreeSha;
 }
 
-async function virtualChangedPaths(baseSha: string, headSha: string): Promise<string[]> {
-	const result = await $`git diff --name-only ${baseSha} ${headSha}`.cwd(repoRoot).quiet().nothrow();
-	if (result.exitCode !== 0) throw virtualIntegrationError("changed paths unavailable");
-	return result.stdout
-		.toString()
-		.split(/\r?\n/)
-		.map(changedPath => changedPath.trim())
-		.filter(Boolean);
+// Mirror dev-ci.yml's native-addon hashFiles inputs. A head artifact is safe
+// only if none changed in the merge; --no-renames exposes moves out of scope.
+const NATIVE_INPUTS = [
+	"package.json", "bun.lock", "bunfig.toml", ".github/darwin-arm64/.bun-version",
+	"crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo",
+	"packages/natives/package.json", "packages/natives/scripts", "packages/natives/native/index.d.ts", "scripts/ci-build-native.ts",
+];
+
+async function mergePlan(repoDir: string, inputs: VirtualIntegrationInputs, mergeTreeSha: string) {
+	const paths = new Set<string>();
+	const ranges = [[inputs.mergeBaseSha, mergeTreeSha], ...Array.from(new Set(inputs.planBases), base => [base, inputs.headSha])];
+	for (const range of ranges) {
+		const diff = await gitIn(repoDir, ["diff", "--name-only", "--no-renames", "-z", ...range, "--"]);
+		if (diff.exitCode !== 0) throw virtualIntegrationError("changed paths unavailable");
+		for (const name of diff.stdout.split("\0")) if (name) paths.add(name);
+	}
+	const native = await gitIn(repoDir, ["diff", "--quiet", "--no-renames", inputs.headSha, mergeTreeSha, "--", ...NATIVE_INPUTS]);
+	if (native.exitCode > 1) throw virtualIntegrationError("native inputs unavailable");
+	return { canaryTasks: selectCanaryTests([...paths]), reuseNative: native.exitCode === 0 };
 }
 
-async function writeVirtualIntegrationEvidence(evidence: VirtualIntegrationEvidence): Promise<void> {
-	const target = path.join(repoRoot, ".ci-virtual-integration.json");
+async function writeVirtualIntegrationEvidence(repoDir: string, evidence: VirtualIntegrationEvidence): Promise<void> {
+	const target = path.join(repoDir, ".ci-virtual-integration.json");
 	try {
 		await fs.writeFile(target, canonicalVirtualIntegrationEvidence(evidence), { flag: "wx" });
 	} catch (error) {
@@ -284,53 +408,38 @@ export async function removeVirtualMergeWorktree(targetDir: string, repoDir = re
  */
 export async function runCanaries(options: {
 	repoDir?: string;
+	env?: Environment;
 	runner?: (testPath: string, cwd: string) => Promise<number>;
 	prepare?: (cwd: string) => Promise<void>;
 } = {}): Promise<void> {
 	const repoDir = options.repoDir ?? repoRoot;
-	const raw = await fs.readFile(path.join(repoDir, ".ci-virtual-integration.json"), "utf-8");
+	const env = options.env ?? Bun.env;
+	const inputs = await integrationInputs(repoDir, env);
+	const raw = await Bun.file(path.join(repoDir, ".ci-virtual-integration.json")).text();
 	const evidence = parseCanonicalVirtualIntegrationEvidence(raw);
 
-	const head = await gitIn(repoDir, ["rev-parse", "HEAD"]);
-	if (head.exitCode !== 0) throw virtualIntegrationError("checked-out head unavailable");
-	if (head.stdout.trim() !== evidence.headSha) throw virtualIntegrationError("evidence binding mismatch");
-	if (options.repoDir === undefined) {
-		const envBase = Bun.env.CI_VI_BASE_SHA?.trim();
-		if (envBase && envBase !== evidence.baseSha) throw virtualIntegrationError("evidence binding mismatch");
-		const envRunId = Bun.env.CI_VI_BASE_RUN_ID?.trim();
-		if (envRunId && envRunId !== evidence.baseRunId) throw virtualIntegrationError("evidence binding mismatch");
-	}
-
-	const diff = await gitIn(repoDir, ["diff", "--name-only", evidence.baseSha, evidence.headSha]);
-	if (diff.exitCode !== 0) throw virtualIntegrationError("changed paths unavailable");
-	const expected = selectCanaryTests(
-		diff.stdout
-			.split(/\r?\n/)
-			.map(changedPath => changedPath.trim())
-			.filter(Boolean),
-	);
-	if (JSON.stringify(expected) !== JSON.stringify([...evidence.canaryTasks])) {
-		throw virtualIntegrationError("canary task set mismatch");
-	}
-
-	if (expected.length === 0) {
-		console.log("virtual integration: no risk-selected canaries for this merge candidate; nothing to run.");
-		return;
-	}
+	if (
+		inputs.headSha !== evidence.headSha || inputs.baseSha !== evidence.baseSha ||
+		inputs.mergeBaseSha !== evidence.mergeBaseSha || inputs.baseRunId !== evidence.baseRunId
+	) throw virtualIntegrationError("evidence binding mismatch");
 
 	const worktree = await fs.mkdtemp(path.join(os.tmpdir(), "ci-virtual-merge-"));
 	try {
 		await materializeVirtualMerge(evidence.mergeTreeSha, path.join(worktree, "merged"), {
-			baseSha: evidence.baseSha,
+			baseSha: evidence.mergeBaseSha,
 			headSha: evidence.headSha,
 			repoDir,
 		});
+		const { canaryTasks: expected, reuseNative } = await mergePlan(repoDir, inputs, evidence.mergeTreeSha);
+		if (JSON.stringify(expected) !== JSON.stringify(evidence.canaryTasks)) throw virtualIntegrationError("canary task set mismatch");
+		if (expected.length === 0) return;
 		const mergedDir = path.join(worktree, "merged");
 		const prepare = options.prepare ?? (async (cwd: string) => {
 			const install = await $`bun install --frozen-lockfile`.cwd(cwd).quiet().nothrow();
 			if (install.exitCode !== 0) throw virtualIntegrationError("cannot install merged worktree dependencies");
-			const prebuiltNativeDir = Bun.env.CI_VI_PREBUILT_NATIVE_DIR?.trim();
-			if (prebuiltNativeDir) {
+			const prebuilt = env.CI_VI_PREBUILT_NATIVE_DIR?.trim();
+			if (reuseNative && prebuilt) {
+				const prebuiltNativeDir = path.resolve(repoDir, prebuilt);
 				const entries = await fs.readdir(prebuiltNativeDir);
 				const addons = entries.filter(entry => entry.endsWith(".node"));
 				if (addons.length === 0) throw virtualIntegrationError("prebuilt native addon directory contains no addons");
@@ -353,7 +462,7 @@ export async function runCanaries(options: {
 		const runner = options.runner ?? (async (testPath, cwd) => (await $`bun test ${testPath}`.cwd(cwd).nothrow()).exitCode);
 		for (const testPath of expected) {
 			console.log(`virtual integration canary: ${testPath}`);
-			const exitCode = await runner(testPath, mergedDir);
+			const exitCode = await runner(`./${testPath}`, mergedDir);
 			if (exitCode !== 0) throw virtualIntegrationError(`canary failed: ${testPath}`);
 		}
 		console.log(`virtual integration: ${expected.length} canary task(s) passed against the merged tree.`);
@@ -363,26 +472,35 @@ export async function runCanaries(options: {
 	}
 }
 
+async function devFirstParentCommits(ancestorsOfHead: ReadonlySet<string>): Promise<string[]> {
+	let stdout: string | undefined;
+	for (const ref of ["refs/remotes/origin/dev", "refs/heads/dev"]) {
+		const listed = await $`git rev-list --first-parent ${ref}`.cwd(repoRoot).quiet().nothrow();
+		if (listed.exitCode === 0) {
+			stdout = listed.stdout.toString();
+			break;
+		}
+	}
+	if (stdout === undefined) {
+		const fetched = await $`git fetch --no-tags origin +refs/heads/dev:refs/remotes/origin/dev`.cwd(repoRoot).quiet().nothrow();
+		if (fetched.exitCode !== 0) throw virtualIntegrationError("dev history unavailable");
+		const listed = await $`git rev-list --first-parent refs/remotes/origin/dev`.cwd(repoRoot).quiet().nothrow();
+		if (listed.exitCode !== 0) throw virtualIntegrationError("dev history unavailable");
+		stdout = listed.stdout.toString();
+	}
+	return stdout
+		.split(/\r?\n/)
+		.map(sha => sha.trim())
+		.filter(sha => SOURCE_SHA.test(sha) && ancestorsOfHead.has(sha));
+}
+
 async function selectAuthorityBaseFromEnv(): Promise<AuthorityBase> {
 	const headSha = requiredEnv("CI_VI_HEAD_SHA");
 	const repository = requiredEnv("GITHUB_REPOSITORY");
-	// Fetch full history so ancestor checks resolve for any candidate base.
-	const listResult = await $`gh api --method GET ${`repos/${repository}/actions/workflows/dev-ci.yml/runs?branch=dev&event=push&status=success&per_page=100`}`
-		.cwd(repoRoot)
-		.quiet()
-		.nothrow();
-	if (listResult.exitCode !== 0) throw virtualIntegrationError("green dev run list unavailable");
-	let greenRuns: unknown;
-	try {
-		greenRuns = JSON.parse(listResult.stdout.toString());
-	} catch {
-		throw virtualIntegrationError("green dev run list malformed");
-	}
-	const typedGreenRuns = parseGreenDevRuns(greenRuns);
-	// Build the ancestor set of the candidate head once, then let the pure
-	// selector choose the newest reachable green dev push. rev-list is exact
-	// and bounded by the commit graph, so an unrelated green SHA can never be
-	// selected as a base for history it is not part of.
+	// Build the ancestor set of the candidate head once, then let the selector
+	// choose the newest reachable green dev push. rev-list is exact and bounded
+	// by the commit graph, so an unrelated green SHA can never be selected as a
+	// base for history it is not part of.
 	const revListResult = await $`git rev-list ${headSha}`.cwd(repoRoot).quiet().nothrow();
 	if (revListResult.exitCode !== 0) throw virtualIntegrationError("ancestor set unavailable");
 	const ancestorsOfHead = new Set(
@@ -392,7 +510,26 @@ async function selectAuthorityBaseFromEnv(): Promise<AuthorityBase> {
 			.map(sha => sha.trim())
 			.filter(Boolean),
 	);
-	const authority = selectAuthorityBase(typedGreenRuns, ancestorsOfHead);
+	const fetchRunList = async (query: string): Promise<unknown> => {
+		const url = `repos/${repository}/actions/workflows/dev-ci.yml/runs?${query}`;
+		const listResult = await $`gh api --method GET ${url}`.cwd(repoRoot).quiet().nothrow();
+		if (listResult.exitCode !== 0) throw virtualIntegrationError("green dev run list unavailable");
+		try {
+			return JSON.parse(listResult.stdout.toString());
+		} catch {
+			throw virtualIntegrationError("green dev run list malformed");
+		}
+	};
+	const authority = await selectAuthorityBasePaged(
+		page =>
+			fetchRunList(`branch=dev&event=push&status=success&per_page=${GREEN_DEV_RUNS_PER_PAGE}&page=${page}`),
+		ancestorsOfHead,
+		{
+			candidateCommits: () => devFirstParentCommits(ancestorsOfHead),
+			fetchCommitRuns: headSha =>
+				fetchRunList(`head_sha=${headSha}&branch=dev&event=push&status=success&per_page=${GREEN_DEV_RUNS_PER_PAGE}&page=1`),
+		},
+	);
 	console.log(`authority_base_sha=${authority.baseSha}`);
 	console.log(`authority_base_run_id=${authority.baseRunId}`);
 	console.log(`authority_base_conclusion=${authority.baseConclusion}`);
@@ -410,35 +547,28 @@ async function main(): Promise<void> {
 		return;
 	}
 	if (args.length !== 1 || args[0] !== "--validate") throw virtualIntegrationError("expected --validate, --select-base, or --run-canaries");
-	const headSha = requiredEnv("CI_VI_HEAD_SHA");
-	const baseSha = requiredEnv("CI_VI_BASE_SHA");
-	const baseShaOverride = Bun.env.CI_VI_BASE_SHA_OVERRIDE?.trim() || undefined;
-	const baseRunId = requiredEnv("CI_VI_BASE_RUN_ID");
-	const baseConclusion = requiredEnv("CI_VI_BASE_CONCLUSION");
-	const inputs: VirtualIntegrationInputs = {
-		headSha,
-		baseSha,
-		...(baseShaOverride === undefined ? {} : { baseShaOverride }),
-		baseRunId,
-		baseConclusion,
-		checkedOutHead: await checkedOutHead(),
-		baseReachable: await baseIsReachable(baseSha),
-	};
-	assertVirtualIntegrationInputs(inputs);
+	await validateVirtualIntegration(repoRoot, Bun.env);
+}
+
+export async function validateVirtualIntegration(repoDir: string, env: Environment): Promise<void> {
+	const inputs = await integrationInputs(repoDir, env);
+	const { headSha, mergeBaseSha } = inputs;
 	const mergeScratch = await fs.mkdtemp(path.join(os.tmpdir(), "ci-virtual-merge-"));
 	const mergeDir = path.join(mergeScratch, "merged");
 	let mergeTreeSha: string;
 	try {
-		mergeTreeSha = await createVirtualMergeWorktree(baseSha, headSha, mergeDir);
+		mergeTreeSha = await createVirtualMergeWorktree(mergeBaseSha, headSha, mergeDir, repoDir);
 	} finally {
-		await removeVirtualMergeWorktree(mergeDir).catch(() => {});
+		await removeVirtualMergeWorktree(mergeDir, repoDir);
 		await fs.rm(mergeScratch, { recursive: true, force: true });
 	}
-	const changedPaths = await virtualChangedPaths(baseSha, headSha);
-	const canaryTasks = selectCanaryTests(changedPaths);
+	const { canaryTasks, reuseNative } = await mergePlan(repoDir, inputs, mergeTreeSha);
 	const evidence = buildVirtualIntegrationEvidence(inputs, mergeTreeSha, canaryTasks);
-	await writeVirtualIntegrationEvidence(evidence);
-	console.log(`virtual integration evidence: head ${headSha}; base ${baseSha}; merge tree ${mergeTreeSha}; ${canaryTasks.length} canary task(s)`);
+	await writeVirtualIntegrationEvidence(repoDir, evidence);
+	if (env.GITHUB_OUTPUT) {
+		await fs.appendFile(env.GITHUB_OUTPUT, `has_canaries=${canaryTasks.length > 0}\nmerge_tree_sha=${mergeTreeSha}\nreuse_native=${reuseNative}\n`);
+	}
+	console.log(`virtual integration evidence: head ${headSha}; green ${inputs.baseSha}; snapshot ${mergeBaseSha}; merge tree ${mergeTreeSha}; ${canaryTasks.length} canary task(s)`);
 }
 
 if (import.meta.main) {

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -28,12 +28,25 @@ import {
 } from "../src/modes/shared/agent-wire/workflow-gate-broker";
 import type { WorkflowGate } from "../src/modes/shared/agent-wire/workflow-gate-types";
 import { initTheme } from "../src/modes/theme/theme";
+import { SDK_BROKER_AUTOSTART_ENV } from "../src/sdk/broker/ensure";
 import { isCurrentWorkflowGateContinuation } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "../src/session/messages";
 import { SessionManager } from "../src/session/session-manager";
 import { getSkillActiveStatePaths, syncSkillActiveState } from "../src/skill-state/active-state";
 import { registerWorkflowGateEmitterListener } from "../src/tools/ask-answer-registry";
+
+// Sessions here start SDK hosts that register with the broker for their agent
+// dir, which autostarts a detached broker that outlives this file. Nothing here
+// uses the broker, so run in attach-only mode where registration is a logged no-op.
+const previousBrokerAutostart = process.env[SDK_BROKER_AUTOSTART_ENV];
+beforeAll(() => {
+	process.env[SDK_BROKER_AUTOSTART_ENV] = "0";
+});
+afterAll(() => {
+	if (previousBrokerAutostart === undefined) delete process.env[SDK_BROKER_AUTOSTART_ENV];
+	else process.env[SDK_BROKER_AUTOSTART_ENV] = previousBrokerAutostart;
+});
 
 function attachTerminalController(emitter: WorkflowGateEmitter): void {
 	emitter.registerGateTerminalController?.({

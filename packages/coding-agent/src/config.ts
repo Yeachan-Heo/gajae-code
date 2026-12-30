@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { CONFIG_DIR_NAME, getConfigAgentDirName, getProjectDir, getTrustedHomeDir } from "@gajae-code/utils";
-import { expandTilde } from "./tools/path-utils";
+import { expandTilde } from "./utils/expand-tilde";
 
 export * from "./config/config-file";
 

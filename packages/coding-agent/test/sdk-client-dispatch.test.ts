@@ -584,10 +584,18 @@ test("synchronous send failure rejects as unavailable without onDispatch firing"
 				},
 			},
 		);
-		await expect(failed).rejects.toMatchObject({
+		const failure = await failed.then(
+			() => undefined,
+			error => error,
+		);
+		expect(failure).toMatchObject({
 			code: "unavailable",
 			message: "SDK WebSocket send failed",
+			transport: true,
+			admitted: false,
 		});
+		expect(failure).toBeInstanceOf(SdkClientError);
+		expect((failure as SdkClientError).details).toMatchObject({ message: "EPIPE" });
 		expect(dispatched).toBe(0);
 		// A failed write is not execution-uncertain: no sent record is retained.
 		expect(socket.sent).toHaveLength(0);
@@ -1154,11 +1162,16 @@ test("a send that throws after a reentrant close keeps the reentrant settlement"
 		};
 
 		const request = client.request({ type: "control_request", operation: "turn.prompt" }, { timeoutMs: 10_000 });
-		request.catch(() => undefined);
+		const outcome = request.then(
+			() => undefined,
+			error => error,
+		);
 		await flush();
+		const failure = await outcome;
 		// Bytes may or may not have been accepted before the throw; the close
 		// already settled this request as sent-uncertain, and that stands.
-		await expect(request).rejects.toMatchObject({ code: "uncertain_after_send" });
+		expect(failure).toMatchObject({ code: "uncertain_after_send" });
+		expect((failure as SdkClientError).admitted).toBeUndefined();
 		await client.close().catch(() => undefined);
 	});
 });

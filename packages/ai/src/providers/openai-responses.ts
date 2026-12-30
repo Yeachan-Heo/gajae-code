@@ -14,6 +14,7 @@ import type {
 } from "openai/resources/responses/responses";
 import packageJson from "../../package.json" with { type: "json" };
 import { isProviderSafetyStopAdapterInvocation } from "../adapter-internals/provider-safety-stop";
+import { modelSupportsAudioInput, modelSupportsVideoRead } from "../model-thinking";
 import { IMAGE_ONLY_CHAT_MESSAGE, isImageOnlyModel } from "../models";
 import { getEnvApiKey } from "../stream";
 import {
@@ -64,8 +65,17 @@ import {
 } from "../utils/idle-iterator";
 import { resolveProviderFetch } from "../utils/loopback-transport";
 import { parseGitHubCopilotApiKey } from "../utils/oauth/github-copilot";
+import { audioInputPart, hasResponsesAudio } from "../utils/openai-responses-audio";
+import {
+	finalizeVideoInput,
+	hasResponsesVideoItems,
+	submittedVideoIds,
+	videoInputParts,
+} from "../utils/openai-responses-video";
 import { isLoopbackHostname } from "../utils/parse-bind";
+import { markLocalDispatchRefusal, wrapFetchForProviderDispatch } from "../utils/provider-dispatch";
 import { notifyProviderResponse } from "../utils/provider-response";
+import { resolveReservedToolNames } from "../utils/provider-session-helpers";
 import { callWithCopilotModelRetry } from "../utils/retry";
 import { resolveRetryBudget } from "../utils/retry-budget";
 import {
@@ -114,6 +124,7 @@ import {
 	convertResponsesAssistantMessage,
 	convertResponsesInputContent,
 	createInitialResponsesAssistantMessage,
+	hasReadVideoFileFrames,
 	isOpenAIResponsesProgressEvent,
 	normalizeResponsesToolCallIdForTransform,
 	processResponsesStream,
@@ -152,6 +163,7 @@ export function normalizeOpenAIResponsesPromptCacheKey(sessionId: string | undef
 // OpenAI Responses-specific options
 export interface OpenAIResponsesOptions extends StreamOptions {
 	reasoning?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent";
+	disableReasoning?: boolean;
 	reasoningSummary?: "auto" | "detailed" | "concise" | null;
 	serviceTier?: ServiceTier;
 	toolChoice?: ToolChoice;
@@ -370,11 +382,14 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (
 						observedDispatch = true;
 					},
 					persistentReasoning,
+					options?.onProviderDispatch,
+					error => abortTracker.abortLocally(error),
 				);
 			expectedCredentialAuthorization = expectedAuthorization;
 			const premiumRequestsTotal = copilotPremiumRequests;
 			const providerSessionState = getOpenAIResponsesProviderSessionState(model, options?.providerSessionState);
 			let { params } = buildParams(model, context, options, providerSessionState, cacheRetention, baseUrl);
+			const nativeReadVideoFrames = Array.isArray(params.input) && hasReadVideoFileFrames(params.input);
 			const replacementPayload = await options?.onPayload?.(
 				params,
 				undefined,
@@ -384,14 +399,51 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (
 			if (replacementPayload !== undefined) {
 				params = replacementPayload as typeof params;
 			}
-			options?.onPayloadObserved?.(params, undefined, options?.attemptScope, options?.signal);
+			// A payload hook can change the wire model, remove tools or replace the entire
+			// input. Recheck the actual outgoing request, not the pre-hook snapshot.
+			rejectVideoReadToolChoice(params.tool_choice);
+			const nativeTool = params.tools?.find(tool => (tool.type as string) === "video_read");
+			const nativeVideoOffered =
+				!!nativeTool &&
+				"execution" in nativeTool &&
+				nativeTool.execution === "client" &&
+				params.model === model.id &&
+				canSendVideo(model, context, baseUrl);
+			if (
+				nativeReadVideoFrames &&
+				(!nativeVideoOffered || !Array.isArray(params.input) || !hasResponsesVideoItems(params.input))
+			) {
+				throw new Error("A request hook changed the model or tools. Video frames were not sent.");
+			}
+			let videoReadOffered = false;
+			const withAudio = Array.isArray(params.input) && hasResponsesAudio(params.input);
+			if (withAudio || nativeTool || (Array.isArray(params.input) && hasResponsesVideoItems(params.input))) {
+				videoReadOffered = nativeVideoOffered;
+				if (Array.isArray(params.input))
+					params.input = finalizeVideoInput(params.input, videoReadOffered, {
+						messages: context.messages,
+						audio: params.model === "gpt-6.3-astra" && modelSupportsAudioInput(model, baseUrl),
+					});
+				videoReadOffered = videoReadOffered && Array.isArray(params.input) && hasResponsesVideoItems(params.input);
+				if (!videoReadOffered && nativeTool)
+					params.tools = params.tools?.filter(tool => (tool.type as string) !== "video_read");
+			}
+			options?.onPayloadObserved?.(
+				withAudio || videoReadOffered ? structuredCloneJSON(params) : params,
+				undefined,
+				options?.attemptScope,
+				options?.signal,
+			);
 			rawRequestDump = {
 				provider: model.provider,
 				api: output.api,
 				model: model.id,
 				method: "POST",
 				url: buildRequestUrl(requestBaseUrl, "responses", requestQuery),
-				body: params,
+				body:
+					withAudio || (Array.isArray(params.input) && hasResponsesVideoItems(params.input))
+						? { ...params, input: withAudio ? "[Audio input omitted]" : "[Video input omitted]" }
+						: params,
 			};
 			const openaiStream = await callWithCopilotModelRetry(
 				async () => {
@@ -431,7 +483,8 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (
 					registryKey: resolvedToolChoice.registryKey,
 				});
 				delete params.tool_choice;
-				if (rawRequestDump) rawRequestDump.body = params;
+				if (rawRequestDump && rawRequestDump.body !== params)
+					rawRequestDump.body = { ...params, input: "[Video input omitted]" };
 				options?.onStreamCreated?.();
 				const { data, response, request_id } = await client.responses
 					.create(params, { signal: requestSignal })
@@ -462,6 +515,8 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (
 				stream,
 				model,
 				{
+					videoReadOffered,
+					videoIds: videoReadOffered && Array.isArray(params.input) ? submittedVideoIds(params.input) : undefined,
 					onFirstToken: () => {
 						if (!firstTokenTime) firstTokenTime = Date.now();
 					},
@@ -516,6 +571,7 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (
 		} catch (error) {
 			for (const block of output.content) delete (block as { index?: number }).index;
 			const localAbortReason = abortTracker.getLocalAbortReason();
+			markLocalDispatchRefusal(output, localAbortReason);
 			const normalizedError =
 				!streamConnected && model.provider === "alibaba-token-plan" && error instanceof APIConnectionTimeoutError
 					? new FirstEventTimeoutError(OPENAI_RESPONSES_FIRST_EVENT_TIMEOUT_MESSAGE)
@@ -588,6 +644,8 @@ function createClient(
 	endpointConfiguration?: EndpointConfiguration,
 	onAuthorization?: (authorization: string | undefined) => void,
 	persistentReasoning = false,
+	onProviderDispatch?: OpenAIResponsesOptions["onProviderDispatch"],
+	onDispatchReject?: (error: Error) => void,
 ): {
 	client: OpenAI;
 	copilotPremiumRequests: number | undefined;
@@ -649,9 +707,12 @@ function createClient(
 	headers = applyOpenCodeGoSessionHeader(headers, openCodeGoSessionId);
 	const expectedAuthorization = `Bearer ${apiKey}`;
 	const resolvedBaseFetch = resolveProviderFetch(model.provider, fetchOverride);
-	const baseFetch = onAuthorization
-		? wrapFetchForAuthorizationObservation(resolvedBaseFetch, onAuthorization)
+	const dispatchFetch = onProviderDispatch
+		? wrapFetchForProviderDispatch(resolvedBaseFetch, model.api, onProviderDispatch, onDispatchReject)
 		: resolvedBaseFetch;
+	const baseFetch = onAuthorization
+		? wrapFetchForAuthorizationObservation(dispatchFetch, onAuthorization)
+		: dispatchFetch;
 	const queryFetch = Object.assign(
 		async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
 			return baseFetch(appendQueryToRequest(input, endpointQuery), init);
@@ -701,6 +762,13 @@ function getOpenAIResponsesCacheSessionId(
 	return normalizeOpenAIResponsesPromptCacheKey(options?.sessionId);
 }
 
+function canSendVideo(model: Model<"openai-responses">, context: Context, baseUrl?: string): boolean {
+	return (
+		modelSupportsVideoRead(model, baseUrl) &&
+		(context.tools === undefined || context.tools.some(tool => tool.name === "video_read"))
+	);
+}
+
 /** @internal Exported for tests. */
 export function buildParams(
 	model: Model<"openai-responses">,
@@ -713,11 +781,13 @@ export function buildParams(
 	const strictResponsesPairing =
 		options?.strictResponsesPairing ??
 		(isAzureOpenAIBaseUrl(model.baseUrl ?? "") || model.provider === "github-copilot");
-	const conversationMessages = convertConversationMessages(
-		model,
-		context,
-		strictResponsesPairing,
-		providerSessionState,
+	const videoEnabled = canSendVideo(model, context, resolvedBaseUrl);
+	const conversationMessages = repairOrphanResponsesToolOutputs(
+		finalizeVideoInput(
+			convertConversationMessages(model, context, strictResponsesPairing, providerSessionState, videoEnabled),
+			videoEnabled,
+			{ audio: modelSupportsAudioInput(model, resolvedBaseUrl), messages: context.messages },
+		),
 	);
 	const messages: ResponseInput = neutralizeResponsesInputControlTokens(conversationMessages);
 
@@ -774,6 +844,7 @@ export function buildParams(
 	// TODO: openai responses has no top-level `frequency_penalty` field as of the current SDK;
 	// `StreamOptions.frequencyPenalty` is intentionally dropped for this provider.
 
+	rejectVideoReadToolChoice(mapToOpenAIResponsesToolChoice(options?.toolChoice));
 	if (context.tools) {
 		params.tools = convertTools(context.tools, supportsStrictMode(model), model);
 		if (options?.toolChoice) {
@@ -797,6 +868,10 @@ export function buildParams(
 		if (params.tools.some(t => (t as { type?: string }).type === "custom")) {
 			params.parallel_tool_calls = false;
 		}
+	}
+
+	if (videoEnabled && hasResponsesVideoItems(messages)) {
+		params.tools = [...(params.tools ?? []), { type: "video_read", execution: "client" }] as typeof params.tools;
 	}
 
 	if (options?.reasoning === "persistent") {
@@ -864,12 +939,15 @@ function convertConversationMessages(
 	context: Context,
 	strictResponsesPairing: boolean,
 	providerSessionState: OpenAIResponsesProviderSessionState | undefined,
+	videoEnabled: boolean,
 ): ResponseInput {
 	const messages: ResponseInput = [];
 	let knownCallIds = new Set<string>();
 	const customCallIds = new Set<string>();
 	const shouldReplayNativeHistory = canReplayOpenAIResponsesNativeHistory(providerSessionState);
-	const transformedMessages = transformMessages(context.messages, model, normalizeResponsesToolCallIdForTransform);
+	const transformedMessages = transformMessages(context.messages, model, normalizeResponsesToolCallIdForTransform, {
+		preserveVideoForResponsesReplay: true,
+	});
 
 	let msgIndex = 0;
 	// Consecutive tool results are batched into one append call so every output
@@ -886,6 +964,7 @@ function convertConversationMessages(
 			strictResponsesPairing,
 			knownCallIds,
 			customCallIds,
+			{ videoFileEnabled: videoEnabled },
 		);
 		pendingToolResults = [];
 	};
@@ -914,9 +993,12 @@ function convertConversationMessages(
 				msgIndex++;
 				continue;
 			}
-			const content = convertResponsesInputContent(msg.content, model.input.includes("image"));
-			if (!content) continue;
-			messages.push({ role: "user", content });
+			const content = convertResponsesInputContent(msg.content, model.input.includes("image")) ?? [];
+			if (msg.role === "user" && msg.audioAttachments) content.push(...msg.audioAttachments.map(audioInputPart));
+			if (msg.role === "user" && msg.videoReferences) {
+				content.push(...(videoInputParts(msg.videoReferences) as unknown as typeof content));
+			}
+			if (content.length) messages.push({ role: "user", content });
 		} else if (msg.role === "assistant") {
 			const assistantMsg = msg as AssistantMessage;
 			const providerPayload = shouldReplayNativeHistory
@@ -951,7 +1033,7 @@ function convertConversationMessages(
 	}
 	flushPendingToolResults();
 
-	return repairOrphanResponsesToolOutputs(messages);
+	return messages;
 }
 
 /**
@@ -965,6 +1047,14 @@ export function supportsFreeformApplyPatch(model: Model<"openai-responses">): bo
 	return model.applyPatchToolType === "freeform";
 }
 
+function rejectVideoReadToolChoice(choice: unknown): void {
+	if (choice && typeof choice === "object" && "name" in choice && choice.name === "video_read") {
+		throw new Error(
+			'OpenAI Responses does not support forcing "video_read" via tool_choice; it is a native client tool, not a named function choice',
+		);
+	}
+}
+
 /** @internal Exported for tests. */
 export function mapOpenAIResponsesToolChoiceForTools(
 	choice: ToolChoice | undefined,
@@ -972,6 +1062,7 @@ export function mapOpenAIResponsesToolChoiceForTools(
 	model: Model<"openai-responses">,
 ): OpenAIResponsesToolChoice {
 	const mapped = mapToOpenAIResponsesToolChoice(choice);
+	rejectVideoReadToolChoice(mapped);
 	if (!mapped || typeof mapped === "string" || mapped.type !== "function" || !supportsFreeformApplyPatch(model)) {
 		return mapped;
 	}
@@ -1002,20 +1093,13 @@ function isForcedOpenAIResponsesToolChoice(choice: unknown): boolean {
  * it — trading a loud 400 for a silent unresolvable call. Dropping leaves the
  * agent in the same state as any provider that simply has no web search.
  */
-const PROVIDER_RESERVED_TOOL_NAMES: Record<string, readonly string[]> = {
-	"opencode-go": ["web_search"],
-	"opencode-zen": ["web_search"],
-};
+export { resolveReservedToolNames };
 
-/** @internal Exported for tests. */
-export function resolveReservedToolNames(model: Model<"openai-responses">): readonly string[] {
-	return model.compat?.reservedToolNames ?? PROVIDER_RESERVED_TOOL_NAMES[model.provider] ?? [];
-}
 /** @internal Exported for tests. */
 export function convertTools(tools: Tool[], strictMode: boolean, model: Model<"openai-responses">): OpenAITool[] {
 	const allowFreeform = supportsFreeformApplyPatch(model);
 	const reserved = resolveReservedToolNames(model);
-	const declarable = reserved.length === 0 ? tools : tools.filter(tool => !reserved.includes(tool.name));
+	const declarable = tools.filter(tool => tool.name !== "video_read" && !reserved.includes(tool.name));
 	const payloads = declarable.map(tool => {
 		if (allowFreeform && tool.customFormat) {
 			return {

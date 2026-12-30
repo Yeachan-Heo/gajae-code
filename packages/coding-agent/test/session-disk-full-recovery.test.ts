@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
@@ -8,8 +9,9 @@ import {
 	ManagedSessionDescendantStore,
 	ManagedSessionStorageTestHooks,
 } from "../src/session/internal/managed-session-storage";
+import * as appendLocks from "../src/session/internal/windows-append-locks";
 import { SessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
-import { FileSessionStorage } from "../src/session/session-storage";
+import { FileSessionStorage, prepareRuntimeLockDirectory } from "../src/session/session-storage";
 
 const tempDirs: string[] = [];
 
@@ -186,6 +188,67 @@ describe("SessionManager disk-full recovery", () => {
 			}
 		},
 	);
+
+	it.each([
+		"Ος.jsonl",
+		"οσ.jsonl",
+	])("holds the other spelling's legacy lock during append and repair: %s", async name => {
+		// Exercise the same acquisition and repair paths on POSIX with just the
+		// relevant ordinal mappings. On Windows use the real OS case table.
+		if (process.platform !== "win32") {
+			const aliases = appendLocks.createWindowsAppendLockNames(value =>
+				value.replaceAll("ο", "Ο").replace(/[σς]/g, "Σ"),
+			);
+			vi.spyOn(appendLocks, "appendLockBasenames").mockImplementation(aliases);
+		}
+		const creator = await fileSession();
+		const initial = await onDisk(creator);
+		await creator.close();
+		const parent = fs.realpathSync.native(path.dirname(initial));
+		const file = path.join(parent, name);
+		await fsp.rename(initial, file);
+		const peer = name === "Ος.jsonl" ? "οσ.jsonl" : "Ος.jsonl";
+		const digest = createHash("sha256").update(path.join(parent, peer.toLowerCase())).digest("hex");
+		const legacy = path.join(prepareRuntimeLockDirectory("append-locks").path, `gjc-${digest}.append-lock`);
+		const manager = await SessionManager.open(file, parent, undefined, "copy-retain", "off", "exempt");
+		try {
+			const observations: string[] = [];
+			const realWrite = fs.writeSync;
+			const writer = vi.spyOn(fs, "writeSync").mockImplementation(((
+				fd: number,
+				buffer: string | NodeJS.ArrayBufferView,
+				...rest: unknown[]
+			) => {
+				const bytes =
+					typeof buffer === "string"
+						? Buffer.from(buffer)
+						: Buffer.from(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+				if (bytes.includes("append-baseline") && fs.existsSync(legacy)) observations.push("append");
+				return (realWrite as (...args: unknown[]) => number)(fd, buffer, ...rest);
+			}) as typeof fs.writeSync);
+			manager.appendMessage({ role: "user", content: "append-baseline", timestamp: 2 });
+			writer.mockRestore();
+			expect(fs.existsSync(legacy)).toBe(false);
+			const torn = tearLineOnFullDisk("while-full");
+			expect(() => manager.appendMessage({ role: "user", content: "while-full", timestamp: 3 })).toThrow("ENOSPC");
+			torn.mockRestore();
+			const replace = FileSessionStorage.prototype.replaceExactSync;
+			vi.spyOn(FileSessionStorage.prototype, "replaceExactSync").mockImplementation(function (
+				this: FileSessionStorage,
+				...args: Parameters<FileSessionStorage["replaceExactSync"]>
+			) {
+				if (fs.existsSync(legacy)) observations.push("repair");
+				return replace.call(this, ...args);
+			});
+			manager.appendMessage({ role: "user", content: "after-free", timestamp: 4 });
+			await manager.flush();
+			expect(observations).toEqual(["append", "repair"]);
+			expect(fs.existsSync(legacy)).toBe(false);
+			expect(await persistedContents(file)).toEqual(["before", "append-baseline", "after-free"]);
+		} finally {
+			await manager.close();
+		}
+	});
 
 	it("rewrites a line a full disk tore, once space clears", async () => {
 		const manager = await fileSession();
@@ -909,6 +972,25 @@ describe("SessionManager disk-full recovery", () => {
 			await reopened.close().catch(() => {});
 		}
 	});
+
+	it.skipIf(process.platform === "win32")(
+		"refuses a plain append when the inode lock still reports ENOLCK",
+		async () => {
+			const manager = await fileSession();
+			try {
+				const sessionFile = await onDisk(manager);
+				const before = await Bun.file(sessionFile).text();
+				using lock = vi.spyOn(native, "flockExclusiveFd").mockReturnValue("ENOLCK");
+				expect(() => manager.appendMessage({ role: "user", content: "without-lock", timestamp: 2 })).toThrow(
+					"session_transcript_inode_lock_failed:ENOLCK",
+				);
+				expect(lock).toHaveBeenCalled();
+				expect(await Bun.file(sessionFile).text()).toBe(before);
+			} finally {
+				await manager.close().catch(() => {});
+			}
+		},
+	);
 
 	it("holds the destination inode lock across a plain append in another lock namespace", async () => {
 		const manager = await fileSession();

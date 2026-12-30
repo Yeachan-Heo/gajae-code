@@ -48,6 +48,7 @@ import type { WorkflowGate } from "../../src/modes/shared/agent-wire/workflow-ga
 import type { InteractiveModeContext } from "../../src/modes/types";
 import { getAskAnswerSource, registerAskAnswerSource } from "../../src/tools/ask-answer-registry";
 import { answerPendingAsk, closePendingAsks, listPendingAsks } from "../../src/tools/pending-asks";
+import { createMainRootStub } from "../helpers/main-root-stub";
 import { loadTestTheme } from "../helpers/test-theme";
 
 function createAskFixture() {
@@ -197,6 +198,19 @@ describe("ordinary attended ask public bridge", () => {
 				editorContainer.addChild(editor);
 			},
 		} as unknown as InteractiveModeContext;
+		const context = ctx as unknown as {
+			editor: unknown;
+			editorContainer: { clear(): void; addChild(child: unknown): void; detachChild?(child: unknown): void };
+			ui: { setFocus(component: unknown): void; requestRender(force?: boolean): void };
+			restoreComposer?: () => void;
+			mainRoot?: unknown;
+		};
+		context.mainRoot = createMainRootStub({
+			editor: context.editor,
+			editorContainer,
+			ui: context.ui,
+			getRestoreComposer: () => context.restoreComposer,
+		});
 		const controller = new ExtensionUiController(ctx);
 		// The real controller asks the main editor for autocomplete even before inline entry.
 		Object.assign(editor, { getAutocompleteProvider: () => undefined });
@@ -716,6 +730,43 @@ describe("AskTool execution integrity", () => {
 		).rejects.toThrow("active workflow-gate answer channel");
 		expect(hasAnswerChannel).toHaveBeenCalledTimes(5);
 		expect(emitGate).not.toHaveBeenCalled();
+	});
+
+	it("revokes a pending workflow gate when the last remote answer channel is lost", async () => {
+		const store = new MemoryGateStore();
+		const gateEmitter = new BrokerWorkflowGateEmitter("ask-gate-channel-lost", store);
+		const tool = new AskTool(
+			createSession({
+				hasUI: false,
+				getWorkflowGateEmitter: () => gateEmitter,
+			}),
+		);
+		const disposeFirst = gateEmitter.registerRemoteGateAnswerChannel();
+		const disposeSecond = gateEmitter.registerRemoteGateAnswerChannel();
+		let firstDisposed = false;
+		let secondDisposed = false;
+		try {
+			const pending = tool.execute(
+				"channel-lost",
+				{ questions: [{ id: "confirm", question: "Proceed?", options: [{ label: "Yes" }] }] },
+				undefined,
+				undefined,
+				undefined,
+			);
+			const gate = await waitForAskGate(gateEmitter, "confirm");
+			expect(store.get(gate.gate_id)?.status).toBe("pending");
+			firstDisposed = true;
+			disposeFirst();
+			expect(store.get(gate.gate_id)?.status).toBe("pending");
+			secondDisposed = true;
+			disposeSecond();
+			await expect(pending).rejects.toThrow("no active workflow-gate answer channel");
+			expect(store.get(gate.gate_id)?.status).toBe("quarantined");
+		} finally {
+			if (!firstDisposed) disposeFirst();
+			if (!secondDisposed) disposeSecond();
+			gateEmitter.fence();
+		}
 	});
 
 	it("rejects empty ordinary bodies before local or remote UI side effects", async () => {

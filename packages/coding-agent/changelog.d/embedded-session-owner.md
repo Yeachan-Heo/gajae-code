@@ -1,0 +1,2 @@
+### Added
+- Export Continue here for embedders: `checkSessionHandover` tells whether a held session's holder is a host the SDK broker launched, and `handOverSession` closes a discovered broker-launched host between turns and attempts to claim the session for the caller (with `resolveSessionOwnership` to name the caller's surface; a `closed` result guarantees neither host exit nor a claim). The SDK also exports `sessionOwnerHolderPhrase`, `setSessionOwnershipNoticeSink` and the handover types for embedders that show ownership state themselves.

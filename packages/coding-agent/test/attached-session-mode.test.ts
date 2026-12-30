@@ -2,11 +2,17 @@ import { beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { visibleWidth } from "@gajae-code/tui";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal";
 import { formatAttachTerminalError } from "../src/commands/attach";
+import { Settings } from "../src/config/settings";
 import { AttachTerminalComponent, runAttachedSessionTerminal } from "../src/modes/attached-session-mode";
 import { initTheme } from "../src/modes/theme/theme";
 import { AttachedSession, AttachedSessionError, type AttachedSessionTransport } from "../src/sdk/attached-session";
+import { SdkClientError } from "../src/sdk/client";
+import { SessionRouterError } from "../src/sdk/router";
 
-beforeAll(() => initTheme());
+beforeAll(async () => {
+	initTheme();
+	await Settings.init({ inMemory: true });
+});
 
 const flush = async (rounds = 10) => {
 	for (let i = 0; i < rounds; i += 1) await Bun.sleep(0);
@@ -297,7 +303,7 @@ describe("attached session terminal mode", () => {
 			7,
 			true,
 		);
-		await waitFor(() => ctx.view().includes("bash"));
+		await waitFor(() => ctx.view().includes("bun test"));
 		ctx.transport.transcriptItems = [
 			...ctx.transport.transcriptItems,
 			{ id: "e3", type: "message", role: "assistant", body: "final live answer", ts: "2025-01-01T00:00:02.000Z" },
@@ -726,6 +732,7 @@ describe("attached session terminal mode", () => {
 		await ctx.dispose();
 
 		const cancelCtx = await setup({ controlMode: true });
+		await cancelCtx.attached.prompt(cancelCtx.attached.handle, "run", "cancel-turn");
 		cancelCtx.keys("x");
 		await waitFor(() => cancelCtx.transport.operatorAborts.length === 1);
 		await waitFor(() => cancelCtx.view().includes("Cancellation requested for the active turn."));
@@ -734,7 +741,29 @@ describe("attached session terminal mode", () => {
 		await cancelCtx.dispose();
 	});
 
-	test("reuses an unresolved cancellation key and turn binding until the abort resolves", async () => {
+	test("reuses an unresolved cancellation key while the same turn remains authoritative", async () => {
+		const ctx = await setup({ controlMode: true });
+		let calls = 0;
+		ctx.transport.operatorAbortHandler = () => {
+			calls += 1;
+			if (calls === 1) throw new AttachedSessionError("ambiguous", "Cancellation response was lost.");
+			return { aborted: true, turn: "stopped" };
+		};
+		try {
+			await ctx.attached.prompt(ctx.attached.handle, "first", "turn-a");
+			await expect(ctx.attached.cancelActiveTurn("turn")).rejects.toThrow("Cancellation response was lost.");
+			await ctx.attached.cancelActiveTurn("turn");
+			const attempts = ctx.transport.operatorAbortOptions;
+			expect(attempts).toHaveLength(2);
+			expect(attempts[0]?.options?.idempotencyKey).toBe(attempts[1]?.options?.idempotencyKey);
+			expect(attempts[0]?.options?.expectedSdkRunToken).toBe("cmd-turn-a:turn-turn-a");
+			expect(attempts[1]?.options?.expectedSdkRunToken).toBe("cmd-turn-a:turn-turn-a");
+		} finally {
+			await ctx.dispose();
+		}
+	});
+
+	test("does not replay an unresolved cancellation key for a successor turn", async () => {
 		const ctx = await setup({ controlMode: true });
 		let calls = 0;
 		ctx.transport.operatorAbortHandler = () => {
@@ -749,14 +778,8 @@ describe("attached session terminal mode", () => {
 			await ctx.attached.cancelActiveTurn("turn");
 			const attempts = ctx.transport.operatorAbortOptions;
 			expect(attempts).toHaveLength(2);
-			expect(attempts[0]?.options?.idempotencyKey).toBe(attempts[1]?.options?.idempotencyKey);
-			expect(attempts[0]?.options?.expectedSdkRunToken).toBe("cmd-turn-a:turn-turn-a");
-			expect(attempts[1]?.options?.expectedSdkRunToken).toBe("cmd-turn-a:turn-turn-a");
-			await ctx.attached.prompt(ctx.attached.handle, "third", "turn-c");
-			await ctx.attached.cancelActiveTurn("turn");
-			expect(attempts).toHaveLength(3);
-			expect(attempts[2]?.options?.idempotencyKey).not.toBe(attempts[1]?.options?.idempotencyKey);
-			expect(attempts[2]?.options?.expectedSdkRunToken).toBe("cmd-turn-c:turn-turn-c");
+			expect(attempts[1]?.options?.idempotencyKey).not.toBe(attempts[0]?.options?.idempotencyKey);
+			expect(attempts[1]?.options?.expectedSdkRunToken).toBe("cmd-turn-b:turn-turn-b");
 		} finally {
 			await ctx.dispose();
 		}
@@ -875,6 +898,99 @@ describe("attached session terminal mode", () => {
 		}
 	});
 
+	test("keeps the attach terminal retrying after a lost initial transcript response and refreshes on reconnect", async () => {
+		class LostSnapshotTransport extends FakeTransport {
+			transcriptCalls = 0;
+			override async query(
+				query: string,
+				input: Record<string, unknown> = {},
+				cursor?: string,
+			): Promise<Record<string, unknown>> {
+				if (query === "transcript.list") {
+					this.transcriptCalls += 1;
+					if (this.transcriptCalls === 1)
+						throw new SessionRouterError("ambiguous", "lost initial transcript response");
+				}
+				return await super.query(query, input, cursor);
+			}
+		}
+		const terminal = new VirtualTerminal(120, 36);
+		const transport = new LostSnapshotTransport();
+		const attached = new AttachedSession({
+			agentDir: "/unused",
+			sessionId: "child-1",
+			pollIntervalMs: 0,
+			controlMode: true,
+			transport,
+		});
+		const running = runAttachedSessionTerminal(attached, { terminal });
+		try {
+			await waitFor(() => {
+				const screen = terminal.getViewport().join("\n");
+				return screen.includes("[reconnecting…]") && screen.includes("retrying and refreshing the snapshot");
+			});
+			expect(attached.connectionState).toBe("reconnecting");
+			attached.receiveAttachment(7, true);
+			await waitFor(() => terminal.getViewport().join("\n").includes("[connected]"));
+			await waitFor(() => terminal.getViewport().join("\n").includes("working on the requested change"));
+			expect(transport.transcriptCalls).toBeGreaterThanOrEqual(2);
+			terminal.sendInput("\x03");
+			await Promise.race([running.then(() => "done" as const), Bun.sleep(2_000).then(() => "timeout" as const)]);
+			expect(attached.connectionState).toBe("closed");
+		} finally {
+			terminal.sendInput("\x03");
+			await Promise.race([running, Bun.sleep(100)]);
+		}
+	});
+
+	test("keeps the attach terminal open and retries an uncertain snapshot response without a socket reconnect", async () => {
+		class UncertainSnapshotTransport extends FakeTransport {
+			transcriptCalls = 0;
+			override async query(
+				query: string,
+				input: Record<string, unknown> = {},
+				cursor?: string,
+			): Promise<Record<string, unknown>> {
+				if (query === "transcript.list") {
+					this.transcriptCalls += 1;
+					if (this.transcriptCalls === 1) {
+						throw new SdkClientError(
+							"uncertain_after_send",
+							"SDK session request deadline elapsed after dispatch.",
+						);
+					}
+				}
+				return await super.query(query, input, cursor);
+			}
+		}
+		const terminal = new VirtualTerminal(120, 36);
+		const transport = new UncertainSnapshotTransport();
+		const attached = new AttachedSession({
+			agentDir: "/unused",
+			sessionId: "child-1",
+			pollIntervalMs: 0,
+			controlMode: true,
+			transport,
+		});
+		const running = runAttachedSessionTerminal(attached, { terminal });
+		try {
+			await waitFor(() => {
+				const screen = terminal.getViewport().join("\n");
+				return screen.includes("[reconnecting…]") && screen.includes("retrying and refreshing the snapshot");
+			});
+			expect(attached.connectionState).toBe("reconnecting");
+			await waitFor(() => terminal.getViewport().join("\n").includes("[connected]"));
+			await waitFor(() => terminal.getViewport().join("\n").includes("working on the requested change"));
+			expect(transport.transcriptCalls).toBeGreaterThanOrEqual(2);
+			terminal.sendInput("\x03");
+			await Promise.race([running.then(() => "done" as const), Bun.sleep(2_000).then(() => "timeout" as const)]);
+			expect(attached.connectionState).toBe("closed");
+		} finally {
+			terminal.sendInput("\x03");
+			await Promise.race([running, Bun.sleep(100)]);
+		}
+	});
+
 	test("shows reconnect and unavailable state feedback and recovers after reattachment", async () => {
 		const ctx = await setup({ controlMode: true });
 		ctx.attached.markReconnecting();
@@ -939,5 +1055,35 @@ describe("attached session terminal mode", () => {
 		expect(narrowest).toContain("p:pending(0)");
 		expect(narrowest).toContain("Esc/ctrl+s:roster");
 		await ctx.dispose();
+	});
+
+	test("compact terminal keeps attach connection, mode, and control guidance visible", async () => {
+		const previousRows = process.stdout.rows;
+		const ctx = await setup();
+		try {
+			const compact = ctx.view(80, 8);
+			expect(compact).toContain("[connected]");
+			expect(compact).toContain("READ-ONLY");
+			expect(compact).toContain("p:pending(0)");
+			expect(compact).toContain("x:cancel");
+			expect(compact).toContain("X:close");
+			expect(compact).toContain("working on the requested change");
+			const compactNoHint = ctx.view(80, 5);
+			expect(compactNoHint).toContain("[connected]");
+			expect(compactNoHint).toContain("READ-ONLY");
+			expect(compactNoHint).toContain("x:cancel");
+			expect(compactNoHint).toContain("X:close");
+			const narrow = ctx.view(48, 5);
+			expect(narrow).toContain("[connected]");
+			expect(narrow).toContain("READ-ONLY");
+			expect(narrow).toContain("p:0");
+			expect(narrow).toContain("x:cancel");
+			expect(narrow).toContain("X:close");
+			ctx.keys("c");
+			expect(ctx.view(80, 8)).toContain("CONTROL");
+		} finally {
+			await ctx.dispose();
+			Object.defineProperty(process.stdout, "rows", { value: previousRows, configurable: true });
+		}
 	});
 });

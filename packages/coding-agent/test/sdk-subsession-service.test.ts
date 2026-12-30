@@ -32,7 +32,7 @@ function childFixture(sessionId: string) {
 		turnId: `${sessionId}-turn`,
 	});
 	const listeners = new Set<() => void>();
-	const prompts: { text: string; clientRef: string }[] = [];
+	const prompts: { text: string; clientRef: string; expectedTurn?: SubsessionTurn | null }[] = [];
 	const cancellations: SubsessionTurn[] = [];
 	let closes = 0;
 	let lookups = 0;
@@ -42,8 +42,8 @@ function childFixture(sessionId: string) {
 		cwd: "/workspace",
 		transcriptRef: `session:${sessionId}`,
 		initialTurn,
-		prompt: async (text, clientRef) => {
-			prompts.push({ text, clientRef });
+		prompt: async (text, clientRef, expectedTurn) => {
+			prompts.push({ text, clientRef, expectedTurn });
 			return { clientRef, commandId: `${clientRef}-command`, turnId: `${clientRef}-turn` };
 		},
 		steer: async () => "queued",
@@ -1175,6 +1175,23 @@ describe("SubsessionService ownership and observation", () => {
 		await service.dispose();
 	});
 
+	test("prompt forwards an idle fence and binds it to the request key", async () => {
+		const first = childFixture("one");
+		const second = childFixture("two");
+		let count = 0;
+		const service = new SubsessionService({
+			spawn: async () => (count++ === 0 ? first.child : second.child),
+		});
+		const a = await service.spawn(seed);
+		const b = await service.spawn({ ...seed, requestKey: "tool-call-2" });
+		await service.prompt(a.handle, "continue", "idle", null);
+		expect(first.prompts).toEqual([{ text: "continue", clientRef: expect.any(String), expectedTurn: null }]);
+		expect(() => service.prompt(a.handle, "continue", "forged", b.initialTurn)).toThrow("did not submit");
+		expect(() => service.prompt(a.handle, "continue", "idle", a.initialTurn)).toThrow("different prompt");
+		expect(first.prompts).toHaveLength(1);
+		await service.dispose();
+	});
+
 	test("concurrent seed and prompt replay do not submit twice; changed input conflicts", async () => {
 		const fixture = childFixture("one");
 		let launches = 0;
@@ -1393,6 +1410,72 @@ describe("SubsessionService ownership and observation", () => {
 		} finally {
 			releaseRequest.resolve();
 			closeGate.resolve();
+			await service.dispose();
+			request.mockRestore();
+			attachment.mockRestore();
+			reconcile.mockRestore();
+		}
+	});
+
+	test("child steer maps an uncertain host outcome distinctly and reuses the wire reference", async () => {
+		const pin = {
+			sessionId: "uncertain-steer",
+			endpointGeneration: 1,
+			pid: 123,
+			processIncarnation: "incarnation",
+			cwd: "/workspace",
+			stateRoot: "/state",
+		};
+		const initialTurn = { clientRef: "seed", commandId: "command", turnId: "turn" };
+		const forbidden = async (): Promise<never> => {
+			throw new Error("Unexpected transport operation");
+		};
+		const wireRefs: string[] = [];
+		let attempts = 0;
+		const parent = {
+			assertCurrent() {},
+			async spawn() {
+				return { ok: true, result: { sessionId: pin.sessionId, seed: initialTurn } };
+			},
+			reconcileSpawn: forbidden,
+			async childAuthority() {
+				return { ok: true, result: { pin } };
+			},
+			prepareTurn: forbidden,
+			abortTurn: forbidden,
+			abortSeed: forbidden,
+			async closeChild() {
+				return { ok: true, result: { status: "closed" } };
+			},
+		};
+		const router = new SessionRouter({ agentDir: "/unused-offline" });
+		const reconcile = spyOn(router, "reconcile").mockResolvedValue(undefined);
+		const attachment = spyOn(router, "pinnedAttachment").mockReturnValue({
+			sessionId: pin.sessionId,
+			connectionId: "connection",
+			generation: 1,
+			isCurrent: () => true,
+			send() {},
+		});
+		const request = spyOn(router, "request").mockImplementation(async (_sessionId, frame) => {
+			const input = frame.input;
+			const clientRef =
+				typeof input === "object" && input !== null && "clientRef" in input ? input.clientRef : undefined;
+			if (typeof clientRef === "string") wireRefs.push(clientRef);
+			attempts++;
+			if (attempts === 1) return { ok: true, result: { accepted: false, status: "uncertain" } };
+			return { ok: true, result: { accepted: true, status: "acknowledged" } };
+		});
+		const service = new SubsessionService(new RouterSubsessionParentAuthority(parent, router, "/workspace"));
+		try {
+			const receipt = await service.spawn(seed);
+			await expect(service.steer(receipt.handle, receipt.initialTurn, "adjust", "steer-key")).rejects.toMatchObject({
+				code: "uncertain",
+			});
+			expect(await service.steer(receipt.handle, receipt.initialTurn, "adjust", "steer-key")).toBe("acknowledged");
+			expect(wireRefs).toHaveLength(2);
+			expect(wireRefs[0]).toBe(wireRefs[1]);
+		} finally {
 			await service.dispose();
 			request.mockRestore();
 			attachment.mockRestore();

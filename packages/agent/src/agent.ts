@@ -26,6 +26,11 @@ import {
 	isCurrentComposerBashPolicyBlockedError,
 } from "@gajae-code/ai/providers/composer-discipline";
 import { extractHttpStatusFromError, logger, redactCrashSecrets } from "@gajae-code/utils";
+import {
+	isLocalModelRefusal,
+	MODEL_UNAVAILABLE_CODE,
+	markLocalModelRefusal,
+} from "@gajae-code/utils/local-model-refusal";
 import { agentLoop, agentLoopContinue, managedLocalErrorDiagnostic } from "./agent-loop";
 import type { AppendOnlyContextManager } from "./append-only-context";
 import type { AttemptRunHandle, AttemptScope } from "./attempt-scope";
@@ -73,6 +78,7 @@ const RUNTIME_FAILURE_CODES = new Set([
 	"provider_down",
 	"provider_unavailable",
 	"provider_rejected",
+	"model_unavailable",
 	"provider_http_402",
 	"provider_http_429",
 	"upstream_stream_interrupted",
@@ -410,6 +416,8 @@ export interface AgentOptions {
 	 * summary stream is suppressed. Useful when the UI hides thinking blocks anyway.
 	 */
 	hideThinkingSummary?: boolean;
+	/** Explicit agent-level Off: request reasoning-off instead of omitting effort. */
+	disableReasoning?: boolean;
 
 	/**
 	 * Maximum delay in milliseconds to wait for a retry when the server requests a long wait.
@@ -494,6 +502,11 @@ export interface AgentPromptOptions {
 	/** Continue a cooperative maintenance checkpoint under its existing logical run and cancellation domain. */
 	maintenanceContinuation?: boolean;
 	/**
+	 * Refuse this run before it starts, after any queued batch is dequeued: the batch is
+	 * reported `not-started` with this error, which is then thrown. No provider call is made.
+	 */
+	startRefusal?: Error;
+	/**
 	 * Skip the loop's INITIAL steering poll for this run. Used when the caller
 	 * seeds the steering queue at run acceptance but the run's first model call
 	 * must answer its own prompt first; the steering is then consumed at the
@@ -502,8 +515,12 @@ export interface AgentPromptOptions {
 	skipInitialSteeringPoll?: boolean;
 	/** Called synchronously after this invocation claims the agent run, before asynchronous provider work. */
 	onRunAccepted?: (handle: AttemptRunHandle, acceptance: { consumedQueuedMessages: readonly AgentMessage[] }) => void;
+	/** Synchronously called immediately before the provider stream invocation; throwing rejects the request. */
+	beforeProviderRequest?: AgentLoopConfig["beforeProviderRequest"];
 	/** Called once immediately before every managed upstream request. */
 	nextFallbackAttempt?: AgentLoopConfig["nextFallbackAttempt"];
+	/** Called only for a managed token refused before provider I/O. */
+	onManagedAttemptRefused?: AgentLoopConfig["onManagedAttemptRefused"];
 	/** Called after a managed upstream request is accepted and committed. */
 	onManagedAttemptAccepted?: AgentLoopConfig["onManagedAttemptAccepted"];
 	/** Receives a discarded managed attempt without exposing assistant lifecycle events. */
@@ -527,6 +544,19 @@ export type AgentQueueSnapshot = {
  * routing it — as a fresh prompt when idle, or after the unwind when aborting.
  */
 export type SteerAdmission = { admitted: true; runId: number } | { admitted: false; reason: "idle" | "aborting" };
+
+type ToolUpdateEvent = Extract<AgentEvent, { type: "tool_execution_update" }>;
+const lateToolUpdates = new WeakSet<object>();
+
+/** Preserve late-update ownership on a projected extension event. */
+export function markLateToolUpdateEvent(event: object): void {
+	lateToolUpdates.add(event);
+}
+
+/** Late progress belongs to the launching run, not any currently active prompt. */
+export function isLateToolUpdateEvent(event: object): boolean {
+	return lateToolUpdates.has(event);
+}
 
 export class Agent {
 	#state: AgentState;
@@ -569,6 +599,7 @@ export class Agent {
 	#presencePenalty?: number;
 	#repetitionPenalty?: number;
 	#serviceTier?: ServiceTier;
+	#disableReasoning?: boolean;
 	#hideThinkingSummary?: boolean;
 	#maxRetryDelayMs?: number;
 	#requestMaxRetries?: number;
@@ -584,6 +615,7 @@ export class Agent {
 	#activeResourceRunId?: string;
 	#activeResourceCancellationDomain?: RunCancellationDomain;
 	#continuationGeneration = 0;
+	#sessionEventGeneration = 0;
 	#kimiApiFormat?: "openai" | "anthropic";
 	#preferWebsockets?: boolean;
 	#transformToolCallArguments?: (args: Record<string, unknown>, toolName: string) => Record<string, unknown>;
@@ -607,6 +639,11 @@ export class Agent {
 	#steeringAdmissionFence?: () => boolean;
 	#maintainContext?: AgentLoopConfig["maintainContext"];
 	#beforeModelRequest?: (context: AgentContext) => void | Promise<void>;
+	#resolveProviderRequestModel?: (
+		model: Model,
+		context: AgentContext,
+		sourceMessages?: readonly AgentMessage[],
+	) => Model;
 	#telemetry?: AgentLoopConfig["telemetry"];
 	#appendOnlyContext?: AppendOnlyContextManager;
 	#promptPrefixTracker = new PromptPrefixTracker();
@@ -705,6 +742,7 @@ export class Agent {
 		this.#presencePenalty = opts.presencePenalty;
 		this.#repetitionPenalty = opts.repetitionPenalty;
 		this.#serviceTier = opts.serviceTier;
+		this.#disableReasoning = opts.disableReasoning;
 		this.#hideThinkingSummary = opts.hideThinkingSummary;
 		this.#maxRetryDelayMs = opts.maxRetryDelayMs;
 		this.#requestMaxRetries = opts.requestMaxRetries;
@@ -749,6 +787,7 @@ export class Agent {
 	 */
 	set sessionId(value: string | undefined) {
 		this.#sessionId = value;
+		this.#sessionEventGeneration += 1;
 	}
 
 	get providerSessionId(): string | undefined {
@@ -925,6 +964,14 @@ export class Agent {
 		this.#serviceTier = value;
 	}
 
+	get disableReasoning(): boolean | undefined {
+		return this.#disableReasoning;
+	}
+
+	set disableReasoning(value: boolean | undefined) {
+		this.#disableReasoning = value;
+	}
+
 	get hideThinkingSummary(): boolean | undefined {
 		return this.#hideThinkingSummary;
 	}
@@ -1085,6 +1132,13 @@ export class Agent {
 	 */
 	setBeforeModelRequest(fn: ((context: AgentContext) => void | Promise<void>) | undefined): void {
 		this.#beforeModelRequest = fn;
+	}
+
+	/** Resolve the provider request model after credentials and context transformation. */
+	setProviderRequestModelResolver(
+		fn: ((model: Model, context: AgentContext, sourceMessages?: readonly AgentMessage[]) => Model) | undefined,
+	): void {
+		this.#resolveProviderRequestModel = fn;
 	}
 
 	/**
@@ -1334,6 +1388,7 @@ export class Agent {
 
 	setThinkingLevel(l: Effort | undefined) {
 		this.#state.thinkingLevel = l;
+		if (l !== undefined) this.#disableReasoning = false;
 	}
 
 	setSteeringMode(mode: "all" | "one-at-a-time") {
@@ -2125,8 +2180,8 @@ export class Agent {
 		},
 	) {
 		const model = this.#state.model;
-		if (!model) {
-			const error = new Error("No model configured");
+		if (!model || options?.startRefusal) {
+			const error = options?.startRefusal ?? new Error("No model configured");
 			this.#notifyQueuedRunStartDecision(options?.consumedQueuedMessages, { disposition: "not-started", error });
 			throw error;
 		}
@@ -2145,6 +2200,7 @@ export class Agent {
 
 		const runId = ++this.#runSequence;
 		const continuationGeneration = ++this.#continuationGeneration;
+		const lateToolUpdateGeneration = this.#sessionEventGeneration;
 		this.#activeRunId = runId;
 		const abortController = new AbortController();
 		this.#abortController = abortController;
@@ -2262,6 +2318,15 @@ export class Agent {
 		let managedDecision: ManagedAttemptDecision | undefined;
 		let managedOutcome: ManagedAttemptOutcome | undefined;
 		let maintenanceInterrupted = false;
+		// The producer can finish while canonical processing still has queued events.
+		let pendingLateToolUpdates: ToolUpdateEvent[] | undefined = [];
+		const flushLateToolUpdates = (): void => {
+			for (const event of pendingLateToolUpdates ?? []) {
+				if (this.#sessionEventGeneration !== lateToolUpdateGeneration) break;
+				this.emitExternalEvent(event);
+			}
+			pendingLateToolUpdates = undefined;
+		};
 
 		const config: AgentLoopConfig = {
 			model,
@@ -2273,6 +2338,7 @@ export class Agent {
 			presencePenalty: this.#presencePenalty,
 			repetitionPenalty: this.#repetitionPenalty,
 			serviceTier: this.#serviceTier,
+			disableReasoning: this.#disableReasoning,
 			hideThinkingSummary: this.#hideThinkingSummary,
 			toolInterruptPolicy: this.#toolInterruptPolicy,
 			sessionId: this.#sessionId,
@@ -2286,10 +2352,13 @@ export class Agent {
 			streamMaxRetries: this.#streamMaxRetries,
 			contextOverflowManaged: options?.contextOverflowManaged,
 			streamFirstEventTimeoutMs: this.#streamFirstEventTimeoutMs,
+			beforeProviderRequest: options?.beforeProviderRequest,
+			resolveProviderRequestModel: this.#resolveProviderRequestModel,
 			...(fallbackManaged
 				? {
 						fallbackManaged: true,
 						nextFallbackAttempt: options?.nextFallbackAttempt,
+						onManagedAttemptRefused: options?.onManagedAttemptRefused,
 						onManagedAttemptAccepted: options?.onManagedAttemptAccepted,
 						onManagedAttemptOutcome: async outcome => {
 							managedOutcome = outcome;
@@ -2332,6 +2401,11 @@ export class Agent {
 				context.systemPrompt = this.#state.systemPrompt;
 				context.tools = this.#state.tools;
 				await this.#beforeModelRequest?.(context);
+				// A live tier control (for example TUI /settings or /fast) can change
+				// while a multi-request run is in flight. Refresh the loop config before
+				// each model request so the next request uses the current tier without
+				// altering a request that is already streaming.
+				config.serviceTier = this.#serviceTier;
 			},
 			...(cursorExecHandlers ? { cursorExecHandlers } : {}),
 			...(cursorOnToolResult ? { cursorOnToolResult } : {}),
@@ -2459,6 +2533,15 @@ export class Agent {
 				return this.#shouldPause?.() ?? false;
 			},
 			holdAwaitedJobs: signal => this.#holdAwaitedJobs?.(signal) ?? Promise.resolve(undefined),
+			onLateToolUpdate: event => {
+				if (this.#sessionEventGeneration !== lateToolUpdateGeneration) return;
+				markLateToolUpdateEvent(event);
+				if (pendingLateToolUpdates) {
+					pendingLateToolUpdates.push(event);
+					return;
+				}
+				this.emitExternalEvent(event);
+			},
 			maintainContext: this.#maintainContext
 				? async (context, lifecycle) => {
 						if (this.#activeRunId !== runId) return "not-needed";
@@ -2569,6 +2652,7 @@ export class Agent {
 					}
 				}
 			}
+			flushLateToolUpdates();
 
 			if (this.#activeRunId !== runId) {
 				return;
@@ -2600,6 +2684,7 @@ export class Agent {
 				}
 			}
 		} catch (err: any) {
+			flushLateToolUpdates();
 			if (this.#activeRunId !== runId) {
 				return;
 			}
@@ -2612,8 +2697,14 @@ export class Agent {
 			// Keying on the name alone would also suppress a publication error that happens
 			// to be named "AbortError".
 			const cancelled = aborted && abortReason instanceof DOMException && abortReason.name === "AbortError";
-			const runtimeFailureCode = aborted ? "aborted" : (managedLocalErrorDiagnostic(err)?.errorKind ?? providerCode);
+			const localModelRefusal = !aborted && isLocalModelRefusal(err);
+			const runtimeFailureCode = aborted
+				? "aborted"
+				: localModelRefusal
+					? MODEL_UNAVAILABLE_CODE
+					: (managedLocalErrorDiagnostic(err)?.errorKind ?? providerCode);
 			const sanitized = sanitizeAgentFailure(err, runtimeFailureCode);
+			if (localModelRefusal) markLocalModelRefusal(sanitized);
 			const errorName = safeErrorName(err);
 			if (!aborted) {
 				logger.warn("Agent run failed", {
@@ -2653,7 +2744,7 @@ export class Agent {
 					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 				},
 				stopReason: aborted ? "aborted" : "error",
-				errorMessage: sanitized.message,
+				errorMessage: localModelRefusal && err instanceof Error ? err.message : sanitized.message,
 				errorCode: sanitized.code,
 				...(errorName ? { errorName } : {}),
 				errorStatus: safeErrorStatus(err),
@@ -2666,16 +2757,17 @@ export class Agent {
 				...(managedLocalErrorDiagnostic(err) ?? {}),
 				timestamp: Date.now(),
 			} as AgentMessage;
+			if (localModelRefusal) markLocalModelRefusal(errorMsg);
 
 			// Store the sanitized message only: the raw provider error may carry request
 			// bodies, credentials, or tokens (exact-head review P1).
-			this.#state.error = sanitizeAgentFailure(err).message;
+			this.#state.error = sanitized.message;
 			if (!aborted) {
 				this.#emit({
 					type: "agent_failed",
 					// Only the identity-checked local staging diagnostic may assert a
 					// local failure kind; a foreign self-declaration stays agent_failed.
-					error: sanitizeAgentFailure(err, runtimeFailureCode),
+					error: sanitized,
 					scope: handle.scope,
 				});
 			}
@@ -2756,11 +2848,14 @@ export class Agent {
 					}
 				} catch (err) {
 					if (ownership.isCurrent()) {
-						this.#state.error = sanitizeAgentFailure(err).message;
+						const localModelRefusal = isLocalModelRefusal(err);
+						const sanitized = sanitizeAgentFailure(err, localModelRefusal ? MODEL_UNAVAILABLE_CODE : undefined);
+						if (localModelRefusal) markLocalModelRefusal(sanitized);
+						this.#state.error = sanitized.message;
 						// The documented contract emits the sanitized diagnostic
 						// before the error terminal on this path too (exact-head
 						// review P2).
-						this.#emit({ type: "agent_failed", error: sanitizeAgentFailure(err) });
+						this.#emit({ type: "agent_failed", error: sanitized });
 						this.requestRunTerminal(managedLogicalRunOwner ?? runId, { stopReason: "error" });
 						if (this.#managedLogicalRunOwner === managedLogicalRunOwner) this.#managedLogicalRunOwner = undefined;
 					}

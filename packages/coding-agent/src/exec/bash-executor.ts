@@ -16,15 +16,24 @@ import { projectDeclaredSpawnHookNames, stripProjectSpawnHooks } from "@gajae-co
 import { Settings, type ShellMinimizerSettings } from "../config/settings";
 import { formatCrashDiagnosticNotice, writeCrashReport } from "../debug/crash-diagnostics";
 import {
+	awaitBoundedArtifactOperation,
+	boundArtifactSaveDiagnostic,
+	DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS,
 	DEFAULT_ARTIFACT_MAX_BYTES,
 	DEFAULT_MAX_BYTES,
+	ORIGINAL_ARTIFACT_UNAVAILABLE,
 	OutputSink,
 	type TerminalArtifactPublisher,
 	truncateHeadBytes,
 } from "../session/streaming-output";
 import { type ConfineNetworkMode, sandboxedShellCommand } from "../tools/confine-sandbox";
 import { confineSourceWorkerRefusal } from "../tools/confine-source-worker";
-import { formatArtifactReference, resolveOutputMaxColumns, resolveOutputSinkHeadBytes } from "../tools/output-meta";
+import {
+	bashArtifactSaveFailureNotice,
+	formatArtifactReference,
+	resolveOutputMaxColumns,
+	resolveOutputSinkHeadBytes,
+} from "../tools/output-meta";
 import { getOrCreateSnapshot } from "../utils/shell-snapshot";
 import { IsolatedShell } from "./isolated-shell";
 import { NON_INTERACTIVE_ENV } from "./non-interactive-env";
@@ -269,23 +278,34 @@ function normalizeExplicitSavedArtifact(
 	complete: boolean,
 	omittedBytes: number | undefined,
 ): BashArtifactSaveResult {
+	if (!artifactId) return { status: "failed", diagnostic: "storage returned no artifact id" };
 	if (complete) {
-		return (omittedBytes ?? 0) > 0
+		return (omittedBytes ?? 0) !== 0
 			? { status: "failed", diagnostic: "artifact save reported complete output with omitted bytes" }
 			: { status: "saved", artifactId, complete: true };
 	}
-	return typeof omittedBytes === "number" && omittedBytes > 0
+	return typeof omittedBytes === "number" && Number.isSafeInteger(omittedBytes) && omittedBytes > 0
 		? { status: "saved", artifactId, complete: false, omittedBytes }
 		: { status: "failed", diagnostic: "artifact save reported incomplete output without omitted bytes" };
 }
 
+const ARTIFACT_SAVE_REJECTED_DIAGNOSTIC = "artifact save rejected";
+
+function failedArtifactSaveDiagnostic(diagnostic: string): string {
+	return diagnostic.startsWith("failed:") || diagnostic.startsWith("unavailable:")
+		? diagnostic
+		: `failed: ${diagnostic}`;
+}
+
 function normalizeMinimizedSaveResult(value: BashMinimizedSaveReturn, originalText: string): BashArtifactSaveResult {
-	if (typeof value === "string") return summarizeLegacyArtifactSave(value, originalText);
 	if (!value) return { status: "unavailable" };
+	if (typeof value === "string") return summarizeLegacyArtifactSave(value, originalText);
 	if (!("status" in value)) {
 		return normalizeExplicitSavedArtifact(value.artifactId, value.complete, value.omittedBytes);
 	}
-	if (value.status !== "saved") return value;
+	if (value.status === "failed")
+		return { status: "failed", diagnostic: boundArtifactSaveDiagnostic(value.diagnostic) };
+	if (value.status === "unavailable") return value;
 	return normalizeExplicitSavedArtifact(value.artifactId, value.complete, value.omittedBytes);
 }
 
@@ -317,9 +337,9 @@ function minimizedSaveNotice(
 	result: BashArtifactSaveResult,
 	summary: { artifactId?: string; artifactTruncatedBytes?: number; artifactFailureDiagnostic?: string },
 ): string | undefined {
-	if (result.status === "failed") return `Bash output artifact save failed: ${result.diagnostic}`;
+	if (result.status === "failed") return bashArtifactSaveFailureNotice(result.diagnostic);
 	if (result.status === "unavailable" && !completeRawArtifactAvailable(summary)) {
-		return "Bash output artifact unavailable: full original output could not be stored because artifact storage is unavailable.";
+		return `Bash output artifact unavailable: ${ORIGINAL_ARTIFACT_UNAVAILABLE}`;
 	}
 	return undefined;
 }
@@ -871,14 +891,45 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		let minimizedSaveResult: BashArtifactSaveResult | undefined;
 		if (minimized && minimized.text !== minimized.originalText) {
 			sink.replace(minimized.text);
-			const saved = options?.onMinimizedSave
-				? await options.onMinimizedSave(minimized.originalText, {
+			const saveMinimized = options?.onMinimizedSave;
+			if (saveMinimized && options) {
+				const timeoutMs = DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS;
+				const outcome = await awaitBoundedArtifactOperation(() =>
+					saveMinimized.call(options, minimized.originalText, {
 						filter: minimized.filter,
 						inputBytes: minimized.inputBytes,
 						outputBytes: minimized.outputBytes,
-					})
-				: undefined;
-			minimizedSaveResult = normalizeMinimizedSaveResult(saved, minimized.originalText);
+					}),
+				);
+				if (outcome.status === "timed-out") {
+					minimizedSaveResult = {
+						status: "failed",
+						diagnostic: `artifact save timed out after ${timeoutMs}ms`,
+					};
+				} else if (outcome.status === "busy") {
+					minimizedSaveResult = {
+						status: "failed",
+						diagnostic: "artifact save skipped: pending artifact operation limit reached",
+					};
+				} else if (outcome.status === "failed") {
+					minimizedSaveResult = { status: "failed", diagnostic: ARTIFACT_SAVE_REJECTED_DIAGNOSTIC };
+				} else {
+					minimizedSaveResult = normalizeMinimizedSaveResult(outcome.value, minimized.originalText);
+				}
+				// The callback owns this capture. Never replay it (or the footer)
+				// through the terminal publisher, regardless of the save outcome.
+				sink.settleOriginalPublication(
+					minimizedSaveResult.status === "saved"
+						? {
+								status: "published",
+								artifactId: minimizedSaveResult.artifactId,
+								omittedBytes: minimizedSaveResult.omittedBytes,
+							}
+						: minimizedSaveResult,
+				);
+			} else {
+				minimizedSaveResult = { status: "unavailable" };
+			}
 			if (minimizedSaveResult.status === "saved") {
 				const sep = minimized.text.endsWith("\n") ? "" : "\n";
 				sink.push(`${sep}${minimizedArtifactFooter(minimizedSaveResult)}\n`);
@@ -903,11 +954,16 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		// Normal completion
 		const summary = await sink.dump();
 		const saveNotice = minimizedSaveResult ? minimizedSaveNotice(minimizedSaveResult, summary) : undefined;
+		const artifactFailureDiagnostic =
+			minimizedSaveResult?.status === "failed"
+				? (summary.artifactFailureDiagnostic ?? failedArtifactSaveDiagnostic(minimizedSaveResult.diagnostic))
+				: summary.artifactFailureDiagnostic;
 		return {
 			exitCode: winner.result.exitCode,
 			...(winner.result.signal ? { signal: winner.result.signal } : {}),
 			cancelled: false,
 			...summary,
+			...(artifactFailureDiagnostic !== undefined ? { artifactFailureDiagnostic } : {}),
 			...(saveNotice ? { output: appendModelNotice(summary.output, saveNotice) } : {}),
 		};
 	} catch (err) {

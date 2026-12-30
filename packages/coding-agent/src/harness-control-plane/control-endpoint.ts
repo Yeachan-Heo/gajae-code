@@ -154,7 +154,10 @@ export function callEndpoint(socketPath: string, req: EndpointRequest, timeoutMs
 					error.code === "ENOENT" ||
 					error.code === "ECONNREFUSED" ||
 					error.code === "ECONNRESET" ||
-					error.code === "EPIPE"
+					error.code === "EPIPE" ||
+					error.code === "EACCES" ||
+					error.code === "EPERM" ||
+					error.code === "ETIMEDOUT"
 				) {
 					reject(new EndpointUnreachableError(socketPath, error.code.toLowerCase()));
 				} else {

@@ -323,9 +323,12 @@ describe("default GJC definitions", () => {
 				"git rev-parse",
 				"git ls-files",
 			]);
-			expect(agent?.tools).toContain("web_search");
 			expect(agent?.tools).toContain("irc");
 		}
+		for (const agent of [architect, planner]) {
+			expect(agent?.tools).toContain("web_search");
+		}
+		expect(critic?.tools).not.toContain("web_search");
 		for (const agent of [executor, architect, planner, critic]) {
 			expect(agent?.model).toBeUndefined();
 		}

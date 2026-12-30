@@ -136,6 +136,11 @@ export interface FetchWithRetryOptions extends RequestInit {
 	 */
 	prepareInit?: (attempt: number) => RequestInit | Promise<RequestInit>;
 	/**
+	 * Optional synchronous hook run after `prepareInit` resolves and immediately
+	 * before `fetch` is invoked. Throwing aborts the request without retrying.
+	 */
+	beforeFetch?: (attempt: number) => void;
+	/**
 	 * Optional `fetch` implementation override. Defaults to `globalThis.fetch`.
 	 * Useful for routing requests through a proxy, instrumented transport, or
 	 * mock during tests.
@@ -167,6 +172,7 @@ export async function fetchWithRetry(
 		maxDelayMs = DEFAULT_MAX_DELAY_MS,
 		defaultDelayMs,
 		prepareInit,
+		beforeFetch,
 		fetch: fetchImpl = fetch,
 		...baseInit
 	} = options;
@@ -176,6 +182,7 @@ export async function fetchWithRetry(
 		if (signal?.aborted) throw new Error("Request was aborted");
 		const requestUrl = typeof url === "function" ? url(attempt) : url;
 		const init = prepareInit ? mergeInit(baseInit, await prepareInit(attempt)) : baseInit;
+		beforeFetch?.(attempt);
 
 		let response: Response;
 		try {

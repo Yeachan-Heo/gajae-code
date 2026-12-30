@@ -1,34 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
 
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import * as util from "node:util";
 
 import type * as native from "@gajae-code/natives";
 
 let nativeSessionStorageBindings: typeof import("@gajae-code/natives") | undefined;
-
-let realApplyOwnerOnlyPathSecurity: unknown;
-let realVerifyOwnerOnlyPathSecurity: unknown;
-
-function isUnmockedNativeFn(fn: unknown): boolean {
-	return typeof fn === "function" && !("mock" in fn) && Function.prototype.toString.call(fn).includes("[native code]");
-}
-
-function applyIncludesVerifyOnPosix(
-	native: Pick<typeof import("@gajae-code/natives"), "applyOwnerOnlyPathSecurity" | "verifyOwnerOnlyPathSecurity">,
-): boolean {
-	if (process.platform !== "darwin" && process.platform !== "linux") return false;
-	const applyFn = native.applyOwnerOnlyPathSecurity;
-	const verifyFn = native.verifyOwnerOnlyPathSecurity;
-	if (applyFn === realApplyOwnerOnlyPathSecurity && verifyFn === realVerifyOwnerOnlyPathSecurity) return true;
-	if (isUnmockedNativeFn(applyFn) && isUnmockedNativeFn(verifyFn)) {
-		realApplyOwnerOnlyPathSecurity = applyFn;
-		realVerifyOwnerOnlyPathSecurity = verifyFn;
-		return true;
-	}
-	return false;
-}
 
 function nativeSessionStorage(): typeof import("@gajae-code/natives") {
 	if (!nativeSessionStorageBindings) {
@@ -37,8 +16,20 @@ function nativeSessionStorage(): typeof import("@gajae-code/natives") {
 	return nativeSessionStorageBindings;
 }
 
+function windowsOrdinalCaseFold(value: string): string {
+	const folded = nativeSessionStorage().windowsOrdinalCaseFold(value);
+	if (folded !== value || os.platform() === "win32") return folded;
+	// Unit tests mock process.platform to exercise Windows alias handling on other hosts.
+	return value.toUpperCase();
+}
+
 import { getTrustedHomeDir, isEnoent, pathIsWithin, toError } from "@gajae-code/utils";
-import { validateNativeSecurityResult } from "../sdk/session-readonly/inspection";
+import {
+	identity,
+	type ManagedFileSnapshot,
+	sameIdentity,
+	validateNativeSecurityResult,
+} from "../sdk/session-readonly/inspection";
 import {
 	FileSessionReader,
 	type SessionStorageRangeSnapshot,
@@ -48,6 +39,8 @@ import {
 	statFromNode,
 	validateRangeReadBounds,
 } from "../sdk/session-readonly/storage";
+import { artifactTreeReplayCompatible } from "./internal/artifact-tree-replay";
+import { type ExplicitDeletePlan, runExplicitDelete } from "./internal/explicit-delete-journal";
 import type { ManagedGcProtocolScopeInspector } from "./internal/managed-session-scope";
 import {
 	assertManagedDirectoryRoot,
@@ -57,6 +50,10 @@ import {
 	renameFlagsUnsupported,
 	shouldFsyncManagedDirectory,
 } from "./internal/managed-session-storage";
+import {
+	consumeManagedSpillJournalCleanupCapability,
+	type ManagedSpillJournalCleanupCapability,
+} from "./internal/managed-spill-capability";
 import {
 	classifyNativePublishOutcome,
 	mayCleanCurrentStaging,
@@ -68,8 +65,12 @@ import {
 	hasSiblingTaskArtifactOwnerTranscript,
 	taskArtifactOwnerLocatorFromTranscriptBytes,
 } from "./internal/task-artifact-owner-transcript";
+import { appendLockBasenames } from "./internal/windows-append-locks";
+import { SESSION_STAGING_DIRNAME } from "./session-staging-paths";
 import { parseFirstJsonlLine } from "./session-transcript-header";
 import {
+	EMPTY_PAYLOAD_SHA256,
+	normalizeRetainedTreeSnapshot,
 	parseTaskArtifactOwnerDeletionEvidence,
 	parseTaskArtifactOwnerRetirementOutcome,
 	type TaskArtifactOwnerDeletionEvidence,
@@ -96,16 +97,21 @@ export function canonicalPathSync(value: string): string {
 // The home directory itself is trusted and may be a symlink; only the components
 // below it must be real directories, which assertNoReparsePath checks.
 
-/**
- * Stable identity of a transcript for its append-lock key: its parent's native realpath
- * (the on-disk spelling, so directory case aliases agree) plus its basename folded to
- * lower case. Folding makes case aliases agree even while the file does not exist yet,
- * when two first openers cannot learn its on-disk spelling; on a case-sensitive volume
- * it only lets two names differing in case share a lock, which merely serializes them.
- */
-function transcriptLockIdentity(transcriptPath: string): string {
+function foldedTranscriptName(transcriptPath: string): string {
+	const name = path.basename(transcriptPath);
+	// Fold Windows aliases first (e.g. Greek final sigma); retain lowercase ASCII lock keys.
+	return (process.platform === "win32" ? windowsOrdinalCaseFold(name) : name).toLowerCase();
+}
+
+// Use the on-disk parent but cover spelling aliases even before the file exists.
+function transcriptLockNames(transcriptPath: string): string[] {
 	const resolved = path.resolve(transcriptPath);
-	return path.join(fs.realpathSync.native(path.dirname(resolved)), path.basename(resolved).toLowerCase());
+	const parent = fs.realpathSync.native(path.dirname(resolved));
+	const name = (base: string) =>
+		`gjc-${createHash("sha256").update(path.join(parent, base)).digest("hex")}.append-lock`;
+	return appendLockBasenames(path.basename(resolved), value => windowsOrdinalCaseFold(value))
+		.map(name)
+		.sort();
 }
 
 /**
@@ -144,7 +150,7 @@ export interface RuntimeLockDirectory {
 
 /** A prepared append-lock path plus the identities of `.gjc`, `runtime`, and `append-locks`. */
 interface AppendLockTarget {
-	readonly lockPath: string;
+	readonly lockPaths: readonly string[];
 	readonly directories: readonly DirectoryIdentity[];
 }
 
@@ -189,6 +195,45 @@ function assertAppendLockTargetUnchanged(target: AppendLockTarget): void {
 	assertRuntimeLockDirectoryUnchanged(target.directories);
 }
 
+const VERIFIED_RUNTIME_LOCK_DIRS_MAX_ENTRIES = 256;
+const verifiedRuntimeLockDirs = new Map<string, { readonly dev: bigint; readonly ino: bigint }>();
+
+function tryVerifyCachedRuntimeLockDirectory(pathname: string, uid: number): DirectoryIdentity | undefined {
+	const cached = verifiedRuntimeLockDirs.get(pathname);
+	if (!cached) return undefined;
+	try {
+		const stat = fs.lstatSync(pathname, { bigint: true });
+		if (
+			!stat.isSymbolicLink() &&
+			stat.isDirectory() &&
+			(stat.mode & 0o777n) === 0o700n &&
+			Number(stat.uid) === uid &&
+			stat.dev === cached.dev &&
+			stat.ino === cached.ino
+		) {
+			// Metadata alone cannot detect every ACL mutation (notably macOS extended
+			// ACLs), so re-run native owner-only/ACL verification before trusting the cache.
+			const verified = validateNativeSecurityResult(
+				nativeSessionStorage().verifyOwnerOnlyPathSecurity(pathname, "directory"),
+				"verify",
+				"directory",
+			);
+			if (verified.ok) return { path: pathname, dev: stat.dev, ino: stat.ino };
+		}
+	} catch {
+		// Fall through to full native security verification/repair.
+	}
+	verifiedRuntimeLockDirs.delete(pathname);
+	return undefined;
+}
+
+function recordVerifiedRuntimeLockDirectory(identity: DirectoryIdentity): void {
+	if (verifiedRuntimeLockDirs.size >= VERIFIED_RUNTIME_LOCK_DIRS_MAX_ENTRIES) {
+		verifiedRuntimeLockDirs.clear();
+	}
+	verifiedRuntimeLockDirs.set(identity.path, { dev: identity.dev, ino: identity.ino });
+}
+
 /**
  * Create `<trusted home>/.gjc/runtime/<name>` for kernel or exclusive-file locks, with the
  * checks every lock namespace shares, and capture its directories' identities for
@@ -205,6 +250,46 @@ export function prepareRuntimeLockDirectory(
 	const gjcRoot = path.join(home, ".gjc");
 	const appendLockRuntimeRoot = path.join(gjcRoot, "runtime");
 	const lockRoot = path.join(appendLockRuntimeRoot, name);
+	const label = runtimeLockDirectoryLabel(name);
+	const uid = process.platform === "linux" || process.platform === "darwin" ? process.getuid?.() : undefined;
+	if (uid !== undefined) {
+		const cachedGjcRoot = tryVerifyCachedRuntimeLockDirectory(gjcRoot, uid);
+		const cachedRuntimeRoot = cachedGjcRoot
+			? tryVerifyCachedRuntimeLockDirectory(appendLockRuntimeRoot, uid)
+			: undefined;
+		const cachedLockRoot = cachedRuntimeRoot ? tryVerifyCachedRuntimeLockDirectory(lockRoot, uid) : undefined;
+		if (cachedGjcRoot && cachedRuntimeRoot && cachedLockRoot) {
+			return {
+				path: lockRoot,
+				directories: [cachedGjcRoot, cachedRuntimeRoot, cachedLockRoot],
+				label,
+			};
+		}
+		// Any component that missed or drifted falls back to full native security checks.
+		if (!cachedGjcRoot) {
+			verifiedRuntimeLockDirs.delete(appendLockRuntimeRoot);
+			verifiedRuntimeLockDirs.delete(lockRoot);
+		} else if (!cachedRuntimeRoot) {
+			verifiedRuntimeLockDirs.delete(lockRoot);
+		}
+		// No component below the trusted home may be a reparse point, including `.gjc`,
+		// which ensureManagedDirectory would otherwise create through recursively.
+		assertNoReparsePath(lockRoot);
+		if (!cachedGjcRoot) ensureManagedDirectory(gjcRoot, undefined, "default");
+		if (!cachedRuntimeRoot) ensureManagedDirectory(appendLockRuntimeRoot, undefined, "default");
+		if (!cachedLockRoot) ensureManagedDirectory(lockRoot, undefined, "default");
+		const directories = [
+			cachedGjcRoot ?? realDirectoryIdentity(gjcRoot, label),
+			cachedRuntimeRoot ?? realDirectoryIdentity(appendLockRuntimeRoot, label),
+			cachedLockRoot ?? realDirectoryIdentity(lockRoot, label),
+		];
+		for (const identity of directories) recordVerifiedRuntimeLockDirectory(identity);
+		return {
+			path: lockRoot,
+			directories,
+			label,
+		};
+	}
 	// No component below the trusted home may be a reparse point, including `.gjc`,
 	// which ensureManagedDirectory would otherwise create through recursively.
 	assertNoReparsePath(lockRoot);
@@ -216,7 +301,6 @@ export function prepareRuntimeLockDirectory(
 	ensureManagedDirectory(gjcRoot, undefined, policy);
 	ensureManagedDirectory(appendLockRuntimeRoot, undefined, policy);
 	ensureManagedDirectory(lockRoot, undefined, policy);
-	const label = runtimeLockDirectoryLabel(name);
 	return {
 		path: lockRoot,
 		directories: [gjcRoot, appendLockRuntimeRoot, lockRoot].map(directory => realDirectoryIdentity(directory, label)),
@@ -227,10 +311,7 @@ export function prepareRuntimeLockDirectory(
 function prepareAppendLockTarget(transcriptPath: string): AppendLockTarget {
 	const directory = prepareRuntimeLockDirectory("append-locks");
 	return {
-		lockPath: path.join(
-			directory.path,
-			`gjc-${createHash("sha256").update(transcriptLockIdentity(transcriptPath)).digest("hex")}.append-lock`,
-		),
+		lockPaths: transcriptLockNames(transcriptPath).map(name => path.join(directory.path, name)),
 		directories: directory.directories,
 	};
 }
@@ -245,23 +326,76 @@ export function acquireTranscriptAppendLockSync(
 	transcriptPath: string,
 ): SessionStorageExclusiveLock | undefined {
 	if (!storage.acquireExclusiveLockSync) return undefined;
-	const target = prepareAppendLockTarget(transcriptPath);
+	return acquirePreparedAppendLock(
+		prepareAppendLockTarget(transcriptPath),
+		storage.acquireExclusiveLockSync.bind(storage),
+	);
+}
+
+// Acquisition can fail before a writer receives a handle to close. Keep only
+// failed rollbacks so the next acquisition can release this process's own lock.
+const pendingAppendLockRollbacks = new Map<string, SessionStorageExclusiveLock>();
+
+function rollbackAppendLock(pathname: string, handle: SessionStorageExclusiveLock): void {
+	try {
+		handle.releaseSync();
+	} catch {
+		pendingAppendLockRollbacks.set(pathname, handle);
+		handle.releaseSync();
+		pendingAppendLockRollbacks.delete(pathname);
+	}
+}
+
+function acquirePreparedAppendLock(
+	target: AppendLockTarget,
+	acquire: (pathname: string) => SessionStorageExclusiveLock | undefined,
+): SessionStorageExclusiveLock {
 	assertAppendLockTargetUnchanged(target);
 	const deadline = Date.now() + 5_000;
-	for (;;) {
-		const handle = storage.acquireExclusiveLockSync(target.lockPath);
-		if (handle) {
-			try {
-				assertAppendLockTargetUnchanged(target);
-			} catch (error) {
-				handle.releaseSync();
-				throw error;
-			}
-			return handle;
+	const take = (pathname: string): SessionStorageExclusiveLock => {
+		const pending = pendingAppendLockRollbacks.get(pathname);
+		if (pending) {
+			pending.releaseSync();
+			pendingAppendLockRollbacks.delete(pathname);
 		}
-		if (Date.now() >= deadline) throw new Error("exclusive_lock_acquire_timeout");
-		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
+		for (;;) {
+			const handle = acquire(pathname);
+			if (handle) {
+				try {
+					assertAppendLockTargetUnchanged(target);
+					return handle;
+				} catch (error) {
+					rollbackAppendLock(pathname, handle);
+					throw error;
+				}
+			}
+			if (Date.now() >= deadline) throw new Error("exclusive_lock_acquire_timeout");
+			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
+		}
+	};
+	if (target.lockPaths.length === 1) return take(target.lockPaths[0]!);
+	const held = new Map<string, SessionStorageExclusiveLock>();
+	function release(rollback: boolean): void {
+		const errors: unknown[] = [];
+		for (const [pathname, handle] of held) {
+			try {
+				if (rollback) rollbackAppendLock(pathname, handle);
+				else handle.releaseSync();
+				held.delete(pathname);
+			} catch (error) {
+				errors.push(error);
+			}
+		}
+		if (errors.length === 1) throw errors[0];
+		if (errors.length) throw new AggregateError(errors, "append_lock_release_failed");
 	}
+	try {
+		for (const pathname of target.lockPaths) held.set(pathname, take(pathname));
+	} catch (error) {
+		release(true);
+		throw error;
+	}
+	return { releaseSync: () => release(false) };
 }
 
 export interface SessionStorageExactReplacementExpectation {
@@ -398,6 +532,8 @@ export interface SessionStorageWriterOpenOptions {
 	securityContext?: SessionStorageSecurityContext;
 	/** Enable bounded synchronous buffering for disposable sidecar writes. */
 	bufferSize?: number;
+	/** Existing-only open; verify this publication under the lock before the first append. */
+	expectedFirstAppend?: ManagedFileSnapshot["identity"];
 	/** Internal lock provider for cross-process append serialization. */
 	appendLock?: (path: string) => SessionStorageExclusiveLock | undefined;
 }
@@ -549,6 +685,43 @@ export interface StagedStreamingWriter {
 	closeSync(): void;
 	/** Atomically publish the staged file at the destination only while it is absent. */
 	publishNoReplace(): void;
+	/**
+	 * Exact publication evidence pinned by the last successful file-backed
+	 * no-replace publish (`dev`, `ino`, `nlink`, `size`, `mtimeNs`, `sha256`).
+	 * Absent or `undefined` for in-memory/non-file backends.
+	 */
+	getPublicationIdentity?(): SessionStorageFileIdentity | undefined;
+	/**
+	 * Identity of the destination inode confirmed by a committed native
+	 * no-replace publish before fallible post-publication verification. It stays
+	 * available if a later fsync, digest read-back, or cleanup step throws so the
+	 * caller can reconcile or remove only that exact file.
+	 */
+	getConfirmedPublicationIdentity?(): SessionStorageFileIdentity | undefined;
+	/**
+	 * Conditionally remove the exact object this writer published, bound to its
+	 * writer-proven publication identity and expected digest. Returns true when the
+	 * published object is gone (including already absent), false when a replacement
+	 * now occupies the destination path. Writers without writer-proven identity or
+	 * atomic conditional deletion must omit this method so cleanup fails closed
+	 * instead of falling back to path-based unlink.
+	 */
+	unlinkPublishedExactSync?(expectedSha256: string): boolean;
+}
+
+export type StagedPublicationOutcome = "not_published" | "unknown";
+const stagedPublicationOutcomes = new WeakMap<Error, StagedPublicationOutcome>();
+
+/** @internal Record whether a failed staged publication could have mutated the destination. */
+export function markStagedPublicationFailure(error: unknown, outcome: StagedPublicationOutcome): Error {
+	const normalized = toError(error);
+	stagedPublicationOutcomes.set(normalized, outcome);
+	return normalized;
+}
+
+/** @internal Fail-closed classification of a staged publication failure. */
+export function stagedPublicationOutcomeOf(error: unknown): StagedPublicationOutcome {
+	return error instanceof Error ? (stagedPublicationOutcomes.get(error) ?? "unknown") : "unknown";
 }
 
 export interface SessionStorageExclusiveLock {
@@ -593,6 +766,8 @@ export interface SessionStorage extends SessionStorageReader {
 	openBufferedWriter?(path: string, options?: SessionStorageWriterOpenOptions): SessionStorageBufferedWriter;
 	/** Open a staged streaming writer for one immutable one-shot destination (additive). */
 	openStagedWriter?(path: string, options?: SessionStorageWriterOpenOptions): StagedStreamingWriter;
+	/** Filesystem backends serialize rename with sibling cleanup. Virtual stores have no host pathname. */
+	acquireTranscriptPublicationLockSync?(file: string): SessionStorageExclusiveLock;
 	/** Acquire an owner-bound exclusive lock; returns undefined while another owner holds it. */
 	acquireExclusiveLockSync?(
 		path: string,
@@ -623,6 +798,16 @@ export type VerifiedDeleteFailureKind =
 	| "header"
 	| "cwd"
 	| "artifacts";
+
+function pathPresentNoFollow(pathname: string, kind: VerifiedDeleteFailureKind = "artifacts"): boolean {
+	try {
+		fs.lstatSync(pathname);
+		return true;
+	} catch (error) {
+		if (isEnoent(error)) return false;
+		throw new SessionDeleteVerificationError(kind, "durability_failed", { cause: toError(error) });
+	}
+}
 
 /**
  * Thrown by {@link deleteSessionVerified} when canonical containment, transcript
@@ -668,6 +853,8 @@ export interface VerifiedSessionDeleteTarget {
 	expectedArtifactsTree?: NativeDirectoryTreeSnapshot;
 	/** Identity-bound quarantine path retained when recursive artifact cleanup failed. */
 	detachedArtifactsPath?: string;
+	/** Receipt-bound retained root was observed actually absent before transcript deletion. */
+	detachedArtifactsAbsentAtAuthorization?: true;
 	/** Identity-bound quarantine path retained when transcript unlink deferred cleanup. */
 	detachedTranscriptPath?: string;
 	/** Native-retained publisher successor observed during transcript cleanup. */
@@ -703,6 +890,8 @@ export interface VerifiedSessionDeleteTarget {
 	plannedArtifactsPath?: string;
 	/** Caller-published, no-replace quarantine pathname for the next transcript detach. */
 	plannedTranscriptPath?: string;
+	/** Verified retirement replays the same payload at its planned name, without an exchange placeholder. */
+	retainTranscriptProof?: true;
 	/** Set only after a durable caller receipt records successful artifact removal. */
 	artifactsRemoved?: true;
 }
@@ -827,6 +1016,7 @@ type NativeExactUnlink = (
 		nlink?: bigint;
 		size: bigint;
 		mtimeNs: bigint;
+		ctimeNs?: bigint;
 		parentDev?: bigint;
 		parentIno?: bigint;
 		/** Required for regular-file deletion; directories are identity-bound only. */
@@ -837,22 +1027,11 @@ type NativeExactUnlink = (
 	},
 ) => NativeExactUnlinkResult;
 
-function nativeExactUnlink(
-	pathname: string,
-	identity: {
-		dev: bigint;
-		ino: bigint;
-		nlink?: bigint;
-		size: bigint;
-		mtimeNs: bigint;
-		/** Required for regular-file deletion; directories are identity-bound only. */
-		sha256?: string;
-		parentDev?: bigint;
-		parentIno?: bigint;
-		directory?: boolean;
-		quarantineName?: string;
-	},
-): NativeExactUnlinkResult {
+function retainedUnlink(pathname: string, identity: Parameters<NativeExactUnlink>[1]): NativeExactUnlinkResult {
+	return (nativeSessionStorage().exactUnlinkRetained as unknown as NativeExactUnlink)(pathname, identity);
+}
+
+function nativeExactUnlink(pathname: string, identity: Parameters<NativeExactUnlink>[1]): NativeExactUnlinkResult {
 	return (nativeSessionStorage().exactUnlink as unknown as NativeExactUnlink)(pathname, identity);
 }
 
@@ -872,6 +1051,81 @@ export type NativeDirectoryTreeSnapshot = {
 	rootIno: string;
 	entries: NativeDirectoryTreeEntry[];
 };
+/** Derived spill identity, including generation evidence available at capture. */
+export interface SessionDerivedFileIdentity extends SessionStorageFileIdentity {
+	ctimeNs: bigint;
+	birthtimeNs?: bigint;
+}
+/** One exact derived spill file captured before transcript deletion. */
+export interface SessionDerivedFileAuthorization {
+	readonly path: string;
+	readonly identity: SessionDerivedFileIdentity;
+	/** Caller-planned no-replace quarantine destination bound before any mutation. */
+	readonly plannedQuarantinePath: string;
+}
+/** Journaled spill authority bound to the transcript target before retirement. */
+export interface SessionDerivedSpillJournalFile extends SessionDerivedFileAuthorization {
+	readonly name: string;
+}
+/** Target identity bound into a durable spill-cleanup tombstone entry. */
+export interface SessionDerivedSpillJournalTargetIdentity {
+	readonly canonicalPath: string;
+	readonly sessionId: string;
+	readonly dev: bigint;
+	readonly ino: bigint;
+	readonly size: number;
+	readonly mtimeMs: number;
+	readonly mtimeNs: bigint;
+	readonly sha256: string;
+}
+/** Durable description of spilt files authorized before transcript deletion. */
+export interface SessionDerivedSpillJournal {
+	readonly schemaVersion: 1;
+	readonly transcriptPath: string;
+	readonly targetIdentity: SessionDerivedSpillJournalTargetIdentity;
+	readonly parentIdentity: { readonly dev: bigint; readonly ino: bigint };
+	readonly spillFiles: readonly SessionDerivedSpillJournalFile[];
+}
+/** Caller-verified live transcript identity accepted by derived-artifact capture. */
+export interface SessionDerivedTranscriptIdentity {
+	readonly dev: bigint;
+	readonly ino: bigint;
+	readonly nlink?: bigint;
+	readonly size: number;
+	readonly mtimeNs?: bigint;
+	readonly sha256?: string;
+}
+export interface SessionDerivedArtifactsAuthorization {
+	readonly transcriptPath: string;
+	readonly parentIdentity: { readonly dev: bigint; readonly ino: bigint };
+	readonly artifacts?: {
+		readonly identity: SessionStorageFileIdentity;
+		readonly tree: NativeDirectoryTreeSnapshot;
+	};
+	readonly spillFiles: readonly SessionDerivedFileAuthorization[];
+}
+/** Per-spill completion receipt for absence that has no remaining filesystem residue. */
+export interface SessionDerivedCompletedSpill {
+	readonly spillPath: string;
+	readonly plannedQuarantinePath: string;
+}
+/** Native interruption evidence preserved for an explicit retry. */
+export interface SessionDerivedSpillCleanupEvidence {
+	readonly spillPath?: string;
+	readonly plannedQuarantinePath?: string;
+	readonly detachedPath?: string;
+	readonly retainedSuccessorPath?: string;
+	readonly retainedPlaceholderPath?: string;
+	readonly retainedUnknownPath?: string;
+	readonly completedSpills?: readonly SessionDerivedCompletedSpill[];
+	readonly payloadDurable?: true;
+}
+export type SessionDerivedArtifactsCleanupResult =
+	| { readonly kind: "cleaned" }
+	| ({
+			readonly kind: "pending";
+			readonly error: SessionDeleteVerificationError;
+	  } & SessionDerivedSpillCleanupEvidence);
 type NativeDirectoryTreeResult =
 	| { ok: true; snapshot: NativeDirectoryTreeSnapshot }
 	| { ok: false; code: string; snapshot?: undefined };
@@ -881,6 +1135,7 @@ type NativeDirectoryTreeApi = {
 		pathname: string,
 		snapshot: NativeDirectoryTreeSnapshot,
 		parentIdentity: { dev: bigint; ino: bigint },
+		detachOnly?: boolean,
 	): NativeExactUnlinkResult;
 };
 function nativeDirectoryTreeApi(): NativeDirectoryTreeApi {
@@ -896,28 +1151,740 @@ function snapshotDirectoryTree(pathname: string): NativeDirectoryTreeSnapshot {
 		);
 	return result.snapshot;
 }
+const EMPTY_DERIVED_SHA256 = createHash("sha256").update("").digest("hex");
+
+// Windows directory listings preserve spelling. Ordinal folding keeps UTF-16
+// offsets stable when comparing only the reserved prefix of an entry.
+function deletionPrefixMatcher(prefix: string): (name: string) => boolean {
+	if (process.platform !== "win32") return name => name.startsWith(prefix);
+	const fold = windowsOrdinalCaseFold;
+	const folded = fold(prefix);
+	return name => name.startsWith(prefix) || fold(name.slice(0, prefix.length)) === folded;
+}
+
+function spillNamespaceStartsWith(candidate: string, prefix: string, caseInsensitive: boolean): boolean {
+	return caseInsensitive ? candidate.toLowerCase().startsWith(prefix.toLowerCase()) : candidate.startsWith(prefix);
+}
+
+function derivedPathPresent(pathname: string): boolean {
+	try {
+		fs.lstatSync(pathname);
+		return true;
+	} catch (error) {
+		if (isEnoent(error)) return false;
+		throw new SessionDeleteVerificationError("stat", "Derived artifact path could not be inspected", {
+			cause: toError(error),
+		});
+	}
+}
+
+function isLiveNeighborTranscriptArtifactsDirectory(pathname: string): boolean {
+	let candidate: fs.BigIntStats;
+	try {
+		candidate = fs.lstatSync(pathname, { bigint: true });
+	} catch (error) {
+		if (isEnoent(error)) return false;
+		throw new SessionDeleteVerificationError("stat", "Derived artifact could not be inspected", {
+			cause: toError(error),
+		});
+	}
+	if (candidate.isSymbolicLink() || !candidate.isDirectory()) return false;
+	let neighbor: fs.BigIntStats;
+	try {
+		neighbor = fs.lstatSync(`${pathname}.jsonl`, { bigint: true });
+	} catch (error) {
+		if (isEnoent(error)) return false;
+		throw new SessionDeleteVerificationError("stat", "Derived artifact could not be inspected", {
+			cause: toError(error),
+		});
+	}
+	return !neighbor.isSymbolicLink() && neighbor.isFile();
+}
+
+// Persist the requested owner spelling so journal and cleanup checks remain
+// literal. A folded directory entry alone is not file authority on Windows.
+function captureSpillAlias(candidate: string, requested: string): SessionDerivedFileIdentity | undefined {
+	if (isLiveNeighborTranscriptArtifactsDirectory(candidate)) return undefined;
+	const identity = captureRegularFileIdentity(requested);
+	if (identity && requested !== candidate) {
+		const listed = fs.lstatSync(candidate, { bigint: true });
+		if (listed.dev !== identity.dev || listed.ino !== identity.ino) return undefined;
+	}
+	return identity;
+}
+
+function spillBirthtime(stat: fs.BigIntStats): bigint | undefined {
+	return typeof stat.birthtimeNs === "bigint" && stat.birthtimeNs > 0n ? stat.birthtimeNs : undefined;
+}
+
+function captureRegularFileIdentity(pathname: string): SessionDerivedFileIdentity | undefined {
+	let pre: fs.BigIntStats;
+	try {
+		pre = fs.lstatSync(pathname, { bigint: true });
+	} catch (error) {
+		if (isEnoent(error)) return undefined;
+		throw new SessionDeleteVerificationError("stat", "Derived artifact could not be inspected", {
+			cause: toError(error),
+		});
+	}
+	if (pre.isSymbolicLink() || !pre.isFile() || pre.nlink !== 1n)
+		throw new SessionDeleteVerificationError("identity", "Derived artifact is not a single-link regular file");
+	let fd: number;
+	try {
+		fd = fs.openSync(pathname, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (fs.constants.O_NOFOLLOW ?? 0));
+	} catch (error) {
+		if (isEnoent(error)) return undefined;
+		throw new SessionDeleteVerificationError(
+			(error as NodeJS.ErrnoException).code === "ELOOP" ? "symlink" : "stat",
+			"Derived artifact could not be opened",
+			{ cause: toError(error) },
+		);
+	}
+	try {
+		const before = fs.fstatSync(fd, { bigint: true });
+		if (
+			!before.isFile() ||
+			before.nlink !== 1n ||
+			before.dev !== pre.dev ||
+			before.ino !== pre.ino ||
+			before.size !== pre.size ||
+			before.mtimeNs !== pre.mtimeNs ||
+			before.ctimeNs !== pre.ctimeNs ||
+			spillBirthtime(before) !== spillBirthtime(pre)
+		)
+			throw new SessionDeleteVerificationError("identity", "Derived artifact changed before identity capture");
+		const hash = createHash("sha256");
+		const buffer = Buffer.allocUnsafe(64 * 1024);
+		let total = 0;
+		for (;;) {
+			const read = fs.readSync(fd, buffer, 0, buffer.length, null);
+			if (read === 0) break;
+			hash.update(buffer.subarray(0, read));
+			total += read;
+		}
+		const after = fs.fstatSync(fd, { bigint: true });
+		if (
+			total !== Number(before.size) ||
+			after.dev !== before.dev ||
+			after.ino !== before.ino ||
+			after.size !== before.size ||
+			after.mtimeNs !== before.mtimeNs ||
+			after.ctimeNs !== before.ctimeNs ||
+			spillBirthtime(after) !== spillBirthtime(before)
+		)
+			throw new SessionDeleteVerificationError("identity", "Derived artifact changed while hashing");
+		const birthtimeNs = spillBirthtime(before);
+		return {
+			dev: before.dev,
+			ino: before.ino,
+			nlink: before.nlink,
+			size: Number(before.size),
+			mtimeNs: before.mtimeNs,
+			ctimeNs: before.ctimeNs,
+			...(birthtimeNs !== undefined ? { birthtimeNs } : {}),
+			sha256: hash.digest("hex"),
+		};
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
+function sameDerivedGeneration(
+	left: SessionDerivedFileIdentity,
+	right: SessionDerivedFileIdentity,
+	detached: boolean,
+): boolean {
+	return (
+		left.birthtimeNs === right.birthtimeNs &&
+		(left.ctimeNs === right.ctimeNs || (detached && left.birthtimeNs !== undefined))
+	);
+}
+
+function sameDerivedFileIdentity(
+	left: SessionDerivedFileIdentity,
+	right: SessionDerivedFileIdentity,
+	detached = false,
+): boolean {
+	return (
+		sameDerivedGeneration(left, right, detached) &&
+		left.dev === right.dev &&
+		left.ino === right.ino &&
+		left.nlink === right.nlink &&
+		left.size === right.size &&
+		left.mtimeNs === right.mtimeNs &&
+		left.sha256 === right.sha256
+	);
+}
+
+function captureLiveTranscriptIdentity(
+	pathname: string,
+	expected?: SessionDerivedTranscriptIdentity,
+): SessionStorageFileIdentity {
+	let named: fs.BigIntStats;
+	try {
+		named = fs.lstatSync(pathname, { bigint: true });
+	} catch (error) {
+		throw new SessionDeleteVerificationError("stat", "Transcript is missing or could not be inspected", {
+			cause: toError(error),
+		});
+	}
+	if (named.isSymbolicLink()) throw new SessionDeleteVerificationError("symlink", "Transcript path is a symlink");
+	if (!named.isFile()) throw new SessionDeleteVerificationError("identity", "Transcript is not a regular file");
+	if (named.nlink !== 1n)
+		throw new SessionDeleteVerificationError("identity", "Transcript is not a single-link regular file");
+	let fd: number;
+	try {
+		fd = fs.openSync(pathname, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (fs.constants.O_NOFOLLOW ?? 0));
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		throw new SessionDeleteVerificationError(
+			code === "ELOOP" ? "symlink" : "stat",
+			"Transcript could not be opened",
+			{
+				cause: toError(error),
+			},
+		);
+	}
+	try {
+		const before = fs.fstatSync(fd, { bigint: true });
+		if (
+			!before.isFile() ||
+			before.nlink !== 1n ||
+			before.dev !== named.dev ||
+			before.ino !== named.ino ||
+			before.size !== named.size ||
+			before.mtimeNs !== named.mtimeNs
+		)
+			throw new SessionDeleteVerificationError("identity", "Transcript changed before identity capture");
+		let sha256 = "";
+		if (expected?.sha256 !== undefined) {
+			const hash = createHash("sha256");
+			const buffer = Buffer.allocUnsafe(64 * 1024);
+			for (;;) {
+				const count = fs.readSync(fd, buffer, 0, buffer.length, null);
+				if (count === 0) break;
+				hash.update(buffer.subarray(0, count));
+			}
+			const after = fs.fstatSync(fd, { bigint: true });
+			if (
+				after.dev !== before.dev ||
+				after.ino !== before.ino ||
+				after.nlink !== before.nlink ||
+				after.size !== before.size ||
+				after.mtimeNs !== before.mtimeNs ||
+				after.ctimeNs !== before.ctimeNs
+			)
+				throw new SessionDeleteVerificationError("identity", "Transcript changed while hashing");
+			sha256 = hash.digest("hex");
+		}
+		if (expected) {
+			if (
+				expected.dev !== before.dev ||
+				expected.ino !== before.ino ||
+				expected.size !== Number(before.size) ||
+				(expected.nlink !== undefined && expected.nlink !== before.nlink) ||
+				(expected.mtimeNs !== undefined && expected.mtimeNs !== before.mtimeNs) ||
+				(expected.sha256 !== undefined && expected.sha256 !== sha256)
+			)
+				throw new SessionDeleteVerificationError("identity", "Transcript identity does not match authorization");
+		}
+		return {
+			dev: before.dev,
+			ino: before.ino,
+			nlink: before.nlink,
+			size: Number(before.size),
+			mtimeNs: before.mtimeNs,
+			sha256,
+		};
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
+function assertLiveTranscriptUnchanged(pathname: string, expected: SessionStorageFileIdentity): void {
+	let stat: fs.BigIntStats;
+	try {
+		stat = fs.lstatSync(pathname, { bigint: true });
+	} catch (error) {
+		throw new SessionDeleteVerificationError("stat", "Transcript could not be revalidated", {
+			cause: toError(error),
+		});
+	}
+	if (
+		stat.isSymbolicLink() ||
+		!stat.isFile() ||
+		stat.nlink !== expected.nlink ||
+		stat.dev !== expected.dev ||
+		stat.ino !== expected.ino ||
+		Number(stat.size) !== expected.size ||
+		stat.mtimeNs !== expected.mtimeNs
+	)
+		throw new SessionDeleteVerificationError("identity", "Transcript changed during derived-artifact authorization");
+}
+
+const journaledAuthorizations = new WeakSet<SessionDerivedArtifactsAuthorization>();
+const issuedDerivedAuthorizations = new WeakSet<SessionDerivedArtifactsAuthorization>();
+
+function sameDerivedSpillTranscriptPath(left: string, right: string): boolean {
+	const resolvedLeft = path.resolve(left);
+	const resolvedRight = path.resolve(right);
+	if (resolvedLeft === resolvedRight) return true;
+	return process.platform === "win32" && resolvedLeft.toLowerCase() === resolvedRight.toLowerCase();
+}
+
+function validateDerivedSpillIdentity(identity: SessionDerivedFileIdentity): void {
+	if (
+		typeof identity.dev !== "bigint" ||
+		typeof identity.ino !== "bigint" ||
+		identity.nlink !== 1n ||
+		!Number.isSafeInteger(identity.size) ||
+		identity.size < 0 ||
+		typeof identity.mtimeNs !== "bigint" ||
+		typeof identity.ctimeNs !== "bigint" ||
+		(identity.birthtimeNs !== undefined && typeof identity.birthtimeNs !== "bigint") ||
+		typeof identity.sha256 !== "string" ||
+		!/^[0-9a-f]{64}$/u.test(identity.sha256)
+	)
+		throw new Error("durability_failed");
+}
+
+function validateDerivedSpillJournalTarget(journal: SessionDerivedSpillJournal): void {
+	const target = journal.targetIdentity;
+	if (
+		!target ||
+		typeof target.canonicalPath !== "string" ||
+		typeof target.sessionId !== "string" ||
+		target.sessionId.length === 0 ||
+		typeof target.dev !== "bigint" ||
+		typeof target.ino !== "bigint" ||
+		!Number.isSafeInteger(target.size) ||
+		target.size < 0 ||
+		typeof target.mtimeMs !== "number" ||
+		!Number.isFinite(target.mtimeMs) ||
+		typeof target.mtimeNs !== "bigint" ||
+		typeof target.sha256 !== "string" ||
+		!/^[0-9a-f]{64}$/u.test(target.sha256)
+	)
+		throw new Error("durability_failed");
+}
+
+function derivedSpillJournalAuthorization(
+	transcriptPath: string,
+	journal: SessionDerivedSpillJournal,
+): SessionDerivedArtifactsAuthorization {
+	if (journal?.schemaVersion !== 1) throw new Error("durability_failed");
+	const resolved = path.resolve(transcriptPath);
+	if (
+		!resolved.endsWith(".jsonl") ||
+		!sameDerivedSpillTranscriptPath(journal.transcriptPath, resolved) ||
+		path.resolve(journal.transcriptPath) !== journal.transcriptPath
+	)
+		throw new Error("durability_failed");
+	validateDerivedSpillJournalTarget(journal);
+	if (!sameDerivedSpillTranscriptPath(journal.targetIdentity.canonicalPath, resolved))
+		throw new Error("durability_failed");
+	const parent = journal.parentIdentity;
+	if (!parent || typeof parent.dev !== "bigint" || typeof parent.ino !== "bigint")
+		throw new Error("durability_failed");
+	if (!Array.isArray(journal.spillFiles) || journal.spillFiles.length === 0) throw new Error("durability_failed");
+	const directory = path.dirname(resolved);
+	const caseInsensitiveSpillPaths = process.platform === "win32";
+	const allDerivedPaths = new Set<string>([resolved, resolved.slice(0, -6)]);
+	const register = (pathname: string): void => {
+		if (allDerivedPaths.has(pathname)) throw new Error("durability_failed");
+		allDerivedPaths.add(pathname);
+	};
+	const spillPrefix = `${resolved}.spill.`;
+	const spillFiles: SessionDerivedFileAuthorization[] = [];
+	for (const spill of journal.spillFiles) {
+		if (
+			!spill ||
+			spill.name !== path.basename(spill.path) ||
+			spill.path !== path.resolve(spill.path) ||
+			path.dirname(spill.path) !== directory ||
+			!spillNamespaceStartsWith(spill.path, spillPrefix, caseInsensitiveSpillPaths) ||
+			!isDerivedSessionMemoryFile(spill.path, resolved, { caseInsensitive: caseInsensitiveSpillPaths })
+		)
+			throw new Error("durability_failed");
+		validateDerivedSpillIdentity(spill.identity);
+		register(spill.path);
+		const planned = spill.plannedQuarantinePath;
+		if (
+			planned !== path.resolve(planned) ||
+			path.dirname(planned) !== directory ||
+			!path.basename(planned).startsWith(".gjc-delete-spill-") ||
+			planned === spill.path
+		)
+			throw new Error("durability_failed");
+		register(planned);
+		register(`${planned}.recovery`);
+		register(`${planned}.placeholder`);
+		spillFiles.push({ path: spill.path, identity: spill.identity, plannedQuarantinePath: planned });
+	}
+	return issueDerivedArtifactsAuthorization({
+		transcriptPath: resolved,
+		parentIdentity: { dev: parent.dev, ino: parent.ino },
+		spillFiles,
+	});
+}
+
+/** Bind an issued pre-deletion capture into the durable tombstone journal shape. */
+export function captureSessionDerivedSpillJournal(
+	authorization: SessionDerivedArtifactsAuthorization,
+	target: {
+		readonly path: string;
+		readonly sessionId: string;
+		readonly identity: {
+			readonly canonicalPath: string;
+			readonly sessionId: string;
+			readonly dev: bigint;
+			readonly ino: bigint;
+			readonly size: number;
+			readonly mtimeMs: number;
+			readonly mtimeNs: bigint;
+			readonly sha256: string;
+		};
+	},
+): SessionDerivedSpillJournal | undefined {
+	if (!issuedDerivedAuthorizations.has(authorization))
+		throw new SessionDeleteVerificationError("containment", "Derived spill authorization was not issued by capture");
+	const resolved = path.resolve(target.path);
+	if (!sameDerivedSpillTranscriptPath(authorization.transcriptPath, resolved))
+		throw new SessionDeleteVerificationError(
+			"containment",
+			"Derived spill authorization is bound to another transcript path",
+		);
+	if (target.identity.sessionId !== target.sessionId) throw new Error("durability_failed");
+	if (authorization.spillFiles.length === 0) return undefined;
+	const journal: SessionDerivedSpillJournal = {
+		schemaVersion: 1,
+		transcriptPath: resolved,
+		targetIdentity: {
+			canonicalPath: target.identity.canonicalPath,
+			sessionId: target.sessionId,
+			dev: target.identity.dev,
+			ino: target.identity.ino,
+			size: target.identity.size,
+			mtimeMs: target.identity.mtimeMs,
+			mtimeNs: target.identity.mtimeNs,
+			sha256: target.identity.sha256,
+		},
+		parentIdentity: { ...authorization.parentIdentity },
+		spillFiles: authorization.spillFiles.map(spill => ({
+			name: path.basename(spill.path),
+			path: spill.path,
+			identity: spill.identity,
+			plannedQuarantinePath: spill.plannedQuarantinePath,
+		})),
+	};
+	derivedSpillJournalAuthorization(resolved, journal);
+	return journal;
+}
+
+function rebindSessionDerivedSpillEvidence(
+	authorization: SessionDerivedArtifactsAuthorization,
+	priorEvidence?: SessionDerivedSpillCleanupEvidence,
+): SessionDerivedSpillCleanupEvidence | undefined {
+	if (!priorEvidence || priorEvidence.completedSpills === undefined) return priorEvidence;
+	if (!Array.isArray(priorEvidence.completedSpills)) return priorEvidence;
+	const rebound: SessionDerivedCompletedSpill[] = [];
+	for (const receipt of priorEvidence.completedSpills) {
+		if (!receipt || typeof receipt.spillPath !== "string" || typeof receipt.plannedQuarantinePath !== "string")
+			return priorEvidence;
+		const matched = authorization.spillFiles.find(
+			spill => spill.path === receipt.spillPath && spill.plannedQuarantinePath === receipt.plannedQuarantinePath,
+		);
+		if (!matched) return priorEvidence;
+		const proof = Object.freeze({
+			spillPath: matched.path,
+			plannedQuarantinePath: matched.plannedQuarantinePath,
+		});
+		completedSpillOwners.set(proof, {
+			owner: authorization,
+			parent: { ...authorization.parentIdentity },
+			identity: { ...matched.identity },
+			transcript: authorization.transcriptPath,
+		});
+		rebound.push(proof);
+	}
+	return { ...priorEvidence, completedSpills: rebound };
+}
+
+/**
+ * Resume exact spill cleanup from an internal tombstone-verified journal capability.
+ * Raw journals are not accepted here, and the capability is consumed exactly once into
+ * a fresh issued authorization bound to the same target-bound file identities.
+ */
+export async function resumeSessionDerivedSpillCleanup(
+	capability: ManagedSpillJournalCleanupCapability,
+	priorEvidence?: SessionDerivedSpillCleanupEvidence,
+): Promise<SessionDerivedArtifactsCleanupResult> {
+	const verified = consumeManagedSpillJournalCleanupCapability(capability);
+	if (verified.transcriptPath !== path.resolve(verified.journal.transcriptPath)) throw new Error("durability_failed");
+	const authorization = derivedSpillJournalAuthorization(verified.transcriptPath, verified.journal);
+	journaledAuthorizations.add(authorization);
+	return new FileSessionStorage().deleteSessionDerivedArtifacts(
+		verified.transcriptPath,
+		authorization,
+		rebindSessionDerivedSpillEvidence(authorization, priorEvidence),
+	);
+}
+
+function issueDerivedArtifactsAuthorization(
+	authorization: SessionDerivedArtifactsAuthorization,
+): SessionDerivedArtifactsAuthorization {
+	Object.freeze(authorization.parentIdentity);
+	if (authorization.artifacts) {
+		const { identity, tree } = authorization.artifacts;
+		Object.freeze(identity);
+		for (const entry of tree.entries) Object.freeze(entry);
+		Object.freeze(tree.entries);
+		Object.freeze(tree);
+		Object.freeze(authorization.artifacts);
+	}
+	for (const spill of authorization.spillFiles) {
+		Object.freeze(spill.identity);
+		Object.freeze(spill);
+	}
+	Object.freeze(authorization.spillFiles);
+	issuedDerivedAuthorizations.add(authorization);
+	return Object.freeze(authorization);
+}
+
+type DerivedFileState = "payload" | "scrubbed" | "unknown_empty";
+
+function classifyDerivedFile(
+	observed: SessionDerivedFileIdentity | undefined,
+	expected: SessionDerivedFileIdentity,
+	detached = false,
+): DerivedFileState | undefined {
+	if (!observed) return undefined;
+	// Rename and permission repair can advance ctime. Require stable creation evidence
+	// before accepting that change, then pin the observed ctime for native unlink.
+	if (sameDerivedFileIdentity(observed, expected, detached)) return "payload";
+	if (
+		observed.dev === expected.dev &&
+		observed.ino === expected.ino &&
+		sameDerivedGeneration(observed, expected, detached) &&
+		observed.size === 0 &&
+		observed.sha256 === EMPTY_DERIVED_SHA256
+	)
+		return "scrubbed";
+	if (observed.size === 0 && observed.sha256 === EMPTY_DERIVED_SHA256) return "unknown_empty";
+	throw new SessionDeleteVerificationError("identity", "Derived artifact identity_mismatch");
+}
+
+// The original inode and creation time bind a retained name to this plan.
+// Recheck the exact current zero-byte generation natively, including named
+// streams on Windows, and sync both handles before issuing completion.
+function reproveRetainedPayload(
+	pathname: string,
+	expected: SessionDerivedFileIdentity,
+	parent: { dev: bigint; ino: bigint },
+): void {
+	const observed = captureRegularFileIdentity(pathname);
+	if (!observed || expected.birthtimeNs === undefined || classifyDerivedFile(observed, expected, true) !== "scrubbed")
+		throw new SessionDeleteVerificationError("identity", "Unverified retained payload generation");
+	const result = retainedUnlink(pathname, {
+		...observed,
+		size: 0n,
+		parentDev: parent.dev,
+		parentIno: parent.ino,
+		quarantineName: path.basename(pathname),
+	});
+	if (!result.ok) throw exactUnlinkFailure(result);
+}
+
+function reproveDerivedScrubbedDurability(
+	pathname: string,
+	expected: SessionStorageFileIdentity,
+	directory: string,
+	parentIdentity: { dev: bigint; ino: bigint },
+): void {
+	const durabilityFailure = (cause: unknown): never => {
+		throw new SessionDeleteVerificationError("stat", "Scrubbed derived artifact durability could not be verified", {
+			cause: toError(cause),
+		});
+	};
+	let fd: number;
+	try {
+		fd = fs.openSync(pathname, fs.constants.O_RDWR | (fs.constants.O_NOFOLLOW ?? 0));
+	} catch (error) {
+		durabilityFailure(error);
+		throw error;
+	}
+	try {
+		const before = fs.fstatSync(fd, { bigint: true });
+		if (
+			!before.isFile() ||
+			before.nlink !== 1n ||
+			before.dev !== expected.dev ||
+			before.ino !== expected.ino ||
+			before.size !== 0n
+		)
+			throw new SessionDeleteVerificationError(
+				"identity",
+				"Scrubbed derived artifact identity changed before durability verification",
+			);
+		fs.fsyncSync(fd);
+	} catch (error) {
+		if (error instanceof SessionDeleteVerificationError) throw error;
+		durabilityFailure(error);
+	} finally {
+		fs.closeSync(fd);
+	}
+	let after: fs.BigIntStats;
+	try {
+		after = fs.lstatSync(pathname, { bigint: true });
+	} catch (error) {
+		durabilityFailure(error);
+		throw error;
+	}
+	if (
+		!after.isFile() ||
+		after.isSymbolicLink() ||
+		after.nlink !== 1n ||
+		after.dev !== expected.dev ||
+		after.ino !== expected.ino ||
+		after.size !== 0n
+	)
+		throw new SessionDeleteVerificationError(
+			"identity",
+			"Scrubbed derived artifact changed during durability verification",
+		);
+	try {
+		fsyncVerifiedParentDirectorySync(directory, parentIdentity);
+	} catch (error) {
+		if (error instanceof SessionDeleteVerificationError) throw error;
+		durabilityFailure(error);
+	}
+}
+
+/**
+ * A derived cleanup outcome is terminal only when the payload is gone and no
+ * retained cleanup entry (including a native placeholder) still needs an
+ * explicit retry. Unlike the transcript contract, retained placeholders are
+ * preserved as evidence instead of being treated as successful completion.
+ */
+function derivedDeletionTerminal(result: NativeExactUnlinkResult): boolean {
+	if (result.ok) return true;
+	return (
+		result.code === "cleanup_pending" &&
+		(result as typeof result & { payloadDurable?: boolean }).payloadDurable === true &&
+		result.retainedSuccessorPath === undefined &&
+		result.retainedUnknownPath === undefined &&
+		result.retainedPlaceholderPath === undefined
+	);
+}
+
+function derivedSpillFailure(result: NativeExactUnlinkResult): SessionDeleteVerificationError {
+	if (result.ok) throw new Error("Expected exact unlink failure");
+	const kind: VerifiedDeleteFailureKind =
+		result.code === "reparse_point" || result.code === "not_regular_file"
+			? "symlink"
+			: result.code === "identity_mismatch"
+				? "identity"
+				: "stat";
+	return new SessionDeleteVerificationError(kind, `Derived artifact deletion rejected: ${result.code}`);
+}
+
+// A path pair identifies a plan, not its outcome. Only a receipt issued by this
+// process can prove a residue-free completion; serialized copies fail closed.
+const completedSpillOwners = new WeakMap<
+	SessionDerivedCompletedSpill,
+	{
+		owner: SessionDerivedArtifactsAuthorization;
+		parent: SessionDerivedArtifactsAuthorization["parentIdentity"];
+		identity: SessionDerivedFileIdentity;
+		transcript: string;
+	}
+>();
+
+function copyDerivedCompletedSpills(
+	source: readonly SessionDerivedCompletedSpill[] | undefined,
+): SessionDerivedCompletedSpill[] | undefined {
+	if (!Array.isArray(source)) return undefined;
+	return source.filter(
+		entry =>
+			entry !== null &&
+			typeof entry === "object" &&
+			typeof entry.spillPath === "string" &&
+			typeof entry.plannedQuarantinePath === "string",
+	);
+}
+
+function cleanDerivedSpillEvidence(source?: SessionDerivedSpillCleanupEvidence): SessionDerivedSpillCleanupEvidence {
+	if (!source) return {};
+	const completedSpills = copyDerivedCompletedSpills(source.completedSpills);
+	return {
+		...(source.spillPath !== undefined ? { spillPath: source.spillPath } : {}),
+		...(source.plannedQuarantinePath !== undefined ? { plannedQuarantinePath: source.plannedQuarantinePath } : {}),
+		...(source.detachedPath !== undefined ? { detachedPath: source.detachedPath } : {}),
+		...(source.retainedSuccessorPath !== undefined ? { retainedSuccessorPath: source.retainedSuccessorPath } : {}),
+		...(source.retainedPlaceholderPath !== undefined
+			? { retainedPlaceholderPath: source.retainedPlaceholderPath }
+			: {}),
+		...(source.retainedUnknownPath !== undefined ? { retainedUnknownPath: source.retainedUnknownPath } : {}),
+		...(completedSpills !== undefined && completedSpills.length > 0 ? { completedSpills } : {}),
+		...(source.payloadDurable === true ? { payloadDurable: true as const } : {}),
+	};
+}
+
+function nativeExactUnlinkEvidence(result: NativeExactUnlinkResult): SessionDerivedSpillCleanupEvidence {
+	return {
+		...(result.detachedPath ? { detachedPath: result.detachedPath } : {}),
+		...(result.retainedSuccessorPath ? { retainedSuccessorPath: result.retainedSuccessorPath } : {}),
+		...(result.retainedPlaceholderPath ? { retainedPlaceholderPath: result.retainedPlaceholderPath } : {}),
+		...(result.retainedUnknownPath ? { retainedUnknownPath: result.retainedUnknownPath } : {}),
+		...((result as typeof result & { payloadDurable?: boolean }).payloadDurable === true
+			? { payloadDurable: true as const }
+			: {}),
+	};
+}
+
+export function normalizeRetainedArtifactTree(
+	expected: NativeDirectoryTreeSnapshot,
+	retained: NativeDirectoryTreeSnapshot,
+): NativeDirectoryTreeSnapshot | undefined {
+	if (!retained.entries.some(entry => entry.relativePath === "" && entry.kind === "directory")) return undefined;
+	return normalizeRetainedTreeSnapshot(expected, retained);
+}
+
 function retainedTreeDoesNotExpandAuthority(
 	expected: NativeDirectoryTreeSnapshot,
 	retained: NativeDirectoryTreeSnapshot,
 ): boolean {
-	if (expected.rootDev !== retained.rootDev || expected.rootIno !== retained.rootIno) return false;
-	const expectedEntries = new Map(expected.entries.map(entry => [entry.relativePath, entry]));
-	if (retained.entries.length > expected.entries.length) return false;
-	return retained.entries.every(entry => {
-		if (entry.relativePath === "") return entry.kind === "directory";
-		const authorized = expectedEntries.get(entry.relativePath);
-		if (
-			authorized === undefined ||
-			authorized.kind !== entry.kind ||
-			authorized.dev !== entry.dev ||
-			authorized.ino !== entry.ino ||
-			authorized.nlink !== entry.nlink
-		)
-			return false;
-		if (entry.kind !== "file") return entry.size === authorized.size;
-		const scrubbed = entry.size === "0" && entry.sha256 === createHash("sha256").update("").digest("hex");
-		return scrubbed || (entry.size === authorized.size && entry.sha256 === authorized.sha256);
-	});
+	return normalizeRetainedArtifactTree(expected, retained) !== undefined;
+}
+
+// The tree snapshot has no authority over named directory streams. Do not
+// detach such a tree or certify it empty merely because the files were scrubbed.
+function assertDirectoryStreamsAbsent(root: string, tree: NativeDirectoryTreeSnapshot): void {
+	if (process.platform !== "win32") return;
+	for (const entry of tree.entries) {
+		if (entry.kind !== "directory") continue;
+		const directory = path.join(root, entry.relativePath);
+		if (!nativeSessionStorage().windowsPayloadAbsentExpected(directory, BigInt(entry.dev), BigInt(entry.ino), true))
+			throw new SessionDeleteVerificationError("artifacts", "Artifact directory streams are not proven empty");
+	}
+}
+
+function retainedTreeHasNoPayload(root: string, snapshot: NativeDirectoryTreeSnapshot): boolean {
+	assertDirectoryStreamsAbsent(root, snapshot);
+	return snapshot.entries.every(
+		entry =>
+			entry.kind === "directory" ||
+			(entry.kind === "file" &&
+				entry.size === "0" &&
+				entry.sha256 === EMPTY_PAYLOAD_SHA256 &&
+				(process.platform !== "win32" ||
+					nativeSessionStorage().windowsPayloadAbsentExpected(
+						path.join(root, entry.relativePath),
+						BigInt(entry.dev),
+						BigInt(entry.ino),
+						false,
+					))),
+	);
 }
 
 function removeDirectoryTreeExact(
@@ -926,6 +1893,54 @@ function removeDirectoryTreeExact(
 	parentIdentity: { dev: bigint; ino: bigint },
 ): NativeExactUnlinkResult {
 	return nativeDirectoryTreeApi().exactRemoveDirectoryTree(pathname, snapshot, parentIdentity);
+}
+
+/** Generic Windows removal drops children one by one. Instead park the entire
+ * tree and scrub in place, so a crash leaves every authorized identity available
+ * for the same replay checks as POSIX. Never infer completion from ENOENT. */
+function scrubExplicitWindowsTree(
+	root: string,
+	current: string,
+	tree: NativeDirectoryTreeSnapshot,
+	parent: { dev: bigint; ino: bigint },
+): void {
+	const detached = root.endsWith(".removing") ? root : `${root}.removing`;
+	if (current !== detached) {
+		const move = nativeDirectoryTreeApi().exactRemoveDirectoryTree(root, tree, parent, true);
+		if (!move.ok || move.detachedPath !== detached)
+			throw new SessionDeleteVerificationError("artifacts", "Explicit artifact tree detach failed");
+	}
+	const directories = new Map(
+		tree.entries.filter(entry => entry.kind === "directory").map(entry => [entry.relativePath, entry]),
+	);
+	for (const entry of tree.entries) {
+		if (entry.kind === "directory") continue;
+		const separator = entry.relativePath.lastIndexOf("/");
+		const directory = directories.get(separator < 0 ? "" : entry.relativePath.slice(0, separator));
+		if (!directory || entry.kind !== "file" || entry.nlink !== "1" || !entry.sha256)
+			throw new SessionDeleteVerificationError("artifacts", "Invalid artifact tree entry");
+		const file = path.join(detached, entry.relativePath);
+		const result = retainedUnlink(file, {
+			dev: BigInt(entry.dev),
+			ino: BigInt(entry.ino),
+			nlink: 1n,
+			size: BigInt(entry.size),
+			mtimeNs: BigInt(entry.mtimeNs),
+			ctimeNs: fs.lstatSync(file, { bigint: true }).ctimeNs,
+			sha256: entry.sha256,
+			parentDev: BigInt(directory.dev),
+			parentIno: BigInt(directory.ino),
+			quarantineName: path.basename(file),
+		});
+		if (!result.ok) throw exactUnlinkFailure(result);
+	}
+	const proof = snapshotDirectoryTree(detached);
+	if (
+		proof.entries.length !== tree.entries.length ||
+		!artifactTreeReplayCompatible(proof, tree) ||
+		!retainedTreeHasNoPayload(detached, proof)
+	)
+		throw new SessionDeleteVerificationError("artifacts", "Missing retained artifact tree proof");
 }
 
 function exactUnlinkFailure(result: NativeExactUnlinkResult): SessionDeleteVerificationError {
@@ -1012,9 +2027,6 @@ function secureOwnerOnlyFileDescriptor(
 				"file",
 			);
 			if (!applied.ok) throw new Error(`Owner-only security rejected ${pathname}: ${applied.code}`);
-			// On Darwin/Linux, native apply_authority already proves the exact
-			// verify_authority postcondition before returning ok.
-			if (applyIncludesVerifyOnPosix(native)) return;
 		}
 		const verified = validateNativeSecurityResult(
 			native.verifyOwnerOnlyPathSecurity(pathname, "file"),
@@ -1093,6 +2105,23 @@ function fsyncDirectorySync(pathname: string): void {
 	}
 }
 
+/** Sync the opened directory descriptor only after proving its identity. */
+function fsyncVerifiedParentDirectorySync(
+	pathname: string,
+	expected: { readonly dev: bigint; readonly ino: bigint },
+): void {
+	if (!shouldFsyncManagedDirectory()) return;
+	const fd = fs.openSync(pathname, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | (fs.constants.O_NOFOLLOW ?? 0));
+	try {
+		const opened = fs.fstatSync(fd, { bigint: true });
+		if (!opened.isDirectory() || opened.dev !== expected.dev || opened.ino !== expected.ino)
+			throw new SessionDeleteVerificationError("stat", "Exact transcript deletion rejected: parent_mismatch");
+		fs.fsyncSync(fd);
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
 /**
  * Verify the destination already holds the exact staged successor after a native
  * exchange whose post-publication accounting failed. Identity, size, mtime and
@@ -1149,7 +2178,10 @@ function unlinkOwnedStagedSync(stagingPath: string, expected: { dev: bigint; ino
 	try {
 		const named = fs.lstatSync(stagingPath, { bigint: true });
 		if (!named.isFile() || named.isSymbolicLink() || named.dev !== expected.dev || named.ino !== expected.ino) return;
-		fd = fs.openSync(stagingPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+		fd = fs.openSync(
+			stagingPath,
+			fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0),
+		);
 		const opened = fs.fstatSync(fd, { bigint: true });
 		if (
 			!opened.isFile() ||
@@ -1209,8 +2241,8 @@ function isDiskFullStorageError(error: unknown): boolean {
 	return false;
 }
 
-/** Hash the file as a failed write left it, only if it is still the same descriptor state. */
-function hashFailedWriteFile(pathname: string, expected: SessionStorageStat): string | undefined {
+/** Hash the named file only while it matches the captured descriptor state. */
+function hashExpectedFile(pathname: string, expected: SessionStorageStat): string | undefined {
 	let fd: number | undefined;
 	try {
 		fd = fs.openSync(pathname, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (fs.constants.O_NOFOLLOW ?? 0));
@@ -1489,8 +2521,10 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 	#closeAdapter: SessionStorageWriterCloseAdapter;
 	#securityContext: SessionStorageSecurityContext;
 	#appendLock: ((path: string) => SessionStorageExclusiveLock | undefined) | undefined;
+	#expectedAppend: ManagedFileSnapshot["identity"] | undefined;
 	#appendLockTarget: AppendLockTarget | undefined;
 	#appendLockHandle: SessionStorageExclusiveLock | undefined;
+	#insideAppendOperation = false;
 	#descriptorLockHeld = false;
 	#failedWriteStat: SessionStorageStat | undefined;
 	#failedWriteBaseStat: SessionStorageStat | undefined;
@@ -1512,13 +2546,16 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 		this.#closeAdapter = options?.closeAdapter ?? defaultCloseAdapter;
 		this.#securityContext = options?.securityContext;
 		this.#appendLock = options?.appendLock;
+		this.#expectedAppend = options?.expectedFirstAppend;
 		this.#bufferSize =
 			options?.bufferSize === undefined ? undefined : normalizeBufferedWriterCapacity(options.bufferSize);
 		this.#buffer = this.#bufferSize === undefined ? undefined : Buffer.allocUnsafe(this.#bufferSize);
 		const flags = options?.flags ?? "a";
+		if (this.#expectedAppend && (flags !== "a" || !this.#expectedAppend.sha256 || this.#expectedAppend.nlink !== 1n))
+			throw new Error("staged_session_write_refused");
 		const dir = path.dirname(fpath);
 		assertNoReparsePath(dir);
-		if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+		if (!this.#expectedAppend && !fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 		assertNoReparsePath(dir);
 		assertNoReparsePath(fpath);
 		// Fallible lock-namespace setup runs before the target is opened or truncated,
@@ -1526,12 +2563,14 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 		this.#appendLockTarget = this.#appendLock ? prepareAppendLockTarget(fpath) : undefined;
 		// Never truncate before the descriptor and its terminal pathname have passed native security.
 		const openFlags =
-			(flags === "w"
-				? fs.constants.O_WRONLY | fs.constants.O_CREAT
-				: fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND) | (fs.constants.O_NOFOLLOW ?? 0);
+			fs.constants.O_WRONLY |
+			(this.#expectedAppend ? fs.constants.O_NONBLOCK : fs.constants.O_CREAT) |
+			(flags === "a" ? fs.constants.O_APPEND : 0) |
+			(fs.constants.O_NOFOLLOW ?? 0);
 		const fd = fs.openSync(fpath, openFlags, 0o600);
 		try {
-			secureOwnerOnlyFileDescriptor(fpath, fd, "apply", this.#securityContext);
+			// Even applying permissions would mutate a successor before proving ownership.
+			secureOwnerOnlyFileDescriptor(fpath, fd, this.#expectedAppend ? "verify" : "apply", this.#securityContext);
 			if (flags === "w") fs.ftruncateSync(fd, 0);
 		} catch (error) {
 			fs.closeSync(fd);
@@ -1567,6 +2606,7 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 	#assertOpen(): void {
 		if (this.#closeState !== "open") throw this.#nonOpenWriteError();
 		if (this.#error) throw this.#error;
+		if (this.#appendLockHandle && !this.#insideAppendOperation) throw new Error("append_lock_release_pending");
 	}
 
 	#asBuffer(bytes: Uint8Array): Buffer {
@@ -1577,6 +2617,15 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 	#writeToKernel(bytes: Uint8Array): void {
 		const buffer = this.#asBuffer(bytes);
 		this.#withAppendLockSync(() => {
+			const expected = this.#expectedAppend;
+			if (expected) {
+				const current = fs.fstatSync(this.#fd, { bigint: true });
+				if (
+					!sameIdentity(identity(current), expected) ||
+					(expected.sha256 && hashExpectedFile(this.#path, statFromNode(current)) !== expected.sha256)
+				)
+					throw new Error("staged_session_identity_changed");
+			}
 			let offset = 0;
 			while (offset < buffer.byteLength) {
 				this.#writeCalls++;
@@ -1584,6 +2633,16 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 				if (written === 0) throw new Error("Short write");
 				offset += written;
 				this.#bytesWritten += written;
+			}
+			if (expected) {
+				// The issued digest protects the first write. Keep the exact descriptor
+				// generation under lock for later appends without rehashing the entire prefix.
+				const terminal = fs.fstatSync(this.#fd, { bigint: true });
+				const next = identity(terminal);
+				if (next.nlink !== 1n || next.size !== expected.size + buffer.byteLength)
+					throw new Error("staged_session_identity_changed");
+				this.#expectedAppend = next;
+				this.#lastWriteStat = statFromNode(terminal);
 			}
 		});
 	}
@@ -1595,7 +2654,7 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 	 * itself failed before the transcript was touched.
 	 */
 	#withAppendLockSync<T>(operation: () => T): T {
-		if (this.#appendLockHandle || this.#descriptorLockHeld) return operation();
+		if (this.#insideAppendOperation) return operation();
 		this.#failedWriteStat = undefined;
 		this.#failedWriteBaseStat = undefined;
 		this.#failedWriteUnderLock = false;
@@ -1612,27 +2671,10 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 		const target = appendLock && this.#appendLockTarget ? this.#appendLockTarget : undefined;
 		let lockReady = false;
 		try {
-			if (target && appendLock) {
-				assertAppendLockTargetUnchanged(target);
-				const deadline = Date.now() + 5_000;
-				for (;;) {
-					const handle = appendLock(target.lockPath);
-					if (handle) {
-						// A swap between the check above and acquisition would leave this lock in a
-						// namespace other writers no longer see; release it and fail closed.
-						try {
-							assertAppendLockTargetUnchanged(target);
-						} catch (error) {
-							handle.releaseSync();
-							throw error;
-						}
-						this.#appendLockHandle = handle;
-						break;
-					}
-					if (Date.now() >= deadline) throw new Error("exclusive_lock_acquire_timeout");
-					Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
-				}
-			}
+			// A failed release can leave only part of the lock set held. It is
+			// cleanup state for closeSync, never authority for a subsequent write.
+			if (this.#appendLockHandle) throw new Error("append_lock_release_pending");
+			if (target && appendLock) this.#appendLockHandle = acquirePreparedAppendLock(target, appendLock);
 			// A cross-runtime writer may use another lock namespace (for example a
 			// different trusted home) or none at all. Native replacement holds an
 			// exclusive flock on the destination inode through validation and exchange;
@@ -1654,12 +2696,15 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 			}
 			this.#lastWriteBaseStat = operationBaseStat;
 			lockReady = true;
+			this.#insideAppendOperation = true;
 			try {
 				const result = operation();
 				// Still under the lock: no serialized writer has appended since this operation, so
 				// this stat names only this process's own bytes and may become the known view.
 				try {
-					this.#lastWriteStat = statFromNode(fs.fstatSync(this.#fd, { bigint: true }));
+					// A staged append already pinned its terminal generation. A second
+					// observation could adopt a non-cooperating writer's later change.
+					this.#lastWriteStat ??= statFromNode(fs.fstatSync(this.#fd, { bigint: true }));
 				} catch {
 					this.#lastWriteStat = undefined;
 				}
@@ -1674,7 +2719,7 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 					this.#failedWriteStat = operationBaseStat;
 				}
 				if (this.#failedWriteStat && isDiskFullStorageError(error)) {
-					this.#failedWriteSha256 = hashFailedWriteFile(this.#path, this.#failedWriteStat);
+					this.#failedWriteSha256 = hashExpectedFile(this.#path, this.#failedWriteStat);
 				}
 				throw error;
 			}
@@ -1688,6 +2733,7 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 			}
 			throw error;
 		} finally {
+			this.#insideAppendOperation = false;
 			if (this.#appendLockHandle) {
 				const appendLockHandle = this.#appendLockHandle;
 				for (let attempt = 0; attempt < 2; attempt++) {
@@ -1803,11 +2849,25 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 	fsyncSync(): void {
 		this.#assertOpen();
 		try {
-			this.#withAppendLockSync(() => {
+			if (this.#bufferedBytes > 0) {
+				this.#withAppendLockSync(() => {
+					this.#flushPending();
+					fs.fsyncSync(this.#fd);
+					secureOwnerOnlyFileDescriptor(this.#path, this.#fd, "verify", this.#securityContext);
+				});
+			} else {
+				// Bytes are already written to the kernel under the append lock; flush page
+				// cache directly without acquiring a second cross-process lock file while still
+				// verifying descriptor path identity and owner-only security.
+				this.#failedWriteStat = undefined;
+				this.#failedWriteBaseStat = undefined;
+				this.#failedWriteUnderLock = false;
+				this.#failedWriteSha256 = undefined;
 				this.#flushPending();
+				this.#assertDescriptorMatchesTranscriptPath();
 				fs.fsyncSync(this.#fd);
 				secureOwnerOnlyFileDescriptor(this.#path, this.#fd, "verify", this.#securityContext);
-			});
+			}
 		} catch (err) {
 			throw this.#recordError(err);
 		}
@@ -1940,6 +3000,33 @@ class FileSessionStorageWriter implements SessionStorageBufferedWriter {
 		};
 	}
 }
+type PinnedStagedDescriptor = {
+	readonly dev: bigint;
+	readonly ino: bigint;
+	readonly nlink: bigint;
+	readonly size: number;
+	readonly mtimeNs: bigint;
+};
+
+function assertStagedSource(stat: fs.BigIntStats, expected: PinnedStagedDescriptor): void {
+	if (
+		!stat.isFile() ||
+		stat.dev !== expected.dev ||
+		stat.ino !== expected.ino ||
+		stat.nlink !== 1n ||
+		expected.nlink !== 1n ||
+		Number(stat.size) !== expected.size ||
+		stat.mtimeNs !== expected.mtimeNs
+	)
+		throw new Error("staged_source_identity_changed");
+}
+
+type MaterializedStagedCopy = {
+	readonly path: string;
+	readonly descriptor: PinnedStagedDescriptor;
+	readonly sha256: string;
+};
+
 /**
  * File-backend staged streaming writer: streams lines to a sibling staging file and
  * publishes no-replace to the immutable destination. Different-length patchLine
@@ -1957,6 +3044,12 @@ class FileStagedStreamingWriter implements StagedStreamingWriter {
 	#closed = false;
 	#published = false;
 	#error: Error | undefined;
+	#outputHash = createHash("sha256");
+	#outputBytes = 0;
+	#pinnedDescriptor: PinnedStagedDescriptor | undefined;
+	#pinnedSha256: string | undefined;
+	#confirmedPublicationIdentity: SessionStorageFileIdentity | undefined;
+	#publishedIdentity: SessionStorageFileIdentity | undefined;
 
 	constructor(destinationPath: string, options?: SessionStorageWriterOpenOptions) {
 		this.#securityContext = options?.securityContext;
@@ -1968,7 +3061,7 @@ class FileStagedStreamingWriter implements StagedStreamingWriter {
 		this.#stagingPath = path.join(dir, `.${path.basename(destinationPath)}.${randomUUID()}.staged`);
 		const fd = fs.openSync(
 			this.#stagingPath,
-			fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW ?? 0),
+			fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_RDWR | (fs.constants.O_NOFOLLOW ?? 0),
 			0o600,
 		);
 		try {
@@ -2004,6 +3097,8 @@ class FileStagedStreamingWriter implements StagedStreamingWriter {
 					if (count === 0) throw new Error("Short write");
 					written += count;
 				}
+				this.#outputHash.update(chunk);
+				this.#outputBytes += chunk.byteLength;
 			}
 			this.#lineCount++;
 		} catch (err) {
@@ -2033,7 +3128,7 @@ class FileStagedStreamingWriter implements StagedStreamingWriter {
 		}
 		if (lineLength === existing.length) {
 			try {
-				fs.writeSync(this.#fd, Buffer.from(bytes), 0, bytes.byteLength, existing.offset);
+				this.#patchInPlace(ordinal, Buffer.from(bytes));
 			} catch (err) {
 				throw this.#recordError(err);
 			}
@@ -2050,35 +3145,71 @@ class FileStagedStreamingWriter implements StagedStreamingWriter {
 		this.#pendingPatchBytes += bytes.byteLength;
 	}
 
+	/** Derive the patched digest only from verified input and the requested edit. */
+	#patchInPlace(ordinal: number, patch: Buffer): void {
+		const original = createHash("sha256");
+		const patched = createHash("sha256");
+		// The earlier length probe is not authority for the byte range. Locate the
+		// requested line in the very same chunks checked against the writer digest.
+		let line = 0;
+		let offset = 0;
+		const chunk = Buffer.alloc(STAGED_WRITER_COPY_CHUNK_BYTES);
+		let position = 0;
+		while (position < this.#outputBytes) {
+			const count = fs.readSync(this.#fd, chunk, 0, Math.min(chunk.length, this.#outputBytes - position), position);
+			if (!count) throw new Error("staged_source_content_changed");
+			const part = chunk.subarray(0, count);
+			original.update(part);
+			let cursor = 0;
+			while (line <= ordinal) {
+				const newline = part.indexOf(0x0a, cursor);
+				if (newline === -1) break;
+				if (line === ordinal) {
+					if (position + newline - offset !== patch.length) throw new Error("staged_source_content_changed");
+				} else {
+					offset = position + newline + 1;
+				}
+				line++;
+				cursor = newline + 1;
+			}
+			if (line >= ordinal) {
+				const start = Math.max(offset, position);
+				const end = Math.min(offset + patch.length, position + count);
+				if (end > start) patch.copy(part, start - position, start - offset, end - offset);
+			}
+			patched.update(part);
+			position += count;
+		}
+		if (line <= ordinal || original.digest("hex") !== this.#outputHash.digest("hex"))
+			throw new Error("staged_source_content_changed");
+		if (fs.writeSync(this.#fd, patch, 0, patch.length, offset) !== patch.length) throw new Error("Short write");
+		this.#outputHash = patched;
+	}
+
 	#findLine(ordinal: number): { offset: number; length: number } {
 		if (ordinal < 0 || ordinal >= this.#lineCount) throw new RangeError("Line ordinal is not staged");
-		let fd: number | undefined;
-		try {
-			fd = fs.openSync(this.#stagingPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
-			const writerIdentity = fs.fstatSync(this.#fd, { bigint: true });
-			const readerIdentity = fs.fstatSync(fd, { bigint: true });
-			if (writerIdentity.dev !== readerIdentity.dev || writerIdentity.ino !== readerIdentity.ino)
-				throw new Error("staged_source_identity_changed");
-			const chunk = Buffer.alloc(STAGED_WRITER_COPY_CHUNK_BYTES);
-			let offset = 0;
-			let lineStart = 0;
-			let current = 0;
-			for (;;) {
-				const count = fs.readSync(fd, chunk, 0, chunk.byteLength, offset);
-				if (count === 0) break;
-				for (let index = 0; index < count; index++) {
-					if (chunk[index] !== 0x0a) continue;
-					const lineEnd = offset + index + 1;
-					if (current === ordinal) return { offset: lineStart, length: lineEnd - lineStart };
-					current++;
-					lineStart = lineEnd;
-				}
-				offset += count;
+		const fd = this.#fd;
+		const writerIdentity = fs.fstatSync(fd, { bigint: true });
+		const readerIdentity = fs.lstatSync(this.#stagingPath, { bigint: true });
+		if (writerIdentity.dev !== readerIdentity.dev || writerIdentity.ino !== readerIdentity.ino)
+			throw new Error("staged_source_identity_changed");
+		const chunk = Buffer.alloc(STAGED_WRITER_COPY_CHUNK_BYTES);
+		let offset = 0;
+		let lineStart = 0;
+		let current = 0;
+		for (;;) {
+			const count = fs.readSync(fd, chunk, 0, chunk.byteLength, offset);
+			if (count === 0) break;
+			for (let index = 0; index < count; index++) {
+				if (chunk[index] !== 0x0a) continue;
+				const lineEnd = offset + index + 1;
+				if (current === ordinal) return { offset: lineStart, length: lineEnd - lineStart };
+				current++;
+				lineStart = lineEnd;
 			}
-			throw new RangeError("Line ordinal is not staged");
-		} finally {
-			if (fd !== undefined) fs.closeSync(fd);
+			offset += count;
 		}
+		throw new RangeError("Line ordinal is not staged");
 	}
 
 	flush(): void {
@@ -2097,16 +3228,46 @@ class FileStagedStreamingWriter implements StagedStreamingWriter {
 	}
 
 	closeSync(): void {
-		if (this.#closed) return;
-		if (this.#error) throw this.#error;
-		try {
-			secureOwnerOnlyFileDescriptor(this.#stagingPath, this.#fd, "verify", this.#securityContext);
-			fs.closeSync(this.#fd);
-		} catch (err) {
-			throw this.#recordError(err);
+		if (this.#closed) {
+			if (this.#error) throw this.#error;
+			return;
 		}
+		try {
+			if (this.#error) throw this.#error;
+			secureOwnerOnlyFileDescriptor(this.#stagingPath, this.#fd, "verify", this.#securityContext);
+			const stat = fs.fstatSync(this.#fd, { bigint: true });
+			if (!stat.isFile()) throw new Error("staged_descriptor_not_regular");
+			if (Number(stat.size) !== this.#outputBytes) throw new Error("staged_size_changed");
+			this.#pinnedDescriptor = {
+				dev: stat.dev,
+				ino: stat.ino,
+				nlink: stat.nlink,
+				size: Number(stat.size),
+				mtimeNs: stat.mtimeNs,
+			};
+			this.#pinnedSha256 = this.#outputHash.digest("hex");
+		} catch (err) {
+			this.#recordError(err);
+		}
+		// Once close is dispatched, the OS can recycle the descriptor even on failure.
 		this.#closed = true;
 		writerRegistry.unregister(this);
+		try {
+			fs.closeSync(this.#fd);
+		} catch (error) {
+			this.#error = this.#error ? new AggregateError([this.#error, error], this.#error.message) : toError(error);
+		}
+		if (this.#error) throw this.#error;
+	}
+
+	getPublicationIdentity(): SessionStorageFileIdentity | undefined {
+		const identity = this.#publishedIdentity;
+		return identity && { ...identity };
+	}
+
+	getConfirmedPublicationIdentity(): SessionStorageFileIdentity | undefined {
+		const identity = this.#confirmedPublicationIdentity;
+		return identity && { ...identity };
 	}
 
 	publishNoReplace(): void {
@@ -2114,64 +3275,180 @@ class FileStagedStreamingWriter implements StagedStreamingWriter {
 		if (!this.#closed) throw new Error("Staged writer must be closed before publication");
 		if (this.#error) throw this.#error;
 		const dir = path.dirname(this.#destinationPath);
-		const originalStaging = fs.lstatSync(this.#stagingPath, { bigint: true });
-		const originalStagingIdentity = { dev: originalStaging.dev, ino: originalStaging.ino };
-		let publishSource = this.#stagingPath;
-		let materialized: string | undefined;
-		let stagedIdentity: { dev: bigint; ino: bigint } | undefined;
-		let outcome: NativePublishOutcome | undefined;
+		const pinnedForCleanup = this.#pinnedDescriptor;
+		let publicationOutcome: StagedPublicationOutcome = "not_published";
+		let materialized: MaterializedStagedCopy | undefined;
+		let stagedDescriptor: PinnedStagedDescriptor | undefined;
 		let linkPublished = false;
-		let failure: unknown;
+		let evidence: SessionStorageFileIdentity | undefined;
+		let failure: Error | undefined;
 		try {
+			if (!this.#pinnedDescriptor) throw new Error("staged_publish_identity_unavailable");
+			let sourceInfo: MaterializedStagedCopy;
 			if (this.#pendingPatches.size > 0) {
 				materialized = this.#materializePatchedCopy();
-				publishSource = materialized;
+				sourceInfo = materialized;
+			} else {
+				sourceInfo = this.#pinnedSource();
 			}
-			const staged = fs.lstatSync(publishSource, { bigint: true });
-			stagedIdentity = { dev: staged.dev, ino: staged.ino };
-			outcome = classifyNativePublishOutcome(
-				nativeSessionStorage().renameNoReplacePath(publishSource, this.#destinationPath),
+			stagedDescriptor = sourceInfo.descriptor;
+			if (this.#hashVerifiedStagedFile(sourceInfo.path, stagedDescriptor) !== sourceInfo.sha256)
+				throw new Error("staged_source_content_changed");
+			publicationOutcome = "unknown";
+			let outcome = classifyNativePublishOutcome(
+				nativeSessionStorage().renameNoReplacePath(sourceInfo.path, this.#destinationPath),
 			);
 			if (renameFlagsUnsupported(outcome)) {
+				// Keep publicationOutcome unknown until the link itself returns a verified result.
 				outcome = classifyNativePublishOutcome(
-					nativeSessionStorage().linkNoReplacePath(publishSource, this.#destinationPath),
+					nativeSessionStorage().linkNoReplacePath(sourceInfo.path, this.#destinationPath),
 				);
 				linkPublished = outcome.ok;
 			}
-			if (!outcome.ok) throw new Error(`staged_publish_rejected:${outcome.reason}`);
+			if (!outcome.ok) {
+				if (mayCleanCurrentStaging(outcome)) publicationOutcome = "not_published";
+				throw new Error(`staged_publish_rejected:${outcome.reason}`);
+			}
+			const confirmedEvidence: SessionStorageFileIdentity = {
+				...stagedDescriptor,
+				sha256: sourceInfo.sha256,
+			};
+			this.#confirmedPublicationIdentity = confirmedEvidence;
 			const named = fs.lstatSync(this.#destinationPath, { bigint: true });
 			if (
 				!named.isFile() ||
 				named.isSymbolicLink() ||
-				named.dev !== stagedIdentity.dev ||
-				named.ino !== stagedIdentity.ino
+				named.dev !== sourceInfo.descriptor.dev ||
+				named.ino !== sourceInfo.descriptor.ino
 			)
 				throw new Error("destination_identity_changed");
+			if (linkPublished) unlinkOwnedStagedSync(sourceInfo.path, sourceInfo.descriptor);
 			fsyncDirectorySync(dir);
-			this.#published = true;
+			if (this.#hashVerifiedStagedFile(this.#destinationPath, stagedDescriptor) !== sourceInfo.sha256)
+				throw new Error("destination_content_changed");
+			evidence = confirmedEvidence;
 		} catch (error) {
-			failure = error;
-		} finally {
-			// Only a validated pre-mutation outcome authorizes removing our own staged
-			// name: a committed outcome may have made publishSource the destination.
-			if (materialized) {
-				if (stagedIdentity && (linkPublished || (outcome && mayCleanCurrentStaging(outcome))))
-					unlinkOwnedStagedSync(materialized, stagedIdentity);
-				unlinkOwnedStagedSync(this.#stagingPath, originalStagingIdentity);
-			} else if (stagedIdentity && (linkPublished || (outcome && mayCleanCurrentStaging(outcome)))) {
-				unlinkOwnedStagedSync(this.#stagingPath, stagedIdentity);
-			}
+			failure = toError(error);
 		}
-		if (failure !== undefined) throw failure;
+		try {
+			// Never remove the publish source after an uncertain native attempt.
+			if (materialized) {
+				if (stagedDescriptor && publicationOutcome === "not_published")
+					unlinkOwnedStagedSync(materialized.path, stagedDescriptor);
+				if (pinnedForCleanup) unlinkOwnedStagedSync(this.#stagingPath, pinnedForCleanup);
+			} else if (stagedDescriptor && publicationOutcome === "not_published") {
+				unlinkOwnedStagedSync(this.#stagingPath, stagedDescriptor);
+			}
+		} catch (cleanupError) {
+			failure = failure ? new AggregateError([failure, cleanupError], failure.message) : toError(cleanupError);
+		}
+		if (failure || !evidence) {
+			this.#error = markStagedPublicationFailure(
+				failure ?? new Error("staged_publish_identity_unavailable"),
+				publicationOutcome,
+			);
+			throw this.#error;
+		}
+		this.#publishedIdentity = evidence;
+		this.#published = true;
+	}
+
+	retargetPublishedDestinationSync(previousDestinationPath: string, nextDestinationPath: string): boolean {
+		if (this.#destinationPath !== previousDestinationPath) return false;
+		if (!this.#published && !this.#confirmedPublicationIdentity) return false;
+		this.#destinationPath = nextDestinationPath;
+		return true;
+	}
+
+	unlinkPublishedExactSync(expectedSha256: string): boolean {
+		const identity = this.#publishedIdentity ?? this.#confirmedPublicationIdentity;
+		if (!identity || identity.sha256 !== expectedSha256) return false;
+		let named: fs.BigIntStats;
+		try {
+			named = fs.lstatSync(this.#destinationPath, { bigint: true });
+		} catch (error) {
+			if (isEnoent(error)) return true;
+			throw toError(error);
+		}
+		if (
+			!named.isFile() ||
+			named.isSymbolicLink() ||
+			named.dev !== identity.dev ||
+			named.ino !== identity.ino ||
+			(identity.nlink !== undefined && named.nlink !== identity.nlink) ||
+			Number(named.size) !== identity.size ||
+			named.mtimeNs !== identity.mtimeNs
+		)
+			return false;
+		const removed = nativeExactUnlink(this.#destinationPath, {
+			dev: identity.dev,
+			ino: identity.ino,
+			size: BigInt(identity.size),
+			mtimeNs: identity.mtimeNs,
+			sha256: expectedSha256,
+			quarantineName: `.gjc-fork-${process.pid}-${crypto.randomUUID()}`,
+		});
+		if (removed.ok) return true;
+		if (
+			removed.code === "cleanup_pending" &&
+			(removed.detachedPath ??
+				removed.retainedSuccessorPath ??
+				removed.retainedPlaceholderPath ??
+				removed.retainedUnknownPath) !== undefined
+		)
+			return true;
+		if (
+			removed.code === "identity_mismatch" ||
+			removed.code === "reparse_point" ||
+			removed.code === "not_regular_file"
+		)
+			return false;
+		throw new Error(removed.code ?? "fork_transcript_cleanup_failed");
+	}
+
+	#pinnedSource(): MaterializedStagedCopy {
+		const descriptor = this.#pinnedDescriptor;
+		const sha256 = this.#pinnedSha256;
+		if (!descriptor || !sha256) throw new Error("staged_publish_identity_unavailable");
+		return { path: this.#stagingPath, descriptor, sha256 };
+	}
+
+	#hashVerifiedStagedFile(pathname: string, expected: PinnedStagedDescriptor): string {
+		let fd: number | undefined;
+		try {
+			fd = fs.openSync(pathname, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | (fs.constants.O_NONBLOCK ?? 0));
+			const before = fs.fstatSync(fd, { bigint: true });
+			assertStagedSource(before, expected);
+			const hash = createHash("sha256");
+			const chunk = Buffer.alloc(STAGED_WRITER_COPY_CHUNK_BYTES);
+			let total = 0;
+			for (;;) {
+				const count = fs.readSync(fd, chunk, 0, chunk.byteLength, null);
+				if (count === 0) break;
+				total += count;
+				hash.update(chunk.subarray(0, count));
+			}
+			const after = fs.fstatSync(fd, { bigint: true });
+			const named = fs.lstatSync(pathname, { bigint: true });
+			if (total !== expected.size) throw new Error("staged_source_identity_changed");
+			assertStagedSource(after, expected);
+			assertStagedSource(named, expected);
+			return hash.digest("hex");
+		} finally {
+			if (fd !== undefined) fs.closeSync(fd);
+		}
 	}
 
 	/** Second bounded streaming pass: materialize staged lines with pending patches applied. */
-	#materializePatchedCopy(): string {
+	#materializePatchedCopy(): MaterializedStagedCopy {
 		const dir = path.dirname(this.#stagingPath);
 		const copyPath = path.join(dir, `.${path.basename(this.#destinationPath)}.${randomUUID()}.staged-final`);
 		let copyFd: number | undefined;
 		let sourceFd: number | undefined;
 		let copyIdentity: { dev: bigint; ino: bigint } | undefined;
+		const sourceHash = createHash("sha256");
+		const copyHash = createHash("sha256");
+		let copyBytes = 0;
 		try {
 			copyFd = fs.openSync(
 				copyPath,
@@ -2181,13 +3458,21 @@ class FileStagedStreamingWriter implements StagedStreamingWriter {
 			secureOwnerOnlyFileDescriptor(copyPath, copyFd, "apply", this.#securityContext);
 			const created = fs.fstatSync(copyFd, { bigint: true });
 			copyIdentity = { dev: created.dev, ino: created.ino };
-			sourceFd = fs.openSync(this.#stagingPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+			sourceFd = fs.openSync(
+				this.#stagingPath,
+				fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | (fs.constants.O_NONBLOCK ?? 0),
+			);
+			const sourceStat = fs.fstatSync(sourceFd, { bigint: true });
+			const expected = this.#pinnedDescriptor;
+			if (!expected) throw new Error("staged_publish_identity_unavailable");
+			assertStagedSource(sourceStat, expected);
 			let ordinal = 0;
 			let carry = Buffer.alloc(0);
 			const chunk = Buffer.alloc(STAGED_WRITER_COPY_CHUNK_BYTES);
 			for (;;) {
 				const count = fs.readSync(sourceFd, chunk, 0, chunk.byteLength, null);
 				if (count === 0) break;
+				sourceHash.update(chunk.subarray(0, count));
 				const combined =
 					carry.byteLength === 0 ? chunk.subarray(0, count) : Buffer.concat([carry, chunk.subarray(0, count)]);
 				let lineStart = 0;
@@ -2196,14 +3481,32 @@ class FileStagedStreamingWriter implements StagedStreamingWriter {
 					if (newline === -1) break;
 					const line = this.#pendingPatches.get(ordinal) ?? combined.subarray(lineStart, newline);
 					this.#writeCopyLine(copyFd, line);
+					copyHash.update(line);
+					copyHash.update(newlineBuffer);
+					copyBytes += line.byteLength + newlineBuffer.byteLength;
 					ordinal++;
 					lineStart = newline + 1;
 				}
 				carry = Buffer.from(combined.subarray(lineStart));
 			}
+			if (sourceHash.digest("hex") !== this.#pinnedSha256) throw new Error("staged_source_content_changed");
 			if (carry.byteLength > 0) throw new Error("staged_file_malformed_tail");
+			assertStagedSource(fs.fstatSync(sourceFd, { bigint: true }), expected);
+			assertStagedSource(fs.lstatSync(this.#stagingPath, { bigint: true }), expected);
 			fs.fsyncSync(copyFd);
-			return copyPath;
+			const copied = fs.fstatSync(copyFd, { bigint: true });
+			if (!copied.isFile() || Number(copied.size) !== copyBytes) throw new Error("staged_copy_size_changed");
+			return {
+				path: copyPath,
+				descriptor: {
+					dev: copied.dev,
+					ino: copied.ino,
+					nlink: copied.nlink,
+					size: Number(copied.size),
+					mtimeNs: copied.mtimeNs,
+				},
+				sha256: copyHash.digest("hex"),
+			};
 		} catch (error) {
 			if (copyIdentity) unlinkOwnedStagedSync(copyPath, copyIdentity);
 			throw this.#recordError(error);
@@ -2440,6 +3743,14 @@ function reclaimStaleSessionStorageLockSync(lockPath: string): boolean {
 }
 
 export class FileSessionStorage extends FileSessionReader implements SessionStorage {
+	#stagedWriters = new Set<WeakRef<FileStagedStreamingWriter>>();
+
+	acquireTranscriptPublicationLockSync(file: string): SessionStorageExclusiveLock {
+		const lock = acquireTranscriptAppendLockSync(this, file);
+		if (!lock) throw new Error("Transcript publication lock is unavailable");
+		return lock;
+	}
+
 	acquireExclusiveLockSync(
 		lockPath: string,
 		options?: { securityContext?: SessionStorageSecurityContext },
@@ -2802,7 +4113,30 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 	}
 
 	openStagedWriter(path: string, options?: SessionStorageWriterOpenOptions): StagedStreamingWriter {
-		return new FileStagedStreamingWriter(path, options);
+		for (const ref of this.#stagedWriters) {
+			if (ref.deref() === undefined) this.#stagedWriters.delete(ref);
+		}
+		const writer = new FileStagedStreamingWriter(path, options);
+		this.#stagedWriters.add(new WeakRef(writer));
+		return writer;
+	}
+
+	/**
+	 * Rebind staged writers this storage opened when their published directory was
+	 * atomically renamed, so exact destination cleanup follows the final path even
+	 * when an adapter wrapper hides the writer identity getters.
+	 */
+	retargetStagedWriterDestinationSync(previousPath: string, nextPath: string): boolean {
+		let retargeted = false;
+		for (const ref of this.#stagedWriters) {
+			const writer = ref.deref();
+			if (!writer) {
+				this.#stagedWriters.delete(ref);
+				continue;
+			}
+			if (writer.retargetPublishedDestinationSync(previousPath, nextPath)) retargeted = true;
+		}
+		return retargeted;
 	}
 
 	/**
@@ -2816,7 +4150,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			if (!isEnoent(error)) throw error;
 		}
 		for (const candidate of this.listFilesSync(path.dirname(sessionPath), `${path.basename(sessionPath)}.spill.*`)) {
-			if (candidate.startsWith(`${sessionPath}.spill.`) && isDerivedSessionMemoryFile(candidate)) {
+			if (candidate.startsWith(`${sessionPath}.spill.`) && isDerivedSessionMemoryFile(candidate, sessionPath)) {
 				try {
 					await this.unlink(candidate);
 				} catch (error) {
@@ -2837,6 +4171,948 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			);
 		}
 	}
+	/** Capture parent, artifact tree and spill identities before any transcript mutation. */
+	async captureSessionDerivedArtifacts(
+		transcriptPath: string,
+		expectedTranscriptIdentity?: SessionDerivedTranscriptIdentity,
+	): Promise<SessionDerivedArtifactsAuthorization> {
+		const resolved = path.resolve(transcriptPath);
+		if (!resolved.endsWith(".jsonl"))
+			throw new SessionDeleteVerificationError("containment", "Transcript path is not a .jsonl file");
+		const directory = path.dirname(resolved);
+		let parentStat: fs.BigIntStats;
+		try {
+			parentStat = fs.lstatSync(directory, { bigint: true });
+		} catch (error) {
+			throw new SessionDeleteVerificationError("stat", "Transcript parent could not be inspected", {
+				cause: toError(error),
+			});
+		}
+		if (parentStat.isSymbolicLink() || !parentStat.isDirectory())
+			throw new SessionDeleteVerificationError("artifacts", "Transcript parent is not a directory");
+		const transcriptIdentity = captureLiveTranscriptIdentity(resolved, expectedTranscriptIdentity);
+		const artifactsDir = resolved.slice(0, -6);
+		let stat: fs.BigIntStats | undefined;
+		try {
+			stat = fs.lstatSync(artifactsDir, { bigint: true });
+		} catch (error) {
+			if (!isEnoent(error))
+				throw new SessionDeleteVerificationError("artifacts", "Artifact directory could not be inspected", {
+					cause: toError(error),
+				});
+		}
+		let artifacts: SessionDerivedArtifactsAuthorization["artifacts"];
+		if (stat) {
+			if (stat.isSymbolicLink() || !stat.isDirectory())
+				throw new SessionDeleteVerificationError("artifacts", "Artifact path exists but is not a directory");
+			const tree = snapshotDirectoryTree(artifactsDir);
+			if (tree.rootDev !== String(stat.dev) || tree.rootIno !== String(stat.ino))
+				throw new SessionDeleteVerificationError(
+					"artifacts",
+					"Artifact directory identity changed while snapshotting",
+				);
+			artifacts = {
+				identity: {
+					dev: stat.dev,
+					ino: stat.ino,
+					nlink: stat.nlink,
+					size: Number(stat.size),
+					mtimeNs: stat.mtimeNs,
+					sha256: "",
+				},
+				tree,
+			};
+		}
+		const transcriptBase = path.basename(resolved);
+		const isSpill = deletionPrefixMatcher(`${transcriptBase}.spill.`);
+		let listed: string[];
+		try {
+			// Unlike transcript inventory, capture must see non-files and hidden names.
+			// Match literally, even when the transcript name contains glob syntax.
+			listed = fs
+				.readdirSync(directory)
+				.filter(isSpill)
+				.map(name => path.join(directory, name));
+		} catch (error) {
+			throw new SessionDeleteVerificationError("stat", "Derived artifact listing failed", {
+				cause: toError(error),
+			});
+		}
+		const reserved = new Set<string>([resolved, artifactsDir]);
+		const allocatePlannedQuarantinePath = (): string => {
+			for (;;) {
+				const candidate = path.join(directory, `.gjc-delete-spill-${randomUUID()}`);
+				if (reserved.has(candidate) || derivedPathPresent(candidate)) continue;
+				reserved.add(candidate);
+				return candidate;
+			}
+		};
+		const spillFiles: SessionDerivedFileAuthorization[] = [];
+		for (const candidate of [...listed].sort()) {
+			const resolvedCandidate = path.resolve(candidate);
+			if (path.dirname(resolvedCandidate) !== directory)
+				throw new SessionDeleteVerificationError(
+					"containment",
+					"Derived artifact listing escaped the transcript parent",
+				);
+			// Verify the enumerated spill through the requested transcript spelling as well.
+			const requested = resolved + resolvedCandidate.slice(resolved.length);
+			if (!isDerivedSessionMemoryFile(requested, transcriptBase)) continue;
+			// Windows directories can be case-sensitive. A folded match is only a
+			// candidate until its transcript spelling names the same live file.
+			const ownerPath = resolvedCandidate.slice(0, resolved.length);
+			if (ownerPath !== resolved) {
+				let owner: fs.BigIntStats;
+				try {
+					owner = fs.lstatSync(ownerPath, { bigint: true });
+				} catch (error) {
+					if (isEnoent(error)) continue;
+					throw new SessionDeleteVerificationError("stat", "Spill owner could not be inspected", {
+						cause: toError(error),
+					});
+				}
+				if (!owner.isFile() || owner.dev !== transcriptIdentity.dev || owner.ino !== transcriptIdentity.ino)
+					continue;
+			}
+			const identity = captureSpillAlias(resolvedCandidate, requested);
+			if (!identity) continue;
+			const plannedQuarantinePath = allocatePlannedQuarantinePath();
+			reserved.add(requested);
+			spillFiles.push({ path: requested, identity, plannedQuarantinePath });
+		}
+		let parentAfter: fs.BigIntStats;
+		try {
+			parentAfter = fs.lstatSync(directory, { bigint: true });
+		} catch (error) {
+			throw new SessionDeleteVerificationError("stat", "Transcript parent could not be revalidated", {
+				cause: toError(error),
+			});
+		}
+		if (parentAfter.dev !== parentStat.dev || parentAfter.ino !== parentStat.ino)
+			throw new SessionDeleteVerificationError("stat", "Transcript parent changed during authorization");
+		assertLiveTranscriptUnchanged(resolved, transcriptIdentity);
+		return issueDerivedArtifactsAuthorization({
+			transcriptPath: resolved,
+			parentIdentity: { dev: parentStat.dev, ino: parentStat.ino },
+			...(artifacts ? { artifacts } : {}),
+			spillFiles,
+		});
+	}
+
+	/**
+	 * Remove only derived spill files authorized before transcript deletion, using exact
+	 * identities. Every candidate is validated before any mutation. Native interruption
+	 * evidence and planned quarantine paths are preserved so an explicit retry can
+	 * consume them.
+	 */
+	async deleteSessionDerivedArtifacts(
+		transcriptPath: string,
+		authorization: SessionDerivedArtifactsAuthorization,
+		priorEvidence?: SessionDerivedSpillCleanupEvidence,
+	): Promise<SessionDerivedArtifactsCleanupResult> {
+		return this.#cleanupDerivedFiles(transcriptPath, authorization, priorEvidence);
+	}
+
+	#cleanupDerivedFiles(
+		transcriptPath: string,
+		authorization: SessionDerivedArtifactsAuthorization,
+		priorEvidence?: SessionDerivedSpillCleanupEvidence,
+	): SessionDerivedArtifactsCleanupResult {
+		const retained = journaledAuthorizations.has(authorization);
+		const resolved = path.resolve(transcriptPath);
+		const directory = path.dirname(resolved);
+		const caseInsensitiveSpillPaths = process.platform === "win32";
+		let activeSpill: SessionDerivedFileAuthorization | undefined;
+		let priorEvidenceResolved = priorEvidence === undefined;
+		let priorEvidenceSpill: SessionDerivedFileAuthorization | undefined;
+		const completedSpillReceipts = new Map<string, SessionDerivedCompletedSpill>();
+		const completedSpillReceiptList = (): SessionDerivedCompletedSpill[] => {
+			const receipts: SessionDerivedCompletedSpill[] = [];
+			for (const spill of authorization.spillFiles) {
+				const receipt = completedSpillReceipts.get(spill.path);
+				if (receipt) receipts.push(receipt);
+			}
+			return receipts;
+		};
+		const recordCompletedSpill = (spill: SessionDerivedFileAuthorization): void => {
+			const receipt = Object.freeze({
+				spillPath: spill.path,
+				plannedQuarantinePath: spill.plannedQuarantinePath,
+			});
+			completedSpillOwners.set(receipt, {
+				owner: authorization,
+				parent: { ...authorization.parentIdentity },
+				identity: { ...spill.identity },
+				transcript: authorization.transcriptPath,
+			});
+			completedSpillReceipts.set(spill.path, receipt);
+		};
+		const buildPending = (
+			error: SessionDeleteVerificationError,
+			spill?: SessionDerivedFileAuthorization,
+			nativeEvidence: SessionDerivedSpillCleanupEvidence = {},
+		): SessionDerivedArtifactsCleanupResult => {
+			const priorClean = cleanDerivedSpillEvidence(priorEvidence);
+			const { completedSpills: priorCompleted, ...priorFields } = priorClean;
+			// Prior native evidence is independent of the currently active spill: an
+			// early containment, parent, or transcript failure must not discard it or
+			// rebind it to an unrelated spill.
+			const preserveUnresolvedPrior = !priorEvidenceResolved && Object.keys(priorFields).length > 0;
+			const sameSpill =
+				spill !== undefined && priorEvidenceSpill !== undefined && priorEvidenceSpill.path === spill.path;
+			const fields: SessionDerivedSpillCleanupEvidence = preserveUnresolvedPrior
+				? priorFields
+				: {
+						...(sameSpill ? priorFields : {}),
+						...(spill ? { spillPath: spill.path, plannedQuarantinePath: spill.plannedQuarantinePath } : {}),
+						...nativeEvidence,
+					};
+			const completedSpills = priorEvidenceResolved ? completedSpillReceiptList() : priorCompleted;
+			return {
+				kind: "pending",
+				error,
+				...fields,
+				...(completedSpills && completedSpills.length > 0 ? { completedSpills } : {}),
+			};
+		};
+		const assertTranscriptAbsent = (): void => {
+			try {
+				fs.lstatSync(authorization.transcriptPath);
+			} catch (error) {
+				if (isEnoent(error)) return;
+				throw new SessionDeleteVerificationError("stat", "Transcript path could not be revalidated", {
+					cause: toError(error),
+				});
+			}
+			throw new SessionDeleteVerificationError(
+				"identity",
+				"Transcript path became occupied during derived-artifact cleanup",
+			);
+		};
+		try {
+			if (!issuedDerivedAuthorizations.has(authorization))
+				throw new SessionDeleteVerificationError(
+					"containment",
+					"Derived artifact authorization was not issued by capture",
+				);
+			if (!resolved.endsWith(".jsonl"))
+				throw new SessionDeleteVerificationError("containment", "Transcript path is not a .jsonl file");
+			if (authorization.transcriptPath !== resolved)
+				throw new SessionDeleteVerificationError(
+					"containment",
+					"Derived artifact authorization is bound to another transcript path",
+				);
+			let parentStat: fs.BigIntStats;
+			try {
+				parentStat = fs.lstatSync(directory, { bigint: true });
+			} catch (error) {
+				throw new SessionDeleteVerificationError("stat", "Exact transcript deletion rejected: parent_mismatch", {
+					cause: toError(error),
+				});
+			}
+			if (
+				parentStat.isSymbolicLink() ||
+				!parentStat.isDirectory() ||
+				parentStat.dev !== authorization.parentIdentity.dev ||
+				parentStat.ino !== authorization.parentIdentity.ino
+			)
+				throw new SessionDeleteVerificationError("stat", "Exact transcript deletion rejected: parent_mismatch");
+			assertTranscriptAbsent();
+			const artifactsDir = resolved.slice(0, -6);
+			const allDerivedPaths = new Set<string>([resolved, artifactsDir]);
+			const registerDerivedPath = (pathname: string): void => {
+				if (allDerivedPaths.has(pathname))
+					throw new SessionDeleteVerificationError(
+						"containment",
+						"Derived artifact authorization contains duplicate paths",
+					);
+				allDerivedPaths.add(pathname);
+			};
+			const spillPrefix = `${resolved}.spill.`;
+			for (const spill of authorization.spillFiles) {
+				activeSpill = spill;
+				if (
+					spill.path !== path.resolve(spill.path) ||
+					path.dirname(spill.path) !== directory ||
+					!spillNamespaceStartsWith(spill.path, spillPrefix, caseInsensitiveSpillPaths) ||
+					!isDerivedSessionMemoryFile(spill.path, resolved, {
+						caseInsensitive: caseInsensitiveSpillPaths,
+					})
+				)
+					throw new SessionDeleteVerificationError(
+						"containment",
+						"Authorized derived spill path is outside the transcript spill namespace",
+					);
+				registerDerivedPath(spill.path);
+				const planned = spill.plannedQuarantinePath;
+				if (
+					planned !== path.resolve(planned) ||
+					path.dirname(planned) !== directory ||
+					!path.basename(planned).startsWith(".gjc-delete-spill-") ||
+					planned === spill.path
+				)
+					throw new SessionDeleteVerificationError("containment", "Authorized spill quarantine path is invalid");
+				registerDerivedPath(planned);
+				registerDerivedPath(`${planned}.recovery`);
+				registerDerivedPath(`${planned}.placeholder`);
+			}
+			type RemovalPlan = {
+				path: string;
+				identity: SessionDerivedFileIdentity;
+				quarantineName: string;
+			};
+			type SpillPlan = {
+				spill: SessionDerivedFileAuthorization;
+				payloadRemoval?: RemovalPlan;
+			};
+			if (priorEvidence) {
+				activeSpill = undefined;
+				if (priorEvidence.spillPath !== undefined)
+					priorEvidenceSpill = authorization.spillFiles.find(spill => spill.path === priorEvidence.spillPath);
+				else if (priorEvidence.plannedQuarantinePath !== undefined)
+					priorEvidenceSpill = authorization.spillFiles.find(
+						spill => spill.plannedQuarantinePath === priorEvidence.plannedQuarantinePath,
+					);
+				if (
+					(priorEvidence.spillPath !== undefined || priorEvidence.plannedQuarantinePath !== undefined) &&
+					!priorEvidenceSpill
+				)
+					throw new SessionDeleteVerificationError(
+						"containment",
+						"Derived cleanup evidence does not match an authorized spill",
+					);
+				if (priorEvidenceSpill) {
+					activeSpill = priorEvidenceSpill;
+					if (
+						priorEvidence.plannedQuarantinePath !== undefined &&
+						priorEvidence.plannedQuarantinePath !== priorEvidenceSpill.plannedQuarantinePath
+					)
+						throw new SessionDeleteVerificationError(
+							"containment",
+							"Derived cleanup evidence quarantine path does not match authorization",
+						);
+				}
+				if (priorEvidence.completedSpills !== undefined) {
+					if (!Array.isArray(priorEvidence.completedSpills))
+						throw new SessionDeleteVerificationError(
+							"containment",
+							"Derived cleanup completion receipts are invalid",
+						);
+					for (const receipt of priorEvidence.completedSpills) {
+						if (
+							!receipt ||
+							typeof receipt.spillPath !== "string" ||
+							typeof receipt.plannedQuarantinePath !== "string"
+						)
+							throw new SessionDeleteVerificationError(
+								"containment",
+								"Derived cleanup completion receipts are invalid",
+							);
+						const matched = authorization.spillFiles.find(
+							spill =>
+								spill.path === receipt.spillPath &&
+								spill.plannedQuarantinePath === receipt.plannedQuarantinePath,
+						);
+						const proof = completedSpillOwners.get(receipt);
+						if (
+							!matched ||
+							proof?.owner !== authorization ||
+							proof.transcript !== authorization.transcriptPath ||
+							proof.parent.dev !== authorization.parentIdentity.dev ||
+							proof.parent.ino !== authorization.parentIdentity.ino ||
+							!sameDerivedFileIdentity(proof.identity, matched.identity)
+						)
+							throw new SessionDeleteVerificationError(
+								"containment",
+								"Derived completion receipt does not match an authorized spill",
+							);
+						recordCompletedSpill(matched);
+					}
+				}
+				for (const retainedPath of [priorEvidence.retainedSuccessorPath, priorEvidence.retainedUnknownPath]) {
+					if (retainedPath === undefined || !derivedPathPresent(retainedPath)) continue;
+					// A failed post-truncate sync can leave the planned generation
+					// unclassified. Reprove only that exact, already-empty object.
+					if (
+						retained &&
+						retainedPath !== priorEvidence.retainedSuccessorPath &&
+						priorEvidenceSpill?.plannedQuarantinePath === retainedPath
+					) {
+						reproveRetainedPayload(retainedPath, priorEvidenceSpill.identity, authorization.parentIdentity);
+						continue;
+					}
+					throw new SessionDeleteVerificationError("identity", "Native retained cleanup evidence remains");
+				}
+				if (
+					priorEvidence.detachedPath !== undefined &&
+					!allDerivedPaths.has(priorEvidence.detachedPath) &&
+					derivedPathPresent(priorEvidence.detachedPath)
+				)
+					throw new SessionDeleteVerificationError("identity", "Native detached cleanup evidence remains");
+				if (
+					priorEvidence.retainedPlaceholderPath !== undefined &&
+					derivedPathPresent(priorEvidence.retainedPlaceholderPath)
+				)
+					// A retained placeholder pathname plus its current inode does not prove
+					// native creation. Preserve it for explicit resolution instead of
+					// granting any deletion authority from the generic name.
+					throw new SessionDeleteVerificationError("identity", "Native retained placeholder evidence remains");
+				priorEvidenceResolved = true;
+			}
+			const plans: SpillPlan[] = [];
+			for (const spill of authorization.spillFiles) {
+				activeSpill = spill;
+				const planned = spill.plannedQuarantinePath;
+				const recovery = `${planned}.recovery`;
+				const placeholderPath = `${planned}.placeholder`;
+				const observed0 = captureRegularFileIdentity(spill.path);
+				const observed1 = captureRegularFileIdentity(planned);
+				const observed2 = captureRegularFileIdentity(recovery);
+				const observed3 = captureRegularFileIdentity(placeholderPath);
+				const state0 = classifyDerivedFile(observed0, spill.identity);
+				const state1 = classifyDerivedFile(observed1, spill.identity, true);
+				const state2 = classifyDerivedFile(observed2, spill.identity, true);
+				const state3 = classifyDerivedFile(observed3, spill.identity);
+				const labeledStates: Array<[string, DerivedFileState | undefined]> = [
+					["original", state0],
+					["planned quarantine", state1],
+					["recovery", state2],
+					["placeholder quarantine", state3],
+				];
+				for (const [label, state] of labeledStates) {
+					if (state === "unknown_empty")
+						throw new SessionDeleteVerificationError(
+							"identity",
+							`Derived artifact ${label} empty replacement is not a proven native placeholder`,
+						);
+				}
+				if (state0 === "scrubbed" || state3 === "payload" || state3 === "scrubbed")
+					throw new SessionDeleteVerificationError("identity", "Derived artifact identity_mismatch");
+				const payloads: Array<{ index: 0 | 1 | 2; path: string; identity: SessionDerivedFileIdentity }> = [];
+				if (state0 === "payload" && observed0) payloads.push({ index: 0, path: spill.path, identity: observed0 });
+				if (state1 === "payload" && observed1) payloads.push({ index: 1, path: planned, identity: observed1 });
+				if (state2 === "payload" && observed2) payloads.push({ index: 2, path: recovery, identity: observed2 });
+				if (payloads.length > 1)
+					throw new SessionDeleteVerificationError("identity", "Derived artifact identity_mismatch");
+				const payload = payloads[0];
+				const completedReceipt = completedSpillReceipts.has(spill.path);
+				if (completedReceipt && payloads.length > 0)
+					throw new SessionDeleteVerificationError("identity", "Completed derived spill path was reoccupied");
+				let payloadRemoval: RemovalPlan | undefined;
+				if (payload?.index === 0) {
+					if (state1 !== undefined || state2 !== undefined || state3 !== undefined)
+						throw new SessionDeleteVerificationError(
+							"identity",
+							"Derived artifact state conflicts with intact authorization",
+						);
+					payloadRemoval = {
+						path: spill.path,
+						identity: payload.identity,
+						quarantineName: path.basename(planned),
+					};
+				} else if (payload?.index === 1) {
+					if (state0 !== undefined || state2 !== undefined || state3 !== undefined)
+						throw new SessionDeleteVerificationError(
+							"identity",
+							"Derived artifact state conflicts with detached authorization",
+						);
+					payloadRemoval = {
+						path: planned,
+						identity: payload.identity,
+						quarantineName: path.basename(recovery),
+					};
+				} else if (payload?.index === 2) {
+					if (state0 !== undefined || state1 !== undefined || state3 !== undefined)
+						throw new SessionDeleteVerificationError(
+							"identity",
+							"Derived artifact state conflicts with detached authorization",
+						);
+					payloadRemoval = {
+						path: recovery,
+						identity: payload.identity,
+						quarantineName: path.basename(planned),
+					};
+				}
+				if (!payload) {
+					if (state0 !== undefined || state3 !== undefined)
+						throw new SessionDeleteVerificationError("identity", "Derived artifact identity_mismatch");
+					if (state1 !== undefined && state2 !== undefined)
+						throw new SessionDeleteVerificationError(
+							"identity",
+							"Derived artifact state conflicts with completion evidence",
+						);
+					if (state1 === "scrubbed" || state2 === "scrubbed") {
+						const scrubbed = state1 === "scrubbed" ? planned : recovery;
+						if (retained) reproveRetainedPayload(scrubbed, spill.identity, authorization.parentIdentity);
+						else
+							reproveDerivedScrubbedDurability(
+								scrubbed,
+								spill.identity,
+								directory,
+								authorization.parentIdentity,
+							);
+						recordCompletedSpill(spill);
+					} else if (completedReceipt) {
+						// A successful deletion observed in an earlier invocation can leave
+						// no filesystem residue on Windows; the per-spill receipt distinguishes
+						// that outcome from unexplained absence.
+						recordCompletedSpill(spill);
+					} else {
+						throw new SessionDeleteVerificationError("stat", "Derived artifact completion evidence is missing");
+					}
+				}
+				plans.push({ spill, ...(payloadRemoval ? { payloadRemoval } : {}) });
+			}
+			for (const plan of plans) {
+				activeSpill = plan.spill;
+				if (plan.payloadRemoval) {
+					const payload = plan.payloadRemoval;
+					assertTranscriptAbsent();
+					const unlink = retained ? retainedUnlink : nativeExactUnlink;
+					const deletion = unlink(payload.path, {
+						dev: payload.identity.dev,
+						ino: payload.identity.ino,
+						nlink: payload.identity.nlink,
+						size: BigInt(payload.identity.size),
+						mtimeNs: payload.identity.mtimeNs,
+						ctimeNs: payload.identity.ctimeNs,
+						parentDev: authorization.parentIdentity.dev,
+						parentIno: authorization.parentIdentity.ino,
+						sha256: payload.identity.sha256,
+						quarantineName:
+							retained && payload.path !== plan.spill.path
+								? path.basename(payload.path)
+								: payload.quarantineName,
+					});
+					if (!derivedDeletionTerminal(deletion))
+						return buildPending(derivedSpillFailure(deletion), plan.spill, nativeExactUnlinkEvidence(deletion));
+					recordCompletedSpill(plan.spill);
+				}
+			}
+			assertTranscriptAbsent();
+			return { kind: "cleaned" };
+		} catch (error) {
+			const verification =
+				error instanceof SessionDeleteVerificationError
+					? error
+					: new SessionDeleteVerificationError("artifacts", "Derived artifact cleanup failed", {
+							cause: toError(error),
+						});
+			return buildPending(verification, activeSpill);
+		}
+	}
+	/**
+	 * Remove a transcript's derived artifacts and spill sidecars without touching the transcript
+	 * pathname. When the transcript is absent, a concurrent opener may publish a replacement there;
+	 * this leaves that transcript and its holder untouched.
+	 */
+	async deleteSessionArtifacts(
+		sessionPath: string,
+		expectedSessionId: string,
+		forkIdentity?: SessionStorageFileIdentity,
+	): Promise<void> {
+		this.#artifactSibling(sessionPath);
+		if (!expectedSessionId) throw new SessionDeleteVerificationError("identity", "Missing session id");
+		// Serialize with managed publication of a fresh transcript at the same canonical path.
+		// The lock is held through every removal and the removals stay synchronous, so no opener
+		// can publish between the absence checks and the cleanup effects.
+		if (!fs.lstatSync(path.dirname(sessionPath), { throwIfNoEntry: false })) {
+			if (forkIdentity) throw new SessionDeleteVerificationError("identity", "Missing fork deletion directory");
+			return;
+		}
+		const lock = acquireTranscriptAppendLockSync(this, sessionPath);
+		if (!lock) throw new SessionDeleteVerificationError("artifacts", "Artifact cleanup lock is unavailable");
+		try {
+			if (fs.lstatSync(sessionPath, { throwIfNoEntry: false })) {
+				if (forkIdentity)
+					throw new SessionDeleteVerificationError("identity", "Fork transcript changed before cleanup");
+				return;
+			}
+			const parent = this.#directoryIdentity(path.dirname(sessionPath));
+			this.#runExplicitDeletion(sessionPath, expectedSessionId, parent, undefined, forkIdentity);
+		} finally {
+			lock.releaseSync();
+		}
+	}
+	/** A staged successor can own artifacts before its final transcript becomes visible. */
+	assertUnstagedArtifacts(tree: NativeDirectoryTreeSnapshot | undefined, sessionPath?: string): void {
+		if (!tree) return;
+		let emptyStaging = false;
+		for (const entry of tree.entries) {
+			const parts = entry.relativePath.toLowerCase().split(/[\\/]/);
+			const staging = parts.indexOf(SESSION_STAGING_DIRNAME);
+			if (staging < 0) continue;
+			if (staging !== parts.length - 1 || entry.kind !== "directory" || !sessionPath)
+				throw new SessionDeleteVerificationError(
+					"artifacts",
+					"Staged artifact ownership requires explicit cleanup",
+				);
+			emptyStaging = true;
+		}
+		if (!emptyStaging || !sessionPath) return;
+		// Artifact publication retires its attempt before the transcript moves. A
+		// retired empty directory is permanent residue, but a successor can still
+		// hold a staged transcript in the parent. Refuse unless every staged
+		// transcript is provably bound to another artifact root.
+		const stagingDir = path.join(path.dirname(sessionPath), SESSION_STAGING_DIRNAME);
+		const stat = fs.lstatSync(stagingDir, { throwIfNoEntry: false });
+		if (!stat) return;
+		if (!stat.isDirectory())
+			throw new SessionDeleteVerificationError("artifacts", "Staged artifact ownership requires explicit cleanup");
+		for (const name of fs.readdirSync(stagingDir)) {
+			if (!this.#stagedAttemptBelongsToOtherRoot(name, sessionPath))
+				throw new SessionDeleteVerificationError(
+					"artifacts",
+					"Staged artifact ownership requires explicit cleanup",
+				);
+		}
+	}
+	/** True only when a staged transcript attempt is bound to a sibling artifact root. */
+	#stagedAttemptBelongsToOtherRoot(name: string, sessionPath: string): boolean {
+		// Callers may choose attempt IDs, so two roots can hold the same name. Only a
+		// generated UUID identifies one attempt.
+		const match = /^([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\.jsonl$/.exec(name);
+		if (!match) return false;
+		const attemptId = match[1]!;
+		const parent = path.dirname(sessionPath);
+		const ownRootName = path.basename(sessionPath).slice(0, -6);
+		const ownAttempt = path.join(parent, ownRootName, SESSION_STAGING_DIRNAME, attemptId);
+		if (fs.lstatSync(ownAttempt, { throwIfNoEntry: false })) return false;
+		for (const siblingName of fs.readdirSync(parent)) {
+			if (siblingName === SESSION_STAGING_DIRNAME || siblingName === ownRootName) continue;
+			const sibling = path.join(parent, siblingName);
+			const siblingStat = fs.lstatSync(sibling, { throwIfNoEntry: false });
+			if (!siblingStat?.isDirectory()) continue;
+			const attemptStat = fs.lstatSync(path.join(sibling, SESSION_STAGING_DIRNAME, attemptId), {
+				throwIfNoEntry: false,
+			});
+			if (attemptStat?.isDirectory()) return true;
+		}
+		return false;
+	}
+	/** Missing managed names confer no cleanup authority. A catalog-only removal
+	 * can finish without a journal only if no payload remains to be removed. */
+	assertMissingManagedSessionEmpty(sessionPath: string): void {
+		const root = this.#artifactSibling(sessionPath);
+		const directory = path.dirname(sessionPath);
+		const pending = new SessionDeleteVerificationError("artifacts", "Managed session cleanup is pending");
+		// There is no append lock identity once the entire project directory has
+		// gone. Never interpret a dangling symlink or inaccessible path as absent.
+		let ancestor = directory;
+		for (;;) {
+			const stat = fs.lstatSync(ancestor, { throwIfNoEntry: false });
+			if (stat) {
+				if (!stat.isDirectory() || stat.isSymbolicLink()) throw pending;
+				if (ancestor !== directory) return;
+				break;
+			}
+			const parent = path.dirname(ancestor);
+			if (parent === ancestor) throw pending;
+			ancestor = parent;
+		}
+		const lock = acquireTranscriptAppendLockSync(this, sessionPath);
+		if (!lock) throw pending;
+		try {
+			if (derivedPathPresent(sessionPath)) throw pending;
+			const isSpill = deletionPrefixMatcher(`${path.basename(sessionPath)}.spill.`);
+			const isQuarantine = deletionPrefixMatcher(".gjc-delete-");
+			for (const name of fs.readdirSync(directory)) {
+				if (isSpill(name)) throw pending;
+				if (!isQuarantine(name)) continue;
+				const entry = fs.lstatSync(path.join(directory, name), { bigint: true });
+				// A zero-length default stream alone says nothing about NTFS named streams.
+				if (
+					!entry.isFile() ||
+					entry.size !== 0n ||
+					(process.platform === "win32" &&
+						!nativeSessionStorage().windowsPayloadAbsentExpected(
+							path.join(directory, name),
+							entry.dev,
+							entry.ino,
+							false,
+						))
+				)
+					throw pending;
+			}
+			for (const candidate of [root, `${root}.removing`]) {
+				if (!derivedPathPresent(candidate)) continue;
+				if (!fs.lstatSync(candidate).isDirectory()) throw pending;
+				const result = nativeDirectoryTreeApi().snapshotDirectoryTree(candidate);
+				if (!result.ok || !result.snapshot) throw pending;
+				if (
+					result.snapshot.entries.some(
+						entry =>
+							entry.kind !== "directory" ||
+							(process.platform === "win32" &&
+								!nativeSessionStorage().windowsPayloadAbsentExpected(
+									path.join(candidate, entry.relativePath),
+									BigInt(entry.dev),
+									BigInt(entry.ino),
+									true,
+								)),
+					)
+				)
+					throw pending;
+			}
+		} finally {
+			lock.releaseSync();
+		}
+	}
+	#artifactSibling(sessionPath: string): string {
+		const name = path.basename(sessionPath);
+		const sibling = name.slice(0, -6);
+		if (
+			!name.endsWith(".jsonl") ||
+			!sibling ||
+			path.dirname(sessionPath).toLowerCase().split(path.sep).includes(SESSION_STAGING_DIRNAME) ||
+			sibling.toLowerCase() === SESSION_STAGING_DIRNAME ||
+			sibling === "." ||
+			sibling === ".." ||
+			sessionPath !== path.resolve(sessionPath)
+		)
+			throw new SessionDeleteVerificationError("containment", "Expected an absolute .jsonl transcript path");
+		return path.join(path.dirname(sessionPath), sibling);
+	}
+	// The caller holds the canonical append lock. Never await while the lock is held.
+	#runExplicitDeletion(
+		sessionPath: string,
+		sessionId: string,
+		parent: { dev: bigint; ino: bigint },
+		live?: { identity: SessionDerivedFileIdentity; authorization: SessionDerivedArtifactsAuthorization },
+		forkIdentity?: SessionStorageFileIdentity,
+	): void {
+		const root = this.#artifactSibling(sessionPath);
+		const journal = prepareRuntimeLockDirectory("explicit-deletions");
+		// A different home (or a lost private journal) must never recapture
+		// replacements. This marker can only deny cleanup, never authorize it.
+		const directory = path.dirname(sessionPath);
+		const pathMarker = `.gjc-retired-${createHash("sha256").update(foldedTranscriptName(sessionPath)).digest("hex")}`;
+		const marker = path.join(directory, `${pathMarker}-${createHash("sha256").update(sessionId).digest("hex")}`);
+		const sealRetirement = (): void => {
+			assertRuntimeLockDirectoryUnchanged(journal.directories);
+			const fd = fs.openSync(marker, "wx", 0o600);
+			try {
+				fs.fsyncSync(fd);
+			} finally {
+				fs.closeSync(fd);
+			}
+			fsyncVerifiedParentDirectorySync(directory, parent);
+		};
+		const capture = (): ExplicitDeletePlan => {
+			let tree = live?.authorization.artifacts?.tree;
+			const spills: SessionDerivedFileAuthorization[] = [];
+			// A live transcript has a separately verified header and file identity. A
+			// missing transcript cannot prove a new ID, so any retirement here blocks it.
+			// Older path-only markers cannot distinguish IDs and remain fail-closed.
+			if (derivedPathPresent(path.join(directory, pathMarker)) || derivedPathPresent(marker))
+				throw new SessionDeleteVerificationError("identity", "Missing original deletion plan");
+			if (!live) {
+				const names = fs.readdirSync(directory);
+				if (names.some(deletionPrefixMatcher(`${pathMarker}-`)))
+					throw new SessionDeleteVerificationError("identity", "Missing original deletion plan");
+				if (derivedPathPresent(root)) tree = snapshotDirectoryTree(root);
+				this.assertUnstagedArtifacts(tree, sessionPath);
+				const prefix = `${path.basename(sessionPath)}.spill.`;
+				const isSpill = deletionPrefixMatcher(prefix);
+				for (const name of names) {
+					if (!isSpill(name)) continue;
+					const candidate = path.join(directory, name);
+					const requested = path.join(directory, prefix + name.slice(prefix.length));
+					if (!isDerivedSessionMemoryFile(requested, sessionPath)) continue;
+					const identity = captureSpillAlias(candidate, requested);
+					if (!identity) continue;
+					spills.push({
+						path: requested,
+						identity,
+						plannedQuarantinePath: path.join(directory, `.gjc-delete-spill-${randomUUID()}`),
+					});
+				}
+			}
+			if (tree) assertDirectoryStreamsAbsent(root, tree);
+			// Seal after validating all candidates, but before the private plan
+			// can become visible. A seal without a plan grants no deletion rights.
+			sealRetirement();
+			return {
+				version: 1,
+				path: sessionPath,
+				sessionId,
+				parent,
+				tree,
+				spills: live?.authorization.spillFiles ?? spills,
+				...(live
+					? { transcript: { identity: live.identity, quarantine: `.gjc-delete-${randomUUID()}.jsonl` } }
+					: {}),
+			};
+		};
+		runExplicitDelete(
+			journal.path,
+			sessionPath,
+			sessionId,
+			parent,
+			capture,
+			(plan, replay, progress) => {
+				assertRuntimeLockDirectoryUnchanged(journal.directories);
+				if (!derivedPathPresent(marker)) sealRetirement();
+				else fsyncVerifiedParentDirectorySync(directory, parent);
+				const transcript = plan.transcript;
+				if (live && (!transcript || !sameDerivedFileIdentity(live.identity, transcript.identity)))
+					throw new SessionDeleteVerificationError(
+						"identity",
+						"Explicit transcript changed since deletion was authorized",
+					);
+				let tree = progress.completed ? undefined : plan.tree;
+				let removalRoot = root;
+				if (tree) {
+					if (replay && !derivedPathPresent(root) && !root.endsWith(".removing")) removalRoot = `${root}.removing`;
+					const current = snapshotDirectoryTree(removalRoot);
+					if (
+						current.entries.length !== tree.entries.length ||
+						!artifactTreeReplayCompatible(current, tree) ||
+						(removalRoot === root &&
+							!(replay && root.endsWith(".removing")) &&
+							JSON.stringify(current) !== JSON.stringify(tree))
+					)
+						throw new SessionDeleteVerificationError(
+							"artifacts",
+							"Explicit artifact tree changed since deletion was authorized",
+						);
+					assertDirectoryStreamsAbsent(removalRoot, current);
+					tree = current;
+				}
+				if (transcript) {
+					validateDerivedSpillIdentity(transcript.identity);
+					if (!/^\.gjc-delete-[a-f0-9-]{36}\.jsonl$/.test(transcript.quarantine))
+						throw new Error("Invalid transcript quarantine");
+					const detached = path.join(path.dirname(sessionPath), transcript.quarantine);
+					const payload = live ? sessionPath : detached;
+					const identity = captureRegularFileIdentity(payload);
+					if (!identity) throw new SessionDeleteVerificationError("stat", "Transcript deletion evidence missing");
+					const state = classifyDerivedFile(identity, transcript.identity, !live);
+					if (state === "payload") {
+						const result = retainedUnlink(payload, {
+							...identity,
+							size: BigInt(identity.size),
+							parentDev: parent.dev,
+							parentIno: parent.ino,
+							quarantineName: transcript.quarantine,
+						});
+						if (!result.ok) throw exactUnlinkFailure(result);
+					} else if (!live && state === "scrubbed") reproveRetainedPayload(detached, transcript.identity, parent);
+					else throw new SessionDeleteVerificationError("identity", "Unverified transcript deletion evidence");
+				}
+				if (derivedPathPresent(sessionPath))
+					throw new SessionDeleteVerificationError("identity", "Transcript republished during cleanup");
+				if (tree && process.platform === "win32") {
+					scrubExplicitWindowsTree(root, removalRoot, tree, parent);
+				} else if (tree) {
+					const removal = removeDirectoryTreeExact(removalRoot, tree, parent);
+					if (!removal.ok && !transcriptDeletionTerminal(removal))
+						throw new SessionDeleteVerificationError(
+							"artifacts",
+							`Exact artifact removal rejected: ${removal.code}`,
+						);
+				}
+				if (plan.tree && !progress.completed) progress.complete();
+				for (const spill of plan.spills) validateDerivedSpillIdentity(spill.identity);
+				const authorization = issueDerivedArtifactsAuthorization({
+					transcriptPath: sessionPath,
+					parentIdentity: parent,
+					spillFiles: plan.spills,
+				});
+				journaledAuthorizations.add(authorization);
+				const result = this.#cleanupDerivedFiles(sessionPath, authorization);
+				if (result.kind !== "cleaned") throw result.error;
+			},
+			!!live,
+			forkIdentity,
+		);
+	}
+
+	/**
+	 * Delete one transcript only when its header still names `expectedSessionId`, binding both the
+	 * header check and the unlink to the exact file identity observed. A replacement transcript and
+	 * its artifacts are preserved.
+	 */
+	async deleteSessionWithArtifactsExact(
+		sessionPath: string,
+		expectedSessionId: string,
+		expectedIdentity?: SessionStorageFileIdentity,
+	): Promise<void> {
+		this.#artifactSibling(sessionPath);
+		let snapshot: SessionStorageSnapshot;
+		try {
+			snapshot = this.readSnapshotSync(sessionPath);
+		} catch (err) {
+			const code = (err as NodeJS.ErrnoException)?.code;
+			if (code === "ENOENT") {
+				// The snapshot is absent, but a concurrent opener may already have republished a
+				// transcript and derived files; acquire the path lock before rechecking absence.
+				await this.deleteSessionArtifacts(sessionPath, expectedSessionId, expectedIdentity);
+				return;
+			}
+			throw new SessionDeleteVerificationError(
+				code === "ELOOP" || code === "SYMLINK" ? "symlink" : "stat",
+				"Transcript could not be opened or read",
+				{ cause: toError(err) },
+			);
+		}
+		const header = parseFirstJsonlLine(snapshot.bytes);
+		if (!header) throw new SessionDeleteVerificationError("header", "Transcript header is missing or unreadable");
+		if (header.type !== "session" || typeof header.id !== "string")
+			throw new SessionDeleteVerificationError("header", "Transcript header is not a valid session header");
+		if (header.id !== expectedSessionId)
+			throw new SessionDeleteVerificationError("identity", "Transcript header id does not match authorization");
+		if (snapshot.stat.nlink === undefined || snapshot.stat.nlink !== 1n)
+			throw new SessionDeleteVerificationError(
+				"identity",
+				"Single-link transcript authority is required for exact deletion",
+			);
+		const digest = createHash("sha256").update(snapshot.bytes).digest("hex");
+		if (
+			expectedIdentity &&
+			(snapshot.stat.dev !== expectedIdentity.dev ||
+				snapshot.stat.ino !== expectedIdentity.ino ||
+				snapshot.stat.size !== expectedIdentity.size ||
+				snapshot.stat.mtimeNs !== expectedIdentity.mtimeNs ||
+				digest !== expectedIdentity.sha256)
+		)
+			throw new SessionDeleteVerificationError("identity", "Fork transcript changed before cleanup");
+		// Capture before taking the synchronous lock; validate both identities again under it.
+		const authorization = await this.captureSessionDerivedArtifacts(sessionPath, {
+			dev: snapshot.stat.dev,
+			ino: snapshot.stat.ino,
+			nlink: snapshot.stat.nlink,
+			size: snapshot.stat.size,
+			mtimeNs: snapshot.stat.mtimeNs,
+			sha256: digest,
+		});
+		this.assertUnstagedArtifacts(authorization.artifacts?.tree, sessionPath);
+		const pathLock = acquireTranscriptAppendLockSync(this, sessionPath);
+		if (!pathLock) throw new SessionDeleteVerificationError("artifacts", "Exact deletion lock is unavailable");
+		try {
+			const parentIdentity = this.#directoryIdentity(path.dirname(sessionPath));
+			this.#assertPathMatchesSnapshot(sessionPath, snapshot);
+			if (
+				authorization.parentIdentity.dev !== parentIdentity.dev ||
+				authorization.parentIdentity.ino !== parentIdentity.ino
+			)
+				throw new SessionDeleteVerificationError("identity", "Parent directory identity changed during deletion");
+			const identity = captureRegularFileIdentity(sessionPath);
+			if (
+				!identity ||
+				identity.dev !== snapshot.stat.dev ||
+				identity.ino !== snapshot.stat.ino ||
+				identity.size !== snapshot.stat.size ||
+				identity.mtimeNs !== snapshot.stat.mtimeNs ||
+				identity.sha256 !== digest ||
+				!issuedDerivedAuthorizations.has(authorization)
+			)
+				throw new SessionDeleteVerificationError("identity", "Transcript changed before journal publication");
+			this.#runExplicitDeletion(sessionPath, expectedSessionId, parentIdentity, { identity, authorization });
+		} finally {
+			pathLock.releaseSync();
+		}
+	}
 	/**
 	 * Verified hard delete bound to exact identity evidence. Artifact directory first,
 	 * revalidate, transcript last. Partial deletion returns typed cleanup_pending
@@ -2845,6 +5121,8 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 	async deleteSessionVerified(
 		target: VerifiedSessionDeleteTarget,
 		inspectProtocol?: ManagedGcProtocolScopeInspector,
+		verifyTranscriptDeletionAuthority?: () => void,
+		isScrubbedNamespace?: (alias: string) => boolean,
 	): Promise<VerifiedSessionDeleteResult> {
 		const {
 			sessionsRoot,
@@ -2857,6 +5135,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			artifactsAbsentAtAuthorization,
 			expectedArtifactsTree,
 			detachedArtifactsPath,
+			detachedArtifactsAbsentAtAuthorization,
 			retainedArtifactsSuccessorPath,
 			retainedArtifactsPlaceholderPath,
 			retainedArtifactsUnknownPath,
@@ -2928,7 +5207,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				"Detached transcript retry requires a fresh quarantine destination",
 			);
 		}
-		if (hasDetachedTranscript && fs.existsSync(transcriptPath)) {
+		if (hasDetachedTranscript && pathPresentNoFollow(transcriptPath, "identity")) {
 			throw new SessionDeleteVerificationError(
 				"identity",
 				"Original transcript pathname became occupied during detached cleanup replay",
@@ -2943,6 +5222,46 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		}
 		const retainedArtifactRoot = (input: string): string =>
 			input.endsWith(".removing") ? input : `${input}.removing`;
+		const assertRetainedArtifactsCompletionEvidence = (): void => {
+			// A completed artifact phase without a retained root carries the original
+			// identity/tree only as authorization history; there is no root left to bind.
+			if (detachedArtifactsPath === undefined) return;
+			if (!expectedArtifactsIdentity || !expectedArtifactsTree) {
+				throw new SessionDeleteVerificationError(
+					"artifacts",
+					"Retained artifact evidence is incomplete after durable artifact-phase completion",
+				);
+			}
+			const retainedIdentity = this.#optionalDirectoryIdentity(detachedArtifactsPath);
+			if (!retainedIdentity) {
+				// Only a fresh actual ENOENT at this final check can satisfy a path that was
+				// already observed absent. If it reappeared, validate it normally below.
+				if (detachedArtifactsAbsentAtAuthorization === true) return;
+				throw new SessionDeleteVerificationError(
+					"artifacts",
+					"Retained artifact root identity changed before transcript cleanup",
+				);
+			}
+			if (
+				retainedIdentity.dev !== expectedArtifactsIdentity.dev ||
+				retainedIdentity.ino !== expectedArtifactsIdentity.ino
+			)
+				throw new SessionDeleteVerificationError(
+					"artifacts",
+					"Retained artifact root identity changed before transcript cleanup",
+				);
+			const retainedTree = snapshotDirectoryTree(detachedArtifactsPath);
+			if (!retainedTreeDoesNotExpandAuthority(expectedArtifactsTree, retainedTree))
+				throw new SessionDeleteVerificationError(
+					"artifacts",
+					"Partial artifact cleanup expanded retained tree authority",
+				);
+			if (!retainedTreeHasNoPayload(detachedArtifactsPath, retainedTree))
+				throw new SessionDeleteVerificationError(
+					"artifacts",
+					"Retained artifact tree still contains payload before transcript cleanup",
+				);
+		};
 
 		const parentIdentity = this.#directoryIdentity(path.dirname(transcriptPath));
 		if (
@@ -2955,7 +5274,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			);
 		const authorizedTranscriptParentIdentity = transcriptParentIdentity ?? parentIdentity;
 		let initial: { snapshot: SessionStorageSnapshot } | undefined;
-		if (ownerTranscriptDeletedValue === true && fs.existsSync(transcriptPath))
+		if (ownerTranscriptDeletedValue === true && pathPresentNoFollow(transcriptPath))
 			throw new SessionDeleteVerificationError("artifacts", "task_artifact_owner_transcript_deleted_mismatch");
 		if (!hasDetachedTranscript && ownerTranscriptDeletedValue !== true) {
 			try {
@@ -2972,7 +5291,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			ownerTranscriptDeletedValue === true
 				? undefined
 				: (initial ??
-					(hasDetachedTranscript && fs.existsSync(cleanupTranscriptPath)
+					(hasDetachedTranscript && pathPresentNoFollow(cleanupTranscriptPath, "stat")
 						? this.#verifiedReadAndHeader(cleanupTranscriptPath, sessionId, cwd)
 						: undefined));
 		let ownerLocator: TaskArtifactOwnerLocator | undefined;
@@ -3301,28 +5620,11 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				"Artifact path reappeared after durable artifact-phase completion",
 			);
 		}
-		if (artifactsRemoved && detachedArtifactsPath && expectedArtifactsIdentity && expectedArtifactsTree) {
-			const retainedIdentity = this.#optionalDirectoryIdentity(detachedArtifactsPath);
-			if (
-				!retainedIdentity ||
-				retainedIdentity.dev !== expectedArtifactsIdentity.dev ||
-				retainedIdentity.ino !== expectedArtifactsIdentity.ino
-			)
-				throw new SessionDeleteVerificationError(
-					"artifacts",
-					"Retained artifact root identity changed before transcript cleanup",
-				);
-			const retainedTree = snapshotDirectoryTree(detachedArtifactsPath);
-			if (!retainedTreeDoesNotExpandAuthority(expectedArtifactsTree, retainedTree))
-				throw new SessionDeleteVerificationError(
-					"artifacts",
-					"Partial artifact cleanup expanded retained tree authority",
-				);
-		}
+		if (artifactsRemoved) assertRetainedArtifactsCompletionEvidence();
 		if (!artifactsIdentity && expectedArtifactsIdentity && !detachedArtifactsPath && !artifactsRemoved) {
 			// Absence at the original path alone is not completion: native recursive removal
 			// may retain the planned root or its deterministic `.removing` final-stage root.
-			if (fs.existsSync(plannedArtifactsPath) || fs.existsSync(artifactRemovalRoot))
+			if (pathPresentNoFollow(plannedArtifactsPath) || pathPresentNoFollow(artifactRemovalRoot))
 				throw new SessionDeleteVerificationError(
 					"artifacts",
 					"Authorized artifact removal root remains after restart",
@@ -3509,9 +5811,41 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		}
 		const ownerError = await retireOwnerIfRequired();
 		if (ownerError && ownerEvidence) return ownerCleanupPending(ownerError, true);
+		if (this.#optionalDirectoryIdentity(artifactsDir))
+			throw new SessionDeleteVerificationError(
+				"artifacts",
+				"Artifact path reappeared after durable artifact-phase completion",
+			);
+		if (
+			pathPresentNoFollow(plannedArtifactsPath) ||
+			(pathPresentNoFollow(artifactRemovalRoot) &&
+				(isScrubbedNamespace
+					? !isScrubbedNamespace(artifactRemovalRoot)
+					: detachedArtifactsPath !== artifactRemovalRoot))
+		)
+			throw new SessionDeleteVerificationError(
+				"artifacts",
+				"Authorized artifact removal root remains after restart",
+			);
+		assertRetainedArtifactsCompletionEvidence();
+		if (verifyTranscriptDeletionAuthority) {
+			try {
+				verifyTranscriptDeletionAuthority();
+			} catch (error) {
+				if (error instanceof SessionDeleteVerificationError) throw error;
+				throw new SessionDeleteVerificationError("artifacts", "durability_failed", { cause: toError(error) });
+			}
+		}
 		if (ownerTranscriptDeleted) return { kind: "deleted", ...ownerResultFields() };
+		const unlinkTranscript: NativeExactUnlink = (file, identity) => {
+			if (!target.retainTranscriptProof) return nativeExactUnlink(file, identity);
+			// Rename can advance ctime. Pin the generation observed at the live or
+			// detached name; the native call also checks the original inode and digest.
+			const { ctimeNs } = fs.lstatSync(file, { bigint: true });
+			return retainedUnlink(file, { ...identity, ctimeNs });
+		};
 		if (hasDetachedTranscript) {
-			const deletion = nativeExactUnlink(cleanupTranscriptPath, {
+			const deletion = unlinkTranscript(cleanupTranscriptPath, {
 				dev: transcriptIdentity.dev,
 				ino: transcriptIdentity.ino,
 				nlink: transcriptIdentity.nlink,
@@ -3585,7 +5919,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		if (!Number.isSafeInteger(revalidateStat.size) || revalidateStat.size < 0) {
 			throw new SessionDeleteVerificationError("identity", "Transcript size cannot be bound exactly for deletion");
 		}
-		const deletion = nativeExactUnlink(transcriptPath, {
+		const deletion = unlinkTranscript(transcriptPath, {
 			dev: initialStat.dev,
 			ino: initialStat.ino,
 			nlink: initialStat.nlink,
@@ -3847,11 +6181,12 @@ class MemoryStagedStreamingWriter implements StagedStreamingWriter {
 		if (this.#published) throw new Error("Staged writer already published");
 		if (!this.#closed) throw new Error("Staged writer must be closed before publication");
 		if (this.#error) throw this.#error;
-		if (this.#storage.existsSync(this.#path)) throw new Error("destination_conflict");
+		if (this.#storage.existsSync(this.#path))
+			throw markStagedPublicationFailure(new Error("destination_conflict"), "not_published");
 		const selectedLines = this.#lines.map((line, index) => this.#pendingPatches.get(index) ?? line);
 		const totalBytes = selectedLines.reduce((total, line) => total + line.byteLength + 1, 0);
 		if (totalBytes > STAGED_MEMORY_WRITER_MAX_BYTES + STAGED_WRITER_PATCH_LIMIT_BYTES)
-			throw new Error("staged_memory_capacity_exceeded");
+			throw markStagedPublicationFailure(new Error("staged_memory_capacity_exceeded"), "not_published");
 		const content = Buffer.allocUnsafe(totalBytes);
 		let offset = 0;
 		for (const line of selectedLines) {
@@ -3861,13 +6196,20 @@ class MemoryStagedStreamingWriter implements StagedStreamingWriter {
 		}
 		this.#lines.length = 0;
 		this.#pendingPatches.clear();
-		this.#storage.writeBytesOwnedSync(this.#path, content);
+		try {
+			this.#storage.writeBytesOwnedSync(this.#path, content);
+		} catch (error) {
+			this.#error = markStagedPublicationFailure(error, "unknown");
+			throw this.#error;
+		}
 		this.#published = true;
 	}
 }
 
 class MemorySessionStorageWriter implements SessionStorageBufferedWriter {
 	#storage: MemorySessionStorage;
+	#lastWriteBaseStat: SessionStorageStat | undefined;
+	#lastWriteStat: SessionStorageStat | undefined;
 	#path: string;
 	#closeState: SessionStorageWriterCloseState = "open";
 	#closeError: Error | undefined;
@@ -3947,10 +6289,23 @@ class MemorySessionStorageWriter implements SessionStorageBufferedWriter {
 
 	// Memory storage retains this view, so expose only visible bytes, never capacity.
 	// Appends write after each published prefix; growth switches backing buffers.
-	#writeCurrent(bytesWritten: number): void {
+	#writeCurrent(bytesWritten: number, length = this.#length): void {
 		this.#writeCalls++;
-		this.#storage.writeBytesOwnedSync(this.#path, this.#bytes.subarray(0, this.#length));
+		this.#lastWriteStat = undefined;
+		this.#lastWriteBaseStat = undefined;
+		this.#storage.writeBytesOwnedSync(this.#path, this.#bytes.subarray(0, length), (base, written) => {
+			this.#lastWriteBaseStat = base;
+			this.#lastWriteStat = written;
+		});
 		this.#bytesWritten += bytesWritten;
+	}
+
+	lastWriteBaseStat(): SessionStorageStat | undefined {
+		return this.#lastWriteBaseStat;
+	}
+
+	lastWriteStat(): SessionStorageStat | undefined {
+		return this.#lastWriteStat;
 	}
 
 	#flushPending(): void {
@@ -3964,11 +6319,9 @@ class MemorySessionStorageWriter implements SessionStorageBufferedWriter {
 			this.#bytes = expanded;
 		}
 		this.#buffer.copy(this.#bytes, this.#length, 0, pendingBytes);
-		this.#writeCalls++;
-		this.#storage.writeBytesOwnedSync(this.#path, this.#bytes.subarray(0, nextLength));
+		this.#writeCurrent(pendingBytes, nextLength);
 		this.#length = nextLength;
 		this.#bufferedBytes = 0;
-		this.#bytesWritten += pendingBytes;
 	}
 
 	#appendBytes(bytes: Uint8Array): void {
@@ -4104,7 +6457,7 @@ class MemorySessionStorageWriter implements SessionStorageBufferedWriter {
 }
 
 export class MemorySessionStorage implements SessionStorage {
-	#files = new Map<string, { content: Buffer; mtimeMs: number; ino: bigint }>();
+	#files = new Map<string, { content: Buffer; mtimeMs: number; mtimeNs: bigint; ino: bigint }>();
 	#nextInode = 1n;
 	acquireExclusiveLockSync(
 		lockPath: string,
@@ -4112,9 +6465,11 @@ export class MemorySessionStorage implements SessionStorage {
 	): SessionStorageExclusiveLock | undefined {
 		if (this.#files.has(lockPath)) return undefined;
 		const ino = this.#nextInode++;
+		const mtimeMs = Date.now();
 		this.#files.set(lockPath, {
 			content: Buffer.from(`${process.pid}:${randomUUID()}\n`, "utf8"),
-			mtimeMs: Date.now(),
+			mtimeMs,
+			mtimeNs: BigInt(mtimeMs) * 1_000_000n,
 			ino,
 		});
 		let released = false;
@@ -4127,15 +6482,15 @@ export class MemorySessionStorage implements SessionStorage {
 		};
 	}
 
-	#statFor(entry: { content: Buffer; mtimeMs: number; ino: bigint }): SessionStorageStat {
+	#statFor(entry: { content: Buffer; mtimeMs: number; mtimeNs: bigint; ino: bigint }): SessionStorageStat {
 		return {
 			dev: 0n,
 			ino: entry.ino,
 			nlink: 1n,
 			size: entry.content.byteLength,
 			mtimeMs: entry.mtimeMs,
-			mtimeNs: BigInt(entry.mtimeMs) * 1_000_000n,
-			ctimeNs: BigInt(entry.mtimeMs) * 1_000_000n,
+			mtimeNs: entry.mtimeNs,
+			ctimeNs: entry.mtimeNs,
 			mtime: new Date(entry.mtimeMs),
 			isFile: true,
 		};
@@ -4149,22 +6504,24 @@ export class MemorySessionStorage implements SessionStorage {
 		return this.#files.has(path);
 	}
 
-	writeBytesOwnedSync(path: string, content: Buffer): void {
+	writeBytesOwnedSync(
+		path: string,
+		content: Buffer,
+		record?: (base: SessionStorageStat | undefined, written: SessionStorageStat) => void,
+	): void {
 		const existing = this.#files.get(path);
-		this.#files.set(path, {
-			content,
-			mtimeMs: Date.now(),
-			ino: existing?.ino ?? this.#nextInode++,
-		});
+		// A same-size write within one clock tick must still invalidate earlier receipts.
+		const mtimeMs = Date.now();
+		const clock = BigInt(mtimeMs) * 1_000_000n;
+		const mtimeNs = existing && existing.mtimeNs >= clock ? existing.mtimeNs + 1n : clock;
+		const written = { content, mtimeMs, mtimeNs, ino: existing?.ino ?? this.#nextInode++ };
+		this.#files.set(path, written);
+		// Issue both stats from the entries participating in this write, not a later lookup.
+		record?.(existing && this.#statFor(existing), this.#statFor(written));
 	}
 
 	writeTextSync(path: string, content: string): void {
-		const existing = this.#files.get(path);
-		this.#files.set(path, {
-			content: Buffer.from(content, "utf-8"),
-			mtimeMs: Date.now(),
-			ino: existing?.ino ?? this.#nextInode++,
-		});
+		this.writeBytesOwnedSync(path, Buffer.from(content, "utf-8"));
 	}
 
 	readTextSync(path: string): string {
@@ -4293,8 +6650,8 @@ export class MemorySessionStorage implements SessionStorage {
 		const artifactPrefix = sessionPath.endsWith(".jsonl") ? `${sessionPath.slice(0, -6)}/` : `${sessionPath}/`;
 		for (const candidate of [...this.#files.keys()]) {
 			if (
-				(candidate.startsWith(`${sessionPath}.spill.`) || candidate.startsWith(artifactPrefix)) &&
-				isDerivedSessionMemoryFile(candidate)
+				(candidate.startsWith(`${sessionPath}.spill.`) && isDerivedSessionMemoryFile(candidate, sessionPath)) ||
+				(candidate.startsWith(artifactPrefix) && isDerivedSessionMemoryFile(candidate))
 			)
 				this.#files.delete(candidate);
 		}
@@ -4389,7 +6746,7 @@ export class MemorySessionStorage implements SessionStorage {
 			);
 		}
 		for (const candidate of [...this.#files.keys()]) {
-			if (candidate.startsWith(`${transcriptPath}.spill.`) && isDerivedSessionMemoryFile(candidate))
+			if (candidate.startsWith(`${transcriptPath}.spill.`) && isDerivedSessionMemoryFile(candidate, transcriptPath))
 				this.#files.delete(candidate);
 		}
 		this.#files.delete(transcriptPath);

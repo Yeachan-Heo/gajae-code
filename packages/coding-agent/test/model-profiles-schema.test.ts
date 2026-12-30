@@ -13,6 +13,67 @@ describe("model profile schema", () => {
 		expect(result.success).toBe(true);
 	});
 
+	test("rejects thinking metadata that sets both defaultOff and defaultLevel", () => {
+		const result = ModelsConfigSchema.safeParse({
+			providers: {
+				custom: {
+					api: "openai-completions",
+					models: [
+						{
+							id: "off-and-effort",
+							thinking: {
+								mode: "effort",
+								minLevel: "low",
+								maxLevel: "high",
+								defaultLevel: "medium",
+								defaultOff: true,
+								supportsOff: true,
+							},
+						},
+					],
+				},
+			},
+		});
+
+		expect(result.success).toBe(false);
+		if (!result.success) expect(issuePaths(result.error)).toContain("providers.custom.models.0.thinking");
+	});
+
+	test("accepts thinking metadata with defaultOff alone or defaultLevel without defaultOff", () => {
+		const result = ModelsConfigSchema.safeParse({
+			providers: {
+				custom: {
+					api: "openai-completions",
+					models: [
+						{
+							id: "off-default",
+							thinking: {
+								mode: "effort",
+								minLevel: "low",
+								maxLevel: "high",
+								defaultOff: true,
+								supportsOff: true,
+							},
+						},
+						{
+							id: "effort-default",
+							thinking: {
+								mode: "effort",
+								minLevel: "low",
+								maxLevel: "high",
+								defaultLevel: "medium",
+								defaultOff: false,
+								supportsOff: true,
+							},
+						},
+					],
+				},
+			},
+		});
+
+		expect(result.success).toBe(true);
+	});
+
 	test("provider model and override cacheRetention values parse", () => {
 		const result = ModelsConfigSchema.safeParse({
 			providers: {

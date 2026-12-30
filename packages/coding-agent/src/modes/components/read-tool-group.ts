@@ -91,6 +91,7 @@ export class ReadToolGroupComponent extends Container implements ToolExecutionHa
 	#showContentPreview: boolean;
 	#visibleTranscriptChanged = false;
 	#lastVisibleProjection: ReadToolVisibleProjection = [];
+	#revision = 0;
 
 	constructor(options: { showContentPreview?: boolean } = {}) {
 		super();
@@ -198,6 +199,10 @@ export class ReadToolGroupComponent extends Container implements ToolExecutionHa
 		});
 	}
 
+	get revision(): number {
+		return this.#revision;
+	}
+
 	#sameVisibleProjection(left: ReadToolVisibleProjection, right: ReadToolVisibleProjection): boolean {
 		if (left.length !== right.length) return false;
 		return left.every((entry, index) => {
@@ -225,6 +230,7 @@ export class ReadToolGroupComponent extends Container implements ToolExecutionHa
 		if (this.#sameVisibleProjection(after, this.#lastVisibleProjection)) return;
 		this.#lastVisibleProjection = after;
 		this.#visibleTranscriptChanged = true;
+		this.#revision++;
 	}
 
 	#updateDisplay(): void {

@@ -156,6 +156,7 @@ function seedState(stateRoot: string, id: string, repo: string): SessionState {
 		schemaVersion: SESSION_SCHEMA_VERSION,
 		sessionId: id,
 		lifecycle: "started",
+		promptCommandId: null,
 		harness: "gajae-code",
 		handle,
 		retries: {},

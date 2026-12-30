@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Agent, type AgentContext } from "@gajae-code/agent-core";
 import type { AssistantMessage, ToolResultMessage } from "@gajae-code/ai";
@@ -248,6 +249,37 @@ describe("pruning cache-epoch invariant", () => {
 		expect(replaceMessagesSpy).not.toHaveBeenCalled();
 		// The one successfully staged artifact publication was rolled back on disk.
 		expect((await artifactManager.listFiles()).filter(file => file.endsWith(".evicted.log"))).toEqual([]);
+	});
+
+	it("preserves a replacement of an earlier eviction when the next publication fails", async () => {
+		await createSession(true);
+		seedTransactionalPrunableHistory();
+		await driveTurnEnd(assistantMessage(50_000, 30_000));
+		const artifacts = sessionManager.getArtifactManager();
+		if (!artifacts) throw new Error("expected an artifact manager");
+		const publish = artifacts.publishExactText.bind(artifacts);
+		let target: string | null = null;
+		let content = "";
+		let replaced = false;
+		vi.spyOn(artifacts, "publishExactText").mockImplementation(async (text, options) => {
+			if (target) {
+				await fs.rename(target, `${target}.original`);
+				await fs.copyFile(`${target}.original`, target);
+				replaced = true;
+				return { outcome: "failed", diagnostic: "second publication failed" };
+			}
+			const result = await publish(text, options);
+			if (result.outcome !== "saved") throw new Error("first publication failed");
+			target = await artifacts.getPath(result.handle.artifactId);
+			content = text;
+			return result;
+		});
+		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
+		await session.prompt("continue");
+		expect(replaced).toBe(true);
+		expect(prunedEntryCount()).toBe(0);
+		if (!target) throw new Error("expected published artifact");
+		expect(await Bun.file(target).text()).toBe(content);
 	});
 
 	it("rolls back staged artifacts when pruning aborts during publication", async () => {

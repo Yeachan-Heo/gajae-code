@@ -23,6 +23,7 @@ import {
 	verifyOwnerOnlyPathSecurity,
 	verifyOwnerOnlyPathSecurityExpected,
 	windowsOrdinalCaseFold,
+	windowsPayloadAbsentExpected,
 } from "../native/index.js";
 
 const temporaryDirectories: string[] = [];
@@ -87,6 +88,25 @@ describe("directory case sensitivity API", () => {
 describe.skipIf(process.platform !== "win32")("Windows native path identity", () => {
 	it("reports the case-sensitivity flag for an ordinary directory", async () => {
 		expect(directoryCaseSensitive(await temporaryDirectory())).toBe(false);
+	});
+
+	it("binds stream absence to the inspected directory and refuses a stream added before detach", async () => {
+		const parent = await temporaryDirectory();
+		const root = path.join(parent, "tree");
+		const nested = path.join(root, "nested");
+		await fs.mkdir(nested, { recursive: true });
+		const stat = await fs.lstat(nested, { bigint: true });
+		expect(windowsPayloadAbsentExpected(nested, stat.dev, stat.ino, true)).toBe(true);
+		expect(windowsPayloadAbsentExpected(root, stat.dev, stat.ino, true)).toBe(false);
+		const before = snapshotDirectoryTree(root);
+		if (!before.ok || !before.snapshot) throw new Error(before.code ?? "Missing snapshot");
+		const stream = `${nested}:retained`;
+		await fs.writeFile(stream, "preserve");
+		expect(windowsPayloadAbsentExpected(nested, stat.dev, stat.ino, true)).toBe(false);
+		expect(snapshotDirectoryTree(root)).toMatchObject({ ok: false, code: "named_stream_unsupported" });
+		const { parentDev: dev, parentIno: ino } = await parentIdentity(root);
+		expect(exactRemoveDirectoryTree(root, before.snapshot, { dev, ino }, true).ok).toBe(false);
+		expect(await fs.readFile(stream, "utf8")).toBe("preserve");
 	});
 
 	it("folds Windows ordinal case without Unicode expansions", () => {
@@ -195,7 +215,20 @@ describe.skipIf(process.platform !== "win32")("Windows native path identity", ()
 			mtimeNs: destinationStat.mtimeNs,
 			sha256: sha256("old-state"),
 		};
-		expect(exactReplacePath(source, destination, sourceIdentity, destinationIdentity)).toEqual({ ok: true });
+		const result = exactReplacePath(source, destination, sourceIdentity, destinationIdentity);
+		const published = await fs.stat(destination, { bigint: true });
+		expect(published.ino).toBe(sourceStat.ino);
+		expect(result).toEqual({
+			ok: true,
+			identity: {
+				dev: BigInt.asUintN(64, published.dev).toString(),
+				ino: BigInt.asUintN(64, published.ino).toString(),
+				nlink: "1",
+				size: sourceStat.size.toString(),
+				mtimeNs: published.mtimeNs.toString(),
+				ctimeNs: published.ctimeNs.toString(),
+			},
+		});
 		expect(await fs.readFile(destination, "utf8")).toBe("new-state");
 		await expect(fs.access(source)).rejects.toMatchObject({ code: "ENOENT" });
 	});

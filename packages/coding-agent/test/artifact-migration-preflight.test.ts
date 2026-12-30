@@ -1,0 +1,220 @@
+import { afterEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { CURRENT_SESSION_VERSION } from "../src/sdk/session-readonly/format";
+import { inspectLegacyArtifactMigration } from "../src/session/internal/artifact-migration-preflight";
+import { ManagedSessionDescendantStore, managedDirectoryRoot } from "../src/session/internal/managed-session-storage";
+
+const header = { type: "session", id: "s", version: CURRENT_SESSION_VERSION, cwd: "/work", timestamp: "2026-06-01" };
+const message = {
+	type: "message",
+	id: "999",
+	parentId: null,
+	timestamp: header.timestamp,
+	message: { role: "toolResult", artifactId: "81" },
+};
+const name = "time_s.jsonl";
+const payloadName = "time_s";
+const stores: ManagedSessionDescendantStore[] = [];
+
+function openStore(): ManagedSessionDescendantStore {
+	const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "artifact-migration-"));
+	const store = new ManagedSessionDescendantStore(managedDirectoryRoot(dir), dir);
+	stores.push(store);
+	return store;
+}
+
+function lines(...records: unknown[]): string {
+	return `${records.map(record => JSON.stringify(record)).join("\n")}\n`;
+}
+
+function seedTranscript(store: ManagedSessionDescendantStore, content: string): string {
+	store.publishNoReplaceSync(name, Buffer.from(content));
+	return path.join(store.dir, name);
+}
+
+function createPayload(store: ManagedSessionDescendantStore): string {
+	const dir = path.join(store.dir, payloadName);
+	fs.mkdirSync(dir, { mode: 0o700 });
+	return dir;
+}
+
+function leaf(dir: string, leafName: string): string {
+	const file = path.join(dir, leafName);
+	const fd = fs.openSync(file, "wx", 0o600);
+	fs.closeSync(fd);
+	return file;
+}
+
+afterEach(() => {
+	for (const store of stores.splice(0)) {
+		store.close();
+		fs.rmSync(store.dir, { recursive: true, force: true });
+	}
+});
+
+describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
+	"legacy artifact migration preflight",
+	() => {
+		it("reports a higher transcript reference over lower surviving artifact files without changing either input", async () => {
+			const store = openStore();
+			seedTranscript(store, lines(header, message));
+			const payload = createPayload(store);
+			for (const file of ["0.bash.log", ".artifact-id-0", "7.custom", ".artifact-id-11"]) leaf(payload, file);
+			const storeBefore = fs.readdirSync(store.dir).sort();
+			const payloadBefore = fs.readdirSync(payload).sort();
+
+			expect(await inspectLegacyArtifactMigration(store, name, "s")).toEqual({
+				transcript: { recordCount: 2, mentionCount: 1, highestMentionedId: 81 },
+				artifacts: {
+					distinctIdCount: 3,
+					claimCount: 2,
+					payloadCount: 2,
+					missingClaimCount: 1,
+					missingPayloadCount: 1,
+					observedNextIdLowerBound: 12n,
+				},
+				allocation: "historical_bound_unproven",
+			});
+			expect(fs.readdirSync(store.dir).sort()).toEqual(storeBefore);
+			expect(fs.readdirSync(payload).sort()).toEqual(payloadBefore);
+		});
+
+		it("reports a lower transcript reference alongside higher surviving artifact files", async () => {
+			const store = openStore();
+			seedTranscript(store, lines(header, { ...message, message: { role: "toolResult", artifactId: "2" } }));
+			const payload = createPayload(store);
+			leaf(payload, "1.log");
+			leaf(payload, ".artifact-id-12");
+
+			const result = await inspectLegacyArtifactMigration(store, name, "s");
+			expect(result.transcript).toEqual({ recordCount: 2, mentionCount: 1, highestMentionedId: 2 });
+			expect(result.artifacts).toEqual({
+				distinctIdCount: 2,
+				claimCount: 1,
+				payloadCount: 1,
+				missingClaimCount: 1,
+				missingPayloadCount: 1,
+				observedNextIdLowerBound: 13n,
+			});
+			expect(result.allocation).toBe("historical_bound_unproven");
+		});
+
+		it("reports an absent payload directory as null without creating it, and distinguishes an empty directory", async () => {
+			const store = openStore();
+			seedTranscript(store, lines(header));
+			const payloadPath = path.join(store.dir, payloadName);
+			const before = fs.readdirSync(store.dir).sort();
+
+			expect(await inspectLegacyArtifactMigration(store, name, "s")).toEqual({
+				transcript: { recordCount: 1, mentionCount: 0, highestMentionedId: null },
+				artifacts: null,
+				allocation: "historical_bound_unproven",
+			});
+			expect(fs.lstatSync(payloadPath, { throwIfNoEntry: false })).toBeUndefined();
+			expect(fs.readdirSync(store.dir).sort()).toEqual(before);
+
+			fs.mkdirSync(payloadPath, { mode: 0o700 });
+			expect(await inspectLegacyArtifactMigration(store, name, "s")).toEqual({
+				transcript: { recordCount: 1, mentionCount: 0, highestMentionedId: null },
+				artifacts: {
+					distinctIdCount: 0,
+					claimCount: 0,
+					payloadCount: 0,
+					missingClaimCount: 0,
+					missingPayloadCount: 0,
+					observedNextIdLowerBound: 0n,
+				},
+				allocation: "historical_bound_unproven",
+			});
+			expect(fs.readdirSync(payloadPath)).toEqual([]);
+		});
+
+		it("rejects duplicate and ambiguous artifact evidence using the inventory contracts", async () => {
+			const store = openStore();
+			seedTranscript(store, lines(header));
+			const payload = createPayload(store);
+			for (const [files, error] of [
+				[["1.log", "1.other"], "artifact_inventory_duplicate"],
+				[["007.log"], "invalid_artifact_id"],
+				[[".artifact-id-"], "invalid_artifact_id"],
+			] as const) {
+				for (const file of files) leaf(payload, file);
+				const before = fs.readdirSync(payload).sort();
+				await expect(inspectLegacyArtifactMigration(store, name, "s")).rejects.toThrow(error);
+				expect(fs.readdirSync(payload).sort()).toEqual(before);
+				for (const file of files) fs.unlinkSync(path.join(payload, file));
+			}
+		});
+
+		it("binds transcript headers to the requested session and rejects ambiguous history", async () => {
+			for (const content of [lines({ ...header, id: "other" }), lines(header, header)]) {
+				const store = openStore();
+				seedTranscript(store, content);
+				await expect(inspectLegacyArtifactMigration(store, name, "s")).rejects.toThrow(
+					"invalid_artifact_transcript",
+				);
+				expect(fs.lstatSync(path.join(store.dir, payloadName), { throwIfNoEntry: false })).toBeUndefined();
+			}
+
+			const store = openStore();
+			seedTranscript(store, lines(header));
+			for (const bad of [".hidden.jsonl", "../time_s.jsonl", "a/b.jsonl"]) {
+				await expect(inspectLegacyArtifactMigration(store, bad, "s")).rejects.toThrow(
+					"invalid_artifact_transcript",
+				);
+			}
+			expect(fs.lstatSync(path.join(store.dir, payloadName), { throwIfNoEntry: false })).toBeUndefined();
+		});
+
+		it("rejects symlinked payload directories and leaves without following or removing them", async () => {
+			const directoryStore = openStore();
+			seedTranscript(directoryStore, lines(header));
+			const realDirectory = path.join(directoryStore.dir, "real");
+			fs.mkdirSync(realDirectory, { mode: 0o700 });
+			leaf(realDirectory, "1.log");
+			const payloadLink = path.join(directoryStore.dir, payloadName);
+			fs.symlinkSync(realDirectory, payloadLink, "dir");
+			await expect(inspectLegacyArtifactMigration(directoryStore, name, "s")).rejects.toThrow();
+			expect(fs.lstatSync(payloadLink).isSymbolicLink()).toBe(true);
+			expect(fs.readdirSync(realDirectory)).toEqual(["1.log"]);
+
+			const leafStore = openStore();
+			seedTranscript(leafStore, lines(header));
+			const payload = createPayload(leafStore);
+			const target = leaf(leafStore.dir, "outside");
+			fs.symlinkSync(target, path.join(payload, "4.log"));
+			await expect(inspectLegacyArtifactMigration(leafStore, name, "s")).rejects.toThrow();
+			expect(fs.lstatSync(path.join(payload, "4.log")).isSymbolicLink()).toBe(true);
+			expect(fs.readdirSync(payload)).toEqual(["4.log"]);
+		});
+
+		it("rejects owner-only permission mismatches without repairing files or directories", async () => {
+			const transcriptStore = openStore();
+			const transcript = seedTranscript(transcriptStore, lines(header));
+			fs.chmodSync(transcript, 0o644);
+			await expect(inspectLegacyArtifactMigration(transcriptStore, name, "s")).rejects.toThrow();
+			expect(fs.statSync(transcript).mode & 0o777).toBe(0o644);
+			expect(fs.lstatSync(path.join(transcriptStore.dir, payloadName), { throwIfNoEntry: false })).toBeUndefined();
+
+			const directoryStore = openStore();
+			seedTranscript(directoryStore, lines(header));
+			const payload = createPayload(directoryStore);
+			leaf(payload, "1.log");
+			fs.chmodSync(payload, 0o755);
+			await expect(inspectLegacyArtifactMigration(directoryStore, name, "s")).rejects.toThrow();
+			expect(fs.statSync(payload).mode & 0o777).toBe(0o755);
+			expect(fs.readdirSync(payload)).toEqual(["1.log"]);
+
+			const leafStore = openStore();
+			seedTranscript(leafStore, lines(header));
+			const leafPayload = createPayload(leafStore);
+			const file = leaf(leafPayload, "1.log");
+			fs.chmodSync(file, 0o644);
+			await expect(inspectLegacyArtifactMigration(leafStore, name, "s")).rejects.toThrow();
+			expect(fs.statSync(file).mode & 0o777).toBe(0o644);
+			expect(fs.readdirSync(leafPayload)).toEqual(["1.log"]);
+		});
+	},
+);

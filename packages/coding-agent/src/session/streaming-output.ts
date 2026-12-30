@@ -4,8 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentToolUpdateCallback } from "@gajae-code/agent-core";
 
-import { sanitizeText } from "@gajae-code/utils";
-import { formatBytes } from "../tools/render-utils";
+import { formatBytes, sanitizeText } from "@gajae-code/utils";
 import { sanitizeWithOptionalSixelPassthrough } from "../utils/sixel";
 
 function sanitizeOutputChunk(rawChunk: string): string {
@@ -27,6 +26,51 @@ export const DEFAULT_MAX_LINES = 3000;
 export const DEFAULT_MAX_BYTES = 50 * 1024; // 50KB
 export const DEFAULT_MAX_COLUMN = 1024; // Max chars per grep match line
 export const DEFAULT_ARTIFACT_MAX_BYTES = 10 * 1024 * 1024; // 10MB
+export const DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS = 1_000;
+export const MAX_PENDING_ARTIFACT_OPERATIONS = 8;
+export const ORIGINAL_ARTIFACT_UNAVAILABLE =
+	"full original output could not be stored because artifact storage is unavailable.";
+
+type BoundedArtifactOperation<T> =
+	| { status: "settled"; value: T }
+	| { status: "failed"; error: unknown }
+	| { status: "timed-out" }
+	| { status: "busy" };
+
+let pendingArtifactOperations = 0;
+
+/**
+ * Bound the caller's wait for an artifact finalization operation while keeping
+ * late settlement observed and late rejection handled. A timed-out operation
+ * must never be turned into an artifact reference by the caller. Concurrent
+ * unsettled operations are capped, and capacity returns only when an operation
+ * actually settles (including after the caller already timed out).
+ */
+export async function awaitBoundedArtifactOperation<T>(
+	factory: () => Promise<T>,
+): Promise<BoundedArtifactOperation<T>> {
+	if (pendingArtifactOperations >= MAX_PENDING_ARTIFACT_OPERATIONS) return { status: "busy" };
+	pendingArtifactOperations += 1;
+	const deadline = performance.now() + DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS;
+	const settled: Promise<BoundedArtifactOperation<T>> = Promise.resolve()
+		.then(factory)
+		.then(
+			value => ({ status: "settled" as const, value }),
+			error => ({ status: "failed" as const, error }),
+		)
+		.finally(() => {
+			pendingArtifactOperations--;
+		});
+	const timeout = Promise.withResolvers<BoundedArtifactOperation<T>>();
+	const timer = setTimeout(() => timeout.resolve({ status: "timed-out" }), DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS);
+	try {
+		const result = await Promise.race([settled, timeout.promise]);
+		// A publisher can settle in a microtask before an overdue timer gets its turn.
+		return performance.now() >= deadline ? { status: "timed-out" } : result;
+	} finally {
+		clearTimeout(timer);
+	}
+}
 
 const NL = "\n";
 
@@ -108,6 +152,21 @@ function columnHeadEndBeforeOpenPrefix(text: string, end: number, secrets: reado
 }
 
 const ARTIFACT_WRITER_DIAGNOSTIC_MAX_BYTES = 256;
+
+/** Never expose a secret prefix by clipping an error before redaction. */
+export function boundArtifactSaveDiagnostic(error: unknown): string {
+	const rejected = "artifact save rejected";
+	try {
+		const raw = error instanceof Error ? error.message : String(error);
+		if (typeof raw !== "string" || Buffer.byteLength(raw) > ARTIFACT_WRITER_DIAGNOSTIC_MAX_BYTES) return rejected;
+		const message = raw.replace(/\s+/gu, " ").trim() || "unknown storage error";
+		if (activePlainSecrets()?.some(secret => secret && (raw.includes(secret) || message.includes(secret))))
+			return rejected;
+		return Buffer.byteLength(`failed: ${message}`) <= ARTIFACT_WRITER_DIAGNOSTIC_MAX_BYTES ? message : rejected;
+	} catch {
+		return rejected;
+	}
+}
 
 /**
  * Terminal publisher used when managed artifact storage exposes an ID but no
@@ -2015,10 +2074,7 @@ export class OutputSink {
 	#recordTerminalArtifactDiagnostic(kind: "unavailable" | "failed", error?: unknown): void {
 		if (this.#artifactFailureDiagnostic) return;
 		const message =
-			error === undefined
-				? "terminal artifact publisher unavailable"
-				: (error instanceof Error ? error.message : String(error)).replace(/\s+/gu, " ").trim() ||
-					"unknown publication error";
+			error === undefined ? "terminal artifact publisher unavailable" : boundArtifactSaveDiagnostic(error);
 		this.#artifactFailureDiagnostic = truncateHeadBytes(
 			`${kind}: ${message}`,
 			ARTIFACT_WRITER_DIAGNOSTIC_MAX_BYTES,
@@ -2163,11 +2219,33 @@ export class OutputSink {
 		this.#pendingArtifactContent = undefined;
 		const content = pending ? pending.consume() : "";
 		const omittedBytes = this.#artifactTruncatedBytes;
+		const timeoutMs = DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS;
 		try {
-			const published = await this.#artifactPublisher!(content, {
-				totalBytes: this.#totalBytes,
-				omittedBytes,
-			});
+			const outcome = await awaitBoundedArtifactOperation(() =>
+				this.#artifactPublisher!(content, {
+					totalBytes: this.#totalBytes,
+					omittedBytes,
+				}),
+			);
+			if (outcome.status === "timed-out") {
+				this.#recordTerminalArtifactDiagnostic("failed", `terminal publication timed out after ${timeoutMs}ms`);
+				this.#artifactFinalizationFailed = true;
+				return undefined;
+			}
+			if (outcome.status === "busy") {
+				this.#recordTerminalArtifactDiagnostic(
+					"failed",
+					"terminal publication skipped: pending artifact operation limit reached",
+				);
+				this.#artifactFinalizationFailed = true;
+				return undefined;
+			}
+			if (outcome.status === "failed") {
+				this.#recordTerminalArtifactDiagnostic("failed", "terminal publication rejected");
+				this.#artifactFinalizationFailed = true;
+				return undefined;
+			}
+			const published = outcome.value;
 			if (published.status === "unavailable") {
 				this.#recordTerminalArtifactDiagnostic("unavailable");
 				this.#artifactFinalizationFailed = true;
@@ -2255,6 +2333,28 @@ export class OutputSink {
 		this.#columnEllipsisAdded = false;
 		this.#columnDroppedBytes = 0;
 		this.#columnTruncatedLines = 0;
+	}
+
+	/** A separate original-output save owns the raw stream, including any omission accounting. */
+	settleOriginalPublication(result: TerminalArtifactPublishResult): void {
+		if (this.#artifactPath || this.#artifactPublishAttempted) return;
+		this.#artifactPublishAttempted = true;
+		this.#pendingArtifactContent = undefined;
+		this.#artifactTruncatedBytes = 0;
+		if (result.status === "published") {
+			this.#publishedArtifactId = result.artifactId;
+			this.#artifactTruncatedBytes = result.omittedBytes ?? 0;
+			this.#finalized = true;
+			return;
+		}
+		this.#artifactFinalizationFailed = true;
+		if (result.status === "unavailable")
+			this.#recordTerminalArtifactDiagnostic("unavailable", ORIGINAL_ARTIFACT_UNAVAILABLE);
+		else
+			this.#recordTerminalArtifactDiagnostic(
+				"failed",
+				result.diagnostic.replace(/^(?:failed|unavailable):\s*/u, ""),
+			);
 	}
 
 	async dump(notice?: string): Promise<OutputSummary> {

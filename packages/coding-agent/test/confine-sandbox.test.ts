@@ -696,6 +696,38 @@ process.stdout.write(JSON.stringify(outcomes));
 		expect(terminalDeny).toBeGreaterThan(devRead);
 		expect(lines.some(line => line.startsWith("(allow") && line.includes("ttys"))).toBe(false);
 	});
+	it.skipIf(process.platform !== "darwin")(
+		"cannot hard-link a readable outside file into the root to write through the link",
+		async () => {
+			// The profile lets the shell read some files it must not write (the xcrun cache,
+			// Homebrew), which the user owns. A link beneath the writable root would be a
+			// writable name for one, and the hard-link scan runs only before a command starts.
+			const parent = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-link-write-")));
+			const root = path.join(parent, "root");
+			const readable = path.join(parent, "readable");
+			const victim = path.join(readable, "victim");
+			try {
+				await fs.mkdir(root);
+				await fs.mkdir(readable);
+				await fs.writeFile(victim, "original\n");
+				const profile = `${confineSandboxProfile(root, confinedShellContainer(root))}\n(allow file-read* (subpath ${JSON.stringify(readable)}))`;
+				const run = (command: string) =>
+					Bun.spawnSync(["/usr/bin/sandbox-exec", "-p", profile, "/bin/sh", "-c", command], {
+						cwd: root,
+						env: {},
+					});
+				// Controls: the file is readable, and the root accepts links between its own files.
+				expect(run(`/bin/cat '${victim}'`).stdout.toString()).toBe("original\n");
+				expect(run("echo in > a && /bin/ln a b").exitCode).toBe(0);
+				expect(run(`/bin/ln '${victim}' link && echo changed > link`).exitCode).not.toBe(0);
+				expect(run(`/bin/ln -s '${victim}' sym; /bin/ln -L sym via && echo changed > via`).exitCode).not.toBe(0);
+				expect((await fs.stat(victim)).nlink).toBe(1);
+				expect(await fs.readFile(victim, "utf8")).toBe("original\n");
+			} finally {
+				await fs.rm(parent, { recursive: true, force: true });
+			}
+		},
+	);
 	it("refuses an interactive PTY command before any shell or startup file runs", async () => {
 		const parent = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "confine-pty-")));
 		const root = path.join(parent, "repo");

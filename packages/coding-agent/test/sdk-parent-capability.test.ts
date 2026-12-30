@@ -12,18 +12,45 @@ import {
 import { type IndexedSession, SessionIndex } from "../src/sdk/broker/session-index";
 import { SessionSdkHost } from "../src/sdk/host/host";
 import type { SdkFrame } from "../src/sdk/host/types";
+import {
+	credentialStoreFingerprint,
+	INHERITED_CONTEXT_INSTALL_V2,
+	type InheritedContextV2,
+	isInheritedContextV1,
+	isInheritedContextV2,
+} from "../src/sdk/inherited-context";
 import { trackTempDirs } from "./helpers/tracked-temp-dirs";
 
 const temporary = trackTempDirs();
 
-async function fixture(parentFrameSupported = true) {
+async function fixture(parentFrameSupported = true, negotiatedCapabilities?: readonly string[]) {
 	const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-capability-"));
 	const cwd = path.join(root, "workspace");
 	await fs.mkdir(cwd);
-	const grant = await createParentCapabilityGrant("parent-session", cwd);
+	const context: InheritedContextV2 = {
+		version: 2,
+		agentDir: cwd,
+		auth: "persisted",
+		authStore: credentialStoreFingerprint("fixture"),
+		credentialRowId: 1,
+		enableMcpAutoload: true,
+		modelId: "fixture/model",
+		tools: ["read"],
+		mcpTools: {},
+		readOnly: false,
+		plan: false,
+		processExecution: true,
+	};
+	const grant = await createParentCapabilityGrant(
+		"parent-session",
+		cwd,
+		() => true,
+		() => context,
+	);
 	const capability = grant.capability;
 	const stateRoot = path.join(root, "state");
 	const observed: SdkFrame[] = [];
+	const clientHellos: SdkFrame[] = [];
 	const responses: SdkFrame[] = [];
 	let receive: ((connectionId: string, frame: SdkFrame) => void) | undefined;
 	let challenge: (input: ParentCapabilityChallenge) => Promise<ParentCapabilityAnswer> = input => grant.verify(input);
@@ -51,7 +78,8 @@ async function fixture(parentFrameSupported = true) {
 			},
 			message(socket, data) {
 				const frame = JSON.parse(String(data)) as SdkFrame;
-				if (frame.type !== "hello") receive?.(socket.data.id, frame);
+				if (frame.type === "hello") clientHellos.push(frame);
+				else receive?.(socket.data.id, frame);
 			},
 			close(socket) {
 				sockets.delete(socket.data.id);
@@ -84,6 +112,9 @@ async function fixture(parentFrameSupported = true) {
 			observed.push(frame);
 		},
 		parentCapabilityVerify: input => challenge(input),
+		...(negotiatedCapabilities === undefined
+			? {}
+			: { connectionCapabilities: () => new Set(negotiatedCapabilities) }),
 	});
 	await host.start();
 	const endpointPath = path.join(stateRoot, "sdk", "parent-session.json");
@@ -124,6 +155,7 @@ async function fixture(parentFrameSupported = true) {
 		row,
 		rows,
 		observed,
+		clientHellos,
 		responses,
 		input: { ownerSessionId: "parent-session", epoch: grant.epoch, capability, cwd },
 		setChallenge(next: typeof challenge) {
@@ -275,6 +307,37 @@ describe("private live parent enrollment", () => {
 			expect(await verifyParentCapability(f.index, { ...f.input, cwd: child })).toBeDefined();
 		} finally {
 			await f.dispose();
+		}
+	});
+
+	it("negotiates the inherited-context version across the live parent handshake", async () => {
+		const legacy = await fixture(true, []);
+		try {
+			const verified = await verifyParentCapability(legacy.index, {
+				...legacy.input,
+				contextRequired: true,
+			});
+			expect(verified?.context && isInheritedContextV1(verified.context)).toBe(true);
+			expect("processExecution" in verified!.context!).toBe(false);
+		} finally {
+			await legacy.dispose();
+		}
+
+		const modern = await fixture(true, [INHERITED_CONTEXT_INSTALL_V2]);
+		try {
+			const verified = await verifyParentCapability(modern.index, {
+				...modern.input,
+				contextRequired: true,
+			});
+			expect(verified?.context && isInheritedContextV2(verified.context)).toBe(true);
+			expect((verified!.context as InheritedContextV2).processExecution).toBe(true);
+			expect(
+				modern.clientHellos.some(
+					frame => Array.isArray(frame.capabilities) && frame.capabilities.includes(INHERITED_CONTEXT_INSTALL_V2),
+				),
+			).toBe(true);
+		} finally {
+			await modern.dispose();
 		}
 	});
 

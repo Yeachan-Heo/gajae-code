@@ -88,6 +88,18 @@ describe("OpenAI completions disableReasoning", () => {
 		expect(payload.reasoning).toBeUndefined();
 	});
 
+	it("sends none only for Venice models that advertise an off switch and falls back to the lowest effort", async () => {
+		const model = createReasoningEffortModel();
+		model.provider = "venice";
+		model.baseUrl = "https://api.venice.ai/api/v1";
+		model.thinking!.supportsOff = true;
+		expect((await captureDisableReasoningPayload(model)).reasoning_effort).toBe("none");
+		model.thinking!.supportsOff = false;
+		expect((await captureDisableReasoningPayload(model)).reasoning_effort).toBe("minimal");
+		model.thinking!.supportsOff = undefined;
+		expect((await captureDisableReasoningPayload(model)).reasoning_effort).toBe("minimal");
+	});
+
 	it("maps Fireworks' lowest effort to the provider-supported none literal", async () => {
 		const payload = await captureDisableReasoningPayload(createFireworksReasoningEffortModel());
 

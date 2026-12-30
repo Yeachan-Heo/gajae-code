@@ -5,8 +5,10 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
+import { AuthBrokerError, startAuthBroker } from "@gajae-code/ai";
 import { getProviderAuthDescriptor, listProviderAuthDescriptors } from "@gajae-code/ai/core";
 import { readModelCache } from "@gajae-code/ai/model-cache";
+import { createMockModel } from "@gajae-code/ai/providers/mock";
 import * as transport from "@gajae-code/ai/utils/loopback-transport";
 import type { ConfigFile } from "@gajae-code/coding-agent/config/config-file";
 import * as fileLock from "@gajae-code/coding-agent/config/file-lock";
@@ -22,7 +24,13 @@ import {
 	ProviderSetupControls,
 } from "@gajae-code/coding-agent/sdk/provider-setup-controls";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
-import { AuthStorage, SqliteAuthCredentialStore } from "@gajae-code/coding-agent/session/auth-storage";
+import {
+	AuthBrokerClient,
+	AuthStorage,
+	HybridAuthCredentialStore,
+	RemoteAuthCredentialStore,
+	SqliteAuthCredentialStore,
+} from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { hookFetch } from "@gajae-code/utils";
 import { YAML } from "bun";
@@ -165,11 +173,106 @@ describe("SDK secure-local provider setup controls", () => {
 				saved: true,
 				catalogRefreshed: false,
 				catalogStatus: "unauthenticated",
+				keyRequiredBeforeRequest: true,
 			});
 			expect((await models())[provider].auth).toBeUndefined();
 			await authorization.execute("auth.apiKey.store", { provider, key: "test-key" });
 			expect(auth.get(provider)).toMatchObject({ origin });
 			expect(await registry.getApiKeyForProvider(provider)).toBe("test-key");
+		});
+
+		it("fails closed at startup for an originless key left by an interrupted older-version endpoint move", async () => {
+			const provider = "litellm";
+			const movedUrl = "https://moved.litellm.example.test/v1";
+			// Older versions published the new endpoint before writing the new credential binding.
+			await Bun.write(
+				modelsPath,
+				YAML.stringify({ providers: { [provider]: { baseUrl: movedUrl, api: "openai-completions" } } }),
+			);
+			await auth.set(provider, { type: "api_key", key: "sk-legacy-unbound" });
+			const restarted = new ModelRegistry(auth, modelsPath, Settings.isolated(), { automaticRefresh: false });
+			try {
+				expect(await restarted.getApiKeyForProvider(provider)).toBeUndefined();
+				// An explicit rebind at the configured origin restores resolution.
+				await auth.set(provider, {
+					type: "api_key",
+					key: "sk-rebound",
+					origin: new URL(movedUrl).origin,
+				});
+				expect(await restarted.getApiKeyForProvider(provider)).toBe("sk-rebound");
+			} finally {
+				await restarted.dispose();
+			}
+		});
+
+		it("refuses a quarantined originless preset key before committing unusable auth", async () => {
+			const provider = "minimax-code";
+			await Bun.write(
+				modelsPath,
+				YAML.stringify({
+					providers: {
+						[provider]: {
+							baseUrl: "https://api.minimax.io/v1",
+							api: "openai-completions",
+							credential: "store",
+							models: [{ id: "MiniMax-M3" }],
+						},
+					},
+				}),
+			);
+			await auth.set(provider, { type: "api_key", key: "sk-legacy-originless" });
+			auth.reconcileAmbiguousLegacyCredentialOrigins([provider]);
+			const presets = (await controls.execute("provider.presets.list", {})) as ProviderPresetSummary[];
+			expect(presets.find(preset => preset.id === "minimax")).toMatchObject({
+				configured: true,
+				keyStored: false,
+				needsKey: true,
+			});
+			await expect(
+				controls.execute("provider.preset.add", { presetId: "minimax", replace: true }),
+			).rejects.toMatchObject({ code: "invalid_input", message: "This preset needs an API key." });
+			expect(auth.get(provider)).toEqual({ type: "api_key", key: "sk-legacy-originless" });
+			expect(
+				await controls.execute("provider.preset.add", {
+					presetId: "minimax",
+					apiKey: "sk-replacement",
+					replace: true,
+				}),
+			).toMatchObject({
+				saved: true,
+				credential: "stored",
+			});
+			expect(auth.get(provider)).toEqual({
+				type: "api_key",
+				key: "sk-replacement",
+				origin: "https://api.minimax.io",
+			});
+		});
+
+		it("accepts an environment key when a preset's stored key is quarantined", async () => {
+			const provider = "minimax-code";
+			await Bun.write(
+				modelsPath,
+				YAML.stringify({
+					providers: {
+						[provider]: {
+							baseUrl: "https://api.minimax.io/v1",
+							api: "openai-completions",
+							credential: "store",
+							models: [{ id: "MiniMax-M3" }],
+						},
+					},
+				}),
+			);
+			await auth.set(provider, { type: "api_key", key: "sk-legacy-originless" });
+			auth.reconcileAmbiguousLegacyCredentialOrigins([provider]);
+			process.env.MINIMAX_CODE_API_KEY = "sk-env-replacement";
+			expect(await controls.execute("provider.preset.add", { presetId: "minimax", replace: true })).toMatchObject({
+				saved: true,
+				credential: "environment",
+			});
+			expect((await models())[provider]).toMatchObject({ apiKeyEnv: "MINIMAX_CODE_API_KEY" });
+			expect(auth.listCredentialInventory(provider).every(row => row.disabled)).toBe(true);
 		});
 
 		it("distinguishes stored from configured after a confirmed move", async () => {
@@ -1061,6 +1164,53 @@ describe("SDK secure-local provider setup controls", () => {
 		expect(refreshModes).toEqual(["offline"]);
 	});
 
+	it("publishes a durable save after retirement while the commit reload is gated", async () => {
+		useRealRefresh();
+		await Bun.write(
+			modelsPath,
+			YAML.stringify({
+				providers: {
+					ollama: {
+						baseUrl: "http://127.0.0.1:11434",
+						api: "openai-responses",
+						auth: "none",
+						models: [{ id: "old-model" }],
+					},
+				},
+			}),
+		);
+		await registry.refresh("offline");
+		const renamed = Promise.withResolvers<void>();
+		const rename = fsSync.renameSync;
+		const renameSpy = spyOn(fsSync, "renameSync").mockImplementation((from, to) => {
+			const result = rename(from, to);
+			if (String(to) === modelsPath) renamed.resolve();
+			return result;
+		});
+		restore.push(() => renameSpy.mockRestore());
+		const releaseHolder = await registry.reserveSavedModelRestore("provider-setup-close");
+		const baseUrl = "http://127.0.0.1:39991/v1";
+		const pending = controls
+			.execute("provider.endpoint.set", { provider: "ollama", values: { baseUrl } })
+			.catch((error: unknown) => error);
+		try {
+			await renamed.promise;
+			const closing = controls.close();
+			releaseHolder();
+			await closing;
+			expect(await pending).toMatchObject({ provider: "ollama", saved: true });
+		} finally {
+			releaseHolder();
+		}
+		await registry.pendingSavedModelCommit();
+		expect(registry.hasPendingSavedModelCommit()).toBe(false);
+		expect(registry.hasFailedSavedModelCommit()).toBe(false);
+		expect(registry.find("ollama", "old-model")?.baseUrl).toBe(baseUrl);
+		const releaseDispatch = registry.reserveModelDispatch();
+		expect(releaseDispatch).toBeDefined();
+		releaseDispatch?.();
+	});
+
 	it("asks to confirm any origin change and refuses a pasted key on a broker-backed store", async () => {
 		await Bun.write(modelsPath, "providers:\n  litellm:\n    baseUrl: https://first.litellm.example.test/v1\n");
 		// A snapshot-backed store, like the credential broker client: inventory answers from the last
@@ -1136,6 +1286,162 @@ describe("SDK secure-local provider setup controls", () => {
 			await brokerSession.dispose();
 			peer.close();
 			brokerAuth.close();
+		}
+	});
+
+	it("holds a broker origin guard across an endpoint move and rejects a concurrent originless upload", async () => {
+		const oldUrl = "https://old.guarded.litellm.example.test/v1";
+		const newUrl = "https://new.guarded.litellm.example.test/v1";
+		await Bun.write(
+			modelsPath,
+			YAML.stringify({ providers: { litellm: { baseUrl: oldUrl, api: "openai-responses" } } }),
+		);
+		const serverStore = await SqliteAuthCredentialStore.open(path.join(dir, "broker-auth.db"));
+		const serverStorage = new AuthStorage(serverStore);
+		await serverStorage.reload();
+		await serverStorage.set("litellm", { type: "api_key", key: "sk-legacy-broker" });
+		const handle = startAuthBroker({
+			storage: serverStorage,
+			bind: "127.0.0.1:0",
+			bearerTokens: ["guard-token"],
+			disableRefresher: true,
+		});
+		const brokerClient = new AuthBrokerClient({ url: handle.url, token: "guard-token" });
+		const snapshot = await brokerClient.fetchSnapshot();
+		if (snapshot.status !== 200) throw new Error("expected snapshot");
+		const remoteStore = new RemoteAuthCredentialStore({
+			client: brokerClient,
+			initialSnapshot: snapshot.snapshot,
+			streamSnapshots: false,
+		});
+		// Production SDK broker sessions wrap the remote store in HybridAuthCredentialStore.
+		const hybridStore = new HybridAuthCredentialStore({
+			broker: remoteStore,
+			localPath: path.join(dir, "hybrid-agent.db"),
+		});
+		const brokerAuth = new AuthStorage(hybridStore);
+		await brokerAuth.reload();
+		const brokerRegistry = new ModelRegistry(brokerAuth, modelsPath, Settings.isolated(), {
+			automaticRefresh: false,
+		});
+		const refresh = spyOn(brokerRegistry, "refresh").mockResolvedValue(undefined);
+		const refreshProvider = spyOn(brokerRegistry, "refreshProvider").mockResolvedValue(undefined);
+		const brokerSession = new AgentSession({
+			agent: new Agent({ initialState: { systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: SessionManager.inMemory(),
+			settings: Settings.isolated(),
+			modelRegistry: brokerRegistry,
+		});
+		const brokerControls = new ProviderSetupControls(brokerSession);
+		const originalBegin = brokerAuth.beginCredentialOriginTransition.bind(brokerAuth);
+		let raceRejected = false;
+		const begin = spyOn(brokerAuth, "beginCredentialOriginTransition").mockImplementation(
+			async (provider, baseUrl) => {
+				const transition = await originalBegin(provider, baseUrl);
+				await expect(
+					new AuthBrokerClient({ url: handle.url, token: "guard-token" }).uploadCredential(provider, {
+						type: "api_key",
+						key: "sk-originless-race",
+					}),
+				).rejects.toMatchObject({ status: 409 });
+				raceRejected = true;
+				return transition;
+			},
+		);
+		try {
+			expect(
+				await brokerControls.execute("provider.endpoint.set", {
+					provider: "litellm",
+					values: { baseUrl: newUrl },
+					keepStoredKey: true,
+				}),
+			).toMatchObject({ saved: true });
+			expect(raceRejected).toBe(true);
+			expect(serverStore.listAuthCredentials("litellm").map(row => row.credential)).toEqual([
+				{ type: "api_key", key: "sk-legacy-broker", origin: new URL(oldUrl).origin },
+			]);
+			expect(await brokerAuth.peekApiKey("litellm", { baseUrl: newUrl })).toBeUndefined();
+		} finally {
+			begin.mockRestore();
+			refresh.mockRestore();
+			refreshProvider.mockRestore();
+			await brokerControls.close();
+			await brokerSession.dispose();
+			await handle.close();
+			brokerAuth.close();
+			remoteStore.close();
+			serverStorage.close();
+			serverStore.close();
+		}
+	});
+
+	it("maps an older broker without bind-origin to a fixed upgrade error", async () => {
+		const oldUrl = "https://old.broker-upgrade.example.test/v1";
+		const newUrl = "https://new.broker-upgrade.example.test/v1";
+		await Bun.write(
+			modelsPath,
+			YAML.stringify({ providers: { litellm: { baseUrl: oldUrl, api: "openai-responses" } } }),
+		);
+		const serverStore = await SqliteAuthCredentialStore.open(path.join(dir, "broker-upgrade-auth.db"));
+		const serverStorage = new AuthStorage(serverStore);
+		await serverStorage.reload();
+		await serverStorage.set("litellm", { type: "api_key", key: "sk-legacy-broker" });
+		const handle = startAuthBroker({
+			storage: serverStorage,
+			bind: "127.0.0.1:0",
+			bearerTokens: ["upgrade-token"],
+			disableRefresher: true,
+		});
+		const brokerClient = new AuthBrokerClient({ url: handle.url, token: "upgrade-token" });
+		const snapshot = await brokerClient.fetchSnapshot();
+		if (snapshot.status !== 200) throw new Error("expected snapshot");
+		const remoteStore = new RemoteAuthCredentialStore({
+			client: brokerClient,
+			initialSnapshot: snapshot.snapshot,
+			streamSnapshots: false,
+		});
+		const brokerAuth = new AuthStorage(remoteStore);
+		await brokerAuth.reload();
+		const brokerRegistry = new ModelRegistry(brokerAuth, modelsPath, Settings.isolated(), {
+			automaticRefresh: false,
+		});
+		const refresh = spyOn(brokerRegistry, "refresh").mockResolvedValue(undefined);
+		const refreshProvider = spyOn(brokerRegistry, "refreshProvider").mockResolvedValue(undefined);
+		const brokerSession = new AgentSession({
+			agent: new Agent({ initialState: { systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: SessionManager.inMemory(),
+			settings: Settings.isolated(),
+			modelRegistry: brokerRegistry,
+		});
+		const brokerControls = new ProviderSetupControls(brokerSession);
+		const bind = spyOn(brokerClient, "bindCredentialsToOriginHeld").mockRejectedValue(
+			new AuthBrokerError("Auth broker request failed: 404 Not Found: arbitrary broker text", { status: 404 }),
+		);
+		try {
+			const failure = await brokerControls
+				.execute("provider.endpoint.set", {
+					provider: "litellm",
+					values: { baseUrl: newUrl },
+					keepStoredKey: true,
+				})
+				.catch((error: unknown) => error);
+			expect(failure).toMatchObject({
+				code: "unavailable",
+				message:
+					"The credential broker must be upgraded before this provider's address can be changed. Upgrade and restart the auth broker, then try again.",
+			});
+			expect(String(failure)).not.toContain("arbitrary broker text");
+		} finally {
+			bind.mockRestore();
+			refresh.mockRestore();
+			refreshProvider.mockRestore();
+			await brokerControls.close();
+			await brokerSession.dispose();
+			await handle.close();
+			brokerAuth.close();
+			remoteStore.close();
+			serverStorage.close();
+			serverStore.close();
 		}
 	});
 
@@ -1250,12 +1556,16 @@ describe("SDK secure-local provider setup controls", () => {
 				["vllm", "http://127.0.0.1:9/v1"],
 				["ollama", "http://127.0.0.1:9"],
 				["lm-studio", "http://127.0.0.1:9/v1"],
-			] as const)
-				expect(await controls.execute("provider.endpoint.set", { provider, values: { baseUrl } })).toMatchObject({
+			] as const) {
+				const saved = await controls.execute("provider.endpoint.set", { provider, values: { baseUrl } });
+				expect(saved).toMatchObject({
 					saved: true,
 					catalogRefreshed: false,
 					catalogStatus: "unreachable",
 				});
+				// Nothing was keyless before a request here: a failed fetch is not key prevention.
+				expect(saved).not.toHaveProperty("keyRequiredBeforeRequest");
+			}
 		});
 
 		// A descriptor-discovered provider keeps no discovery state: only a fetch from the address it is
@@ -1378,6 +1688,98 @@ describe("SDK secure-local provider setup controls", () => {
 		});
 	});
 
+	it("keeps a custom provider's display name in models.yml and reports it after reload", async () => {
+		await controls.execute("provider.custom.add", {
+			id: "qa-chat-local",
+			displayName: "QA Chat Local",
+			compatibility: "openai",
+			baseUrl: "https://qa.example.test/v1",
+			apiKey: "sk-qa",
+			models: ["m"],
+		});
+		expect((await models())["qa-chat-local"]).toMatchObject({ displayName: "QA Chat Local" });
+		await controls.execute("provider.custom.add", {
+			id: "qa-no-name",
+			compatibility: "openai",
+			baseUrl: "https://qa-no-name.example.test/v1",
+			apiKey: "sk-qa-no-name",
+			models: ["m"],
+		});
+		expect((await models())["qa-no-name"]).not.toHaveProperty("displayName");
+
+		const reloaded = new ModelRegistry(auth, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		const refreshProvider = spyOn(reloaded, "refreshProvider").mockResolvedValue(undefined);
+		const reloadedSession = new AgentSession({
+			agent: new Agent({ initialState: { systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: SessionManager.inMemory(),
+			settings: Settings.isolated(),
+			modelRegistry: reloaded,
+		});
+		const authorization = new AuthorizationControls(reloadedSession);
+		try {
+			expect(reloaded.getProviderDisplayName("qa-chat-local")).toBe("QA Chat Local");
+			expect(reloaded.getProviderDisplayName("qa-no-name")).toBeUndefined();
+			const status = (await authorization.execute("auth.providers.status", {})) as Array<{
+				provider: string;
+				displayName: string;
+			}>;
+			expect(status.find(row => row.provider === "qa-chat-local")?.displayName).toBe("QA Chat Local");
+			expect(status.find(row => row.provider === "qa-no-name")?.displayName).toBe("qa-no-name");
+		} finally {
+			refreshProvider.mockRestore();
+			await authorization.close();
+			await reloadedSession.dispose();
+			await reloaded.dispose();
+		}
+	});
+
+	it("rejects malformed custom provider display names", async () => {
+		for (const displayName of [
+			"",
+			" padded",
+			"line\nbreak",
+			"\u007f",
+			"\u0080",
+			"\u009f",
+			"a\u0085b",
+			"x".repeat(121),
+			`${"x".repeat(120)}😀`,
+			"😀".repeat(121),
+		]) {
+			await expect(
+				controls.execute("provider.custom.add", {
+					id: "bad-display-name",
+					displayName,
+					compatibility: "openai",
+					baseUrl: "https://bad-name.example.test/v1",
+					apiKey: "sk-bad",
+					models: ["m"],
+				}),
+			).rejects.toMatchObject({ code: "invalid_input" });
+		}
+		expect(await Bun.file(modelsPath).exists()).toBe(false);
+	});
+
+	it("accepts and surfaces a 120-code-point supplementary-plane display name", async () => {
+		const displayName = "😀".repeat(120);
+		await controls.execute("provider.custom.add", {
+			id: "qa-emoji-name",
+			displayName,
+			compatibility: "openai",
+			baseUrl: "https://qa-emoji.example.test/v1",
+			apiKey: "sk-qa-emoji",
+			models: ["m"],
+		});
+		expect((await models())["qa-emoji-name"]).toMatchObject({ displayName });
+
+		const reloaded = new ModelRegistry(auth, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		try {
+			expect(reloaded.getProviderDisplayName("qa-emoji-name")).toBe(displayName);
+		} finally {
+			await reloaded.dispose();
+		}
+	});
+
 	it("keeps a chat-completions custom provider on that API through discovery", async () => {
 		useRealRefresh();
 		const server = modelsServer(["chat-only"]);
@@ -1440,7 +1842,11 @@ describe("SDK secure-local provider setup controls", () => {
 		] as const) {
 			const server = modelsServer([id]);
 			try {
-				await auth.set(provider, { type: "api_key", key: `${provider}-stored-key` });
+				await auth.set(provider, {
+					type: "api_key",
+					key: `${provider}-stored-key`,
+					origin: server.origin,
+				});
 				const saved = await controls.execute("provider.endpoint.set", {
 					provider,
 					values: { baseUrl: server.origin },
@@ -1563,7 +1969,10 @@ describe("SDK secure-local provider setup controls", () => {
 	it("saves a remote vLLM or SGLang endpoint without a key as needing one, and never writes auth: none there", async () => {
 		for (const provider of ["vllm", "sglang"]) {
 			const values = { baseUrl: `https://${provider}.example.test/v1` };
-			expect(await controls.execute("provider.endpoint.set", { provider, values })).toMatchObject({ saved: true });
+			expect(await controls.execute("provider.endpoint.set", { provider, values })).toMatchObject({
+				saved: true,
+				keyRequiredBeforeRequest: true,
+			});
 			expect((await models())[provider]).toEqual({
 				api: "openai-completions",
 				discovery: { type: provider },
@@ -1648,7 +2057,7 @@ describe("SDK secure-local provider setup controls", () => {
 		expect(auth.get("vllm")).toBeUndefined();
 		expect(
 			await controls.execute("provider.endpoint.set", { provider: "vllm", values: { baseUrl: remote } }),
-		).toMatchObject({ saved: true });
+		).toMatchObject({ saved: true, keyRequiredBeforeRequest: true });
 		expect((await models()).vllm).toEqual({
 			api: "openai-completions",
 			discovery: { type: "vllm" },
@@ -1661,6 +2070,51 @@ describe("SDK secure-local provider setup controls", () => {
 		expect(auth.get("vllm")).toEqual({ type: "api_key", key, origin: "https://gpu.example.test" });
 		expect(await registry.getApiKeyForProvider("vllm")).toBe(key);
 		expect(remoteRequests).toEqual([`https://gpu.example.test/v1/models Bearer ${key}`]);
+	});
+
+	it("reports keyRequiredBeforeRequest only while saving a remote keyless endpoint prevented its request", async () => {
+		useRealRefresh();
+		const remote = "https://gpu.example.test/v1";
+		const requests: string[] = [];
+		const guard = hookFetch((input, init, original) => {
+			const request = input instanceof Request ? input : undefined;
+			const url = new URL(request ? request.url : String(input));
+			if (url.hostname === "127.0.0.1") return original(input, init);
+			const sent = new Headers(request?.headers ?? init?.headers).get("authorization") ?? "-";
+			requests.push(`${url.href} ${sent}`);
+			return new Response("offline", { status: 503 });
+		});
+		restore.push(() => guard[Symbol.dispose]());
+		const set = (extra: Record<string, unknown> = {}) =>
+			controls.execute("provider.endpoint.set", { provider: "vllm", values: { baseUrl: remote }, ...extra });
+		// No key resolves: the refresh cannot contact the address and says a key is required first.
+		expect(await set()).toMatchObject({
+			saved: true,
+			catalogRefreshed: false,
+			catalogStatus: "unauthenticated",
+			keyRequiredBeforeRequest: true,
+		});
+		expect(requests).toEqual([]);
+		// An unreachable refresh for the same keyless entry carries the flag too.
+		const failing = spyOn(registry, "refreshProvider").mockRejectedValueOnce(new Error("offline"));
+		restore.push(() => failing.mockRestore());
+		expect(await set()).toMatchObject({
+			saved: true,
+			catalogRefreshed: false,
+			catalogStatus: "unreachable",
+			keyRequiredBeforeRequest: true,
+		});
+		// Once a key for the address is stored, the failed fetch was attempted and is not key prevention;
+		// the flag is not inferred from prior saves or later credential state.
+		await auth.set("vllm", { type: "api_key", key: "sk-vllm-remote", origin: "https://gpu.example.test" });
+		const fetched = await set({ keepStoredKey: true });
+		expect(fetched).toMatchObject({
+			saved: true,
+			catalogRefreshed: false,
+			catalogStatus: "unreachable",
+		});
+		expect(fetched).not.toHaveProperty("keyRequiredBeforeRequest");
+		expect(requests.some(line => line.endsWith("Bearer sk-vllm-remote"))).toBe(true);
 	});
 
 	it("moves a vLLM server whose key is bound to this computer, and the new address needs its own key", async () => {
@@ -1881,6 +2335,42 @@ describe("SDK secure-local provider setup controls", () => {
 			expect(await currentBaseUrl()).toBe("https://old.example.test/v1");
 		});
 
+		it("pins a legacy unbound key to an implicit prior endpoint on confirmed preset replacement", async () => {
+			const provider = "litellm";
+			const movedUrl = "https://moved-implicit.litellm.example.test/v1";
+			await Bun.write(modelsPath, YAML.stringify({ providers: { [provider]: { api: "openai-completions" } } }));
+			await auth.set(provider, { type: "api_key", key: "sk-legacy-implicit" });
+			expect(
+				await controls.execute("provider.preset.add", {
+					presetId: provider,
+					baseUrl: movedUrl,
+					replace: true,
+					keepStoredKey: true,
+				}),
+			).toMatchObject({ saved: true, credential: "unavailable" });
+			expect(auth.get(provider)).toEqual({
+				type: "api_key",
+				key: "sk-legacy-implicit",
+				origin: new URL("http://localhost:4000").origin,
+			});
+			expect(await auth.peekApiKey(provider, { baseUrl: movedUrl })).toBeUndefined();
+		});
+
+		it("refuses a replacement whose prior endpoint cannot be resolved while a key exists", async () => {
+			await Bun.write(modelsPath, YAML.stringify({ providers: { "unknown-gw": { api: "openai-completions" } } }));
+			await auth.set("unknown-gw", { type: "api_key", key: "sk-legacy-unknown" });
+			await expect(
+				controls.execute("provider.custom.add", {
+					id: "unknown-gw",
+					compatibility: "openai",
+					baseUrl: "https://new.unknown-gw.example.test/v1",
+					apiKey: "sk-new-unknown",
+					models: ["m"],
+					replace: true,
+				}),
+			).rejects.toMatchObject({ code: "credential_rebind_required" });
+		});
+
 		it("refuses a first add that would move a stored key off the registry's endpoint", async () => {
 			const rebind = { code: "credential_rebind_required" };
 			// litellm's registry endpoint is localhost:4000; a stored key there must not follow to another host.
@@ -1978,6 +2468,40 @@ describe("SDK secure-local provider setup controls", () => {
 			saved: true,
 			credential: "unverified",
 		});
+	});
+
+	it("reports environment when a concurrent legacy key is pinned to the previous endpoint", async () => {
+		process.env.LITELLM_API_KEY = "env-key";
+		const oldUrl = "https://old-litellm.example.test/v1";
+		const newUrl = "https://new-litellm.example.test/v1";
+		// A hand-configured entry without credential: store keeps its stored row across an env replacement.
+		await Bun.write(
+			modelsPath,
+			YAML.stringify({ providers: { litellm: { baseUrl: oldUrl, api: "openai-completions" } } }),
+		);
+		const peer = await AuthStorage.create(path.join(dir, "auth.db"));
+		restore.push(() => peer.close());
+		const originalReload = auth.reload.bind(auth);
+		let reads = 0;
+		const reload = spyOn(auth, "reload").mockImplementation(async () => {
+			if (++reads === 1) await peer.set("litellm", { type: "api_key", key: "sk-peer-legacy" });
+			await originalReload();
+		});
+		restore.push(() => reload.mockRestore());
+		expect(
+			await controls.execute("provider.preset.add", {
+				presetId: "litellm",
+				baseUrl: newUrl,
+				replace: true,
+				keepStoredKey: true,
+			}),
+		).toMatchObject({ saved: true, credential: "environment" });
+		expect(auth.get("litellm")).toEqual({
+			type: "api_key",
+			key: "sk-peer-legacy",
+			origin: new URL(oldUrl).origin,
+		});
+		expect((await models()).litellm).toMatchObject({ baseUrl: newUrl, apiKeyEnv: "LITELLM_API_KEY" });
 	});
 
 	it("refuses query strings in endpoint input and leaves a query-bearing entry alone", async () => {
@@ -2079,7 +2603,7 @@ describe("SDK secure-local provider setup controls", () => {
 			expect(await controls.execute("provider.endpoint.set", remote)).toMatchObject({ saved: true });
 			expect((await models()).vllm?.auth).toBeUndefined();
 		}
-		await auth.set("vllm", { type: "api_key", key: "!printf sk-vllm-from-command" });
+		await auth.set("vllm", { type: "api_key", key: "!printf sk-vllm-from-command", origin: "http://127.0.0.1:8000" });
 		expect(await controls.execute("provider.endpoint.set", local)).toMatchObject({ saved: true });
 		expect((await models()).vllm?.auth).toBeUndefined();
 		expect(await controls.execute("provider.endpoint.set", remote)).toMatchObject({ saved: true });
@@ -2272,6 +2796,73 @@ describe("SDK secure-local provider setup controls", () => {
 			// Same origin is not a move.
 			expect(await move("https://a.litellm.example.test/v2")).toMatchObject({ saved: true });
 		}
+	});
+
+	it("does not move a legacy unbound stored key to a new endpoint origin", async () => {
+		const oldUrl = "https://old.litellm.example.test/v1";
+		const newUrl = "https://new.litellm.example.test/v1";
+		await Bun.write(modelsPath, YAML.stringify({ providers: { litellm: { baseUrl: oldUrl } } }));
+		await auth.set("litellm", { type: "api_key", key: "sk-legacy" });
+		expect(
+			await controls.execute("provider.endpoint.set", {
+				provider: "litellm",
+				values: { baseUrl: newUrl },
+				keepStoredKey: true,
+			}),
+		).toMatchObject({ saved: true });
+		expect(await auth.peekApiKey("litellm", { baseUrl: newUrl })).toBeUndefined();
+		expect(await auth.peekApiKey("litellm", { baseUrl: oldUrl })).toBe("sk-legacy");
+		expect(auth.exportSnapshot().credentials.find(row => row.provider === "litellm")?.credential.origin).toBe(
+			"https://old.litellm.example.test",
+		);
+	});
+
+	it("refuses a confirmed move when an originless credential appears after the pre-move bind", async () => {
+		const oldUrl = "https://old.litellm.example.test/v1";
+		const newUrl = "https://new.litellm.example.test/v1";
+		await Bun.write(modelsPath, YAML.stringify({ providers: { litellm: { baseUrl: oldUrl } } }));
+		await auth.set("litellm", { type: "api_key", key: "sk-legacy" });
+		const bind = auth.bindUnboundCredentialsToOrigin.bind(auth);
+		let injected = false;
+		const bindSpy = spyOn(auth, "bindUnboundCredentialsToOrigin").mockImplementation(
+			async (provider, baseUrl, options) => {
+				const bound = await bind(provider, baseUrl, options);
+				if (!injected) {
+					injected = true;
+					await auth.set(provider, { type: "api_key", key: "sk-concurrent" });
+				}
+				return bound;
+			},
+		);
+		restore.push(() => bindSpy.mockRestore());
+		await expect(
+			controls.execute("provider.endpoint.set", {
+				provider: "litellm",
+				values: { baseUrl: newUrl },
+				keepStoredKey: true,
+			}),
+		).rejects.toMatchObject({ code: "busy" });
+		const saved = await Bun.file(modelsPath).text();
+		expect(saved).toContain(oldUrl);
+		expect(saved).not.toContain(newUrl);
+	});
+
+	it("pins a legacy unbound stored key to the provider default origin before a confirmed move", async () => {
+		const newUrl = "https://new.litellm.example.test/v1";
+		const defaultUrl = "http://localhost:4000/v1";
+		await auth.set("litellm", { type: "api_key", key: "sk-legacy-default" });
+		expect(
+			await controls.execute("provider.endpoint.set", {
+				provider: "litellm",
+				values: { baseUrl: newUrl },
+				keepStoredKey: true,
+			}),
+		).toMatchObject({ saved: true });
+		expect(await auth.peekApiKey("litellm", { baseUrl: newUrl })).toBeUndefined();
+		expect(await auth.peekApiKey("litellm", { baseUrl: defaultUrl })).toBe("sk-legacy-default");
+		expect(auth.exportSnapshot().credentials.find(row => row.provider === "litellm")?.credential.origin).toBe(
+			"http://localhost:4000",
+		);
 	});
 
 	it("runs stored key commands only before the models.yml lock; a row added inside it counts as no key", async () => {
@@ -2543,6 +3134,44 @@ describe("SDK secure-local provider setup controls", () => {
 				// Both refreshes ran on the committed entry; the previous address was never contacted.
 				expect(previous.seen).toEqual([]);
 				expect(next.seen.filter(line => line.startsWith("/api/tags"))).toHaveLength(2);
+			} finally {
+				previous.server.stop(true);
+				next.server.stop(true);
+			}
+		});
+
+		it("sends the live session's next request to the endpoint an endpoint move committed (#8597)", async () => {
+			useRealRefresh();
+			const previous = modelsServer(["shared-model"]);
+			const next = modelsServer(["shared-model"]);
+			try {
+				process.env.OLLAMA_BASE_URL = previous.origin;
+				await registry.refresh("offline");
+				const scope = session.credentialSessionId;
+				await registry.refreshProvider("ollama", "online", scope);
+				const selected = registry
+					.getAvailable(scope)
+					.find(model => model.provider === "ollama" && model.id === "shared-model");
+				if (!selected) throw new Error("Expected the discovered Ollama model");
+				await session.setModel(selected, "default");
+				const requested: (string | undefined)[] = [];
+				const mock = createMockModel({ responses: [{ content: ["ok"] }] });
+				session.agent.streamFn = (model, context, options) => {
+					requested.push(model.baseUrl);
+					return mock.stream(model, context, options);
+				};
+
+				expect(
+					await controls.execute("provider.endpoint.set", {
+						provider: "ollama",
+						values: { baseUrl: next.origin },
+					}),
+				).toMatchObject({ saved: true });
+				await session.prompt("hello");
+
+				expect(requested).toHaveLength(1);
+				expect(requested[0]?.startsWith(next.origin)).toBe(true);
+				expect(session.model?.id).toBe("shared-model");
 			} finally {
 				previous.server.stop(true);
 				next.server.stop(true);

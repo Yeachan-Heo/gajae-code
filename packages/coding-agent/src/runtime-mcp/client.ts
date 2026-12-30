@@ -8,6 +8,7 @@
 import * as path from "node:path";
 import * as url from "node:url";
 import { getProjectDir, isRecord, logger, withTimeout } from "@gajae-code/utils";
+import { computeMCPImplementationIdentity } from "./pool-key";
 import {
 	buildXMcpParamHeaders,
 	classifyMcpProbeFailure,
@@ -554,6 +555,12 @@ export async function connectToServer(
 	const connectSignal = options?.signal ? AbortSignal.any([options.signal, connectAbort.signal]) : connectAbort.signal;
 
 	const preference = resolveMCPProtocolPreference(config.protocol);
+	let implementationIdentity: string | undefined;
+	try {
+		implementationIdentity = computeMCPImplementationIdentity(name, config);
+	} catch {
+		implementationIdentity = undefined;
+	}
 
 	const connect = async (): Promise<MCPServerConnection> => {
 		transport = createTransport(config);
@@ -585,6 +592,7 @@ export async function connectToServer(
 			return {
 				name,
 				config,
+				implementationIdentity,
 				transport: transport!,
 				serverInfo: initResult.serverInfo,
 				capabilities: initResult.capabilities,
@@ -631,6 +639,7 @@ export async function connectToServer(
 			return {
 				name,
 				config,
+				implementationIdentity,
 				transport,
 				serverInfo,
 				capabilities,

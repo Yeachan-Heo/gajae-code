@@ -27,7 +27,17 @@ import {
 } from "./crash-fingerprint";
 import type { CrashProvenance } from "./crash-journal";
 import { appendCrashEvent, appendFatalCrashEvent, detectCrashProvenance } from "./crash-journal";
-import { redactCrashSecrets } from "./crash-redaction";
+import {
+	applyRedactions,
+	asOriginalText,
+	collectCrashRedactionRanges,
+	findPrivateKeySpans,
+	findUnpairedPrivateKeySpans,
+	type MaskedCrashText,
+	maskStructured,
+	PRIVATE_KEY_REDACTION_MARKER,
+	redactCrashSecrets,
+} from "./crash-redaction";
 import { getCrashEventsPath, getCrashLogPath, getHandledErrorEventsPath, getHandledErrorLogPath } from "./dirs";
 import { isDesignedError } from "./error-classification";
 import * as logger from "./logger";
@@ -268,7 +278,8 @@ type FieldRead =
 	| { readonly kind: "value"; readonly value: unknown };
 
 interface CapturedPayload {
-	readonly serialized: string;
+	/** Fields masked in full and then cut to the preview bound; the printed payload. */
+	readonly masked: string;
 }
 
 /** Reads one top-level field exactly once and keeps both its value and refusal state. */
@@ -288,51 +299,53 @@ function capturedValue(field: FieldRead): unknown {
 }
 
 function boundedJsonString(value: string): string {
-	const redacted = redactCrashSecrets(value);
-	if (Buffer.byteLength(JSON.stringify(redacted), "utf8") <= CRASH_CONTEXT_FIELD_MAX_BYTES)
-		return JSON.stringify(redacted);
+	const serialized = JSON.stringify(value);
+	if (Buffer.byteLength(serialized, "utf8") <= CRASH_CONTEXT_FIELD_MAX_BYTES) return serialized;
 
 	let low = 0;
-	let high = redacted.length;
+	let high = value.length;
 	while (low < high) {
 		const midpoint = Math.ceil((low + high) / 2);
-		const candidate = JSON.stringify(`${redacted.slice(0, midpoint)}${CRASH_CONTEXT_FIELD_TRUNCATION_MARKER}`);
+		const candidate = JSON.stringify(`${value.slice(0, midpoint)}${CRASH_CONTEXT_FIELD_TRUNCATION_MARKER}`);
 		if (Buffer.byteLength(candidate, "utf8") <= CRASH_CONTEXT_FIELD_MAX_BYTES) low = midpoint;
 		else high = midpoint - 1;
 	}
 	let end = low;
-	if (end > 0 && /[\uD800-\uDBFF]/.test(redacted[end - 1] ?? "")) end--;
-	return JSON.stringify(`${redacted.slice(0, end)}${CRASH_CONTEXT_FIELD_TRUNCATION_MARKER}`);
+	if (end > 0 && /[\uD800-\uDBFF]/.test(value[end - 1] ?? "")) end--;
+	return JSON.stringify(`${value.slice(0, end)}${CRASH_CONTEXT_FIELD_TRUNCATION_MARKER}`);
 }
 
 /**
- * Serializes one already-captured diagnostic value. Credential shapes are
- * redacted before output, and oversized fields become a bounded string preview
- * so one request body cannot evict the remaining crash context.
+ * Capture complete text once, before masking or bounding. Keep strings separate from serialized
+ * objects so masking happens before their JSON quoting and preview bounds are applied.
  */
-function serializeCapturedValue(value: unknown): string {
-	if (value === undefined) return JSON.stringify(UNDEFINED_FIELD);
-	if (typeof value === "string") return boundedJsonString(value);
+function serializeCapturedValue(value: unknown): { text: string; isString: boolean } {
+	if (value === undefined) return { text: UNDEFINED_FIELD, isString: true };
+	if (typeof value === "string") return { text: value, isString: true };
 
 	try {
 		const serialized = JSON.stringify(value);
-		if (typeof serialized !== "string") return boundedJsonString(String(value));
-		const redacted = redactCrashSecrets(serialized);
-		if (Buffer.byteLength(redacted, "utf8") <= CRASH_CONTEXT_FIELD_MAX_BYTES) return redacted;
-		return boundedJsonString(redacted);
+		if (typeof serialized !== "string") return { text: String(value), isString: true };
+		return { text: serialized, isString: false };
 	} catch {
 		try {
-			return boundedJsonString(String(value));
+			return { text: String(value), isString: true };
 		} catch {
-			return JSON.stringify(UNREADABLE_FIELD);
+			return { text: UNREADABLE_FIELD, isString: true };
 		}
 	}
 }
 
+function boundedSerialized(text: string): string {
+	return Buffer.byteLength(text, "utf8") <= CRASH_CONTEXT_FIELD_MAX_BYTES ? text : boundedJsonString(text);
+}
+
 /**
- * Captures only stable diagnostic context. Arbitrary request objects and bodies
- * are intentionally excluded: they are large, routinely contain credentials,
- * and add less crash value than transport, process, and lifecycle metadata.
+ * Captures only stable diagnostic context. Each field is classified in full before its preview is
+ * cut, and the masked preview is never fed back into a detector; the record's header and stack are
+ * classified separately when it is written. Arbitrary request objects and bodies are intentionally
+ * excluded: they are large, routinely contain credentials, and add less crash value than
+ * transport, process, and lifecycle metadata.
  */
 function capturePayload(reason: object): CapturedPayload | undefined {
 	let keys: string[];
@@ -342,13 +355,34 @@ function capturePayload(reason: object): CapturedPayload | undefined {
 		return undefined;
 	}
 
-	const properties: string[] = [];
+	const fields: { key: string; text: string; isString: boolean; start: number }[] = [];
+	let offset = 0;
 	for (const key of keys) {
 		if (!CRASH_CONTEXT_FIELDS.has(key)) continue;
-		const serialized = serializeCapturedValue(capturedValue(readField(reason, key, true)));
-		properties.push(`${JSON.stringify(key)}:${serialized}`);
+		const captured = serializeCapturedValue(capturedValue(readField(reason, key, true)));
+		fields.push({ key, ...captured, start: offset });
+		offset += captured.text.length + 1;
 	}
-	return properties.length > 0 ? { serialized: `{${properties.join(",")}}` } : undefined;
+	if (fields.length === 0) return undefined;
+	// Detect paired keys before a field-local preview can erase their opener. Project the
+	// original spans back onto each field so split bodies are masked without losing JSON keys.
+	const privateKeys = findPrivateKeySpans(asOriginalText(fields.map(field => field.text).join("\n")));
+	const maskedProperties = fields.map(field => {
+		const original = asOriginalText(field.text);
+		const mappedKeys = privateKeys
+			.filter(span => span.start < field.start + field.text.length && span.end > field.start)
+			.map(span => ({
+				start: Math.max(0, span.start - field.start),
+				end: Math.min(field.text.length, span.end - field.start),
+			}));
+		const masked = applyRedactions(original, [
+			...collectCrashRedactionRanges(original, mappedKeys),
+			...findUnpairedPrivateKeySpans(original).map(span => ({ ...span, label: PRIVATE_KEY_REDACTION_MARKER })),
+		]);
+		const preview = field.isString ? boundedJsonString(masked) : boundedSerialized(masked);
+		return `${JSON.stringify(field.key)}:${preview}`;
+	});
+	return { masked: `{${maskedProperties.join(",")}}` };
 }
 
 function fieldText(field: FieldRead, fallback: string): string {
@@ -362,11 +396,14 @@ function fieldText(field: FieldRead, fallback: string): string {
 	}
 }
 
-/** A throwable reduced to captured text; the rest of this module reads nothing else. */
+/** A throwable reduced to captured text; formatting redacts the header and stack once. */
 interface FatalDiagnostic {
 	name: string;
 	message: string;
+	/** True when `message` is captured payload output that was already masked at capture. */
+	messageIsMasked?: boolean;
 	stack: string;
+	/** Captured context, masked in full and cut to the per-field preview bound. */
 	payload?: string;
 }
 
@@ -412,9 +449,10 @@ function describeFatal(reason: unknown): FatalDiagnostic {
 
 		return {
 			name,
-			message: payloadIsMessage ? payload.serialized : message,
+			message: payloadIsMessage ? payload.masked : message,
+			messageIsMasked: payloadIsMessage ? true : undefined,
 			stack,
-			payload: payloadIsMessage ? undefined : payload?.serialized,
+			payload: payloadIsMessage ? undefined : payload?.masked,
 		};
 	} catch {
 		return { name: "Error", message: UNREADABLE_THROWABLE, stack: "" };
@@ -433,7 +471,6 @@ function fatalErrorForLog(fatal: FatalDiagnostic): Error {
 // Main thread: full signal handling (SIGINT, SIGTERM, SIGHUP) + exceptions + exit
 // Worker thread: exit only (workers use self.addEventListener for exceptions)
 let inspectorOpened = false;
-
 /**
  * Operator-facing guidance carried by a typed error. A fatal record keeps the
  * raw diagnostic; this is additive so the user learns what to do next instead
@@ -458,6 +495,8 @@ function formatFatalError(label: string, fatal: FatalDiagnostic): string {
 	const stackLines = fatal.stack.split("\n").slice(1);
 	const formattedStack = stackLines.length > 0 ? `\n${stackLines.join("\n")}` : "";
 	const formattedPayload = fatal.payload ? `\n${fatal.payload}` : "";
+	// Redact the entire combined diagnostic in one pass to ensure secrets spanning across
+	// message, stack, and payload boundaries are properly masked.
 	return boundCrashRecord(
 		redactCrashSecrets(`\n[${label}] ${fatal.name}: ${fatal.message}${formattedStack}${formattedPayload}\n`),
 	);
@@ -500,18 +539,48 @@ function truncateCrashText(text: string, maxBytes: number): string {
 	return bytes.subarray(0, end).toString("utf8");
 }
 
-function boundedMessagePreservingClass(message: string, targetClass: string, maxBytes: number): string {
+function boundedMessagePreservingClass(
+	message: string,
+	targetClass: string,
+	maxBytes: number,
+	fallback: string,
+): string {
 	if (maxBytes <= 0) return "";
 	const prefix = truncateCrashText(message, maxBytes);
-	if (normalizeCrashMessage(prefix) === targetClass) return prefix;
-	if (Buffer.byteLength(targetClass, "utf8") <= maxBytes && normalizeCrashMessage(targetClass) === targetClass)
-		return targetClass;
-	return prefix;
+	if (normalizeCrashMessage(prefix, { alreadyMasked: true }) === targetClass) return prefix;
+	return fallback;
 }
 
-function minimalClassPreservingMessage(message: string, targetClass: string): string {
-	if (normalizeCrashMessage(targetClass) === targetClass) return targetClass;
-	return message;
+/**
+ * Smallest bounded projection of a message that still normalizes to its class.
+ *
+ * Normalized classes are not always idempotent: a class truncated at the byte
+ * cap can end inside an open quoted credential, so re-normalizing the class
+ * itself changes it. Search prefixes of the persisted message that preserve
+ * the exact target class instead; a prefix ending within the truncation limit
+ * does so without changing fingerprint identity.
+ */
+function minimalClassPreservingMessage(message: string, targetClass: string, maxBytes: number): string | undefined {
+	if (maxBytes <= 0) return undefined;
+	const targetBytes = Buffer.byteLength(targetClass, "utf8");
+	if (
+		targetBytes > 0 &&
+		targetBytes <= maxBytes &&
+		normalizeCrashMessage(targetClass, { alreadyMasked: true }) === targetClass
+	)
+		return targetClass;
+	const bounded = truncateCrashText(message, maxBytes);
+	const limit = Buffer.byteLength(bounded, "utf8");
+	if (limit === 0) return normalizeCrashMessage("", { alreadyMasked: true }) === targetClass ? "" : undefined;
+	for (let size = 1; ; size = Math.min(limit, size * 2)) {
+		const prefix = truncateCrashText(bounded, size);
+		if (normalizeCrashMessage(prefix, { alreadyMasked: true }) === targetClass) return prefix;
+		if (size >= limit) break;
+	}
+	// When no prefix reproduces a non-idempotent class (for example a class
+	// truncated inside an open quoted value), persist the bounded normalized
+	// class itself; the marker is recomputed from this stored projection.
+	return targetBytes <= maxBytes ? targetClass : undefined;
 }
 
 function boundCrashStack(stack: string, maxTextBytes: number): string {
@@ -569,14 +638,17 @@ function boundCrashDiagnostic(
 	const fixedBytes = namePrefixBytes + 1;
 	if (fixedBytes >= budget) return undefined;
 	const available = budget - fixedBytes;
-	const minimalMessageBytes = Math.min(
-		Buffer.byteLength(persisted.message, "utf8"),
-		Buffer.byteLength(minimalClassPreservingMessage(persisted.message, targetMessageClass), "utf8"),
-	);
-	if (minimalMessageBytes > available) return undefined;
+	const minimalMessage = minimalClassPreservingMessage(persisted.message, targetMessageClass, available);
+	if (minimalMessage === undefined) return undefined;
+	const minimalMessageBytes = Buffer.byteLength(minimalMessage, "utf8");
 	const stackText = boundCrashStack(persisted.stack, available - minimalMessageBytes);
 	const usedStack = Buffer.byteLength(stackText, "utf8");
-	const message = boundedMessagePreservingClass(persisted.message, targetMessageClass, available - usedStack);
+	const message = boundedMessagePreservingClass(
+		persisted.message,
+		targetMessageClass,
+		available - usedStack,
+		minimalMessage,
+	);
 	const usedMessage = Buffer.byteLength(message, "utf8");
 	const remaining = available - usedStack - usedMessage;
 	let payloadText = "";
@@ -664,7 +736,9 @@ export function recordHandledError(
 		)
 			return undefined;
 		const fatal = describeFatal(error);
-		const fingerprint = computeHandledErrorFingerprint(persistedCrashInput(fatal)).fingerprint;
+		// Persisted fields are already masked; the identity consumes them without detecting again.
+		const persisted = persistedCrashInput(fatal);
+		const fingerprint = computeHandledErrorFingerprint(persisted, { alreadyMasked: true }).fingerprint;
 		if (handledErrorFingerprints.has(fingerprint)) {
 			// Still hot: dedupe, but refresh recency so an actively failing class
 			// is not the one evicted under pressure.
@@ -746,15 +820,13 @@ function getHandledErrorEventsTarget(target: string, configuredPath: string | un
 function crashLogStack(name: string, message: string, stack: string): string {
 	const allControls = /[\u0000-\u001f\u007f-\u009f]/g;
 	const frameControls = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g;
-	const redacted = redactCrashSecrets(stack);
-	const preserved = preserveFrameBoundary(
-		stack,
-		redacted,
-		headerBoundary(name, message, stack),
-		allControls,
-		frameControls,
-	);
-	return preserved ?? redacted.replace(allControls, " ");
+	const masked = maskStructured(stack);
+	const boundary = headerBoundary(name, message, stack);
+	const preserved =
+		boundary === undefined || boundary <= 0 || boundary > stack.length
+			? undefined
+			: flattenAtFrameBoundary(masked, boundary, allControls, frameControls);
+	return preserved ?? masked.text.replace(allControls, " ");
 }
 
 function headerBoundary(name: string, message: string, stack: string): number | undefined {
@@ -770,25 +842,35 @@ function headerBoundary(name: string, message: string, stack: string): number | 
 	return first === name ? newline : undefined;
 }
 
-function preserveFrameBoundary(
-	stack: string,
-	redacted: string,
-	boundary: number | undefined,
+/**
+ * Flatten the header's control characters while keeping the frame newlines in the tail. The
+ * classification already ran over the whole original stack; only the boundary is resolved here.
+ * A replacement that crosses the boundary has no clean split, so the caller flattens everything.
+ */
+function flattenAtFrameBoundary(
+	masked: MaskedCrashText,
+	boundary: number,
 	allControls: RegExp,
 	frameControls: RegExp,
 ): string | undefined {
-	if (boundary === undefined || boundary <= 0 || boundary > stack.length) return undefined;
-	const head = redactCrashSecrets(stack.slice(0, boundary));
-	const tail = redactCrashSecrets(stack.slice(boundary));
-	if (head + tail !== redacted) return undefined;
-	return `${head.replace(allControls, " ")}${redacted.slice(head.length).replace(frameControls, " ")}`;
+	let outputBoundary = boundary;
+	for (const mask of masked.masks) {
+		if (mask.start < boundary && mask.end > boundary) return undefined;
+		// A replacement shortens the text by its input span minus the label it prints.
+		if (mask.end <= boundary) outputBoundary -= mask.end - mask.start - mask.label.length;
+	}
+	const head = masked.text.slice(0, outputBoundary).replace(allControls, " ");
+	const tail = masked.text.slice(outputBoundary).replace(frameControls, " ");
+	return `${head}${tail}`;
 }
 
 /** The name, message, and stack strings that the crash log actually stores. */
 function persistedCrashInput(fatal: FatalDiagnostic): CrashFingerprintInput {
+	// A payload used as the message was masked at capture, so its markers are final.
+	const message = fatal.messageIsMasked ? fatal.message : redactCrashSecrets(fatal.message);
 	return {
 		name: redactCrashSecrets(fatal.name).replace(/[\u0000-\u001f\u007f-\u009f]/g, " "),
-		message: redactCrashSecrets(fatal.message).replace(/[\u0000-\u001f\u007f-\u009f]/g, " "),
+		message: message.replace(/[\u0000-\u001f\u007f-\u009f]/g, " "),
 		stack: fatal.stack ? crashLogStack(fatal.name, fatal.message, fatal.stack) : "",
 	};
 }
@@ -802,10 +884,12 @@ function writeCrashRecord(
 		const target = options.path ?? getCrashLogPath();
 		const now = options.now ?? new Date();
 		const persisted = persistedCrashInput(fatal);
-		const payload = fatal.payload ? redactCrashSecrets(fatal.payload) : "";
+		const payload = fatal.payload ?? "";
+		// The marker must match the diagnostic a reader rebuilds from this text. The persisted
+		// fields are already masked, so the fingerprint consumes them without re-running detection.
 		const preFingerprint = options.handled
-			? computeHandledErrorFingerprint(persisted)
-			: computeCrashFingerprint(persisted);
+			? computeHandledErrorFingerprint(persisted, { alreadyMasked: true })
+			: computeCrashFingerprint(persisted, { alreadyMasked: true });
 		const recordId = randomBytes(8).toString("hex");
 		const markerProbe = formatCrashRecordMarker("0".repeat(32), preFingerprint.version, "0".repeat(recordId.length));
 		const markerLineBudget = Buffer.byteLength(`${markerProbe}\n`, "utf8");
@@ -839,8 +923,8 @@ function writeCrashRecord(
 		}
 		// The marker must match the diagnostic a reader rebuilds from this text.
 		const fingerprint = options.handled
-			? computeHandledErrorFingerprint(boundedInput)
-			: computeCrashFingerprint(boundedInput);
+			? computeHandledErrorFingerprint(boundedInput, { alreadyMasked: true })
+			: computeCrashFingerprint(boundedInput, { alreadyMasked: true });
 		const markerLine = `${formatCrashRecordMarker(fingerprint.fingerprint, fingerprint.version, recordId)}\n`;
 		const report = `${body}${markerLine}\n`;
 		fs.mkdirSync(path.dirname(target), { recursive: true });

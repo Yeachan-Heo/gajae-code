@@ -27,6 +27,7 @@ import {
 	parseToolActivityToggleCommand,
 } from "./config-commands";
 import { agentDirDigest, daemonPaths, HEARTBEAT_TTL_MS } from "./daemon-paths";
+import { isDaemonStartupFenced } from "./daemon-recovery-fence";
 import { type DoctorDaemonOccupancy, doctorDaemonOccupancySettled } from "./doctor-daemon-restart";
 import {
 	acquireDaemonTransitionLock,
@@ -87,7 +88,9 @@ import type {
 	SessionLifecycleActor,
 	SessionResumeOutcome,
 } from "../lifecycle/service";
+import { telegramProviderHumanReplyCredential } from "../provider-human-reply";
 import {
+	type NotificationFrameWorkControl,
 	type NotificationSubscription,
 	SessionRouter,
 	type SessionRouterFrame,
@@ -2137,6 +2140,8 @@ export async function acquireDaemonOwnership(input: {
 	const pidIncarnation = input.pidIncarnation ?? defaultPidIncarnation;
 	const incarnation = pidIncarnation(pid);
 	if (!isProcessIncarnation(incarnation)) return { acquired: false, attached: false, provisional: true };
+	if (await isDaemonStartupFenced(input.settings.getAgentDir()))
+		return { acquired: false, attached: false, blocked: true };
 	const paths = daemonPaths(input.settings.getAgentDir());
 	await ensureDir(fsImpl, paths.dir);
 	const ownerId =
@@ -3207,6 +3212,13 @@ export async function spawnTelegramDaemonOwner(
 ): Promise<TelegramSpawnOwnerResult> {
 	const agentDir = input.settings.getAgentDir();
 	const execPath = deps.execPath ?? process.execPath;
+	if (await isDaemonStartupFenced(agentDir)) {
+		return {
+			result: "blocked",
+			runtime: buildTelegramDaemonSpawnArgs({ execPath, ownerId: "", agentDir }).runtime,
+			warnings: ["pending notification recovery fences Telegram daemon startup"],
+		};
+	}
 	// A detached child can begin after any short-lived CLI parent has exited.
 	// Keep the owner id opaque so daemon-internal does not reject a valid owner
 	// based on that transient PID; ownership is instead bound to the child PID,
@@ -3377,6 +3389,7 @@ async function ensureTelegramDaemonRunningDetailedOnce(
 ): Promise<EnsureTelegramDaemonDetailedResult> {
 	const cfg = getNotificationConfig(input.settings);
 	if (!isProviderEffectivelyEnabled(cfg, "telegram") || !isTelegramComplete(cfg)) return "disabled";
+	if (await isDaemonStartupFenced(input.settings.getAgentDir())) return "disabled";
 	const fp = tokenFingerprint(cfg.botToken);
 	// A live v0.10 parent has no stable process authority on Windows. Never turn an
 	// unproven cooperative handoff into destructive cleanup or a replacement spawn.
@@ -4266,6 +4279,24 @@ interface StagedCallbackActivation {
 	settled: Promise<boolean>;
 }
 
+export interface ReplayAdmissionState {
+	generation: number;
+	lastSeq: number;
+	replayed: Record<string, unknown>[];
+	replayPublicationIds: WeakMap<Record<string, unknown>, string>;
+}
+
+export interface PendingIdentityReplay {
+	generation: number;
+	lastSeq: number;
+	requestId: string;
+}
+
+export interface ReplayAdmissionInput extends ReplayAdmissionState {
+	latestIdentity: Record<string, unknown> | undefined;
+	hasGap: boolean;
+}
+
 export interface AttachmentSession {
 	/** Provider presentation metadata bound to one provider-local subscription. */
 	sessionId: string;
@@ -4294,6 +4325,7 @@ export interface AttachmentSession {
 	replayId: string;
 	replayPending: boolean;
 	replayQueue: Array<{ frame: Record<string, unknown>; publicationId?: string }>;
+	identityReplay?: PendingIdentityReplay;
 	activePublicationId?: string;
 
 	recoveryLease?: {
@@ -4626,6 +4658,16 @@ class TelegramEffectSupervisor {
 	}
 }
 
+interface ProviderWaitWaiter {
+	readonly control: NotificationFrameWorkControl;
+	resume?: () => void;
+}
+
+interface ProviderWaitScope {
+	active: number;
+	readonly waiters: Set<ProviderWaitWaiter>;
+}
+
 export class TelegramNotificationDaemon {
 	readonly aliasTable: AliasTable;
 	/** Callback aliases are routable only by the immutable socket lease that rendered them. */
@@ -4699,6 +4741,10 @@ export class TelegramNotificationDaemon {
 	readonly #deliveryAbort = new AbortController();
 	private readonly botApi: BotApi;
 	private readonly effects = new TelegramEffectSupervisor(this.#deliveryAbort.signal);
+	#notificationFrameWork = new AsyncLocalStorage<NotificationFrameWorkControl>();
+	#insideProviderWait = new AsyncLocalStorage<boolean>();
+	#insideFlush = new AsyncLocalStorage<boolean>();
+	readonly #providerWaitScopes = new Map<string, ProviderWaitScope>();
 	private readonly topics = new TopicRegistry();
 	#topicRegistryLoaded = false;
 	/** Stable host-local identity; never persisted in shared topic authority. */
@@ -5297,7 +5343,7 @@ export class TelegramNotificationDaemon {
 			return { response: undefined, outcome };
 		}
 		const outboundBody = this.validationTopicDestination(method, body);
-		const response = await this.effects.call(rawBotApi, method, outboundBody, callOpts);
+		const response = await this.#withProviderWait(() => this.effects.call(rawBotApi, method, outboundBody, callOpts));
 		const outcome = classifyBotApiCallOutcome(response);
 		if (outcome.kind === "retryable")
 			this.botCooldownUntil = Math.max(
@@ -5403,11 +5449,13 @@ export class TelegramNotificationDaemon {
 		this.#attachmentRouter = new SessionRouter({
 			agentDir: opts.settings.getAgentDir(),
 			observer: true,
+			excludeNotificationsOptOut: true,
+			providerHumanReplyCredential: telegramProviderHumanReplyCredential(opts.botToken, opts.chatId),
 			deps: {
 				...opts.routerDeps,
 				onNotificationSubscription: subscription => this.#onAttachment(subscription),
 				onNotificationSubscriptionReady: subscription => this.#onAttachmentReady(subscription),
-				onNotificationFrame: (subscription, frame) => this.#onRouterFrame(subscription, frame),
+				onNotificationFrame: (subscription, frame, control) => this.#onRouterFrame(subscription, frame, control),
 				onNotificationSubscriptionRemoved: (subscription, reason) => this.#onSessionRemoved(subscription, reason),
 			},
 		});
@@ -5434,6 +5482,22 @@ export class TelegramNotificationDaemon {
 			publicationSettlement: (publicationId: string) => this.#publicationSettlement(publicationId),
 			settlePublication: (publicationId: string) => this.#settlePublication(publicationId),
 			drainPersistence: () => this.#presentationPersistenceQueue,
+		};
+	}
+
+	/** @internal Test-only access to notification frame work and publication dispatch seams. */
+	notificationFrameHarnessForTest() {
+		return {
+			runWithControl: <T>(control: NotificationFrameWorkControl, work: () => Promise<T>): Promise<T> =>
+				this.#runWithNotificationFrameWork(control, work),
+			callPublicationBotApiClassified: (publicationId: string | undefined, method: string, body: unknown) =>
+				this.#callPublicationBotApiClassified(publicationId, method, body),
+			flushPool: () => this.flushPool(),
+			deliverFrame: (
+				subscription: NotificationSubscription,
+				frame: SessionRouterFrame,
+				control?: NotificationFrameWorkControl,
+			) => this.#onRouterFrame(subscription, frame, control),
 		};
 	}
 
@@ -5600,7 +5664,345 @@ export class TelegramNotificationDaemon {
 		if (lease?.topicId === topic.topicId) await this.flushPendingThreadedFrames(session.sessionId, lease);
 	}
 
-	async #onRouterFrame(subscription: NotificationSubscription, frame: SessionRouterFrame): Promise<void> {
+	async #admitReplay(session: AttachmentSession, replay: ReplayAdmissionInput): Promise<void> {
+		const { generation, lastSeq, replayed, replayPublicationIds, hasGap } = replay;
+		const latestIdentity = replay.latestIdentity;
+		session.telegramTopicsEnabled = latestIdentity?.telegramTopicsEnabled === true;
+		if (!this.#topicAdmissionAllows(session)) {
+			await this.#rejectTopicAdmission(session);
+			return;
+		}
+		const replayIdentitySessionId = latestIdentity?.sessionId as string | undefined;
+		const endpointBinding = this.#endpointBinding(session);
+		// Identity-less replay may resume only the exact transport owner. A
+		// rekeyed A→B transport remains denied unless replay proves B.
+		const endpointAuthority = this.#endpointAuthority(endpointBinding, session);
+		const ownsLiveOpenEndpoint = this.#ownsLiveOpenEndpoint(session, endpointBinding);
+		const disconnectedAuthority =
+			replayIdentitySessionId === undefined
+				? this.#disconnectedResumeAuthority(endpointBinding, session)
+				: undefined;
+		const canResumeTransport =
+			ownsLiveOpenEndpoint &&
+			((endpointAuthority.state === "unique" &&
+				endpointAuthority.sessionId === session.sessionId &&
+				this.topics.matchesEndpoint(session.sessionId, endpointBinding)) ||
+				(disconnectedAuthority?.state === "unique" && disconnectedAuthority.sessionId === session.sessionId));
+		const inactiveSuccessor =
+			this.topics.get(session.sessionId)?.authorityState === "inactive" &&
+			this.topics.get(session.sessionId)?.chatId === endpointBinding.chatId;
+		const canBootstrapTransport =
+			(endpointAuthority.state === "none" || inactiveSuccessor) &&
+			ownsLiveOpenEndpoint &&
+			(!this.topics.get(session.sessionId) || inactiveSuccessor) &&
+			!this.preservedInitiatorTopics.has(session.sessionId);
+		// An identity the gap conceded may have rekeyed this transport. Without a
+		// replayed identity only the exact transport owner (resume) or an unbound
+		// endpoint (bootstrap) may proceed; anything else is unproven replay.
+		if (hasGap && !latestIdentity && !canResumeTransport && !canBootstrapTransport) {
+			this.#dropSession(session, "invalid_replay");
+			return;
+		}
+		const replayCandidateSessionId =
+			replayIdentitySessionId ?? (canResumeTransport || canBootstrapTransport ? session.sessionId : undefined);
+		if (!replayCandidateSessionId) {
+			const expiredGrace =
+				!hasGap && ownsLiveOpenEndpoint ? this.#expiredGraceResumeAuthority(endpointBinding, session) : undefined;
+			if (expiredGrace?.state === "unique" && expiredGrace.sessionId === session.sessionId) {
+				await this.#requestIdentityReplay(session, { generation, lastSeq });
+				return;
+			}
+			this.#dropRejectedRecovery(session, `no admissible identity (endpoint authority ${endpointAuthority.state})`);
+			return;
+		}
+		const recovered = await this.#recoverTopicBinding(
+			session,
+			replayCandidateSessionId,
+			true,
+			true,
+			replayIdentitySessionId ? undefined : canBootstrapTransport ? "bootstrap" : "resume",
+			replayIdentitySessionId !== undefined,
+		);
+		if (this.sessions.get(session.sessionId) !== session) return;
+		if (!recovered) {
+			if (session.replayGeneration === generation && session.recoveryLease?.state !== "pending")
+				this.#dropRejectedRecovery(
+					session,
+					`topic binding refused (topic authority ${this.topics.get(replayCandidateSessionId)?.authorityState ?? "none"})`,
+				);
+			return;
+		}
+		if (
+			!this.#ownsLiveOpenEndpoint(session, endpointBinding) ||
+			!this.#leaseAllows(session, this.#logicalSessionId(session))
+		) {
+			this.#dropRejectedRecovery(session, "recovered lease is not current");
+			return;
+		}
+		session.replayPending = false;
+		// Replay restores durable attachment state only. Live notification effects
+		// (turn streams, context updates, lifecycle messages) may already have been
+		// delivered before a reconnect and must never be rendered a second time.
+		const identityIndex = latestIdentity ? replayed.lastIndexOf(latestIdentity) : -1;
+		const currentGeneration = identityIndex < 0 ? replayed : replayed.slice(identityIndex);
+		const latestActions = new Map<string, Record<string, unknown>>();
+		const logicalSessionId = this.#logicalSessionId(session);
+		for (const frame of currentGeneration) {
+			if (
+				(frame.type !== "action_needed" && frame.type !== "action_resolved") ||
+				typeof frame.id !== "string" ||
+				!frame.id
+			)
+				continue;
+			latestActions.set(frame.id, frame);
+			// A delivered ask's publication receipt suppresses duplicate presentation, but
+			// host ask state still needs pending routing for reply and callback handling.
+			if (frame.type === "action_resolved") session.pending.delete(frame.id);
+			else if (frame.kind === "ask")
+				session.pending.set(frame.id, { sessionId: logicalSessionId, actionId: frame.id });
+		}
+		const replayState = [...(latestIdentity ? [latestIdentity] : []), ...latestActions.values()];
+		const replayCounts = new Map<string, number>();
+		for (const frame of replayState) {
+			const replayPublicationId = replayPublicationIds.get(frame);
+			if (await this.#publicationSuppressed(replayPublicationId)) continue;
+			const fingerprint = JSON.stringify(frame);
+			replayCounts.set(fingerprint, (replayCounts.get(fingerprint) ?? 0) + 1);
+			try {
+				await this.#claimPublication(replayPublicationIds.get(frame));
+				await this.handleSessionMessage(session, frame, replayPublicationIds.get(frame));
+			} catch (error) {
+				logger.warn(
+					`notifications: Telegram replay admission failed: ${sanitizeDiagnostic(String(error), this.opts.botToken)}`,
+				);
+				this.#dropSession(session, "replay_admission_failed");
+				return;
+			}
+			if (
+				!this.#deferredPublications.has(replayPublicationId ?? "") &&
+				!(await this.#publicationSuppressed(replayPublicationId))
+			)
+				await this.#markPublicationRejected(replayPublicationId);
+		}
+		const queued = session.replayQueue.splice(0);
+		for (const queuedItem of queued) {
+			if (await this.#publicationSuppressed(queuedItem.publicationId)) continue;
+			const frame = queuedItem.frame;
+			if (
+				frame.type === "tool_activity" &&
+				this.replayToolActivityEpochs.get(frame) !== this.toolActivityPolicyEpoch
+			)
+				continue;
+			const fingerprint = JSON.stringify(frame);
+			const remaining = replayCounts.get(fingerprint) ?? 0;
+			if (remaining > 0) {
+				if (remaining === 1) replayCounts.delete(fingerprint);
+				else replayCounts.set(fingerprint, remaining - 1);
+				continue;
+			}
+			await this.handleSessionMessage(session, frame, queuedItem.publicationId);
+			if (
+				!this.#deferredPublications.has(queuedItem.publicationId ?? "") &&
+				!(await this.#publicationSuppressed(queuedItem.publicationId))
+			)
+				await this.#markPublicationRejected(queuedItem.publicationId);
+		}
+		await this.#onRouterAttachmentReady(session);
+		this.#terminalizeBtwTurnsForGenerationChange(session);
+		this.#resumeBtwTurnsForSession(session);
+		const recoveredSessionId = this.#logicalSessionId(session);
+		if (
+			this.#leaseAllows(session, recoveredSessionId) &&
+			this.topics.markReplayCursor(recoveredSessionId, generation, lastSeq)
+		)
+			await this.persistTopics();
+	}
+
+	async #requestIdentityReplay(
+		session: AttachmentSession,
+		replay: Pick<ReplayAdmissionState, "generation" | "lastSeq">,
+	): Promise<void> {
+		const requestId = `telegram-identity-replay:${session.sessionId}:${crypto.randomUUID()}`;
+		session.identityReplay = { ...replay, requestId };
+		try {
+			await this.#sendAttachment(session, {
+				type: "event_replay",
+				id: requestId,
+				sinceGeneration: replay.generation,
+				sinceSeq: 0,
+				capabilities: [TOOL_ACTIVITY_CAPABILITY],
+			});
+		} catch (error) {
+			if (session.identityReplay?.requestId === requestId) session.identityReplay = undefined;
+			if (this.sessions.get(session.sessionId) === session)
+				this.#dropRejectedRecovery(
+					session,
+					`identity replay request failed: ${sanitizeDiagnostic(String(error), this.opts.botToken)}`,
+				);
+		}
+	}
+
+	async #handleIdentityReplayResult(
+		session: AttachmentSession,
+		msg: Record<string, unknown> | undefined,
+	): Promise<void> {
+		const pending = session.identityReplay;
+		if (!pending) return;
+		session.identityReplay = undefined;
+		if (this.sessions.get(session.sessionId) !== session) return;
+		const binding = this.#endpointBinding(session);
+		if (!this.#ownsLiveOpenEndpoint(session, binding)) {
+			this.#dropRejectedRecovery(session, "identity replay endpoint is no longer live");
+			return;
+		}
+		const events = msg?.events;
+		const replayValid =
+			msg?.ok === true &&
+			typeof msg.generation === "number" &&
+			Number.isSafeInteger(msg.generation) &&
+			msg.generation === pending.generation &&
+			Array.isArray(events) &&
+			events.every((event: unknown) => event !== null && typeof event === "object" && !Array.isArray(event));
+		if (!replayValid) {
+			this.#dropRejectedRecovery(session, "identity replay did not match the attached generation");
+			return;
+		}
+		const rawEvents = events as Record<string, unknown>[];
+		const replayed = rawEvents.map(event => {
+			const payload = event.payload;
+			return payload && typeof payload === "object" && !Array.isArray(payload)
+				? (payload as Record<string, unknown>)
+				: event;
+		});
+		const replayPublicationIds = new WeakMap<Record<string, unknown>, string>();
+		let latestIdentity: Record<string, unknown> | undefined;
+		let malformedIdentity = false;
+		const identities = new Set<string>();
+		for (const [index, frame] of replayed.entries()) {
+			const publicationId = publicationIdForEvent(session.sessionId, pending.generation, rawEvents[index]);
+			if (publicationId) replayPublicationIds.set(frame, publicationId);
+			if (frame.type !== "identity_header") continue;
+			if (typeof frame.sessionId !== "string" || !frame.sessionId.trim()) {
+				malformedIdentity = true;
+				continue;
+			}
+			identities.add(frame.sessionId);
+			latestIdentity = frame;
+		}
+		if (malformedIdentity || identities.size > 1) {
+			this.#dropSession(session, "invalid_replay");
+			return;
+		}
+		if (!latestIdentity) {
+			this.#dropRejectedRecovery(session, "no admissible identity (identity replay carried no identity_header)");
+			return;
+		}
+		const authority = this.#expiredGraceResumeAuthority(binding, session);
+		if (authority.state !== "unique" || authority.sessionId !== session.sessionId) {
+			this.#dropRejectedRecovery(session, `no admissible identity (endpoint authority ${authority.state})`);
+			return;
+		}
+		session.replayGeneration = pending.generation;
+		session.logicalSessionIdTrusted = true;
+		await this.#admitReplay(session, {
+			generation: pending.generation,
+			lastSeq: pending.lastSeq,
+			replayed,
+			replayPublicationIds,
+			latestIdentity,
+			hasGap: false,
+		});
+	}
+
+	#providerWaitScope(key: string): ProviderWaitScope {
+		let scope = this.#providerWaitScopes.get(key);
+		if (!scope) {
+			scope = { active: 0, waiters: new Set() };
+			this.#providerWaitScopes.set(key, scope);
+		}
+		return scope;
+	}
+
+	#addProviderWaitWaiter(key: string, control: NotificationFrameWorkControl | undefined): () => void {
+		if (!control) return () => undefined;
+		const scope = this.#providerWaitScope(key);
+		const waiter: ProviderWaitWaiter = { control };
+		scope.waiters.add(waiter);
+		if (scope.active > 0) waiter.resume = control.pauseTimeout();
+		return () => {
+			if (!scope.waiters.delete(waiter)) return;
+			waiter.resume?.();
+			waiter.resume = undefined;
+			if (scope.active === 0 && scope.waiters.size === 0) this.#providerWaitScopes.delete(key);
+		};
+	}
+
+	#pauseProviderWaiters(key: string, excludedControl?: NotificationFrameWorkControl): () => void {
+		const scope = this.#providerWaitScope(key);
+		scope.active += 1;
+		if (scope.active === 1) {
+			for (const waiter of scope.waiters) {
+				if (waiter.control === excludedControl || waiter.resume) continue;
+				waiter.resume = waiter.control.pauseTimeout();
+			}
+		}
+		let resumed = false;
+		return () => {
+			if (resumed) return;
+			resumed = true;
+			scope.active = Math.max(0, scope.active - 1);
+			if (scope.active > 0) return;
+			for (const waiter of scope.waiters) {
+				waiter.resume?.();
+				waiter.resume = undefined;
+			}
+			if (scope.waiters.size === 0) this.#providerWaitScopes.delete(key);
+		};
+	}
+
+	#publicationProviderWaitKey(publicationId: string): string {
+		return `publication:${publicationId}`;
+	}
+
+	#topicCreationProviderWaitKey(sessionId: string): string {
+		return `topic-create:${sessionId}`;
+	}
+
+	async #withProviderWait<T>(work: () => Promise<T>, waitKey?: string): Promise<T> {
+		const current = this.#notificationFrameWork.getStore();
+		const resumeWaiters = waitKey ? this.#pauseProviderWaiters(waitKey, current) : undefined;
+		const resumeFlushWaiters =
+			this.#insideFlush.getStore() === true ? this.#pauseProviderWaiters("flush-queue", current) : undefined;
+		if (this.#insideProviderWait.getStore() === true) {
+			try {
+				return await work();
+			} finally {
+				resumeFlushWaiters?.();
+				resumeWaiters?.();
+			}
+		}
+		const resume = current?.pauseTimeout();
+		try {
+			return await this.#insideProviderWait.run(true, work);
+		} finally {
+			resume?.();
+			resumeFlushWaiters?.();
+			resumeWaiters?.();
+		}
+	}
+
+	#runWithNotificationFrameWork<T>(
+		control: NotificationFrameWorkControl | undefined,
+		work: () => Promise<T>,
+	): Promise<T> {
+		return control ? this.#notificationFrameWork.run(control, work) : work();
+	}
+
+	async #onRouterFrame(
+		subscription: NotificationSubscription,
+		frame: SessionRouterFrame,
+		control?: NotificationFrameWorkControl,
+	): Promise<void> {
 		if (frame.publicationId && this.#failedPublicationSettlements.delete(frame.publicationId))
 			this.#publicationSettlements.delete(frame.publicationId);
 		const session = this.sessions.get(subscription.sessionId);
@@ -5608,9 +6010,19 @@ export class TelegramNotificationDaemon {
 		if (await this.#publicationSuppressed(frame.publicationId)) return;
 		await this.#claimPublication(frame.publicationId);
 		const replayPending = session.replayPending;
-		await this.effects.admit(() => this.handleSessionMessage(session, frame.body, frame.publicationId));
+		await this.#runWithNotificationFrameWork(control, () =>
+			this.effects.admit(() => this.handleSessionMessage(session, frame.body, frame.publicationId)),
+		);
+		const awaitProviderSettlement = async (publicationId: string): Promise<void> => {
+			const release = this.#addProviderWaitWaiter(this.#publicationProviderWaitKey(publicationId), control);
+			try {
+				await this.#publicationSettlement(publicationId).promise;
+			} finally {
+				release();
+			}
+		};
 		if (frame.publicationId && this.#publicationHasPendingWork(frame.publicationId))
-			await this.#publicationSettlement(frame.publicationId).promise;
+			await awaitProviderSettlement(frame.publicationId);
 		if (
 			!replayPending &&
 			!this.#deferredPublications.has(frame.publicationId ?? "") &&
@@ -5624,7 +6036,7 @@ export class TelegramNotificationDaemon {
 		)
 			this.#settlePublication(frame.publicationId);
 		if (frame.publicationId && this.#claimedPublications.has(frame.publicationId))
-			await this.#publicationSettlement(frame.publicationId).promise;
+			await awaitProviderSettlement(frame.publicationId);
 	}
 
 	async #onSessionRemoved(
@@ -6309,13 +6721,18 @@ export class TelegramNotificationDaemon {
 						publicationId,
 						"provider effects are stopping during cooldown",
 					);
-				await this.runtime.sleep(Math.min(remaining, 1_000));
+				await this.#withProviderWait(
+					() => this.runtime.sleep(Math.min(remaining, 1_000)),
+					publicationId ? this.#publicationProviderWaitKey(publicationId) : undefined,
+				);
 				remaining = cooldownRemaining();
 			}
 			if (this.#publicationTerminal(publicationId))
 				throw new Error("Telegram publication became terminal before provider dispatch.");
 			if (signal.aborted)
 				return await this.#failPublicationPreSend(publicationId, "provider delivery aborted before dispatch");
+			// Receipt bookkeeping and its durable persistence are local work and must
+			// keep consuming the Router's local-work timeout.
 			await this.#beginPublicationAttempt(publicationId);
 			if (cooldownRemaining() > 0) {
 				await this.#restorePublicationQueued(publicationId);
@@ -6330,7 +6747,10 @@ export class TelegramNotificationDaemon {
 					"provider delivery aborted during dispatch admission",
 				);
 			}
-			const result = await this.callBotApiClassified(method, body, { ...callOpts, signal, noRetry: true });
+			const result = await this.#withProviderWait(
+				() => this.callBotApiClassified(method, body, { ...callOpts, signal, noRetry: true }),
+				publicationId ? this.#publicationProviderWaitKey(publicationId) : undefined,
+			);
 			if (publicationId) this.#publicationLastOutcomes.set(publicationId, result.outcome.kind);
 			return result;
 		}
@@ -7526,14 +7946,13 @@ export class TelegramNotificationDaemon {
 				session !== excludedSession &&
 				session.recoveryLease?.state === "pending" &&
 				session.recoveryLease.binding.chatId === binding.chatId &&
-				session.recoveryLease.binding.logicalSessionId === binding.logicalSessionId,
+				(session.recoveryLease.binding.logicalSessionId === binding.logicalSessionId ||
+					session.recoveryLease.logicalSessionId === binding.logicalSessionId),
 		);
 		return competingLiveClaim || competingRecoveryClaim ? { state: "ambiguous" as const } : authority;
 	}
 
-	#disconnectedResumeAuthority(binding: TopicEndpointBinding, excludedSession: AttachmentSession) {
-		if (this.#isClosedEndpoint(binding.logicalSessionId, binding.chatId, excludedSession))
-			return { state: "ambiguous" as const };
+	#hasCompetingEndpointClaim(binding: TopicEndpointBinding, excludedSession: AttachmentSession): boolean {
 		const competingLiveClaim = [...this.sessions.values()].some(
 			session => session !== excludedSession && this.#logicalSessionId(session) === binding.logicalSessionId,
 		);
@@ -7542,11 +7961,43 @@ export class TelegramNotificationDaemon {
 				session !== excludedSession &&
 				session.recoveryLease?.state === "pending" &&
 				session.recoveryLease.binding.chatId === binding.chatId &&
-				session.recoveryLease.binding.logicalSessionId === binding.logicalSessionId,
+				(session.recoveryLease.binding.logicalSessionId === binding.logicalSessionId ||
+					session.recoveryLease.logicalSessionId === binding.logicalSessionId),
 		);
-		return competingLiveClaim || competingRecoveryClaim
+		return competingLiveClaim || competingRecoveryClaim;
+	}
+
+	/** Whether another local attachment already owns or is recovering the candidate logical session. */
+	#hasCompetingCandidateClaim(candidateSessionId: string, excludedSession: AttachmentSession): boolean {
+		const owner = this.#logicalSessionOwners.get(candidateSessionId);
+		if (owner !== undefined && owner !== excludedSession) return true;
+		for (const session of this.sessions.values()) {
+			if (session === excludedSession) continue;
+			if (session.sessionId === candidateSessionId || this.#logicalSessionId(session) === candidateSessionId)
+				return true;
+			if (
+				session.recoveryLease?.state === "pending" &&
+				session.recoveryLease.logicalSessionId === candidateSessionId
+			)
+				return true;
+		}
+		return false;
+	}
+
+	#disconnectedResumeAuthority(binding: TopicEndpointBinding, excludedSession: AttachmentSession) {
+		if (this.#isClosedEndpoint(binding.logicalSessionId, binding.chatId, excludedSession))
+			return { state: "ambiguous" as const };
+		return this.#hasCompetingEndpointClaim(binding, excludedSession)
 			? { state: "ambiguous" as const }
 			: this.topics.disconnectedResumeAuthority(binding, this.installationHostId, this.runtime.now());
+	}
+
+	#expiredGraceResumeAuthority(binding: TopicEndpointBinding, excludedSession: AttachmentSession) {
+		if (this.#isClosedEndpoint(binding.logicalSessionId, binding.chatId, excludedSession))
+			return { state: "ambiguous" as const };
+		return this.#hasCompetingEndpointClaim(binding, excludedSession)
+			? { state: "ambiguous" as const }
+			: this.topics.expiredGraceResumeAuthority(binding, this.installationHostId, this.runtime.now());
 	}
 
 	#ownsLiveOpenEndpoint(session: AttachmentSession, binding: TopicEndpointBinding): boolean {
@@ -7590,6 +8041,7 @@ export class TelegramNotificationDaemon {
 		preserveTransportTopic = false,
 		allowEndpointRotation = false,
 		identitylessAdmission: "bootstrap" | "resume" | undefined = undefined,
+		identityProof = false,
 	): Promise<boolean> {
 		if (!session.logicalSessionIdTrusted) return false;
 		if (!this.#topicAdmissionAllows(session)) return false;
@@ -7620,6 +8072,7 @@ export class TelegramNotificationDaemon {
 				let retiredTopicState: TopicRegistryState | undefined;
 				const outcome = await this.#persistTopicMutation(
 					() => {
+						if (this.#hasCompetingCandidateClaim(candidateSessionId, session)) return "rejected";
 						if (!topicIsExclusive()) return "rejected";
 
 						if (
@@ -7633,6 +8086,24 @@ export class TelegramNotificationDaemon {
 							);
 							if (authority.state !== "unique" || authority.sessionId !== candidateSessionId)
 								return "rejected" as const;
+						}
+						if (identityProof && this.topics.get(candidateSessionId)?.authorityState === "disconnect_grace") {
+							const graceBinding = { ...binding, logicalSessionId: candidateSessionId };
+							const now = this.runtime.now();
+							const expiredAuthority = this.topics.expiredGraceResumeAuthority(
+								graceBinding,
+								this.installationHostId,
+								now,
+							);
+							const unexpiredAuthority = this.topics.disconnectedResumeAuthority(
+								graceBinding,
+								this.installationHostId,
+								now,
+							);
+							const admitted = [expiredAuthority, unexpiredAuthority].some(
+								authority => authority.state === "unique" && authority.sessionId === candidateSessionId,
+							);
+							if (!admitted) return "rejected" as const;
 						}
 						if (allowEndpointRotation && this.topics.get(candidateSessionId)?.authorityState === "inactive") {
 							retiredTopicState = this.topics.serialize();
@@ -7702,6 +8173,16 @@ export class TelegramNotificationDaemon {
 				const previousSessionId = this.#logicalSessionId(session);
 				if (previousSessionId !== candidateSessionId) await this.#terminalizeBtwTurnsForSession(session, true);
 				if (!this.#ownsLiveOpenEndpoint(session, binding)) {
+					if (session.recoveryLease?.token === pendingToken)
+						session.recoveryLease = {
+							state: "rejected",
+							logicalSessionId: candidateSessionId,
+							binding,
+							token: pendingToken,
+						};
+					return undefined;
+				}
+				if (this.#hasCompetingCandidateClaim(candidateSessionId, session)) {
 					if (session.recoveryLease?.token === pendingToken)
 						session.recoveryLease = {
 							state: "rejected",
@@ -8254,6 +8735,10 @@ export class TelegramNotificationDaemon {
 		let acceptedTopicArchiveAttempted = false;
 		let adoptedTopicId: number | undefined;
 		const adoptionIntentCandidate = this.#adoptionIntents.bySession(sessionId);
+		const releaseCreationWait = this.#addProviderWaitWaiter(
+			this.#topicCreationProviderWaitKey(sessionId),
+			this.#notificationFrameWork.getStore(),
+		);
 		try {
 			const rec = await this.topics.getOrCreateTopic(
 				sessionId,
@@ -8287,9 +8772,10 @@ export class TelegramNotificationDaemon {
 						adoptedTopicId = adoptionIntent.topicId;
 						return topicIdStr;
 					}
-					const res = (await this.botApi.call("createForumTopic", { chat_id: this.opts.chatId, name })) as
-						| { result?: { message_thread_id?: unknown } }
-						| undefined;
+					const res = (await this.#withProviderWait(
+						() => this.botApi.call("createForumTopic", { chat_id: this.opts.chatId, name }),
+						this.#topicCreationProviderWaitKey(sessionId),
+					)) as { result?: { message_thread_id?: unknown } } | undefined;
 					// Classification must travel with the rejection, not through
 					// closure flags: `getOrCreateTopic` shares one in-flight create
 					// promise, so every other awaiter observes only the error.
@@ -8509,6 +8995,8 @@ export class TelegramNotificationDaemon {
 				`notifications: Telegram topic creation failed: ${sanitizeDiagnostic(String(err), this.opts.botToken)}`,
 			);
 			throw err;
+		} finally {
+			releaseCreationWait();
 		}
 	}
 
@@ -9290,7 +9778,18 @@ export class TelegramNotificationDaemon {
 	 */
 	private flushChain: Promise<void> = Promise.resolve();
 	private flushPool(): Promise<void> {
-		const next = this.flushChain.then(() => this.flushPoolInner());
+		const previous = this.flushChain;
+		const next = (async () => {
+			// Waiting behind an earlier provider-paid flush is provider queueing, not
+			// local work; only provider waits pause queued callbacks, never local work.
+			const release = this.#addProviderWaitWaiter("flush-queue", this.#notificationFrameWork.getStore());
+			try {
+				await previous;
+			} finally {
+				release();
+			}
+			await this.#insideFlush.run(true, () => this.flushPoolInner());
+		})();
 		this.flushChain = next.catch(() => {});
 		return next;
 	}
@@ -10537,6 +11036,14 @@ export class TelegramNotificationDaemon {
 		if (msg?.type === "identity_header" && !session.replayPending)
 			session.telegramTopicsEnabled = msg.telegramTopicsEnabled === true;
 		if (session.replayPending) {
+			if (
+				session.identityReplay &&
+				msg?.type === "event_replay_result" &&
+				msg.id === session.identityReplay.requestId
+			) {
+				await this.#handleIdentityReplayResult(session, msg);
+				return;
+			}
 			const matchingReplay = msg?.type === "event_replay_result" && msg.id === session.replayId;
 			if (!matchingReplay) {
 				const frame = msg as Record<string, unknown>;
@@ -10606,139 +11113,14 @@ export class TelegramNotificationDaemon {
 			session.logicalSessionIdTrusted = true;
 			const identityIndex = replayed.findLastIndex(frame => frame.type === "identity_header");
 			const latestIdentity = identityIndex < 0 ? undefined : replayed[identityIndex];
-			session.telegramTopicsEnabled = latestIdentity?.telegramTopicsEnabled === true;
-			if (!this.#topicAdmissionAllows(session)) {
-				await this.#rejectTopicAdmission(session);
-				return;
-			}
-			const replayIdentitySessionId = latestIdentity?.sessionId as string | undefined;
-			const endpointBinding = this.#endpointBinding(session);
-			// Identity-less replay may resume only the exact transport owner. A
-			// rekeyed A→B transport remains denied unless replay proves B.
-			const endpointAuthority = this.#endpointAuthority(endpointBinding, session);
-			const ownsLiveOpenEndpoint = this.#ownsLiveOpenEndpoint(session, endpointBinding);
-			const disconnectedAuthority =
-				replayIdentitySessionId === undefined
-					? this.#disconnectedResumeAuthority(endpointBinding, session)
-					: undefined;
-			const canResumeTransport =
-				ownsLiveOpenEndpoint &&
-				((endpointAuthority.state === "unique" &&
-					endpointAuthority.sessionId === session.sessionId &&
-					this.topics.matchesEndpoint(session.sessionId, endpointBinding)) ||
-					(disconnectedAuthority?.state === "unique" && disconnectedAuthority.sessionId === session.sessionId));
-			const inactiveSuccessor =
-				this.topics.get(session.sessionId)?.authorityState === "inactive" &&
-				this.topics.get(session.sessionId)?.chatId === endpointBinding.chatId;
-			const canBootstrapTransport =
-				(endpointAuthority.state === "none" || inactiveSuccessor) &&
-				ownsLiveOpenEndpoint &&
-				(!this.topics.get(session.sessionId) || inactiveSuccessor) &&
-				!this.preservedInitiatorTopics.has(session.sessionId);
-			// An identity the gap conceded may have rekeyed this transport. Without a
-			// replayed identity only the exact transport owner (resume) or an unbound
-			// endpoint (bootstrap) may proceed; anything else is unproven replay.
-			if (hasGap && !latestIdentity && !canResumeTransport && !canBootstrapTransport) {
-				this.#dropSession(session, "invalid_replay");
-				return;
-			}
-			const replayCandidateSessionId =
-				replayIdentitySessionId ?? (canResumeTransport || canBootstrapTransport ? session.sessionId : undefined);
-			if (!replayCandidateSessionId) {
-				this.#dropRejectedRecovery(
-					session,
-					`no admissible identity (endpoint authority ${endpointAuthority.state})`,
-				);
-				return;
-			}
-			const recovered = await this.#recoverTopicBinding(
-				session,
-				replayCandidateSessionId ?? session.sessionId,
-				true,
-				true,
-				replayIdentitySessionId ? undefined : canBootstrapTransport ? "bootstrap" : "resume",
-			);
-			if (this.sessions.get(session.sessionId) !== session) return;
-			if (!recovered) {
-				if (session.replayGeneration === msg.generation && session.recoveryLease?.state !== "pending")
-					this.#dropRejectedRecovery(
-						session,
-						`topic binding refused (topic authority ${this.topics.get(replayCandidateSessionId)?.authorityState ?? "none"})`,
-					);
-				return;
-			}
-			if (
-				!this.#ownsLiveOpenEndpoint(session, endpointBinding) ||
-				!this.#leaseAllows(session, this.#logicalSessionId(session))
-			) {
-				this.#dropRejectedRecovery(session, "recovered lease is not current");
-				return;
-			}
-			session.replayPending = false;
-			// Replay restores durable attachment state only. Live notification effects
-			// (turn streams, context updates, lifecycle messages) may already have been
-			// delivered before a reconnect and must never be rendered a second time.
-			const currentGeneration = identityIndex < 0 ? replayed : replayed.slice(identityIndex);
-			const latestActions = new Map<string, Record<string, unknown>>();
-			for (const frame of currentGeneration) {
-				if ((frame.type === "action_needed" || frame.type === "action_resolved") && typeof frame.id === "string")
-					latestActions.set(frame.id, frame);
-			}
-			const replayState = [...(latestIdentity ? [latestIdentity] : []), ...latestActions.values()];
-			const replayCounts = new Map<string, number>();
-			for (const frame of replayState) {
-				const replayPublicationId = replayPublicationIds.get(frame);
-				if (await this.#publicationSuppressed(replayPublicationId)) continue;
-				const fingerprint = JSON.stringify(frame);
-				replayCounts.set(fingerprint, (replayCounts.get(fingerprint) ?? 0) + 1);
-				try {
-					await this.#claimPublication(replayPublicationIds.get(frame));
-					await this.handleSessionMessage(session, frame, replayPublicationIds.get(frame));
-				} catch (error) {
-					logger.warn(
-						`notifications: Telegram replay admission failed: ${sanitizeDiagnostic(String(error), this.opts.botToken)}`,
-					);
-					this.#dropSession(session, "replay_admission_failed");
-					return;
-				}
-				if (
-					!this.#deferredPublications.has(replayPublicationId ?? "") &&
-					!(await this.#publicationSuppressed(replayPublicationId))
-				)
-					await this.#markPublicationRejected(replayPublicationId);
-			}
-			const queued = session.replayQueue.splice(0);
-			for (const queuedItem of queued) {
-				if (await this.#publicationSuppressed(queuedItem.publicationId)) continue;
-				const frame = queuedItem.frame;
-				if (
-					frame.type === "tool_activity" &&
-					this.replayToolActivityEpochs.get(frame) !== this.toolActivityPolicyEpoch
-				)
-					continue;
-				const fingerprint = JSON.stringify(frame);
-				const remaining = replayCounts.get(fingerprint) ?? 0;
-				if (remaining > 0) {
-					if (remaining === 1) replayCounts.delete(fingerprint);
-					else replayCounts.set(fingerprint, remaining - 1);
-					continue;
-				}
-				await this.handleSessionMessage(session, frame, queuedItem.publicationId);
-				if (
-					!this.#deferredPublications.has(queuedItem.publicationId ?? "") &&
-					!(await this.#publicationSuppressed(queuedItem.publicationId))
-				)
-					await this.#markPublicationRejected(queuedItem.publicationId);
-			}
-			await this.#onRouterAttachmentReady(session);
-			this.#terminalizeBtwTurnsForGenerationChange(session);
-			this.#resumeBtwTurnsForSession(session);
-			const recoveredSessionId = this.#logicalSessionId(session);
-			if (
-				this.#leaseAllows(session, recoveredSessionId) &&
-				this.topics.markReplayCursor(recoveredSessionId, msg.generation, msg.lastSeq)
-			)
-				await this.persistTopics();
+			await this.#admitReplay(session, {
+				generation: msg.generation,
+				lastSeq: msg.lastSeq,
+				replayed,
+				replayPublicationIds,
+				latestIdentity,
+				hasGap,
+			});
 			return;
 		}
 		if (msg?.type === "event_replay_result") return;

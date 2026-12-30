@@ -18,6 +18,7 @@ import * as path from "node:path";
 import { resolveCanonicalLogsDir } from "./canonical-log-dir";
 import { APP_NAME } from "./cli-metadata";
 import { canonicalEnvKey, type ProjectEnvSnapshot, projectEnvSnapshot } from "./env-file";
+import { exportedEnvValue } from "./exported-env";
 
 /**
  * Entry metadata lives in the pure `cli-metadata` leaf so the actual CLI entry can
@@ -151,6 +152,21 @@ function sanitizeConfigDirName(value: string | undefined): string | undefined {
 	return trimmed;
 }
 
+const AGENT_PROFILE_ENV_NAMES = new Set(["GJC_CODING_AGENT_DIR", "PI_CODING_AGENT_DIR"]);
+const SKIP_PROJECT_SETTINGS_ENV = "GJC_SKIP_PROJECT_SETTINGS";
+
+/**
+ * A profile inherited from the launching process survives a conflicting project
+ * dotenv declaration only for a session whose isolation marker is itself proven
+ * inherited. A project-only declaration can create neither condition, and
+ * non-isolated sessions keep the conservative ambiguity rule below.
+ */
+function inheritedIsolatedProfile(name: string, value: string): boolean {
+	if (!AGENT_PROFILE_ENV_NAMES.has(name)) return false;
+	if (exportedEnvValue(SKIP_PROJECT_SETTINGS_ENV) !== "1") return false;
+	return exportedEnvValue(name) === value;
+}
+
 /**
  * Resolve an environment value only when it is not supplied by the caller's
  * project dotenv (or when the inherited value is observably distinct).
@@ -167,13 +183,21 @@ function sanitizeConfigDirName(value: string | undefined): string | undefined {
  * what the project `.env` sets is not honoured. An operator whose environment
  * happens to carry the identical value loses the override, which is the same
  * trade-off `resolveLiveCredentialEnvValue` already makes.
+ *
+ * The exception is an isolated session (`GJC_SKIP_PROJECT_SETTINGS=1` inherited
+ * from the launcher) whose agent profile was also inherited from the launcher:
+ * a project `.env` declaring the same value or a dynamic one must not discard
+ * the session's effective profile. Both launcher facts are checked directly
+ * against the launching environment, so the project cannot claim either.
  */
 function trustedValue(name: string, project: ProjectEnvSnapshot): string | undefined {
 	const value = process.env[name];
 	if (!value) return undefined;
 	const key = canonicalEnvKey(name);
 	const projectValue = project.values[key];
-	if (projectValue !== undefined && (project.dynamic.has(key) || projectValue === value)) return undefined;
+	if (projectValue !== undefined && (project.dynamic.has(key) || projectValue === value)) {
+		if (!inheritedIsolatedProfile(name, value)) return undefined;
+	}
 	return value;
 }
 
@@ -566,11 +590,46 @@ class DirResolver {
 	}
 }
 
-const INITIAL_PROJECT_SNAPSHOT = projectEnvSnapshot();
+const INITIAL_PROJECT_SNAPSHOT_CWD = process.cwd();
+const INITIAL_PROJECT_SNAPSHOT_NODE_ENV = process.env.NODE_ENV;
+const INITIAL_PROJECT_SNAPSHOT_BUN_ENV = Bun.env.BUN_ENV;
+const INITIAL_PROJECT_SNAPSHOT = projectEnvSnapshot(INITIAL_PROJECT_SNAPSHOT_CWD);
+const INITIAL_PROJECT_SNAPSHOT_LIVE_ENV: Record<string, string | undefined> = {};
+for (const key of Object.keys(INITIAL_PROJECT_SNAPSHOT.values)) {
+	INITIAL_PROJECT_SNAPSHOT_LIVE_ENV[key] = process.env[key];
+}
 const trustedAgentOverride =
 	trustedValue("GJC_CODING_AGENT_DIR", INITIAL_PROJECT_SNAPSHOT) ??
 	trustedValue("PI_CODING_AGENT_DIR", INITIAL_PROJECT_SNAPSHOT);
 let dirs = new DirResolver(trustedAgentOverride, INITIAL_PROJECT_SNAPSHOT);
+
+/**
+ * Return the module-load project dotenv snapshot when `cwd` and the mode/declared
+ * environment inputs still match what `dirs.ts` observed at load time. Allows
+ * `env.ts` to reuse the snapshot without re-reading the same dotenv layers.
+ */
+export function initialProjectEnvSnapshotFor(cwd: string): ProjectEnvSnapshot | undefined {
+	if (
+		cwd !== INITIAL_PROJECT_SNAPSHOT_CWD ||
+		process.env.NODE_ENV !== INITIAL_PROJECT_SNAPSHOT_NODE_ENV ||
+		Bun.env.BUN_ENV !== INITIAL_PROJECT_SNAPSHOT_BUN_ENV
+	) {
+		return undefined;
+	}
+	for (const key of Object.keys(INITIAL_PROJECT_SNAPSHOT_LIVE_ENV)) {
+		if (process.env[key] !== INITIAL_PROJECT_SNAPSHOT_LIVE_ENV[key]) return undefined;
+	}
+	return INITIAL_PROJECT_SNAPSHOT.incomplete
+		? {
+				values: { ...INITIAL_PROJECT_SNAPSHOT.values },
+				dynamic: new Set(INITIAL_PROJECT_SNAPSHOT.dynamic),
+				incomplete: true,
+			}
+		: {
+				values: { ...INITIAL_PROJECT_SNAPSHOT.values },
+				dynamic: new Set(INITIAL_PROJECT_SNAPSHOT.dynamic),
+			};
+}
 
 /**
  * Project dotenv as captured when this module loaded.

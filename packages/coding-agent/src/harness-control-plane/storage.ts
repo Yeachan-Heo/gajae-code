@@ -444,30 +444,78 @@ async function appendOwnerOnly(filePath: string, text: string): Promise<void> {
 	}
 }
 
-async function writeJsonAtomic(file: string, value: unknown): Promise<void> {
-	await ensureOwnerDirectory(path.dirname(file));
-	await assertRegularOrMissing(file);
-	const tmp = `${file}.tmp-${randomBytes(4).toString("hex")}`;
-	const flags = fsSync.constants.O_WRONLY | fsSync.constants.O_CREAT | fsSync.constants.O_EXCL | NO_FOLLOW;
-	const handle = await fs.open(tmp, flags, 0o600);
-	try {
-		if (process.platform !== "win32") {
-			await handle.chmod(0o600);
-			const created = await handle.stat();
-			if (!created.isFile() || (created.mode & 0o777) !== 0o600) {
-				throw new Error("harness state path could not be tightened to mode 0600");
-			}
-		}
-		await handle.writeFile(`${JSON.stringify(value, null, 2)}\n`, "utf8");
-	} finally {
-		await handle.close();
+/**
+ * Crash-durability policy for harness state publication: POSIX hosts flush the
+ * staged file before the atomic rename and then sync the containing directory so
+ * the new directory entry survives power loss before the owner hands a prompt to
+ * the host. Windows has no directory fsync through Node/Bun; ordinary writes
+ * still flush the staged file before rename, but a pre-send dispatch intent
+ * requires the directory barrier and therefore fails closed on Windows instead
+ * of publishing an intent whose directory entry a crash could lose. The same
+ * required barrier fails when the directory cannot be opened (for example mode
+ * 0300).
+ */
+async function openDirectoryForDurability(
+	directory: string,
+	requireDirectorySync: boolean,
+): Promise<fs.FileHandle | null> {
+	if (process.platform === "win32") {
+		if (requireDirectorySync)
+			throw new StorageError(
+				"Harness state directory durability sync is unavailable on Windows.",
+				"directory_durability_unsupported",
+			);
+		return null;
 	}
 	try {
-		await assertRegularOrMissing(file);
-		await fs.rename(tmp, file);
+		return await fs.open(directory, fsSync.constants.O_RDONLY);
 	} catch (error) {
-		await fs.rm(tmp, { force: true }).catch(() => undefined);
+		const code = errnoCode(error);
+		if (!requireDirectorySync && (code === "EACCES" || code === "EPERM")) return null;
 		throw error;
+	}
+}
+
+async function writeJsonAtomic(
+	file: string,
+	value: unknown,
+	options: { requireDirectorySync?: boolean } = {},
+): Promise<void> {
+	const directory = path.dirname(file);
+	await ensureOwnerDirectory(directory);
+	await assertRegularOrMissing(file);
+	// Open before staging the temp file so a required barrier fails closed without
+	// publishing a state change when the directory cannot be opened for fsync.
+	const directoryHandle = await openDirectoryForDurability(directory, options.requireDirectorySync === true);
+	try {
+		const tmp = `${file}.tmp-${randomBytes(4).toString("hex")}`;
+		const flags = fsSync.constants.O_WRONLY | fsSync.constants.O_CREAT | fsSync.constants.O_EXCL | NO_FOLLOW;
+		let tmpExists = true;
+		try {
+			const handle = await fs.open(tmp, flags, 0o600);
+			try {
+				if (process.platform !== "win32") {
+					await handle.chmod(0o600);
+					const created = await handle.stat();
+					if (!created.isFile() || (created.mode & 0o777) !== 0o600) {
+						throw new Error("harness state path could not be tightened to mode 0600");
+					}
+				}
+				await handle.writeFile(`${JSON.stringify(value, null, 2)}\n`, "utf8");
+				await handle.sync();
+			} finally {
+				await handle.close();
+			}
+			await assertRegularOrMissing(file);
+			await fs.rename(tmp, file);
+			tmpExists = false;
+		} catch (error) {
+			if (tmpExists) await fs.rm(tmp, { force: true }).catch(() => undefined);
+			throw error;
+		}
+		await directoryHandle?.sync();
+	} finally {
+		await directoryHandle?.close();
 	}
 }
 
@@ -565,9 +613,13 @@ export async function resolveHarnessSessionRoot(
 	return resolvedRoot;
 }
 
-export async function writeSessionState(root: string, state: SessionState): Promise<void> {
+export async function writeSessionState(
+	root: string,
+	state: SessionState,
+	options: { requireDirectorySync?: boolean } = {},
+): Promise<void> {
 	const paths = sessionPaths(root, state.sessionId);
-	await writeJsonAtomic(paths.state, state);
+	await writeJsonAtomic(paths.state, state, options);
 }
 
 /** Append a single severity envelope to events.jsonl. Single-writer discipline is the owner's job (M3). */

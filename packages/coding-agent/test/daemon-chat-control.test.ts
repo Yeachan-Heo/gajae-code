@@ -749,6 +749,7 @@ describe("ChatDaemonController ownership safety", () => {
 
 		test.each([
 			["lower", chatDaemonGeneration(kind) - 1, "owner_spawned", "stale"],
+			["pre-opt-out", kind === "discord" ? 94 : 101, "owner_spawned", "stale"],
 			["equal", chatDaemonGeneration(kind), "attached", "running"],
 			["legacy", undefined, "owner_spawned", "stale"],
 			["newer", chatDaemonGeneration(kind) + 1, "attached", "running"],
@@ -1693,9 +1694,9 @@ describe("runChatDaemonInternal heartbeat ownership", () => {
 	});
 });
 
-describe("runChatDaemonInternal retires when notifications are disabled", () => {
+describe("runChatDaemonInternal retires when notifications are disabled or reassigned", () => {
 	type Kind = "discord" | "slack";
-	type ConfigVariant = "enabled" | "provider-disabled" | "global-disabled";
+	type ConfigVariant = "enabled" | "provider-disabled" | "global-disabled" | "actor-rotated";
 
 	function writeConfig(agentDir: string, kind: Kind, variant: ConfigVariant): void {
 		const providerOff = variant === "provider-disabled" ? ["    enabled: false"] : [];
@@ -1717,6 +1718,9 @@ describe("runChatDaemonInternal retires when notifications are disabled", () => 
 						"    workspaceId: T123",
 						"    channelId: C123",
 					];
+		if (variant === "actor-rotated" && kind === "slack") {
+			provider.push("    authorizedUserId: U-rotated");
+		}
 		const globalEnabled = variant === "global-disabled" ? "false" : "true";
 		fs.writeFileSync(
 			path.join(agentDir, "config.yml"),
@@ -1815,6 +1819,7 @@ describe("runChatDaemonInternal retires when notifications are disabled", () => 
 	test.each([
 		["slack", "provider-disabled"],
 		["slack", "global-disabled"],
+		["slack", "actor-rotated"],
 		["discord", "provider-disabled"],
 		["discord", "global-disabled"],
 	] as const)("%s owner retires after the config becomes %s", async (kind, variant) => {

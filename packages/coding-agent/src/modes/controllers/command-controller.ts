@@ -13,23 +13,10 @@ import type { KeybindingsManager } from "../../config/keybindings";
 import { clearClaudePluginRootsCache } from "../../discovery/helpers";
 import { loadCustomShare } from "../../export/custom-share";
 import type { CompactOptions } from "../../extensibility/extensions/types";
-import {
-	FRESH_AUDIT_SHARED_MESSAGE_TYPE,
-	type FreshAuditResult,
-	isFreshAuditRunning,
-	parseFreshAuditArgs,
-	renderFreshAuditMarkdown,
-	runFreshAudit,
-} from "../../fresh-audit/audit";
-import { endsAuditReply } from "../../fresh-audit/compaction";
-import { continueWithAudit, renderAuditShare } from "../../fresh-audit/continue";
-import { FRESH_AUDIT_ENTRY_TYPE, type FreshAuditEntryData } from "../../fresh-audit/evidence";
-import { type RestartFromAuditResult, renderRestartReport, restartFromAuditWithOwner } from "../../fresh-audit/restart";
-import {
-	captureFreshAuditTransitionIdentity,
-	type FreshAuditTransitionIdentity,
-	matchesFreshAuditTransitionIdentity,
-} from "../../fresh-audit/seed-transition";
+import type { FreshAuditResult } from "../../fresh-audit/audit";
+import type { FreshAuditEntryData } from "../../fresh-audit/evidence";
+import type { RestartFromAuditResult } from "../../fresh-audit/restart";
+import type { FreshAuditTransitionIdentity } from "../../fresh-audit/seed-transition";
 import type { HindsightApi, HindsightSessionState } from "../../hindsight";
 import { BashExecutionComponent } from "../../modes/components/bash-execution";
 import { BorderedLoader } from "../../modes/components/bordered-loader";
@@ -46,15 +33,16 @@ import {
 import { computeContextBreakdown, renderContextUsage } from "../../modes/utils/context-usage";
 import { buildHotkeysMarkdown, formatHotkeyMarkdownCode } from "../../modes/utils/hotkeys-markdown";
 import { buildToolsMarkdown } from "../../modes/utils/tools-markdown";
-
 import type { AuthStorage } from "../../session/auth-storage";
 import { computeCacheMissCostSummary, formatCacheMissSummaryLines } from "../../session/cache-economics";
 import { ContextClearDeliveryError } from "../../session/context-clear";
 import { operatorErrorMessage } from "../../session/operator-error-message";
 import type { NewSessionOptions } from "../../session/session-manager";
+import type { UsageDeniedAccount } from "../../slash-commands/helpers/usage-report";
 import { outputMeta } from "../../tools/output-meta";
 import { resolveToCwd, stripOuterDoubleQuotes } from "../../tools/path-utils";
 import { replaceTabs } from "../../tools/render-utils";
+import { WorkspaceConfinement } from "../../tools/workspace-confine";
 import { getDisplayChangelogEntries } from "../../utils/changelog";
 import { copyToClipboard } from "../../utils/clipboard";
 import { openPath } from "../../utils/open";
@@ -430,7 +418,8 @@ export class CommandController {
 		try {
 			const filePath = await this.ctx.session.exportToHtml(arg);
 			this.ctx.showStatus(`Session exported to: ${filePath}`);
-			this.openInBrowser(filePath);
+			// In a confined root the model could swap the file for a program before it opens.
+			if (WorkspaceConfinement.rootContaining(path.resolve(filePath)) === undefined) this.openInBrowser(filePath);
 		} catch (error: unknown) {
 			this.ctx.showError(`Failed to export session: ${error instanceof Error ? error.message : "Unknown error"}`);
 		}
@@ -848,7 +837,7 @@ export class CommandController {
 		this.ctx.ui.requestRender();
 	}
 
-	async handleUsageCommand(reports?: UsageReport[] | null): Promise<void> {
+	async handleUsageCommand(reports?: UsageReport[] | null, denied: UsageDeniedAccount[] = []): Promise<void> {
 		let usageReports = reports ?? null;
 		if (!usageReports) {
 			const provider = this.ctx.session as { fetchUsageReports?: () => Promise<UsageReport[] | null> };
@@ -874,7 +863,10 @@ export class CommandController {
 		}
 
 		const availableWidth = Math.max(40, (this.ctx.ui.terminal.columns ?? 100) - 2);
-		const output = renderUsageReports(usageReports, theme, Date.now(), availableWidth);
+		const output = [
+			renderUsageReports(usageReports, theme, Date.now(), availableWidth),
+			...renderUsageDeniedAccounts(denied, theme),
+		].join("\n");
 		this.ctx.chatContainer.addChild(new Spacer(1));
 		this.ctx.chatContainer.addChild(new Text(output, 1, 0));
 		this.ctx.ui.requestRender();
@@ -1464,6 +1456,7 @@ export class CommandController {
 			this.ctx.pendingBashComponents.push(this.ctx.bashComponent);
 		} else {
 			this.ctx.chatContainer.addChild(this.ctx.bashComponent);
+			this.ctx.recordVisibleTranscriptMutation?.();
 		}
 		this.ctx.ui.requestRender();
 
@@ -1505,6 +1498,7 @@ export class CommandController {
 			if (this.ctx.pendingMessagesContainer.hasLiveChild(bashComponent)) {
 				this.ctx.pendingMessagesContainer.detachChild(bashComponent);
 				addChatChild(this.ctx, bashComponent);
+				this.ctx.recordVisibleTranscriptMutation?.();
 			}
 			syncPendingExecutionComponents(this.ctx);
 		}
@@ -1523,6 +1517,7 @@ export class CommandController {
 			this.ctx.pendingPythonComponents.push(this.ctx.pythonComponent);
 		} else {
 			this.ctx.chatContainer.addChild(this.ctx.pythonComponent);
+			this.ctx.recordVisibleTranscriptMutation?.();
 		}
 		this.ctx.ui.requestRender();
 
@@ -1749,6 +1744,25 @@ export class CommandController {
 		args: string,
 		captureSessionSwitchCleanup?: () => (kind: "successor" | "rollback") => void,
 	): Promise<void> {
+		const [
+			{
+				FRESH_AUDIT_SHARED_MESSAGE_TYPE,
+				isFreshAuditRunning,
+				parseFreshAuditArgs,
+				renderFreshAuditMarkdown,
+				runFreshAudit,
+			},
+			{ endsAuditReply },
+			{ continueWithAudit, renderAuditShare },
+			{ FRESH_AUDIT_ENTRY_TYPE },
+			{ captureFreshAuditTransitionIdentity, matchesFreshAuditTransitionIdentity },
+		] = await Promise.all([
+			import("../../fresh-audit/audit"),
+			import("../../fresh-audit/compaction"),
+			import("../../fresh-audit/continue"),
+			import("../../fresh-audit/evidence"),
+			import("../../fresh-audit/seed-transition"),
+		]);
 		const parsed = parseFreshAuditArgs(args);
 		if (parsed.kind === "error") {
 			this.ctx.showError(parsed.message);
@@ -1919,6 +1933,8 @@ export class CommandController {
 		sourceIdentity: FreshAuditTransitionIdentity,
 		captureSessionSwitchCleanup?: () => (kind: "successor" | "rollback") => void,
 	): Promise<void> {
+		const [{ renderRestartReport, restartFromAuditWithOwner }, { matchesFreshAuditTransitionIdentity }] =
+			await Promise.all([import("../../fresh-audit/restart"), import("../../fresh-audit/seed-transition")]);
 		const manager = session.sessionManager;
 		const isCurrent = (identity: FreshAuditTransitionIdentity) =>
 			this.ctx.session === session &&
@@ -2443,6 +2459,16 @@ interface UsageLimitGroup {
 	windowLabel: string;
 	limits: UsageLimit[];
 	reports: UsageReport[];
+}
+
+/** Panel lines for accounts the provider refuses usage data for. */
+export function renderUsageDeniedAccounts(accounts: UsageDeniedAccount[], uiTheme: typeof theme): string[] {
+	if (accounts.length === 0) return [];
+	return [
+		"",
+		uiTheme.bold(uiTheme.fg("error", "Usage access denied (HTTP 403)")),
+		...accounts.map(account => `  ${formatProviderName(account.provider)}: ${account.label}`),
+	];
 }
 
 export function renderUsageReports(

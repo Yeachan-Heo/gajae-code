@@ -258,6 +258,7 @@ const requiredGeneratedBindingSymbols = [
 	"diffLines",
 	"diffWords",
 	"openRecoveryFsRoot",
+	"openRecoveryFsRootExpected",
 	"rasterizeSvg",
 	"TtyWriter",
 	"reassertRawTty",

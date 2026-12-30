@@ -1,4 +1,4 @@
-import { expect, it } from "bun:test";
+import { expect, it, vi } from "bun:test";
 import { clearGitLabDuoDirectAccessCache, getGitLabDuoModels } from "../src/providers/gitlab-duo";
 import { streamSimple } from "../src/stream";
 import type { FetchImpl } from "../src/types";
@@ -151,3 +151,35 @@ it("reuses a cached GitLab token and completes inference", async () => {
 	expect(tokenRequests).toBe(1);
 	expect(inferenceRequests).toBe(2);
 });
+
+for (const api of ["anthropic-messages", "openai-completions", "openai-responses"] as const) {
+	it(`forwards onProviderDispatch into nested GitLab ${api} requests`, async () => {
+		clearGitLabDuoDirectAccessCache();
+		const model = getGitLabDuoModels().find(model => model.api === api)!;
+		let inferenceFetches = 0;
+		const dispatch = vi.fn(async () => {
+			throw Object.assign(new Error("Provider configuration changed."), { code: "model_unavailable" });
+		});
+		const result = await streamSimple(
+			model,
+			{ messages: [{ role: "user", content: "hello", timestamp: 1 }] },
+			{
+				apiKey: `dispatch-${api}`,
+				fetch: async input => {
+					if (String(input).includes("direct_access")) {
+						return Response.json({ token: "synthetic-token", headers: {} });
+					}
+					inferenceFetches++;
+					return new Response("unexpected", { status: 500 });
+				},
+				onProviderDispatch: dispatch,
+			},
+		).result();
+
+		expect(dispatch).toHaveBeenCalledTimes(1);
+		expect(inferenceFetches).toBe(0);
+		expect(result.stopReason).toBe("error");
+		expect(result.errorKind).toBe("local_dispatch_refusal");
+		expect(result.errorCode).toBe("model_unavailable");
+	});
+}

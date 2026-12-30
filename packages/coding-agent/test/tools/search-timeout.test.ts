@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -166,13 +166,17 @@ describe("SearchTool timeout", () => {
 		expect(calls).toBe(2);
 	});
 
-	it("classifies a per-target abort at the deadline as a timeout", async () => {
+	it.serial("classifies a per-target abort at the deadline as a timeout", async () => {
 		await Bun.write(path.join(tempDir, "second.txt"), "needle\n");
+		const secondDeadline = new AbortController();
+		const timers = vi.spyOn(AbortSignal, "timeout");
 		let calls = 0;
 		const grep: typeof grepFn = async options => {
 			calls++;
 			if (calls === 1) {
-				await Bun.sleep(490);
+				// Fire only the second target's timer. Sleeping 490 ms left 10 ms
+				// for setup and could expire the global timer before this target ran.
+				timers.mockReturnValueOnce(secondDeadline.signal);
 				return {
 					matches: [],
 					totalMatches: 0,
@@ -182,22 +186,24 @@ describe("SearchTool timeout", () => {
 			}
 			const signal = options.signal;
 			if (!(signal instanceof AbortSignal)) throw new Error("Expected search abort signal");
-			return await new Promise<GrepResult>((_resolve, reject) => {
-				signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), {
-					once: true,
-				});
-			});
+			expect(signal).toBe(secondDeadline.signal);
+			secondDeadline.abort(new DOMException("Timeout", "TimeoutError"));
+			throw new DOMException("Aborted", "AbortError");
 		};
-		const tool = new SearchTool(createSession(tempDir), { grep });
-
-		await expect(
-			tool.execute("per-target-timeout", {
-				pattern: "needle",
-				paths: ["target.txt", "second.txt"],
-				timeout: 0.5,
-			}),
-		).rejects.toThrow("Search timed out after 0.5s; increase timeout or narrow paths/pattern");
-		expect(calls).toBe(2);
+		try {
+			const tool = new SearchTool(createSession(tempDir), { grep });
+			await expect(
+				tool.execute("per-target-timeout", {
+					pattern: "needle",
+					paths: ["target.txt", "second.txt"],
+					timeout: 0.5,
+				}),
+			).rejects.toThrow("Search timed out after 0.5s; increase timeout or narrow paths/pattern");
+			expect(calls).toBe(2);
+			expect(secondDeadline.signal.aborted).toBe(true);
+		} finally {
+			timers.mockRestore();
+		}
 	});
 
 	it("publishes the default and accepted timeout bounds", () => {

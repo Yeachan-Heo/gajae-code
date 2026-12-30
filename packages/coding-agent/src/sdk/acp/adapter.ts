@@ -4,6 +4,7 @@ import { MAX_IMAGE_INPUT_BYTES, MAX_PROMPT_IMAGE_CHUNK_BYTES } from "../../utils
 import { lifecycleRequestTimeoutMs } from "../broker/startup-budget";
 import {
 	DEFAULT_SDK_REQUEST_TIMEOUT_MS,
+	isTypedConnectionFailureCode,
 	type SdkClient,
 	SdkClientError,
 	type SdkDispatchContext,
@@ -18,6 +19,7 @@ import {
 	type SessionReconcileUncertainTarget,
 	validateSessionReconcileUncertainTarget,
 } from "../lifecycle/service";
+import { isProviderFailureCode } from "../prompt-failure";
 import { ACP_PROMPT_INACTIVITY_TIMEOUT_MS } from "../prompt-watchdog";
 import {
 	validateAdapterControl,
@@ -65,7 +67,9 @@ function object(value: unknown): JsonObject | undefined {
 
 function preservePromptFailureMetadata(target: Error, source: JsonObject | undefined): void {
 	if (!source) return;
-	const providerCode = source.providerCode ?? object(source.transportFailure)?.providerCode;
+	const transport = object(source.transportFailure)?.providerCode;
+	// A raw transport token is provider-supplied: it never selects the local refusal classifier.
+	const providerCode = source.providerCode ?? (isProviderFailureCode(transport) ? transport : undefined);
 	if (providerCode !== undefined) Object.assign(target, { providerCode });
 	if (source.phase !== undefined) Object.assign(target, { phase: source.phase });
 	if (source.admitted === false) Object.assign(target, { admitted: false });
@@ -187,7 +191,7 @@ export function acpMcpLaunchFailure(error: unknown, mcpServers: SessionLifecycle
 		(error instanceof SdkClientError &&
 			error.transport === true &&
 			code !== undefined &&
-			ACP_MCP_PRESERVED_TRANSPORT_CODES.has(code))
+			(ACP_MCP_PRESERVED_TRANSPORT_CODES.has(code) || isTypedConnectionFailureCode(code)))
 	)
 		return error;
 	const names = mcpServers

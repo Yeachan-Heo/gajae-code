@@ -5,7 +5,7 @@ import { initTheme } from "@gajae-code/coding-agent/modes/theme/theme";
 import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/types";
 import { UiHelpers } from "@gajae-code/coding-agent/modes/utils/ui-helpers";
 import type { SessionContext } from "@gajae-code/coding-agent/session/session-manager";
-import { Container, Text } from "@gajae-code/tui";
+import { Container, visibleWidth } from "@gajae-code/tui";
 
 beforeAll(() => initTheme());
 afterEach(() => vi.useRealTimers());
@@ -46,16 +46,17 @@ function transcript(container: Container): string {
 	return Bun.stripANSI(container.render(100).join("\n"));
 }
 
-it("rebuilds one compact header without consuming the first live hint", () => {
+it("renders rebuilt IRC header and body without consuming the first live hint", () => {
 	const { helpers, chatContainer } = makeContext();
-	expect(helpers.addRebuiltIrcObservationToChat(incoming)).toHaveLength(1);
+	expect(helpers.addRebuiltIrcObservationToChat(incoming)).toHaveLength(2);
 	expect(transcript(chatContainer)).toContain("[IRC] peer → you");
 	expect(transcript(chatContainer)).not.toContain("opens Agent Hub: IRC");
-	expect(transcript(chatContainer)).not.toContain("first line");
+	expect(transcript(chatContainer)).toContain("first line");
+	expect(transcript(chatContainer)).toContain("second line");
 	chatContainer.clear();
-	expect(helpers.addLiveIrcObservationToChat(incoming, eligibleArrival)).toHaveLength(1);
+	expect(helpers.addLiveIrcObservationToChat(incoming, eligibleArrival)).toHaveLength(2);
 	expect(transcript(chatContainer)).toContain("Ctrl+I opens Agent Hub: IRC");
-	expect(transcript(chatContainer)).not.toContain("second line");
+	expect(transcript(chatContainer)).toContain("second line");
 });
 
 it("shows the live hint once and rearms it only on explicit reset", () => {
@@ -92,7 +93,7 @@ it("uses only the rebuild API for ledger projection", () => {
 });
 
 describe("IRC rebuild projection", () => {
-	it("retains incoming and relay headers across elapsed time and repeated rebuilds with bodies only in history", () => {
+	it("retains incoming and relay headers and bodies across elapsed time and repeated rebuilds", () => {
 		vi.useFakeTimers({ now: 0 });
 		const { ledger, helpers, chatContainer } = makeContext();
 		ledger.observe(incoming);
@@ -101,14 +102,14 @@ describe("IRC rebuild projection", () => {
 			vi.advanceTimersByTime(elapsed);
 			chatContainer.clear();
 			helpers.renderSessionContext(emptyContext);
-			expect(chatContainer.children).toHaveLength(2);
+			expect(chatContainer.children).toHaveLength(4);
 			expect(helpers.getRenderedIrcInlineComponents().size).toBe(2);
 			expect(transcript(chatContainer).match(/\[IRC\]/g)).toHaveLength(2);
 			const history = getIrcHistorySemanticProjection(ledger, 100)
 				.lines.map(line => line.text)
 				.join("\n");
 			for (const body of ["first line", "second line", "relay body"]) {
-				expect(transcript(chatContainer)).not.toContain(body);
+				expect(transcript(chatContainer)).toContain(body);
 				expect(history).toContain(body);
 			}
 		}
@@ -139,13 +140,13 @@ describe("IRC rebuild projection", () => {
 			expect(text.indexOf("before")).toBeLessThan(text.indexOf("[IRC]"));
 			expect(text.indexOf("[IRC]")).toBeLessThan(text.indexOf("after"));
 			expect(text.match(/\[IRC\]/g)).toHaveLength(1);
-			expect(text).not.toContain("first line");
+			expect(text).toContain("first line");
 			expect(helpers.getRenderedIrcInlineComponents().size).toBe(1);
-			expect(chatContainer.children).toHaveLength(3);
+			expect(chatContainer.children).toHaveLength(4);
 		}
 	});
 
-	it("renders persisted transcript-only bodies only when the runtime Hub history lacks them", () => {
+	it("renders persisted transcript-only bodies without duplicating the runtime Hub history tail", () => {
 		const { ledger, helpers, chatContainer } = makeContext();
 		const resumed = {
 			role: "custom",
@@ -173,7 +174,7 @@ describe("IRC rebuild projection", () => {
 		helpers.renderSessionContext(context);
 		text = transcript(chatContainer);
 		expect(text).toContain("[IRC] peer → you");
-		expect(text).not.toContain("resumed body");
+		expect(text.match(/resumed body/g)).toHaveLength(1);
 		expect(
 			getIrcHistorySemanticProjection(ledger, 100)
 				.lines.map(line => line.text)
@@ -189,27 +190,40 @@ describe("IRC rebuild projection", () => {
 			["many-rows", manyLines, 2_049],
 			["giant-line", giantLine, 3],
 		] as const) {
-			const components = helpers.addRebuiltIrcObservationToChat(
-				{
-					observationId,
-					kind: "incoming",
-					from: "peer",
-					to: "you",
-					text: message,
-					timestamp: 0,
-				},
-				{ includeBody: true },
-			);
+			const components = helpers.addRebuiltIrcObservationToChat({
+				observationId,
+				kind: "incoming",
+				from: "peer",
+				to: "you",
+				text: message,
+				timestamp: 0,
+			});
 			expect(components.length).toBeLessThanOrEqual(maxComponents);
-			const rendered = Bun.stripANSI(
-				components.map(component => (component instanceof Text ? component.getText() : "")).join("\n"),
-			);
+			const rendered = Bun.stripANSI(components.flatMap(component => component.render(400)).join("\n"));
 			expect(rendered).toContain("[IRC] peer → you");
 			expect(rendered).toContain("… message elided …");
 			expect(rendered).not.toContain("line-4999");
 			expect(Buffer.byteLength(rendered, "utf8")).toBeLessThan(70_000);
 			expect(rendered.split("\n").length).toBeLessThan(2_060);
 		}
+	});
+
+	it("wraps long IRC body lines before applying the inline row limit", () => {
+		const { helpers } = makeContext();
+		const longLine = `start-${"x".repeat(240)}-TAIL_MARKER`;
+		const components = helpers.addRebuiltIrcObservationToChat({
+			observationId: "wrapped",
+			kind: "incoming",
+			from: "peer",
+			to: "you",
+			text: longLine,
+			timestamp: 0,
+		});
+		const lines = components.flatMap(component => component.render(40));
+		const rendered = Bun.stripANSI(lines.join("\n"));
+		expect(rendered).toContain("TAIL_MARKER");
+		expect(rendered).not.toContain("… message elided …");
+		expect(lines.every(line => visibleWidth(line) <= 40)).toBe(true);
 	});
 
 	it("excludes off-branch notices while retaining same-branch runtime observations on rebuild", () => {
@@ -227,7 +241,7 @@ describe("IRC rebuild projection", () => {
 			expect(transcript(chatContainer)).toContain("[IRC] bob → you");
 			expect(helpers.getRenderedIrcInlineComponents().has("relay-a")).toBe(false);
 			expect(helpers.getRenderedIrcInlineComponents().has("relay-b")).toBe(true);
-			expect(chatContainer.children).toHaveLength(1);
+			expect(chatContainer.children).toHaveLength(2);
 		}
 	});
 });

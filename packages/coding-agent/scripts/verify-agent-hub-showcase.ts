@@ -3,13 +3,21 @@ import * as path from "node:path";
 import { visibleWidth } from "@gajae-code/tui";
 import {
 	AGENT_HUB_SHOWCASE_ENTRIES,
-	AGENT_HUB_SHOWCASE_SOURCE_PATHS,
 	AGENT_HUB_SHOWCASE_STATE_IDS,
 	type AgentHubShowcaseEntry,
 	type AgentHubShowcaseStateId,
 } from "../test/fixtures/tui/agent-hub-showcase";
 
 const FIXTURE_PATH = "packages/coding-agent/test/fixtures/tui/agent-hub-showcase.ts";
+const SOURCE_FILES = [
+	"packages/coding-agent/src/modes/components/session-hub.ts",
+	"packages/coding-agent/src/modes/components/session-observer-overlay.ts",
+	"packages/coding-agent/src/modes/components/jobs-overlay.ts",
+	"packages/coding-agent/src/modes/hosted-focus.ts",
+	"packages/coding-agent/src/modes/attached-session-mode.ts",
+	"packages/coding-agent/src/modes/attach-pending.ts",
+	"packages/coding-agent/src/sdk/attached-session.ts",
+];
 
 function sha256(value: string): string {
 	return new Bun.CryptoHasher("sha256").update(value).digest("hex");
@@ -179,9 +187,7 @@ export async function verifyAgentHubShowcase(rootInput: string): Promise<{ entri
 	expect(manifest.fixture === FIXTURE_PATH, "manifest fixture path");
 	const fixtureHash = sha256(await readText(path.resolve(FIXTURE_PATH)));
 	const sources: Record<string, string> = { fixture: fixtureHash };
-	for (const file of AGENT_HUB_SHOWCASE_SOURCE_PATHS) {
-		sources[file] = sha256(await readText(path.resolve(file)));
-	}
+	for (const file of SOURCE_FILES) sources[file] = sha256(await readText(path.resolve(file)));
 	expect(manifest.provenance?.fixture === true, "manifest fixture provenance");
 	expect(manifest.provenance?.live_pty === false, "manifest live-PTY provenance");
 	expect(manifest.provenance?.network === false, "manifest network provenance");

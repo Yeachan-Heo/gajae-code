@@ -330,6 +330,8 @@ const NOT_TRANSCRIPT_WRITERS: Record<string, Writer> = {
 	appendPreparedModelProfileOwnershipMarker: async m =>
 		m.appendPreparedModelProfileOwnershipMarker(await m.prepareNewSession(), { kind: "cleared" }),
 	discardPreparedNewSession: async m => m.discardPreparedNewSession(await m.prepareNewSession()),
+	// A reservation can release its empty artifact root, never the transcript.
+	discardReservedForkArtifacts: m => m.discardReservedForkArtifacts(),
 	discardDefaultModelSelectionStage: async m =>
 		m.discardDefaultModelSelectionStage(
 			await m.stageDefaultModelSelection("anthropic/claude-sonnet-4-5", "high", { appendThinkingLevel: true }),

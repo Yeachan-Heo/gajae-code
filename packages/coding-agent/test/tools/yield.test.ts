@@ -4,8 +4,9 @@ import { enforceStrictSchema, toolWireSchema } from "@gajae-code/ai/utils/schema
 import { validateToolArguments } from "@gajae-code/ai/utils/validation";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
-import { YieldTool } from "@gajae-code/coding-agent/tools/yield";
+import { renderYieldResult, YieldTool } from "@gajae-code/coding-agent/tools/yield";
 import fc from "fast-check";
+import { loadTestTheme } from "../helpers/test-theme";
 
 function createSession(overrides: Partial<ToolSession> = {}): ToolSession {
 	return {
@@ -761,6 +762,39 @@ describe("YieldTool", () => {
 			const field = framedField(toolWireSchema(tool as unknown as Tool), "summary");
 			expectFramed(String(field.description));
 		}
+	});
+
+	it("bounds long aborted yield details and respects expanded state", async () => {
+		const theme = await loadTestTheme();
+		const longLines = Array.from({ length: 20 }, (_, index) => `line-${index}-${"x".repeat(200)}`).join("\n");
+		const result = {
+			content: [{ type: "text" as const, text: "Task aborted: long error" }],
+			details: { data: undefined, status: "aborted" as const, error: `\t${longLines}` },
+			isError: true,
+		};
+		const collapsed = Bun.stripANSI(
+			renderYieldResult(result, { expanded: false, isPartial: false }, theme).render(120).join("\n"),
+		);
+		expect(collapsed).toContain("line-0");
+		expect(collapsed).not.toContain("line-10");
+		expect(collapsed).not.toContain("\t");
+		expect(collapsed.split("\n").length).toBeLessThanOrEqual(5);
+		const expanded = Bun.stripANSI(
+			renderYieldResult(result, { expanded: true, isPartial: false }, theme).render(120).join("\n"),
+		);
+		expect(expanded).toContain("line-10");
+		expect(expanded).not.toContain("line-19");
+		expect(expanded.split("\n").length).toBeLessThanOrEqual(13);
+		const singleLine = Bun.stripANSI(
+			renderYieldResult(
+				{ ...result, details: { ...result.details, error: "y".repeat(10_000) } },
+				{ expanded: false, isPartial: false },
+				theme,
+			)
+				.render(120)
+				.join("\n"),
+		);
+		expect(singleLine.split("\n").length).toBeLessThanOrEqual(4);
 	});
 
 	it("head and tail truncation leaves the untrusted fence inside the schema text cap", () => {

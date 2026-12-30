@@ -8,7 +8,6 @@ import { safeStderrWrite } from "@gajae-code/utils/safe-stderr";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import type { Args } from "../cli/args";
 import { macOSMallocEnvUnsetArgs } from "../cli/malloc-env-guard";
-import { dropProjectSuppliedHerdrBinPath } from "../main";
 import { dropProjectSuppliedSessionOwnershipOverride } from "../session/session-ownership-mode";
 import { readLinuxProcStartTimeSync } from "./linux-proc";
 import {
@@ -30,6 +29,7 @@ import {
 } from "./managed-owner-supervisor";
 import { ensureOwnerLifecycleDirectorySync } from "./owner-lifecycle-path";
 import { prepareOwnerLifecycleRootSync } from "./owner-lifecycle-root";
+import { dropProjectSuppliedHerdrBinPath } from "./project-env-scrub";
 import { tmuxRuntimeSessionPath } from "./session-layout";
 import {
 	coordinatorSidecarSigningBootstrapEnv,
@@ -533,9 +533,10 @@ function resolveCurrentGjcCommand(context: CommandResolutionContext): string[] {
 		// `.env` autoload could reintroduce the malloc variables the pane scrubs and
 		// make the CLI malloc guard re-exec below the pane PID, so source launches
 		// disable it like a compiled binary does. In a worktree, the autoloaded values
-		// would win over the `.env` of the checkout that gjc was launched from.
+		// would win over the `.env` of the checkout that gjc was launched from. Its
+		// `bunfig.toml` is not loaded either, as through the shipped entrypoints.
 		return (context.managedOwnerSupervisor && context.platform === "darwin") || context.launchProjectDir
-			? [executable, "--no-env-file", resolvedEntrypoint]
+			? [executable, "--config=/dev/null", "--no-env-file", resolvedEntrypoint]
 			: [executable, resolvedEntrypoint];
 	}
 
@@ -869,7 +870,7 @@ function renameExistingTmuxWindowIfNeeded(context: TmuxLaunchContext): void {
 	const paneId = env.TMUX_PANE?.trim();
 	if (!paneId) return;
 	const cwd = context.cwd ?? process.cwd();
-	const branch = context.worktreeBranch ?? context.currentBranch ?? readCurrentBranch(cwd);
+	const branch = context.worktreeBranch ?? context.currentBranch ?? readCurrentBranch(cwd, context.parsed.confine);
 	const title = buildGjcTmuxWindowTitle(context.project ?? cwd, branch);
 	const spawnSync = context.spawnSync ?? defaultSpawnSync;
 	renameExistingTmuxWindow(tmuxCommand, paneId, title, spawnSync, {
@@ -882,7 +883,9 @@ function renameExistingTmuxWindowIfNeeded(context: TmuxLaunchContext): void {
 	});
 }
 
-function readCurrentBranch(cwd: string): string | null {
+function readCurrentBranch(cwd: string, confined: boolean | undefined): string | null {
+	// The host runs no git in a confined root, whose configuration the model can write.
+	if (confined) return null;
 	try {
 		const result = Bun.spawnSync(["git", "symbolic-ref", "--quiet", "--short", "HEAD"], {
 			cwd,
@@ -1141,7 +1144,7 @@ export function buildDefaultTmuxLaunchPlan(context: TmuxLaunchContext): TmuxLaun
 
 	const cwd = context.cwd ?? process.cwd();
 	const identityEnv = tmuxLaunchIdentityEnv(env, cwd);
-	const branch = context.worktreeBranch ?? context.currentBranch ?? readCurrentBranch(cwd);
+	const branch = context.worktreeBranch ?? context.currentBranch ?? readCurrentBranch(cwd, context.parsed.confine);
 	const project = context.project ?? cwd;
 	const sessionName = buildGjcTmuxSessionName(identityEnv, { branch });
 	// Pick the most appropriate tmux binary for this platform. On native Windows

@@ -1,9 +1,17 @@
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type AgentMessage, ThinkingLevel } from "@gajae-code/agent-core";
 import type { ImageContent } from "@gajae-code/ai/core";
 import type { ClipboardImage } from "@gajae-code/natives";
-import { type AutocompleteProvider, getKeybindings, matchesKey, type SlashCommand } from "@gajae-code/tui";
+import {
+	type AutocompleteProvider,
+	getKeybindings,
+	isKeyRelease,
+	isKeyRepeat,
+	isKittyProtocolActive,
+	type Keybinding,
+	matchesKey,
+	type SlashCommand,
+} from "@gajae-code/tui";
 import { $pickenv, logger, sanitizeText } from "@gajae-code/utils";
 import { type AppKeybinding, KEYBINDINGS } from "../../config/keybindings";
 import { isSettingsInitialized, settings } from "../../config/settings";
@@ -39,9 +47,17 @@ import {
 	readMacFileUrlsFromClipboard,
 	readTextFromClipboard,
 } from "../../utils/clipboard";
-import { getEditorCommand, openInEditor } from "../../utils/external-editor";
+import { getEditorCommand, openInEditor, withExternalEditor } from "../../utils/external-editor";
+import { extractFileMentions } from "../../utils/file-mentions";
 import { ensureSupportedImageInput, ImageInputTooLargeError } from "../../utils/image-loading";
 import { resizeImage } from "../../utils/image-resize";
+import {
+	audioFilePathsFromList,
+	formatPastedAudioMention,
+	isPastedVideo,
+	parsePastedAudioPaths,
+	pastedMediaKind,
+} from "../../utils/pasted-audio-path";
 import { loadPastedImageBatch, PastedImageBatchError } from "../../utils/pasted-image-loading";
 import {
 	decodePastedPathCandidate,
@@ -55,7 +71,12 @@ import {
 import { invalidateSessionTitleGeneration } from "../../utils/session-title-generation";
 import { generateSessionTitle, setSessionTerminalTitle } from "../../utils/title-generator";
 import { ActionRegistry, APP_ACTION_METADATA } from "../action-registry";
-import { CommandPalette, type CommandPaletteAction, type CommandPaletteEntry } from "../components/command-palette";
+import {
+	CommandPalette,
+	type CommandPaletteAction,
+	CommandPaletteComponent,
+	type CommandPaletteEntry,
+} from "../components/command-palette";
 import type { PasteTextContext } from "../components/custom-editor";
 import { QueuePaneComponent } from "../components/queue-pane";
 import { type QueuedMessageMoveDirection, QueuedMessageSelectorComponent } from "../components/queued-message-selector";
@@ -80,7 +101,6 @@ const QUEUE_SELECTOR_NAVIGATION_ACTIONS = [
  * binding now dispatches instead of only being rendered by the selector.
  */
 export const AVAILABILITY_GATED_NAV_PALETTE_ACTIONS = [
-	"app.session.dashboard",
 	"app.transcript.browse",
 	"app.transcript.prevTurn",
 	"app.transcript.nextTurn",
@@ -93,11 +113,33 @@ interface Expandable {
 	setManuallyExpanded?(expanded: boolean): void;
 }
 
+type PastedMediaLabel = "audio" | "media";
+
+function pastedMediaLabel(mediaPaths: readonly string[]): PastedMediaLabel {
+	return mediaPaths.some(isPastedVideo) ? "media" : "audio";
+}
+
 export const INTERACTIVE_ABORT_CLEANUP_TIMEOUT_MS = 5_000;
 export const BACKGROUND_FOLD_DOUBLE_PRESS_MS = 750;
 
 const DRAFT_CLEAR_DOUBLE_ESCAPE_WINDOW_MS = 800;
 const EMPTY_EDITOR_DOUBLE_ESCAPE_WINDOW_MS = 500;
+/**
+ * Legacy terminals (Windows Terminal and other non-Kitty input paths) have no
+ * key repeat/release metadata: holding a clear key delivers ordinary repeated
+ * key bytes. After a draft-clearing press the first follow-up is a repeat when
+ * it arrives before the OS initial key-repeat delay. 700 ms covers common
+ * default initial delays (macOS ~225 ms, Windows ~250-500 ms, GNOME ~500 ms)
+ * with jitter margin while still expiring before a deliberate second press.
+ */
+const LEGACY_CLEAR_REPEAT_ONSET_WINDOW_MS = 700;
+/**
+ * Once repeats have started, a held key continues at the OS repeat rate
+ * (commonly 30-100 ms). 150 ms covers slow configured rates without turning
+ * a long rolling window into an unbounded hold that could swallow deliberate
+ * presses forever.
+ */
+const LEGACY_CLEAR_REPEAT_CONTINUATION_WINDOW_MS = 150;
 const ITERM_PET_DRAG_PATH_PATTERN = /^\/var\/folders\/[^/]+\/[^/]+\/T\/iTerm2\.[A-Za-z0-9]+\.gajae-pet\.(?:png|gif)$/;
 
 function isItermPetDragPaste(text: string): boolean {
@@ -113,6 +155,7 @@ interface ClipboardReaders {
 interface InputControllerDependencies {
 	loadPastedImageBatch?: typeof loadPastedImageBatch;
 	clipboard?: Partial<ClipboardReaders>;
+	now?: () => number;
 }
 
 function isExpandable(obj: unknown): obj is Expandable {
@@ -149,6 +192,8 @@ export class InputController {
 	readonly actionRegistry: ActionRegistry<void>;
 	readonly #loadPastedImageBatch: typeof loadPastedImageBatch;
 	readonly #clipboard: ClipboardReaders;
+	readonly #now: () => number;
+	#legacyClearRepeat: { key: string; lastTime: number; repeatsStarted: boolean } | undefined;
 	/** Session id with an automatic-title request pending, if any. */
 	#autoTitleInFlightSessionId: string | undefined;
 	#deferredSubmission?: {
@@ -175,6 +220,7 @@ export class InputController {
 			readMacFileUrls: readMacFileUrlsFromClipboard,
 			...dependencies.clipboard,
 		};
+		this.#now = dependencies.now ?? (() => Date.now());
 		this.actionRegistry = new ActionRegistry({
 			context: undefined,
 			showError: actionId => this.ctx.showError(actionId),
@@ -222,7 +268,6 @@ export class InputController {
 			"app.session.observe": async () => {
 				await this.ctx.showSessionObserver();
 			},
-			"app.session.dashboard": () => this.ctx.showSessionsDashboard(),
 			"app.transcript.browse": () => this.ctx.showTranscriptViewer(),
 			"app.plan.toggle": () => this.ctx.planModeController.handleCommand(),
 			"app.mode.cycle": () => this.ctx.planModeController.handleCommand(),
@@ -404,6 +449,7 @@ export class InputController {
 	}
 
 	#globalInterruptUnsubscribe: (() => void) | undefined;
+	#queuedInputUnsubscribe: (() => void) | undefined;
 	#oauthCopyUnsubscribe: (() => void) | undefined;
 	#draftClearEscapeText: string | undefined;
 	// A second Enter empties the editor again. Keep its claim even after its hook finishes.
@@ -450,7 +496,7 @@ export class InputController {
 			// Focused overlays own cancellation. In particular, a user remap of
 			// copyOAuthUrl to Ctrl+C/Escape must not steal the wizard's interrupt.
 			if (data === "\x03" || matchesAppInterrupt(data)) return;
-			if (this.ctx.keybindings.getKeys("app.clipboard.copyOAuthUrl").some(key => matchesKey(data, key))) {
+			if (this.#matchesKeybinding(data, "app.clipboard.copyOAuthUrl")) {
 				this.#executeAction("app.clipboard.copyOAuthUrl");
 				return { consume: true };
 			}
@@ -473,24 +519,24 @@ export class InputController {
 		this.ctx.lastEscapeTime = 0;
 	}
 
+	#matchesKeybinding(data: string, keybinding: Keybinding): boolean {
+		const kb = this.ctx.keybindings;
+		if (typeof kb.matches === "function") {
+			return kb.matches(data, keybinding);
+		}
+		return kb.getKeys(keybinding).some(key => matchesKey(data, key));
+	}
+
 	#matchesInterruptKey(data: string): boolean {
-		return this.ctx.keybindings.getKeys("app.interrupt").some(key => matchesKey(data, key));
+		return this.#matchesKeybinding(data, "app.interrupt");
 	}
 
 	#matchesClearKey(data: string): boolean {
-		return this.ctx.keybindings.getKeys("app.clear").some(key => matchesKey(data, key));
+		return this.#matchesKeybinding(data, "app.clear");
 	}
 
 	#hasHookDialog(): boolean {
 		return Boolean(this.ctx.hookSelector || this.ctx.hookInput || this.ctx.hookEditor);
-	}
-
-	#isRetryBackoffActive(): boolean {
-		return Boolean(
-			this.ctx.retryLoader ||
-				this.ctx.retryEscapeHandler ||
-				(this.ctx.session.isRetrying && !this.ctx.session.isStreaming),
-		);
 	}
 
 	#isSteerConsumePending(): boolean {
@@ -515,6 +561,77 @@ export class InputController {
 		consume?.unsubscribe();
 	}
 
+	#isRetryBackoffActive(): boolean {
+		return Boolean(this.ctx.retryLoader || (this.ctx.session.isRetrying && !this.ctx.session.isStreaming));
+	}
+
+	#hasActiveWorkForClear(): boolean {
+		if (this.ctx.hasPendingSubmission()) return true;
+		const session = this.ctx.session;
+		return (
+			session.isStreaming ||
+			session.isCompacting ||
+			session.isBashRunning ||
+			session.isEvalRunning ||
+			session.isGeneratingHandoff ||
+			session.drainableQueuedMessageCount > 0 ||
+			(this.ctx.compactionQueuedMessages?.length ?? 0) > 0 ||
+			this.ctx.autoCompactionLoader !== undefined ||
+			this.ctx.autoCompactionEscapeHandler !== undefined ||
+			this.#isRetryBackoffActive()
+		);
+	}
+
+	#shouldClearComposerDraftInsteadOfWork(): boolean {
+		if (this.ctx.isBackgrounded) return false;
+		if (this.ctx.ui.getFocusedComponent?.() !== this.ctx.editor) return false;
+		if (!this.#composerHasDraft() || !this.#hasActiveWorkForClear()) return false;
+		return true;
+	}
+
+	#composerHasDraft(): boolean {
+		return this.ctx.editor.getText().trim().length > 0 || (this.ctx.pendingImages?.length ?? 0) > 0;
+	}
+
+	#clearDraft(): void {
+		this.#revokeComposerClaims();
+		this.ctx.clearEditor();
+	}
+
+	#armLegacyClearRepeat(data: string): void {
+		this.#legacyClearRepeat = undefined;
+		// Kitty input carries press/repeat/release metadata, so a fresh press is
+		// always distinguishable there and keeps immediate second-press abort.
+		if (isKittyProtocolActive()) return;
+		this.#legacyClearRepeat = { key: data, lastTime: this.#now(), repeatsStarted: false };
+	}
+
+	#consumeLegacyClearRepeat(data: string): boolean {
+		const hold = this.#legacyClearRepeat;
+		if (!hold) return false;
+		if (hold.key !== data) {
+			this.#legacyClearRepeat = undefined;
+			return false;
+		}
+		const now = this.#now();
+		const elapsed = now - hold.lastTime;
+		if (!hold.repeatsStarted) {
+			if (elapsed >= LEGACY_CLEAR_REPEAT_ONSET_WINDOW_MS) {
+				this.#legacyClearRepeat = undefined;
+				return false;
+			}
+			hold.repeatsStarted = true;
+			hold.lastTime = now;
+			return true;
+		}
+		if (elapsed >= LEGACY_CLEAR_REPEAT_CONTINUATION_WINDOW_MS) {
+			this.#legacyClearRepeat = undefined;
+			return false;
+		}
+		hold.lastTime = now;
+		return true;
+	}
+
 	#handlePendingSteerInterrupt(): boolean {
 		if (!this.#steerConsume) return false;
 		const pending = this.#isSteerConsumePending();
@@ -526,14 +643,63 @@ export class InputController {
 		return true;
 	}
 
+	#focusedCommandPalette(): boolean {
+		return this.ctx.ui.getFocusedComponent?.() instanceof CommandPaletteComponent;
+	}
+
+	#handleRetryInterrupt(options?: { abortProcesses?: boolean }): boolean {
+		const session = this.ctx.session;
+		const wasRetrying = session.isRetrying;
+		const abortProcesses = options?.abortProcesses === true;
+		if (!this.ctx.retryLoader && !wasRetrying) return false;
+		const abortProcessesForClear = (): void => {
+			if (!abortProcesses) return;
+			// app.clear is a global work abort, so independent Bash/Eval executions
+			// are cancelled alongside the retry instead of being preserved.
+			if (session.isBashRunning) session.abortBash();
+			if (session.isEvalRunning) session.abortEval();
+		};
+		if (session.isStreaming) {
+			// A live retry request (even after agent_start cleared the loader) needs a
+			// session interrupt. Independent Bash/Eval executions keep their own
+			// interrupt path unless the caller asked to abort them.
+			abortProcessesForClear();
+			this.restoreQueuedMessagesToEditor({ abort: true, preserveProcesses: !abortProcesses });
+			return true;
+		}
+		// Read isRetrying before abortRetry(): a cancelled backoff resolves the
+		// retry promise and clears that flag.
+		if (session.abortRetry()) {
+			abortProcessesForClear();
+			return true;
+		}
+		if (wasRetrying) {
+			// The backoff controller cleared before the continuation was accepted;
+			// abort the session so later requests are refused by the advanced
+			// generation; the interrupt path still preserves Bash/Eval while clear
+			// aborts them.
+			abortProcessesForClear();
+			this.restoreQueuedMessagesToEditor({ abort: true, preserveProcesses: !abortProcesses });
+			return true;
+		}
+		// A stale retry loader with no retry lifecycle left cannot cancel
+		// anything; let the remaining interrupt paths handle the key.
+		return false;
+	}
+
 	#handleCancellableWorkEscape(options: {
 		loading?: boolean;
 		processes?: boolean;
 		modes?: boolean;
 		maintenance?: boolean;
-		retry?: "escape" | "clear";
 		streaming?: boolean;
+		retryAbortsProcesses?: boolean;
 	}): boolean {
+		// Retry interruption owns the key ahead of independent Bash/Eval processes,
+		// preserving them for the interrupt path; clear opts into aborting them.
+		// After agent_start clears the loader, isRetrying still identifies the live
+		// request until its terminal agent_end resolves the retry lifecycle.
+		if (this.#handleRetryInterrupt({ abortProcesses: options.retryAbortsProcesses === true })) return true;
 		if (options.loading && this.ctx.loadingAnimation) {
 			if (this.ctx.cancelPendingSubmission()) {
 				return true;
@@ -629,18 +795,6 @@ export class InputController {
 			this.ctx.session.abortHandoff();
 			return true;
 		}
-		if (options.retry) {
-			if (this.#isRetryBackoffActive()) {
-				if (options.retry === "clear" || this.ctx.retryEscapePrimed) {
-					this.ctx.session.abortRetry();
-				} else {
-					this.ctx.retryEscapePrimed = true;
-					this.ctx.session.retryNow();
-				}
-				return true;
-			}
-			this.ctx.retryEscapePrimed = false;
-		}
 		if (
 			options.streaming &&
 			(this.ctx.session.isStreaming ||
@@ -665,17 +819,55 @@ export class InputController {
 			return;
 		}
 		this.#globalInterruptUnsubscribe?.();
+		this.#queuedInputUnsubscribe?.();
+		this.#queuedInputUnsubscribe = undefined;
+		if (typeof this.ctx.ui.addQueuedInputListener === "function") {
+			// Host-history paging can hold typing before input listeners see it. A
+			// non-clear key still ends a legacy clear hold so the next fresh press
+			// aborts work instead of being swallowed as a repeat.
+			this.#queuedInputUnsubscribe = this.ctx.ui.addQueuedInputListener(data => {
+				if (!this.#matchesClearKey(data)) {
+					this.#legacyClearRepeat = undefined;
+				}
+			});
+		}
 		this.#globalInterruptUnsubscribe = this.ctx.ui.addInputListener(data => {
-			const isInterruptKey = this.#matchesInterruptKey(data);
+			const kb = this.ctx.keybindings;
 			const isClearKey = this.#matchesClearKey(data);
+			// Typing or any other key ends a legacy clear hold, even when it is not
+			// a registered keybinding and the fast path below skips it.
+			if (!isClearKey) {
+				this.#legacyClearRepeat = undefined;
+			}
+			if (typeof kb.hasAnyMatch === "function" && !kb.hasAnyMatch(data)) {
+				return undefined;
+			}
+			const isInterruptKey = this.#matchesInterruptKey(data);
 			if (!isInterruptKey && !isClearKey) {
 				return undefined;
+			}
+			// One physical clear press does one thing: swallow Kitty repeat/release events
+			// before they can clear again, abort running work, or arm double-press exit.
+			if (isClearKey && (isKeyRelease(data) || isKeyRepeat(data))) {
+				return { consume: true };
+			}
+			// Legacy events have no repeat metadata; swallow only the bounded hold
+			// sequence started by a draft-clearing press, never a fresh press.
+			if (isClearKey && this.#consumeLegacyClearRepeat(data)) {
+				return { consume: true };
 			}
 			// Listeners run before focused handleInput. Yield interrupt/back to the
 			// focused UI before touching BTW, maintenance, retries or workflow state.
 			// Clear (Ctrl+C by default) remains a global abort, even if the same
 			// key is also configured as interrupt.
 			if (isInterruptKey && !isClearKey && focusedUiOwnsInterrupt(this.ctx, data)) {
+				// The command palette handles Escape itself but sends any other key
+				// to its search field. A remapped app.interrupt advertised as the
+				// retry-cancel key must still cancel an active retry from there.
+				if (!matchesKey(data, "escape") && this.#focusedCommandPalette() && this.#handleRetryInterrupt()) {
+					this.#resetEscapeGestures();
+					return { consume: true };
+				}
 				this.#resetEscapeGestures();
 				return undefined;
 			}
@@ -688,6 +880,12 @@ export class InputController {
 				return undefined;
 			}
 			if (isClearKey) {
+				if (this.#shouldClearComposerDraftInsteadOfWork()) {
+					this.#clearDraft();
+					this.#resetEscapeGestures();
+					this.#armLegacyClearRepeat(data);
+					return { consume: true };
+				}
 				if (this.#handlePendingSteerInterrupt()) return { consume: true };
 				if (
 					this.#handleCancellableWorkEscape({
@@ -695,8 +893,8 @@ export class InputController {
 						processes: true,
 						modes: true,
 						maintenance: true,
-						retry: "clear",
 						streaming: true,
+						retryAbortsProcesses: true,
 					})
 				) {
 					this.#resetEscapeGestures();
@@ -730,7 +928,6 @@ export class InputController {
 					processes: hookDialogActive,
 					modes: false,
 					maintenance: true,
-					retry: "escape",
 					streaming: hookDialogActive,
 				})
 			) {
@@ -752,7 +949,7 @@ export class InputController {
 		return this.#interruptCounts.get(sessionId) ?? 0;
 	}
 
-	#abortInteractive(options?: { silent?: boolean }): Promise<void> {
+	#abortInteractive(options?: { silent?: boolean; preserveProcesses?: boolean }): Promise<void> {
 		this.ctx.goalModeController?.onUserInterrupt();
 		const sessionId = this.ctx.sessionManager.getSessionId();
 		this.#interruptCounts.set(sessionId, this.#interruptCountFor(sessionId) + 1);
@@ -761,6 +958,7 @@ export class InputController {
 			timeoutMs: INTERACTIVE_ABORT_CLEANUP_TIMEOUT_MS,
 			cause: "user_interrupt",
 			silent: options?.silent,
+			...(options?.preserveProcesses ? { preserveProcesses: true } : {}),
 		});
 	}
 	/** An explicit composer clear discards a follow-up still waiting on input extensions. */
@@ -789,7 +987,7 @@ export class InputController {
 		this.#installOAuthCopyListener();
 
 		// An open btw panel must stay dismissable with Esc even while another
-		// controller (auto-compaction, auto-retry, manual compaction, etc.) has
+		// controller (auto-compaction, manual compaction, etc.) has
 		// temporarily replaced editor.onEscape. This priority hook is never
 		// swapped out, so it always wins for the interrupt key.
 		this.ctx.editor.onInterruptPriority = () => {
@@ -808,7 +1006,7 @@ export class InputController {
 				return;
 			}
 			if (this.#handlePendingSteerInterrupt()) return;
-			if (this.#handleCancellableWorkEscape({ maintenance: true, retry: "escape" })) {
+			if (this.#handleCancellableWorkEscape({ maintenance: true })) {
 				this.#resetEscapeGestures();
 				return;
 			}
@@ -818,7 +1016,6 @@ export class InputController {
 					processes: true,
 					modes: true,
 					maintenance: true,
-					retry: "escape",
 					streaming: true,
 				})
 			) {
@@ -940,6 +1137,7 @@ export class InputController {
 		this.#registerCommandPaletteAction("app.clipboard.copyPrompt", copyPrompt);
 		this.#registerCommandPaletteAction("app.clipboard.copyOAuthUrl", () => this.ctx.copyOAuthUrl(), true);
 		this.ctx.editor.onPasteText = (text, context) => this.handleTextPaste(text, context);
+		this.ctx.editor.onAsyncPasteRestored = () => this.ctx.ui.requestRender();
 		this.ctx.editor.onPastePendingInputCleared = (reason, restoredInputCount) => {
 			const reasonText = reason === "timeout" ? "timed out" : "exceeded the input queue limit";
 			this.ctx.showWarning(
@@ -1042,7 +1240,7 @@ export class InputController {
 				return true;
 			});
 		}
-		// Six navigation actions that shipped with a registry callback and an
+		// Five navigation actions that shipped with a registry callback and an
 		// availability predicate but no curated palette entry and no key dispatch.
 		// The palette handler routes through `#executeAction` so the registry's
 		// availability check is enforced on selection as well as on listing, and
@@ -1448,7 +1646,7 @@ export class InputController {
 					() =>
 						this.ctx.session.prompt(text, {
 							...promptOptions,
-							...(rewrittenSkillCandidate ? { inputRewritten: true } : {}),
+							...(rewrittenSkillCandidate ? { inputRewritten: true, originalInputText: draftText } : {}),
 							onPendingSubmissionChange: () => this.#refreshPendingSubmissions(),
 						}),
 					{
@@ -1522,12 +1720,11 @@ export class InputController {
 	}
 
 	handleCtrlC(): void {
-		const now = Date.now();
+		const now = this.#now();
 		if (now - this.ctx.lastSigintTime < 500) {
 			void this.ctx.shutdown();
 		} else {
-			this.#revokeComposerClaims();
-			this.ctx.clearEditor();
+			this.#clearDraft();
 			this.ctx.lastSigintTime = now;
 		}
 	}
@@ -1596,12 +1793,9 @@ export class InputController {
 			},
 			formatKeyHint: key => this.ctx.keybindings.formatKeyHint(key),
 			formatSelectAction: action => this.ctx.keybindings.getDisplayString(action),
-			matchesSelectAction: (keyData, action) =>
-				this.ctx.keybindings.getKeys(action).some(key => matchesKey(keyData, key)),
+			matchesSelectAction: (keyData, action) => this.#matchesKeybinding(keyData, action),
 			resolveSelectNavigation: keyData =>
-				QUEUE_SELECTOR_NAVIGATION_ACTIONS.find(action =>
-					this.ctx.keybindings.getKeys(action).some(key => matchesKey(keyData, key)),
-				),
+				QUEUE_SELECTOR_NAVIGATION_ACTIONS.find(action => this.#matchesKeybinding(keyData, action)),
 			onSelect: entry => {
 				const restored = this.#restoreQueuedMessageToEditor(entry);
 				close();
@@ -1814,12 +2008,9 @@ export class InputController {
 				},
 				formatKeyHint: key => this.ctx.keybindings.formatKeyHint(key),
 				formatSelectAction: action => this.ctx.keybindings.getDisplayString(action),
-				matchesSelectAction: (keyData, action) =>
-					this.ctx.keybindings.getKeys(action).some(key => matchesKey(keyData, key)),
+				matchesSelectAction: (keyData, action) => this.#matchesKeybinding(keyData, action),
 				resolveSelectNavigation: keyData =>
-					QUEUE_SELECTOR_NAVIGATION_ACTIONS.find(action =>
-						this.ctx.keybindings.getKeys(action).some(key => matchesKey(keyData, key)),
-					),
+					QUEUE_SELECTOR_NAVIGATION_ACTIONS.find(action => this.#matchesKeybinding(keyData, action)),
 			},
 		);
 		// The composer is reusable across overlays; detach it before clearing so
@@ -2328,6 +2519,7 @@ export class InputController {
 					text,
 					() =>
 						this.ctx.session.followUp(text, images, {
+							...(rewrittenSkillCandidate ? { inputRewritten: true, originalInputText: draft } : {}),
 							followUpQueuePolicy: "sequential",
 						}),
 					{ imageCount: images?.length ?? 0 },
@@ -2364,7 +2556,7 @@ export class InputController {
 					text,
 					() =>
 						this.ctx.session.prompt(text, {
-							...(rewrittenSkillCandidate ? { inputRewritten: true } : {}),
+							...(rewrittenSkillCandidate ? { inputRewritten: true, originalInputText: draft } : {}),
 							streamingBehavior: "followUp",
 							images,
 							followUpQueuePolicy: "sequential",
@@ -2392,7 +2584,7 @@ export class InputController {
 						streamingBehavior: "followUp",
 						images,
 						followUpQueuePolicy: "sequential",
-						...(rewrittenSkillCandidate ? { inputRewritten: true } : {}),
+						...(rewrittenSkillCandidate ? { inputRewritten: true, originalInputText: draft } : {}),
 						onPendingSubmissionChange: () => this.#refreshPendingSubmissions(),
 						onPreflightAccepted: () => {
 							accepted = true;
@@ -2461,7 +2653,11 @@ export class InputController {
 		return 1;
 	}
 
-	restoreQueuedMessagesToEditor(options?: { abort?: boolean; currentText?: string }): number {
+	restoreQueuedMessagesToEditor(options?: {
+		abort?: boolean;
+		preserveProcesses?: boolean;
+		currentText?: string;
+	}): number {
 		this.ctx.locallySubmittedUserSignatures.clear();
 		// Keep attachments keyed by queue position: two rows can have identical text.
 		const attachments: Record<"steer" | "followUp", (readonly ImageContent[])[]> = { steer: [], followUp: [] };
@@ -2474,7 +2670,7 @@ export class InputController {
 		if (allQueued.length === 0) {
 			this.ctx.updatePendingMessagesDisplay();
 			if (options?.abort) {
-				void this.#abortInteractive();
+				void this.#abortInteractive({ preserveProcesses: options.preserveProcesses });
 			}
 			return 0;
 		}
@@ -2504,7 +2700,7 @@ export class InputController {
 		this.ctx.updatePendingMessagesDisplay();
 		if (options?.abort) {
 			this.ctx.showStatus("Restored unsent queued messages to the editor");
-			void this.#abortInteractive();
+			void this.#abortInteractive({ preserveProcesses: options.preserveProcesses });
 		}
 		return allQueued.length;
 	}
@@ -2545,11 +2741,6 @@ export class InputController {
 			clearInterval(this.ctx.retryCountdownTimer);
 			this.ctx.retryCountdownTimer = undefined;
 		}
-		if (this.ctx.retryEscapeHandler) {
-			this.ctx.editor.onEscape = this.ctx.retryEscapeHandler;
-			this.ctx.retryEscapeHandler = undefined;
-		}
-		this.ctx.retryEscapePrimed = false;
 		this.ctx.statusContainer.clear();
 		this.ctx.statusLine.dispose();
 
@@ -2626,18 +2817,148 @@ export class InputController {
 		if (this.ctx.isBashMode || this.ctx.isPythonMode) return false;
 		// Cmd+V on an image-only clipboard arrives as an empty bracketed paste in some
 		// terminals: read the image from the clipboard instead of inserting nothing.
-		if (text.length === 0) return this.handleImagePaste();
-		const parsed = parsePastedImagePaths(text, { cwd: this.ctx.sessionManager.getCwd() });
-		if (!parsed) return false;
-		if (parsed.kind === "too-many") {
-			this.ctx.showStatus(`Cannot attach more than ${parsed.maxCandidates} pasted images.`);
+		if (text.length === 0) return this.handleImagePaste(context);
+		const parsedImages = parsePastedImagePaths(text, { cwd: this.ctx.sessionManager.getCwd() });
+		if (parsedImages) {
+			if (parsedImages.kind === "too-many") {
+				this.ctx.showStatus(`Cannot attach more than ${parsedImages.maxCandidates} pasted images.`);
+				return false;
+			}
+			return this.#attachPastedImagePaths(
+				parsedImages.paths,
+				parsedImages.requiresConfirmation ? "confirm" : "clipboard-temp",
+				context,
+			);
+		}
+		return this.#handlePastedMediaText(text, context);
+	}
+
+	#pastedMediaBlocked(): boolean {
+		return (
+			(isSettingsInitialized() && settings.get("images.blockImages") === true) ||
+			this.ctx.settings?.get("images.blockImages") === true
+		);
+	}
+
+	#canReadPastedAudio(): boolean {
+		return this.ctx.session?.canReadAudio?.() === true;
+	}
+
+	#canReadPastedVideo(): boolean {
+		return this.ctx.session?.canReadVideo?.() === true;
+	}
+
+	#canAttachPastedMediaPath(mediaPath: string): boolean {
+		if (this.#pastedMediaBlocked()) return false;
+		const kind = pastedMediaKind(mediaPath);
+		if (kind === "audio") return this.#canReadPastedAudio();
+		if (kind === "video") return this.#canReadPastedVideo();
+		if (kind === "webm") return this.#canReadPastedAudio() || this.#canReadPastedVideo();
+		return false;
+	}
+
+	#canAttachPastedMediaPaths(mediaPaths: readonly string[]): boolean {
+		return mediaPaths.every(mediaPath => this.#canAttachPastedMediaPath(mediaPath));
+	}
+
+	#formatPastedMediaMention(mediaPath: string, cwd = this.ctx.sessionManager.getCwd()): string | undefined {
+		if (!this.#canAttachPastedMediaPath(mediaPath)) return undefined;
+		return formatPastedAudioMention(mediaPath, { cwd });
+	}
+
+	#formatPastedMediaMentions(
+		mediaPaths: readonly string[],
+		cwd = this.ctx.sessionManager.getCwd(),
+	): string[] | undefined {
+		const mentions: string[] = [];
+		for (const mediaPath of mediaPaths) {
+			const mention = this.#formatPastedMediaMention(mediaPath, cwd);
+			if (!mention) return undefined;
+			mentions.push(mention);
+		}
+		return mentions;
+	}
+
+	#showPastedMediaStatus(mediaPaths: readonly string[], count: number): void {
+		const kind = pastedMediaLabel(mediaPaths);
+		try {
+			this.ctx.showStatus(
+				count === 1
+					? `Added ${kind} path: ${sanitizeText(path.basename(mediaPaths[0] ?? ""))}`
+					: `Added ${count} ${kind} paths`,
+				{ dim: true },
+			);
+		} catch (error) {
+			logger.warn("Pasted media prepared but status rendering failed", { error: String(error) });
+		}
+		this.ctx.ui.requestRender();
+	}
+
+	#handlePastedMediaText(text: string, context: PasteTextContext): boolean | Promise<boolean> {
+		const parsed = parsePastedAudioPaths(text, { cwd: this.ctx.sessionManager.getCwd() });
+		return parsed ? this.#attachPastedMediaPaths(parsed.paths, context) : false;
+	}
+
+	async #attachPastedMediaPaths(mediaPaths: readonly string[], context: PasteTextContext): Promise<boolean> {
+		const cwd = this.ctx.sessionManager.getCwd();
+		const sessionId = this.ctx.sessionManager.getSessionId?.();
+		const mentions = this.#formatPastedMediaMentions(mediaPaths, cwd);
+		if (!mentions) return false;
+		const editor = this.ctx.editor;
+		const editorText = editor.getText();
+		const signal = context.signal;
+		const kind = pastedMediaLabel(mediaPaths);
+		try {
+			const action = `Attach ${kind}`;
+			const notice =
+				kind === "media"
+					? "Media may send audio or video frames to the model."
+					: "Only attach files you intend to send to the model.";
+			const selection = await context.waitForChoice(() =>
+				this.ctx.showHookSelector(
+					`Attach ${mediaPaths.length} pasted ${kind} files?\n${notice}`,
+					[action, "Paste paths literally"],
+					{ signal, helpText: "Enter: choose · Esc: paste paths literally" },
+				),
+			);
+			if (selection !== action) return false;
+			signal.throwIfAborted();
+			return context.commit(() => {
+				if (
+					this.ctx.editor !== editor ||
+					editor.getText() !== editorText ||
+					cwd !== this.ctx.sessionManager.getCwd() ||
+					this.ctx.sessionManager.getSessionId?.() !== sessionId ||
+					!this.#canAttachPastedMediaPaths(mediaPaths)
+				)
+					return false;
+				this.ctx.editor.insertText(`${editorText ? " " : ""}${mentions.join(" ")} `);
+				this.#showPastedMediaStatus(mediaPaths, mentions.length);
+				return true;
+			});
+		} catch {
+			if (signal.aborted) return false;
+			this.ctx.showStatus(`Failed to attach pasted ${kind}`);
 			return false;
 		}
-		return this.#attachPastedImagePaths(
-			parsed.paths,
-			parsed.requiresConfirmation ? "confirm" : "clipboard-temp",
-			context,
-		);
+	}
+
+	#insertFinderMediaPaths(mediaPaths: readonly string[]): boolean {
+		const mentions = this.#formatPastedMediaMentions(mediaPaths);
+		if (!mentions) {
+			const literal = mediaPaths.join(" ");
+			// A file name such as `clip @.env.mp4` would read another file on submission.
+			if (extractFileMentions(literal).length > 0) {
+				this.ctx.showStatus("Path not pasted: a file name contains an @ mention. Rename the file and try again.");
+				return true;
+			}
+			this.ctx.editor.insertText(literal);
+			this.ctx.ui.requestRender();
+			return true;
+		}
+		this.ctx.editor.insertText(`${this.ctx.editor.getText() ? " " : ""}${mentions.join(" ")} `);
+		this.#showPastedMediaStatus(mediaPaths, mentions.length);
+		return true;
 	}
 
 	/**
@@ -2651,7 +2972,12 @@ export class InputController {
 		imagePaths: readonly string[],
 		access: "clipboard-temp" | "confirm" | "user-selected",
 		context: PasteTextContext,
+		finderMedia: readonly string[] = [],
 	): Promise<boolean> {
+		const mediaLabel = pastedMediaLabel(finderMedia) === "media" ? "Media" : "Audio";
+		const finderMediaCwd = finderMedia.length ? this.ctx.sessionManager.getCwd() : undefined;
+		const finderMediaEligible = finderMedia.map(file => this.#canAttachPastedMediaPath(file));
+		const sessionId = this.ctx.sessionManager.getSessionId?.();
 		const signal = context.signal;
 		const editor = this.ctx.editor;
 		const editorText = editor.getText();
@@ -2659,13 +2985,16 @@ export class InputController {
 		const pendingImageCount = pendingImages.length;
 		try {
 			if (access === "confirm") {
-				const selection = await this.ctx.showHookSelector(
-					`Attach ${imagePaths.length} pasted images?\nOnly attach files you intend to send to the model.`,
-					["Attach images", "Paste paths literally"],
-					{ signal, helpText: "Enter: choose · Esc: paste paths literally" },
+				const selection = await context.waitForChoice(() =>
+					this.ctx.showHookSelector(
+						`Attach ${imagePaths.length} pasted images?\nOnly attach files you intend to send to the model.`,
+						["Attach images", "Paste paths literally"],
+						{ signal, helpText: "Enter: choose · Esc: paste paths literally" },
+					),
 				);
 				signal.throwIfAborted();
 				if (selection !== "Attach images") return false;
+				if (this.ctx.sessionManager.getSessionId?.() !== sessionId) return false;
 			}
 
 			const loaded = await this.#loadPastedImageBatch({
@@ -2680,7 +3009,8 @@ export class InputController {
 					this.ctx.editor !== editor ||
 					editor.getText() !== editorText ||
 					this.ctx.pendingImages !== pendingImages ||
-					pendingImages.length !== pendingImageCount
+					pendingImages.length !== pendingImageCount ||
+					this.ctx.sessionManager.getSessionId?.() !== sessionId
 				) {
 					return false;
 				}
@@ -2689,6 +3019,17 @@ export class InputController {
 				const references = loaded.sourcePaths.map((sourcePath, index) =>
 					formatPastedImageReference(`[image ${firstImageNumber + index}]`, sourcePath),
 				);
+				// Commit both subsets together, rechecking the workspace and model after image decoding.
+				let attachedMedia = 0;
+				if (finderMediaCwd !== undefined && finderMediaCwd === this.ctx.sessionManager.getCwd()) {
+					for (const [index, file] of finderMedia.entries()) {
+						if (!finderMediaEligible[index]) continue;
+						const mention = this.#formatPastedMediaMention(file, finderMediaCwd);
+						if (!mention) continue;
+						references.push(mention);
+						attachedMedia++;
+					}
+				}
 				try {
 					editor.insertText(`${references.join(" ")} `);
 					this.ctx.pendingImages = [...pendingImages, ...loaded.images];
@@ -2704,12 +3045,14 @@ export class InputController {
 				}
 
 				try {
-					this.ctx.showStatus(
+					const imageStatus =
 						loaded.images.length === 1
 							? `Attached image: ${path.basename(loaded.sourcePaths[0] ?? "")}`
-							: `Attached ${loaded.images.length} images`,
-						{ dim: true },
-					);
+							: `Attached ${loaded.images.length} images`;
+					const omitted = finderMedia.length - attachedMedia;
+					const mediaStatus = attachedMedia ? ` · Added ${mediaLabel.toLowerCase()} paths: ${attachedMedia}` : "";
+					const warning = omitted ? ` · ${mediaLabel} not attached: ${omitted}` : "";
+					this.ctx.showStatus(imageStatus + mediaStatus + warning, { dim: !omitted });
 					this.ctx.ui.requestRender();
 				} catch (error) {
 					logger.warn("Pasted images attached but status rendering failed", { error: String(error) });
@@ -2718,12 +3061,14 @@ export class InputController {
 			});
 		} catch (error) {
 			if (signal.aborted) return false;
-			if (error instanceof ImageInputTooLargeError || error instanceof PastedImageBatchError) {
-				this.ctx.showStatus(error.message);
-				return false;
-			}
+			const reason =
+				error instanceof ImageInputTooLargeError || error instanceof PastedImageBatchError
+					? error.message
+					: imagePaths.length === 1
+						? "Failed to attach pasted image"
+						: "Failed to attach pasted images";
 			this.ctx.showStatus(
-				imagePaths.length === 1 ? "Failed to attach pasted image" : "Failed to attach pasted images",
+				finderMedia.length ? `${reason} · ${mediaLabel} not attached: ${finderMedia.length}` : reason,
 			);
 			return false;
 		}
@@ -3130,14 +3475,26 @@ export class InputController {
 
 	/**
 	 * Ctrl+V / Cmd+V smart paste. Order matters: macOS pasteboard file URLs first (a Finder-copied
-	 * image also carries a generic file-icon bitmap), then the bitmap, then clipboard text, inserted
-	 * verbatim.
+	 * image also carries a generic file-icon bitmap; audio and video files become @mentions or literal paths),
+	 * then the bitmap, then clipboard text, inserted verbatim.
 	 */
-	async handleImagePaste(): Promise<boolean> {
+	async handleImagePaste(context: PasteTextContext = this.#unguardedPasteContext()): Promise<boolean> {
 		try {
-			const filePaths = imageFilePathsFromList(await this.#clipboard.readMacFileUrls());
+			const editor = this.ctx.editor;
+			const cwd = this.ctx.sessionManager.getCwd();
+			const sessionId = this.ctx.sessionManager.getSessionId?.();
+			const current = () =>
+				!context.signal.aborted &&
+				this.ctx.editor === editor &&
+				this.ctx.sessionManager.getCwd() === cwd &&
+				this.ctx.sessionManager.getSessionId?.() === sessionId;
+			const fileUrls = await this.#clipboard.readMacFileUrls();
+			if (!current()) return false;
+			const filePaths = imageFilePathsFromList(fileUrls);
+			const mediaFilePaths = audioFilePathsFromList(fileUrls);
 			if (filePaths.length > 0)
-				return await this.#attachPastedImagePaths(filePaths, "user-selected", this.#unguardedPasteContext());
+				return await this.#attachPastedImagePaths(filePaths, "user-selected", context, mediaFilePaths);
+			if (mediaFilePaths.length > 0) return this.#insertFinderMediaPaths(mediaFilePaths);
 
 			// Start the text bridge alongside the image bridge: either can shell out, so serial awaits
 			// would stall an empty clipboard by their sum. Settle-mark it so an image-read throw that
@@ -3148,14 +3505,20 @@ export class InputController {
 				() => {},
 			);
 			const image = await this.#clipboard.readImage();
-			if (image) return await this.#attachClipboardImage(image);
+			if (!current()) return false;
+			if (image) return await this.#attachClipboardImage(image, current);
 
 			const text = await textPromise;
+			if (!current()) return false;
 			if (!text) {
 				this.ctx.showStatus("Clipboard is empty");
 				return false;
 			}
-			this.ctx.editor.insertText(text);
+			if (await this.#handlePastedMediaText(text, context)) {
+				return true;
+			}
+			if (!current()) return false;
+			editor.insertText(text);
 			this.ctx.ui.requestRender();
 			return true;
 		} catch {
@@ -3166,10 +3529,10 @@ export class InputController {
 
 	/** Paste context for keybinding-driven pastes, which have no editor transaction to abort or commit. */
 	#unguardedPasteContext(): PasteTextContext {
-		return { signal: new AbortController().signal, commit: commit => commit() };
+		return { signal: new AbortController().signal, waitForChoice: choose => choose(), commit: commit => commit() };
 	}
 
-	async #attachClipboardImage(image: ClipboardImage): Promise<boolean> {
+	async #attachClipboardImage(image: ClipboardImage, current: () => boolean): Promise<boolean> {
 		let imageData = await ensureSupportedImageInput({
 			type: "image",
 			data: image.data.toBase64(),
@@ -3192,6 +3555,7 @@ export class InputController {
 			}
 		}
 
+		if (!current()) return false;
 		this.ctx.pendingImages = [
 			...this.ctx.pendingImages,
 			{
@@ -3476,7 +3840,7 @@ export class InputController {
 				}
 			}
 		}
-		this.ctx.ui.requestRender();
+		this.ctx.ui.requestRender(false, "tools.expansion");
 	}
 
 	toggleThinkingBlockVisibility(): void {
@@ -3517,25 +3881,6 @@ export class InputController {
 		this.ctx.showStatus(`Thinking blocks: ${this.ctx.hideThinkingBlock ? "hidden" : "visible"}`);
 	}
 
-	#getEditorTerminalPath(): string | null {
-		if (process.platform === "win32") {
-			return null;
-		}
-		return "/dev/tty";
-	}
-
-	async #openEditorTerminalHandle(): Promise<fs.FileHandle | null> {
-		const terminalPath = this.#getEditorTerminalPath();
-		if (!terminalPath) {
-			return null;
-		}
-		try {
-			return await fs.open(terminalPath, "r+");
-		} catch {
-			return null;
-		}
-	}
-
 	async openExternalEditor(): Promise<void> {
 		const editorCmd = getEditorCommand();
 		if (!editorCmd) {
@@ -3543,33 +3888,22 @@ export class InputController {
 			return;
 		}
 
-		const currentText = this.ctx.editor.getExpandedText?.() ?? this.ctx.editor.getText();
-
-		let ttyHandle: fs.FileHandle | null = null;
-		try {
-			ttyHandle = await this.#openEditorTerminalHandle();
-			this.ctx.ui.suspend();
-
-			const stdio: [number | "inherit", number | "inherit", number | "inherit"] = ttyHandle
-				? [ttyHandle.fd, ttyHandle.fd, ttyHandle.fd]
-				: ["inherit", "inherit", "inherit"];
-
-			const result = await openInEditor(editorCmd, currentText, { extension: ".gjc.md", stdio });
-			if (result !== null) {
-				this.ctx.editor.setText(result);
-			}
-		} catch (error) {
-			this.ctx.showWarning(
-				`Failed to open external editor: ${error instanceof Error ? error.message : String(error)}`,
-			);
-		} finally {
-			if (ttyHandle) {
-				await ttyHandle.close();
-			}
-
-			this.ctx.ui.start();
-			this.ctx.ui.requestRender();
-		}
+		await withExternalEditor(
+			this.ctx.ui,
+			async stdio => {
+				const { editor } = this.ctx;
+				const currentText = editor.getExpandedText?.() ?? editor.getText();
+				const result = await openInEditor(editorCmd, currentText, { extension: ".gjc.md", stdio });
+				if (result !== null) editor.setText(result);
+			},
+			{
+				useTty: true,
+				onError: error =>
+					this.ctx.showWarning(
+						`External editor failed: ${error instanceof Error ? error.message : String(error)}`,
+					),
+			},
+		);
 	}
 
 	registerExtensionShortcuts(): void {

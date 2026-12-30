@@ -89,6 +89,89 @@ function requiredEnvValue(value: WorkflowJob | WorkflowStep, key: string): strin
 
 
 describe("dev-ci Telegram daemon generation guard topology", () => {
+	test("PR preflight publishes code evidence only for direct dev PRs excluding metadata edits", async () => {
+		const job = requiredJob(await workflow(), "pr-preflight");
+		expect(job.needs).toEqual(["affected-plan", "ci-meta-tests", "affected-fast-shards"]);
+		expect(job.if).toContain("always()");
+		expect(job["continue-on-error"]).toBeUndefined();
+		const evaluate = (expression: string) => {
+			const source = expression.trim().replace(/^\$\{\{\s*|\s*\}\}$/g, "");
+			return new Function("github", "always", `return (${source});`);
+		};
+		const enabled = evaluate(job.if ?? "false");
+		const context = evaluate(job.name);
+		for (const [event_name, base_ref, action, changes, expected] of [
+			["pull_request", "dev", "opened", {}, true],
+			["pull_request", "dev", "synchronize", {}, true],
+			["pull_request", "dev", "edited", { body: {} }, false],
+			["pull_request", "dev", "edited", { title: {} }, false],
+			["pull_request", "dev", "edited", { title: {}, base: {} }, true],
+			["pull_request", "dev", "edited", {}, true],
+			["pull_request", "lower", "synchronize", {}, false],
+			["pull_request", "", "opened", {}, false],
+			["push", "dev", "", {}, false],
+			["workflow_dispatch", "", "", {}, false],
+		] as const) {
+			const github = { event_name, base_ref, event: { action, changes } };
+			expect({ github, enabled: enabled(github, () => true), name: context(github) }).toEqual({
+				github,
+				enabled: expected,
+				name: expected ? "Dev PR preflight" : "Not code evidence - preflight skipped",
+			});
+		}
+	});
+
+	test("PR preflight requires exact plan identity, successful meta tests and consistent fast shard results", async () => {
+		const check = namedStep(requiredJob(await workflow(), "pr-preflight"), "Check PR preflight");
+		expect(check.shell).toBe("bash");
+		expect(check.if).toBeUndefined();
+		expect(check["continue-on-error"]).toBeUndefined();
+		expect(requiredEnv(check)).toMatchObject({
+			PLAN_RESULT: "${{ needs.affected-plan.result }}",
+			META_RESULT: "${{ needs.ci-meta-tests.result }}",
+			FAST_RESULT: "${{ needs.affected-fast-shards.result }}",
+			HAS_FAST: "${{ needs.affected-plan.outputs.has_fast_tasks }}",
+			FAST_MATRIX: "${{ needs.affected-plan.outputs.matrix_fast }}",
+			PLAN_SHA: "${{ needs.affected-plan.outputs.plan_source_sha }}",
+			HEAD_SHA: "${{ github.event.pull_request.head.sha }}",
+			PLAN_DIGEST: "${{ needs.affected-plan.outputs.plan_digest }}",
+		});
+		const run = check.run;
+		if (!run) throw new Error("Missing PR preflight script");
+		const sha = "a".repeat(40);
+		const fast = JSON.stringify({ include: [{ key: "fast-0" }] });
+		const empty = JSON.stringify({ include: [] });
+		const valid = {
+			PLAN_RESULT: "success", META_RESULT: "success", FAST_RESULT: "success", HAS_FAST: "true",
+			FAST_MATRIX: fast, PLAN_SHA: sha, HEAD_SHA: sha, PLAN_DIGEST: "b".repeat(64),
+		};
+		const assertResult = async (changes: Partial<typeof valid>, passed: boolean) => {
+			const execution = await $`bash -eo pipefail -c ${run}`.env({ ...process.env, ...valid, ...changes }).quiet().nothrow();
+			expect({ changes, passed: execution.exitCode === 0 }).toEqual({ changes, passed });
+		};
+		for (const key of ["PLAN_RESULT", "META_RESULT"]) {
+			for (const result of ["failure", "cancelled", "skipped", ""]) await assertResult({ [key]: result }, false);
+		}
+		for (const invalid of ["", sha.slice(1), `${sha}a`, "z".repeat(40)]) {
+			await assertResult({ PLAN_SHA: invalid, HEAD_SHA: invalid }, false);
+		}
+		await assertResult({ PLAN_SHA: "" }, false);
+		await assertResult({ HEAD_SHA: "" }, false);
+		await assertResult({ PLAN_SHA: "c".repeat(40) }, false);
+		for (const PLAN_DIGEST of ["", "b".repeat(63), "b".repeat(65), "z".repeat(64)]) await assertResult({ PLAN_DIGEST }, false);
+		for (const HAS_FAST of ["true", "false"]) {
+			const expected = HAS_FAST === "true" ? "success" : "skipped";
+			const FAST_MATRIX = HAS_FAST === "true" ? fast : empty;
+			for (const FAST_RESULT of ["success", "skipped", "cancelled", "failure", ""]) {
+				await assertResult({ HAS_FAST, FAST_MATRIX, FAST_RESULT }, FAST_RESULT === expected);
+			}
+			for (const invalid of ["", "{", "{}", '{"include":"x"}', HAS_FAST === "true" ? empty : fast]) {
+				await assertResult({ HAS_FAST, FAST_MATRIX: invalid, FAST_RESULT: expected }, false);
+			}
+			for (const invalid of ["", "unknown"]) await assertResult({ HAS_FAST: invalid, FAST_MATRIX, FAST_RESULT: expected }, false);
+		}
+	});
+
 	test("integration gate rejects every non-success dependency and separates stack evidence", async () => {
 		const gate = requiredJob(await workflow(), "integration-gate");
 		expect(gate.needs).toEqual(["resolve-effective-base", "affected", "gjc-state-gates", "virtual-integration"]);
@@ -117,7 +200,9 @@ describe("dev-ci Telegram daemon generation guard topology", () => {
 			expect(new Function("github", `return (${source});`)(github)).toBe(expected);
 		}
 		const summary = namedStep(gate, "Record validation snapshot");
-		expect(summary.env?.DEV_SHA).toBe("${{ needs.resolve-effective-base.outputs.effective_base_sha }}");
+		expect(summary.env?.PLAN_BASE).toBe("${{ needs.resolve-effective-base.outputs.effective_base_sha }}");
+		expect(summary.env?.DEV_SHA).toBe("${{ needs.virtual-integration.outputs.merge_base_sha }}");
+		expect(summary.env?.MERGE_TREE).toBe("${{ needs.virtual-integration.outputs.merge_tree_sha }}");
 		expect(summary.env?.TARGET_SHA).toBe("${{ github.event.pull_request.base.sha }}");
 		expect(summary.env?.HEAD_SHA).toBe("${{ github.event.pull_request.head.sha }}");
 		expect(summary.run).toContain("not a current-dev guarantee");
@@ -167,6 +252,7 @@ describe("dev-ci Telegram daemon generation guard topology", () => {
 			{ name: "stacked PR target edit", event: "pull_request", action: "edited", changes: { base }, skip: false },
 			{ name: "validation rerun of a superseded head", event: "pull_request", action: "synchronize", changes: {}, skip: false, runAttempt: 2 },
 			{ name: "branch push", event: "push", action: "", changes: {}, skip: false },
+			{ name: "old push rerun", event: "push", action: "", changes: {}, skip: false, runAttempt: 2 },
 			{ name: "head-only dispatch", event: "workflow_dispatch", action: "", changes: {}, skip: false, headSha: "b".repeat(40) },
 			{ name: "ordinary dispatch", event: "workflow_dispatch", action: "", changes: {}, skip: false, headSha: "" },
 		]) {
@@ -196,10 +282,10 @@ describe("dev-ci Telegram daemon generation guard topology", () => {
 				);
 			};
 			const runAttempt = "runAttempt" in scenario ? (scenario.runAttempt ?? 1) : 1;
-			const expectedGroup = headOnlyDispatch
+			const expectedGroup = scenario.event === "workflow_dispatch"
 				? "dev-ci-dispatch-34300623114"
-				: scenario.event !== "pull_request"
-					? "Dev CI-refs/pull/5367/merge"
+				: scenario.event === "push"
+					? runAttempt > 1 ? "dev-ci-push-rerun-34300623114" : "dev-ci-push-cumulative"
 					: runAttempt > 1
 						? `dev-ci-pr-5367-rerun-34300623114-${runAttempt}`
 						: scenario.skip
@@ -264,6 +350,7 @@ describe("dev-ci Telegram daemon generation guard topology", () => {
 			"affected-shards",
 			"affected-fast-shards",
 			"ci-meta-tests",
+			"virtual-integration",
 			"native-build",
 			"gjc-state-gates-relevance",
 			"gjc-state-gates-matrix",
@@ -273,6 +360,33 @@ describe("dev-ci Telegram daemon generation guard topology", () => {
 			expect(requiredEnvValue(guard, "PR_NUMBER")).toBe("${{ github.event.pull_request.number }}");
 			expect(requiredEnvValue(guard, "CI_DEV_SOURCE_SHA")).toBe("${{ github.event.pull_request.head.sha || github.sha }}");
 			expect(guard.run).toContain("scripts/ci-pr-supersession-guard.ts");
+		}
+	});
+	test("Linux shards build node-pty with setup-node headers and propagate install failures", async () => {
+		const d = await workflow();
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "ci headers-"));
+		tempDirs.push(root);
+		const env = { ...process.env, NODE_ROOT: root };
+		const probe = `
+node() { printf '%s\\n' "$NODE_ROOT"; }
+bun() { printf '%s\\n' "$npm_package_config_node_gyp_nodedir" "$*"; return 42; }
+`;
+		const header = path.join(root, "include/node/node.h");
+		for (const id of ["affected-shards", "affected-fast-shards", "gjc-state-gates-matrix"]) {
+			const job = requiredJob(d, id);
+			const install = namedStep(job, "Install with setup-node headers");
+			const prior = job.steps.slice(0, job.steps.indexOf(install));
+			expect(prior.some(step => step.uses?.startsWith("actions/setup-node@"))).toBe(true);
+			if (!install.run) throw new Error(`Missing install command in ${id}`);
+			const execute = () => $`bash -e -c ${probe + install.run}`.env(env).quiet().nothrow();
+			const missing = await execute();
+			expect(missing.exitCode).not.toBe(0);
+			expect(missing.text()).toBe("");
+			await Bun.write(header, "");
+			const result = await execute();
+			expect(result.text()).toBe(`${root}\ninstall --frozen-lockfile\n`);
+			expect(result.exitCode).toBe(42);
+			await fs.unlink(header);
 		}
 	});
 	test("affected shard jobs run deterministic batches and upload exact key receipts", async () => {
@@ -427,19 +541,21 @@ describe("dev-ci Telegram daemon generation guard topology", () => {
 		expect(requiredEnvValue(guard, "GITHUB_HEAD_SHA")).toContain("github.event.pull_request.head.sha");
 		expect(requiredEnvValue(guard, "GITHUB_HEAD_SHA")).toContain("github.sha");
 
-		const baseExpression = "${{ (github.event_name == 'pull_request' && needs.resolve-effective-base.outputs.effective_base_sha) || (github.event_name == 'workflow_dispatch' && inputs.base_sha) || github.event.before }}";
+		const baseExpression = "${{ (github.event_name == 'workflow_dispatch' && inputs.base_sha) || needs.resolve-effective-base.outputs.effective_base_sha }}";
 		// All consumers of the affected plan use the identical event-specific base
 		// expression. In particular, dispatch cannot plan/shard one range while the
 		// daemon guard validates another.
 		expect(requiredEnvValue(guard, "GITHUB_BASE_SHA")).toBe(baseExpression);
 		expect(requiredEnvValue(plan, "GITHUB_BASE_SHA")).toBe(baseExpression);
-		expect(requiredEnvValue(plan, "CI_DEV_TARGET_BASE_SHA")).toBe("${{ github.event.pull_request.base.sha }}");
-		for (const name of ["gjc-state-gates-relevance", "gjc-state-gates-matrix"]) {
-			expect(requiredEnvValue(requiredJob(d, name), "CI_DEV_TARGET_BASE_SHA")).toBe("${{ github.event.pull_request.base.sha }}");
+		for (const name of ["affected-plan", "gjc-state-gates-relevance", "gjc-state-gates-matrix"]) {
+			const job = requiredJob(d, name);
+			expect(requiredEnvValue(job, "GITHUB_BASE_SHA")).toBe(baseExpression);
+			expect(requiredEnvValue(job, "CI_DEV_TARGET_BASE_SHA")).toBe("${{ github.event.pull_request.base.sha || github.event.before }}");
 		}
-		const shard = requiredJob(d, "affected-shards");
-		const shardRun = namedStep(shard, "Run affected task shard");
-		expect(requiredEnvValue(shardRun, "GITHUB_BASE_SHA")).toBe(baseExpression);
+		for (const name of ["affected-shards", "affected-fast-shards"]) {
+			const shardRun = namedStep(requiredJob(d, name), "Run affected task shard");
+			expect(requiredEnvValue(shardRun, "GITHUB_BASE_SHA")).toBe(baseExpression);
+		}
 
 		const authorityFetch = namedStep(guard, "Fetch and prove authoritative guard revisions").run;
 		expect(authorityFetch).toContain('workflow_dispatch)');
@@ -449,31 +565,41 @@ describe("dev-ci Telegram daemon generation guard topology", () => {
 		// PR authority remains pinned to the immutable queued event object, not a
 		// mutable base branch ref.
 		expect(authorityFetch).toContain('pull_request)');
-		expect(authorityFetch).toContain('guard-base "${GITHUB_BASE_SHA}"');
-		expect(checkoutStep(guard.steps).with?.["fetch-depth"]).toBe(0);
-		expect(authorityFetch).not.toContain("--depth");
+		expect(authorityFetch).toContain('git fetch --no-tags --depth=1 guard-base "${GITHUB_BASE_SHA}"');
+		expect(authorityFetch).toContain(
+			'git fetch --no-tags --depth=1 guard-base "refs/heads/${BASE_REF}:refs/remotes/guard-base/${BASE_REF}"',
+		);
+		expect(authorityFetch).toContain(
+			'git fetch --no-tags --depth=1 guard-head "refs/heads/${HEAD_REF}:refs/remotes/guard-head/${HEAD_REF}"',
+		);
+		// A push keeps the shallow event-head boundary so fetching the live head ref
+		// transfers only the descendant delta needed for its ancestry proof.
+		expect(authorityFetch).toContain(
+			'git fetch --no-tags guard-head "refs/heads/${HEAD_REF}:refs/remotes/guard-head/${HEAD_REF}"',
+		);
+		expect(authorityFetch).not.toContain("+refs/heads/*");
+		expect(authorityFetch).not.toContain("+refs/tags/*");
+		expect(checkoutStep(guard.steps).with?.["fetch-depth"]).toBe(1);
 	});
 	test("binds stable virtual integration admission to an authoritative terminal-green base", async () => {
 		const d = await workflow();
 		const virtual = requiredJob(d, "virtual-integration");
-		expect(virtual.needs).toEqual(["affected-plan", "affected", "native-build"]);
+		expect(virtual.needs).toEqual(["resolve-effective-base", "affected-plan", "affected", "native-build"]);
 		expect(virtual.if).toBe("${{ always() && ((github.event_name == 'pull_request' && needs.affected.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.head_sha != '')) }}");
 		expect(requiredEnvValue(virtual, "CI_VI_HEAD_SHA")).toBe("${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || inputs.head_sha }}");
-		expect(requiredEnvValue(virtual, "CI_VI_REQUIRED")).toBe("${{ github.event_name == 'workflow_dispatch' && 'true' || needs.affected-plan.outputs.has_risk_canaries }}");
-		// The base is no longer pinned to the stale event base at the job level;
-		// it is selected per-step from the authoritative terminal-green dev push.
+		expect(requiredEnvValue(virtual, "CI_VI_PLAN_BASE_SHA")).toBe("${{ needs.resolve-effective-base.outputs.effective_base_sha }}");
+		expect(requiredEnvValue(virtual, "CI_VI_TARGET_BASE_SHA")).toBe("${{ github.event.pull_request.base.sha }}");
+		expect(namedStep(virtual, "Validate virtual integration evidence").if).toBeUndefined();
+		expect(namedStep(virtual, "Run risk-selected canaries in the materialized merge").if).toBe("${{ steps.validate.outputs.has_canaries == 'true' }}");
 		expect(virtual.env).not.toHaveProperty("CI_VI_BASE_SHA");
 		const source = await Bun.file(".github/workflows/dev-ci.yml").text();
-		// Every candidate must serialize: each one selects a dev base and materializes
-		// a merge, so concurrent runs could validate incompatible integration states.
-		// The serial lane retains pending candidates using GitHub.com's max queue.
-		expect(source).toContain("group: dev-ci-virtual-integration\n      cancel-in-progress: false");
+		// Only the workflow's PR-specific supersession group should serialize snapshots.
+		expect(virtual.concurrency).toBeUndefined();
 		expect(d.concurrency?.group).not.toContain("'dev-ci-virtual-integration'");
 		expect(source).toContain("format('dev-ci-dispatch-{0}', github.run_id)");
-		expect(source.match(/^\s+queue: max$/gm)).toHaveLength(1);
 		expect(d.concurrency).not.toHaveProperty("queue");
 		expect(source).toContain("Select authoritative terminal-green dev base");
-		expect(source).toContain("bun scripts/ci-virtual-integration.ts --select-base");
+		expect(namedStep(virtual, "Select authoritative terminal-green dev base").run).toContain('bun "$CI_VI_VALIDATOR" --select-base');
 		expect(source).toContain("CI_VI_BASE_SHA: ${{ steps.green-dev.outputs.base_sha }}");
 		expect(source).toContain("No authoritative terminal-green dev base selected");
 		expect(source).toContain("Provision pinned Rust toolchain for canary native build");
@@ -595,17 +721,63 @@ describe("dev-ci Telegram daemon generation guard topology", () => {
 		expect(matrixVerify.run).toContain("pi_natives.linux-x64-baseline.node");
 		expect(matrixVerify.run).toContain("pi_natives.linux-x64-modern.node");
 	});
-	test("virtual integration serializes every merge candidate without cancellation", async () => {
-		const d = await workflow();
-		const virtual = requiredJob(d, "virtual-integration");
-		const raw = virtual.concurrency;
-		expect(raw).toBeDefined();
-		expect(raw!.group).toBe("dev-ci-virtual-integration");
-		expect(raw!["cancel-in-progress"]).toBe(false);
-		// queue: max retains up to 100 pending candidates and requires cancellation
-		// to remain disabled; it does not increase concurrent execution.
-		expect(raw!.queue).toBe("max");
-		expect(Object.keys(raw!).sort()).toEqual(["cancel-in-progress", "group", "queue"]);
+	test("dispatch validates a head without a validator using the pinned workflow revision", async () => {
+		const virtual = requiredJob(await workflow(), "virtual-integration");
+		const policy = namedStep(virtual, "Pin dispatch validator to workflow revision");
+		expect(policy.if).toBe("${{ github.event_name == 'workflow_dispatch' }}");
+		expect(policy.env?.POLICY_SHA).toBe("${{ github.workflow_sha }}");
+		const { root, served, shas } = await stackedRepository();
+		const work = path.join(root, "work");
+		for (const name of ["ci-virtual-integration.ts", "ci-risk-canary-manifest.ts"]) {
+			await Bun.write(path.join(work, "scripts", name), Bun.file(path.join(import.meta.dir, name)));
+		}
+		await $`git add scripts`.cwd(work).quiet();
+		await $`git -c user.name=ci -c user.email=ci@example.invalid -c commit.gpgsign=false commit -qm policy`.cwd(work).quiet();
+		const policySha = (await $`git rev-parse HEAD`.cwd(work).quiet()).text().trim();
+		await $`git push -q ${served} HEAD:refs/heads/policy`.cwd(work).quiet();
+		await $`git remote add origin ${served}`.cwd(work).quiet();
+		await $`git checkout -q --detach ${shas.devTip}`.cwd(work).quiet();
+		await $`git update-ref refs/remotes/origin/ci-virtual-base ${shas.base}`.cwd(work).quiet();
+		const env = {
+			...process.env, GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_ENV: path.join(root, "env"),
+			GITHUB_OUTPUT: path.join(root, "output"), RUNNER_TEMP: root, POLICY_SHA: policySha,
+			CI_VI_HEAD_SHA: shas.devTip, CI_VI_BASE_SHA: shas.base, CI_VI_MERGE_BASE_SHA: shas.base,
+			CI_VI_BASE_RUN_ID: "42", CI_VI_BASE_CONCLUSION: "success", CI_VI_BASE_SHA_OVERRIDE: shas.base,
+		};
+		if (!policy.run) throw new Error("Missing dispatch policy step");
+		await $`bash -c ${policy.run}`.cwd(work).env(env).quiet();
+		const validator = (await Bun.file(env.GITHUB_ENV).text()).trim().replace(/^CI_VI_VALIDATOR=/, "");
+		const validate = namedStep(virtual, "Validate virtual integration evidence").run;
+		if (!validate) throw new Error("Missing validation step");
+		await $`bash -c ${validate}`.cwd(work).env({ ...env, CI_VI_VALIDATOR: validator }).quiet();
+		const tree = (await $`git rev-parse 'HEAD^{tree}'`.cwd(work).quiet()).text().trim();
+		expect(await Bun.file(env.GITHUB_OUTPUT).text()).toBe(`has_canaries=false\nmerge_tree_sha=${tree}\nreuse_native=true\n`);
+		expect(await Bun.file(path.join(work, ".ci-virtual-integration.json")).json()).toMatchObject({ headSha: shas.devTip, baseSha: shas.base });
+	});
+
+	test("snapshot selection rejects missing outputs and reuses only compatible Linux builds", async () => {
+		const job = requiredJob(await workflow(), "virtual-integration");
+		const run = namedStep(job, "Check merge evidence and select native inputs").run;
+		if (!run) throw new Error("Missing snapshot output guard");
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "vi-native-"));
+		tempDirs.push(dir);
+		const file = path.join(dir, "env");
+		for (const [reuse, linux, hasCanaries, success, prebuilt] of [
+			["true", "true", "true", true, true],
+			["false", "true", "true", true, false],
+			["true", "false", "true", true, false],
+			["false", "false", "false", true, false],
+			["", "true", "true", false, false],
+			["true", "true", "", false, false],
+		] as const) {
+			await Bun.write(file, "");
+			const result = await $`bash -c ${run}`.env({
+				...process.env, GITHUB_ENV: file, MERGE_TREE: "a".repeat(40), HAS_CANARIES: hasCanaries,
+				REUSE_NATIVE: reuse, HAS_LINUX_BUILD: linux,
+			}).quiet().nothrow();
+			expect(result.exitCode === 0).toBe(success);
+			expect(await Bun.file(file).text()).toBe(prebuilt ? "CI_VI_PREBUILT_NATIVE_DIR=packages/natives/native\n" : "");
+		}
 	});
 	test("dispatch workflow admission cannot deadlock its virtual integration job", async () => {
 		const source = await Bun.file(".github/workflows/dev-ci.yml").text();
@@ -801,7 +973,7 @@ afterEach(async () => {
  * `upperWithBoth` contains both; `conflictHead` contains the target but conflicts
  * with dev on shared.txt; `unrelatedDev` is an unrelated root history.
  */
-async function stackedRepository(): Promise<{
+async function stackedRepository(options: { commitDate?: string } = {}): Promise<{
 	root: string;
 	served: string;
 	shas: Record<string, string>;
@@ -810,8 +982,14 @@ async function stackedRepository(): Promise<{
 	tempDirs.push(root);
 	const work = path.join(root, "work");
 	await fs.mkdir(work);
+	const dateEnv = options.commitDate
+		? { GIT_AUTHOR_DATE: options.commitDate, GIT_COMMITTER_DATE: options.commitDate }
+		: {};
 	const git = (...args: string[]) =>
-		$`git -c user.name=ci -c user.email=ci@example.invalid -c commit.gpgsign=false ${args}`.cwd(work).quiet();
+		$`git -c user.name=ci -c user.email=ci@example.invalid -c commit.gpgsign=false ${args}`
+			.cwd(work)
+			.env({ ...process.env, ...dateEnv })
+			.quiet();
 	const commit = async (files: Record<string, string>, message: string): Promise<string> => {
 		for (const [file, content] of Object.entries(files)) await Bun.write(path.join(work, file), content);
 		await git("add", "-A");
@@ -964,6 +1142,223 @@ async function resolve(
 	return { exitCode: result.exitCode, output: await Bun.file(outputFile).text(), log: `${result.stdout}${result.stderr}` };
 }
 
+describe("dev-ci Telegram daemon generation fetch authority", () => {
+	test("shallow exact-revision fetches preserve push ancestry and PR/dispatch authority without all-ref history", async () => {
+		const job = requiredJob(await workflow(), "telegram-daemon-generation");
+		const authority = namedStep(job, "Fetch and prove authoritative guard revisions").run;
+		if (!authority) throw new Error("Missing guard authority fetch script");
+
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "dev-ci-guard-fetch-"));
+		tempDirs.push(root);
+		const work = path.join(root, "work");
+		await fs.mkdir(work);
+		const git = (cwd: string, ...args: string[]) =>
+			$`git -c user.name=ci -c user.email=ci@example.invalid -c commit.gpgsign=false ${args}`.cwd(cwd).quiet();
+		const commit = async (file: string, message: string) => {
+			await Bun.write(path.join(work, file), `${message}\n`);
+			await git(work, "add", "-A");
+			await git(work, "commit", "-q", "-m", message);
+			return (await git(work, "rev-parse", "HEAD")).text().trim();
+		};
+		await git(work, "init", "-q", "-b", "dev");
+		const rootCommit = await commit("root.txt", "root");
+		const base = await commit("base.txt", "base");
+		const eventHead = await commit("event.txt", "event");
+		const descendant = await commit("descendant.txt", "descendant");
+		await git(work, "checkout", "-q", "-b", "feature", eventHead);
+		await git(work, "checkout", "-q", "-b", "release", base);
+		await git(work, "checkout", "-q", "-b", "other", rootCommit);
+		const unrelated = await commit("other.txt", "other");
+		await git(work, "tag", "unrelated-tag", unrelated);
+		await git(work, "checkout", "-q", "dev");
+
+		const githubRoot = path.join(root, "github");
+		const servedDir = path.join(githubRoot, "owner");
+		await fs.mkdir(servedDir, { recursive: true });
+		const served = path.join(servedDir, "repo.git");
+		await $`git clone -q --bare ${work} ${served}`.quiet();
+		await $`git -C ${served} config uploadpack.allowAnySHA1InWant true`.quiet();
+
+		let clients = 0;
+		const checkoutHead = async (head: string) => {
+			const client = path.join(root, `client-${++clients}`);
+			await fs.mkdir(client);
+			await git(client, "init", "-q");
+			await git(client, "config", "--local", `url.file://${githubRoot}/.insteadOf`, "https://github.com/");
+			await git(client, "fetch", "-q", "--no-tags", "--depth=1", served, head);
+			await git(client, "checkout", "-q", "--detach", "FETCH_HEAD");
+			return client;
+		};
+		const runFetch = async (eventName: string, head: string, extraEnv: Record<string, string>) => {
+			const client = await checkoutHead(head);
+			const envFile = path.join(client, "github-env");
+			await Bun.write(envFile, "");
+			const result = await $`bash -e -c ${authority}`.cwd(client).env({
+				...process.env,
+				GITHUB_ENV: envFile,
+				GUARD_EVENT_NAME: eventName,
+				GITHUB_HEAD_SHA: head,
+				GITHUB_BASE_SHA: base,
+				BASE_REPOSITORY: "owner/repo",
+				HEAD_REPOSITORY: "owner/repo",
+				GUARD_REPOSITORY: "owner/repo",
+				HEAD_REF: "feature",
+				BASE_REF: "release",
+				...extraEnv,
+			}).quiet().nothrow();
+			const lines = (await Bun.file(envFile).text()).split("\n").filter(Boolean);
+			const values = Object.fromEntries(
+				lines.map(line => {
+					const separator = line.indexOf("=");
+					return [line.slice(0, separator), line.slice(separator + 1)] as const;
+				}),
+			);
+			return { client, status: result.exitCode, output: `${result.stdout}${result.stderr}`, values };
+		};
+		const refs = async (client: string) => {
+			const output = (await git(client, "for-each-ref", "--format=%(refname)", "refs/remotes/guard-head", "refs/tags"))
+				.text()
+				.trim();
+			return output ? output.split("\n").sort() : [];
+		};
+		const objectExists = async (client: string, sha: string) =>
+			(await git(client, "cat-file", "-e", `${sha}^{commit}`).nothrow()).exitCode === 0;
+
+		const pullRequest = await runFetch("pull_request", eventHead, { HEAD_REF: "feature", BASE_REF: "dev" });
+		expect(pullRequest.status).toBe(0);
+		expect(pullRequest.values).toMatchObject({
+			GUARD_CHECKED_OUT_HEAD: eventHead,
+			GUARD_HEAD_REF_SHA: eventHead,
+			GUARD_HEAD_REF_DESCENDS_FROM_EVENT_HEAD: "",
+			GUARD_BASE_OBJECT_SHA: base,
+			GUARD_BASE_REF_SHA: "",
+		});
+		expect(await refs(pullRequest.client)).toEqual(["refs/remotes/guard-head/feature"]);
+		expect((await git(pullRequest.client, "rev-parse", "--is-shallow-repository")).text().trim()).toBe("true");
+		expect(await objectExists(pullRequest.client, rootCommit)).toBe(false);
+		expect(await objectExists(pullRequest.client, unrelated)).toBe(false);
+
+		const movedPullRequest = await runFetch("pull_request", eventHead, { HEAD_REF: "dev", BASE_REF: "dev" });
+		expect(movedPullRequest.status).toBe(0);
+		expect(movedPullRequest.values.GUARD_HEAD_REF_SHA).toBe(descendant);
+		expect(movedPullRequest.values.GUARD_HEAD_REF_SHA).not.toBe(eventHead);
+
+		const dispatch = await runFetch("workflow_dispatch", eventHead, { HEAD_REF: "feature", BASE_REF: "release" });
+		expect(dispatch.status).toBe(0);
+		expect(dispatch.values).toMatchObject({
+			GUARD_CHECKED_OUT_HEAD: eventHead,
+			GUARD_HEAD_REF_SHA: eventHead,
+			GUARD_HEAD_REF_DESCENDS_FROM_EVENT_HEAD: "",
+			GUARD_BASE_OBJECT_SHA: base,
+			GUARD_BASE_REF_SHA: base,
+		});
+
+		const movedDispatch = await runFetch("workflow_dispatch", eventHead, { HEAD_REF: "feature", BASE_REF: "dev" });
+		expect(movedDispatch.status).not.toBe(0);
+		expect(movedDispatch.output).toContain(`Dispatch base ref dev resolves to ${descendant}, not ${base}`);
+		expect(movedDispatch.values).toEqual({});
+
+		const push = await runFetch("push", eventHead, { HEAD_REF: "dev", BASE_REF: "dev" });
+		expect(push.status).toBe(0);
+		expect(push.values).toMatchObject({
+			GUARD_CHECKED_OUT_HEAD: eventHead,
+			GUARD_HEAD_REF_SHA: descendant,
+			GUARD_HEAD_REF_DESCENDS_FROM_EVENT_HEAD: "true",
+			GUARD_BASE_OBJECT_SHA: base,
+			GUARD_BASE_REF_SHA: "",
+		});
+		expect(await refs(push.client)).toEqual(["refs/remotes/guard-head/dev"]);
+		expect((await git(push.client, "rev-parse", "--is-shallow-repository")).text().trim()).toBe("true");
+		expect(await objectExists(push.client, rootCommit)).toBe(false);
+		expect(await objectExists(push.client, unrelated)).toBe(false);
+
+		const divergedPush = await runFetch("push", eventHead, { HEAD_REF: "other", BASE_REF: "dev" });
+		expect(divergedPush.status).not.toBe(0);
+		expect(divergedPush.output).toContain("does not descend from immutable event head");
+		expect(divergedPush.values).toEqual({});
+	});
+});
+
+describe("dev-ci Telegram generation on coalesced pushes", () => {
+	test("a bump since green cannot cover a second protected change since the previous dev tip", async () => {
+		const job = requiredJob(await workflow(), "telegram-daemon-generation");
+		const step = namedStep(job, "Verify generation against previous dev tip");
+		expect(step.if).toBe("${{ github.event_name == 'push' && github.event.before != needs.resolve-effective-base.outputs.effective_base_sha }}");
+		expect(step.env?.PREVIOUS_TIP).toBe("${{ github.event.before }}");
+		expect(step["continue-on-error"]).toBeUndefined();
+		if (!step.run) throw new Error("Missing previous dev tip generation check");
+		expect(step.run).toContain('git fetch --no-tags --depth=1 guard-base "$PREVIOUS_TIP"');
+
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "dev-ci-generation-"));
+		tempDirs.push(root);
+		const git = (...args: string[]) =>
+			$`git -c user.name=ci -c user.email=ci@example.invalid -c commit.gpgsign=false ${args}`.cwd(root).quiet();
+		await git("init", "-q", "-b", "dev");
+		const protectedFile = "packages/coding-agent/src/sdk/bus/telegram-daemon.ts";
+		const commit = async (revision: string, generation: number) => {
+			await Bun.write(path.join(root, protectedFile), `export const behavior = "${revision}";\n`);
+			await Bun.write(path.join(root, "generation"), `${generation}\n`);
+			await git("add", "-A");
+			await git("commit", "-q", "-m", revision);
+			return (await git("rev-parse", "HEAD")).text().trim();
+		};
+		const green = await commit("G", 10);
+		const previous = await commit("P", 11);
+		const head = await commit("H", 11);
+		const served = path.join(root, "served.git");
+		await $`git clone -q --bare ${root} ${served}`.quiet();
+		await $`git -C ${served} config uploadpack.allowAnySHA1InWant true`.quiet();
+		const client = path.join(root, "shallow");
+		await $`git clone -q --no-local --depth=1 --no-tags --origin guard-base ${served} ${client}`.quiet();
+		await $`git -C ${client} fetch -q --depth=1 --no-tags guard-base ${green}`.quiet();
+		expect((await $`git -C ${client} cat-file -e ${previous}`.quiet().nothrow()).exitCode).not.toBe(0);
+
+		const bun = path.join(root, "bun");
+		await Bun.write(
+			bun,
+			`#!/bin/bash
+set -eu
+[[ "$GITHUB_BASE_SHA" == "$EXPECTED_BASE" && "$GUARD_BASE_OBJECT_SHA" == "$EXPECTED_BASE" ]]
+[[ "$GITHUB_HEAD_SHA" == "$(git rev-parse HEAD)" ]]
+echo "$*" >> calls
+if [[ "\${2:-}" == --check-authority ]]; then exit "$AUTHORITY_STATUS"; fi
+[[ "$(git diff --name-only "$GITHUB_BASE_SHA" "$GITHUB_HEAD_SHA" -- ${protectedFile})" == "${protectedFile}" ]]
+base=$(git show "$GITHUB_BASE_SHA:generation")
+head=$(git show "$GITHUB_HEAD_SHA:generation")
+[[ "$head" -gt "$base" ]] || exit 42
+`,
+		);
+		await fs.chmod(bun, 0o755);
+		const check = async (script: string, expectedBase: string, authorityStatus = 0) => {
+			const calls = path.join(client, "calls");
+			await Bun.write(calls, "");
+			const result = await $`bash -e -c ${script}`
+				.cwd(client)
+				.env({
+					...process.env,
+					PATH: `${root}:${process.env.PATH}`,
+					GITHUB_HEAD_SHA: head,
+					GITHUB_BASE_SHA: green,
+					GUARD_BASE_OBJECT_SHA: green,
+					PREVIOUS_TIP: previous,
+					EXPECTED_BASE: expectedBase,
+					AUTHORITY_STATUS: String(authorityStatus),
+				})
+				.quiet()
+				.nothrow();
+			return { status: result.exitCode, calls: (await Bun.file(calls).text()).trim().split("\n") };
+		};
+		const guard = "scripts/telegram-daemon-generation-guard.ts";
+		const authority = `${guard} --check-authority`;
+		const baseline = job.steps
+			.filter(candidate => candidate.run?.startsWith(`bun ${guard}`))
+			.map(candidate => candidate.run);
+		expect(await check(baseline.join("\n"), green)).toEqual({ status: 0, calls: [authority, guard] });
+		expect(await check(step.run, previous)).toEqual({ status: 42, calls: [authority, guard] });
+		expect(await check(step.run, previous, 43)).toEqual({ status: 43, calls: [authority] });
+	});
+});
+
 describe("dev-ci resolve-effective-base", () => {
 	test("pins a cleanly advanced dev stack to its common ancestor with full parent and child paths", async () => {
 		const { root, shas } = await stackedRepository();
@@ -1046,15 +1441,20 @@ describe("dev-ci resolve-effective-base", () => {
 	});
 
 	test("rejects a stacked head that conflicts with the pinned dev tip", async () => {
-		const { root, shas } = await stackedRepository();
+		const { root, shas } = await stackedRepository({ commitDate: "2026-12-23T20:38:45Z" });
+		const markerBlob = "1b392f6ec5363516f2bf816cf36e11885bf4fa66";
+		expect(shas.devTip).toBe("bb60f7c64d90065fad249621e2cf089587a0f853");
+		expect(shas.conflictHead).toBe("d28f2f2adc63f96280f1a48de38abc2040181fe7");
 		const result = await resolve(root, {
 			PR_BASE_REF: "lower",
 			PR_BASE_SHA: shas.lowerTip,
 			PR_HEAD_SHA: shas.conflictHead,
+			extraEnv: { GIT_TRACE_PACKET: "1" },
 		});
 		expect(result.exitCode).toBe(1);
 		expect(result.output).toBe("");
 		expect(result.log).toContain(`conflicts with current dev ${shas.devTip} at common ancestor ${shas.base}`);
+		expect(result.log).not.toContain(markerBlob);
 	});
 
 	test("rejects unrelated histories without a common ancestor", async () => {
@@ -1116,7 +1516,40 @@ describe("dev-ci resolve-effective-base", () => {
 		expect(result.output).toBe(`effective_base_sha=${shas.devTip}\n`);
 	});
 
-	test("keeps non-PR events unchanged", async () => {
+	test("a coalesced push selects green through before, never a newer or unrelated successful run", async () => {
+		const { root, shas } = await stackedRepository();
+		const dir = path.join(root, "work");
+		await $`git checkout -q --detach ${shas.upperWithBoth}`.cwd(dir).quiet();
+		for (const name of ["ci-virtual-integration.ts", "ci-risk-canary-manifest.ts"]) {
+			await Bun.write(path.join(dir, "scripts", name), Bun.file(path.join(import.meta.dir, name)));
+		}
+		const gh = path.join(root, "gh");
+		await Bun.write(gh, '#!/bin/sh\nprintf "%s\\n" "$GREEN_RUNS"\n');
+		await fs.chmod(gh, 0o755);
+		const step = namedStep(requiredJob(await workflow(), "resolve-effective-base"), "Pin last green dev push through the previous tip");
+		expect(step.if).toBe("${{ github.event_name == 'push' }}");
+		expect(step.env?.CI_VI_HEAD_SHA).toBe("${{ github.event.before }}");
+		const run = step.run;
+		if (!run) throw new Error("Missing push base selection");
+		const output = path.join(root, "output");
+		const select = async (before: string, greens: string[]) => {
+			await Bun.write(output, "");
+			const result = await $`bash -c ${run}`.cwd(dir).env({
+				...process.env, PATH: `${root}:${process.env.PATH}`, GITHUB_REPOSITORY: "test/repo", GITHUB_OUTPUT: output,
+				GITHUB_SHA: shas.upperWithBoth, CI_VI_HEAD_SHA: before,
+				GREEN_RUNS: JSON.stringify({ workflow_runs: greens.map((head_sha, i) => ({ id: i + 1, conclusion: "success", head_sha })) }),
+			}).quiet().nothrow();
+			return { passed: result.exitCode === 0, output: await Bun.file(output).text() };
+		};
+		expect(await select(shas.devTip, [shas.upperWithBoth, shas.unrelatedDev, shas.base])).toEqual({
+			passed: true, output: `effective_base_sha=${shas.base}\n`,
+		});
+		expect(await collectChangedPaths(dir, [shas.base, shas.devTip], shas.upperWithBoth)).toContain("dev.txt");
+		expect(await select(shas.devTip, [])).toEqual({ passed: false, output: "" });
+		expect(await select(shas.unrelatedDev, [shas.unrelatedDev])).toEqual({ passed: false, output: "" });
+	});
+
+	test("only PR events enter the stack resolver", async () => {
 		const { root, shas } = await stackedRepository();
 		const result = await resolve(root, {
 			PR_BASE_REF: "lower",

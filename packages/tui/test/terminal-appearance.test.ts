@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+// Resolve the host addon before the Windows console tests override process.platform.
+import "@gajae-code/natives";
 import { __setReassertRawTtyForTests, ProcessTerminal } from "@gajae-code/tui/terminal";
 
 const stdinIsTtyDescriptor = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
@@ -775,6 +777,34 @@ describe("ProcessTerminal probe writes and cooked-mode tty", () => {
 		expect(events.slice(eventsBefore)).toEqual(["kernel:cooked-by-child", "kernel:raw", "probe:osc11"]);
 
 		terminal.stop();
+	});
+
+	it("reads the resized Windows console before the first resumed paint", () => {
+		vi.useFakeTimers();
+		Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+		const { terminal } = setupTerminal();
+		terminal.stop();
+		const windowSize = Object.getOwnPropertyDescriptor(process.stdout, "getWindowSize");
+		const refresh = Object.getOwnPropertyDescriptor(process.stdout, "_refreshSize");
+		let cached = [80, 24];
+		try {
+			Object.defineProperty(process.stdout, "getWindowSize", { configurable: true, value: () => cached });
+			Object.defineProperty(process.stdout, "_refreshSize", {
+				configurable: true,
+				value: () => {
+					cached = [40, 18];
+				},
+			});
+			terminal.start(
+				() => {},
+				() => {},
+			);
+			expect([terminal.columns, terminal.rows]).toEqual([40, 18]);
+		} finally {
+			terminal.stop();
+			restoreProperty(process.stdout, "getWindowSize", windowSize);
+			restoreProperty(process.stdout, "_refreshSize", refresh);
+		}
 	});
 
 	it("keeps cycling setRawMode on Windows, where console mode changes do not wait for a drain", () => {

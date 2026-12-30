@@ -22,6 +22,7 @@ import type { AcpClientPeer } from "../../src/modes/acp/acp-connection";
 import { brokerProcessIncarnation, writeBrokerDiscovery } from "../../src/sdk/broker/discovery";
 import { startFixtureBrokerWithLeaseForTest } from "../../src/sdk/broker/ensure";
 import { SessionIndex } from "../../src/sdk/broker/session-index";
+import { SESSION_INDEX_EVENT_VERSION } from "../../src/sdk/broker/state-version";
 import { buildChildEnv } from "../helpers/acp-child-env";
 import { type AcpTestClient, type AcpTestConnection, connectAcpClient } from "../helpers/acp-client";
 import {
@@ -297,6 +298,7 @@ describe("ACP startup-control provenance wire oracle", () => {
 				version: 1,
 				protocolVersion: 3,
 				packageGeneration: packageJson.version,
+				sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 				filtersSessionEnv: 1,
 				filtersEmbeddedLaunchEnv: 1,
 				exitReceipts: 1,

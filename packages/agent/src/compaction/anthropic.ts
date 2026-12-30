@@ -20,10 +20,11 @@ import {
 	type Model,
 	type SimpleStreamOptions,
 	supportsAnthropicOnDemandCompaction,
-} from "@gajae-code/ai";
+} from "@gajae-code/ai/core";
 import { getAnthropicCompactionPayload, isAnthropicCompactionBlock } from "@gajae-code/ai/utils";
 import { isRecord } from "@gajae-code/utils";
 import { type AgentTelemetry, instrumentedCompleteSimple } from "../telemetry";
+import { throwIfLocalDispatchRefusal } from "./errors";
 
 export const ANTHROPIC_NATIVE_COMPACTION_PRESERVE_KEY = "anthropicNativeCompaction";
 
@@ -150,6 +151,7 @@ export async function requestAnthropicNativeCompaction(
 		throw abortError;
 	}
 	if (response.stopReason !== "stop") {
+		throwIfLocalDispatchRefusal(response);
 		if (response.stopReason === "error" && rejectedThinkingSignature(response.errorStatus, response.errorMessage)) {
 			throw new Error(`${REJECTED_THINKING_SIGNATURE_REASON}: ${response.errorMessage}`);
 		}

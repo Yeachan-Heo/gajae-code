@@ -487,4 +487,37 @@ describe("SelectList", () => {
 		list.setFilter("");
 		expect(list.getSelectedItem()?.value).toBe("enabled");
 	});
+
+	it("clamps wheel movement at enabled boundaries while keyboard navigation still wraps", () => {
+		const list = new SelectList(
+			[
+				{ value: "one", label: "one" },
+				{ value: "blocked", label: "blocked", disabled: true },
+				{ value: "two", label: "two" },
+				{ value: "three", label: "three" },
+			],
+			5,
+			testTheme,
+		);
+		const changed: string[] = [];
+		list.onSelectionChange = item => changed.push(item.value);
+
+		expect(list.getSelectedItem()?.value).toBe("one");
+		list.moveSelectionClamped(-3);
+		expect(list.getSelectedItem()?.value).toBe("one");
+		list.moveSelectionClamped(3);
+		expect(list.getSelectedItem()?.value).toBe("three");
+		list.moveSelectionClamped(10);
+		expect(list.getSelectedItem()?.value).toBe("three");
+		list.moveSelectionClamped(-1);
+		expect(list.getSelectedItem()?.value).toBe("two");
+		list.moveSelectionClamped(-1);
+		expect(list.getSelectedItem()?.value).toBe("one");
+		expect(changed).toEqual(["three", "two", "one"]);
+
+		list.handleInput("\x1b[A");
+		expect(list.getSelectedItem()?.value).toBe("three");
+		list.handleInput("\x1b[B");
+		expect(list.getSelectedItem()?.value).toBe("one");
+	});
 });

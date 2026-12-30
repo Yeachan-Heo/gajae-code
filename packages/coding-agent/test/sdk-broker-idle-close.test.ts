@@ -395,6 +395,7 @@ test("a missing endpoint refuses idle close without signalling the still-running
 
 test("an idle-fenced close whose dispatch itself failed in transport is not marked as unsent", async () => {
 	const host = await fixture();
+	let failingCode = "connection_closed";
 	const control = SdkClient.prototype.control;
 	const controlSpy = spyOn(SdkClient.prototype, "control").mockImplementation(async function (
 		this: SdkClient,
@@ -402,7 +403,7 @@ test("an idle-fenced close whose dispatch itself failed in transport is not mark
 		...rest: unknown[]
 	) {
 		if (operation === "session.close")
-			throw new SdkClientError("connection_closed", "socket closed mid-request", undefined, undefined, {
+			throw new SdkClientError(failingCode, "socket failed mid-request", undefined, undefined, {
 				transport: true,
 			});
 		return await (control as (...args: unknown[]) => Promise<unknown>).call(this, operation, ...rest);
@@ -410,11 +411,20 @@ test("an idle-fenced close whose dispatch itself failed in transport is not mark
 	const kill = spyOn(process, "kill");
 	try {
 		await host.idle();
-		// The request may have reached the host before the socket dropped: no definite proof.
-		expect(await host.close()).toMatchObject({
-			ok: false,
-			error: { code: "close_refused", details: { closeDispatched: true } },
-		});
+		for (const code of [
+			"connection_closed",
+			"host_unreachable",
+			"dns_failure",
+			"network_timeout",
+			"connection_reset",
+		] as const) {
+			failingCode = code;
+			// The request may have reached the host before the socket dropped: no definite proof.
+			expect(await host.close(true, `close-${code}`)).toMatchObject({
+				ok: false,
+				error: { code: "close_refused", details: { closeDispatched: true } },
+			});
+		}
 		expect(terminatingSignals(kill)).toEqual([]);
 	} finally {
 		kill.mockRestore();

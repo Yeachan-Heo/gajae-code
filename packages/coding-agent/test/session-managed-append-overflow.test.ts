@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { isEmbeddedAppendRefused, isEmbeddedWriteUncertain } from "../src/sdk/embedding";
 import { MANAGED_ARTIFACT_MAX_FILE_BYTES } from "../src/sdk/session-readonly/inspection";
-import { ManagedSessionDescendantStore } from "../src/session/internal/managed-session-storage";
+import { ManagedReplaceError, ManagedSessionDescendantStore } from "../src/session/internal/managed-session-storage";
 import {
 	SessionAppendPersistenceError,
 	SessionManager,
@@ -396,13 +397,16 @@ describe("SessionManager managed append overflow recovery", () => {
 		try {
 			manager.appendMessage({ role: "user", content: "original", timestamp: 1 });
 			await manager.ensureOnDisk();
-			if (!manager.getSessionFile()) throw new Error("Expected managed session file");
+			const file = manager.getSessionFile();
+			if (!file) throw new Error("Expected managed session file");
 
 			// Second chain into the same near-limit condition: the append lane reports
 			// the transcript missing (ENOENT), so #appendManagedRecordsSync falls back
 			// to recreating the file from the resident entries — and that rewrite
 			// overflows the cap as well.
 			vi.spyOn(ManagedSessionDescendantStore.prototype, "appendExpectedSync").mockImplementation(() => {
+				// Lose the predecessor after the identity check but before the append.
+				fs.unlinkSync(file);
 				const missing = new Error("ENOENT: no such file or directory") as NodeJS.ErrnoException;
 				missing.code = "ENOENT";
 				throw missing;
@@ -590,5 +594,117 @@ describe("SessionManager managed append overflow recovery", () => {
 		await resumed.flush();
 		expect(await Bun.file(file).text()).toContain("resident only");
 		await resumed.close();
+	});
+
+	it("keeps Windows access denial during near-limit recovery uncommitted without blaming another writer", async () => {
+		const root = makeTempDir();
+		const cwd = path.join(root, "workspace");
+		fs.mkdirSync(cwd);
+		const manager = SessionManager.create(cwd, SessionManager.managedDestination(cwd, path.join(root, "agent")));
+		const session = { sessionManager: manager };
+		const first = manager.appendMessage({ role: "user", content: "original", timestamp: 1 });
+		await manager.ensureOnDisk();
+		await manager.flush();
+		const file = manager.getSessionFile()!;
+		const before = await Bun.file(file).text();
+		const failure = new ManagedReplaceError(
+			{ ok: false, code: "access_denied", windowsErrorCode: "0xC0000022" },
+			"receipt",
+			"replacement",
+		);
+		const store = ManagedSessionDescendantStore.prototype;
+		const append = vi.spyOn(store, "appendExpectedSync").mockImplementationOnce(() => {
+			throw new Error("content_too_large");
+		});
+		const replace = vi.spyOn(store, "replaceExpectedIdentitySync").mockImplementationOnce(() => {
+			throw failure;
+		});
+		try {
+			const outcome = await manager.appendMessageDurably({ role: "user", content: "second", timestamp: 2 });
+			expect(outcome.kind).toBe("not_committed");
+			if (outcome.kind === "not_committed") expect(outcome.error).toBeInstanceOf(SessionAppendPersistenceError);
+			expect(manager.getLatchedPersistenceFailure()).toBe(failure);
+			expect(manager.getLeafId()).toBe(first);
+			expect(await Bun.file(file).text()).toBe(before);
+			expect(isEmbeddedWriteUncertain(session)).toBe(false);
+			expect(isEmbeddedAppendRefused(session)).toBe(false);
+		} finally {
+			append.mockRestore();
+			replace.mockRestore();
+			await expect(manager.close()).rejects.toBe(failure);
+		}
+	});
+
+	it.each([
+		"replacement error after publish",
+		"peer append after publish",
+	] as const)("records uncertainty when the near-limit recovery rewrite fails after %s", async failureKind => {
+		const root = makeTempDir();
+		const cwd = path.join(root, "workspace");
+		const agentDir = path.join(root, "agent");
+		fs.mkdirSync(cwd, { recursive: true });
+		const destination = SessionManager.managedDestination(cwd, agentDir);
+		if (destination.kind !== "managed") throw new Error("Expected managed destination");
+		const manager = SessionManager.create(cwd, destination);
+		const session = { sessionManager: manager };
+		try {
+			manager.appendMessage({ role: "user", content: "original", timestamp: 1 });
+			await manager.ensureOnDisk();
+			await manager.flush();
+			const sessionFile = manager.getSessionFile();
+			if (!sessionFile) throw new Error("Expected managed session file");
+			const prototype = ManagedSessionDescendantStore.prototype;
+			const replace = prototype.replaceExpectedIdentitySync;
+			const appendSpy = vi.spyOn(prototype, "appendExpectedSync").mockImplementationOnce(() => {
+				throw new Error("content_too_large");
+			});
+			const replaceSpy = vi.spyOn(prototype, "replaceExpectedIdentitySync").mockImplementationOnce(function (
+				this: ManagedSessionDescendantStore,
+				...args
+			) {
+				const terminal = replace.apply(this, args);
+				if (failureKind === "peer append after publish") {
+					fs.appendFileSync(
+						sessionFile,
+						`${JSON.stringify({ type: "custom", id: "foreign", parentId: null, timestamp: "0", customType: "peer" })}\n`,
+					);
+					return terminal;
+				}
+				throw new Error("EIO after publish");
+			});
+			let latched: unknown;
+			try {
+				const outcome = await manager.appendMessageDurably({ role: "user", content: "second", timestamp: 2 });
+				latched = manager.getLatchedPersistenceFailure();
+				expect(latched).toBeInstanceOf(Error);
+				expect(isEmbeddedWriteUncertain(session)).toBe(true);
+				expect(isEmbeddedAppendRefused(session)).toBe(false);
+				const published = await Bun.file(sessionFile).text();
+				expect(published).toContain("second");
+				expect(outcome.kind).toBe("unknown");
+				if (outcome.kind === "unknown") {
+					expect(typeof outcome.id).toBe("string");
+					expect(published).toContain(`"id":"${outcome.id}"`);
+				}
+				if (failureKind === "peer append after publish") {
+					expect(published).toContain('"id":"foreign"');
+					const leaf = manager.getLeafId();
+					const later = await manager.appendMessageDurably({ role: "user", content: "third", timestamp: 3 });
+					expect(later.kind).toBe("not_committed");
+					expect(manager.getLeafId()).toBe(leaf);
+					expect(await manager.flushAndCloseStrict()).toMatchObject({ kind: "close_unknown", error: latched });
+					expect(replaceSpy).toHaveBeenCalledTimes(1);
+					expect(await Bun.file(sessionFile).text()).toBe(published);
+					return;
+				}
+			} finally {
+				appendSpy.mockRestore();
+				replaceSpy.mockRestore();
+			}
+			await expect(manager.close()).rejects.toBe(latched);
+		} catch (error) {
+			await manager.close().catch(() => {});
+			throw error;
+		}
 	});
 });

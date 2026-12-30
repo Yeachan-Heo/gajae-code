@@ -582,7 +582,9 @@ describe("compaction candidate chain advances on provider refusal (#8204)", () =
 		expect(error.name).toBe("SummarizationRefusedError");
 		expect((error as Error).message).toContain("Refusal (reasoning_extraction)");
 		expect((error as Error).message).toContain(`${fallbackModel.provider}/${fallbackModel.id}`);
-		expect((error as Error).message).toContain(`No available stored credential for ${fallbackModel.provider}`);
+		expect((error as Error).message).toContain("Auto-compaction paused");
+		expect((error as Error).message).not.toContain("No available stored credential");
+		expect((error as Error).message).not.toContain("usage limit");
 		const providers = completeSpy.mock.calls.map(call => (call[0] as Model).provider);
 		expect(providers.filter(provider => provider === currentModel.provider)).toHaveLength(1);
 		expect(providers.filter(provider => provider === fallbackModel.provider)).toHaveLength(0);

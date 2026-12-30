@@ -352,7 +352,7 @@ describe("startup update contract", () => {
 				expect(pipedInputReads, testCase.name).toBe(testCase.expectedRunner === "acp" ? 0 : 1);
 				expect(initialMessage, testCase.name).toBe(testCase.expectedInitialMessage);
 				if (testCase.expectedRunner === "print") {
-					// Print startup still supports a hosted parent path through SDK host mode.
+					// Print parents need a private SDK host endpoint for authenticated parent-owner enrollment.
 					expect(sessionOptions?.sdkHostModeSupported, testCase.name).toBe(true);
 				} else {
 					expect(sessionOptions, testCase.name).toBeUndefined();
@@ -441,14 +441,15 @@ describe("startup update contract", () => {
 				}),
 			);
 			const seedAuth = await AuthStorage.create(authPath);
+			const origin = new URL(baseUrl).origin;
 			await seedAuth.set(provider, [
-				{ type: "api_key", key: wrongKey },
-				{ type: "api_key", key: selectedKey },
+				{ type: "api_key", key: wrongKey, origin },
+				{ type: "api_key", key: selectedKey, origin },
 			]);
 			const selectedRow = seedAuth.listCredentialInventory(provider)[1];
 			if (selectedRow?.credentialKind !== "api_key") throw new Error("Expected selected API-key fixture row");
 			const seedRegistry = new ModelRegistry(seedAuth, modelsPath);
-			expect(await seedAuth.getApiKey(provider)).toBe(wrongKey);
+			expect(await seedAuth.getApiKey(provider, undefined, { baseUrl })).toBe(wrongKey);
 			using _seedFetch = hookFetch((input, init) => {
 				expect(String(input)).toBe(`${baseUrl}/models`);
 				expect(new Headers(init?.headers).get("Authorization")).toBe(`Bearer ${selectedKey}`);

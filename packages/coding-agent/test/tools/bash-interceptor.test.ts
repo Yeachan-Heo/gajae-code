@@ -443,6 +443,44 @@ describe("BashTool restricted role-agent allowlist", () => {
 		}
 	});
 
+	it("resolves the active ralplan run from session state with only the sanctioned artifact env", async () => {
+		const root = await fs.mkdtemp(path.join(process.cwd(), ".tmp-restricted-state-bash-"));
+		try {
+			const stateDir = path.join(root, ".gjc", sessionDirName("restricted-bash-test"), "state");
+			await fs.mkdir(stateDir, { recursive: true });
+			await fs.writeFile(
+				path.join(stateDir, "ralplan-state.json"),
+				JSON.stringify({ run_id: "active-recovery-run", active: true, current_phase: "critic" }),
+			);
+			const cliPath = path.resolve(import.meta.dir, "..", "..", "src", "cli.ts");
+			const bunPath = process.execPath;
+			const tool = createRestrictedBashTool(root, [`${bunPath} ${cliPath} ralplan --write`]);
+			const artifact = "## Verdict\n**OKAY**\n";
+			const result = await tool.execute("tool-call", {
+				command: `${bunPath} ${cliPath} ralplan --write --stage critic --stage_n 2 --artifact-env GJC_RALPLAN_ARTIFACT --lane-verdict OKAY --json`,
+				env: { GJC_RALPLAN_ARTIFACT: artifact },
+				timeout: 30,
+			});
+
+			expect(result.content.find(part => part.type === "text")?.text).toContain("stage-02-critic.md");
+			const persisted = await fs.readFile(
+				path.join(
+					root,
+					".gjc",
+					sessionDirName("restricted-bash-test"),
+					"plans",
+					"ralplan",
+					"active-recovery-run",
+					"stage-02-critic.md",
+				),
+				"utf-8",
+			);
+			expect(persisted).toBe(artifact);
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
 	it("marks restricted CLI subprocesses so ralplan does not ingest artifact file paths", async () => {
 		const root = await fs.mkdtemp(path.join(process.cwd(), ".tmp-restricted-bash-"));
 		try {

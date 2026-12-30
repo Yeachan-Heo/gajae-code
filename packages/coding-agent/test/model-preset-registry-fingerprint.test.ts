@@ -81,7 +81,18 @@ describe("registry fingerprint admission", () => {
 		await Bun.write(control, "{}");
 		const staleStat = fsSync.lstatSync(control);
 		await makeOversized();
-		const statSpy = spyOn(fsSync, "lstatSync").mockReturnValueOnce(staleStat);
+		const realLstatSync = fsSync.lstatSync;
+		let staleServed = false;
+		const statSpy = spyOn(fsSync, "lstatSync").mockImplementation(((
+			file: fsSync.PathLike,
+			options?: fsSync.StatOptions,
+		) => {
+			if (!staleServed && String(file) === control) {
+				staleServed = true;
+				return staleStat;
+			}
+			return realLstatSync(file, options as never);
+		}) as typeof fsSync.lstatSync);
 		const readSpy = spyOn(fsSync, "readSync");
 		try {
 			expect(loadAcceptedModelPresetRegistry(root).error).toBe("Registry primary cache state is unreadable.");

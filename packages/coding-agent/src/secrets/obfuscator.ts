@@ -236,6 +236,22 @@ export class SecretObfuscator {
 		this.#hasAny = entries.length > 0;
 	}
 
+	/** @internal Preserve learned secrets but isolate further regex discoveries during read-only checks. */
+	forkForPreview(): SecretObfuscator {
+		const copy = new SecretObfuscator([], this.#placeholderKey);
+		copy.#hasAny = this.#hasAny;
+		copy.#nextIndex = this.#nextIndex;
+		copy.#regexEntries = this.#regexEntries.map(entry => ({ ...entry, regex: new RegExp(entry.regex) }));
+		copy.#plainMappings = new Map(this.#plainMappings);
+		copy.#replaceMappings = new Map(this.#replaceMappings);
+		copy.#sortedReplaceMappings = this.#sortedReplaceMappings.slice();
+		copy.#obfuscateMappings = new Map(this.#obfuscateMappings);
+		copy.#sortedObfuscateMappings = this.#sortedObfuscateMappings.slice();
+		copy.#obfuscateIndexBySecret = new Map(this.#obfuscateIndexBySecret);
+		copy.#deobfuscateMap = new Map(this.#deobfuscateMap);
+		return copy;
+	}
+
 	hasSecrets(): boolean {
 		return this.#hasAny;
 	}

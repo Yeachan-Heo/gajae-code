@@ -435,7 +435,7 @@ describe("background IRC exchange delivery", () => {
 				operations.push(clear);
 				await flushEntered.promise;
 				reply.release();
-				expect(await exchange).toEqual({ replyText: "confirmed pong" });
+				expect(await exchange).toMatchObject({ replyText: "confirmed pong" });
 				releaseFlush.resolve();
 
 				if (outcome === "committed before error") {
@@ -496,11 +496,12 @@ describe("background IRC exchange delivery", () => {
 			const firstSnapshot = Promise.withResolvers<boolean>();
 			const secondCredentialEntered = Promise.withResolvers<void>();
 			const releaseSecondCredential = Promise.withResolvers<void>();
-			let credentials = 0;
+			let holdNextCredential = false;
 			const { session, agent, modelRequests, releaseFirstStream } = createHarness({
 				sessionManager: manager,
 				getBackgroundApiKey: async () => {
-					if (++credentials === 2) {
+					if (holdNextCredential) {
+						holdNextCredential = false;
 						secondCredentialEntered.resolve();
 						await releaseSecondCredential.promise;
 					}
@@ -540,6 +541,9 @@ describe("background IRC exchange delivery", () => {
 			const operations: Promise<unknown>[] = [first];
 			try {
 				expect(await firstSnapshot.promise).toBe(true);
+				// One turn can resolve its credential again at dispatch. Arm the barrier only
+				// once the first provider has the snapshot, before the second turn captures its own.
+				holdNextCredential = true;
 				const second = session.respondAsBackground({ from: "0-Main", message: freshQuestion });
 				operations.push(second);
 				await secondCredentialEntered.promise;
@@ -554,10 +558,10 @@ describe("background IRC exchange delivery", () => {
 				if (rollBack) await expect(clear).rejects.toThrow("clear refused before the root");
 				else expect(await clear).toBe(true);
 				releaseFirstReply.resolve();
-				expect(await first).toEqual({ replyText: oldReplyText });
+				expect(await first).toMatchObject({ replyText: oldReplyText });
 				releaseSecondCredential.resolve();
 				const secondReply = rollBack ? "second reply saw old context" : freshReplyText;
-				expect(await second).toEqual({ replyText: secondReply });
+				expect(await second).toMatchObject({ replyText: secondReply });
 				if (clearOutcome === "late reply") {
 					expect(await session.newSession()).toBe(true);
 					expect(await session.switchSession(sessionFile)).toBe(true);
@@ -717,7 +721,7 @@ describe("background IRC exchange delivery", () => {
 				if (!crossesClear) await clear();
 				expect((await session.navigateTree(clearedLeaf ?? originalLeaf)).cancelled).toBe(false);
 				releaseReply.resolve();
-				expect(await exchange).toEqual({ replyText });
+				expect(await exchange).toMatchObject({ replyText });
 				await session.awaitSessionSettlement();
 
 				const expectDelivery = async (prompt: string) => {

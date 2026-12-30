@@ -66,6 +66,7 @@ describe("ACP event mapper", () => {
 				gjcAgentFailedMessage: "Agent run failed.",
 			},
 		});
+		expect((updates[0]?.update as { _meta?: Record<string, unknown> })._meta?.gjcTurnFailed).toBeUndefined();
 	});
 
 	it("attaches a stable messageId to live assistant chunks", () => {
@@ -237,7 +238,12 @@ describe("ACP event mapper", () => {
 			gjcGoalStatus: "active",
 			gjcGoalObjective: "Finish ACP support",
 		});
-		expectAcpNotifications([...thinking, ...goal]);
+		const model = mapAgentSessionEventToAcpSessionUpdates(
+			{ type: "model_changed", model: "openai/gpt-5" } as AgentSessionEvent,
+			"session-1",
+		);
+		expect(model[0]!.update._meta).toEqual({ gjcModel: "openai/gpt-5" });
+		expectAcpNotifications([...thinking, ...goal, ...model]);
 	});
 
 	it("maps model fallback switches to one ACP session notice", () => {

@@ -4,7 +4,7 @@ import { constants as fsConstants, type Stats } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { flushDirectoryEntryPath } from "@gajae-code/natives";
+import * as piNatives from "@gajae-code/natives";
 import { sanitizeDisplayLine } from "@gajae-code/utils/sanitize-text";
 import { type FileLockOptions, withFileLock } from "../config/file-lock";
 import { captureManagedFileNoFollowBounded } from "../sdk/session-readonly/inspection";
@@ -915,7 +915,7 @@ async function flushWindowsPublicationDirectory(directoryPath: string): Promise<
 		await hook(directoryPath);
 		return;
 	}
-	const result = flushDirectoryEntryPath(directoryPath);
+	const result = piNatives.flushDirectoryEntryPath(directoryPath);
 	if (!result.ok) {
 		throw new Error(`durable publication directory barrier failed: ${result.code ?? "io_error"}`);
 	}

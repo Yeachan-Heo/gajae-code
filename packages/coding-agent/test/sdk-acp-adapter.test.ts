@@ -9,6 +9,7 @@ import type { AcpClientPeer } from "../src/modes/acp/acp-connection";
 import { AcpSdkAdapter, type AcpSdkAdapterError, acpMcpLaunchFailure } from "../src/sdk/acp";
 import { writeBrokerDiscovery } from "../src/sdk/broker/discovery";
 import { lifecycleRequestTimeoutMs } from "../src/sdk/broker/startup-budget";
+import { SESSION_INDEX_EVENT_VERSION } from "../src/sdk/broker/state-version";
 import { SdkClientError, type SdkRequestOptions } from "../src/sdk/client";
 import { MAX_REVERSE_PAYLOAD_BYTES } from "../src/sdk/host";
 import type { SessionAttachment } from "../src/sdk/router";
@@ -1366,6 +1367,10 @@ test("the ACP MCP launch wrapper reports broker refusal and re-attributes spawn 
 		new SdkClientError("connection_closed", "SDK request failed", undefined, undefined, { transport: true }),
 		new SdkClientError("unavailable", "SDK request failed", undefined, undefined, { transport: true }),
 		new SdkClientError("timeout", "SDK request failed", undefined, undefined, { transport: true }),
+		new SdkClientError("host_unreachable", "SDK request failed", undefined, undefined, { transport: true }),
+		new SdkClientError("dns_failure", "SDK request failed", undefined, undefined, { transport: true }),
+		new SdkClientError("network_timeout", "SDK request failed", undefined, undefined, { transport: true }),
+		new SdkClientError("connection_reset", "SDK request failed", undefined, undefined, { transport: true }),
 	];
 	for (const marked of markedTransportFailures) expect(acpMcpLaunchFailure(marked, mcpServers)).toBe(marked);
 	expect(acpMcpLaunchFailure(transportFailure, mcpServers)).not.toBe(transportFailure);
@@ -1433,6 +1438,7 @@ test("the production ACP MCP launch path preserves broker admission timeout fail
 			version: 1,
 			protocolVersion: 3,
 			packageGeneration: packageJson.version,
+			sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 			filtersSessionEnv: 1,
 			filtersEmbeddedLaunchEnv: 1,
 			exitReceipts: 1,

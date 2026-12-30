@@ -410,6 +410,13 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 					_meta: { gjcThinkingLevel: event.thinkingLevel ?? "off" },
 				}),
 			];
+		case "model_changed":
+			return [
+				toSessionNotification(sessionId, {
+					sessionUpdate: "session_info_update",
+					_meta: { gjcModel: event.model ?? "unset" },
+				}),
+			];
 		case "goal_updated":
 			return [
 				toSessionNotification(sessionId, {

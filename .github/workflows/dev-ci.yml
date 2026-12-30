@@ -59,16 +59,17 @@ permissions:
 # A `push` to `dev` is a distinct integration state, not a superseded one, and
 # `dev` has a single ref: cancelling there meant that when merges arrived faster
 # than a run finished, every push run killed its predecessor and `dev` was never
-# verified as a whole (#5709). The same reasoning removes the ordinary
-# `workflow_dispatch` from the cancelling set -- a manual validation of `dev`
-# must not kill the integration run already in flight.
+# verified as a whole (#5709). Pending pushes may coalesce, so the next one
+# covers the range since the last green push. Dispatch and historical reruns
+# must not replace a live pending push.
 concurrency:
   group: >-
-    ${{ (github.event_name == 'workflow_dispatch' && inputs.head_sha != '' && format('dev-ci-dispatch-{0}', github.run_id))
+    ${{ (github.event_name == 'workflow_dispatch' && format('dev-ci-dispatch-{0}', github.run_id))
+    || (github.event_name == 'push' && github.run_attempt > 1 && format('dev-ci-push-rerun-{0}', github.run_id))
     || (github.event_name == 'pull_request' && github.run_attempt > 1 && format('dev-ci-pr-{0}-rerun-{1}-{2}', github.event.pull_request.number, github.run_id, github.run_attempt))
     || (github.event_name == 'pull_request' && github.event.action == 'edited' && (github.event.changes.body != null || github.event.changes.title != null) && github.event.changes.base == null && format('dev-ci-pr-{0}-metadata-edit', github.event.pull_request.number))
     || (github.event_name == 'pull_request' && format('dev-ci-pr-{0}', github.event.pull_request.number))
-    || format('{0}-{1}', github.workflow, github.ref) }}
+    || 'dev-ci-push-cumulative' }}
   cancel-in-progress: >-
     ${{ github.event_name == 'pull_request'
     && github.run_attempt == 1
@@ -133,23 +134,51 @@ jobs:
   # downstream jobs to override event-provided values for stacked PR scenarios.
 
   resolve-effective-base:
-    name: Resolve effective base for stacked PRs
+    name: Resolve effective validation base
     # Runs for every event: downstream jobs `need` it, and a skipped need would
     # skip the whole DAG on push. It shares affected-plan's dispatch/metadata-edit
-    # filter. Non-PR events emit no outputs and keep their existing base selection.
+    # filter. Push consumers share one immutable green baseline, not independent lookups.
     if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.head_sha != '') && !(github.event_name == 'pull_request' && github.event.action == 'edited' && (github.event.changes.body != null || github.event.changes.title != null) && github.event.changes.base == null) }}
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     permissions:
       contents: read
+      actions: read
     outputs:
-      effective_base_sha: ${{ steps.resolve.outputs.effective_base_sha }}
+      effective_base_sha: ${{ steps.push-base.outputs.effective_base_sha || steps.resolve.outputs.effective_base_sha }}
     env:
       EVENT_NAME: ${{ github.event_name }}
       PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
       PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
       PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
     steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        if: ${{ github.event_name == 'push' }}
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          sparse-checkout: scripts
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2
+        if: ${{ github.event_name == 'push' }}
+        with:
+          bun-version-file: package.json
+      - name: Pin last green dev push through the previous tip
+        if: ${{ github.event_name == 'push' }}
+        id: push-base
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_VI_HEAD_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          [[ "$CI_VI_HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          git merge-base --is-ancestor "$CI_VI_HEAD_SHA" "$GITHUB_SHA"
+          result=$(bun scripts/ci-virtual-integration.ts --select-base)
+          base=$(awk -F= '$1 == "authority_base_sha" {print $2}' <<< "$result")
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]]
+          git merge-base --is-ancestor "$base" "$CI_VI_HEAD_SHA"
+          echo "effective_base_sha=$base" >> "$GITHUB_OUTPUT"
+          echo "Validating dev $base..$GITHUB_SHA (previous tip $CI_VI_HEAD_SHA)"
       - name: Resolve effective base
         id: resolve
         shell: bash
@@ -168,7 +197,7 @@ jobs:
           git init -q .
           git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
           git -c protocol.version=2 fetch -q --no-tags --filter=blob:none origin "refs/heads/dev:refs/remotes/origin/dev" "${PR_HEAD_SHA}" "${PR_BASE_SHA}"
-          dev_sha="$(git rev-parse --verify refs/remotes/origin/dev^{commit})"
+          dev_sha="$(git rev-parse --verify 'refs/remotes/origin/dev^{commit}')"
           # dev is only the comparison base; the PR merges into its target branch, so
           # the head must also contain the target tip or target-only commits would
           # reach the merge unvalidated.
@@ -241,6 +270,29 @@ jobs:
           mkdir -p "$merge_worktree"
           cleanup_merge_scratch() { rm -rf "$merge_scratch"; }
           trap cleanup_merge_scratch EXIT
+          # Materialize only the blobs on paths that changed on either side of
+          # the common ancestor before invoking merge-recursive. Git 2.56's
+          # loose-object directory cache can miss a generated conflict-marker
+          # blob written by the merge into a fanout directory that was already
+          # scanned for a missing partial-clone input, then try to fetch that
+          # local-only blob from the promisor remote. Prefetching in a separate
+          # process keeps the inputs in packs and avoids full history blobs.
+          changed_blobs="${merge_scratch}/changed-blobs"
+          {
+            git diff-tree -r --no-renames --raw --no-abbrev "$base_sha" "$dev_sha"
+            git diff-tree -r --no-renames --raw --no-abbrev "$base_sha" "$PR_HEAD_SHA"
+          } | awk 'NF >= 4 {
+            if ($1 ~ /^:(100644|100755|120000)$/ && $3 !~ /^0+$/) print $3;
+            if ($2 ~ /^(100644|100755|120000)$/ && $4 !~ /^0+$/) print $4;
+          }' | sort -u > "$changed_blobs"
+          if [ -s "$changed_blobs" ]; then
+            if ! git -c fetch.negotiationAlgorithm=noop fetch -q --no-tags \
+              --no-write-fetch-head --recurse-submodules=no --filter=blob:none \
+              --stdin origin < "$changed_blobs"; then
+              echo "::error::Could not fetch merge inputs for stacked PR head ${PR_HEAD_SHA} with dev ${dev_sha}."
+              exit 1
+            fi
+          fi
           if ! GIT_INDEX_FILE="$merge_index" GIT_WORK_TREE="$merge_worktree" git read-tree "$dev_sha"; then
             echo "::error::Could not prepare merge check for stacked PR head ${PR_HEAD_SHA} with dev ${dev_sha}."
             exit 1
@@ -301,8 +353,8 @@ jobs:
       has_rss_checkpoint: ${{ steps.plan.outputs.has_rss_checkpoint }}
     env:
       GITHUB_EVENT_BEFORE: ${{ github.event.before }}
-      GITHUB_BASE_SHA: ${{ (github.event_name == 'pull_request' && needs.resolve-effective-base.outputs.effective_base_sha) || (github.event_name == 'workflow_dispatch' && inputs.base_sha) || github.event.before }}
-      CI_DEV_TARGET_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      GITHUB_BASE_SHA: ${{ (github.event_name == 'workflow_dispatch' && inputs.base_sha) || needs.resolve-effective-base.outputs.effective_base_sha }}
+      CI_DEV_TARGET_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
       CI_DEV_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
@@ -545,7 +597,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     env:
-      GITHUB_BASE_SHA: ${{ (github.event_name == 'pull_request' && needs.resolve-effective-base.outputs.effective_base_sha) || (github.event_name == 'workflow_dispatch' && inputs.base_sha) || github.event.before }}
+      GITHUB_BASE_SHA: ${{ (github.event_name == 'workflow_dispatch' && inputs.base_sha) || needs.resolve-effective-base.outputs.effective_base_sha }}
       GITHUB_HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
       BASE_REF: ${{ github.event_name == 'pull_request' && 'dev' || github.event_name == 'workflow_dispatch' && inputs.base_ref || github.ref_name }}
       HEAD_REF: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.ref || github.ref_name }}
@@ -576,7 +628,10 @@ jobs:
         with:
           repository: ${{ env.HEAD_REPOSITORY }}
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: 0
+          # Shallow-fetch only the exact event head commit; the authority step
+          # below fetches the specific base/head/tip revisions it needs instead
+          # of mirroring every branch and tag history.
+          fetch-depth: 1
       - name: Verify checked-out source head
         shell: bash
         run: |
@@ -589,7 +644,19 @@ jobs:
           set -euo pipefail
           git remote add guard-head "https://github.com/${HEAD_REPOSITORY}.git"
           git remote add guard-base "https://github.com/${BASE_REPOSITORY}.git"
-          git fetch --no-tags guard-head "refs/heads/${HEAD_REF}:refs/remotes/guard-head/${HEAD_REF}"
+          # PR and dispatch authority compares the live head ref tip exactly to the
+          # event head, so depth one is sufficient. A push may prove its immutable
+          # event head is an ancestor of a live ref that advanced. Fetch that
+          # branch without a depth cap so merged side histories cannot truncate
+          # the proof. Do not mirror unrelated refs or tags.
+          case "${GUARD_EVENT_NAME}" in
+            pull_request|workflow_dispatch)
+              git fetch --no-tags --depth=1 guard-head "refs/heads/${HEAD_REF}:refs/remotes/guard-head/${HEAD_REF}"
+              ;;
+            push)
+              git fetch --no-tags guard-head "refs/heads/${HEAD_REF}:refs/remotes/guard-head/${HEAD_REF}"
+              ;;
+          esac
           head_ref_sha="$(git rev-parse --verify "refs/remotes/guard-head/${HEAD_REF}^{commit}")"
           base_ref_sha=''
           head_ref_descends_from_event_head=''
@@ -597,15 +664,15 @@ jobs:
             pull_request)
               # The immutable event base object remains authoritative while a queued
               # pull request's live base branch advances.
-              git fetch --no-tags guard-base "${GITHUB_BASE_SHA}"
+              git fetch --no-tags --depth=1 guard-base "${GITHUB_BASE_SHA}"
               ;;
             workflow_dispatch)
-              git fetch --no-tags guard-base "refs/heads/${BASE_REF}:refs/remotes/guard-base/${BASE_REF}"
+              git fetch --no-tags --depth=1 guard-base "refs/heads/${BASE_REF}:refs/remotes/guard-base/${BASE_REF}"
               base_ref_sha="$(git rev-parse --verify "refs/remotes/guard-base/${BASE_REF}^{commit}")"
               [[ "${base_ref_sha}" == "${GITHUB_BASE_SHA}" ]] || { echo "Dispatch base ref ${BASE_REF} resolves to ${base_ref_sha}, not ${GITHUB_BASE_SHA}"; exit 1; }
               ;;
             push)
-              git fetch --no-tags guard-base "${GITHUB_BASE_SHA}"
+              git fetch --no-tags --depth=1 guard-base "${GITHUB_BASE_SHA}"
               if git merge-base --is-ancestor "${GITHUB_HEAD_SHA}" "${head_ref_sha}"; then
                 head_ref_descends_from_event_head=true
               else
@@ -620,7 +687,7 @@ jobs:
               ;;
           esac
           {
-            echo "GUARD_CHECKED_OUT_HEAD=$(git rev-parse --verify HEAD^{commit})"
+            echo "GUARD_CHECKED_OUT_HEAD=$(git rev-parse --verify 'HEAD^{commit}')"
             echo "GUARD_HEAD_REF_SHA=${head_ref_sha}"
             echo "GUARD_HEAD_REF_DESCENDS_FROM_EVENT_HEAD=${head_ref_descends_from_event_head}"
             echo "GUARD_BASE_OBJECT_SHA=$(git rev-parse --verify "${GITHUB_BASE_SHA}^{commit}")"
@@ -641,6 +708,20 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun scripts/telegram-daemon-generation-guard.ts --check-authority
       - run: bun scripts/telegram-daemon-generation-guard.ts
+      # A bump in a coalesced push must not pay for another declaration change.
+      - name: Verify generation against previous dev tip
+        if: ${{ github.event_name == 'push' && github.event.before != needs.resolve-effective-base.outputs.effective_base_sha }}
+        shell: bash
+        env:
+          PREVIOUS_TIP: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          [[ "$PREVIOUS_TIP" =~ ^[0-9a-f]{40}$ ]]
+          git fetch --no-tags --depth=1 guard-base "$PREVIOUS_TIP"
+          GUARD_BASE_OBJECT_SHA=$(git rev-parse --verify "$PREVIOUS_TIP^{commit}")
+          export GUARD_BASE_OBJECT_SHA GITHUB_BASE_SHA="$PREVIOUS_TIP"
+          bun scripts/telegram-daemon-generation-guard.ts --check-authority
+          bun scripts/telegram-daemon-generation-guard.ts
 
   windows-dev-doctor:
     name: Windows dev:doctor + session-path regression
@@ -1030,7 +1111,7 @@ jobs:
         run: |
           head="$(git rev-parse HEAD)"
           test "$head" = "$CI_DEV_SOURCE_SHA" || { echo "Checked-out SHA $head does not match $CI_DEV_SOURCE_SHA"; exit 1; }
-          node -e 'if (process.platform !== "darwin" || process.arch !== "arm64") { throw new Error(`Expected darwin/arm64, got ${process.platform}/${process.arch}`) }'
+          node -e 'if (process.platform !== "darwin" || process.arch !== "arm64") { throw new Error("Expected darwin/arm64, got " + process.platform + "/" + process.arch) }'
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4
         with:
           node-version: "24"
@@ -1071,10 +1152,12 @@ jobs:
           runtime_dir="$(mktemp -d)"
           mkdir -p "$runtime_dir/home" "$runtime_dir/xdg"
           HOME="$runtime_dir/home" XDG_CONFIG_HOME="$runtime_dir/xdg/config" XDG_DATA_HOME="$runtime_dir/xdg/data" XDG_CACHE_HOME="$runtime_dir/xdg/cache" packages/coding-agent/dist/gjc --smoke-test
-          printf 'CI_DEV_DARWIN_SMOKE_HOME=%s\n' "$runtime_dir/home" >> "$GITHUB_ENV"
-          printf 'CI_DEV_DARWIN_SMOKE_XDG_CONFIG_HOME=%s\n' "$runtime_dir/xdg/config" >> "$GITHUB_ENV"
-          printf 'CI_DEV_DARWIN_SMOKE_XDG_DATA_HOME=%s\n' "$runtime_dir/xdg/data" >> "$GITHUB_ENV"
-          printf 'CI_DEV_DARWIN_SMOKE_XDG_CACHE_HOME=%s\n' "$runtime_dir/xdg/cache" >> "$GITHUB_ENV"
+          {
+            printf 'CI_DEV_DARWIN_SMOKE_HOME=%s\n' "$runtime_dir/home"
+            printf 'CI_DEV_DARWIN_SMOKE_XDG_CONFIG_HOME=%s\n' "$runtime_dir/xdg/config"
+            printf 'CI_DEV_DARWIN_SMOKE_XDG_DATA_HOME=%s\n' "$runtime_dir/xdg/data"
+            printf 'CI_DEV_DARWIN_SMOKE_XDG_CACHE_HOME=%s\n' "$runtime_dir/xdg/cache"
+          } >> "$GITHUB_ENV"
       - name: Write immutable Darwin smoke receipt
         env:
           CI_DEV_DARWIN_BINARY: packages/coding-agent/dist/gjc
@@ -1172,7 +1255,13 @@ jobs:
           key: bun-1.4.0-${{ runner.os }}-${{ hashFiles('**/bun.lock') }}
       - name: Install system deps
         run: bash scripts/ci-install-system-deps.sh
-      - run: bun install --frozen-lockfile
+      # setup-node already includes the matching headers. Don't fetch them again
+      # from nodejs.org for every Linux node-pty build.
+      - name: Install with setup-node headers
+        run: &install-with-node-headers |
+          node_root="$(node -p 'require("node:path").resolve(process.execPath, "../..")')"
+          test -f "$node_root/include/node/node.h"
+          npm_package_config_node_gyp_nodedir="$node_root" bun install --frozen-lockfile
       - name: Download native addon(s)
         if: ${{ matrix.native }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
@@ -1194,7 +1283,7 @@ jobs:
         env:
           AFFECTED_TASK_KEYS: ${{ matrix.keys }}
           GITHUB_EVENT_BEFORE: ${{ github.event.before }}
-          GITHUB_BASE_SHA: ${{ (github.event_name == 'pull_request' && needs.resolve-effective-base.outputs.effective_base_sha) || (github.event_name == 'workflow_dispatch' && inputs.base_sha) || github.event.before }}
+          GITHUB_BASE_SHA: ${{ (github.event_name == 'workflow_dispatch' && inputs.base_sha) || needs.resolve-effective-base.outputs.effective_base_sha }}
         run: bun scripts/ci-dev-affected.ts --batch="$AFFECTED_TASK_KEYS"
       - name: Write shard completion receipts
         run: bun scripts/ci-dev-affected.ts --write-shard-receipts
@@ -1289,12 +1378,13 @@ jobs:
           key: bun-1.4.0-${{ runner.os }}-${{ hashFiles('**/bun.lock') }}
       - name: Install system deps
         run: bash scripts/ci-install-system-deps.sh
-      - run: bun install --frozen-lockfile
+      - name: Install with setup-node headers
+        run: *install-with-node-headers
       - name: Run affected task shard
         env:
           AFFECTED_TASK_KEYS: ${{ matrix.keys }}
           GITHUB_EVENT_BEFORE: ${{ github.event.before }}
-          GITHUB_BASE_SHA: ${{ (github.event_name == 'pull_request' && needs.resolve-effective-base.outputs.effective_base_sha) || (github.event_name == 'workflow_dispatch' && inputs.base_sha) || github.event.before }}
+          GITHUB_BASE_SHA: ${{ (github.event_name == 'workflow_dispatch' && inputs.base_sha) || needs.resolve-effective-base.outputs.effective_base_sha }}
         run: bun scripts/ci-dev-affected.ts --batch="$AFFECTED_TASK_KEYS"
       - name: Write shard completion receipts
         run: bun scripts/ci-dev-affected.ts --write-shard-receipts
@@ -1309,9 +1399,45 @@ jobs:
           overwrite: true
 
 
+  # An early, selectable signal only. The integration gate independently requires
+  # the finalized affected evidence (including both fast and native shards).
+  pr-preflight:
+    name: ${{ github.event_name == 'pull_request' && github.base_ref == 'dev' && !(github.event.action == 'edited' && (github.event.changes.body != null || github.event.changes.title != null) && github.event.changes.base == null) && 'Dev PR preflight' || 'Not code evidence - preflight skipped' }}
+    if: ${{ always() && github.event_name == 'pull_request' && github.base_ref == 'dev' && !(github.event.action == 'edited' && (github.event.changes.body != null || github.event.changes.title != null) && github.event.changes.base == null) }}
+    needs: [affected-plan, ci-meta-tests, affected-fast-shards]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Check PR preflight
+        shell: bash
+        env:
+          PLAN_RESULT: ${{ needs.affected-plan.result }}
+          META_RESULT: ${{ needs.ci-meta-tests.result }}
+          FAST_RESULT: ${{ needs.affected-fast-shards.result }}
+          HAS_FAST: ${{ needs.affected-plan.outputs.has_fast_tasks }}
+          FAST_MATRIX: ${{ needs.affected-plan.outputs.matrix_fast }}
+          PLAN_SHA: ${{ needs.affected-plan.outputs.plan_source_sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PLAN_DIGEST: ${{ needs.affected-plan.outputs.plan_digest }}
+        run: |
+          set -euo pipefail
+          [[ "$PLAN_RESULT" == success && "$META_RESULT" == success ]]
+          [[ "$PLAN_SHA" =~ ^[0-9a-f]{40}$ && "$PLAN_SHA" == "$HEAD_SHA" ]]
+          [[ "$PLAN_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          count=$(node -e '
+            const { include } = JSON.parse(process.env.FAST_MATRIX);
+            if (!Array.isArray(include)) throw new Error("Invalid fast shard plan");
+            console.log(include.length);
+          ')
+          case "$HAS_FAST:$FAST_RESULT" in
+            true:success) [[ "$count" -gt 0 ]] ;;
+            false:skipped) [[ "$count" == 0 ]] ;;
+            *) echo "::error::Fast shard result does not match the affected plan"; exit 1 ;;
+          esac
+
   # This producer is deliberately not the protected status: the downstream job
   # validates the finalized bundle downloaded by its immutable artifact ID.
-
   affected-evidence-producer:
     name: Affected path validation / evidence producer
     # `always()` would otherwise run this after a skipped plan and fail trying to
@@ -1507,8 +1633,8 @@ jobs:
       relevant: ${{ steps.relevance.outputs.relevant }}
     env:
       GITHUB_EVENT_BEFORE: ${{ github.event.before }}
-      GITHUB_BASE_SHA: ${{ (github.event_name == 'pull_request' && needs.resolve-effective-base.outputs.effective_base_sha) || (github.event_name == 'workflow_dispatch' && inputs.base_sha) || github.event.before }}
-      CI_DEV_TARGET_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      GITHUB_BASE_SHA: ${{ (github.event_name == 'workflow_dispatch' && inputs.base_sha) || needs.resolve-effective-base.outputs.effective_base_sha }}
+      CI_DEV_TARGET_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
         with:
@@ -1542,8 +1668,8 @@ jobs:
         group: [static, runtime, integrity, read]
     env:
       GITHUB_EVENT_BEFORE: ${{ github.event.before }}
-      GITHUB_BASE_SHA: ${{ (github.event_name == 'pull_request' && needs.resolve-effective-base.outputs.effective_base_sha) || (github.event_name == 'workflow_dispatch' && inputs.base_sha) || github.event.before }}
-      CI_DEV_TARGET_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      GITHUB_BASE_SHA: ${{ (github.event_name == 'workflow_dispatch' && inputs.base_sha) || needs.resolve-effective-base.outputs.effective_base_sha }}
+      CI_DEV_TARGET_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
         with:
@@ -1568,7 +1694,8 @@ jobs:
           key: bun-1.4.0-${{ runner.os }}-${{ hashFiles('**/bun.lock') }}
           restore-keys: |
             bun-1.4.0-${{ runner.os }}-
-      - run: bun install --frozen-lockfile
+      - name: Install with setup-node headers
+        run: *install-with-node-headers
       - name: Download state-gate native addon(s)
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
         with:
@@ -1627,12 +1754,12 @@ jobs:
 
   virtual-integration:
     name: ${{ (github.event_name == 'pull_request' && github.event.action == 'edited' && (github.event.changes.body != null || github.event.changes.title != null) && github.event.changes.base == null) && 'Not code evidence - virtual integration skipped' || 'Virtual integration validation' }}
-    needs: [affected-plan, affected, native-build]
+    needs: [resolve-effective-base, affected-plan, affected, native-build]
     if: ${{ always() && ((github.event_name == 'pull_request' && needs.affected.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.head_sha != '')) }}
-    concurrency:
-      group: dev-ci-virtual-integration
-      cancel-in-progress: false
-      queue: max
+    # Independent, read-only snapshots. Serializing this job does not serialize merges.
+    outputs:
+      merge_base_sha: ${{ steps.snapshot.outputs.merge_base_sha }}
+      merge_tree_sha: ${{ steps.validate.outputs.merge_tree_sha }}
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     permissions:
@@ -1640,9 +1767,9 @@ jobs:
       actions: read
     env:
       CI_VI_HEAD_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || inputs.head_sha }}
-      # CI_VI_BASE_SHA is set per-step from the authoritative terminal-green
-      # dev base selected by --select-base, never from the stale PR event base.
-      CI_VI_REQUIRED: ${{ github.event_name == 'workflow_dispatch' && 'true' || needs.affected-plan.outputs.has_risk_canaries }}
+      CI_VI_VALIDATOR: scripts/ci-virtual-integration.ts
+      CI_VI_PLAN_BASE_SHA: ${{ needs.resolve-effective-base.outputs.effective_base_sha }}
+      CI_VI_TARGET_BASE_SHA: ${{ github.event.pull_request.base.sha }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
         with:
@@ -1656,6 +1783,28 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2
         with:
           bun-version-file: package.json
+      - name: Reject superseded pull request heads
+        if: ${{ github.event_name == 'pull_request' }}
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          CI_DEV_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: bun scripts/ci-pr-supersession-guard.ts
+      # Dispatch may target a historical head. The validator must speak this
+      # workflow's evidence protocol, not the target's. Leave the checkout intact.
+      - name: Pin dispatch validator to workflow revision
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        shell: bash
+        env:
+          POLICY_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$POLICY_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git fetch --no-tags origin "$POLICY_SHA"
+          policy=$(mktemp -d "$RUNNER_TEMP/vi-policy.XXXXXXXX")
+          for file in ci-virtual-integration.ts ci-risk-canary-manifest.ts; do
+            git show "$POLICY_SHA:scripts/$file" > "$policy/$file"
+          done
+          echo "CI_VI_VALIDATOR=$policy/ci-virtual-integration.ts" >> "$GITHUB_ENV"
       - name: Select authoritative terminal-green dev base
         id: green-dev
         env:
@@ -1664,7 +1813,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          bun scripts/ci-virtual-integration.ts --select-base |
+          bun "$CI_VI_VALIDATOR" --select-base |
             {
               base_sha=""
               base_run_id=""
@@ -1677,34 +1826,66 @@ jobs:
                 esac
               done
               test -n "$base_sha" || { echo "::error::No authoritative terminal-green dev base selected"; exit 1; }
-              echo "base_sha=$base_sha" >> "$GITHUB_OUTPUT"
-              echo "base_run_id=$base_run_id" >> "$GITHUB_OUTPUT"
-              echo "base_conclusion=$base_conclusion" >> "$GITHUB_OUTPUT"
+              {
+                echo "base_sha=$base_sha"
+                echo "base_run_id=$base_run_id"
+                echo "base_conclusion=$base_conclusion"
+              } >> "$GITHUB_OUTPUT"
             }
-      - name: Fetch and verify authoritative base
-        env:
-          CI_VI_AUTHORITY_BASE_SHA: ${{ steps.green-dev.outputs.base_sha }}
-        run: |
-          git fetch --no-tags origin "${CI_VI_AUTHORITY_BASE_SHA}:refs/remotes/origin/ci-virtual-base"
-          fetched="$(git rev-parse origin/ci-virtual-base)"
-          test "$fetched" = "$CI_VI_AUTHORITY_BASE_SHA" || { echo "::error::Fetched base $fetched != $CI_VI_AUTHORITY_BASE_SHA"; exit 1; }
-      - name: Validate virtual integration evidence
-        if: ${{ env.CI_VI_REQUIRED == 'true' }}
+      - name: Pin virtual integration snapshot
+        id: snapshot
+        shell: bash
         env:
           CI_VI_BASE_SHA: ${{ steps.green-dev.outputs.base_sha }}
-          CI_VI_BASE_SHA_OVERRIDE: ${{ inputs.base_sha_override }}
           CI_VI_BASE_RUN_ID: ${{ steps.green-dev.outputs.base_run_id }}
           CI_VI_BASE_CONCLUSION: ${{ steps.green-dev.outputs.base_conclusion }}
-        run: bun scripts/ci-virtual-integration.ts --validate
+        run: |
+          set -euo pipefail
+          [[ "$CI_VI_BASE_SHA" =~ ^[0-9a-f]{40}$ && "$CI_VI_BASE_RUN_ID" =~ ^[1-9][0-9]*$ && "$CI_VI_BASE_CONCLUSION" == success ]]
+          refs=("${CI_VI_BASE_SHA}:refs/remotes/origin/ci-virtual-base")
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            refs+=("+refs/heads/dev:refs/remotes/origin/ci-virtual-dev")
+          fi
+          git fetch --no-tags origin "${refs[@]}"
+          [[ "$(git rev-parse --verify refs/remotes/origin/ci-virtual-base)" == "$CI_VI_BASE_SHA" ]]
+          merge_base="$CI_VI_BASE_SHA"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            merge_base=$(git rev-parse --verify 'refs/remotes/origin/ci-virtual-dev^{commit}')
+          fi
+          echo "merge_base_sha=$merge_base" >> "$GITHUB_OUTPUT"
+          {
+            echo "CI_VI_BASE_SHA=$CI_VI_BASE_SHA"
+            echo "CI_VI_BASE_RUN_ID=$CI_VI_BASE_RUN_ID"
+            echo "CI_VI_BASE_CONCLUSION=$CI_VI_BASE_CONCLUSION"
+            echo "CI_VI_MERGE_BASE_SHA=$merge_base"
+          } >> "$GITHUB_ENV"
+      - name: Validate virtual integration evidence
+        id: validate
+        env:
+          CI_VI_BASE_SHA_OVERRIDE: ${{ inputs.base_sha_override }}
+        run: bun "$CI_VI_VALIDATOR" --validate
+      - name: Check merge evidence and select native inputs
+        shell: bash
+        env:
+          MERGE_TREE: ${{ steps.validate.outputs.merge_tree_sha }}
+          HAS_CANARIES: ${{ steps.validate.outputs.has_canaries }}
+          REUSE_NATIVE: ${{ steps.validate.outputs.reuse_native }}
+          HAS_LINUX_BUILD: ${{ needs.affected-plan.outputs.has_risk_canaries == 'true' && needs.native-build.result == 'success' }}
+        run: |
+          set -euo pipefail
+          [[ "$MERGE_TREE" =~ ^[0-9a-f]{40}$ && "$HAS_CANARIES" =~ ^(true|false)$ && "$REUSE_NATIVE" =~ ^(true|false)$ ]]
+          if [[ "$HAS_LINUX_BUILD" == true && "$REUSE_NATIVE" == true ]]; then
+            echo 'CI_VI_PREBUILT_NATIVE_DIR=packages/natives/native' >> "$GITHUB_ENV"
+          fi
       - name: Download Linux native addon(s) for canaries
-        if: ${{ env.CI_VI_REQUIRED == 'true' && needs.native-build.result == 'success' }}
+        if: ${{ steps.validate.outputs.has_canaries == 'true' && env.CI_VI_PREBUILT_NATIVE_DIR != '' }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
         with:
           pattern: dev-native-${{ github.run_id }}-linux-x64-*
           path: packages/natives/native
           merge-multiple: true
       - name: Verify canary native addon provenance
-        if: ${{ env.CI_VI_REQUIRED == 'true' && needs.native-build.result == 'success' }}
+        if: ${{ steps.validate.outputs.has_canaries == 'true' && env.CI_VI_PREBUILT_NATIVE_DIR != '' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1713,23 +1894,18 @@ jobs:
           bun scripts/verify-diagnostic-artifact-provenance.ts --rebuild-from-sidecars packages/natives/native
           bun scripts/verify-diagnostic-artifact-provenance.ts --verify packages/natives/native
       - name: Provision pinned Rust toolchain for canary native build
-        if: ${{ env.CI_VI_REQUIRED == 'true' && needs.native-build.result != 'success' }}
+        if: ${{ steps.validate.outputs.has_canaries == 'true' && env.CI_VI_PREBUILT_NATIVE_DIR == '' }}
         uses: dtolnay/rust-toolchain@5b842231ba77f5c045dba54ac5560fed2db780e2  # nightly
         with:
           toolchain: nightly-2026-08-12
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32  # v2
-        if: ${{ env.CI_VI_REQUIRED == 'true' && needs.native-build.result != 'success' }}
+        if: ${{ steps.validate.outputs.has_canaries == 'true' && env.CI_VI_PREBUILT_NATIVE_DIR == '' }}
         with:
           shared-key: dev-virtual-integration-linux-x64
       - name: Run risk-selected canaries in the materialized merge
-        if: ${{ env.CI_VI_REQUIRED == 'true' }}
-        env:
-          CI_VI_BASE_SHA: ${{ steps.green-dev.outputs.base_sha }}
-          CI_VI_BASE_RUN_ID: ${{ steps.green-dev.outputs.base_run_id }}
-          CI_VI_PREBUILT_NATIVE_DIR: ${{ needs.native-build.result == 'success' && 'packages/natives/native' || '' }}
-        run: bun scripts/ci-virtual-integration.ts --run-canaries
+        if: ${{ steps.validate.outputs.has_canaries == 'true' }}
+        run: bun "$CI_VI_VALIDATOR" --run-canaries
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
-        if: ${{ env.CI_VI_REQUIRED == 'true' }}
         with:
           name: dev-virtual-integration-${{ github.run_id }}
           path: .ci-virtual-integration.json
@@ -1738,9 +1914,7 @@ jobs:
           retention-days: 1
           overwrite: true
 
-  # Only this context authorizes dev integration, together with owner-enforced
-  # up-to-date branch rules. Stack contexts are immutable snapshot evidence, not
-  # freshness or merge-readiness signals. Never reuse their name for the dev gate.
+  # Only the direct PR context counts for dev. A snapshot is not a merge reservation.
 
   integration-gate:
     name: ${{ (github.event_name == 'pull_request' && github.event.action == 'edited' && (github.event.changes.body != null || github.event.changes.title != null) && github.event.changes.base == null) && 'Not code evidence - integration gate skipped' || (github.event_name == 'pull_request' && github.base_ref == 'dev') && 'Dev integration gate' || 'Advisory stack snapshot' }}
@@ -1759,19 +1933,22 @@ jobs:
           test '${{ needs.virtual-integration.result }}' = success
       - name: Record validation snapshot
         env:
-          DEV_SHA: ${{ needs.resolve-effective-base.outputs.effective_base_sha }}
+          PLAN_BASE: ${{ needs.resolve-effective-base.outputs.effective_base_sha }}
+          DEV_SHA: ${{ needs.virtual-integration.outputs.merge_base_sha }}
+          MERGE_TREE: ${{ needs.virtual-integration.outputs.merge_tree_sha }}
           TARGET_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           TARGET_REF: ${{ github.base_ref }}
         shell: bash
         run: |
           {
+            [[ "$DEV_SHA" =~ ^[0-9a-f]{40}$ && "$MERGE_TREE" =~ ^[0-9a-f]{40}$ ]]
             echo '## Dev CI validation snapshot'
-            printf 'Validated head: `%s`\n\nDev snapshot: `%s`\n\nEvent target: `%s`\n\n' "$HEAD_SHA" "$DEV_SHA" "$TARGET_SHA"
+            printf 'Plan base: %s\n\nVirtual merge tree: %s\n\n' "$PLAN_BASE" "$MERGE_TREE"
+            printf 'Validated head: %s\n\nDev snapshot: %s\n\nEvent target: %s\n\n' "$HEAD_SHA" "$DEV_SHA" "$TARGET_SHA"
             if [ "$TARGET_REF" != dev ]; then
               echo 'Advisory stack snapshot only: not a current-dev guarantee or merge-readiness signal.'
-              echo 'Dev or target advances do not refresh this result; old head/target evidence does not transfer.'
             fi
-            echo 'Integration into dev requires the Dev integration gate for the exact candidate and owner-enforced up-to-date-with-dev rules across every allowed integration path.'
-            echo 'Until that ruleset enforcement is verified, integration remains blocked.'
+            echo 'The affected suite checked the PR head. Merge conflicts and selected canaries were checked against this dev snapshot. Later dev advances do not refresh this result.'
+            echo 'Before merging, verify that dev still matches the snapshot or validate the new combination.'
           } >> "$GITHUB_STEP_SUMMARY"

@@ -12,42 +12,11 @@ import {
 	parseDirectXaiReasoningEffortGeneration,
 	resolveOpenAIReasoningControl,
 } from "./openai-completions-compat";
+import { Effort, STANDARD_THINKING_EFFORTS, type StandardEffort, THINKING_EFFORTS } from "./thinking-efforts";
 import type { Api, Model as ApiModel, ThinkingConfig } from "./types";
 import { isClaudeForcedToolChoiceIncapableModelId } from "./utils/tool-choice-capability";
 
-/** User-facing thinking levels, ordered least to most intensive. */
-export const enum Effort {
-	Minimal = "minimal",
-	Low = "low",
-	Medium = "medium",
-	High = "high",
-	XHigh = "xhigh",
-	Max = "max",
-	/** Opt-in long-running mode; not a reasoning depth. */
-	Persistent = "persistent",
-}
-
-export type StandardEffort = Exclude<Effort, Effort.Persistent>;
-
-export const THINKING_EFFORTS: readonly Effort[] = [
-	Effort.Minimal,
-	Effort.Low,
-	Effort.Medium,
-	Effort.High,
-	Effort.XHigh,
-	Effort.Max,
-	Effort.Persistent,
-];
-
-/** Ordered reasoning depths; excludes opt-in modes such as Persistent. */
-export const STANDARD_THINKING_EFFORTS: readonly StandardEffort[] = [
-	Effort.Minimal,
-	Effort.Low,
-	Effort.Medium,
-	Effort.High,
-	Effort.XHigh,
-	Effort.Max,
-];
+export { Effort, STANDARD_THINKING_EFFORTS, type StandardEffort, THINKING_EFFORTS };
 
 const DEFAULT_REASONING_EFFORTS: readonly Effort[] = [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High];
 const DEFAULT_REASONING_EFFORTS_WITH_XHIGH: readonly Effort[] = [
@@ -202,8 +171,7 @@ export const CLOUDFLARE_FALLBACK_MODEL: ApiModel<"anthropic-messages"> = {
 	maxTokens: 64000,
 };
 
-const kEnrichedModel = Symbol("model-thinking.enrichedModel");
-type ModelWithEnriched = ApiModel<Api> & { [kEnrichedModel]?: ApiModel<Api> };
+const enrichedModelCache = new WeakMap<object, ApiModel<Api>>();
 
 export function isGroqCompoundReasoningUnsupported(model: Pick<ApiModel<Api>, "provider" | "id">): boolean {
 	return model.provider === "groq" && (model.id === "groq/compound" || model.id === "groq/compound-mini");
@@ -216,8 +184,7 @@ export function isGroqCompoundReasoningUnsupported(model: Pick<ApiModel<Api>, "p
  * trust `model.thinking` and avoid inferring capabilities on demand.
  */
 export function enrichModelThinking<TApi extends Api>(model: ApiModel<TApi>): ApiModel<TApi> {
-	const tagged = model as ModelWithEnriched;
-	const cached = tagged[kEnrichedModel];
+	const cached = enrichedModelCache.get(model);
 	if (cached !== undefined) {
 		return cached as ApiModel<TApi>;
 	}
@@ -237,17 +204,11 @@ export function enrichModelThinking<TApi extends Api>(model: ApiModel<TApi>): Ap
 		const thinking = normalizedThinking ?? thinkingFromReasoningEffortMap(model) ?? inferModelThinking(model);
 		result = thinkingsEqual(normalizedThinking, thinking) ? model : { ...model, thinking };
 	}
-	// Stash the enriched copy on a non-enumerable slot so callers that hand us
-	// the same reference twice skip the work. `enumerable: false` is critical:
-	// many call sites build derived models via `{ ...model, ...overrides }`,
-	// which would otherwise copy this cache slot and trick us into returning
-	// the *original* enriched model — silently discarding the overrides.
-	Object.defineProperty(tagged, kEnrichedModel, {
-		value: result,
-		enumerable: false,
-		configurable: true,
-		writable: true,
-	});
+	// Keyed by object identity in a WeakMap so callers handing us the same
+	// reference twice skip recomputation without mutating hidden classes, and
+	// derived copies built via `{ ...model, ...overrides }` never inherit stale
+	// cached enrichment.
+	enrichedModelCache.set(model, result);
 	return result;
 }
 
@@ -286,6 +247,14 @@ function refreshModelThinkingInternal<TApi extends Api>(
 	}
 	if (!model.reasoning) {
 		return clearModelThinking(model);
+	}
+	// Explicitly advertised capability metadata carries authoritative levels and
+	// off-support; keep it instead of widening/narrowing from provider defaults.
+	if (model.thinking?.supportsOff !== undefined && modelSupportsReasoningControl(model)) {
+		const advertisedThinking = sanitizeThinkingConfigForModel(model, model.thinking);
+		if (advertisedThinking) {
+			return thinkingsEqual(model.thinking, advertisedThinking) ? model : { ...model, thinking: advertisedThinking };
+		}
 	}
 	let openAIReasoningControl: OpenAIReasoningControl | undefined;
 	if (model.api === "openai-completions") {
@@ -788,6 +757,12 @@ function anthropicModelHasRealXHighEffort<TApi extends Api>(model: ApiModel<TApi
 }
 
 function applyGeneratedModelPolicy(model: ApiModel<Api>, parsedModel: ParsedModel): void {
+	if ((isAstraVideoEndpoint(model) || modelSupportsCodexVideoFrames(model)) && !model.input.includes("audio")) {
+		model.input = [...model.input, "audio"];
+	}
+	if (isAstraVideoEndpoint(model) && !(model.compat && "supportsVideoRead" in model.compat)) {
+		model.compat = { ...model.compat, supportsVideoRead: true };
+	}
 	applyOpenAIModelPricing(model);
 	applyAnthropicModelPricing(model);
 	const copilotLimits = model.provider === "github-copilot" ? COPILOT_GENERATED_LIMITS[model.id] : undefined;
@@ -1258,7 +1233,9 @@ function thinkingsEqual(left: ThinkingConfig | undefined, right: ThinkingConfig 
 		left.mode !== right.mode ||
 		left.minLevel !== right.minLevel ||
 		left.maxLevel !== right.maxLevel ||
-		left.defaultLevel !== right.defaultLevel
+		left.defaultLevel !== right.defaultLevel ||
+		left.defaultOff !== right.defaultOff ||
+		left.supportsOff !== right.supportsOff
 	)
 		return false;
 	const leftLevels = left.levels;
@@ -1360,6 +1337,69 @@ export function modelSupportsPersistentReasoning(
 		?.reasoningEffortMap;
 	const declared = map?.[Effort.Persistent];
 	return typeof declared === "string" && declared.trim().length > 0;
+}
+
+function isAstraVideoEndpoint(model: ApiModel<Api>, resolvedBaseUrl?: string): boolean {
+	if (
+		model.provider !== "openai" ||
+		model.api !== "openai-responses" ||
+		model.id !== "gpt-6.3-astra" ||
+		(model.wireModelId !== undefined && model.wireModelId !== model.id)
+	)
+		return false;
+	for (const baseUrl of [model.baseUrl, resolvedBaseUrl]) {
+		if (!baseUrl) continue;
+		const url = URL.parse(baseUrl);
+		// URL.host retains non-default ports, but canonicalizes explicit HTTPS :443.
+		if (url?.protocol !== "https:" || url.host !== "api.openai.com" || url.username || url.password) return false;
+	}
+	return true;
+}
+
+/** Check both catalog and resolved endpoint: credentials can redirect an otherwise official model. */
+export function modelSupportsVideoRead(model: ApiModel<Api> | null | undefined, resolvedBaseUrl?: string): boolean {
+	return (
+		!!model?.compat &&
+		"supportsVideoRead" in model.compat &&
+		model.compat.supportsVideoRead === true &&
+		isAstraVideoEndpoint(model, resolvedBaseUrl)
+	);
+}
+
+/** ChatGPT Codex rejects native video_read. Only this verified route receives sampled images. */
+export function modelSupportsCodexVideoFrames(model: ApiModel<Api> | null | undefined): boolean {
+	if (
+		model?.provider !== "openai-codex" ||
+		model.api !== "openai-codex-responses" ||
+		model.id !== "gpt-6.3-astra" ||
+		(model.wireModelId ?? model.id) !== model.id ||
+		!model.input.includes("image")
+	)
+		return false;
+	if (!model.baseUrl) return true;
+	const url = URL.parse(model.baseUrl);
+	return (
+		url?.origin === "https://chatgpt.com" &&
+		!url.username &&
+		!url.password &&
+		!url.search &&
+		!url.hash &&
+		/^\/backend-api(?:\/codex(?:\/responses)?)?\/*$/.test(url.pathname)
+	);
+}
+
+/** Only verified Astra routes accept inline sound. Never infer support from an alias or an image capability. */
+export function modelSupportsAudioInput(model: ApiModel<Api> | null | undefined, resolvedBaseUrl?: string): boolean {
+	if (!model?.input.includes("audio")) return false;
+	return (
+		isAstraVideoEndpoint(model, resolvedBaseUrl) ||
+		(modelSupportsCodexVideoFrames(model) &&
+			(!resolvedBaseUrl || modelSupportsCodexVideoFrames({ ...model, baseUrl: resolvedBaseUrl })))
+	);
+}
+
+export function modelSupportsVideoAttachments(model: ApiModel<Api> | null | undefined): boolean {
+	return modelSupportsVideoRead(model) || modelSupportsCodexVideoFrames(model);
 }
 
 /** The endpoints whose operators ship the experimental persistent contract. */

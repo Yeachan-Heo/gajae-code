@@ -700,7 +700,9 @@ describe("auto-compaction usage limit rotates the session credential", () => {
 
 			expect(compactSpy.mock.calls).toHaveLength(callsBeforeLaterCompaction);
 			expect(ends).toHaveLength(2);
-			expect(ends[1]?.errorMessage).toContain("No available stored credential");
+			expect(ends[1]?.errorMessage).toContain("Auto-compaction paused");
+			expect(ends[1]?.errorMessage).toContain("until ");
+			expect(ends[1]?.errorMessage).not.toContain("No available stored credential");
 		} finally {
 			if (previousA === undefined) delete process.env.GJC_TEST_COMPACTION_DUP_KEY_A;
 			else process.env.GJC_TEST_COMPACTION_DUP_KEY_A = previousA;
@@ -922,6 +924,11 @@ describe("auto-compaction usage limit rotates the session credential", () => {
 		expect(authStorage.isCredentialAvailable("openai-codex", pinnedRow.id)).toBe(false);
 		expect(authStorage.isCredentialAvailable("openai-codex", healthyRow.id)).toBe(true);
 		expect(compactSpy).not.toHaveBeenCalled();
-		expect(ends[0]?.errorMessage).toContain("No available stored credential");
+		expect(ends[0]?.errorMessage).toContain("Auto-compaction paused");
+		expect(ends[0]?.errorMessage).toContain("usage limit");
+		expect(ends[0]?.errorMessage).toContain("hard credential pin");
+		expect(ends[0]?.errorMessage).toContain("/model");
+		expect(ends[0]?.errorMessage).not.toContain("/credential");
+		expect(ends[0]?.errorMessage).not.toContain("No available stored credential");
 	});
 });

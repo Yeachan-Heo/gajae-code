@@ -470,6 +470,7 @@ async function fetchAndRenderPrDiff(
 export class IssueProtocolHandler implements ProtocolHandler {
 	readonly scheme = "issue";
 	readonly immutable = true;
+	readonly remoteBacked = true;
 
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
 		if (context?.signal?.aborted) {
@@ -519,6 +520,7 @@ export class IssueProtocolHandler implements ProtocolHandler {
 export class PrProtocolHandler implements ProtocolHandler {
 	readonly scheme = "pr";
 	readonly immutable = true;
+	readonly remoteBacked = true;
 
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
 		if (context?.signal?.aborted) {

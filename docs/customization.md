@@ -224,7 +224,7 @@ not listed in either scope's `disabledServers`, and not `autoload: false`.
 Project HTTP and SSE MCP loading is on by default. A project stdio server
 starts only when the user config sets `mcp.enableProjectConfig` to true; a
 project settings file cannot set that flag, and `false` disables every
-project-scope source. `--no-mcp` opts one standalone
+project-scope source, including MCP servers from project plugin bundles. `--no-mcp` opts one standalone
 session out of conventional native autoload; an exact-file `--mcp-config` is a
 separate top-level opt-in that replaces conventional autoload.
 

@@ -72,8 +72,11 @@ describe("SessionRouter exit promptness", () => {
 
 	test("every bounded Router wait is cancellable", () => {
 		const cancellable = ROUTER_SOURCE.match(/cancellableSleep\(/g) ?? [];
-		// startup attach budget, shutdown timeout, notification work, replay backoff
-		expect(cancellable.length).toBeGreaterThanOrEqual(4);
+		// startup attach budget, shutdown timeout, replay backoff. Notification work uses
+		// a pausable setTimeout cleared in its finally path instead of cancellableSleep.
+		expect(cancellable.length).toBeGreaterThanOrEqual(3);
+		// The pausable notification timer must still be cleared when work settles or stops.
+		expect(ROUTER_SOURCE).toInclude("clearTimeoutImpl(timer)");
 	});
 
 	test("start unrefs its reconcile interval and stop clears the same handle", async () => {

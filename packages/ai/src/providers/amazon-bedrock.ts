@@ -41,7 +41,17 @@ import { normalizeToolCallId, resolveCacheRetention, sanitizeJsonStrings } from 
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { transportFailureFacts } from "../utils/fallback-transport";
 import { appendRawHttpRequestDumpFor400, type RawHttpRequestDump, withHttpStatus } from "../utils/http-inspector";
-import { captureUnicodeEscapeEvidence, parseStreamingJson } from "../utils/json-parse";
+import {
+	captureUnicodeEscapeEvidence,
+	parseStreamingJson,
+	shouldRefreshStreamingPartialJson,
+} from "../utils/json-parse";
+import {
+	finalizeProviderDispatch,
+	invokeProviderDispatch,
+	markLocalDispatchRefusal,
+	type ProviderDispatchFinalizer,
+} from "../utils/provider-dispatch";
 import { resolveRetryBudget } from "../utils/retry-budget";
 import { flattenToolRootCombinators, toolWireSchema } from "../utils/schema";
 import {
@@ -85,6 +95,7 @@ export interface BedrockOptions extends StreamOptions {
 }
 
 type Block = (TextContent | ThinkingContent | ToolCall) & { index?: number; partialJson?: string };
+const bedrockToolCallLastParsedLength = new WeakMap<ToolCall, number>();
 
 // ---------- Bedrock wire-format types ----------
 // Mirrors only what we actually consume from `ConverseStreamRequest` /
@@ -339,17 +350,34 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 				);
 				const retryBodyText = JSON.stringify(commandInput);
 				const retryBody = new TextEncoder().encode(retryBodyText);
+				const retryHeaders = await buildRequestHeaders(retryBody);
 				if (rawRequestDump) rawRequestDump.body = commandInput;
+				let finalizeDispatch: ProviderDispatchFinalizer | undefined;
 				return fetchWithRetry(url, {
 					method: "POST",
-					headers: await buildRequestHeaders(retryBody),
+					headers: retryHeaders,
 					body: retryBody,
 					redirect: "error",
 					signal: options.signal,
 					maxAttempts: 1,
+					prepareInit: async () => {
+						finalizeDispatch = await invokeProviderDispatch(options.onProviderDispatch, {
+							api: model.api,
+							url,
+							method: "POST",
+							headers: new Headers(retryHeaders),
+							body: retryBodyText,
+						});
+						return {};
+					},
+					beforeFetch: () => {
+						finalizeProviderDispatch(finalizeDispatch);
+						finalizeDispatch = undefined;
+					},
 				});
 			};
 
+			let finalizeDispatch: ProviderDispatchFinalizer | undefined;
 			let response = await fetchWithRetry(url, {
 				method: "POST",
 				headers: requestHeaders,
@@ -357,6 +385,20 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 				redirect: "error",
 				signal: options.signal,
 				maxAttempts: resolveRetryBudget(options.requestMaxRetries, 4) + 1,
+				prepareInit: async () => {
+					finalizeDispatch = await invokeProviderDispatch(options.onProviderDispatch, {
+						api: model.api,
+						url,
+						method: "POST",
+						headers: new Headers(requestHeaders),
+						body: bodyText,
+					});
+					return {};
+				},
+				beforeFetch: () => {
+					finalizeProviderDispatch(finalizeDispatch);
+					finalizeDispatch = undefined;
+				},
 			});
 
 			if (!response.ok && sentForcedToolChoice) {
@@ -475,16 +517,16 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 				throw new Error(output.errorMessage ?? "An unknown error occurred");
 			}
 
+			finalizeOpenBedrockBlocks(blocks);
+
 			output.duration = Date.now() - startTime;
 			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
 			stream.push({ type: "done", reason: output.stopReason, message: output });
 			stream.end();
 		} catch (error) {
-			for (const block of output.content) {
-				delete (block as Block).index;
-				delete (block as Block).partialJson;
-			}
+			finalizeOpenBedrockBlocks(blocks);
 			output.stopReason = options.signal?.aborted ? "aborted" : "error";
+			markLocalDispatchRefusal(output, error);
 			output.errorStatus = extractHttpStatusFromError(error);
 			output.transportFailure = transportFailureFacts(error);
 			const baseMessage = error instanceof Error ? error.message : JSON.stringify(error);
@@ -518,6 +560,23 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 
 	return stream;
 };
+
+function finalizeOpenBedrockBlocks(blocks: Block[]): void {
+	for (const block of blocks) {
+		if (block.type === "toolCall") {
+			if (typeof block.partialJson === "string" && block.partialJson.trim()) {
+				const parsedArguments: unknown = parseStreamingJson(block.partialJson);
+				if (parsedArguments !== null && typeof parsedArguments === "object" && !Array.isArray(parsedArguments)) {
+					block.arguments = parsedArguments as Record<string, unknown>;
+				}
+				captureUnicodeEscapeEvidence(block, block.partialJson);
+			}
+			bedrockToolCallLastParsedLength.delete(block);
+		}
+		delete block.index;
+		delete block.partialJson;
+	}
+}
 
 function safeParsePayload(payload: Uint8Array): unknown {
 	if (payload.length === 0) return {};
@@ -576,9 +635,14 @@ function handleContentBlockDelta(
 			stream.push({ type: "text_delta", contentIndex: index, delta: delta.text, partial: output });
 		}
 	} else if (delta?.toolUse && block?.type === "toolCall") {
-		block.partialJson = (block.partialJson || "") + (delta.toolUse.input || "");
-		block.arguments = parseStreamingJson(block.partialJson);
-		stream.push({ type: "toolcall_delta", contentIndex: index, delta: delta.toolUse.input || "", partial: output });
+		const inputDelta = delta.toolUse.input || "";
+		block.partialJson = (block.partialJson || "") + inputDelta;
+		const lastParsedArgsLength = bedrockToolCallLastParsedLength.get(block) ?? 0;
+		if (shouldRefreshStreamingPartialJson(block.partialJson.length, lastParsedArgsLength, inputDelta.length)) {
+			block.arguments = parseStreamingJson(block.partialJson);
+			bedrockToolCallLastParsedLength.set(block, block.partialJson.length);
+		}
+		stream.push({ type: "toolcall_delta", contentIndex: index, delta: inputDelta, partial: output });
 	} else if (delta?.reasoningContent) {
 		let thinkingBlock = block;
 		let thinkingIndex = index;
@@ -657,6 +721,7 @@ function handleContentBlockStop(
 			block.arguments = parseStreamingJson(block.partialJson);
 			captureUnicodeEscapeEvidence(block, block.partialJson ?? "");
 			delete (block as Block).partialJson;
+			bedrockToolCallLastParsedLength.delete(block);
 			stream.push({ type: "toolcall_end", contentIndex: index, toolCall: block, partial: output });
 			break;
 	}

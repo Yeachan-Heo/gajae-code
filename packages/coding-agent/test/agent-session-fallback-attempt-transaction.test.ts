@@ -6,6 +6,11 @@ import * as compactionModule from "@gajae-code/agent-core/compaction";
 import { type AssistantMessage, getBundledModel, type Model, type ToolCall } from "@gajae-code/ai";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
+import {
+	isLocalDispatchRefusalMessage,
+	markLocalDispatchRefusal,
+	markLocalDispatchRefusalError,
+} from "@gajae-code/ai/utils/provider-dispatch";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { ExtensionRunner } from "@gajae-code/coding-agent/extensibility/extensions/runner";
@@ -66,6 +71,40 @@ function failedStream(model: Model): AssistantMessageEventStream {
 	});
 	return stream;
 }
+function localDispatchRefusalStream(model: Model, authenticated: boolean): AssistantMessageEventStream {
+	const stream = new AssistantMessageEventStream();
+	queueMicrotask(() => {
+		const message: AssistantMessage = {
+			role: "assistant",
+			content: [],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "error",
+			errorMessage: "Provider configuration changed.",
+			errorKind: "local_dispatch_refusal",
+			errorCode: "model_unavailable",
+			timestamp: Date.now(),
+		};
+		if (authenticated) {
+			const refusal = Object.assign(new Error(message.errorMessage), { code: "model_unavailable" });
+			markLocalDispatchRefusalError(refusal);
+			markLocalDispatchRefusal(message, refusal);
+		}
+		stream.push({ type: "start", partial: message });
+		stream.push({ type: "error", reason: "error", error: message });
+	});
+	return stream;
+}
+
 function typedFirstEventTimeoutStream(model: Model): AssistantMessageEventStream {
 	const stream = new AssistantMessageEventStream();
 	queueMicrotask(() => {
@@ -483,6 +522,209 @@ describe("AgentSession managed fallback attempt transaction", () => {
 		);
 		return { agent, primary, fallback };
 	}
+
+	it("publishes the selected managed row's lookup generation even when both lookups race rotation", async () => {
+		const provider = "openai-codex";
+		const alias = "openai-codex-device";
+		const primary = getBundledModel(provider, "gpt-5.1-codex");
+		if (!primary) throw new Error("Expected bundled Codex model");
+		await authStorage.set(provider, [{ type: "api_key", key: "first-fixture-key" }]);
+		const registry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
+		const source = `fixture:${tempDir.path()}`;
+		const { id, name, reasoning, input, cost, contextWindow, maxTokens } = primary;
+		registry.registerProvider(
+			alias,
+			{
+				baseUrl: primary.baseUrl,
+				api: primary.api,
+				oauth: {
+					name: "Fixture OAuth",
+					async login() {
+						throw new Error("Unexpected fixture login");
+					},
+				},
+				models: [{ id, name, reasoning, input, cost, contextWindow, maxTokens }],
+			},
+			source,
+		);
+		try {
+			// Make a new row eligible only after the canonical entry has exhausted its pool.
+			const mark = authStorage.markUsageLimitReached.bind(authStorage);
+			vi.spyOn(authStorage, "markUsageLimitReached").mockImplementationOnce(async (...args) => {
+				const result = await mark(...args);
+				authStorage.upsertCredential(provider, { type: "api_key", key: "next-fixture-key" });
+				return result;
+			});
+			const generation = () => authStorage.getProviderConfigurationGeneration(alias, registry.getAuthStorageOwner());
+			const lookups: Array<{ row: number | undefined; generation: number }> = [];
+			const lookup = registry.getApiKeyWithCredentialRowId.bind(registry);
+			vi.spyOn(registry, "getApiKeyWithCredentialRowId").mockImplementation(async (...args) => {
+				const before = generation();
+				const result = await lookup(...args);
+				lookups.push({ row: result.credentialRowId, generation: before });
+				authStorage.setRuntimeApiKey(provider, "transient-fixture-key");
+				authStorage.removeRuntimeApiKey(provider);
+				return result;
+			});
+			const requests: Array<{ provider: string; key?: string; row?: number; generation?: number }> = [];
+			const agent = new Agent({
+				initialState: { model: primary, systemPrompt: ["test"], tools: [], messages: [] },
+				getApiKey: name => registry.getApiKeyForProvider(name, session!.credentialSessionId),
+				streamFn: (model, context, options) => {
+					requests.push({
+						provider: model.provider,
+						key: options?.apiKey,
+						row: options?.credentialId,
+						generation: options?.credentialGeneration,
+					});
+					if (requests.length === 1) return failedStream(model);
+					return createMockModel({ responses: [{ content: ["accepted"] }] }).stream(model, context, options);
+				},
+			});
+			const settings = Settings.isolated({ "compaction.enabled": false, "retry.baseDelayMs": 1 });
+			settings.setModelRole("default", selector(primary));
+			session = new AgentSession({
+				agent,
+				sessionManager: SessionManager.inMemory(),
+				settings,
+				modelRegistry: registry,
+			});
+			session.setConfiguredModelChain(
+				"default",
+				[selector(primary), `${alias}/${primary.id}`, "openai/gpt-4o-mini"],
+				"test",
+			);
+			await session.prompt("rotate at fallback lookup");
+			await session.waitForIdle();
+			expect(lookups).toHaveLength(2);
+			expect(lookups[0]!.row).toBeDefined();
+			expect(lookups[1]!.row).toBe(lookups[0]!.row);
+			expect(lookups[1]!.generation).toBeGreaterThan(lookups[0]!.generation);
+			expect(generation()).toBeGreaterThan(lookups[1]!.generation);
+			expect(requests).toHaveLength(2);
+			expect(requests[1]).toEqual({ provider: alias, key: "next-fixture-key", ...lookups[1] });
+		} finally {
+			registry.clearSourceRegistrations(source);
+		}
+	});
+
+	it("keeps an authenticated local dispatch refusal terminal without advancing the configured chain", async () => {
+		const calls: string[] = [];
+		const { primary } = createSession(model => {
+			calls.push(selector(model));
+			return localDispatchRefusalStream(model, true);
+		});
+
+		await session!.prompt("stop on local refusal");
+		await session!.waitForIdle();
+
+		expect(calls).toEqual([selector(primary)]);
+		expect(session!.model?.id).toBe(primary.id);
+		const assistants = session!.messages.filter(
+			(message): message is AssistantMessage => message.role === "assistant",
+		);
+		expect(assistants).toHaveLength(1);
+		expect(assistants[0]).toMatchObject({
+			stopReason: "error",
+			errorKind: "local_dispatch_refusal",
+			errorCode: "model_unavailable",
+		});
+		expect(isLocalDispatchRefusalMessage(assistants[0])).toBe(true);
+	});
+
+	it("stops repeated admission-rejected tool batches without retrying or switching models", async () => {
+		const calls: string[] = [];
+		const executed: string[] = [];
+		const tool: AgentTool = {
+			name: "read",
+			label: "Read",
+			description: "Reads a fixture",
+			parameters: z.object({}),
+			execute: async () => {
+				executed.push("read");
+				return { content: [{ type: "text", text: "ok" }] };
+			},
+		};
+		const { primary } = createSession(
+			(model, context, options) => {
+				calls.push(selector(model));
+				// Keep the test bounded if the breaker regresses and the session retries.
+				if (calls.length > 8) {
+					return createMockModel({ responses: [{ content: ["runaway guard"] }] }).stream(model, context, options);
+				}
+				options?.onPayloadObserved?.({
+					tools: [{ type: "function", function: { name: "proxy_read" } }],
+				});
+				const stream = new AssistantMessageEventStream();
+				queueMicrotask(() => {
+					const message: AssistantMessage = {
+						role: "assistant",
+						content: [
+							{
+								type: "toolCall",
+								id: `call-${calls.length}`,
+								name: "read",
+								arguments: {},
+							},
+						],
+						api: model.api,
+						provider: model.provider,
+						model: model.id,
+						usage: {
+							input: 0,
+							output: 0,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 0,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+						stopReason: "toolUse",
+						timestamp: Date.now(),
+					};
+					stream.push({ type: "start", partial: message });
+					stream.push({ type: "done", reason: "toolUse", message });
+				});
+				return stream;
+			},
+			3,
+			{ tools: [tool] },
+		);
+
+		await session!.prompt("stop on repeated rejected tool calls");
+		await session!.waitForIdle();
+
+		expect(calls).toEqual([selector(primary), selector(primary)]);
+		expect(executed).toEqual([]);
+		const assistants = session!.messages.filter(
+			(message): message is AssistantMessage => message.role === "assistant",
+		);
+		const terminal = assistants.at(-1);
+		expect(terminal).toMatchObject({
+			stopReason: "error",
+			errorMessage: expect.stringContaining("rejected by tool admission"),
+		});
+		expect(isLocalDispatchRefusalMessage(terminal)).toBe(true);
+	});
+
+	it("treats an unauthenticated local_dispatch_refusal label as an ordinary provider failure", async () => {
+		const calls: string[] = [];
+		createSession((model, context, options) => {
+			calls.push(selector(model));
+			if (calls.length === 1) return localDispatchRefusalStream(model, false);
+			return createMockModel({ responses: [{ content: ["fallback accepted"] }] }).stream(model, context, options);
+		});
+
+		await session!.prompt("treat spoofed label as provider error");
+		await session!.waitForIdle();
+
+		expect(calls.length).toBeGreaterThan(1);
+		const assistants = session!.messages.filter(
+			(message): message is AssistantMessage => message.role === "assistant",
+		);
+		const terminal = assistants.at(-1);
+		expect(terminal?.stopReason).toBe("stop");
+		expect(terminal?.content[0]).toMatchObject({ type: "text", text: "fallback accepted" });
+	});
 
 	it("discards failed managed attempts and publishes the accepted lifecycle once in order", async () => {
 		const calls: string[] = [];

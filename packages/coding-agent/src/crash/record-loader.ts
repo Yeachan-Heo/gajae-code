@@ -20,10 +20,14 @@ import {
 	computeCrashFingerprintV1,
 	computeCrashFingerprintV2,
 	computeCrashFingerprintV3,
+	computeCrashFingerprintV4,
+	computeCrashFingerprintV5,
 	computeHandledErrorFingerprint,
 	computeHandledErrorFingerprintV1,
 	computeHandledErrorFingerprintV2,
 	computeHandledErrorFingerprintV3,
+	computeHandledErrorFingerprintV4,
+	computeHandledErrorFingerprintV5,
 	parseCrashRecordMarker,
 } from "@gajae-code/utils";
 
@@ -69,27 +73,49 @@ function findBoundFingerprint(
 			if (remaining.length > 0) stackCandidates.push(remaining.slice(0, -1).join("\n").trimEnd());
 			for (const stack of stackCandidates) {
 				const input = { name, message, stack };
-				const fatalFingerprint = computeCrashFingerprintForVersion(input, markerVersion, false);
-				if (fatalFingerprint?.fingerprint === markerFingerprint) return fatalFingerprint;
-				const handledFingerprint = computeCrashFingerprintForVersion(input, markerVersion, true);
-				if (handledFingerprint?.fingerprint === markerFingerprint) return handledFingerprint;
+				for (const fingerprint of crashFingerprintsForVersion(input, markerVersion, false)) {
+					if (fingerprint.fingerprint === markerFingerprint) return fingerprint;
+				}
+				for (const fingerprint of crashFingerprintsForVersion(input, markerVersion, true)) {
+					if (fingerprint.fingerprint === markerFingerprint) return fingerprint;
+				}
 			}
 		}
 	}
 	return undefined;
 }
 
-function computeCrashFingerprintForVersion(
+function crashFingerprintsForVersion(
 	input: { name: string; message: string; stack: string },
 	version: number,
 	handled: boolean,
-): CrashFingerprint | undefined {
-	if (version === 1) return handled ? computeHandledErrorFingerprintV1(input) : computeCrashFingerprintV1(input);
-	if (version === 2) return handled ? computeHandledErrorFingerprintV2(input) : computeCrashFingerprintV2(input);
-	if (version === 3) return handled ? computeHandledErrorFingerprintV3(input) : computeCrashFingerprintV3(input);
-	if (version === CRASH_FINGERPRINT_VERSION)
-		return handled ? computeHandledErrorFingerprint(input) : computeCrashFingerprint(input);
-	return undefined;
+): CrashFingerprint[] {
+	if (version === 1) {
+		return [handled ? computeHandledErrorFingerprintV1(input) : computeCrashFingerprintV1(input)];
+	}
+	if (version === 2) {
+		return [handled ? computeHandledErrorFingerprintV2(input) : computeCrashFingerprintV2(input)];
+	}
+	if (version === 3) {
+		return [handled ? computeHandledErrorFingerprintV3(input) : computeCrashFingerprintV3(input)];
+	}
+	if (version === 4) {
+		// Early v4 writers re-masked persisted text. Later writers consumed it directly,
+		// folding flattened auth cues unless the marker was a literal diagnostic.
+		const compute = handled ? computeHandledErrorFingerprintV4 : computeCrashFingerprintV4;
+		return [
+			compute(input),
+			compute(input, { alreadyMasked: true }),
+			compute(input, { alreadyMasked: true, preserveV3LiteralAuthMarkers: true }),
+		];
+	}
+	if (version === 5) {
+		const compute = handled ? computeHandledErrorFingerprintV5 : computeCrashFingerprintV5;
+		return [compute(input, { alreadyMasked: true }), compute(input)];
+	}
+	if (version !== CRASH_FINGERPRINT_VERSION) return [];
+	const compute = handled ? computeHandledErrorFingerprint : computeCrashFingerprint;
+	return [compute(input, { alreadyMasked: true })];
 }
 
 /**

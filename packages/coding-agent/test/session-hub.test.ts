@@ -1,5 +1,6 @@
 import { beforeAll, expect, test } from "bun:test";
 import { type MouseEvent, type TUI, visibleWidth } from "@gajae-code/tui";
+import { Settings } from "../src/config/settings";
 import { BUILTIN_SLASH_COMMANDS } from "../src/extensibility/slash-commands";
 import { SessionHub } from "../src/modes/components/session-hub";
 import { SessionObserverOverlayComponent } from "../src/modes/components/session-observer-overlay";
@@ -15,8 +16,12 @@ import { type BuiltinSlashCommandRuntime, executeBuiltinSlashCommand } from "../
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../src/task/types";
 import { SubsessionTool } from "../src/tools/subsession";
 import { EventBus } from "../src/utils/event-bus";
+import { createMainRootStub } from "./helpers/main-root-stub";
 
-beforeAll(() => initTheme());
+beforeAll(async () => {
+	initTheme();
+	await Settings.init({ inMemory: true });
+});
 test("hub autocomplete, tab and exact target dispatch share the TUI entry without clearing another draft", async () => {
 	const command = BUILTIN_SLASH_COMMANDS.find(item => item.name === "hub");
 	expect(command?.getArgumentCompletions?.("")?.map(item => item.value)).toEqual(["sessions ", "jobs ", "irc "]);
@@ -175,25 +180,44 @@ test("mounted hub returns input to the same editor after browsing other tabs", a
 	};
 	let focus = editor;
 	let hidden = 0;
-	const controller = new SelectorController({
-		editor,
-		ircLedger: new IrcObservationLedger(),
-		session: { getSessionAgentDir: () => "/tmp" },
-		sessionManager: { getEntries: () => [] },
-		settings: { getAgentDir: () => "/tmp" },
-		keybindings: { getKeys: () => ["ctrl+x"] },
-		ui: {
-			showOverlay: () => ({
-				hide() {
-					hidden++;
+	const controller = new SelectorController(
+		(() => {
+			const ctx = {
+				editor,
+				editorContainer: { clear() {}, addChild() {}, detachChild() {} },
+				ircLedger: new IrcObservationLedger(),
+				session: { getSessionAgentDir: () => "/tmp" },
+				sessionManager: { getEntries: () => [] },
+				settings: { getAgentDir: () => "/tmp" },
+				keybindings: { getKeys: () => ["ctrl+x"] },
+				ui: {
+					showOverlay: () => ({
+						hide() {
+							hidden++;
+						},
+					}),
+					setFocus(component: typeof editor) {
+						focus = component;
+					},
+					requestRender() {},
 				},
-			}),
-			setFocus(component: typeof editor) {
-				focus = component;
-			},
-			requestRender() {},
-		},
-	} as unknown as InteractiveModeContext);
+			} as unknown as InteractiveModeContext;
+			const context = ctx as unknown as {
+				editor: unknown;
+				editorContainer: { clear(): void; addChild(child: unknown): void; detachChild?(child: unknown): void };
+				ui: { setFocus(component: unknown): void; requestRender(): void };
+				restoreComposer?: () => void;
+				mainRoot?: unknown;
+			};
+			context.mainRoot = createMainRootStub({
+				editor: context.editor,
+				editorContainer: context.editorContainer,
+				ui: context.ui,
+				getRestoreComposer: () => context.restoreComposer,
+			});
+			return ctx;
+		})(),
+	);
 	for (let i = 0; i < 2; i++) {
 		await controller.showSessionObserver(registry);
 		for (const key of ["\t", "\t", "g", back]) focus.handleInput(key);
@@ -209,7 +233,7 @@ test("roster survives empty startup; tab switches retain target, input owns arro
 	for (const id of ["검토", "review"])
 		bus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, { id, agent: "executor", status: "started", index: 0 });
 	keys("j", "\r", "i", "draft", "\t", "\x1b[D");
-	expect(view()).toContain("Steer 검토");
+	expect(view()).toContain("Steer review");
 	keys(back, "\t", prev, "i");
 	expect(view(120)).toContain("draft");
 	keys(esc, "]", "i");
@@ -356,5 +380,20 @@ test("failed subsession cards show local admission reasons without backend outpu
 		} finally {
 			component.dispose();
 		}
+	}
+});
+
+test("wide roster preview composer advertises focus instead of an ignored composer action", async () => {
+	const { bus, keys, view, hub } = fixture();
+	try {
+		bus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, { id: "review", agent: "executor", status: "started", index: 0 });
+		keys("j");
+		await Bun.sleep(0);
+		const text = view(120);
+		expect(text).toContain("Read-only · Enter to focus");
+		expect(text).not.toContain("i: steer");
+		expect(text).not.toContain("i: prompt");
+	} finally {
+		hub.dispose();
 	}
 });

@@ -128,13 +128,14 @@ async function runFixture(scenario: "complete" | "dispose-in-flight" | "rescope"
 			"async:\n  enabled: true\nmarketplace:\n  autoUpdate: off\n",
 		);
 		// A models.yml apiKey is a runtime override, not transferable persisted auth.
+		const origin = `http://127.0.0.1:${provider.port}`;
 		await fs.writeFile(
 			path.join(agentDir, "models.yml"),
-			`providers:\n  fixture:\n    baseUrl: http://127.0.0.1:${provider.port}/v1\n    credential: store\n    api: openai-completions\n    models:\n      - id: fixture-model\n        name: Fixture Model\n        contextWindow: 32768\n        maxTokens: 4096\n`,
+			`providers:\n  fixture:\n    baseUrl: ${origin}/v1\n    credential: store\n    api: openai-completions\n    models:\n      - id: fixture-model\n        name: Fixture Model\n        contextWindow: 32768\n        maxTokens: 4096\n`,
 		);
 		const auth = await discoverAuthStorage(agentDir, await resolveStartupAuthConfig(agentDir));
 		storage = auth;
-		await auth.set("fixture", { type: "api_key", key: "fixture-key" });
+		await auth.set("fixture", { type: "api_key", key: "fixture-key", origin });
 		await fs.mkdir(path.join(root, "tmp"), { mode: 0o700 });
 		const env = createFixtureBrokerEnvironment(root, agentDir);
 		// Exercise a real headless child independently of the runner's tmux and

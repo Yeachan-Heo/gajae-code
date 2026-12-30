@@ -192,6 +192,68 @@ test("SdkClient gates requests on hello and correlates success and typed errors"
 	});
 });
 
+test("SdkClient defers hello and response settlement out of the WebSocket message callback", async () => {
+	await withFakeTransport(async () => {
+		const client = new SdkClient("ws://sdk.test", "token", { reconnectAttempts: 0 });
+		const connecting = client.connect();
+		const socket = FakeWebSocket.instances[0];
+		let connected = false;
+		const markedConnection = connecting.then(() => {
+			connected = true;
+		});
+		socket.open();
+		await flush();
+		socket.message({ type: "hello", connectionId: "connection" });
+		for (let index = 0; index < 8; index++) await flush();
+		expect(connected).toBe(false);
+		await markedConnection;
+		expect(connected).toBe(true);
+
+		const request = client.control("turn.prompt", { text: "hello" });
+		await flush();
+		const frame = sent(socket);
+		if (typeof frame.id !== "string") throw new Error("request id missing");
+		let settled = false;
+		const markedResponse = request.then(value => {
+			settled = true;
+			return value;
+		});
+		socket.message({ type: "control_response", id: frame.id, ok: true, result: { accepted: true } });
+		for (let index = 0; index < 8; index++) await flush();
+		expect(settled).toBe(false);
+		await expect(markedResponse).resolves.toMatchObject({ result: { accepted: true } });
+		expect(settled).toBe(true);
+		await client.close();
+	});
+});
+
+test("SdkClient delivers follow-up frames after deferred response continuations", async () => {
+	await withFakeTransport(async () => {
+		const client = new SdkClient("ws://sdk.test", "token", { reconnectAttempts: 0 });
+		const socket = await connect(client);
+		let correlated = false;
+		const observed: boolean[] = [];
+		client.onFrame(frame => {
+			if (frame.type === "event") observed.push(correlated);
+		});
+
+		const request = client.control("turn.prompt", { text: "hello" });
+		await flush();
+		const frame = sent(socket);
+		if (typeof frame.id !== "string") throw new Error("request id missing");
+		const markedResponse = request.then(value => {
+			correlated = true;
+			return value;
+		});
+		socket.message({ type: "control_response", id: frame.id, ok: true, result: { accepted: true } });
+		socket.message({ type: "event", kind: "agent_end", payload: {} });
+		await expect(markedResponse).resolves.toMatchObject({ result: { accepted: true } });
+		await Bun.sleep(0);
+		expect(observed).toEqual([true]);
+		await client.close();
+	});
+});
+
 test("SdkClient sends configured capabilities in the client hello", async () => {
 	await withFakeTransport(async () => {
 		const client = new SdkClient("ws://sdk.test", "token", {
@@ -320,6 +382,47 @@ test("SdkClient settles owner responses before isolated frame observers", async 
 		await expect(request).resolves.toMatchObject({ result: { settled: true } });
 		expect(observed).toEqual(["control_response", "after-close"]);
 		await closePromise;
+	});
+});
+
+test("SdkClient preserves frame observer arrival order across deferred correlated responses", async () => {
+	await withFakeTransport(async () => {
+		const client = new SdkClient("ws://sdk.test", "token");
+		const socket = await connect(client);
+		const observed: string[] = [];
+		client.onFrame(frame => {
+			if (frame.type === "control_response" && typeof frame.id === "string") {
+				observed.push(`response:${frame.id}`);
+				return;
+			}
+			if (frame.type === "event") {
+				const payload = frame.payload as { event_type?: unknown; type?: unknown } | undefined;
+				observed.push(String(payload?.event_type ?? payload?.type));
+			}
+		});
+		let atFirstContinuation: string[] = [];
+		let atSecondContinuation: string[] = [];
+		const first = client.control("first").then(() => {
+			atFirstContinuation = observed.slice();
+		});
+		const second = client.control("second").then(() => {
+			atSecondContinuation = observed.slice();
+		});
+		await flush();
+		const firstFrame = sent(socket, 0);
+		const secondFrame = sent(socket, 1);
+
+		socket.message({ type: "control_response", id: firstFrame.id, ok: true, result: { settled: true } });
+		socket.message({ type: "event", payload: { type: "agent_start" } });
+		socket.message({ type: "control_response", id: secondFrame.id, ok: true, result: { settled: true } });
+		expect(observed).toEqual([]);
+
+		await Promise.all([first, second]);
+		for (let index = 0; index < 6 && observed.length < 3; index++) await Bun.sleep(0);
+		expect(atFirstContinuation).toEqual([`response:${firstFrame.id}`]);
+		expect(atSecondContinuation).toEqual([`response:${firstFrame.id}`, "agent_start", `response:${secondFrame.id}`]);
+		expect(observed).toEqual([`response:${firstFrame.id}`, "agent_start", `response:${secondFrame.id}`]);
+		await client.close();
 	});
 });
 
@@ -609,6 +712,9 @@ test("SdkClient isolates reconnect observers from transport settlement", async (
 		client.onReconnect(() => {
 			notifications.push("reconnected");
 		});
+		client.onFrame(frame => {
+			if (frame.type === "event") notifications.push("live");
+		});
 
 		first.readyState = FakeWebSocket.CLOSED;
 		first.emit("close");
@@ -619,12 +725,13 @@ test("SdkClient isolates reconnect observers from transport settlement", async (
 		const replacement = FakeWebSocket.instances[1];
 		replacement.open();
 		replacement.message({ type: "hello", connectionId: "second" });
+		replacement.message({ type: "event", seq: 3 });
 		for (let index = 0; index < 4; index++) await flush();
 		const frame = sent(replacement);
 		replacement.message({ type: "control_response", id: frame.id, ok: true });
 
 		await expect(request).resolves.toMatchObject({ ok: true });
-		expect(notifications).toEqual(["reconnected"]);
+		expect(notifications).toEqual(["reconnected", "live"]);
 		await client.close();
 	});
 });

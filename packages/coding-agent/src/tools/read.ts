@@ -1,8 +1,9 @@
 import { Database } from "bun:sqlite";
-import type * as fs from "node:fs/promises";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@gajae-code/agent-core";
-import type { ImageContent, TextContent } from "@gajae-code/ai/core";
+import type { ImageContent, TextContent, VideoMetadataWireOutput, VideoReadMediaWireOutput } from "@gajae-code/ai/core";
+import { getVideoMediaBudget, VIDEO_LIMIT_DIAGNOSTIC } from "@gajae-code/ai/video-limits";
 import type { SummaryResult } from "@gajae-code/natives";
 import type { Component } from "@gajae-code/tui";
 import { Text } from "@gajae-code/tui";
@@ -38,12 +39,17 @@ import {
 } from "../session/streaming-output";
 import { fileHyperlink, renderCodeCell, renderMarkdownCell, renderStatusLine, tryResolveInternalUrlSync } from "../tui";
 import { CachedOutputBlock } from "../tui/output-block";
+import { audioMimeType, createAudioReference, isAudioOnlyWebm, prepareAudio } from "../utils/audio";
 import { resolveFileDisplayMode } from "../utils/file-display-mode";
+import { isCanonicalWindowsPathWithin } from "../utils/file-mentions";
 import { MAX_IMAGE_INPUT_BYTES } from "../utils/image-limits";
 import { ImageInputTooLargeError, loadImageInput } from "../utils/image-loading";
 import { convertBufferWithMarkit, convertFileWithMarkit } from "../utils/markit";
+import { createVideoReference, videoMimeType } from "../utils/video";
+import { probeVideoReadMetadata, readVideoSelection, type VideoSelection, withVideoPreview } from "../utils/video-read";
 import { buildDirectoryTree, type DirectoryTree } from "../workspace-tree";
 import { type ArchiveReader, openArchive, parseArchivePathCandidates } from "./archive-reader";
+import { artifactReadContext } from "./artifact-read-context";
 import { confinedDirectoryTree, confinedGlob } from "./confine-walk";
 import {
 	type ConflictEntry,
@@ -76,11 +82,14 @@ import {
 	stripOutputNotice,
 } from "./output-meta";
 import {
+	assertLocalOnlyReadPathsResolved,
 	assertRealpathInsideActiveWorkspace,
 	expandPath,
 	formatPathRelativeToCwd,
 	getActiveCredentialBoundary,
 	getActiveWorkspaceConfinement,
+	hasNonLocalFileUrlAuthority,
+	isNetworkSharePath,
 	openFileInsideActiveWorkspace,
 	peekFileInsideActiveWorkspace,
 	readFileBytesInsideActiveWorkspace,
@@ -1286,6 +1295,88 @@ type ParsedSelector =
 	| { kind: "conflicts" }
 	| { kind: "lines"; ranges: [LineRange, ...LineRange[]]; raw?: boolean };
 
+interface AudioMediaRange {
+	startSeconds: number;
+	endSeconds: number;
+}
+
+const AUDIO_CLIP_BARE_SECONDS_RE = /^\d+\.\d+$/;
+const AUDIO_CLIP_COLON_TIMESTAMP_RE = /^(?:(\d+):)?([0-5]?\d):([0-5]?\d(?:\.\d+)?)$/;
+const AUDIO_CLIP_UNIT_TIMESTAMP_RE = /^(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m)?(?:(\d+(?:\.\d+)?)s)?$/i;
+
+function parseAudioClipTimestamp(value: string): number | null {
+	const trimmed = value.trim();
+	const colon = AUDIO_CLIP_COLON_TIMESTAMP_RE.exec(trimmed);
+	if (colon) {
+		const hours = colon[1] === undefined ? 0 : Number.parseInt(colon[1], 10);
+		const minutes = Number.parseInt(colon[2]!, 10);
+		const seconds = Number.parseFloat(colon[3]!);
+		return hours * 3600 + minutes * 60 + seconds;
+	}
+	const unit = AUDIO_CLIP_UNIT_TIMESTAMP_RE.exec(trimmed);
+	if (unit && (unit[1] !== undefined || unit[2] !== undefined || unit[3] !== undefined)) {
+		const hours = unit[1] === undefined ? 0 : Number.parseFloat(unit[1]);
+		const minutes = unit[2] === undefined ? 0 : Number.parseFloat(unit[2]);
+		const seconds = unit[3] === undefined ? 0 : Number.parseFloat(unit[3]);
+		return hours * 3600 + minutes * 60 + seconds;
+	}
+	if (AUDIO_CLIP_BARE_SECONDS_RE.test(trimmed)) return Number.parseFloat(trimmed);
+	return null;
+}
+
+/** Parse `:<start>-<end>` audio clip bounds in seconds or timestamp units. */
+function parseAudioClipRange(selector: string): AudioMediaRange | null {
+	const parts = selector.trim().split("-");
+	if (parts.length !== 2) return null;
+	const [rawStart, rawEnd] = parts;
+	if (!rawStart || !rawEnd) return null;
+	const start = /^\d+$/.test(rawStart) ? Number.parseInt(rawStart, 10) : parseAudioClipTimestamp(rawStart);
+	const end = /^\d+$/.test(rawEnd) ? Number.parseInt(rawEnd, 10) : parseAudioClipTimestamp(rawEnd);
+	if (
+		start === null ||
+		end === null ||
+		!Number.isFinite(start) ||
+		!Number.isFinite(end) ||
+		start < 0 ||
+		end <= start
+	) {
+		return null;
+	}
+	return { startSeconds: start, endSeconds: end };
+}
+
+function parseVideoSelection(sel: string): VideoSelection {
+	const frame = /^(?:f|frame)?(\d+)$/i.exec(sel.trim());
+	if (frame && Number.isSafeInteger(Number(frame[1]))) return { frame: Number(frame[1]) };
+	const seconds = parseAudioClipTimestamp(sel);
+	if (seconds !== null && Number.isFinite(seconds)) return { seconds };
+	const range = parseAudioClipRange(sel);
+	if (range) return range;
+	throw new ToolError(
+		"Invalid video selector. Use :0 for a frame, :5s or :0:05 for a time, or :0-10 for an interval.",
+	);
+}
+
+/** Media selectors include zero and embedded colons. Never reinterpret a directory component as a selector. */
+function splitMediaReadTarget(rawPath: string): { path: string; sel?: string } | null {
+	if (videoMimeType(rawPath) || audioMimeType(rawPath)) return { path: rawPath };
+	const lastSeparator = Math.max(rawPath.lastIndexOf("/"), rawPath.lastIndexOf("\\"));
+	for (
+		let index = rawPath.lastIndexOf(":");
+		index > Math.max(0, lastSeparator);
+		index = rawPath.lastIndexOf(":", index - 1)
+	) {
+		const base = rawPath.slice(0, index);
+		const sel = rawPath.slice(index + 1);
+		if (videoMimeType(base) || (audioMimeType(base) && parseAudioClipRange(sel))) return { path: base, sel };
+	}
+	return null;
+}
+
+function formatAudioClipSeconds(seconds: number): string {
+	return `${Number(seconds.toFixed(2))}s`;
+}
+
 const LINE_RANGE_RE = /^L?(\d+)(?:([-+])L?(\d+)?)?$/i;
 
 /** Returns true when the selector requested verbatim/raw output (alone or combined with a range). */
@@ -1467,7 +1558,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		});
 	}
 	readonly parameters = readSchema;
-	readonly nonAbortable = true;
+	readonly nonAbortable = false;
 	readonly strict = true;
 	readonly safeSummary = summarizeReadToolActivity;
 
@@ -1492,7 +1583,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 
 	async #resolveArchiveReadPath(readPath: string, signal?: AbortSignal): Promise<ResolvedArchiveReadPath | null> {
 		const candidates = parseArchivePathCandidates(readPath);
+		const fetchEnabled = this.session.settings.get("fetch.enabled");
 		for (const candidate of candidates) {
+			await assertLocalOnlyReadPathsResolved([candidate.archivePath], this.session.cwd, fetchEnabled);
 			let absolutePath = resolveReadPath(candidate.archivePath, this.session.cwd);
 			await assertRealpathInsideActiveWorkspace(absolutePath);
 			let suffixResolution: { from: string; to: string } | undefined;
@@ -1512,6 +1605,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				if (!suffixMatch) continue;
 
 				try {
+					await assertLocalOnlyReadPathsResolved([suffixMatch.absolutePath], this.session.cwd, fetchEnabled);
 					await assertRealpathInsideActiveWorkspace(suffixMatch.absolutePath);
 					const retryStat = await statInsideActiveWorkspace(suffixMatch.absolutePath);
 					if (retryStat.isDirectory) continue;
@@ -1536,7 +1630,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 
 	async #resolveSqliteReadPath(readPath: string, signal?: AbortSignal): Promise<ResolvedSqliteReadPath | null> {
 		const candidates = parseSqlitePathCandidates(readPath);
+		const fetchEnabled = this.session.settings.get("fetch.enabled");
 		for (const candidate of candidates) {
+			await assertLocalOnlyReadPathsResolved([candidate.sqlitePath], this.session.cwd, fetchEnabled);
 			let absolutePath = resolveReadPath(candidate.sqlitePath, this.session.cwd);
 			await assertRealpathInsideActiveWorkspace(absolutePath);
 			let suffixResolution: { from: string; to: string } | undefined;
@@ -1565,6 +1661,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				if (!suffixMatch) continue;
 
 				try {
+					await assertLocalOnlyReadPathsResolved([suffixMatch.absolutePath], this.session.cwd, fetchEnabled);
 					await assertRealpathInsideActiveWorkspace(suffixMatch.absolutePath);
 					const retryStat = await statInsideActiveWorkspace(suffixMatch.absolutePath);
 					if (retryStat.isDirectory) continue;
@@ -2605,6 +2702,140 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		};
 	}
 
+	async #readVideoFile(
+		absolutePath: string,
+		selector: string | undefined,
+		signal?: AbortSignal,
+	): Promise<AgentToolResult<ReadToolDetails>> {
+		const selection = selector === undefined ? undefined : parseVideoSelection(selector);
+		const cwd = this.session.cwd;
+		const codex = this.session.useCodexVideoFrames?.() === true;
+		const permitted = () =>
+			this.session.canReadVideo?.() === true &&
+			!this.session.settings.get("images.blockImages") &&
+			getActiveWorkspaceConfinement() === undefined &&
+			this.session.filesystemRoot === undefined &&
+			this.session.cwd === cwd &&
+			(this.session.useCodexVideoFrames?.() === true) === codex;
+		const unavailable = (reason: string) =>
+			toolResult<ReadToolDetails>({}).text(`(video not attached: ${reason})`).done();
+		if (!permitted()) return unavailable("Video input is unavailable for this request.");
+		const reference = await createVideoReference(absolutePath);
+		const root = await fs.realpath(cwd).catch(() => undefined);
+		if (
+			!reference ||
+			!root ||
+			!(process.platform === "win32"
+				? isCanonicalWindowsPathWithin(root, reference.sourcePath)
+				: reference.sourcePath.startsWith(root.endsWith(path.sep) ? root : root + path.sep))
+		) {
+			return unavailable("Use an exact video path inside this workspace.");
+		}
+		throwIfAborted(signal);
+		let metadata: VideoMetadataWireOutput;
+		let frames: NonNullable<VideoReadMediaWireOutput["frames"]> | undefined;
+		if (selection || codex) {
+			const budget = getVideoMediaBudget(
+				this.session.getVideoMessages?.() ?? [],
+				"video-read",
+				codex ? "codex" : "native",
+			);
+			const result = await readVideoSelection(reference, selection, {
+				signal,
+				remainingInlineBytes: budget.remainingInlineBytes,
+			});
+			throwIfAborted(signal);
+			if (typeof result === "string") return unavailable(result);
+			if (!budget.consumeRead(result)) return unavailable(VIDEO_LIMIT_DIAGNOSTIC);
+			({ metadata, frames } = result);
+		} else {
+			const result = await probeVideoReadMetadata(reference, signal);
+			throwIfAborted(signal);
+			if (typeof result === "string") return unavailable(result);
+			metadata = result;
+		}
+		if (!permitted()) return unavailable("Video input is unavailable for this request.");
+		const output =
+			codex && frames
+				? { reference: withVideoPreview(reference, metadata, frames) }
+				: { reference, ...(frames ? { frames } : {}) };
+		const details = { contentType: reference.mimeType };
+		const timestamps = frames?.map(frame => formatAudioClipSeconds(frame.timestamp_seconds)).join(", ");
+		const summary = `Video: video_id=${reference.videoId}, ${metadata.width}x${metadata.height}, ${formatAudioClipSeconds(metadata.duration_seconds)}, ${metadata.has_audio ? "has audio" : "no audio"}${timestamps ? `; sampled at ${timestamps}` : ""}.`;
+		return {
+			...toolResult<ReadToolDetails>(details).text(summary).done(),
+			providerMetadata: { type: "video_file", execution: "client", output },
+		};
+	}
+
+	async #readAudioFile(
+		absolutePath: string,
+		fileSize: number,
+		selector: string | undefined,
+		suffixResolution: { from: string; to: string } | undefined,
+		mimeType: string,
+		audioOnlyWebm: boolean,
+		signal?: AbortSignal,
+	): Promise<AgentToolResult<ReadToolDetails>> {
+		const displayPath = formatPathRelativeToCwd(absolutePath, this.session.cwd);
+		let range: AudioMediaRange | undefined;
+		if (selector !== undefined) {
+			const parsedRange = parseAudioClipRange(selector);
+			if (!parsedRange) {
+				throw new ToolError(
+					`Invalid selector ':${selector}' on '${displayPath}'. Use :<start>-<end> (e.g. :0-10, :1:30-2:15, or :90s-2m) to read an audio clip in seconds.`,
+				);
+			}
+			range = parsedRange;
+		}
+		const clip = range
+			? `, clip ${formatAudioClipSeconds(range.startSeconds)}-${formatAudioClipSeconds(range.endSeconds)}`
+			: "";
+		const summaryDetails = `${mimeType}, ${formatBytes(fileSize)}${clip}`;
+		const details: ReadToolDetails = {
+			resolvedPath: absolutePath,
+			contentType: mimeType,
+			...(suffixResolution ? { suffixResolution } : {}),
+		};
+		const textResult = (text: string): AgentToolResult<ReadToolDetails> =>
+			toolResult<ReadToolDetails>(details)
+				.text(prependSuffixResolutionNotice(text, suffixResolution))
+				.sourcePath(absolutePath)
+				.done();
+		const canRead =
+			this.session.canReadAudio?.() === true &&
+			!this.session.settings.get("images.blockImages") &&
+			getActiveWorkspaceConfinement() === undefined &&
+			this.session.filesystemRoot === undefined;
+		if (!canRead) {
+			return textResult(
+				`(audio not attached: native audio input is unavailable for this request; ${displayPath}, ${summaryDetails})`,
+			);
+		}
+		const reference = audioOnlyWebm
+			? await createAudioReference(absolutePath, { mimeType: "audio/webm" })
+			: await createAudioReference(absolutePath);
+		if (!reference) {
+			return textResult(`(audio not attached: audio file is unavailable; ${displayPath}, ${summaryDetails})`);
+		}
+		const prepared = await prepareAudio(reference, { signal, ...range });
+		throwIfAborted(signal);
+		if (typeof prepared === "string") {
+			return textResult(`(audio not attached: ${prepared}; ${displayPath}, ${summaryDetails})`);
+		}
+		const duration =
+			prepared.durationSeconds !== undefined && Number.isFinite(prepared.durationSeconds)
+				? `, ${formatAudioClipSeconds(prepared.durationSeconds)}`
+				: "";
+		const result = textResult(
+			`Audio attached: ${displayPath} (${mimeType}, ${formatBytes(fileSize)}${duration}${clip})`,
+		);
+		return {
+			...result,
+			providerMetadata: { type: "audio_read", execution: "client", output: prepared },
+		};
+	}
+
 	async execute(
 		_toolCallId: string,
 		params: ReadParams,
@@ -2629,8 +2860,15 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		_toolContext?: AgentToolContext,
 	): Promise<AgentToolResult<ReadToolDetails>> {
 		let { path: readPath } = params;
+		const urlReadsDisabled = !this.session.settings.get("fetch.enabled");
+		if (urlReadsDisabled && (hasNonLocalFileUrlAuthority(readPath) || isNetworkSharePath(readPath))) {
+			throw new ToolError("URL reads are disabled by settings. Only local file reads are allowed.");
+		}
 		if (readPath.startsWith("file://")) {
 			readPath = expandPath(readPath);
+			if (urlReadsDisabled && isNetworkSharePath(readPath)) {
+				throw new ToolError("URL reads are disabled by settings. Only local file reads are allowed.");
+			}
 		}
 
 		const conflictUri = parseConflictUri(readPath);
@@ -2733,10 +2971,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			return this.#readSqlite(sqlitePath, signal, params.truncation);
 		}
 
-		const localTarget = splitPathAndSel(readPath);
+		const mediaTarget = splitMediaReadTarget(readPath);
+		const localTarget = mediaTarget ?? splitPathAndSel(readPath);
 		const localReadPath = localTarget.path;
-		const parsed = parseSel(localTarget.sel);
+		const parsed = parseSel(mediaTarget ? undefined : localTarget.sel);
 
+		await assertLocalOnlyReadPathsResolved([localReadPath], this.session.cwd, !urlReadsDisabled);
 		let absolutePath = resolveReadPath(localReadPath, this.session.cwd);
 		await assertRealpathInsideActiveWorkspace(absolutePath);
 		let suffixResolution: { from: string; to: string } | undefined;
@@ -2749,6 +2989,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			isDirectory = stat.isDirectory;
 		} catch (error) {
 			if (isNotFoundError(error)) {
+				// A suffix match or bridge is not authority to attach a different local video.
+				if (videoMimeType(localReadPath)) throw new ToolError("Video not found. Use an exact workspace path.");
 				const bridged = await this.#readMissingPathThroughBridge(
 					absolutePath,
 					parsed,
@@ -2762,6 +3004,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					const suffixMatch = await this.#findUniqueSuffixMatch(localReadPath, signal);
 					if (suffixMatch) {
 						try {
+							await assertLocalOnlyReadPathsResolved(
+								[suffixMatch.absolutePath],
+								this.session.cwd,
+								!urlReadsDisabled,
+							);
 							await assertRealpathInsideActiveWorkspace(suffixMatch.absolutePath);
 							const retryStat = await statInsideActiveWorkspace(suffixMatch.absolutePath);
 							absolutePath = suffixMatch.absolutePath;
@@ -2808,6 +3055,43 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			throw new ToolError(
 				`Cannot open '${localReadPath}': it is a ${stat.specialKind}, not a regular file or directory.`,
 			);
+		}
+
+		const canReopenForAudio =
+			this.session.canReadAudio?.() === true &&
+			!this.session.settings.get("images.blockImages") &&
+			getActiveWorkspaceConfinement() === undefined &&
+			this.session.filesystemRoot === undefined;
+		const audioFileMime = audioMimeType(absolutePath);
+		const isWebmPath = path.extname(absolutePath).toLowerCase() === ".webm";
+		let audioOnlyWebm = false;
+		if (audioFileMime === undefined && isWebmPath && canReopenForAudio) {
+			try {
+				audioOnlyWebm = await isAudioOnlyWebm(absolutePath, signal);
+			} catch {
+				audioOnlyWebm = false;
+			}
+			throwIfAborted(signal);
+		}
+		// A confined WebM must not be reopened by a media probe; summarize it without sending media.
+		if (
+			audioFileMime !== undefined ||
+			audioOnlyWebm ||
+			(isWebmPath && !canReopenForAudio && !this.session.canReadVideo?.())
+		) {
+			return this.#readAudioFile(
+				absolutePath,
+				fileSize,
+				localTarget.sel,
+				suffixResolution,
+				audioFileMime ?? "audio/webm",
+				audioOnlyWebm,
+				signal,
+			);
+		}
+
+		if (videoMimeType(absolutePath)) {
+			return this.#readVideoFile(absolutePath, localTarget.sel, signal);
 		}
 
 		if (parsed.kind === "conflicts") {
@@ -3452,6 +3736,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			throw new ToolError(e instanceof Error ? e.message : String(e));
 		}
 		const scheme = urlMeta.protocol.replace(/:$/, "").toLowerCase();
+		const handler = internalRouter.getHandler(scheme);
+		if (handler?.remoteBacked && !this.session.settings.get("fetch.enabled")) {
+			throw new ToolError("URL reads are disabled by settings.");
+		}
 		let hasExtraction = false;
 		if (scheme === "agent") {
 			const hasPathExtraction = urlMeta.pathname && urlMeta.pathname !== "/" && urlMeta.pathname !== "";
@@ -3465,15 +3753,18 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			throw new ToolError("Cannot combine query extraction with line selectors");
 		}
 
-		// Resolve the internal URL
+		const artifact = scheme === "artifact" ? artifactReadContext(this.session) : undefined;
 		const resource = await internalRouter.resolve(url, {
 			cwd: this.session.cwd,
-			getArtifactsDir: this.session.getArtifactsDir,
-			getAuthorizedArtifactsDirs: this.session.getAuthorizedArtifactsDirs,
+			...(artifact?.context ?? {
+				getArtifactsDir: () => this.session.getArtifactsDir?.() ?? null,
+				getAuthorizedArtifactsDirs: () => this.session.getAuthorizedArtifactsDirs?.() ?? [],
+			}),
 			settings: this.session.settings,
 			signal,
 			mcpManager: this.session.getMcpManager?.(),
 		});
+		artifact?.validate(resource.sourcePath);
 		const details: ReadToolDetails = { resolvedPath: resource.sourcePath, contentType: resource.contentType };
 		// issue:// and pr:// are remote third-party text. SSH artifacts are marked
 		// by their protocol handler and wrapped after selection/truncation below.

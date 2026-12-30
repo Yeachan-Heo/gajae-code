@@ -1896,6 +1896,7 @@ async function resolveDeepInterviewArgs(
 	args: readonly string[],
 	cwd: string,
 	agentDir?: string,
+	skipProjectSettings = false,
 ): Promise<ResolvedDeepInterviewArgs> {
 	const session = resolveGjcSessionForWrite(cwd, {
 		flagValue: flagValue(args, "--session-id"),
@@ -1925,7 +1926,7 @@ async function resolveDeepInterviewArgs(
 		threshold = parsed;
 		thresholdSource = flagValue(args, "--threshold-source")?.trim() || "flag:--threshold";
 	} else {
-		const configured = await resolveConfiguredAmbiguityThreshold(cwd, agentDir);
+		const configured = await resolveConfiguredAmbiguityThreshold(cwd, agentDir, skipProjectSettings);
 		if (configured) {
 			threshold = configured.threshold;
 			thresholdSource = configured.source;
@@ -2300,6 +2301,7 @@ async function handleSpecWrite(
 	cwd: string,
 	invocationCwd: string,
 	agentDir?: string,
+	skipProjectSettings?: boolean,
 ): Promise<DeepInterviewCommandResult> {
 	const resolved = await resolveSpecWriteArgs(args, cwd, invocationCwd);
 	const persisted = await persistDeepInterviewSpec(cwd, resolved);
@@ -2320,7 +2322,7 @@ async function handleSpecWrite(
 		const ralplanArgs = ["--deliberate", "--json"];
 		if (resolved.sessionId) ralplanArgs.push("--session-id", resolved.sessionId);
 		ralplanArgs.push(persisted.path);
-		const ralplanResult = await runNativeRalplanCommand(ralplanArgs, cwd, { agentDir });
+		const ralplanResult = await runNativeRalplanCommand(ralplanArgs, cwd, { agentDir, skipProjectSettings });
 		if (ralplanResult.status !== 0) {
 			throw new DeepInterviewCommandError(
 				ralplanResult.status,
@@ -2367,7 +2369,7 @@ async function handleSpecWrite(
 export async function runNativeDeepInterviewCommand(
 	args: string[],
 	cwd = process.cwd(),
-	options: { agentDir?: string } = {},
+	options: { agentDir?: string; skipProjectSettings?: boolean } = {},
 ): Promise<DeepInterviewCommandResult> {
 	try {
 		// User-supplied relative paths resolve against the cwd as spelled; only the
@@ -2381,8 +2383,8 @@ export async function runNativeDeepInterviewCommand(
 		if (isDeepInterviewStageVerb(firstArg)) return await runDeepInterviewStageCommand(firstArg, restArgs, cwd);
 		if (hasFlag(args, "--crystallize")) return await handleCrystallize(args, cwd, invocationCwd);
 		if (isDeepInterviewSpecWriteInvocation(args))
-			return await handleSpecWrite(args, cwd, invocationCwd, options.agentDir);
-		const resolved = await resolveDeepInterviewArgs(args, cwd, options.agentDir);
+			return await handleSpecWrite(args, cwd, invocationCwd, options.agentDir, options.skipProjectSettings);
+		const resolved = await resolveDeepInterviewArgs(args, cwd, options.agentDir, options.skipProjectSettings);
 		if (!resolved.idea) {
 			throw new DeepInterviewCommandError(
 				2,

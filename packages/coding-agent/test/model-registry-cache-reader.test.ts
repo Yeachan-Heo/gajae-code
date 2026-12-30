@@ -4,7 +4,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { AuthStorage, closeModelCache, SqliteAuthCredentialStore } from "@gajae-code/ai/core";
-import { ModelRegistry } from "../src/config/model-registry";
+import { ModelRegistry, type ModelRegistryDependencies } from "../src/config/model-registry";
 import { resolveCliModel } from "../src/config/model-resolver";
 import { Settings } from "../src/config/settings";
 
@@ -36,6 +36,22 @@ test("an injected static cache reader avoids creating models.db while resolving 
 		auth.close();
 		await fs.rm(directory, { recursive: true, force: true });
 	}
+});
+
+test("an injected cache reader may return an entry without withdrawal evidence", () => {
+	// Callers implementing this hook against the base CacheEntry shape omit withheldModelIds;
+	// the optional field must keep their non-null returns assignable.
+	const legacyReader: ModelRegistryDependencies["readModelCache"] = () => ({
+		models: [],
+		fresh: true,
+		authoritative: false,
+		updatedAt: 0,
+		staticFingerprint: "",
+		dynamicModelIds: undefined,
+		dynamicModelProvenance: undefined,
+		discoveryUserAgent: undefined,
+	});
+	expect(legacyReader("openai", 0, Date.now)?.withheldModelIds).toBeUndefined();
 });
 
 test("normal registry construction keeps its existing writable cache path", async () => {

@@ -1,6 +1,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { logger } from "@gajae-code/utils";
 import type { ServerWebSocket } from "bun";
+import { TERMINAL_ABORT_EXPECTED_RUN_TOKEN_CAPABILITY } from "../protocol/terminal-abort-contract";
 import type { Broker } from "./broker";
 import type { BrokerConnectionIdentity } from "./parent-connections";
 
@@ -135,6 +136,7 @@ export class BrokerTransport {
 					send(socket, {
 						type: "broker_hello",
 						protocolVersion: PROTOCOL_VERSION,
+						capabilities: [TERMINAL_ABORT_EXPECTED_RUN_TOKEN_CAPABILITY],
 						...(acpParentCapability ? { acpParentCapability } : {}),
 					});
 				},

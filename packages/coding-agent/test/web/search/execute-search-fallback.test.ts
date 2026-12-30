@@ -9,6 +9,7 @@ import { ContextDevProvider } from "../../../src/web/search/providers/contextdev
 import { KeenableProvider } from "../../../src/web/search/providers/keenable";
 import { OpenAICompatibleSearchProvider } from "../../../src/web/search/providers/openai-compatible";
 import { PerplexityProvider } from "../../../src/web/search/providers/perplexity";
+import { SearchApiProvider } from "../../../src/web/search/providers/searchapi";
 import { SofyaProvider } from "../../../src/web/search/providers/sofya";
 import { SpecStreamProvider } from "../../../src/web/search/providers/specstream";
 import { TinyFishProvider } from "../../../src/web/search/providers/tinyfish";
@@ -420,6 +421,47 @@ describe("executeSearch fallback", () => {
 		const failedText = failed.content.map(part => ("text" in part ? part.text : "")).join("\n");
 		expect(failedText).toContain("[redacted]");
 		expect(failedText).not.toContain("tf_live_test");
+	});
+
+	it("falls through after a SearchApi failure and keeps a reflected key out of the output", async () => {
+		using _hook = hookFetch(async () =>
+			Response.json({ error: "token sapi_live_test was rejected upstream" }, { status: 500 }),
+		);
+		vi.spyOn(provider, "resolveProviderChain").mockResolvedValue([
+			new SearchApiProvider(),
+			fakeProvider("exa", async () => ({
+				provider: "exa",
+				sources: [{ title: "Exa", url: "https://exa.example" }],
+			})),
+		]);
+
+		const result = await runSearchQuery(
+			{ query: "anything" },
+			{ authStorage: { getApiKey: async () => "sapi_live_test" } as unknown as AuthStorage },
+		);
+
+		const text = result.content.map(part => ("text" in part ? part.text : "")).join("\n");
+		expect(result.details.response.provider).toBe("exa");
+		expect(text).toContain("SearchApi error (500): token [redacted] was rejected upstream");
+		expect(text).not.toContain("sapi_live_test");
+	});
+
+	it("keeps the SerpApi request URL out of fallback warnings", async () => {
+		using _hook = hookFetch(input => {
+			throw new Error(`Connection to ${input} failed`);
+		});
+		vi.spyOn(provider, "resolveProviderChain").mockResolvedValue([
+			await provider.getSearchProvider("serpapi"),
+			fakeProvider("exa", async () => ({ provider: "exa", sources: [] })),
+		]);
+		const result = await runSearchQuery(
+			{ query: "anything" },
+			{ authStorage: { getApiKey: async () => "mock-credential" } as unknown as AuthStorage },
+		);
+		expect(result.details.response.provider).toBe("exa");
+		expect(result.details.warning).toContain("SerpApi");
+		expect(JSON.stringify(result)).not.toContain("mock-credential");
+		expect(JSON.stringify(result)).not.toContain("api_key=");
 	});
 
 	it("falls through after Perplexity repeats a structural-empty response", async () => {

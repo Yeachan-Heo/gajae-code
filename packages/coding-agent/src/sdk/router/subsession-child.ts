@@ -424,8 +424,9 @@ class RouterSubsessionChild implements SubsessionChild {
 		reserved.turn = turn;
 		return turn;
 	}
-	async prompt(text: string, clientRef: string): Promise<SubsessionTurn> {
+	async prompt(text: string, clientRef: string, expected?: SubsessionTurn | null): Promise<SubsessionTurn> {
 		this.#assertNotClosing();
+		if (expected !== undefined && expected !== null) this.#owned(expected);
 		await this.#authorize();
 		this.#assertNotClosing();
 		const existing = this.#turns.get(clientRef);
@@ -455,7 +456,16 @@ class RouterSubsessionChild implements SubsessionChild {
 					{
 						type: "control_request",
 						operation: "turn.prompt",
-						input: { text, clientRef: reserved.wireRef },
+						input: {
+							text,
+							clientRef: reserved.wireRef,
+							...(expected === undefined
+								? {}
+								: {
+										expectedSdkRunToken:
+											expected === null ? null : `${expected.commandId}:${expected.turnId}`,
+									}),
+						},
 					},
 					{
 						turn: true,
@@ -516,7 +526,14 @@ class RouterSubsessionChild implements SubsessionChild {
 				{ turn: true },
 			),
 		);
-		if (response.accepted !== true) throw new SubsessionError("unavailable", "Child steer was not accepted.");
+		if (response.accepted !== true) {
+			if (response.status === "uncertain" || response.status === "unknown")
+				throw new SubsessionError(
+					"uncertain",
+					"Child steer outcome is uncertain; retry the same request to reconcile.",
+				);
+			throw new SubsessionError("unavailable", "Child steer was not accepted.");
+		}
 		return response.status === "acknowledged" ? "acknowledged" : "queued";
 	}
 	async result(turn: SubsessionTurn): Promise<TurnResultPage> {

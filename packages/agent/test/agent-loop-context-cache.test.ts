@@ -172,6 +172,33 @@ describe("agent loop converted context cache", () => {
 		expect(captured[4]?.messages[0]).toMatchObject({ content: "updated", timestamp: 2, extra: true });
 	});
 
+	it("distinguishes lone surrogate replacements in user and tool-result cache digests", async () => {
+		const variants = ["\ud800", "\ud801", "\ufffd"];
+		const user = { role: "user" as const, content: variants[0]!, timestamp: 1 };
+		const checkUser = makeCacheProbe(user);
+		await checkUser(1);
+		for (let index = 1; index < variants.length; index++) {
+			user.content = variants[index]!;
+			await checkUser(index + 1);
+		}
+
+		const textBlock = { type: "text" as const, text: variants[0]! };
+		const result = {
+			role: "toolResult" as const,
+			toolCallId: "call-1",
+			toolName: "read",
+			content: [textBlock],
+			isError: false,
+			timestamp: 1,
+		};
+		const checkToolResult = makeCacheProbe(result);
+		await checkToolResult(1);
+		for (let index = 1; index < variants.length; index++) {
+			textBlock.text = variants[index]!;
+			await checkToolResult(index + 1);
+		}
+	});
+
 	it("reuses only a content-stable append-only converted prefix", async () => {
 		const mock = createMockModel();
 		const context = makeContext();

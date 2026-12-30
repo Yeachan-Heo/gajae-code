@@ -796,7 +796,7 @@ mod unix {
 	#[cfg(any(target_os = "macos", target_os = "linux"))]
 	fn query_process_start(
 		pid: i32,
-		#[cfg(target_os = "linux")] linux_boot_id: &Option<String>,
+		#[cfg(target_os = "linux")] linux_boot_id: Option<&str>,
 	) -> (Option<f64>, String) {
 		#[cfg(target_os = "macos")]
 		{
@@ -816,7 +816,7 @@ mod unix {
 	fn owner_is_stale(
 		owner: &OwnerToken,
 		start_cache: &mut HashMap<i32, (Option<f64>, String)>,
-		#[cfg(target_os = "linux")] linux_boot_id: &Option<String>,
+		#[cfg(target_os = "linux")] linux_boot_id: Option<&str>,
 	) -> bool {
 		// SAFETY: `kill(pid, 0)` performs only error checking and delivers no signal.
 		let rc = unsafe { libc::kill(owner.pid, 0) };
@@ -1014,7 +1014,7 @@ mod unix {
 				&expected.owner,
 				&mut start_cache,
 				#[cfg(target_os = "linux")]
-				&linux_boot_id,
+				linux_boot_id.as_deref(),
 			) {
 				continue;
 			}

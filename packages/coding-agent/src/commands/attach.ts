@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import { getAgentDir, sanitizeDisplayLine } from "@gajae-code/utils";
 import { Args, Command, Flags } from "@gajae-code/utils/cli";
+import { Settings } from "../config/settings";
 import { runAttachedSessionTerminal } from "../modes/attached-session-mode";
 import { initTheme } from "../modes/theme/theme";
 import { AttachedSession, describeAttachedError } from "../sdk/attached-session";
@@ -41,7 +42,6 @@ export default class Attach extends Command {
 		`$ gjc attach ses_abc123`,
 		`$ gjc attach --session ses_abc123`,
 		`$ gjc attach ses_abc123 --read-only`,
-		`$ gjc attach ses_abc123 --agent-dir /custom/gjc-agent`,
 	];
 
 	async run(): Promise<void> {
@@ -70,6 +70,7 @@ export default class Attach extends Command {
 			controlMode: false,
 		});
 		try {
+			await Settings.init();
 			await initTheme();
 			await runAttachedSessionTerminal(attached);
 		} catch (error) {

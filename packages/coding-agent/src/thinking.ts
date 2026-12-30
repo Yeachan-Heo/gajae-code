@@ -45,11 +45,27 @@ export function toReasoningEffort(level: ThinkingLevel | undefined): Effort | un
 }
 
 /**
+ * Converts a selector level into provider request options, preserving the
+ * difference between explicit Off (disableReasoning) and omitted/Inherit.
+ */
+export function toReasoningOptions(level: ThinkingLevel | undefined): {
+	reasoning?: Effort;
+	disableReasoning?: boolean;
+} {
+	if (level === ThinkingLevel.Off) return { disableReasoning: true };
+	const reasoning = toReasoningEffort(level);
+	return reasoning === undefined ? {} : { reasoning };
+}
+
+/**
  * Whether "off" is an honest choice for `model`. Always-on models (Fable 5.2+) think when
- * thinking is omitted and reject an explicit disable, so Off would be shown but not applied.
+ * thinking is omitted and reject an explicit disable, so Off would be shown but not applied,
+ * and advertised capability sets that omit `none` must not offer Off either.
  */
 export function modelSupportsThinkingOff(model: Model | undefined): boolean {
-	return model === undefined || !isAnthropicThinkingAlwaysOnModel(model);
+	if (model === undefined) return true;
+	if (model.thinking?.supportsOff === false) return false;
+	return !isAnthropicThinkingAlwaysOnModel(model);
 }
 
 export function getSelectableThinkingLevels(model: Model): ThinkingLevel[] {
@@ -72,6 +88,12 @@ function alwaysOnFloor(model: Model): Effort | undefined {
 	// `persistent` is an opt-in mode, never the floor an Off request falls back to.
 	const depths = getSupportedEfforts(model).filter(effort => effort !== Effort.Persistent);
 	return depths.length > 0 ? clampThinkingLevelForModel(model, depths[0]) : undefined;
+}
+
+/** Default thinking level advertised by model metadata, including an advertised off default. */
+export function getModelDefaultThinkingLevel(model: Model | undefined): ThinkingLevel | undefined {
+	if (model?.thinking?.defaultOff === true && modelSupportsThinkingOff(model)) return ThinkingLevel.Off;
+	return model?.thinking?.defaultLevel;
 }
 
 /**

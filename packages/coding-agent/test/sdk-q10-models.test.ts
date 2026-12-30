@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { ThinkingLevel } from "@gajae-code/agent-core";
 import { type Api, Effort, type Model } from "@gajae-code/ai";
+import { modelSupportsThinkingOff } from "../src/sdk";
 import { projectQ10Models } from "../src/sdk/models.js";
 
 const thinking = {
@@ -52,6 +53,60 @@ describe("Q10 model projection", () => {
 			current: true,
 			currentThinkingLevel: ThinkingLevel.Off,
 		});
+	});
+
+	it("hides Off from validLevels when thinking metadata advertises supportsOff: false", () => {
+		const noOff = model({ thinking: { ...thinking, supportsOff: false } });
+		const withOff = model({ id: "reasoning-off", thinking: { ...thinking, supportsOff: true } });
+
+		const rows = projectQ10Models({ models: [noOff, withOff] });
+		expect(rows[0]?.thinking.validLevels).toEqual([Effort.Low, Effort.Medium, Effort.High]);
+		expect(rows[1]?.thinking.validLevels).toEqual([ThinkingLevel.Off, Effort.Low, Effort.Medium, Effort.High]);
+		expect(modelSupportsThinkingOff(noOff)).toBe(false);
+		expect(modelSupportsThinkingOff(withOff)).toBe(true);
+	});
+
+	it("distinguishes native MiniMax always-on routes from toggles and endpoint overrides", () => {
+		for (const route of [
+			{ provider: "minimax", api: "anthropic-messages", baseUrl: "https://api.minimax.io/anthropic" },
+			{ provider: "minimax-code-cn", api: "openai-completions", baseUrl: "https://api.minimaxi.com/v1" },
+		]) {
+			const native = model({ ...route, id: "MiniMax-M2.7", thinking: undefined });
+			expect(modelSupportsThinkingOff(native)).toBe(false);
+			expect(modelSupportsThinkingOff({ ...native, id: "MiniMax-M3" })).toBe(true);
+			expect(modelSupportsThinkingOff({ ...native, baseUrl: "https://example.invalid/v1" })).toBe(true);
+		}
+	});
+
+	it("projects an advertised default-Off state without inventing an effort defaultLevel", () => {
+		const defaultOff = model({
+			thinking: {
+				mode: "effort",
+				minLevel: Effort.Low,
+				maxLevel: Effort.High,
+				levels: [Effort.Low, Effort.Medium, Effort.High],
+				supportsOff: true,
+				defaultOff: true,
+			},
+		});
+
+		const row = projectQ10Models({ models: [defaultOff] })[0];
+		expect(row?.thinking).toMatchObject({ defaultOff: true });
+		expect(row?.thinking.defaultLevel).toBeUndefined();
+		const withOffOnly = projectQ10Models({
+			models: [model({ thinking: { ...thinking, supportsOff: true } })],
+		})[0];
+		expect(withOffOnly?.thinking.defaultOff).toBeUndefined();
+	});
+
+	it("omits defaultLevel from Q10 when defaultOff is true even with a valid effort default", () => {
+		const defaultOffWithEffort = model({
+			thinking: { ...thinking, supportsOff: true, defaultOff: true },
+		});
+
+		const row = projectQ10Models({ models: [defaultOffWithEffort] })[0];
+		expect(row?.thinking).toMatchObject({ defaultOff: true });
+		expect(row?.thinking.defaultLevel).toBeUndefined();
 	});
 
 	it("accepts an opt-in persistent level outside the standard depth bounds", () => {
@@ -170,6 +225,8 @@ describe("Q10 model projection", () => {
 		["upper_bound_mismatch", { ...thinking, levels: [Effort.Low, Effort.Medium] }],
 		["unknown_default_level", { ...thinking, defaultLevel: "invalid" }],
 		["default_not_supported", { ...thinking, defaultLevel: Effort.Minimal }],
+		["unknown_default_off", { ...thinking, defaultOff: "true" }],
+		["default_off_not_supported", { ...thinking, supportsOff: false, defaultOff: true }],
 	] as const)("returns a safe internal error for %s", (reason, descriptor) => {
 		expect(() => projectQ10Models({ models: [invalid(reason, descriptor)] })).toThrow(
 			`Invalid thinking metadata for test/reasoning: ${reason}`,

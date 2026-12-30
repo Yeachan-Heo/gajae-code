@@ -3,6 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
+import type { AttemptScope } from "@gajae-code/agent-core/attempt-scope";
 import { getBundledModel } from "@gajae-code/ai";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { logger } from "@gajae-code/utils";
@@ -370,6 +371,108 @@ describe("SDK host turn streaming", () => {
 			).toMatchObject({
 				type: "event",
 				payload: { event: { assistantMessageEvent: { delta: "observer-visible" } } },
+			});
+		} finally {
+			await harness.stop();
+			await rm(cwd, { recursive: true, force: true });
+		}
+	});
+
+	test("keeps late background tool updates uncorrelated from a successor SDK invocation", async () => {
+		const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-sdk-stream-late-update-"));
+		const harness = await createHostHarness(SESSION_ID, cwd);
+		try {
+			const predecessorScope: AttemptScope = {
+				attemptId: "predecessor-attempt",
+				generation: 1,
+				lineage: "main",
+			};
+			const successorScope: AttemptScope = {
+				attemptId: "successor-attempt",
+				generation: 2,
+				lineage: "main",
+			};
+			harness.setCapabilities("successor", [SESSION_HOST_OBSERVER_CAPABILITY, TURN_STREAM_CAPABILITY]);
+
+			const first = await harness.control("turn.prompt", { text: "launch detached task" }, "predecessor");
+			expect(first.ok).toBe(true);
+			const firstToken = `${first.result?.commandId}:${first.result?.turnId}`;
+			await harness.emit("agent_start", {
+				type: "agent_start",
+				lifecycleScope: predecessorScope,
+				sdkRunToken: firstToken,
+			});
+			await waitForStartOnWire(harness);
+			await harness.emit("tool_execution_start", {
+				type: "tool_execution_start",
+				toolCallId: "late-task-call",
+				toolName: "task",
+				args: {},
+				scope: predecessorScope,
+			});
+			await harness.emit("agent_end", {
+				type: "agent_end",
+				stopReason: "completed",
+				sdkRunToken: firstToken,
+				scope: predecessorScope,
+			});
+			await waitFor(
+				() => harness.broadcasts.some(frame => frame.kind === "agent_end"),
+				"predecessor agent_end on the wire",
+			);
+			harness.clearFrames();
+
+			const second = await harness.control("turn.prompt", { text: "successor prompt" }, "successor");
+			expect(second.ok).toBe(true);
+			const successorCorrelation = {
+				commandId: String(second.result?.commandId),
+				turnId: String(second.result?.turnId),
+			};
+			const secondToken = `${successorCorrelation.commandId}:${successorCorrelation.turnId}`;
+			await harness.emit("agent_start", {
+				type: "agent_start",
+				lifecycleScope: successorScope,
+				sdkRunToken: secondToken,
+			});
+			await waitForStartOnWire(harness);
+			harness.clearFrames();
+
+			await harness.emit("tool_execution_update", {
+				type: "tool_execution_update",
+				toolCallId: "late-task-call",
+				toolName: "task",
+				args: {},
+				partialResult: { content: [{ type: "text", text: "predecessor task settled" }] },
+				scope: predecessorScope,
+			});
+			const lateFrames = harness.sent.filter(
+				entry =>
+					entry.frame.type === "event" && (entry.frame as { kind?: string }).kind === "tool_execution_update",
+			);
+			expect(lateFrames).toHaveLength(1);
+			expect(lateFrames[0]?.connectionId).toBe("successor");
+			expect(lateFrames[0]?.frame).toMatchObject({ type: "event", kind: "tool_execution_update" });
+			expect(lateFrames[0]?.frame).not.toHaveProperty("commandId");
+			expect(lateFrames[0]?.frame).not.toHaveProperty("turnId");
+
+			harness.clearFrames();
+			await harness.emit("tool_execution_start", {
+				type: "tool_execution_start",
+				toolCallId: "successor-tool",
+				toolName: "read",
+				args: { path: "README.md" },
+				scope: successorScope,
+			});
+			const successorFrames = harness.sent.filter(
+				entry => entry.frame.type === "event" && (entry.frame as { kind?: string }).kind === "tool_execution_start",
+			);
+			expect(successorFrames).toContainEqual({
+				connectionId: "successor",
+				frame: expect.objectContaining({
+					type: "event",
+					kind: "tool_execution_start",
+					...successorCorrelation,
+				}),
 			});
 		} finally {
 			await harness.stop();

@@ -406,6 +406,7 @@ export class MCPTool implements CustomTool<TSchema, MCPToolDetails> {
 	readonly mcpServerName: string;
 	/** Active server implementation identity, bound to inherited parent permission. */
 	get mcpServerImplementationIdentity(): string | undefined {
+		if (Object.hasOwn(this.connection, "implementationIdentity")) return this.connection.implementationIdentity;
 		const config = this.connection.config;
 		if (!config || typeof config !== "object") return undefined;
 		try {

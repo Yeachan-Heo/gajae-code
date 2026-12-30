@@ -1,16 +1,31 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
-import type { ToolCall, ToolResultMessage } from "@gajae-code/ai/core";
-import { Input, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@gajae-code/tui";
-import { formatDuration, formatNumber, getAgentDir, sanitizeDisplayLine, sanitizeText } from "@gajae-code/utils";
+import type { AgentMessage, AgentTool } from "@gajae-code/agent-core";
+import type { AssistantMessage, ToolCall, ToolResultMessage } from "@gajae-code/ai/core";
+import { type Component, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@gajae-code/tui";
+import {
+	formatDuration,
+	formatNumber,
+	getAgentDir,
+	getProjectDir,
+	sanitizeDisplayLine,
+	sanitizeText,
+} from "@gajae-code/utils";
 import type { AsyncJobManager } from "../../async/job-manager";
 import type { KeyId } from "../../config/keybindings";
+import { settings } from "../../config/settings";
+import type { MessageRenderer } from "../../extensibility/extensions/types";
 import { isCanonicalSessionId } from "../../sdk/session-id";
 import type { HostedFocusTarget, HostedSessionSummary, RetainedSubsessionSummary } from "../../sdk/subsession-service";
 import { isSilentAbort } from "../../session/messages";
-import type { FileEntry, SessionMessageEntry } from "../../session/session-manager";
-import { parseSessionEntries } from "../../session/session-manager";
-import { formatAttachCommand, formatAttachCommandAffordance } from "../attach-command";
+import type { FileEntry, SessionEntry, SessionMessageEntry } from "../../session/session-manager";
+import {
+	buildSessionContext,
+	getSessionMessageEntryId,
+	migrateSessionEntries,
+	parseSessionEntries,
+} from "../../session/session-manager";
+import { formatAttachCommand, formatAttachCommandAffordance, isAttachAvailable } from "../attach-command";
 import { type FocusService, HostedFocus } from "../hosted-focus";
 import {
 	type HubSessionKind,
@@ -23,11 +38,20 @@ import {
 } from "../hub-model";
 import type { ObservableSession, SessionObserverRegistry } from "../session-observer-registry";
 import { theme } from "../theme/theme";
+import { AssistantMessageComponent } from "./assistant-message";
+import { HubComposer } from "./hub-composer";
+import type { ToolExecutionHandle } from "./tool-execution";
 import {
 	buildToolTranscriptEntry,
 	composeToolText,
 	createToolTranscriptRenderDescriptor,
 } from "./tool-transcript-format";
+import {
+	buildTranscriptComponents,
+	type TranscriptBuildBlock,
+	type TranscriptRenderHost,
+	type TranscriptRenderUi,
+} from "./transcript-components";
 import {
 	type TranscriptViewerEntry,
 	TranscriptViewerOverlay,
@@ -35,6 +59,22 @@ import {
 } from "./transcript-viewer-overlay";
 
 type HostedRow = HostedSessionSummary | HostedFocusTarget | RetainedSubsessionSummary;
+
+export interface ObserverRenderOptions {
+	ui?: TranscriptRenderUi;
+	cwd?: string | (() => string);
+	getToolByName?: (name: string) => AgentTool | undefined;
+	getMessageRenderer?: (customType: string) => MessageRenderer | undefined;
+	hideThinkingBlock?: boolean;
+	toolOutputExpanded?: boolean;
+	showImages?: boolean;
+	readToolResultPreview?: boolean;
+	editFuzzyThreshold?: number;
+	editAllowFuzzy?: boolean;
+	observerShortcut?: string;
+	parentAgentId?: string;
+	getLeafId?: () => string | null;
+}
 type HubRow = {
 	key: string;
 	kind: "Main" | HubSessionKind;
@@ -50,6 +90,14 @@ function hostedKey(child: HostedRow) {
 }
 function singleLine(text: string): string {
 	return sanitizeDisplayLine(text).replace(/\t/g, " ");
+}
+
+function optionalSetting<T>(read: () => T, fallback: T): T {
+	try {
+		return read();
+	} catch {
+		return fallback;
+	}
 }
 const FATAL_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
 
@@ -89,22 +137,59 @@ type SnapshotReadResult =
 class UnstableSnapshotError extends Error {}
 type ObserverCache = {
 	path: string;
+	leafId?: string | null;
 	identity: FileIdentity;
 	completeOffset: number;
 	prefixDigest: string;
+	prefixSegments?: { length: number; digest: string }[];
+	rawEntries: SessionEntry[];
 	entries: SessionMessageEntry[];
 	model?: string;
 	projectedCount: number;
 	projectedOutput: TranscriptViewerEntry[];
 	toolCallOutputIndex: Map<string, number>;
 	projectionSafe: boolean;
+	/** Absolute file offset of the first retained byte; > 0 marks a bounded tail window. */
+	windowStartOffset?: number;
+	/** Start of the cached suffix validated before accepting a deferred append. */
+	prefixValidationStartOffset?: number;
+	fileSize?: number;
+	mtimeNs?: bigint;
+	ctimeNs?: bigint;
 };
+
+type DeferredLoadTarget = {
+	filePath: string;
+	leafId?: string | null;
+	sourceKey: string;
+	preview: boolean;
+	generation: number;
+	retries: number;
+	full?: boolean;
+};
+
+type DeferredLoadResult =
+	| { status: "stable"; cache: ObserverCache; preserveLayoutCache: boolean; changed: boolean }
+	| { status: "unavailable"; reason: string }
+	| { status: "unstable" };
+
+const DEFERRED_PREVIEW_WINDOW_BYTES = 256 * 1024;
+const DEFERRED_APPEND_MAX_BYTES = 2 * 1024 * 1024;
+const DEFERRED_READ_RETRIES = 3;
+const DEFERRED_RETRY_STEADY_MS = 250;
+const DEFERRED_RETRY_BACKOFF_MAX_MS = 4000;
 
 type ProjectionState = Pick<
 	ObserverCache,
 	"projectedCount" | "projectedOutput" | "toolCallOutputIndex" | "projectionSafe"
 >;
 type ProjectionUpdate = { state: ProjectionState; preserveLayoutCache: boolean };
+type LeafCacheUpdate = {
+	leafId: string | null | undefined;
+	entries: ObserverCache["entries"];
+	projectionState: ProjectionState;
+	preserveLayoutCache: boolean;
+};
 
 export const __sessionObserverProjectionCounters = {
 	enabled: false,
@@ -144,6 +229,118 @@ function recordProjectionCounter(
 	if (__sessionObserverProjectionCounters.enabled) __sessionObserverProjectionCounters[counter] += amount;
 }
 
+const EMPTY_SESSION_ENTRIES: readonly SessionMessageEntry[] = [];
+
+type RichSourceMessage = { message: AgentMessage; entryId: string | undefined };
+type RichPrefixCache = {
+	source: readonly SessionMessageEntry[];
+	sourceLength: number;
+	hostKey: string;
+	nonSummary: readonly RichSourceMessage[];
+	cut: number;
+	blockCount: number;
+	components: Component[];
+	entries: TranscriptViewerEntry[];
+	summaryComponents: Component[];
+	summaryBlocks: TranscriptBuildBlock[];
+};
+type RichSuffixPending = {
+	component: Component & ToolExecutionHandle;
+	block: TranscriptBuildBlock;
+	blockIndex: number;
+};
+type RichSuffixCache = {
+	prefix: RichPrefixCache;
+	liveMessageKey: string;
+	liveToolKey: string;
+	settlementSig: string;
+	blockCount: number;
+	components: Component[];
+	entries: TranscriptViewerEntry[];
+	pending: Map<string, RichSuffixPending>;
+};
+
+function rawToolResultText(result: ToolResultMessage): string {
+	return result.content
+		.filter(part => part.type === "text")
+		.map(part => part.text)
+		.join("\n");
+}
+
+function stableToolCallArgs(tool: ToolCall): string {
+	try {
+		return JSON.stringify(tool.arguments);
+	} catch {
+		return "?";
+	}
+}
+
+function asyncToolState(details: unknown): string | undefined {
+	const state = (details as { async?: { state?: unknown } } | undefined)?.async?.state;
+	return typeof state === "string" ? state : undefined;
+}
+
+function isRunningBackgroundResult(message: AgentMessage): message is Extract<AgentMessage, { role: "toolResult" }> {
+	return message.role === "toolResult" && asyncToolState(message.details) === "running";
+}
+
+function isPartialLiveToolResult(result: ToolResultMessage): boolean {
+	const state = asyncToolState(result.details);
+	return state !== "completed" && state !== "failed";
+}
+
+function normalizeLiveToolResult(result: ToolResultMessage): ToolResultMessage {
+	if (asyncToolState(result.details) === "failed" && !result.isError) return { ...result, isError: true };
+	return result;
+}
+
+function richClosedPrefixCut(messages: readonly RichSourceMessage[]): number {
+	const callIndex = new Map<string, number>();
+	const resultIndex = new Map<string, number>();
+	const liveMutableCalls = new Set<string>();
+	for (let index = 0; index < messages.length; index++) {
+		const message = messages[index]!.message;
+		if (message.role === "assistant") {
+			for (const part of message.content) {
+				if (part.type === "toolCall" && !callIndex.has(part.id)) callIndex.set(part.id, index);
+			}
+		} else if (message.role === "toolResult") {
+			if (!resultIndex.has(message.toolCallId)) resultIndex.set(message.toolCallId, index);
+			if (isRunningBackgroundResult(message)) liveMutableCalls.add(message.toolCallId);
+		}
+	}
+	let cut = messages.length;
+	let changed = true;
+	while (changed) {
+		changed = false;
+		for (const [id, index] of callIndex) {
+			if (index >= cut) continue;
+			const result = resultIndex.get(id);
+			if (result === undefined || result >= cut || liveMutableCalls.has(id)) {
+				cut = index;
+				changed = true;
+			}
+		}
+	}
+	return cut;
+}
+
+function richHostKey(host: TranscriptRenderHost): string {
+	return JSON.stringify([
+		host.cwd,
+		host.hideThinkingBlock,
+		host.toolOutputExpanded,
+		host.showImages,
+		host.readToolResultPreview,
+		host.editFuzzyThreshold,
+		host.editAllowFuzzy,
+		host.observerShortcut,
+		host.parentAgentId,
+		host.retryAttempt,
+		host.terminal === true,
+	]);
+}
+
 /** Session-observer adapter. The shared viewer owns navigation and fold state. */
 export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	#registry: SessionObserverRegistry;
@@ -164,8 +361,35 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	#drafts = new Map<string, string>();
 	#cache?: ObserverCache;
 	#rosterKey?: string;
-	#composer = new Input();
+	#composer = new HubComposer();
 	#composing = false;
+	#renderOptions: ObserverRenderOptions = {};
+	#richSource?: readonly SessionMessageEntry[];
+	#richLiveMessage?: AssistantMessage;
+	#richLiveMessageSig = "";
+	#richLiveSig = "";
+	#richSettlementSig = "";
+	#richEntries: TranscriptViewerEntry[] = [];
+	#richPrefix?: RichPrefixCache;
+	#richSuffix?: RichSuffixCache;
+	#expandedBlocks = new Set<string>();
+	#collapsedBlocks = new Set<string>();
+	#recency = new Map<string, number>();
+	#recencySeq = 0;
+	#previewQueued = false;
+	#deferTranscriptLoad = false;
+	#hostedStatus?: () => { loading?: boolean; error?: string };
+	#desiredDeferredLoad?: DeferredLoadTarget;
+	#inFlightDeferredLoad?: DeferredLoadTarget;
+	#deferredLoadTimer?: NodeJS.Timeout;
+	#deferredLoadPendingDelay?: number;
+	#deferredLoadInFlight = false;
+	#revalidateAfterDeferredLoad = false;
+	#loadGeneration = 0;
+	#olderLoadInFlight = false;
+	#olderRetryTimer?: NodeJS.Timeout;
+	#previewLoading = false;
+	#previewError?: string;
 	readonly #startOnRoster: boolean;
 
 	get composing(): boolean {
@@ -174,7 +398,6 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	get childCount(): number {
 		return this.#rows().filter(row => row.key !== "main").length;
 	}
-
 	get mainLabel(): string {
 		return this.#registry.getSessions().find(row => row.kind === "main")?.label ?? "Main";
 	}
@@ -194,12 +417,62 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	#attachTarget(key = this.#selectedKey): { sessionId: string; hostState: string; command: string } | undefined {
 		if (!this.#attachHintEnabled || !key?.startsWith("GJC:")) return undefined;
 		const child = (this.#hosted?.() ?? []).find(row => hostedKey(row) === key);
-		if (!child || !isCanonicalSessionId(child.sessionId)) return undefined;
+		if (!child || !isAttachAvailable(child.hostState) || !isCanonicalSessionId(child.sessionId)) return undefined;
 		return {
 			sessionId: child.sessionId,
 			hostState: child.hostState,
 			command: formatAttachCommand(child.sessionId, this.#attachAgentDir),
 		};
+	}
+	#attachNotice(hostState: string, display: string, suffix = ""): string {
+		return hostState === "open"
+			? `Attach from another terminal: ${display}${suffix}`
+			: `Child host is ${hostState}; once running, attach with: ${display}${suffix}`;
+	}
+	#attachFailure(error: unknown, display: string): string {
+		const message = error instanceof Error ? error.message : String(error);
+		return `Failed to copy attach command: ${message} — ${display}`;
+	}
+	#copyAttachCommand(hostState: string, command: string): void {
+		const display = formatAttachCommandAffordance(command);
+		const copy = this.#copyToClipboard;
+		if (!copy) {
+			this.#notice = this.#attachNotice(hostState, display);
+			this.#requestRender();
+			return;
+		}
+		const serial = ++this.#attachCopySerial;
+		let result: unknown;
+		try {
+			result = copy(command);
+		} catch (error) {
+			if (serial === this.#attachCopySerial) {
+				this.#notice = this.#attachFailure(error, display);
+				this.#requestRender();
+			}
+			return;
+		}
+		if (!result || typeof (result as PromiseLike<unknown>).then !== "function") {
+			if (serial === this.#attachCopySerial) {
+				this.#notice = this.#attachNotice(hostState, display, " (copied)");
+				this.#requestRender();
+			}
+			return;
+		}
+		this.#notice = this.#attachNotice(hostState, display, " (copying…)");
+		this.#requestRender();
+		void Promise.resolve(result).then(
+			() => {
+				if (serial !== this.#attachCopySerial) return;
+				this.#notice = this.#attachNotice(hostState, display, " (copied)");
+				this.#requestRender();
+			},
+			error => {
+				if (serial !== this.#attachCopySerial) return;
+				this.#notice = this.#attachFailure(error, display);
+				this.#requestRender();
+			},
+		);
 	}
 	attachActionHint(): string {
 		return this.#attachTarget() ? "a:attach  " : "";
@@ -251,7 +524,8 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	#controlGate?: () => { allowed: boolean; reason?: string };
 	#attachHintEnabled = true;
 	#attachAgentDir = getAgentDir();
-	#copyToClipboard?: (text: string) => void;
+	#copyToClipboard?: (text: string) => unknown;
+	#attachCopySerial = 0;
 	readonly #backLabel: string;
 
 	constructor(
@@ -260,15 +534,22 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		observeKeys: KeyId[],
 		options: {
 			startOnRoster?: boolean;
+			/** Initial transcript source when opening directly instead of on the roster. */
+			initialKey?: string;
 			hosted?: () => readonly HostedRow[];
 			service?: FocusService;
 			intervene?: (id: string, text: string) => Promise<void>;
 			requestRender?: () => void;
+			/** Render Hub chrome immediately and fill transcript sources asynchronously. */
+			deferTranscriptLoad?: boolean;
+			/** Roster-level retained-child loader state. */
+			hostedStatus?: () => { loading?: boolean; error?: string };
 			controlGate?: () => { allowed: boolean; reason?: string };
 			backLabel?: string;
 			attachHint?: boolean;
 			attachAgentDir?: string;
-			copyToClipboard?: (text: string) => void;
+			copyToClipboard?: (text: string) => unknown;
+			render?: ObserverRenderOptions;
 		} = {},
 	) {
 		// The option closures run during the base constructor's initial refresh,
@@ -286,6 +567,8 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			maxExpandedLines: 100,
 			getHeaderLines: () => (box.component ? box.component.#headerLines() : []),
 			getFooterLines: () => (box.component ? box.component.#footerLines() : []),
+			getEmptyText: () =>
+				box.component ? box.component.#emptyTranscriptText() : theme.fg("dim", "No transcript entries yet."),
 			get footerControls() {
 				const detail = box.component ? box.component.#detail : undefined;
 				const allowed = box.component ? box.component.controlAllowed : true;
@@ -314,6 +597,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		this.#attachAgentDir = options.attachAgentDir ?? getAgentDir();
 		this.#copyToClipboard = options.copyToClipboard;
 		this.#backLabel = options.backLabel ?? "main";
+		this.#renderOptions = options.render ?? {};
 		this.#composer.onEscape = () => {
 			this.#composing = false;
 			this.#recipient = undefined;
@@ -323,16 +607,34 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			void this.#send(text);
 		};
 		this.#startOnRoster = options.startOnRoster === true;
+		this.#deferTranscriptLoad = options.deferTranscriptLoad === true;
+		this.#hostedStatus = options.hostedStatus;
 		if (this.#startOnRoster) {
 			this.#rosterKey = this.#rows()[0]?.key ?? "main";
 			this.#pollHostedStates();
 			return;
 		}
 		const recent = this.#mostRecent();
-		this.#selectedKey = recent ? `Task:${recent.id}` : this.#rows().find(row => row.key !== "main")?.key;
+		this.#selectedKey = options.initialKey ?? (recent ? `Task:${recent.id}` : this.#defaultChildKey());
 		if (!this.#selectedKey) queueMicrotask(onDone);
 		this.#refreshCurrentSource();
 		this.#pollHostedStates();
+	}
+	#recordRecency(keys: readonly string[]): void {
+		const present = new Set(keys);
+		for (const key of [...this.#recency.keys()]) {
+			if (!present.has(key)) this.#recency.delete(key);
+		}
+		for (const key of keys) {
+			if (key !== "main" && !this.#recency.has(key)) this.#recency.set(key, ++this.#recencySeq);
+		}
+	}
+	#sortByRecency<T extends { key: string }>(rows: readonly T[]): T[] {
+		const main = rows.filter(row => row.key === "main");
+		const children = rows
+			.filter(row => row.key !== "main")
+			.sort((a, b) => (this.#recency.get(b.key) ?? 0) - (this.#recency.get(a.key) ?? 0));
+		return [...main, ...children];
 	}
 	#rows() {
 		const rows = this.#registry.getSessions().map(session => ({
@@ -344,7 +646,8 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				key: hostedKey(child),
 				text: `[GJC] [${child.hostState}] ${child.label} (${child.sessionId})`,
 			});
-		return rows;
+		this.#recordRecency(rows.map(row => row.key));
+		return this.#sortByRecency(rows);
 	}
 	#hostedPollPending(): boolean {
 		return (this.#hosted?.() ?? []).some(child => {
@@ -450,7 +753,8 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				hostState: child.hostState,
 			});
 		}
-		return rows;
+		this.#recordRecency(rows.map(row => row.key));
+		return this.#sortByRecency(rows);
 	}
 	#task(): ObservableSession | undefined {
 		return this.#registry
@@ -477,14 +781,49 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 	get onRoster(): boolean {
 		return this.#rosterKey !== undefined;
 	}
-	#focus(key: string): void {
+	override scrollByLines(delta: number): void {
+		super.scrollByLines(delta);
+		if (delta < 0) this.#maybeLoadOlderHistory();
+	}
+	#sessionForSource(): ObservableSession | undefined {
+		if (this.#selectedKey === "main") return this.#registry.getSessions().find(session => session.kind === "main");
+		return this.#task();
+	}
+	#scheduleRosterPreview(): void {
+		if (this.#previewQueued) return;
+		this.#previewQueued = true;
+		queueMicrotask(() => {
+			this.#previewQueued = false;
+			if (this.#disposed || this.#rosterKey === undefined || this.#composing) return;
+			this.#focus(this.#rosterKey, { preview: true });
+			this.#requestRender();
+		});
+	}
+	#applyRosterPreview(key: string | undefined): void {
+		if (!key || this.#composing || key === this.#selectedKey) return;
+		if (this.#rosterKey !== undefined && !this.#rows().some(row => row.key === key)) return;
+		this.#previewQueued = false;
+		this.#focus(key, { preview: true });
+	}
+	#focus(key: string, options: { preview?: boolean } = {}): void {
 		if (this.#composing || !this.#rows().some(row => row.key === key)) return;
-		if (key === "main") {
+		if (key === "main" && !options.preview) {
 			this.#onDone();
 			return;
 		}
-		this.#rosterKey = undefined;
-		if (this.#selectedKey === key) return;
+		if (!options.preview) this.#rosterKey = undefined;
+		if (this.#selectedKey === key) {
+			if (
+				!options.preview &&
+				this.#deferTranscriptLoad &&
+				(this.#desiredDeferredLoad?.preview === true ||
+					this.#inFlightDeferredLoad?.preview === true ||
+					(this.#cache?.windowStartOffset ?? 0) > 0)
+			) {
+				this.#refreshCurrentSource();
+			}
+			return;
+		}
 		if (this.#selectedKey) {
 			this.#drafts.set(this.#selectedKey, this.#composer.getValue());
 			this.#views.set(this.#selectedKey, this.captureView());
@@ -496,19 +835,24 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		this.#composer.setValue(this.#drafts.get(key) ?? "");
 
 		this.#notice = "";
+		this.#invalidateDeferredLoad();
 		this.#cache = undefined;
+		this.#clearRichEntries();
 		this.resetSourceState();
 		this.#refreshCurrentSource();
 		const view = this.#views.get(key);
-		if (view && !this.#detail) this.restoreView(view);
+		if (view && !this.#detail && this.canRestoreView(view)) this.restoreView(view);
 	}
 	dispose() {
 		this.#disposed = true;
+		this.#invalidateDeferredLoad();
 		if (this.#hostedPollTimer !== undefined) {
 			clearTimeout(this.#hostedPollTimer);
 			this.#hostedPollTimer = undefined;
 		}
 		this.#detail?.dispose();
+		this.#clearRichEntries();
+		this.#composer.dispose();
 	}
 	#child() {
 		return this.#hosted?.().find(row => hostedKey(row) === this.#selectedKey);
@@ -533,6 +877,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		detail.service.assertFocus(detail.target);
 	}
 	#unavailableReason(): string {
+		if (this.#selectedKey === "main") return "Main session is running underneath; Esc restores the editor.";
 		if (this.#selectedKey?.startsWith("GJC:")) {
 			const child = this.#child();
 			if (!child) return "Session target is unavailable; draft retained.";
@@ -596,14 +941,14 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				} else if (recipient.running) {
 					this.#assertRecipient(recipient);
 					const status = await recipient.steer(text);
-					this.#assertRecipient(recipient);
 					this.#notice =
 						status === "queued"
 							? `Steer queued for ${target.sessionId}; takes effect at its next steering boundary.`
 							: `Steer acknowledged for ${target.sessionId}.`;
+					refreshAfter = true;
 				} else {
 					this.#assertPromptable(recipient);
-					const turn = await recipient.prompt(text);
+					const turn = await recipient.prompt(text, null);
 					this.#notice = `Prompt accepted for ${target.sessionId} · turn ${turn.clientRef}.`;
 					refreshAfter = true;
 				}
@@ -614,7 +959,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				this.#notice = `Steer queued for ${task.id}; takes effect at its next steering boundary.`;
 			}
 			this.#recipient = undefined;
-			this.#composer.setValue("");
+			this.#composer.clearSubmitted();
 			this.#composing = false;
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
@@ -654,17 +999,16 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 					...(child
 						? [`cwd: ${child.cwd}`, "Last recorded host state only. Transcript and controls unavailable."]
 						: []),
+					...(this.#notice ? [this.#notice] : []),
+					...(this.#composing ? this.#renderComposer(width) : []),
 					"[/]:cycle  s:sessions  Esc:roster",
 				].map(line);
 		}
 		const lines = super.render(width);
 		const footer: string[] = [];
 		if (this.#notice) footer.push(line(this.#notice));
-		if (this.#composing) {
-			footer.push(line(`${this.composerLabel} — ${this.hubHint()}`));
-			this.#composer.focused = true;
-			footer.push(...this.#composer.render(width));
-		}
+		if (this.#composing) footer.push(...this.#renderComposer(width));
+		if (footer.length === 0) return lines;
 		return [...lines.slice(0, Math.max(0, lines.length - footer.length)), ...footer];
 	}
 
@@ -742,13 +1086,45 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		];
 		const taskCount = children.filter(row => row.kind === "Task").length;
 		const gjcCount = children.filter(row => row.kind === "GJC").length;
+		const baseFooter = `${children.length} children · Task ${taskCount} / GJC ${gjcCount}`;
+		const hosted = this.#hostedStatus?.();
+		const retainedNotice = hosted?.error
+			? `Retained sessions unavailable: ${singleLine(hosted.error)}`
+			: hosted?.loading
+				? "Loading retained sessions…"
+				: "";
 		const footer =
 			children.length === 0
-				? "No child sessions yet"
-				: `${children.length} children · Task ${taskCount} / GJC ${gjcCount}`;
+				? retainedNotice || "No child sessions yet"
+				: retainedNotice
+					? `${children.length} children · ${retainedNotice}`
+					: baseFooter;
 		while (lines.length < Math.max(1, height - 1)) lines.push("");
 		lines.push(truncateToWidth(theme.fg("dim", footer), width));
 		return lines.slice(0, Math.max(1, height)).map(line => truncateToWidth(line, width));
+	}
+	#renderComposer(width: number): string[] {
+		const editing = this.#composing && !this.#sending;
+		this.#composer.focused = editing;
+		const reason = !this.controlAllowed
+			? this.controlDisabledReason()
+			: this.#selectedKey === "main"
+				? "Main session is running underneath; Esc restores the editor."
+				: this.#unavailableReason();
+		if (editing) {
+			this.#composer.setTopBorder(theme.fg("accent", sanitizeText(this.composerLabel)));
+			this.#composer.setPlaceholder(this.hubHint());
+		} else if (reason) {
+			this.#composer.setTopBorder(theme.fg("dim", sanitizeText(reason)));
+			this.#composer.setPlaceholder("Read-only · draft retained");
+		} else if (this.#rosterKey !== undefined) {
+			this.#composer.setTopBorder(theme.fg("dim", "Preview"));
+			this.#composer.setPlaceholder("Read-only · Enter to focus");
+		} else {
+			this.#composer.setTopBorder(theme.fg("accent", sanitizeText(this.composerLabel)));
+			this.#composer.setPlaceholder(this.composerMode === "prompt" ? "i: prompt" : "i: steer");
+		}
+		return this.#composer.render(width);
 	}
 	#hubPreviewLines(key: string | undefined, width: number): string[] {
 		const row = this.#hubRows().find(candidate => candidate.key === key);
@@ -786,21 +1162,34 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		height: number,
 		options: { previewKey?: string; parentLabel?: string } = {},
 	): string[] {
-		if (options.previewKey && options.previewKey !== this.#selectedKey) {
-			return this.#hubPreviewLines(options.previewKey, width).slice(0, height);
-		}
+		this.#applyRosterPreview(options.previewKey);
 		const key = this.#selectedKey;
-		if (!key || key === "main") {
-			return this.#hubPreviewLines(key ?? "main", width).slice(0, height);
+		const row = key ? this.#hubRows().find(candidate => candidate.key === key) : undefined;
+		if (!key || !row) {
+			const fallback =
+				key === "main" ? this.#hubPreviewLines("main", width) : [theme.fg("dim", "Session unavailable.")];
+			return [...fallback, ...this.#renderComposer(width)]
+				.slice(0, height)
+				.map(line => truncateToWidth(line, width));
 		}
-		const row = this.#hubRows().find(candidate => candidate.key === key);
+		const isGjc = key.startsWith("GJC:");
+		const isMain = row.kind === "Main";
 		const parentLabel = options.parentLabel ?? this.mainLabel;
-		if (key.startsWith("GJC:") && !this.#detail && !("sessionFile" in (this.#child() ?? {}))) {
+		if (isGjc && !this.#detail && !("sessionFile" in (this.#child() ?? {}))) {
 			const child = this.#child();
+			const composerLines = this.#renderComposer(width);
 			if (!child) {
-				return [truncateToWidth(theme.fg("error", `Session unavailable: ${sanitizeText(key)}`), width)];
+				return [
+					truncateToWidth(theme.fg("error", `Session unavailable: ${sanitizeText(key)}`), width),
+					...composerLines,
+				]
+					.slice(0, height)
+					.map(line => truncateToWidth(line, width));
 			}
-			const state = row?.state ?? hostedHubState(child.hostState);
+			const state = row.state ?? hostedHubState(child.hostState);
+			const noticeLines = this.#notice
+				? wrapTextWithAnsi(sanitizeText(this.#notice), Math.max(1, width)).slice(0, 3)
+				: [];
 			return [
 				this.#hubStyledHeader(
 					`${theme.bold(singleLine(child.label))} ${theme.fg("muted", "[GJC]")} [${state}]`,
@@ -812,21 +1201,29 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 					width,
 				),
 				theme.fg("dim", "Last recorded host state only. Transcript and controls unavailable."),
-				...(this.#notice ? wrapTextWithAnsi(sanitizeText(this.#notice), Math.max(1, width)).slice(0, 3) : []),
-			].slice(0, height);
+				...noticeLines,
+				...composerLines,
+			]
+				.slice(0, height)
+				.map(line => truncateToWidth(line, width));
 		}
-		const isGjc = key.startsWith("GJC:");
-		const state: HubSessionState | undefined = row?.state;
-		const left = `${theme.bold(singleLine(row?.label ?? key))} ${theme.fg("muted", `[${row?.kind ?? (isGjc ? "GJC" : "Task")}]`)} ${theme.fg(state === "Error" ? "error" : "accent", `[${state ?? "Unavailable"}]`)}${isGjc && state === "Finished" && width >= 64 ? theme.fg("dim", " · prompt available") : ""}`;
+		const state: HubSessionState | undefined = row.state;
+		const left = isMain
+			? `${theme.bold(singleLine(row.label))} ${theme.fg("muted", "[Main]")}`
+			: `${theme.bold(singleLine(row.label))} ${theme.fg("muted", `[${row.kind}]`)} ${theme.fg(state === "Error" ? "error" : "accent", `[${state ?? "Unavailable"}]`)}${isGjc && state === "Finished" && width >= 64 ? theme.fg("dim", " · prompt available") : ""}`;
 		const follow = this.followingTail
 			? theme.fg("accent", "FOLLOW")
 			: this.#newOutput
 				? theme.fg("warning", "G:follow")
 				: "";
 		const header = [this.#hubStyledHeader(left, follow, width)];
-		if (isGjc) {
+		if (isMain) {
+			header.push(
+				truncateToWidth(theme.fg("dim", "Main remains running underneath; Esc restores the editor."), width),
+			);
+		} else if (isGjc) {
 			const child = this.#child();
-			const cwd = this.#detail?.target.cwd ?? child?.cwd ?? row?.cwd ?? "";
+			const cwd = this.#detail?.target.cwd ?? child?.cwd ?? row.cwd ?? "";
 			header.push(
 				truncateToWidth(
 					`${theme.fg("muted", `cwd: ${singleLine(cwd)}`)}   ${theme.fg("dim", `parent: ${singleLine(parentLabel)}`)}`,
@@ -852,19 +1249,22 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				);
 		} else {
 			const task = this.#task();
-			const info = [task?.agent, row?.activity].filter(Boolean).join(" · ");
+			const info = [task?.agent, row.activity].filter(Boolean).join(" · ");
 			if (info) header.push(truncateToWidth(theme.fg("dim", singleLine(info)), width));
+		}
+		if (this.#previewError && this.#cache) {
+			header.push(
+				truncateToWidth(
+					theme.fg("error", `Transcript error: ${singleLine(this.#previewError).slice(0, 160)}`),
+					width,
+				),
+			);
 		}
 		const noticeLines = this.#notice
 			? wrapTextWithAnsi(sanitizeText(this.#notice), Math.max(1, width)).slice(0, 3)
 			: [];
 		const footerLines = this.#footerLines().map(text => truncateToWidth(singleLine(text), width));
-		const composerLines: string[] = [];
-		if (this.#composing) {
-			composerLines.push(truncateToWidth(theme.fg("accent", this.composerLabel), width));
-			this.#composer.focused = !this.#sending;
-			composerLines.push(...this.#composer.render(width));
-		}
+		const composerLines = this.#renderComposer(width);
 		const fixedRows = header.length + noticeLines.length + footerLines.length + composerLines.length + 1;
 		const transcriptHeight = Math.max(1, height - fixedRows);
 		const transcript = this.renderEmbedded(width, transcriptHeight, header.length + 1);
@@ -899,36 +1299,53 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		this.#refreshCurrentSource();
 	}
 	#refreshCurrentSource(options: { preserveNotice?: boolean } = {}): void {
+		if (this.#sending) return;
 		const child = this.#child();
 		if (this.#detail) {
-			if (
+			const sameTarget = Boolean(
 				child &&
-				"handle" in child &&
-				child.hostState === "open" &&
-				child.turn.clientRef === this.#detail.target.turn.clientRef
-			)
-				return;
-			this.#detail.dispose();
-			this.#detail.running = false;
-			this.#detail.turnState = "Unavailable";
-			this.#detail.status = "Child or run unavailable";
-			if (!options.preserveNotice)
-				this.#notice = this.#unavailableReason() || "Child or run unavailable; draft retained.";
-			if (!this.#sending) {
-				this.#composing = false;
-				this.#recipient = undefined;
-				if (this.#selectedKey) this.#drafts.set(this.#selectedKey, this.#composer.getValue());
+					"handle" in child &&
+					child.hostState === "open" &&
+					child.turn.clientRef === this.#detail.target.turn.clientRef,
+			);
+			if (sameTarget && this.#detail.active) return;
+			if (sameTarget) {
+				this.#detail.dispose();
+				this.#detail = undefined;
+			} else {
+				const closedOutcome = isTerminalHubState(this.#detail.turnState) ? this.#detail.turnState : "Error";
+				this.#detail.dispose();
+				this.#detail.running = false;
+				this.#detail.turnState = closedOutcome;
+				this.#detail.status = "Child or run unavailable";
+				if (!options.preserveNotice && (this.#composing || this.#composer.getValue().length > 0))
+					this.#notice = this.#unavailableReason() || "Child or run unavailable; draft retained.";
+				if (!this.#sending) {
+					this.#composing = false;
+					this.#recipient = undefined;
+					if (this.#selectedKey) this.#drafts.set(this.#selectedKey, this.#composer.getValue());
+				}
+				if (child?.hostState !== "open" || this.#sending) {
+					this.refresh(undefined, false);
+					return;
+				}
 			}
-			if (this.#sending) return;
 		}
 		if (child && !("handle" in child) && this.#selectedKey?.startsWith("GJC:")) {
 			const sessionFile = "sessionFile" in child ? child.sessionFile : undefined;
 			if (sessionFile) {
+				if (this.#deferTranscriptLoad) {
+					this.#requestDeferredLoad(sessionFile, undefined, this.#selectedKey ?? "");
+					this.refresh(undefined, true);
+					this.#trackOutput();
+					return;
+				}
 				const preserve = this.#load(sessionFile);
 				this.refresh(undefined, preserve);
 				this.#trackOutput();
 				return;
 			}
+			this.#invalidateDeferredLoad();
 			this.#clearSource();
 			this.refresh(undefined, false);
 			this.#trackOutput();
@@ -936,47 +1353,69 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		}
 		if (child && "handle" in child && child.hostState === "open" && this.#service) {
 			const view = this.#views.get(hostedKey(child));
+			const previousRecipient = this.#recipient;
 			let restored = false;
 			this.refresh();
-			this.#detail = new HostedFocus(this.#service, child, output => {
+			const detail = new HostedFocus(this.#service, child, output => {
 				if (output && !this.followingTail) this.#newOutput = true;
+				if (this.#sending && this.#recipient && !this.#recipient.running)
+					this.#notice = "Child finished; steer unavailable pending acknowledgement.";
 				this.refresh();
-				if (view && !restored && this.#detail?.messages.length) {
+				if (
+					view &&
+					!restored &&
+					this.#detail?.messages.length &&
+					(this.canRestoreView(view) || !this.#detail.hasContinuation)
+				) {
 					this.restoreView(view);
 					restored = true;
 				}
 				this.#requestRender();
 			});
-			const pendingPrompt = this.#detail.pendingPrompt();
-			const pending = pendingPrompt?.text ?? this.#detail.pendingSteerDraft();
+			this.#detail = detail;
+			if (previousRecipient && !previousRecipient.active) this.#recipient = detail;
+			const pendingPrompt = detail.pendingPrompt();
+			const pending = pendingPrompt?.text ?? detail.pendingSteerDraft();
 			if (pending !== undefined && this.#composer.getValue() === "") this.#composer.setValue(pending);
 			if (pendingPrompt && this.#composer.getValue() === pendingPrompt.text)
 				this.#notice = "Delivery unconfirmed; retry the same draft.";
-			this.#detail.start();
+			detail.start();
 			return;
 		}
 		if (this.#selectedKey?.startsWith("GJC:")) {
+			this.#invalidateDeferredLoad();
 			this.#clearSource();
 			this.refresh(undefined, false);
 			this.#trackOutput();
 			return;
 		}
 
-		const session = this.#task();
+		const session = this.#sessionForSource();
 		if (!session?.sessionFile) {
+			this.#invalidateDeferredLoad();
 			this.#clearSource();
 			this.refresh(undefined, false);
 			this.#trackOutput();
 			return;
 		}
-		const preserveLayoutCache = this.#load(session.sessionFile);
-		this.refresh(undefined, preserveLayoutCache && !session.liveMessage && !session.liveTools?.size);
+		const leafId = session.kind === "main" ? this.#renderOptions.getLeafId?.() : undefined;
+		if (this.#deferTranscriptLoad) {
+			this.#requestDeferredLoad(session.sessionFile, leafId, this.#selectedKey ?? "main");
+			this.refresh(undefined, true);
+			this.#trackOutput();
+			return;
+		}
+		const preserveLayoutCache = this.#load(session.sessionFile, leafId);
+		// Rich entries key layout variants by content version, so live updates can keep
+		// cached history layouts while only changed live entries miss the cache.
+		this.refresh(undefined, preserveLayoutCache);
 		this.#trackOutput();
 	}
 	#trackOutput(): void {
 		const key = this.#selectedKey;
 		if (!key) return;
 		const last = this.#entries().at(-1);
+		if (!last && this.#previewLoading) return;
 		const signature = last
 			? `${last.id}\u0000${last.kind}\u0000${last.label ?? ""}\u0000${last.payload.text}`
 			: undefined;
@@ -991,16 +1430,27 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			if (!this.#sending) this.#composer.handleInput(keyData);
 			return;
 		}
+		if (keyData === "G") this.#newOutput = false;
 		if (this.#rosterKey !== undefined) {
 			const sessions = this.#rows();
 			const index = sessions.findIndex(row => row.key === this.#rosterKey);
 			if (matchesKey(keyData, "escape")) this.#onDone();
 			else if (matchesKey(keyData, "enter")) this.#focus(this.#rosterKey);
-			else if (sessions.length) {
+			else if (
+				keyData === "g" ||
+				keyData === "G" ||
+				matchesKey(keyData, "pageUp") ||
+				matchesKey(keyData, "pageDown")
+			) {
+				super.handleInput(keyData);
+				if (keyData === "g" || matchesKey(keyData, "pageUp")) this.#maybeLoadOlderHistory();
+			} else if (sessions.length) {
+				const previous = this.#rosterKey;
 				if (keyData === "j" || matchesKey(keyData, "down"))
 					this.#rosterKey = sessions[(index + 1) % sessions.length].key;
 				if (keyData === "k" || matchesKey(keyData, "up"))
 					this.#rosterKey = sessions[(Math.max(index, 0) + sessions.length - 1) % sessions.length].key;
+				if (this.#rosterKey !== previous) this.#scheduleRosterPreview();
 			}
 			return;
 		}
@@ -1053,16 +1503,17 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		if (keyData === "a" && this.#attachHintEnabled) {
 			const target = this.#attachTarget();
 			if (target) {
-				const command = target.command;
-				const display = formatAttachCommandAffordance(command);
-				this.#copyToClipboard?.(command);
-				const suffix = this.#copyToClipboard ? " (copied)" : "";
-				this.#notice =
-					target.hostState === "open"
-						? `Attach from another terminal: ${display}${suffix}`
-						: `Child host is ${target.hostState}; once running, attach with: ${display}${suffix}`;
-				this.#requestRender();
+				this.#copyAttachCommand(target.hostState, target.command);
 				return;
+			}
+			const key = this.#selectedKey;
+			if (key?.startsWith("GJC:")) {
+				const child = (this.#hosted?.() ?? []).find(row => hostedKey(row) === key);
+				if (child && !isAttachAvailable(child.hostState)) {
+					this.#notice = `Attach command unavailable for a ${child.hostState} child session.`;
+					this.#requestRender();
+					return;
+				}
 			}
 		}
 		if (keyData === "G") this.#newOutput = false;
@@ -1071,6 +1522,14 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			return;
 		}
 		super.handleInput(keyData);
+		if (keyData === "g" || matchesKey(keyData, "pageUp") || keyData === "k" || matchesKey(keyData, "up"))
+			this.#maybeLoadOlderHistory();
+	}
+	#defaultChildKey(): string | undefined {
+		const task = this.#registry.getSessions().find(session => session.kind === "subagent");
+		if (task) return `Task:${task.id}`;
+		const hosted = this.#hosted?.()[0];
+		return hosted ? hostedKey(hosted) : undefined;
 	}
 	#mostRecent(): ObservableSession | undefined {
 		const all = this.#registry.getSessions().filter(session => session.kind === "subagent");
@@ -1088,31 +1547,512 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				.key,
 		);
 	}
-	#entries(): readonly TranscriptViewerEntry[] {
-		const persisted = this.#detail
-			? entriesFromMessages(this.#detail.messages)
-			: (this.#cache?.projectedOutput ?? []);
-		const session = this.#detail?.live ?? this.#task();
-		if (!session?.liveMessage && !session?.liveTools?.size) return persisted;
-		const live = session.liveMessage
-			? entriesFromMessages([
-					{
-						type: "message",
-						id: `live:${this.#detail?.target.sessionId ?? this.#task()?.id}`,
-						parentId: null,
-						timestamp: "",
-						message: session.liveMessage,
-					},
-				])
-			: [];
-		for (const tool of session.liveTools?.values() ?? []) {
-			const entry = toolEntry(tool.call, tool.result);
-			const index = live.findIndex(candidate => candidate.id === entry.id);
-			if (index === -1) live.push(entry);
-			else live[index] = entry;
+	#entrySettlementSignature(): string {
+		const detail = this.#detail;
+		if (detail) return `detail:${isTerminalHubState(detail.turnState)}:${detail.turnState}`;
+		const session = this.#sessionForSource();
+		if (!session) return "";
+		const yieldItems = session.progress?.extractedToolData?.yield as
+			| Array<{ data?: unknown; status?: string; error?: string }>
+			| undefined;
+		const last = Array.isArray(yieldItems) ? yieldItems.at(-1) : undefined;
+		let lastSignature = "";
+		try {
+			lastSignature = JSON.stringify(last ?? null);
+		} catch {
+			lastSignature = "?";
 		}
-		const ids = new Set(live.map(entry => entry.id));
-		return [...persisted.filter(entry => !ids.has(entry.id)), ...live];
+		return `${isTerminalHubState(taskHubState(session.status))}:${session.status}:${lastSignature}`;
+	}
+	#invalidateEntryRender(entryId: string | undefined): void {
+		if (this.#disposed) return;
+		const ids = entryId
+			? this.#richEntries
+					.filter(entry => entry.id === entryId || entry.id.startsWith(`${entryId}:`))
+					.map(entry => entry.id)
+			: [];
+		this.invalidateLayoutEntries(ids.length > 0 ? ids : this.#richEntries.map(entry => entry.id));
+		this.refresh(undefined, true);
+		this.#requestRender();
+	}
+	#disposeComponents(components: readonly Component[]): void {
+		for (const component of components) {
+			(component as Component & { dispose?: () => void }).dispose?.();
+		}
+	}
+	#disposeRichPrefix(prefix: RichPrefixCache | undefined): void {
+		if (!prefix) return;
+		this.#disposeComponents(prefix.components);
+		this.#disposeComponents(prefix.summaryComponents);
+	}
+	#clearRichEntries(): void {
+		this.#disposeRichPrefix(this.#richPrefix);
+		this.#disposeComponents(this.#richSuffix?.components ?? []);
+		this.#richPrefix = undefined;
+		this.#richSuffix = undefined;
+		this.#richEntries = [];
+		this.#richSource = undefined;
+		this.#richLiveMessage = undefined;
+		this.#richLiveMessageSig = "";
+		this.#richLiveSig = "";
+		this.#richSettlementSig = "";
+	}
+	#liveMessageSignature(message: AssistantMessage | undefined): string {
+		if (!message) return "";
+		const hash = crypto.createHash("sha1");
+		hash.update(`${message.timestamp}:${message.stopReason ?? ""}:${message.errorMessage ?? ""}\u0000`);
+		for (const part of message.content) {
+			hash.update(part.type);
+			hash.update("\u0000");
+			if (part.type === "text") hash.update(part.text);
+			else if (part.type === "thinking") hash.update(part.thinking);
+			else if (part.type === "toolCall") {
+				hash.update(part.id);
+				hash.update("\u0000");
+				hash.update(part.name);
+				hash.update("\u0000");
+				try {
+					hash.update(JSON.stringify(part.arguments));
+				} catch {
+					hash.update("?");
+				}
+			}
+			hash.update("\u0000");
+		}
+		return hash.digest("hex");
+	}
+	#liveToolsSignature(liveTools: ObservableSession["liveTools"]): string {
+		if (!liveTools?.size) return "";
+		return [...liveTools.entries()]
+			.map(([id, tool]) => {
+				let args = "";
+				try {
+					args = JSON.stringify(tool.call.arguments);
+				} catch {
+					args = "?";
+				}
+				let details = "";
+				if (tool.result?.details !== undefined) {
+					try {
+						details = JSON.stringify(tool.result.details) ?? "";
+					} catch {
+						details = "?";
+					}
+				}
+				const result = tool.result
+					? `${tool.result.timestamp}:${tool.result.isError ? 1 : 0}:${tool.result.content
+							.map(part => (part.type === "text" ? part.text : `[${part.type}]`))
+							.join("\n")}:${details}`
+					: "";
+				return `${id}:${tool.call.name}:${args}:${result}`;
+			})
+			.join("|");
+	}
+	#transcriptHost(): TranscriptRenderHost {
+		const options = this.#renderOptions;
+		const selectedSession = this.#sessionForSource();
+		const child = this.#selectedKey?.startsWith("GJC:") ? this.#child() : undefined;
+		const cwdOption = options.cwd;
+		const cwd =
+			child && "cwd" in child
+				? child.cwd
+				: typeof cwdOption === "function"
+					? cwdOption()
+					: (cwdOption ?? getProjectDir());
+		const fallbackUi: TranscriptRenderUi = {
+			requestRender: () => {},
+			requestLayoutRender: () => {},
+			getLiveTranscriptRowBudget: () => 2048,
+		};
+		const detail = this.#detail;
+		const terminal = detail
+			? isTerminalHubState(detail.turnState)
+			: selectedSession
+				? isTerminalHubState(taskHubState(selectedSession.status))
+				: false;
+		return {
+			ui: options.ui ?? fallbackUi,
+			cwd,
+			hideThinkingBlock:
+				options.hideThinkingBlock ?? optionalSetting(() => settings.get("hideThinkingBlock"), false),
+			toolOutputExpanded: options.toolOutputExpanded ?? false,
+			showImages: options.showImages ?? optionalSetting(() => settings.get("terminal.showImages"), true),
+			readToolResultPreview:
+				options.readToolResultPreview ?? optionalSetting(() => settings.get("read.toolResultPreview"), false),
+			editFuzzyThreshold:
+				options.editFuzzyThreshold ?? optionalSetting(() => settings.get("edit.fuzzyThreshold"), 0.95),
+			editAllowFuzzy: options.editAllowFuzzy ?? optionalSetting(() => settings.get("edit.fuzzyMatch"), true),
+			observerShortcut: options.observerShortcut,
+			parentAgentId: options.parentAgentId,
+			terminal,
+			requestEntryRender: entryId => this.#invalidateEntryRender(entryId),
+			getToolByName: options.getToolByName ?? (() => undefined),
+			getMessageRenderer: options.getMessageRenderer,
+			settleToolCall: call => this.#settledToolCall(call, terminal),
+		};
+	}
+	#settledToolCall(call: ToolCall, terminal: boolean): ToolResultMessage | undefined {
+		if (!terminal || call.name !== "yield") return undefined;
+		let status: "success" | "aborted" | "error" = "success";
+		let error: string | undefined;
+		let data: unknown;
+		if (this.#detail) {
+			const state = this.#detail.turnState;
+			if (state === "Error") {
+				status = "error";
+				error = "Subagent failed";
+			}
+		} else {
+			const session = this.#task();
+			const yieldItems = session?.progress?.extractedToolData?.yield as
+				| Array<{ data?: unknown; status?: string; error?: string }>
+				| undefined;
+			const last = Array.isArray(yieldItems) ? yieldItems.at(-1) : undefined;
+			data = last?.data;
+			if (last?.status === "aborted") {
+				status = "aborted";
+				error = last.error ?? "Aborted";
+			} else if (last?.status && last.status !== "success") {
+				status = "error";
+				error = last.error ?? `Yield ${last.status}`;
+			} else if (session?.status === "failed") {
+				status = "error";
+				error = "Subagent failed";
+			} else if (session?.status === "aborted") {
+				status = "aborted";
+				error = "Subagent aborted";
+			}
+		}
+		const text =
+			status === "success"
+				? "Result submitted."
+				: `Task ${status === "aborted" ? "aborted" : "failed"}: ${error ?? "No result"}`;
+		return {
+			role: "toolResult",
+			toolCallId: call.id,
+			toolName: call.name,
+			content: [{ type: "text", text }],
+			details: { data, status, error },
+			isError: status !== "success",
+			timestamp: Date.now(),
+		};
+	}
+	#blockExpandable(block: TranscriptBuildBlock): boolean {
+		return block.components.some(
+			component =>
+				component instanceof AssistantMessageComponent ||
+				typeof (component as { setExpanded?: unknown }).setExpanded === "function",
+		);
+	}
+	#applyBlockExpanded(block: TranscriptBuildBlock, expanded: boolean): void {
+		for (const component of block.components) {
+			if (component instanceof AssistantMessageComponent) {
+				component.setHideThinkingBlock(!expanded);
+				component.invalidate();
+			} else if (typeof (component as { setExpanded?: unknown }).setExpanded === "function") {
+				(component as unknown as { setExpanded: (value: boolean) => void }).setExpanded(expanded);
+			}
+		}
+	}
+	#blockVersion(block: TranscriptBuildBlock): string {
+		const hash = crypto.createHash("sha1");
+		hash.update(block.kind);
+		hash.update("\u0000");
+		hash.update(block.copyText);
+		hash.update("\u0000");
+		hash.update(block.rawText);
+		hash.update("\u0000");
+		hash.update(String(block.components.length));
+		for (const component of block.components) {
+			if (component instanceof AssistantMessageComponent) {
+				hash.update("\u0000");
+				hash.update("assistant-image:");
+				hash.update(component.imageRevision);
+			}
+			const revision = (component as { revision?: unknown }).revision;
+			if (typeof revision === "number") {
+				hash.update("\u0000");
+				hash.update("revision:");
+				hash.update(String(revision));
+			}
+		}
+		return hash.digest("hex");
+	}
+	#richEntryFromBlock(block: TranscriptBuildBlock, index: number): TranscriptViewerEntry {
+		const baseId = block.primaryEntryId ?? block.entryId ?? `block:${index}`;
+		const expandable = this.#blockExpandable(block);
+		const explicitlyExpanded = this.#expandedBlocks.has(baseId);
+		const explicitlyCollapsed = this.#collapsedBlocks.has(baseId);
+		if (explicitlyExpanded) this.#applyBlockExpanded(block, true);
+		else if (explicitlyCollapsed) this.#applyBlockExpanded(block, false);
+		const toolOutputExpanded = this.#renderOptions.toolOutputExpanded ?? false;
+		const hideThinkingBlock =
+			this.#renderOptions.hideThinkingBlock ?? optionalSetting(() => settings.get("hideThinkingBlock"), false);
+		let defaultExpanded = block.components.some(component => {
+			if (component instanceof AssistantMessageComponent) return !hideThinkingBlock;
+			return typeof (component as { setExpanded?: unknown }).setExpanded === "function" && toolOutputExpanded;
+		});
+		if (explicitlyExpanded) defaultExpanded = true;
+		else if (explicitlyCollapsed) defaultExpanded = false;
+		return {
+			id: baseId,
+			kind: block.kind,
+			label: block.kind,
+			payload: { text: block.copyText, metadata: { kind: block.kind }, source: block.message },
+			copyable: true,
+			foldable: expandable,
+			rawViewable: false,
+			defaultExpanded,
+			renderMainVersion: this.#blockVersion(block),
+			renderMainLines: width => block.components.flatMap(component => component.render(width)),
+			toggleExpanded: expandable
+				? expanded => {
+						if (expanded) {
+							this.#expandedBlocks.add(baseId);
+							this.#collapsedBlocks.delete(baseId);
+						} else {
+							this.#expandedBlocks.delete(baseId);
+							this.#collapsedBlocks.add(baseId);
+						}
+						this.#applyBlockExpanded(block, expanded);
+					}
+				: undefined,
+		};
+	}
+	#buildRichPrefix(
+		sourceEntries: readonly SessionMessageEntry[],
+		host: TranscriptRenderHost,
+		hostKey: string,
+	): RichPrefixCache {
+		const nonSummary: RichSourceMessage[] = [];
+		const summaries: RichSourceMessage[] = [];
+		for (const entry of sourceEntries) {
+			const record = { message: entry.message, entryId: entry.id };
+			if (entry.message.role === "compactionSummary") summaries.push(record);
+			else nonSummary.push(record);
+		}
+		const cut = richClosedPrefixCut(nonSummary);
+		const prefixMessages = nonSummary.slice(0, cut);
+		const prefixResult = buildTranscriptComponents(
+			prefixMessages.map(entry => entry.message),
+			host,
+			{ entryIds: prefixMessages.map(entry => entry.entryId), history: true },
+		);
+		const summaryResult = buildTranscriptComponents(
+			summaries.map(entry => entry.message),
+			host,
+			{ entryIds: summaries.map(entry => entry.entryId), history: true },
+		);
+		return {
+			source: sourceEntries,
+			sourceLength: sourceEntries.length,
+			hostKey,
+			nonSummary,
+			cut,
+			blockCount: prefixResult.blocks.length,
+			components: prefixResult.components,
+			entries: prefixResult.blocks.map((block, index) => this.#richEntryFromBlock(block, index)),
+			summaryComponents: summaryResult.components,
+			summaryBlocks: summaryResult.blocks,
+		};
+	}
+	#entries(): readonly TranscriptViewerEntry[] {
+		const session = this.#detail?.live ?? this.#sessionForSource();
+		const sourceEntries = this.#detail ? this.#detail.messages : (this.#cache?.entries ?? EMPTY_SESSION_ENTRIES);
+		const liveMessage = session?.liveMessage;
+		const liveTools = session?.liveTools;
+		const liveMessageSig = this.#liveMessageSignature(liveMessage);
+		const liveSig = this.#liveToolsSignature(liveTools);
+		const settlementSig = this.#entrySettlementSignature();
+		if (this.#richSettlementSig !== settlementSig) {
+			this.invalidateLayoutEntries(this.#richEntries.map(entry => entry.id));
+		}
+		if (
+			this.#richSource === sourceEntries &&
+			this.#richLiveMessage === liveMessage &&
+			this.#richLiveMessageSig === liveMessageSig &&
+			this.#richLiveSig === liveSig &&
+			this.#richSettlementSig === settlementSig
+		) {
+			return this.#richEntries;
+		}
+
+		const host = this.#transcriptHost();
+		const hostKey = richHostKey(host);
+		const reusablePrefix =
+			this.#richPrefix &&
+			this.#richPrefix.source === sourceEntries &&
+			this.#richPrefix.sourceLength === sourceEntries.length &&
+			this.#richPrefix.hostKey === hostKey
+				? this.#richPrefix
+				: undefined;
+		if (!reusablePrefix) {
+			this.#disposeRichPrefix(this.#richPrefix);
+			this.#richPrefix = this.#buildRichPrefix(sourceEntries, host, hostKey);
+		}
+		const prefix = this.#richPrefix!;
+
+		const liveMessageAppended = liveMessage !== undefined && sourceEntries.at(-1)?.message !== liveMessage;
+		const sourceRunningResults = new Set<string>();
+		const knownCalls = new Set<string>();
+		const knownResults = new Set<string>();
+		const recordKnown = (message: AgentMessage): void => {
+			if (message.role === "assistant") {
+				for (const part of message.content) if (part.type === "toolCall") knownCalls.add(part.id);
+			} else if (message.role === "toolResult") knownResults.add(message.toolCallId);
+		};
+		for (const entry of sourceEntries) {
+			recordKnown(entry.message);
+			if (isRunningBackgroundResult(entry.message)) sourceRunningResults.add(entry.message.toolCallId);
+		}
+		if (liveMessageAppended && liveMessage) recordKnown(liveMessage);
+
+		const partialToolResultIds = new Set<string>();
+		const liveResultsByCallId = new Map<string, ToolResultMessage>();
+		const liveToolEntries: {
+			callId: string;
+			call: ToolCall;
+			result?: ToolResultMessage;
+			needsSynthetic: boolean;
+			appendResult: boolean;
+		}[] = [];
+		const liveToolKeyParts: string[] = [];
+		for (const [callId, tool] of liveTools?.entries() ?? []) {
+			const needsSynthetic = !knownCalls.has(callId);
+			if (needsSynthetic) knownCalls.add(callId);
+			const normalizedResult = tool.result ? normalizeLiveToolResult(tool.result) : undefined;
+			const substitutesRunning = normalizedResult !== undefined && sourceRunningResults.has(callId);
+			const appendResult = normalizedResult !== undefined && !substitutesRunning && !knownResults.has(callId);
+			if (appendResult) knownResults.add(callId);
+			const effectiveResult = substitutesRunning || appendResult ? normalizedResult : undefined;
+			if (effectiveResult) {
+				liveResultsByCallId.set(callId, effectiveResult);
+				if (isPartialLiveToolResult(effectiveResult)) partialToolResultIds.add(callId);
+			}
+			liveToolKeyParts.push(
+				`${callId}\u0000${tool.call.name}\u0000${stableToolCallArgs(tool.call)}\u0000${needsSynthetic ? 1 : 0}\u0000${substitutesRunning ? 1 : 0}\u0000${appendResult ? 1 : 0}\u0000${effectiveResult ? 1 : 0}`,
+			);
+			liveToolEntries.push({
+				callId,
+				call: tool.call,
+				result: effectiveResult,
+				needsSynthetic,
+				appendResult,
+			});
+		}
+		const liveToolKey = liveToolKeyParts.join("|");
+		const liveMessageKey = liveMessageAppended ? liveMessageSig : "";
+
+		const suffixMessages: AgentMessage[] = [];
+		const suffixEntryIds: (string | undefined)[] = [];
+		for (const entry of prefix.nonSummary.slice(prefix.cut)) {
+			const message = entry.message;
+			const substitute =
+				message.role === "toolResult" && sourceRunningResults.has(message.toolCallId)
+					? liveResultsByCallId.get(message.toolCallId)
+					: undefined;
+			suffixMessages.push(substitute ?? message);
+			suffixEntryIds.push(entry.entryId);
+		}
+		const liveId = `live:${this.#detail?.target.sessionId ?? this.#task()?.id ?? "session"}`;
+		if (liveMessageAppended && liveMessage) {
+			suffixMessages.push(liveMessage);
+			suffixEntryIds.push(liveId);
+		}
+		for (const entry of liveToolEntries) {
+			if (entry.needsSynthetic) {
+				const synthetic = {
+					role: "assistant",
+					content: [entry.call],
+					api: "unknown",
+					provider: "unknown",
+					model: "",
+					timestamp: Date.now(),
+					stopReason: "toolUse",
+				} as unknown as AssistantMessage;
+				suffixMessages.push(synthetic);
+				suffixEntryIds.push(undefined);
+			}
+			if (entry.appendResult && entry.result) {
+				suffixMessages.push(entry.result);
+				suffixEntryIds.push(undefined);
+			}
+		}
+
+		const cachedSuffix = this.#richSuffix;
+		const reusableSuffix =
+			cachedSuffix !== undefined &&
+			cachedSuffix.prefix === prefix &&
+			cachedSuffix.liveMessageKey === liveMessageKey &&
+			cachedSuffix.liveToolKey === liveToolKey &&
+			cachedSuffix.settlementSig === settlementSig &&
+			liveToolEntries.every(entry => entry.result === undefined || cachedSuffix.pending.has(entry.callId));
+
+		let suffixEntries: TranscriptViewerEntry[];
+		let suffixBlockCount: number;
+		if (reusableSuffix && cachedSuffix) {
+			for (const entry of liveToolEntries) {
+				if (!entry.result) continue;
+				const pending = cachedSuffix.pending.get(entry.callId)!;
+				pending.component.updateResult(entry.result, isPartialLiveToolResult(entry.result), entry.callId);
+				pending.block.copyText = rawToolResultText(entry.result);
+				const previousEntry = cachedSuffix.entries[pending.blockIndex];
+				if (previousEntry) this.invalidateLayoutEntries([previousEntry.id]);
+				cachedSuffix.entries[pending.blockIndex] = this.#richEntryFromBlock(
+					pending.block,
+					prefix.blockCount + pending.blockIndex,
+				);
+			}
+			suffixEntries = cachedSuffix.entries;
+			suffixBlockCount = cachedSuffix.blockCount;
+		} else {
+			this.#disposeComponents(this.#richSuffix?.components ?? []);
+			const capturedPending = new Map<string, Component & ToolExecutionHandle>();
+			const suffixHost: TranscriptRenderHost = {
+				...host,
+				onPendingTool: (callId, component) => {
+					capturedPending.set(callId, component);
+					host.onPendingTool?.(callId, component);
+				},
+			};
+			const suffixResult = buildTranscriptComponents(suffixMessages, suffixHost, {
+				entryIds: suffixEntryIds,
+				history: true,
+				partialToolResultIds: partialToolResultIds.size > 0 ? partialToolResultIds : undefined,
+			});
+			suffixEntries = suffixResult.blocks.map((block, index) =>
+				this.#richEntryFromBlock(block, prefix.blockCount + index),
+			);
+			suffixBlockCount = suffixResult.blocks.length;
+			const pending = new Map<string, RichSuffixPending>();
+			for (const [callId, component] of capturedPending) {
+				const blockIndex = suffixResult.blocks.findIndex(block => block.components.includes(component));
+				const block = blockIndex < 0 ? undefined : suffixResult.blocks[blockIndex];
+				if (!block) continue;
+				pending.set(callId, { component, block, blockIndex });
+			}
+			this.#richSuffix = {
+				prefix,
+				liveMessageKey,
+				liveToolKey,
+				settlementSig,
+				blockCount: suffixResult.blocks.length,
+				components: suffixResult.components,
+				entries: suffixEntries,
+				pending,
+			};
+		}
+		const summaryOffset = prefix.blockCount + suffixBlockCount;
+		const summaryEntries = prefix.summaryBlocks.map((block, index) =>
+			this.#richEntryFromBlock(block, summaryOffset + index),
+		);
+		this.#richEntries = [...prefix.entries, ...suffixEntries, ...summaryEntries];
+		this.#richSource = sourceEntries;
+		this.#richLiveMessage = liveMessage;
+		this.#richLiveMessageSig = liveMessageSig;
+		this.#richLiveSig = liveSig;
+		this.#richSettlementSig = settlementSig;
+		return this.#richEntries;
 	}
 	#headerLines(): string[] {
 		if (this.#detail) {
@@ -1120,7 +2060,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			return [
 				`[GJC] [${this.#child()?.hostState ?? "unavailable"}] ${child.label} (${child.sessionId})`,
 				`${this.#detail.status} · cwd: ${child.cwd}`,
-			].map(text => Bun.stripANSI(text).replace(/[\r\n\t]/g, " "));
+			].map(text => sanitizeDisplayLine(text).replace(/\t/g, " "));
 		}
 		if (this.#selectedKey?.startsWith("GJC:")) {
 			const child = this.#child();
@@ -1133,17 +2073,19 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			}
 		}
 
-		const session = this.#task();
+		const session = this.#sessionForSource();
 		if (!session) return [theme.fg("dim", "Session no longer available.")];
 		const rows = this.#rows().filter(row => row.key !== "main");
 		const position =
-			rows.length > 1
+			session.kind !== "main" && rows.length > 1
 				? theme.fg("dim", ` (${rows.findIndex(row => row.key === this.#selectedKey) + 1}/${rows.length})`)
 				: "";
 		const color = session.status === "active" ? "success" : session.status === "failed" ? "error" : "dim";
 		const model = this.#cache?.model ? theme.fg("muted", ` · ${this.#cache.model}`) : "";
 		return [
-			`${theme.bold(session.label)} ${theme.fg(color, `[${session.status}]`)}${session.agent ? theme.fg("dim", ` ${session.agent}`) : ""}${position}${model}`,
+			session.kind === "main"
+				? `${theme.bold(session.label)} ${theme.fg("muted", "[Main]")}${model}`
+				: `${theme.bold(session.label)} ${theme.fg(color, `[${session.status}]`)}${session.agent ? theme.fg("dim", ` ${session.agent}`) : ""}${position}${model}`,
 		];
 	}
 	#footerLines(): string[] {
@@ -1165,7 +2107,12 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		if (progress.cost > 0) stats.push(`$${progress.cost.toFixed(2)}`);
 		return stats.length ? [theme.fg("dim", stats.join(theme.sep.dot))] : [];
 	}
-	#load(filePath: string): boolean {
+	#emptyTranscriptText(): string {
+		if (this.#previewError) return theme.fg("error", `Transcript unavailable: ${sanitizeText(this.#previewError)}`);
+		if (this.#previewLoading) return theme.fg("dim", "Loading transcript…");
+		return theme.fg("dim", "No transcript entries yet.");
+	}
+	#load(filePath: string, leafId?: string | null): boolean {
 		if (this.#cache && this.#cache.path !== filePath) {
 			this.#cache = undefined;
 			this.resetSourceState();
@@ -1185,9 +2132,9 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			sameIdentity(cache.identity, snapshot.identity) &&
 			snapshot.size >= cache.completeOffset &&
 			digest(snapshot.prefix) === cache.prefixDigest;
-		if (canAppend) return this.#appendStable(cache, snapshot);
+		if (canAppend) return this.#appendStable(cache, snapshot, leafId);
 
-		const candidate = cacheEntries(filePath, asFullSnapshot(snapshot));
+		const candidate = cacheEntries(filePath, asFullSnapshot(snapshot), leafId);
 		if (!candidate) {
 			this.#clearSource();
 			return false;
@@ -1196,14 +2143,20 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		if (cache) this.resetSourceState();
 		return false;
 	}
-	#appendStable(cache: ObserverCache, snapshot: StableSnapshot): boolean {
+	#appendStable(cache: ObserverCache, snapshot: StableSnapshot, leafId?: string | null): boolean {
 		const complete = completePrefix(snapshot.tail);
 		if (!complete) {
 			if (!isValidUtf8Prefix(snapshot.tail)) {
 				this.#clearSource();
 				return false;
 			}
-			return true;
+			if (cache.leafId === leafId) return true;
+			const entries = contextMessageEntries(cache.rawEntries, leafId);
+			const projection = isMessageEntryPrefix(cache.entries, entries)
+				? this.#appendProjection(cache, entries.slice(cache.entries.length))
+				: { state: fullProjection(entries), preserveLayoutCache: false };
+			this.#cache = { ...cache, leafId, entries, ...projection.state };
+			return projection.preserveLayoutCache;
 		}
 		const remainder = snapshot.tail.subarray(complete.bytes.length);
 		if (!isValidUtf8Prefix(remainder)) {
@@ -1215,8 +2168,8 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			this.#clearSource();
 			return false;
 		}
-		if (parsed.hasPatchRecords) {
-			const candidate = cacheEntries(cache.path, asFullSnapshot(snapshot));
+		if (parsed.hasEntryPatchRecords) {
+			const candidate = cacheEntries(cache.path, asFullSnapshot(snapshot), leafId);
 			if (!candidate) {
 				this.#clearSource();
 				return false;
@@ -1225,12 +2178,17 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			return false;
 		}
 
-		const entries = [...cache.entries, ...parsed.entries];
-		const projection = this.#appendProjection(cache, parsed.entries);
+		const rawEntries = [...cache.rawEntries, ...parsed.sessionEntries];
+		const entries = contextMessageEntries(rawEntries, leafId);
+		const projection = isMessageEntryPrefix(cache.entries, entries)
+			? this.#appendProjection(cache, entries.slice(cache.entries.length))
+			: { state: fullProjection(entries), preserveLayoutCache: false };
 		this.#cache = {
 			...cache,
+			leafId,
 			completeOffset: cache.completeOffset + complete.bytes.length,
 			prefixDigest: crypto.createHash("sha256").update(snapshot.prefix).update(complete.bytes).digest("hex"),
+			rawEntries,
 			entries,
 			model: parsed.model ?? cache.model,
 			...projection.state,
@@ -1306,9 +2264,614 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			preserveLayoutCache: true,
 		};
 	}
+	#invalidateDeferredLoad(): void {
+		this.#loadGeneration++;
+		this.#desiredDeferredLoad = undefined;
+		this.#deferredLoadPendingDelay = undefined;
+		this.#revalidateAfterDeferredLoad = false;
+		if (this.#deferredLoadTimer !== undefined) {
+			clearTimeout(this.#deferredLoadTimer);
+			this.#deferredLoadTimer = undefined;
+		}
+		if (this.#olderRetryTimer !== undefined) {
+			clearTimeout(this.#olderRetryTimer);
+			this.#olderRetryTimer = undefined;
+		}
+		this.#previewLoading = false;
+		this.#previewError = undefined;
+	}
+
+	#requestDeferredLoad(
+		filePath: string,
+		leafId: string | null | undefined,
+		sourceKey: string,
+		options: { full?: boolean } = {},
+	): void {
+		const preview = this.#rosterKey !== undefined;
+		const active = this.#inFlightDeferredLoad ?? this.#desiredDeferredLoad;
+		if (
+			active &&
+			active.generation === this.#loadGeneration &&
+			active.filePath === filePath &&
+			(active.leafId ?? null) === (leafId ?? null) &&
+			active.sourceKey === sourceKey &&
+			active.preview === preview &&
+			!options.full
+		) {
+			if (this.#inFlightDeferredLoad) this.#revalidateAfterDeferredLoad = true;
+			else this.#scheduleDeferredPump(0);
+			return;
+		}
+		this.#desiredDeferredLoad = {
+			filePath,
+			leafId,
+			sourceKey,
+			preview,
+			generation: ++this.#loadGeneration,
+			retries: 0,
+			...(options.full ? { full: true } : {}),
+		};
+		this.#previewLoading = !this.#cache || this.#cache.path !== filePath;
+		if (!this.#cache || this.#cache.path !== filePath) this.#previewError = undefined;
+		this.#scheduleDeferredPump(0);
+	}
+
+	#scheduleDeferredPump(delay = 0): void {
+		if (this.#disposed || this.#desiredDeferredLoad === undefined) return;
+		if (this.#deferredLoadInFlight) {
+			this.#deferredLoadPendingDelay = Math.max(this.#deferredLoadPendingDelay ?? 0, delay);
+			return;
+		}
+		if (this.#deferredLoadTimer !== undefined) return;
+		const scheduledDelay = Math.max(delay, this.#deferredLoadPendingDelay ?? 0);
+		this.#deferredLoadPendingDelay = undefined;
+		const timer = setTimeout(() => {
+			this.#deferredLoadTimer = undefined;
+			void this.#pumpDeferredLoad();
+		}, scheduledDelay);
+		timer.unref?.();
+		this.#deferredLoadTimer = timer;
+	}
+
+	#scheduleRetainedPreviewRetry(target: DeferredLoadTarget, steady: boolean): void {
+		if (this.#disposed) return;
+		const retries = target.retries + 1;
+		const delay = steady
+			? Math.min(DEFERRED_RETRY_BACKOFF_MAX_MS, DEFERRED_RETRY_STEADY_MS * 2 ** Math.min(target.retries, 4))
+			: target.retries < DEFERRED_READ_RETRIES
+				? 25
+				: DEFERRED_RETRY_STEADY_MS;
+		this.#previewLoading = false;
+		this.#desiredDeferredLoad = {
+			...target,
+			retries,
+			generation: this.#loadGeneration,
+		};
+		this.#scheduleDeferredPump(delay);
+	}
+
+	async #pumpDeferredLoad(): Promise<void> {
+		const target = this.#desiredDeferredLoad;
+		if (this.#disposed || this.#deferredLoadInFlight || !target) return;
+		this.#desiredDeferredLoad = undefined;
+		this.#deferredLoadInFlight = true;
+		this.#inFlightDeferredLoad = target;
+		try {
+			const result = await this.#loadDeferredTarget(target);
+			const current =
+				!this.#disposed && target.generation === this.#loadGeneration && this.#selectedKey === target.sourceKey;
+			if (current) {
+				const retainedPreview = this.#cache?.path === target.filePath ? this.#cache : undefined;
+				if (result.status === "unstable") {
+					if (retainedPreview) {
+						this.#scheduleRetainedPreviewRetry(target, false);
+					} else if (target.retries < DEFERRED_READ_RETRIES) {
+						this.#desiredDeferredLoad = {
+							...target,
+							retries: target.retries + 1,
+							generation: this.#loadGeneration,
+						};
+						this.#scheduleDeferredPump(25);
+					} else {
+						this.#applyDeferredLoadError("Transcript is changing too quickly.");
+					}
+				} else if (result.status === "unavailable") {
+					if (retainedPreview) {
+						this.#previewError = result.reason;
+						this.#scheduleRetainedPreviewRetry(target, true);
+						this.#requestRender();
+					} else {
+						this.#applyDeferredLoadError(result.reason);
+					}
+				} else {
+					const previous = this.#cache;
+					const sameSource = previous?.path === result.cache.path;
+					const keepView = sameSource && !this.followingTail ? this.captureView() : undefined;
+					const savedView = sameSource ? undefined : this.#views.get(target.sourceKey);
+					this.#previewLoading = false;
+					this.#previewError = undefined;
+					if (result.changed || previous !== result.cache) {
+						const preserve = result.preserveLayoutCache && sameSource;
+						if (!preserve) this.resetSourceState();
+						this.#cache = result.cache;
+						this.refresh(undefined, preserve);
+						if (keepView && this.canRestoreView(keepView)) this.restoreView(keepView);
+						else if (savedView && this.canRestoreView(savedView)) this.restoreView(savedView);
+						this.#trackOutput();
+					}
+					this.#requestRender();
+				}
+			}
+		} catch (error) {
+			if (!this.#disposed && target.generation === this.#loadGeneration && this.#selectedKey === target.sourceKey) {
+				if (this.#cache?.path === target.filePath) {
+					this.#previewError =
+						error instanceof Error && error.message ? error.message : "Transcript could not be loaded.";
+					this.#scheduleRetainedPreviewRetry(target, true);
+					this.#requestRender();
+				} else {
+					this.#applyDeferredLoadError(
+						error instanceof Error && error.message ? error.message : "Transcript could not be loaded.",
+					);
+				}
+			}
+		} finally {
+			const finished = this.#inFlightDeferredLoad;
+			this.#deferredLoadInFlight = false;
+			this.#inFlightDeferredLoad = undefined;
+			const recheck = this.#revalidateAfterDeferredLoad;
+			this.#revalidateAfterDeferredLoad = false;
+			if (
+				recheck &&
+				!this.#disposed &&
+				finished &&
+				finished.generation === this.#loadGeneration &&
+				this.#selectedKey === finished.sourceKey &&
+				!this.#desiredDeferredLoad
+			) {
+				this.#desiredDeferredLoad = { ...finished, retries: 0, full: false };
+			}
+			if (this.#desiredDeferredLoad && !this.#disposed) this.#scheduleDeferredPump(0);
+		}
+	}
+
+	#applyDeferredLoadError(reason: string): void {
+		if (this.#cache) this.resetSourceState();
+		this.#cache = undefined;
+		this.#previewLoading = false;
+		this.#previewError = reason || "Transcript could not be loaded.";
+		this.refresh(undefined, false);
+		this.#trackOutput();
+		this.#requestRender();
+	}
+
+	#projectionForEntries(cache: ObserverCache, entries: ObserverCache["entries"]): ProjectionUpdate {
+		return isMessageEntryPrefix(cache.entries, entries)
+			? this.#appendProjection(cache, entries.slice(cache.entries.length))
+			: { state: fullProjection(entries), preserveLayoutCache: false };
+	}
+
+	#leafUpdate(
+		cache: ObserverCache,
+		rawEntries: readonly SessionEntry[],
+		leafId: string | null | undefined,
+	): LeafCacheUpdate | undefined {
+		if (hasRequestedLeaf(leafId) && !rawEntries.some(entry => entry.id === leafId)) return undefined;
+		const entries = contextMessageEntries(rawEntries, leafId);
+		const projection = this.#projectionForEntries(cache, entries);
+		return {
+			leafId,
+			entries,
+			projectionState: projection.state,
+			preserveLayoutCache: projection.preserveLayoutCache,
+		};
+	}
+
+	async #loadDeferredTarget(target: DeferredLoadTarget): Promise<DeferredLoadResult> {
+		const existing = !target.full && this.#cache && this.#cache.path === target.filePath ? this.#cache : undefined;
+		const coversRequestedWindow = target.preview || (existing?.windowStartOffset ?? 0) === 0;
+		let existingStat: TranscriptStat | undefined;
+		if (
+			existing &&
+			coversRequestedWindow &&
+			existing.fileSize !== undefined &&
+			existing.mtimeNs !== undefined &&
+			existing.ctimeNs !== undefined
+		) {
+			existingStat = await statTranscriptFile(target.filePath);
+			if (existingStat === "unavailable")
+				return { status: "unavailable", reason: "Transcript file is unavailable." };
+			if (
+				sameIdentity(existing.identity, { dev: existingStat.dev, ino: existingStat.ino }) &&
+				existingStat.size === existing.fileSize &&
+				existingStat.mtimeNs === existing.mtimeNs &&
+				existingStat.ctimeNs === existing.ctimeNs
+			) {
+				if ((existing.leafId ?? null) === (target.leafId ?? null))
+					return { status: "stable", cache: existing, preserveLayoutCache: true, changed: false };
+				const updated = this.#leafUpdate(existing, existing.rawEntries, target.leafId);
+				if (updated) {
+					const cache: ObserverCache = {
+						...existing,
+						leafId: updated.leafId,
+						entries: updated.entries,
+						...updated.projectionState,
+					};
+					return {
+						status: "stable",
+						cache,
+						preserveLayoutCache: updated.preserveLayoutCache,
+						changed: true,
+					};
+				}
+				if ((existing.windowStartOffset ?? 0) === 0)
+					return { status: "stable", cache: existing, preserveLayoutCache: true, changed: false };
+			}
+		}
+
+		let reloadPreview = false;
+		if (
+			existing &&
+			(target.preview || (existing.windowStartOffset ?? 0) === 0) &&
+			existing.fileSize !== undefined &&
+			existing.mtimeNs !== undefined
+		) {
+			existingStat ??= await statTranscriptFile(target.filePath);
+			if (existingStat === "unavailable")
+				return { status: "unavailable", reason: "Transcript file is unavailable." };
+			if (
+				sameIdentity(existing.identity, { dev: existingStat.dev, ino: existingStat.ino }) &&
+				existingStat.size > existing.fileSize &&
+				existingStat.size > existing.completeOffset &&
+				existingStat.size - existing.completeOffset <= DEFERRED_APPEND_MAX_BYTES
+			) {
+				const append = await readTranscriptSplit(
+					target.filePath,
+					existing.prefixValidationStartOffset ?? existing.windowStartOffset ?? 0,
+					existing.completeOffset,
+				);
+				if (append.status === "unavailable")
+					return { status: "unavailable", reason: "Transcript file is unavailable." };
+				if (append.status === "unstable") return { status: "unstable" };
+				const slice = append.status === "stable" ? append.slice : undefined;
+				if (
+					slice &&
+					sameIdentity(existing.identity, slice.identity) &&
+					matchesCachedPrefix(existing, slice.prefix)
+				) {
+					const complete = completePrefix(slice.bytes);
+					if (!complete) {
+						if (!isValidUtf8Prefix(slice.bytes))
+							return { status: "unavailable", reason: "Transcript contains invalid UTF-8." };
+						const updated =
+							(existing.leafId ?? null) === (target.leafId ?? null)
+								? undefined
+								: this.#leafUpdate(existing, existing.rawEntries, target.leafId);
+						const cache: ObserverCache = {
+							...existing,
+							...(updated
+								? {
+										leafId: updated.leafId,
+										entries: updated.entries,
+										...updated.projectionState,
+									}
+								: {}),
+							fileSize: slice.size,
+							mtimeNs: slice.mtimeNs,
+							ctimeNs: slice.ctimeNs,
+						};
+						return {
+							status: "stable",
+							cache,
+							preserveLayoutCache: updated ? updated.preserveLayoutCache : true,
+							changed: updated !== undefined,
+						};
+					}
+					const remainder = slice.bytes.subarray(complete.bytes.length);
+					if (!isValidUtf8Prefix(remainder))
+						return { status: "unavailable", reason: "Transcript contains invalid UTF-8." };
+					const parsed = parseCompleteEntries(complete.bytes);
+					if (!parsed) return { status: "unavailable", reason: "Transcript contains malformed JSONL." };
+					if (!parsed.hasEntryPatchRecords) {
+						const rawEntries = [...existing.rawEntries, ...parsed.sessionEntries];
+						const prefixDigest = crypto
+							.createHash("sha256")
+							.update(slice.prefix)
+							.update(complete.bytes)
+							.digest("hex");
+						let prefixSegments = existing.prefixSegments;
+						if (prefixSegments) {
+							const last = prefixSegments.at(-1);
+							const previousBytes = last
+								? slice.prefix.subarray(slice.prefix.length - last.length)
+								: Buffer.alloc(0);
+							const merged = {
+								length: (last?.length ?? 0) + complete.bytes.length,
+								digest: crypto.createHash("sha256").update(previousBytes).update(complete.bytes).digest("hex"),
+							};
+							prefixSegments = [...prefixSegments.slice(0, -1), merged];
+						}
+						const updated = this.#leafUpdate(existing, rawEntries, target.leafId);
+						if (
+							updated &&
+							(existing.windowStartOffset ?? 0) > 0 &&
+							previewHasUnresolvedToolResults(updated.entries)
+						)
+							reloadPreview = true;
+						else if (updated) {
+							const cache: ObserverCache = {
+								...existing,
+								leafId: updated.leafId,
+								completeOffset: existing.completeOffset + complete.bytes.length,
+								prefixDigest,
+								...(prefixSegments ? { prefixSegments } : {}),
+								rawEntries,
+								entries: updated.entries,
+								model: parsed.model ?? existing.model,
+								...updated.projectionState,
+								fileSize: slice.size,
+								mtimeNs: slice.mtimeNs,
+								ctimeNs: slice.ctimeNs,
+							};
+							return {
+								status: "stable",
+								cache,
+								preserveLayoutCache: updated.preserveLayoutCache,
+								changed: true,
+							};
+						} else if ((existing.windowStartOffset ?? 0) === 0) {
+							const cache: ObserverCache = {
+								...existing,
+								completeOffset: existing.completeOffset + complete.bytes.length,
+								prefixDigest,
+								...(prefixSegments ? { prefixSegments } : {}),
+								rawEntries,
+								model: parsed.model ?? existing.model,
+								fileSize: slice.size,
+								mtimeNs: slice.mtimeNs,
+								ctimeNs: slice.ctimeNs,
+							};
+							return {
+								status: "stable",
+								cache,
+								preserveLayoutCache: true,
+								changed: true,
+							};
+						}
+					}
+				}
+			}
+		}
+
+		if ((!existing || reloadPreview) && target.preview && !target.full) {
+			const savedView = this.#views.get(target.sourceKey);
+			let windowBytes = DEFERRED_PREVIEW_WINDOW_BYTES;
+			for (;;) {
+				const slice = await readTranscriptSlice(target.filePath, "tail", windowBytes);
+				if (slice.status === "unavailable")
+					return { status: "unavailable", reason: "Transcript file is unavailable." };
+				if (slice.status === "unstable") return { status: "unstable" };
+				const candidate = cacheWindowedEntries(target.filePath, slice, target.leafId);
+				if (slice.startOffset === 0) {
+					if (!candidate)
+						return { status: "unavailable", reason: "Transcript contains invalid or incomplete data." };
+					// A full read accepted despite an unresolved tool result stays cached; validate only
+					// a retained tail suffix on later appends instead of rereading the whole transcript.
+					if (previewHasUnresolvedToolResults(candidate.entries) && slice.size > DEFERRED_PREVIEW_WINDOW_BYTES) {
+						const tailStart = slice.size - DEFERRED_PREVIEW_WINDOW_BYTES;
+						const newline = slice.bytes.indexOf(0x0a, tailStart);
+						if (newline >= tailStart && newline + 1 < candidate.completeOffset) {
+							const validationStart = newline + 1;
+							const validationBytes = slice.bytes.subarray(validationStart, candidate.completeOffset);
+							candidate.prefixValidationStartOffset = validationStart;
+							candidate.prefixSegments = [{ length: validationBytes.length, digest: digest(validationBytes) }];
+						}
+					}
+					return { status: "stable", cache: candidate, preserveLayoutCache: false, changed: true };
+				}
+				if (
+					candidate &&
+					previewHasUsableEntries(candidate, target.leafId) &&
+					(savedView === undefined || cacheCanRestoreView(candidate, savedView))
+				)
+					return { status: "stable", cache: candidate, preserveLayoutCache: false, changed: true };
+				const next = Math.min(slice.size, Math.max(windowBytes * 2, windowBytes + 1));
+				if (next <= windowBytes) {
+					windowBytes = slice.size;
+					continue;
+				}
+				windowBytes = next;
+			}
+		}
+
+		const slice = await readTranscriptSlice(target.filePath, "full");
+		if (slice.status === "unavailable") return { status: "unavailable", reason: "Transcript file is unavailable." };
+		if (slice.status === "unstable") return { status: "unstable" };
+		const snapshot: StableSnapshot = {
+			identity: slice.identity,
+			size: slice.size,
+			prefix: Buffer.alloc(0),
+			tail: slice.bytes,
+			offsetReset: true,
+		};
+		const candidate = cacheEntries(target.filePath, snapshot, target.leafId);
+		if (!candidate) return { status: "unavailable", reason: "Transcript contains invalid or incomplete data." };
+		candidate.windowStartOffset = 0;
+		candidate.fileSize = slice.size;
+		candidate.mtimeNs = slice.mtimeNs;
+		candidate.ctimeNs = slice.ctimeNs;
+		if (
+			hasRequestedLeaf(target.leafId) &&
+			!candidate.rawEntries.some(entry => entry.id === target.leafId) &&
+			existing
+		) {
+			const cache: ObserverCache = {
+				...candidate,
+				leafId: existing.leafId,
+				entries: existing.entries,
+				projectedCount: existing.projectedCount,
+				projectedOutput: existing.projectedOutput,
+				toolCallOutputIndex: existing.toolCallOutputIndex,
+				projectionSafe: existing.projectionSafe,
+			};
+			return { status: "stable", cache, preserveLayoutCache: true, changed: true };
+		}
+		return { status: "stable", cache: candidate, preserveLayoutCache: false, changed: true };
+	}
+
 	#clearSource(): void {
 		if (this.#cache) this.resetSourceState();
 		this.#cache = undefined;
+	}
+
+	#maybeLoadOlderHistory(force = false): void {
+		if (this.#disposed || this.#detail || this.#olderLoadInFlight) return;
+		const cache = this.#cache;
+		if (!cache || (cache.windowStartOffset ?? 0) <= 0) return;
+		if (!force && this.captureView().scrollOffset > 0) return;
+		if (this.#deferredLoadInFlight || this.#desiredDeferredLoad !== undefined) {
+			this.#scheduleOlderRetry();
+			return;
+		}
+		this.#olderLoadInFlight = true;
+		const sourceKey = this.#selectedKey;
+		const endBoundary = cache.windowStartOffset!;
+		void this.#loadOlderHistory(cache.path, endBoundary, sourceKey).finally(() => {
+			this.#olderLoadInFlight = false;
+		});
+	}
+
+	#scheduleOlderRetry(): void {
+		if (this.#disposed || this.#olderRetryTimer !== undefined) return;
+		const timer = setTimeout(() => {
+			this.#olderRetryTimer = undefined;
+			this.#maybeLoadOlderHistory(true);
+		}, DEFERRED_RETRY_STEADY_MS);
+		timer.unref?.();
+		this.#olderRetryTimer = timer;
+	}
+
+	async #loadOlderHistory(filePath: string, endBoundary: number, sourceKey: string | undefined): Promise<void> {
+		let chunk = DEFERRED_PREVIEW_WINDOW_BYTES;
+		for (;;) {
+			if (this.#disposed || this.#selectedKey !== sourceKey) return;
+			const cache = this.#cache;
+			if (!cache || cache.path !== filePath || (cache.windowStartOffset ?? 0) !== endBoundary) return;
+			const desiredStart = Math.max(0, endBoundary - chunk);
+			const readStart = desiredStart > 0 ? desiredStart - 1 : 0;
+			const slice = await readTranscriptSlice(filePath, "span", readStart, endBoundary);
+			if (this.#disposed || this.#selectedKey !== sourceKey) return;
+			if (slice.status === "unstable" || slice.status === "unavailable") {
+				this.#scheduleOlderRetry();
+				return;
+			}
+			const current = this.#cache;
+			if (!current || current.path !== filePath || (current.windowStartOffset ?? 0) !== endBoundary) return;
+			if (this.#deferredLoadInFlight || this.#desiredDeferredLoad !== undefined) {
+				this.#scheduleOlderRetry();
+				return;
+			}
+			if (
+				!sameIdentity(current.identity, slice.identity) ||
+				current.fileSize !== slice.size ||
+				current.mtimeNs !== slice.mtimeNs ||
+				current.ctimeNs !== slice.ctimeNs
+			) {
+				const currentStat = await statTranscriptFile(filePath);
+				if (
+					this.#disposed ||
+					this.#selectedKey !== sourceKey ||
+					this.#cache !== current ||
+					this.#deferredLoadInFlight ||
+					this.#desiredDeferredLoad !== undefined
+				)
+					return;
+				if (
+					currentStat !== "unavailable" &&
+					sameIdentity(current.identity, { dev: currentStat.dev, ino: currentStat.ino }) &&
+					current.fileSize === currentStat.size &&
+					current.mtimeNs === currentStat.mtimeNs &&
+					current.ctimeNs === currentStat.ctimeNs
+				) {
+					this.#scheduleOlderRetry();
+				} else if (sourceKey) {
+					this.#requestDeferredLoad(filePath, current.leafId, sourceKey);
+				} else {
+					this.#scheduleOlderRetry();
+				}
+				return;
+			}
+			let bytes = slice.bytes;
+			let boundary = 0;
+			if (readStart > 0) {
+				if (bytes.length === 0) {
+					if (desiredStart === 0) return;
+					chunk = Math.max(chunk * 2, chunk + 1);
+					continue;
+				}
+				if (bytes[0] === 0x0a) {
+					bytes = bytes.subarray(1);
+					boundary = desiredStart;
+				} else {
+					const newline = bytes.indexOf(0x0a, 1);
+					if (newline < 0) {
+						if (desiredStart === 0) return;
+						chunk = Math.max(chunk * 2, chunk + 1);
+						continue;
+					}
+					bytes = bytes.subarray(newline + 1);
+					boundary = readStart + newline + 1;
+				}
+			}
+			const complete = completePrefix(bytes);
+			if (!complete) {
+				if (slice.startOffset === 0) return;
+				chunk = Math.max(chunk * 2, chunk + 1);
+				continue;
+			}
+			const remainder = bytes.subarray(complete.bytes.length);
+			if (!isValidUtf8Prefix(remainder)) return;
+			const parsed = parseCompleteEntries(complete.bytes, { migrate: true });
+			if (parsed?.hasEntryPatchRecords || parsed?.needsMigration) {
+				if (sourceKey) this.#requestDeferredLoad(filePath, current.leafId, sourceKey, { full: true });
+				else this.#scheduleOlderRetry();
+				return;
+			}
+			if (!parsed || boundary >= endBoundary) {
+				if (slice.startOffset === 0) return;
+				chunk = Math.max(chunk * 2, chunk + 1);
+				continue;
+			}
+			const rawEntries = [...parsed.sessionEntries, ...current.rawEntries];
+			const entries = contextMessageEntries(rawEntries, current.leafId);
+			if (previewHasUnresolvedToolResults(entries) && boundary > 0) {
+				chunk = Math.max(chunk * 2, chunk + 1);
+				continue;
+			}
+			const view = this.captureView();
+			if (this.#olderRetryTimer !== undefined) {
+				clearTimeout(this.#olderRetryTimer);
+				this.#olderRetryTimer = undefined;
+			}
+			const prefixSegments = [{ length: bytes.length, digest: digest(bytes) }, ...(current.prefixSegments ?? [])];
+			this.#cache = {
+				...current,
+				identity: slice.identity,
+				rawEntries,
+				entries,
+				model: current.model ?? parsed.model,
+				...fullProjection(entries),
+				prefixSegments,
+				windowStartOffset: boundary,
+				fileSize: slice.size,
+				mtimeNs: slice.mtimeNs,
+				ctimeNs: slice.ctimeNs,
+			};
+			this.refresh(undefined, true);
+			if (this.canRestoreView(view)) this.restoreView(view);
+			this.#requestRender();
+			return;
+		}
 	}
 }
 
@@ -1520,6 +3083,300 @@ function readExactly(fd: number, position: number, length: number): Buffer {
 	return buffer;
 }
 
+type StableTranscriptSlice = {
+	status: "stable";
+	identity: FileIdentity;
+	size: number;
+	startOffset: number;
+	bytes: Buffer;
+	mtimeNs: bigint;
+	ctimeNs: bigint;
+};
+
+type TranscriptSlice = StableTranscriptSlice | { status: "unavailable" } | { status: "unstable" };
+
+type TranscriptStat = { dev: bigint; ino: bigint; size: number; mtimeNs: bigint; ctimeNs: bigint } | "unavailable";
+
+async function statTranscriptFile(filePath: string): Promise<TranscriptStat> {
+	try {
+		const handle = await fs.promises.open(filePath, "r");
+		try {
+			const stat = await handle.stat({ bigint: true });
+			if (!stat.isFile() || stat.size > BigInt(Number.MAX_SAFE_INTEGER)) return "unavailable";
+			return {
+				dev: stat.dev,
+				ino: stat.ino,
+				size: Number(stat.size),
+				mtimeNs: stat.mtimeNs,
+				ctimeNs: stat.ctimeNs,
+			};
+		} finally {
+			await handle.close();
+		}
+	} catch {
+		return "unavailable";
+	}
+}
+
+async function readTranscriptSlice(
+	filePath: string,
+	mode: "full" | "tail" | "range" | "span",
+	amount = 0,
+	end = 0,
+): Promise<TranscriptSlice> {
+	try {
+		const handle = await fs.promises.open(filePath, "r");
+		try {
+			const before = await handle.stat({ bigint: true });
+			if (!before.isFile() || before.size > BigInt(Number.MAX_SAFE_INTEGER)) return { status: "unavailable" };
+			const size = Number(before.size);
+			let startOffset = 0;
+			let length = size;
+			if (mode === "tail") {
+				startOffset = Math.max(0, size - amount);
+				length = size - startOffset;
+			} else if (mode === "range") {
+				startOffset = Math.min(Math.max(0, amount), size);
+				length = size - startOffset;
+			} else if (mode === "span") {
+				startOffset = Math.min(Math.max(0, amount), size);
+				const endOffset = Math.min(Math.max(startOffset, end), size);
+				length = endOffset - startOffset;
+			}
+			const bytes = Buffer.allocUnsafe(length);
+			let offset = 0;
+			while (offset < length) {
+				const { bytesRead } = await handle.read(bytes, offset, length - offset, startOffset + offset);
+				if (bytesRead === 0) throw new UnstableSnapshotError("Short session file read");
+				offset += bytesRead;
+			}
+			const after = await handle.stat({ bigint: true });
+			if (
+				before.dev !== after.dev ||
+				before.ino !== after.ino ||
+				before.size !== after.size ||
+				before.mtimeNs !== after.mtimeNs ||
+				before.ctimeNs !== after.ctimeNs
+			)
+				return { status: "unstable" };
+			return {
+				status: "stable",
+				identity: { dev: before.dev, ino: before.ino },
+				size,
+				startOffset,
+				bytes,
+				mtimeNs: before.mtimeNs,
+				ctimeNs: before.ctimeNs,
+			};
+		} finally {
+			await handle.close();
+		}
+	} catch (error) {
+		return error instanceof UnstableSnapshotError ? { status: "unstable" } : { status: "unavailable" };
+	}
+}
+
+type SplitTranscriptRead =
+	| {
+			status: "stable";
+			slice: {
+				identity: FileIdentity;
+				size: number;
+				prefix: Buffer;
+				bytes: Buffer;
+				mtimeNs: bigint;
+				ctimeNs: bigint;
+			};
+	  }
+	| { status: "unavailable" }
+	| { status: "unstable" }
+	| { status: "shifted" };
+
+async function readTranscriptSplit(
+	filePath: string,
+	prefixStart: number,
+	offset: number,
+): Promise<SplitTranscriptRead> {
+	try {
+		const handle = await fs.promises.open(filePath, "r");
+		try {
+			const before = await handle.stat({ bigint: true });
+			if (!before.isFile() || before.size > BigInt(Number.MAX_SAFE_INTEGER)) return { status: "unavailable" };
+			const size = Number(before.size);
+			if (offset > size || prefixStart > offset) return { status: "shifted" };
+			const prefix = Buffer.allocUnsafe(offset - prefixStart);
+			let position = 0;
+			while (position < prefix.length) {
+				const { bytesRead } = await handle.read(prefix, position, prefix.length - position, prefixStart + position);
+				if (bytesRead === 0) throw new UnstableSnapshotError("Short session file read");
+				position += bytesRead;
+			}
+			const bytes = Buffer.allocUnsafe(size - offset);
+			position = 0;
+			while (position < bytes.length) {
+				const { bytesRead } = await handle.read(bytes, position, bytes.length - position, offset + position);
+				if (bytesRead === 0) throw new UnstableSnapshotError("Short session file read");
+				position += bytesRead;
+			}
+			const after = await handle.stat({ bigint: true });
+			if (
+				before.dev !== after.dev ||
+				before.ino !== after.ino ||
+				before.size !== after.size ||
+				before.mtimeNs !== after.mtimeNs ||
+				before.ctimeNs !== after.ctimeNs
+			)
+				return { status: "unstable" };
+			return {
+				status: "stable",
+				slice: {
+					identity: { dev: before.dev, ino: before.ino },
+					size,
+					prefix,
+					bytes,
+					mtimeNs: before.mtimeNs,
+					ctimeNs: before.ctimeNs,
+				},
+			};
+		} finally {
+			await handle.close();
+		}
+	} catch (error) {
+		return error instanceof UnstableSnapshotError ? { status: "unstable" } : { status: "unavailable" };
+	}
+}
+
+function cacheWindowedEntries(
+	filePath: string,
+	slice: StableTranscriptSlice,
+	leafId?: string | null,
+): ObserverCache | null {
+	let bytes = slice.bytes;
+	let windowStartOffset = slice.startOffset;
+	if (windowStartOffset > 0) {
+		const newline = bytes.indexOf(0x0a);
+		if (newline < 0) {
+			if (!isValidUtf8Prefix(bytes)) return null;
+			return {
+				path: filePath,
+				leafId,
+				identity: slice.identity,
+				completeOffset: slice.size,
+				prefixDigest: digest(Buffer.alloc(0)),
+				prefixSegments: [],
+				rawEntries: [],
+				entries: [],
+				...fullProjection([]),
+				windowStartOffset: slice.size,
+				fileSize: slice.size,
+				mtimeNs: slice.mtimeNs,
+				ctimeNs: slice.ctimeNs,
+			};
+		}
+		bytes = bytes.subarray(newline + 1);
+		windowStartOffset += newline + 1;
+	}
+	const complete = completePrefix(bytes);
+	if (!complete) {
+		if (!isValidUtf8Prefix(bytes)) return null;
+		return {
+			path: filePath,
+			leafId,
+			identity: slice.identity,
+			completeOffset: windowStartOffset,
+			prefixDigest: digest(Buffer.alloc(0)),
+			prefixSegments: [],
+			rawEntries: [],
+			entries: [],
+			...fullProjection([]),
+			windowStartOffset,
+			fileSize: slice.size,
+			mtimeNs: slice.mtimeNs,
+			ctimeNs: slice.ctimeNs,
+		};
+	}
+	const remainder = bytes.subarray(complete.bytes.length);
+	if (!isValidUtf8Prefix(remainder)) return null;
+	const parsed = parseCompleteEntries(complete.bytes, { migrate: true });
+	if (!parsed) return null;
+	if ((parsed.hasEntryPatchRecords || parsed.needsMigration) && windowStartOffset > 0) return null;
+	const entries = contextMessageEntries(parsed.sessionEntries, leafId);
+	return {
+		path: filePath,
+		leafId,
+		identity: slice.identity,
+		completeOffset: windowStartOffset + complete.bytes.length,
+		prefixDigest: digest(complete.bytes),
+		prefixSegments: [{ length: complete.bytes.length, digest: digest(complete.bytes) }],
+		rawEntries: parsed.sessionEntries,
+		entries,
+		model: parsed.model,
+		...fullProjection(entries),
+		windowStartOffset,
+		fileSize: slice.size,
+		mtimeNs: slice.mtimeNs,
+		ctimeNs: slice.ctimeNs,
+	};
+}
+
+function hasRequestedLeaf(leafId: string | null | undefined): leafId is string {
+	return typeof leafId === "string";
+}
+
+function previewHasUnresolvedToolResults(entries: readonly SessionMessageEntry[]): boolean {
+	const called = new Set<string>();
+	for (const entry of entries) {
+		const message = entry.message;
+		if (message.role === "assistant") {
+			for (const block of message.content) {
+				if (block.type === "toolCall") called.add(block.id);
+			}
+		} else if (message.role === "toolResult" && message.toolName !== "read") {
+			if (!called.has(message.toolCallId)) return true;
+		}
+	}
+	return false;
+}
+
+function messageHasToolCallId(entry: SessionMessageEntry, callId: string): boolean {
+	const message = entry.message;
+	if (message.role === "assistant")
+		return message.content.some(block => block.type === "toolCall" && block.id === callId);
+	return message.role === "toolResult" && message.toolCallId === callId;
+}
+
+function cacheExposesViewAnchor(cache: ObserverCache, anchorId: string | undefined): boolean {
+	if (anchorId === undefined) return true;
+	if (anchorId.startsWith("tool:")) {
+		const callId = anchorId.slice("tool:".length);
+		return cache.entries.some(entry => messageHasToolCallId(entry, callId));
+	}
+	return cache.entries.some(entry => entry.id === anchorId || anchorId.startsWith(`${entry.id}:`));
+}
+
+function cacheCanRestoreView(cache: ObserverCache, view: TranscriptViewState): boolean {
+	return cacheExposesViewAnchor(cache, view.selectedEntryId) && cacheExposesViewAnchor(cache, view.scrollAnchorId);
+}
+
+function previewHasUsableEntries(cache: ObserverCache, leafId: string | null | undefined): boolean {
+	if (leafId === null) return true;
+	if (cache.entries.length === 0) return false;
+	if (leafId !== undefined && !cache.rawEntries.some(entry => entry.id === leafId)) return false;
+	if (previewHasUnresolvedToolResults(cache.entries)) return false;
+	return true;
+}
+
+function matchesCachedPrefix(cache: ObserverCache, prefix: Buffer): boolean {
+	if (!cache.prefixSegments) return digest(prefix) === cache.prefixDigest;
+	let offset = 0;
+	for (const segment of cache.prefixSegments) {
+		if (segment.length < 0 || offset + segment.length > prefix.length) return false;
+		if (digest(prefix.subarray(offset, offset + segment.length)) !== segment.digest) return false;
+		offset += segment.length;
+	}
+	return offset === prefix.length;
+}
+
 function sameIdentity(left: FileIdentity, right: FileIdentity): boolean {
 	return left.dev === right.dev && left.ino === right.ino;
 }
@@ -1533,32 +3390,70 @@ function completePrefix(bytes: Buffer): { bytes: Buffer } | undefined {
 	return newline < 0 ? undefined : { bytes: bytes.subarray(0, newline + 1) };
 }
 
+function headerlessEntriesNeedMigration(entries: readonly SessionEntry[]): boolean {
+	return entries.some(entry => {
+		const record = entry as { id?: unknown; parentId?: unknown };
+		if (typeof record.id !== "string" || !("parentId" in record)) return true;
+		if (entry.type === "message") {
+			const role = (entry.message as { role?: unknown } | undefined)?.role;
+			if (role === "hookMessage") return true;
+		}
+		return false;
+	});
+}
+
 function parseCompleteEntries(
 	bytes: Buffer,
-): { entries: SessionMessageEntry[]; model?: string; hasPatchRecords: boolean } | null {
+	options: { migrate?: boolean } = {},
+): { sessionEntries: SessionEntry[]; model?: string; hasEntryPatchRecords: boolean; needsMigration: boolean } | null {
 	try {
 		const text = FATAL_UTF8_DECODER.decode(bytes);
-		let hasPatchRecords = false;
+		let hasEntryPatchRecords = false;
 		for (const line of text.split("\n")) {
 			if (!line.trim()) continue;
 			const record: unknown = JSON.parse(line);
-			if (
-				record !== null &&
-				typeof record === "object" &&
-				"type" in record &&
-				(record.type === "entry_patch" || record.type === "header_patch")
-			)
-				hasPatchRecords = true;
+			if (record !== null && typeof record === "object" && "type" in record && record.type === "entry_patch")
+				hasEntryPatchRecords = true;
 		}
 		const parsed = parseSessionEntries(text);
+		if (options.migrate && parsed.some(entry => entry.type === "session")) migrateSessionEntries(parsed);
+		const sessionEntries = parsed.filter((entry): entry is SessionEntry => entry.type !== "session");
 		return {
-			entries: parsed.filter((entry): entry is SessionMessageEntry => entry.type === "message"),
+			sessionEntries,
 			model: modelFromEntries(parsed),
-			hasPatchRecords,
+			hasEntryPatchRecords,
+			needsMigration: headerlessEntriesNeedMigration(sessionEntries),
 		};
 	} catch {
 		return null;
 	}
+}
+
+function normalizeLegacyParentChain(entries: readonly SessionEntry[]): SessionEntry[] {
+	if (entries.length <= 1 || entries.some(entry => entry.parentId !== null)) return [...entries];
+	return entries.map((entry, index) => (index === 0 ? entry : { ...entry, parentId: entries[index - 1]!.id }));
+}
+
+function contextMessageEntries(entries: readonly SessionEntry[], leafId?: string | null): SessionMessageEntry[] {
+	if (entries.length === 0) return [];
+	const context = buildSessionContext(normalizeLegacyParentChain(entries), leafId);
+	return context.messages.map((message, index) => {
+		const entryId = getSessionMessageEntryId(message);
+		const timestamp = Number.isFinite(message.timestamp)
+			? new Date(message.timestamp).toISOString()
+			: new Date(0).toISOString();
+		return {
+			type: "message",
+			id: entryId ?? `context:${index}:${message.role}:${message.timestamp}`,
+			parentId: null,
+			timestamp,
+			message,
+		};
+	});
+}
+
+function isMessageEntryPrefix(previous: readonly SessionMessageEntry[], next: readonly SessionMessageEntry[]): boolean {
+	return previous.length <= next.length && previous.every((entry, index) => entry.id === next[index]?.id);
 }
 
 function modelFromEntries(entries: readonly FileEntry[]): string | undefined {
@@ -1580,30 +3475,35 @@ function isValidUtf8Prefix(bytes: Buffer): boolean {
 	}
 }
 
-function cacheEntries(filePath: string, snapshot: StableSnapshot): ObserverCache | null {
+function cacheEntries(filePath: string, snapshot: StableSnapshot, leafId?: string | null): ObserverCache | null {
 	const complete = completePrefix(snapshot.tail);
 	if (!complete) {
 		if (!isValidUtf8Prefix(snapshot.tail)) return null;
 		return {
 			path: filePath,
+			leafId,
 			identity: snapshot.identity,
 			completeOffset: 0,
 			prefixDigest: digest(Buffer.alloc(0)),
+			rawEntries: [],
 			entries: [],
 			...fullProjection([]),
 		};
 	}
 	const remainder = snapshot.tail.subarray(complete.bytes.length);
 	if (!isValidUtf8Prefix(remainder)) return null;
-	const parsed = parseCompleteEntries(complete.bytes);
+	const parsed = parseCompleteEntries(complete.bytes, { migrate: true });
 	if (!parsed) return null;
+	const entries = contextMessageEntries(parsed.sessionEntries, leafId);
 	return {
 		path: filePath,
+		leafId,
 		identity: snapshot.identity,
 		completeOffset: complete.bytes.length,
 		prefixDigest: digest(complete.bytes),
-		entries: parsed.entries,
+		rawEntries: parsed.sessionEntries,
+		entries,
 		model: parsed.model,
-		...fullProjection(parsed.entries),
+		...fullProjection(entries),
 	};
 }

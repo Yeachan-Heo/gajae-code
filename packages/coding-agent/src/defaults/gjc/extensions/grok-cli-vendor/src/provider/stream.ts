@@ -6,7 +6,7 @@ import type {
   Model,
   SimpleStreamOptions,
 } from '@gajae-code/ai/core';
-import { streamOpenAIResponses } from '@gajae-code/ai/providers/openai-responses';
+import type * as OpenAIResponsesProvider from '@gajae-code/ai/providers/openai-responses';
 import {
   getGrokCliVersion,
   parseMinimumVersionFrom426,
@@ -54,6 +54,10 @@ export function streamGrokCli(
   // Wrap fetch to intercept 426 errors and extract version info
   const baseFetch = options?.fetch ?? (globalThis.fetch.bind(globalThis) as FetchImpl);
   const wrappedFetch = wrapFetchForVersionHandling(baseFetch);
+
+  // Lazy-load the OpenAI Responses SDK only when a grok-build request actually streams.
+  const { streamOpenAIResponses } =
+    require('@gajae-code/ai/providers/openai-responses') as typeof OpenAIResponsesProvider;
 
   return streamOpenAIResponses(responsesModel, context, {
     ...options,

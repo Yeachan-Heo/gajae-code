@@ -26,12 +26,15 @@ import type {
 	AuthCredentialSelector,
 	AuthCredentialSnapshotEntry,
 	AuthCredentialStore,
+	BindUnboundCredentialsToOriginOptions,
 	CachedCredentialHealth,
 	CachedUsagePresentation,
 	CredentialInventoryRecord,
+	CredentialOriginTransition,
 	SafeUsageReport,
 	SnapshotCredential,
 	StoredAuthCredential,
+	UsageRefusal,
 } from "../auth-storage";
 import { SqliteAuthCredentialStore, selectOrganizationMatches } from "../auth-storage";
 import type { Provider } from "../types";
@@ -389,6 +392,60 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 		return unsubscribe ?? (() => {});
 	}
 
+	/** Bind legacy rows on whichever store owns `provider`: the local fallback SQLite or the broker. */
+	async bindUnboundCredentialsToOriginRemote(provider: string, baseUrl: string): Promise<number> {
+		this.#refreshLocalProviders();
+		this.#assertNoUnresolvedIntent(provider);
+		if (!this.#localProviders.has(provider)) {
+			const bind = this.#broker.bindUnboundCredentialsToOriginRemote;
+			if (!bind) throw new Error("This credential store cannot bind legacy credentials atomically.");
+			return bind.call(this.#broker, provider, baseUrl);
+		}
+		return this.#requireLocal().bindUnboundCredentialsToOrigin(this.#qualifyLocalProvider(provider), baseUrl);
+	}
+
+	/**
+	 * Start pinning legacy rows for an endpoint move on the store that owns `provider`.
+	 * Broker-routed providers keep the broker's credential-write guard across the commit;
+	 * locally routed fallback providers bind in the local SQLite transaction.
+	 */
+	async beginCredentialOriginTransitionRemote(provider: string, baseUrl: string): Promise<CredentialOriginTransition> {
+		this.#refreshLocalProviders();
+		this.#assertNoUnresolvedIntent(provider);
+		if (!this.#localProviders.has(provider)) {
+			const transition = this.#broker.beginCredentialOriginTransitionRemote;
+			if (!transition) throw new Error("This credential store cannot bind legacy credentials atomically.");
+			return transition.call(this.#broker, provider, baseUrl);
+		}
+		const changed = this.#requireLocal().bindUnboundCredentialsToOrigin(
+			this.#qualifyLocalProvider(provider),
+			baseUrl,
+		);
+		return { bound: changed, verify: async () => undefined, release: async () => undefined };
+	}
+
+	/** Local synchronous binding hook for the final endpoint rename lock. Broker rows bind remotely. */
+	bindUnboundCredentialsToOrigin(
+		provider: string,
+		baseUrl: string,
+		options?: BindUnboundCredentialsToOriginOptions,
+	): number {
+		this.#refreshLocalProviders();
+		this.#assertNoUnresolvedIntent(provider);
+		if (!this.#localProviders.has(provider)) return 0;
+		return this.#requireLocal().bindUnboundCredentialsToOrigin(
+			this.#qualifyLocalProvider(provider),
+			baseUrl,
+			options,
+		);
+	}
+
+	/** Delegate to the local write lock when local fallback rows exist; broker writes use their own guard. */
+	withWriteLock<T>(fn: () => T): T {
+		this.#refreshLocalProviders();
+		return this.#local ? this.#local.withWriteLock(fn) : fn();
+	}
+
 	listAuthCredentials(provider?: string): StoredAuthCredential[] {
 		this.#assertNoUnresolvedIntent(provider, true);
 		this.#refreshLocalProviders();
@@ -725,6 +782,14 @@ export class HybridAuthCredentialStore implements AuthCredentialStore {
 
 	peekCachedUsagePresentation(provider: Provider, id: number): CachedUsagePresentation | undefined {
 		return isLocalId(id) ? undefined : this.#broker.peekCachedUsagePresentation(provider, id);
+	}
+
+	peekCachedUsageRefusal(provider: Provider, id: number): UsageRefusal | undefined {
+		return isLocalId(id) ? undefined : this.#broker.peekCachedUsageRefusal(provider, id);
+	}
+
+	recordCredentialUsageRefusal(provider: Provider, id: number, refusal: UsageRefusal): void {
+		if (!isLocalId(id)) this.#broker.recordCredentialUsageRefusal(provider, id, refusal);
 	}
 
 	recordUsagePresentation(observation: CachedUsagePresentation): void {

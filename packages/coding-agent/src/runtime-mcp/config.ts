@@ -30,6 +30,19 @@ export interface LoadMCPConfigsOptions {
 	settings?: Settings;
 	/** Whether to load project-level config (default: true) */
 	enableProjectConfig?: boolean;
+	/**
+	 * Strictly exclude the project scope (default: false): project registrations
+	 * are dropped before name deduplication, so they cannot shadow a user
+	 * registration, and the project `disabledServers` list is ignored. Implies
+	 * `enableProjectConfig: false`. Used for unapproved repositories under the
+	 * deny-by-default project MCP policy. Ignored when `configPath` is set: an
+	 * explicit config file is always loaded as given.
+	 *
+	 * Only GJC's native `.gjc` project files are skipped before reading/parsing.
+	 * Non-native providers may still discover and parse project files; their
+	 * project-level items are discarded after loading.
+	 */
+	excludeProjectScope?: boolean;
 	/** Whether to filter out Exa MCP servers (default: true) */
 	filterExa?: boolean;
 	/** Whether to filter out browser MCP servers when builtin browser tool is enabled (default: false) */
@@ -53,7 +66,10 @@ export interface LoadMCPConfigsOptions {
 	 * sources into `.gjc`, not implicit competing runtime authorities.
 	 */
 	nativeOnly?: boolean;
-	/** Load only this explicit MCP config file. */
+	/**
+	 * Load only this explicit MCP config file. Takes precedence over scope
+	 * discovery options such as `excludeProjectScope`.
+	 */
 	configPath?: string;
 	/** This exact file was written by the lifecycle host. Skips sensitive `${VAR}` expansion. */
 	lifecycleOrigin?: boolean;
@@ -150,8 +166,9 @@ function convertToLegacyConfig(server: MCPServer): MCPServerConfig {
  */
 export async function loadAllMCPConfigs(cwd: string, options?: LoadMCPConfigsOptions): Promise<LoadMCPConfigsResult> {
 	const exactConfig = options?.configPath !== undefined;
+	const excludeProjectScope = options?.excludeProjectScope === true;
 	const confined = !exactConfig && options?.confined === true;
-	const enableProjectConfig = options?.enableProjectConfig ?? true;
+	const enableProjectConfig = !excludeProjectScope && (options?.enableProjectConfig ?? true);
 	const filterExa = exactConfig ? false : (options?.filterExa ?? true);
 	const filterBrowser = exactConfig ? false : (options?.filterBrowser ?? false);
 	const autoloadOnly = exactConfig || (options?.autoloadOnly ?? false);
@@ -185,20 +202,22 @@ export async function loadAllMCPConfigs(cwd: string, options?: LoadMCPConfigsOpt
 			agentDir: options?.agentDir,
 			settings: options?.settings,
 			providers: options?.nativeOnly === true ? ["native"] : undefined,
+			excludeProjectScope,
 		});
+		warnings = result.warnings;
 		// Filter out project-level configs if disabled
 		servers = enableProjectConfig ? result.items : result.items.filter(server => server._source.level !== "project");
 		// The disabledServers denylist is honored from both native scopes so a
-		// name listed in either GJC config file stays out of runtime loading.
+		// name listed in either GJC config file stays out of runtime loading,
+		// except that a strictly excluded project scope has no say.
 		// Each scope is read independently: a malformed config file in one scope
 		// must not abort discovery of valid servers in the other scope (the
 		// capability loader itself is already per-file tolerant).
 		const [userDisabled, projectDisabled] = await Promise.all([
 			readDisabledServers(getMCPConfigPath("user", cwd, options?.agentDir)).catch(() => []),
-			readDisabledServers(getMCPConfigPath("project", cwd)).catch(() => []),
+			excludeProjectScope ? [] : readDisabledServers(getMCPConfigPath("project", cwd)).catch(() => []),
 		]);
 		disabledServers = new Set([...userDisabled, ...projectDisabled]);
-		warnings = result.warnings;
 	}
 
 	// Convert to legacy format and preserve source metadata

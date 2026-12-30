@@ -1,10 +1,14 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
+import * as timers from "node:timers/promises";
 import { KeybindingsManager } from "@gajae-code/coding-agent/config/keybindings";
 import { HookEditorComponent } from "@gajae-code/coding-agent/modes/components/hook-editor";
+import { HookSelectorComponent } from "@gajae-code/coding-agent/modes/components/hook-selector";
 import { ExtensionUiController } from "@gajae-code/coding-agent/modes/controllers/extension-ui-controller";
 import { setThemeInstance } from "@gajae-code/coding-agent/modes/theme/theme";
 import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/types";
+import * as externalEditor from "@gajae-code/coding-agent/utils/external-editor";
 import { setKeybindings, type TUI } from "@gajae-code/tui";
+import { createMainRootStub } from "./helpers/main-root-stub";
 import { loadTestTheme } from "./helpers/test-theme";
 
 beforeAll(async () => {
@@ -19,6 +23,7 @@ afterEach(() => {
 
 function createTui(): TUI {
 	return {
+		getShowHardwareCursor: () => false,
 		requestRender: vi.fn(),
 		setFocus: vi.fn(),
 		start: vi.fn(),
@@ -49,6 +54,7 @@ function createControllerContext(rows = 30, columns = 120) {
 	const editorContainer = {
 		children: [] as unknown[],
 		clear() {
+			for (const child of this.children) (child as { dispose?: () => void }).dispose?.();
 			this.children = [];
 		},
 		addChild(child: unknown) {
@@ -81,9 +87,124 @@ function createControllerContext(rows = 30, columns = 120) {
 		},
 		hookEditor: undefined,
 	} as unknown as TestContext;
+	(ctx as unknown as { mainRoot: unknown }).mainRoot = createMainRootStub({
+		editor,
+		editorContainer,
+		ui,
+		getRestoreComposer: () => ctx.restoreComposer,
+	});
 
 	return { ctx, editor, editorContainer, ui };
 }
+
+describe.each(["win32", "linux"])("hook editor handoff on %s", host => {
+	for (const mode of ["editor", "selector"]) {
+		it(`finishes Ctrl-G delivery before suspending the ${mode} and accepts input after resume`, async () => {
+			const tui = createTui();
+			const events: string[] = [];
+			const submit = vi.fn();
+			const resumed = Promise.withResolvers<void>();
+			tui.suspend = () => {
+				events.push("suspend");
+			};
+			tui.start = () => {
+				events.push("start");
+				resumed.resolve();
+			};
+			const component =
+				mode === "editor"
+					? new HookEditorComponent(tui, "Prompt", undefined, submit, vi.fn())
+					: new HookSelectorComponent("Prompt", ["Custom"], vi.fn(), vi.fn(), {
+							tui,
+							customInput: { optionLabel: "Custom", onSubmit: submit },
+						});
+			if (mode === "selector") component.handleInput("\r");
+			component.handleInput("a");
+			vi.spyOn(externalEditor, "getEditorCommand").mockReturnValue("test-editor");
+			const open = vi
+				.spyOn(externalEditor, "openInEditor")
+				.mockImplementation(async (_, draft) => `${draft}-edited`);
+			const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+			try {
+				Object.defineProperty(process, "platform", { value: host, configurable: true });
+				setImmediate(() => events.push("read finished"));
+				component.handleInput("\x07");
+				component.handleInput("x"); // Same key read, before the next event-loop turn.
+				await resumed.promise;
+				await timers.setImmediate();
+			} finally {
+				Object.defineProperty(process, "platform", platform);
+			}
+			expect(events).toEqual(["read finished", "suspend", "start"]);
+			expect(open).toHaveBeenCalledWith("test-editor", "ax");
+			expect(tui.requestRender).toHaveBeenCalledWith(true);
+			component.handleInput("b");
+			component.handleInput(mode === "selector" ? "\r" : "\x1b[13;5u");
+			expect(submit).toHaveBeenCalledWith("ax-editedb");
+		});
+	}
+});
+
+describe.each(["win32", "linux"])("same-read hook dialog controls on %s", host => {
+	for (const mode of ["editor", "prompt", "selector"]) {
+		for (const action of ["submit", "cancel"]) {
+			it(`delays ${mode} ${action} and coalesces a second Ctrl-G until the edit returns`, async () => {
+				const tui = createTui();
+				const events: string[] = [];
+				tui.suspend = () => {
+					events.push("suspend");
+				};
+				tui.start = () => {
+					events.push("resume");
+				};
+				const submit = (value: string) => {
+					events.push(`submit:${value}`);
+				};
+				const cancel = () => {
+					events.push("cancel");
+				};
+				const component =
+					mode === "selector"
+						? new HookSelectorComponent("Choose", ["Custom"], vi.fn(), cancel, {
+								tui,
+								customInput: { optionLabel: "Custom", onSubmit: submit },
+								onInputModeChange: value => {
+									if (value === "selector") events.push("back");
+								},
+							})
+						: new HookEditorComponent(tui, "Prompt", undefined, submit, cancel, {
+								promptStyle: mode === "prompt",
+							});
+				if (mode === "selector") component.handleInput("\r");
+				vi.spyOn(externalEditor, "getEditorCommand").mockReturnValue("test-editor");
+				const open = vi
+					.spyOn(externalEditor, "openInEditor")
+					.mockImplementation(async (_, draft) => `${draft}-edited`);
+				const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+				try {
+					Object.defineProperty(process, "platform", { value: host, configurable: true });
+					component.handleInput("\x07");
+					component.handleInput("x");
+					component.handleInput("\x07");
+					const submitKey = mode === "editor" ? "\x1b[13;5u" : "\r";
+					component.handleInput(action === "cancel" ? "\x1b" : submitKey);
+					component.handleInput(action === "cancel" ? submitKey : "\x1b");
+					const beforeSuspend = events.slice();
+					await timers.setImmediate();
+					expect(beforeSuspend).toEqual([]);
+					expect(open).toHaveBeenCalledTimes(1);
+					expect(events).toEqual([
+						"suspend",
+						"resume",
+						action === "submit" ? "submit:x-edited" : mode === "selector" ? "back" : "cancel",
+					]);
+				} finally {
+					Object.defineProperty(process, "platform", platform);
+				}
+			});
+		}
+	}
+});
 
 describe("HookEditorComponent default (hook) mode", () => {
 	it("inserts a newline on Enter instead of submitting immediately", () => {
@@ -318,6 +439,49 @@ describe("HookEditorComponent prompt-style mode", () => {
 });
 
 describe("ExtensionUiController hook editor abort", () => {
+	for (const mode of ["editor", "selector"]) {
+		it(`keeps the next ${mode} focused when a cancelled external edit returns`, async () => {
+			const { ctx, ui, editorContainer } = createControllerContext();
+			Object.assign(ctx.editor, { getAutocompleteProvider: () => undefined });
+			Object.assign(ui, { suspend: vi.fn(), getShowHardwareCursor: () => false });
+			const controller = new ExtensionUiController(ctx);
+			const abort = new AbortController();
+			const submitted = vi.fn();
+			const show = (signal?: AbortSignal) =>
+				mode === "selector"
+					? controller.showHookSelector("Select", ["Custom"], {
+							signal,
+							customInput: { optionLabel: "Custom", onSubmit: submitted },
+						})
+					: controller.showHookEditor("Edit", undefined, { signal }, { promptStyle: true });
+			const active = () => (mode === "selector" ? ctx.hookSelector! : ctx.hookEditor!);
+			const edit = Promise.withResolvers<string>();
+			vi.spyOn(externalEditor, "getEditorCommand").mockReturnValue("test-editor");
+			const open = vi.spyOn(externalEditor, "openInEditor").mockReturnValue(edit.promise);
+			const first = show(abort.signal);
+			if (mode === "selector") active().handleInput("\r");
+			active().handleInput("\x07");
+			active().handleInput("\r");
+			await timers.setImmediate();
+			expect(open).toHaveBeenCalledTimes(1);
+			abort.abort();
+			expect(await first).toBeUndefined();
+			const second = show();
+			const next = active();
+			edit.resolve("obsolete");
+			await timers.setImmediate();
+			expect(ui.start).toHaveBeenCalledTimes(1);
+			expect(submitted).not.toHaveBeenCalled();
+			expect(active()).toBe(next);
+			expect(editorContainer.children).toEqual([next]);
+			expect(ui.setFocus).toHaveBeenLastCalledWith(next);
+			if (mode === "selector") next.handleInput("\r");
+			next.handleInput("x");
+			next.handleInput("\r");
+			expect(await second).toBe(mode === "selector" ? "Custom" : "x");
+			if (mode === "selector") expect(submitted).toHaveBeenCalledWith("x");
+		});
+	}
 	it("hides the hook editor and resolves undefined when the caller aborts", async () => {
 		const { ctx, editor, editorContainer, ui } = createControllerContext();
 		const controller = new ExtensionUiController(ctx);

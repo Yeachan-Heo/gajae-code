@@ -74,6 +74,42 @@ die() {
     exit 1
 }
 
+# Never execute a pre-existing destination binary with elevated authority when
+# a less-privileged principal can modify it (the file itself or its directory).
+existing_path_is_trusted_for_elevated_exec() {
+    path="$1"
+    [ -e "$path" ] || return 1
+    [ -h "$path" ] && return 1
+    if [ ! -f "$path" ] && [ ! -d "$path" ]; then
+        return 1
+    fi
+    metadata=$(ls -lnd "$path" 2>/dev/null) || return 1
+    mode=$(printf '%s\n' "$metadata" | awk '{print $1}')
+    owner=$(printf '%s\n' "$metadata" | awk '{print $3}')
+    [ "$owner" = "0" ] || return 1
+    case "$mode" in
+        *+) return 1 ;;
+    esac
+    case "$mode" in
+        ?????w*|????????w*) return 1 ;;
+    esac
+    return 0
+}
+
+assert_trusted_existing_runtime() {
+    path="$1"
+    [ -n "$path" ] || return 0
+    [ "$(id -u)" -eq 0 ] || return 0
+    if ! existing_path_is_trusted_for_elevated_exec "$path"; then
+        die "Refusing to execute existing gjc runtime at ${path}: destination is modifiable by a less-privileged principal under an elevated install."
+    fi
+    dir=$(dirname "$path")
+    if ! existing_path_is_trusted_for_elevated_exec "$dir"; then
+        die "Refusing to execute existing gjc runtime at ${path}: containing directory is modifiable by a less-privileged principal under an elevated install."
+    fi
+    return 0
+}
+
 release_install_lock() {
     if [ -n "$LOCK_FILE" ] && [ -f "$LOCK_FILE" ]; then
         owner=""
@@ -675,12 +711,619 @@ verify_installed_binary() {
     return 0
 }
 
+runtime_supports_update_recovery() {
+    "$1" update --help 2>/dev/null | grep -q "update-recovery"
+}
+
+# Prefer the installed destination runtime, then any other installed runtime,
+# but only when it can restore a daemon stopped by legacy pre-publish retirement.
+resolve_pre_publish_recovery_runtime() {
+    if [ -n "$DEST_PATH" ] && [ -x "$DEST_PATH" ]; then
+        assert_trusted_existing_runtime "$DEST_PATH"
+        if runtime_supports_update_recovery "$DEST_PATH"; then
+            printf '%s\n' "$DEST_PATH"
+            return 0
+        fi
+    fi
+    installed=$(resolve_installed_gjc 2>/dev/null || true)
+    if [ -n "$installed" ]; then
+        assert_trusted_existing_runtime "$installed"
+        if runtime_supports_update_recovery "$installed"; then
+            printf '%s\n' "$installed"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+# A legacy candidate without retire-only performs a raw stop that can exit
+# nonzero only after stopping an earlier configured provider. Without a
+# recovery-capable installed runtime, only an inactive status is safe to stop.
+legacy_daemon_status_is_inactive() {
+    dest="$1"
+    status_output=$("$dest" daemon status --all --json 2>/dev/null) || return 1
+    compact=$(printf '%s' "$status_output" | tr -d ' \t\r\n')
+    case "$compact" in
+        "["*"]") ;;
+        *) return 1 ;;
+    esac
+    printf '%s' "$compact" | grep -q '"health":"' || return 1
+    kind_count=$(printf '%s' "$compact" | grep -o '"kind":' | wc -l | tr -d ' ')
+    [ "$kind_count" -eq 3 ] || return 1
+    for kind in telegram discord slack; do
+        printf '%s' "$compact" | grep -q "\"kind\":\"${kind}\"" || return 1
+    done
+    remaining=$(printf '%s' "$compact" | sed 's/"health":"not_configured"//g; s/"health":"stopped"//g')
+    if printf '%s' "$remaining" | grep -q '"health":"'; then
+        return 1
+    fi
+    return 0
+}
+
+legacy_daemon_stop_result_is_inactive() {
+    printf '%s' "$1" | tr -d ' \t\r\n' | awk -v kind="$2" '
+        { s = s $0 }
+        END {
+            needle = "\"kind\":\"" kind "\",\"action\":\"stop\""
+            n = 0; start = 1; pos = 0
+            while (start <= length(s)) {
+                idx = index(substr(s, start), needle)
+                if (idx == 0) break
+                n++
+                pos = start + idx - 1
+                start = pos + length(needle)
+            }
+            if (n != 1) exit 1
+            rest = substr(s, pos)
+            okTrue = needle ",\"ok\":true"
+            okFalse = needle ",\"ok\":false"
+            if (substr(rest, 1, length(okTrue)) == okTrue) {
+                a = index(rest, "\"after\":{")
+                if (a == 0) exit 1
+                after = substr(rest, a + length("\"after\":{"))
+                prefix = "\"kind\":\"" kind "\",\"configured\":"
+                if (substr(after, 1, length(prefix)) != prefix) exit 1
+                tail = substr(after, length(prefix) + 1)
+                if (tail !~ /^(true|false),"health":"(stopped|not_configured)"/) exit 1
+                exit 0
+            }
+            if (substr(rest, 1, length(okFalse)) == okFalse) {
+                b = index(rest, "\"before\":{")
+                a = index(rest, "\"after\":{")
+                if (b == 0 || a == 0) exit 1
+                before = substr(rest, b + length("\"before\":{"))
+                after = substr(rest, a + length("\"after\":{"))
+                expected = "\"kind\":\"" kind "\",\"configured\":false,\"health\":\"not_configured\""
+                if (substr(before, 1, length(expected)) != expected) exit 1
+                if (substr(after, 1, length(expected)) != expected) exit 1
+                if (before ~ /^[^}]*"pid":/ || before ~ /^[^}]*"ownerId":/) exit 1
+                if (after ~ /^[^}]*"pid":/ || after ~ /^[^}]*"ownerId":/) exit 1
+                exit 0
+            }
+            exit 1
+        }'
+}
+
+legacy_daemon_stop_success_verified() {
+    compact=$(printf '%s' "$1" | tr -d ' \t\r\n')
+    case "$compact" in
+        "["*"]") ;;
+        *) return 1 ;;
+    esac
+    action_count=$(printf '%s' "$compact" | grep -o '"action":"stop"' | wc -l | tr -d ' ')
+    [ "$action_count" -eq 3 ] || return 1
+    for kind in telegram discord slack; do
+        legacy_daemon_stop_result_is_inactive "$1" "$kind" || return 1
+    done
+    return 0
+}
+
+# Structured daemon_mixed partialResults are authoritative: unconfigured
+# providers are harmless no-ops, while any failed configured provider or
+# unknown shape must fail closed.
+legacy_daemon_stop_only_unconfigured_failures() {
+    compact=$(printf '%s' "$1" | tr -d ' \t\r\n')
+    printf '%s' "$compact" | grep -q '"schema":"gjc.command-error"' || return 1
+    printf '%s' "$compact" | grep -q '"ok":false' || return 1
+    printf '%s' "$compact" | grep -q '"kind":"daemon_mixed"' || return 1
+    printf '%s' "$compact" | grep -q '"partialResults":\[' || return 1
+    action_count=$(printf '%s' "$compact" | grep -o '"action":"stop"' | wc -l | tr -d ' ')
+    [ "$action_count" -eq 3 ] || return 1
+    for kind in telegram discord slack; do
+        legacy_daemon_stop_result_is_inactive "$1" "$kind" || return 1
+    done
+    return 0
+}
+
+# A replaced binary must retire an old-generation chat daemon before a resumed
+# session can register with the previous daemon's opt-out-blind router.
+run_post_install_recovery() {
+    dest="$1"
+    preserve_legacy_daemons="${2:-0}"
+    assert_trusted_existing_runtime "$dest"
+    if runtime_supports_update_recovery "$dest"; then
+        if "$dest" update update-recovery; then
+            return 0
+        fi
+        return 1
+    fi
+    if [ "$preserve_legacy_daemons" -eq 1 ]; then
+        return 0
+    fi
+    # Older installed runtimes predate update-recovery. Retire any old daemon
+    # owner best-effort without depending on session opt-out state.
+    "$dest" daemon stop --all --force >/dev/null 2>&1 || true
+    "$dest" notify recovery >/dev/null 2>&1 || true
+    return 0
+}
+
+# Retire daemons with a staged candidate without starting any daemon from that
+# candidate generation. Starting before the candidate is installed and verified
+# would leave a newer daemon behind if replacement verification rolls back.
+run_pre_publish_retirement() {
+    dest="$1"
+    if runtime_supports_optout_recovery "$dest"; then
+        if "$dest" update update-recovery --retire-only; then
+            return 0
+        fi
+        return 1
+    fi
+    # A legacy candidate cannot serialize intent publication and its raw daemon
+    # stop against startup recovery. Route retirement through any installed
+    # opt-out-aware runtime, whose --retire-only holds the shared lock across
+    # marker publication and daemon stop.
+    optout_runtime=""
+    if [ -n "${DEST_PATH:-}" ] && [ "$DEST_PATH" != "$dest" ] && [ -x "$DEST_PATH" ]; then
+        if runtime_supports_optout_recovery "$DEST_PATH"; then
+            optout_runtime="$DEST_PATH"
+        fi
+    fi
+    if [ -z "$optout_runtime" ]; then
+        installed_runtime=$(resolve_installed_gjc 2>/dev/null || true)
+        if [ -n "$installed_runtime" ] && [ "$installed_runtime" != "$dest" ]; then
+            if runtime_supports_optout_recovery "$installed_runtime"; then
+                optout_runtime="$installed_runtime"
+            fi
+        fi
+    fi
+    if [ -n "$optout_runtime" ]; then
+        if "$optout_runtime" update update-recovery --retire-only; then
+            return 0
+        fi
+        return 1
+    fi
+    if ! resolve_pre_publish_recovery_runtime >/dev/null 2>&1; then
+        if ! legacy_daemon_status_is_inactive "$dest"; then
+            echo "Pre-publish daemon retirement failed for ${dest}: no installed gjc runtime supports update-recovery to restore a daemon stopped by legacy retirement, and a notification daemon is active." >&2
+            return 1
+        fi
+    fi
+    # Fence ordinary daemon startup during the retirement/replacement window
+    # whenever a consent-aware session host may observe the durable intent.
+    persist_recovery_intent_without_runtime
+    stop_status=0
+    stop_output=$("$dest" daemon stop --all --force --json 2>&1) || stop_status=$?
+    if [ "$stop_status" -eq 0 ]; then
+        if legacy_daemon_stop_success_verified "$stop_output"; then
+            return 0
+        fi
+        echo "Pre-publish daemon retirement returned no verified stopped final state for ${dest}." >&2
+        printf '%s\n' "$stop_output" >&2
+        return 1
+    fi
+    compact=$(printf '%s' "$stop_output" | tr -d ' \t\r\n')
+    if printf '%s' "$compact" | grep -q '"schema":"gjc.command-error"'; then
+        if ! legacy_daemon_stop_only_unconfigured_failures "$stop_output"; then
+            printf '%s\n' "$stop_output" >&2
+            return 1
+        fi
+    else
+        unexpected=$(printf '%s\n' "$stop_output" | grep -v 'notifications are not configured' | grep -v '^[[:space:]]*$' || true)
+        configured_failure=$(printf '%s\n' "$stop_output" | grep -c 'notifications are not configured' || true)
+        if [ -n "$unexpected" ] || [ "$configured_failure" -eq 0 ]; then
+            printf '%s\n' "$stop_output" >&2
+            return 1
+        fi
+    fi
+    return 0
+}
+
+resolve_installed_gjc() {
+    bun_bin=""
+    if [ "${MODE:-binary}" != "binary" ] && has_bun; then
+        bun_bin=$(bun pm bin -g 2>/dev/null || true)
+    fi
+    for candidate in \
+        "${bun_bin:+$bun_bin/gjc}" \
+        "$HOME/.bun/bin/gjc" \
+        "$(command -v gjc 2>/dev/null || true)"; do
+        if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+run_installed_recovery() {
+    installed=$(resolve_installed_gjc) ||
+        die "Installed gjc binary was not found for post-install daemon recovery."
+    if ! run_post_install_recovery "$installed"; then
+        die "Post-update daemon recovery failed for ${installed}. Run '${installed} update update-recovery' after resolving the reported problem."
+    fi
+}
+
+runtime_supports_optout_recovery() {
+    assert_trusted_existing_runtime "$1"
+    "$1" update --help 2>/dev/null | grep -q "retire-only"
+}
+
+# Only an installed runtime that advertises retire-only consumes the persisted
+# recovery intent on startup. When an installed runtime predates that contract,
+# defer stopping daemons until the verified replacement is published so an
+# interruption cannot leave a base-era runtime installed with stopped daemons;
+# the base-era path may still persist the intent before publication without
+# stopping daemons, preserving service while letting a future start recover.
+installed_runtime_consumes_recovery_intent() {
+    if [ -e "$DEST_PATH" ]; then
+        [ -x "$DEST_PATH" ] && runtime_supports_optout_recovery "$DEST_PATH"
+        return $?
+    fi
+    installed=$(resolve_installed_gjc 2>/dev/null || true)
+    if [ -z "$installed" ]; then
+        return 0
+    fi
+    runtime_supports_optout_recovery "$installed"
+}
+
+runtime_supports_intent_persistence() {
+    "$1" update --help 2>/dev/null | grep -q "persist-intent-only"
+}
+
+runtime_supports_intent_clear() {
+    "$1" update --help 2>/dev/null | grep -q "clear-intent-only"
+}
+
+# Rollback restored the previous runtime and its notification service. If a
+# pre-publication intent was persisted, consume it with the staged candidate so
+# the previous runtime is not left with a stale marker.
+clear_persisted_recovery_intent() {
+    candidate="$1"
+    if [ "${recovery_intent_persisted:-0}" -eq 0 ]; then
+        return 0
+    fi
+    if [ -z "$candidate" ] || [ ! -x "$candidate" ] || ! runtime_supports_intent_clear "$candidate"; then
+        echo "Warning: pre-update notification recovery intent remains; the next new gjc runtime start will consume it." >&2
+        return 0
+    fi
+    if ! "$candidate" update update-recovery --clear-intent-only; then
+        echo "Warning: failed to clear the pre-update notification recovery intent after rollback; the next new gjc runtime start will consume it." >&2
+    fi
+}
+
+# When publication fails without a restorable destination, recover through
+# another trusted installed runtime that can consume persisted retirement
+# intent before any marker is cleared.
+resolve_rollback_recovery_runtime() {
+    excluded_candidate="$1"
+    installed=$(resolve_installed_gjc 2>/dev/null || true)
+    if [ -z "$installed" ] || [ "$installed" = "$excluded_candidate" ] || [ "$installed" = "$DEST_PATH" ]; then
+        return 1
+    fi
+    if [ "$(id -u)" -eq 0 ]; then
+        existing_path_is_trusted_for_elevated_exec "$installed" || return 1
+        existing_path_is_trusted_for_elevated_exec "$(dirname "$installed")" || return 1
+    fi
+    runtime_supports_optout_recovery "$installed" || return 1
+    runtime_supports_update_recovery "$installed" || return 1
+    printf '%s\n' "$installed"
+}
+
+# Layer names follow the CLI dotenv loading modes (Bun autoload and the line
+# parser's NODE_ENV layer). Emit relative paths under the current directory.
+dotenv_layer_paths_for_node() {
+    layer_value="$1"
+    case "$layer_value" in
+        "") layer="development" ;;
+        *[!A-Za-z0-9_-]*) layer="" ;;
+        *) layer="$layer_value" ;;
+    esac
+    printf '%s\n' ".env"
+    if [ -n "$layer" ]; then printf '%s\n' ".env.${layer}"; fi
+    if [ "$layer" != "test" ]; then printf '%s\n' ".env.local"; fi
+    if [ -n "$layer" ]; then printf '%s\n' ".env.${layer}.local"; fi
+}
+
+dotenv_layer_paths() {
+    NODE_ENV_VAL="${NODE_ENV:-}"
+    dotenv_layer_paths_for_node "$NODE_ENV_VAL"
+    # Bun's autoload selects one of three modes from BUN_ENV (even when empty),
+    # falling back to NODE_ENV; any non-production/test name selects development.
+    if [ "${BUN_ENV+x}" = x ]; then
+        BUN_MODE_SOURCE="${BUN_ENV:-}"
+    else
+        BUN_MODE_SOURCE="$NODE_ENV_VAL"
+    fi
+    case "$BUN_MODE_SOURCE" in
+        production|test) BUN_MODE_SOURCE="$BUN_MODE_SOURCE" ;;
+        *) BUN_MODE_SOURCE="development" ;;
+    esac
+    dotenv_layer_paths_for_node "$BUN_MODE_SOURCE"
+}
+
+# True when a project dotenv layer declares KEY with a dynamic value or with
+# the same literal value the process inherited. That is exactly the CLI
+# provenance rule: either declaration makes the inherited value untrusted.
+project_declaration_blocks_key() {
+    block_key="$1"
+    block_live="$2"
+    for layer_file in $(dotenv_layer_paths); do
+        [ -f "$layer_file" ] || continue
+        if GJC_DOTENV_KEY="$block_key" GJC_DOTENV_LIVE="$block_live" awk '
+function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+function blocked_line(line,    s, key, rest, sep, n, i, c, nx, q, out, val, opener, closer, k, ch, inner, suffix, dynamic, literal) {
+    sub(/\r$/, "", line)
+    s = trim(line)
+    if (s == "" || substr(s, 1, 1) == "#") return 0
+    sub(/^export[ \t]+/, "", s)
+    if (!match(s, /^[A-Za-z_][A-Za-z0-9_]*/)) return 0
+    key = substr(s, 1, RLENGTH)
+    rest = substr(s, RLENGTH + 1)
+    while (substr(rest, 1, 1) == " " || substr(rest, 1, 1) == "\t") rest = substr(rest, 2)
+    sep = substr(rest, 1, 1)
+    if (sep != "=" && sep != ":") return 0
+    rest = substr(rest, 2)
+    while (substr(rest, 1, 1) == " " || substr(rest, 1, 1) == "\t") rest = substr(rest, 2)
+    if (key != want) return 0
+    q = ""; out = ""; n = length(rest); i = 1
+    while (i <= n) {
+        c = substr(rest, i, 1); nx = (i < n) ? substr(rest, i + 1, 1) : ""
+        if (q == "" && c == "\\" && (nx == "\"" || nx == "\047")) { out = out c nx; i += 2; continue }
+        if (q != "") {
+            if (c == "\\") { out = out c; if (i < n) { out = out nx; i += 2 } else i++; continue }
+            if (c == q) { q = ""; out = out c; i++; continue }
+            out = out c; i++; continue
+        }
+        if (c == "\"" || c == "\047") { q = c; out = out c; i++; continue }
+        if (c == "#") break
+        out = out c; i++
+    }
+    val = trim(out)
+    # rawValueDisagreesWithLineParser: a quote/backtick/CR in an unquoted
+    # declaration is classified dynamic by the CLI snapshot.
+    rawtrim = val
+    if (substr(rawtrim, 1, 1) != "\"" && substr(rawtrim, 1, 1) != "\047") {
+        if (index(rawtrim, "\"") > 0 || index(rawtrim, "\047") > 0 || index(rawtrim, "`") > 0 || index(rawtrim, "\r") > 0) return 1
+    }
+    if (length(val) > 0 && (substr(val, 1, 1) == "\"" || substr(val, 1, 1) == "\047")) {
+        opener = substr(val, 1, 1); closer = 0
+        for (k = 2; k <= length(val); k++) {
+            ch = substr(val, k, 1)
+            if (ch == "\\") { k++; continue }
+            if (ch == opener) { closer = k; break }
+        }
+        if (closer == 0) return 1
+        inner = substr(val, 2, closer - 2); suffix = substr(val, closer + 1)
+        if (index(inner, opener) > 0 || index(inner, "`") > 0 || index(inner, "\r") > 0 || index(inner, "\n") > 0) return 1
+        if (opener == "\"" && inner ~ /\\[nr]/) return 1
+        if (inner != trim(inner)) return 1
+        val = inner
+    }
+    dynamic = 0; n = length(val); i = 1
+    while (i <= n) {
+        c = substr(val, i, 1)
+        if (c == "\\" && i < n && substr(val, i + 1, 1) == "$") { i += 2; continue }
+        if (c == "$" || c == "`") { dynamic = 1; break }
+        i++
+    }
+    if (dynamic) return 1
+    literal = ""; n = length(val); i = 1
+    while (i <= n) {
+        c = substr(val, i, 1)
+        if (c == "\\" && i < n && substr(val, i + 1, 1) == "$") { literal = literal "$"; i += 2; continue }
+        literal = literal c; i++
+    }
+    return (literal == live)
+}
+BEGIN { want = ENVIRON["GJC_DOTENV_KEY"]; live = ENVIRON["GJC_DOTENV_LIVE"]; blocked = 0 }
+{ if (blocked_line($0)) { blocked = 1; exit } }
+END { exit (blocked ? 0 : 1) }
+' "$layer_file"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+value_is_trusted() {
+    trust_name="$1"
+    trust_value="$2"
+    trust_isolated="$3"
+    [ -n "$trust_value" ] || return 1
+    if project_declaration_blocks_key "$trust_name" "$trust_value"; then
+        if [ "$trust_isolated" = "1" ] && [ "${GJC_SKIP_PROJECT_SETTINGS:-}" = "1" ]; then
+            return 0
+        fi
+        return 1
+    fi
+    return 0
+}
+
+account_home_is_usable() {
+    [ -n "$1" ] || return 1
+    case "$1" in
+        /*) ;;
+        *) return 1 ;;
+    esac
+    normalized=$(normalize_absolute_path "$1")
+    [ -n "$normalized" ] && [ "$normalized" != "/" ]
+}
+
+normalize_absolute_path() {
+    printf '%s' "$1" | awk '
+    {
+      n = split($0, parts, "/"); depth = 0
+      for (i = 1; i <= n; i++) {
+        seg = parts[i]
+        if (seg == "" || seg == ".") continue
+        if (seg == "..") { if (depth > 0) depth--; continue }
+        stack[++depth] = seg
+      }
+      out = "/"
+      for (j = 1; j <= depth; j++) out = out stack[j] (j < depth ? "/" : "")
+      print out
+    }'
+}
+
+# Lexically normalize a config directory name under home the way path.join
+# does; an escaping `..` falls back to the next source or the default.
+sanitize_config_name() {
+    raw="$1"
+    trimmed=$(printf '%s' "$raw" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+    [ -n "$trimmed" ] || return 1
+    normalized=$(printf '%s' "$trimmed" | awk '
+    { n = split($0, parts, "/"); depth = 0; escape = 0
+      for (i = 1; i <= n; i++) {
+        seg = parts[i]
+        if (seg == "" || seg == ".") continue
+        if (seg == "..") { if (depth == 0) { escape = 1; break } depth--; continue }
+        stack[++depth] = seg
+      }
+      if (escape) { print "__ESCAPE__"; exit }
+      out = ""
+      for (j = 1; j <= depth; j++) out = (out == "" ? stack[j] : out "/" stack[j])
+      print out
+    }')
+    if [ "$normalized" = "__ESCAPE__" ]; then return 1; fi
+    if [ -z "$normalized" ]; then normalized="."; fi
+    printf '%s' "$normalized"
+}
+
+account_home_dir() {
+    if command -v getent >/dev/null 2>&1; then
+        candidate=$(getent passwd "$(id -u)" 2>/dev/null | awk -F: 'NR == 1 { print $6; exit }')
+        if account_home_is_usable "$candidate"; then printf '%s' "$candidate"; fi
+        return 0
+    fi
+    if command -v dscl >/dev/null 2>&1; then
+        candidate=$(dscl . -read "/Users/$(id -un)" NFSHomeDirectory 2>/dev/null | awk 'NR == 1 { print $2; exit }')
+        if account_home_is_usable "$candidate"; then printf '%s' "$candidate"; fi
+        return 0
+    fi
+    return 1
+}
+
+# Resolve the same notification recovery intent path the installed runtime
+# writes, honoring the provenance-checked agent-directory overrides used by
+# CLI startup (project .env declarations shadow inherited overrides unless the
+# isolated launcher profile exception applies).
+recovery_intent_path() {
+    agent_dir=""
+    if [ -n "${GJC_CODING_AGENT_DIR:-}" ] && value_is_trusted GJC_CODING_AGENT_DIR "$GJC_CODING_AGENT_DIR" 1; then
+        agent_dir="$GJC_CODING_AGENT_DIR"
+    elif [ -n "${PI_CODING_AGENT_DIR:-}" ] && value_is_trusted PI_CODING_AGENT_DIR "$PI_CODING_AGENT_DIR" 1; then
+        agent_dir="$PI_CODING_AGENT_DIR"
+    fi
+    if [ -n "$agent_dir" ]; then
+        case "$agent_dir" in
+            /*) ;;
+            *) agent_dir="$(pwd -P)/${agent_dir}" ;;
+        esac
+        agent_dir=$(normalize_absolute_path "$agent_dir")
+    else
+        config_name=""
+        if [ -n "${GJC_CONFIG_DIR:-}" ] && value_is_trusted GJC_CONFIG_DIR "$GJC_CONFIG_DIR" 0; then
+            config_name=$(sanitize_config_name "$GJC_CONFIG_DIR" 2>/dev/null || true)
+        fi
+        if [ -z "$config_name" ] && [ -n "${PI_CONFIG_DIR:-}" ] && value_is_trusted PI_CONFIG_DIR "$PI_CONFIG_DIR" 0; then
+            config_name=$(sanitize_config_name "$PI_CONFIG_DIR" 2>/dev/null || true)
+        fi
+        [ -n "$config_name" ] || config_name=".gjc"
+        home_dir="${HOME:-}"
+        if [ -z "$home_dir" ] || ! account_home_is_usable "$home_dir" || project_declaration_blocks_key HOME "$home_dir"; then
+            account_home=$(account_home_dir 2>/dev/null || true)
+            if ! account_home_is_usable "$account_home"; then
+                die "Unable to determine a trustworthy home directory for notification recovery intent."
+            fi
+            home_dir="$account_home"
+        fi
+        agent_dir=$(normalize_absolute_path "${home_dir%/}/${config_name}/agent")
+    fi
+    printf '%s/notifications/notification-recovery-intent.json' "$agent_dir"
+}
+
+# Persist the durable marker directly for base-era installed runtimes that
+# predate --persist-intent-only. The live daemon is intentionally left alone.
+persist_recovery_intent_without_runtime() {
+    intent_file=$(recovery_intent_path)
+    intent_dir=$(dirname "$intent_file")
+    (umask 077; mkdir -p "$intent_dir") || die "Failed to create the notification recovery intent directory ${intent_dir}."
+    intent_tmp="${intent_file}.tmp.$$"
+    old_umask=$(umask)
+    umask 077
+    intent_generation="$$-$(date -u '+%Y%m%d%H%M%S')"
+    if ! printf '{"schema":"gjc.notification-recovery-intent.v1","version":"%s","generation":"%s","createdAt":"%s"}\n' "${EXPECTED_VERSION:-source}" "$intent_generation" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" > "$intent_tmp"; then
+        umask "$old_umask"
+        rm -f "$intent_tmp"
+        die "Failed to persist the pre-update notification recovery intent at ${intent_file}."
+    fi
+    umask "$old_umask"
+    if ! mv -f "$intent_tmp" "$intent_file"; then
+        rm -f "$intent_tmp"
+        die "Failed to persist the pre-update notification recovery intent at ${intent_file}."
+    fi
+}
+
+# Package-manager installs replace the installed package in place. For runtimes
+# whose full recovery already honors opt-out, retire any resident old-generation
+# daemon before that replacement begins so an interruption between replacement
+# and post-install recovery cannot leave an opt-out-blind daemon attached to a
+# resumed opted-out session. Older opt-out-blind runtimes keep their live daemon
+# (a failed Bun install must not leave the previous installation without
+# notification service and restarting an opt-out-blind daemon is unsafe) and
+# persist the durable recovery intent directly before replacement, so an
+# interruption after replacement still triggers startup recovery in the new
+# runtime. The new runtime retires and replaces that daemon during post-install
+# recovery after the package replacement succeeds.
+run_pre_replace_recovery() {
+    installed=$(resolve_installed_gjc) || return 0
+    if ! runtime_supports_optout_recovery "$installed"; then
+        persist_recovery_intent_without_runtime
+        return 0
+    fi
+    # Retire-only persists the durable recovery intent before stopping daemons
+    # and never starts a daemon from the soon-to-be-replaced package. An abrupt
+    # interruption is recovered by startup or the post-install recovery pass.
+    if ! "$installed" update update-recovery --retire-only; then
+        die "Pre-install daemon retirement failed for ${installed}. Existing install was not changed."
+    fi
+}
+
+# A failed Bun replacement can leave the pre-replace stop in place. Recover with
+# the currently installed runtime only when its generation honors opt-out, which
+# restores notification service safely after a rollback to that runtime or a
+# partial replacement to the new runtime. Never restart an opt-out-blind daemon.
+fail_source_install() {
+    base_message="$1"
+    installed=$(resolve_installed_gjc) || die "$base_message"
+    if runtime_supports_optout_recovery "$installed"; then
+        if ! run_post_install_recovery "$installed"; then
+            die "${base_message}, and post-update daemon recovery failed for ${installed}. Run '${installed} update update-recovery' after resolving the reported problem."
+        fi
+    fi
+    die "$base_message"
+}
+
 install_dev() {
     echo "Building and installing GJC from the current checkout..."
     cd "$DEV_REPO_ROOT" || die "--dev could not enter the GJC checkout at ${DEV_REPO_ROOT}."
     bun install || die "--dev dependency install failed."
     bun run build || die "--dev build failed."
-    bun run install:dev:bin || die "--dev install failed."
+    run_pre_replace_recovery
+    if ! bun run install:dev:bin; then
+        fail_source_install "--dev install failed."
+    fi
+    run_installed_recovery
     echo ""
     echo "Installed gjc development build from checkout"
     echo "Run 'gjc' to get started!"
@@ -713,14 +1356,19 @@ install_via_bun() {
             die "Expected package at ${TMP_DIR}/packages/coding-agent"
         fi
 
-        bun install -g "$TMP_DIR/packages/coding-agent" || {
+        run_pre_replace_recovery
+        if ! bun install -g "$TMP_DIR/packages/coding-agent"; then
             rm -rf "$TMP_DIR"
-            die "Failed to install from source"
-        }
+            fail_source_install "Failed to install from source"
+        fi
         rm -rf "$TMP_DIR"
     else
-        bun install -g "$PACKAGE" || die "Failed to install $PACKAGE"
+        run_pre_replace_recovery
+        if ! bun install -g "$PACKAGE"; then
+            fail_source_install "Failed to install $PACKAGE"
+        fi
     fi
+    run_installed_recovery
     echo ""
     echo "Installed gjc via bun (development/source mode)"
     echo "Run 'gjc' to get started!"
@@ -775,6 +1423,39 @@ install_binary() {
 
     refuse_symlinked_destination
 
+    # Retire old-generation notification daemons before publishing only when
+    # the runtime left behind by an interruption can consume the persisted
+    # recovery intent on startup. Base-era installs defer retirement until
+    # after the verified replacement is published so an interrupted download
+    # cannot strand them with stopped daemons and an unconsumable intent.
+    # They still persist the durable intent before publication without stopping
+    # the legacy daemon, so an interruption after publication triggers startup
+    # recovery in the new runtime while old daemons keep service until then.
+    recovery_intent_persisted=0
+    defer_pre_publish_retirement=0
+    if ! installed_runtime_consumes_recovery_intent; then
+        defer_pre_publish_retirement=1
+        if runtime_supports_intent_persistence "$DOWNLOAD_TMP"; then
+            if ! "$DOWNLOAD_TMP" update update-recovery --persist-intent-only; then
+                die "Failed to persist the pre-update notification recovery intent for gjc ${EXPECTED_VERSION}. Existing install was not changed."
+            fi
+            recovery_intent_persisted=1
+        fi
+    else
+        # Retirement only: the verified installed binary runs full recovery
+        # only after verification succeeds.
+        if ! run_pre_publish_retirement "$DOWNLOAD_TMP"; then
+            recovery_runtime=$(resolve_pre_publish_recovery_runtime 2>/dev/null || true)
+            if [ -n "$recovery_runtime" ] && ! run_post_install_recovery "$recovery_runtime"; then
+                die "pre-update daemon retirement failed before publishing gjc ${EXPECTED_VERSION}, and post-update daemon recovery failed for the existing install at ${recovery_runtime}. Existing install was not changed. Run '${recovery_runtime} update update-recovery' after resolving the reported problem."
+            fi
+            if [ -n "$recovery_runtime" ]; then
+                die "pre-update daemon retirement failed before publishing gjc ${EXPECTED_VERSION}. Existing install was not changed. Run '${recovery_runtime} update update-recovery --retire-only' after resolving the reported problem."
+            fi
+            die "pre-update daemon retirement failed before publishing gjc ${EXPECTED_VERSION}. Existing install was not changed. Run '${DEST_PATH} update update-recovery --retire-only' after resolving the reported problem."
+        fi
+    fi
+
     if [ -e "$DEST_PATH" ]; then
         exclusive_tmp "gjc.bak"
         BACKUP_PATH="$LAST_EXCLUSIVE_TMP"
@@ -784,17 +1465,75 @@ install_binary() {
 
     if ! mv -f "$DOWNLOAD_TMP" "$DEST_PATH"; then
         restore_backup
+        if [ -x "$DEST_PATH" ]; then
+            if ! run_post_install_recovery "$DEST_PATH" "$defer_pre_publish_retirement"; then
+                die "Failed to publish the downloaded binary, and post-update daemon recovery failed after restoring the previous gjc binary at ${DEST_PATH}. Run '${DEST_PATH}' update update-recovery after resolving the reported problem."
+            fi
+            clear_persisted_recovery_intent "$DOWNLOAD_TMP"
+        else
+            rollback_runtime=$(resolve_rollback_recovery_runtime "$DOWNLOAD_TMP" || true)
+            if [ -n "$rollback_runtime" ]; then
+                if ! run_post_install_recovery "$rollback_runtime"; then
+                    die "Failed to publish the downloaded binary, and post-update daemon recovery failed for the compatible installed runtime at ${rollback_runtime}. Run '${rollback_runtime} update update-recovery' after resolving the reported problem."
+                fi
+                clear_persisted_recovery_intent "$DOWNLOAD_TMP"
+            else
+                echo "Warning: Pre-update notification recovery intent retained because no trusted compatible installed runtime was available to restore daemon service." >&2
+            fi
+        fi
         die "Failed to publish the downloaded binary. Existing install was preserved if one existed."
     fi
 
     if ! verify_installed_binary "$DEST_PATH" "$EXPECTED_VERSION"; then
+        rejected_candidate=""
+        if [ "$recovery_intent_persisted" -eq 1 ]; then
+            exclusive_tmp "gjc.rejected"
+            rejected_candidate="$LAST_EXCLUSIVE_TMP"
+            rm -f "$rejected_candidate"
+            if ! mv -f "$DEST_PATH" "$rejected_candidate"; then
+                rejected_candidate=""
+                rm -f "$LAST_EXCLUSIVE_TMP"
+            fi
+        fi
         restore_backup
+        if [ -x "$DEST_PATH" ]; then
+            if ! run_post_install_recovery "$DEST_PATH" "$defer_pre_publish_retirement"; then
+                die "Verification failed, and post-update daemon recovery failed after restoring the previous gjc binary at ${DEST_PATH}. Run '${DEST_PATH}' update update-recovery after resolving the reported problem."
+            fi
+            clear_persisted_recovery_intent "$rejected_candidate"
+        else
+            rollback_runtime=$(resolve_rollback_recovery_runtime "$rejected_candidate" || true)
+            if [ -n "$rollback_runtime" ]; then
+                if ! run_post_install_recovery "$rollback_runtime"; then
+                    die "Verification failed, and post-update daemon recovery failed for the compatible installed runtime at ${rollback_runtime}. Run '${rollback_runtime} update update-recovery' after resolving the reported problem."
+                fi
+                clear_persisted_recovery_intent "$rejected_candidate"
+            else
+                echo "Warning: Pre-update notification recovery intent retained because no trusted compatible installed runtime was available to restore daemon service." >&2
+            fi
+        fi
         die "Verification failed; existing install was preserved if one existed."
+    fi
+
+    if [ "$defer_pre_publish_retirement" -eq 1 ]; then
+        # The verified replacement is now installed and can consume a persisted
+        # recovery intent, so retirement may safely persist it before stopping
+        # daemons and full recovery restarts them from this generation.
+        if ! run_pre_publish_retirement "$DEST_PATH"; then
+            if run_post_install_recovery "$DEST_PATH"; then
+                die "pre-update daemon retirement failed after publishing gjc ${EXPECTED_VERSION}; post-update daemon recovery restored daemon service. Run '${DEST_PATH} update update-recovery --retire-only' after resolving the reported problem."
+            fi
+            die "pre-update daemon retirement failed after publishing gjc ${EXPECTED_VERSION}, and post-update daemon recovery failed. Run '${DEST_PATH} update update-recovery' after resolving the reported problem."
+        fi
     fi
 
     rm -f "$BACKUP_PATH"
     BACKUP_PATH=""
     release_install_lock
+
+    if ! run_post_install_recovery "$DEST_PATH"; then
+        die "Installed gjc ${EXPECTED_VERSION} to ${DEST_PATH}, but post-update daemon recovery failed. Run '${DEST_PATH} update update-recovery' after resolving the reported problem."
+    fi
 
     echo ""
     echo "Installed gjc ${EXPECTED_VERSION} to ${DEST_PATH}"

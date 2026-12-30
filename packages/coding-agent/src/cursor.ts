@@ -526,7 +526,9 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 			const toolContext = options.getToolContext?.();
 			if (signal?.aborted) throw cursorAbortError(signal);
 			if (nonAbortable) markNonAbortable?.();
-			result = await tool.execute(toolCallId, toolArgs, nonAbortable ? undefined : signal, onUpdate, toolContext);
+			result = await confineCursorCall(options, () =>
+				tool.execute(toolCallId, toolArgs, nonAbortable ? undefined : signal, onUpdate, toolContext),
+			);
 		} catch (error) {
 			if (isCursorExecAdmissionClosedError(error)) throw error;
 			const message = error instanceof Error ? error.message : String(error);

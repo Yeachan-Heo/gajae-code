@@ -20,6 +20,7 @@ import {
 	reconcileInterruptedLaunchWorktree,
 	releasePreparedWorktreeBackup,
 } from "../../gjc-runtime/launch-worktree";
+import { type LaunchWorktreeReservation, reserveLaunchWorktree } from "../../gjc-runtime/launch-worktree-reservation";
 import { readExistingStateForMutation, withWorkflowStateLock } from "../../gjc-runtime/state-writer";
 import { SessionManager } from "../../session/session-manager";
 import type { SessionOwnerHolderSummary } from "../../session/session-ownership";
@@ -35,13 +36,20 @@ import {
 } from "../host/control/runtime-gate";
 import { createDefaultSdkHostModelResolver, type SdkHostModelResolver } from "../host/model-pin";
 import {
+	INHERITED_CONTEXT_INSTALL_V2,
 	type InheritedContext,
+	inheritedContextForVersion,
 	inheritedContextFrame,
+	inheritedContextGrantsProcessExecution,
+	inheritedLaunchPolicy,
 	SCOPED_SEED_ABORT_OPERATION,
 	scopedSeedAbortInput,
 } from "../inherited-context";
 import { normalizeSdkRevisionInput, type SdkRevisionInput } from "../protocol/revision-contracts";
-import { EXPECTED_SDK_RUN_TOKEN_PATTERN } from "../protocol/terminal-abort-contract";
+import {
+	EXPECTED_SDK_RUN_TOKEN_PATTERN,
+	TERMINAL_ABORT_EXPECTED_RUN_TOKEN_CAPABILITY,
+} from "../protocol/terminal-abort-contract";
 import { getSecureLocalAuthority } from "../secure-local-authority";
 import { canonicalServiceRootDigest } from "../service-artifact-paths";
 import {
@@ -208,12 +216,14 @@ import {
 	type SpawnLaunchRecovery,
 	type SpawnLifecycleOwner,
 	type SpawnOwnerRecord,
+	type SpawnRelationRecord,
 	type SpawnSubstrateFailure,
 	type SpawnSubstrateProof,
 	type SpawnSubstrateProvider,
 	type SpawnWorktreeIntentV1,
 } from "./spawn-authority";
 import { createSpawnSubstrateProvider } from "./spawn-substrate";
+import { SESSION_INDEX_EVENT_VERSION } from "./state-version";
 import type { BrokerTaskArtifactOwnerRetirementDisposition } from "./task-artifact-owner-validation";
 import { BrokerTransport } from "./transport";
 import { worktreeOccupant } from "./worktree-occupancy";
@@ -578,7 +588,7 @@ export type SpawnPromptDispatch =
 	| { kind: "uncertain" };
 
 export type SpawnQ26Reconciliation = {
-	status: "accepted" | "in_flight" | "terminal_ok" | "failed" | "unknown";
+	status: "admitted" | "accepted" | "in_flight" | "terminal_ok" | "failed" | "unknown";
 	clientRef?: string;
 	commandId?: string;
 	turnId?: string;
@@ -747,10 +757,14 @@ function worktreePlanFromIntent(intent: SpawnWorktreeIntentV1): GjcLaunchWorktre
 function reconcilePreparedWorktree(claim: SpawnClaimV2): boolean {
 	const intent = claim.worktree;
 	if (!intent) return true;
-	const result = reconcileInterruptedLaunchWorktree(worktreePlanFromIntent(intent), {
-		existedBefore: intent.existedBefore,
-		branchExistedBefore: intent.branchExistedBefore,
-	});
+	const result = reconcileInterruptedLaunchWorktree(
+		worktreePlanFromIntent(intent),
+		{
+			existedBefore: intent.existedBefore,
+			branchExistedBefore: intent.branchExistedBefore,
+		},
+		{ suppressGitFilters: true },
+	);
 	// A foreign branch proves the worktree changed outside this claim; it does not prove
 	// the preserved backup was restored, so retain the prepared claim rather than releasing it.
 	return result === "absent" || result === "removed";
@@ -961,6 +975,22 @@ function spawnOwnerForRow(
 	const owner = owners?.get(session.sessionId);
 	if (owner === undefined || owner.stateRoots.size === 0) return undefined;
 	return owner.stateRoots.has(resolveEquivalentPath(session.locator.stateRoot)) ? owner.ownerSessionId : undefined;
+}
+
+/**
+ * The durable spawn relation to show on a listed row, or undefined. Relation
+ * evidence is keyed by child session id, so the row must be unambiguous and its
+ * canonical state root must match a root the child's host registered in; a row
+ * from another root that reused the same id is not the spawned child.
+ */
+function spawnRelationForRow(
+	session: IndexedSession,
+	relations: ReadonlyMap<string, SpawnRelationRecord> | undefined,
+): SpawnRelationV1 | undefined {
+	if (!isSessionAuthorityEligible(session)) return undefined;
+	const record = relations?.get(session.sessionId);
+	if (record === undefined || record.stateRoots.size === 0) return undefined;
+	return record.stateRoots.has(resolveEquivalentPath(session.locator.stateRoot)) ? record.relation : undefined;
 }
 
 /** Exact admission predicate for the child host row published after launch. */
@@ -1252,7 +1282,11 @@ function q26FromResponse(value: unknown): SpawnQ26Reconciliation {
 	const result = objectRecord(outer?.result) ?? outer;
 	const rawStatus = result?.status;
 	const status =
-		rawStatus === "accepted" || rawStatus === "in_flight" || rawStatus === "terminal_ok" || rawStatus === "failed"
+		rawStatus === "admitted" ||
+		rawStatus === "accepted" ||
+		rawStatus === "in_flight" ||
+		rawStatus === "terminal_ok" ||
+		rawStatus === "failed"
 			? rawStatus
 			: "unknown";
 	return {
@@ -2319,6 +2353,7 @@ export class Broker {
 	#sessionListCursors = new Map<string, SessionListCursor>();
 	#chains = new Map<string, Promise<void>>();
 	#spawnInFlight = new Map<string, SpawnInFlight>();
+	#spawnWorktreeReservations = new Map<string, LaunchWorktreeReservation>();
 	#spawnTasks = new WeakMap<SpawnInFlight, string>();
 	#managedAttempts = new Map<string, ManagedAttemptRef>();
 	#managedFailedRoots = new Set<string>();
@@ -2535,6 +2570,8 @@ export class Broker {
 				"spawn_failed",
 				"Worktree preparation is disabled while the parent session is read-only or in plan mode.",
 			);
+		if (worktree?.plan && !inheritedContextGrantsProcessExecution(parent.context))
+			return error("spawn_failed", "Worktree preparation requires parent process-execution authority.");
 		const effectiveCwd = worktree?.plan ? path.resolve(worktree.plan.worktreePath) : cwd;
 		if (worktree?.plan && !this.#spawnAuthority?.claim(lifecycleIdentity)) {
 			const occupant = worktreeOccupant(this.index.listSessions().sessions, worktree.plan.worktreePath);
@@ -2648,12 +2685,25 @@ export class Broker {
 			claim.substrateProof === undefined &&
 			(claim.state === "prepared" || claim.state === "pre_send_rejected")
 		) {
+			if (claim.state === "prepared" && claim.worktree) {
+				let settled = false;
+				try {
+					settled = reconcilePreparedWorktree(claim);
+				} catch {
+					settled = false;
+				}
+				if (!settled) return { ok: true, result: { status: "uncertain" } };
+			}
 			try {
+				if (claim.worktree && !releasePreparedWorktreeBackup(worktreePlanFromIntent(claim.worktree)))
+					return { ok: true, result: { status: "uncertain" } };
 				await store.persistTransition(lifecycleIdentity, {
 					claimId: claim.claimId,
 					from: claim.state,
 					to: "closed",
 				});
+
+				await this.#releaseSpawnWorktreeReservation(lifecycleIdentity);
 				outcome = "closed";
 			} catch {
 				// Retain the unresolved claim for a same-key retry.
@@ -3054,8 +3104,6 @@ export class Broker {
 		const parentDepth = admission.parent ? (admission.parent.context.depth ?? 0) : 0;
 		const authority = this.#spawnAuthority;
 		if (!authority) return error("unavailable", "spawn authority is unavailable");
-		const availability = this.#spawnSubstrateProvider().availability?.();
-		if (availability && !availability.ok) return error("substrate_unavailable", availability.message);
 		const requestBindingMac = spawnBindingMac(
 			key,
 			admission,
@@ -3063,72 +3111,74 @@ export class Broker {
 			admission.modelPreset ?? null,
 		);
 		const existing = authority.claim(lifecycleIdentity);
+		const availability = this.#spawnSubstrateProvider().availability?.();
+		// A new idempotency key must not write a durable claim when no substrate is available,
+		// but an existing durable claim still needs its terminal result or replay reconciled first.
+		// Only a claim that has not launched yet needs current substrate availability.
+		if (availability && !availability.ok && (existing === undefined || existing.state === "prepared"))
+			return error("substrate_unavailable", availability.message);
 		const worktreeIntent =
 			admission.worktreePlan === undefined
 				? undefined
 				: existing?.worktree === undefined
 					? claimWorktreeIntent(admission.worktreePlan)
 					: existing.worktree;
-		const resolveModels = async (): Promise<BrokerResponse | undefined> => {
-			admission.parent?.lease.assertCurrent(admission.parent.connection);
-			if (admission.modelPreset !== undefined) {
-				const validated = validateBrokerModelPresetSync(this.settings.agentDir, admission.modelPreset);
-				if (isBrokerResponse(validated)) return validated;
-				admission.modelPreset = validated;
-			}
-			if (admission.modelId !== undefined) {
-				const resolved = await this.#resolveModelPin(admission.modelId, { cwd: admission.cwd });
-				if (!resolved.ok) return error("unknown_model", resolved.error);
-				if (resolved.model === null) return error("unknown_model", "session.spawn modelId could not be resolved.");
-				admission.modelId = resolved.model;
-			}
-			admission.parent?.lease.assertCurrent(admission.parent.connection);
-			return undefined;
-		};
-		let decision: SpawnClaimDecision | undefined;
-		if (existing !== undefined) {
-			let existingBindingMac: string | undefined;
-			if (existing.requestBindingMac === undefined) {
-				const modelError = await resolveModels();
-				if (modelError) return modelError;
-				existingBindingMac = spawnBindingMac(
-					key,
-					admission,
-					admission.modelId ?? null,
-					admission.modelPreset ?? null,
+		let pendingWorktreeReservation: LaunchWorktreeReservation | undefined;
+		if (
+			admission.worktreePlan !== undefined &&
+			(existing === undefined || existing.state === "prepared") &&
+			!this.#spawnWorktreeReservations.has(lifecycleIdentity)
+		) {
+			try {
+				pendingWorktreeReservation =
+					(await reserveLaunchWorktree(this.settings.agentDir, admission.worktreePlan.worktreePath)) ?? undefined;
+			} catch (caught) {
+				return error(
+					"spawn_failed",
+					`Unable to reserve session.spawn worktree: ${caught instanceof Error ? caught.message : String(caught)}`,
 				);
 			}
-			decision = await authority.claimOrJoin(
-				lifecycleIdentity,
-				existingBindingMac,
-				existingBindingMac ?? requestBindingMac,
-				parentRootSessionId,
-				worktreeIntent,
-				parentDepth,
-				parentSessionId,
-			);
-			if (decision.kind === "owner") {
-				setOwner(true);
-				const modelError = await resolveModels();
-				if (modelError) return modelError;
-				const recoveredBindingMac = spawnBindingMac(
-					key,
-					admission,
-					admission.modelId ?? null,
-					admission.modelPreset ?? null,
+			if (!pendingWorktreeReservation)
+				return error(
+					"worktree_in_use",
+					"The requested worktree is already held by another launch. Choose another worktree name or stop that session.",
 				);
-				if (recoveredBindingMac !== decision.claim.bindingMac)
-					return error("idempotency_conflict", "session.spawn model selection differs from its durable claim");
-			}
-		} else {
-			const modelError = await resolveModels();
-			if (modelError) {
-				const raced = authority.claim(lifecycleIdentity);
-				if (raced === undefined) return modelError;
+		}
+		try {
+			const resolveModels = async (): Promise<BrokerResponse | undefined> => {
+				admission.parent?.lease.assertCurrent(admission.parent.connection);
+				if (admission.modelPreset !== undefined) {
+					const validated = validateBrokerModelPresetSync(this.settings.agentDir, admission.modelPreset);
+					if (isBrokerResponse(validated)) return validated;
+					admission.modelPreset = validated;
+				}
+				if (admission.modelId !== undefined) {
+					const resolved = await this.#resolveModelPin(admission.modelId, { cwd: admission.cwd });
+					if (!resolved.ok) return error("unknown_model", resolved.error);
+					if (resolved.model === null)
+						return error("unknown_model", "session.spawn modelId could not be resolved.");
+					admission.modelId = resolved.model;
+				}
+				admission.parent?.lease.assertCurrent(admission.parent.connection);
+				return undefined;
+			};
+			let decision: SpawnClaimDecision | undefined;
+			if (existing !== undefined) {
+				let existingBindingMac: string | undefined;
+				if (existing.requestBindingMac === undefined) {
+					const modelError = await resolveModels();
+					if (modelError) return modelError;
+					existingBindingMac = spawnBindingMac(
+						key,
+						admission,
+						admission.modelId ?? null,
+						admission.modelPreset ?? null,
+					);
+				}
 				decision = await authority.claimOrJoin(
 					lifecycleIdentity,
-					undefined,
-					requestBindingMac,
+					existingBindingMac,
+					existingBindingMac ?? requestBindingMac,
 					parentRootSessionId,
 					worktreeIntent,
 					parentDepth,
@@ -3136,70 +3186,110 @@ export class Broker {
 				);
 				if (decision.kind === "owner") {
 					setOwner(true);
-					return modelError;
+					const modelError = await resolveModels();
+					if (modelError) return modelError;
+					const recoveredBindingMac = spawnBindingMac(
+						key,
+						admission,
+						admission.modelId ?? null,
+						admission.modelPreset ?? null,
+					);
+					if (recoveredBindingMac !== decision.claim.bindingMac)
+						return error("idempotency_conflict", "session.spawn model selection differs from its durable claim");
 				}
 			} else {
-				const bindingMac = spawnBindingMac(
-					key,
-					admission,
-					admission.modelId ?? null,
-					admission.modelPreset ?? null,
+				const modelError = await resolveModels();
+				if (modelError) {
+					const raced = authority.claim(lifecycleIdentity);
+					if (raced === undefined) return modelError;
+					decision = await authority.claimOrJoin(
+						lifecycleIdentity,
+						undefined,
+						requestBindingMac,
+						parentRootSessionId,
+						worktreeIntent,
+						parentDepth,
+						parentSessionId,
+					);
+					if (decision.kind === "owner") {
+						setOwner(true);
+						return modelError;
+					}
+				} else {
+					const bindingMac = spawnBindingMac(
+						key,
+						admission,
+						admission.modelId ?? null,
+						admission.modelPreset ?? null,
+					);
+					decision = await authority.claimOrJoin(
+						lifecycleIdentity,
+						bindingMac,
+						requestBindingMac,
+						parentRootSessionId,
+						worktreeIntent,
+						parentDepth,
+						parentSessionId,
+					);
+				}
+			}
+			if (!decision) return error("spawn_failed", "session.spawn admission could not be durably established");
+			if (decision.kind === "capacity")
+				return error(
+					"capacity",
+					`Hosted child cap ${decision.cap} reached for this root. Close an existing child and wait for confirmed host release to free a slot; finishing its turn does not free a slot.`,
 				);
-				decision = await authority.claimOrJoin(
-					lifecycleIdentity,
-					bindingMac,
-					requestBindingMac,
-					parentRootSessionId,
-					worktreeIntent,
-					parentDepth,
-					parentSessionId,
+			if (decision.kind === "depth")
+				return error(
+					"capacity",
+					`Hosted child depth limit ${decision.maxDepth} reached for this root. Nested children inherit the root ownership and concurrency budget.`,
 				);
+			if (decision.kind === "worktree_in_use")
+				return error(
+					"worktree_in_use",
+					`The requested worktree is reserved by pending spawn ${decision.claim.childId ?? decision.claim.claimId}. Choose another worktree name or stop that session.`,
+				);
+			if (decision.kind === "managed_key_conflict")
+				return error("idempotency_conflict", "idempotency key is reserved by a managed task.dag attempt");
+			if (decision.kind === "idempotency_conflict")
+				return error("idempotency_conflict", "idempotency key conflicts with an existing session.spawn claim");
+			if (decision.kind === "in_progress")
+				return error("spawn_in_progress", `session.spawn is ${decision.claim.state}`);
+			if (decision.kind === "terminal_uncertain") {
+				if (decision.claim.substrateProof !== undefined && decision.claim.authorityRef === undefined)
+					return await this.#reconcileUncertainRegistration(lifecycleIdentity, decision.claim);
+				return error("terminal_uncertain", "session.spawn outcome is uncertain");
+			}
+			// A durable request match cannot transfer an existing child to another socket.
+			if (admission.parent && decision.claim.authorityRef) {
+				const persisted = authority.authority(lifecycleIdentity);
+				if (!persisted || !this.parentConnections.owns(persisted))
+					return error("not_owned", "Child authority is unavailable.");
+				const lease = this.parentConnections.childLease(admission.parent.connection, lifecycleIdentity);
+				if (lease !== admission.parent.lease) return error("not_owned", "Child belongs to another lease.");
+			}
+			if (decision.kind === "terminal") return this.#spawnTerminalResponse(decision.claim);
+			if (decision.kind === "replay") return await this.#reconcileSpawnReplay(lifecycleIdentity, decision.claim);
+			if (admission.worktreePlan && decision.claim.worktree)
+				admission.worktreePlan = worktreePlanFromIntent(decision.claim.worktree);
+			setOwner(true);
+			inFlight.claimId = decision.claim.claimId;
+			inFlight.phase = decision.claim.state;
+			await this.ledger.begin(lifecycleIdentity, decision.claim.bindingMac, { spawnAnchor: true });
+			if (pendingWorktreeReservation) {
+				this.#spawnWorktreeReservations.set(lifecycleIdentity, pendingWorktreeReservation);
+				pendingWorktreeReservation = undefined;
+			}
+			return await this.#driveSpawn(lifecycleIdentity, decision.claim, admission, inFlight, decision.recovery);
+		} finally {
+			if (pendingWorktreeReservation) {
+				try {
+					await pendingWorktreeReservation.release();
+				} catch (caught) {
+					logger.warn(`sdk broker: failed to release pending spawn worktree reservation: ${String(caught)}`);
+				}
 			}
 		}
-		if (!decision) return error("spawn_failed", "session.spawn admission could not be durably established");
-		if (decision.kind === "capacity")
-			return error(
-				"capacity",
-				`Hosted child cap ${decision.cap} reached for this root. Close an existing child and wait for confirmed host release to free a slot; finishing its turn does not free a slot.`,
-			);
-		if (decision.kind === "depth")
-			return error(
-				"capacity",
-				`Hosted child depth limit ${decision.maxDepth} reached for this root. Nested children inherit the root ownership and concurrency budget.`,
-			);
-		if (decision.kind === "worktree_in_use")
-			return error(
-				"worktree_in_use",
-				`The requested worktree is reserved by pending spawn ${decision.claim.childId ?? decision.claim.claimId}. Choose another worktree name or stop that session.`,
-			);
-		if (decision.kind === "managed_key_conflict")
-			return error("idempotency_conflict", "idempotency key is reserved by a managed task.dag attempt");
-		if (decision.kind === "idempotency_conflict")
-			return error("idempotency_conflict", "idempotency key conflicts with an existing session.spawn claim");
-		if (decision.kind === "in_progress")
-			return error("spawn_in_progress", `session.spawn is ${decision.claim.state}`);
-		if (decision.kind === "terminal_uncertain") {
-			if (decision.claim.substrateProof !== undefined && decision.claim.authorityRef === undefined)
-				return await this.#reconcileUncertainRegistration(lifecycleIdentity, decision.claim);
-			return error("terminal_uncertain", "session.spawn outcome is uncertain");
-		}
-		// A durable request match cannot transfer an existing child to another socket.
-		if (admission.parent && decision.claim.authorityRef) {
-			const persisted = authority.authority(lifecycleIdentity);
-			if (!persisted || !this.parentConnections.owns(persisted))
-				return error("not_owned", "Child authority is unavailable.");
-			const lease = this.parentConnections.childLease(admission.parent.connection, lifecycleIdentity);
-			if (lease !== admission.parent.lease) return error("not_owned", "Child belongs to another lease.");
-		}
-		if (decision.kind === "terminal") return this.#spawnTerminalResponse(decision.claim);
-		if (decision.kind === "replay") return await this.#reconcileSpawnReplay(lifecycleIdentity, decision.claim);
-		if (admission.worktreePlan && decision.claim.worktree)
-			admission.worktreePlan = worktreePlanFromIntent(decision.claim.worktree);
-		setOwner(true);
-		inFlight.claimId = decision.claim.claimId;
-		inFlight.phase = decision.claim.state;
-		await this.ledger.begin(lifecycleIdentity, decision.claim.bindingMac, { spawnAnchor: true });
-		return await this.#driveSpawn(lifecycleIdentity, decision.claim, admission, inFlight, decision.recovery);
 	}
 
 	async #handleManagedTaskDag(
@@ -3775,10 +3865,22 @@ export class Broker {
 				to: "pre_send_rejected",
 				failure,
 			});
+			await this.#releaseSpawnWorktreeReservation(lifecycleIdentity);
 		} catch {
 			return error("terminal_uncertain", "session.spawn registration reconciliation could not be persisted");
 		}
 		return spawnFailureError(failure);
+	}
+
+	async #releaseSpawnWorktreeReservation(lifecycleIdentity: string): Promise<void> {
+		const reservation = this.#spawnWorktreeReservations.get(lifecycleIdentity);
+		if (!reservation) return;
+		this.#spawnWorktreeReservations.delete(lifecycleIdentity);
+		try {
+			await reservation.release();
+		} catch (error) {
+			logger.warn(`sdk broker: failed to release spawn worktree reservation: ${String(error)}`);
+		}
 	}
 
 	#spawnSubstrateProvider(): SpawnSubstrateProvider {
@@ -3821,12 +3923,18 @@ export class Broker {
 					"Parent spawn worktree cleanup could not be verified; the reserved slot remains unresolved.",
 				);
 			try {
+				if (current.worktree && !releasePreparedWorktreeBackup(worktreePlanFromIntent(current.worktree)))
+					return error(
+						"terminal_uncertain",
+						"Parent spawn worktree ownership proof could not be released; the reserved slot remains unresolved.",
+					);
 				await store.persistTransition(lifecycleIdentity, {
 					claimId: current.claimId,
 					from: "prepared",
 					to: "closed",
 				});
-				if (current.worktree) releasePreparedWorktreeBackup(worktreePlanFromIntent(current.worktree));
+
+				await this.#releaseSpawnWorktreeReservation(lifecycleIdentity);
 			} catch {
 				return error("terminal_uncertain", "Parent spawn pre-launch rejection could not be durably recorded.");
 			}
@@ -3867,11 +3975,19 @@ export class Broker {
 							...(prepared.branch ? { branch: prepared.branch } : {}),
 						};
 					} catch (caught) {
-						if ((caught as { code?: string }).code === "worktree_preparation_timeout")
+						const code = (caught as { code?: string }).code;
+						if (code === "worktree_preparation_timeout")
 							return await settlePreparedRejection(
 								error(
 									"worktree_preparation_timeout",
 									"Worktree preparation exceeded its deadline before the child was launched.",
+								),
+							);
+						if (code === "dependency_preparation_timeout")
+							return await settlePreparedRejection(
+								error(
+									"dependency_preparation_timeout",
+									"Dependency preparation exceeded its deadline before the child was launched.",
 								),
 							);
 						return await settlePreparedRejection(
@@ -3934,8 +4050,7 @@ export class Broker {
 								inheritedContext: {
 									leaseId: admission.parent.lease.id,
 									grantEpoch: admission.parent.lease.epoch,
-									credentialRowId: admission.parent.context.credentialRowId,
-									enableMcpAutoload: admission.parent.context.enableMcpAutoload,
+									...inheritedLaunchPolicy(admission.parent.context),
 								},
 							}
 						: {}),
@@ -3998,7 +4113,16 @@ export class Broker {
 					argv: prep.argv,
 					inheritedEnv: prep.inheritedEnv,
 					env: admission.parent
-						? { ...prep.env, GJC_SPAWNED_BY_SESSION: admission.parent.lease.host.ownerSessionId }
+						? {
+								...prep.env,
+								GJC_SPAWNED_BY_SESSION: admission.parent.lease.host.ownerSessionId,
+								GJC_SPAWNED_BY_STATE_ROOT: admission.parent.lease.host.ownerStateRoot,
+								GJC_PARENT_SDK_ENDPOINT: path.join(
+									admission.parent.lease.host.ownerStateRoot,
+									"sdk",
+									`${admission.parent.lease.host.ownerSessionId}.json`,
+								),
+							}
 						: prep.env,
 				});
 				if (launched.ok) launchedProof = launched.proof;
@@ -4348,24 +4472,26 @@ export class Broker {
 					const { lease, connection, context } = admission.parent;
 					contextInstallationPending = true;
 					lease.assertCurrent(connection);
-					const childContext = {
-						...context,
-						rootSessionId: context.rootSessionId ?? lease.host.ownerSessionId,
-						depth: (context.depth ?? 0) + 1,
-					};
-					const frame = inheritedContextFrame(
-						await getSecureLocalAuthority(this.settings.agentDir),
-						{ childId: prep.childId, leaseId: lease.id, grantEpoch: lease.epoch },
-						childContext,
-					);
+					const authorityKey = await getSecureLocalAuthority(this.settings.agentDir);
+					const binding = { childId: prep.childId, leaseId: lease.id, grantEpoch: lease.epoch };
 					lease.assertCurrent(connection);
 					const installed = await this.#spawnChildExchange({
 						sessionId: prep.childId,
 						pinned: pinnedRegistration,
-						frame: id => ({ ...frame, id }),
+						frameWithCapabilities: (id, _row, capabilities) => {
+							const childContext = inheritedContextForVersion(
+								{
+									...context,
+									rootSessionId: context.rootSessionId ?? lease.host.ownerSessionId,
+									depth: (context.depth ?? 0) + 1,
+								},
+								capabilities.has(INHERITED_CONTEXT_INSTALL_V2) ? 2 : 1,
+							);
+							return { ...inheritedContextFrame(authorityKey, binding, childContext), id };
+						},
 						responseType: "inherited_context_install_result",
 						timeoutMs: 2_000,
-						requiredCapability: "inherited_context_install_v2",
+						requiredCapability: INHERITED_CONTEXT_INSTALL_V2,
 						signal: lease.signal,
 						beforeSend: () => lease.assertCurrent(connection),
 					});
@@ -4432,6 +4558,7 @@ export class Broker {
 				).claim;
 				inFlight.phase = current.state;
 			}
+			if (current.state === "authority_active") await this.#releaseSpawnWorktreeReservation(lifecycleIdentity);
 			if (current.state === "authority_active") {
 				const seed: SeedDeliveryV2 = {
 					version: 2,
@@ -4697,6 +4824,17 @@ export class Broker {
 						current.failure?.message ?? "session.spawn state could not be advanced durably",
 					)
 				: error("spawn_failed", "session.spawn could not be advanced durably");
+		} finally {
+			const state = store.claim(lifecycleIdentity)?.state;
+			if (
+				state === "closed" ||
+				state === "pre_send_rejected" ||
+				state === "authority_active" ||
+				state === "seed_prepared" ||
+				state === "dispatching" ||
+				state === "accepted"
+			)
+				await this.#releaseSpawnWorktreeReservation(lifecycleIdentity);
 		}
 	}
 
@@ -4748,24 +4886,38 @@ export class Broker {
 				// Retain the durable pre-proof state when uncertainty cannot be appended.
 			}
 		};
-		const persistClosed = async (): Promise<boolean> => {
+		const persistClosed = async (provenNoLaunch: boolean): Promise<boolean> => {
 			const current = store.claim(claim.lifecycleIdentity);
 			if (!current) return false;
 			if (current.state === "closed") return true;
 			if (current.authorityRef !== undefined || current.substrateProof !== undefined) return false;
 			if (current.state !== "substrate_starting" && current.state !== "uncertain") return false;
+			// A proven-unlaunched claim may still own a prepared worktree and its preserved
+			// backup. Settle both before closing the claim or releasing its reservation;
+			// retain the claim for recovery when safe settlement is not proven.
+			if (provenNoLaunch && current.worktree) {
+				let settled = false;
+				try {
+					settled = reconcilePreparedWorktree(current);
+				} catch {
+					settled = false;
+				}
+				if (!settled) return false;
+				if (!releasePreparedWorktreeBackup(worktreePlanFromIntent(current.worktree))) return false;
+			}
 			try {
 				await store.persistTransition(current.lifecycleIdentity, {
 					claimId: current.claimId,
 					from: current.state,
 					to: "closed",
 				});
+				await this.#releaseSpawnWorktreeReservation(current.lifecycleIdentity);
 				return true;
 			} catch {
 				return false;
 			}
 		};
-		if (outcome.kind === "absent") return (await persistClosed()) ? "closed" : "uncertain";
+		if (outcome.kind === "absent") return (await persistClosed(true)) ? "closed" : "uncertain";
 		if (outcome.kind === "uncertain") {
 			await persistUncertain("headless");
 			return "uncertain";
@@ -4777,14 +4929,14 @@ export class Broker {
 		} catch {
 			verdict = "mismatch";
 		}
-		if (verdict === "gone") return (await persistClosed()) ? "closed" : "uncertain";
+		if (verdict === "gone") return (await persistClosed(false)) ? "closed" : "uncertain";
 		if (verdict !== "verified") {
 			await persistUncertain(proof.substrateKind);
 			return "uncertain";
 		}
 		try {
 			await provider.close(proof);
-			if ((await provider.verify(proof)) === "gone") return (await persistClosed()) ? "closed" : "uncertain";
+			if ((await provider.verify(proof)) === "gone") return (await persistClosed(false)) ? "closed" : "uncertain";
 		} catch {
 			// Retain uncertainty below.
 		}
@@ -4929,14 +5081,17 @@ export class Broker {
 				// substrate_starting transition, so only prepared proves no effect.
 				if (claim.state === "prepared" && claim.parentRootSessionId !== undefined) {
 					// Preparation runs while the claim is still prepared; reconcile its exact
-					// worktree effect before closing the claim as having had no launch.
+					// worktree effect and release its ownership proof before closing the claim
+					// as having had no launch. A crash before the durable close retries both.
 					if (!reconcilePreparedWorktree(claim)) continue;
+					if (claim.worktree && !releasePreparedWorktreeBackup(worktreePlanFromIntent(claim.worktree))) continue;
 					await store.persistTransition(claim.lifecycleIdentity, {
 						claimId: claim.claimId,
 						from: "prepared",
 						to: "closed",
 					});
-					if (claim.worktree) releasePreparedWorktreeBackup(worktreePlanFromIntent(claim.worktree));
+
+					await this.#releaseSpawnWorktreeReservation(claim.lifecycleIdentity);
 					continue;
 				}
 				if (claim.state === "substrate_starting") {
@@ -5050,11 +5205,33 @@ export class Broker {
 					continue;
 				}
 				if (claim.state === "prepared") {
+					if (claim.worktree) {
+						let settled = false;
+						try {
+							settled = reconcilePreparedWorktree(claim);
+						} catch {
+							settled = false;
+						}
+						if (!settled) {
+							await this.#observeManagedNative(ref.nativeIdentity, "unknown").catch(() => undefined);
+							throw new Error(
+								"fenced managed prepared worktree could not be reconciled during startup reconciliation",
+							);
+						}
+						if (!releasePreparedWorktreeBackup(worktreePlanFromIntent(claim.worktree))) {
+							await this.#observeManagedNative(ref.nativeIdentity, "unknown").catch(() => undefined);
+							throw new Error(
+								"fenced managed prepared worktree ownership proof could not be released during startup reconciliation",
+							);
+						}
+					}
 					await store.persistTransition(ref.nativeIdentity, {
 						claimId: claim.claimId,
 						from: "prepared",
 						to: "closed",
 					});
+
+					await this.#releaseSpawnWorktreeReservation(ref.nativeIdentity);
 					await this.#observeManagedNative(ref.nativeIdentity, "no-effect");
 					continue;
 				}
@@ -5158,7 +5335,13 @@ export class Broker {
 		/** Endpoint identity captured at registration; the exchange refuses to talk to anything else. */
 		pinned: SpawnHostRegistration;
 		/** Request for the exact pinned row; `undefined` refuses the exchange before connecting. */
-		frame: (id: string, row: IndexedSession) => Record<string, unknown> | undefined;
+		frame?: (id: string, row: IndexedSession) => Record<string, unknown> | undefined;
+		/** Request built from the server hello capabilities; `undefined` refuses before sending. */
+		frameWithCapabilities?: (
+			id: string,
+			row: IndexedSession,
+			capabilities: ReadonlySet<string>,
+		) => Record<string, unknown> | undefined;
 		responseType: string;
 		timeoutMs: number;
 		requiredCapability?: string;
@@ -5189,8 +5372,8 @@ export class Broker {
 		const endpoint = await readEndpoint(row);
 		if (!endpoint) return { handedOff: false };
 		const id = randomBytes(16).toString("base64url");
-		const request = input.frame(id, row);
-		if (!request) return { handedOff: false };
+		const request = input.frame?.(id, row);
+		if (input.frame && !request) return { handedOff: false };
 		const settled = Promise.withResolvers<Record<string, unknown> | undefined>();
 		let handedOff = false;
 		let complete = false;
@@ -5217,16 +5400,29 @@ export class Broker {
 				}
 				if (frame.type === "hello") {
 					try {
+						const capabilities = new Set(
+							Array.isArray(frame.capabilities)
+								? frame.capabilities.filter(
+										(capability): capability is string => typeof capability === "string",
+									)
+								: [],
+						);
 						if (
 							input.signal?.aborted ||
-							(input.requiredCapability &&
-								(!Array.isArray(frame.capabilities) || !frame.capabilities.includes(input.requiredCapability)))
+							(input.requiredCapability && !capabilities.has(input.requiredCapability))
 						) {
 							settle(undefined);
 							return;
 						}
+						const outgoing = input.frameWithCapabilities
+							? input.frameWithCapabilities(id, row, capabilities)
+							: request;
+						if (!outgoing) {
+							settle(undefined);
+							return;
+						}
 						input.beforeSend?.();
-						socket?.send(JSON.stringify(request));
+						socket?.send(JSON.stringify(outgoing));
 						handedOff = true;
 					} catch {
 						settle(undefined);
@@ -5539,6 +5735,7 @@ export class Broker {
 				this.#closingSpawnAuthorities.delete(lifecycleIdentity);
 				this.#parentSeedAbortListeners.get(lifecycleIdentity)?.();
 				this.#parentSeedAbortListeners.delete(lifecycleIdentity);
+				await this.#releaseSpawnWorktreeReservation(lifecycleIdentity);
 			}
 		}
 	}
@@ -5648,12 +5845,12 @@ export class Broker {
 		}
 	}
 
-	async #reapSpawnOrphans(): Promise<void> {
-		if (this.#spawnReapInFlight || this.#stopping) return;
+	async #reapSpawnOrphans(): Promise<boolean> {
+		if (this.#spawnReapInFlight || this.#stopping) return false;
 		this.#spawnReapInFlight = true;
 		try {
 			const store = this.#spawnAuthority;
-			if (!store) return;
+			if (!store) return true;
 			const grace = this.settings.masterOrphanGraceMs;
 			let rows: readonly IndexedSession[] | undefined;
 			for (const claim of store.claims()) {
@@ -5702,7 +5899,7 @@ export class Broker {
 					try {
 						await this.index.refresh();
 					} catch {
-						return;
+						return false;
 					}
 					rows = this.index.listSessionIdentities();
 				}
@@ -5767,6 +5964,7 @@ export class Broker {
 					// One authority's reap failure never blocks the remaining scan.
 				}
 			}
+			return true;
 		} finally {
 			this.#spawnReapInFlight = false;
 		}
@@ -6169,7 +6367,10 @@ export class Broker {
 			// A hard restart loses every process-local parent lease. Fence and begin
 			// exact closure of persisted parent-owned accepted authorities before
 			// publishing this successor as healthy; the periodic reaper is too late.
-			await this.#reapSpawnOrphans();
+			if (!(await this.#reapSpawnOrphans()))
+				throw new Error(
+					"SDK broker could not refresh the session index to fence orphaned spawn authorities before publication.",
+				);
 			await this.#reconcileManagedNativeLifetimes();
 			const reconciledRoots = new Set<string>();
 			for (const ref of this.#managedAttempts.values()) {
@@ -6192,6 +6393,7 @@ export class Broker {
 				version: 1,
 				protocolVersion: 3,
 				packageGeneration: this.settings.packageGeneration,
+				sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 				runtime: this.settings.runtime ?? sdkInternalRuntimeImage(),
 				ownerId: this.#owner,
 				pid: process.pid,
@@ -7094,6 +7296,11 @@ export class Broker {
 				if (isBrokerResponse(currentAuthority)) return currentAuthority;
 				if (!sameSessionControlAuthority(authority, currentAuthority))
 					return error("endpoint_stale", "session endpoint changed before control dispatch");
+				if (
+					typeof input.expectedSdkRunToken === "string" &&
+					!client.supportsCapability(TERMINAL_ABORT_EXPECTED_RUN_TOKEN_CAPABILITY)
+				)
+					return error("operator_control_unsupported", "session host does not support token-bound terminal abort");
 				const capabilityField =
 					operation === "session.revise"
 						? BROKER_RUNTIME_REVISE_CAPABILITY_FIELD
@@ -7209,11 +7416,12 @@ export class Broker {
 				lifecycleRequestId: _lifecycleRequestId,
 				abortCapability: _abortCapability,
 				closeCapability: _closeCapability,
+				notificationsOptOut: _notificationsOptOut,
 				...publicSession
 			} = session;
 			const incarnation = endpointIncarnation(session, session.sessionId);
 			const spawnOwner = spawnOwnerForRow(session, spawnOwners);
-			const spawnRelation = spawnRelations?.get(session.sessionId);
+			const spawnRelation = spawnRelationForRow(session, spawnRelations);
 			return {
 				...publicSession,
 				...(incarnation === undefined ? {} : { endpointIncarnation: incarnation }),

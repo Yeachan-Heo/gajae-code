@@ -4,6 +4,7 @@
 import {
 	type AgentTool,
 	type AgentToolContext,
+	type AgentToolResult,
 	type AgentToolUpdateCallback,
 	ToolCallBlockedError,
 } from "@gajae-code/agent-core";
@@ -175,7 +176,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		}
 
 		// Execute the actual tool
-		let result: { content: any; details?: TDetails };
+		let result: AgentToolResult<TDetails>;
 		let executionError: Error | undefined;
 		const mediatesToolResult = this.runner.hasToolResultMediation(this.tool.name);
 		const deliversToolResult = this.runner.hasHandlers("tool_result");
@@ -247,7 +248,11 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						? markDesignedError(mediatedError)
 						: mediatedError;
 				}
-				return { content: modifiedContent, details: modifiedDetails };
+				return {
+					content: modifiedContent,
+					details: modifiedDetails,
+					...(result.providerMetadata && !result.isError ? { providerMetadata: result.providerMetadata } : {}),
+				};
 			}
 		}
 

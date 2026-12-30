@@ -1,7 +1,13 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { type InheritedContext, isInheritedContext } from "../inherited-context";
+import {
+	INHERITED_CONTEXT_INSTALL_V1,
+	INHERITED_CONTEXT_INSTALL_V2,
+	type InheritedContext,
+	inheritedContextForVersion,
+	isInheritedContext,
+} from "../inherited-context";
 import { readEndpoint, type SessionEndpoint } from "./master-capability";
 import { type IndexedSession, isSessionAuthorityEligible, type SessionIndex } from "./session-index";
 
@@ -12,6 +18,8 @@ export interface ParentCapabilityChallenge {
 	capability: unknown;
 	cwd: unknown;
 	contextRequired?: unknown;
+	/** Negotiated inherited-context wire version requested by the live verifier. */
+	contextVersion?: unknown;
 }
 
 export interface ParentCapabilityAnswer {
@@ -105,6 +113,7 @@ class ParentCapabilityGrantImpl implements ParentCapabilityGrant {
 			this.#revoked ||
 			input.ownerSessionId !== this.#ownerSessionId ||
 			input.epoch !== this.epoch ||
+			(input.contextVersion !== undefined && input.contextVersion !== 1 && input.contextVersion !== 2) ||
 			typeof input.nonce !== "string" ||
 			!OPAQUE.test(input.nonce) ||
 			typeof input.capability !== "string" ||
@@ -127,7 +136,12 @@ class ParentCapabilityGrantImpl implements ParentCapabilityGrant {
 				// parent-context callback awaits; never return success after it.
 				if (!this.#isCurrent()) this.revoke();
 				if (this.#revoked || !isInheritedContext(context)) return denied;
-				return { ok: true, nonce: input.nonce, epoch: this.epoch, context };
+				return {
+					ok: true,
+					nonce: input.nonce,
+					epoch: this.epoch,
+					context: inheritedContextForVersion(context, input.contextVersion === 2 ? 2 : 1),
+				};
 			}
 			return { ok: true, nonce: input.nonce, epoch: this.epoch };
 		} catch {
@@ -185,7 +199,13 @@ async function challengeHost(
 						return;
 					}
 					sent = true;
-					socket?.send(JSON.stringify({ type: "hello", protocolVersion: 3, capabilities: [] }));
+					socket?.send(
+						JSON.stringify({
+							type: "hello",
+							protocolVersion: 3,
+							capabilities: [INHERITED_CONTEXT_INSTALL_V1, INHERITED_CONTEXT_INSTALL_V2],
+						}),
+					);
 					socket?.send(JSON.stringify({ type: "parent_capability_verify", id: input.nonce, ...input }));
 				} else if (sent && frame.type === "parent_capability_verify_result") {
 					result.resolve(

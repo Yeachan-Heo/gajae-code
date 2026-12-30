@@ -6,6 +6,7 @@ import type { AsyncJobAdmission, AsyncJobManager } from "../async/job-manager";
 import { type SessionInfo, SessionManager } from "../session/session-manager";
 import type { SubsessionParentConnection } from "./lifecycle/parent-connection";
 import type { CreateAgentSessionOptions } from "./session";
+import { readSessionMetadata } from "./session-readonly/metadata";
 import {
 	cloneSpawnRelation,
 	isSpawnRelationV1,
@@ -89,7 +90,8 @@ export interface SubsessionChild {
 	readonly transcriptRef: string;
 	readonly initialTurn: SubsessionTurn;
 	readonly relation?: SpawnRelationV1;
-	prompt(text: string, clientRef: string): Promise<SubsessionTurn>;
+	/** `expectedTurn` null fences fresh admission to an idle child. */
+	prompt(text: string, clientRef: string, expectedTurn?: SubsessionTurn | null): Promise<SubsessionTurn>;
 	steer(text: string, clientRef: string, expected: SubsessionTurn): Promise<"queued" | "acknowledged">;
 	result(turn: SubsessionTurn): Promise<TurnResultPage>;
 	read(input: { cursor?: string; limit: number; maxBytes: number }): Promise<SubsessionTranscriptPage>;
@@ -200,6 +202,8 @@ export class SubsessionService {
 	readonly #children = new Map<string, ChildRecord>();
 	readonly #retained = new Map<string, RetainedSubsessionSummary>();
 	readonly #linkIds = new Set<string>();
+	#retainedLoadStart = 0;
+	#publishedRetainedLoadStart = 0;
 	readonly #rosterListeners = new Set<() => void>();
 	readonly #spawns = new Map<
 		string,
@@ -373,13 +377,20 @@ export class SubsessionService {
 		return this.spawn(existing.request, signal);
 	}
 
-	prompt(handle: string, prompt: string, requestKey: string): Promise<SubsessionTurn> {
+	prompt(
+		handle: string,
+		prompt: string,
+		requestKey: string,
+		expectedTurn?: SubsessionTurn | null,
+	): Promise<SubsessionTurn> {
 		this.#assertOpen();
 		const record = this.#owned(handle);
 		if (record.hostState !== "open") throw new SubsessionError("closed", "The child is not open for prompts.");
 		text(prompt, 1_000_000, "prompt");
 		text(requestKey, 256, "requestKey");
-		const binding = digest(prompt);
+		const expected =
+			expectedTurn === undefined || expectedTurn === null ? expectedTurn : this.#turn(record, expectedTurn);
+		const binding = digest({ prompt, ...(expected === undefined ? {} : { expectedTurn: expected }) });
 		const existing = record.prompts.get(requestKey);
 		if (existing) {
 			if (existing.digest !== binding)
@@ -394,7 +405,7 @@ export class SubsessionService {
 			if (record.hostState !== "open") throw new SubsessionError("closed", "The child is not open for prompts.");
 			const admission = this.#jobs?.manager.reserveCapacity();
 			try {
-				const turn = copyTurn(await record.child.prompt(prompt, clientRef));
+				const turn = copyTurn(await record.child.prompt(prompt, clientRef, expected));
 				if (turn.clientRef !== clientRef)
 					throw new SubsessionError("unavailable", "The child returned a mismatched prompt reference.");
 				record.turns.set(turn.clientRef, turn);
@@ -637,6 +648,7 @@ export class SubsessionService {
 	 */
 	async loadRetainedChildren(): Promise<readonly RetainedSubsessionSummary[]> {
 		if (this.#disposed) return this.retainedRoster();
+		const start = ++this.#retainedLoadStart;
 		const brokerEntries = new Map<string, { relation: SpawnRelationV1; closeState?: unknown }>();
 		if (typeof this.#connection.relations === "function") {
 			try {
@@ -663,14 +675,34 @@ export class SubsessionService {
 			.sort((left, right) => right.relation.createdAt - left.relation.createdAt)
 			.slice(0, MAX_RETAINED_SPAWN_RELATIONS)
 			.sort((left, right) => left.relation.createdAt - right.relation.createdAt);
+		const scopedInventories = new Map<string, Promise<readonly SessionInfo[]>>();
+		const scopedInventory = (cwd: string): Promise<readonly SessionInfo[]> => {
+			const key = path.resolve(cwd);
+			let inventory = scopedInventories.get(key);
+			if (!inventory) {
+				inventory = SessionManager.listManagedForResumePickerReadOnly(cwd, this.#agentDir, undefined, [], {
+					retainedHeadersOnly: true,
+				}).catch(() => []);
+				scopedInventories.set(key, inventory);
+			}
+			return inventory;
+		};
+		const readEffectiveCwd = createEffectiveCwdReader();
+		for (const { relation } of selected) scopedInventory(relation.workspace.cwd);
 		let agentInventory: Promise<readonly SessionInfo[]> | undefined;
 		const findRetainedSessionFile = async (relation: SpawnRelationV1): Promise<string | undefined> => {
-			const scoped = await this.#findRetainedSessionFile(relation);
+			const scoped = await selectRetainedTranscriptPath(
+				await scopedInventory(relation.workspace.cwd),
+				relation,
+				readEffectiveCwd,
+			);
 			if (scoped) return scoped;
 			// Worktree children keep their transcript in the agent-scoped managed root even
 			// after the worktree directory is moved or removed, so resolve by stable ID.
-			agentInventory ??= SessionManager.listAll(undefined, this.#agentDir).catch(() => []);
-			return selectRetainedTranscriptPath(await agentInventory, relation);
+			agentInventory ??= SessionManager.listAll(undefined, this.#agentDir, {
+				retainedHeadersOnly: true,
+			}).catch(() => []);
+			return selectRetainedTranscriptPath(await agentInventory, relation, readEffectiveCwd);
 		};
 		const next = new Map<string, RetainedSubsessionSummary>();
 		const liveChildren = new Map(
@@ -695,16 +727,23 @@ export class SubsessionService {
 				...(sessionFile === undefined ? {} : { sessionFile }),
 			});
 		}
-		this.#retained.clear();
-		for (const [sessionId, record] of next) this.#retained.set(sessionId, record);
-		this.#emitRosterChange();
+		if (this.#disposed) return this.retainedRoster();
+		if (start > this.#publishedRetainedLoadStart) {
+			this.#retained.clear();
+			for (const [sessionId, record] of next) this.#retained.set(sessionId, record);
+			this.#publishedRetainedLoadStart = start;
+			this.#emitRosterChange();
+		}
 		return this.retainedRoster();
 	}
 
 	#recordParentLink(relation: SpawnRelationV1): void {
 		const manager = this.#sessionManager;
 		if (!manager) return;
-		if (this.#linkIds.size === 0) {
+		if (!this.#linkIds.has(relation.relationId)) {
+			// A near-limit append can retain its entry in memory while throwing before the
+			// relation reaches #linkIds. Rescanning whenever the relation is unknown keeps a
+			// retry from appending the same subsession_link twice.
 			for (const known of readSubsessionLinks(manager.getEntries())) this.#linkIds.add(known.relationId);
 		}
 		if (this.#linkIds.has(relation.relationId)) return;
@@ -713,18 +752,6 @@ export class SubsessionService {
 			this.#linkIds.add(relation.relationId);
 		} catch {
 			// Reconciliation remains retryable when a transient append is unavailable.
-		}
-	}
-
-	async #findRetainedSessionFile(relation: SpawnRelationV1): Promise<string | undefined> {
-		try {
-			const sessions = await SessionManager.listManagedForResumePickerReadOnly(
-				relation.workspace.cwd,
-				this.#agentDir,
-			);
-			return selectRetainedTranscriptPath(sessions, relation);
-		} catch {
-			return undefined;
 		}
 	}
 
@@ -893,20 +920,48 @@ function relationWorkspaceMatches(cwd: string, relation: SpawnRelationV1): boole
 	return locators.some(locator => equivalentLocator(cwd, locator));
 }
 
-function selectRetainedTranscriptPath(sessions: readonly SessionInfo[], relation: SpawnRelationV1): string | undefined {
+type EffectiveCwdReader = (filePath: string) => Promise<string | undefined>;
+
+function createEffectiveCwdReader(): EffectiveCwdReader {
+	const cache = new Map<string, Promise<string | undefined>>();
+	return filePath => {
+		let pending = cache.get(filePath);
+		if (!pending) {
+			pending = readSessionMetadata([filePath]).then(
+				rows => (rows.length === 1 ? rows[0]!.cwd : undefined),
+				() => undefined,
+			);
+			cache.set(filePath, pending);
+		}
+		return pending;
+	};
+}
+
+async function selectRetainedTranscriptPath(
+	sessions: readonly SessionInfo[],
+	relation: SpawnRelationV1,
+	readEffectiveCwd: EffectiveCwdReader,
+): Promise<string | undefined> {
 	const candidates = sessions.filter(session => session.id === relation.childSessionId);
 	if (candidates.length === 0) return undefined;
 	if (candidates.length === 1) {
 		const only = candidates[0]!;
-		if (only.spawnProvenance !== undefined && !relationProvenanceMatches(only.spawnProvenance, relation))
-			return undefined;
-		return only.path;
+		if (only.spawnProvenance !== undefined) {
+			return relationProvenanceMatches(only.spawnProvenance, relation) ? only.path : undefined;
+		}
+		const cwd = await readEffectiveCwd(only.path);
+		return cwd !== undefined && relationWorkspaceMatches(cwd, relation) ? only.path : undefined;
 	}
 	const proven = candidates.filter(session => relationProvenanceMatches(session.spawnProvenance, relation));
 	if (proven.length > 0) return proven.length === 1 ? proven[0]!.path : undefined;
 	const unproven = candidates.filter(session => session.spawnProvenance === undefined);
-	const workspaceMatches = unproven.filter(session => relationWorkspaceMatches(session.cwd, relation));
-	return workspaceMatches.length === 1 ? workspaceMatches[0]!.path : undefined;
+	const workspaceMatches: string[] = [];
+	for (const candidate of unproven) {
+		const cwd = await readEffectiveCwd(candidate.path);
+		if (cwd === undefined) continue;
+		if (relationWorkspaceMatches(cwd, relation)) workspaceMatches.push(candidate.path);
+	}
+	return workspaceMatches.length === 1 ? workspaceMatches[0] : undefined;
 }
 
 /** Resolve durable parent transcript links against the read-only managed transcript inventory. */
@@ -916,16 +971,21 @@ export async function resolveRetainedTranscriptLinks(
 ): Promise<readonly RetainedSubsessionSummary[]> {
 	const links = readSubsessionLinks(entries);
 	if (links.length === 0) return [];
-	const inventory = await SessionManager.listAll(undefined, agentDir).catch(() => []);
-	return links.map(relation => {
-		const sessionFile = selectRetainedTranscriptPath(inventory, relation);
-		return {
+	const inventory = await SessionManager.listAll(undefined, agentDir, {
+		retainedHeadersOnly: true,
+	}).catch(() => []);
+	const readEffectiveCwd = createEffectiveCwdReader();
+	const resolved: RetainedSubsessionSummary[] = [];
+	for (const relation of links) {
+		const sessionFile = await selectRetainedTranscriptPath(inventory, relation, readEffectiveCwd);
+		resolved.push({
 			sessionId: relation.childSessionId,
 			label: relation.label ?? "Hosted session",
 			cwd: relation.workspace.cwd,
 			hostState: sessionFile ? "offline" : "unavailable",
 			relation,
 			...(sessionFile === undefined ? {} : { sessionFile }),
-		};
-	});
+		});
+	}
+	return resolved;
 }

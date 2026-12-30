@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import path from "node:path";
 import { SessionIndex, type SessionIndexEvent, sessionIndexChecksum } from "../src/sdk/broker/session-index";
@@ -20,8 +20,15 @@ function legacyRow(dir: string, indexSeq: number): string {
 	return `${JSON.stringify({ ...row, checksum })}\n`;
 }
 
+const fixtureDirs: string[] = [];
+
+afterEach(async () => {
+	for (const dir of fixtureDirs.splice(0)) await fs.rm(dir, { recursive: true, force: true });
+});
+
 async function fixture(prefix: string) {
 	const dir = await fs.mkdtemp(path.join(process.env.TMPDIR ?? "/tmp", prefix));
+	fixtureDirs.push(dir);
 	const sessionsDir = path.join(dir, "sdk", "sessions");
 	await fs.mkdir(sessionsDir, { recursive: true });
 	return {

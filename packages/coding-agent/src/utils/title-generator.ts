@@ -189,7 +189,13 @@ function getTitleModel(
 	const availableModels = registry.getAvailable(credentialSessionId);
 	if (availableModels.length === 0) return undefined;
 
-	const titleModel = resolveRoleSelection(["default"], settings, availableModels, registry)?.model;
+	const titleModel = resolveRoleSelection(
+		["default"],
+		settings,
+		availableModels,
+		registry,
+		credentialSessionId,
+	)?.model;
 	if (titleModel) return titleModel;
 
 	if (currentModel) return currentModel;

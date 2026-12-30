@@ -103,12 +103,26 @@ export interface ProcessStderrEpipeClassifier {
 
 export function createProcessStdoutEpipeClassifier(): ProcessStdoutEpipeClassifier {
 	const directProcessStdoutWriteErrors = new WeakSet<object>();
-	const initialStdoutIdentity = isUsableFileDescriptor(process.stdout.fd)
-		? fileIdentity(process.stdout.fd)
-		: undefined;
+	let initialStdoutIdentityResolved = false;
+	let initialStdoutIdentity: FileIdentity | undefined;
+
+	const getInitialStdoutIdentity = (): FileIdentity | undefined => {
+		if (!initialStdoutIdentityResolved) {
+			initialStdoutIdentityResolved = true;
+			let stdoutFd: unknown;
+			try {
+				stdoutFd = process.stdout.fd;
+			} catch {
+				stdoutFd = undefined;
+			}
+			initialStdoutIdentity = isUsableFileDescriptor(stdoutFd) ? fileIdentity(stdoutFd) : undefined;
+		}
+		return initialStdoutIdentity;
+	};
 
 	const hasCurrentStdoutIdentity = (fd: number): boolean => {
-		if (!initialStdoutIdentity) return false;
+		const initialIdentity = getInitialStdoutIdentity();
+		if (!initialIdentity) return false;
 		let stdoutFd: number;
 		try {
 			stdoutFd = process.stdout.fd;
@@ -119,7 +133,7 @@ export function createProcessStdoutEpipeClassifier(): ProcessStdoutEpipeClassifi
 		const currentStdoutIdentity = fileIdentity(stdoutFd);
 		const errorFdIdentity = fileIdentity(fd);
 		if (!currentStdoutIdentity || !errorFdIdentity) return false;
-		if (!sameFileIdentity(currentStdoutIdentity, initialStdoutIdentity)) return false;
+		if (!sameFileIdentity(currentStdoutIdentity, initialIdentity)) return false;
 		return fd === stdoutFd || sameFileIdentity(errorFdIdentity, currentStdoutIdentity);
 	};
 

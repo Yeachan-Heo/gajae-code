@@ -55,7 +55,7 @@ async function loadAgentsFromDir(dir: string, source: AgentSource): Promise<Agen
 /**
  * Discover agents from filesystem and merge with bundled agents.
  *
- * Precedence (highest wins): .gjc project, .gjc user, GJC plugins, then bundled
+ * Precedence (highest wins): local project/user definitions, bundled agents, then plugins.
  *
  * Under a confined session root there are no project agents: an agent file there is
  * model-writable text that would become a child session's system prompt and tool grant.
@@ -114,21 +114,17 @@ export async function discoverAgents(
 		if (a.scope === b.scope) return 0;
 		return a.scope === "project" ? -1 : 1;
 	});
-	for (const plugin of sortedPluginRoots) {
-		const agentsDir = path.join(plugin.path, "agents");
-		orderedDirs.push({ dir: agentsDir, source: plugin.scope === "project" ? "project" : "user" });
-	}
-
+	const [localAgents, pluginAgents] = await Promise.all([
+		Promise.all(orderedDirs.map(({ dir, source }) => loadAgentsFromDir(dir, source))),
+		Promise.all(
+			sortedPluginRoots.map(plugin =>
+				loadAgentsFromDir(path.join(plugin.path, "agents"), plugin.scope === "project" ? "project" : "user"),
+			),
+		),
+	]);
+	// Bundled roles must win over marketplace agents with the same name.
 	const seen = new Set<string>();
-	const loadedAgents = (await Promise.all(orderedDirs.map(({ dir, source }) => loadAgentsFromDir(dir, source))))
-		.flat()
-		.filter(agent => {
-			if (seen.has(agent.name)) return false;
-			seen.add(agent.name);
-			return true;
-		});
-
-	const bundledAgents = loadBundledAgents().filter(agent => {
+	const agents = [...localAgents.flat(), ...loadBundledAgents(), ...pluginAgents.flat()].filter(agent => {
 		if (seen.has(agent.name)) return false;
 		seen.add(agent.name);
 		return true;
@@ -136,7 +132,7 @@ export async function discoverAgents(
 
 	const projectAgentsDir = projectDirs.length > 0 ? projectDirs[0].path : null;
 
-	return { agents: [...loadedAgents, ...bundledAgents], projectAgentsDir };
+	return { agents, projectAgentsDir };
 }
 
 /**

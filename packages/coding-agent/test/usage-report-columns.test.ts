@@ -276,6 +276,7 @@ describe("usage text rows", () => {
 							retainUntil: NOW + 3_600_000,
 							freshness: "fresh",
 						}),
+						getUsageAccessDenial: () => undefined,
 						getSessionCredentialRowId: () => 51,
 						getSelectedOAuthCredentialRowId: () => 51,
 						getPreferredOAuthCredentialRowId: () => undefined,

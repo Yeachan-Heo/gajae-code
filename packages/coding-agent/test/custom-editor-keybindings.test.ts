@@ -29,6 +29,10 @@ function createEditor() {
 	return new CustomEditor(defaultEditorTheme);
 }
 
+async function flushMicrotasks(turns = 8): Promise<void> {
+	for (let i = 0; i < turns; i++) await Promise.resolve();
+}
+
 afterEach(() => {
 	vi.useRealTimers();
 	setKittyProtocolActive(false);
@@ -569,5 +573,151 @@ describe("CustomEditor bracketed paste interception", () => {
 		pasteDecision.resolve(false);
 		await Bun.sleep(0);
 		expect(editor.getText()).toBe("before ");
+	});
+
+	it("pauses the paste watchdog while waitForChoice waits past 5s and commits afterward", async () => {
+		vi.useFakeTimers();
+		const editor = createEditor();
+		const choice = Promise.withResolvers<string>();
+		const onPastePendingInputCleared = vi.fn();
+		let pasteSignal: AbortSignal | undefined;
+		const startChoice = vi.fn(() => choice.promise);
+		editor.onPasteText = vi.fn(async (_text, context) => {
+			pasteSignal = context.signal;
+			const selection = await context.waitForChoice(startChoice);
+			if (selection !== "attach") return false;
+			return context.commit(() => {
+				editor.insertText("attached ");
+				return true;
+			});
+		});
+		editor.onPastePendingInputCleared = onPastePendingInputCleared;
+
+		editor.handleInput("before ");
+		editor.handleInput("\x1b[200~middle \x1b[201~");
+		editor.handleInput("after");
+
+		expect(startChoice).toHaveBeenCalledTimes(1);
+		vi.advanceTimersByTime(30_000);
+		expect(pasteSignal?.aborted).toBe(false);
+		expect(onPastePendingInputCleared).not.toHaveBeenCalled();
+		expect(editor.getText()).toBe("before ");
+
+		choice.resolve("attach");
+		await flushMicrotasks();
+
+		expect(editor.getText()).toBe("before attached after");
+		expect(onPastePendingInputCleared).not.toHaveBeenCalled();
+	});
+
+	it.each(["resolved", "thrown"])("restores the watchdog after a %s selector", async result => {
+		vi.useFakeTimers();
+		const editor = createEditor();
+		const choice = Promise.withResolvers<void>();
+		const resumed = Promise.withResolvers<void>();
+		const work = Promise.withResolvers<boolean>();
+		const cleared = vi.fn();
+		editor.onPastePendingInputCleared = cleared;
+		editor.onPasteText = async (_, context) => {
+			try {
+				await context.waitForChoice(() => {
+					if (result === "thrown") throw new Error("selector failed");
+					return choice.promise;
+				});
+			} catch (error) {
+				expect(error).toMatchObject({ message: "selector failed" });
+			}
+			resumed.resolve();
+			return work.promise;
+		};
+		editor.handleInput("\x1b[200~middle \x1b[201~");
+		editor.handleInput("after");
+		if (result === "resolved") vi.advanceTimersByTime(10000);
+		choice.resolve();
+		await resumed.promise;
+		vi.advanceTimersByTime(4999);
+		expect(cleared).not.toHaveBeenCalled();
+		vi.advanceTimersByTime(1);
+		expect(cleared).toHaveBeenCalledWith("timeout", 1);
+		expect(editor.getText()).toBe("middle after");
+		work.resolve(true);
+	});
+
+	it("ignores a late choice result after cancellation and keeps a replacement paste paused", async () => {
+		vi.useFakeTimers();
+		const editor = createEditor();
+		const firstChoice = Promise.withResolvers<boolean>();
+		const secondChoice = Promise.withResolvers<boolean>();
+		let firstSignal: AbortSignal | undefined;
+		let secondSignal: AbortSignal | undefined;
+		let firstCommitted = false;
+		editor.onPasteText = vi.fn(async (text, context) => {
+			if (text === "first ") {
+				firstSignal = context.signal;
+				await context.waitForChoice(() => firstChoice.promise);
+				return context.commit(() => {
+					firstCommitted = true;
+					return true;
+				});
+			}
+			secondSignal = context.signal;
+			await context.waitForChoice(() => secondChoice.promise);
+			return context.commit(() => true);
+		});
+
+		editor.handleInput("before ");
+		editor.handleInput("\x1b[200~first \x1b[201~");
+		vi.advanceTimersByTime(10_000);
+		expect(firstSignal?.aborted).toBe(false);
+
+		const queued = Array.from({ length: 65 }, (_, index) => `q${index} `);
+		for (const input of queued) editor.handleInput(input);
+		expect(firstSignal?.aborted).toBe(true);
+		expect(editor.getText()).toBe(`before first ${queued.join("")}`);
+
+		editor.handleInput("\x1b[200~second \x1b[201~");
+		vi.advanceTimersByTime(10_000);
+		expect(secondSignal?.aborted).toBe(false);
+
+		firstChoice.resolve(true);
+		await flushMicrotasks();
+		expect(firstCommitted).toBe(false);
+		expect(secondSignal?.aborted).toBe(false);
+
+		vi.advanceTimersByTime(10_000);
+		expect(secondSignal?.aborted).toBe(false);
+		secondChoice.resolve(true);
+		await flushMicrotasks();
+		expect(editor.getText()).toBe(`before first ${queued.join("")}`);
+	});
+
+	it("does not re-arm the watchdog when a pending choice resolves after dispose", async () => {
+		vi.useFakeTimers();
+		const editor = createEditor();
+		const choice = Promise.withResolvers<boolean>();
+		const onPastePendingInputCleared = vi.fn();
+		let pasteSignal: AbortSignal | undefined;
+		let committed = false;
+		editor.onPasteText = vi.fn(async (_text, context) => {
+			pasteSignal = context.signal;
+			await context.waitForChoice(() => choice.promise);
+			return context.commit(() => {
+				committed = true;
+				return true;
+			});
+		});
+		editor.onPastePendingInputCleared = onPastePendingInputCleared;
+
+		editor.handleInput("\x1b[200~middle \x1b[201~");
+		vi.advanceTimersByTime(10_000);
+		expect(pasteSignal?.aborted).toBe(false);
+		editor.dispose();
+		expect(pasteSignal?.aborted).toBe(true);
+
+		choice.resolve(true);
+		await flushMicrotasks();
+		vi.advanceTimersByTime(10_000);
+		expect(committed).toBe(false);
+		expect(onPastePendingInputCleared).not.toHaveBeenCalled();
 	});
 });

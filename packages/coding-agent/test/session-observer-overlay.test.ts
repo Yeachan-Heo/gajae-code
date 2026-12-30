@@ -4,17 +4,17 @@ import * as fs from "node:fs";
 import * as fsAsync from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { ImageProtocol, setTerminalImageProtocol, TERMINAL } from "@gajae-code/tui";
+import { Settings } from "../src/config/settings";
 import {
 	__sessionObserverProjectionCounters,
-	entriesFromMessages,
 	SessionObserverOverlayComponent,
 } from "../src/modes/components/session-observer-overlay";
-import {
-	__transcriptViewerPerfCounters,
-	TranscriptViewerOverlay,
-} from "../src/modes/components/transcript-viewer-overlay";
+import { ToolExecutionComponent } from "../src/modes/components/tool-execution";
+import { __transcriptViewerPerfCounters } from "../src/modes/components/transcript-viewer-overlay";
 import { type ObservableSession, SessionObserverRegistry } from "../src/modes/session-observer-registry";
-import { initTheme } from "../src/modes/theme/theme";
+import { initTheme, theme } from "../src/modes/theme/theme";
+import { SessionManager } from "../src/session/session-manager";
 import {
 	type AgentProgress,
 	type SubagentLifecyclePayload,
@@ -24,7 +24,10 @@ import {
 } from "../src/task/types";
 import { EventBus } from "../src/utils/event-bus";
 
-beforeAll(() => initTheme());
+beforeAll(async () => {
+	initTheme();
+	await Settings.init({ inMemory: true });
+});
 
 function registry(session: ObservableSession): SessionObserverRegistry {
 	return {
@@ -45,8 +48,8 @@ function record(id: string, text: string): string {
 	});
 }
 
-function messageRecord(id: string, message: unknown): string {
-	return JSON.stringify({ type: "message", id, parentId: null, timestamp: new Date().toISOString(), message });
+function messageRecord(id: string, message: unknown, parentId: string | null = null): string {
+	return JSON.stringify({ type: "message", id, parentId, timestamp: new Date().toISOString(), message });
 }
 
 function rendered(overlay: SessionObserverOverlayComponent): string {
@@ -102,14 +105,6 @@ function modelChangeRecord(model: string): string {
 		role: "default",
 		timestamp: new Date().toISOString(),
 	});
-}
-
-function parsedMessages(records: string): Parameters<typeof entriesFromMessages>[0] {
-	return records
-		.trim()
-		.split("\n")
-		.map(line => JSON.parse(line))
-		.filter(entry => entry.type === "message");
 }
 
 describe("SessionObserverOverlayComponent source snapshots", () => {
@@ -559,7 +554,7 @@ describe("SessionObserverOverlayComponent incremental projection", () => {
 			const output = rendered(overlay);
 			expect(output).toContain("considering");
 			expect(output).toContain("answer");
-			expect(output).toContain("read");
+			expect(output).not.toContain("[read]");
 			expect(__sessionObserverProjectionCounters.snapshot()).toMatchObject({
 				projectionFullRuns: 0,
 				projectionIncrementalRuns: 1,
@@ -594,33 +589,363 @@ describe("SessionObserverOverlayComponent incremental projection", () => {
 			overlay.refreshFromRegistry();
 			const actual = overlay.render(80).join("\n");
 			const layout = __transcriptViewerPerfCounters.snapshot();
-			const eagerEntries = entriesFromMessages(parsedMessages(`${initial}${results}`));
-			const eagerOverlay = new TranscriptViewerOverlay({
-				title: "Session Observer",
-				getEntries: () => eagerEntries,
-				onClose: () => {},
-				enterExpands: true,
-				initialSelection: "latest",
-				followTail: true,
-				maxExpandedLines: 100,
-				getHeaderLines: () => ["Observed [active] · test-model"],
-				footerControls: "j/k:select  Enter:expand  [/]:sessions  s:sessions  Esc:main",
-			});
-			const eager = eagerOverlay.render(80).join("\n");
+			const projection = __sessionObserverProjectionCounters.snapshot();
+			const eager = observer(file).render(80).join("\n");
 			expect(actual).toBe(eager);
-			expect(actual).toContain("first result");
-			expect(actual).toContain("second result");
-			expect(__sessionObserverProjectionCounters.snapshot()).toMatchObject({
+			expect(Bun.stripANSI(actual)).toContain("Read (2)");
+			expect(Bun.stripANSI(actual)).toContain("one");
+			expect(Bun.stripANSI(actual)).toContain("two");
+			expect(projection).toMatchObject({
 				projectionFullRuns: 0,
 				projectionIncrementalRuns: 1,
 				resultPatchCount: 2,
 			});
 			expect(layout.layoutCacheHits).toBeGreaterThan(0);
-			expect(layout.layoutCacheMisses).toBe(2);
+			expect(layout.layoutCacheMisses).toBe(1);
 		} finally {
 			__sessionObserverProjectionCounters.disable();
 			__transcriptViewerPerfCounters.disable();
 			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("invalidates rich rows when an assistant component repaints after async image conversion", async () => {
+		const dir = await fsAsync.mkdtemp(path.join(os.tmpdir(), "observer-rich-repaint-"));
+		const originalImageProtocol = TERMINAL.imageProtocol;
+		try {
+			const webpBase64 = Buffer.from(
+				await Bun.file(path.join(import.meta.dir, "../../../assets/tool-image-fixture.webp")).arrayBuffer(),
+			).toBase64();
+			setTerminalImageProtocol(ImageProtocol.Kitty);
+			const file = path.join(dir, "session.jsonl");
+			const records = [
+				assistantRecord("assistant-image", [
+					{ type: "text", text: "Attached image" },
+					{ type: "toolCall", id: "read-image", name: "read", arguments: { path: "fixture.webp" } },
+				]),
+				messageRecord("result-image", {
+					role: "toolResult",
+					toolCallId: "read-image",
+					toolName: "read",
+					content: [{ type: "image", data: webpBase64, mimeType: "image/webp" }],
+					isError: false,
+					timestamp: Date.now(),
+				}),
+			];
+			await Bun.write(file, source("observed", `${records.join("\n")}\n`));
+
+			const repainted = Promise.withResolvers<"repainted">();
+			const timeout = Promise.withResolvers<"timeout">();
+			const timer = setTimeout(() => timeout.resolve("timeout"), 1_000);
+			timer.unref?.();
+			const overlay = new SessionObserverOverlayComponent(
+				registry({
+					id: "observed",
+					kind: "subagent",
+					label: "Observed",
+					status: "active",
+					sessionFile: file,
+					order: 1,
+					lastUpdate: 1,
+				}),
+				() => {},
+				["ctrl+s"],
+				{
+					requestRender: () => repainted.resolve("repainted"),
+					render: {
+						cwd: "/repo",
+						showImages: true,
+						ui: { requestRender: () => {}, requestLayoutRender: () => {} },
+					},
+				},
+			);
+			try {
+				const before = overlay.renderEmbedded(100, 1_000).lines.join("\n");
+				expect(Bun.stripANSI(before)).toContain("Attached image");
+				expect(Bun.stripANSI(before)).toContain("[Image: image/webp]");
+				expect(await Promise.race([repainted.promise, timeout.promise])).toBe("repainted");
+				const after = overlay.renderEmbedded(100, 1_000).lines.join("\n");
+				expect(after).toContain("\x1b_G");
+				expect(Bun.stripANSI(after)).not.toContain("[Image: image/webp]");
+				expect(Bun.stripANSI(after)).toContain("Attached image");
+			} finally {
+				clearTimeout(timer);
+				overlay.dispose();
+			}
+		} finally {
+			setTerminalImageProtocol(originalImageProtocol);
+			await fsAsync.rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("invalidates assistant layouts when PNG read images are appended incrementally", async () => {
+		const dir = await fsAsync.mkdtemp(path.join(os.tmpdir(), "observer-png-append-"));
+		const originalImageProtocol = TERMINAL.imageProtocol;
+		try {
+			const pngBase64 =
+				"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+			setTerminalImageProtocol(null);
+			const file = path.join(dir, "session.jsonl");
+			await Bun.write(
+				file,
+				source(
+					"observed",
+					`${assistantRecord("assistant-png", [
+						{ type: "text", text: "Attached PNG" },
+						{ type: "toolCall", id: "read-png", name: "read", arguments: { path: "image.png" } },
+					])}\n`,
+				),
+			);
+			const overlay = new SessionObserverOverlayComponent(
+				registry({
+					id: "observed",
+					kind: "subagent",
+					label: "Observed",
+					status: "active",
+					sessionFile: file,
+					order: 1,
+					lastUpdate: 1,
+				}),
+				() => {},
+				["ctrl+s"],
+				{
+					render: {
+						cwd: "/repo",
+						showImages: true,
+						ui: { requestRender: () => {}, requestLayoutRender: () => {} },
+					},
+				},
+			);
+			try {
+				const before = overlay.renderEmbedded(100, 1_000).lines.join("\n");
+				expect(Bun.stripANSI(before)).toContain("Attached PNG");
+				expect(Bun.stripANSI(before)).not.toContain("[Image: image/png]");
+				await fsAsync.appendFile(
+					file,
+					`${messageRecord("result-png", {
+						role: "toolResult",
+						toolCallId: "read-png",
+						toolName: "read",
+						content: [{ type: "image", data: pngBase64, mimeType: "image/png" }],
+						isError: false,
+						timestamp: Date.now(),
+					})}\n`,
+				);
+				overlay.refreshFromRegistry();
+				const after = overlay.renderEmbedded(100, 1_000).lines.join("\n");
+				expect(Bun.stripANSI(after)).toContain("[Image: image/png]");
+				expect(Bun.stripANSI(after)).toContain("Attached PNG");
+				expect(after).toContain(theme.status.success);
+				expect(after).not.toContain(theme.status.pending);
+			} finally {
+				overlay.dispose();
+			}
+		} finally {
+			setTerminalImageProtocol(originalImageProtocol);
+			await fsAsync.rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("includes result details in the live-tool signature", () => {
+		const assignment = (text: string) => ({
+			index: 0,
+			id: "child-1",
+			agent: "executor",
+			status: "running",
+			task: text,
+			assignment: text,
+			description: text,
+			recentTools: [],
+			recentOutput: [],
+			toolCount: 0,
+			tokens: 0,
+			cost: 0,
+			durationMs: 0,
+		});
+		const liveTools: NonNullable<ObservableSession["liveTools"]> = new Map();
+		const setDetails = (text: string) => {
+			liveTools.set("task-live", {
+				call: {
+					type: "toolCall",
+					id: "task-live",
+					name: "task",
+					arguments: { tasks: [{ assignment: text }] },
+				} as never,
+				result: {
+					role: "toolResult",
+					toolCallId: "task-live",
+					toolName: "task",
+					content: [{ type: "text", text: "Running 1 agents..." }],
+					details: { projectAgentsDir: null, results: [], totalDurationMs: 0, progress: [assignment(text)] },
+					isError: false,
+					timestamp: 0,
+				} as never,
+			});
+		};
+		setDetails("Inspect alpha");
+		const session: ObservableSession = {
+			id: "live-details",
+			kind: "subagent",
+			label: "Live Details",
+			status: "active",
+			order: 1,
+			lastUpdate: 1,
+			liveTools,
+		};
+		const overlay = new SessionObserverOverlayComponent(registry(session), () => {}, ["ctrl+s"], {
+			render: { cwd: "/repo" },
+		});
+		overlay.focusSession(session.id);
+		try {
+			const before = Bun.stripANSI(overlay.renderEmbedded(120, 1_000).lines.join("\n"));
+			expect(before).toContain("Inspect alpha");
+			setDetails("Inspect beta");
+			overlay.refreshFromRegistry();
+			const after = Bun.stripANSI(overlay.renderEmbedded(120, 1_000).lines.join("\n"));
+			expect(after).toContain("Inspect beta");
+			expect(after).not.toContain("Inspect alpha");
+		} finally {
+			overlay.dispose();
+		}
+	});
+
+	test("rebuilds assistant children when thinking visibility is toggled", async () => {
+		const dir = await fsAsync.mkdtemp(path.join(os.tmpdir(), "observer-thinking-toggle-"));
+		try {
+			const file = path.join(dir, "session.jsonl");
+			await Bun.write(
+				file,
+				source(
+					"observed",
+					`${assistantRecord("assistant-thinking", [
+						{ type: "thinking", thinking: "Secret reasoning block" },
+						{ type: "text", text: "Answer paragraph" },
+					])}\n`,
+				),
+			);
+			const overlay = observer(file);
+			try {
+				const initial = Bun.stripANSI(overlay.renderEmbedded(100, 1_000).lines.join("\n"));
+				expect(initial).toContain("Secret reasoning block");
+				overlay.handleInput(" ");
+				const collapsed = Bun.stripANSI(overlay.renderEmbedded(100, 1_000).lines.join("\n"));
+				expect(collapsed).toContain("Thinking...");
+				expect(collapsed).not.toContain("Secret reasoning block");
+				overlay.handleInput(" ");
+				const expanded = Bun.stripANSI(overlay.renderEmbedded(100, 1_000).lines.join("\n"));
+				expect(expanded).toContain("Secret reasoning block");
+			} finally {
+				overlay.dispose();
+			}
+		} finally {
+			await fsAsync.rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("renders pending read calls before their results arrive", async () => {
+		const dir = await fsAsync.mkdtemp(path.join(os.tmpdir(), "observer-pending-read-"));
+		try {
+			const file = path.join(dir, "session.jsonl");
+			await Bun.write(
+				file,
+				source(
+					"observed",
+					`${assistantRecord("assistant-read", [
+						{ type: "text", text: "Reading..." },
+						{ type: "toolCall", id: "read-pending", name: "read", arguments: { path: "src/pending-read.ts" } },
+					])}\n`,
+				),
+			);
+			const overlay = observer(file);
+			try {
+				const text = overlay.renderEmbedded(100, 1_000).lines.join("\n");
+				expect(Bun.stripANSI(text)).toContain("src/pending-read.ts");
+				expect(text).toContain(theme.status.pending);
+			} finally {
+				overlay.dispose();
+			}
+		} finally {
+			await fsAsync.rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("preserves explicit collapsed state across component rebuilds", async () => {
+		const dir = await fsAsync.mkdtemp(path.join(os.tmpdir(), "observer-collapsed-rebuild-"));
+		try {
+			const file = path.join(dir, "session.jsonl");
+			await Bun.write(
+				file,
+				source(
+					"observed",
+					`${assistantRecord("assistant-thinking", [
+						{ type: "thinking", thinking: "Secret reasoning block" },
+						{ type: "text", text: "Answer paragraph" },
+					])}\n`,
+				),
+			);
+			const overlay = observer(file);
+			try {
+				overlay.renderEmbedded(100, 1_000);
+				overlay.handleInput(" ");
+				const collapsed = Bun.stripANSI(overlay.renderEmbedded(100, 1_000).lines.join("\n"));
+				expect(collapsed).toContain("Thinking...");
+				expect(collapsed).not.toContain("Secret reasoning block");
+				await fsAsync.appendFile(file, `${record("follow-up", "new message")}\n`);
+				overlay.refreshFromRegistry();
+				const rebuilt = Bun.stripANSI(overlay.renderEmbedded(100, 1_000).lines.join("\n"));
+				expect(rebuilt).toContain("Thinking...");
+				expect(rebuilt).not.toContain("Secret reasoning block");
+				expect(rebuilt).toContain("new message");
+			} finally {
+				overlay.dispose();
+			}
+		} finally {
+			await fsAsync.rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("keeps live tool progress partial during observed tool execution", () => {
+		const liveTools: NonNullable<ObservableSession["liveTools"]> = new Map([
+			[
+				"custom-live",
+				{
+					call: {
+						type: "toolCall",
+						id: "custom-live",
+						name: "custom_live",
+						arguments: {},
+					} as never,
+					result: {
+						role: "toolResult",
+						toolCallId: "custom-live",
+						toolName: "custom_live",
+						content: [{ type: "text", text: "partial output" }],
+						isError: false,
+						timestamp: 0,
+					} as never,
+				},
+			],
+		]);
+		const session: ObservableSession = {
+			id: "live-partial",
+			kind: "subagent",
+			label: "Live Partial",
+			status: "active",
+			order: 1,
+			lastUpdate: 1,
+			liveTools,
+		};
+		const overlay = new SessionObserverOverlayComponent(registry(session), () => {}, ["ctrl+s"], {
+			render: { cwd: "/repo" },
+		});
+		overlay.focusSession(session.id);
+		try {
+			const text = overlay.renderEmbedded(120, 1_000).lines.join("\n");
+			expect(text).toContain(theme.status.pending);
+			expect(text).not.toContain(theme.status.success);
+			expect(Bun.stripANSI(text)).toContain("partial output");
+		} finally {
+			overlay.dispose();
 		}
 	});
 
@@ -641,7 +966,7 @@ describe("SessionObserverOverlayComponent incremental projection", () => {
 				`${assistantRecord("resolved", [{ type: "toolCall", id: "missing", name: "read", arguments: {} }])}\n`,
 			);
 			overlay.refreshFromRegistry();
-			expect(rendered(overlay)).toContain("orphan result");
+			expect(rendered(overlay)).toContain("Read");
 			expect(__sessionObserverProjectionCounters.snapshot().projectionFullRuns).toBe(2);
 
 			fs.appendFileSync(
@@ -713,9 +1038,9 @@ describe("SessionObserverOverlayComponent incremental projection", () => {
 			overlay.handleInput("]");
 			const cycled = rendered(overlay);
 			expect(cycled).toContain("session B only");
-			expect(cycled).toContain("result B");
+			expect(Bun.stripANSI(cycled)).toContain("Read b");
 			expect(cycled).not.toContain("session A only");
-			expect(cycled).not.toContain("result A");
+			expect(Bun.stripANSI(cycled)).not.toContain("Read a");
 			expect(__sessionObserverProjectionCounters.snapshot()).toMatchObject({
 				projectionFullRuns: 1,
 				projectionIncrementalRuns: 0,
@@ -838,7 +1163,7 @@ describe("SessionObserverOverlayComponent stable position", () => {
 		const overlay = new SessionObserverOverlayComponent(registry, () => {}, ["ctrl+s"]);
 		overlay.focusSession("a");
 		expect(rendered(overlay)).toContain("Alpha");
-		expect(rendered(overlay)).toContain("(1/2)");
+		expect(rendered(overlay)).toContain("(2/2)");
 
 		const now = Date.now();
 		const clock = spyOn(Date, "now").mockReturnValue(now + 10_000);
@@ -868,7 +1193,7 @@ describe("SessionObserverOverlayComponent stable position", () => {
 		}
 		overlay.refreshFromRegistry();
 		expect(rendered(overlay)).toContain("Alpha");
-		expect(rendered(overlay)).toContain("(1/2)");
+		expect(rendered(overlay)).toContain("(2/2)");
 		expect(
 			registry
 				.getSessions()
@@ -879,7 +1204,7 @@ describe("SessionObserverOverlayComponent stable position", () => {
 		// Recency is still used to pick the initial focus target.
 		const fresh = new SessionObserverOverlayComponent(registry, () => {}, ["ctrl+s"]);
 		expect(rendered(fresh)).toContain("Alpha");
-		expect(rendered(fresh)).toContain("(1/2)");
+		expect(rendered(fresh)).toContain("(2/2)");
 		registry.dispose();
 	});
 });
@@ -1094,6 +1419,380 @@ describe("SessionObserverOverlayComponent hosted roster polling", () => {
 	});
 });
 
+test("renders only the active branch of a forked session file", async () => {
+	const dir = await fsAsync.mkdtemp(path.join(os.tmpdir(), "observer-branch-"));
+	try {
+		const file = path.join(dir, "session.jsonl");
+		const records = [
+			messageRecord("root", { role: "user", content: "root shared message", timestamp: 1 }, null),
+			messageRecord("abandoned", { role: "user", content: "abandoned branch marker", timestamp: 2 }, "root"),
+			messageRecord("active", { role: "user", content: "active branch marker", timestamp: 3 }, "root"),
+		];
+		await Bun.write(file, source("observed", `${records.join("\n")}\n`));
+		const overlay = observer(file);
+		try {
+			const output = Bun.stripANSI(rendered(overlay));
+			expect(output).toContain("root shared message");
+			expect(output).toContain("active branch marker");
+			expect(output).not.toContain("abandoned branch marker");
+		} finally {
+			overlay.dispose();
+		}
+	} finally {
+		await fsAsync.rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("renders the active compaction summary and excludes dropped history", async () => {
+	const dir = await fsAsync.mkdtemp(path.join(os.tmpdir(), "observer-compaction-"));
+	try {
+		const file = path.join(dir, "session.jsonl");
+		const records = [
+			messageRecord("old", { role: "user", content: "dropped history marker", timestamp: 1 }, null),
+			messageRecord("kept", { role: "user", content: "kept history marker", timestamp: 2 }, "old"),
+			JSON.stringify({
+				type: "compaction",
+				id: "compact",
+				parentId: "kept",
+				timestamp: new Date(3000).toISOString(),
+				summary: "Detailed compaction summary body",
+				shortSummary: "COMPACTION_SUMMARY_MARKER",
+				firstKeptEntryId: "kept",
+				tokensBefore: 500,
+			}),
+			messageRecord("after", { role: "user", content: "after compaction marker", timestamp: 4 }, "compact"),
+		];
+		await Bun.write(file, source("observed", `${records.join("\n")}\n`));
+		const overlay = observer(file);
+		try {
+			const output = Bun.stripANSI(rendered(overlay));
+			expect(output).toContain("COMPACTION_SUMMARY_MARKER");
+			expect(output).toContain("kept history marker");
+			expect(output).toContain("after compaction marker");
+			expect(output).not.toContain("dropped history marker");
+		} finally {
+			overlay.dispose();
+		}
+	} finally {
+		await fsAsync.rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("migrates legacy session entries before rendering the Hub transcript", () => {
+	const fixture = path.resolve(import.meta.dirname, "fixtures/before-compaction.jsonl");
+	const overlay = observer(fixture);
+	try {
+		const output = Bun.stripANSI(overlay.renderEmbedded(120, 10_000).lines.join("\n"));
+		expect(output).not.toContain("No transcript entries yet.");
+		expect(output).toContain("can leave it");
+	} finally {
+		overlay.dispose();
+	}
+});
+
+test("renders the main session active leaf after tree navigation without a new entry", async () => {
+	const dir = await fsAsync.mkdtemp(path.join(os.tmpdir(), "observer-leaf-"));
+	try {
+		const file = path.join(dir, "session.jsonl");
+		const records = [
+			messageRecord("root", { role: "user", content: "root shared message", timestamp: 1 }, null),
+			messageRecord("earlier", { role: "user", content: "selected earlier marker", timestamp: 2 }, "root"),
+			messageRecord("tail", { role: "user", content: "abandoned tail marker", timestamp: 3 }, "earlier"),
+		];
+		const header = JSON.stringify({
+			type: "session",
+			version: 3,
+			id: "main-session",
+			cwd: "/repo",
+			timestamp: new Date().toISOString(),
+		});
+		await Bun.write(file, `${header}\n${records.join("\n")}\n`);
+		const manager = await SessionManager.open(file);
+		try {
+			const mainRegistry = registry({
+				id: "main",
+				kind: "main",
+				label: "Main Session",
+				status: "active",
+				sessionFile: file,
+				order: 0,
+				lastUpdate: 1,
+			});
+			const overlay = new SessionObserverOverlayComponent(mainRegistry, () => {}, [], {
+				startOnRoster: true,
+				render: { cwd: "/repo", getLeafId: () => manager.getLeafId() },
+			});
+			try {
+				const view = () => Bun.stripANSI(overlay.renderHubDetail(120, 60, { previewKey: "main" }).join("\n"));
+				manager.branch("earlier");
+				expect(manager.getLeafId()).toBe("earlier");
+				const before = view();
+				expect(before).toContain("root shared message");
+				expect(before).toContain("selected earlier marker");
+				expect(before).not.toContain("abandoned tail marker");
+				manager.branch("tail");
+				expect(manager.getLeafId()).toBe("tail");
+				overlay.refreshFromRegistry();
+				const after = view();
+				expect(after).toContain("abandoned tail marker");
+			} finally {
+				overlay.dispose();
+			}
+		} finally {
+			await manager.close();
+		}
+	} finally {
+		await fsAsync.rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("reuses historical tool components across live assistant updates", async () => {
+	const dir = await fsAsync.mkdtemp(path.join(os.tmpdir(), "observer-rich-reuse-"));
+	try {
+		const file = path.join(dir, "session.jsonl");
+		await Bun.write(
+			file,
+			source(
+				"observed",
+				`${assistantRecord("assistant", [
+					{ type: "text", text: "historical assistant" },
+					{ type: "toolCall", id: "tool-history", name: "bash", arguments: { command: "echo history" } },
+				])}\n${messageRecord("result", {
+					role: "toolResult",
+					toolCallId: "tool-history",
+					toolName: "bash",
+					content: [{ type: "text", text: "history output" }],
+					isError: false,
+					timestamp: Date.now(),
+				})}\n`,
+			),
+		);
+		const session: ObservableSession = {
+			id: "observed",
+			kind: "subagent",
+			label: "Observed",
+			status: "active",
+			sessionFile: file,
+			order: 1,
+			lastUpdate: 1,
+		};
+		const overlay = new SessionObserverOverlayComponent(registry(session), () => {}, ["ctrl+s"], {
+			render: { cwd: "/repo", ui: { requestRender: () => {}, requestLayoutRender: () => {} } },
+		});
+		const disposeSpy = spyOn(ToolExecutionComponent.prototype, "dispose");
+		try {
+			expect(Bun.stripANSI(rendered(overlay))).toContain("history output");
+			session.liveMessage = {
+				role: "assistant",
+				content: [{ type: "text", text: "live delta one" }],
+				timestamp: Date.now(),
+				model: "test-model",
+			} as ObservableSession["liveMessage"];
+			overlay.refreshFromRegistry();
+			expect(Bun.stripANSI(rendered(overlay))).toContain("live delta one");
+			expect(disposeSpy).not.toHaveBeenCalled();
+
+			session.liveMessage = {
+				role: "assistant",
+				content: [{ type: "text", text: "live delta two" }],
+				timestamp: Date.now(),
+				model: "test-model",
+			} as ObservableSession["liveMessage"];
+			overlay.refreshFromRegistry();
+			expect(Bun.stripANSI(rendered(overlay))).toContain("live delta two");
+			expect(disposeSpy).not.toHaveBeenCalled();
+		} finally {
+			disposeSpy.mockRestore();
+			overlay.dispose();
+		}
+	} finally {
+		await fsAsync.rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("applies live updates to a persisted running background task", async () => {
+	const dir = await fsAsync.mkdtemp(path.join(os.tmpdir(), "observer-background-live-"));
+	try {
+		const file = path.join(dir, "session.jsonl");
+		const call = {
+			type: "toolCall" as const,
+			id: "tool-bg",
+			name: "task",
+			arguments: { agent: "executor", tasks: [{ id: "task-1", description: "background task" }] },
+		};
+		const taskDetails = (state: "running" | "completed", marker: string) => ({
+			projectAgentsDir: null,
+			results: [],
+			totalDurationMs: 0,
+			progress: [
+				{
+					index: 0,
+					id: "child-1",
+					agent: "executor",
+					status: state === "completed" ? "completed" : "running",
+					task: marker,
+					assignment: marker,
+					description: marker,
+					recentTools: [],
+					recentOutput: [],
+					toolCount: 0,
+					tokens: 0,
+					cost: 0,
+					durationMs: 0,
+				},
+			],
+			async: { state, jobId: "job-bg", type: "task" },
+		});
+		await Bun.write(
+			file,
+			source(
+				"observed",
+				`${assistantRecord("assistant", [call])}\n${messageRecord("result", {
+					role: "toolResult",
+					toolCallId: "tool-bg",
+					toolName: "task",
+					content: [{ type: "text", text: "Initial background result" }],
+					details: taskDetails("running", "INITIAL_BG_PROGRESS"),
+					isError: false,
+					timestamp: Date.now(),
+				})}\n`,
+			),
+		);
+		const session: ObservableSession = {
+			id: "observed",
+			kind: "subagent",
+			label: "Observed",
+			status: "active",
+			sessionFile: file,
+			order: 1,
+			lastUpdate: 1,
+		};
+		const overlay = new SessionObserverOverlayComponent(registry(session), () => {}, ["ctrl+s"], {
+			render: { cwd: "/repo", ui: { requestRender: () => {}, requestLayoutRender: () => {} } },
+		});
+		try {
+			expect(Bun.stripANSI(rendered(overlay))).toContain("INITIAL_BG_PROGRESS");
+			session.liveTools = new Map([
+				[
+					"tool-bg",
+					{
+						call,
+						result: {
+							role: "toolResult",
+							toolCallId: "tool-bg",
+							toolName: "task",
+							content: [{ type: "text", text: "Running progress" }],
+							details: taskDetails("running", "UPDATED_BG_PROGRESS"),
+							isError: false,
+							timestamp: 2,
+						},
+					},
+				],
+			]);
+			overlay.refreshFromRegistry();
+			let view = Bun.stripANSI(rendered(overlay));
+			expect(view).toContain("UPDATED_BG_PROGRESS");
+			expect(view).not.toContain("INITIAL_BG_PROGRESS");
+
+			session.liveTools.set("tool-bg", {
+				call,
+				result: {
+					role: "toolResult",
+					toolCallId: "tool-bg",
+					toolName: "task",
+					content: [{ type: "text", text: "Background task completed" }],
+					details: taskDetails("completed", "COMPLETED_BG_PROGRESS"),
+					isError: false,
+					timestamp: 3,
+				},
+			});
+			overlay.refreshFromRegistry();
+			view = Bun.stripANSI(rendered(overlay));
+			expect(view).toContain("COMPLETED_BG_PROGRESS");
+			expect(view).not.toContain("UPDATED_BG_PROGRESS");
+		} finally {
+			overlay.dispose();
+		}
+	} finally {
+		await fsAsync.rm(dir, { recursive: true, force: true });
+	}
+});
+
+describe("SessionObserverOverlayComponent hosted close settlement", () => {
+	for (const scenario of [
+		{ name: "unfinished turn", resultStatus: "in_flight" as const, expected: "Subagent failed" },
+		{ name: "terminal turn", resultStatus: "terminal_ok" as const, expected: "Result submitted." },
+	]) {
+		test(`settles a pending yield when the hosted session closes (${scenario.name})`, async () => {
+			const registry = new SessionObserverRegistry();
+			registry.setMainSession();
+			const turn = { clientRef: "turn", commandId: "command", turnId: "turn" };
+			let hostState: "open" | "closed" = "open";
+			const service = {
+				assertFocus() {},
+				subscribeFocus() {
+					return () => {};
+				},
+				async read() {
+					return {
+						entries: [
+							{
+								id: "entry-yield",
+								text: JSON.stringify({
+									role: "assistant",
+									body: "",
+									content: [
+										{
+											type: "toolCall",
+											id: "yield-pending",
+											name: "yield",
+											arguments: { result: { data: { key: "RAW_PENDING" } } },
+										},
+									],
+									api: "openai-completions",
+									provider: "openai",
+									model: "test-model",
+									stopReason: "toolUse",
+									timestamp: 1,
+								}),
+							},
+						],
+						truncated: false,
+						retentionGap: false,
+					};
+				},
+				async result() {
+					return { status: scenario.resultStatus };
+				},
+				async steer() {
+					return "queued";
+				},
+				async prompt() {
+					return turn;
+				},
+			};
+			const overlay = new SessionObserverOverlayComponent(registry, () => {}, [], {
+				hosted: () => [{ sessionId: "child", label: "Child", cwd: "/repo", hostState, handle: "handle", turn }],
+				service: service as never,
+				requestRender: () => {},
+			});
+			for (let i = 0; i < 3; i++) await Bun.sleep(0);
+			const view = () => Bun.stripANSI(overlay.render(100).join("\n"));
+			try {
+				if (scenario.resultStatus === "in_flight") expect(view()).not.toContain(scenario.expected);
+				else expect(view()).toContain(scenario.expected);
+				hostState = "closed";
+				overlay.refreshFromRegistry();
+				const closed = view();
+				expect(closed).toContain(scenario.expected);
+				expect(closed).not.toContain("RAW_PENDING");
+			} finally {
+				overlay.dispose();
+			}
+		});
+	}
+});
+
 test("hosted attach copy refuses non-canonical child session ids", () => {
 	const copied: string[] = [];
 	const realRegistry = new SessionObserverRegistry();
@@ -1112,7 +1811,9 @@ test("hosted attach copy refuses non-canonical child session ids", () => {
 			},
 		],
 		requestRender: () => {},
-		copyToClipboard: text => copied.push(text),
+		copyToClipboard: text => {
+			copied.push(text);
+		},
 	});
 	try {
 		expect(overlay.focusChild("crafted-handle")).toBe(true);
@@ -1121,6 +1822,43 @@ test("hosted attach copy refuses non-canonical child session ids", () => {
 		expect(view).not.toContain("gjc attach");
 		overlay.handleInput("a");
 		expect(copied).toEqual([]);
+	} finally {
+		overlay.dispose();
+	}
+});
+
+test("hosted attach copy hides the command for closed children", () => {
+	const copied: string[] = [];
+	const realRegistry = new SessionObserverRegistry();
+	realRegistry.setMainSession();
+	const turn = { clientRef: "ref", commandId: "cmd", turnId: "turn" };
+	const overlay = new SessionObserverOverlayComponent(realRegistry, () => {}, [], {
+		startOnRoster: true,
+		hosted: () => [
+			{
+				sessionId: "closed-child",
+				label: "Closed child",
+				cwd: "/repo",
+				hostState: "closed" as const,
+				handle: "closed-handle",
+				turn,
+			},
+		],
+		requestRender: () => {},
+		copyToClipboard: text => {
+			copied.push(text);
+		},
+	});
+	try {
+		expect(overlay.focusChild("closed-handle")).toBe(true);
+		expect(overlay.attachActionHint()).toBe("");
+		const view = Bun.stripANSI(overlay.render(120).join("\n"));
+		expect(view).not.toContain("gjc attach");
+		overlay.handleInput("a");
+		expect(copied).toEqual([]);
+		expect(Bun.stripANSI(overlay.render(120).join("\n"))).toContain(
+			"Attach command unavailable for a closed child session.",
+		);
 	} finally {
 		overlay.dispose();
 	}

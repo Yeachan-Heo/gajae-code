@@ -1,8 +1,20 @@
 import * as crypto from "node:crypto";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import * as util from "node:util";
 
 import { toError } from "@gajae-code/utils";
+import {
+	CONFINED_SESSION_VERSION,
+	isSupportedSessionHeader,
+	isSupportedSessionVersion,
+} from "../sdk/session-readonly/format";
+import {
+	captureManagedFilePrefixNoFollow,
+	identity,
+	type ManagedFileSnapshot,
+	sameIdentity,
+} from "../sdk/session-readonly/inspection";
 import type { ManagedScope } from "../sdk/session-readonly/scope";
 import type { SessionStorageSnapshot } from "../sdk/session-readonly/storage";
 import type {
@@ -21,6 +33,7 @@ import {
 	hasSiblingTaskArtifactOwnerTranscript,
 	taskArtifactOwnerLocatorFromTranscriptBytes,
 } from "./internal/task-artifact-owner-transcript";
+import { parseFilesystemScope } from "./session-confinement";
 import {
 	type FileSessionStorage,
 	SessionDeleteVerificationError,
@@ -45,6 +58,63 @@ export interface SessionRetirementContinuation {
 	readonly managedScope: ManagedScope;
 }
 
+/** Bounded header prefix for destructive-GC format checks; mirrors the read-only list cap. */
+const SESSION_FORMAT_HEADER_MAX_BYTES = 64 * 1024;
+
+type SessionTranscriptFormatInspection =
+	| { kind: "supported"; isCurrent: () => boolean }
+	| { kind: "unsupported"; reason: string }
+	| { kind: "failed"; reason: "transcript_header_check_failed" };
+
+/**
+ * Why a header is outside the format this build's destructive retirement may
+ * touch, or undefined when it is supported. Legacy v3/v5 and confined v6
+ * headers pass; future versions, version/scope contradictions and malformed
+ * scope fields fail closed with a stable reason.
+ */
+function unsupportedSessionFormatReason(header: Record<string, unknown>): string | undefined {
+	const scope = header.filesystemScope;
+	if (scope !== undefined && parseFilesystemScope(scope) === undefined) return "transcript_invalid_filesystem_scope";
+	if (header.version !== undefined && !isSupportedSessionVersion(header.version))
+		return "transcript_unsupported_session_version";
+	if (!isSupportedSessionHeader(header)) return "transcript_filesystem_scope_mismatch";
+	if (scope === "cwd" && header.version !== CONFINED_SESSION_VERSION) return "transcript_filesystem_scope_mismatch";
+	return undefined;
+}
+
+/**
+ * Bounded, no-follow header check for artifacts GC is otherwise about to
+ * reclaim. Only the first line of the bounded prefix is parsed; any open, parse
+ * or short-line failure is reported as failed so the caller keeps artifacts.
+ */
+export function inspectSessionTranscriptFormatBounded(transcriptPath: string): SessionTranscriptFormatInspection {
+	let snapshot: ManagedFileSnapshot;
+	try {
+		snapshot = captureManagedFilePrefixNoFollow(transcriptPath, SESSION_FORMAT_HEADER_MAX_BYTES);
+	} catch {
+		return { kind: "failed", reason: "transcript_header_check_failed" };
+	}
+	const lineEnd = snapshot.bytes.indexOf(0x0a);
+	if (lineEnd < 0) return { kind: "failed", reason: "transcript_header_check_failed" };
+	const header = parseFirstJsonlLine(snapshot.bytes.subarray(0, lineEnd));
+	if (header?.type !== "session" || typeof header.id !== "string" || typeof header.cwd !== "string")
+		return { kind: "failed", reason: "transcript_header_check_failed" };
+	const reason = unsupportedSessionFormatReason(header);
+	if (reason) return { kind: "unsupported", reason };
+	const expected = snapshot.identity;
+	return {
+		kind: "supported",
+		isCurrent() {
+			try {
+				const current = fs.lstatSync(transcriptPath, { bigint: true });
+				return current.isFile() && !current.isSymbolicLink() && sameIdentity(expected, identity(current));
+			} catch {
+				return false;
+			}
+		},
+	};
+}
+
 /**
  * Outcome of a disk-retention retirement attempt.
  *
@@ -53,9 +123,11 @@ export interface SessionRetirementContinuation {
  * `cleanup_pending` means the delete authority already detached or removed the
  * session's artifact tree (or quarantined the transcript) before it stopped:
  * the record survives, the session does not, and a caller must NOT report that
- * as an ordinary keep.
+ * as an ordinary keep. `effect_unknown` means a prepared receipt cannot tell
+ * us whether artifact deletion took effect. It is not evidence of loss.
  */
 export type SessionRetirementOutcome =
+	| IndeterminateArtifactPhase
 	| { kind: "retired"; taskArtifactOwnerRetired?: true }
 	| { kind: "kept"; reason: string }
 	| {
@@ -70,8 +142,15 @@ export type SessionRetirementOutcome =
 			taskArtifactOwnerRetired?: true;
 	  };
 
+type IndeterminateArtifactPhase = {
+	kind: "effect_unknown";
+	phase: "artifacts";
+	reason: string;
+} & OwnerRetirementFields;
+
 /** A retirement that cleared every precondition the retention pass itself owns. */
 type SessionRetirementPlan =
+	| IndeterminateArtifactPhase
 	| {
 			kind: "retirable";
 			target: VerifiedSessionDeleteTarget;
@@ -93,6 +172,7 @@ type OwnerRetirementFields = {
 };
 
 export type SessionRetirementProbeOutcome =
+	| IndeterminateArtifactPhase
 	| Extract<SessionRetirementOutcome, { kind: "cleanup_pending" }>
 	| {
 			kind: "retirable";
@@ -204,6 +284,10 @@ async function planSessionRetirement(
 	if (header?.type !== "session" || typeof header.id !== "string" || typeof header.cwd !== "string") {
 		return { kind: "kept", reason: "transcript_header_unusable" };
 	}
+	const formatReason = unsupportedSessionFormatReason(header);
+	// An older collector may already have completed a destructive phase.
+	// Report that exact journal without advancing it or validating new effects.
+	if (formatReason && !continuation) return { kind: "kept", reason: formatReason };
 
 	// The verified delete authority only unlinks a single-link transcript, so a
 	// hard-linked one can never be retired. Refusing here keeps the dry run from
@@ -229,6 +313,7 @@ async function planSessionRetirement(
 		partialReceipt
 			? { kind: "cleanup_pending", reason, gcContinuationReceipt: partialReceipt }
 			: { kind: "kept", reason };
+	if (formatReason && !ownerLocator) return { kind: "kept", reason: formatReason };
 	if (ownerLocator) {
 		if (!continuation) return { kind: "kept", reason: "task_artifact_owner_context_missing" };
 		try {
@@ -259,6 +344,20 @@ async function planSessionRetirement(
 				if (!sameManagedGcTarget(gcContinuationReceipt, managedTarget))
 					return { kind: "kept", reason: "task_artifact_owner_continuation_transcript_replaced" };
 				if (gcContinuationReceipt.artifactsRemoved) partialReceipt = gcContinuationReceipt;
+			}
+			if (formatReason) {
+				// A previous collector could have crashed after deletion but before
+				// recording artifacts_removed. Never replay or infer loss from absence.
+				if (gcContinuationReceipt?.state === "prepared") {
+					return {
+						kind: "effect_unknown",
+						phase: "artifacts",
+						reason: `${formatReason}: prepared_artifact_effect_unknown`,
+					};
+				}
+				return continuationRefusal(formatReason);
+			}
+			if (gcContinuationReceipt) {
 				ownerEvidence = gcContinuationReceipt.taskArtifactOwnerDeletionEvidence;
 				if (!ownerEvidence) return continuationRefusal("task_artifact_owner_continuation_evidence_missing");
 				if (gcContinuationReceipt.state === "prepared" || gcContinuationReceipt.state === "artifacts_removed") {
@@ -343,7 +442,7 @@ export async function probeSessionRetirement(
 	continuation?: SessionRetirementContinuation,
 ): Promise<SessionRetirementProbeOutcome> {
 	const plan = await planSessionRetirement(storage, sessionsRoot, transcriptPath, continuation);
-	if (plan.kind === "kept") return plan;
+	if (plan.kind === "kept" || plan.kind === "effect_unknown") return plan;
 	if (plan.kind === "owner_shared" || plan.kind === "cleanup_pending") {
 		const receipt = plan.gcContinuationReceipt;
 		if (!receipt?.artifactsRemoved) return { kind: "kept", reason: plan.reason };
@@ -677,7 +776,7 @@ export async function retireSessionTranscript(
 	continuation?: SessionRetirementContinuation,
 ): Promise<SessionRetirementOutcome> {
 	const plan = await planSessionRetirement(storage, sessionsRoot, transcriptPath, continuation);
-	if (plan.kind === "kept") return plan;
+	if (plan.kind === "kept" || plan.kind === "effect_unknown") return plan;
 	if (plan.kind === "owner_shared" || plan.kind === "cleanup_pending") {
 		const receipt = plan.gcContinuationReceipt;
 		if (!receipt?.artifactsRemoved) return { kind: "kept", reason: plan.reason };

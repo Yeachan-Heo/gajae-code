@@ -6,7 +6,7 @@ import analysisSystemPrompt from "../../commit/prompts/analysis-system.md" with 
 import analysisUserPrompt from "../../commit/prompts/analysis-user.md" with { type: "text" };
 import type { ConventionalAnalysis } from "../../commit/types";
 import { escapePromptMetadata } from "../../session/messages";
-import { toReasoningEffort } from "../../thinking";
+import { toReasoningOptions } from "../../thinking";
 import { createConventionalAnalysisTool, parseConventionalAnalysisResponse } from "../shared-llm";
 
 const ConventionalAnalysisTool = createConventionalAnalysisTool(
@@ -66,7 +66,7 @@ export async function generateConventionalAnalysis({
 			messages: [{ role: "user", content: userContent, timestamp: Date.now() }],
 			tools: [ConventionalAnalysisTool],
 		},
-		{ apiKey, maxTokens: 2400, reasoning: toReasoningEffort(thinkingLevel) },
+		{ apiKey, maxTokens: 2400, ...toReasoningOptions(thinkingLevel) },
 	);
 
 	return parseConventionalAnalysisResponse(response, ConventionalAnalysisTool);

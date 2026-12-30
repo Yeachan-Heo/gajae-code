@@ -3,6 +3,7 @@ import { isDesignedError } from "@gajae-code/utils/error-classification";
 import { registerResourceOwner } from "../../runtime/process-lifecycle";
 import type { ToolSession } from "../../tools";
 import { ToolAbortError, ToolError } from "../../tools/tool-errors";
+import { registerVmContextOwnerDisposer } from "../owner-cleanup";
 import { callSessionTool, type JsStatusEvent } from "./tool-bridge";
 import { WorkerCore } from "./worker-core";
 // Worker entry. See `tab-supervisor.ts` for the rationale behind the
@@ -141,6 +142,8 @@ export async function disposeVmContextsByOwner(ownerId: string): Promise<void> {
 	}
 	await Promise.all(owned.map(([, session]) => killSession(session, new ToolError("JS context disposed"))));
 }
+
+registerVmContextOwnerDisposer(disposeVmContextsByOwner);
 
 export async function disposeAllVmContexts(): Promise<void> {
 	const all = [...sessions.values()];

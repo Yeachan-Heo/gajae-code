@@ -235,7 +235,7 @@ async function runLocalLogin(provider: OAuthProvider): Promise<void> {
 			await registry.refresh("offline");
 			const error = registry.getError();
 			if (error) throw error;
-			baseUrl = registry.getCredentialBaseUrl(provider);
+			baseUrl = registry.getCredentialBaseUrl(provider, { credentialType: "oauth" });
 		} finally {
 			await registry.dispose();
 		}

@@ -1041,15 +1041,30 @@ export const diff = Object.assign(
 			);
 		},
 		/** Check whether a diff exists (uses `--quiet` for efficiency). */
-		async has(cwd: string, options: Pick<DiffOptions, "cached" | "files" | "signal"> = {}): Promise<boolean> {
+		async has(
+			cwd: string,
+			options: Pick<DiffOptions, "cached" | "files" | "signal"> & {
+				includeSubmoduleChanges?: boolean;
+				includeIntentToAdd?: boolean;
+			} = {},
+		): Promise<boolean> {
 			const args = ["diff"];
 			if (options.cached) args.push("--cached");
+			if (options.includeSubmoduleChanges) args.push("--ignore-submodules=none");
 			args.push("--quiet");
 			if (options.files?.length) args.push("--", ...options.files);
-			const result = await runCommand(cwd, args, { readOnly: true, signal: options.signal });
-			if (result.exitCode === 0) return false;
-			if (result.exitCode === 1) return true;
-			throw new GitCommandError(args, result);
+			// An intent-to-add entry looks absent in one view and like an empty
+			// blob in the other. Either view alone can match HEAD.
+			const views = options.includeIntentToAdd
+				? ["--ita-invisible-in-index", "--ita-visible-in-index"]
+				: [undefined];
+			for (const view of views) {
+				const command = view ? ["diff", view, ...args.slice(1)] : args;
+				const result = await runCommand(cwd, command, { readOnly: true, signal: options.signal });
+				if (result.exitCode === 1) return true;
+				if (result.exitCode !== 0) throw new GitCommandError(command, result);
+			}
+			return false;
 		},
 		/** Diff between two tree-ish objects (`git diff-tree`). */
 		async tree(

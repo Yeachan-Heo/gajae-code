@@ -46,11 +46,13 @@ import {
 	getAgentTerminalOwnerContext,
 	getPersistedContinuationTail,
 	isContinuingMidRunMaintenanceOutcome,
+	isLateToolUpdateEvent,
 	isNonDispatchedToolEvent,
 	type ManagedAttemptContinuationOwnership,
 	type ManagedAttemptDecision,
 	type ManagedAttemptOutcome,
 	type MidRunMaintenanceOutcome,
+	markLateToolUpdateEvent,
 	markNonDispatchedToolEvent,
 	type RunCancellationDomain,
 	type RunCancellationDomainBridge,
@@ -68,6 +70,7 @@ import {
 import type { AttemptRunHandle, AttemptScope, AttemptScopeAuthority } from "@gajae-code/agent-core/attempt-scope";
 import {
 	AUTO_HANDOFF_THRESHOLD_FOCUS,
+	type BranchSummaryResult,
 	CompactionCancelledError,
 	type CompactionPreparation,
 	type CompactionProviderContext,
@@ -110,9 +113,11 @@ import {
 	type ToolOutputPruneEvictionHandle,
 } from "@gajae-code/agent-core/compaction/pruning";
 import type {
+	Api,
 	AssistantMessage,
 	AssistantMessageEvent,
 	AttemptScopeRef,
+	AudioAttachment,
 	Context,
 	DeveloperMessage,
 	Effort,
@@ -135,31 +140,37 @@ import type {
 	Usage,
 	UsageReport,
 	UserMessage,
+	VideoReferenceContent,
 } from "@gajae-code/ai/core";
 import {
 	classifyContextOverflow,
+	clearAnthropicFastModeFallback,
 	codexToolCanonicalName,
 	codexToolWireName,
 	getSupportedEfforts,
+	IMAGE_ONLY_CHAT_MESSAGE,
 	isContextOverflow,
+	isExplicitCodexTerminalVeto,
 	isFastModeEffectiveForProvider,
 	isImageOnlyModel,
 	isSqliteError,
 	isThinkingPrefixInvalidated,
 	isUsageLimitError,
+	modelSupportsAudioInput,
+	modelSupportsCodexVideoFrames,
 	modelSupportsMaintenanceCalls,
 	modelSupportsServiceTier,
 	modelSupportsUltrafastTier,
+	modelSupportsVideoAttachments,
 	modelsAreEqual,
+	normalizeAnthropicBaseUrl,
 	type ResolvedOAuthCredential,
 	resolveOAuthStorageProvider,
+	resolveReservedToolNames,
 	resolveServiceTier,
 	shouldSendServiceTier,
 	streamSimple,
 } from "@gajae-code/ai/core";
-import { clearAnthropicFastModeFallback, normalizeAnthropicBaseUrl } from "@gajae-code/ai/providers/anthropic";
-import { isExplicitCodexTerminalVeto } from "@gajae-code/ai/providers/openai-codex-responses";
-import { resolveReservedToolNames } from "@gajae-code/ai/providers/openai-responses";
 import type { AssistantMessageEventStream } from "@gajae-code/ai/utils/event-stream";
 import {
 	type AuthDisposition,
@@ -175,8 +186,14 @@ import {
 	STREAM_FIRST_EVENT_TIMEOUT_PROVIDER_CODE,
 } from "@gajae-code/ai/utils/fallback-transport";
 import { isLoopbackHost } from "@gajae-code/ai/utils/loopback-transport";
+import {
+	isLocalDispatchRefusalError,
+	isLocalDispatchRefusalMessage,
+	localDispatchRefusalErrorFromMessage,
+} from "@gajae-code/ai/utils/provider-dispatch";
 import { REPETITION_GUARD_ERROR_CODE } from "@gajae-code/ai/utils/stream-repetition-guard";
 import { GEMINI_HEADER_RUNAWAY_ERROR_CODE } from "@gajae-code/ai/utils/thinking-loop";
+import { getVideoMediaBudget, type VideoMediaBudget } from "@gajae-code/ai/video-limits";
 import { withAcpWorkspace } from "./acp-workspace";
 import { AttemptRecordStore } from "./attempt-record-store";
 import {
@@ -192,8 +209,18 @@ import {
 } from "./btw-contract";
 import { type BtwMainObservation, type BtwPrefixCandidate, BtwPrefixLedger } from "./btw-prefix-ledger";
 import { createBtwStatusSanitizer, projectBtwVisibleText } from "./btw-projection";
+import {
+	composeProviderDispatchCallbacks,
+	createProviderSendFreshness,
+	currentCapturedModelRow,
+	type ProviderSendCredentialSnapshot,
+	resolveProviderSendCredential,
+	sameModelConfiguration,
+	sameModelDefinition,
+	sameModelDispatchConfiguration,
+} from "./provider-send-freshness";
 import { createSessionWorkLease, type SessionWorkLease, type SessionWorkLeaseHandle } from "./session-work-lease";
-import { DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes } from "./streaming-output";
+import { boundArtifactSaveDiagnostic, DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes } from "./streaming-output";
 import {
 	fenceClippedCompactionText,
 	RECOVERY_GOAL_ID_MAX,
@@ -255,13 +282,16 @@ import {
 	hasFsCode,
 	isEacces,
 	isEnoent,
+	isLocalModelRefusal,
 	isRecord,
 	isUnexpectedSocketCloseMessage,
 	logger,
+	markLocalModelRefusal,
 	prompt,
 	resolveEquivalentPath,
 	Snowflake,
 	safeErrorDescription,
+	sanitizeDisplayLine,
 	untilAborted,
 } from "@gajae-code/utils";
 import { createAppendOnlyContextManager, resolveAppendOnlyMode } from "../append-only-mode";
@@ -285,21 +315,32 @@ import {
 	type ConfigHotReloadPaths,
 	isTransientConfigReloadFailure,
 } from "../config/config-hot-reload";
+import { isAuthenticatedOrKeyless } from "../config/model-auth";
 import {
 	applyModelProfileRuntimeBindings,
 	applyPreparedModelProfileActivation,
 	finishPreparedModelProfileActivation,
 	getModelAssignmentPatches,
 	getModelProfileAssignmentMaterializationPatches,
+	isSessionCredentialPinBlocking,
 	type MaterializationRoleBaseline,
 	ModelProfileCredentialError,
 	materializeActiveModelProfileAssignment,
+	overrideOwnershipMatches,
 	type PreparedModelProfileActivation,
+	type ProfileInstalledOverrideOwnership,
+	type PublishedOverrideSnapshot,
 	prepareModelProfileActivation,
+	profileAgentRoute,
 	publishPreparedModelProfileActivation,
+	publishProfileAgentOverrides,
 	recordPublishedModelProfileActivationUsage,
 	resolveMissingSessionModelRecovery,
+	resolveModelProfileDefaultChain,
+	restoredOverrideMatchesPrevious,
 	rollbackPreparedModelProfileActivation,
+	rollbackProfilePublication,
+	snapshotOverridePublication,
 } from "../config/model-profile-activation";
 import {
 	ModelProfileRegistryError,
@@ -307,6 +348,10 @@ import {
 	UnknownModelProfileError,
 	validateModelProfileName,
 } from "../config/model-profile-contract";
+import {
+	modelProfileMaterializationTranscriptIdentity,
+	withMaterializationEvidence,
+} from "../config/model-profile-materialization-evidence";
 import {
 	buildDurableModelProfileRoleWritePatch,
 	buildDurableModelProfileRoleWriteRestorePatch,
@@ -319,6 +364,7 @@ import {
 	ModelProfileApplyCommittedError,
 	type ModelProfileMaterializationChainSnapshot,
 	ModelProfileOwnershipConflictError,
+	modelProfileRoleWriteKey,
 	modelProfileRoleWriteRolesForPatches,
 	readDurableModelProfileMaterializationReceipt,
 	readDurableModelProfileOwnership,
@@ -327,10 +373,9 @@ import {
 	readDurableModelProfileRoleWritesFromRaw,
 	readSettingsConfigFingerprint,
 	readSettingsDurableWriteEpoch,
-	withMaterializationEvidence,
 	withModelProfileMaterializationReceiptDigest,
 } from "../config/model-profile-ownership";
-import { resolveProfileBindings } from "../config/model-profiles";
+import { type ModelProfileDefinition, resolveProfileBindings } from "../config/model-profiles";
 import {
 	GJC_MODEL_ASSIGNMENT_TARGETS,
 	type GjcModelAssignmentTargetId,
@@ -345,9 +390,12 @@ import {
 	extractExplicitThinkingSelector,
 	formatModelSelectorValue,
 	formatModelString,
+	isModelAllowedByEnabledPatternsSync,
 	managedCursorFallbackUnavailableReason,
+	parseModelPattern,
 	parseModelString,
 	type ResolvedModelRoleValue,
+	refreshMissingQualifiedModelProviders,
 	resolveAllowedModels,
 	resolveAllowedModelsSync,
 	resolveConfiguredModelPatterns,
@@ -365,21 +413,19 @@ import type {
 	SettingsGlobalConfigCandidate,
 	SkillsSettings,
 } from "../config/settings";
-import { onAppendOnlyModeChanged } from "../config/settings";
+import { onAppendOnlyModeChanged, publishRoleOverrideMap } from "../config/settings";
 import { getDefault, SETTINGS_SCHEMA, type SettingPath } from "../config/settings-schema";
 import { resolveEagerTaskDelegation } from "../config/task-delegation";
 import { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
 import { loadCapability } from "../discovery";
-import { expandApplyPatchToEntries, normalizeDiff, normalizeToLF, ParseError, previewPatch, stripBom } from "../edit";
+import { normalizeDiff, ParseError } from "../edit/diff";
+import { expandApplyPatchToEntries } from "../edit/modes/apply-patch";
+import { previewPatch } from "../edit/modes/patch";
+import { normalizeToLF, stripBom } from "../edit/normalize";
 import { MAX_EDIT_FILE_BYTES } from "../edit/read-file";
-import { disposeVmContextsByOwner } from "../eval/js/context-manager";
-import {
-	disposeKernelSessionsByOwner,
-	executePython as executePythonCommand,
-	type PythonResult,
-} from "../eval/py/executor";
+import { disposeKernelSessionsByOwnerIfLoaded, disposeVmContextsByOwnerIfLoaded } from "../eval/owner-cleanup";
+import type { PythonResult } from "../eval/py/executor";
 import { type BashArtifactSaveResult, type BashResult, executeBash as executeBashCommand } from "../exec/bash-executor";
-import { exportSessionToHtml } from "../export/html";
 import type { TtsrInjectionRecord, TtsrManager, TtsrMatchContext } from "../export/ttsr";
 import type { LoadedCustomCommand } from "../extensibility/custom-commands";
 import type { CustomTool, CustomToolContext } from "../extensibility/custom-tools/types";
@@ -527,6 +573,9 @@ import {
 import { getCurrentThemeName, theme } from "../modes/theme/theme";
 import { type PlanModeState, restoredPlanFilePath } from "../plan-mode/state";
 import autoContinuePrompt from "../prompts/system/auto-continue.md" with { type: "text" };
+import readOnlyCompactionReminderTemplate from "../prompts/system/compaction-readonly-reminder.md" with {
+	type: "text",
+};
 import eagerTodoPrompt from "../prompts/system/eager-todo.md" with { type: "text" };
 import ircIncomingTemplate from "../prompts/system/irc-incoming.md" with { type: "text" };
 import ircPeerRosterTemplate from "../prompts/system/irc-peer-roster.md" with { type: "text" };
@@ -535,6 +584,7 @@ import planModeReferencePrompt from "../prompts/system/plan-mode-reference.md" w
 import planModeToolDecisionReminderPrompt from "../prompts/system/plan-mode-tool-decision-reminder.md" with {
 	type: "text",
 };
+import reviewRecoveryOverflowPrompt from "../prompts/system/ralplan-review-recovery-overflow.md" with { type: "text" };
 import responseLanguageReminderTemplate from "../prompts/system/response-language-reminder.md" with { type: "text" };
 import ttsrInterruptTemplate from "../prompts/system/ttsr-interrupt.md" with { type: "text" };
 import ttsrToolBlockedReminderTemplate from "../prompts/system/ttsr-tool-blocked-reminder.md" with { type: "text" };
@@ -554,7 +604,11 @@ import type { InheritedContextGate } from "../sdk/inherited-context";
 import { buildSyntheticModelId, syntheticNamespaceCollision } from "../sdk/model-profile-model";
 import { sanitizePromptFailure } from "../sdk/prompt-failure";
 import { obfuscateMessages, type SecretObfuscator } from "../secrets/obfuscator";
-import { formatNoCredentialOnboardingError, NoModelSelectedError } from "../setup/model-onboarding-guidance";
+import {
+	formatNoCredentialOnboardingError,
+	ModelUnavailableError,
+	NoModelSelectedError,
+} from "../setup/model-onboarding-guidance";
 import {
 	type ActiveStateSignature,
 	activeStateSignaturesEqual,
@@ -575,7 +629,13 @@ import { invalidateHostMetadata } from "../ssh/connection-manager";
 import { buildVolatileProjectContext } from "../system-prompt";
 import { DelegationHintController } from "../task/delegation-hint";
 import { SessionTaskPool } from "../task/task-pool";
-import { modelSupportsThinkingOff, resolveThinkingLevelForModel, toReasoningEffort } from "../thinking";
+import {
+	getModelDefaultThinkingLevel,
+	modelSupportsThinkingOff,
+	resolveThinkingLevelForModel,
+	toReasoningEffort,
+	toReasoningOptions,
+} from "../thinking";
 import {
 	buildDiscoverableToolSearchIndex,
 	collectDiscoverableTools,
@@ -594,7 +654,10 @@ import {
 	notifyWorkflowGateEmitterChanged,
 } from "../tools/ask-answer-registry";
 import { assertEditableFile } from "../tools/auto-generated-guard";
-import { expireBrowserReleaseForOwner, releaseTabsForOwner } from "../tools/browser/tab-supervisor";
+import {
+	expireBrowserReleaseForOwnerIfLoaded as expireBrowserReleaseForOwner,
+	releaseTabsForOwnerIfLoaded as releaseTabsForOwner,
+} from "../tools/browser/owner-cleanup";
 import type { CheckpointState } from "../tools/checkpoint";
 import type { ConfineNetworkMode } from "../tools/confine-sandbox";
 import { type CredentialBoundary, createHostedChildCredentialBoundary } from "../tools/credential-boundary";
@@ -614,6 +677,7 @@ import { ToolAbortError, ToolError } from "../tools/tool-errors";
 import { clampTimeout } from "../tools/tool-timeouts";
 import { guardToolForUltragoalAsk } from "../tools/ultragoal-ask-guard";
 import { WorkspaceConfinement } from "../tools/workspace-confine";
+import { type AudioFileReference, audioMimeType, prepareAudio } from "../utils/audio";
 import { parseCommandArgs } from "../utils/command-args";
 import { type EditMode, resolveEditMode } from "../utils/edit-mode";
 import { extractFileMentions, generateFileMentionMessages } from "../utils/file-mentions";
@@ -621,6 +685,7 @@ import { generateSessionRecap, selectRecapModel } from "../utils/recap-generator
 import { invalidateSessionTitleGeneration } from "../utils/session-title-generation";
 import * as titleGenerator from "../utils/title-generator";
 import { buildNamedToolChoice, buildNamedToolChoiceResult } from "../utils/tool-choice";
+import { prepareCodexVideo } from "../utils/video-read";
 import {
 	buildWorkflowIntentDiff,
 	WORKFLOW_INTENT_DIFF_CUSTOM_TYPE,
@@ -647,7 +712,10 @@ import {
 	type FallbackChainRuntimeState,
 	sanitizeCompactionCandidateFailureMessage,
 } from "./fallback-chain-controller";
-import { markManagedAppendIdentityMismatchNoticed } from "./internal/managed-session-storage";
+import {
+	ManagedCommittedMutationError,
+	markManagedAppendIdentityMismatchNoticed,
+} from "./internal/managed-session-storage";
 import { PromptPreflightCancelledError, QueuedSubmissionUncertainError } from "./internal/prompt-ingress-refusal";
 
 export { ContextClearDeliveryError } from "./context-clear";
@@ -700,6 +768,7 @@ import {
 	wrapUntrustedContent,
 } from "./messages";
 import { operatorErrorMessage } from "./operator-error-message";
+import { isPathFreeSharingViolationRefusal } from "./passing-refusal";
 import { isLegacyProviderSafetyStopMessage } from "./provider-safety-stop";
 import { isHiddenUserCompanion, isUserAuthoredQueuedMessage } from "./queued-messages";
 import type { SessionRecapAppendResult, SessionRecapInput } from "./recap";
@@ -735,9 +804,9 @@ import {
 	buildSessionContext,
 	createReadonlySessionManager,
 	GraphSuccessorUnavailableError,
-	getLatestCompactionEntry,
 	getSessionMessageEntryId,
 	getSessionMessageObservationId,
+	hasEffectiveThinkingLevelChange,
 	isFreshAuditRestartRecoveryWarningMessage,
 	SESSION_LIMIT_RECOVERY_ACTIONS,
 	SessionAppendPersistenceError,
@@ -748,6 +817,7 @@ import {
 	transferSessionMessageIdentity,
 } from "./session-manager";
 import { getEntriesForInternalRead, getSessionContextForInternalRead } from "./session-manager-internal";
+import { SessionStorageExactReplacementCommittedError } from "./session-storage";
 import {
 	bindToolLineage,
 	classifyOwnedEnvelope,
@@ -769,6 +839,20 @@ import { TerminalIdleAdmissionError, YieldQueue } from "./yield-queue";
 
 /** Internal lifecycle capability; not a public session control. */
 export const prepareIdleRelease = Symbol("prepareIdleRelease");
+
+/** Internal capability for joining startup work before extension and registry resources are released; browser leases keep their independent expiry policy. */
+export const disposalJoinCapability: unique symbol = Symbol.for("gajae-code.agent-session.disposal-join.v1");
+
+/** Internal capability for releasing session-owned resources only after every tool session cleanup settles. */
+export const postToolSessionCleanupCapability: unique symbol = Symbol.for(
+	"gajae-code.agent-session.post-tool-session-cleanup.v1",
+);
+
+type ToolCleanupFailure = { label: string; error: unknown };
+type ToolSessionCleanup = () => Promise<void> | void;
+/** Unique registration identity so unregister/re-register of the same callback stays distinct. */
+type ToolSessionCleanupRegistration = { readonly cleanup: ToolSessionCleanup };
+type ToolSessionCleanupSet = Set<ToolSessionCleanupRegistration>;
 
 /** Internal built-in monitor ingress; public custom-message sends remain fenced. */
 export const captureMonitorNotificationDestination = Symbol("captureMonitorNotificationDestination");
@@ -819,7 +903,31 @@ interface CompactionStateSnapshot {
 }
 
 const FILE_MUTATION_TOOLS = new Set(["write", "edit", "apply_patch", "ast_edit"]);
+const READ_ONLY_COMPACTION_REMINDER_TYPE = "read-only-compaction-reminder";
 const MAX_RECENT_FILE_MUTATIONS = 12;
+
+/**
+ * Tools that cannot mutate workspace files, session state, or external state. Any active tool
+ * outside this allowlist -- including custom, MCP, and newly added tools -- is treated as
+ * mutation-capable so the read-only reminder never terminates a session that can still act.
+ * Discovery tools that can activate other tools (for example `search_tool_bm25`) are excluded.
+ */
+const READ_ONLY_TOOLS = new Set([
+	"read",
+	"search",
+	"find",
+	"ast_grep",
+	"web_search",
+	"calc",
+	"skill_discovery",
+	"yield",
+	"report_finding",
+	"report_metric",
+]);
+
+function isReadOnlyCompactionReminder(message: AgentMessage): boolean {
+	return message.role === "custom" && message.customType === READ_ONLY_COMPACTION_REMINDER_TYPE;
+}
 
 function collectFileMutationPaths(toolName: string, args: unknown): string[] {
 	if (!FILE_MUTATION_TOOLS.has(toolName) || !args || typeof args !== "object" || Array.isArray(args)) return [];
@@ -930,6 +1038,20 @@ function renderWorkflowRecoveryContext(recovery: WorkflowRecoveryProjection): st
 		? fenceClippedCompactionText(recovery.nextAction.goalId, RECOVERY_GOAL_ID_MAX)
 		: "";
 	lines.push(`Next action: ${recovery.nextAction.actionClass}${nextGoalId ? ` (${nextGoalId})` : ""}`);
+	if (recovery.nextAction.detail) {
+		const raw = recovery.nextAction.detail;
+		const limit = 2400;
+		// Reserve the full escaped size, but keep shell arguments literal in the prompt.
+		const escaped = sanitizeCompactionStateText(raw, limit + 1);
+		let detail = escaped;
+		if (recovery.skill === "ralplan" && raw !== escaped) {
+			detail = `<![CDATA[${raw}]]>`;
+		}
+		if (escaped.length > limit || detail.length > limit || (detail !== escaped && /]]>|\r|\n/.test(raw))) {
+			detail = prompt.render(reviewRecoveryOverflowPrompt).trim();
+		}
+		lines.push(`Recovery procedure: ${detail}`);
+	}
 	if (recovery.provenance.sha256) lines.push(`Contract digest: ${recovery.provenance.sha256}`);
 	return lines;
 }
@@ -1049,6 +1171,7 @@ export interface ModelSelectionRollbackDurableState {
 					readonly origin: string;
 					readonly identity?: string;
 					readonly explicitHead?: boolean;
+					readonly preserveGlobalProfile?: true;
 			  }
 			| undefined;
 	};
@@ -1087,6 +1210,8 @@ export type AgentSessionEvent =
 			errorMessage?: string;
 			/** True when compaction was skipped for a benign reason (no model, no candidates, nothing to compact). */
 			skipped?: boolean;
+			/** Mid-run failures also arrive as a terminal assistant message, so skip the duplicate UI warning. */
+			suppressFailureWarning?: boolean;
 			continuationSkipReason?: AutoCompactionContinuationSkipReason;
 	  }
 	| {
@@ -1117,6 +1242,7 @@ export type AgentSessionEvent =
 	| { type: "subagent_steer_message"; message: CustomMessage }
 	| { type: "notice"; level: "info" | "warning" | "error"; message: string; source?: string }
 	| { type: "thinking_level_changed"; thinkingLevel: ThinkingLevel | undefined }
+	| { type: "model_changed"; model: string | null }
 	| { type: "goal_updated"; goal: Goal | null; state?: GoalModeState };
 
 export type QueuedInputDelivery = "steer" | "followUp";
@@ -1278,6 +1404,8 @@ export interface AgentSessionConfig {
 	skillsSettings?: SkillsSettings;
 	/** Model registry for API key resolution and model discovery */
 	modelRegistry: ModelRegistry;
+	/** @internal Providers whose embedded startup discovery could not renew OAuth. */
+	deferredModelProviders?: ReadonlySet<string>;
 	/** Task recursion depth for nested sessions. Top-level sessions use 0. */
 	taskDepth?: number;
 	/** Session-tree task concurrency pool shared with the tool session. Default: a new pool for this session. */
@@ -1331,6 +1459,12 @@ export interface AgentSessionConfig {
 	/** Rebuild the SSH tool from current capability discovery results. */
 	reloadSshTool?: () => Promise<AgentTool | null>;
 	requestedToolNames?: ReadonlySet<string>;
+	/**
+	 * Exact tool-name allowlist. When set, every tool source (custom, plugin/extension,
+	 * inherited/owned MCP, discovery, built-in) is confined to these names at
+	 * registration, selection, and dispatch time, including later catalog updates.
+	 */
+	strictToolAllowlist?: readonly string[];
 	/** Optional per-session allowlist for tools exposed through search_tool_bm25. */
 	discoverableToolAllowedNames?: readonly string[];
 	/** Optional accessor for live MCP server instructions, injected as untrusted user-role request data. */
@@ -1475,6 +1609,12 @@ type PreSubmitBuilder = {
 
 /** Options for AgentSession.prompt() */
 export interface PromptOptions {
+	/** Explicit local video attachments, separate from provider-independent content. */
+	videoReferences?: VideoReferenceContent[];
+	/** Explicit local references; the session verifies and decodes them before admission. */
+	audioAttachments?: AudioFileReference[];
+	/** @internal Original user input before any rewrite, used to authorize media mentions. */
+	originalInputText?: string;
 	/** @internal A TUI rewrite may resolve as a skill here after a registry refresh. */
 	inputRewritten?: true;
 	/** Refresh the existing queue UI when a selection-fenced local submission changes ownership. */
@@ -1510,10 +1650,18 @@ export interface PromptOptions {
 	 * agent execution begins. SDK bus installs a closure that fsyncs acceptance.
 	 */
 	onPreflightAcceptCommit?: () => void | Promise<void>;
+	/**
+	 * @internal Side-effect-free guard re-run immediately before every core agent
+	 * attempt, including native busy-wait retries. Unlike onPreflightAcceptCommit
+	 * it may run more than once and must not persist or mutate.
+	 */
+	onAttemptPreflight?: () => void;
 	/** Ordinary model prompt's core acceptance observer, initially before agent_start, then for replacement
 	 * handles of that exact logical run until prompt settles. Observer errors are contained.
 	 * Does not fire for locally handled commands or skill invocations. Not a persistence fence. */
 	onRunAccepted?: (handle: AttemptRunHandle) => void | Promise<void>;
+	/** Terminal result of this prompt's local handler only; never emitted for a transformed model prompt. */
+	onLocalCommandOutcome?: (outcome: "completed" | "failed") => void;
 	/** Skill-only: prepared metadata before the durable fence (path/lineCount/cleanedArgs). */
 	onSkillPrepared?: (meta: { name: string; path: string; lineCount?: number; cleanedArgs?: string }) => void;
 	/** Optional invocation-scoped cancellation fence used before an accepted skill starts execution. */
@@ -1527,6 +1675,10 @@ export type QueuedRunStartFailure = { readonly disposition: "not-started"; reado
 export interface SendUserMessageOptions {
 	/** Internal ACP invocation policy, not an attachment-wide capability. */
 	holdAwaitedJobs?: boolean;
+	/** Explicit local video attachments; prepared under the invocation admission and cancellation fence. */
+	videoReferences?: VideoReferenceContent[];
+	/** Explicit local audio references; prepared under the invocation admission and cancellation fence. */
+	audioAttachments?: AudioFileReference[];
 	deliverAs?: QueuedInputDelivery;
 	/** Preserve a busy SDK dispatch as queued work across an admission fence. */
 	queuedAtDispatch?: boolean;
@@ -1567,10 +1719,14 @@ export interface TrackedSendUserMessageOptions extends SendUserMessageOptions {
 
 type SendUserMessageDispatchOptions = SendUserMessageOptions & {
 	trackSubmission?: boolean;
-	expectedSdkRunToken?: string;
+	/** Exact active turn token, or null to require an idle admission. */
+	expectedSdkRunToken?: string | null;
 };
 
-type InternalPromptOptions = PromptOptions & { sdkRunToken?: string };
+type InternalPromptOptions = PromptOptions & {
+	sdkRunToken?: string;
+	expectedSdkRunToken?: string | null;
+};
 type PromptAdmissionFence = {
 	generation: number;
 	signal: AbortSignal;
@@ -1852,6 +2008,8 @@ const KIMI_CODE_FIRST_EVENT_TIMEOUT_MESSAGES = {
 } as const;
 
 const ALIBABA_TOKEN_PLAN_PROVIDER = "alibaba-token-plan";
+/** Descriptive identity only. Older ordinary selections can have the same opaque identity. */
+const SESSION_LOCAL_PRESERVED_DEFAULT_CHAIN_IDENTITY = "session-local-preserved-global-profile";
 const ALIBABA_TOKEN_PLAN_FIRST_EVENT_TIMEOUT_MESSAGES = {
 	"openai-responses": new Set([
 		PROVIDER_FIRST_EVENT_TIMEOUT_ERROR,
@@ -1881,6 +2039,28 @@ function terminalProviderFirstEventTimeoutIdentity(errorMessage: string): string
 		? PROVIDER_FIRST_EVENT_TIMEOUT_ERROR
 		: errorMessage;
 }
+const MAX_COMPACTION_PROVIDER_ERROR_CHARS = 300;
+
+/** Redact and flatten provider-controlled error text to one bounded display line. */
+function sanitizeCompactionProviderError(providerError: string, credentials: readonly string[] = []): string {
+	const sanitized = sanitizeCompactionCandidateFailureMessage(providerError, credentials);
+	const flattened = sanitizeDisplayLine(sanitized).replace(/\s+/gu, " ").trim();
+	if (flattened.length <= MAX_COMPACTION_PROVIDER_ERROR_CHARS) return flattened;
+	return `${flattened.slice(0, MAX_COMPACTION_PROVIDER_ERROR_CHARS - 3)}...`;
+}
+
+/** Local reset time, with the date when it is not today: weekly limits reset days later. */
+function formatLocalBackoffTime(timestamp: number): string {
+	const until = new Date(timestamp);
+	const sameDay = until.toDateString() === new Date().toDateString();
+	return until.toLocaleString(undefined, {
+		...(sameDay ? {} : { month: "short", day: "numeric" }),
+		hour: "2-digit",
+		minute: "2-digit",
+		hour12: false,
+	});
+}
+
 function attachRetryableAtHint(errorMessage: string | undefined, retryableAt: number): string {
 	if (!Number.isFinite(retryableAt)) return errorMessage?.trim() || "";
 	let iso: string;
@@ -2120,7 +2300,18 @@ interface BtwPrefixScopeState {
 	instruction: string;
 }
 
-type BtwAttemptEnd = { kind: "done" } | { kind: "failed"; message: string } | { kind: "incomplete" };
+type BtwAttemptEnd = { kind: "done" } | { kind: "failed"; error: AssistantMessage } | { kind: "incomplete" };
+
+function sessionDispatchError(message: AssistantMessage): Error {
+	const error = localDispatchRefusalErrorFromMessage(message);
+	// Only carry the session's own evidence across the message-to-error conversion.
+	if (isLocalModelRefusal(message)) markLocalModelRefusal(error);
+	return error;
+}
+
+function isModelUnavailableDispatchRefusal(error: unknown): boolean {
+	return isLocalDispatchRefusalError(error) && isLocalModelRefusal(error);
+}
 
 /** Detached copy of a provider dispatch: fresh headers and a copied body, so a hook cannot alter the original frame. */
 function copyProviderDispatch(dispatch: ProviderDispatch): ProviderDispatch {
@@ -2238,14 +2429,6 @@ export function isSessionDisposalIncompleteError(error: unknown): error is Sessi
 	return error instanceof Error && error.name === "SessionDisposalIncompleteError";
 }
 
-const AGENT_BASH_ARTIFACT_SAVE_DIAGNOSTIC_MAX_BYTES = 256;
-
-function boundAgentBashArtifactSaveDiagnostic(error: unknown): string {
-	const message = (error instanceof Error ? error.message : String(error)).replace(/\s+/gu, " ").trim();
-	const normalized = message || "unknown storage error";
-	return truncateHeadBytes(normalized, AGENT_BASH_ARTIFACT_SAVE_DIAGNOSTIC_MAX_BYTES).text;
-}
-
 function summarizeAgentBashArtifactSave(
 	artifactId: string,
 	originalText: string,
@@ -2272,7 +2455,7 @@ export async function saveAgentBashOriginalArtifact(
 		if (!artifactId) return { status: "unavailable" };
 		return summarizeAgentBashArtifactSave(artifactId, originalText);
 	} catch (error) {
-		return { status: "failed", diagnostic: boundAgentBashArtifactSaveDiagnostic(error) };
+		return { status: "failed", diagnostic: boundArtifactSaveDiagnostic(error) };
 	}
 }
 
@@ -2826,7 +3009,16 @@ interface BackgroundIrcExchange {
 	readonly snapshotClearRootId?: string | null;
 }
 type QueuedFollowUpOwner = { cancel(): boolean };
+type PreparedAudioInput = { attachments: AudioAttachment[]; diagnostics: string[] };
+const AUDIO_UNAVAILABLE_DIAGNOSTIC = "(audio not attached: native audio input is unavailable for this request)";
+const AUDIO_PREPARATION_FAILED_DIAGNOSTIC = "(audio not attached: audio preparation failed)";
+const AUDIO_INLINE_LIMIT_DIAGNOSTIC = "(audio not attached: audio exceeds the inline media limit)";
 type QueueFollowUpOptions = {
+	videoReferences?: VideoReferenceContent[];
+	audioAttachments?: AudioFileReference[];
+	/** @internal Original user input before any rewrite, used to authorize media mentions. */
+	originalInputText?: string;
+	audioPrepared?: boolean;
 	forceOneAtATime?: boolean;
 	claimsGenuineUserIntent?: boolean;
 	onPromoted?: (promotion: { startsOwnRun?: boolean; removed?: boolean }) => void;
@@ -3088,13 +3280,36 @@ export function getStreamingEditToolCallForEvent(
 	return parsed;
 }
 
+/**
+ * Race a promise against a cancellable timeout whose timer is unref'd and cleared
+ * as soon as the promise settles, so completed disposal/abort steps never keep a
+ * strong timer pinning the disposed AgentSession graph in memory.
+ */
+function raceWithCancellableTimeout<T, U = T>(
+	promise: Promise<T>,
+	timeoutMs: number,
+	onTimeout: () => U,
+): Promise<T | U> {
+	const delayMs = Math.max(0, timeoutMs);
+	const { promise: timeoutPromise, resolve } = Promise.withResolvers<U>();
+	const timer = setTimeout(() => {
+		resolve(onTimeout());
+	}, delayMs);
+	timer.unref?.();
+	return Promise.race([promise, timeoutPromise]).finally(() => {
+		clearTimeout(timer);
+	});
+}
+
 /** Test-only counters for AgentSession event fan-out hot-path assertions. */
 export const __agentSessionPerfCounters = {
 	listenerSnapshotRebuilds: 0,
 	messageUpdateExtensionQueues: 0,
+	messageUpdateSyncFastPaths: 0,
 	reset(): void {
 		this.listenerSnapshotRebuilds = 0;
 		this.messageUpdateExtensionQueues = 0;
+		this.messageUpdateSyncFastPaths = 0;
 	},
 };
 
@@ -3465,17 +3680,61 @@ export interface AgentSessionProfileInstalledOverrideState {
 	agentModelOverrides: ReadonlyMap<string, ModelSelectorValue | undefined>;
 	installedModelRoles: ReadonlyMap<string, ModelSelectorValue>;
 	installedAgentModelOverrides: ReadonlyMap<string, ModelSelectorValue>;
+	installedModelRoleEntryRevisions?: ReadonlyMap<string, symbol | undefined>;
+	installedAgentModelOverrideEntryRevisions?: ReadonlyMap<string, symbol | undefined>;
+	failedModelRoleExclusions?: ReadonlyMap<string, ModelSelectorValue | undefined>;
+	failedAgentModelOverrideExclusions?: ReadonlyMap<string, ModelSelectorValue | undefined>;
 	manualModelRoles: ReadonlySet<string>;
 	manualAgentModelOverrides: ReadonlySet<string>;
 	configuredAgentModelOverrides: ReadonlySet<string>;
 	configuredDefaultChain?: readonly string[];
+	proxyPolicyKey?: string;
 	preProfileModel: Model | undefined;
 	projectSourcedActivation?: boolean;
+	modelRolesOverrideRevision?: symbol;
+	agentModelOverridesOverrideRevision?: symbol;
 	activationRoleWrites?: Readonly<Record<string, number>>;
 	activationDurableModelRoles?: Readonly<Record<string, ModelSelectorValue>>;
 	activationDurableAgentModelOverrides?: Readonly<Record<string, ModelSelectorValue>>;
 	activationDurableConfigFingerprint?: string;
 	activationDurableConfigWriteEpoch?: number;
+}
+
+interface PreservedGlobalDefaultRestore {
+	model?: Model;
+	explicitThinkingLevel?: ThinkingLevel;
+	entries: readonly string[];
+	identity?: string;
+	activeIndex: number;
+	skips: Array<{ selector: string; reason: string }>;
+	settingsDefault?: { entries: readonly string[]; generation: number | undefined };
+	settingsFallbackEntries?: readonly string[];
+	settingsFallbackActiveIndex?: number;
+	settingsFallbackSkips?: Array<{ selector: string; reason: string }>;
+}
+
+interface RestoredProfileRuntimeBindingPublication {
+	profileName: string;
+	modelRolesRevision: symbol;
+	agentModelOverridesRevision: symbol;
+	previousModelRolesOverrideRevision: symbol | undefined;
+	previousAgentModelOverridesOverrideRevision: symbol | undefined;
+	previousModelRolesOverride: Record<string, ModelSelectorValue> | undefined;
+	previousAgentModelOverridesOverride: Record<string, ModelSelectorValue> | undefined;
+	previousModelRoleEntryRevisions: ReadonlyMap<string, symbol>;
+	previousAgentModelOverrideEntryRevisions: ReadonlyMap<string, symbol>;
+	previousActiveModelProfile: string | undefined;
+	previousActivatedModelProfile: string | undefined;
+	previousProjectSourcedActivation: boolean;
+	previousProfileInstalledOverrideState: AgentSessionProfileInstalledOverrideState;
+	temporaryModelRoles: Readonly<Record<string, ModelSelectorValue>>;
+	temporaryAgentModelOverrides: Readonly<Record<string, ModelSelectorValue>>;
+	temporaryBaseModelRoles: Readonly<Record<string, ModelSelectorValue>>;
+	temporaryBaseAgentModelOverrides: Readonly<Record<string, ModelSelectorValue>>;
+	publishedModelRoles?: PublishedOverrideSnapshot;
+	publishedAgentModelOverrides?: PublishedOverrideSnapshot;
+	publishedModelRoleEntryRevisions?: ReadonlyMap<string, symbol>;
+	publishedAgentModelOverrideEntryRevisions?: ReadonlyMap<string, symbol>;
 }
 
 export interface PreparedProfileModelSelection {
@@ -3802,6 +4061,12 @@ export class AgentSession {
 	getSessionAgentDir(): string {
 		return this.#requestedAgentDir ?? this.settings.getAgentDir();
 	}
+
+	#skipWorkflowProjectSettings(): boolean {
+		// Caller-provided settings cannot lift a session's filesystem confinement.
+		return this.sessionManager.isFilesystemConfined() || this.settings.skipsProjectSettings;
+	}
+
 	readonly memoryBackend: LazyService<MemoryBackend>;
 	readonly notificationSessionController: NotificationSessionController | undefined;
 	readonly taskDepth: number;
@@ -3834,6 +4099,10 @@ export class AgentSession {
 	#activatedModelProfile: string | undefined;
 	#activatedModelProfileProjectSourced = false;
 	#unavailableModelProfile: string | undefined;
+	/** Session-only model pick kept the shared global profile and roles intact. */
+	#sessionLocalModelSelection = false;
+	/** A new-session model restore did not finish; keep the successor blocked until it does. */
+	#pendingSessionModelRestore = false;
 	#sessionAgentModelSelections: Record<string, string> = {};
 	#sessionAgentModelSelectionOwner:
 		| {
@@ -3852,6 +4121,12 @@ export class AgentSession {
 	#activeProfileInstalledAgentOverrides = new Map<string, ModelSelectorValue | undefined>();
 	#activeProfileInstalledRoleValues = new Map<string, ModelSelectorValue>();
 	#activeProfileInstalledAgentOverrideValues = new Map<string, ModelSelectorValue>();
+	#activeProfileInstalledRoleEntryRevisions = new Map<string, symbol | undefined>();
+	#activeProfileInstalledAgentOverrideEntryRevisions = new Map<string, symbol | undefined>();
+	#failedProfileModelRoleExclusions = new Map<string, ModelSelectorValue | undefined>();
+	#failedProfileAgentModelOverrideExclusions = new Map<string, ModelSelectorValue | undefined>();
+	#activeProfileModelRolesOverrideRevision: symbol | undefined;
+	#activeProfileAgentModelOverridesOverrideRevision: symbol | undefined;
 	#activeProfileActivationRoleWrites: Record<string, number> = {};
 	#activeProfileActivationDurableRoles:
 		| {
@@ -3864,6 +4139,13 @@ export class AgentSession {
 	#activeProfileManualModelRoles = new Set<string>();
 	#activeProfileManualAgentModelOverrides = new Set<string>();
 	#activeProfileConfiguredAgentModelOverrides = new Set<string>();
+	#activeProfileProxyPolicyKey: string | undefined;
+	#profileActivationPersistedRoleBaseline:
+		| {
+				modelRoles: Readonly<Record<string, ModelSelectorValue>>;
+				agentModelOverrides: Readonly<Record<string, ModelSelectorValue>>;
+		  }
+		| undefined;
 	#preProfileModel: Model | undefined;
 	/** Session whose one-shot automatic startup model bind authorization was consumed. */
 	#startupModelBindConsumedSessionId: string | undefined;
@@ -4997,6 +5279,8 @@ export class AgentSession {
 	#retryPromise: Promise<void> | undefined = undefined;
 	#retryResolve: (() => void) | undefined = undefined;
 	#defaultFallbackController: FallbackChainController | undefined;
+	/** Selectors that failed an actual managed request on a controller's current sticky selection. */
+	#preservedProfileRequestFailedSelectors = new WeakMap<FallbackChainController, Set<string>>();
 	#defaultFallbackMaterializationValidation:
 		| {
 				sessionManager: SessionManager;
@@ -5255,6 +5539,7 @@ export class AgentSession {
 	/** MCP tool names skipped because a non-MCP tool already holds them. */
 	#startupTurnBarrier: Promise<void> | undefined;
 	#startupTurnBarrierPending = false;
+	#startupCatalogAwaited = false;
 	#pendingPythonMessages: Array<{
 		message: PythonExecutionMessage;
 		onPersisted?: () => void;
@@ -5326,8 +5611,17 @@ export class AgentSession {
 	#disposeDeadlineExpired: PromiseWithResolvers<void> | undefined;
 	#disposeTimeoutMs = SIGNAL_TEARDOWN_TIMEOUT_MS;
 	#disposeActiveStepLabel: string | undefined;
-	readonly #toolSessionCleanups = new Set<() => Promise<void> | void>();
-	readonly #toolSessionTransitionCleanups = new Set<() => Promise<void> | void>();
+	readonly #disposalJoins = new Set<() => Promise<void> | void>();
+	#disposalJoinDrain: Promise<void> | undefined;
+	readonly #toolSessionCleanups: ToolSessionCleanupSet = new Set();
+	readonly #toolSessionTransitionCleanups: ToolSessionCleanupSet = new Set();
+	readonly #postToolSessionCleanups: ToolSessionCleanupSet = new Set();
+	readonly #toolCleanupRuns = new Map<ToolSessionCleanupSet, Promise<void>>();
+	readonly #toolCleanupRunSnapshots = new Map<ToolSessionCleanupSet, ReadonlySet<ToolSessionCleanupRegistration>>();
+	#fullToolCleanupRun: Promise<readonly ToolCleanupFailure[]> | undefined;
+	#fullToolCleanupGracefulJoin = false;
+	#fullToolCleanupAttempts: Map<ToolSessionCleanupSet, Promise<void>> | undefined;
+	#toolCleanupRegistrationClosed = false;
 	readonly #deferredOwnerShutdownFinalizations = new Set<Promise<void>>();
 	#newSessionTransition: Promise<boolean> | undefined;
 	#assertCommittedAuditSeed?: () => void;
@@ -5437,6 +5731,12 @@ export class AgentSession {
 
 	// Model registry for API key resolution
 	#modelRegistry: ModelRegistry;
+	readonly #deferredModelProviders?: ReadonlySet<string>;
+	// Per active model: the current row it was last compared with, and whether both publish the same definition.
+	#catalogBindingVerdicts = new WeakMap<Model, { row: Model; same: boolean }>();
+	// Rows whose smaller context window was adopted before context transformation; validate once
+	// against the transformed provider context so an appended context cannot bypass the fit guard.
+	#pendingTransformedWindowValidation = new WeakSet<Model>();
 
 	// Tool registry and prompt builder for extensions
 	#toolRegistry: Map<string, AgentTool>;
@@ -5473,6 +5773,7 @@ export class AgentSession {
 	#resolveMcpServerIdentity: ((serverName: string) => string | undefined) | undefined;
 	#reloadSshTool: (() => Promise<AgentTool | null>) | undefined;
 	#requestedToolNames: ReadonlySet<string> | undefined;
+	#videoReadExplicitlyDisabled = false;
 	#baseSystemPrompt: string[];
 	#initialWorkspaceTree: WorkspaceTree | undefined;
 	#skipIgnoreFiles: boolean;
@@ -5517,6 +5818,7 @@ export class AgentSession {
 	#committedExplicitMCPToolSelectionPersistsForContext = true;
 	#mcpCatalogGeneration = 0;
 	#baselineDiscoveredBuiltinToolNames = new Set<string>();
+	#strictToolAllowlist: ReadonlySet<string> | undefined;
 	#discoverableToolAllowedNames: ReadonlySet<string> | undefined;
 	#gjcSubskillToolNames = new Set<string>();
 	#gjcSubskillToolSignature: string | undefined;
@@ -5746,6 +6048,10 @@ export class AgentSession {
 
 	#providerSessionState = new Map<string, ProviderSessionState>();
 	#temporaryProviderSessionScopes: TemporaryProviderSessionScopeRecord[] = [];
+	/** Active maintenance one-shot calls that may still be streaming over session provider state. */
+	#activeMaintenanceProviderCalls = 0;
+	/** Provider session states retired during active maintenance; closed once all maintenance settles. */
+	readonly #deferredProviderSessionCloses = new Map<ProviderSessionState, { providerKey: string; reason: string }>();
 
 	/**
 	 * Provider keys for which the Anthropic fast-mode auto-fallback fired this
@@ -5816,6 +6122,19 @@ export class AgentSession {
 		});
 	}
 
+	#sessionModelRestorePendingError(): AgentBusyError {
+		return Object.assign(
+			new AgentBusyError(
+				"Session model restore is incomplete; start a new session after profile ownership stabilizes.",
+			),
+			{ code: "busy" },
+		);
+	}
+
+	#assertSessionModelRestoreReady(): void {
+		if (this.#pendingSessionModelRestore) throw this.#sessionModelRestorePendingError();
+	}
+
 	/**
 	 * Refuse a new turn before any effect once this session's transcript is known to
 	 * refuse writes. The manager has latched a persistence failure that its next append
@@ -5856,7 +6175,8 @@ export class AgentSession {
 		if (appendRejection && appendRejection !== latchedAtEntry) throw appendRejection;
 	}
 
-	#assertSessionAdmissionOpen(): void {
+	#assertSessionAdmissionOpen(options?: { allowPendingModelRestore?: boolean }): void {
+		if (options?.allowPendingModelRestore !== true) this.#assertSessionModelRestoreReady();
 		if (
 			this.#sessionAdmissionClosing ||
 			this.#sessionAdmissionClosed ||
@@ -5870,13 +6190,13 @@ export class AgentSession {
 
 	/** Atomically refuse busy retirement or fence every prompt admission until disposal. */
 	prepareCloseIfIdle(): void {
-		this.#assertSessionAdmissionOpen();
+		this.#assertSessionAdmissionOpen({ allowPendingModelRestore: true });
 		this.#assertIdleForRetirement();
 		this.#sessionAdmissionClosing = true;
 	}
 
 	async [prepareIdleRelease](sessionId: string): Promise<{ released: true }> {
-		this.#assertSessionAdmissionOpen();
+		this.#assertSessionAdmissionOpen({ allowPendingModelRestore: true });
 		const transcript = this.sessionManager;
 		const file = transcript.getSessionFile();
 		if (!file || !transcript.isPersisted() || transcript.getSessionId() !== sessionId)
@@ -6620,6 +6940,18 @@ export class AgentSession {
 				: this.#disposeAbortController.signal;
 			try {
 				await awaitPromptInvocationPreflight(this.#awaitStartupTurnBarrier(startupSignal), startupSignal);
+				// Codex's account-scoped catalog appears only after startup discovery. Let it publish
+				// before the first Codex turn; prompt admission then rebinds the model to the current row.
+				const model = this.model;
+				if (
+					!this.#startupCatalogAwaited &&
+					model?.provider === "openai-codex" &&
+					this.#modelRegistry.isCatalogModel?.(model)
+				) {
+					const discovery = this.#modelRegistry.pendingStartupDiscovery?.(this.credentialSessionId);
+					if (discovery) await awaitPromptInvocationPreflight(discovery, startupSignal);
+					this.#startupCatalogAwaited = true;
+				}
 			} catch (error) {
 				// An idle delivery is unrecoverable in exactly two cases: the session is being
 				// torn down, or startup readiness itself rejected (the barrier stays rejected
@@ -6648,6 +6980,7 @@ export class AgentSession {
 			this.#sessionAdmissionClosed === "dispose" &&
 			options?.closedSelectionTransaction !== undefined &&
 			options.closedSelectionTransaction === this.#authorizedClosedSelectionTransaction;
+		this.#assertSessionModelRestoreReady();
 		if (
 			this.#uninitializedAuditRuntime() ||
 			(this.#sessionAdmissionClosed && !closedSelectionAuthorized()) ||
@@ -6689,6 +7022,7 @@ export class AgentSession {
 		}
 		try {
 			await options?.onAfterReadyForTests?.();
+			this.#assertSessionModelRestoreReady();
 			if (
 				entry.released ||
 				this.#uninitializedAuditRuntime() ||
@@ -6705,6 +7039,7 @@ export class AgentSession {
 			};
 			const admittedBody = () =>
 				this.#sessionAdmissionContext.run(entry, async () => {
+					this.#assertSessionModelRestoreReady();
 					if (kind === "prompt") {
 						await this.#recoverEagerDelegation();
 						if (
@@ -6788,6 +7123,21 @@ export class AgentSession {
 			if (!this.#abandonedInFlightPrompts.has(token) && generation !== this.#abortEpoch) return false;
 		}
 		return true;
+	}
+	/**
+	 * Host admission fence for prompt submissions: an exact expected SDK turn must
+	 * still be active, while `null` requires the session to be idle so a competing
+	 * turn cannot silently absorb the prompt as queued steering.
+	 */
+	#assertExpectedPromptRunFence(expectedSdkRunToken: string | null | undefined): void {
+		if (expectedSdkRunToken === undefined) return;
+		if (expectedSdkRunToken === null) {
+			if (this.#isLiveTurnBusy() || this.hasPromptAdmission)
+				throw Object.assign(new AgentBusyError("Session is not idle."), { code: "busy" });
+			return;
+		}
+		if (this.#activeSdkRunToken !== expectedSdkRunToken)
+			throw Object.assign(new Error("The expected SDK run is not active."), { code: "turn_not_active" });
 	}
 	#discardClosedTurnSuccessors(): void {
 		// Check before advancing the epoch, while the aborted turn's fence is
@@ -7800,6 +8150,9 @@ export class AgentSession {
 		}
 		this.#scopedModels = config.scopedModels ?? [];
 		this.#thinkingLevel = config.thinkingLevel;
+		if (this.#thinkingLevel !== undefined) {
+			this.agent.disableReasoning = this.#thinkingLevel === ThinkingLevel.Off;
+		}
 		this.#promptTemplates = config.promptTemplates ?? [];
 		this.#slashCommands = config.slashCommands ?? [];
 		this.#extensionRunner = config.extensionRunner;
@@ -7817,6 +8170,7 @@ export class AgentSession {
 		this.#customCommands = config.customCommands ?? [];
 		this.#skillsSettings = config.skillsSettings;
 		this.#modelRegistry = config.modelRegistry;
+		this.#deferredModelProviders = config.deferredModelProviders;
 		const originalGetApiKey = this.agent.getApiKey;
 		if (originalGetApiKey) {
 			const invokeOriginalGetApiKey = originalGetApiKey.bind(this.agent);
@@ -7837,17 +8191,11 @@ export class AgentSession {
 				if (shouldCapture && modelKey) this.#managedFallbackActiveCredentialRows.delete(modelKey);
 				if (override && model && storageProvider === override.storageProvider && modelKey === override.modelKey) {
 					this.#managedFallbackNextCredentialOverride = undefined;
-					const { apiKey, credentialRowId } = await this.#modelRegistry.getApiKeyWithCredentialRowId(
+					const fallbackApiKey = await this.#resolveManagedFallbackCredentialRow(
 						model,
-						this.credentialSessionId,
-						{ credentialSelector: { kind: "id", value: String(override.rowId) } },
+						override.credentialKind,
+						override.rowId,
 					);
-					if (isAuthenticated(apiKey)) {
-						if (shouldCapture && model) this.#captureManagedFallbackActiveCredential(model);
-						return credentialRowId === undefined ? apiKey : { apiKey, credentialId: credentialRowId };
-					}
-					// The preselected credential is no longer available; try to resolve another one of the same kind.
-					const fallbackApiKey = await this.#resolveManagedFallbackCredentialRow(model, override.credentialKind);
 					if (fallbackApiKey !== undefined) {
 						if (shouldCapture && model) this.#captureManagedFallbackActiveCredential(model);
 						return fallbackApiKey;
@@ -7912,13 +8260,7 @@ export class AgentSession {
 		>();
 		this.yieldQueue = new YieldQueue({
 			isHeld: () => this.#awaitedJobs.holding || this.#deferHeldAwaitedResults,
-			retainRejectedIdleBatch: messages =>
-				!this.#idleYieldAccepted &&
-				!this.#isDisposed &&
-				(this.#awaitedResultPending ||
-					messages.some(
-						message => message.role === "custom" && this.#monitorNotificationDestinations.has(message),
-					)),
+			retainRejectedIdleBatch: () => !this.#idleYieldAccepted && !this.#isDisposed,
 			onPermanentIdleFailure: (messages, error) => this.#surfaceUnadmittedAwaitedOutcomes(messages, error),
 			onEntriesRetained: (kind, entries) => {
 				if (kind !== "async-result") return;
@@ -8075,10 +8417,17 @@ export class AgentSession {
 				const identity = manager.getSessionIdentityGeneration();
 				const branch = this.#yieldBranchGeneration();
 				const transition = this.#sessionTransitionCompletion;
+				// An awaited batch already taken from the queue owns its delivery: an abort's
+				// queue drop must not clear it or cancel its ownership-gate wait before the
+				// gate settles (see awaited-jobs-held-host).
 				const deliverySignal = AbortSignal.any([
-					signal ?? this.#postPromptTasksAbortController.signal,
+					...(awaitedBatch
+						? []
+						: [
+								signal ?? this.#postPromptTasksAbortController.signal,
+								this.#promptPreflightAbortController.signal,
+							]),
 					this.#disposeAbortController.signal,
-					this.#promptPreflightAbortController.signal,
 				]);
 				// Mandated boundary comment (corrected turn semantics): same origin
 				// split as the streaming injector — an allowed owned-completion
@@ -8182,8 +8531,25 @@ export class AgentSession {
 						);
 						throw failure.error;
 					}
-					if (fresh) this.#resumeFromOwnedCompletion();
-					await this.agent.prompt(messages.length === 1 ? first : messages, {
+					// An awaited batch already at the ownership gate is out of an abort's reach: the gate's
+					// outcome decides whether its turn still runs, so only disposal cancels it there.
+					const revalidationSignal = awaitedBatch ? gateSignal : (signal ?? this.#disposeAbortController.signal);
+					await this.#revalidateActiveModelBinding(revalidationSignal);
+					if (abandoned()) return;
+					if (fenced()) {
+						deferred = true;
+						return "defer";
+					}
+					// An abort while the model was revalidated cancels this delivery, not only a later await.
+					if (!awaitedBatch && (signal?.aborted || this.#yieldDropEpoch !== dropEpoch))
+						throw promptPreflightCancelledError();
+					// Revalidation can await a pending provider-setup commit; classify any
+					// notifications that went stale during that wait before starting the run.
+					const readyFresh = classify();
+					const ready = messages[0];
+					if (!ready) return;
+					if (fresh || readyFresh) this.#resumeFromOwnedCompletion();
+					await this.agent.prompt(messages.length === 1 ? ready : messages, {
 						...this.#managedFallbackPromptOptions(),
 						onRunAccepted: (handle: AttemptRunHandle) => {
 							this.#idleYieldAccepted = true;
@@ -8306,11 +8672,18 @@ export class AgentSession {
 			),
 		);
 		this.agent.setBeforeModelRequest(async context => {
+			this.#reconcileReadOnlyCompactionReminder(context);
 			this.#deliverQueuedResponseLanguageReminder(context);
 			this.#requestThinkingPrefixDurable = !context.messages.some(
 				message => this.#requestScopedType(message) !== undefined,
 			);
 		});
+		this.agent.setProviderRequestModelResolver((model, context, sourceMessages) =>
+			this.#resolveProviderRequestModel(model, context.messages, {
+				validateTransformedContext: true,
+				sourceMessages,
+			}),
+		);
 		this.#convertToLlm = config.convertToLlm ?? convertToLlm;
 		this.#rebuildSystemPrompt = config.rebuildSystemPrompt;
 		this.#getMcpServerInstructions = config.getMcpServerInstructions;
@@ -8330,6 +8703,14 @@ export class AgentSession {
 		this.#discoveryMode =
 			config.discoveryMode ??
 			(configuredDiscoveryMode !== "off" ? configuredDiscoveryMode : this.#mcpDiscoveryEnabled ? "mcp-only" : "off");
+		this.#strictToolAllowlist = config.strictToolAllowlist
+			? new Set(config.strictToolAllowlist.map(name => name.toLowerCase()))
+			: undefined;
+		if (this.#strictToolAllowlist) {
+			for (const name of Array.from(this.#toolRegistry.keys())) {
+				if (!this.#isStrictToolNameAllowed(name)) this.#toolRegistry.delete(name);
+			}
+		}
 		this.#discoverableToolAllowedNames = config.discoverableToolAllowedNames
 			? new Set(config.discoverableToolAllowedNames.map(name => name.toLowerCase()))
 			: undefined;
@@ -8351,7 +8732,7 @@ export class AgentSession {
 		this.#mandatoryMCPToolNames = new Set(
 			(config.mandatoryMCPToolNames ?? [])
 				.map(name => name.toLowerCase())
-				.filter(name => this.#isRegisteredMcpTool(name)),
+				.filter(name => this.#isStrictToolNameAllowed(name) && this.#isRegisteredMcpTool(name)),
 		);
 		this.#constructorMCPToolSelection =
 			config.initialMCPToolSelectionIsExplicit === true
@@ -8459,7 +8840,18 @@ export class AgentSession {
 		// original tool call id and must retain the same owned-completion origin.
 		// They are superseded by a rebind on the same id or by bounded eviction.
 		this.agent.beforeToolCall = (ctx, signal) => {
-			this.#assertInheritedTool(ctx.toolCall.name);
+			const inheritedBinding = this.#inheritedToolBinding(this.#toolRegistry.get(ctx.toolCall.name));
+			this.#assertInheritedTool(
+				ctx.toolCall.name,
+				inheritedBinding.mcpServerIdentity,
+				inheritedBinding.builtinProvenance,
+			);
+			if (!this.#isStrictToolInvocationAllowed(ctx.toolCall.name)) {
+				return {
+					block: true,
+					reason: `Tool "${ctx.toolCall.name}" is not permitted by this session's strict tool allowlist.`,
+				};
+			}
 			const lineageIdHash = this.#turnLineageIdHash;
 			if (lineageIdHash) {
 				bindToolLineage(ctx.toolCall.id, {
@@ -8832,6 +9224,29 @@ export class AgentSession {
 		await replacement;
 	}
 
+	/** Whether `name` is inside the session's strict tool allowlist (always true when unset). */
+	#isStrictToolNameAllowed(name: string): boolean {
+		const allowlist = this.#strictToolAllowlist;
+		return allowlist === undefined || allowlist.has(name.toLowerCase());
+	}
+
+	/**
+	 * Dispatch-time allowlist check. Accepts either the registry name or a model-facing
+	 * wire name, but only when it resolves to an allowlisted registered tool.
+	 */
+	#isStrictToolInvocationAllowed(name: string): boolean {
+		const allowlist = this.#strictToolAllowlist;
+		if (allowlist === undefined) return true;
+		const normalized = name.toLowerCase();
+		if (allowlist.has(normalized)) return true;
+		const direct = this.#toolRegistry.get(normalized);
+		if (direct && allowlist.has(direct.name.toLowerCase())) return true;
+		for (const tool of this.#toolRegistry.values()) {
+			if (tool.customWireName?.toLowerCase() === normalized) return allowlist.has(tool.name.toLowerCase());
+		}
+		return false;
+	}
+
 	/** A mandatory MCP name counts only while an MCP tool is the registered object for it. */
 	#isRegisteredMcpTool(name: string): boolean {
 		const tool = this.#toolRegistry.get(name);
@@ -8902,6 +9317,7 @@ export class AgentSession {
 		const getCustomToolContext = () => this.#getCustomToolContext();
 		const added: string[] = [];
 		for (const customTool of omitPluginMcpNameShadows(nextTools)) {
+			if (!this.#isStrictToolNameAllowed(customTool.name)) continue;
 			if (this.#isMcpToolNameHeldByOtherTool(customTool, retiring)) continue;
 			const wrapped = CustomToolAdapter.wrap(customTool, getCustomToolContext) as AgentTool;
 			const finalTool = (
@@ -8911,9 +9327,9 @@ export class AgentSession {
 			added.push(finalTool.name);
 		}
 		const requestedMandatory = options?.mandatoryMCPToolNames ?? [...this.#mandatoryMCPToolNames];
-		const retainedMandatory = retainPluginMcpMandatoryNames(nextTools, requestedMandatory).map(name =>
-			name.toLowerCase(),
-		);
+		const retainedMandatory = retainPluginMcpMandatoryNames(nextTools, requestedMandatory)
+			.map(name => name.toLowerCase())
+			.filter(name => this.#isStrictToolNameAllowed(name));
 		this.#mandatoryMCPToolNames = new Set(
 			options?.mandatoryMCPToolNames !== undefined
 				? retainedMandatory.filter(name => this.#isRegisteredMcpTool(name))
@@ -9149,7 +9565,7 @@ export class AgentSession {
 		this.#pendingThinkingVisibilityControlSuccess = undefined;
 		this.#pendingThinkingVisibilityControlFailure = undefined;
 		this.#thinkingLevel = scope.thinkingLevel;
-		this.agent.setThinkingLevel(toReasoningEffort(scope.thinkingLevel));
+		this.#syncAgentThinking(scope.thinkingLevel);
 	}
 
 	/** Promote a temporary scope. The suspended provider state is permanently closed. */
@@ -9766,35 +10182,52 @@ export class AgentSession {
 
 	async #surfaceUnadmittedAwaitedOutcomes(messages: readonly AgentMessage[], error: unknown): Promise<void> {
 		const settledGeneration = this.#awaitedResultGeneration;
+		const awaitedBatch = messages.some(message => this.yieldQueue.isBuiltFromAwaitedResult(message));
 		const ids: string[] = [];
 		let persistenceFailure: string | undefined;
 		for (const message of messages) {
 			if (ownedCompletionResumeAction(message) === "drop") continue;
 			this.agent.appendMessage(message);
-			if (message.role !== "custom") continue;
-			const jobs = (message.details as { jobs?: unknown } | undefined)?.jobs;
-			if (Array.isArray(jobs)) {
-				for (const job of jobs as unknown[]) {
-					if (ids.length >= 100) break;
-					const id =
-						typeof job === "string"
-							? job
-							: job && typeof job === "object" && "jobId" in job && typeof job.jobId === "string"
-								? job.jobId
-								: undefined;
-					if (id) ids.push(truncateHeadBytes(id, 128).text);
+			if (message.role === "custom") {
+				const jobs = (message.details as { jobs?: unknown } | undefined)?.jobs;
+				if (Array.isArray(jobs)) {
+					for (const job of jobs as unknown[]) {
+						if (ids.length >= 100) break;
+						const id =
+							typeof job === "string"
+								? job
+								: job && typeof job === "object" && "jobId" in job && typeof job.jobId === "string"
+									? job.jobId
+									: undefined;
+						if (id) ids.push(truncateHeadBytes(id, 128).text);
+					}
 				}
+				try {
+					await this.#appendCustomMessageEntry(
+						message.customType,
+						message.content,
+						message.display,
+						message.details,
+						message.attribution ?? "agent",
+						getSessionMessageObservationId(message),
+						this.#explicitUserSkillMessages.has(message),
+					);
+				} catch (writeError) {
+					persistenceFailure = truncateHeadBytes(operatorErrorMessage(writeError), 1024).text;
+				}
+				continue;
 			}
+			if (
+				message.role !== "user" &&
+				message.role !== "developer" &&
+				message.role !== "assistant" &&
+				message.role !== "toolResult" &&
+				message.role !== "fileMention"
+			)
+				continue;
 			try {
-				await this.#appendCustomMessageEntry(
-					message.customType,
-					message.content,
-					message.display,
-					message.details,
-					message.attribution ?? "agent",
-					getSessionMessageObservationId(message),
-					this.#explicitUserSkillMessages.has(message),
-				);
+				const appendedEntryId = this.sessionManager.appendMessage(message);
+				if (message.role === "user") this.#noteSessionRecapUserMessage(message, appendedEntryId);
 			} catch (writeError) {
 				persistenceFailure = truncateHeadBytes(operatorErrorMessage(writeError), 1024).text;
 			}
@@ -9802,71 +10235,275 @@ export class AgentSession {
 		if (this.#awaitedResultGeneration === settledGeneration) this.#awaitedResultPending = false;
 		this.#settleDeliveredOwnedRegistrations(messages);
 		const reason = truncateHeadBytes(operatorErrorMessage(error), 1024).text;
+		const subject =
+			ids.length > 0
+				? `Awaited jobs ${ids.join(", ")}`
+				: awaitedBatch
+					? "Awaited jobs (background batch)"
+					: "Background batch";
 		this.emitNotice(
 			"warning",
-			`Awaited jobs ${ids.join(", ") || "(background batch)"}: automatic result admission failed twice (${reason}). Outcomes are retained in session context; no further automatic admission retry will run.${persistenceFailure ? ` Transcript persistence also failed: ${persistenceFailure}` : ""}`,
-			"awaited-jobs",
+			`${subject}: automatic result admission failed twice (${reason}). Outcomes are retained in session context; no further automatic admission retry will run.${persistenceFailure ? ` Transcript persistence also failed: ${persistenceFailure}` : ""}`,
+			ids.length > 0 || awaitedBatch ? "awaited-jobs" : "session-ownership",
 		);
 	}
 	get isDisposed(): boolean {
 		return this.#isDisposed;
 	}
 
-	registerToolSessionCleanup(cleanup: () => Promise<void> | void): () => void {
-		if (this.#isDisposed) throw new Error("Cannot register tool cleanup after session disposal has started.");
-		this.#toolSessionCleanups.add(cleanup);
-		return () => this.#toolSessionCleanups.delete(cleanup);
+	/** Join work disposal must finish before releasing extension and registry resources; internal lifecycle seam. */
+	[disposalJoinCapability](join: () => Promise<void> | void): () => void {
+		if (this.#isDisposed) throw new Error("Cannot register a disposal join after session disposal has started.");
+		if (this.#toolCleanupRegistrationClosed)
+			throw new Error("Cannot register a disposal join after signal teardown has started.");
+		this.#disposalJoins.add(join);
+		return () => this.#disposalJoins.delete(join);
 	}
 
-	registerToolSessionTransitionCleanup(cleanup: () => Promise<void> | void): () => void {
+	#drainDisposalJoins(): Promise<void> | undefined {
+		if (this.#disposalJoins.size === 0) return this.#disposalJoinDrain;
+		const joins = Array.from(this.#disposalJoins);
+		this.#disposalJoins.clear();
+		this.#disposalJoinDrain = Promise.allSettled(joins.map(join => Promise.resolve().then(join))).then(results => {
+			const failures = results.flatMap(result => (result.status === "rejected" ? [result.reason] : []));
+			if (failures.length > 0) throw new AggregateError(failures, "Session disposal joins failed.");
+		});
+		return this.#disposalJoinDrain;
+	}
+
+	registerToolSessionCleanup(cleanup: ToolSessionCleanup): () => void {
+		if (this.#isDisposed) throw new Error("Cannot register tool cleanup after session disposal has started.");
+		if (this.#toolCleanupRegistrationClosed)
+			throw new Error("Cannot register tool cleanup after signal teardown has started.");
+		const registration: ToolSessionCleanupRegistration = { cleanup };
+		this.#toolSessionCleanups.add(registration);
+		return () => this.#toolSessionCleanups.delete(registration);
+	}
+
+	registerToolSessionTransitionCleanup(cleanup: ToolSessionCleanup): () => void {
 		if (this.#isDisposed)
 			throw new Error("Cannot register tool transition cleanup after session disposal has started.");
-		this.#toolSessionTransitionCleanups.add(cleanup);
-		return () => this.#toolSessionTransitionCleanups.delete(cleanup);
+		if (this.#toolCleanupRegistrationClosed)
+			throw new Error("Cannot register tool transition cleanup after signal teardown has started.");
+		const registration: ToolSessionCleanupRegistration = { cleanup };
+		this.#toolSessionTransitionCleanups.add(registration);
+		return () => this.#toolSessionTransitionCleanups.delete(registration);
 	}
 
-	async #runToolSessionTransitionCleanups(): Promise<void> {
-		const cleanups = Array.from(this.#toolSessionTransitionCleanups);
-		const results = await Promise.allSettled(cleanups.map(async cleanup => await cleanup()));
-		const failures: unknown[] = [];
-		for (let index = 0; index < results.length; index++) {
-			const result = results[index]!;
-			if (result.status === "fulfilled") this.#toolSessionTransitionCleanups.delete(cleanups[index]!);
-			else failures.push(result.reason);
+	/** Register owned-resource cleanup that runs only after every tool session cleanup settles; internal lifecycle seam. */
+	[postToolSessionCleanupCapability](cleanup: ToolSessionCleanup): () => void {
+		if (this.#isDisposed) throw new Error("Cannot register post-tool cleanup after session disposal has started.");
+		if (this.#toolCleanupRegistrationClosed)
+			throw new Error("Cannot register post-tool cleanup after signal teardown has started.");
+		const registration: ToolSessionCleanupRegistration = { cleanup };
+		this.#postToolSessionCleanups.add(registration);
+		return () => this.#postToolSessionCleanups.delete(registration);
+	}
+
+	#runToolSessionTransitionCleanups(): Promise<void> {
+		return this.#runRegisteredToolCleanups(
+			this.#toolSessionTransitionCleanups,
+			"Tool session transition cleanup failed.",
+		);
+	}
+
+	/**
+	 * Share one full teardown run across graceful dispose and signal teardown. Both cleanup
+	 * sets run before post-tool cleanups, and a set attempted during this run stays claimed
+	 * until the whole run settles so a concurrent owner cannot retry a failed callback while
+	 * another set is still pending. A signal-only failure preserves callbacks and their
+	 * dependencies for graceful disposal, which is terminal.
+	 *
+	 * Graceful disposal preserves transition-before-direct order so transitions can
+	 * unregister direct callbacks; a signal arriving while that transition is pending
+	 * immediately starts the not-yet-started direct set once within its bounded budget.
+	 * Signal teardown closes cleanup registration after taking its snapshot so a callback
+	 * registered later cannot be skipped before owned resources close. When a normal
+	 * transition run is already in flight, shutdown immediately starts only registrations
+	 * accepted after that run's snapshot and shares both results without rerunning or
+	 * retrying the already-claimed registrations. A failed signal run keeps post-tool
+	 * cleanups and owned dependencies open for the later graceful retry; graceful disposal
+	 * is terminal, so it clears failed tool registrations before closing post-tool resources
+	 * and surfaces their failures.
+	 */
+	#runFullToolSessionCleanups(owner: "graceful" | "signal"): Promise<readonly ToolCleanupFailure[]> {
+		if (this.#fullToolCleanupRun) {
+			if (owner === "signal") {
+				this.#toolCleanupRegistrationClosed = true;
+				if (this.#fullToolCleanupAttempts) {
+					void this.#startFullRunCleanupSet(
+						this.#fullToolCleanupAttempts,
+						this.#toolSessionCleanups,
+						"Tool session cleanup failed.",
+					).catch(() => {});
+				}
+			} else {
+				// Graceful disposal is terminal even when it joins an in-flight signal run.
+				this.#fullToolCleanupGracefulJoin = true;
+			}
+			return this.#fullToolCleanupRun;
 		}
-		if (failures.length > 0) throw new AggregateError(failures, "Tool session transition cleanup failed.");
+		if (owner === "signal") this.#toolCleanupRegistrationClosed = true;
+		this.#fullToolCleanupGracefulJoin = owner === "graceful";
+		const completion = Promise.withResolvers<readonly ToolCleanupFailure[]>();
+		const run = completion.promise;
+		const attempts = new Map<ToolSessionCleanupSet, Promise<void>>();
+		this.#fullToolCleanupRun = run;
+		this.#fullToolCleanupAttempts = attempts;
+		void (async () => {
+			const failures: ToolCleanupFailure[] = [];
+			try {
+				const transitionRun = this.#startFullRunCleanupSet(
+					attempts,
+					this.#toolSessionTransitionCleanups,
+					"Tool session transition cleanup failed.",
+				);
+				// Graceful transitions can unregister direct callbacks before the direct
+				// set is snapshotted. A signal run starts both sets immediately, and a
+				// signal arriving during this wait starts the direct set from above.
+				if (owner === "graceful") await Promise.allSettled([transitionRun]);
+				const toolRun = this.#startFullRunCleanupSet(
+					attempts,
+					this.#toolSessionCleanups,
+					"Tool session cleanup failed.",
+				);
+				const results = await Promise.allSettled([transitionRun, toolRun]);
+				const transitionResult = results[0]!;
+				const toolResult = results[1]!;
+				const toolCleanupFailed = transitionResult.status === "rejected" || toolResult.status === "rejected";
+				const graceful = owner === "graceful" || this.#fullToolCleanupGracefulJoin;
+				if (transitionResult.status === "rejected") {
+					failures.push({ label: "tool session transition cleanups", error: transitionResult.reason });
+				}
+				if (toolResult.status === "rejected") {
+					failures.push({ label: "tool session cleanups", error: toolResult.reason });
+				}
+				// A failed signal run leaves callbacks retained for the later graceful owner. Keep
+				// owned post-tool dependencies open until that retry finishes so a callback never
+				// runs against resources its retry still needs. Graceful disposal is terminal:
+				// clear failed tool registrations before closing post-tool resources and surface
+				// their failures instead of leaving them retryable after closure.
+				if (graceful || !toolCleanupFailed) {
+					if (graceful && toolCleanupFailed) {
+						this.#toolSessionTransitionCleanups.clear();
+						this.#toolSessionCleanups.clear();
+					}
+					try {
+						// Signal teardown can bypass #dispose. Keep owned resources alive for
+						// startup handlers without delaying the signal's tool cleanup attempts.
+						if (owner === "signal") {
+							const drain = this.#drainDisposalJoins();
+							if (drain) {
+								await drain.catch(error => {
+									failures.push({ label: "pending disposal joins", error });
+								});
+							}
+						}
+						const postToolRun = this.#startFullRunCleanupSet(
+							attempts,
+							this.#postToolSessionCleanups,
+							"Post-tool session cleanup failed.",
+						);
+						await postToolRun;
+					} catch (error) {
+						failures.push({ label: "post-tool session cleanups", error });
+					} finally {
+						if (owner === "graceful" || this.#fullToolCleanupGracefulJoin) this.#postToolSessionCleanups.clear();
+					}
+				}
+			} catch (error) {
+				failures.push({ label: "tool session cleanups", error });
+			} finally {
+				if (this.#fullToolCleanupAttempts === attempts) this.#fullToolCleanupAttempts = undefined;
+				if (this.#fullToolCleanupRun === run) {
+					this.#fullToolCleanupRun = undefined;
+					this.#fullToolCleanupGracefulJoin = false;
+				}
+				completion.resolve(failures);
+			}
+		})();
+		return run;
 	}
 
-	async #runToolSessionCleanups(): Promise<void> {
-		const cleanups = Array.from(this.#toolSessionCleanups);
-		const results = await Promise.allSettled(cleanups.map(async cleanup => await cleanup()));
-		const failures: unknown[] = [];
-		for (let index = 0; index < results.length; index++) {
-			const result = results[index]!;
-			if (result.status === "fulfilled") this.#toolSessionCleanups.delete(cleanups[index]!);
-			else failures.push(result.reason);
-		}
-		if (failures.length > 0) throw new AggregateError(failures, "Tool session cleanup failed.");
-	}
-
-	#claimToolSessionTransitionCleanups(): Promise<void> {
-		const cleanups = Array.from(this.#toolSessionTransitionCleanups);
-		this.#toolSessionTransitionCleanups.clear();
-		return this.#settleClaimedToolSessionCleanups(cleanups, "Tool session transition cleanup failed.");
-	}
-
-	#claimToolSessionCleanups(): Promise<void> {
-		const cleanups = Array.from(this.#toolSessionCleanups);
-		this.#toolSessionCleanups.clear();
-		return this.#settleClaimedToolSessionCleanups(cleanups, "Tool session cleanup failed.");
-	}
-
-	async #settleClaimedToolSessionCleanups(
-		cleanups: readonly (() => Promise<void> | void)[],
+	#startFullRunCleanupSet(
+		attempts: Map<ToolSessionCleanupSet, Promise<void>>,
+		cleanups: ToolSessionCleanupSet,
 		message: string,
 	): Promise<void> {
-		const results = await Promise.allSettled(cleanups.map(async cleanup => await cleanup()));
-		const failures = results.flatMap(result => (result.status === "rejected" ? [result.reason] : []));
+		const existing = attempts.get(cleanups);
+		if (existing) return existing;
+		const inFlight = this.#toolCleanupRuns.get(cleanups);
+		let run: Promise<void>;
+		if (!inFlight) {
+			run = this.#runRegisteredToolCleanups(cleanups, message);
+		} else {
+			// A normal transition may have snapshotted before shutdown started. Start only
+			// callbacks accepted after that snapshot and share both results without rerunning
+			// or retrying the already-claimed callbacks.
+			const claimed = this.#toolCleanupRunSnapshots.get(cleanups);
+			const remaining = claimed ? Array.from(cleanups).filter(registration => !claimed.has(registration)) : [];
+			if (remaining.length === 0) {
+				run = inFlight;
+			} else {
+				const deltaRun = this.#invokeToolCleanups(cleanups, remaining, message);
+				run = (async () => {
+					const results = await Promise.allSettled([inFlight, deltaRun]);
+					const failures = results
+						.filter((result): result is PromiseRejectedResult => result.status === "rejected")
+						.map(result => result.reason);
+					if (failures.length === 1) throw failures[0];
+					if (failures.length > 1) throw new AggregateError(failures, message);
+				})();
+			}
+		}
+		attempts.set(cleanups, run);
+		return run;
+	}
+
+	/**
+	 * Share one in-flight run per cleanup set across graceful dispose, session transitions,
+	 * and signal teardown. Callers join the same completion promise instead of observing an
+	 * emptied set as "done" or invoking callbacks twice; successful cleanups are removed,
+	 * while failed ones stay registered so a later owner can retry them after the full
+	 * teardown run settles.
+	 */
+	#runRegisteredToolCleanups(cleanups: ToolSessionCleanupSet, message: string): Promise<void> {
+		const inFlight = this.#toolCleanupRuns.get(cleanups);
+		if (inFlight) return inFlight;
+		const teardownAttempt = this.#fullToolCleanupAttempts?.get(cleanups);
+		if (teardownAttempt) return teardownAttempt;
+		const completion = Promise.withResolvers<void>();
+		const snapshot = Array.from(cleanups);
+		this.#toolCleanupRuns.set(cleanups, completion.promise);
+		this.#toolCleanupRunSnapshots.set(cleanups, new Set(snapshot));
+		void (async () => {
+			try {
+				await this.#invokeToolCleanups(cleanups, snapshot, message);
+				completion.resolve();
+			} catch (error) {
+				completion.reject(error);
+			} finally {
+				if (this.#toolCleanupRuns.get(cleanups) === completion.promise) {
+					this.#toolCleanupRuns.delete(cleanups);
+					this.#toolCleanupRunSnapshots.delete(cleanups);
+				}
+			}
+		})();
+		return completion.promise;
+	}
+
+	async #invokeToolCleanups(
+		cleanups: ToolSessionCleanupSet,
+		snapshot: readonly ToolSessionCleanupRegistration[],
+		message: string,
+	): Promise<void> {
+		const results = await Promise.allSettled(snapshot.map(async registration => await registration.cleanup()));
+		const failures: unknown[] = [];
+		for (let index = 0; index < results.length; index++) {
+			const result = results[index]!;
+			if (result.status === "fulfilled") cleanups.delete(snapshot[index]!);
+			else failures.push(result.reason);
+		}
 		if (failures.length > 0) throw new AggregateError(failures, message);
 	}
 
@@ -10045,8 +10682,18 @@ export class AgentSession {
 	 * compaction is refused as same-session reentrancy and stranded.
 	 */
 	#emit(event: AgentSessionEvent): void {
+		const listeners = this.#eventListenerSnapshot;
+		if (listeners.length === 0) return;
+		if (this.#sessionAdmissionContext.getStore() === undefined) {
+			for (const listener of listeners) {
+				deliverSessionEvent(listener, event, error => {
+					logger.warn("Agent session event subscriber failed", { event: event.type, error: String(error) });
+				});
+			}
+			return;
+		}
 		this.#sessionAdmissionContext.exit(() => {
-			for (const listener of this.#eventListenerSnapshot) {
+			for (const listener of listeners) {
 				deliverSessionEvent(listener, event, error => {
 					logger.warn("Agent session event subscriber failed", { event: event.type, error: String(error) });
 				});
@@ -10130,21 +10777,30 @@ export class AgentSession {
 		const generation = manager.getSessionIdentityGeneration();
 		const current = () =>
 			!signal?.aborted && this.sessionManager === manager && manager.getSessionIdentityGeneration() === generation;
-		const recover = () => {
+		const assertCurrent = () => {
+			if (signal?.aborted) throw promptPreflightCancelledError();
+			return current();
+		};
+		const recover = (): Promise<void> | undefined => {
+			if (signal?.aborted) return Promise.reject(promptPreflightCancelledError());
 			if (!current()) return;
-			return this.#checkRestartCleanup("turn")?.then(async changed => {
-				if (!current()) return;
+			const cleanup = this.#checkRestartCleanup("turn");
+			if (!cleanup) return;
+			return awaitPromptInvocationPreflight(cleanup, signal).then(async changed => {
+				if (!assertCurrent()) return;
 				this.#assertTranscriptAcceptsTurn();
-				if (await this.#needsTurnWorkflowGateRehydration(changed)) {
-					if (!current()) return;
-					await this.#attachAskToolIfWorkflowActive(undefined, true);
+				if (await this.#needsTurnWorkflowGateRehydration(changed, signal)) {
+					if (!assertCurrent()) return;
+					const attach = this.#attachAskToolIfWorkflowActive(undefined, true);
+					await (signal ? awaitPromptInvocationPreflight(attach, signal) : attach);
+					if (signal?.aborted) throw promptPreflightCancelledError();
 				}
 			});
 		};
 		const reclaim = reclaimCurrentSession(manager);
 		if (!reclaim) return recover();
-		return reclaim.then(result => {
-			if (signal?.aborted) return;
+		return reclaim.then(async result => {
+			if (!assertCurrent()) return;
 			if (result.refusal) throw result.refusal;
 			const ownership = manager.ownershipDecision;
 			if (result.status === "timed_out" && ownership !== "exempt" && ownership.mode === "enforce")
@@ -10153,7 +10809,7 @@ export class AgentSession {
 					"gjc could not check whether another process has this session open (the lock timed out), so this turn runs without a claim. It tries again on a later turn.",
 					"session-ownership",
 				);
-			return recover();
+			return await recover();
 		});
 	}
 
@@ -10167,10 +10823,16 @@ export class AgentSession {
 	 * external deactivation or replacement invalidates it without a full hydration
 	 * on unchanged turns.
 	 */
-	async #needsTurnWorkflowGateRehydration(changed: boolean): Promise<boolean> {
+	async #needsTurnWorkflowGateRehydration(changed: boolean, signal?: AbortSignal): Promise<boolean> {
 		if (changed) return true;
 		const sessionId = this.sessionManager.getSessionId();
 		const identityGeneration = this.sessionManager.getSessionIdentityGeneration();
+		const canPublish = () =>
+			!this.#isDisposed &&
+			!this.#sessionAdmissionClosing &&
+			!this.#sessionAdmissionClosed &&
+			this.sessionManager.getSessionId() === sessionId &&
+			this.sessionManager.getSessionIdentityGeneration() === identityGeneration;
 		if (this.#workflowHydrationRetrySessionId === sessionId) return true;
 		const confirmedEmpty = this.#workflowHydrationConfirmedEmpty;
 		if (confirmedEmpty?.sessionId === sessionId && confirmedEmpty.identityGeneration === identityGeneration)
@@ -10181,25 +10843,27 @@ export class AgentSession {
 			if (cached?.sessionId !== sessionId || cached.identityGeneration !== identityGeneration) return true;
 			let currentSignature: ActiveStateSignature | undefined;
 			try {
-				currentSignature = await computeActiveStateSignature(this.sessionManager.getCwd(), sessionId);
-			} catch {
+				const probe = computeActiveStateSignature(this.sessionManager.getCwd(), sessionId);
+				currentSignature = signal ? await awaitPromptInvocationPreflight(probe, signal) : await probe;
+			} catch (error) {
+				if (isPromptPreflightCancelledError(error)) throw error;
 				currentSignature = undefined;
 			}
-			if (
-				this.#isDisposed ||
-				this.#sessionAdmissionClosing ||
-				this.sessionManager.getSessionId() !== sessionId ||
-				this.sessionManager.getSessionIdentityGeneration() !== identityGeneration
-			)
-				return true;
-			return !currentSignature || !activeStateSignaturesEqual(cached.durableSignature, currentSignature);
+			if (signal?.aborted) throw promptPreflightCancelledError();
+			if (!canPublish()) return true;
+			if (!currentSignature || !activeStateSignaturesEqual(cached.durableSignature, currentSignature)) return true;
+			// Reconcile a tool reset that removed ask while the durable workflow signature is unchanged.
+			this.#attachAskTool();
+			return false;
 		}
 		const activeSkillState = this.#activeSkillState;
 		const inMemoryActive =
 			activeSkillState &&
 			(!activeSkillState.sessionId || activeSkillState.sessionId === sessionId) &&
 			isCanonicalGjcWorkflowSkill(activeSkillState.skill);
-		return !inMemoryActive;
+		if (!inMemoryActive) return true;
+		if (canPublish()) this.#attachAskTool();
+		return false;
 	}
 
 	#queuedExtensionEvents: Promise<void> = Promise.resolve();
@@ -10342,8 +11006,69 @@ export class AgentSession {
 		return admission;
 	}
 
+	#handleMessageUpdateSync(event: Extract<AgentEvent, { type: "message_update" }>): void {
+		__agentSessionPerfCounters.messageUpdateSyncFastPaths += 1;
+		if (this.#ttsrManager) this.#assistantStreamByUpdate.set(event, this.#assistantStreamSequence);
+		const update = event.assistantMessageEvent;
+		if (
+			update.type === "toolcall_start" ||
+			update.type === "toolcall_delta" ||
+			update.type === "toolcall_end" ||
+			((update.type === "text_delta" ||
+				update.type === "thinking_delta" ||
+				update.type === "reasoning_summary_delta") &&
+				update.delta.length > 0) ||
+			((update.type === "text_end" || update.type === "thinking_end" || update.type === "reasoning_summary_end") &&
+				update.content.length > 0)
+		) {
+			this.#markRetryReplayUnsafe();
+		}
+		this.#agentEventHandlersInFlight++;
+		try {
+			this.#emit(event);
+			if (this.#hasStreamingExtensionHandlers()) {
+				__agentSessionPerfCounters.messageUpdateExtensionQueues += 1;
+				const attemptScope = (event as AgentSessionEvent & { scope?: AttemptScope }).scope;
+				void this.#queueExtensionEvent(event, this.#extensionTurnGeneration, false, attemptScope);
+			}
+			if (
+				(update.type === "toolcall_start" || update.type === "toolcall_delta" || update.type === "toolcall_end") &&
+				!this.#isProvisionalStreamingToolEvent(event)
+			) {
+				void this.#preCacheStreamingEditFile(event);
+				if (update.type === "toolcall_end" || update.type === "toolcall_delta") {
+					this.#maybeAbortStreamingEdit(event, this.#promptGeneration);
+				}
+			}
+		} catch (error) {
+			logger.warn("Agent event handler failed", { event: event.type, error: String(error) });
+		} finally {
+			this.#agentEventHandlersInFlight = Math.max(0, this.#agentEventHandlersInFlight - 1);
+			if (this.#pendingAgentEndEmit !== undefined || this.#pendingSdkAgentEnds.size > 0) {
+				this.#flushPendingAgentEnd();
+			}
+			if (this.#sessionSettlementResolve || this.#scopedSettlementWaiters.size > 0) {
+				this.#resolveSessionSettlement();
+			}
+		}
+	}
+
 	#trackAgentEvent = (event: AgentEvent): Promise<void> | undefined => {
+		// Synchronous fast path for streaming message_update deltas when no async
+		// extension handlers, TTSR rules, or pending background exchanges require
+		// per-event producer leases or async scheduling.
+		if (
+			event.type === "message_update" &&
+			!this.#hasStreamingExtensionHandlers() &&
+			!this.#ttsrManager?.hasRules() &&
+			this.#pendingBackgroundExchanges.length === 0 &&
+			this.#admittedBackgroundExchanges.length === 0
+		) {
+			this.#handleMessageUpdateSync(event);
+			return undefined;
+		}
 		const eventScope = (event as AgentEvent & { scope?: AttemptScope }).scope;
+		const lateToolUpdate = event.type === "tool_execution_update" && isLateToolUpdateEvent(event);
 		if ((event.type === "agent_start" || event.type === "turn_start") && eventScope !== undefined) {
 			this.#bindAttemptScopeToActiveRun(eventScope);
 		}
@@ -10363,8 +11088,8 @@ export class AgentSession {
 		if (event.type === "message_start" && event.message.role === "assistant") this.#assistantStreamSequence++;
 		else if (event.type === "message_update") this.#assistantStreamByUpdate.set(event, this.#assistantStreamSequence);
 		this.#agentEventAdmission.set(event, {
-			scope: this.#activeAttemptScope,
-			sdkRunToken: this.#activeSdkRunToken,
+			scope: lateToolUpdate ? eventScope : this.#activeAttemptScope,
+			sdkRunToken: lateToolUpdate ? undefined : this.#activeSdkRunToken,
 			persistGeneration: this.#coordinatorPersistGeneration,
 			persistBarrier: this.#coordinatorRescopeBarrier,
 		});
@@ -10416,11 +11141,13 @@ export class AgentSession {
 		// logical handle synchronously, then reserve its producer before this listener
 		// creates any async work. True terminals must never fall back to this mutable
 		// session state: their owner context is the only authority.
-		const activePromptHandle = maintenanceCheckpoint
-			? this.activePromptHandle
-			: event.type === "agent_end"
-				? terminalOwner?.resourceRunId
-				: this.activePromptHandle;
+		const activePromptHandle = lateToolUpdate
+			? undefined
+			: maintenanceCheckpoint
+				? this.activePromptHandle
+				: event.type === "agent_end"
+					? terminalOwner?.resourceRunId
+					: this.activePromptHandle;
 		const domain = activePromptHandle ? this.#runCancellationDomains.lookup(activePromptHandle) : undefined;
 		const eventReservation = terminalClaim?.ok
 			? terminalClaim
@@ -10801,6 +11528,8 @@ export class AgentSession {
 
 	async #spillOversizedToolResultBeforeAdmission(message: ToolResultMessage): Promise<void> {
 		if (!this.settings.get("tools.preAdmissionArtifactSpill")) return;
+		// A failed spill already replaced the original with an excerpt. Never advertise that excerpt as the full output.
+		if (message.details?.meta?.truncation?.artifactFailureDiagnostic) return;
 
 		const textParts = message.content.flatMap(block => (block.type === "text" ? [block.text] : []));
 		if (textParts.length === 0) return;
@@ -10876,6 +11605,7 @@ export class AgentSession {
 		eventLease?: RunResourceProducerLease,
 	): Promise<void> => {
 		const attemptScope = (event as AgentEvent & { scope?: AttemptScope }).scope;
+		const lateToolUpdate = event.type === "tool_execution_update" && isLateToolUpdateEvent(event);
 		const terminalSdkOwnership =
 			event.type === "agent_end" ? this.#captureSdkContinuationOwnership(attemptScope) : undefined;
 		// The ended attempt's remote input, with or without an SDK token, for a continuation to keep.
@@ -10898,9 +11628,10 @@ export class AgentSession {
 		}
 
 		if (
-			event.type === "tool_execution_start" ||
-			event.type === "tool_execution_update" ||
-			event.type === "tool_execution_end"
+			!lateToolUpdate &&
+			(event.type === "tool_execution_start" ||
+				event.type === "tool_execution_update" ||
+				event.type === "tool_execution_end")
 		) {
 			this.#markRetryReplayUnsafe();
 		} else if (event.type === "message_end") {
@@ -10944,6 +11675,9 @@ export class AgentSession {
 		// a later raw listener cannot revive a cancelled/replaced continuation.
 		const maintenanceGeneration =
 			event.type === "agent_end" && event.stopReason === "maintenance" ? this.#promptGeneration : undefined;
+		// The checkpoint's own scope was minted for a turn that never started, so nothing is bound to
+		// it. The scope this run was accepted with is what ties its continuation to the prompt.
+		const maintenanceRunScope = maintenanceGeneration !== undefined ? this.#acceptedAttemptScope : undefined;
 		// Same pre-yield capture for ordinary agent_end stops: the deep-interview
 		// continuation check reads durable stop-state asynchronously and must stay
 		// bound to the generation that produced this stop.
@@ -11087,8 +11821,19 @@ export class AgentSession {
 		// reorder ahead of the branch entries they respond to.
 		if (event.type === "message_end" && event.message.role === "assistant") {
 			this.#lastAssistantMessage = event.message;
-			if (this.#rejectedOAuthCredential && isRejectedAccessTokenFailure(event.message.transportFailure)) {
-				this.#rejectedOAuthCredentialsByMessage.set(event.message, this.#rejectedOAuthCredential);
+			const resolvedOAuthCredential = this.#rejectedOAuthCredential;
+			const completedCredentialRowId =
+				event.message.stopReason !== "error" && event.message.stopReason !== "aborted"
+					? event.message.credentialId
+					: undefined;
+			if (resolvedOAuthCredential && isRejectedAccessTokenFailure(event.message.transportFailure)) {
+				this.#rejectedOAuthCredentialsByMessage.set(event.message, resolvedOAuthCredential);
+			} else if (completedCredentialRowId !== undefined) {
+				this.#modelRegistry.authStorage.recordRequestSuccess(
+					event.message.provider,
+					completedCredentialRowId,
+					event.message.model,
+				);
 			}
 			this.#rejectedOAuthCredential = undefined;
 			this.#lastAssistantAdmissionByMessage.set(event.message, canonicalAdmission);
@@ -11151,10 +11896,18 @@ export class AgentSession {
 							? ("durable-v1" as const)
 							: undefined;
 					this.#requestThinkingPrefixDurable = false;
-					const appendedEntryId = this.sessionManager.appendMessage(
-						event.message,
-						thinkingPrefixProvenance ? { thinkingPrefixProvenance } : undefined,
-					);
+					const appendOptions = thinkingPrefixProvenance ? { thinkingPrefixProvenance } : undefined;
+					let appendedEntryId: string;
+					try {
+						appendedEntryId = this.sessionManager.appendMessage(event.message, appendOptions);
+					} catch (error) {
+						if (!isPathFreeSharingViolationRefusal(error)) throw error;
+						appendedEntryId = await this.sessionManager.retryAppendMessageAfterTranscriptLock(
+							event.message,
+							appendOptions,
+							error,
+						);
+					}
 					if (event.message.role === "user") this.#noteSessionRecapUserMessage(event.message, appendedEntryId);
 				} catch (error) {
 					canonicalAdmission?.fail(error);
@@ -11603,6 +12356,7 @@ export class AgentSession {
 							resourceRunId: activePromptHandle,
 							maintenanceContinuation: true,
 							sdkOwnership: terminalSdkOwnership,
+							predecessorScope: maintenanceRunScope,
 							onSkip: () => this.#endUnresumedMaintenanceRun(logicalRunId),
 							onError: error => this.#endUnresumedMaintenanceRun(logicalRunId, error),
 						});
@@ -12235,6 +12989,8 @@ export class AgentSession {
 		deferredPredecessorAgentEnd?: AgentSessionEvent;
 		/** Internal causal SDK owner captured when this continuation was scheduled. */
 		sdkOwnership?: SdkContinuationOwnership;
+		/** Attempt this continues when neither SDK ownership nor a held `agent_end` identifies it. */
+		predecessorScope?: AttemptScope;
 		/**
 		 * The run this continues carries remote input, with or without an SDK token (a run with no
 		 * token has no `sdkOwnership` to carry it).
@@ -12360,7 +13116,39 @@ export class AgentSession {
 									return;
 								}
 								try {
-									if (!options?.skipCompactionCheck) {
+									// A queue-consuming continuation that the active model refuses still takes
+									// its queued batch: the Agent dequeues it and reports it not-started, so each
+									// queued input is settled as refused instead of staying queued.
+									// A continuation of a logical run still open (a maintenance resume, a managed
+									// successor) ends that run with the refusal instead of leaving it open, unless
+									// an abort or a newer prompt landed meanwhile: the skip wins over the refusal.
+									let startRefusal: ModelUnavailableError | undefined;
+									try {
+										await this.#revalidateActiveModelBinding(scheduledSignal);
+									} catch (error) {
+										if (!(error instanceof ModelUnavailableError)) throw error;
+										startRefusal = error;
+									}
+									if (!canContinue()) return;
+									// The refused batch left the queue, whether refused or wholly parked or dropped
+									// by the consumption hook. Whatever is still queued (or deferred behind it)
+									// gets its own continuation, which revalidates the model again.
+									const handOffAfterRefusal = (refusal: ModelUnavailableError) => {
+										// Close only a matching owner still open after queue settlement. A no-op
+										// overflow may already have published its own terminal before this drain.
+										if (
+											!scheduledSignal.aborted &&
+											(scheduledGeneration === undefined || this.#promptGeneration === scheduledGeneration)
+										)
+											this.#terminalizeRefusedContinuation(options?.resourceRunId, refusal);
+										if (!this.#releaseDeferredSdkFollowUps() && this.agent.hasQueuedMessages())
+											this.#scheduleQueuedDelivery();
+									};
+									if (startRefusal && !options?.continueQueuedOnly) {
+										handOffAfterRefusal(startRefusal);
+										throw startRefusal;
+									}
+									if (!options?.skipCompactionCheck && !startRefusal) {
 										await this.#checkEstimatedContextBeforePrompt();
 										if (!canContinue()) return;
 									}
@@ -12375,6 +13163,23 @@ export class AgentSession {
 									if (options?.shouldContinue && !options.shouldContinue()) {
 										skip("queue_drained");
 										return;
+									}
+									// Refresh media before claiming the predecessor lease. Decoding can yield,
+									// so the final admission fence and queue snapshot must still follow it.
+									if (!startRefusal && this.agent.hasQueuedMessages()) {
+										const { steering, followUp } = this.agent.snapshotQueues();
+										for (const message of [...steering, ...followUp]) {
+											const refs = this.#queuedVideoSources.get(message);
+											if (!refs || message.role !== "user") continue;
+											const prepared = await this.#prepareVideoAttachments(
+												refs,
+												scheduledSignal,
+												message.videoReferences,
+											);
+											if (!canContinue()) return;
+											if (prepared) message.videoReferences = prepared;
+											else delete message.videoReferences;
+										}
 									}
 									// Final synchronous boundary before agent.continue* entry; no await
 									// intervenes between here and method entry. A same-turn continuation
@@ -12430,6 +13235,7 @@ export class AgentSession {
 												? { fallbackManaged: false }
 												: this.#managedFallbackPromptOptions()),
 											maintenanceContinuation: options?.maintenanceContinuation,
+											startRefusal,
 											// Reset only after continue() has claimed the queued turn. Skipped or stale
 											// continuations retain predecessor accounting, and resetAttemptBudget keeps
 											// the sticky fallback cursor unchanged.
@@ -12446,7 +13252,9 @@ export class AgentSession {
 												const inheritedPredecessorScope =
 													options?.continueQueuedOnly || startsQueuedSuccessor
 														? undefined
-														: (inheritedSdkOwnership?.scope ?? predecessorScope);
+														: (inheritedSdkOwnership?.scope ??
+															predecessorScope ??
+															options?.predecessorScope);
 												// A maintenance continuation takes queued messages into the run in
 												// progress: a remote steer among them joins it without handing it its
 												// token, as at any other in-run consumption (`#inRunSdkToken`).
@@ -12504,7 +13312,11 @@ export class AgentSession {
 										});
 										const acceptedRun = continuationRunAccepted;
 										releasePredecessor();
-										if (!acceptedRun) {
+										// Returning under an armed refusal means the consumption hook took the whole batch.
+										// A filtered queued batch also leaves no run accepted and no agent_end to hand off.
+										if (startRefusal !== undefined) {
+											handOffAfterRefusal(startRefusal);
+										} else if (!acceptedRun) {
 											if (options?.maintenanceContinuation) options.onSkip?.("queue_drained");
 											// The consumption hook filtered the whole queued batch, so no
 											// run started and no agent_end will fire. Hand off queued work
@@ -12557,6 +13369,8 @@ export class AgentSession {
 											this.#settleTrackedOwnRunPromotionFailures();
 											this.#restoreDeferredAgentEndAfterContinuationFailure(predecessorAgentEnd);
 										}
+										if (startRefusal !== undefined && error === startRefusal)
+											handOffAfterRefusal(startRefusal);
 										throw error;
 									}
 								} catch (error) {
@@ -12668,6 +13482,47 @@ export class AgentSession {
 
 	#continueAgentFromTail(options: AgentPromptOptions): Promise<void> {
 		return this.agent.continue(options, this.#isCleanupWarning);
+	}
+
+	/**
+	 * End the logical run a scheduled continuation was to resume once admission refused its model,
+	 * with the refusal as the run's failure. Only the idle run still open under `resourceRunId` is
+	 * ended (a maintenance checkpoint or a managed successor keeps it open). A continuation that
+	 * starts its own run has none open, and a held predecessor terminal is restored on failure.
+	 */
+	#terminalizeRefusedContinuation(resourceRunId: string | undefined, error: ModelUnavailableError): void {
+		const logicalRunId = this.agent.currentManagedLogicalRunId;
+		const model = this.model;
+		if (
+			logicalRunId === undefined ||
+			!model ||
+			this.agent.state.isStreaming ||
+			resourceRunId !== String(logicalRunId)
+		)
+			return;
+		const refusal: AssistantMessage = {
+			role: "assistant",
+			content: [],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "error",
+			errorMessage: error.message,
+			errorCode: error.code,
+			timestamp: Date.now(),
+		};
+		// The SDK host reports this terminal as the local refusal only by this identity: a provider
+		// or custom stream reporting the same `errorCode` stays a provider failure.
+		markLocalModelRefusal(refusal);
+		this.agent.requestRunTerminal(logicalRunId, { stopReason: "error", messages: [refusal] });
 	}
 
 	#stripOverflowFailedTurnForRetry(): void {
@@ -12921,6 +13776,10 @@ export class AgentSession {
 						this.#logCompactionContinuationSkipped("auto_continue_prompt", "aborted_signal");
 						return;
 					}
+					// Refused before its run started, so the logical run it was to continue (a managed
+					// overflow leaves it open) ends with the refusal, unless a newer prompt superseded it.
+					if (error instanceof ModelUnavailableError && this.#promptGeneration === scheduledGeneration)
+						this.#terminalizeRefusedContinuation(resourceRunId, error);
 					this.#logCompactionContinuationError("auto_continue_prompt", error);
 				} finally {
 					this.#releaseDeferredAgentEndContinuation(predecessorAgentEndHold);
@@ -14953,6 +15812,7 @@ export class AgentSession {
 					args: event.args,
 					partialResult: event.partialResult,
 				};
+				if (isLateToolUpdateEvent(event)) markLateToolUpdateEvent(extensionEvent);
 				await this.#extensionRunner.emit(extensionEvent, undefined, deliveryScope);
 			} else if (event.type === "tool_execution_end") {
 				const extensionEvent: ToolExecutionEndEvent = {
@@ -15337,7 +16197,9 @@ export class AgentSession {
 			this.#scheduledHiddenNextTurnGeneration = undefined;
 			this.#abortActiveMidRunBarriers();
 			this.abortCompaction();
-			this.abortRetry();
+			// A live fallback has left backoff. Disposal disconnects the agent_end
+			// bridge below, so no terminal event can release its waiting prompt.
+			if (!this.abortRetry()) this.#resolveRetry();
 			this.#quarantineAgentRunResources();
 			this.agent.abort();
 			this.agent.setMainAttemptScopeObserver(undefined);
@@ -15379,7 +16241,11 @@ export class AgentSession {
 		return boundedTeardown;
 	}
 
-	/** Join the retained teardown owner without allocating another public deadline. */
+	/**
+	 * Join the retained teardown owner without allocating another public deadline.
+	 * After the public dispose deadline rejects with SessionDisposalIncompleteError, callers
+	 * that borrowed resources must wait for this completion before releasing them.
+	 */
 	awaitDisposeCompletion(): Promise<void> {
 		if (!this.#disposeRunPromise) void this.dispose().catch(() => {});
 		return this.#disposeRunPromise!;
@@ -15433,9 +16299,6 @@ export class AgentSession {
 
 	async #dispose(): Promise<void> {
 		const disposeFailures: Array<{ label: string; error: unknown; critical: boolean }> = [];
-		this.#restoreManagedFallbackGetApiKey?.();
-		this.#restoreManagedFallbackGetApiKey = undefined;
-		this.#managedFallbackNextCredentialOverride = undefined;
 		const awaitDisposeStep = async <T>(
 			label: string,
 			operation: Promise<T>,
@@ -15452,6 +16315,11 @@ export class AgentSession {
 				if (this.#disposeActiveStepLabel === label) this.#disposeActiveStepLabel = undefined;
 			}
 		};
+		const disposalJoins = this.#drainDisposalJoins();
+		if (disposalJoins) await awaitDisposeStep("pending disposal joins", disposalJoins, true);
+		this.#restoreManagedFallbackGetApiKey?.();
+		this.#restoreManagedFallbackGetApiKey = undefined;
+		this.#managedFallbackNextCredentialOverride = undefined;
 		const drainCoordinatorEventHandlers = async (): Promise<void> => {
 			while (this.#coordinatorEventHandlers.size > 0) {
 				await Promise.allSettled([...this.#coordinatorEventHandlers]);
@@ -15498,13 +16366,14 @@ export class AgentSession {
 		// invalidate its run id so an abort-ignoring provider/tool cannot emit a late
 		// message_end after teardown. Mirrors AgentSession.abort({ timeoutMs }).
 		const idleBudgetMs = Math.max(0, Math.min(2_000, this.#disposeDeadline - Date.now()));
-		const disposeIdleSettled = await Promise.race([
+		const disposeIdleSettled = await raceWithCancellableTimeout(
 			this.agent.waitForIdle().then(
 				() => true,
 				() => true,
 			),
-			Bun.sleep(idleBudgetMs).then(() => false),
-		]);
+			idleBudgetMs,
+			() => false,
+		);
 		if (!disposeIdleSettled) {
 			this.#forceSessionRecovery();
 		}
@@ -15539,6 +16408,7 @@ export class AgentSession {
 		this.agent.setOnBeforeYield(undefined);
 		this.agent.setStepBoundaryMessageProvider(undefined);
 		this.agent.setBeforeModelRequest(undefined);
+		this.agent.setProviderRequestModelResolver(undefined);
 		try {
 			if (this.#extensionRunner?.hasHandlers("session_shutdown")) {
 				await awaitDisposeStep(
@@ -15598,8 +16468,15 @@ export class AgentSession {
 			}
 			if (AsyncJobManager.instance() === ownedAsyncManager) AsyncJobManager.setInstance(undefined);
 		}
-		await awaitDisposeStep("tool session transition cleanups", this.#runToolSessionTransitionCleanups(), true);
-		await awaitDisposeStep("tool session cleanups", this.#runToolSessionCleanups(), true);
+		const toolCleanupFailures = await awaitDisposeStep(
+			"tool session cleanups",
+			this.#runFullToolSessionCleanups("graceful"),
+			true,
+		);
+		for (const failure of toolCleanupFailures ?? []) {
+			disposeFailures.push({ label: failure.label, error: failure.error, critical: true });
+			logger.warn("Session dispose step failed", { label: failure.label, error: String(failure.error) });
+		}
 		const releaseExtensionResources = this.#releaseExtensionResources;
 		this.#releaseExtensionResources = undefined;
 		await awaitDisposeStep(
@@ -15660,8 +16537,8 @@ export class AgentSession {
 				"Detaching retained Python kernel ownership during dispose while Python execution is still active",
 			);
 		}
-		await awaitDisposeStep("Python kernel sessions", disposeKernelSessionsByOwner(this.#evalKernelOwnerId));
-		await awaitDisposeStep("VM contexts", disposeVmContextsByOwner(this.#evalKernelOwnerId));
+		await awaitDisposeStep("Python kernel sessions", disposeKernelSessionsByOwnerIfLoaded(this.#evalKernelOwnerId));
+		await awaitDisposeStep("VM contexts", disposeVmContextsByOwnerIfLoaded(this.#evalKernelOwnerId));
 		this.#releasePowerAssertion();
 		// Disconnect the agent event listener BEFORE closing session resources so a late
 		// provider/tool message_end cannot append to the closing SessionManager.
@@ -15684,6 +16561,7 @@ export class AgentSession {
 			this.#detachPersistErrorObserver(this.sessionManager);
 		}
 		this.#closeAllProviderSessions("dispose");
+		this.#flushDeferredProviderSessionCloses();
 		const hindsightState = this.getHindsightSessionState();
 		await awaitDisposeStep("hindsight state", hindsightState?.dispose() ?? Promise.resolve());
 		this.setHindsightSessionState(undefined);
@@ -15787,10 +16665,10 @@ export class AgentSession {
 			releaseTabsForOwner(sessionId, { kill: true }).catch((error: unknown) =>
 				logger.warn("signal teardown: releaseTabsForOwner failed", { error }),
 			),
-			disposeKernelSessionsByOwner(kernelOwnerId).catch((error: unknown) =>
+			disposeKernelSessionsByOwnerIfLoaded(kernelOwnerId).catch((error: unknown) =>
 				logger.warn("signal teardown: disposeKernelSessionsByOwner failed", { error }),
 			),
-			disposeVmContextsByOwner(kernelOwnerId).catch((error: unknown) =>
+			disposeVmContextsByOwnerIfLoaded(kernelOwnerId).catch((error: unknown) =>
 				logger.warn("signal teardown: disposeVmContextsByOwner failed", { error }),
 			),
 			// Tool-owned resources (e.g. the python tool's persistent per-session
@@ -15799,18 +16677,23 @@ export class AgentSession {
 			// BOTH cleanup sets here inside the same budget: the SDK binds a tool's
 			// `registerSessionCleanup` to registerToolSessionTransitionCleanup, so a
 			// python REPL kernel lands in the transition set while a directly-registered
-			// cleanup lands in the other. Graceful dispose drains both; draining only
-			// one here left signal exit orphaning the subprocess. Each runner clears
-			// its set, so a graceful dispose running first makes this a no-op rather
-			// than a double free.
-			this.#claimToolSessionCleanups().catch((error: unknown) =>
-				logger.warn("signal teardown: tool session cleanups failed", { error }),
-			),
-			this.#claimToolSessionTransitionCleanups().catch((error: unknown) =>
-				logger.warn("signal teardown: tool session transition cleanups failed", { error }),
-			),
+			// cleanup lands in the other. Graceful dispose and signal teardown share one
+			// full teardown run covering both sets and the post-tool cleanups that follow
+			// them, so a failed set cannot be retried while the other set is still pending
+			// and post-tool resources still close only after tool cleanup settles. The
+			// signal deadline bounds only this caller while the shared run continues, and a
+			// late signal starts any not-yet-started direct cleanups immediately.
+			this.#runFullToolSessionCleanups("signal").then(failures => {
+				for (const failure of failures) {
+					logger.warn(`signal teardown: ${failure.label} failed`, { error: failure.error });
+				}
+			}),
 		]);
-		const completed = await Promise.race([work.then(() => true), Bun.sleep(timeoutMs).then(() => false)]);
+		const completed = await raceWithCancellableTimeout(
+			work.then(() => true),
+			timeoutMs,
+			() => false,
+		);
 		if (!completed) logger.warn("signal teardown: cleanup exceeded its bounded caller deadline");
 	}
 
@@ -15821,6 +16704,16 @@ export class AgentSession {
 	}
 
 	#closeProviderState(state: ProviderSessionState, providerKey: string, reason: string): void {
+		if (this.#activeMaintenanceProviderCalls > 0) {
+			if (!this.#deferredProviderSessionCloses.has(state)) {
+				this.#deferredProviderSessionCloses.set(state, { providerKey, reason });
+			}
+			return;
+		}
+		this.#closeProviderStateNow(state, providerKey, reason);
+	}
+
+	#closeProviderStateNow(state: ProviderSessionState, providerKey: string, reason: string): void {
 		try {
 			state.close();
 		} catch (error) {
@@ -15831,6 +16724,15 @@ export class AgentSession {
 				reason,
 				error: safeErrorDescription(error),
 			});
+		}
+	}
+
+	#flushDeferredProviderSessionCloses(): void {
+		if (this.#deferredProviderSessionCloses.size === 0) return;
+		const deferred = [...this.#deferredProviderSessionCloses];
+		this.#deferredProviderSessionCloses.clear();
+		for (const [state, { providerKey, reason }] of deferred) {
+			this.#closeProviderStateNow(state, providerKey, reason);
 		}
 	}
 
@@ -16046,13 +16948,14 @@ export class AgentSession {
 		// the aborted run settles. Join that continuation before observing the
 		// sidecar queue; otherwise teardown can race a rearmed run and wait on its
 		// persistence while the test's manager is already being disposed.
-		const idleStatus = await Promise.race([
+		const idleStatus = await raceWithCancellableTimeout(
 			this.waitForIdle().then(
 				() => ({ status: "settled" as const }),
 				error => ({ status: "error" as const, error }),
 			),
-			Bun.sleep(COORDINATOR_PERSISTENCE_TEST_IDLE_TIMEOUT_MS).then(() => ({ status: "timed_out" as const })),
-		]);
+			COORDINATOR_PERSISTENCE_TEST_IDLE_TIMEOUT_MS,
+			() => ({ status: "timed_out" as const }),
+		);
 		if (idleStatus.status === "error") throw idleStatus.error;
 		if (idleStatus.status === "timed_out") {
 			logger.warn("Coordinator persistence test seam timed out waiting for session idle", {
@@ -16169,7 +17072,9 @@ export class AgentSession {
 	}
 
 	#setDiscoverableMCPTools(discoverableMCPTools: Map<string, DiscoverableTool>): void {
-		this.#discoverableMCPTools = discoverableMCPTools;
+		this.#discoverableMCPTools = this.#strictToolAllowlist
+			? new Map(Array.from(discoverableMCPTools).filter(([name]) => this.#isStrictToolNameAllowed(name)))
+			: discoverableMCPTools;
 		this.#mcpCatalogGeneration += 1;
 		this.#invalidateDiscoveryCaches();
 	}
@@ -16182,7 +17087,10 @@ export class AgentSession {
 	}
 
 	#filterSelectableMCPToolNames(toolNames: Iterable<string>): string[] {
-		return Array.from(toolNames).filter(name => this.#discoverableMCPTools.has(name) && this.#toolRegistry.has(name));
+		return Array.from(toolNames).filter(
+			name =>
+				this.#isStrictToolNameAllowed(name) && this.#discoverableMCPTools.has(name) && this.#toolRegistry.has(name),
+		);
 	}
 
 	#getConfiguredDefaultSelectedMCPToolNames(): string[] {
@@ -16356,13 +17264,13 @@ export class AgentSession {
 	 */
 	getToolByName(name: string): AgentTool | undefined {
 		const direct = this.#toolRegistry.get(name);
-		if (direct) return direct;
+		if (direct) return this.#isStrictToolNameAllowed(direct.name) ? direct : undefined;
 		// Fall back to the model-facing wire name: some tools expose a customWireName
 		// that differs from their internal registry key (e.g. `edit` presents as
 		// `apply_patch` to GPT-5 in apply_patch mode), so a lookup by the wire name a
 		// tool call actually carried must still resolve to the registered tool.
 		for (const tool of this.#toolRegistry.values()) {
-			if (tool.customWireName === name) return tool;
+			if (tool.customWireName === name) return this.#isStrictToolNameAllowed(tool.name) ? tool : undefined;
 		}
 		return undefined;
 	}
@@ -16373,8 +17281,9 @@ export class AgentSession {
 	 * also applies tool-scoped TTSR rules before it runs.
 	 */
 	getToolForExecution(name: string, options?: { nestedToolScope?: NestedToolScope }): AgentTool | undefined {
+		if (!this.#isStrictToolInvocationAllowed(name)) return undefined;
 		const tool = this.getToolByName(name);
-		if (!tool) return undefined;
+		if (!tool || (name === "video_read" && !this.#canAttachVideo())) return undefined;
 		const prepared = this.#prepareToolForExecution(tool);
 		const scope = options?.nestedToolScope;
 		return scope ? this.#wrapNestedToolForTtsr(prepared, scope, name) : prepared;
@@ -17128,15 +18037,20 @@ export class AgentSession {
 
 	#restoreExactMcpSessionState(snapshot: ExactMcpSessionStateSnapshot): void {
 		this.#toolRegistry.clear();
-		for (const [name, tool] of snapshot.toolRegistry) this.#toolRegistry.set(name, tool);
+		for (const [name, tool] of snapshot.toolRegistry) {
+			if (this.#isStrictToolNameAllowed(name)) this.#toolRegistry.set(name, tool);
+		}
 		this.#discoverableMCPTools = snapshot.discoverableMCPTools;
 		this.#mcpCatalogGeneration += 1;
 		this.#selectedMCPToolNames = snapshot.selectedMCPToolNames;
 		this.#selectedDiscoveredToolNames = snapshot.selectedDiscoveredToolNames;
 		// These are the already-prepared predecessor objects from agent.state;
 		// re-preparing them would stack execution guards and break identity.
-		this.agent.setTools(snapshot.tools);
-		this.#onToolNamesChanged?.(snapshot.tools.map(tool => tool.name));
+		const restoredTools = this.#strictToolAllowlist
+			? snapshot.tools.filter(tool => this.#isStrictToolNameAllowed(tool.name))
+			: snapshot.tools;
+		this.agent.setTools(restoredTools);
+		this.#onToolNamesChanged?.(restoredTools.map(tool => tool.name));
 		this.#baseSystemPrompt = snapshot.baseSystemPrompt;
 		this.agent.setSystemPrompt(snapshot.systemPrompt);
 		this.#lastAppliedToolSignature = snapshot.lastAppliedToolSignature;
@@ -17275,10 +18189,239 @@ export class AgentSession {
 		return resolveEditMode(this.#getEditModeSession());
 	}
 
+	#allowsVideoRead(model: Model | undefined): boolean {
+		const tool = this.#toolRegistry.get("video_read");
+		return (
+			!!tool &&
+			this.#builtinToolIdentities.has(tool) &&
+			(this.#requestedToolNames?.has(tool.name) ?? true) &&
+			modelSupportsVideoAttachments(model) &&
+			!this.settings.get("images.blockImages") &&
+			!this.sessionManager.isFilesystemConfined()
+		);
+	}
+
+	#canAttachVideo(): boolean {
+		return this.#allowsVideoRead(this.model) && this.agent.state.tools.some(tool => tool.name === "video_read");
+	}
+
+	/** Reading a workspace video requires an active, built-in video tool on its original transport. */
+	canReadVideo(): boolean {
+		const model = this.model;
+		if (this.#trustedPromptOnly || !model || !this.#canAttachVideo()) return false;
+		const baseUrl = this.#modelRegistry.getProviderBaseUrl?.(model.provider);
+		return !baseUrl || modelSupportsVideoAttachments({ ...model, baseUrl });
+	}
+
+	canReadAudio(): boolean {
+		const model = this.model;
+		return (
+			!this.#trustedPromptOnly &&
+			!this.settings.get("images.blockImages") &&
+			!this.sessionManager.isFilesystemConfined() &&
+			modelSupportsAudioInput(model, model && this.#modelRegistry.getProviderBaseUrl?.(model.provider))
+		);
+	}
+
+	#isAudioMentionPath(mention: string): boolean {
+		return audioMimeType(mention) !== undefined || /\.webm$/i.test(mention);
+	}
+
+	#queuedAudioMentionPaths(text: string, originalInputText = text): string[] {
+		const mentions = extractFileMentions(text).filter(mention => this.#isAudioMentionPath(mention));
+		if (!mentions.length || text === originalInputText) return mentions;
+		const approved = new Set(extractFileMentions(originalInputText));
+		return mentions.filter(mention => approved.has(mention));
+	}
+
+	#safeAudioDiagnostic(diagnostic: string, sources: readonly AudioFileReference[]): string {
+		const trimmed = diagnostic.trim();
+		if (
+			!trimmed ||
+			trimmed.length > 300 ||
+			/[\r\n]/.test(trimmed) ||
+			trimmed.includes("/") ||
+			trimmed.includes("\\") ||
+			/data:|base64|sourcePath|sourceIdentity/i.test(trimmed) ||
+			sources.some(source => trimmed.includes(source.sourcePath))
+		)
+			return AUDIO_PREPARATION_FAILED_DIAGNOSTIC;
+		return trimmed;
+	}
+
+	async #prepareAudioInputs(
+		sources: readonly AudioFileReference[] | undefined,
+		mentionPaths: readonly string[],
+		signal?: AbortSignal,
+		admissionBudget?: VideoMediaBudget,
+	): Promise<PreparedAudioInput> {
+		const explicitSources = sources ?? [];
+		if (explicitSources.length === 0 && mentionPaths.length === 0) {
+			return { attachments: [], diagnostics: [] };
+		}
+		if (this.#trustedPromptOnly) return { attachments: [], diagnostics: [] };
+		if (!this.canReadAudio()) {
+			return { attachments: [], diagnostics: [AUDIO_UNAVAILABLE_DIAGNOSTIC] };
+		}
+		const fence = {
+			generation: this.#promptGeneration,
+			sessionId: this.sessionId,
+			signal: signal
+				? AbortSignal.any([signal, this.#promptPreflightAbortController.signal])
+				: this.#promptPreflightAbortController.signal,
+		};
+		this.#assertPromptAdmissionFence(fence);
+		// Older input_audio can be evicted at replay. Within this turn, mentions follow explicit
+		// attachments on the wire, so reserve their bytes first and restore prompt order below.
+		const budget =
+			admissionBudget ??
+			getVideoMediaBudget(
+				this.messages,
+				"audio-admission",
+				modelSupportsCodexVideoFrames(this.model) ? "codex" : "native",
+			);
+		const mentioned: AudioAttachment[] = [];
+		const diagnostics: string[] = [];
+		if (mentionPaths.length > 0) {
+			let mentionMessages: AgentMessage[] = [];
+			try {
+				mentionMessages = await this.#awaitPromptPreflight(
+					fence.generation,
+					fence.signal,
+					generateFileMentionMessages(
+						[...mentionPaths],
+						this.sessionManager.getCwd(),
+						{
+							autoResizeImages: this.settings.get("images.autoResize"),
+							supportsAudioInput: true,
+							audioBudget: budget,
+							signal: fence.signal,
+						},
+						false,
+					),
+				);
+			} catch {
+				if (this.#isPromptPreflightCancelled(fence.generation, fence.signal)) throw promptPreflightCancelledError();
+				diagnostics.push(AUDIO_PREPARATION_FAILED_DIAGNOSTIC);
+			}
+			this.#assertPromptAdmissionFence(fence);
+			for (const mention of mentionMessages) {
+				if (mention.role !== "fileMention") continue;
+				for (const file of mention.files) {
+					if (file.audio) {
+						mentioned.push(file.audio);
+						continue;
+					}
+					if (file.content.startsWith("(audio not attached:")) {
+						const reason = file.content.slice("(audio not attached:".length).split(";", 1)[0]?.trim();
+						if (reason)
+							diagnostics.push(`(audio not attached: ${this.#safeAudioDiagnostic(reason, explicitSources)})`);
+					}
+				}
+			}
+		}
+		const attachments: AudioAttachment[] = [];
+		for (let index = explicitSources.length - 1; index >= 0; index--) {
+			const source = explicitSources[index];
+			this.#assertPromptAdmissionFence(fence);
+			if (!source?.sourcePath || !source.sourceIdentity) {
+				diagnostics.push(AUDIO_PREPARATION_FAILED_DIAGNOSTIC);
+				continue;
+			}
+			let prepared: AudioAttachment | string;
+			try {
+				prepared = await this.#awaitPromptPreflight(
+					fence.generation,
+					fence.signal,
+					prepareAudio(source, {
+						signal: fence.signal,
+						remainingAudioBytes: budget.remainingAudioBytes,
+						remainingInlineBytes: budget.remainingInlineBytes,
+					}),
+				);
+			} catch {
+				if (this.#isPromptPreflightCancelled(fence.generation, fence.signal)) throw promptPreflightCancelledError();
+				prepared = AUDIO_PREPARATION_FAILED_DIAGNOSTIC;
+			}
+			this.#assertPromptAdmissionFence(fence);
+			if (typeof prepared === "string") {
+				diagnostics.push(this.#safeAudioDiagnostic(prepared, [source]));
+				continue;
+			}
+			if (!budget.consume(prepared.audio_url, true)) {
+				diagnostics.push(AUDIO_INLINE_LIMIT_DIAGNOSTIC);
+				continue;
+			}
+			attachments.push(prepared);
+		}
+		this.#assertPromptAdmissionFence(fence);
+		if (!this.canReadAudio()) {
+			return { attachments: [], diagnostics: [AUDIO_UNAVAILABLE_DIAGNOSTIC] };
+		}
+		return { attachments: attachments.reverse().concat(mentioned), diagnostics };
+	}
+
+	#applyPreparedAudioToUserMessage(message: UserMessage, prepared: PreparedAudioInput): void {
+		if (prepared.attachments.length > 0) {
+			message.audioAttachments = [...(message.audioAttachments ?? []), ...prepared.attachments];
+		}
+		if (prepared.diagnostics.length > 0) {
+			const content: (TextContent | ImageContent)[] =
+				typeof message.content === "string" ? [{ type: "text", text: message.content }] : [...message.content];
+			for (const diagnostic of prepared.diagnostics) {
+				content.push({ type: "text", text: diagnostic });
+			}
+			message.content = content;
+		}
+	}
+
+	// Select the transport only after the model-selection fence and admission. In
+	// particular a slow first decode must not let a later follow-up start the run.
+	async #prepareVideoAttachments(
+		refs: VideoReferenceContent[],
+		signal?: AbortSignal,
+		previous?: VideoReferenceContent[],
+	): Promise<VideoReferenceContent[] | undefined> {
+		if (!this.#canAttachVideo()) return undefined;
+		if (!modelSupportsCodexVideoFrames(this.model)) return refs;
+		// Only the Codex decoder produces a distinct array. Reuse its prepared frames.
+		if (previous && previous !== refs) return previous;
+		const fence = {
+			generation: this.#promptGeneration,
+			sessionId: this.sessionId,
+			signal: signal
+				? AbortSignal.any([signal, this.#promptPreflightAbortController.signal])
+				: this.#promptPreflightAbortController.signal,
+		};
+		const prepared: VideoReferenceContent[] = [];
+		for (const ref of refs) {
+			this.#assertPromptAdmissionFence(fence);
+			prepared.push(
+				await this.#awaitPromptPreflight(fence.generation, fence.signal, prepareCodexVideo(ref, fence.signal)),
+			);
+		}
+		this.#assertPromptAdmissionFence(fence);
+		return this.#canAttachVideo() && modelSupportsCodexVideoFrames(this.model) ? prepared : undefined;
+	}
+
+	#videoToolChangesFor(model: Model | undefined): boolean {
+		return (
+			this.getActiveToolNames().includes("video_read") !==
+			(!this.#videoReadExplicitlyDisabled && this.#allowsVideoRead(model))
+		);
+	}
+
+	#toolNamesForModel(model: Model | undefined): string[] {
+		const names = this.getActiveToolNames().filter(name => name !== "video_read");
+		if (!this.#videoReadExplicitlyDisabled && this.#allowsVideoRead(model)) names.push("video_read");
+		return names;
+	}
+
 	async #prepareDefaultModelSelectionPrompt(model: Model): Promise<string[] | undefined> {
 		if (!this.#rebuildSystemPrompt) return undefined;
-		if (!this.getActiveToolNames().includes("edit")) return undefined;
-		const built = await this.#rebuildSystemPrompt(this.getActiveToolNames(), this.#toolRegistry, model);
+		const names = this.#toolNamesForModel(model);
+		if (!names.includes("edit") && !names.includes("video_read") && !this.#canAttachVideo()) return undefined;
+		const built = await this.#rebuildSystemPrompt(names, this.#toolRegistry, model);
 		return built.systemPrompt;
 	}
 
@@ -17324,7 +18467,8 @@ export class AgentSession {
 				model: this.model ? `${this.model.provider}/${this.model.id}` : undefined,
 				tools: omittedHostTools,
 			});
-		if (this.getActiveToolNames().includes("edit")) await this.refreshBaseSystemPrompt();
+		if (this.getActiveToolNames().includes("edit") || this.#toolRegistry.has("video_read"))
+			await this.refreshBaseSystemPrompt();
 	}
 
 	/** Whether the current context has committed persisted, constructor, or caller MCP selection authority. */
@@ -17391,6 +18535,7 @@ export class AgentSession {
 		const activeNames = new Set(this.getActiveToolNames());
 		const result: DiscoverableTool[] = [];
 		for (const tool of this.#toolRegistry.values()) {
+			if (!this.#isStrictToolNameAllowed(tool.name)) continue;
 			if (tool.loadMode !== "discoverable") continue;
 			if (activeNames.has(tool.name)) continue;
 			if (this.#discoverableToolAllowedNames && !this.#discoverableToolAllowedNames.has(tool.name)) continue;
@@ -17466,6 +18611,7 @@ export class AgentSession {
 			const nextSelectedDiscoveredBuiltinToolNames = new Set(this.#selectedDiscoveredToolNames);
 			const activated: string[] = [];
 			for (const name of new Set(toolNames)) {
+				if (!this.#isStrictToolNameAllowed(name)) continue;
 				if (this.#discoverableMCPTools.has(name) && this.#toolRegistry.has(name)) {
 					if (!nextActiveNameSet.has(name)) {
 						nextActiveToolNames.push(name);
@@ -17800,12 +18946,24 @@ export class AgentSession {
 		].join("|");
 	}
 
-	#assertInheritedTool(name: string, mcpServerIdentity?: string | null): void {
+	#assertInheritedTool(name: string, mcpServerIdentity?: string | null, builtinProvenance = false): void {
 		if (!this.#inheritedContext) return;
-		this.#inheritedContext.assertTool(name, mcpServerIdentity);
+		this.#inheritedContext.assertTool(name, mcpServerIdentity, builtinProvenance);
 		// TaskTool selects a fresh tool set from the agent definition. Its SDK session
 		// cannot reuse this host's credential-bound gate, so refuse before dispatch.
 		if (name === "task") throw new ToolError("Task delegation cannot preserve inherited tool restrictions.");
+	}
+
+	#inheritedToolBinding(tool: AgentTool | undefined): {
+		mcpServerIdentity: string | null | undefined;
+		builtinProvenance: boolean;
+	} {
+		if (!tool) return { mcpServerIdentity: undefined, builtinProvenance: false };
+		const innerTool = tool instanceof ExtensionToolWrapper ? tool.getInnerTool() : tool;
+		return {
+			mcpServerIdentity: this.#inheritedMcpIdentity(innerTool),
+			builtinProvenance: this.#builtinToolIdentities.has(tool),
+		};
 	}
 
 	#inheritedMcpIdentity(tool: AgentTool): string | null | undefined {
@@ -17818,7 +18976,14 @@ export class AgentSession {
 	}
 
 	#inheritedCredentialBoundaryForToolExecution(): CredentialBoundary {
-		this.#inheritedCredentialBoundary ??= createHostedChildCredentialBoundary(this.getSessionAgentDir());
+		const modelsPath =
+			typeof this.#modelRegistry.getModelsConfigPath === "function"
+				? this.#modelRegistry.getModelsConfigPath()
+				: undefined;
+		this.#inheritedCredentialBoundary ??= createHostedChildCredentialBoundary(this.getSessionAgentDir(), {
+			cwd: this.sessionManager.getCwd(),
+			...(modelsPath ? { modelsPaths: [modelsPath] } : {}),
+		});
 		return this.#inheritedCredentialBoundary;
 	}
 
@@ -17829,6 +18994,7 @@ export class AgentSession {
 		if (cached) return cached as T;
 		wrappersByVersion?.clear();
 		const innerTool = tool instanceof ExtensionToolWrapper ? tool.getInnerTool() : tool;
+		const builtinProvenance = this.#builtinToolIdentities.has(tool);
 		const guarded = this.#wrapToolForWorkspaceConfine(
 			this.#wrapToolForCwdTransitionFence(
 				this.#wrapToolForWorkflowMutationGuard(
@@ -17836,13 +19002,16 @@ export class AgentSession {
 						guardToolForUltragoalAsk(
 							innerTool,
 							() => this.sessionManager.getCwd(),
-							() => ({ sessionId: this.sessionManager.getSessionId() }),
+							() => ({
+								sessionId: this.sessionManager.getSessionId(),
+								skipProjectSettings: this.#skipWorkflowProjectSettings(),
+							}),
 							() => this.getSessionAgentDir(),
 						),
 					),
 				),
 			),
-			this.#builtinToolIdentities.has(tool),
+			builtinProvenance,
 		);
 		const extensionWrapped = (
 			this.#extensionRunner ? new ExtensionToolWrapper(guarded, this.#extensionRunner) : guarded
@@ -17852,9 +19021,13 @@ export class AgentSession {
 					get: (target, prop) => {
 						if (prop !== "execute") return Reflect.get(target, prop, target);
 						return (...args: Parameters<AgentTool["execute"]>) => {
-							this.#assertInheritedTool(target.name, this.#inheritedMcpIdentity(innerTool));
+							this.#assertInheritedTool(target.name, this.#inheritedMcpIdentity(innerTool), builtinProvenance);
+							// A hosted child is not OS-sandboxed, so its inherited filesystem tools
+							// stay within its own workspace root rather than the host's whole tree.
 							return runWithCredentialBoundary(this.#inheritedCredentialBoundaryForToolExecution(), () =>
-								target.execute(...args),
+								runWithWorkspaceConfine(WorkspaceConfinement.forRoot(this.sessionManager.getCwd()), () =>
+									target.execute(...args),
+								),
 							);
 						};
 					},
@@ -17864,7 +19037,7 @@ export class AgentSession {
 		// agent loop actually dispatches to — is this guard wrapper, not the registry
 		// entry. A wrapper built from a proven built-in inherits that proof; one built
 		// from a custom, MCP, or extension tool inherits nothing.
-		if (this.#builtinToolIdentities.has(tool)) this.#builtinToolIdentities.add(wrapped);
+		if (builtinProvenance) this.#builtinToolIdentities.add(wrapped);
 		if (!wrappersByVersion) {
 			wrappersByVersion = new Map();
 			this.#guardedToolWrapperCache.set(tool, wrappersByVersion);
@@ -17875,11 +19048,68 @@ export class AgentSession {
 
 	#setGuardedAgentTools(tools: AgentTool[], onPublished?: () => void): void {
 		this.#activeToolSelectionRevision++;
-		this.agent.setTools(tools.map(tool => this.#prepareToolForExecution(tool)));
+		const allowedTools = this.#strictToolAllowlist
+			? tools.filter(tool => this.#isStrictToolNameAllowed(tool.name))
+			: tools;
+		this.agent.setTools(allowedTools.map(tool => this.#prepareToolForExecution(tool)));
+		if (!this.#isReadOnlyActiveToolSet()) this.#removeReadOnlyCompactionReminderFromLiveMessages();
 		// Anchor ownership before observers run: a throwing observer must not leave
 		// the published tool set unattributed to this operation.
 		onPublished?.();
-		this.#onToolNamesChanged?.(tools.map(tool => tool.name));
+		this.#onToolNamesChanged?.(allowedTools.map(tool => tool.name));
+	}
+
+	/**
+	 * Every active tool must be an allowlisted built-in by identity provenance. A custom or
+	 * extension tool that shadows an allowlisted name is not read-only.
+	 */
+	#isReadOnlyActiveToolSet(): boolean {
+		return this.agent.state.tools.every(
+			tool => READ_ONLY_TOOLS.has(tool.name) && this.#builtinToolIdentities.has(tool),
+		);
+	}
+
+	#removeReadOnlyCompactionReminderFromLiveMessages(): void {
+		const messages = this.agent.state.messages;
+		if (!messages.some(isReadOnlyCompactionReminder)) return;
+		this.agent.replaceMessages(messages.filter(message => !isReadOnlyCompactionReminder(message)));
+	}
+
+	#activeCompactionCount(): number {
+		return this.sessionManager.getActivePathEntriesCanonical().filter(entry => entry.type === "compaction").length;
+	}
+
+	#createReadOnlyCompactionReminder(compactionCount: number): CustomMessage {
+		return {
+			role: "custom",
+			customType: READ_ONLY_COMPACTION_REMINDER_TYPE,
+			content: prompt.render(readOnlyCompactionReminderTemplate, { compactionCount }),
+			display: false,
+			attribution: "agent",
+			timestamp: Date.now(),
+		};
+	}
+
+	#reconcileReadOnlyCompactionReminder(context: AgentContext): void {
+		if (!this.#isReadOnlyActiveToolSet()) {
+			for (let i = context.messages.length - 1; i >= 0; i--) {
+				if (isReadOnlyCompactionReminder(context.messages[i]!)) context.messages.splice(i, 1);
+			}
+			this.#removeReadOnlyCompactionReminderFromLiveMessages();
+			return;
+		}
+		const contextReminder = context.messages.find(isReadOnlyCompactionReminder);
+		const liveReminder = this.agent.state.messages.find(isReadOnlyCompactionReminder);
+		if (contextReminder || liveReminder) {
+			if (!contextReminder && liveReminder) context.messages.push(liveReminder);
+			if (!liveReminder && contextReminder) this.agent.appendMessage(contextReminder);
+			return;
+		}
+		const compactionCount = this.#activeCompactionCount();
+		if (compactionCount < 2) return;
+		const reminder = this.#createReadOnlyCompactionReminder(compactionCount);
+		context.messages.push(reminder);
+		this.agent.appendMessage(reminder);
 	}
 
 	/** Returns the committed selection revision, or undefined when this candidate was superseded. */
@@ -17908,13 +19138,16 @@ export class AgentSession {
 			(options?.explicitActiveToolSelectionGeneration === undefined ||
 				options.explicitActiveToolSelectionGeneration === this.#explicitActiveToolSelectionGeneration);
 		const mcpCatalogGeneration = this.#mcpCatalogGeneration;
-		toolNames = [...new Set([...toolNames.map(name => name.toLowerCase()), ...this.#mandatoryMCPToolNames])];
+		toolNames = [...new Set([...toolNames.map(name => name.toLowerCase()), ...this.#mandatoryMCPToolNames])].filter(
+			name => this.#isStrictToolNameAllowed(name),
+		);
 		const previousSelectedMCPToolNames = options?.previousSelectedMCPToolNames ?? this.getSelectedMCPToolNames();
 		const previousSelectedDiscoveredBuiltinToolNames =
 			options?.previousSelectedDiscoveredBuiltinToolNames ?? this.#getSelectedDiscoveredBuiltinToolNames();
 		const tools: AgentTool[] = [];
 		const validToolNames: string[] = [];
 		for (const name of toolNames) {
+			if (name === "video_read" && !this.#allowsVideoRead(this.model)) continue;
 			const tool = this.#toolRegistry.get(name);
 			if (tool) {
 				tools.push(tool);
@@ -18070,7 +19303,9 @@ export class AgentSession {
 			}
 		}
 		await invalidateHostMetadata(candidateHostNames);
-		const sshAllowed = this.#requestedToolNames === undefined || this.#requestedToolNames.has("ssh");
+		const sshAllowed =
+			(this.#requestedToolNames === undefined || this.#requestedToolNames.has("ssh")) &&
+			this.#isStrictToolNameAllowed("ssh");
 		const refreshedTool = await this.#reloadSshTool();
 		if (refreshedTool) {
 			this.#toolRegistry.set(refreshedTool.name, refreshedTool);
@@ -18173,8 +19408,10 @@ export class AgentSession {
 				}
 			}
 			if (isExplicit && explicitActiveToolSelectionGeneration === this.#explicitActiveToolSelectionGeneration) {
-				if (appliedRevision !== undefined) this.#commitExplicitMCPToolSelectionAuthority();
-				else this.#restoreCommittedExplicitMCPToolSelectionAuthority();
+				if (appliedRevision !== undefined) {
+					this.#videoReadExplicitlyDisabled = !toolNames.some(name => name.toLowerCase() === "video_read");
+					this.#commitExplicitMCPToolSelectionAuthority();
+				} else this.#restoreCommittedExplicitMCPToolSelectionAuthority();
 			}
 		} catch (error) {
 			if (isExplicit && explicitActiveToolSelectionGeneration === this.#explicitActiveToolSelectionGeneration) {
@@ -18371,6 +19608,7 @@ export class AgentSession {
 		});
 
 		for (const customTool of omitPluginMcpNameShadows(mcpTools)) {
+			if (!this.#isStrictToolNameAllowed(customTool.name)) continue;
 			if (this.#isMcpToolNameHeldByOtherTool(customTool, retiring)) continue;
 			const wrapped = CustomToolAdapter.wrap(customTool, getCustomToolContext) as AgentTool;
 			const finalTool = (
@@ -18381,9 +19619,9 @@ export class AgentSession {
 
 		this.#setDiscoverableMCPTools(this.#collectDiscoverableMCPToolsFromRegistry());
 		const requestedMandatory = options.mandatoryMCPToolNames ?? [...this.#mandatoryMCPToolNames];
-		const retainedMandatory = retainPluginMcpMandatoryNames(mcpTools, requestedMandatory).map(name =>
-			name.toLowerCase(),
-		);
+		const retainedMandatory = retainPluginMcpMandatoryNames(mcpTools, requestedMandatory)
+			.map(name => name.toLowerCase())
+			.filter(name => this.#isStrictToolNameAllowed(name));
 		this.#mandatoryMCPToolNames = new Set(
 			options.mandatoryMCPToolNames !== undefined
 				? retainedMandatory.filter(name => this.#isRegisteredMcpTool(name))
@@ -18681,14 +19919,28 @@ export class AgentSession {
 	 */
 	async refreshGjcSubskillTools(): Promise<void> {
 		if (this.#trustedPromptOnly) return;
+		const manager = this.sessionManager;
+		const startSessionId = manager.getSessionId();
+		const startIdentityGeneration = manager.getSessionIdentityGeneration();
+		const startPromptGeneration = this.#promptGeneration;
+		const startActiveSkillState = this.#activeSkillState;
+		const isCurrent = () =>
+			!this.#isDisposed &&
+			!this.#sessionAdmissionClosing &&
+			!this.#sessionAdmissionClosed &&
+			this.sessionManager === manager &&
+			manager.getSessionId() === startSessionId &&
+			manager.getSessionIdentityGeneration() === startIdentityGeneration &&
+			this.#promptGeneration === startPromptGeneration &&
+			this.#activeSkillState === startActiveSkillState;
+		const fence: SessionViewRestoreFence = { isCurrent, onApplied: () => {} };
 		// Retry failed restoration during turn preflight, not the cancellation-sensitive terminal path.
-		if (this.#workflowHydrationRetrySessionId === this.sessionManager.getSessionId()) {
+		if (this.#workflowHydrationRetrySessionId === startSessionId) {
 			await this.#attachAskToolIfWorkflowActive();
+			if (!isCurrent()) return;
 		}
-		const activeState = await readVisibleSkillActiveState(
-			this.sessionManager.getCwd(),
-			this.sessionManager.getSessionId(),
-		);
+		const activeState = await readVisibleSkillActiveState(manager.getCwd(), startSessionId);
+		if (!isCurrent()) return;
 		const activeSkill =
 			this.#activeSkillState?.skill ??
 			activeState?.skill ??
@@ -18705,16 +19957,18 @@ export class AgentSession {
 			this.#invalidateDiscoveryCaches();
 			await this.#applyActiveToolsByName(
 				previousActiveToolNames.filter(name => !previousGjcSubskillToolNames.has(name)),
+				{ fence },
 			);
 			return;
 		}
 
-		const cwd = this.sessionManager.getCwd();
-		const sessionId =
-			this.#activeSkillState?.sessionId ?? activeState?.session_id ?? this.sessionManager.getSessionId();
+		const cwd = manager.getCwd();
+		const sessionId = this.#activeSkillState?.sessionId ?? activeState?.session_id ?? startSessionId;
 		if (this.#gjcSubskillToolNames.size === 0 && !(await this.#hasActiveGjcSubskillTools(parent, sessionId))) return;
+		if (!isCurrent()) return;
 
 		const phase = await resolveCurrentPhaseForParent({ cwd, sessionId, parent });
+		if (!isCurrent()) return;
 		const reservedToolNames = Array.from(this.#toolRegistry.keys()).filter(
 			name => !this.#gjcSubskillToolNames.has(name),
 		);
@@ -18724,8 +19978,9 @@ export class AgentSession {
 			parent,
 			phase,
 			reservedToolNames,
-			includeProject: !this.sessionManager.isFilesystemConfined(),
+			includeProject: !manager.isFilesystemConfined(),
 		});
+		if (!isCurrent()) return;
 		const nextToolNames = customTools.map(tool => tool.name);
 		const uniqueToolNames = new Set(nextToolNames);
 		if (uniqueToolNames.size !== nextToolNames.length) {
@@ -18747,6 +20002,7 @@ export class AgentSession {
 
 		const getCustomToolContext = () => this.#getCustomToolContext();
 		for (const customTool of customTools) {
+			if (!this.#isStrictToolNameAllowed(customTool.name)) continue;
 			const wrapped = CustomToolAdapter.wrap(customTool, getCustomToolContext) as AgentTool;
 			const finalTool = (
 				this.#extensionRunner ? new ExtensionToolWrapper(wrapped, this.#extensionRunner) : wrapped
@@ -18764,7 +20020,10 @@ export class AgentSession {
 			name => previousGjcSubskillToolNames.has(name) && this.#gjcSubskillToolNames.has(name),
 		);
 		const autoActivatedGjcSubskillToolNames = customTools
-			.filter(tool => !tool.hidden && !previousGjcSubskillToolNames.has(tool.name))
+			.filter(
+				tool =>
+					this.#isStrictToolNameAllowed(tool.name) && !tool.hidden && !previousGjcSubskillToolNames.has(tool.name),
+			)
 			.map(tool => tool.name);
 		await this.#applyActiveToolsByName(
 			Array.from(
@@ -18774,6 +20033,7 @@ export class AgentSession {
 					...autoActivatedGjcSubskillToolNames,
 				]),
 			),
+			{ fence },
 		);
 	}
 
@@ -19040,7 +20300,7 @@ export class AgentSession {
 		await this.#withSessionAdmission(
 			"prompt",
 			async () => {
-				const admissionGate = this.#sessionTurnAdmissionGate();
+				const admissionGate = this.#sessionTurnAdmissionGate(preflightSignal);
 				if (admissionGate) await admissionGate;
 			},
 			preflightSignal,
@@ -19050,6 +20310,11 @@ export class AgentSession {
 		let hindsightRecall: string | undefined;
 		let continuationSdkRunToken: string | undefined;
 		try {
+			await this.#awaitPromptPreflight(
+				generation,
+				preflightSignal,
+				this.#revalidateActiveModelBinding(preflightSignal),
+			);
 			// The share is already in history. Only check current size: replaying the
 			// previous assistant's maintenance can independently schedule a retry.
 			if (audit)
@@ -19140,11 +20405,20 @@ export class AgentSession {
 		signal?: AbortSignal,
 		scope?: AttemptScope,
 	): Promise<Message[]> {
+		return (await this.#transformMessagesToLlm(messages, signal, scope)).llmMessages;
+	}
+
+	async #transformMessagesToLlm(
+		messages: AgentMessage[],
+		signal?: AbortSignal,
+		scope?: AttemptScope,
+	): Promise<{ transformedMessages: AgentMessage[]; llmMessages: Message[] }> {
 		const transformedMessages =
 			scope === undefined
 				? await this.#transformContext(messages, signal)
 				: await this.#transformContext(messages, signal, scope);
-		return await this.#convertToLlm(transformedMessages);
+		const llmMessages = await this.#convertToLlm(transformedMessages);
+		return { transformedMessages, llmMessages };
 	}
 
 	/** Apply session-level stream hooks to a direct side request. */
@@ -19240,7 +20514,8 @@ export class AgentSession {
 		return Object.freeze({
 			generation: this.#sessionTransitionGeneration,
 			transitioning: this.#sessionTransitionKind !== undefined || this.#handoffTransitionActive,
-			disposed: this.#isDisposed,
+			// Signal teardown retires controls even before graceful disposal joins it.
+			disposed: this.#isDisposed || this.#toolCleanupRegistrationClosed,
 		});
 	}
 
@@ -19889,7 +21164,7 @@ export class AgentSession {
 				onUnresolved: (intent, _outcome, cleanupCwd) =>
 					this.publishRestartCleanupWarning(identity, intent, assertCurrent, cleanupCwd),
 			});
-			if (recoveries.length > 0) changed = true;
+			if (recoveries.some(recovery => recovery.status !== "uncommitted")) changed = true;
 			if (recoveries.some(recovery => recovery.status === "failed" || recovery.status === "retry_pending")) {
 				logger.warn("Failed to recover a pending restart-from-audit cleanup; the next turn or open retries it");
 				assertCurrent();
@@ -19906,6 +21181,7 @@ export class AgentSession {
 				this.#restartCleanupCheckedOpen.warning = undefined;
 				changed = true;
 			}
+			return changed;
 		} catch {
 			logger.warn("Failed to recover pending restart-from-audit cleanup");
 		}
@@ -19913,11 +21189,22 @@ export class AgentSession {
 	}
 
 	async #attachAskToolIfWorkflowActive(fence?: SessionViewRestoreFence, skipConfirmedEmpty = false): Promise<void> {
-		if (this.#isDisposed || this.#sessionAdmissionClosing || (fence && !fence.isCurrent())) return;
-		const sessionId = this.sessionManager.getSessionId();
-		const identityGeneration = this.sessionManager.getSessionIdentityGeneration();
+		const manager = this.sessionManager;
+		const sessionId = manager.getSessionId();
+		const identityGeneration = manager.getSessionIdentityGeneration();
 		const promptGeneration = this.#promptGeneration;
 		const activeSkillState = this.#activeSkillState;
+		const isCurrent = () =>
+			!this.#isDisposed &&
+			!this.#sessionAdmissionClosing &&
+			!this.#sessionAdmissionClosed &&
+			this.sessionManager === manager &&
+			manager.getSessionId() === sessionId &&
+			manager.getSessionIdentityGeneration() === identityGeneration &&
+			this.#promptGeneration === promptGeneration &&
+			this.#activeSkillState === activeSkillState &&
+			(!fence || fence.isCurrent());
+		if (!isCurrent()) return;
 		const inMemoryActiveSkill =
 			activeSkillState &&
 			(!activeSkillState.sessionId || activeSkillState.sessionId === sessionId) &&
@@ -19941,14 +21228,7 @@ export class AgentSession {
 				} catch {
 					currentSignature = undefined;
 				}
-				if (
-					this.#isDisposed ||
-					this.#sessionAdmissionClosing ||
-					this.sessionManager.getSessionId() !== sessionId ||
-					this.#promptGeneration !== promptGeneration ||
-					this.#activeSkillState !== activeSkillState
-				)
-					return;
+				if (!isCurrent()) return;
 				if (currentSignature && activeStateSignaturesEqual(confirmedEmpty.durableSignature, currentSignature))
 					return;
 				this.#workflowHydrationConfirmedEmpty = undefined;
@@ -19958,6 +21238,7 @@ export class AgentSession {
 			} catch {
 				signatureBeforeRead = undefined;
 			}
+			if (!isCurrent()) return;
 			let retryHydration = false;
 			try {
 				const result = await readVisibleSkillActiveStateWithStatus(this.sessionManager.getCwd(), sessionId);
@@ -19981,19 +21262,14 @@ export class AgentSession {
 				});
 				retryHydration = true;
 			}
-			if (fence && !fence.isCurrent()) return;
+			if (!isCurrent()) return;
 			// Fence the async read against session, prompt, and skill-marker changes.
 			// Helper prompt start/end can leave promptGeneration unchanged, so accepting
 			// a read against a replaced marker could resurrect a cleared workflow.
 			if (
-				this.#isDisposed ||
-				this.#sessionAdmissionClosing ||
-				this.sessionManager.getSessionId() !== sessionId ||
-				this.#promptGeneration !== promptGeneration ||
-				this.#activeSkillState !== activeSkillState ||
-				(this.#activeSkillState &&
-					(!this.#activeSkillState.sessionId || this.#activeSkillState.sessionId === sessionId) &&
-					isCanonicalGjcWorkflowSkill(this.#activeSkillState.skill))
+				this.#activeSkillState &&
+				(!this.#activeSkillState.sessionId || this.#activeSkillState.sessionId === sessionId) &&
+				isCanonicalGjcWorkflowSkill(this.#activeSkillState.skill)
 			)
 				return;
 			if (retryHydration && !activeSkill) {
@@ -20002,39 +21278,29 @@ export class AgentSession {
 				return;
 			}
 		}
-		this.#workflowHydrationRetrySessionId = undefined;
 		if (activeSkill && isCanonicalGjcWorkflowSkill(activeSkill.trim())) {
+			const resolvedSkill = activeSkill.trim();
+			let verifiedSignature: ActiveStateSignature | undefined;
+			if (!inMemoryActiveSkill && signatureBeforeRead) {
+				let signatureAfterRead: ActiveStateSignature | undefined;
+				try {
+					signatureAfterRead = await computeActiveStateSignature(this.sessionManager.getCwd(), sessionId);
+				} catch {
+					signatureAfterRead = undefined;
+				}
+				if (!isCurrent()) return;
+				if (signatureAfterRead && activeStateSignaturesEqual(signatureBeforeRead, signatureAfterRead)) {
+					verifiedSignature = signatureBeforeRead;
+				}
+			}
+			if (!isCurrent()) return;
+			this.#workflowHydrationRetrySessionId = undefined;
 			this.#workflowHydrationConfirmedEmpty = undefined;
 			if (!inMemoryActiveSkill) {
-				const resolvedSkill = activeSkill.trim();
 				this.#durableWorkflowSkillState = { skill: resolvedSkill, sessionId };
-				this.#durableWorkflowSignature = undefined;
-				if (signatureBeforeRead) {
-					let signatureAfterRead: ActiveStateSignature | undefined;
-					try {
-						signatureAfterRead = await computeActiveStateSignature(this.sessionManager.getCwd(), sessionId);
-					} catch {
-						signatureAfterRead = undefined;
-					}
-					if (
-						signatureAfterRead &&
-						activeStateSignaturesEqual(signatureBeforeRead, signatureAfterRead) &&
-						!this.#isDisposed &&
-						!this.#sessionAdmissionClosing &&
-						this.sessionManager.getSessionId() === sessionId &&
-						this.sessionManager.getSessionIdentityGeneration() === identityGeneration &&
-						this.#promptGeneration === promptGeneration &&
-						this.#activeSkillState === activeSkillState &&
-						this.#durableWorkflowSkillState?.skill === resolvedSkill &&
-						this.#durableWorkflowSkillState?.sessionId === sessionId
-					) {
-						this.#durableWorkflowSignature = {
-							sessionId,
-							identityGeneration,
-							durableSignature: signatureBeforeRead,
-						};
-					}
-				}
+				this.#durableWorkflowSignature = verifiedSignature
+					? { sessionId, identityGeneration, durableSignature: verifiedSignature }
+					: undefined;
 			}
 			if (fence) {
 				// Exact view restoration must join prompt rebuilding and fence its publication.
@@ -20047,15 +21313,13 @@ export class AgentSession {
 						persistMCPSelection: false,
 						fence,
 					});
-					if (applied === undefined || !fence.isCurrent())
+					if (applied === undefined || !isCurrent())
 						throw Object.assign(new Error("Session view changed."), { code: "resource_gone" });
 				}
 			} else {
 				this.#attachAskTool();
 			}
 		} else {
-			if (this.#durableWorkflowSkillState?.sessionId === sessionId) this.#durableWorkflowSkillState = undefined;
-			if (this.#durableWorkflowSignature?.sessionId === sessionId) this.#durableWorkflowSignature = undefined;
 			if (!inMemoryActiveSkill) {
 				let signatureAfterRead: ActiveStateSignature | undefined;
 				try {
@@ -20063,30 +21327,33 @@ export class AgentSession {
 				} catch {
 					signatureAfterRead = undefined;
 				}
+				if (!isCurrent()) return;
+				this.#workflowHydrationRetrySessionId = undefined;
+				if (this.#durableWorkflowSkillState?.sessionId === sessionId) this.#durableWorkflowSkillState = undefined;
+				if (this.#durableWorkflowSignature?.sessionId === sessionId) this.#durableWorkflowSignature = undefined;
 				if (
 					signatureBeforeRead &&
 					signatureAfterRead &&
-					activeStateSignaturesEqual(signatureBeforeRead, signatureAfterRead) &&
-					!this.#isDisposed &&
-					!this.#sessionAdmissionClosing &&
-					this.sessionManager.getSessionId() === sessionId &&
-					this.#promptGeneration === promptGeneration &&
-					this.#activeSkillState === activeSkillState
+					activeStateSignaturesEqual(signatureBeforeRead, signatureAfterRead)
 				) {
 					this.#workflowHydrationConfirmedEmpty = {
 						sessionId,
-						identityGeneration: this.sessionManager.getSessionIdentityGeneration(),
+						identityGeneration,
 						durableSignature: signatureBeforeRead,
 					};
 				} else {
 					this.#workflowHydrationConfirmedEmpty = undefined;
 				}
+				return;
 			}
+			if (!isCurrent()) return;
+			this.#workflowHydrationRetrySessionId = undefined;
 		}
 	}
 
 	#attachAskTool(): void {
 		if (this.#explicitEmptyToolSelection) return;
+		if (!this.#isStrictToolNameAllowed("ask")) return;
 		const askTool = this.#toolRegistry.get("ask");
 		if (!askTool || this.getActiveToolNames().includes(askTool.name)) return;
 		this.#setGuardedAgentTools([...this.agent.state.tools, askTool]);
@@ -20262,8 +21529,15 @@ export class AgentSession {
 
 	/** Effective task-role selectors, detached from both Settings and this session. */
 	getAgentModelOverrides(): Record<string, ModelSelectorValue> {
-		return structuredClone({
+		const agentOverrides: Record<string, ModelSelectorValue> = {
 			...this.settings.get("task.agentModelOverrides"),
+		};
+		for (const [role, baseline] of this.#failedProfileAgentModelOverrideExclusions) {
+			if (baseline === undefined) delete agentOverrides[role];
+			else agentOverrides[role] = baseline;
+		}
+		return structuredClone({
+			...agentOverrides,
 			...this.#ownedSessionAgentModelSelections(),
 		});
 	}
@@ -20559,7 +21833,8 @@ export class AgentSession {
 		return (
 			customType === "volatile-project-context" ||
 			customType === "untrusted-mcp-server-instructions" ||
-			customType === RESPONSE_LANGUAGE_REMINDER_TYPE
+			customType === RESPONSE_LANGUAGE_REMINDER_TYPE ||
+			customType === READ_ONLY_COMPACTION_REMINDER_TYPE
 		);
 	}
 
@@ -21108,10 +22383,20 @@ export class AgentSession {
 
 	async #promptInternal(
 		text: string,
-		options: PromptOptions | undefined,
+		options: InternalPromptOptions | undefined,
 		releaseStartupPromptWaiter: () => void,
 		pending?: PendingSelectionSubmission,
 	): Promise<void> {
+		const videoReferences =
+			!options?.synthetic && options?.attribution !== "agent" && options?.videoReferences?.length
+				? options.videoReferences
+				: undefined;
+		const audioAttachments =
+			!options?.synthetic && options?.attribution !== "agent" && options?.audioAttachments?.length
+				? options.audioAttachments
+				: undefined;
+		if (videoReferences && !text.trim()) text = "[Video]";
+		else if (audioAttachments && !text.trim()) text = "[Audio]";
 		const hasUsableImage =
 			options?.images?.some(image => typeof image?.data === "string" && image.data.trim().length > 0) === true;
 		if (typeof text !== "string" || (text.trim().length === 0 && !hasUsableImage))
@@ -21124,14 +22409,16 @@ export class AgentSession {
 		if (owner && !owner.released) throw this.#sessionAdmissionBusyError();
 		const expandPromptTemplates = !this.#trustedPromptOnly && (options?.expandPromptTemplates ?? true);
 		const claimsGenuineUserIntent = !options?.synthetic && options?.attribution !== "agent";
+		const originalInputText = options?.inputRewritten ? (options.originalInputText ?? "") : text;
 
 		// Every prompt path can mutate Agent state, regardless of expansion or attribution.
 		this.#assertRecoveryHydrationPromoted();
 
 		if (expandPromptTemplates) {
-			const invocation = claimsGenuineUserIntent
-				? this.resolvePromptSkillInvocation(text, options?.images)
-				: undefined;
+			const invocation =
+				claimsGenuineUserIntent && !videoReferences && !audioAttachments
+					? this.resolvePromptSkillInvocation(text, options?.images)
+					: undefined;
 			if (invocation) {
 				const sessionId = this.sessionManager.getSessionId();
 				let promptAdmissionFence: PromptAdmissionFence = {
@@ -21154,6 +22441,7 @@ export class AgentSession {
 					};
 				}
 				this.#assertPromptAdmissionFence(promptAdmissionFence);
+				this.#assertExpectedPromptRunFence(options?.expectedSdkRunToken);
 				const promptAdmissionContended = options?.streamingBehavior !== undefined && this.hasPromptAdmission;
 				if (promptAdmissionContended)
 					promptAdmissionFence.predecessorCancellationGeneration = this.#promptPreflightCancellationGeneration;
@@ -21195,15 +22483,26 @@ export class AgentSession {
 
 		// Handle extension commands first (execute immediately, even during streaming)
 		if (expandPromptTemplates && text.startsWith("/")) {
-			const handled = await this.#tryExecuteExtensionCommand(text, hasUsableImage);
-			if (handled) {
+			const notifyLocalOutcome = (result: "completed" | "failed") => {
+				try {
+					const observed: unknown = options?.onLocalCommandOutcome?.(result);
+					if (observed !== undefined)
+						void Promise.resolve(observed).catch(() => logger.warn("Local command observer failed"));
+				} catch {
+					logger.warn("Local command observer failed");
+				}
+			};
+			const outcome = await this.#tryExecuteExtensionCommand(text, hasUsableImage);
+			if (outcome) {
+				notifyLocalOutcome(outcome);
 				return;
 			}
 
 			// Try custom commands (TypeScript slash commands)
 			const customResult = await this.#tryExecuteCustomCommand(text, hasUsableImage);
 			if (customResult !== null) {
-				if (customResult === "") {
+				if (customResult === "" || customResult === false) {
+					notifyLocalOutcome(customResult === false ? "failed" : "completed");
 					return;
 				}
 				text = customResult;
@@ -21276,6 +22575,9 @@ export class AgentSession {
 				let queued: QueuedFollowUpOwner;
 				try {
 					queued = await this.#queueSteer(expandedText, options?.images, {
+						videoReferences,
+						audioAttachments,
+						originalInputText,
 						claimsGenuineUserIntent,
 						forceOneAtATime: true,
 						expectedPromptHandle: pending.forcedRun,
@@ -21312,7 +22614,11 @@ export class AgentSession {
 				await awaitPromptInvocationPreflight(this.#selectionFenceTail, admissionSignal);
 			}
 			if (this.#eagerDelegationDirty) throw new Error("Session delegation is not ready");
+			this.#assertExpectedPromptRunFence(options?.expectedSdkRunToken);
 			const queued = await this.#queueSteer(expandedText, options?.images, {
+				videoReferences,
+				audioAttachments,
+				originalInputText,
 				claimsGenuineUserIntent,
 				forceOneAtATime: options.steerQueuePolicy === "sequential",
 				reservationSignal: pending ? admissionSignal : options.preflightSignal,
@@ -21326,6 +22632,7 @@ export class AgentSession {
 		if (this.#pendingSelectionFences > 0) {
 			await awaitPromptInvocationPreflight(this.#selectionFenceTail, admissionSignal);
 		}
+		this.#assertExpectedPromptRunFence(options?.expectedSdkRunToken);
 
 		// If streaming, queue via steer() or followUp() based on option.
 		// Abort unwind is awaited above so a successor is not busy against leftover in-flight.
@@ -21343,12 +22650,18 @@ export class AgentSession {
 			const queued =
 				options.streamingBehavior === "followUp"
 					? await this.#queueFollowUpTextAfterReservation(expandedText, options?.images, {
+							videoReferences,
+							audioAttachments,
+							originalInputText,
 							forceOneAtATime: options.followUpQueuePolicy === "sequential",
 							claimsGenuineUserIntent,
 							reservationSignal,
 							onQueuedAfterAdmission,
 						})
 					: await this.#queueSteer(expandedText, options?.images, {
+							videoReferences,
+							audioAttachments,
+							originalInputText,
 							claimsGenuineUserIntent,
 							forceOneAtATime: options.steerQueuePolicy === "sequential",
 							reservationSignal,
@@ -21382,12 +22695,18 @@ export class AgentSession {
 					const queued =
 						options.streamingBehavior === "followUp"
 							? await this.#queueFollowUpTextAfterReservation(expandedText, options?.images, {
+									videoReferences,
+									audioAttachments,
+									originalInputText,
 									forceOneAtATime: options.followUpQueuePolicy === "sequential",
 									claimsGenuineUserIntent,
 									reservationSignal,
 									onQueuedAfterAdmission,
 								})
 							: await this.#queueSteer(expandedText, options?.images, {
+									videoReferences,
+									audioAttachments,
+									originalInputText,
 									claimsGenuineUserIntent,
 									forceOneAtATime: options.steerQueuePolicy === "sequential",
 									reservationSignal,
@@ -21435,8 +22754,12 @@ export class AgentSession {
 				try {
 					await this.#promptWithMessage(message, expandedText, {
 						...options,
+						videoReferences,
+						audioAttachments,
+						originalInputText,
 						prependMessages: eagerTodoPrelude ? [eagerTodoPrelude.message] : undefined,
 						admissionLease: admission,
+						admissionSignal,
 						resetRetryReplaySafety: true,
 						workflowIntentDiff: workflowIntentDiff ?? undefined,
 					});
@@ -21491,6 +22814,7 @@ export class AgentSession {
 				sessionId,
 				args: skillPromptArgs(details),
 				agentDir: this.getSessionAgentDir(),
+				skipProjectSettings: this.#skipWorkflowProjectSettings(),
 			});
 			confirmedInterview =
 				skill === "deep-interview" &&
@@ -21582,6 +22906,7 @@ export class AgentSession {
 				activeSubskills: activations.length ? activations.map(toActiveSubskillEntry) : undefined,
 				args: skillPromptArgs(details),
 				agentDir: this.getSessionAgentDir(),
+				skipProjectSettings: this.#skipWorkflowProjectSettings(),
 			});
 		} catch {
 			return undefined;
@@ -21747,6 +23072,7 @@ export class AgentSession {
 						onPreflightAccepted: undefined,
 						onPreflightAcceptCommit: commitAcceptance,
 						admissionLease: admission,
+						admissionSignal,
 						resetRetryReplaySafety: true,
 						skipCompactionCheck: options?.skipCompactionCheck,
 					});
@@ -21778,11 +23104,15 @@ export class AgentSession {
 		options?: Pick<
 			PromptOptions,
 			| "holdAwaitedJobs"
+			| "audioAttachments"
+			| "originalInputText"
 			| "toolChoice"
 			| "images"
+			| "videoReferences"
 			| "skipCompactionCheck"
 			| "onPreflightAccepted"
 			| "onPreflightAcceptCommit"
+			| "onAttemptPreflight"
 			| "preflightSignal"
 		> & {
 			sdkRunToken?: string;
@@ -21794,6 +23124,8 @@ export class AgentSession {
 			skipPostPromptRecoveryWait?: boolean;
 			predecessorAgentEndHold?: symbol;
 			admissionLease?: SessionAdmissionLease;
+			/** Original admission cancellation captured before internal awaits. */
+			admissionSignal?: AbortSignal;
 			skipInitialSteeringPoll?: boolean;
 			onRunAccepted?: (handle: AttemptRunHandle) => void;
 			onFinalPreflight?: (context: { hasPendingNextTurnMessages: boolean }) => Promise<boolean>;
@@ -21807,13 +23139,19 @@ export class AgentSession {
 		if (this.#parkAwaitedAutonomousPrompt(message)) return;
 		this.#assertTranscriptAcceptsTurn();
 		this.#assertNoHandoffTransition();
-		if (options?.preflightSignal?.aborted) throw promptPreflightCancelledError();
-		await awaitPromptInvocationPreflight(this.#agentEndPublicationPromise, options?.preflightSignal);
-		const admissionGate = this.#sessionTurnAdmissionGate();
-		if (admissionGate) {
-			await admissionGate;
-			if (options?.preflightSignal?.aborted) throw promptPreflightCancelledError();
-		}
+		const admissionSignal = options?.admissionSignal
+			? options.preflightSignal
+				? AbortSignal.any([options.admissionSignal, options.preflightSignal])
+				: options.admissionSignal
+			: options?.preflightSignal
+				? AbortSignal.any([this.#promptPreflightAbortController.signal, options.preflightSignal])
+				: this.#promptPreflightAbortController.signal;
+		if (admissionSignal.aborted) throw promptPreflightCancelledError();
+		await awaitPromptInvocationPreflight(this.#agentEndPublicationPromise, admissionSignal);
+		if (admissionSignal.aborted) throw promptPreflightCancelledError();
+		const admissionGate = this.#sessionTurnAdmissionGate(admissionSignal);
+		if (admissionGate) await admissionGate;
+		if (admissionSignal.aborted) throw promptPreflightCancelledError();
 		// Re-check after the publication await: a handoff can engage during that
 		// window, and #beginInFlight below would otherwise start a turn against the
 		// session being handed off.
@@ -21865,7 +23203,20 @@ export class AgentSession {
 				message.role === "custom" &&
 				message.customType === SKILL_PROMPT_MESSAGE_TYPE &&
 				message.attribution === "user";
-			if (message.role === "user" || userSkillPrompt) {
+			const userTurn = message.role === "user" || userSkillPrompt;
+			// Before fallback resolution, credentials and compaction: none may use a superseded endpoint.
+			await this.#awaitPromptPreflight(
+				generation,
+				preflightSignal,
+				this.#revalidateActiveModelBinding(preflightSignal, {
+					fallbackResolves: userTurn,
+					allowInputCapabilityRebind: true,
+				}),
+			);
+			// A model-less saved-provider recovery needs an explicit choice. Resolving
+			// the default chain here could silently adopt a different account.
+			if (!this.model && this.#startupRecoveryBindingsRequired) throw new NoModelSelectedError();
+			if (userTurn) {
 				if (userSkillPrompt) this.#userTurnFallbackResetMessages.add(message);
 				await this.#resetDefaultFallbackForNewTurn();
 				await this.#ensureDefaultFallbackResolution();
@@ -21889,6 +23240,14 @@ export class AgentSession {
 				throw new NoModelSelectedError();
 			}
 
+			// Only the admitted endpoint and resolved fallback determine whether to
+			// use native video references, prepare frames, or omit disabled media.
+			if (message.role === "user" && options?.videoReferences?.length) {
+				const attached = await this.#prepareVideoAttachments(options.videoReferences, preflightSignal);
+				this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
+				if (attached) message.videoReferences = attached;
+			}
+
 			// Validate API key
 			const apiKey = await this.#awaitPromptPreflight(
 				generation,
@@ -21896,7 +23255,7 @@ export class AgentSession {
 				this.#modelRegistry.getApiKey(this.model, this.credentialSessionId, { signal: preflightSignal }),
 			);
 			if (!apiKey) {
-				throw new Error(formatNoCredentialOnboardingError(this.model.provider));
+				throw Object.assign(new Error(formatNoCredentialOnboardingError(this.model.provider)), { admitted: false });
 			}
 
 			// Check if we need to compact before sending (catches aborted responses)
@@ -22053,9 +23412,35 @@ export class AgentSession {
 					}
 					// Mentions are read by pathname on the host after a realpath check; in a confined
 					// session the model reads mentioned files with its tools instead.
-					const fileMentions = this.sessionManager.isFilesystemConfined()
-						? []
-						: extractFileMentions(effectivePrompt);
+					const allFileMentions = extractFileMentions(effectivePrompt);
+					const fileMentions = this.sessionManager.isFilesystemConfined() ? [] : allFileMentions;
+					const genuineUserPrompt = promptMessage.role === "user" && promptMessage.attribution !== "agent";
+					// Mentions follow the prompt on the wire. Let the approved mentions claim space
+					// first, then prepare explicit inputs once under the same admission fence.
+					const explicitAudio = genuineUserPrompt ? options?.audioAttachments : undefined;
+					const audioBudget =
+						genuineUserPrompt && (explicitAudio?.length || fileMentions.length) && this.canReadAudio()
+							? getVideoMediaBudget(
+									this.messages,
+									"audio-admission",
+									modelSupportsCodexVideoFrames(this.model) ? "codex" : "native",
+								)
+							: undefined;
+					if (fileMentions.length === 0 && this.sessionManager.isFilesystemConfined() && genuineUserPrompt) {
+						const confinedAudioMentions = allFileMentions.filter(mention => this.#isAudioMentionPath(mention));
+						if (confinedAudioMentions.length > 0) {
+							fileMentionMessages = [
+								{
+									role: "fileMention",
+									files: confinedAudioMentions.map(mention => ({
+										path: mention,
+										content: AUDIO_UNAVAILABLE_DIAGNOSTIC,
+									})),
+									timestamp: Date.now(),
+								},
+							];
+						}
+					}
 					if (fileMentions.length > 0) {
 						const cwd = this.sessionManager.getCwd();
 						// Collect resolved paths already shown (read or mentioned) in the
@@ -22063,7 +23448,7 @@ export class AgentSession {
 						// of the full body.
 						const RECENT_MENTION_WINDOW = 40;
 						const recentlyShownPaths = new Set<string>();
-						for (const entry of this.sessionManager.getBranch().slice(-RECENT_MENTION_WINDOW)) {
+						for (const entry of this.sessionManager.getBranchTail(RECENT_MENTION_WINDOW)) {
 							if (entry.type !== "message") continue;
 							const msg = entry.message;
 							if (msg.role === "fileMention") {
@@ -22076,11 +23461,44 @@ export class AgentSession {
 									recentlyShownPaths.add(resolveReadPath(resolved, cwd));
 							}
 						}
-						fileMentionMessages = await generateFileMentionMessages(fileMentions, cwd, {
-							autoResizeImages: this.settings.get("images.autoResize"),
-							maxInlineBytes: this.settings.get("tools.fileMentionInlineBytes") * 1024,
-							recentlyShownPaths,
-						});
+						fileMentionMessages = await this.#awaitPromptPreflight(
+							generation,
+							preflightSignal,
+							generateFileMentionMessages(
+								fileMentions,
+								cwd,
+								{
+									autoResizeImages: this.settings.get("images.autoResize"),
+									maxInlineBytes: this.settings.get("tools.fileMentionInlineBytes") * 1024,
+									recentlyShownPaths,
+									approvedMediaMentions:
+										options?.originalInputText === effectivePrompt
+											? undefined
+											: new Set(extractFileMentions(options?.originalInputText ?? "")),
+									supportsAudioInput: genuineUserPrompt && this.canReadAudio(),
+									audioBudget,
+									signal: preflightSignal,
+								},
+								genuineUserPrompt && this.#canAttachVideo(),
+							),
+						);
+						if (modelSupportsCodexVideoFrames(this.model)) {
+							for (const mention of fileMentionMessages) {
+								if (mention.role !== "fileMention") continue;
+								for (const file of mention.files) {
+									if (file.video)
+										file.video = await this.#awaitPromptPreflight(
+											generation,
+											preflightSignal,
+											prepareCodexVideo(file.video, preflightSignal),
+										);
+								}
+							}
+						}
+					}
+					if (explicitAudio?.length && promptMessage.role === "user") {
+						const prepared = await this.#prepareAudioInputs(explicitAudio, [], preflightSignal, audioBudget);
+						this.#applyPreparedAudioToUserMessage(promptMessage, prepared);
 					}
 					// Invoke first-party internal before-agent-start contributors. These
 					// run alongside the extension runner (not via user-loaded hooks) and
@@ -22279,6 +23697,7 @@ export class AgentSession {
 					else options?.onPreflightAccepted?.();
 					this.#assertExternalSessionIngress({ allowCancelAndSubmit: true });
 				},
+				...(options?.onAttemptPreflight ? { onAttemptPreflight: options.onAttemptPreflight } : {}),
 				onAccepted: () => {
 					this.#assertRecoveryPublicationSafe();
 					// A new root prompt alone decides which request, if any, its turn's recap summarizes.
@@ -22331,11 +23750,8 @@ export class AgentSession {
 		}
 	}
 
-	/**
-	 * Try to execute an extension command. Returns true if command was found and executed.
-	 */
-	async #tryExecuteExtensionCommand(text: string, hasImages: boolean): Promise<boolean> {
-		if (!this.#extensionRunner) return false;
+	async #tryExecuteExtensionCommand(text: string, hasImages: boolean): Promise<"completed" | "failed" | undefined> {
+		if (!this.#extensionRunner) return;
 
 		// Parse command name and args
 		const spaceIndex = text.indexOf(" ");
@@ -22343,7 +23759,7 @@ export class AgentSession {
 		const args = spaceIndex === -1 ? "" : text.slice(spaceIndex + 1);
 
 		const command = this.#extensionRunner.getCommand(commandName);
-		if (!command) return false;
+		if (!command) return;
 		if (hasImages)
 			throw Object.assign(new Error("Local slash commands do not accept image attachments."), {
 				code: "invalid_input",
@@ -22354,7 +23770,7 @@ export class AgentSession {
 
 		try {
 			await command.handler(args, ctx);
-			return true;
+			return "completed";
 		} catch (err) {
 			// Emit error via extension runner
 			this.#extensionRunner.emitError({
@@ -22362,7 +23778,7 @@ export class AgentSession {
 				event: "command",
 				error: operatorErrorMessage(err, String(err)),
 			});
-			return true;
+			return "failed";
 		}
 	}
 
@@ -22510,9 +23926,9 @@ export class AgentSession {
 
 	/**
 	 * Try to execute a custom command. Returns the prompt string if found, null otherwise.
-	 * If the command returns void, returns empty string to indicate it was handled.
+	 * An empty string signals local completion; false signals a caught command error.
 	 */
-	async #tryExecuteCustomCommand(text: string, hasImages: boolean): Promise<string | null> {
+	async #tryExecuteCustomCommand(text: string, hasImages: boolean): Promise<string | null | false> {
 		if (this.#customCommands.length === 0 && this.#mcpPromptCommands.length === 0) return null;
 
 		// Parse command name and args
@@ -22557,7 +23973,7 @@ export class AgentSession {
 				const message = err instanceof Error ? err.message : String(err);
 				logger.error("Custom command failed", { commandName, error: message });
 			}
-			return ""; // Command was handled (with error)
+			return false;
 		}
 	}
 
@@ -22582,6 +23998,7 @@ export class AgentSession {
 			throw Object.assign(new Error("Prompt must not be empty."), { code: "invalid_input" });
 		assertImagePlaceholdersHavePayload(expandedText, images);
 		await this.#queueSteer(expandedText, images, {
+			originalInputText: text,
 			claimsGenuineUserIntent: true,
 			allowCancelAndSubmit: true,
 		});
@@ -22593,7 +24010,7 @@ export class AgentSession {
 	async followUp(
 		text: string,
 		images?: ImageContent[],
-		options?: Pick<PromptOptions, "followUpQueuePolicy">,
+		options?: Pick<PromptOptions, "followUpQueuePolicy" | "inputRewritten" | "originalInputText">,
 	): Promise<void> {
 		const hasUsableImage =
 			images?.some(image => typeof image?.data === "string" && image.data.trim().length > 0) === true;
@@ -22612,6 +24029,7 @@ export class AgentSession {
 			throw Object.assign(new Error("Prompt must not be empty."), { code: "invalid_input" });
 		assertImagePlaceholdersHavePayload(expandedText, images);
 		await this.#queueFollowUpTextAfterReservation(expandedText, images, {
+			originalInputText: options?.inputRewritten ? (options.originalInputText ?? "") : text,
 			forceOneAtATime: options?.followUpQueuePolicy === "sequential",
 			claimsGenuineUserIntent: true,
 			allowCancelAndSubmit: true,
@@ -22658,10 +24076,19 @@ export class AgentSession {
 		}
 	}
 
+	// A continuation may rebind the endpoint after queue admission. Keep the original
+	// references by message identity, never as a second serializable attachment.
+	readonly #queuedVideoSources = new WeakMap<AgentMessage, VideoReferenceContent[]>();
+	#videoSteerTail?: Promise<void>;
+
 	async #queueSteer(
 		text: string,
 		images?: ImageContent[],
 		options?: {
+			videoReferences?: VideoReferenceContent[];
+			audioAttachments?: AudioFileReference[];
+			/** @internal Original user input before any rewrite, used to authorize media mentions. */
+			originalInputText?: string;
 			claimsGenuineUserIntent?: boolean;
 			onPromoted?: (promotion: { startsOwnRun?: boolean; removed?: boolean }) => void;
 			onQueuedRunStartFailed?: (failure: QueuedRunStartFailure) => void;
@@ -22676,7 +24103,7 @@ export class AgentSession {
 			 * SDK ownership over (`#ownRunOnlySdkTokenMessages`).
 			 */
 			sdkRunTokenForOwnRun?: boolean;
-			expectedSdkRunToken?: string;
+			expectedSdkRunToken?: string | null;
 			expectedPromptHandle?: string | null;
 			forceOneAtATime?: boolean;
 			allowDuringSessionTransition?: boolean;
@@ -22689,9 +24116,64 @@ export class AgentSession {
 		});
 		assertImagePlaceholdersHavePayload(text, images);
 		const displayText = text || (images && images.length > 0 ? "[Image]" : "");
+		// Keep steer order while an earlier video or audio attachment is decoding. Steers must still be
+		// able to interrupt the current run independently of the follow-up queue.
+		let videoReferences: VideoReferenceContent[] | undefined;
+		let preparedAudio: PreparedAudioInput | undefined;
+		const audioRequested = options?.claimsGenuineUserIntent === true;
+		const audioMentionPaths = audioRequested ? this.#queuedAudioMentionPaths(text, options.originalInputText) : [];
+		const audioSources = audioRequested ? options?.audioAttachments : undefined;
+		const needsAudioPreparation = Boolean(audioSources?.length || audioMentionPaths.length);
+		const prior = this.#videoSteerTail;
+		if (prior || options?.videoReferences || needsAudioPreparation) {
+			const ready = Promise.withResolvers<void>();
+			this.#videoSteerTail = ready.promise;
+			const sessionId = this.sessionId;
+			const cancellation = this.#promptPreflightCancellationGeneration;
+			try {
+				if (prior) await prior;
+				if (
+					options?.reservationSignal?.aborted ||
+					sessionId !== this.sessionId ||
+					cancellation !== this.#promptPreflightCancellationGeneration
+				)
+					throw promptPreflightCancelledError();
+				if (options?.videoReferences)
+					videoReferences = await this.#prepareVideoAttachments(
+						options.videoReferences,
+						options.reservationSignal,
+					);
+				if (needsAudioPreparation)
+					preparedAudio = await this.#prepareAudioInputs(
+						audioSources,
+						audioMentionPaths,
+						options?.reservationSignal,
+					);
+				this.#assertExternalSessionIngress({
+					allowTrackedSuccessor: options?.allowDuringSessionTransition,
+					allowCancelAndSubmit: options?.allowCancelAndSubmit,
+				});
+			} finally {
+				if (this.#videoSteerTail === ready.promise) this.#videoSteerTail = undefined;
+				ready.resolve();
+			}
+		}
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images && images.length > 0) content.push(...images);
-		const message = { role: "user" as const, content, attribution: "user" as const, timestamp: Date.now() };
+		if (preparedAudio?.diagnostics.length) {
+			for (const diagnostic of preparedAudio.diagnostics) {
+				content.push({ type: "text", text: diagnostic });
+			}
+		}
+		const message = {
+			role: "user" as const,
+			content,
+			...(videoReferences ? { videoReferences } : {}),
+			...(preparedAudio?.attachments.length ? { audioAttachments: preparedAudio.attachments } : {}),
+			attribution: "user" as const,
+			timestamp: Date.now(),
+		};
+		if (options?.videoReferences) this.#queuedVideoSources.set(message, options.videoReferences);
 		if (options?.sdkRunToken !== undefined && options.sdkRunTokenForOwnRun)
 			this.#ownRunOnlySdkTokenMessages.add(message);
 		// Enqueue-time admission: the Agent only accepts a steer into a live,
@@ -22699,6 +24181,7 @@ export class AgentSession {
 		// prompt still in preflight, aborting) has no run to steer. Ordinary steers
 		// become a sequential follow-up owned by the next turn; SDK turn-bound
 		// steers fail closed rather than being delivered to a successor run.
+		if (options?.expectedSdkRunToken === null) this.#assertExpectedPromptRunFence(null);
 		if (options?.expectedSdkRunToken !== undefined && this.#activeSdkRunToken !== options.expectedSdkRunToken)
 			throw Object.assign(new Error("The expected SDK run is not active."), { code: "turn_not_active" });
 		const expectedPromptHandle = options?.expectedPromptHandle;
@@ -22707,6 +24190,7 @@ export class AgentSession {
 			(expectedPromptHandle !== undefined && this.activePromptHandle !== expectedPromptHandle)
 		)
 			throw Object.assign(new Error("The expected run is not active."), { code: "turn_not_active" });
+		if (options?.reservationSignal?.aborted) throw promptPreflightCancelledError();
 		const admission = this.agent.steer(message, options?.forceOneAtATime ? { forceOneAtATime: true } : undefined);
 		if (!admission.admitted) {
 			if (options?.expectedSdkRunToken !== undefined || expectedPromptHandle !== undefined)
@@ -22714,6 +24198,7 @@ export class AgentSession {
 			const queuedFollowUp = await this.#queueFollowUpAfterReservation(message, displayText, {
 				forceOneAtATime: options?.forceOneAtATime,
 				claimsGenuineUserIntent: options?.claimsGenuineUserIntent,
+				audioPrepared: true,
 				onPromoted: options?.onPromoted,
 				onQueuedRunStartFailed: options?.onQueuedRunStartFailed,
 				sdkRunToken: options?.sdkRunToken,
@@ -22841,10 +24326,51 @@ export class AgentSession {
 			allowCancelAndSubmit: options?.allowCancelAndSubmit,
 		});
 		assertImagePlaceholdersHavePayload(text, images);
+		// The tracked submitter already owns the FIFO reservation. Taking another one
+		// here would wait on ourselves; prepare before publishing the queued message.
+		const sources = options?.videoReferences;
+		const videoReferences = sources?.length
+			? await this.#prepareVideoAttachments(sources, options?.reservationSignal)
+			: undefined;
+		if (sources?.length) {
+			if (options?.reservationSignal?.aborted) throw promptPreflightCancelledError();
+			this.#assertExternalSessionIngress({
+				allowTrackedSuccessor: options?.allowDuringSessionTransition,
+				allowCancelAndSubmit: options?.allowCancelAndSubmit,
+			});
+		}
+		const audioRequested = options?.claimsGenuineUserIntent === true;
+		const audioMentionPaths = audioRequested ? this.#queuedAudioMentionPaths(text, options.originalInputText) : [];
+		const audioSources = audioRequested ? options?.audioAttachments : undefined;
+		let preparedAudio: PreparedAudioInput | undefined;
+		if (audioSources?.length || audioMentionPaths.length) {
+			preparedAudio = await this.#prepareAudioInputs(audioSources, audioMentionPaths, options?.reservationSignal);
+			if (options?.reservationSignal?.aborted) throw promptPreflightCancelledError();
+			this.#assertExternalSessionIngress({
+				allowTrackedSuccessor: options?.allowDuringSessionTransition,
+				allowCancelAndSubmit: options?.allowCancelAndSubmit,
+			});
+		}
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images && images.length > 0) content.push(...images);
-		const message = { role: "user" as const, content, attribution: "user" as const, timestamp: Date.now() };
-		return this.#queueFollowUpMessage(message, text || (images && images.length > 0 ? "[Image]" : ""), options);
+		if (preparedAudio?.diagnostics.length) {
+			for (const diagnostic of preparedAudio.diagnostics) {
+				content.push({ type: "text", text: diagnostic });
+			}
+		}
+		const message = {
+			role: "user" as const,
+			content,
+			...(videoReferences ? { videoReferences } : {}),
+			...(preparedAudio?.attachments.length ? { audioAttachments: preparedAudio.attachments } : {}),
+			attribution: "user" as const,
+			timestamp: Date.now(),
+		};
+		if (sources?.length) this.#queuedVideoSources.set(message, sources);
+		return this.#queueFollowUpMessage(message, text || (images && images.length > 0 ? "[Image]" : ""), {
+			...options,
+			audioPrepared: true,
+		});
 	}
 
 	async #queueFollowUpTextAfterReservation(
@@ -22859,7 +24385,12 @@ export class AgentSession {
 		assertImagePlaceholdersHavePayload(text, images);
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images && images.length > 0) content.push(...images);
-		const message = { role: "user" as const, content, attribution: "user" as const, timestamp: Date.now() };
+		const message = {
+			role: "user" as const,
+			content,
+			attribution: "user" as const,
+			timestamp: Date.now(),
+		};
 		return this.#queueFollowUpAfterReservation(
 			message,
 			text || (images && images.length > 0 ? "[Image]" : ""),
@@ -22998,6 +24529,26 @@ export class AgentSession {
 					undefined,
 					transitionGeneration,
 				);
+			}
+			if (options?.videoReferences && message.role === "user") {
+				// Reserve FIFO order before yielding to ffmpeg. Never publish a half-prepared message.
+				const refs = await this.#prepareVideoAttachments(options.videoReferences, reservationSignal);
+				this.#queuedVideoSources.set(message, options.videoReferences);
+				if (refs) message.videoReferences = refs;
+			}
+			if (!options?.audioPrepared && options?.claimsGenuineUserIntent && message.role === "user") {
+				// Audio preparation runs inside the follow-up FIFO reservation as well.
+				const messageText = this.#getUserMessageText(message);
+				const mentionPaths = this.#queuedAudioMentionPaths(messageText, options.originalInputText);
+				if (options.audioAttachments?.length || mentionPaths.length) {
+					const preparedAudio = await this.#prepareAudioInputs(
+						options.audioAttachments,
+						mentionPaths,
+						reservationSignal,
+					);
+					if (reservationSignal?.aborted) throw promptPreflightCancelledError();
+					this.#applyPreparedAudioToUserMessage(message, preparedAudio);
+				}
 			}
 			if (reservationSignal?.aborted) throw promptPreflightCancelledError();
 			this.#assertExternalSessionIngress({
@@ -24036,6 +25587,7 @@ export class AgentSession {
 				: this.#promptPreflightAbortController.signal;
 			waitedForAbortUnwind = true;
 		}
+		this.#assertExpectedPromptRunFence(options?.expectedSdkRunToken);
 		// Classify and reserve follow-up order synchronously, before any await
 		// (selection fence or durable acceptance): a follow-up dispatch that is
 		// not yet durably enqueued must already count as ahead, or a later plain
@@ -24108,6 +25660,7 @@ export class AgentSession {
 				}
 			};
 			assertPreflightStillOpen();
+			this.#assertExpectedPromptRunFence(options?.expectedSdkRunToken);
 			if (deliverAs === "followUp") {
 				// Durable enqueue preserves reservation order: while an earlier
 				// follow-up dispatch is still between its reservation and its own
@@ -24124,13 +25677,17 @@ export class AgentSession {
 				assertPreflightStillOpen();
 				if (options?.onPreflightAcceptCommit) await options.onPreflightAcceptCommit();
 				assertPreflightStillOpen();
+				this.#assertExpectedPromptRunFence(options?.expectedSdkRunToken);
 				if (options?.trackSubmission === true) {
 					trackedQueuedInput = this.#createTrackedQueuedInput(deliverAs, options.queuePolicy ?? "respect-mode");
 					onTrackedQueued = (message: AgentMessage, cancelQueued: () => boolean) =>
 						this.#admitTrackedQueuedInput(trackedQueuedInput!, message, cancelQueued);
 				}
 				const queuedFollowUp = await this.#queueFollowUp(text, images, {
+					videoReferences: options?.videoReferences,
+					audioAttachments: options?.audioAttachments,
 					claimsGenuineUserIntent: true,
+					reservationSignal: options?.preflightSignal,
 					forceOneAtATime: Boolean(options?.queuedAtDispatch || options?.queuePolicy === "sequential"),
 					onPromoted: onQueuedPromoted,
 					onQueuedRunStartFailed: options?.onQueuedRunStartFailed,
@@ -24160,13 +25717,17 @@ export class AgentSession {
 			if (deliverAs === "steer") {
 				if (options?.onPreflightAcceptCommit) await options.onPreflightAcceptCommit();
 				assertPreflightStillOpen();
+				this.#assertExpectedPromptRunFence(options?.expectedSdkRunToken);
 				if (options?.trackSubmission === true) {
 					trackedQueuedInput = this.#createTrackedQueuedInput(deliverAs, options.queuePolicy ?? "respect-mode");
 					onTrackedQueued = (message: AgentMessage, cancelQueued: () => boolean) =>
 						this.#admitTrackedQueuedInput(trackedQueuedInput!, message, cancelQueued);
 				}
 				const queuedSteer = await this.#queueSteer(text, images, {
+					videoReferences: options?.videoReferences,
+					audioAttachments: options?.audioAttachments,
 					claimsGenuineUserIntent: true,
+					reservationSignal: options?.preflightSignal,
 					onPromoted: onQueuedPromoted,
 					onQueuedRunStartFailed: options?.onQueuedRunStartFailed,
 					external: true,
@@ -24209,20 +25770,27 @@ export class AgentSession {
 			// the message in the steering queue with no turn to consume it.
 			// Abort unwind is awaited before classification so a successor is not
 			// parked in the dying turn's steer queue.
+			this.#assertExpectedPromptRunFence(options?.expectedSdkRunToken);
 			if (this.#isLiveTurnBusy() && !waitedForAbortUnwind) {
 				if (options?.onPreflightAcceptCommit) await options.onPreflightAcceptCommit();
 				assertPreflightStillOpen();
+				this.#assertExpectedPromptRunFence(options?.expectedSdkRunToken);
 				const queuedSteer = await this.#queueSteer(text, images, {
+					videoReferences: options?.videoReferences,
+					audioAttachments: options?.audioAttachments,
 					claimsGenuineUserIntent: true,
+					reservationSignal: options?.preflightSignal,
 					onPromoted: onQueuedPromoted,
 					onQueuedRunStartFailed: options?.onQueuedRunStartFailed,
 					external: true,
 					sdkRunToken: internalOptions?.sdkRunToken,
+					expectedSdkRunToken: internalOptions?.expectedSdkRunToken,
 				});
 				let queuedSteerWithdrawn = false;
 				this.#bindPreflightAbortCancellation(options?.preflightSignal, queuedSteer, undefined, () => {
 					queuedSteerWithdrawn = true;
 				});
+
 				// Dispatch-race disposition (#4668 review P1): the SDK snapshot-decided
 				// this submission starts its own turn (idle at dispatch), but the
 				// session began streaming before sendUserMessage ran, so the message
@@ -24254,7 +25822,10 @@ export class AgentSession {
 				expandPromptTemplates: false,
 				holdAwaitedJobs: options?.holdAwaitedJobs,
 				images,
+				videoReferences: options?.videoReferences,
+				audioAttachments: options?.audioAttachments,
 				sdkRunToken: internalOptions?.sdkRunToken,
+				expectedSdkRunToken: internalOptions?.expectedSdkRunToken,
 				// This token was read from the caller's run capability: a remote client's message.
 				sdkRunRemote: internalOptions?.sdkRunToken !== undefined,
 				onRunAccepted:
@@ -24965,11 +26536,16 @@ export class AgentSession {
 		fromExtension?: boolean,
 	): Promise<CompactionEntry | undefined> {
 		this.#assertRecoveryPublicationSafe();
+		const compactionCount = this.#activeCompactionCount();
+		const shouldAddReadOnlyReminder = compactionCount >= 2 && this.#isReadOnlyActiveToolSet();
 		const eviction = this.sessionManager.evictCompactedContent(firstKeptEntryId, compactionEntryId);
 		if (eviction.evictedEntries > 0) await this.sessionManager.rewriteEntries();
 		this.agent.replaceMessages(this.#buildMaintenanceMessages(), {
 			historyRewrite: { reason: "compaction", preserveSeededPrefix: true },
 		});
+		if (shouldAddReadOnlyReminder) {
+			this.agent.appendMessage(this.#createReadOnlyCompactionReminder(compactionCount));
+		}
 		// Compaction can evict a previously injected goal/plan-mode-context copy from
 		// live context; clear the static-once signatures so the next prompt re-injects.
 		this.#resetInjectedContextSignatures();
@@ -25061,6 +26637,7 @@ export class AgentSession {
 		silent?: boolean;
 		sdkRunToken?: string;
 		preserveCompaction?: boolean;
+		preserveProcesses?: boolean;
 	}): void {
 		const abortGoalState = this.getGoalModeState();
 		this.#resetSessionRecapTurn();
@@ -25085,8 +26662,10 @@ export class AgentSession {
 		if (options?.preserveCompaction) this.#autoCompactionAbortController?.abort();
 		else this.abortCompaction();
 		this.abortHandoff();
-		this.abortBash();
-		this.abortEval();
+		if (!options?.preserveProcesses) {
+			this.abortBash();
+			this.abortEval();
+		}
 	}
 
 	/**
@@ -25141,6 +26720,7 @@ export class AgentSession {
 			| "internal";
 		silent?: boolean;
 		preserveCompaction?: boolean;
+		preserveProcesses?: boolean;
 	}): Promise<AbortOutcome> {
 		// Advance the admission epoch SYNCHRONOUSLY, before any await and before the
 		// shared-unwind branch. A second abort that piggybacks on the first unwind
@@ -25183,18 +26763,20 @@ export class AgentSession {
 				// or a bounded user abort queued behind a wedged unbounded abort blocks
 				// forever — and with it every future prompt admission, which waits on
 				// the same unwind.
-				const shared = await Promise.race([
+				const shared = await raceWithCancellableTimeout(
 					sharedUnwind.then(() => "settled" as const),
-					Bun.sleep(timeoutMs).then(() => "timeout" as const),
-				]);
+					timeoutMs,
+					() => "timeout" as const,
+				);
 				if (shared === "settled") return { kind: "settled" };
 				this.#forceSessionRecovery();
 				const remainingMs = Math.max(0, deadline - Date.now());
 				if (remainingMs === 0) return { kind: "timeout" };
-				const forced = await Promise.race([
+				const forced = await raceWithCancellableTimeout(
 					sharedUnwind.then(() => "settled" as const),
-					Bun.sleep(remainingMs).then(() => "timeout" as const),
-				]);
+					remainingMs,
+					() => "timeout" as const,
+				);
 				return { kind: forced === "settled" ? "settled" : "timeout" };
 			}
 			await sharedUnwind;
@@ -25227,10 +26809,9 @@ export class AgentSession {
 			cleanup.catch(() => {});
 			let outcome: AbortOutcome;
 			if (options?.timeoutMs !== undefined) {
-				outcome = await Promise.race([
-					cleanup,
-					Bun.sleep(Math.max(0, options.timeoutMs)).then(() => ({ kind: "timeout" as const })),
-				]);
+				outcome = await raceWithCancellableTimeout(cleanup, options.timeoutMs, () => ({
+					kind: "timeout" as const,
+				}));
 				if (outcome.kind === "timeout") {
 					this.#forceSessionRecovery();
 				}
@@ -25292,6 +26873,8 @@ export class AgentSession {
 			| "internal";
 		silent?: boolean;
 		preserveCompaction?: boolean;
+		/** Keep interactive Bash/Python executions under their own interrupt path. */
+		preserveProcesses?: boolean;
 	}): Promise<void> {
 		this.#btwPrefixLedger.clear();
 		const outcome = await this.#abortWithOutcome(options);
@@ -26234,6 +27817,11 @@ export class AgentSession {
 			? () => this.#assertAuditRestartPredecessor(auditPredecessor)
 			: undefined;
 		const previousWorkflowGateSessionId = this.sessionId;
+		// Capture before the successor manager replaces the predecessor transcript.
+		const restoreSessionLocalModel =
+			this.#sessionLocalModelSelection ||
+			this.#pendingSessionModelRestore ||
+			this.#hasPreservedSessionLocalDefaultChain();
 		const adoptSuccessor = (
 			transcript: SessionManager,
 			prepared: PreparedNewSession,
@@ -26249,14 +27837,16 @@ export class AgentSession {
 				// Only this transition's prepared successor counts as its own adoption,
 				// including when the manager adopts and then throws during retirement.
 				if (
-					auditSource &&
 					this.sessionManager === transcript &&
 					transcript.getSessionId() === prepared.sessionId &&
 					transcript.getSessionFile() === prepared.sessionFile
 				) {
-					this.#adoptedAuditIdentity = captureFreshAuditTransitionIdentity(transcript);
-					this.#auditRuntimeNeedsInitialization = true;
-					this.#commitSessionTransition();
+					if (restoreSessionLocalModel) this.#pendingSessionModelRestore = true;
+					if (auditSource) {
+						this.#adoptedAuditIdentity = captureFreshAuditTransitionIdentity(transcript);
+						this.#auditRuntimeNeedsInitialization = true;
+						this.#commitSessionTransition();
+					}
 				}
 			}
 			if (!audit || !auditSource) {
@@ -26278,7 +27868,8 @@ export class AgentSession {
 			}
 			const assertCurrent = () => {
 				this.#assertAdoptedAuditOwner();
-				this.#assertSessionAdmissionOpen();
+				// Adoption owns the pending restore until this transition publishes its model and seed.
+				this.#assertSessionAdmissionOpen({ allowPendingModelRestore: true });
 				this.#assertRecoveryHydrationPromoted();
 			};
 			try {
@@ -26396,6 +27987,7 @@ export class AgentSession {
 				nextDiscoverySessionNonMCPToolNames,
 				previousSessionFile,
 				auditSuccessor,
+				restoreSessionLocalModel,
 			);
 			if (options?.drop && previousSessionFile) {
 				try {
@@ -26490,6 +28082,7 @@ export class AgentSession {
 				nextDiscoverySessionNonMCPToolNames,
 				previousSessionFile,
 				auditSuccessor,
+				restoreSessionLocalModel,
 			);
 			if (options?.drop && previousSessionFile) {
 				try {
@@ -26560,61 +28153,598 @@ export class AgentSession {
 		this.#syncAgentSessionId();
 	}
 
+	#profileSessionIdentityIsCurrent(prepared: PreparedModelProfileActivation): boolean {
+		const previous = prepared.previousSessionAgentModelOverrides;
+		const current = this.getSessionAgentModelOverrideState();
+		if (previous === undefined || current === undefined) return previous === current;
+		return (
+			previous.manager === current.manager &&
+			previous.identityGeneration === current.identityGeneration &&
+			previous.managerId === current.managerId &&
+			previous.file === current.file
+		);
+	}
+
+	#restorePreparedProfileCanonicalVariant(prepared: PreparedModelProfileActivation): void {
+		if (prepared.previousCanonicalVariant !== undefined) {
+			const restored =
+				prepared.modelRegistry.restoreSessionCanonicalVariant?.(
+					prepared.session.sessionId,
+					prepared.previousCanonicalVariant,
+				) === true;
+			if (!restored) prepared.modelRegistry.clearCanonicalVariant?.(prepared.session.sessionId);
+		} else {
+			prepared.modelRegistry.clearCanonicalVariant?.(prepared.session.sessionId);
+		}
+	}
+
+	#restorePreparedProfileCanonicalVariantAfterPreparation(prepared: PreparedModelProfileActivation): void {
+		if (
+			this.sessionId !== prepared.binding.sessionId ||
+			this.sessionLifecycle?.generation !== prepared.binding.generation ||
+			!this.#profileSessionIdentityIsCurrent(prepared)
+		)
+			return;
+		const currentUserSelection = this.getUserCanonicalVariantSelection();
+		const userSelectionChanged =
+			prepared.previousUserCanonicalVariantSelection !== undefined &&
+			currentUserSelection.revision !== prepared.previousUserCanonicalVariantSelection.revision;
+		const canonicalVariant = userSelectionChanged
+			? currentUserSelection.canonicalVariant
+			: prepared.previousCanonicalVariant;
+		if (canonicalVariant !== undefined) {
+			const restored =
+				prepared.modelRegistry.restoreSessionCanonicalVariant?.(this.sessionId, canonicalVariant) === true;
+			if (!restored) prepared.modelRegistry.clearCanonicalVariant?.(this.sessionId);
+		} else {
+			prepared.modelRegistry.clearCanonicalVariant?.(this.sessionId);
+		}
+	}
+
+	#releaseSessionModelProfileCache(): void {
+		this.setActiveModelProfile(undefined);
+		this.clearProfileInstalledOverrides();
+	}
+
+	#releaseRestoredProfileRuntimeBindings(publication: RestoredProfileRuntimeBindingPublication): void {
+		const {
+			profileName,
+			previousModelRolesOverrideRevision,
+			previousAgentModelOverridesOverrideRevision,
+			previousModelRolesOverride,
+			previousAgentModelOverridesOverride,
+			previousModelRoleEntryRevisions,
+			previousAgentModelOverrideEntryRevisions,
+			previousActiveModelProfile,
+			previousActivatedModelProfile,
+			previousProjectSourcedActivation,
+			previousProfileInstalledOverrideState,
+			publishedModelRoles,
+			publishedAgentModelOverrides,
+		} = publication;
+		// Roll back only while this publication still owns the omission replacement.
+		// A sibling whole-map write supersedes it and survives intact; a sibling partial write
+		// keeps the replacement and only its own keys, so per-key tokens decide restoration.
+		const release = (
+			path: "modelRoles" | "task.agentModelOverrides",
+			snapshot: PublishedOverrideSnapshot | undefined,
+			previous: Record<string, ModelSelectorValue> | undefined,
+			previousEntryRevisions: ReadonlyMap<string, symbol>,
+			previousRevision: symbol | undefined,
+		): void => {
+			if (!snapshot) return;
+			const current = this.settings.getOverride(path);
+			const currentEntryRevisions = this.settings.getOverrideEntryRevisions(path);
+			const restored = rollbackProfilePublication(
+				this.settings,
+				path,
+				snapshot,
+				previous,
+				previousEntryRevisions,
+				current,
+				currentEntryRevisions,
+			);
+			if (overrideOwnershipMatches(restored.override, restored.entryRevisions, current, currentEntryRevisions))
+				return;
+			const restoredOverride = restored.override;
+			const restoredRevision = restoredOverrideMatchesPrevious(restored, previous, previousEntryRevisions)
+				? (previousRevision ?? Symbol())
+				: Symbol();
+			if (restoredOverride === undefined) this.settings.clearOverride(path, { preserveReplacement: true });
+			else
+				this.settings.override(path, restoredOverride, restoredRevision, {
+					claimedKeys: Object.keys(restoredOverride),
+					...(restored.entryRevisions ? { entryRevisions: restored.entryRevisions } : {}),
+				});
+		};
+		release(
+			"modelRoles",
+			publishedModelRoles,
+			previousModelRolesOverride,
+			previousModelRoleEntryRevisions,
+			previousModelRolesOverrideRevision,
+		);
+		release(
+			"task.agentModelOverrides",
+			publishedAgentModelOverrides,
+			previousAgentModelOverridesOverride,
+			previousAgentModelOverrideEntryRevisions,
+			previousAgentModelOverridesOverrideRevision,
+		);
+		if (this.getActiveModelProfile() === profileName) {
+			this.setActiveModelProfile(
+				previousActiveModelProfile,
+				previousActivatedModelProfile === previousActiveModelProfile,
+				previousProjectSourcedActivation,
+			);
+		}
+		this.restoreProfileInstalledOverrideState(previousProfileInstalledOverrideState);
+		this.#recordCancelledProfileInstalledValues(publication);
+	}
+
+	#recordCancelledProfileInstalledValues(publication: RestoredProfileRuntimeBindingPublication): void {
+		const currentModelRoles = this.settings.getOverride("modelRoles") ?? {};
+		for (const [role, installed] of Object.entries(publication.temporaryModelRoles)) {
+			if (
+				!util.isDeepStrictEqual(
+					normalizeModelSelectorValue(currentModelRoles[role]),
+					normalizeModelSelectorValue(installed),
+				)
+			)
+				continue;
+			if (!this.#activeProfileInstalledRoles.has(role)) {
+				this.#activeProfileInstalledRoles.set(
+					role,
+					Object.hasOwn(publication.temporaryBaseModelRoles, role)
+						? publication.temporaryBaseModelRoles[role]
+						: this.#profileActivationPersistedRoleBaseline?.modelRoles[role],
+				);
+			}
+			this.#activeProfileInstalledRoleValues.set(role, installed);
+		}
+		const currentAgentOverrides = this.settings.getOverride("task.agentModelOverrides") ?? {};
+		for (const [role, installed] of Object.entries(publication.temporaryAgentModelOverrides)) {
+			if (
+				!util.isDeepStrictEqual(
+					normalizeModelSelectorValue(currentAgentOverrides[role]),
+					normalizeModelSelectorValue(installed),
+				)
+			)
+				continue;
+			if (!this.#activeProfileInstalledAgentOverrides.has(role)) {
+				// Retain the cancelled publication's provenance alongside its baseline.
+				// Never adopt the sibling's current token just because the values match.
+				this.#activeProfileInstalledAgentOverrideEntryRevisions.set(
+					role,
+					publication.publishedAgentModelOverrideEntryRevisions?.get(role),
+				);
+				this.#activeProfileInstalledAgentOverrides.set(
+					role,
+					Object.hasOwn(publication.temporaryBaseAgentModelOverrides, role)
+						? publication.temporaryBaseAgentModelOverrides[role]
+						: this.#profileActivationPersistedRoleBaseline?.agentModelOverrides[role],
+				);
+			}
+			this.#activeProfileInstalledAgentOverrideValues.set(role, installed);
+		}
+	}
+
+	async #applyRestoredProfileRuntimeBindings(
+		profileName: string,
+		isCurrent: () => boolean,
+	): Promise<
+		| { status: "cancelled" }
+		| { status: "superseded" }
+		| {
+				status: "applied";
+				publication: RestoredProfileRuntimeBindingPublication;
+				prepared: PreparedModelProfileActivation;
+		  }
+	> {
+		if (!isCurrent()) return { status: "cancelled" };
+		// Capture shared role ownership immediately before the asynchronous preparation.
+		// A sibling session may publish newer session-scoped role maps while it runs.
+		const previousModelRolesOverride = this.settings.getOverride("modelRoles");
+		const previousAgentModelOverridesOverride = this.settings.getOverride("task.agentModelOverrides");
+		const previousModelRolesOverrideRevision = this.settings.getOverrideRevision("modelRoles");
+		const previousAgentModelOverridesOverrideRevision = this.settings.getOverrideRevision("task.agentModelOverrides");
+		const previousModelRoleEntryRevisions = this.settings.getOverrideEntryRevisions("modelRoles");
+		const previousAgentModelOverrideEntryRevisions =
+			this.settings.getOverrideEntryRevisions("task.agentModelOverrides");
+		const prepared = await prepareModelProfileActivation({
+			session: this,
+			modelRegistry: this.#modelRegistry,
+			settings: this.settings,
+			profileName,
+			preserveManualOverrides: true,
+			preserveCanonicalVariant: true,
+			...(this.#isProjectSourcedModelProfileDefault(profileName) ? { projectSourcedDefault: true } : {}),
+		});
+		const previousActiveModelProfile = this.getActiveModelProfile();
+		const previousActivatedModelProfile = this.getActivatedModelProfile();
+		const previousProjectSourcedActivation = this.#activatedModelProfileProjectSourced;
+		const previousProfileInstalledOverrideState = this.getProfileInstalledOverrideState();
+		const modelRolesRevision = Symbol("restored-profile-model-roles");
+		const agentModelOverridesRevision = Symbol("restored-profile-agent-overrides");
+		const publication: RestoredProfileRuntimeBindingPublication = {
+			profileName: prepared.profileName,
+			modelRolesRevision,
+			agentModelOverridesRevision,
+			previousModelRolesOverrideRevision,
+			previousAgentModelOverridesOverrideRevision,
+			previousModelRolesOverride,
+			previousAgentModelOverridesOverride,
+			previousModelRoleEntryRevisions,
+			previousAgentModelOverrideEntryRevisions,
+			previousActiveModelProfile,
+			previousActivatedModelProfile,
+			previousProjectSourcedActivation,
+			previousProfileInstalledOverrideState,
+			temporaryModelRoles: prepared.modelRoles,
+			temporaryAgentModelOverrides: prepared.agentModelOverrides,
+			temporaryBaseModelRoles: prepared.baseModelRoles,
+			temporaryBaseAgentModelOverrides: prepared.baseAgentModelOverrides,
+		};
+		let published = false;
+		try {
+			if (!isCurrent()) return { status: "cancelled" };
+			if (!this.#profileSessionIdentityIsCurrent(prepared))
+				throw new Error("Session identity changed while preparing profile activation");
+			if (
+				this.settings.getOverrideRevision("modelRoles") !== previousModelRolesOverrideRevision ||
+				this.settings.getOverrideRevision("task.agentModelOverrides") !==
+					previousAgentModelOverridesOverrideRevision
+			)
+				return { status: "superseded" };
+			const modelRolesPublication = this.settings.override(
+				"modelRoles",
+				{ ...prepared.baseModelRoles, ...prepared.modelRoles },
+				modelRolesRevision,
+				{ claimedKeys: Object.keys(prepared.modelRoles), claimOmissions: true },
+			);
+			publication.publishedModelRoles = snapshotOverridePublication(modelRolesPublication);
+			publication.publishedModelRoleEntryRevisions = modelRolesPublication.entryRevisions;
+			published = true;
+			const activatedModelRolesOverrideRevision = modelRolesPublication.revision;
+			const activatedModelRoleEntryRevisions = modelRolesPublication.entryRevisions;
+			const agentModelOverridesPublication = publishProfileAgentOverrides(
+				prepared,
+				agentModelOverridesRevision,
+				true,
+			);
+			publication.publishedAgentModelOverrides = snapshotOverridePublication(agentModelOverridesPublication);
+			publication.publishedAgentModelOverrideEntryRevisions = agentModelOverridesPublication.entryRevisions;
+			const activatedAgentModelOverridesOverrideRevision = agentModelOverridesPublication.revision;
+			const activatedAgentModelOverrideEntryRevisions = agentModelOverridesPublication.entryRevisions;
+			this.setActiveModelProfile(prepared.profileName, true, prepared.projectSourcedDefault);
+			try {
+				await this.syncEagerDelegation();
+			} catch (error) {
+				logger.warn("Failed to sync eager delegation after recovered profile runtime bindings", {
+					profile: prepared.profileName,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+			if (!this.#profileSessionIdentityIsCurrent(prepared))
+				throw new Error("Session identity changed while preparing profile activation");
+			if (!isCurrent()) {
+				this.#releaseRestoredProfileRuntimeBindings(publication);
+				published = false;
+				try {
+					await this.syncEagerDelegation();
+				} catch (error) {
+					logger.warn("Failed to sync eager delegation after canceled recovered profile runtime bindings", {
+						profile: prepared.profileName,
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
+				return { status: "cancelled" };
+			}
+			this.noteProfileInstalledOverrides(
+				Object.keys(prepared.modelRoles),
+				Object.keys(prepared.agentModelOverrides),
+				prepared.previousModel,
+				{ modelRoles: prepared.baseModelRoles, agentModelOverrides: prepared.baseAgentModelOverrides },
+				{ modelRoles: prepared.modelRoles, agentModelOverrides: prepared.agentModelOverrides },
+				{
+					modelRoles: [...prepared.manualModelRoleOverrides],
+					agentModelOverrides: [...prepared.manualAgentModelOverrides],
+				},
+				prepared.defaultChain,
+				{
+					modelRolesOverrideRevision: activatedModelRolesOverrideRevision,
+					agentModelOverridesOverrideRevision: activatedAgentModelOverridesOverrideRevision,
+					modelRoleEntryRevisions: activatedModelRoleEntryRevisions,
+					agentModelOverrideEntryRevisions: activatedAgentModelOverrideEntryRevisions,
+				},
+			);
+			return { status: "applied", publication, prepared };
+		} catch (error) {
+			if (published) this.#releaseRestoredProfileRuntimeBindings(publication);
+			throw error;
+		} finally {
+			if (this.#profileSessionIdentityIsCurrent(prepared)) {
+				if (!isCurrent()) this.#restorePreparedProfileCanonicalVariantAfterPreparation(prepared);
+				else this.#restorePreparedProfileCanonicalVariant(prepared);
+			}
+		}
+	}
+
 	async #initializeNewSessionState(
 		nextDiscoverySessionNonMCPToolNames: string[] | undefined,
 		previousSessionFile: string | undefined,
 		auditSuccessor: AdoptedAuditSuccessor | undefined,
+		restoreSessionLocalModelFlag = false,
 	): Promise<void> {
 		// The successor session must not inherit the predecessor's profile marker
 		// or its runtime role overrides; a durable `modelProfile.default` is
 		// reapplied by the startup policy on a fresh launch instead.
 		const activeProfile = this.getActiveModelProfile();
+		const restoreSessionLocalModel =
+			restoreSessionLocalModelFlag || this.#sessionLocalModelSelection || this.#pendingSessionModelRestore;
 		const droppingSessionOnlyProfile =
 			activeProfile !== undefined &&
 			!this.#modelProfileNamesMatch(this.settings.get("modelProfile.default"), activeProfile);
 		const preProfileModel = this.#preProfileModel;
+		const previousModelBeforeRestore = this.model;
+		const profileDefinitions = this.#modelRegistry.getModelProfiles?.() ?? new Map<string, unknown>();
 		this.#resetSessionScopedModelProfileState();
-		// A dropped session-only profile must not leak its concrete model into
-		// the successor: restore the configured global default model before it is
-		// recorded as the new session's model.
-		if (droppingSessionOnlyProfile) {
+		// A dropped session-only profile or a preserved global-profile selection must
+		// not leak its concrete model into the successor: restore the configured
+		// global default model before it is recorded as the new session's model.
+		let restoredDefault: Model | undefined;
+		let restoredExplicitThinkingLevel: ThinkingLevel | undefined;
+		let restoredFallbackController: FallbackChainController | undefined;
+		let restoreSessionId: string | undefined;
+		let restoreOwnershipChanged = false;
+		let preservedProfileRestoreUnapplied = false;
+		if (restoreSessionLocalModel) {
+			restoreSessionId = this.sessionId;
+			this.#pendingSessionModelRestore = true;
+			const maxRestoreAttempts = 4;
+			let restoreResolved = false;
+			for (let attempt = 0; attempt < maxRestoreAttempts; attempt++) {
+				const observedProfileName = this.settings.get("modelProfile.default");
+				const observedProfileOwnership = readDurableModelProfileOwnership(this.settings);
+				const observedProxyPolicyKey = this.#currentModelProfileProxyPolicyKey();
+				const onlyProxyPolicyChanged = (): boolean => {
+					if (this.sessionId !== restoreSessionId) return false;
+					try {
+						return (
+							this.settings.get("modelProfile.default") === observedProfileName &&
+							util.isDeepStrictEqual(
+								readDurableModelProfileOwnership(this.settings),
+								observedProfileOwnership,
+							) &&
+							this.#currentModelProfileProxyPolicyKey() !== observedProxyPolicyKey
+						);
+					} catch {
+						return false;
+					}
+				};
+				const profileRestoreIsCurrent = (): boolean => {
+					if (this.sessionId !== restoreSessionId) return false;
+					try {
+						return (
+							this.settings.get("modelProfile.default") === observedProfileName &&
+							this.#currentModelProfileProxyPolicyKey() === observedProxyPolicyKey &&
+							util.isDeepStrictEqual(readDurableModelProfileOwnership(this.settings), observedProfileOwnership)
+						);
+					} catch {
+						return false;
+					}
+				};
+				const configuredProfileIdentity = observedProfileName
+					? resolveModelProfileName(observedProfileName, profileDefinitions)
+					: undefined;
+				const configuredProfileDefinition = configuredProfileIdentity
+					? this.#modelRegistry.getModelProfile?.(configuredProfileIdentity)
+					: undefined;
+				const alreadyActive =
+					configuredProfileIdentity !== undefined &&
+					this.#modelProfileNamesMatch(this.getActiveModelProfile(), configuredProfileIdentity) &&
+					this.getActivatedModelProfile() === configuredProfileIdentity;
+				const proxyTarget =
+					configuredProfileDefinition !== undefined &&
+					configuredProfileDefinition.source !== "user" &&
+					this.#modelProfileProxyRoutingConfigured();
+				const proxyPolicyChanged =
+					alreadyActive &&
+					configuredProfileDefinition !== undefined &&
+					configuredProfileDefinition.source !== "user" &&
+					this.#activeProfileProxyPolicyKey !== observedProxyPolicyKey;
+				let publication: RestoredProfileRuntimeBindingPublication | undefined;
+				let preparedRoute: PreparedModelProfileActivation | undefined;
+				if (
+					configuredProfileIdentity &&
+					profileDefinitions.has(configuredProfileIdentity) &&
+					(!alreadyActive || proxyPolicyChanged || (alreadyActive && proxyTarget))
+				) {
+					const preservedPreProfileModel = this.#preProfileModel;
+					try {
+						const outcome = await this.#applyRestoredProfileRuntimeBindings(
+							configuredProfileIdentity,
+							profileRestoreIsCurrent,
+						);
+						if (outcome.status === "applied") {
+							publication = outcome.publication;
+							preparedRoute = outcome.prepared;
+						} else if (outcome.status === "superseded") {
+							// A sibling published newer session-scoped role routes during preparation.
+							// Keep those shared maps and resolve the preserved default without retrying.
+						} else if (this.sessionId !== restoreSessionId) break;
+						else {
+							if (!onlyProxyPolicyChanged()) this.#releaseSessionModelProfileCache();
+							restoreOwnershipChanged = true;
+							continue;
+						}
+					} catch (error) {
+						logger.warn("Failed to restore preserved global model profile bindings", {
+							profile: configuredProfileIdentity,
+							error: safeErrorDescription(error),
+						});
+						if ((proxyTarget || proxyPolicyChanged) && profileRestoreIsCurrent()) {
+							this.#releaseFailedProfileRoleOverrides(configuredProfileDefinition);
+						}
+					} finally {
+						this.#preProfileModel = preservedPreProfileModel;
+					}
+				}
+				if (!profileRestoreIsCurrent()) {
+					if (publication) this.#releaseRestoredProfileRuntimeBindings(publication);
+					if (this.sessionId !== restoreSessionId) break;
+					if (!onlyProxyPolicyChanged()) this.#releaseSessionModelProfileCache();
+					restoreOwnershipChanged = true;
+					continue;
+				}
+				let preserved: PreservedGlobalDefaultRestore;
+				if (
+					preparedRoute !== undefined &&
+					proxyTarget &&
+					preparedRoute.defaultModel !== undefined &&
+					preparedRoute.defaultChain.length > 0
+				) {
+					preserved = {
+						model: preparedRoute.defaultModel,
+						explicitThinkingLevel: preparedRoute.defaultExplicitThinkingLevel
+							? preparedRoute.defaultThinkingLevel
+							: undefined,
+						entries: preparedRoute.defaultChain,
+						identity: preparedRoute.profileName,
+						activeIndex: preparedRoute.defaultActiveIndex ?? 0,
+						skips: preparedRoute.defaultResolutionSkips,
+					};
+				} else {
+					preserved = await this.#resolvePreservedGlobalDefaultRestore(preProfileModel);
+					if (!profileRestoreIsCurrent()) {
+						if (publication) this.#releaseRestoredProfileRuntimeBindings(publication);
+						if (this.sessionId !== restoreSessionId) break;
+						if (!onlyProxyPolicyChanged()) this.#releaseSessionModelProfileCache();
+						restoreOwnershipChanged = true;
+						continue;
+					}
+				}
+				// A role-only write does not invalidate the profile or its runtime bindings.
+				if (
+					preserved.settingsDefault &&
+					!util.isDeepStrictEqual(preserved.settingsDefault, this.#settingsDefaultSnapshot())
+				) {
+					continue;
+				}
+				if (preserved.entries.length > 0) {
+					this.setConfiguredModelChain(
+						"default",
+						preserved.entries,
+						"profile-activation",
+						preserved.identity,
+						true,
+					);
+					if (preserved.model) {
+						if (preserved.settingsFallbackEntries) {
+							this.#installPreservedProfileSettingsFallback(
+								preserved.entries,
+								preserved.settingsFallbackEntries,
+								preserved.identity,
+								preserved.skips,
+								{
+									settingsActiveIndex: preserved.settingsFallbackActiveIndex,
+									settingsSkips: preserved.settingsFallbackSkips,
+									emitResolutionEvent: false,
+								},
+							);
+						} else {
+							this.seedDefaultFallbackResolution(preserved.activeIndex, preserved.skips, {
+								emitResolutionEvent: false,
+							});
+						}
+						restoredFallbackController = this.#defaultFallbackController;
+					}
+				} else if (preserved.model && this.#hasPreservedSessionLocalDefaultChain()) {
+					// Restoration fell back to the configured Settings default without a
+					// profile chain. Drop the old session-local marker so direct reopen
+					// follows the restored model instead of the predecessor's pick.
+					this.setConfiguredModelChain("default", [], "user-selection");
+				}
+				if (
+					preparedRoute === undefined &&
+					configuredProfileIdentity !== undefined &&
+					profileDefinitions.has(configuredProfileIdentity) &&
+					preserved.entries.length === 0
+				) {
+					preservedProfileRestoreUnapplied = true;
+				}
+				restoredDefault = preserved.model;
+				restoredExplicitThinkingLevel = preserved.explicitThinkingLevel;
+				if (!restoredDefault) {
+					throw new Error("No usable model was resolved while restoring the preserved global default.");
+				}
+				restoreResolved = true;
+				break;
+			}
+			if (!restoreResolved && this.sessionId === restoreSessionId) {
+				throw new Error("Model profile ownership changed repeatedly while restoring the preserved global default.");
+			}
+			if (restoreResolved && preservedProfileRestoreUnapplied && this.sessionId === restoreSessionId) {
+				// The durable profile could not be applied, so this session still holds a
+				// session-local fallback preserving the global profile; retry on the next new session.
+				this.#sessionLocalModelSelection = true;
+			}
+			if (this.sessionId !== restoreSessionId) this.#pendingSessionModelRestore = false;
+		} else if (droppingSessionOnlyProfile) {
 			// A session-only profile has no durable default, so its pre-activation
 			// model is the only correct restore target.
-			const restoredDefault = this.resolveConfiguredDefaultModel() ?? preProfileModel;
-			if (restoredDefault && (!this.model || !modelsAreEqual(this.model, restoredDefault))) {
-				this.#setModelAuthoritatively(restoredDefault, "restore");
-			}
+			restoredDefault = this.resolveConfiguredDefaultModel() ?? preProfileModel;
+		}
+		const restoreChangesModel =
+			restoredDefault !== undefined &&
+			(!previousModelBeforeRestore || !modelsAreEqual(previousModelBeforeRestore, restoredDefault));
+		if (restoreChangesModel && restoredFallbackController) {
+			const previousModelSelector = previousModelBeforeRestore
+				? formatModelString(previousModelBeforeRestore)
+				: undefined;
+			const previousSelector =
+				previousModelSelector !== undefined
+					? (restoredFallbackController.chain.entries.find(
+							entry => entry === previousModelSelector || entry.startsWith(`${previousModelSelector}:`),
+						) ?? previousModelSelector)
+					: undefined;
+			this.#emitResolutionFallbackSwitch(restoredFallbackController, previousSelector);
+		}
+		if (restoreChangesModel && restoredDefault) {
+			this.#setModelAuthoritatively(restoredDefault, "restore");
 		}
 		this.#clearConstructorToolSelectionAuthority();
 		const nextDiscoverySessionToolNames = nextDiscoverySessionNonMCPToolNames
 			? [...nextDiscoverySessionNonMCPToolNames, ...this.#getConfiguredDefaultSelectedMCPToolNames()]
 			: undefined;
-		const configuredDefaultProfile = this.settings.get("modelProfile.default");
-		const configuredDefaultProfileIdentity = configuredDefaultProfile
-			? resolveModelProfileName(
-					configuredDefaultProfile,
-					this.#modelRegistry.getModelProfiles?.() ?? new Map<string, unknown>(),
-				)
+		const currentConfiguredProfileName = this.settings.get("modelProfile.default");
+		const currentConfiguredProfileIdentity = currentConfiguredProfileName
+			? resolveModelProfileName(currentConfiguredProfileName, profileDefinitions)
 			: undefined;
-		if (this.#activeModelProfile && this.#activeModelProfile !== configuredDefaultProfileIdentity) {
-			this.settings.clearOverride("modelRoles");
-			this.settings.clearOverride("task.agentModelOverrides");
-			this.setActiveModelProfile(undefined);
+		if (this.#activeModelProfile && this.#activeModelProfile !== currentConfiguredProfileIdentity) {
+			if (!restoreOwnershipChanged)
+				this.#resetSessionScopedModelProfileState({ preserveDefaultConfiguredChain: true, force: true });
+			this.#releaseSessionModelProfileCache();
 		}
-		const inheritedThinkingLevel = resolveThinkingLevelForModel(this.model, this.#getInheritedThinkingLevel());
+		const explicitLevel = resolveThinkingLevelForModel(this.model, restoredExplicitThinkingLevel);
+		const restoredLevel =
+			explicitLevel ?? resolveThinkingLevelForModel(this.model, this.#getInheritedThinkingLevel());
 		this.#thinkingLevelMutationRevision++;
 		this.#thinkingLevelLiveMutationRevision++;
 		this.#pendingThinkingLevelControlSuccess = undefined;
 		this.#pendingThinkingLevelControlFailure = undefined;
 		this.#pendingThinkingVisibilityControlSuccess = undefined;
 		this.#pendingThinkingVisibilityControlFailure = undefined;
-		this.#thinkingLevel = inheritedThinkingLevel;
-		this.agent.setThinkingLevel(toReasoningEffort(inheritedThinkingLevel));
-		this.sessionManager.appendThinkingLevelChange(ThinkingLevel.Inherit);
+		this.#thinkingLevel = restoredLevel;
+		this.#syncAgentThinking(restoredLevel);
+		this.sessionManager.appendThinkingLevelChange(explicitLevel ?? ThinkingLevel.Inherit);
 		if (this.model) {
 			this.sessionManager.appendModelChange(`${this.model.provider}/${this.model.id}`);
 		}
 		this.sessionManager.appendServiceTierChange(this.serviceTier ?? null);
+		if (restoreSessionId !== undefined && this.sessionId === restoreSessionId) {
+			this.#pendingSessionModelRestore = false;
+		}
 		if (nextDiscoverySessionToolNames) {
 			// Avoid a full system-prompt rebuild when the active set is unchanged; rebuild
 			// can block on shared workspace-tree work across repeated /new transitions.
@@ -26643,7 +28773,7 @@ export class AgentSession {
 		const assertSeedCurrent = () => {
 			if (!auditSuccessor || !seed) return;
 			auditSuccessor.assertCurrent();
-			if (!auditSuccessor.manager.getBranch().some(entry => entry.id === seed.id)) {
+			if (!auditSuccessor.manager.hasBranchEntryId(seed.id)) {
 				// A same-session branch change removes the projected seed, but does not displace ownership.
 				this.#assertCommittedAuditSeed = undefined;
 				this.agent.reset();
@@ -27249,7 +29379,7 @@ export class AgentSession {
 			}
 			await this.setDefaultModelSelection(
 				model,
-				thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel,
+				thinkingLevel ?? getModelDefaultThinkingLevel(model) ?? this.thinkingLevel,
 				{
 					onBeforeMutation: options?.onMutationStarted,
 					onAfterMutation: options?.onMutationCompleted,
@@ -27314,7 +29444,7 @@ export class AgentSession {
 
 		// Apply the explicitly selected thinking level when the selector supplies one;
 		// otherwise prefer the model's configured defaultLevel, then preserve the current level.
-		this.setThinkingLevel(options?.thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel);
+		this.setThinkingLevel(options?.thinkingLevel ?? getModelDefaultThinkingLevel(model) ?? this.thinkingLevel);
 		options?.onMutationCompleted?.();
 		await this.#syncEditToolModeAfterModelChange(previousEditMode);
 	}
@@ -27322,13 +29452,17 @@ export class AgentSession {
 	/** History may restore the identity without proving this process activated the profile. */
 	setActiveModelProfile(name: string | undefined, activatedByThisProcess = false, projectSourced = false): void {
 		if (name !== this.#activeModelProfile) {
+			this.#clearFailedProfileRoleExclusions();
 			this.#activeProfileManualModelRoles.clear();
 			this.#activeProfileManualAgentModelOverrides.clear();
+			if (name !== undefined) this.#sessionLocalModelSelection = false;
 			this.#activeProfileActivationRoleWrites = {};
 			this.#activeProfileActivationDurableRoles = undefined;
 		} else if (!activatedByThisProcess) {
 			this.#activeProfileActivationRoleWrites = {};
 			this.#activeProfileActivationDurableRoles = undefined;
+		} else {
+			this.#clearFailedProfileRoleExclusions();
 		}
 		this.#activeModelProfile = name;
 		this.#activatedModelProfile = activatedByThisProcess ? name : undefined;
@@ -27340,8 +29474,13 @@ export class AgentSession {
 
 	markProfileRoleOverrideManual(path: "modelRoles" | "task.agentModelOverrides", role: string): void {
 		if (this.#activeModelProfile === undefined) return;
-		if (path === "modelRoles") this.#activeProfileManualModelRoles.add(role);
-		else this.#activeProfileManualAgentModelOverrides.add(role);
+		if (path === "modelRoles") {
+			this.#failedProfileModelRoleExclusions.delete(role);
+			this.#activeProfileManualModelRoles.add(role);
+		} else {
+			this.#failedProfileAgentModelOverrideExclusions.delete(role);
+			this.#activeProfileManualAgentModelOverrides.add(role);
+		}
 	}
 
 	getActiveModelProfile(): string | undefined {
@@ -27449,6 +29588,8 @@ export class AgentSession {
 			get: <P extends SettingPath>(settingPath: P) => candidate.get(settingPath),
 			getGlobal: <P extends SettingPath>(settingPath: P) => candidate.getGlobal(settingPath),
 			getOverride: <P extends SettingPath>(settingPath: P) => this.settings.getOverride(settingPath),
+			getOverrideRevision: (settingPath: SettingPath) => this.settings.getOverrideRevision(settingPath),
+			getOverrideEntryRevisions: (settingPath: SettingPath) => this.settings.getOverrideEntryRevisions(settingPath),
 			getStorage: () => this.settings.getStorage(),
 		};
 	}
@@ -27974,6 +30115,449 @@ export class AgentSession {
 		return updated;
 	}
 
+	/**
+	 * How the current catalog stands toward `model`. Only rows this session's registry published
+	 * are checked: a handle it never published belongs to its caller and is left alone. A row that
+	 * merely lacks a credential counts as current, so the ordinary sign-in error reports it. Returns
+	 * the replacement row when a configuration change put a compatible row in `model`'s place;
+	 * `"unavailable"` when no listed row remains (removed, disabled), `"incompatible"` when a listed
+	 * row cannot take its place (changed API, retained credential pin). A replacement row is
+	 * returned even when only ignored metadata changed, so new requests can adopt it; callers
+	 * deciding prepared-request freshness compare it with {@link sameModelConfiguration}.
+	 */
+	#catalogBinding(model: Model): Model | "current" | "unavailable" | "incompatible" {
+		const registry = this.#modelRegistry;
+		if (registry.isCatalogModel?.(model) !== true) return "current";
+		const row = currentCapturedModelRow(registry, model, this.credentialSessionId);
+		if (!row)
+			return registry.isModelBlockedBySessionPin(model, this.credentialSessionId) ? "incompatible" : "unavailable";
+		if (row === model) return "current";
+		let verdict = this.#catalogBindingVerdicts.get(model);
+		if (verdict?.row !== row) {
+			verdict = { row, same: sameModelDefinition(this.#modelRegistry, model, row) };
+			this.#catalogBindingVerdicts.set(model, verdict);
+		}
+		if (verdict.same) return "current";
+		return row.api === model.api ? row : "incompatible";
+	}
+
+	/**
+	 * Read after a row verdict for `model`, in the same synchronous block: the provider-setup commit
+	 * to wait for (and then decide again) when one is pending, or `undefined` when the verdict stands
+	 * on a settled catalog. Refuses when the latest commit reload failed, leaving the previous
+	 * configuration published, or a commit is pending that can no longer settle (registry disposed).
+	 */
+	#unsettledCatalog(model: Model): Promise<void> | undefined {
+		const registry = this.#modelRegistry;
+		const pending = registry.pendingSavedModelCommit();
+		if (pending) return pending;
+		if (registry.hasPendingSavedModelCommit() || registry.hasFailedSavedModelCommit())
+			throw new ModelUnavailableError(model);
+		return undefined;
+	}
+
+	/**
+	 * Resolve the current catalog row when a captured model still has the same strict dispatch
+	 * configuration and differs only in locally rebindable request/context metadata. Returns
+	 * `model` when already current, the current row when rebindable, or `undefined` otherwise.
+	 */
+	#localMetadataRebindRow(model: Model): Model | undefined {
+		const registry = this.#modelRegistry;
+		if (registry.isCatalogModel?.(model) !== true) return model;
+		const binding = this.#catalogBinding(model);
+		if (binding === "current") {
+			this.#assertChatRoleModel(model);
+			return model;
+		}
+		if (typeof binding === "string") return undefined;
+		if (!sameModelDispatchConfiguration(registry, model, binding)) return undefined;
+		this.#assertChatRoleModel(binding);
+		if (!util.isDeepStrictEqual(model.input, binding.input)) return undefined;
+		if (!this.#contextWindowRebindFits(model, binding)) return undefined;
+		return binding;
+	}
+
+	/** AgentSession provider requests are chat-role requests; image-only rows belong to the image role. */
+	#assertChatRoleModel(row: Model): void {
+		if (isImageOnlyModel(row)) throw new ModelUnavailableError(row, IMAGE_ONLY_CHAT_MESSAGE);
+	}
+
+	/**
+	 * Whether adopting a replacement row's context window keeps an already prepared request valid.
+	 * Increases always fit. A shrink (or a newly published window replacing an unknown one) must
+	 * still satisfy the same size and compaction rules the pre-prompt checks apply.
+	 */
+	#contextWindowRebindFits(
+		captured: Model,
+		replacement: Model,
+		preparedMessages?: readonly AgentMessage[],
+		sourceMessages?: readonly AgentMessage[],
+	): boolean {
+		const capturedWindow = captured.contextWindow ?? 0;
+		const replacementWindow = replacement.contextWindow ?? 0;
+		if (replacementWindow <= 0) return true;
+		if (capturedWindow > 0 && replacementWindow >= capturedWindow) return true;
+		if (preparedMessages === undefined) return false;
+		return this.#preparedContextFitsWindow(preparedMessages, replacementWindow, sourceMessages);
+	}
+
+	/** Record a smaller-window replacement adopted before context transformation for final validation. */
+	#trackTransformedWindowValidation(captured: Model, replacement: Model): void {
+		const capturedWindow = captured.contextWindow ?? 0;
+		const replacementWindow = replacement.contextWindow ?? 0;
+		if (replacementWindow <= 0) return;
+		if (capturedWindow <= 0 || replacementWindow < capturedWindow) {
+			this.#pendingTransformedWindowValidation.add(replacement);
+		}
+	}
+
+	/**
+	 * Adopt current locally rebindable metadata for a same-destination catalog row immediately
+	 * before a provider request. Removed, pin-blocked, or dispatch-changed rows are left untouched
+	 * so the normal admission/freshness guards still refuse them.
+	 */
+	#resolveProviderRequestModel(
+		model: Model,
+		preparedMessages?: readonly AgentMessage[],
+		options?: { validateTransformedContext?: boolean; sourceMessages?: readonly AgentMessage[] },
+	): Model {
+		const registry = this.#modelRegistry;
+		if (registry.isCatalogModel?.(model) !== true) return model;
+		if (registry.hasPendingSavedModelCommit() || registry.hasFailedSavedModelCommit()) return model;
+		const binding = this.#catalogBinding(model);
+		if (binding === "current") {
+			this.#assertChatRoleModel(model);
+			if (options?.validateTransformedContext && this.#pendingTransformedWindowValidation.has(model)) {
+				this.#pendingTransformedWindowValidation.delete(model);
+				if (
+					preparedMessages !== undefined &&
+					!this.#preparedContextFitsWindow(preparedMessages, model.contextWindow ?? 0, options.sourceMessages)
+				) {
+					throw new ModelUnavailableError(model);
+				}
+			}
+			return model;
+		}
+		if (typeof binding === "string" || !sameModelDispatchConfiguration(registry, model, binding)) return model;
+		this.#assertChatRoleModel(binding);
+		// Never adopt a changed input capability for an already prepared request: media preflight
+		// may have discarded audio/images under the captured row. Leave the captured model so the
+		// dispatch freshness guard refuses the stale request instead of silently dropping content.
+		if (!util.isDeepStrictEqual(model.input, binding.input)) return model;
+		// A smaller context window must still fit the prepared context; otherwise leave the captured
+		// row so dispatch refuses rather than sending unchecked against the refreshed window.
+		if (!this.#contextWindowRebindFits(model, binding, preparedMessages, options?.sourceMessages)) return model;
+		if (options?.validateTransformedContext) this.#pendingTransformedWindowValidation.delete(binding);
+		else this.#trackTransformedWindowValidation(model, binding);
+		// A model-scoped tool change needs prompt preparation and prefix resynchronization
+		// through admission; decline the mid-run rebind so dispatch fails closed on the old row.
+		if (this.#videoToolChangesFor(binding)) return model;
+		// Only the active session selection may update session state. A run whose model differs
+		// from the live selection adopts the refreshed row for that run only.
+		if (model === this.model && binding !== this.model) {
+			this.#setAgentModelWithReasoningContext(binding);
+			this.#thinkingLevel = resolveThinkingLevelForModel(binding, this.#thinkingLevel);
+			this.agent.setThinkingLevel(toReasoningEffort(this.#thinkingLevel));
+		}
+		return binding;
+	}
+
+	/**
+	 * Admission for a request that keeps its own captured model (a `/btw` side turn, an ephemeral
+	 * turn): validated against the settled catalog and refused when superseded. With
+	 * `allowLocalMetadataRebind`, a same-destination row whose only difference is locally
+	 * rebindable request/context metadata is admitted for the caller to adopt.
+	 * Synchronous unless a commit is pending, so a settled admission adds no await before credentials.
+	 */
+	#assertCapturedModelAdmissible(
+		model: Model,
+		signal: AbortSignal | undefined,
+		allowLocalMetadataRebind = false,
+	): Promise<void> | undefined {
+		const registry = this.#modelRegistry;
+		if (registry.isCatalogModel?.(model) !== true) return undefined;
+		const decide = (): Promise<void> | undefined => {
+			const binding = this.#catalogBinding(model);
+			let current = binding === "current";
+			if (current) this.#assertChatRoleModel(model);
+			if (!current && typeof binding !== "string") {
+				if (allowLocalMetadataRebind) {
+					current =
+						sameModelDispatchConfiguration(registry, model, binding) &&
+						util.isDeepStrictEqual(model.input, binding.input);
+					if (current) this.#assertChatRoleModel(binding);
+				} else {
+					current = sameModelConfiguration(this.#modelRegistry, model, binding);
+				}
+			}
+			const pending = this.#unsettledCatalog(model);
+			if (!pending && !current) throw new ModelUnavailableError(model);
+			return pending;
+		};
+		const pending = decide();
+		if (!pending) return undefined;
+		return (async () => {
+			for (let wait: Promise<void> | undefined = pending, attempt = 0; wait; attempt++) {
+				if (attempt === 3) throw new ModelUnavailableError(model);
+				await untilAborted(signal, wait);
+				wait = decide();
+			}
+		})();
+	}
+
+	/**
+	 * Synchronous dispatch-boundary guard for a captured model: refuses pending or failed
+	 * catalog commits and any row that is no longer the current catalog binding.
+	 */
+	#assertCapturedModelCurrent(model: Model): void {
+		const registry = this.#modelRegistry;
+		if (registry.isCatalogModel?.(model) !== true) return;
+		const binding = this.#catalogBinding(model);
+		const current =
+			binding === "current" || (typeof binding !== "string" && sameModelConfiguration(registry, model, binding));
+		if (registry.hasPendingSavedModelCommit() || registry.hasFailedSavedModelCommit() || !current) {
+			throw new ModelUnavailableError(model);
+		}
+	}
+
+	/**
+	 * Synchronous provider-dispatch admission: validates the captured model and holds the catalog
+	 * commit lease until the provider attempt settles so a configuration save cannot race past
+	 * this final check before the transport request is dispatched.
+	 */
+	#beginProviderDispatch(model: Model): (() => void) | undefined {
+		const registry = this.#modelRegistry;
+		if (registry.isCatalogModel?.(model) !== true) {
+			this.#assertCapturedModelCurrent(model);
+			return undefined;
+		}
+		const release = registry.reserveModelDispatch();
+		if (!release) throw new ModelUnavailableError(model);
+		try {
+			this.#assertCapturedModelCurrent(model);
+			return release;
+		} catch (error) {
+			release();
+			throw error;
+		}
+	}
+
+	#assertSummarySaveNotPending(): void {
+		if (this.#modelRegistry.hasPendingSavedModelCommit()) {
+			throw new Error("Provider configuration is being saved. Retry navigation after the active request finishes.");
+		}
+	}
+
+	/**
+	 * Synchronous active-model admission at the root provider-dispatch boundary. Adopt current
+	 * locally rebindable metadata for the same destination; protocol/pin/endpoint changes still
+	 * fail closed through the captured-model assertion.
+	 */
+	#assertActiveModelCurrent(pendingMessages?: readonly AgentMessage[]): void {
+		const model = this.model;
+		if (!model) return;
+		const preparedMessages = pendingMessages ? [...this.agent.state.messages, ...pendingMessages] : undefined;
+		this.#assertCapturedModelCurrent(this.#resolveProviderRequestModel(model, preparedMessages));
+	}
+
+	/**
+	 * Before a request is admitted, rebind a catalog-owned active model whose row a provider
+	 * configuration change replaced to the current row for the exact same provider/id, or fail
+	 * closed. A stale `Model` would otherwise keep sending to a superseded endpoint. Only the live
+	 * binding changes: selection, chain, profile, thinking and transcript records stay as they are.
+	 */
+	async #revalidateActiveModelBinding(
+		signal: AbortSignal,
+		options: {
+			fallbackResolves?: boolean;
+			streamingSummary?: boolean;
+			/** Safe only before prompt media preparation: prepared/queued inputs already ran modality preflight. */
+			allowInputCapabilityRebind?: boolean;
+		} = {},
+	): Promise<void> {
+		const registry = this.#modelRegistry;
+		const throwIfCancelled = () => {
+			if (signal.aborted) throw promptPreflightCancelledError();
+		};
+		// A user turn resolves a multi-entry default chain right after admission over the rows
+		// `getAvailable` lists, so an active row that is no longer listed (removed, disabled,
+		// or excluded by the subscription) is left to that resolution. A retained row that failed
+		// admission (blocked pin, changed API, unproven endpoint, lost credential) is refused here.
+		const refuseUnavailable = (model: Model): undefined => {
+			if (options.fallbackResolves && this.#defaultFallbackChain().chain.entries.length > 1) return undefined;
+			throw new ModelUnavailableError(model);
+		};
+		// Up to three waits or retries; the verdict after the last is final, refused if it needs another.
+		for (let attempt = 0; ; attempt++) {
+			throwIfCancelled();
+			const current = this.model;
+			if (!current || registry.isCatalogModel?.(current) !== true) return;
+			const retry = () => {
+				if (attempt === 3) throw new ModelUnavailableError(current);
+			};
+			// Discovery and registry waits take no signal: race them, so abort and stop return promptly.
+			const cancellable = <T>(work: Promise<T>) => untilAborted(signal, work);
+			const commitGeneration = registry.savedModelCommitGeneration;
+			let candidate = this.#catalogBinding(current);
+			// A queued provider-setup commit publishes first, then the verdict is taken again.
+			if (options.streamingSummary) this.#assertSummarySaveNotPending();
+			const pending = this.#unsettledCatalog(current);
+			if (pending) {
+				retry();
+				try {
+					await cancellable(pending);
+				} catch (error) {
+					throwIfCancelled();
+					throw error;
+				}
+				continue;
+			}
+			if (candidate === "current") {
+				this.#assertChatRoleModel(current);
+				return;
+			}
+			if (candidate === "unavailable") return refuseUnavailable(current);
+			if (candidate === "incompatible") throw new ModelUnavailableError(current);
+			const scope = this.credentialSessionId;
+			let row: Model | undefined = candidate;
+			try {
+				// A discovered row may be a previous endpoint's cache entry, rebased onto the current
+				// one. A row that differs only in locally rebindable request/context metadata keeps the
+				// captured destination, so using the current catalog row does not need new endpoint evidence.
+				if (
+					!sameModelDispatchConfiguration(registry, current, row) &&
+					!(await cancellable(registry.hasCurrentModelEvidence(row, scope)))
+				) {
+					throwIfCancelled();
+					// Refresh may wait for a restore and then enqueue behind a save blocked by
+					// this stream. Pre-teardown navigation can only use already verified rows.
+					if (options.streamingSummary) {
+						row = undefined;
+					} else {
+						await cancellable(registry.refreshProvider(current.provider, "online", scope));
+						throwIfCancelled();
+						candidate = this.#catalogBinding(current);
+						row = typeof candidate === "string" ? undefined : candidate;
+						if (
+							row &&
+							!sameModelDispatchConfiguration(registry, current, row) &&
+							!(await cancellable(registry.hasCurrentModelEvidence(row, scope)))
+						)
+							row = undefined;
+					}
+				}
+				throwIfCancelled();
+				if (row && !isAuthenticatedOrKeyless(await cancellable(registry.getApiKey(row, scope, { signal }))))
+					row = undefined;
+			} catch {
+				throwIfCancelled();
+				// Discovery or credential failure cannot prove this replaced row current: refuse it as an
+				// unproven endpoint or lost credential, not through the fallbackResolves path that lets a
+				// user-turn default chain reselect a listed row.
+				row = undefined;
+			}
+			throwIfCancelled();
+			// The same model ID may support video only on its official endpoint.
+			// Prepare the inventory before publishing either the model or its tools.
+			const promptGeneration = this.#baseSystemPromptGeneration;
+			const revision = this.#defaultModelSelectionMutationRevision;
+			const rebuild = !!row && this.#videoToolChangesFor(row);
+			const prepared = row && rebuild ? await cancellable(this.#prepareDefaultModelSelectionPrompt(row)) : undefined;
+			throwIfCancelled();
+			// The selection, the catalog or a commit moved during the awaits: decide on what is current now.
+			const currentBinding = this.#catalogBinding(current);
+			if (
+				typeof candidate === "string" ||
+				this.model !== current ||
+				(row && rebuild !== this.#videoToolChangesFor(row)) ||
+				promptGeneration !== this.#baseSystemPromptGeneration ||
+				revision !== this.#defaultModelSelectionMutationRevision ||
+				registry.savedModelCommitGeneration !== commitGeneration ||
+				registry.hasPendingSavedModelCommit() ||
+				typeof currentBinding === "string" ||
+				(currentBinding !== candidate && !sameModelConfiguration(this.#modelRegistry, currentBinding, candidate))
+			) {
+				retry();
+				continue;
+			}
+			if (!row) throw new ModelUnavailableError(current);
+			this.#assertChatRoleModel(row);
+			if (!options.allowInputCapabilityRebind && !util.isDeepStrictEqual(current.input, row.input)) {
+				throw new ModelUnavailableError(current);
+			}
+			this.#trackTransformedWindowValidation(current, row);
+			this.#setModelAuthoritatively(row, "temporary-operation");
+			this.#applyPreparedDefaultModelSelectionPrompt(prepared);
+			this.#thinkingLevel = resolveThinkingLevelForModel(row, this.#thinkingLevel);
+			this.agent.setThinkingLevel(toReasoningEffort(this.#thinkingLevel));
+			return;
+		}
+	}
+
+	/**
+	 * Resolve the handoff's active model and credentials, revalidating the captured model at the
+	 * provider-dispatch boundary after credentials resolve. A pending provider-setup commit is
+	 * awaited; a superseded row with a valid current replacement is rebound and its credentials
+	 * resolved again; otherwise the handoff refuses with {@link ModelUnavailableError}.
+	 */
+	async #resolveHandoffDispatch(signal: AbortSignal): Promise<{
+		model: Model;
+		apiKey: string;
+		credentialSnapshot?: Required<ProviderSendCredentialSnapshot>;
+		releaseModelDispatch: (() => void) | undefined;
+	}> {
+		const registry = this.#modelRegistry;
+		const revalidate = async (): Promise<void> => {
+			await this.#revalidateActiveModelBinding(signal).catch((error: unknown) => {
+				throw signal.aborted ? new Error("Handoff cancelled") : error;
+			});
+		};
+		for (let attempt = 0; ; attempt++) {
+			// A handoff is a new request on the active model: admitted like a prompt.
+			await revalidate();
+			const candidate = this.#getMaintenanceModel();
+			if (!candidate) {
+				throw new Error("No model selected for handoff");
+			}
+			const catalogOwned = registry.isCatalogModel?.(candidate) === true;
+			const savedModelCommitGeneration = registry.savedModelCommitGeneration;
+			const { value: apiKey, credentialSnapshot } = await resolveProviderSendCredential(registry, candidate, () =>
+				registry.getApiKey(candidate, this.credentialSessionId),
+			);
+			if (signal.aborted) {
+				throw new Error("Handoff cancelled");
+			}
+			// A provider-setup commit can replace the captured row or queue another save while
+			// credentials resolve. Decide on what is current now so the superseded endpoint never
+			// receives the handoff request; a valid replacement is rebound and retried with its
+			// own credentials, while a pending or failed commit settles or refuses through the
+			// revalidation above.
+			await revalidate();
+			if (signal.aborted) {
+				throw new Error("Handoff cancelled");
+			}
+			const current = this.#getMaintenanceModel();
+			if (
+				current === candidate &&
+				this.model === candidate &&
+				(!catalogOwned ||
+					(registry.savedModelCommitGeneration === savedModelCommitGeneration &&
+						!registry.hasPendingSavedModelCommit() &&
+						!registry.hasFailedSavedModelCommit() &&
+						this.#catalogBinding(candidate) === "current"))
+			) {
+				if (!apiKey) {
+					throw new Error(`No API key for ${candidate.provider}`);
+				}
+				const releaseModelDispatch = this.#beginProviderDispatch(candidate);
+				return { model: candidate, apiKey, credentialSnapshot, releaseModelDispatch };
+			}
+			if (attempt === 3) {
+				throw new ModelUnavailableError(candidate);
+			}
+		}
+	}
+
 	#currentModelConfigurationChanged(registry: ModelRegistry): boolean {
 		const current = this.model;
 		const updated = this.#updatedCurrentModel(registry);
@@ -28162,7 +30746,176 @@ export class AgentSession {
 		return this.#activatedModelProfileProjectSourced && this.getMaterializableModelProfile() === undefined;
 	}
 
+	#currentModelProfileProxyPolicyKey(): string {
+		return `${this.settings.get("modelProfile.proxyProvider") ?? ""}\0${this.settings.get("modelProfile.proxyMode") ?? ""}`;
+	}
+
+	#modelProfileProxyRoutingConfigured(): boolean {
+		const proxyProvider = this.settings.get("modelProfile.proxyProvider");
+		return (
+			(typeof proxyProvider === "string" && proxyProvider.trim() !== "") ||
+			this.settings.get("modelProfile.proxyMode") === "always"
+		);
+	}
+
+	#effectiveModelRoleValue(role: string): ModelSelectorValue | undefined {
+		if (this.#failedProfileModelRoleExclusions.has(role)) {
+			return this.#failedProfileModelRoleExclusions.get(role);
+		}
+		return this.settings.getModelRole(role);
+	}
+
+	#effectiveAgentModelOverrideValue(role: string): ModelSelectorValue | undefined {
+		if (this.#failedProfileAgentModelOverrideExclusions.has(role)) {
+			return this.#failedProfileAgentModelOverrideExclusions.get(role);
+		}
+		return this.settings.get("task.agentModelOverrides")[role];
+	}
+
+	#clearFailedProfileRoleExclusions(): void {
+		this.#failedProfileModelRoleExclusions.clear();
+		this.#failedProfileAgentModelOverrideExclusions.clear();
+	}
+
+	/**
+	 * Drop only role overrides installed by this session's failed profile route.
+	 * Values changed by a sibling or manually are left intact, as are roles the
+	 * profile never installed. When a sibling has replaced the shared override
+	 * revision, shared Settings is left untouched and the invalid role is
+	 * excluded for this session only.
+	 */
+	#releaseFailedProfileRoleOverrides(profile: ModelProfileDefinition | undefined): void {
+		const foreignRoutes = new Set<string>();
+		if (profile) {
+			for (const role of Object.keys(resolveProfileBindings(profile).agentModelOverrides)) {
+				const revision = this.settings.getOverrideEntryRevision("task.agentModelOverrides", role);
+				const publisher = profileAgentRoute(revision);
+				if (
+					publisher &&
+					this.#modelProfileNamesMatch(publisher.profile, profile.name) &&
+					(!this.#activeProfileInstalledAgentOverrides.has(role) ||
+						this.#activeProfileInstalledAgentOverrideEntryRevisions.get(role) !== revision)
+				) {
+					foreignRoutes.add(role);
+					this.#failedProfileAgentModelOverrideExclusions.set(role, undefined);
+				}
+			}
+		}
+		if (this.#activeProfileInstalledRoles.size === 0 && this.#activeProfileInstalledAgentOverrides.size === 0) return;
+		// Local exclusion entries (including cancelled restores) never authorize shared writes:
+		// only this session's own install token still current in Settings owns the shared override.
+		const modelRolesOverrideOwned =
+			this.#activeProfileModelRolesOverrideRevision !== undefined &&
+			this.settings.getOverrideRevision("modelRoles") === this.#activeProfileModelRolesOverrideRevision;
+		const agentModelOverridesOwned =
+			this.#activeProfileAgentModelOverridesOverrideRevision !== undefined &&
+			this.settings.getOverrideRevision("task.agentModelOverrides") ===
+				this.#activeProfileAgentModelOverridesOverrideRevision;
+		const globalModelRoles = this.settings.getGlobal("modelRoles");
+		const modelRoles = { ...(this.settings.getOverride("modelRoles") ?? {}) };
+		let modelRolesChanged = false;
+		const modelRolesClaimedKeys: string[] = [];
+		for (const [role, baseline] of this.#activeProfileInstalledRoles) {
+			if (this.#activeProfileManualModelRoles.has(role)) continue;
+			const installed = this.#activeProfileInstalledRoleValues.get(role);
+			if (
+				installed !== undefined &&
+				!util.isDeepStrictEqual(
+					normalizeModelSelectorValue(modelRoles[role]),
+					normalizeModelSelectorValue(installed),
+				)
+			)
+				continue;
+			const restoredBaseline = baseline ?? (role === "default" ? undefined : globalModelRoles?.[role as never]);
+			if (!modelRolesOverrideOwned) {
+				this.#failedProfileModelRoleExclusions.set(role, baseline ?? globalModelRoles?.[role as never]);
+				continue;
+			}
+			if (restoredBaseline === undefined) {
+				if (Object.hasOwn(modelRoles, role)) {
+					delete modelRoles[role];
+					modelRolesClaimedKeys.push(role);
+					modelRolesChanged = true;
+				}
+			} else if (
+				!util.isDeepStrictEqual(
+					normalizeModelSelectorValue(modelRoles[role]),
+					normalizeModelSelectorValue(restoredBaseline),
+				)
+			) {
+				modelRoles[role] = restoredBaseline;
+				modelRolesClaimedKeys.push(role);
+				modelRolesChanged = true;
+			}
+		}
+		if (modelRolesChanged) {
+			const publication = this.settings.override("modelRoles", modelRoles, Symbol(), {
+				claimedKeys: modelRolesClaimedKeys,
+			});
+			this.#activeProfileModelRolesOverrideRevision = publication.revision;
+		}
+		const globalAgentOverrides = this.settings.getGlobal("task.agentModelOverrides");
+		const agentOverrides = { ...(this.settings.getOverride("task.agentModelOverrides") ?? {}) };
+		let agentOverridesChanged = false;
+		const agentOverridesClaimedKeys: string[] = [];
+		const restoredRevisions = new Map<string, symbol>();
+		for (const [role, baseline] of this.#activeProfileInstalledAgentOverrides) {
+			if (foreignRoutes.has(role) || this.#activeProfileManualAgentModelOverrides.has(role)) continue;
+			const installed = this.#activeProfileInstalledAgentOverrideValues.get(role);
+			if (
+				installed !== undefined &&
+				!util.isDeepStrictEqual(
+					normalizeModelSelectorValue(agentOverrides[role]),
+					normalizeModelSelectorValue(installed),
+				)
+			)
+				continue;
+			const restoredBaseline = baseline ?? globalAgentOverrides?.[role as never];
+			const route = profileAgentRoute(this.#activeProfileInstalledAgentOverrideEntryRevisions.get(role));
+			// A sibling's original selector belongs back in Settings, but is not
+			// an independently validated route for this failed restoration.
+			if (route?.baselineRevision && baseline !== undefined) {
+				this.#failedProfileAgentModelOverrideExclusions.set(role, undefined);
+				if (!agentModelOverridesOwned) continue;
+				restoredRevisions.set(role, route.baselineRevision);
+			} else if (!agentModelOverridesOwned) {
+				this.#failedProfileAgentModelOverrideExclusions.set(role, restoredBaseline);
+				continue;
+			}
+			if (restoredBaseline === undefined) {
+				if (Object.hasOwn(agentOverrides, role)) {
+					delete agentOverrides[role];
+					agentOverridesClaimedKeys.push(role);
+					agentOverridesChanged = true;
+				}
+			} else if (
+				restoredRevisions.has(role) ||
+				!util.isDeepStrictEqual(
+					normalizeModelSelectorValue(agentOverrides[role]),
+					normalizeModelSelectorValue(restoredBaseline),
+				)
+			) {
+				agentOverrides[role] = restoredBaseline;
+				agentOverridesClaimedKeys.push(role);
+				agentOverridesChanged = true;
+			}
+		}
+		if (agentOverridesChanged) {
+			const publication = this.settings.override("task.agentModelOverrides", agentOverrides, Symbol(), {
+				claimedKeys: agentOverridesClaimedKeys,
+				...(restoredRevisions.size ? { entryRevisions: restoredRevisions } : {}),
+			});
+			this.#activeProfileAgentModelOverridesOverrideRevision = publication.revision;
+		}
+		this.#activeProfileInstalledRoles.clear();
+		this.#activeProfileInstalledAgentOverrides.clear();
+		this.#activeProfileInstalledRoleValues.clear();
+		this.#activeProfileInstalledAgentOverrideValues.clear();
+		this.#activeProfileConfiguredAgentModelOverrides.clear();
+	}
+
 	#resetSessionScopedModelProfileState(options?: { preserveDefaultConfiguredChain?: boolean; force?: boolean }): void {
+		this.#sessionLocalModelSelection = false;
 		const persistedProfile = this.settings.get("modelProfile.default");
 		if (
 			!options?.force &&
@@ -28173,9 +30926,11 @@ export class AgentSession {
 		const hadInstalledKeys =
 			this.#activeProfileInstalledRoles.size > 0 || this.#activeProfileInstalledAgentOverrides.size > 0;
 		if (hadInstalledKeys) {
-			const modelRoles = { ...this.settings.get("modelRoles") };
-			const agentOverrides = { ...this.settings.get("task.agentModelOverrides") };
+			const modelRoles = { ...(this.settings.getOverride("modelRoles") ?? {}) };
+			let modelRolesChanged = false;
+			const modelRolesClaimedKeys: string[] = [];
 			for (const [role, baseline] of this.#activeProfileInstalledRoles) {
+				if (this.#activeProfileManualModelRoles.has(role)) continue;
 				const installed = this.#activeProfileInstalledRoleValues.get(role);
 				if (
 					installed !== undefined &&
@@ -28185,10 +30940,40 @@ export class AgentSession {
 					)
 				)
 					continue;
-				if (role === "default" || baseline === undefined) delete modelRoles[role];
-				else modelRoles[role] = baseline;
+				const ownedEntryRevision = this.#activeProfileInstalledRoleEntryRevisions.get(role);
+				if (
+					ownedEntryRevision !== undefined &&
+					this.settings.getOverrideEntryRevision("modelRoles", role) !== ownedEntryRevision
+				)
+					continue;
+				if (role === "default" || baseline === undefined) {
+					if (Object.hasOwn(modelRoles, role)) {
+						delete modelRoles[role];
+						modelRolesClaimedKeys.push(role);
+						modelRolesChanged = true;
+					}
+				} else if (
+					!util.isDeepStrictEqual(
+						normalizeModelSelectorValue(modelRoles[role]),
+						normalizeModelSelectorValue(baseline),
+					)
+				) {
+					modelRoles[role] = baseline;
+					modelRolesClaimedKeys.push(role);
+					modelRolesChanged = true;
+				}
 			}
+			if (modelRolesChanged) {
+				const publication = this.settings.override("modelRoles", modelRoles, Symbol(), {
+					claimedKeys: modelRolesClaimedKeys,
+				});
+				this.#activeProfileModelRolesOverrideRevision = publication.revision;
+			}
+			const agentOverrides = { ...(this.settings.getOverride("task.agentModelOverrides") ?? {}) };
+			let agentOverridesChanged = false;
+			const agentOverridesClaimedKeys: string[] = [];
 			for (const [role, baseline] of this.#activeProfileInstalledAgentOverrides) {
+				if (this.#activeProfileManualAgentModelOverrides.has(role)) continue;
 				const installed = this.#activeProfileInstalledAgentOverrideValues.get(role);
 				if (
 					installed !== undefined &&
@@ -28198,28 +30983,111 @@ export class AgentSession {
 					)
 				)
 					continue;
-				if (baseline === undefined) delete agentOverrides[role];
-				else agentOverrides[role] = baseline;
+				const ownedEntryRevision = this.#activeProfileInstalledAgentOverrideEntryRevisions.get(role);
+				if (
+					ownedEntryRevision !== undefined &&
+					this.settings.getOverrideEntryRevision("task.agentModelOverrides", role) !== ownedEntryRevision
+				)
+					continue;
+				if (baseline === undefined) {
+					if (Object.hasOwn(agentOverrides, role)) {
+						delete agentOverrides[role];
+						agentOverridesClaimedKeys.push(role);
+						agentOverridesChanged = true;
+					}
+				} else if (
+					!util.isDeepStrictEqual(
+						normalizeModelSelectorValue(agentOverrides[role]),
+						normalizeModelSelectorValue(baseline),
+					)
+				) {
+					agentOverrides[role] = baseline;
+					agentOverridesClaimedKeys.push(role);
+					agentOverridesChanged = true;
+				}
 			}
-			this.settings.override("modelRoles", modelRoles);
-			this.settings.override("task.agentModelOverrides", agentOverrides);
+			if (agentOverridesChanged) {
+				const publication = this.settings.override("task.agentModelOverrides", agentOverrides, Symbol(), {
+					claimedKeys: agentOverridesClaimedKeys,
+				});
+				this.#activeProfileAgentModelOverridesOverrideRevision = publication.revision;
+			}
 			this.#activeProfileInstalledRoles.clear();
 			this.#activeProfileInstalledAgentOverrides.clear();
 			this.#activeProfileInstalledRoleValues.clear();
 			this.#activeProfileInstalledAgentOverrideValues.clear();
+			this.#activeProfileInstalledRoleEntryRevisions.clear();
+			this.#activeProfileInstalledAgentOverrideEntryRevisions.clear();
 			this.#activeProfileConfiguredAgentModelOverrides.clear();
 			this.#activeProfileActivationRoleWrites = {};
 			this.#activeProfileActivationDurableRoles = undefined;
 		}
+		const modelRolesOverrideOwned =
+			this.#activeProfileModelRolesOverrideRevision !== undefined &&
+			this.settings.getOverrideRevision("modelRoles") === this.#activeProfileModelRolesOverrideRevision;
+		const agentModelOverridesOwned =
+			this.#activeProfileAgentModelOverridesOverrideRevision !== undefined &&
+			this.settings.getOverrideRevision("task.agentModelOverrides") ===
+				this.#activeProfileAgentModelOverridesOverrideRevision;
+		// A profile that installed no role keys still owns restoration into an
+		// override slot that has no shared map yet; an existing map belongs to
+		// whichever writer produced it.
+		const restoreModelRolesOverride =
+			modelRolesOverrideOwned ||
+			(this.#activeProfileModelRolesOverrideRevision === undefined &&
+				this.settings.getOverride("modelRoles") === undefined);
+		const restoreAgentModelOverrides =
+			agentModelOverridesOwned ||
+			(this.#activeProfileAgentModelOverridesOverrideRevision === undefined &&
+				this.settings.getOverride("task.agentModelOverrides") === undefined);
+		this.#activeProfileModelRolesOverrideRevision = undefined;
+		this.#activeProfileAgentModelOverridesOverrideRevision = undefined;
+		// Restore configured overrides and bindings only into override paths this cleanup
+		// still owns; a sibling's newer map must survive the profile drop intact.
 		if (hadInstalledKeys || this.getActiveModelProfile() !== undefined) {
-			this.#modelRegistry.reapplyConfiguredModelBindings(this.settings);
+			const bindings = this.#modelRegistry.getConfiguredModelBindings?.();
+			// Restore only runtime- and registry-owned keys; durable global/project values
+			// must stay layered instead of being frozen into the runtime override.
+			if (restoreModelRolesOverride) {
+				const currentOverride = this.settings.getOverride("modelRoles") ?? {};
+				const modelRoles = { ...currentOverride };
+				const addedRoles: string[] = [];
+				for (const [role, value] of Object.entries(bindings?.modelRoles ?? {})) {
+					if (Object.hasOwn(currentOverride, role)) continue;
+					modelRoles[role] = structuredClone(value);
+					addedRoles.push(role);
+				}
+				if (addedRoles.length > 0)
+					this.settings.override("modelRoles", modelRoles, Symbol(), { claimedKeys: addedRoles });
+			}
+			if (restoreAgentModelOverrides) {
+				const currentOverride = this.settings.getOverride("task.agentModelOverrides") ?? {};
+				const agentOverrides = { ...currentOverride };
+				const addedRoles: string[] = [];
+				for (const [role, value] of Object.entries(bindings?.agentModelOverrides ?? {})) {
+					if (Object.hasOwn(currentOverride, role)) continue;
+					agentOverrides[role] = structuredClone(value);
+					addedRoles.push(role);
+				}
+				if (addedRoles.length > 0)
+					this.settings.override("task.agentModelOverrides", agentOverrides, Symbol(), {
+						claimedKeys: addedRoles,
+					});
+			}
 		}
 		const defaultChain = getSessionContextForInternalRead(this.sessionManager).configuredModelChains.default;
-		if (!options?.preserveDefaultConfiguredChain && defaultChain && defaultChain.identity !== undefined) {
+		if (
+			!options?.preserveDefaultConfiguredChain &&
+			defaultChain &&
+			defaultChain.identity !== undefined &&
+			!defaultChain.preserveGlobalProfile
+		) {
 			this.setConfiguredModelChain("default", [], "user-selection");
 		}
+		this.#clearFailedProfileRoleExclusions();
 		this.setActiveModelProfile(undefined);
 		this.#activeProfileConfiguredDefaultChain = undefined;
+		this.#activeProfileProxyPolicyKey = undefined;
 		this.#preProfileModel = undefined;
 	}
 
@@ -28238,8 +31106,17 @@ export class AgentSession {
 		},
 		manual?: { modelRoles: readonly string[]; agentModelOverrides: readonly string[] },
 		configuredDefaultChain?: readonly string[],
+		ownership?: ProfileInstalledOverrideOwnership,
 	): void {
+		this.#clearFailedProfileRoleExclusions();
 		const bindings = this.#modelRegistry.getConfiguredModelBindings?.();
+		const persistedRoleBaseline = this.#profileActivationPersistedRoleBaseline;
+		this.#activeProfileModelRolesOverrideRevision =
+			ownership?.modelRolesOverrideRevision ?? this.settings.getOverrideRevision("modelRoles");
+		this.#activeProfileAgentModelOverridesOverrideRevision =
+			ownership?.agentModelOverridesOverrideRevision ??
+			this.settings.getOverrideRevision("task.agentModelOverrides");
+		this.#activeProfileProxyPolicyKey = this.#currentModelProfileProxyPolicyKey();
 		if (this.#preProfileModel === undefined) this.#preProfileModel = preProfileModel;
 		const modelRoleSet = new Set(modelRoles);
 		const agentOverrideSet = new Set(agentModelOverrides);
@@ -28256,6 +31133,8 @@ export class AgentSession {
 				this.#activeProfileConfiguredAgentModelOverrides.delete(role);
 			}
 		}
+		// Without an explicit pre-profile baseline, only a registry-owned binding is
+		// restorable into the runtime layer; durable global roles stay layered.
 		for (const role of modelRoles) {
 			if (!this.#activeProfileInstalledRoles.has(role)) {
 				const bindingValue = bindings?.modelRoles?.[role];
@@ -28264,8 +31143,8 @@ export class AgentSession {
 					baseline
 						? Object.hasOwn(baseline.modelRoles, role)
 							? baseline.modelRoles[role]
-							: undefined
-						: (bindingValue ?? this.settings.getGlobal("modelRoles")?.[role as never]),
+							: persistedRoleBaseline?.modelRoles[role]
+						: bindingValue,
 				);
 			}
 			const installedValue = installed?.modelRoles[role] ?? this.settings.get("modelRoles")[role];
@@ -28284,8 +31163,8 @@ export class AgentSession {
 					baseline
 						? Object.hasOwn(baseline.agentModelOverrides, role)
 							? baseline.agentModelOverrides[role]
-							: undefined
-						: (bindingValue ?? this.settings.getGlobal("task.agentModelOverrides")?.[role as never]),
+							: persistedRoleBaseline?.agentModelOverrides[role]
+						: bindingValue,
 				);
 			}
 			const installedValue =
@@ -28294,6 +31173,22 @@ export class AgentSession {
 		}
 		this.#activeProfileManualModelRoles = new Set(manual?.modelRoles ?? []);
 		this.#activeProfileManualAgentModelOverrides = new Set(manual?.agentModelOverrides ?? []);
+		this.#activeProfileInstalledRoleEntryRevisions = new Map();
+		for (const role of this.#activeProfileInstalledRoles.keys())
+			this.#activeProfileInstalledRoleEntryRevisions.set(
+				role,
+				ownership?.modelRoleEntryRevisions !== undefined
+					? ownership.modelRoleEntryRevisions.get(role)
+					: this.settings.getOverrideEntryRevision("modelRoles", role),
+			);
+		this.#activeProfileInstalledAgentOverrideEntryRevisions = new Map();
+		for (const role of this.#activeProfileInstalledAgentOverrides.keys())
+			this.#activeProfileInstalledAgentOverrideEntryRevisions.set(
+				role,
+				ownership?.agentModelOverrideEntryRevisions !== undefined
+					? ownership.agentModelOverrideEntryRevisions.get(role)
+					: this.settings.getOverrideEntryRevision("task.agentModelOverrides", role),
+			);
 		if (this.#activeProfileActivationDurableRoles === undefined) {
 			this.#activeProfileActivationDurableRoles = {
 				modelRoles: structuredClone(this.settings.getGlobal("modelRoles") ?? {}),
@@ -28323,14 +31218,29 @@ export class AgentSession {
 			agentModelOverrides: new Map(this.#activeProfileInstalledAgentOverrides),
 			installedModelRoles: new Map(this.#activeProfileInstalledRoleValues),
 			installedAgentModelOverrides: new Map(this.#activeProfileInstalledAgentOverrideValues),
+			installedModelRoleEntryRevisions: new Map(this.#activeProfileInstalledRoleEntryRevisions),
+			installedAgentModelOverrideEntryRevisions: new Map(this.#activeProfileInstalledAgentOverrideEntryRevisions),
+			...(this.#failedProfileModelRoleExclusions.size > 0
+				? { failedModelRoleExclusions: new Map(this.#failedProfileModelRoleExclusions) }
+				: {}),
+			...(this.#failedProfileAgentModelOverrideExclusions.size > 0
+				? { failedAgentModelOverrideExclusions: new Map(this.#failedProfileAgentModelOverrideExclusions) }
+				: {}),
 			manualModelRoles: new Set(this.#activeProfileManualModelRoles),
 			manualAgentModelOverrides: new Set(this.#activeProfileManualAgentModelOverrides),
 			configuredAgentModelOverrides: new Set(this.#activeProfileConfiguredAgentModelOverrides),
 			configuredDefaultChain: this.#activeProfileConfiguredDefaultChain
 				? [...this.#activeProfileConfiguredDefaultChain]
 				: undefined,
+			proxyPolicyKey: this.#activeProfileProxyPolicyKey,
 			preProfileModel: this.#preProfileModel,
 			projectSourcedActivation: this.#activatedModelProfileProjectSourced,
+			...(this.#activeProfileModelRolesOverrideRevision !== undefined
+				? { modelRolesOverrideRevision: this.#activeProfileModelRolesOverrideRevision }
+				: {}),
+			...(this.#activeProfileAgentModelOverridesOverrideRevision !== undefined
+				? { agentModelOverridesOverrideRevision: this.#activeProfileAgentModelOverridesOverrideRevision }
+				: {}),
 			activationRoleWrites: { ...this.#activeProfileActivationRoleWrites },
 			...(this.#activeProfileActivationDurableRoles
 				? {
@@ -28360,15 +31270,30 @@ export class AgentSession {
 		this.#activeProfileInstalledAgentOverrides = new Map(state.agentModelOverrides);
 		this.#activeProfileInstalledRoleValues = new Map(state.installedModelRoles);
 		this.#activeProfileInstalledAgentOverrideValues = new Map(state.installedAgentModelOverrides);
+		this.#activeProfileInstalledRoleEntryRevisions = state.installedModelRoleEntryRevisions
+			? new Map(state.installedModelRoleEntryRevisions)
+			: new Map();
+		this.#activeProfileInstalledAgentOverrideEntryRevisions = state.installedAgentModelOverrideEntryRevisions
+			? new Map(state.installedAgentModelOverrideEntryRevisions)
+			: new Map();
+		this.#failedProfileModelRoleExclusions = state.failedModelRoleExclusions
+			? new Map(state.failedModelRoleExclusions)
+			: new Map<string, ModelSelectorValue | undefined>();
+		this.#failedProfileAgentModelOverrideExclusions = state.failedAgentModelOverrideExclusions
+			? new Map(state.failedAgentModelOverrideExclusions)
+			: new Map<string, ModelSelectorValue | undefined>();
 		this.#activeProfileManualModelRoles = new Set(state.manualModelRoles);
 		this.#activeProfileManualAgentModelOverrides = new Set(state.manualAgentModelOverrides);
 		this.#activeProfileConfiguredAgentModelOverrides = new Set(state.configuredAgentModelOverrides);
 		this.#activeProfileConfiguredDefaultChain = state.configuredDefaultChain
 			? [...state.configuredDefaultChain]
 			: undefined;
+		this.#activeProfileProxyPolicyKey = state.proxyPolicyKey;
 		this.#preProfileModel = state.preProfileModel;
 		this.#activatedModelProfileProjectSourced =
 			state.projectSourcedActivation === true && this.#activatedModelProfile === this.#activeModelProfile;
+		this.#activeProfileModelRolesOverrideRevision = state.modelRolesOverrideRevision;
+		this.#activeProfileAgentModelOverridesOverrideRevision = state.agentModelOverridesOverrideRevision;
 		this.#activeProfileActivationRoleWrites = state.activationRoleWrites ? { ...state.activationRoleWrites } : {};
 		this.#activeProfileActivationDurableRoles =
 			state.activationDurableModelRoles !== undefined ||
@@ -28390,12 +31315,18 @@ export class AgentSession {
 		this.#activeProfileInstalledAgentOverrides.clear();
 		this.#activeProfileInstalledRoleValues.clear();
 		this.#activeProfileInstalledAgentOverrideValues.clear();
+		this.#activeProfileInstalledRoleEntryRevisions.clear();
+		this.#activeProfileInstalledAgentOverrideEntryRevisions.clear();
 		this.#activeProfileManualModelRoles.clear();
 		this.#activeProfileManualAgentModelOverrides.clear();
 		this.#activeProfileConfiguredAgentModelOverrides.clear();
 		this.#activeProfileConfiguredDefaultChain = undefined;
+		this.#activeProfileProxyPolicyKey = undefined;
+		this.#activeProfileModelRolesOverrideRevision = undefined;
+		this.#activeProfileAgentModelOverridesOverrideRevision = undefined;
 		this.#activeProfileActivationRoleWrites = {};
 		this.#activeProfileActivationDurableRoles = undefined;
+		this.#clearFailedProfileRoleExclusions();
 	}
 
 	/** Current profile-installed override keys, for deriving the activation base. */
@@ -28476,6 +31407,7 @@ export class AgentSession {
 			previousChain: ModelProfileMaterializationChainSnapshot | undefined;
 			previousChainEntryId: string | undefined;
 			sessionId: string;
+			transcriptIdentity: string | undefined;
 			writesChain: boolean;
 		},
 	): SettingsAtomicPatch[] {
@@ -28486,7 +31418,7 @@ export class AgentSession {
 		if (!roles || typeof roles !== "object" || Array.isArray(roles)) return [...patches];
 		const receiptDigest = createModelProfileMaterializationReceiptDigest({
 			sessionId: input.sessionId,
-			transcriptIdentity: this.sessionManager.getModelProfileMaterializationTranscriptIdentity(),
+			transcriptIdentity: input.transcriptIdentity,
 			previousChainEntryId: input.previousChainEntryId,
 			ownershipVersion: input.ownershipVersion,
 			previousChain: input.previousChain,
@@ -28605,13 +31537,22 @@ export class AgentSession {
 				const overrides = this.settings.getOverride(path);
 				if (!overrides) return;
 				const remaining: Record<string, ModelSelectorValue> = { ...overrides };
-				for (const role of installedRoles) delete remaining[role];
-				if (clearDefault) delete remaining.default;
-				for (const [role, value] of Object.entries(remaining)) {
-					if (this.#runtimeRoleMatchesDurable(path, role, value)) delete remaining[role];
+				const claimedKeys: string[] = [];
+				for (const role of installedRoles) {
+					if (!Object.hasOwn(remaining, role)) continue;
+					delete remaining[role];
+					claimedKeys.push(role);
 				}
-				if (Object.keys(remaining).length > 0) this.settings.override(path, remaining);
-				else this.settings.clearOverride(path);
+				if (clearDefault && Object.hasOwn(remaining, "default")) {
+					delete remaining.default;
+					claimedKeys.push("default");
+				}
+				for (const [role, value] of Object.entries(remaining)) {
+					if (!this.#runtimeRoleMatchesDurable(path, role, value)) continue;
+					delete remaining[role];
+					claimedKeys.push(role);
+				}
+				publishRoleOverrideMap(this.settings, path, remaining, claimedKeys);
 			};
 			consumeRuntimeRoles(
 				"modelRoles",
@@ -28759,28 +31700,39 @@ export class AgentSession {
 					});
 					assertRuntime();
 					applyStarted = true;
-					await applyPreparedModelProfileActivation(prepared, {
-						persistDefault: options?.persistDefault ?? false,
-						thinkingLevelOverride: options?.thinkingLevelOverride,
-						observedOwnership,
-						signal: disposalSignal,
-						validateCurrent: durableCommitted => {
-							if (!durableCommitted) {
-								assertRuntime();
-								return;
-							}
-							assertBound();
-							if (this.#thinkingLevelMutationRevision !== expectedThinkingIntentRevision)
-								throw new Error("Thinking intent changed before profile publication");
-						},
-						isCurrent: selectionIsBound,
-						onRuntimePublished: () => {
-							publication = {
-								runtime: captureRuntime(),
-								thinkingIntentRevision: this.#thinkingLevelMutationRevision,
-							};
-						},
-					});
+					const previousPersistedRoleBaseline = this.#profileActivationPersistedRoleBaseline;
+					if (options?.persistDefault) {
+						this.#profileActivationPersistedRoleBaseline = {
+							modelRoles: prepared.previousPersistedModelRoles ?? {},
+							agentModelOverrides: prepared.previousPersistedAgentModelOverrides ?? {},
+						};
+					}
+					try {
+						await applyPreparedModelProfileActivation(prepared, {
+							persistDefault: options?.persistDefault ?? false,
+							thinkingLevelOverride: options?.thinkingLevelOverride,
+							observedOwnership,
+							signal: disposalSignal,
+							validateCurrent: durableCommitted => {
+								if (!durableCommitted) {
+									assertRuntime();
+									return;
+								}
+								assertBound();
+								if (this.#thinkingLevelMutationRevision !== expectedThinkingIntentRevision)
+									throw new Error("Thinking intent changed before profile publication");
+							},
+							isCurrent: selectionIsBound,
+							onRuntimePublished: () => {
+								publication = {
+									runtime: captureRuntime(),
+									thinkingIntentRevision: this.#thinkingLevelMutationRevision,
+								};
+							},
+						});
+					} finally {
+						this.#profileActivationPersistedRoleBaseline = previousPersistedRoleBaseline;
+					}
 					applyCompleted = true;
 					assertBound();
 					if (this.getActiveModelProfile() !== canonical || this.getActivatedModelProfile() !== canonical)
@@ -28881,6 +31833,7 @@ export class AgentSession {
 				origin: string;
 				identity?: string;
 				explicitHead: boolean;
+				preserveGlobalProfile?: true;
 		  }
 		| undefined {
 		const chain = getSessionContextForInternalRead(this.sessionManager).configuredModelChains[role];
@@ -28890,6 +31843,7 @@ export class AgentSession {
 			origin: chain.origin,
 			identity: chain.identity,
 			explicitHead: chain.explicitHead,
+			...(chain.preserveGlobalProfile ? { preserveGlobalProfile: true } : {}),
 		};
 	}
 
@@ -28900,6 +31854,7 @@ export class AgentSession {
 		origin: string,
 		identity?: string,
 		explicitHead = true,
+		preserveGlobalProfile?: true,
 	): void {
 		this.#assertRecoveryPublicationSafe();
 		this.sessionManager.appendConfiguredModelChain({
@@ -28908,6 +31863,7 @@ export class AgentSession {
 			origin,
 			identity,
 			explicitHead,
+			preserveGlobalProfile,
 			cleared: entries.length === 0,
 		});
 		if (role === "default") {
@@ -28948,6 +31904,42 @@ export class AgentSession {
 		);
 	}
 
+	/**
+	 * Install a runtime fallback whose active position is the Settings default after
+	 * preserved profile candidates. The persisted profile chain remains authoritative
+	 * intent, while the appended Settings entries make the first request executable.
+	 */
+	#installPreservedProfileSettingsFallback(
+		profileEntries: readonly string[],
+		settingsEntries: readonly string[],
+		identity: string | undefined,
+		skips: Array<{ selector: string; reason: string }>,
+		options?: {
+			settingsActiveIndex?: number;
+			settingsSkips?: Array<{ selector: string; reason: string }>;
+			emitResolutionEvent?: boolean;
+		},
+	): void {
+		this.#defaultFallbackController = new FallbackChainController(
+			{
+				role: "default",
+				entries: [...profileEntries, ...settingsEntries],
+				origin: "runtime",
+				identity,
+				explicitHead: true,
+			},
+			this.settings.get("fallback.maxAttempts"),
+		);
+		this.#providerRetryMaxAttempts = undefined;
+		this.#managedFallbackProviderAttemptCount = 0;
+		this.#defaultFallbackExhaustedLastTurn = false;
+		this.seedDefaultFallbackResolution(
+			profileEntries.length + (options?.settingsActiveIndex ?? 0),
+			[...skips, ...(options?.settingsSkips ?? [])],
+			{ emitResolutionEvent: options?.emitResolutionEvent },
+		);
+	}
+
 	markStartupRecoveryBindingsRequired(): void {
 		this.#startupRecoveryBindingsRequired = true;
 	}
@@ -28960,8 +31952,17 @@ export class AgentSession {
 	 * Seed default fallback state after guarded auth-aware model resolution skips chain entries.
 	 * The configured chain's role, origin, and identity are retained by the controller.
 	 */
-	seedDefaultFallbackResolution(activeIndex: number, skips: Array<{ selector: string; reason: string }>): void {
-		this.#seedDefaultFallbackResolutionForController(this.#defaultFallbackChain(), activeIndex, skips);
+	seedDefaultFallbackResolution(
+		activeIndex: number,
+		skips: Array<{ selector: string; reason: string }>,
+		options?: { emitResolutionEvent?: boolean },
+	): void {
+		this.#seedDefaultFallbackResolutionForController(
+			this.#defaultFallbackChain(),
+			activeIndex,
+			skips,
+			options?.emitResolutionEvent,
+		);
 	}
 
 	/** Seed an already-selected runtime controller without legacy-chain materialization. */
@@ -29015,6 +32016,182 @@ export class AgentSession {
 		return this.#resolveRoleModelFull("default", availableModels, undefined).model;
 	}
 
+	#hasPreservedSessionLocalDefaultChain(): boolean {
+		const chain = getSessionContextForInternalRead(this.sessionManager).configuredModelChains.default;
+		return chain?.preserveGlobalProfile === true;
+	}
+
+	async #resolveAvailablePreProfileModel(model: Model): Promise<Model | undefined> {
+		const resolution = await resolveModelChainWithAuth(
+			[formatModelString(model)],
+			this.#modelRegistry,
+			this.settings,
+			this.credentialSessionId,
+			{
+				canonicalSessionId: this.sessionId,
+				chatRoleFilter: "chat",
+				isCredentialUnavailable: provider =>
+					isSessionCredentialPinBlocking(this.#modelRegistry, provider, this.credentialSessionId),
+			},
+		);
+		return resolution.model;
+	}
+
+	#settingsDefaultSnapshot() {
+		const writes = readDurableModelProfileRoleWrites(this.settings.getGlobal(MODEL_PROFILE_ROLE_WRITES_SETTING_PATH));
+		return {
+			entries: normalizeModelSelectorValue(this.#effectiveModelRoleValue("default")),
+			generation: writes[modelProfileRoleWriteKey("modelRoles", "default")],
+		};
+	}
+
+	/**
+	 * Restore target for a preserved global profile: resolve the effective global
+	 * default chain with the same auth/circuit-aware resolution used by profile
+	 * activation, and return the chain plus its active fallback position.
+	 */
+	async #resolvePreservedGlobalDefaultRestore(preProfileModel?: Model): Promise<PreservedGlobalDefaultRestore> {
+		const profileDefinitions = this.#modelRegistry.getModelProfiles?.() ?? new Map<string, unknown>();
+		const configuredProfileName = this.settings.get("modelProfile.default");
+		const configuredProfileIdentity = configuredProfileName
+			? resolveModelProfileName(configuredProfileName, profileDefinitions)
+			: undefined;
+		const activeProfile = this.getActiveModelProfile();
+		const activeMatchesConfigured =
+			configuredProfileIdentity !== undefined &&
+			this.#modelProfileNamesMatch(configuredProfileIdentity, activeProfile);
+		let patterns: readonly string[] = [];
+		let identity: string | undefined;
+		let activeIndex = 0;
+		let skips: Array<{ selector: string; reason: string }> = [];
+		const configuredPatterns = (name: string | undefined): readonly string[] => {
+			const profile = name ? this.#modelRegistry.getModelProfile?.(name) : undefined;
+			return profile ? normalizeModelSelectorValue(resolveProfileBindings(profile).defaultSelector) : [];
+		};
+		const activeProfileDefinition =
+			activeMatchesConfigured && configuredProfileIdentity
+				? this.#modelRegistry.getModelProfile?.(configuredProfileIdentity)
+				: undefined;
+		if (
+			activeMatchesConfigured &&
+			activeProfileDefinition?.source === "user" &&
+			this.#activeProfileConfiguredDefaultChain?.length
+		) {
+			patterns = this.#activeProfileConfiguredDefaultChain;
+			identity = configuredProfileIdentity;
+		} else if (configuredProfileIdentity && profileDefinitions.has(configuredProfileIdentity)) {
+			try {
+				const resolved = await resolveModelProfileDefaultChain({
+					modelRegistry: this.#modelRegistry,
+					settings: this.settings,
+					profileName: configuredProfileIdentity,
+					credentialSessionId: this.credentialSessionId,
+				});
+				identity = resolved.profileName;
+				patterns = resolved.entries;
+				activeIndex = resolved.activeIndex;
+				skips = resolved.skips;
+			} catch (error) {
+				logger.warn("Failed to resolve preserved global model profile default", {
+					profile: configuredProfileIdentity,
+					error: safeErrorDescription(error),
+				});
+				// A failed profile validation (for example a required proxy) must not
+				// fall through to resolving the profile's raw selectors directly.
+			}
+		} else if (activeProfile && activeMatchesConfigured) {
+			identity = activeProfile;
+			patterns = this.#activeProfileConfiguredDefaultChain?.length
+				? this.#activeProfileConfiguredDefaultChain
+				: configuredPatterns(activeProfile);
+		}
+		if (patterns.length > 0) {
+			try {
+				const resolved = await resolveModelChainWithAuth(
+					patterns,
+					this.#modelRegistry,
+					this.settings,
+					this.credentialSessionId,
+					{
+						managedFallback: true,
+						aliasIntent: "preset-equivalent",
+						canonicalSessionId: this.sessionId,
+						circuitProbeOwner: this.sessionId,
+						chatRoleFilter: "chat",
+						isCredentialUnavailable: provider =>
+							isSessionCredentialPinBlocking(this.#modelRegistry, provider, this.credentialSessionId),
+					},
+				);
+				activeIndex = resolved.activeIndex;
+				skips = resolved.skips;
+				if (resolved.model) {
+					return {
+						model: resolved.model,
+						explicitThinkingLevel: resolved.explicitThinkingLevel ? resolved.thinkingLevel : undefined,
+						entries: patterns,
+						identity,
+						activeIndex,
+						skips,
+					};
+				}
+			} catch (error) {
+				logger.warn("Failed to resolve preserved global model profile default chain", {
+					error: safeErrorDescription(error),
+				});
+			}
+		}
+		const settingsDefault = this.#settingsDefaultSnapshot();
+		const settingsEntries = settingsDefault.entries;
+		const settingsResolution =
+			settingsEntries.length === 0
+				? undefined
+				: await resolveModelChainWithAuth(
+						settingsEntries,
+						this.#modelRegistry,
+						this.settings,
+						this.credentialSessionId,
+						{
+							managedFallback: true,
+							...(this.#persistedModelProfileAliasIntent("default") ?? {}),
+							canonicalSessionId: this.sessionId,
+							circuitProbeOwner: this.sessionId,
+							chatRoleFilter: "chat",
+							isCredentialUnavailable: provider =>
+								isSessionCredentialPinBlocking(this.#modelRegistry, provider, this.credentialSessionId),
+						},
+					).catch((error: unknown) => {
+						logger.warn("Failed to resolve preserved Settings default", { error: safeErrorDescription(error) });
+						return undefined;
+					});
+		const fallback = settingsResolution?.model;
+		const cachedPreProfileModel =
+			fallback || !preProfileModel ? undefined : await this.#resolveAvailablePreProfileModel(preProfileModel);
+		const restoredFallback = fallback ?? cachedPreProfileModel;
+		const settingsFallbackEntries =
+			fallback && patterns.length > 0
+				? settingsEntries
+				: cachedPreProfileModel && patterns.length > 0 && preProfileModel
+					? [formatModelString(preProfileModel)]
+					: undefined;
+		return {
+			model: restoredFallback,
+			explicitThinkingLevel:
+				fallback && settingsResolution?.explicitThinkingLevel ? settingsResolution.thinkingLevel : undefined,
+			settingsDefault,
+			entries: patterns,
+			identity,
+			activeIndex,
+			skips,
+			...(settingsFallbackEntries && settingsFallbackEntries.length > 0
+				? {
+						settingsFallbackEntries,
+						settingsFallbackActiveIndex: fallback ? (settingsResolution?.activeIndex ?? 0) : 0,
+						settingsFallbackSkips: fallback ? (settingsResolution?.skips ?? []) : [],
+					}
+				: {}),
+		};
+	}
+
 	/**
 	 * Record or clear the session resume default ("provider/id") without touching
 	 * the live runtime model. An undefined selector appends an explicit clear
@@ -29049,6 +32226,8 @@ export class AgentSession {
 		thinkingLevel?: ThinkingLevel,
 		options?: {
 			persistAsSessionDefault?: boolean;
+			/** Keep the shared Settings/registry profile and roles; change only this session's model. */
+			preserveGlobalProfile?: boolean;
 			cause?: ModelChangeCause;
 			reason?: TemporaryModelReason;
 			providerSessionScope?: TemporaryProviderSessionScope;
@@ -29065,10 +32244,13 @@ export class AgentSession {
 		if (suppliedScope && this.#temporaryProviderSessionScopes.at(-1)?.token !== suppliedScope) return;
 		const previousEditMode = this.#resolveActiveEditMode();
 		const expectedSessionId = this.sessionId;
-		const clearsProfile = options?.persistAsSessionDefault === true && options.cause === "user-selection";
+		const preserveGlobalProfile = options?.preserveGlobalProfile === true;
+		const clearsProfile =
+			options?.persistAsSessionDefault === true && options.cause === "user-selection" && !preserveGlobalProfile;
 		const observedAtRequest = clearsProfile ? readDurableModelProfileOwnership(this.settings) : undefined;
 		const expectedMutationRevision = this.#defaultModelSelectionMutationRevision;
 		let committedOwnership: DurableModelProfileOwnership | undefined;
+		let sessionDefaultCommitted = false;
 		const apiKey = await this.#modelRegistry.getApiKey(model, this.credentialSessionId);
 		this.#assertRecoveryPublicationSafe();
 		if (options?.signal?.aborted) return;
@@ -29097,7 +32279,7 @@ export class AgentSession {
 			assertCurrent();
 			const level = resolveThinkingLevelForModel(
 				model,
-				thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel,
+				thinkingLevel ?? getModelDefaultThinkingLevel(model) ?? this.thinkingLevel,
 			);
 			const durableRoleBaseline = this.#captureDurableModelRoleBaseline();
 			const materializationWritesChain =
@@ -29109,6 +32291,9 @@ export class AgentSession {
 				? this.sessionManager.getModelProfileMaterializationKey()
 				: undefined;
 			const materializationSessionId = this.sessionManager.getSessionId();
+			const materializationTranscriptIdentity = modelProfileMaterializationTranscriptIdentity(
+				this.sessionManager.getSessionFile(),
+			);
 			const buildSelectionPatches = (current?: Readonly<Record<string, unknown>>) =>
 				this.#concreteDefaultModelSelectionPatches(
 					model,
@@ -29131,6 +32316,7 @@ export class AgentSession {
 							previousChain: materializationPreviousChain,
 							previousChainEntryId: materializationPreviousChainEntryId,
 							sessionId: materializationSessionId,
+							transcriptIdentity: materializationTranscriptIdentity,
 							writesChain: materializationWritesChain,
 						}),
 					assertCurrent,
@@ -29172,7 +32358,78 @@ export class AgentSession {
 					: this.#beginTemporaryProviderSessionScope(options?.reason ?? "other", true)))
 			: undefined;
 		const ownsScope = scope !== undefined && !suppliedScope;
+		const preservesGlobalProfileDefault =
+			preserveGlobalProfile && options?.persistAsSessionDefault === true && options.cause !== "profile-activation";
+		const preservedThinkingLevel = preservesGlobalProfileDefault
+			? resolveThinkingLevelForModel(
+					model,
+					thinkingLevel ?? getModelDefaultThinkingLevel(model) ?? this.thinkingLevel,
+				)
+			: undefined;
 		try {
+			if (preservesGlobalProfileDefault) {
+				// Stage the preservation marker, its model receipt, and any thinking
+				// change together before changing the live model. A verified publication
+				// followed by a durability failure must retire the stale live session.
+				const stage = await this.sessionManager.stageDefaultModelSelection(
+					`${model.provider}/${model.id}`,
+					// A reset needs an explicit inherit marker: null replays as Off.
+					preservedThinkingLevel ?? (this.thinkingLevel !== undefined ? ThinkingLevel.Inherit : undefined),
+					{
+						appendThinkingLevel: preservedThinkingLevel !== this.thinkingLevel,
+						appendTemporaryModelChange: false,
+						configuredDefaultChain: [
+							formatModelSelectorValue(`${model.provider}/${model.id}`, preservedThinkingLevel),
+						],
+						configuredDefaultChainIdentity: SESSION_LOCAL_PRESERVED_DEFAULT_CHAIN_IDENTITY,
+						preserveGlobalProfile: true,
+					},
+				);
+				const recoveryError = () =>
+					new DefaultModelSelectionRecoveryError(
+						"Managed default model selection outcome could not be determined.",
+						{
+							message: "Managed default model selection outcome could not be determined.",
+							rollback: {
+								disposition: "unknown",
+								failures: [
+									{
+										stage: "session",
+										message: "Session replacement outcome could not be determined.",
+									},
+								],
+							},
+						},
+					);
+				let promotion: DefaultModelSelectionPromotion;
+				try {
+					promotion = this.sessionManager.promoteDefaultModelSelection(stage);
+				} catch (error) {
+					await this.#discardDefaultModelSelectionStage(stage);
+					if (error instanceof ManagedCommittedMutationError) throw recoveryError();
+					throw error;
+				}
+				if (promotion.kind !== "promoted") {
+					if (
+						promotion.kind === "unknown" &&
+						promotion.error instanceof SessionStorageExactReplacementCommittedError
+					) {
+						// The canonical transcript already contains the verified successor. The
+						// staging name is no longer ours to discard after the exchange.
+						sessionDefaultCommitted = true;
+						throw promotion.error;
+					}
+					await this.#discardDefaultModelSelectionStage(stage);
+					if (promotion.kind === "unknown" && promotion.error instanceof ManagedCommittedMutationError) {
+						throw recoveryError();
+					}
+					throw promotion.error ?? new Error("Preserved model selection was superseded before session promotion");
+				}
+				// The staged resume default is now in the transcript; later failures are committed.
+				sessionDefaultCommitted = true;
+				this.#defaultFallbackController = undefined;
+				this.#defaultFallbackExhaustedLastTurn = false;
+			}
 			if (isTemporaryOperation) {
 				this.#setAgentModelWithReasoningContext(model);
 				this.#syncAppendOnlyContext(model);
@@ -29182,14 +32439,18 @@ export class AgentSession {
 			if (options?.cause === "user-selection") {
 				this.#unavailableModelProfile = undefined;
 			}
-			this.sessionManager.appendModelChange(
-				`${model.provider}/${model.id}`,
-				options?.persistAsSessionDefault ? "default" : "temporary",
-			);
+			if (!preservesGlobalProfileDefault) {
+				this.sessionManager.appendModelChange(
+					`${model.provider}/${model.id}`,
+					options?.persistAsSessionDefault ? "default" : "temporary",
+				);
+			}
 			// A run-scoped CLI override and a rollback to a captured model are not usage
 			// choices. A profile activation records its DEFAULT only once the whole
 			// activation succeeds, so a failed or superseded switch leaves no trace.
+			// A preserved session choice must not reorder ambiguous profile roles in other sessions.
 			if (
+				!preserveGlobalProfile &&
 				options?.cause !== "startup-override" &&
 				options?.cause !== "rollback" &&
 				options?.cause !== "profile-activation"
@@ -29203,27 +32464,38 @@ export class AgentSession {
 
 			// Apply explicit thinking level if given; otherwise prefer the model's
 			// configured defaultLevel; otherwise re-clamp the current level.
-			this.setThinkingLevel(thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel);
+			if (preservesGlobalProfileDefault) {
+				// The staged publication already recorded the thinking change.
+				this.#applyThinkingLevel(preservedThinkingLevel, false, false, undefined, false);
+			} else {
+				this.setThinkingLevel(thinkingLevel ?? getModelDefaultThinkingLevel(model) ?? this.thinkingLevel);
+			}
 			if (options?.persistAsSessionDefault === true && options.cause !== "profile-activation") {
-				if (clearsProfile) this.#publishConcreteDefaultProfileState(materialized);
-				else this.#resetSessionScopedModelProfileState({ preserveDefaultConfiguredChain: true });
-				const origin = options.cause === "startup-override" ? "startup-override" : "model_selection";
-				const effectiveLevel = thinkingLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel;
-				this.setConfiguredModelChain(
-					"default",
-					[formatModelSelectorValue(`${model.provider}/${model.id}`, effectiveLevel)],
-					origin,
-				);
+				if (preserveGlobalProfile) {
+					// Shared Settings and registry bindings keep their profile and roles; only
+					// this session's live model and resume default change.
+					this.#sessionLocalModelSelection = true;
+				} else {
+					if (clearsProfile) this.#publishConcreteDefaultProfileState(materialized);
+					else this.#resetSessionScopedModelProfileState({ preserveDefaultConfiguredChain: true });
+					const origin = options.cause === "startup-override" ? "startup-override" : "model_selection";
+					const effectiveLevel = thinkingLevel ?? getModelDefaultThinkingLevel(model) ?? this.thinkingLevel;
+					this.setConfiguredModelChain(
+						"default",
+						[formatModelSelectorValue(`${model.provider}/${model.id}`, effectiveLevel)],
+						origin,
+					);
+				}
 			}
 			await this.#syncEditToolModeAfterModelChange(previousEditMode);
 		} catch (error) {
-			if (committedOwnership) {
+			if (committedOwnership || sessionDefaultCommitted) {
 				void this.dispose().catch(disposalError =>
 					logger.warn("Committed model teardown failed", { error: String(disposalError) }),
 				);
 				throw new ModelProfileApplyCommittedError(
 					`${model.provider}/${model.id}`,
-					committedOwnership.version,
+					committedOwnership?.version,
 					error,
 				);
 			}
@@ -29263,7 +32535,7 @@ export class AgentSession {
 		}
 		const committedThinkingLevel = resolveThinkingLevelForModel(
 			model,
-			thinkingLevel ?? model.thinking?.defaultLevel ?? previousThinkingLevel,
+			thinkingLevel ?? getModelDefaultThinkingLevel(model) ?? previousThinkingLevel,
 		);
 		if (this.sessionId !== sessionId) throw new Error("Session changed while preparing profile model selection");
 		return {
@@ -29354,6 +32626,7 @@ export class AgentSession {
 				chain?.origin ?? "rollback",
 				chain?.identity,
 				chain?.explicitHead ?? true,
+				chain?.preserveGlobalProfile,
 			);
 		}
 		if (durable?.resumeDefault) this.recordResumeDefaultModel(durable.resumeDefault.selector);
@@ -29569,12 +32842,15 @@ export class AgentSession {
 		const roleOverrides = this.settings.getOverride("modelRoles");
 		if (roleOverrides && (canonicalizeRoleOverrides || Object.hasOwn(roleOverrides, "default"))) {
 			const published: Record<string, ModelSelectorValue> = {};
+			const claimedKeys: string[] = [];
 			for (const [role, value] of Object.entries(roleOverrides)) {
-				published[role] =
+				const next =
 					role === "default"
 						? (this.settings.getGlobal("modelRoles")?.default ??
 							formatModelSelectorValue(`${model.provider}/${model.id}`, thinkingLevel))
 						: value;
+				published[role] = next;
+				if (role === "default" || !util.isDeepStrictEqual(next, value)) claimedKeys.push(role);
 			}
 			if (canonicalizeRoleOverrides) {
 				const finalRoles: Record<string, ModelSelectorValue> = { ...this.settings.getModelRoles() };
@@ -29582,11 +32858,12 @@ export class AgentSession {
 				for (const [role, value] of Object.entries(roleOverrides)) {
 					if (role === "default") continue;
 					const canonical = this.#canonicalizeRuntimeRoleSelectors(role, value, finalRoles);
+					if (!util.isDeepStrictEqual(canonical, value)) claimedKeys.push(role);
 					published[role] = canonical;
 					finalRoles[role] = canonical;
 				}
 			}
-			this.settings.override("modelRoles", published);
+			publishRoleOverrideMap(this.settings, "modelRoles", published, claimedKeys);
 		}
 		this.markUserModelSelection();
 		this.#unavailableModelProfile = undefined;
@@ -29604,7 +32881,7 @@ export class AgentSession {
 		this.#pendingThinkingVisibilityControlSuccess = undefined;
 		this.#pendingThinkingVisibilityControlFailure = undefined;
 		this.#thinkingLevel = thinkingLevel;
-		this.agent.setThinkingLevel(toReasoningEffort(thinkingLevel));
+		this.#syncAgentThinking(thinkingLevel);
 		if (thinkingLevelChanged) {
 			const event: AgentSessionEvent = { type: "thinking_level_changed", thinkingLevel };
 			// Selection admission must not leak into subscriber continuations: a
@@ -29713,7 +32990,7 @@ export class AgentSession {
 			this.#setModelAuthoritatively(model, "startup-override");
 			committed = true;
 			const requestedLevel = thinkingLevel === ThinkingLevel.Inherit ? undefined : thinkingLevel;
-			const effectiveLevel = requestedLevel ?? model.thinking?.defaultLevel ?? this.thinkingLevel;
+			const effectiveLevel = requestedLevel ?? getModelDefaultThinkingLevel(model) ?? this.thinkingLevel;
 			if (effectiveLevel !== undefined) {
 				this.#applyThinkingLevel(effectiveLevel, false, false, undefined, false);
 			}
@@ -29808,7 +33085,7 @@ export class AgentSession {
 					return {
 						effectiveLevel:
 							resolvedLevel ??
-							resolveThinkingLevelForModel(model, model.thinking?.defaultLevel ?? this.thinkingLevel) ??
+							resolveThinkingLevelForModel(model, getModelDefaultThinkingLevel(model) ?? this.thinkingLevel) ??
 							ThinkingLevel.Off,
 					};
 				},
@@ -29843,6 +33120,9 @@ export class AgentSession {
 						? this.sessionManager.getModelProfileMaterializationKey()
 						: undefined;
 					const materializationSessionId = this.sessionManager.getSessionId();
+					const materializationTranscriptIdentity = modelProfileMaterializationTranscriptIdentity(
+						this.sessionManager.getSessionFile(),
+					);
 					const buildSelectionPatches = (current?: Readonly<Record<string, unknown>>) =>
 						this.#concreteDefaultModelSelectionPatches(
 							model,
@@ -29909,6 +33189,7 @@ export class AgentSession {
 											previousChain: materializationPreviousChain,
 											previousChainEntryId: materializationPreviousChainEntryId,
 											sessionId: materializationSessionId,
+											transcriptIdentity: materializationTranscriptIdentity,
 											writesChain: selectionEntries.configuredDefaultChain !== undefined,
 										})
 								: patches;
@@ -30013,10 +33294,12 @@ export class AgentSession {
 								for (const [role, selector] of requestedAssignments) {
 									if (role === "default") continue;
 									const target = GJC_MODEL_ASSIGNMENT_TARGETS[role];
-									this.settings.override(target.settingsPath, {
-										...(this.settings.getOverride(target.settingsPath) ?? {}),
-										[role]: selector,
-									});
+									publishRoleOverrideMap(
+										this.settings,
+										target.settingsPath,
+										{ ...(this.settings.getOverride(target.settingsPath) ?? {}), [role]: selector },
+										[role],
+									);
 									this.markProfileRoleOverrideManual(target.settingsPath, role);
 								}
 								break;
@@ -30102,8 +33385,8 @@ export class AgentSession {
 		for (const role of roleOrder) {
 			const roleModelStr =
 				role === "default"
-					? (this.settings.getModelRole("default") ?? `${currentModel.provider}/${currentModel.id}`)
-					: this.settings.getModelRole(role);
+					? (this.#effectiveModelRoleValue("default") ?? `${currentModel.provider}/${currentModel.id}`)
+					: this.#effectiveModelRoleValue(role);
 			if (!roleModelStr) continue;
 
 			const resolved = resolveModelRoleValue(roleModelStr, availableModels, {
@@ -30127,6 +33410,33 @@ export class AgentSession {
 		return roleModels;
 	}
 
+	// Patterns have already been expanded once, just as in resolveModelRoleValue.
+	// Do not recursively interpret aliases inside an expanded role chain.
+	#matchesDiscoveryPattern(pattern: string, role: string, models: Model[]): boolean {
+		return !!parseModelPattern(
+			pattern,
+			models,
+			{ usageOrder: this.settings.getStorage()?.getModelUsageOrder() },
+			{
+				modelRegistry: this.#modelRegistry,
+				credentialSessionId: this.credentialSessionId,
+				...this.#persistedModelProfileAliasIntent(role),
+			},
+		).model;
+	}
+
+	#deferredDiscovery(selector: string): Promise<boolean> | undefined {
+		if (!this.#deferredModelProviders || this.#isDisposed || this.#sessionTransitionKind) return;
+		const provider = parseModelString(selector)?.provider;
+		if (!provider || !this.#deferredModelProviders.has(provider.toLowerCase())) return;
+		return refreshMissingQualifiedModelProviders(selector, this.#modelRegistry, this.credentialSessionId).catch(
+			() => {
+				logger.debug("Deferred role discovery failed", { provider });
+				return false;
+			},
+		);
+	}
+
 	/**
 	 * Cycle through configured role models in a fixed order.
 	 * Skips missing roles.
@@ -30137,6 +33447,48 @@ export class AgentSession {
 		roleOrder: readonly string[],
 		options?: { temporary?: boolean },
 	): Promise<RoleModelCycleResult | undefined> {
+		if (this.#deferredModelProviders && this.model && roleOrder.length > 1) {
+			const model = this.model;
+			const generation = this.#sessionTransitionGeneration;
+			const selection = this.getUserModelSelectionRevision();
+			const resolved = this.#getRoleModelCycleCandidates(roleOrder, undefined);
+			const last = this.sessionManager.getLastModelChangeRole();
+			const current =
+				resolved.find(entry => entry.role === last) ?? resolved.find(entry => modelsAreEqual(entry.model, model));
+			const start = current ? roleOrder.indexOf(current.role) : -1;
+			// Without a match the cycle treats the first distinct candidate as its starting point.
+			let baseline = current?.model;
+			// Stop at the next usable role; don't renew credentials for later roles or fallback tails.
+			for (let offset = 1; offset <= roleOrder.length; offset++) {
+				const role = roleOrder[(start + offset) % roleOrder.length]!;
+				if (role === current?.role) break;
+				for (const selector of resolveConfiguredModelPatterns(this.settings.getModelRole(role), this.settings)) {
+					const discovery = this.#deferredDiscovery(selector);
+					if (discovery) {
+						await discovery;
+						if (
+							this.#isDisposed ||
+							this.#sessionTransitionKind ||
+							this.#sessionTransitionGeneration !== generation ||
+							this.getUserModelSelectionRevision() !== selection
+						)
+							return undefined;
+					}
+					if (
+						this.#matchesDiscoveryPattern(
+							selector,
+							role,
+							this.#modelRegistry.getAvailable(this.credentialSessionId),
+						)
+					)
+						break;
+				}
+				const candidate = this.#getRoleModelCycleCandidates([role], undefined)[0];
+				if (!candidate) continue;
+				if (baseline && !modelsAreEqual(candidate.model, baseline)) break;
+				baseline = candidate.model;
+			}
+		}
 		const roleModels = this.#getRoleModelCycleCandidates(roleOrder, this.sessionId);
 		if (roleModels.length <= 1) return undefined;
 
@@ -30161,12 +33513,14 @@ export class AgentSession {
 		} else {
 			await this.setDefaultModelSelection(
 				next.model,
-				next.explicitThinkingLevel ? next.thinkingLevel : (next.model.thinking?.defaultLevel ?? this.thinkingLevel),
+				next.explicitThinkingLevel
+					? next.thinkingLevel
+					: (getModelDefaultThinkingLevel(next.model) ?? this.thinkingLevel),
 				{
 					roleCycle: {
 						role: next.role,
 						chain: normalizeModelSelectorValue(
-							this.settings.getModelRole(next.role) ?? `${next.model.provider}/${next.model.id}`,
+							this.#effectiveModelRoleValue(next.role) ?? `${next.model.provider}/${next.model.id}`,
 						),
 					},
 				},
@@ -30222,7 +33576,7 @@ export class AgentSession {
 		const nextIndex = direction === "forward" ? (currentIndex + 1) % len : (currentIndex - 1 + len) % len;
 		const nextModel = availableModels[nextIndex];
 
-		await this.setDefaultModelSelection(nextModel, nextModel.thinking?.defaultLevel ?? this.thinkingLevel);
+		await this.setDefaultModelSelection(nextModel, getModelDefaultThinkingLevel(nextModel) ?? this.thinkingLevel);
 
 		return { model: nextModel, thinkingLevel: this.thinkingLevel, isScoped: false };
 	}
@@ -30240,7 +33594,7 @@ export class AgentSession {
 
 	#getInheritedThinkingLevel(): ThinkingLevel | undefined {
 		if (this.settings.has("defaultThinkingLevel")) return this.settings.get("defaultThinkingLevel");
-		return this.model?.thinking?.defaultLevel ?? this.settings.get("defaultThinkingLevel");
+		return getModelDefaultThinkingLevel(this.model) ?? this.settings.get("defaultThinkingLevel");
 	}
 
 	/**
@@ -30256,6 +33610,11 @@ export class AgentSession {
 
 	setThinkingLevel(level: ThinkingLevel | undefined, persist: boolean = false): void {
 		this.#applyThinkingLevel(level, persist, false);
+	}
+
+	#syncAgentThinking(level: ThinkingLevel | undefined): void {
+		this.agent.setThinkingLevel(toReasoningEffort(level));
+		this.agent.disableReasoning = level === ThinkingLevel.Off;
 	}
 
 	/**
@@ -30282,7 +33641,7 @@ export class AgentSession {
 
 		this.#thinkingLevel = effectiveLevel;
 		onApplied?.(this.#thinkingLevelLiveMutationRevision);
-		this.agent.setThinkingLevel(toReasoningEffort(effectiveLevel));
+		this.#syncAgentThinking(effectiveLevel);
 		if (isChanging) this.#defaultModelSelectionMutationRevision++;
 
 		if (persist) {
@@ -30421,13 +33780,18 @@ export class AgentSession {
 	}
 
 	getThinkingScopeForControl(): "session" | "global config" {
-		const latest = this.sessionManager
-			.getBranch()
-			.toReversed()
-			.find(entry => entry.type === "thinking_level_change");
-		return latest && latest.thinkingLevel !== ThinkingLevel.Inherit && latest.operatorIntent === true
-			? "session"
-			: "global config";
+		const branch = this.sessionManager.getBranch();
+		for (let index = branch.length - 1; index >= 0; index -= 1) {
+			const entry = branch[index];
+			if (entry.type === "thinking_level_change") {
+				return entry.thinkingLevel !== ThinkingLevel.Inherit && entry.operatorIntent === true
+					? "session"
+					: "global config";
+			}
+			if (entry.type === "configured_model_chain" && hasEffectiveThinkingLevelChange([entry]))
+				return "global config";
+		}
+		return "global config";
 	}
 
 	getThinkingVisibility(): "visible" | "hidden" {
@@ -30795,15 +34159,15 @@ export class AgentSession {
 			...DEFAULT_PRUNE_CONFIG,
 			minimumSavings: overThreshold ? 0 : DEFAULT_PRUNE_CONFIG.minimumSavings,
 		});
-		const published = new Map<string, ToolOutputPruneEvictionHandle>();
+		const published = new Map<string, { handle: ToolOutputPruneEvictionHandle; rollback: () => Promise<boolean> }>();
 		// Fail closed when tool-output eviction is planned but no artifact store can be
 		// established: do not report a successful prune that skipped durable eviction.
 		if (!artifactManager && plan.digests.length > 0) {
 			return { prunedCount: 0, tokensSaved: 0, committed: false, failure: "artifact_persistence" };
 		}
 		const removePublishedArtifacts = async (): Promise<void> => {
-			for (const handle of published.values()) {
-				const removed = await artifactManager?.removeNamedBestEffort(`${handle.artifactId}.evicted.log`);
+			for (const { handle, rollback } of published.values()) {
+				const removed = await rollback();
 				if (removed === false) {
 					logger.warn("Failed to remove unpublished tool-output eviction artifact", {
 						artifactId: handle.artifactId,
@@ -30826,7 +34190,7 @@ export class AgentSession {
 				const captured = extractToolOutputText(entry.message as ToolResultMessage);
 				const outcome = await artifactManager.publishExactText(captured.text, { toolType: "evicted" });
 				if (outcome.outcome === "saved") {
-					published.set(digest.entryId, outcome.handle as ToolOutputPruneEvictionHandle);
+					published.set(digest.entryId, outcome);
 				} else {
 					logger.info("Tool-output eviction artifact unavailable; retaining original output", {
 						entryId: digest.entryId,
@@ -30858,7 +34222,7 @@ export class AgentSession {
 		const estimatedToolEntries = [...published.keys()];
 		const estimatedToolSavings = estimatedToolEntries.reduce((total, entryId) => {
 			const proposal = plan.replacements.find(candidate => candidate.entryId === entryId);
-			const handle = published.get(entryId);
+			const handle = published.get(entryId)?.handle;
 			if (!proposal || !handle) return total;
 			const entry = branchEntries.find(candidate => candidate.type === "message" && candidate.id === entryId);
 			if (entry?.type !== "message" || entry.message.role !== "toolResult") return total;
@@ -30944,7 +34308,7 @@ export class AgentSession {
 			>();
 			for (const digest of committedPlan.digests) {
 				const proposal = committedPlan.replacements.find(candidate => candidate.entryId === digest.entryId);
-				const handle = published.get(digest.entryId);
+				const handle = published.get(digest.entryId)?.handle;
 				const entry = branchEntries.find(
 					candidate => candidate.type === "message" && candidate.id === digest.entryId,
 				);
@@ -30968,12 +34332,12 @@ export class AgentSession {
 			);
 			for (const outcome of commitOutcomes) {
 				if (outcome.outcome !== "committed") {
-					const handle = published.get(outcome.entryId);
-					if (handle) {
-						const removed = await artifactManager?.removeNamedBestEffort(`${handle.artifactId}.evicted.log`);
+					const publication = published.get(outcome.entryId);
+					if (publication) {
+						const removed = await publication.rollback();
 						if (removed === false)
 							logger.warn("Failed to remove rejected tool-output eviction artifact", {
-								artifactId: handle.artifactId,
+								artifactId: publication.handle.artifactId,
 							});
 					}
 					published.delete(outcome.entryId);
@@ -30987,7 +34351,7 @@ export class AgentSession {
 			const reminderResult = pruneSupersededMaintenanceReminders(branchEntries);
 			const toolTokensSaved = [...committedIds].reduce((total, entryId) => {
 				const proposal = plan.replacements.find(candidate => candidate.entryId === entryId);
-				const handle = published.get(entryId);
+				const handle = published.get(entryId)?.handle;
 				const entry = branchEntries.find(candidate => candidate.type === "message" && candidate.id === entryId);
 				if (!proposal || !handle || !entry || entry.type !== "message" || entry.message.role !== "toolResult")
 					return total;
@@ -31278,6 +34642,22 @@ export class AgentSession {
 				const compactionStateSnapshot = await this.#compactionStateSnapshot({
 					trackWorkflowRecoveryProgress: true,
 				});
+				// The default summary is a new request on the active model: admit it like a prompt before
+				// the cut is prepared, since a rebind can change the context window that sizes the cut.
+				// A refused binding is held back while a `session_before_compact` hook may still supply a
+				// complete compaction, which sends nothing.
+				let admissionRefusal: ModelUnavailableError | undefined;
+				await this.#revalidateActiveModelBinding(compactionAbortController.signal).catch((error: unknown) => {
+					if (compactionAbortController.signal.aborted) throw new CompactionCancelledError();
+					if (
+						error instanceof ModelUnavailableError &&
+						this.#extensionRunner?.hasHandlers("session_before_compact")
+					) {
+						admissionRefusal = error;
+						return;
+					}
+					throw error;
+				});
 				if (!this.model) {
 					throw new Error("No model selected");
 				}
@@ -31346,6 +34726,10 @@ export class AgentSession {
 					details = compactionPrep.details;
 					preserveData = compactionPrep.preserveData;
 				} else {
+					if (admissionRefusal) {
+						if (compactionAbortController.signal.aborted) throw new CompactionCancelledError();
+						throw admissionRefusal;
+					}
 					// Generate compaction result. Only convert known abort-shaped
 					// rejections (AbortError raised while the abort signal is set,
 					// or an already-typed sentinel) into `CompactionCancelledError`
@@ -31604,37 +34988,46 @@ export class AgentSession {
 			if (handoffSignal.aborted) {
 				throw new Error("Handoff cancelled");
 			}
-
-			const model = this.#getMaintenanceModel();
-			if (!model) {
-				throw new Error("No model selected for handoff");
-			}
-			const apiKey = await this.#modelRegistry.getApiKey(model, this.credentialSessionId);
-			if (!apiKey) {
-				throw new Error(`No API key for ${model.provider}`);
-			}
-
-			const handoffText = await generateHandoff(
-				this.#withoutEphemeralCustomMessages(this.agent.state.messages),
-				model,
-				apiKey,
-				{
-					...this.#maintenanceProviderTransport(),
-					authCredentialType: this.#modelRegistry.getSessionCredentialType(
-						model.provider,
-						this.credentialSessionId,
+			// A handoff is a new request on the active model: admitted like a prompt,
+			// and revalidated again after credentials resolve before the provider dispatch.
+			const { model, apiKey, credentialSnapshot, releaseModelDispatch } =
+				await this.#resolveHandoffDispatch(handoffSignal);
+			let handoffText: string;
+			try {
+				const onProviderDispatch = createProviderSendFreshness(
+					this.#modelRegistry,
+					model,
+					this.credentialSessionId,
+					credentialSnapshot,
+					handoffSignal,
+				);
+				handoffText = await this.#withMaintenanceProviderLease(() =>
+					generateHandoff(
+						this.#withoutEphemeralCustomMessages(this.agent.state.messages),
+						model,
+						apiKey,
+						{
+							...this.#maintenanceProviderTransport(),
+							...(onProviderDispatch ? { onProviderDispatch } : {}),
+							authCredentialType: this.#modelRegistry.getSessionCredentialType(
+								model.provider,
+								this.credentialSessionId,
+							),
+							systemPrompt: this.#baseSystemPrompt,
+							tools: this.agent.state.tools,
+							customInstructions,
+							promptExtension: this.settings.get("compaction.handoffPromptExtension") || undefined,
+							convertToLlm: messages => this.#summaryConvertToLlm(messages),
+							initiatorOverride: "agent",
+							metadata: this.agent.metadataForProvider(model.provider),
+							telemetry: resolveTelemetry(this.agent.telemetry, this.sessionId),
+						},
+						handoffSignal,
 					),
-					systemPrompt: this.#baseSystemPrompt,
-					tools: this.agent.state.tools,
-					customInstructions,
-					promptExtension: this.settings.get("compaction.handoffPromptExtension") || undefined,
-					convertToLlm: messages => this.#summaryConvertToLlm(messages),
-					initiatorOverride: "agent",
-					metadata: this.agent.metadataForProvider(model.provider),
-					telemetry: resolveTelemetry(this.agent.telemetry, this.sessionId),
-				},
-				handoffSignal,
-			);
+				);
+			} finally {
+				releaseModelDispatch?.();
+			}
 
 			if (handoffSignal.aborted) {
 				throw new Error("Handoff cancelled");
@@ -31700,7 +35093,12 @@ export class AgentSession {
 				prepared = await this.sessionManager.prepareNewSession(
 					previousSessionFile ? { parentSession: previousSessionFile } : undefined,
 				);
-				if (model) this.sessionManager.appendPreparedModelChange(prepared, `${model.provider}/${model.id}`);
+				const successorModel = this.model ?? model;
+				if (successorModel)
+					this.sessionManager.appendPreparedModelChange(
+						prepared,
+						`${successorModel.provider}/${successorModel.id}`,
+					);
 				this.sessionManager.appendPreparedThinkingLevelChange(prepared, this.thinkingLevel);
 				this.sessionManager.appendPreparedServiceTierChange(prepared, this.serviceTier ?? null);
 				this.sessionManager.appendPreparedCustomMessageEntry(
@@ -31728,6 +35126,14 @@ export class AgentSession {
 					this.sessionManager.commitPreparedNewSession(prepared);
 					this.retireSessionAgentModelOverrides();
 				} else this.#commitPreparedSessionWithExactMcpBoundary(prepared);
+				// Default-model selection is not fenced by the handoff transition: a user
+				// can switch again while successor persistence/readiness awaits. Record
+				// the committed live model so the successor default matches the live
+				// session and resume consumers restore the latest selection.
+				const committedModel = this.model ?? model;
+				if (!modelsAreEqual(committedModel, successorModel)) {
+					this.sessionManager.appendModelChange(`${committedModel.provider}/${committedModel.id}`);
+				}
 				retiredSessionAgentModelRevision = this.#sessionAgentModelSelectionRevision;
 				this.#commitSessionTransition();
 				await exactRetirement?.commit();
@@ -31955,7 +35361,7 @@ export class AgentSession {
 		// The error shouldn't trigger another compaction since we already compacted.
 		// Example: opus fails -> switch to OpenAI code backend -> compact -> switch back to opus -> opus error
 		// is still in context but shouldn't trigger compaction again.
-		const compactionEntry = getLatestCompactionEntry(this.sessionManager.getBranch());
+		const compactionEntry = this.sessionManager.getLatestCompactionEntry();
 		const errorIsFromBeforeCompaction =
 			compactionEntry !== null && assistantMessage.timestamp < new Date(compactionEntry.timestamp).getTime();
 		// A successful empty stop with nonzero usage is not overflow evidence by usage
@@ -32234,6 +35640,7 @@ export class AgentSession {
 				continueAfterMaintenance: false,
 				deferHandoffMaintenance: false,
 				signal: maintenanceSignal,
+				suppressFailureWarning: true,
 			});
 			if (isAborted()) return result("aborted");
 			if (compactionStatus.kind === "compacted") return result("compacted", true);
@@ -32988,7 +36395,23 @@ export class AgentSession {
 	#setAgentModelWithReasoningContext(model: Model | undefined): void {
 		this.#cancelPendingSessionRecap();
 		this.#reasoningControlContextGeneration++;
+		const previousModel = this.model;
 		this.agent.setModel(model);
+		// Publish the model-scoped tool synchronously, including temporary overrides and rollbacks.
+		if (this.#videoToolChangesFor(model)) {
+			const tools = this.#toolNamesForModel(model)
+				.map(name => this.#toolRegistry.get(name))
+				.filter((tool): tool is AgentTool => !!tool);
+			this.#setGuardedAgentTools(tools);
+			this.#invalidateDiscoveryCaches();
+		}
+		const identityChanged =
+			previousModel === undefined
+				? model !== undefined
+				: model === undefined || !modelsAreEqual(previousModel, model);
+		if (identityChanged) {
+			this.#emit({ type: "model_changed", model: model ? `${model.provider}/${model.id}` : null });
+		}
 	}
 
 	#setModelWithProviderSessionReset(model: Model | undefined): void {
@@ -33101,6 +36524,9 @@ export class AgentSession {
 				return {
 					role: message.role,
 					content: this.#normalizeProviderReplayValue(message.content),
+					...(message.role === "user" && message.audioAttachments
+						? { audioAttachments: this.#normalizeProviderReplayValue(message.audioAttachments) }
+						: {}),
 					providerPayload: message.providerPayload,
 				};
 			case "assistant": {
@@ -33211,6 +36637,7 @@ export class AgentSession {
 						path: file.path,
 						content: file.content,
 						image: file.image,
+						...(file.audio ? { audio: this.#normalizeProviderReplayValue(file.audio) } : {}),
 					})),
 				};
 			default:
@@ -33318,7 +36745,7 @@ export class AgentSession {
 		if (thinkingLevelOverride !== undefined) {
 			return formatModelSelectorValue(modelKey, thinkingLevelOverride);
 		}
-		const existingRoleValue = this.settings.getModelRole(role);
+		const existingRoleValue = this.#effectiveModelRoleValue(role);
 		if (!existingRoleValue) return modelKey;
 
 		const thinkingLevel = extractExplicitThinkingSelector(existingRoleValue, this.settings);
@@ -33345,11 +36772,11 @@ export class AgentSession {
 		const target = GJC_MODEL_ASSIGNMENT_TARGETS[role as keyof typeof GJC_MODEL_ASSIGNMENT_TARGETS];
 		const roleModelStr =
 			target?.settingsPath === "task.agentModelOverrides"
-				? (this.#ownedSessionAgentModelSelections()[role] ?? this.settings.get("task.agentModelOverrides")[role])
+				? (this.#ownedSessionAgentModelSelections()[role] ?? this.#effectiveAgentModelOverrideValue(role))
 				: role === "default"
-					? (this.settings.getModelRole("default") ??
+					? (this.#effectiveModelRoleValue("default") ??
 						(currentModel ? `${currentModel.provider}/${currentModel.id}` : undefined))
-					: this.settings.getModelRole(role);
+					: this.#effectiveModelRoleValue(role);
 
 		if (!roleModelStr) {
 			return { model: undefined, thinkingLevel: undefined, explicitThinkingLevel: false, warning: undefined };
@@ -33415,7 +36842,7 @@ export class AgentSession {
 		const profileChain = role === "default" ? this.getConfiguredModelChainState("default") : undefined;
 		let roleModelValue: ModelSelectorValue | undefined;
 		let aliasIntent: { aliasIntent: "preset-equivalent" } | undefined;
-		if (profileChain?.origin === "profile-activation") {
+		if (profileChain?.origin === "profile-activation" && !this.#failedProfileModelRoleExclusions.has(role)) {
 			roleModelValue = profileChain.entries;
 			// Same alias intent #resolveRoleModelFull applies, so a profile's preset alias
 			// resolves to the same model here as everywhere else.
@@ -33424,11 +36851,11 @@ export class AgentSession {
 			const target = GJC_MODEL_ASSIGNMENT_TARGETS[role as keyof typeof GJC_MODEL_ASSIGNMENT_TARGETS];
 			roleModelValue =
 				target?.settingsPath === "task.agentModelOverrides"
-					? (this.#ownedSessionAgentModelSelections()[role] ?? this.settings.get("task.agentModelOverrides")[role])
+					? (this.#ownedSessionAgentModelSelections()[role] ?? this.#effectiveAgentModelOverrideValue(role))
 					: role === "default"
-						? (this.settings.getModelRole("default") ??
+						? (this.#effectiveModelRoleValue("default") ??
 							(currentModel ? `${currentModel.provider}/${currentModel.id}` : undefined))
-						: this.settings.getModelRole(role);
+						: this.#effectiveModelRoleValue(role);
 			aliasIntent = this.hasSessionAgentModelOverride(role)
 				? undefined
 				: this.#persistedModelProfileAliasIntent(role);
@@ -33516,7 +36943,11 @@ export class AgentSession {
 		retryAfterMs: number | undefined,
 		failedRowIds: Set<number>,
 		signal: AbortSignal,
-	): Promise<{ apiKey: string; credentialRowId: number } | undefined> {
+		confirmedWideBlockedRowIds?: Set<string>,
+	): Promise<
+		| { apiKey: string; credentialRowId: number; credentialSnapshot?: Required<ProviderSendCredentialSnapshot> }
+		| undefined
+	> {
 		if (candidate.provider !== this.model?.provider) return undefined;
 		if (this.#hasManagedFallbackCredentialPin(candidate.provider)) return undefined;
 		const authStorage = this.#modelRegistry.authStorage;
@@ -33545,6 +36976,9 @@ export class AgentSession {
 				rowId: failedRowId,
 				modelId: candidate.id,
 			});
+			if (authStorage.hasWideUsageLimitBackoff(candidate.provider, failedRowId)) {
+				confirmedWideBlockedRowIds?.add(`${candidate.provider}:${failedRowId}`);
+			}
 		}
 		const inventory = authStorage.listCredentialInventory(candidate.provider);
 		// A row's backoff can expire while compaction is in flight and move the
@@ -33561,10 +36995,15 @@ export class AgentSession {
 				continue;
 			}
 			let resolved: { apiKey: string | undefined; credentialRowId: number | undefined };
+			let credentialSnapshot: Required<ProviderSendCredentialSnapshot> | undefined;
 			try {
-				resolved = await this.#modelRegistry.getApiKeyWithCredentialRowId(candidate, this.credentialSessionId, {
-					credentialSelector: { kind: "id", value: String(peer.id) },
-				});
+				const resolution = await resolveProviderSendCredential(this.#modelRegistry, candidate, () =>
+					this.#modelRegistry.getApiKeyWithCredentialRowId(candidate, this.credentialSessionId, {
+						credentialSelector: { kind: "id", value: String(peer.id) },
+					}),
+				);
+				resolved = resolution.value;
+				credentialSnapshot = resolution.credentialSnapshot;
 			} catch (error) {
 				logger.warn("Failed to resolve stored credential while rotating auto-compaction", {
 					provider: candidate.provider,
@@ -33584,24 +37023,29 @@ export class AgentSession {
 					rowId: peer.id,
 					modelId: candidate.id,
 				});
+				if (authStorage.hasWideUsageLimitBackoff(candidate.provider, peer.id)) {
+					confirmedWideBlockedRowIds?.add(`${candidate.provider}:${peer.id}`);
+				}
 				continue;
 			}
 			if (authStorage.isCredentialAvailable(candidate.provider, peer.id, candidate.id)) {
-				return { apiKey: resolved.apiKey, credentialRowId: peer.id };
+				return { apiKey: resolved.apiKey, credentialRowId: peer.id, credentialSnapshot };
 			}
 		}
 		return undefined;
 	}
 
-	async #resolveCompactionCandidate(
+	async #resolveCompactionCandidateCredential(
 		candidate: Model,
-		previousCandidate: Model | undefined,
-		previousFailure: unknown,
-		/** Keys the previous candidate was called with; withheld by value from the substitution notice. */
-		previousCredentials: readonly string[] = [],
 		signal?: AbortSignal,
+		confirmedWideBlockedRowIds?: Set<string>,
 	): Promise<
-		| { apiKey: string; credentialRowId: number | undefined; authError?: undefined }
+		| {
+				apiKey: string;
+				credentialRowId: number | undefined;
+				authError?: undefined;
+				blockedBackoff?: { untilMs: number; usageLimit: boolean };
+		  }
 		| { apiKey: undefined; authError: Error }
 	> {
 		const authStorage = this.#modelRegistry.authStorage;
@@ -33617,6 +37061,7 @@ export class AgentSession {
 			resolved = await resolveCurrentSelection();
 			signal?.throwIfAborted();
 		}
+		let blockedBackoff: { untilMs: number; usageLimit: boolean } | undefined;
 		if (
 			resolved.credentialRowId !== undefined &&
 			!authStorage.isCredentialAvailable(candidate.provider, resolved.credentialRowId, candidate.id)
@@ -33676,14 +37121,81 @@ export class AgentSession {
 				resolved.credentialRowId !== undefined &&
 				!authStorage.isCredentialAvailable(candidate.provider, resolved.credentialRowId, candidate.id)
 			) {
-				return {
-					apiKey: undefined,
-					authError: new Error(`No available stored credential for ${candidate.provider}.`),
-				};
+				const status = authStorage.getCredentialBackoff(candidate.provider, resolved.credentialRowId, candidate.id);
+				const pinned = this.#hasManagedFallbackCredentialPin(candidate.provider);
+				// Available alternatives were already resolved above; only another blocked
+				// row that satisfies this candidate's constraints can remain selectable.
+				const hasOtherSelectableBlockedRow =
+					!pinned &&
+					authStorage
+						.listCredentialInventory(candidate.provider)
+						.some(
+							credential =>
+								credential.id !== resolved.credentialRowId &&
+								!credential.disabled &&
+								!authStorage.isCredentialAvailable(candidate.provider, credential.id, candidate.id) &&
+								this.#modelRegistry.isCredentialRowSelectableForModel(
+									candidate,
+									credential.id,
+									this.credentialSessionId,
+								),
+						);
+				const wideBlocked = authStorage.hasWideUsageLimitBackoff(candidate.provider, resolved.credentialRowId);
+				const wideBlockedKey = `${candidate.provider}:${resolved.credentialRowId}`;
+				const confirmedWideBlocked = wideBlocked && confirmedWideBlockedRowIds?.has(wideBlockedKey) === true;
+				if (
+					!pinned &&
+					!hasOtherSelectableBlockedRow &&
+					!confirmedWideBlocked &&
+					status?.usageLimit &&
+					resolved.apiKey !== undefined
+				) {
+					// Normal requests already fall back to this sole blocked account; let
+					// compaction try it once instead of refusing locally. A wide block that
+					// already failed in this candidate chain is not reopened for later models.
+					if (wideBlocked) confirmedWideBlockedRowIds?.add(wideBlockedKey);
+					blockedBackoff = status;
+				} else {
+					return {
+						apiKey: undefined,
+						authError: this.#buildCompactionBackoffError(candidate, resolved.credentialRowId),
+					};
+				}
 			}
 		}
 		const apiKey = resolved.apiKey;
 		if (!apiKey) return { apiKey: undefined, authError: this.#buildCompactionAuthError(candidate) };
+		signal?.throwIfAborted();
+		return {
+			apiKey,
+			credentialRowId: resolved.credentialRowId,
+			authError: undefined,
+			...(blockedBackoff ? { blockedBackoff } : {}),
+		};
+	}
+
+	async #resolveCompactionCandidate(
+		candidate: Model,
+		previousCandidate: Model | undefined,
+		previousFailure: unknown,
+		/** Keys the previous candidate was called with; withheld by value from the substitution notice. */
+		previousCredentials: readonly string[] = [],
+		signal?: AbortSignal,
+		confirmedWideBlockedRowIds?: Set<string>,
+	): Promise<
+		| {
+				apiKey: string;
+				credentialRowId: number | undefined;
+				authError?: undefined;
+				blockedBackoff?: { untilMs: number; usageLimit: boolean };
+				credentialSnapshot?: Required<ProviderSendCredentialSnapshot>;
+		  }
+		| { apiKey: undefined; authError: Error }
+	> {
+		const resolution = await resolveProviderSendCredential(this.#modelRegistry, candidate, () =>
+			this.#resolveCompactionCandidateCredential(candidate, signal, confirmedWideBlockedRowIds),
+		);
+		if (resolution.value.apiKey === undefined) return resolution.value;
 		signal?.throwIfAborted();
 		if (previousCandidate) {
 			await this.#emitCompactionModelSubstitution(
@@ -33692,7 +37204,7 @@ export class AgentSession {
 				this.#compactionFailureReason(previousFailure, previousCredentials),
 			);
 		}
-		return { apiKey, credentialRowId: resolved.credentialRowId, authError: undefined };
+		return { ...resolution.value, credentialSnapshot: resolution.credentialSnapshot };
 	}
 	#isCompactionAuthFailure(error: unknown): boolean {
 		if (!(error instanceof Error)) return false;
@@ -33706,6 +37218,18 @@ export class AgentSession {
 		return /auth_unavailable|no auth available/i.test(error.message);
 	}
 
+	#emptyCompactionCatalogError(model: Model, refusal?: ModelUnavailableError): Error {
+		if (!refusal) return this.#buildCompactionAuthError(model);
+		// An empty authenticated inventory alone does not mean the selection was removed.
+		// This second lookup chooses an error only; it never authorizes a provider call.
+		const registry = this.#modelRegistry;
+		if (registry.hasPendingSavedModelCommit() || registry.hasFailedSavedModelCommit()) return refusal;
+		const row = registry.getCredentialDiagnosticRow(model, this.credentialSessionId);
+		return row && sameModelConfiguration(this.#modelRegistry, model, row)
+			? this.#buildCompactionAuthError(model)
+			: refusal;
+	}
+
 	#buildCompactionAuthError(candidate?: Model): Error {
 		if (this.#requiredMaintenanceModel) {
 			return new Error(`Compaction requires active model ${this.#requiredMaintenanceModel} and usable credentials.`);
@@ -33716,9 +37240,74 @@ export class AgentSession {
 				"Compaction requires a model with usable credentials, but no authenticated compaction model is available.",
 			);
 		}
+		const hasConfiguredCredential = this.#modelRegistry.authStorage.hasAuth(currentModel.provider, undefined, {
+			owner: this.#modelRegistry.getAuthStorageOwner(),
+		});
+		const credentialHint = hasConfiguredCredential
+			? `Re-authenticate with /login ${currentModel.provider} or assign an authenticated fallback via modelRoles.default.`
+			: `No available stored credential for ${currentModel.provider}; run /login ${currentModel.provider} to add one, or switch models with /model and assign an authenticated fallback via modelRoles.default.`;
 		return new Error(
-			`Compaction requires usable credentials for ${currentModel.provider}/${currentModel.id}. ` +
-				`Configure ${currentModel.provider} credentials or assign an authenticated fallback via modelRoles.default.`,
+			`Compaction requires usable credentials for ${currentModel.provider}/${currentModel.id}. ${credentialHint}`,
+		);
+	}
+
+	/**
+	 * Explain a compaction credential pause with the recorded cause (usage limit
+	 * only when that is really what was recorded), its expiry in local time, and
+	 * concrete next actions.
+	 */
+	#buildCompactionBackoffError(
+		candidate: Model,
+		rowId?: number,
+		providerError?: string,
+		credentials: readonly string[] = [],
+	): Error {
+		const authStorage = this.#modelRegistry.authStorage;
+		const statuses: Array<{ untilMs: number; usageLimit: boolean }> = [];
+		const seen = new Set<number>();
+		const addRow = (id: number): void => {
+			if (seen.has(id)) return;
+			seen.add(id);
+			const status = authStorage.getCredentialBackoff(candidate.provider, id, candidate.id);
+			if (status) statuses.push(status);
+		};
+		const owner = this.#modelRegistry.getAuthStorageOwner();
+		const pinnedRowId =
+			authStorage.getSelectedOAuthCredentialRowId(candidate.provider, this.credentialSessionId, { owner }) ??
+			authStorage.getSelectedApiKeyCredentialRowId(candidate.provider, this.credentialSessionId, { owner });
+		if (pinnedRowId !== undefined) {
+			addRow(pinnedRowId);
+		} else {
+			const selectable = (id: number): boolean =>
+				this.#modelRegistry.isCredentialRowSelectableForModel(candidate, id, this.credentialSessionId);
+			if (rowId !== undefined && selectable(rowId)) addRow(rowId);
+			for (const row of authStorage.listCredentialInventory(candidate.provider)) {
+				if (!row.disabled && selectable(row.id)) addRow(row.id);
+			}
+		}
+		if (statuses.length === 0) {
+			return this.#buildCompactionAuthError(candidate);
+		}
+		const untilValues = statuses
+			.map(status => status.untilMs)
+			.filter((until): until is number => Number.isFinite(until));
+		const untilMs = untilValues.length > 0 ? Math.min(...untilValues) : undefined;
+		const usageLimit = statuses.every(status => status.usageLimit);
+		const untilText = untilMs !== undefined ? ` until ${formatLocalBackoffTime(untilMs)}` : "";
+		const waitText =
+			untilMs !== undefined
+				? usageLimit
+					? "Wait for the reset,"
+					: "Wait until then,"
+				: "Wait until the account is available again,";
+		const providerDetail = providerError ? sanitizeCompactionProviderError(providerError, credentials) : "";
+		const detail = providerDetail ? ` Provider error: ${providerDetail}` : "";
+		const hardPinned = authStorage.hasEffectiveCredentialSelector(candidate.provider, this.credentialSessionId);
+		const recovery = hardPinned
+			? "change the hard credential pin or switch models with /model."
+			: "switch to another account with /credential, or switch models with /model.";
+		return new Error(
+			`Auto-compaction paused: the ${candidate.provider} account ${usageLimit ? "reached its usage limit and is" : "is"} temporarily paused${untilText}. ${waitText} ${recovery}${detail}`,
 		);
 	}
 	/**
@@ -33734,6 +37323,22 @@ export class AgentSession {
 		const outcome = failure instanceof SummarizationRefusedError ? "also refused" : "is unavailable";
 		previousFailure.message += ` Fallback candidate ${candidate.provider}/${candidate.id} ${outcome}: ${failure.message}`;
 		return previousFailure;
+	}
+
+	/**
+	 * Run a maintenance one-shot call while deferring provider-session closes:
+	 * a model switch during the call retires the old state from the session map
+	 * (new turns get a fresh state) but leaves the in-flight WebSocket alive until
+	 * the maintenance call settles.
+	 */
+	async #withMaintenanceProviderLease<T>(run: () => Promise<T>): Promise<T> {
+		this.#activeMaintenanceProviderCalls++;
+		try {
+			return await run();
+		} finally {
+			this.#activeMaintenanceProviderCalls--;
+			if (this.#activeMaintenanceProviderCalls === 0) this.#flushDeferredProviderSessionCloses();
+		}
 	}
 
 	/**
@@ -33921,11 +37526,16 @@ export class AgentSession {
 		const sourceIdByMessage = new Map<AgentMessage, string>();
 		const sourceIdBySignature = new Map<string, string | null>();
 		const sourceIdByTimestamp = new Map<string, string | null>();
+		const sourceIdByContentSignature = new Map<string, string | null>();
 		const timestampKey = (message: AgentMessage): string | undefined => {
 			const timestamp = (message as { timestamp?: unknown }).timestamp;
 			return typeof timestamp === "number" && Number.isFinite(timestamp)
 				? `${message.role}:${timestamp}`
 				: undefined;
+		};
+		const contentKey = (message: AgentMessage): string | undefined => {
+			const content = (message as { content?: unknown }).content;
+			return content === undefined ? undefined : JSON.stringify({ role: message.role, content });
 		};
 		const messagesWithProvenance = messages.map(message => {
 			const entryId = messageEntryIds?.get(message) ?? getSessionMessageEntryId(message);
@@ -33933,6 +37543,11 @@ export class AgentSession {
 			if (key) {
 				const existing = sourceIdByTimestamp.get(key);
 				sourceIdByTimestamp.set(key, existing === undefined ? (entryId ?? null) : null);
+			}
+			const contentSignature = contentKey(message);
+			if (contentSignature) {
+				const existing = sourceIdByContentSignature.get(contentSignature);
+				sourceIdByContentSignature.set(contentSignature, existing === undefined ? (entryId ?? null) : null);
 			}
 			if (!entryId) return message;
 			sourceIdByMessage.set(message, entryId);
@@ -33963,22 +37578,71 @@ export class AgentSession {
 		const converted = await this.#convertToLlm(transformedMessages);
 		// Retained Codex history is serialized from these transformed messages, so a context
 		// handler that rewrote or redacted a kept user turn is what later replay restores.
-		const retainedSourceMessages = transformedMessages.filter(isUserAuthoredQueuedMessage);
+		const retainedSourceMessages: AgentMessage[] = [];
+		const retainedSourceIndices: number[] = [];
+		for (let index = 0; index < transformedMessages.length; index++) {
+			const message = transformedMessages[index];
+			if (!message || !isUserAuthoredQueuedMessage(message)) continue;
+			retainedSourceMessages.push(message);
+			retainedSourceIndices.push(index);
+		}
 		const retainedUserMessages = await this.#convertToLlm(retainedSourceMessages);
 		// Carry source entry identity with the transformed messages: object identity survives
 		// reordering (including the built-in no-op), carried symbols survive spread clones,
-		// unique content matches unchanged clones, and a unique source timestamp covers
-		// security-boundary deep clones (such as function hooks) that drop symbols.
-		// Ambiguous or rewritten turns omit provenance instead of guessing by position.
-		const retainedUserEntryIds = retainedSourceMessages.map(message => {
+		// and a unique source timestamp covers security-boundary deep clones (such as function
+		// hooks) that drop symbols. A role/content match is only used when the transformed turn
+		// still occupies its source slot and its content is unique, covering fresh clones that
+		// change only their timestamp without letting a rewritten turn borrow another turn's
+		// content match. Strong matches reserve their entry ids first, so two transformed turns
+		// can never share one source id; ambiguous, conflicting, or rewritten turns omit
+		// provenance instead of guessing by content or position alone.
+		const retainedUserEntryIds: Array<string | undefined> = retainedSourceMessages.map(() => undefined);
+		const reservedEntryIds = new Set<string>();
+		const contentFallbackIndices: number[] = [];
+		for (let index = 0; index < retainedSourceMessages.length; index++) {
+			const message = retainedSourceMessages[index];
+			if (!message) continue;
 			const direct = sourceIdByMessage.get(message) ?? carriedEntryIds.get(message);
-			if (direct) return direct;
+			if (direct) {
+				if (reservedEntryIds.has(direct)) continue;
+				reservedEntryIds.add(direct);
+				retainedUserEntryIds[index] = direct;
+				continue;
+			}
 			const signature = JSON.stringify(message);
 			const matched = sourceIdBySignature.get(signature);
-			if (matched !== undefined) return matched ?? undefined;
+			if (matched !== undefined) {
+				if (matched && !reservedEntryIds.has(matched)) {
+					reservedEntryIds.add(matched);
+					retainedUserEntryIds[index] = matched;
+				}
+				continue;
+			}
 			const key = timestampKey(message);
-			return key ? (sourceIdByTimestamp.get(key) ?? undefined) : undefined;
-		});
+			const matchedTimestamp = key ? sourceIdByTimestamp.get(key) : undefined;
+			if (matchedTimestamp !== undefined) {
+				if (matchedTimestamp && !reservedEntryIds.has(matchedTimestamp)) {
+					reservedEntryIds.add(matchedTimestamp);
+					retainedUserEntryIds[index] = matchedTimestamp;
+				}
+				continue;
+			}
+			contentFallbackIndices.push(index);
+		}
+		for (const index of contentFallbackIndices) {
+			const message = retainedSourceMessages[index];
+			if (!message) continue;
+			const transformedIndex = retainedSourceIndices[index];
+			const sourceMessage = transformedIndex === undefined ? undefined : messagesWithProvenance[transformedIndex];
+			if (!sourceMessage) continue;
+			const contentSignature = contentKey(message);
+			if (!contentSignature || contentSignature !== contentKey(sourceMessage)) continue;
+			const matchedContent = sourceIdByContentSignature.get(contentSignature);
+			if (!matchedContent || matchedContent !== sourceIdByMessage.get(sourceMessage)) continue;
+			if (reservedEntryIds.has(matchedContent)) continue;
+			reservedEntryIds.add(matchedContent);
+			retainedUserEntryIds[index] = matchedContent;
+		}
 		return {
 			context: {
 				systemPrompt: [...this.agent.state.systemPrompt],
@@ -34010,15 +37674,17 @@ export class AgentSession {
 		let previousCandidate: Model | undefined;
 		let previousFailure: unknown;
 		const attemptedCredentials: string[] = [];
+		const confirmedWideBlockedRowIds = new Set<string>();
 
 		for (const candidate of candidates) {
 			signal.throwIfAborted();
-			const { apiKey, authError } = await this.#resolveCompactionCandidate(
+			const resolved = await this.#resolveCompactionCandidate(
 				candidate,
 				previousCandidate,
 				previousFailure,
 				attemptedCredentials,
 				signal,
+				confirmedWideBlockedRowIds,
 			).catch((error: unknown) => {
 				// A lost hard pin rejects lookup rather than returning a missing key.
 				// Skip this candidate without trying another credential for it.
@@ -34037,31 +37703,68 @@ export class AgentSession {
 				throw error;
 			});
 			signal.throwIfAborted();
-			if (apiKey === undefined) {
+			if (resolved.apiKey === undefined) {
 				previousCandidate = candidate;
-				previousFailure = this.#mergeCompactionCandidateFailure(previousFailure, candidate, authError);
+				previousFailure = this.#mergeCompactionCandidateFailure(previousFailure, candidate, resolved.authError);
 				continue;
 			}
+			const apiKey = resolved.apiKey;
 
 			attemptedCredentials.push(apiKey);
+			const freshness = createProviderSendFreshness(
+				this.#modelRegistry,
+				candidate,
+				this.credentialSessionId,
+				resolved.credentialSnapshot,
+				signal,
+			);
+			const onProviderDispatch = composeProviderDispatchCallbacks(options?.onProviderDispatch, freshness);
 			try {
-				const liveProviderContext =
-					options?.buildProviderContext ?? this.#compactionProviderContextForCandidate(candidate);
-				return await compact(preparation, candidate, apiKey, customInstructions, signal, {
-					...options,
-					...this.#maintenanceProviderTransport(),
-					...this.#nativeCompactionRequestOptions(candidate),
-					...(liveProviderContext ? { buildProviderContext: liveProviderContext } : {}),
-					isUserAuthored: options?.isUserAuthored ?? isUserAuthoredQueuedMessage,
-					metadata: this.agent.metadataForProvider(candidate.provider),
-					convertToLlm: messages => this.#summaryConvertToLlm(messages),
-					telemetry,
-					authCredentialType: this.#modelRegistry.getSessionCredentialType(
-						candidate.provider,
-						this.credentialSessionId,
-					),
-				});
+				const releaseModelDispatch = this.#beginProviderDispatch(candidate);
+				try {
+					const liveProviderContext =
+						options?.buildProviderContext ?? this.#compactionProviderContextForCandidate(candidate);
+					const compacted = await this.#withMaintenanceProviderLease(() =>
+						compact(preparation, candidate, apiKey, customInstructions, signal, {
+							...options,
+							...this.#maintenanceProviderTransport(),
+							...this.#nativeCompactionRequestOptions(candidate),
+							...(liveProviderContext ? { buildProviderContext: liveProviderContext } : {}),
+							isUserAuthored: options?.isUserAuthored ?? isUserAuthoredQueuedMessage,
+							metadata: this.agent.metadataForProvider(candidate.provider),
+							convertToLlm: messages => this.#summaryConvertToLlm(messages),
+							telemetry,
+							authCredentialType: this.#modelRegistry.getSessionCredentialType(
+								candidate.provider,
+								this.credentialSessionId,
+							),
+							...(onProviderDispatch ? { onProviderDispatch } : {}),
+						}),
+					);
+					if (resolved.credentialRowId !== undefined) {
+						this.#modelRegistry.authStorage.recordRequestSuccess(
+							candidate.provider,
+							resolved.credentialRowId,
+							candidate.id,
+						);
+					}
+					return compacted;
+				} finally {
+					releaseModelDispatch?.();
+				}
 			} catch (error) {
+				if (isLocalDispatchRefusalError(error)) throw error;
+				const message = error instanceof Error ? error.message : String(error);
+				if (resolved.blockedBackoff && isUsageLimitError(message)) {
+					previousCandidate = candidate;
+					previousFailure = this.#mergeCompactionCandidateFailure(
+						previousFailure,
+						candidate,
+						this.#buildCompactionBackoffError(candidate, resolved.credentialRowId, message, attemptedCredentials),
+					);
+					signal.throwIfAborted();
+					continue;
+				}
 				if (error instanceof SummarizationRefusedError) {
 					// A refused summarization call is deterministic for this history, so
 					// retrying the same candidate only re-bills the context. Walk to the
@@ -34177,6 +37880,8 @@ export class AgentSession {
 			remoteInput?: boolean;
 			/** Suppress fresh-audit carry-forward for an unrelated incoming user root. */
 			suppressAuditContext?: boolean;
+			/** Mid-run failures reach the transcript as an assistant error; skip the duplicate warning. */
+			suppressFailureWarning?: boolean;
 		},
 	): Promise<AutoCompactionTerminalStatus> {
 		if (this.#isDisposed || this.#sessionAdmissionClosing) return Promise.resolve({ kind: "skipped" });
@@ -34201,6 +37906,8 @@ export class AgentSession {
 			remoteInput?: boolean;
 			/** Suppress fresh-audit carry-forward for an unrelated incoming user root. */
 			suppressAuditContext?: boolean;
+			/** Mid-run failures reach the transcript as an assistant error; skip the duplicate warning. */
+			suppressFailureWarning?: boolean;
 		},
 	): Promise<AutoCompactionTerminalStatus> {
 		const compactionSettings = this.settings.getGroup("compaction");
@@ -34360,6 +38067,20 @@ export class AgentSession {
 				}
 			}
 
+			// Auto-compaction's built-in summary is a new request on the active model: admit it
+			// before candidate selection so a replaced endpoint row is rebound, or refuse the
+			// stale row. A refusal is held back while a `session_before_compact` hook may still
+			// supply a complete compaction, which sends nothing.
+			let admissionRefusal: ModelUnavailableError | undefined;
+			try {
+				await this.#revalidateActiveModelBinding(autoCompactionSignal);
+			} catch (error) {
+				if (autoCompactionSignal.aborted) return await emitAborted();
+				if (error instanceof ModelUnavailableError) admissionRefusal = error;
+				else throw error;
+			}
+			if (autoCompactionSignal.aborted) return await emitAborted();
+
 			if (!this.model) {
 				await compactionStateSnapshotPromise;
 				throw new Error("No model selected");
@@ -34368,9 +38089,13 @@ export class AgentSession {
 			const availableModels = this.#modelRegistry.getAvailable(this.credentialSessionId);
 			// A session_before_compact hook can supply the compaction without a model
 			// call, so missing model credentials are only fatal without one.
-			if (availableModels.length === 0 && !hookServesMaintenance) {
+			const summaryRefusal =
+				availableModels.length === 0
+					? this.#emptyCompactionCatalogError(this.model, admissionRefusal)
+					: admissionRefusal;
+			if (summaryRefusal && availableModels.length === 0 && !hookServesMaintenance) {
 				await compactionStateSnapshotPromise;
-				throw this.#buildCompactionAuthError(this.model);
+				throw summaryRefusal;
 			}
 
 			if (autoCompactionSignal.aborted) return await emitAborted();
@@ -34533,9 +38258,10 @@ export class AgentSession {
 				details = compactionPrep.details;
 				preserveData = compactionPrep.preserveData;
 			} else {
-				// The hook was registered but did not supply a compaction, so the model
-				// path is now required and cannot proceed without usable credentials.
-				if (availableModels.length === 0) throw this.#buildCompactionAuthError(this.model);
+				if (summaryRefusal) {
+					if (autoCompactionSignal.aborted) return await emitAborted();
+					throw summaryRefusal;
+				}
 				// Agent-level providers refuse maintenance calls by contract, so they
 				// can only add a guaranteed refusal to the failure list — never spend a
 				// call on one while a text-model candidate exists. The pre-flight
@@ -34604,6 +38330,7 @@ export class AgentSession {
 				};
 				let previousCandidate: Model | undefined;
 				let previousFailure: unknown;
+				const confirmedWideBlockedRowIds = new Set<string>();
 
 				for (const candidate of candidates) {
 					const resolved = await this.#resolveCompactionCandidate(
@@ -34613,6 +38340,7 @@ export class AgentSession {
 						// Every previousFailure assignment in this loop records the same failure here.
 						candidateFailures.at(-1)?.credentials,
 						autoCompactionSignal,
+						confirmedWideBlockedRowIds,
 					);
 					if (resolved.apiKey === undefined) {
 						lastError = resolved.authError;
@@ -34623,6 +38351,8 @@ export class AgentSession {
 					}
 					let apiKey = resolved.apiKey;
 					let credentialRowId = resolved.credentialRowId;
+					let credentialSnapshot = resolved.credentialSnapshot;
+					const blockedBackoff = resolved.blockedBackoff;
 					// Every key this candidate was called with, withheld by value from its displayed failure.
 					const triedApiKeys = [apiKey];
 					const usageLimitedRowIds = new Set<number>();
@@ -34635,27 +38365,61 @@ export class AgentSession {
 						try {
 							if (autoCompactionSignal.aborted) return await emitAborted();
 
-							const liveProviderContext = this.#compactionProviderContextForCandidate(candidate);
-							compactResult = await compact(preparation, candidate, apiKey, undefined, autoCompactionSignal, {
-								...this.#maintenanceProviderTransport(),
-								...(liveProviderContext ? { buildProviderContext: liveProviderContext } : {}),
-								isUserAuthored: isUserAuthoredQueuedMessage,
-								promptOverride: compactionPrep.hookPrompt,
-								extraContext: compactionPrep.hookContext,
-								remoteInstructions: this.#baseSystemPrompt.join("\n\n"),
-								...this.#nativeCompactionRequestOptions(candidate),
-								metadata: this.agent.metadataForProvider(candidate.provider),
-								initiatorOverride: "agent",
-								convertToLlm: messages => this.#summaryConvertToLlm(messages),
-								telemetry,
-								authCredentialType: this.#modelRegistry.getSessionCredentialType(
-									candidate.provider,
+							const releaseModelDispatch = this.#beginProviderDispatch(candidate);
+							try {
+								const freshness = createProviderSendFreshness(
+									this.#modelRegistry,
+									candidate,
 									this.credentialSessionId,
-								),
-							});
+									credentialSnapshot,
+									autoCompactionSignal,
+								);
+								const onProviderDispatch = composeProviderDispatchCallbacks(freshness);
+								const liveProviderContext = this.#compactionProviderContextForCandidate(candidate);
+								compactResult = await this.#withMaintenanceProviderLease(() =>
+									compact(preparation, candidate, apiKey, undefined, autoCompactionSignal, {
+										...this.#maintenanceProviderTransport(),
+										...this.#nativeCompactionRequestOptions(candidate),
+										...(liveProviderContext ? { buildProviderContext: liveProviderContext } : {}),
+										isUserAuthored: isUserAuthoredQueuedMessage,
+										promptOverride: compactionPrep.hookPrompt,
+										extraContext: compactionPrep.hookContext,
+										remoteInstructions: this.#baseSystemPrompt.join("\n\n"),
+										metadata: this.agent.metadataForProvider(candidate.provider),
+										initiatorOverride: "agent",
+										convertToLlm: messages => this.#summaryConvertToLlm(messages),
+										telemetry,
+										authCredentialType: this.#modelRegistry.getSessionCredentialType(
+											candidate.provider,
+											this.credentialSessionId,
+										),
+										...(onProviderDispatch ? { onProviderDispatch } : {}),
+									}),
+								);
+							} finally {
+								releaseModelDispatch?.();
+							}
+							if (credentialRowId !== undefined) {
+								this.#modelRegistry.authStorage.recordRequestSuccess(
+									candidate.provider,
+									credentialRowId,
+									candidate.id,
+								);
+							}
 							break;
 						} catch (error) {
 							if (autoCompactionSignal.aborted) {
+								throw error;
+							}
+							if (isLocalDispatchRefusalError(error)) {
+								lastError = error;
+								recordCandidateFailure(
+									candidate,
+									(error as Error).message,
+									error,
+									"provider_error",
+									triedApiKeys,
+								);
 								throw error;
 							}
 
@@ -34669,6 +38433,45 @@ export class AgentSession {
 								break;
 							}
 							const retryAfterMs = this.#parseRetryAfterMsFromError(message);
+							if (blockedBackoff) {
+								if (isUsageLimitError(message)) {
+									await this.#rotateCompactionCredentialAfterUsageLimit(
+										candidate,
+										apiKey,
+										credentialRowId,
+										retryAfterMs,
+										usageLimitedRowIds,
+										autoCompactionSignal,
+										confirmedWideBlockedRowIds,
+									);
+									const authError = this.#buildCompactionBackoffError(candidate, credentialRowId, message, [
+										...candidateFailures.flatMap(failure => failure.credentials ?? []),
+										...triedApiKeys,
+									]);
+									lastError = authError;
+									previousCandidate = candidate;
+									previousFailure = authError;
+									recordCandidateFailure(
+										candidate,
+										authError.message,
+										error,
+										"auth_unavailable",
+										triedApiKeys,
+									);
+								} else {
+									lastError = error;
+									previousCandidate = candidate;
+									previousFailure = error;
+									recordCandidateFailure(
+										candidate,
+										message,
+										error,
+										this.#classifyCompactionCandidateFailure(candidate, message),
+										triedApiKeys,
+									);
+								}
+								break;
+							}
 							if (isUsageLimitError(message)) {
 								usageLimitedApiKeys.add(apiKey);
 								const rotatedCredential = await this.#rotateCompactionCredentialAfterUsageLimit(
@@ -34678,10 +38481,12 @@ export class AgentSession {
 									retryAfterMs,
 									usageLimitedRowIds,
 									autoCompactionSignal,
+									confirmedWideBlockedRowIds,
 								);
 								if (rotatedCredential !== undefined && !usageLimitedApiKeys.has(rotatedCredential.apiKey)) {
 									apiKey = rotatedCredential.apiKey;
 									credentialRowId = rotatedCredential.credentialRowId;
+									credentialSnapshot = rotatedCredential.credentialSnapshot;
 									triedApiKeys.push(apiKey);
 									logger.warn("Auto-compaction hit a usage limit, retrying on another credential", {
 										error: message,
@@ -34900,6 +38705,7 @@ export class AgentSession {
 				result: undefined,
 				aborted: false,
 				willRetry: false,
+				...(options?.suppressFailureWarning ? { suppressFailureWarning: true } : {}),
 				errorMessage:
 					reason === "overflow"
 						? `Context overflow recovery failed: ${errorMessage}`
@@ -35121,58 +38927,53 @@ export class AgentSession {
 		);
 	}
 
-	/**
-	 * Resolve an available, untried same-kind stored row for a managed fallback
-	 * request. With `rowId`, only that exact row is considered. Returns undefined
-	 * when no such row resolves to an authenticated key bound to this session.
-	 */
+	/** Prefer the selected row, considering untried peers only if it is unavailable. */
 	async #resolveManagedFallbackCredentialRow(
 		model: Model,
 		credentialKind: string,
-		rowId?: number,
-	): Promise<ResolvedApiKey | string | undefined> {
+		rowId: number,
+	): Promise<ResolvedApiKey | undefined> {
 		const authStorage = this.#modelRegistry.authStorage;
 		const storageProvider = resolveOAuthStorageProvider(model.provider);
 		const triedRows = this.#managedFallbackTriedRows(model, credentialKind);
 		const inventory = authStorage.listCredentialInventory(storageProvider);
-		for (const credential of inventory) {
+		const selected = inventory.find(row => row.id === rowId);
+		for (const credential of [selected, ...inventory.filter(row => row.id !== rowId)]) {
 			if (
-				(rowId !== undefined && credential.id !== rowId) ||
+				!credential ||
 				credential.provider !== storageProvider ||
 				credential.credentialKind !== credentialKind ||
-				(rowId === undefined && triedRows.has(credential.id)) ||
+				triedRows.has(credential.id) ||
 				credential.disabled
 			)
 				continue;
-			let apiKey: string | undefined;
-			let credentialRowId: number | undefined;
-			try {
-				({ apiKey, credentialRowId } = await this.#modelRegistry.getApiKeyWithCredentialRowId(
-					model,
-					this.credentialSessionId,
-					{ credentialSelector: { kind: "id", value: String(credential.id) } },
-				));
-			} catch (error) {
-				const currentCredential = inventory.find(row => row.id === credential.id);
-				if (!currentCredential?.disabled) throw error;
+			// A generation retry must repeat this selector, not consume another override or pick a peer.
+			let lookups = 0;
+			const { value, credentialSnapshot } = await resolveProviderSendCredential(this.#modelRegistry, model, () => {
+				lookups++;
+				return this.#modelRegistry.getApiKeyWithCredentialRowId(model, this.credentialSessionId, {
+					credentialSelector: { kind: "id", value: String(credential.id) },
+				});
+			});
+			const { apiKey, credentialRowId } = value;
+			if (!isAuthenticated(apiKey)) {
+				if (lookups > 1) return undefined;
 				continue;
 			}
-			const currentCredential = inventory.find(row => row.id === credential.id);
+			// Config overrides can leave the sticky pointer unchanged without using its row.
 			if (
-				isAuthenticated(apiKey) &&
-				authStorage.getSessionCredentialRowId(model.provider, this.credentialSessionId) === credential.id &&
-				authStorage.getSessionCredentialType(model.provider, this.credentialSessionId) === credentialKind &&
-				currentCredential &&
-				!currentCredential.disabled
+				credentialRowId !== credential.id ||
+				authStorage.getSessionCredentialRowId(model.provider, this.credentialSessionId) !== credential.id ||
+				authStorage.getSessionCredentialType(model.provider, this.credentialSessionId) !== credentialKind
 			)
-				// Attribute only when the row itself supplied the key; a runtime or
-				// config override returns early without moving the sticky pointer.
-				return credentialRowId === credential.id ? { apiKey, credentialId: credential.id } : apiKey;
+				return undefined;
+			return { apiKey, credentialId: credentialRowId, credentialGeneration: credentialSnapshot?.generation };
 		}
 		return undefined;
 	}
 
 	#isRetryableError(message: AssistantMessage): boolean {
+		if (message.stopReason === "error" && isLocalDispatchRefusalMessage(message)) return false;
 		if (isTerminalCodexProviderFailure(message)) return false;
 		if (this.#isTerminalProviderFirstEventTimeout(message)) return false;
 		if (message.errorMessage?.startsWith("Model fallback chain exhausted;")) return false;
@@ -35334,6 +39135,7 @@ export class AgentSession {
 	#classifyErrorForRetry(message: AssistantMessage): RetryErrorClassification {
 		if (message.errorMessage?.startsWith("Managed fallback retried the escaped non-ASCII")) return "terminal";
 		if (message.stopReason !== "error") return "none";
+		if (isLocalDispatchRefusalMessage(message)) return "terminal";
 		if (message.errorKind === "provider_safety_stop") return "terminal";
 		// A decode loop is deterministic for the submitted context: replaying the
 		// identical conversation re-trips the guard and re-bills the full context.
@@ -35348,6 +39150,8 @@ export class AgentSession {
 		// A 2xx body in the wrong protocol replays identically; its embedded body text
 		// (e.g. "HTTP 503") must not be reparsed as a transient failure.
 		if (message.errorCode === PROVIDER_PROTOCOL_MISMATCH_ERROR_CODE) return "terminal";
+		// Providers can report the same code; only a local admission refusal rules out fallback.
+		if (isLocalModelRefusal(message)) return "terminal";
 		if (message.errorKind === "local_snapshot_failure") return "local_snapshot";
 		if (message.errorKind === "local_buffer_overflow") return "local_buffer_overflow";
 		if (this.#isTypedFirstEventTimeout(message)) return "first_event_timeout";
@@ -35477,21 +39281,31 @@ export class AgentSession {
 	#managedFallbackPromptOptions(): {
 		fallbackManaged?: boolean;
 		contextOverflowManaged?: boolean;
+		beforeProviderRequest?: (model: Model) => (() => void) | undefined;
 		nextFallbackAttempt?: (model: Model) => FallbackAttemptToken;
+		onManagedAttemptRefused?: () => void;
 		onManagedAttemptAccepted?: () => void;
 		onManagedAttemptOutcome?: (
 			outcome: ManagedAttemptOutcome,
 		) => ManagedAttemptDecision | Promise<ManagedAttemptDecision>;
 	} {
 		const controller = this.#defaultFallbackChain();
-		if (controller.chain.entries.length < 2) return { contextOverflowManaged: true };
+		const beforeProviderRequest = (model: Model) => this.#beginProviderDispatch(model);
+		if (controller.chain.entries.length < 2) return { contextOverflowManaged: true, beforeProviderRequest };
 		return {
 			fallbackManaged: true,
 			contextOverflowManaged: true,
+			beforeProviderRequest,
 			nextFallbackAttempt: model => {
 				controller.onAttemptStarted();
 				this.#managedFallbackProviderAttemptCount++;
 				return beginAttempt(formatModelString(model), String(++this.#fallbackInvocationId));
+			},
+			onManagedAttemptRefused: () => {
+				controller.discardStartedAttempt();
+				if (controller === this.#defaultFallbackController && this.#managedFallbackProviderAttemptCount > 0) {
+					this.#managedFallbackProviderAttemptCount--;
+				}
 			},
 			onManagedAttemptAccepted: () => {
 				const acceptedSelector = controller.currentSelector();
@@ -35513,6 +39327,7 @@ export class AgentSession {
 		if (this.#defaultFallbackExhaustedLastTurn) {
 			this.#defaultFallbackExhaustedLastTurn = false;
 			controller.resetForNewTurn();
+			this.#clearPreservedProfileRequestFailures(controller);
 			if (controller.chain.entries.length > 1) await this.#advanceDefaultFallback(controller, "new_turn", 0);
 			return;
 		}
@@ -35524,6 +39339,7 @@ export class AgentSession {
 				this.#modelRegistry.isSelectorCircuitHalfOpen(head))
 		) {
 			controller.resetForNewTurn();
+			this.#clearPreservedProfileRequestFailures(controller);
 		}
 	}
 
@@ -35540,10 +39356,68 @@ export class AgentSession {
 		return explicitThinkingLevel ? resolvedThinkingLevel : this.thinkingLevel;
 	}
 
+	#recordPreservedProfileRequestFailure(controller: FallbackChainController, selector: string): void {
+		let failed = this.#preservedProfileRequestFailedSelectors.get(controller);
+		if (!failed) {
+			failed = new Set<string>();
+			this.#preservedProfileRequestFailedSelectors.set(controller, failed);
+		}
+		failed.add(selector);
+	}
+
+	#clearPreservedProfileRequestFailures(controller: FallbackChainController): void {
+		this.#preservedProfileRequestFailedSelectors.delete(controller);
+	}
+
+	/**
+	 * Number of preserved profile candidates ahead of appended Settings default
+	 * entries in a restored runtime fallback chain, or zero for any other chain.
+	 */
+	#preservedProfileFallbackCandidateCount(controller: FallbackChainController): number {
+		if (controller.chain.origin !== "runtime") return 0;
+		const configured = getSessionContextForInternalRead(this.sessionManager).configuredModelChains.default;
+		if (configured?.origin !== "profile-activation" || configured.entries.length === 0) return 0;
+		if (configured.identity !== controller.chain.identity) return 0;
+		if (controller.chain.entries.length <= configured.entries.length) return 0;
+		for (let index = 0; index < configured.entries.length; index += 1) {
+			if (controller.chain.entries[index] !== configured.entries[index]) return 0;
+		}
+		return configured.entries.length;
+	}
+
 	async #ensureDefaultFallbackResolution(): Promise<void> {
 		const controller = this.#defaultFallbackChain();
 		if (controller.chain.entries.length < 2) return;
-		const resolutionStart = controller.activeIndex;
+		const currentModelSelector = this.model ? formatModelString(this.model) : undefined;
+		const previousSelector =
+			(currentModelSelector
+				? controller.chain.entries.find(
+						entry => entry === currentModelSelector || entry.startsWith(`${currentModelSelector}:`),
+					)
+				: undefined) ?? controller.currentSelector();
+		const preservedCandidateCount = this.#preservedProfileFallbackCandidateCount(controller);
+		// Reconsider preserved profile candidates on each new turn while the
+		// runtime chain is positioned on the appended Settings default. Exclude
+		// candidates that failed an actual managed request; unavailable candidates
+		// remain eligible. Mapping the filtered indices back keeps the controller on
+		// the full runtime chain.
+		const reconsiderPreserved = preservedCandidateCount > 0 && controller.activeIndex >= preservedCandidateCount;
+		const failedPreserved = this.#preservedProfileRequestFailedSelectors.get(controller);
+		const eligiblePreservedIndices: number[] = [];
+		if (reconsiderPreserved) {
+			for (let index = 0; index < preservedCandidateCount; index += 1) {
+				const selector = controller.chain.entries[index];
+				if (selector !== undefined && !failedPreserved?.has(selector)) eligiblePreservedIndices.push(index);
+			}
+		}
+		const reconsidering = reconsiderPreserved && eligiblePreservedIndices.length > 0;
+		const resolutionStart = reconsidering ? 0 : controller.activeIndex;
+		const resolutionEntries = reconsidering
+			? [
+					...eligiblePreservedIndices.map(index => controller.chain.entries[index]!),
+					...controller.chain.entries.slice(preservedCandidateCount),
+				]
+			: controller.chain.entries.slice(resolutionStart);
 		const allowedModels = await resolveAllowedModels(
 			this.#modelRegistry,
 			this.settings,
@@ -35551,7 +39425,7 @@ export class AgentSession {
 			this.credentialSessionId,
 		);
 		const resolution = await resolveModelChainWithAuth(
-			controller.chain.entries.slice(resolutionStart),
+			resolutionEntries,
 			allowedModelChainRegistry(this.#modelRegistry, allowedModels),
 			this.settings,
 			this.credentialSessionId,
@@ -35563,18 +39437,25 @@ export class AgentSession {
 				...(this.#persistedModelProfileAliasIntent("default") ?? {}),
 			},
 		);
-		const activeIndex = resolutionStart + resolution.activeIndex;
+		const activeIndex = reconsidering
+			? resolution.activeIndex < eligiblePreservedIndices.length
+				? eligiblePreservedIndices[resolution.activeIndex]!
+				: preservedCandidateCount + (resolution.activeIndex - eligiblePreservedIndices.length)
+			: resolutionStart + resolution.activeIndex;
 		const thinkingLevel = this.#thinkingLevelForResolvedFallback(
 			resolution.explicitThinkingLevel,
 			resolution.thinkingLevel,
 		);
-		if (activeIndex > resolutionStart) {
-			this.seedDefaultFallbackResolution(activeIndex, [...controller.skips, ...resolution.skips]);
-		} else {
-			controller.seedResolution(activeIndex, [...controller.skips, ...resolution.skips]);
-		}
+		const skips =
+			reconsidering || (preservedCandidateCount > 0 && resolutionStart === 0)
+				? resolution.skips
+				: [...controller.skips, ...resolution.skips];
+		controller.seedResolution(activeIndex, skips);
 		if (!resolution.model) throw new Error(this.#fallbackExhaustionError(controller));
 		const model = resolution.model;
+		if ((!this.model || !modelsAreEqual(this.model, model)) && controller.currentSelector() !== previousSelector) {
+			this.#emitResolutionFallbackSwitch(controller, previousSelector);
+		}
 		const previousEditMode = this.#resolveActiveEditMode();
 		this.#setModelAuthoritatively(model, "restore");
 		this.setThinkingLevel(thinkingLevel);
@@ -35590,7 +39471,7 @@ export class AgentSession {
 		const configuredChain = getSessionContextForInternalRead(this.sessionManager).configuredModelChains.default;
 
 		const settingsEntries = normalizeModelSelectorValue(
-			this.settings.getModelRole("default") ?? (this.model ? formatModelString(this.model) : undefined),
+			this.#effectiveModelRoleValue("default") ?? (this.model ? formatModelString(this.model) : undefined),
 		);
 		const materializeSettingsChain =
 			configuredChain?.origin === "legacy_session" &&
@@ -35607,10 +39488,12 @@ export class AgentSession {
 			// Match it against the history just before each subsequent append, not just the root.
 			const keepSaved = this.settings.get("session.resumeModelBehavior") !== "useCurrentDefault";
 			const ownership = readDurableModelProfileOwnership(this.settings);
-			const transcriptIdentity = this.sessionManager.getModelProfileMaterializationTranscriptIdentity();
+			const transcriptIdentity = modelProfileMaterializationTranscriptIdentity(this.sessionManager.getSessionFile());
+			const legacyTranscriptIdentity = this.sessionManager.getModelProfileMaterializationTranscriptIdentity();
 			const validationKey = JSON.stringify([
 				this.sessionManager.getSessionId(),
 				transcriptIdentity ?? null,
+				legacyTranscriptIdentity ?? null,
 				this.sessionManager.getBranchGeneration(),
 				this.sessionManager.getModelProfileMaterializationHistoryRevision(),
 				materializationReceiptDigest.digest,
@@ -35635,6 +39518,7 @@ export class AgentSession {
 				const evidence = {
 					sessionId: this.sessionManager.getSessionId(),
 					transcriptIdentity,
+					legacyTranscriptIdentity,
 					persistedChain: configuredChain,
 					ownership,
 					receiptDigest: materializationReceiptDigest,
@@ -35668,11 +39552,13 @@ export class AgentSession {
 		) {
 			this.setConfiguredModelChain("default", settingsEntries, "modelRoles");
 		}
-		const chain: ConfiguredFallbackChain = useSettingsChain
-			? { role: "default", entries: settingsEntries, origin: "modelRoles", explicitHead: true }
-			: configuredChain
-				? { ...configuredChain, entries: [...configuredChain.entries] }
-				: { role: "default", entries: settingsEntries, origin: "session", explicitHead: true };
+		const defaultRoleExcluded = this.#failedProfileModelRoleExclusions.has("default");
+		const chain: ConfiguredFallbackChain =
+			useSettingsChain || defaultRoleExcluded
+				? { role: "default", entries: settingsEntries, origin: "modelRoles", explicitHead: true }
+				: configuredChain
+					? { ...configuredChain, entries: [...configuredChain.entries] }
+					: { role: "default", entries: settingsEntries, origin: "session", explicitHead: true };
 		const existing = this.#defaultFallbackController;
 		if (
 			existing &&
@@ -35850,6 +39736,7 @@ export class AgentSession {
 								await restoreOwnedTransition();
 								return;
 							}
+							if (fallbackFrom) this.#recordPreservedProfileRequestFailure(controller, fallbackFrom);
 							this.#emitFallbackSwitchEvent(
 								controller,
 								fallbackFrom,
@@ -36102,6 +39989,7 @@ export class AgentSession {
 		// disable the terminal-403 guard in `#markFailedCredential`.
 	): FallbackTrigger | undefined {
 		if (message.errorMessage?.startsWith("Managed fallback retried the escaped non-ASCII")) return undefined;
+		if (message.stopReason === "error" && isLocalDispatchRefusalMessage(message)) return undefined;
 		if (message.stopReason === "error" && message.errorKind === "provider_safety_stop") return undefined;
 		if (classifyContextOverflow(message, transportFailure, this.model?.contextWindow ?? 0)) return undefined;
 		const transport = classifyFallbackTrigger(transportFailure ?? { status: message.errorStatus });
@@ -36140,12 +40028,12 @@ export class AgentSession {
 			const previousEditMode = this.#resolveActiveEditMode();
 			this.#setModelAuthoritatively(previousModel, "fallback-switch");
 			this.#thinkingLevel = previousThinkingLevel;
-			this.agent.setThinkingLevel(toReasoningEffort(previousThinkingLevel));
+			this.#syncAgentThinking(previousThinkingLevel);
 			await this.#syncEditToolModeAfterModelChange(previousEditMode);
 		}
 		if (previousModel && this.model === previousModel && this.thinkingLevel !== previousThinkingLevel) {
 			this.#thinkingLevel = previousThinkingLevel;
-			this.agent.setThinkingLevel(toReasoningEffort(previousThinkingLevel));
+			this.#syncAgentThinking(previousThinkingLevel);
 		}
 	}
 
@@ -36195,13 +40083,14 @@ export class AgentSession {
 		this.#managedFallbackNextCredentialOverride = undefined;
 		this.#managedFallbackActiveCredentialRows.clear();
 		this.#managedFallbackCapturedCredential.clear();
-		const allowedModels = await resolveAllowedModels(
-			this.#modelRegistry,
-			this.settings,
-			{ usageOrder: this.settings.getStorage()?.getModelUsageOrder() },
-			this.credentialSessionId,
-		);
-		const chainResolutionRegistry = allowedModelChainRegistry(this.#modelRegistry, allowedModels);
+		const resolveCandidates = () =>
+			resolveAllowedModels(
+				this.#modelRegistry,
+				this.settings,
+				{ usageOrder: this.settings.getStorage()?.getModelUsageOrder() },
+				this.credentialSessionId,
+			);
+		let allowedModels = await resolveCandidates();
 		while (!controller.isExhausted()) {
 			const selector = controller.currentSelector();
 			if (!selector) return false;
@@ -36214,6 +40103,27 @@ export class AgentSession {
 			) {
 				controller.onResolutionSkip("circuit_open");
 				continue;
+			}
+			if (cancellationSignal.aborted || !transitionStillOwned()) return await rollbackCancelled();
+			if (this.#deferredModelProviders) {
+				// Keep the original controller selector for retry accounting. Only discovery
+				// needs its concrete providers, in order, up to the first allowed match.
+				const patterns = resolveConfiguredModelPatterns(selector, this.settings);
+				for (const pattern of patterns) {
+					const discovery = this.#deferredDiscovery(pattern);
+					if (discovery) {
+						const result = await awaitWithCancellation(discovery);
+						if (result.kind === "aborted" || !transitionStillOwned()) return await rollbackCancelled();
+						if (result.value) allowedModels = await resolveCandidates();
+						if (
+							cancellationSignal.aborted ||
+							!transitionStillOwned() ||
+							(abortEpoch !== undefined && this.#abortAdmissionEpoch !== abortEpoch)
+						)
+							return await rollbackCancelled();
+					}
+					if (patterns.length > 1 && this.#matchesDiscoveryPattern(pattern, "default", allowedModels)) break;
+				}
 			}
 			const profileAliasIntent = this.#persistedModelProfileAliasIntent("default");
 			const profileResolution = profileAliasIntent
@@ -36233,7 +40143,7 @@ export class AgentSession {
 						try {
 							const pendingResolution = resolveModelChainWithAuth(
 								[selector],
-								chainResolutionRegistry,
+								allowedModelChainRegistry(this.#modelRegistry, allowedModels),
 								this.settings,
 								this.credentialSessionId,
 								{
@@ -36397,7 +40307,7 @@ export class AgentSession {
 				this.model,
 				this.#thinkingLevelForResolvedFallback(resolved.explicitThinkingLevel, resolved.thinkingLevel),
 			);
-			this.agent.setThinkingLevel(toReasoningEffort(this.#thinkingLevel));
+			this.#syncAgentThinking(this.#thinkingLevel);
 			await this.#syncEditToolModeAfterModelChange(previousEditMode);
 			if (
 				cancellationSignal.aborted ||
@@ -36461,10 +40371,10 @@ export class AgentSession {
 		}
 	}
 
-	#emitResolutionFallbackSwitch(controller: FallbackChainController): void {
+	#emitResolutionFallbackSwitch(controller: FallbackChainController, previousSelector?: string): void {
 		if (controller.activeIndex <= 0) return;
 		const to = controller.currentSelector();
-		const from = controller.chain.entries[controller.activeIndex - 1];
+		const from = previousSelector ?? controller.chain.entries[controller.activeIndex - 1];
 		if (!from || !to || from === to) return;
 		const event: Extract<AgentSessionEvent, { type: "model_fallback_switched" }> = {
 			type: "model_fallback_switched",
@@ -36632,7 +40542,9 @@ export class AgentSession {
 				this.#trackManagedFallbackCredential(model, beforeKind, before);
 			const markResult = await authStorage.markUsageLimitReached(provider, credentialSessionId, {
 				// Account-model rejection retains default backoff, not response retry-after.
-				...(trigger.class === "credential" ? {} : { retryAfterMs: trigger.retryAfterMs }),
+				...(trigger.class === "credential"
+					? { cause: "credential_rejection" as const }
+					: { retryAfterMs: trigger.retryAfterMs }),
 				owner: this.#modelRegistry.getAuthStorageOwner(),
 				...(before === undefined ? {} : { rowId: before }),
 				modelId: model.id,
@@ -36737,6 +40649,9 @@ export class AgentSession {
 			this.settings.has("retry.maxRetries") ||
 			this.settings.has("retry.baseDelayMs") ||
 			this.settings.has("retry.maxDelayMs");
+		if (message.stopReason === "error" && isLocalDispatchRefusalMessage(message)) {
+			return managedOutcome ? { type: "terminal", terminal: { stopReason: "error", messages: [message] } } : false;
+		}
 		const classification = this.#classifyErrorForRetry(message);
 		const localSnapshot = classification === "local_snapshot";
 		const localBufferOverflow = classification === "local_buffer_overflow";
@@ -37167,6 +41082,7 @@ export class AgentSession {
 				this.emitNotice("error", errorMessage, "fallback");
 				this.#defaultFallbackExhaustedLastTurn = true;
 				controller.resetSticky();
+				this.#clearPreservedProfileRequestFailures(controller);
 				return managedOutcome ? this.#managedFallbackExhaustionDecision(message, errorMessage) : false;
 			}
 			if (classification === "first_event_timeout" || providerRetryMaxAttempts !== undefined) {
@@ -37269,6 +41185,7 @@ export class AgentSession {
 			}
 			if (retryCancelled()) {
 				controller.resetForNewTurn();
+				this.#clearPreservedProfileRequestFailures(controller);
 				return;
 			}
 			if (!advanced) {
@@ -37288,6 +41205,7 @@ export class AgentSession {
 				}
 				this.#defaultFallbackExhaustedLastTurn = true;
 				controller.resetSticky();
+				this.#clearPreservedProfileRequestFailures(controller);
 				this.#retryAttempt = 0;
 				this.#resolveRetry();
 				// The chain ran out without a retry: this turn is over, and a same-generation queued follow-up
@@ -37296,6 +41214,9 @@ export class AgentSession {
 				return;
 			}
 
+			if (managedFallback && failedSelector) {
+				this.#recordPreservedProfileRequestFailure(controller, failedSelector);
+			}
 			this.#retryAttempt = attemptsUsed;
 			if (!this.#retryPromise) {
 				const { promise, resolve } = Promise.withResolvers<void>();
@@ -37466,13 +41387,19 @@ export class AgentSession {
 	}
 
 	/**
-	 * Cancel in-progress retry.
+	 * Cancel an in-progress retry backoff. Returns whether a backoff controller was
+	 * still active. A managed continuation clears the controller before its
+	 * provider request starts; without a controller this leaves the retry gate
+	 * pending so callers can abort the live request or pending continuation.
 	 */
-	abortRetry(): void {
+	abortRetry(): boolean {
 		this.#retryNowRequested = false;
-		this.#retryAbortController?.abort();
+		const controller = this.#retryAbortController;
+		if (!controller) return false;
+		controller.abort();
 		// Note: #retryAttempt is reset in the catch block of #handleRetryableError
 		this.#resolveRetry();
+		return true;
 	}
 
 	/**
@@ -37535,6 +41462,7 @@ export class AgentSession {
 			signal?: AbortSignal;
 			resourceRunId?: string;
 			onPreflightAccepted?: () => void | Promise<void>;
+			onAttemptPreflight?: () => void;
 			onAccepted?: () => void | Promise<void>;
 		},
 	): Promise<void> {
@@ -37562,6 +41490,8 @@ export class AgentSession {
 					if (!preflightAccepted) {
 						await seam?.onPreflightAccepted?.();
 						if (seam?.signal?.aborted) throw promptPreflightCancelledError();
+						// Do not publish recap or workflow metadata for an edit that lost admission.
+						seam?.onAttemptPreflight?.();
 						preflightAccepted = true;
 						// Runs once after acceptance. A shared transaction may commit before a
 						// later cancellation; retain that durable record rather than retry it.
@@ -37569,6 +41499,8 @@ export class AgentSession {
 						if (acceptance !== undefined) await acceptance;
 						if (seam?.signal?.aborted) throw promptPreflightCancelledError();
 					}
+					seam?.onAttemptPreflight?.();
+					this.#assertActiveModelCurrent(messages);
 					await this.agent.prompt(messages, options);
 					this.#releaseDeferredAgentEndLease(predecessorAgentEnd);
 					return;
@@ -37797,11 +41729,15 @@ export class AgentSession {
 				sandboxRoot,
 				confineNetworkMode,
 				timeout: clampTimeout("bash") * 1000,
-				env: buildGjcRuntimeSessionEnv({
-					sessionFile: null,
-					sessionId,
-					cwd,
-				}),
+				env: {
+					...buildGjcRuntimeSessionEnv({
+						sessionFile: null,
+						sessionId,
+						cwd,
+						skipProjectSettings: this.#skipWorkflowProjectSettings(),
+					}),
+					GJC_CODING_AGENT_DIR: this.getSessionAgentDir(),
+				},
 				onMinimizedSave: originalText => saveAgentBashOriginalArtifact(publishArtifact, originalText),
 			});
 
@@ -37982,19 +41918,22 @@ export class AgentSession {
 				result = hookResult?.result;
 			}
 
-			result ??= await executePythonCommand(code, {
-				cwd,
-				sessionId: kernelSessionId,
-				kernelOwnerId,
-				kernelMode,
-				settings,
-				onChunk: onChunk
-					? chunk => {
-							if (ownsSession()) onChunk(chunk);
-						}
-					: undefined,
-				signal,
-			});
+			if (!result) {
+				const { executePython: executePythonCommand } = await import("../eval/py/executor");
+				result = await executePythonCommand(code, {
+					cwd,
+					sessionId: kernelSessionId,
+					kernelOwnerId,
+					kernelMode,
+					settings,
+					onChunk: onChunk
+						? chunk => {
+								if (ownsSession()) onChunk(chunk);
+							}
+						: undefined,
+					signal,
+				});
+			}
 			// Keep tracking the backend until it settles, but never publish its
 			// result into a successor session or expose stale completion output.
 			if (!ownsSession()) return cancelledResult();
@@ -38288,17 +42227,19 @@ export class AgentSession {
 		message: string;
 		awaitReply?: boolean;
 		signal?: AbortSignal;
-	}): Promise<{ replyText: string | null }> {
+		toolCallId?: string;
+	}): Promise<{ replyText: string | null; incomingObservationId: string; replyObservationId?: string }> {
 		this.#assertExternalSessionIngress();
 		const awaitReply = args.awaitReply !== false;
 		const incomingTimestamp = Date.now();
 		const incomingObservationId = crypto.randomUUID();
+		const toolCallDetails = args.toolCallId === undefined ? {} : { toolCallId: args.toolCallId };
 		const incomingRecord = {
 			role: "custom",
 			customType: "irc:incoming",
 			content: frameUntrustedIrcInbound(args.from, args.message),
 			display: true,
-			details: { observationId: incomingObservationId, from: args.from, message: args.message },
+			details: { observationId: incomingObservationId, from: args.from, message: args.message, ...toolCallDetails },
 			attribution: "agent",
 			timestamp: incomingTimestamp,
 		} satisfies CustomMessage;
@@ -38311,6 +42252,7 @@ export class AgentSession {
 				body: args.message,
 				kind: "message",
 				timestamp: incomingTimestamp,
+				...(args.toolCallId !== undefined ? { toolCallId: args.toolCallId } : {}),
 			});
 		};
 
@@ -38323,7 +42265,7 @@ export class AgentSession {
 				snapshotClearRootId: this.sessionManager.getContextClearRootId(),
 			});
 			announceIncoming();
-			return { replyText: null };
+			return { replyText: null, incomingObservationId };
 		}
 
 		const incomingPrompt = prompt.render(ircIncomingTemplate, {
@@ -38356,7 +42298,7 @@ export class AgentSession {
 				customType: "irc:autoreply",
 				content: `[IRC you → \`${args.from}\` (auto)]\n\n${replyText}`,
 				display: true,
-				details: { observationId: replyObservationId, to: args.from, reply: replyText },
+				details: { observationId: replyObservationId, to: args.from, reply: replyText, ...toolCallDetails },
 				attribution: "agent",
 				timestamp: Date.now(),
 			} satisfies CustomMessage;
@@ -38378,9 +42320,10 @@ export class AgentSession {
 				body: replyText,
 				kind: "reply",
 				timestamp: replyRecord.timestamp,
+				...(args.toolCallId !== undefined ? { toolCallId: args.toolCallId } : {}),
 			});
 
-			return { replyText };
+			return { replyText, incomingObservationId, replyObservationId };
 		} finally {
 			if (rosterClaim) this.#releaseIrcRosterClaim(rosterClaim.token, rosterClaim.epoch);
 		}
@@ -38399,6 +42342,7 @@ export class AgentSession {
 		body: string;
 		kind: "message" | "reply";
 		timestamp: number;
+		toolCallId?: string;
 	}): void {
 		const registry = this.#agentRegistry;
 		if (!registry) return;
@@ -38419,6 +42363,7 @@ export class AgentSession {
 				to: args.to,
 				body: args.body,
 				kind: args.kind,
+				...(args.toolCallId !== undefined ? { toolCallId: args.toolCallId } : {}),
 			},
 			attribution: "agent",
 			timestamp: args.timestamp,
@@ -38614,11 +42559,12 @@ export class AgentSession {
 		const existing = baseOptions.onProviderDispatch;
 		const observed: SimpleStreamOptions = {
 			...baseOptions,
-			onProviderDispatch: (dispatch: ProviderDispatch) => {
+			onProviderDispatch: async (dispatch: ProviderDispatch) => {
 				const callerCopy = existing ? copyProviderDispatch(dispatch) : undefined;
 				// The observation never throws; the caller's hook may, and that veto must propagate.
 				observation.onProviderDispatch(dispatch);
-				if (existing && callerCopy) existing(callerCopy);
+				if (existing && callerCopy) return await existing(callerCopy);
+				return undefined;
 			},
 		};
 		let stream: AssistantMessageEventStream;
@@ -38709,13 +42655,21 @@ export class AgentSession {
 		const prependMessagesValid = () => rosterClaimIsCurrent() && args.prependMessagesValid?.() !== false;
 		const rosterMessage = !callerOwnsRosterClaim && rosterClaimIsCurrent() ? rosterClaim?.message : undefined;
 		let sideAttempt: { scope: AttemptScope; dispose: () => void } | undefined;
+		let releaseProviderDispatch: (() => void) | undefined;
 		try {
 			const model = args.maintenanceCall ? this.#getMaintenanceModel() : this.model;
 			if (!model) throw new Error("No active model on session");
-			const apiKey = await this.#modelRegistry.getApiKey(model, this.credentialSessionId);
+			const admission = this.#assertCapturedModelAdmissible(model, args.signal, true);
+			if (admission) await admission;
+			const { value: initialApiKey } = await resolveProviderSendCredential(this.#modelRegistry, model, () =>
+				this.#modelRegistry.getApiKey(model, this.credentialSessionId),
+			);
+			args.signal?.throwIfAborted();
+			const postCredentialAdmission = this.#assertCapturedModelAdmissible(model, args.signal, true);
+			if (postCredentialAdmission) await postCredentialAdmission;
 			args.signal?.throwIfAborted();
 			this.#assertSessionAdmissionOpen();
-			if (!apiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
+			if (!initialApiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
 			sideAttempt = this.agent.mintSideAttemptScope();
 			const sideScope = sideAttempt.scope;
 			this.#attemptRecordStore.register(sideScope);
@@ -38724,17 +42678,104 @@ export class AgentSession {
 				? [...(rosterMessage ? [rosterMessage] : []), ...(args.prependMessages ?? [])]
 				: undefined;
 			let snapshot = this.#buildEphemeralSnapshot(args.promptText, prependMessages);
-			let llmMessages = await this.convertMessagesToLlm(snapshot.messages, args.signal, sideScope);
+			let sourceMessages = snapshot.messages.slice();
+			let prepared = await this.#transformMessagesToLlm(snapshot.messages, args.signal, sideScope);
+			let llmMessages = prepared.llmMessages;
 			// An abort releases the roster claim, so the revalidation below would
 			// otherwise rebuild the request for a call that has already settled.
 			args.signal?.throwIfAborted();
 			if (prependMessages && !prependMessagesValid()) {
 				snapshot = this.#buildEphemeralSnapshot(args.promptText);
-				llmMessages = await this.convertMessagesToLlm(snapshot.messages, args.signal, sideScope);
+				sourceMessages = snapshot.messages.slice();
+				prepared = await this.#transformMessagesToLlm(snapshot.messages, args.signal, sideScope);
+				llmMessages = prepared.llmMessages;
 			}
+			const transformedMessages = prepared.transformedMessages;
+			args.signal?.throwIfAborted();
+			this.#assertSessionAdmissionOpen();
+			if (typeof this.#modelRegistry.reserveModelDispatch === "function") {
+				releaseProviderDispatch = this.#modelRegistry.reserveModelDispatch();
+				if (!releaseProviderDispatch) {
+					throw new Error(
+						"Provider configuration changed or is being saved; retry this background request after the active request finishes.",
+					);
+				}
+			}
+			// Registry rebinding and freshness checks apply only to models this registry published.
+			// Caller-owned models are authoritative as supplied and may have no catalog row (or may
+			// share a provider/id with one while keeping custom endpoint and model settings).
+			const registry = this.#modelRegistry;
+			const owned = registry.isCatalogModel?.(model) === true;
+			const scope = this.credentialSessionId;
+			// Always resolve against the original selection, never a fuzzy match or a replacement alias.
+			const resolveCaptured = () => (owned ? currentCapturedModelRow(registry, model, scope) : model);
+			let effectiveModel = resolveCaptured();
+			if (!effectiveModel || effectiveModel.api !== model.api || (owned && !registry.isCatalogModel(effectiveModel)))
+				throw new ModelUnavailableError(model);
+			this.#assertChatRoleModel(effectiveModel);
+			if (owned && !util.isDeepStrictEqual(model.input, effectiveModel.input))
+				throw new ModelUnavailableError(model);
+			if (owned && !this.#contextWindowRebindFits(model, effectiveModel, transformedMessages, sourceMessages))
+				throw new ModelUnavailableError(model);
+			const generationBeforeCredential = owned ? registry.getCatalogGeneration() : undefined;
+			if (
+				!sameModelConfiguration(registry, model, effectiveModel) &&
+				!sameModelDispatchConfiguration(registry, model, effectiveModel)
+			) {
+				// A discovered row can be an old cache entry rebased onto the new endpoint. Do not
+				// queue discovery under a dispatch lease: a pending save may be waiting for us.
+				const verified = await registry.hasCurrentModelEvidence(effectiveModel, scope);
+				args.signal?.throwIfAborted();
+				this.#assertSessionAdmissionOpen();
+				if (!verified || registry.getCatalogGeneration() !== generationBeforeCredential)
+					throw new ModelUnavailableError(model);
+			}
+			const selectedModel = effectiveModel;
+			const { value: apiKey, credentialSnapshot } = await resolveProviderSendCredential(
+				registry,
+				selectedModel,
+				() => registry.getApiKey(selectedModel, scope),
+			);
+			args.signal?.throwIfAborted();
+			this.#assertSessionAdmissionOpen();
+			if (!apiKey) throw new Error(`No API key for ${effectiveModel.provider}/${effectiveModel.id}`);
+			const currentModel = resolveCaptured();
+			if (currentModel) this.#assertChatRoleModel(currentModel);
+			if (
+				!currentModel ||
+				this.credentialSessionId !== scope ||
+				!sameModelDispatchConfiguration(registry, effectiveModel, currentModel) ||
+				(owned && !util.isDeepStrictEqual(effectiveModel.input, currentModel.input)) ||
+				(owned && !util.isDeepStrictEqual(effectiveModel.headers, registry.getRequestHeaders(currentModel, apiKey)))
+			) {
+				throw new Error(
+					"Provider configuration changed while preparing this background request; retry the request.",
+				);
+			}
+			// The request-local copy below is not a published row, so the send fence tracks the row itself.
+			let catalogRow = effectiveModel;
+			if (!sameModelConfiguration(registry, effectiveModel, currentModel)) {
+				if (!this.#contextWindowRebindFits(effectiveModel, currentModel, transformedMessages, sourceMessages)) {
+					throw new ModelUnavailableError(model);
+				}
+				catalogRow = currentModel;
+				// Locally rebindable metadata changed while credentials resolved: re-prepare on the current
+				// row while keeping the request-local headers materialized for the resolved credential.
+				// The dispatch equality, exact row and header check above prove the destination did not
+				// change despite the catalog generation advancing for this metadata republication.
+				effectiveModel = {
+					...currentModel,
+					headers: registry.getRequestHeaders(currentModel, apiKey),
+				};
+			} else if (owned && registry.getCatalogGeneration() !== generationBeforeCredential) {
+				throw new Error(
+					"Provider configuration changed while preparing this background request; retry the request.",
+				);
+			}
+			// Keep effectiveModel: it carries the generated credential header bound to apiKey.
 			const context: Context = {
 				systemPrompt: this.systemPrompt,
-				messages: normalizeMessagesForProvider(llmMessages, model),
+				messages: normalizeMessagesForProvider(llmMessages, effectiveModel),
 				tools: [],
 			};
 			const ephemeralSessionId = crypto.randomUUID();
@@ -38744,31 +42785,41 @@ export class AgentSession {
 					sessionId: ephemeralSessionId,
 					metadata: buildSessionMetadata(
 						ephemeralSessionId,
-						model.provider,
+						effectiveModel.provider,
 						this.#modelRegistry.authStorage,
 						this.credentialSessionId,
-						model,
+						effectiveModel,
 						// Optional for the same reason as the main metadata resolver above.
 						this.#modelRegistry.getAuthStorageOwner?.(),
 					),
-					reasoning: toReasoningEffort(this.thinkingLevel),
+					...toReasoningOptions(this.thinkingLevel),
 					hideThinkingSummary: this.agent.hideThinkingSummary,
 					serviceTier: this.serviceTier,
 					signal: args.signal,
 					toolChoice: "none",
 					maintenanceCall: args.maintenanceCall,
 				},
-				model.provider,
+				effectiveModel.provider,
 				sideScope,
 			);
 			args.signal?.throwIfAborted();
 			let replyText = "";
 			this.#assertSessionAdmissionOpen();
 			let assistantMessage: AssistantMessage | undefined;
+			const freshness = createProviderSendFreshness(
+				this.#modelRegistry,
+				catalogRow,
+				this.credentialSessionId,
+				credentialSnapshot,
+				args.signal,
+				releaseProviderDispatch ? { heldDispatchLease: true } : undefined,
+			);
+			const onProviderDispatch = composeProviderDispatchCallbacks(options.onProviderDispatch, freshness);
+			const streamOptions = onProviderDispatch ? { ...options, onProviderDispatch } : options;
 			for await (const event of streamSimple(
-				model,
+				effectiveModel,
 				context,
-				withAcpWorkspace(model, options, this.sessionManager),
+				withAcpWorkspace(effectiveModel, streamOptions, this.sessionManager),
 			)) {
 				if (event.type === "text_delta") {
 					replyText += event.delta;
@@ -38777,6 +42828,9 @@ export class AgentSession {
 					assistantMessage = event.message;
 					break;
 				} else if (event.type === "error") {
+					if (isLocalDispatchRefusalMessage(event.error)) {
+						throw sessionDispatchError(event.error);
+					}
 					throw new Error(event.error.errorMessage || "Ephemeral turn failed");
 				}
 			}
@@ -38792,6 +42846,7 @@ export class AgentSession {
 			}
 			return { replyText: replyText.trim(), assistantMessage, snapshotClearRootId: snapshot.clearRootId };
 		} finally {
+			releaseProviderDispatch?.();
 			if (sideAttempt) {
 				sideAttempt.dispose();
 				this.#attemptRecordStore.retire(sideAttempt.scope);
@@ -38891,10 +42946,37 @@ export class AgentSession {
 		if (utf8ByteLength(args.turn.question) > BTW_MAX_QUESTION_UTF8_BYTES) {
 			throw new RangeError(`/btw questions are limited to ${BTW_MAX_QUESTION_UTF8_BYTES} UTF-8 bytes.`);
 		}
+		// A scope keeps the destination it opened with: only same-destination metadata is adopted, and any
+		// other superseded row is refused, never moved; reopen it.
+		let activeModel = model;
+		const adoptLocalMetadata = (): Model => {
+			const resolved = this.#localMetadataRebindRow(activeModel);
+			if (!resolved) throw new ModelUnavailableError(model);
+			if (resolved !== activeModel) {
+				activeModel = resolved;
+				if (scope.model !== resolved) {
+					scope.model = resolved;
+					this.#btwPrefixScopes.delete(scope);
+					scope.thinkingLevel = resolveThinkingLevelForModel(resolved, scope.thinkingLevel) ?? scope.thinkingLevel;
+				}
+			}
+			return activeModel;
+		};
+		const admission = this.#assertCapturedModelAdmissible(model, args.signal, true);
+		if (admission) await admission;
+		adoptLocalMetadata();
 		// Retain the real lookup, not an abort race that loses its settlement owner.
-		const apiKey = await this.#modelRegistry.getApiKey(model, credentialSessionId);
+		const { value: apiKey, credentialSnapshot } = await resolveProviderSendCredential(
+			this.#modelRegistry,
+			activeModel,
+			() => this.#modelRegistry.getApiKey(activeModel, credentialSessionId),
+		);
 		args.signal?.throwIfAborted();
-		if (!apiKey) throw new Error(`No API key for ${model.provider}/${model.id}`);
+		const postCredentialAdmission = this.#assertCapturedModelAdmissible(activeModel, args.signal, true);
+		if (postCredentialAdmission) await postCredentialAdmission;
+		args.signal?.throwIfAborted();
+		adoptLocalMetadata();
+		if (!apiKey) throw new Error(`No API key for ${activeModel.provider}/${activeModel.id}`);
 		if (scope.systemPrompt.length === 0) {
 			this.#btwPrefixScopes.delete(scope);
 			throw new Error("The /btw conversation scope was scrubbed.");
@@ -38904,6 +42986,10 @@ export class AgentSession {
 		if (args.onProviderCredential) await args.onProviderCredential(apiKey);
 		// Binding can fail, abort, or reenter retirement. None admits a late provider.
 		args.signal?.throwIfAborted();
+		const postCredentialBindingAdmission = this.#assertCapturedModelAdmissible(activeModel, args.signal, true);
+		if (postCredentialBindingAdmission) await postCredentialBindingAdmission;
+		args.signal?.throwIfAborted();
+		adoptLocalMetadata();
 		if (scope.systemPrompt.length === 0) {
 			this.#btwPrefixScopes.delete(scope);
 			throw new Error("The /btw conversation scope was scrubbed.");
@@ -38918,7 +43004,11 @@ export class AgentSession {
 		// Side-owned provider state: never the main session's map, closed and cleared when the turn settles.
 		const providerSessionState = new Map<string, ProviderSessionState>();
 		// Every provider attempt (prefix and projected) keeps its real next() owner for the settlement join.
-		const attempts: { iterator: AsyncIterator<AssistantMessageEvent>; consumption: Promise<BtwAttemptEnd> }[] = [];
+		const attempts: {
+			iterator: AsyncIterator<AssistantMessageEvent>;
+			consumption: Promise<BtwAttemptEnd>;
+			releaseProviderDispatch?: () => void;
+		}[] = [];
 		const contexts: Context[] = [];
 		let replyText = "";
 		let completed = false;
@@ -38967,18 +43057,39 @@ export class AgentSession {
 					if (!replyText) appendText(btwFinalText(event.message));
 					return { kind: "done" };
 				} else if (event.type === "error") {
-					return { kind: "failed", message: event.error.errorMessage || "Ephemeral turn failed" };
+					return { kind: "failed", error: event.error };
 				}
 			}
 			return { kind: "incomplete" };
 		};
 		const runAttempt = (context: Context, options: SimpleStreamOptions): Promise<BtwAttemptEnd> => {
 			requestSignal.throwIfAborted();
-			const scoped = withAcpWorkspace(scope.model, options, this.sessionManager);
-			const iterator = streamSimple(scope.model, context, scoped)[Symbol.asyncIterator]();
-			const consumption = consume(iterator);
-			attempts.push({ iterator, consumption });
-			return awaitEphemeralAbort(consumption, requestSignal);
+			// Hold the registry dispatch lease from admission through adapter setup and the actual
+			// request attempt. The optional onProviderDispatch callback is not invoked by every
+			// supported adapter, so it cannot be the only boundary guarding a superseded endpoint.
+			const releaseProviderDispatch = this.#beginProviderDispatch(activeModel);
+			try {
+				const freshness = createProviderSendFreshness(
+					this.#modelRegistry,
+					activeModel,
+					credentialSessionId,
+					credentialSnapshot,
+					requestSignal,
+				);
+				const onProviderDispatch = composeProviderDispatchCallbacks(options.onProviderDispatch, freshness);
+				const scoped = withAcpWorkspace(
+					scope.model,
+					onProviderDispatch ? { ...options, onProviderDispatch } : options,
+					this.sessionManager,
+				);
+				const iterator = streamSimple(scope.model, context, scoped)[Symbol.asyncIterator]();
+				const consumption = consume(iterator);
+				attempts.push({ iterator, consumption, releaseProviderDispatch });
+				return awaitEphemeralAbort(consumption, requestSignal);
+			} catch (error) {
+				releaseProviderDispatch?.();
+				throw error;
+			}
 		};
 		const runProjected = async (): Promise<void> => {
 			requestSignal.throwIfAborted();
@@ -39000,7 +43111,7 @@ export class AgentSession {
 				apiKey,
 				sessionId: scope.sideSessionId,
 				providerSessionId: scope.sideSessionId,
-				reasoning: toReasoningEffort(scope.thinkingLevel),
+				...toReasoningOptions(scope.thinkingLevel),
 				hideThinkingSummary: scope.hideThinkingSummary,
 				serviceTier: scope.serviceTier,
 				signal: requestSignal,
@@ -39009,10 +43120,14 @@ export class AgentSession {
 				streamMaxRetries: 0,
 				streamFirstEventTimeoutMs: 0,
 				attemptScope: sideAttempt.scope,
+				onProviderDispatch: () => this.#assertCapturedModelCurrent(activeModel),
 			};
 			const end = await runAttempt(context, options);
 			requestSignal.throwIfAborted();
-			if (end.kind === "failed") throw new Error(end.message);
+			if (end.kind === "failed") {
+				if (isLocalDispatchRefusalMessage(end.error)) throw sessionDispatchError(end.error);
+				throw new Error(end.error.errorMessage || "Ephemeral turn failed");
+			}
 			if (end.kind !== "done") throw new Error("Ephemeral turn ended without a final message");
 		};
 		// Returns true when the prefix-preserving request produced the answer; false means no text was
@@ -39057,6 +43172,7 @@ export class AgentSession {
 				attemptScope: sideAttempt.scope,
 				providerSessionState,
 				onProviderDispatch: dispatch => {
+					this.#assertCapturedModelCurrent(activeModel);
 					candidate.validateDispatch(dispatch);
 					logger.debug("BTW prefix dispatch accepted");
 				},
@@ -39066,13 +43182,16 @@ export class AgentSession {
 				end = await runAttempt(context, options);
 			} catch (error) {
 				// Caller cancellation, timeouts and partial output keep the original error contract.
-				if (requestSignal.aborted || replyText.trim()) throw error;
+				if (requestSignal.aborted || replyText.trim() || isModelUnavailableDispatchRefusal(error)) throw error;
 				logger.debug("BTW prefix fallback", { reason: candidate.rejectionReason() ?? "provider_failure" });
 				return false;
 			}
 			requestSignal.throwIfAborted();
+			if (end.kind === "failed" && isLocalModelRefusal(end.error)) {
+				throw sessionDispatchError(end.error);
+			}
 			if (replyText.trim()) {
-				if (end.kind === "failed") throw new Error(end.message);
+				if (end.kind === "failed") throw new Error(end.error.errorMessage || "Ephemeral turn failed");
 				if (end.kind === "incomplete") throw new Error("Ephemeral turn ended without a final message");
 				return true;
 			}
@@ -39109,25 +43228,30 @@ export class AgentSession {
 			if (scope.systemPrompt.length === 0) this.#btwPrefixScopes.delete(scope);
 			// Retain next() and return() separately from their bounded public join. Attempt authority and the
 			// side provider state are retired only when every attempt's real iterator work settles.
-			const consumptions = attempts.map(attempt => attempt.consumption);
-			const returns = attempts.map(attempt => Promise.resolve().then(() => attempt.iterator.return?.()));
-			const cleanup = Promise.all([Promise.allSettled(consumptions), Promise.allSettled(returns)]).then(
-				([, results]) => {
-					try {
-						const failures = results.flatMap(result => (result.status === "rejected" ? [result.reason] : []));
-						if (failures.length > 0) {
-							throw new BtwTurnCleanupError(
-								"The /btw provider iterator could not be closed; effects are unknown.",
-								{ cause: failures.length === 1 ? failures[0] : new AggregateError(failures) },
-							);
-						}
-					} finally {
-						this.#closeProviderSessionMap(providerSessionState, "/btw");
-						sideAttempt.dispose();
-						this.#attemptRecordStore.retire(sideAttempt.scope);
+			const attemptSettlements = attempts.map(attempt => {
+				const returned = Promise.resolve().then(() => attempt.iterator.return?.());
+				return Promise.allSettled([attempt.consumption, returned]).finally(() => {
+					attempt.releaseProviderDispatch?.();
+				});
+			});
+			const cleanup = Promise.all(attemptSettlements).then(settledAttempts => {
+				try {
+					const failures = settledAttempts.flatMap(settled => {
+						const returned = settled[1];
+						return returned.status === "rejected" ? [returned.reason] : [];
+					});
+					if (failures.length > 0) {
+						throw new BtwTurnCleanupError(
+							"The /btw provider iterator could not be closed; effects are unknown.",
+							{ cause: failures.length === 1 ? failures[0] : new AggregateError(failures) },
+						);
 					}
-				},
-			);
+				} finally {
+					this.#closeProviderSessionMap(providerSessionState, "/btw");
+					sideAttempt.dispose();
+					this.#attemptRecordStore.retire(sideAttempt.scope);
+				}
+			});
 			this.#retainBtwTurn(cleanup, true);
 			await awaitBtwSettlement(cleanup);
 		}
@@ -39487,18 +43611,34 @@ export class AgentSession {
 			const previousScheduledHiddenNextTurnGeneration = this.#scheduledHiddenNextTurnGeneration;
 			const previousModel = this.model;
 			const previousDefaultFallbackRuntimeState = this.getDefaultFallbackRuntimeState();
+			const previousSessionLocalModelSelection = this.#sessionLocalModelSelection;
 			const previousThinkingLevel = this.#thinkingLevel;
 			const previousActiveModelProfile = this.#activeModelProfile;
 			const previousModelRolesOverride = structuredClone(this.settings.getOverride("modelRoles"));
 			const previousAgentModelOverridesOverride = structuredClone(
 				this.settings.getOverride("task.agentModelOverrides"),
 			);
+			const previousModelRolesOverrideRevision = this.settings.getOverrideRevision("modelRoles");
+			const previousAgentModelOverridesOverrideRevision =
+				this.settings.getOverrideRevision("task.agentModelOverrides");
+			const previousModelRoleEntryRevisions = this.settings.getOverrideEntryRevisions("modelRoles");
+			const previousAgentModelOverrideEntryRevisions =
+				this.settings.getOverrideEntryRevisions("task.agentModelOverrides");
 			const previousActiveProfileInstalledRoles = new Map(this.#activeProfileInstalledRoles);
 			const previousActiveProfileInstalledAgentOverrides = new Map(this.#activeProfileInstalledAgentOverrides);
 			const previousActiveProfileInstalledRoleValues = new Map(this.#activeProfileInstalledRoleValues);
 			const previousActiveProfileInstalledAgentOverrideValues = new Map(
 				this.#activeProfileInstalledAgentOverrideValues,
 			);
+			const previousActiveProfileInstalledRoleEntryRevisions = new Map(
+				this.#activeProfileInstalledRoleEntryRevisions,
+			);
+			const previousActiveProfileInstalledAgentOverrideEntryRevisions = new Map(
+				this.#activeProfileInstalledAgentOverrideEntryRevisions,
+			);
+			const previousActiveProfileModelRolesOverrideRevision = this.#activeProfileModelRolesOverrideRevision;
+			const previousActiveProfileAgentModelOverridesOverrideRevision =
+				this.#activeProfileAgentModelOverridesOverrideRevision;
 			const previousActiveProfileActivationRoleWrites = { ...this.#activeProfileActivationRoleWrites };
 			const previousActiveProfileActivationDurableRoles = this.#activeProfileActivationDurableRoles
 				? structuredClone(this.#activeProfileActivationDurableRoles)
@@ -39508,6 +43648,7 @@ export class AgentSession {
 			const previousActiveProfileConfiguredAgentModelOverrides = new Set(
 				this.#activeProfileConfiguredAgentModelOverrides,
 			);
+			const previousActiveProfileProxyPolicyKey = this.#activeProfileProxyPolicyKey;
 			const previousPreProfileModel = this.#preProfileModel;
 			const previousServiceTier = this.agent.serviceTier;
 			const previousSelectedMCPToolNames = new Set(this.#selectedMCPToolNames);
@@ -39567,7 +43708,7 @@ export class AgentSession {
 			let recoveredDefaultChainMessage: string | undefined;
 			let recoveredThinkingLevel: ThinkingLevel | undefined;
 			let durableDefaultRecoveryError: string | undefined;
-			let pendingRecoveredDefaultChain: readonly string[] | undefined;
+			let pendingRecoveredDefaultChain: { entries: readonly string[]; model: Model<Api> } | undefined;
 			let transitionCleanupCommitted = false;
 			let sessionIdentityRekeyed = false;
 			let exactRetirement: PreparedExactMcpRetirement | undefined = conventionalRetirement;
@@ -39671,6 +43812,22 @@ export class AgentSession {
 				const liveProfileIdentity = previousActiveModelProfile
 					? resolveModelProfileName(previousActiveModelProfile, profileDefinitions)
 					: undefined;
+				const preservedSessionLocalDefaultChain = configuredDefaultChain?.preserveGlobalProfile === true;
+				const configuredDurableProfileLive =
+					configuredProfileIdentity !== undefined &&
+					profileDefinitions.has(configuredProfileIdentity) &&
+					liveProfileIdentity === configuredProfileIdentity;
+				// A role-only profile leaves no activation chain when a successor restores
+				// the Settings default. Retain its live bindings, not a history-only identity.
+				const liveProfileDefinition =
+					resumeModelBehavior === "keepSessionModel" &&
+					configuredDurableProfileLive &&
+					this.getActivatedModelProfile() === configuredProfileIdentity
+						? this.#modelRegistry.getModelProfile?.(configuredProfileIdentity)
+						: undefined;
+				const liveRoleOnlyProfile =
+					liveProfileDefinition !== undefined &&
+					normalizeModelSelectorValue(resolveProfileBindings(liveProfileDefinition).defaultSelector).length === 0;
 				let targetActiveModelProfile =
 					resumeModelBehavior === "useCurrentDefault"
 						? switchingToDifferentSession
@@ -39686,7 +43843,9 @@ export class AgentSession {
 								persistedProfileIdentity &&
 								profileDefinitions.has(persistedProfileIdentity)
 							? persistedProfileIdentity
-							: undefined;
+							: (preservedSessionLocalDefaultChain && configuredDurableProfileLive) || liveRoleOnlyProfile
+								? configuredProfileIdentity
+								: undefined;
 				// Keep a durable profile's existing runtime layer when the successor
 				// resolves to that same profile. A cross-file transition has no separate
 				// profile activation to reinstall its role and delegation bindings. Any
@@ -39703,7 +43862,7 @@ export class AgentSession {
 						preserveDefaultConfiguredChain: true,
 						force: true,
 					});
-				let settingsDefaultEntries = normalizeModelSelectorValue(this.settings.getModelRole("default"));
+				let settingsDefaultEntries = normalizeModelSelectorValue(this.#effectiveModelRoleValue("default"));
 				// Profile materialization commits durable ownership and role settings
 				// first, then appends the matching session chain. A crash in that window
 				// leaves the pre-materialization chain next to the already-committed
@@ -39712,14 +43871,19 @@ export class AgentSession {
 				// sessions preserve keepSessionModel.
 				const roleWrites = this.settings.getGlobal("modelProfile.roleWrites");
 				const materializationReceiptDigest = readDurableModelProfileMaterializationReceipt(roleWrites);
-				const transcriptIdentity = this.sessionManager.getModelProfileMaterializationTranscriptIdentity();
+				const materializationTranscriptIdentity = modelProfileMaterializationTranscriptIdentity(
+					this.sessionManager.getSessionFile(),
+				);
+				const materializationLegacyTranscriptIdentity =
+					this.sessionManager.getModelProfileMaterializationTranscriptIdentity();
 				const persistedChainEntryId =
 					materializationReceiptDigest !== undefined
 						? this.sessionManager.getModelProfileMaterializationKey()
 						: undefined;
 				let persistedChainIsStale = isInterruptedModelProfileMaterialization({
 					sessionId: this.sessionManager.getSessionId(),
-					transcriptIdentity,
+					transcriptIdentity: materializationTranscriptIdentity,
+					legacyTranscriptIdentity: materializationLegacyTranscriptIdentity,
 					persistedChain: configuredDefaultChain,
 					persistedChainEntryId,
 					ownership:
@@ -39734,7 +43898,8 @@ export class AgentSession {
 					settingsDefaultEntries = normalizeModelSelectorValue(this.settings.getModelRole("default"));
 					persistedChainIsStale = isInterruptedModelProfileMaterialization({
 						sessionId: this.sessionManager.getSessionId(),
-						transcriptIdentity,
+						transcriptIdentity: materializationTranscriptIdentity,
+						legacyTranscriptIdentity: materializationLegacyTranscriptIdentity,
 						persistedChain: configuredDefaultChain,
 						persistedChainEntryId,
 						ownership:
@@ -39762,6 +43927,10 @@ export class AgentSession {
 					targetProfileWasActivated && this.#activatedModelProfileProjectSourced,
 				);
 				this.#defaultFallbackController = undefined;
+				if (switchingToDifferentSession && this.#pendingSessionModelRestore && defaultEntries.length === 0) {
+					unavailableDefaultChainMessage = "No usable model was resolved for the switched session.";
+					throw new Error(unavailableDefaultChainMessage);
+				}
 				if (defaultEntries.length > 0) {
 					const chainResolutionRegistry =
 						persistedChainIsStale || resumeModelBehavior === "useCurrentDefault"
@@ -39808,7 +43977,7 @@ export class AgentSession {
 						!this.#recoveryPublicationBlocked() &&
 						!this.sessionManager.isReadOnlySnapshot()
 					) {
-						pendingRecoveredDefaultChain = [...defaultEntries];
+						pendingRecoveredDefaultChain = { entries: [...defaultEntries], model: resolvedModel };
 					}
 					if (!resolvedModel) {
 						if (resumeModelBehavior === "keepSessionModel") {
@@ -39899,19 +44068,15 @@ export class AgentSession {
 				// actual role routing diverge.
 				if (!targetProfileRuntimeInstalled) this.setActiveModelProfile(undefined);
 
-				const hasThinkingEntry = this.sessionManager
-					.getBranch()
-					.some(entry => entry.type === "thinking_level_change");
-				const hasServiceTierEntry = this.sessionManager
-					.getBranch()
-					.some(entry => entry.type === "service_tier_change");
+				const hasThinkingEntry = hasEffectiveThinkingLevelChange(this.sessionManager.getBranch());
+				const hasServiceTierEntry = this.sessionManager.hasBranchEntryType("service_tier_change");
 				const defaultThinkingLevel = this.settings.get("defaultThinkingLevel");
 				const hasExplicitDefaultThinkingLevel = this.settings.has("defaultThinkingLevel");
 				const configuredServiceTier = this.settings.get("serviceTier");
 				const sessionThinkingLevel = sessionContext.thinkingLevel as ThinkingLevel | undefined;
 				const recoveredModelThinkingLevel =
 					recoveredDefaultChainMessage && !hasExplicitDefaultThinkingLevel
-						? this.model?.thinking?.defaultLevel
+						? getModelDefaultThinkingLevel(this.model)
 						: undefined;
 				const persistedThinkingLevel =
 					hasThinkingEntry && sessionThinkingLevel !== ThinkingLevel.Inherit
@@ -39930,7 +44095,7 @@ export class AgentSession {
 				this.#pendingThinkingVisibilityControlSuccess = undefined;
 				this.#pendingThinkingVisibilityControlFailure = undefined;
 				this.#thinkingLevel = nextThinkingLevel;
-				this.agent.setThinkingLevel(toReasoningEffort(nextThinkingLevel));
+				this.#syncAgentThinking(nextThinkingLevel);
 				this.agent.serviceTier = hasServiceTierEntry
 					? sessionContext.serviceTier
 					: configuredServiceTier === "none"
@@ -39963,6 +44128,103 @@ export class AgentSession {
 							throw new Error("Exact MCP control retirement changed before session switch commit");
 						assertStagedAuditSource();
 					}
+				}
+				const persistRecoveredDefaultChain = async (recovered: {
+					entries: readonly string[];
+					model: Model<Api>;
+				}): Promise<void> => {
+					const { entries, model: recoveredModel } = recovered;
+					const targetSessionId = this.sessionManager.getSessionId();
+					let recoveryValidated = false;
+					let recoveryFailure = "unavailable";
+					pendingRecoveredDefaultChain = undefined;
+					await withMaterializationEvidence(
+						this.settings,
+						(durableSnapshot, enabledPatterns, disabledProviders) => {
+							assertStagedAuditSource();
+							if (
+								this.sessionManager.getSessionId() !== targetSessionId ||
+								this.#recoveryPublicationBlocked() ||
+								this.sessionManager.isReadOnlySnapshot()
+							)
+								return;
+							// Recovery resolution awaits can outlive a newer durable default write,
+							// chain append, or enabledModels narrowing. Re-read the receipt, persisted
+							// target chain, and current durable enabledModels policy before publishing.
+							const currentDefaultEntries = normalizeModelSelectorValue(this.settings.getModelRole("default"));
+							if (currentDefaultEntries.length !== entries.length) {
+								recoveryFailure = "stale";
+								return;
+							}
+							if (!currentDefaultEntries.every((entry, index) => entry === entries[index])) {
+								recoveryFailure = "stale";
+								return;
+							}
+							if (
+								!isCurrentInterruptedModelProfileMaterialization({
+									durableSnapshot,
+									settings: this.settings,
+									sessionId: this.sessionManager.getSessionId(),
+									transcriptIdentity: modelProfileMaterializationTranscriptIdentity(
+										this.sessionManager.getSessionFile(),
+									),
+									legacyTranscriptIdentity:
+										this.sessionManager.getModelProfileMaterializationTranscriptIdentity(),
+									persistedChain: this.getConfiguredModelChainState("default"),
+									persistedChainEntryId: this.sessionManager.getModelProfileMaterializationKey(),
+									currentDefaultEntries,
+								})
+							) {
+								recoveryFailure = "stale";
+								return;
+							}
+							if (disabledProviders.includes(recoveredModel.provider)) {
+								throw new Error(
+									"Recovered session model is prohibited by the durable disabledProviders policy before session switch publication.",
+								);
+							}
+							if (
+								!isModelAllowedByEnabledPatternsSync(
+									recoveredModel,
+									enabledPatterns,
+									this.#modelRegistry,
+									{ usageOrder: this.settings.getStorage()?.getModelUsageOrder() },
+									this.credentialSessionId,
+								)
+							) {
+								recoveryFailure = "policy";
+								return;
+							}
+							this.setConfiguredModelChain("default", entries, "modelRoles");
+							recoveryValidated = true;
+						},
+					);
+					if (!recoveryValidated) {
+						if (recoveryFailure === "policy") {
+							throw new Error(
+								"Recovered session model is no longer allowed by the durable enabledModels policy before session switch publication.",
+							);
+						}
+						if (recoveryFailure === "stale") {
+							throw new Error(
+								"Recovered session model evidence was invalidated by a newer durable default write before session switch publication.",
+							);
+						}
+						throw new Error(
+							"Recovered session model evidence could not be validated before session switch publication.",
+						);
+					}
+				};
+				// Validate and publish recovered-model evidence before exact MCP control
+				// retirement commits. A rejected recovery must roll back with the
+				// predecessor grant intact.
+				if (pendingRecoveredDefaultChain) {
+					assertStagedAuditTranscript();
+					await persistRecoveredDefaultChain(pendingRecoveredDefaultChain);
+				}
+				if (exactOwnershipChanged) {
+					if (!conventionalRetirement && exactRetirement && !exactRetirement.canCommit())
+						throw new Error("Exact MCP control retirement changed before session switch commit");
 					// Conventional predecessor validity was checked before loading. Its
 					// commit checks manager/ledger/override ownership after adoption.
 					if (exactRetirement) {
@@ -39974,41 +44236,9 @@ export class AgentSession {
 				} else {
 					await conventionalRetirement?.abort();
 				}
-				const persistRecoveredDefaultChain = (entries: readonly string[]): Promise<void> => {
-					const targetSessionId = this.sessionManager.getSessionId();
-					pendingRecoveredDefaultChain = undefined;
-					return withMaterializationEvidence(this.settings, durableSnapshot => {
-						assertStagedAuditSource();
-						if (
-							this.sessionManager.getSessionId() !== targetSessionId ||
-							this.#recoveryPublicationBlocked() ||
-							this.sessionManager.isReadOnlySnapshot()
-						)
-							return;
-						// Recovery resolution awaits can outlive a newer durable default write or chain append.
-						// Re-read both the receipt and the persisted target chain before publishing.
-						const currentDefaultEntries = normalizeModelSelectorValue(this.settings.getModelRole("default"));
-						if (currentDefaultEntries.length !== entries.length) return;
-						if (!currentDefaultEntries.every((entry, index) => entry === entries[index])) return;
-						if (
-							!isCurrentInterruptedModelProfileMaterialization({
-								durableSnapshot,
-								settings: this.settings,
-								sessionId: this.sessionManager.getSessionId(),
-								transcriptIdentity: this.sessionManager.getModelProfileMaterializationTranscriptIdentity(),
-								persistedChain: this.getConfiguredModelChainState("default"),
-								persistedChainEntryId: this.sessionManager.getModelProfileMaterializationKey(),
-								currentDefaultEntries,
-							})
-						)
-							return;
-						this.setConfiguredModelChain("default", entries, "modelRoles");
-					});
-				};
 				let cleanupFailure: { error: unknown } | undefined;
 				if (switchingToDifferentSession) {
 					assertStagedAuditTranscript();
-					if (pendingRecoveredDefaultChain) await persistRecoveredDefaultChain(pendingRecoveredDefaultChain);
 					const predecessorEndpointId = this.#asyncJobEndpointId(
 						previousSessionState.sessionId,
 						previousSessionState.sessionFile,
@@ -40016,6 +44246,9 @@ export class AgentSession {
 					transitionCleanupCommitted = true;
 					sessionIdentityCommitted = true;
 					differentSessionCommitted = true;
+					// The pending restore belongs to the failed successor. A committed
+					// cross-file switch replaces it with a fully resolved target.
+					this.#pendingSessionModelRestore = false;
 					// Report the adopted source even if post-commit cleanup fails.
 					if (stagedAuditSource) {
 						this.#adoptedAuditIdentity = stagedAuditSource;
@@ -40095,8 +44328,6 @@ export class AgentSession {
 					} catch (error) {
 						cleanupFailure = { error };
 					}
-				} else {
-					if (pendingRecoveredDefaultChain) await persistRecoveredDefaultChain(pendingRecoveredDefaultChain);
 				}
 				// Cleanup failure alone does not invalidate a committed, fully rebound runtime.
 				try {
@@ -40247,31 +44478,68 @@ export class AgentSession {
 					this.sessionManager.getSessionFile() !== previousSessionState.sessionFile
 				) {
 					revokeExactMcpControls(this);
-				}
-				if (
-					!sessionRestoreError &&
-					stagedSessionAgentModelRevision !== undefined &&
-					this.sessionManager.getSessionId() === previousSessionState.sessionId &&
-					this.sessionManager.getSessionFile() === previousSessionState.sessionFile
-				) {
-					this.#restoreSessionAgentModelOverrides(
-						previousSessionAgentModelOverrides,
-						stagedSessionAgentModelRevision,
-					);
+				} else {
+					// A fallback can leave retry intent only in memory, without a chain marker.
+					this.#sessionLocalModelSelection = previousSessionLocalModelSelection;
+					if (stagedSessionAgentModelRevision !== undefined) {
+						this.#restoreSessionAgentModelOverrides(
+							previousSessionAgentModelOverrides,
+							stagedSessionAgentModelRevision,
+						);
+					}
 				}
 				this.restoreDefaultFallbackRuntimeState(previousDefaultFallbackRuntimeState);
 				this.#syncAgentSessionId(previousSessionState.sessionId);
-				if (previousModelRolesOverride === undefined) this.settings.clearOverride("modelRoles");
-				else this.settings.override("modelRoles", previousModelRolesOverride);
-				if (previousAgentModelOverridesOverride === undefined)
+				let restoredModelRolesRevision: symbol | undefined;
+				if (previousModelRolesOverride === undefined) {
+					this.settings.clearOverride("modelRoles");
+					restoredModelRolesRevision = this.settings.getOverrideRevision("modelRoles");
+				} else {
+					restoredModelRolesRevision = this.settings.override(
+						"modelRoles",
+						previousModelRolesOverride,
+						previousModelRolesOverrideRevision,
+						{
+							claimedKeys: Object.keys(previousModelRolesOverride),
+							...(previousModelRoleEntryRevisions.size > 0
+								? { entryRevisions: previousModelRoleEntryRevisions }
+								: {}),
+						},
+					).revision;
+				}
+				let restoredAgentModelOverridesRevision: symbol | undefined;
+				if (previousAgentModelOverridesOverride === undefined) {
 					this.settings.clearOverride("task.agentModelOverrides");
-				else this.settings.override("task.agentModelOverrides", previousAgentModelOverridesOverride);
+					restoredAgentModelOverridesRevision = this.settings.getOverrideRevision("task.agentModelOverrides");
+				} else {
+					restoredAgentModelOverridesRevision = this.settings.override(
+						"task.agentModelOverrides",
+						previousAgentModelOverridesOverride,
+						previousAgentModelOverridesOverrideRevision,
+						{
+							claimedKeys: Object.keys(previousAgentModelOverridesOverride),
+							...(previousAgentModelOverrideEntryRevisions.size > 0
+								? { entryRevisions: previousAgentModelOverrideEntryRevisions }
+								: {}),
+						},
+					).revision;
+				}
 				this.#activeProfileInstalledRoles = new Map(previousActiveProfileInstalledRoles);
 				this.#activeProfileInstalledAgentOverrides = new Map(previousActiveProfileInstalledAgentOverrides);
 				this.#activeProfileInstalledRoleValues = new Map(previousActiveProfileInstalledRoleValues);
 				this.#activeProfileInstalledAgentOverrideValues = new Map(
 					previousActiveProfileInstalledAgentOverrideValues,
 				);
+				this.#activeProfileInstalledRoleEntryRevisions = new Map(previousActiveProfileInstalledRoleEntryRevisions);
+				this.#activeProfileInstalledAgentOverrideEntryRevisions = new Map(
+					previousActiveProfileInstalledAgentOverrideEntryRevisions,
+				);
+				this.#activeProfileModelRolesOverrideRevision =
+					previousActiveProfileModelRolesOverrideRevision === undefined ? undefined : restoredModelRolesRevision;
+				this.#activeProfileAgentModelOverridesOverrideRevision =
+					previousActiveProfileAgentModelOverridesOverrideRevision === undefined
+						? undefined
+						: restoredAgentModelOverridesRevision;
 				this.#activeProfileActivationRoleWrites = { ...previousActiveProfileActivationRoleWrites };
 				this.#activeProfileActivationDurableRoles = previousActiveProfileActivationDurableRoles;
 				this.#activeProfileManualModelRoles = new Set(previousActiveProfileManualModelRoles);
@@ -40279,6 +44547,7 @@ export class AgentSession {
 				this.#activeProfileConfiguredAgentModelOverrides = new Set(
 					previousActiveProfileConfiguredAgentModelOverrides,
 				);
+				this.#activeProfileProxyPolicyKey = previousActiveProfileProxyPolicyKey;
 				this.#preProfileModel = previousPreProfileModel;
 				this.#activeModelProfile = previousActiveModelProfile;
 				if (!auditRecovery) this.#restoreWorkflowGateEmitter(suspendedWorkflowGateEmitter);
@@ -40336,7 +44605,7 @@ export class AgentSession {
 				this.#pendingThinkingVisibilityControlSuccess = undefined;
 				this.#pendingThinkingVisibilityControlFailure = undefined;
 				this.#thinkingLevel = previousThinkingLevel;
-				this.agent.setThinkingLevel(toReasoningEffort(previousThinkingLevel));
+				this.#syncAgentThinking(previousThinkingLevel);
 				this.agent.serviceTier = previousServiceTier;
 				this.#syncTodoPhasesFromBranch();
 				let reconcileMcpError: unknown;
@@ -40841,7 +45110,13 @@ export class AgentSession {
 	 */
 	async navigateTree(
 		targetId: string,
-		options: { summarize?: boolean; customInstructions?: string; includeTarget?: boolean } = {},
+		options: {
+			summarize?: boolean;
+			customInstructions?: string;
+			includeTarget?: boolean;
+			/** Refuse instead of eager hydration when bounded cold activation fails. */
+			boundedOnly?: boolean;
+		} = {},
 	): Promise<{
 		editorText?: string;
 		cancelled: boolean;
@@ -40926,6 +45201,30 @@ export class AgentSession {
 				}
 			}
 
+			const needsBuiltInSummary = options.summarize && entriesToSummarize.length > 0 && !hookSummary;
+			const summarySignal = this.#branchSummaryAbortController.signal;
+			const revalidateSummaryBinding = async (streamingSummary = false): Promise<boolean> => {
+				try {
+					await this.#revalidateActiveModelBinding(summarySignal, { streamingSummary });
+					return false;
+				} catch (error) {
+					if (summarySignal.aborted) return true;
+					throw error;
+				}
+			};
+			if (needsBuiltInSummary) {
+				// A branch summary is a new request on the active model: admitted before any teardown,
+				// so a refusal leaves an in-flight prompt untouched. Its dispatch may itself block a save.
+				if (await revalidateSummaryBinding(this.isStreaming)) return { cancelled: true, aborted: true };
+				// A save can queue between the async verdict and this continuation. Do not
+				// abort a live request just to unblock a save that invalidates navigation.
+				if (summarySignal.aborted) return { cancelled: true, aborted: true };
+				if (this.isStreaming && this.model && this.#modelRegistry.isCatalogModel?.(this.model)) {
+					this.#assertSummarySaveNotPending();
+					this.#assertCapturedModelCurrent(this.model);
+				}
+			}
+
 			this.#settleTrackedQueuedInputsBeforeAgentDisconnect();
 			this.#disconnectFromAgent();
 			await this.#settleActivePromptForHistoryTransition();
@@ -40933,29 +45232,85 @@ export class AgentSession {
 			// Run default summarizer if needed
 			let summaryText: string | undefined;
 			let summaryDetails: unknown;
-			if (options.summarize && entriesToSummarize.length > 0 && !hookSummary) {
-				const model = this.#getMaintenanceModel();
+			if (needsBuiltInSummary) {
+				// The provider configuration can change while the previous prompt settles: decide on
+				// the current row again before the summary request is sent.
+				const registry = this.#modelRegistry;
+				let model: Model | undefined;
+				let apiKey: string | undefined;
+				let credentialSnapshot: Required<ProviderSendCredentialSnapshot> | undefined;
+				for (let attempt = 0; ; attempt++) {
+					if (await revalidateSummaryBinding()) return { cancelled: true, aborted: true };
+					model = this.#getMaintenanceModel();
+					if (!model) throw new Error("No model available for summarization");
+					const candidate = model;
+					const savedModelCommitGeneration = registry.savedModelCommitGeneration;
+					const resolved = await resolveProviderSendCredential(registry, candidate, () =>
+						registry.getApiKey(candidate, this.credentialSessionId),
+					);
+					// A provider-setup commit can republish or queue the catalog while credentials resolve.
+					// Compare the captured row and saved state synchronously so the superseded endpoint
+					// never receives the summary request; locally rebindable metadata is re-admitted.
+					const catalogOwned = registry.isCatalogModel?.(candidate) === true;
+					const binding = catalogOwned ? this.#catalogBinding(candidate) : undefined;
+					const mismatched =
+						this.model !== candidate ||
+						this.#getMaintenanceModel() !== candidate ||
+						(catalogOwned &&
+							(registry.savedModelCommitGeneration !== savedModelCommitGeneration ||
+								registry.hasPendingSavedModelCommit() ||
+								registry.hasFailedSavedModelCommit() ||
+								binding !== "current"));
+					if (mismatched) {
+						if (summarySignal.aborted) return { cancelled: true, aborted: true };
+						const localMetadataOnly =
+							catalogOwned &&
+							binding !== undefined &&
+							typeof binding !== "string" &&
+							sameModelDispatchConfiguration(registry, candidate, binding);
+						if (!localMetadataOnly || attempt === 3) throw new ModelUnavailableError(candidate);
+						continue;
+					}
+					apiKey = resolved.value;
+					credentialSnapshot = resolved.credentialSnapshot;
+					break;
+				}
 				if (!model) throw new Error("No model available for summarization");
-				const apiKey = await this.#modelRegistry.getApiKey(model, this.credentialSessionId);
 				if (!apiKey) {
 					throw new Error(`No API key for ${model.provider}`);
 				}
 				const branchSummarySettings = this.settings.getGroup("branchSummary");
-				const result = await generateBranchSummary(entriesToSummarize, {
-					...this.#maintenanceProviderTransport(),
-					authCredentialType: this.#modelRegistry.getSessionCredentialType(
-						model.provider,
-						this.credentialSessionId,
-					),
+				const onProviderDispatch = createProviderSendFreshness(
+					registry,
 					model,
-					apiKey,
-					signal: this.#branchSummaryAbortController.signal,
-					customInstructions: options.customInstructions,
-					reserveTokens: branchSummarySettings.reserveTokens,
-					metadata: this.agent.metadataForProvider(model.provider),
-					convertToLlm: messages => this.#summaryConvertToLlm(messages),
-					telemetry: resolveTelemetry(this.agent.telemetry, this.sessionId),
-				});
+					this.credentialSessionId,
+					credentialSnapshot,
+					summarySignal,
+				);
+				const releaseModelDispatch = this.#beginProviderDispatch(model);
+				let result: BranchSummaryResult;
+				try {
+					result = await this.#withMaintenanceProviderLease(() =>
+						generateBranchSummary(entriesToSummarize, {
+							...this.#maintenanceProviderTransport(),
+							...(onProviderDispatch ? { onProviderDispatch } : {}),
+							authCredentialType: this.#modelRegistry.getSessionCredentialType(
+								model.provider,
+								this.credentialSessionId,
+							),
+							model,
+							apiKey,
+							signal: summarySignal,
+							customInstructions: options.customInstructions,
+							reserveTokens: branchSummarySettings.reserveTokens,
+							metadata: this.agent.metadataForProvider(model.provider),
+							convertToLlm: messages => this.#summaryConvertToLlm(messages),
+							telemetry: resolveTelemetry(this.agent.telemetry, this.sessionId),
+						}),
+					);
+				} finally {
+					releaseModelDispatch?.();
+				}
 				this.#branchSummaryAbortController = undefined;
 				if (result.aborted) {
 					return { cancelled: true, aborted: true };
@@ -41031,7 +45386,7 @@ export class AgentSession {
 				this.sessionManager.resetLeaf();
 			} else {
 				// No summary, navigating to non-root
-				this.sessionManager.branch(newLeafId);
+				this.sessionManager.branch(newLeafId, options.boundedOnly ? { boundedOnly: true } : undefined);
 			}
 			this.#commitSessionTransition();
 
@@ -41277,8 +45632,7 @@ export class AgentSession {
 		// After compaction, the last assistant usage reflects pre-compaction context size.
 		// We can only trust usage from an assistant that responded after the latest compaction.
 		// If no such assistant exists, context token count is unknown until the next LLM response.
-		const branchEntries = this.sessionManager.getBranch();
-		const latestCompaction = getLatestCompactionEntry(branchEntries);
+		const latestCompaction = this.sessionManager.getLatestCompactionEntry();
 		const boundaryTs = latestCompaction ? new Date(latestCompaction.timestamp).getTime() : 0;
 		const anchor = this.#findAnchorableUsageIndex(this.agent.state.messages, boundaryTs);
 		let value: ContextUsage;
@@ -41494,20 +45848,70 @@ export class AgentSession {
 		};
 	}
 
+	/** Estimate the exact prepared provider context against the compaction heuristic. */
+	#estimatePreparedContextTokens(messages: readonly AgentMessage[], sourceMessages?: readonly AgentMessage[]): number {
+		return this.#estimateContextTokensWith(
+			message => this.#estimateMessageCompactionDeltaTokens(message),
+			undefined,
+			undefined,
+			messages,
+			sourceMessages,
+		).tokens;
+	}
+
+	/** Whether a transformed message list keeps the measured-usage prefix unchanged. */
+	#anchorPrefixMatchesSource(
+		messages: readonly AgentMessage[],
+		anchorIndex: number,
+		sourceMessages: readonly AgentMessage[],
+	): boolean {
+		if (sourceMessages.length <= anchorIndex) return false;
+		for (let i = 0; i <= anchorIndex; i++) {
+			if (messages[i] === sourceMessages[i]) continue;
+			if (!util.isDeepStrictEqual(messages[i], sourceMessages[i])) return false;
+		}
+		return true;
+	}
+
+	/**
+	 * Whether an already prepared request still fits a replacement model's smaller context window
+	 * under the same size and compaction rules the pre-prompt checks apply.
+	 */
+	#preparedContextFitsWindow(
+		messages: readonly AgentMessage[],
+		contextWindow: number,
+		sourceMessages?: readonly AgentMessage[],
+	): boolean {
+		if (contextWindow <= 0) return true;
+		const contextTokens = this.#estimatePreparedContextTokens(messages, sourceMessages);
+		if (contextTokens > contextWindow) return false;
+		const compactionSettings = this.settings.getGroup("compaction");
+		if (!compactionSettings.enabled || compactionSettings.strategy === "off") return true;
+		const adaptiveCompactionSettings = this.#compactionSettingsWithAdaptiveState(compactionSettings);
+		// This boundary cannot perform pruning before dispatch, so only the actual prepared
+		// context counts; requiring maintenance (prune or compaction) refuses the rebind.
+		return !shouldCompact(contextTokens, contextWindow, adaptiveCompactionSettings, 0);
+	}
+
 	#estimateContextTokensWith(
 		estimateMessage: (message: AgentMessage) => number,
 		boundaryTs?: number,
 		knownAnchor?: { index: number; usage: Usage } | undefined,
+		messageList?: readonly AgentMessage[],
+		sourceMessages?: readonly AgentMessage[],
 	): {
 		tokens: number;
 		anchored: boolean;
 	} {
-		const messages = this.agent.state.messages;
+		const messages = messageList ?? this.agent.state.messages;
 		let anchor = knownAnchor;
 		if (boundaryTs === undefined) {
-			const latestCompaction = getLatestCompactionEntry(this.sessionManager.getBranch());
+			const latestCompaction = this.sessionManager.getLatestCompactionEntry();
 			boundaryTs = latestCompaction ? new Date(latestCompaction.timestamp).getTime() : 0;
 			anchor = this.#findAnchorableUsageIndex(messages, boundaryTs);
+		}
+		if (anchor && sourceMessages && !this.#anchorPrefixMatchesSource(messages, anchor.index, sourceMessages)) {
+			anchor = undefined;
 		}
 
 		if (!anchor) {
@@ -41547,10 +45951,10 @@ export class AgentSession {
 		return tokens;
 	}
 
-	#displayTokenCache = new WeakMap<AgentMessage, { fingerprint: string; tokens: number }>();
+	#displayTokenCache = new WeakMap<AgentMessage, { fingerprint: bigint; tokens: number }>();
 
 	#estimateMessageDisplayTokens(message: AgentMessage): number {
-		const fingerprint = JSON.stringify(message);
+		const fingerprint = hashDisplayTokenMessage(message);
 		const cached = this.#displayTokenCache.get(message);
 		if (cached?.fingerprint === fingerprint) return cached.tokens;
 		let tokens = 0;
@@ -41598,6 +46002,7 @@ export class AgentSession {
 	 */
 	async exportToHtml(outputPath?: string): Promise<string> {
 		const themeName = getCurrentThemeName();
+		const { exportSessionToHtml } = await import("../export/html");
 		return exportSessionToHtml(this.sessionManager, this.state, { outputPath, themeName });
 	}
 
@@ -41870,4 +46275,186 @@ async function awaitEphemeralAbort<T>(pending: Promise<T>, signal?: AbortSignal)
 }
 function cloneJsonValueForForkSeed<T>(value: T): T {
 	return structuredClone(value);
+}
+
+const displayTokenHashBuf = new ArrayBuffer(8);
+const displayTokenHashView = new DataView(displayTokenHashBuf);
+const displayTokenHashU8 = new Uint8Array(displayTokenHashBuf, 0, 1);
+const displayTokenHashU32 = new Uint8Array(displayTokenHashBuf, 0, 4);
+const displayTokenHashF64 = new Uint8Array(displayTokenHashBuf, 0, 8);
+
+function feedDisplayHashU8(seed: bigint, value: number): bigint {
+	displayTokenHashView.setUint8(0, value);
+	return Bun.hash.xxHash64(displayTokenHashU8, seed);
+}
+
+function feedDisplayHashU32(seed: bigint, value: number): bigint {
+	displayTokenHashView.setUint32(0, value >>> 0);
+	return Bun.hash.xxHash64(displayTokenHashU32, seed);
+}
+
+function feedDisplayHashF64(seed: bigint, value: number): bigint {
+	displayTokenHashView.setFloat64(0, value);
+	return Bun.hash.xxHash64(displayTokenHashF64, seed);
+}
+
+function feedDisplayHashStr(seed: bigint, value: string): bigint {
+	displayTokenHashView.setUint32(0, value.length >>> 0);
+	const seeded = Bun.hash.xxHash64(displayTokenHashU32, seed);
+	return Bun.hash.xxHash64(value, seeded);
+}
+
+function feedDisplayHashOptStr(seed: bigint, value: unknown): bigint {
+	if (typeof value !== "string") return feedDisplayHashU8(seed, 0);
+	return feedDisplayHashStr(feedDisplayHashU8(seed, 1), value);
+}
+
+function feedDisplayHashOptNum(seed: bigint, value: unknown): bigint {
+	if (typeof value !== "number") return feedDisplayHashU8(seed, 0);
+	return feedDisplayHashF64(feedDisplayHashU8(seed, 1), value);
+}
+
+function feedDisplayHashUnknown(seed: bigint, value: unknown, seen?: Set<object>, depth = 0): bigint {
+	if (value === null) return feedDisplayHashU8(seed, 1);
+	switch (typeof value) {
+		case "undefined":
+			return feedDisplayHashU8(seed, 0);
+		case "boolean":
+			return feedDisplayHashU8(seed, value ? 3 : 2);
+		case "number":
+			return feedDisplayHashF64(feedDisplayHashU8(seed, 4), value);
+		case "string":
+			return feedDisplayHashStr(feedDisplayHashU8(seed, 5), value);
+		case "bigint":
+			return feedDisplayHashStr(feedDisplayHashU8(seed, 6), value.toString());
+		case "object": {
+			if (depth >= 16) return feedDisplayHashU8(seed, 9);
+			const obj = value as object;
+			const visited = seen ?? new Set<object>();
+			if (visited.has(obj)) return feedDisplayHashU8(seed, 10);
+			visited.add(obj);
+			let h: bigint;
+			if (Array.isArray(obj)) {
+				h = feedDisplayHashU32(feedDisplayHashU8(seed, 7), obj.length);
+				for (let i = 0; i < obj.length; i++) {
+					h = feedDisplayHashUnknown(h, obj[i], visited, depth + 1);
+				}
+			} else {
+				const record = obj as Record<string, unknown>;
+				const keys = Object.keys(record);
+				h = feedDisplayHashU32(feedDisplayHashU8(seed, 8), keys.length);
+				for (let i = 0; i < keys.length; i++) {
+					const key = keys[i]!;
+					h = feedDisplayHashStr(h, key);
+					h = feedDisplayHashUnknown(h, record[key], visited, depth + 1);
+				}
+			}
+			visited.delete(obj);
+			return h;
+		}
+		default:
+			return feedDisplayHashU8(seed, 11);
+	}
+}
+
+function feedDisplayHashContent(seed: bigint, content: unknown): bigint {
+	if (typeof content === "string") {
+		return feedDisplayHashStr(feedDisplayHashU8(seed, 1), content);
+	}
+	if (!Array.isArray(content)) {
+		return feedDisplayHashU8(seed, 0);
+	}
+	let h = feedDisplayHashU32(feedDisplayHashU8(seed, 2), content.length);
+	for (let i = 0; i < content.length; i++) {
+		const block = content[i];
+		if (!block || typeof block !== "object") {
+			h = feedDisplayHashU8(h, 0);
+			continue;
+		}
+		const b = block as {
+			type?: unknown;
+			text?: unknown;
+			thinking?: unknown;
+			name?: unknown;
+			arguments?: unknown;
+			mimeType?: unknown;
+			data?: unknown;
+		};
+		h = feedDisplayHashOptStr(feedDisplayHashU8(h, 1), b.type);
+		if (typeof b.text === "string") h = feedDisplayHashStr(feedDisplayHashU8(h, 2), b.text);
+		if (typeof b.thinking === "string") h = feedDisplayHashStr(feedDisplayHashU8(h, 3), b.thinking);
+		if (b.type === "toolCall") {
+			h = feedDisplayHashOptStr(feedDisplayHashU8(h, 4), b.name);
+			h = feedDisplayHashUnknown(h, b.arguments);
+		} else if (b.type === "image") {
+			h = feedDisplayHashOptStr(feedDisplayHashU8(h, 5), b.mimeType);
+			h = feedDisplayHashU32(h, typeof b.data === "string" ? b.data.length : 0);
+		}
+	}
+	return h;
+}
+
+/**
+ * Compact 64-bit structural digest for `#displayTokenCache`.
+ * Covers every field that affects `convertToLlm` + `estimateMessageTokensHeuristic`
+ * without calling `JSON.stringify(message)` or retaining serialized strings,
+ * and skips `toolResult.details` and base64 image payloads.
+ */
+function hashDisplayTokenMessage(message: AgentMessage): bigint {
+	let h = feedDisplayHashOptStr(0n, message.role);
+	h = feedDisplayHashOptNum(h, message.timestamp);
+	switch (message.role) {
+		case "user":
+		case "developer":
+			return feedDisplayHashContent(h, message.content);
+		case "assistant":
+			h = feedDisplayHashOptStr(h, message.stopReason);
+			return feedDisplayHashContent(h, message.content);
+		case "toolResult":
+			h = feedDisplayHashOptStr(h, message.toolName);
+			h = feedDisplayHashU8(h, message.isError ? 1 : 0);
+			h = feedDisplayHashOptNum(h, message.prunedAt);
+			return feedDisplayHashContent(h, message.content);
+		case "bashExecution":
+			h = feedDisplayHashU8(h, message.excludeFromContext ? 1 : 0);
+			h = feedDisplayHashOptStr(h, message.command);
+			h = feedDisplayHashOptStr(h, message.output);
+			h = feedDisplayHashOptNum(h, message.exitCode);
+			h = feedDisplayHashOptStr(h, message.signal);
+			h = feedDisplayHashU8(h, (message.cancelled ? 1 : 0) | (message.truncated ? 2 : 0));
+			return feedDisplayHashUnknown(h, message.meta);
+		case "pythonExecution":
+			h = feedDisplayHashU8(h, message.excludeFromContext ? 1 : 0);
+			h = feedDisplayHashOptStr(h, message.code);
+			h = feedDisplayHashOptStr(h, message.output);
+			h = feedDisplayHashOptNum(h, message.exitCode);
+			h = feedDisplayHashU8(h, (message.cancelled ? 1 : 0) | (message.truncated ? 2 : 0));
+			return feedDisplayHashUnknown(h, message.meta);
+		case "custom":
+			h = feedDisplayHashOptStr(h, message.customType);
+			h = feedDisplayHashU8(h, isTranscriptOnlyIrcMessage(message) ? 1 : 0);
+			return feedDisplayHashContent(h, message.content);
+		case "hookMessage":
+			h = feedDisplayHashOptStr(h, message.customType);
+			return feedDisplayHashContent(h, message.content);
+		case "branchSummary":
+		case "compactionSummary":
+			return feedDisplayHashOptStr(h, message.summary);
+		case "fileMention": {
+			const files = Array.isArray(message.files) ? message.files : [];
+			h = feedDisplayHashU32(h, files.length);
+			for (let i = 0; i < files.length; i++) {
+				const file = files[i]!;
+				h = feedDisplayHashOptStr(h, file.path);
+				h = feedDisplayHashOptStr(h, file.content);
+				h = feedDisplayHashU8(h, file.image ? 1 : 0);
+			}
+			return h;
+		}
+		default: {
+			const record = message as { content?: unknown; summary?: unknown };
+			h = feedDisplayHashContent(h, record.content);
+			return feedDisplayHashOptStr(h, record.summary);
+		}
+	}
 }

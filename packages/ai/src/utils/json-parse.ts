@@ -571,6 +571,35 @@ export function parseJsonWithRepair<T>(json: string): T {
 	}
 }
 
+const STREAMING_PARTIAL_JSON_ALWAYS_PARSE_MAX_BYTES = 512;
+const STREAMING_PARTIAL_JSON_MIN_STEP_BYTES = 256;
+
+function isJsonWhitespace(charCode: number): boolean {
+	return charCode === 0x20 || charCode === 0x09 || charCode === 0x0a || charCode === 0x0d;
+}
+
+/**
+ * Decides whether a streaming `toolcall_delta` should reparse the accumulated
+ * partial JSON buffer into `block.arguments`.
+ *
+ * Small payloads (<= 512 bytes) parse immediately on every non-empty delta so
+ * small tool calls and UI previews stay fully responsive. Larger payloads
+ * throttle reparsing geometrically (`max(256, floor(lastParsedLength / 4))`)
+ * to keep total streaming parse work O(T) instead of O(T^2). Callers must
+ * still perform an exact final parse at `toolcall_end`.
+ */
+export function shouldRefreshStreamingPartialJson(
+	partialLength: number,
+	lastParsedLength: number,
+	deltaLength: number,
+): boolean {
+	if (deltaLength <= 0 || partialLength <= lastParsedLength) return false;
+	if (partialLength <= STREAMING_PARTIAL_JSON_ALWAYS_PARSE_MAX_BYTES) return true;
+	if (lastParsedLength === 0) return true;
+	const step = Math.max(STREAMING_PARTIAL_JSON_MIN_STEP_BYTES, Math.floor(lastParsedLength / 4));
+	return partialLength - lastParsedLength >= step;
+}
+
 /**
  * Attempts to parse potentially incomplete JSON during streaming.
  * Always returns a valid object, even if the JSON is incomplete.
@@ -583,16 +612,34 @@ export function parseStreamingJson<T = Record<string, unknown>>(partialJson: str
 	if (!partialJson) {
 		return {} as T;
 	}
-	try {
-		return JSON.parse(partialJson) as T;
-	} catch {
-		partialJson = repairJson(partialJson);
+	const firstChar = partialJson.charCodeAt(0);
+	let end = partialJson.length - 1;
+	while (end >= 0 && isJsonWhitespace(partialJson.charCodeAt(end))) {
+		end--;
+	}
+	const lastChar = end >= 0 ? partialJson.charCodeAt(end) : -1;
+	// An object or array prefix that does not end with its closing delimiter
+	// cannot succeed under `JSON.parse`; skip the doomed call so streaming deltas
+	// do not throw and capture a `SyntaxError` stack on every chunk.
+	const mayBeCompleteJson =
+		firstChar === 0x7b /* { */
+			? lastChar === 0x7d /* } */
+			: firstChar === 0x5b /* [ */
+				? lastChar === 0x5d /* ] */
+				: true;
+	if (mayBeCompleteJson) {
 		try {
-			return (partialParse(partialJson) ?? {}) as T;
+			return JSON.parse(partialJson) as T;
 		} catch {
-			// If all parsing fails, return empty object
-			return {} as T;
+			// Fall through to repair + partial parse
 		}
+	}
+	partialJson = repairJson(partialJson);
+	try {
+		return (partialParse(partialJson) ?? {}) as T;
+	} catch {
+		// If all parsing fails, return empty object
+		return {} as T;
 	}
 }
 

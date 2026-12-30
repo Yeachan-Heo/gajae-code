@@ -16,6 +16,7 @@ import { SelectorController } from "@gajae-code/coding-agent/modes/controllers/s
 import { initTheme } from "@gajae-code/coding-agent/modes/theme/theme";
 import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/types";
 import { getAgentDir, setAgentDir } from "@gajae-code/utils";
+import { createMainRootStub } from "./helpers/main-root-stub";
 
 const originalAgentDir = getAgentDir();
 let tempAgentDir: string | undefined;
@@ -196,9 +197,9 @@ describe("provider onboarding wizard", () => {
 			const registry = new ModelRegistry(authStorage, path.join(tempAgentDir, "models.yml"));
 			const refreshModes: (string | undefined)[] = [];
 			const originalRefresh = registry.refresh.bind(registry);
-			registry.refresh = async mode => {
+			registry.refresh = async (mode, ...rest) => {
 				refreshModes.push(mode);
-				await originalRefresh(mode);
+				await originalRefresh(mode, ...rest);
 			};
 			let configChanged = false;
 			const ctx = createControllerContext(registry, () => {
@@ -247,10 +248,8 @@ describe("provider onboarding wizard", () => {
 			// Slow the registry reload so the submit stays pending while we cancel.
 			const originalRefresh = registry.refresh.bind(registry);
 			const { promise: refreshGate, resolve: releaseRefresh } = Promise.withResolvers<void>();
-			registry.refresh = async mode => {
-				await refreshGate;
-				await originalRefresh(mode);
-			};
+			registry.refresh = (mode, credentialSessionId, written) =>
+				originalRefresh(mode, credentialSessionId, Promise.all([written, refreshGate]));
 			controller.showCustomProviderWizard();
 			const wizard = ctx.ui.focused as CustomProviderWizardComponent;
 			driveEnvWizard(wizard, { providerId: "late-provider", model: "late-model" });
@@ -301,7 +300,7 @@ function createControllerContext(
 	const children: unknown[] = [];
 	const editor = {};
 	const statuses: string[] = [];
-	return {
+	const ctx = {
 		ui: {
 			focused: undefined as unknown,
 			requestRender: () => undefined,
@@ -331,4 +330,18 @@ function createControllerContext(
 		statuses: string[];
 		ui: { focused?: unknown; requestRender: () => void; setFocus: (component: unknown) => void };
 	};
+	const context = ctx as unknown as {
+		editor: unknown;
+		editorContainer: { clear(): void; addChild(child: unknown): void; detachChild?(child: unknown): void };
+		ui: { setFocus(component: unknown): void; requestRender(): void };
+		restoreComposer?: () => void;
+		mainRoot?: unknown;
+	};
+	context.mainRoot = createMainRootStub({
+		editor: context.editor,
+		editorContainer: context.editorContainer,
+		ui: context.ui,
+		getRestoreComposer: () => context.restoreComposer,
+	});
+	return ctx;
 }

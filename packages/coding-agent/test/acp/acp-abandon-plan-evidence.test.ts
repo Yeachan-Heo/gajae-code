@@ -17,6 +17,7 @@ import { AcpAgent, acpRequestFailure } from "../../src/modes/acp/acp-agent";
 import type { AcpClientPeer } from "../../src/modes/acp/acp-connection";
 import { writeBrokerDiscovery } from "../../src/sdk/broker/discovery";
 import { SessionIndex } from "../../src/sdk/broker/session-index";
+import { SESSION_INDEX_EVENT_VERSION } from "../../src/sdk/broker/state-version";
 import { ACP_PROMPT_INFERENCE_TIMEOUT_MS } from "../../src/sdk/prompt-watchdog";
 import { trackTempDirs } from "../helpers/tracked-temp-dirs";
 
@@ -241,6 +242,7 @@ async function createFixture(): Promise<Fixture> {
 		version: 1,
 		protocolVersion: 3,
 		packageGeneration: packageJson.version,
+		sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
 		exitReceipts: 1,

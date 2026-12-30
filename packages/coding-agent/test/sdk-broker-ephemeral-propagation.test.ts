@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { Broker } from "../src/sdk/broker/broker";
 import {
 	prepareSpawnChildHostLaunch,
+	readSessionLifecycleLaunchRequest,
 	setLifecycleCommandResolverForTest,
 	setLifecycleTimingForTest,
 	setProcessIncarnationForTest,
@@ -14,6 +15,14 @@ import { resolveSdkInternalSpawnCommand } from "../src/sdk/broker/runtime";
 import type { SessionLocatorV2 } from "../src/sdk/broker/session-index";
 import { SessionIndex } from "../src/sdk/broker/session-index";
 import { SdkClient } from "../src/sdk/client";
+import {
+	credentialStoreFingerprint,
+	type InheritedContext,
+	InheritedContextGate,
+	inheritedContextFrame,
+	inheritedLaunchPolicy,
+	isInheritedLaunchBinding,
+} from "../src/sdk/inherited-context";
 
 describe("Broker ephemeral session propagation and filtering", () => {
 	let tmpDir: string;
@@ -146,6 +155,130 @@ describe("Broker ephemeral session propagation and filtering", () => {
 				await broker.stop();
 				if (previous === undefined) delete process.env.GJC_SDK_SESSION_COMMAND;
 				else process.env.GJC_SDK_SESSION_COMMAND = previous;
+			}
+		});
+
+		it("pins the SDK parent's signed project MCP restriction without a Desktop environment flag", () => {
+			const agentDir = path.join(tmpDir, "agent");
+			const broker = new Broker({ agentDir });
+			const key = "ab".repeat(32);
+			const lease = { leaseId: "lease-01234567890ab", grantEpoch: "epoch-01234567890ab" };
+			const baseline: InheritedContext = {
+				version: 2,
+				agentDir,
+				auth: "persisted",
+				authStore: credentialStoreFingerprint("fixture"),
+				credentialRowId: 3,
+				enableMcpAutoload: true,
+				modelId: "fixture/model",
+				tools: ["read"],
+				mcpTools: {},
+				readOnly: true,
+				plan: false,
+				processExecution: true,
+			};
+			const parent: InheritedContext = { ...baseline, requireProjectMcpOptIn: true };
+			const flag = "GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN";
+			const previous = process.env[flag];
+			try {
+				delete process.env[flag];
+				const launch = prepareSpawnChildHostLaunch(broker, {
+					cwd: tmpDir,
+					modelId: parent.modelId,
+					inheritedContext: { ...lease, ...inheritedLaunchPolicy(parent) },
+				});
+				expect(launch.env).not.toHaveProperty(flag);
+				const { inheritedContext } = readSessionLifecycleLaunchRequest(launch.env.GJC_SDK_LIFECYCLE_REQUEST);
+				if (!inheritedContext) throw new Error("Missing child launch binding");
+				expect(isInheritedLaunchBinding({ ...inheritedContext, requireProjectMcpOptIn: false })).toBe(false);
+				const gate = new InheritedContextGate(key, inheritedContext, agentDir, parent.modelId);
+				expect(gate.requireProjectMcpOptIn).toBe(true);
+				gate.bindCredentialStore("fixture");
+				const binding = { ...lease, childId: launch.childId };
+				const unrestricted = inheritedContextFrame(key, binding, baseline);
+				expect(gate.install(unrestricted)).toBe(false);
+				expect(gate.install({ ...unrestricted, context: parent })).toBe(false);
+				expect(gate.install(inheritedContextFrame(key, binding, parent))).toBe(true);
+			} finally {
+				if (previous === undefined) delete process.env[flag];
+				else process.env[flag] = previous;
+			}
+		});
+
+		it("forwards only restrictive project policy values explicitly to parent-backed hosted children", () => {
+			const broker = new Broker({ agentDir: path.join(tmpDir, "agent") });
+			const mcp = "GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN";
+			const plugins = "GJC_DISABLE_PROJECT_PLUGINS";
+			const secret = "GJC_TEST_HOSTED_SECRET";
+			const previous = new Map([mcp, plugins, secret].map(name => [name, process.env[name]]));
+			try {
+				process.env[secret] = "1";
+				for (const [consent, disable] of [
+					["1", "1"],
+					["1", "0"],
+					["true", "1"],
+					["0", "01"],
+				] as const) {
+					process.env[mcp] = consent;
+					process.env[plugins] = disable;
+					const launch = prepareSpawnChildHostLaunch(broker, {
+						cwd: tmpDir,
+						inheritedContext: {
+							leaseId: "lease-01234567890ab",
+							grantEpoch: "epoch-01234567890ab",
+							credentialRowId: 3,
+							enableMcpAutoload: true,
+						},
+					});
+					for (const name of [mcp, plugins, secret]) expect(launch.inheritedEnv).not.toHaveProperty(name);
+					if (consent === "1") expect(launch.env[mcp]).toBe("1");
+					else expect(launch.env).not.toHaveProperty(mcp);
+					if (disable === "1") expect(launch.env[plugins]).toBe("1");
+					else expect(launch.env).not.toHaveProperty(plugins);
+					expect(launch.env).not.toHaveProperty(secret);
+					expect(launch.env).toMatchObject({ GJC_NOTIFY: "off", GJC_NOTIFICATIONS: "0" });
+				}
+			} finally {
+				for (const [name, value] of previous) {
+					if (value === undefined) delete process.env[name];
+					else process.env[name] = value;
+				}
+			}
+		});
+
+		it.each([
+			["win32", true],
+			["linux", false],
+		] as const)("reads lowercase project restrictions for hosted children on %s: %p", (platform, forwarded) => {
+			const broker = new Broker({ agentDir: path.join(tmpDir, "agent") });
+			const names = ["GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN", "GJC_DISABLE_PROJECT_PLUGINS"];
+			const spellings = names.flatMap(name => [name, name.toLowerCase()]);
+			const previous = new Map(spellings.map(name => [name, process.env[name]]));
+			const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
+			try {
+				for (const name of spellings) delete process.env[name];
+				for (const name of names) process.env[name.toLowerCase()] = "1";
+				Object.defineProperty(process, "platform", { ...originalPlatform, value: platform });
+				const launch = prepareSpawnChildHostLaunch(broker, {
+					cwd: tmpDir,
+					inheritedContext: {
+						leaseId: "lease-01234567890ab",
+						grantEpoch: "epoch-01234567890ab",
+						credentialRowId: 3,
+						enableMcpAutoload: true,
+					},
+				});
+				for (const name of names) {
+					if (forwarded) expect(launch.env[name]).toBe("1");
+					else expect(launch.env).not.toHaveProperty(name);
+					expect(launch.inheritedEnv).not.toHaveProperty(name.toLowerCase());
+				}
+			} finally {
+				Object.defineProperty(process, "platform", originalPlatform);
+				for (const [name, value] of previous) {
+					if (value === undefined) delete process.env[name];
+					else process.env[name] = value;
+				}
 			}
 		});
 

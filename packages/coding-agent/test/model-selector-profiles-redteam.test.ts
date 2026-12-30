@@ -12,6 +12,7 @@ import { SelectorController } from "@gajae-code/coding-agent/modes/controllers/s
 import { setThemeInstance } from "@gajae-code/coding-agent/modes/theme/theme";
 import type { PreparedProfileModelSelection } from "@gajae-code/coding-agent/session/agent-session";
 import type { TUI } from "@gajae-code/tui";
+import { createMainRootStub } from "./helpers/main-root-stub";
 import { loadTestTheme } from "./helpers/test-theme";
 
 const model = (provider: string, id: string): Model =>
@@ -206,6 +207,11 @@ function createControllerContext(options: { missingCredentials?: boolean } = {})
 		showStatus: vi.fn(),
 		showError: vi.fn(),
 	};
+	(ctx as unknown as { mainRoot: unknown }).mainRoot = createMainRootStub({
+		editor: ctx.editor,
+		editorContainer: ctx.editorContainer,
+		ui: ctx.ui,
+	});
 	return { ctx, settings, session, flush, setCalls, committedWrites, durableCommits, overrideCalls };
 }
 
@@ -459,6 +465,11 @@ test("delete action restores the profile when post-delete notification fails", a
 			throw new Error("notify failed");
 		}),
 	};
+	(ctx as unknown as { mainRoot: unknown }).mainRoot = createMainRootStub({
+		editor: ctx.editor,
+		editorContainer: ctx.editorContainer,
+		ui: ctx.ui,
+	});
 	const controller = new SelectorController(ctx as never);
 
 	controller.showModelSelector();

@@ -14,7 +14,8 @@ export type RiskClassId =
 	| "global-env-config"
 	| "session-sdk-notifications"
 	| "test-fixture-helper"
-	| "ci-planner-manifest";
+	| "ci-planner-manifest"
+	| "critic-compaction-isolation";
 
 export interface RiskClassMatch {
 	readonly prefixes?: readonly string[];
@@ -96,6 +97,21 @@ export const RISK_CLASSES: readonly RiskClass[] = [
 			exact: ["scripts/ci-dev-affected.ts", "scripts/ci-risk-canary-manifest.ts", "scripts/ci-virtual-integration.ts"],
 		},
 		canaries: ["scripts/ci-virtual-integration.test.ts"],
+	},
+	{
+		id: "critic-compaction-isolation",
+		description: "fresh-audit critic model isolation during forced split-turn compaction.",
+		match: {
+			prefixes: ["packages/agent/src/compaction/"],
+			exact: [
+				"packages/coding-agent/src/fresh-audit/audit.ts",
+				"packages/coding-agent/src/sdk/session.ts",
+				"packages/coding-agent/src/session/agent-session.ts",
+				"packages/coding-agent/src/task/executor.ts",
+			],
+		},
+		canaries: ["packages/coding-agent/test/fresh-audit/critic-isolation.test.ts"],
+		promotedFrom: "dev-ci run 52072795153",
 	},
 ];
 

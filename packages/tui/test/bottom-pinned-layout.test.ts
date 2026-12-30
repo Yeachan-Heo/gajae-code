@@ -38,7 +38,15 @@ describe("TUI bottom-pinned layout", () => {
 		return rows;
 	};
 
-	const terminalEnvironmentKeys = ["TMUX", "TMUX_PANE", "STY", "ZELLIJ", "GJC_TMUX_LAUNCHED", "TERM"] as const;
+	const terminalEnvironmentKeys = [
+		"TMUX",
+		"TMUX_PANE",
+		"PSMUX_SESSION",
+		"STY",
+		"ZELLIJ",
+		"GJC_TMUX_LAUNCHED",
+		"TERM",
+	] as const;
 	let previousTerminalEnvironment = new Map<string, string | undefined>();
 	beforeEach(() => {
 		previousTerminalEnvironment = new Map(terminalEnvironmentKeys.map(key => [key, process.env[key]]));
@@ -867,7 +875,14 @@ describe("TUI bottom-pinned layout", () => {
 	for (const isProcessTerminal of [false, true]) {
 		it(`compacts a fully stranded contraction without clearing scrollback when clearOnShrink is off (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
 			const term = new VirtualTerminal(40, 6, { isProcessTerminal });
+			const seedRows = await seedShellHistory(term);
 			const tui = new TUI(term);
+			const nativeHistory = (): string[] =>
+				term
+					.getScrollBuffer()
+					.slice(0, -term.rows)
+					.map(line => line.trimEnd());
+			const nativeTranscriptRows = (): string[] => nativeHistory().filter(line => line.startsWith("transcript-"));
 			const transcript = new MutableLinesComponent(["transcript-0", "transcript-1", "transcript-2"]);
 			const working = new MutableLinesComponent(["working-0"]);
 			const status = new LinesComponent(["status"]);
@@ -906,6 +921,8 @@ describe("TUI bottom-pinned layout", () => {
 				const scrollBuffer = term.getScrollBuffer().map(line => line.trimEnd());
 				const rows = Array.from({ length: 14 }, (_value, index) => `transcript-${index}`);
 				expect(scrollBuffer.filter(line => line.startsWith("transcript-"))).toEqual([...rows, ...rows.slice(-5)]);
+				expect(nativeTranscriptRows()).toEqual(rows);
+				expect(scrollBuffer.filter(line => line.startsWith("shell-history-"))).toEqual(seedRows);
 
 				transcript.setLines([...rows, "transcript-14"]);
 				tui.requestRender();
@@ -917,6 +934,232 @@ describe("TUI bottom-pinned layout", () => {
 					"transcript-13",
 					"transcript-14",
 					"status",
+				]);
+				expect(nativeTranscriptRows()).toEqual(rows);
+
+				const displacedRows = Array.from({ length: 19 }, (_value, index) => `transcript-${index}`);
+				transcript.setLines(displacedRows);
+				tui.requestRender();
+				await term.waitForRender();
+				expect(term.getViewport().map(line => line.trimEnd())).toEqual([
+					"transcript-14",
+					"transcript-15",
+					"transcript-16",
+					"transcript-17",
+					"transcript-18",
+					"status",
+				]);
+				expect(nativeTranscriptRows()).toEqual(rows);
+				expect(term.getScrollBuffer().filter(line => line.startsWith("shell-history-"))).toEqual(seedRows);
+				expect(term.getWriteLog().join("")).not.toContain("\x1b[3J");
+
+				transcript.setLines([...displacedRows, "transcript-19"]);
+				tui.requestRender();
+				await term.waitForRender();
+				expect(term.getViewport().map(line => line.trimEnd())).toEqual([
+					"transcript-15",
+					"transcript-16",
+					"transcript-17",
+					"transcript-18",
+					"transcript-19",
+					"status",
+				]);
+				expect(nativeTranscriptRows()).toEqual([...rows, "transcript-14"]);
+				expect(term.getScrollBuffer().filter(line => line.startsWith("shell-history-"))).toEqual(seedRows);
+				expect(term.getWriteLog().join("")).not.toContain("\x1b[3J");
+			} finally {
+				tui.stop();
+			}
+		});
+
+		const checkMixedStrandedContraction = async (anchored: boolean) => {
+			const term = new VirtualTerminal(40, 6, { isProcessTerminal });
+			const seedRows = await seedShellHistory(term);
+			const tui = new TUI(term);
+			const nativeTranscriptRows = (): string[] =>
+				term
+					.getScrollBuffer()
+					.slice(0, -term.rows)
+					.map(line => line.trimEnd())
+					.filter(line => line.startsWith("transcript-"));
+			const transcript = new MutableLinesComponent(["transcript-0", "transcript-1", "transcript-2"]);
+			const working = new MutableLinesComponent(["working-0"]);
+			const status = new LinesComponent(["status"]);
+
+			const updateSource = (revision: bigint) => {
+				if (anchored) tui.setViewportOutputSource({ identity: "session:mixed-stranded-contraction", revision });
+			};
+			if (anchored) {
+				const chatContainer = new Container();
+				chatContainer.addChild(transcript);
+				tui.addChild(chatContainer);
+				tui.setViewportAnchorComponent(chatContainer);
+			} else {
+				tui.addChild(transcript);
+			}
+			tui.addChild(working);
+			tui.addChild(status);
+			tui.setBottomPinnedComponent(status);
+			updateSource(0n);
+
+			try {
+				tui.start();
+				await term.waitForRender();
+
+				const initialRows = Array.from({ length: 14 }, (_value, index) => `transcript-${index}`);
+				transcript.setLines(initialRows);
+				updateSource(1n);
+				working.setLines(Array.from({ length: 12 }, (_value, index) => `working-${index}`));
+				tui.requestRender();
+				await term.waitForRender();
+				expect(nativeTranscriptRows()).toEqual(initialRows);
+
+				const redrawsBefore = tui.fullRedraws;
+				term.clearWriteLog();
+				const insertedRows = Array.from({ length: 21 }, (_value, index) => `transcript-${index}`);
+				transcript.setLines(insertedRows);
+				updateSource(2n);
+				working.setLines([]);
+				tui.requestRender();
+				await term.waitForRender();
+				expect(tui.fullRedraws).toBe(redrawsBefore);
+				expect(term.getViewport().map(line => line.trimEnd())).toEqual([
+					"transcript-16",
+					"transcript-17",
+					"transcript-18",
+					"transcript-19",
+					"transcript-20",
+					"status",
+				]);
+				expect(nativeTranscriptRows()).toEqual(initialRows);
+
+				transcript.setLines(Array.from({ length: 27 }, (_value, index) => `transcript-${index}`));
+				updateSource(3n);
+				tui.requestRender();
+				await term.waitForRender();
+				expect(term.getViewport().map(line => line.trimEnd())).toEqual([
+					"transcript-22",
+					"transcript-23",
+					"transcript-24",
+					"transcript-25",
+					"transcript-26",
+					"status",
+				]);
+				expect(nativeTranscriptRows()).toEqual(
+					Array.from({ length: 22 }, (_value, index) => `transcript-${index}`),
+				);
+				expect(term.getScrollBuffer().filter(line => line.startsWith("shell-history-"))).toEqual(seedRows);
+				expect(term.getWriteLog().join("")).not.toContain("\x1b[3J");
+			} finally {
+				tui.stop();
+			}
+		};
+		for (const anchored of [false, true]) {
+			const layout = anchored ? "anchored chat" : "unanchored";
+			it(`admits transcript rows inserted during a mixed stranded contraction (${isProcessTerminal ? "process" : "virtual"} terminal, ${layout})`, () =>
+				checkMixedStrandedContraction(anchored));
+		}
+
+		it(`routes a restart append suffix through the stranded resume frontier (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
+			const term = new VirtualTerminal(40, 6, { isProcessTerminal });
+			const tui = new TUI(term);
+			const transcript = new MutableLinesComponent(["transcript-0", "transcript-1", "transcript-2"]);
+			const working = new MutableLinesComponent(["working-0"]);
+			const status = new MutableLinesComponent(["status"]);
+
+			tui.addChild(transcript);
+			tui.addChild(working);
+			tui.addChild(status);
+			tui.setBottomPinnedComponent(status);
+
+			try {
+				tui.start();
+				await term.waitForRender();
+
+				transcript.setLines(Array.from({ length: 14 }, (_value, index) => `transcript-${index}`));
+				working.setLines(Array.from({ length: 12 }, (_value, index) => `working-${index}`));
+				tui.requestRender();
+				await term.waitForRender();
+
+				transcript.setLines(Array.from({ length: 21 }, (_value, index) => `transcript-${index}`));
+				working.setLines([]);
+				tui.requestRender();
+				await term.waitForRender();
+
+				tui.suspend();
+				status.setLines(["status", "extra-0", "extra-1", "extra-2"]);
+				tui.start();
+				await term.waitForRender();
+
+				transcript.setLines(Array.from({ length: 22 }, (_value, index) => `transcript-${index}`));
+				tui.requestRender();
+				await term.waitForRender();
+
+				const nativeTranscriptRows = term
+					.getScrollBuffer()
+					.slice(0, -term.rows)
+					.map(line => line.trimEnd())
+					.filter(line => line.startsWith("transcript-"));
+				for (const row of ["transcript-17", "transcript-18", "transcript-19"]) {
+					expect(nativeTranscriptRows.filter(line => line === row)).toHaveLength(1);
+				}
+			} finally {
+				tui.stop();
+			}
+		});
+
+		it(`keeps a historical output collapse from re-emitting its committed suffix (${isProcessTerminal ? "process" : "virtual"} terminal)`, async () => {
+			const term = new VirtualTerminal(40, 6, { isProcessTerminal });
+			const tui = new TUI(term);
+			const transcript = new MutableLinesComponent(["transcript-0", "transcript-1", "transcript-2"]);
+			const status = new LinesComponent(["status"]);
+
+			tui.addChild(transcript);
+			tui.addChild(status);
+			tui.setBottomPinnedComponent(status);
+
+			try {
+				tui.start();
+				await term.waitForRender();
+
+				const initialRows = Array.from({ length: 40 }, (_value, index) => `transcript-${index}`);
+				transcript.setLines(initialRows);
+				tui.requestRender();
+				await term.waitForRender();
+				const committedRows = initialRows.slice(0, 35);
+				expect(
+					term
+						.getScrollBuffer()
+						.slice(0, -term.rows)
+						.map(line => line.trimEnd())
+						.filter(line => line.startsWith("transcript-")),
+				).toEqual(committedRows);
+
+				const redrawsBefore = tui.fullRedraws;
+				const collapsedRows = [...initialRows.slice(0, 5), ...initialRows.slice(15)];
+				transcript.setLines(collapsedRows);
+				tui.requestRender();
+				await term.waitForRender();
+				expect(tui.fullRedraws).toBe(redrawsBefore);
+
+				for (let count = 1; count <= 10; count += 1) {
+					transcript.setLines([
+						...collapsedRows,
+						...Array.from({ length: count }, (_value, index) => `new-${index}`),
+					]);
+					tui.requestRender();
+					await term.waitForRender();
+				}
+
+				const nativeRows = term
+					.getScrollBuffer()
+					.slice(0, -term.rows)
+					.map(line => line.trimEnd())
+					.filter(line => line.startsWith("transcript-") || line.startsWith("new-"));
+				expect(new Set(nativeRows).size).toBe(nativeRows.length);
+				expect(nativeRows).toEqual([
+					...committedRows,
+					...Array.from({ length: 5 }, (_value, index) => `new-${index}`),
 				]);
 			} finally {
 				tui.stop();
@@ -1160,6 +1403,62 @@ describe("TUI bottom-pinned layout", () => {
 							.filter(line => line.startsWith("transcript-")),
 					).toEqual(committedRows);
 					expect(term.getViewport().at(-1)?.trimEnd()).toBe("status");
+				} finally {
+					tui.stop();
+				}
+			});
+
+			it.each([
+				0, 1,
+			])("admits anchored transcript rows once after working rows collapse into leading padding (%i inserted)", async inserted => {
+				const term = new VirtualTerminal(40, 6, { isProcessTerminal });
+				const tui = new TUI(term);
+				const rows = Array.from({ length: 9 + inserted }, (_, index) => `transcript-${index}`);
+				const transcript = new MutableLinesComponent(rows.slice(0, 3));
+				const chatContainer = new Container();
+				chatContainer.addChild(transcript);
+				const working = new MutableLinesComponent(
+					Array.from({ length: inserted ? 12 : 5 }, (_, index) => `working-${index}`),
+				);
+				const status = new LinesComponent(["status"]);
+				tui.addChild(chatContainer);
+				tui.addChild(working);
+				tui.addChild(status);
+				tui.setViewportAnchorComponent(chatContainer);
+				tui.setBottomPinnedComponent(status);
+				const identity = "session:anchored-padding-growth";
+				tui.setViewportOutputSource({ identity, revision: 0n });
+				const nativeRows = () =>
+					term
+						.getScrollBuffer()
+						.slice(0, -term.rows)
+						.map(line => line.trimEnd())
+						.filter(line => line.startsWith("transcript-"));
+
+				try {
+					tui.start();
+					await term.waitForRender();
+					expect(nativeRows()).toEqual(rows.slice(0, 3));
+
+					working.setLines([]);
+					if (inserted) {
+						transcript.setLines(rows.slice(0, 4));
+						tui.setViewportOutputSource({ identity, revision: 1n });
+					}
+					tui.requestRender();
+					await term.waitForRender();
+					expect(term.getViewport().map(line => line.trimEnd())).toEqual([
+						...Array<string>(2 - inserted).fill(""),
+						...rows.slice(0, 3 + inserted),
+						"status",
+					]);
+
+					transcript.setLines(rows);
+					tui.setViewportOutputSource({ identity, revision: 2n });
+					tui.requestRender();
+					await term.waitForRender();
+					expect(nativeRows()).toEqual(rows.slice(0, 4 + inserted));
+					expect(term.getViewport().map(line => line.trimEnd())).toEqual([...rows.slice(4 + inserted), "status"]);
 				} finally {
 					tui.stop();
 				}

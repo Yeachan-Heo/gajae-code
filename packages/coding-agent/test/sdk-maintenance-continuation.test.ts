@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentMessage } from "@gajae-code/agent-core";
@@ -11,11 +11,24 @@ import { DEFAULT_SDK_PROMPT_DEADLINE_MS, Settings } from "../src/config/settings
 import * as bashExecutor from "../src/exec/bash-executor";
 import { initializeExtensions } from "../src/modes/runtime-init";
 import { type CreateAgentSessionResult, createAgentSession } from "../src/sdk";
+import { SDK_BROKER_AUTOSTART_ENV } from "../src/sdk/broker/ensure";
 import type { AgentSession, AgentSessionEvent } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
 import { SessionManager } from "../src/session/session-manager";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { closeSocket } from "./helpers/close-socket";
+
+// Sessions here start SDK hosts that register with the broker for their agent
+// dir, which autostarts a detached broker that outlives this file. Nothing here
+// uses the broker, so run in attach-only mode where registration is a logged no-op.
+const previousBrokerAutostart = process.env[SDK_BROKER_AUTOSTART_ENV];
+beforeAll(() => {
+	process.env[SDK_BROKER_AUTOSTART_ENV] = "0";
+});
+afterAll(() => {
+	if (previousBrokerAutostart === undefined) delete process.env[SDK_BROKER_AUTOSTART_ENV];
+	else process.env[SDK_BROKER_AUTOSTART_ENV] = previousBrokerAutostart;
+});
 
 /**
  * A run that crosses the maintenance threshold between two tool iterations ends its
@@ -34,6 +47,18 @@ const LAUNCH: MockResponse = {
 			id: "launch-monitor",
 			name: "monitor",
 			arguments: { command: "held", kind: "log", description: "held dependency", await: true },
+		},
+	],
+};
+/** Leave a todo open, so stopping draws a reminder. */
+const OPEN_TODO: MockResponse = {
+	stopReason: "toolUse",
+	content: [
+		{
+			type: "toolCall",
+			id: "open-todo",
+			name: "todo_write",
+			arguments: { ops: [{ op: "init", list: [{ phase: "Work", items: ["unfinished item"] }] }] },
 		},
 	],
 };
@@ -74,7 +99,9 @@ describe("SDK prompt across a mid-run maintenance hand-over", () => {
 		tempDir.removeSync();
 	});
 
-	async function start(options: { outcome?: "pruned" | "compacted"; responses?: MockResponse[] } = {}) {
+	async function start(
+		options: { outcome?: "pruned" | "compacted"; responses?: MockResponse[]; todoReminders?: boolean } = {},
+	) {
 		registerMockApi();
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
 		const mock = createMockModel({
@@ -114,7 +141,7 @@ describe("SDK prompt across a mid-run maintenance hand-over", () => {
 				"compaction.thresholdTokens": THRESHOLD,
 				"compaction.keepRecentTokens": 10,
 				"contextPromotion.enabled": false,
-				"todo.reminders": false,
+				"todo.reminders": options.todoReminders ?? false,
 			}),
 			model: mock.model,
 			disableExtensionDiscovery: true,
@@ -141,7 +168,7 @@ describe("SDK prompt across a mid-run maintenance hand-over", () => {
 					}));
 				},
 			],
-			toolNames: ["monitor", "probe"],
+			toolNames: ["monitor", "probe", "todo_write"],
 			skills: [],
 			contextFiles: [],
 			promptTemplates: [],
@@ -288,6 +315,41 @@ describe("SDK prompt across a mid-run maintenance hand-over", () => {
 			await waitFor(() => !h.session.isAwaitingJobs && h.mock.calls.length === 4, "awaited result turn");
 			await h.session.awaitSessionSettlement();
 			expect(h.mock.calls).toHaveLength(4);
+		}, 60_000);
+	}
+
+	for (const maintenanceRuns of [1, 2]) {
+		test(`settles a prompt when a todo reminder follows ${maintenanceRuns} maintenance hand-over(s)`, async () => {
+			const h = await start({
+				outcome: "compacted",
+				// The summary replaces the old turns, so each round needs new ones to compact.
+				responses: [
+					OPEN_TODO,
+					...Array.from({ length: maintenanceRuns }, () => [
+						{ ...PROBE, usage: undefined },
+						{ ...PROBE, usage: undefined },
+						PROBE,
+					]).flat(),
+				],
+				todoReminders: true,
+			});
+			const client = await connect(h.session.sessionManager.getSessionId());
+			const accepted = await client.control("turn.prompt", { text: "independent work" });
+			expect(accepted.ok).toBe(true);
+			const correlation = correlationOf(accepted);
+
+			await waitFor(() => h.events.some(event => event.type === "todo_reminder"), "todo reminder");
+			await waitFor(
+				() => client.frames.some(frame => frame.type === "agent_end" && frame.turnId === correlation.turnId),
+				"prompt terminal",
+			);
+			await h.session.awaitSessionSettlement();
+
+			expect(h.checkpoints).toEqual(Array.from({ length: maintenanceRuns }, () => "compacted"));
+			expect(h.probeCalls()).toBe(maintenanceRuns * 3);
+			expect((await client.query("turn.prompt_status", correlation)).result).toMatchObject({
+				status: "terminal_ok",
+			});
 		}, 60_000);
 	}
 

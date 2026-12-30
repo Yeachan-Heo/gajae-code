@@ -5,7 +5,12 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { ControlServer, callEndpoint } from "../../src/harness-control-plane/control-endpoint";
 import { defaultFinalizeChecks, ValidationObservationUncertainError } from "../../src/harness-control-plane/finalize";
-import { RuntimeOwner, resolveOwner, resolveOwnerLive } from "../../src/harness-control-plane/owner";
+import {
+	isUnlaunchedSession,
+	RuntimeOwner,
+	resolveOwner,
+	resolveOwnerLive,
+} from "../../src/harness-control-plane/owner";
 import { acquireLease, heartbeat, readLease, releaseLease } from "../../src/harness-control-plane/session-lease";
 import type {
 	HarnessSessionTransport,
@@ -34,6 +39,8 @@ class FakeTransport implements HarnessSessionTransport {
 	sendPromptImpl: (() => Promise<{ commandId: string; ack: boolean }>) | null = null;
 	closeImpl: ((call: number, context: HarnessSessionTransportCloseContext) => Promise<void>) | null = null;
 	unsubscribeImpl: (() => void) | null = null;
+	emitAgentEnd = false;
+	frameListeners = new Set<(frame: Record<string, unknown>) => void>();
 	async getState(): Promise<SessionStateSnapshot> {
 		if (this.getStateImpl) return this.getStateImpl();
 		return this.state;
@@ -47,14 +54,39 @@ class FakeTransport implements HarnessSessionTransport {
 			this.cursor += 1;
 			this.agentStarts.push(this.cursor);
 		}
-		return { commandId: "cmd-1", ack: this.ack };
+		const result = { commandId: "cmd-1", ack: this.ack };
+		if (this.emitAgentEnd) this.emitLifecycle("agent_end", result.commandId);
+		return result;
 	}
 	async waitForAgentStart(afterCursor: number): Promise<{ cursor: number } | null> {
 		const found = this.agentStarts.find(c => c > afterCursor);
 		return found === undefined ? null : { cursor: found };
 	}
-	onEventFrame(_listener: (frame: Record<string, unknown>) => void): () => void {
-		return () => this.unsubscribeImpl?.();
+	listener?: (frame: Record<string, unknown>) => void;
+	onEventFrame(listener: (frame: Record<string, unknown>) => void): () => void {
+		this.listener = listener;
+		this.frameListeners.add(listener);
+		return () => {
+			if (this.listener === listener) this.listener = undefined;
+			this.frameListeners.delete(listener);
+			this.unsubscribeImpl?.();
+		};
+	}
+	emitLifecycle(
+		type: "agent_start" | "agent_failed" | "agent_end",
+		commandId?: string,
+		outcome?: Record<string, unknown>,
+	): void {
+		const event: Record<string, unknown> = {
+			type,
+			sessionId: SID,
+			...(commandId ? { commandId } : {}),
+			...(outcome ? { outcome } : {}),
+		};
+		const frame = { type: "event", payload: { event_type: type, event } };
+		for (const listener of new Set([...this.frameListeners, ...(this.listener ? [this.listener] : [])])) {
+			listener(frame);
+		}
 	}
 	async close(context?: HarnessSessionTransportCloseContext): Promise<void> {
 		this.closeCalls += 1;
@@ -64,6 +96,15 @@ class FakeTransport implements HarnessSessionTransport {
 		}
 		if (this.closeError) throw this.closeError;
 	}
+}
+
+async function finishTurn(socketPath: string, transport: FakeTransport): Promise<void> {
+	const submitted = await callEndpoint(socketPath, { verb: "submit", input: { prompt: "finish" } });
+	expect(submitted).toMatchObject({ ok: true });
+	transport.listener?.({
+		type: "event",
+		payload: { event_type: "agent_end", event: { type: "agent_end", commandId: "cmd-1" } },
+	});
 }
 
 let root: string;
@@ -77,6 +118,7 @@ function seedState(workspace: string): SessionState {
 		schemaVersion: SESSION_SCHEMA_VERSION,
 		sessionId: SID,
 		lifecycle: "started",
+		promptCommandId: null,
 		harness: "gajae-code",
 		handle,
 		retries: {},
@@ -96,6 +138,59 @@ beforeEach(async () => {
 afterEach(async () => {
 	await owner?.stop();
 	await rm(root, { recursive: true, force: true });
+});
+
+describe("isUnlaunchedSession", () => {
+	it("requires unchanged timestamps", () => {
+		const now = new Date().toISOString();
+		const state: SessionState = {
+			schemaVersion: SESSION_SCHEMA_VERSION,
+			sessionId: SID,
+			lifecycle: "started",
+			promptCommandId: null,
+			harness: "gajae-code",
+			handle: {
+				sessionId: SID,
+				harness: "gajae-code",
+				repo: null,
+				workspace: root,
+				branch: "feat/x",
+				base: null,
+				issueOrPr: null,
+				processHandle: { kind: "runtime-owner", ownerId: null, pid: null },
+				sdkHandle: { kind: "sdk-session-endpoint", sessionId: SID },
+				ownerHandle: { leasePath: path.join(root, "owner.lease"), endpoint: null, heartbeatAt: null },
+				routerHandle: {
+					kind: "default-in-owner",
+					policy: "default",
+					eventsPath: sessionPaths(root, SID).events,
+				},
+				viewportHandle: { kind: "event-monitor", tmuxSessionName: null, viewOnly: true },
+				startedAt: now,
+				updatedAt: now,
+			},
+			retries: {},
+			blockers: [],
+			createdAt: now,
+			updatedAt: now,
+		};
+
+		expect(isUnlaunchedSession(state)).toBe(true);
+		expect(isUnlaunchedSession({ ...state, updatedAt: new Date(Date.parse(now) + 1_000).toISOString() })).toBe(false);
+		expect(
+			isUnlaunchedSession({
+				...state,
+				pendingDispatch: {
+					clientRef: "launched-ref",
+					targetSessionId: SID,
+					promptDigest: "digest",
+					phase: "intent",
+					createdAt: now,
+					updatedAt: now,
+				},
+			}),
+		).toBe(false);
+	});
 });
 
 describe("RuntimeOwner (in-process integration)", () => {
@@ -132,6 +227,7 @@ describe("RuntimeOwner (in-process integration)", () => {
 
 	it("routes operate through the owner lease-guarded event writer", async () => {
 		const transport = new FakeTransport();
+		transport.emitAgentEnd = true;
 		owner = new RuntimeOwner({
 			root,
 			sessionId: SID,
@@ -154,7 +250,7 @@ describe("RuntimeOwner (in-process integration)", () => {
 			validationCommands: [{ name: "test", command: "bun test" }],
 		});
 		const info = await owner.start();
-		await writeSessionState(root, { ...seedState(root), lifecycle: "finalizing" });
+		await finishTurn(info.socketPath, transport);
 
 		const res = (await callEndpoint(info.socketPath, {
 			verb: "operate",
@@ -277,6 +373,84 @@ describe("RuntimeOwner (in-process integration)", () => {
 		const persisted = await readSessionState(root, SID);
 		expect(persisted?.lifecycle).toBe("observing");
 		expect(persisted?.blockers).not.toContain("owner-vanished:dirty");
+	});
+
+	it("keeps a legacy v1 owner-vanished state fenced through recovery and restore", async () => {
+		const transport = new FakeTransport();
+		const init = Bun.spawnSync(["git", "init"], { cwd: root, stdout: "pipe", stderr: "pipe" });
+		expect(init.exitCode).toBe(0);
+		await writeSessionState(root, {
+			...seedState(root),
+			schemaVersion: 1,
+			lifecycle: "blocked",
+			blockers: ["owner-vanished:dirty"],
+		});
+		owner = new RuntimeOwner({ root, sessionId: SID, transport, acceptanceTimeoutMs: 200 });
+		const info = await owner.start();
+
+		const fenced = await readSessionState(root, SID);
+		expect(fenced?.schemaVersion).toBe(SESSION_SCHEMA_VERSION);
+		expect(fenced?.lifecycle).toBe("blocked");
+		expect(fenced?.blockers).toContain("owner-vanished:dirty");
+		expect(fenced?.blockers).toContain("dispatch-outcome-unknown");
+
+		const recovered = (await callEndpoint(info.socketPath, { verb: "recover", input: {} })) as Record<
+			string,
+			unknown
+		>;
+		expect(recovered.ok).toBe(false);
+		expect(recovered.evidence).toMatchObject({ reason: "dispatch-outcome-unknown" });
+		const persisted = await readSessionState(root, SID);
+		expect(persisted?.lifecycle).toBe("blocked");
+		expect(persisted?.blockers).toContain("owner-vanished:dirty");
+		expect(persisted?.blockers).toContain("dispatch-outcome-unknown");
+
+		const refused = (await callEndpoint(info.socketPath, {
+			verb: "submit",
+			input: { prompt: "must not redispatch legacy work" },
+		})) as Record<string, unknown>;
+		expect(refused.ok).toBe(false);
+		expect(refused.evidence).toMatchObject({ accepted: false, submitted: false, reason: "dispatch-outcome-unknown" });
+		expect(transport.cursor).toBe(0);
+	});
+
+	it("keeps a pre-durability v2 owner-vanished state fenced through recovery and restore", async () => {
+		const transport = new FakeTransport();
+		const init = Bun.spawnSync(["git", "init"], { cwd: root, stdout: "pipe", stderr: "pipe" });
+		expect(init.exitCode).toBe(0);
+		await writeSessionState(root, {
+			...seedState(root),
+			schemaVersion: 2,
+			lifecycle: "blocked",
+			blockers: ["owner-vanished:dirty"],
+		});
+		owner = new RuntimeOwner({ root, sessionId: SID, transport, acceptanceTimeoutMs: 200 });
+		const info = await owner.start();
+
+		const fenced = await readSessionState(root, SID);
+		expect(fenced?.schemaVersion).toBe(SESSION_SCHEMA_VERSION);
+		expect(fenced?.lifecycle).toBe("blocked");
+		expect(fenced?.blockers).toContain("owner-vanished:dirty");
+		expect(fenced?.blockers).toContain("dispatch-outcome-unknown");
+
+		const recovered = (await callEndpoint(info.socketPath, { verb: "recover", input: {} })) as Record<
+			string,
+			unknown
+		>;
+		expect(recovered.ok).toBe(false);
+		expect(recovered.evidence).toMatchObject({ reason: "dispatch-outcome-unknown" });
+		const persisted = await readSessionState(root, SID);
+		expect(persisted?.lifecycle).toBe("blocked");
+		expect(persisted?.blockers).toContain("owner-vanished:dirty");
+		expect(persisted?.blockers).toContain("dispatch-outcome-unknown");
+
+		const refused = (await callEndpoint(info.socketPath, {
+			verb: "submit",
+			input: { prompt: "must not redispatch v2 work" },
+		})) as Record<string, unknown>;
+		expect(refused.ok).toBe(false);
+		expect(refused.evidence).toMatchObject({ accepted: false, submitted: false, reason: "dispatch-outcome-unknown" });
+		expect(transport.cursor).toBe(0);
 	});
 
 	it("retirement joins an in-flight submit before persisting retired", async () => {
@@ -777,6 +951,7 @@ describe("RuntimeOwner (in-process integration)", () => {
 
 	it("operate terminal events and result writes preserve a concurrent retire", async () => {
 		const transport = new FakeTransport();
+		transport.emitAgentEnd = true;
 		const checkStarted = Promise.withResolvers<void>();
 		const releaseCheck = Promise.withResolvers<void>();
 		owner = new RuntimeOwner({
@@ -801,7 +976,7 @@ describe("RuntimeOwner (in-process integration)", () => {
 			},
 		});
 		const info = await owner.start();
-		await writeSessionState(root, { ...seedState(root), lifecycle: "finalizing" });
+		await finishTurn(info.socketPath, transport);
 		const operating = callEndpoint(info.socketPath, {
 			verb: "operate",
 			input: { goal: "finish", maxIterations: 1 },

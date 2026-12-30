@@ -28,7 +28,7 @@ These are seven numbered non-goals from the #4965 review, not oversights. The th
 4. **Status-line eviction priority** — `right` is a bare `string[]` with no identity parallel to `leftSegIds`, so a cross-segment priority policy needs new typed provenance and would override the retention users express through configured segment order.
 5. **Editor `ctrl+a`/`ctrl+e` precedence** — those literals still shadow the registry-driven `cursorLineStart`/`cursorLineEnd` branches. Named as explicit exceptions in `docs/keybindings.md` so the published contract is accurate rather than silently false.
 6. **`app.mode.cycle`** — dispatches byte-identically to `app.plan.toggle` with no distinct behavior. Left unbound; needs a product call on whether it should exist.
-7. **Higher-risk research findings, untouched** — unified session hub (merging `SessionsDashboardComponent` with `SessionSelectorComponent`), notification rail, reviewable large-paste cards, inline `CollapsedChatHistoryComponent` recovery.
+7. **Higher-risk research findings, untouched** — unified session hub (extending `SessionSelectorComponent`), notification rail, reviewable large-paste cards, inline `CollapsedChatHistoryComponent` recovery.
 
 Also deferred: whether the theme `ascii` symbol preset should govern the truncation ellipsis repo-wide. `Ellipsis.Ascii` is currently unused in `packages/coding-agent/src` and no renderer branches on the preset.
 

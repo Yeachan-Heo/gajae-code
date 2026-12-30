@@ -66,7 +66,7 @@ describe.skipIf(process.platform !== "linux")("managed scope capacity classifica
 		expect(prepareManagedSessionScopeForWriteSync(scopeFor(input)).kind).toBe("resolved");
 
 		// The next prepare hits the native tree budget.
-		vi.spyOn(native, "openRecoveryFsRoot").mockImplementation(() => {
+		vi.spyOn(native, "openRecoveryFsRootExpected").mockImplementation(() => {
 			throw new Error("content_too_large");
 		});
 
@@ -83,7 +83,7 @@ describe.skipIf(process.platform !== "linux")("managed scope capacity classifica
 		const input = fixture();
 		expect(prepareManagedSessionScopeForWriteSync(scopeFor(input)).kind).toBe("resolved");
 
-		vi.spyOn(native, "openRecoveryFsRoot").mockImplementation(() => {
+		vi.spyOn(native, "openRecoveryFsRootExpected").mockImplementation(() => {
 			throw new Error("some_unmapped_native_failure");
 		});
 
@@ -100,7 +100,7 @@ describe.skipIf(process.platform !== "linux")("managed scope capacity classifica
 		const input = fixture();
 		expect(prepareManagedSessionScopeForWriteSync(scopeFor(input)).kind).toBe("resolved");
 
-		vi.spyOn(native, "openRecoveryFsRoot").mockImplementation(() => {
+		vi.spyOn(native, "openRecoveryFsRootExpected").mockImplementation(() => {
 			throw new Error("migration_busy");
 		});
 

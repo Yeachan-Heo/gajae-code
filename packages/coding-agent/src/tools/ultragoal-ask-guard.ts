@@ -23,6 +23,12 @@ export interface UltragoalAskGuardContext {
 	 * treating it as the caller's identity leaked a foreign run into the guard.
 	 */
 	sessionId?: string | null;
+	/**
+	 * The session's project-settings isolation policy. When true, the ask nudge
+	 * budget resolves against the effective session profile without consulting
+	 * project settings.
+	 */
+	skipProjectSettings?: boolean;
 }
 
 /**
@@ -79,7 +85,12 @@ export async function assertUltragoalAskAllowed(
 	// caller-declared tag alone never lifts the guard. AskTool still captures and
 	// authenticates the publication it records consent against.
 	if (selectsRalplanApprovalGate(pendingQuestions)) {
-		const resolution = await resolveRalplanCurrentFinal({ cwd, sessionId, agentDir });
+		const resolution = await resolveRalplanCurrentFinal({
+			cwd,
+			sessionId,
+			agentDir,
+			skipProjectSettings: context.skipProjectSettings === true,
+		});
 		if (resolution.ok) return;
 		throw new ToolError(`Ultragoal ask guard refused the ralplan execution approval: ${resolution.refusal.reason}`);
 	}
@@ -121,7 +132,7 @@ export async function assertUltragoalAskAllowed(
 			}
 		}
 	}
-	const nudge = await consumeUltragoalAskNudge(cwd, sessionId, agentDir);
+	const nudge = await consumeUltragoalAskNudge(cwd, sessionId, agentDir, context.skipProjectSettings === true);
 	if (nudge.nudged) throw new ToolError(nudge.message);
 	throw new ToolError(formatUltragoalAskBlockMessage(diagnostic));
 }

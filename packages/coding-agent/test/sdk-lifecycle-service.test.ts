@@ -6,7 +6,7 @@ import * as brokerEnsure from "../src/sdk/broker/ensure";
 import { resolveSessionLocator } from "../src/sdk/broker/session-index";
 import { resolveScopeRequest } from "../src/sdk/broker/session-scope";
 import { lifecycleRequestTimeoutMs } from "../src/sdk/broker/startup-budget";
-import { SdkClient } from "../src/sdk/client/client";
+import { SdkClient, SdkClientError } from "../src/sdk/client/client";
 import * as sdkDiscovery from "../src/sdk/client/discovery";
 import {
 	AgentDirSessionLifecycleService,
@@ -982,6 +982,41 @@ describe("SessionLifecycleService", () => {
 		for (const outcome of outcomes)
 			expect(outcome).toMatchObject({ ok: false, certainty: "uncertain", error: { code: "malformed_response" } });
 		expect(client.calls).toHaveLength(3);
+	});
+
+	it("keeps reconnect-exhausted typed WebSocket failures as retryable transport failures", async () => {
+		for (const code of ["host_unreachable", "dns_failure", "network_timeout", "connection_reset"] as const) {
+			const { service, client } = serviceWith();
+			client.failure = new SdkClientError(
+				code,
+				`SDK WebSocket reconnect attempts exhausted: ${code}`,
+				undefined,
+				{ attemptsConsumed: 2, attemptBudget: 2, elapsedMs: 25, reason: "attempts_exhausted" },
+				{ transport: true },
+			);
+			const outcome = await service.create({
+				actor,
+				capability: "session.create",
+				requestKey: `typed-${code}`,
+				target,
+			});
+			expect(outcome).toMatchObject({ ok: false, certainty: "retryable", error: { code } });
+
+			const lookup = await service.lookup({
+				actor,
+				capability: "session.lookup",
+				operation: "session.create",
+				requestKey: `typed-lookup-${code}`,
+				target,
+			});
+			expect(lookup).toMatchObject({
+				ok: false,
+				operation: "session.lookup",
+				status: "unavailable",
+				certainty: "retryable",
+				error: { code },
+			});
+		}
 	});
 
 	it("maps Broker certainty codes and treats malformed responses as uncertain", async () => {

@@ -1,7 +1,7 @@
 {
 	"type": "module",
 	"name": "@gajae-code/ai",
-	"version": "0.24.0",
+	"version": "0.24.1",
 	"description": "Unified LLM API with automatic model discovery and provider configuration",
 	"homepage": "https://gajae-code.com",
 	"author": "Yeachan-Heo and Gajae Code Contributors",
@@ -65,6 +65,10 @@
 		"./core": {
 			"types": "./src/core.ts",
 			"import": "./src/core.ts"
+		},
+		"./thinking-efforts": {
+			"types": "./src/thinking-efforts.ts",
+			"import": "./src/thinking-efforts.ts"
 		},
 		".": {
 			"types": "./src/index.ts",

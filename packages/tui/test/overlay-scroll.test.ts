@@ -93,6 +93,7 @@ describe("TUI overlays", () => {
 	let previousZellij: string | undefined;
 	let previousTmuxPane: string | undefined;
 	let previousGjcTmuxLaunched: string | undefined;
+	let previousPsmuxSession: string | undefined;
 	let previousTerm: string | undefined;
 	let previousLegacyFullRender: string | undefined;
 	let previousImeCursor: string | undefined;
@@ -104,6 +105,7 @@ describe("TUI overlays", () => {
 		previousLegacyFullRender = Bun.env.PI_TUI_LEGACY_MULTIPLEXER_FULL_RENDER;
 		previousTmuxPane = Bun.env.TMUX_PANE;
 		previousGjcTmuxLaunched = Bun.env.GJC_TMUX_LAUNCHED;
+		previousPsmuxSession = Bun.env.PSMUX_SESSION;
 		previousTerm = Bun.env.TERM;
 		previousImeCursor = Bun.env.GJC_TUI_IME_CURSOR;
 		delete Bun.env.TMUX;
@@ -112,6 +114,7 @@ describe("TUI overlays", () => {
 		delete Bun.env.PI_TUI_LEGACY_MULTIPLEXER_FULL_RENDER;
 		delete Bun.env.TMUX_PANE;
 		delete Bun.env.GJC_TMUX_LAUNCHED;
+		delete Bun.env.PSMUX_SESSION;
 		delete Bun.env.GJC_TUI_IME_CURSOR;
 		Bun.env.TERM = "xterm-256color";
 	});
@@ -237,6 +240,11 @@ describe("TUI overlays", () => {
 			delete Bun.env.GJC_TMUX_LAUNCHED;
 		} else {
 			Bun.env.GJC_TMUX_LAUNCHED = previousGjcTmuxLaunched;
+		}
+		if (previousPsmuxSession === undefined) {
+			delete Bun.env.PSMUX_SESSION;
+		} else {
+			Bun.env.PSMUX_SESSION = previousPsmuxSession;
 		}
 		if (previousTerm === undefined) {
 			delete Bun.env.TERM;

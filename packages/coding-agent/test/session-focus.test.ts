@@ -4,7 +4,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentEvent } from "@gajae-code/agent-core";
 import type { AssistantMessage } from "@gajae-code/ai/core";
+import { getKeybindings, setKeybindings } from "@gajae-code/tui";
 import type { AsyncJobManager } from "../src/async/job-manager";
+import { KeybindingsManager } from "../src/config/keybindings";
+import { Settings } from "../src/config/settings";
 import * as focus from "../src/modes/components/session-observer-overlay";
 import { SessionObserverOverlayComponent } from "../src/modes/components/session-observer-overlay";
 import { SelectorController } from "../src/modes/controllers/selector-controller";
@@ -13,8 +16,12 @@ import { initTheme } from "../src/modes/theme/theme";
 import type { InteractiveModeContext } from "../src/modes/types";
 import { TASK_SUBAGENT_EVENT_CHANNEL, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../src/task/types";
 import { EventBus } from "../src/utils/event-bus";
+import { createMainRootStub } from "./helpers/main-root-stub";
 
-beforeAll(() => initTheme());
+beforeAll(async () => {
+	initTheme();
+	await Settings.init({ inMemory: true });
+});
 function setup() {
 	const bus = new EventBus();
 	const registry = new SessionObserverRegistry();
@@ -50,9 +57,9 @@ describe("focused sub-session", () => {
 		overlay.handleInput("\r");
 		expect(sent).toEqual([]);
 		expect(overlay.render(80).join("\n")).toContain("[paused]");
-		overlay.handleInput("]");
-		expect(overlay.render(80).join("\n")).toContain("[GJC] [closed]");
 		overlay.handleInput("[");
+		expect(overlay.render(80).join("\n")).toContain("[GJC] [closed]");
+		overlay.handleInput("]");
 		bus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, { id: "b", status: "started" });
 		overlay.refreshFromRegistry();
 		overlay.handleInput("i");
@@ -85,7 +92,7 @@ describe("focused sub-session", () => {
 		overlay.handleInput("s");
 		expect(view()).toContain("Sessions [3]");
 		expect(view()).toContain("[Task]");
-		for (let i = 0; i < 3; i++) overlay.handleInput("j");
+		for (let i = 0; i < 1; i++) overlay.handleInput("j");
 		hosted = [{ ...child, sessionId: "other", label: "Another" }, child];
 		overlay.handleInput("\r");
 		expect(view()).toContain("Hosted");
@@ -153,6 +160,19 @@ describe("focused sub-session", () => {
 					requestRender: () => {},
 				},
 			} as unknown as InteractiveModeContext;
+			const context = ctx as unknown as {
+				editor: unknown;
+				editorContainer: { clear(): void; addChild(child: unknown): void; detachChild?(child: unknown): void };
+				ui: { setFocus(component: unknown): void; requestRender(): void };
+				restoreComposer?: () => void;
+				mainRoot?: unknown;
+			};
+			context.mainRoot = createMainRootStub({
+				editor,
+				editorContainer: { clear() {}, addChild() {} },
+				ui: context.ui,
+				getRestoreComposer: () => context.restoreComposer,
+			});
 			await new SelectorController(ctx).showSessionObserver(registry);
 			expect(focused).not.toBe(editor);
 			if (returnViaRoster) {
@@ -246,7 +266,7 @@ describe("focused sub-session", () => {
 		});
 		const overlay = new SessionObserverOverlayComponent(registry, () => {}, ["ctrl+s"]);
 		overlay.focusSession("a");
-		expect(overlay.render(100).join("\n")).toContain("partial output");
+		expect(Bun.stripANSI(overlay.render(100).join("\n"))).toContain("Read a.ts");
 		emit(bus, "a", { type: "tool_execution_end", toolCallId: "t", toolName: "read", result: { content: [] } });
 		expect(registry.getSessions().find(s => s.id === "a")?.liveTools?.size).toBe(0);
 	});
@@ -300,6 +320,98 @@ describe("focused sub-session", () => {
 		expect(sent).toEqual(["b:hello"]);
 		expect(overlay.render(100).join("\n")).toContain("steer was not sent");
 		expect(overlay.render(100).join("\n")).toContain("hello");
+	});
+	test("preserves expanded paste draft text across session switches and other submissions", async () => {
+		const { registry } = setup();
+		const sent: string[] = [];
+		const overlay = new SessionObserverOverlayComponent(registry, () => {}, ["ctrl+s"], {
+			intervene: async (id, text) => {
+				sent.push(`${id}:${text}`);
+			},
+		});
+		const pastedText = Array.from({ length: 12 }, (_, index) => `pasted line ${index + 1}`).join("\n");
+		try {
+			overlay.focusSession("a");
+			overlay.handleInput("i");
+			overlay.handleInput(`\x1b[200~${pastedText}\x1b[201~`);
+			overlay.handleInput("\x1b");
+			overlay.focusSession("b");
+			overlay.handleInput("i");
+			overlay.handleInput("other session message");
+			overlay.handleInput("\r");
+			await Promise.resolve();
+			expect(sent).toEqual(["b:other session message"]);
+
+			overlay.focusSession("a");
+			overlay.handleInput("i");
+			overlay.handleInput("\r");
+			await Promise.resolve();
+			expect(sent).toEqual(["b:other session message", `a:${pastedText}`]);
+		} finally {
+			overlay.dispose();
+		}
+	});
+	test("clears a submitted prompt even when submit is rebound off Enter", async () => {
+		const { registry } = setup();
+		const sent: string[] = [];
+		const previous = getKeybindings();
+		setKeybindings(KeybindingsManager.inMemory({ "tui.input.submit": "ctrl+enter" }));
+		const overlay = new SessionObserverOverlayComponent(registry, () => {}, ["ctrl+s"], {
+			intervene: async (id, text) => {
+				sent.push(`${id}:${text}`);
+			},
+		});
+		try {
+			overlay.focusSession("a");
+			overlay.handleInput("i");
+			overlay.handleInput("first prompt");
+			overlay.handleInput("\r");
+			await Promise.resolve();
+			expect(sent).toEqual(["a:first prompt"]);
+
+			overlay.handleInput("i");
+			expect(overlay.render(100).join("\n")).not.toContain("first prompt");
+			overlay.handleInput("\r");
+			await Promise.resolve();
+			expect(sent).toEqual(["a:first prompt"]);
+		} finally {
+			overlay.dispose();
+			setKeybindings(previous);
+		}
+	});
+	test("routes configured submit keys through the composer and clears only after success", async () => {
+		const { registry } = setup();
+		const sent: string[] = [];
+		const previous = getKeybindings();
+		setKeybindings(KeybindingsManager.inMemory({ "tui.input.submit": "ctrl+s" }));
+		let fail = true;
+		const overlay = new SessionObserverOverlayComponent(registry, () => {}, ["ctrl+s"], {
+			intervene: async (id, text) => {
+				sent.push(`${id}:${text}`);
+				if (fail) throw new Error("Steer rejected; draft retained.");
+			},
+		});
+		try {
+			overlay.focusSession("a");
+			overlay.handleInput("i");
+			overlay.handleInput("configured draft");
+			overlay.handleInput("\x13");
+			await Promise.resolve();
+			expect(sent).toEqual(["a:configured draft"]);
+			expect(overlay.render(100).join("\n")).toContain("configured draft");
+
+			overlay.handleInput("\x1b");
+			overlay.handleInput("i");
+			fail = false;
+			overlay.handleInput("\x13");
+			await Promise.resolve();
+			expect(sent).toEqual(["a:configured draft", "a:configured draft"]);
+			overlay.handleInput("i");
+			expect(overlay.render(100).join("\n")).not.toContain("configured draft");
+		} finally {
+			overlay.dispose();
+			setKeybindings(previous);
+		}
 	});
 
 	test("streamed Task live message updates show the off-tail notice", () => {

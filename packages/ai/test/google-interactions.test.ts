@@ -1,9 +1,9 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import { Effort } from "../src/model-thinking";
 import { getBundledModels } from "../src/models";
 import { streamGoogleInteractions as stream } from "../src/providers/google-interactions";
 import { stream as dispatchStream, streamSimple as dispatchStreamSimple } from "../src/stream";
-import type { Context, FetchImpl, Model } from "../src/types";
+import type { Context, FetchImpl, Model, ProviderDispatch } from "../src/types";
 import { isRejectedAccessTokenFailure, transportFailureFacts } from "../src/utils/fallback-transport";
 
 const model: Model<"google-interactions"> = {
@@ -171,6 +171,59 @@ describe("google-interactions request", () => {
 			generation_config: { thinking_level: "low", thinking_summaries: "auto" },
 		});
 		expect(body.generation_config).not.toHaveProperty("temperature");
+	});
+
+	it("invokes onProviderDispatch with the final request and rejects redirects", async () => {
+		const inits: RequestInit[] = [];
+		const dispatch = vi.fn(async (_dispatch: ProviderDispatch) => {});
+		const fetch: FetchImpl = async (_url, init) => {
+			inits.push(init ?? {});
+			return sseResponse([
+				frame({ event_type: "step.start", index: 0, step: { type: "model_output" } }),
+				frame({ event_type: "interaction.completed", interaction: { status: "completed" } }),
+			]);
+		};
+		const message = await stream(model, context, {
+			apiKey: "token",
+			fetch,
+			onProviderDispatch: dispatch,
+		}).result();
+
+		expect(message.stopReason).toBe("stop");
+		expect(dispatch).toHaveBeenCalledTimes(1);
+		expect(dispatch.mock.calls[0]?.[0]).toMatchObject({
+			api: model.api,
+			url: `${model.baseUrl}/interactions:createPerUserQuota`,
+			method: "POST",
+		});
+		expect(dispatch.mock.calls[0]?.[0].headers.get("authorization")).toBe("Bearer token");
+		expect(inits[0]?.redirect).toBe("error");
+	});
+
+	it("refuses a retried Google Interactions attempt locally before fetch", async () => {
+		let fetchCalls = 0;
+		const fetch: FetchImpl = async () => {
+			fetchCalls++;
+			return new Response("", { status: 500, headers: { "retry-after-ms": "0" } });
+		};
+		let dispatchCalls = 0;
+		const message = await stream(model, context, {
+			apiKey: "token",
+			fetch,
+			maxRetries: 1,
+			onProviderDispatch: async () => {
+				dispatchCalls++;
+				if (dispatchCalls === 2) {
+					throw Object.assign(new Error("Provider configuration changed."), { code: "model_unavailable" });
+				}
+			},
+		}).result();
+
+		expect(dispatchCalls).toBe(2);
+		expect(fetchCalls).toBe(1);
+		expect(message.stopReason).toBe("error");
+		expect(message.errorKind).toBe("local_dispatch_refusal");
+		expect(message.errorCode).toBe("model_unavailable");
 	});
 });
 

@@ -2,12 +2,13 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { exactUnlink, type NativeExactFileIdentity } from "@gajae-code/natives";
+import type { NativeExactFileIdentity } from "@gajae-code/natives";
+import * as piNatives from "@gajae-code/natives";
 import { canonicalEnvKey, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { processStartTime } from "../config/file-lock";
 import { processIncarnation } from "../sdk/broker/process-incarnation";
-import { shortenPath } from "../tools/render-utils";
+import { shortenPath } from "../utils/shorten-path";
 
 export type GjcLaunchWorktreeMode =
 	| { enabled: false }
@@ -40,6 +41,22 @@ export interface LaunchWorktreeAbortOptions {
 	signal?: AbortSignal;
 	deadlineAt?: number;
 	now?: () => number;
+	/**
+	 * Neutralize configured smudge/process/clean Git filter drivers during this operation.
+	 * Model-triggered preparation opts in; user-started launches keep normal filters.
+	 */
+	suppressGitFilters?: boolean;
+}
+
+interface WorktreeGitPolicy {
+	readonly suppressFilters: boolean;
+}
+
+const NORMAL_WORKTREE_GIT_POLICY: WorktreeGitPolicy = { suppressFilters: false };
+const SUPPRESSED_WORKTREE_GIT_POLICY: WorktreeGitPolicy = { suppressFilters: true };
+
+function worktreeGitPolicy(options?: LaunchWorktreeAbortOptions): WorktreeGitPolicy {
+	return options?.suppressGitFilters ? SUPPRESSED_WORKTREE_GIT_POLICY : NORMAL_WORKTREE_GIT_POLICY;
 }
 
 export class LaunchWorktreeRefusal extends Error {}
@@ -153,11 +170,61 @@ async function spawnProcessGroup(
 	}
 }
 
-/** Worktree preparation must never run repository hooks before child restrictions apply. */
-const GIT_HOOK_SUPPRESSION_ARGS = ["-c", "core.hooksPath="] as const;
+/** Worktree preparation must never run repository hooks or configured filter commands. */
+const GIT_PREPARATION_POLICY_BASE_ARGS = ["-c", "core.hooksPath=", "-c", "core.fsmonitor=false"] as const;
 
-function runGit(cwd: string, args: string[]): string {
-	const result = Bun.spawnSync(["git", ...GIT_HOOK_SUPPRESSION_ARGS, ...args], {
+/**
+ * A Git configuration policy for worktree preparation. Model-triggered preparation opts into
+ * filter suppression because checkout evaluates `.gitattributes` filter drivers from effective
+ * Git config in the Broker's OS-user context; user-started launches keep the configured filters.
+ */
+function worktreeGitPolicyArgs(cwd: string, policy: WorktreeGitPolicy = NORMAL_WORKTREE_GIT_POLICY): string[] {
+	const args: string[] = [...GIT_PREPARATION_POLICY_BASE_ARGS];
+	if (!policy.suppressFilters) return args;
+	const result = Bun.spawnSync(
+		[
+			"git",
+			...GIT_PREPARATION_POLICY_BASE_ARGS,
+			"config",
+			"--includes",
+			"--name-only",
+			"--get-regexp",
+			"^filter\\..*\\.(smudge|process|clean|required)$",
+		],
+		{
+			env: projectSafeSpawnEnv(),
+			cwd,
+			stdout: "pipe",
+			stderr: "pipe",
+		},
+	);
+	if (result.exitCode === 1) return args;
+	if (result.exitCode !== 0) {
+		const stderr = sanitizeWorktreeDiagnostic(result.stderr.toString().trim());
+		throw new Error(stderr || "Unable to inspect Git filter configuration for worktree preparation.");
+	}
+	const drivers = new Set<string>();
+	for (const line of result.stdout.toString().split(/\r?\n/)) {
+		const match = /^filter\.(.+)\.(?:smudge|process|clean|required)$/iu.exec(line.trim());
+		if (match?.[1]) drivers.add(match[1]);
+	}
+	for (const driver of drivers) {
+		args.push(
+			"-c",
+			`filter.${driver}.smudge=`,
+			"-c",
+			`filter.${driver}.process=`,
+			"-c",
+			`filter.${driver}.clean=`,
+			"-c",
+			`filter.${driver}.required=false`,
+		);
+	}
+	return args;
+}
+
+function runGit(cwd: string, args: string[], policy: WorktreeGitPolicy = NORMAL_WORKTREE_GIT_POLICY): string {
+	const result = Bun.spawnSync(["git", ...worktreeGitPolicyArgs(cwd, policy), ...args], {
 		env: projectSafeSpawnEnv(),
 		cwd,
 		stdout: "pipe",
@@ -168,15 +235,26 @@ function runGit(cwd: string, args: string[]): string {
 	throw new Error(stderr || `git ${args.join(" ")} failed`);
 }
 
-function tryRunGit(cwd: string, args: string[]): string | null {
-	const result = Bun.spawnSync(["git", ...GIT_HOOK_SUPPRESSION_ARGS, ...args], {
-		env: projectSafeSpawnEnv(),
-		cwd,
-		stdout: "pipe",
-		stderr: "pipe",
-	});
-	return result.exitCode === 0 ? result.stdout.toString().trim() : null;
+function tryRunGit(cwd: string, args: string[], policy: WorktreeGitPolicy = NORMAL_WORKTREE_GIT_POLICY): string | null {
+	try {
+		const result = Bun.spawnSync(["git", ...worktreeGitPolicyArgs(cwd, policy), ...args], {
+			env: projectSafeSpawnEnv(),
+			cwd,
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		return result.exitCode === 0 ? result.stdout.toString().trim() : null;
+	} catch {
+		return null;
+	}
 }
+
+// Keep the directory component comfortably inside the common 255-byte filename
+// limit even after sibling lock, owner, and quarantine files add fixed prefixes
+// and suffixes (up to ~60 bytes).
+const MAX_WORKTREE_SLUG_BYTES = 192;
+const WORKTREE_SLUG_DIGEST_CHARS = 8;
+const MAX_WORKTREE_SLUG_PREFIX_CHARS = MAX_WORKTREE_SLUG_BYTES - 1 - WORKTREE_SLUG_DIGEST_CHARS;
 
 function sanitizePathToken(value: string): string {
 	const readable = value
@@ -184,8 +262,8 @@ function sanitizePathToken(value: string): string {
 		.replace(/[^a-z0-9]+/g, "-")
 		.replace(/-+/g, "-")
 		.replace(/^-|-$/g, "");
-	const prefix = readable || "default";
-	const digest = crypto.createHash("sha256").update(value).digest("hex").slice(0, 8);
+	const prefix = (readable || "default").slice(0, MAX_WORKTREE_SLUG_PREFIX_CHARS).replace(/-+$/g, "") || "default";
+	const digest = crypto.createHash("sha256").update(value).digest("hex").slice(0, WORKTREE_SLUG_DIGEST_CHARS);
 	return `${prefix}-${digest}`;
 }
 
@@ -345,8 +423,8 @@ function validateBranchName(repoRoot: string, branchName: string): void {
 	throw new Error(stderr || `invalid_worktree_branch:${branchName}`);
 }
 
-function listWorktrees(repoRoot: string): GitWorktreeEntry[] {
-	const raw = runGit(repoRoot, ["worktree", "list", "--porcelain"]);
+function listWorktrees(repoRoot: string, policy: WorktreeGitPolicy = NORMAL_WORKTREE_GIT_POLICY): GitWorktreeEntry[] {
+	const raw = runGit(repoRoot, ["worktree", "list", "--porcelain"], policy);
 	if (!raw) return [];
 	return raw
 		.split(/\n\n+/)
@@ -511,20 +589,24 @@ function ensureBucketDirUsable(bucketPath: string): void {
 	}
 }
 
-function pruneStaleWorktreePath(repoRoot: string): void {
-	runGit(repoRoot, ["worktree", "prune"]);
+function pruneStaleWorktreePath(repoRoot: string, policy: WorktreeGitPolicy = NORMAL_WORKTREE_GIT_POLICY): void {
+	runGit(repoRoot, ["worktree", "prune"], policy);
 }
 
-function readWorktreeEntryFromPath(repoRoot: string, worktreePath: string): GitWorktreeEntry | null {
+function readWorktreeEntryFromPath(
+	repoRoot: string,
+	worktreePath: string,
+	policy: WorktreeGitPolicy = NORMAL_WORKTREE_GIT_POLICY,
+): GitWorktreeEntry | null {
 	if (!fs.existsSync(worktreePath)) return null;
 	if (!fs.existsSync(path.join(worktreePath, ".git"))) return null;
-	const repoCommonDir = tryRunGit(repoRoot, ["rev-parse", "--git-common-dir"]);
-	const worktreeCommonDir = tryRunGit(worktreePath, ["rev-parse", "--git-common-dir"]);
+	const repoCommonDir = tryRunGit(repoRoot, ["rev-parse", "--git-common-dir"], policy);
+	const worktreeCommonDir = tryRunGit(worktreePath, ["rev-parse", "--git-common-dir"], policy);
 	if (!repoCommonDir || !worktreeCommonDir) return null;
 	if (path.resolve(repoRoot, repoCommonDir) !== path.resolve(worktreePath, worktreeCommonDir)) return null;
-	const head = tryRunGit(worktreePath, ["rev-parse", "HEAD"]);
+	const head = tryRunGit(worktreePath, ["rev-parse", "HEAD"], policy);
 	if (!head) return null;
-	const branchRef = tryRunGit(worktreePath, ["symbolic-ref", "-q", "HEAD"]);
+	const branchRef = tryRunGit(worktreePath, ["symbolic-ref", "-q", "HEAD"], policy);
 	return { path: path.resolve(worktreePath), head, branchRef, detached: !branchRef };
 }
 
@@ -539,8 +621,8 @@ function resolveCanonicalRepoRoot(cwd: string): string {
 	return ownerRoot;
 }
 
-function isWorktreeDirty(worktreePath: string): boolean {
-	return runGit(worktreePath, ["status", "--porcelain"]).length > 0;
+function isWorktreeDirty(worktreePath: string, policy: WorktreeGitPolicy = NORMAL_WORKTREE_GIT_POLICY): boolean {
+	return runGit(worktreePath, ["status", "--porcelain"], policy).length > 0;
 }
 
 /** Porcelain status is clean when the only unique state is commits on this detached HEAD. */
@@ -566,12 +648,17 @@ function formatWorktreeDiverged(worktreePath: string, existingHead: string, base
 	].join("\n");
 }
 
-function reuseDetachedLaunchHead(plan: GjcLaunchWorktreePlan, existingHead: string, dirty: boolean): void {
+function reuseDetachedLaunchHead(
+	plan: GjcLaunchWorktreePlan,
+	existingHead: string,
+	dirty: boolean,
+	policy: WorktreeGitPolicy = NORMAL_WORKTREE_GIT_POLICY,
+): void {
 	if (dirty) throw new Error(`worktree_dirty:${plan.worktreePath}`);
 	if (!isCommitAncestor(plan.worktreePath, existingHead, plan.baseRef)) {
 		throw new Error(formatWorktreeDiverged(plan.worktreePath, existingHead, plan.baseRef));
 	}
-	runGit(plan.worktreePath, [...GIT_HOOK_SUPPRESSION_ARGS, "checkout", "--detach", plan.baseRef]);
+	runGit(plan.worktreePath, ["checkout", "--detach", plan.baseRef], policy);
 }
 
 function resolveOptionalWorktreeName(args: string[], index: number): { name: string | null; nextIndex: number } {
@@ -871,9 +958,9 @@ function realpathEscapesRepository(repoRoot: string, targetPath: string): boolea
 	return relativeReal.startsWith(`..${path.sep}`) || relativeReal === ".." || path.isAbsolute(relativeReal);
 }
 
-function pruneWorktreeRegistration(repoRoot: string): void {
+function pruneWorktreeRegistration(repoRoot: string, policy: WorktreeGitPolicy = NORMAL_WORKTREE_GIT_POLICY): void {
 	try {
-		runGit(repoRoot, ["worktree", "prune"]);
+		runGit(repoRoot, ["worktree", "prune"], policy);
 	} catch {
 		// Best-effort. Callers report their own failure.
 	}
@@ -888,16 +975,20 @@ function pruneWorktreeRegistration(repoRoot: string): void {
  * worktree. An in-repo path whose parent resolves outside the repository is
  * left untouched. A real directory is still removed with `--force`.
  */
-function removeCreatedWorktree(repoRoot: string, worktreePath: string): boolean {
+function removeCreatedWorktree(
+	repoRoot: string,
+	worktreePath: string,
+	policy: WorktreeGitPolicy = NORMAL_WORKTREE_GIT_POLICY,
+): boolean {
 	let stat: fs.Stats | undefined;
 	try {
 		stat = fs.lstatSync(worktreePath);
 	} catch (error) {
 		if (fileSystemErrorCode(error) === "ENOENT") {
-			pruneWorktreeRegistration(repoRoot);
+			pruneWorktreeRegistration(repoRoot, policy);
 			return true;
 		}
-		pruneWorktreeRegistration(repoRoot);
+		pruneWorktreeRegistration(repoRoot, policy);
 		return false;
 	}
 	// A retargeted in-repo bucket can place this path's parent outside the repository.
@@ -906,7 +997,7 @@ function removeCreatedWorktree(repoRoot: string, worktreePath: string): boolean 
 		lexicalPathInsideRepository(repoRoot, worktreePath) &&
 		realpathEscapesRepository(repoRoot, path.dirname(worktreePath))
 	) {
-		pruneWorktreeRegistration(repoRoot);
+		pruneWorktreeRegistration(repoRoot, policy);
 		return false;
 	}
 	if (stat?.isSymbolicLink()) {
@@ -917,7 +1008,7 @@ function removeCreatedWorktree(repoRoot: string, worktreePath: string): boolean 
 			// The link may already be gone.
 			removed = fileSystemErrorCode(error) === "ENOENT";
 		}
-		pruneWorktreeRegistration(repoRoot);
+		pruneWorktreeRegistration(repoRoot, policy);
 		return removed;
 	}
 	if (
@@ -925,21 +1016,24 @@ function removeCreatedWorktree(repoRoot: string, worktreePath: string): boolean 
 		lexicalPathInsideRepository(repoRoot, worktreePath) &&
 		realpathEscapesRepository(repoRoot, worktreePath)
 	) {
-		pruneWorktreeRegistration(repoRoot);
+		pruneWorktreeRegistration(repoRoot, policy);
 		return false;
 	}
 	try {
-		runGit(repoRoot, ["worktree", "remove", "--force", worktreePath]);
+		runGit(repoRoot, ["worktree", "remove", "--force", worktreePath], policy);
 		return true;
 	} catch {
-		pruneWorktreeRegistration(repoRoot);
+		pruneWorktreeRegistration(repoRoot, policy);
 		return false;
 	}
 }
 
 /** Best-effort removal of a worktree GJC just created, used when a later step must roll it back. */
-function rollbackCreatedWorktree(plan: GjcLaunchWorktreePlan): void {
-	removeCreatedWorktree(plan.repoRoot, plan.worktreePath);
+function rollbackCreatedWorktree(
+	plan: GjcLaunchWorktreePlan,
+	policy: WorktreeGitPolicy = NORMAL_WORKTREE_GIT_POLICY,
+): void {
+	removeCreatedWorktree(plan.repoRoot, plan.worktreePath, policy);
 }
 
 /**
@@ -951,7 +1045,11 @@ function rollbackCreatedWorktree(plan: GjcLaunchWorktreePlan): void {
  * newly created worktree back so a retry starts clean, preserves the stash for manual recovery,
  * and throws — success is never reported when restoration did not complete.
  */
-export function commitPreWorktreeRestore(handle: EvacuationHandle, plan: GjcLaunchWorktreePlan): void {
+export function commitPreWorktreeRestore(
+	handle: EvacuationHandle,
+	plan: GjcLaunchWorktreePlan,
+	policy: WorktreeGitPolicy = NORMAL_WORKTREE_GIT_POLICY,
+): void {
 	try {
 		handle.restore({ preserveStash: plan.ownershipProof !== undefined });
 		if (
@@ -962,7 +1060,7 @@ export function commitPreWorktreeRestore(handle: EvacuationHandle, plan: GjcLaun
 			throw new Error("Restored .gjc contents did not match the preserved backup.");
 		}
 	} catch (error) {
-		rollbackCreatedWorktree(plan);
+		rollbackCreatedWorktree(plan, policy);
 		const detail = error instanceof Error ? error.message : String(error);
 		const recovery = handle.stashPath
 			? `The stashed launcher .gjc was preserved at ${handle.stashPath} for manual recovery.`
@@ -1111,7 +1209,7 @@ export function acquireTargetLock(worktreePath: string): () => void {
 				) {
 					throw targetLockedError(worktreePath, lockPath);
 				}
-				const removed = exactUnlink(lockPath, existing.identity);
+				const removed = piNatives.exactUnlink(lockPath, existing.identity);
 				if (!removed.ok) throw targetLockedError(worktreePath, lockPath);
 			}
 		}
@@ -1130,7 +1228,7 @@ export function acquireTargetLock(worktreePath: string): () => void {
 		try {
 			const current = readTargetLock(lockPath);
 			if (!current || current.record.lockId !== record.lockId) return;
-			exactUnlink(lockPath, current.identity);
+			piNatives.exactUnlink(lockPath, current.identity);
 		} catch {
 			// Best-effort release; a stranded dead-owner lockfile is reclaimed on the next launch.
 		}
@@ -1138,8 +1236,22 @@ export function acquireTargetLock(worktreePath: string): () => void {
 }
 
 const WORKTREE_OWNERSHIP_MARKER = "gjc-claim-ownership";
+const WORKTREE_DEPENDENCY_MARKER = "gjc-claim-dependencies";
+const CLAIM_DEPENDENCY_PATHS = ["node_modules"] as const;
+const MAX_CLAIM_DEPENDENCY_PATHS = 4096;
+const MAX_CLAIM_DEPENDENCY_PATH_LENGTH = 1024;
+const MAX_CLAIM_DEPENDENCY_MARKER_BYTES = 1024 * 1024;
 
-function worktreeAdminDir(plan: GjcLaunchWorktreePlan): string | null {
+interface WorktreeDependencyMarkerV2 {
+	version: 2;
+	ownershipProof: string;
+	paths: readonly string[];
+}
+
+function worktreeAdminDir(
+	plan: GjcLaunchWorktreePlan,
+	policy: WorktreeGitPolicy = NORMAL_WORKTREE_GIT_POLICY,
+): string | null {
 	try {
 		const dotGitPath = path.join(plan.worktreePath, ".git");
 		const dotGitStat = fs.lstatSync(dotGitPath);
@@ -1148,7 +1260,7 @@ function worktreeAdminDir(plan: GjcLaunchWorktreePlan): string | null {
 		const line = contents.split(/\r?\n/).find(value => value.startsWith("gitdir:"));
 		if (!line) return null;
 		const adminDir = path.resolve(plan.worktreePath, line.slice("gitdir:".length).trim());
-		const commonDirRaw = tryRunGit(plan.repoRoot, ["rev-parse", "--git-common-dir"]);
+		const commonDirRaw = tryRunGit(plan.repoRoot, ["rev-parse", "--git-common-dir"], policy);
 		if (!commonDirRaw) return null;
 		const commonDir = path.resolve(plan.repoRoot, commonDirRaw);
 		const relative = path.relative(commonDir, adminDir);
@@ -1162,9 +1274,12 @@ function worktreeAdminDir(plan: GjcLaunchWorktreePlan): string | null {
 	}
 }
 
-function writeWorktreeOwnershipMarker(plan: GjcLaunchWorktreePlan): void {
+function writeWorktreeOwnershipMarker(
+	plan: GjcLaunchWorktreePlan,
+	policy: WorktreeGitPolicy = NORMAL_WORKTREE_GIT_POLICY,
+): void {
 	if (!plan.ownershipProof) return;
-	const adminDir = worktreeAdminDir(plan);
+	const adminDir = worktreeAdminDir(plan, policy);
 	if (!adminDir) throw new Error(`worktree_ownership_unverified:${plan.worktreePath}`);
 	fs.writeFileSync(path.join(adminDir, WORKTREE_OWNERSHIP_MARKER), plan.ownershipProof, {
 		encoding: "utf8",
@@ -1173,8 +1288,238 @@ function writeWorktreeOwnershipMarker(plan: GjcLaunchWorktreePlan): void {
 	});
 }
 
-function readWorktreeOwnershipMarker(plan: GjcLaunchWorktreePlan): string | null {
-	const adminDir = worktreeAdminDir(plan);
+function isSafeRelativeWorktreePath(value: string): boolean {
+	if (
+		value.length === 0 ||
+		value.length > MAX_CLAIM_DEPENDENCY_PATH_LENGTH ||
+		value.includes("\0") ||
+		path.isAbsolute(value)
+	)
+		return false;
+	const segments = value.split(/[\\/]/u);
+	return segments.every(segment => segment.length > 0 && segment !== "." && segment !== "..");
+}
+
+function worktreeDependencyMarkerPath(
+	plan: GjcLaunchWorktreePlan,
+	policy: WorktreeGitPolicy = NORMAL_WORKTREE_GIT_POLICY,
+): string | null {
+	const adminDir = worktreeAdminDir(plan, policy);
+	return adminDir ? path.join(adminDir, WORKTREE_DEPENDENCY_MARKER) : null;
+}
+
+function normalizeWorkspacePattern(raw: string): string | null {
+	let value = raw.trim().replaceAll("\\", "/");
+	while (value.startsWith("./")) value = value.slice(2);
+	while (value.endsWith("/")) value = value.slice(0, -1);
+	if (!value || value === "." || path.posix.isAbsolute(value) || /^[A-Za-z]:\//u.test(value)) return null;
+	const segments = value.split("/");
+	if (segments.some(segment => segment.length === 0 || segment === "." || segment === "..")) return null;
+	return value;
+}
+
+function workspacePatterns(worktreePath: string, manifest: WorkspacePackageManifest | null): string[] {
+	const patterns: string[] = [];
+	const workspaces = manifest?.workspaces;
+	const declared = Array.isArray(workspaces)
+		? workspaces
+		: workspaces && typeof workspaces === "object"
+			? (workspaces as { packages?: unknown }).packages
+			: null;
+	if (Array.isArray(declared)) {
+		for (const pattern of declared) if (typeof pattern === "string") patterns.push(pattern);
+	}
+	try {
+		const yamlPath = path.join(worktreePath, "pnpm-workspace.yaml");
+		if (fs.existsSync(yamlPath)) {
+			const parsed: unknown = Bun.YAML.parse(fs.readFileSync(yamlPath, "utf8"));
+			if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+				const packages = (parsed as { packages?: unknown }).packages;
+				if (Array.isArray(packages)) {
+					for (const pattern of packages) if (typeof pattern === "string") patterns.push(pattern);
+				}
+			}
+		}
+	} catch {
+		// Malformed workspace metadata falls back to the root dependency directory.
+	}
+	return [...new Set(patterns)];
+}
+
+function workspaceDependencyPaths(worktreePath: string, patterns: string[]): string[] {
+	const positive: string[] = [];
+	const negative = new Set<string>();
+	for (const raw of patterns) {
+		const trimmed = raw.trim();
+		const negated = trimmed.startsWith("!");
+		const pattern = normalizeWorkspacePattern(negated ? trimmed.slice(1) : trimmed);
+		if (!pattern) continue;
+		if (negated) negative.add(pattern);
+		else positive.push(pattern);
+	}
+	const excluded = [...negative].map(pattern => new Bun.Glob(pattern));
+	const directories = new Set<string>();
+	for (const pattern of positive) {
+		let matches: string[];
+		try {
+			matches = [...new Bun.Glob(`${pattern}/package.json`).scanSync({ cwd: worktreePath, onlyFiles: true })];
+		} catch {
+			continue;
+		}
+		for (const match of matches) {
+			const normalized = match.replaceAll("\\", "/");
+			const directory = path.posix.dirname(normalized);
+			if (
+				directory === "." ||
+				path.posix.isAbsolute(directory) ||
+				directory.split("/").includes("node_modules") ||
+				excluded.some(glob => glob.match(directory))
+			)
+				continue;
+			directories.add(directory);
+		}
+	}
+	return [...directories].sort().map(directory => `${directory}/node_modules`);
+}
+
+function claimDependencyPaths(plan: GjcLaunchWorktreePlan): string[] {
+	const paths = new Set<string>(CLAIM_DEPENDENCY_PATHS);
+	let manifest: WorkspacePackageManifest | null = null;
+	try {
+		manifest = readWorkspacePackageManifest(plan.worktreePath);
+	} catch {
+		manifest = null;
+	}
+	const patterns = workspacePatterns(plan.worktreePath, manifest);
+	if (patterns.length === 0) return [...paths];
+	for (const dependencyPath of workspaceDependencyPaths(plan.worktreePath, patterns)) {
+		if (isSafeRelativeWorktreePath(dependencyPath)) paths.add(dependencyPath);
+	}
+	return [...paths];
+}
+
+function dependencyPathPreExisted(plan: GjcLaunchWorktreePlan, relative: string): boolean {
+	const root = path.resolve(plan.worktreePath);
+	const target = path.resolve(root, relative);
+	const contained = path.relative(root, target);
+	if (!contained || contained.startsWith(`..${path.sep}`) || contained === ".." || path.isAbsolute(contained))
+		return true;
+	try {
+		fs.lstatSync(target);
+		return true;
+	} catch (error) {
+		return fileSystemErrorCode(error) !== "ENOENT";
+	}
+}
+
+/**
+ * Record dependency output this claim is about to create so a later interruption
+ * can distinguish claim-created ignored files from unrelated user work.
+ */
+export function recordClaimDependencyOutput(
+	plan: GjcLaunchWorktreePlan,
+	options?: { suppressGitFilters?: boolean },
+): void {
+	if (!plan.ownershipProof) return;
+	const policy = worktreeGitPolicy(options);
+	const markerPath = worktreeDependencyMarkerPath(plan, policy);
+	if (!markerPath) return;
+	// Only paths absent before preparation are claim-owned output. A repository may
+	// legitimately checkout root or nested node_modules content; pre-existing paths
+	// and checkout-materialized tracked files must survive interrupted recovery.
+	const paths = claimDependencyPaths(plan).filter(relative => !dependencyPathPreExisted(plan, relative));
+	if (paths.length === 0 || paths.length > MAX_CLAIM_DEPENDENCY_PATHS) return;
+	const marker: WorktreeDependencyMarkerV2 = {
+		version: 2,
+		ownershipProof: plan.ownershipProof,
+		paths,
+	};
+	const serialized = JSON.stringify(marker);
+	if (Buffer.byteLength(serialized, "utf8") > MAX_CLAIM_DEPENDENCY_MARKER_BYTES) return;
+	const tempPath = `${markerPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+	try {
+		fs.writeFileSync(tempPath, serialized, { encoding: "utf8", flag: "wx", mode: 0o600 });
+		fs.renameSync(tempPath, markerPath);
+	} finally {
+		try {
+			fs.rmSync(tempPath, { force: true });
+		} catch {
+			// Best-effort cleanup of the publication temp file.
+		}
+	}
+}
+
+function readClaimDependencyMarker(
+	plan: GjcLaunchWorktreePlan,
+	policy: WorktreeGitPolicy = NORMAL_WORKTREE_GIT_POLICY,
+): WorktreeDependencyMarkerV2 | null {
+	if (!plan.ownershipProof) return null;
+	const markerPath = worktreeDependencyMarkerPath(plan, policy);
+	if (!markerPath) return null;
+	try {
+		const stat = fs.lstatSync(markerPath);
+		if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_CLAIM_DEPENDENCY_MARKER_BYTES) return null;
+		const parsed: unknown = JSON.parse(fs.readFileSync(markerPath, "utf8"));
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+		const candidate = parsed as Record<string, unknown>;
+		const paths = candidate.paths;
+		if (
+			candidate.version !== 2 ||
+			candidate.ownershipProof !== plan.ownershipProof ||
+			!Array.isArray(paths) ||
+			paths.length === 0 ||
+			paths.length > MAX_CLAIM_DEPENDENCY_PATHS ||
+			!paths.every(value => typeof value === "string" && isSafeRelativeWorktreePath(value))
+		)
+			return null;
+		return { version: 2, ownershipProof: plan.ownershipProof, paths: paths as string[] };
+	} catch {
+		return null;
+	}
+}
+
+function removeClaimDependencyOutput(
+	plan: GjcLaunchWorktreePlan,
+	policy: WorktreeGitPolicy = NORMAL_WORKTREE_GIT_POLICY,
+): boolean {
+	const marker = readClaimDependencyMarker(plan, policy);
+	if (!marker) return true;
+	const root = path.resolve(plan.worktreePath);
+	for (const relative of marker.paths) {
+		const target = path.resolve(root, relative);
+		const contained = path.relative(root, target);
+		if (!contained || contained.startsWith(`..${path.sep}`) || contained === ".." || path.isAbsolute(contained))
+			return false;
+		let stat: fs.Stats;
+		try {
+			stat = fs.lstatSync(target);
+		} catch (error) {
+			if (fileSystemErrorCode(error) === "ENOENT") continue;
+			return false;
+		}
+		try {
+			if (stat.isSymbolicLink()) fs.unlinkSync(target);
+			else fs.rmSync(target, { recursive: true, force: true });
+		} catch {
+			return false;
+		}
+	}
+	const markerPath = worktreeDependencyMarkerPath(plan, policy);
+	if (markerPath) {
+		try {
+			fs.rmSync(markerPath, { force: true });
+		} catch {
+			return false;
+		}
+	}
+	return true;
+}
+
+function readWorktreeOwnershipMarker(
+	plan: GjcLaunchWorktreePlan,
+	policy: WorktreeGitPolicy = NORMAL_WORKTREE_GIT_POLICY,
+): string | null {
+	const adminDir = worktreeAdminDir(plan, policy);
 	if (!adminDir) return null;
 	try {
 		const markerPath = path.join(adminDir, WORKTREE_OWNERSHIP_MARKER);
@@ -1212,13 +1557,15 @@ function writeWorktreeOwnershipSidecar(plan: GjcLaunchWorktreePlan): void {
 	fs.writeFileSync(sidecarPath, plan.ownershipProof, { encoding: "utf8", flag: "wx", mode: 0o600 });
 }
 
-function removeWorktreeOwnershipSidecar(plan: GjcLaunchWorktreePlan): void {
-	if (!plan.ownershipProof || readWorktreeOwnershipSidecar(plan) !== plan.ownershipProof) return;
+function removeWorktreeOwnershipSidecar(plan: GjcLaunchWorktreePlan): boolean {
+	if (!plan.ownershipProof) return true;
+	if (readWorktreeOwnershipSidecar(plan) !== plan.ownershipProof) return true;
 	try {
 		fs.rmSync(worktreeOwnershipSidecarPath(plan.worktreePath), { force: true });
 	} catch {
-		// Best-effort cleanup of the claim ownership sidecar.
+		return false;
 	}
+	return readWorktreeOwnershipSidecar(plan) !== plan.ownershipProof;
 }
 
 function buildWorktreeAddArgs(plan: GjcLaunchWorktreePlan, branchAlreadyExisted: boolean): string[] {
@@ -1241,25 +1588,27 @@ export function ensureLaunchWorktree(
 	if (options?.signal || options?.deadlineAt !== undefined) {
 		throw new Error("ensureLaunchWorktree is synchronous; use ensureLaunchWorktreeCancellable for abortable prep.");
 	}
-	return ensureLaunchWorktreeSync(plan);
+	return ensureLaunchWorktreeSync(plan, options);
 }
 
 function ensureLaunchWorktreeSync(
 	plan: GjcLaunchWorktreePlan | { enabled: false },
+	options?: LaunchWorktreeAbortOptions,
 ): GjcLaunchWorktreeResult | { enabled: false } {
 	if (!plan.enabled) return { enabled: false };
+	const policy = worktreeGitPolicy(options);
 	const bucketPath = path.dirname(plan.worktreePath);
 	inspectBucketDir(bucketPath);
 	ensureRepositoryBucketIgnored(plan.repoRoot, bucketPath);
-	let allWorktrees = listWorktrees(plan.repoRoot);
+	let allWorktrees = listWorktrees(plan.repoRoot, policy);
 	const staleAtPath = findWorktreeByPath(allWorktrees, plan.worktreePath);
 	if (staleAtPath && !fs.existsSync(staleAtPath.path)) {
-		pruneStaleWorktreePath(plan.repoRoot);
-		allWorktrees = listWorktrees(plan.repoRoot);
+		pruneStaleWorktreePath(plan.repoRoot, policy);
+		allWorktrees = listWorktrees(plan.repoRoot, policy);
 	}
 
 	const listedAtPath = findWorktreeByPath(allWorktrees, plan.worktreePath);
-	const existingAtPath = readWorktreeEntryFromPath(plan.repoRoot, plan.worktreePath);
+	const existingAtPath = readWorktreeEntryFromPath(plan.repoRoot, plan.worktreePath, policy);
 	if (listedAtPath && !existingAtPath) {
 		if (fs.existsSync(plan.worktreePath)) throw new Error(`worktree_path_conflict:${plan.worktreePath}`);
 		throw new Error(
@@ -1277,16 +1626,16 @@ function ensureLaunchWorktreeSync(
 		ensureBucketDirUsable(path.dirname(plan.worktreePath));
 		const releaseExistingLock = acquireTargetLock(plan.worktreePath);
 		try {
-			const lockedListed = findWorktreeByPath(listWorktrees(plan.repoRoot), plan.worktreePath);
-			const lockedExisting = readWorktreeEntryFromPath(plan.repoRoot, plan.worktreePath);
+			const lockedListed = findWorktreeByPath(listWorktrees(plan.repoRoot, policy), plan.worktreePath);
+			const lockedExisting = readWorktreeEntryFromPath(plan.repoRoot, plan.worktreePath, policy);
 			if (!lockedListed || !lockedExisting) throw new Error(`worktree_path_unavailable:${plan.worktreePath}`);
-			let dirty = isWorktreeDirty(plan.worktreePath);
+			let dirty = isWorktreeDirty(plan.worktreePath, policy);
 			if (plan.detached) {
 				if (!lockedExisting.detached) {
 					throw new Error(formatWorktreeTargetMismatch(plan, lockedExisting));
 				}
 				if (lockedExisting.head !== plan.baseRef) {
-					reuseDetachedLaunchHead(plan, lockedExisting.head, dirty);
+					reuseDetachedLaunchHead(plan, lockedExisting.head, dirty, policy);
 					dirty = false;
 				}
 			} else if (lockedExisting.branchRef !== expectedBranchRef) {
@@ -1320,7 +1669,7 @@ function ensureLaunchWorktreeSync(
 		if (!isReplaceableWorktreeTarget(plan.worktreePath)) {
 			throw new Error(`worktree_path_conflict:${plan.worktreePath}`);
 		}
-		if (plan.branchName && hasBranchInUse(listWorktrees(plan.repoRoot), plan.branchName, plan.worktreePath)) {
+		if (plan.branchName && hasBranchInUse(listWorktrees(plan.repoRoot, policy), plan.branchName, plan.worktreePath)) {
 			throw new Error(`branch_in_use:${plan.branchName}`);
 		}
 		const branchAlreadyExisted = plan.branchName ? branchExists(plan.repoRoot, plan.branchName) : false;
@@ -1347,7 +1696,7 @@ function ensureLaunchWorktreeSync(
 					}
 				: evacuation;
 		try {
-			const result = Bun.spawnSync(["git", ...GIT_HOOK_SUPPRESSION_ARGS, ...args], {
+			const result = Bun.spawnSync(["git", ...worktreeGitPolicyArgs(plan.repoRoot, policy), ...args], {
 				env: projectSafeSpawnEnv(),
 				cwd: plan.repoRoot,
 				stdout: "pipe",
@@ -1363,15 +1712,15 @@ function ensureLaunchWorktreeSync(
 		}
 		if (plan.ownershipProof) {
 			try {
-				writeWorktreeOwnershipMarker(plan);
+				writeWorktreeOwnershipMarker(plan, policy);
 			} catch (error) {
-				rollbackCreatedWorktree(plan);
+				rollbackCreatedWorktree(plan, policy);
 				tryRestore(restoration.restore);
 				if (!fs.existsSync(stashPath)) removeWorktreeOwnershipSidecar(plan);
 				throw error;
 			}
 		}
-		commitPreWorktreeRestore(restoration, plan);
+		commitPreWorktreeRestore(restoration, plan, policy);
 
 		return {
 			...plan,
@@ -1392,19 +1741,20 @@ export async function ensureLaunchWorktreeCancellable(
 	if (!plan.enabled) return { enabled: false };
 	const timeout = new WorktreePreparationTimeoutError();
 	throwIfAborted(options, timeout);
+	const policy = worktreeGitPolicy(options);
 	const bucketPath = path.dirname(plan.worktreePath);
 	inspectBucketDir(bucketPath);
 	ensureRepositoryBucketIgnored(plan.repoRoot, bucketPath);
-	let allWorktrees = listWorktrees(plan.repoRoot);
+	let allWorktrees = listWorktrees(plan.repoRoot, policy);
 	const staleAtPath = findWorktreeByPath(allWorktrees, plan.worktreePath);
 	if (staleAtPath && !fs.existsSync(staleAtPath.path)) {
-		pruneStaleWorktreePath(plan.repoRoot);
-		allWorktrees = listWorktrees(plan.repoRoot);
+		pruneStaleWorktreePath(plan.repoRoot, policy);
+		allWorktrees = listWorktrees(plan.repoRoot, policy);
 	}
 	throwIfAborted(options, timeout);
 
 	const listedAtPath = findWorktreeByPath(allWorktrees, plan.worktreePath);
-	const existingAtPath = readWorktreeEntryFromPath(plan.repoRoot, plan.worktreePath);
+	const existingAtPath = readWorktreeEntryFromPath(plan.repoRoot, plan.worktreePath, policy);
 	if (listedAtPath && !existingAtPath) {
 		if (fs.existsSync(plan.worktreePath)) throw new Error(`worktree_path_conflict:${plan.worktreePath}`);
 		throw new Error(
@@ -1422,16 +1772,16 @@ export async function ensureLaunchWorktreeCancellable(
 		ensureBucketDirUsable(path.dirname(plan.worktreePath));
 		const releaseExistingLock = acquireTargetLock(plan.worktreePath);
 		try {
-			const lockedListed = findWorktreeByPath(listWorktrees(plan.repoRoot), plan.worktreePath);
-			const lockedExisting = readWorktreeEntryFromPath(plan.repoRoot, plan.worktreePath);
+			const lockedListed = findWorktreeByPath(listWorktrees(plan.repoRoot, policy), plan.worktreePath);
+			const lockedExisting = readWorktreeEntryFromPath(plan.repoRoot, plan.worktreePath, policy);
 			if (!lockedListed || !lockedExisting) throw new Error(`worktree_path_unavailable:${plan.worktreePath}`);
-			let dirty = isWorktreeDirty(plan.worktreePath);
+			let dirty = isWorktreeDirty(plan.worktreePath, policy);
 			if (plan.detached) {
 				if (!lockedExisting.detached) {
 					throw new Error(formatWorktreeTargetMismatch(plan, lockedExisting));
 				}
 				if (lockedExisting.head !== plan.baseRef) {
-					reuseDetachedLaunchHead(plan, lockedExisting.head, dirty);
+					reuseDetachedLaunchHead(plan, lockedExisting.head, dirty, policy);
 					dirty = false;
 				}
 			} else if (lockedExisting.branchRef !== expectedBranchRef) {
@@ -1466,7 +1816,7 @@ export async function ensureLaunchWorktreeCancellable(
 		if (!isReplaceableWorktreeTarget(plan.worktreePath)) {
 			throw new Error(`worktree_path_conflict:${plan.worktreePath}`);
 		}
-		if (plan.branchName && hasBranchInUse(listWorktrees(plan.repoRoot), plan.branchName, plan.worktreePath)) {
+		if (plan.branchName && hasBranchInUse(listWorktrees(plan.repoRoot, policy), plan.branchName, plan.worktreePath)) {
 			throw new Error(`branch_in_use:${plan.branchName}`);
 		}
 		const branchAlreadyExisted = plan.branchName ? branchExists(plan.repoRoot, plan.branchName) : false;
@@ -1494,7 +1844,7 @@ export async function ensureLaunchWorktreeCancellable(
 				: evacuation;
 		try {
 			const result = await spawnProcessGroup(
-				["git", ...GIT_HOOK_SUPPRESSION_ARGS, ...args],
+				["git", ...worktreeGitPolicyArgs(plan.repoRoot, policy), ...args],
 				plan.repoRoot,
 				options,
 				timeout,
@@ -1509,15 +1859,15 @@ export async function ensureLaunchWorktreeCancellable(
 		}
 		if (plan.ownershipProof) {
 			try {
-				writeWorktreeOwnershipMarker(plan);
+				writeWorktreeOwnershipMarker(plan, policy);
 			} catch (error) {
-				rollbackCreatedWorktree(plan);
+				rollbackCreatedWorktree(plan, policy);
 				tryRestore(restoration.restore);
 				if (!fs.existsSync(stashPath)) removeWorktreeOwnershipSidecar(plan);
 				throw error;
 			}
 		}
-		commitPreWorktreeRestore(restoration, plan);
+		commitPreWorktreeRestore(restoration, plan, policy);
 
 		return {
 			...plan,
@@ -1784,13 +2134,15 @@ export function prepareLaunchWorktree(cwd: string, args: string[]): PreparedLaun
 export function removeOwnedLaunchWorktree(
 	plan: GjcLaunchWorktreePlan,
 	receipt: { created: boolean; reused: boolean; createdBranch: boolean },
+	options?: { suppressGitFilters?: boolean },
 ): boolean {
 	if (!receipt.created || receipt.reused) return true;
-	const worktreeRemoved = removeCreatedWorktree(plan.repoRoot, plan.worktreePath);
+	const policy = worktreeGitPolicy(options);
+	const worktreeRemoved = removeCreatedWorktree(plan.repoRoot, plan.worktreePath, policy);
 	let branchRemoved = true;
 	if (receipt.createdBranch && plan.branchName && branchExists(plan.repoRoot, plan.branchName)) {
 		try {
-			runGit(plan.repoRoot, ["branch", "-D", plan.branchName]);
+			runGit(plan.repoRoot, ["branch", "-D", plan.branchName], policy);
 		} catch {
 			// Owned-branch delete is best-effort; collisions keep the pre-existing branch.
 		}
@@ -1800,8 +2152,8 @@ export function removeOwnedLaunchWorktree(
 }
 
 /** Remove the preserved pre-seeded `.gjc` backup and claim sidecar once its claim left prepared. */
-export function releasePreparedWorktreeBackup(plan: GjcLaunchWorktreePlan): void {
-	if (!plan.ownershipProof) return;
+export function releasePreparedWorktreeBackup(plan: GjcLaunchWorktreePlan): boolean {
+	if (!plan.ownershipProof) return true;
 	const owned =
 		readWorktreeOwnershipMarker(plan) === plan.ownershipProof ||
 		readWorktreeOwnershipSidecar(plan) === plan.ownershipProof;
@@ -1812,10 +2164,11 @@ export function releasePreparedWorktreeBackup(plan: GjcLaunchWorktreePlan): void
 				fs.rmSync(stashPath, { recursive: true, force: true });
 			}
 		} catch {
-			// Best-effort: the worktree already holds the restored overlay.
+			return false;
 		}
+		if (fs.existsSync(stashPath)) return false;
 	}
-	removeWorktreeOwnershipSidecar(plan);
+	return removeWorktreeOwnershipSidecar(plan);
 }
 
 /** Durable pre-effect ownership facts captured before worktree preparation. */
@@ -1834,11 +2187,19 @@ export function inspectLaunchWorktreeOwnership(plan: GjcLaunchWorktreePlan): Lau
 	};
 }
 
-function worktreeHasUserChanges(plan: GjcLaunchWorktreePlan, ownership: LaunchWorktreeOwnership): boolean {
+function worktreeHasUserChanges(
+	plan: GjcLaunchWorktreePlan,
+	ownership: LaunchWorktreeOwnership,
+	policy: WorktreeGitPolicy = NORMAL_WORKTREE_GIT_POLICY,
+): boolean {
 	try {
-		if (!ownership.branchExistedBefore && runGit(plan.worktreePath, ["rev-parse", "HEAD"]) !== plan.baseRef)
+		if (!ownership.branchExistedBefore && runGit(plan.worktreePath, ["rev-parse", "HEAD"], policy) !== plan.baseRef)
 			return true;
-		const status = runGit(plan.worktreePath, ["status", "--porcelain=v1", "--untracked-files=all", "--ignored"]);
+		const status = runGit(
+			plan.worktreePath,
+			["status", "--porcelain=v1", "--untracked-files=all", "--ignored"],
+			policy,
+		);
 		return status.length > 0;
 	} catch {
 		return true;
@@ -1859,7 +2220,11 @@ export function setInterruptedWorktreeCleanupHookForTest(hook?: () => void): voi
  * original path after the clean check either travel with the renamed directory (and
  * are re-checked/restored) or land at a fresh path we never delete.
  */
-function removeReconciledOwnedWorktree(plan: GjcLaunchWorktreePlan, ownership: LaunchWorktreeOwnership): boolean {
+function removeReconciledOwnedWorktree(
+	plan: GjcLaunchWorktreePlan,
+	ownership: LaunchWorktreeOwnership,
+	policy: WorktreeGitPolicy = NORMAL_WORKTREE_GIT_POLICY,
+): boolean {
 	let stat: fs.Stats;
 	try {
 		stat = fs.lstatSync(plan.worktreePath);
@@ -1883,13 +2248,13 @@ function removeReconciledOwnedWorktree(plan: GjcLaunchWorktreePlan, ownership: L
 			// Preserve the quarantined tree if the target path was reoccupied.
 		}
 	};
-	if (worktreeHasUserChanges({ ...plan, worktreePath: quarantinePath }, ownership)) {
+	if (worktreeHasUserChanges({ ...plan, worktreePath: quarantinePath }, ownership, policy)) {
 		restoreQuarantine();
 		return false;
 	}
 	if (fs.existsSync(plan.worktreePath)) return false;
 	try {
-		runGit(plan.repoRoot, ["worktree", "remove", plan.worktreePath]);
+		runGit(plan.repoRoot, ["worktree", "remove", plan.worktreePath], policy);
 	} catch {
 		restoreQuarantine();
 		return false;
@@ -1897,7 +2262,7 @@ function removeReconciledOwnedWorktree(plan: GjcLaunchWorktreePlan, ownership: L
 	let branchRemoved = true;
 	if (plan.branchName && !ownership.branchExistedBefore && branchExists(plan.repoRoot, plan.branchName)) {
 		try {
-			runGit(plan.repoRoot, ["branch", "-D", plan.branchName]);
+			runGit(plan.repoRoot, ["branch", "-D", plan.branchName], policy);
 		} catch {
 			// Owned-branch delete is best-effort; collisions keep the pre-existing branch.
 		}
@@ -1920,11 +2285,13 @@ function removeReconciledOwnedWorktree(plan: GjcLaunchWorktreePlan, ownership: L
 export function reconcileInterruptedLaunchWorktree(
 	plan: GjcLaunchWorktreePlan,
 	ownership: LaunchWorktreeOwnership,
+	options?: { suppressGitFilters?: boolean },
 ): InterruptedLaunchWorktreeResult {
 	if (ownership.existedBefore) return "absent";
+	const policy = worktreeGitPolicy(options);
 	const stashPath = preWorktreeGjcStashPath(plan.worktreePath);
 	const hasStash = fs.existsSync(stashPath);
-	const registeredBefore = findWorktreeByPath(listWorktrees(plan.repoRoot), plan.worktreePath);
+	const registeredBefore = findWorktreeByPath(listWorktrees(plan.repoRoot, policy), plan.worktreePath);
 	if (!registeredBefore && !fs.existsSync(plan.worktreePath) && !hasStash) return "absent";
 	let releaseLock: (() => void) | undefined;
 	try {
@@ -1933,8 +2300,8 @@ export function reconcileInterruptedLaunchWorktree(
 		return "locked";
 	}
 	try {
-		const listedAtPath = findWorktreeByPath(listWorktrees(plan.repoRoot), plan.worktreePath);
-		const existingAtPath = readWorktreeEntryFromPath(plan.repoRoot, plan.worktreePath);
+		const listedAtPath = findWorktreeByPath(listWorktrees(plan.repoRoot, policy), plan.worktreePath);
+		const existingAtPath = readWorktreeEntryFromPath(plan.repoRoot, plan.worktreePath, policy);
 		if (!listedAtPath && !existingAtPath) {
 			return fs.existsSync(plan.worktreePath) || fs.existsSync(stashPath) ? "retained" : "absent";
 		}
@@ -1948,13 +2315,14 @@ export function reconcileInterruptedLaunchWorktree(
 		// Only the exact claim that wrote the ownership token or its pre-add sidecar may clean up.
 		if (!plan.ownershipProof) return "foreign";
 		if (
-			readWorktreeOwnershipMarker(plan) !== plan.ownershipProof &&
+			readWorktreeOwnershipMarker(plan, policy) !== plan.ownershipProof &&
 			readWorktreeOwnershipSidecar(plan) !== plan.ownershipProof
 		)
 			return "foreign";
-		if (worktreeHasUserChanges(plan, ownership)) return "retained";
+		if (!removeClaimDependencyOutput(plan, policy)) return "retained";
+		if (worktreeHasUserChanges(plan, ownership, policy)) return "retained";
 		interruptedWorktreeCleanupHookForTest?.();
-		const removed = removeReconciledOwnedWorktree(plan, ownership);
+		const removed = removeReconciledOwnedWorktree(plan, ownership, policy);
 		return removed ? "removed" : "retained";
 	} finally {
 		releaseLock();

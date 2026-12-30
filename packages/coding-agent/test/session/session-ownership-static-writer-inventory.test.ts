@@ -375,6 +375,8 @@ const NOT_TRANSCRIPT_WRITERS: Record<string, Run> = {
 	inspectTranscriptScope: async f => SessionManager.inspectTranscriptScope(f.existing),
 	// A read-only confined-flag probe over the bounded transcript header; writes nothing.
 	isConfinedTranscriptHeader: async f => SessionManager.isConfinedTranscriptHeader(f.existing),
+	// A read-only bounded header/identity sample for an embedding preflight; writes nothing.
+	inspectTranscriptOpenPreflight: async f => SessionManager.inspectTranscriptOpenPreflight(f.existing),
 	// Decodes the first line of an already captured transcript; the session host's confinement check.
 	inspectCapturedTranscriptScope: async f => {
 		const capture = SessionManager.captureTranscriptStrict(f.existing);
@@ -414,6 +416,8 @@ const DEFERRED_WRITERS: Record<string, string> = {
 	setSessionStarredForPicker:
 		"picker write of any session, under a scoped claim of its id (4d; session-factory-claims.test.ts)",
 	deleteManagedCandidate: "deletes a session under a scoped claim of its id (4d; session-factory-claims.test.ts)",
+	deleteTranscriptVerified:
+		"deletes a managed transcript under its expected id claim and exact identity (sdk-transcript-delete.test.ts)",
 	deleteExplicitCandidate:
 		"deletes a --session-dir session under a scoped claim of its header's id (4d; session-factory-claims.test.ts)",
 	prepareManagedCandidateForWrite:

@@ -1275,15 +1275,20 @@ pub mod capabilities {
 	pub const AWAITING_INPUT_V1: &str = "awaiting_input_v1";
 	/// Ephemeral side-turn request, cancellation, and terminal result frames.
 	pub const EPHEMERAL_TURN_V1: &str = "ephemeral_turn_v1";
+	/// Prompt dispatch correlation and terminal result reconciliation.
+	/// Advertised only with a live raw frame consumer.
+	pub const TURN_PROMPT_CORRELATION_V1: &str = "turn_prompt_correlation_v1";
 	/// Transport support for private parent enrollment verification, not
 	/// authority. Advertised only with a live raw frame consumer.
 	pub const PARENT_CAPABILITY_VERIFY_V1: &str = "parent_capability_verify_v1";
 	/// Legacy inherited context installation on the owning connection. Retained
 	/// for older brokers' frame validation but no longer advertised by hosts.
 	pub const INHERITED_CONTEXT_INSTALL_V1: &str = "inherited_context_install_v1";
-	/// Expanded inherited context installation (hosted lineage, runtime
-	/// credential handoff and client-only capabilities). New brokers require
-	/// this contract; V1 is not advertised.
+	/// Versioned inherited context installation.
+	///
+	/// Carries explicit process-execution authority, hosted lineage, sealed
+	/// runtime credential handoff, and client-only capability filtering.
+	/// Advertised only with a live raw frame consumer.
 	pub const INHERITED_CONTEXT_INSTALL_V2: &str = "inherited_context_install_v2";
 }
 

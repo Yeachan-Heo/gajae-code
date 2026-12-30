@@ -1,0 +1,221 @@
+import { afterEach, describe, expect, it } from "bun:test";
+import { ApprovedArtifactSearch } from "../src/session/internal/approved-artifact-search";
+import type { ArtifactCommittedReader, ArtifactCommittedRecord } from "../src/session/internal/artifact-search-index";
+
+const scopes: ApprovedArtifactSearch[] = [];
+
+afterEach(() => {
+	while (scopes.length > 0) scopes.pop()?.close();
+});
+
+function createScope(
+	sessionId: string,
+	readApproved: ArtifactCommittedReader,
+	isCurrent: () => boolean = () => true,
+	plainSecrets: readonly string[] = [],
+): ApprovedArtifactSearch {
+	const scope = new ApprovedArtifactSearch({ sessionId, readApproved, isCurrent, plainSecrets });
+	scopes.push(scope);
+	return scope;
+}
+
+function record(id: string, body: string, generation = "g1", digest = "d1"): ArtifactCommittedRecord {
+	return { id, generation, digest, body };
+}
+
+async function admit(scope: ApprovedArtifactSearch, ...ids: string[]): Promise<void> {
+	for (const id of ids) scope.enqueue(id);
+	await scope.drain();
+}
+
+describe("ApprovedArtifactSearch", () => {
+	it("rechecks the current lease for every search and enqueue", async () => {
+		const store = new Map([["1", record("1", "alpha")]]);
+		let current = true;
+		let checks = 0;
+		const reads: string[] = [];
+		const scope = createScope(
+			"session-a",
+			(_sessionId, id) => {
+				reads.push(id);
+				return store.get(id) ?? null;
+			},
+			() => {
+				checks += 1;
+				return current;
+			},
+		);
+		await admit(scope, "1");
+		const afterDrain = checks;
+		expect(afterDrain).toBeGreaterThan(0);
+		expect(scope.search("alpha").hits).toHaveLength(1);
+		expect(checks).toBeGreaterThan(afterDrain);
+
+		current = false;
+		const readsBeforeRevocation = reads.length;
+		expect(() => scope.search("alpha")).toThrow("artifact_search_scope_revoked");
+		expect(() => scope.enqueue("1")).toThrow("artifact_search_scope_closed");
+		expect(reads).toHaveLength(readsBeforeRevocation);
+	});
+
+	it("detects first revocation at enqueue and cancels pending admissions before reading", async () => {
+		const reads: string[] = [];
+		let current = true;
+		const scope = createScope(
+			"session-a",
+			(_, id) => {
+				reads.push(id);
+				return record(id, "alpha");
+			},
+			() => current,
+		);
+		scope.enqueue("1");
+		current = false;
+		expect(() => scope.enqueue("2")).toThrow("artifact_search_scope_revoked");
+		await scope.drain();
+		expect(reads).toEqual([]);
+	});
+
+	it("resolves numeric ids and artifact URLs by exact lookup without indexing", () => {
+		const store = new Map([
+			["7", record("7", "exact body")],
+			["8", record("8", "other")],
+		]);
+		const scope = createScope("session-a", (_sessionId, id) => store.get(id) ?? null);
+		expect(scope.search("7")).toEqual({ kind: "exact", hits: [{ id: "7", snippet: "exact body" }] });
+		expect(scope.search("artifact://7")).toEqual({ kind: "exact", hits: [{ id: "7", snippet: "exact body" }] });
+		expect(scope.search("9")).toEqual({ kind: "exact", hits: [] });
+		expect(scope.search("alpha")).toEqual({ kind: "fulltext", hits: [] });
+	});
+
+	it("uses the revalidated read for the snippet without reading the same id twice", async () => {
+		const store = new Map([["1", record("1", "alpha original")]]);
+		const reads: string[] = [];
+		const scope = createScope("session-a", (_sessionId, id) => {
+			reads.push(id);
+			return store.get(id) ?? null;
+		});
+		await admit(scope, "1");
+		reads.length = 0;
+		expect(scope.search("alpha")).toEqual({ kind: "fulltext", hits: [{ id: "1", snippet: "alpha original" }] });
+		expect(reads).toEqual(["1"]);
+	});
+
+	it("bounds snippets to 512 UTF-8 bytes and anchors long body matches in context", async () => {
+		const longBody = `${"l".repeat(2000)} needle ${"r".repeat(2000)}`;
+		const multibyteBody = "가".repeat(1000);
+		const store = new Map([
+			["1", record("1", longBody)],
+			["2", record("2", multibyteBody)],
+		]);
+		const scope = createScope("session-a", (_sessionId, id) => store.get(id) ?? null);
+		await admit(scope, "1", "2");
+
+		const hit = scope.search("needle").hits[0];
+		expect(hit.id).toBe("1");
+		expect(hit.snippet).toContain("needle");
+		expect(hit.snippet.indexOf("needle")).toBeGreaterThan(100);
+		expect(Buffer.byteLength(hit.snippet, "utf8")).toBeLessThanOrEqual(512);
+		expect(hit.snippet.length).toBeLessThan(longBody.length);
+
+		const exact = scope.search("2").hits[0];
+		expect(exact.id).toBe("2");
+		expect(multibyteBody.startsWith(exact.snippet)).toBe(true);
+		expect(exact.snippet.length).toBeGreaterThan(0);
+		expect(Buffer.byteLength(exact.snippet, "utf8")).toBeLessThanOrEqual(512);
+	});
+
+	it("keeps a late unicode61 match following a variation selector in the snippet", async () => {
+		const body = `${"prefix ".repeat(200)}${String.fromCodePoint(0xfe0f)}needle`;
+		const scope = createScope("session-a", (_, id) => record(id, body));
+		await admit(scope, "1");
+		expect(scope.search("needle").hits[0]?.snippet).toContain("needle");
+	});
+
+	it("excludes bodies larger than 256 KiB from full-text and exact results", async () => {
+		const store = new Map([["1", record("1", `needle ${"x".repeat(256 * 1024)}`)]]);
+		const scope = createScope("session-a", (_sessionId, id) => store.get(id) ?? null);
+		await admit(scope, "1");
+		expect(scope.search("needle")).toEqual({ kind: "fulltext", hits: [] });
+		expect(scope.search("1")).toEqual({ kind: "exact", hits: [] });
+	});
+
+	it("keeps plain secrets out of indexing and excerpts and merges overlapping matches", async () => {
+		const store = new Map([["1", record("1", "alpha hunter2 secretword omega")]]);
+		const scope = createScope(
+			"session-a",
+			(_sessionId, id) => store.get(id) ?? null,
+			() => true,
+			["hunter2", "secret", "secretword"],
+		);
+		await admit(scope, "1");
+		for (const secret of ["hunter2", "secret", "secretword"]) {
+			expect(scope.search(secret)).toEqual({ kind: "fulltext", hits: [] });
+		}
+		const hit = scope.search("alpha").hits[0];
+		expect(hit.snippet).toBe("alpha [REDACTED] [REDACTED] omega");
+		expect(hit.snippet).not.toContain("secret");
+	});
+
+	it("snapshots policy and masks across the exact preview boundary before cutting", async () => {
+		const secrets = ["confidentialphrase"];
+		const scope = createScope(
+			"session-a",
+			(_, id) => record(id, `${"a".repeat(501)} confidentialphrase after`),
+			() => true,
+			secrets,
+		);
+		secrets.length = 0;
+		await admit(scope, "7");
+		expect(scope.search("confidentialphrase").hits).toEqual([]);
+		expect(scope.search("artifact://7").hits[0]?.snippet).toBe(`${"a".repeat(501)} [REDACTED]`);
+	});
+
+	it("withholds full-text hits from another generation or a null record", async () => {
+		const store = new Map<string, ArtifactCommittedRecord | null>([["1", record("1", "alpha", "g1", "d1")]]);
+		const scope = createScope("session-a", (_sessionId, id) => store.get(id) ?? null);
+		await admit(scope, "1");
+		expect(scope.search("alpha").hits.map(hit => hit.id)).toEqual(["1"]);
+
+		store.set("1", record("1", "alpha", "g2", "d2"));
+		expect(scope.search("alpha")).toEqual({ kind: "fulltext", hits: [] });
+
+		store.set("1", record("1", "alpha", "g3", "d3"));
+		await admit(scope, "1");
+		expect(scope.search("alpha").hits.map(hit => hit.id)).toEqual(["1"]);
+		store.set("1", null);
+		expect(scope.search("alpha")).toEqual({ kind: "fulltext", hits: [] });
+		expect(scope.search("1")).toEqual({ kind: "exact", hits: [] });
+	});
+
+	it("throws the whole result when the reader revokes the lease mid-search", async () => {
+		const store = new Map([
+			["1", record("1", "alpha one")],
+			["2", record("2", "alpha two")],
+		]);
+		let current = true;
+		let revokeDuringSearch = false;
+		const scope = createScope(
+			"session-a",
+			(_sessionId, id) => {
+				if (revokeDuringSearch && id === "2") current = false;
+				return store.get(id) ?? null;
+			},
+			() => current,
+		);
+		await admit(scope, "1", "2");
+		expect(scope.search("alpha").hits).toHaveLength(2);
+
+		revokeDuringSearch = true;
+		expect(() => scope.search("alpha")).toThrow("artifact_search_index_closed");
+	});
+
+	it("rejects operations after close and makes close idempotent", async () => {
+		const scope = createScope("session-a", (_sessionId, id) => record(id, "alpha"));
+		scope.close();
+		scope.close();
+		expect(() => scope.search("alpha")).toThrow("artifact_search_scope_closed");
+		expect(() => scope.enqueue("1")).toThrow("artifact_search_scope_closed");
+		await expect(scope.drain()).resolves.toBeUndefined();
+	});
+});

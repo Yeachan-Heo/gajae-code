@@ -1,9 +1,11 @@
+import { logger } from "@gajae-code/utils";
 import { setSessionOutboundRedact } from "../host/events";
 import {
 	type GenericNotificationSessionSource,
 	getCurrentTelegramActivationMarker,
 	isProviderEffectivelyEnabled,
 	type NotificationConfig,
+	type NotificationProvider,
 	resolveGenericNotificationSessionEligibility,
 	resolveGenericNotificationStreamPolicy,
 } from "./config";
@@ -52,6 +54,11 @@ export type NotificationEndpointStartResult = "started" | "already" | "disabled"
  */
 export type TelegramDaemonPreflightResult = "ready" | "pending" | "blocked_identity" | "failed";
 
+/** Selects provider credentials to withhold during a configuration transition. */
+export interface ProviderReplyCredentialSyncOptions {
+	exclude?: NotificationProvider;
+}
+
 /**
  * The endpoint implementation is deliberately injected. The controller owns
  * policy and session-local state while the extension continues to own its
@@ -84,8 +91,31 @@ export interface NotificationSessionRuntime<Context extends NotificationSessionC
 	isolateTelegram?(binding: BoundNotificationSession<Context>): Promise<NotificationEndpointStartResult>;
 	/** Refresh mutable delivery policy from the same configuration snapshot used for reconciliation. */
 	refreshPolicy?(binding: BoundNotificationSession<Context>, policy: NotificationRuntimePolicy): void;
+	/**
+	 * Update the native server's accepted provider reply credentials from the
+	 * authoritative configuration, revoking provenance for removed credentials.
+	 */
+	syncProviderReplyCredentials?(
+		binding: BoundNotificationSession<Context>,
+		cfg: NotificationConfig,
+		options?: ProviderReplyCredentialSyncOptions,
+	): void;
 	/** Enables delivery only after the controller has committed a stable policy. */
 	activate?(binding: BoundNotificationSession<Context>): void;
+	setDaemonConsent?(binding: BoundNotificationSession<Context>, consent: boolean): Promise<void>;
+	/**
+	 * Fail-closed opt-out hook used when consent persistence rejects: revoke or
+	 * gate any already-attached daemon router independently of the stale
+	 * persisted consent row.
+	 */
+	revokeDaemonConsent?(binding: BoundNotificationSession<Context>): Promise<void> | void;
+	/**
+	 * Synchronously fence host notification-router delivery at a same-ID
+	 * transcript-file transition, before any wait or queued reconciliation.
+	 * The fence stays active until the new transcript's consent is persisted and
+	 * validated.
+	 */
+	fenceTranscriptDelivery?(binding: BoundNotificationSession<Context>): void;
 }
 
 export interface NotificationSessionStatus {
@@ -211,6 +241,17 @@ export class NotificationSessionController {
 		}
 	}
 
+	/** Synchronously fence host notification-router delivery at a transcript transition. */
+	fenceTranscriptDelivery<Context extends NotificationSessionContext>(context: Context): void {
+		const binding = this.bind(context);
+		try {
+			const runtime = this.#runtime as NotificationSessionRuntime<Context> | undefined;
+			runtime?.fenceTranscriptDelivery?.(binding);
+		} finally {
+			binding.unbind();
+		}
+	}
+
 	/** Stop the current endpoint during host shutdown without changing local preference. */
 	async stopCurrentSession<Context extends NotificationSessionContext>(context: Context): Promise<boolean> {
 		const binding = this.bind(context);
@@ -284,6 +325,28 @@ export class NotificationSessionController {
 		}
 	}
 
+	/** Update the active session endpoint's accepted provider reply credentials from current config. */
+	async syncProviderReplyCredentials<Context extends NotificationSessionContext>(
+		context: Context,
+		options?: ProviderReplyCredentialSyncOptions,
+	): Promise<void> {
+		const binding = this.bind(context);
+		try {
+			await this.#enqueue(binding, async () => {
+				let cfg: NotificationConfig;
+				try {
+					cfg = this.#getConfig();
+				} catch {
+					return;
+				}
+				const runtime = this.#runtime as NotificationSessionRuntime<Context> | undefined;
+				runtime?.syncProviderReplyCredentials?.(binding, cfg, options);
+			});
+		} finally {
+			binding.unbind();
+		}
+	}
+
 	/** Clear a block only after the caller has verified a safe same-identity reconnect or restore. */
 	async clearBlockedRuntime<Context extends NotificationSessionContext>(context: Context): Promise<void> {
 		const binding = this.bind(context);
@@ -342,10 +405,21 @@ export class NotificationSessionController {
 				if (runtime?.isRunning(binding)) await runtime.stop(binding);
 				return { outcome: "failed", status: this.#failClosedStatus(binding, runtime) };
 			}
+			runtime?.syncProviderReplyCredentials?.(binding, cfg);
 			const nonTelegramEffective =
 				isProviderEffectivelyEnabled(cfg, "discord") || isProviderEffectivelyEnabled(cfg, "slack");
 			if (nonTelegramEffective) this.#blockedRuntimeSessions.delete(binding.sessionId);
 			const status = this.#status(binding, cfg, runtime);
+			if (runtime?.setDaemonConsent && isCurrentTranscript(binding)) {
+				const consent = status.genericSessionEnabled;
+				try {
+					await runtime.setDaemonConsent(binding, consent);
+				} catch (error) {
+					if (!consent) await this.#failClosedDaemonOptOut(binding, runtime);
+					throw error;
+				}
+				if (!isCurrentTranscript(binding)) return { outcome: "disabled", status };
+			}
 			if (!status.genericSessionEnabled) {
 				if (runtime && status.running) await runtime.stop(binding);
 				if (!this.#isCurrentConfig(cfg)) continue;
@@ -463,6 +537,26 @@ export class NotificationSessionController {
 		const stopped = await runtime.stop(binding);
 		const finalStatus = this.#status(binding, cfg, runtime);
 		return { outcome: stopped && !finalStatus.running ? "stopped" : "failed", status: finalStatus };
+	}
+
+	async #failClosedDaemonOptOut<Context extends NotificationSessionContext>(
+		binding: BoundNotificationSession<Context>,
+		runtime: NotificationSessionRuntime<Context>,
+	): Promise<void> {
+		try {
+			await runtime.revokeDaemonConsent?.(binding);
+		} catch (error) {
+			logger.warn(
+				`notifications: daemon router revocation failed after opt-out persistence error: ${String(error)}`,
+			);
+		}
+		try {
+			if (runtime.isRunning(binding)) await runtime.stop(binding);
+		} catch (error) {
+			logger.warn(
+				`notifications: local notification shutdown failed after opt-out persistence error: ${String(error)}`,
+			);
+		}
 	}
 
 	#failClosedStatus<Context extends NotificationSessionContext>(

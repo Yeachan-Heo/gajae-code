@@ -2,13 +2,8 @@ import { createHash, randomBytes } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import {
-	exactUnlink,
-	linkNoReplacePath,
-	type NativeExactFileIdentity,
-	type NativeNoReplaceResult,
-	renameNoReplacePath,
-} from "@gajae-code/natives";
+import type { NativeExactFileIdentity, NativeNoReplaceResult } from "@gajae-code/natives";
+import * as piNatives from "@gajae-code/natives";
 import { compileGjcPluginBundle } from "./compiler";
 import { migrateGjcPluginEntries } from "./migration";
 import { gjcPluginProjectRoot, gjcPluginUserRoot } from "./paths";
@@ -315,7 +310,30 @@ export interface GjcPluginRegistryReadOptions extends GjcPluginScopeOptions {
 	migrate?: boolean;
 }
 
+/**
+ * Project-scope bundles are excluded when the host disables them process-wide
+ * (GJC_DISABLE_PROJECT_PLUGINS=1) or a caller opts out of project scope. Host
+ * policy takes precedence over an explicit includeProject.
+ */
+export function captureEffectiveRegistryRead(cwd: string, options: GjcPluginRegistryReadOptions) {
+	// Pin the cache key and the subsequent registry read to the same host policy.
+	const excludeProjectScope =
+		process.env.GJC_DISABLE_PROJECT_PLUGINS === "1" || isProjectScopeExcluded("project", options);
+	const readOptions = { ...options, excludeProjectScope };
+	return {
+		excludeProjectScope,
+		async load(): Promise<GjcPluginRegistryEntry[]> {
+			const user = await readRegistry("user", cwd, readOptions);
+			if (excludeProjectScope) return sortRegistryEntries(user.plugins);
+			const project = await readRegistry("project", cwd, readOptions);
+			return sortRegistryEntries([...user.plugins, ...project.plugins]);
+		},
+	};
+}
+
 function isProjectScopeExcluded(scope: GjcPluginScope, options: GjcPluginScopeOptions | undefined): boolean {
+	// Management reads feed read-modify-write operations. Runtime policy must not
+	// make an existing registry look empty to an installer or updater.
 	return scope === "project" && (options?.excludeProjectScope === true || options?.includeProject === false);
 }
 
@@ -449,7 +467,7 @@ async function evictRegistryLock(lockPath: string, raw: string): Promise<boolean
 	const expectedHash = createHash("sha256").update(raw).digest("hex");
 	if (identity.sha256 !== expectedHash) return false;
 	await RegistryLockTestHooks.beforeEviction?.(lockPath, raw);
-	const result = exactUnlink(lockPath, {
+	const result = piNatives.exactUnlink(lockPath, {
 		...identity,
 		quarantineName: `${LOCK_FILENAME}.evict-${process.pid}-${randomBytes(4).toString("hex")}`,
 	});
@@ -457,7 +475,8 @@ async function evictRegistryLock(lockPath: string, raw: string): Promise<boolean
 }
 
 function publishRegistryLock(stagingPath: string, lockPath: string): NativeNoReplaceResult {
-	let result = renameNoReplacePath(stagingPath, lockPath);
+	const nativeBindings = piNatives;
+	let result = nativeBindings.renameNoReplacePath(stagingPath, lockPath);
 	if (
 		!result.ok &&
 		result.mutationState === "not_committed" &&
@@ -466,7 +485,7 @@ function publishRegistryLock(stagingPath: string, lockPath: string): NativeNoRep
 		// linkat is the no-overwrite fallback on filesystems without a
 		// no-replace rename. Both paths expose the complete token only after the
 		// atomic claim, so a crash cannot publish an empty or partial lock.
-		result = linkNoReplacePath(stagingPath, lockPath);
+		result = nativeBindings.linkNoReplacePath(stagingPath, lockPath);
 	}
 	return result;
 }
@@ -642,11 +661,7 @@ export async function loadEffectiveGjcPluginRegistry(
 	cwd: string,
 	options: GjcPluginRegistryReadOptions = {},
 ): Promise<GjcPluginRegistryEntry[]> {
-	const readOptions = options.migrate === undefined ? options : { ...options, migrate: options.migrate };
-	const user = await readRegistry("user", cwd, readOptions);
-	if (isProjectScopeExcluded("project", options)) return sortRegistryEntries(user.plugins);
-	const project = await readRegistry("project", cwd, readOptions);
-	return sortRegistryEntries([...user.plugins, ...project.plugins]);
+	return captureEffectiveRegistryRead(cwd, options).load();
 }
 
 export function registryEntryFingerprint(entry: GjcPluginRegistryEntry): string {

@@ -9,8 +9,8 @@
 import { Container, Editor, isBareLineFeed, matchesKey, Spacer, Text, type TUI } from "@gajae-code/tui";
 import { getEditorTheme, theme } from "../../modes/theme/theme";
 import { matchesAppExternalEditor, matchesAppInterrupt } from "../../modes/utils/keybinding-matchers";
-import { getEditorCommand, openInEditor } from "../../utils/external-editor";
 import { DynamicBorder } from "./dynamic-border";
+import { HookEditorHandoff } from "./hook-editor-handoff";
 
 export interface HookEditorOptions {
 	/** When true, use prompt-style keybindings with the legacy ask prompt chrome. */
@@ -19,6 +19,7 @@ export interface HookEditorOptions {
 
 export class HookEditorComponent extends Container {
 	#editor: Editor;
+	readonly #handoff = new HookEditorHandoff();
 	#onSubmitCallback: (value: string) => void;
 	#onCancelCallback: () => void;
 	#tui: TUI;
@@ -70,6 +71,11 @@ export class HookEditorComponent extends Container {
 		this.addChild(new DynamicBorder());
 	}
 
+	override dispose(): void {
+		this.#handoff.dispose();
+		super.dispose();
+	}
+
 	handleInput(keyData: string): void {
 		if (this.#promptStyle) {
 			this.#handlePromptStyleInput(keyData);
@@ -82,13 +88,13 @@ export class HookEditorComponent extends Container {
 	#handlePromptStyleInput(keyData: string): void {
 		// Prompt-style keeps Escape as an explicit cancel key and also honors app.interrupt remaps.
 		if (matchesKey(keyData, "escape") || matchesKey(keyData, "esc") || matchesAppInterrupt(keyData)) {
-			this.#onCancelCallback();
+			this.#handoff.finish(() => this.#onCancelCallback());
 			return;
 		}
 
 		// Ctrl+G for external editor
 		if (matchesAppExternalEditor(keyData)) {
-			void this.#openExternalEditor();
+			void this.#handoff.open(this.#tui, this.#editor);
 			return;
 		}
 
@@ -98,7 +104,7 @@ export class HookEditorComponent extends Container {
 			!isBareLineFeed(keyData) &&
 			(matchesKey(keyData, "enter") || matchesKey(keyData, "return") || matchesKey(keyData, "ctrl+enter"))
 		) {
-			this.#onSubmitCallback(this.#editor.getText());
+			this.#handoff.finish(() => this.#onSubmitCallback(this.#editor.getText()));
 			return;
 		}
 
@@ -110,7 +116,7 @@ export class HookEditorComponent extends Container {
 	#handleHookStyleInput(keyData: string): void {
 		// Ctrl+Enter to submit. Use key matching so lock-key and keypad Enter variants work.
 		if (matchesKey(keyData, "ctrl+enter")) {
-			this.#onSubmitCallback(this.#editor.getText());
+			this.#handoff.finish(() => this.#onSubmitCallback(this.#editor.getText()));
 			return;
 		}
 
@@ -122,34 +128,17 @@ export class HookEditorComponent extends Container {
 
 		// Escape to cancel
 		if (matchesAppInterrupt(keyData)) {
-			this.#onCancelCallback();
+			this.#handoff.finish(() => this.#onCancelCallback());
 			return;
 		}
 
 		// Ctrl+G for external editor
 		if (matchesAppExternalEditor(keyData)) {
-			void this.#openExternalEditor();
+			void this.#handoff.open(this.#tui, this.#editor);
 			return;
 		}
 
 		// Forward to editor
 		this.#editor.handleInput(keyData);
-	}
-
-	async #openExternalEditor(): Promise<void> {
-		const editorCmd = getEditorCommand();
-		if (!editorCmd) return;
-
-		const currentText = this.#editor.getExpandedText();
-		try {
-			this.#tui.suspend();
-			const result = await openInEditor(editorCmd, currentText);
-			if (result !== null) {
-				this.#editor.setText(result);
-			}
-		} finally {
-			this.#tui.start();
-			this.#tui.requestRender(true);
-		}
 	}
 }

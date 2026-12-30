@@ -1,5 +1,6 @@
 import {
-	credentialMatchesOrigin,
+	AuthBrokerOriginBindingUnsupportedError,
+	type CredentialOriginTransition,
 	getBundledProviders,
 	getEnvApiKey,
 	getOAuthProviders,
@@ -9,16 +10,24 @@ import {
 	resolveOAuthStorageProvider,
 } from "@gajae-code/ai/core";
 import { resolveLoopbackOpenAIBaseUrl } from "@gajae-code/ai/utils/discovery/openai-compatible";
-import { isDirectLoopbackHost, isLoopbackHost } from "@gajae-code/ai/utils/loopback-transport";
+import {
+	CUSTOM_PROVIDER_ID,
+	isDirectLoopbackUrlHostname,
+	isLoopbackUrlHostname,
+	urlSuffix,
+	validEndpointUrl,
+} from "@gajae-code/ai/utils/provider-input";
 import { $pickCredentialEnv, $rotatingCredentialEnv } from "@gajae-code/utils/env";
 import { FileLockAcquireError, isPersistentLockFailure } from "../config/file-lock";
 import type { ProviderDiscoveryStatus } from "../config/model-discovery-manager";
 import { resolveApiKeyConfig } from "../config/model-registry";
+import { isValidProviderDisplayName } from "../config/models-config-schema";
 import { isHeaderCompatibleApiKey, isHeaderCompatibleStoredApiKey } from "../config/resolve-config-value";
 import type { AgentSession } from "../session/agent-session";
 import type { SessionManager } from "../session/session-manager";
 import {
 	addApiCompatibleProvider,
+	type CommitReload,
 	endpointOrigin,
 	findProviderPreset,
 	ModelsConfigChangedError,
@@ -33,6 +42,7 @@ import {
 	ProviderSignedInError,
 	probeOpenAIModelsList,
 	readModelsConfigProviders,
+	reloadAtCommit,
 	updateModelsConfigProvider,
 } from "../setup/provider-onboarding";
 import type { ProviderSetupOperation } from "./protocol/client-control-contracts";
@@ -90,9 +100,15 @@ export interface ProviderSetupSaved {
 	 * the env reference was written but the credential store could not be read or a stored key's
 	 * resolution is unknown, so a stored key may outrank it.
 	 */
-	credential?: "stored" | "environment" | "unverified";
+	credential?: "stored" | "environment" | "unverified" | "unavailable";
 	/** The saved endpoint does not apply: an environment endpoint takes precedence (Azure). */
 	shadowedBy?: "env";
+	/**
+	 * The saved endpoint needs a key before any request to it: the save had no credential for it,
+	 * so discovery did not contact the address. Set only by `provider.endpoint.set`, with a catalog
+	 * outcome `unauthenticated` or `unreachable`; never inferred from later credential state.
+	 */
+	keyRequiredBeforeRequest?: true;
 	/** The changed provider's catalog was fetched from its address and lists models. */
 	catalogRefreshed: boolean;
 	/** Why not, when `catalogRefreshed` is false. */
@@ -107,9 +123,6 @@ export interface ProviderSetupSaved {
 export type ProviderCatalogStatus = "unreachable" | "unauthenticated" | "empty" | "stale" | "config_error";
 
 type CatalogOutcome = { catalogRefreshed: true } | { catalogRefreshed: false; catalogStatus: ProviderCatalogStatus };
-
-/** The config reload that follows a models.yml write, queued at its rename (see `#reloadAtCommit`). */
-type CommitReload = { hold(): void; release(): void; reload(): Promise<void> };
 
 const DISCOVERY_CATALOG_STATUS: Readonly<Record<ProviderDiscoveryStatus, ProviderCatalogStatus | undefined>> = {
 	ok: undefined,
@@ -195,17 +208,17 @@ function endpointUrl(raw: string, rule: "https" | "loopback" | "https-or-loopbac
 	} catch {
 		invalid("Enter a full address, such as https://example.com/v1.");
 	}
-	if (url.username || url.password || (url.protocol !== "https:" && url.protocol !== "http:"))
+	if (!validEndpointUrl(url))
 		invalid("Enter an address that starts with http:// or https://, without a user name or password.");
-	// An empty `#` or `?` is not reflected in hash/search, so check the text too.
-	if (url.hash || raw.includes("#")) invalid("Remove the # part from the address.");
 	// endpoint.get never returns a query, so one could not be read back or kept.
-	if (url.search || raw.includes("?")) invalid("Remove the ? part from the address.");
+	// An empty `#` or `?` is not reflected in hash/search, so check the raw text too.
+	if (url.hash || raw.includes("#")) invalid("Remove the # part from the address.");
+	if (url.search || urlSuffix(raw) === "query") invalid("Remove the ? part from the address.");
 	// The discovery transport's classifier (as onboarding uses): `localhost`, `*.localhost` and loopback
 	// addresses may use plain http. oMLX and Rapid-MLX only take the addresses their runtime keeps
 	// (`*.localhost` is replaced by the default there), so they use the narrower loopback check.
-	const loopback = isDirectLoopbackHost(url.hostname);
-	if (rule === "loopback" && !isLoopbackHost(url.hostname))
+	const loopback = isDirectLoopbackUrlHostname(url.hostname);
+	if (rule === "loopback" && !isLoopbackUrlHostname(url.hostname))
 		invalid("This provider runs on this computer; use a localhost address.");
 	if (rule === "https" && url.protocol !== "https:") invalid("The address must use https.");
 	if (url.protocol === "http:" && !loopback) invalid("The address must use https unless it is on this computer.");
@@ -350,8 +363,6 @@ function endpointFields(provider: string): readonly ProviderEndpointField[] {
 /** Provider ids `provider.endpoint.get/set` accept. */
 export const PROVIDER_ENDPOINT_PROVIDERS: readonly string[] = Object.keys(ENDPOINTS);
 
-const CUSTOM_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
-
 /**
  * Trusted, exact-session service for provider registration: presets, custom
  * OpenAI/Anthropic-compatible providers and endpoint settings in models.yml.
@@ -421,6 +432,7 @@ export class ProviderSetupControls {
 				case "provider.custom.add":
 					requireFields(input, [
 						"id",
+						"displayName",
 						"compatibility",
 						"api",
 						"baseUrl",
@@ -440,6 +452,13 @@ export class ProviderSetupControls {
 		} catch (error) {
 			// Rebuild only our fixed-text errors; dependency text, paths and values never cross.
 			if (error instanceof ProviderSetupError) throw new ProviderSetupError(error.code, error.message);
+			// A pre-origin-binding broker has no bind-origin route: name the required upgrade without
+			// forwarding the broker's response text.
+			if (error instanceof AuthBrokerOriginBindingUnsupportedError)
+				throw new ProviderSetupError(
+					"unavailable",
+					"The credential broker must be upgraded before this provider's address can be changed. Upgrade and restart the auth broker, then try again.",
+				);
 			// A write the retirement signal stopped (at the lock or before the rename) is not a setup failure.
 			if (!this.#current())
 				throw new ProviderSetupError("resource_gone", "Provider setup is no longer active for this session.");
@@ -501,7 +520,7 @@ export class ProviderSetupControls {
 		const storageProvider = resolveOAuthStorageProvider(provider);
 		return auth.exportSnapshot().credentials.some(row => {
 			if (row.provider !== storageProvider || row.credential.type !== "api_key") return false;
-			if (!credentialMatchesOrigin(row.credential, baseUrl)) return false;
+			if (!auth.credentialMatchesProviderOrigin(provider, row.credential, baseUrl)) return false;
 			if (auth.getStoredApiKeyUsability(provider, row.id) !== true) return false;
 			const rawKey = row.credential.key;
 			if (rawKey.startsWith("!")) return true;
@@ -513,8 +532,9 @@ export class ProviderSetupControls {
 	/**
 	 * The one rebind rule for preset.add, custom.add and endpoint.set: whether saving `baseUrl` would
 	 * send a credential to another origin. The previous origin is the configured URL, else the
-	 * registry's endpoint, else the endpoint default; when none is known nothing was bound to a host,
-	 * so a first endpoint is not a move. What counts as a credential:
+	 * registry's endpoint, else the endpoint default; when none is known and no credential exists
+	 * nothing was bound to a host, so a first endpoint is not a move. When a credential exists but
+	 * the previous endpoint cannot be resolved, fail closed. What counts as a credential:
 	 * - a runtime key override (it outranks even a pasted key);
 	 * - any enabled stored row, usable or not (a pasted key replaces the rows only after the models.yml
 	 *   commit); on a broker any origin change, since another client's write is not ordered with this one;
@@ -522,25 +542,39 @@ export class ProviderSetupControls {
 	 * - without a pasted key: the saved entry's own key, headers or request-transform fields
 	 *   (`savedSends`, see {@link entrySendsCredential}) and the config override.
 	 */
+	#previousEndpointUrl(provider: string, configuredBaseUrl: string | undefined): string | undefined {
+		return (
+			configuredBaseUrl ??
+			this.#session.modelRegistry.getProviderBaseUrl(provider) ??
+			ENDPOINTS[provider]?.defaultBaseUrl
+		);
+	}
+
 	#movesCredential(
 		provider: string,
-		configuredBaseUrl: string | undefined,
+		previousEndpointUrl: string | undefined,
 		baseUrl: string,
 		savedSends: boolean,
 		pastedKey: boolean,
+		hasPreviousConfig: boolean,
 	): boolean {
-		const previous = endpointOrigin(
-			configuredBaseUrl ??
-				this.#session.modelRegistry.getProviderBaseUrl(provider) ??
-				ENDPOINTS[provider]?.defaultBaseUrl,
-		);
-		if (previous === undefined || previous === endpointOrigin(baseUrl)) return false;
+		const previous = endpointOrigin(previousEndpointUrl);
+		if (previous !== undefined && previous === endpointOrigin(baseUrl)) return false;
 		const auth = this.#session.modelRegistry.authStorage;
-		if (auth.hasRuntimeApiKey(provider) || this.#hasCredentialRow(provider) || this.#brokerStore()) return true;
-		// The provider's env key is what the new entry resolves until a pasted key is stored (after the
-		// commit; for good, if the process stops in between), so it counts either way.
-		if (getEnvApiKey(resolveOAuthStorageProvider(provider))?.trim()) return true;
-		return !pastedKey && (savedSends || this.#ambientKey(provider));
+		const carriesCredential =
+			auth.hasRuntimeApiKey(provider) ||
+			this.#hasCredentialRow(provider) ||
+			this.#brokerStore() ||
+			// The provider's env key is what the new entry resolves until a pasted key is stored (after the
+			// commit; for good, if the process stops in between), so it counts either way.
+			Boolean(getEnvApiKey(resolveOAuthStorageProvider(provider))?.trim()) ||
+			(!pastedKey && (savedSends || this.#ambientKey(provider)));
+		if (!carriesCredential) return false;
+		if (previous === undefined) {
+			if (hasPreviousConfig) throw this.#moveRefusal();
+			return false;
+		}
+		return true;
 	}
 
 	/** Confirming a move does not change a stored key's origin binding. */
@@ -579,14 +613,22 @@ export class ProviderSetupControls {
 	 * commits between the final validation and the rename. Recheck the credential decisions, take
 	 * the registry reload's place in its queue, then rename. A broker store has no such lock.
 	 */
-	#commitUnderCredentialLock(validate: () => void, commit: CommitReload): ModelsConfigCommit {
-		return rename => {
+	#commitUnderCredentialLock(
+		validate: () => void,
+		commit: CommitReload,
+		originPin?: () => { provider: string; baseUrl: string } | undefined,
+	): ModelsConfigCommit {
+		return (rename, stagedFile) => {
 			try {
-				this.#session.modelRegistry.authStorage.underCredentialWriteLock(() => {
+				const auth = this.#session.modelRegistry.authStorage;
+				const pin = originPin?.();
+				const run = (): void => {
 					validate();
-					commit.hold();
+					commit.hold(stagedFile);
 					rename();
-				});
+				};
+				if (pin) auth.underCredentialWriteLockWithOriginPin(pin.provider, pin.baseUrl, run);
+				else auth.underCredentialWriteLock(run);
 			} catch (error) {
 				// Another writer held the credential store past its busy timeout: nothing was written.
 				if ((error as { code?: unknown } | null)?.code === "SQLITE_BUSY")
@@ -605,15 +647,27 @@ export class ProviderSetupControls {
 	 * For a query: a stored key row exists that is not already known to yield nothing (a `!command`
 	 * whose last run failed or printed nothing). Runs no command; an unresolved command counts.
 	 */
-	#storedKeyNotKnownUnusable(provider: string): boolean {
+	#storedKeyNotKnownUnusable(provider: string, baseUrl?: string): boolean {
 		const auth = this.#session.modelRegistry.authStorage;
-		return this.#storedKeyRows(provider).some(id => auth.getStoredApiKeyUsability(provider, id) !== false);
+		const activeIds = new Set(this.#storedKeyRows(provider));
+		return auth
+			.exportSnapshot()
+			.credentials.some(
+				row =>
+					activeIds.has(row.id) &&
+					row.credential.type === "api_key" &&
+					auth.credentialMatchesProviderOrigin(provider, row.credential, baseUrl) &&
+					auth.getStoredApiKeyUsability(provider, row.id) !== false,
+			);
 	}
 
 	async #presets(): Promise<ProviderPresetSummary[]> {
 		const configured = await readModelsConfigProviders(this.#modelsPath());
 		return PROVIDER_PRESETS.map(preset => {
-			const keyStored = this.#storedKeyNotKnownUnusable(preset.providerId);
+			const keyStored = this.#storedKeyNotKnownUnusable(
+				preset.providerId,
+				preset.baseUrl ?? configured[preset.providerId]?.baseUrl,
+			);
 			return {
 				id: preset.id,
 				name: preset.name,
@@ -716,27 +770,6 @@ export class ProviderSetupControls {
 		return listed ? "stale" : "unreachable";
 	}
 
-	/**
-	 * The reload of a models.yml write. `hold()`, right before the rename, takes its place in the
-	 * registry's catalog queue; it runs after `release()`, once the write is done. A provider refresh
-	 * started in between (a key stored meanwhile) then waits for it and resolves the committed endpoint,
-	 * not the one the registry still holds.
-	 */
-	#reloadAtCommit(): CommitReload {
-		const registry = this.#session.modelRegistry;
-		const written = Promise.withResolvers<void>();
-		let queued: Promise<void> | undefined;
-		return {
-			hold: () => {
-				if (queued) return;
-				queued = registry.refresh("offline", this.#credentialSessionId, written.promise);
-				queued.catch(() => undefined);
-			},
-			release: () => written.resolve(),
-			reload: () => queued ?? registry.refresh("offline", this.#credentialSessionId),
-		};
-	}
-
 	/** An extension owns this id; its own registration decides the provider, so models.yml must not compete. */
 	#refuseExtensionProvider(provider: string): void {
 		if (this.#session.modelRegistry.isRuntimeRegisteredProvider(provider))
@@ -751,20 +784,39 @@ export class ProviderSetupControls {
 	 */
 	#reportedCredential(
 		provider: string,
+		baseUrl: string,
 		result: Pick<
 			ProviderSetupResult,
 			"credentialSource" | "storedCredentialShadow" | "storedCredentialShadowUnverified"
 		>,
-	): "stored" | "environment" | "unverified" {
-		if (result.credentialSource === "literal") return "stored";
+		keptStoredKey: boolean,
+	): "stored" | "environment" | "unverified" | "unavailable" {
+		if (result.credentialSource === "literal") {
+			if (!keptStoredKey) return "stored";
+			// A kept legacy row was pinned to the previous endpoint on a confirmed move; report the
+			// credential as unavailable when no kept row can serve the new endpoint.
+			const auth = this.#session.modelRegistry.authStorage;
+			const activeIds = new Set(this.#storedKeyRows(provider));
+			const rows = auth
+				.exportSnapshot()
+				.credentials.filter(row => activeIds.has(row.id) && row.credential.type === "api_key");
+			const atEndpoint = rows.filter(row => auth.credentialMatchesProviderOrigin(provider, row.credential, baseUrl));
+			if (atEndpoint.some(row => auth.getStoredApiKeyUsability(provider, row.id) === true)) return "stored";
+			if (atEndpoint.some(row => auth.getStoredApiKeyUsability(provider, row.id) === undefined)) return "unverified";
+			return "unavailable";
+		}
 		if (result.storedCredentialShadowUnverified) return "unverified";
 		if (!result.storedCredentialShadow) return "environment";
 		const auth = this.#session.modelRegistry.authStorage;
-		const rows = this.#storedKeyRows(provider);
-		if (rows.some(id => auth.getStoredApiKeyUsability(provider, id) === true)) return "stored";
+		const activeIds = new Set(this.#storedKeyRows(provider));
+		const rows = auth
+			.exportSnapshot()
+			.credentials.filter(row => activeIds.has(row.id) && row.credential.type === "api_key");
+		const atEndpoint = rows.filter(row => auth.credentialMatchesProviderOrigin(provider, row.credential, baseUrl));
+		if (atEndpoint.some(row => auth.getStoredApiKeyUsability(provider, row.id) === true)) return "stored";
 		if (
 			rows.length < result.storedCredentialShadow.storedApiKeys ||
-			rows.some(id => auth.getStoredApiKeyUsability(provider, id) === undefined)
+			atEndpoint.some(row => auth.getStoredApiKeyUsability(provider, row.id) === undefined)
 		)
 			return "unverified";
 		return "environment";
@@ -807,7 +859,9 @@ export class ProviderSetupControls {
 			throw signedIn();
 		this.#assertCurrent();
 		let refuseMove: (() => void) | undefined;
-		const commit = this.#reloadAtCommit();
+		let originPin: { provider: string; baseUrl: string } | undefined;
+		let replacementOriginBaseUrl: string | undefined;
+		const commit = reloadAtCommit(this.#session.modelRegistry, this.#credentialSessionId);
 		const result = await addApiCompatibleProvider({
 			...setup,
 			modelsPath,
@@ -815,6 +869,7 @@ export class ProviderSetupControls {
 			authStorage: this.#session.modelRegistry.authStorage,
 			discoverySignal: this.#abort.signal,
 			probeDiscovery: probeModels,
+			resolveReplacementOriginBaseUrl: () => replacementOriginBaseUrl,
 			// The pasted key is refused, atomically at the credential store, if a sign-in appeared meanwhile.
 			refuseOverSignIn: true,
 			// An add at another origin than the provider's current one could send its credentials to the new
@@ -831,18 +886,31 @@ export class ProviderSetupControls {
 				const carriedEnv =
 					setup.apiKey === undefined && setup.preset ? findProviderPreset(setup.preset)?.apiKeyEnv : undefined;
 				const savedSends = carriedEnv !== undefined && envKeyResolves(carriedEnv);
+				const priorEndpoint = this.#previousEndpointUrl(provider, replaced?.baseUrl);
+				replacementOriginBaseUrl = priorEndpoint;
 				refuseMove = () => {
-					if (
-						!moveConfirmed &&
-						this.#movesCredential(provider, replaced?.baseUrl, baseUrl, savedSends, setup.apiKey !== undefined)
-					)
-						throw this.#moveRefusal();
+					const moves = this.#movesCredential(
+						provider,
+						priorEndpoint,
+						baseUrl,
+						savedSends,
+						setup.apiKey !== undefined,
+						replaced !== undefined,
+					);
+					if (!moveConfirmed && moves) throw this.#moveRefusal();
 				};
 				refuseMove();
+				const priorOrigin = endpointOrigin(priorEndpoint);
+				if (priorOrigin !== undefined && priorOrigin !== endpointOrigin(baseUrl))
+					originPin = { provider, baseUrl: priorEndpoint! };
 			},
 			// Again at the rename, under the credential store's write lock (its rows are read directly), so
 			// no key stored after the decision above can move with the provider.
-			commit: this.#commitUnderCredentialLock(() => refuseMove?.(), commit),
+			commit: this.#commitUnderCredentialLock(
+				() => refuseMove?.(),
+				commit,
+				() => originPin,
+			),
 		})
 			.catch((error: unknown) => {
 				// A sign-in committed after the early check: the key write was refused and models.yml restored.
@@ -854,7 +922,12 @@ export class ProviderSetupControls {
 		return {
 			provider: result.providerId,
 			saved: true,
-			credential: this.#reportedCredential(result.providerId, result),
+			credential: this.#reportedCredential(
+				result.providerId,
+				baseUrl,
+				result,
+				setup.keepStoredKey === true && setup.apiKey === undefined,
+			),
 			...catalog,
 		};
 	}
@@ -888,8 +961,15 @@ export class ProviderSetupControls {
 
 	async #addCustom(input: Record<string, unknown>): Promise<ProviderSetupSaved> {
 		const id = text(input.id, 64, "The provider id is malformed.");
-		if (!CUSTOM_ID.test(id))
+		if (!CUSTOM_PROVIDER_ID.test(id))
 			invalid("The provider id may use lowercase letters, digits, dots, dashes and underscores.");
+		let displayName: string | undefined;
+		if (input.displayName !== undefined) {
+			if (typeof input.displayName !== "string" || !isValidProviderDisplayName(input.displayName)) {
+				invalid("The provider display name is malformed.");
+			}
+			displayName = input.displayName;
+		}
 		this.#refuseExtensionProvider(id);
 		const configured = await readModelsConfigProviders(this.#modelsPath());
 		if (
@@ -926,7 +1006,7 @@ export class ProviderSetupControls {
 			id,
 			optionalBoolean(input.replace),
 			baseUrl,
-			{ compatibility, api, providerId: id, baseUrl, apiKey, models: models as string[], discover },
+			{ compatibility, api, providerId: id, displayName, baseUrl, apiKey, models: models as string[], discover },
 			optionalBoolean(input.keepStoredKey),
 		);
 	}
@@ -949,7 +1029,7 @@ export class ProviderSetupControls {
 		const registry = this.#session.modelRegistry;
 		const auth = registry.authStorage;
 		const storageProvider = resolveOAuthStorageProvider(provider);
-		const remote = !isDirectLoopbackHost(new URL(baseUrl).hostname);
+		const remote = !isDirectLoopbackUrlHostname(new URL(baseUrl).hostname);
 		const keepStoredKey = optionalBoolean(input.keepStoredKey);
 		// Resolve every stored key command before taking the lock; inside it nothing runs and a row
 		// added or changed since then counts as no key.
@@ -957,114 +1037,170 @@ export class ProviderSetupControls {
 		this.#assertCurrent();
 		let refuseMove: (() => void) | undefined;
 		let recheckKeyless: (() => void) | undefined;
+		let verifyCredentialBinding: (() => void) | undefined;
+		let originTransition: CredentialOriginTransition | undefined;
+		let originPin: { provider: string; baseUrl: string } | undefined;
 		let needsKey = false;
-		const commit = this.#reloadAtCommit();
+		const commit = reloadAtCommit(this.#session.modelRegistry, this.#credentialSessionId);
 		// The service signal aborts on retirement: nothing is written once the lock is held after that.
-		await updateModelsConfigProvider(
-			this.#modelsPath(),
-			provider,
-			async current => {
-				// Capture persisted row revisions before loading the credentials used for the auth decision.
-				const credentialRows = spec.keyless ? auth.listCredentialRemovalTargets(storageProvider) : undefined;
-				// Persisted credential state, re-read inside this write's models.yml lock: a stale cache
-				// must not write `auth: none` over a key another process already stored.
-				// A broker store answers from a fresh snapshot, so a key another client already stored is seen.
-				await auth.reloadFresh();
-				this.#assertCurrent();
-				// A saved address with a query is never overwritten. An env address with one is shown by
-				// endpoint.get without it, so only writing that redacted value back is refused (it would
-				// silently drop the query); a different address may still override the env one.
-				const envInEffect = spec.envFirst || !current?.baseUrl;
-				const envUrl = envInEffect ? spec.env() : undefined;
-				const redactedEnvWriteBack =
-					envUrl !== undefined &&
-					Boolean(URL.parse(envUrl)?.search) &&
-					displayUrl(envUrl)?.replace(/\/$/, "") === baseUrl.replace(/\/$/, "");
-				if ((current?.baseUrl && URL.parse(current.baseUrl)?.search) || redactedEnvWriteBack)
-					throw new ProviderSetupError(
-						"unsupported_endpoint",
-						"This provider's current address has a ? part, so it can't be changed here.",
-					);
-				// Credentials follow the provider: moving them to another origin is the caller's explicit choice.
-				// The prior origin is the endpoint in effect, with the runtime's precedence (Azure: env first).
-				const prior = spec.envFirst ? (spec.env() ?? current?.baseUrl) : (current?.baseUrl ?? spec.env());
-				// The entry is kept across the change, with whatever key and headers it sends.
-				const savedSends = entrySendsCredential(current);
-				refuseMove = () => {
-					if (!keepStoredKey && this.#movesCredential(provider, prior, baseUrl, savedSends, false))
-						throw this.#moveRefusal();
-				};
-				refuseMove();
-				const next: ProviderConfig = { ...structuredClone(spec.entry ?? {}), ...current, baseUrl };
-				if (spec.keyless) {
-					// A declaration (`credential: store`, `apiKeyEnv`) counts only when a key actually resolves.
-					// Stored API keys count only when one yields a key (a `!command` that fails or prints
-					// nothing does not, keepStoredKey or not), as resolved before the lock: no command runs
-					// here. Other credentials (env, sign-ins) still count; the runtime passes over a stored key
-					// that yields nothing to a runtime key, the config override or the provider's env key,
-					// unless a credential pin holds it.
-					const keyResolves = () =>
-						literalKeyResolves(next.apiKey) ||
-						Boolean(next.apiKeyEnv && $rotatingCredentialEnv(next.apiKeyEnv)?.trim()) ||
-						(this.#hasStoredKey(provider)
-							? this.#storedKeyResolvedBeforeLock(provider, baseUrl) ||
-								(!auth.hasAnyCredentialPin(provider) && this.#ambientKey(provider))
-							: auth.hasAuth(provider, this.#credentialSessionId, {
-									owner: registry.getAuthStorageOwner(),
-								}));
-					if (keyResolves()) {
-						if (next.auth === "none") delete next.auth;
-					} else if (next.apiKeyEnv || next.credential) {
-						// `auth: none` cannot sit beside a declaration, and without it no models load.
+		try {
+			await updateModelsConfigProvider(
+				this.#modelsPath(),
+				provider,
+				async current => {
+					// Capture persisted row revisions before loading the credentials used for the auth decision.
+					let credentialRows = spec.keyless ? auth.listCredentialRemovalTargets(storageProvider) : undefined;
+					// Persisted credential state, re-read inside this write's models.yml lock: a stale cache
+					// must not write `auth: none` over a key another process already stored.
+					// A broker store answers from a fresh snapshot, so a key another client already stored is seen.
+					await auth.reloadFresh();
+					this.#assertCurrent();
+					// A saved address with a query is never overwritten. An env address with one is shown by
+					// endpoint.get without it, so only writing that redacted value back is refused (it would
+					// silently drop the query); a different address may still override the env one.
+					const envInEffect = spec.envFirst || !current?.baseUrl;
+					const envUrl = envInEffect ? spec.env() : undefined;
+					const redactedEnvWriteBack =
+						envUrl !== undefined &&
+						Boolean(URL.parse(envUrl)?.search) &&
+						displayUrl(envUrl)?.replace(/\/$/, "") === baseUrl.replace(/\/$/, "");
+					if ((current?.baseUrl && URL.parse(current.baseUrl)?.search) || redactedEnvWriteBack)
 						throw new ProviderSetupError(
-							"credential_required",
-							"This provider's settings name a key that isn't available. Save the key, or remove it from the provider's settings.",
+							"unsupported_endpoint",
+							"This provider's current address has a ? part, so it can't be changed here.",
 						);
-					} else if (spec.keyless === "loopback" && remote) {
-						// An entry that lists its own models cannot load without a credential source, and
-						// `auth: none` is not one here: refused before anything is written.
-						if (next.models?.length)
-							throw new ProviderSetupError(
-								"credential_required",
-								"This provider's settings list their own models, which need a key at an address that isn't on this computer. Add a key to its settings, or remove the models from them.",
-							);
-						// A key is stored for the address in effect, so none can exist for an address not
-						// saved yet. The entry is saved needing a key: without `auth: none` nothing is
-						// requested there until a key resolves for it, and a stored one binds to this address.
-						needsKey = true;
-						if (next.auth === "none") delete next.auth;
-					} else next.auth ??= "none";
-					if (next.auth === "none") {
-						recheckKeyless = () => {
-							if (
-								!Bun.deepEquals(credentialRows, auth.listCredentialRemovalTargets(storageProvider)) ||
-								keyResolves()
-							)
+					// Credentials follow the provider: moving them to another origin is the caller's explicit choice.
+					// The prior origin is the endpoint in effect, with the runtime's precedence (Azure: env first).
+					const prior = spec.envFirst ? (spec.env() ?? current?.baseUrl) : (current?.baseUrl ?? spec.env());
+					// Resolve the effective prior endpoint once: the move guard, credential pin and
+					// transition must agree on it, including the registry and provider default endpoints.
+					const priorEndpoint = this.#previousEndpointUrl(provider, prior);
+					// The entry is kept across the change, with whatever key and headers it sends.
+					const savedSends = entrySendsCredential(current);
+					refuseMove = () => {
+						const moves = this.#movesCredential(
+							provider,
+							priorEndpoint,
+							baseUrl,
+							savedSends,
+							false,
+							current !== undefined,
+						);
+						if (!keepStoredKey && moves) throw this.#moveRefusal();
+					};
+					refuseMove();
+					// Pin legacy unbound rows to the address they were already sent to before the move,
+					// so neither a kept key nor a crash after the rename can pair them with the new
+					// origin (#8202). Existing bindings are left untouched.
+					if (
+						priorEndpoint &&
+						endpointOrigin(priorEndpoint) &&
+						endpointOrigin(priorEndpoint) !== endpointOrigin(baseUrl)
+					) {
+						const transition = await auth.beginCredentialOriginTransition(provider, priorEndpoint);
+						originTransition = transition;
+						await transition.verify();
+						await auth.reloadFresh();
+						originPin = { provider, baseUrl: priorEndpoint };
+						verifyCredentialBinding = () => {
+							if (auth.hasUnboundCredentials(provider))
 								throw new ProviderSetupError(
 									"busy",
 									"This provider's credentials changed while saving. Try again.",
 								);
 						};
+						verifyCredentialBinding();
+						const bound = transition.bound;
+						if (bound > 0 && spec.keyless) {
+							credentialRows = auth.listCredentialRemovalTargets(storageProvider);
+						}
 					}
-				}
-				return next;
-			},
-			this.#abort.signal,
-			this.#commitUnderCredentialLock(() => {
-				refuseMove?.();
-				recheckKeyless?.();
-			}, commit),
-		)
-			.catch((error: unknown) => {
-				throw settingsChangedAsBusy(error);
-			})
-			.finally(commit.release);
+					const next: ProviderConfig = { ...structuredClone(spec.entry ?? {}), ...current, baseUrl };
+					if (spec.keyless) {
+						// A declaration (`credential: store`, `apiKeyEnv`) counts only when a key actually resolves.
+						// Stored API keys count only when one yields a key (a `!command` that fails or prints
+						// nothing does not, keepStoredKey or not), as resolved before the lock: no command runs
+						// here. Other credentials (env, sign-ins) still count; the runtime passes over a stored key
+						// that yields nothing to a runtime key, the config override or the provider's env key,
+						// unless a credential pin holds it.
+						const keyResolves = () =>
+							literalKeyResolves(next.apiKey) ||
+							Boolean(next.apiKeyEnv && $rotatingCredentialEnv(next.apiKeyEnv)?.trim()) ||
+							(this.#hasStoredKey(provider)
+								? this.#storedKeyResolvedBeforeLock(provider, baseUrl) ||
+									(!auth.hasAnyCredentialPin(provider) && this.#ambientKey(provider))
+								: auth.hasAuth(provider, this.#credentialSessionId, {
+										owner: registry.getAuthStorageOwner(),
+									}));
+						if (keyResolves()) {
+							if (next.auth === "none") delete next.auth;
+						} else if (next.apiKeyEnv || next.credential) {
+							// `auth: none` cannot sit beside a declaration, and without it no models load.
+							throw new ProviderSetupError(
+								"credential_required",
+								"This provider's settings name a key that isn't available. Save the key, or remove it from the provider's settings.",
+							);
+						} else if (spec.keyless === "loopback" && remote) {
+							// An entry that lists its own models cannot load without a credential source, and
+							// `auth: none` is not one here: refused before anything is written.
+							if (next.models?.length)
+								throw new ProviderSetupError(
+									"credential_required",
+									"This provider's settings list their own models, which need a key at an address that isn't on this computer. Add a key to its settings, or remove the models from them.",
+								);
+							// A key is stored for the address in effect, so none can exist for an address not
+							// saved yet. The entry is saved needing a key: without `auth: none` nothing is
+							// requested there until a key resolves for it, and a stored one binds to this address.
+							needsKey = true;
+							if (next.auth === "none") delete next.auth;
+						} else next.auth ??= "none";
+						if (next.auth === "none") {
+							recheckKeyless = () => {
+								if (
+									!Bun.deepEquals(credentialRows, auth.listCredentialRemovalTargets(storageProvider)) ||
+									keyResolves()
+								)
+									throw new ProviderSetupError(
+										"busy",
+										"This provider's credentials changed while saving. Try again.",
+									);
+							};
+						}
+					}
+					return next;
+				},
+				this.#abort.signal,
+				this.#commitUnderCredentialLock(
+					() => {
+						refuseMove?.();
+						recheckKeyless?.();
+						verifyCredentialBinding?.();
+					},
+					commit,
+					() => originPin,
+				),
+			)
+				.catch((error: unknown) => {
+					throw settingsChangedAsBusy(error);
+				})
+				.finally(commit.release);
+		} finally {
+			const transition = originTransition;
+			originTransition = undefined;
+			if (transition) await transition.release();
+		}
 		const shadowed = spec.envFirst && spec.env() !== undefined;
+		const catalog = await this.#refresh(provider, commit, needsKey);
+		const keyRequiredBeforeRequest =
+			needsKey &&
+			!catalog.catalogRefreshed &&
+			(catalog.catalogStatus === "unauthenticated" || catalog.catalogStatus === "unreachable");
 		return {
 			provider,
 			saved: true,
 			...(shadowed ? { shadowedBy: "env" } : {}),
-			...(await this.#refresh(provider, commit, needsKey)),
+			...(keyRequiredBeforeRequest ? { keyRequiredBeforeRequest: true } : {}),
+			...catalog,
 		};
 	}
 

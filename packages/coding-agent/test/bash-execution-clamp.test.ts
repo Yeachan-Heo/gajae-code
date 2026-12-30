@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from "bun:test";
 import { BashExecutionComponent } from "@gajae-code/coding-agent/modes/components/bash-execution";
 import { setThemeInstance } from "@gajae-code/coding-agent/modes/theme/theme";
+import { outputMeta } from "@gajae-code/coding-agent/tools/output-meta";
 import type { TUI } from "@gajae-code/tui";
 import { visibleWidth } from "@gajae-code/tui";
 import { loadTestTheme } from "./helpers/test-theme";
@@ -27,6 +28,55 @@ describe("BashExecutionComponent #clampDisplayLine", () => {
 		const component = new BashExecutionComponent("kill -TERM $$", ui, false);
 		component.setComplete(143, false, { signal: "SIGTERM" });
 		expect(component.render(120).join("\n")).toContain("SIGTERM, exit 143");
+	});
+
+	for (const truncated of [false, true]) {
+		it(`renders one save failure and only real truncation (truncated=${truncated})`, () => {
+			const component = new BashExecutionComponent("git diff", ui, false);
+			const output = "filtered output\nBash output artifact save failed: disk full";
+			const meta = outputMeta()
+				.truncationFromSummary(
+					{
+						output,
+						truncated,
+						totalBytes: truncated ? 400 : 15,
+						outputBytes: 15,
+						totalLines: truncated ? 20 : 1,
+						outputLines: 1,
+						artifactFailureDiagnostic: "failed: disk full",
+					},
+					{ direction: "tail" },
+				)
+				.get();
+			component.setComplete(7, false, { output, truncation: meta?.truncation });
+			const rendered = component.render(160).join("\n");
+			expect(rendered.match(/disk full/g)).toHaveLength(1);
+			expect(rendered.includes("Showing lines")).toBe(truncated);
+			expect(rendered).toContain("exit 7");
+		});
+	}
+
+	it("does not repeat the retained artifact reference in the live footer", () => {
+		const component = new BashExecutionComponent("git diff", ui, false);
+		const output = "[raw output: artifact://123]";
+		const meta = outputMeta()
+			.truncationFromSummary(
+				{
+					output,
+					truncated: true,
+					totalBytes: 400,
+					outputBytes: output.length,
+					totalLines: 20,
+					outputLines: 1,
+					artifactId: "123",
+				},
+				{ direction: "tail" },
+			)
+			.get();
+		component.setComplete(0, false, { output, truncation: meta?.truncation });
+		const rendered = component.render(160).join("\n");
+		expect(rendered.match(/artifact:\/\/123/g)).toHaveLength(1);
+		expect(rendered).toContain("Showing lines");
 	});
 
 	describe("wide glyphs (CJK characters)", () => {

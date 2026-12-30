@@ -57,7 +57,7 @@ export function selectRecapModel(
 ): Model<Api> | undefined {
 	const availableModels = registry.getAvailable(sessionId);
 	if (availableModels.length === 0) return undefined;
-	const selected = resolveRoleSelection(["default"], settings, availableModels, registry)?.model;
+	const selected = resolveRoleSelection(["default"], settings, availableModels, registry, sessionId)?.model;
 	return selected ?? currentModel;
 }
 

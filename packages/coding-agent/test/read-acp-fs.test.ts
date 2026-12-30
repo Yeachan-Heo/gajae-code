@@ -277,6 +277,7 @@ describe("read tool ACP fs routing", () => {
 		const router = InternalUrlRouter.instance();
 		const resolveSpy = spyOn(router, "resolve").mockResolvedValue({
 			url: "artifact://3",
+			sourcePath: path.join(tmpDir, "artifacts", "3.bash.log"),
 			content: "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\n",
 			contentType: "text/plain",
 		});

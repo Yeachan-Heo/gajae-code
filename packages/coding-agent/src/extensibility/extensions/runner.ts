@@ -1033,6 +1033,7 @@ export class ExtensionRunner {
 		parentSignal: AbortSignal,
 		ext: Extension,
 		controller: AbortController,
+		onHandlerStarted?: (settlement: Promise<void>) => void,
 	): Promise<
 		{ status: "ok"; value: unknown } | { status: "timeout" } | { status: "error"; error: string; stack?: string }
 	> {
@@ -1051,11 +1052,16 @@ export class ExtensionRunner {
 		const resolveAbort = () => resolveAborted("aborted");
 		if (parentSignal.aborted) resolveAborted("aborted");
 		else parentSignal.addEventListener("abort", resolveAbort, { once: true });
+		const hookPromise = Promise.resolve().then(() => hook(childInvocation, capabilities, next));
+		onHandlerStarted?.(
+			hookPromise.then(
+				() => {},
+				() => {},
+			),
+		);
 		try {
 			const value = await Promise.race([
-				Promise.resolve()
-					.then(() => hook(childInvocation, capabilities, next))
-					.then(result => ({ status: "ok" as const, value: result })),
+				hookPromise.then(result => ({ status: "ok" as const, value: result })),
 				timeout.then(status => ({ status })),
 				aborted.then(status => ({ status })),
 			]);
@@ -1093,6 +1099,7 @@ export class ExtensionRunner {
 			signal?: AbortSignal;
 			correlationId?: string;
 			scope?: AttemptScopeRef;
+			onHandlerStarted?: (settlement: Promise<void>) => void;
 			legacyHandler?: (handler: IndexedHandler, event: TEvent) => Promise<FunctionHookDispatchResult<TEvent>>;
 		} = {},
 	): Promise<FunctionHookDispatchResult<TEvent>> {
@@ -1266,6 +1273,7 @@ export class ExtensionRunner {
 					chainSignal,
 					indexed.ext,
 					controller,
+					options.onHandlerStarted,
 				);
 				if (outcome.status === "timeout") {
 					controller.abort(new Error("Function hook invocation timed out"));
@@ -1437,6 +1445,7 @@ export class ExtensionRunner {
 		ctx: ExtensionContext,
 		ext: Extension,
 		timeoutMs: number | undefined,
+		onHandlerStarted?: (settlement: Promise<void>) => void,
 	): Promise<TResult | undefined> {
 		let timeout: NodeJS.Timeout | undefined;
 		const abortController = new AbortController();
@@ -1446,7 +1455,14 @@ export class ExtensionRunner {
 			const timeoutPromise = new Promise<typeof EXTENSION_HANDLER_TIMEOUT>(resolve => {
 				timeout = setTimeout(() => resolve(EXTENSION_HANDLER_TIMEOUT), timeoutMs);
 			});
-			const handlerResult = await Promise.race([Promise.resolve(handler(event, handlerContext)), timeoutPromise]);
+			const handlerPromise = Promise.resolve(handler(event, handlerContext));
+			onHandlerStarted?.(
+				handlerPromise.then(
+					() => {},
+					() => {},
+				),
+			);
+			const handlerResult = await Promise.race([handlerPromise, timeoutPromise]);
 			if (timeout !== undefined) {
 				clearTimeout(timeout);
 				timeout = undefined;
@@ -1489,6 +1505,7 @@ export class ExtensionRunner {
 		event: TEvent,
 		continueWhile?: () => boolean,
 		scope?: AttemptScopeRef,
+		options: { onHandlerStarted?: (settlement: Promise<void>) => void } = {},
 	): Promise<RunnerEmitResult<TEvent>> {
 		const eventSignal = "signal" in event && event.signal instanceof AbortSignal ? event.signal : undefined;
 		let ctx: ExtensionContext | undefined;
@@ -1496,6 +1513,7 @@ export class ExtensionRunner {
 		const functionDispatch = await this.emitFunctionHooks(event, {
 			signal: eventSignal,
 			scope,
+			onHandlerStarted: options.onHandlerStarted,
 			legacyHandler: async (indexed, currentEvent) => {
 				if (continueWhile && !continueWhile()) return { action: "return", value: result };
 				ctx ??= this.createContext();
@@ -1505,6 +1523,7 @@ export class ExtensionRunner {
 					ctx,
 					indexed.ext,
 					currentEvent.type === "session_shutdown" ? sessionShutdownHandlerTimeoutMs : extensionHandlerTimeoutMs,
+					options.onHandlerStarted,
 				);
 				if (continueWhile && !continueWhile()) return { action: "return", value: result };
 				if (this.#isSessionBeforeEvent(currentEvent) && handlerResult) {

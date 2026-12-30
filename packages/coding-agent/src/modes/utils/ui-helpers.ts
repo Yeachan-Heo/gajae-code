@@ -1,29 +1,19 @@
-import type { AgentMessage } from "@gajae-code/agent-core";
-import type { AssistantMessage, ImageContent, Message } from "@gajae-code/ai/core";
-import { isProviderResolvedToolCall } from "@gajae-code/ai/utils/block-symbols";
+import type { AgentMessage, AgentTool } from "@gajae-code/agent-core";
+import type { AssistantMessage, Message, ToolResultMessage } from "@gajae-code/ai/core";
 import { type Component, Loader, Spacer, Text, TruncatedText, type TUI } from "@gajae-code/tui";
 import { settings } from "../../config/settings";
 import { resolveSubskillActivationForSkillInvocation } from "../../extensibility/gjc-plugins";
 import { buildSkillPromptMessage, parseSkillInvocations } from "../../extensibility/skills";
-import { AssistantMessageComponent } from "../../modes/components/assistant-message";
 import { BashExecutionComponent } from "../../modes/components/bash-execution";
-import { BranchSummaryMessageComponent } from "../../modes/components/branch-summary-message";
-import { CompactionSummaryMessageComponent } from "../../modes/components/compaction-summary-message";
-import { CustomMessageComponent } from "../../modes/components/custom-message";
 import { DynamicBorder } from "../../modes/components/dynamic-border";
 import { EvalExecutionComponent } from "../../modes/components/eval-execution";
+import { buildIrcObservationComponents } from "../../modes/components/irc-observation";
+import { ToolExecutionComponent, type ToolExecutionHandle } from "../../modes/components/tool-execution";
 import {
-	ReadToolGroupComponent,
-	readArgsHaveTarget,
-	readArgsTargetInternalUrl,
-} from "../../modes/components/read-tool-group";
-import { SkillMessageComponent } from "../../modes/components/skill-message";
-import {
-	hubReceiptOptions,
-	providerToolDisplayResult,
-	ToolExecutionComponent,
-} from "../../modes/components/tool-execution";
-import { UserMessageComponent } from "../../modes/components/user-message";
+	buildTranscriptComponents,
+	createTranscriptMessageComponents,
+	type TranscriptRenderHost,
+} from "../../modes/components/transcript-components";
 import { restorePreflightDraft } from "../../modes/controllers/input-controller";
 import { theme } from "../../modes/theme/theme";
 import {
@@ -34,15 +24,7 @@ import {
 	type IrcArrivalSnapshot,
 	type TranscriptRebuildPolicy,
 } from "../../modes/types";
-import { BTW_HANDOFF_MESSAGE_TYPE, type BtwHandoffDetails } from "../../session/btw-contract";
-import {
-	type CustomMessage,
-	createSkillPromptEnvelope,
-	isSilentAbort,
-	isTranscriptOnlyIrcMessage,
-	SKILL_PROMPT_MESSAGE_TYPE,
-	type SkillPromptDetails,
-} from "../../session/messages";
+import { createSkillPromptEnvelope, isTranscriptOnlyIrcMessage } from "../../session/messages";
 import { operatorErrorMessage } from "../../session/operator-error-message";
 import {
 	associateSessionMessageViewportAnchorId,
@@ -50,29 +32,20 @@ import {
 	getSessionMessageViewportAnchorId,
 	type SessionContext,
 } from "../../session/session-manager";
-import { formatBytes, formatDuration } from "../../tools/render-utils";
-import { imageReferenceNumbers } from "../../utils/pasted-image-path";
-import { buildAbortDisplayMessage } from "./abort-message";
-import {
-	formatIrcMessageBlock,
-	isIrcCustomType,
-	type ParsedIrcMessage,
-	parseIrcMessage,
-	projectIrcText,
-} from "./irc-message";
+import type { ParsedIrcMessage } from "./irc-message";
+
+export { argsWithPartialJson } from "../../modes/components/transcript-components";
 
 export type { TranscriptRebuildPolicy } from "../../modes/types";
 
 export function prepareTranscriptRebuild(ui: TUI, policy: TranscriptRebuildPolicy): void {
-	if (policy === "replace-identity") ui.resetViewportAnchorIntent();
-	else ui.prepareViewportAnchorForTranscriptRebuild();
+	if (policy === "replace-identity") {
+		settledTasks.delete(ui);
+		ui.resetViewportAnchorIntent();
+	} else ui.prepareViewportAnchorForTranscriptRebuild();
 }
 
 export const RESUME_PROGRESS_COMMIT_TIMEOUT_MS = 250;
-
-const IRC_INLINE_BODY_MAX_RENDER_ROWS = 2_048;
-const IRC_INLINE_BODY_MAX_RENDER_SOURCE_UTF8_BYTES = 64 * 1_024;
-const IRC_INLINE_BODY_ELISION = "  … message elided …";
 
 export interface ResumeProgressLease {
 	readonly committed: Promise<boolean>;
@@ -135,27 +108,6 @@ type ResumeProgressUiSurface = InteractiveModeContext["ui"] & {
 	requestRender: (force?: boolean, source?: string) => void;
 };
 
-/**
- * The transcript text of a user message: its text, plus a marker for each attached image the text does not
- * reference. Prompts written in this TUI name their images (`[image 1]`); prompts from another client (ACP, SDK,
- * a phone) carry image blocks only, which otherwise left no trace, and an image-only prompt left no message at all.
- */
-function withUnreferencedImageMarkers(message: Message, text: string): string {
-	if (message.role !== "user" || typeof message.content === "string") return text;
-	const images = message.content.filter(block => block.type === "image");
-	const references = [...new Set(imageReferenceNumbers(text))];
-	// Numbers within the attached images name them (`[image 2]` is the second image). A number past them is taken
-	// to come from the editor, which sends the images of the placeholders left in the text, in text order, without
-	// renumbering: there the k-th distinct reference is the k-th image.
-	const byNumber = references.every(number => number <= images.length);
-	const unreferenced = byNumber
-		? images.filter((_, index) => !references.includes(index + 1))
-		: images.slice(references.length);
-	const markers = unreferenced.map(image => `[image: ${image.mimeType}]`);
-	if (markers.length === 0) return text;
-	return text ? `${text}\n\n${markers.join(" ")}` : markers.join(" ");
-}
-
 function canMountResumeProgressLease(ctx: Pick<InteractiveModeContext, "ui" | "statusContainer">): boolean {
 	const status = ctx.statusContainer as
 		| Partial<{
@@ -187,36 +139,31 @@ function canMountResumeProgressLease(ctx: Pick<InteractiveModeContext, "ui" | "s
 }
 type TextBlock = { type: "text"; text: string };
 interface RenderInitialMessagesOptions {
+	preserveBackgroundTools?: boolean;
 	preserveExistingChat?: boolean;
-}
-
-function cloneRenderArgs(args: Record<string, unknown>): Record<string, unknown> {
-	try {
-		return structuredClone(args);
-	} catch {
-		return { ...args };
-	}
-}
-
-export function argsWithPartialJson(args: unknown, partialJson: unknown): unknown {
-	if (typeof partialJson !== "string" || !args || typeof args !== "object" || Array.isArray(args)) return args;
-	// Keep the transient streaming buffer on a renderer-only snapshot. The live
-	// assistant message args are later validated/executed, so UI-only metadata or
-	// renderer mutations must never share that object reference.
-	const renderArgs = cloneRenderArgs(args as Record<string, unknown>);
-	Object.defineProperty(renderArgs, "__partialJson", {
-		value: partialJson,
-		enumerable: false,
-		configurable: true,
-		writable: true,
-	});
-	return renderArgs;
 }
 
 const CHAT_CHILD_CAP = 400;
 const CHAT_COLLAPSE_BATCH_SIZE = 300;
 
 const chatChildAddedAt = new WeakMap<Component, number>();
+
+// A redraw can bring back cards that live rendering collapsed. Retain results,
+// not disposed renderers, for the transcript lifetime. A rewind can expose
+// older calls even after the live renderer window has moved past them.
+type SettledTaskResult = Parameters<ToolExecutionComponent["updateResult"]>[0];
+const settledTasks = new WeakMap<TUI, Map<string, SettledTaskResult>>();
+
+export function rememberSettledTask(ui: TUI, callId: string, result: SettledTaskResult): void {
+	const jobId = result.details?.async?.jobId;
+	if (typeof jobId !== "string" || !jobId) return;
+	let cards = settledTasks.get(ui);
+	if (!cards) {
+		cards = new Map();
+		settledTasks.set(ui, cards);
+	}
+	cards.set(JSON.stringify([callId, jobId]), result);
+}
 
 export class CollapsedChatHistoryComponent implements Component {
 	readonly isCollapsedChatHistory = true;
@@ -302,6 +249,14 @@ export function syncPendingExecutionComponents(ctx: InteractiveModeContext): voi
  * transcript renders the block from session state. Set by the controller when
  * `executeBash()` / `executePython()` reports the result as persisted.
  */
+function safeSetting<T>(read: () => T, fallback: T): T {
+	try {
+		return read();
+	} catch {
+		return fallback;
+	}
+}
+
 function hasPersistedExecutionResult(component: Component): boolean {
 	if (component instanceof BashExecutionComponent) return component.hasPersistedResult();
 	if (component instanceof EvalExecutionComponent) return component.hasPersistedResult();
@@ -370,12 +325,14 @@ export function trimChatChildren(ctx: InteractiveModeContext): void {
 }
 
 export class UiHelpers {
+	#liveCardsBeforeStatus = new WeakSet<Component>();
 	#compactionFlushRetryBatch: CompactionQueuedMessage[] | undefined;
 	#renderedIrcInlineComponents = new Map<string, readonly Component[]>();
 	#viewportAnchorOccurrences = new WeakMap<object, { base: string; epoch: number; id: string }>();
 	#nextViewportAnchorOccurrence = new Map<string, number>();
 	#viewportAnchorOccurrenceEpoch = 0;
 	#ircHintShown = false;
+	#suppressIrcInlineAdd = 0;
 
 	constructor(private ctx: InteractiveModeContext) {}
 
@@ -428,51 +385,53 @@ export class UiHelpers {
 		return this.#renderedIrcInlineComponents;
 	}
 
+	#markIrcObservationPresent(message: ParsedIrcMessage): void {
+		this.ctx.ircObservationPresence?.markPresent(message.observationId, message.toolCallId);
+	}
+
 	removeRenderedIrcInlineComponents(observationId: string): readonly Component[] | undefined {
 		const components = this.#renderedIrcInlineComponents.get(observationId);
 		this.#renderedIrcInlineComponents.delete(observationId);
+		if (components) this.ctx.ircObservationPresence?.markAbsent(observationId);
 		return components;
 	}
 
 	resetRenderedIrcInlineComponents(): readonly (readonly Component[])[] {
 		const components = [...this.#renderedIrcInlineComponents.values()];
-		this.#renderedIrcInlineComponents.clear();
-		return components;
-	}
-
-	#addIrcObservationToChat(message: ParsedIrcMessage, hint?: string, includeBody = false): Component[] {
-		const projectedBody = includeBody
-			? projectIrcText(message.text, IRC_INLINE_BODY_MAX_RENDER_SOURCE_UTF8_BYTES)
-			: undefined;
-		const block = formatIrcMessageBlock(projectedBody ? { ...message, text: projectedBody.text } : message);
-		const header = `${theme.fg("accent", `[IRC] ${block.sender} → ${block.recipient} · ${block.time}`)}${hint ? theme.fg("dim", hint) : ""}`;
-		const headerComponent = new Text(header, 1, 0);
-		addChatChild(this.ctx, headerComponent);
-		const components: Component[] = [headerComponent];
-		if (projectedBody) {
-			const visibleLines = block.bodyLines.slice(0, IRC_INLINE_BODY_MAX_RENDER_ROWS - 1);
-			const elided = projectedBody.truncated || block.bodyLines.length > visibleLines.length;
-			const lines = elided ? [...visibleLines, IRC_INLINE_BODY_ELISION] : visibleLines;
-			for (const line of lines) {
-				const bodyComponent = new Text(theme.fg("muted", `  ${line}`), 0, 0);
-				addChatChild(this.ctx, bodyComponent);
-				components.push(bodyComponent);
-			}
+		for (const observationId of this.#renderedIrcInlineComponents.keys()) {
+			this.ctx.ircObservationPresence?.markAbsent(observationId);
 		}
+		this.#renderedIrcInlineComponents.clear();
 		return components;
 	}
 
 	addLiveIrcObservationToChat(message: ParsedIrcMessage, arrival: IrcArrivalSnapshot): Component[] {
 		const showHint = Boolean(arrival.resolvedToggleKey) && !this.#ircHintShown;
 		if (showHint) this.#ircHintShown = true;
-		return this.#addIrcObservationToChat(
+		const components = buildIrcObservationComponents(
 			message,
 			showHint ? ` · ${arrival.resolvedToggleKey} opens Agent Hub: IRC` : undefined,
 		);
+		for (const component of components) addChatChild(this.ctx, component);
+		this.#markIrcObservationPresent(message);
+		return components;
 	}
 
-	addRebuiltIrcObservationToChat(message: ParsedIrcMessage, options?: { includeBody?: boolean }): Component[] {
-		return this.#addIrcObservationToChat(message, undefined, options?.includeBody === true);
+	addRebuiltIrcObservationToChat(message: ParsedIrcMessage): Component[] {
+		const components = buildIrcObservationComponents(message);
+		if (this.#suppressIrcInlineAdd === 0) {
+			for (const component of components) addChatChild(this.ctx, component);
+		}
+		this.#markIrcObservationPresent(message);
+		return components;
+	}
+	#captureRebuiltIrcObservation(message: ParsedIrcMessage): Component[] {
+		this.#suppressIrcInlineAdd++;
+		try {
+			return this.addRebuiltIrcObservationToChat(message);
+		} finally {
+			this.#suppressIrcInlineAdd--;
+		}
 	}
 
 	resetIrcHint(): void {
@@ -489,6 +448,15 @@ export class UiHelpers {
 		return textBlocks.map(block => block.text).join("");
 	}
 
+	#isLiveTailCard(child: Component): boolean {
+		try {
+			return !!child.moveToTranscriptTail && child.isTranscriptSettled?.() === false;
+		} catch {
+			// An unknown settlement state must not hide intervening output.
+			return false;
+		}
+	}
+
 	/**
 	 * Show a status message in the chat.
 	 *
@@ -500,8 +468,15 @@ export class UiHelpers {
 			return;
 		}
 		const children = this.ctx.chatContainer.children;
-		const last = children.length > 0 ? children[children.length - 1] : undefined;
-		const secondLast = children.length > 1 ? children[children.length - 2] : undefined;
+		// prepareTranscriptTail can move existing live cards past the pair, but a new card breaks the run.
+		let end = children.length;
+		while (end > 2) {
+			const child = children[end - 1];
+			if (!this.#liveCardsBeforeStatus.has(child) || !this.#isLiveTailCard(child)) break;
+			end--;
+		}
+		const last = children[end - 1];
+		const secondLast = children[end - 2];
 		const useDim = options?.dim ?? true;
 		const rendered = useDim ? theme.fg("dim", message) : message;
 
@@ -511,6 +486,10 @@ export class UiHelpers {
 			return;
 		}
 
+		this.#liveCardsBeforeStatus = new WeakSet();
+		for (const child of children) {
+			if (this.#isLiveTailCard(child)) this.#liveCardsBeforeStatus.add(child);
+		}
 		const spacer = new Spacer(1);
 		const text = new Text(rendered, 1, 0);
 		addChatChild(this.ctx, spacer);
@@ -520,208 +499,80 @@ export class UiHelpers {
 		this.ctx.ui.requestRender();
 	}
 
-	addMessageToChat(message: AgentMessage, options?: { populateHistory?: boolean }): Component[] {
-		switch (message.role) {
-			case "bashExecution": {
-				const component = new BashExecutionComponent(message.command, this.ctx.ui, message.excludeFromContext);
-				if (message.output) {
-					component.appendOutput(message.output);
+	#transcriptHost(
+		options: {
+			history?: boolean;
+			persistedIrcObservationIds?: Set<string>;
+			onPendingTool?: (toolCallId: string, component: Component & ToolExecutionHandle) => void;
+			applyPendingToolResult?: (
+				message: ToolResultMessage,
+				component: Component & ToolExecutionHandle,
+				options: { partial: boolean },
+			) => void;
+		} = {},
+	): TranscriptRenderHost {
+		const ctx = this.ctx;
+		const session = ctx.session as
+			| (typeof ctx.session & {
+					getAgentId?(): string | undefined;
+					getToolByName?(name: string): AgentTool | undefined;
+			  })
+			| undefined;
+		const keybindings = ctx.keybindings as typeof ctx.keybindings | undefined;
+		const sessionManager = ctx.sessionManager as (typeof ctx.sessionManager & { getCwd?(): string }) | undefined;
+		const cwd = typeof sessionManager?.getCwd === "function" ? sessionManager.getCwd() : "";
+		const ui = ctx.ui ?? {
+			requestRender: () => {},
+			requestLayoutRender: () => {},
+			getLiveTranscriptRowBudget: () => 2048,
+		};
+		return {
+			ui,
+			cwd,
+			hideThinkingBlock: ctx.hideThinkingBlock ?? false,
+			toolOutputExpanded: ctx.toolOutputExpanded ?? false,
+			showImages: safeSetting(() => settings.get("terminal.showImages"), true),
+			readToolResultPreview: safeSetting(() => settings.get("read.toolResultPreview"), false),
+			editFuzzyThreshold: safeSetting(() => settings.get("edit.fuzzyThreshold"), 0.95),
+			editAllowFuzzy: safeSetting(() => settings.get("edit.fuzzyMatch"), true),
+			observerShortcut: keybindings?.getDisplayString?.("app.session.observe"),
+			parentAgentId: session?.getAgentId?.(),
+			retryAttempt: session?.retryAttempt,
+			hintSession: session,
+			ircObservationPresence: ctx.ircObservationPresence,
+			getToolByName: name => session?.getToolByName?.(name),
+			getMessageRenderer: customType => session?.extensionRunner?.getMessageRenderer(customType),
+			populateHistory: text => ctx.editor?.addToHistory?.(text),
+			userAnchorId: message => this.#userViewportAnchorId(message),
+			assistantAnchorId: message => this.assistantViewportAnchorId(message),
+			renderIrcMessage: (message, parsed) => {
+				if (!options.history) {
+					return this.#captureRebuiltIrcObservation(parsed);
 				}
-				component.setComplete(message.exitCode, message.cancelled, {
-					signal: message.signal,
-					truncation: message.meta?.truncation,
-				});
-				addChatChild(this.ctx, component);
-				break;
-			}
-			case "pythonExecution": {
-				const component = new EvalExecutionComponent(message.code, this.ctx.ui, message.excludeFromContext);
-				if (message.output) {
-					component.appendOutput(message.output);
-				}
-				component.setComplete(message.exitCode, message.cancelled, {
-					truncation: message.meta?.truncation,
-				});
-				addChatChild(this.ctx, component);
-				break;
-			}
-			case "hookMessage":
-			case "custom": {
-				if (message.display) {
-					if (message.customType === "async-result") {
-						const details = (
-							message as CustomMessage<{
-								jobId?: string;
-								type?: "bash" | "task";
-								label?: string;
-								durationMs?: number;
-								jobs?: Array<{
-									jobId?: string;
-									type?: "bash" | "task";
-									label?: string;
-									durationMs?: number;
-								}>;
-							}>
-						).details;
-						const jobs =
-							details?.jobs && details.jobs.length > 0
-								? details.jobs
-								: [
-										{
-											jobId: details?.jobId,
-											type: details?.type,
-											label: details?.label,
-											durationMs: details?.durationMs,
-										},
-									];
-						for (const job of jobs) {
-							const jobId = job.jobId ?? "unknown";
-							const typeLabel = job.type ? `[${job.type}]` : "[job]";
-							const duration = typeof job.durationMs === "number" ? formatDuration(job.durationMs) : undefined;
-							const line = [
-								theme.fg("success", `${theme.status.success} Background job completed`),
-								theme.fg("dim", typeLabel),
-								theme.fg("accent", jobId),
-								duration ? theme.fg("dim", `(${duration})`) : undefined,
-							]
-								.filter(Boolean)
-								.join(" ");
-							addChatChild(this.ctx, new Text(line, 1, 0));
-						}
-						break;
+				const persisted = options.persistedIrcObservationIds;
+				if (persisted && !persisted.has(parsed.observationId)) {
+					persisted.add(parsed.observationId);
+					if (message.display && isTranscriptOnlyIrcMessage(message)) {
+						return this.#captureRebuiltIrcObservation(parsed);
 					}
-					if (message.customType === BTW_HANDOFF_MESSAGE_TYPE) {
-						// The content is the model-facing nonce-framed handoff with the
-						// verbatim exchanges; show a compact marker instead.
-						const count = (message as CustomMessage<Partial<BtwHandoffDetails>>).details?.exchangeCount;
-						const countLabel =
-							typeof count === "number" ? ` (${count} ${count === 1 ? "exchange" : "exchanges"})` : "";
-						addChatChild(this.ctx, new Spacer(1));
-						addChatChild(
-							this.ctx,
-							new Text(`${theme.fg("accent", "Handed off /btw side chat")}${theme.fg("dim", countLabel)}`, 1, 0),
-						);
-						break;
-					}
-					if (message.customType === SKILL_PROMPT_MESSAGE_TYPE) {
-						const component = new SkillMessageComponent(message as CustomMessage<SkillPromptDetails>);
-						component.setExpanded(this.ctx.toolOutputExpanded);
-						addChatChild(this.ctx, component);
-						break;
-					}
-					if (message.role === "custom" && isIrcCustomType(message.customType)) {
-						const parsed = parseIrcMessage(message);
-						if (parsed)
-							return this.addRebuiltIrcObservationToChat(parsed, {
-								includeBody: !this.ctx.ircLedger.getRecord(parsed.observationId),
-							});
-					}
-					if (message.customType === "subagent:steer" || message.customType === "subagent:steer:relay") {
-						const details = (
-							message as CustomMessage<{
-								from?: string;
-								to?: string;
-								body?: string;
-								state?: string;
-							}>
-						).details;
-						const components: Component[] = [];
-						const header = `${theme.fg("accent", `[Steer ${details?.state ?? "queued"}] ${details?.from ?? "?"} ⇨ ${details?.to ?? "?"}`)}`;
-						const headerComponent = new Text(header, 1, 0);
-						addChatChild(this.ctx, headerComponent);
-						components.push(headerComponent);
-						if (details?.body) {
-							for (const line of details.body.split("\n")) {
-								const lineComponent = new Text(theme.fg("muted", `  ${line}`), 0, 0);
-								addChatChild(this.ctx, lineComponent);
-								components.push(lineComponent);
-							}
-						}
+					const record = this.ctx.ircLedger.getRecord(parsed.observationId);
+					if (record && !this.#renderedIrcInlineComponents.has(record.observationId)) {
+						const components = this.#captureRebuiltIrcObservation(record);
+						this.#renderedIrcInlineComponents.set(record.observationId, components);
 						return components;
 					}
-					const renderer = this.ctx.session.extensionRunner?.getMessageRenderer(message.customType);
-					// Both HookMessage and CustomMessage have the same structure, cast for compatibility
-					const component = new CustomMessageComponent(message as CustomMessage<unknown>, renderer);
-					component.setExpanded(this.ctx.toolOutputExpanded);
-					addChatChild(this.ctx, component);
 				}
-				break;
-			}
-			case "compactionSummary": {
-				addChatChild(this.ctx, new Spacer(1));
-				const component = new CompactionSummaryMessageComponent(message);
-				component.setExpanded(this.ctx.toolOutputExpanded);
-				addChatChild(this.ctx, component);
-				break;
-			}
-			case "branchSummary": {
-				addChatChild(this.ctx, new Spacer(1));
-				const component = new BranchSummaryMessageComponent(message);
-				component.setExpanded(this.ctx.toolOutputExpanded);
-				addChatChild(this.ctx, component);
-				break;
-			}
-			case "fileMention": {
-				// Render compact file mention display
-				for (const file of message.files) {
-					let suffix: string;
-					if (file.skippedReason === "tooLarge") {
-						const size = typeof file.byteSize === "number" ? formatBytes(file.byteSize) : "unknown size";
-						suffix = `(skipped: ${size})`;
-					} else {
-						suffix = file.image
-							? "(image)"
-							: file.lineCount === undefined
-								? "(unknown lines)"
-								: `(${file.lineCount} lines)`;
-					}
-					const text = `${theme.fg("dim", `${theme.tree.last} `)}${theme.fg("muted", "Read")} ${theme.fg(
-						"accent",
-						file.path,
-					)} ${theme.fg("dim", suffix)}`;
-					addChatChild(this.ctx, new Text(text, 0, 0));
-				}
-				break;
-			}
-			case "user":
-			case "developer": {
-				const textContent = this.ctx.getUserMessageText(message);
-				const displayText = withUnreferencedImageMarkers(message, textContent);
-				if (displayText) {
-					const isSynthetic = message.role === "developer" ? true : (message.synthetic ?? false);
-					const userComponent = new UserMessageComponent(
-						displayText,
-						isSynthetic,
-						message.role === "user" && !isSynthetic ? this.#userViewportAnchorId(message) : undefined,
-					);
-					addChatChild(this.ctx, userComponent);
-					if (options?.populateHistory && message.role === "user" && !isSynthetic && textContent) {
-						this.ctx.editor.addToHistory(textContent);
-					}
-				}
-				break;
-			}
-			case "assistant": {
-				const assistantComponent = new AssistantMessageComponent(
-					message,
-					this.ctx.hideThinkingBlock,
-					() => this.ctx.ui.requestRender(),
-					this.assistantViewportAnchorId(message),
-					undefined,
-					this.ctx.session,
-				);
-				addChatChild(this.ctx, assistantComponent);
-				break;
-			}
-			case "toolResult": {
-				// Tool results are rendered inline with tool calls, handled separately
-				break;
-			}
-			default: {
-				message satisfies never;
-			}
-		}
-		return [];
+				return "skip";
+			},
+			onPendingTool: options.onPendingTool,
+			applyPendingToolResult: options.applyPendingToolResult,
+		};
+	}
+
+	addMessageToChat(message: AgentMessage, options?: { populateHistory?: boolean }): Component[] {
+		const components = createTranscriptMessageComponents(message, this.#transcriptHost(), options);
+		for (const component of components) addChatChild(this.ctx, component);
+		return components;
 	}
 
 	/**
@@ -732,234 +583,74 @@ export class UiHelpers {
 	 */
 	renderSessionContext(
 		sessionContext: SessionContext,
-		options: { updateFooter?: boolean; populateHistory?: boolean } = {},
+		options: { updateFooter?: boolean; populateHistory?: boolean; preserveBackgroundTools?: boolean } = {},
 	): void {
+		if (!options.preserveBackgroundTools) settledTasks.delete(this.ctx.ui);
+		const previous = options.preserveBackgroundTools ? new Map(this.ctx.pendingTools) : undefined;
+		const restored = new Set<string>();
 		// Preserved: message_start handler owns this lifecycle (see #783)
 		this.ctx.pendingTools.clear();
 
 		if (options.updateFooter) {
-			this.ctx.statusLine.invalidate();
-			this.ctx.updateEditorBorderColor();
+			this.ctx.statusLine?.invalidate?.();
+			this.ctx.updateEditorBorderColor?.();
 		}
 
-		let readGroup: ReadToolGroupComponent | null = null;
-		const readToolCallArgs = new Map<string, Record<string, unknown>>();
-		const readToolCallAssistantComponents = new Map<string, AssistantMessageComponent>();
-		const deferredMessages: AgentMessage[] = [];
 		const persistedIrcObservationIds = new Set<string>();
 		this.#resetViewportAnchorOccurrencePass();
 		this.#renderedIrcInlineComponents.clear();
-		for (const message of sessionContext.messages) {
-			// Defer compaction summaries so they render at the bottom (visible after scroll)
-			if (message.role === "compactionSummary") {
-				deferredMessages.push(message);
-				continue;
-			}
-			if (message.role === "custom" && isIrcCustomType(message.customType)) {
-				const parsed = parseIrcMessage(message);
-				if (parsed && !persistedIrcObservationIds.has(parsed.observationId)) {
-					persistedIrcObservationIds.add(parsed.observationId);
-					if (message.display && isTranscriptOnlyIrcMessage(message)) {
-						this.addRebuiltIrcObservationToChat(parsed, {
-							includeBody: !this.ctx.ircLedger.getRecord(parsed.observationId),
-						});
-						continue;
-					}
-					const record = this.ctx.ircLedger.getRecord(parsed.observationId);
-					if (record && !this.#renderedIrcInlineComponents.has(record.observationId)) {
-						this.#renderedIrcInlineComponents.set(
-							record.observationId,
-							this.addRebuiltIrcObservationToChat(record),
-						);
-					}
+		this.ctx.ircObservationPresence?.reset();
+		const host = this.#transcriptHost({
+			history: true,
+			persistedIrcObservationIds,
+			onPendingTool: (toolCallId, component) => {
+				this.ctx.pendingTools.set(toolCallId, component);
+			},
+			applyPendingToolResult: (message, component, { partial }) => {
+				const prior = previous?.get(message.toolCallId);
+				const job = (message.details as { async?: { state?: string; jobId?: string } } | undefined)?.async;
+				if (
+					component instanceof ToolExecutionComponent &&
+					prior instanceof ToolExecutionComponent &&
+					job?.state === "running" &&
+					job.jobId &&
+					component.restoreBackgroundProgress(prior, job.jobId)
+				) {
+					restored.add(message.toolCallId);
+					return;
 				}
-				continue;
-			}
+				const settled =
+					message.toolName === "task" && job?.state === "running" && job.jobId
+						? settledTasks.get(this.ctx.ui)?.get(JSON.stringify([message.toolCallId, job.jobId]))
+						: undefined;
+				component.updateResult(settled ?? message, partial, message.toolCallId);
+				this.ctx.pendingTools.delete(message.toolCallId);
+			},
+		});
+		const built = buildTranscriptComponents(sessionContext.messages, host, {
+			populateHistory: options.populateHistory,
+		});
+		for (const component of built.components) addChatChild(this.ctx, component);
 
-			// Assistant messages need special handling for tool calls
-			if (message.role === "assistant") {
-				this.ctx.addMessageToChat(message);
-				const lastChild = this.ctx.chatContainer.children[this.ctx.chatContainer.children.length - 1];
-				const assistantComponent = lastChild instanceof AssistantMessageComponent ? lastChild : undefined;
-				if (assistantComponent) {
-					assistantComponent.setUsageInfo(message.usage);
-				}
-				readGroup = null;
-				const isAbortedSilently = message.stopReason === "aborted" && isSilentAbort(message.errorMessage);
-				const hasErrorStop =
-					!isAbortedSilently && (message.stopReason === "aborted" || message.stopReason === "error");
-				const errorMessage = hasErrorStop
-					? message.stopReason === "aborted"
-						? buildAbortDisplayMessage({
-								errorMessage: message.errorMessage,
-								retryAttempt: this.ctx.session.retryAttempt,
-							})
-						: message.errorMessage || "Error"
-					: null;
-
-				// Render tool call components
-				for (const content of message.content) {
-					if (content.type !== "toolCall") {
-						continue;
-					}
-
-					// Symbols are not persisted. Only recognize a recorded ACP annotation
-					// on its originating API and matching call, never on a local tool.
-					const acp = content.arguments?._acp;
-					const interrupted = message.stopReason === "aborted" || message.stopReason === "error";
-					const providerSettled =
-						isProviderResolvedToolCall(content) ||
-						((message.api === "devin-acp" || message.api === "antigravity-acp") &&
-							acp !== null &&
-							typeof acp === "object" &&
-							"toolCallId" in acp &&
-							acp.toolCallId === content.id &&
-							(interrupted || ("status" in acp && (acp.status === "completed" || acp.status === "failed"))));
-					if (
-						!providerSettled &&
-						content.name === "read" &&
-						readArgsHaveTarget(content.arguments) &&
-						!readArgsTargetInternalUrl(content.arguments)
-					) {
-						if (hasErrorStop && errorMessage) {
-							if (!readGroup) {
-								readGroup = new ReadToolGroupComponent({
-									showContentPreview: this.ctx.settings.get("read.toolResultPreview"),
-								});
-								readGroup.setExpanded(this.ctx.toolOutputExpanded);
-								addChatChild(this.ctx, readGroup);
-							}
-							readGroup.updateArgs(content.arguments, content.id);
-							readGroup.updateResult(
-								{ content: [{ type: "text", text: errorMessage }], isError: true },
-								false,
-								content.id,
-							);
-						} else {
-							const normalizedArgs =
-								content.arguments && typeof content.arguments === "object" && !Array.isArray(content.arguments)
-									? (content.arguments as Record<string, unknown>)
-									: {};
-							readToolCallArgs.set(content.id, normalizedArgs);
-							if (assistantComponent) {
-								readToolCallAssistantComponents.set(content.id, assistantComponent);
-							}
-						}
-						continue;
-					}
-
-					readGroup = null;
-					const tool = this.ctx.session.getToolByName(content.name);
-					const renderArgs = argsWithPartialJson(
-						content.arguments,
-						"partialJson" in content ? content.partialJson : undefined,
-					);
-					const component = new ToolExecutionComponent(
-						content.name,
-						renderArgs,
-						{
-							showImages: settings.get("terminal.showImages"),
-							...hubReceiptOptions(content.name, this.ctx),
-							editFuzzyThreshold: settings.get("edit.fuzzyThreshold"),
-							editAllowFuzzy: settings.get("edit.fuzzyMatch"),
-						},
-						tool,
-						this.ctx.ui,
-						this.ctx.sessionManager.getCwd(),
-						content.id,
-					);
-					component.setExpanded(this.ctx.toolOutputExpanded);
-					addChatChild(this.ctx, component);
-
-					if (providerSettled) {
-						component.updateResult(providerToolDisplayResult(acp, interrupted), false, content.id);
-					} else if (hasErrorStop && errorMessage) {
-						component.updateResult(
-							{ content: [{ type: "text", text: errorMessage }], isError: true },
-							false,
-							content.id,
-						);
-					} else {
-						this.ctx.pendingTools.set(content.id, component);
-					}
-				}
-			} else if (message.role === "toolResult") {
-				const pendingReadComponent = this.ctx.pendingTools.get(message.toolCallId);
-				const isReadGroupResult =
-					message.toolName === "read" &&
-					(!pendingReadComponent || pendingReadComponent instanceof ReadToolGroupComponent);
-				if (isReadGroupResult) {
-					const assistantComponent = readToolCallAssistantComponents.get(message.toolCallId);
-					const images: ImageContent[] = message.content.filter(
-						(content): content is ImageContent => content.type === "image",
-					);
-					if (images.length > 0 && assistantComponent && settings.get("terminal.showImages")) {
-						assistantComponent.setToolResultImages(message.toolCallId, images);
-						const hasText = message.content.some(c => c.type === "text");
-						if (!hasText) {
-							readToolCallArgs.delete(message.toolCallId);
-							readToolCallAssistantComponents.delete(message.toolCallId);
-							continue;
-						}
-					}
-					let component = this.ctx.pendingTools.get(message.toolCallId);
-					if (!component) {
-						if (!readGroup) {
-							readGroup = new ReadToolGroupComponent({
-								showContentPreview: this.ctx.settings.get("read.toolResultPreview"),
-							});
-							readGroup.setExpanded(this.ctx.toolOutputExpanded);
-							addChatChild(this.ctx, readGroup);
-						}
-						const args = readToolCallArgs.get(message.toolCallId);
-						if (args) {
-							readGroup.updateArgs(args, message.toolCallId);
-						}
-						component = readGroup;
-						this.ctx.pendingTools.set(message.toolCallId, readGroup);
-					}
-					component.updateResult(message, false, message.toolCallId);
-					this.ctx.pendingTools.delete(message.toolCallId);
-					readToolCallArgs.delete(message.toolCallId);
-					readToolCallAssistantComponents.delete(message.toolCallId);
-					continue;
-				}
-
-				// Match tool results to pending tool components
-				const component = this.ctx.pendingTools.get(message.toolCallId);
-				if (component) {
-					component.updateResult(message, false, message.toolCallId);
-					this.ctx.pendingTools.delete(message.toolCallId);
-				}
-			} else {
-				// All other messages use standard rendering
-				this.ctx.addMessageToChat(message, options);
-			}
-		}
-
-		// Render deferred messages (compaction summaries) at the bottom so they're visible
-		for (const message of deferredMessages) {
-			this.ctx.addMessageToChat(message, options);
-		}
-
-		const currentBranchEntryIds = new Set<string>(this.ctx.sessionManager.getBranch().map(entry => entry.id));
-
-		for (const record of this.ctx.ircLedger.getHistoryRecords()) {
+		const branch =
+			typeof this.ctx.sessionManager?.getBranch === "function" ? this.ctx.sessionManager.getBranch() : [];
+		const currentBranchEntryIds = new Set<string>(branch.map(entry => entry.id));
+		for (const record of this.ctx.ircLedger?.getHistoryRecords() ?? []) {
 			if (
 				persistedIrcObservationIds.has(record.observationId) ||
 				this.#renderedIrcInlineComponents.has(record.observationId)
 			) {
 				continue;
 			}
-			// The ledger spans the whole runtime; an observation made on another branch
-			// stays in the IRC tab instead of flooding this branch's transcript.
 			if (record.anchorEntryId !== undefined && !currentBranchEntryIds.has(record.anchorEntryId)) continue;
-
-			this.#renderedIrcInlineComponents.set(record.observationId, this.addRebuiltIrcObservationToChat(record));
+			const components = this.addRebuiltIrcObservationToChat(record);
+			this.#renderedIrcInlineComponents.set(record.observationId, components);
 		}
 
-		this.ctx.pendingTools.clear();
-		this.ctx.ui.requestRender();
+		for (const id of this.ctx.pendingTools.keys()) {
+			if (!restored.has(id)) this.ctx.pendingTools.delete(id);
+		}
+		this.ctx.ui?.requestRender?.();
 	}
 
 	renderInitialMessages(prebuiltContext?: SessionContext, options: RenderInitialMessagesOptions = {}): void {
@@ -989,6 +680,7 @@ export class UiHelpers {
 		// Reuse a pre-built context when available (e.g. from navigateTree) to avoid a second O(N) walk.
 		const context = prebuiltContext ?? this.ctx.sessionManager.buildSessionContext();
 		this.ctx.renderSessionContext(context, {
+			...(options.preserveBackgroundTools && { preserveBackgroundTools: true }),
 			updateFooter: true,
 			populateHistory: true,
 		});
@@ -1020,7 +712,7 @@ export class UiHelpers {
 		if (this.ctx.isBackgrounded) {
 			return;
 		}
-		this.ctx.editor.setText("");
+		this.ctx.editor.clear();
 		this.ctx.pendingImages = [];
 		this.ctx.ui.requestRender();
 	}
@@ -1280,17 +972,22 @@ export class UiHelpers {
 
 	async #deliverQueuedNonSkillMessage(message: CompactionQueuedMessage): Promise<void> {
 		if (this.isKnownSlashCommand(message.text)) {
-			if (message.inputRewritten) await this.ctx.session.prompt(message.text, { inputRewritten: true });
+			if (message.inputRewritten)
+				await this.ctx.session.prompt(message.text, {
+					inputRewritten: true,
+					originalInputText: message.originalText,
+				});
 			else await this.ctx.session.prompt(message.text);
 			return;
 		}
 		await this.ctx.withLocalSubmission(message.text, () =>
 			message.mode === "followUp"
 				? this.ctx.session.followUp(message.text, undefined, {
+						...(message.inputRewritten ? { inputRewritten: true, originalInputText: message.originalText } : {}),
 						followUpQueuePolicy: this.#compactionFollowUpQueuePolicy(message),
 					})
 				: this.ctx.session.prompt(message.text, {
-						...(message.inputRewritten ? { inputRewritten: true } : {}),
+						...(message.inputRewritten ? { inputRewritten: true, originalInputText: message.originalText } : {}),
 						streamingBehavior: "steer",
 						onPendingSubmissionChange: () => {
 							this.ctx.updatePendingMessagesDisplay();
@@ -1475,7 +1172,9 @@ export class UiHelpers {
 				.collectQueuedMessages(ownedByFlush, () =>
 					this.ctx.session.prompt(firstPrompt.text, {
 						...firstPromptOptions,
-						...(firstPrompt.inputRewritten ? { inputRewritten: true } : {}),
+						...(firstPrompt.inputRewritten
+							? { inputRewritten: true, originalInputText: firstPrompt.originalText }
+							: {}),
 						onPreflightAccepted: () => {
 							accepted = true;
 							admission?.resolve();

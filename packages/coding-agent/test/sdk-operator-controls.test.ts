@@ -429,11 +429,13 @@ describe("session-bound SDK operator controls", () => {
 
 	it("scoped Python cancellation leaves unrelated retained-kernel requests untouched; global abort still reaches them", async () => {
 		const signals: AbortSignal[] = [];
+		const bothSignals = Promise.withResolvers<void>();
 		const execute = spyOn(pythonExecutor, "executePython").mockImplementation((_source, options) => {
 			const pending = Promise.withResolvers<pythonExecutor.PythonResult>();
 			const signal = options?.signal;
 			if (!signal) throw new Error("Missing invocation signal");
 			signals.push(signal);
+			if (signals.length === 2) bothSignals.resolve();
 			signal.addEventListener(
 				"abort",
 				() => pending.resolve(pythonResult("cancelled", { cancelled: true, exitCode: undefined })),
@@ -444,7 +446,11 @@ describe("session-bound SDK operator controls", () => {
 		restores.push(() => execute.mockRestore());
 		const ref = { operationId: controls.execute({ text: "$ owned()" }).operation.operationId };
 		const unrelated = session.executePython("unrelated()", undefined, { excludeFromContext: true });
-		await settle();
+		const deadline = Date.now() + 1000;
+		const timesOut = Promise.withResolvers<void>();
+		const timer = setTimeout(() => timesOut.resolve(), Math.max(0, deadline - Date.now()));
+		await Promise.race([bothSignals.promise, timesOut.promise]);
+		clearTimeout(timer);
 		expect(signals).toHaveLength(2);
 		controls.cancel(ref);
 		expect(signals[0]?.aborted).toBe(true);

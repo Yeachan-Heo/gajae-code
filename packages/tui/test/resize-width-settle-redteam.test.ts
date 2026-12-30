@@ -36,6 +36,7 @@ let originalTmuxPane: string | undefined;
 let originalSty: string | undefined;
 let originalZellij: string | undefined;
 let originalTmuxLaunched: string | undefined;
+let originalPsmuxSession: string | undefined;
 let originalVirtualViewport: string | undefined;
 let originalLegacyMultiplexer: string | undefined;
 
@@ -173,6 +174,7 @@ beforeEach(() => {
 	originalSty = process.env.STY;
 	originalZellij = process.env.ZELLIJ;
 	originalTmuxLaunched = process.env.GJC_TMUX_LAUNCHED;
+	originalPsmuxSession = process.env.PSMUX_SESSION;
 	originalVirtualViewport = process.env.PI_TUI_VIRTUAL_VIEWPORT;
 	originalLegacyMultiplexer = process.env.PI_TUI_LEGACY_MULTIPLEXER_FULL_RENDER;
 	delete process.env.TMUX;
@@ -180,6 +182,7 @@ beforeEach(() => {
 	delete process.env.STY;
 	delete process.env.ZELLIJ;
 	delete process.env.GJC_TMUX_LAUNCHED;
+	delete process.env.PSMUX_SESSION;
 	delete process.env.PI_TUI_VIRTUAL_VIEWPORT;
 	delete process.env.PI_TUI_LEGACY_MULTIPLEXER_FULL_RENDER;
 });
@@ -194,6 +197,7 @@ afterEach(() => {
 	restore("STY", originalSty);
 	restore("ZELLIJ", originalZellij);
 	restore("GJC_TMUX_LAUNCHED", originalTmuxLaunched);
+	restore("PSMUX_SESSION", originalPsmuxSession);
 	restore("PI_TUI_VIRTUAL_VIEWPORT", originalVirtualViewport);
 	restore("PI_TUI_LEGACY_MULTIPLEXER_FULL_RENDER", originalLegacyMultiplexer);
 });

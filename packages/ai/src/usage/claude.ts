@@ -1,15 +1,16 @@
 import { scheduler } from "node:timers/promises";
 import { getClaudeCodeVersion } from "../providers/claude-code-version";
-import type {
-	CredentialRankingStrategy,
-	UsageAmount,
-	UsageFetchContext,
-	UsageFetchParams,
-	UsageLimit,
-	UsageProvider,
-	UsageReport,
-	UsageStatus,
-	UsageWindow,
+import {
+	type CredentialRankingStrategy,
+	UsageAccessDeniedError,
+	type UsageAmount,
+	type UsageFetchContext,
+	type UsageFetchParams,
+	type UsageLimit,
+	type UsageProvider,
+	type UsageReport,
+	type UsageStatus,
+	type UsageWindow,
 } from "../usage";
 import { isRecord, toNumber } from "../utils";
 
@@ -75,6 +76,8 @@ interface ClaudeUsageResponse {
 type ClaudeUsagePayload = {
 	payload: ClaudeUsageResponse;
 	orgId?: string;
+	/** When the provider answered `/usage`. */
+	fetchedAt: number;
 };
 
 function parseIsoTime(value: string | undefined): number | undefined {
@@ -166,16 +169,25 @@ function retryDelayMs(attempt: number, retryAfter: string | null): number {
 	return Number.isFinite(dateDelay) ? clampRetryDelay(baseline, dateDelay) : baseline;
 }
 
+/**
+ * Delay before the next attempt, or `undefined` when there is none: attempts are
+ * used up, or the request times out before the retry could start. Credential
+ * selection awaits this fetch, so sleeping toward a retry the timeout cancels
+ * only stalls startup and turns for the rest of the budget.
+ */
+function nextRetryDelayMs(attempt: number, retryAfter: string | null, deadlineAt?: number): number | undefined {
+	if (attempt >= MAX_ATTEMPTS - 1) return undefined;
+	const delayMs = retryDelayMs(attempt, retryAfter);
+	return deadlineAt !== undefined && Date.now() + delayMs >= deadlineAt ? undefined : delayMs;
+}
+
 async function waitBeforeRetry(
-	attempt: number,
-	retryAfter: string | null,
+	delayMs: number | undefined,
 	signal?: AbortSignal,
 	retryWait?: UsageFetchContext["retryWait"],
 ): Promise<boolean> {
-	if (signal?.aborted) return false;
-	if (attempt >= MAX_ATTEMPTS - 1) return false;
+	if (delayMs === undefined || signal?.aborted) return false;
 	try {
-		const delayMs = retryDelayMs(attempt, retryAfter);
 		if (retryWait) {
 			await retryWait(delayMs, signal);
 		} else {
@@ -192,29 +204,35 @@ async function fetchUsagePayload(
 	url: string,
 	headers: Record<string, string>,
 	ctx: UsageFetchContext,
-	signal?: AbortSignal,
+	{ signal, deadlineAt }: Pick<UsageFetchParams, "signal" | "deadlineAt">,
 ): Promise<ClaudeUsagePayload | null> {
 	if (signal?.aborted) return null;
 
 	let lastPayload: ClaudeUsageResponse | null = null;
 	let lastOrgId: string | undefined;
+	let lastFetchedAt = 0;
 	for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
 		try {
 			const response = await ctx.fetch(url, { headers, signal });
+			const fetchedAt = Date.now();
 			const orgId = response.headers.get("anthropic-organization-id")?.trim() || undefined;
 			lastOrgId = orgId ?? lastOrgId;
 
 			if (!response.ok) {
 				const retryable = isRetryableStatus(response.status);
+				const retryAfter = response.headers.get("retry-after");
+				const delayMs = nextRetryDelayMs(attempt, retryAfter, deadlineAt);
 				ctx.logger?.warn("Claude usage fetch failed", {
 					status: response.status,
 					statusText: response.statusText,
 					attempt,
-					willRetry: retryable && attempt < MAX_ATTEMPTS - 1,
+					willRetry: retryable && delayMs !== undefined,
 				});
+				if (response.status === 403) throw new UsageAccessDeniedError("anthropic");
 				if (!retryable) return null;
-				const retryAfter = response.headers.get("retry-after");
-				if (!(await waitBeforeRetry(attempt, retryAfter, signal, ctx.retryWait))) break;
+				if (delayMs === undefined && retryAfter?.trim())
+					ctx.onRetryAfter?.(fetchedAt + retryDelayMs(attempt, retryAfter));
+				if (!(await waitBeforeRetry(delayMs, signal, ctx.retryWait))) break;
 				continue;
 			}
 
@@ -222,26 +240,30 @@ async function fetchUsagePayload(
 			if (isRecord(parsed)) {
 				const payload = parsed as ClaudeUsageResponse;
 				lastPayload = payload;
-				if (hasUsageData(payload)) return { payload, orgId };
+				lastFetchedAt = fetchedAt;
+				if (hasUsageData(payload)) return { payload, orgId, fetchedAt };
 			}
 
+			const delayMs = nextRetryDelayMs(attempt, null, deadlineAt);
 			ctx.logger?.warn("Claude usage response missing usage data", {
 				attempt,
-				willRetry: attempt < MAX_ATTEMPTS - 1,
+				willRetry: delayMs !== undefined,
 			});
-			if (!(await waitBeforeRetry(attempt, null, signal, ctx.retryWait))) break;
+			if (!(await waitBeforeRetry(delayMs, signal, ctx.retryWait))) break;
 		} catch (error) {
+			if (error instanceof UsageAccessDeniedError) throw error;
 			if (isAbortError(error, signal)) return null;
+			const delayMs = nextRetryDelayMs(attempt, null, deadlineAt);
 			ctx.logger?.warn("Claude usage fetch error", {
 				error: String(error),
 				attempt,
-				willRetry: attempt < MAX_ATTEMPTS - 1,
+				willRetry: delayMs !== undefined,
 			});
-			if (!(await waitBeforeRetry(attempt, null, signal, ctx.retryWait))) break;
+			if (!(await waitBeforeRetry(delayMs, signal, ctx.retryWait))) break;
 		}
 	}
 
-	return lastPayload ? { payload: lastPayload, orgId: lastOrgId } : null;
+	return lastPayload ? { payload: lastPayload, orgId: lastOrgId, fetchedAt: lastFetchedAt } : null;
 }
 
 interface ClaudeProfile {
@@ -355,7 +377,7 @@ async function fetchClaudeUsage(params: UsageFetchParams, ctx: UsageFetchContext
 		authorization: `Bearer ${credential.accessToken}`,
 	};
 
-	const payloadResult = await fetchUsagePayload(url, headers, ctx, params.signal);
+	const payloadResult = await fetchUsagePayload(url, headers, ctx, params);
 	if (!payloadResult || !isRecord(payloadResult.payload)) return null;
 	const { payload } = payloadResult;
 	// Limits are per organization, and one account can sign in to several of them.
@@ -421,7 +443,9 @@ async function fetchClaudeUsage(params: UsageFetchParams, ctx: UsageFetchContext
 
 	const report: UsageReport = {
 		provider: params.provider,
-		fetchedAt: Date.now(),
+		// When usage was answered, not when the profile lookup above finished: a
+		// refusal received in between is newer than this report.
+		fetchedAt: payloadResult.fetchedAt,
 		limits,
 		metadata: {
 			endpoint: url,

@@ -11,6 +11,7 @@ import {
 	preWorktreeGjcStashPath,
 	releasePreparedWorktreeBackup,
 } from "../src/gjc-runtime/launch-worktree";
+import { sessionRuntimeDir } from "../src/gjc-runtime/session-layout";
 import {
 	awaitSpawnHostRegistration,
 	Broker,
@@ -145,6 +146,32 @@ describe("SpawnAuthorityStore", () => {
 		const replay = await reopened.claimOrJoin("legacy-canonical-replay", bindingMac, bindingMac);
 		expect(replay.kind).toBe("terminal");
 	});
+	it("serializes concurrent store operations sharing one journal file after a partial append", async () => {
+		const agentDir = await temp();
+		const gate = Promise.withResolvers<void>();
+		let entered = false;
+		const writer = new SpawnAuthorityStore(agentDir, identityKey, {
+			beforeSyncForTest: async () => {
+				entered = true;
+				await gate.promise;
+			},
+		});
+		await writer.open();
+		const writing = writer.claimOrJoin("identity", bindingMac);
+		while (!entered) await Bun.sleep(1);
+		const reader = new SpawnAuthorityStore(agentDir, identityKey);
+		let opened = false;
+		const opening = reader.open().then(() => {
+			opened = true;
+		});
+		await Bun.sleep(10);
+		expect(opened).toBe(false);
+		gate.resolve();
+		await writing;
+		await opening;
+		expect(reader.claims()).toHaveLength(1);
+	});
+
 	it("creates one durable prepared claim for concurrent same-identity callers", async () => {
 		const agentDir = await temp();
 		const gate = Promise.withResolvers<void>();
@@ -580,7 +607,7 @@ describe("SpawnAuthorityStore", () => {
 				workspace: { cwd: "/workspace/legacy-child", worktreeRoot: null },
 			},
 		});
-		expect(store.spawnRelationsByChild().get("legacy-child")).toEqual(relations[0]!.relation);
+		expect(store.spawnRelationsByChild().get("legacy-child")?.relation).toEqual(relations[0]!.relation);
 	});
 
 	it("does not project ordinary base-version session.spawn authorities as hosted children", async () => {
@@ -752,7 +779,7 @@ describe("SpawnAuthorityStore", () => {
 				workspace: { cwd: "C:\\workspace\\legacy-child", worktreeRoot: null },
 			},
 		});
-		expect(store.spawnRelationsByChild().get("legacy-windows-child")).toEqual(relations[0]!.relation);
+		expect(store.spawnRelationsByChild().get("legacy-windows-child")?.relation).toEqual(relations[0]!.relation);
 	});
 
 	it("persists and replays a foreign-platform worktree intent on the current host", async () => {
@@ -1619,6 +1646,9 @@ describe("Broker spawn flow driver", () => {
 				let dispatches = 0;
 				let calls = 0;
 				let deadlineAt = 0;
+				let registeredAt: number | undefined;
+				const wallNow = Date.now.bind(Date);
+				using clock = spyOn(Date, "now");
 				let brokerRef: Broker | undefined;
 				const broker = new Broker({
 					agentDir,
@@ -1650,9 +1680,9 @@ describe("Broker spawn flow driver", () => {
 								return await awaitSpawnHostRegistration(brokerRef.index, input);
 							}
 							deadlineAt = input.deadlineAt;
-							// The host registers 2.1 s before the deadline, then publishes readiness.
-							await Bun.sleep(Math.max(0, input.deadlineAt - 2_100 - Date.now()));
-							expect(Date.now()).toBeLessThan(input.deadlineAt - 1_500);
+							// Pin publication to the incident timeline. A delayed timer must not turn
+							// a timely registration into a late one on a busy runner.
+							clock.mockReturnValue(input.deadlineAt - 2_100);
 							const host = await new SessionIndex(agentDir).open();
 							await host.append({
 								type: "host_registered",
@@ -1668,8 +1698,10 @@ describe("Broker spawn flow driver", () => {
 								await writeSessionLifecycleReady(input.stateRoot, input.childId, input.effectMarker);
 								await writeSessionLifecycleStartupCommit(input.stateRoot, input.childId, input.effectMarker);
 							}
-							// The observer only comes back 3.7 s past the deadline.
-							await Bun.sleep(Math.max(0, input.deadlineAt - Date.now()) + 3_700);
+							registeredAt = Date.now();
+							// Resume a ticking clock just past the 3.7 s overrun for the real reader.
+							const offset = input.deadlineAt + 3_701 - wallNow();
+							clock.mockImplementation(() => wallNow() + offset);
 							if (path_ === "recheck") return { ok: false as const, reason: "inconclusive" as const };
 							return {
 								ok: true as const,
@@ -1704,6 +1736,7 @@ describe("Broker spawn flow driver", () => {
 						{ ...spawnInput(), cwd: agentDir },
 						`incident-${path_}-${readiness}`,
 					);
+					expect(registeredAt).toBe(deadlineAt - 2_100);
 					expect(Date.now()).toBeGreaterThan(deadlineAt + 3_700);
 					const claim = await latestClaim(agentDir);
 					// Without published readiness there is no post-deadline recheck.
@@ -3366,6 +3399,43 @@ describe("Broker spawn flow driver", () => {
 		}
 	});
 
+	it.skipIf(process.platform === "win32")(
+		"keeps a prepared claim unresolved until its ownership sidecar is released",
+		async () => {
+			const f = await preparedWorktreeCase("task-sidecar-release");
+			ensureLaunchWorktree(f.plan);
+			const sidecar = path.join(path.dirname(f.worktreePath), `.gjc-owner-${path.basename(f.worktreePath)}`);
+			expect(await fs.stat(sidecar)).toBeTruthy();
+			f.git("worktree", "remove", "--force", f.worktreePath);
+			const bucket = path.dirname(f.worktreePath);
+			await fs.chmod(bucket, 0o555);
+			try {
+				const broker = f.makeBroker();
+				await broker.start();
+				try {
+					const recovered = new SpawnAuthorityStore(f.agentDir, f.brokerKey);
+					await recovered.open();
+					expect(recovered.claim("task-sidecar-release")?.state).toBe("prepared");
+					expect(await fs.stat(sidecar)).toBeTruthy();
+				} finally {
+					await broker.stop();
+				}
+			} finally {
+				await fs.chmod(bucket, 0o755);
+			}
+			const retried = f.makeBroker();
+			await retried.start();
+			try {
+				const recovered = new SpawnAuthorityStore(f.agentDir, f.brokerKey);
+				await recovered.open();
+				expect(recovered.claim("task-sidecar-release")?.state).toBe("closed");
+				expect(await fs.stat(sidecar).catch(() => null)).toBeNull();
+			} finally {
+				await retried.stop();
+			}
+		},
+	);
+
 	it("keeps a prepared claim unresolved while locked and reclaims a dead-owner target lock", async () => {
 		const f = await preparedWorktreeCase("task-locked");
 		ensureLaunchWorktree(f.plan);
@@ -3406,6 +3476,89 @@ describe("Broker spawn flow driver", () => {
 			expect(await fs.stat(lockPath).catch(() => null)).toBeNull();
 		} finally {
 			await broker.stop();
+		}
+	});
+
+	it("closes a legacy Darwin proof-only headless child during startup recovery", async () => {
+		const agentDir = await temp();
+		const cwd = await temp();
+		const brokerKey = await getBrokerIdentityKey(agentDir);
+		const store = new SpawnAuthorityStore(agentDir, brokerKey);
+		await store.open();
+		const child = Bun.spawn(["sleep", "30"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+		const childSessionId = "legacy-darwin-child";
+		try {
+			const incarnation = processIncarnation(child.pid);
+			if (!incarnation) throw new Error("child incarnation unavailable");
+			const providerIdentity = "legacy-darwin-provider";
+			const stateFile = path.join(
+				sessionRuntimeDir(cwd, childSessionId),
+				"spawn-substrates",
+				`${providerIdentity}.json`,
+			);
+			await fs.mkdir(path.dirname(stateFile), { recursive: true });
+			await fs.writeFile(
+				stateFile,
+				`${JSON.stringify({
+					version: 1,
+					pid: child.pid,
+					processIncarnation: incarnation,
+					providerIdentity,
+					childSessionId,
+					createdAt: Date.now(),
+				})}\n`,
+			);
+			const proof: SpawnSubstrateProof = {
+				substrateKind: "headless",
+				providerIdentity,
+				pid: child.pid,
+				processIncarnation: incarnation,
+				stateFileProof: { stateFile, childSessionId },
+			};
+			const owner = await store.claimOrJoin("legacy-darwin-proof-only", bindingMac, bindingMac, "root-session");
+			if (owner.kind !== "owner") throw new Error("expected owner");
+			await store.persistTransition("legacy-darwin-proof-only", {
+				claimId: owner.claim.claimId,
+				from: "prepared",
+				to: "substrate_starting",
+				childId: childSessionId,
+				launchCwd: cwd,
+			});
+			await store.persistTransition("legacy-darwin-proof-only", {
+				claimId: owner.claim.claimId,
+				from: "substrate_starting",
+				to: "substrate_starting",
+				childId: childSessionId,
+				substrateProof: proof,
+			});
+			await store.releaseOwner("legacy-darwin-proof-only");
+			const broker = new Broker({
+				agentDir,
+				masterCapabilityVerifier: verifier,
+				spawnSubstrateProvider: createSpawnSubstrateProvider({
+					platform: "darwin",
+					selectMultiplexer: () => "none",
+					launchStateRoot: agentDir,
+				}),
+			});
+			await broker.start();
+			try {
+				await Promise.race([
+					child.exited,
+					Bun.sleep(5_000).then(() => {
+						throw new Error("legacy Darwin headless child was not closed during startup recovery");
+					}),
+				]);
+				const recovered = new SpawnAuthorityStore(agentDir, brokerKey);
+				await recovered.open();
+				expect(recovered.claim("legacy-darwin-proof-only")?.state).toBe("closed");
+				expect(recovered.authority("legacy-darwin-proof-only")).toBeUndefined();
+			} finally {
+				await broker.stop();
+			}
+		} finally {
+			if (child.exitCode === null) child.kill(9);
+			await child.exited.catch(() => undefined);
 		}
 	});
 });
@@ -3473,6 +3626,59 @@ describe("Broker spawn close and orphan reaper", () => {
 		if (!childId) throw new Error("spawn success did not return a child id");
 		return childId;
 	}
+
+	it("replays an accepted durable spawn claim when substrate availability later fails", async () => {
+		const agentDir = await temp();
+		let available = true;
+		let launches = 0;
+		const broker = new Broker({
+			agentDir,
+			masterCapabilityVerifier: verifier,
+			spawnSubstrateProvider: {
+				availability: () =>
+					available
+						? { ok: true as const }
+						: {
+								ok: false as const,
+								code: "substrate_unavailable" as const,
+								message: "substrate became unavailable",
+							},
+				launch: async () => {
+					launches += 1;
+					return {
+						ok: true as const,
+						proof: {
+							substrateKind: "headless" as const,
+							providerIdentity: "availability-provider",
+							pid: 4242,
+							processIncarnation: "inc-4242",
+						},
+					};
+				},
+				verify: async () => "verified" as const,
+				resolveLifecycleOwner: resolveFakeLifecycleOwner,
+				close: async () => ({ ok: true }),
+			},
+			spawnPromptLayer: spawnPromptLayerFake,
+		});
+		await broker.start();
+		try {
+			const accepted = await broker.handleRequest("session.spawn", spawnInput(), "availability-replay-key");
+			expect(accepted).toMatchObject({ ok: true, result: { code: "spawn_accepted" } });
+			available = false;
+			const replay = await broker.handleRequest("session.spawn", spawnInput(), "availability-replay-key");
+			expect(replay).toMatchObject({ ok: true, result: { code: "spawn_replayed" } });
+			const fresh = await broker.handleRequest(
+				"session.spawn",
+				{ ...spawnInput(), task: "fresh-task" },
+				"availability-new-key",
+			);
+			expect(fresh).toMatchObject({ ok: false, error: { code: "substrate_unavailable" } });
+			expect(launches).toBe(1);
+		} finally {
+			await broker.stop();
+		}
+	});
 
 	it("refuses ordinary spawn on Darwin without tmux before writing a durable claim", async () => {
 		const agentDir = await temp();

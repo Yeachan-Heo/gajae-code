@@ -1272,6 +1272,37 @@ describe("Settings", () => {
 		}
 	});
 
+	for (const outcome of ["commit failure", "explicit rollback"]) {
+		it(`restores explicit model role removals after config reload ${outcome}`, async () => {
+			await writeSettings({ configSchemaVersion: 2 });
+			const settings = await Settings.loadReadonly({ cwd: projectDir, agentDir });
+			try {
+				settings.override("modelRoles", { plan: "anthropic/claude-opus-4-5" });
+				const publication = settings.override("modelRoles", {}, Symbol(), {
+					claimedKeys: [],
+					claimOmissions: true,
+				});
+				settings.override("modelRoles", {}, Symbol(), { claimedKeys: ["plan"] });
+				await writeSettings({ configSchemaVersion: 2, display: { tabWidth: 7 } });
+				const candidate = await stageConfigReload(settings);
+				const commitSync = () => {
+					settings.overrideModelRoles({ plan: "openai/gpt-5.2-codex" });
+					expect(settings.getModelRole("plan")).toBe("openai/gpt-5.2-codex");
+					if (outcome === "commit failure") throw new Error("model commit rejected");
+				};
+				if (outcome === "commit failure") {
+					expect(() => settings.publishGlobalConfigReload(candidate, commitSync)).toThrow("model commit rejected");
+				} else {
+					settings.publishGlobalConfigReload(candidate, commitSync).rollback();
+				}
+				expect(settings.getOverride("modelRoles")).toEqual({});
+				expect(settings.rollbackOverrideReplacement("modelRoles", publication).removedKeys?.has("plan")).toBe(true);
+			} finally {
+				await settings.close();
+			}
+		});
+	}
+
 	it("rejects deletion of a previously accepted global config", async () => {
 		await writeSettings({ configSchemaVersion: 2, display: { tabWidth: 5 } });
 		const settings = await Settings.loadReadonly({ cwd: projectDir, agentDir });

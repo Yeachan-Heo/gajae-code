@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import { nativeProcessBindings } from "@gajae-code/utils/native-process";
 import { $ } from "bun";
+import { PS_COMMAND } from "../../utils/ps-command";
 import { isProcessIncarnation } from "../broker/process-incarnation";
 import type { TelegramDaemonFs } from "./telegram-daemon";
 import {
@@ -149,7 +150,7 @@ export function isLegacyStrayDaemonArgs(args: readonly string[], agentDir: strin
 async function defaultListCandidatePids(platform: NodeJS.Platform): Promise<number[]> {
 	if (platform === "win32") return [];
 	try {
-		const out = await $`ps -axo pid=`.quiet().text();
+		const out = await $`${PS_COMMAND} -axo pid=`.quiet().text();
 		const pids: number[] = [];
 		for (const line of out.split("\n")) {
 			const pid = Number.parseInt(line.trim(), 10);

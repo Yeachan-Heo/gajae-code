@@ -59,6 +59,7 @@ export interface ResolvedAmbiguityThreshold {
 export async function resolveConfiguredAmbiguityThreshold(
 	cwd: string,
 	agentDir?: string,
+	skipProjectSettings = false,
 ): Promise<{ threshold: number; source: string } | undefined> {
 	const resolution = await resolveWorkflowSetting(cwd, "gjc.deepInterview.ambiguityThreshold", {
 		defaultValue: DEFAULT_DEEP_INTERVIEW_AMBIGUITY_THRESHOLD,
@@ -75,6 +76,7 @@ export async function resolveConfiguredAmbiguityThreshold(
 		// `createAgentSession({ agentDir })` resolves against that directory
 		// instead of the process-global default.
 		agentDir: agentDir ?? (isSettingsInitialized() ? Settings.instance.getAgentDir() : undefined),
+		skipProjectSettings,
 	});
 	if (resolution.source === "default") return undefined;
 	return { threshold: resolution.value, source: resolution.source };
@@ -93,12 +95,12 @@ export async function resolveConfiguredAmbiguityThreshold(
  */
 export async function resolveSkillActivationAmbiguityThreshold(
 	cwd: string,
-	options: { args?: string; agentDir?: string } = {},
+	options: { args?: string; agentDir?: string; skipProjectSettings?: boolean } = {},
 ): Promise<ResolvedAmbiguityThreshold> {
 	const leading = parseLeadingThresholdOptions(options.args);
 	if (leading.threshold !== undefined)
 		return { threshold: leading.threshold, source: leading.thresholdSource || "flag:--threshold" };
-	const configured = await resolveConfiguredAmbiguityThreshold(cwd, options.agentDir);
+	const configured = await resolveConfiguredAmbiguityThreshold(cwd, options.agentDir, options.skipProjectSettings);
 	if (configured) return configured;
 	if (leading.resolutions.length === 1) {
 		const [resolution] = leading.resolutions;

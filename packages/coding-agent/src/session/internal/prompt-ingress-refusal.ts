@@ -4,6 +4,7 @@ import { SessionOwnershipError } from "../session-ownership";
 
 export class PromptPreflightCancelledError extends Error {
 	readonly code = "busy";
+	readonly admitted = false as const;
 	constructor() {
 		super("Prompt preflight was cancelled before execution.");
 		this.name = "PromptPreflightCancelledError";

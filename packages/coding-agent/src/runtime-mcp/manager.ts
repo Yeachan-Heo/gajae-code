@@ -395,6 +395,8 @@ export function omitUnapprovedProjectStdio(
 export interface MCPDiscoverOptions {
 	/** Whether to load project-level config (default: true) */
 	enableProjectConfig?: boolean;
+	/** Exclude project-scope config entirely; a manager policy also applies. */
+	excludeProjectScope?: boolean;
 	/** Whether to filter out Exa MCP servers (default: true) */
 	filterExa?: boolean;
 	/** Whether to filter out browser MCP servers when builtin browser tool is enabled (default: false) */
@@ -420,6 +422,10 @@ export interface MCPDiscoverOptions {
 export interface MCPManagerOptions {
 	/** Restrict this instance to tools from an explicit MCP config. */
 	toolsOnly?: boolean;
+	/** Exclude project-scope MCP discovery and reject project-origin registrations for this manager's lifetime. */
+	excludeProjectScope?: boolean;
+	/** Whether discovery may load project-level config (default: true). */
+	enableProjectConfig?: boolean;
 	/**
 	 * Spawn stdio servers loaded from a project MCP file. Default false.
 	 * User-scope servers and an explicit `--mcp-config` file are unaffected.
@@ -621,6 +627,8 @@ export class MCPManager {
 	readonly #toolsOnly: boolean;
 	readonly #allowUntrustedProjectStdio: boolean;
 	readonly #confined: boolean;
+	readonly #excludeProjectScope: boolean;
+	readonly #enableProjectConfig: boolean;
 	#toolCacheServerNames: Set<string> | undefined;
 	#toolsOnlyConfigLoaded = false;
 	#connectionSetMutationBlocked = false;
@@ -724,13 +732,17 @@ export class MCPManager {
 		if (this.#toolsOnly) throw new Error("Tools-only MCP manager does not allow raw MCP access");
 	}
 
-	/** A confined manager refuses a server a project MCP file declares; see {@link MCPManagerOptions.confined}. */
-	#deniesProjectSource(source: SourceMeta | undefined): boolean {
-		return this.#confined && !this.#toolsOnly && isProjectMcpFileSource(source);
+	#projectSourceRefusal(source: SourceMeta | undefined): string | undefined {
+		if (this.#confined && !this.#toolsOnly && isProjectMcpFileSource(source)) return CONFINED_PROJECT_MCP_REFUSAL;
+		// Tools-only managers load one explicit file, also labelled project, and reject raw registration.
+		if (!this.#toolsOnly && this.#excludeProjectScope && source?.level === "project")
+			return "Project MCP is excluded by manager policy";
+		return undefined;
 	}
 
 	#assertSourceAdmitted(source: SourceMeta | undefined): void {
-		if (this.#deniesProjectSource(source)) throw new Error(CONFINED_PROJECT_MCP_REFUSAL);
+		const refusal = this.#projectSourceRefusal(source);
+		if (refusal) throw new Error(refusal);
 	}
 	#beginScopedLifecycle(phase: "disconnecting" | "reconnecting"): number {
 		for (const name of this.#serverControlTargets.keys()) this.#advanceServerControlTarget(name);
@@ -1189,6 +1201,8 @@ export class MCPManager {
 		this.#toolsOnly = options.toolsOnly === true;
 		this.#allowUntrustedProjectStdio = options.allowUntrustedProjectStdio === true;
 		this.#confined = options.confined === true;
+		this.#excludeProjectScope = options.excludeProjectScope === true;
+		this.#enableProjectConfig = options.enableProjectConfig ?? true;
 		this.#toolCacheServerNames = options.toolCacheServerNames ? new Set(options.toolCacheServerNames) : undefined;
 		this.#maxStartupTimeoutMs = options.maxStartupTimeoutMs;
 		this.#sleep = options.sleep ?? delay;
@@ -1196,6 +1210,10 @@ export class MCPManager {
 		this.cwd = canonicalMCPWorkingDirectory(this.cwd);
 		this.#pool = options.pool ?? new MCPConnectionPool({ sharedPoolIdleMs: options.sharedPoolIdleMs });
 		this.#sessionId = options.sessionId ?? crypto.randomUUID();
+	}
+
+	excludesProjectScope(): boolean {
+		return this.#excludeProjectScope;
 	}
 
 	isToolsOnly(): boolean {
@@ -1372,7 +1390,8 @@ export class MCPManager {
 		}
 		if (this.#toolsOnly) this.#toolsOnlyConfigLoaded = true;
 		const { configs, exaApiKeys, sources, configurationWarning } = await loadAllMCPConfigs(this.cwd, {
-			enableProjectConfig: options?.enableProjectConfig,
+			enableProjectConfig: options?.enableProjectConfig ?? this.#enableProjectConfig,
+			excludeProjectScope: this.#excludeProjectScope || options?.excludeProjectScope === true,
 			filterExa: options?.filterExa,
 			filterBrowser: options?.filterBrowser,
 			autoloadOnly: options?.autoloadOnly,
@@ -1425,8 +1444,8 @@ export class MCPManager {
 
 		for (const [name, config] of Object.entries(configs)) {
 			if (this.#suppressedServers.has(name)) continue;
-			if (this.#deniesProjectSource(sources[name])) {
-				const reason = CONFINED_PROJECT_MCP_REFUSAL;
+			const reason = this.#projectSourceRefusal(sources[name]);
+			if (reason) {
 				errors.set(name, this.#serverError(reason));
 				reportedErrors.add(name);
 				logger.warn("Skipping MCP autoload registration", { path: `mcp:${name}`, serverName: name, reason });
@@ -2998,7 +3017,9 @@ export class MCPManager {
 
 	/** Implementation identity of a configured or connected server. */
 	getServerImplementationIdentity(name: string): string | undefined {
-		const config = this.#connections.get(name)?.config ?? this.#serverConfigs.get(name);
+		const connection = this.#connections.get(name);
+		if (connection && Object.hasOwn(connection, "implementationIdentity")) return connection.implementationIdentity;
+		const config = connection?.config ?? this.#serverConfigs.get(name);
 		if (!config) return undefined;
 		try {
 			return computeMCPImplementationIdentity(name, config);

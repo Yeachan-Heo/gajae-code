@@ -15,6 +15,7 @@ import {
 	supportsIntentField,
 	ThinkingLevel,
 } from "@gajae-code/agent-core";
+import type { CursorExecHandlers as ICursorExecHandlers } from "@gajae-code/ai/core";
 import {
 	type Api,
 	type AssistantMessage,
@@ -27,13 +28,18 @@ import {
 	type KnownProvider,
 	type Message,
 	type Model,
+	modelSupportsCodexVideoFrames,
+	modelSupportsVideoAttachments,
 	type ProviderSessionState,
 	type ResolvedApiKey,
 	resolveOAuthStorageProvider,
 	type SimpleStreamOptions,
 	streamSimple,
 	type ToolResultMessage,
+	type VideoReferenceContent,
 } from "@gajae-code/ai/core";
+import { CodexVideoReplayWindow } from "@gajae-code/ai/utils/codex-video";
+import { submittedVideoIds } from "@gajae-code/ai/utils/openai-responses-video";
 import { registerFinalizedModelClone } from "@gajae-code/ai/utils/trusted-model-clone";
 import type { Component } from "@gajae-code/tui";
 import {
@@ -48,6 +54,7 @@ import {
 	prompt,
 	Snowflake,
 	safeErrorDescription,
+	sanitizeDisplayLine,
 	setProjectDir,
 } from "@gajae-code/utils";
 import {
@@ -63,7 +70,8 @@ import { loadCapability, reset as resetCapabilities } from "../capability";
 import { type Rule, ruleCapability, setActiveRules } from "../capability/rule";
 import type { SourceMeta } from "../capability/types";
 import { AUTOROUTING_INACTIVE_WARNING } from "../config/autorouting-contract";
-import { asConfigDatabaseError } from "../config/machine-identity";
+import { FileLockAcquireError, isPersistentLockFailure, withFileLock } from "../config/file-lock";
+import { providerConfigGeneration, providerReloadPending } from "../config/internal/provider-commit";
 import { isAuthenticatedOrKeyless } from "../config/model-auth";
 import {
 	isSessionCredentialPinBlocking,
@@ -72,18 +80,22 @@ import {
 } from "../config/model-profile-activation";
 import { resolveModelProfileName } from "../config/model-profile-contract";
 import {
+	modelProfileMaterializationTranscriptIdentity,
+	withMaterializationEvidence,
+} from "../config/model-profile-materialization-evidence";
+import {
 	isCurrentInterruptedModelProfileMaterialization,
 	isInterruptedModelProfileMaterialization,
 	type ModelProfileOwnershipMarker,
 	readDurableModelProfileMaterializationReceipt,
 	readDurableModelProfileOwnership,
-	withMaterializationEvidence,
 } from "../config/model-profile-ownership";
 import { resolveProfileBindings } from "../config/model-profiles";
-import { kNoAuth, ModelRegistry, modelCredentialBaseUrl } from "../config/model-registry";
+import { kNoAuth, ModelRegistry } from "../config/model-registry";
 import {
 	type ChainResolutionRegistry,
 	formatModelString,
+	isModelAllowedByEnabledPatternsSync,
 	type ModelMatchPreferences,
 	parseModelPattern,
 	parseModelString,
@@ -98,21 +110,16 @@ import { normalizeModelSelectorValue } from "../config/model-selector-value";
 import { loadPromptTemplates as loadPromptTemplatesInternal, type PromptTemplate } from "../config/prompt-templates";
 import { Settings, type SkillsSettings } from "../config/settings";
 import { resolveEagerTaskDelegation } from "../config/task-delegation";
-import { CursorExecHandlers } from "../cursor";
-import { EditTool } from "../edit";
-import { disposeVmContextsByOwner } from "../eval/js/context-manager";
-import { disposeKernelSessionsByOwner } from "../eval/py/executor";
+import type { CursorExecHandlers } from "../cursor";
+import { disposeKernelSessionsByOwnerIfLoaded, disposeVmContextsByOwnerIfLoaded } from "../eval/owner-cleanup";
 import type { MasterModeContext } from "../master-mode/context";
 import { describeFoldReceipt } from "../session/fold-coordinator";
 import type { BashRestrictionProfile } from "../tools/bash-allowed-prefixes";
 import type { ConfineNetworkMode } from "../tools/confine-sandbox";
 import { createHostedChildCredentialBoundary } from "../tools/credential-boundary";
-import { wrapUntrustedContent } from "../tools/fetch";
-import { SearchTool } from "../tools/search";
 import { confinedStoragePlacementRefusal, WorkspaceConfinement } from "../tools/workspace-confine";
 import { escapeXmlAttribute } from "../utils/xml-escape";
 import "../discovery";
-import { resolveApiKeyConfigValue } from "../config/resolve-config-value";
 import { resolveGlobalUserSkillLinkTrust } from "../config/skill-settings-defaults";
 import { getEmbeddedDefaultGjcSkills } from "../defaults/gjc-defaults";
 import { BUNDLED_GROK_BUILD_EXTENSION_ID, getBundledGrokBuildExtensionFactory } from "../defaults/gjc-grok-cli";
@@ -177,7 +184,7 @@ import {
 import btwUserPrompt from "../prompts/system/btw-user.md" with { type: "text" };
 import masterModeTemplate from "../prompts/system/master-mode.md" with { type: "text" };
 import asyncResultTemplate from "../prompts/tools/async-result.md" with { type: "text" };
-import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
+import type { AgentRegistry } from "../registry/agent-registry";
 import { createLazyService } from "../runtime/lazy-service";
 import {
 	createOptionalRuntimeServices,
@@ -223,41 +230,45 @@ import {
 	captureMonitorNotificationDestination,
 	type ForkContextSeed,
 	isSessionDisposalIncompleteError,
+	postToolSessionCleanupCapability,
 	type SessionMcpControlPort,
 	type SessionMcpDeclaredServer,
 	sendMonitorNotification,
 } from "../session/agent-session";
+import type { AuthStorage } from "../session/auth-storage";
 import {
-	AuthBrokerClient,
-	AuthStorage,
-	HybridAuthCredentialStore,
-	inspectBrokerLocalRecoveryState,
-	RemoteAuthCredentialStore,
-	SqliteAuthCredentialStore,
-} from "../session/auth-storage";
+	attachStartupCleanupDiagnostic,
+	discoverAuthStorage,
+	sanitizeProviderForLog,
+} from "../session/discover-auth-storage";
 import { sessionClaimSetOf } from "../session/internal/session-claim-set";
-import { type CustomMessage, convertToLlm } from "../session/messages";
+import { type CustomMessage, convertToLlm, wrapUntrustedContent } from "../session/messages";
 import {
 	isInteractiveParent,
 	primaryControlSurfaceFor,
 	trustedParentSurfaceFor,
 } from "../session/primary-control-surface";
 import {
-	createRowScopedAuthCredentialStore,
-	type HostedChildCredentialScope,
-} from "../session/row-scoped-credential-store";
+	captureProviderSendCredentialSnapshot,
+	composeProviderDispatchCallbacks,
+	createProviderSendFreshness,
+	type ProviderSendCredentialSnapshot,
+} from "../session/provider-send-freshness";
 import { assertConfinementSupported } from "../session/session-confinement";
-import { createReadonlySessionManager, SessionManager, sessionArtifactCapability } from "../session/session-manager";
+import {
+	createReadonlySessionManager,
+	hasEffectiveThinkingLevelChange,
+	SessionManager,
+	sessionArtifactCapability,
+} from "../session/session-manager";
 import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/session-ownership";
 import { sessionOwnershipModeFor } from "../session/session-ownership-mode";
 import {
-	brokerCredentialStoreIdentity,
 	parseBrokerCredentialStoreIdentity,
 	parseCredentialStoreIdentity,
 	parsePersistedCredentialSelector,
 	resolveStartupAuthConfig,
 	type StartupAuthConfigSnapshot,
-	startupAuthConfigError,
 } from "../session/startup-auth-config";
 import {
 	classifyOwnedEnvelope,
@@ -278,7 +289,12 @@ import {
 } from "../system-prompt";
 import { AgentOutputManager } from "../task/output-manager";
 import { SessionTaskPool } from "../task/task-pool";
-import { parseThinkingLevel, resolveThinkingLevelForModel, toReasoningEffort } from "../thinking";
+import {
+	getModelDefaultThinkingLevel,
+	parseThinkingLevel,
+	resolveThinkingLevelForModel,
+	toReasoningEffort,
+} from "../thinking";
 import {
 	isMCPBridgeTool,
 	isMCPToolName,
@@ -303,7 +319,9 @@ import { wrapToolWithMetaNotice } from "../tools/output-meta";
 import { guardToolForUltragoalAsk } from "../tools/ultragoal-ask-guard";
 import { EventBus } from "../utils/event-bus";
 import { buildNamedToolChoice, buildNamedToolChoiceResult } from "../utils/tool-choice";
+import { attachedVideos } from "../utils/video";
 import type { WorkspaceTree } from "../workspace-tree";
+import { type AgentRegistration, beginAgentRegistration } from "./agent-registration";
 import { createParentCapabilityGrant, type ParentCapabilityGrant } from "./broker/parent-capability";
 import { spawnSubstrateAvailability } from "./broker/spawn-substrate";
 import {
@@ -312,6 +330,7 @@ import {
 	INHERITED_CONTEXT_DENIED_TOOLS,
 	type InheritedContextGate,
 	type InheritedRuntimeAuth,
+	inheritedContextProcessExecution,
 	sealRuntimeAuth,
 } from "./inherited-context";
 import { JobObservation, JobObservationError } from "./job-observation";
@@ -336,6 +355,31 @@ export type { AutomationToolName, AutomationTools } from "../tools";
 
 const MAX_STARTUP_CREDENTIAL_DISABLED_EVENT_BUFFER = 32;
 const startupCredentialDisabledEventsByAuthStorage = new WeakMap<AuthStorage, CredentialDisabledEvent[]>();
+const asyncJobManagerPredecessors = new WeakMap<AsyncJobManager, readonly WeakRef<AsyncJobManager>[]>();
+
+function recordLiveAsyncJobManagerPredecessors(manager: AsyncJobManager, prior: AsyncJobManager): void {
+	const livePredecessors: AsyncJobManager[] = [];
+	if (prior.isLive()) livePredecessors.push(prior);
+	for (const ref of asyncJobManagerPredecessors.get(prior) ?? []) {
+		const candidate = ref.deref();
+		if (candidate?.isLive()) livePredecessors.push(candidate);
+	}
+	if (livePredecessors.length > 0)
+		asyncJobManagerPredecessors.set(
+			manager,
+			livePredecessors.map(candidate => new WeakRef(candidate)),
+		);
+}
+
+function resolveLiveAsyncJobManager(candidate: AsyncJobManager | undefined): AsyncJobManager | undefined {
+	if (candidate === undefined) return undefined;
+	if (candidate.isLive()) return candidate;
+	for (const ref of asyncJobManagerPredecessors.get(candidate) ?? []) {
+		const predecessor = ref.deref();
+		if (predecessor?.isLive()) return predecessor;
+	}
+	return undefined;
+}
 
 type AsyncResultEntry = {
 	jobId: string;
@@ -595,9 +639,13 @@ export interface CreateAgentSessionOptions {
 	/**
 	 * Allow a caller-owned registry to discover missing provider-qualified saved models on resume.
 	 * Uses the session's credential scope after pin replay. Does not transfer registry ownership
-	 * or enable general background refresh. Omit for shared registries that must not be mutated.
+	 * or enable general background refresh. Omit for shared registries that must not be mutated;
+	 * pending commit reloads are still awaited and failed reloads rejected without taking a restore
+	 * reservation or mutating the registry.
 	 */
 	refreshSavedModelProviders?: boolean;
+	/** @internal Embedded workspace selectors requiring a bound session pin before discovery. */
+	embeddedModelSelectors?: string[];
 	/** @internal Allows the first-party CLI root to mutate its own registry and observe an admission attempt. */
 	modelRegistryStartupMutation?: { owner: "cli-root"; onAttempt(): void };
 
@@ -652,6 +700,8 @@ export interface CreateAgentSessionOptions {
 	hookPaths?: string[];
 	/** Disable extension discovery (explicit paths still load). */
 	disableExtensionDiscovery?: boolean;
+	/** Skip SDK-bundled extension factories for a host that only manages settings and catalogs. */
+	disableBundledExtensions?: boolean;
 	/** Use only the supplied system prompt and literal turns, without discovered prompt context. Internal audit session mode. */
 	trustedPromptOnly?: boolean;
 	/**
@@ -703,6 +753,8 @@ export interface CreateAgentSessionOptions {
 	 * catalog can reach the session. A task child receives its parent's value.
 	 */
 	enableMcpAutoload?: boolean;
+	/** Require global opt-in for project MCP. Without it, supplied managers must enforce excludeProjectScope. */
+	requireProjectMcpOptIn?: boolean;
 	/**
 	 * Defer connecting an exact MCP config until the interactive UI is ready.
 	 * @internal CLI-only startup optimization; SDK callers retain synchronous loading by default.
@@ -739,6 +791,13 @@ export interface CreateAgentSessionOptions {
 	skipPythonPreflight?: boolean;
 	/** Tool names explicitly requested (enables disabled-by-default tools) */
 	toolNames?: string[];
+	/**
+	 * Exact tool-name allowlist for this session. When set, tools outside the list —
+	 * including inherited/plugin/conventional MCP, custom, extension, discovered, and
+	 * built-in tools — are never registered, activated, discovered, or dispatched, and
+	 * later catalog updates remain confined to the allowlist.
+	 */
+	strictToolAllowlist?: readonly string[];
 
 	/** Output schema for structured completion (subagents) */
 	outputSchema?: unknown;
@@ -879,7 +938,7 @@ export interface CreateAgentSessionResult {
 	startDeferredMcpConfig?: () => Promise<DeferredMcpConfigStartupResult>;
 	/** Starts a deferred memory backend. Present only when deferMemoryBackendStartup was requested. */
 	startDeferredMemoryBackend?: () => Promise<void>;
-	/** Warning if session was restored with a different model than saved */
+	/** Warning if the saved model changed or requires an explicit replacement */
 	modelFallbackMessage?: string;
 	/** LSP servers configured for lazy startup in interactive mode */
 	lspServers?: LspStartupServerInfo[];
@@ -939,148 +998,7 @@ function getDefaultAgentDir(): string {
 
 // Discovery Functions
 
-/**
- * Create an AuthStorage instance.
- *
- * Default: local SQLite store at `<agentDir>/agent.db`.
- *
- * Broker mode: when `GJC_AUTH_BROKER_URL` is set, credentials are pulled from
- * a remote auth-broker over the wire. Refresh tokens never leave the broker;
- * the client receives access tokens with `refresh = "__remote__"` and calls
- * back into the broker through the {@link AuthStorageOptions.refreshOAuthCredential}
- * override to re-mint access tokens when needed.
- */
-export async function discoverAuthStorage(
-	agentDir: string = getDefaultAgentDir(),
-	startupAuth?: StartupAuthConfigSnapshot,
-	credentialScope?: HostedChildCredentialScope,
-): Promise<AuthStorage> {
-	const resolvedStartupAuth = startupAuth ?? (await resolveStartupAuthConfig(agentDir));
-	const brokerConfig = resolvedStartupAuth.broker;
-	const credentialRankingMode = resolvedStartupAuth.credentialRankingMode;
-	const credentialPreferences = resolvedStartupAuth.credentialPreferences;
-	if (brokerConfig) {
-		const client = new AuthBrokerClient({ url: brokerConfig.url, token: brokerConfig.token });
-		const dbPath = getAgentDbPath(agentDir);
-		// Inspect without creating or writing local SQLite: broker-only startup must not
-		// require a writable agent directory when no local fallback/recovery state exists.
-		const localInspection = await inspectBrokerLocalRecoveryState(dbPath);
-		let localStore: SqliteAuthCredentialStore | undefined;
-		if (localInspection.hasRecoveryState) {
-			localStore = await SqliteAuthCredentialStore.open(dbPath);
-		}
-		const snapshotOutcome = await client.fetchSnapshot().then(
-			result =>
-				result.status === 200
-					? { ok: true as const, snapshot: result.snapshot }
-					: { ok: false as const, error: new Error("Auth broker returned no initial snapshot") },
-			error => ({ ok: false as const, error }),
-		);
-		if (!snapshotOutcome.ok && !localInspection.hasRecoveryState) {
-			localStore?.close();
-			throw snapshotOutcome.error;
-		}
-		if (!snapshotOutcome.ok) {
-			logger.warn("Auth broker unavailable at startup; loading persisted local fallback credentials", {
-				error:
-					snapshotOutcome.error instanceof Error ? snapshotOutcome.error.message : String(snapshotOutcome.error),
-			});
-		}
-		const brokerStore = new RemoteAuthCredentialStore({
-			client,
-			...(snapshotOutcome.ok ? { initialSnapshot: snapshotOutcome.snapshot } : {}),
-		});
-		// Wrap broker store with HybridAuthCredentialStore to provide local fallback
-		// when the broker doesn't serve a provider's credentials.
-		let storage: AuthStorage;
-		try {
-			const hybridStore = new HybridAuthCredentialStore({
-				broker: brokerStore,
-				...(localStore ? { local: localStore } : { localPath: dbPath }),
-			});
-			const store = credentialScope ? createRowScopedAuthCredentialStore(hybridStore, credentialScope) : hybridStore;
-			// Report unresolved revocations; the broker protocol cannot safely replay ID-only disables.
-			await hybridStore.retryPendingRevocations();
-			storage = new AuthStorage(store, {
-				configValueResolver: resolveApiKeyConfigValue,
-				sourceLabel: `broker ${brokerConfig.url}`,
-				credentialRankingMode,
-				credentialPreferences,
-				credentialStoreIdentity: brokerCredentialStoreIdentity(brokerConfig.url, brokerStore.brokerIncarnation),
-			});
-		} catch (error) {
-			try {
-				localStore?.close();
-			} finally {
-				brokerStore.close();
-			}
-			throw error;
-		}
-		return rejectDuplicateCredentialPreferences(await reloadDiscoveredAuthStorage(storage), agentDir);
-	}
-	const dbPath = getAgentDbPath(agentDir);
-	let storage: AuthStorage;
-	try {
-		if (credentialScope) {
-			const localStore = await SqliteAuthCredentialStore.open(dbPath);
-			const store = createRowScopedAuthCredentialStore(localStore, credentialScope);
-			storage = new AuthStorage(store, {
-				configValueResolver: resolveApiKeyConfigValue,
-				sourceLabel: `local ${dbPath}`,
-				credentialRankingMode,
-				credentialPreferences,
-				credentialStoreIdentity: resolvedStartupAuth.credentialStoreIdentity,
-			});
-		} else {
-			storage = await AuthStorage.create(dbPath, {
-				configValueResolver: resolveApiKeyConfigValue,
-				sourceLabel: `local ${dbPath}`,
-				credentialRankingMode,
-				credentialPreferences,
-				credentialStoreIdentity: resolvedStartupAuth.credentialStoreIdentity,
-			});
-		}
-	} catch (error) {
-		// A read-only home (or agent dir) fails here first at startup (#8074). With an
-		// existing database the denial surfaces as a SQLite code instead of an errno.
-		throw (await asConfigDatabaseError(error, dbPath)) ?? error;
-	}
-	return rejectDuplicateCredentialPreferences(await reloadDiscoveredAuthStorage(storage), agentDir);
-}
-
-async function reloadDiscoveredAuthStorage(storage: AuthStorage): Promise<AuthStorage> {
-	try {
-		await storage.reload();
-	} catch (error) {
-		try {
-			storage.close();
-		} catch (cleanupError) {
-			throw attachStartupCleanupDiagnostic(error, cleanupError);
-		}
-		throw error;
-	}
-	return storage;
-}
-
-/**
- * Two preference entries can name one stored account through different selectors (`email:` and `account:` for the
- * same login). Only the loaded rows reveal that, so the startup-config check finishes here and fails closed like any
- * other invalid preference list.
- */
-function rejectDuplicateCredentialPreferences(storage: AuthStorage, agentDir: string): AuthStorage {
-	const duplicates = storage.findDuplicateCredentialPreferences();
-	if (duplicates.length === 0) return storage;
-	logger.warn("Configured credential preferences name one account twice", {
-		providers: duplicates.map(({ provider }) => sanitizeProviderForLog(provider)),
-	});
-	const error = startupAuthConfigError(agentDir, "invalid-credential-preferences");
-	try {
-		storage.close();
-	} catch (cleanupError) {
-		throw attachStartupCleanupDiagnostic(error, cleanupError);
-	}
-	throw error;
-}
+export { discoverAuthStorage };
 
 /** Ranking is resolved as part of the typed startup-auth snapshot. */
 
@@ -1695,11 +1613,6 @@ function safeErrorForLog(value: unknown): unknown {
 	return safeErrorDescription(value);
 }
 
-function sanitizeProviderForLog(provider: string): string {
-	const sanitized = provider.replace(/[^\x20-\x7e]/g, "?").slice(0, 128);
-	return sanitized.length > 0 ? sanitized : "<empty>";
-}
-
 function attachMcpCleanupDiagnostic(primary: unknown, cleanup: unknown): unknown {
 	const diagnostic = { code: "MCP_MANAGER_CLEANUP_FAILED" as const, cause: cleanup };
 	if (primary && (typeof primary === "object" || typeof primary === "function")) {
@@ -1716,31 +1629,6 @@ function attachMcpCleanupDiagnostic(primary: unknown, cleanup: unknown): unknown
 		}
 	}
 	return new McpManagerCleanupDiagnosticError(primary, cleanup);
-}
-
-function attachStartupCleanupDiagnostic(primary: unknown, cleanup: unknown): unknown {
-	const diagnostic = { code: "STARTUP_RESOURCE_CLEANUP_FAILED" as const, cause: cleanup };
-	if (primary && (typeof primary === "object" || typeof primary === "function")) {
-		try {
-			Object.defineProperty(primary, "startupCleanupDiagnostic", {
-				value: diagnostic,
-				enumerable: false,
-				configurable: true,
-			});
-			if ((primary as { startupCleanupDiagnostic?: unknown }).startupCleanupDiagnostic === diagnostic)
-				if ((primary as { startupCleanupDiagnostic?: unknown }).startupCleanupDiagnostic === diagnostic)
-					return primary;
-		} catch {
-			// Frozen or hostile proxy errors retain their original message in this typed wrapper.
-		}
-	}
-	const wrapped = new AggregateError([primary, cleanup], safeErrorDescription(primary), { cause: primary });
-	Object.defineProperty(wrapped, "startupCleanupDiagnostic", {
-		value: diagnostic,
-		enumerable: false,
-		configurable: true,
-	});
-	return wrapped;
 }
 
 function findExactMcpToolNameCollisions(
@@ -1877,19 +1765,27 @@ function modelMatchesSavedSelector(
  *  operator grant. Its callers also pass `confined: true` to `loadAllMCPConfigs`, which
  *  skips the user's own MCP file too, since no native file is a grant named for this
  *  launch and either server would run, and its tools be called, outside the sandbox.
+ *  With no global value, a host can require opt-in for non-stdio transports too.
+ *  A requiring host that is not opted in excludes the project scope strictly:
+ *  project registrations cannot shadow user ones and project `disabledServers`
+ *  is ignored.
  */
 function nativeProjectMcpAutoload(
 	settings: Settings,
 	confined: boolean,
+	requireOptIn = false,
 ): {
 	enableProjectConfig: boolean;
+	excludeProjectScope: boolean;
 	allowProjectStdio: boolean;
 } {
-	if (confined) return { enableProjectConfig: false, allowProjectStdio: false };
+	if (confined) return { enableProjectConfig: false, excludeProjectScope: true, allowProjectStdio: false };
 	const configured = settings.getGlobal("mcp.enableProjectConfig");
-	if (configured === true) return { enableProjectConfig: true, allowProjectStdio: true };
-	if (configured === false) return { enableProjectConfig: false, allowProjectStdio: false };
-	return { enableProjectConfig: true, allowProjectStdio: false };
+	if (configured === true) return { enableProjectConfig: true, excludeProjectScope: false, allowProjectStdio: true };
+	if (requireOptIn) return { enableProjectConfig: false, excludeProjectScope: true, allowProjectStdio: false };
+	if (configured === false)
+		return { enableProjectConfig: false, excludeProjectScope: false, allowProjectStdio: false };
+	return { enableProjectConfig: true, excludeProjectScope: false, allowProjectStdio: false };
 }
 
 function allowedModelChainRegistry(modelRegistry: ModelRegistry, allowedModels: Model<Api>[]): ChainResolutionRegistry {
@@ -1907,7 +1803,50 @@ function allowedModelChainRegistry(modelRegistry: ModelRegistry, allowedModels: 
 	};
 }
 
+/** Provider config lock contention during saved-model restore; reported as a startup outcome, not a crash. */
+export class ModelSettingsLockedError extends Error {
+	readonly code = "model_settings_locked";
+
+	constructor(
+		message: string,
+		readonly retryable: boolean,
+	) {
+		super(message);
+		this.name = "ModelSettingsLockedError";
+	}
+
+	static fromFileLockError(error: FileLockAcquireError): ModelSettingsLockedError {
+		// Persistent access denial is not evidence of an abandoned lock; keep the
+		// cloud-sync/permission diagnostic instead of suggesting lock cleanup.
+		if (error.publicationFailureCode === "access_denied" && !error.holderIsLive) {
+			return new ModelSettingsLockedError(error.message, false);
+		}
+		if (isPersistentLockFailure(error)) {
+			return new ModelSettingsLockedError(
+				"Model settings are locked by a process that didn't finish; retrying won't help until that lock is cleaned up.",
+				false,
+			);
+		}
+		return new ModelSettingsLockedError("Model settings are being saved; try again in a moment.", true);
+	}
+}
+
 export async function createAgentSession(options: CreateAgentSessionOptions = {}): Promise<CreateAgentSessionResult> {
+	const registration = beginAgentRegistration(options);
+	try {
+		return await createRegisteredSession(options, registration);
+	} finally {
+		registration.finishStartup();
+	}
+}
+
+async function createRegisteredSession(
+	options: CreateAgentSessionOptions,
+	registration: AgentRegistration,
+): Promise<CreateAgentSessionResult> {
+	// Capture the surface before the trustedPromptOnly clone: the WeakMap lookup is keyed by
+	// object identity and the shallow clone would otherwise lose the CLI tag.
+	const primaryControlSurface = primaryControlSurfaceFor(options);
 	const trustedPromptOnly = options.trustedPromptOnly === true;
 	const trustedSystemPrompt = trustedPromptOnly ? options.systemPrompt : undefined;
 	if (trustedPromptOnly) {
@@ -1932,6 +1871,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			masterModeContext: undefined,
 		};
 	}
+	// Pin authority before startup yields; callers can reuse the options object.
+	const { mcpManager: suppliedMcpManager, inheritedMcpManager: parentMcpManager } = options;
+	const requireProjectMcpOptIn =
+		options.requireProjectMcpOptIn === true || options.inheritedContext?.requireProjectMcpOptIn === true;
 	// The later parent challenge must report the policy used at discovery, not mutable caller options.
 	const enableMcpAutoload =
 		options.enableMcpAutoload !== false && options.inheritedContext?.enableMcpAutoload !== false;
@@ -1942,7 +1885,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			"Inherited children require a pinned model and independently discovered persisted authentication.",
 		);
 	const automationTools = validateAutomationTools(options);
-	const primaryControlSurface = primaryControlSurfaceFor(options);
 	const allowPersistedChildren = options.allowPersistedChildren === true;
 	const masterModeContext = options.masterModeContext;
 	const lifecycleStartupCapability = (
@@ -1958,25 +1900,25 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	if (isCanonicalSubSession && options.mcpConfigPath !== undefined) {
 		throw new Error(MCP_CONFIG_PATH_SUBSESSION_ERROR);
 	}
-	if (options.mcpConfigPath !== undefined && options.mcpManager !== undefined) {
+	if (options.mcpConfigPath !== undefined && suppliedMcpManager !== undefined) {
 		throw new Error(MCP_CONFIG_PATH_AND_MANAGER_ERROR);
 	}
 	if (options.mcpConfigPath !== undefined && !path.isAbsolute(options.mcpConfigPath)) {
 		throw new Error(MCP_CONFIG_PATH_ABSOLUTE_ERROR);
 	}
-	if (isCanonicalSubSession && options.mcpManager?.isToolsOnly()) {
+	if (isCanonicalSubSession && suppliedMcpManager?.isToolsOnly()) {
 		throw new Error(MCP_TOOLS_ONLY_MANAGER_SUBSESSION_ERROR);
 	}
-	if (isCanonicalSubSession && options.inheritedMcpManager?.isToolsOnly()) {
+	if (isCanonicalSubSession && parentMcpManager?.isToolsOnly()) {
 		throw new Error(MCP_TOOLS_ONLY_MANAGER_SUBSESSION_ERROR);
 	}
 	const cwd = options.cwd ?? getProjectDir();
-	const explicitMcpConfigPath = !isCanonicalSubSession && !options.mcpManager ? options.mcpConfigPath : undefined;
+	const explicitMcpConfigPath = !isCanonicalSubSession && !suppliedMcpManager ? options.mcpConfigPath : undefined;
 	const lifecycleMcpOrigin = options.lifecycleMcpOrigin === true && explicitMcpConfigPath !== undefined;
 	const mcpCatalogSourceAvailable = hasMcpCatalogSource({
 		enableMcpAutoload: options.enableMcpAutoload,
 		hasSuppliedMcpManager:
-			options.mcpManager !== undefined || (isCanonicalSubSession && options.inheritedMcpManager !== undefined),
+			suppliedMcpManager !== undefined || (isCanonicalSubSession && parentMcpManager !== undefined),
 		// Inline bridge tools are deferred behind discovery like a manager's catalog; an
 		// ordinary custom tool that merely uses an `mcp__` name is not a catalog.
 		hasInlineMcpBridgeTools: options.customTools?.some(isMCPBridgeTool) ?? false,
@@ -2113,8 +2055,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		throw discoveredAuthStorage.error;
 	}
 	const authStorage = discoveredAuthStorage.value;
-	if (inheritedModel)
-		authStorage.requirePersistedCredentials(inheritedModel.provider, options.inheritedContext?.credentialRowId);
 	const startupCredentialDisabledEvents = startupCredentialDisabledEventsByAuthStorage.get(authStorage) ?? [];
 	startupCredentialDisabledEventsByAuthStorage.delete(authStorage);
 	const preserveCredentialDisabledEventsForRetry = (): void => {
@@ -2170,6 +2110,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	// probe credentials. Embedder handlers disable AuthStorage's no-listener
 	// buffer, so the SDK listener must already be present before any startup probe.
 	try {
+		if (inheritedModel)
+			authStorage.requirePersistedCredentials(inheritedModel.provider, options.inheritedContext?.credentialRowId);
 		unsubscribeCredentialDisabled = authStorage.onCredentialDisabled(event => {
 			if (credentialDisabledTarget) {
 				void credentialDisabledTarget.emitCredentialDisabled(event);
@@ -2178,15 +2120,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			}
 		});
 	} catch (error) {
-		const settingsAfterSubscriptionFailure = await settingsOutcome;
-		if (!settingsAfterSubscriptionFailure.ok)
+		const settingsAfterCredentialFailure = await settingsOutcome;
+		if (!settingsAfterCredentialFailure.ok)
 			return await failInitialSetup(
 				new AggregateError(
-					[error, settingsAfterSubscriptionFailure.error],
-					"Credential listener registration and scoped settings initialization both failed.",
+					[error, settingsAfterCredentialFailure.error],
+					"Credential setup and scoped settings initialization both failed.",
 				),
 			);
-		return await failInitialSetup(error, settingsAfterSubscriptionFailure.value);
+		return await failInitialSetup(error, settingsAfterCredentialFailure.value);
 	}
 	const settingsResult = await settingsOutcome;
 	if (!settingsResult.ok) return await failInitialSetup(settingsResult.error);
@@ -2204,6 +2146,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	const startupAuthConfig = startupAuthConfigResult.value;
 	let modelRegistry: ModelRegistry;
 	try {
+		// A snapshot of connected servers cannot cover a late registration or a child catalog update.
+		if (
+			requireProjectMcpOptIn &&
+			nativeProjectMcpAutoload(settings, suppliedSessionManager?.isFilesystemConfined() === true, true)
+				.excludeProjectScope &&
+			[suppliedMcpManager, parentMcpManager].some(manager => manager && !manager.excludesProjectScope())
+		) {
+			throw new Error("Supplied MCP managers must exclude project scope without global project MCP consent");
+		}
 		modelRegistry =
 			options.modelRegistry ??
 			new ModelRegistry(authStorage, path.join(agentDir, "models.yml"), settings, { agentDir });
@@ -2220,7 +2171,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	let parentCapabilityGrant: ParentCapabilityGrant | undefined;
 	let releaseExtensionResources: (() => Promise<void>) | undefined;
 	let processCwdClaimed = false;
-	let hasRegistered = false;
 	let asyncJobManager: AsyncJobManager | undefined;
 	let asyncJobManagerOwned = false;
 	let asyncJobManagerAdmitted = false;
@@ -2252,8 +2202,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		cleanupOwnedMcpManagerOwner = owned;
 		return cleanup;
 	};
-	const agentRegistry = options.agentRegistry ?? AgentRegistry.global();
-	const resolvedAgentId = options.agentId ?? options.parentTaskPrefix ?? MAIN_AGENT_ID;
+	const { registry: agentRegistry, id: resolvedAgentId } = registration;
 	const resolvedAgentDisplayName = options.agentDisplayName ?? (isCanonicalSubSession ? "sub" : "main");
 	const resolvedAgentRosterLabel = resolveAgentRosterLabel(
 		options.agentRosterLabel,
@@ -2336,6 +2285,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					: undefined;
 		const startupRegistryMutationAuthorized =
 			options.modelRegistry === undefined || options.modelRegistryStartupMutation?.owner === "cli-root";
+		const savedModelProviderMutationAllowed =
+			startupRegistryMutationAuthorized || options.refreshSavedModelProviders === true;
 		const startupCredentialSelector =
 			startupModelReference &&
 			options.credentialSelector &&
@@ -2522,6 +2473,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			sessionFile,
 		);
 		const credentialSessionId = options.credentialSessionId ?? providerSessionId;
+		// AuthStorage trims lease keys but looks up credentials by the original ID.
+		// Check the final scope, which can also come from a reopened transcript.
+		if (!credentialSessionId || credentialSessionId.trim() !== credentialSessionId)
+			throw new Error("Credential scope must be non-empty and have no surrounding whitespace");
 		credentialScopeId = credentialSessionId;
 
 		const scopeAlreadyLeased = authStorage.hasCredentialScopeLease(credentialSessionId);
@@ -2618,14 +2573,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				return false;
 			}
 			const key = await modelRegistry
-				.getApiKey(candidate, credentialSessionId, { credentialSelector })
+				.getApiKey(candidate, credentialSessionId, { credentialSelector, applyAuthHeaders: false })
 				.catch(error => {
 					if (isCredentialPinBlocking(candidate.provider)) return undefined;
 					if (credentialSelector) {
 						logger.debug("Credential selector did not match model availability candidate", {
-							provider: candidate.provider,
-							model: candidate.id,
-							error: error instanceof Error ? error.message : String(error),
+							provider: sanitizeProviderForLog(candidate.provider),
 						});
 						return undefined;
 					}
@@ -2663,7 +2616,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		);
 		const existingBranch = logger.time("getSessionBranch", () => sessionManager.getBranch());
 		const hasExistingSession = existingBranch.length > 0;
-		const hasThinkingEntry = existingBranch.some(entry => entry.type === "thinking_level_change");
+		const hasThinkingEntry = hasEffectiveThinkingLevelChange(existingBranch);
 		const hasServiceTierEntry = existingBranch.some(entry => entry.type === "service_tier_change");
 
 		// Apply inherited model profile ownership marker to subagent sessions when a parent provides one.
@@ -2796,16 +2749,68 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				}
 			}
 		}
-		if (options.credentialSelector?.provider) {
-			applyCredentialSelector(
-				credentialSessionId,
-				options.credentialSelector.provider,
-				options.credentialSelector.selector,
-			);
-		} else if (startupPinSelectsOAuth && startupPinTarget) {
-			// An unqualified OAuth pin takes the explicit model's provider. Install it
-			// before any startup discovery below so no other account answers first.
-			applyCredentialSelector(credentialSessionId, startupPinTarget.provider, startupPinTarget.selector);
+		// Replay may have overwritten the explicit selection, including an unqualified
+		// pin whose provider comes from a concrete model. Restore it before discovery.
+		const pinProvider =
+			options.credentialSelector?.provider ??
+			options.model?.provider ??
+			(startupPinSelectsOAuth ? startupPinTarget?.provider : undefined);
+		if (options.credentialSelector && pinProvider)
+			applyCredentialSelector(credentialSessionId, pinProvider, options.credentialSelector.selector);
+		let deferredModelProviders: Set<string> | undefined;
+		if (options.embeddedModelSelectors && (!options.credentialSelector || pinProvider)) {
+			// A targetless cache reload must not renew every configured OAuth account.
+			const target = pinProvider ?? startupModelReference?.provider ?? preferredCredentialProvider;
+			const defaultSelector = normalizeModelSelectorValue(settings.getModelRole("default"))[0];
+			const defaultProvider = defaultSelector && parseModelString(defaultSelector)?.provider;
+			const startupProvider = target ?? defaultProvider;
+			if (
+				startupProvider &&
+				(target || authStorage.resolveEffectiveCredentialSelector(startupProvider, credentialSessionId))
+			) {
+				await modelRegistry.refreshProvider(startupProvider, "offline", credentialSessionId);
+			} else
+				await modelRegistry.refresh("offline", credentialSessionId, undefined, undefined, { refreshOAuth: false });
+			// An explicit OAuth pattern is resolved by the pinned-account path below.
+			// A literal selector must pass stored-cache admission, not trigger a fetch.
+			let selectors = options.embeddedModelSelectors;
+			if (options.credentialSelector && (options.model || options.modelPattern)) {
+				selectors = selectors.filter(selector => {
+					const provider = parseModelString(selector)?.provider.toLowerCase();
+					if (!provider || provider !== target?.toLowerCase()) return true;
+					// A cached startup model says nothing about other roles on that account.
+					// Keep the provider eligible for scoped lookup when a role is actually used.
+					deferredModelProviders ??= new Set();
+					deferredModelProviders.add(provider);
+					return false;
+				});
+			} else if (!options.model && options.modelPattern && startupModelReference) {
+				selectors = [options.modelPattern, ...selectors];
+			}
+			try {
+				// Configured roles and fallbacks still need their catalogs, but must not rotate unrelated tokens.
+				await refreshMissingQualifiedModelProviders(
+					selectors,
+					{
+						getAvailable: id => modelRegistry.getAvailable(id),
+						getRefreshableProviders: () => modelRegistry.getRefreshableProviders(),
+						refreshProvider: (provider, strategy, id) => {
+							if (provider.toLowerCase() === startupProvider?.toLowerCase()) {
+								return modelRegistry.refreshProvider(provider, strategy, id);
+							}
+							if (authStorage.hasOAuth(provider) || authStorage.hasSessionCredentialAuto(provider, id)) {
+								deferredModelProviders ??= new Set();
+								deferredModelProviders.add(provider.toLowerCase());
+							}
+							return modelRegistry.refreshProvider(provider, strategy, id, { refreshOAuth: false });
+						},
+					},
+					credentialSessionId,
+				);
+			} catch {
+				// Resolution below remains authoritative; never retry through a different account.
+				logger.debug("Workspace model discovery failed");
+			}
 		}
 		if (!options.modelRegistry && !attemptedStartupCacheAdmission) {
 			// Match the CLI's awaited startup discovery: the background refresh below
@@ -2826,7 +2831,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (
 			startupPinSelectsOAuth &&
 			startupPinTarget &&
-			startupRegistryMutationAuthorized &&
+			(startupRegistryMutationAuthorized || options.embeddedModelSelectors !== undefined) &&
 			!modelRegistry.find(startupPinTarget.provider, startupPinTarget.modelId, credentialSessionId)
 		) {
 			// The CLI skips its unscoped startup discovery under --credential so another
@@ -2836,11 +2841,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// expired access token is refreshed here, exactly as the first request
 			// would, instead of leaving the target undiscovered and rejected.
 			try {
-				await modelRegistry.getApiKeyForProvider(startupPinTarget.provider, credentialSessionId);
-			} catch (error) {
+				await modelRegistry.getApiKeyForProvider(startupPinTarget.provider, credentialSessionId, undefined, {
+					applyAuthHeaders: false,
+				});
+			} catch {
+				// Lookup errors can contain the original account selector.
 				logger.debug("Pinned startup credential did not resolve before model discovery", {
-					provider: startupPinTarget.provider,
-					error: error instanceof Error ? error.message : String(error),
+					provider: sanitizeProviderForLog(startupPinTarget.provider),
 				});
 			}
 			await refreshMissingQualifiedModelProviders(
@@ -2853,6 +2860,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const hasExplicitModel = options.model !== undefined || options.modelPattern !== undefined;
 		const resumeModelBehavior = settings.get("session.resumeModelBehavior");
 		const persistedDefaultChain = existingSession.configuredModelChains.default;
+		// Commit generation the pre-extension model resolution started under. Capture it before the
+		// catalog snapshot below: a provider commit queued while the catalog is read or extensions load
+		// moves the configuration beneath the selection, so a fallback picked afterwards was never
+		// selected against the configuration this startup began with.
+		const preExtensionCommitGeneration = modelRegistry.savedModelCommitGeneration;
+		const pendingAtBaseline = modelRegistry.hasPendingSavedModelCommit();
 		const settingsDefaultEntries = normalizeModelSelectorValue(settings.getModelRole("default"));
 		const roleWrites = settings.getGlobal("modelProfile.roleWrites");
 		const materializationReceiptDigest = readDurableModelProfileMaterializationReceipt(roleWrites);
@@ -2862,7 +2875,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				: undefined;
 		const interruptedMaterialization = isInterruptedModelProfileMaterialization({
 			sessionId: sessionManager.getSessionId(),
-			transcriptIdentity: sessionManager.getModelProfileMaterializationTranscriptIdentity(),
+			transcriptIdentity: modelProfileMaterializationTranscriptIdentity(sessionManager.getSessionFile()),
+			legacyTranscriptIdentity: sessionManager.getModelProfileMaterializationTranscriptIdentity(),
 			persistedChain: persistedDefaultChain,
 			persistedChainEntryId,
 			ownership: materializationReceiptDigest !== undefined ? readDurableModelProfileOwnership(settings) : undefined,
@@ -2879,6 +2893,14 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						: existingSession.models.default
 							? [existingSession.models.default]
 							: [];
+		// Only this startup path restores a saved chain (reserved or not). Explicit models skip the
+		// lookup and a fresh session has no chain, so the pre-extension generation is not their baseline.
+		const restoresSavedChain = !hasExplicitModel && hasExistingSession && defaultModelEntries.length > 0;
+		// Queue admission, not reload completion, increments the generation. A failed or
+		// in-flight commit can therefore already belong to the baseline captured above.
+		const sharedRestore = restoresSavedChain && !savedModelProviderMutationAllowed;
+		if (sharedRestore && modelRegistry.savedModelCommitGeneration === preExtensionCommitGeneration)
+			await modelRegistry.waitForSavedModelCommit();
 		// An opt-in resume holds a registry reservation from saved-model cleanup through
 		// selection, so another context's refresh cannot republish its rows in between.
 		// Extension loading runs unreserved; late recovery reserves and cleans again.
@@ -2893,14 +2915,45 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// A selecting restore acquired across a commit reload or restarted after one: the reload or the
 		// first attempt may have cached a previous endpoint's rows, which cleanup and discovery skip.
 		// Cleared only by an exact rebind with current-endpoint evidence.
-		let selectionInterrupted = false;
+		// A process can die after the atomic rename but before the registry publishes the reload.
+		// Only the exact on-disk generation carries that interruption into a fresh registry.
+		const restoreConfig = restoresSavedChain && !pendingAtBaseline ? modelRegistry.getModelsConfigPath() : undefined;
+		const restoreFileGeneration = providerConfigGeneration(restoreConfig);
+		const markerWasPending = providerReloadPending(restoreConfig);
+		let recoveryCurrent: (() => boolean) | undefined;
+		// CLI background discovery starts only after creation succeeds. Recover before taking
+		// a restore reservation; a live writer or a replacement marker still blocks fallback.
+		if (
+			markerWasPending &&
+			restoreConfig &&
+			!options.preferredCredentialSelector &&
+			options.modelRegistryStartupMutation?.owner === "cli-root" &&
+			!options.credentialSelector &&
+			!options.embeddedModelSelectors &&
+			!savedModelCommitPending()
+		) {
+			await modelRegistry.refresh("online-if-uncached", credentialSessionId, undefined, undefined, {
+				recoveryProviders: new Set(
+					defaultModelEntries.map(entry => {
+						// The reload itself can change role bindings before selection.
+						if (entry.startsWith("pi/")) return "*";
+						// Globs and route suffixes can also match a raw ID under another provider.
+						// Only a plain, qualified literal proves a failed gateway is unrelated.
+						return /^([a-z0-9._-]+)\/[a-z0-9._-]+$/i.exec(entry)?.[1].toLowerCase() ?? "*";
+					}),
+				),
+				onRecovered: current => {
+					recoveryCurrent = current;
+				},
+			});
+		}
+		const markerUnresolved = (): boolean => markerWasPending && recoveryCurrent?.() !== true;
+		let selectionInterrupted = sharedRestore && pendingAtBaseline;
 		// Selector that produced the restored saved-chain model, so a commit-interrupted restore can
 		// validate the model under that entry's semantics (concrete id, fallback entry, or glob).
 		let restoredSavedSelector: string | undefined;
-		// Allowed catalog the restored selector was resolved against. A late restore can select from
-		// models registered by startup extensions that were absent from the initial snapshot.
-		let restoredSavedAllowedModels: Model<Api>[] | undefined;
 		const restoreSavedModelProviders = async (selectors: readonly string[], discover: boolean): Promise<boolean> => {
+			if (!savedModelProviderMutationAllowed) return true;
 			const providers = new Set(selectors.map(entry => parseModelString(entry)?.provider));
 			for (const provider of providers) {
 				if (!provider) continue;
@@ -2930,6 +2983,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			discover = false,
 			selecting = false,
 		): Promise<void> => {
+			if (!savedModelProviderMutationAllowed) return;
 			for (;;) {
 				// Acquisition waits for pending commit reloads and rejects if the latest one failed. A commit
 				// reload pending at or landing during acquisition may republish an old endpoint's cached rows.
@@ -2946,9 +3000,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			}
 			revalidateOnLateRestore = true;
 		};
-		const commitSinceSelection = (): boolean =>
-			selectedCommitGeneration !== undefined &&
-			modelRegistry.savedModelCommitGeneration !== selectedCommitGeneration;
+		const commitSinceSelection = (): boolean => {
+			const baseline = selectedCommitGeneration ?? (restoresSavedChain ? preExtensionCommitGeneration : undefined);
+			return baseline !== undefined && modelRegistry.savedModelCommitGeneration !== baseline;
+		};
 		const savedModelCommitChanged = (): boolean => selectionInterrupted || commitSinceSelection();
 		const endSavedModelRestore = (): void => {
 			releaseSavedModelRestore?.();
@@ -2963,7 +3018,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			return [...selectors, fallback];
 		};
 		if (
-			(startupRegistryMutationAuthorized || options.refreshSavedModelProviders === true) &&
+			savedModelProviderMutationAllowed &&
 			(!options.credentialSelector || options.credentialSelector.provider) &&
 			!hasExplicitModel &&
 			hasExistingSession &&
@@ -2992,6 +3047,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const settingsProfileAliasIntent: { aliasIntent: "preset-equivalent" } | undefined = inheritedProfileOwnsDefault
 			? { aliasIntent: "preset-equivalent" }
 			: undefined;
+		// Capture before catalog reads, not when a fallback is finally assigned after async work.
+		const captureFallbackListings = () => (sharedRestore ? modelRegistry.captureSavedModelListings() : undefined);
+		const settingsListings = captureFallbackListings();
+		let fallbackListingsCurrent: ((provider: string) => boolean) | undefined;
 		const allowedModels = await logger.time("resolveAllowedModels", () =>
 			resolveAllowedModels(modelRegistry, settings, modelMatchPreferences, credentialSessionId),
 		);
@@ -3007,6 +3066,14 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		);
 		const configuredDefaultPatterns = normalizeModelSelectorValue(settings.getModelRole("default"));
 		let model = options.model;
+		let modelFromSavedChain = false;
+		// Commit generation at which `model` was chosen. A commit between restore acquisition and
+		// this selection means an out-of-chain fallback was picked under a moved configuration.
+		let modelSelectedCommitGeneration: number | undefined =
+			model !== undefined ? modelRegistry.savedModelCommitGeneration : undefined;
+		// The API of the selected model, preserved even when late recovery re-resolves the same
+		// provider/id under a changed provider configuration; the final rebind must match it.
+		let modelSelectedApi: Api | undefined = model?.api;
 		let modelFallbackMessage: string | undefined;
 		if (!hasExplicitModel && configuredDefaultPatterns.length > 0 && !defaultRoleSpec.model) {
 			modelFallbackMessage = `Model ${configuredDefaultPatterns.join(" -> ")} not found`;
@@ -3059,6 +3126,16 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		let savedDefaultModelProvider: string | undefined;
 		let deferredMissingSessionRecovery = false;
 		let retainedRecoveryBindingsAfterLateRestore = false;
+		// Provider/id the provisional preset recovery selected before extension loading, and the commit
+		// generation it was chosen at. Late recovery resolving the same model did not choose it after a
+		// commit, so it keeps the earlier selection generation and exact-rebinds through the final guard
+		// instead of failing closed.
+		let provisionalRecoveryModel: { provider: string; id: string; api: Api } | undefined;
+		let provisionalRecoveryCommitGeneration: number | undefined;
+		// Late recovery accepted a fallback other than the provisional one after a commit landed. It was
+		// not selected before the configuration moved, so the final guard fails closed instead of
+		// admitting a model the saved transcript never named.
+		let postCommitFallbackSelected = false;
 		let recoveredSessionDefault:
 			| {
 					entries: string[];
@@ -3076,13 +3153,65 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					skips: Array<{ selector: string; reason: string }>;
 			  }
 			| undefined;
-		// If session has data, restore its configured default chain rather than the
-		// scalar runtime model, which may be a stale fallback from the prior run.
-		if (!hasExplicitModel && !model && hasExistingSession && defaultModelEntries.length > 0) {
-			await logger.time("restoreSessionModel", async () => {
-				const restoredDefaultResolution = await resolveModelChainWithAuth(
+		// Bind profile recovery's commit generation to the exact catalog snapshot it selects from,
+		// after asynchronous credential preflight, instead of an earlier preflight-start generation.
+		const resolveMissingSessionModelRecoveryWithSnapshot = async (
+			options: Omit<Parameters<typeof resolveMissingSessionModelRecovery>[0], "modelRegistry">,
+		): Promise<{
+			recovery: Awaited<ReturnType<typeof resolveMissingSessionModelRecovery>>;
+			commitGeneration: number;
+			listings: ((provider: string) => boolean) | undefined;
+		}> => {
+			const listings = captureFallbackListings();
+			let snapshotGeneration: number | undefined;
+			const snapshotRegistry = new Proxy(modelRegistry, {
+				get(target, property) {
+					if (property === "getAvailable") {
+						return (...args: Parameters<ModelRegistry["getAvailable"]>) => {
+							const generation = target.savedModelCommitGeneration;
+							const models = target.getAvailable(...args);
+							if (snapshotGeneration === undefined) snapshotGeneration = generation;
+							return models;
+						};
+					}
+					const value = Reflect.get(target, property, target);
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			}) as ModelRegistry;
+			const fallbackGeneration = modelRegistry.savedModelCommitGeneration;
+			const recovery = await resolveMissingSessionModelRecovery({ ...options, modelRegistry: snapshotRegistry });
+			return { recovery, commitGeneration: snapshotGeneration ?? fallbackGeneration, listings };
+		};
+		const chainProviders = (selectors: readonly string[], ...providers: string[]): string[] => {
+			const result = new Set(providers);
+			for (const selector of restoreDiscoverySelectors(selectors)) {
+				const provider = parseModelString(selector)?.provider;
+				if (provider) result.add(provider);
+			}
+			return [...result];
+		};
+		const savedProviders = sharedRestore ? chainProviders(defaultModelEntries) : [];
+		let savedListingsCurrent: (() => boolean) | undefined;
+		const resolveSavedDefault = async (initialAllowed?: Model<Api>[]) => {
+			for (let attempt = 0; attempt < 3; attempt++) {
+				// The first available entry cannot tell us which earlier providers are still listing.
+				const current = sharedRestore
+					? await modelRegistry.waitForSavedModelListings(...savedProviders)
+					: undefined;
+				if (current && !current()) continue;
+				const generation = modelRegistry.savedModelCommitGeneration;
+				let allowed = interruptedMaterialization ? initialAllowed : undefined;
+				if (interruptedMaterialization && !allowed) {
+					allowed = await resolveAllowedModels(
+						modelRegistry,
+						settings,
+						modelMatchPreferences,
+						credentialSessionId,
+					);
+				}
+				const resolution = await resolveModelChainWithAuth(
 					savedHeadPinBlocked() ? defaultModelEntries.slice(0, 1) : defaultModelEntries,
-					interruptedMaterialization ? allowedModelChainRegistry(modelRegistry, allowedModels) : modelRegistry,
+					allowed ? allowedModelChainRegistry(modelRegistry, allowed) : modelRegistry,
 					settings,
 					credentialSessionId,
 					{
@@ -3093,6 +3222,32 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						...(persistedProfileOwnsDefault ? { aliasIntent: "preset-equivalent" as const } : {}),
 					},
 				);
+				// An alias or unqualified selector can resolve outside the parsed provider set.
+				// Repeat with the actual provider fenced before reading its catalog.
+				const actualProvider = resolution.model?.provider;
+				if (
+					current &&
+					actualProvider &&
+					!savedProviders.some(id => id.toLowerCase() === actualProvider.toLowerCase())
+				) {
+					savedProviders.push(actualProvider);
+					continue;
+				}
+				if (current && !current()) continue;
+				return { resolution, generation, current };
+			}
+			throw new Error("Model listings repeatedly changed while resolving the saved model.");
+		};
+		// If session has data, restore its configured default chain rather than the
+		// scalar runtime model, which may be a stale fallback from the prior run.
+		if (!hasExplicitModel && !model && hasExistingSession && defaultModelEntries.length > 0) {
+			await logger.time("restoreSessionModel", async () => {
+				const {
+					resolution: restoredDefaultResolution,
+					generation: restoredDefaultCommitGeneration,
+					current,
+				} = await resolveSavedDefault(sharedRestore ? undefined : allowedModels);
+				savedListingsCurrent = current;
 				markUnavailableSavedSelectors(restoredDefaultResolution.skips);
 				if (savedHeadPinBlocked()) {
 					restoredDefaultResolution.model = undefined;
@@ -3102,7 +3257,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				}
 				model = restoredDefaultResolution.model;
 				restoredSavedSelector = model ? defaultModelEntries[restoredDefaultResolution.activeIndex] : undefined;
-				restoredSavedAllowedModels = model && interruptedMaterialization ? allowedModels : undefined;
+				modelFromSavedChain = model !== undefined;
+				modelSelectedCommitGeneration = model === undefined ? undefined : restoredDefaultCommitGeneration;
+				modelSelectedApi = model?.api;
 				// Track if the model was successfully resolved before preference filtering
 				const savedModelWasResolved = !!model;
 				savedDefaultCredentialUnavailable =
@@ -3118,7 +3275,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				if (model && preferredCredentialProvider && model.provider !== preferredCredentialProvider) {
 					model = undefined;
 					restoredSavedSelector = undefined;
-					restoredSavedAllowedModels = undefined;
+					modelFromSavedChain = false;
+					modelSelectedCommitGeneration = undefined;
+					modelSelectedApi = undefined;
 				}
 				if (model && interruptedMaterialization) {
 					recoveredMaterializationDefaultChain = {
@@ -3130,8 +3289,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				savedDefaultWasUnresolved = !model;
 				if (!model && resumeModelBehavior !== "useCurrentDefault") {
 					try {
-						const recovery = await resolveMissingSessionModelRecovery({
-							modelRegistry,
+						const {
+							recovery,
+							commitGeneration: recoveryCommitGeneration,
+							listings,
+						} = await resolveMissingSessionModelRecoveryWithSnapshot({
 							settings,
 							defaultEntries: defaultModelEntries,
 							skips: restoredDefaultResolution.skips,
@@ -3147,7 +3309,16 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						) {
 							model = recovery.model;
 							restoredSavedSelector = undefined;
-							restoredSavedAllowedModels = undefined;
+							modelFromSavedChain = false;
+							fallbackListingsCurrent = listings;
+							modelSelectedCommitGeneration = recoveryCommitGeneration;
+							modelSelectedApi = recovery.model.api;
+							provisionalRecoveryModel = {
+								provider: recovery.model.provider,
+								id: recovery.model.id,
+								api: recovery.model.api,
+							};
+							provisionalRecoveryCommitGeneration = recoveryCommitGeneration;
 							recoveredSessionDefault = recovery;
 							startupActiveModelProfile = undefined;
 							modelFallbackMessage =
@@ -3197,6 +3368,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				(!preferredCredentialProvider || resolved.model.provider === preferredCredentialProvider)
 			) {
 				model = resolved.model;
+				modelSelectedApi = resolved.model.api;
 				recoveredMaterializationDefaultChain = {
 					entries: [...settingsDefaultEntries],
 					activeIndex: resolved.activeIndex,
@@ -3234,8 +3406,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				// defaultRoleSpec.model already comes from modelRegistry.getAvailable(),
 				// so re-validating auth here just repeats the expensive lookup path.
 				model = settingsDefaultModel;
+				fallbackListingsCurrent = settingsListings;
 				restoredSavedSelector = undefined;
-				restoredSavedAllowedModels = undefined;
+				modelFromSavedChain = false;
+				modelSelectedCommitGeneration = modelRegistry.savedModelCommitGeneration;
+				modelSelectedApi = model.api;
 			});
 		}
 
@@ -3273,8 +3448,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			thinkingLevel = settings.get("defaultThinkingLevel");
 		}
 
-		if (thinkingLevel === undefined && model?.thinking?.defaultLevel !== undefined) {
-			thinkingLevel = model.thinking.defaultLevel;
+		if (thinkingLevel === undefined) {
+			thinkingLevel = getModelDefaultThinkingLevel(model);
 		}
 
 		if (thinkingLevel === undefined) {
@@ -3537,7 +3712,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			if (model) return formatModelString(model);
 			return undefined;
 		};
-		let mcpManager: MCPManager | undefined = options.mcpManager;
+		let mcpManager: MCPManager | undefined = suppliedMcpManager;
 		let ownsMcpManager = false;
 		let ownedMcpToolCache: MCPToolCache | null | undefined;
 		const getOwnedMcpToolCache = async (): Promise<MCPToolCache | null> => {
@@ -3609,7 +3784,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		};
 		const rebindCwdCapturingAuthority = async (to: string): Promise<void> => {
 			if (!session) return;
-			if (options.mcpManager && !ownsMcpManager) {
+			if (suppliedMcpManager && !ownsMcpManager) {
 				throw new Error(
 					"Cannot rescope a session with caller-owned MCP authority; recreate the session at the target cwd.",
 				);
@@ -3645,7 +3820,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					});
 				}
 			}
-			if (!options.mcpManager && explicitMcpConfigPath === undefined) {
+			if (!suppliedMcpManager && explicitMcpConfigPath === undefined) {
 				const previousManager = mcpManager;
 				if (previousManager) await previousManager.disconnectAll().catch(() => {});
 				pluginMcpToolNames.length = 0;
@@ -3657,7 +3832,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				publishOwnedMcpTools = false;
 				let nextManager: MCPManager | undefined;
 				const confinedMcp = session.sessionManager.isFilesystemConfined();
-				const projectMcp = nativeProjectMcpAutoload(settings, confinedMcp);
+				const projectMcp = nativeProjectMcpAutoload(settings, confinedMcp, requireProjectMcpOptIn);
 				try {
 					// `--no-mcp` covers the whole session: a rescope must not autoload the
 					// target's conventional configs after startup skipped them.
@@ -3667,6 +3842,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							: await loadAllMCPConfigs(to, {
 									agentDir,
 									enableProjectConfig: projectMcp.enableProjectConfig,
+									excludeProjectScope: projectMcp.excludeProjectScope,
 									autoloadOnly: true,
 									nativeOnly: true,
 									settings,
@@ -3674,7 +3850,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 								});
 					omitUnapprovedProjectStdio(loaded.configs, loaded.sources, projectMcp.allowProjectStdio);
 					const { configs: pluginConfigs } = loadInstalledPlugins
-						? await buildPluginMcpConfigs({ cwd: to, includeProject: includeProjectPlugins })
+						? await buildPluginMcpConfigs({
+								cwd: to,
+								includeProject: includeProjectPlugins,
+								excludeProjectScope: !projectMcp.enableProjectConfig || projectMcp.excludeProjectScope,
+							})
 						: { configs: {} };
 					const pluginNames = new Set(Object.keys(pluginConfigs));
 					const mergedConfigs = { ...loaded.configs, ...pluginConfigs };
@@ -3683,7 +3863,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						...Object.fromEntries(
 							Object.keys(pluginConfigs).map(name => [
 								name,
-								{ provider: "gjc-plugins", providerName: "GJC plugin bundle", level: "project" as const },
+								{
+									provider: "gjc-plugins",
+									providerName: "GJC plugin bundle",
+									level: projectMcp.excludeProjectScope ? "user" : "project",
+								},
 							]),
 						),
 					};
@@ -3703,6 +3887,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 								sharedPoolIdleMs: settings.get("mcp.sharedPoolIdleMs"),
 								toolCacheServerNames: conventionalCacheServerNames,
 								allowUntrustedProjectStdio: projectMcp.allowProjectStdio,
+								enableProjectConfig: projectMcp.enableProjectConfig,
+								excludeProjectScope: projectMcp.excludeProjectScope,
 								confined: confinedMcp,
 							},
 						);
@@ -3855,6 +4041,61 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// Create or inherit the session-global task concurrency pool
 		const taskPool = options.parentTaskPool ?? new SessionTaskPool(settings);
 
+		// Recover only pre-compaction attachments on this leaf. Do not materialize old
+		// tool results, collect sibling IDs, or move a newer video into an earlier turn.
+		const compactedEntries = () => {
+			const branch = session.sessionManager.getActivePathEntriesCanonical();
+			const end = branch.findLastIndex(entry => entry.type === "compaction");
+			return end < 0 ? [] : branch.slice(0, end);
+		};
+		const compactedVideos = () =>
+			compactedEntries().flatMap(entry => (entry.type === "message" ? attachedVideos(entry.message) : []));
+
+		// Restore only missing compacted videos, newest-first and within the same replay window
+		// as Codex preview projection. Retained IDs are skipped before any external blob load;
+		// older previews outside the window keep video_id text so video_read can still resolve them.
+		const CODEX_COMPACTED_PREVIEW_OMITTED =
+			"Preview omitted from the replay window. Request a short interval with video_read.";
+		const missingCompactedVideos = (retained: Set<string>, replay: CodexVideoReplayWindow | undefined) => {
+			const missing: VideoReferenceContent[] = [];
+			const entries = compactedEntries();
+			if (replay) entries.reverse();
+			for (const entry of entries) {
+				if (entry.type !== "message") continue;
+				let restoredRefs: VideoReferenceContent[] | undefined;
+				for (const ref of attachedVideos(entry.message)) {
+					const preview = ref.codexPreview;
+					if ((preview !== undefined) !== !!replay || retained.has(ref.videoId)) continue;
+					retained.add(ref.videoId);
+					if (typeof preview !== "object") {
+						missing.push(ref);
+						continue;
+					}
+					if (replay?.canLoad(preview?.frames?.length)) {
+						if (!restoredRefs) {
+							const entryWithMedia = session.sessionManager.getEntry(entry.id);
+							restoredRefs = entryWithMedia?.type === "message" ? attachedVideos(entryWithMedia.message) : [];
+						}
+						const restored = restoredRefs.find(candidate => candidate.videoId === ref.videoId);
+						if (
+							restored?.codexPreview &&
+							typeof restored.codexPreview === "object" &&
+							replay.consume(restored.codexPreview.frames)
+						) {
+							missing.push(restored);
+							continue;
+						}
+					}
+					missing.push({ ...ref, codexPreview: CODEX_COMPACTED_PREVIEW_OMITTED });
+				}
+			}
+			return missing;
+		};
+
+		const hostedChildModelsPath =
+			options.inheritedContext && typeof modelRegistry.getModelsConfigPath === "function"
+				? modelRegistry.getModelsConfigPath()
+				: undefined;
 		const toolSession: ToolSession = {
 			get cwd() {
 				return sessionManager.getCwd();
@@ -3878,7 +4119,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			skipPythonPreflight: options.skipPythonPreflight,
 			enableMcpAutoload: options.enableMcpAutoload,
 			mcpCatalogSourceAvailable,
-			credentialBoundary: options.inheritedContext ? createHostedChildCredentialBoundary(agentDir) : undefined,
+			credentialBoundary: options.inheritedContext
+				? createHostedChildCredentialBoundary(agentDir, {
+						cwd,
+						...(hostedChildModelsPath ? { modelsPaths: [hostedChildModelsPath] } : {}),
+					})
+				: undefined,
 			// Getters, not snapshots: subagents launched after a rescope inherit the
 			// CURRENT cwd's context files, skills, and tree rather than the launch
 			// root's, which would otherwise pair the new cwd with retired instructions.
@@ -3916,7 +4162,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			...(!isCanonicalSubSession &&
 			!options.bashRestrictionProfile &&
 			(options.bashAllowedPrefixes ?? []).length === 0 &&
-			!options.mcpManager &&
+			!suppliedMcpManager &&
 			explicitMcpConfigPath === undefined &&
 			options.workspaceTree === undefined &&
 			// SessionManager.moveTo refuses a confined session (CONFINED_SESSION_MOVE_ERROR).
@@ -3930,7 +4176,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 										"This session has already been rescoped; only one agent-invoked move is allowed per session.",
 									);
 								}
-								if (options.mcpManager && !ownsMcpManager) {
+								if (suppliedMcpManager && !ownsMcpManager) {
 									throw new Error(
 										"Cannot rescope a session with caller-owned MCP authority; recreate the session at the target cwd.",
 									);
@@ -4233,7 +4479,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				Promise.resolve(session?.requestForegroundBashBackground(reason, adapter) ?? false),
 
 			getCredentialSessionId: () => session?.credentialSessionId ?? credentialSessionId,
-			getMcpManager: () => mcpManager ?? options.inheritedMcpManager,
+			getMcpManager: () => mcpManager ?? parentMcpManager,
 			isManagedSessionDestination: () => sessionManager.isManagedDestination(),
 			getActiveSkillState: () => session?.getActiveSkillState(),
 			getActiveSkillPhase: () => session?.getActiveSkillPhase(),
@@ -4258,6 +4504,24 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			skipIgnoreFiles: options.skipIgnoreFiles,
 			goalToolAllowedOps: options.goalToolAllowedOps,
 			discoverableToolAllowedNames: options.discoverableToolAllowedNames,
+			canReadAudio: () => session?.canReadAudio() === true,
+			canReadVideo: () => session?.canReadVideo() === true,
+			useCodexVideoFrames: () => modelSupportsCodexVideoFrames(session?.model),
+			getVideoMessages: () => {
+				if (
+					!modelSupportsVideoAttachments(session?.model) ||
+					session.sessionManager.isFilesystemConfined() ||
+					settings.get("images.blockImages") ||
+					!session.getActiveToolNames().includes("video_read")
+				)
+					return [];
+				const messages = session.messages;
+				if (!messages.some(message => message.role === "compactionSummary")) return messages;
+				const refs = compactedVideos();
+				return refs.length
+					? [...messages, { role: "user", content: [], videoReferences: refs, timestamp: 0 }]
+					: messages;
+			},
 			getToolByName: name => session?.getToolByName(name),
 			getToolForExecution: (name, toolOptions) => session?.getToolForExecution(name, toolOptions),
 			agentRegistry,
@@ -4306,6 +4570,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				return capability.captureArtifactPublication();
 			},
 			getArtifactManager: () => sessionManager.getArtifactManager(),
+			getSnapshotArtifactsDir: () => sessionManager.getSnapshotArtifactsDir(),
 			isArtifactManagerAuthorized: manager => sessionManager.isArtifactManagerAuthorized(manager),
 			adoptArtifactManager: manager => sessionManager.adoptArtifactManager(manager),
 			releaseArtifactManager: manager => sessionManager.releaseArtifactManager(manager),
@@ -4364,6 +4629,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				}
 				asyncJobManagerAdmitted = true;
 				priorAsyncJobManager = AsyncJobManager.instance();
+				if (priorAsyncJobManager) recordLiveAsyncJobManagerPredecessors(asyncJobManager, priorAsyncJobManager);
 				AsyncJobManager.setInstance(asyncJobManager);
 			}
 		}
@@ -4406,6 +4672,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// written by `gjc mcp add`; disabled by `--no-mcp`), and plugin-bundle
 		// MCP servers (created below after `customTools` is populated). Existing
 		// caller-supplied managers remain available for legacy in-process callers.
+		const strictToolAllowlist = options.strictToolAllowlist
+			? new Set(options.strictToolAllowlist.map(name => name.toLowerCase()))
+			: undefined;
+		const isStrictToolAllowed = (name: string): boolean =>
+			strictToolAllowlist === undefined || strictToolAllowlist.has(name.toLowerCase());
 		const customTools: CustomTool[] = [];
 		const exactMcpToolNames: string[] = [];
 		const pluginMcpToolNames: string[] = [];
@@ -4732,10 +5003,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			}
 			return result;
 		};
+		// Deferred discovery and the manager enforcing it must use the same consent snapshot.
+		const confinedMcp = sessionManager.isFilesystemConfined();
+		const projectMcp = nativeProjectMcpAutoload(settings, confinedMcp, requireProjectMcpOptIn);
 		const discoverHostedChildMcp = async (gate: InheritedContextGate) => {
 			const identities = gate.authorizedMcpToolIdentities();
 			if (!identities) throw new Error("Inherited MCP authority is not installed.");
-			const projectMcp = nativeProjectMcpAutoload(settings, sessionManager.isFilesystemConfined());
 			let conventionalConfigs: Record<string, MCPServerConfig> = {};
 			let conventionalSources: Record<string, SourceMeta> = {};
 			if (enableMcpAutoload) {
@@ -4743,6 +5016,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					const loaded = await loadAllMCPConfigs(cwd, {
 						agentDir,
 						enableProjectConfig: projectMcp.enableProjectConfig,
+						excludeProjectScope: projectMcp.excludeProjectScope,
+						confined: confinedMcp,
 						autoloadOnly: true,
 						nativeOnly: true,
 						settings,
@@ -4763,7 +5038,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			let pluginConfigs: Record<string, MCPServerConfig> = {};
 			let pluginMcpProvenance: ReadonlyMap<string, GjcPluginMcpServerProvenance> = new Map();
 			try {
-				const pluginResult = await buildPluginMcpConfigs({ cwd });
+				const pluginResult = loadInstalledPlugins
+					? await buildPluginMcpConfigs({
+							cwd,
+							includeProject: includeProjectPlugins,
+							excludeProjectScope: !projectMcp.enableProjectConfig || projectMcp.excludeProjectScope,
+						})
+					: { configs: {}, quarantine: [], serverProvenance: new Map() };
 				pluginConfigs = pluginResult.configs;
 				pluginMcpProvenance = pluginResult.serverProvenance;
 				for (const q of pluginResult.quarantine) {
@@ -4796,7 +5077,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				...Object.fromEntries(
 					Object.keys(pluginConfigs).map(name => [
 						name,
-						{ provider: "gjc-plugins", providerName: "GJC plugin bundle", level: "project" as const },
+						{
+							provider: "gjc-plugins",
+							providerName: "GJC plugin bundle",
+							level: projectMcp.excludeProjectScope ? "user" : "project",
+						},
 					]),
 				),
 			} as Record<string, SourceMeta>;
@@ -4811,7 +5096,28 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						continue;
 					}
 					if (!identities.has(identity)) continue;
-					filteredConfigs[name] = config;
+					let guarded = config;
+					if ("command" in config) {
+						const existingSpawnGuard = config.spawnGuard;
+						guarded = {
+							...config,
+							spawnGuard: async launch => {
+								if (existingSpawnGuard) await existingSpawnGuard(launch);
+								let current: string;
+								try {
+									current = computeMCPImplementationIdentity(name, config);
+								} catch {
+									throw new Error(
+										`MCP server "${name}" launch artifact identity could not be established at spawn.`,
+									);
+								}
+								if (!identities.has(current)) {
+									throw new Error(`MCP server "${name}" launch artifact changed before spawn.`);
+								}
+							},
+						};
+					}
+					filteredConfigs[name] = guarded;
 					const source = sources[name];
 					if (source) filteredSources[name] = source;
 				}
@@ -4873,6 +5179,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// signed inherited context installs the parent-authorized identities.
 			const owned = new MCPManager(cwd, null, {
 				sharedPoolIdleMs: settings.get("mcp.sharedPoolIdleMs"),
+				allowUntrustedProjectStdio: projectMcp.allowProjectStdio,
+				enableProjectConfig: projectMcp.enableProjectConfig,
+				excludeProjectScope: projectMcp.excludeProjectScope,
+				confined: confinedMcp,
 			});
 			owned.setAuthStorage(authStorage);
 			const cleanupOwned = registerOwnedMcpManagerCleanup(owned);
@@ -4899,8 +5209,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// `--mcp-config` exact-file sessions never reach here. The owned manager's
 			// tools are surfaced as always-on custom tools (like plugin MCPs), so an
 			// ordinary session exposes them without needing MCP discovery mode.
-			const confinedMcp = sessionManager.isFilesystemConfined();
-			const projectMcp = nativeProjectMcpAutoload(settings, confinedMcp);
 			let conventionalConfigs: Record<string, MCPServerConfig> = {};
 			let conventionalSources: Record<string, SourceMeta> = {};
 			if (enableMcpAutoload) {
@@ -4910,10 +5218,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						// `gjc mcp add` (user scope) writes; an SDK embedder that runs on
 						// its own agent directory autoloads its own registrations.
 						agentDir,
-						// Non-stdio project MCP stays on unless the user/global layer
-						// sets `mcp.enableProjectConfig` to false. Project files cannot
-						// set that flag. Project stdio also needs it explicitly true.
+						// Project files cannot grant consent. Hosts may require the same
+						// explicit user opt-in for network transports as for stdio.
 						enableProjectConfig: projectMcp.enableProjectConfig,
+						excludeProjectScope: projectMcp.excludeProjectScope,
 						autoloadOnly: true,
 						// Runtime authority is GJC's native `.gjc` config in both scopes;
 						// Claude Code/Codex MCP files are explicit import sources into
@@ -4941,7 +5249,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// Always-on GJC plugin-bundle MCP servers, merged over conventional
 			// servers on name collisions. Top-level sessions own a manager and
 			// connect the validated servers; subagents inherit the parent's manager
-			// via options.mcpManager and never spawn their own (prevents duplicate
+			// via suppliedMcpManager and never spawn their own (prevents duplicate
 			// processes and leaks). Per the plugin product contract, connected MCP
 			// tools are surfaced as always-on tools rather than gated behind MCP
 			// selection.
@@ -4951,7 +5259,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					quarantine,
 					serverProvenance: pluginMcpProvenance,
 				} = loadInstalledPlugins
-					? await buildPluginMcpConfigs({ cwd, includeProject: includeProjectPlugins })
+					? await buildPluginMcpConfigs({
+							cwd,
+							includeProject: includeProjectPlugins,
+							excludeProjectScope: !projectMcp.enableProjectConfig || projectMcp.excludeProjectScope,
+						})
 					: { configs: {}, quarantine: [], serverProvenance: new Map() };
 				for (const q of quarantine) {
 					gjcFindings.add({
@@ -4969,7 +5281,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					isIssuedSessionMcpControlGrant(options.sessionMcpControlGrant) &&
 					options.deferMcpConfigStartup === true &&
 					enableMcpAutoload &&
-					options.mcpManager === undefined &&
+					suppliedMcpManager === undefined &&
 					explicitMcpConfigPath === undefined &&
 					!isCanonicalSubSession &&
 					pluginNames.size === 0;
@@ -4980,7 +5292,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					...Object.fromEntries(
 						Object.keys(configs).map(name => [
 							name,
-							{ provider: "gjc-plugins", providerName: "GJC plugin bundle", level: "project" as const },
+							{
+								provider: "gjc-plugins",
+								providerName: "GJC plugin bundle",
+								level: projectMcp.excludeProjectScope ? "user" : "project",
+							},
 						]),
 					),
 				};
@@ -5005,6 +5321,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							sharedPoolIdleMs: settings.get("mcp.sharedPoolIdleMs"),
 							toolCacheServerNames: conventionalCacheServerNames,
 							allowUntrustedProjectStdio: projectMcp.allowProjectStdio,
+							enableProjectConfig: projectMcp.enableProjectConfig,
+							excludeProjectScope: projectMcp.excludeProjectScope,
 							confined: confinedMcp,
 							...(maxPluginMcpStartupWaitMs === undefined
 								? {}
@@ -5080,17 +5398,22 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		} else if (isCanonicalSubSession) {
 			// Subagents inherit the parent's MCP tools without owning the manager.
 			// They subscribe to catalog changes but never connect or dispose it; the
-			// facade is carried explicitly by the parent scope.
-			const inherited = mcpManager ?? options.inheritedMcpManager;
-			if (inherited) {
+			// facade is carried explicitly by the parent scope. A strict allowlist
+			// without any MCP tool name never subscribes at all.
+			const inherited = mcpManager ?? parentMcpManager;
+			const allowlistPermitsMcp =
+				strictToolAllowlist === undefined || [...strictToolAllowlist].some(name => isMCPToolName(name));
+			if (inherited && allowlistPermitsMcp) {
 				try {
 					inheritedMcpManager = inherited;
 					inheritedMcpToolsUnsubscribe = inherited.subscribeToToolsChanged(tools => {
-						const snapshot = tools.map(tool => tool as CustomTool);
+						const snapshot = (tools as CustomTool[]).filter(tool => isStrictToolAllowed(tool.name));
 						if (inheritedMcpToolsPublisher) inheritedMcpToolsPublisher(snapshot);
 						else pendingInheritedMcpToolsSnapshot = snapshot;
 					});
-					const inheritedTools = inherited.getTools() as CustomTool[];
+					const inheritedTools = (inherited.getTools() as CustomTool[]).filter(tool =>
+						isStrictToolAllowed(tool.name),
+					);
 					inheritedMcpToolsSnapshot = inheritedTools;
 					inheritedMcpManagerToolNames = inheritedTools.map(tool => tool.name);
 					customTools.push(...inheritedTools);
@@ -5111,6 +5434,28 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// Recognized hook conventions are a bounded additional source: their descriptors
 		// normalize before import and then adapt into the authoritative ExtensionRunner.
 		// General extension-module discovery runs further below, before that runner is built.
+		if (strictToolAllowlist) {
+			for (let index = customTools.length - 1; index >= 0; index--) {
+				if (!isStrictToolAllowed(customTools[index].name)) customTools.splice(index, 1);
+			}
+			for (const names of [
+				exactMcpToolNames,
+				pluginMcpToolNames,
+				conventionalMcpToolNames,
+				inheritedMcpManagerToolNames,
+				ownedMcpManagerToolNames,
+			]) {
+				const allowed = names.filter(isStrictToolAllowed);
+				names.splice(0, names.length, ...allowed);
+			}
+			ownedMcpManagerTools = ownedMcpManagerTools.filter(tool => isStrictToolAllowed(tool.name));
+			inheritedMcpToolsSnapshot = inheritedMcpToolsSnapshot.filter(tool => isStrictToolAllowed(tool.name));
+			if (pendingInheritedMcpToolsSnapshot) {
+				pendingInheritedMcpToolsSnapshot = pendingInheritedMcpToolsSnapshot.filter(tool =>
+					isStrictToolAllowed(tool.name),
+				);
+			}
+		}
 		const inlineExtensions: ExtensionFactory[] = [...(options.extensions ?? [])];
 		const discoveredHookExtensions: Array<{ factory: ExtensionFactory; name: string }> = [];
 		if (customTools.length > 0) {
@@ -5285,25 +5630,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					const runtimeAuth = runtimeAuthForParent();
 					if (runtimeAuth) {
 						assertTransferableRuntimeAuth(runtimeAuth);
-					} else {
-						authStorage.assertPersistedCredentialContext(
-							currentModel.provider,
-							session.credentialSessionId,
-							modelRegistry.getAuthStorageOwner(),
-						);
 					}
 					const credentialRowId = runtimeAuth
 						? undefined
-						: authStorage.getEffectivePersistedCredentialRowId(
-								currentModel.provider,
-								session.credentialSessionId,
-								{
-									owner: modelRegistry.getAuthStorageOwner(),
-									baseUrl: modelCredentialBaseUrl(currentModel),
-								},
-							);
+						: modelRegistry.getTransferableCredentialRowId(currentModel, session.credentialSessionId);
 					if (!runtimeAuth && credentialRowId === undefined)
 						throw new Error("Hosted children require a bound persisted credential row.");
+					const parentToolNames = session.getActiveToolNames();
 					const inheritedLineage = options.inheritedContext?.context;
 					const clientOnlyCapabilities = [
 						...new Set([
@@ -5325,9 +5658,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					const rootSessionId = inheritedLineage?.rootSessionId ?? parentSessionId;
 					const depth = inheritedLineage?.depth ?? 0;
 					const activeToolNames = hostedChildToolAllowlist(
-						session
-							.getActiveToolNames()
-							.filter(name => name === "subsession" || !INHERITED_CONTEXT_DENIED_TOOLS.has(name)),
+						parentToolNames.filter(name => name === "subsession" || !INHERITED_CONTEXT_DENIED_TOOLS.has(name)),
 						depth + 1,
 						Boolean(options.goalToolAllowedOps),
 						clientOnlyCapabilities,
@@ -5345,7 +5676,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						mcpToolEntries.push([name, identity]);
 					}
 					return {
-						version: 1,
+						version: 2,
 						rootSessionId,
 						depth,
 						agentDir,
@@ -5353,6 +5684,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						authStore: credentialStoreFingerprint(session.credentialStoreIdentity),
 						...(credentialRowId === undefined ? {} : { credentialRowId }),
 						enableMcpAutoload,
+						...(requireProjectMcpOptIn ? { requireProjectMcpOptIn: true as const } : {}),
 						modelId: `${currentModel.provider}/${currentModel.id}`,
 						tools: activeToolNames,
 						mcpTools: Object.fromEntries(mcpToolEntries),
@@ -5364,6 +5696,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						plan: session.getPlanModeState()?.enabled === true,
 						...(sealedRuntimeAuth ? { runtimeAuth: sealedRuntimeAuth } : {}),
 						...(clientOnlyCapabilities.length > 0 ? { clientOnlyCapabilities } : {}),
+						processExecution: inheritedContextProcessExecution(parentToolNames),
 					};
 				},
 			);
@@ -5400,20 +5733,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				if (parentSurface !== "hosted") {
 					const runtimeAuth = runtimeAuthForParent();
 					if (runtimeAuth) assertTransferableRuntimeAuth(runtimeAuth);
-					else {
-						authStorage.assertPersistedCredentialContext(
-							model.provider,
-							credentialSessionId,
-							modelRegistry.getAuthStorageOwner(),
-						);
-						if (
-							authStorage.getEffectivePersistedCredentialRowId(model.provider, credentialSessionId, {
-								owner: modelRegistry.getAuthStorageOwner(),
-								baseUrl: modelCredentialBaseUrl(model),
-							}) === undefined
-						)
-							throw new Error("Hosted children require a bound persisted credential row.");
-					}
+					else if (modelRegistry.getTransferableCredentialRowId(model, credentialSessionId) === undefined)
+						throw new Error("Hosted children require a bound persisted credential row.");
 				}
 			} catch {
 				parentCapabilityGrant.revoke();
@@ -5481,6 +5802,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						createNotificationsExtension(api, {
 							onRuntimeReady,
 							ephemeral: options.ephemeral,
+							notificationsOptOut: !notificationHostEligible,
 							settings,
 							primaryControlSurface,
 							parentCapabilityVerify,
@@ -5576,6 +5898,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							onRuntimeReady,
 							agentDir,
 							ephemeral: options.ephemeral,
+							notificationsOptOut: !notificationHostEligible,
 							brokerRegistrationRequired: lifecycleStartupCapability !== undefined,
 							...(lifecycleStartupCapability?.lifecycleRequestId
 								? { lifecycleRequestId: lifecycleStartupCapability.lifecycleRequestId }
@@ -5757,7 +6080,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			}
 		}
 
-		if (!extensionsResult.extensions.some(extension => extension.path === BUNDLED_GROK_BUILD_EXTENSION_ID)) {
+		if (
+			!options.disableBundledExtensions &&
+			!extensionsResult.extensions.some(extension => extension.path === BUNDLED_GROK_BUILD_EXTENSION_ID)
+		) {
 			const bundledGrokExtension = await loadExtensionFromFactory(
 				getBundledGrokBuildExtensionFactory(),
 				cwd,
@@ -5793,12 +6119,27 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			extensionsResult.extensions.push(loaded);
 		}
 
+		const savedChainSuccessors = (): readonly string[] => {
+			if (!modelFromSavedChain || defaultModelEntries.length === 0) return [];
+			const selectedIndex = restoredSavedSelector ? defaultModelEntries.indexOf(restoredSavedSelector) : -1;
+			return defaultModelEntries.slice(selectedIndex >= 0 ? selectedIndex + 1 : 0);
+		};
+
 		// Process provider registrations queued during extension loading.
 		// This must happen before the runner is created so that models registered by
 		// extensions are available for model selection on session resume / fallback.
 		// An audit has no extension providers of its own and must not prune the
 		// parent's live registrations from the shared model registry.
 		if (!trustedPromptOnly) {
+			// Syncing extension registrations advances the catalog generation. Do not discard
+			// a shared provider's in-flight post-commit listing before restore can observe it.
+			if (sharedRestore) {
+				const providers = modelFromSavedChain && model ? [...savedProviders, model.provider] : savedProviders;
+				for (;;) {
+					const current = await modelRegistry.waitForSavedModelListings(...providers);
+					if (current()) break;
+				}
+			}
 			const activeExtensionSources = extensionsResult.extensions.map(extension => extension.path);
 			modelRegistry.syncExtensionSources(activeExtensionSources);
 			for (const sourceId of new Set(activeExtensionSources)) {
@@ -5816,25 +6157,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (savedDefaultWasUnresolved && defaultModelEntries.length > 0) {
 			// Rows another context published while extensions loaded are unverified here.
 			if (revalidateOnLateRestore) await beginSavedModelRestore(restoreDiscoverySelectors(defaultModelEntries));
-			const lateAllowedModels = interruptedMaterialization
-				? await resolveAllowedModels(modelRegistry, settings, modelMatchPreferences, credentialSessionId)
-				: undefined;
-			const restoredAfterExtensionsRegistry = lateAllowedModels
-				? allowedModelChainRegistry(modelRegistry, lateAllowedModels)
-				: modelRegistry;
-			const restoredAfterExtensions = await resolveModelChainWithAuth(
-				savedHeadPinBlocked() ? defaultModelEntries.slice(0, 1) : defaultModelEntries,
-				restoredAfterExtensionsRegistry,
-				settings,
-				credentialSessionId,
-				{
-					managedFallback: defaultModelEntries.length > 1,
-					canonicalSessionId: providerSessionId,
-					isCredentialUnavailable: isCredentialPinBlocking,
-					...(interruptedMaterialization ? { chatRoleFilter: "chat" as const } : {}),
-					...(persistedProfileOwnsDefault ? { aliasIntent: "preset-equivalent" as const } : {}),
-				},
-			);
+			const {
+				resolution: restoredAfterExtensions,
+				generation: lateRestoreCommitGeneration,
+				current,
+			} = await resolveSavedDefault();
+			// An unsuccessful retry cannot renew the evidence for a retained settings fallback.
+			if (!model) savedListingsCurrent = current;
 			markUnavailableSavedSelectors(restoredAfterExtensions.skips);
 			if (savedHeadPinBlocked()) {
 				restoredAfterExtensions.model = undefined;
@@ -5843,13 +6172,19 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			savedDefaultCredentialUnavailable =
 				!restoredAfterExtensions.model &&
 				restoredAfterExtensions.skips.some(skip => skip.reason === "credential_unavailable");
-			if (savedDefaultCredentialUnavailable) model = undefined;
+			if (savedDefaultCredentialUnavailable) {
+				model = undefined;
+				modelFromSavedChain = false;
+				modelSelectedCommitGeneration = undefined;
+				modelSelectedApi = undefined;
+			}
 			if (
 				restoredAfterExtensions.model &&
 				(!preferredCredentialProvider || restoredAfterExtensions.model.provider === preferredCredentialProvider)
 			) {
 				model = restoredAfterExtensions.model;
-				restoredSavedSelector = defaultModelEntries[restoredAfterExtensions.activeIndex];
+				savedListingsCurrent = current;
+				fallbackListingsCurrent = undefined;
 				if (interruptedMaterialization && defaultModelEntries.length > 0) {
 					recoveredMaterializationDefaultChain = {
 						entries: [...defaultModelEntries],
@@ -5857,7 +6192,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						skips: [...restoredAfterExtensions.skips],
 					};
 				}
-				restoredSavedAllowedModels = lateAllowedModels;
+				restoredSavedSelector = defaultModelEntries[restoredAfterExtensions.activeIndex];
+				modelFromSavedChain = true;
+				modelSelectedCommitGeneration = lateRestoreCommitGeneration;
+				modelSelectedApi = model.api;
 				retainedRecoveryBindingsAfterLateRestore = savedDefaultWasUnresolved;
 				if (options.thinkingLevel !== undefined) {
 					thinkingLevel = resolveThinkingLevelForModel(model, options.thinkingLevel);
@@ -5871,8 +6209,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 						thinkingLevel = defaultRoleSpec.thinkingLevel;
 					if (thinkingLevel === undefined && hasExplicitDefaultThinkingLevel)
 						thinkingLevel = settings.get("defaultThinkingLevel");
-					if (thinkingLevel === undefined && model.thinking?.defaultLevel !== undefined)
-						thinkingLevel = model.thinking.defaultLevel;
+					if (thinkingLevel === undefined) thinkingLevel = getModelDefaultThinkingLevel(model);
 					if (thinkingLevel === undefined) thinkingLevel = settings.get("defaultThinkingLevel");
 					thinkingLevel = resolveThinkingLevelForModel(model, thinkingLevel);
 				}
@@ -5885,8 +6222,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				const hadProvisionalRecovery = recoveredSessionDefault !== undefined;
 				let lateRecoveryAccepted = false;
 				try {
-					const recovery = await resolveMissingSessionModelRecovery({
-						modelRegistry,
+					const {
+						recovery,
+						commitGeneration: lateRecoveryCommitGeneration,
+						listings,
+					} = await resolveMissingSessionModelRecoveryWithSnapshot({
 						settings,
 						defaultEntries: defaultModelEntries,
 						skips: restoredAfterExtensions.skips,
@@ -5901,7 +6241,29 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					) {
 						model = recovery.model;
 						restoredSavedSelector = undefined;
-						restoredSavedAllowedModels = undefined;
+						modelFromSavedChain = false;
+						// Re-resolving the model provisional recovery already selected keeps the earlier
+						// selection generation: a commit landed while extensions loaded, so the model still
+						// has to exact-rebind below. A different model chosen after that commit was never
+						// selected before the configuration moved, so it records explicit post-commit state
+						// the final guard rejects even when no selecting acquisition took a generation.
+						const matchesProvisionalRecovery =
+							provisionalRecoveryModel !== undefined &&
+							provisionalRecoveryModel.provider === recovery.model.provider &&
+							provisionalRecoveryModel.id === recovery.model.id;
+						if (matchesProvisionalRecovery && provisionalRecoveryModel) {
+							modelSelectedCommitGeneration =
+								provisionalRecoveryCommitGeneration ?? lateRecoveryCommitGeneration;
+							modelSelectedApi = provisionalRecoveryModel.api;
+						} else {
+							savedListingsCurrent = current;
+							fallbackListingsCurrent = listings;
+							modelSelectedCommitGeneration = lateRecoveryCommitGeneration;
+							modelSelectedApi = recovery.model.api;
+							postCommitFallbackSelected =
+								modelRegistry.savedModelCommitGeneration !==
+								(provisionalRecoveryCommitGeneration ?? preExtensionCommitGeneration);
+						}
 						if (options.thinkingLevel !== undefined) {
 							thinkingLevel = resolveThinkingLevelForModel(model, options.thinkingLevel);
 						} else if (restoredThinkingLevel !== undefined && restoredThinkingLevel !== ThinkingLevel.Inherit) {
@@ -5913,7 +6275,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 									? defaultRoleSpec.thinkingLevel
 									: hasExplicitDefaultThinkingLevel
 										? settings.get("defaultThinkingLevel")
-										: (model.thinking?.defaultLevel ?? settings.get("defaultThinkingLevel"));
+										: (getModelDefaultThinkingLevel(model) ?? settings.get("defaultThinkingLevel"));
 							thinkingLevel = resolveThinkingLevelForModel(model, recoveredLevel);
 						}
 						recoveredSessionDefault = recovery;
@@ -5933,7 +6295,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				if (!lateRecoveryAccepted && hadProvisionalRecovery) {
 					model = undefined;
 					restoredSavedSelector = undefined;
-					restoredSavedAllowedModels = undefined;
+					modelFromSavedChain = false;
+					modelSelectedCommitGeneration = undefined;
+					modelSelectedApi = undefined;
 					recoveredSessionDefault = undefined;
 					startupActiveModelProfile = undefined;
 					modelFallbackMessage = `Could not restore model ${defaultModelEntries.join(" -> ")}`;
@@ -5951,6 +6315,81 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				}
 			}
 			endSavedModelRestore();
+		}
+
+		if (
+			interruptedMaterialization &&
+			!savedDefaultWasUnresolved &&
+			recoveredMaterializationDefaultChain &&
+			recoveredMaterializationDefaultChain.entries.length > 0 &&
+			model
+		) {
+			// Extension reconciliation can replace the provider/model instance resolved
+			// before extensions loaded. Re-resolve the recovered receipt chain against the
+			// reconciled catalog so Agent construction binds the current registration,
+			// and fail closed when the recovered chain is no longer available.
+			const recoveryEntries = recoveredMaterializationDefaultChain.entries;
+			const reconciledAllowedModels = await resolveAllowedModels(
+				modelRegistry,
+				settings,
+				modelMatchPreferences,
+				credentialSessionId,
+			);
+			const reconciled = await resolveModelChainWithAuth(
+				savedHeadPinBlocked() ? recoveryEntries.slice(0, 1) : recoveryEntries,
+				allowedModelChainRegistry(modelRegistry, reconciledAllowedModels),
+				settings,
+				credentialSessionId,
+				{
+					managedFallback: recoveryEntries.length > 1,
+					canonicalSessionId: providerSessionId,
+					isCredentialUnavailable: isCredentialPinBlocking,
+					chatRoleFilter: "chat",
+					...(persistedProfileOwnsDefault ? { aliasIntent: "preset-equivalent" as const } : {}),
+				},
+			);
+			if (
+				!reconciled.model ||
+				(preferredCredentialProvider && reconciled.model.provider !== preferredCredentialProvider)
+			) {
+				const enabledPatterns = settings.get("enabledModels");
+				const previous = model;
+				const isPreviousModel = (candidate: Model<Api>) =>
+					candidate.provider === previous.provider && candidate.id === previous.id;
+				if (
+					enabledPatterns?.length &&
+					modelRegistry.getAvailable(credentialSessionId).some(isPreviousModel) &&
+					!reconciledAllowedModels.some(isPreviousModel)
+				) {
+					throw new Error(
+						"Recovered session model is no longer allowed by the durable enabledModels policy before session publication.",
+					);
+				}
+				throw new Error(
+					`Recovered session model ${recoveryEntries.join(" -> ")} is no longer available after extension provider reconciliation.`,
+				);
+			}
+			model = reconciled.model;
+			restoredSavedSelector = recoveryEntries[reconciled.activeIndex];
+			recoveredMaterializationDefaultChain = {
+				entries: [...recoveryEntries],
+				activeIndex: reconciled.activeIndex,
+				skips: [...reconciled.skips],
+			};
+			if (options.thinkingLevel !== undefined) {
+				thinkingLevel = resolveThinkingLevelForModel(model, options.thinkingLevel);
+			} else if (restoredThinkingLevel !== undefined && restoredThinkingLevel !== ThinkingLevel.Inherit) {
+				thinkingLevel = resolveThinkingLevelForModel(model, restoredThinkingLevel);
+			} else {
+				thinkingLevel = resolveThinkingLevelForModel(
+					model,
+					reconciled.explicitThinkingLevel
+						? reconciled.thinkingLevel
+						: hasExplicitDefaultThinkingLevel
+							? settings.get("defaultThinkingLevel")
+							: (getModelDefaultThinkingLevel(model) ?? settings.get("defaultThinkingLevel")),
+				);
+			}
 		}
 
 		let startupCredentialModelRejected = false;
@@ -5982,18 +6421,27 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				startupCredentialModelRejected = true;
 				if (model?.provider === startupModelReference.provider && model.id === startupModelReference.id) {
 					model = undefined;
+					modelSelectedCommitGeneration = undefined;
+					modelSelectedApi = undefined;
 				}
 				modelFallbackMessage = `Model "${
 					options.modelPattern ?? `${startupModelReference.provider}/${startupModelReference.id}`
 				}" not found`;
 			} else if (model?.provider === startupModelReference.provider && model.id === startupModelReference.id) {
 				model = currentStartupModel;
+				modelSelectedCommitGeneration = modelRegistry.savedModelCommitGeneration;
+				modelSelectedApi = model.api;
 			}
 		}
 
 		// Resolve deferred --model pattern now that extension models are registered.
 		if (!model && options.modelPattern && !startupCredentialModelRejected) {
-			const availableModels = modelRegistry.getAll(credentialSessionId);
+			// A bare pattern inherits its credential pin's provider. Role catalogs remain available to other lookups.
+			const pinnedProvider = !startupModelReference ? startupPinTarget?.provider.toLowerCase() : undefined;
+			const catalog = modelRegistry.getAll(credentialSessionId);
+			const availableModels = pinnedProvider
+				? catalog.filter(candidate => candidate.provider.toLowerCase() === pinnedProvider)
+				: catalog;
 			const matchPreferences = {
 				usageOrder: settings.getStorage()?.getModelUsageOrder(),
 			};
@@ -6009,14 +6457,19 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			);
 			if (resolved) {
 				model = resolved;
+				modelSelectedCommitGeneration = modelRegistry.savedModelCommitGeneration;
+				modelSelectedApi = model.api;
 				modelFallbackMessage = undefined;
 				if (resolvedThinkingLevel !== undefined) {
 					thinkingLevel = resolvedThinkingLevel;
 					thinkingLevelFromSchemaDefault = false;
 				}
-				if (thinkingLevelFromSchemaDefault && resolved.thinking?.defaultLevel !== undefined) {
-					thinkingLevel = resolved.thinking.defaultLevel;
-					thinkingLevelFromSchemaDefault = false;
+				if (thinkingLevelFromSchemaDefault) {
+					const modelDefaultThinkingLevel = getModelDefaultThinkingLevel(resolved);
+					if (modelDefaultThinkingLevel !== undefined) {
+						thinkingLevel = modelDefaultThinkingLevel;
+						thinkingLevelFromSchemaDefault = false;
+					}
 				}
 				thinkingLevel = resolveThinkingLevelForModel(resolved, thinkingLevel);
 			} else {
@@ -6039,6 +6492,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		) {
 			// Re-resolve the allowed set: extension factories above may have
 			// registered providers/models that weren't visible at startup.
+			const candidateListings = captureFallbackListings();
 			let allowedFallbackCandidates = await resolveAllowedModels(
 				modelRegistry,
 				settings,
@@ -6074,6 +6528,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				if (interruptedMaterialization && isImageOnlyModel(candidate)) continue;
 				if (await hasModelApiKey(candidate)) {
 					model = candidate;
+					fallbackListingsCurrent = candidateListings;
+					modelFromSavedChain = false;
+					modelSelectedCommitGeneration = modelRegistry.savedModelCommitGeneration;
+					modelSelectedApi = model.api;
 					break;
 				}
 			}
@@ -6091,6 +6549,53 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					patterns && patterns.length > 0
 						? `No model available matching enabledModels (${patterns.join(", ")}) with usable credentials. ${formatNoModelsAvailableFallback()}`
 						: formatNoModelsAvailableFallback();
+			}
+		}
+		// Extensions have registered their providers. A removed concrete provider is
+		// not consent to adopt a settings default or a provisional recovery profile.
+		// Decide before credential binding, tool selection and prompt construction.
+		const savedConcrete =
+			restoresSavedChain && !interruptedMaterialization && existingSession.models.default
+				? parseModelString(existingSession.models.default)
+				: undefined;
+		const savedProviderLookup = () => {
+			const providers = new Set([
+				...modelRegistry.getConfiguredProviderIds(),
+				...modelRegistry.getRefreshableProviders(),
+			]);
+			return (provider?: string): string | undefined => {
+				if (!provider || provider.toLowerCase() === "pi") return undefined;
+				if (providers.has(provider) || modelRegistry.isRuntimeRegisteredProvider(provider)) return provider;
+				return [...providers].find(id => id.toLowerCase() === provider.toLowerCase());
+			};
+		};
+		let needsModelSelection = false;
+		if (
+			savedConcrete &&
+			savedDefaultWasUnresolved &&
+			!modelFromSavedChain &&
+			!preferredCredentialProvider &&
+			!savedDefaultCredentialUnavailable &&
+			!markerUnresolved() &&
+			!savedModelCommitChanged() &&
+			!savedModelCommitPending() &&
+			!postCommitFallbackSelected
+		) {
+			const knownProvider = savedProviderLookup();
+			if (
+				!knownProvider(parseModelString(defaultModelEntries[0])?.provider) &&
+				!knownProvider(savedConcrete.provider) &&
+				// Disabled built-ins are absent from discovery, but still registered.
+				!modelRegistry.isKnownProvider(savedConcrete.provider.toLowerCase())
+			) {
+				needsModelSelection = true;
+				model = undefined;
+				modelSelectedApi = undefined;
+				modelSelectedCommitGeneration = undefined;
+				recoveredSessionDefault = undefined;
+				startupActiveModelProfile = undefined;
+				const label = sanitizeDisplayLine(`${savedConcrete.provider}/${savedConcrete.id}`);
+				modelFallbackMessage = `Saved model ${label} is no longer registered. Select a model with /model before sending a message.`;
 			}
 		}
 		if (options.credentialSelector && !options.credentialSelector.provider && model) {
@@ -6194,6 +6699,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				.filter(isCustomTool)
 				.map(tool => CustomToolAdapter.wrap(tool, customToolContext));
 		}
+		if (strictToolAllowlist)
+			wrappedExtensionTools = wrappedExtensionTools.filter(tool => isStrictToolAllowed(tool.name));
 		const automationToolNames = new Set(Object.keys(automationTools));
 		const automationToolCollisions = [
 			...new Set(wrappedExtensionTools.map(tool => tool.name).filter(name => automationToolNames.has(name))),
@@ -6250,7 +6757,13 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				toolRegistry.set(tool.name, wrapped);
 			}
 		}
-		const rawCursorReplaceEditTool = captureCursorEditTool(toolRegistry, () => new EditTool(toolSession, "replace"));
+		let rawCursorReplaceEditTool: AgentTool | undefined;
+		if (toolRegistry.has("edit")) {
+			const { EditTool } = await import("../edit");
+			rawCursorReplaceEditTool = captureCursorEditTool(toolRegistry, () => new EditTool(toolSession, "replace")) as
+				| AgentTool
+				| undefined;
+		}
 		const cursorReplaceEditTool: AgentTool | undefined = rawCursorReplaceEditTool
 			? extensionRunner
 				? (new ExtensionToolWrapper(rawCursorReplaceEditTool, extensionRunner) as AgentTool)
@@ -6304,22 +6817,50 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		};
 
 		let cursorEventEmitter: ((event: AgentEvent) => void) | undefined;
-		const cursorExecHandlers = new CursorExecHandlers({
-			cwd,
-			tools: toolRegistry,
-			getEditReplaceTool: () => cursorReplaceEditTool,
-			createSearchTool: options => {
-				if (!toolRegistry.has("search")) return undefined;
-				const search = new SearchTool(toolSession, options);
-				return extensionRunner
-					? (new ExtensionToolWrapper(search as unknown as AgentTool, extensionRunner) as AgentTool)
-					: (search as unknown as AgentTool);
-			},
-			getToolContext: () => toolContextStore.getContext(),
-			emitEvent: event => cursorEventEmitter?.(event),
-			createEventEmitter: () => agent.createExternalEventEmitterForCurrentRun(),
-			filesystemRoot: () => (sessionManager.isFilesystemConfined() ? sessionManager.getCwd() : undefined),
-		});
+		let cursorExecHandlersInstance: CursorExecHandlers | undefined;
+		const getCursorExecHandlers = async (): Promise<CursorExecHandlers> => {
+			if (!cursorExecHandlersInstance) {
+				const [{ CursorExecHandlers: CursorExecHandlersImpl }, { SearchTool }] = await Promise.all([
+					import("../cursor"),
+					import("../tools/search"),
+				]);
+				cursorExecHandlersInstance = new CursorExecHandlersImpl({
+					cwd,
+					tools: toolRegistry,
+					getEditReplaceTool: () => cursorReplaceEditTool,
+					createSearchTool: options => {
+						if (!toolRegistry.has("search")) return undefined;
+						const search = new SearchTool(toolSession, options);
+						return extensionRunner
+							? (new ExtensionToolWrapper(search as unknown as AgentTool, extensionRunner) as AgentTool)
+							: (search as unknown as AgentTool);
+					},
+					getToolContext: () => toolContextStore.getContext(),
+					emitEvent: event => cursorEventEmitter?.(event),
+					createEventEmitter: () => agent.createExternalEventEmitterForCurrentRun(),
+					filesystemRoot: () => (sessionManager.isFilesystemConfined() ? sessionManager.getCwd() : undefined),
+				});
+			}
+			return cursorExecHandlersInstance;
+		};
+		const cursorExecHandlers: ICursorExecHandlers = {
+			read: async (...args) => (await getCursorExecHandlers()).read(...args),
+			ls: async (...args) => (await getCursorExecHandlers()).ls(...args),
+			grep: async (...args) => (await getCursorExecHandlers()).grep(...args),
+			write: async (...args) => (await getCursorExecHandlers()).write(...args),
+			delete: async (...args) => (await getCursorExecHandlers()).delete(...args),
+			shell: async (...args) => (await getCursorExecHandlers()).shell(...args),
+			shellStream: async (...args) => (await getCursorExecHandlers()).shellStream(...args),
+			diagnostics: async (...args) => (await getCursorExecHandlers()).diagnostics(...args),
+			mcp: async (...args) => (await getCursorExecHandlers()).mcp(...args),
+			piRead: async (...args) => (await getCursorExecHandlers()).piRead(...args),
+			piBash: async (...args) => (await getCursorExecHandlers()).piBash(...args),
+			piEdit: async (...args) => (await getCursorExecHandlers()).piEdit(...args),
+			piWrite: async (...args) => (await getCursorExecHandlers()).piWrite(...args),
+			piGrep: async (...args) => (await getCursorExecHandlers()).piGrep(...args),
+			piFind: async (...args) => (await getCursorExecHandlers()).piFind(...args),
+			piLs: async (...args) => (await getCursorExecHandlers()).piLs(...args),
+		};
 
 		const repeatToolDescriptions = settings.get("repeatToolDescriptions");
 		// Re-resolved per prompt build so a profile activated after session start is
@@ -6624,6 +7165,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			}
 		}
 
+		if (strictToolAllowlist) initialToolNames = initialToolNames.filter(isStrictToolAllowed);
+
 		// When tools.discoveryMode === "all", hide non-essential built-in discoverable tools
 		// from the initial set unless they were explicitly requested or restored from persistence.
 		// The model finds them via search_tool_bm25 and activates them on demand.
@@ -6672,13 +7215,23 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				hasExplicitToolNames &&
 				(options.toolNames!.length === 0 || explicitlyRequestedDiscoveredBuiltinToolNames.length > 0);
 		}
+		if (strictToolAllowlist) initialToolNames = initialToolNames.filter(isStrictToolAllowed);
+
+		// Keep the built-in registered for model switches, but out of the active prompt and tools elsewhere.
+		const eligibleToolNames = initialToolNames;
+		const activeToolNamesFor = (candidate: Model | undefined): string[] =>
+			modelSupportsVideoAttachments(candidate) &&
+			!sessionManager.isFilesystemConfined() &&
+			!settings.get("images.blockImages")
+				? eligibleToolNames
+				: eligibleToolNames.filter(name => name !== "video_read");
+		initialToolNames = activeToolNamesFor(model);
 
 		// Pre-register in the global agent registry BEFORE building the system prompt,
 		// so that subagents launched in the same parallel batch can see each other in
 		// their initial `# IRC Peers` block (rendered inside `rebuildSystemPrompt`).
 		// The session reference is attached after construction below.
-		agentRegistry.register({
-			id: resolvedAgentId,
+		registration.register({
 			displayName: resolvedAgentDisplayName,
 			rosterLabel: resolvedAgentRosterLabel,
 			kind: isCanonicalSubSession ? "sub" : "main",
@@ -6687,9 +7240,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			sessionFile: sessionManager.getSessionFile() ?? null,
 			status: "running",
 		});
-		hasRegistered = true;
 
-		const { systemPrompt } = await logger.time(
+		let { systemPrompt } = await logger.time(
 			"buildSystemPrompt",
 			rebuildSystemPrompt,
 			initialToolNames,
@@ -6711,6 +7263,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			// Filter out ImageContent from all messages, replacing with text placeholder
 			return converted.map(msg => {
 				if (msg.role === "user" || msg.role === "toolResult") {
+					if (msg.role === "user" && (msg.videoReferences || msg.audioAttachments))
+						msg = { ...msg, videoReferences: undefined, audioAttachments: undefined };
+					if (msg.role === "toolResult" && msg.providerMetadata) msg = { ...msg, providerMetadata: undefined };
 					const content = msg.content;
 					if (Array.isArray(content)) {
 						const hasImages = content.some(c => c.type === "image");
@@ -6736,6 +7291,56 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// Final convertToLlm: chain block-images filter with secret obfuscation
 		const convertToLlmFinal = (messages: AgentMessage[]): Message[] => {
 			const converted = convertToLlmWithBlockImages(messages);
+			// The compact endpoint may drop client references. Restore missing IDs on the
+			// first real follow-up, not inside encrypted history or a synthetic reminder.
+			if (
+				modelSupportsVideoAttachments(session?.model) &&
+				!settings.get("images.blockImages") &&
+				!session.sessionManager.isFilesystemConfined() &&
+				session.getActiveToolNames().includes("video_read")
+			) {
+				const history = messages.findLast(message => message.role === "compactionSummary")?.providerPayload;
+				if (history?.type === "openaiResponsesHistory" && history.provider === session.model?.provider) {
+					const summaryIndex = converted.findIndex(
+						message => message.role === "user" && message.providerPayload === history,
+					);
+					const next = converted.find(
+						(message, index) =>
+							index > summaryIndex &&
+							message.role === "user" &&
+							!message.synthetic &&
+							message.attribution === "user" &&
+							!message.providerPayload,
+					);
+					if (next?.role === "user" && summaryIndex >= 0) {
+						const retained = submittedVideoIds(history.items);
+						const replay = modelSupportsCodexVideoFrames(session.model)
+							? new CodexVideoReplayWindow()
+							: undefined;
+						// Newer live results and retained attachments take priority over compacted previews.
+						for (let i = converted.length - 1; i >= 0; i--) {
+							const message = converted[i];
+							for (const ref of attachedVideos(message)) {
+								retained.add(ref.videoId);
+								if (ref.codexPreview && typeof ref.codexPreview === "object")
+									replay?.consume(ref.codexPreview.frames);
+							}
+							if (message.role === "toolResult" && !message.isError && message.toolName === "video_read") {
+								const meta = message.providerMetadata;
+								if (
+									meta?.type === "video_read" &&
+									meta.codex &&
+									typeof meta.output !== "string" &&
+									meta.output.frames
+								)
+									replay?.consume(meta.output.frames);
+							}
+						}
+						const missing = missingCompactedVideos(retained, replay);
+						if (missing.length) next.videoReferences = [...(next.videoReferences ?? []), ...missing];
+					}
+				}
+			}
 			if (!obfuscator?.hasSecrets() || !obfuscateMessagesFn) return converted;
 			return obfuscateMessagesFn(obfuscator, converted);
 		};
@@ -6773,18 +7378,22 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			toolContextStore.setUIContext(uiContext, hasUI);
 		};
 
-		const initialTools = initialToolNames
-			.map(name => toolRegistry.get(name))
-			.filter((tool): tool is AgentTool => tool !== undefined)
-			// AgentSession tool wrapping is not installed until after Agent construction.
-			.map(tool =>
-				guardToolForUltragoalAsk(
-					tool,
-					() => sessionManager.getCwd(),
-					() => ({ sessionId: sessionManager.getSessionId?.() ?? null }),
-					() => session?.getSessionAgentDir(),
-				),
-			);
+		const buildInitialTools = () =>
+			initialToolNames
+				.map(name => toolRegistry.get(name))
+				.filter((tool): tool is AgentTool => tool !== undefined)
+				.map(tool =>
+					guardToolForUltragoalAsk(
+						tool,
+						() => sessionManager.getCwd(),
+						// AgentSession reuses this proxy rather than installing a second ask guard.
+						() => ({
+							sessionId: sessionManager.getSessionId?.() ?? null,
+							skipProjectSettings: sessionManager.isFilesystemConfined() || settings.skipsProjectSettings,
+						}),
+						toolSession.getSessionAgentDir,
+					),
+				);
 
 		const openaiWebsocketSetting = settings.get("providers.openaiWebsockets") ?? "off";
 		const preferOpenAICodexWebsockets =
@@ -6800,18 +7409,38 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 		// A provider-setup commit since `model` was selected may have moved its provider. Rebind the
 		// exact provider/id to the committed catalog, or fail closed: never reselect, which could leave
-		// the saved model's provider. No await may separate the final check from the Agent construction.
+		// the saved model's provider. A model resolved from the saved chain may instead use a still-valid
+		// persisted successor from that chain under the same pin, auth, current-endpoint and API checks.
+		// An interrupted restore, a fallback chosen after a commit that landed following initial cleanup
+		// and discovery, or a late recovery that swapped provisional recovery for a different fallback
+		// across that commit, may only keep a model resolved from the saved chain; fallback selected
+		// outside it is not admissible after the configuration changed. A caller-owned registry without
+		// saved-model refresh opt-in never reserves, mutates, discovers, or refreshes providers during
+		// this check; it still waits for the latest commit reload to settle and rejects a failed reload.
+		// It may only keep a saved-chain candidate already verified in the committed catalog, and a
+		// successor only when the selected saved model was actually removed without an API replacement.
+		// A model already selected before the commit still exact-rebinds below. A model-less startup has
+		// no fallback to reject and keeps its diagnostic, such as an unavailable saved credential pin.
+		// No await may separate the final check from the Agent construction.
 		// A commit that interrupted the saved-model restore must not be papered over by a fallback that
 		// selects a different id on the committed endpoint: the saved selector is authoritative, so
 		// rebind it or fail closed instead of starting on a model the transcript never named.
+		// An unresolved restart marker also requires current credential-scope evidence for a saved-chain
+		// model: an injected registry may still expose a dynamic row discovered under another credential.
+		const sanitizeSavedSelectorLabel = (selector: string): string => {
+			const parsed = parseModelString(selector);
+			return sanitizeDisplayLine(parsed ? `${parsed.provider}/${parsed.id}` : selector);
+		};
+		const availableModelsForSavedChain = async (): Promise<Model<Api>[]> =>
+			interruptedMaterialization
+				? await resolveAllowedModels(modelRegistry, settings, modelMatchPreferences, credentialSessionId)
+				: modelRegistry.getAvailable(credentialSessionId);
 		if (model && selectionInterrupted) {
 			const selectedSavedSelector = restoredSavedSelector ?? defaultModelEntries[0];
 			if (
 				selectedSavedSelector &&
 				!modelMatchesSavedSelector(model, selectedSavedSelector, {
-					availableModels: interruptedMaterialization
-						? (restoredSavedAllowedModels ?? allowedModels)
-						: modelRegistry.getAvailable(credentialSessionId),
+					availableModels: await availableModelsForSavedChain(),
 					modelRegistry,
 					settings,
 					matchPreferences: modelMatchPreferences,
@@ -6821,49 +7450,438 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					...(interruptedMaterialization ? { chatRoleFilter: "chat" as const } : {}),
 				})
 			) {
-				const saved = parseModelString(selectedSavedSelector);
 				throw new Error(
-					`Model ${saved ? `${saved.provider}/${saved.id}` : selectedSavedSelector} is no longer available after its provider configuration changed.`,
+					`Model ${sanitizeSavedSelectorLabel(selectedSavedSelector)} is no longer available after its provider configuration changed.`,
 				);
 			}
 		}
-
-		while (model && savedModelCommitChanged()) {
-			const { provider, id, api } = model;
-			const findRebound = (): Model | undefined =>
-				isCredentialPinBlocking(provider)
-					? undefined
-					: modelRegistry
-							.getAvailable(credentialSessionId)
-							.find(candidate => candidate.provider === provider && candidate.id === id);
-			await beginSavedModelRestore([`${provider}/${id}`], true, true);
-			let rebound: Model | undefined;
-			try {
-				rebound = findRebound();
-				// A discovered row may be a previous endpoint's cache entry: list the current endpoint first.
-				if (
-					rebound &&
-					!(await modelRegistry.hasCurrentModelEvidence(rebound, credentialSessionId)) &&
-					!savedModelCommitPending()
-				) {
-					await modelRegistry.refreshProvider(provider, "online", credentialSessionId);
-					rebound = findRebound();
-					if (rebound && !(await modelRegistry.hasCurrentModelEvidence(rebound, credentialSessionId)))
-						rebound = undefined;
-				}
-				if (rebound && !isAuthenticatedOrKeyless(await modelRegistry.getApiKey(rebound, credentialSessionId)))
-					rebound = undefined;
-			} finally {
-				endSavedModelRestore();
+		const selectionCommitBaseline =
+			selectedCommitGeneration ?? (restoresSavedChain ? preExtensionCommitGeneration : undefined);
+		const commitBeforeModelSelection =
+			selectionCommitBaseline !== undefined &&
+			(modelSelectedCommitGeneration ?? modelRegistry.savedModelCommitGeneration) !== selectionCommitBaseline;
+		let savedChainEvidenceMissing = false;
+		if (
+			markerUnresolved() &&
+			model &&
+			modelFromSavedChain &&
+			!savedModelCommitChanged() &&
+			!(sharedRestore && savedModelCommitPending())
+		) {
+			savedChainEvidenceMissing = !(await modelRegistry.hasCurrentModelEvidence(model, credentialSessionId));
+		}
+		// Older writers could replace models.yml without leaving a marker. An explicit
+		// credential preference is a user-directed switch, not an automatic fallback.
+		let unrelatedFallbackEvidenceMissing = false;
+		let crossProviderFallback = false;
+		if (
+			restoresSavedChain &&
+			savedDefaultWasUnresolved &&
+			model &&
+			!modelFromSavedChain &&
+			!preferredCredentialProvider
+		) {
+			const head = parseModelString(defaultModelEntries[0]);
+			const knownProvider = savedProviderLookup();
+			// A slash can also belong to a raw model id. The scalar persisted by the
+			// resolver disambiguates aliases and routes whose prefix isn't a provider.
+			// A materialization receipt supersedes the old scalar with the settings chain.
+			const headProvider = knownProvider(head?.provider) ?? knownProvider(savedConcrete?.provider);
+			// An exhausted selector-only chain need not have ever resolved. A concrete
+			// saved model, however, cannot lose its provider and silently switch accounts.
+			unrelatedFallbackEvidenceMissing =
+				!headProvider && (savedConcrete !== undefined || !head || head.provider.toLowerCase() === "pi");
+			// A missing listing is not evidence that a later chain entry was withdrawn.
+			// The destination's model listing also proves its own provider listing.
+			const skippedProviders = new Set<string>();
+			for (const [index, selector] of defaultModelEntries.entries()) {
+				const provider = index === 0 ? headProvider : knownProvider(parseModelString(selector)?.provider);
+				if (provider && provider.toLowerCase() !== model.provider.toLowerCase()) skippedProviders.add(provider);
 			}
-			// A newer commit was queued meanwhile: rebind against it instead.
-			if (commitSinceSelection()) continue;
-			// The system prompt projected tool names for the selected model's api.
-			if (!rebound || rebound.api !== api)
-				throw new Error(`Model ${provider}/${id} is no longer available after its provider configuration changed.`);
-			model = rebound;
-			thinkingLevel = resolveThinkingLevelForModel(model, thinkingLevel);
-			selectionInterrupted = false;
+			crossProviderFallback = !headProvider || skippedProviders.size > 0;
+			for (const provider of skippedProviders) {
+				if (!(await modelRegistry.hasCurrentProviderListingEvidence(provider, credentialSessionId))) {
+					unrelatedFallbackEvidenceMissing = true;
+					break;
+				}
+			}
+			if (!unrelatedFallbackEvidenceMissing && skippedProviders.size > 0) {
+				unrelatedFallbackEvidenceMissing = !(await modelRegistry.hasCurrentModelListingEvidence(
+					model,
+					credentialSessionId,
+				));
+			}
+		}
+		const deferredUnrelatedFallback =
+			unrelatedFallbackEvidenceMissing && sharedRestore && model !== undefined && !modelFromSavedChain;
+		if (
+			(markerUnresolved() ||
+				selectionInterrupted ||
+				commitBeforeModelSelection ||
+				postCommitFallbackSelected ||
+				(unrelatedFallbackEvidenceMissing && !deferredUnrelatedFallback)) &&
+			model &&
+			(!modelFromSavedChain || savedChainEvidenceMissing)
+		) {
+			const rejectedSelector = modelFromSavedChain
+				? (restoredSavedSelector ?? defaultModelEntries[0])
+				: defaultModelEntries[0];
+			const headLabel = rejectedSelector ? sanitizeSavedSelectorLabel(rejectedSelector) : "saved model";
+			throw new Error(`Model ${headLabel} is no longer available after its provider configuration changed.`);
+		}
+		const prepareSavedModelRebind = async (selectors: readonly string[], discover: boolean): Promise<void> => {
+			if (savedModelProviderMutationAllowed) {
+				await beginSavedModelRestore(selectors, discover, true);
+				return;
+			}
+			for (;;) {
+				const generation = modelRegistry.savedModelCommitGeneration;
+				const commitPending = savedModelCommitPending();
+				await modelRegistry.waitForSavedModelCommit();
+				// A commit queued after the wait settled must also finish before using the catalog.
+				if (savedModelCommitPending()) continue;
+				const settledGeneration = modelRegistry.savedModelCommitGeneration;
+				if (commitPending || settledGeneration !== generation) selectionInterrupted = true;
+				if (settledGeneration !== generation) continue;
+				selectedCommitGeneration = settledGeneration;
+				return;
+			}
+		};
+		const resolveSavedChainSuccessor = async (
+			selectors: readonly string[],
+		): Promise<{ model: Model<Api>; selector: string; activeIndex: number } | undefined> => {
+			// Reuse managed chain resolution so auth, credential pins, and open-circuit skips match restore.
+			const registry = interruptedMaterialization
+				? allowedModelChainRegistry(modelRegistry, await availableModelsForSavedChain())
+				: modelRegistry;
+			const resolved = await resolveModelChainWithAuth(selectors, registry, settings, credentialSessionId, {
+				managedFallback: defaultModelEntries.length > 1,
+				canonicalSessionId: providerSessionId,
+				isCredentialUnavailable: isCredentialPinBlocking,
+				chatRoleFilter: "chat",
+				...(persistedProfileOwnsDefault ? { aliasIntent: "preset-equivalent" as const } : {}),
+			});
+			if (!resolved.model) return undefined;
+			const selector = selectors[resolved.activeIndex];
+			if (!selector) return undefined;
+			return { model: resolved.model, selector, activeIndex: resolved.activeIndex };
+		};
+		const findValidSavedSuccessor = async (
+			successors: readonly string[],
+			api: Api,
+			captureListings: () => void,
+		): Promise<{ model: Model<Api>; selector: string } | undefined> => {
+			let remaining = successors;
+			const refreshedProviders = new Set<string>();
+			while (remaining.length > 0) {
+				const resolved = await resolveSavedChainSuccessor(remaining);
+				if (!resolved || commitSinceSelection()) return undefined;
+				if (preferredCredentialProvider && resolved.model.provider !== preferredCredentialProvider) {
+					remaining = remaining.slice(resolved.activeIndex + 1);
+					continue;
+				}
+				if (isCredentialPinBlocking(resolved.model.provider)) {
+					remaining = remaining.slice(resolved.activeIndex + 1);
+					continue;
+				}
+				const current = resolved.model;
+				if (!(await modelRegistry.hasCurrentModelEvidence(current, credentialSessionId))) {
+					if (
+						!savedModelProviderMutationAllowed ||
+						savedModelCommitPending() ||
+						refreshedProviders.has(current.provider)
+					) {
+						remaining = remaining.slice(resolved.activeIndex + 1);
+						continue;
+					}
+					refreshedProviders.add(current.provider);
+					await modelRegistry.refreshProvider(current.provider, "online", credentialSessionId);
+					if (commitSinceSelection()) return undefined;
+					// Our own refresh changed the snapshot; reconsider skipped entries under the new one.
+					captureListings();
+					remaining = successors;
+					continue;
+				}
+				if (
+					!isAuthenticatedOrKeyless(
+						await modelRegistry.getApiKey(current, credentialSessionId, { applyAuthHeaders: false }),
+					)
+				) {
+					remaining = remaining.slice(resolved.activeIndex + 1);
+					continue;
+				}
+				if (commitSinceSelection()) return undefined;
+				if (current.api !== api) {
+					remaining = remaining.slice(resolved.activeIndex + 1);
+					continue;
+				}
+				return { model: current, selector: resolved.selector };
+			}
+			return undefined;
+		};
+		// A prompt callback can start a fresh listing on every rebuild, even for unchanged rows.
+		let promptListingRetriesRemaining = 2;
+		admission: for (;;) {
+			while (model && (savedModelCommitChanged() || (sharedRestore && savedModelCommitPending()))) {
+				const selected = model;
+				const { provider, id } = selected;
+				const api = modelSelectedApi ?? selected.api;
+				const findRebound = (): Model | undefined =>
+					modelRegistry
+						.getAvailable(credentialSessionId)
+						.find(candidate => candidate.provider === provider && candidate.id === id);
+				await prepareSavedModelRebind([`${provider}/${id}`], true);
+				// Shared restores never reserve the catalog. Fence before even looking up a missing
+				// row, and retry the entire lookup if another listing starts during verification.
+				const successors = savedChainSuccessors();
+				const providers = chainProviders(successors, provider);
+				let chainCurrent = sharedRestore ? await modelRegistry.waitForSavedModelListings(...providers) : undefined;
+				if (chainCurrent && (!chainCurrent() || commitSinceSelection())) {
+					selectionInterrupted = true;
+					continue;
+				}
+				let rebound: Model | undefined;
+				let reboundSelector = restoredSavedSelector;
+				let selectedModelRemoved = false;
+				let selectedModelApiChanged = false;
+				const isSelectedModelRemoved = async (candidate?: Model): Promise<boolean> => {
+					if (selectedModelApiChanged) return false;
+					const catalogModel = candidate ?? modelRegistry.find(provider, id, credentialSessionId);
+					if (catalogModel && catalogModel.api !== api) return false;
+					if (!catalogModel) {
+						// A changed endpoint evicts old dynamic rows before discovery can succeed.
+						// Only an unregistered source or a confirmed exclusion proves removal.
+						const unregistered =
+							!modelRegistry.getRefreshableProviders().includes(provider) &&
+							!modelRegistry.getConfiguredProviderIds().includes(provider) &&
+							!modelRegistry.isRuntimeRegisteredProvider(provider);
+						return (
+							unregistered ||
+							(await modelRegistry.isModelExcludedByCurrentEndpoint(selected, credentialSessionId))
+						);
+					}
+					// Missing current-endpoint evidence is not removal: only a successful current listing
+					// that excluded the model may unlock a saved-chain successor.
+					return (
+						isAuthenticatedOrKeyless(
+							await modelRegistry.getApiKey(catalogModel, credentialSessionId, { applyAuthHeaders: false }),
+						) && (await modelRegistry.isModelExcludedByCurrentEndpoint(catalogModel, credentialSessionId))
+					);
+				};
+				try {
+					if (!isCredentialPinBlocking(provider)) {
+						rebound = findRebound();
+						if (rebound && rebound.api !== api) selectedModelApiChanged = true;
+						if (!rebound) selectedModelRemoved = await isSelectedModelRemoved();
+						// A discovered row may be a previous endpoint's cache entry: list the current endpoint first.
+						if (rebound && !(await modelRegistry.hasCurrentModelEvidence(rebound, credentialSessionId))) {
+							if (!savedModelProviderMutationAllowed || savedModelCommitPending()) {
+								selectedModelRemoved = await isSelectedModelRemoved(rebound);
+								rebound = undefined;
+							} else {
+								await modelRegistry.refreshProvider(provider, "online", credentialSessionId);
+								rebound = findRebound();
+								if (rebound && rebound.api !== api) selectedModelApiChanged = true;
+								if (!rebound) selectedModelRemoved = await isSelectedModelRemoved();
+								else if (!(await modelRegistry.hasCurrentModelEvidence(rebound, credentialSessionId))) {
+									selectedModelRemoved = await isSelectedModelRemoved(rebound);
+									rebound = undefined;
+								}
+							}
+						}
+						if (
+							rebound &&
+							!isAuthenticatedOrKeyless(
+								await modelRegistry.getApiKey(rebound, credentialSessionId, { applyAuthHeaders: false }),
+							)
+						)
+							rebound = undefined;
+					}
+				} finally {
+					if (savedModelProviderMutationAllowed) endSavedModelRestore();
+				}
+				// A newer commit was queued meanwhile: rebind against it instead.
+				if (commitSinceSelection()) continue;
+				// A saved-chain successor is admissible only when the selected saved model was actually removed.
+				if (!rebound && selectedModelRemoved && !selectedModelApiChanged && modelFromSavedChain) {
+					if (successors.length > 0) {
+						const removalGeneration = modelRegistry.savedModelCommitGeneration;
+						await prepareSavedModelRebind(restoreDiscoverySelectors(successors), true);
+						let replacement: { model: Model<Api>; selector: string } | undefined;
+						try {
+							// Preparation advances the selection baseline. A newer catalog can restore the primary.
+							if (modelRegistry.savedModelCommitGeneration !== removalGeneration) {
+								selectionInterrupted = true;
+								continue;
+							}
+							// Snapshot synchronously: external listings may depend on releasing this reservation.
+							const captureListings = () => {
+								chainCurrent = modelRegistry.captureSavedModelListings(...providers);
+							};
+							if (savedModelProviderMutationAllowed) captureListings();
+							replacement = await findValidSavedSuccessor(successors, api, captureListings);
+						} finally {
+							if (savedModelProviderMutationAllowed) endSavedModelRestore();
+						}
+						if (commitSinceSelection()) continue;
+						if (!replacement && !(await isSelectedModelRemoved())) {
+							// Even the last candidate's failed authentication can race a restored primary.
+							selectionInterrupted = true;
+							continue;
+						}
+						if (commitSinceSelection()) continue;
+						if (replacement) {
+							rebound = replacement.model;
+							reboundSelector = replacement.selector;
+						}
+					}
+				}
+				if (chainCurrent && !chainCurrent()) {
+					if (savedModelProviderMutationAllowed) await modelRegistry.waitForSavedModelListings(...providers);
+					selectionInterrupted = true;
+					continue;
+				}
+				// The system prompt projected tool names for the selected model's api.
+				if (!rebound || rebound.api !== api) {
+					const failedModelLabel = sanitizeDisplayLine(`${provider}/${id}`);
+					throw new Error(
+						`Model ${failedModelLabel} is no longer available after its provider configuration changed.`,
+					);
+				}
+				// Tool metadata uses the model selector, and even same-API models can differ on intent.
+				let reboundPrompt = systemPrompt;
+				const reboundToolNames = activeToolNamesFor(rebound);
+				if (
+					reboundToolNames.includes("video_read") !== initialToolNames.includes("video_read") ||
+					rebound.provider !== provider ||
+					rebound.id !== id ||
+					supportsIntentField(rebound) !== supportsIntentField(selected)
+				) {
+					// Exact opt-in rebinds have finished their own discovery and released the reservation.
+					// Fence the rebuild without replacing an earlier shared or successor snapshot.
+					if (savedModelProviderMutationAllowed)
+						chainCurrent ??= modelRegistry.captureSavedModelListings(...providers);
+					const rebuilt = await rebuildSystemPrompt(reboundToolNames, toolRegistry, rebound);
+					// A commit during prompt construction must retry from the original chain position.
+					if (commitSinceSelection()) continue;
+					if (chainCurrent && !chainCurrent()) {
+						await modelRegistry.waitForSavedModelListings(...providers);
+						if (promptListingRetriesRemaining === 0) {
+							throw new Error("Model listings repeatedly changed while rebuilding the saved model prompt.");
+						}
+						promptListingRetriesRemaining--;
+						selectionInterrupted = true;
+						continue;
+					}
+					reboundPrompt = rebuilt.systemPrompt;
+				}
+				// Ordinary listings do not advance the commit generation. Wait outside the restore
+				// reservation and retain the original chain position until both fences are stable.
+				if (selectedModelRemoved) {
+					const listingsCurrent = await modelRegistry.waitForSavedModelListings(...providers, rebound.provider);
+					if (commitSinceSelection()) continue admission;
+					const verified =
+						listingsCurrent() &&
+						chainCurrent?.() &&
+						(await modelRegistry.hasCurrentModelEvidence(rebound, credentialSessionId)) &&
+						(await isSelectedModelRemoved());
+					if (sharedRestore) await modelRegistry.waitForSavedModelCommit();
+					if (commitSinceSelection()) continue admission;
+					if (!listingsCurrent()) {
+						await modelRegistry.waitForSavedModelListings(...providers, rebound.provider);
+						selectionInterrupted = true;
+						continue admission;
+					}
+					if (!verified || !modelRegistry.find(rebound.provider, rebound.id, credentialSessionId)) {
+						selectionInterrupted = true;
+						continue admission;
+					}
+				} else if (sharedRestore) {
+					await modelRegistry.waitForSavedModelCommit();
+				}
+				// A skipped earlier candidate may have returned during prompt construction or verification.
+				if (chainCurrent && !chainCurrent()) {
+					if (savedModelProviderMutationAllowed) await modelRegistry.waitForSavedModelListings(...providers);
+					selectionInterrupted = true;
+					continue;
+				}
+				if (commitSinceSelection()) continue;
+				initialToolNames = reboundToolNames;
+				systemPrompt = reboundPrompt;
+				restoredSavedSelector = reboundSelector;
+				model = rebound;
+				modelSelectedApi = rebound.api;
+				thinkingLevel = resolveThinkingLevelForModel(model, thinkingLevel);
+				selectionInterrupted = false;
+				// Shared rebinds already passed the final commit wait; don't reopen an await gap.
+				break admission;
+			}
+			if (!sharedRestore) break;
+			const generation = modelRegistry.savedModelCommitGeneration;
+			const commitPending = savedModelCommitPending();
+			await modelRegistry.waitForSavedModelCommit();
+			if (savedModelCommitPending()) continue;
+			const settledGeneration = modelRegistry.savedModelCommitGeneration;
+			if (model && (commitPending || settledGeneration !== generation || commitSinceSelection())) {
+				selectionInterrupted = true;
+				continue;
+			}
+			if (settledGeneration !== generation) continue;
+			// Ordinary listings do not move the commit generation. Never admit a stale
+			// saved selection or its provisional fallback after asynchronous startup.
+			if (model && (savedListingsCurrent?.() === false || fallbackListingsCurrent?.(model.provider) === false)) {
+				throw new Error("Model listings changed during saved model startup. Retry the session restore.");
+			}
+			break;
+		}
+		// Another process can replace models.yml without advancing this registry's
+		// queue. It may even finish publication before our final listing wait.
+		const assertFallbackConfigCurrent = (): void => {
+			if (!restoreConfig || !crossProviderFallback || !model || modelFromSavedChain) return;
+			if (
+				markerUnresolved() ||
+				(!markerWasPending && providerReloadPending(restoreConfig)) ||
+				providerConfigGeneration(restoreConfig) !== restoreFileGeneration ||
+				savedModelCommitChanged() ||
+				savedModelCommitPending() ||
+				savedListingsCurrent?.() === false ||
+				fallbackListingsCurrent?.(model.provider) === false
+			) {
+				throw new Error("Saved model provider configuration changed during startup. Retry the session restore.");
+			}
+		};
+		if (restoreConfig && crossProviderFallback && model && !modelFromSavedChain && !deferredUnrelatedFallback) {
+			// Do not wait on a setup writer that may itself need the registry.
+			// Recheck after the async lock release as well as under the writer lock.
+			try {
+				await withFileLock(
+					path.resolve(restoreConfig),
+					async () => {
+						if (!modelRegistry.isModelsConfigUnchanged(modelRegistry.getLoadedModelsConfigMtime())) {
+							throw new Error(
+								"Saved model provider configuration changed during startup. Retry the session restore.",
+							);
+						}
+						assertFallbackConfigCurrent();
+					},
+					{ retries: 1 },
+				);
+			} catch (error) {
+				if (error instanceof FileLockAcquireError) {
+					throw ModelSettingsLockedError.fromFileLockError(error);
+				}
+				throw error;
+			}
+			assertFallbackConfigCurrent();
+		}
+		if (deferredUnrelatedFallback && model && !modelFromSavedChain) {
+			const rejectedSelector = defaultModelEntries[0];
+			const headLabel = rejectedSelector ? sanitizeSavedSelectorLabel(rejectedSelector) : "saved model";
+			throw new Error(`Model ${headLabel} is no longer available after its provider configuration changed.`);
+		}
+		if (model && modelSelectedApi !== undefined && model.api !== modelSelectedApi) {
+			const failedModelLabel = sanitizeDisplayLine(`${model.provider}/${model.id}`);
+			throw new Error(`Model ${failedModelLabel} is no longer available after its provider configuration changed.`);
 		}
 
 		const appendOnlyContext =
@@ -6896,18 +7914,30 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			const hasExplicitScopePolicy =
 				modelRegistry.authStorage.hasSessionCredentialSelector(provider, credentialSessionId) ||
 				modelRegistry.authStorage.hasSessionCredentialAuto(provider, credentialSessionId);
-			const resolution = await lookupSessionApiKey(
-				modelRegistry,
-				provider,
-				credentialSessionId,
-				liveModel,
-				!hasExplicitScopePolicy,
-				signal,
-			);
-			resolvedCredentialScopes.set(provider, resolution.credentialSessionId);
-			return resolution.credentialRowId === undefined
-				? { apiKey: resolution.apiKey }
-				: { apiKey: resolution.apiKey, credentialId: resolution.credentialRowId };
+			const resolveOnce = async () => {
+				modelRegistry.synchronizeProviderCredential(provider);
+				const snapshot = captureProviderSendCredentialSnapshot(modelRegistry, { provider });
+				const resolution = await lookupSessionApiKey(
+					modelRegistry,
+					provider,
+					credentialSessionId,
+					liveModel,
+					!hasExplicitScopePolicy,
+					signal,
+				);
+				const current = captureProviderSendCredentialSnapshot(modelRegistry, { provider });
+				return { resolution, generation: snapshot.generation, stable: current.generation === snapshot.generation };
+			};
+			let resolved = await resolveOnce();
+			if (!resolved.stable) resolved = await resolveOnce();
+			resolvedCredentialScopes.set(provider, resolved.resolution.credentialSessionId);
+			return {
+				apiKey: resolved.resolution.apiKey,
+				credentialGeneration: resolved.generation,
+				...(resolved.resolution.credentialRowId === undefined
+					? {}
+					: { credentialId: resolved.resolution.credentialRowId }),
+			};
 		};
 		const resolvedCredentialType = (provider: string): "api_key" | "oauth" | undefined => {
 			const scope = resolvedCredentialScopes.has(provider)
@@ -6923,11 +7953,12 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				systemPrompt,
 				model,
 				thinkingLevel: toReasoningEffort(thinkingLevel),
-				tools: initialTools,
+				tools: buildInitialTools(),
 				...(options.forkContextSeed && !hasExistingSession
 					? { messages: options.forkContextSeed.agentMessages }
 					: {}),
 			},
+			disableReasoning: thinkingLevel === ThinkingLevel.Off,
 			convertToLlm: convertToLlmFinal,
 			onPayload,
 			onResponse,
@@ -7024,9 +8055,29 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 									};
 								})()
 							: {};
+					const credentialScope = resolvedCredentialScopes.has(streamModel.provider)
+						? resolvedCredentialScopes.get(streamModel.provider)
+						: credentialSessionId;
+					const credentialSnapshot: ProviderSendCredentialSnapshot = {
+						...(providerOptions.credentialGeneration === undefined
+							? {}
+							: { generation: providerOptions.credentialGeneration }),
+					};
+					const freshness = createProviderSendFreshness(
+						modelRegistry,
+						streamModel,
+						credentialScope,
+						credentialSnapshot,
+						providerOptions.signal ?? streamOptions?.signal,
+					);
+					const onProviderDispatch = composeProviderDispatchCallbacks(
+						providerOptions.onProviderDispatch,
+						freshness,
+					);
 					return streamSimple(providerModel, context, {
 						...scopedOptions,
 						...antigravityAcpOptions,
+						...(onProviderDispatch ? { onProviderDispatch } : {}),
 						onAuthError: async (provider, oldKey, error) => {
 							const resolvedScope = resolvedCredentialScopes.has(provider)
 								? resolvedCredentialScopes.get(provider)
@@ -7051,6 +8102,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 								)
 							) {
 								return undefined;
+							}
+							// The replacement credential is the one the retried dispatch will send; refresh
+							// the freshness capture so its own deliberate rotation passes this attempt.
+							if (replacement.credentialGeneration !== undefined) {
+								credentialSnapshot.generation = replacement.credentialGeneration;
 							}
 							// The retry re-dispatches this same model object, so its generated header must
 							// follow the replacement row. streamSimple permits one auth replacement on
@@ -7165,10 +8221,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		const listDeclaredSessionMcpServers = async (): Promise<SessionMcpDeclaredServer[]> => {
 			const currentSessionManager = session?.sessionManager ?? sessionManager;
 			const currentConfinedMcp = currentSessionManager.isFilesystemConfined();
-			const projectMcp = nativeProjectMcpAutoload(settings, currentConfinedMcp);
+			const projectMcp = nativeProjectMcpAutoload(settings, currentConfinedMcp, requireProjectMcpOptIn);
 			const loaded = await loadAllMCPConfigs(currentSessionManager.getCwd(), {
 				agentDir,
 				enableProjectConfig: projectMcp.enableProjectConfig,
+				excludeProjectScope: projectMcp.excludeProjectScope,
 				autoloadOnly: false,
 				includeDisabled: true,
 				nativeOnly: true,
@@ -7360,6 +8417,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			},
 			skillsSettings: settings.getGroup("skills"),
 			modelRegistry,
+			deferredModelProviders,
 			taskDepth,
 			taskPool,
 			workflowGatePublication: isCanonicalSubSession ? "local" : "endpoint",
@@ -7387,6 +8445,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			},
 			reloadSshTool,
 			requestedToolNames: requestedToolNameSet,
+			strictToolAllowlist: options.strictToolAllowlist,
 			explicitEmptyToolSelection: hasExplicitEmptyToolSelection,
 			discoverableToolAllowedNames: options.discoverableToolAllowedNames,
 			mcpDiscoveryEnabled,
@@ -7423,6 +8482,66 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			forkContextSeed: options.forkContextSeed,
 			providerSessionState: options.providerSessionState,
 		});
+		// A constructed session owns resources even if a later startup check fails.
+		hasSession = true;
+		// Register terminal cleanup before any startup check can throw so a rejected
+		// construction still unregisters the agent, retires owned jobs, and closes owned
+		// settings/auth storage once registered tool cleanup has settled.
+		{
+			let cleanupPromise: Promise<void> | undefined;
+			const finishCleanup = async (): Promise<void> => {
+				if (cleanupPromise) return cleanupPromise;
+				const cleanup = (async () => {
+					const failures: unknown[] = [];
+					try {
+						registration.unregister();
+						releaseCredentialDisabledSubscription();
+						releaseLocalProtocolOverride();
+					} catch (error) {
+						failures.push(error);
+					} finally {
+						try {
+							if (!options.parentTaskPrefix) {
+								retireOwnedRegistrationsForEndpoint(
+									AsyncJobManager.endpointIdOf(asyncJobManager) ?? asyncJobEndpointId,
+								);
+								AsyncJobManager.unregisterManager(asyncJobManager);
+							}
+						} catch (error) {
+							failures.push(error);
+						}
+					}
+					if (failures.length > 0) throw new AggregateError(failures, "SDK disposal cleanup failed.");
+				})();
+				cleanupPromise = cleanup;
+				void cleanup.catch(() => {});
+				return cleanup;
+			};
+			let ownedResourceCleanupPromise: Promise<void> | undefined;
+			const finishOwnedResourceCleanup = async (): Promise<void> => {
+				if (ownedResourceCleanupPromise) return ownedResourceCleanupPromise;
+				const cleanup = (async () => {
+					const failures: unknown[] = [];
+					try {
+						await closeOwnedAuthStorage();
+					} catch (error) {
+						failures.push(error);
+					}
+					try {
+						await closeOwnedSettings();
+					} catch (error) {
+						failures.push(error);
+					}
+					if (failures.length > 0) throw new AggregateError(failures, "SDK disposal cleanup failed.");
+				})();
+				ownedResourceCleanupPromise = cleanup;
+				void cleanup.catch(() => {});
+				return cleanup;
+			};
+			session.registerToolSessionCleanup(finishCleanup);
+			// Owned auth storage/settings close only after every registered tool cleanup settles.
+			session[postToolSessionCleanupCapability](finishOwnedResourceCleanup);
+		}
 		// Empty-config grants can acquire session servers later, without a deferred starter.
 		// Their restores still belong to teardown, and must never disconnect a successor.
 		if (sessionMcpGrant) {
@@ -7437,11 +8556,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		if (interruptedMaterialization && !hasExplicitModel && model && !recoveredSessionDefault) {
 			const recovered = recoveredMaterializationDefaultChain;
 			if (recovered && recovered.entries.length > 0) {
+				const recoveredModel = model;
 				const targetSessionId = sessionManager.getSessionId();
-				await withMaterializationEvidence(settings, durableSnapshot => {
+				let recoveryValidated = false;
+				let recoveryFailure = "unavailable";
+				await withMaterializationEvidence(settings, (durableSnapshot, enabledPatterns, disabledProviders) => {
 					if (sessionManager.getSessionId() !== targetSessionId) return;
-					// Startup awaits can outlive a newer durable default write or chain append.
-					// Re-read both the receipt and the persisted target chain before publishing.
+					// Startup awaits can outlive a newer durable default write, chain append,
+					// or enabledModels narrowing. Re-read the receipt, persisted target chain,
+					// and current durable enabledModels policy before publishing.
 					const currentDefaultEntries = normalizeModelSelectorValue(settings.getModelRole("default"));
 					const recoveryStillCurrent =
 						currentDefaultEntries.length === recovered.entries.length &&
@@ -7450,30 +8573,74 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 							durableSnapshot,
 							settings,
 							sessionId: sessionManager.getSessionId(),
-							transcriptIdentity: sessionManager.getModelProfileMaterializationTranscriptIdentity(),
+							transcriptIdentity: modelProfileMaterializationTranscriptIdentity(sessionManager.getSessionFile()),
+							legacyTranscriptIdentity: sessionManager.getModelProfileMaterializationTranscriptIdentity(),
 							persistedChain: session.getConfiguredModelChainState("default"),
 							persistedChainEntryId: session.sessionManager.getModelProfileMaterializationKey(),
 							currentDefaultEntries,
 						});
-					if (recoveryStillCurrent) {
-						if (sessionManager.isReadOnlySnapshot()) {
-							session.installRecoveredDefaultFallbackChain(
-								recovered.entries,
-								undefined,
-								recovered.activeIndex,
-								recovered.skips,
-								{
-									emitResolutionEvent: false,
-								},
-							);
-						} else {
-							session.setConfiguredModelChain("default", recovered.entries, "modelRoles");
-						}
+					if (!recoveryStillCurrent) {
+						recoveryFailure = "stale";
+						return;
 					}
+					if (disabledProviders.includes(recoveredModel.provider)) {
+						throw new Error(
+							"Recovered session model is prohibited by the durable disabledProviders policy before session publication.",
+						);
+					}
+					if (
+						!isModelAllowedByEnabledPatternsSync(
+							recoveredModel,
+							enabledPatterns,
+							modelRegistry,
+							modelMatchPreferences,
+							credentialSessionId,
+						)
+					) {
+						recoveryFailure = "policy";
+						return;
+					}
+					if (sessionManager.isReadOnlySnapshot()) {
+						session.installRecoveredDefaultFallbackChain(
+							recovered.entries,
+							undefined,
+							recovered.activeIndex,
+							recovered.skips,
+							{
+								emitResolutionEvent: false,
+							},
+						);
+					} else {
+						session.setConfiguredModelChain("default", recovered.entries, "modelRoles");
+					}
+					recoveryValidated = true;
 				});
+				// Do not expose the receipt-derived model installed in Agent.initialState
+				// unless final evidence validation succeeded under the durable lock.
+				if (!recoveryValidated) {
+					if (recoveryFailure === "policy") {
+						throw new Error(
+							"Recovered session model is no longer allowed by the durable enabledModels policy before session publication.",
+						);
+					}
+					if (recoveryFailure === "stale") {
+						throw new Error(
+							"Recovered session model evidence was invalidated by a newer durable default write before session publication.",
+						);
+					}
+					throw new Error("Recovered session model evidence could not be validated before session publication.");
+				}
 			}
 		}
-		if (retainedRecoveryBindingsAfterLateRestore) session.markStartupRecoveryBindingsRequired();
+		// Only a successful saved-chain restore owns the startup model. An explicit model,
+		// useCurrentDefault, or a rejected selector must not inherit the transcript marker.
+		const restoredPreservedDefault =
+			persistedDefaultChain?.preserveGlobalProfile === true &&
+			!interruptedMaterialization &&
+			restoredSavedSelector !== undefined;
+		if (needsModelSelection || retainedRecoveryBindingsAfterLateRestore || restoredPreservedDefault) {
+			session.markStartupRecoveryBindingsRequired();
+		}
 		if (recoveredSessionDefault)
 			session.installRecoveredDefaultFallbackChain(
 				recoveredSessionDefault.entries,
@@ -7487,7 +8654,6 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// durable warning for interactive and print consumers; ACP delivery is
 		// carried by the host replay ring through the internal runtime seam above.
 		if (autoroutingInactive) session.configWarnings.push(AUTOROUTING_INACTIVE_WARNING);
-		hasSession = true;
 		if (options.inheritedContext) {
 			const inheritedGate = options.inheritedContext;
 			inheritedGate.onInstall((context, runtimeAuth) => {
@@ -7525,6 +8691,50 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					allowPersistedChildren,
 					grant,
 					jobs,
+					renewGrant: async () => {
+						if (
+							!subsessionsActive ||
+							parentHostStopped ||
+							!hasSession ||
+							session.isDisposed ||
+							sessionManager.getSessionId() !== parentSessionId
+						)
+							return undefined;
+						try {
+							const nextGrant = await createParentGrant(sessionCwd);
+							if (
+								!subsessionsActive ||
+								parentHostStopped ||
+								!hasSession ||
+								session.isDisposed ||
+								sessionManager.getSessionId() !== parentSessionId
+							) {
+								nextGrant.revoke();
+								return undefined;
+							}
+							return nextGrant;
+						} catch (error) {
+							logger.warn("Failed to renew subsession authority after parent Broker loss", {
+								cwd: sessionCwd,
+								error: safeErrorForLog(error),
+							});
+							return undefined;
+						}
+					},
+					activateGrant: nextGrant => {
+						if (
+							!subsessionsActive ||
+							parentHostStopped ||
+							!hasSession ||
+							session.isDisposed ||
+							sessionManager.getSessionId() !== parentSessionId
+						)
+							return false;
+						const previousGrant = parentCapabilityGrant;
+						parentCapabilityGrant = nextGrant;
+						if (previousGrant && previousGrant !== nextGrant) previousGrant.revoke();
+						return true;
+					},
 				});
 			subsessionsActive = true;
 			closeSubsessions = bindSubsessions(parentCapabilityGrant, cwd);
@@ -7678,52 +8888,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			build: buildMcpNotificationBatchMessage,
 		});
 
-		// Attach the live session to the pre-registered ref so peers can route IRC
-		// messages here. Refresh sessionFile in case it was unavailable at pre-register
-		// time. The registered terminal cleanup below unregisters on teardown.
-		agentRegistry.attachSession(resolvedAgentId, session, sessionManager.getSessionFile() ?? null);
-		{
-			let cleanupPromise: Promise<void> | undefined;
-			const finishCleanup = async (): Promise<void> => {
-				if (cleanupPromise) return cleanupPromise;
-				const cleanup = (async () => {
-					const failures: unknown[] = [];
-					try {
-						agentRegistry.unregister(resolvedAgentId);
-						releaseCredentialDisabledSubscription();
-						releaseLocalProtocolOverride();
-					} catch (error) {
-						failures.push(error);
-					} finally {
-						try {
-							if (!options.parentTaskPrefix) {
-								retireOwnedRegistrationsForEndpoint(
-									AsyncJobManager.endpointIdOf(asyncJobManager) ?? asyncJobEndpointId,
-								);
-								AsyncJobManager.unregisterManager(asyncJobManager);
-							}
-						} catch (error) {
-							failures.push(error);
-						}
-						try {
-							await closeOwnedAuthStorage();
-						} catch (error) {
-							failures.push(error);
-						}
-						try {
-							await closeOwnedSettings();
-						} catch (error) {
-							failures.push(error);
-						}
-					}
-					if (failures.length > 0) throw new AggregateError(failures, "SDK disposal cleanup failed.");
-				})();
-				cleanupPromise = cleanup;
-				void cleanup.catch(() => {});
-				return cleanup;
-			};
-			session.registerToolSessionCleanup(finishCleanup);
-		}
+		// Attach only after startup recovery, and only to the original registration.
+		registration.attach(session, sessionManager.getSessionFile() ?? null);
 
 		if (model?.api === "openai-codex-responses") {
 			const codexModel = model;
@@ -7775,6 +8941,9 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// triggers it. `deferMemoryBackendStartup` keeps the caller-driven timing.
 		const startMemoryBackend = (): Promise<void> => {
 			if (memoryStartupTask) return memoryStartupTask;
+			// Consolidation can send prior rollouts through a settings default
+			// independently of prompt admission. Leave deferred startup retryable.
+			if (needsModelSelection && !session.model) return Promise.resolve();
 			memoryStartupTask = logger.time("startMemoryStartupTask", async () => {
 				// The legacy startup call is the sole activation boundary. `prewarm()` records
 				// that trigger while retaining the service's typed diagnostic on initialization
@@ -7822,7 +8991,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			let ownedMcpToolsSync: Promise<void> = Promise.resolve();
 			let ownedMcpToolPublication: Promise<void> = ownedMcpToolsSync;
 			let acceptingOwnedMcpTools = true;
-			const syncOwnedMcpTools = (tools: readonly CustomTool[]): Promise<void> => {
+			const syncOwnedMcpTools = (inputTools: readonly CustomTool[]): Promise<void> => {
+				const tools = strictToolAllowlist ? inputTools.filter(tool => isStrictToolAllowed(tool.name)) : inputTools;
 				if (!acceptingOwnedMcpTools) return ownedMcpToolsSync;
 				ownedMcpToolPublication = ownedMcpToolsSync.then(async () => {
 					if (session.isDisposed || mcpManager !== manager) return;
@@ -8003,7 +9173,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			if (!manager) return;
 			let inheritedMcpToolsSync: Promise<void> = Promise.resolve();
 			const syncInheritedTools = (tools: readonly CustomTool[]): Promise<void> => {
-				const snapshot = [...tools];
+				const snapshot = [...tools].filter(tool => isStrictToolAllowed(tool.name));
 				inheritedMcpToolsSync = inheritedMcpToolsSync
 					.then(async () => {
 						if (session.isDisposed) return;
@@ -8067,7 +9237,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		// registered once in the session-owned catalog. A pending conventional
 		// deferral wires its own callbacks from the starter after it connects, so
 		// nothing is wired here yet.
-		if (mcpManager && !options.mcpManager && explicitMcpConfigPath === undefined && !deferredConventionalMcp) {
+		if (mcpManager && !suppliedMcpManager && explicitMcpConfigPath === undefined && !deferredConventionalMcp) {
 			if (publishOwnedMcpTools) {
 				wireOwnedMcpToolSync();
 			} else if (!ownsMcpManager) {
@@ -8333,13 +9503,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			eventBus,
 			gjcRuntimeSnapshot: gjcRuntimeStore,
 		};
+		// Session initialization can itself yield after the model admission check.
+		assertFallbackConfigCurrent();
 		bindSessionClientControlResources(creationResult);
 		return creationResult;
 	} catch (error) {
 		parentCapabilityGrant?.revoke();
 		releaseSavedModelRestore?.();
 		// Capture pending owner work before asynchronous startup teardown can yield.
-		const startupPythonCleanup = disposeKernelSessionsByOwner(evalKernelOwnerId);
+		const startupPythonCleanup = disposeKernelSessionsByOwnerIfLoaded(evalKernelOwnerId);
 		void startupPythonCleanup.catch(() => {});
 		let cleanupDiagnostic: unknown;
 		let ownedMcpCleanupFailed = false;
@@ -8378,12 +9550,22 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					await session.awaitDisposeCompletion();
 				}
 			});
-			await attemptCleanup(() => startupPythonCleanup);
-		} else {
-			if (hasRegistered)
+			if (asyncJobManagerAdmitted && asyncJobManager) {
+				const failedAsyncJobManager = asyncJobManager;
 				await attemptCleanup(() => {
-					agentRegistry.unregister(resolvedAgentId);
+					// Disposing this failed session cleared the process-global manager it owned.
+					// Restore the most recent still-live previous owner unless a newer session
+					// installed one while disposal awaited; terminated predecessors are skipped.
+					const current = AsyncJobManager.instance();
+					if (current === undefined || current === failedAsyncJobManager)
+						AsyncJobManager.setInstance(resolveLiveAsyncJobManager(priorAsyncJobManager));
 				});
+			}
+			await attemptCleanup(() => startupPythonCleanup);
+		}
+		// Startup can fail before terminal cleanup is installed, even after construction.
+		await attemptCleanup(() => registration.unregister());
+		if (!hasSession) {
 			// Admission happens before session construction. Any later startup failure
 			// must release this manager's endpoint mapping; a failed restoration cannot
 			// prevent disposal of the owned manager or other startup resources.
@@ -8392,7 +9574,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 				if (asyncJobManagerAdmitted)
 					await attemptCleanup(() => {
 						if (AsyncJobManager.instance() === ownedAsyncJobManager)
-							AsyncJobManager.setInstance(priorAsyncJobManager);
+							AsyncJobManager.setInstance(resolveLiveAsyncJobManager(priorAsyncJobManager));
 					});
 				await attemptCleanup(async () => {
 					await ownedAsyncJobManager.dispose({ timeoutMs: 100 });
@@ -8404,7 +9586,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 					ownedMcpCleanupError = cleanupError;
 				});
 			await attemptCleanup(() => startupPythonCleanup);
-			await attemptCleanup(() => disposeVmContextsByOwner(evalKernelOwnerId));
+			await attemptCleanup(() => disposeVmContextsByOwnerIfLoaded(evalKernelOwnerId));
 			await attemptCleanup(closeOwnedSettings);
 		}
 		await attemptCleanup(async () => {

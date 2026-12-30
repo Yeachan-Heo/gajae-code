@@ -7,6 +7,7 @@ import { ArtifactManager } from "../src/session/artifacts";
 import {
 	ManagedSessionDescendantStore,
 	prepareManagedDirectoryRoot,
+	publishManagedFileNoReplace,
 } from "../src/session/internal/managed-session-storage";
 import { expectedDirectoryRoot } from "./helpers/managed-directory-root";
 
@@ -41,6 +42,364 @@ function makeArtifactFixture(): ArtifactFixture {
 }
 
 describe("exact managed artifact cleanup", () => {
+	it("preserves the winner of an exact-text collision after ID allocation", async () => {
+		const { root } = makeArtifactFixture();
+		const manager = new ArtifactManager(path.join(root, "explicit"));
+		const allocate = manager.allocatePath.bind(manager);
+		let target = "";
+		using _hook = vi.spyOn(manager, "allocatePath").mockImplementationOnce(async toolType => {
+			const allocation = await allocate(toolType);
+			if (!allocation.path) throw new Error("Expected a path-backed allocation");
+			target = allocation.path;
+			await Bun.write(target, "winner");
+			return allocation;
+		});
+		expect(await manager.publishExactText("candidate")).toEqual({
+			outcome: "failed",
+			diagnostic: "destination_conflict",
+		});
+		expect(await Bun.file(target).text()).toBe("winner");
+	});
+
+	for (const replace of [false, true]) {
+		const action = replace ? "preserves a same-byte replacement" : "removes the original";
+		it(`exact-text verification failure ${action}`, async () => {
+			const { root, manager, store } = makeArtifactFixture();
+			let target = "";
+			using _hook = vi.spyOn(store, "readExpected").mockImplementationOnce(filename => {
+				target = path.join(root, filename);
+				if (replace) {
+					fs.renameSync(target, `${target}.original`);
+					fs.copyFileSync(`${target}.original`, target);
+				}
+				return null;
+			});
+			expect(await manager.publishExactText("candidate")).toEqual({
+				outcome: "failed",
+				diagnostic: "artifact publication verification failed",
+			});
+			expect(target).toBe(path.join(root, "0.evicted.log"));
+			if (replace) expect(await Bun.file(target).text()).toBe("candidate");
+			else expect(fs.existsSync(target)).toBe(false);
+		});
+	}
+
+	it.skipIf(process.platform === "win32")("refuses an extra source link before a receipted rename", async () => {
+		const { root } = makeArtifactFixture();
+		const destination = path.join(root, "destination.md");
+		const alias = path.join(root, "alias");
+		const rename = native.renameNoReplacePathAsync;
+		let source = "";
+		using _hook = vi.spyOn(native, "renameNoReplacePathAsync").mockImplementation(async (...args) => {
+			source = args[0];
+			fs.linkSync(source, alias);
+			return rename(...args);
+		});
+		const receipt = vi.fn();
+		await expect(
+			publishManagedFileNoReplace(destination, Buffer.from("payload"), undefined, undefined, "default", receipt),
+		).rejects.toThrow("identity_mismatch");
+		expect(receipt).not.toHaveBeenCalled();
+		expect(fs.existsSync(destination)).toBe(false);
+		expect(fs.statSync(source).ino).toBe(fs.statSync(alias).ino);
+		expect(await Bun.file(alias).text()).toBe("payload");
+	});
+
+	for (const state of ["committed", "unknown"] as const) {
+		it(`reports an unreceipted ${state} rename and compensates only prior receipts`, async () => {
+			const { root } = makeArtifactFixture();
+			const manager = new ArtifactManager(path.join(root, "explicit"));
+			const attempt = await manager.createAttemptStaging("terminal");
+			await attempt.replaceNamed("one.md", "one");
+			await attempt.replaceNamed("two.md", "two");
+			const rename = native.renameNoReplacePathAsync;
+			const targets: string[] = [];
+			const alias = path.join(root, "alias");
+			const fault = new Error("native result lost");
+			const remove = vi.spyOn(manager, "removeNamedBestEffort");
+			const hook = vi.spyOn(native, "renameNoReplacePathAsync").mockImplementation(async (...args) => {
+				targets.push(args[1]);
+				if (targets.length === 1) return rename(...args);
+				if (state === "committed" && process.platform !== "win32") {
+					// Simulate an alias appearing *after* the native source check. Exercise
+					// the real commit and terminal identity failure without a second preflight.
+					expect(args[3]?.nlink).toBe(1n);
+					fs.linkSync(args[0], alias);
+					return rename(args[0], args[1], args[2]);
+				}
+				const result = await rename(...args);
+				if (state === "unknown") throw fault;
+				// Windows can lose the terminal identity even when rename succeeded.
+				return { ...result, identity: undefined };
+			});
+			try {
+				const failure = await manager.commitAttemptStaging(attempt, "terminal").catch((error: unknown) => error);
+				expect(targets).toHaveLength(2);
+				const [first, current] = targets as [string, string];
+				if (!(failure instanceof Error)) throw new Error("Expected publication failure");
+				expect(failure.message).toContain(`${path.basename(current)}: ${state}`);
+				expect(failure.message).toContain("reconciliation required");
+				expect(failure.message).not.toContain(root);
+				if (state === "unknown") expect(failure.cause).toBe(fault);
+				else if (process.platform === "win32")
+					expect(failure.cause).toMatchObject({ message: "managed_publish_identity_unavailable" });
+				else
+					expect(failure.cause).toMatchObject({ classification: "identity_mismatch", stagingCleanupSafe: false });
+				expect(remove.mock.calls.map(([name]) => name)).toEqual([path.basename(first)]);
+				expect(fs.existsSync(first)).toBe(false);
+				expect(fs.existsSync(current)).toBe(true);
+				if (state === "committed" && process.platform !== "win32")
+					expect(fs.statSync(current).ino).toBe(fs.statSync(alias).ino);
+			} finally {
+				hook.mockRestore();
+				remove.mockRestore();
+			}
+		});
+	}
+
+	for (const code of ["invalid_request", "atomic_unavailable"]) {
+		it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
+			`uses only the post-unlink generation for staged rollback on ${code}`,
+			async () => {
+				const { root } = makeArtifactFixture();
+				const manager = new ArtifactManager(path.join(root, "explicit"));
+				const attempt = await manager.createAttemptStaging("terminal");
+				await attempt.replaceNamed("one.md", "one");
+				await attempt.replaceNamed("two.md", "two");
+				const publish = native.renameNoReplacePathAsync;
+				const link = vi.spyOn(native, "linkNoReplacePathAsync");
+				const receipt = vi.spyOn(native, "publishLinkedFileNoReplaceAsync");
+				const targets: string[] = [];
+				const hook = vi.spyOn(native, "renameNoReplacePathAsync").mockImplementation(async (...args) => {
+					targets.push(args[1]);
+					if (targets.length === 1) return publish(...args);
+					return {
+						ok: false,
+						code,
+						reason: code,
+						primitive: "renameat2_noreplace",
+						mutationState: "not_committed",
+						durabilityState: "not_attempted",
+						phase: code === "invalid_request" ? "preflight" : "rename",
+						diagnostic: { schemaVersion: 1, collectionState: "unavailable" },
+					};
+				});
+				try {
+					await manager.commitAttemptStaging(attempt, "terminal");
+					expect(targets).toHaveLength(2);
+					expect(receipt).toHaveBeenCalledTimes(1);
+					expect(link).not.toHaveBeenCalled();
+					expect(fs.existsSync(receipt.mock.calls[0][0])).toBe(false);
+					expect(fs.statSync(targets[1]).nlink).toBe(1);
+					await manager.rollbackLastAttemptCommit(attempt);
+					for (const target of targets) expect(fs.existsSync(target)).toBe(false);
+					const ordinary = path.join(manager.dir, "ordinary.md");
+					await publishManagedFileNoReplace(ordinary, Buffer.from("ordinary"));
+					expect(link).not.toHaveBeenCalled();
+					expect(receipt).toHaveBeenCalledTimes(2);
+					expect(await Bun.file(ordinary).text()).toBe("ordinary");
+					expect(fs.statSync(ordinary).nlink).toBe(1);
+				} finally {
+					hook.mockRestore();
+					link.mockRestore();
+					receipt.mockRestore();
+				}
+			},
+		);
+	}
+	it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
+		"compensates a linked file on a later collision without exchange or deleting the winner",
+		async () => {
+			const { root } = makeArtifactFixture();
+			const manager = new ArtifactManager(path.join(root, "explicit"));
+			const attempt = await manager.createAttemptStaging("terminal");
+			await attempt.replaceNamed("one.md", "one");
+			await attempt.replaceNamed("two.md", "two");
+			const targets: string[] = [];
+			const rename = vi.spyOn(native, "renameNoReplacePathAsync").mockImplementation(async (_, target) => {
+				targets.push(target);
+				if (targets.length === 2) await Bun.write(target, "winner");
+				return {
+					ok: false,
+					code: "invalid_request",
+					reason: "invalid_request",
+					primitive: "renameat2_noreplace",
+					mutationState: "not_committed",
+					durabilityState: "not_attempted",
+					phase: "preflight",
+					diagnostic: { schemaVersion: 1, collectionState: "unavailable" },
+				};
+			});
+			const unlink = native.exactUnlink;
+			const remove = vi.spyOn(native, "exactUnlink").mockImplementation((name, expected) => {
+				if (!expected.retirePublication) throw new Error("exchange unsupported");
+				return unlink(name, expected);
+			});
+			try {
+				await expect(manager.commitAttemptStaging(attempt, "terminal")).rejects.toThrow("destination_conflict");
+				expect(targets).toHaveLength(2);
+				expect(fs.existsSync(targets[0])).toBe(false);
+				expect(await Bun.file(targets[1]).text()).toBe("winner");
+				expect(
+					remove.mock.calls.some(([name, expected]) => name.endsWith(".staging") && expected.retirePublication),
+				).toBe(true);
+				expect(
+					fs
+						.readdirSync(manager.dir, { withFileTypes: true })
+						.filter(
+							entry =>
+								(entry.name.endsWith(".staging") && !(entry.isDirectory() && entry.name === ".staging")) ||
+								entry.name.startsWith(".gjc-remove-"),
+						),
+				).toEqual([]);
+			} finally {
+				remove.mockRestore();
+				rename.mockRestore();
+			}
+		},
+	);
+	for (const fault of ["lost", "stale", "missing"] as const) {
+		it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
+			`preserves an unproven link publication: ${fault}`,
+			async () => {
+				const { root } = makeArtifactFixture();
+				const manager = new ArtifactManager(path.join(root, "explicit"));
+				const attempt = await manager.createAttemptStaging("terminal");
+				await attempt.replaceNamed("one.md", "one");
+				const target = path.join(manager.dir, "one.md");
+				const publish = native.publishLinkedFileNoReplaceAsync;
+				const rename = vi.spyOn(native, "renameNoReplacePathAsync").mockResolvedValueOnce({
+					ok: false,
+					code: "invalid_request",
+					reason: "invalid_request",
+					primitive: "renameatx_np_excl",
+					mutationState: "not_committed",
+					durabilityState: "not_attempted",
+					phase: "preflight",
+					diagnostic: { schemaVersion: 1, collectionState: "unavailable" },
+				});
+				const linked = vi
+					.spyOn(native, "publishLinkedFileNoReplaceAsync")
+					.mockImplementationOnce(async (...args) => {
+						const result = await publish(...args);
+						if (!result.ok) throw new Error(`unexpected link failure: ${result.code}`);
+						if (fault === "lost") throw new Error("lost link reply");
+						if (fault === "missing") return { ...result, identity: undefined };
+						fs.copyFileSync(target, `${target}.new`);
+						fs.renameSync(`${target}.new`, target);
+						return result;
+					});
+				try {
+					const result = manager.commitAttemptStaging(attempt, "terminal");
+					await expect(result).rejects.toThrow(
+						fault === "stale" ? "rollback" : `one.md: ${fault === "lost" ? "unknown" : "committed"}`,
+					);
+					expect(linked).toHaveBeenCalledTimes(1);
+					expect(await Bun.file(target).text()).toBe("one");
+				} finally {
+					rename.mockRestore();
+					linked.mockRestore();
+				}
+			},
+		);
+	}
+	it.skipIf(process.platform !== "linux")(
+		"preserves a rewritten retained staging file after a collision",
+		async () => {
+			const { manager, root } = makeArtifactFixture();
+			await manager.publishNamedNoReplace("collision.md", Buffer.from("winner"));
+			const rename = native.RecoveryFsRoot.prototype.renameManagedFileNoReplace;
+			let source = "";
+			const hook = vi
+				.spyOn(native.RecoveryFsRoot.prototype, "renameManagedFileNoReplace")
+				.mockImplementation(function (this: native.RecoveryFsRoot, ...args) {
+					const outcome = rename.apply(this, args);
+					if (!outcome.ok && args[1] === "collision.md") {
+						source = path.join(root, args[0]);
+						const before = fs.statSync(source, { bigint: true });
+						fs.writeFileSync(source, "racer");
+						expect(fs.statSync(source, { bigint: true }).ino).toBe(before.ino);
+					}
+					return outcome;
+				});
+			try {
+				await expect(manager.publishNamedNoReplace("collision.md", Buffer.from("loser"))).rejects.toThrow(
+					"managed_publish_reconcile_failed",
+				);
+				expect(await Bun.file(source).text()).toBe("racer");
+				expect(await Bun.file(path.join(root, "collision.md")).text()).toBe("winner");
+			} finally {
+				hook.mockRestore();
+			}
+		},
+	);
+
+	it.skipIf(process.platform !== "linux")("never refreshes a retained receipt after native publication", async () => {
+		const { manager, root } = makeArtifactFixture();
+		const attempt = await manager.createAttemptStaging("terminal");
+		fixtureStores.push(attempt.getManagedStore()!);
+		await attempt.save("candidate", "tool");
+		const target = path.join(root, "0.tool.log");
+		const rename = native.RecoveryFsRoot.prototype.renameManagedFileNoReplace;
+		let changed = false;
+		const hook = vi.spyOn(native.RecoveryFsRoot.prototype, "renameManagedFileNoReplace").mockImplementation(function (
+			this: native.RecoveryFsRoot,
+			...args
+		) {
+			const result = rename.apply(this, args);
+			if (result.ok && args[1] === "0.tool.log") {
+				Bun.sleepSync(10);
+				fs.linkSync(target, `${target}.alias`);
+				fs.unlinkSync(`${target}.alias`);
+				changed = fs.statSync(target, { bigint: true }).ctimeNs.toString() !== result.identity!.ctimeNs;
+			}
+			return result;
+		});
+		try {
+			await manager.commitAttemptStaging(attempt, "terminal");
+			expect(changed).toBe(true);
+			await expect(manager.rollbackLastAttemptCommit(attempt)).rejects.toThrow("0.tool.log");
+			expect(await Bun.file(target).text()).toBe("candidate");
+		} finally {
+			hook.mockRestore();
+		}
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"rejects a path generation changed between rename and receipt delivery",
+		async () => {
+			const { root } = makeArtifactFixture();
+			const manager = new ArtifactManager(path.join(root, "explicit"));
+			const attempt = await manager.createAttemptStaging("terminal");
+			await attempt.save("candidate", "tool");
+			const rename = native.renameNoReplacePathAsync;
+			const target = path.join(manager.dir, "0.tool.log");
+			const hook = vi.spyOn(native, "renameNoReplacePathAsync").mockImplementation(async (...args) => {
+				const result = await rename(...args);
+				if (result.ok && args[1] === target) {
+					await Bun.sleep(10);
+					fs.linkSync(target, `${target}.alias`);
+					fs.unlinkSync(`${target}.alias`);
+					expect(fs.statSync(target, { bigint: true }).ctimeNs.toString()).not.toBe(result.identity!.ctimeNs);
+				}
+				return result;
+			});
+			try {
+				const failure = await manager.commitAttemptStaging(attempt, "terminal").catch((error: unknown) => error);
+				if (!(failure instanceof AggregateError))
+					throw new Error("Expected publication and rollback failures", { cause: failure });
+				expect(failure.errors.map(error => error.message)).toEqual([
+					"managed_publish_identity_mismatch",
+					"Failed to roll back published artifacts: 0.tool.log",
+				]);
+				await manager.rollbackLastAttemptCommit(attempt);
+				expect(await Bun.file(target).text()).toBe("candidate");
+			} finally {
+				hook.mockRestore();
+			}
+		},
+	);
+
 	it("removes only the requested named artifact and preserves concurrent native-looking residue", async () => {
 		const fixture = makeArtifactFixture();
 		const filename = "7.bash.log";
@@ -95,7 +454,7 @@ describe("exact managed artifact cleanup", () => {
 		async () => {
 			const fixture = makeArtifactFixture();
 			const attemptId = "cleanup-attempt";
-			const staging = fixture.manager.createAttemptStaging(attemptId);
+			const staging = await fixture.manager.createAttemptStaging(attemptId);
 			const stagingStore = staging.getManagedStore();
 			if (!stagingStore) throw new Error("managed_attempt_store_missing");
 			const stagingRelativePath = path.posix.join(".staging", attemptId);
@@ -162,7 +521,7 @@ describe("exact managed artifact cleanup", () => {
 			const fixture = makeArtifactFixture();
 			const attemptId = "live-child-attempt";
 			const stagingRelativePath = path.posix.join(".staging", attemptId);
-			const staging = fixture.manager.createAttemptStaging(attemptId);
+			const staging = await fixture.manager.createAttemptStaging(attemptId);
 			const stagingStore = staging.getManagedStore();
 			if (!stagingStore) throw new Error("managed_attempt_store_missing");
 			fixtureStores.push(stagingStore);
@@ -236,14 +595,14 @@ describe("exact managed artifact cleanup", () => {
 	it("does not adopt a replacement at the issued attempt-root name", async () => {
 		const fixture = makeArtifactFixture();
 		const attemptId = "reused-attempt";
-		const staging = fixture.manager.createAttemptStaging(attemptId);
+		const staging = await fixture.manager.createAttemptStaging(attemptId);
 		const stagingStore = staging.getManagedStore();
 		if (!stagingStore) throw new Error("managed_attempt_store_missing");
 		const stagingRelativePath = path.posix.join(".staging", attemptId);
 		const displacedRoot = path.join(fixture.root, ".staging", `${attemptId}.owned`);
 		const replacementPayload = path.join(staging.dir, "foreign-sentinel");
 		fixtureStores.push(stagingStore);
-		await staging.publishNamedNoReplace("2.bash.log", Buffer.from("owned staged artifact", "utf8"));
+		const filename = `${await staging.save("owned staged artifact", "bash")}.bash.log`;
 		const closeStore = stagingStore.close.bind(stagingStore);
 		const closeSpy = vi.spyOn(stagingStore, "close").mockImplementation(() => closeStore());
 
@@ -267,9 +626,9 @@ describe("exact managed artifact cleanup", () => {
 			expect(closeSpy).toHaveBeenCalled();
 			expect(() => stagingStore.assertBound()).toThrow();
 			expect(fs.readFileSync(replacementPayload, "utf8")).toBe("foreign replacement root");
-			expect(fs.readFileSync(path.join(displacedRoot, "2.bash.log"), "utf8")).toBe("owned staged artifact");
-			expect(fs.existsSync(path.join(fixture.root, "2.bash.log"))).toBe(false);
-			expect(await fixture.manager.save("rollback reused the available ID", "bash")).toBe("0");
+			expect(fs.readFileSync(path.join(displacedRoot, filename), "utf8")).toBe("owned staged artifact");
+			expect(fs.existsSync(path.join(fixture.root, filename))).toBe(false);
+			expect(await fixture.manager.save("rollback kept the failed ID claimed", "bash")).toBe("1");
 		} finally {
 			captureSpy.mockRestore();
 			closeSpy.mockRestore();
@@ -292,7 +651,7 @@ describe("exact managed artifact cleanup", () => {
 			const fixture = makeArtifactFixture();
 			await fixture.manager.save("preexisting parent artifact", "tool");
 			const attemptId = "commit-quarantined-attempt";
-			const staging = fixture.manager.createAttemptStaging(attemptId);
+			const staging = await fixture.manager.createAttemptStaging(attemptId);
 			const stagedId = await staging.save("published candidate artifact", "tool");
 
 			const nativeResults: native.RecoveryFsRetainedCleanupResult[] = [];
@@ -320,7 +679,7 @@ describe("exact managed artifact cleanup", () => {
 
 				// A real reservation must remain so explicit rollback removes exactly
 				// the parent publication instead of treating this commit as unreserved.
-				await fixture.manager.rollbackLastAttemptCommit(attemptId);
+				await fixture.manager.rollbackLastAttemptCommit(staging);
 				expect(await fixture.manager.exists("1")).toBe(false);
 				expect(await Bun.file(path.join(fixture.root, "0.tool.log")).text()).toBe("preexisting parent artifact");
 			} finally {
@@ -332,21 +691,24 @@ describe("exact managed artifact cleanup", () => {
 	it("does not classify a publication error named cleanup_pending as staging cleanup success", async () => {
 		const fixture = makeArtifactFixture();
 		const attemptId = "publication-pending-error";
-		const staging = fixture.manager.createAttemptStaging(attemptId);
+		const staging = await fixture.manager.createAttemptStaging(attemptId);
 		const stagingStore = staging.getManagedStore();
 		if (!stagingStore) throw new Error("managed_attempt_store_missing");
 		fixtureStores.push(stagingStore);
 		await staging.save("must not publish", "tool");
 
-		const publishSpy = vi.spyOn(fixture.store, "publishNoReplace").mockImplementation(async () => {
+		const publish = fixture.store.publishNoReplace.bind(fixture.store);
+		const publishSpy = vi.spyOn(fixture.store, "publishNoReplace").mockImplementation(async (name, bytes) => {
+			if (name.startsWith(".artifact-id-")) return publish(name, bytes);
 			throw new Error("cleanup_pending");
 		});
 		try {
 			await expect(fixture.manager.commitAttemptStaging(staging, attemptId)).rejects.toThrow("cleanup_pending");
-			expect(publishSpy).toHaveBeenCalledTimes(1);
+			expect(publishSpy.mock.calls.map(([name]) => name)).toEqual([".artifact-id-0", "0.tool.log"]);
 			publishSpy.mockRestore();
-			expect(await fixture.manager.save("publication error remained a failure", "tool")).toBe("0");
-			expect(await fixture.manager.exists("0")).toBe(true);
+			expect(await fixture.manager.save("publication error remained a failure", "tool")).toBe("1");
+			expect(await fixture.manager.exists("0")).toBe(false);
+			expect(await fixture.manager.exists("1")).toBe(true);
 		} finally {
 			publishSpy.mockRestore();
 		}

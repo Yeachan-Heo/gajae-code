@@ -1198,6 +1198,35 @@ describe("notification orchestration blocked activation", () => {
 		expect(committed).toMatchObject({ status: "activation_failed", receipt: expect.anything() });
 		expect("message" in committed && committed.message).toContain("runtime was fenced");
 	});
+	test("syncs provider reply credentials before awaiting provider deactivation", async () => {
+		const { writer: settings } = writer();
+		const events: string[] = [];
+		const deactivateStarted = Promise.withResolvers<void>();
+		const deactivation = Promise.withResolvers<void>();
+		const pending = mutateNotificationProvider({
+			settings,
+			mutation: { provider: "discord", botToken: { action: "keep" } },
+			desiredEnabled: false,
+			runtime: {
+				syncProviderReplyCredentials: async () => {
+					events.push("sync");
+				},
+				activate: async () => {
+					events.push("activate");
+				},
+				deactivate: async () => {
+					events.push("deactivate");
+					deactivateStarted.resolve();
+					await deactivation.promise;
+				},
+			},
+		});
+		await deactivateStarted.promise;
+		expect(events).toEqual(["sync", "deactivate"]);
+		deactivation.resolve();
+		expect(await pending).toMatchObject({ status: "saved" });
+	});
+
 	test("retains observer and activation failures beside the durable provider receipt", async () => {
 		const { writer: settings, commits } = writer();
 		const result = await mutateNotificationProvider({

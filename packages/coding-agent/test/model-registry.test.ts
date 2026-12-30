@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
@@ -12,25 +13,32 @@ import {
 	type Model,
 	type OpenAICompat,
 	readModelCache,
+	resolveProviderModels,
 	type ThinkingConfig,
+	veniceModelManagerOptions,
 	writeModelCache,
 } from "@gajae-code/ai";
 
 import { streamOpenAICompletions } from "@gajae-code/ai/providers/openai-completions";
 import {
+	type CanonicalModelQueryOptions,
 	isQuietLocalDiscoveryFailure,
 	kNoAuth,
 	MODEL_ROLE_IDS,
 	ModelRegistry,
 	type ModelsConfigReloadCandidate,
 	requiresExplicitThinkingChoice,
+	resolveEffectiveAnthropicCredentialBaseUrl,
 	resolveImplicitDefaultEffort,
 } from "@gajae-code/coding-agent/config/model-registry";
 import {
 	type ChainResolutionRegistry,
+	resolveAllowedModelsSync,
 	resolveModelFromString,
 	resolveModelOverride,
 	resolveModelOverrideWithAuthFallback,
+	resolveModelScope,
+	resolveRoleSelection,
 } from "@gajae-code/coding-agent/config/model-resolver";
 import {
 	buildProviderSelectionCatalog,
@@ -38,7 +46,10 @@ import {
 } from "@gajae-code/coding-agent/config/provider-selection-policy";
 import { resetSettingsForTest, Settings, settings } from "@gajae-code/coding-agent/config/settings";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
+import { runExternalCredentialAutoImport } from "@gajae-code/coding-agent/setup/credential-auto-import";
+import { discoverExternalCredentials } from "@gajae-code/coding-agent/setup/credential-import";
 import { addApiCompatibleProvider } from "@gajae-code/coding-agent/setup/provider-onboarding";
+import { getSelectableThinkingLevels } from "@gajae-code/coding-agent/thinking";
 import { $credentialEnv, hookFetch, Snowflake } from "@gajae-code/utils";
 import { routeDiscoveryThroughGlobalFetch } from "./helpers/discovery-through-fetch";
 
@@ -340,7 +351,7 @@ describe("ModelRegistry", () => {
 		const metadataParserPolicy =
 			options?.metadataParserPolicy === null
 				? undefined
-				: (options?.metadataParserPolicy ?? "advertised-metadata-v2");
+				: (options?.metadataParserPolicy ?? "advertised-metadata-v3");
 		const context = JSON.stringify({
 			authEvidence,
 			endpoint,
@@ -355,6 +366,191 @@ describe("ModelRegistry", () => {
 		});
 		return crypto.createHash("sha256").update("gajae:model-discovery-provenance\0").update(context).digest("hex");
 	}
+
+	function descriptorDiscoveryProvenance(authEvidence: string, endpoint: string, discoveryIdentity?: string) {
+		const context = JSON.stringify({
+			authEvidence,
+			endpoint,
+			...(discoveryIdentity !== undefined ? { discoveryIdentity } : {}),
+		});
+		return crypto.createHash("sha256").update("gajae:model-discovery-provenance\0").update(context).digest("hex");
+	}
+
+	test("refetches fresh base-version Venice discovery cache for model_spec metadata", async () => {
+		const modelId = "venice-cross-version-reasoner";
+		const endpoint = "https://api.venice.ai/api/v1";
+		const apiKey = "venice-base-cache-key";
+		authStorage.setRuntimeApiKey("venice", apiKey);
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated(), {
+			automaticRefresh: false,
+		});
+		const authEvidence = authStorage.getProviderEvidenceGeneration("venice", apiKey, registry.getAuthStorageOwner());
+		const baseProvenance = descriptorDiscoveryProvenance(authEvidence, endpoint);
+		const cachedModel: Model<"openai-completions"> = {
+			id: modelId,
+			name: modelId,
+			api: "openai-completions",
+			provider: "venice",
+			baseUrl: endpoint,
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128000,
+			maxTokens: 8192,
+			compat: { supportsUsageInStreaming: false },
+		};
+		await resolveProviderModels<Api>(
+			{
+				...veniceModelManagerOptions({ apiKey }),
+				cacheDbPath,
+				cacheDynamicModelProvenance: baseProvenance,
+				fetchDynamicModels: async () => [cachedModel],
+			},
+			"online",
+		);
+		const seededCache = readModelCache<Api>("venice", 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
+		expect(seededCache?.dynamicModelProvenance).toBe(baseProvenance);
+		expect(seededCache?.models.find(model => model.id === modelId)).toMatchObject({
+			reasoning: false,
+			maxTokens: 8192,
+		});
+		expect(registry.find("venice", modelId)).toBeUndefined();
+
+		let fetches = 0;
+		using _hook = hookFetch(input => {
+			const url = String(input);
+			if (url !== `${endpoint}/models`) throw new Error(`Unexpected URL: ${url}`);
+			fetches++;
+			return new Response(
+				JSON.stringify({
+					data: [
+						{
+							id: modelId,
+							context_length: 1_000_000,
+							max_tokens: 8192,
+							model_spec: {
+								capabilities: {
+									supportsReasoning: true,
+									supportsReasoningEffort: true,
+									reasoningEffortOptions: ["none", "low", "high", "max"],
+									defaultReasoningEffort: "high",
+								},
+								maxCompletionTokens: 131072,
+							},
+						},
+					],
+				}),
+				{ status: 200, headers: { "Content-Type": "application/json" } },
+			);
+		});
+
+		await registry.refreshProvider("venice", "online-if-uncached");
+
+		expect(fetches).toBe(1);
+		expect(registry.find("venice", modelId)).toMatchObject({
+			reasoning: true,
+			maxTokens: 131072,
+			maxTokensSource: "discovered",
+			thinking: {
+				minLevel: "low",
+				maxLevel: "max",
+				levels: ["low", "high", "max"],
+				defaultLevel: "high",
+				supportsOff: true,
+			},
+		});
+		await registry.dispose();
+	});
+
+	test("preserves same-context base-version Venice cache as stale fallback when the upgrade refresh fails", async () => {
+		const modelId = "venice-dynamic-only";
+		const endpoint = "https://api.venice.ai/api/v1";
+		const apiKey = "venice-stale-fallback-key";
+		authStorage.setRuntimeApiKey("venice", apiKey);
+		const authEvidence = authStorage.getProviderEvidenceGeneration("venice", apiKey);
+		const baseProvenance = descriptorDiscoveryProvenance(authEvidence, endpoint);
+		const cachedModel: Model<"openai-completions"> = {
+			id: modelId,
+			name: modelId,
+			api: "openai-completions",
+			provider: "venice",
+			baseUrl: endpoint,
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128000,
+			maxTokens: 8192,
+			compat: { supportsUsageInStreaming: false },
+		};
+		writeModelCache("venice", Date.now(), [cachedModel], true, "", cacheDbPath, [modelId], baseProvenance);
+		let fetches = 0;
+		using _hook = hookFetch(input => {
+			const url = String(input);
+			if (url !== `${endpoint}/models`) throw new Error(`Unexpected URL: ${url}`);
+			fetches++;
+			throw new Error("venice unavailable");
+		});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated(), {
+			automaticRefresh: false,
+		});
+		expect(registry.find("venice", modelId)).toBeUndefined();
+
+		await registry.refreshProvider("venice", "online-if-uncached");
+
+		expect(fetches).toBe(1);
+		expect(registry.find("venice", modelId)).toMatchObject({
+			provider: "venice",
+			id: modelId,
+			reasoning: false,
+			maxTokens: 8192,
+			contextWindow: 128000,
+		});
+		expect(registry.getDescriptorDiscoveryResult("venice")).toEqual({ fetched: false, modelCount: 0 });
+		const cache = readModelCache<Api>("venice", 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
+		expect(cache?.dynamicModelProvenance).toBe(baseProvenance);
+		expect(cache?.dynamicModelIds).toEqual([modelId]);
+		await registry.dispose();
+	});
+
+	test("does not serve base-version Venice cache from a different auth context when the upgrade refresh fails", async () => {
+		const modelId = "venice-other-context-model";
+		const endpoint = "https://api.venice.ai/api/v1";
+		const baseApiKey = "venice-old-context-key";
+		authStorage.setRuntimeApiKey("venice", baseApiKey);
+		const baseAuthEvidence = authStorage.getProviderEvidenceGeneration("venice", baseApiKey);
+		const baseProvenance = descriptorDiscoveryProvenance(baseAuthEvidence, endpoint);
+		const cachedModel: Model<"openai-completions"> = {
+			id: modelId,
+			name: modelId,
+			api: "openai-completions",
+			provider: "venice",
+			baseUrl: endpoint,
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 128000,
+			maxTokens: 8192,
+			compat: { supportsUsageInStreaming: false },
+		};
+		writeModelCache("venice", Date.now(), [cachedModel], true, "", cacheDbPath, [modelId], baseProvenance);
+		authStorage.setRuntimeApiKey("venice", "venice-new-context-key");
+		let fetches = 0;
+		using _hook = hookFetch(input => {
+			const url = String(input);
+			if (url !== `${endpoint}/models`) throw new Error(`Unexpected URL: ${url}`);
+			fetches++;
+			throw new Error("venice unavailable");
+		});
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated(), {
+			automaticRefresh: false,
+		});
+
+		await registry.refreshProvider("venice", "online-if-uncached");
+
+		expect(fetches).toBe(1);
+		expect(registry.find("venice", modelId)).toBeUndefined();
+		await registry.dispose();
+	});
 
 	function mockOllamaDiscovery(modelNames: string[]) {
 		return hookFetch(input => {
@@ -1296,7 +1492,7 @@ describe("ModelRegistry", () => {
 			expect(registry.getAvailable()).not.toBe(initial);
 		});
 
-		test("adds successful LiteLLM discovery to the available models without dropping bundled ids", async () => {
+		test("replaces the bundled LiteLLM catalog with the gateway's reported models after discovery", async () => {
 			const liveIds = ["openai/gpt-5.4", "proxy-only-model"];
 			const bundledIds = getBundledModels("litellm").map(model => model.id);
 			expect(bundledIds).toContain("openai/gpt-5.4");
@@ -1319,9 +1515,41 @@ describe("ModelRegistry", () => {
 					.filter(model => model.provider === "litellm")
 					.map(model => model.id)
 					.sort();
-				expect(availableIds).toEqual([...new Set([...bundledIds, ...liveIds])].sort());
+				expect(availableIds).toEqual([...new Set(liveIds)].sort());
 			} finally {
 				await registry.dispose();
+			}
+		});
+
+		test("keeps only the gateway-reported LiteLLM catalog after reloading its authoritative cache", async () => {
+			const liveIds = ["gateway-a", "gateway-b"];
+			writeRawModelsJson({
+				litellm: {
+					baseUrl: "http://localhost:4000/v1",
+					apiKey: "TEST_KEY",
+					api: "openai-completions",
+				},
+			});
+			using _hook = mockOpenAiCompatibleModels("http://localhost:4000/v1/models", liveIds);
+			const first = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated());
+			try {
+				await first.refreshProvider("litellm", "online");
+			} finally {
+				await first.dispose();
+			}
+
+			const reloaded = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated(), {
+				automaticRefresh: false,
+			});
+			try {
+				const availableIds = reloaded
+					.getAvailable()
+					.filter(model => model.provider === "litellm")
+					.map(model => model.id)
+					.sort();
+				expect(availableIds).toEqual(liveIds);
+			} finally {
+				await reloaded.dispose();
 			}
 		});
 
@@ -2381,13 +2609,14 @@ describe("ModelRegistry", () => {
 				},
 			});
 			await authStorage.set("beta", [
-				{ type: "api_key", key: "stored-beta-key" },
+				{ type: "api_key", key: "stored-beta-key", origin: "https://beta.example.com" },
 				{
 					type: "oauth",
 					access: "beta-oauth-access",
 					refresh: "beta-oauth-refresh",
 					expires: Date.now() + 120_000,
 					email: "beta@example.com",
+					origin: "https://beta.example.com",
 				},
 			]);
 
@@ -2461,12 +2690,13 @@ describe("ModelRegistry", () => {
 					},
 				});
 				await authStorage.set("anthropic", [
-					{ type: "api_key", key: "!missing-anthropic-key" },
+					{ type: "api_key", key: "!missing-anthropic-key", origin: "https://api.anthropic.com" },
 					{
 						type: "oauth",
 						access: "anthropic-oauth-access",
 						refresh: "anthropic-oauth-refresh",
 						expires: Date.now() + 60 * 60_000,
+						origin: "https://api.anthropic.com",
 					},
 				]);
 
@@ -2907,6 +3137,38 @@ describe("ModelRegistry", () => {
 		});
 	});
 	describe("OpenRouter routed suffix fallback", () => {
+		test("getCurrentResolverAliasRow follows changed base metadata and rejects a retired route", async () => {
+			const baseId = "fixture/route-source";
+			const requestedId = `${baseId}:nitro`;
+			const publish = (id: string, name: string) =>
+				writeRawModelsJson({
+					openrouter: providerConfig("https://router.example.com/v1", [{ id, name }], "openai-completions"),
+				});
+			publish(baseId, "Original");
+			authStorage.setRuntimeApiKey("openrouter", "fixture-key");
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			const alias = registry.find("openrouter", requestedId)!;
+			expect(registry.isResolverAliasModel(alias)).toBe(true);
+			expect(alias.name).toBe("Original");
+
+			publish(baseId, "Updated");
+			await registry.refresh("offline");
+			expect(registry.getCurrentModelRow("openrouter", requestedId, undefined)).toBeUndefined();
+			expect(registry.getCurrentResolverAliasRow(alias, undefined)).toMatchObject({
+				provider: "openrouter",
+				id: requestedId,
+				name: "Updated",
+			});
+
+			expect(registry.getCredentialDiagnosticRow(alias, undefined)?.id).toBe(requestedId);
+			publish("fixture/replacement", "Replacement");
+			await registry.refresh("offline");
+			expect(
+				registry.getCurrentResolverAliasRow(alias, undefined, { allowMissingCredential: true }),
+			).toBeUndefined();
+			expect(registry.getCredentialDiagnosticRow(alias, undefined)).toBeUndefined();
+		});
+
 		test("find synthesizes a routed model id from the base OpenRouter metadata", () => {
 			writeRawModelsJson({
 				openrouter: providerConfig("https://openrouter.ai/api/v1", [{ id: "z-ai/glm-4.7" }]),
@@ -4465,7 +4727,560 @@ describe("ModelRegistry", () => {
 		});
 	});
 
+	describe("Anthropic credential import endpoint alignment", () => {
+		test("binds imported Claude OAuth to the configured models.yml endpoint ahead of environment", async () => {
+			const configuredUrl = "https://configured.example/v1";
+			await Bun.write(modelsJsonPath, JSON.stringify({ providers: { anthropic: { baseUrl: configuredUrl } } }));
+			const importHome = path.join(tempDir, "claude-import-home");
+			fs.mkdirSync(path.join(importHome, ".claude"), { recursive: true });
+			await Bun.write(
+				path.join(importHome, ".claude", ".credentials.json"),
+				JSON.stringify({
+					claudeAiOauth: {
+						accessToken: "imported-access",
+						refreshToken: "imported-refresh",
+						expiresAt: Date.now() + 3_600_000,
+					},
+				}),
+			);
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			try {
+				expect(registry.getCredentialBaseUrl("anthropic")).toBe(configuredUrl);
+				const result = await runExternalCredentialAutoImport({
+					authStorage,
+					discoveryOptions: {
+						homeDir: importHome,
+						env: { ANTHROPIC_BASE_URL: "https://env.example/v1" },
+						platform: "linux",
+					},
+					trigger: "setup-cli",
+					resolveAnthropicCredentialBaseUrl: () => registry.getCredentialBaseUrl("anthropic"),
+				});
+				expect(result.imported).toHaveLength(1);
+				expect(authStorage.get("anthropic")).toMatchObject({
+					type: "oauth",
+					access: "imported-access",
+					origin: "https://configured.example",
+				});
+				const model = registry.find("anthropic", "claude-sonnet-4-5");
+				expect(model).toBeDefined();
+				expect(await registry.getApiKey(model!)).toBe("imported-access");
+			} finally {
+				await registry.dispose();
+			}
+		});
+
+		test("binds imported Claude OAuth to the openaiCompat endpoint and resolves it at runtime", async () => {
+			const restoreBaseUrl = unsetEnvForTest("ANTHROPIC_BASE_URL");
+			const compatOrigin = "https://compat.anthropic.example";
+			const compatBaseUrl = `${compatOrigin}/compat`;
+			await Bun.write(
+				modelsJsonPath,
+				JSON.stringify({ providers: { anthropic: { openaiCompat: { baseUrl: compatBaseUrl } } } }),
+			);
+			const importHome = path.join(tempDir, "claude-compat-import-home");
+			fs.mkdirSync(path.join(importHome, ".claude"), { recursive: true });
+			await Bun.write(
+				path.join(importHome, ".claude", ".credentials.json"),
+				JSON.stringify({
+					claudeAiOauth: {
+						accessToken: "compat-access",
+						refreshToken: "compat-refresh",
+						expiresAt: Date.now() + 3_600_000,
+					},
+				}),
+			);
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			try {
+				const baseUrl = resolveEffectiveAnthropicCredentialBaseUrl(modelsJsonPath);
+				expect(baseUrl).toBe(`${compatBaseUrl}/v1`);
+				expect(registry.getCredentialBaseUrl("anthropic")).toBe(baseUrl);
+				const result = await runExternalCredentialAutoImport({
+					authStorage,
+					discoveryOptions: { homeDir: importHome, env: {}, platform: "linux" },
+					trigger: "setup-cli",
+					resolveAnthropicCredentialBaseUrl: () => baseUrl,
+				});
+				expect(result.imported).toHaveLength(1);
+				expect(authStorage.get("anthropic")).toMatchObject({
+					type: "oauth",
+					access: "compat-access",
+					origin: compatOrigin,
+				});
+				const model = registry.find("anthropic", "claude-sonnet-4-5");
+				expect(model).toBeDefined();
+				expect(new URL(model!.baseUrl).origin).toBe(compatOrigin);
+				expect(await registry.getApiKey(model!)).toBe("compat-access");
+			} finally {
+				restoreBaseUrl();
+				await registry.dispose();
+			}
+		});
+
+		test("rejects Claude OAuth import when an Anthropic model uses a different origin", async () => {
+			const configuredUrl = "https://api.anthropic.com/v1";
+			const modelUrl = "https://proxy.anthropic.example/v1";
+			await Bun.write(
+				modelsJsonPath,
+				JSON.stringify({
+					providers: {
+						anthropic: {
+							baseUrl: configuredUrl,
+							api: "anthropic-messages",
+							apiKeyEnv: "ANTHROPIC_PROXY_KEY",
+							models: [{ id: "claude-proxy", baseUrl: modelUrl }],
+						},
+					},
+				}),
+			);
+			const importHome = path.join(tempDir, "claude-mismatched-model-home");
+			fs.mkdirSync(path.join(importHome, ".claude"), { recursive: true });
+			await Bun.write(
+				path.join(importHome, ".claude", ".credentials.json"),
+				JSON.stringify({
+					claudeAiOauth: {
+						accessToken: "mismatched-access",
+						refreshToken: "mismatched-refresh",
+						expiresAt: Date.now() + 3_600_000,
+					},
+				}),
+			);
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			try {
+				expect(registry.getError()).toBeUndefined();
+				expect(registry.find("anthropic", "claude-proxy")?.baseUrl).toBe(modelUrl);
+				expect(registry.getCredentialBaseUrl("anthropic")).toBeUndefined();
+				const baseUrl = resolveEffectiveAnthropicCredentialBaseUrl(modelsJsonPath);
+				expect(baseUrl).toBeUndefined();
+				const result = await runExternalCredentialAutoImport({
+					authStorage,
+					discoveryOptions: { homeDir: importHome, env: {}, platform: "linux" },
+					trigger: "setup-cli",
+					resolveAnthropicCredentialBaseUrl: () => baseUrl,
+				});
+				expect(result.imported).toHaveLength(0);
+				expect(result.discovery?.skipped).toEqual([
+					expect.objectContaining({
+						reason: expect.stringContaining("Anthropic credential endpoint is unavailable or ambiguous"),
+					}),
+				]);
+				expect(authStorage.get("anthropic")).toBeUndefined();
+			} finally {
+				await registry.dispose();
+			}
+		});
+
+		test("keeps the configured Anthropic endpoint when model-level URLs share its origin", async () => {
+			const configuredUrl = "https://proxy.anthropic.example/v1";
+			await Bun.write(
+				modelsJsonPath,
+				JSON.stringify({
+					providers: {
+						anthropic: {
+							baseUrl: configuredUrl,
+							api: "anthropic-messages",
+							apiKeyEnv: "ANTHROPIC_PROXY_KEY",
+							models: [{ id: "claude-proxy", baseUrl: "https://proxy.anthropic.example/beta/v1" }],
+						},
+					},
+				}),
+			);
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			try {
+				expect(registry.getError()).toBeUndefined();
+				expect(resolveEffectiveAnthropicCredentialBaseUrl(modelsJsonPath)).toBe(configuredUrl);
+				expect(registry.getCredentialBaseUrl("anthropic")).toBe(configuredUrl);
+			} finally {
+				await registry.dispose();
+			}
+		});
+	});
+
+	describe("Kiro OAuth region alignment", () => {
+		test("discovers and retrieves an imported social token when API and OAuth regions differ", async () => {
+			const restoreApiRegion = setEnvForTest("KIRO_API_REGION", "eu-west-3");
+			const restoreRegion = setEnvForTest("KIRO_REGION", "ap-northeast-1");
+			const restoreBaseUrl = unsetEnvForTest("KIRO_BASE_URL");
+			try {
+				const importHome = path.join(tempDir, "kiro-import-home");
+				const databasePath = path.join(importHome, "kiro-cli", "data.sqlite3");
+				fs.mkdirSync(path.dirname(databasePath), { recursive: true });
+				const database = new Database(databasePath);
+				try {
+					database.exec("CREATE TABLE auth_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+					database.prepare("INSERT INTO auth_kv (key, value) VALUES (?, ?)").run(
+						"kirocli:social:token",
+						JSON.stringify({
+							access_token: "social-access",
+							refresh_token: "social-refresh",
+							expires_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+							profile_arn: "arn:aws:codewhisperer:ap-northeast-1:123456789012:profile/social",
+							provider: "github",
+						}),
+					);
+				} finally {
+					database.close();
+				}
+				const discovery = await discoverExternalCredentials({
+					homeDir: importHome,
+					env: {},
+					platform: "linux",
+					kiroCliDatabasePath: databasePath,
+				});
+				expect(discovery.importable[0]?.credential.origin).toBe(
+					"https://codewhisperer.ap-northeast-1.amazonaws.com",
+				);
+				const imported = await runExternalCredentialAutoImport({
+					authStorage,
+					discover: async () => discovery,
+					trigger: "startup",
+				});
+				expect(imported.imported).toHaveLength(1);
+
+				let discoveryRequest: { url: string; authorization: string | null } | undefined;
+				using _hook = hookFetch((input, init) => {
+					const url = input instanceof Request ? input.url : String(input);
+					if (url === "https://codewhisperer.ap-northeast-1.amazonaws.com/") {
+						discoveryRequest = {
+							url,
+							authorization: new Headers(init?.headers).get("Authorization"),
+						};
+						return new Response(
+							JSON.stringify({ models: [{ modelId: "discovery-only", modelName: "Discovery Only" }] }),
+							{ status: 200, headers: { "Content-Type": "application/json" } },
+						);
+					}
+					throw new Error(`Unexpected URL: ${url}`);
+				});
+				const registry = new ModelRegistry(authStorage, modelsJsonPath);
+				try {
+					// The bundled static fallback model has an OAuth-region-independent URL; its credential
+					// lookup must still align with the effective OAuth region.
+					const bundled = registry.find("kiro", "auto");
+					expect(bundled?.baseUrl).toBe("https://q.us-east-1.amazonaws.com/");
+					const bundledKey = await registry.getApiKey(bundled!);
+					expect(JSON.parse(bundledKey!)).toMatchObject({ token: "social-access" });
+
+					await registry.refreshProvider("kiro", "online");
+					expect(discoveryRequest).toEqual({
+						url: "https://codewhisperer.ap-northeast-1.amazonaws.com/",
+						authorization: "Bearer social-access",
+					});
+					const staticFallback = registry.find("kiro", "auto");
+					expect(staticFallback?.baseUrl).toBe("https://codewhisperer.ap-northeast-1.amazonaws.com/");
+					const dynamic = registry.find("kiro", "discovery-only");
+					expect(dynamic?.baseUrl).toBe("https://codewhisperer.ap-northeast-1.amazonaws.com/");
+					const key = await registry.getApiKey(dynamic!);
+					expect(JSON.parse(key!)).toMatchObject({ token: "social-access" });
+				} finally {
+					await registry.dispose();
+				}
+			} finally {
+				restoreBaseUrl();
+				restoreRegion();
+				restoreApiRegion();
+			}
+		});
+
+		test("honors an explicit API-key selector when the session selects OAuth", async () => {
+			const restoreApiRegion = setEnvForTest("KIRO_API_REGION", "eu-west-3");
+			const restoreRegion = setEnvForTest("KIRO_REGION", "ap-northeast-1");
+			const restoreBaseUrl = unsetEnvForTest("KIRO_BASE_URL");
+			const restoreApiKey = unsetEnvForTest("KIRO_API_KEY");
+			const sessionId = "kiro-explicit-api-key-session";
+			let registry: ModelRegistry | undefined;
+			try {
+				const apiKeyOrigin = "https://q.eu-west-3.amazonaws.com";
+				const oauthOrigin = "https://codewhisperer.ap-northeast-1.amazonaws.com";
+				await Bun.write(
+					modelsJsonPath,
+					JSON.stringify({
+						providers: {
+							kiro: {
+								baseUrl: `${apiKeyOrigin}/`,
+								api: "kiro-codewhisperer-stream",
+								credential: "store",
+								models: [{ id: "auto", baseUrl: `${apiKeyOrigin}/` }],
+							},
+						},
+					}),
+				);
+				await authStorage.set("kiro", [
+					{ type: "api_key", key: "ksk_explicit_api_key", origin: apiKeyOrigin },
+					{
+						type: "oauth",
+						access: "social-access",
+						refresh: "social-refresh",
+						expires: Date.now() + 60 * 60 * 1000,
+						email: "social@example.com",
+						origin: oauthOrigin,
+					},
+				]);
+				const rows = authStorage.exportSnapshot().credentials.filter(row => row.provider === "kiro");
+				const apiKeyRow = rows.find(row => row.credential.type === "api_key");
+				const oauthRow = rows.find(row => row.credential.type === "oauth");
+				if (!apiKeyRow || !oauthRow) throw new Error("expected Kiro API-key and OAuth rows");
+				const apiKeySelector = { kind: "id" as const, value: String(apiKeyRow.id) };
+				const oauthSelector = { kind: "id" as const, value: String(oauthRow.id) };
+
+				authStorage.acquireCredentialScope(sessionId);
+				authStorage.setSessionCredentialSelector(sessionId, "kiro", oauthSelector);
+				expect(authStorage.getEffectiveCredentialType("kiro", sessionId)).toBe("oauth");
+
+				registry = new ModelRegistry(authStorage, modelsJsonPath);
+				const bundled = registry.find("kiro", "auto");
+				if (!bundled) throw new Error("expected bundled Kiro model");
+				const model = { ...bundled, baseUrl: `${apiKeyOrigin}/` };
+
+				await expect(registry.getApiKey(model, sessionId, { credentialSelector: apiKeySelector })).resolves.toBe(
+					"ksk_explicit_api_key",
+				);
+				await expect(
+					registry.getApiKeyWithCredentialRowId(model, sessionId, { credentialSelector: apiKeySelector }),
+				).resolves.toEqual({ apiKey: "ksk_explicit_api_key", credentialRowId: apiKeyRow.id });
+				await expect(
+					registry.getApiKeyForProvider("kiro", sessionId, undefined, { credentialSelector: apiKeySelector }),
+				).resolves.toBe("ksk_explicit_api_key");
+				await expect(
+					registry.getApiKeyForProviderWithCredentialRowId("kiro", sessionId, undefined, {
+						credentialSelector: apiKeySelector,
+					}),
+				).resolves.toEqual({ apiKey: "ksk_explicit_api_key", credentialRowId: apiKeyRow.id });
+				const oauthKey = await registry.getApiKey(model, sessionId, { credentialSelector: oauthSelector });
+				expect(JSON.parse(oauthKey!)).toMatchObject({ token: "social-access" });
+
+				await expect(
+					registry.getApiKeyForProvider("kiro", sessionId, `${oauthOrigin}/`, {
+						credentialSelector: apiKeySelector,
+					}),
+				).resolves.toBeUndefined();
+				await expect(
+					registry.getApiKey({ ...model, baseUrl: `${oauthOrigin}/` }, sessionId, {
+						credentialSelector: apiKeySelector,
+					}),
+				).resolves.toBeUndefined();
+			} finally {
+				authStorage.releaseCredentialScope(sessionId);
+				await registry?.dispose();
+				restoreApiKey();
+				restoreBaseUrl();
+				restoreRegion();
+				restoreApiRegion();
+			}
+		});
+
+		test("rejects a Kiro API-key model destination in another region", async () => {
+			const restoreApiRegion = setEnvForTest("KIRO_API_REGION", "us-east-1");
+			const restoreRegion = setEnvForTest("KIRO_REGION", "us-east-1");
+			const restoreBaseUrl = unsetEnvForTest("KIRO_BASE_URL");
+			const restoreApiKey = unsetEnvForTest("KIRO_API_KEY");
+			try {
+				const apiOrigin = "https://q.us-east-1.amazonaws.com";
+				const modelUrl = "https://q.eu-west-3.amazonaws.com/";
+				await Bun.write(
+					modelsJsonPath,
+					JSON.stringify({
+						providers: {
+							kiro: {
+								baseUrl: `${apiOrigin}/`,
+								api: "kiro-codewhisperer-stream",
+								credential: "store",
+								models: [{ id: "kiro-eu-model", baseUrl: modelUrl }],
+							},
+						},
+					}),
+				);
+				await authStorage.set("kiro", { type: "api_key", key: "ksk_region_bound", origin: apiOrigin });
+				const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+				try {
+					expect(registry.getError()).toBeUndefined();
+					const model = registry.find("kiro", "kiro-eu-model");
+					expect(model?.baseUrl).toBe(modelUrl);
+					expect(registry.getCredentialBaseUrl("kiro", { credentialType: "api_key" })).toBeUndefined();
+					await expect(registry.getApiKey(model!)).resolves.toBeUndefined();
+				} finally {
+					await registry.dispose();
+				}
+			} finally {
+				restoreApiKey();
+				restoreBaseUrl();
+				restoreRegion();
+				restoreApiRegion();
+			}
+		});
+
+		test("binds Kiro API-key enrollment when the active OAuth catalog uses OAuth hosts", async () => {
+			const restoreApiRegion = setEnvForTest("KIRO_API_REGION", "us-east-1");
+			const restoreRegion = setEnvForTest("KIRO_REGION", "us-east-1");
+			const restoreBaseUrl = unsetEnvForTest("KIRO_BASE_URL");
+			const restoreApiKey = unsetEnvForTest("KIRO_API_KEY");
+			try {
+				const apiOrigin = "https://q.us-east-1.amazonaws.com";
+				const oauthOrigin = "https://codewhisperer.us-east-1.amazonaws.com";
+				await Bun.write(
+					modelsJsonPath,
+					JSON.stringify({
+						providers: {
+							kiro: {
+								baseUrl: `${apiOrigin}/`,
+								api: "kiro-codewhisperer-stream",
+								credential: "store",
+								models: [{ id: "auto", baseUrl: `${oauthOrigin}/` }],
+							},
+						},
+					}),
+				);
+				await authStorage.set("kiro", {
+					type: "oauth",
+					access: "social-access",
+					refresh: "social-refresh",
+					expires: Date.now() + 3_600_000,
+					origin: oauthOrigin,
+				});
+				const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+				try {
+					expect(registry.getError()).toBeUndefined();
+					expect(registry.getCredentialBaseUrl("kiro", { credentialType: "api_key" })).toBe(`${apiOrigin}/`);
+				} finally {
+					await registry.dispose();
+				}
+			} finally {
+				restoreApiKey();
+				restoreBaseUrl();
+				restoreRegion();
+				restoreApiRegion();
+			}
+		});
+
+		test("keeps a Kiro API-key destination when model URLs share its origin", async () => {
+			const restoreApiRegion = setEnvForTest("KIRO_API_REGION", "us-east-1");
+			const restoreRegion = setEnvForTest("KIRO_REGION", "us-east-1");
+			const restoreBaseUrl = unsetEnvForTest("KIRO_BASE_URL");
+			const restoreApiKey = unsetEnvForTest("KIRO_API_KEY");
+			try {
+				const apiOrigin = "https://q.us-east-1.amazonaws.com";
+				await Bun.write(
+					modelsJsonPath,
+					JSON.stringify({
+						providers: {
+							kiro: {
+								baseUrl: `${apiOrigin}/`,
+								api: "kiro-codewhisperer-stream",
+								credential: "store",
+								models: [{ id: "kiro-us-model", baseUrl: `${apiOrigin}/` }],
+							},
+						},
+					}),
+				);
+				await authStorage.set("kiro", { type: "api_key", key: "ksk_region_bound", origin: apiOrigin });
+				const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+				try {
+					expect(registry.getCredentialBaseUrl("kiro", { credentialType: "api_key" })).toBe(`${apiOrigin}/`);
+					const model = registry.find("kiro", "kiro-us-model");
+					await expect(registry.getApiKey(model!)).resolves.toBe("ksk_region_bound");
+				} finally {
+					await registry.dispose();
+				}
+			} finally {
+				restoreApiKey();
+				restoreBaseUrl();
+				restoreRegion();
+				restoreApiRegion();
+			}
+		});
+
+		test("allows the Kiro OAuth host pair only for the same region", async () => {
+			const restoreRegion = setEnvForTest("KIRO_REGION", "us-east-1");
+			const restoreBaseUrl = unsetEnvForTest("KIRO_BASE_URL");
+			const restoreApiKey = unsetEnvForTest("KIRO_API_KEY");
+			try {
+				const apiOrigin = "https://q.us-east-1.amazonaws.com";
+				await Bun.write(
+					modelsJsonPath,
+					JSON.stringify({
+						providers: {
+							kiro: {
+								baseUrl: `${apiOrigin}/`,
+								api: "kiro-codewhisperer-stream",
+								credential: "store",
+								models: [{ id: "kiro-oauth-model", baseUrl: `${apiOrigin}/` }],
+							},
+						},
+					}),
+				);
+				await authStorage.set("kiro", {
+					type: "oauth",
+					access: "oauth-access",
+					refresh: "oauth-refresh",
+					expires: Date.now() + 3_600_000,
+					origin: apiOrigin,
+				});
+				let registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+				try {
+					// The configured q host resolves through the same-region CodeWhisperer endpoint.
+					expect(registry.getCredentialBaseUrl("kiro", { credentialType: "oauth" })).toBe(`${apiOrigin}/`);
+				} finally {
+					await registry.dispose();
+				}
+				const restoreOtherRegion = setEnvForTest("KIRO_REGION", "eu-west-1");
+				registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+				try {
+					// A different OAuth region would send lookups to a host the q-host credential cannot serve.
+					expect(registry.getCredentialBaseUrl("kiro", { credentialType: "oauth" })).toBeUndefined();
+				} finally {
+					restoreOtherRegion();
+					await registry.dispose();
+				}
+			} finally {
+				restoreApiKey();
+				restoreBaseUrl();
+				restoreRegion();
+			}
+		});
+	});
+
 	describe("github-copilot oauth endpoint alignment", () => {
+		const account = (name: string) => ({
+			type: "oauth" as const,
+			access: `ghu_${name}_token`,
+			refresh: `ghu_${name}_refresh`,
+			expires: Date.now() + 60 * 60 * 1000,
+			email: `${name}@example.test`,
+		});
+
+		const liveChatRows = [
+			{
+				id: "gpt-6-luna",
+				supported_endpoints: ["/chat/completions"],
+				capabilities: { supports: { reasoning_effort: ["none", "low", "high"] } },
+			},
+			{
+				id: "gpt-6-nova",
+				supported_endpoints: ["/chat/completions"],
+				capabilities: { supports: { reasoning_effort: ["low", "high"] } },
+			},
+		];
+
+		function availableCopilotModels(registry: ModelRegistry, scope: string) {
+			return registry
+				.getAvailable(scope)
+				.filter(model => model.provider === "github-copilot")
+				.sort((left, right) => left.id.localeCompare(right.id));
+		}
+
+		function bundledCopilotIds() {
+			return getBundledModels("github-copilot")
+				.map(model => model.id)
+				.sort((left, right) => left.localeCompare(right));
+		}
+
+		function copilotThinkingSnapshot(registry: ModelRegistry, scope: string) {
+			return availableCopilotModels(registry, scope).map(model => ({
+				id: model.id,
+				levels: getSelectableThinkingLevels(model),
+			}));
+		}
+
 		test("getApiKey does not mutate bundled github-copilot baseUrl", async () => {
 			await authStorage.set("github-copilot", [
 				{
@@ -4543,6 +5358,486 @@ describe("ModelRegistry", () => {
 			await registry.refreshProvider("github-copilot", "online");
 			expect(requestedUrls).toContain("https://copilot-api.ghe.example.com/models");
 			expect(requestedUrls).not.toContain("https://api.githubcopilot.com/models");
+		});
+
+		test("caches and reloads the live Copilot chat catalog per OAuth scope", async () => {
+			await authStorage.set("github-copilot", account("first"));
+			const scope = "copilot-live-chat";
+			const requested: string[] = [];
+			using _hook = hookFetch(input => {
+				const url = input instanceof Request ? input.url : String(input);
+				requested.push(url);
+				if (url !== "https://api.githubcopilot.com/models") throw new Error(`Unexpected URL: ${url}`);
+				return Response.json({ data: liveChatRows });
+			});
+
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			await registry.refreshProvider("github-copilot", "online", scope);
+			const online = copilotThinkingSnapshot(registry, scope);
+			expect(online).toEqual([
+				{ id: "gpt-6-luna", levels: ["off", Effort.Low, Effort.High] },
+				{ id: "gpt-6-nova", levels: [Effort.Low, Effort.High] },
+			]);
+			expect(registry.find("github-copilot", "gpt-6-astra")?.id).toBe("gpt-6-astra");
+			const options = { allowMissingCredential: true };
+			expect(registry.getCurrentModelRow("github-copilot", "gpt-6-astra", scope, options)).toBeUndefined();
+			expect(
+				registry.getCredentialDiagnosticRow(registry.find("github-copilot", "gpt-6-astra")!, scope),
+			).toBeUndefined();
+			expect(registry.getCurrentModelRow("github-copilot", "gpt-6-luna", scope, options)?.id).toBe("gpt-6-luna");
+			expect(requested).toHaveLength(1);
+
+			const reloaded = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			await reloaded.refresh("offline", scope);
+			expect(copilotThinkingSnapshot(reloaded, scope)).toEqual(online);
+			// The first dispatch pins the previously unpinned OAuth row.
+			await reloaded.getApiKeyForProvider("github-copilot", scope);
+			await reloaded.refreshProvider("github-copilot", "online-if-uncached", scope);
+			expect(copilotThinkingSnapshot(reloaded, scope)).toEqual(online);
+			expect(requested).toHaveLength(1);
+		});
+
+		test("keeps the live Copilot catalog after a failed online refresh and restores it offline", async () => {
+			await authStorage.set("github-copilot", account("first"));
+			const scope = "copilot-failed-refresh";
+			let fetches = 0;
+			using _hook = hookFetch(input => {
+				const url = input instanceof Request ? input.url : String(input);
+				if (url !== "https://api.githubcopilot.com/models") throw new Error(`Unexpected URL: ${url}`);
+				fetches += 1;
+				return fetches === 1
+					? Response.json({ data: liveChatRows })
+					: new Response("upstream unavailable", { status: 503 });
+			});
+
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			await registry.refreshProvider("github-copilot", "online", scope);
+			const online = copilotThinkingSnapshot(registry, scope);
+			expect(online).toEqual([
+				{ id: "gpt-6-luna", levels: ["off", Effort.Low, Effort.High] },
+				{ id: "gpt-6-nova", levels: [Effort.Low, Effort.High] },
+			]);
+
+			await registry.refreshProvider("github-copilot", "online", scope);
+			expect(fetches).toBe(2);
+			expect(copilotThinkingSnapshot(registry, scope)).toEqual(online);
+
+			const reloaded = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			await reloaded.refresh("offline", scope);
+			expect(copilotThinkingSnapshot(reloaded, scope)).toEqual(online);
+			expect(fetches).toBe(2);
+		});
+
+		test("does not reuse another OAuth account's live Copilot catalog offline", async () => {
+			await authStorage.set("github-copilot", account("first"));
+			const scope = "copilot-account-switch";
+			let fetches = 0;
+			using _hook = hookFetch(input => {
+				const url = input instanceof Request ? input.url : String(input);
+				if (url !== "https://api.githubcopilot.com/models") throw new Error(`Unexpected URL: ${url}`);
+				fetches += 1;
+				return Response.json({ data: liveChatRows });
+			});
+
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			await registry.refreshProvider("github-copilot", "online", scope);
+			expect(availableCopilotModels(registry, scope).map(model => model.id)).toEqual(["gpt-6-luna", "gpt-6-nova"]);
+
+			await authStorage.set("github-copilot", account("second"));
+			const reloaded = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			await reloaded.refresh("offline", scope);
+			const ids = availableCopilotModels(reloaded, scope).map(model => model.id);
+			expect(ids).toEqual(bundledCopilotIds());
+			expect(ids).toContain("gpt-6-astra");
+			expect(ids).not.toContain("gpt-6-nova");
+			expect(fetches).toBe(1);
+		});
+
+		test("preserves explicit user github-copilot models across live discovery", async () => {
+			writeRawModelsJson({
+				"github-copilot": {
+					baseUrl: "https://api.githubcopilot.com",
+					credential: "store",
+					// An OpenAI-family custom model opts into generic /v1/models discovery instead.
+					models: [{ id: "user-copilot-chat", name: "User Copilot Chat", api: "anthropic-messages" }],
+				},
+			});
+			await authStorage.set("github-copilot", { ...account("first"), origin: "https://api.githubcopilot.com" });
+			const scope = "copilot-explicit-user-model";
+			using _hook = hookFetch(input => {
+				const url = input instanceof Request ? input.url : String(input);
+				if (url !== "https://api.githubcopilot.com/models") throw new Error(`Unexpected URL: ${url}`);
+				return Response.json({ data: liveChatRows });
+			});
+
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			expect(registry.getError()).toBeUndefined();
+			await registry.refreshProvider("github-copilot", "online", scope);
+			expect(availableCopilotModels(registry, scope).map(model => model.id)).toEqual([
+				"gpt-6-luna",
+				"gpt-6-nova",
+				"user-copilot-chat",
+			]);
+		});
+
+		for (const outcome of ["empty", "failure", "non-chat"] as const) {
+			test(`keeps the bundled github-copilot catalog after initial ${outcome} discovery`, async () => {
+				await authStorage.set("github-copilot", account("first"));
+				const scope = `copilot-initial-${outcome}`;
+				let fetches = 0;
+				using _hook = hookFetch(input => {
+					const url = input instanceof Request ? input.url : String(input);
+					if (url !== "https://api.githubcopilot.com/models") throw new Error(`Unexpected URL: ${url}`);
+					fetches += 1;
+					if (outcome === "failure") return new Response("upstream unavailable", { status: 503 });
+					const data = outcome === "empty" ? [] : [{ id: "embedding", capabilities: { type: "embeddings" } }];
+					return Response.json({ data });
+				});
+
+				const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, {
+					automaticRefresh: false,
+				});
+				await registry.refreshProvider("github-copilot", "online", scope);
+				expect(fetches).toBe(1);
+				expect(availableCopilotModels(registry, scope).map(model => model.id)).toEqual(bundledCopilotIds());
+			});
+		}
+
+		test("a session switching OAuth rows sees static objects until its own Copilot inventory arrives", async () => {
+			const provider = "github-copilot";
+			const scope = "switch-copilot";
+			await authStorage.set(provider, [account("first"), account("second")]);
+			using _hook = hookFetch(() => Response.json({ data: liveChatRows }));
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			const fallback = copilotThinkingSnapshot(registry, scope);
+			authStorage.switchSessionCredential(provider, scope, { kind: "email", value: "first@example.test" });
+			await registry.refreshProvider(provider, "online", scope);
+			expect(availableCopilotModels(registry, scope)).toHaveLength(2);
+			authStorage.switchSessionCredential(provider, scope, { kind: "email", value: "second@example.test" });
+			expect(copilotThinkingSnapshot(registry, scope)).toEqual(fallback);
+			const selected = availableCopilotModels(registry, scope).find(model => model.id === "gpt-6-luna");
+			if (!selected) throw new Error("Expected a static Copilot fallback");
+			expect(selected.api).toBe("openai-responses");
+			expect(registry.isCatalogModel(selected)).toBe(true);
+			expect(registry.isCatalogModel({ ...selected })).toBe(false);
+			expect(registry.find(provider, selected.id, scope)).toBe(selected);
+			expect(registry.getCurrentModelRow(provider, selected.id, scope)).toBe(selected);
+			await registry.refreshProvider(provider, "offline", scope);
+			expect(registry.isCatalogModel(selected)).toBe(true);
+			expect(copilotThinkingSnapshot(registry, scope)).toEqual(fallback);
+		});
+
+		test("an offline reload adopts a newer Copilot inventory written by a second registry", async () => {
+			await authStorage.set("github-copilot", account("first"));
+			const scope = "shared-copilot-cache";
+			let rows = liveChatRows;
+			using _hook = hookFetch(() => Response.json({ data: rows }));
+			const first = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			const second = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			await first.refreshProvider("github-copilot", "online", scope);
+			expect(availableCopilotModels(first, scope)).toHaveLength(2);
+			rows = liveChatRows.slice(1);
+			await second.refreshProvider("github-copilot", "online", scope);
+			await first.refreshProvider("github-copilot", "offline", scope);
+			expect(availableCopilotModels(first, scope).map(model => model.id)).toEqual(["gpt-6-nova"]);
+		});
+
+		for (const data of [[], [{ id: "embedding", capabilities: { type: "embeddings" } }]]) {
+			test(`restores the static catalog after a Copilot response with ${data.length} non-chat rows`, async () => {
+				await authStorage.set("github-copilot", account("first"));
+				const scope = "copilot-empty";
+				let initial = true;
+				using _hook = hookFetch(() => Response.json({ data: initial ? liveChatRows : data }));
+				const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+				const fallback = copilotThinkingSnapshot(registry, scope);
+				await registry.refreshProvider("github-copilot", "online", scope);
+				expect(availableCopilotModels(registry, scope)).toHaveLength(2);
+				initial = false;
+				await registry.refreshProvider("github-copilot", "online", scope);
+				expect(copilotThinkingSnapshot(registry, scope)).toEqual(fallback);
+			});
+		}
+
+		test("a switched Copilot session resolves static model levels through picker, canonical, and alias paths", async () => {
+			const provider = "github-copilot";
+			const scope = "copilot-static-levels-after-switch";
+			await authStorage.set(provider, [account("first"), account("second")]);
+			using _hook = hookFetch(() => Response.json({ data: liveChatRows }));
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+
+			authStorage.switchSessionCredential(provider, scope, { kind: "email", value: "first@example.test" });
+			await registry.refreshProvider(provider, "online", scope);
+			expect(availableCopilotModels(registry, scope).map(model => model.id)).toEqual(["gpt-6-luna", "gpt-6-nova"]);
+
+			authStorage.switchSessionCredential(provider, scope, { kind: "email", value: "second@example.test" });
+
+			const staticLuna = getBundledModels(provider).find(model => model.id === "gpt-6-luna");
+			if (!staticLuna) throw new Error("Expected bundled github-copilot/gpt-6-luna");
+			expect(staticLuna.api).toBe("openai-responses");
+			const staticLevels = getSelectableThinkingLevels(staticLuna);
+
+			const candidates = availableCopilotModels(registry, scope);
+			const pickerLuna = candidates.find(model => model.id === "gpt-6-luna");
+			if (!pickerLuna) throw new Error("Expected switched picker github-copilot/gpt-6-luna");
+			expect(pickerLuna.api).toBe("openai-responses");
+			expect(getSelectableThinkingLevels(pickerLuna)).toEqual(staticLevels);
+
+			const scoped = { sessionId: "role", credentialSessionId: scope, availableOnly: true, candidates };
+			const batch = registry.getCanonicalModelSelections(scoped).find(entry => entry.model?.id === pickerLuna.id);
+			for (const model of [
+				registry.resolveCanonicalModel(pickerLuna.id, scoped),
+				registry.resolveCanonicalModel(pickerLuna.id, { sessionId: scope }),
+				registry.resolveModelByLookupAlias(pickerLuna.id, scoped),
+				batch?.model,
+			]) {
+				expect(model).toMatchObject({
+					provider,
+					id: pickerLuna.id,
+					api: pickerLuna.api,
+					thinking: pickerLuna.thinking,
+				});
+			}
+		});
+
+		test("resolves a live-only Copilot model across scoped canonical and alias queries", async () => {
+			const provider = "github-copilot";
+			const scope = "copilot-live-only";
+			await authStorage.set(provider, [account("first"), account("second")]);
+			using _hook = hookFetch(() => Response.json({ data: liveChatRows }));
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+
+			authStorage.switchSessionCredential(provider, scope, { kind: "email", value: "second@example.test" });
+			await registry.refreshProvider(provider, "online", scope);
+
+			const candidates = availableCopilotModels(registry, scope);
+			expect(candidates.map(model => model.id)).toEqual(["gpt-6-luna", "gpt-6-nova"]);
+			const nova = candidates.find(model => model.id === "gpt-6-nova");
+			if (!nova) throw new Error("Expected live github-copilot/gpt-6-nova");
+			expect(nova.api).toBe("openai-completions");
+			const novaLevels = [Effort.Low, Effort.High];
+			expect(getSelectableThinkingLevels(nova)).toEqual(novaLevels);
+
+			const queries: CanonicalModelQueryOptions[] = [
+				{ sessionId: scope, availableOnly: true },
+				{ sessionId: "role", credentialSessionId: scope, availableOnly: true, candidates },
+			];
+			for (const query of queries) {
+				const variants = registry.getCanonicalVariants(nova.id, query);
+				expect(variants.map(variant => variant.model)).toEqual([nova]);
+				expect(registry.resolveModelByLookupAlias(nova.id, query)).toEqual(nova);
+			}
+			expect(registry.resolveModelByLookupAlias(nova.id, { sessionId: "other" })).toBeUndefined();
+		});
+
+		test("canonical availability queries read Copilot account evidence once", async () => {
+			const provider = "github-copilot";
+			const scope = "copilot-availability-once";
+			await authStorage.set(provider, [account("first")]);
+			using _hook = hookFetch(() => Response.json({ data: liveChatRows }));
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			await registry.refreshProvider(provider, "online", scope);
+
+			const accountLookups = vi.spyOn(authStorage, "getCopilotDiscoveryAccount");
+			try {
+				expect(registry.getCanonicalModels({ sessionId: scope, availableOnly: true }).length).toBeGreaterThan(0);
+				expect(accountLookups).toHaveBeenCalledTimes(2);
+
+				accountLookups.mockClear();
+				expect(
+					registry.resolveModelByLookupAlias("gpt-6-luna", { sessionId: scope, availableOnly: true }),
+				).toBeDefined();
+				expect(accountLookups).toHaveBeenCalledTimes(2);
+
+				accountLookups.mockClear();
+				expect(
+					registry.getCanonicalVariants("gpt-6-luna", { sessionId: scope, availableOnly: true }),
+				).not.toHaveLength(0);
+				expect(accountLookups).toHaveBeenCalledTimes(2);
+			} finally {
+				accountLookups.mockRestore();
+			}
+		});
+
+		test("unpinned Copilot discovery uses the session's prospective dispatch row", async () => {
+			const provider = "github-copilot";
+			const baseUrl = "https://api.githubcopilot.com";
+			await authStorage.set(provider, [
+				account("first"),
+				{ ...account("second"), origin: baseUrl, enterpriseUrl: "two.example.test" },
+			]);
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			const scopes = ["scope-a", "scope-b"];
+			const rows = scopes.map(scope => authStorage.getProspectiveCredentialRowId(provider, scope, { baseUrl }));
+			expect(rows[0]).not.toBe(rows[1]);
+			const probes: string[] = [];
+			using _hook = hookFetch((input, init) => {
+				const authorization = (input instanceof Request ? input.headers : new Headers(init?.headers)).get(
+					"Authorization",
+				);
+				const id = authorization === "Bearer ghu_second_token" ? "only-second" : "only-first";
+				probes.push(id);
+				return Response.json({ data: [{ id }] });
+			});
+			await registry.refreshProvider(provider, "online", "scope-a");
+			expect(availableCopilotModels(registry, "scope-b").some(row => row.id === "only-first")).toBe(false);
+			await registry.refreshProvider(provider, "online-if-uncached", "scope-b");
+			expect(probes).toEqual(["only-first", "only-second"]);
+			const models = availableCopilotModels(registry, "scope-b");
+			expect(models.map(row => row.id)).toEqual(["only-second"]);
+			const dispatch = await registry.getApiKeyWithCredentialRowId(models[0]!, "scope-b");
+			expect(dispatch.credentialRowId).toBe(rows[1]);
+			expect(JSON.parse(dispatch.apiKey!).enterpriseUrl).toBe("two.example.test");
+		});
+
+		test("Copilot accounts sharing a token cannot reuse an enterprise host's catalog", async () => {
+			const provider = "github-copilot";
+			const scope = "enterprise-switch";
+			await authStorage.set(provider, [
+				{ ...account("first"), enterpriseUrl: "one.example.test" },
+				{ ...account("second"), enterpriseUrl: "two.example.test", access: account("first").access },
+			]);
+			const hosts: string[] = [];
+			using _hook = hookFetch(input => {
+				const host = new URL(input instanceof Request ? input.url : String(input)).hostname;
+				hosts.push(host);
+				return Response.json({ data: [{ id: host.startsWith("copilot-api.one.") ? "only-one" : "only-two" }] });
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			authStorage.switchSessionCredential(provider, scope, { kind: "email", value: "first@example.test" });
+			await registry.refreshProvider(provider, "online", scope);
+			expect(availableCopilotModels(registry, scope).map(row => row.id)).toEqual(["only-one"]);
+			authStorage.switchSessionCredential(provider, scope, { kind: "email", value: "second@example.test" });
+			expect(availableCopilotModels(registry, scope).some(row => row.id === "only-one")).toBe(false);
+			await registry.refreshProvider(provider, "offline", scope);
+			expect(availableCopilotModels(registry, scope).some(row => row.id === "only-one")).toBe(false);
+			await registry.refreshProvider(provider, "online-if-uncached", scope);
+			expect(hosts).toEqual(["copilot-api.one.example.test", "copilot-api.two.example.test"]);
+			expect(availableCopilotModels(registry, scope).map(row => row.id)).toEqual(["only-two"]);
+		});
+
+		test("resolves a session-scoped live-only equivalence override across resolver surfaces", async () => {
+			const provider = "github-copilot";
+			const scope = "copilot-live-only-canonical";
+			const canonicalId = "my-canonical-model";
+			writeRawModelsConfig({
+				equivalence: { overrides: { [`${provider}/gpt-6-nova`]: canonicalId } },
+			});
+			await Settings.init({
+				inMemory: true,
+				overrides: {
+					enabledModels: [canonicalId],
+					modelRoles: { default: canonicalId },
+				},
+			});
+			await authStorage.set(provider, [account("first"), account("second")]);
+			using _hook = hookFetch(() => Response.json({ data: liveChatRows }));
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+
+			authStorage.switchSessionCredential(provider, scope, { kind: "email", value: "second@example.test" });
+			await registry.refreshProvider(provider, "online", scope);
+
+			const available = availableCopilotModels(registry, scope);
+			const nova = available.find(model => model.id === "gpt-6-nova");
+			if (!nova) throw new Error("Expected live github-copilot/gpt-6-nova");
+
+			const scoped = await resolveModelScope([canonicalId], registry, undefined, scope);
+			expect(scoped.map(entry => entry.model)).toEqual([nova]);
+			expect(resolveAllowedModelsSync(registry, settings, undefined, scope)).toEqual([nova]);
+			expect(resolveModelOverride([canonicalId], registry, settings, undefined, undefined, scope).model).toEqual(
+				nova,
+			);
+			expect(resolveRoleSelection(["default"], settings, available, registry, scope)?.model).toEqual(nova);
+			const canonical = registry
+				.getCanonicalModelSelections({
+					sessionId: "role",
+					credentialSessionId: scope,
+					availableOnly: true,
+					candidates: available,
+				})
+				.find(entry => entry.record.id === canonicalId);
+			expect(canonical?.model).toEqual(nova);
+		});
+
+		test("keeps runtime OAuth Copilot models after live empty responses and account switches", async () => {
+			const provider = "github-copilot";
+			const scope = "copilot-runtime-model";
+			const sourceId = "test-runtime-copilot-oauth";
+			const runtimeModelId = "runtime-copilot-chat";
+			await authStorage.set(provider, [account("first"), account("second")]);
+			let data = liveChatRows;
+			using _hook = hookFetch(input => {
+				const url = input instanceof Request ? input.url : String(input);
+				if (url !== "https://api.githubcopilot.com/models") throw new Error(`Unexpected URL: ${url}`);
+				return Response.json({ data });
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			try {
+				registry.registerProvider(
+					provider,
+					{
+						baseUrl: "https://api.githubcopilot.com",
+						api: "openai-responses",
+						oauth: {
+							name: "Runtime Copilot OAuth",
+							login: async () => "unused",
+						},
+						models: [
+							{
+								id: runtimeModelId,
+								name: "Runtime Copilot Chat",
+								reasoning: false,
+								input: ["text"],
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+								contextWindow: 128_000,
+								maxTokens: 8_192,
+							},
+						],
+					},
+					sourceId,
+				);
+				expect(registry.find(provider, runtimeModelId)).toBeDefined();
+
+				authStorage.switchSessionCredential(provider, scope, { kind: "email", value: "first@example.test" });
+				await registry.refreshProvider(provider, "online", scope);
+				expect(availableCopilotModels(registry, scope).map(model => model.id)).toContain(runtimeModelId);
+
+				data = [];
+				await registry.refreshProvider(provider, "online", scope);
+				expect(registry.resolveCanonicalModel(runtimeModelId, { sessionId: scope, availableOnly: true })?.id).toBe(
+					runtimeModelId,
+				);
+				expect(availableCopilotModels(registry, scope).map(model => model.id)).toContain(runtimeModelId);
+
+				data = liveChatRows;
+				await registry.refreshProvider(provider, "online", scope);
+				authStorage.switchSessionCredential(provider, scope, { kind: "email", value: "second@example.test" });
+				expect(availableCopilotModels(registry, scope).map(model => model.id)).toContain(runtimeModelId);
+			} finally {
+				registry.clearSourceRegistrations(sourceId);
+			}
+		});
+
+		test("hides a dynamic Copilot model missing from a later successful response", async () => {
+			await authStorage.set("github-copilot", account("first"));
+			const scope = "copilot-dynamic-retraction";
+			let fetches = 0;
+			using _hook = hookFetch(input => {
+				const url = input instanceof Request ? input.url : String(input);
+				if (url !== "https://api.githubcopilot.com/models") throw new Error(`Unexpected URL: ${url}`);
+				fetches += 1;
+				return Response.json({ data: fetches === 1 ? liveChatRows : [liveChatRows[0]!] });
+			});
+
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			await registry.refreshProvider("github-copilot", "online", scope);
+			expect(availableCopilotModels(registry, scope).map(model => model.id)).toEqual(["gpt-6-luna", "gpt-6-nova"]);
+
+			await registry.refreshProvider("github-copilot", "online", scope);
+			const ids = availableCopilotModels(registry, scope).map(model => model.id);
+			expect(ids).toEqual(["gpt-6-luna"]);
+			expect(ids).not.toContain("gpt-6-nova");
+			expect(ids).not.toContain("gpt-6-astra");
+			expect(fetches).toBe(2);
 		});
 	});
 
@@ -5128,6 +6423,70 @@ describe("ModelRegistry", () => {
 			expect(model?.maxTokens).toBe(66_000);
 			expect(model?.maxTokensSource).toBe("discovered");
 			expect(model ? getSupportedEfforts(model) : []).toContain(Effort.High);
+		});
+
+		test("models.dev rejects unsafe explicit and fallback IDs before reading row metadata", async () => {
+			const provider = "models-dev-early-check";
+			writeRawModelsJson({
+				[provider]: {
+					baseUrl: "https://proxy.example.com/v1",
+					api: "openai-completions",
+					auth: "none",
+					discovery: { type: "models-dev", modelsDevProvider: "fixture" },
+				},
+			});
+			// A later catalog filter could hide the same IDs after processing their metadata.
+			const metadataReads = new Set<string>();
+			const row = (label: string, id?: string) => ({
+				id,
+				tool_call: true,
+				get limit() {
+					metadataReads.add(label);
+					return { context: 12345 };
+				},
+			});
+			const models = {
+				explicit: row("explicit", "bad\x07id"),
+				"bad\x07key": row("fallback"),
+				safe: row("safe"),
+			};
+			const response = new Response();
+			using _json = vi.spyOn(response, "json").mockResolvedValue({ fixture: { models } });
+			using _hook = hookFetch(() => response);
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, undefined, { automaticRefresh: false });
+			await registry.refreshProvider(provider, "online");
+			expect(registry.find(provider, "safe")?.contextWindow).toBe(12345);
+			expect([...metadataReads]).toEqual(["safe"]);
+		});
+
+		test("filters unsafe models.dev identifiers and replaces unsafe display names", async () => {
+			const provider = "models-dev-safe";
+			writeRawModelsJson({
+				[provider]: {
+					baseUrl: "https://proxy.example.com/v1",
+					api: "openai-completions",
+					auth: "none",
+					discovery: { type: "models-dev", modelsDevProvider: "openai" },
+				},
+			});
+			const unsafe = "bad\x1b]0;title\x07";
+			using _hook = hookFetch(input => {
+				expect(String(input)).toBe("https://models.dev/api.json");
+				return Response.json({
+					openai: {
+						models: {
+							explicit: { id: unsafe, tool_call: true },
+							[`${unsafe}-key`]: { tool_call: true },
+							safe: { name: unsafe, tool_call: true },
+						},
+					},
+				});
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath);
+			await registry.refresh();
+			expect(registry.find(provider, unsafe)).toBeUndefined();
+			expect(registry.find(provider, `${unsafe}-key`)).toBeUndefined();
+			expect(registry.find(provider, "safe")?.name).toBe("safe");
 		});
 
 		test("preserves explicit reasoning effort opt-in through models.dev discovery", async () => {
@@ -6250,6 +7609,43 @@ describe("ModelRegistry", () => {
 			expect(
 				registry.getAvailable().some(model => model.provider === "anthropic" && model.id === "claude-opus-4-7"),
 			).toBe(true);
+		});
+	});
+	describe("disableImplicitDiscovery", () => {
+		test("skips inferred OpenAI models-list discovery and preserves seeded models", async () => {
+			writeRawModelsConfig({
+				providers: {
+					haryai: {
+						baseUrl: "https://api.haryai.com/v1",
+						apiKey: "TEST_KEY",
+						api: "openai-completions",
+						disableImplicitDiscovery: true,
+						models: [{ id: "deepseek-flash", contextWindow: 1_048_576, maxTokens: 384_000 }],
+					},
+				},
+			});
+
+			let modelsListRequests = 0;
+			using _hook = hookFetch(() => {
+				modelsListRequests++;
+				throw new Error("disabled implicit discovery must not request /models");
+			});
+			const registry = new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated(), {
+				automaticRefresh: false,
+			});
+			try {
+				expect(registry.getError()).toBeUndefined();
+				expect(registry.mayDiscoverModels("haryai")).toBe(false);
+				await registry.refreshProvider("haryai", "online");
+				expect(modelsListRequests).toBe(0);
+				expect(registry.find("haryai", "deepseek-flash")).toMatchObject({
+					contextWindow: 1_048_576,
+					maxTokens: 384_000,
+				});
+				expect(getModelsForProvider(registry, "haryai").map(model => model.id)).toEqual(["deepseek-flash"]);
+			} finally {
+				await registry.dispose();
+			}
 		});
 	});
 	describe("disableStrictTools", () => {
@@ -7629,6 +9025,7 @@ describe("ModelRegistry", () => {
 					refresh: "runtime-proxy-pinned-oauth-refresh",
 					expires: Date.now() + 60_000,
 					email: "runtime-proxy@example.com",
+					origin: "https://runtime-proxy.example",
 				},
 			]);
 			writeRawModelsJson({
@@ -7684,6 +9081,7 @@ describe("ModelRegistry", () => {
 				authStorage.peekApiKey("runtime-proxy", {
 					sessionId,
 					owner: registry.getAuthStorageOwner(),
+					baseUrl: "https://runtime-proxy.example/v1",
 				}),
 			).resolves.toBe("runtime-proxy-pinned-oauth-access");
 			expect(registry.find("runtime-proxy", "runtime-model")?.headers?.Authorization).toBeUndefined();
@@ -7947,7 +9345,7 @@ describe("ModelRegistry", () => {
 			expect(await registry.getApiKeyForProvider("local")).toBe("LOCAL_TEST_KEY");
 		});
 		test("uses stored credentials for OpenAI-compatible providers without inline auth", async () => {
-			await authStorage.set("local", [{ type: "api_key", key: "STORED_TEST_KEY" }]);
+			await authStorage.set("local", [{ type: "api_key", key: "STORED_TEST_KEY", origin: "http://127.0.0.1:1234" }]);
 			writeRawModelsJson({
 				local: {
 					openaiCompat: {
@@ -9429,7 +10827,9 @@ describe("ModelRegistry", () => {
 				contextWindow: 128000,
 				maxTokens: 8192,
 			};
-			await authStorage.set("stored-discovery", [{ type: "api_key", key: "stored-discovery-key" }]);
+			await authStorage.set("stored-discovery", [
+				{ type: "api_key", key: "stored-discovery-key", origin: "http://localhost:4000" },
+			]);
 			writeRawModelsJson({
 				"stored-discovery": {
 					baseUrl: endpoint,
@@ -9735,7 +11135,9 @@ describe("ModelRegistry", () => {
 					discovery: { type: "openai-models-list" },
 				},
 			});
-			await authStorage.set("discovery-provider", [{ type: "api_key", key: "!discovery-key" }]);
+			await authStorage.set("discovery-provider", [
+				{ type: "api_key", key: "!discovery-key", origin: "https://discovery.example.com" },
+			]);
 			using _hook = hookFetch(
 				() =>
 					new Response(JSON.stringify({ data: [{ id: "discovered-model" }] }), {
@@ -9826,6 +11228,46 @@ describe("ModelRegistry", () => {
 				path.join(tempDir, "models.db"),
 			);
 			expect(state?.fetchedAt).toBe(row?.updatedAt);
+		});
+
+		test("invalidates configured discovery evidence when the provider configuration generation changes", async () => {
+			writeRawModelsJson({
+				"discovery-provider": {
+					baseUrl: "https://discovery.example.com/v1",
+					api: "openai-responses",
+					discovery: { type: "openai-models-list" },
+				},
+			});
+			authStorage.setRuntimeApiKey("discovery-provider", "credential-a");
+			using _hook = hookFetch(
+				() =>
+					new Response(JSON.stringify({ data: [{ id: "discovered-model" }] }), {
+						status: 200,
+						headers: { "Content-Type": "application/json" },
+					}),
+			);
+			const registry = new ModelRegistry(authStorage, modelsJsonPath);
+			await registry.refreshProvider("discovery-provider", "online");
+			expect(activeRowsFor(registry, ["discovery-provider"])).toEqual([
+				{ provider: "discovery-provider", connectionKind: "credential" },
+			]);
+
+			const row = registry.getCurrentModelRow("discovery-provider", "discovered-model", undefined);
+			if (!row) throw new Error("Expected a discovered model before reconfiguration");
+			expect(await registry.hasCurrentModelEvidence(row, undefined)).toBe(true);
+			const originalConfigurationGeneration = authStorage.getProviderConfigurationGeneration.bind(authStorage);
+			const configurationGenerationSpy = vi
+				.spyOn(authStorage, "getProviderConfigurationGeneration")
+				.mockImplementation(
+					(provider, owner) =>
+						originalConfigurationGeneration(provider, owner) + (provider === "discovery-provider" ? 1 : 0),
+				);
+			try {
+				expect(activeRowsFor(registry, ["discovery-provider"])).toEqual([]);
+				expect(await registry.hasCurrentModelEvidence(row, undefined)).toBe(false);
+			} finally {
+				configurationGenerationSpy.mockRestore();
+			}
 		});
 
 		test("restores non-secret provider transport headers on cached configured-discovery models after a reboot", async () => {
@@ -10179,8 +11621,8 @@ describe("ModelRegistry", () => {
 				},
 			});
 			await authStorage.set("discovery-provider", [
-				{ type: "api_key", key: "credential-a" },
-				{ type: "api_key", key: "credential-b" },
+				{ type: "api_key", key: "credential-a", origin: "https://discovery.example.com" },
+				{ type: "api_key", key: "credential-b", origin: "https://discovery.example.com" },
 			]);
 			const requestKeys: string[] = [];
 			using _hook = hookFetch((_input, init) => {
@@ -10371,8 +11813,8 @@ describe("ModelRegistry", () => {
 				},
 			});
 			await authStorage.set("discovery-provider", [
-				{ type: "api_key", key: "credential-a" },
-				{ type: "api_key", key: "credential-b" },
+				{ type: "api_key", key: "credential-a", origin: "https://discovery.example.com" },
+				{ type: "api_key", key: "credential-b", origin: "https://discovery.example.com" },
 			]);
 			const requestKeys: string[] = [];
 			using _hook = hookFetch((_input, init) => {
@@ -10416,7 +11858,9 @@ describe("ModelRegistry", () => {
 					return config === "!credential-b" ? "credential-b" : undefined;
 				},
 			});
-			await authStorage.set("discovery-provider", [{ type: "api_key", key: "!credential-a" }]);
+			await authStorage.set("discovery-provider", [
+				{ type: "api_key", key: "!credential-a", origin: "https://discovery.example.com" },
+			]);
 			const requestKeys: string[] = [];
 			using _hook = hookFetch((_input, init) => {
 				requestKeys.push((init?.headers as Record<string, string>).Authorization);
@@ -10429,7 +11873,9 @@ describe("ModelRegistry", () => {
 
 			const staleRefresh = registry.refreshProvider("discovery-provider", "online");
 			await firstKeyRequested.promise;
-			await authStorage.set("discovery-provider", [{ type: "api_key", key: "!credential-b" }]);
+			await authStorage.set("discovery-provider", [
+				{ type: "api_key", key: "!credential-b", origin: "https://discovery.example.com" },
+			]);
 			firstKeyResolution.resolve("credential-a");
 			await staleRefresh;
 
@@ -11767,6 +13213,118 @@ describe("ModelRegistry", () => {
 
 			expect(activeRowsFor(registry, ["vllm"])).toEqual([]);
 			registry.clearSourceRegistrations("test-vllm-oauth");
+		});
+		test.each([
+			true,
+			false,
+		])("adopts verified descriptor evidence without claiming a live fetch (empty=%s)", async empty => {
+			authStorage.setRuntimeApiKey("vllm", "same-key");
+			const first = new ModelRegistry(authStorage, modelsJsonPath);
+			const second = new ModelRegistry(authStorage, modelsJsonPath);
+			let requests = 0;
+			using _hook = hookFetch(async input => {
+				expect(String(input)).toBe("http://127.0.0.1:8000/v1/models");
+				const request = ++requests;
+				if (request === 3) await second.refreshProvider("vllm", "online");
+				return Response.json({
+					data: request === 4 && empty ? [] : [{ id: ["initial", "old", "loser", "winner"][request - 1] }],
+				});
+			});
+			await first.refreshProvider("vllm", "online");
+			expect(first.find("vllm", "initial")).toBeDefined();
+			await first.refreshProvider("vllm", "online");
+			const old = first.find("vllm", "old")!;
+			expect(await first.hasCurrentModelEvidence(old, undefined)).toBe(true);
+			await first.refreshProvider("vllm", "online");
+			expect(requests).toBe(4);
+			expect(first.find("vllm", "initial")).toBeUndefined();
+			expect(first.find("vllm", "loser")).toBeUndefined();
+			const winner = first.find("vllm", "winner");
+			if (empty) expect(winner).toBeUndefined();
+			else {
+				expect(winner).toBeDefined();
+				expect(await first.hasCurrentModelEvidence(winner!, undefined)).toBe(true);
+			}
+			expect(first.getDescriptorDiscoveryResult("vllm")).toEqual({ fetched: false, modelCount: 0 });
+			expect(await first.hasCurrentModelEvidence(old, undefined)).toBe(false);
+			expect(first.find("vllm", "old")).toBeUndefined();
+		});
+		test.each([
+			["openai-models-list", true],
+			["openai-models-list", false],
+			["lm-studio", true],
+		] as const)("applies a competing configured catalog (%s empty=%s)", async (type, empty) => {
+			const provider = "configured-race";
+			writeRawModelsJson({
+				[provider]: {
+					baseUrl: "https://discovery.example.com/v1",
+					api: "openai-completions",
+					auth: "none",
+					discovery: { type },
+				},
+			});
+			const first = new ModelRegistry(authStorage, modelsJsonPath);
+			const second = new ModelRegistry(authStorage, modelsJsonPath);
+			let requests = 0;
+			using _hook = hookFetch(async () => {
+				const request = ++requests;
+				if (request === 2) await second.refreshProvider(provider, "online");
+				return Response.json({
+					data:
+						request === 3
+							? [{ id: "winner", supported_endpoint_types: [empty ? "embeddings" : "openai"] }]
+							: [{ id: request === 1 ? "old" : "loser" }],
+				});
+			});
+			await first.refreshProvider(provider, "online");
+			const old = first.find(provider, "old")!;
+			expect(await first.hasCurrentModelEvidence(old, undefined)).toBe(true);
+			await first.refreshProvider(provider, "online");
+			expect(requests).toBe(3);
+			const status = empty ? "empty" : "ok";
+			expect(second.getProviderDiscoveryState(provider)).toMatchObject({ status, stale: false });
+			const winner = readModelCache(provider, 60_000, Date.now, cacheDbPath)!;
+			expect(first.getProviderDiscoveryState(provider)).toMatchObject({
+				status,
+				stale: false,
+				fetchedAt: winner.updatedAt,
+			});
+			expect(!!first.find(provider, "winner")).toBe(!empty);
+			expect(first.find(provider, "old")).toBeUndefined();
+			expect(first.find(provider, "loser")).toBeUndefined();
+			expect(await first.hasCurrentModelEvidence(old, undefined)).toBe(false);
+		});
+		test("retains independent public rows without counting them as verified winner IDs", async () => {
+			authStorage.setRuntimeApiKey("anthropic", "same-account");
+			const first = new ModelRegistry(authStorage, modelsJsonPath);
+			const second = new ModelRegistry(authStorage, modelsJsonPath);
+			let requests = 0;
+			using _hook = hookFetch(async input => {
+				if (String(input) === "https://models.dev/api.json")
+					return Response.json({
+						anthropic: {
+							models: {
+								"fixture-public": {
+									name: "Public",
+									tool_call: true,
+									modalities: { input: ["text"] },
+									cost: { input: 1, output: 1 },
+									limit: { context: 128000, output: 8192 },
+								},
+							},
+						},
+					});
+				const request = ++requests;
+				if (request === 2) await second.refreshProvider("anthropic", "online");
+				return Response.json({ data: [{ id: `catalog-${request}` }] });
+			});
+			await first.refreshProvider("anthropic", "online");
+			expect(first.find("anthropic", "fixture-public")).toBeDefined();
+			await first.refreshProvider("anthropic", "online");
+			expect(requests).toBe(3);
+			const metadata = first.find("anthropic", "fixture-public");
+			expect(metadata).toBeDefined();
+			expect(await first.hasCurrentModelEvidence(metadata!, undefined)).toBe(false);
 		});
 		test("does not restore descriptor evidence after an in-flight discovery is invalidated", async () => {
 			authStorage.setRuntimeApiKey("vllm", "fresh-vllm-key");
@@ -13306,6 +14864,1330 @@ describe("ModelRegistry", () => {
 			}
 		});
 	});
+
+	describe("cache withdrawal snapshots", () => {
+		const provider = "cache-withdrawal-provider";
+		const endpoint = "https://cache-withdrawal.example.com/v1";
+		const apiKey = "cache-withdrawal-key";
+		const keptId = "kept-model";
+		const withdrawnId = "withdrawn-model";
+
+		function configureWithdrawalProvider(options?: { baseUrl?: string; staticModels?: string[] }) {
+			writeRawModelsJson({
+				[provider]: {
+					baseUrl: options?.baseUrl ?? endpoint,
+					api: "openai-completions",
+					apiKey,
+					discovery: { type: "openai-models-list" },
+					...(options?.staticModels?.length
+						? {
+								models: options.staticModels.map(id => ({
+									id,
+									name: id,
+									contextWindow: 32768,
+									maxTokens: 4096,
+								})),
+							}
+						: {}),
+				},
+			});
+		}
+
+		function modelList(admittedIds: readonly string[], withheldIds: readonly string[]) {
+			return {
+				object: "list",
+				data: [
+					...admittedIds.map(id => ({ id, object: "model", supported_endpoint_types: ["openai"] })),
+					...withheldIds.map(id => ({ id, object: "model", supported_endpoint_types: ["embeddings"] })),
+				],
+			};
+		}
+
+		function createRegistry() {
+			return new ModelRegistry(authStorage, modelsJsonPath, Settings.isolated(), { automaticRefresh: false });
+		}
+
+		test("reuses explicit withdrawal evidence across registries without fetching", async () => {
+			configureWithdrawalProvider();
+			let responseBody = modelList([withdrawnId, keptId], []);
+			let requests = 0;
+			using _hook = hookFetch(input => {
+				expect(String(input)).toBe(`${endpoint}/models`);
+				requests++;
+				return Response.json(responseBody);
+			});
+			const first = createRegistry();
+			let second: ModelRegistry | undefined;
+			try {
+				await first.refreshProvider(provider, "online");
+				expect(first.find(provider, withdrawnId)).toBeDefined();
+
+				responseBody = modelList([keptId], [withdrawnId]);
+				second = createRegistry();
+				await second.refreshProvider(provider, "online");
+				expect(second.find(provider, withdrawnId)).toBeUndefined();
+				expect(second.find(provider, keptId)).toBeDefined();
+				expect(readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath)?.withheldModelIds).toEqual(
+					[withdrawnId],
+				);
+
+				const requestsBeforeReuse = requests;
+				await first.refreshProvider(provider, "online-if-uncached");
+				expect(requests).toBe(requestsBeforeReuse);
+				expect(first.find(provider, withdrawnId)).toBeUndefined();
+				expect(first.find(provider, keptId)).toBeDefined();
+			} finally {
+				await second?.dispose();
+				await first.dispose();
+			}
+		});
+
+		test("applies explicit withdrawals from a verified offline snapshot while preserving static and partial models", async () => {
+			const staticId = "pinned-static-offline-model";
+			const partialId = "partial-offline-model";
+			configureWithdrawalProvider({ staticModels: [staticId] });
+			let phase: "initial" | "withdrawal" | "offline" = "initial";
+			let requests = 0;
+			using _hook = hookFetch(input => {
+				expect(String(input)).toBe(`${endpoint}/models`);
+				if (phase === "offline") {
+					throw new Error(`unexpected network request during offline refresh: ${String(input)}`);
+				}
+				requests++;
+				if (phase === "initial") return Response.json(modelList([keptId, withdrawnId, partialId], []));
+				return Response.json(modelList([keptId], [withdrawnId, staticId]));
+			});
+			const reader = createRegistry();
+			let writer: ModelRegistry | undefined;
+			try {
+				await reader.refreshProvider(provider, "online");
+				expect(reader.find(provider, withdrawnId)).toBeDefined();
+				expect(reader.find(provider, partialId)).toBeDefined();
+				expect(reader.find(provider, staticId)).toMatchObject({ contextWindow: 32768, maxTokens: 4096 });
+
+				phase = "withdrawal";
+				writer = createRegistry();
+				await writer.refreshProvider(provider, "online");
+				expect(writer.find(provider, withdrawnId)).toBeUndefined();
+				expect(writer.find(provider, staticId)).toMatchObject({ contextWindow: 32768, maxTokens: 4096 });
+				expect(readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath)?.withheldModelIds).toEqual(
+					[withdrawnId, staticId],
+				);
+
+				const requestsBeforeOffline = requests;
+				phase = "offline";
+				await reader.refreshProvider(provider, "offline");
+				expect(requests).toBe(requestsBeforeOffline);
+				expect(reader.find(provider, withdrawnId)).toBeUndefined();
+				expect(reader.find(provider, keptId)).toBeDefined();
+				expect(reader.find(provider, partialId)).toBeDefined();
+				expect(reader.find(provider, staticId)).toMatchObject({ contextWindow: 32768, maxTokens: 4096 });
+				expect(reader.getProviderDiscoveryState(provider)).toMatchObject({
+					status: "cached",
+					stale: false,
+				});
+				const availableIds = reader
+					.getAvailable()
+					.filter(model => model.provider === provider)
+					.map(model => model.id);
+				expect(availableIds).toContain(keptId);
+				expect(availableIds).toContain(partialId);
+				expect(availableIds).toContain(staticId);
+				expect(availableIds).not.toContain(withdrawnId);
+			} finally {
+				await writer?.dispose();
+				await reader.dispose();
+			}
+		});
+
+		test.each([
+			false,
+			true,
+		])("applies explicit Impact Relay withdrawals while preserving static and partial models (demoted: %s)", async demoted => {
+			const relayProvider = "impact-relay";
+			const relayEndpoint = "https://impact-relay.example.com/v1";
+			const staticId = "relay-pinned-static-offline-model";
+			const partialId = "relay-partial-offline-model";
+			const pricing = {
+				unit: "usd_per_1m_tokens",
+				input: 1,
+				output: 2,
+				cached_input: 0.5,
+				cache_write: 0.25,
+			};
+			writeRawModelsJson({
+				[relayProvider]: {
+					baseUrl: relayEndpoint,
+					api: "openai-completions",
+					apiKey,
+					models: [
+						{
+							id: staticId,
+							name: staticId,
+							contextWindow: 32768,
+							maxTokens: 4096,
+						},
+					],
+					discovery: { type: "openai-models-list", catalogFormat: "impact-relay" },
+				},
+			});
+			let phase: "initial" | "withdrawal" | "demote" | "offline" = "initial";
+			let requests = 0;
+			using _hook = hookFetch(input => {
+				expect(String(input)).toBe(`${relayEndpoint}/models`);
+				requests++;
+				if (phase === "demote") throw new Error(`network unavailable: ${String(input)}`);
+				if (phase === "offline") {
+					throw new Error(`unexpected network request during offline refresh: ${String(input)}`);
+				}
+				const data =
+					phase === "initial"
+						? [
+								{ id: keptId, pricing },
+								{ id: withdrawnId, pricing },
+								{ id: partialId, pricing },
+							]
+						: [
+								{ id: keptId, pricing },
+								{ id: withdrawnId, pricing, supported_endpoint_types: ["embeddings"] },
+								{ id: staticId, pricing, supported_endpoint_types: ["embeddings"] },
+							];
+				return new Response(JSON.stringify({ data }), {
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				});
+			});
+			const reader = createRegistry();
+			let writer: ModelRegistry | undefined;
+			try {
+				await reader.refreshProvider(relayProvider, "online");
+				expect(reader.find(relayProvider, withdrawnId)).toBeDefined();
+				expect(reader.find(relayProvider, partialId)).toBeDefined();
+				expect(reader.find(relayProvider, staticId)).toMatchObject({ contextWindow: 32768, maxTokens: 4096 });
+
+				phase = "withdrawal";
+				writer = createRegistry();
+				await writer.refreshProvider(relayProvider, "online");
+				expect(writer.find(relayProvider, withdrawnId)).toBeUndefined();
+				expect(writer.find(relayProvider, staticId)).toMatchObject({ contextWindow: 32768, maxTokens: 4096 });
+				expect(
+					readModelCache<Api>(relayProvider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath)?.withheldModelIds,
+				).toEqual([withdrawnId, staticId]);
+
+				if (demoted) {
+					phase = "demote";
+					await writer.refreshProvider(relayProvider, "online");
+					expect(readModelCache<Api>(relayProvider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath)).toMatchObject({
+						authoritative: false,
+						withheldModelIds: [withdrawnId, staticId],
+					});
+				}
+				// Offline reuse must apply only explicit withdrawals in either state.
+				expect(reader.find(relayProvider, withdrawnId)).toBeDefined();
+				expect(reader.find(relayProvider, partialId)).toBeDefined();
+
+				const requestsBeforeOffline = requests;
+				phase = "offline";
+				await reader.refreshProvider(relayProvider, "offline");
+				expect(requests).toBe(requestsBeforeOffline);
+				expect(reader.find(relayProvider, withdrawnId)).toBeUndefined();
+				expect(reader.find(relayProvider, keptId)).toBeDefined();
+				expect(reader.find(relayProvider, partialId)).toBeDefined();
+				expect(reader.find(relayProvider, staticId)).toMatchObject({ contextWindow: 32768, maxTokens: 4096 });
+				expect(reader.getProviderDiscoveryState(relayProvider)).toMatchObject({
+					status: "cached",
+					stale: demoted,
+				});
+				const availableIds = reader
+					.getAvailable()
+					.filter(model => model.provider === relayProvider)
+					.map(model => model.id);
+				expect(availableIds).toContain(keptId);
+				expect(availableIds).toContain(partialId);
+				expect(availableIds).toContain(staticId);
+				expect(availableIds).not.toContain(withdrawnId);
+			} finally {
+				await writer?.dispose();
+				await reader.dispose();
+			}
+		});
+
+		test("lets an admitted row win over a withheld duplicate id in the same snapshot", async () => {
+			configureWithdrawalProvider();
+			const sharedId = "duplicate-admitted-and-withheld";
+			const trulyWithdrawnId = "truly-withdrawn-model";
+			let phase: "initial" | "mixed" | "offline" = "initial";
+			using _hook = hookFetch(input => {
+				expect(String(input)).toBe(`${endpoint}/models`);
+				if (phase === "offline") {
+					throw new Error(`unexpected network request during offline refresh: ${String(input)}`);
+				}
+				if (phase === "initial") {
+					return Response.json(modelList([keptId, sharedId, trulyWithdrawnId], []));
+				}
+				// The same ID appears once as a chat row and once as an embedding-only row.
+				return Response.json(modelList([keptId, sharedId], [sharedId, trulyWithdrawnId]));
+			});
+			const reader = createRegistry();
+			let writer: ModelRegistry | undefined;
+			try {
+				await reader.refreshProvider(provider, "online");
+				const initialShared = reader.find(provider, sharedId);
+				const initialWithdrawn = reader.find(provider, trulyWithdrawnId);
+				if (!initialShared || !initialWithdrawn) throw new Error("Expected initial discovered models");
+				expect(await reader.hasCurrentModelEvidence(initialShared, undefined)).toBe(true);
+				expect(await reader.hasCurrentModelEvidence(initialWithdrawn, undefined)).toBe(true);
+
+				phase = "mixed";
+				writer = createRegistry();
+				await writer.refreshProvider(provider, "online");
+				expect(writer.find(provider, sharedId)).toBeDefined();
+				expect(writer.find(provider, trulyWithdrawnId)).toBeUndefined();
+				expect(readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath)?.withheldModelIds).toEqual(
+					[trulyWithdrawnId],
+				);
+
+				phase = "offline";
+				await reader.refreshProvider(provider, "offline");
+				expect(reader.find(provider, sharedId)).toBeDefined();
+				expect(reader.find(provider, trulyWithdrawnId)).toBeUndefined();
+				const readerShared = reader.find(provider, sharedId);
+				if (!readerShared) throw new Error("Expected admitted duplicate model after offline refresh");
+				expect(await reader.hasCurrentModelEvidence(readerShared, undefined)).toBe(true);
+				expect(await reader.hasCurrentModelEvidence(initialWithdrawn, undefined)).toBe(false);
+				const availableIds = reader
+					.getAvailable()
+					.filter(model => model.provider === provider)
+					.map(model => model.id);
+				expect(availableIds).toContain(sharedId);
+				expect(availableIds).not.toContain(trulyWithdrawnId);
+			} finally {
+				await writer?.dispose();
+				await reader.dispose();
+			}
+		});
+
+		test("attributes a cached withdrawal to the response whose admitted model list won", async () => {
+			configureWithdrawalProvider();
+			const aId = "withdrawn-a";
+			const bId = "withdrawn-b";
+			let phase: "initial" | "race" | "reuse" = "initial";
+			const started = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+			const responses = [Promise.withResolvers<Response>(), Promise.withResolvers<Response>()];
+			let raceRequestIndex = 0;
+			using _hook = hookFetch(input => {
+				expect(String(input)).toBe(`${endpoint}/models`);
+				if (phase === "initial") {
+					return Response.json(modelList([keptId, aId, bId], []));
+				}
+				if (phase === "race") {
+					const index = raceRequestIndex++;
+					started[index]!.resolve();
+					return responses[index]!.promise;
+				}
+				throw new Error(`unexpected network request during cache reuse: ${String(input)}`);
+			});
+			const reader = createRegistry();
+			let writerA: ModelRegistry | undefined;
+			let writerB: ModelRegistry | undefined;
+			try {
+				await reader.refreshProvider(provider, "online");
+				expect(reader.find(provider, aId)).toBeDefined();
+				expect(reader.find(provider, bId)).toBeDefined();
+
+				phase = "race";
+				writerA = createRegistry();
+				const refreshA = writerA.refreshProvider(provider, "online");
+				await started[0]!.promise;
+				writerB = createRegistry();
+				const refreshB = writerB.refreshProvider(provider, "online");
+				await started[1]!.promise;
+
+				responses[0]!.resolve(Response.json(modelList([keptId], [aId])));
+				await refreshA;
+				responses[1]!.resolve(Response.json(modelList([keptId], [bId])));
+				await refreshB;
+
+				const cached = readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
+				expect(cached?.models.map(model => model.id)).toEqual([keptId]);
+				expect(cached?.withheldModelIds).toEqual([bId]);
+
+				phase = "reuse";
+				await reader.refreshProvider(provider, "online-if-uncached");
+				expect(reader.find(provider, bId)).toBeUndefined();
+				expect(reader.find(provider, aId)).toBeDefined();
+				expect(reader.find(provider, keptId)).toBeDefined();
+			} finally {
+				await writerB?.dispose();
+				await writerA?.dispose();
+				await reader.dispose();
+			}
+		});
+
+		test("preserves a static override when a cached withdrawal names the same id", async () => {
+			const staticId = "pinned-static-model";
+			const dynamicId = "dynamic-withdrawn-model";
+			configureWithdrawalProvider({ staticModels: [staticId] });
+			let phase: "initial" | "write" | "reuse" = "initial";
+			using _hook = hookFetch(input => {
+				expect(String(input)).toBe(`${endpoint}/models`);
+				if (phase === "initial") return Response.json(modelList([keptId, dynamicId], []));
+				if (phase === "write") return Response.json(modelList([keptId], [staticId, dynamicId]));
+				throw new Error(`unexpected network request during cache reuse: ${String(input)}`);
+			});
+			const reader = createRegistry();
+			let writer: ModelRegistry | undefined;
+			try {
+				await reader.refreshProvider(provider, "online");
+				expect(reader.find(provider, staticId)).toMatchObject({ contextWindow: 32768, maxTokens: 4096 });
+				expect(reader.find(provider, dynamicId)).toBeDefined();
+
+				phase = "write";
+				writer = createRegistry();
+				await writer.refreshProvider(provider, "online");
+				expect(writer.find(provider, staticId)).toMatchObject({ contextWindow: 32768, maxTokens: 4096 });
+				expect(writer.find(provider, dynamicId)).toBeUndefined();
+
+				phase = "reuse";
+				await reader.refreshProvider(provider, "online-if-uncached");
+				expect(reader.find(provider, staticId)).toMatchObject({ contextWindow: 32768, maxTokens: 4096 });
+				expect(reader.find(provider, dynamicId)).toBeUndefined();
+				expect(reader.find(provider, keptId)).toBeDefined();
+			} finally {
+				await writer?.dispose();
+				await reader.dispose();
+			}
+		});
+
+		test("does not apply withdrawals from a cache row for a foreign discovery context", async () => {
+			const foreignEndpoint = "https://foreign-cache.example.com/v1";
+			configureWithdrawalProvider({ baseUrl: foreignEndpoint });
+			let phase: "foreign" | "current" = "foreign";
+			let currentRequests = 0;
+			using _hook = hookFetch(input => {
+				const url = String(input);
+				if (phase === "foreign") {
+					expect(url).toBe(`${foreignEndpoint}/models`);
+					return Response.json(modelList([keptId], [withdrawnId]));
+				}
+				expect(url).toBe(`${endpoint}/models`);
+				currentRequests++;
+				return Response.json(modelList([withdrawnId, keptId], []));
+			});
+			let foreignWriter: ModelRegistry | undefined;
+			let reader: ModelRegistry | undefined;
+			try {
+				foreignWriter = createRegistry();
+				await foreignWriter.refreshProvider(provider, "online");
+				expect(readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath)?.withheldModelIds).toEqual(
+					[withdrawnId],
+				);
+
+				configureWithdrawalProvider({ baseUrl: endpoint });
+				phase = "current";
+				reader = createRegistry();
+				await reader.refreshProvider(provider, "online-if-uncached");
+				expect(currentRequests).toBe(1);
+				expect(reader.find(provider, withdrawnId)).toBeDefined();
+				expect(reader.find(provider, keptId)).toBeDefined();
+			} finally {
+				await reader?.dispose();
+				await foreignWriter?.dispose();
+			}
+		});
+
+		test("does not apply withdrawals from a stale cache row", async () => {
+			configureWithdrawalProvider();
+			let now = Date.now();
+			const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+			let phase: "stale-write" | "fresh-fetch" = "stale-write";
+			let freshRequests = 0;
+			using _hook = hookFetch(input => {
+				expect(String(input)).toBe(`${endpoint}/models`);
+				if (phase === "stale-write") return Response.json(modelList([keptId], [withdrawnId]));
+				freshRequests++;
+				return Response.json(modelList([withdrawnId, keptId], []));
+			});
+			let writer: ModelRegistry | undefined;
+			let reader: ModelRegistry | undefined;
+			try {
+				writer = createRegistry();
+				await writer.refreshProvider(provider, "online");
+				expect(readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath)?.withheldModelIds).toEqual(
+					[withdrawnId],
+				);
+
+				now += 25 * 60 * 60 * 1000;
+				phase = "fresh-fetch";
+				reader = createRegistry();
+				await reader.refreshProvider(provider, "online-if-uncached");
+				expect(freshRequests).toBe(1);
+				expect(reader.find(provider, withdrawnId)).toBeDefined();
+				expect(reader.find(provider, keptId)).toBeDefined();
+			} finally {
+				await reader?.dispose();
+				await writer?.dispose();
+				clock.mockRestore();
+			}
+		});
+
+		test("does not apply withdrawals from a stale offline cache row", async () => {
+			configureWithdrawalProvider();
+			let now = Date.now();
+			const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+			let phase: "initial" | "withdrawal" | "offline" = "initial";
+			using _hook = hookFetch(input => {
+				expect(String(input)).toBe(`${endpoint}/models`);
+				if (phase === "initial") return Response.json(modelList([withdrawnId, keptId], []));
+				if (phase === "withdrawal") return Response.json(modelList([keptId], [withdrawnId]));
+				throw new Error(`unexpected network request during offline refresh: ${String(input)}`);
+			});
+			let writer: ModelRegistry | undefined;
+			let reader: ModelRegistry | undefined;
+			try {
+				writer = createRegistry();
+				await writer.refreshProvider(provider, "online");
+				reader = createRegistry();
+				expect(reader.find(provider, withdrawnId)).toBeDefined();
+				expect(reader.find(provider, keptId)).toBeDefined();
+
+				phase = "withdrawal";
+				await writer.refreshProvider(provider, "online");
+				expect(readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath)?.withheldModelIds).toEqual(
+					[withdrawnId],
+				);
+
+				now += 25 * 60 * 60 * 1000;
+				phase = "offline";
+				await reader.refreshProvider(provider, "offline");
+				expect(reader.find(provider, withdrawnId)).toBeDefined();
+				expect(reader.find(provider, keptId)).toBeDefined();
+			} finally {
+				await reader?.dispose();
+				await writer?.dispose();
+				clock.mockRestore();
+			}
+		});
+
+		test("ignores an old-version rewrite that leaves withdrawal evidence absent", async () => {
+			configureWithdrawalProvider();
+			let phase: "initial" | "withdrawal" | "old-write" | "refetch" = "initial";
+			let requests = 0;
+			using _hook = hookFetch(input => {
+				expect(String(input)).toBe(`${endpoint}/models`);
+				if (phase === "old-write") {
+					throw new Error(`unexpected network request during old-version rewrite: ${String(input)}`);
+				}
+				requests++;
+				if (phase === "initial") return Response.json(modelList([withdrawnId, keptId], []));
+				return Response.json(modelList([keptId], [withdrawnId]));
+			});
+			const reader = createRegistry();
+			try {
+				await reader.refreshProvider(provider, "online");
+				const keptModel = reader.find(provider, keptId);
+				const withdrawnModel = reader.find(provider, withdrawnId);
+				if (!keptModel || !withdrawnModel) throw new Error("Expected initial discovered models");
+
+				phase = "withdrawal";
+				await reader.refreshProvider(provider, "online");
+				expect(reader.find(provider, withdrawnId)).toBeUndefined();
+				expect(reader.find(provider, keptId)).toBeDefined();
+				const explicit = readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
+				expect(explicit?.withheldModelIds).toEqual([withdrawnId]);
+
+				// A still-running base process rewrites its previously fetched snapshot,
+				// clearing the nullable withdrawal column and racing out the withdrawal.
+				const oldProvenance = configuredDiscoveryProvenance(
+					authStorage.getProviderEvidenceGeneration(provider, apiKey),
+					endpoint,
+					"openai-completions",
+					{ metadataParserPolicy: "advertised-metadata-v2" },
+				);
+				const writeOldSnapshot = () =>
+					writeModelCache(
+						provider,
+						Date.now(),
+						[withdrawnModel, keptModel],
+						true,
+						explicit?.staticFingerprint ?? "",
+						cacheDbPath,
+						[withdrawnId, keptId],
+						oldProvenance,
+					);
+				writeOldSnapshot();
+				const oldRow = readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
+				expect(oldRow?.dynamicModelProvenance).toBe(oldProvenance);
+				expect(oldRow?.withheldModelIds).toBeUndefined();
+
+				const requestsBeforeRefetch = requests;
+				phase = "refetch";
+				await reader.refreshProvider(provider, "online-if-uncached");
+				expect(requests).toBe(requestsBeforeRefetch + 1);
+				expect(reader.find(provider, withdrawnId)).toBeUndefined();
+				expect(reader.find(provider, keptId)).toBeDefined();
+
+				writeOldSnapshot();
+				phase = "old-write";
+				await reader.refreshProvider(provider, "offline");
+				expect(reader.find(provider, withdrawnId)).toBeUndefined();
+				expect(reader.getAvailable().some(model => model.provider === provider && model.id === withdrawnId)).toBe(
+					false,
+				);
+				expect(reader.find(provider, keptId)).toBeUndefined();
+				expect(reader.getAvailable().some(model => model.provider === provider && model.id === keptId)).toBe(false);
+			} finally {
+				await reader.dispose();
+			}
+		});
+
+		test("applies verified withdrawals after a failed explicit online refresh without replacing the stale catalog", async () => {
+			const staticId = "pinned-static-online-failure";
+			configureWithdrawalProvider({ staticModels: [staticId] });
+			let phase: "initial" | "withdrawal" | "fail" = "initial";
+			using _hook = hookFetch(input => {
+				expect(String(input)).toBe(`${endpoint}/models`);
+				if (phase === "fail") throw new Error(`network unavailable: ${String(input)}`);
+				if (phase === "initial") return Response.json(modelList([keptId, withdrawnId], []));
+				return Response.json(modelList([keptId], [withdrawnId, staticId]));
+			});
+			const reader = createRegistry();
+			let writer: ModelRegistry | undefined;
+			try {
+				await reader.refreshProvider(provider, "online");
+				expect(reader.find(provider, withdrawnId)).toBeDefined();
+
+				phase = "withdrawal";
+				writer = createRegistry();
+				await writer.refreshProvider(provider, "online");
+				expect(readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath)?.withheldModelIds).toEqual(
+					[withdrawnId, staticId],
+				);
+
+				phase = "fail";
+				await reader.refreshProvider(provider, "online");
+				expect(reader.find(provider, withdrawnId)).toBeUndefined();
+				expect(reader.getAll().some(model => model.provider === provider && model.id === withdrawnId)).toBe(false);
+				expect(reader.getAvailable().some(model => model.provider === provider && model.id === withdrawnId)).toBe(
+					false,
+				);
+				expect(reader.find(provider, keptId)).toBeDefined();
+				expect(reader.getAvailable().some(model => model.provider === provider && model.id === keptId)).toBe(true);
+				expect(reader.find(provider, staticId)).toMatchObject({ contextWindow: 32768, maxTokens: 4096 });
+				expect(reader.getAvailable().some(model => model.provider === provider && model.id === staticId)).toBe(
+					true,
+				);
+			} finally {
+				await writer?.dispose();
+				await reader.dispose();
+			}
+		});
+
+		test("does not revive retained local models after a base-version rewrite clears withdrawals", async () => {
+			const staticId = "pinned-static-withdrawal-rewrite";
+			configureWithdrawalProvider({ staticModels: [staticId] });
+			let phase: "initial" | "withdrawal" | "old-write" = "initial";
+			using _hook = hookFetch(input => {
+				expect(String(input)).toBe(`${endpoint}/models`);
+				if (phase === "old-write") {
+					throw new Error(`unexpected network request during old-version rewrite: ${String(input)}`);
+				}
+				if (phase === "initial") return Response.json(modelList([withdrawnId, keptId], []));
+				return Response.json(modelList([keptId], [withdrawnId]));
+			});
+			const reader = createRegistry();
+			let writer: ModelRegistry | undefined;
+			try {
+				await reader.refreshProvider(provider, "online");
+				const withdrawnModel = reader.find(provider, withdrawnId);
+				const keptModel = reader.find(provider, keptId);
+				if (!withdrawnModel || !keptModel) throw new Error("Expected initial discovered models");
+				expect(reader.find(provider, staticId)).toMatchObject({ contextWindow: 32768, maxTokens: 4096 });
+
+				phase = "withdrawal";
+				writer = createRegistry();
+				await writer.refreshProvider(provider, "online");
+				const explicit = readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
+				expect(explicit?.withheldModelIds).toEqual([withdrawnId]);
+
+				const oldProvenance = configuredDiscoveryProvenance(
+					authStorage.getProviderEvidenceGeneration(provider, apiKey),
+					endpoint,
+					"openai-completions",
+					{ metadataParserPolicy: "advertised-metadata-v2" },
+				);
+				writeModelCache(
+					provider,
+					Date.now(),
+					[withdrawnModel, keptModel],
+					true,
+					explicit?.staticFingerprint ?? "",
+					cacheDbPath,
+					[withdrawnId, keptId],
+					oldProvenance,
+				);
+
+				phase = "old-write";
+				await reader.refreshProvider(provider, "offline");
+				expect(reader.find(provider, withdrawnId)).toBeUndefined();
+				expect(reader.getAvailable().some(model => model.provider === provider && model.id === withdrawnId)).toBe(
+					false,
+				);
+				expect(reader.find(provider, keptId)).toBeUndefined();
+				expect(reader.find(provider, staticId)).toMatchObject({ contextWindow: 32768, maxTokens: 4096 });
+				expect(reader.getAvailable().some(model => model.provider === provider && model.id === staticId)).toBe(
+					true,
+				);
+			} finally {
+				await writer?.dispose();
+				await reader.dispose();
+			}
+		});
+
+		test("clears stale dynamic models when a failed online refresh follows an old-version cache rewrite", async () => {
+			const staticId = "pinned-static-failed-online-rewrite";
+			configureWithdrawalProvider({ staticModels: [staticId] });
+			let phase: "initial" | "withdrawal" | "fail" = "initial";
+			using _hook = hookFetch(input => {
+				expect(String(input)).toBe(`${endpoint}/models`);
+				if (phase === "fail") throw new Error(`network unavailable: ${String(input)}`);
+				if (phase === "initial") return Response.json(modelList([withdrawnId, keptId], []));
+				return Response.json(modelList([keptId], [withdrawnId]));
+			});
+			const reader = createRegistry();
+			let writer: ModelRegistry | undefined;
+			try {
+				await reader.refreshProvider(provider, "online");
+				const withdrawnModel = reader.find(provider, withdrawnId);
+				const keptModel = reader.find(provider, keptId);
+				if (!withdrawnModel || !keptModel) throw new Error("Expected initial discovered models");
+
+				phase = "withdrawal";
+				writer = createRegistry();
+				await writer.refreshProvider(provider, "online");
+				const explicit = readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
+				expect(explicit?.withheldModelIds).toEqual([withdrawnId]);
+				// The reader has not consumed another registry's withdrawal yet.
+				expect(reader.find(provider, withdrawnId)).toBeDefined();
+
+				// A still-running base process rewrites its older snapshot without the
+				// nullable withdrawal column under the v2 parser policy.
+				const oldProvenance = configuredDiscoveryProvenance(
+					authStorage.getProviderEvidenceGeneration(provider, apiKey),
+					endpoint,
+					"openai-completions",
+					{ metadataParserPolicy: "advertised-metadata-v2" },
+				);
+				writeModelCache(
+					provider,
+					Date.now(),
+					[withdrawnModel, keptModel],
+					true,
+					explicit?.staticFingerprint ?? "",
+					cacheDbPath,
+					[withdrawnId, keptId],
+					oldProvenance,
+				);
+				const oldRow = readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
+				expect(oldRow?.dynamicModelProvenance).toBe(oldProvenance);
+				expect(oldRow?.withheldModelIds).toBeUndefined();
+
+				phase = "fail";
+				await reader.refreshProvider(provider, "online");
+				expect(reader.find(provider, withdrawnId)).toBeUndefined();
+				expect(reader.find(provider, keptId)).toBeUndefined();
+				expect(reader.getAvailable().some(model => model.provider === provider && model.id === withdrawnId)).toBe(
+					false,
+				);
+				expect(reader.getAvailable().some(model => model.provider === provider && model.id === keptId)).toBe(false);
+				expect(reader.find(provider, staticId)).toMatchObject({ contextWindow: 32768, maxTokens: 4096 });
+				expect(reader.getAvailable().some(model => model.provider === provider && model.id === staticId)).toBe(
+					true,
+				);
+			} finally {
+				await writer?.dispose();
+				await reader.dispose();
+			}
+		});
+
+		test("clears warm dynamic models when a rejected old-version rewrite is followed by restored current provenance", async () => {
+			const staticId = "pinned-static-pending-rewrite";
+			const scopeProvider = "cache-withdrawal-scope-provider";
+			const scopeModelId = "scope-static-pending-rewrite";
+			writeRawModelsJson({
+				[provider]: {
+					baseUrl: endpoint,
+					api: "openai-completions",
+					apiKey,
+					discovery: { type: "openai-models-list" },
+					models: [{ id: staticId, name: staticId, contextWindow: 32768, maxTokens: 4096 }],
+				},
+				[scopeProvider]: {
+					baseUrl: "https://cache-withdrawal-scope.example.com/v1",
+					api: "openai-completions",
+					apiKey: "cache-withdrawal-scope-key",
+					models: [{ id: scopeModelId, name: scopeModelId, contextWindow: 32768, maxTokens: 4096 }],
+				},
+			});
+			let phase: "initial" | "race" = "initial";
+			const discoveryStarted = Promise.withResolvers<void>();
+			const discoveryResponse = Promise.withResolvers<Response>();
+			let pendingDiscovery = false;
+			using _hook = hookFetch(input => {
+				expect(String(input)).toBe(`${endpoint}/models`);
+				if (phase === "race") {
+					pendingDiscovery = true;
+					discoveryStarted.resolve();
+					return discoveryResponse.promise;
+				}
+				return Response.json(modelList([withdrawnId, keptId], []));
+			});
+			const reader = createRegistry();
+			let refresh: Promise<void> | undefined;
+			let restoredSnapshot: { models: Model<Api>[]; staticFingerprint: string; provenance: string } | undefined;
+			const originalConfigGeneration = authStorage.getProviderConfigurationGeneration.bind(authStorage);
+			const configGenerationSpy = vi
+				.spyOn(authStorage, "getProviderConfigurationGeneration")
+				.mockImplementation((providerId, owner) => {
+					if (restoredSnapshot !== undefined) {
+						const snapshot = restoredSnapshot;
+						restoredSnapshot = undefined;
+						writeModelCache(
+							provider,
+							Date.now(),
+							snapshot.models,
+							true,
+							snapshot.staticFingerprint,
+							cacheDbPath,
+							[keptId],
+							snapshot.provenance,
+							undefined,
+							[withdrawnId],
+						);
+					}
+					return originalConfigGeneration(providerId, owner);
+				});
+			try {
+				await reader.refreshProvider(provider, "online");
+				const withdrawnModel = reader.find(provider, withdrawnId);
+				const keptModel = reader.find(provider, keptId);
+				if (!withdrawnModel || !keptModel) throw new Error("Expected initial discovered models");
+				expect(reader.find(provider, staticId)).toMatchObject({ contextWindow: 32768, maxTokens: 4096 });
+				expect(reader.find(scopeProvider, scopeModelId)).toMatchObject({
+					contextWindow: 32768,
+					maxTokens: 4096,
+				});
+				const explicit = readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
+				const restoredProvenance = explicit?.dynamicModelProvenance;
+				if (!explicit || !restoredProvenance) throw new Error("Expected current cache provenance");
+				const oldProvenance = configuredDiscoveryProvenance(
+					authStorage.getProviderEvidenceGeneration(provider, apiKey),
+					endpoint,
+					"openai-completions",
+					{ metadataParserPolicy: "advertised-metadata-v2" },
+				);
+
+				phase = "race";
+				refresh = reader.refreshProvider(provider, "online");
+				await discoveryStarted.promise;
+				// A still-running base process rewrites its older snapshot without the
+				// nullable withdrawal column while this discovery request is pending.
+				writeModelCache(
+					provider,
+					Date.now(),
+					[withdrawnModel, keptModel],
+					true,
+					explicit.staticFingerprint,
+					cacheDbPath,
+					[withdrawnId, keptId],
+					oldProvenance,
+				);
+				// Right after the manager rejects that row, another process restores
+				// current provenance with explicit withdrawal evidence.
+				restoredSnapshot = {
+					models: [keptModel],
+					staticFingerprint: explicit.staticFingerprint,
+					provenance: restoredProvenance,
+				};
+				pendingDiscovery = false;
+				discoveryResponse.reject(new Error("network unavailable during pending discovery"));
+				await refresh;
+
+				expect(reader.find(provider, withdrawnId)).toBeUndefined();
+				expect(reader.find(provider, keptId)).toBeUndefined();
+				expect(reader.getAvailable().some(model => model.provider === provider && model.id === withdrawnId)).toBe(
+					false,
+				);
+				expect(reader.getAvailable().some(model => model.provider === provider && model.id === keptId)).toBe(false);
+				expect(reader.find(provider, staticId)).toMatchObject({ contextWindow: 32768, maxTokens: 4096 });
+				expect(reader.getAvailable().some(model => model.provider === provider && model.id === staticId)).toBe(
+					true,
+				);
+				expect(reader.find(scopeProvider, scopeModelId)).toMatchObject({
+					contextWindow: 32768,
+					maxTokens: 4096,
+				});
+				expect(
+					reader.getAvailable().some(model => model.provider === scopeProvider && model.id === scopeModelId),
+				).toBe(true);
+				const restoredRow = readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
+				expect(restoredRow?.dynamicModelProvenance).toBe(restoredProvenance);
+				expect(restoredRow?.withheldModelIds).toEqual([withdrawnId]);
+			} finally {
+				configGenerationSpy.mockRestore();
+				if (pendingDiscovery) {
+					discoveryResponse.reject(new Error("pending discovery cleaned up"));
+					await refresh?.catch(() => {});
+				}
+				await reader.dispose();
+			}
+		});
+
+		test("applies verified winner snapshot models and withdrawals after a failed refresh cache CAS conflict", async () => {
+			const staticId = "pinned-static-cas-winner";
+			configureWithdrawalProvider({ staticModels: [staticId] });
+			let phase: "initial" | "race" = "initial";
+			const discoveryStarted = Promise.withResolvers<void>();
+			const discoveryResponse = Promise.withResolvers<Response>();
+			let pendingDiscovery = false;
+			using _hook = hookFetch(input => {
+				expect(String(input)).toBe(`${endpoint}/models`);
+				if (phase === "race") {
+					pendingDiscovery = true;
+					discoveryStarted.resolve();
+					return discoveryResponse.promise;
+				}
+				return Response.json(modelList([withdrawnId, keptId], []));
+			});
+			const reader = createRegistry();
+			let refresh: Promise<void> | undefined;
+			let winnerSnapshot: { models: Model<Api>[]; staticFingerprint: string; provenance: string } | undefined;
+			const originalConfigGeneration = authStorage.getProviderConfigurationGeneration.bind(authStorage);
+			const configGenerationSpy = vi
+				.spyOn(authStorage, "getProviderConfigurationGeneration")
+				.mockImplementation((providerId, owner) => {
+					if (winnerSnapshot !== undefined) {
+						const snapshot = winnerSnapshot;
+						winnerSnapshot = undefined;
+						writeModelCache(
+							provider,
+							Date.now(),
+							snapshot.models,
+							true,
+							snapshot.staticFingerprint,
+							cacheDbPath,
+							[keptId],
+							snapshot.provenance,
+							undefined,
+							[withdrawnId],
+						);
+					}
+					return originalConfigGeneration(providerId, owner);
+				});
+			try {
+				await reader.refreshProvider(provider, "online");
+				const keptModel = reader.find(provider, keptId);
+				if (!keptModel) throw new Error("Expected initial kept model");
+				expect(reader.find(provider, withdrawnId)).toBeDefined();
+				expect(reader.find(provider, staticId)).toMatchObject({ contextWindow: 32768, maxTokens: 4096 });
+				const explicit = readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
+				const provenance = explicit?.dynamicModelProvenance;
+				if (!explicit || !provenance) throw new Error("Expected current cache provenance");
+
+				phase = "race";
+				refresh = reader.refreshProvider(provider, "online");
+				await discoveryStarted.promise;
+				// A concurrent writer updates the row with the same provenance and an
+				// explicit withdrawal between the manager's fallback reread and CAS.
+				winnerSnapshot = {
+					models: [keptModel],
+					staticFingerprint: explicit.staticFingerprint,
+					provenance,
+				};
+				pendingDiscovery = false;
+				discoveryResponse.reject(new Error("network unavailable during pending discovery"));
+				await refresh;
+
+				expect(reader.find(provider, withdrawnId)).toBeUndefined();
+				expect(reader.find(provider, keptId)).toBeDefined();
+				expect(reader.getAvailable().some(model => model.provider === provider && model.id === withdrawnId)).toBe(
+					false,
+				);
+				expect(reader.getAvailable().some(model => model.provider === provider && model.id === keptId)).toBe(true);
+				expect(reader.find(provider, staticId)).toMatchObject({ contextWindow: 32768, maxTokens: 4096 });
+				expect(reader.getAvailable().some(model => model.provider === provider && model.id === staticId)).toBe(
+					true,
+				);
+				const winnerRow = readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
+				expect(winnerRow?.withheldModelIds).toEqual([withdrawnId]);
+			} finally {
+				configGenerationSpy.mockRestore();
+				if (pendingDiscovery) {
+					discoveryResponse.reject(new Error("pending discovery cleaned up"));
+					await refresh?.catch(() => {});
+				}
+				await reader.dispose();
+			}
+		});
+
+		test("clears warm dynamic models when optional-auth preflight fails after an old-version cache rewrite", async () => {
+			const optionalProvider = "optional-auth-withdrawal-provider";
+			const optionalBaseUrl = "https://optional-auth-withdrawal.example.com";
+			const optionalEndpoint = `${optionalBaseUrl}/v1`;
+			const optionalAccess = "optional-auth-withdrawal-access";
+			const staticId = "optional-auth-static-model";
+			writeRawModelsJson({
+				[optionalProvider]: {
+					baseUrl: optionalEndpoint,
+					api: "openai-completions",
+					auth: "none",
+					openaiCompat: { baseUrl: optionalBaseUrl },
+					models: [{ id: staticId, name: staticId, contextWindow: 32768, maxTokens: 4096 }],
+				},
+			});
+			await authStorage.set(optionalProvider, [{ type: "api_key", key: optionalAccess, origin: optionalBaseUrl }]);
+			const optionalCredential = await authStorage.peekApiKey(optionalProvider, { baseUrl: optionalEndpoint });
+			if (!optionalCredential) throw new Error("Expected the optional-auth credential");
+			let requests = 0;
+			using _hook = hookFetch(input => {
+				expect(String(input)).toBe(`${optionalEndpoint}/models`);
+				requests++;
+				return Response.json(modelList([withdrawnId, keptId], []));
+			});
+			let failPreflight = false;
+			const peekApiKey = authStorage.peekApiKey.bind(authStorage);
+			const peekApiKeySpy = vi.spyOn(authStorage, "peekApiKey").mockImplementation(async (...args) => {
+				if (failPreflight) throw new Error("transient optional-auth preflight failure");
+				return peekApiKey(...args);
+			});
+			const reader = createRegistry();
+			try {
+				await reader.refreshProvider(optionalProvider, "online");
+				const withdrawnModel = reader.find(optionalProvider, withdrawnId);
+				const keptModel = reader.find(optionalProvider, keptId);
+				if (!withdrawnModel || !keptModel) throw new Error("Expected initial discovered models");
+				expect(reader.find(optionalProvider, staticId)).toMatchObject({ contextWindow: 32768, maxTokens: 4096 });
+				const requestsBeforeFailure = requests;
+
+				// A preflight failure with a current v3 cache row preserves the warm
+				// dynamic models and the cached credential generation.
+				failPreflight = true;
+				await reader.refreshProvider(optionalProvider, "online");
+				failPreflight = false;
+				expect(requests).toBe(requestsBeforeFailure);
+				expect(reader.find(optionalProvider, withdrawnId)).toBeDefined();
+				expect(reader.find(optionalProvider, keptId)).toBeDefined();
+				expect(await authStorage.getApiKey(optionalProvider, undefined, { baseUrl: optionalEndpoint })).toBe(
+					optionalCredential,
+				);
+				const currentCache = readModelCache<Api>(optionalProvider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
+				expect(currentCache?.withheldModelIds).toEqual([]);
+				expect(currentCache?.dynamicModelIds).toEqual(expect.arrayContaining([withdrawnId, keptId]));
+
+				// A still-running v2 process rewrites the shared row under the same
+				// credential without withdrawal evidence.
+				const oldProvenance = configuredDiscoveryProvenance(
+					authStorage.getProviderEvidenceGeneration(optionalProvider, optionalCredential),
+					optionalEndpoint,
+					"openai-completions",
+					{ metadataParserPolicy: "advertised-metadata-v2" },
+				);
+				writeModelCache(
+					optionalProvider,
+					Date.now(),
+					[withdrawnModel, keptModel],
+					true,
+					currentCache?.staticFingerprint ?? "",
+					cacheDbPath,
+					[withdrawnId, keptId],
+					oldProvenance,
+				);
+				const oldRow = readModelCache<Api>(optionalProvider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
+				expect(oldRow?.dynamicModelProvenance).toBe(oldProvenance);
+				expect(oldRow?.withheldModelIds).toBeUndefined();
+
+				failPreflight = true;
+				await reader.refreshProvider(optionalProvider, "online");
+				failPreflight = false;
+				expect(requests).toBe(requestsBeforeFailure);
+				expect(reader.find(optionalProvider, withdrawnId)).toBeUndefined();
+				expect(reader.find(optionalProvider, keptId)).toBeUndefined();
+				expect(
+					reader.getAvailable().some(model => model.provider === optionalProvider && model.id === withdrawnId),
+				).toBe(false);
+				expect(
+					reader.getAvailable().some(model => model.provider === optionalProvider && model.id === keptId),
+				).toBe(false);
+				expect(reader.find(optionalProvider, staticId)).toMatchObject({ contextWindow: 32768, maxTokens: 4096 });
+				expect(
+					reader.getAvailable().some(model => model.provider === optionalProvider && model.id === staticId),
+				).toBe(true);
+				expect(await authStorage.getApiKey(optionalProvider, undefined, { baseUrl: optionalEndpoint })).toBe(
+					optionalCredential,
+				);
+			} finally {
+				peekApiKeySpy.mockRestore();
+				await reader.dispose();
+			}
+		});
+
+		test("keeps legacy cache rows without withdrawal evidence distinct from explicit empty lists", async () => {
+			configureWithdrawalProvider();
+			let phase: "initial" | "reuse" = "initial";
+			using _hook = hookFetch(input => {
+				expect(String(input)).toBe(`${endpoint}/models`);
+				if (phase === "initial") return Response.json(modelList([withdrawnId, keptId], []));
+				throw new Error(`unexpected network request during cache reuse: ${String(input)}`);
+			});
+			const reader = createRegistry();
+			try {
+				await reader.refreshProvider(provider, "online");
+				expect(reader.find(provider, withdrawnId)).toBeDefined();
+				const explicit = readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
+				expect(explicit?.withheldModelIds).toEqual([]);
+
+				const keptModel = reader.find(provider, keptId);
+				if (!keptModel) throw new Error("Expected the admitted model to remain in the registry");
+				const provenance = explicit?.dynamicModelProvenance;
+				if (!explicit || !provenance) throw new Error("Expected the online refresh to write discovery provenance");
+				writeModelCache(
+					provider,
+					Date.now(),
+					[keptModel],
+					true,
+					explicit.staticFingerprint,
+					cacheDbPath,
+					[keptId],
+					provenance,
+				);
+				const legacy = readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath);
+				expect(legacy?.withheldModelIds).toBeUndefined();
+
+				phase = "reuse";
+				await reader.refreshProvider(provider, "online-if-uncached");
+				expect(reader.find(provider, withdrawnId)).toBeDefined();
+				expect(reader.find(provider, keptId)).toBeDefined();
+				await reader.refreshProvider(provider, "offline");
+				expect(reader.find(provider, withdrawnId)).toBeDefined();
+				expect(reader.find(provider, keptId)).toBeDefined();
+
+				writeModelCache(
+					provider,
+					Date.now(),
+					[keptModel],
+					true,
+					explicit.staticFingerprint,
+					cacheDbPath,
+					[keptId],
+					provenance,
+					undefined,
+					[],
+				);
+				expect(readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath)?.withheldModelIds).toEqual(
+					[],
+				);
+				await reader.refreshProvider(provider, "online-if-uncached");
+				expect(reader.find(provider, withdrawnId)).toBeDefined();
+				await reader.refreshProvider(provider, "offline");
+				expect(reader.find(provider, withdrawnId)).toBeDefined();
+			} finally {
+				await reader.dispose();
+			}
+		});
+
+		// P2 regression: a failed refresh demotes the cache row while retaining
+		// its withdrawals. A warm registry reusing that row during the retry
+		// interval must still retire the withdrawn model instead of offering it
+		// until the next authoritative refresh.
+		test("reuses retained withdrawals from a demoted cache row in a warm registry during the retry interval", async () => {
+			configureWithdrawalProvider();
+			const partialId = "partial-retry-interval-model";
+			let phase: "initial" | "withdrawal" | "demote" | "reuse" = "initial";
+			let requests = 0;
+			using _hook = hookFetch(input => {
+				expect(String(input)).toBe(`${endpoint}/models`);
+				requests++;
+				if (phase === "demote") throw new Error(`network unavailable: ${String(input)}`);
+				if (phase === "reuse") {
+					throw new Error(`unexpected network request during non-authoritative cache reuse: ${String(input)}`);
+				}
+				if (phase === "initial") return Response.json(modelList([withdrawnId, keptId, partialId], []));
+				return Response.json(modelList([keptId], [withdrawnId]));
+			});
+			const reader = createRegistry();
+			let writer: ModelRegistry | undefined;
+			try {
+				await reader.refreshProvider(provider, "online");
+				expect(reader.find(provider, withdrawnId)).toBeDefined();
+				expect(reader.find(provider, partialId)).toBeDefined();
+
+				phase = "withdrawal";
+				writer = createRegistry();
+				await writer.refreshProvider(provider, "online");
+				expect(writer.find(provider, withdrawnId)).toBeUndefined();
+				// The warm reader has not consumed another registry's withdrawal yet.
+				expect(reader.find(provider, withdrawnId)).toBeDefined();
+
+				phase = "demote";
+				await writer.refreshProvider(provider, "online");
+				expect(readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath)).toMatchObject({
+					authoritative: false,
+					withheldModelIds: [withdrawnId],
+				});
+
+				const requestsBeforeReuse = requests;
+				phase = "reuse";
+				await reader.refreshProvider(provider, "online-if-uncached");
+				expect(requests).toBe(requestsBeforeReuse);
+				expect(reader.find(provider, withdrawnId)).toBeUndefined();
+				expect(reader.find(provider, keptId)).toBeDefined();
+				expect(reader.find(provider, partialId)).toBeDefined();
+				const availableIds = reader
+					.getAvailable()
+					.filter(model => model.provider === provider)
+					.map(model => model.id);
+				expect(availableIds).toContain(keptId);
+				expect(availableIds).toContain(partialId);
+				expect(availableIds).not.toContain(withdrawnId);
+			} finally {
+				await writer?.dispose();
+				await reader.dispose();
+			}
+		});
+
+		// P2 regression: offline reuse of a demoted cache row must apply its
+		// retained withdrawals while preserving pinned static and partial models.
+		test("applies retained withdrawals from a demoted cache row to a warm offline registry", async () => {
+			const staticId = "pinned-static-demoted-model";
+			const partialId = "partial-demoted-model";
+			configureWithdrawalProvider({ staticModels: [staticId] });
+			let phase: "initial" | "withdrawal" | "demote" | "offline" = "initial";
+			let requests = 0;
+			using _hook = hookFetch(input => {
+				expect(String(input)).toBe(`${endpoint}/models`);
+				requests++;
+				if (phase === "demote") throw new Error(`network unavailable: ${String(input)}`);
+				if (phase === "offline") {
+					throw new Error(`unexpected network request during offline refresh: ${String(input)}`);
+				}
+				if (phase === "initial") return Response.json(modelList([withdrawnId, keptId, partialId], []));
+				return Response.json(modelList([keptId], [withdrawnId, staticId]));
+			});
+			const reader = createRegistry();
+			let writer: ModelRegistry | undefined;
+			try {
+				await reader.refreshProvider(provider, "online");
+				expect(reader.find(provider, withdrawnId)).toBeDefined();
+				expect(reader.find(provider, partialId)).toBeDefined();
+				expect(reader.find(provider, staticId)).toMatchObject({ contextWindow: 32768, maxTokens: 4096 });
+
+				phase = "withdrawal";
+				writer = createRegistry();
+				await writer.refreshProvider(provider, "online");
+				expect(writer.find(provider, withdrawnId)).toBeUndefined();
+				expect(reader.find(provider, withdrawnId)).toBeDefined();
+
+				phase = "demote";
+				await writer.refreshProvider(provider, "online");
+				expect(readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath)).toMatchObject({
+					authoritative: false,
+					withheldModelIds: [withdrawnId, staticId],
+				});
+
+				const requestsBeforeOffline = requests;
+				phase = "offline";
+				await reader.refreshProvider(provider, "offline");
+				expect(requests).toBe(requestsBeforeOffline);
+				expect(reader.find(provider, withdrawnId)).toBeUndefined();
+				expect(reader.find(provider, keptId)).toBeDefined();
+				expect(reader.find(provider, partialId)).toBeDefined();
+				expect(reader.find(provider, staticId)).toMatchObject({ contextWindow: 32768, maxTokens: 4096 });
+				expect(reader.getProviderDiscoveryState(provider)).toMatchObject({ status: "cached", stale: true });
+				const availableIds = reader
+					.getAvailable()
+					.filter(model => model.provider === provider)
+					.map(model => model.id);
+				expect(availableIds).toContain(keptId);
+				expect(availableIds).toContain(partialId);
+				expect(availableIds).toContain(staticId);
+				expect(availableIds).not.toContain(withdrawnId);
+			} finally {
+				await writer?.dispose();
+				await reader.dispose();
+			}
+		});
+
+		// P2 regression: an authoritative response whose rows are all excluded by
+		// policy yields an empty verified catalog with explicit withdrawals. Even
+		// after a failed refresh demotes that row and online-if-uncached reports the
+		// provider as unavailable, reusing the withdrawals must retire only the
+		// explicitly withdrawn ID (not models absent from the empty list), unlike an
+		// unverified/auth failure.
+		test("applies retained withdrawals from a verified empty demoted cache row during retry reuse", async () => {
+			configureWithdrawalProvider();
+			const partialId = "partial-empty-demoted-model";
+			let phase: "initial" | "withdrawal" | "demote" | "reuse" = "initial";
+			let requests = 0;
+			using _hook = hookFetch(input => {
+				expect(String(input)).toBe(`${endpoint}/models`);
+				requests++;
+				if (phase === "demote") throw new Error(`network unavailable: ${String(input)}`);
+				if (phase === "reuse") {
+					throw new Error(`unexpected network request during non-authoritative cache reuse: ${String(input)}`);
+				}
+				if (phase === "initial") return Response.json(modelList([withdrawnId, partialId], []));
+				return Response.json(modelList([], [withdrawnId]));
+			});
+			const reader = createRegistry();
+			let writer: ModelRegistry | undefined;
+			try {
+				await reader.refreshProvider(provider, "online");
+				expect(reader.find(provider, withdrawnId)).toBeDefined();
+				expect(reader.find(provider, partialId)).toBeDefined();
+
+				phase = "withdrawal";
+				writer = createRegistry();
+				await writer.refreshProvider(provider, "online");
+				expect(writer.find(provider, withdrawnId)).toBeUndefined();
+				expect(writer.find(provider, partialId)).toBeUndefined();
+				expect(writer.getProviderDiscoveryState(provider)).toMatchObject({
+					status: "empty",
+					stale: false,
+					models: [],
+				});
+				expect(readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath)).toMatchObject({
+					authoritative: true,
+					dynamicModelIds: [],
+					withheldModelIds: [withdrawnId],
+				});
+				expect(reader.find(provider, withdrawnId)).toBeDefined();
+
+				phase = "demote";
+				await writer.refreshProvider(provider, "online");
+				expect(readModelCache<Api>(provider, 24 * 60 * 60 * 1000, Date.now, cacheDbPath)).toMatchObject({
+					authoritative: false,
+					withheldModelIds: [withdrawnId],
+				});
+
+				const requestsBeforeReuse = requests;
+				phase = "reuse";
+				await reader.refreshProvider(provider, "online-if-uncached");
+				expect(requests).toBe(requestsBeforeReuse);
+				expect(reader.find(provider, withdrawnId)).toBeUndefined();
+				expect(reader.find(provider, partialId)).toBeDefined();
+				expect(reader.getProviderDiscoveryState(provider)).toMatchObject({ status: "unavailable", stale: true });
+				const availableIds = reader
+					.getAvailable()
+					.filter(model => model.provider === provider)
+					.map(model => model.id);
+				expect(availableIds).toContain(partialId);
+				expect(availableIds).not.toContain(withdrawnId);
+			} finally {
+				await writer?.dispose();
+				await reader.dispose();
+			}
+		});
+	});
 });
 
 describe("ModelRegistry config reload", () => {
@@ -13388,6 +16270,245 @@ describe("ModelRegistry config reload", () => {
 		expect(registry.find("reload-proxy", "new-model")).toBeUndefined();
 		expect(await authStorage.peekApiKey("reload-proxy")).toBe("old-models-key");
 		candidate.rollback();
+	});
+
+	test("restores registry and quarantine state when reconciliation throws during commit", async () => {
+		const snapshotText = JSON.stringify({
+			providers: {
+				"reload-proxy": {
+					baseUrl: "https://new.example.com/v1",
+					credential: "store",
+					api: "openai-responses",
+					models: [{ id: "new-model" }],
+				},
+			},
+		});
+		const candidate = await registry.stageModelsConfigReload({
+			path: modelsPath,
+			text: snapshotText,
+			identity: "snapshot-throwing-reconcile",
+		});
+		expect(candidate.valid).toBe(true);
+		const beforeOriginBound = authStorage.getOriginBoundProviders();
+		const beforeEndpointOwned = authStorage.getEndpointOwnedProviders();
+		// A supported local SQLite list query behind startup reconciliation can throw.
+		using _reconcile = vi.spyOn(authStorage, "reconcileAmbiguousLegacyCredentialOrigins").mockImplementation(() => {
+			throw new Error("credential store read failed");
+		});
+
+		expect(() => candidate.commit()).toThrow("credential store read failed");
+		candidate.rollback();
+
+		expect(registry.find("reload-proxy", "old-model")).toBeDefined();
+		expect(registry.find("reload-proxy", "new-model")).toBeUndefined();
+		expect(await authStorage.peekApiKey("reload-proxy")).toBe("old-models-key");
+		expect(authStorage.getOriginBoundProviders()).toEqual(beforeOriginBound);
+		expect(authStorage.getEndpointOwnedProviders()).toEqual(beforeEndpointOwned);
+	});
+
+	test("quarantines originless stored keys for auth: none keyless openaiCompat providers", async () => {
+		const compatModelsPath = path.join(tempDir, "models-none-compat.json");
+		await Bun.write(
+			compatModelsPath,
+			JSON.stringify({
+				providers: {
+					"compat-none": {
+						auth: "none",
+						api: "openai-completions",
+						baseUrl: "https://moved.example.com/v1",
+						openaiCompat: { baseUrl: "https://moved.example.com/v1" },
+						models: [{ id: "compat-model" }],
+					},
+				},
+			}),
+		);
+		await authStorage.set("compat-none", { type: "api_key", key: "legacy-keyless-key" });
+		const compatRegistry = new ModelRegistry(authStorage, compatModelsPath, undefined, { automaticRefresh: false });
+		try {
+			// The originless legacy row must be rejected before dispatch instead of being sent to
+			// the moved compatibility endpoint; only an explicit rebind may make it usable again.
+			expect(
+				await compatRegistry.getApiKeyForProvider("compat-none", undefined, "https://moved.example.com/v1"),
+			).toBeUndefined();
+			expect(
+				await authStorage.peekApiKey("compat-none", { baseUrl: "https://moved.example.com/v1" }),
+			).toBeUndefined();
+		} finally {
+			await compatRegistry.dispose();
+		}
+	});
+
+	test("keeps legacy originless credentials when a provider entry configures no endpoint", async () => {
+		const providerId = "anthropic";
+		const overrideModelsPath = path.join(tempDir, "models-overrides-only.json");
+		const overrideConfig = {
+			providers: {
+				[providerId]: {
+					api: "anthropic-messages",
+					modelOverrides: { "claude-sonnet-4-5": { name: "Legacy sign-in" } },
+				},
+			},
+		};
+		await Bun.write(overrideModelsPath, JSON.stringify(overrideConfig));
+		// A pre-origin sign-in has no origin binding. Without a configured endpoint it resolves
+		// against the provider's built-in default, which a models.yml edit cannot move, so the
+		// upgrade must not quarantine it.
+		await authStorage.set(providerId, {
+			type: "oauth",
+			access: "legacy-originless-access",
+			refresh: "legacy-originless-refresh",
+			expires: Date.now() + 3_600_000,
+		});
+		const overrideRegistry = new ModelRegistry(authStorage, overrideModelsPath, undefined, {
+			automaticRefresh: false,
+		});
+		try {
+			expect(authStorage.getOriginBoundProviders().has(providerId)).toBe(false);
+			await expect(overrideRegistry.getApiKeyForProvider(providerId)).resolves.toBe("legacy-originless-access");
+			await expect(authStorage.peekApiKey(providerId, { baseUrl: "https://api.anthropic.com" })).resolves.toBe(
+				"legacy-originless-access",
+			);
+
+			// Configuring an endpoint makes the same row ambiguous again: it fails closed until rebound.
+			Object.assign(overrideConfig.providers[providerId], { baseUrl: "https://api.anthropic.com" });
+			await Bun.write(overrideModelsPath, JSON.stringify(overrideConfig));
+			await overrideRegistry.refreshStatic({ force: true });
+			expect(authStorage.getOriginBoundProviders().has(providerId)).toBe(true);
+			await expect(overrideRegistry.getApiKeyForProvider(providerId)).resolves.toBeUndefined();
+		} finally {
+			await overrideRegistry.dispose();
+		}
+	});
+
+	test("keeps legacy quarantine after a configured baseUrl is removed and across restart", async () => {
+		const providerId = "anthropic";
+		const removalModelsPath = path.join(tempDir, "models-endpoint-removal.json");
+		const config = {
+			providers: {
+				[providerId]: {
+					baseUrl: "https://api.anthropic.com",
+					api: "anthropic-messages",
+					modelOverrides: { "claude-sonnet-4-5": { name: "Legacy endpoint move" } },
+				},
+			} as Record<string, Record<string, unknown>>,
+		};
+		await Bun.write(removalModelsPath, JSON.stringify(config));
+		await authStorage.set(providerId, { type: "api_key", key: "sk-originless-removed-endpoint" });
+		const removalRegistry = new ModelRegistry(authStorage, removalModelsPath, undefined, {
+			automaticRefresh: false,
+		});
+		try {
+			expect(authStorage.getOriginBoundProviders().has(providerId)).toBe(true);
+			expect(await removalRegistry.getApiKeyForProvider(providerId)).toBeUndefined();
+
+			// Remove only baseUrl while retaining the provider entry: it falls back to the built-in endpoint.
+			delete config.providers[providerId]!.baseUrl;
+			await Bun.write(removalModelsPath, JSON.stringify(config));
+			await removalRegistry.refreshStatic({ force: true });
+			expect(authStorage.getOriginBoundProviders().has(providerId)).toBe(true);
+			expect(await removalRegistry.getApiKeyForProvider(providerId)).toBeUndefined();
+			expect(await authStorage.peekApiKey(providerId, { baseUrl: "https://api.anthropic.com" })).toBeUndefined();
+
+			// A fresh auth instance simulates restart with the endpoint already removed.
+			const restartedAuth = await AuthStorage.create(path.join(tempDir, "auth.db"));
+			const restartedRegistry = new ModelRegistry(restartedAuth, removalModelsPath, undefined, {
+				automaticRefresh: false,
+			});
+			try {
+				expect(restartedAuth.getOriginBoundProviders().has(providerId)).toBe(true);
+				expect(await restartedRegistry.getApiKeyForProvider(providerId)).toBeUndefined();
+				await restartedAuth.set(providerId, {
+					type: "api_key",
+					key: "sk-rebound-after-removal",
+					origin: "https://api.anthropic.com",
+				});
+				expect(restartedAuth.getOriginBoundProviders().has(providerId)).toBe(false);
+				await expect(restartedRegistry.getApiKeyForProvider(providerId)).resolves.toBe("sk-rebound-after-removal");
+			} finally {
+				await restartedRegistry.dispose();
+				restartedAuth.close();
+			}
+		} finally {
+			await removalRegistry.dispose();
+		}
+	});
+
+	test("quarantines an originless legacy row when a pre-pinned startup suppresses a literal key at a moved endpoint", async () => {
+		const providerId = "pinned-literal-move";
+		const movedUrl = "https://moved-pinned.example/v1";
+		const pinnedModelsPath = path.join(tempDir, "models-pinned-literal.json");
+		await Bun.write(
+			pinnedModelsPath,
+			JSON.stringify({
+				providers: {
+					[providerId]: {
+						baseUrl: movedUrl,
+						apiKey: "literal-config-key",
+						api: "openai-responses",
+						models: [{ id: "pinned-model" }],
+					},
+				},
+			}),
+		);
+		await authStorage.set(providerId, { type: "api_key", key: "sk-originless-legacy-pin" });
+		const legacy = authStorage.exportSnapshot().credentials.find(row => row.provider === providerId);
+		if (!legacy) throw new Error("Expected legacy stored credential row");
+		// Pin before registry construction: the active hard pin suppresses the configured literal
+		// key, so stored rows become the effective credential source and must be quarantined.
+		authStorage.setRuntimeCredentialSelector(providerId, { kind: "id", value: String(legacy.id) });
+		const pinnedRegistry = new ModelRegistry(authStorage, pinnedModelsPath, undefined, { automaticRefresh: false });
+		try {
+			expect(authStorage.hasAnyCredentialPin(providerId)).toBe(true);
+			expect(authStorage.getEndpointOwnedProviders().has(providerId)).toBe(true);
+			expect(authStorage.getOriginBoundProviders().has(providerId)).toBe(true);
+			expect(await pinnedRegistry.getApiKeyForProvider(providerId)).toBeUndefined();
+			expect(await authStorage.peekApiKey(providerId, { baseUrl: movedUrl })).toBeUndefined();
+		} finally {
+			await pinnedRegistry.dispose();
+		}
+	});
+
+	test("quarantines an originless legacy row when a non-staged reload runs under an active pin", async () => {
+		const providerId = "pinned-reload-move";
+		const oldUrl = "https://before-pinned-reload.example/v1";
+		const movedUrl = "https://after-pinned-reload.example/v1";
+		const reloadModelsPath = path.join(tempDir, "models-pinned-reload.json");
+		const config = {
+			providers: {
+				[providerId]: {
+					baseUrl: oldUrl,
+					apiKeyEnv: "PINNED_RELOAD_MOVE_KEY",
+					api: "openai-responses",
+					models: [{ id: "pinned-model" }],
+				},
+			},
+		};
+		await Bun.write(reloadModelsPath, JSON.stringify(config));
+		await authStorage.set(providerId, { type: "api_key", key: "sk-originless-reload-pin" });
+		const legacy = authStorage.exportSnapshot().credentials.find(row => row.provider === providerId);
+		if (!legacy) throw new Error("Expected legacy stored credential row");
+		// Pin before registry construction: the stored originless row is quarantined at startup.
+		authStorage.setRuntimeCredentialSelector(providerId, { kind: "id", value: String(legacy.id) });
+		const reloadRegistry = new ModelRegistry(authStorage, reloadModelsPath, undefined, { automaticRefresh: false });
+		try {
+			expect(authStorage.hasAnyCredentialPin(providerId)).toBe(true);
+			expect(authStorage.getOriginBoundProviders().has(providerId)).toBe(true);
+			expect(await reloadRegistry.getApiKeyForProvider(providerId)).toBeUndefined();
+			// A normal refresh that moves the endpoint and adds a literal config key must not drop
+			// the quarantine: the active pin suppresses that literal key, so the stored originless
+			// row would otherwise be dispatched to the changed endpoint.
+			config.providers[providerId].baseUrl = movedUrl;
+			Object.assign(config.providers[providerId], { apiKey: "literal-config-key" });
+			await Bun.write(reloadModelsPath, JSON.stringify(config));
+			await reloadRegistry.refreshStatic({ force: true });
+			expect(authStorage.hasAnyCredentialPin(providerId)).toBe(true);
+			expect(authStorage.getEndpointOwnedProviders().has(providerId)).toBe(true);
+			expect(authStorage.getOriginBoundProviders().has(providerId)).toBe(true);
+			expect(await reloadRegistry.getApiKeyForProvider(providerId)).toBeUndefined();
+			expect(await authStorage.peekApiKey(providerId, { baseUrl: movedUrl })).toBeUndefined();
+		} finally {
+			await reloadRegistry.dispose();
+		}
 	});
 
 	test("rebases provider discovery that drains ahead of a staged reload publication", async () => {
@@ -13493,6 +16614,104 @@ describe("ModelRegistry config reload", () => {
 		} finally {
 			candidate?.rollback();
 		}
+	});
+
+	test("keeps live-discovered rows across a display-name-only staged reload", async () => {
+		let candidate: ModelsConfigReloadCandidate | undefined;
+		try {
+			const providerId = "display-name-live";
+			const discoveredId = "live-only-model";
+			const initialConfig = JSON.parse(await Bun.file(modelsPath).text()) as {
+				providers: Record<string, unknown>;
+			};
+			initialConfig.providers[providerId] = {
+				displayName: "Before",
+				baseUrl: "https://display-name-live.example/v1",
+				api: "openai-responses",
+				discovery: { type: "openai-models-list" },
+				headers: { "X-API-KEY": "sensitive-discovery-header" },
+			};
+			await Bun.write(modelsPath, JSON.stringify(initialConfig));
+			authStorage.setRuntimeApiKey(providerId, "live-discovery-key");
+			await registry.refreshStatic();
+			using _hook = hookFetch(input => {
+				expect(String(input)).toBe("https://display-name-live.example/v1/models");
+				return new Response(JSON.stringify({ data: [{ id: discoveredId }] }), {
+					headers: { "Content-Type": "application/json" },
+				});
+			});
+			await registry.refreshProvider(providerId, "online");
+			expect(registry.find(providerId, discoveredId)).toBeDefined();
+
+			const nextConfig = structuredClone(initialConfig);
+			(nextConfig.providers[providerId] as { displayName: string }).displayName = "After";
+			candidate = await registry.stageModelsConfigReload({
+				path: modelsPath,
+				text: JSON.stringify(nextConfig),
+				identity: "display-name-only-edit",
+			});
+			expect(candidate.valid).toBe(true);
+			expect(candidate.registry.find(providerId, discoveredId)).toBeDefined();
+			candidate.commit();
+			candidate.finalize();
+			expect(registry.find(providerId, discoveredId)).toBeDefined();
+			expect(registry.getProviderDisplayName(providerId)).toBe("After");
+		} finally {
+			candidate?.rollback();
+		}
+	});
+
+	test("keeps live-discovered rows across a display-name-only refreshStatic", async () => {
+		const providerId = "display-name-live-refresh";
+		const discoveredId = "live-only-refresh-model";
+		const initialConfig = JSON.parse(await Bun.file(modelsPath).text()) as {
+			providers: Record<string, unknown>;
+		};
+		initialConfig.providers[providerId] = {
+			displayName: "Before",
+			baseUrl: "https://display-name-live-refresh.example/v1",
+			api: "openai-responses",
+			discovery: { type: "openai-models-list" },
+			// Sensitive headers have no persisted discovery provenance, so no cache can restore the row.
+			headers: { "X-API-KEY": "sensitive-discovery-header" },
+		};
+		await Bun.write(modelsPath, JSON.stringify(initialConfig));
+		authStorage.setRuntimeApiKey(providerId, "live-discovery-key");
+		await registry.refreshStatic({ force: true });
+		using _hook = hookFetch(input => {
+			expect(String(input)).toBe("https://display-name-live-refresh.example/v1/models");
+			return new Response(JSON.stringify({ data: [{ id: discoveredId }] }), {
+				headers: { "Content-Type": "application/json" },
+			});
+		});
+		await registry.refreshProvider(providerId, "online");
+		expect(registry.find(providerId, discoveredId)).toBeDefined();
+		expect(registry.getProviderDiscoveryState(providerId)?.status).toBe("ok");
+
+		const nextConfig = structuredClone(initialConfig);
+		(nextConfig.providers[providerId] as { displayName: string }).displayName = "After";
+		await Bun.write(modelsPath, JSON.stringify(nextConfig));
+		await registry.refreshStatic({ force: true, preserveLiveDiscovery: true });
+		expect(registry.find(providerId, discoveredId)).toBeDefined();
+		expect(registry.getProviderDiscoveryState(providerId)?.status).toBe("ok");
+		expect(registry.getProviderDisplayName(providerId)).toBe("After");
+	});
+
+	test("rejects a configured display name containing C1 controls instead of surfacing it", async () => {
+		const config = {
+			providers: {
+				"c1-display-name": {
+					displayName: "Bad\u0080Name",
+					baseUrl: "https://c1.example/v1",
+					api: "openai-responses",
+					models: [{ id: "m" }],
+				},
+			},
+		};
+		await Bun.write(modelsPath, JSON.stringify(config));
+		await registry.refreshStatic({ force: true });
+		expect(registry.getProviderDisplayName("c1-display-name")).toBeUndefined();
+		expect(String(registry.getError()?.message)).toContain("displayName");
 	});
 
 	test("rejects a candidate literal key while a stored OAuth credential is pinned", async () => {
@@ -13767,6 +16986,7 @@ describe("ModelRegistry config reload", () => {
 					refresh: "pinned-oauth-refresh",
 					expires: Date.now() + 60_000,
 					email: "pinned@example.com",
+					origin: "https://pinned.example",
 				},
 			]);
 			authStorage.setSessionCredentialSelector(pinnedSessionId, authProvider, {
@@ -13800,16 +17020,16 @@ describe("ModelRegistry config reload", () => {
 
 			expect(authStorage.hasEffectiveCredentialSelector(authProvider, pinnedSessionId)).toBe(true);
 			expect(authStorage.hasConfigApiKey(authProvider, pinnedRegistry.getAuthStorageOwner())).toBe(false);
-			await expect(authStorage.peekApiKey(authProvider, { sessionId: pinnedSessionId })).resolves.toBe(
-				"pinned-oauth-access",
-			);
+			await expect(
+				authStorage.peekApiKey(authProvider, { sessionId: pinnedSessionId, baseUrl: "https://pinned.example/v1" }),
+			).resolves.toBe("pinned-oauth-access");
 			await pinnedRegistry.refresh("offline", pinnedSessionId);
 
 			expect(authStorage.hasEffectiveCredentialSelector(authProvider, pinnedSessionId)).toBe(true);
 			expect(authStorage.hasConfigApiKey(authProvider, pinnedRegistry.getAuthStorageOwner())).toBe(false);
-			await expect(authStorage.peekApiKey(authProvider, { sessionId: pinnedSessionId })).resolves.toBe(
-				"pinned-oauth-access",
-			);
+			await expect(
+				authStorage.peekApiKey(authProvider, { sessionId: pinnedSessionId, baseUrl: "https://pinned.example/v1" }),
+			).resolves.toBe("pinned-oauth-access");
 			authStorage.clearSessionCredentialSelector(authProvider, pinnedSessionId);
 			expect(await pinnedRegistry.getApiKeyForProvider(authProvider, pinnedSessionId)).not.toBe(
 				"conflicting-literal-key",
@@ -13857,6 +17077,7 @@ describe("ModelRegistry config reload", () => {
 					refresh: "unresolved-pin-oauth-refresh",
 					expires: Date.now() + 60_000,
 					email: "unresolved-pin@example.com",
+					origin: "https://unresolved-pin.example",
 				},
 			]);
 			authStorage.acquireCredentialScope(sessionId);
@@ -13902,7 +17123,11 @@ describe("ModelRegistry config reload", () => {
 			).rejects.toThrow(/aborted/);
 			expect(authStorage.hasConfigApiKey(provider, pinnedRegistry.getAuthStorageOwner())).toBe(false);
 			await expect(
-				authStorage.peekApiKey(provider, { sessionId, owner: pinnedRegistry.getAuthStorageOwner() }),
+				authStorage.peekApiKey(provider, {
+					sessionId,
+					owner: pinnedRegistry.getAuthStorageOwner(),
+					baseUrl: "https://unresolved-pin.example/v1",
+				}),
 			).resolves.toBe("unresolved-pin-oauth-access");
 			authStorage.releaseCredentialScope(sessionId);
 			await expect(pinnedRegistry.getApiKeyForProvider(provider)).resolves.toBe("late-conflicting-config-key");
@@ -13944,6 +17169,7 @@ describe("ModelRegistry config reload", () => {
 					refresh: "rotating-pin-oauth-refresh",
 					expires: Date.now() + 60 * 60_000,
 					email: "rotating-pin@example.com",
+					origin: "https://rotating-pin.example",
 				},
 			]);
 			pinnedRegistry = new ModelRegistry(authStorage, modelsPathForTest, undefined, {
@@ -13955,7 +17181,9 @@ describe("ModelRegistry config reload", () => {
 				value: "rotating-pin@example.com",
 			});
 			expect(authStorage.hasEffectiveCredentialSelector(provider, sessionId)).toBe(true);
-			await expect(authStorage.peekApiKey(provider, { sessionId })).resolves.toBe("rotating-pin-oauth-access");
+			await expect(
+				authStorage.peekApiKey(provider, { sessionId, baseUrl: "https://rotating-pin.example/v1" }),
+			).resolves.toBe("rotating-pin-oauth-access");
 			Bun.env[apiKeyEnv] = "late-conflicting-config-key";
 			const controller = new AbortController();
 			controller.abort(new Error("stop after credential refresh check"));
@@ -13965,7 +17193,11 @@ describe("ModelRegistry config reload", () => {
 			).rejects.toThrow(/aborted/);
 			expect(authStorage.hasConfigApiKey(provider, pinnedRegistry.getAuthStorageOwner())).toBe(false);
 			await expect(
-				authStorage.peekApiKey(provider, { sessionId, owner: pinnedRegistry.getAuthStorageOwner() }),
+				authStorage.peekApiKey(provider, {
+					sessionId,
+					owner: pinnedRegistry.getAuthStorageOwner(),
+					baseUrl: "https://rotating-pin.example/v1",
+				}),
 			).resolves.toBe("rotating-pin-oauth-access");
 		} finally {
 			authStorage.releaseCredentialScope(sessionId);

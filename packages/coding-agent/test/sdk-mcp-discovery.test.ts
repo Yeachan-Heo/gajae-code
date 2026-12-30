@@ -15,6 +15,7 @@ import { getAgentDir, logger, Snowflake, setAgentDir } from "@gajae-code/utils";
 import * as z from "zod/v4";
 import { installGjcBundle } from "../src/extensibility/gjc-plugins";
 import { createMCPToolName, type MCPLoadResult, MCPManager } from "../src/runtime-mcp";
+import { sessionClaimSetOf } from "../src/session/internal/session-claim-set";
 import { BUILTIN_TOOLS } from "../src/tools";
 
 function createMcpCustomTool(name: string, serverName: string, mcpToolName: string): CustomTool {
@@ -498,6 +499,74 @@ describe("createAgentSession MCP discovery prompt gating", () => {
 			await session.dispose();
 		}
 	});
+	it("persists a permanently refused ordinary MCP notification for transcript reopen", async () => {
+		const manager = SessionManager.create(tempDir, tempDir);
+		const { session } = await createAgentSession({
+			...createIsolatedSessionOptions(),
+			sessionManager: manager,
+		});
+		const sessionFile = session.sessionFile;
+		expect(sessionFile).toBeDefined();
+		let attempts = 0;
+		const reclaim = vi.spyOn(sessionClaimSetOf(session.sessionManager), "reclaimCurrent").mockImplementation(() => {
+			attempts++;
+			return Promise.reject(new Error("local admission refused"));
+		});
+		const notices: string[] = [];
+		const unsubscribe = session.subscribe(event => {
+			if (event.type === "notice") notices.push(event.message);
+		});
+		try {
+			session.yieldQueue.enqueue("mcp-notification", {
+				serverName: "exact",
+				uri: "mcp://exact/resource/refused-notification",
+			} as never);
+			await session.yieldQueue.flush("idle");
+			expect(attempts).toBe(2);
+			expect(session.yieldQueue.has()).toBe(false);
+			expect(notices.some(message => message.includes("automatic result admission failed twice"))).toBe(true);
+			expect(notices.some(message => message.includes("Transcript persistence also failed"))).toBe(false);
+			await session.sessionManager.rewriteEntries();
+		} finally {
+			unsubscribe();
+			reclaim.mockRestore();
+			await session.dispose();
+		}
+		const reopened = await SessionManager.open(sessionFile!, tempDir);
+		const transcript = JSON.stringify(reopened.getEntries());
+		expect(transcript).toContain("mcp://exact/resource/refused-notification");
+		expect(transcript.match(/mcp:\/\/exact\/resource\/refused-notification/g)).toHaveLength(1);
+	});
+
+	it("surfaces transcript persistence failure when reporting a refused ordinary batch", async () => {
+		const { session } = await createAgentSession(createIsolatedSessionOptions());
+		const reclaim = vi
+			.spyOn(sessionClaimSetOf(session.sessionManager), "reclaimCurrent")
+			.mockImplementation(() => Promise.reject(new Error("local admission refused")));
+		const append = vi.spyOn(session.sessionManager, "appendMessage").mockImplementation(() => {
+			throw new Error("append refused");
+		});
+		const notices: string[] = [];
+		const unsubscribe = session.subscribe(event => {
+			if (event.type === "notice") notices.push(event.message);
+		});
+		try {
+			session.yieldQueue.enqueue("mcp-notification", {
+				serverName: "exact",
+				uri: "mcp://exact/resource/persistence-failure",
+			} as never);
+			await session.yieldQueue.flush("idle");
+			expect(notices.some(message => message.includes("Transcript persistence also failed: append refused"))).toBe(
+				true,
+			);
+		} finally {
+			unsubscribe();
+			append.mockRestore();
+			reclaim.mockRestore();
+			await session.dispose();
+		}
+	});
+
 	it("admits an explicit prompt before an idle wake released by startup", async () => {
 		authStorage.setRuntimeApiKey("openai", "test-key");
 		const barrier = Promise.withResolvers<void>();

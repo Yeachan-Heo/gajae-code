@@ -7,6 +7,7 @@ import { projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { YAML } from "bun";
 import type { SkillDiscoverySettings } from "../config/skill-settings-defaults";
 import { DEFAULT_DISABLED_EXTENSIONS, DEFAULT_SKILL_DISCOVERY_SETTINGS } from "../config/skill-settings-defaults";
+import { GJC_SKIP_PROJECT_SETTINGS_ENV } from "../gjc-runtime/goal-mode-request";
 import { GJC_DIR, sessionLogsDir } from "../gjc-runtime/session-layout";
 import { trustedCoordinatorEnv } from "../gjc-runtime/sidecar-bootstrap-env";
 import {
@@ -334,6 +335,7 @@ export async function dispatchGjcNativeSkillHook(
 						threadId: readThreadId(payload),
 						turnId: readTurnId(payload),
 						stateDir: options.stateDir,
+						skipProjectSettings: process.env[GJC_SKIP_PROJECT_SETTINGS_ENV] === "1",
 					})
 				: null;
 		const effectiveSkillConfig = skillState
