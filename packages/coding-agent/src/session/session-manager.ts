@@ -23720,13 +23720,14 @@ export class SessionManager {
 		return manager;
 	}
 
-	/** @internal Detach an established memory store across reversible handoff.
-	 * The provisional successor must neither see nor retire the predecessor's files. */
+	/** @internal Detach a memory store across reversible handoff.
+	 * The provisional successor must neither see nor retire the predecessor's files.
+	 * Record an empty predecessor as well so rollback retires the successor's first save. */
 	stageEphemeralArtifactsForHandoff(): { restore: () => void; dispose: () => void } | undefined {
 		const manager = this.#ephemeralArtifactManager;
 		const dir = this.#ephemeralArtifactDir;
 		const init = this.#ephemeralArtifactInit;
-		if (!manager || !dir || !init) return undefined;
+		if (this.#sessionFile !== undefined && (!manager || !dir || !init)) return undefined;
 		const id = this.#sessionId;
 		const file = this.#sessionFile;
 		this.#ephemeralArtifactManager = null;
@@ -23740,11 +23741,13 @@ export class SessionManager {
 				this.#retireEphemeralArtifacts();
 				this.#ephemeralArtifactManager = manager;
 				this.#ephemeralArtifactDir = dir;
-				this.#ephemeralArtifactInit = init;
+				// A lazy first save that had not installed its manager yet was never
+				// exposed; do not revive its discarded init promise on rollback.
+				this.#ephemeralArtifactInit = manager ? init : null;
 				pending = false;
 			},
 			dispose: () => {
-				if (pending) this.#queueEphemeralCleanup(dir, init);
+				if (pending && (manager || dir || init)) this.#queueEphemeralCleanup(dir, init);
 				pending = false;
 			},
 		};

@@ -923,7 +923,9 @@ export class SubagentTool implements AgentTool<typeof subagentSchema, SubagentTo
 			agent: "unknown",
 			agentSource: "bundled",
 			durationMs: 0,
-			...(!staleGeneration && verifiedOutputIds.has(record.subagentId)
+			...(!staleGeneration &&
+			verifiedOutputIds.has(record.subagentId) &&
+			manager.isRecordOutputCurrent(record, this.session.getArtifactOwnerToken?.())
 				? { outputRef: `agent://${record.subagentId}` }
 				: {}),
 			...liveFields,

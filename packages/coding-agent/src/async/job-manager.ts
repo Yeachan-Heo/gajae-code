@@ -249,6 +249,12 @@ interface SubagentControlExpectation {
 	generation: string;
 }
 
+/** In-memory producer authority retained on a record after its job evicts. */
+export interface SubagentOutputOwnershipProof {
+	readonly artifactScope: symbol;
+	readonly isProducerCurrent?: (receiver?: SessionManager | symbol) => boolean;
+}
+
 /** Canonical stable-id record, retained across pause/resume and job eviction. */
 export interface SubagentRecord {
 	subagentId: string;
@@ -294,6 +300,16 @@ export interface SubagentRecord {
 	terminalGeneration?: string;
 	/** Generation of currentJobId, preventing stale ID reuse from mutating this record. */
 	currentJobGeneration?: string;
+	/**
+	 * Absolute path directory of a path-backed Task store. Managed-store Tasks
+	 * leave this unset; explicit path moves only block/revoke records bound here.
+	 */
+	taskPathStore?: string;
+	/**
+	 * Output-producer authority retained when the job that produced this record's
+	 * output evicts. Read via `isRecordOutputCurrent()`; never serialized.
+	 */
+	outputOwnershipProof?: SubagentOutputOwnershipProof;
 }
 
 /** Retains one exact job object until its runner and deferred eviction cleanup settle. */
@@ -301,10 +317,16 @@ interface AsyncJobExecution {
 	readonly job: AsyncJob;
 	readonly artifactScope: symbol;
 	readonly isProducerCurrent?: (receiver?: SessionManager | symbol) => boolean;
+	readonly taskPathStore?: string;
 	readonly physicalCompletion: Promise<void>;
 	physicallySettled: boolean;
 	/** An evicted row's lifecycle cleanup must not race its still-running runner. */
 	pendingEvictionCleanup: boolean;
+}
+
+interface EvictedOutputOwnershipProof {
+	readonly generation: string;
+	readonly proof: SubagentOutputOwnershipProof;
 }
 
 interface OwnerSubagentShutdownRecordCapture {
@@ -318,6 +340,8 @@ interface OwnerSubagentShutdownRecordCapture {
 export interface ResumeDescriptor {
 	subagentId: string;
 	ownerId?: string;
+	/** Path-backed Task store this descriptor's runner/transcript belongs to, if any. */
+	taskPathStore?: string;
 	data: unknown;
 }
 
@@ -520,6 +544,8 @@ export interface MonitorTombstone {
 export interface AsyncJobRegisterOptions {
 	/** @internal Extra output fence when a child borrows this manager. */
 	isProducerCurrent?: (receiver?: SessionManager | symbol) => boolean;
+	/** @internal Path-backed Task store this job writes through, if any. */
+	taskPathStore?: string;
 	await?: boolean;
 	id?: string;
 	/** Registry id of the agent that owns this job; used to scope cancelAll. */
@@ -694,34 +720,48 @@ export class AsyncJobManager {
 		};
 	}
 
-	#movingExplicitTaskPaths = false;
+	readonly #movingTaskPathStores = new Set<string>();
+
+	#isTaskPathStoreMoving(taskPathStore: string | undefined): boolean {
+		return taskPathStore !== undefined && this.#movingTaskPathStores.has(taskPathStore);
+	}
+
+	#taskPathStoreForSubagentId(subagentId: string): string | undefined {
+		const record = this.#subagentRecords.get(subagentId);
+		if (record) return record.taskPathStore;
+		for (const candidate of this.#subagentRecords.values()) {
+			if (candidate.currentJobId === subagentId) return candidate.taskPathStore;
+		}
+		const job = this.#jobs.get(subagentId);
+		return job ? this.#executionsByJob.get(job)?.taskPathStore : undefined;
+	}
+
+	#hasActiveWorkForTaskPathStore(taskPathStore: string): boolean {
+		return (
+			[...this.#activeExecutions].some(
+				execution => execution.job.type === "task" && execution.taskPathStore === taskPathStore,
+			) ||
+			[...this.#subagentRecords.values()].some(
+				record => record.taskPathStore === taskPathStore && !this.#isTerminalSubagentStatus(record.status),
+			) ||
+			[...this.#publicationCleanups.values()].some(
+				subagentId => this.#taskPathStoreForSubagentId(subagentId) === taskPathStore,
+			)
+		);
+	}
 
 	/** A cwd move preserves the logical session, even when the provider endpoint
 	 * includes its file. Reserve the new key before any filesystem publication.
-	 * Active managed children can follow their retained parent; path-backed
-	 * children cannot transfer open files into a managed destination. */
-	prepareCwdMove(expected: string, next: string, explicitPaths: boolean): Disposable & { commit(): void } {
+	 * Endpoint relocation is independent of Task output-store relocation. */
+	prepareEndpointMove(expected: string, next: string): Disposable & { commit(): void } {
 		const previous = AsyncJobManager.endpointIdOf(this);
 		if (previous !== undefined && previous !== expected) throw new Error("Session job endpoint changed before move.");
-		if (
-			explicitPaths &&
-			(this.#movingExplicitTaskPaths ||
-				this.#publicationCleanups.size ||
-				[...this.#activeExecutions].some(execution => execution.job.type === "task") ||
-				[...this.#subagentRecords.values()].some(record => !this.#isTerminalSubagentStatus(record.status)))
-		) {
-			throw new Error("Cannot move an explicit session while Task output is active or resumable.");
-		}
 		const reservation = previous && previous !== next ? this.reserveSuccessorEndpoint(next) : undefined;
-		if (explicitPaths) this.#movingExplicitTaskPaths = true;
 		let released = false;
 		return {
 			commit: () => {
 				if (released) return;
-				if (!reservation || !previous || AsyncJobManager.forEndpoint(previous) !== this) {
-					if (explicitPaths) this.#revokeExplicitResumeAuthority();
-					return;
-				}
+				if (!reservation || !previous || AsyncJobManager.forEndpoint(previous) !== this) return;
 				relocateOwnedEndpoint(previous, next);
 				for (const entry of this.#resumeQueue) {
 					if (entry.admissionEndpointId === previous) entry.admissionEndpointId = next;
@@ -733,26 +773,50 @@ export class AsyncJobManager {
 				}
 				AsyncJobManager.#byEndpoint.delete(previous);
 				AsyncJobManager.#byEndpoint.set(next, this);
-				if (explicitPaths) this.#revokeExplicitResumeAuthority();
 			},
 			[Symbol.dispose]: () => {
 				if (released) return;
 				released = true;
-				if (explicitPaths) this.#movingExplicitTaskPaths = false;
 				reservation?.[Symbol.dispose]();
 			},
 		};
 	}
 
-	#revokeExplicitResumeAuthority(): void {
-		// Admission excluded running, paused and queued Tasks. Every retained
-		// runner is bound to the old explicit transcript, including failed runs.
-		let changed = this.#resumeDescriptors.size > 0;
-		this.#resumeDescriptors.clear();
-		this.#descriptorResumeRunners.clear();
-		this.#descriptorResumeRunnerDescriptors.clear();
+	/** An explicit destination promotes path-backed Task artifacts on commit. Block
+	 * before publication and revoke only the Tasks registered against this exact store. */
+	prepareTaskPathMove(taskPathStore: string): Disposable & { commit(): void } {
+		if (this.#movingTaskPathStores.has(taskPathStore) || this.#hasActiveWorkForTaskPathStore(taskPathStore)) {
+			throw new Error("Cannot move an explicit session while Task output is active or resumable.");
+		}
+		this.#movingTaskPathStores.add(taskPathStore);
+		let released = false;
+		return {
+			commit: () => {
+				if (released) return;
+				this.#revokeTaskPathResumeAuthority(taskPathStore);
+			},
+			[Symbol.dispose]: () => {
+				if (released) return;
+				released = true;
+				this.#movingTaskPathStores.delete(taskPathStore);
+			},
+		};
+	}
+
+	#revokeTaskPathResumeAuthority(taskPathStore: string): void {
+		// Admission excluded running, paused and queued Tasks in this store. Every
+		// retained runner bound to its old explicit transcript is revoked here;
+		// records belonging to other stores in a shared manager keep their authority.
+		let changed = false;
+		for (const [subagentId, descriptor] of [...this.#resumeDescriptors]) {
+			if (descriptor.taskPathStore !== taskPathStore) continue;
+			this.#resumeDescriptors.delete(subagentId);
+			this.#descriptorResumeRunners.delete(subagentId);
+			this.#descriptorResumeRunnerDescriptors.delete(subagentId);
+			changed = true;
+		}
 		for (const record of this.#subagentRecords.values()) {
-			if (!record.resumable) continue;
+			if (record.taskPathStore !== taskPathStore || !record.resumable) continue;
 			record.resumable = false;
 			this.#touchSubagentControl(record);
 			changed = true;
@@ -910,6 +974,8 @@ export class AsyncJobManager {
 	#disposalSettled = false;
 	#runningOwnerCleanups = false;
 	readonly #subagentRecords = new Map<string, SubagentRecord>();
+	/** Proof for a Task job that evicted before its record was registered. */
+	readonly #unclaimedEvictedOutputProofs = new Map<string, EvictedOutputOwnershipProof>();
 	readonly #subagentControlGenerations = new WeakMap<SubagentRecord, string>();
 	readonly #subagentControlsInFlight = new Set<SubagentRecord>();
 	readonly #subagentControlIdentity = crypto.randomUUID();
@@ -1324,7 +1390,9 @@ export class AsyncJobManager {
 			throw new OwnerSubagentShutdownError();
 		}
 		if (this.#registrationClosed) throw new Error("Async job manager is shutting down");
-		if (type === "task" && this.#movingExplicitTaskPaths) throw new Error("Session Task output paths are moving.");
+		if (type === "task" && this.#isTaskPathStoreMoving(options?.taskPathStore)) {
+			throw new Error("Session Task output paths are moving.");
+		}
 		this.#bindArtifactScope();
 		const admissionToken = options?.admissionToken;
 		if (admissionToken) {
@@ -1337,6 +1405,7 @@ export class AsyncJobManager {
 
 		this.#expireMonitorTombstones();
 		const id = this.#resolveJobId(options?.id);
+		this.#unclaimedEvictedOutputProofs.delete(id);
 		const abortController = new AbortController();
 		const startTime = Date.now();
 		const completion = Promise.withResolvers<void>();
@@ -1360,6 +1429,7 @@ export class AsyncJobManager {
 			job,
 			artifactScope: this.#artifactScope,
 			isProducerCurrent: options?.isProducerCurrent,
+			taskPathStore: options?.taskPathStore,
 			physicalCompletion: completion.promise,
 			physicallySettled: false,
 			pendingEvictionCleanup: false,
@@ -1704,6 +1774,57 @@ export class AsyncJobManager {
 		);
 	}
 
+	/**
+	 * Whether output for `record` is still owned by the current endpoint. This is
+	 * the consumer API for the job-less fallback path (e.g. `tools/subagent.ts`
+	 * after a job expires): a live job is evaluated with `isCurrentEndpointJob`,
+	 * while an evicted job evaluates the retained producer proof on the record
+	 * instead of re-exposing `agent://` from sidecar existence alone. Consumers
+	 * gate fallback `outputRef` as
+	 * `verifiedOutputIds.has(record.subagentId) && manager.isRecordOutputCurrent(record, token)`.
+	 */
+	isRecordOutputCurrent(record: SubagentRecord, receiver?: SessionManager | symbol): boolean {
+		const job = record.currentJobId ? this.#jobs.get(record.currentJobId) : undefined;
+		if (job) {
+			if (record.currentJobGeneration && job.generation !== record.currentJobGeneration) return false;
+			return this.isCurrentEndpointJob(job, receiver);
+		}
+		const proof = record.outputOwnershipProof;
+		if (!proof) return false;
+		if (typeof receiver === "symbol" && proof.isProducerCurrent) return proof.isProducerCurrent(receiver);
+		return (
+			proof.artifactScope === this.#artifactScope &&
+			(this.#isArtifactOwnerCurrent?.() ?? true) &&
+			(proof.isProducerCurrent?.(receiver) ?? true)
+		);
+	}
+
+	#retainOutputOwnershipForEvictedJob(job: AsyncJob, execution: AsyncJobExecution): void {
+		const proof: SubagentOutputOwnershipProof = {
+			artifactScope: execution.artifactScope,
+			isProducerCurrent: execution.isProducerCurrent,
+		};
+		const record =
+			this.#recordByJobId(job.id, job.generation) ??
+			[...this.#subagentRecords.values()].find(
+				record => record.currentJobId === job.id && record.currentJobGeneration === undefined,
+			);
+		if (record) {
+			record.outputOwnershipProof = proof;
+			return;
+		}
+		if (job.type !== "task") return;
+		// A zero retention window can evict before the Task tool registers its
+		// record; retain the proof for that record's registration instead of
+		// falling back to sidecar existence.
+		this.#unclaimedEvictedOutputProofs.set(job.id, { generation: job.generation, proof });
+		while (this.#unclaimedEvictedOutputProofs.size > 256) {
+			const oldest = this.#unclaimedEvictedOutputProofs.keys().next().value;
+			if (oldest === undefined) break;
+			this.#unclaimedEvictedOutputProofs.delete(oldest);
+		}
+	}
+
 	#subagentControlFailure(
 		subagentId: string,
 		expected: SubagentControlExpectation,
@@ -1757,7 +1878,7 @@ export class AsyncJobManager {
 						this.#liveHandles.has(record.subagentId),
 					resume:
 						available &&
-						!this.#movingExplicitTaskPaths &&
+						!this.#isTaskPathStoreMoving(record.taskPathStore) &&
 						record.status !== "running" &&
 						record.status !== "queued" &&
 						!this.#isOwnerSubagentShutdownFenced(ownerId) &&
@@ -1804,6 +1925,16 @@ export class AsyncJobManager {
 		}
 		const currentJob = record.currentJobId ? this.#jobs.get(record.currentJobId) : undefined;
 		if (currentJob && record.currentJobGeneration === undefined) record.currentJobGeneration = currentJob.generation;
+		if (!currentJob && record.currentJobId) {
+			const pending = this.#unclaimedEvictedOutputProofs.get(record.currentJobId);
+			if (
+				pending &&
+				(record.currentJobGeneration === undefined || record.currentJobGeneration === pending.generation)
+			) {
+				record.outputOwnershipProof = pending.proof;
+				this.#unclaimedEvictedOutputProofs.delete(record.currentJobId);
+			}
+		}
 		this.#touchSubagentControl(record);
 		this.#subagentRecords.set(record.subagentId, record);
 		this.#notifyChange();
@@ -1849,6 +1980,7 @@ export class AsyncJobManager {
 			historicalJobIds: [],
 			status: "completed",
 			sessionFile,
+			...(descriptor.taskPathStore ? { taskPathStore: descriptor.taskPathStore } : {}),
 			// The synthesized record copies this descriptor's owner, so the
 			// descriptor is owner-compatible with the record by construction.
 			resumable: hasRetainedResumeContext({ resumable: true, sessionFile, descriptor }),
@@ -2370,13 +2502,13 @@ export class AsyncJobManager {
 		expected?: SubagentControlExpectation,
 	): SubagentControlResult {
 		if (this.#registrationClosed) return { ok: false, reason: "owner_shutdown_in_progress" };
-		if (this.#movingExplicitTaskPaths) return { ok: false, reason: "resume_failed" };
 		if (expected) {
 			const reason = this.#subagentControlFailure(subagentId, expected);
 			if (reason) return { ok: false, reason };
 		}
 		const rec = this.getSubagentRecord(subagentId, filter);
 		if (!rec) return { ok: false, reason: "not_found" };
+		if (this.#isTaskPathStoreMoving(rec.taskPathStore)) return { ok: false, reason: "resume_failed" };
 		if (this.#isOwnerSubagentShutdownFenced(rec.ownerId)) {
 			return { ok: false, status: rec.status, reason: "owner_shutdown_in_progress" };
 		}
@@ -2586,10 +2718,10 @@ export class AsyncJobManager {
 		ownedRegistrationEndpointId?: string,
 		expected?: SubagentControlExpectation,
 	): SubagentControlResult {
+		if (this.#isTaskPathStoreMoving(rec.taskPathStore)) return { ok: false, reason: "resume_failed" };
 		if (this.#isOwnerSubagentShutdownFenced(rec.ownerId)) {
 			return { ok: false, status: rec.status, reason: "owner_shutdown_in_progress" };
 		}
-		if (this.#movingExplicitTaskPaths) return { ok: false, reason: "resume_failed" };
 		const prevJobId = rec.currentJobId;
 		const queuedGeneration = rec.queued?.seq !== undefined ? `queued:${rec.subagentId}:${rec.queued.seq}` : undefined;
 		const queuedEndpointId =
@@ -4002,6 +4134,7 @@ export class AsyncJobManager {
 		this.#expireMonitorTombstones();
 		this.#recordMonitorTombstone(job);
 		const execution = this.#executionsByJob.get(job);
+		if (execution) this.#retainOutputOwnershipForEvictedJob(job, execution);
 		if (execution && !execution.physicallySettled) execution.pendingEvictionCleanup = true;
 		else this.#finishEvictionCleanup(job);
 		if (this.#jobs.get(jobId) !== job) return;

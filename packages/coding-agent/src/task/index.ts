@@ -1521,6 +1521,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						ownerId: session.getAgentId?.() ?? undefined,
 						await: descriptor.task.await,
 						isProducerCurrent: session.captureInheritedArtifactOwner?.(),
+						...(resumeDescriptor?.taskPathStore ? { taskPathStore: resumeDescriptor.taskPathStore } : {}),
 						metadata: {
 							subagent: {
 								id: descriptor.task.id,
@@ -1631,6 +1632,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				const subtaskSessionFile = managedPersistence
 					? null
 					: path.join(batchArtifactsDir ?? externalTaskSessionsDir!, `${uniqueId}.jsonl`);
+				// Path-backed Task outputs/sessions cannot follow an explicit store's
+				// relocation; managed-store Tasks have no path store to invalidate.
+				const taskPathStore = subtaskSessionFile ? path.resolve(path.dirname(subtaskSessionFile)) : undefined;
 				const admission = admitDuplicateLaunch(uniqueId, taskItem, taskItem.duplicate_policy ?? "warn");
 				if (!admission.ok) {
 					failedSchedules.push({
@@ -1775,6 +1779,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						ownerId: session.getAgentId?.() ?? undefined,
 						await: taskItem.await,
 						isProducerCurrent: session.captureInheritedArtifactOwner?.(),
+						...(taskPathStore ? { taskPathStore } : {}),
 						metadata: {
 							subagent: {
 								id: uniqueId,
@@ -1806,6 +1811,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						{
 							subagentId: uniqueId,
 							ownerId: session.getAgentId?.() ?? undefined,
+							...(taskPathStore ? { taskPathStore } : {}),
 							data: {
 								toolCallId: _toolCallId,
 								params,
@@ -1832,6 +1838,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					manager.registerSubagentRecord({
 						subagentId: uniqueId,
 						ownerId: session.getAgentId?.() ?? undefined,
+						...(taskPathStore ? { taskPathStore } : {}),
 						currentJobId: jobId,
 						currentJobGeneration: manager.getJob(jobId)?.generation,
 						historicalJobIds: [],

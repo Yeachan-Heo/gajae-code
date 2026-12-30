@@ -4495,12 +4495,15 @@ async function createRegisteredSession(
 							return store !== null && receiver.isArtifactManagerAuthorized(store);
 						};
 					},
-			captureTaskArtifactOwner: asyncJobManagerOwned
+			captureTaskArtifactOwner: asyncJobManager
 				? () => {
 						const owner = getToolSessionManager();
 						const path = owner.isManagedDestination() ? undefined : owner.getSessionFile();
-						const current = asyncJobManager!.captureTaskArtifactOwner();
+						const current = asyncJobManagerOwned
+							? asyncJobManager!.captureTaskArtifactOwner()
+							: captureArtifactOwner();
 						// Explicit paths cannot follow a relocation that completed during admission.
+						// A child borrowing the manager keeps its own owner/path fence.
 						return () => current() && (!path || owner.getSessionFile() === path);
 					}
 				: undefined,

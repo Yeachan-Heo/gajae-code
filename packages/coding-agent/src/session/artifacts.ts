@@ -592,7 +592,17 @@ export class ArtifactManager {
 
 		assertPublicationOwner?.();
 		this.#assertNamespace();
-		await this.#store.replace(selectorFilename, Buffer.from(JSON.stringify(generation), "utf8"));
+		await this.#store.replace(
+			selectorFilename,
+			Buffer.from(JSON.stringify(generation), "utf8"),
+			assertPublicationOwner
+				? () => {
+						assertPublicationOwner();
+						this.#assertNamespace();
+					}
+				: undefined,
+		);
+		assertPublicationOwner?.();
 		this.#assertNamespace();
 		const publishedSelector = this.#store.readExpected(selectorFilename);
 		const publishedGeneration = publishedSelector

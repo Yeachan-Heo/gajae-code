@@ -6,6 +6,7 @@ import { type Context, registerCustomApi, unregisterCustomApis } from "@gajae-co
 import { createMockModel, type MockCall, type MockResponse } from "@gajae-code/ai/providers/mock";
 import { getAgentDir, logger, setAgentDir } from "@gajae-code/utils";
 import { AsyncJobManager } from "../src/async";
+import { asyncJobEndpointId } from "../src/async/endpoint-id";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import { createAgentSession } from "../src/sdk";
@@ -90,12 +91,19 @@ interface Harness {
 	authStorage: AuthStorage;
 	calls: MockCall[];
 	updates: unknown[];
+	createChild(options: {
+		cwd: string;
+		storage: "managed" | "explicit";
+		agentId: string;
+		providerSessionId?: string;
+	}): Promise<AgentSession>;
 	dispose(): Promise<void>;
 }
 
 async function createHarness(
 	handler: (context: Context) => Promise<MockResponse>,
 	storage: "managed" | "explicit" = "managed",
+	providerSessionId?: string,
 ): Promise<Harness> {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-sdk-task-move-execution-"));
 	const cwdA = path.join(root, "workspace-a");
@@ -145,6 +153,7 @@ async function createHarness(
 	if (!model) throw new Error("Expected the isolated SDK Task test model");
 
 	let session: Harness["session"] | undefined;
+	const children: AgentSession[] = [];
 	try {
 		const sessionManager = SessionManager.create(
 			cwdA,
@@ -162,6 +171,7 @@ async function createHarness(
 			model,
 			settings,
 			sessionManager,
+			...(providerSessionId ? { providerSessionId } : {}),
 			disableExtensionDiscovery: true,
 			skills: [],
 			rules: [],
@@ -181,7 +191,13 @@ async function createHarness(
 				`Fixture model unavailable after SDK construction: catalog=${modelRegistry.getAll().some(candidate => candidate.provider === provider)}, auth=${authStorage.hasAuth(provider)}`,
 			);
 		}
-		const manager = AsyncJobManager.forEndpoint(session.sessionManager.getSessionId());
+		const manager = AsyncJobManager.forEndpoint(
+			asyncJobEndpointId(
+				providerSessionId,
+				session.sessionManager.getSessionId(),
+				session.sessionManager.getSessionFile(),
+			),
+		);
 		if (!manager) throw new Error("Expected the SDK-owned AsyncJobManager for this session endpoint");
 		return {
 			root,
@@ -193,7 +209,60 @@ async function createHarness(
 			authStorage,
 			calls: mock.calls,
 			updates: [],
+			createChild: async options => {
+				await fs.mkdir(options.cwd, { recursive: true });
+				const childManager = SessionManager.create(
+					options.cwd,
+					options.storage === "managed"
+						? SessionManager.managedDestination(options.cwd, root)
+						: SessionManager.explicitDestination(
+								path.join(root, `child-sessions-${options.agentId}-${children.length}`),
+							),
+				);
+				childManager.appendMessage({
+					role: "user",
+					content: `child session fixture ${options.agentId}`,
+					timestamp: Date.now(),
+				});
+				await childManager.ensureOnDisk();
+				const { session: child } = await createAgentSession({
+					cwd: options.cwd,
+					agentDir: root,
+					authStorage,
+					modelRegistry,
+					model,
+					settings: Settings.isolated({
+						"async.enabled": true,
+						"task.maxConcurrency": 1,
+						"task.enableLsp": false,
+						"task.agentModelOverrides": { executor: `${provider}/${MODEL_ID}` },
+						"bash.autoBackground.enabled": false,
+						"bashInterceptor.enabled": false,
+						"compaction.enabled": false,
+						"retry.enabled": false,
+					}),
+					sessionManager: childManager,
+					providerSessionId: options.providerSessionId ?? `child-provider-${options.agentId}`,
+					parentTaskPrefix: "0-Parent",
+					inheritedAsyncJobManager: manager,
+					agentId: options.agentId,
+					disableExtensionDiscovery: true,
+					skills: [],
+					rules: [],
+					promptTemplates: [],
+					slashCommands: [],
+					enableMCP: false,
+					enableMcpAutoload: false,
+					enableLsp: false,
+					skipPythonPreflight: true,
+					deferOptionalModelRefresh: true,
+					toolNames: ["task", "move_session", "read"],
+				});
+				children.push(child);
+				return child;
+			},
 			dispose: async () => {
+				for (const child of children.splice(0).reverse()) await child.dispose();
 				await session?.dispose();
 				unregisterCustomApis(sourceId);
 				await modelRegistry.dispose();
@@ -231,6 +300,14 @@ async function admit(harness: Harness, callId: string, tasks: TaskParams["tasks"
 	const result = await tool.execute(callId, { agent: "executor", tasks }, undefined, update =>
 		harness.updates.push(update.details),
 	);
+	if (!result.details?.async?.jobId) throw new Error("Expected Task admission to create an async job");
+	return result.details.async.jobId;
+}
+
+async function admitFrom(session: AgentSession, callId: string, tasks: TaskParams["tasks"]) {
+	const tool = session.getToolForExecution("task");
+	if (!tool) throw new Error("Expected a guarded public SDK Task tool");
+	const result = await tool.execute(callId, { agent: "executor", tasks });
 	if (!result.details?.async?.jobId) throw new Error("Expected Task admission to create an async job");
 	return result.details.async.jobId;
 }
@@ -603,6 +680,148 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			expect(await Bun.file(path.join(harness.cwdA, "B-new.out")).exists()).toBe(false);
 		} finally {
 			await harness?.dispose();
+		}
+	}, 60_000);
+
+	it("keeps an independent managed child's resumable Task across a shared move of an explicit parent", async () => {
+		const counts = new Map<TaskLabel, number>();
+		const harness = await createHarness(
+			async context => {
+				const label = assignmentLabel(context);
+				if (!label) return stopReply("Parent notification received.");
+				counts.set(label, (counts.get(label) ?? 0) + 1);
+				return yieldCall(label);
+			},
+			"explicit",
+			`${SOURCE_ID}-parent-endpoint`,
+		);
+		const previousDir = getAgentDir();
+		try {
+			setAgentDir(harness.root);
+			const parent = harness.session.sessionManager;
+			const childCwd = path.join(harness.root, "managed-child-workspace");
+			const child = await harness.createChild({ cwd: childCwd, storage: "managed", agentId: "0-Child" });
+			const childManager = child.sessionManager;
+
+			const parentJob = await admit(harness, "explicit-parent-task", [task("A-first")]);
+			await harness.manager.getJob(parentJob)?.promise;
+			const parentRecord = recordFor(harness.manager, "A-first");
+			if (!parentRecord) throw new Error("Expected the explicit parent Task record");
+
+			const childJob = await admitFrom(child, "managed-child-task", [task("A-queued")]);
+			await harness.manager.getJob(childJob)?.promise;
+			const childRecord = recordFor(harness.manager, "A-queued");
+			if (!childRecord) throw new Error("Expected the managed child Task record");
+			expect(parentRecord.status).toBe("completed");
+			expect(childRecord.status).toBe("completed");
+			expect(parentRecord.resumable).toBe(true);
+			expect(childRecord.resumable).toBe(true);
+			expect(childRecord.ownerId).toBe("0-Child");
+			expect(harness.manager.getResumeDescriptor(childRecord.subagentId)).toBeDefined();
+
+			const endpointBefore = AsyncJobManager.endpointIdOf(harness.manager);
+			if (!endpointBefore) throw new Error("Expected the parent endpoint before its explicit move");
+			await parent.moveTo(harness.cwdB);
+			expect(parent.getCwd()).toBe(harness.cwdB);
+			expect(childManager.getCwd()).toBe(childCwd);
+			const endpointAfter = AsyncJobManager.endpointIdOf(harness.manager);
+			if (!endpointAfter) throw new Error("Expected the parent endpoint after its explicit move");
+			expect(endpointAfter).not.toBe(endpointBefore);
+			expect(AsyncJobManager.forEndpoint(endpointBefore)).toBeUndefined();
+			expect(AsyncJobManager.forEndpoint(endpointAfter)).toBe(harness.manager);
+
+			expect(parentRecord.resumable).toBe(false);
+			expect(harness.manager.getResumeDescriptor(parentRecord.subagentId)).toBeUndefined();
+			const movedChild = recordFor(harness.manager, "A-queued");
+			expect(movedChild?.resumable).toBe(true);
+			expect(harness.manager.getResumeDescriptor(childRecord.subagentId)).toBeDefined();
+			const resumed = harness.manager.resumeSubagent(childRecord.subagentId, { ownerId: childRecord.ownerId });
+			expect(resumed.ok).toBe(true);
+			await harness.manager.waitForAll();
+			expect(recordFor(harness.manager, "A-queued")?.status).toBe("completed");
+			expect(counts.get("A-queued")).toBe(2);
+			expect(counts.get("A-first")).toBe(1);
+		} finally {
+			setAgentDir(previousDir);
+			await harness.dispose();
+		}
+	}, 60_000);
+
+	it("keeps a managed parent's resumable Task across a shared move of its explicit child", async () => {
+		const enteredChild = Promise.withResolvers<void>();
+		const releaseChild = Promise.withResolvers<void>();
+		const counts = new Map<TaskLabel, number>();
+		const harness = await createHarness(
+			async context => {
+				const label = assignmentLabel(context);
+				if (!label) return stopReply("Parent notification received.");
+				const turn = (counts.get(label) ?? 0) + 1;
+				counts.set(label, turn);
+				if (label === "A-first" && turn === 1) {
+					enteredChild.resolve();
+					await releaseChild.promise;
+				}
+				return yieldCall(label);
+			},
+			"managed",
+			`${SOURCE_ID}-parent-endpoint-b`,
+		);
+		const previousDir = getAgentDir();
+		try {
+			setAgentDir(harness.root);
+			const child = await harness.createChild({
+				cwd: harness.cwdA,
+				storage: "explicit",
+				agentId: "0-Child",
+				providerSessionId: `${SOURCE_ID}-child-endpoint-b`,
+			});
+			const childManager = child.sessionManager;
+
+			const parentJob = await admit(harness, "managed-parent-task", [task("A-queued")]);
+			await harness.manager.getJob(parentJob)?.promise;
+			const parentRecord = recordFor(harness.manager, "A-queued");
+			if (!parentRecord) throw new Error("Expected the managed parent Task record");
+
+			const childJob = await admitFrom(child, "explicit-child-active", [task("A-first")]);
+			await awaitExecutionBoundary(harness, childJob, enteredChild.promise);
+			const childFile = childManager.getSessionFile();
+			const endpointBefore = AsyncJobManager.endpointIdOf(harness.manager);
+			if (!endpointBefore) throw new Error("Expected the shared parent endpoint before the child move");
+			await expect(childManager.moveTo(harness.cwdB)).rejects.toThrow("Task output is active");
+			expect(childManager.getSessionFile()).toBe(childFile);
+			expect(childManager.getCwd()).toBe(harness.cwdA);
+			releaseChild.resolve();
+			await harness.manager.getJob(childJob)?.promise;
+			const childRecord = recordFor(harness.manager, "A-first");
+			if (!childRecord) throw new Error("Expected the explicit child Task record");
+			expect(childRecord.status).toBe("completed");
+			expect(childRecord.resumable).toBe(true);
+			expect(parentRecord.resumable).toBe(true);
+
+			await childManager.moveTo(harness.cwdB);
+			expect(childManager.getCwd()).toBe(harness.cwdB);
+			expect(AsyncJobManager.endpointIdOf(harness.manager)).toBe(endpointBefore);
+			expect(AsyncJobManager.forEndpoint(endpointBefore)).toBe(harness.manager);
+
+			const movedChild = recordFor(harness.manager, "A-first");
+			expect(movedChild?.resumable).toBe(false);
+			expect(harness.manager.getResumeDescriptor(childRecord.subagentId)).toBeUndefined();
+			expect(harness.manager.resumeSubagent(childRecord.subagentId, { ownerId: childRecord.ownerId })).toEqual({
+				ok: false,
+				reason: "context_unavailable",
+			});
+			expect(recordFor(harness.manager, "A-queued")?.resumable).toBe(true);
+			expect(harness.manager.getResumeDescriptor(parentRecord.subagentId)).toBeDefined();
+			const resumed = harness.manager.resumeSubagent(parentRecord.subagentId, { ownerId: parentRecord.ownerId });
+			expect(resumed.ok).toBe(true);
+			await harness.manager.waitForAll();
+			expect(recordFor(harness.manager, "A-queued")?.status).toBe("completed");
+			expect(counts.get("A-queued")).toBe(2);
+			expect(counts.get("A-first")).toBe(1);
+		} finally {
+			releaseChild.resolve();
+			setAgentDir(previousDir);
+			await harness.dispose();
 		}
 	}, 60_000);
 });

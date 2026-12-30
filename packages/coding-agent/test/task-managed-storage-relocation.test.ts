@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { isEmbeddedWriteUncertain } from "../src/sdk/embedding";
 import type { ArtifactManager } from "../src/session/artifacts";
+import { ManagedSessionStorageTestHooks } from "../src/session/internal/managed-session-storage";
 import { SessionManager, SessionManagerTestHooks } from "../src/session/session-manager";
 import { createManagedTaskPersistence } from "../src/task/executor";
 import { makeAssistantMessage } from "./session-manager/helpers";
@@ -384,6 +385,57 @@ describe("managed Task storage follows only the original logical owner's relocat
 			} finally {
 				await dispose(f);
 			}
+		}
+	});
+
+	it("keeps a new selector unpublished when the path-backed selector owner is replaced during publication", async () => {
+		const previous = ManagedSessionStorageTestHooks.forcePathBacked;
+		try {
+			ManagedSessionStorageTestHooks.forcePathBacked = true;
+			const f = await fixture();
+			const target = SessionManager.create(f.cwdB, SessionManager.managedDestination(f.cwdB, f.root));
+			try {
+				await target.ensureOnDisk();
+				const targetArtifacts = target.getArtifactManager();
+				if (!targetArtifacts) throw new Error("Expected managed target artifacts");
+				await targetArtifacts.save("replacement sentinel", "fixture");
+				const store = f.originalArtifacts.getManagedStore();
+				if (!store) throw new Error("Expected managed original store");
+				const persistence = createManagedTaskPersistence(f.originalArtifacts, "3-new-selector", () => {
+					const current = f.parent.getArtifactManager();
+					if (!current) throw new Error("Expected managed parent artifacts");
+					return current;
+				});
+				const realReplace = store.replace.bind(store);
+				const replaceSpy = vi
+					.spyOn(store, "replace")
+					.mockImplementation(async (relativePath, bytes, assertOwner) => {
+						const pending = realReplace(relativePath, bytes, assertOwner);
+						// A missing selector suspends in the path-backed async no-replace
+						// publication before its final rename fence.
+						f.parent.adoptArtifactManager(targetArtifacts);
+						await pending;
+					});
+				try {
+					await expect(
+						persistence.publishOutput("stale output", Buffer.from('{"role":"stale"}', "utf8")),
+					).rejects.toThrow("Managed Task publication owner changed");
+					expect(
+						await Bun.file(path.join(f.originalArtifacts.dir, "3-new-selector.md.selector.json")).exists(),
+					).toBe(false);
+				} finally {
+					replaceSpy.mockRestore();
+				}
+			} finally {
+				try {
+					await target.close();
+				} finally {
+					await dispose(f);
+				}
+			}
+		} finally {
+			if (previous === undefined) delete ManagedSessionStorageTestHooks.forcePathBacked;
+			else ManagedSessionStorageTestHooks.forcePathBacked = previous;
 		}
 	});
 });

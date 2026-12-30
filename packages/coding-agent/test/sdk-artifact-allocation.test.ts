@@ -761,6 +761,62 @@ describe("SDK output artifact allocation", () => {
 		}
 	});
 
+	it("retires a provisional first save across a rejected empty handoff", async () => {
+		const { session, sessionManager } = await createFixture("memory");
+		try {
+			if (!session.model) throw new Error("Expected SDK model");
+			session.modelRegistry.authStorage.setRuntimeApiKey(session.model.provider, "test-key");
+			vi.spyOn(compaction, "generateHandoff").mockResolvedValue("## Goal\nContinue");
+			sessionManager.appendMessage({ role: "user", content: "prior", timestamp: 1 });
+			sessionManager.appendMessage({ role: "user", content: "continue", timestamp: 2 });
+			await sessionManager.ensureOnDisk();
+			session.agent.replaceMessages(sessionManager.buildSessionContext().messages);
+			const endpoint = sessionManager.getSessionId();
+			expect(sessionManager.getArtifactManager()).toBeNull();
+			await interceptMcpRetirement(session, async () => {
+				expect(sessionManager.getSessionId()).not.toBe(endpoint);
+				expect(sessionManager.getArtifactManager()).toBeNull();
+				expect(await sessionManager.saveArtifact("successor", "note")).toBe("0");
+				throw new Error("handoff MCP refused");
+			});
+			await expect(session.handoff()).rejects.toThrow("handoff MCP refused");
+			expect(sessionManager.getSessionId()).toBe(endpoint);
+			expect(sessionManager.getArtifactManager()).toBeNull();
+			expect(await sessionManager.saveArtifact("predecessor", "note")).toBe("0");
+			expect(await sessionManager.getArtifactManager()?.readRange("0")).toBe("predecessor");
+			expect(await sessionManager.saveArtifact("after", "note")).toBe("1");
+		} finally {
+			await session.dispose();
+		}
+	});
+
+	it("preserves a provisional first save across a committed empty handoff", async () => {
+		const { session, sessionManager } = await createFixture("memory");
+		try {
+			if (!session.model) throw new Error("Expected SDK model");
+			session.modelRegistry.authStorage.setRuntimeApiKey(session.model.provider, "test-key");
+			vi.spyOn(compaction, "generateHandoff").mockResolvedValue("## Goal\nContinue");
+			sessionManager.appendMessage({ role: "user", content: "prior", timestamp: 1 });
+			sessionManager.appendMessage({ role: "user", content: "continue", timestamp: 2 });
+			await sessionManager.ensureOnDisk();
+			session.agent.replaceMessages(sessionManager.buildSessionContext().messages);
+			const endpoint = sessionManager.getSessionId();
+			expect(sessionManager.getArtifactManager()).toBeNull();
+			await interceptMcpRetirement(session, async () => {
+				expect(sessionManager.getSessionId()).not.toBe(endpoint);
+				expect(sessionManager.getArtifactManager()).toBeNull();
+				expect(await sessionManager.saveArtifact("successor", "note")).toBe("0");
+			});
+			await session.handoff();
+			expect(sessionManager.getSessionId()).not.toBe(endpoint);
+			expect(sessionManager.getArtifactManager()).not.toBeNull();
+			expect(await sessionManager.getArtifactManager()?.readRange("0")).toBe("successor");
+			expect(await sessionManager.saveArtifact("after", "note")).toBe("1");
+		} finally {
+			await session.dispose();
+		}
+	});
+
 	it.each([
 		true,
 		false,

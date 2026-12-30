@@ -1853,7 +1853,7 @@ describe("SubagentTool", () => {
 
 	it("keeps portable subagent notices across full, preview, and details while preserving current results", async () => {
 		const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "subagent-portable-"));
-		const manager = new AsyncJobManager({ onJobComplete: async () => {}, retentionMs: 10_000 });
+		const manager = new AsyncJobManager({ onJobComplete: async () => {}, retentionMs: 1000 });
 		AsyncJobManager.setInstance(manager);
 		const tool = new SubagentTool(createSession());
 		const sharedUri = "agent://0-SharedTask";
@@ -1951,6 +1951,16 @@ describe("SubagentTool", () => {
 				expect(failedSnapshot?.outputRef).toBeUndefined();
 				expect(getText(failed)).toContain(portableNotice);
 				expect(getText(failed)).not.toContain(generatedNotice);
+			}
+			// Once the job expires, only the durable record and sidecars remain.
+			await Bun.sleep(1100);
+			for (const jobId of ["job-portable-current", "job-portable-expired", "job-portable-error"])
+				expect(manager.getJob(jobId)).toBeUndefined();
+			for (const id of ["0-PortableCurrent", "0-PortableExpired", "0-PortableError"]) {
+				const result = await tool.execute(`record-${id}`, { action: "inspect", ids: [id], verbosity: "full" });
+				const snapshot = result.details?.subagents[0];
+				expect(snapshot?.id).toBe(id);
+				expect(snapshot?.outputRef).toBe(id === "0-PortableCurrent" ? `agent://${id}` : undefined);
 			}
 		} finally {
 			await manager.dispose({ timeoutMs: 100 });

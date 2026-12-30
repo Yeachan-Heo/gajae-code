@@ -5447,6 +5447,7 @@ export class AgentSession {
 	#coordinatorRuntimeStateFileOverrideForTests: string | undefined = undefined;
 	readonly #bindMoveListeners: () => void;
 	#jobMove?: Disposable & { commit(): void };
+	#taskPathMove?: Disposable & { commit(): void };
 	#unregisterBeforeMoveListener?: () => void;
 	#unregisterMoveAbortListener?: () => void;
 	#unregisterMovePublicationListener?: () => void;
@@ -8008,15 +8009,30 @@ export class AgentSession {
 				const admittedBeforeBarrier = this.#beginCoordinatorRescopeBarrier();
 				// Only a session that owns the manager may relocate its endpoint. A
 				// child borrowing inheritedAsyncJobManager must not move the parent's
-				// endpoint when the child's own transcript relocates.
-				const jobs = this.#disposeAsyncJobManager ? this.#ownedAsyncJobManager : undefined;
-				this.#jobMove = jobs?.prepareCwdMove(
-					this.#asyncJobEndpointId(this.sessionManager.getSessionId(), move.previousSessionFile),
-					this.#asyncJobEndpointId(this.sessionManager.getSessionId(), move.newSessionFile),
+				// endpoint, but its own path-backed Task store still needs the move
+				// fence and commit-time resume revocation.
+				const endpointJobs = this.#disposeAsyncJobManager ? this.#ownedAsyncJobManager : undefined;
+				const taskJobs = this.#ownedAsyncJobManager ?? AsyncJobManager.instance();
+				const explicitPathStore =
 					!this.sessionManager.isManagedDestination() &&
-						!!move.previousSessionFile &&
-						move.previousSessionFile !== move.newSessionFile,
-				);
+					move.previousSessionFile &&
+					move.previousSessionFile !== move.newSessionFile
+						? this.sessionManager.getArtifactsDir()
+						: null;
+				const taskPathStore = explicitPathStore ? path.resolve(explicitPathStore) : null;
+				const taskPathMove = taskPathStore ? taskJobs?.prepareTaskPathMove(taskPathStore) : undefined;
+				let jobMove: (Disposable & { commit(): void }) | undefined;
+				try {
+					jobMove = endpointJobs?.prepareEndpointMove(
+						this.#asyncJobEndpointId(this.sessionManager.getSessionId(), move.previousSessionFile),
+						this.#asyncJobEndpointId(this.sessionManager.getSessionId(), move.newSessionFile),
+					);
+				} catch (error) {
+					taskPathMove?.[Symbol.dispose]();
+					throw error;
+				}
+				this.#jobMove = jobMove;
+				this.#taskPathMove = taskPathMove;
 				await Promise.allSettled([
 					...admittedBeforeBarrier.eventHandlers,
 					...admittedBeforeBarrier.releasedBarrierPersists,
@@ -8043,6 +8059,8 @@ export class AgentSession {
 			this.#unregisterMoveAbortListener = this.sessionManager.registerMoveAbortListener(async move => {
 				this.#jobMove?.[Symbol.dispose]();
 				this.#jobMove = undefined;
+				this.#taskPathMove?.[Symbol.dispose]();
+				this.#taskPathMove = undefined;
 				const moveId = this.#coordinatorRescopeMoveId;
 				try {
 					if (moveId && !move.preserveRecoveryJournal) {
@@ -8086,6 +8104,11 @@ export class AgentSession {
 					using jobMove = this.#jobMove;
 					this.#jobMove = undefined;
 					jobMove?.commit();
+				}
+				{
+					using taskPathMove = this.#taskPathMove;
+					this.#taskPathMove = undefined;
+					taskPathMove?.commit();
 				}
 				invalidateTaskForMove?.(move.newCwd);
 				try {
@@ -16606,6 +16629,8 @@ export class AgentSession {
 		this.#unregisterBeforeMoveListener = undefined;
 		this.#jobMove?.[Symbol.dispose]();
 		this.#jobMove = undefined;
+		this.#taskPathMove?.[Symbol.dispose]();
+		this.#taskPathMove = undefined;
 		this.#unregisterMoveAbortListener?.();
 		this.#unregisterMoveAbortListener = undefined;
 		this.#unregisterMovePublicationListener?.();
