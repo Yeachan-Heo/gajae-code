@@ -786,10 +786,11 @@ export async function reconcilePendingInlineGoalCancellations(
 	const retire = new Set(committed.retirePendingEventIds);
 	for (const marker of pending) {
 		if (marker.eventId !== committed.generation && !retire.has(marker.eventId)) continue;
-		await writeJsonAtomic(marker.file, await createInlineGoalCancellationMarkerAtFile(cwd, sessionId, marker.file), {
-			cwd,
-			durable: true,
-		});
+		await writeJsonAtomic(
+			marker.file,
+			await createInlineGoalCancellationMarkerAtFile(cwd, sessionId, marker.file, { eventId: marker.eventId }),
+			{ cwd, durable: true },
+		);
 	}
 }
 
@@ -803,10 +804,11 @@ export async function retirePendingInlineGoalCancellations(
 	if (targets.size === 0) return;
 	for (const marker of await listPendingInlineGoalCancellations(cwd, sessionId)) {
 		if (!targets.has(marker.eventId)) continue;
-		await writeJsonAtomic(marker.file, await createInlineGoalCancellationMarkerAtFile(cwd, sessionId, marker.file), {
-			cwd,
-			durable: true,
-		});
+		await writeJsonAtomic(
+			marker.file,
+			await createInlineGoalCancellationMarkerAtFile(cwd, sessionId, marker.file, { eventId: marker.eventId }),
+			{ cwd, durable: true },
+		);
 	}
 }
 

@@ -39,7 +39,12 @@ import {
 	stoppedHistoryFencePath,
 	ultragoalStopFenceLockPath,
 } from "../src/gjc-runtime/ultragoal-cancellation";
-import { formatUltragoalNudgeMessage, isUltragoalPauseBlocked } from "../src/gjc-runtime/ultragoal-guard";
+import {
+	assertUltragoalDropAllowed,
+	formatUltragoalNudgeMessage,
+	isUltragoalAskBlocked,
+	isUltragoalPauseBlocked,
+} from "../src/gjc-runtime/ultragoal-guard";
 import { cancelUltragoalRun, registerHumanGoalStopAbortHost } from "../src/gjc-runtime/ultragoal-human-stop-service";
 import * as ultragoalRuntime from "../src/gjc-runtime/ultragoal-runtime";
 import {
@@ -1797,6 +1802,119 @@ describe("human-authoritative Ultragoal stop", () => {
 			spy.mockRestore();
 		}
 	}, 15000);
+
+	test("a newer durable stop invalidates a stale resumed-history marker after restart", async () => {
+		const h = await harness();
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		await h.drop();
+		expect(h.errors).toEqual([]);
+		const prompt = h.session.prompt("Fresh follow-up after durable cancellation");
+		await h.started.promise;
+		for (let attempt = 0; attempt < 200 && (await readStoppedHistoryState(cwd, sessionId)) !== "resumed"; attempt++) {
+			await Bun.sleep(5);
+		}
+		expect(await readStoppedHistoryState(cwd, sessionId)).toBe("resumed");
+
+		const write = stateWriter.writeJsonAtomic;
+		let failed = false;
+		const spy = vi.spyOn(stateWriter, "writeJsonAtomic").mockImplementation(async (...args) => {
+			if (!failed && path.basename(String(args[0])) === "stopped-history.json") {
+				failed = true;
+				throw new Error("simulated interruption before stopped-history rewrite");
+			}
+			return write(...args);
+		});
+		try {
+			await expect(h.stop()).rejects.toMatchObject({ cancelled: true });
+		} finally {
+			spy.mockRestore();
+		}
+		expect(failed).toBe(true);
+		await prompt.catch(() => {});
+		expect(await readStoppedHistoryState(cwd, sessionId)).toBe("resumed");
+		expect(await isUltragoalRunHeld(cwd, sessionId)).toBe(true);
+
+		const user = { role: "user", content: "Resume the stopped tail", timestamp: Date.now() } as const;
+		const agent = new Agent({ initialState: { tools: [], messages: [user] } });
+		const continueSpy = vi.spyOn(agent, "continue").mockResolvedValue();
+		const reloaded = new AgentSession({
+			agent,
+			sessionManager: h.manager,
+			settings: h.settings,
+			modelRegistry: h.registry,
+		});
+		try {
+			await expect(reloaded.continuePersistedHistory()).rejects.toThrow("held");
+			expect(continueSpy).not.toHaveBeenCalled();
+			expect(await reloaded.retry()).toBe(false);
+			expect(agent.state.messages).toEqual([user]);
+		} finally {
+			await reloaded.dispose();
+		}
+	});
+
+	test("committed-stop cleanup failure holds live continuation while stopped-history stays resumed", async () => {
+		const h = await harness();
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		await h.drop();
+		expect(h.errors).toEqual([]);
+		const prompt = h.session.prompt("Fresh follow-up after durable cancellation");
+		await h.started.promise;
+		for (let attempt = 0; attempt < 200 && (await readStoppedHistoryState(cwd, sessionId)) !== "resumed"; attempt++) {
+			await Bun.sleep(5);
+		}
+		expect(await readStoppedHistoryState(cwd, sessionId)).toBe("resumed");
+
+		const write = stateWriter.writeJsonAtomic;
+		let failed = false;
+		const spy = vi.spyOn(stateWriter, "writeJsonAtomic").mockImplementation(async (...args) => {
+			if (!failed && path.basename(String(args[0])) === "stopped-history.json") {
+				failed = true;
+				throw new Error("simulated interruption before stopped-history rewrite");
+			}
+			return write(...args);
+		});
+		try {
+			await expect(h.stop()).rejects.toMatchObject({ cancelled: true });
+		} finally {
+			spy.mockRestore();
+		}
+		expect(failed).toBe(true);
+		await prompt.catch(() => {});
+		expect(await readStoppedHistoryState(cwd, sessionId)).toBe("resumed");
+		const user = { role: "user", content: "Resume the stopped tail", timestamp: Date.now() } as const;
+		h.session.agent.replaceMessages([user]);
+		expect(await h.session.retry()).toBe(false);
+		const continueSpy = vi.spyOn(h.session.agent, "continue").mockResolvedValue();
+		await expect(h.session.continuePersistedHistory()).rejects.toThrow("held");
+		expect(continueSpy).not.toHaveBeenCalled();
+	});
+
+	test("force-dropping an ordinary goal in a plan-less session leaves guardable stop-only evidence", async () => {
+		const h = await harness("steer", false, true, { goal: "user" });
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		const prompt = h.session.prompt("Run an ordinary goal turn");
+		await h.started.promise;
+		await h.stop();
+		await prompt.catch(() => {});
+		expect(h.errors).toEqual([]);
+		const ultragoalDir = path.dirname(stoppedHistoryFencePath(cwd, sessionId));
+		expect(fsSync.existsSync(path.join(ultragoalDir, "goals.json"))).toBe(false);
+		expect((await fs.readdir(ultragoalDir)).length).toBeGreaterThan(0);
+		const ask = await isUltragoalAskBlocked(cwd, { sessionId });
+		expect(ask.active).toBe(false);
+		expect(ask.source).toBe("absent");
+		await expect(
+			assertUltragoalDropAllowed({
+				cwd,
+				sessionId,
+				currentGoal: { objective: "Fresh ordinary goal", status: "active" },
+			}),
+		).resolves.toBeUndefined();
+	});
 
 	test("durable force drop allows restart continuation of genuinely new persisted work", async () => {
 		const h = await harness();

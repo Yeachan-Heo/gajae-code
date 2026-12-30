@@ -34,7 +34,9 @@ export function inlineGoalCancellationPath(cwd: string, sessionId: string, goalI
 	return path.join(sessionUltragoalDir(cwd, sessionId), `${INLINE_CANCELLATION_PREFIX}${key}.json`);
 }
 
-export type HumanCancellationMarker = { held: true; goalId: string } | { held: true; scope: "run" };
+export type HumanCancellationMarker = ({ held: true; goalId: string } | { held: true; scope: "run" }) & {
+	stopGeneration?: string;
+};
 export type SignedHumanCancellationMarker = HumanCancellationMarker & {
 	hostAuth: string;
 	hostAuthKeyId: string;
@@ -51,7 +53,7 @@ export type PublicationGenerationMarker = {
 	hostAuthKeyId: string;
 };
 export type StoppedHistoryState = "stopped" | "resumed";
-export type StoppedHistoryMarker = { state: StoppedHistoryState };
+export type StoppedHistoryMarker = { state: StoppedHistoryState; stopGenerations?: string[] };
 export type SignedStoppedHistoryMarker = StoppedHistoryMarker & {
 	hostAuth: string;
 	hostAuthKeyId: string;
@@ -236,8 +238,10 @@ async function hasStopRecoveryReceipt(
  * A stop confirmed without a captured goal writes an explicit run-only fence so
  * later ordinary goals are not mistaken for the cancelled goal.
  */
-function humanMarkerShape(goalId?: string): HumanCancellationMarker {
-	return goalId ? { held: true, goalId } : { held: true, scope: "run" };
+function humanMarkerShape(goalId?: string, stopGeneration?: string): HumanCancellationMarker {
+	const marker: HumanCancellationMarker = goalId ? { held: true, goalId } : { held: true, scope: "run" };
+	if (stopGeneration !== undefined) marker.stopGeneration = stopGeneration;
+	return marker;
 }
 
 /**
@@ -250,13 +254,15 @@ function markerCwdIdentity(cwd: string): string {
 }
 
 function humanMarkerPayload(cwd: string, sessionId: string, marker: HumanCancellationMarker): string {
-	return JSON.stringify([
+	const payload: unknown[] = [
 		"human-cancellation",
 		markerCwdIdentity(cwd),
 		sessionId,
 		"goalId" in marker ? marker.goalId : null,
 		"scope" in marker ? marker.scope : null,
-	]);
+	];
+	if (marker.stopGeneration !== undefined) payload.push(marker.stopGeneration);
+	return JSON.stringify(payload);
 }
 
 function inlineMarkerPayload(
@@ -291,15 +297,18 @@ function publicationMarkerPayload(
 }
 
 function stoppedHistoryMarkerPayload(cwd: string, sessionId: string, marker: StoppedHistoryMarker): string {
-	return JSON.stringify(["stopped-history", markerCwdIdentity(cwd), sessionId, marker.state]);
+	const payload: unknown[] = ["stopped-history", markerCwdIdentity(cwd), sessionId, marker.state];
+	if (marker.stopGenerations !== undefined) payload.push(marker.stopGenerations);
+	return JSON.stringify(payload);
 }
 
 export async function createHumanCancellationMarker(
 	cwd: string,
 	sessionId: string,
 	goalId?: string,
+	stopGeneration: string = crypto.randomUUID(),
 ): Promise<SignedHumanCancellationMarker> {
-	const marker = humanMarkerShape(goalId);
+	const marker = humanMarkerShape(goalId, stopGeneration);
 	const payload = humanMarkerPayload(cwd, sessionId, marker);
 	const envelope = await signHostEvidenceEnvelope(HUMAN_CANCELLATION_DOMAIN, payload);
 	if (
@@ -317,7 +326,7 @@ function inlineMarkerShape(options: InlineMarkerOptions): InlineGoalCancellation
 		if (!options.eventId) throw new Error("Pending inline cancellation marker requires a publication event id.");
 		return { held: true, publicationPending: true, eventId: options.eventId };
 	}
-	return { held: true };
+	return { held: true, eventId: options.eventId ?? crypto.randomUUID() };
 }
 
 export async function createInlineGoalCancellationMarker(
@@ -370,8 +379,12 @@ export async function createStoppedHistoryMarker(
 	cwd: string,
 	sessionId: string,
 	state: StoppedHistoryState = "stopped",
+	stopGenerations: readonly string[] = [],
 ): Promise<SignedStoppedHistoryMarker> {
-	const marker: StoppedHistoryMarker = { state };
+	const marker: StoppedHistoryMarker = {
+		state,
+		stopGenerations: [...new Set(stopGenerations)].filter(generation => generation.length > 0).sort(),
+	};
 	const payload = stoppedHistoryMarkerPayload(cwd, sessionId, marker);
 	const envelope = await signHostEvidenceEnvelope(STOPPED_HISTORY_DOMAIN, payload);
 	if (!(await recordStopRecoveryReceipt(STOPPED_HISTORY_DOMAIN, payload, envelope.hostAuth, envelope.hostAuthKeyId))) {
@@ -430,18 +443,30 @@ async function readAuthenticatedHumanMarker(
 	const keyId = Object.hasOwn(raw, "hostAuthKeyId") ? raw.hostAuthKeyId : undefined;
 	const keys = Object.keys(raw);
 	let marker: HumanCancellationMarker;
+	if (
+		keys.some(
+			key =>
+				key !== "held" &&
+				key !== "goalId" &&
+				key !== "scope" &&
+				key !== "stopGeneration" &&
+				key !== "hostAuth" &&
+				key !== "hostAuthKeyId",
+		)
+	)
+		return { state: "absent" };
+	const stopGeneration = Object.hasOwn(raw, "stopGeneration") ? raw.stopGeneration : undefined;
+	if (stopGeneration !== undefined && (typeof stopGeneration !== "string" || stopGeneration.length === 0))
+		return { state: "absent" };
 	if (Object.hasOwn(raw, "goalId")) {
-		if (keys.some(key => key !== "held" && key !== "goalId" && key !== "hostAuth" && key !== "hostAuthKeyId"))
-			return { state: "absent" };
 		if (typeof raw.goalId !== "string" || raw.goalId.length === 0) return { state: "absent" };
 		marker = { held: true, goalId: raw.goalId };
 	} else if (raw.scope === "run") {
-		if (keys.some(key => key !== "held" && key !== "scope" && key !== "hostAuth" && key !== "hostAuthKeyId"))
-			return { state: "absent" };
 		marker = { held: true, scope: "run" };
 	} else {
 		return { state: "absent" };
 	}
+	if (stopGeneration !== undefined) marker.stopGeneration = stopGeneration;
 	return await verifyMarkerEvidence(
 		HUMAN_CANCELLATION_DOMAIN,
 		humanMarkerPayload(cwd, sessionId, marker),
@@ -478,10 +503,9 @@ async function readAuthenticatedInlineMarker(
 	const eventId = Object.hasOwn(raw, "eventId") ? raw.eventId : undefined;
 	if (eventId !== undefined && (typeof eventId !== "string" || eventId.length === 0)) return { state: "absent" };
 	if (publicationPending === true && eventId === undefined) return { state: "absent" };
-	if (publicationPending !== true && eventId !== undefined) return { state: "absent" };
 	const marker: InlineGoalCancellationMarker = publicationPending
 		? { held: true, publicationPending: true, eventId: eventId as string }
-		: { held: true };
+		: { held: true, ...(eventId !== undefined ? { eventId } : {}) };
 	return await verifyMarkerEvidence(
 		INLINE_CANCELLATION_DOMAIN,
 		inlineMarkerPayload(cwd, sessionId, file, marker),
@@ -605,12 +629,23 @@ async function readAuthenticatedStoppedHistoryFence(
 	const raw = await readRegularJsonFile(stoppedHistoryFencePath(cwd, sessionId));
 	if (!isRecord(raw)) return { state: "absent" };
 	const keys = Object.keys(raw);
-	if (keys.some(key => key !== "state" && key !== "hostAuth" && key !== "hostAuthKeyId")) return { state: "absent" };
+	if (keys.some(key => key !== "state" && key !== "stopGenerations" && key !== "hostAuth" && key !== "hostAuthKeyId"))
+		return { state: "absent" };
 	if (raw.state !== "stopped" && raw.state !== "resumed") return { state: "absent" };
 	const hostAuth = raw.hostAuth;
 	if (typeof hostAuth !== "string") return { state: "absent" };
 	const keyId = Object.hasOwn(raw, "hostAuthKeyId") ? raw.hostAuthKeyId : undefined;
-	const marker: StoppedHistoryMarker = { state: raw.state };
+	let stopGenerations: string[] | undefined;
+	if (Object.hasOwn(raw, "stopGenerations")) {
+		if (
+			!Array.isArray(raw.stopGenerations) ||
+			raw.stopGenerations.some(generation => typeof generation !== "string" || generation.length === 0)
+		)
+			return { state: "absent" };
+		stopGenerations = [...raw.stopGenerations];
+	}
+	const marker: StoppedHistoryMarker =
+		stopGenerations === undefined ? { state: raw.state } : { state: raw.state, stopGenerations };
 	return verifyMarkerEvidence(
 		STOPPED_HISTORY_DOMAIN,
 		stoppedHistoryMarkerPayload(cwd, sessionId, marker),
@@ -624,6 +659,52 @@ async function readAuthenticatedStoppedHistoryFence(
 export async function readStoppedHistoryState(cwd: string, sessionId: string): Promise<StoppedHistoryState | "absent"> {
 	const verification = await readAuthenticatedStoppedHistoryFence(cwd, sessionId);
 	return verification.state === "absent" ? "absent" : verification.marker.state;
+}
+
+export async function readStoppedHistoryMarker(
+	cwd: string,
+	sessionId: string,
+): Promise<StoppedHistoryMarker | undefined> {
+	const verification = await readAuthenticatedStoppedHistoryFence(cwd, sessionId);
+	return verification.state === "absent" ? undefined : verification.marker;
+}
+
+/**
+ * Collect the authenticated stop-generation ids carried by current stop evidence.
+ * A resumed-history marker only supersedes the generations it recorded, so any
+ * newer committed stop generation invalidates it during recovery.
+ */
+export async function readAuthenticatedStopGenerations(
+	cwd: string,
+	sessionId: string,
+): Promise<{ generations: string[]; ungenerated: boolean; unreadable: boolean }> {
+	const generations = new Set<string>();
+	let ungenerated = false;
+	const human = await readAuthenticatedHumanMarker(cwd, sessionId);
+	if (human.state !== "absent") {
+		if (human.marker.stopGeneration !== undefined) generations.add(human.marker.stopGeneration);
+		else ungenerated = true;
+	}
+	const inline = await scanAuthenticatedInlineMarkers(cwd, sessionId);
+	for (const entry of inline.entries) {
+		if (entry.marker.eventId !== undefined) generations.add(entry.marker.eventId);
+		else ungenerated = true;
+	}
+	return {
+		generations: [...generations].sort(),
+		ungenerated,
+		unreadable: inline.unreadable,
+	};
+}
+
+/** Whether a persisted `resumed` marker is stale against a newer authenticated stop. */
+export async function resumedHistorySupersededByStop(cwd: string, sessionId: string): Promise<boolean> {
+	const verification = await readAuthenticatedStoppedHistoryFence(cwd, sessionId);
+	if (verification.state === "absent" || verification.marker.state !== "resumed") return false;
+	const superseded = new Set(verification.marker.stopGenerations ?? []);
+	const current = await readAuthenticatedStopGenerations(cwd, sessionId);
+	if (current.unreadable || current.ungenerated) return true;
+	return current.generations.some(generation => !superseded.has(generation));
 }
 
 /** A stopped-history fence keeps a fresh host from resuming the stopped transcript tail. */

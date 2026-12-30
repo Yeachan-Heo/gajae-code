@@ -549,6 +549,7 @@ import {
 	humanCancellationHoldsGoal,
 	inlineGoalCancellationEvidenceExists,
 	readStoppedHistoryState,
+	resumedHistorySupersededByStop,
 	stoppedHistoryFenceExists,
 } from "../gjc-runtime/ultragoal-cancellation";
 import {
@@ -13763,14 +13764,22 @@ export class AgentSession {
 	}
 
 	async #persistedRecoveryHeld(): Promise<boolean> {
-		if (this.#committingGoalStops.has(this.sessionManager.getSessionId())) return true;
+		const sessionId = this.sessionManager.getSessionId();
+		if (this.#committingGoalStops.has(sessionId)) return true;
+		// A committed stop whose cleanup still failed is live evidence even if an
+		// earlier `resumed` marker has not yet been retired.
+		if (this.#humanGoalStopRetries.has(sessionId)) return true;
 		const history = await this.#stoppedHistoryState();
 		if (history === "stopped") return true;
-		if (history === "resumed") return false;
+		if (history === "resumed") {
+			// The resumed marker supersedes only the stop generations it recorded; a
+			// newer stop that committed before rewriting stopped-history still holds.
+			return resumedHistorySupersededByStop(this.sessionManager.getCwd(), sessionId);
+		}
 		return (
 			(await this.#goalSessionHeld()) ||
 			(await this.#goalContinuationHeld()) ||
-			(await committedInlineGoalCancellationExists(this.sessionManager.getCwd(), this.sessionManager.getSessionId()))
+			(await committedInlineGoalCancellationExists(this.sessionManager.getCwd(), sessionId))
 		);
 	}
 
@@ -21270,16 +21279,22 @@ export class AgentSession {
 
 	/** Allow maintenance recovery for an independently admitted post-stop turn without reopening a held goal. */
 	async #goalContinuationRecoveryHeld(): Promise<boolean> {
-		if (this.#committingGoalStops.has(this.sessionManager.getSessionId())) return true;
+		const sessionId = this.sessionManager.getSessionId();
+		if (this.#committingGoalStops.has(sessionId) || this.#humanGoalStopRetries.has(sessionId)) return true;
 		const history = await this.#stoppedHistoryState();
 		if (history === "stopped") return true;
-		if (history === "resumed" || this.#isIndependentPostStopTurnRetry()) {
+		if (history === "resumed") {
+			if (await resumedHistorySupersededByStop(this.sessionManager.getCwd(), sessionId)) return true;
+			const goal = this.#goalModeState?.goal;
+			return goal !== undefined && (await this.#isGoalHeld(goal));
+		}
+		if (this.#isIndependentPostStopTurnRetry()) {
 			const goal = this.#goalModeState?.goal;
 			return goal !== undefined && (await this.#isGoalHeld(goal));
 		}
 		return (
 			(await this.#goalContinuationHeld()) ||
-			(await committedInlineGoalCancellationExists(this.sessionManager.getCwd(), this.sessionManager.getSessionId()))
+			(await committedInlineGoalCancellationExists(this.sessionManager.getCwd(), sessionId))
 		);
 	}
 
@@ -42599,6 +42614,7 @@ export class AgentSession {
 			!this.isRetrying &&
 			!this.isGeneratingHandoff &&
 			!this.#handoffTransitionActive;
+		if (this.#committingGoalStops.has(sessionId) || this.#humanGoalStopRetries.has(sessionId)) return false;
 		// A reopened session has no live abort lineage. Check the durable session hold
 		// independently of the current goal's provenance so a fresh user goal cannot
 		// replay a stopped transcript tail. Independently admitted root turns after

@@ -13,7 +13,9 @@ import {
 	isUltragoalRunHeld,
 	listPendingInlineGoalCancellations,
 	publicationGenerationPath,
+	readAuthenticatedStopGenerations,
 	readHumanCancellationGoalId,
+	readStoppedHistoryMarker,
 	readStoppedHistoryState,
 	stoppedHistoryFencePath,
 	ultragoalStopFenceLockPath,
@@ -65,16 +67,14 @@ function stoppedHistoryFenceIdentity(path: string): string | undefined {
 	return stat ? `${path}:${stat.ino}:${stat.ctimeNs}` : undefined;
 }
 
-async function writeStoppedHistoryFence(
-	cwd: string,
-	sessionId: string,
-	state: "stopped" | "resumed" = "stopped",
-): Promise<void> {
+async function writeStoppedHistoryFence(cwd: string, sessionId: string, stopGeneration: string): Promise<void> {
 	const path = stoppedHistoryFencePath(cwd, sessionId);
 	await withWorkflowStateLock(
 		path,
 		async () => {
-			await writeJsonAtomic(path, await createStoppedHistoryMarker(cwd, sessionId, state), {
+			const current = await readAuthenticatedStopGenerations(cwd, sessionId);
+			const stopGenerations = [...current.generations, stopGeneration].sort();
+			await writeJsonAtomic(path, await createStoppedHistoryMarker(cwd, sessionId, "stopped", stopGenerations), {
 				cwd,
 				durable: true,
 				lockHeld: true,
@@ -96,12 +96,16 @@ export async function clearStoppedHistoryFence(cwd: string, sessionId: string): 
 		path,
 		async () => {
 			if (stoppedHistoryFenceIdentity(path) !== observed) return;
-			if ((await readStoppedHistoryState(cwd, sessionId)) !== "stopped") return;
-			await writeJsonAtomic(path, await createStoppedHistoryMarker(cwd, sessionId, "resumed"), {
-				cwd,
-				durable: true,
-				lockHeld: true,
-			});
+			const stopped = await readStoppedHistoryMarker(cwd, sessionId);
+			if (stopped?.state !== "stopped") return;
+			// Supersede only the stop generations recorded by the stopped marker
+			// being cleared. A newer stop that committed before rewriting its
+			// stopped marker keeps its own generation outside this list.
+			await writeJsonAtomic(
+				path,
+				await createStoppedHistoryMarker(cwd, sessionId, "resumed", stopped.stopGenerations ?? []),
+				{ cwd, durable: true, lockHeld: true },
+			);
 		},
 		{ cwd },
 	);
@@ -164,7 +168,9 @@ export async function cancelUltragoalRun(
 				try {
 					await writeJsonAtomic(
 						inlineMarker,
-						await createInlineGoalCancellationMarker(cwd, sessionId, inlineGoalId),
+						await createInlineGoalCancellationMarker(cwd, sessionId, inlineGoalId, {
+							eventId: confirmation.eventId,
+						}),
 						{ cwd, durable: true },
 					);
 				} catch (error) {
@@ -176,7 +182,7 @@ export async function cancelUltragoalRun(
 					// ordinary follow-up; this committed inline stop still needs its own
 					// stopped-history fence on cleanup retry.
 					if ((await readStoppedHistoryState(cwd, sessionId)) !== "stopped") {
-						await writeStoppedHistoryFence(cwd, sessionId);
+						await writeStoppedHistoryFence(cwd, sessionId, confirmation.eventId);
 					}
 				} catch (error) {
 					logger.warn("Failed to persist stopped-history fence", { error: String(error) });
@@ -241,7 +247,7 @@ export async function cancelUltragoalRun(
 			onCommit?.();
 			if (inlineGoalId) {
 				try {
-					await writeStoppedHistoryFence(cwd, sessionId);
+					await writeStoppedHistoryFence(cwd, sessionId, confirmation.eventId);
 				} catch (error) {
 					logger.warn("Failed to persist stopped-history fence", { error: String(error) });
 					cleanupFailures.push(error);
@@ -251,7 +257,9 @@ export async function cancelUltragoalRun(
 				try {
 					await writeJsonAtomic(
 						inlineMarker,
-						await createInlineGoalCancellationMarker(cwd, sessionId, inlineGoalId),
+						await createInlineGoalCancellationMarker(cwd, sessionId, inlineGoalId, {
+							eventId: confirmation.eventId,
+						}),
 						{ cwd, durable: true },
 					);
 				} catch (error) {
@@ -293,7 +301,7 @@ export async function cancelUltragoalRun(
 			await withWorkflowStateLock(
 				fenceLockPath,
 				async () => {
-					await writeJsonAtomic(holdPath, await createHumanCancellationMarker(cwd, sessionId, goalId), {
+					await writeJsonAtomic(holdPath, await createHumanCancellationMarker(cwd, sessionId, goalId, eventId), {
 						cwd,
 						durable: true,
 					});
@@ -316,7 +324,7 @@ export async function cancelUltragoalRun(
 			// resumed by an ordinary follow-up. A cleanup retry for this committed
 			// stop must reassert `stopped`, not skip because the old marker remains.
 			if (onCommit || (await readStoppedHistoryState(cwd, sessionId)) !== "stopped") {
-				await writeStoppedHistoryFence(cwd, sessionId);
+				await writeStoppedHistoryFence(cwd, sessionId, confirmation.eventId);
 			}
 		} catch (error) {
 			logger.warn("Failed to persist stopped-history fence", { error: String(error) });
@@ -329,10 +337,13 @@ export async function cancelUltragoalRun(
 		// a retryable cleanup failure; it must not skip accounting or conceal abort.
 		const writeSecondaryMarker = async (file: string) => {
 			try {
-				await writeJsonAtomic(file, await createInlineGoalCancellationMarkerAtFile(cwd, sessionId, file), {
-					cwd,
-					durable: true,
-				});
+				await writeJsonAtomic(
+					file,
+					await createInlineGoalCancellationMarkerAtFile(cwd, sessionId, file, {
+						eventId: confirmation.eventId,
+					}),
+					{ cwd, durable: true },
+				);
 			} catch (error) {
 				logger.warn("Failed to persist goal-scoped cancellation marker", { error: String(error) });
 				cleanupFailures.push(error);

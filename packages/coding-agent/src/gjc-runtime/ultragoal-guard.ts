@@ -672,6 +672,39 @@ export async function verifyUltragoalDurableCompletionState(input: {
 	};
 }
 
+const INLINE_CANCELLATION_MARKER_FILE = /^inline-cancellation-[0-9a-f]{64}\.json$/;
+
+/**
+ * A force-dropped ordinary goal may leave cancellation markers and a human_cancelled
+ * ledger row in this session's Ultragoal directory even though the session never had
+ * an Ultragoal plan. That stop-only evidence is not an incomplete durable plan.
+ */
+async function isStopOnlyUltragoalEvidence(cwd: string, sessionId: string, dir: string): Promise<boolean> {
+	let entries: string[];
+	try {
+		entries = await fs.readdir(dir);
+	} catch {
+		return false;
+	}
+	for (const name of entries) {
+		if (
+			name === "human-cancellation.json" ||
+			name === "stopped-history.json" ||
+			name === "publication-generation.json" ||
+			name === "ledger.jsonl" ||
+			INLINE_CANCELLATION_MARKER_FILE.test(name)
+		)
+			continue;
+		return false;
+	}
+	try {
+		const ledger = await readUltragoalLedger(cwd, sessionId);
+		return ledger.every(entry => entry.event === "human_cancelled");
+	} catch {
+		return false;
+	}
+}
+
 export async function isUltragoalAskBlocked(
 	cwd: string,
 	options: { sessionId?: string | null } = {},
@@ -746,6 +779,14 @@ export async function isUltragoalAskBlocked(
 		});
 	}
 	if (!plan) {
+		if (await isStopOnlyUltragoalEvidence(cwd, sessionId, paths.dir)) {
+			return inactiveAskDiagnostic({
+				reason: "Durable .gjc/ultragoal state contains only cancelled ordinary-goal stop evidence.",
+				source: "absent",
+				goalsPath: paths.goalsPath,
+				ledgerPath: paths.ledgerPath,
+			});
+		}
 		// goals.json absent or empty while the state dir exists is an inconsistent
 		// durable state, not a clean "no run". Fail closed so the pause guard (which
 		// relies on this `durable_state_unreadable` signal) keeps blocking give-ups.
@@ -1117,6 +1158,7 @@ export async function assertUltragoalDropAllowed(input: {
 		);
 	}
 	if (!plan) {
+		if (await isStopOnlyUltragoalEvidence(input.cwd, sessionId, paths.dir)) return;
 		throw new Error(
 			`Unable to classify Ultragoal drop: durable state exists but goals.json is missing or empty.\n${ULTRAGOAL_HUMAN_STOP_GUIDANCE}`,
 		);
