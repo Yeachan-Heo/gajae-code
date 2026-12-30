@@ -309,6 +309,12 @@ describe("tmux host history mapping", () => {
 		const clipped = __clipUncommittedLaneRowForTest(frame[0]!, 40, 40, mapped.prefix!);
 		expect(clipped).toBe("rd title ─┐");
 	});
+
+	it("clips raw lane prefixes that retain box-drawing characters", () => {
+		expect(__clipUncommittedLaneRowForTest("ab─cdef", 40, 40, "ab─")).toBe("cdef");
+		expect(__clipUncommittedLaneRowForTest("┌─ Bash card title ─┐", 40, 40, "┌─Bashca")).toBe("rd title ─┐");
+		expect(__clipUncommittedLaneRowForTest("│abcdef│", 40, 40, "│ab")).toBe("cdef│");
+	});
 });
 
 describe("tmux resize history accounting", () => {

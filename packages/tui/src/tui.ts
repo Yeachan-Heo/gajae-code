@@ -1752,26 +1752,47 @@ function laneText(line: string, width: number): string {
 		.replace(/^([┌├└])─+(.*?)─*([┐┤┘])$/u, "$1$2$3");
 }
 
-// Preserve physical blank rows in both exact and interrupted matches.
-// laneText removes whitespace, so this cannot collide with a wrapped fragment.
-function boundaryText(line: string, width: number): string {
-	return laneText(line, width) || "\n";
-}
-
 // Match mapped prefixes against the same whitespace-free, box-free content
 // representation that mapHostHistoryToFrame uses.
 function laneContentText(line: string, width: number): string {
 	return laneText(line, width).replace(/[\u2500-\u257F]+/g, "");
 }
 
+// Normalize any stored lane prefix, including raw prefixes produced from a
+// physical split or handoff, to that same box-free content representation.
+function lanePrefixText(prefix: string): string {
+	return prefix.replace(/[\u2500-\u257F]+/g, "").replace(/[ \t]+/g, "");
+}
+
+// Preserve physical blank rows in both exact and interrupted matches.
+// laneContentText removes whitespace, so this cannot collide with a wrapped fragment.
+function boundaryText(line: string, width: number): string {
+	return laneContentText(line, width) || "\n";
+}
+
 function clipUncommittedLaneRow(line: string, width: number, laneWidth: number, prefix: string): string {
-	if (!laneContentText(line, laneWidth).startsWith(prefix)) return line;
+	const contentPrefix = lanePrefixText(prefix);
+	if (!laneContentText(line, laneWidth).startsWith(contentPrefix)) return line;
 	const plain = Bun.stripANSI(sliceByColumn(line, 0, laneWidth, false));
-	let end = /^\s*│.*│\s*$/u.test(plain) ? plain.indexOf("│") + 1 : 0;
-	let remaining = prefix.length;
+	let end = 0;
+	let remaining = contentPrefix.length;
 	while (remaining && end < plain.length) {
 		const char = plain[end++];
 		if (!/\s/.test(char) && !/[\u2500-\u257F]/.test(char)) remaining--;
+	}
+	// A raw prefix from a physical column split can end on box drawing; consume
+	// those trailing edges too instead of leaving an already-archived glyph.
+	let trailingBoxes = prefix.match(/[\u2500-\u257F]+$/u)?.[0].length ?? 0;
+	while (trailingBoxes > 0 && end < plain.length) {
+		const char = plain[end]!;
+		if (/[\u2500-\u257F]/.test(char)) {
+			end++;
+			trailingBoxes--;
+		} else if (/\s/.test(char)) {
+			end++;
+		} else {
+			break;
+		}
 	}
 	return sliceByColumn(line, visibleWidth(plain.slice(0, end)), width, false);
 }
@@ -1821,11 +1842,12 @@ function mapLaneHistory(
 	fragment = "",
 	previousPreviewStart = previous.top,
 ): { row: number; prefix?: string; complete: boolean } {
+	const fragmentText = lanePrefixText(fragment);
 	const committed =
 		previous.rows
 			.slice(previous.offset, previous.top)
 			.map(line => boundaryText(line, previous.width))
-			.join("") + fragment;
+			.join("") + fragmentText;
 	let matched = 0;
 	let row = current.offset;
 	while (row < current.top && matched < committed.length) {
@@ -1833,7 +1855,7 @@ function mapLaneHistory(
 		if (!committed.startsWith(text, matched)) {
 			const rest = committed.slice(matched);
 			if (text.startsWith(rest)) return { row, prefix: rest, complete: true };
-			return { ...matchLaneBoundary(previous, current, row, fragment, previousPreviewStart), complete: false };
+			return { ...matchLaneBoundary(previous, current, row, fragmentText, previousPreviewStart), complete: false };
 		}
 		matched += text.length;
 		row++;
