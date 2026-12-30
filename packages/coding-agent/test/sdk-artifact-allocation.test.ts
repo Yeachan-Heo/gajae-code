@@ -20,9 +20,11 @@ import { attachExactMcpControls, getExactMcpControls } from "../src/runtime-mcp/
 import { reconciliationStorePath } from "../src/sdk/bus/reconciliation-store";
 import * as sdkRuntime from "../src/sdk/host/session-runtime";
 import { ArtifactManager } from "../src/session/artifacts";
+import type { HostSessionStorage } from "../src/session/host-session-storage";
 import { BUILTIN_TOOL_DESCRIPTORS, LazyAgentTool, type ToolSession } from "../src/tools";
 import * as bashUrls from "../src/tools/bash-skill-urls";
 import * as scrapers from "../src/web/scrapers/types";
+import { createSessionStorage } from "./fixtures/host-session-storage-module";
 import { withFixtureBrokerEnvironment } from "./helpers/fixture-broker-cleanup";
 
 type ArtifactAllocation = { id?: string; path?: string };
@@ -35,6 +37,7 @@ async function createFixture(
 		"extensions" | "toolNames" | "notificationHostModeSupported" | "parentTaskPrefix" | "inheritedAsyncJobManager"
 	> & {
 		asyncJobs?: boolean;
+		hostStorage?: HostSessionStorage;
 	} = {},
 ) {
 	const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `pi-sdk-artifact-allocation-${Snowflake.next()}-`));
@@ -45,8 +48,16 @@ async function createFixture(
 		destinationKind === "memory"
 			? SessionManager.inMemory(cwd)
 			: destinationKind === "managed"
-				? SessionManager.create(cwd, SessionManager.managedDestination(cwd, tempDir))
-				: SessionManager.create(cwd, SessionManager.explicitDestination(path.join(tempDir, "sessions")));
+				? SessionManager.create(
+						cwd,
+						SessionManager.managedDestination(cwd, tempDir, options.hostStorage),
+						options.hostStorage,
+					)
+				: SessionManager.create(
+						cwd,
+						SessionManager.explicitDestination(path.join(tempDir, "sessions")),
+						options.hostStorage,
+					);
 	const { session } = await createAgentSession({
 		cwd,
 		agentDir: tempDir,
@@ -1628,4 +1639,36 @@ describe("SDK output artifact allocation", () => {
 			}
 		});
 	}, 30_000);
+
+	it("keeps the host-store cold fork custody guard against a same-name local file", async () => {
+		const hostStorage = createSessionStorage();
+		const { session, sessionManager: original } = await createFixture("explicit", { hostStorage });
+		try {
+			await enableColdRetirement(session);
+			expect(original.getHostSessionStorage()).toBe(hostStorage);
+			const sessionFile = original.getSessionFile();
+			if (!sessionFile) throw new Error("Expected a host-store transcript path");
+			const hostTranscript = hostStorage.readTextSync(sessionFile);
+			if (!hostTranscript.includes("retained fork tail")) throw new Error("Expected the host transcript tail");
+			const localDecoy = hostTranscript.replace("retained fork tail", "local decoy tail");
+			const sessionDir = path.dirname(sessionFile);
+			fs.mkdirSync(sessionDir, { recursive: true });
+			fs.writeFileSync(sessionFile, localDecoy, "utf8");
+			const forkFrom = vi.spyOn(SessionManager, "forkFrom");
+
+			await expect(session.fork()).rejects.toThrow(
+				"A host-supplied session store supports create and resume, not fork.",
+			);
+
+			expect(forkFrom).not.toHaveBeenCalled();
+			expect(session.sessionManager).toBe(original);
+			expect(fs.readFileSync(sessionFile, "utf8")).toBe(localDecoy);
+			expect(fs.readdirSync(sessionDir).filter(name => name.endsWith(".jsonl"))).toEqual([
+				path.basename(sessionFile),
+			]);
+			expect(hostStorage.readTextSync(sessionFile)).toContain("retained fork tail");
+		} finally {
+			await session.dispose();
+		}
+	});
 });

@@ -29419,6 +29419,11 @@ export class AgentSession {
 				this.sessionManager.getSessionMemoryStats().coldRetirementActive && previousSessionFile !== undefined;
 			if (boundedColdForkEligible) {
 				const previousManager = this.sessionManager;
+				if (previousManager.getHostSessionStorage() !== undefined) {
+					// The cold successor cannot inherit the host-supplied store, so refuse before a
+					// FileSessionStorage candidate could let a same-name local transcript take authority.
+					throw new Error("A host-supplied session store supports create and resume, not fork.");
+				}
 				const forkedManager = await SessionManager.forkFrom(
 					previousSessionFile,
 					previousManager.getCwd(),
