@@ -3,11 +3,13 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { lcgUnit } from "../../utils/test/helpers/prng";
 import { Broker } from "../src/sdk/broker/broker";
+import { readAcpParentBootstrap } from "../src/sdk/broker/discovery";
 import {
 	lifecycleSessionEnv,
 	lifecycleSessionHostBaseEnv,
 	setLifecycleCommandResolverForTest,
 } from "../src/sdk/broker/lifecycle";
+import { SdkClient } from "../src/sdk/client";
 
 function randomInt(random: () => number, max: number): number {
 	return Math.floor(random() * max);
@@ -237,6 +239,76 @@ process.exit(1);`,
 			setLifecycleCommandResolverForTest(broker, undefined);
 			await broker.stop();
 			delete process.env.SESSION_ENV_INHERITED;
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	test("#given a broker-issued ACP capability #then session.create launches with ACP parent provenance and rejects caller fields", async () => {
+		const root = await tempRoot("acp-parent-capability");
+		const agentDir = path.join(root, "agent");
+		const fixture = path.join(root, "acp-parent-probe.ts");
+		const lifecycleModule = JSON.stringify(path.resolve(import.meta.dir, "../src/sdk/broker/lifecycle.ts"));
+		const broker = new Broker({ agentDir });
+		let acpClient: SdkClient | undefined;
+		let plainClient: SdkClient | undefined;
+		try {
+			await fs.writeFile(
+				fixture,
+				`import * as fs from "node:fs/promises";
+import { writeSessionLifecycleFailure } from ${lifecycleModule};
+const request = JSON.parse(process.env.GJC_SDK_LIFECYCLE_REQUEST!);
+await fs.writeFile(${JSON.stringify(path.join(root, "observed.json"))}, JSON.stringify({
+  parentSurface: request.parentSurface ?? null,
+  hasCapabilityField: Object.hasOwn(request, "acpParentCapability"),
+}));
+await writeSessionLifecycleFailure(request.stateRoot, request.sessionId, request.effectMarker, { phase: "startup", reason: "failed", message: "acp parent probe done" }, { endpointGeneration: null, fenced: false, runtimeRemoved: true, hostStopped: false, brokerRegistrationReleased: true });
+process.exit(1);`,
+			);
+			setLifecycleCommandResolverForTest(broker, () => ({ file: process.execPath, args: ["run", fixture] }));
+			const discovery = await broker.start();
+			const acpBootstrapToken = await readAcpParentBootstrap(agentDir);
+			expect(typeof acpBootstrapToken).toBe("string");
+			plainClient = await SdkClient.connect(discovery.url, discovery.token, { reconnectAttempts: 0 });
+			acpClient = await SdkClient.connect(discovery.url, discovery.token, {
+				reconnectAttempts: 0,
+				acpParentEnrollment: true,
+				acpBootstrapToken: acpBootstrapToken!,
+			});
+			expect(acpClient.acpParentCapability).toEqual(expect.any(String));
+			expect(plainClient.acpParentCapability).toBeUndefined();
+
+			await expect(
+				plainClient.global(
+					"session.create",
+					{ cwd: root, parentSurface: "acp" },
+					{ idempotencyKey: "caller-parent-surface" },
+				),
+			).rejects.toMatchObject({ code: "invalid_input" });
+			await expect(
+				plainClient.global(
+					"session.create",
+					{ cwd: root, acpParentCapability: "forged-capability" },
+					{ idempotencyKey: "forged-acp-capability" },
+				),
+			).rejects.toMatchObject({ code: "not_owned" });
+			await expect(
+				acpClient.global(
+					"session.create",
+					{
+						cwd: root,
+						readinessTimeoutMs: 10_000,
+						acpParentCapability: acpClient.acpParentCapability,
+					},
+					{ idempotencyKey: "acp-parent-launch" },
+				),
+			).rejects.toMatchObject({ code: expect.stringMatching(/spawn_failed|terminal_uncertain/) });
+			const observed = JSON.parse(await fs.readFile(path.join(root, "observed.json"), "utf8"));
+			expect(observed).toEqual({ parentSurface: "acp", hasCapabilityField: false });
+		} finally {
+			await acpClient?.close();
+			await plainClient?.close();
+			setLifecycleCommandResolverForTest(broker, undefined);
+			await broker.stop();
 			await fs.rm(root, { recursive: true, force: true });
 		}
 	}, 30_000);
