@@ -1245,7 +1245,9 @@ function Get-RecoveryAgentDir {
 }
 
 # v0.24.1 reports configured:false/not_configured without inspecting daemon
-# owner state, so absence of that state is the only retirement proof available.
+# owner state. Accept absent state or a strict stoppedAt tombstone once the
+# provider's lock, ownership, and owner markers are absent; an empty Telegram
+# owner-registry directory is tolerated. Every other shape stays fail-closed.
 function Test-DaemonOwnerStateAbsent {
     param(
         [string]$Kind
@@ -1254,25 +1256,28 @@ function Test-DaemonOwnerStateAbsent {
         $agentDir = Get-RecoveryAgentDir
         if ($Kind -eq "telegram") {
             $dir = Join-Path $agentDir "notifications"
-            $paths = @(
+            $hardPaths = @(
                 (Join-Path $dir "telegram-daemon.lock"),
-                (Join-Path $dir "telegram-daemon.state.json"),
-                (Join-Path $dir "telegram-daemon.ownership"),
-                (Join-Path $dir "telegram-daemon-owners")
+                (Join-Path $dir "telegram-daemon.ownership")
             )
+            $ownersDir = Join-Path $dir "telegram-daemon-owners"
+            $statePath = Join-Path $dir "telegram-daemon.state.json"
         } elseif ($Kind -eq "discord" -or $Kind -eq "slack") {
             $dir = Join-Path (Join-Path (Join-Path $agentDir "sdk") "daemons") $Kind
-            $paths = @(
-                (Join-Path $dir "owner.lock"),
-                (Join-Path $dir "state.json")
+            $hardPaths = @(
+                (Join-Path $dir "owner.lock")
             )
+            $ownersDir = $null
+            $statePath = Join-Path $dir "state.json"
         } else {
             return $false
         }
-        foreach ($path in $paths) {
-            if (Test-Path -LiteralPath $path -ErrorAction Stop) { return $false }
-            if ([System.IO.File]::Exists($path) -or [System.IO.Directory]::Exists($path)) { return $false }
-            $check = Split-Path -Parent $path
+
+        $pathAbsent = {
+            param([string]$Path)
+            if (Test-Path -LiteralPath $Path -ErrorAction Stop) { return $false }
+            if ([System.IO.File]::Exists($Path) -or [System.IO.Directory]::Exists($Path)) { return $false }
+            $check = Split-Path -Parent $Path
             while ($check) {
                 if (Test-Path -LiteralPath $check -ErrorAction Stop) {
                     $item = Get-Item -LiteralPath $check -Force -ErrorAction Stop
@@ -1282,6 +1287,43 @@ function Test-DaemonOwnerStateAbsent {
                 if (-not $parent -or $parent -eq $check) { break }
                 $check = $parent
             }
+            return $true
+        }
+
+        foreach ($path in $hardPaths) {
+            if (-not (& $pathAbsent $path)) { return $false }
+        }
+
+        if ($ownersDir) {
+            if (Test-Path -LiteralPath $ownersDir -ErrorAction Stop) {
+                $ownersItem = Get-Item -LiteralPath $ownersDir -Force -ErrorAction Stop
+                if ($ownersItem -isnot [System.IO.DirectoryInfo]) { return $false }
+                if ([bool]($ownersItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -or $ownersItem.LinkType) { return $false }
+                $entries = @(Get-ChildItem -LiteralPath $ownersDir -Force -ErrorAction Stop)
+                if ($entries.Count -ne 0) { return $false }
+            } elseif (-not (& $pathAbsent $ownersDir)) {
+                return $false
+            }
+        }
+
+        if (Test-Path -LiteralPath $statePath -ErrorAction Stop) {
+            $stateItem = Get-Item -LiteralPath $statePath -Force -ErrorAction Stop
+            if ($stateItem -isnot [System.IO.FileInfo]) { return $false }
+            if ([bool]($stateItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -or $stateItem.LinkType) { return $false }
+        } else {
+            return (& $pathAbsent $statePath)
+        }
+
+        # Every state file gjc writes is one flat JSON object. Accept only that
+        # exact shape; nested, escaped, repeated or unknown syntax is refused.
+        $raw = [string](Get-Content -LiteralPath $statePath -Raw -ErrorAction Stop)
+        $pair = '\s*"[A-Za-z]+"\s*:\s*("[^"\\\x00-\x1f]*"|[0-9]+|true|false)\s*'
+        if ($raw -cnotmatch "\A\s*\{$pair(,$pair)*\}\s*\z") { return $false }
+        $fields = @{ stoppedAt = '[1-9][0-9]*'; version = '1'; pid = '[1-9][0-9]*'; ownerId = '"[^"]+"' }
+        foreach ($field in $fields.Keys) {
+            $key = '"' + $field + '"\s*:'
+            if ([regex]::Matches($raw, $key).Count -ne 1) { return $false }
+            if ($raw -cnotmatch ($key + '\s*' + $fields[$field] + '\s*[,}]')) { return $false }
         }
         return $true
     } catch {

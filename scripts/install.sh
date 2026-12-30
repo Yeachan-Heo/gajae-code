@@ -1197,28 +1197,41 @@ normalize_absolute_path() {
     }'
 }
 
-# Lexically normalize a config directory name under home the way path.join
-# does; an escaping `..` falls back to the next source or the default.
+# Match the CLI sanitizer: path.normalize then any ".." segment split on
+# either separator falls back to the next source or the default. The accepted
+# name is returned unnormalized; path.join normalization happens when the
+# home-relative agent directory is assembled.
 sanitize_config_name() {
     raw="$1"
     trimmed=$(printf '%s' "$raw" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
     [ -n "$trimmed" ] || return 1
-    normalized=$(printf '%s' "$trimmed" | awk '
-    { n = split($0, parts, "/"); depth = 0; escape = 0
+    accepted=$(printf '%s' "$trimmed" | awk '
+    {
+      rooted = (substr($0, 1, 1) == "/")
+      n = split($0, parts, "/"); depth = 0; escape = 0
       for (i = 1; i <= n; i++) {
         seg = parts[i]
         if (seg == "" || seg == ".") continue
-        if (seg == "..") { if (depth == 0) { escape = 1; break } depth--; continue }
+        if (seg == "..") {
+          if (depth > 0) { depth--; continue }
+          if (rooted) continue
+          escape = 1; break
+        }
         stack[++depth] = seg
       }
       if (escape) { print "__ESCAPE__"; exit }
-      out = ""
-      for (j = 1; j <= depth; j++) out = (out == "" ? stack[j] : out "/" stack[j])
-      print out
+      normalized = ""
+      for (j = 1; j <= depth; j++) normalized = (normalized == "" ? stack[j] : normalized "/" stack[j])
+      if (rooted) normalized = "/" normalized
+      if (normalized == "") normalized = "."
+      m = split(normalized, check, /[\\/]/)
+      for (j = 1; j <= m; j++) {
+        if (check[j] == "..") { print "__ESCAPE__"; exit }
+      }
+      print "__ACCEPTED__"
     }')
-    if [ "$normalized" = "__ESCAPE__" ]; then return 1; fi
-    if [ -z "$normalized" ]; then normalized="."; fi
-    printf '%s' "$normalized"
+    if [ "$accepted" != "__ACCEPTED__" ]; then return 1; fi
+    printf '%s' "$trimmed"
 }
 
 account_home_dir() {
@@ -1287,11 +1300,8 @@ recovery_agent_dir() {
 # Absence must also be provable: an unsearchable or non-directory path on the way
 # to owner state cannot be reported as "no state". Listing is not needed, so a
 # search-only parent such as a 0711 /home is fine.
-daemon_state_path_is_absent() {
+daemon_state_parent_paths_searchable() {
     state_path="$1"
-    if [ -e "$state_path" ] || [ -L "$state_path" ]; then
-        return 1
-    fi
     check_dir=$(dirname "$state_path")
     while [ "$check_dir" != "/" ] && [ "$check_dir" != "." ]; do
         if [ -e "$check_dir" ] || [ -L "$check_dir" ]; then
@@ -1306,27 +1316,80 @@ daemon_state_path_is_absent() {
     return 0
 }
 
+daemon_state_path_is_absent() {
+    state_path="$1"
+    if [ -e "$state_path" ] || [ -L "$state_path" ]; then
+        return 1
+    fi
+    daemon_state_parent_paths_searchable "$state_path"
+}
+
+daemon_owner_registry_is_absent_or_empty() {
+    owners_path="$1"
+    if [ -L "$owners_path" ]; then
+        return 1
+    fi
+    if [ ! -e "$owners_path" ]; then
+        daemon_state_path_is_absent "$owners_path" || return 1
+        return 0
+    fi
+    if [ ! -d "$owners_path" ] || [ ! -r "$owners_path" ] || [ ! -x "$owners_path" ]; then
+        return 1
+    fi
+    entries=$(ls -A "$owners_path" 2>/dev/null) || return 1
+    [ -z "$entries" ] || return 1
+    return 0
+}
+
+# A clean v0.24.1 stop keeps the state file and adds stoppedAt. Every state file
+# gjc writes is one flat JSON object, so accept only that exact shape: nested,
+# escaped, repeated or unknown syntax is refused rather than interpreted.
+daemon_state_tombstone_is_valid() {
+    ws='[[:space:]]*'
+    pair="${ws}\"[A-Za-z]+\"${ws}:${ws}(\"[^\"\\\\[:cntrl:]]*\"|[0-9]+|true|false)${ws}"
+    state_json=$(tr '\000\r\n\t' '\001   ' < "$1") || return 1
+    printf '%s\n' "$state_json" | grep -Eq "^${ws}[{]${pair}(,${pair})*[}]${ws}\$" || return 1
+    for field in 'stoppedAt:[1-9][0-9]*' 'version:1' 'pid:[1-9][0-9]*' 'ownerId:"[^"]+"'; do
+        key="\"${field%%:*}\"${ws}:"
+        [ "$(printf '%s\n' "$state_json" | grep -Eo "$key" | wc -l)" -eq 1 ] || return 1
+        printf '%s\n' "$state_json" | grep -Eq "${key}${ws}${field#*:}${ws}[,}]" || return 1
+    done
+}
+
+daemon_state_absent_or_stopped() {
+    state_path="$1"
+    if [ -L "$state_path" ]; then
+        return 1
+    fi
+    if [ ! -e "$state_path" ]; then
+        daemon_state_path_is_absent "$state_path" || return 1
+        return 0
+    fi
+    if [ ! -f "$state_path" ] || [ ! -r "$state_path" ]; then
+        return 1
+    fi
+    daemon_state_parent_paths_searchable "$state_path" || return 1
+    daemon_state_tombstone_is_valid "$state_path" || return 1
+    return 0
+}
+
 # v0.24.1 reports configured:false/not_configured without inspecting daemon
-# owner state, so absence of that state is the only retirement proof available.
+# owner state, so proven retirement is the only proof available: either the
+# ownership artifacts are absent, or the canonical stopped tombstone exists
+# while lock, ownership, and owner markers are all absent.
 daemon_owner_state_absent_for_kind() {
     state_kind="$1"
     agent_dir=$(recovery_agent_dir) || return 1
     case "$state_kind" in
         telegram)
-            for state_path in \
-                "$agent_dir/notifications/telegram-daemon.lock" \
-                "$agent_dir/notifications/telegram-daemon.state.json" \
-                "$agent_dir/notifications/telegram-daemon.ownership" \
-                "$agent_dir/notifications/telegram-daemon-owners"; do
-                daemon_state_path_is_absent "$state_path" || return 1
-            done
+            daemon_state_path_is_absent "$agent_dir/notifications/telegram-daemon.lock" || return 1
+            daemon_state_path_is_absent "$agent_dir/notifications/telegram-daemon.ownership" || return 1
+            daemon_owner_registry_is_absent_or_empty "$agent_dir/notifications/telegram-daemon-owners" || return 1
+            daemon_state_absent_or_stopped "$agent_dir/notifications/telegram-daemon.state.json" || return 1
             ;;
         discord|slack)
-            for state_path in \
-                "$agent_dir/sdk/daemons/$state_kind/owner.lock" \
-                "$agent_dir/sdk/daemons/$state_kind/state.json"; do
-                daemon_state_path_is_absent "$state_path" || return 1
-            done
+            daemon_state_path_is_absent "$agent_dir/sdk/daemons/$state_kind/owner.lock" || return 1
+            daemon_state_absent_or_stopped "$agent_dir/sdk/daemons/$state_kind/state.json" || return 1
             ;;
         *) return 1 ;;
     esac

@@ -169,6 +169,61 @@ function legacyCandidateScript(options: {
 	].join("\n");
 }
 
+function stoppedTelegramState(overrides: Record<string, unknown> = {}) {
+	return {
+		pid: 4242,
+		incarnation: "linux:123456",
+		ownerId: "owner-a",
+		acquisitionId: "owner-a",
+		ownershipPhase: "ready",
+		tokenFingerprint: "fingerprint",
+		chatId: "42",
+		startedAt: 1_000,
+		heartbeatAt: 1_500,
+		stoppedAt: 2_000,
+		stopCause: "stop",
+		version: 1,
+		generation: 248,
+		servingEpoch: 88,
+		...overrides,
+	};
+}
+
+function stoppedChatState(kind: "discord" | "slack", overrides: Record<string, unknown> = {}) {
+	return {
+		version: 1,
+		kind,
+		pid: 4242,
+		ownerId: "owner-a",
+		identity: "old-identity",
+		incarnation: "linux:123456",
+		startedAt: 1_000,
+		heartbeatAt: 1_500,
+		transportHealthy: false,
+		generation: kind === "discord" ? 97 : 104,
+		stoppedAt: 2_000,
+		...overrides,
+	};
+}
+
+function unconfiguredStopJson(): string {
+	return daemonMixedErrorEnvelope([
+		daemonResult("telegram", false, false, "not_configured", "not_configured"),
+		daemonResult("discord", false, false, "not_configured", "not_configured"),
+		daemonResult("slack", false, false, "not_configured", "not_configured"),
+	]);
+}
+
+function writeLegacyStopInstallFixture(stopJson = unconfiguredStopJson()): void {
+	const payload = legacyCandidateScript({ version: VERSION, logPrefix: "new:", stopJson });
+	writeCurlShim(sandbox.shimDir, {
+		assets: {
+			[hostBinaryName()]: payload,
+			"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+		},
+	});
+}
+
 function daemonMixedErrorEnvelope(
 	partialResults: Array<Record<string, unknown>>,
 	errorCode = "daemon_mixed",
@@ -1455,6 +1510,278 @@ exec "${realMv}" "$@"
 		expect(result.exitCode).not.toBe(0);
 		expect(result.stderr + result.stdout).toContain("pre-update daemon retirement failed");
 		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
+	});
+
+	test("legacy pre-publish stop resolves the CLI agent directory for a backslash-delimited config name", async () => {
+		writeLegacyStopInstallFixture();
+
+		const result = await runInstaller(["--binary"], { GJC_CONFIG_DIR: "foo\\..\\bar" });
+		expect(result.exitCode).toBe(0);
+		const intentPath = path.join(
+			sandbox.root,
+			".gjc",
+			"agent",
+			"notifications",
+			"notification-recovery-intent.json",
+		);
+		expect(fs.existsSync(intentPath)).toBe(true);
+		expect(
+			fs.existsSync(
+				path.join(
+					sandbox.root,
+					"foo\\..\\bar",
+					"agent",
+					"notifications",
+					"notification-recovery-intent.json",
+				),
+			),
+		).toBe(false);
+	});
+
+	test("legacy pre-publish stop refuses daemon owner state under the CLI-selected directory for a backslash-delimited config name", async () => {
+		writeLegacyStopInstallFixture();
+		const statePath = path.join(
+			sandbox.root,
+			".gjc",
+			"agent",
+			"notifications",
+			"telegram-daemon.state.json",
+		);
+		fs.mkdirSync(path.dirname(statePath), { recursive: true });
+		fs.writeFileSync(statePath, JSON.stringify(stoppedTelegramState({ stoppedAt: undefined })));
+
+		const result = await runInstaller(["--binary"], { GJC_CONFIG_DIR: "foo\\..\\bar" });
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain("pre-update daemon retirement failed");
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
+	});
+
+	test("legacy pre-publish stop falls back past a backslash-delimited GJC config name to PI_CONFIG_DIR", async () => {
+		writeLegacyStopInstallFixture();
+		const statePath = path.join(
+			sandbox.root,
+			"custom",
+			"agent",
+			"notifications",
+			"telegram-daemon.state.json",
+		);
+		fs.mkdirSync(path.dirname(statePath), { recursive: true });
+		fs.writeFileSync(statePath, JSON.stringify(stoppedTelegramState({ stoppedAt: undefined })));
+
+		const result = await runInstaller(["--binary"], {
+			GJC_CONFIG_DIR: "foo\\..\\bar",
+			PI_CONFIG_DIR: "custom",
+		});
+		expect(result.exitCode).not.toBe(0);
+		expect(result.stderr + result.stdout).toContain("pre-update daemon retirement failed");
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
+	});
+
+	test("legacy pre-publish stop resolves rooted parent segments like path.join", async () => {
+		writeLegacyStopInstallFixture();
+		const nestedHome = path.join(sandbox.root, "home", "user");
+		fs.mkdirSync(nestedHome, { recursive: true });
+		const expectedParent = path.join(sandbox.root, "home");
+
+		const result = await runInstaller(["--binary"], {
+			HOME: nestedHome,
+			GJC_CONFIG_DIR: "/../cfg",
+		});
+		expect(result.exitCode).toBe(0);
+		expect(
+			fs.existsSync(
+				path.join(expectedParent, "cfg", "agent", "notifications", "notification-recovery-intent.json"),
+			),
+		).toBe(true);
+	});
+
+	test("legacy pre-publish stop accepts a cleanly stopped Telegram tombstone", async () => {
+		writeLegacyStopInstallFixture();
+		const statePath = path.join(
+			sandbox.root,
+			".gjc",
+			"agent",
+			"notifications",
+			"telegram-daemon.state.json",
+		);
+		fs.mkdirSync(path.dirname(statePath), { recursive: true });
+		fs.writeFileSync(statePath, `${JSON.stringify(stoppedTelegramState(), null, 2)}\n`);
+
+		const result = await runInstaller(["--binary"]);
+		expect(result.exitCode).toBe(0);
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(true);
+	});
+
+	test("legacy pre-publish stop tolerates an empty Telegram owner-registry directory", async () => {
+		writeLegacyStopInstallFixture();
+		const notificationsDir = path.join(sandbox.root, ".gjc", "agent", "notifications");
+		fs.mkdirSync(path.join(notificationsDir, "telegram-daemon-owners"), { recursive: true });
+		fs.writeFileSync(
+			path.join(notificationsDir, "telegram-daemon.state.json"),
+			`${JSON.stringify(stoppedTelegramState(), null, 2)}\n`,
+		);
+
+		const result = await runInstaller(["--binary"]);
+		expect(result.exitCode).toBe(0);
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(true);
+	});
+
+	test("legacy pre-publish stop accepts an empty Telegram owner-registry directory without state", async () => {
+		writeLegacyStopInstallFixture();
+		const ownersDir = path.join(sandbox.root, ".gjc", "agent", "notifications", "telegram-daemon-owners");
+		fs.mkdirSync(ownersDir, { recursive: true });
+
+		const result = await runInstaller(["--binary"]);
+		expect(result.exitCode).toBe(0);
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(true);
+	});
+
+	test("legacy pre-publish stop accepts cleanly stopped Discord and Slack tombstones", async () => {
+		writeLegacyStopInstallFixture();
+		const discordState = path.join(sandbox.root, ".gjc", "agent", "sdk", "daemons", "discord", "state.json");
+		fs.mkdirSync(path.dirname(discordState), { recursive: true });
+		fs.writeFileSync(discordState, `${JSON.stringify(stoppedChatState("discord"))}\n`);
+
+		const discord = await runInstaller(["--binary"]);
+		expect(discord.exitCode).toBe(0);
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(true);
+		fs.rmSync(path.join(sandbox.installDir, "gjc"));
+		fs.rmSync(discordState);
+
+		const slackState = path.join(sandbox.root, ".gjc", "agent", "sdk", "daemons", "slack", "state.json");
+		fs.mkdirSync(path.dirname(slackState), { recursive: true });
+		fs.writeFileSync(slackState, `${JSON.stringify(stoppedChatState("slack"))}\n`);
+
+		const slack = await runInstaller(["--binary"]);
+		expect(slack.exitCode).toBe(0);
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(true);
+	});
+
+	test("legacy pre-publish stop refuses Telegram tombstones with remaining ownership artifacts", async () => {
+		writeLegacyStopInstallFixture();
+		const notificationsDir = path.join(sandbox.root, ".gjc", "agent", "notifications");
+		fs.mkdirSync(notificationsDir, { recursive: true });
+		const statePath = path.join(notificationsDir, "telegram-daemon.state.json");
+		fs.writeFileSync(statePath, `${JSON.stringify(stoppedTelegramState(), null, 2)}\n`);
+
+		const artifacts = [
+			path.join(notificationsDir, "telegram-daemon.lock"),
+			path.join(notificationsDir, "telegram-daemon.ownership"),
+			path.join(notificationsDir, "telegram-daemon-owners", "old-owner.json"),
+		];
+		for (const artifact of artifacts) {
+			fs.mkdirSync(path.dirname(artifact), { recursive: true });
+			fs.writeFileSync(artifact, "{}\n");
+			try {
+				const result = await runInstaller(["--binary"]);
+				expect(result.exitCode).not.toBe(0);
+				expect(result.stderr + result.stdout).toContain("pre-update daemon retirement failed");
+				expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
+			} finally {
+				fs.rmSync(artifact, { force: true });
+			}
+		}
+		fs.rmSync(path.join(notificationsDir, "telegram-daemon-owners"), { recursive: true, force: true });
+
+		fs.mkdirSync(path.join(notificationsDir, "telegram-daemon-owners"), { recursive: true });
+		fs.writeFileSync(path.join(notificationsDir, "telegram-daemon-owners", ".hidden"), "x");
+		const hidden = await runInstaller(["--binary"]);
+		expect(hidden.exitCode).not.toBe(0);
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
+	});
+
+	test("legacy pre-publish stop refuses Discord and Slack tombstones with owner locks", async () => {
+		writeLegacyStopInstallFixture();
+		for (const kind of ["discord", "slack"] as const) {
+			const dir = path.join(sandbox.root, ".gjc", "agent", "sdk", "daemons", kind);
+			fs.mkdirSync(dir, { recursive: true });
+			fs.writeFileSync(path.join(dir, "state.json"), `${JSON.stringify(stoppedChatState(kind))}\n`);
+			fs.writeFileSync(path.join(dir, "owner.lock"), "{}\n");
+			const result = await runInstaller(["--binary"]);
+			expect(result.exitCode).not.toBe(0);
+			expect(result.stderr + result.stdout).toContain("pre-update daemon retirement failed");
+			expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("legacy pre-publish stop refuses malformed or partial stopped tombstones", async () => {
+		writeLegacyStopInstallFixture();
+		const statePath = path.join(
+			sandbox.root,
+			".gjc",
+			"agent",
+			"notifications",
+			"telegram-daemon.state.json",
+		);
+		fs.mkdirSync(path.dirname(statePath), { recursive: true });
+		const validJson = JSON.stringify(stoppedTelegramState(), null, 2);
+		const variants: Array<[string, string]> = [
+			["null stoppedAt", JSON.stringify(stoppedTelegramState({ stoppedAt: null }))],
+			["string stoppedAt", JSON.stringify(stoppedTelegramState({ stoppedAt: "2000" }))],
+			["boolean stoppedAt", JSON.stringify(stoppedTelegramState({ stoppedAt: true }))],
+			["object stoppedAt", JSON.stringify(stoppedTelegramState({ stoppedAt: { value: 2000 } }))],
+			["array stoppedAt", JSON.stringify(stoppedTelegramState({ stoppedAt: [2000] }))],
+			["negative stoppedAt", JSON.stringify(stoppedTelegramState({ stoppedAt: -1 }))],
+			["fractional stoppedAt", JSON.stringify(stoppedTelegramState({ stoppedAt: 1.5 }))],
+			[
+				"nested stoppedAt only",
+				JSON.stringify({
+					version: 1,
+					pid: 4242,
+					ownerId: "owner-a",
+					nested: { stoppedAt: 2000 },
+				}),
+			],
+			["missing ownerId", JSON.stringify(stoppedTelegramState({ ownerId: undefined }))],
+			["live state", JSON.stringify(stoppedTelegramState({ stoppedAt: undefined }))],
+			["truncated JSON", validJson.slice(0, -8)],
+			["trailing data", `${validJson} trailing`],
+			["top-level array", JSON.stringify([stoppedTelegramState()])],
+			[
+				"duplicate stoppedAt",
+				'{"version":1,"pid":4242,"ownerId":"owner-a","tokenFingerprint":"f","chatId":"42","startedAt":1,"heartbeatAt":1,"stoppedAt":2000,"stoppedAt":3000}',
+			],
+		];
+		for (const [label, content] of variants) {
+			fs.writeFileSync(statePath, content);
+			const result = await runInstaller(["--binary"]);
+			expect(result.exitCode, label).not.toBe(0);
+			expect(result.stderr + result.stdout, label).toContain("pre-update daemon retirement failed");
+			expect(fs.existsSync(path.join(sandbox.installDir, "gjc")), label).toBe(false);
+		}
+	});
+
+	test("legacy pre-publish stop refuses a symlinked or unreadable Telegram tombstone", async () => {
+		writeLegacyStopInstallFixture();
+		const notificationsDir = path.join(sandbox.root, ".gjc", "agent", "notifications");
+		fs.mkdirSync(notificationsDir, { recursive: true });
+		const targetPath = path.join(sandbox.root, "stopped-target.json");
+		fs.writeFileSync(targetPath, `${JSON.stringify(stoppedTelegramState(), null, 2)}\n`);
+		const statePath = path.join(notificationsDir, "telegram-daemon.state.json");
+		fs.symlinkSync(targetPath, statePath);
+		const symlinked = await runInstaller(["--binary"]);
+		expect(symlinked.exitCode).not.toBe(0);
+		expect(symlinked.stderr + symlinked.stdout).toContain("pre-update daemon retirement failed");
+		fs.rmSync(statePath, { force: true });
+
+		if (process.getuid?.() !== 0) {
+			fs.writeFileSync(statePath, `${JSON.stringify(stoppedTelegramState(), null, 2)}\n`);
+			fs.chmodSync(statePath, 0o000);
+			try {
+				const unreadable = await runInstaller(["--binary"]);
+				expect(unreadable.exitCode).not.toBe(0);
+				expect(unreadable.stderr + unreadable.stdout).toContain("pre-update daemon retirement failed");
+			} finally {
+				fs.chmodSync(statePath, 0o600);
+			}
+		}
+
+		const ownersTarget = path.join(sandbox.root, "empty-owners-target");
+		fs.mkdirSync(ownersTarget, { recursive: true });
+		fs.symlinkSync(ownersTarget, path.join(notificationsDir, "telegram-daemon-owners"));
+		const linkedOwners = await runInstaller(["--binary"]);
+		expect(linkedOwners.exitCode).not.toBe(0);
 	});
 
 	test("legacy pre-publish stop honors a custom agent dir when refusing daemon owner state", async () => {
