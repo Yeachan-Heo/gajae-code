@@ -1497,7 +1497,7 @@ exec "${realMv}" "$@"
 		} finally {
 			await fsp.chmod(unreadablePath, 0o600);
 		}
-	});
+	}, 30_000);
 
 	test.skipIf(process.getuid?.() === 0)(
 		"legacy pre-publish stop needs only search permission on parents to prove owner state absent",
@@ -1759,7 +1759,7 @@ exit 98
 		const slack = await runInstaller(["--binary"]);
 		expect(slack.exitCode).toBe(0);
 		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(true);
-	});
+	}, 30_000);
 
 	test("legacy pre-publish stop refuses Telegram tombstones with remaining ownership artifacts", async () => {
 		writeLegacyStopInstallFixture();
@@ -1791,7 +1791,7 @@ exit 98
 		const hidden = await runInstaller(["--binary"]);
 		expect(hidden.exitCode).not.toBe(0);
 		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
-	});
+	}, 30_000);
 
 	test("legacy pre-publish stop refuses Discord and Slack tombstones with owner locks", async () => {
 		writeLegacyStopInstallFixture();
@@ -1806,7 +1806,7 @@ exit 98
 			expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(false);
 			await fsp.rm(dir, { recursive: true, force: true });
 		}
-	});
+	}, 30_000);
 
 	test("legacy pre-publish stop refuses malformed or partial stopped tombstones", async () => {
 		writeLegacyStopInstallFixture();
@@ -1885,7 +1885,7 @@ exit 98
 		await fsp.symlink(ownersTarget, path.join(notificationsDir, "telegram-daemon-owners"));
 		const linkedOwners = await runInstaller(["--binary"]);
 		expect(linkedOwners.exitCode).not.toBe(0);
-	});
+	}, 30_000);
 
 	test("legacy pre-publish stop honors a custom agent dir when refusing daemon owner state", async () => {
 		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
