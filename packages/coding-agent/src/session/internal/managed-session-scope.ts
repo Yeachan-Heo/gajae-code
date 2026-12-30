@@ -2988,6 +2988,13 @@ function readManagedGcPreparedHeader(
  * Index immutable prepared records once per stable journal, including aliases.
  * No index entry confers authority to replay or delete a session. */
 export class ManagedGcArtifactJournal {
+	// One budget per disk collection, not per candidate or per lock. Even
+	// repeated invalidations by other writers cannot force unbounded rescans.
+	#remainingLookups = MANAGED_GC_INVENTORY_MAX_WORK_UNITS;
+	#reserveLookups(count: number): void {
+		if (count > this.#remainingLookups) managedGcJournalCapacity();
+		this.#remainingLookups -= count;
+	}
 	readonly #scopes = new Map<
 		string,
 		{
@@ -3034,6 +3041,7 @@ export class ManagedGcArtifactJournal {
 			const context = taskArtifactOwnerStorageContextForScope(scope);
 			const digest = scopeDigest(scope.platform, scope.canonicalCwd);
 			const paths = new Map<string, string | undefined>();
+			this.#reserveLookups(inventory.physicalEntryCount);
 			for (const [key, names] of groupManagedGcReceipts(inventory, operation)) {
 				const name = `${MANAGED_GC_RETIREMENT_PREFIX}${key}-prepared.json`;
 				const header = readManagedGcPreparedHeader(scope, store, operation, name, history);
@@ -3104,6 +3112,7 @@ export class ManagedGcArtifactJournal {
 	): void {
 		// Parent mutations can change live aliases, not the immutable journal.
 		const aliases = new Set<string>();
+		this.#reserveLookups(index.paths.size);
 		for (const [pathname, retiredRoot] of index.paths) {
 			const live = fs.lstatSync(pathname, { bigint: true, throwIfNoEntry: false });
 			if (!live) continue;
@@ -3126,8 +3135,9 @@ export class ManagedGcArtifactJournal {
 		transcriptPath: string,
 		store: ManagedSessionDescendantStore,
 		lock: ManagedStorageLock,
+		journal = new ManagedGcArtifactJournal(),
 	): boolean {
-		return new ManagedGcArtifactJournal().#protected(scope, transcriptPath, store, { kind: "leased-journal", lock });
+		return journal.#protected(scope, transcriptPath, store, { kind: "leased-journal", lock });
 	}
 
 	isProtected(scope: ManagedScope, transcriptPath: string): boolean {
@@ -4374,8 +4384,9 @@ export async function publishManagedGcSessionRetirementReceipt(
 	scope: ManagedScope,
 	receipt: ManagedGcSessionRetirementReceipt,
 	removal?: LegacyArtifactGcFence,
+	journal?: ManagedGcArtifactJournal,
 ): Promise<ManagedGcSessionRetirementReceipt> {
-	return publishRetirementState(scope, receipt, "disk-gc", removal);
+	return publishRetirementState(scope, receipt, "disk-gc", removal, journal);
 }
 
 async function publishRetirementState(
@@ -4383,6 +4394,7 @@ async function publishRetirementState(
 	receipt: ManagedGcSessionRetirementReceipt,
 	producer: "disk-gc" | "managed-delete",
 	removal?: LegacyArtifactGcFence,
+	journal?: ManagedGcArtifactJournal,
 ): Promise<ManagedGcSessionRetirementReceipt> {
 	validateManagedGcTranscriptPath(scope, receipt.transcriptPath);
 	return withManagedGcRetirementJournal(scope, receipt.transcriptPath, (trusted, store, lock) => {
@@ -4402,7 +4414,7 @@ async function publishRetirementState(
 			assertManagedGcTranscriptUnchangedOrAbsent(scope, target, false);
 			// A differently spelled transcript can share this inode but hash to
 			// another journal. Never publish two detach plans for one target.
-			if (ManagedGcArtifactJournal.isProtectedForPublication(scope, receipt.transcriptPath, store, lock))
+			if (ManagedGcArtifactJournal.isProtectedForPublication(scope, receipt.transcriptPath, store, lock, journal))
 				throw new Error("retirement_journal_protected");
 			// A sweep may have won the journal lock after the caller captured its plan.
 			if (
@@ -4498,12 +4510,18 @@ async function publishRetirementState(
 			if (producer === "disk-gc") {
 				const planned = currentRead.prepared.artifactPlan?.directory;
 				if (planned && !removal?.removedPlan(receipt.transcriptPath, planned)) {
-					const reserved = new Map([
-						[`${planned.dev}:${planned.ino}`, path.relative(scope.sessionsRoot, receipt.transcriptPath)],
-					]);
-					inspectDisplacedGcTrees(scope.sessionsRoot, reserved, () => {
-						throw new Error("artifact_quarantine_retained");
-					});
+					inspectDisplacedGcTrees(
+						scope.sessionsRoot,
+						new Map([
+							[`${planned.dev}:${planned.ino}`, path.relative(scope.sessionsRoot, receipt.transcriptPath)],
+						]),
+						() => {
+							throw new Error("artifact_quarantine_retained");
+						},
+					);
+					// Even an exhaustive scan cannot distinguish an external rename
+					// from a completed unlink. Keep prepared until removal is proven.
+					throw new Error("artifact_removal_effect_unknown");
 				}
 				// A managed delete may take over either version while we wait.
 				// Bound the final inspection, including unrelated directory entries.

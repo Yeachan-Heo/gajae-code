@@ -1802,13 +1802,21 @@ describe("owner-aware disk session retirement", () => {
 					taskArtifactOwnerDeletionEvidence: evidence,
 				});
 				expect(prepared.state).toBe("prepared");
+				const removal = new LegacyArtifactGcFence();
+				removal.beginPreparedReplay(artifactPlan);
+				const original = fs.lstatSync(sibling, { bigint: true });
 				fs.rmSync(sibling, { recursive: true });
-				const removed = await publishManagedGcSessionRetirementReceipt(fixture.scope, {
-					...target,
-					state: "artifacts_removed",
-					taskArtifactOwnerDeletionEvidence: evidence,
-					artifactsRemoved: true,
-				});
+				removal.recordRemoval(fixture.transcriptPath, original);
+				const removed = await publishManagedGcSessionRetirementReceipt(
+					fixture.scope,
+					{
+						...target,
+						state: "artifacts_removed",
+						taskArtifactOwnerDeletionEvidence: evidence,
+						artifactsRemoved: true,
+					},
+					removal,
+				);
 				expect(removed.state).toBe("artifacts_removed");
 				if (orphan) fs.unlinkSync(fixture.transcriptPath);
 				const quarantinePath = path.join(fixture.scope.directoryPath, `${quarantineName}${suffix}`);
@@ -4447,5 +4455,196 @@ describe("journal arrival", () => {
 		expect(fs.readFileSync(artifactPath)).toEqual(replacementBytes);
 		expect(fs.readFileSync(transcriptB)).toEqual(transcriptBBytes);
 		expect(fs.existsSync(newestB)).toBe(true);
+	});
+});
+
+describe("journal sweep proof", () => {
+	it("journal sweep proof: preserves same-length artifact content rewritten with its mtime restored after the initial stat", async () => {
+		const fixture = makeFixture();
+		const cwdB = path.join(fixture.root, "workspace-b");
+		fs.mkdirSync(cwdB, { mode: 0o700 });
+		const scopeB = managedScope(fixture.agentDir, fixture.sessionsRoot, cwdB);
+		const transcriptB = writeSession(scopeB, `gc-owner-free-${crypto.randomUUID()}`, cwdB);
+		await backdate(transcriptB, 5);
+		const artifactsB = transcriptB.slice(0, -".jsonl".length);
+		fs.mkdirSync(artifactsB, { mode: 0o700 });
+		const artifactPath = path.join(artifactsB, "3.bash.log");
+		const originalBytes = Buffer.from("original artifact output", "utf8");
+		const replacementBytes = Buffer.from("replaced artifact output", "utf8");
+		expect(replacementBytes.length).toBe(originalBytes.length);
+		await Bun.write(artifactPath, originalBytes, { mode: 0o600 });
+		// A higher issuance marker makes the original log eligible for collection.
+		await Bun.write(path.join(artifactsB, ".artifact-id-9"), "", { mode: 0o600 });
+		const artifactMtime = new Date(Math.floor((Date.now() - 90 * 24 * 60 * 60 * 1000) / 1000) * 1000);
+		fs.utimesSync(artifactPath, artifactMtime, artifactMtime);
+		const originalIdentity = fs.lstatSync(artifactPath, { bigint: true });
+		const newestB = writeSession(scopeB, "newest-b", cwdB);
+		const transcriptBBytes = fs.readFileSync(transcriptB);
+
+		let candidateStatSeen = false;
+		let injected = false;
+		const originalLstat = fsPromises.lstat.bind(fsPromises);
+		const lstat = vi.spyOn(fsPromises, "lstat").mockImplementation((async (
+			pathname: fs.PathLike,
+			options?: unknown,
+		) => {
+			const targetPath = String(pathname);
+			if (
+				targetPath === artifactPath &&
+				options !== undefined &&
+				(options as { bigint?: boolean }).bigint === true
+			) {
+				candidateStatSeen = true;
+				return originalLstat(pathname, options as never);
+			}
+			if (!injected && candidateStatSeen && targetPath === artifactPath && options === undefined) {
+				const stat = await originalLstat(pathname, options as never);
+				fs.writeFileSync(artifactPath, replacementBytes, { mode: 0o600 });
+				fs.utimesSync(artifactPath, artifactMtime, artifactMtime);
+				injected = true;
+				return stat;
+			}
+			return originalLstat(pathname, options as never);
+		}) as typeof fsPromises.lstat);
+
+		const report = await runGc(fixture, true);
+		lstat.mockRestore();
+		expect(candidateStatSeen).toBe(true);
+		expect(injected).toBe(true);
+		const record = report.surfaces.artifacts.records.find(item => item.path === artifactPath);
+		expect(record?.action).not.toBe("reclaimed");
+		expect(record?.withheld).toBe(true);
+		expect(fs.existsSync(artifactPath)).toBe(true);
+		expect(fs.readFileSync(artifactPath)).toEqual(replacementBytes);
+		expect(fs.lstatSync(artifactPath, { bigint: true }).mtimeNs).toBe(originalIdentity.mtimeNs);
+		expect(fs.readFileSync(transcriptB)).toEqual(transcriptBBytes);
+		expect(fs.existsSync(newestB)).toBe(true);
+	});
+
+	it("journal sweep proof: reports a post-exchange exactUnlink failure with its detached recovery path and preserves it on the next GC", async () => {
+		const fixture = makeFixture();
+		const cwdB = path.join(fixture.root, "workspace-b");
+		fs.mkdirSync(cwdB, { mode: 0o700 });
+		const scopeB = managedScope(fixture.agentDir, fixture.sessionsRoot, cwdB);
+		const transcriptB = writeSession(scopeB, `gc-owner-free-${crypto.randomUUID()}`, cwdB);
+		await backdate(transcriptB, 5);
+		const artifactsB = transcriptB.slice(0, -".jsonl".length);
+		fs.mkdirSync(artifactsB, { mode: 0o700 });
+		const artifactPath = path.join(artifactsB, "3.bash.log");
+		const originalBytes = Buffer.from("original artifact output", "utf8");
+		await Bun.write(artifactPath, originalBytes, { mode: 0o600 });
+		// A higher issuance marker makes the original log eligible for collection.
+		await Bun.write(path.join(artifactsB, ".artifact-id-9"), "", { mode: 0o600 });
+		await backdate(artifactPath, 90);
+		const newestB = writeSession(scopeB, "newest-b", cwdB);
+		const transcriptBBytes = fs.readFileSync(transcriptB);
+		const canonicalArtifactPath = path.join(fs.realpathSync(artifactsB), path.basename(artifactPath));
+		let detachedPath: string | undefined;
+		const originalUnlink = native.exactUnlink;
+		const unlink = vi.spyOn(native, "exactUnlink").mockImplementation((pathname, identity) => {
+			if (
+				!detachedPath &&
+				(pathname === artifactPath || pathname === canonicalArtifactPath) &&
+				identity.quarantineName?.startsWith(".gjc-artifact-sweep-")
+			) {
+				const quarantinePath = path.join(path.dirname(pathname), identity.quarantineName);
+				const displaced = path.join(fixture.root, `exchange-${crypto.randomUUID()}.tmp`);
+				// Model the native exchange: a fresh empty placeholder occupies the
+				// canonical name and the payload moves to the quarantine path. The
+				// scrub then fails and clears the placeholder, leaving only the
+				// verified detached payload at detachedPath.
+				fs.writeFileSync(quarantinePath, "", { mode: 0o600 });
+				fs.renameSync(pathname, displaced);
+				fs.renameSync(quarantinePath, pathname);
+				fs.renameSync(displaced, quarantinePath);
+				fs.unlinkSync(pathname);
+				detachedPath = quarantinePath;
+				return { ok: false, code: "io_error", detachedPath: quarantinePath };
+			}
+			return originalUnlink(pathname, identity);
+		});
+
+		const firstReport = await runGc(fixture, true);
+		unlink.mockRestore();
+		if (!detachedPath) throw new Error("exactUnlink_never_detached_artifact");
+		const recoveryPath = detachedPath;
+		const failedRecord = firstReport.surfaces.artifacts.records.find(item => item.path === artifactPath);
+		expect(failedRecord).toMatchObject({
+			action: "reclaim_failed",
+			error: expect.stringContaining(recoveryPath),
+		});
+		expect(failedRecord?.reason).toContain("recovery");
+		expect(failedRecord?.reason).toContain(recoveryPath);
+		expect(firstReport.totals.failed).toBeGreaterThan(0);
+		expect(fs.existsSync(artifactPath)).toBe(false);
+		expect(fs.existsSync(recoveryPath)).toBe(true);
+		expect(fs.readFileSync(recoveryPath)).toEqual(originalBytes);
+		const recoveryBefore = fs.lstatSync(recoveryPath, { bigint: true });
+
+		const secondReport = await runGc(fixture, true);
+		const detachedRecord = secondReport.surfaces.artifacts.records.find(
+			item => path.basename(item.path) === path.basename(recoveryPath),
+		);
+		expect(detachedRecord).toMatchObject({ action: "keep", withheld: true });
+		expect(fs.existsSync(recoveryPath)).toBe(true);
+		expect(fs.readFileSync(recoveryPath)).toEqual(originalBytes);
+		const recoveryAfter = fs.lstatSync(recoveryPath, { bigint: true });
+		expect(recoveryAfter.dev).toBe(recoveryBefore.dev);
+		expect(recoveryAfter.ino).toBe(recoveryBefore.ino);
+		expect(recoveryAfter.size).toBe(recoveryBefore.size);
+		expect(recoveryAfter.mtimeNs).toBe(recoveryBefore.mtimeNs);
+		expect(recoveryAfter.ctimeNs).toBe(recoveryBefore.ctimeNs);
+		expect(fs.readFileSync(transcriptB)).toEqual(transcriptBBytes);
+		expect(fs.existsSync(newestB)).toBe(true);
+	});
+
+	it("journal sweep proof: preserves the prepared journal, owner, transcript, and moved sibling artifacts after GC replay", async () => {
+		const fixture = makeFixture();
+		await backdate(fixture.transcriptPath, 90);
+		writeSession(fixture.scope, "newest-session", fixture.cwd);
+		const sibling = fixture.transcriptPath.slice(0, -".jsonl".length);
+		fs.mkdirSync(sibling, { mode: 0o700 });
+		const log = path.join(sibling, "3.bash.log");
+		const marker = path.join(sibling, ".artifact-id-9");
+		const logBytes = Buffer.from("prepared v2 sibling output", "utf8");
+		await Bun.write(log, logBytes, { mode: 0o600 });
+		await Bun.write(marker, "", { mode: 0o600 });
+		await backdate(log, 90);
+		await backdate(marker, 90);
+		const prepared = await publishPrepared(fixture, 2);
+		expect(prepared.receipt.state).toBe("prepared");
+		expect(prepared.receipt.artifactPlan?.directory).not.toBeNull();
+		const siblingStat = fs.lstatSync(sibling, { bigint: true });
+		// The prepared sibling tree is moved outside the sessions root, where no
+		// discovery pass can recognize its absence as verified removal.
+		const quarantine = path.join(fixture.root, "quarantine-prepared-sibling");
+		fs.renameSync(sibling, quarantine);
+		const movedStat = fs.lstatSync(quarantine, { bigint: true });
+		expect(movedStat.dev).toBe(siblingStat.dev);
+		expect(movedStat.ino).toBe(siblingStat.ino);
+		expect(fs.existsSync(sibling)).toBe(false);
+		const transcript = fs.readFileSync(fixture.transcriptPath);
+		const owner = snapshotTree(fixture.ownerPath);
+		const scopeBefore = snapshotTree(fixture.scope.directoryPath);
+		const quarantineBefore = snapshotTree(quarantine);
+		const journal = journalRecords(fixture.scope.directoryPath);
+		expect(journal.map(entry => entry.record.state)).toEqual(["prepared"]);
+		for (const prune of [false, true]) {
+			const report = await runGc(fixture, prune);
+			const record = report.surfaces.sessions.records.find(item => item.path === fixture.transcriptPath);
+			expect(record?.action).not.toBe("reclaimed");
+			expect(fs.existsSync(fixture.transcriptPath)).toBe(true);
+			expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcript);
+			expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
+			expect(snapshotTree(quarantine)).toEqual(quarantineBefore);
+			expect(fs.readFileSync(path.join(quarantine, "3.bash.log"))).toEqual(logBytes);
+			expect(fs.existsSync(path.join(quarantine, ".artifact-id-9"))).toBe(true);
+			expect(snapshotTree(fixture.scope.directoryPath)).toEqual(scopeBefore);
+			expect(journalRecords(fixture.scope.directoryPath)).toEqual(journal);
+			expect(journalRecords(fixture.scope.directoryPath).map(entry => entry.record.state)).toEqual(["prepared"]);
+			expect(await readManagedGcSessionRetirementReceiptReadOnly(fixture.scope, fixture.transcriptPath)).toEqual(
+				prepared.receipt,
+			);
+		}
 	});
 });

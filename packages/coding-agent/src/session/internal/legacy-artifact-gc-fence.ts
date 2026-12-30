@@ -42,6 +42,10 @@ export function matchesRetirementPrefix(
 }
 
 const namespaceNames = new Set(["artifact-generation", "artifacts-v2", "next-id", "artifact-issuance", "+0.shards"]);
+export function isArtifactSweepResidue(name: string): boolean {
+	return name.startsWith(".gjc-artifact-sweep-") || name.startsWith(".gjc-sweep-empty-");
+}
+
 type Refusal =
 	| "artifact_namespace_present"
 	| "artifact_namespace_check_failed"
@@ -309,6 +313,7 @@ export class LegacyArtifactGcFence {
 
 	observe(name: string): void {
 		if (namespaceNames.has(name)) this.#reason = "artifact_namespace_present";
+		if (isArtifactSweepResidue(name)) this.#reason ??= "artifact_quarantine_retained";
 	}
 
 	/** Once the artifact phase finishes, even a marker-free sibling is unexpected. */

@@ -50,6 +50,7 @@ import {
 } from "../session/blob-store";
 import {
 	inspectDisplacedGcTrees,
+	isArtifactSweepResidue,
 	LegacyArtifactGcFence,
 	matchesRetirementPrefix,
 } from "../session/internal/legacy-artifact-gc-fence";
@@ -2318,7 +2319,7 @@ async function runGcDiskArtifacts(input: {
 
 				const keep =
 					retained === undefined && formatProtection === undefined ? artifactRetentionReasons(entries) : undefined;
-				const candidates: { record: GcDiskRecord; stat: Stats }[] = [];
+				const candidates: { record: GcDiskRecord; stat: BigIntStats }[] = [];
 				for (const entry of entries) {
 					const target = path.join(directory, entry.name);
 					const record: GcDiskRecord = {
@@ -2343,9 +2344,9 @@ async function runGcDiskArtifacts(input: {
 						continue;
 					}
 
-					let stat: Stats;
+					let stat: BigIntStats;
 					try {
-						stat = await fsp.lstat(target);
+						stat = await fsp.lstat(target, { bigint: true });
 					} catch (error) {
 						// Vanished mid-walk is the opposite of withheld: it is already gone.
 						if (isEnoent(error)) continue;
@@ -2360,10 +2361,25 @@ async function runGcDiskArtifacts(input: {
 						continue;
 					}
 
-					record.bytes = stat.size;
-					record.age_days = gcDiskAgeDays(now, stat.mtimeMs);
+					record.bytes = Number(stat.size);
+					const modified = Number(stat.mtimeNs) / 1e6;
+					record.age_days = gcDiskAgeDays(now, modified);
 					surface.records.push(record);
-					countGcDiskArtifactFamily(families, entry.name, stat.size);
+					countGcDiskArtifactFamily(families, entry.name, record.bytes);
+					if (!stat.isFile() || stat.nlink !== 1n) {
+						record.reason = "entry_identity_changed";
+						record.withheld = true;
+						withheld++;
+						withheldBytes += record.bytes;
+						continue;
+					}
+					if (isArtifactSweepResidue(entry.name)) {
+						record.reason = "artifact_sweep_recovery_pending";
+						record.withheld = true;
+						withheld++;
+						withheldBytes += record.bytes;
+						continue;
+					}
 
 					if (formatProtection) {
 						record.reason = formatProtection.reason;
@@ -2389,7 +2405,7 @@ async function runGcDiskArtifacts(input: {
 						record.reason = reason;
 						continue;
 					}
-					if (now - stat.mtimeMs < GC_DISK_BLOB_GRACE_MS) {
+					if (now - modified < GC_DISK_BLOB_GRACE_MS) {
 						record.reason = "within_write_grace_window";
 						continue;
 					}
@@ -2610,7 +2626,7 @@ async function runGcDiskNatives(input: {
  */
 async function removeGcDiskEntry(
 	target: string,
-	expected: Stats,
+	expected: Stats | BigIntStats,
 	recheckRetention?: () => string | undefined,
 ): Promise<{ removed: true } | { removed: false; reason: string; failed?: true; withheld?: true }> {
 	let current: Stats;
@@ -2621,10 +2637,13 @@ async function removeGcDiskEntry(
 		return { removed: false, reason: `entry_unverifiable: ${gcDiskErrorText(error)}`, failed: true };
 	}
 	if (current.isSymbolicLink()) return { removed: false, reason: "entry_is_symlink" };
-	if (current.ino !== expected.ino || current.dev !== expected.dev) {
+	if (recheckRetention && !current.isFile())
+		return { removed: false, reason: "entry_identity_changed", withheld: true };
+	if (current.ino !== Number(expected.ino) || current.dev !== Number(expected.dev)) {
 		return { removed: false, reason: "entry_identity_changed" };
 	}
-	if (current.mtimeMs !== expected.mtimeMs) return { removed: false, reason: "entry_changed" };
+	if (!("ctimeNs" in expected) && current.mtimeMs !== expected.mtimeMs)
+		return { removed: false, reason: "entry_changed" };
 
 	// Check the transcript and sibling format after the last awaited lookup.
 	// This is not a lock across processes.
@@ -2639,9 +2658,12 @@ async function removeGcDiskEntry(
 				const parent = fs.lstatSync(path.dirname(target), { bigint: true });
 				if (
 					!identity.isFile() ||
-					Number(identity.dev) !== expected.dev ||
-					Number(identity.ino) !== expected.ino ||
-					Number(identity.size) !== expected.size ||
+					!("ctimeNs" in expected) ||
+					identity.dev !== expected.dev ||
+					identity.ino !== expected.ino ||
+					identity.size !== expected.size ||
+					identity.ctimeNs !== expected.ctimeNs ||
+					identity.mtimeNs !== expected.mtimeNs ||
 					identity.nlink !== 1n
 				)
 					return { removed: false, reason: "entry_identity_changed", withheld: true };
@@ -2671,6 +2693,13 @@ async function removeGcDiskEntry(
 					parentIno: parent.ino,
 					directory: false,
 				});
+				if (!result.ok && result.detachedPath)
+					return {
+						removed: false,
+						failed: true,
+						withheld: true,
+						reason: `entry_remove_failed: ${result.code ?? "unknown"}; recovery: ${result.detachedPath}`,
+					};
 				if (!result.ok)
 					return { removed: false, reason: `entry_remove_failed: ${result.code ?? "unknown"}`, withheld: true };
 				const debris = path.join(physicalParent, quarantineName);
@@ -2689,7 +2718,13 @@ async function removeGcDiskEntry(
 						parentIno: parent.ino,
 						quarantineName: `.gjc-sweep-empty-${crypto.randomUUID()}`,
 					});
-					if (!cleanup.ok) return { removed: false, reason: "entry_remove_failed: cleanup_pending", failed: true };
+					if (!cleanup.ok)
+						return {
+							removed: false,
+							reason: `entry_remove_failed: cleanup_pending; recovery: ${cleanup.detachedPath ?? debris}`,
+							failed: true,
+							withheld: true,
+						};
 				}
 			} else await fsp.rm(target, { force: false });
 			return { removed: true };

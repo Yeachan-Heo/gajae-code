@@ -664,12 +664,17 @@ async function retireGcOwnerTranscript(
 		if (!receipt) {
 			// A publication failure may be reported after the prepared record is durable.
 			target.legacyArtifactGcFence.protectRetirementFiles();
-			receipt = await publishManagedGcSessionRetirementReceipt(continuation.managedScope, {
-				...receiptTarget,
-				state: "prepared",
-				artifactPlan: captureGcArtifactPlan(target.transcriptPath, path.basename(target.plannedArtifactsPath)),
-				taskArtifactOwnerDeletionEvidence: evidence,
-			});
+			receipt = await publishManagedGcSessionRetirementReceipt(
+				continuation.managedScope,
+				{
+					...receiptTarget,
+					state: "prepared",
+					artifactPlan: captureGcArtifactPlan(target.transcriptPath, path.basename(target.plannedArtifactsPath)),
+					taskArtifactOwnerDeletionEvidence: evidence,
+				},
+				undefined,
+				continuation.journal,
+			);
 			if (receipt.state !== "prepared" || !receipt.artifactPlan)
 				return { kind: "kept", reason: "task_artifact_owner_continuation_state_changed" };
 			target.legacyArtifactGcFence.beginPreparedReplay(receipt.artifactPlan);
@@ -706,6 +711,9 @@ async function retireGcOwnerTranscript(
 				return unknownPreparedEffect("artifact_quarantine_scope_unverified");
 			const retained = target.legacyArtifactGcFence.recheckRemoved(target.transcriptPath);
 			if (retained) return unknownPreparedEffect(retained);
+			const planned = receipt.artifactPlan?.directory;
+			if (planned && !target.legacyArtifactGcFence.removedPlan(target.transcriptPath, planned))
+				return unknownPreparedEffect("artifact_removal_effect_unknown");
 			artifactsRemoved = true;
 			receipt = await publishManagedGcSessionRetirementReceipt(
 				continuation.managedScope,
