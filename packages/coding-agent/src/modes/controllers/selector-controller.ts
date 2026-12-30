@@ -127,6 +127,7 @@ function credentialStoreOperationError(action: "Login" | "Logout", error: unknow
 	return `${action} failed: credential store operation failed${typeof code === "string" ? ` (${code})` : ""}.`;
 }
 
+import { isCanonicalSessionId } from "../../sdk/session-id";
 import { sessionSubsessions } from "../../sdk/subsession-bootstrap";
 import { type RetainedSubsessionSummary, resolveRetainedTranscriptLinks } from "../../sdk/subsession-service";
 import {
@@ -163,6 +164,7 @@ import {
 } from "../../tools/implementations";
 import { copyToClipboard } from "../../utils/clipboard";
 import { setSessionTerminalTitle } from "../../utils/title-generator";
+import { formatAttachCommand } from "../attach-command";
 import { AgentDashboard } from "../components/agent-dashboard";
 import { AssistantMessageComponent } from "../components/assistant-message";
 import {
@@ -311,7 +313,7 @@ export class SelectorController {
 	constructor(
 		private ctx: InteractiveModeContext,
 		credentialAutoImportStateStore?: CredentialAutoImportStateStore,
-		private readonly clipboard: (text: string) => void = copyToClipboard,
+		private readonly clipboard: (text: string) => unknown = copyToClipboard,
 	) {
 		this.#credentialAutoImportStateStore = credentialAutoImportStateStore;
 		this.#smartRouting = createRoutingSettingsService({
@@ -2683,6 +2685,12 @@ export class SelectorController {
 						done();
 						this.ctx.showSessionObserver("Sessions", sessionId);
 					},
+					onAttach: sessionId => {
+						if (!isCanonicalSessionId(sessionId)) return;
+						return this.clipboard(formatAttachCommand(sessionId, this.ctx.session.getSessionAgentDir()));
+					},
+					attachAgentDir: this.ctx.session.getSessionAgentDir(),
+					requestRender: () => this.ctx.ui.requestRender(),
 				},
 			);
 			return { component: selector, focus: selector };
@@ -3731,6 +3739,8 @@ export class SelectorController {
 			hosted,
 			service,
 			requestRender: () => this.ctx.ui.requestRender(),
+			attachAgentDir: this.ctx.session.getSessionAgentDir(),
+			copyToClipboard: this.clipboard,
 			render: {
 				ui: this.ctx.ui,
 				cwd: () => this.ctx.sessionManager.getCwd(),

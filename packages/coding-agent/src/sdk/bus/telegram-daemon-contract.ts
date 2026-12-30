@@ -357,6 +357,8 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * Generation 258 was assigned independently on dev.
  * Generation 259 re-fences the notification opt-out lifecycle and slow-frame/idle
  * re-attach contracts over the merged dev generation 258.
+ * Generation 260 carries the attach operator-abort expectedSdkRunToken binding and
+ * attached notification-extension fencing over the merged dev generation 259.
  */
 export const DAEMON_GENERATION = 260;
 
