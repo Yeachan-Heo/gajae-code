@@ -142,6 +142,14 @@ describe("durable subsession graph and recovery", () => {
 		expect(isSpawnRelationV1({ ...older, version: 2 })).toBe(false);
 	});
 
+	test("rejects transcript relations whose child session id is not canonical", () => {
+		const crafted = relation({ childSessionId: "child;touch /tmp/pwn", relationId: "crafted" });
+		expect(isSpawnRelationV1(crafted)).toBe(false);
+		expect(readSubsessionLinks([{ type: "custom", customType: SUBSESSION_LINK_CUSTOM_TYPE, data: crafted }])).toEqual(
+			[],
+		);
+	});
+
 	test("accepts persisted relations with absolute locators from another operating system", () => {
 		const windowsDrive = relation({
 			childSessionId: "windows-child",
@@ -696,6 +704,7 @@ describe("durable subsession graph and recovery", () => {
 
 	test("tree selector toggles to the child graph and opens a retained child by session id", () => {
 		const selected: string[] = [];
+		const copiedAttach: string[] = [];
 		const onSelect = (sessionId: string) => selected.push(sessionId);
 		const child = relation({
 			childSessionId: "worktree-child",
@@ -732,6 +741,10 @@ describe("durable subsession graph and recovery", () => {
 					},
 				],
 				onSelect: onSelect,
+				onAttach: sessionId => {
+					copiedAttach.push(`gjc attach ${sessionId}`);
+				},
+				attachAgentDir: "/tmp/gjc agent",
 			},
 		);
 		selector.handleInput("\t");
@@ -740,10 +753,149 @@ describe("durable subsession graph and recovery", () => {
 		expect(rendered).toContain("worktree task-graph (task-graph)");
 		expect(rendered).toContain("deleted-child");
 		expect(rendered).toContain("(1/2)");
+		expect(rendered).toContain(
+			"Attach from another terminal: gjc attach worktree-child --agent-dir '/tmp/gjc agent'  a:copy command",
+		);
+		selector.handleInput("a");
+		expect(copiedAttach).toEqual(["gjc attach worktree-child"]);
+		expect(Bun.stripANSI(selector.render(120).join("\n"))).toContain(
+			"Copied attach command: gjc attach worktree-child --agent-dir '/tmp/gjc agent'",
+		);
 		selector.handleInput("\n");
 		expect(selected).toEqual(["worktree-child"]);
 		selector.handleInput("\x1b");
 		expect(selected).toEqual(["worktree-child"]);
+	});
+
+	test("tree selector refuses attach commands for non-canonical child session ids", () => {
+		const copiedAttach: string[] = [];
+		const selector = new TreeSelectorComponent(
+			[treeNode("entry-a")],
+			"entry-a",
+			40,
+			() => {},
+			() => {},
+			undefined,
+			"default",
+			{
+				children: [
+					{
+						sessionId: "crafted-child;touch /tmp/pwn",
+						label: "Crafted child",
+						cwd: "/workspace/crafted",
+						hostState: "unavailable",
+					},
+				],
+				onSelect: () => {},
+				onAttach: sessionId => {
+					copiedAttach.push(`gjc attach ${sessionId}`);
+				},
+			},
+		);
+		selector.handleInput("\t");
+		const rendered = Bun.stripANSI(selector.render(120).join("\n"));
+		expect(rendered).not.toContain("gjc attach");
+		expect(rendered).not.toContain("a:copy command");
+		selector.handleInput("a");
+		expect(copiedAttach).toEqual([]);
+		expect(Bun.stripANSI(selector.render(120).join("\n"))).toContain(
+			"Attach command unavailable for this session id.",
+		);
+	});
+
+	test("tree selector hides attach commands for closed children", () => {
+		const copiedAttach: string[] = [];
+		const selector = new TreeSelectorComponent(
+			[treeNode("entry-a")],
+			"entry-a",
+			40,
+			() => {},
+			() => {},
+			undefined,
+			"default",
+			{
+				children: [
+					{
+						sessionId: "closed-child",
+						label: "Closed child",
+						cwd: "/workspace/closed",
+						hostState: "closed",
+					},
+				],
+				onSelect: () => {},
+				onAttach: sessionId => {
+					copiedAttach.push(`gjc attach ${sessionId}`);
+				},
+				attachAgentDir: "/tmp/gjc agent",
+			},
+		);
+		selector.handleInput("\t");
+		const rendered = Bun.stripANSI(selector.render(120).join("\n"));
+		expect(rendered).toContain("Closed child (closed-child)");
+		expect(rendered).not.toContain("gjc attach");
+		expect(rendered).not.toContain("a:copy command");
+		selector.handleInput("a");
+		expect(copiedAttach).toEqual([]);
+		expect(Bun.stripANSI(selector.render(120).join("\n"))).toContain(
+			"Attach command unavailable for a closed child session.",
+		);
+	});
+
+	test("tree selector attach copy waits for delivery and reports failure", async () => {
+		const pending: Array<ReturnType<typeof Promise.withResolvers<void>>> = [];
+		let renders = 0;
+		const selector = new TreeSelectorComponent(
+			[treeNode("entry-a")],
+			"entry-a",
+			40,
+			() => {},
+			() => {},
+			undefined,
+			"default",
+			{
+				children: [
+					{
+						sessionId: "worktree-child",
+						label: "Cross worktree child",
+						cwd: "/workspace/worktree-child",
+						hostState: "offline",
+					},
+				],
+				onSelect: () => {},
+				onAttach: () => {
+					const deferred = Promise.withResolvers<void>();
+					pending.push(deferred);
+					return deferred.promise;
+				},
+				attachAgentDir: "/tmp/gjc agent",
+				requestRender: () => {
+					renders += 1;
+				},
+			},
+		);
+		selector.handleInput("\t");
+		selector.handleInput("a");
+		await Promise.resolve();
+		expect(pending).toHaveLength(1);
+		const waiting = Bun.stripANSI(selector.render(120).join("\n"));
+		expect(waiting).toContain("Copying attach command: gjc attach worktree-child --agent-dir '/tmp/gjc agent'");
+		expect(waiting).not.toContain("Copied attach command:");
+		const rendersBeforeResolve = renders;
+		pending[0]!.resolve();
+		await Bun.sleep(0);
+		expect(renders).toBeGreaterThan(rendersBeforeResolve);
+		expect(Bun.stripANSI(selector.render(120).join("\n"))).toContain(
+			"Copied attach command: gjc attach worktree-child --agent-dir '/tmp/gjc agent'",
+		);
+		selector.handleInput("a");
+		await Promise.resolve();
+		expect(pending).toHaveLength(2);
+		pending[1]!.reject(new Error("ssh clipboard delivery failed"));
+		await Bun.sleep(0);
+		const failed = Bun.stripANSI(selector.render(120).join("\n"));
+		expect(failed).toContain("Failed to copy attach command:");
+		expect(failed).toContain("ssh clipboard delivery failed");
+		expect(failed).not.toContain("Copied attach command:");
 	});
 
 	test("tree selector reconciles durable relations before assembling the child graph", async () => {

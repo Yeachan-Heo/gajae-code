@@ -300,6 +300,7 @@ function makeControllerHarness(getEntries: () => readonly unknown[]) {
 	const parent = {
 		isDisposed: false,
 		getAgentId: () => "parent",
+		getSessionAgentDir: () => "/tmp/gjc-hub-open-agent",
 		getToolByName: () => undefined,
 		extensionRunner: undefined,
 		subscribe: (listener: (event: unknown) => void) => {
