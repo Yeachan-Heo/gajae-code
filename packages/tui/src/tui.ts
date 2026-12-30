@@ -2148,7 +2148,12 @@ export class TUI extends Container {
 		}
 		this.#imeCursorActive = !this.#showHardwareCursor && this.#useImeBlockCursor;
 		this.#unsubscribeTabWidthChange = TUI.#subscribeTabWidthChange(new WeakRef(this));
+		// A TUI dropped without dispose() is collectable; drop its listener too rather
+		// than waiting for a tab-width change that may never come.
+		TUI.#tabWidthListenerCleanup.register(this, this.#unsubscribeTabWidthChange, this);
 	}
+
+	static readonly #tabWidthListenerCleanup = new FinalizationRegistry<() => void>(unsubscribe => unsubscribe());
 
 	// Subscribe outside the constructor: a listener created there would share the
 	// constructor's lexical environment, which also holds `this`, so the module-level
@@ -2206,6 +2211,7 @@ export class TUI extends Container {
 		this.#settleRenderCommitWaiters(false);
 		this.#unsubscribeTabWidthChange?.();
 		this.#unsubscribeTabWidthChange = undefined;
+		TUI.#tabWidthListenerCleanup.unregister(this);
 		this.#finalizeRasterLeases("terminal-loss");
 		super.dispose();
 	}
