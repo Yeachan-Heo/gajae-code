@@ -2,8 +2,29 @@ import { logger } from "@gajae-code/utils";
 import type { SessionManager } from "../session/session-manager";
 import { DEFAULT_ARTIFACT_MAX_BYTES, truncateHeadBytes } from "../session/streaming-output";
 
+import type { AsyncJob, AsyncJobManager } from "./job-manager";
+
 const ASYNC_INLINE_RESULT_MAX_CHARS = 12_000;
 const ASYNC_PREVIEW_MAX_CHARS = 4_000;
+
+type DeliveryText = { result: string; preview?: string };
+
+/** Save only for the registering transcript. Recheck at enqueue (which can
+ * wait for other awaited jobs), and keep the preview for later queue builds. */
+export async function prepareAsyncDeliveryText(
+	owner: SessionManager,
+	manager: AsyncJobManager | undefined,
+	job: AsyncJob | undefined,
+	text: string,
+	allowed: boolean,
+): Promise<(suffix?: string) => DeliveryText> {
+	const current = () => job !== undefined && manager?.isCurrentEndpointJob(job) === true;
+	const publish = allowed && current();
+	const result = await formatAsyncResultForFollowUp(owner, text, publish);
+	if (!publish || result === text) return (suffix = "") => ({ result: result + suffix });
+	const preview = await formatAsyncResultForFollowUp(owner, text, false);
+	return (suffix = "") => ({ result: (current() ? result : preview) + suffix, preview: preview + suffix });
+}
 
 export async function formatAsyncResultForFollowUp(
 	sessionManager: SessionManager,

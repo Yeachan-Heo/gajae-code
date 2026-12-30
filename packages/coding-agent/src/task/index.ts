@@ -1112,7 +1112,12 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<TaskToolDetails>,
 	): Promise<AgentToolResult<TaskToolDetails>> {
-		const assertOwner = captureToolArtifactOwner(this.#ownerSession, { allowRelocation: true });
+		const isCurrent = this.#ownerSession.captureTaskArtifactOwner?.();
+		const assertOwner = isCurrent
+			? () => {
+					if (!isCurrent()) throw new ToolError("Tool session owner changed");
+				}
+			: captureToolArtifactOwner(this.#ownerSession, { allowRelocation: true });
 		return this.#createExecutionFacade(assertOwner).#executeCaptured(_toolCallId, rawParams, signal, onUpdate);
 	}
 

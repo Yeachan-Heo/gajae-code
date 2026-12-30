@@ -1253,10 +1253,7 @@ export class AsyncJobManager {
 			throw new OwnerSubagentShutdownError();
 		}
 		if (this.#registrationClosed) throw new Error("Async job manager is shutting down");
-		// A transcript may already have changed while the endpoint is still waiting
-		// for MCP retirement. Never mix registrations on the two sides of that gap.
-		if (this.#isArtifactOwnerCurrent && !this.#isArtifactOwnerCurrent()) this.#rotateArtifactScope();
-		this.#isArtifactOwnerCurrent ??= this.#captureArtifactOwner?.();
+		this.#bindArtifactScope();
 		const admissionToken = options?.admissionToken;
 		if (admissionToken) {
 			if (!this.#consumeAdmission(admissionToken)) throw new Error("Invalid or expired job admission token");
@@ -1577,6 +1574,21 @@ export class AsyncJobManager {
 	/** Captured once by a host facade; endpoint rebinds permanently invalidate it. */
 	getSubagentControlScope(): string {
 		return this.#subagentControlScope;
+	}
+
+	#bindArtifactScope(): void {
+		// A transcript may already have changed while the endpoint is still waiting
+		// for MCP retirement. Never mix registrations on the two sides of that gap.
+		if (this.#isArtifactOwnerCurrent && !this.#isArtifactOwnerCurrent()) this.#rotateArtifactScope();
+		this.#isArtifactOwnerCurrent ??= this.#captureArtifactOwner?.();
+	}
+
+	/** @internal Detached Task runs and their resume descriptors follow verified
+	 * transcript rollback, not the permanently invalidated control handles. */
+	captureTaskArtifactOwner(): () => boolean {
+		this.#bindArtifactScope();
+		const scope = this.#artifactScope;
+		return () => !this.#disposed && this.#artifactScope === scope && this.#isArtifactOwnerCurrent?.() === true;
 	}
 
 	#rotateArtifactScope(): void {

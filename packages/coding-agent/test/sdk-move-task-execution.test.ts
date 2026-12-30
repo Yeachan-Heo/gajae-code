@@ -335,7 +335,10 @@ describe("public SDK Task execution retains its admitted workspace across move",
 		}, 60_000);
 	}
 
-	it("resumes the same paused child from A after the parent moves to B", async () => {
+	it.each([
+		"move to B",
+		"failed switch rollback",
+	])("resumes the same paused child from A after %s", async transition => {
 		const pauseBoundary = Promise.withResolvers<void>();
 		const releasePause = Promise.withResolvers<void>();
 		const counts = new Map<TaskLabel, number>();
@@ -377,9 +380,35 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			const transcript = path.join(artifacts.dir, `${originalId}.jsonl`);
 			expect(await Bun.file(transcript).exists()).toBe(true);
 
-			const parentSessionId = harness.session.sessionManager.getSessionId();
-			await harness.session.sessionManager.moveTo(harness.cwdB);
-			expect(harness.session.sessionManager.getCwd()).toBe(harness.cwdB);
+			const parent = harness.session.sessionManager;
+			const parentSessionId = parent.getSessionId();
+			if (transition === "move to B") {
+				await parent.moveTo(harness.cwdB);
+				expect(parent.getCwd()).toBe(harness.cwdB);
+			} else {
+				const other = SessionManager.create(
+					harness.cwdA,
+					SessionManager.managedDestination(harness.cwdA, harness.root),
+				);
+				other.appendMessage({ role: "user", content: "other", timestamp: 1 });
+				await other.ensureOnDisk();
+				await other.flush();
+				const target = other.getSessionFile();
+				await other.close();
+				if (!target) throw new Error("Missing switch target");
+				const generation = parent.getSessionIdentityGeneration();
+				const control = harness.manager.getSubagentControlScope();
+				const stage = vi.spyOn(parent, "stageAdoptedArtifactManagerForTransition").mockImplementationOnce(() => {
+					throw new Error("reject switch with paused task");
+				});
+				try {
+					await expect(harness.session.switchSession(target)).rejects.toThrow("reject switch with paused task");
+				} finally {
+					stage.mockRestore();
+				}
+				expect(parent.getSessionIdentityGeneration()).toBeGreaterThan(generation);
+				expect(harness.manager.getSubagentControlScope()).not.toBe(control);
+			}
 			expect(harness.session.sessionManager.getSessionId()).toBe(parentSessionId);
 			const resumed = harness.manager.resumeSubagent(originalId, { ownerId: paused.ownerId });
 			expect(resumed.ok).toBe(true);

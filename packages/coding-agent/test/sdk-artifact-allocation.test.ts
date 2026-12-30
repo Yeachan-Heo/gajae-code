@@ -590,6 +590,93 @@ describe("SDK output artifact allocation", () => {
 		}
 	});
 
+	it.each([
+		true,
+		false,
+	])("binds awaited output during MCP retirement to the committed owner (commit: %s)", async commit => {
+		const { session, sessionManager } = await createFixture("explicit", { asyncJobs: true });
+		try {
+			await enableColdRetirement(session);
+			const jobs = session.getAsyncJobManager();
+			if (!jobs) throw new Error("Expected async jobs");
+			const output = "awaited pending fork\n".repeat(900);
+			const failure = new Error("MCP rollback");
+			let outcome = "";
+			await interceptMcpRetirement(session, async () => {
+				const provisional = session.sessionManager;
+				expect(provisional).not.toBe(sessionManager);
+				const save = vi.spyOn(provisional, "saveArtifact");
+				const queued = Promise.withResolvers<void>();
+				const enqueue = session.yieldQueue.enqueue.bind(session.yieldQueue);
+				vi.spyOn(session.yieldQueue, "enqueue").mockImplementation((kind, entry) => {
+					enqueue(kind, entry);
+					if (kind === "async-result") queued.resolve();
+				});
+				const id = jobs.register("bash", "awaited", async () => output, {
+					ownerId: session.getAgentId(),
+					await: true,
+				});
+				outcome = `Job ${id}: completed\n${output}`;
+				await withTimeout(queued.promise, 3_000, "Missing awaited outcome during retirement");
+				expect(save).not.toHaveBeenCalled();
+				if (!commit) throw failure;
+			});
+			if (commit) expect(await session.fork()).toBe(true);
+			else await expect(session.fork()).rejects.toBe(failure);
+			expect(session.yieldQueue.hasQueuedAwaitedResult()).toBe(!commit);
+			const batch = session.yieldQueue.drainStepBoundary();
+			expect(batch).toHaveLength(1);
+			const text = JSON.stringify(batch);
+			expect(text).toContain("awaited pending fork");
+			if (commit) expect(text).not.toContain("artifact://");
+			else {
+				const id = text.match(/artifact:\/\/(\d+)/)?.[1];
+				if (!id) throw new Error("Missing restored awaited reference");
+				expect(await sessionManager.getArtifactManager()?.readRange(id)).toBe(outcome);
+			}
+		} finally {
+			await session.dispose();
+		}
+	});
+
+	it("keeps the receipt but not the predecessor reference on parked fold replay", async () => {
+		const { session } = await createFixture("explicit", { asyncJobs: true });
+		const release = Promise.withResolvers<string>();
+		try {
+			await enableColdRetirement(session);
+			const jobs = session.getAsyncJobManager();
+			if (!jobs) throw new Error("Expected async jobs");
+			const id = jobs.register("bash", "parked", () => release.promise);
+			const job = jobs.getJob(id);
+			if (!job) throw new Error("Missing pending job");
+			expect(await session.fork()).toBe(true);
+			const save = vi.spyOn(session.sessionManager, "saveArtifact");
+			const delivered = captureAsyncDelivery(session, jobs);
+			const folding = session.foldCoordinator.requestFold({
+				kind: "bash-managed",
+				jobId: id,
+				jobGeneration: job.generation,
+				label: "parked",
+				cwdSensitive: true,
+				originatingTurn: true,
+				getJob: () => job,
+				outputRef: { jobId: id, generation: job.generation, instruction: "inspect parked output" },
+				detachObserver: () => "resolved",
+				resolveForegroundObserver: () => "resolved",
+			});
+			expect(session.foldCoordinator.onDelivery(job, "parked text\n".repeat(1_200)).kind).toBe("parked");
+			expect((await folding).status).toBe("folded");
+			const text = await withTimeout(delivered, 3_000, "Missing parked output");
+			expect(text).toContain("parked text");
+			expect(text).toContain("inspect parked output");
+			expect(text).not.toContain("artifact://");
+			expect(save).not.toHaveBeenCalled();
+		} finally {
+			release.resolve("closing");
+			await session.dispose();
+		}
+	});
+
 	it("drops a queued predecessor reference when building a real batch after a cold fork", async () => {
 		const { session, sessionManager } = await createFixture("explicit", { asyncJobs: true });
 		const release = Promise.withResolvers<string>();

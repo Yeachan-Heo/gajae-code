@@ -306,7 +306,7 @@ import {
 } from "../async";
 import { AwaitedJobs } from "../async/awaited-jobs";
 import { asyncJobEndpointId as deriveAsyncJobEndpointId } from "../async/endpoint-id";
-import { formatAsyncResultForFollowUp } from "../async/result-formatting";
+import { prepareAsyncDeliveryText } from "../async/result-formatting";
 import { reset as resetCapabilities } from "../capability";
 import type { Rule } from "../capability/rule";
 import type { SourceMeta } from "../capability/types";
@@ -5391,8 +5391,14 @@ export class AgentSession {
 					}
 				: undefined;
 			const allowArtifact = ownedCompletion === undefined || isOwnedCompletionEnvelopeAllowed(ownedCompletion);
-			void formatAsyncResultForFollowUp(this.sessionManager, disposition.text, allowArtifact)
-				.then(formattedResult => {
+			void prepareAsyncDeliveryText(
+				this.toolSessionManager,
+				this.#ownedAsyncJobManager,
+				job,
+				disposition.text,
+				allowArtifact,
+			)
+				.then(deliveryText => {
 					const manager = this.#ownedAsyncJobManager;
 					if (manager?.isDeliverySuppressed(job.id, job.generation)) {
 						manager.clearParkedDelivery(job.generation);
@@ -5412,7 +5418,7 @@ export class AgentSession {
 						this.yieldQueue.enqueue("async-result", {
 							jobId: disposition.receipt.jobId,
 							generation: disposition.receipt.jobGeneration,
-							result: `${formattedResult}\n\n${describeFoldReceipt(disposition.receipt)}`,
+							...deliveryText(`\n\n${describeFoldReceipt(disposition.receipt)}`),
 							job,
 							durationMs: undefined,
 							ownedCompletion,
@@ -5495,11 +5501,8 @@ export class AgentSession {
 	readonly #ownedAsyncJobManager: AsyncJobManager | undefined;
 	// A switch may temporarily load a target while the predecessor's job finishes.
 	readonly #awaitedJobs = new AwaitedJobs(job => {
-		this.#awaitedOwners.set(job, {
-			manager: this.sessionManager,
-			id: this.sessionManager.getSessionId(),
-			file: this.sessionManager.getSessionFile(),
-		});
+		const manager = this.toolSessionManager;
+		this.#awaitedOwners.set(job, { manager, id: manager.getSessionId(), file: manager.getSessionFile() });
 	});
 	#activeHeldAwaitedTurn = false;
 	#deferHeldAwaitedResults = false;
@@ -5518,7 +5521,8 @@ export class AgentSession {
 		return (
 			owner?.manager === this.sessionManager &&
 			owner.id === this.sessionManager.getSessionId() &&
-			owner.file === this.sessionManager.getSessionFile()
+			owner.file === this.sessionManager.getSessionFile() &&
+			this.#ownedAsyncJobManager?.isCurrentEndpointJob(job) === true
 		);
 	};
 	/** Awaited result batches taken out of the queue and not yet accepted or refused: a queue drop cannot reach them. */
@@ -10137,13 +10141,27 @@ export class AgentSession {
 				jobs.map(async job => {
 					const registration = lookupOwnedRegistration(job.id, job.generation, endpointId);
 					const outcome = `Job ${job.id}: ${job.status}\n${job.errorText ?? job.resultText ?? "(no output)"}`;
-					let result: string;
+					const ownedCompletion = registration
+						? {
+								lineageIdHash: registration.lineageIdHash,
+								promptAttemptEpoch: registration.promptAttemptEpoch,
+								registration,
+							}
+						: undefined;
+					let deliveryText: () => { result: string; preview?: string };
 					try {
-						result = await formatAsyncResultForFollowUp(this.sessionManager, outcome);
+						deliveryText = await prepareAsyncDeliveryText(
+							this.toolSessionManager,
+							this.#ownedAsyncJobManager,
+							job,
+							outcome,
+							!ownedCompletion || isOwnedCompletionEnvelopeAllowed(ownedCompletion),
+						);
 					} catch (error) {
 						const reason = truncateHeadBytes(operatorErrorMessage(error), 1024).text;
 						const bounded = truncateHeadBytes(outcome, fallbackBytes);
-						result = `${bounded.text}${bounded.bytes < Buffer.byteLength(outcome) ? "\n[Outcome truncated because artifact formatting failed.]" : ""}\nOutcome formatting failed for ${job.id}: ${reason}`;
+						const result = `${bounded.text}${bounded.bytes < Buffer.byteLength(outcome) ? "\n[Outcome truncated because artifact formatting failed.]" : ""}\nOutcome formatting failed for ${job.id}: ${reason}`;
+						deliveryText = () => ({ result });
 						if (isCurrent() && !this.#isDisposed)
 							this.emitNotice(
 								"warning",
@@ -10155,16 +10173,8 @@ export class AgentSession {
 						jobId: job.id,
 						generation: job.generation,
 						job,
-						result,
-						...(registration
-							? {
-									ownedCompletion: {
-										lineageIdHash: registration.lineageIdHash,
-										promptAttemptEpoch: registration.promptAttemptEpoch,
-										registration,
-									},
-								}
-							: {}),
+						deliveryText,
+						...(ownedCompletion ? { ownedCompletion } : {}),
 					};
 				}),
 			);
@@ -10172,9 +10182,9 @@ export class AgentSession {
 			this.#awaitedResultGeneration++;
 			this.#queuedAwaitedToken++;
 			this.#awaitedResultPending = true;
-			for (const entry of entries) {
+			for (const { deliveryText, ...entry } of entries) {
 				this.#ownedAsyncJobManager?.retainDeliveryClaim(entry.job);
-				this.yieldQueue.enqueue("async-result", entry);
+				this.yieldQueue.enqueue("async-result", { ...entry, ...deliveryText() });
 			}
 		});
 		if (delivered) this.yieldQueue.rearmIdle();

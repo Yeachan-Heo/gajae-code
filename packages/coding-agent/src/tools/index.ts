@@ -325,6 +325,8 @@ export interface ToolSession {
 	getSessionIdentityGeneration?: () => number;
 	/** Identity generations are local to one manager; a cold fork replaces that manager. */
 	getArtifactOwnerToken?: () => symbol;
+	/** Only the session that owns the job manager may use its rollback-aware Task scope. */
+	captureTaskArtifactOwner?: () => () => boolean;
 	/**
 	 * Opaque async-job ownership/lookup endpoint key. This is not a workflow or
 	 * path identity: workflow/session consumers must use getSessionId(). Only

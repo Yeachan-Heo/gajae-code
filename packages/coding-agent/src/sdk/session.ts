@@ -64,7 +64,7 @@ import {
 } from "../append-only-mode";
 import { type AsyncJob, AsyncJobManager, isBackgroundJobSupportEnabled, jobElapsedMs } from "../async";
 import { asyncJobEndpointId as deriveAsyncJobEndpointId } from "../async/endpoint-id";
-import { formatAsyncResultForFollowUp } from "../async/result-formatting";
+import { prepareAsyncDeliveryText } from "../async/result-formatting";
 import { resolveBrowserBackend } from "../browser-backend";
 import { loadCapability, reset as resetCapabilities } from "../capability";
 import { type Rule, ruleCapability, setActiveRules } from "../capability/rule";
@@ -3667,14 +3667,13 @@ async function createRegisteredSession(
 							}
 							// An unowned job may survive a fork. Keep its ordinary preview, but
 							// never write it into the successor or attach a predecessor reference.
-							const owner = getToolSessionManager();
-							const canPublish = () => job !== undefined && asyncJobManager!.isCurrentEndpointJob(job);
-							const allowArtifact = !deniedOwnedDelivery && canPublish();
-							const formattedResult = await formatAsyncResultForFollowUp(owner, result, allowArtifact);
-							const preview =
-								allowArtifact && formattedResult !== result
-									? await formatAsyncResultForFollowUp(owner, result, false)
-									: undefined;
+							const deliveryText = await prepareAsyncDeliveryText(
+								getToolSessionManager(),
+								asyncJobManager,
+								job,
+								result,
+								!deniedOwnedDelivery,
+							);
 							if (
 								foldDisposition.kind === "receipt" &&
 								job &&
@@ -3703,8 +3702,7 @@ async function createRegisteredSession(
 							session.yieldQueue.enqueue<AsyncResultEntry>("async-result", {
 								jobId,
 								generation: job?.generation ?? "",
-								result: (preview !== undefined && !canPublish() ? preview : formattedResult) + suffix,
-								...(preview !== undefined ? { preview: preview + suffix } : {}),
+								...deliveryText(suffix),
 								job,
 								durationMs,
 								...(foldDisposition.kind === "receipt" ? { foldReceipt: true } : {}),
@@ -4485,6 +4483,7 @@ async function createRegisteredSession(
 			getSessionId: () => getToolSessionManager().getSessionId(),
 			getSessionIdentityGeneration: () => getToolSessionManager().getSessionIdentityGeneration(),
 			getArtifactOwnerToken,
+			captureTaskArtifactOwner: asyncJobManagerOwned ? () => asyncJobManager!.captureTaskArtifactOwner() : undefined,
 			// Subagents inherit the parent's manager; its registered endpoint is
 			// authoritative for owned-registration keying and endpoint-first
 			// manager lookup (the child's own id is never registered), so tools
