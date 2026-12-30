@@ -55,6 +55,12 @@ describe("lifecycle per-session env validation (#6735)", () => {
 		expect(lifecycleSessionEnv({})).toEqual({});
 	});
 
+	test("#given empty env and unsetEnv overlays #then they normalize to absent", () => {
+		expect(lifecycleSessionEnv({ env: {}, unsetEnv: [] })).toEqual({});
+		expect(lifecycleSessionEnv({ env: {} })).toEqual({});
+		expect(lifecycleSessionEnv({ unsetEnv: [] })).toEqual({});
+	});
+
 	test("#given valid env and unsetEnv #then both are kept as supplied", () => {
 		expect(lifecycleSessionEnv({ env: { PATH: "/opt/a/bin", TENANT: "a" }, unsetEnv: ["CI"] })).toEqual({
 			env: { PATH: "/opt/a/bin", TENANT: "a" },

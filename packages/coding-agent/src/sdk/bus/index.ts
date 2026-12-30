@@ -79,6 +79,10 @@ import type { ClientBridge } from "../../session/client-bridge";
 import { attestHostAskAnswerSource } from "../../session/internal/ask-source-attestation";
 import { isQueuedSubmissionUncertainError } from "../../session/internal/prompt-ingress-refusal";
 import {
+	establishHostStorageIdentityForSessionManager,
+	hostStorageModuleForSessionManager,
+} from "../../session/session-manager";
+import {
 	createSessionWorkLease,
 	type SessionWorkLease,
 	type SessionWorkLeaseHandle,
@@ -10650,7 +10654,12 @@ export function createNotificationsExtension(
 
 			if (agentDir) {
 				try {
-					await ensureBroker({ agentDir });
+					await ensureBroker({
+						agentDir,
+						...(lifecycleStartupCapability?.hostSessionStorageModule
+							? { verifiedHostSessionStorageModule: lifecycleStartupCapability.hostSessionStorageModule }
+							: {}),
+					});
 					throwIfLifecycleStopped();
 					const index = await new SessionIndex(agentDir).open();
 					throwIfLifecycleStopped();
@@ -10660,6 +10669,8 @@ export function createNotificationsExtension(
 					const endpointMtimeMs = Number(endpointIdentity.mtimeNs) / 1_000_000;
 					const endpointFileId = `${endpointIdentity.dev}:${endpointIdentity.ino}`;
 					const hostProcessIncarnation = processIncarnation(process.pid);
+					const hostStorageModule = hostStorageModuleForSessionManager(ctx.sessionManager);
+					const hostStorageIdentity = establishHostStorageIdentityForSessionManager(ctx.sessionManager);
 					const direct = await reattestMasterSessionIdentity({
 						index,
 						locator,
@@ -10670,6 +10681,8 @@ export function createNotificationsExtension(
 						sessionId: id,
 						pid: process.pid,
 						processIncarnation: hostProcessIncarnation,
+						hostStorageModule,
+						hostStorageIdentity,
 					});
 					throwIfLifecycleStopped();
 					await host.registerWithBroker({
@@ -10698,6 +10711,8 @@ export function createNotificationsExtension(
 								...(hostProcessIncarnation ? { processIncarnation: hostProcessIncarnation } : {}),
 								endpointMtimeMs,
 								endpointFileId,
+								...(hostStorageModule === undefined ? {} : { hostStorageModule }),
+								...(hostStorageIdentity === undefined ? {} : { hostStorageIdentity }),
 								...(masterRole ? { masterRole } : {}),
 								...(options.ephemeral ? { ephemeral: true } : {}),
 								...(lifecycleRequestId ? { lifecycleRequestId } : {}),
@@ -10725,6 +10740,12 @@ export function createNotificationsExtension(
 									? {}
 									: { hostIncarnation: expected.hostIncarnation }),
 								...(expected.masterRole === undefined ? {} : { masterRole: expected.masterRole }),
+								...(expected.hostStorageModule === undefined
+									? {}
+									: { hostStorageModule: expected.hostStorageModule }),
+								...(expected.hostStorageIdentity === undefined
+									? {}
+									: { hostStorageIdentity: expected.hostStorageIdentity }),
 								activity: input.activity,
 								ts: input.activity.at,
 							});

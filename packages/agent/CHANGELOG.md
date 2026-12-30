@@ -2,6 +2,52 @@
 
 ## [Unreleased]
 
+## [0.24.3] - 2026-12-30
+
+## [0.24.2] - 2026-12-30
+
+### Added
+
+- Preserve client audio results through tool execution and keep private recordings out of remote compaction checkpoints.
+
+- Preserve native video tool results through execution and pair video calls with their outputs during OpenAI remote compaction (#8825).
+
+- Preserve private workspace video references across tool execution while excluding their samples from remote compaction.
+
+- `AgentOptions.disableReasoning` carries an explicit thinking-level Off to provider stream options instead of collapsing it into an omitted effort.
+
+- Added `AgentPromptOptions.startRefusal`: a run refused before it starts. The queued batch it would consume is still dequeued and reported `not-started` with that error, which the call then throws, without a provider request.
+
+### Changed
+
+- Compaction summary and update-summary prompts now include a `## Verified findings` section recording `path:lines ->` source-backed findings (including `checked, no problem`) as unverified notes to re-check, so compaction keeps prior checks without treating carried-forward claims as proof; generated-summary output clipping also preserves Verified findings or fails explicitly instead of dropping them (#8784).
+
+- Key `convertedContextCache` on stable context tokens instead of per-step config objects, store compact 64-bit message hashes, and stage incremental streaming deltas in `ManagedAttemptTransaction` to avoid O(T^2) full-message cloning during streaming.
+- Eliminate redundant per-turn `JSON.stringify` walks in `StablePrefix` and `PromptPrefixTracker` while keeping `#snapshot.tools` deeply frozen and preserving extensible `tool.parameters` views for provider schema symbol stamps.
+- Replace root `@gajae-code/ai` barrel imports in `branch-summarization` with direct subpath imports.
+
+- Optimized `PromptPrefixTracker` hot-path prefix telemetry tracking to reduce per-turn allocation and hashing overhead.
+
+- Switched `@gajae-code/agent-core` internal imports from `@gajae-code/ai` to `@gajae-code/ai/core` and lazy-loaded the OpenAI Codex request serializer inside remote compaction.
+
+- Extract zero-dependency `@gajae-code/agent-core/intent` leaf for `INTENT_FIELD`, stream and bound large conversation transcripts inside `generateSummary` / `generateTurnPrefixSummary` to avoid multi-copy compaction memory spikes, eliminate duplicate `structuredClone` calls on streaming assistant deltas in `agent-loop`, and cache deeply-frozen plain-JSON digests with SIMD `Bun.hash.xxHash64` acceleration in `PromptPrefixTracker`.
+
+### Fixed
+
+- Forward `onProviderDispatch` through compaction summaries, handoff, branch summaries, and remote compaction sends, preserving local refusal provenance and treating refused dispatches as terminal instead of retrying or falling back (#8599).
+
+- Codex inline compaction now charges a fixed image token estimate instead of counting base64 image data as text, shortens oversized retained user text with a truncation marker instead of dropping it, and keeps retained turns within the 64,000-token budget (#8842).
+
+- Codex inline compaction now sends the session's reasoning effort level through the same request serializer as a normal turn (including off and persistent levels), retries transient HTTP/stream failures up to twice with abortable backoff and a capped `Retry-After`, reuses the payload hook result across retries, and discards partial output from failed attempts before falling back to the local summary (#8843).
+
+- Compaction summaries no longer fail when `Verified findings` exceed the model output budget: both summary prompts state the whole-summary and findings token limits (25% share for findings), and an over-budget summary drops the oldest findings entries with one omission note instead of throwing.
+
+- An unresolved legacy `_i` pseudo-tool call now still reports the missing-name intent guidance instead of treating `_i` as an arbitrary invalid tool name (#8936).
+
+- Stop the agent turn with a clear tool-admission error after repeated batches where every tool call is rejected by tool admission, instead of feeding the same rejection back to the model indefinitely (#8991).
+
+- Tool progress updates produced after the originating run stream ended are now published through `AgentLoopConfig.onLateToolUpdate` instead of being dropped. Background jobs retain their update callback past `agent_end`, so final completion, failure, and cancellation states now reach session listeners and transcript cards.
+
 ## [0.24.1] - 2026-12-26
 
 ### Fixed

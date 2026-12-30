@@ -758,9 +758,27 @@ export interface SessionStorage extends SessionStorageReader {
 	 * Verified hard delete bound to exact identity evidence. Removes the verified
 	 * artifact directory first, revalidates, and unlinks the transcript last. Returns
 	 * typed partial-cleanup evidence for exact-identity retry; never returns success
-	 * for a partial deletion.
+	 * for a partial deletion. A provider may remove artifacts and transcript in one
+	 * call and return `{ kind: "deleted" }`. Replaying the target from a durable
+	 * pre-call receipt after an interruption must converge: when both are already
+	 * absent, return `{ kind: "deleted" }` or report the absent transcript as a `stat`
+	 * verification error; the broker treats absence of both as completion.
 	 */
 	deleteSessionVerified?(target: VerifiedSessionDeleteTarget): Promise<VerifiedSessionDeleteResult>;
+	/**
+	 * Capture exact artifact-directory authority before a verified delete detaches it.
+	 * Uses the same backend path mapping as deleteSessionVerified; returns absent when
+	 * no artifact directory exists and fails closed on a non-directory sibling.
+	 */
+	captureVerifiedDeleteArtifactsSync?(transcriptPath: string): SessionArtifactsDeletionAuthority;
+	/**
+	 * Verify that a real-name-removal backend retained only its payload-free
+	 * deterministic `.removing` namespace for the authorized artifact identity.
+	 */
+	verifyVerifiedDeleteArtifactsNamespaceScrubbedSync?(
+		plannedArtifactsPath: string,
+		identity: SessionStorageFileIdentity,
+	): boolean;
 	openWriter(path: string, options?: SessionStorageWriterOpenOptions): SessionStorageWriter;
 	/** Open a bounded synchronous byte-oriented writer for disposable sidecars. */
 	openBufferedWriter?(path: string, options?: SessionStorageWriterOpenOptions): SessionStorageBufferedWriter;
@@ -788,6 +806,10 @@ export interface SessionStorageFileIdentity {
 	mtimeNs: bigint;
 	sha256: string;
 }
+
+export type SessionArtifactsDeletionAuthority =
+	| { kind: "absent" }
+	| { kind: "present"; identity: SessionStorageFileIdentity; tree: NativeDirectoryTreeSnapshot };
 
 /** Kind of verification failure surfaced by {@link deleteSessionVerified}. */
 export type VerifiedDeleteFailureKind =
@@ -1008,31 +1030,36 @@ type NativeExactUnlinkResult =
 			retainedPlaceholderPath?: string;
 			retainedUnknownPath?: string;
 	  };
-type NativeExactUnlink = (
-	path: string,
-	identity: {
-		dev: bigint;
-		ino: bigint;
-		nlink?: bigint;
-		size: bigint;
-		mtimeNs: bigint;
-		ctimeNs?: bigint;
-		parentDev?: bigint;
-		parentIno?: bigint;
-		/** Required for regular-file deletion; directories are identity-bound only. */
-		sha256?: string;
-		directory?: boolean;
-		/** Optional caller-planned no-replace quarantine destination component. */
-		quarantineName?: string;
-	},
-) => NativeExactUnlinkResult;
+interface NativeExactUnlinkIdentity {
+	dev: bigint;
+	ino: bigint;
+	nlink?: bigint;
+	size: bigint;
+	mtimeNs: bigint;
+	ctimeNs?: bigint;
+	/** Required for regular-file deletion; directories are identity-bound only. */
+	sha256?: string;
+	parentDev?: bigint;
+	parentIno?: bigint;
+	directory?: boolean;
+	/** Optional caller-planned no-replace quarantine destination component. */
+	quarantineName?: string;
+}
 
-function retainedUnlink(pathname: string, identity: Parameters<NativeExactUnlink>[1]): NativeExactUnlinkResult {
+type NativeExactUnlink = (path: string, identity: NativeExactUnlinkIdentity) => NativeExactUnlinkResult;
+
+type NativeExactUnlinkDirect = (path: string, identity: NativeExactUnlinkIdentity) => NativeExactUnlinkResult;
+
+function retainedUnlink(pathname: string, identity: NativeExactUnlinkIdentity): NativeExactUnlinkResult {
 	return (nativeSessionStorage().exactUnlinkRetained as unknown as NativeExactUnlink)(pathname, identity);
 }
 
-function nativeExactUnlink(pathname: string, identity: Parameters<NativeExactUnlink>[1]): NativeExactUnlinkResult {
+function nativeExactUnlink(pathname: string, identity: NativeExactUnlinkIdentity): NativeExactUnlinkResult {
 	return (nativeSessionStorage().exactUnlink as unknown as NativeExactUnlink)(pathname, identity);
+}
+
+function nativeExactUnlinkDirect(pathname: string, identity: NativeExactUnlinkIdentity): NativeExactUnlinkResult {
+	return (nativeSessionStorage().exactUnlinkDirect as unknown as NativeExactUnlinkDirect)(pathname, identity);
 }
 
 type NativeDirectoryTreeEntry = {
@@ -1893,6 +1920,164 @@ function removeDirectoryTreeExact(
 	parentIdentity: { dev: bigint; ino: bigint },
 ): NativeExactUnlinkResult {
 	return nativeDirectoryTreeApi().exactRemoveDirectoryTree(pathname, snapshot, parentIdentity);
+}
+
+const emptyFileSha256 = createHash("sha256").update("").digest("hex");
+
+type NativeFileEntryProbe =
+	| { kind: "absent" }
+	| { kind: "invalid" }
+	| { kind: "file"; stat: fs.BigIntStats }
+	| { kind: "other"; stat: fs.BigIntStats };
+
+function probeNativeFileEntry(pathname: string): NativeFileEntryProbe {
+	try {
+		const stat = fs.lstatSync(pathname, { bigint: true });
+		if (stat.isSymbolicLink()) return { kind: "invalid" };
+		if (stat.isFile()) return { kind: "file", stat };
+		return { kind: "other", stat };
+	} catch (error) {
+		return isEnoent(error) ? { kind: "absent" } : { kind: "invalid" };
+	}
+}
+
+/**
+ * Complete a verified hard delete whose native exchange crashed after moving the
+ * transcript to the persisted planned quarantine path but before returning the
+ * detached path to the broker receipt. The canonical path may hold the native
+ * exchange placeholder, a possible successor, or nothing. Remove a provable
+ * empty placeholder and the ledger-bound quarantined inode, but never consume a
+ * non-empty successor; keep that outcome pending for explicit reconciliation.
+ *
+ * The remaining quarantine inode is detached through the canonical path when it is free
+ * (a path already recorded in the receipt), or through a deterministic `.removing`
+ * alias of the recorded quarantine while a successor occupies the canonical path. A
+ * process loss between that rename and unlink therefore always leaves the authorized
+ * inode at a path the next replay can select.
+ */
+function reconcilePlannedTranscriptQuarantine(input: {
+	transcriptPath: string;
+	plannedTranscriptPath: string;
+	quarantineTranscriptPath: string;
+	transcriptIdentity: SessionStorageFileIdentity;
+	parentIdentity: { dev: bigint; ino: bigint };
+}): VerifiedSessionDeleteResult {
+	const { transcriptPath, plannedTranscriptPath, quarantineTranscriptPath, transcriptIdentity, parentIdentity } =
+		input;
+	const recoveryAlias = `${plannedTranscriptPath}.removing`;
+	const pending = (
+		message: string,
+		retained?: { successor?: string; unknown?: string },
+	): VerifiedSessionDeleteResult => ({
+		kind: "cleanup_pending",
+		phase: "transcript",
+		error: new SessionDeleteVerificationError("identity", message),
+		transcriptIdentity,
+		...(retained?.successor ? { retainedSuccessorPath: retained.successor } : {}),
+		...(retained?.unknown ? { retainedUnknownPath: retained.unknown } : {}),
+	});
+	if (quarantineTranscriptPath !== plannedTranscriptPath && quarantineTranscriptPath !== recoveryAlias)
+		return pending("Transcript quarantine path is not a recorded recovery destination.");
+	const planned = probeNativeFileEntry(quarantineTranscriptPath);
+	if (
+		planned.kind !== "file" ||
+		planned.stat.dev !== transcriptIdentity.dev ||
+		planned.stat.ino !== transcriptIdentity.ino ||
+		planned.stat.nlink !== 1n
+	)
+		return pending("Planned transcript quarantine does not match the authorized transcript identity.");
+	const canonical = probeNativeFileEntry(transcriptPath);
+	if (
+		canonical.kind === "file" &&
+		canonical.stat.dev === transcriptIdentity.dev &&
+		canonical.stat.ino === transcriptIdentity.ino
+	)
+		return pending("Transcript pathname still holds the authorized transcript during quarantine reconciliation.");
+	let canonicalAvailable = canonical.kind === "absent";
+	let retainedSuccessorPath: string | undefined;
+	let retainedUnknownPath: string | undefined;
+	if (canonical.kind === "file" && canonical.stat.size === 0n && canonical.stat.nlink === 1n) {
+		const removedPlaceholder = nativeExactUnlinkDirect(transcriptPath, {
+			dev: canonical.stat.dev,
+			ino: canonical.stat.ino,
+			nlink: canonical.stat.nlink,
+			size: 0n,
+			mtimeNs: canonical.stat.mtimeNs,
+			parentDev: parentIdentity.dev,
+			parentIno: parentIdentity.ino,
+			sha256: emptyFileSha256,
+			quarantineName: `.gjc-delete-${randomUUID()}-placeholder`,
+		});
+		if (removedPlaceholder.ok) {
+			canonicalAvailable = true;
+		} else {
+			const after = probeNativeFileEntry(transcriptPath);
+			if (after.kind === "absent") canonicalAvailable = true;
+			else if (after.kind === "file") retainedSuccessorPath = transcriptPath;
+			else retainedUnknownPath = transcriptPath;
+		}
+	} else if (canonical.kind === "file") {
+		retainedSuccessorPath = transcriptPath;
+	} else if (canonical.kind !== "absent") {
+		retainedUnknownPath = transcriptPath;
+	}
+	const destinationPath = canonicalAvailable
+		? transcriptPath
+		: quarantineTranscriptPath === recoveryAlias
+			? plannedTranscriptPath
+			: recoveryAlias;
+	const plannedIdentity =
+		planned.stat.size === 0n
+			? {
+					dev: transcriptIdentity.dev,
+					ino: transcriptIdentity.ino,
+					nlink: 1n,
+					size: 0n,
+					mtimeNs: planned.stat.mtimeNs,
+					parentDev: parentIdentity.dev,
+					parentIno: parentIdentity.ino,
+					sha256: emptyFileSha256,
+					quarantineName: path.basename(destinationPath),
+				}
+			: planned.stat.size === BigInt(transcriptIdentity.size) && planned.stat.mtimeNs === transcriptIdentity.mtimeNs
+				? {
+						dev: transcriptIdentity.dev,
+						ino: transcriptIdentity.ino,
+						nlink: transcriptIdentity.nlink ?? 1n,
+						size: BigInt(transcriptIdentity.size),
+						mtimeNs: transcriptIdentity.mtimeNs,
+						parentDev: parentIdentity.dev,
+						parentIno: parentIdentity.ino,
+						sha256: transcriptIdentity.sha256,
+						quarantineName: path.basename(destinationPath),
+					}
+				: undefined;
+	if (!plannedIdentity)
+		return pending("Planned transcript quarantine content does not match the authorized transcript identity.", {
+			successor: retainedSuccessorPath,
+			unknown: retainedUnknownPath,
+		});
+	const removedPlanned = nativeExactUnlinkDirect(quarantineTranscriptPath, plannedIdentity);
+	if (!removedPlanned.ok) {
+		if (removedPlanned.code !== "not_found")
+			return {
+				kind: "cleanup_pending",
+				phase: "transcript",
+				error: new SessionDeleteVerificationError(
+					"identity",
+					`Planned transcript quarantine cleanup failed: ${removedPlanned.code}`,
+				),
+				transcriptIdentity,
+				...(retainedSuccessorPath ? { retainedSuccessorPath } : {}),
+				...(retainedUnknownPath ? { retainedUnknownPath } : {}),
+			};
+	}
+	if (retainedSuccessorPath || retainedUnknownPath)
+		return pending("Original transcript pathname became occupied during exchange-placeholder reconciliation.", {
+			successor: retainedSuccessorPath,
+			unknown: retainedUnknownPath,
+		});
+	return { kind: "deleted" };
 }
 
 /** Generic Windows removal drops children one by one. Instead park the entire
@@ -4255,8 +4440,13 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 					"containment",
 					"Derived artifact listing escaped the transcript parent",
 				);
-			// Verify the enumerated spill through the requested transcript spelling as well.
-			const requested = resolved + resolvedCandidate.slice(resolved.length);
+			// Prefer the transcript spelling for a real alias entry, but authorize the
+			// listed path directly when the directory only contains that spelling.
+			const aliasRequested = resolved + resolvedCandidate.slice(resolved.length);
+			const requested =
+				aliasRequested !== resolvedCandidate && derivedPathPresent(aliasRequested)
+					? aliasRequested
+					: resolvedCandidate;
 			if (!isDerivedSessionMemoryFile(requested, transcriptBase)) continue;
 			// Windows directories can be case-sensitive. A folded match is only a
 			// candidate until its transcript spelling names the same live file.
@@ -5118,6 +5308,37 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 	 * revalidate, transcript last. Partial deletion returns typed cleanup_pending
 	 * evidence; identity/symlink/containment/header/cwd mismatch throws.
 	 */
+	captureVerifiedDeleteArtifactsSync(transcriptPath: string): SessionArtifactsDeletionAuthority {
+		const artifactsDir = transcriptPath.endsWith(".jsonl") ? transcriptPath.slice(0, -6) : transcriptPath;
+		const identity = this.#optionalDirectoryIdentity(artifactsDir);
+		if (!identity) return { kind: "absent" };
+		return { kind: "present", identity, tree: snapshotDirectoryTree(artifactsDir) };
+	}
+
+	verifyVerifiedDeleteArtifactsNamespaceScrubbedSync(
+		plannedArtifactsPath: string,
+		identity: SessionStorageFileIdentity,
+	): boolean {
+		const retainedPath = `${plannedArtifactsPath}.removing`;
+		try {
+			const retainedIdentity = this.#optionalDirectoryIdentity(retainedPath);
+			if (!retainedIdentity || retainedIdentity.dev !== identity.dev || retainedIdentity.ino !== identity.ino)
+				return false;
+			const tree = snapshotDirectoryTree(retainedPath);
+			return (
+				tree.rootDev === String(identity.dev) &&
+				tree.rootIno === String(identity.ino) &&
+				tree.entries.every(
+					entry =>
+						entry.kind === "directory" ||
+						(entry.kind === "file" && entry.size === "0" && entry.sha256 === emptyFileSha256),
+				)
+			);
+		} catch {
+			return false;
+		}
+	}
+
 	async deleteSessionVerified(
 		target: VerifiedSessionDeleteTarget,
 		inspectProtocol?: ManagedGcProtocolScopeInspector,
@@ -5273,10 +5494,62 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				"Transcript parent identity does not match authorization",
 			);
 		const authorizedTranscriptParentIdentity = transcriptParentIdentity ?? parentIdentity;
+		const hasTaskArtifactOwnerAuthority = [
+			ownerEvidenceValue,
+			taskArtifactOwnerStorageContext,
+			ownerOutcomeValue,
+			ownerTranscriptDeletedValue,
+			deferTaskArtifactOwnerRetirement,
+			ownerRetiredValue,
+			ownerContinuationValue,
+			ownerPayloadRetiredValue,
+			ownerNamespaceRetainedValue,
+		].some(value => value !== undefined);
+		let retainedTranscriptSideAuthorityActive = false;
+		if (!hasDetachedTranscript && artifactsRemoved === true && !hasTaskArtifactOwnerAuthority) {
+			retainedTranscriptSideAuthorityActive = [
+				retainedTranscriptSuccessorPath,
+				retainedTranscriptUnknownPath,
+				retainedTranscriptPlaceholderPath,
+			].some(candidate => candidate !== undefined && probeNativeFileEntry(candidate).kind !== "absent");
+		}
+		let exchangeRecoveryActive = false;
+		let exchangeRecoveryQuarantinePath: string | undefined;
+		if (
+			!hasDetachedTranscript &&
+			artifactsRemoved === true &&
+			plannedTranscriptPath !== undefined &&
+			!hasTaskArtifactOwnerAuthority &&
+			transcriptIdentity.nlink === 1n
+		) {
+			const canonicalProbe = probeNativeFileEntry(transcriptPath);
+			const canonicalHoldsAuthorizedInode =
+				canonicalProbe.kind === "file" &&
+				canonicalProbe.stat.dev === transcriptIdentity.dev &&
+				canonicalProbe.stat.ino === transcriptIdentity.ino;
+			const quarantineHoldsAuthorizedInode = (candidate: string): boolean => {
+				const probe = probeNativeFileEntry(candidate);
+				return (
+					probe.kind === "file" &&
+					probe.stat.dev === transcriptIdentity.dev &&
+					probe.stat.ino === transcriptIdentity.ino &&
+					probe.stat.nlink === 1n
+				);
+			};
+			exchangeRecoveryQuarantinePath = [plannedTranscriptPath, `${plannedTranscriptPath}.removing`].find(
+				quarantineHoldsAuthorizedInode,
+			);
+			exchangeRecoveryActive = !canonicalHoldsAuthorizedInode && exchangeRecoveryQuarantinePath !== undefined;
+		}
 		let initial: { snapshot: SessionStorageSnapshot } | undefined;
 		if (ownerTranscriptDeletedValue === true && pathPresentNoFollow(transcriptPath))
 			throw new SessionDeleteVerificationError("artifacts", "task_artifact_owner_transcript_deleted_mismatch");
-		if (!hasDetachedTranscript && ownerTranscriptDeletedValue !== true) {
+		if (
+			!hasDetachedTranscript &&
+			ownerTranscriptDeletedValue !== true &&
+			!exchangeRecoveryActive &&
+			!retainedTranscriptSideAuthorityActive
+		) {
 			try {
 				initial = this.#verifiedReadAndHeader(transcriptPath, sessionId, cwd);
 			} catch (error) {
@@ -5624,11 +5897,79 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		if (!artifactsIdentity && expectedArtifactsIdentity && !detachedArtifactsPath && !artifactsRemoved) {
 			// Absence at the original path alone is not completion: native recursive removal
 			// may retain the planned root or its deterministic `.removing` final-stage root.
-			if (pathPresentNoFollow(plannedArtifactsPath) || pathPresentNoFollow(artifactRemovalRoot))
+			const retainedCandidates = [plannedArtifactsPath, artifactRemovalRoot].filter(candidate =>
+				pathPresentNoFollow(candidate),
+			);
+			if (retainedCandidates.length === 0) {
+				if (!expectedArtifactsTree)
+					throw new SessionDeleteVerificationError(
+						"artifacts",
+						"Artifact removal cannot be inferred from canonical-path absence without a persisted tree snapshot",
+					);
+				return await finishArtifactPhase();
+			}
+			if (!expectedArtifactsTree)
 				throw new SessionDeleteVerificationError(
 					"artifacts",
 					"Authorized artifact removal root remains after restart",
 				);
+			for (const candidate of retainedCandidates) {
+				const retainedIdentity = this.#optionalDirectoryIdentity(candidate);
+				if (
+					!retainedIdentity ||
+					retainedIdentity.dev !== expectedArtifactsIdentity.dev ||
+					retainedIdentity.ino !== expectedArtifactsIdentity.ino
+				)
+					throw new SessionDeleteVerificationError(
+						"artifacts",
+						"Detached artifact identity changed before restart reconciliation",
+					);
+				const removal = removeDirectoryTreeExact(
+					candidate,
+					expectedArtifactsTree,
+					authorizedTranscriptParentIdentity,
+				);
+				if (removal.ok) continue;
+				const retainedRoot = removal.detachedPath ?? candidate;
+				if (retainedRoot !== candidate && retainedRoot !== retainedArtifactRoot(candidate))
+					throw new SessionDeleteVerificationError(
+						"artifacts",
+						"Native artifact removal returned an unauthorized root",
+					);
+				const retainedTree = snapshotDirectoryTree(retainedRoot);
+				if (
+					retainedTree.rootDev !== String(expectedArtifactsIdentity.dev) ||
+					retainedTree.rootIno !== String(expectedArtifactsIdentity.ino)
+				)
+					throw new SessionDeleteVerificationError(
+						"artifacts",
+						"Retained artifact root identity changed during partial cleanup",
+					);
+				if (!retainedTreeDoesNotExpandAuthority(expectedArtifactsTree, retainedTree))
+					throw new SessionDeleteVerificationError(
+						"artifacts",
+						"Partial artifact cleanup expanded retained tree authority",
+					);
+				return {
+					kind: "cleanup_pending",
+					phase: "artifacts",
+					error: new SessionDeleteVerificationError(
+						"artifacts",
+						`Exact detached artifact removal rejected: ${removal.code}`,
+					),
+					artifactsIdentity: expectedArtifactsIdentity,
+					detachedArtifactsPath: retainedRoot,
+					artifactsTree: retainedTree,
+					...((removal as typeof removal & { payloadDurable?: boolean }).payloadDurable === true
+						? { artifactsPayloadDurable: true as const }
+						: {}),
+					...(removal.retainedSuccessorPath ? { retainedSuccessorPath: removal.retainedSuccessorPath } : {}),
+					...(removal.retainedPlaceholderPath ? { retainedPlaceholderPath: removal.retainedPlaceholderPath } : {}),
+					...(removal.retainedUnknownPath ? { retainedUnknownPath: removal.retainedUnknownPath } : {}),
+					transcriptIdentity,
+					...ownerResultFields(),
+				};
+			}
 			return await finishArtifactPhase();
 		}
 
@@ -5837,6 +6178,78 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			}
 		}
 		if (ownerTranscriptDeleted) return { kind: "deleted", ...ownerResultFields() };
+		if (
+			exchangeRecoveryActive &&
+			plannedTranscriptPath !== undefined &&
+			exchangeRecoveryQuarantinePath !== undefined
+		) {
+			return reconcilePlannedTranscriptQuarantine({
+				transcriptPath,
+				plannedTranscriptPath,
+				quarantineTranscriptPath: exchangeRecoveryQuarantinePath,
+				transcriptIdentity,
+				parentIdentity: authorizedTranscriptParentIdentity,
+			});
+		}
+		if (retainedTranscriptSideAuthorityActive)
+			return {
+				kind: "cleanup_pending",
+				phase: "transcript",
+				error: new SessionDeleteVerificationError(
+					"identity",
+					"Retained transcript side authority remains after cleanup reconciliation.",
+				),
+				transcriptIdentity,
+				...(retainedTranscriptSuccessorPath ? { retainedSuccessorPath: retainedTranscriptSuccessorPath } : {}),
+				...(retainedTranscriptPlaceholderPath
+					? { retainedPlaceholderPath: retainedTranscriptPlaceholderPath }
+					: {}),
+				...(retainedTranscriptUnknownPath ? { retainedUnknownPath: retainedTranscriptUnknownPath } : {}),
+			};
+		if (
+			!hasDetachedTranscript &&
+			artifactsRemoved === true &&
+			plannedTranscriptPath !== undefined &&
+			!hasTaskArtifactOwnerAuthority
+		) {
+			const canonicalProbe = probeNativeFileEntry(transcriptPath);
+			const plannedProbe = probeNativeFileEntry(plannedTranscriptPath);
+			const canonicalHoldsAuthorizedInode =
+				canonicalProbe.kind === "file" &&
+				canonicalProbe.stat.dev === transcriptIdentity.dev &&
+				canonicalProbe.stat.ino === transcriptIdentity.ino;
+			const plannedIsStalePlaceholder =
+				plannedProbe.kind === "file" &&
+				plannedProbe.stat.size === 0n &&
+				plannedProbe.stat.nlink === 1n &&
+				!(plannedProbe.stat.dev === transcriptIdentity.dev && plannedProbe.stat.ino === transcriptIdentity.ino);
+			if (canonicalHoldsAuthorizedInode && plannedIsStalePlaceholder) {
+				// A crash between native placeholder creation and the exchange leaves only
+				// the empty quarantine placeholder at the planned destination.
+				const removedPlaceholder = nativeExactUnlinkDirect(plannedTranscriptPath, {
+					dev: plannedProbe.stat.dev,
+					ino: plannedProbe.stat.ino,
+					nlink: plannedProbe.stat.nlink,
+					size: 0n,
+					mtimeNs: plannedProbe.stat.mtimeNs,
+					parentDev: authorizedTranscriptParentIdentity.dev,
+					parentIno: authorizedTranscriptParentIdentity.ino,
+					sha256: emptyFileSha256,
+					quarantineName: `.gjc-delete-${randomUUID()}-placeholder`,
+				});
+				if (!removedPlaceholder.ok && removedPlaceholder.code !== "not_found")
+					return {
+						kind: "cleanup_pending",
+						phase: "transcript",
+						error: new SessionDeleteVerificationError(
+							"identity",
+							`Stale transcript quarantine placeholder cleanup failed: ${removedPlaceholder.code}`,
+						),
+						transcriptIdentity,
+					};
+			}
+		}
+
 		const unlinkTranscript: NativeExactUnlink = (file, identity) => {
 			if (!target.retainTranscriptProof) return nativeExactUnlink(file, identity);
 			// Rename can advance ctime. Pin the generation observed at the live or
@@ -6538,6 +6951,27 @@ export class MemorySessionStorage implements SessionStorage {
 		const entry = this.#files.get(path);
 		if (!entry) throw new Error(`File not found: ${path}`);
 		return { bytes: Buffer.from(entry.content), stat: this.#statFor(entry) };
+	}
+	readSnapshotBoundedSync(path: string, maxBytes: number): SessionStorageSnapshot {
+		if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new RangeError("Invalid session snapshot byte bound");
+		const entry = this.#files.get(path);
+		if (!entry) throw new Error(`File not found: ${path}`);
+		if (entry.content.byteLength > maxBytes) throw new Error("snapshot_exceeds_bound");
+		return { bytes: Buffer.from(entry.content), stat: this.#statFor(entry) };
+	}
+	captureVerifiedDeleteArtifactsSync(transcriptPath: string): SessionArtifactsDeletionAuthority {
+		const artifactsPath = transcriptPath.endsWith(".jsonl") ? transcriptPath.slice(0, -6) : transcriptPath;
+		if (this.#files.has(artifactsPath))
+			throw new SessionDeleteVerificationError("artifacts", "Artifact path exists but is not a directory");
+		return { kind: "absent" };
+	}
+	verifyVerifiedDeleteArtifactsNamespaceScrubbedSync(
+		plannedArtifactsPath: string,
+		_identity: SessionStorageFileIdentity,
+	): boolean {
+		return [plannedArtifactsPath, `${plannedArtifactsPath}.removing`].every(
+			candidate => !this.#files.has(candidate) || this.#files.get(candidate)?.content.byteLength === 0,
+		);
 	}
 	/**
 	 * Bounded recorded-length read with descriptor identity validation: mirrors the
