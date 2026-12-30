@@ -4,10 +4,12 @@ import { getTrustedHomeDir } from "@gajae-code/utils/dirs";
 import { parseShellEnvFile, projectEnvDirs } from "@gajae-code/utils/env-file";
 
 /**
- * Scan zsh files in interactive login order, then Bash files. Only static assignments are
- * interpreted; shell code is never executed to discover PATH.
+ * Startup files for the active shell, in the order a login shell reads them. Only static
+ * assignments are interpreted; shell code is never executed to discover PATH. Files from another
+ * shell family are not read, so a legacy Bash file cannot override a zsh PATH or vice versa.
  */
-const SHELL_STARTUP_FILES = [".zshenv", ".zprofile", ".zshrc", ".zlogin", ".bash_profile", ".bashrc"] as const;
+const ZSH_STARTUP_FILES = [".zshenv", ".zprofile", ".zshrc", ".zlogin"] as const;
+const BASH_STARTUP_FILES = [".bash_profile", ".bashrc"] as const;
 
 /**
  * Standard hidden per-user install directories a Finder-launched app does not inherit. Kept to
@@ -46,6 +48,8 @@ export interface GuiPathOptions {
 	home?: string | null | undefined;
 	/** Platform to resolve for; defaults to process.platform. Only macOS GUI launches need augmentation. */
 	platform?: NodeJS.Platform;
+	/** Active shell whose startup files are read; defaults to the inherited SHELL. */
+	shell?: string | null | undefined;
 }
 
 function usableAbsolutePath(value: string | undefined): value is string {
@@ -95,10 +99,18 @@ function parseShellPathValue(value: string, home: string | undefined): string[] 
 	return entries;
 }
 
-function shellStartupPathEntries(home: string | undefined): string[] {
+function shellStartupFiles(shell: string | undefined): ReadonlyArray<string> {
+	if (shell === undefined || shell.length === 0 || shell.includes("\0")) return [];
+	const name = path.posix.basename(shell);
+	if (name === "zsh") return ZSH_STARTUP_FILES;
+	if (name === "bash") return BASH_STARTUP_FILES;
+	return [];
+}
+
+function shellStartupPathEntries(home: string | undefined, shell: string | undefined): string[] {
 	if (home === undefined) return [];
 	let shellPath: string | undefined;
-	for (const filename of SHELL_STARTUP_FILES) {
+	for (const filename of shellStartupFiles(shell)) {
 		const parsed = parseShellEnvFile(path.posix.join(home, filename));
 		if (parsed.PATH !== undefined) shellPath = parsed.PATH;
 	}
@@ -131,9 +143,10 @@ function mergePathEntries(inheritedPath: string | undefined, additions: Readonly
 export function resolveGuiPath(options: GuiPathOptions = {}): string | undefined {
 	if ((options.platform ?? process.platform) !== "darwin") return undefined;
 	const home = options.home === undefined ? trustedGuiHome() : usableHome(options.home ?? undefined);
+	const shell = options.shell === undefined ? process.env.SHELL : (options.shell ?? undefined);
 	const homeEntries = home === undefined ? [] : USER_INSTALL_DIRS.map(directory => path.posix.join(home, directory));
 	return mergePathEntries(options.inheritedPath, [
-		...shellStartupPathEntries(home),
+		...shellStartupPathEntries(home, shell),
 		...homeEntries,
 		...EXPLICIT_GUI_DIRS,
 	]);

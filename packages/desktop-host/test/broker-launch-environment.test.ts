@@ -44,6 +44,24 @@ test("a shared broker preserves a caller-supplied project-MCP restriction", () =
 	expect(broker.GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN).toBe("1");
 });
 
+test("both Host preparation passes preserve SDK opt-outs without forwarding routing overrides", () => {
+	for (const isolated of ["0", "1"]) {
+		const prepared: Record<string, string | undefined> = {
+			...inherited(),
+			GJC_DESKTOP_ISOLATED: isolated,
+			GJC_SDK_DISABLE: "1",
+			GJC_SDK_BROKER_AUTOSTART: "0",
+			GJC_SDK_SESSION_COMMAND: "/unexpected/command",
+		};
+		for (let pass = 0; pass < 2; pass++) {
+			prepareDesktopEnvironment(prepared, "/data");
+			expect(prepared.GJC_SDK_DISABLE).toBe("1");
+			expect(prepared.GJC_SDK_BROKER_AUTOSTART).toBe("0");
+			expect(prepared.GJC_SDK_SESSION_COMMAND).toBeUndefined();
+		}
+	}
+});
+
 test("both Host preparation passes retain only restrictive ACP permission settings", () => {
 	for (const mode of ["deny", " DENY ", "invalid", "allow", " ", undefined]) {
 		const prepared: Record<string, string | undefined> = {

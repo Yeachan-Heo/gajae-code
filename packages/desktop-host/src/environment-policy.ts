@@ -114,7 +114,12 @@ export function prepareDesktopEnvironment(environment: Record<string, string | u
 		return mode && mode !== "allow";
 	});
 	const normal = environment.DEVIN_PERMISSION_MODE?.trim().toLowerCase() === "normal";
+	// The SDK consults these opt-outs in the client, before any broker is spawned.
+	const disableSdk = environment.GJC_SDK_DISABLE === "1";
+	const attachOnly = environment.GJC_SDK_BROKER_AUTOSTART === "0";
 	isolateEnvironment(environment);
+	if (disableSdk) environment.GJC_SDK_DISABLE = "1";
+	if (attachOnly) environment.GJC_SDK_BROKER_AUTOSTART = "0";
 	// Project plugin bundles are repository-controlled code; the Desktop Host has no
 	// durable user consent flow for them, so every session in its process excludes them.
 	environment.GJC_DISABLE_PROJECT_PLUGINS = "1";

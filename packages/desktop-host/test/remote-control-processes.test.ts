@@ -352,6 +352,19 @@ const heldBy = (rows: OwnerRow[]) =>
 	Object.fromEntries(rows.map(row => [row.sessionId, `${row.holder?.surface}:${row.holder?.pid}`]));
 
 test.if(supported)(
+	"GJC_SDK_DISABLE keeps the managed writer local without publishing an endpoint",
+	async () => {
+		const f = await startFixture(1);
+		const conversation = f.conversations[0]!;
+		const app = await startAppHost(f, [conversation.id], undefined, undefined, { GJC_SDK_DISABLE: "1" });
+		expect((await app.snapshot()).find(row => row.id === conversation.id)?.userTexts).toEqual(["app turn 0"]);
+		expect(heldBy(await owners(f))).toEqual({ [conversation.sessionId]: `app:${app.pid}` });
+		expect(await liveRows(f, conversation.sessionId)).toEqual([]);
+	},
+	90_000,
+);
+
+test.if(supported)(
 	"a remote prompt to a conversation the app holds runs in the app's session and shows in the app, with no second writer",
 	async () => {
 		const f = await startFixture(1);

@@ -16,7 +16,9 @@ test("Finder PATH keeps the app bundle first and appends login, hidden-home, and
 		const bundle = "/Applications/Gajae Code.app/Contents/MacOS";
 		const inherited = `${bundle}:/usr/bin:/bin:/usr/sbin:/sbin`;
 		await Bun.write(path.join(home, ".zprofile"), "export PATH=/synthetic/login/bin:/synthetic/login/tools\n");
-		const entries = pathEntries(resolveGuiPath({ inheritedPath: inherited, home, platform: "darwin" }));
+		const entries = pathEntries(
+			resolveGuiPath({ inheritedPath: inherited, home, shell: "/bin/zsh", platform: "darwin" }),
+		);
 		expect(entries.slice(0, 5)).toEqual([bundle, "/usr/bin", "/bin", "/usr/sbin", "/sbin"]);
 		expect(entries).toContain("/synthetic/login/bin");
 		expect(entries).toContain("/synthetic/login/tools");
@@ -37,10 +39,69 @@ test("reads static PATH from .zlogin after .zshrc without executing it", async (
 		const marker = path.join(home, "marker");
 		await Bun.write(path.join(home, ".zshrc"), "export PATH=/synthetic/zshrc/bin\n");
 		await Bun.write(path.join(home, ".zlogin"), `touch "${marker}"\nexport PATH=/synthetic/zlogin/bin\n`);
-		const entries = pathEntries(resolveGuiPath({ inheritedPath: "/usr/bin:/bin", home, platform: "darwin" }));
+		const entries = pathEntries(
+			resolveGuiPath({ inheritedPath: "/usr/bin:/bin", home, shell: "/bin/zsh", platform: "darwin" }),
+		);
 		expect(entries).toContain("/synthetic/zlogin/bin");
 		expect(entries).not.toContain("/synthetic/zshrc/bin");
 		expect(await Bun.file(marker).exists()).toBe(false);
+	});
+});
+
+test("reads only zsh startup files for a zsh user when Bash startup files conflict", async () => {
+	await withHomeAsync(async home => {
+		await Bun.write(path.join(home, ".zprofile"), "export PATH=/synthetic/zsh/login/bin\n");
+		await Bun.write(path.join(home, ".bash_profile"), "export PATH=/synthetic/bash/profile/bin\n");
+		await Bun.write(path.join(home, ".bashrc"), "export PATH=/synthetic/bash/interactive/bin\n");
+		const entries = pathEntries(
+			resolveGuiPath({
+				inheritedPath: "/usr/bin:/bin",
+				home,
+				shell: "/bin/zsh",
+				platform: "darwin",
+			}),
+		);
+		expect(entries).toContain("/synthetic/zsh/login/bin");
+		expect(entries).not.toContain("/synthetic/bash/profile/bin");
+		expect(entries).not.toContain("/synthetic/bash/interactive/bin");
+	});
+});
+
+test("reads only Bash startup files for a Bash user when zsh startup files conflict", async () => {
+	await withHomeAsync(async home => {
+		await Bun.write(path.join(home, ".bash_profile"), "export PATH=/synthetic/bash/profile/bin\n");
+		await Bun.write(path.join(home, ".bashrc"), "export PATH=/synthetic/bash/interactive/bin\n");
+		await Bun.write(path.join(home, ".zlogin"), "export PATH=/synthetic/zsh/login/bin\n");
+		const entries = pathEntries(
+			resolveGuiPath({
+				inheritedPath: "/usr/bin:/bin",
+				home,
+				shell: "/opt/homebrew/bin/bash",
+				platform: "darwin",
+			}),
+		);
+		expect(entries).toContain("/synthetic/bash/interactive/bin");
+		expect(entries).not.toContain("/synthetic/bash/profile/bin");
+		expect(entries).not.toContain("/synthetic/zsh/login/bin");
+	});
+});
+
+test("does not read another shell family's PATH when the active shell is neither zsh nor Bash", async () => {
+	await withHomeAsync(async home => {
+		await Bun.write(path.join(home, ".zshrc"), "export PATH=/synthetic/zsh/bin\n");
+		await Bun.write(path.join(home, ".bashrc"), "export PATH=/synthetic/bash/bin\n");
+		for (const shell of ["/usr/bin/fish", null]) {
+			const entries = pathEntries(
+				resolveGuiPath({
+					inheritedPath: "/usr/bin:/bin",
+					home,
+					shell,
+					platform: "darwin",
+				}),
+			);
+			expect(entries).not.toContain("/synthetic/zsh/bin");
+			expect(entries).not.toContain("/synthetic/bash/bin");
+		}
 	});
 });
 
@@ -57,7 +118,9 @@ test("parses static shell PATH assignments without executing shell configuration
 				`export DYNAMIC="$HOME/.dynamic/bin"`,
 			].join("\n"),
 		);
-		const entries = pathEntries(resolveGuiPath({ inheritedPath: "/usr/bin:/bin", home, platform: "darwin" }));
+		const entries = pathEntries(
+			resolveGuiPath({ inheritedPath: "/usr/bin:/bin", home, shell: "/bin/zsh", platform: "darwin" }),
+		);
 		expect(await Bun.file(marker).exists()).toBe(false);
 		expect(entries).toContain("/synthetic/static/bin");
 		expect(
@@ -73,6 +136,7 @@ test("never inserts relative or empty PATH entries and ignores an unusable home"
 			resolveGuiPath({
 				inheritedPath: "/usr/bin::./relative:/bin",
 				home,
+				shell: "/bin/zsh",
 				platform: "darwin",
 			}),
 		);
@@ -110,7 +174,9 @@ test("rejects delimiter-bearing homes and aliases of the project", async () => {
 test("preserves existing explicit PATH precedence without duplicating entries", async () => {
 	await withHomeAsync(async home => {
 		const inherited = "/bundle:/opt/homebrew/bin:/custom/bin:/usr/bin";
-		const entries = pathEntries(resolveGuiPath({ inheritedPath: inherited, home, platform: "darwin" }));
+		const entries = pathEntries(
+			resolveGuiPath({ inheritedPath: inherited, home, shell: "/bin/zsh", platform: "darwin" }),
+		);
 		expect(entries.slice(0, 4)).toEqual(["/bundle", "/opt/homebrew/bin", "/custom/bin", "/usr/bin"]);
 		expect(entries.filter(entry => entry === "/opt/homebrew/bin")).toHaveLength(1);
 		expect(entries.filter(entry => entry === path.join(home, ".local/bin"))).toHaveLength(1);
@@ -120,11 +186,13 @@ test("preserves existing explicit PATH precedence without duplicating entries", 
 test("applies the resolved PATH to both the Host and the broker it launches", async () => {
 	await withHomeAsync(async home => {
 		await Bun.write(path.join(home, ".zprofile"), "export PATH=/synthetic/host/bin\n");
+		await Bun.write(path.join(home, ".bashrc"), "export PATH=/synthetic/bash/bin\n");
 		const bundle = "/Applications/Gajae Code.app/Contents/MacOS";
 		const basePath = `${bundle}:/usr/bin:/bin`;
 		const result = await probeEnvironment({
 			HOME: home,
 			PATH: basePath,
+			SHELL: "/bin/zsh",
 			GJC_DESKTOP_DATA_DIR: path.join(home, "data"),
 			GJC_DESKTOP_AGENT_DIR: path.join(home, "explicit"),
 		});
@@ -142,6 +210,7 @@ test("applies the resolved PATH to both the Host and the broker it launches", as
 		expect(entries.slice(0, 3)).toEqual([bundle, "/usr/bin", "/bin"]);
 		expect(entries).toContain("/opt/homebrew/bin");
 		expect(entries).toContain(path.join(home, ".bun/bin"));
+		expect(result.hostPath).not.toContain("/synthetic/bash/bin");
 	});
 });
 
