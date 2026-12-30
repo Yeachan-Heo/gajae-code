@@ -130,6 +130,7 @@ import {
 } from "../sdk/session-readonly/inspection";
 import {
 	applySessionListHeaderPatch,
+	readRetainedSessionMetadata,
 	readSessionListPrefix,
 	readSessionListTrailingPatches,
 	readSessionMetadata,
@@ -30332,6 +30333,7 @@ export class SessionManager {
 		managedAgentDir?: string,
 		storage: SessionStorage = new FileSessionStorage(),
 		extraResumeCwds: readonly string[] = [],
+		options?: { retainedHeadersOnly?: boolean },
 	): Promise<SessionInfo[]> {
 		if (!(storage instanceof FileSessionStorage)) return [];
 		const sessionsRoot = getSessionsDir(managedAgentDir);
@@ -30343,11 +30345,16 @@ export class SessionManager {
 		if (resolved.kind === "error") return [];
 		const listing = listManagedCandidates(resolved.scope);
 		if (listing.kind === "error") return [];
-		const managed = await collectSessionsFromFiles(
-			listing.owned.filter(candidate => !isStagedSessionPath(candidate.path)).map(candidate => candidate.path),
-			storage,
-		);
-		const inventories: SessionInfo[][] = [managed, await collectProjectSessions(cwd, storage)];
+		const managedPaths = listing.owned
+			.filter(candidate => !isStagedSessionPath(candidate.path))
+			.map(candidate => candidate.path);
+		const managed = options?.retainedHeadersOnly
+			? await readRetainedSessionMetadata(managedPaths, storage)
+			: await collectSessionsFromFiles(managedPaths, storage);
+		const project = options?.retainedHeadersOnly
+			? await readRetainedSessionMetadata(listProjectSessionTranscriptFiles(cwd), storage)
+			: await collectProjectSessions(cwd, storage);
+		const inventories: SessionInfo[][] = [managed, project];
 		const seenCwds = new Set([normalizePathForComparison(cwd)]);
 		for (const extraCwd of extraResumeCwds) {
 			const normalizedExtra = normalizePathForComparison(extraCwd);
@@ -30361,12 +30368,12 @@ export class SessionManager {
 			if (extraResolved.kind !== "resolved") continue;
 			const extraListing = listManagedCandidates(extraResolved.scope);
 			if (extraListing.kind !== "complete") continue;
-			const extraManaged = await collectSessionsFromFiles(
-				extraListing.owned
-					.filter(candidate => !isStagedSessionPath(candidate.path))
-					.map(candidate => candidate.path),
-				storage,
-			);
+			const extraPaths = extraListing.owned
+				.filter(candidate => !isStagedSessionPath(candidate.path))
+				.map(candidate => candidate.path);
+			const extraManaged = options?.retainedHeadersOnly
+				? await readRetainedSessionMetadata(extraPaths, storage)
+				: await collectSessionsFromFiles(extraPaths, storage);
 			inventories.push(extraManaged);
 		}
 		return mergeSessionInventories(...inventories);
@@ -32241,6 +32248,7 @@ export class SessionManager {
 	static async listAll(
 		storage: SessionStorage = new FileSessionStorage(),
 		managedAgentDir?: string,
+		options?: { retainedHeadersOnly?: boolean },
 	): Promise<SessionInfo[]> {
 		if (!(storage instanceof FileSessionStorage)) return [];
 		const sessionsRoot = getSessionsDir(managedAgentDir);
@@ -32249,7 +32257,9 @@ export class SessionManager {
 			const seedFiles = directories
 				.filter(entry => entry.isDirectory())
 				.flatMap(entry => storage.listFilesSync(path.join(sessionsRoot, entry.name), "*.jsonl"));
-			const seedSessions = await collectSessionsFromFiles(seedFiles, storage);
+			const seedSessions = options?.retainedHeadersOnly
+				? await readRetainedSessionMetadata(seedFiles, storage)
+				: await collectSessionsFromFiles(seedFiles, storage);
 			const logicalFiles = new Set<string>(
 				seedSessions.map(session => session.path).filter(sessionPath => !isStagedSessionPath(sessionPath)),
 			);
@@ -32277,7 +32287,9 @@ export class SessionManager {
 				for (const candidate of listing.owned)
 					if (!isStagedSessionPath(candidate.path)) logicalFiles.add(candidate.path);
 			}
-			return await collectSessionsFromFiles([...logicalFiles], storage);
+			return options?.retainedHeadersOnly
+				? await readRetainedSessionMetadata([...logicalFiles], storage)
+				: await collectSessionsFromFiles([...logicalFiles], storage);
 		} catch {
 			return [];
 		}

@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import * as path from "node:path";
+import { scheduler } from "node:timers/promises";
 import { Agent, type AgentMessage, ThinkingLevel } from "@gajae-code/agent-core";
 import { getBundledModel } from "@gajae-code/ai";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
@@ -159,7 +160,7 @@ function createContext(options: { interruptKeys?: string[]; clearKeys?: string[]
 	const abortEval = vi.fn();
 	const abortCompaction = vi.fn();
 	const abortHandoff = vi.fn();
-	const abortRetry = vi.fn();
+	const abortRetry = vi.fn(() => true);
 	const retryNow = vi.fn();
 	const addMessageToChat = vi.fn();
 	const cancelPendingSubmission = vi.fn(() => false);
@@ -243,8 +244,6 @@ function createContext(options: { interruptKeys?: string[]; clearKeys?: string[]
 		autoCompactionLoader: undefined,
 		retryLoader: undefined,
 		autoCompactionEscapeHandler: undefined,
-		retryEscapeHandler: undefined,
-		retryEscapePrimed: false,
 		session: {
 			isStreaming: false,
 			isCompacting: false,
@@ -1781,20 +1780,124 @@ describe("InputController escape behavior", () => {
 		expect(spies.abortHandoff).not.toHaveBeenCalled();
 	});
 
-	it("keeps retry backoff escape handling wired from the central handler", () => {
+	it("cancels retry backoff with one Esc without clearing the draft", () => {
 		const { ctx, editor, spies } = createContext();
 		ctx.retryLoader = {} as InteractiveModeContext["retryLoader"];
+		(ctx.session as { isRetrying: boolean }).isRetrying = true;
 		const controller = new InputController(ctx);
 
 		controller.setupKeyHandlers();
 		editor.setText("draft during retry");
 		editor.onEscape?.();
-		editor.onEscape?.();
 
-		expect(spies.retryNow).toHaveBeenCalledTimes(1);
+		expect(spies.retryNow).not.toHaveBeenCalled();
 		expect(spies.abortRetry).toHaveBeenCalledTimes(1);
 		expect(spies.clearEditor).not.toHaveBeenCalled();
 		expect(editor.getText()).toBe("draft during retry");
+	});
+
+	it("clears a draft with Ctrl+C during retry backoff before the next press cancels the retry", () => {
+		const clock = createFakeClock();
+		const { ctx, editor, inputListeners, spies } = createContext();
+		ctx.retryLoader = {} as InteractiveModeContext["retryLoader"];
+		(ctx.session as { isRetrying: boolean }).isRetrying = true;
+		const controller = new InputController(ctx, { now: clock.now });
+
+		controller.setupKeyHandlers();
+		editor.setText("draft during retry");
+		expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+		expect(spies.clearEditor).toHaveBeenCalledTimes(1);
+		expect(editor.getText()).toBe("");
+		expect(spies.abortRetry).not.toHaveBeenCalled();
+		expect(spies.abort).not.toHaveBeenCalled();
+
+		clock.advance(750);
+		expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+		expect(spies.abortRetry).toHaveBeenCalledTimes(1);
+	});
+
+	for (const retryLoaderMounted of [true, false]) {
+		for (const processFlag of ["isBashRunning", "isEvalRunning"] as const) {
+			it(`cancels a live retry request on Esc without taking over an independent ${processFlag} (${retryLoaderMounted ? "loader mounted" : "loader cleared"})`, () => {
+				const { ctx, editor, spies } = createContext();
+				Object.assign(ctx.session, {
+					isRetrying: true,
+					isStreaming: true,
+					[processFlag]: true,
+				});
+				if (retryLoaderMounted) ctx.retryLoader = {} as InteractiveModeContext["retryLoader"];
+				const controller = new InputController(ctx);
+
+				controller.setupKeyHandlers();
+				editor.setText("draft during live retry");
+				editor.onEscape?.();
+
+				expect(spies.abort).toHaveBeenCalledTimes(1);
+				expect(spies.abort).toHaveBeenCalledWith(
+					expect.objectContaining({ cause: "user_interrupt", preserveProcesses: true }),
+				);
+				expect(spies.abortRetry).not.toHaveBeenCalled();
+				expect(spies.abortBash).not.toHaveBeenCalled();
+				expect(spies.abortEval).not.toHaveBeenCalled();
+				expect(editor.getText()).toBe("draft during live retry");
+			});
+		}
+	}
+
+	for (const processFlag of ["isBashRunning", "isEvalRunning"] as const) {
+		it(`Ctrl+C during a live retry cancels the retry and aborts an independent ${processFlag}`, () => {
+			const { ctx, inputListeners, spies } = createContext();
+			Object.assign(ctx.session, {
+				isRetrying: true,
+				isStreaming: true,
+				[processFlag]: true,
+			});
+			const controller = new InputController(ctx);
+
+			controller.setupKeyHandlers();
+			expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+
+			expect(spies.abort).toHaveBeenCalledTimes(1);
+			expect(spies.abort).toHaveBeenCalledWith(expect.objectContaining({ cause: "user_interrupt" }));
+			const abortOptions = spies.abort.mock.calls[0]?.[0] as { preserveProcesses?: boolean } | undefined;
+			expect(abortOptions?.preserveProcesses).not.toBe(true);
+			if (processFlag === "isBashRunning") {
+				expect(spies.abortBash).toHaveBeenCalledTimes(1);
+				expect(spies.abortEval).not.toHaveBeenCalled();
+			} else {
+				expect(spies.abortEval).toHaveBeenCalledTimes(1);
+				expect(spies.abortBash).not.toHaveBeenCalled();
+			}
+		});
+	}
+
+	it("Ctrl+C during a retry backoff aborts active Bash and Eval work while cancelling the retry", () => {
+		const { ctx, inputListeners, spies } = createContext();
+		Object.assign(ctx.session, { isRetrying: true, isBashRunning: true, isEvalRunning: true });
+		ctx.retryLoader = {} as InteractiveModeContext["retryLoader"];
+		const controller = new InputController(ctx);
+
+		controller.setupKeyHandlers();
+		expect(inputListeners[0]?.("\x03")).toEqual({ consume: true });
+
+		expect(spies.abortRetry).toHaveBeenCalledTimes(1);
+		expect(spies.abortBash).toHaveBeenCalledTimes(1);
+		expect(spies.abortEval).toHaveBeenCalledTimes(1);
+		expect(spies.abort).not.toHaveBeenCalled();
+	});
+
+	it("does not consume Esc when a stale retry loader has no retry lifecycle", () => {
+		const { ctx, inputListeners, spies } = createContext();
+		ctx.retryLoader = {} as InteractiveModeContext["retryLoader"];
+		spies.abortRetry.mockReturnValue(false);
+		const controller = new InputController(ctx);
+
+		controller.setupKeyHandlers();
+		const result = inputListeners[0]?.("\x1b");
+
+		expect(result).toBeUndefined();
+		expect(spies.abortRetry).toHaveBeenCalledTimes(1);
+		expect(spies.abort).not.toHaveBeenCalled();
 	});
 
 	it("globally aborts a workflow stream while a hook dialog has focus", () => {
@@ -2461,6 +2564,7 @@ describe("InputController escape behavior", () => {
 				name: "retry",
 				setup: (ctx: InteractiveModeContext) => {
 					ctx.retryLoader = {} as InteractiveModeContext["retryLoader"];
+					(ctx.session as { isRetrying: boolean }).isRetrying = true;
 				},
 				assert: (spies: ReturnType<typeof createContext>["spies"]) => {
 					expect(spies.abortRetry).toHaveBeenCalledTimes(1);
@@ -4160,5 +4264,69 @@ describe("InputController Esc-on-steer with a live AgentSession", () => {
 		expect(live.getQueuedMessages()).toEqual({ steering: [], followUp: [] });
 		expect(live.hasQueuedSteering).toBe(false);
 		expect(editor.getText()).toBe("");
+	});
+
+	it("cancels a retry continuation scheduled after the backoff controller cleared", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
+		const mock = createMockModel({
+			responses: [
+				{ throw: "400 Bad Request: malformed messages" },
+				{ throw: "503 service unavailable: overloaded_error" },
+				{ content: ["must not reach"] },
+			],
+		});
+		const agent = new Agent({
+			getApiKey: provider => `${provider}-test-key`,
+			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+			streamFn: mock.stream,
+		});
+		const sessionSettings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.enabled": true,
+			"retry.baseDelayMs": 5000,
+			"retry.maxDelayMs": 5000,
+		});
+		sessionSettings.setModelRole("default", `${model.provider}/${model.id}`);
+		const live = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings: sessionSettings,
+			modelRegistry: new ModelRegistry(authStorage),
+		});
+		session = live;
+		await live.prompt("seed terminal failure");
+		await live.waitForIdle();
+		expect(mock.calls).toHaveLength(1);
+
+		const { ctx, editor } = createContext();
+		ctx.session = live;
+		ctx.retryLoader = {} as InteractiveModeContext["retryLoader"];
+		new InputController(ctx).setupKeyHandlers();
+		let escapedAtContinuation = false;
+		let streamingAtContinuation: boolean | undefined;
+		const waitImpl = ((delayMs?: number) => {
+			if (live.isRetrying && delayMs === 1) {
+				// The backoff controller has cleared and the retry continuation is
+				// sleeping before its first request. Esc arrives in this gap.
+				escapedAtContinuation = true;
+				streamingAtContinuation = live.isStreaming;
+				editor.onEscape?.();
+			}
+			return Promise.resolve();
+		}) as unknown as typeof scheduler.wait;
+		const waitSpy = vi.spyOn(scheduler, "wait").mockImplementation(waitImpl);
+		try {
+			await expect(live.retry()).resolves.toBe(true);
+			await waitUntil(() => escapedAtContinuation && !live.isRetrying && !live.isStreaming);
+			await Bun.sleep(20);
+
+			expect(streamingAtContinuation).toBe(false);
+			expect(mock.calls).toHaveLength(2);
+			expect(live.isRetrying).toBe(false);
+			await live.waitForIdle();
+		} finally {
+			waitSpy.mockRestore();
+		}
 	});
 });
