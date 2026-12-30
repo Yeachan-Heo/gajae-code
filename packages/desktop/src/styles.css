@@ -216,7 +216,7 @@ p, h1, h2, h3, button, label, small, summary, .message-text { word-break: keep-a
 .path { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-family: var(--mono); font-size: 0.6875rem; margin: 1px 0 4px; color: var(--muted); }
 .session-row { display: flex; align-items: center; border: 1px solid transparent; border-radius: var(--radius-sm); margin: 1px 0; min-width: 0; }
 .session-row:hover { background: var(--surface-2); }
-.session-row.selected { background: var(--accent-soft); box-shadow: inset 3px 0 var(--accent); }
+.session-row.selected { background: var(--accent-soft); }
 .session-row.selected .session-title { font-weight: 600; }
 /* One row per conversation: the state indicator sits to the left of the name, so a list of
    conversations never spends two lines on one entry. */
