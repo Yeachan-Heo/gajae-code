@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as compaction from "@gajae-code/agent-core/compaction";
 import { getBundledModel } from "@gajae-code/ai";
+import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { type AsyncJob, AsyncJobManager } from "@gajae-code/coding-agent/async";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { type CreateAgentSessionOptions, createAgentSession } from "@gajae-code/coding-agent/sdk";
@@ -1671,4 +1672,72 @@ describe("SDK output artifact allocation", () => {
 			await session.dispose();
 		}
 	});
+
+	it("host-store cold fork refusal preserves the in-progress turn effect receipt and local transcript", async () => {
+		const hostStorage = createSessionStorage();
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const signals: Array<AbortSignal | undefined> = [];
+		const switchHooks: string[] = [];
+		const { session, sessionManager: original } = await createFixture("explicit", {
+			hostStorage,
+			extensions: [
+				api => {
+					api.on("session_before_switch", event => {
+						switchHooks.push(event.type);
+						return undefined;
+					});
+				},
+			],
+		});
+		let turn: Promise<void> | undefined;
+		try {
+			if (!session.model) throw new Error("Expected the fixture model");
+			session.modelRegistry.authStorage.setRuntimeApiKey(session.model.provider, "test-only-key");
+			await enableColdRetirement(session);
+			const sessionFile = original.getSessionFile();
+			if (!sessionFile) throw new Error("Expected a host-store transcript path");
+			const hostTranscript = hostStorage.readTextSync(sessionFile);
+			const localDecoy = hostTranscript.replace("retained fork tail", "local decoy tail");
+			const sessionDir = path.dirname(sessionFile);
+			fs.mkdirSync(sessionDir, { recursive: true });
+			fs.writeFileSync(sessionFile, localDecoy, "utf8");
+			const mock = createMockModel({
+				handler: async (_context, options) => {
+					signals.push(options?.signal);
+					entered.resolve();
+					await release.promise;
+					return { content: ["turn preserved through rejection"] };
+				},
+			});
+			session.agent.streamFn = mock.stream;
+			const abort = vi.spyOn(session, "abort");
+			turn = session.prompt("preserve the active turn");
+			await withTimeout(entered.promise, 5_000, "Missing the in-progress mock stream");
+			expect(session.agent.state.isStreaming).toBe(true);
+
+			await expect(session.fork()).rejects.toThrow(
+				"A host-supplied session store supports create and resume, not fork.",
+			);
+
+			expect(session.sessionManager).toBe(original);
+			expect(abort).not.toHaveBeenCalled();
+			expect(switchHooks).toEqual([]);
+			expect(session.agent.state.isStreaming).toBe(true);
+			expect(signals).toHaveLength(1);
+			expect(signals[0]?.aborted).toBe(false);
+			expect(fs.readFileSync(sessionFile, "utf8")).toBe(localDecoy);
+			expect(hostStorage.readTextSync(sessionFile)).toContain("retained fork tail");
+
+			release.resolve();
+			await turn;
+			expect(mock.calls).toHaveLength(1);
+			expect(session.messages.at(-1)?.role).toBe("assistant");
+			expect(JSON.stringify(session.messages.at(-1))).toContain("turn preserved through rejection");
+		} finally {
+			release.resolve();
+			if (turn) await turn.catch(() => undefined);
+			await session.dispose();
+		}
+	}, 30_000);
 });

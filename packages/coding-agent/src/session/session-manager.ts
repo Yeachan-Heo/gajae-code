@@ -6853,6 +6853,18 @@ async function movePathAcrossDevicesSafe(
 		if (path.dirname(source) !== path.dirname(destination)) await syncSessionMoveDirectory(path.dirname(source));
 		return;
 	}
+	if (outcome.mutationState !== "not_committed") {
+		// A committed or unclassifiable native failure may already have changed the
+		// namespace (for example the POSIX terminal identity check reports
+		// `committed/not_provable` after a successful rename). Record the effect and
+		// treat the move as unconfirmed so the recovery journal is retained instead
+		// of reviving authority for the previous path.
+		onRenamed?.();
+		throw new SessionMoveIdentityUnconfirmedError(
+			`Atomic session rename effect receipt is unconfirmed (${outcome.mutationState}): ${outcome.code ?? outcome.reason}`,
+			{ cause: new Error(formatNativePublishDiagnostic(outcome)) },
+		);
+	}
 	if (outcome.reason === "destination_exists") {
 		const error = new Error(`Session move destination already exists: ${destination}`) as NodeJS.ErrnoException;
 		error.code = "EEXIST";

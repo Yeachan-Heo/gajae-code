@@ -29374,6 +29374,12 @@ export class AgentSession {
 		});
 	}
 
+	#assertColdHostForkSupported(manager: SessionManager, sessionFile: string | undefined): void {
+		if (sessionFile === undefined || manager.getHostSessionStorage() === undefined) return;
+		if (!manager.getSessionMemoryStats().coldRetirementActive) return;
+		throw new Error("A host-supplied session store supports create and resume, not fork.");
+	}
+
 	/**
 	 * Fork the current session, creating a new session file with the exact same state.
 	 * Copies all entries and artifacts to the new session.
@@ -29381,6 +29387,9 @@ export class AgentSession {
 	 * @returns true if completed, false if cancelled by hook or not persisting
 	 */
 	async fork(): Promise<boolean> {
+		// A host-supplied store cannot inherit a cold fork. Refuse before the transition
+		// mutates queued work, disconnects the agent, or aborts an active prompt.
+		this.#assertColdHostForkSupported(this.sessionManager, this.sessionFile);
 		// Fork replaces session identity/file and publishes session_switch; serialize
 		// it with handoff and the other transitions via the shared lease.
 		this.#beginSessionTransition("fork");
@@ -29425,11 +29434,10 @@ export class AgentSession {
 				this.sessionManager.getSessionMemoryStats().coldRetirementActive && previousSessionFile !== undefined;
 			if (boundedColdForkEligible) {
 				const previousManager = this.sessionManager;
-				if (previousManager.getHostSessionStorage() !== undefined) {
-					// The cold successor cannot inherit the host-supplied store, so refuse before a
-					// FileSessionStorage candidate could let a same-name local transcript take authority.
-					throw new Error("A host-supplied session store supports create and resume, not fork.");
-				}
+				// Re-check immediately before the cold fork: settlement may have entered cold
+				// retirement, and a FileSessionStorage candidate could otherwise let a same-name
+				// local transcript take authority.
+				this.#assertColdHostForkSupported(previousManager, previousSessionFile);
 				const forkedManager = await SessionManager.forkFrom(
 					previousSessionFile,
 					previousManager.getCwd(),

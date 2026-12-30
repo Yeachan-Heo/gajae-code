@@ -2,11 +2,13 @@ import { expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getBundledModel } from "@gajae-code/ai";
+import * as native from "@gajae-code/natives";
 import { getAgentDir, setAgentDir, TempDir } from "@gajae-code/utils";
 import { AsyncJobManager } from "../src/async";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import type { BashResult } from "../src/exec/bash-executor";
+import { sessionRuntimeDir } from "../src/gjc-runtime/session-layout";
 import { AgentRegistry } from "../src/registry/agent-registry";
 import { createAgentSession } from "../src/sdk/session";
 import { getSessionClientControls } from "../src/sdk/session-client-controls";
@@ -1750,3 +1752,78 @@ test("first SDK owner renewal lookup rejects move recovery without caching a bin
 		await env.dispose();
 	}
 });
+
+test("native committed rename failure retains the move effect receipt and recovery journal", async () => {
+	using destination = TempDir.createSync("@sdk-move-native-committed-");
+	const previousDir = getAgentDir();
+	const env = await fixture("explicit");
+	const { session } = env;
+	const manager = session.sessionManager;
+	const aborts: Array<{ preserveRecoveryJournal?: boolean }> = [];
+	const afterMoves: unknown[] = [];
+	const removeAbort = manager.registerMoveAbortListener(move => {
+		aborts.push(move);
+	});
+	const removeAfter = manager.registerAfterMoveListener(move => {
+		afterMoves.push(move);
+	});
+	let renamedSource: string | undefined;
+	let renamedDestination: string | undefined;
+	try {
+		setAgentDir(env.cwd);
+		manager.appendMessage({ role: "user", content: "native committed rename fixture", timestamp: 1 });
+		await manager.ensureOnDisk();
+		const oldFile = manager.getSessionFile();
+		if (!oldFile) throw new Error("Expected an explicit session transcript");
+		const realRename = native.renameNoReplacePath;
+		const rename = spyOn(native, "renameNoReplacePath").mockImplementation((source, target) => {
+			const sourcePath = String(source);
+			if (!renamedSource && sourcePath === oldFile) {
+				const actual = realRename(source, target);
+				if (!actual.ok) throw new Error(`Expected the real rename to succeed: ${actual.code ?? actual.reason}`);
+				renamedSource = sourcePath;
+				renamedDestination = String(target);
+				return {
+					ok: false,
+					code: "destination_identity_changed",
+					mutationState: "committed",
+					durabilityState: "not_provable",
+					reason: "identity_violation",
+					primitive: actual.primitive,
+					phase: "terminal_identity",
+					diagnostic: { schemaVersion: 1, collectionState: "unavailable" },
+				};
+			}
+			return realRename(source, target);
+		});
+		try {
+			await expect(manager.moveTo(destination.path())).rejects.toThrow(
+				"Atomic session rename effect receipt is unconfirmed",
+			);
+		} finally {
+			rename.mockRestore();
+		}
+		if (!renamedSource || !renamedDestination) throw new Error("Expected the injected native rename");
+		await expect(fs.access(renamedSource)).rejects.toThrow();
+		expect((await fs.stat(renamedDestination)).isFile()).toBe(true);
+		expect(manager.getCwd()).toBe(env.cwd);
+		expect(manager.getSessionFile()).toBe(oldFile);
+		expect(manager.requiresMoveRecovery()).toBe(true);
+		expect(aborts).toHaveLength(1);
+		expect(aborts[0]?.preserveRecoveryJournal).toBe(true);
+		expect(afterMoves).toHaveLength(0);
+		const resolvedDestination = await fs.realpath(destination.path());
+		const journal = path.join(
+			sessionRuntimeDir(resolvedDestination, manager.getSessionId()),
+			"runtime-state-rescope.json",
+		);
+		expect((await fs.stat(journal)).isFile()).toBe(true);
+		await expect(manager.moveTo(destination.path())).rejects.toThrow("session_move_recovery_required");
+		expect(manager.getCwd()).toBe(env.cwd);
+	} finally {
+		removeAbort();
+		removeAfter();
+		setAgentDir(previousDir);
+		await env.dispose();
+	}
+}, 30_000);
