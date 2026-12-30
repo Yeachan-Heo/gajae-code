@@ -35,6 +35,8 @@ export class LegacyArtifactGcFence {
 	#replaying = false;
 	#retirementPending = false;
 	#plan?: ManagedGcArtifactPlan;
+	/** Installed only after complete authenticated discovery of a missing workspace. */
+	verifyHistoricalAbsence?: () => void;
 
 	/** The per-file sweep must not mutate the identity held by a retirement journal. */
 	protectRetirementFiles(): void {

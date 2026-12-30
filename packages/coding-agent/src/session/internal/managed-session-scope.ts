@@ -2993,7 +2993,12 @@ export class ManagedGcArtifactJournal {
 		}
 	>();
 
-	#protected(scope: ManagedScope, transcriptPath: string, store: ManagedSessionDescendantStore): boolean {
+	#protected(
+		scope: ManagedScope,
+		transcriptPath: string,
+		store: ManagedSessionDescendantStore,
+		operation = newManagedGcInspectionOperation(),
+	): boolean {
 		validateManagedGcTranscriptPath(scope, transcriptPath);
 		store.verifyRootSecurity();
 		store.assertBound();
@@ -3014,7 +3019,6 @@ export class ManagedGcArtifactJournal {
 			!managedGcSameDirectoryEvidence(index.evidence, evidence) ||
 			!managedGcSameDirectoryEvidence(index.parent, parent)
 		) {
-			const operation = newManagedGcInspectionOperation();
 			const inventory = managedGcReceiptDirectoryInventory(scope, store, operation);
 			const history: MutableManagedGcReceiptHistory = { encodedBytes: 0, admittedFiles: new Set() };
 			const identities = new Set<string>();
@@ -3061,6 +3065,15 @@ export class ManagedGcArtifactJournal {
 			bytes.length >= prefix.size &&
 			createHash("sha256").update(bytes.subarray(0, prefix.size)).digest("hex") === prefix.sha256
 		);
+	}
+
+	static isProtectedForPublication(
+		scope: ManagedScope,
+		transcriptPath: string,
+		store: ManagedSessionDescendantStore,
+		lock: ManagedStorageLock,
+	): boolean {
+		return new ManagedGcArtifactJournal().#protected(scope, transcriptPath, store, { kind: "leased-journal", lock });
 	}
 
 	isProtected(scope: ManagedScope, transcriptPath: string): boolean {
@@ -3301,6 +3314,7 @@ function hasManagedGcRetirementJournalWithoutWorkspace(
 export async function discoverManagedGcSessionRetirementReceipts(input: {
 	agentDir: string;
 	sessionsRoot: string;
+	historicalChecks?: Map<string, () => void>;
 	canonicalWorkspaces?: Map<string, string>;
 }): Promise<readonly { readonly scope: ManagedScope; readonly receipt: ManagedGcSessionRetirementReceipt }[]> {
 	const operation = newManagedGcInspectionOperation();
@@ -3308,7 +3322,12 @@ export async function discoverManagedGcSessionRetirementReceipts(input: {
 }
 
 async function discoverManagedGcSessionRetirementReceiptsWithOperation(
-	input: { agentDir: string; sessionsRoot: string; canonicalWorkspaces?: Map<string, string> },
+	input: {
+		agentDir: string;
+		sessionsRoot: string;
+		historicalChecks?: Map<string, () => void>;
+		canonicalWorkspaces?: Map<string, string>;
+	},
 	operation: ManagedGcInventoryOperation,
 ): Promise<readonly { readonly scope: ManagedScope; readonly receipt: ManagedGcSessionRetirementReceipt }[]> {
 	managedGcReserveInventoryWork(operation, managedGcComponentInputAllowance(input.agentDir));
@@ -3389,8 +3408,18 @@ async function discoverManagedGcSessionRetirementReceiptsWithOperation(
 					managedGcReserveInventoryWork(operation);
 					scopeFences.push(fence);
 				})
-			)
+			) {
+				input.historicalChecks?.set(entry.name, () => {
+					const current = resolveManagedGcScopeForRead({ cwd: storedScope.canonicalCwd, agentDir, sessionsRoot });
+					if (
+						current.kind !== "error" ||
+						current.code !== "cwd_missing" ||
+						hasManagedGcRetirementJournalWithoutWorkspace(storedScope, newManagedGcInspectionOperation())
+					)
+						throw new Error("retirement_journal_protected");
+				});
 				continue;
+			}
 		}
 		if (resolved.kind !== "resolved" || resolved.scope.directoryPath !== scopePath)
 			throw new Error("managed_gc_scope_authority_mismatch");
@@ -4223,6 +4252,10 @@ async function publishRetirementState(
 		if (!current) {
 			if (receipt.state !== "prepared") throw new Error("task_artifact_owner_continuation_state_order_invalid");
 			assertManagedGcTranscriptUnchangedOrAbsent(scope, target, false);
+			// A differently spelled transcript can share this inode but hash to
+			// another journal. Never publish two detach plans for one target.
+			if (ManagedGcArtifactJournal.isProtectedForPublication(scope, receipt.transcriptPath, store, lock))
+				throw new Error("retirement_journal_protected");
 			// A sweep may have won the journal lock after the caller captured its plan.
 			if (
 				receipt.artifactPlan &&

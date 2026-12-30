@@ -331,12 +331,19 @@ async function planSessionRetirement(
 	if (formatReason && !ownerLocator) return { kind: "kept", reason: formatReason };
 	// A replacement transcript without a locator must not bypass a prior
 	// owner's journal or a failed discovery by taking the ordinary delete path.
-	const historical = !continuation && /^v2-[a-z2-7]{52}$/u.test(path.basename(path.dirname(transcriptPath)));
+	const historical = !continuation && /^v2-[a-z2-7]{52}$/iu.test(path.basename(path.dirname(transcriptPath)));
 	if (!ownerLocator) {
 		// Historical scopes without a live workspace cannot acquire journal
 		// authority. Only a transcript-only deletion can proceed there.
-		if (historical && guard.recheckRemoved(transcriptPath))
-			return { kind: "kept", reason: "retirement_journal_protected" };
+		if (historical) {
+			if (!guard.verifyHistoricalAbsence || guard.recheckRemoved(transcriptPath))
+				return { kind: "kept", reason: "retirement_journal_protected" };
+			try {
+				guard.verifyHistoricalAbsence();
+			} catch {
+				return { kind: "kept", reason: "retirement_journal_protected" };
+			}
+		}
 		if (
 			guard.retirementPending ||
 			(continuation && new ManagedGcArtifactJournal().isProtected(continuation.managedScope, transcriptPath))
@@ -403,7 +410,11 @@ async function planSessionRetirement(
 				}
 			} else {
 				// Discovery matched this file by identity, but not by the exact journal key.
-				if (guard.retirementPending) return { kind: "kept", reason: "retirement_journal_protected" };
+				if (
+					guard.retirementPending ||
+					new ManagedGcArtifactJournal().isProtected(continuation.managedScope, transcriptPath)
+				)
+					return { kind: "kept", reason: "retirement_journal_protected" };
 				ownerEvidence = captureTaskArtifactOwnerDeletionEvidence(ownerContext, header.id, ownerLocator);
 				if (!ownerEvidence) return { kind: "kept", reason: "task_artifact_owner_continuation_evidence_missing" };
 			}
@@ -416,7 +427,9 @@ async function planSessionRetirement(
 				guard,
 			);
 			if (gcContinuationReceipt) {
-				const refusal = guard.recheck(transcriptPath);
+				const refusal = gcContinuationReceipt.artifactsRemoved
+					? guard.recheckRemoved(transcriptPath)
+					: guard.recheck(transcriptPath);
 				if (refusal)
 					return gcContinuationReceipt.state === "prepared"
 						? unknownPreparedEffect(refusal)
@@ -854,7 +867,7 @@ export async function retireSessionTranscript(
 		);
 	}
 	if (plan.taskArtifactOwnerLocator && continuation) return retireGcOwnerTranscript(storage, plan, continuation);
-	if (!continuation) return retireOrdinaryTranscript(storage, plan);
+	if (!continuation) return retireOrdinaryTranscript(storage, plan, guard.verifyHistoricalAbsence);
 
 	// A concurrent preparation can supersede the read-only plan. Serialize
 	// both phases with publication, not just the per-file sweep.
@@ -880,14 +893,18 @@ async function retireOrdinaryTranscript(
 		// Phase 1 removes the sibling artifact directory (or proves it absent);
 		// phase 2 unlinks the transcript only against the same bound identity.
 		assertOwned?.();
-		const artifacts = await storage.deleteSessionVerified(plan.target);
+		const artifacts = await storage.deleteSessionVerified(plan.target, undefined, assertOwned);
 		if (artifacts.kind === "deleted") return { kind: "retired" };
 		if (artifacts.kind === "cleanup_pending") {
 			return { kind: "cleanup_pending", reason: `cleanup_pending_${artifacts.phase}: ${artifacts.error.message}` };
 		}
 		artifactsRemoved = plan.artifactsPresent;
 		assertOwned?.();
-		const deletion = await storage.deleteSessionVerified({ ...plan.target, artifactsRemoved: true });
+		const deletion = await storage.deleteSessionVerified(
+			{ ...plan.target, artifactsRemoved: true },
+			undefined,
+			assertOwned,
+		);
 		if (deletion.kind === "deleted") return { kind: "retired" };
 		if (deletion.kind === "cleanup_pending") {
 			return { kind: "cleanup_pending", reason: `cleanup_pending_${deletion.phase}: ${deletion.error.message}` };

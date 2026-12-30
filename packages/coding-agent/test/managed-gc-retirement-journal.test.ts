@@ -3540,16 +3540,25 @@ describe("managed GC retirement journal", () => {
 			state: "prepared",
 			taskArtifactOwnerDeletionEvidence: fixture.evidence,
 		};
-		const targetKeys = new Set(
-			[fixture.transcriptPath, secondTranscriptPath].map(transcriptPath =>
-				crypto.createHash("sha256").update(path.resolve(transcriptPath), "utf8").digest("hex"),
-			),
-		);
-		const syntheticNames: string[] = [];
-		for (let index = 0; syntheticNames.length < MANAGED_ARTIFACT_MAX_FILES - 1; index++) {
-			const key = index.toString(16).padStart(64, "0");
-			if (!targetKeys.has(key)) syntheticNames.push(`gc-retirement-${key}-prepared.json`);
+		// Alias checks read every prepared record. Use one real unrelated
+		// preparation and fill its history up to the shared directory limit.
+		const priorPath = path.join(fixture.scope.directoryPath, "prior-fixture.jsonl");
+		const priorStore = openScopeStore(fixture.scope);
+		try {
+			priorStore.publishNoReplaceSync(path.basename(priorPath), await Bun.file(secondTranscriptPath).bytes());
+		} finally {
+			priorStore.close();
 		}
+		await publishManagedGcSessionRetirementReceipt(fixture.scope, {
+			...bindManagedGcSessionRetirementTarget(fixture.scope, priorPath),
+			state: "prepared",
+			taskArtifactOwnerDeletionEvidence: fixture.evidence,
+		});
+		const priorKey = crypto.createHash("sha256").update(path.resolve(priorPath), "utf8").digest("hex");
+		const syntheticNames = Array.from(
+			{ length: MANAGED_ARTIFACT_MAX_FILES - 2 },
+			(_, index) => `gc-retirement-${priorKey}-owner_pending-${String(index + 1).padStart(8, "0")}.json`,
+		);
 		const receiptDirectory = path.join(fixture.scope.directoryPath, ".gjc-managed-session-internal", "receipts");
 		const lockDirectory = path.join(fixture.scope.directoryPath, ".gjc-managed-session-internal", "locks");
 		const openedLockPaths = new Set<string>();
@@ -3613,7 +3622,7 @@ describe("managed GC retirement journal", () => {
 		expect(capacityRefusal).toMatchObject({ message: "managed_gc_journal_capacity_exceeded" });
 		expect(openedLockPaths.size).toBe(1);
 		expect([...openedLockPaths][0]).toBe(path.join(lockDirectory, `${MANAGED_GC_SCOPE_LOCK_NAME}.lock`));
-		expect(managedReceiptInventory(fixture.scope)).toHaveLength(1);
+		expect(managedReceiptInventory(fixture.scope)).toHaveLength(2); // prior and exactly one contender
 	}, 60_000);
 
 	it("rejects a candidate after actual 512 MiB history admission before candidate encoding", async () => {

@@ -1383,15 +1383,21 @@ async function runGcDiskSessions(input: {
 				transcripts.map(transcript => [path.relative(surface.root, transcript.path), transcript]),
 			);
 			const canonicalWorkspaces = new Map<string, string>();
+			const historicalChecks = new Map<string, () => void>();
 			const journals = await discoverManagedGcSessionRetirementReceipts({
 				agentDir,
 				sessionsRoot: surface.root,
 				canonicalWorkspaces,
+				historicalChecks,
 			});
 			// Use only a complete discovery. Re-resolve the binding before each
 			// action, even if the lexical cwd in an old header no longer exists.
+			const directRoot =
+				historicalChecks.size > 0 && path.resolve(surface.root) === (await fsp.realpath(surface.root));
 			for (const transcript of transcripts) {
-				transcript.canonicalWorkspace = canonicalWorkspaces.get(path.relative(surface.root, transcript.directory));
+				const name = path.relative(surface.root, transcript.directory);
+				transcript.canonicalWorkspace = canonicalWorkspaces.get(name);
+				if (directRoot) transcript.fence.verifyHistoricalAbsence = historicalChecks.get(name);
 			}
 			// Filesystem aliases can still reach the same file after a spelling
 			// change. A rounded stat collision can only withhold, never authorize.
@@ -2199,7 +2205,7 @@ async function runGcDiskArtifacts(input: {
 						formatProtection = { reason: "retirement_journal_protected", withheld: true };
 					else {
 						recheckRetention = inspection.recheck;
-						if (/^v2-[a-z2-7]{52}$/u.test(path.basename(transcript.directory)))
+						if (/^v2-[a-z2-7]{52}$/iu.test(path.basename(transcript.directory)))
 							managedCwd = transcript.canonicalWorkspace ?? inspection.cwd;
 					}
 				}
