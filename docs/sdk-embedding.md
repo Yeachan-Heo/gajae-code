@@ -331,7 +331,7 @@ a cancellation request is not proof that extension work was cleaned up.
 
 ## Project inventory and transcript forks
 
-`modelSupportsThinkingOff(model)` checks whether a model permits disabling reasoning, including advertised `supportsOff: false` and always-on models. Use it before offering Off on a configurable model; it does not imply that reasoning controls are available.
+`modelSupportsThinkingOff(model)` checks whether a model permits disabling reasoning, including advertised `supportsOff: false` and always-on models. Pass the model with its effective base URL: native MiniMax M2.x is always on, while M3 supports toggling. A model ID alone does not establish a native route. Use this check before offering Off on a configurable model; it does not imply that reasoning controls are available.
 
 `readEmbeddedSessionMetadata(file)` projects one caller-selected transcript to `{ id, cwd, title? }` using the same display rules as the session picker, or returns `undefined` when metadata is unavailable. The title may fall back to a summary. This neither claims a writer nor returns message lists. Validate identity and scope before display; this is not authorization for writes or deletion.
 
