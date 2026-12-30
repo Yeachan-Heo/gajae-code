@@ -77,6 +77,7 @@ interface InheritedContextBase {
 	credentialRowId?: number;
 	enableMcpAutoload: boolean;
 	requireProjectMcpOptIn?: true;
+	disableProjectPlugins?: true;
 	modelId: string;
 	tools: string[];
 	/** Active MCP tool name -> parent-authorized server implementation identity. */
@@ -127,6 +128,7 @@ export interface InheritedLaunchBinding extends InheritedContextBinding {
 	credentialRowId?: number;
 	enableMcpAutoload: boolean;
 	requireProjectMcpOptIn?: true;
+	disableProjectPlugins?: true;
 }
 
 /** Only pre-discovery authority crosses the launch boundary, never the parent's tool list. */
@@ -136,6 +138,7 @@ export function inheritedLaunchPolicy(context: InheritedContext) {
 		...(credentialRowId === undefined ? {} : { credentialRowId }),
 		enableMcpAutoload: context.enableMcpAutoload,
 		...(context.requireProjectMcpOptIn ? { requireProjectMcpOptIn: true as const } : {}),
+		...(context.disableProjectPlugins ? { disableProjectPlugins: true as const } : {}),
 	};
 }
 
@@ -145,10 +148,12 @@ function isCredentialRowId(value: unknown): value is number {
 
 export function isInheritedLaunchBinding(value: unknown): value is InheritedLaunchBinding {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-	const { enableMcpAutoload, requireProjectMcpOptIn, credentialRowId, ...binding } = value as Record<string, unknown>;
+	const { enableMcpAutoload, requireProjectMcpOptIn, disableProjectPlugins, credentialRowId, ...binding } =
+		value as Record<string, unknown>;
 	return (
 		typeof enableMcpAutoload === "boolean" &&
 		(requireProjectMcpOptIn === undefined || requireProjectMcpOptIn === true) &&
+		(disableProjectPlugins === undefined || disableProjectPlugins === true) &&
 		(credentialRowId === undefined || isCredentialRowId(credentialRowId)) &&
 		isInheritedContextBinding(binding)
 	);
@@ -249,6 +254,7 @@ const INHERITED_CONTEXT_KEYS = [
 	"credentialRowId",
 	"enableMcpAutoload",
 	"requireProjectMcpOptIn",
+	"disableProjectPlugins",
 	"modelId",
 	"tools",
 	"mcpTools",
@@ -270,6 +276,7 @@ function isInheritedContextCommon(item: Record<string, unknown>): boolean {
 			: item.credentialRowId === undefined || isCredentialRowId(item.credentialRowId)) &&
 		typeof item.enableMcpAutoload === "boolean" &&
 		(item.requireProjectMcpOptIn === undefined || item.requireProjectMcpOptIn === true) &&
+		(item.disableProjectPlugins === undefined || item.disableProjectPlugins === true) &&
 		(item.clientOnlyCapabilities === undefined ||
 			(Array.isArray(item.clientOnlyCapabilities) &&
 				item.clientOnlyCapabilities.length <= 32 &&
@@ -381,6 +388,7 @@ function signature(key: string, binding: InheritedContextBinding, context: Inher
 					"inherited-context-v1",
 					...common,
 					...(context.requireProjectMcpOptIn ? ["requireProjectMcpOptIn"] : []),
+					...(context.disableProjectPlugins ? ["disableProjectPlugins"] : []),
 					...extension,
 				]
 			: [
@@ -388,6 +396,7 @@ function signature(key: string, binding: InheritedContextBinding, context: Inher
 					...common,
 					context.processExecution,
 					...(context.requireProjectMcpOptIn ? ["requireProjectMcpOptIn"] : []),
+					...(context.disableProjectPlugins ? ["disableProjectPlugins"] : []),
 					...extension,
 				];
 	return createHmac("sha256", Buffer.from(key, "hex")).update(JSON.stringify(payload)).digest("hex");
@@ -482,6 +491,10 @@ export class InheritedContextGate {
 		return this.#binding.requireProjectMcpOptIn === true;
 	}
 
+	get disableProjectPlugins(): boolean {
+		return this.#binding.disableProjectPlugins === true;
+	}
+
 	get credentialRowId(): number | undefined {
 		return this.#binding.credentialRowId;
 	}
@@ -567,6 +580,7 @@ export class InheritedContextGate {
 			frame.context.credentialRowId !== this.credentialRowId ||
 			frame.context.enableMcpAutoload !== this.enableMcpAutoload ||
 			frame.context.requireProjectMcpOptIn !== this.#binding.requireProjectMcpOptIn ||
+			frame.context.disableProjectPlugins !== this.#binding.disableProjectPlugins ||
 			frame.context.modelId !== this.#modelId ||
 			typeof frame.signature !== "string" ||
 			!/^[a-f0-9]{64}$/.test(frame.signature)

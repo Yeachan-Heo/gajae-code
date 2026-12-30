@@ -158,7 +158,10 @@ describe("Broker ephemeral session propagation and filtering", () => {
 			}
 		});
 
-		it("pins the SDK parent's signed project MCP restriction without a Desktop environment flag", () => {
+		it.each([
+			["requireProjectMcpOptIn", "GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN"],
+			["disableProjectPlugins", "GJC_DISABLE_PROJECT_PLUGINS"],
+		] as const)("pins the SDK parent's signed %s restriction independently of broker settings", (policy, flag) => {
 			const agentDir = path.join(tmpDir, "agent");
 			const broker = new Broker({ agentDir });
 			const key = "ab".repeat(32);
@@ -177,8 +180,7 @@ describe("Broker ephemeral session propagation and filtering", () => {
 				plan: false,
 				processExecution: true,
 			};
-			const parent: InheritedContext = { ...baseline, requireProjectMcpOptIn: true };
-			const flag = "GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN";
+			const parent: InheritedContext = { ...baseline, [policy]: true };
 			const previous = process.env[flag];
 			try {
 				delete process.env[flag];
@@ -187,12 +189,22 @@ describe("Broker ephemeral session propagation and filtering", () => {
 					modelId: parent.modelId,
 					inheritedContext: { ...lease, ...inheritedLaunchPolicy(parent) },
 				});
-				expect(launch.env).not.toHaveProperty(flag);
+				if (policy === "disableProjectPlugins") {
+					expect(launch.env.GJC_DISABLE_PROJECT_PLUGINS).toBe("1");
+					const sibling = prepareSpawnChildHostLaunch(broker, {
+						cwd: tmpDir,
+						modelId: baseline.modelId,
+						inheritedContext: { ...lease, ...inheritedLaunchPolicy(baseline) },
+					});
+					expect(sibling.env).not.toHaveProperty(flag);
+				} else {
+					expect(launch.env).not.toHaveProperty(flag);
+				}
 				const { inheritedContext } = readSessionLifecycleLaunchRequest(launch.env.GJC_SDK_LIFECYCLE_REQUEST);
 				if (!inheritedContext) throw new Error("Missing child launch binding");
-				expect(isInheritedLaunchBinding({ ...inheritedContext, requireProjectMcpOptIn: false })).toBe(false);
+				expect(isInheritedLaunchBinding({ ...inheritedContext, [policy]: false })).toBe(false);
 				const gate = new InheritedContextGate(key, inheritedContext, agentDir, parent.modelId);
-				expect(gate.requireProjectMcpOptIn).toBe(true);
+				expect(gate[policy]).toBe(true);
 				gate.bindCredentialStore("fixture");
 				const binding = { ...lease, childId: launch.childId };
 				const unrestricted = inheritedContextFrame(key, binding, baseline);
