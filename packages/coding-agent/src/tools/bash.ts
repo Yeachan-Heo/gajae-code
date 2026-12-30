@@ -529,7 +529,7 @@ function captureBashArtifactPublication(session: ToolSession): SessionArtifactPu
 		session.captureArtifactPublication !== undefined;
 	let currentPublication = initial;
 	let deniedRelocation: { error: unknown } | undefined;
-	return async (content, toolType) => {
+	const publication: SessionArtifactPublication = async (content, toolType) => {
 		assertOwner();
 		const cwdGeneration = session.getCwdGeneration?.();
 		const relocated =
@@ -538,17 +538,21 @@ function captureBashArtifactPublication(session: ToolSession): SessionArtifactPu
 			cwdGeneration !== undefined &&
 			cwdGeneration !== currentCwdGeneration;
 		if (relocated && session.captureArtifactPublication) {
+			assertOwner();
 			if (deniedRelocation) throw deniedRelocation.error;
 			try {
+				await currentPublication.awaitMoveSettlement?.();
+				assertOwner();
 				currentPublication = session.captureArtifactPublication();
 			} catch (error) {
 				deniedRelocation = { error };
 				throw error;
 			}
-			currentCwdGeneration = cwdGeneration;
+			currentCwdGeneration = session.getCwdGeneration?.() ?? cwdGeneration;
 		}
 		return currentPublication(content, toolType);
 	};
+	return publication;
 }
 
 async function publishBashOriginalArtifact(
@@ -1292,6 +1296,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			async ({ jobId, signal: runSignal, reportProgress }) => {
 				const job = manager.getJob(jobId);
 				const artifactPublisher = createBashArtifactPublisher(options.artifactPublication);
+
 				const spillThreshold = resolveBashOutputSinkTailBytes(this.session.settings);
 				const headBytes = resolveBashOutputSinkHeadBytes(this.session.settings);
 				const tailBuffer = new TailBuffer(spillThreshold);
@@ -1348,6 +1353,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 									publishBashOriginalArtifact(options.artifactPublication, originalText, job),
 							});
 					executionResult = result;
+
 					rememberBashOutputNotice(job, result);
 					awaitingInput.dispose();
 					const finalResult = this.#buildCompletedResult(result, options.timeoutSec, {
@@ -2041,6 +2047,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			async ({ jobId: id, signal, reportProgress }) => {
 				const job = manager.getJob(id);
 				const artifactPublisher = createBashArtifactPublisher(artifactPublication);
+
 				const spillThreshold = resolveBashOutputSinkTailBytes(this.session.settings);
 				const headBytes = resolveBashOutputSinkHeadBytes(this.session.settings);
 				const tailBuffer = new TailBuffer(spillThreshold);
@@ -2077,6 +2084,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						},
 						onMinimizedSave: originalText => publishBashOriginalArtifact(artifactPublication, originalText, job),
 					});
+
 					flushTrailingLine();
 					rememberBashOutputNotice(job, result);
 					const resultText = appendArtifactDetails(result.output || "(no output)", result);

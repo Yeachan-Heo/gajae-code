@@ -3570,7 +3570,11 @@ export function createReadonlySessionManager(manager: SessionManager): ReadonlyS
 }
 
 /** Internal artifact-writing capability. Read-only facades expose it only through a private weak-map lookup. */
-export type SessionArtifactPublication = (content: string, toolType: string) => Promise<string | undefined>;
+export type SessionArtifactPublication = {
+	(content: string, toolType: string): Promise<string | undefined>;
+	/** Wait until any pending native cwd move has proved commit or rollback. */
+	awaitMoveSettlement?: () => Promise<void>;
+};
 
 export type SessionArtifactCapability = Readonly<
 	Pick<SessionManager, "allocateArtifactPath" | "saveArtifact" | "putBlob" | "captureArtifactPublication">
@@ -10169,6 +10173,18 @@ export class SessionManager {
 	#cwdReadLeaseOwner = Symbol("cwd-read-lease-owner");
 	#cwdGeneration = 0;
 	#moveRecoveryRequired = false;
+	#artifactPublicationBarrier:
+		| {
+				readonly move: object;
+				readonly promise: Promise<void>;
+				readonly resolve: () => void;
+				outcome: "pending" | "committed" | "aborted" | "recovery";
+		  }
+		| undefined;
+	#movePublicationEpoch = 0;
+	#activeArtifactPublications = 0;
+	#artifactPublicationsIdle: Promise<void> | undefined;
+	#artifactPublicationsDrained: (() => void) | undefined;
 
 	/** @internal Neither side of a failed rollback is safe for further dispatch. */
 	requiresMoveRecovery(): boolean {
@@ -15125,6 +15141,78 @@ export class SessionManager {
 	}
 
 	readonly #settledMoves = new WeakSet<object>();
+
+	#armMovePublicationBarrier(move: object): Disposable {
+		if (this.#artifactPublicationBarrier) throw new Error("Session artifact publication barrier is already active.");
+		const pending = Promise.withResolvers<void>();
+		this.#artifactPublicationBarrier = {
+			move,
+			promise: pending.promise,
+			resolve: () => pending.resolve(),
+			outcome: "pending",
+		};
+		return {
+			[Symbol.dispose]: () => {
+				this.#settleMovePublicationBarrier(move, "recovery");
+			},
+		};
+	}
+
+	#settleMovePublicationBarrier(move: object, outcome: "committed" | "aborted" | "recovery"): void {
+		const barrier = this.#artifactPublicationBarrier;
+		if (!barrier || barrier.move !== move || barrier.outcome !== "pending") return;
+		barrier.outcome = outcome;
+		this.#artifactPublicationBarrier = undefined;
+		this.#movePublicationEpoch += 1;
+		barrier.resolve();
+	}
+
+	async #waitForArtifactPublicationsDrained(): Promise<void> {
+		while (this.#activeArtifactPublications > 0) {
+			if (!this.#artifactPublicationsIdle) {
+				const idle = Promise.withResolvers<void>();
+				this.#artifactPublicationsIdle = idle.promise;
+				this.#artifactPublicationsDrained = () => idle.resolve();
+			}
+			await this.#artifactPublicationsIdle;
+		}
+	}
+
+	async #awaitMovePublicationSettlement(): Promise<void> {
+		if (this.#moveRecoveryRequired) throw new Error("session_move_recovery_required");
+		for (;;) {
+			const barrier = this.#artifactPublicationBarrier;
+			if (!barrier) return;
+			await barrier.promise;
+			if (barrier.outcome === "recovery" || this.#moveRecoveryRequired)
+				throw new Error("session_move_recovery_required");
+		}
+	}
+
+	async #enterArtifactPublication(): Promise<void> {
+		if (this.#moveRecoveryRequired) throw new Error("session_move_recovery_required");
+		for (;;) {
+			const barrier = this.#artifactPublicationBarrier;
+			if (!barrier) {
+				this.#activeArtifactPublications += 1;
+				return;
+			}
+			await barrier.promise;
+			if (barrier.outcome === "recovery" || this.#moveRecoveryRequired)
+				throw new Error("session_move_recovery_required");
+		}
+	}
+
+	#leaveArtifactPublication(): void {
+		if (this.#activeArtifactPublications === 0) return;
+		this.#activeArtifactPublications -= 1;
+		if (this.#activeArtifactPublications !== 0) return;
+		const drained = this.#artifactPublicationsDrained;
+		this.#artifactPublicationsIdle = undefined;
+		this.#artifactPublicationsDrained = undefined;
+		drained?.();
+	}
+
 	async #runMoveAbortListeners(move: {
 		previousCwd: string;
 		newCwd: string;
@@ -15143,6 +15231,7 @@ export class SessionManager {
 		}
 		this.#settledMoves.add(move);
 		// Native rollback outcome is established before recovery listeners run.
+		this.#settleMovePublicationBarrier(move, move.preserveRecoveryJournal ? "recovery" : "aborted");
 		this.#uncommittedCwdMoveOwner = undefined;
 		for (const listener of [...this.#moveAbortListeners]) {
 			try {
@@ -15161,6 +15250,7 @@ export class SessionManager {
 		if (!this.#ownsCwdTransition()) throw new Error("Session cwd move transition owner is unavailable.");
 		this.#settledMoves.add(move);
 		// Native commit outcome is established before committed-chain listeners run.
+		this.#settleMovePublicationBarrier(move, "committed");
 		this.#uncommittedCwdMoveOwner = undefined;
 		for (const listener of [...this.#afterMoveListeners]) {
 			try {
@@ -15411,6 +15501,24 @@ export class SessionManager {
 			throw error;
 		}
 
+		// Artifact publication waits only once the move begins native publication,
+		// so publication listeners can await artifacts without deadlocking settlement.
+		let movePublicationBarrier: Disposable | undefined;
+		using _movePublicationBarrier = {
+			[Symbol.dispose]: () => {
+				movePublicationBarrier?.[Symbol.dispose]();
+			},
+		};
+		const armMovePublicationBarrier = async (): Promise<void> => {
+			if (movePublicationBarrier) return;
+			try {
+				movePublicationBarrier = this.#armMovePublicationBarrier(moveDetails);
+			} catch (error) {
+				await this.#runMoveAbortListeners(moveDetails);
+				throw error;
+			}
+			await this.#waitForArtifactPublicationsDrained();
+		};
 		// Every admitted attempt must settle, including exceptions while adopting
 		// a destination identity or rebinding a copied-back artifact subtree.
 		// Detached child moves share the writer, not this event's settlement.
@@ -15637,6 +15745,7 @@ export class SessionManager {
 				await this.#runMoveAbortListeners(moveDetails);
 				throw error;
 			}
+			await armMovePublicationBarrier();
 			try {
 				if (managedMove) {
 					if (previousDestination.kind !== "managed" || nextDestination.kind !== "managed")
@@ -15880,6 +15989,7 @@ export class SessionManager {
 				throw error;
 			}
 		}
+		await armMovePublicationBarrier();
 
 		// Update cwd and sessionDir after physical publication succeeds. Metadata failures restore the source
 		// authority but deliberately retain any destination publication evidence rather than deleting it.
@@ -24084,16 +24194,21 @@ export class SessionManager {
 	 */
 	async allocateArtifactPath(toolType: string): Promise<{ id?: string; path?: string }> {
 		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
-		const manager = this.#getOrCreateArtifactManager();
-		if (!manager || manager.getManagedStore() || manager.getAttemptId() !== undefined) return {};
-		const token = this.#syncArtifactLifecycle();
-		const sessionId = this.#sessionId;
-		const sessionFile = this.#sessionFile;
-		const allocation = await manager.allocatePath(toolType);
-		// A reservation is not a grant to a caller whose session changed during
-		// initialization. No writable pathname escapes before the final fence.
-		this.#assertArtifactContinuation(token, sessionId, sessionFile, manager);
-		return allocation;
+		await this.#enterArtifactPublication();
+		try {
+			const manager = this.#getOrCreateArtifactManager();
+			if (!manager || manager.getManagedStore() || manager.getAttemptId() !== undefined) return {};
+			const token = this.#syncArtifactLifecycle();
+			const sessionId = this.#sessionId;
+			const sessionFile = this.#sessionFile;
+			const allocation = await manager.allocatePath(toolType);
+			// A reservation is not a grant to a caller whose session changed during
+			// initialization. No writable pathname escapes before the final fence.
+			this.#assertArtifactContinuation(token, sessionId, sessionFile, manager);
+			return allocation;
+		} finally {
+			this.#leaveArtifactPublication();
+		}
 	}
 
 	/**
@@ -24104,6 +24219,15 @@ export class SessionManager {
 	 */
 	async saveArtifact(content: string, toolType: string): Promise<string | undefined> {
 		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
+		await this.#enterArtifactPublication();
+		try {
+			return await this.#saveArtifactAdmitted(content, toolType);
+		} finally {
+			this.#leaveArtifactPublication();
+		}
+	}
+
+	async #saveArtifactAdmitted(content: string, toolType: string): Promise<string | undefined> {
 		this.#assertArtifactOpen();
 		if (!/^[a-zA-Z0-9_-]+$/.test(toolType)) throw new Error("Unsafe artifact tool type");
 		const token = this.#syncArtifactLifecycle();
@@ -24126,24 +24250,45 @@ export class SessionManager {
 
 	/** Capture artifact publication authority for one session lifecycle. */
 	captureArtifactPublication(): SessionArtifactPublication {
+		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
 		this.#assertArtifactOpen();
 		const lifecycle = this.#syncArtifactLifecycle();
 		const sessionId = this.#sessionId;
 		const sessionFile = this.#sessionFile;
+		const moveEpoch = this.#movePublicationEpoch;
+		const identityGeneration = this.getSessionIdentityGeneration();
+		const ownerToken = this.#artifactOwnerToken;
 		const manager = this.#getOrCreateArtifactManager() ?? this.#ephemeralArtifactManager;
-		if (manager) this.#assertArtifactContinuation(lifecycle, sessionId, sessionFile, manager);
+		if (manager && !this.#artifactPublicationBarrier)
+			this.#assertArtifactContinuation(lifecycle, sessionId, sessionFile, manager);
 
-		return async (content, toolType) => {
-			this.#assertArtifactOpen();
-			if (
-				lifecycle !== this.#syncArtifactLifecycle() ||
-				sessionId !== this.#sessionId ||
-				sessionFile !== this.#sessionFile
-			)
-				throw new Error("Session artifact continuation is no longer authorized.");
-			if (manager) this.#assertArtifactContinuation(lifecycle, sessionId, sessionFile, manager);
-			return this.saveArtifact(content, toolType);
+		const publication: SessionArtifactPublication = async (content, toolType) => {
+			if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
+			await this.#enterArtifactPublication();
+			try {
+				this.#assertArtifactOpen();
+				if (
+					moveEpoch !== this.#movePublicationEpoch &&
+					sessionId === this.#sessionId &&
+					identityGeneration === this.getSessionIdentityGeneration() &&
+					ownerToken === this.#artifactOwnerToken
+				) {
+					return await this.#saveArtifactAdmitted(content, toolType);
+				}
+				if (
+					lifecycle !== this.#syncArtifactLifecycle() ||
+					sessionId !== this.#sessionId ||
+					sessionFile !== this.#sessionFile
+				)
+					throw new Error("Session artifact continuation is no longer authorized.");
+				if (manager) this.#assertArtifactContinuation(lifecycle, sessionId, sessionFile, manager);
+				return await this.#saveArtifactAdmitted(content, toolType);
+			} finally {
+				this.#leaveArtifactPublication();
+			}
 		};
+		publication.awaitMoveSettlement = () => this.#awaitMovePublicationSettlement();
+		return publication;
 	}
 
 	#captureEvictedRead(handle: unknown, token = this.#syncArtifactLifecycle()) {

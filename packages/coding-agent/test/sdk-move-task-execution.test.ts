@@ -8,6 +8,7 @@ import { createMockModel, type MockCall, type MockResponse } from "@gajae-code/a
 import { getAgentDir, logger, setAgentDir } from "@gajae-code/utils";
 import { AsyncJobManager } from "../src/async";
 import { asyncJobEndpointId } from "../src/async/endpoint-id";
+import { formatAsyncResultForFollowUp } from "../src/async/result-formatting";
 import { ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import { sessionRuntimeDir } from "../src/gjc-runtime/session-layout";
@@ -59,6 +60,19 @@ function yieldCall(label: string): MockResponse {
 
 function stopReply(text: string): MockResponse {
 	return { content: [text], stopReason: "stop" };
+}
+
+async function countFilesContaining(dir: string, needle: string): Promise<number> {
+	let count = 0;
+	for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+		const entryPath = path.join(dir, entry.name);
+		if (entry.isDirectory()) count += await countFilesContaining(entryPath, needle);
+		else if (entry.isFile()) {
+			const contents = await fs.readFile(entryPath).catch(() => undefined);
+			if (contents?.includes(needle)) count += 1;
+		}
+	}
+	return count;
 }
 
 function assignmentLabel(context: Context): TaskLabel | undefined {
@@ -1395,6 +1409,127 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			expect(parent.isArtifactManagerAuthorized(rebound)).toBe(false);
 		} finally {
 			if (original) parent.releaseArtifactManager(original);
+			setAgentDir(previousDir);
+			await harness.dispose();
+		}
+	}, 60_000);
+
+	it("proves settlement before publishing completions during a managed move rollback", async () => {
+		const harness = await createHarness(async () => stopReply("unused"), "managed");
+		const previousDir = getAgentDir();
+		const parent = harness.session.sessionManager;
+		const file = parent.getSessionFile();
+		if (!file) throw new Error("Expected a managed transcript file");
+		const previousRewriteFence = SessionManagerTestHooks.beforeRewriteFence;
+		const bashMarker = "settlement-proof-bash-original";
+		const bashText = `${bashMarker}\n${"b".repeat(16_384)}`;
+		const asyncMarker = "settlement-proof-async-original";
+		const asyncText = `${asyncMarker}\n${"a".repeat(16_384)}`;
+		const rewriteEntered = Promise.withResolvers<void>();
+		const releaseRewrite = Promise.withResolvers<void>();
+		let paused = false;
+		try {
+			setAgentDir(harness.root);
+			const publisher = parent.captureArtifactPublication();
+			SessionManagerTestHooks.beforeRewriteFence = async () => {
+				if (paused || !parent.hasPendingCwdMove()) return;
+				paused = true;
+				rewriteEntered.resolve();
+				await releaseRewrite.promise;
+				throw new Error("settlement-proof move rewrite rejected");
+			};
+			const moving = parent.moveTo(harness.cwdB);
+			await rewriteEntered.promise;
+			expect(parent.hasPendingCwdMove()).toBe(true);
+			let publicationSettled = false;
+			const bashSaved = publisher(bashText, "bash-original").then(id => {
+				publicationSettled = true;
+				return id;
+			});
+			const asyncFormatted = formatAsyncResultForFollowUp(parent, asyncText).then(formatted => {
+				publicationSettled = true;
+				return formatted;
+			});
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(publicationSettled).toBe(false);
+			expect(await countFilesContaining(harness.root, bashMarker)).toBe(0);
+			expect(await countFilesContaining(harness.root, asyncMarker)).toBe(0);
+			releaseRewrite.resolve();
+			await expect(moving).rejects.toThrow("settlement-proof move rewrite rejected");
+			const bashId = await bashSaved;
+			if (!bashId) throw new Error("Expected original Bash output to persist after rollback");
+			const formatted = await asyncFormatted;
+			const asyncId = /artifact:\/\/(\d+)/u.exec(formatted)?.[1];
+			if (!asyncId) throw new Error("Expected async completion artifact reference after rollback");
+			expect(parent.getCwd()).toBe(harness.cwdA);
+			expect(parent.getSessionFile()).toBe(file);
+			expect(await parent.readArtifactText(bashId)).toBe(bashText);
+			expect(await parent.readArtifactText(asyncId)).toBe(asyncText);
+			const artifactsDir = parent.getArtifactsDir();
+			if (!artifactsDir) throw new Error("Expected source artifacts directory after rollback");
+			const bashPath = await parent.getArtifactPath(bashId);
+			if (!bashPath) throw new Error("Expected persisted Bash artifact path after rollback");
+			expect(bashPath.startsWith(artifactsDir)).toBe(true);
+			expect(await countFilesContaining(harness.root, bashMarker)).toBe(1);
+			expect(await countFilesContaining(harness.root, asyncMarker)).toBe(1);
+		} finally {
+			SessionManagerTestHooks.beforeRewriteFence = previousRewriteFence;
+			releaseRewrite.resolve();
+			setAgentDir(previousDir);
+			await harness.dispose();
+		}
+	}, 60_000);
+
+	it("publishes completions during a managed move only after the destination commits", async () => {
+		const harness = await createHarness(async () => stopReply("unused"), "managed");
+		const previousDir = getAgentDir();
+		const parent = harness.session.sessionManager;
+		const file = parent.getSessionFile();
+		if (!file) throw new Error("Expected a managed transcript file");
+		const previousRewriteFence = SessionManagerTestHooks.beforeRewriteFence;
+		const marker = "settlement-proof-commit-original";
+		const content = `${marker}\n${"c".repeat(16_384)}`;
+		const rewriteEntered = Promise.withResolvers<void>();
+		const releaseRewrite = Promise.withResolvers<void>();
+		let paused = false;
+		try {
+			setAgentDir(harness.root);
+			const publisher = parent.captureArtifactPublication();
+			SessionManagerTestHooks.beforeRewriteFence = async () => {
+				if (paused || !parent.hasPendingCwdMove()) return;
+				paused = true;
+				rewriteEntered.resolve();
+				await releaseRewrite.promise;
+			};
+			const moving = parent.moveTo(harness.cwdB);
+			await rewriteEntered.promise;
+			expect(parent.hasPendingCwdMove()).toBe(true);
+			let publicationSettled = false;
+			const saved = publisher(content, "bash-original").then(id => {
+				publicationSettled = true;
+				return id;
+			});
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(publicationSettled).toBe(false);
+			expect(await countFilesContaining(harness.root, marker)).toBe(0);
+			releaseRewrite.resolve();
+			await expect(moving).resolves.toBeUndefined();
+			const artifactId = await saved;
+			if (!artifactId) throw new Error("Expected completion artifact after committed move");
+			expect(parent.getCwd()).toBe(harness.cwdB);
+			expect(parent.getSessionFile()).not.toBe(file);
+			expect(await parent.readArtifactText(artifactId)).toBe(content);
+			const artifactsDir = parent.getArtifactsDir();
+			if (!artifactsDir) throw new Error("Expected destination artifacts directory after commit");
+			const artifactPath = await parent.getArtifactPath(artifactId);
+			if (!artifactPath) throw new Error("Expected persisted completion artifact path after commit");
+			expect(artifactPath.startsWith(artifactsDir)).toBe(true);
+			expect(await countFilesContaining(harness.root, marker)).toBe(1);
+		} finally {
+			SessionManagerTestHooks.beforeRewriteFence = previousRewriteFence;
+			releaseRewrite.resolve();
 			setAgentDir(previousDir);
 			await harness.dispose();
 		}
