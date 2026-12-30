@@ -360,7 +360,7 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * Generation 260 carries the attach operator-abort expectedSdkRunToken binding and
  * attached notification-extension fencing over the merged dev generation 259.
  */
-export const DAEMON_GENERATION = 260;
+export const DAEMON_GENERATION = 261;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7
