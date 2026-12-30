@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentToolContext, AgentToolResult } from "@gajae-code/agent-core";
@@ -15,6 +15,7 @@ import {
 	registerTerminalTurnScope,
 	resetTerminalAbortRegistriesForTests,
 } from "../src/session/terminal-abort";
+import { BashTool } from "../src/tools/bash";
 import {
 	CRON_RECURRING_MAX_AGE_MS,
 	type CronListJobDetails,
@@ -898,15 +899,17 @@ describe("MonitorTool", () => {
 			// A session switch adopts the successor id (or, for a copied session, only a new transcript, which bumps the
 			// identity generation) before it cancels the predecessor's jobs. A monitor that exits after that must not
 			// send its own exit report (a retry would land in the successor); the job's async-result stays.
-			for (const change of ["id", "generation"] as const) {
+			for (const change of ["id", "generation", "ownerToken"] as const) {
 				completions.length = 0;
 				const state = { busy: false, refusals: 0 };
 				let sessionId = "test-session";
 				let identityGeneration = 1;
+				let ownerToken = Symbol("origin-owner");
 				const sent: Steered[] = [];
 				const session = busySession(state, sent);
 				session.getSessionId = () => sessionId;
 				session.getSessionIdentityGeneration = () => identityGeneration;
+				session.getArtifactOwnerToken = () => ownerToken;
 				const tool = MonitorTool.createIf(session)!;
 				const result = expectText(
 					await tool.execute("call", {
@@ -920,7 +923,8 @@ describe("MonitorTool", () => {
 				// The identity changes and ingress is refused while the monitor still runs.
 				state.busy = true;
 				if (change === "id") sessionId = "successor-session";
-				else identityGeneration += 1;
+				else if (change === "generation") identityGeneration += 1;
+				else ownerToken = Symbol("successor-owner");
 				await waitUntil(() => manager.getJob(result.details.taskId)?.status === "completed");
 				await settle();
 				// Ingress reopens; no exit report may arrive, and no retry may be pending.
@@ -933,15 +937,43 @@ describe("MonitorTool", () => {
 			}
 		}, 20_000);
 
+		it("refuses a monitor whose artifact owner token changes during the mutation guard", async () => {
+			let ownerToken = Symbol("origin-owner");
+			const session = createSession(settings);
+			session.getAsyncJobManager = () => manager;
+			session.getArtifactOwnerToken = () => ownerToken;
+			session.getSessionIdentityGeneration = () => 1;
+			session.getSessionId = () => "test-session";
+			queueMicrotask(() => {
+				ownerToken = Symbol("successor-owner");
+			});
+			const startMonitorJob = spyOn(BashTool.prototype, "startMonitorJob");
+			try {
+				await expect(
+					new MonitorTool(session).execute("call", {
+						command: "true",
+						kind: "other",
+						description: "owner changed during guard",
+					}),
+				).rejects.toThrow("Tool session owner changed");
+				expect(startMonitorJob).not.toHaveBeenCalled();
+				expect(manager.getAllJobs()).toHaveLength(0);
+			} finally {
+				startMonitorJob.mockRestore();
+			}
+		});
+
 		it("keeps retrying an acknowledged exit report across a cwd move of the same session", async () => {
 			// A cwd move relocates the transcript and keeps the session id and identity generation. The async-result is
 			// already acknowledged, so the exit report is the only completion report and must survive the move.
 			const state = { busy: false, refusals: 0 };
 			let sessionFile = "/sessions/old-cwd/session.jsonl";
+			const ownerToken = Symbol("moved-session-owner");
 			const sent: Steered[] = [];
 			const session = busySession(state, sent);
 			session.getSessionFile = () => sessionFile;
 			session.getSessionIdentityGeneration = () => 1;
+			session.getArtifactOwnerToken = () => ownerToken;
 			const tool = MonitorTool.createIf(session)!;
 			const result = expectText(
 				await tool.execute("call", {
