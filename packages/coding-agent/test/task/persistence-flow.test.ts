@@ -6,6 +6,7 @@ import { prepareAsyncDeliveryText } from "../../src/async/result-formatting";
 import type { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import * as repositoryBindingModule from "../../src/gjc-runtime/repository-binding";
+import * as internalUrls from "../../src/internal-urls";
 import { InternalUrlRouter } from "../../src/internal-urls/router";
 import { ArtifactManager } from "../../src/session/artifacts";
 import { SessionManager } from "../../src/session/session-manager";
@@ -590,6 +591,117 @@ describe("isolated task persistence recovery", () => {
 			expect(job?.errorText).toBe(original);
 		} finally {
 			await manager.dispose({ timeoutMs: 100 });
+			await owner.close();
+		}
+	});
+
+	it.each([
+		"capture",
+		"local-root",
+		"apply",
+		"nested",
+	] as const)("blocks isolated patch side effects when the adopted store is replaced at the %s barrier (patch owner)", async barrier => {
+		mockIsolation();
+		using rootA = TempDir.createSync("gjc-patch-owner-a-");
+		using rootB = TempDir.createSync("gjc-patch-owner-b-");
+		using agentRoot = TempDir.createSync("gjc-patch-owner-agent-");
+		const owner = SessionManager.inMemory("/repo");
+		const storeA = new ArtifactManager(rootA.path());
+		const storeB = new ArtifactManager(rootB.path());
+		owner.adoptArtifactManager(storeA);
+		let artifactsDir = rootA.path();
+		const session = createSession();
+		session.getArtifactManager = () => owner.getArtifactManager();
+		session.isArtifactManagerAuthorized = manager => owner.isArtifactManagerAuthorized(manager);
+		session.getArtifactsDir = () => artifactsDir;
+		session.getAuthorizedArtifactsDirs = () => {
+			const manager = owner.getArtifactManager();
+			return manager ? [path.resolve(manager.dir)] : [];
+		};
+		session.getArtifactOwnerToken = () => owner.getArtifactOwnerToken();
+		session.getSessionIdentityGeneration = () => owner.getSessionIdentityGeneration();
+		session.getSessionId = () => owner.getSessionId();
+		session.getSessionAgentDir = () => agentRoot.path();
+		if (barrier === "capture" || barrier === "local-root") {
+			session.isManagedSessionDestination = () => true;
+		}
+		const replaceStore = () => {
+			artifactsDir = rootB.path();
+			owner.adoptArtifactManager(storeB);
+		};
+		const realInitializeLocalRoot = internalUrls.initializeLocalRoot;
+		if (barrier === "capture" || barrier === "local-root") {
+			await realInitializeLocalRoot({
+				getAgentDir: () => agentRoot.path(),
+				getArtifactsDir: () => null,
+				isManagedDestination: () => true,
+				getSessionId: () => owner.getSessionId(),
+			});
+		}
+
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const pauseAtBarrier = async () => {
+			entered.resolve();
+			await release.promise;
+		};
+		const nestedPatches = barrier === "nested" ? [{ relativePath: "vendor/nested", patch: "nested patch" }] : [];
+		vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(makeResult("PatchOwner", 0));
+		vi.spyOn(worktreeModule, "captureDeltaPatch").mockImplementation(async () => {
+			if (barrier === "capture") await pauseAtBarrier();
+			return { rootPatch: "root patch", nestedPatches };
+		});
+		const initializeLocalRoot = vi.spyOn(internalUrls, "initializeLocalRoot").mockImplementation(async options => {
+			if (barrier === "local-root") await pauseAtBarrier();
+			return await realInitializeLocalRoot(options);
+		});
+		const canApply = vi.spyOn(git.patch, "canApplyText").mockImplementation(async () => {
+			if (barrier === "apply") await pauseAtBarrier();
+			return true;
+		});
+		const applyText = vi.spyOn(git.patch, "applyText").mockResolvedValue();
+		const verifyRoot = vi.spyOn(worktreeModule, "verifyRootPatchesApplied").mockImplementation(async () => {
+			if (barrier === "nested") await pauseAtBarrier();
+			return true;
+		});
+		const applyNested = vi.spyOn(worktreeModule, "applyNestedPatches").mockResolvedValue();
+		vi.spyOn(worktreeModule, "verifyNestedPatchesApplied").mockResolvedValue(true);
+		const patchWrites = vi.spyOn(Bun, "write");
+		try {
+			const tool = await TaskTool.create(session);
+			const running = runTask(tool, [task("PatchOwner")]);
+			await entered.promise;
+			replaceStore();
+			release.resolve();
+			const resultText = await running;
+
+			expect(resultText).toContain("Tool session owner changed");
+			expect(applyNested).not.toHaveBeenCalled();
+			if (barrier === "capture") {
+				expect(initializeLocalRoot).not.toHaveBeenCalled();
+				expect(canApply).not.toHaveBeenCalled();
+				expect(applyText).not.toHaveBeenCalled();
+			} else if (barrier === "local-root") {
+				expect(initializeLocalRoot).toHaveBeenCalledTimes(1);
+				expect(canApply).not.toHaveBeenCalled();
+				expect(applyText).not.toHaveBeenCalled();
+			} else if (barrier === "apply") {
+				expect(initializeLocalRoot).toHaveBeenCalledTimes(1);
+				expect(canApply).toHaveBeenCalledTimes(1);
+				expect(applyText).not.toHaveBeenCalled();
+				expect(verifyRoot).not.toHaveBeenCalled();
+			} else {
+				expect(initializeLocalRoot).toHaveBeenCalledTimes(1);
+				expect(canApply).toHaveBeenCalledTimes(1);
+				expect(applyText).toHaveBeenCalledTimes(1);
+				expect(verifyRoot).toHaveBeenCalledTimes(1);
+			}
+			if (barrier === "capture" || barrier === "local-root") {
+				expect(patchWrites.mock.calls.some(call => String(call[0]).endsWith(".patch"))).toBe(false);
+			}
+		} finally {
+			release.resolve();
+			owner.releaseArtifactManager(storeB);
 			await owner.close();
 		}
 	});

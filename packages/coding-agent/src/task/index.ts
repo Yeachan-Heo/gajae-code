@@ -2861,6 +2861,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						parentTaskPool: session.getTaskPool?.(),
 						forkContextSeed,
 					});
+					this.#assertOwner();
 					let capturedResult = {
 						...result,
 						...(forkContext ? { forkContext } : {}),
@@ -2900,6 +2901,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 								producedChanges,
 							};
 						} catch (mergeErr) {
+							this.#assertOwner();
 							// Agent succeeded but branch commit failed — clean up stale branch
 							const branchName = `gjc/task/${task.id}`;
 							await git.branch.tryDelete(repoRoot, branchName);
@@ -2907,16 +2909,21 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 							capturedResult = { ...capturedResult, error: `Merge failed: ${msg}` };
 						}
 					}
+					this.#assertOwner();
 					try {
 						const delta = await captureDeltaPatch(isolationDir, taskBaseline);
+						this.#assertOwner();
 						await initializeLocalRoot(localProtocolOptions);
+						this.#assertOwner();
 						const artifactId = validateAllocatedTaskId(task.id);
 						const patchUri = `local://subagents/${artifactId}-${Snowflake.next()}.patch`;
 						const patchPath = resolveLocalUrlToPath(patchUri, localProtocolOptions);
 						const rootPatchBytes = Buffer.from(delta.rootPatch, "utf8");
 						const recoveryBytes = Buffer.from(serializeRecoveryPatchBundle(delta), "utf8");
 						await fs.mkdir(path.dirname(patchPath), { recursive: true, mode: 0o700 });
+						this.#assertOwner();
 						await Bun.write(patchPath, recoveryBytes);
+						this.#assertOwner();
 						isolatedPatchBytes.set(patchPath, rootPatchBytes);
 						const producedChanges = Boolean(
 							delta.rootPatch.trim() || delta.nestedPatches.length || delta.captureErrors?.length,
@@ -3064,6 +3071,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			};
 			if (isIsolated && repoRoot) {
 				try {
+					this.#assertOwner();
 					if (mergeMode === "branch") {
 						// Branch mode: merge task branches sequentially
 						const branchEntries = results
@@ -3075,6 +3083,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 							hadAnyChanges = false;
 							mergeSummary = "\n\nNo changes to apply.";
 						} else {
+							this.#assertOwner();
 							const mergeResult = await mergeTaskBranches(repoRoot, branchEntries);
 							mergedBranchesForNestedPatches = new Set(
 								mergeResult.merged.filter(branchName => !mergeResult.failed.includes(branchName)),
@@ -3126,6 +3135,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						// Clean up merged branches (keep failed ones for manual resolution)
 						const allBranches = branchEntries.map(b => b.branchName);
 						if (changesApplied) {
+							this.#assertOwner();
 							await cleanupTaskBranches(repoRoot, allBranches);
 						}
 					} else {
@@ -3165,6 +3175,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 								} else {
 									changesApplied = await git.patch.canApplyText(repoRoot, combinedPatch);
 									if (changesApplied) {
+										this.#assertOwner();
 										try {
 											await git.patch.applyText(repoRoot, combinedPatch);
 											hadAnyChanges = true;
@@ -3273,6 +3284,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					.flatMap(r => r.nestedPatches!);
 				if (allNestedPatches.length > 0) {
 					try {
+						this.#assertOwner();
 						await applyNestedPatches(repoRoot, allNestedPatches);
 						if (!baseline || !(await verifyNestedPatchesApplied(repoRoot, baseline, allNestedPatches))) {
 							throw new Error("Nested repository persistence proof failed");
