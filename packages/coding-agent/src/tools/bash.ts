@@ -75,6 +75,7 @@ import {
 	createOutboundRedactor,
 	createOutboundRedactorFromSnapshot,
 	loadOutboundSecretSnapshot,
+	type OutboundRedactor,
 	type OutboundSecretSnapshot,
 	resolveSpotlightConfig,
 } from "../spotlight/config";
@@ -1219,7 +1220,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// pick up later branch text or lose redaction when its secrets file disappears.
 		const branch = [...sessionManager.getBranch()];
 		let secretSnapshot: OutboundSecretSnapshot | undefined;
-		let admissionRedactor: ReturnType<typeof createOutboundRedactorFromSnapshot>;
+		let admissionRedactor: OutboundRedactor | undefined;
 		if (settings.get("secrets.enabled") === true) {
 			try {
 				secretSnapshot = await loadOutboundSecretSnapshot(settings);
