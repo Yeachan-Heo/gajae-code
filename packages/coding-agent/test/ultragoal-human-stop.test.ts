@@ -1604,6 +1604,44 @@ describe("human-authoritative Ultragoal stop", () => {
 		}
 	});
 
+	test("a later stopped goal preserves unsettled owned work from an earlier force-drop", async () => {
+		const h = await harness();
+		const sessionId = h.manager.getSessionId();
+		const savedGoal = h.session.getGoalModeState()!.goal;
+		vi.spyOn(AsyncJobManager, "endpointIdOf").mockReturnValue(sessionId);
+		const key: TurnRegistrationKey = {
+			endpointGeneration: 1,
+			lineageIdHash: "earlier-stopped-goal-lineage",
+			promptAttemptEpoch: 1,
+			endpointId: sessionId,
+			jobId: "earlier-stopped-goal-job",
+			jobGeneration: "gen-1",
+			goalId: savedGoal.id,
+			goalSource: "ultragoal",
+			goalRunId: sessionId,
+		};
+		registerOwnedRegistration(key, { isJobTerminal: () => false });
+		registerHumanGoalStopAbortHost(h.session, async () => ({ turn: "uncertain", ownedWork: "uncertain" }));
+		try {
+			await h.drop();
+			expect(h.errors).toEqual([]);
+			await h.session.goalRuntime.createGoal({ objective: "Second goal", provenance: { source: "user" } });
+			const secondGoal = h.session.getGoalModeState()?.goal;
+			expect(secondGoal?.id).toBeDefined();
+			expect(secondGoal?.id).not.toBe(savedGoal.id);
+			registerHumanGoalStopAbortHost(h.session, async () => ({ turn: "no_active_turn", ownedWork: "stopped" }));
+			await h.drop();
+			expect(h.errors).toEqual([]);
+			const promptSpy = vi.spyOn(h.session.agent, "prompt").mockRejectedValue(new Error("prompt reached"));
+			await expect(h.session.prompt("Continue after the second stop")).rejects.toMatchObject({
+				code: "owned_work_unsettled",
+			});
+			expect(promptSpy).not.toHaveBeenCalled();
+		} finally {
+			unregisterOwnedRegistration(key);
+		}
+	});
+
 	test("inline force drop writes a stopped-history fence that blocks restart continuation", async () => {
 		const h = await harness("steer", false, true, { goal: "user" });
 		const cwd = h.root.path();
@@ -4424,6 +4462,59 @@ describe("human-authoritative Ultragoal stop", () => {
 			expect((await restarted.getGoalModeState())?.enabled ?? false).toBe(false);
 			expect(await restarted.isGoalRunCancelled({ goal: saved.goal })).toBe(true);
 			expect(await restarted.goalRuntime.buildContinuationPromptIfAllowed()).toBeUndefined();
+		} finally {
+			await restarted.dispose();
+			h.session.setGoalModeState(undefined);
+		}
+	});
+
+	test("startup goal restoration ignores a same-goal pause during the cancellation check", async () => {
+		const h = await harness("steer", false, true, { goal: "user" });
+		const saved = h.session.getGoalModeState()!;
+		for (let attempt = 0; attempt < 50 && h.manager.buildSessionContext().mode !== "goal"; attempt++) {
+			await Bun.sleep(5);
+		}
+		expect(h.manager.buildSessionContext().mode).toBe("goal");
+		const restarted = new AgentSession({
+			agent: new Agent({ initialState: { tools: [], messages: [] } }),
+			sessionManager: h.manager,
+			settings: h.settings,
+			modelRegistry: h.registry,
+		});
+		try {
+			const prehydrate = restarted.setGoalModeState({ enabled: true, mode: "active", goal: saved.goal });
+			const restoreEntered = Promise.withResolvers<void>();
+			const releaseRestore = Promise.withResolvers<void>();
+			let delayedRestore = false;
+			vi.spyOn(restarted, "isGoalRunCancelled").mockImplementation(async () => {
+				if (!delayedRestore) {
+					delayedRestore = true;
+					restoreEntered.resolve();
+					await releaseRestore.promise;
+				}
+				return false;
+			});
+			await Promise.all([prehydrate, restoreEntered.promise]);
+			const originalSetGoalModeState = restarted.setGoalModeState.bind(restarted);
+			let pauseApplied = false;
+			let staleActiveCall = false;
+			vi.spyOn(restarted, "setGoalModeState").mockImplementation(async state => {
+				if (pauseApplied && state?.enabled) staleActiveCall = true;
+				await originalSetGoalModeState(state);
+			});
+			pauseApplied = true;
+			await restarted.setGoalModeState({
+				enabled: false,
+				mode: "active",
+				goal: { ...saved.goal, status: "paused" },
+			});
+			releaseRestore.resolve();
+			await Bun.sleep(50);
+			expect(staleActiveCall).toBe(false);
+			expect(restarted.getGoalModeState()).toMatchObject({
+				enabled: false,
+				goal: { id: saved.goal.id, status: "paused" },
+			});
 		} finally {
 			await restarted.dispose();
 			h.session.setGoalModeState(undefined);

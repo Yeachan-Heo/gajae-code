@@ -5222,6 +5222,7 @@ export class AgentSession {
 	#scheduledHiddenNextTurnGeneration: number | undefined = undefined;
 	#planModeState: PlanModeState | undefined;
 	#goalModeState: GoalModeState | undefined;
+	#goalModeStateGeneration = 0;
 	#workflowGateEmitter: WorkflowGateEmitter | undefined;
 	#goalRuntime: GoalRuntime;
 	#humanGoalStopGeneration = 0;
@@ -5234,7 +5235,7 @@ export class AgentSession {
 		| undefined;
 	#independentPostStopTurnLineages = new Set<string>();
 	/** Sessions whose human force-drop left owned work unsettled; a same-session turn must not overlap it. */
-	#unsettledHumanStopOwnedWork = new Map<string, UnsettledHumanStopScope>();
+	#unsettledHumanStopOwnedWork = new Map<string, UnsettledHumanStopScope[]>();
 	#committingGoalStops = new Set<string>();
 	/** Stop marker writes (including stopped-history) still publishing for a session. */
 	#goalStopPublications = new Map<string, Promise<void>>();
@@ -11013,21 +11014,37 @@ export class AgentSession {
 			if (!publication) break;
 			await publication;
 		}
-		const pending = this.#unsettledHumanStopOwnedWork.get(sessionId);
-		if (!pending) return;
-		const exactTurnJobs = pending.turnScope
-			? findOwnedRegistrationsForTurn(pending.turnScope.lineageIdHash, pending.turnScope.attemptEpoch)
-			: [];
-		if ((await this.#settleGoalStopOwnedWork(pending.identity, exactTurnJobs)) === "stopped") {
-			this.#unsettledHumanStopOwnedWork.delete(sessionId);
-			return;
+		while (true) {
+			const pending = this.#unsettledHumanStopOwnedWork.get(sessionId)?.[0];
+			if (!pending) return;
+			const exactTurnJobs = pending.turnScope
+				? findOwnedRegistrationsForTurn(pending.turnScope.lineageIdHash, pending.turnScope.attemptEpoch)
+				: [];
+			if ((await this.#settleGoalStopOwnedWork(pending.identity, exactTurnJobs)) === "stopped") {
+				this.#clearUnsettledHumanStopScope(sessionId, pending);
+				continue;
+			}
+			throw Object.assign(
+				new Error(
+					"This session still has owned work that could not be stopped after the forced goal drop. Start a new session instead of continuing here.",
+				),
+				{ code: "owned_work_unsettled" },
+			);
 		}
-		throw Object.assign(
-			new Error(
-				"This session still has owned work that could not be stopped after the forced goal drop. Start a new session instead of continuing here.",
-			),
-			{ code: "owned_work_unsettled" },
-		);
+	}
+
+	#recordUnsettledHumanStopScope(sessionId: string, scope: UnsettledHumanStopScope): void {
+		const current = this.#unsettledHumanStopOwnedWork.get(sessionId);
+		if (current?.includes(scope)) return;
+		this.#unsettledHumanStopOwnedWork.set(sessionId, [...(current ?? []), scope]);
+	}
+
+	#clearUnsettledHumanStopScope(sessionId: string, scope: UnsettledHumanStopScope): void {
+		const current = this.#unsettledHumanStopOwnedWork.get(sessionId);
+		if (!current) return;
+		const remaining = current.filter(entry => entry !== scope);
+		if (remaining.length > 0) this.#unsettledHumanStopOwnedWork.set(sessionId, remaining);
+		else this.#unsettledHumanStopOwnedWork.delete(sessionId);
 	}
 
 	#hasPendingOwnedWorkSettlement(): boolean {
@@ -21388,6 +21405,7 @@ export class AgentSession {
 			stopTurnLineageIdHash !== undefined && stopTurnAttemptEpoch !== undefined
 				? { lineageIdHash: stopTurnLineageIdHash, attemptEpoch: stopTurnAttemptEpoch }
 				: undefined;
+		const stopScopeEntry: UnsettledHumanStopScope = { identity, turnScope: stopTurnScope };
 		const sameSession = () =>
 			this.sessionManager.getSessionId() === sessionId && this.sessionManager.getCwd() === cwd;
 		const abortStopped = (result: unknown): boolean =>
@@ -21487,7 +21505,7 @@ export class AgentSession {
 		const dispatchAbort = (task: () => Promise<unknown>) => {
 			// Install the admission fence before abort can settle so a successor cannot
 			// run beside owned work while terminal settlement is still pending.
-			this.#unsettledHumanStopOwnedWork.set(sessionId, { identity, turnScope: stopTurnScope });
+			this.#recordUnsettledHumanStopScope(sessionId, stopScopeEntry);
 			// Dispatch synchronously, but never await terminal settlement under the plan lock.
 			abortResult = task().catch(error => ({
 				turn: "uncertain",
@@ -21592,8 +21610,8 @@ export class AgentSession {
 			typeof execution === "object" && execution !== null && "ownedWork" in execution
 				? execution.ownedWork
 				: "uncertain";
-		if (ownedWork === "stopped") this.#unsettledHumanStopOwnedWork.delete(sessionId);
-		else this.#unsettledHumanStopOwnedWork.set(sessionId, { identity, turnScope: stopTurnScope });
+		if (ownedWork === "stopped") this.#clearUnsettledHumanStopScope(sessionId, stopScopeEntry);
+		else this.#recordUnsettledHumanStopScope(sessionId, stopScopeEntry);
 		this.#committingGoalStops.delete(sessionId);
 		const stopScope = confirmation.scope ?? (durable ? "durable" : "inline");
 		durable = stopScope === "durable";
@@ -21753,6 +21771,7 @@ export class AgentSession {
 			};
 		}
 		this.#goalModeState = state;
+		this.#goalModeStateGeneration++;
 	}
 
 	setGoalModeState(state: GoalModeState | undefined): Promise<void> {
@@ -27204,6 +27223,7 @@ export class AgentSession {
 		const sessionId = sessionManager.getSessionId();
 		const cwd = sessionManager.getCwd();
 		const goalOwnerBeforeCancellationCheck = this.#goalModeState?.goal?.id;
+		const goalModeStateGenerationBeforeCancellationCheck = this.#goalModeStateGeneration;
 		const sessionContext = this.buildDisplaySessionContext();
 		const mode = sessionContext.mode;
 		const savedGoal =
@@ -27216,6 +27236,7 @@ export class AgentSession {
 			this.sessionManager !== sessionManager ||
 			this.sessionManager.getSessionId() !== sessionId ||
 			this.sessionManager.getCwd() !== cwd ||
+			this.#goalModeStateGeneration !== goalModeStateGenerationBeforeCancellationCheck ||
 			this.#goalModeState?.goal?.id !== goalOwnerBeforeCancellationCheck
 		) {
 			return;
