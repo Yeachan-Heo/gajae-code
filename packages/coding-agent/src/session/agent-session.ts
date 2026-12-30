@@ -5505,7 +5505,8 @@ export class AgentSession {
 	 */
 	readonly #ownedAsyncJobManager: AsyncJobManager | undefined;
 	// A switch may temporarily load a target while the predecessor's job finishes.
-	readonly #awaitedJobs = new AwaitedJobs(job => {
+	readonly #awaitedJobs = new AwaitedJobs(job => this.#currentAwaitedTranscript().jobs.add(job));
+	#currentAwaitedTranscript() {
 		const manager = this.toolSessionManager;
 		const id = manager.getSessionId();
 		const generation = manager.getSessionIdentityGeneration();
@@ -5516,8 +5517,8 @@ export class AgentSession {
 		) {
 			this.#awaitedTranscript = { manager, id, generation, jobs: new WeakSet() };
 		}
-		this.#awaitedTranscript.jobs.add(job);
-	});
+		return this.#awaitedTranscript;
+	}
 	#activeHeldAwaitedTurn = false;
 	#deferHeldAwaitedResults = false;
 	#awaitedResultPending = false;
@@ -16121,30 +16122,31 @@ export class AgentSession {
 		return deriveAsyncJobEndpointId(this.#asyncJobProviderSessionId, sessionId, sessionFile);
 	}
 
-	#captureJobArtifactRollback(previous: {
-		sessionId: string;
-		sessionFile?: string;
-	}): ((rekeyed: boolean) => void) | undefined {
-		const endpoint = this.#asyncJobEndpointId(previous.sessionId, previous.sessionFile);
+	#captureJobArtifactRollback(): (rekeyed: boolean) => void {
+		// Share even an empty enrollment set with first registrations made while
+		// the switch awaits I/O. Capture the job scope before the same snapshot.
+		const owner = this.#currentAwaitedTranscript();
+		const file = owner.manager.getSessionFile();
+		const memoryStore = file === undefined ? owner.manager.getArtifactManager() : undefined;
+		const endpoint = this.#asyncJobEndpointId(owner.id, file);
 		const jobs = this.#ownedAsyncJobManager ?? AsyncJobManager.instance();
 		const restore =
 			jobs && AsyncJobManager.forEndpoint(endpoint) === jobs
 				? jobs.captureArtifactScopeRollback(endpoint)
 				: undefined;
-		const owner = this.#awaitedTranscript;
-		if (
-			owner?.manager !== this.sessionManager ||
-			owner.id !== previous.sessionId ||
-			owner.generation !== owner.manager.getSessionIdentityGeneration()
-		)
-			return restore;
-		// Both callers verify the restored manager's id and file before invoking us.
 		return rekeyed => {
-			restore?.(rekeyed);
-			if (owner.manager === this.sessionManager) {
-				owner.generation = owner.manager.getSessionIdentityGeneration();
-				this.#awaitedTranscript = owner;
-			}
+			if (
+				owner.manager !== this.sessionManager ||
+				owner.manager.getSessionId() !== owner.id ||
+				owner.manager.getSessionFile() !== file
+			)
+				return;
+			// Handoff may already have retired an ephemeral directory. Never
+			// reauthorize its links against another root, even with the same ID.
+			if (file !== undefined || (memoryStore && memoryStore === owner.manager.getArtifactManager()))
+				restore?.(rekeyed);
+			owner.generation = owner.manager.getSessionIdentityGeneration();
+			this.#awaitedTranscript = owner;
 		};
 	}
 
@@ -35157,9 +35159,9 @@ export class AgentSession {
 			// and the generated handoff document is preserved for copy/retry.
 			const previousSessionFile = this.sessionFile;
 			await this.sessionManager.flush();
+			const restoreArtifactScope = this.#captureJobArtifactRollback();
 			const rollbackSessionState = await this.sessionManager.captureRollbackState();
 			const rollbackSessionAgentModels = this.getSessionAgentModelOverrideState();
-			let restoreArtifactScope: ((rekeyed: boolean) => void) | undefined;
 			let retiredSessionAgentModelRevision: number | undefined;
 			const rollbackAgentMessages = [...this.agent.state.messages];
 			const rollbackSteeringMessages = [...this.#steeringMessages];
@@ -35176,6 +35178,7 @@ export class AgentSession {
 			let committed = false;
 			let prepared: PreparedNewSession | undefined;
 			let exactRetirement: PreparedExactMcpRetirement | undefined;
+			let ephemeral: { restore: () => void; dispose: () => void } | undefined;
 			try {
 				// Prepare successor entries, persistence, display state, and gate
 				// construction without publishing manager identity. Managed local-root
@@ -35210,7 +35213,7 @@ export class AgentSession {
 				if (exactRetirement && !exactRetirement.canCommit())
 					throw new Error("Exact MCP control retirement changed before session adoption");
 
-				restoreArtifactScope = this.#captureJobArtifactRollback(rollbackSessionState);
+				ephemeral = this.sessionManager.stageEphemeralArtifactsForHandoff();
 				// Handoff can roll back after adoption. Keep an existing predecessor grant
 				// fenced until retirement succeeds; never recreate it on rollback.
 				if (exactRetirement) {
@@ -35233,6 +35236,7 @@ export class AgentSession {
 				// manager under it (review thread P1).
 				this.#rekeyJobManagerForSessionIdentity(rollbackSessionState.sessionId, rollbackSessionState.sessionFile);
 				committed = true;
+				ephemeral?.dispose();
 				// Invalidate predecessor formatting only once rollback is no longer possible.
 				this.#retirePredecessorAwaitedWork();
 				await this.#runToolSessionTransitionCleanups();
@@ -35340,7 +35344,8 @@ export class AgentSession {
 					revokeExactMcpControls(this);
 				} else {
 					// Handoff only rekeys after the reversible window closes.
-					restoreArtifactScope?.(false);
+					ephemeral?.restore();
+					restoreArtifactScope(false);
 					if (retiredSessionAgentModelRevision !== undefined) {
 						this.#restoreSessionAgentModelOverrides(rollbackSessionAgentModels, retiredSessionAgentModelRevision);
 					}
@@ -35373,6 +35378,8 @@ export class AgentSession {
 				throw Object.assign(rollbackError instanceof Error ? rollbackError : new Error(String(rollbackError)), {
 					handoffDocument: handoffText,
 				});
+			} finally {
+				ephemeral?.dispose();
 			}
 		} catch (error) {
 			// Genuine handoff-signal cancellation maps to a cancellation error, but
@@ -43678,6 +43685,7 @@ export class AgentSession {
 			// Flush pending writes before switching so restore snapshots reflect committed state.
 			await switchManager().flushBeforeLeaving();
 			assertAuditIdentity();
+			const restoreArtifactScope = this.#captureJobArtifactRollback();
 			const previousSessionState = await switchManager().captureRollbackState();
 			assertAuditIdentity();
 			const previousSessionAgentModelOverrides = this.getSessionAgentModelOverrideState();
@@ -43795,7 +43803,6 @@ export class AgentSession {
 			let pendingRecoveredDefaultChain: { entries: readonly string[]; model: Model<Api> } | undefined;
 			let transitionCleanupCommitted = false;
 			let sessionIdentityRekeyed = false;
-			let restoreArtifactScope: ((rekeyed: boolean) => void) | undefined;
 			let exactRetirement: PreparedExactMcpRetirement | undefined = conventionalRetirement;
 			let exactOwnershipChanged = switchingToDifferentSession;
 
@@ -43812,7 +43819,6 @@ export class AgentSession {
 					: undefined;
 				if (conventionalRetirement && !conventionalRetirement.canCommit())
 					throw new Error("Session MCP reset ownership changed before session switch load");
-				restoreArtifactScope = this.#captureJobArtifactRollback(previousSessionState);
 				assertAuditIdentity();
 				await switchManager().setSessionFile(sessionPath, {
 					deferEphemeralArtifactRetirement: switchingToDifferentSession,
@@ -44565,7 +44571,7 @@ export class AgentSession {
 				) {
 					revokeExactMcpControls(this);
 				} else {
-					restoreArtifactScope?.(sessionIdentityRekeyed && successorEndpointId !== predecessorEndpointId);
+					restoreArtifactScope(sessionIdentityRekeyed && successorEndpointId !== predecessorEndpointId);
 					// A fallback can leave retry intent only in memory, without a chain marker.
 					this.#sessionLocalModelSelection = previousSessionLocalModelSelection;
 					if (stagedSessionAgentModelRevision !== undefined) {

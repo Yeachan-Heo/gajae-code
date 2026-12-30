@@ -30,7 +30,10 @@ const tempDirs: string[] = [];
 
 async function createFixture(
 	destinationKind: "managed" | "explicit" = "managed",
-	options: Pick<CreateAgentSessionOptions, "extensions" | "toolNames" | "notificationHostModeSupported"> & {
+	options: Pick<
+		CreateAgentSessionOptions,
+		"extensions" | "toolNames" | "notificationHostModeSupported" | "parentTaskPrefix" | "inheritedAsyncJobManager"
+	> & {
 		asyncJobs?: boolean;
 	} = {},
 ) {
@@ -58,6 +61,8 @@ async function createFixture(
 		toolNames: options.toolNames ?? ["eval"],
 		extensions: options.extensions,
 		notificationHostModeSupported: options.notificationHostModeSupported,
+		parentTaskPrefix: options.parentTaskPrefix,
+		inheritedAsyncJobManager: options.inheritedAsyncJobManager,
 		workspaceTree: {
 			rootPath: cwd,
 			rendered: ".",
@@ -343,6 +348,8 @@ describe("SDK output artifact allocation", () => {
 	it.each([
 		"before",
 		"during",
+		"awaited before",
+		"after store replacement during",
 	])("restores pending output rights without reviving control handles for first registration %s switch", async when => {
 		const { session, sessionManager: original } = await createFixture("explicit", { asyncJobs: true });
 		const release = Promise.withResolvers<string>();
@@ -358,15 +365,34 @@ describe("SDK output artifact allocation", () => {
 			await other.close();
 			const jobs = session.getAsyncJobManager();
 			if (!jobs || !file) throw new Error("Expected a second session and job manager");
-			const delivered = captureAsyncDelivery(session, jobs);
+			const awaited = when === "awaited before";
+			const replaced = when === "after store replacement during";
+			const queued = Promise.withResolvers<void>();
+			if (awaited) session.onQueuedAwaitedResult(queued.resolve);
+			const delivered = awaited ? undefined : captureAsyncDelivery(session, jobs);
 			const endpoint = original.getSessionId();
 			const control = jobs.getSubagentControlScope();
 			let job: AsyncJob | undefined;
 			const register = () => {
-				job = jobs.getJob(jobs.register("bash", "prior", () => release.promise));
+				job = jobs.getJob(
+					jobs.register(
+						"bash",
+						"prior",
+						() => release.promise,
+						awaited ? { ownerId: session.getAgentId(), await: true } : undefined,
+					),
+				);
 			};
-			if (when === "before") register();
+			if (when === "before" || awaited) register();
 			else {
+				if (replaced) {
+					const snapshot = original.captureRollbackState.bind(original);
+					vi.spyOn(original, "captureRollbackState").mockImplementationOnce(async () => {
+						const captured = await snapshot();
+						original.adoptArtifactManager(new ArtifactManager(path.join(original.getCwd(), "other-store")));
+						return captured;
+					});
+				}
 				const load = original.setSessionFile.bind(original);
 				vi.spyOn(original, "setSessionFile").mockImplementationOnce(async (...args) => {
 					register();
@@ -382,10 +408,23 @@ describe("SDK output artifact allocation", () => {
 			expect(AsyncJobManager.forEndpoint(endpoint)).toBe(jobs);
 			expect(jobs.getSubagentControlScope()).not.toBe(control);
 			if (!job) throw new Error("Missing prior registration");
-			expect(jobs.isCurrentEndpointJob(job)).toBe(true);
+			expect(jobs.isCurrentEndpointJob(job)).toBe(!replaced);
 			const output = "restored output\n".repeat(1_000);
 			release.resolve(output);
+			if (!delivered) {
+				await withTimeout(queued.promise, 3000, "Missing awaited result after rollback");
+				const token = session.queuedAwaitedResultGeneration;
+				if (token === undefined) throw new Error("Missing Stop token after rollback");
+				expect(session.discardQueuedAwaitedResult(token)).toBe(true);
+				expect(session.yieldQueue.hasQueuedAwaitedResult()).toBe(false);
+				return;
+			}
 			const text = await withTimeout(delivered, 3_000, "Missing completion after rollback");
+			if (replaced) {
+				expect(text).toContain("restored output");
+				expect(text).not.toContain("artifact://");
+				return;
+			}
 			const ref = text.match(/artifact:\/\/(\d+)/)?.[1];
 			if (!ref) throw new Error("Missing artifact after rollback");
 			expect(await original.getArtifactManager()?.readRange(ref)).toBe(output);
@@ -853,6 +892,103 @@ describe("SDK output artifact allocation", () => {
 		},
 		15_000,
 	);
+
+	it("hides child Bash links after replacing only its store while keeping the parent's same-numbered job readable", async () => {
+		const parentFixture = await createFixture("explicit", {
+			asyncJobs: true,
+			toolNames: ["bash", "job"],
+		});
+		const parent = parentFixture.session;
+		const parentSessionManager = parentFixture.sessionManager;
+		const jobs = parent.getAsyncJobManager();
+		if (!jobs) throw new Error("Expected the parent SDK job manager");
+		const childFixture = await createFixture("explicit", {
+			asyncJobs: true,
+			toolNames: ["bash", "job"],
+			parentTaskPrefix: "0-Child",
+			inheritedAsyncJobManager: jobs,
+		});
+		const child = childFixture.session;
+		const childSessionManager = childFixture.sessionManager;
+		try {
+			expect(child.getAsyncJobManager()).toBe(jobs);
+			parent.settings.set("tools.bashOutputTailBytes", 128);
+			child.settings.set("tools.bashOutputTailBytes", 128);
+
+			const startAsyncBash = async (session: AgentSession, toolCallId: string, marker: string) => {
+				const bash = session.getToolByName("bash");
+				if (!bash) throw new Error("Expected async Bash");
+				const start = await bash.execute(toolCallId, {
+					command: `printf '%02048d\\nprinted %s %s%s\\n' 5 '${marker}' 'artifact:' '//99999'`,
+					async: true,
+				});
+				const jobId = (start.details as { async?: { jobId?: string } }).async?.jobId;
+				if (!jobId) throw new Error("Expected async Bash job ID");
+				const job = jobs.getJob(jobId);
+				if (!job) throw new Error("Expected registered async Bash job");
+				await withTimeout(job.promise, 5_000, `Missing ${toolCallId} completion`);
+				return job;
+			};
+
+			const parentJob = await startAsyncBash(parent, "parent-bash", "parent original");
+			const childJob = await startAsyncBash(child, "child-bash", "child original");
+			const parentRefMatch = parentJob.resultText?.match(/Read artifact:\/\/(\d+) for full output/);
+			const childRefMatch = childJob.resultText?.match(/Read artifact:\/\/(\d+) for full output/);
+			if (!parentRefMatch || !childRefMatch) throw new Error("Expected generated Bash artifact references");
+			const parentArtifactId = parentRefMatch[1]!;
+			const childArtifactId = childRefMatch[1]!;
+			expect(parentArtifactId).toBe(childArtifactId);
+			const parentRef = `Read artifact://${parentArtifactId} for full output`;
+			const childRef = `Read artifact://${childArtifactId} for full output`;
+
+			const parentStore = parentSessionManager.getArtifactManager();
+			const childStore = childSessionManager.getArtifactManager();
+			if (!parentStore || !childStore) throw new Error("Expected artifact stores for both sessions");
+			expect(parentStore.dir).not.toBe(childStore.dir);
+			expect(await parentStore.readRange(parentArtifactId)).toContain("parent original artifact://99999");
+			expect(await childStore.readRange(childArtifactId)).toContain("child original artifact://99999");
+
+			const childJobTool = child.getToolByName("job");
+			const parentJobTool = parent.getToolByName("job");
+			if (!childJobTool || !parentJobTool) throw new Error("Expected job tools for both sessions");
+			for (const query of [{ list: true }, { poll: [childJob.id] }]) {
+				const snapshot = await childJobTool.execute("child-before-replacement", query);
+				for (const output of [textOf(snapshot), JSON.stringify(snapshot.details)]) {
+					expect(output).toContain(childRef);
+					expect(output).toContain("child original artifact://99999");
+				}
+			}
+
+			const replacement = new ArtifactManager(path.join(childFixture.tempDir, "replacement"));
+			childSessionManager.adoptArtifactManager(replacement);
+			expect(childSessionManager.getArtifactManager()).toBe(replacement);
+			expect(parentSessionManager.getArtifactManager()).toBe(parentStore);
+			expect(await childSessionManager.saveArtifact("replacement store output", "note")).toBe(childArtifactId);
+
+			for (const query of [{ list: true }, { poll: [childJob.id] }]) {
+				const snapshot = await childJobTool.execute("child-after-replacement", query);
+				for (const output of [textOf(snapshot), JSON.stringify(snapshot.details)]) {
+					expect(output).toContain("child original artifact://99999");
+					expect(output).not.toContain(childRef);
+					expect(output).not.toContain(`artifact://${childArtifactId}`);
+					expect(output).toContain("[Output saved in the previous session.]");
+				}
+			}
+
+			for (const query of [{ list: true }, { poll: [parentJob.id] }]) {
+				const snapshot = await parentJobTool.execute("parent-after-replacement", query);
+				for (const output of [textOf(snapshot), JSON.stringify(snapshot.details)]) {
+					expect(output).toContain("parent original artifact://99999");
+					expect(output).toContain(parentRef);
+					expect(output).not.toContain("[Output saved in the previous session.]");
+				}
+			}
+			expect(await parentStore.readRange(parentArtifactId)).toContain("parent original artifact://99999");
+		} finally {
+			await child.dispose();
+			await parent.dispose();
+		}
+	}, 20_000);
 
 	it("withholds prior job storage while bounded adoption is restoring blobs", async () => {
 		const { session, sessionManager } = await createFixture("explicit", { asyncJobs: true });

@@ -23712,6 +23712,36 @@ export class SessionManager {
 		return manager;
 	}
 
+	/** @internal Detach an established memory store across reversible handoff.
+	 * The provisional successor must neither see nor retire the predecessor's files. */
+	stageEphemeralArtifactsForHandoff(): { restore: () => void; dispose: () => void } | undefined {
+		const manager = this.#ephemeralArtifactManager;
+		const dir = this.#ephemeralArtifactDir;
+		const init = this.#ephemeralArtifactInit;
+		if (!manager || !dir || !init) return undefined;
+		const id = this.#sessionId;
+		const file = this.#sessionFile;
+		this.#ephemeralArtifactManager = null;
+		this.#ephemeralArtifactDir = null;
+		this.#ephemeralArtifactInit = null;
+		let pending = true;
+		return {
+			restore: () => {
+				if (!pending || this.#sessionId !== id || this.#sessionFile !== file) return;
+				this.#assertArtifactOpen();
+				this.#retireEphemeralArtifacts();
+				this.#ephemeralArtifactManager = manager;
+				this.#ephemeralArtifactDir = dir;
+				this.#ephemeralArtifactInit = init;
+				pending = false;
+			},
+			dispose: () => {
+				if (pending) this.#queueEphemeralCleanup(dir, init);
+				pending = false;
+			},
+		};
+	}
+
 	/** Unbind the active ephemeral root only after a successor transition commits. */
 	#retireEphemeralArtifacts(): void {
 		const dir = this.#ephemeralArtifactDir;
@@ -23720,6 +23750,10 @@ export class SessionManager {
 		this.#ephemeralArtifactManager = null;
 		this.#ephemeralArtifactDir = null;
 		this.#ephemeralArtifactInit = null;
+		this.#queueEphemeralCleanup(dir, init);
+	}
+
+	#queueEphemeralCleanup(dir: string | null, init: Promise<ArtifactManager | null> | null): void {
 		const cleanup = (async () => {
 			const initialized = await init;
 			const cleanupDir = dir ?? initialized?.dir;

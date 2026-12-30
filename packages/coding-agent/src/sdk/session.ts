@@ -3586,6 +3586,20 @@ async function createRegisteredSession(
 		// Tools outlive a cold fork. Capture the committed owner per operation, not at SDK startup.
 		const getToolSessionManager = () => session?.toolSessionManager ?? sessionManager;
 		const getArtifactOwnerToken = () => getToolSessionManager().getArtifactOwnerToken();
+		const captureArtifactOwner = () => {
+			// In-place adoption can precede MCP retirement and endpoint rotation.
+			const manager = getToolSessionManager();
+			if (manager.hasStagedTranscriptAdoption()) return () => false;
+			const token = manager.getArtifactOwnerToken();
+			const id = manager.getSessionId();
+			const generation = manager.getSessionIdentityGeneration();
+			return () =>
+				getToolSessionManager() === manager &&
+				!manager.hasStagedTranscriptAdoption() &&
+				manager.getArtifactOwnerToken() === token &&
+				manager.getSessionId() === id &&
+				manager.getSessionIdentityGeneration() === generation;
+		};
 		const backgroundJobsEnabled = isBackgroundJobSupportEnabled(settings);
 		const asyncMaxJobs = Math.min(100, Math.max(1, settings.get("async.maxJobs") ?? 100));
 		// Only top-level sessions own an AsyncJobManager. Subagents reach the
@@ -3596,19 +3610,7 @@ async function createRegisteredSession(
 			backgroundJobsEnabled && !options.parentTaskPrefix
 				? new AsyncJobManager({
 						maxRunningJobs: asyncMaxJobs,
-						captureArtifactOwner: () => {
-							// In-place adoption can change the transcript before MCP retirement
-							// finishes and before the router moves. A cancellable hook does neither.
-							if (getToolSessionManager().hasStagedTranscriptAdoption()) return () => false;
-							const token = getArtifactOwnerToken();
-							const id = getToolSessionManager().getSessionId();
-							const generation = getToolSessionManager().getSessionIdentityGeneration();
-							return () =>
-								!getToolSessionManager().hasStagedTranscriptAdoption() &&
-								getArtifactOwnerToken() === token &&
-								getToolSessionManager().getSessionId() === id &&
-								getToolSessionManager().getSessionIdentityGeneration() === generation;
-						},
+						captureArtifactOwner,
 						onJobComplete: async (jobId, result, job) => {
 							if (!session) return;
 							// Mandated boundary comment (corrected turn semantics):
@@ -4478,6 +4480,7 @@ async function createRegisteredSession(
 			getSessionIdentityGeneration: () => getToolSessionManager().getSessionIdentityGeneration(),
 			getCwdGeneration: () => getToolSessionManager().getCwdGeneration(),
 			getArtifactOwnerToken,
+			captureInheritedArtifactOwner: asyncJobManagerOwned ? undefined : captureArtifactOwner,
 			captureTaskArtifactOwner: asyncJobManagerOwned
 				? () => {
 						const owner = getToolSessionManager();
@@ -4674,6 +4677,7 @@ async function createRegisteredSession(
 		};
 		toolSession.agentOutputManager = new AgentOutputManager(getArtifactsDir, {
 			parentPrefix: options.parentTaskPrefix,
+			getArtifactOwnerToken,
 			getAuthorizedArtifactsDirs: toolSession.getAuthorizedArtifactsDirs,
 		});
 		toolSession.getTaskPool = () => taskPool;
@@ -8745,7 +8749,7 @@ async function createRegisteredSession(
 				createMasterPeerSnapshotContributor({
 					lifecycle: createSessionLifecycleService(agentDir),
 					ownerSessionId: masterModeContext.ownerSessionId,
-					getSessionId: () => sessionManager.getSessionId(),
+					getSessionId: () => getToolSessionManager().getSessionId(),
 					getOwnerEndpointGeneration: ownerEndpointGeneration?.get,
 					scope: masterModeContext.scope,
 					getCwd: getLiveCwd,

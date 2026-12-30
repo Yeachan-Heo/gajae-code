@@ -77,7 +77,7 @@ function createAssistantMessage(text: string): Message {
 	};
 }
 
-function createYieldingSession(output: string): AgentSession {
+function createYieldingSession(output: string, onPrompt?: () => void | Promise<void>): AgentSession {
 	const listeners: Array<(event: AgentSessionEvent) => void> = [];
 	const state = { messages: [] as Message[] };
 	const emit = (event: AgentSessionEvent) => {
@@ -104,6 +104,7 @@ function createYieldingSession(output: string): AgentSession {
 			};
 		},
 		prompt: async () => {
+			await onPrompt?.();
 			state.messages.push(assistantMessage);
 			emit({
 				type: "tool_execution_end",
@@ -514,6 +515,79 @@ describe("task no-session output refs", () => {
 			expect(register).not.toHaveBeenCalled();
 		} finally {
 			await asyncManager.dispose({ timeoutMs: 100 });
+			await session.disposeSession();
+		}
+	});
+
+	it.each([
+		"release-a",
+		"replace-b",
+	] as const)("does not write output body or metadata into an explicit path retired during child execution (%s)", async mode => {
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [TEST_AGENT], projectAgentsDir: null });
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-task-explicit-retired-"));
+		const sessionAFile = path.join(root, "session-a.jsonl");
+		const sessionBFile = path.join(root, "session-b.jsonl");
+		const sessionADir = sessionAFile.slice(0, -6);
+		const sessionBDir = sessionBFile.slice(0, -6);
+		await fs.mkdir(sessionADir, { recursive: true });
+		await fs.mkdir(sessionBDir, { recursive: true });
+		let currentFile = sessionAFile;
+		let ownerToken = Symbol("explicit-store-A");
+		const session = createSession(sessionAFile, `explicit-retired-${mode}-${Snowflake.next()}`);
+		session.getSessionFile = () => currentFile;
+		session.getArtifactsDir = () => currentFile.slice(0, -6);
+		session.getArtifactOwnerToken = () => ownerToken;
+		session.getSessionIdentityGeneration = () => 1;
+		session.captureTaskArtifactOwner = () => {
+			const capturedFile = currentFile;
+			const capturedToken = ownerToken;
+			return () => currentFile === capturedFile && ownerToken === capturedToken;
+		};
+		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(
+			createSessionResult(
+				createYieldingSession("retired explicit path output", () => {
+					if (mode === "release-a") {
+						ownerToken = Symbol("explicit-store-released");
+					} else {
+						currentFile = sessionBFile;
+						ownerToken = Symbol("explicit-store-B");
+					}
+				}),
+			),
+		);
+		try {
+			const resultText = await runDetachedTask(await TaskTool.create(session));
+			expect(resultText).not.toContain("agent://0-NoSession");
+			expect(await pathExists(path.join(sessionADir, "0-NoSession.md"))).toBe(false);
+			expect(await pathExists(path.join(sessionADir, "0-NoSession.md.meta.json"))).toBe(false);
+			expect(await pathExists(path.join(sessionBDir, "0-NoSession.md"))).toBe(false);
+			expect(await pathExists(path.join(sessionBDir, "0-NoSession.md.meta.json"))).toBe(false);
+		} finally {
+			await session.disposeSession();
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("stays unavailable without adopting a temporary root when SDK ensureArtifactManager initially returns null", async () => {
+		vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents: [TEST_AGENT], projectAgentsDir: null });
+		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(
+			createSessionResult(createYieldingSession("must remain unavailable")),
+		);
+		const session = createSession(null, `sdk-null-manager-${Snowflake.next()}`);
+		const ensureArtifactManager = vi.fn(async () => null);
+		session.ensureArtifactManager = ensureArtifactManager;
+		session.getArtifactManager = () => null;
+		session.isArtifactManagerAuthorized = () => false;
+		const mkdtemp = vi.spyOn(fs, "mkdtemp");
+		try {
+			const resultText = await runDetachedTask(await TaskTool.create(session));
+			expect(ensureArtifactManager).toHaveBeenCalledTimes(1);
+			expect(resultText).toContain("Task completed; output artifact unavailable.");
+			expect(matchAgentOutputId(resultText, "NoSession")).toBeNull();
+			expect(session.getArtifactsDir?.()).toBeNull();
+			expect(session.getAuthorizedArtifactsDirs?.() ?? []).toEqual([]);
+			expect(mkdtemp).not.toHaveBeenCalled();
+		} finally {
 			await session.disposeSession();
 		}
 	});

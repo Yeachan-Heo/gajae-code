@@ -329,6 +329,8 @@ export interface ToolSession {
 	getArtifactOwnerToken?: () => symbol;
 	/** Only the session that owns the job manager may use its rollback-aware Task scope. */
 	captureTaskArtifactOwner?: () => () => boolean;
+	/** A child may borrow its parent's endpoint without sharing the parent's output store. */
+	captureInheritedArtifactOwner?: () => () => boolean;
 	/**
 	 * Opaque async-job ownership/lookup endpoint key. This is not a workflow or
 	 * path identity: workflow/session consumers must use getSessionId(). Only

@@ -28,18 +28,25 @@ const RESERVED_OUTPUT_EXTENSIONS_PATTERN = "(?:md|jsonl|patch)";
 export class AgentOutputManager {
 	#nextId = 0;
 	#syncedKey: string | undefined;
-	#inFlightScan?: { key: string; next: Promise<number> };
+	#syncedOwnerToken: symbol | undefined;
+	#inFlightScan?: { key: string; ownerToken: symbol | undefined; next: Promise<number> };
 	readonly #getArtifactsDir: () => string | null;
 	readonly #parentPrefix: string | undefined;
 	readonly #getAuthorizedArtifactsDirs: (() => readonly string[]) | undefined;
+	readonly #getArtifactOwnerToken: (() => symbol) | undefined;
 
 	constructor(
 		getArtifactsDir: () => string | null,
-		options?: { parentPrefix?: string; getAuthorizedArtifactsDirs?: () => readonly string[] },
+		options?: {
+			parentPrefix?: string;
+			getAuthorizedArtifactsDirs?: () => readonly string[];
+			getArtifactOwnerToken?: () => symbol;
+		},
 	) {
 		this.#getArtifactsDir = getArtifactsDir;
 		this.#parentPrefix = options?.parentPrefix;
 		this.#getAuthorizedArtifactsDirs = options?.getAuthorizedArtifactsDirs;
+		this.#getArtifactOwnerToken = options?.getArtifactOwnerToken;
 	}
 
 	#currentDirs(): string[] {
@@ -59,10 +66,12 @@ export class AgentOutputManager {
 		for (;;) {
 			const dirs = this.#currentDirs();
 			const key = JSON.stringify(dirs);
-			if (this.#syncedKey === key) return reserve();
+			const ownerToken = this.#getArtifactOwnerToken?.();
+			if (this.#syncedKey === key && this.#syncedOwnerToken === ownerToken) return reserve();
 			this.#syncedKey = undefined;
-			if (this.#inFlightScan?.key !== key) {
-				this.#inFlightScan = { key, next: this.#scanExistingOutputs(dirs) };
+			this.#syncedOwnerToken = undefined;
+			if (this.#inFlightScan?.key !== key || this.#inFlightScan.ownerToken !== ownerToken) {
+				this.#inFlightScan = { key, ownerToken, next: this.#scanExistingOutputs(dirs) };
 			}
 			const scan = this.#inFlightScan;
 			try {
@@ -70,6 +79,7 @@ export class AgentOutputManager {
 				if (this.#inFlightScan === scan) {
 					this.#nextId = Math.max(this.#nextId, next);
 					this.#syncedKey = key;
+					this.#syncedOwnerToken = ownerToken;
 				}
 			} finally {
 				if (this.#inFlightScan === scan) this.#inFlightScan = undefined;
@@ -146,6 +156,7 @@ export class AgentOutputManager {
 	reset(): void {
 		this.#nextId = 0;
 		this.#syncedKey = undefined;
+		this.#syncedOwnerToken = undefined;
 		this.#inFlightScan = undefined;
 	}
 }

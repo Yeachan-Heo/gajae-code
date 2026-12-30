@@ -86,6 +86,57 @@ describe("AgentOutputManager", () => {
 		expect(await mgr.allocate("Review")).toBe("2-Review");
 	});
 
+	it("rescans a root when its owner token changes even after only visiting another root", async () => {
+		const dirA = await makeArtifactsDir([]);
+		const dirB = await makeArtifactsDir([]);
+		let currentDir = dirA;
+		let ownerToken = Symbol("repo-A");
+		const mgr = new AgentOutputManager(() => currentDir, { getArtifactOwnerToken: () => ownerToken });
+
+		expect(await mgr.allocate("Prime")).toBe("0-Prime");
+		// Adopt B briefly without allocating there, then write a new output in A.
+		currentDir = dirB;
+		ownerToken = Symbol("repo-B");
+		await fs.writeFile(path.join(dirA, "1-Review.md"), "x");
+		currentDir = dirA;
+		ownerToken = Symbol("repo-A-return");
+
+		// Returning to A with a fresh owner token must rescan A and see 1-Review.md.
+		expect(await mgr.allocate("Review")).toBe("2-Review");
+	});
+
+	it("compares owner tokens by symbol identity rather than description", async () => {
+		const dir = await makeArtifactsDir([]);
+		let ownerToken = Symbol("owner");
+		const mgr = new AgentOutputManager(() => dir, { getArtifactOwnerToken: () => ownerToken });
+
+		expect(await mgr.allocate("Prime")).toBe("0-Prime");
+		await fs.writeFile(path.join(dir, "1-Review.md"), "x");
+		ownerToken = Symbol("owner");
+
+		expect(await mgr.allocate("Review")).toBe("2-Review");
+	});
+
+	it("shares a token-changed rescan across concurrent allocateBatch calls", async () => {
+		const dirA = await makeArtifactsDir([]);
+		const dirB = await makeArtifactsDir([]);
+		let currentDir = dirA;
+		let ownerToken = Symbol("repo-A");
+		const mgr = new AgentOutputManager(() => currentDir, { getArtifactOwnerToken: () => ownerToken });
+
+		expect(await mgr.allocate("Prime")).toBe("0-Prime");
+		currentDir = dirB;
+		ownerToken = Symbol("repo-B");
+		await fs.writeFile(path.join(dirA, "1-Review.jsonl"), "x");
+		currentDir = dirA;
+		ownerToken = Symbol("repo-A-return");
+
+		const [first, second] = await Promise.all([mgr.allocateBatch(["Alpha", "Beta"]), mgr.allocateBatch(["Gamma"])]);
+		const indices = [...first, ...second].map(id => Number.parseInt(id.split("-")[0] ?? "", 10));
+		expect(indices.every(index => index >= 2)).toBe(true);
+		expect(new Set(indices).size).toBe(indices.length);
+	});
+
 	it("shares a rescan across concurrent allocateBatch calls on a changed artifact root", async () => {
 		const dirA = await makeArtifactsDir([]);
 		const dirB = await makeArtifactsDir(["1-Review.jsonl"]);

@@ -1375,6 +1375,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			},
 			{
 				ownerId: this.session.getAgentId?.() ?? undefined,
+				isProducerCurrent: this.session.captureInheritedArtifactOwner?.(),
 				await: options.await,
 				onProgress: async (text, details) => {
 					latestText = text;
@@ -2087,7 +2088,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					throw error instanceof Error ? error : new Error(String(error));
 				}
 			},
-			{ ownerId, await: input.await, metadata: { monitor: true }, lifecycle: opts.lifecycle },
+			{
+				ownerId,
+				isProducerCurrent: this.session.captureInheritedArtifactOwner?.(),
+				await: input.await,
+				metadata: { monitor: true },
+				lifecycle: opts.lifecycle,
+			},
 		);
 		// Monitor jobs are exact owned background work of the turn that started
 		// them: register the five-tuple so scope:"owned" terminal abort stops the
@@ -2870,6 +2877,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					},
 					{
 						ownerId: this.session.getAgentId?.() ?? undefined,
+						isProducerCurrent: this.session.captureInheritedArtifactOwner?.(),
 						admissionToken: clientAdmission,
 						onProgress: async (text: string) => {
 							latestText = text;
@@ -3092,6 +3100,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 								},
 								{
 									ownerId: this.session.getAgentId?.() ?? undefined,
+									isProducerCurrent: this.session.captureInheritedArtifactOwner?.(),
 									admissionToken: ptyAdmission,
 									lifecycle: { onCancel: killPtyOnce },
 								},

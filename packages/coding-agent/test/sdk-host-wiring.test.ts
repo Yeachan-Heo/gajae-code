@@ -411,7 +411,14 @@ function start(
 			return Promise.resolve(submission);
 		},
 	} as never;
-	if (lifecycle) attachLifecycleStartupCapability(api, lifecycle.startupCapability);
+	if (lifecycle) {
+		// This fixture uses the workspace as the broker profile. Prepare its
+		// private publication parents before workspace endpoint creation, even
+		// on hosts with a group-writable default umask. Never chmod existing paths.
+		if (!settings && typeof ctx.cwd === "string")
+			fs.mkdirSync(path.join(ctx.cwd, ".gjc", "state"), { recursive: true, mode: 0o700 });
+		attachLifecycleStartupCapability(api, lifecycle.startupCapability);
+	}
 	const effectiveSettings =
 		settings ??
 		(lifecycle || typeof ctx.waitForRunSettlement === "function"

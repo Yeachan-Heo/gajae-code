@@ -858,6 +858,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				if (!(await this.#authorizeSessionLifetimeArtifacts(state, dir, manager, false, false))) return null;
 				return { dir, manager };
 			}
+			// A session-owned allocation failure cannot authorize Task to replace
+			// the session's store or rotate the token of its own invocation.
+			return null;
 		}
 
 		const sessionArtifactsDir = this.session.getArtifactsDir?.() ?? null;
@@ -969,6 +972,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				() => this.#ownerSession.getArtifactsDir?.() ?? null,
 				{
 					parentPrefix: owned ? state.outputPrefix : undefined,
+					getArtifactOwnerToken: this.#ownerSession.getArtifactOwnerToken,
 					getAuthorizedArtifactsDirs: () => this.#ownerSession.getAuthorizedArtifactsDirs?.() ?? [],
 				},
 			);
@@ -1516,6 +1520,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						id: `${descriptor.task.id}-resume-${Snowflake.next()}`,
 						ownerId: session.getAgentId?.() ?? undefined,
 						await: descriptor.task.await,
+						isProducerCurrent: session.captureInheritedArtifactOwner?.(),
 						metadata: {
 							subagent: {
 								id: descriptor.task.id,
@@ -1769,6 +1774,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						id: label,
 						ownerId: session.getAgentId?.() ?? undefined,
 						await: taskItem.await,
+						isProducerCurrent: session.captureInheritedArtifactOwner?.(),
 						metadata: {
 							subagent: {
 								id: uniqueId,
@@ -2702,6 +2708,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						persistArtifacts: hasDurableOutputBacking,
 						artifactsDir: effectiveArtifactsDir,
 						managedPersistence,
+						assertOwner: this.#assertOwner,
 						contextFile: contextFilePath,
 						ircAvailable: hasAvailableIrcTool(session),
 						enableLsp: subagentLspEnabled,
@@ -2803,6 +2810,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						persistArtifacts: hasDurableOutputBacking,
 						artifactsDir: effectiveArtifactsDir,
 						managedPersistence,
+						assertOwner: this.#assertOwner,
 						contextFile: contextFilePath,
 						ircAvailable: hasAvailableIrcTool(session),
 						enableLsp: subagentLspEnabled,

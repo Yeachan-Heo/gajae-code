@@ -378,6 +378,12 @@ export interface ExecutorOptions {
 	sessionFile?: string | null;
 	persistArtifacts?: boolean;
 	artifactsDir?: string;
+	/**
+	 * Re-proves the launching owner before publishing direct output files.
+	 * Explicit paths bypass managed binding, so a path retired during execution
+	 * must fail before its body or metadata sidecar is written.
+	 */
+	assertOwner?: () => void;
 	/** Path to parent conversation context file */
 	contextFile?: string;
 	/** Whether the parent runtime actually exposes IRC coordination. */
@@ -3124,13 +3130,17 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 			const lineCount = rawOutput.split("\n").length;
 			const sha256 = createHash("sha256").update(rawOutput).digest("hex");
 			const createdAt = new Date().toISOString();
-			if (!managedPersistence) await Bun.write(path.join(options.artifactsDir, `${id}.md`), rawOutput);
 			const metadataBytes = Buffer.from(
 				JSON.stringify({ id, kind: "agent-output", sizeBytes: byteSize, lineCount, sha256, createdAt }, null, 2),
 				"utf8",
 			);
 			if (managedPersistence) await managedPersistence.publishOutput(rawOutput, metadataBytes);
-			else await Bun.write(path.join(options.artifactsDir, `${id}.md.meta.json`), metadataBytes);
+			else {
+				options.assertOwner?.();
+				await Bun.write(path.join(options.artifactsDir, `${id}.md`), rawOutput);
+				options.assertOwner?.();
+				await Bun.write(path.join(options.artifactsDir, `${id}.md.meta.json`), metadataBytes);
+			}
 			outputMeta = {
 				lineCount,
 				charCount: rawOutput.length,
