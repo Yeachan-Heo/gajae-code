@@ -35,8 +35,18 @@ const GOOGLE_INLINE_VIDEO_MIME_TYPE_SET = new Set<string>(GOOGLE_INLINE_VIDEO_MI
  */
 export const GOOGLE_INLINE_VIDEO_FALLBACK_MAX_BYTES = 5 * 1024 * 1024;
 
-export function isGoogleInlineVideoMimeType(mimeType: string): boolean {
-	return GOOGLE_INLINE_VIDEO_MIME_TYPE_SET.has(mimeType.toLowerCase());
+/** GJC labels these containers with their registered names; Gemini documents shorter ones. */
+const GOOGLE_VIDEO_MIME_ALIASES: Readonly<Record<string, string>> = {
+	"video/quicktime": "video/mov",
+	"video/x-msvideo": "video/avi",
+	"video/x-ms-wmv": "video/wmv",
+};
+
+/** The documented Gemini name for a video MIME type, or undefined when Gemini does not list it. */
+export function googleInlineVideoMimeType(mimeType: string): string | undefined {
+	const lower = mimeType.toLowerCase();
+	const name = GOOGLE_VIDEO_MIME_ALIASES[lower] ?? lower;
+	return GOOGLE_INLINE_VIDEO_MIME_TYPE_SET.has(name) ? name : undefined;
 }
 
 export const MAX_AUDIO_DURATION_SECONDS = 20 * 60;

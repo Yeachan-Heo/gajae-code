@@ -34,7 +34,10 @@ export const streamGoogle: StreamFunction<"google-generative-ai"> = (
 			const build = (media?: GoogleMessageConversionMedia) =>
 				buildGoogleGenerateContentParams(model, context, options ?? {}, media);
 			let media: GoogleMessageConversionMedia | undefined;
-			if (modelSupportsInlineVideo(model, model.baseUrl?.trim() || undefined)) {
+			if (
+				context.tools?.some(tool => tool.name === "video_read") === true &&
+				modelSupportsInlineVideo(model, model.baseUrl?.trim() || undefined)
+			) {
 				const inlineVideos = await resolveInlineVideoPayloads({
 					messages: context.messages,
 					signal: options?.signal,

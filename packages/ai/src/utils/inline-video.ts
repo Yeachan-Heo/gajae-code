@@ -2,7 +2,7 @@ import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { Message, VideoReferenceContent } from "../types";
-import { GOOGLE_INLINE_VIDEO_MAX_REQUEST_BYTES, isGoogleInlineVideoMimeType } from "../video-limits";
+import { GOOGLE_INLINE_VIDEO_MAX_REQUEST_BYTES, googleInlineVideoMimeType } from "../video-limits";
 
 /**
  * Preserve full-width identity fields across JSONL round trips. On macOS APFS
@@ -34,7 +34,8 @@ export async function readVerifiedInlineVideo(
 ): Promise<InlineVideoPayload | undefined> {
 	const { sourcePath, sourceIdentity } = reference;
 	if (!sourceIdentity || !path.isAbsolute(sourcePath)) return undefined;
-	if (!isGoogleInlineVideoMimeType(reference.mimeType)) return undefined;
+	const mimeType = googleInlineVideoMimeType(reference.mimeType);
+	if (!mimeType) return undefined;
 	if (options?.signal?.aborted) return undefined;
 	const maxEncodedBytes = options?.maxEncodedBytes ?? GOOGLE_INLINE_VIDEO_MAX_REQUEST_BYTES;
 	let handle: fs.FileHandle | undefined;
@@ -80,7 +81,7 @@ export async function readVerifiedInlineVideo(
 		) {
 			return undefined;
 		}
-		return { mimeType: reference.mimeType.toLowerCase(), data: bytes.toString("base64") };
+		return { mimeType, data: bytes.toString("base64") };
 	} catch {
 		return undefined;
 	} finally {
@@ -133,7 +134,6 @@ export async function resolveInlineVideoPayloads(args: {
 	if (args.measure(selected) > limitBytes) return selected;
 	for (const reference of collectInlineVideoReferences(args.messages)) {
 		if (args.signal?.aborted) break;
-		if (!isGoogleInlineVideoMimeType(reference.mimeType)) continue;
 		const payload = await readVerifiedInlineVideo(reference, {
 			signal: args.signal,
 			maxEncodedBytes: limitBytes,

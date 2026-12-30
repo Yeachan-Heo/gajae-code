@@ -609,12 +609,17 @@ function isValidSafeText(value: unknown, maxLength: number): value is string {
 	return typeof value === "string" && value.length >= 1 && value.length <= maxLength && SAFE_TEXT_PATTERN.test(value);
 }
 
-function isValidModalities(value: unknown, allowAudio = false): boolean {
-	if (!Array.isArray(value) || value.length < 1 || value.length > (allowAudio ? 3 : 2)) return false;
+function isValidModalities(value: unknown, allowMedia = false): boolean {
+	if (!Array.isArray(value) || value.length < 1 || value.length > (allowMedia ? 4 : 2)) return false;
 	for (let index = 0; index < value.length; index++) {
 		if (!Object.hasOwn(value, index)) return false;
 		const modality = value[index];
-		if (modality !== "text" && modality !== "image" && !(allowAudio && modality === "audio")) return false;
+		if (
+			modality !== "text" &&
+			modality !== "image" &&
+			!(allowMedia && (modality === "audio" || modality === "video"))
+		)
+			return false;
 		if (value.indexOf(modality) !== index) return false;
 	}
 	return true;

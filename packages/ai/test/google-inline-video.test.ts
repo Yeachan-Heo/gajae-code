@@ -113,9 +113,7 @@ describe("Google inline video transmission", () => {
 			const bytes = "verified-video-bytes";
 			const { reference } = await createReference(dir, "clip.mp4", bytes);
 			const model = getBundledModel("google", "gemini-3-pro-preview") as Model<"google-generative-ai">;
-			const context = contextWithReferences(reference);
-			context.tools = [];
-			const body = await captureGoogleBody(model, context);
+			const body = await captureGoogleBody(model, contextWithReferences(reference));
 			const parsed = JSON.parse(body) as { contents: Array<{ parts: Array<Record<string, unknown>> }> };
 			const parts = parsed.contents[0]?.parts ?? [];
 			expect(parts[0]).toEqual({
@@ -142,6 +140,41 @@ describe("Google inline video transmission", () => {
 			expect(body).toContain(`video_id=${reference.videoId}`);
 			expect(body).not.toContain(reference.sourcePath);
 			expect(body).not.toMatch(/sourcePath|sourceIdentity|codexPreview/);
+		});
+	});
+
+	test("sends no video or frames when video_read is off", async () => {
+		await withTempDir(async dir => {
+			const bytes = "blocked-video-bytes";
+			const { reference } = await createReference(dir, "clip.mp4", bytes);
+			const context = { ...contextWithReferences(reference), tools: [] };
+			const google = getBundledModel("google", "gemini-3-pro-preview") as Model<"google-generative-ai">;
+			const proxy = { ...google, baseUrl: "https://proxy.example.test/v1beta" } as Model<"google-generative-ai">;
+			const interactions = getBundledModel("google-ai-ultra", "gemini-4-hydrogen") as Model<"google-interactions">;
+			for (const body of [
+				await captureGoogleBody(google, context),
+				await captureGoogleBody(proxy, context),
+				await captureInteractionsBody(interactions, context),
+			]) {
+				expect(body).toContain("Inspect this clip");
+				expect(body).not.toContain(Buffer.from(bytes).toString("base64"));
+				expect(body).not.toContain("YQ==");
+			}
+		});
+	});
+
+	test("sends QuickTime, AVI and WMV files under the names Gemini documents", async () => {
+		await withTempDir(async dir => {
+			const model = getBundledModel("google", "gemini-3-pro-preview") as Model<"google-generative-ai">;
+			for (const [name, mimeType, expected] of [
+				["clip.mov", "video/quicktime", "video/mov"],
+				["clip.avi", "video/x-msvideo", "video/avi"],
+				["clip.wmv", "video/x-ms-wmv", "video/wmv"],
+			] as const) {
+				const { reference } = await createReference(dir, name, name, { mimeType });
+				const body = await captureGoogleBody(model, contextWithReferences(reference));
+				expect(body).toContain(`"mimeType":"${expected}","data":"${Buffer.from(name).toString("base64")}"`);
+			}
 		});
 	});
 

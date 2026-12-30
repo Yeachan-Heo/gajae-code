@@ -9,7 +9,7 @@ import {
 	mintProviderSafetyStop,
 	PROVIDER_SAFETY_STOP_ADAPTER_CAPABILITY,
 } from "../adapter-internals/provider-safety-stop";
-import { modelSupportsInlineVideo, modelSupportsVideoInput, modelUsesSampledVideoFrames } from "../model-thinking";
+import { modelSupportsInlineVideo, modelUsesSampledVideoFrames } from "../model-thinking";
 import { calculateCost } from "../models";
 import type {
 	Api,
@@ -255,7 +255,9 @@ export function convertMessages<T extends GoogleApiType>(
 	};
 
 	const resolvedBaseUrl = model.baseUrl?.trim() || undefined;
-	const inlineRoute = modelSupportsInlineVideo(model, resolvedBaseUrl);
+	// Without an active video_read tool, the user or host has turned video access off.
+	const videoAllowed = context.tools?.some(tool => tool.name === "video_read") === true;
+	const inlineRoute = videoAllowed && modelSupportsInlineVideo(model, resolvedBaseUrl);
 	const inlineVideos = inlineRoute ? media?.inlineVideos : undefined;
 	const transformedMessages = transformMessages(
 		context.messages,
@@ -268,9 +270,7 @@ export function convertMessages<T extends GoogleApiType>(
 					sampledVideoFrameBytes: GOOGLE_INLINE_VIDEO_FALLBACK_MAX_BYTES,
 				}
 			: {
-					sampledVideoFrames:
-						modelUsesSampledVideoFrames(model, resolvedBaseUrl) &&
-						(modelSupportsVideoInput(model) || context.tools?.some(tool => tool.name === "video_read") === true),
+					sampledVideoFrames: videoAllowed && modelUsesSampledVideoFrames(model, resolvedBaseUrl),
 				},
 	);
 

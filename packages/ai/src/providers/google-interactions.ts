@@ -4,7 +4,7 @@
  */
 import { setTimeout as delay } from "node:timers/promises";
 import { readSseJson } from "@gajae-code/utils";
-import { modelSupportsInlineVideo, modelSupportsVideoInput, modelUsesSampledVideoFrames } from "../model-thinking";
+import { modelSupportsInlineVideo, modelUsesSampledVideoFrames } from "../model-thinking";
 import { calculateCost } from "../models";
 import type {
 	AssistantMessage,
@@ -149,7 +149,10 @@ export const streamGoogleInteractions: StreamFunction<"google-interactions"> = (
 			authCredentialDisplaced = headers.get("authorization") !== `Bearer ${options?.apiKey}`;
 			const url = `${model.baseUrl.replace(/\/+$/u, "")}/interactions:createPerUserQuota`;
 			let media: { inlineVideos?: ReadonlyMap<string, InlineVideoPayload> } | undefined;
-			if (modelSupportsInlineVideo(model, model.baseUrl?.trim() || undefined)) {
+			if (
+				context.tools?.some(tool => tool.name === "video_read") === true &&
+				modelSupportsInlineVideo(model, model.baseUrl?.trim() || undefined)
+			) {
 				const inlineVideos = await resolveInlineVideoPayloads({
 					messages: context.messages,
 					signal,
@@ -346,7 +349,9 @@ function convertMessages(
 		};
 	});
 	const resolvedBaseUrl = model.baseUrl?.trim() || undefined;
-	const inlineRoute = modelSupportsInlineVideo(model, resolvedBaseUrl);
+	// Without an active video_read tool, the user or host has turned video access off.
+	const videoAllowed = context.tools?.some(tool => tool.name === "video_read") === true;
+	const inlineRoute = videoAllowed && modelSupportsInlineVideo(model, resolvedBaseUrl);
 	const inlineVideos = inlineRoute ? media?.inlineVideos : undefined;
 	const messages = transformMessages(
 		replay,
@@ -359,9 +364,7 @@ function convertMessages(
 					sampledVideoFrameBytes: GOOGLE_INLINE_VIDEO_FALLBACK_MAX_BYTES,
 				}
 			: {
-					sampledVideoFrames:
-						modelUsesSampledVideoFrames(model, resolvedBaseUrl) &&
-						(modelSupportsVideoInput(model) || context.tools?.some(tool => tool.name === "video_read") === true),
+					sampledVideoFrames: videoAllowed && modelUsesSampledVideoFrames(model, resolvedBaseUrl),
 				},
 	);
 	const steps: Step[] = [];
