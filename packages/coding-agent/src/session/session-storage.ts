@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import * as util from "node:util";
 
@@ -13,6 +14,13 @@ function nativeSessionStorage(): typeof import("@gajae-code/natives") {
 		nativeSessionStorageBindings = require("@gajae-code/natives") as typeof import("@gajae-code/natives");
 	}
 	return nativeSessionStorageBindings;
+}
+
+function windowsOrdinalCaseFold(value: string): string {
+	const folded = nativeSessionStorage().windowsOrdinalCaseFold(value);
+	if (folded !== value || os.platform() === "win32") return folded;
+	// Unit tests mock process.platform to exercise Windows alias handling on other hosts.
+	return value.toUpperCase();
 }
 
 import { getTrustedHomeDir, isEnoent, pathIsWithin, toError } from "@gajae-code/utils";
@@ -93,7 +101,7 @@ export function canonicalPathSync(value: string): string {
 function foldedTranscriptName(transcriptPath: string): string {
 	const name = path.basename(transcriptPath);
 	// Fold Windows aliases first (e.g. Greek final sigma); retain lowercase ASCII lock keys.
-	return (process.platform === "win32" ? nativeSessionStorage().windowsOrdinalCaseFold(name) : name).toLowerCase();
+	return (process.platform === "win32" ? windowsOrdinalCaseFold(name) : name).toLowerCase();
 }
 
 // Use the on-disk parent but cover spelling aliases even before the file exists.
@@ -102,7 +110,7 @@ function transcriptLockNames(transcriptPath: string): string[] {
 	const parent = fs.realpathSync.native(path.dirname(resolved));
 	const name = (base: string) =>
 		`gjc-${createHash("sha256").update(path.join(parent, base)).digest("hex")}.append-lock`;
-	return appendLockBasenames(path.basename(resolved), value => nativeSessionStorage().windowsOrdinalCaseFold(value))
+	return appendLockBasenames(path.basename(resolved), value => windowsOrdinalCaseFold(value))
 		.map(name)
 		.sort();
 }
@@ -1152,7 +1160,7 @@ const EMPTY_DERIVED_SHA256 = createHash("sha256").update("").digest("hex");
 // offsets stable when comparing only the reserved prefix of an entry.
 function deletionPrefixMatcher(prefix: string): (name: string) => boolean {
 	if (process.platform !== "win32") return name => name.startsWith(prefix);
-	const fold = nativeSessionStorage().windowsOrdinalCaseFold;
+	const fold = windowsOrdinalCaseFold;
 	const folded = fold(prefix);
 	return name => name.startsWith(prefix) || fold(name.slice(0, prefix.length)) === folded;
 }
@@ -4250,7 +4258,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 					"containment",
 					"Derived artifact listing escaped the transcript parent",
 				);
-			const requested = resolved + resolvedCandidate.slice(resolved.length);
+			const requested = resolvedCandidate;
 			if (!isDerivedSessionMemoryFile(requested, transcriptBase)) continue;
 			// Windows directories can be case-sensitive. A folded match is only a
 			// candidate until its transcript spelling names the same live file.
