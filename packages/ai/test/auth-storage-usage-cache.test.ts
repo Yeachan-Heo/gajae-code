@@ -479,8 +479,13 @@ describe("AuthStorage usage cache: last-good failure fallback", () => {
 		}
 		// The shortest cool-down: jitter must not cut into the provider's wait.
 		vi.spyOn(Math, "random").mockReturnValue(0);
+		const setCache = vi.spyOn(store, "setCache");
 		const limitedAt = Date.now();
 		await storage.fetchUsageReports();
+		// The row, stored in whole seconds, must last as long as the expiry inside it.
+		expect(setCache).toHaveBeenCalled();
+		for (const [, payload, expiresAtSec] of setCache.mock.calls)
+			expect(expiresAtSec * 1000).toBeGreaterThanOrEqual(JSON.parse(payload).expiresAt);
 		const before = calls;
 		limited = false;
 

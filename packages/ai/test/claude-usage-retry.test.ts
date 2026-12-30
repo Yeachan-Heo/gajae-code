@@ -173,13 +173,14 @@ describe("claudeUsageProvider retry contract", () => {
 	});
 
 	it.each([
-		["seconds", () => "30", 30_000],
-		["an absurd value", () => "86400", 60_000],
-		["an HTTP date", () => new Date(Date.now() + 40_000).toUTCString(), 40_000],
-	])("reports when it may be asked again after giving up on %s", async (_label, header, expected) => {
+		["a 429 with seconds", 429, () => "30", 30_000],
+		["a 503 with seconds", 503, () => "30", 30_000],
+		["an absurd value", 429, () => "86400", 60_000],
+		["an HTTP date", 429, () => new Date(Date.now() + 40_000).toUTCString(), 40_000],
+	])("reports when it may be asked again after giving up on %s", async (_label, status, header, expected) => {
 		const onRetryAfter = vi.fn((_retryAt: number) => {});
 		const fetchMock = (async () =>
-			jsonResponse(429, { error: "rate_limited" }, { "retry-after": header() })) as unknown as typeof fetch;
+			jsonResponse(status, { error: "unavailable" }, { "retry-after": header() })) as unknown as typeof fetch;
 		const startedAt = Date.now();
 		await claudeUsageProvider.fetchUsage(
 			{ ...baseParams(), deadlineAt: Date.now() + 10_000 },
