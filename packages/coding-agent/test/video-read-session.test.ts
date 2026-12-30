@@ -271,7 +271,8 @@ test.skipIf(!Bun.which("ffmpeg") || !Bun.which("ffprobe"))(
 				cause: "temporary-operation",
 				reason: "temporary-cycle",
 			});
-			expect(session.getActiveToolNames()).not.toContain("video_read");
+			// An ordinary image model keeps the local tool and uses sampled frames.
+			expect(session.getActiveToolNames()).toContain("video_read");
 			await session.setModelTemporary(model, undefined, { cause: "temporary-operation", reason: "temporary-cycle" });
 			expect(session.getActiveToolNames()).toContain("video_read");
 			const sm = session.sessionManager;

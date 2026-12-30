@@ -657,7 +657,7 @@ describe("video_read decoder", () => {
 				expect(jpegDimensionsFromBase64(cropped.frames![0]!.image_url)).toEqual({ width: 16, height: 12 });
 			});
 
-			it("enforces the 12-frame cap, audio and inline budgets, and preview marker", async () => {
+			it("enforces the 12-frame cap, audio and inline budgets, and reads without a preview", async () => {
 				const prepared = await prepareVideoPreview(video);
 				const request = {
 					startSeconds: 0,
@@ -685,9 +685,10 @@ describe("video_read decoder", () => {
 						{ remainingAudioBytes: 100 },
 					),
 				).resolves.toBe(VIDEO_LIMIT_DIAGNOSTIC);
-				await expect(readSampledVideoFrames(video, request)).resolves.toBe(
-					"The video preview is unavailable. Attach the video again.",
-				);
+				// A clip attached on a native route has no preview, but stays readable after a model switch.
+				const withoutPreview = await readSampledVideoFrames(video, request);
+				if (typeof withoutPreview === "string") throw new Error(withoutPreview);
+				expect(withoutPreview.frames).toHaveLength(1);
 			});
 
 			it("revalidates the original for a short crop after automatic preview failure", async () => {
