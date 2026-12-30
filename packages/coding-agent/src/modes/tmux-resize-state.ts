@@ -46,6 +46,47 @@ function parseTmuxState(output: string): HostResizeState | undefined {
 }
 
 /**
+ * Lightweight pane geometry check for tmux's pre-SIGWINCH resize window.
+ *
+ * tmux applies a window resize to its pane grid before updating the child PTY
+ * winsize and delivering SIGWINCH. A synchronous display-message probe lets
+ * the renderer notice that gap before writing an old-width frame into the new
+ * grid. Failures and timeouts return undefined so callers fall back to normal
+ * host-resize reconciliation.
+ */
+export function queryTmuxPaneGeometry(
+	env: NodeJS.ProcessEnv = process.env,
+): { columns: number; rows: number } | undefined {
+	const pane = env.TMUX_PANE?.trim();
+	if (!env.TMUX || !pane) return undefined;
+	let tmuxCommand: string;
+	try {
+		tmuxCommand = resolveGjcTmuxCommand(env);
+	} catch {
+		return undefined;
+	}
+	try {
+		const proc = Bun.spawnSync([tmuxCommand, "display-message", "-p", "-t", pane, "#{pane_width}\t#{pane_height}"], {
+			env,
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "ignore",
+			timeout: 50,
+		});
+		if (proc.exitCode !== 0) return undefined;
+		const line = proc.stdout.toString().split("\n")[0]?.trim();
+		if (!line) return undefined;
+		const [columnsField, rowsField] = line.split("\t");
+		const columns = integerField(columnsField);
+		const rows = integerField(rowsField);
+		if (columns === undefined || rows === undefined || columns <= 0 || rows <= 0) return undefined;
+		return { columns, rows };
+	} catch {
+		return undefined;
+	}
+}
+
+/**
  * Build the authoritative tmux pane-state query used after a resize.
  *
  * A cursor-position round trip drains all earlier frame output into tmux before

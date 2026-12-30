@@ -17,6 +17,7 @@ export class TmuxTerminal implements Terminal {
 	#rows: number;
 	#inputHandler?: (data: string) => void;
 	#resizeHandler?: () => void;
+	#writeCount = 0;
 
 	constructor(columns: number, rows: number) {
 		this.#columns = columns;
@@ -58,7 +59,12 @@ export class TmuxTerminal implements Terminal {
 	}
 
 	write(data: string): void {
+		this.#writeCount++;
 		this.#grid.write(data);
+	}
+
+	get writeCount(): number {
+		return this.#writeCount;
 	}
 
 	get available(): boolean {
@@ -70,7 +76,7 @@ export class TmuxTerminal implements Terminal {
 	}
 
 	get columns(): number {
-		return this.#grid.sx;
+		return this.#columns;
 	}
 
 	emitInput(data: string): void {
@@ -78,7 +84,7 @@ export class TmuxTerminal implements Terminal {
 	}
 
 	get rows(): number {
-		return this.#grid.sy;
+		return this.#rows;
 	}
 
 	get kittyProtocolActive(): boolean {

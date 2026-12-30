@@ -1408,6 +1408,8 @@ function reflowBoundaryText(line: string): string {
 }
 
 const HOST_RESIZE_QUERY_TIMEOUT_MS = 150;
+const HOST_RESIZE_GEOMETRY_PROBE_SLOW_MS = 40;
+const HOST_RESIZE_GEOMETRY_PROBE_BACKOFF_MS = 2000;
 
 interface HostHistoryFrameMap {
 	frontier: number;
@@ -2086,6 +2088,8 @@ export class TUI extends Container {
 	#heldTerminalWrites: string[] = [];
 	#hostResizeWriteHold = false;
 	#hostResizeQueryActive = false;
+	#hostResizeGeometryProbeDisabledUntil = 0;
+	#hostGeometryOverride: { columns: number; rows: number } | undefined;
 	#hostResizeEpoch = 0;
 	#hostResizeHandledEpoch = 0;
 	#lastObservedHeight = 0;
@@ -2267,6 +2271,13 @@ export class TUI extends Container {
 			 * legacy resize reconciliation.
 			 */
 			queryHostResize?: (options: { signal: AbortSignal }) => Promise<HostResizeState | undefined>;
+			/**
+			 * Lightweight synchronous tmux pane geometry probe used before frame
+			 * writes. tmux applies a window resize to its pane grid before it updates
+			 * the child PTY size and emits SIGWINCH, so probing prevents an old-width
+			 * frame from landing on the new grid.
+			 */
+			queryHostResizeGeometry?: () => { columns: number; rows: number } | undefined;
 			copySelection?: (text: string) => void | Promise<void>;
 			/**
 			 * Trailing debounce for the settled width repair, in ms. `0` disables the
@@ -3201,7 +3212,7 @@ export class TUI extends Container {
 		}
 		const liveViewportTop = Math.max(0, liveLines.length - height);
 		if (this.#manualAnchoredResume && !this.#latestHasLiveTail) {
-			this.#appendManualAnchoredResumeTail(liveLines, height);
+			this.#appendManualAnchoredResumeTail(liveLines, width, height);
 		} else {
 			if (this.#manualAnchoredResume) this.#remapManualAnchoredResumeFrontier(liveLines);
 			// Manual paging paints in place. The rows that left the *live* viewport
@@ -3842,6 +3853,8 @@ export class TUI extends Container {
 		this.#resetClickCount();
 		// Seed the observed width so a spurious post-start resize event (iTerm2 tab
 		// activation, the self-sent SIGWINCH after resume) is not read as a reflow.
+		this.#hostGeometryOverride = undefined;
+		this.#hostResizeGeometryProbeDisabledUntil = 0;
 		this.#lastObservedWidth = this.terminal.columns;
 		this.#lastObservedHeight = this.terminal.rows;
 		try {
@@ -4117,6 +4130,10 @@ export class TUI extends Container {
 			if (state) {
 				this.#lastObservedWidth = state.columns;
 				this.#lastObservedHeight = state.rows;
+				this.#hostGeometryOverride = { columns: state.columns, rows: state.rows };
+			} else {
+				this.#hostGeometryOverride = undefined;
+				this.#hostResizeGeometryProbeDisabledUntil = performance.now() + HOST_RESIZE_GEOMETRY_PROBE_BACKOFF_MS;
 			}
 			this.#pendingHostResizeState = state;
 			this.#flushHeldTerminalWrites();
@@ -4131,28 +4148,53 @@ export class TUI extends Container {
 			finish(undefined);
 		}, HOST_RESIZE_QUERY_TIMEOUT_MS);
 		const attempt = async () => {
+			let state: HostResizeState | undefined;
+			let queriedColumns = Number.NaN;
+			let queriedRows = Number.NaN;
 			while (!settled && token === this.#hostResizeQueryToken && performance.now() < deadline) {
-				let state: HostResizeState | undefined;
-				try {
-					state = await query({ signal: controller.signal });
-				} catch {
-					state = undefined;
-				}
-				if (settled || token !== this.#hostResizeQueryToken) return;
-				if (
-					!state ||
-					!Number.isFinite(state.columns) ||
-					!Number.isFinite(state.rows) ||
-					!Array.isArray(state.historyLines)
-				) {
-					finish(undefined);
-					return;
-				}
-				if (state.columns === this.terminal.columns && state.rows === this.terminal.rows) {
+				const terminalColumns = this.terminal.columns;
+				const terminalRows = this.terminal.rows;
+				if (state && state.columns === terminalColumns && state.rows === terminalRows) {
 					finish(state);
 					return;
 				}
-				await new Promise<void>(resolve => setTimeout(resolve, 0));
+				if (!state || terminalColumns !== queriedColumns || terminalRows !== queriedRows) {
+					queriedColumns = terminalColumns;
+					queriedRows = terminalRows;
+					try {
+						state = await query({ signal: controller.signal });
+					} catch {
+						state = undefined;
+					}
+					if (settled || token !== this.#hostResizeQueryToken) return;
+					if (
+						!state ||
+						!Number.isFinite(state.columns) ||
+						!Number.isFinite(state.rows) ||
+						!Array.isArray(state.historyLines)
+					) {
+						finish(undefined);
+						return;
+					}
+					const liveColumns = this.terminal.columns;
+					const liveRows = this.terminal.rows;
+					if (state.columns === liveColumns && state.rows === liveRows) {
+						finish(state);
+						return;
+					}
+					// tmux applies a pane-grid resize before updating the child PTY.
+					// If the lightweight geometry probe confirms the pane state, the
+					// state is authoritative now even while the kernel winsize lags.
+					const probe = this.#probeHostResizeGeometry();
+					if (probe && state.columns === probe.columns && state.rows === probe.rows) {
+						finish(state);
+						return;
+					}
+					if (liveColumns !== queriedColumns || liveRows !== queriedRows) continue;
+				}
+				// Fall back to terminal-dimension validation for hosts without the
+				// geometry probe, and retry when a resize burst supersedes the state.
+				await new Promise<void>(resolve => setTimeout(resolve, 5));
 			}
 			finish(undefined);
 		};
@@ -4731,8 +4773,16 @@ export class TUI extends Container {
 		// events coalesce inside one frame budget: a 100->90->100 burst would leave
 		// #previousWidth at 100 the whole time, so a commit-keyed debounce would
 		// never see the second transition and could skip the only repair frame.
-		const observedWidth = this.terminal.columns;
-		const observedHeight = this.terminal.rows;
+		const terminalWidth = this.terminal.columns;
+		const terminalHeight = this.terminal.rows;
+		if (
+			this.#hostGeometryOverride &&
+			(terminalWidth !== this.#hostGeometryOverride.columns || terminalHeight !== this.#hostGeometryOverride.rows)
+		) {
+			this.#hostGeometryOverride = undefined;
+		}
+		const observedWidth = this.#hostGeometryOverride?.columns ?? terminalWidth;
+		const observedHeight = this.#hostGeometryOverride?.rows ?? terminalHeight;
 		const widthChanged = observedWidth !== this.#lastObservedWidth;
 		const observedHeightChanged = observedHeight !== this.#lastObservedHeight;
 		this.#lastObservedWidth = observedWidth;
@@ -4943,6 +4993,7 @@ export class TUI extends Container {
 				return;
 			}
 		}
+		if (this.#syncObservedHostGeometry()) return;
 		if (this.#hostResizeQueryActive) return;
 		if (this.#shouldStartHostResizeQuery()) {
 			this.#startHostResizeQuery();
@@ -7073,6 +7124,7 @@ export class TUI extends Container {
 		fromTop: number,
 		toTop: number,
 	): boolean {
+		if (this.#staleHostFrameGeometry(width, height)) return false;
 		// Keep the scrolling chunks and the final repaint in one synchronized
 		// frame. Otherwise a full-height IND batch exposes an empty viewport.
 		if (!this.#beginScrollbackFrame()) return false;
@@ -7232,7 +7284,7 @@ export class TUI extends Container {
 		return Math.min(mappingStart, this.#anchoredHandoffRowForTokenOffset(lines, pending.pulledPrefixTokens));
 	}
 
-	#appendManualAnchoredResumeTail(liveLines: string[], height: number): void {
+	#appendManualAnchoredResumeTail(liveLines: string[], width: number, height: number): void {
 		const pending = this.#manualAnchoredResume;
 		if (!pending) return;
 		const prefixLines = pending.frameLines.slice(0, pending.frontier);
@@ -7272,6 +7324,7 @@ export class TUI extends Container {
 		let buffer = this.#appendAnchoredHistoryAdmission("", admitted, height);
 		buffer += "\x1b[?25l";
 		buffer = this.#frameSynchronizedOutput(buffer);
+		if (this.#staleHostFrameGeometry(width, height)) return;
 		if (this.#writeRenderBufferAndReanchorImeCursor(buffer, null, liveLines.length)) {
 			this.#scrollbackResumeViewportTop = undefined;
 			this.#suffixContractionFrontier = false;
@@ -7616,6 +7669,7 @@ export class TUI extends Container {
 		const cursor = this.#cursorControlSequence(cursorPos, newLines.length, cursorFromRow);
 		buffer += cursor.seq;
 		buffer = this.#frameSynchronizedOutput(buffer);
+		if (this.#staleHostFrameGeometry(width, height)) return "done";
 		const writeSucceeded = this.#writeRenderBufferAndReanchorImeCursor(buffer, cursorPos, newLines.length, () => {
 			this.#previousLines = newLines;
 			this.#previousWidth = width;
@@ -7705,6 +7759,7 @@ export class TUI extends Container {
 			(paintManual ? this.#manualFrontierSpacerLineCount : this.#latestRenderedFrontierSpacerLineCount);
 		const suffixStart = transcriptLineCount + frontierSpacerLineCount;
 		if (height <= 0 || width <= 0) return false;
+		if (this.#staleHostFrameGeometry(width, height)) return false;
 		const maxViewportTop = Math.max(
 			0,
 			!paintManual
@@ -7913,6 +7968,7 @@ export class TUI extends Container {
 		}
 		buffer += cursorSeq;
 		buffer = this.#frameSynchronizedOutput(buffer);
+		if (this.#staleHostFrameGeometry(width, height)) return false;
 		let contentWritten = false;
 		const writeSucceeded = this.#writeRenderBufferAndReanchorImeCursor(
 			buffer,
@@ -8214,8 +8270,16 @@ export class TUI extends Container {
 		this.#widthSettleRenderQueued = false;
 		this.#tabWidthRepairPending = tabWidthRepairPending && this.#manualViewportTop !== undefined;
 		this.#forcedRenderQueued = false;
-		const width = this.terminal.columns;
-		const height = this.terminal.rows;
+		const effectiveGeometry = this.#effectiveTerminalGeometry();
+		const width = effectiveGeometry.columns;
+		const height = effectiveGeometry.rows;
+		if (
+			this.options.queryHostResize !== undefined &&
+			(width !== this.#lastObservedWidth || height !== this.#lastObservedHeight)
+		) {
+			this.requestResizeRender();
+			return;
+		}
 		const hostResizeState = this.#pendingHostResizeState;
 		this.#pendingHostResizeState = undefined;
 		const authoritativeHostResize = hostResizeState !== undefined;
@@ -9689,6 +9753,7 @@ export class TUI extends Container {
 					: this.#cursorControlSequence(cursorPos, newLines.length, cursorRow);
 			buffer += seq;
 			buffer = this.#frameSynchronizedOutput(buffer);
+			if (this.#staleHostFrameGeometry(width, height)) return;
 			if (
 				!this.#writeRenderBufferAndReanchorImeCursor(buffer, cursorPos, newLines.length, () => {
 					this.#cursorRow = cursorRow;
@@ -10528,6 +10593,7 @@ export class TUI extends Container {
 				const { seq, toRow } = this.#cursorControlSequence(cursorPos, newLines.length, targetRow);
 				buffer += seq;
 				buffer = this.#frameSynchronizedOutput(buffer);
+				if (this.#staleHostFrameGeometry(width, height)) return;
 				if (
 					!this.#writeRenderBufferAndReanchorImeCursor(buffer, cursorPos, newLines.length, () => {
 						this.#cursorRow = targetRow;
@@ -10844,6 +10910,7 @@ export class TUI extends Container {
 		// Write entire buffer at once. Once those bytes are accepted, the painted
 		// frame and geometry are authoritative even when the optional IME cursor
 		// write subsequently detaches the terminal.
+		if (this.#staleHostFrameGeometry(width, height)) return;
 		if (
 			!this.#writeRenderBufferAndReanchorImeCursor(
 				buffer,
@@ -10985,6 +11052,78 @@ export class TUI extends Container {
 	}
 
 	#postRenderEmitter: (() => string | PostRenderEmission | null) | undefined;
+
+	#probeHostResizeGeometry(): { columns: number; rows: number } | undefined {
+		const probe = this.options.queryHostResizeGeometry;
+		if (!probe || this.options.queryHostResize === undefined) return undefined;
+		const now = performance.now();
+		if (now < this.#hostResizeGeometryProbeDisabledUntil) return undefined;
+		let geometry: { columns: number; rows: number } | undefined;
+		try {
+			geometry = probe();
+		} catch {
+			geometry = undefined;
+		}
+		if (!geometry) {
+			this.#hostResizeGeometryProbeDisabledUntil = now + HOST_RESIZE_GEOMETRY_PROBE_BACKOFF_MS;
+			return undefined;
+		}
+		if (performance.now() - now >= HOST_RESIZE_GEOMETRY_PROBE_SLOW_MS) {
+			this.#hostResizeGeometryProbeDisabledUntil = performance.now() + HOST_RESIZE_GEOMETRY_PROBE_BACKOFF_MS;
+		}
+		return geometry;
+	}
+
+	#requestHostResizeFromProbe(probe: { columns: number; rows: number }): void {
+		if (this.#hostResizeQueryActive) return;
+		if (this.#pendingHostResizeState?.columns === probe.columns && this.#pendingHostResizeState.rows === probe.rows)
+			return;
+		this.#pendingHostResizeState = undefined;
+		this.#hostGeometryOverride = undefined;
+		this.#hostResizeEpoch++;
+		this.#startHostResizeQuery();
+	}
+
+	#effectiveTerminalGeometry(): { columns: number; rows: number } {
+		const terminalColumns = this.terminal.columns;
+		const terminalRows = this.terminal.rows;
+		const override = this.#hostGeometryOverride;
+		if (override) {
+			if (terminalColumns === override.columns && terminalRows === override.rows) {
+				this.#hostGeometryOverride = undefined;
+			}
+			return { columns: override.columns, rows: override.rows };
+		}
+		return { columns: terminalColumns, rows: terminalRows };
+	}
+
+	#syncObservedHostGeometry(): boolean {
+		if (this.options.queryHostResize === undefined) return false;
+		const dimension = this.#effectiveTerminalGeometry();
+		const width = dimension.columns;
+		const height = dimension.rows;
+		const probe = this.#probeHostResizeGeometry();
+		if (probe && (probe.columns !== width || probe.rows !== height)) {
+			this.#requestHostResizeFromProbe(probe);
+			return true;
+		}
+		if (width === this.#lastObservedWidth && height === this.#lastObservedHeight) return false;
+		this.requestResizeRender();
+		return true;
+	}
+
+	#staleHostFrameGeometry(width: number, height: number): boolean {
+		if (this.options.queryHostResize === undefined) return false;
+		const probe = this.#probeHostResizeGeometry();
+		if (probe && (probe.columns !== width || probe.rows !== height)) {
+			this.#requestHostResizeFromProbe(probe);
+			return true;
+		}
+		const live = this.#effectiveTerminalGeometry();
+		if (live.columns === width && live.rows === height) return false;
+		this.requestResizeRender();
+		return true;
+	}
 
 	#writeRenderBufferAndReanchorImeCursor(
 		buffer: string,

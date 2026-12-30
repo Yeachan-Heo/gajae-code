@@ -138,7 +138,7 @@ import {
 	onThemeChange,
 	theme,
 } from "./theme/theme";
-import { createTmuxResizeStateQuery } from "./tmux-resize-state";
+import { createTmuxResizeStateQuery, queryTmuxPaneGeometry } from "./tmux-resize-state";
 import { type RegisterTranscriptItem, TranscriptItemRegistry, transcriptItemId } from "./transcript-item-registry";
 import {
 	type ActivityIndicatorStopOptions,
@@ -759,6 +759,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			enableMouse: settings.get("mouse.enabled"),
 			scrollHistory: isUnderTerminalMultiplexer() ? undefined : createHerdrHistoryScroller(),
 			queryHostResize: isUnderTmux() ? createTmuxResizeStateQuery(terminal) : undefined,
+			queryHostResizeGeometry: isUnderTmux() ? () => queryTmuxPaneGeometry() : undefined,
 			copySelection: async text => {
 				try {
 					await copyToClipboard(text);
