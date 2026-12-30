@@ -366,7 +366,7 @@ export function desktopDataDir(): string {
 export function desktopSettings(settings: Settings): DesktopSetting[] {
 	return getSettingsCatalog(settings).items.flatMap(item => {
 		const { path, type, ui } = item;
-		if (!EDITABLE_SETTING_TYPES.has(type) || WITHHELD_SETTING.test(path)) return [];
+		if (!ui || !EDITABLE_SETTING_TYPES.has(type) || WITHHELD_SETTING.test(path)) return [];
 		const choices = item.choices.source === "schema" ? item.choices.options.map(option => option.value) : undefined;
 		return [
 			{
@@ -374,8 +374,8 @@ export function desktopSettings(settings: Settings): DesktopSetting[] {
 				value: item.effectiveValue.status === "available" ? item.effectiveValue.value : undefined,
 				type,
 				description: TERMINAL_ONLY_SETTING.test(path)
-					? `${ui?.description ?? ""} (Terminal only: does not affect the desktop app UI.)`.trim()
-					: (ui?.description ?? "Application-wide setting; persisted to the desktop config."),
+					? `${ui.description ?? ""} (Terminal only: does not affect the desktop app UI.)`.trim()
+					: (ui.description ?? "Application-wide setting; persisted to the desktop config."),
 				...(choices && choices.length > 0 ? { choices } : {}),
 				writable:
 					settings.canPersistDurableConfig() &&
@@ -396,7 +396,7 @@ export function validateDesktopSetting(path: unknown, value: unknown): SettingPa
 		throw new Error("Setting is not editable from the desktop host");
 	if (TERMINAL_ONLY_SETTING.test(settingPath))
 		throw new Error("Setting only affects the terminal UI and cannot be changed from the desktop host");
-	if (definition.mutation.owner === "notification-atomic" || settingPath.startsWith("modelProfile."))
+	if (!definition.ui || definition.mutation.owner === "notification-atomic" || settingPath.startsWith("modelProfile."))
 		throw new Error("Setting is not editable from the desktop host");
 	if (definition.type === "boolean" && typeof value !== "boolean") throw new Error("Setting requires a boolean");
 	if (definition.type === "number") {
@@ -1662,9 +1662,17 @@ export class DesktopHost {
 	}
 	/** Saves enqueued during a tentative catalog mutation must not publish it if it rolls back. */
 	readonly #pendingCatalogRollbacks = new Set<{ rollback?: (catalog: Catalog) => void }>();
+	// A new row participates in live coordination, but another request must not
+	// persist it until the SDK has materialized the transcript and its identity.
+	readonly #creating = new Set<string>();
 	/** Writes the catalog. A failure is kept for `close()` to report. */
 	#save(): Promise<void> {
-		let content = JSON.stringify(this.#catalog);
+		const catalog = this.#catalog;
+		let content = JSON.stringify(
+			this.#creating.size === 0
+				? catalog
+				: { ...catalog, sessions: catalog.sessions.filter(row => !this.#creating.has(row.id)) },
+		);
 		const rollbacks = [...this.#pendingCatalogRollbacks].reverse();
 		const save = this.#saving.then(async () => {
 			// Repair only failed mutations in this snapshot. Serializing the live catalog here
@@ -2288,6 +2296,7 @@ export class DesktopHost {
 			if (intent === "reconnect") delete metadata.manualRelease;
 			const title = live.sdk.sessionManager.getSessionName();
 			if (title) metadata.title = title.slice(0, 200);
+			this.#creating.delete(metadata.id);
 			await this.#save();
 			if (metadata.title !== previousTitle) this.#publishSnapshot();
 			return live;
@@ -5515,10 +5524,12 @@ export class DesktopHost {
 				scope: "managed",
 				createdAt: Date.now(),
 			};
+			this.#creating.add(metadata.id);
 			this.#catalog.sessions.push(metadata);
 			try {
 				await this.#open(metadata);
 			} catch (error) {
+				this.#creating.delete(metadata.id);
 				this.#catalog.sessions = this.#catalog.sessions.filter(item => item !== metadata);
 				await this.#save();
 				throw error;

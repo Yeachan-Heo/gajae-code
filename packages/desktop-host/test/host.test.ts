@@ -2740,6 +2740,8 @@ describe("desktop settings surface", () => {
 		const paths = new Set(items.map(item => item.path));
 		expect(paths.has("compaction.enabled")).toBe(true);
 		expect(paths.has("retry.maxRetries")).toBe(true);
+		expect(paths.has("session.ownership.mode")).toBe(false);
+		expect(paths.has("notifications.enabled")).toBe(false);
 		expect(items.some(item => item.path === "theme.dark")).toBe(false);
 		expect(items.some(item => /token|secret|password|credential/i.test(item.path))).toBe(false);
 		expect(items.every(item => ["boolean", "number", "enum"].includes(item.type))).toBe(true);
@@ -2754,6 +2756,9 @@ describe("desktop settings surface", () => {
 		if (uiLanguage) expect(uiLanguage.writable).toBe(false);
 	});
 	test("validates writes against the schema instead of accepting arbitrary values", () => {
+		for (const mode of ["off", "observe", "enforce"]) {
+			expect(() => validateDesktopSetting("session.ownership.mode", mode)).toThrow("not editable");
+		}
 		expect(validateDesktopSetting("compaction.enabled", false)).toBe("compaction.enabled");
 		expect(validateDesktopSetting("retry.maxRetries", 2)).toBe("retry.maxRetries");
 		expect(() => validateDesktopSetting("compaction.enabled", "yes")).toThrow("Setting requires a boolean");

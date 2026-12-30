@@ -1532,6 +1532,30 @@ test("a refresh during a new conversation's creation does not list its transcrip
 	).toEqual([h.session.id, created.id].sort());
 });
 
+test("a catalog save during a new conversation's materialization does not persist its fileless row", async () => {
+	const h = await controlledFixture();
+	const write = h.holdNextWrite();
+	const creating = h.call<DesktopSession>("session.create", { projectId: h.project.id });
+	let saved: SharedCatalog | undefined;
+	try {
+		// The new transcript is on disk, but its catalog row does not name it yet.
+		await write.entered;
+		// An unrelated operation saves the catalog while creation still materializes.
+		await h.call("session.rename", { sessionId: h.session.id, title: "Kept while creating" });
+		saved = await readCatalog(h.dataDir);
+	} finally {
+		write.release();
+	}
+	const created = await creating;
+	// The in-progress fileless row is not committed, while the unrelated rows and change are.
+	expect(saved?.sessions.map(row => row.id)).toEqual([h.session.id]);
+	expect(saved?.sessions[0]?.title).toBe("Kept while creating");
+	expect(saved?.projects.map(project => project.id)).toContain(h.project.id);
+	const after = await readCatalog(h.dataDir);
+	expect(after.sessions.map(row => row.id).sort()).toEqual([h.session.id, created.id].sort());
+	expect(after.sessions.find(row => row.id === created.id)?.file).toBeTruthy();
+});
+
 test("a released conversation never shows a credential the app knows, in its view or its history", async () => {
 	const h = await controlledFixture();
 	const sessionId = h.session.id;
