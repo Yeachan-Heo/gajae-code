@@ -4,7 +4,7 @@
  */
 import { setTimeout as delay } from "node:timers/promises";
 import { readSseJson } from "@gajae-code/utils";
-import { modelUsesSampledVideoFrames } from "../model-thinking";
+import { modelSupportsInlineVideo, modelUsesSampledVideoFrames } from "../model-thinking";
 import { calculateCost } from "../models";
 import type {
 	AssistantMessage,
@@ -20,6 +20,8 @@ import type {
 import { normalizeSystemPrompts, sanitizeJsonStrings } from "../utils";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { transportFailureFacts } from "../utils/fallback-transport";
+import type { InlineVideoPayload } from "../utils/inline-video";
+import { resolveInlineVideoPayloads } from "../utils/inline-video";
 import { captureUnicodeEscapeEvidence, parseStreamingJson } from "../utils/json-parse";
 import {
 	finalizeProviderDispatch,
@@ -46,7 +48,10 @@ export interface GoogleInteractionsOptions extends StreamOptions {
 }
 
 // Wire types are kept local, like google-types.ts: no Google SDK is needed for this HTTP transport.
-type InteractionContent = { type: "text"; text: string } | { type: "image"; mime_type: string; data: string };
+type InteractionContent =
+	| { type: "text"; text: string }
+	| { type: "image"; mime_type: string; data: string }
+	| { type: "video"; mime_type: string; data: string };
 type Step =
 	| { type: "user_input" | "model_output"; content?: InteractionContent[] }
 	| { type: "thought"; signature?: string; summary?: { type: "text"; text: string }[] }
@@ -142,7 +147,20 @@ export const streamGoogleInteractions: StreamFunction<"google-interactions"> = (
 			if (!headers.get("authorization")) throw new Error(`No credentials for provider: ${model.provider}`);
 			authCredentialDisplaced = headers.get("authorization") !== `Bearer ${options?.apiKey}`;
 			const url = `${model.baseUrl.replace(/\/+$/u, "")}/interactions:createPerUserQuota`;
-			let payload: unknown = buildRequest(model, context, options);
+			let media: { inlineVideos?: ReadonlyMap<string, InlineVideoPayload> } | undefined;
+			if (modelSupportsInlineVideo(model, model.baseUrl?.trim() || undefined)) {
+				const inlineVideos = await resolveInlineVideoPayloads({
+					messages: context.messages,
+					signal,
+					measure: selected =>
+						Buffer.byteLength(
+							JSON.stringify(sanitizeJsonStrings(buildRequest(model, context, options, { inlineVideos: selected }))),
+							"utf8",
+						),
+				});
+				media = { inlineVideos };
+			}
+			let payload: unknown = buildRequest(model, context, options, media);
 			const nextPayload = await options?.onPayload?.(payload, model, options.attemptScope, signal);
 			if (nextPayload !== undefined) payload = nextPayload;
 			options?.onPayloadObserved?.(payload, model, options.attemptScope, signal);
@@ -275,6 +293,7 @@ function buildRequest(
 	model: Model<"google-interactions">,
 	context: Context,
 	options: GoogleInteractionsOptions | undefined,
+	media?: { inlineVideos?: ReadonlyMap<string, InlineVideoPayload> },
 ): InteractionRequest {
 	const systemInstruction = normalizeSystemPrompts(context.systemPrompt).join("\n\n");
 	const tools = context.tools ?? [];
@@ -299,13 +318,17 @@ function buildRequest(
 			})),
 		}),
 		...(Object.keys(generationConfig).length > 0 && { generation_config: generationConfig }),
-		input: convertMessages(model, context),
+		input: convertMessages(model, context, media),
 	};
 }
 
 const SKIP_THOUGHT_SIGNATURE = "skip_thought_signature_validator";
 
-function convertMessages(model: Model<"google-interactions">, context: Context): Step[] {
+function convertMessages(
+	model: Model<"google-interactions">,
+	context: Context,
+	media?: { inlineVideos?: ReadonlyMap<string, InlineVideoPayload> },
+): Step[] {
 	// Interactions thoughts are model-bound steps, not visible model output. Drop
 	// foreign thoughts before the shared transformer can turn them into plain text.
 	const replay = context.messages.map(message => {
@@ -319,18 +342,46 @@ function convertMessages(model: Model<"google-interactions">, context: Context):
 			content: message.content.filter(block => block.type !== "thinking" && block.type !== "redactedThinking"),
 		};
 	});
-	const messages = transformMessages(replay, model, undefined, {
-		sampledVideoFrames:
-			modelUsesSampledVideoFrames(model) && context.tools?.some(tool => tool.name === "video_read") === true,
-	});
+	const resolvedBaseUrl = model.baseUrl?.trim() || undefined;
+	const inlineRoute = modelSupportsInlineVideo(model, resolvedBaseUrl);
+	const inlineVideos = inlineRoute ? media?.inlineVideos : undefined;
+	const messages = transformMessages(
+		replay,
+		model,
+		undefined,
+		inlineRoute
+			? {
+					sampledVideoFrames: true,
+					inlineVideo: reference => inlineVideos?.has(reference.videoId) === true,
+				}
+			: {
+					sampledVideoFrames:
+						modelUsesSampledVideoFrames(model, resolvedBaseUrl) &&
+						context.tools?.some(tool => tool.name === "video_read") === true,
+				},
+	);
 	const steps: Step[] = [];
 	const supportsImages = model.input.includes("image");
 	for (const message of messages) {
 		if (message.role === "user" || message.role === "developer") {
-			const content =
-				typeof message.content === "string"
-					? [{ type: "text" as const, text: message.content.toWellFormed() }]
-					: message.content.map(block => convertContent(block, supportsImages));
+			const content: InteractionContent[] = [];
+			if (message.role === "user") {
+				for (const reference of message.videoReferences ?? []) {
+					const payload = inlineVideos?.get(reference.videoId);
+					if (payload) {
+						// The official Interactions inline video shape uses data + mime_type.
+						// https://ai.google.dev/gemini-api/docs/video-understanding (#inline-video)
+						content.push({ type: "video", mime_type: payload.mimeType, data: payload.data });
+					}
+				}
+			}
+			content.push(
+				...(
+					(typeof message.content === "string"
+						? [{ type: "text" as const, text: message.content.toWellFormed() }]
+						: message.content.map(block => convertContent(block, supportsImages))) as InteractionContent[]
+				),
+			);
 			if (content.length > 0) steps.push({ type: "user_input", content });
 		} else if (message.role === "assistant") {
 			let signed = false;
@@ -363,13 +414,31 @@ function convertMessages(model: Model<"google-interactions">, context: Context):
 				.filter(block => block.type === "text")
 				.map(block => block.text)
 				.join("\n");
-			steps.push({
-				type: "function_result",
-				call_id: message.toolCallId,
-				name: message.toolName,
-				result: images.length > 0 ? [...(text ? [{ type: "text" as const, text }] : []), ...images] : text,
-				...(message.isError && { is_error: true }),
-			});
+			const metadata = message.providerMetadata;
+			const reference = metadata?.type === "video_file" ? metadata.output?.reference : undefined;
+			const payload = reference?.type === "video" ? inlineVideos?.get(reference.videoId) : undefined;
+			if (payload) {
+				const result: InteractionContent[] = [
+					{ type: "video", mime_type: payload.mimeType, data: payload.data },
+					...(text ? [{ type: "text" as const, text }] : []),
+					...images,
+				];
+				steps.push({
+					type: "function_result",
+					call_id: message.toolCallId,
+					name: message.toolName,
+					result,
+					...(message.isError && { is_error: true }),
+				});
+			} else {
+				steps.push({
+					type: "function_result",
+					call_id: message.toolCallId,
+					name: message.toolName,
+					result: images.length > 0 ? [...(text ? [{ type: "text" as const, text }] : []), ...images] : text,
+					...(message.isError && { is_error: true }),
+				});
+			}
 		}
 	}
 	return steps;

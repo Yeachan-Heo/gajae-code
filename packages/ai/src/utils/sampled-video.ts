@@ -55,10 +55,14 @@ export class SampledVideoReplayWindow {
 }
 
 /** Prefer recent samples when a long conversation exceeds the replay window. */
-export function projectSampledVideoFrames(messages: Message[], options?: { audio?: boolean }): Message[] {
+export function projectSampledVideoFrames(
+	messages: Message[],
+	options?: { audio?: boolean; inlineVideo?: (reference: VideoReferenceContent) => boolean },
+): Message[] {
 	const projected = messages.slice();
 	const replay = new SampledVideoReplayWindow();
 	const supportsAudio = options?.audio === true;
+	const inlineVideo = options?.inlineVideo;
 	function images(frames: VideoReadMediaWireOutput["frames"]): ImageContent[] {
 		if (!frames || !replay.consume(frames)) return [];
 		return frames.map(frame => ({ type: "image", mimeType: "image/jpeg", data: frame.image_url.slice(JPEG.length) }));
@@ -94,15 +98,41 @@ export function projectSampledVideoFrames(messages: Message[], options?: { audio
 			},
 		];
 	}
+	function inlineParts(reference: VideoReferenceContent): TextContent[] {
+		const preview = reference.codexPreview;
+		const detail =
+			typeof preview === "object"
+				? `, ${preview.durationSeconds}s, ${preview.width}x${preview.height}`
+				: "";
+		return [
+			{
+				type: "text",
+				text: `Video video_id=${reference.videoId} (${reference.mimeType}${detail}) is attached inline. Use video_read for a short interval.`,
+			},
+		];
+	}
 	for (let i = projected.length - 1; i >= 0; i--) {
 		const msg = projected[i];
 		if (msg.role === "user" && msg.videoReferences?.length) {
 			const content: (TextContent | ImageContent)[] =
 				typeof msg.content === "string" ? [{ type: "text", text: msg.content }] : [...msg.content];
+			const inlineRefs: VideoReferenceContent[] = [];
 			for (const reference of msg.videoReferences) {
+				if (inlineVideo?.(reference)) {
+					inlineRefs.push(reference);
+					content.push(...inlineParts(reference));
+					continue;
+				}
 				content.push(...referenceParts(reference.videoId, reference.codexPreview));
 			}
-			projected[i] = { ...msg, content };
+			if (inlineVideo) {
+				const { videoReferences: _private, ...rest } = msg;
+				projected[i] = inlineRefs.length
+					? { ...rest, content, videoReferences: inlineRefs }
+					: { ...rest, content };
+			} else {
+				projected[i] = { ...msg, content };
+			}
 		} else if (
 			msg.role === "toolResult" &&
 			msg.toolName === "video_read" &&
@@ -135,6 +165,7 @@ export function projectSampledVideoFrames(messages: Message[], options?: { audio
 			const output = readVideoFileOutput(msg);
 			const reference = output?.reference;
 			if (!reference) continue;
+			if (inlineVideo?.(reference)) continue;
 			const parts: (TextContent | ImageContent)[] = [...referenceParts(reference.videoId, reference.codexPreview)];
 			if (reference.codexPreview === undefined && output?.frames?.length) {
 				const samples = images(output.frames);

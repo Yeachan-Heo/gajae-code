@@ -1,10 +1,14 @@
+import { modelSupportsInlineVideo } from "../model-thinking";
 import { getEnvApiKey } from "../stream";
 import type { Context, Model, StreamFunction } from "../types";
 import type { AssistantMessageEventStream } from "../utils/event-stream";
+import { resolveInlineVideoPayloads } from "../utils/inline-video";
 import {
 	buildGoogleGenerateContentParams,
 	type GoogleGenAIRequestPlan,
+	type GoogleMessageConversionMedia,
 	type GoogleSharedStreamOptions,
+	paramsToWireBody,
 	streamGoogleGenAI,
 } from "./google-shared";
 import { applyOpenCodeGoSessionHeader, resolveOpenCodeGoSessionId } from "./opencode-go-session";
@@ -22,12 +26,24 @@ export const streamGoogle: StreamFunction<"google-generative-ai"> = (
 		model,
 		options,
 		api: "google-generative-ai",
-		prepare: (): GoogleGenAIRequestPlan => {
+		prepare: async (): Promise<GoogleGenAIRequestPlan> => {
 			const apiKey = options?.apiKey || getEnvApiKey(model.provider);
 			if (!apiKey) {
 				throw new Error("Google Generative AI requires an API key (GEMINI_API_KEY or options.apiKey).");
 			}
-			const params = buildGoogleGenerateContentParams(model, context, options ?? {});
+			const build = (media?: GoogleMessageConversionMedia) =>
+				buildGoogleGenerateContentParams(model, context, options ?? {}, media);
+			let media: GoogleMessageConversionMedia | undefined;
+			if (modelSupportsInlineVideo(model, model.baseUrl?.trim() || undefined)) {
+				const inlineVideos = await resolveInlineVideoPayloads({
+					messages: context.messages,
+					signal: options?.signal,
+					measure: selected =>
+						Buffer.byteLength(JSON.stringify(paramsToWireBody(build({ inlineVideos: selected }))), "utf8"),
+				});
+				media = { inlineVideos };
+			}
+			const params = build(media);
 			// `model.baseUrl` already includes the API version segment when set (mirrors the
 			// `apiVersion: ""` reset that the SDK relied on for custom base URLs).
 			const base = model.baseUrl?.trim() || DEFAULT_GENERATIVE_LANGUAGE_BASE;

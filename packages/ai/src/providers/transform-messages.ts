@@ -9,6 +9,7 @@ import type {
 	ToolCall,
 	ToolResultMessage,
 	UserMessage,
+	VideoReferenceContent,
 } from "../types";
 import { projectSampledVideoFrames } from "../utils/sampled-video";
 
@@ -224,6 +225,8 @@ export function transformMessages<TApi extends Api>(
 		preserveVideoForResponsesReplay?: boolean;
 		/** Project sampled preview frames and local video_read results into ordinary image content. */
 		sampledVideoFrames?: boolean;
+		/** Keep references selected for provider-level inline video while projecting the rest to sampled frames. */
+		inlineVideo?: (reference: VideoReferenceContent) => boolean;
 		/** Whether the resolved endpoint accepts inline audio. */
 		audioInput?: boolean;
 		/** Whether the resolved endpoint accepts the native video tool. */
@@ -238,14 +241,22 @@ export function transformMessages<TApi extends Api>(
 	const toolCallIdMap = new Map<string, string>();
 	const supportsAudio = options?.audioInput ?? modelSupportsAudioInput(model);
 	const sampledVideoFrames = options?.sampledVideoFrames === true;
+	const inlineVideo = options?.inlineVideo;
 	const nativeVideo = options?.nativeVideo ?? modelSupportsVideoRead(model);
-	const supportsVideo = !sampledVideoFrames && (options?.preserveVideoForResponsesReplay || nativeVideo);
+	const supportsVideo =
+		inlineVideo !== undefined ||
+		(!sampledVideoFrames && (options?.preserveVideoForResponsesReplay || nativeVideo));
 	// Fold results into the original assistant turn before pairing. A standalone
 	// summary between parallel calls and their results breaks Anthropic adjacency.
 	const degradedVideoCalls = new Map<string, { type: "text"; text: string }>();
 
 	const latestAssistantIndex = messages.findLastIndex(msg => msg.role === "assistant");
-	const sourceMessages = sampledVideoFrames ? projectSampledVideoFrames(messages, { audio: supportsAudio }) : messages;
+	const sourceMessages = sampledVideoFrames
+		? projectSampledVideoFrames(messages, {
+				audio: supportsAudio,
+				...(inlineVideo ? { inlineVideo } : {}),
+			})
+		: messages;
 	// First pass: transform messages (thinking blocks, tool call ID normalization)
 	const transformed = sourceMessages.map((msg, index) => {
 		if (msg.role === "user" && msg.audioAttachments && !supportsAudio) {

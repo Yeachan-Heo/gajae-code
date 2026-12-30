@@ -1413,7 +1413,7 @@ export function modelSupportsInlineVideo(
 	model: ApiModel<Api> | null | undefined,
 	resolvedBaseUrl?: string,
 ): boolean {
-	if (!modelSupportsVideoInput(model)) return false;
+	if (!model || !modelSupportsVideoInput(model)) return false;
 	if (model.wireModelId !== undefined && model.wireModelId !== model.id) return false;
 	const verifiedRoute =
 		(model.provider === "google" && model.api === "google-generative-ai") ||
