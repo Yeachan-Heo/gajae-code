@@ -1173,12 +1173,13 @@ function exactReaperUnlinkSync(
 	parentIdentity: ReaperParentIdentity,
 	quarantineName = remnantReapQuarantineName(pathname),
 ): NativeExactUnlinkResult {
+	const platform = managedStoragePlatform();
 	const identity: NativeExactFileIdentity = {
-		dev: stat.dev,
-		ino: stat.ino,
+		dev: canonicalDeviceId(stat.dev, platform),
+		ino: canonicalFileId(stat.ino),
 		nlink: stat.nlink,
-		parentDev: parentIdentity.dev,
-		parentIno: parentIdentity.ino,
+		parentDev: canonicalDeviceId(parentIdentity.dev, platform),
+		parentIno: canonicalFileId(parentIdentity.ino),
 		size: stat.size,
 		mtimeNs: stat.mtimeNs,
 		sha256,
@@ -1338,19 +1339,16 @@ export async function reapScrubbedProtocolRemnants(
 			if (!sha256) continue;
 			if (!parentIdentity) {
 				const parent = await fsp.lstat(path.dirname(pathname), { bigint: true });
+				const parentDev = canonicalDeviceId(parent.dev, managedStoragePlatform());
+				const parentIno = canonicalFileId(parent.ino);
 				// A scheduled pass belongs to the original store, not a replacement
 				// installed while enumeration or the candidate probes were pending.
-				if (
-					expectedParent &&
-					(canonicalFileId(parent.dev) !== expectedParent.dev ||
-						canonicalFileId(parent.ino) !== expectedParent.ino)
-				)
-					break;
+				if (expectedParent && (parentDev !== expectedParent.dev || parentIno !== expectedParent.ino)) break;
 				if (!parent.isDirectory() || parent.isSymbolicLink()) {
 					failures += 1;
 					continue;
 				}
-				parentIdentity = { dev: parent.dev, ino: parent.ino };
+				parentIdentity = { dev: parentDev, ino: parentIno };
 			}
 			const removed = await exactReaperUnlinkSync(pathname, named, sha256, !terminalRemnant, parentIdentity);
 			if (removed.ok) reaped += 1;
