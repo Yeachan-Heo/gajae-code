@@ -1,4 +1,5 @@
 import { logger } from "@gajae-code/utils";
+import type { SessionManager } from "../session/session-manager";
 import {
 	lookupOwnedRegistration,
 	migrateOwnedAttemptSaturationsForEndpoint,
@@ -299,7 +300,7 @@ export interface SubagentRecord {
 interface AsyncJobExecution {
 	readonly job: AsyncJob;
 	readonly artifactScope: symbol;
-	readonly isProducerCurrent?: () => boolean;
+	readonly isProducerCurrent?: (receiver?: SessionManager) => boolean;
 	readonly physicalCompletion: Promise<void>;
 	physicallySettled: boolean;
 	/** An evicted row's lifecycle cleanup must not race its still-running runner. */
@@ -518,7 +519,7 @@ export interface MonitorTombstone {
 
 export interface AsyncJobRegisterOptions {
 	/** @internal Extra output fence when a child borrows this manager. */
-	isProducerCurrent?: () => boolean;
+	isProducerCurrent?: (receiver?: SessionManager) => boolean;
 	await?: boolean;
 	id?: string;
 	/** Registry id of the agent that owns this job; used to scope cancelAll. */
@@ -1691,12 +1692,12 @@ export class AsyncJobManager {
 	}
 
 	/** A pending delivery can outlive the endpoint that registered its job. */
-	isCurrentEndpointJob(job: AsyncJob): boolean {
+	isCurrentEndpointJob(job: AsyncJob, receiver?: SessionManager): boolean {
 		const execution = this.#executionsByJob.get(job);
 		return (
 			execution?.artifactScope === this.#artifactScope &&
 			(this.#isArtifactOwnerCurrent?.() ?? true) &&
-			(execution.isProducerCurrent?.() ?? true)
+			(execution.isProducerCurrent?.(receiver) ?? true)
 		);
 	}
 

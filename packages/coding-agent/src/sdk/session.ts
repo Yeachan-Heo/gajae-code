@@ -4480,7 +4480,20 @@ async function createRegisteredSession(
 			getSessionIdentityGeneration: () => getToolSessionManager().getSessionIdentityGeneration(),
 			getCwdGeneration: () => getToolSessionManager().getCwdGeneration(),
 			getArtifactOwnerToken,
-			captureInheritedArtifactOwner: asyncJobManagerOwned ? undefined : captureArtifactOwner,
+			captureInheritedArtifactOwner: asyncJobManagerOwned
+				? undefined
+				: () => {
+						const current = captureArtifactOwner();
+						const producer = getToolSessionManager();
+						return receiver => {
+							if (!current()) return false;
+							if (!receiver || receiver === producer) return true;
+							// A shared job endpoint alone cannot make a child's artifact IDs
+							// resolvable by the session that receives ordinary completions.
+							const store = producer.getArtifactManager();
+							return store !== null && receiver.isArtifactManagerAuthorized(store);
+						};
+					},
 			captureTaskArtifactOwner: asyncJobManagerOwned
 				? () => {
 						const owner = getToolSessionManager();
@@ -8800,7 +8813,7 @@ async function createRegisteredSession(
 							entries.map(entry =>
 								entry.preview !== undefined &&
 								entry.job &&
-								!sessionAsyncJobManager.isCurrentEndpointJob(entry.job)
+								!sessionAsyncJobManager.isCurrentEndpointJob(entry.job, getToolSessionManager())
 									? { ...entry, result: entry.preview }
 									: entry,
 							),

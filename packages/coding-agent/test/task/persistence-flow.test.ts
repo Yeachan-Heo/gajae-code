@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { TempDir } from "@gajae-code/utils";
 import { AsyncJobManager } from "../../src/async";
+import { prepareAsyncDeliveryText } from "../../src/async/result-formatting";
 import type { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import * as repositoryBindingModule from "../../src/gjc-runtime/repository-binding";
@@ -540,5 +541,56 @@ describe("isolated task persistence recovery", () => {
 		expect(resultText).toContain("merge failed");
 		expect(resultText).toContain("changes were not persisted to the owner worktree");
 		expect(resultText).toContain("local://subagents/");
+	});
+
+	it("keeps portable recovery deliveries reference-free while preserving original and active results", async () => {
+		mockIsolation();
+		vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(makeResult("PortableRecovery", 0));
+		vi.spyOn(worktreeModule, "captureDeltaPatch").mockResolvedValue({
+			rootPatch: "portable recovery patch",
+			nestedPatches: [],
+		});
+		vi.spyOn(git.patch, "canApplyText").mockResolvedValue(false);
+		const manager = new AsyncJobManager({ onJobComplete: async () => {} });
+		AsyncJobManager.setInstance(manager);
+		const owner = SessionManager.inMemory("/repo");
+		try {
+			const tool = await TaskTool.create(createSession());
+			const started = await tool.execute("tool-call", {
+				agent: "executor",
+				tasks: [task("PortableRecovery")],
+				isolated: true,
+			});
+			const jobId = started.details?.async?.jobId;
+			if (!jobId) throw new Error("Expected detached task job id");
+			await manager.waitForAll();
+			const job = manager.getJob(jobId);
+			const original = job?.errorText ?? "";
+			const generated = original.match(
+				/Task merge_failed; changes were not persisted to the owner worktree\. Recovery patch: (local:\/\/subagents\/[^\s)]+) \((\d+) bytes\)\./,
+			);
+			if (!generated) throw new Error("Expected generated recovery synopsis");
+			const [generatedSynopsis, uri, sizeBytes] = generated;
+			const portableSynopsis = `Task merge_failed; changes were not persisted to the owner worktree. Recovery patch stored in the previous session (${sizeBytes} bytes).`;
+			const banner = "Original model text retained.";
+			const transcript = `${original}\n${banner}`;
+
+			const active = await prepareAsyncDeliveryText(owner, manager, job, transcript, true);
+			const activeDelivery = active();
+			expect(activeDelivery.result).toBe(transcript);
+			expect(activeDelivery.preview ?? "").toContain(portableSynopsis);
+			expect(activeDelivery.preview ?? "").not.toContain(uri);
+
+			const previous = await prepareAsyncDeliveryText(owner, manager, job, transcript, false);
+			const previousResult = previous().result;
+			expect(previousResult).toContain(portableSynopsis);
+			expect(previousResult).toContain(banner);
+			expect(previousResult).not.toContain(generatedSynopsis);
+			expect(previousResult).not.toContain("local://subagents/");
+			expect(job?.errorText).toBe(original);
+		} finally {
+			await manager.dispose({ timeoutMs: 100 });
+			await owner.close();
+		}
 	});
 });

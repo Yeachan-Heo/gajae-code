@@ -29,7 +29,7 @@ type ArtifactAllocation = { id?: string; path?: string };
 const tempDirs: string[] = [];
 
 async function createFixture(
-	destinationKind: "managed" | "explicit" = "managed",
+	destinationKind: "managed" | "explicit" | "memory" = "managed",
 	options: Pick<
 		CreateAgentSessionOptions,
 		"extensions" | "toolNames" | "notificationHostModeSupported" | "parentTaskPrefix" | "inheritedAsyncJobManager"
@@ -42,9 +42,11 @@ async function createFixture(
 	const cwd = path.join(tempDir, "cwd");
 	fs.mkdirSync(cwd, { recursive: true });
 	const sessionManager =
-		destinationKind === "managed"
-			? SessionManager.create(cwd, SessionManager.managedDestination(cwd, tempDir))
-			: SessionManager.create(cwd, SessionManager.explicitDestination(path.join(tempDir, "sessions")));
+		destinationKind === "memory"
+			? SessionManager.inMemory(cwd)
+			: destinationKind === "managed"
+				? SessionManager.create(cwd, SessionManager.managedDestination(cwd, tempDir))
+				: SessionManager.create(cwd, SessionManager.explicitDestination(path.join(tempDir, "sessions")));
 	const { session } = await createAgentSession({
 		cwd,
 		agentDir: tempDir,
@@ -679,8 +681,14 @@ describe("SDK output artifact allocation", () => {
 		}
 	});
 
-	it("restores earlier deliveries after a rejected handoff retirement", async () => {
-		const { session, sessionManager } = await createFixture("explicit", { asyncJobs: true });
+	it.each([
+		"explicit",
+		"memory",
+		"first save during handoff",
+	] as const)("restores earlier deliveries after a rejected handoff retirement (%s)", async mode => {
+		const { session, sessionManager } = await createFixture(mode === "explicit" ? mode : "memory", {
+			asyncJobs: true,
+		});
 		const release = Promise.withResolvers<string>();
 		try {
 			const jobs = session.getAsyncJobManager();
@@ -699,6 +707,14 @@ describe("SDK output artifact allocation", () => {
 			});
 			const delivered = captureAsyncDelivery(session, jobs);
 			jobs.register("bash", "prior", () => release.promise);
+			if (mode !== "explicit") expect(sessionManager.getArtifactManager()).toBeNull();
+			if (mode === "first save during handoff") {
+				const prepare = sessionManager.prepareNewSession.bind(sessionManager);
+				vi.spyOn(sessionManager, "prepareNewSession").mockImplementationOnce(async (...args) => {
+					expect(await sessionManager.saveArtifact("first", "note")).toBe("0");
+					return prepare(...args);
+				});
+			}
 			await expect(session.handoff()).rejects.toThrow("handoff MCP refused");
 			expect(sessionManager.getSessionId()).toBe(endpoint);
 			expect(sessionManager.getSessionIdentityGeneration()).toBeGreaterThan(generation);
@@ -930,7 +946,10 @@ describe("SDK output artifact allocation", () => {
 				return job;
 			};
 
+			const parentDelivery = captureAsyncDelivery(parent, jobs);
 			const parentJob = await startAsyncBash(parent, "parent-bash", "parent original");
+			expect(await withTimeout(parentDelivery, 3000, "Missing parent completion")).toContain("parent original");
+			const childDelivery = captureAsyncDelivery(parent, jobs);
 			const childJob = await startAsyncBash(child, "child-bash", "child original");
 			const parentRefMatch = parentJob.resultText?.match(/Read artifact:\/\/(\d+) for full output/);
 			const childRefMatch = childJob.resultText?.match(/Read artifact:\/\/(\d+) for full output/);
@@ -940,6 +959,10 @@ describe("SDK output artifact allocation", () => {
 			expect(parentArtifactId).toBe(childArtifactId);
 			const parentRef = `Read artifact://${parentArtifactId} for full output`;
 			const childRef = `Read artifact://${childArtifactId} for full output`;
+			const delivered = await withTimeout(childDelivery, 3000, "Missing child completion in parent");
+			expect(delivered).toContain("child original artifact://99999");
+			expect(delivered).not.toContain(childRef);
+			expect(delivered).toContain("[Output saved in the previous session.]");
 
 			const parentStore = parentSessionManager.getArtifactManager();
 			const childStore = childSessionManager.getArtifactManager();

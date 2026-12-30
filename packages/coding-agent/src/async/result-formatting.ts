@@ -46,7 +46,7 @@ export async function prepareAsyncDeliveryText(
 	text: string,
 	allowed: boolean,
 ): Promise<(suffix?: string) => DeliveryText> {
-	const current = () => job !== undefined && manager?.isCurrentEndpointJob(job) === true;
+	const current = () => job !== undefined && manager?.isCurrentEndpointJob(job, owner) === true;
 	const publish = allowed && current();
 	const portable = withoutOutputNotice(job, text);
 	const result = await formatAsyncResultForFollowUp(owner, publish ? text : portable, publish);

@@ -339,8 +339,8 @@ function rememberPortableTaskOutput(
 ): void {
 	if (!job) return;
 	for (const receipt of receipts ?? []) {
-		if (!receipt.outputRef) continue;
 		rememberAsyncOutputNotice(job, receipt.preview, buildPortableTaskPreview(receipt));
+		if (!receipt.outputRef) continue;
 		rememberAsyncOutputNotice(job, `<synopsis ref="${receipt.outputRef.uri}">`, "<synopsis>");
 	}
 }

@@ -16122,7 +16122,7 @@ export class AgentSession {
 		return deriveAsyncJobEndpointId(this.#asyncJobProviderSessionId, sessionId, sessionFile);
 	}
 
-	#captureJobArtifactRollback(): (rekeyed: boolean) => void {
+	#captureJobArtifactRollback(): (rekeyed: boolean, restoredEphemeral?: boolean) => void {
 		// Share even an empty enrollment set with first registrations made while
 		// the switch awaits I/O. Capture the job scope before the same snapshot.
 		const owner = this.#currentAwaitedTranscript();
@@ -16134,16 +16134,20 @@ export class AgentSession {
 			jobs && AsyncJobManager.forEndpoint(endpoint) === jobs
 				? jobs.captureArtifactScopeRollback(endpoint)
 				: undefined;
-		return rekeyed => {
+		return (rekeyed, restoredEphemeral) => {
 			if (
 				owner.manager !== this.sessionManager ||
 				owner.manager.getSessionId() !== owner.id ||
 				owner.manager.getSessionFile() !== file
 			)
 				return;
-			// Handoff may already have retired an ephemeral directory. Never
-			// reauthorize its links against another root, even with the same ID.
-			if (file !== undefined || (memoryStore && memoryStore === owner.manager.getArtifactManager()))
+			// An empty store can remain empty or be initialized for the first
+			// time before handoff detaches it. Never replace an established root.
+			if (
+				file !== undefined ||
+				memoryStore === owner.manager.getArtifactManager() ||
+				(memoryStore === null && restoredEphemeral)
+			)
 				restore?.(rekeyed);
 			owner.generation = owner.manager.getSessionIdentityGeneration();
 			this.#awaitedTranscript = owner;
@@ -35345,7 +35349,7 @@ export class AgentSession {
 				} else {
 					// Handoff only rekeys after the reversible window closes.
 					ephemeral?.restore();
-					restoreArtifactScope(false);
+					restoreArtifactScope(false, ephemeral !== undefined);
 					if (retiredSessionAgentModelRevision !== undefined) {
 						this.#restoreSessionAgentModelOverrides(rollbackSessionAgentModels, retiredSessionAgentModelRevision);
 					}
