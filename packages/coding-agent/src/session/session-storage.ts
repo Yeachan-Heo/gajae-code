@@ -1220,7 +1220,7 @@ function spillBirthtime(stat: fs.BigIntStats): bigint | undefined {
 	return typeof stat.birthtimeNs === "bigint" && stat.birthtimeNs > 0n ? stat.birthtimeNs : undefined;
 }
 
-function captureRegularFileIdentity(pathname: string): SessionDerivedFileIdentity | undefined {
+export function captureRegularFileIdentity(pathname: string): SessionDerivedFileIdentity | undefined {
 	let pre: fs.BigIntStats;
 	try {
 		pre = fs.lstatSync(pathname, { bigint: true });
@@ -5672,6 +5672,17 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			if (changed) throw new SessionDeleteVerificationError("artifacts", changed);
 			const observedArtifactsTree = snapshotDirectoryTree(artifactsDir);
 			if (fence) {
+				const root = observedArtifactsTree.entries.find(
+					entry => entry.relativePath === "" && entry.kind === "directory",
+				);
+				if (
+					!root ||
+					root.dev !== String(artifactStat.dev) ||
+					root.ino !== String(artifactStat.ino) ||
+					root.ctimeNs !== String(artifactStat.ctimeNs)
+				)
+					throw new SessionDeleteVerificationError("artifacts", "artifact_directory_changed");
+				fence.checkDirectory(fs.lstatSync(artifactsDir, { bigint: true }));
 				for (const entry of observedArtifactsTree.entries) {
 					fence.observe(entry.relativePath);
 					if (entry.kind === "directory" && entry.relativePath !== "")
@@ -5688,6 +5699,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				nlink: artifactStat.nlink,
 				size: artifactStat.size,
 				mtimeNs: artifactStat.mtimeNs,
+				...(fence ? { ctimeNs: artifactStat.ctimeNs } : {}),
 				parentDev: authorizedTranscriptParentIdentity.dev,
 				parentIno: authorizedTranscriptParentIdentity.ino,
 				directory: true,

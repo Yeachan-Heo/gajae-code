@@ -4283,25 +4283,25 @@ describe("journal generation", () => {
 		let artifactsBefore: string[] = [];
 		let scopeABefore: string[] = [];
 		let journalBefore: Array<{ path: string; record: Record<string, unknown> }> = [];
-		const originalRm = fsPromises.rm;
-		vi.spyOn(fsPromises, "rm").mockImplementation((async (
-			target: Parameters<typeof fsPromises.rm>[0],
-			options?: Parameters<typeof fsPromises.rm>[1],
-		) => {
-			const result = await originalRm(target, options);
-			if (!injected && path.dirname(String(target)) === artifactsB) {
-				injected = true;
-				firstRemoved = String(target);
-				fs.renameSync(artifactsB, artifactsA);
-				const prepared = await publishPrepared(fixture, 2);
-				expect(prepared.receipt.artifactPlan?.directory).not.toBeNull();
-				fs.renameSync(artifactsA, artifactsB);
-				artifactsBefore = snapshotTree(artifactsB);
-				scopeABefore = snapshotTree(fixture.scope.directoryPath);
-				journalBefore = journalRecords(fixture.scope.directoryPath);
+		const originalLstat = fsPromises.lstat.bind(fsPromises);
+		vi.spyOn(fsPromises, "lstat").mockImplementation((async (pathname: fs.PathLike, options?: unknown) => {
+			const targetPath = String(pathname);
+			if (!injected && (targetPath === siblingLog || targetPath === siblingNext)) {
+				const other = targetPath === siblingLog ? siblingNext : siblingLog;
+				if (!fs.existsSync(other)) {
+					injected = true;
+					firstRemoved = other;
+					fs.renameSync(artifactsB, artifactsA);
+					const prepared = await publishPrepared(fixture, 2);
+					expect(prepared.receipt.artifactPlan?.directory).not.toBeNull();
+					fs.renameSync(artifactsA, artifactsB);
+					artifactsBefore = snapshotTree(artifactsB);
+					scopeABefore = snapshotTree(fixture.scope.directoryPath);
+					journalBefore = journalRecords(fixture.scope.directoryPath);
+				}
 			}
-			return result;
-		}) as typeof fsPromises.rm);
+			return originalLstat(pathname, options as never);
+		}) as typeof fsPromises.lstat);
 
 		const report = await runGc(fixture, true);
 		expect(injected).toBe(true);
@@ -4333,5 +4333,119 @@ describe("journal generation", () => {
 		expect(journalRecords(fixture.scope.directoryPath)).toEqual(journalBefore);
 		expect(journalBefore.map(entry => entry.record.state)).toEqual(["prepared"]);
 		expect(journalRecords(scopeB.directoryPath)).toEqual([]);
+	});
+});
+
+describe("journal arrival", () => {
+	it.each([
+		"absent",
+		"replaced",
+	] as const)("journal arrival: preserves an external flat artifact tree arriving immediately before v1 prepared deleteSessionVerified enters (%s)", async mode => {
+		const fixture = makeFixture();
+		await backdate(fixture.transcriptPath, 90);
+		writeSession(fixture.scope, "newest-session", fixture.cwd);
+		const artifactsA = fixture.transcriptPath.slice(0, -".jsonl".length);
+		if (mode === "replaced") {
+			fs.mkdirSync(artifactsA, { mode: 0o700 });
+			await Bun.write(path.join(artifactsA, "3.bash.log"), "original output", { mode: 0o600 });
+			await Bun.write(path.join(artifactsA, ".artifact-id-9"), "", { mode: 0o600 });
+		}
+		const prepared = await publishPrepared(fixture, 1);
+		expect(prepared.receipt.state).toBe("prepared");
+		expect(prepared.receipt.artifactPlan).toBeUndefined();
+		const external = path.join(fixture.root, "external-flat-tree");
+		fs.mkdirSync(external, { mode: 0o700 });
+		await Bun.write(path.join(external, "3.bash.log"), "external flat output", { mode: 0o600 });
+		await Bun.write(path.join(external, ".artifact-id-9"), "", { mode: 0o600 });
+		const transcript = fs.readFileSync(fixture.transcriptPath);
+		const owner = snapshotTree(fixture.ownerPath);
+		const journal = journalRecords(fixture.scope.directoryPath);
+		expect(journal.map(entry => entry.record.state)).toEqual(["prepared"]);
+
+		let injected = false;
+		let incomingBefore: string[] = [];
+		let originalBefore: string[] = [];
+		const originalDelete = FileSessionStorage.prototype.deleteSessionVerified;
+		const deletion = vi
+			.spyOn(FileSessionStorage.prototype, "deleteSessionVerified")
+			.mockImplementation(async function (this: FileSessionStorage, ...args: Parameters<typeof originalDelete>) {
+				const [target] = args;
+				if (!injected && target.transcriptPath === fixture.transcriptPath) {
+					injected = true;
+					if (mode === "replaced") {
+						const displaced = path.join(fixture.root, "displaced-original-tree");
+						fs.renameSync(artifactsA, displaced);
+						originalBefore = snapshotTree(displaced);
+					} else if (fs.existsSync(artifactsA)) {
+						throw new Error("fixture_absent_artifact_directory_present");
+					}
+					fs.renameSync(external, artifactsA);
+					incomingBefore = snapshotTree(artifactsA);
+				}
+				return originalDelete.call(this, ...args);
+			});
+
+		const report = await runGc(fixture, true);
+		deletion.mockRestore();
+		expect(injected).toBe(true);
+		const record = report.surfaces.sessions.records.find(item => item.path === fixture.transcriptPath);
+		expect(record?.action).not.toBe("reclaimed");
+		expect(fs.existsSync(artifactsA)).toBe(true);
+		expect(snapshotTree(artifactsA)).toEqual(incomingBefore);
+		expect(await Bun.file(path.join(artifactsA, "3.bash.log")).text()).toBe("external flat output");
+		expect(fs.existsSync(path.join(artifactsA, ".artifact-id-9"))).toBe(true);
+		if (mode === "replaced") {
+			const displaced = path.join(fixture.root, "displaced-original-tree");
+			expect(fs.existsSync(displaced)).toBe(true);
+			expect(snapshotTree(displaced)).toEqual(originalBefore);
+		}
+		expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcript);
+		expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
+		expect(journalRecords(fixture.scope.directoryPath)).toEqual(journal);
+		expect(journalRecords(fixture.scope.directoryPath).map(entry => entry.record.state)).toEqual(["prepared"]);
+		expect(await readManagedGcSessionRetirementReceiptReadOnly(fixture.scope, fixture.transcriptPath)).toEqual(
+			prepared.receipt,
+		);
+	});
+
+	it("journal arrival: preserves a same-path artifact file replaced immediately before exactUnlink", async () => {
+		const fixture = makeFixture();
+		const cwdB = path.join(fixture.root, "workspace-b");
+		fs.mkdirSync(cwdB, { mode: 0o700 });
+		const scopeB = managedScope(fixture.agentDir, fixture.sessionsRoot, cwdB);
+		const transcriptB = writeSession(scopeB, `gc-owner-free-${crypto.randomUUID()}`, cwdB);
+		await backdate(transcriptB, 5);
+		const artifactsB = transcriptB.slice(0, -".jsonl".length);
+		fs.mkdirSync(artifactsB, { mode: 0o700 });
+		const artifactPath = path.join(artifactsB, "3.bash.log");
+		await Bun.write(artifactPath, "original artifact output", { mode: 0o600 });
+		// A higher issuance marker makes the original log eligible for collection.
+		await Bun.write(path.join(artifactsB, ".artifact-id-9"), "", { mode: 0o600 });
+		await backdate(artifactPath, 90);
+		const newestB = writeSession(scopeB, "newest-b", cwdB);
+		const transcriptBBytes = fs.readFileSync(transcriptB);
+		const replacementBytes = Buffer.from("replacement artifact output", "utf8");
+		let injected = false;
+		const originalUnlink = native.exactUnlink;
+		const unlink = vi.spyOn(native, "exactUnlink").mockImplementation((pathname, identity) => {
+			if (!injected && pathname === artifactPath) {
+				injected = true;
+				const replacement = path.join(fixture.root, "replacement-artifact.tmp");
+				fs.writeFileSync(replacement, replacementBytes, { mode: 0o600 });
+				fs.unlinkSync(artifactPath);
+				fs.renameSync(replacement, artifactPath);
+			}
+			return originalUnlink(pathname, identity);
+		});
+		const report = await runGc(fixture, true);
+		unlink.mockRestore();
+		expect(injected).toBe(true);
+		const record = report.surfaces.artifacts.records.find(item => item.path === artifactPath);
+		expect(record?.action).not.toBe("reclaimed");
+		expect(record?.withheld).toBe(true);
+		expect(fs.existsSync(artifactPath)).toBe(true);
+		expect(fs.readFileSync(artifactPath)).toEqual(replacementBytes);
+		expect(fs.readFileSync(transcriptB)).toEqual(transcriptBBytes);
+		expect(fs.existsSync(newestB)).toBe(true);
 	});
 });

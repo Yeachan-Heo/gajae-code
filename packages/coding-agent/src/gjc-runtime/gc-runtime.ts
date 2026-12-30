@@ -17,7 +17,7 @@ import type { BigIntStats, Dirent, Stats } from "node:fs";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
-import { exactRemoveDirectoryTree, exactUnlink, snapshotDirectoryTree } from "@gajae-code/natives";
+import { exactRemoveDirectoryTree, exactUnlink, exactUnlinkDirect, snapshotDirectoryTree } from "@gajae-code/natives";
 import {
 	getAgentDir,
 	getBlobsDir,
@@ -70,7 +70,7 @@ import {
 	type SessionRetirementOutcome,
 } from "../session/session-retirement";
 import { SESSION_STAGING_DIRNAME } from "../session/session-staging-paths";
-import { FileSessionStorage } from "../session/session-storage";
+import { captureRegularFileIdentity, FileSessionStorage } from "../session/session-storage";
 import { parseFirstJsonlLine } from "../session/session-transcript-header";
 import {
 	collectEmptyDeleteReceipts,
@@ -2632,7 +2632,66 @@ async function removeGcDiskEntry(
 	if (refusal) return { removed: false, reason: refusal, withheld: true };
 	if (!current.isDirectory()) {
 		try {
-			await fsp.rm(target, { force: false });
+			if (recheckRetention) {
+				// Artifact files can change after listing, even while another scope
+				// owns its journal lock. Never unlink a replacement by basename.
+				const identity = fs.lstatSync(target, { bigint: true });
+				const parent = fs.lstatSync(path.dirname(target), { bigint: true });
+				if (
+					!identity.isFile() ||
+					Number(identity.dev) !== expected.dev ||
+					Number(identity.ino) !== expected.ino ||
+					Number(identity.size) !== expected.size ||
+					identity.nlink !== 1n
+				)
+					return { removed: false, reason: "entry_identity_changed", withheld: true };
+				const file = captureRegularFileIdentity(target);
+				if (
+					!file ||
+					file.dev !== identity.dev ||
+					file.ino !== identity.ino ||
+					file.ctimeNs !== identity.ctimeNs ||
+					file.mtimeNs !== identity.mtimeNs
+				)
+					return { removed: false, reason: "entry_identity_changed", withheld: true };
+				const changed = recheckRetention();
+				if (changed) return { removed: false, reason: changed, withheld: true };
+				const physicalParent = fs.realpathSync(path.dirname(target));
+				const quarantineName = `.gjc-artifact-sweep-${crypto.randomUUID()}`;
+				const result = exactUnlink(path.join(physicalParent, path.basename(target)), {
+					sha256: file.sha256,
+					quarantineName,
+					dev: identity.dev,
+					ino: identity.ino,
+					nlink: identity.nlink,
+					size: identity.size,
+					mtimeNs: identity.mtimeNs,
+					ctimeNs: identity.ctimeNs,
+					parentDev: parent.dev,
+					parentIno: parent.ino,
+					directory: false,
+				});
+				if (!result.ok)
+					return { removed: false, reason: `entry_remove_failed: ${result.code ?? "unknown"}`, withheld: true };
+				const debris = path.join(physicalParent, quarantineName);
+				const proof = captureRegularFileIdentity(debris);
+				if (proof && proof.dev === identity.dev && proof.ino === identity.ino && proof.size === 0) {
+					// Renaming changes ctime. Bind only the inert zero-byte inode, its
+					// parent, single link, content and modification time across that rename.
+					const cleanup = exactUnlinkDirect(debris, {
+						dev: proof.dev,
+						ino: proof.ino,
+						nlink: proof.nlink,
+						mtimeNs: proof.mtimeNs,
+						sha256: proof.sha256,
+						size: 0n,
+						parentDev: parent.dev,
+						parentIno: parent.ino,
+						quarantineName: `.gjc-sweep-empty-${crypto.randomUUID()}`,
+					});
+					if (!cleanup.ok) return { removed: false, reason: "entry_remove_failed: cleanup_pending", failed: true };
+				}
+			} else await fsp.rm(target, { force: false });
 			return { removed: true };
 		} catch (error) {
 			if (isEnoent(error)) return { removed: false, reason: "entry_disappeared" };

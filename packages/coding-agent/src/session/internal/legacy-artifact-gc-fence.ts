@@ -263,7 +263,7 @@ export class LegacyArtifactGcFence {
 			this.#initialRoot !== undefined &&
 			(this.#initialRoot !== `${root.dev}:${root.ino}` ||
 				(this.#rootChange !== root.ctimeNs && this.#reason !== "artifact_namespace_present")) &&
-			!this.#replaying
+			!this.#plan
 		) {
 			this.reserveSibling();
 			this.#reason ??= "artifact_directory_changed";

@@ -7639,8 +7639,7 @@ pub(crate) mod platform {
 			|| named.st_size as u64 != identity.size
 			|| stat_mtime_ns(&named) != i128::from(identity.mtime_ns)
 			// The exchange itself can advance ctime, so compare the named generation here.
-			|| (!identity.directory
-				&& identity.ctime_ns.is_some_and(|ns| stat_ctime_ns(&named) != i128::from(ns)))
+			|| identity.ctime_ns.is_some_and(|ns| stat_ctime_ns(&named) != i128::from(ns))
 		{
 			return NativeExactUnlinkResult::failure("identity_mismatch");
 		}
