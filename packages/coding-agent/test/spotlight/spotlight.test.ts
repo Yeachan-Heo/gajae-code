@@ -19,6 +19,7 @@ import {
 	resolveSpotlightConfig,
 	SPOTLIGHT_MIN_BYTES_DEFAULT,
 	SPOTLIGHT_SEARCH_TOOLS,
+	SPOTLIGHT_TIMEOUT_MAX_MS,
 	spotlightTriggerBytes,
 } from "../../src/spotlight/config";
 import { buildSpotlightCallContext } from "../../src/spotlight/context";
@@ -165,8 +166,8 @@ function textOf(result: AgentToolResult): string {
 		.join("\n");
 }
 
-function makeSearchTool(name: string, content: AgentToolResult["content"]): AgentTool {
-	const result: AgentToolResult = { content };
+function makeSearchTool(name: string, content: AgentToolResult["content"], details?: unknown): AgentTool {
+	const result: AgentToolResult = details === undefined ? { content } : { content, details };
 	return {
 		name,
 		description: "",
@@ -478,6 +479,47 @@ describe("Spotlight line shaping", () => {
 		expect(result!.text).not.toContain("error: failed to open file");
 	});
 
+	test("keeps grouped search headings with their selected matches", async () => {
+		const groups: string[][] = [];
+		for (let i = 0; i < 18; i++) {
+			const dir = `packages/very/long/directory/path/segment-${String(i).padStart(2, "0")}-${"d".repeat(250)}`;
+			const file = `file-${String(i).padStart(2, "0")}-${"f".repeat(60)}.ts`;
+			groups.push([
+				`# ${dir}/`,
+				`## ${file}`,
+				i === 12 ? "*1|target-needle match" : `*1|noise match ${String(i).padStart(2, "0")} padding padding`,
+			]);
+		}
+		const lines: string[] = [];
+		for (const group of groups) {
+			if (lines.length > 0) lines.push("");
+			lines.push(...group);
+		}
+		const text = lines.join("\n");
+		const targetGroup = groups[12]!;
+		const result = await shapeSpotlightResult({
+			text,
+			baselineText: text,
+			toolKind: "search",
+			context: baseContext,
+			scorer: { score: async items => items.map(item => (item.includes("target-needle") ? 1 : 0)) },
+			artifact: { existingId: "grouped-headings-1" },
+		});
+		expect(result).not.toBeNull();
+		for (const group of groups) {
+			const text = result!.text;
+			if (text.includes(group[1]!)) expect(text).toContain(group[0]!);
+			if (text.includes(group[2]!)) {
+				expect(text).toContain(group[0]!);
+				expect(text).toContain(group[1]!);
+			}
+		}
+		if (result!.text.includes("target-needle")) {
+			expect(result!.text).toContain(targetGroup[0]!);
+			expect(result!.text).toContain(targetGroup[1]!);
+		}
+	});
+
 	test("returns null when the scorer fails, throws, cancels, or the artifact cannot be saved", async () => {
 		const lines = Array.from({ length: 120 }, (_, i) => `line ${i} padding padding padding padding`);
 		const text = lines.join("\n");
@@ -750,10 +792,17 @@ describe("Spotlight tool-result integration", () => {
 		expect(text).toContain("needle match in line 391");
 		expect(text).toContain("omitted");
 		expect(text).not.toContain("noise padding padding padding padding 50");
-		const meta = (result.details as { meta?: { shaping?: SpotlightShapingMeta } } | undefined)?.meta;
+		const meta = (result.details as { meta?: { shaping?: SpotlightShapingMeta; truncation?: unknown } } | undefined)
+			?.meta;
 		expect(meta?.shaping?.artifactId).toBeTruthy();
 		expect(meta!.shaping!.tokensBefore).toBeGreaterThan(meta!.shaping!.tokensAfter);
 		expect(text).toContain(`artifact://${meta!.shaping!.artifactId}`);
+		expect(meta?.truncation).toMatchObject({
+			direction: "middle",
+			truncatedBy: "middle",
+			artifactId: meta!.shaping!.artifactId,
+			noticeOwner: "body",
+		});
 		// The request carried session context from the branch.
 		expect(server.requests.length).toBe(1);
 		expect(server.requests[0]!.state.task).toBe("Find the needle");
@@ -1602,6 +1651,120 @@ describe("Spotlight security and route regressions", () => {
 		}
 	});
 
+	test("clamps project and runtime Spotlight timeouts to the supported UI maximum", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-timeout-clamp-"));
+		const project = path.join(root, "project");
+		const agent = path.join(root, "agent");
+		await fs.mkdir(path.join(project, ".gjc"), { recursive: true });
+		await fs.mkdir(agent, { recursive: true });
+		try {
+			await Bun.write(
+				path.join(agent, "config.yml"),
+				"spotlight:\n  enabled: true\n  url: http://127.0.0.1:18081/score\n",
+			);
+			await Bun.write(path.join(project, ".gjc", "config.yml"), "spotlight:\n  timeoutMs: 600000\n");
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir: agent });
+			try {
+				const config = resolveSpotlightConfig(settings);
+				expect(config?.timeoutMs).toBe(SPOTLIGHT_TIMEOUT_MAX_MS);
+				expect(SPOTLIGHT_TIMEOUT_MAX_MS).toBe(10_000);
+				settings.override("spotlight.timeoutMs", 600_000);
+				expect(resolveSpotlightConfig(settings)?.timeoutMs).toBe(10_000);
+			} finally {
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
+	test("declines to shape Search output that Search already truncated", async () => {
+		const server = scoringServer();
+		const input = `<untrusted-content>\n${Array.from({ length: 260 }, (_, i) =>
+			i === 40
+				? "*41|needle payload padding padding padding"
+				: ` ${String(i + 1).padStart(3, "0")}|noise padding padding padding`,
+		).join("\n")}\n</untrusted-content>`;
+		const manager = SessionManager.inMemory();
+		const context = {
+			settings: Settings.isolated({
+				"spotlight.enabled": true,
+				"spotlight.url": server.url,
+				"spotlight.timeoutMs": 1_000,
+				"spotlight.minBytes": 100,
+				"tools.artifactSpillThreshold": 100_000,
+				"tools.maxInlineResultBytes": 100_000,
+			}),
+			sessionManager: createReadonlySessionManager(manager),
+		} as unknown as AgentToolContext;
+		const result = await wrapToolWithMetaNotice(
+			makeSearchTool("search", [{ type: "text", text: input }], {
+				meta: {
+					truncation: {
+						direction: "head",
+						truncatedBy: "bytes",
+						totalLines: 5_000,
+						totalBytes: 200_000,
+						outputLines: 260,
+						outputBytes: Buffer.byteLength(input, "utf-8"),
+						maxBytes: 50 * 1024,
+						shownRange: { start: 1, end: 260 },
+					},
+				},
+			}),
+		).execute("truncated-search-call", {}, undefined, undefined, context);
+		const meta = (result.details as { meta?: { shaping?: SpotlightShapingMeta; truncation?: unknown } } | undefined)
+			?.meta;
+		expect(meta?.shaping).toBeUndefined();
+		expect(meta?.truncation).toBeTruthy();
+		expect(server.requests).toHaveLength(0);
+		expect(textOf(result)).toContain("Showing lines 1-260 of 5000");
+	});
+
+	test("refuses outbound Spotlight scoring after Search column cuts can split secrets", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-search-column-cut-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		await Bun.write(path.join(agentDir, "secrets.yml"), "- type: plain\n  content: canary-secret-value-1234567890\n");
+		try {
+			const server = scoringServer();
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				`secrets:\n  enabled: true\nspotlight:\n  enabled: true\n  url: ${server.url}\n  timeoutMs: 1000\n  minBytes: 100\ntools:\n  artifactSpillThreshold: 100000\n  maxInlineResultBytes: 100000\n`,
+			);
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+			const lines = Array.from({ length: 260 }, (_, i) =>
+				i === 40
+					? "*41|needle leaked canary-secret-value-123…"
+					: ` ${String(i + 1).padStart(3, "0")}|noise padding padding padding padding ${i}`,
+			);
+			const input = lines.join("\n");
+			const manager = SessionManager.inMemory();
+			const context = {
+				settings,
+				sessionManager: createReadonlySessionManager(manager),
+			} as unknown as AgentToolContext;
+			try {
+				const result = await wrapToolWithMetaNotice(
+					makeSearchTool("search", [{ type: "text", text: input }], {
+						linesTruncated: true,
+						meta: { limits: { columnTruncated: { maxColumn: 1_024 } } },
+					}),
+				).execute("column-cut-search-call", {}, undefined, undefined, context);
+				const meta = (result.details as { meta?: { shaping?: SpotlightShapingMeta } } | undefined)?.meta;
+				expect(meta?.shaping).toBeUndefined();
+				expect(server.requests).toHaveLength(0);
+				expect(textOf(result)).toContain("needle leaked");
+			} finally {
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
 	test("distinguishes an absent secrets file from load failures and refuses the scorer", async () => {
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-secret-status-"));
 		const project = path.join(root, "project");
@@ -1816,10 +1979,19 @@ describe("Spotlight security and route regressions", () => {
 			undefined,
 			context,
 		);
-		const shaping = (result.details as { meta?: { shaping?: SpotlightShapingMeta } } | undefined)?.meta?.shaping;
+		const resultMeta = (
+			result.details as { meta?: { shaping?: SpotlightShapingMeta; truncation?: unknown } } | undefined
+		)?.meta;
+		const shaping = resultMeta?.shaping;
 		expect(shaping?.kind).toBe("spotlight");
 		expect(server.requests.length).toBeGreaterThan(0);
 		expect(textOf(result)).toContain("needle payload");
+		expect(resultMeta?.truncation).toMatchObject({
+			direction: "middle",
+			truncatedBy: "middle",
+			artifactId: shaping!.artifactId,
+			noticeOwner: "body",
+		});
 	});
 
 	test("redacts ACP Bash call context before clamping when secrets are enabled", async () => {

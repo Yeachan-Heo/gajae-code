@@ -196,6 +196,12 @@ export class OutputMetaBuilder {
 		return this;
 	}
 
+	/** Record prebuilt truncation metadata (for example, derived from Spotlight shaping). */
+	truncationMeta(meta: TruncationMeta): this {
+		this.#meta.truncation = meta;
+		return this;
+	}
+
 	/** Add truncation info from TruncationResult. No-op if not truncated. */
 	truncation(result: TruncationResult, options: TruncationOptions): this {
 		if (!result.truncated) return this;
@@ -1513,6 +1519,27 @@ function singleShapeableText(content: readonly (TextContent | ImageContent)[]): 
 	return text && text.length > 0 ? text : undefined;
 }
 
+/** Build truthful truncation metadata for an artifact-complete Spotlight-shaped result. */
+export function spotlightShapedTruncationMeta(input: {
+	artifactId: string;
+	shape: SpotlightShapingMeta;
+	totalBytes: number;
+	outputBytes: number;
+}): TruncationMeta {
+	return {
+		direction: "middle",
+		truncatedBy: "middle",
+		totalLines: input.shape.totalLines,
+		totalBytes: input.totalBytes,
+		outputLines: input.shape.keptLines,
+		outputBytes: input.outputBytes,
+		elidedLines: Math.max(0, input.shape.totalLines - input.shape.keptLines),
+		artifactId: input.artifactId,
+		// Gap markers in the shaped body already carry the omitted ranges and artifact reference.
+		noticeOwner: "body",
+	};
+}
+
 export async function saveMaskedSpotlightArtifact(
 	capability: Pick<SessionArtifactCapability, "saveArtifact">,
 	original: string,
@@ -1543,8 +1570,27 @@ async function shapeSearchResultWithSpotlight(args: {
 	context: AgentToolContext | undefined;
 	settings: Settings;
 	artifactMasker?: (text: string) => string;
+	sourceAlreadyTruncated?: boolean;
+	columnTruncated?: boolean;
+	secretsActive?: boolean;
 }): Promise<AgentToolResult> {
-	const { result, sourceText, toolName, context, settings, artifactMasker } = args;
+	const {
+		result,
+		sourceText,
+		toolName,
+		context,
+		settings,
+		artifactMasker,
+		sourceAlreadyTruncated,
+		columnTruncated,
+		secretsActive,
+	} = args;
+	// Search can cap output before the wrapper captures it; shaping would replace the
+	// upstream truncation notice and publish an incomplete source as "full output".
+	if (sourceAlreadyTruncated) return result;
+	// Native grep column cuts can split a secret before whole-source or per-item
+	// redaction sees it, so outbound scoring cannot reliably mask those matches.
+	if (columnTruncated && secretsActive) return result;
 	if (Buffer.byteLength(sourceText, "utf-8") > DEFAULT_ARTIFACT_MAX_BYTES) return result;
 	const existingMeta: OutputMeta | undefined = result.details?.meta;
 	if (existingMeta?.shaping) return result;
@@ -1598,7 +1644,13 @@ async function shapeSearchResultWithSpotlight(args: {
 	});
 	if (!shaped) return result;
 
-	const newMeta: OutputMeta = { ...restMeta, shaping: shaped.meta };
+	const truncation = spotlightShapedTruncationMeta({
+		artifactId: shaped.meta.artifactId,
+		shape: shaped.meta,
+		totalBytes: Buffer.byteLength(sourceText, "utf-8"),
+		outputBytes: Buffer.byteLength(shaped.text, "utf-8"),
+	});
+	const newMeta: OutputMeta = { ...restMeta, shaping: shaped.meta, truncation };
 	const newContent = result.content.map(block => (block.type === "text" ? { ...block, text: shaped.text } : block));
 	return {
 		...result,
@@ -1632,6 +1684,8 @@ async function wrappedExecute(
 
 		const spotlightConfig = settings ? resolveSpotlightConfig(settings) : undefined;
 		let spotlightSource: string | undefined;
+		let searchSourceAlreadyTruncated = false;
+		let searchColumnTruncated = false;
 		if (settings && spotlightConfig && SPOTLIGHT_SEARCH_TOOLS.has(this.name)) {
 			const single = singleShapeableText(result.content);
 			if (
@@ -1640,6 +1694,18 @@ async function wrappedExecute(
 				!isJsonProtocolText(single)
 			) {
 				spotlightSource = single;
+				const preSpillDetails = result.details as
+					| {
+							meta?: OutputMeta;
+							truncation?: { truncated?: boolean };
+							linesTruncated?: boolean;
+					  }
+					| undefined;
+				const preSpillMeta = preSpillDetails?.meta;
+				searchSourceAlreadyTruncated =
+					preSpillMeta?.truncation !== undefined || preSpillDetails?.truncation?.truncated === true;
+				searchColumnTruncated =
+					preSpillDetails?.linesTruncated === true || preSpillMeta?.limits?.columnTruncated !== undefined;
 			}
 		}
 
@@ -1661,6 +1727,9 @@ async function wrappedExecute(
 				context,
 				settings,
 				artifactMasker,
+				sourceAlreadyTruncated: searchSourceAlreadyTruncated,
+				columnTruncated: searchColumnTruncated,
+				secretsActive: plainSecrets !== undefined || artifactMasker !== undefined,
 			});
 		}
 

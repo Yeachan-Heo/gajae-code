@@ -72,6 +72,40 @@ function countNewlines(text: string): number {
 	return count;
 }
 
+/**
+ * Grouped search output carries directory context only through its `# dir/` and
+ * `## file.ts` headers. Record the headers each body line needs so selection can
+ * keep a match with its owning group instead of attaching it to the previous one.
+ */
+function buildSearchHeadingDependencies(lines: readonly string[]): ReadonlyMap<number, readonly number[]> {
+	const dependencies = new Map<number, readonly number[]>();
+	let currentDirectory: number | undefined;
+	let currentFile: number | undefined;
+	for (let i = 0; i < lines.length; i++) {
+		const line = lines[i]!;
+		if (/^##\s/.test(line)) {
+			currentFile = i;
+			if (currentDirectory !== undefined) dependencies.set(i, [currentDirectory]);
+			continue;
+		}
+		if (/^#\s/.test(line)) {
+			if (line.trimEnd().endsWith("/")) {
+				currentDirectory = i;
+				currentFile = undefined;
+			} else {
+				currentDirectory = undefined;
+				currentFile = i;
+			}
+			continue;
+		}
+		if (currentFile === undefined) continue;
+		if (line.trim().length === 0) continue;
+		if (/^\s*(?:Showing files\b|Skipped\b)/.test(line)) continue;
+		dependencies.set(i, currentDirectory === undefined ? [currentFile] : [currentDirectory, currentFile]);
+	}
+	return dependencies;
+}
+
 function markerLineNumber(index0: number, fenced: boolean): number {
 	// A fenced result has `<untrusted-content>` on artifact line 1, so body line i is artifact line i + 2.
 	return index0 + 2 + (fenced ? 0 : -1);
@@ -191,6 +225,7 @@ interface SelectionInput {
 	readonly alwaysKept: ReadonlySet<number>;
 	readonly errorIndexes: readonly number[];
 	readonly structureIndexes: readonly number[];
+	readonly searchDependencies: ReadonlyMap<number, readonly number[]>;
 	readonly ranked: readonly { readonly index: number; readonly score: number }[];
 	readonly scoreByIndex: ReadonlyMap<number, number>;
 	readonly budgetBytes: number;
@@ -224,6 +259,7 @@ function selectWithinBudget(input: SelectionInput): SelectionOutcome | null {
 		artifactId,
 		prefixes,
 		alwaysKept,
+		searchDependencies,
 		ranked,
 		scoreByIndex,
 		budgetBytes,
@@ -274,10 +310,11 @@ function selectWithinBudget(input: SelectionInput): SelectionOutcome | null {
 	};
 
 	const isBashError = (index: number): boolean => ERROR_OR_FAILURE_PATTERN.test(lines[index]!);
+	const withRequiredHeadings = (index: number): number[] => [...(searchDependencies.get(index) ?? []), index];
 
 	const addWithContext = (index: number): boolean => {
 		if (kept.has(index)) return true;
-		if (toolKind === "search") return tryAddGroup([index]);
+		if (toolKind === "search") return tryAddGroup(withRequiredHeadings(index));
 		const group = [index];
 		for (let offset = -CONTEXT_RADIUS; offset <= CONTEXT_RADIUS; offset++) {
 			if (offset === 0) continue;
@@ -295,7 +332,7 @@ function selectWithinBudget(input: SelectionInput): SelectionOutcome | null {
 	for (const index of trackByRank(forcedIndexes, scoreByIndex)) {
 		if (kept.has(index)) continue;
 		// Forced lines claim budget before context so first/last/best-ranked errors stay prioritized.
-		tryAddGroup([index]);
+		tryAddGroup(toolKind === "search" ? withRequiredHeadings(index) : [index]);
 	}
 
 	const forcedSet = new Set(forcedIndexes);
@@ -367,6 +404,8 @@ export async function shapeSpotlightResult(input: ShapeSpotlightInput): Promise<
 		const { body, fenced } = unwrapUntrustedFence(input.text);
 		const { lines, trailingNewline } = splitLines(body);
 		if (lines.length <= FORCED_HEAD_LINES + FORCED_TAIL_LINES) return null;
+		const searchDependencies =
+			input.toolKind === "search" ? buildSearchHeadingDependencies(lines) : new Map<number, readonly number[]>();
 
 		// Multiline secrets cannot match per-line items, so redact the complete source
 		// before selecting items and keep a verified line-index mapping.
@@ -391,6 +430,16 @@ export async function shapeSpotlightResult(input: ShapeSpotlightInput): Promise<
 			for (let i = 0; i < lines.length; i++) {
 				if (!alwaysKept.has(i) && STATUS_PATTERN.test(lines[i]!)) alwaysKept.add(i);
 			}
+		}
+		if (input.toolKind === "search") {
+			const includeRequiredHeadings = (index: number) => {
+				for (const dependency of searchDependencies.get(index) ?? []) {
+					if (alwaysKept.has(dependency)) continue;
+					alwaysKept.add(dependency);
+					includeRequiredHeadings(dependency);
+				}
+			};
+			for (const index of [...alwaysKept]) includeRequiredHeadings(index);
 		}
 
 		const itemIndexes: number[] = [];
@@ -448,6 +497,7 @@ export async function shapeSpotlightResult(input: ShapeSpotlightInput): Promise<
 			alwaysKept,
 			errorIndexes,
 			structureIndexes,
+			searchDependencies,
 			ranked,
 			scoreByIndex,
 			budgetBytes: textBudget,

@@ -12,6 +12,8 @@ export const SPOTLIGHT_SEARCH_TOOLS: ReadonlySet<string> = new Set(["search", "f
 export const SPOTLIGHT_BASH_TRIGGER_BYTES = 3_900;
 export const SPOTLIGHT_SEARCH_TRIGGER_BYTES = 2_600;
 export const SPOTLIGHT_MIN_BYTES_DEFAULT = SPOTLIGHT_SEARCH_TRIGGER_BYTES;
+/** Maximum scorer timeout exposed by the settings UI. */
+export const SPOTLIGHT_TIMEOUT_MAX_MS = 10_000;
 
 export type SpotlightToolKind = "bash" | "search";
 export interface SpotlightConfig {
@@ -41,7 +43,11 @@ export function resolveSpotlightConfig(settings: Settings | undefined): Spotligh
 	} catch {
 		return undefined;
 	}
-	const timeoutMs = Math.max(1, Math.trunc(settings.get("spotlight.timeoutMs") ?? 2_000));
+	const configuredTimeoutMs = Math.trunc(settings.get("spotlight.timeoutMs") ?? 2_000);
+	const timeoutMs = Math.min(
+		SPOTLIGHT_TIMEOUT_MAX_MS,
+		Math.max(1, Number.isFinite(configuredTimeoutMs) ? configuredTimeoutMs : 2_000),
+	);
 	const minBytes = Math.max(1, Math.trunc(settings.get("spotlight.minBytes") ?? SPOTLIGHT_MIN_BYTES_DEFAULT));
 	return { url, timeoutMs, minBytes };
 }

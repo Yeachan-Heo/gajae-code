@@ -103,6 +103,7 @@ import {
 	OutputMetaBuilder,
 	resolveBashOutputSinkHeadBytes,
 	resolveBashOutputSinkTailBytes,
+	spotlightShapedTruncationMeta,
 	stripOutputNotice,
 } from "./output-meta";
 import { pathKindInsideActiveWorkspace, resolveToCwd, runWithWorkspaceConfine } from "./path-utils";
@@ -1123,7 +1124,16 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const resultBuilder = toolResult(details).text(outputText).retention("bash");
 		const shapingMeta = "shaping" in result ? (result as BashResult).shaping : undefined;
 		if (shapingMeta) {
+			const shapedResult = result as BashResult;
 			resultBuilder.shaping(shapingMeta);
+			resultBuilder.truncationMeta(
+				spotlightShapedTruncationMeta({
+					artifactId: shapedResult.artifactId ?? shapingMeta.artifactId,
+					shape: shapingMeta,
+					totalBytes: shapedResult.totalBytes,
+					outputBytes: shapedResult.outputBytes,
+				}),
+			);
 		} else {
 			resultBuilder.truncationFromSummary(result, {
 				direction: "tail",
