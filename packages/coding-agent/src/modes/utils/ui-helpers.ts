@@ -700,7 +700,7 @@ export class UiHelpers {
 		if (this.ctx.isBackgrounded) {
 			return;
 		}
-		this.ctx.editor.setText("");
+		this.ctx.editor.clear();
 		this.ctx.pendingImages = [];
 		this.ctx.ui.requestRender();
 	}

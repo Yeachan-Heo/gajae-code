@@ -444,6 +444,7 @@ export class InputController {
 	}
 
 	#globalInterruptUnsubscribe: (() => void) | undefined;
+	#queuedInputUnsubscribe: (() => void) | undefined;
 	#oauthCopyUnsubscribe: (() => void) | undefined;
 	#draftClearEscapeText: string | undefined;
 	// A second Enter empties the editor again. Keep its claim even after its hook finishes.
@@ -780,6 +781,18 @@ export class InputController {
 			return;
 		}
 		this.#globalInterruptUnsubscribe?.();
+		this.#queuedInputUnsubscribe?.();
+		this.#queuedInputUnsubscribe = undefined;
+		if (typeof this.ctx.ui.addQueuedInputListener === "function") {
+			// Host-history paging can hold typing before input listeners see it. A
+			// non-clear key still ends a legacy clear hold so the next fresh press
+			// aborts work instead of being swallowed as a repeat.
+			this.#queuedInputUnsubscribe = this.ctx.ui.addQueuedInputListener(data => {
+				if (!this.#matchesClearKey(data)) {
+					this.#legacyClearRepeat = undefined;
+				}
+			});
+		}
 		this.#globalInterruptUnsubscribe = this.ctx.ui.addInputListener(data => {
 			const kb = this.ctx.keybindings;
 			const isClearKey = this.#matchesClearKey(data);

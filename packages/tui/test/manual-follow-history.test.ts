@@ -1191,6 +1191,59 @@ describe("host paging and initial paint regressions", () => {
 		}
 	});
 
+	it("notifies queued-input listeners for host-paged typing while Ctrl+C still dispatches immediately", async () => {
+		const term = new VirtualTerminal(48, 12, { isProcessTerminal: true });
+		const page = Promise.withResolvers<number | undefined>();
+		const offsets: number[] = [];
+		const queued: string[] = [];
+		const received: string[] = [];
+		const tui = new TUI(term, undefined, {
+			scrollHistory: async offset => {
+				offsets.push(offset);
+				if (offsets.length === 1) return page.promise;
+				return offset;
+			},
+		});
+		const body = new Container();
+		body.addChild(new Text(rows("row", 60).join("\n"), 0, 0));
+		const footer = Object.assign(new Text("status\neditor", 0, 0), {
+			handleInput(data: string) {
+				received.push(data);
+			},
+		});
+		tui.addChild(body);
+		tui.addChild(footer);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportAnchorComponent(body);
+		tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+		tui.setFocus(footer);
+		const unsubscribe = tui.addQueuedInputListener(data => queued.push(data));
+		try {
+			tui.start();
+			await term.waitForRender();
+			expect(tui.scrollViewportPages(-1)).toBe(true);
+			expect(offsets).toEqual([9]);
+
+			term.sendInput("x");
+			expect(queued).toEqual(["x"]);
+			expect(received).toEqual([]);
+			expect(offsets).toEqual([9]);
+
+			term.sendInput("\x03");
+			expect(queued).toEqual(["x"]);
+			expect(received).toEqual(["\x03"]);
+
+			page.resolve(0);
+			await Bun.sleep(0);
+			expect(offsets).toEqual([9]);
+			expect(received).toEqual(["\x03"]);
+		} finally {
+			unsubscribe();
+			page.resolve(0);
+			if (tui.isRunning) tui.stop();
+		}
+	});
+
 	it.each([
 		"acknowledged",
 		"failed",

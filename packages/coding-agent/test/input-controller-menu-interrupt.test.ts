@@ -11,6 +11,7 @@ import { InputController } from "@gajae-code/coding-agent/modes/controllers/inpu
 import { SelectorController } from "@gajae-code/coding-agent/modes/controllers/selector-controller";
 import { initTheme } from "@gajae-code/coding-agent/modes/theme/theme";
 import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/types";
+import { UiHelpers } from "@gajae-code/coding-agent/modes/utils/ui-helpers";
 import {
 	type AutocompleteProvider,
 	CombinedAutocompleteProvider,
@@ -20,6 +21,7 @@ import {
 	matchesKey,
 	setKeybindings,
 	setKittyProtocolActive,
+	Text,
 	TUI,
 } from "@gajae-code/tui";
 import { TempDir } from "@gajae-code/utils";
@@ -87,9 +89,22 @@ type Harness = {
 	close: () => void;
 };
 
-function createHarness(interrupt: KeyId | KeyId[] = "escape", clear: KeyId | KeyId[] = "ctrl+c"): Harness {
+type HarnessOptions = {
+	scrollHistory?: (offset: number) => Promise<number | "unsent" | undefined>;
+	beforeStart?: (parts: { ui: TUI; editor: CustomEditor; editorContainer: Container }) => void;
+};
+
+function createHarness(
+	interrupt: KeyId | KeyId[] = "escape",
+	clear: KeyId | KeyId[] = "ctrl+c",
+	options: HarnessOptions = {},
+): Harness {
 	const terminal = new VirtualTerminal(100, 40);
-	const ui = new TUI(terminal);
+	const ui = new TUI(
+		terminal,
+		undefined,
+		options.scrollHistory ? { scrollHistory: options.scrollHistory } : undefined,
+	);
 	const keybindings = KeybindingsManager.inMemory({ "app.interrupt": interrupt, "app.clear": clear });
 	setKeybindings(keybindings);
 	const editor = new CustomEditor(defaultEditorTheme);
@@ -178,6 +193,7 @@ function createHarness(interrupt: KeyId | KeyId[] = "escape", clear: KeyId | Key
 	input.setupKeyHandlers();
 	const events = new EventController(ctx);
 	const selectors = new SelectorController(ctx);
+	options.beforeStart?.({ ui, editor, editorContainer });
 	ui.addChild(editorContainer);
 	ui.setFocus(editor);
 	ui.start();
@@ -1122,6 +1138,93 @@ describe("Legacy Ctrl+C repeat handling through the TUI", () => {
 			h.clock.advance(750);
 			h.terminal.sendInput("\x03");
 			expect(h.spies.abort).toHaveBeenCalledTimes(1);
+		} finally {
+			h.close();
+		}
+	});
+
+	test("disarms the legacy hold when typing is queued behind host-history paging", async () => {
+		const page = Promise.withResolvers<number | undefined>();
+		let hostCalls = 0;
+		const h = createHarness("escape", "ctrl+c", {
+			scrollHistory: async offset => {
+				if (hostCalls++ === 0) return page.promise;
+				return offset;
+			},
+			beforeStart: ({ ui, editorContainer }) => {
+				const body = new Container();
+				body.addChild(new Text(Array.from({ length: 80 }, (_, index) => `row ${index}`).join("\n"), 0, 0));
+				ui.addChild(body);
+				ui.setBottomPinnedComponent(editorContainer);
+				ui.setViewportAnchorComponent(body);
+				ui.setViewportOutputSource({ identity: "chat", revision: 1n });
+			},
+		});
+		try {
+			h.ctx.clearEditor = () => new UiHelpers(h.ctx).clearEditor();
+			h.ctx.lastSigintTime = 0;
+			h.ctx.shutdown = vi.fn(() => Promise.resolve());
+			h.session.isStreaming = true;
+			h.editor.setText("draft message");
+			h.ui.requestRender(true);
+			await h.terminal.waitForRender();
+			expect(h.ui.scrollViewportPages(-1)).toBe(true);
+
+			h.terminal.sendInput("\x03");
+			expect(h.editor.getText()).toBe("");
+			expect(h.spies.abort).not.toHaveBeenCalled();
+
+			h.terminal.sendInput("x");
+			expect(h.editor.getText()).toBe("");
+
+			h.clock.advance(20);
+			h.terminal.sendInput("\x03");
+			expect(h.spies.abort).toHaveBeenCalledTimes(1);
+			expect(h.spies.abort).toHaveBeenCalledWith(expect.objectContaining({ cause: "user_interrupt" }));
+		} finally {
+			page.resolve(0);
+			await Bun.sleep(0);
+			h.close();
+		}
+	});
+
+	test("active-work Ctrl+C clear discards large-paste backing so yank and submit do not expand stale payload", () => {
+		const h = createHarness();
+		try {
+			h.ctx.clearEditor = () => new UiHelpers(h.ctx).clearEditor();
+			h.ctx.lastSigintTime = 0;
+			h.ctx.shutdown = vi.fn(() => Promise.resolve());
+			h.session.isStreaming = true;
+			const payload = Array.from({ length: 12 }, (_, index) => `payload line ${index + 1}`).join("\n");
+			h.editor.setText("prefix ");
+			h.editor.handleInput(`\x1b[200~${payload}\x1b[201~`);
+			const marker = h.editor.getText().match(/\[paste #\d+ \+\d+ lines\]/)?.[0];
+			if (!marker) throw new Error("expected collapsed paste marker");
+			expect(h.editor.getExpandedText()).toContain("payload line 1");
+
+			// Kill the marker into the kill ring, leaving the prefix as the draft.
+			h.editor.handleInput("\x01");
+			for (let index = 0; index < "prefix ".length; index++) h.editor.handleInput("\x1b[C");
+			h.editor.handleInput("\x0b");
+			expect(h.editor.getText()).toBe("prefix ");
+
+			// Active-work Ctrl+C clears the draft and must discard paste backing + ids.
+			h.terminal.sendInput("\x03");
+			expect(h.editor.getText()).toBe("");
+			expect(h.editor.getExpandedText()).toBe("");
+			expect(h.spies.abort).not.toHaveBeenCalled();
+
+			h.terminal.sendInput("\x19");
+			expect(h.editor.getText()).toContain(marker);
+			expect(h.editor.getExpandedText()).not.toContain("payload line 1");
+
+			let submitted: string | undefined;
+			h.editor.onSubmit = text => {
+				submitted = text;
+			};
+			h.terminal.sendInput("\r");
+			expect(submitted).toContain(marker);
+			expect(submitted).not.toContain("payload line 1");
 		} finally {
 			h.close();
 		}
