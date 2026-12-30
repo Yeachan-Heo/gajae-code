@@ -1780,8 +1780,7 @@ function reconcilePersistedTargetDeviceString(value: string, target: RetiredTarg
 	} catch {
 		return value;
 	}
-	const reconciled = reconcilePersistedTargetDevice(parsed, target);
-	return reconciled === parsed ? value : reconciled.toString();
+	return reconcilePersistedTargetDevice(parsed, target).toString();
 }
 
 export function rebindArtifactTreeDevices(

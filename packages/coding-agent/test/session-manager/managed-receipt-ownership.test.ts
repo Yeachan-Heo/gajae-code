@@ -410,6 +410,45 @@ describe("managed artifact completion receipt resume", () => {
 		expect(fs.readdirSync(tombstones).some(name => name.includes(".cleanup-completed-"))).toBe(true);
 	});
 
+	it("resumes transcript deletion from a legacy signed-device artifacts_removed receipt with an unchanged retained root", async () => {
+		const fixture = await managedDeletionFixture();
+		const { tombstones, retainedRoot } = await interruptAfterScrubbedRemovingArtifacts(fixture);
+		const receiptName = fs.readdirSync(tombstones).find(name => name.includes(".cleanup-artifacts_removed-"));
+		if (!receiptName) throw new Error("Missing artifacts_removed receipt");
+		const receiptPath = path.join(tombstones, receiptName);
+		const receipt = (await Bun.file(receiptPath).json()) as {
+			retainedArtifactsRoot?: { identity?: { dev?: string } };
+		};
+		if (!receipt.retainedArtifactsRoot?.identity) throw new Error("Missing retained artifacts root identity");
+		// Legacy receipts could persist a signed device string (for example Windows sign-extended
+		// `stat.dev`); replay must canonicalize both encodings when no serial rebinding occurred.
+		receipt.retainedArtifactsRoot.identity.dev = "-1";
+		await Bun.write(receiptPath, JSON.stringify(receipt));
+		const rawLstat = fs.lstatSync.bind(fs);
+		const signedStat = (stat: fs.BigIntStats): fs.BigIntStats =>
+			Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { dev: -1n });
+		const resolvedRetainedRoot = path.resolve(retainedRoot);
+		const lstat = vi.spyOn(fs, "lstatSync").mockImplementation(((
+			target: fs.PathLike,
+			options?: fs.StatSyncOptions,
+		) => {
+			const stat = rawLstat(target, options) as fs.BigIntStats;
+			return typeof stat.dev === "bigint" && path.resolve(String(target)) === resolvedRetainedRoot
+				? signedStat(stat)
+				: stat;
+		}) as typeof fs.lstatSync);
+		try {
+			expect(fs.existsSync(fixture.transcript)).toBe(true);
+			const result = await deleteManagedSessionCandidate(fixture.scope, fixture.candidate);
+			if (result.kind === "error") throw new Error(JSON.stringify(result));
+			expect(["deleted", "already_deleted"]).toContain(result.kind);
+		} finally {
+			lstat.mockRestore();
+		}
+		expect(fs.existsSync(fixture.transcript)).toBe(false);
+		expect(fs.readdirSync(tombstones).some(name => name.includes(".cleanup-completed-"))).toBe(true);
+	});
+
 	for (const resumeFlow of ["public API retry", "reconcile"] as const) {
 		it(`resumes transcript deletion via ${resumeFlow} after the receipt-bound scrubbed removing root is removed before replay`, async () => {
 			const fixture = await managedDeletionFixture();
