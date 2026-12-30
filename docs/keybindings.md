@@ -8,6 +8,10 @@ Run `/hotkeys` inside an `gjc` session to see the active chords for your current
 
 Use `?` for inline navigation help. Escape backs out one level at a time. The child input owns text and Tab while composing; leave it before switching tabs.
 
+## Attached session (`gjc attach <sessionId>`)
+
+`gjc attach` starts read-only over an observer-only attachment. `c` toggles explicit control mode, `p` opens pending asks/permissions/workflow gates, `i` focuses the prompt/steer composer, `x` cancels the active turn, and `X` arms the separate confirmed child close (`y`/`n`). Escape in the focused transcript returns to the roster before detach, and closing the terminal only detaches; it never takes or transfers the child's writer claim. The Hub and `/tree` show `gjc attach <sessionId>` with `a` to copy it.
+
 ## Customize keybindings
 
 User remaps live in `~/.gjc/agent/keybindings.json`. The file is a JSON object whose keys are keybinding action IDs and whose values are either one chord string or an array of chord strings. It is not read from `~/.gjc/agent/config.yml`, and there is no nested `keybindings` object.
