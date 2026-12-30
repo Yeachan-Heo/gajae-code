@@ -517,6 +517,27 @@ test.each([
 	expect(await fs.readFile(`${file}.spill.capture-new`, "utf8")).toBe("keep");
 }, 30000);
 
+test("an interrupted managed deletion refuses a different expected identity", async () => {
+	const { file, sessionId } = await transcript();
+	const child = crashManagedDeletionAfterTranscriptUnlink(file, sessionId, false, true);
+	expect(child.exitCode, child.stderr.toString()).toBe(86);
+	expect(await exists(file)).toBe(true);
+	const wrong = { ...(await transcriptIdentity(file)), sha256: "0".repeat(64) };
+	await expect(
+		deleteEmbeddedSession(file, { managed: true, expectedSessionId: sessionId, expectedIdentity: wrong }),
+	).rejects.toThrow();
+	expect(await exists(file)).toBe(true);
+}, 30000);
+
+test("an interrupted managed deletion resumes with the matching expected identity", async () => {
+	const { file, sessionId } = await transcript();
+	const child = crashManagedDeletionAfterTranscriptUnlink(file, sessionId, false, true);
+	expect(child.exitCode, child.stderr.toString()).toBe(86);
+	const expectedIdentity = await transcriptIdentity(file);
+	await deleteEmbeddedSession(file, { managed: true, expectedSessionId: sessionId, expectedIdentity });
+	expect(await exists(file)).toBe(false);
+}, 30000);
+
 test("a displaced managed transcript cannot be certified by absence", async () => {
 	const { file, sessionId } = await transcript();
 	const original = await fs.readFile(file, "utf8");

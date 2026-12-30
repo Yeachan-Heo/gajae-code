@@ -558,6 +558,6 @@ export async function deleteEmbeddedSession(
 		throw new SessionDeleteVerificationError("identity", "Expected transcript is absent");
 	if (!managed) return SessionManager.deleteExplicitCandidate(file, ownership, expectedSessionId, expectedIdentity);
 	if (!present) return finishMissingManagedDeletion(file, expectedSessionId);
-	if (await resumeManagedSpillDeletion(file, expectedSessionId)) return;
+	if (await resumeManagedSpillDeletion(file, expectedSessionId, expectedIdentity)) return;
 	await SessionManager.deleteManagedCandidate(file, ownership, expectedSessionId, expectedIdentity);
 }
