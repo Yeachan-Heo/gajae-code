@@ -1485,6 +1485,33 @@ exec "${realMv}" "$@"
 		expect(calls).toContain("new:daemon stop --all --force --json");
 	});
 
+	test("legacy pre-publish zero-exit success accepts a stopped provider that keeps its state file", async () => {
+		const statePath = path.join(sandbox.root, ".gjc", "agent", "notifications", "telegram-daemon.state.json");
+		const stopped = JSON.stringify([
+			daemonStopOutputResult("telegram", true, true, "running", "stopped"),
+			daemonStopOutputResult("discord", true, false, "not_configured", "not_configured"),
+			daemonStopOutputResult("slack", true, false, "not_configured", "not_configured"),
+		]);
+		const payload = legacyCandidateScript({
+			version: VERSION,
+			logPrefix: "new:",
+			stopJson: stopped,
+			stopExit: 0,
+			createStateOnStop: statePath,
+		});
+		writeCurlShim(sandbox.shimDir, {
+			assets: {
+				[hostBinaryName()]: payload,
+				"gajae-release-binaries.sha256": `${sha256(payload)}  ${hostBinaryName()}\n`,
+			},
+		});
+
+		const result = await runInstaller(["--binary"]);
+		expect(fs.existsSync(statePath)).toBe(true);
+		expect(result.exitCode).toBe(0);
+		expect(fs.existsSync(path.join(sandbox.installDir, "gjc"))).toBe(true);
+	});
+
 	test("legacy pre-publish zero-exit success refuses unconfigured owner state", async () => {
 		const invocationLog = path.join(sandbox.root, "gjc-invocations.log");
 		const statePath = path.join(sandbox.root, ".gjc", "agent", "sdk", "daemons", "slack", "state.json");

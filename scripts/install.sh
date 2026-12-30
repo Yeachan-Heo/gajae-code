@@ -788,7 +788,7 @@ legacy_daemon_stop_result_is_inactive() {
                 if (substr(after, 1, length(prefix)) != prefix) exit 1
                 tail = substr(after, length(prefix) + 1)
                 if (tail !~ /^(true|false),"health":"(stopped|not_configured)"/) exit 1
-                if (tail ~ /^false,/ || tail ~ /"health":"not_configured"/) exit 2
+                if (tail ~ /^false,/ || tail ~ /^true,"health":"not_configured"/) exit 2
                 exit 0
             }
             if (substr(rest, 1, length(okFalse)) == okFalse) {
