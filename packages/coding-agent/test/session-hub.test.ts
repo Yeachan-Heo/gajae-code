@@ -369,6 +369,43 @@ test("Sessions footer separates Esc destination from the observe-key close actio
 	keys(back);
 	expect(actions).toContain("editor");
 });
+test("short Hub shell keeps transcript space ahead of chrome and never drops the Main pane", () => {
+	const { bus, keys, hub } = fixture();
+	try {
+		bus.emit(TASK_SUBAGENT_LIFECYCLE_CHANNEL, { id: "review", agent: "executor", status: "started", index: 0 });
+		keys("j", "\r", esc, esc);
+		expect(hub.focus).toBe("main");
+		const compact = hub.shellView(47, 13);
+		expect(compact.mainPane).toEqual({ x: 0, y: 1, width: 47, height: 11 });
+		expect(Bun.stripANSI(compact.lines[0] ?? "")).toContain("Agent Hub");
+		for (const [width, height] of [
+			[47, 13],
+			[47, 12],
+			[47, 11],
+			[47, 10],
+			[47, 9],
+			[47, 8],
+			[47, 7],
+			[47, 6],
+			[47, 5],
+			[47, 4],
+			[47, 3],
+			[47, 2],
+			[24, 8],
+			[10, 6],
+			[4, 4],
+		] as const) {
+			const view = hub.shellView(width, height);
+			expect(view.lines.length).toBeLessThanOrEqual(height);
+			for (const row of view.lines) expect(visibleWidth(row)).toBeLessThanOrEqual(width);
+			expect(view.mainPane).not.toBeNull();
+			expect(view.mainPane!.height).toBeGreaterThanOrEqual(Math.min(height, 2));
+		}
+	} finally {
+		hub.dispose();
+	}
+});
+
 test("failed subsession cards show local admission reasons without backend output or a Hub target", async () => {
 	for (const [code, message] of [
 		["capacity", "Subsession capacity has been reached."],

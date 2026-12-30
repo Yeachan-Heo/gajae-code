@@ -483,9 +483,12 @@ export class SessionHub extends Container {
 		return lines;
 	}
 	#renderLayout(width: number, height: number, standalone: boolean): { lines: string[]; mainPane: PaneRect | null } {
-		const bordered = height >= 10;
-		const headerCount = bordered ? 3 : height >= 4 ? 1 : 0;
-		const hintVisible = bordered || height >= 6;
+		// Below this height the full border/title/summary frame leaves too few
+		// rows for the live transcript once Main's pinned status/editor are shown.
+		// Drop borders first, then shrink the header and controls as space runs out.
+		const bordered = height >= 16;
+		const headerCount = bordered ? 3 : height >= 10 ? 1 : 0;
+		const hintVisible = bordered || height >= 11;
 		const bodyHeight = bordered ? Math.max(1, height - 7) : Math.max(1, height - headerCount - (hintVisible ? 1 : 0));
 		const bodyTop = (bordered ? 2 : 0) + headerCount;
 		const narrow = width < HUB_SPLIT_MIN_WIDTH;
@@ -572,8 +575,8 @@ export class SessionHub extends Container {
 			header = this.#headerLines(width);
 			hint = truncateToWidth(theme.fg("dim", ` ${this.#hint()}`), width);
 		} else {
-			header = height >= 4 ? [this.#headerLines(width)[1] ?? ""] : [];
-			hint = height >= 6 ? truncateToWidth(theme.fg("dim", ` ${this.#hint()}`), width) : undefined;
+			header = headerCount > 0 ? [this.#headerLines(width)[0] ?? ""] : [];
+			hint = hintVisible ? truncateToWidth(theme.fg("dim", ` ${this.#hint()}`), width) : undefined;
 		}
 		const lines = [
 			...(bordered ? new DynamicBorder().render(width) : []),
