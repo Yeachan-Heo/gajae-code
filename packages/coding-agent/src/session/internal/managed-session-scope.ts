@@ -3183,7 +3183,8 @@ export async function readManagedGcSessionRetirementReceiptReadOnly(
 function hasManagedGcRetirementJournalWithoutWorkspace(
 	scope: ManagedScope,
 	operation: ManagedGcInventoryOperation,
-	onEmptyInventory?: (fence: ManagedGcDiscoveryScopeFence) => void,
+	onInventory?: (fence: ManagedGcDiscoveryScopeFence, hasJournal: boolean) => void,
+	reservations?: Map<string, string>,
 ): boolean {
 	managedGcReserveScopeComponentInputs(operation, scope);
 	if (
@@ -3272,35 +3273,67 @@ function hasManagedGcRetirementJournalWithoutWorkspace(
 		store.verifyRootSecurity();
 		assertRoot();
 		const hasJournal = before?.entries.some(entry => entry.name.startsWith(MANAGED_GC_RETIREMENT_PREFIX)) ?? false;
-		if (!hasJournal && onEmptyInventory) {
+		if (before && hasJournal && reservations) {
+			// Missing workspace: read only the immutable reservation. Never
+			// install a managed scope or return replay authority from this path.
+			const history: MutableManagedGcReceiptHistory = { encodedBytes: 0, admittedFiles: new Set() };
+			const context = {
+				rootAuthority,
+				sessionsRoot: scope.sessionsRoot,
+				securityPolicy:
+					scope.platform === "win32" ? ("windows-existing-verify-first" as const) : ("default" as const),
+				profileAgentDir: scope.agentDir,
+			};
+			for (const key of groupManagedGcReceipts(before, operation).keys()) {
+				const header = readManagedGcPreparedHeader(
+					scope,
+					store,
+					operation,
+					`${MANAGED_GC_RETIREMENT_PREFIX}${key}-prepared.json`,
+					history,
+				);
+				const target = targetFromPreparedRecord(header.value, header.transcriptPath);
+				const prepared = parseManagedGcRetirementReceipt(
+					header.value,
+					scopeDigest(scope.platform, scope.canonicalCwd),
+					context,
+					target,
+				);
+				rememberReservation(reservations, scope, prepared);
+			}
+		}
+		if (onInventory) {
 			managedGcReserveInventoryWork(operation);
 			const internalDirectoryIdentity = store.captureDirectoryIdentity(MANAGED_INTERNAL_DIRECTORY);
 			const policy: ManagedSessionSecurityPolicy =
 				scope.platform === "win32" ? "windows-existing-verify-first" : "default";
 			managedGcReserveInventoryWork(operation, 2);
-			onEmptyInventory({
-				scope,
-				scopeIdentity: { dev: identity.dev.toString(), ino: identity.ino.toString() },
-				binding,
-				internalDirectoryIdentity,
-				receiptInventory: before,
-				openReader: () => {
-					managedGcReserveInventoryWork(operation, 2);
-					return new ManagedSessionDescendantStore(
-						rootAuthority,
-						scope.directoryPath,
-						undefined,
-						policy,
-						scope.agentDir,
-						{
-							canonicalPath: scope.directoryPath,
-							dev: BigInt.asUintN(64, identity.dev),
-							ino: BigInt.asUintN(64, identity.ino),
-						},
-						"read-only",
-					);
+			onInventory(
+				{
+					scope,
+					scopeIdentity: { dev: identity.dev.toString(), ino: identity.ino.toString() },
+					binding,
+					internalDirectoryIdentity,
+					receiptInventory: before,
+					openReader: () => {
+						managedGcReserveInventoryWork(operation, 2);
+						return new ManagedSessionDescendantStore(
+							rootAuthority,
+							scope.directoryPath,
+							undefined,
+							policy,
+							scope.agentDir,
+							{
+								canonicalPath: scope.directoryPath,
+								dev: BigInt.asUintN(64, identity.dev),
+								ino: BigInt.asUintN(64, identity.ino),
+							},
+							"read-only",
+						);
+					},
 				},
-			});
+				hasJournal,
+			);
 		}
 		result = hasJournal;
 	} catch (error) {
@@ -3319,11 +3352,25 @@ function hasManagedGcRetirementJournalWithoutWorkspace(
 }
 
 /** Discover complete owner journals under authenticated existing v2 scopes without initializing storage. */
+function rememberReservation(
+	index: Map<string, string>,
+	scope: ManagedScope,
+	prepared: ManagedGcSessionRetirementReceipt,
+): void {
+	const dir = prepared.artifactPlan?.directory;
+	if (!dir) return;
+	const key = `${dir.dev}:${dir.ino}`;
+	const source = path.relative(scope.sessionsRoot, prepared.transcriptPath);
+	if (index.has(key) && index.get(key) !== source) throw new Error("retirement_journal_protected");
+	index.set(key, source);
+}
+
 export async function discoverManagedGcSessionRetirementReceipts(input: {
 	agentDir: string;
 	sessionsRoot: string;
 	historicalChecks?: Map<string, () => void>;
 	canonicalWorkspaces?: Map<string, string>;
+	onReservations?: (index: ReadonlyMap<string, string>) => void;
 }): Promise<readonly { readonly scope: ManagedScope; readonly receipt: ManagedGcSessionRetirementReceipt }[]> {
 	const operation = newManagedGcInspectionOperation();
 	return discoverManagedGcSessionRetirementReceiptsWithOperation(input, operation);
@@ -3335,10 +3382,13 @@ async function discoverManagedGcSessionRetirementReceiptsWithOperation(
 		sessionsRoot: string;
 		historicalChecks?: Map<string, () => void>;
 		canonicalWorkspaces?: Map<string, string>;
+		onReservations?: (index: ReadonlyMap<string, string>) => void;
 	},
 	operation: ManagedGcInventoryOperation,
 ): Promise<readonly { readonly scope: ManagedScope; readonly receipt: ManagedGcSessionRetirementReceipt }[]> {
 	managedGcReserveInventoryWork(operation, managedGcComponentInputAllowance(input.agentDir));
+	const reservations = new Map<string, string>();
+	let unavailableJournal = false;
 	const agentDir = canonicalizeTrustedPath(input.agentDir);
 	managedGcReserveInventoryWork(operation, managedGcComponentInputAllowance(input.sessionsRoot));
 	const sessionsRoot = canonicalizeTrustedPath(input.sessionsRoot);
@@ -3411,10 +3461,13 @@ async function discoverManagedGcSessionRetirementReceiptsWithOperation(
 				directoryPath: scopePath,
 				platform: bindingValue.platform,
 			};
-			if (
-				!hasManagedGcRetirementJournalWithoutWorkspace(storedScope, operation, fence => {
+			const hasJournal = hasManagedGcRetirementJournalWithoutWorkspace(
+				storedScope,
+				operation,
+				(fence, journal) => {
 					managedGcReserveInventoryWork(operation);
 					scopeFences.push(fence);
+					if (journal) return;
 					input.historicalChecks?.set(entry.name, () => {
 						const current = resolveManagedGcScopeForRead({
 							cwd: storedScope.canonicalCwd,
@@ -3425,10 +3478,11 @@ async function discoverManagedGcSessionRetirementReceiptsWithOperation(
 							throw new Error("retirement_journal_protected");
 						managedGcAssertDiscoveryScopeFence(fence, newManagedGcInspectionOperation());
 					});
-				})
-			) {
-				continue;
-			}
+				},
+				input.onReservations ? reservations : undefined,
+			);
+			unavailableJournal ||= hasJournal;
+			continue;
 		}
 		if (resolved.kind !== "resolved" || resolved.scope.directoryPath !== scopePath)
 			throw new Error("managed_gc_scope_authority_mismatch");
@@ -3483,6 +3537,7 @@ async function discoverManagedGcSessionRetirementReceiptsWithOperation(
 				const receipt = read.receipt;
 				if (!receipt) throw new Error("task_artifact_owner_continuation_state_missing");
 				managedGcReserveInventoryWork(operation);
+				if (input.onReservations && read.prepared) rememberReservation(reservations, scope, read.prepared);
 				result.push({ scope, receipt });
 			}
 			const latestInventory = managedGcReceiptDirectoryInventory(scope, store, operation);
@@ -3517,10 +3572,12 @@ async function discoverManagedGcSessionRetirementReceiptsWithOperation(
 	)
 		throw new Error("managed_gc_scope_authority_mismatch");
 	managedGcReserveInventoryWork(operation, result.length);
+	input.onReservations?.(reservations);
+	if (unavailableJournal) throw new Error("managed_gc_scope_authority_mismatch");
 	return result.sort((left, right) => left.receipt.transcriptPath.localeCompare(right.receipt.transcriptPath));
 }
 
-const MANAGED_GC_PROTOCOL_ROLES: readonly ManagedGcProtocolRole[] = [
+export const MANAGED_GC_PROTOCOL_ROLES: readonly ManagedGcProtocolRole[] = [
 	MANAGED_LOCKS_DIRECTORY,
 	MANAGED_RECEIPTS_DIRECTORY,
 	MANAGED_TOMBSTONES_DIRECTORY,

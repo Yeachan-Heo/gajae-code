@@ -448,9 +448,10 @@ async function planSessionRetirement(
 	}
 
 	const directory = path.dirname(transcriptPath);
+	const artifactsPresent = storage.existsSync(transcriptPath.slice(0, -".jsonl".length));
 	return {
 		kind: "retirable",
-		artifactsPresent: storage.existsSync(transcriptPath.slice(0, -".jsonl".length)),
+		artifactsPresent,
 		...(ownerLocator ? { taskArtifactOwnerLocator: ownerLocator } : {}),
 		...(gcContinuationReceipt ? { gcContinuationReceipt } : {}),
 		target: {
@@ -470,7 +471,9 @@ async function planSessionRetirement(
 				sha256: crypto.createHash("sha256").update(snapshot.bytes).digest("hex"),
 			},
 			legacyArtifactGcFence: guard,
-			...(historical ? { artifactsAbsentAtAuthorization: true as const } : {}),
+			...(historical || (!ownerLocator && !artifactsPresent)
+				? { artifactsAbsentAtAuthorization: true as const }
+				: {}),
 			plannedArtifactsPath: path.join(
 				directory,
 				gcContinuationReceipt?.artifactPlan?.quarantineName ?? `.gjc-delete-gc-${crypto.randomUUID()}-artifacts`,

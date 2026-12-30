@@ -2356,6 +2356,7 @@ describe("owner-aware disk session retirement", () => {
 		await Bun.write(marker, "", { mode: 0o600 });
 		await backdate(log, 90);
 		await backdate(marker, 90);
+		await backdate(fixture.transcriptPath, 5);
 		const prepared = await publishPrepared(fixture, 2);
 		expect(prepared.receipt.state).toBe("prepared");
 		const scopeName = path.basename(fixture.scope.directoryPath);
@@ -2618,6 +2619,7 @@ describe("owner-aware disk session retirement", () => {
 
 	it("journal admission: holds the retirement journal lock from sweep absence check through the first deletion", async () => {
 		const fixture = makeFixture();
+		await backdate(fixture.transcriptPath, 5);
 		writeSession(fixture.scope, "newest-session", fixture.cwd);
 		const sibling = fixture.transcriptPath.slice(0, -".jsonl".length);
 		const log = path.join(sibling, "3.bash.log");
@@ -2636,14 +2638,8 @@ describe("owner-aware disk session retirement", () => {
 			fixture.transcriptPath,
 			`.gjc-delete-gc-${crypto.randomUUID()}-artifacts`,
 		);
-		let reachSweep = () => {};
-		const sweepReached = new Promise<void>(resolve => {
-			reachSweep = () => resolve();
-		});
-		let releaseSweep = () => {};
-		const release = new Promise<void>(resolve => {
-			releaseSweep = () => resolve();
-		});
+		const { promise: sweepReached, resolve: reachSweep } = Promise.withResolvers<void>();
+		const { promise: release, resolve: releaseSweep } = Promise.withResolvers<void>();
 		const originalSweep = ManagedGcArtifactJournal.prototype.sweepUnjournaledGcArtifacts;
 		vi.spyOn(ManagedGcArtifactJournal.prototype, "sweepUnjournaledGcArtifacts").mockImplementation(function (
 			this: ManagedGcArtifactJournal,
@@ -2658,7 +2654,12 @@ describe("owner-aware disk session retirement", () => {
 			});
 		});
 		const gc = runGc(fixture, true, 180);
-		await sweepReached;
+		await Promise.race([
+			sweepReached,
+			gc.then(() => {
+				throw new Error("GC ended before the expected sweep");
+			}),
+		]);
 		expect(journalRecords(fixture.scope.directoryPath)).toEqual([]);
 		let publishSettled = false;
 		const publication = publishManagedGcSessionRetirementReceipt(fixture.scope, {
@@ -2676,7 +2677,7 @@ describe("owner-aware disk session retirement", () => {
 			});
 		let settledBeforeRelease = true;
 		try {
-			await new Promise(resolve => setTimeout(resolve, 50));
+			await Bun.sleep(50);
 			settledBeforeRelease = publishSettled;
 		} finally {
 			releaseSweep();
@@ -2757,9 +2758,10 @@ describe("owner-aware disk session retirement", () => {
 	});
 
 	it.each([
-		".gjc-managed-session-internal",
-		".gjc-managed-session-internal/receipts",
-	])("journal displaced: protects a locatorless replacement when %s was renamed", async role => {
+		[".gjc-managed-session-internal", ".gjc-managed-session-internal.saved"],
+		[".gjc-managed-session-internal/receipts", "receipts.saved"],
+		[".gjc-managed-session-internal/receipts", "saved-receipts"],
+	])("journal displaced: protects a locatorless replacement when %s was renamed to %s", async (role, alias) => {
 		const fixture = makeFixture();
 		const sibling = fixture.transcriptPath.slice(0, -6);
 		fs.mkdirSync(sibling, { mode: 0o700 });
@@ -2771,7 +2773,7 @@ describe("owner-aware disk session retirement", () => {
 		writeSession(fixture.scope, "newest", fixture.cwd);
 		const directory = fixture.scope.directoryPath;
 		const original = path.join(directory, role);
-		fs.renameSync(original, `${original}.saved`);
+		fs.renameSync(original, path.join(path.dirname(original), alias));
 		const before = snapshotTree(directory);
 		for (const prune of [false, true]) {
 			const report = await runGc(fixture, prune);
@@ -3069,7 +3071,10 @@ describe("owner-aware disk session retirement", () => {
 		}
 	});
 
-	it("journal displaced: withholds a cross-scope transcript whose sibling is another scope's prepared artifact folder", async () => {
+	it.each([
+		false,
+		true,
+	])("journal displaced: withholds a cross-scope transcript whose sibling is another scope's prepared artifact folder (workspace missing: %s)", async missing => {
 		const fixture = makeFixture();
 		const cwdB = path.join(fixture.root, "workspace-b");
 		fs.mkdirSync(cwdB, { mode: 0o700 });
@@ -3082,6 +3087,8 @@ describe("owner-aware disk session retirement", () => {
 		await Bun.write(sourceMarker, "", { mode: 0o600 });
 		await backdate(sourceLog, 90);
 		await backdate(sourceMarker, 90);
+		await backdate(fixture.transcriptPath, 90);
+		writeSession(fixture.scope, "newest-source", fixture.cwd);
 		const prepared = await publishPrepared(fixture, 2);
 		if (!prepared.receipt.artifactPlan?.directory) throw new Error("prepared_artifact_plan_missing");
 		const artifactsAStat = fs.lstatSync(artifactsA, { bigint: true });
@@ -3103,6 +3110,7 @@ describe("owner-aware disk session retirement", () => {
 		const owner = snapshotTree(fixture.ownerPath);
 		const journalA = journalRecords(fixture.scope.directoryPath);
 		const journalB = journalRecords(scopeB.directoryPath);
+		if (missing) fs.rmdirSync(fixture.cwd);
 		expect(journalA.map(entry => entry.record.state)).toEqual(["prepared"]);
 		expect(journalB).toEqual([]);
 		for (const prune of [false, true]) {
@@ -3131,9 +3139,9 @@ describe("owner-aware disk session retirement", () => {
 			expect(fs.existsSync(movedMarker)).toBe(true);
 			expect(journalRecords(fixture.scope.directoryPath)).toEqual(journalA);
 			expect(journalRecords(scopeB.directoryPath)).toEqual(journalB);
-			expect(await readManagedGcSessionRetirementReceiptReadOnly(fixture.scope, fixture.transcriptPath)).toEqual(
-				prepared.receipt,
-			);
+			const read = readManagedGcSessionRetirementReceiptReadOnly(fixture.scope, fixture.transcriptPath);
+			if (missing) await expect(read).rejects.toThrow("task_artifact_owner_continuation_authority_mismatch");
+			else expect(await read).toEqual(prepared.receipt);
 		}
 	});
 });

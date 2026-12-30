@@ -34,7 +34,6 @@ import { SessionIndex } from "../sdk/broker/session-index";
 import { UnsupportedStateVersionError } from "../sdk/broker/state-version";
 import {
 	MANAGED_INTERNAL_DIRECTORY,
-	MANAGED_RECEIPTS_DIRECTORY,
 	MANAGED_SESSION_BINDING_FILE,
 	type ManagedScope,
 	resolveManagedScope,
@@ -53,6 +52,7 @@ import { LegacyArtifactGcFence } from "../session/internal/legacy-artifact-gc-fe
 import type { ManagedGcSessionRetirementReceipt } from "../session/internal/managed-gc-retirement-codec";
 import {
 	discoverManagedGcSessionRetirementReceipts,
+	MANAGED_GC_PROTOCOL_ROLES,
 	ManagedGcArtifactJournal,
 	resolveManagedGcScopeForRead,
 } from "../session/internal/managed-session-scope";
@@ -1285,11 +1285,10 @@ async function walkGcDiskTranscripts(input: {
 					const roles = await fsp.readdir(path.join(directory, MANAGED_INTERNAL_DIRECTORY), {
 						withFileTypes: true,
 					});
-					unverifiedScope = roles.some(
-						role =>
-							role.name.toLowerCase().startsWith(MANAGED_RECEIPTS_DIRECTORY) &&
-							(role.name !== MANAGED_RECEIPTS_DIRECTORY || !role.isDirectory()),
-					);
+					const expected = MANAGED_GC_PROTOCOL_ROLES;
+					unverifiedScope =
+						roles.length !== expected.length ||
+						expected.some(name => !roles.some(role => role.name === name && role.isDirectory()));
 				} catch {
 					unverifiedScope = true;
 				}
@@ -1429,34 +1428,42 @@ async function runGcDiskSessions(input: {
 			);
 			const canonicalWorkspaces = new Map<string, string>();
 			const historicalChecks = new Map<string, () => void>();
+			let reservations: ReadonlyMap<string, string> | undefined;
+			let unavailable = false;
 			const journals = await discoverManagedGcSessionRetirementReceipts({
+				onReservations: index => {
+					reservations = index;
+				},
 				agentDir,
 				sessionsRoot: surface.root,
 				canonicalWorkspaces,
 				historicalChecks,
+			}).catch(error => {
+				if (!reservations) {
+					for (const transcript of transcripts) transcript.fence.reserveSibling();
+					throw error;
+				}
+				unavailable = true;
+				receiptDiscoveryError = gcDiskErrorText(error);
+				return [];
 			});
-			// Use only a complete discovery. Re-resolve the binding before each
-			// action, even if the lexical cwd in an old header no longer exists.
-			const plannedDirectories = new Map<string, string>();
-			for (const { scope, receipt } of journals) {
-				const identity = receipt.artifactPlan?.directory;
-				if (identity)
-					plannedDirectories.set(
-						`${identity.dev}:${identity.ino}`,
-						path.relative(scope.sessionsRoot, receipt.transcriptPath),
-					);
-			}
+			const plannedDirectories = reservations ?? new Map<string, string>();
+			const displaced = new Set<string>();
 			const directRoot =
 				historicalChecks.size > 0 && path.resolve(surface.root) === (await fsp.realpath(surface.root));
 			for (const transcript of transcripts) {
 				const name = path.relative(surface.root, transcript.directory);
 				transcript.canonicalWorkspace = canonicalWorkspaces.get(name);
-				if (plannedDirectories.size && !transcript.fence.reserved) {
+				if (unavailable && !canonicalWorkspaces.has(name) && /^v2-/u.test(name)) transcript.fence.reserveSibling();
+				if (plannedDirectories.size) {
 					try {
 						const sibling = await fsp.lstat(transcript.path.slice(0, -".jsonl".length), { bigint: true });
 						const target = plannedDirectories.get(`${sibling.dev}:${sibling.ino}`);
-						if (target !== undefined && target !== path.relative(surface.root, transcript.path))
+						if (target !== undefined && target !== path.relative(surface.root, transcript.path)) {
 							transcript.fence.reserveSibling();
+							byPath.get(target)?.fence.reserveSibling();
+							displaced.add(target);
+						}
 					} catch (error) {
 						if (!isEnoent(error)) transcript.fence.reserveSibling();
 					}
@@ -1467,7 +1474,9 @@ async function runGcDiskSessions(input: {
 			// change. A rounded stat collision can only withhold, never authorize.
 			const byIdentity = Map.groupBy(transcripts, transcript => transcript.fileKey);
 			orphanReceipts = journals.filter(({ scope, receipt }) => {
-				const live = byPath.get(path.relative(scope.sessionsRoot, receipt.transcriptPath));
+				const key = path.relative(scope.sessionsRoot, receipt.transcriptPath);
+				if (displaced.has(key)) return false;
+				const live = byPath.get(key);
 				// The age policy may change between a failed detach and replay. Even
 				// a non-candidate's directory can be bound by a durable receipt.
 				if (live) live.fence.protectRetirementFiles();
