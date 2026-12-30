@@ -332,6 +332,20 @@ function focusHiddenByCard(card: HTMLElement, target: HTMLElement) {
 	return !!hit && card.contains(hit);
 }
 
+/** An ack may commit before its response is lost. Retry only the idempotent ack, never the prompt. */
+async function acknowledgeDelivery(deliveryId: string): Promise<void> {
+	for (let attempt = 0; attempt < 2; attempt++) {
+		const signal = AbortSignal.timeout(5000);
+		try {
+			await request("delivery.ack", { deliveryId }, undefined, { signal });
+			return;
+		} catch (error) {
+			if (!signal.aborted) throw error;
+		}
+	}
+	throw new Error(t("shell.deliveryAckTimeout"));
+}
+
 /** Windows narrower than this start with the sidebar collapsed to their rail. */
 const NARROW_LAYOUT = "(max-width: 719px)";
 /** Cards dock beside the transcript until this width, then float over it. */
@@ -618,10 +632,7 @@ export default function App() {
 			updateRecoveries(recoveriesRef.current.map(item => (item.id === entry.id ? finalized : item)));
 			if (ackFlights.current.has(entry.id)) return;
 			ackFlights.current.add(entry.id);
-			let timer: ReturnType<typeof setTimeout> | undefined;
-			const timeout = Promise.withResolvers<never>();
-			timer = setTimeout(() => timeout.reject(new Error(t("shell.deliveryAckTimeout"))), 5000);
-			void Promise.race([request("delivery.ack", { deliveryId: entry.id }), timeout.promise])
+			void acknowledgeDelivery(entry.id)
 				.then(() => {
 					enqueueRecovery(async () => {
 						const current = recoveriesRef.current.find(item => item.id === entry.id);
@@ -639,7 +650,6 @@ export default function App() {
 					}));
 				})
 				.finally(() => {
-					if (timer) clearTimeout(timer);
 					ackFlights.current.delete(entry.id);
 				});
 		},

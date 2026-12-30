@@ -415,7 +415,7 @@ async function send(page: Page, text: string) {
 async function receipt(page: Page, request: PromptRequest, disposition: DesktopDeliveryReceipt["disposition"]) {
 	await step(page, `emit ${disposition} receipt`, () => page.evaluate(({ request, disposition }) => window.fixture.receipt(request.id, request.params.sessionId, disposition), { request, disposition }));
 }
-async function waitStoredDisposition(page: Page, id: string, disposition: DesktopDeliveryReceipt["disposition"]) {
+async function waitStoredDisposition(page: Page, id: string, disposition: DesktopDeliveryReceipt["disposition"] | null) {
 	await page.waitForFunction(async (id, disposition) => {
 		const db = await new Promise<IDBDatabase>((resolve, reject) => {
 			const request = indexedDB.open("gjc.desktop.delivery-recovery", 2);
@@ -428,7 +428,7 @@ async function waitStoredDisposition(page: Page, id: string, disposition: Deskto
 			request.onerror = () => reject(request.error);
 		});
 		db.close();
-		return entry?.disposition === disposition;
+		return disposition === null ? entry === undefined : entry?.disposition === disposition;
 	}, {}, id, disposition);
 }
 async function waitStoredDraft(page: Page, sessionId: string, text: string, attachments?: number) {
@@ -2970,6 +2970,29 @@ suite("mounted composer delivery recovery", () => {
 			await page.waitForFunction(() => !(document.querySelector('.composer button[type="submit"]') as HTMLButtonElement).disabled);
 			await page.click('.composer button[type="submit"]');
 			await page.waitForFunction((id: string) => window.fixture.lastPrompt()?.id !== id, {}, first.id);
+		} finally { await closeFixture(context, page); }
+	}, 30000);
+
+	test("lost acknowledgement clears recovery without reload", async () => {
+		const { context, page } = await fixture();
+		try {
+			await select(page); const request = await send(page, "lost acknowledgement payload");
+			await page.evaluate(() => window.fixture.failNextAck("lost"));
+			await receipt(page, request, "removed");
+			await page.waitForFunction((id: string) => {
+				const acks = window.fixture.requests().filter(r => r.method === "delivery.ack" && r.params.deliveryId === id);
+				return acks.length === 2 && acks[0]?.id !== acks[1]?.id;
+			}, { timeout: 15_000 }, request.id);
+			const acks = await page.evaluate((id: string) => window.fixture.requests()
+				.filter(r => r.method === "delivery.ack" && r.params.deliveryId === id)
+				.map(r => r.id), request.id);
+			expect(acks).toHaveLength(2);
+			expect(new Set(acks).size).toBe(2);
+			await waitStoredDisposition(page, request.id, null);
+			await waitStoredDraft(page, "a", "lost acknowledgement payload");
+			await page.waitForFunction(() => (document.querySelector(".composer textarea") as HTMLTextAreaElement).value === "lost acknowledgement payload");
+			expect(await composerText(page)).toBe("lost acknowledgement payload");
+			expect((await page.evaluate(() => window.fixture.requests())).filter(r => r.method === "prompt")).toHaveLength(1);
 		} finally { await closeFixture(context, page); }
 	}, 30000);
 
