@@ -860,8 +860,8 @@ test("publishes exact durable authority generation 260 at serving epoch 88", () 
 	// Generation 257 re-fences the notification opt-out lifecycle over the merged dev generation 256.
 	// Generation 258 was assigned independently on dev.
 	// Generation 259 re-fences the notification opt-out lifecycle over the merged dev generation 258.
-	// Generation 260 merges the human-authoritative goal force-drop seam with generation 259's
-	// notification opt-out lifecycle contracts.
+	// Generation 260 merges the human-authoritative goal force-drop seam with the attach
+	// operator-abort expectedSdkRunToken binding and attached notification-extension fencing over the merged dev generation 259.
 	expect(DAEMON_GENERATION).toBe(260);
 	expect(SERVING_EPOCH).toBe(88);
 });

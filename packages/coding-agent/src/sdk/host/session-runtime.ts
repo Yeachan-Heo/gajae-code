@@ -513,6 +513,7 @@ export interface SdkOnlyTerminalAbortSeams {
 	getReconciliationStore?: () => SdkOnlyReconciliationStore | undefined;
 	getTerminalTurnEpoch: () => number | undefined;
 	getActivePromptHandle: () => string | undefined;
+	getActiveSdkRunToken?: () => string | undefined;
 	onDeadlineRecoveryCheckpointForTests?: (checkpoint: SdkOnlyDeadlineRecoveryCheckpoint) => void;
 	onPersistenceInstrumentationForTests?: (event: PersistenceInstrumentationEvent) => void;
 	/** Re-read the active prompt's owning SDK connection for the owner-mismatch
@@ -4106,6 +4107,7 @@ function createControlSurface(
 			mode: "terminal";
 			scope?: "turn" | "owned";
 			operator?: boolean;
+			expectedSdkRunToken?: string;
 			expectedTurnId?: string;
 			expectedHoldGeneration?: number;
 		},
@@ -4144,6 +4146,7 @@ function createControlSurface(
 					mode: "terminal",
 					scope,
 					...(input.operator === true ? { operator: true } : {}),
+					...(input.expectedSdkRunToken !== undefined ? { expectedSdkRunToken: input.expectedSdkRunToken } : {}),
 					...(input.expectedTurnId !== undefined ? { expectedTurnId: input.expectedTurnId } : {}),
 					...(input.expectedHoldGeneration !== undefined
 						? { expectedHoldGeneration: input.expectedHoldGeneration }
@@ -4530,8 +4533,11 @@ function createControlSurface(
 				return result;
 			};
 			const abortingConnectionId = sdkControlRequesterContext.getStore();
-			let handle = terminalAbortSeams.getActivePromptHandle();
-			let epoch = terminalAbortSeams.getTerminalTurnEpoch();
+			const expectedTurnActive = (): boolean =>
+				input.expectedSdkRunToken === undefined ||
+				terminalAbortSeams.getActiveSdkRunToken?.() === input.expectedSdkRunToken;
+			let handle = expectedTurnActive() ? terminalAbortSeams.getActivePromptHandle() : undefined;
+			let epoch = expectedTurnActive() ? terminalAbortSeams.getTerminalTurnEpoch() : undefined;
 			// Set when the no-effect reservation found an existing SAME-input row or
 			// tombstone: the caller re-runs the replay snapshot instead of returning
 			// a no-active result over the original row's replay authority (review
@@ -4608,7 +4614,11 @@ function createControlSurface(
 				await finalizeNoEffectReservation(result);
 				return result;
 			};
+			const expectedRunTokenMismatch = (): boolean =>
+				input.expectedSdkRunToken !== undefined &&
+				terminalAbortSeams.getActiveSdkRunToken?.() !== input.expectedSdkRunToken;
 			const conditionalIdentityMismatch = (): boolean =>
+				expectedRunTokenMismatch() ||
 				(input.expectedTurnId !== undefined && activePromptOwner.turnId !== input.expectedTurnId) ||
 				(input.expectedHoldGeneration !== undefined &&
 					(activePromptOwner.awaitedHoldGeneration ?? 0) !== input.expectedHoldGeneration);
@@ -4645,8 +4655,8 @@ function createControlSurface(
 				// fall through to ACTIVE terminalization when it won the race
 				// (review thread P1); the active-turn marker write replaces the
 				// no-effect reservation.
-				const recheckedHandle = terminalAbortSeams.getActivePromptHandle();
-				const recheckedEpoch = terminalAbortSeams.getTerminalTurnEpoch();
+				const recheckedHandle = expectedTurnActive() ? terminalAbortSeams.getActivePromptHandle() : undefined;
+				const recheckedEpoch = expectedTurnActive() ? terminalAbortSeams.getTerminalTurnEpoch() : undefined;
 				if (!recheckedHandle || recheckedEpoch === undefined) {
 					// An accepted SDK queue owner is independent of the root prompt. Remove
 					// only this requester's exact queued submissions, and do not claim the
@@ -4713,8 +4723,8 @@ function createControlSurface(
 				// connection now owns the turn, fall through to ACTIVE
 				// terminalization (the active-turn marker write replaces the
 				// no-effect reservation) (review thread P1).
-				const recheckedHandle = terminalAbortSeams.getActivePromptHandle();
-				const recheckedEpoch = terminalAbortSeams.getTerminalTurnEpoch();
+				const recheckedHandle = expectedTurnActive() ? terminalAbortSeams.getActivePromptHandle() : undefined;
+				const recheckedEpoch = expectedTurnActive() ? terminalAbortSeams.getTerminalTurnEpoch() : undefined;
 				const recheckedOwners = currentOwnerConnectionIds();
 				if (
 					!recheckedHandle ||
@@ -4887,6 +4897,7 @@ function createControlSurface(
 			// A new prompt won the race while the marker was being persisted. Never
 			// apply this request to that later handle; replay remains a safe uncertainty.
 			if (
+				!expectedTurnActive() ||
 				terminalAbortSeams.getActivePromptHandle() !== handle ||
 				terminalAbortSeams.getTerminalTurnEpoch() !== epoch
 			) {
