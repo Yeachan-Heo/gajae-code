@@ -988,6 +988,7 @@ ${chalk.bold("Provider example:")}
   ${APP_NAME} setup provider --preset gmicloud
   ${APP_NAME} setup provider --preset haryai
   ${APP_NAME} setup provider --preset voight
+  ${APP_NAME} setup provider --preset nodecode
   ${APP_NAME} setup provider --preset oaklm
   ${APP_NAME} setup provider --preset trustedrouter
   ${APP_NAME} setup provider --preset litellm --base-url https://litellm.example.com/v1

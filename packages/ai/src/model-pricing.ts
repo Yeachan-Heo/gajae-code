@@ -158,6 +158,16 @@ export function getOpenAIModelCost<TApi extends Api>(model: Model<TApi>, inputTo
 	return inputTokens > pricing.longContextPricing.threshold ? pricing.longContextPricing.cost : pricing.cost;
 }
 
+// https://api.nodecode.ai/v1/models: only cached reads change above the prompt threshold.
+export function getNodecodeModelCost<TApi extends Api>(model: Model<TApi>, inputTokens: number): ModelCost | undefined {
+	// Presets can be installed under a user-chosen provider ID.
+	if (model.api !== "openai-completions" || model.id !== "nodecode-cyber-v1" || inputTokens <= 262_144)
+		return undefined;
+	if (model.baseUrl !== "https://api.nodecode.ai/v1" && model.baseUrl !== "https://api.nodecode.ai/v1/")
+		return undefined;
+	return { ...model.cost, cacheRead: model.cost.cacheRead * 4 };
+}
+
 const BEDROCK_HAIKU_5_5_ID = /^(?:(?:au|eu|global|jp|us).)?anthropic.claude-haiku-5-5$/;
 // Bedrock bills Haiku 5.5 prompts above 100K tokens at higher "Long Context" rates.
 // AWS documents the threshold but the per-token rates only on its pricing page,
