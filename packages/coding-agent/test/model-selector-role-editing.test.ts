@@ -968,3 +968,20 @@ test("role picker restores the assigned model after a delayed catalog load", asy
 	await settle();
 	expect(s.selections.at(-1)).toMatchObject({ kind: "assignment", role: "planner", model: gpt4o });
 });
+
+test("sanitizes an unknown active preset label before rendering it in the header", async () => {
+	const settings = Settings.isolated();
+	const esc = "\u001b";
+	const bel = "\u0007";
+	const osc52 = `${esc}]52;c;cGF5bG9hZA==${bel}`;
+	const osc0 = `${esc}]0;pwned-title${bel}`;
+	const activeModelProfile = `evil${osc52}preset${osc0}\nnext`;
+	const s = createSelector(settings, DEFAULT_MODELS, { activeModelProfile });
+	await settle();
+
+	const raw = s.selector.render(180).join("\n");
+	expect(raw).not.toContain(`${esc}]52;`);
+	expect(raw).not.toContain(`${esc}]0;`);
+	expect(raw).not.toContain(bel);
+	expect(Bun.stripANSI(raw)).toContain("Preset: evilpreset next");
+});

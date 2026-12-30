@@ -3403,7 +3403,8 @@ export class ModelSelectorComponent extends Container {
 	#getActivePresetLabel(): string | undefined {
 		if (this.#activeModelProfile) {
 			const profile = this.#getProfileByName(this.#activeModelProfile);
-			return profile ? getModelProfilePresentation(profile).displayName : this.#activeModelProfile;
+			if (profile) return getModelProfilePresentation(profile).displayName;
+			return sanitizeDisplayLine(this.#activeModelProfile).replace(/\s+/g, " ").trim() || "Unnamed profile";
 		}
 		try {
 			if (readDurableModelProfileOwnership(this.#settings).marker.kind === "cleared") return "custom";
