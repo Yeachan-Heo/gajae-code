@@ -350,11 +350,7 @@ function detectResizeReflow(): Terminal["resizeReflow"] {
 export class ProcessTerminal implements Terminal {
 	readonly resizeReflow: Terminal["resizeReflow"] = detectResizeReflow();
 	readonly reflowCursorLine: Terminal["reflowCursorLine"] = isDirectHerdr();
-	readonly resizeAnchor: Terminal["resizeAnchor"] = isUnderPsmux()
-		? "top"
-		: isDirectHerdr()
-			? "bottom"
-			: undefined;
+	readonly resizeAnchor: Terminal["resizeAnchor"] = isUnderPsmux() ? "top" : isDirectHerdr() ? "bottom" : undefined;
 	#wasRaw = false;
 	#inputHandler?: (data: string) => void;
 	#resizeHandler?: () => void;

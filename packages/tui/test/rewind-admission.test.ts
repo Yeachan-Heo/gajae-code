@@ -68,7 +68,9 @@ describe("rewind admission", () => {
 		expect(herdr.resizeReflow).toBe("all");
 		expect(herdr.resizeAnchor).toBe("bottom");
 		expect(herdr.reflowCursorLine).toBe(true);
-		expect(appleTerminal({ TERM_PROGRAM: "herdr", TMUX: "/tmp/tmux-501/default,123,0" }).reflowCursorLine).toBe(false);
+		expect(appleTerminal({ TERM_PROGRAM: "herdr", TMUX: "/tmp/tmux-501/default,123,0" }).reflowCursorLine).toBe(
+			false,
+		);
 	});
 
 	for (const mode of [

@@ -9458,9 +9458,7 @@ export class TUI extends Container {
 					this.#manualViewportTop === undefined
 				) {
 					const settlementSafeTop =
-						previewSettlementLineCount === null
-							? closedTop
-							: Math.max(0, previewSettlementLineCount - height);
+						previewSettlementLineCount === null ? closedTop : Math.max(0, previewSettlementLineCount - height);
 					commitTop = Math.min(closedTop, livePreviewStart, settlementSafeTop);
 				} else {
 					// Defer admission until the live preview boundary is safe to cross.
