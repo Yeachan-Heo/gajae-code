@@ -21386,14 +21386,16 @@ export class AgentSession {
 		};
 		const abortOriginalTurn = async () => {
 			// The plan lock may have outlived the original turn or even this session.
-			if (!current() || generation !== this.#promptGeneration)
-				return { turn: "uncertain", ownedWork: "uncertain", reason: "active_turn_changed" };
+			// Bind termination to the captured session and prompt generation rather
+			// than goal presence: an ordinary goal drop concurrent with fence
+			// publication must not skip the confirmed execution stop.
+			const activeTurnChanged = () => !sameSession() || generation !== this.#promptGeneration;
+			if (activeTurnChanged()) return { turn: "uncertain", ownedWork: "uncertain", reason: "active_turn_changed" };
 			// Bind every fallback and job settlement to the turn captured before the
 			// hosted await; a successor prompt may start in that window.
 			const originalTurnHandle = confirmation.turnHandle;
 			const lineageIdHash = stopTurnScope?.lineageIdHash;
 			const attemptEpoch = stopTurnScope?.attemptEpoch;
-			const activeTurnChanged = () => !sameSession() || generation !== this.#promptGeneration;
 			const finishLocally = async (primary?: unknown) => {
 				const result = await abortLocally(primary, {
 					turnHandle: originalTurnHandle,

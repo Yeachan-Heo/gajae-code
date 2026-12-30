@@ -713,6 +713,50 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect(await h.session.goalRuntime.buildContinuationPromptIfAllowed()).toBeUndefined();
 	});
 
+	test("force drop still aborts the captured turn when an ordinary goal drop lands during fence publication", async () => {
+		const h = await harness();
+		const cwd = h.manager.getCwd();
+		const sessionId = h.manager.getSessionId();
+		const prompt = h.session.prompt("Execute while an ordinary goal drop lands");
+		await h.started.promise;
+
+		const publicationEntered = Promise.withResolvers<void>();
+		const publicationRelease = Promise.withResolvers<void>();
+		let publicationGated = false;
+		const write = stateWriter.writeJsonAtomic;
+		const spy = vi.spyOn(stateWriter, "writeJsonAtomic").mockImplementation(async (...args) => {
+			if (!publicationGated && String(args[0]) === humanCancellationPath(cwd, sessionId)) {
+				publicationGated = true;
+				publicationEntered.resolve();
+				await publicationRelease.promise;
+			}
+			return write(...args);
+		});
+
+		const stopping = h.stop();
+		try {
+			await publicationEntered.promise;
+			// An SDK caller performs an ordinary goal drop after the stop was confirmed
+			// but before its shared fence publication commits. The goal disappears
+			// without interrupting the foreground turn; the committed stop must still
+			// terminate the originally captured turn.
+			await h.session.goalRuntime.dropGoal();
+			expect(h.session.getGoalModeState()).toBeUndefined();
+			publicationRelease.resolve();
+			const result = await stopping;
+			expect(publicationGated).toBe(true);
+			expect(result).toMatchObject({ cancelled: true, execution: { turn: "stopped", ownedWork: "stopped" } });
+			expect(h.aborts()).toBe(1);
+			await prompt;
+			expect(h.session.isStreaming).toBe(false);
+			expect(h.session.activePromptHandle).toBeUndefined();
+			expect((await getUltragoalStatus(cwd, sessionId)).status).toBe("held");
+		} finally {
+			publicationRelease.resolve();
+			spy.mockRestore();
+		}
+	});
+
 	for (const unfinished of ["plan", "request"] as const) {
 		test(`durable stop fences the saved user goal after interruption with an unfinished Ultragoal ${unfinished}`, async () => {
 			const h = await harness("steer", unfinished === "plan", true, { goal: "user" });
