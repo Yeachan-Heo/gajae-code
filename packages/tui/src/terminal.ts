@@ -186,6 +186,8 @@ export interface Terminal {
 	readonly reflowCursorLine?: boolean;
 	/** Host restores recent scrollback rows into the viewport whenever height grows. */
 	readonly resizePullsHistory?: boolean;
+	/** Host leaves rows archived on shrink in native history when height grows without pulling them. */
+	readonly resizeRetainsHistory?: boolean;
 	// Vertical retention is independent of wrapping. Unspecified hosts track the cursor.
 	readonly resizeAnchor?: "top" | "bottom";
 
@@ -358,6 +360,7 @@ function detectResizeReflow(): Terminal["resizeReflow"] {
 export class ProcessTerminal implements Terminal {
 	readonly resizeReflow: Terminal["resizeReflow"] = detectResizeReflow();
 	readonly resizePullsHistory: Terminal["resizePullsHistory"] = isUnderTmux();
+	readonly resizeRetainsHistory: Terminal["resizeRetainsHistory"] = isDirectHerdr();
 	readonly reflowCursorLine: Terminal["reflowCursorLine"] = isDirectHerdr();
 	readonly resizeAnchor: Terminal["resizeAnchor"] = isUnderPsmux() ? "top" : isDirectHerdr() ? "bottom" : undefined;
 	#wasRaw = false;
