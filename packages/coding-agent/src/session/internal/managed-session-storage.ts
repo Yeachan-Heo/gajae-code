@@ -19,6 +19,7 @@ import { isProcessIncarnation, observeProcessIncarnation } from "../../sdk/broke
 import {
 	canonicalDeviceId,
 	canonicalFileId,
+	canonicalPersistedDeviceId,
 	captureManagedDirectoryIdentity,
 	captureManagedFileNoFollow,
 	captureManagedFileNoFollowBounded,
@@ -734,6 +735,27 @@ function parseFileIdHex(value: string): bigint | undefined {
 	return magnitude <= I64_ABS_MIN ? canonicalFileId(-magnitude) : undefined;
 }
 
+/** Decode a persisted device id, including base-version sign-extended Windows serials. */
+function parsePersistedDeviceId(value: unknown): bigint | undefined {
+	const parsed = parseFileId(value);
+	if (parsed === undefined) return undefined;
+	try {
+		return canonicalPersistedDeviceId(parsed, managedStoragePlatform());
+	} catch {
+		return undefined;
+	}
+}
+
+function parsePersistedDeviceIdHex(value: string): bigint | undefined {
+	const parsed = parseFileIdHex(value);
+	if (parsed === undefined) return undefined;
+	try {
+		return canonicalPersistedDeviceId(parsed, managedStoragePlatform());
+	} catch {
+		return undefined;
+	}
+}
+
 function asRecord(value: unknown): Record<string, unknown> | undefined {
 	return value !== null && typeof value === "object" && !Array.isArray(value)
 		? (value as Record<string, unknown>)
@@ -745,7 +767,7 @@ function legacyReplacementCleanupReceiptBinding(
 ): { dev: bigint; ino: bigint; encodedDev: string; encodedIno: string } | undefined {
 	const match = /^\.gjc-replace-cleanup-(-?(?:0|[1-9a-f][0-9a-f]*))-(-?(?:0|[1-9a-f][0-9a-f]*))\.json$/.exec(name);
 	if (!match?.[1] || !match[2]) return undefined;
-	const dev = parseFileIdHex(match[1]);
+	const dev = parsePersistedDeviceIdHex(match[1]);
 	const ino = parseFileIdHex(match[2]);
 	return dev !== undefined && ino !== undefined ? { dev, ino, encodedDev: match[1], encodedIno: match[2] } : undefined;
 }
@@ -753,7 +775,7 @@ function legacyReplacementCleanupReceiptBinding(
 function parseLegacyReplacementCleanupIdentity(value: unknown): LegacyReplacementCleanupIdentity | undefined {
 	const identity = asRecord(value);
 	if (!identity) return undefined;
-	const dev = parseFileId(identity.dev);
+	const dev = parsePersistedDeviceId(identity.dev);
 	const ino = parseFileId(identity.ino);
 	const nlink = parseCanonicalU64(identity.nlink);
 	const size = parseCanonicalU64(identity.size);
@@ -801,8 +823,8 @@ function replacementCleanupReceiptBinding(name: string): ReplacementReceiptBindi
 			name,
 		);
 	if (!match?.[1] || !match[2] || !match[3] || !match[4]) return undefined;
-	const predecessor = { dev: parseFileIdHex(match[1]), ino: parseFileIdHex(match[2]) };
-	const receipt = { dev: parseFileIdHex(match[3]), ino: parseFileIdHex(match[4]) };
+	const predecessor = { dev: parsePersistedDeviceIdHex(match[1]), ino: parseFileIdHex(match[2]) };
+	const receipt = { dev: parsePersistedDeviceIdHex(match[3]), ino: parseFileIdHex(match[4]) };
 	return predecessor.dev !== undefined &&
 		predecessor.ino !== undefined &&
 		receipt.dev !== undefined &&
@@ -814,7 +836,7 @@ function replacementCleanupReceiptBinding(name: string): ReplacementReceiptBindi
 function parseReplacementIdentity(value: unknown): ManagedFileSnapshot["identity"] | undefined {
 	const identity = asRecord(value);
 	if (!identity) return undefined;
-	const dev = parseFileId(identity.dev);
+	const dev = parsePersistedDeviceId(identity.dev);
 	const ino = parseFileId(identity.ino);
 	const nlink = parseCanonicalU64(identity.nlink);
 	const size = parseCanonicalU64(identity.size);
@@ -892,6 +914,22 @@ function replacementReceiptRetirementName(
 	predecessor: { dev: bigint; ino: bigint },
 ): string {
 	return `.gjc-receipt-remove-${canonicalDeviceId(receipt.dev).toString(16)}-${canonicalFileId(receipt.ino).toString(16)}-${canonicalDeviceId(predecessor.dev).toString(16)}-${canonicalFileId(predecessor.ino).toString(16)}`;
+}
+
+/** Base-version slot spelling for a persisted device id (sign-extended Windows i32 as u64). */
+function legacyPersistedDeviceId(dev: bigint): bigint {
+	if (managedStoragePlatform() === "win32" && dev >= 1n << 31n && dev < 1n << 32n)
+		return BigInt.asUintN(64, BigInt.asIntN(32, dev));
+	return canonicalFileId(dev);
+}
+
+function replacementReceiptRetirementNames(
+	receipt: { dev: bigint; ino: bigint },
+	predecessor: { dev: bigint; ino: bigint },
+): string[] {
+	const canonical = replacementReceiptRetirementName(receipt, predecessor);
+	const legacy = `.gjc-receipt-remove-${legacyPersistedDeviceId(receipt.dev).toString(16)}-${canonicalFileId(receipt.ino).toString(16)}-${legacyPersistedDeviceId(predecessor.dev).toString(16)}-${canonicalFileId(predecessor.ino).toString(16)}`;
+	return legacy === canonical ? [canonical] : [canonical, legacy];
 }
 
 function replacementReceiptPlaceholderRetirementName(
@@ -1005,7 +1043,10 @@ function pendingReceiptSlots(names: string[]): Map<string, ReplacementReceiptBin
 	for (const name of names) {
 		if (!name.startsWith(".gjc-replace-cleanup-")) continue;
 		const binding = replacementCleanupReceiptBinding(name);
-		if (binding) slots.set(replacementReceiptRetirementName(binding.receipt, binding.predecessor), binding.receipt);
+		if (binding) {
+			for (const slot of replacementReceiptRetirementNames(binding.receipt, binding.predecessor))
+				slots.set(slot, binding.receipt);
+		}
 	}
 	return slots;
 }
@@ -1251,7 +1292,12 @@ export function reapScrubbedProtocolRemnantsSync(
 			if (terminalRemnant && (named.nlink !== 1n || named.size !== 0n)) continue;
 			if (named.mtimeMs > cutoff) continue;
 			const bound = protectedSlots.get(name);
-			if (bound && canonicalFileId(named.dev) === bound.dev && canonicalFileId(named.ino) === bound.ino) continue;
+			if (
+				bound &&
+				canonicalDeviceId(named.dev, managedStoragePlatform()) === bound.dev &&
+				canonicalFileId(named.ino) === bound.ino
+			)
+				continue;
 			const sha256 = terminalRemnant ? EMPTY_FILE_SHA256 : hashReaperFileSync(pathname, named);
 			if (!sha256) continue;
 			if (!parentIdentity) {
@@ -1334,7 +1380,12 @@ export async function reapScrubbedProtocolRemnants(
 			if (terminalRemnant && (named.nlink !== 1n || named.size !== 0n)) continue;
 			if (named.mtimeMs > cutoff) continue;
 			const bound = protectedSlots.get(name);
-			if (bound && canonicalFileId(named.dev) === bound.dev && canonicalFileId(named.ino) === bound.ino) continue;
+			if (
+				bound &&
+				canonicalDeviceId(named.dev, managedStoragePlatform()) === bound.dev &&
+				canonicalFileId(named.ino) === bound.ino
+			)
+				continue;
 			const sha256 = terminalRemnant ? EMPTY_FILE_SHA256 : await hashReaperFile(pathname, named);
 			if (!sha256) continue;
 			if (!parentIdentity) {
@@ -2285,40 +2336,51 @@ export class ManagedSessionDescendantStore {
 		placeholderRemoved: boolean,
 		named: fs.BigIntStats | undefined,
 	): boolean {
-		if (admitted.dev !== binding.receipt.dev || admitted.nlink !== 1n) return false;
+		const platform = managedStoragePlatform();
+		const admittedDev = canonicalPersistedDeviceId(admitted.dev, platform);
+		if (admittedDev !== binding.receipt.dev || admitted.nlink !== 1n) return false;
 		if (admitted.ino !== binding.receipt.ino && !placeholderRemoved) return false;
 		if (
 			named &&
-			(!named.isFile() || named.nlink !== 1n || named.size !== 0n || canonicalDeviceId(named.dev) !== admitted.dev)
+			(!named.isFile() ||
+				named.nlink !== 1n ||
+				named.size !== 0n ||
+				canonicalPersistedDeviceId(named.dev, platform) !== admittedDev)
 		)
 			return false;
 
-		const slot = path.join(this.#baseDir, replacementReceiptRetirementName(binding.receipt, binding.predecessor));
-		let matched = false;
-		try {
-			const detached = captureManagedFileNoFollowBounded(
-				slot,
-				REPLACEMENT_CLEANUP_RECEIPT_MAX_BYTES,
-				(_size, descriptor) => {
-					matched = descriptor.dev === binding.receipt.dev && descriptor.ino === binding.receipt.ino;
-				},
-			);
-			return (
-				matched &&
-				(detached.identity.size === 0 || (!!read && sameReplacementIdentity(read.identity, detached.identity)))
-			);
-		} catch (error) {
-			// A concurrent scrub can itself interrupt the read of the slot.
-			if (!matched || !(error instanceof Error && error.message === "source_changed")) return false;
-			const scrubbed = fs.lstatSync(slot, { bigint: true, throwIfNoEntry: false });
-			return (
-				!!scrubbed?.isFile() &&
-				scrubbed.nlink === 1n &&
-				scrubbed.size === 0n &&
-				canonicalDeviceId(scrubbed.dev) === binding.receipt.dev &&
-				canonicalFileId(scrubbed.ino) === binding.receipt.ino
-			);
+		for (const slotName of replacementReceiptRetirementNames(binding.receipt, binding.predecessor)) {
+			const slot = path.join(this.#baseDir, slotName);
+			let matched = false;
+			try {
+				const detached = captureManagedFileNoFollowBounded(
+					slot,
+					REPLACEMENT_CLEANUP_RECEIPT_MAX_BYTES,
+					(_size, descriptor) => {
+						matched =
+							canonicalPersistedDeviceId(descriptor.dev, platform) === binding.receipt.dev &&
+							descriptor.ino === binding.receipt.ino;
+					},
+				);
+				return (
+					matched &&
+					(detached.identity.size === 0 || (!!read && sameReplacementIdentity(read.identity, detached.identity)))
+				);
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+				// A concurrent scrub can itself interrupt the read of the slot.
+				if (!matched || !(error instanceof Error && error.message === "source_changed")) return false;
+				const scrubbed = fs.lstatSync(slot, { bigint: true, throwIfNoEntry: false });
+				return (
+					!!scrubbed?.isFile() &&
+					scrubbed.nlink === 1n &&
+					scrubbed.size === 0n &&
+					canonicalPersistedDeviceId(scrubbed.dev, platform) === binding.receipt.dev &&
+					canonicalFileId(scrubbed.ino) === binding.receipt.ino
+				);
+			}
 		}
+		return false;
 	}
 
 	#captureReplacementCleanupReceipt(
@@ -2359,9 +2421,14 @@ export class ManagedSessionDescendantStore {
 		} catch (error) {
 			// Disappearance is already handled by the caller, without a fatal log.
 			if ((error as NodeJS.ErrnoException)?.code === "ENOENT") throw error;
+			const platform = managedStoragePlatform();
 			const changed = error instanceof Error && error.message === "source_changed";
 			const mayDefer =
-				changed && admitted?.dev === expected.dev && admitted.ino === expected.ino && admitted.nlink === 1n;
+				changed &&
+				admitted !== undefined &&
+				canonicalPersistedDeviceId(admitted.dev, platform) === expected.dev &&
+				admitted.ino === expected.ino &&
+				admitted.nlink === 1n;
 			let rootFailure: unknown;
 			try {
 				this.#assertBound();
@@ -2394,7 +2461,7 @@ export class ManagedSessionDescendantStore {
 				(disappeared ||
 					(named?.isFile() &&
 						!named.isSymbolicLink() &&
-						canonicalDeviceId(named.dev) === expected.dev &&
+						canonicalPersistedDeviceId(named.dev, managedStoragePlatform()) === expected.dev &&
 						canonicalFileId(named.ino) === expected.ino &&
 						named.nlink === 1n))
 			) {
@@ -2442,23 +2509,29 @@ export class ManagedSessionDescendantStore {
 		placeholder: ManagedFileSnapshot,
 	): boolean {
 		if (placeholder.bytes.byteLength !== 0) return false;
-		const detachedReceiptPath = path.join(
-			this.#baseDir,
-			replacementReceiptRetirementName(binding.receipt, binding.predecessor),
-		);
-		let detachedReceipt: ManagedFileSnapshot;
-		try {
-			detachedReceipt = this.#captureReplacementCleanupReceipt(
-				"detached_placeholder_receipt",
-				detachedReceiptPath,
-				binding,
-			);
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
-			throw error;
+		let detachedReceipt: ManagedFileSnapshot | undefined;
+		for (const slotName of replacementReceiptRetirementNames(binding.receipt, binding.predecessor)) {
+			const detachedReceiptPath = path.join(this.#baseDir, slotName);
+			let captured: ManagedFileSnapshot;
+			try {
+				captured = this.#captureReplacementCleanupReceipt(
+					"detached_placeholder_receipt",
+					detachedReceiptPath,
+					binding,
+				);
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+				throw error;
+			}
+			if (
+				canonicalPersistedDeviceId(captured.identity.dev, managedStoragePlatform()) !== binding.receipt.dev ||
+				captured.identity.ino !== binding.receipt.ino
+			)
+				return false;
+			detachedReceipt = captured;
+			break;
 		}
-		if (detachedReceipt.identity.dev !== binding.receipt.dev || detachedReceipt.identity.ino !== binding.receipt.ino)
-			return false;
+		if (!detachedReceipt) return false;
 		// A peer can still be between exchange, scrub and placeholder removal.
 		// Once scrubbed, use the existing remnant grace period for the empty pair.
 		if (
@@ -2503,7 +2576,7 @@ export class ManagedSessionDescendantStore {
 		const parsed = parseReplacementCleanupReceipt(receipt.bytes);
 		const predecessor = parsed ? parseReplacementIdentity(parsed.predecessor) : undefined;
 		if (
-			receipt.identity.dev === binding.receipt.dev ||
+			canonicalPersistedDeviceId(receipt.identity.dev, managedStoragePlatform()) === binding.receipt.dev ||
 			receipt.identity.ino !== binding.receipt.ino ||
 			!parsed ||
 			!predecessor ||
@@ -2656,7 +2729,10 @@ export class ManagedSessionDescendantStore {
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
 			throw error;
 		}
-		if (receipt.identity.dev !== binding.receipt.dev || receipt.identity.ino !== binding.receipt.ino) {
+		if (
+			canonicalPersistedDeviceId(receipt.identity.dev, managedStoragePlatform()) !== binding.receipt.dev ||
+			receipt.identity.ino !== binding.receipt.ino
+		) {
 			if (this.#recoverRenumberedReplacementCleanupReceipt(receiptPath, binding, receipt)) return;
 			if (this.#recoverReplacementCleanupPlaceholder(receiptPath, binding, receipt)) return;
 			throw new Error("managed_replace_cleanup_receipt_invalid");
@@ -2817,7 +2893,10 @@ export class ManagedSessionDescendantStore {
 			path.dirname(path.resolve(parsed.destination)) !== this.#baseDir
 		)
 			throw changed ?? new Error("managed_replace_cleanup_receipt_invalid");
-		if (binding && binding.receipt.dev !== pending.identity.dev) {
+		if (
+			binding &&
+			binding.receipt.dev !== canonicalPersistedDeviceId(pending.identity.dev, managedStoragePlatform())
+		) {
 			if (
 				!changed &&
 				pending.bytes.length === pending.identity.size &&
@@ -4101,7 +4180,11 @@ export class ManagedSessionDescendantStore {
 					path.join(this.#baseDir, entry.name),
 					REPLACEMENT_CLEANUP_RECEIPT_MAX_BYTES,
 				);
-				if (receipt.identity.dev !== binding.receipt.dev || receipt.identity.ino !== binding.receipt.ino) continue;
+				if (
+					canonicalPersistedDeviceId(receipt.identity.dev, managedStoragePlatform()) !== binding.receipt.dev ||
+					receipt.identity.ino !== binding.receipt.ino
+				)
+					continue;
 				const parsed = parseReplacementCleanupReceipt(receipt.bytes);
 				if (
 					!parsed ||
@@ -4123,7 +4206,7 @@ export class ManagedSessionDescendantStore {
 					predecessor.ino !== binding.predecessor.ino ||
 					!successor ||
 					successor.nlink !== 1n ||
-					successor.dev !== canonicalFileId(named.dev) ||
+					successor.dev !== canonicalDeviceId(named.dev, managedStoragePlatform()) ||
 					successor.ino !== canonicalFileId(named.ino) ||
 					successor.size !== recordBytes ||
 					successor.mtimeNs !== named.mtimeNs

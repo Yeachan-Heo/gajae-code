@@ -2646,6 +2646,104 @@ describe("replacement cleanup receipt reconcile TOCTOU resilience", () => {
 			slot: receiptQuarantine(receiptIdentity, predecessor),
 		};
 	};
+	const installHighBitWindowsDeviceMocks = () => {
+		const serial = 0x80000001n;
+		const signedSerial = BigInt.asIntN(32, serial);
+		const legacySerial = BigInt.asUintN(64, signedSerial);
+		const platform = ManagedSessionScopeTestHooks.platform;
+		const rawLstat = fs.lstatSync.bind(fs);
+		const rawFstat = fs.fstatSync.bind(fs);
+		const rawOpen = fs.openSync.bind(fs);
+		const descriptors = new Map<number, string>();
+		const tracked = (target: unknown): boolean =>
+			/^(?:\.gjc-replace-(?:cleanup|receipt-pending)-|\.gjc-receipt-remove-)/.test(path.basename(String(target)));
+		const tagged = (stat: fs.BigIntStats): fs.BigIntStats =>
+			Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { dev: serial }) as fs.BigIntStats;
+		vi.spyOn(fs, "openSync").mockImplementation(((target: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
+			const descriptor = rawOpen(target, flags, mode);
+			descriptors.set(descriptor, path.resolve(String(target)));
+			return descriptor;
+		}) as typeof fs.openSync);
+		vi.spyOn(fs, "lstatSync").mockImplementation(((target: fs.PathLike, options?: fs.StatSyncOptions) => {
+			const stat = rawLstat(target, options) as fs.BigIntStats;
+			return typeof stat.dev === "bigint" && tracked(target) ? tagged(stat) : stat;
+		}) as typeof fs.lstatSync);
+		vi.spyOn(fs, "fstatSync").mockImplementation(((descriptor: number, options?: fs.StatSyncOptions) => {
+			const stat = rawFstat(descriptor, options) as fs.BigIntStats;
+			return typeof stat.dev === "bigint" && tracked(descriptors.get(descriptor) ?? "") ? tagged(stat) : stat;
+		}) as typeof fs.fstatSync);
+		ManagedSessionScopeTestHooks.platform = "win32";
+		return {
+			serial,
+			signedSerial,
+			legacySerial,
+			legacyHex: legacySerial.toString(16),
+			restorePlatform: () => {
+				ManagedSessionScopeTestHooks.platform = platform;
+			},
+		};
+	};
+	const currentProcessPublisher = (attemptId: string) => {
+		const observed = observeProcessIncarnation(process.pid);
+		if (observed.status !== "present") throw new Error("Test process identity unavailable");
+		return {
+			attemptId,
+			ownerId: randomUUID(),
+			pid: process.pid,
+			incarnation: observed.incarnation,
+			host: os.hostname(),
+		};
+	};
+	const deadProcessPublisher = (attemptId: string) => {
+		const observed = observeProcessIncarnation(process.pid);
+		if (observed.status !== "present") throw new Error("Test process identity unavailable");
+		return {
+			attemptId,
+			ownerId: randomUUID(),
+			pid: process.pid,
+			incarnation: observed.incarnation.replace(/\d+$/, digits => String(BigInt(digits) + 1n)),
+			host: os.hostname(),
+		};
+	};
+	const publishBaseHighBitCleanupReceipt = (
+		mocks: ReturnType<typeof installHighBitWindowsDeviceMocks>,
+		publisher: (attemptId: string) => unknown,
+	) => {
+		const destination = path.join(root, "session.jsonl");
+		const predecessorPath = path.join(root, "predecessor");
+		fs.writeFileSync(destination, "successor\n");
+		fs.writeFileSync(predecessorPath, "predecessor\n");
+		const predecessor = { ...snapshot(predecessorPath), dev: mocks.legacySerial.toString() };
+		const successor = { ...snapshot(destination), dev: mocks.legacySerial.toString() };
+		const attemptId = randomUUID();
+		const pending = path.join(root, `.gjc-replace-receipt-pending-${randomUUID()}.json`);
+		fs.writeFileSync(
+			pending,
+			JSON.stringify({
+				version: 3,
+				staging: path.join(root, `.session.jsonl.${attemptId}.replacement`),
+				destination,
+				predecessor,
+				successor,
+				publisher: publisher(attemptId),
+			}),
+		);
+		const receiptIno = fs.lstatSync(pending, { bigint: true }).ino;
+		const predecessorInoHex = BigInt(predecessor.ino).toString(16);
+		const receiptInoHex = receiptIno.toString(16);
+		const receipt = path.join(
+			root,
+			`.gjc-replace-cleanup-${mocks.legacyHex}-${predecessorInoHex}-receipt-${mocks.legacyHex}-${receiptInoHex}.json`,
+		);
+		fs.renameSync(pending, receipt);
+		return {
+			receipt,
+			receiptIno,
+			receiptInoHex,
+			predecessorInoHex,
+			bytes: fs.readFileSync(receipt),
+		};
+	};
 	const invalidRequest = () =>
 		({
 			ok: false,
@@ -3149,6 +3247,138 @@ describe("replacement cleanup receipt reconcile TOCTOU resilience", () => {
 			}
 		});
 	}
+
+	it("defers a live publisher's base-format high-bit Windows receipt without rejecting it", () => {
+		const mocks = installHighBitWindowsDeviceMocks();
+		try {
+			const { receipt, bytes } = publishBaseHighBitCleanupReceipt(mocks, currentProcessPublisher);
+			const ino = fs.lstatSync(receipt, { bigint: true }).ino;
+
+			replay("base-highbit-live");
+
+			expect(fs.existsSync(path.join(root, "base-highbit-live"))).toBe(true);
+			expect(fs.lstatSync(receipt, { bigint: true }).ino).toBe(ino);
+			expect(fs.readFileSync(receipt).equals(bytes)).toBe(true);
+		} finally {
+			mocks.restorePlatform();
+		}
+	});
+
+	it("quarantines a dead publisher's base-format high-bit Windows receipt", () => {
+		const mocks = installHighBitWindowsDeviceMocks();
+		try {
+			const { receipt, receiptIno, receiptInoHex, predecessorInoHex, bytes } = publishBaseHighBitCleanupReceipt(
+				mocks,
+				deadProcessPublisher,
+			);
+			const realExactUnlink = native.exactUnlink;
+			let expectedIdentity: Parameters<typeof native.exactUnlink>[1] | undefined;
+			vi.spyOn(native, "exactUnlink").mockImplementation((pathname, expected) => {
+				if (pathname !== receipt) return realExactUnlink(pathname, expected);
+				expectedIdentity = expected;
+				const detachedPath = path.join(root, expected.quarantineName!);
+				fs.renameSync(pathname, detachedPath);
+				return { ok: true, detachedPath };
+			});
+
+			replay("base-highbit-dead");
+
+			expect(fs.existsSync(path.join(root, "base-highbit-dead"))).toBe(true);
+			expect(fs.existsSync(receipt)).toBe(false);
+			const slotName = `.gjc-receipt-remove-${mocks.serial.toString(16)}-${receiptInoHex}-${mocks.serial.toString(16)}-${predecessorInoHex}`;
+			expect(expectedIdentity).toMatchObject({
+				dev: mocks.serial,
+				ino: receiptIno,
+				detachOnly: true,
+				quarantineName: slotName,
+			});
+			expect(fs.readFileSync(path.join(root, slotName)).equals(bytes)).toBe(true);
+		} finally {
+			mocks.restorePlatform();
+		}
+	});
+
+	it("reconciles a base-format high-bit Windows pending receipt through filename and JSON identity binding", () => {
+		const mocks = installHighBitWindowsDeviceMocks();
+		try {
+			const destination = path.join(root, "session.jsonl");
+			const predecessorPath = path.join(root, "predecessor");
+			fs.writeFileSync(destination, "successor\n");
+			fs.writeFileSync(predecessorPath, "predecessor\n");
+			const predecessor = { ...snapshot(predecessorPath), dev: mocks.legacySerial.toString() };
+			const successor = { ...snapshot(destination), dev: mocks.legacySerial.toString() };
+			const temp = path.join(root, `.gjc-replace-receipt-pending-${randomUUID()}.json`);
+			fs.writeFileSync(
+				temp,
+				JSON.stringify({
+					version: 3,
+					staging: path.join(root, ".session.replacement"),
+					destination,
+					predecessor,
+					successor,
+				}),
+			);
+			const pendingIno = fs.lstatSync(temp, { bigint: true }).ino;
+			const predecessorInoHex = BigInt(predecessor.ino).toString(16);
+			const pendingInoHex = pendingIno.toString(16);
+			const pendingPath = path.join(
+				root,
+				`.gjc-replace-receipt-pending-${mocks.legacyHex}-${predecessorInoHex}-receipt-${mocks.legacyHex}-${pendingInoHex}.json`,
+			);
+			fs.renameSync(temp, pendingPath);
+			const expectedReceipt = path.join(
+				root,
+				`.gjc-replace-cleanup-${mocks.serial.toString(16)}-${predecessorInoHex}-receipt-${mocks.serial.toString(16)}-${pendingInoHex}.json`,
+			);
+			const realRenameNoReplacePath = native.renameNoReplacePath;
+			let publishedTo: string | undefined;
+			vi.spyOn(native, "renameNoReplacePath").mockImplementation((source, target) => {
+				if (source === pendingPath) publishedTo = target;
+				return realRenameNoReplacePath(source, target);
+			});
+
+			replay("base-highbit-pending");
+
+			expect(fs.existsSync(path.join(root, "base-highbit-pending"))).toBe(true);
+			expect(fs.existsSync(pendingPath)).toBe(false);
+			expect(publishedTo).toBe(expectedReceipt);
+		} finally {
+			mocks.restorePlatform();
+		}
+	});
+
+	it("preserves an aged legacy-spelled retirement slot bound to a base-format high-bit receipt", () => {
+		const mocks = installHighBitWindowsDeviceMocks();
+		try {
+			const pending = path.join(root, `.gjc-replace-receipt-pending-${randomUUID()}.json`);
+			fs.writeFileSync(pending, "receipt\n");
+			const receiptIno = fs.lstatSync(pending, { bigint: true }).ino;
+			const predecessorIno = 0x2222n;
+			const receiptInoHex = receiptIno.toString(16);
+			const predecessorInoHex = predecessorIno.toString(16);
+			const slotName = `.gjc-receipt-remove-${mocks.legacyHex}-${receiptInoHex}-${mocks.legacyHex}-${predecessorInoHex}`;
+			const slot = path.join(root, slotName);
+			fs.renameSync(pending, slot);
+			fs.truncateSync(slot, 0);
+			fs.utimesSync(slot, 1, 2);
+			fs.writeFileSync(
+				path.join(
+					root,
+					`.gjc-replace-cleanup-${mocks.legacyHex}-${predecessorInoHex}-receipt-${mocks.legacyHex}-${receiptInoHex}.json`,
+				),
+				"",
+			);
+			const before = fs.lstatSync(slot, { bigint: true });
+
+			const result = reapScrubbedProtocolRemnantsSync(root);
+
+			expect(result).toEqual({ reaped: 0, failures: 0 });
+			expect(fs.lstatSync(slot, { bigint: true }).ino).toBe(before.ino);
+			fs.unlinkSync(slot);
+		} finally {
+			mocks.restorePlatform();
+		}
+	});
 
 	for (const change of [
 		"promotion",
