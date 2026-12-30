@@ -35,6 +35,7 @@ function discoveryWithRuntime(runtime: string | undefined): BrokerDiscovery {
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
 		exitReceipts: 1,
+		acpParentEnrollment: 1,
 		subsessions: 1,
 		sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 		runtime,
