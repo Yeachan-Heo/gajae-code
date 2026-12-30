@@ -46,6 +46,9 @@ test("host packaging preserves both canonical worker inventories, signing, and c
 	const builds = commands.filter(command => command[1] === "build");
 	expect(builds).toHaveLength(2);
 	for (const [index, command] of builds.entries()) {
+		expect(command.filter(arg => arg.includes("GJC_BUILD_CHANNEL="))).toEqual([
+			'process.env.GJC_BUILD_CHANNEL="release"',
+		]);
 		const firstEntrypoint = command.findIndex(arg => arg.startsWith("./packages/"));
 		expect(firstEntrypoint).toBeGreaterThan(0);
 		expect(command.slice(firstEntrypoint, command.indexOf("--outfile"))).toEqual(

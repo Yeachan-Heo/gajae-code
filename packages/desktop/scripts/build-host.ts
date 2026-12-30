@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { signMacOSBinary } from "../../../scripts/macos-code-signing";
-import { buildCompileArgs, devDefineFlags, releaseEntrypoints } from "../../coding-agent/scripts/compile-args";
+import { buildCompileArgs, releaseDefineFlags, releaseEntrypoints } from "../../coding-agent/scripts/compile-args";
 
 const root = path.resolve(import.meta.dir, "../../..");
 const binaries = path.resolve(import.meta.dir, "../src-tauri/binaries");
@@ -36,7 +36,9 @@ export async function buildHost(
 				entrypoints: binary.entrypoints,
 				outfile: output,
 				target: "bun-darwin-arm64",
-				defines: devDefineFlags,
+				// These binaries ship inside the packaged app; local development runs the
+				// host from source through `tauri dev` instead of these compiled outputs.
+				defines: releaseDefineFlags,
 			});
 			await runCommand([process.execPath, ...args.slice(1)], { ...Bun.env, BUN_NO_CODESIGN_MACHO_BINARY: "1" });
 			await signMacOSBinary(output, runCommand);
