@@ -2693,4 +2693,251 @@ describe("owner-aware disk session retirement", () => {
 		if (!published.ok) expect(String(published.error)).toContain("artifact_directory_changed");
 		expect(journalRecords(fixture.scope.directoryPath)).toEqual([]);
 	});
+
+	it.each([
+		5, 90,
+	] as const)("journal reserved: protects a planned v2 artifact quarantine from a locator-less v5 transcript named for it (%s-day transcript)", async age => {
+		const fixture = makeFixture();
+		const directory = path.dirname(fixture.transcriptPath);
+		const originalArtifacts = fixture.transcriptPath.slice(0, -".jsonl".length);
+		fs.mkdirSync(originalArtifacts, { mode: 0o700 });
+		const originalLog = path.join(originalArtifacts, "3.bash.log");
+		const originalMarker = path.join(originalArtifacts, ".artifact-id-9");
+		await Bun.write(originalLog, "quarantined output", { mode: 0o600 });
+		await Bun.write(originalMarker, "", { mode: 0o600 });
+		await backdate(originalLog, 90);
+		await backdate(originalMarker, 90);
+		const quarantineName = `.gjc-delete-gc-${crypto.randomUUID()}-artifacts`;
+		const target = bindManagedGcSessionRetirementTarget(fixture.scope, fixture.transcriptPath);
+		const context = taskArtifactOwnerStorageContextForScope(fixture.scope);
+		const evidence = captureTaskArtifactOwnerDeletionEvidence(context, fixture.sessionId, fixture.locator);
+		if (!evidence) throw new Error("fixture_owner_evidence_missing");
+		const prepared = await publishManagedGcSessionRetirementReceipt(fixture.scope, {
+			...target,
+			state: "prepared",
+			artifactPlan: captureGcArtifactPlan(fixture.transcriptPath, quarantineName),
+			taskArtifactOwnerDeletionEvidence: evidence,
+		});
+		expect(prepared.state).toBe("prepared");
+		const quarantinePath = path.join(directory, quarantineName);
+		fs.renameSync(originalArtifacts, quarantinePath);
+		const log = path.join(quarantinePath, "3.bash.log");
+		const marker = path.join(quarantinePath, ".artifact-id-9");
+		const quarantineTranscript = path.join(directory, `${quarantineName}.jsonl`);
+		fs.writeFileSync(
+			quarantineTranscript,
+			`${JSON.stringify({ type: "session", id: quarantineName, cwd: fixture.cwd, version: 5 })}\n`,
+			{ mode: 0o600 },
+		);
+		await backdate(quarantineTranscript, age);
+		await backdate(fixture.transcriptPath, 5);
+		writeSession(fixture.scope, "newest-session", fixture.cwd);
+		const journal = journalRecords(directory);
+		expect(journal.map(entry => entry.record.state)).toEqual(["prepared"]);
+		const preparedTranscript = fs.readFileSync(fixture.transcriptPath);
+		const quarantineTree = snapshotTree(quarantinePath);
+		const quarantineBytes = fs.readFileSync(quarantineTranscript);
+		const owner = snapshotTree(fixture.ownerPath);
+		const scopeBefore = snapshotTree(directory);
+		for (const prune of [false, true]) {
+			const report = await runGc(fixture, prune);
+			const transcriptRecord = report.surfaces.sessions.records.find(item => item.path === quarantineTranscript);
+			expect(transcriptRecord?.action).toBe("keep");
+			if (age === 90) expect(transcriptRecord?.reason).toContain("retirement_journal_protected");
+			const logRecord = report.surfaces.artifacts.records.find(item => item.path === log);
+			expect(logRecord).toMatchObject({ action: "keep", reason: "retirement_journal_protected" });
+			expect(fs.existsSync(marker)).toBe(true);
+			expect(fs.readFileSync(quarantineTranscript)).toEqual(quarantineBytes);
+			expect(fs.readFileSync(fixture.transcriptPath)).toEqual(preparedTranscript);
+			expect(snapshotTree(quarantinePath)).toEqual(quarantineTree);
+			expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
+			expect(snapshotTree(directory)).toEqual(scopeBefore);
+			expect(journalRecords(directory)).toEqual(journal);
+		}
+	});
+
+	it("journal reserved: preserves a prepared scope renamed with .old, its 5-day session log, and an expired locator-less replacement", async () => {
+		const fixture = makeFixture();
+		const originalSibling = fixture.transcriptPath.slice(0, -".jsonl".length);
+		fs.mkdirSync(originalSibling, { mode: 0o700 });
+		const originalLog = path.join(originalSibling, "3.bash.log");
+		const originalMarker = path.join(originalSibling, ".artifact-id-9");
+		await Bun.write(originalLog, "prepared output", { mode: 0o600 });
+		await Bun.write(originalMarker, "", { mode: 0o600 });
+		await backdate(originalLog, 90);
+		await backdate(originalMarker, 90);
+		await publishPrepared(fixture, 2);
+		await backdate(fixture.transcriptPath, 5);
+		const expiredTranscript = writeSession(
+			fixture.scope,
+			`locatorless-expired-${crypto.randomUUID()}`,
+			fixture.cwd,
+			undefined,
+			5,
+		);
+		const expiredSibling = expiredTranscript.slice(0, -".jsonl".length);
+		fs.mkdirSync(expiredSibling, { mode: 0o700 });
+		const expiredLog = path.join(expiredSibling, "3.bash.log");
+		const expiredMarker = path.join(expiredSibling, ".artifact-id-9");
+		await Bun.write(expiredLog, "expired locatorless output", { mode: 0o600 });
+		await Bun.write(expiredMarker, "", { mode: 0o600 });
+		await backdate(expiredLog, 90);
+		await backdate(expiredMarker, 90);
+		await backdate(expiredTranscript, 90);
+		writeSession(fixture.scope, "newest-session", fixture.cwd);
+		const scopePath = fixture.scope.directoryPath;
+		const renamedScopePath = path.join(fixture.sessionsRoot, `${path.basename(scopePath)}.old`);
+		fs.renameSync(scopePath, renamedScopePath);
+		const renamedPreparedTranscript = path.join(renamedScopePath, path.basename(fixture.transcriptPath));
+		const renamedPreparedSibling = path.join(renamedScopePath, path.basename(originalSibling));
+		const renamedPreparedLog = path.join(renamedPreparedSibling, "3.bash.log");
+		const renamedExpiredTranscript = path.join(renamedScopePath, path.basename(expiredTranscript));
+		const renamedExpiredSibling = path.join(renamedScopePath, path.basename(expiredSibling));
+		const renamedExpiredLog = path.join(renamedExpiredSibling, "3.bash.log");
+		const journal = journalRecords(renamedScopePath);
+		expect(journal.map(entry => entry.record.state)).toEqual(["prepared"]);
+		const preparedTranscriptBytes = fs.readFileSync(renamedPreparedTranscript);
+		const preparedLogBytes = fs.readFileSync(renamedPreparedLog);
+		const expiredTranscriptBytes = fs.readFileSync(renamedExpiredTranscript);
+		const expiredLogBytes = fs.readFileSync(renamedExpiredLog);
+		const owner = snapshotTree(fixture.ownerPath);
+		const scopeBefore = snapshotTree(renamedScopePath);
+		for (const prune of [false, true]) {
+			const report = await runGc(fixture, prune);
+			const preparedRecord = report.surfaces.sessions.records.find(item => item.path === renamedPreparedTranscript);
+			expect(preparedRecord?.action).toBe("keep");
+			const preparedLogRecord = report.surfaces.artifacts.records.find(item => item.path === renamedPreparedLog);
+			expect(preparedLogRecord).toMatchObject({ action: "keep", reason: "retirement_journal_protected" });
+			const expiredRecord = report.surfaces.sessions.records.find(item => item.path === renamedExpiredTranscript);
+			expect(expiredRecord).toMatchObject({
+				action: "keep",
+				reason: expect.stringContaining("retirement_journal_protected"),
+			});
+			const expiredLogRecord = report.surfaces.artifacts.records.find(item => item.path === renamedExpiredLog);
+			expect(expiredLogRecord).toMatchObject({ action: "keep", reason: "retirement_journal_protected" });
+			expect(fs.readFileSync(renamedPreparedTranscript)).toEqual(preparedTranscriptBytes);
+			expect(fs.readFileSync(renamedPreparedLog)).toEqual(preparedLogBytes);
+			expect(fs.readFileSync(renamedExpiredTranscript)).toEqual(expiredTranscriptBytes);
+			expect(fs.readFileSync(renamedExpiredLog)).toEqual(expiredLogBytes);
+			expect(fs.existsSync(path.join(renamedPreparedSibling, ".artifact-id-9"))).toBe(true);
+			expect(fs.existsSync(path.join(renamedExpiredSibling, ".artifact-id-9"))).toBe(true);
+			expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
+			expect(snapshotTree(renamedScopePath)).toEqual(scopeBefore);
+			expect(journalRecords(renamedScopePath)).toEqual(journal);
+		}
+	});
+
+	it.each([
+		5, 90,
+	] as const)("journal reserved: keeps a renamed v2 sibling and its log when the transcript is replaced by a same-session locator-less v5 inode (%s-day replacement)", async age => {
+		const fixture = makeFixture();
+		const directory = path.dirname(fixture.transcriptPath);
+		const originalSibling = fixture.transcriptPath.slice(0, -".jsonl".length);
+		fs.mkdirSync(originalSibling, { mode: 0o700 });
+		const originalLog = path.join(originalSibling, "3.bash.log");
+		const originalMarker = path.join(originalSibling, ".artifact-id-9");
+		await Bun.write(originalLog, "prepared output", { mode: 0o600 });
+		await Bun.write(originalMarker, "", { mode: 0o600 });
+		await backdate(originalLog, 90);
+		await backdate(originalMarker, 90);
+		await publishPrepared(fixture, 2);
+		const transcriptStat = fs.lstatSync(fixture.transcriptPath, { bigint: true });
+		const siblingStat = fs.lstatSync(originalSibling, { bigint: true });
+		const stem = path.basename(fixture.transcriptPath, ".jsonl");
+		const renamedStem = `${stem}.journal-reserved-renamed`;
+		const renamedTranscript = path.join(directory, `${renamedStem}.jsonl`);
+		const renamedSibling = path.join(directory, renamedStem);
+		fs.renameSync(fixture.transcriptPath, renamedTranscript);
+		fs.renameSync(originalSibling, renamedSibling);
+		const stagedReplacement = path.join(directory, `${renamedStem}.replacement.jsonl`);
+		fs.writeFileSync(
+			stagedReplacement,
+			`${JSON.stringify({ type: "session", id: fixture.sessionId, cwd: fixture.cwd, version: 5 })}\n`,
+			{ mode: 0o600 },
+		);
+		fs.unlinkSync(renamedTranscript);
+		fs.renameSync(stagedReplacement, renamedTranscript);
+		const replacementStat = fs.lstatSync(renamedTranscript, { bigint: true });
+		const renamedSiblingStat = fs.lstatSync(renamedSibling, { bigint: true });
+		expect(replacementStat.ino).not.toBe(transcriptStat.ino);
+		expect(renamedSiblingStat.ino).toBe(siblingStat.ino);
+		expect(renamedSiblingStat.dev).toBe(siblingStat.dev);
+		expect(fs.existsSync(fixture.transcriptPath)).toBe(false);
+		expect(fs.existsSync(originalSibling)).toBe(false);
+		const header = JSON.parse(fs.readFileSync(renamedTranscript, "utf8").split("\n")[0]!) as Record<string, unknown>;
+		expect(header).toMatchObject({ type: "session", id: fixture.sessionId, cwd: fixture.cwd, version: 5 });
+		expect(header.taskArtifactOwner).toBeUndefined();
+		await backdate(renamedTranscript, age);
+		writeSession(fixture.scope, "newest-session", fixture.cwd);
+		const renamedLog = path.join(renamedSibling, "3.bash.log");
+		const renamedMarker = path.join(renamedSibling, ".artifact-id-9");
+		expect(new ManagedGcArtifactJournal().isProtected(fixture.scope, renamedTranscript)).toBe(true);
+		const legacyControl = path.join(fixture.sessionsRoot, "legacy-control");
+		const legacyExpired = path.join(fixture.sessionsRoot, "legacy-expired");
+		fs.mkdirSync(legacyControl, { mode: 0o700 });
+		fs.mkdirSync(legacyExpired, { mode: 0o700 });
+		const legacyFreeTranscript = path.join(legacyControl, "free.jsonl");
+		const legacyFreeSibling = path.join(legacyControl, "free");
+		fs.mkdirSync(legacyFreeSibling, { mode: 0o700 });
+		const legacyFreeLog = path.join(legacyFreeSibling, "3.bash.log");
+		fs.writeFileSync(
+			legacyFreeTranscript,
+			`${JSON.stringify({ type: "session", id: "free", cwd: fixture.cwd, version: 3 })}\n`,
+			{ mode: 0o600 },
+		);
+		fs.writeFileSync(legacyFreeLog, "unreferenced old output", { mode: 0o600 });
+		// A claimless highest payload is itself allocator evidence, not garbage.
+		fs.writeFileSync(path.join(legacyFreeSibling, ".artifact-id-9"), "", { mode: 0o600 });
+		await backdate(legacyFreeTranscript, 5);
+		await backdate(legacyFreeLog, 90);
+		fs.writeFileSync(
+			path.join(legacyControl, "newest.jsonl"),
+			`${JSON.stringify({ type: "session", id: "newest-control", cwd: fixture.cwd, version: 3 })}\n`,
+			{ mode: 0o600 },
+		);
+		const legacyExpiredTranscript = path.join(legacyExpired, "expired.jsonl");
+		fs.writeFileSync(
+			legacyExpiredTranscript,
+			`${JSON.stringify({ type: "session", id: "expired", cwd: fixture.cwd, version: 3 })}\n`,
+			{ mode: 0o600 },
+		);
+		await backdate(legacyExpiredTranscript, 90);
+		fs.writeFileSync(
+			path.join(legacyExpired, "newest.jsonl"),
+			`${JSON.stringify({ type: "session", id: "newest-expired", cwd: fixture.cwd, version: 3 })}\n`,
+			{ mode: 0o600 },
+		);
+		const journal = journalRecords(directory);
+		expect(journal.map(entry => entry.record.state)).toEqual(["prepared"]);
+		const transcriptBytes = fs.readFileSync(renamedTranscript);
+		const logBytes = fs.readFileSync(renamedLog);
+		const owner = snapshotTree(fixture.ownerPath);
+		const scopeBefore = snapshotTree(directory);
+		for (const prune of [false, true]) {
+			const report = await runGc(fixture, prune);
+			const replacementRecord = report.surfaces.sessions.records.find(item => item.path === renamedTranscript);
+			expect(replacementRecord?.action).toBe("keep");
+			if (age === 90) expect(replacementRecord?.reason).toContain("retirement_journal_protected");
+			const logRecord = report.surfaces.artifacts.records.find(item => item.path === renamedLog);
+			expect(logRecord).toMatchObject({ action: "keep", reason: "retirement_journal_protected" });
+			expect(fs.readFileSync(renamedTranscript)).toEqual(transcriptBytes);
+			expect(fs.readFileSync(renamedLog)).toEqual(logBytes);
+			expect(fs.existsSync(renamedMarker)).toBe(true);
+			expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
+			expect(snapshotTree(directory)).toEqual(scopeBefore);
+			expect(journalRecords(directory)).toEqual(journal);
+			const expiredControlRecord = report.surfaces.sessions.records.find(
+				item => item.path === legacyExpiredTranscript,
+			);
+			if (prune) expect(expiredControlRecord?.action).toBe("reclaimed");
+			else expect(expiredControlRecord?.action).not.toBe("reclaimed");
+			expect(fs.existsSync(legacyExpiredTranscript)).toBe(!prune);
+			const freeLogRecord = report.surfaces.artifacts.records.find(item => item.path === legacyFreeLog);
+			if (prune) expect(freeLogRecord?.action).toBe("reclaimed");
+			else expect(freeLogRecord?.action).not.toBe("reclaimed");
+			expect(fs.existsSync(legacyFreeLog)).toBe(!prune);
+			expect(fs.existsSync(path.join(legacyControl, "newest.jsonl"))).toBe(true);
+			expect(fs.existsSync(path.join(legacyExpired, "newest.jsonl"))).toBe(true);
+		}
+	});
 });

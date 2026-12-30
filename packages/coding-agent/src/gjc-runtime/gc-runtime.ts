@@ -32,7 +32,12 @@ import { getDefault } from "../config/settings-schema";
 import { listHarnessRootRegistriesForGc } from "../harness-control-plane/storage";
 import { SessionIndex } from "../sdk/broker/session-index";
 import { UnsupportedStateVersionError } from "../sdk/broker/state-version";
-import { type ManagedScope, resolveManagedScope } from "../sdk/session-readonly/scope";
+import {
+	MANAGED_INTERNAL_DIRECTORY,
+	MANAGED_SESSION_BINDING_FILE,
+	type ManagedScope,
+	resolveManagedScope,
+} from "../sdk/session-readonly/scope";
 import type { SessionStorageSnapshot } from "../sdk/session-readonly/storage";
 import { artifactFileId } from "../session/artifact-filename";
 import {
@@ -1236,7 +1241,7 @@ async function walkGcDiskTranscripts(input: {
 	surface: GcDiskSurface;
 	evidence: GcDiskEvidence;
 	errors: GcDiskError[];
-	visit: (transcriptPath: string, directory: string, stat: Stats) => Promise<void> | void;
+	visit: (transcriptPath: string, directory: string, stat: Stats, unverifiedScope: boolean) => Promise<void> | void;
 }): Promise<void> {
 	const { sessionsRoot, surface, evidence, errors, visit } = input;
 	let projectDirs: Dirent[];
@@ -1261,6 +1266,13 @@ async function walkGcDiskTranscripts(input: {
 			markGcDiskEvidenceIncomplete(evidence, "session_project_dir_unreadable");
 			continue;
 		}
+		// A renamed managed scope must not silently become a legacy directory.
+		const unverifiedScope =
+			!/^v2-[a-z2-7]{52}$/u.test(path.basename(directory)) &&
+			files.some(entry => {
+				const name = entry.name.toLowerCase();
+				return name === MANAGED_INTERNAL_DIRECTORY || name === MANAGED_SESSION_BINDING_FILE;
+			});
 		for (const file of files) {
 			if (!file.name.endsWith(".jsonl") || !file.isFile() || file.isSymbolicLink()) continue;
 			const transcriptPath = path.join(directory, file.name);
@@ -1272,7 +1284,7 @@ async function walkGcDiskTranscripts(input: {
 				markGcDiskEvidenceIncomplete(evidence, "transcript_unstattable");
 				continue;
 			}
-			await visit(transcriptPath, directory, stat);
+			await visit(transcriptPath, directory, stat, unverifiedScope);
 		}
 	}
 }
@@ -1285,8 +1297,19 @@ async function discoverGcDiskTranscripts(sessionsRoot: string, errors: GcDiskErr
 		surface: "sessions",
 		evidence,
 		errors,
-		visit: async (transcriptPath, directory, stat) => {
+		visit: async (transcriptPath, directory, stat, unverifiedScope) => {
 			const fence = new LegacyArtifactGcFence();
+			const sibling = path.basename(transcriptPath, ".jsonl").toLowerCase();
+			if (
+				unverifiedScope ||
+				sibling.startsWith(".gjc-delete-") ||
+				sibling === MANAGED_INTERNAL_DIRECTORY ||
+				sibling === MANAGED_SESSION_BINDING_FILE ||
+				sibling === "." ||
+				sibling === ".." ||
+				!sibling
+			)
+				fence.protectRetirementFiles();
 			const artifacts = await measureGcDiskTree(transcriptPath.slice(0, -".jsonl".length), fence);
 			transcripts.push({
 				fence,
@@ -2343,10 +2366,13 @@ async function runGcDiskArtifacts(input: {
 						path.relative(surface.root, transcript.directory) === resolved.scope.directoryName
 					) {
 						const canonical = path.join(resolved.scope.directoryPath, path.basename(transcript.path));
-						const eligible = prune
-							? await journal.sweepUnjournaledGcArtifacts(resolved.scope, canonical, sweep)
-							: !journal.isProtected(resolved.scope, canonical);
-						if (eligible) continue;
+						// Do not create lock state for an already protected alias. Prune
+						// repeats the check inside the lock before its first mutation.
+						if (
+							!journal.isProtected(resolved.scope, canonical) &&
+							(!prune || (await journal.sweepUnjournaledGcArtifacts(resolved.scope, canonical, sweep)))
+						)
+							continue;
 					}
 				} catch (error) {
 					errors.push({ surface: "artifacts", scope: directory, message: gcDiskErrorText(error) });

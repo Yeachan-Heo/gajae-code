@@ -3023,10 +3023,16 @@ export class ManagedGcArtifactJournal {
 			const history: MutableManagedGcReceiptHistory = { encodedBytes: 0, admittedFiles: new Set() };
 			const identities = new Set<string>();
 			const prefixes = new Map<string, ManagedGcSessionRetirementTarget["transcriptIdentity"]>();
+			const context = taskArtifactOwnerStorageContextForScope(scope);
+			const digest = scopeDigest(scope.platform, scope.canonicalCwd);
 			for (const key of groupManagedGcReceipts(inventory, operation).keys()) {
 				const name = `${MANAGED_GC_RETIREMENT_PREFIX}${key}-prepared.json`;
 				const header = readManagedGcPreparedHeader(scope, store, operation, name, history);
-				const identity = targetFromPreparedRecord(header.value, header.transcriptPath).transcriptIdentity;
+				const target = targetFromPreparedRecord(header.value, header.transcriptPath);
+				const identity = target.transcriptIdentity;
+				const prepared = parseManagedGcRetirementReceipt(header.value, digest, context, target);
+				const sibling = prepared.artifactPlan?.directory;
+				if (sibling) identities.add(`directory:${sibling.dev}:${sibling.ino}`);
 				const file = `${identity.dev}:${identity.ino}`;
 				// Multiple recorded generations are ambiguous: withhold rather
 				// than hashing one large transcript against every historical prefix.
@@ -3051,7 +3057,9 @@ export class ManagedGcArtifactJournal {
 			this.#scopes.set(directory, index);
 		}
 		const current = fs.lstatSync(transcriptPath, { bigint: true });
+		const sibling = fs.lstatSync(transcriptPath.slice(0, -".jsonl".length), { bigint: true, throwIfNoEntry: false });
 		store.assertBound();
+		if (sibling && index.identities.has(`directory:${sibling.dev}:${sibling.ino}`)) return true;
 		const file = `${current.dev}:${current.ino}`;
 		if (index.identities.has(file)) return true;
 		const prefix = index.prefixes.get(file);
@@ -3407,17 +3415,18 @@ async function discoverManagedGcSessionRetirementReceiptsWithOperation(
 				!hasManagedGcRetirementJournalWithoutWorkspace(storedScope, operation, fence => {
 					managedGcReserveInventoryWork(operation);
 					scopeFences.push(fence);
+					input.historicalChecks?.set(entry.name, () => {
+						const current = resolveManagedGcScopeForRead({
+							cwd: storedScope.canonicalCwd,
+							agentDir,
+							sessionsRoot,
+						});
+						if (current.kind !== "error" || current.code !== "cwd_missing")
+							throw new Error("retirement_journal_protected");
+						managedGcAssertDiscoveryScopeFence(fence, newManagedGcInspectionOperation());
+					});
 				})
 			) {
-				input.historicalChecks?.set(entry.name, () => {
-					const current = resolveManagedGcScopeForRead({ cwd: storedScope.canonicalCwd, agentDir, sessionsRoot });
-					if (
-						current.kind !== "error" ||
-						current.code !== "cwd_missing" ||
-						hasManagedGcRetirementJournalWithoutWorkspace(storedScope, newManagedGcInspectionOperation())
-					)
-						throw new Error("retirement_journal_protected");
-				});
 				continue;
 			}
 		}
