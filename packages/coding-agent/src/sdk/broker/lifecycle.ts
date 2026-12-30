@@ -16,6 +16,7 @@ function nativeLifecycle(): typeof import("@gajae-code/natives") {
 }
 
 import { $credentialEnv, getSessionsDir, logger, resolveEquivalentPath } from "@gajae-code/utils";
+import { canonicalEnvKey, type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { gjcChildInheritedEnv } from "@gajae-code/utils/shell-config";
 import {
 	loadAcceptedModelPresetRegistry,
@@ -51,6 +52,7 @@ import {
 } from "../../gjc-runtime/session-state-sidecar";
 import {
 	ensureHostSessionStorageIdentity,
+	HOST_SESSION_STORAGE_MODULE_ENV,
 	hostSessionStorageBindingsMatch,
 	hostStorageProbePath,
 	isValidHostSessionStorageModuleSpecifier,
@@ -2247,6 +2249,36 @@ async function retainedHostStorageBindingRefusal(
 			`Saved session is bound to a host session storage provider that does not match the configured provider or effective store; restore the bound provider to ${action}.`,
 		);
 	return undefined;
+}
+
+function projectDeclaresHostStorageModule(snapshot: ProjectEnvSnapshot): boolean {
+	const target = HOST_SESSION_STORAGE_MODULE_ENV;
+	for (const name of Object.keys(snapshot.values)) {
+		if (canonicalEnvKey(name) !== target) continue;
+		const value = snapshot.values[name];
+		if (snapshot.dynamic.has(name) || (value !== undefined && value.trim().length > 0)) return true;
+	}
+	for (const name of snapshot.dynamic) if (canonicalEnvKey(name) === target) return true;
+	return false;
+}
+
+/**
+ * The child session host loads its own cwd project dotenv, which the broker launch filter
+ * hides. Resolve that project's provider declaration before preparing a worktree so a
+ * host-store fork is refused without leaving launch worktree state behind, independent of
+ * retention-bounded index rows.
+ */
+function projectHostStorageForkRefusal(cwd: string, repoRoot: string | undefined): BrokerResponse | undefined {
+	let directory = cwd;
+	if (!fsSync.existsSync(directory) && repoRoot !== undefined) directory = repoRoot;
+	let snapshot: ProjectEnvSnapshot;
+	try {
+		snapshot = projectEnvSnapshot(directory);
+	} catch {
+		return fail("invalid_input", "A host-supplied session store supports create and resume, not fork.");
+	}
+	if (!projectDeclaresHostStorageModule(snapshot)) return undefined;
+	return fail("invalid_input", "A host-supplied session store supports create and resume, not fork.");
 }
 
 const hostedChildEnvironment = new Set([
@@ -7181,6 +7213,8 @@ async function launchInput(
 	// before a host is spawned with its cwd in the confined root.
 	const sourceConfined = await SessionManager.isConfinedTranscriptHeader(source.path).catch(() => true);
 	if (sourceConfined) return fail("confined_host_refused", CONFINE_LIFECYCLE_HOST_ERROR);
+	const projectStorageRefusal = projectHostStorageForkRefusal(cwd, worktreePlan?.repoRoot);
+	if (projectStorageRefusal) return projectStorageRefusal;
 	return {
 		id: randomUUID(),
 		cwd,
@@ -7861,21 +7895,37 @@ async function hostStoreArtifactsAbsent(
 	storage: SessionStorage,
 	target: VerifiedSessionDeleteTarget,
 ): Promise<boolean> {
-	if (target.artifactsRemoved === true || target.artifactsAbsentAtAuthorization === true) return true;
 	const artifactRoot = target.transcriptPath.endsWith(".jsonl")
 		? target.transcriptPath.slice(0, -6)
 		: target.transcriptPath;
+	const scrubbedRetainedPath = target.plannedArtifactsPath ? `${target.plannedArtifactsPath}.removing` : undefined;
 	const candidates = [
 		artifactRoot,
 		target.detachedArtifactsPath,
 		target.plannedArtifactsPath,
-		target.plannedArtifactsPath ? `${target.plannedArtifactsPath}.removing` : undefined,
+		scrubbedRetainedPath,
 		target.retainedArtifactsSuccessorPath,
 		target.retainedArtifactsPlaceholderPath,
 		target.retainedArtifactsUnknownPath,
 	].filter((candidate): candidate is string => candidate !== undefined);
 	try {
-		for (const candidate of candidates) if (await storage.exists(candidate)) return false;
+		for (const candidate of candidates) {
+			if (!(await storage.exists(candidate))) continue;
+			// Historical receipt flags do not prove payload absence now: a recreated artifact
+			// must remain cleanup_pending. The only absent-namespace case is a provider-proven
+			// scrubbed `.removing` root, whose payload has already been durably removed.
+			if (
+				candidate === scrubbedRetainedPath &&
+				target.plannedArtifactsPath !== undefined &&
+				target.expectedArtifactsIdentity !== undefined &&
+				storage.verifyVerifiedDeleteArtifactsNamespaceScrubbedSync?.(
+					target.plannedArtifactsPath,
+					target.expectedArtifactsIdentity,
+				) === true
+			)
+				continue;
+			return false;
+		}
 		return true;
 	} catch {
 		return false;
@@ -9299,6 +9349,16 @@ async function executeLifecycleResponse(
 									"terminal_uncertain",
 									`Session ${launch.id} did not become ready and its spawned process could not be verified dead. ${diagnostic ?? "stage=readiness waiting_for=session_ready child=uncertain exit=not_observed signal=not_observed stderr=none"}`,
 								);
+					if (
+						readiness.kind === "startup_failed" &&
+						launch.worktreePlan &&
+						worktreeReceipt?.created &&
+						!worktreeReceipt.reused &&
+						!removeOwnedLaunchWorktree(launch.worktreePlan, worktreeReceipt)
+					)
+						logger.warn(
+							`sdk broker: failed to roll back lifecycle worktree after child startup refusal: ${launch.worktreePlan.worktreePath}`,
+						);
 					if (readiness.kind === "startup_failed" && readiness.failure.code === SDK_STARTUP_SESSION_HELD_CODE)
 						return { ok: false, error: hostHeldRefusalError(launch.id, readiness.failure) };
 					return readiness.kind === "startup_failed"

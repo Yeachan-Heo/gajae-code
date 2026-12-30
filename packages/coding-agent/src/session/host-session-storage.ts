@@ -13,14 +13,14 @@
  * loaded, or that returns something that is not a `HostSessionStorage`, is an error: the host never
  * falls back to plaintext file storage when a store was asked for.
  */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { HOST_SESSION_STORAGE_MODULE_REJECTED_ENV, startupProjectEnvSnapshot } from "@gajae-code/utils/env";
 import { canonicalEnvKey, type ProjectEnvSnapshot, projectEnvSnapshot } from "@gajae-code/utils/env-file";
 import { trustedCoordinatorEnv } from "../gjc-runtime/sidecar-bootstrap-env";
-import type { SessionStorageSnapshot } from "../sdk/session-readonly/storage";
+import type { SessionStorageSnapshot, SessionStorageStat } from "../sdk/session-readonly/storage";
 import type {
 	SessionArtifactsDeletionAuthority,
 	SessionStorage,
@@ -53,7 +53,10 @@ const HOST_STORAGE_IDENTITY_FILE = ".gjc-host-store-identity";
 /**
  * Stable effective-store identity marker written through the configured host store. Two
  * processes bound to the same backend read the same marker; a restarted broker whose module
- * path now resolves to another backend reads a different marker (or none).
+ * path now resolves to another backend reads a different marker (or none). The marker bytes
+ * alone can be copied with a cloned store, so the effective identity also binds the marker's
+ * provider-reported file identity (device, inode, and change time): a content clone creates a
+ * different file identity while processes sharing one backend observe the same one.
  */
 export function hostStorageIdentityPath(agentDir: string): string {
 	return hostStorageIdentityPathForSessionsDir(path.join(path.resolve(agentDir), "sessions"));
@@ -68,21 +71,9 @@ function normalizeHostStorageIdentity(value: string | undefined): string | undef
 	return trimmed !== undefined && isValidHostStorageProbeToken(trimmed) ? trimmed : undefined;
 }
 
-export function readHostSessionStorageIdentity(
-	storage: Pick<SessionStorage, "readTextSync">,
-	agentDir: string,
-): string | undefined {
-	return readHostSessionStorageIdentityForPath(storage, hostStorageIdentityPath(agentDir));
-}
+type HostStorageIdentityReader = Pick<SessionStorage, "readTextSync" | "statSync">;
 
-export function readHostSessionStorageIdentityForSessionsDir(
-	storage: Pick<SessionStorage, "readTextSync">,
-	sessionsDir: string,
-): string | undefined {
-	return readHostSessionStorageIdentityForPath(storage, hostStorageIdentityPathForSessionsDir(sessionsDir));
-}
-
-function readHostSessionStorageIdentityForPath(
+function readHostSessionStorageIdentityMarkerForPath(
 	storage: Pick<SessionStorage, "readTextSync">,
 	identityPath: string,
 ): string | undefined {
@@ -93,9 +84,52 @@ function readHostSessionStorageIdentityForPath(
 	}
 }
 
+function attestedHostSessionStorageIdentityForPath(
+	storage: HostStorageIdentityReader,
+	identityPath: string,
+	marker: string,
+): string | undefined {
+	let stat: SessionStorageStat;
+	try {
+		stat = storage.statSync(identityPath);
+	} catch {
+		return undefined;
+	}
+	if (!stat.isFile) return undefined;
+	// Bind the store marker to the physical file the configured provider reports. A copied
+	// store carries the marker text but not the original file identity, while every process
+	// that resolves the same backend reads the same file stat.
+	return createHash("sha256")
+		.update(`${marker}\0${stat.dev.toString()}\0${stat.ino.toString()}\0${stat.ctimeNs.toString()}`)
+		.digest("hex");
+}
+
+export function readHostSessionStorageIdentity(
+	storage: HostStorageIdentityReader,
+	agentDir: string,
+): string | undefined {
+	return readHostSessionStorageIdentityForPath(storage, hostStorageIdentityPath(agentDir));
+}
+
+export function readHostSessionStorageIdentityForSessionsDir(
+	storage: HostStorageIdentityReader,
+	sessionsDir: string,
+): string | undefined {
+	return readHostSessionStorageIdentityForPath(storage, hostStorageIdentityPathForSessionsDir(sessionsDir));
+}
+
+function readHostSessionStorageIdentityForPath(
+	storage: HostStorageIdentityReader,
+	identityPath: string,
+): string | undefined {
+	const marker = readHostSessionStorageIdentityMarkerForPath(storage, identityPath);
+	if (marker === undefined) return undefined;
+	return attestedHostSessionStorageIdentityForPath(storage, identityPath, marker);
+}
+
 type HostStorageIdentityStorage = Pick<
 	SessionStorage,
-	"readTextSync" | "writeTextSync" | "ensureDirSync" | "acquireExclusiveLockSync"
+	"readTextSync" | "statSync" | "writeTextSync" | "ensureDirSync" | "acquireExclusiveLockSync"
 >;
 
 const HOST_STORAGE_IDENTITY_LOCK_TIMEOUT_MS = 5_000;
@@ -118,8 +152,9 @@ function ensureHostSessionStorageIdentityForPath(
 	storage: HostStorageIdentityStorage,
 	identityPath: string,
 ): string | undefined {
-	const existing = readHostSessionStorageIdentityForPath(storage, identityPath);
-	if (existing !== undefined) return existing;
+	const existingMarker = readHostSessionStorageIdentityMarkerForPath(storage, identityPath);
+	if (existingMarker !== undefined)
+		return attestedHostSessionStorageIdentityForPath(storage, identityPath, existingMarker);
 	if (typeof storage.acquireExclusiveLockSync !== "function") return undefined;
 	try {
 		storage.ensureDirSync(path.dirname(identityPath));
@@ -140,14 +175,18 @@ function ensureHostSessionStorageIdentityForPath(
 		Atomics.wait(waitCell, 0, 0, 1);
 	}
 	try {
-		const raced = readHostSessionStorageIdentityForPath(storage, identityPath);
-		if (raced !== undefined) return raced;
+		const racedMarker = readHostSessionStorageIdentityMarkerForPath(storage, identityPath);
+		if (racedMarker !== undefined)
+			return attestedHostSessionStorageIdentityForPath(storage, identityPath, racedMarker);
 		try {
 			storage.writeTextSync(identityPath, randomUUID());
 		} catch {
 			return undefined;
 		}
-		return readHostSessionStorageIdentityForPath(storage, identityPath);
+		const writtenMarker = readHostSessionStorageIdentityMarkerForPath(storage, identityPath);
+		return writtenMarker === undefined
+			? undefined
+			: attestedHostSessionStorageIdentityForPath(storage, identityPath, writtenMarker);
 	} finally {
 		try {
 			handle.releaseSync();

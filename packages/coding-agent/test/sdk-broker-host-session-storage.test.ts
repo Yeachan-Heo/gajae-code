@@ -10,6 +10,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
+import { planLaunchWorktree } from "../src/gjc-runtime/launch-worktree";
 import { Broker, lifecycleTargetForTest, normalizeBrokerInput } from "../src/sdk/broker/broker";
 import { canonicalJson } from "../src/sdk/broker/canonical-json";
 import { readBrokerDiscovery } from "../src/sdk/broker/discovery";
@@ -18,6 +19,8 @@ import { deriveIdempotencyIdentity } from "../src/sdk/broker/identity";
 import {
 	prepareSpawnChildHostLaunchWithHostStorageProbe,
 	readSessionLifecycleLaunchRequest,
+	setEnsureLaunchWorktreeForTest,
+	setEnsureReusableNodeModulesForTest,
 	setLifecycleCommandResolverForTest,
 } from "../src/sdk/broker/lifecycle";
 import { observeProcessIncarnation } from "../src/sdk/broker/process-incarnation";
@@ -336,6 +339,22 @@ console.log(JSON.stringify({ identity }));
 		expect(firstIdentity).toBeString();
 		expect(secondIdentity).toBe(firstIdentity);
 	}, 30_000);
+
+	it("does not derive the same effective identity from a cloned store marker", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-host-store-identity-clone-"));
+		cleanups.push(async () => {
+			await fs.rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+		});
+		const agentA = path.join(root, "agent-a");
+		const agentB = path.join(root, "agent-b");
+		const identityA = ensureHostSessionStorageIdentity(new FileSessionStorage(), agentA);
+		expect(identityA).toBeString();
+		await fs.cp(path.join(agentA, "sessions"), path.join(agentB, "sessions"), { recursive: true });
+		const identityB = ensureHostSessionStorageIdentity(new FileSessionStorage(), agentB);
+		expect(identityB).toBeString();
+		expect(identityB).not.toBe(identityA);
+		expect(ensureHostSessionStorageIdentity(new FileSessionStorage(), agentA)).toBe(identityA);
+	});
 });
 
 describe("broker session.resume with a host-supplied session store", () => {
@@ -571,6 +590,51 @@ describe("broker session.resume with a host-supplied session store", () => {
 			else process.env.GJC_TEST_VAULT_ONE_CALL_DELETE = previousOneCall;
 		}
 	});
+
+	it("keeps deletion pending when recreated artifacts remain after a one-call replay", async () => {
+		const { root, agentDir, vault, broker } = await fixture(vaultModule);
+		const { storage, sessionId, sessionPath } = await saveThroughStore(root, agentDir, "recreated artifact replay");
+		const logicalRoot = path.join(agentDir, "sessions");
+		const physicalTranscript = path.join(vault, path.relative(logicalRoot, sessionPath));
+		const physicalArtifacts = physicalTranscript.slice(0, -6);
+		const previousOneCall = process.env.GJC_TEST_VAULT_ONE_CALL_DELETE;
+		process.env.GJC_TEST_VAULT_ONE_CALL_DELETE = "1";
+		const key = "vault-one-call-delete-recreated-artifacts";
+		const originalTransition = broker.ledger.transition.bind(broker.ledger);
+		const transition = vi.spyOn(broker.ledger, "transition").mockImplementation(async (identity, state, fields) => {
+			if (state === "terminal_ok") throw new Error("simulated broker crash before terminal ledger transition");
+			return originalTransition(identity, state, fields);
+		});
+		try {
+			await expect(
+				broker.handleRequest("session.delete", { sessionId, sessionPath, cwd: root, target: { path: root } }, key),
+			).rejects.toThrow("simulated broker crash before terminal ledger transition");
+			expect(await fs.stat(physicalTranscript).catch(() => null)).toBeNull();
+		} finally {
+			transition.mockRestore();
+		}
+		// The receipt recorded artifacts as absent at authorization; a recreated payload
+		// must still be observed on replay instead of synthesizing deletion completion.
+		await fs.mkdir(physicalArtifacts, { recursive: true });
+		await fs.writeFile(path.join(physicalArtifacts, "recreated.txt"), "recreated artifact payload");
+		try {
+			await broker.stop();
+			const fresh = new Broker({ agentDir });
+			cleanups.push(async () => {
+				await fresh.stop();
+			});
+			await fresh.start();
+			const replayed = await fresh.handleRequest("session.delete", { sessionId }, key);
+			expect(replayed).toMatchObject({ ok: false, error: { code: "cleanup_pending" } });
+			expect(storage.existsSync(sessionPath)).toBe(false);
+			expect(await fs.readFile(path.join(physicalArtifacts, "recreated.txt"), "utf8")).toBe(
+				"recreated artifact payload",
+			);
+		} finally {
+			if (previousOneCall === undefined) delete process.env.GJC_TEST_VAULT_ONE_CALL_DELETE;
+			else process.env.GJC_TEST_VAULT_ONE_CALL_DELETE = previousOneCall;
+		}
+	}, 60_000);
 
 	it("deletes a host-store transcript through session.delete with durable cleanup replay", async () => {
 		const { root, agentDir, broker } = await fixture(vaultModule);
@@ -1343,6 +1407,10 @@ describe("broker session.resume with a host-supplied session store", () => {
 		const relativeTranscript = path.relative(sessionsRoot, sessionPath);
 		await fs.mkdir(path.dirname(path.join(backendBVault, relativeTranscript)), { recursive: true });
 		await fs.copyFile(path.join(vault, relativeTranscript), path.join(backendBVault, relativeTranscript));
+		await fs.copyFile(
+			path.join(vault, ".gjc-host-store-identity"),
+			path.join(backendBVault, ".gjc-host-store-identity"),
+		);
 		const previousVault = process.env.GJC_TEST_VAULT_DIR;
 		const launch = vi.fn(() => {
 			throw new Error("identity-mismatched live host must not be reused or relaunched");
@@ -1707,6 +1775,204 @@ async function shutdownPublishedBroker(agentDir: string): Promise<void> {
 	throw new Error(`Broker ${discovery.pid} did not exit after authenticated test cleanup.`);
 }
 
+describe("broker host session storage fork risk before worktree preparation", () => {
+	it("refuses a fork worktree when the target project dotenv names a host store module", async () => {
+		const created = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-fork-project-dotenv-store-"));
+		const root = await fs.realpath(created);
+		const agentDir = path.join(root, "agent");
+		const gitEnv = {
+			...process.env,
+			GIT_CONFIG_NOSYSTEM: "1",
+			GIT_AUTHOR_NAME: "Test",
+			GIT_AUTHOR_EMAIL: "test@example.invalid",
+			GIT_COMMITTER_NAME: "Test",
+			GIT_COMMITTER_EMAIL: "test@example.invalid",
+		};
+		const runGit = (...args: string[]) => {
+			const result = Bun.spawnSync(["git", ...args], {
+				cwd: root,
+				stdout: "pipe",
+				stderr: "pipe",
+				env: gitEnv,
+			});
+			if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr.toString()}`);
+			return result.stdout.toString();
+		};
+		runGit("init", "-q");
+		await Bun.write(path.join(root, ".env"), `GJC_SESSION_STORAGE_MODULE=${vaultModule}\n`);
+		await Bun.write(path.join(root, "README.md"), "source\n");
+		runGit("add", ".env", "README.md");
+		runGit("commit", "-q", "-m", "init");
+		const previousModule = process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		const previousRejected = process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+		delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+		setBrokerLaunchEnvironment(undefined);
+		resetHostSessionStorageForTests();
+		const broker = new Broker({ agentDir });
+		setLifecycleCommandResolverForTest(broker, () => ({
+			file: process.execPath,
+			args: ["run", cli, "sdk", "session-host-internal"],
+		}));
+		try {
+			await broker.start();
+			const { sessionId, sessionPath } = await saveManagedFileSession(root, agentDir, "fork source");
+			const planned = planLaunchWorktree(root, {
+				enabled: true,
+				detached: false,
+				name: "host-store-refusal",
+			});
+			if (!planned.enabled) throw new Error("Expected a worktree plan");
+			const response = await broker.handleRequest(
+				"session.fork",
+				{
+					cwd: root,
+					sourceSessionId: sessionId,
+					sourceSessionPath: sessionPath,
+					worktree: { enabled: true, name: "host-store-refusal" },
+					readinessTimeoutMs: 60_000,
+				},
+				"fork-project-dotenv-host-store",
+			);
+			expect(response).toMatchObject({
+				ok: false,
+				error: {
+					code: "invalid_input",
+					message: "A host-supplied session store supports create and resume, not fork.",
+				},
+			});
+			expect(await fs.stat(planned.worktreePath).catch(() => null)).toBeNull();
+			const branches = runGit("branch", "--list", "host-store-refusal");
+			expect(branches.trim()).toBe("");
+		} finally {
+			await broker.stop().catch(() => {});
+			if (previousModule === undefined) delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+			else process.env[HOST_SESSION_STORAGE_MODULE_ENV] = previousModule;
+			if (previousRejected === undefined) delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+			else process.env.GJC_SESSION_STORAGE_MODULE_REJECTED = previousRejected;
+			resetHostSessionStorageForTests();
+			await fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+		}
+	}, 60_000);
+
+	it("rolls back a newly created fork worktree when the child refuses before opening", async () => {
+		const created = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-fork-child-refusal-worktree-"));
+		const root = await fs.realpath(created);
+		const agentDir = path.join(root, "agent");
+		const gitEnv = {
+			...process.env,
+			GIT_CONFIG_NOSYSTEM: "1",
+			GIT_AUTHOR_NAME: "Test",
+			GIT_AUTHOR_EMAIL: "test@example.invalid",
+			GIT_COMMITTER_NAME: "Test",
+			GIT_COMMITTER_EMAIL: "test@example.invalid",
+		};
+		const runGit = (...args: string[]) => {
+			const result = Bun.spawnSync(["git", ...args], {
+				cwd: root,
+				stdout: "pipe",
+				stderr: "pipe",
+				env: gitEnv,
+			});
+			if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr.toString()}`);
+			return result.stdout.toString();
+		};
+		runGit("init", "-q");
+		await Bun.write(path.join(root, "README.md"), "source\n");
+		runGit("add", "README.md");
+		runGit("commit", "-q", "-m", "init");
+		const previousModule = process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		const previousRejected = process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+		delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+		setBrokerLaunchEnvironment(undefined);
+		resetHostSessionStorageForTests();
+		const broker = new Broker({ agentDir });
+		let hookPrepared = false;
+		const lifecycleUrl = pathToFileURL(path.join(import.meta.dir, "../src/sdk/broker/lifecycle.ts")).href;
+		const childScript = `
+import { writeSessionLifecycleFailure } from ${JSON.stringify(lifecycleUrl)};
+const request = JSON.parse(process.env.GJC_SDK_LIFECYCLE_REQUEST ?? "{}");
+await writeSessionLifecycleFailure(
+	request.stateRoot,
+	request.sessionId,
+	request.effectMarker,
+	{
+		phase: "registration",
+		reason: "failed",
+		message: "Host session storage module configuration was rejected during project dotenv sanitization; refusing to fall back to plaintext file storage.",
+	},
+	{ endpointGeneration: null, fenced: true, runtimeRemoved: true, hostStopped: true, brokerRegistrationReleased: true },
+);
+`;
+		try {
+			await broker.start();
+			const { sessionId, sessionPath } = await saveManagedFileSession(root, agentDir, "fork source");
+			const planned = planLaunchWorktree(root, {
+				enabled: true,
+				detached: false,
+				name: "child-refusal-rollback",
+			});
+			if (!planned.enabled) throw new Error("Expected a worktree plan");
+			setEnsureLaunchWorktreeForTest(undefined, async plan => {
+				const args = plan.branchName
+					? ["worktree", "add", "-q", "-b", plan.branchName, plan.worktreePath, plan.baseRef]
+					: ["worktree", "add", "-q", "--detach", plan.worktreePath, plan.baseRef];
+				const result = Bun.spawnSync(["git", ...args], {
+					cwd: plan.repoRoot,
+					stdout: "pipe",
+					stderr: "pipe",
+					env: gitEnv,
+				});
+				if (result.exitCode !== 0) throw new Error(`git worktree add failed: ${result.stderr.toString()}`);
+				await fs.writeFile(path.join(plan.worktreePath, ".env"), `GJC_SESSION_STORAGE_MODULE=${vaultModule}\n`);
+				hookPrepared = true;
+				return {
+					enabled: true as const,
+					cwd: path.resolve(plan.worktreePath),
+					created: true,
+					reused: false,
+					createdBranch: plan.branchName !== null,
+					...(plan.branchName ? { branch: plan.branchName } : {}),
+				};
+			});
+			setEnsureReusableNodeModulesForTest(undefined, async () => "present");
+			setLifecycleCommandResolverForTest(broker, () => ({
+				file: process.execPath,
+				args: ["-e", childScript],
+			}));
+			const response = await broker.handleRequest(
+				"session.fork",
+				{
+					cwd: root,
+					sourceSessionId: sessionId,
+					sourceSessionPath: sessionPath,
+					worktree: { enabled: true, name: "child-refusal-rollback" },
+					readinessTimeoutMs: 60_000,
+				},
+				"fork-child-refusal-worktree-rollback",
+			);
+			expect(hookPrepared).toBe(true);
+			expect(response).toMatchObject({ ok: false });
+			expect(JSON.stringify(response)).toContain("rejected during project dotenv sanitization");
+			expect(await fs.stat(planned.worktreePath).catch(() => null)).toBeNull();
+			const branches = runGit("branch", "--list", "child-refusal-rollback");
+			expect(branches.trim()).toBe("");
+		} finally {
+			setEnsureLaunchWorktreeForTest(undefined, undefined);
+			setEnsureReusableNodeModulesForTest(undefined, undefined);
+			setLifecycleCommandResolverForTest(broker, undefined);
+			await broker.stop().catch(() => {});
+			if (previousModule === undefined) delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+			else process.env[HOST_SESSION_STORAGE_MODULE_ENV] = previousModule;
+			if (previousRejected === undefined) delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+			else process.env.GJC_SESSION_STORAGE_MODULE_REJECTED = previousRejected;
+			resetHostSessionStorageForTests();
+			await fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+		}
+	}, 60_000);
+});
+
 describe("broker host session storage configuration reuse", () => {
 	it("replaces a compatible broker launched without the caller's configured module", async () => {
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-broker-host-store-reuse-"));
@@ -1858,6 +2124,56 @@ describe("broker host session storage configuration reuse", () => {
 					rejected: false,
 				}),
 			).toBe(true);
+		} finally {
+			await incumbent.stop().catch(() => {});
+			await shutdownPublishedBroker(agentDir).catch(() => {});
+			if (previousModule === undefined) delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+			else process.env[HOST_SESSION_STORAGE_MODULE_ENV] = previousModule;
+			if (previousRejected === undefined) delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+			else process.env.GJC_SESSION_STORAGE_MODULE_REJECTED = previousRejected;
+			if (previousVault === undefined) delete process.env.GJC_TEST_VAULT_DIR;
+			else process.env.GJC_TEST_VAULT_DIR = previousVault;
+			if (previousVaultRoot === undefined) delete process.env.GJC_TEST_VAULT_LOGICAL_ROOT;
+			else process.env.GJC_TEST_VAULT_LOGICAL_ROOT = previousVaultRoot;
+			resetHostSessionStorageForTests();
+			await fs.rm(root, { recursive: true, force: true, maxRetries: 40, retryDelay: 250 });
+		}
+	}, 60_000);
+
+	it("replaces a broker whose store was cloned with its identity marker", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-broker-host-store-clone-"));
+		const agentDir = path.join(root, "agent");
+		const vaultA = path.join(root, "vault-a");
+		const vaultB = path.join(root, "vault-b");
+		await fs.mkdir(vaultA, { recursive: true });
+		const previousModule = process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		const previousRejected = process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+		const previousVault = process.env.GJC_TEST_VAULT_DIR;
+		const previousVaultRoot = process.env.GJC_TEST_VAULT_LOGICAL_ROOT;
+		delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+		process.env[HOST_SESSION_STORAGE_MODULE_ENV] = vaultModule;
+		process.env.GJC_TEST_VAULT_DIR = vaultA;
+		process.env.GJC_TEST_VAULT_LOGICAL_ROOT = path.join(agentDir, "sessions");
+		resetHostSessionStorageForTests();
+		const incumbent = new Broker({ agentDir });
+		try {
+			const first = await incumbent.start();
+			expect(first.hostSessionStorageIdentity).toBeString();
+			const identityA = first.hostSessionStorageIdentity;
+			// A complete clone copies the marker bytes but not the marker file identity.
+			await fs.cp(vaultA, vaultB, { recursive: true });
+			process.env.GJC_TEST_VAULT_DIR = vaultB;
+			resetHostSessionStorageForTests();
+			const envB: NodeJS.ProcessEnv = { ...process.env, [HOST_SESSION_STORAGE_MODULE_ENV]: vaultModule };
+			delete envB.GJC_SESSION_STORAGE_MODULE_REJECTED;
+			const fresh = await ensureBroker({ agentDir, env: envB });
+			expect(fresh.ownerId).not.toBe(first.ownerId);
+			expect(fresh.hostSessionStorageIdentity).toBeString();
+			expect(fresh.hostSessionStorageIdentity).not.toBe(identityA);
+			expect(await isBrokerReusable(fresh, { specifier: vaultModule, identity: identityA, rejected: false })).toBe(
+				false,
+			);
 		} finally {
 			await incumbent.stop().catch(() => {});
 			await shutdownPublishedBroker(agentDir).catch(() => {});
