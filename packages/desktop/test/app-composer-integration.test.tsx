@@ -1041,6 +1041,85 @@ suite("desktop response copy mounted App", () => {
 		} finally { await closeFixture(context, page); }
 	}, 30000);
 
+	test("user prompts hug short text, fit narrow transcripts, and expand when editing", async () => {
+		const { context, page } = await fixture();
+		try {
+			await select(page);
+			const korean = "긴 한국어 프롬프트 문장을 확인합니다 ".repeat(30);
+			const token = "unbroken-prompt-token".repeat(30);
+			await publishResponse(page, responseSession({
+				promptEditing: true,
+				messages: [
+					{ id: "short", role: "user", text: "짧은 질문" },
+					{ id: "korean", role: "user", text: korean },
+					{ id: "token", role: "user", text: token },
+					{
+						id: "prompt", role: "user", text: "편집할 프롬프트",
+						entryId: "user-entry", copy: { entryId: "user-entry", sessionGeneration: 1 },
+					},
+					...responseSession().messages,
+				],
+			}));
+			await page.waitForFunction(() => document.querySelectorAll(".message.user").length === 4 && document.querySelectorAll(".message.assistant").length === 1);
+
+			const geometry = () => page.evaluate(({ korean, token }) => {
+				const conversation = document.querySelector<HTMLElement>(".conversation")!;
+				const assistant = document.querySelector<HTMLElement>(".message.assistant")!;
+				const users = [...document.querySelectorAll<HTMLElement>(".message.user")];
+				const user = (text: string) => users.find(node => node.querySelector(".message-text")?.textContent === text) ?? null;
+				const box = (node: Element | null) => {
+					if (!node) return null;
+					const rect = node.getBoundingClientRect();
+					return { left: rect.left, right: rect.right, width: rect.width, scrollWidth: node.scrollWidth, clientWidth: node.clientWidth };
+				};
+				const body = (node: HTMLElement | null) => box(node?.querySelector(".message-text") ?? null);
+				const short = user("짧은 질문");
+				const koreanMessage = user(korean);
+				const tokenMessage = user(token);
+				return {
+					conversation: box(conversation)!,
+					assistant: box(assistant)!,
+					short: box(short)!,
+					korean: box(koreanMessage)!,
+					koreanText: body(koreanMessage)!,
+					token: box(tokenMessage)!,
+					tokenText: body(tokenMessage)!,
+					editing: box(document.querySelector(".message.user:has(.prompt-editor)")),
+				};
+			}, { korean, token });
+
+			const wide = await geometry();
+			expect(wide.short.width).toBeLessThan(wide.assistant.width);
+			expect(wide.short.left).toBeGreaterThan(wide.assistant.left);
+			expect(Math.abs(wide.short.right - wide.assistant.right)).toBeLessThanOrEqual(1);
+
+			const wasNarrow = await page.evaluate(() => window.matchMedia("(max-width: 719px)").matches);
+			await page.setViewport({ width: 390, height: 900 });
+			if (!wasNarrow) await page.waitForSelector(".desktop-sidebar[data-floating][inert]");
+			await page.waitForFunction(() => Math.round(document.querySelector(".conversation")!.getBoundingClientRect().width) === 390);
+			const narrow = await geometry();
+			for (const [message, text] of [[narrow.korean, narrow.koreanText], [narrow.token, narrow.tokenText]] as const) {
+				expect(message.left).toBeGreaterThanOrEqual(narrow.assistant.left - 1);
+				expect(message.right).toBeLessThanOrEqual(narrow.assistant.right + 1);
+				expect(message.width).toBeLessThanOrEqual(narrow.assistant.width + 1);
+				expect(Math.abs(message.right - narrow.assistant.right)).toBeLessThanOrEqual(1);
+				expect(message.scrollWidth).toBeLessThanOrEqual(message.clientWidth);
+				expect(text.scrollWidth).toBeLessThanOrEqual(text.clientWidth);
+			}
+			expect(narrow.conversation.scrollWidth).toBeLessThanOrEqual(narrow.conversation.clientWidth);
+
+			await page.click(".message.user .message-edit");
+			const read = await copyRequest(page);
+			await page.evaluate(id => window.fixture.copyResponse(id, "편집할 프롬프트 원문"), read.id);
+			await page.waitForSelector(".prompt-editor textarea");
+			const editing = await geometry();
+			if (!editing.editing) throw new Error("Missing editing prompt bubble");
+			expect(Math.abs(editing.editing.left - editing.assistant.left)).toBeLessThanOrEqual(1);
+			expect(Math.abs(editing.editing.right - editing.assistant.right)).toBeLessThanOrEqual(1);
+			expect(Math.abs(editing.editing.width - editing.assistant.width)).toBeLessThanOrEqual(1);
+		} finally { await closeFixture(context, page); }
+	}, 30000);
+
 	test("a failed edit journal retains unique revised text until an explicit retry is durably handed off", async () => {
 		const { context, page } = await fixture();
 		try {

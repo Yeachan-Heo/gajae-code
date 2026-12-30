@@ -14,6 +14,8 @@ Existing system refinement, informed by [StyleGallery's decision sequence](https
 
 Use one surface for a sequence, not a separate card for each row. Tool runs have a disclosure heading and compact rows with aligned verbs, targets, activity and outcomes. Reserve inset backgrounds for expanded evidence, hover or meaningful state. Apply the same hierarchy to session work, provider and account lists, session metrics and MCP servers. Keep focus indicators and failure labels independent of row backgrounds.
 
+In a transcript, short prompts hug their content at the right edge. Keep a small left offset for long prompts, but let narrow layouts use the available width and give revisions in edit mode the whole reading column. Answers stay full width. Keep author, revision and copy controls legible without requiring hover. Separate turns with spacing, not extra panels; the composer uses one continuous surface from input through controls.
+
 Treat searching as a temporary view: show static group headings while search expands results and restore the previous disclosures when cleared. Tab leaves a single-choice list in one step. A failed provider reconnect retains context and exposes a retry without enabling writes. Keep accent text distinct from accent fills; check text at 4.5:1 and identifiable controls at 3:1, including keyboard presses. Preview all seven palettes without saving a preference. Exercise narrow and short windows, long Korean labels, 20px text and reduced motion in `?showcase` and the offline host.
 
 ## Layout

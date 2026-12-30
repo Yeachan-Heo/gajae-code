@@ -1427,7 +1427,9 @@ export default function Showcase() {
 						id: "1",
 						role: "user",
 						text: t("showcase.userMessage"),
+						copy: { entryId: "DESIGN-ONLY-prompt", sessionGeneration: 1 },
 					}}
+					onCopy={async () => t("showcase.userMessage")}
 				/>
 				<Message
 					message={{
