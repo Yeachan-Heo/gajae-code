@@ -1572,6 +1572,7 @@ async function shapeSearchResultWithSpotlight(args: {
 		toolName,
 		toolCallId: args.toolCallId,
 		params: args.params,
+		redact: artifactMasker,
 	});
 
 	const capability = sessionArtifactCapability(context?.sessionManager);

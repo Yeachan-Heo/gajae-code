@@ -339,6 +339,71 @@ describe("Spotlight HTTP client", () => {
 		expect(context.source).toContain("search");
 		expect(context.source).toContain("needle");
 	});
+
+	test("redacts full context values before applying field and command limits", () => {
+		const secret = "boundary-secret-1234567890";
+		const redact = (text: string) => text.replaceAll(secret, "[REDACTED]");
+		const pad = "a".repeat(1_990);
+		const commandPad = "b".repeat(490);
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({
+			role: "user",
+			content: `${pad}${secret}tail`,
+			timestamp: 1,
+		} as UserMessage);
+		manager.appendMessage({
+			role: "assistant",
+			content: [
+				{ type: "text", text: `${pad}${secret}tail` },
+				{ type: "toolCall", id: "old-call", name: "bash", arguments: { command: `${commandPad}${secret}tail` } },
+			],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "test-model",
+			stopReason: "toolUse",
+			usage: {
+				input: 1,
+				output: 1,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 2,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			timestamp: 2,
+		} as AssistantMessage);
+		const context = buildSpotlightCallContext({
+			branch: manager.getBranch(),
+			toolName: "search",
+			params: { intent: `${pad}${secret}tail` },
+			source: `${pad}${secret}tail`,
+			redact,
+		});
+		for (const value of [context.task, context.said, context.intent, context.source, ...context.commands]) {
+			expect(value).not.toContain(secret);
+			expect(value).not.toContain(secret.slice(0, 12));
+			expect(value).toContain("[REDACTED]");
+		}
+		expect(context.task.endsWith("[REDACTED]")).toBe(true);
+		expect(context.said.endsWith("[REDACTED]")).toBe(true);
+		expect(context.intent.endsWith("[REDACTED]")).toBe(true);
+		expect(context.source.endsWith("[REDACTED]")).toBe(true);
+		expect(context.commands[0]?.endsWith("[REDACTED]")).toBe(true);
+	});
+
+	test("redacts secret parameter values before JSON serialization in the source", () => {
+		const secret = 'multiline-secret\n"quoted"\\backslash';
+		const redact = (text: string) => text.replaceAll(secret, "[REDACTED]");
+		const context = buildSpotlightCallContext({
+			branch: [],
+			toolName: "search",
+			params: { pattern: `${"p".repeat(1_970)}${secret}`, nested: { note: secret } },
+			redact,
+		});
+		expect(context.source).toContain("[REDACTED]");
+		expect(context.source).not.toContain("multiline-secret");
+		expect(context.source).not.toContain("quoted");
+		expect(context.source).not.toContain("backslash");
+	});
 });
 
 describe("Spotlight line shaping", () => {
@@ -977,6 +1042,88 @@ describe("Spotlight tool-result integration", () => {
 			if (previousAgentDir === undefined) delete process.env.GJC_CODING_AGENT_DIR;
 			else process.env.GJC_CODING_AGENT_DIR = previousAgentDir;
 			fs.rmSync(tempAgentDir, { recursive: true, force: true });
+		}
+	});
+
+	test("redacts boundary-crossing context fields and special-character search parameters", async () => {
+		const secret = 'boundary-secret\n"quoted"\\tail-1234567890';
+		const previous = process.env.SPOTLIGHT_BOUNDARY_SECRET;
+		process.env.SPOTLIGHT_BOUNDARY_SECRET = secret;
+		try {
+			const server = scoringServer();
+			const manager = SessionManager.inMemory();
+			const pad = "a".repeat(1_990);
+			manager.appendMessage({
+				role: "user",
+				content: `${pad}${secret} tail`,
+				timestamp: 1,
+			} as UserMessage);
+			manager.appendMessage({
+				role: "assistant",
+				content: [{ type: "text", text: `${pad}${secret} tail` }],
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "test-model",
+				stopReason: "stop",
+				usage: {
+					input: 1,
+					output: 1,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 2,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				timestamp: 2,
+			} as AssistantMessage);
+			const lines = Array.from({ length: 260 }, (_, i) =>
+				i === 40
+					? "*41|needle payload padding padding padding"
+					: ` ${String(i + 1).padStart(3, "0")}|noise padding padding padding ${i}`,
+			);
+			const context = {
+				settings: Settings.isolated({
+					"secrets.enabled": true,
+					"spotlight.enabled": true,
+					"spotlight.url": server.url,
+					"spotlight.timeoutMs": 1_000,
+					"spotlight.minBytes": 100,
+					"tools.artifactSpillThreshold": 100_000,
+					"tools.maxInlineResultBytes": 100_000,
+				}),
+				sessionManager: createReadonlySessionManager(manager),
+			} as unknown as AgentToolContext;
+			const result = await wrapToolWithMetaNotice(
+				makeSearchTool("search", [{ type: "text", text: lines.join("\n") }]),
+			).execute(
+				"boundary-call",
+				{
+					pattern: `${"p".repeat(1_970)}${secret}`,
+					nested: { note: secret },
+					intent: `${pad}${secret} tail`,
+				},
+				undefined,
+				undefined,
+				context,
+			);
+			const shaping = (result.details as { meta?: { shaping?: SpotlightShapingMeta } } | undefined)?.meta?.shaping;
+			expect(shaping).toBeTruthy();
+			expect(server.requests.length).toBeGreaterThan(0);
+			const request = server.requests[0]!;
+			const requestJson = JSON.stringify(server.requests);
+			expect(requestJson).not.toContain("boundary-secret");
+			expect(requestJson).not.toContain("quoted");
+			expect(requestJson).not.toContain("tail-1234567890");
+			expect(request.state.task).not.toContain("boundary-secret");
+			expect(request.state.said).not.toContain("boundary-secret");
+			expect(request.state.intent).not.toContain("boundary-secret");
+			expect(request.state.task.endsWith("[REDACTED]")).toBe(true);
+			expect(request.state.said.endsWith("[REDACTED]")).toBe(true);
+			expect(request.state.intent.endsWith("[REDACTED]")).toBe(true);
+			expect(request.source).not.toContain("boundary-secret");
+			expect(request.source).toContain("[REDACTED]");
+		} finally {
+			if (previous === undefined) delete process.env.SPOTLIGHT_BOUNDARY_SECRET;
+			else process.env.SPOTLIGHT_BOUNDARY_SECRET = previous;
 		}
 	});
 
@@ -1651,6 +1798,109 @@ describe("Spotlight security and route regressions", () => {
 		expect(shaping?.kind).toBe("spotlight");
 		expect(server.requests.length).toBeGreaterThan(0);
 		expect(textOf(result)).toContain("needle payload");
+	});
+
+	test("redacts ACP Bash call context before clamping when secrets are enabled", async () => {
+		const secret = "bash-boundary-secret-1234567890";
+		const previous = process.env.SPOTLIGHT_BASH_BOUNDARY_SECRET;
+		process.env.SPOTLIGHT_BASH_BOUNDARY_SECRET = secret;
+		try {
+			const server = scoringServer();
+			const settings = Settings.isolated({
+				"async.enabled": false,
+				"bash.autoBackground.enabled": false,
+				"secrets.enabled": true,
+				"spotlight.enabled": true,
+				"spotlight.url": server.url,
+				"spotlight.minBytes": 100,
+				"tools.bashOutputHeadBytes": 0,
+				"tools.bashOutputTailBytes": 1024,
+			});
+			const manager = SessionManager.inMemory();
+			const pad = "a".repeat(1_990);
+			const commandPad = "b".repeat(490);
+			manager.appendMessage({
+				role: "user",
+				content: `${pad}${secret} tail`,
+				timestamp: 1,
+			} as UserMessage);
+			manager.appendMessage({
+				role: "assistant",
+				content: [
+					{ type: "text", text: `${pad}${secret} tail` },
+					{
+						type: "toolCall",
+						id: "old-bash",
+						name: "bash",
+						arguments: { command: `${commandPad}${secret} tail` },
+					},
+				],
+				api: "anthropic-messages",
+				provider: "anthropic",
+				model: "test-model",
+				stopReason: "toolUse",
+				usage: {
+					input: 1,
+					output: 1,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 2,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				timestamp: 2,
+			} as AssistantMessage);
+			const lines = Array.from({ length: 250 }, (_, i) =>
+				i === 120
+					? "row 0121 needle payload padding padding padding padding"
+					: `row ${String(i + 1).padStart(4, "0")} payload padding padding padding padding`,
+			);
+			const stubText = `${lines.join("\n")}\n`;
+			const handle: ClientBridgeTerminalHandle = {
+				terminalId: "term-spotlight-secrets",
+				waitForExit: async () => ({ exitCode: 0, signal: null }),
+				currentOutput: async () => ({ output: stubText, truncated: false }),
+				kill: async () => {},
+				release: async () => {},
+			};
+			const bridge: ClientBridge = { capabilities: { terminal: true }, createTerminal: async () => handle };
+			const session = {
+				cwd: process.cwd(),
+				hasUI: false,
+				skills: [],
+				getSessionFile: () => null,
+				settings,
+				getClientBridge: () => bridge,
+				getSessionId: () => "acp-spotlight-secrets-session",
+				getAgentId: () => "0-Main",
+				captureArtifactPublication: () => (content: string, type: string) => manager.saveArtifact(content, type),
+			} as unknown as ToolSession;
+			const context = {
+				settings,
+				sessionManager: createReadonlySessionManager(manager),
+			} as unknown as AgentToolContext;
+			const result = await new BashTool(session).execute(
+				"bash-boundary",
+				{ command: `${pad}${secret} tail` },
+				undefined,
+				undefined,
+				context,
+			);
+			const shaping = (result.details as { meta?: { shaping?: SpotlightShapingMeta } } | undefined)?.meta?.shaping;
+			expect(shaping?.kind).toBe("spotlight");
+			expect(server.requests.length).toBeGreaterThan(0);
+			const request = server.requests[0]!;
+			expect(JSON.stringify(server.requests)).not.toContain("bash-boundary-secret");
+			expect(request.state.task).not.toContain("bash-boundary-secret");
+			expect(request.state.said).not.toContain("bash-boundary-secret");
+			expect(request.state.task.endsWith("[REDACTED]")).toBe(true);
+			expect(request.state.said.endsWith("[REDACTED]")).toBe(true);
+			expect(request.state.commands[0]?.endsWith("[REDACTED]")).toBe(true);
+			expect(request.source).not.toContain("bash-boundary-secret");
+			expect(request.source.endsWith("[REDACTED]")).toBe(true);
+		} finally {
+			if (previous === undefined) delete process.env.SPOTLIGHT_BASH_BOUNDARY_SECRET;
+			else process.env.SPOTLIGHT_BASH_BOUNDARY_SECRET = previous;
+		}
 	});
 
 	test("routes per-call Cursor search through Spotlight postprocessing", async () => {

@@ -420,7 +420,9 @@ export interface BashExecutorOptions {
 	 */
 	confineNetworkMode?: ConfineNetworkMode;
 	/** Builds the per-call context for optional Spotlight shaping when the feature is enabled. */
-	spotlightContext?: SpotlightCallContext | (() => SpotlightCallContext | undefined);
+	spotlightContext?:
+		| SpotlightCallContext
+		| (() => SpotlightCallContext | undefined | Promise<SpotlightCallContext | undefined>);
 	/**
 	 * True when the caller (for example BashTool) appends the standard truncation
 	 * notice before showing a result to the model. Used so Spotlight measures and
@@ -1079,7 +1081,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			Buffer.byteLength(spotlightSource.text, "utf-8") >= spotlightTriggerBytes(spotlightConfig, "bash")
 		) {
 			const context =
-				typeof spotlightContextOption === "function" ? spotlightContextOption() : spotlightContextOption;
+				typeof spotlightContextOption === "function" ? await spotlightContextOption() : spotlightContextOption;
 			if (context) {
 				const baselineMeta = new OutputMetaBuilder();
 				baselineMeta.truncationFromSummary(summary, { direction: "tail" });

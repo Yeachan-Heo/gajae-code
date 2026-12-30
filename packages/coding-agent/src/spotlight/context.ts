@@ -47,9 +47,11 @@ function toolCallBlocks(message: unknown): Array<Record<string, unknown>> {
 	);
 }
 
-function compactValue(value: unknown): string {
+function compactValue(value: unknown, redact?: (text: string) => string): string {
 	try {
-		return JSON.stringify(value);
+		return redact
+			? JSON.stringify(value, (_key, item) => (typeof item === "string" ? redact(item) : item))
+			: JSON.stringify(value);
 	} catch {
 		return String(value);
 	}
@@ -62,10 +64,13 @@ export interface BuildSpotlightCallContextOptions {
 	readonly params?: unknown;
 	/** Override source; defaults to `toolName {json params}`. */
 	readonly source?: string;
+	/** Applied to complete values before truncation or JSON serialization. */
+	readonly redact?: (text: string) => string;
 }
 
 export function buildSpotlightCallContext(options: BuildSpotlightCallContextOptions): SpotlightCallContext {
 	const entries = options.branch;
+	const redact = options.redact ?? ((text: string) => text);
 	let task = "";
 	let said = "";
 	let intent = "";
@@ -73,7 +78,7 @@ export function buildSpotlightCallContext(options: BuildSpotlightCallContextOpti
 	const currentCommand = (() => {
 		const params = parseArguments(options.params);
 		const command = params?.command;
-		return typeof command === "string" ? command : "";
+		return typeof command === "string" ? redact(command) : "";
 	})();
 
 	for (const entry of entries) {
@@ -82,7 +87,7 @@ export function buildSpotlightCallContext(options: BuildSpotlightCallContextOpti
 		if (!message) continue;
 		if (message.role === "user") {
 			if (!task) {
-				const text = textFromContent(message.content).trim();
+				const text = redact(textFromContent(message.content)).trim();
 				if (text) task = clamp(text);
 			}
 			continue;
@@ -93,7 +98,7 @@ export function buildSpotlightCallContext(options: BuildSpotlightCallContextOpti
 			if (name !== "bash" || (options.toolCallId && block.id === options.toolCallId)) continue;
 			const args = parseArguments(block.arguments);
 			const command = args?.command;
-			if (typeof command === "string" && command.trim()) commands.push(clamp(command, 500));
+			if (typeof command === "string" && command.trim()) commands.push(clamp(redact(command), 500));
 		}
 	}
 
@@ -103,16 +108,19 @@ export function buildSpotlightCallContext(options: BuildSpotlightCallContextOpti
 		const message = (entry as { message?: { role?: unknown; content?: unknown; intent?: unknown } }).message;
 		if (!message) continue;
 		if (!said && message.role === "assistant") {
-			const text = textFromContent(message.content).trim();
+			const text = redact(textFromContent(message.content)).trim();
 			if (text) said = clamp(text);
 		}
 		if (!intent) {
 			for (const block of toolCallBlocks(message)) {
 				if (options.toolCallId && block.id === options.toolCallId) {
 					const blockIntent = block.intent;
-					if (typeof blockIntent === "string" && blockIntent.trim()) {
-						intent = clamp(blockIntent.trim());
-						break;
+					if (typeof blockIntent === "string") {
+						const redactedIntent = redact(blockIntent).trim();
+						if (redactedIntent) {
+							intent = clamp(redactedIntent);
+							break;
+						}
 					}
 				}
 			}
@@ -123,16 +131,19 @@ export function buildSpotlightCallContext(options: BuildSpotlightCallContextOpti
 	if (!intent) {
 		const params = parseArguments(options.params);
 		const paramIntent = params?.intent;
-		if (typeof paramIntent === "string") intent = clamp(paramIntent.trim());
+		if (typeof paramIntent === "string") {
+			const redactedIntent = redact(paramIntent).trim();
+			if (redactedIntent) intent = clamp(redactedIntent);
+		}
 	}
 
 	const recentCommands = commands.slice(-3);
 	let source: string;
-	if (options.source !== undefined) source = clamp(options.source, SOURCE_CHARS);
+	if (options.source !== undefined) source = clamp(redact(options.source), SOURCE_CHARS);
 	else if (options.toolName === "bash" && currentCommand) source = clamp(currentCommand, SOURCE_CHARS);
 	else {
 		const params = parseArguments(options.params);
-		const description = params ? compactValue({ ...params, intent: undefined }) : "";
+		const description = params ? compactValue({ ...params, intent: undefined }, redact) : "";
 		source = clamp(`${options.toolName}${description ? ` ${description}` : ""}`, SOURCE_CHARS);
 	}
 

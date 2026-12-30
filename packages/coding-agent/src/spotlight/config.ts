@@ -51,7 +51,7 @@ export function resolveSpotlightConfig(settings: Settings | undefined): Spotligh
  * A secrets-file read/parse/validation failure throws so the caller refuses the scorer request
  * instead of sending unredacted output. An absent file remains a valid empty configuration.
  */
-async function createOutboundRedactor(settings: Settings): Promise<((text: string) => string) | undefined> {
+export async function createOutboundRedactor(settings: Settings): Promise<((text: string) => string) | undefined> {
 	if (settings.get("secrets.enabled") !== true) return undefined;
 	const loaded = await loadSecretsWithStatus(settings.getCwd(), settings.getAgentDir());
 	if (loaded.failed) throw new Error("secrets load failed");

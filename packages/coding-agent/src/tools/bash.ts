@@ -71,7 +71,7 @@ import {
 	registerOwnedIfLineaged,
 	unregisterOwnedRegistration,
 } from "../session/terminal-abort";
-import { resolveSpotlightConfig } from "../spotlight/config";
+import { createOutboundRedactor, resolveSpotlightConfig } from "../spotlight/config";
 import { buildSpotlightCallContext } from "../spotlight/context";
 import type { SpotlightCallContext } from "../spotlight/types";
 import { renderStatusLine } from "../tui";
@@ -1189,17 +1189,28 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		command: string,
 		toolCallId: string | undefined,
 		ctx: AgentToolContext | undefined,
-	): (() => SpotlightCallContext | undefined) | undefined {
+	): (() => Promise<SpotlightCallContext | undefined>) | undefined {
 		if (!this.session.settings.get("spotlight.enabled") || !ctx?.sessionManager) return undefined;
 		const sessionManager = ctx.sessionManager;
-		return () =>
-			buildSpotlightCallContext({
+		const settings = this.session.settings;
+		return async () => {
+			let redact: ((text: string) => string) | undefined;
+			if (settings.get("secrets.enabled") === true) {
+				try {
+					redact = await createOutboundRedactor(settings);
+				} catch {
+					return undefined;
+				}
+			}
+			return buildSpotlightCallContext({
 				branch: sessionManager.getBranch(),
 				toolName: "bash",
 				toolCallId,
 				params: { command },
 				source: command,
+				redact,
 			});
+		};
 	}
 
 	#startManagedBashJob(options: {
@@ -1223,7 +1234,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		/** Accepted activity declaration, mirrored into job progress and result details. */
 		activity?: BashActivityDeclaration;
 		/** Lazy Spotlight call context for shaping large Bash output when enabled. */
-		spotlightContext?: () => SpotlightCallContext | undefined;
+		spotlightContext?: () => SpotlightCallContext | undefined | Promise<SpotlightCallContext | undefined>;
 	}): ManagedBashJobHandle {
 		const manager = this.#resolveOwnedJobManager();
 		if (!manager) {
@@ -2753,7 +2764,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					prepared.processedOutput?.complete &&
 					prepared.processedOutput.text.length > 0
 				) {
-					const context = spotlightContextOption?.();
+					const context = await spotlightContextOption?.();
 					if (context) {
 						const baselineMeta = new OutputMetaBuilder();
 						baselineMeta.truncationFromSummary(prepared.summary, { direction: "tail" });
