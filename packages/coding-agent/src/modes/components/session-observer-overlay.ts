@@ -2585,7 +2585,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			const remainder = bytes.subarray(complete.bytes.length);
 			if (!isValidUtf8Prefix(remainder)) return;
 			const parsed = parseCompleteEntries(complete.bytes, { migrate: true });
-			if (parsed?.hasPatchRecords) {
+			if (parsed?.hasPatchRecords || parsed?.needsMigration) {
 				if (sourceKey) this.#requestDeferredLoad(filePath, current.leafId, sourceKey, { full: true });
 				else this.#scheduleOlderRetry();
 				return;
@@ -3048,7 +3048,7 @@ function cacheWindowedEntries(
 	if (!isValidUtf8Prefix(remainder)) return null;
 	const parsed = parseCompleteEntries(complete.bytes, { migrate: true });
 	if (!parsed) return null;
-	if (parsed.hasPatchRecords && windowStartOffset > 0) return null;
+	if ((parsed.hasPatchRecords || parsed.needsMigration) && windowStartOffset > 0) return null;
 	const entries = contextMessageEntries(parsed.sessionEntries, leafId);
 	return {
 		path: filePath,
@@ -3103,10 +3103,22 @@ function completePrefix(bytes: Buffer): { bytes: Buffer } | undefined {
 	return newline < 0 ? undefined : { bytes: bytes.subarray(0, newline + 1) };
 }
 
+function headerlessEntriesNeedMigration(entries: readonly SessionEntry[]): boolean {
+	return entries.some(entry => {
+		const record = entry as { id?: unknown; parentId?: unknown };
+		if (typeof record.id !== "string" || !("parentId" in record)) return true;
+		if (entry.type === "message") {
+			const role = (entry.message as { role?: unknown } | undefined)?.role;
+			if (role === "hookMessage") return true;
+		}
+		return false;
+	});
+}
+
 function parseCompleteEntries(
 	bytes: Buffer,
 	options: { migrate?: boolean } = {},
-): { sessionEntries: SessionEntry[]; model?: string; hasPatchRecords: boolean } | null {
+): { sessionEntries: SessionEntry[]; model?: string; hasPatchRecords: boolean; needsMigration: boolean } | null {
 	try {
 		const text = FATAL_UTF8_DECODER.decode(bytes);
 		let hasPatchRecords = false;
@@ -3123,10 +3135,12 @@ function parseCompleteEntries(
 		}
 		const parsed = parseSessionEntries(text);
 		if (options.migrate && parsed.some(entry => entry.type === "session")) migrateSessionEntries(parsed);
+		const sessionEntries = parsed.filter((entry): entry is SessionEntry => entry.type !== "session");
 		return {
-			sessionEntries: parsed.filter((entry): entry is SessionEntry => entry.type !== "session"),
+			sessionEntries,
 			model: modelFromEntries(parsed),
 			hasPatchRecords,
+			needsMigration: headerlessEntriesNeedMigration(sessionEntries),
 		};
 	} catch {
 		return null;

@@ -1032,6 +1032,44 @@ describe("Agent Hub immediate open and deferred retained loading", () => {
 		}
 	});
 
+	test("bounded preview migrates legacy v1 messages instead of accepting a headerless tail", async () => {
+		const directory = await tempDir();
+		const file = path.join(directory, "window-legacy-v1.jsonl");
+		const header = JSON.stringify({
+			type: "session",
+			version: 1,
+			id: "legacy-window-session",
+			timestamp: "2025-01-01T00:00:00.000Z",
+			cwd: "/workspace",
+		});
+		const pad = JSON.stringify({
+			type: "custom",
+			timestamp: "2025-01-01T00:00:01.000Z",
+			customType: "pad",
+			data: { text: "P".repeat(300 * 1024) },
+		});
+		const legacyMessage = (text: string, timestamp: number) =>
+			JSON.stringify({
+				type: "message",
+				timestamp: "2025-01-01T00:00:02.000Z",
+				message: { role: "user", content: text, timestamp },
+			});
+		await Bun.write(
+			file,
+			`${[header, pad, legacyMessage("LEGACY-FIRST", 1), legacyMessage("LEGACY-SECOND", 2)].join("\n")}\n`,
+		);
+		const registry = mainRegistry();
+		const rows = [retainedRow("child", { sessionFile: file })];
+		const overlay = hostedOverlay(registry, () => rows);
+		const preview = () => overlay.renderHubDetail(120, 30, { previewKey: "GJC:child" }).join("\n");
+		try {
+			await waitFor(() => preview().includes("LEGACY-SECOND"), 1000);
+			expect(preview()).toContain("LEGACY-FIRST");
+		} finally {
+			overlay.dispose();
+		}
+	});
+
 	test("bounded preview preserves entry_patch replacements inside a headerless window", async () => {
 		const directory = await tempDir();
 		const file = path.join(directory, "window-entry-patch.jsonl");
