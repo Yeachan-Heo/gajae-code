@@ -466,4 +466,72 @@ describe("SearchTool internal URL resolution", () => {
 		).rejects.toThrow("not authorized");
 		expect(calls).toHaveLength(0);
 	});
+
+	// Both sessions authorize the same store. Only the SDK manager token distinguishes them.
+	function sharedArtifactSession() {
+		const manager = new ArtifactManager(artifactsDir);
+		const original = Symbol();
+		let owner = original;
+		let reads = 0;
+		const session = createSession({
+			getSessionId: () => "same-session",
+			getSessionIdentityGeneration: () => 7,
+			getArtifactOwnerToken: () => owner,
+			getArtifactManager: () => {
+				if (owner !== original) reads++;
+				return manager;
+			},
+			isArtifactManagerAuthorized: candidate => candidate === manager,
+			getAuthorizedArtifactsDirs: () => [artifactsDir],
+		});
+		return {
+			session,
+			switchOwner: () => {
+				owner = Symbol();
+			},
+			successorReads: () => reads,
+		};
+	}
+
+	it("rejects delayed artifact capture after an earlier await without touching the new manager", async () => {
+		await Bun.write(path.join(artifactsDir, "4.bash.log"), "artifact needle line\n");
+		const archivePath = path.join(tmpDir, "bundle.tar.gz");
+		await Bun.write(
+			archivePath,
+			await new Bun.Archive({ "note.txt": "archive needle line\n" }, { compress: "gzip" }).bytes(),
+		);
+
+		const { session, switchOwner, successorReads } = sharedArtifactSession();
+		const tool = new SearchTool(session);
+		queueMicrotask(switchOwner);
+
+		await expect(
+			tool.execute("test-call", {
+				pattern: "needle",
+				paths: [`${archivePath}:note.txt`, "artifact://4"],
+			}),
+		).rejects.toThrow("Session artifact read is not authorized");
+		expect(successorReads()).toBe(0);
+	});
+
+	it("rejects mixed artifact search when the session owner changes before result delivery", async () => {
+		await Bun.write(path.join(artifactsDir, "4.bash.log"), "artifact needle line\n");
+		await Bun.write(path.join(tmpDir, "mixed.txt"), "mixed needle line\n");
+
+		const { session, switchOwner, successorReads } = sharedArtifactSession();
+		const { grep, calls } = createRecordedGrep(options => {
+			switchOwner();
+			return grepResultForMix(options.pattern);
+		});
+		const tool = new SearchTool(session, { grep });
+
+		await expect(
+			tool.execute("test-call", {
+				pattern: "needle",
+				paths: ["artifact://4", "mixed.txt"],
+			}),
+		).rejects.toThrow("Session artifact read is not authorized");
+		expect(calls.map(call => path.resolve(call.path))).toEqual([path.resolve(tmpDir, "mixed.txt")]);
+		expect(successorReads()).toBe(0);
+	});
 });
