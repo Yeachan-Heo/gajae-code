@@ -7,6 +7,14 @@ import { VirtualTerminal } from "./virtual-terminal";
 
 const plain = (lines: string[]): string[] => lines.map(line => Bun.stripANSI(line).trimEnd());
 
+class FullWidthLine implements Component {
+	constructor(private readonly ch: string = "─") {}
+	render(width: number): string[] {
+		return [this.ch.repeat(Math.max(1, width))];
+	}
+	invalidate() {}
+}
+
 class WrappedLines implements Component {
 	lines: string[];
 	constructor(lines: string[]) {
@@ -153,11 +161,21 @@ class GhosttyHostTerminal implements Terminal {
 	#onInput?: (data: string) => void;
 	#onResize?: () => void;
 	#pendingResize: Promise<void> = Promise.resolve();
+	#altWidthDelta: number;
+	#deferPrimaryWidthRestore: boolean;
+	#restoreCursorRow?: number;
 
-	constructor(cols: number, rows: number) {
+	constructor(
+		cols: number,
+		rows: number,
+		options: { altWidthDelta?: number; deferPrimaryWidthRestore?: boolean; restoreCursorRow?: number } = {},
+	) {
 		this.primary = new GhosttyPrimaryTerminal(cols, rows);
 		this.#cols = cols;
 		this.#rows = rows;
+		this.#altWidthDelta = options.altWidthDelta ?? 0;
+		this.#deferPrimaryWidthRestore = options.deferPrimaryWidthRestore ?? false;
+		this.#restoreCursorRow = options.restoreCursorRow;
 	}
 	get alternateScreenActive(): boolean {
 		return this.#requestedAlt || this.#screenAlt;
@@ -196,8 +214,27 @@ class GhosttyHostTerminal implements Terminal {
 			const segment = rest.slice(0, next);
 			if (!this.#screenAlt && segment.length > 0) this.primary.write(segment);
 			this.#screenAlt = mode === "enter";
+			if (mode === "enter") {
+				if (this.#altWidthDelta !== 0) this.resize(this.#cols + this.#altWidthDelta, this.#rows);
+			} else if (this.#altWidthDelta !== 0) {
+				this.primary.resize(this.#cols - this.#altWidthDelta, this.#rows);
+				if (!this.#deferPrimaryWidthRestore) {
+					this.#cols -= this.#altWidthDelta;
+					this.#onResize?.();
+				}
+			}
+			if (mode === "leave" && this.#restoreCursorRow !== undefined) {
+				this.primary.write(`\x1b[${Math.max(1, Math.min(this.#rows, this.#restoreCursorRow))};1H`);
+			}
 			rest = rest.slice(next + 8);
 		}
+	}
+	restorePrimaryWidth(): void {
+		if (this.#altWidthDelta === 0) return;
+		const target = this.#cols - this.#altWidthDelta;
+		if (this.primary.columns !== target) this.primary.resize(target, this.#rows);
+		this.#cols = target;
+		this.#onResize?.();
 	}
 	get columns(): number {
 		return this.#cols;
@@ -245,6 +282,9 @@ class GhosttyHostTerminal implements Terminal {
 	}
 	getScrollBuffer(): string[] {
 		return this.primary.getScrollBuffer();
+	}
+	getCursorPosition(): { row: number; col: number } {
+		return this.primary.getCursorPosition();
 	}
 	async waitForRender(): Promise<void> {
 		await this.#pendingResize;
@@ -861,6 +901,186 @@ test("shell exit keeps temporary selector chrome out of scrollback", async () =>
 			ui.stop();
 		}
 	}
+}, 60_000);
+
+test("fixed-size shell open while the transcript is shorter than the terminal keeps every Main line", async () => {
+	const term = new GhosttyHostTerminal(117, 41);
+	term.write("shell-history-0\r\nshell-history-1\r\n");
+	await term.flush();
+	const ui = new TUI(term as unknown as Terminal, true, { widthSettleMs: 0 });
+	const chat = new Container();
+	const stream = new WrappedLines([]);
+	chat.addChild(new WrappedLines(["PROMPT-1", "PROMPT-2"]));
+	chat.addChild(stream);
+	const status = new WrappedLines(["status-0", "status-1", "status-2", `${CURSOR_MARKER}[editor]`]);
+	ui.addChild(chat);
+	ui.setViewportAnchorComponent(chat);
+	ui.addChild(status);
+	ui.setBottomPinnedComponent(status);
+	ui.setViewportOutputSource({ identity: "chat", revision: 0n });
+	const markers: string[] = [];
+	let revision = 0n;
+	const push = (count: number) => {
+		for (let i = 0; i < count; i++) {
+			const id = `S${String(markers.length + 1).padStart(3, "0")}`;
+			markers.push(id);
+			stream.lines.push(`M${id}E RIVER-tick-${markers.length} 한글 wrap ${"a".repeat(80)}`);
+		}
+		revision++;
+		ui.setViewportOutputSource({ identity: "chat", revision });
+		ui.requestRender();
+	};
+	const host = makeShellHost();
+	const failures: string[] = [];
+	ui.start();
+	ui.requestRender();
+	await waitForShellRender(term);
+	push(5);
+	await waitForShellRender(term);
+	try {
+		// Open while the frame is shorter than the terminal height.
+		ui.enterShell(host);
+		await waitForShellRender(term);
+		// Stream well past the terminal height before the first close.
+		push(70);
+		await Bun.sleep(5);
+		ui.exitShell();
+		await waitForShellRender(term);
+		failures.push(...ghosttyMarkerProblems(term, markers).map(problem => `first-close:${problem}`));
+		for (let cycle = 0; cycle < 10; cycle++) {
+			push(1);
+			await waitForShellRender(term);
+			ui.enterShell(host);
+			await waitForShellRender(term);
+			push(2);
+			await waitForShellRender(term);
+			ui.exitShell();
+			await waitForShellRender(term);
+			failures.push(...ghosttyMarkerProblems(term, markers).map(problem => `cycle-${cycle}:${problem}`));
+		}
+	} finally {
+		ui.stop();
+	}
+	expect(failures).toEqual([]);
+}, 60_000);
+
+test("Herdr alternate-screen one-column width change keeps Main markers once and in order", async () => {
+	const term = new GhosttyHostTerminal(117, 41, { altWidthDelta: 1, deferPrimaryWidthRestore: true });
+	term.write("shell-history-0\r\nshell-history-1\r\n");
+	await term.flush();
+	const ui = new TUI(term as unknown as Terminal, true, { widthSettleMs: 0 });
+	const chat = new Container();
+	const stream = new WrappedLines([]);
+	chat.addChild(new FullWidthLine());
+	chat.addChild(new FullWidthLine());
+	chat.addChild(new WrappedLines(["PROMPT-1", "PROMPT-2"]));
+	chat.addChild(new FullWidthLine());
+	chat.addChild(new FullWidthLine());
+	chat.addChild(stream);
+	const status = new WrappedLines(["status-0", "status-1", "status-2", `${CURSOR_MARKER}[editor]`]);
+	ui.addChild(chat);
+	ui.setViewportAnchorComponent(chat);
+	ui.addChild(status);
+	ui.setBottomPinnedComponent(status);
+	ui.setViewportOutputSource({ identity: "chat", revision: 0n });
+	const markers: string[] = [];
+	let revision = 0n;
+	const push = (count: number) => {
+		for (let i = 0; i < count; i++) {
+			const id = `S${String(markers.length + 1).padStart(3, "0")}`;
+			markers.push(id);
+			stream.lines.push(`M${id}E RIVER-tick-${markers.length} 한글 wrap ${"a".repeat(80)}`);
+		}
+		revision++;
+		ui.setViewportOutputSource({ identity: "chat", revision });
+		ui.requestRender();
+	};
+	const host = makeShellHost();
+	const failures: string[] = [];
+	ui.start();
+	ui.requestRender();
+	await waitForShellRender(term);
+	push(5);
+	await waitForShellRender(term);
+	try {
+		ui.enterShell(host);
+		await waitForShellRender(term);
+		push(70);
+		await Bun.sleep(5);
+		ui.exitShell();
+		await waitForShellRender(term);
+		// Herdr restores the primary pane width after the first primary-screen render.
+		term.restorePrimaryWidth();
+		ui.requestResizeRender();
+		await waitForShellRender(term);
+		failures.push(...ghosttyMarkerProblems(term, markers).map(problem => `first-close:${problem}`));
+		for (let cycle = 0; cycle < 9; cycle++) {
+			push(1);
+			await waitForShellRender(term);
+			ui.enterShell(host);
+			await waitForShellRender(term);
+			push(2);
+			await waitForShellRender(term);
+			ui.exitShell();
+			await waitForShellRender(term);
+			term.restorePrimaryWidth();
+			ui.requestResizeRender();
+			await waitForShellRender(term);
+			failures.push(...ghosttyMarkerProblems(term, markers).map(problem => `cycle-${cycle}:${problem}`));
+		}
+	} finally {
+		ui.stop();
+	}
+	expect(failures).toEqual([]);
+}, 60_000);
+
+test("Herdr fixed-size shell exit ignores the host-restored 1049 cursor position", async () => {
+	const term = new GhosttyHostTerminal(117, 41, { restoreCursorRow: 3 });
+	term.write("shell-history-0\r\nshell-history-1\r\n");
+	await term.flush();
+	const ui = new TUI(term as unknown as Terminal, true, { widthSettleMs: 0 });
+	const chat = new Container();
+	const stream = new WrappedLines([]);
+	chat.addChild(new WrappedLines(["PROMPT-1", "PROMPT-2"]));
+	chat.addChild(stream);
+	const status = new WrappedLines(["status-0", "status-1", "status-2", `${CURSOR_MARKER}[editor]`]);
+	ui.addChild(chat);
+	ui.setViewportAnchorComponent(chat);
+	ui.addChild(status);
+	ui.setBottomPinnedComponent(status);
+	ui.setViewportOutputSource({ identity: "chat", revision: 0n });
+	const markers: string[] = [];
+	let revision = 0n;
+	const push = (count: number) => {
+		for (let i = 0; i < count; i++) {
+			const id = `S${String(markers.length + 1).padStart(3, "0")}`;
+			markers.push(id);
+			stream.lines.push(`M${id}E RIVER-tick-${markers.length} row`);
+		}
+		revision++;
+		ui.setViewportOutputSource({ identity: "chat", revision });
+		ui.requestRender();
+	};
+	const host = makeShellHost();
+	const failures: string[] = [];
+	ui.start();
+	ui.requestRender();
+	await waitForShellRender(term);
+	push(5);
+	await waitForShellRender(term);
+	try {
+		ui.enterShell(host);
+		await waitForShellRender(term);
+		push(3);
+		await Bun.sleep(5);
+		ui.exitShell();
+		await waitForShellRender(term);
+		failures.push(...ghosttyMarkerProblems(term, markers).map(problem => `exit:${problem}`));
+		expect(term.getCursorPosition().row).toBe(term.getScrollBuffer().length - 1);
+	} finally {
+		ui.stop();
+	}
+	expect(failures).toEqual([]);
 }, 60_000);
 
 const tmuxAvailable = Bun.spawnSync(["tmux", "-V"], { stdout: "ignore", stderr: "ignore" }).exitCode === 0;

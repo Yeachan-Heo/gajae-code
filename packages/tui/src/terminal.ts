@@ -150,6 +150,8 @@ export interface Terminal {
 
 	/** Enter or leave the terminal's alternate screen buffer. */
 	setAlternateScreen?(enabled: boolean, options?: { emit?: boolean }): void;
+	/** Ask the terminal host to refresh cached grid dimensions (for example after leaving mode 1049). */
+	refreshWindowSize?(): void;
 	/** True while the alternate screen buffer owns the display. */
 	readonly alternateScreenActive?: boolean;
 
@@ -442,6 +444,21 @@ export class ProcessTerminal implements Terminal {
 		if (this.#alternateScreenActive === enabled) return;
 		this.#alternateScreenActive = enabled;
 		if (this.#started && options?.emit !== false) this.#safeWrite(enabled ? "\x1b[?1049h" : "\x1b[?1049l");
+	}
+
+	refreshWindowSize(): void {
+		if (
+			process.stdout.isTTY &&
+			"_refreshSize" in process.stdout &&
+			typeof process.stdout._refreshSize === "function"
+		) {
+			process.stdout._refreshSize();
+		}
+		try {
+			if (process.platform !== "win32") process.kill(process.pid, "SIGWINCH");
+		} catch {
+			// Ignore refresh failures; the regular host resize event remains the fallback.
+		}
 	}
 
 	start(onInput: (data: string) => void, onResize: () => void): void {
@@ -1188,6 +1205,10 @@ export class ProcessTerminal implements Terminal {
 
 	write(data: string): void {
 		this.#safeWrite(data);
+	}
+
+	#safeWrite(data: string): void {
+		if (this.#dead) return;
 		if (this.#writeLogPath) {
 			try {
 				fs.appendFileSync(this.#writeLogPath, data, { encoding: "utf8" });
@@ -1195,10 +1216,6 @@ export class ProcessTerminal implements Terminal {
 				// Ignore logging errors
 			}
 		}
-	}
-
-	#safeWrite(data: string): void {
-		if (this.#dead) return;
 		// Skip control sequences when stdout isn't a TTY (piped output, tests, log
 		// files). They serve no purpose there and would surface as visible noise.
 		if (!process.stdout.isTTY) return;
