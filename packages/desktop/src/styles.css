@@ -155,11 +155,24 @@ p, h1, h2, h3, button, label, small, summary, .message-text { word-break: keep-a
 .session-star { flex: none; color: var(--accent); fill: currentColor; }
 .sidebar-slot { flex: none; }
 .sidebar-slot[data-floating] { position: fixed; inset: 0 auto 0 0; width: 8px; z-index: 20; }
-/* Keep the pointer over the slot even while the panel is still sliding into place. */
+/* The hit area stays still while the preview fades and shifts. */
 .sidebar-slot[data-preview] { width: 264px; }
 .desktop-sidebar { height: 100%; }
-.desktop-sidebar[data-floating] { transform: translateX(-100%); transition: transform 180ms ease-out; }
-.desktop-sidebar[data-preview] { transform: translateX(0); box-shadow: var(--shadow-soft); }
+.desktop-sidebar[data-floating] {
+	visibility: hidden;
+	pointer-events: none;
+	opacity: 0;
+	transform: translateX(-12px);
+	box-shadow: var(--shadow-soft);
+	transition: opacity 220ms ease-in-out, transform 220ms ease-in-out, visibility 220ms;
+}
+.desktop-sidebar[data-preview] {
+	visibility: visible;
+	pointer-events: auto;
+	opacity: 1;
+	transform: translateX(0);
+	transition: opacity 180ms ease-out, transform 180ms cubic-bezier(0.2, 0.75, 0.3, 1);
+}
 .sidebar-heading, .project-heading, .toolbar, .modal header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .project-heading { justify-content: flex-start; }
 .sidebar-heading { padding: 4px; }

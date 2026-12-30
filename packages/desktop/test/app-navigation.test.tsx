@@ -268,7 +268,10 @@ async function waitForSidebarSlide(page: Page, hidden: boolean): Promise<void> {
 		const node = document.querySelector<HTMLElement>(".desktop-sidebar");
 		if (!node) return false;
 		const rect = node.getBoundingClientRect();
-		const expectedX = hidden ? -width : 0;
+		const style = getComputedStyle(node);
+		if (style.visibility !== (hidden ? "hidden" : "visible") || style.opacity !== (hidden ? "0" : "1")) return false;
+		if (hidden && (style.pointerEvents !== "none" || node.contains(document.elementFromPoint(120, 200)))) return false;
+		const expectedX = hidden ? -12 : 0;
 		if (Math.abs(rect.left - expectedX) > 0.01 || Math.abs(rect.width - width) > 0.01) return false;
 		const isLoaderTurn = (animation: Animation) => {
 			if (!(animation instanceof CSSAnimation)) return false;
@@ -1125,7 +1128,7 @@ suite("mounted desktop navigation", () => {
 			await page.setViewport({ width: 700, height: 800 });
 			await page.waitForSelector('.desktop-sidebar[data-floating][inert]');
 			await waitForSidebarSlide(page, true);
-			expect(await sidebarState(page)).toMatchObject({ floating: true, preview: false, inert: true, x: -264, width: 264 });
+			expect(await sidebarState(page)).toMatchObject({ floating: true, preview: false, inert: true, x: -12, width: 264 });
 			expect(await page.$('.toolbar .sidebar-toggle')).not.toBeNull();
 			expect(await page.$eval('.toolbar .sidebar-toggle', node => node.getAttribute("aria-expanded"))).toBe("false");
 			expect(await page.$eval('.sidebar-slot', node => node.getBoundingClientRect().width)).toBe(8);
@@ -1184,7 +1187,7 @@ suite("mounted desktop navigation", () => {
 			await page.click('.desktop-sidebar .sidebar-toggle');
 			await page.waitForSelector('.desktop-sidebar[data-floating][inert]');
 			await waitForSidebarSlide(page, true);
-			expect(await sidebarState(page)).toMatchObject({ floating: true, preview: false, inert: true, x: -264, width: 264 });
+			expect(await sidebarState(page)).toMatchObject({ floating: true, preview: false, inert: true, x: -12, width: 264 });
 			expect(await page.$eval('.toolbar .sidebar-toggle', node => [node.getAttribute("aria-label"), node.getAttribute("aria-expanded")])).toEqual(["Expand sidebar", "false"]);
 			expect(await page.$eval('.sidebar-slot', node => node.getBoundingClientRect().width)).toBe(8);
 			const hiddenLayout = await layout();
@@ -1207,7 +1210,7 @@ suite("mounted desktop navigation", () => {
 			await page.mouse.move(500, 450);
 			await page.waitForSelector('.desktop-sidebar[data-floating][inert]:not([data-preview])');
 			await waitForSidebarSlide(page, true);
-			expect(await sidebarState(page)).toMatchObject({ floating: true, preview: false, inert: true, x: -264, width: 264 });
+			expect(await sidebarState(page)).toMatchObject({ floating: true, preview: false, inert: true, x: -12, width: 264 });
 			expect(await layout()).toEqual(hiddenLayout);
 			expect(await page.$eval('.sidebar-slot', node => node.getBoundingClientRect().width)).toBe(8);
 		} finally { await context.close(); }
@@ -1377,7 +1380,7 @@ suite("mounted desktop navigation", () => {
 			await page.reload();
 			await page.waitForSelector('.desktop-sidebar[data-floating][inert] .session-row');
 			await waitForSidebarSlide(page, true);
-			expect(await sidebarState(page)).toMatchObject({ floating: true, preview: false, inert: true, x: -264, width: 264 });
+			expect(await sidebarState(page)).toMatchObject({ floating: true, preview: false, inert: true, x: -12, width: 264 });
 			expect(await saved()).toBe("true");
 			expect(await page.$eval('.toolbar .sidebar-toggle', node => node.getAttribute("aria-label"))).toBe("Expand sidebar");
 			// Hovering the left edge reveals the same full sidebar over the conversation.
