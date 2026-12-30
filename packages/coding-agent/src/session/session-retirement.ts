@@ -63,7 +63,7 @@ export interface SessionRetirementContinuation {
 const SESSION_FORMAT_HEADER_MAX_BYTES = 64 * 1024;
 
 type SessionTranscriptFormatInspection =
-	| { kind: "supported"; recheck: () => string | undefined }
+	| { kind: "supported"; cwd: string; recheck: () => string | undefined }
 	| { kind: "unsupported"; reason: string }
 	| { kind: "failed"; reason: "transcript_header_check_failed" | "artifact_namespace_check_failed" };
 
@@ -111,6 +111,7 @@ export function inspectSessionTranscriptFormatBounded(
 	const expected = snapshot.identity;
 	return {
 		kind: "supported",
+		cwd: header.cwd,
 		recheck() {
 			try {
 				const current = fs.lstatSync(transcriptPath, { bigint: true });
@@ -327,6 +328,9 @@ async function planSessionRetirement(
 			? { kind: "cleanup_pending", reason, gcContinuationReceipt: partialReceipt }
 			: { kind: "kept", reason };
 	if (formatReason && !ownerLocator) return { kind: "kept", reason: formatReason };
+	// A replacement transcript without a locator must not bypass a prior
+	// owner's journal or a failed discovery by taking the ordinary delete path.
+	if (!ownerLocator && guard.retirementPending) return { kind: "kept", reason: "retirement_journal_protected" };
 	if (ownerLocator) {
 		if (!continuation) return { kind: "kept", reason: "task_artifact_owner_context_missing" };
 		try {

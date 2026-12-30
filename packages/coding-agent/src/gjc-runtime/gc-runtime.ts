@@ -47,6 +47,7 @@ import type { ManagedGcSessionRetirementReceipt } from "../session/internal/mana
 import {
 	discoverManagedGcSessionRetirementReceipts,
 	resolveManagedGcScopeForRead,
+	sweepUnjournaledGcArtifacts,
 } from "../session/internal/managed-session-scope";
 import { taskArtifactOwnerLocatorFromTranscriptBytes } from "../session/internal/task-artifact-owner-transcript";
 import {
@@ -1375,10 +1376,13 @@ async function runGcDiskSessions(input: {
 	try {
 		const entries = await fsp.readdir(surface.root, { withFileTypes: true });
 		if (entries.some(entry => entry.name.startsWith("v2-"))) {
-			const byPath = new Map(transcripts.map(transcript => [path.resolve(transcript.path), transcript]));
+			// Discovery canonicalizes trusted roots; the scan may use a parent alias.
+			const byPath = new Map(
+				transcripts.map(transcript => [path.relative(surface.root, transcript.path), transcript]),
+			);
 			const journals = await discoverManagedGcSessionRetirementReceipts({ agentDir, sessionsRoot: surface.root });
-			orphanReceipts = journals.filter(({ receipt }) => {
-				const live = byPath.get(path.resolve(receipt.transcriptPath));
+			orphanReceipts = journals.filter(({ scope, receipt }) => {
+				const live = byPath.get(path.relative(scope.sessionsRoot, receipt.transcriptPath));
 				// The age policy may change between a failed detach and replay. Even
 				// a non-candidate's directory can be bound by a durable receipt.
 				if (live) live.fence.protectRetirementFiles();
@@ -2112,6 +2116,7 @@ async function runGcDiskArtifacts(input: {
 				// check protects the whole directory, just as it protects the transcript.
 				let formatProtection: { reason: string; withheld: boolean } | undefined;
 				let recheckRetention: (() => string | undefined) | undefined;
+				let managedCwd: string | undefined;
 				if (retained === undefined && entries.length > 0) {
 					for (const entry of entries) transcript.fence.observe(entry.name);
 					const inspection = inspectSessionTranscriptFormatBounded(transcript.path, transcript.fence);
@@ -2119,11 +2124,15 @@ async function runGcDiskArtifacts(input: {
 						formatProtection = { reason: inspection.reason, withheld: inspection.kind === "failed" };
 					else if (transcript.fence.retirementPending)
 						formatProtection = { reason: "retirement_journal_protected", withheld: true };
-					else recheckRetention = inspection.recheck;
+					else {
+						recheckRetention = inspection.recheck;
+						if (/^v2-[a-z2-7]{52}$/u.test(path.basename(transcript.directory))) managedCwd = inspection.cwd;
+					}
 				}
 
 				const keep =
 					retained === undefined && formatProtection === undefined ? artifactRetentionReasons(entries) : undefined;
+				const candidates: { record: GcDiskRecord; stat: Stats }[] = [];
 				for (const entry of entries) {
 					const target = path.join(directory, entry.name);
 					const record: GcDiskRecord = {
@@ -2214,23 +2223,55 @@ async function runGcDiskArtifacts(input: {
 					record.action = "would_reclaim";
 					record.reason = "unreferenced_by_any_live_session";
 
-					if (!prune) continue;
-					const removal = await removeGcDiskEntry(target, stat, recheckRetention);
-					if (!removal.removed && removal.withheld) {
-						formatProtection = { reason: removal.reason, withheld: true };
-						withheld++;
-						withheldBytes += record.bytes;
+					if (prune) candidates.push({ record, stat });
+				}
+				if (!candidates.length || !recheckRetention) continue;
+				const check = recheckRetention;
+				const sweep = async (assertOwned?: () => void) => {
+					for (const { record, stat } of candidates) {
+						const removal = await removeGcDiskEntry(record.path, stat, () => {
+							assertOwned?.();
+							return formatProtection?.reason ?? check();
+						});
+						if (!removal.removed && removal.withheld) {
+							formatProtection = { reason: removal.reason, withheld: true };
+							withheld++;
+							withheldBytes += record.bytes;
+						}
+						if (removal.removed) record.action = "reclaimed";
+						else if (removal.failed) {
+							record.action = "reclaim_failed";
+							record.reason = removal.reason;
+							record.error = removal.reason;
+						} else {
+							record.action = "keep";
+							record.reason = removal.reason;
+							if (removal.withheld) record.withheld = true;
+						}
 					}
-					if (removal.removed) record.action = "reclaimed";
-					else if (removal.failed) {
-						record.action = "reclaim_failed";
-						record.reason = removal.reason;
-						record.error = removal.reason;
-					} else {
-						record.action = "keep";
-						record.reason = removal.reason;
-						if (removal.withheld) record.withheld = true;
-					}
+				};
+				if (managedCwd === undefined) {
+					await sweep();
+					continue;
+				}
+				try {
+					const resolved = resolveManagedGcScopeForRead({ cwd: managedCwd, agentDir, sessionsRoot: surface.root });
+					if (
+						resolved.kind === "resolved" &&
+						resolved.scope.directoryPath === path.resolve(transcript.directory) &&
+						(await sweepUnjournaledGcArtifacts(resolved.scope, transcript.path, sweep))
+					)
+						continue;
+				} catch (error) {
+					errors.push({ surface: "artifacts", scope: directory, message: gcDiskErrorText(error) });
+				}
+				for (const { record } of candidates) {
+					if (record.action !== "would_reclaim") continue;
+					record.action = "keep";
+					record.reason = "retirement_journal_protected";
+					record.withheld = true;
+					withheld++;
+					withheldBytes += record.bytes;
 				}
 			}
 

@@ -103,6 +103,7 @@ import {
 } from "../task-artifact-owner-codec";
 import { verifyTaskArtifactOwnerPhysicalRetirement } from "../task-artifact-owner-retirement";
 import { artifactTreePayloadAbsent, artifactTreeReplayCompatible } from "./artifact-tree-replay";
+import { captureGcArtifactPlan } from "./legacy-artifact-gc-fence";
 import {
 	continuationExtendsPrevious,
 	type ManagedGcSessionRetirementReceipt,
@@ -2921,6 +2922,23 @@ async function withManagedGcRetirementJournal<T>(
 	return result as T;
 }
 
+/** Serialize the managed per-file sweep with preparation. Never infer absence
+ * from a prior discovery pass: another collector can prepare in the meantime. */
+export async function sweepUnjournaledGcArtifacts(
+	scope: ManagedScope,
+	transcriptPath: string,
+	sweep: (assertOwned: () => void) => Promise<void>,
+): Promise<boolean> {
+	return withManagedGcRetirementJournal(scope, transcriptPath, async (_trusted, store, lock) => {
+		if (store.descriptorExpected(managedGcRetirementReceiptRelativePath(transcriptPath, "prepared"))) return false;
+		await sweep(() => {
+			lock.assertOwned();
+			store.assertBound();
+		});
+		return true;
+	});
+}
+
 /** Read the prepared authority first, then strictly validate every later receipt against it. */
 export async function readManagedGcSessionRetirementReceipt(
 	scope: ManagedScope,
@@ -4090,6 +4108,15 @@ export async function publishManagedGcSessionRetirementReceipt(
 		if (!current) {
 			if (receipt.state !== "prepared") throw new Error("task_artifact_owner_continuation_state_order_invalid");
 			assertManagedGcTranscriptUnchangedOrAbsent(scope, target, false);
+			// A sweep may have won the journal lock after the caller captured its plan.
+			if (
+				receipt.artifactPlan &&
+				!deepSame(
+					receipt.artifactPlan,
+					captureGcArtifactPlan(receipt.transcriptPath, receipt.artifactPlan.quarantineName),
+				)
+			)
+				throw new Error("artifact_directory_changed");
 			const capturedEvidence = captureTaskArtifactOwnerDeletionEvidence(
 				trusted.ownerContext,
 				target.sessionId,
