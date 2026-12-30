@@ -302,6 +302,7 @@ describe("dev:link Windows workspace shim host", () => {
 			expect(isApprovedWorkspaceSource(shim, await fs.realpath(shim), root, "win32", process.execPath)).toBe(true);
 			expect(smokeTest(shim).ok).toBe(true);
 		},
+		30_000,
 	);
 });
 

@@ -9,18 +9,27 @@ import { type FilesystemScope, parseFilesystemScope } from "../../session/sessio
 import { isSessionTranscriptFileName } from "./format";
 import type { ManagedFileSnapshot } from "./inspection";
 import {
+	canonicalDeviceId,
+	canonicalFileId,
+	canonicalPersistedDeviceId,
+	captureManagedDirectoryIdentity,
 	captureManagedFileNoFollow,
 	captureManagedFileNoFollowBounded,
 	captureManagedFilePrefixNoFollow,
 	identity as fileIdentity,
 	inspectManagedFileNoFollow,
+	isRefsFileSystem,
 	MANAGED_ARTIFACT_MAX_FILE_BYTES,
 	MANAGED_ARTIFACT_MAX_FILES,
 	MANAGED_ARTIFACT_MAX_TOTAL_BYTES,
 	MANAGED_SESSION_READ_RANGE_MAX_BYTES,
+	normalizeWindowsFileId,
 	sameIdentity,
+	U64_MAX,
 	validateManagedArtifactTree,
 	validateNativeSecurityResult,
+	windowsVolumeGuidForDirectory,
+	windowsVolumeGuidFromCanonicalPath,
 } from "./inspection";
 import type { ResumeSessionIdentity } from "./storage";
 
@@ -53,6 +62,39 @@ export interface ManagedScope {
 	directoryName: string;
 	directoryPath: string;
 	platform: "posix" | "win32";
+}
+
+export interface VerifiedWindowsSerialRenumbering {
+	readonly volumeGuid: string;
+	readonly previousDev: bigint;
+	readonly currentDev: bigint;
+}
+
+const verifiedWindowsSerialRenumberings = new WeakMap<ManagedScope, VerifiedWindowsSerialRenumbering[]>();
+
+/** Record one verified same-volume Windows serial transition observed for a retained scope. */
+export function recordVerifiedWindowsSerialRenumbering(
+	scope: ManagedScope,
+	transition: VerifiedWindowsSerialRenumbering,
+): void {
+	const recorded = verifiedWindowsSerialRenumberings.get(scope) ?? [];
+	if (
+		!recorded.some(
+			item =>
+				item.volumeGuid === transition.volumeGuid &&
+				item.previousDev === transition.previousDev &&
+				item.currentDev === transition.currentDev,
+		)
+	) {
+		recorded.push(transition);
+		verifiedWindowsSerialRenumberings.set(scope, recorded);
+	}
+}
+
+export function verifiedWindowsSerialRenumberingsForScope(
+	scope: ManagedScope,
+): readonly VerifiedWindowsSerialRenumbering[] {
+	return verifiedWindowsSerialRenumberings.get(scope) ?? [];
 }
 
 const managedScopeConfigurations = new WeakMap<
@@ -134,6 +176,8 @@ export const ManagedSessionScopeTestHooks: {
 	beforeVerifiedDelete?: (event: ManagedVerifiedDeleteTestEvent) => void | Promise<void>;
 	beforeManagedLockRelease?: (event: ManagedLockReleaseTestEvent) => void | Promise<void>;
 	afterCandidatePreflight?: (event: { readonly sessionId?: string }) => void;
+	platform?: NodeJS.Platform;
+	resolveDirectoryIdentity?: (pathname: string) => NativeIdentity;
 	afterMigrationDestinationPublished?: (event: {
 		readonly sourcePath: string;
 		readonly destinationPath: string;
@@ -144,13 +188,13 @@ export const ManagedSessionScopeTestHooks: {
 	}) => void | Promise<void>;
 } = {};
 
-type NativeIdentity =
-	| { ok: true; platform: "posix" | "win32"; canonicalPath: string }
+export type NativeIdentity =
+	| { ok: true; platform: "posix" | "win32"; canonicalPath: string; dev: string; ino: string }
 	| { ok: false; code: NativeIdentityFailureCode };
 
 type CanonicalNativeIdentity = Extract<NativeIdentity, { ok: true }>;
 
-type NativeIdentityFailureCode =
+export type NativeIdentityFailureCode =
 	| "access_denied"
 	| "not_found"
 	| "not_directory"
@@ -207,7 +251,7 @@ export function verifyExistingManagedScopeDirectory(pathname: string) {
 	const verified = nativeScope().verifyOwnerOnlyPathSecurityExpected(
 		pathname,
 		"directory",
-		expected.dev,
+		canonicalDeviceId(expected.dev),
 		expected.ino,
 	);
 	const current = fs.lstatSync(pathname, { bigint: true });
@@ -608,12 +652,12 @@ function listedCandidate(
 			mtimeNs: preflight.identity.mtimeNs,
 			ctimeNs: preflight.identity.ctimeNs,
 		};
-		// Compare the raw `dev`/`ino` as `inspectCandidate` does, so a file that binding
-		// would refuse is not listed as openable.
+		// Normalize the raw stat identity as `inspectCandidate` does, so a file that
+		// binding would refuse is not listed as openable.
 		if (
 			!named.isFile() ||
 			named.isSymbolicLink() ||
-			named.dev !== statIdentity.dev ||
+			canonicalDeviceId(named.dev) !== statIdentity.dev ||
 			named.ino !== statIdentity.ino ||
 			!sameIdentity(fileIdentity(named), { ...statIdentity, sha256: "" })
 		)
@@ -712,7 +756,7 @@ export function inspectCandidate(
 		if (
 			!named.isFile() ||
 			named.isSymbolicLink() ||
-			named.dev !== snapshot.identity.dev ||
+			canonicalDeviceId(named.dev) !== snapshot.identity.dev ||
 			named.ino !== snapshot.identity.ino ||
 			Number(named.size) !== snapshot.identity.size ||
 			named.mtimeNs !== snapshot.identity.mtimeNs
@@ -915,28 +959,93 @@ export function listManagedCandidates(scope: ManagedScope): ManagedCandidateList
 		// A committed receipt is keyed by its legacy source alone and names exactly one
 		// destination path, and `receiptMatches` rejects every other destination. Read
 		// each source's receipt once instead of once per (source, v2 destination) pair.
-		const receipts = new Map<ListedManagedCandidate, { source: ManagedCandidate; destinationPath: string }>();
+		const receipts = new Map<
+			ListedManagedCandidate,
+			{ source: ManagedCandidate; destinationPath: string; receiptPath: string }
+		>();
 		const pairable =
 			visible.some(candidate => candidate.provenance === "v2") &&
 			visible.some(candidate => candidate.provenance === "legacy");
-		const receiptSources = pairable ? committedReceiptSources(scope) : new Set<string>();
+		const receiptSources = pairable ? committedReceiptSources(scope) : new Map<string, string | null>();
+		const pendingHistoricalReceipts: Array<{ listed: ListedManagedCandidate; source: ManagedCandidate }> = [];
 		for (const source of pairable ? visible : []) {
 			if (source.provenance !== "legacy") continue;
-			if (receiptSources !== undefined && !receiptSources.has(receiptSourceKey(source))) continue;
-			const bound = digested(source);
-			if (!bound) continue;
-			const destinationPath = receiptDestinationPath(receiptPathFor(scope, bound));
-			if (destinationPath !== undefined) receipts.set(source, { source: bound, destinationPath });
+			const sourceKey = receiptSourceKey(source);
+			if (receiptSources !== undefined) {
+				if (receiptSources.has(sourceKey)) {
+					const indexedReceiptPath = receiptSources.get(sourceKey);
+					if (indexedReceiptPath !== undefined && indexedReceiptPath !== null) {
+						const bound = digested(source);
+						if (bound) {
+							const destinationPath = receiptDestinationPath(indexedReceiptPath);
+							if (destinationPath !== undefined) {
+								receipts.set(source, { source: bound, destinationPath, receiptPath: indexedReceiptPath });
+							}
+						}
+					}
+					continue;
+				}
+			} else {
+				const bound = digested(source);
+				if (!bound) continue;
+				const directReceiptPath = committedReceiptPath(scope, bound);
+				if (directReceiptPath !== undefined) {
+					const destinationPath = receiptDestinationPath(directReceiptPath);
+					if (destinationPath !== undefined) {
+						receipts.set(source, { source: bound, destinationPath, receiptPath: directReceiptPath });
+					}
+					continue;
+				}
+			}
+			// Historical serial names are only needed when a matching v2 destination is visible.
+			if (
+				receiptDevicePlatform(scope) === "win32" &&
+				visible.some(
+					candidate =>
+						candidate.provenance === "v2" &&
+						candidate.sessionId === source.sessionId &&
+						path.resolve(candidate.path) ===
+							path.resolve(path.join(scope.directoryPath, path.basename(source.path))),
+				)
+			) {
+				const bound = digested(source);
+				if (bound) pendingHistoricalReceipts.push({ listed: source, source: bound });
+			}
 		}
-		const migratedTo = (source: ListedManagedCandidate, destination: ListedManagedCandidate): boolean => {
-			const receipt = receipts.get(source);
-			return (
-				receipt !== undefined &&
-				destination.provenance === "v2" &&
-				receipt.destinationPath === destination.path &&
-				receiptMatches(receiptPathFor(scope, receipt.source), receipt.source, destination, scope)
+		if (pendingHistoricalReceipts.length > 0) {
+			const discovered = discoverCommittedReceiptPaths(
+				scope,
+				pendingHistoricalReceipts.map(item => item.source),
 			);
-		};
+			for (const item of pendingHistoricalReceipts) {
+				const receiptPath = discovered.get(receiptSourceKey(item.source));
+				if (receiptPath === undefined || receiptPath === null) continue;
+				const destinationPath = receiptDestinationPath(receiptPath);
+				if (destinationPath !== undefined) {
+					receipts.set(item.listed, { source: item.source, destinationPath, receiptPath });
+				}
+			}
+		}
+		const migratedSources = new Set<ListedManagedCandidate>();
+		const migratedDestinationPaths = new Set<string>();
+		for (const [source, receipt] of receipts) {
+			const destination = visible.find(
+				candidate => candidate.provenance === "v2" && candidate.path === receipt.destinationPath,
+			);
+			if (!destination) continue;
+			const status = receiptMatchStatus(receipt.receiptPath, receipt.source, destination, scope);
+			if (status === "matched") {
+				migratedSources.add(source);
+				migratedDestinationPaths.add(receipt.destinationPath);
+			} else if (status === "unresolved_windows_serial_rebind") {
+				invalid.push({
+					code: "unverified_windows_serial_rebind",
+					...(safeManagedCandidateSessionId(source.sessionId) === undefined
+						? {}
+						: { sessionId: source.sessionId }),
+				});
+			}
+		}
 		// A candidate that changed before its digest could be bound proves neither
 		// retirement nor migration; report it the way listing reports any other change.
 		const changed = new Set<ListedManagedCandidate>();
@@ -951,17 +1060,16 @@ export function listManagedCandidates(scope: ManagedScope): ManagedCandidateList
 			});
 		}
 		const active = visible.filter(
-			candidate =>
-				!changed.has(candidate) &&
-				(candidate.provenance === "v2" || !visible.some(destination => migratedTo(candidate, destination))),
+			candidate => !changed.has(candidate) && (candidate.provenance === "v2" || !migratedSources.has(candidate)),
 		);
 		return {
 			kind: "complete",
 			scope,
 			owned: active.map(candidate => {
 				if (candidate.provenance !== "v2") return candidate;
-				const migrated = visible.some(source => migratedTo(source, candidate));
-				return migrated ? { ...candidate, migrationState: "migrated_v2" as const } : candidate;
+				return migratedDestinationPaths.has(candidate.path)
+					? { ...candidate, migrationState: "migrated_v2" as const }
+					: candidate;
 			}),
 			foreignCount,
 			invalid,
@@ -986,10 +1094,14 @@ export function managedInternalDirectory(scope: ManagedScope): string {
 }
 
 export function stableOperationName(candidate: ManagedCandidate): string {
+	return operationNameFor(candidate, candidate.identity.dev);
+}
+
+function operationNameFor(candidate: ManagedCandidate, dev: bigint): string {
 	return createHash("sha256")
 		.update(candidate.identity.canonicalPath)
 		.update("\0")
-		.update(candidate.identity.dev.toString())
+		.update(dev.toString())
 		.update("\0")
 		.update(candidate.identity.ino.toString())
 		.update("\0")
@@ -1001,17 +1113,267 @@ export function stableOperationName(candidate: ManagedCandidate): string {
 		.digest("hex");
 }
 
+/**
+ * Operation name a base-version record wrote for the same Windows file identity.
+ * Base persisted a sign-extended i32 volume serial as a canonical u64, while a
+ * head identity carries the equivalent u32 value; both name one volume.
+ */
+export function legacyStableOperationName(candidate: ManagedCandidate): string | undefined {
+	if (candidate.identity.dev >= 1n << 32n || candidate.identity.dev < 1n << 31n) return undefined;
+	return operationNameFor(candidate, BigInt.asUintN(64, BigInt.asIntN(32, candidate.identity.dev)));
+}
+
 export function receiptPathFor(
 	scope: ManagedScope,
 	source: ManagedCandidate,
 	state: "prepared" | "detached" | "published" | "committed" = "committed",
+	operationName: string = stableOperationName(source),
 ): string {
 	const suffix = state === "committed" ? "" : `.${state}`;
-	return path.join(
-		managedInternalDirectory(scope),
-		MANAGED_RECEIPTS_DIRECTORY,
-		`${stableOperationName(source)}${suffix}.json`,
+	return path.join(managedInternalDirectory(scope), MANAGED_RECEIPTS_DIRECTORY, `${operationName}${suffix}.json`);
+}
+
+function receiptDevicePlatform(scope: ManagedScope): NodeJS.Platform {
+	if (ManagedSessionScopeTestHooks.platform !== undefined) return ManagedSessionScopeTestHooks.platform;
+	return scope.platform === "win32" ? "win32" : "linux";
+}
+
+/** Normalize a persisted device string so base sign-extended Windows values match the live u32 id. */
+function canonicalPersistedReceiptDevice(value: unknown, platform: NodeJS.Platform): string | undefined {
+	if (typeof value !== "string" || !/^-?(0|[1-9][0-9]*)$/u.test(value)) return undefined;
+	try {
+		return canonicalPersistedDeviceId(BigInt(value), platform).toString();
+	} catch {
+		return undefined;
+	}
+}
+
+interface CommittedReceiptRecordShape {
+	readonly schemaVersion?: unknown;
+	readonly state?: unknown;
+	readonly policy?: unknown;
+	readonly scope?: unknown;
+	readonly sourceVolumeGuid?: unknown;
+	readonly source?: {
+		readonly path?: unknown;
+		readonly sha256?: unknown;
+		readonly sessionId?: unknown;
+		readonly identity?: {
+			readonly dev?: unknown;
+			readonly ino?: unknown;
+			readonly size?: unknown;
+			readonly mtimeNs?: unknown;
+		};
+	};
+	readonly destination?: {
+		readonly path?: unknown;
+		readonly identity?: {
+			readonly dev?: unknown;
+			readonly ino?: unknown;
+			readonly size?: unknown;
+			readonly mtimeNs?: unknown;
+		};
+	};
+}
+
+type ReceiptSourceVolumeGuid = { readonly present: false } | { readonly present: true; readonly guid: string };
+
+/** Decode the optional Windows source volume provenance of a committed migration receipt. */
+function parseReceiptSourceVolumeGuid(
+	record: CommittedReceiptRecordShape,
+	platform: NodeJS.Platform,
+): ReceiptSourceVolumeGuid | undefined {
+	if (!Object.hasOwn(record, "sourceVolumeGuid")) return { present: false };
+	if (platform !== "win32") return undefined;
+	const raw = record.sourceVolumeGuid;
+	if (typeof raw !== "string") return undefined;
+	const normalized = windowsVolumeGuidFromCanonicalPath(raw);
+	if (normalized === undefined || normalized.length !== raw.length) return undefined;
+	return { present: true, guid: normalized };
+}
+
+function isWindowsVolumeSerialDevice(dev: string): boolean {
+	try {
+		const value = BigInt(dev);
+		return value >= 0n && value < 1n << 32n;
+	} catch {
+		return false;
+	}
+}
+
+function liveCommittedReceiptFileDev(
+	filePath: string,
+	recorded: { readonly ino?: unknown; readonly size?: unknown; readonly mtimeNs?: unknown },
+	platform: NodeJS.Platform,
+	lineage: "exact" | "appendable",
+): string | undefined {
+	try {
+		const stat = fs.lstatSync(filePath, { bigint: true });
+		if (!stat.isFile() || stat.isSymbolicLink()) return undefined;
+		if (recorded.ino !== String(canonicalFileId(stat.ino))) return undefined;
+		if (lineage === "exact") {
+			if (typeof recorded.size !== "number" || recorded.size !== Number(stat.size)) return undefined;
+			if (recorded.mtimeNs !== String(stat.mtimeNs)) return undefined;
+		}
+		return canonicalDeviceId(stat.dev, platform).toString();
+	} catch {
+		return undefined;
+	}
+}
+
+interface CommittedReceiptWindowsRebinding {
+	readonly sourceDev: string;
+	readonly destinationDev: string;
+	readonly volumeGuid: string;
+}
+
+export function verifiedWindowsSerialTransition(
+	scope: ManagedScope,
+	platform: NodeJS.Platform,
+	volumeGuid: string,
+	recordedDev: string,
+	liveDev: string,
+): boolean {
+	if (recordedDev === liveDev) return false;
+	const transitions = verifiedWindowsSerialRenumberingsForScope(scope);
+	const outgoing = new Map<string, string[]>();
+	for (const transition of transitions) {
+		if (transition.volumeGuid !== volumeGuid) continue;
+		const previous = canonicalPersistedDeviceId(transition.previousDev, platform).toString();
+		const current = canonicalPersistedDeviceId(transition.currentDev, platform).toString();
+		if (!isWindowsVolumeSerialDevice(previous) || !isWindowsVolumeSerialDevice(current)) continue;
+		const next = outgoing.get(previous);
+		if (next === undefined) outgoing.set(previous, [current]);
+		else if (!next.includes(current)) next.push(current);
+	}
+	const queue = [recordedDev];
+	const visited = new Set(queue);
+	while (queue.length > 0) {
+		const current = queue.shift()!;
+		for (const next of outgoing.get(current) ?? []) {
+			if (next === liveDev) return true;
+			if (visited.has(next)) continue;
+			visited.add(next);
+			queue.push(next);
+		}
+	}
+	return false;
+}
+
+/**
+ * Reconcile a base-version committed receipt that persisted no volume GUID only
+ * against a same-volume serial transition already verified for this retained
+ * scope, and only while both live endpoints still match the recorded lineage.
+ */
+function validatedLegacyCommittedReceiptWindowsRebinding(
+	record: CommittedReceiptRecordShape,
+	platform: NodeJS.Platform,
+	scope: ManagedScope,
+): CommittedReceiptWindowsRebinding | undefined {
+	if (platform !== "win32") return undefined;
+	const provenance = parseReceiptSourceVolumeGuid(record, platform);
+	if (provenance === undefined || provenance.present) return undefined;
+	const sourcePath = record.source?.path;
+	const destinationPath = record.destination?.path;
+	if (typeof sourcePath !== "string" || typeof destinationPath !== "string") return undefined;
+	const recordedSourceDev = canonicalPersistedReceiptDevice(record.source?.identity?.dev, platform);
+	const recordedDestinationDev = canonicalPersistedReceiptDevice(record.destination?.identity?.dev, platform);
+	if (
+		recordedSourceDev === undefined ||
+		recordedDestinationDev === undefined ||
+		!isWindowsVolumeSerialDevice(recordedSourceDev) ||
+		recordedSourceDev !== recordedDestinationDev
+	)
+		return undefined;
+	const scopeVolumeGuid = windowsVolumeGuidForDirectory(
+		scope.directoryPath,
+		ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
 	);
+	if (scopeVolumeGuid === undefined) return undefined;
+	const sourceDirectoryGuid = windowsVolumeGuidForDirectory(
+		path.dirname(sourcePath),
+		ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
+	);
+	const destinationDirectoryGuid = windowsVolumeGuidForDirectory(
+		path.dirname(destinationPath),
+		ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
+	);
+	if (sourceDirectoryGuid !== scopeVolumeGuid || destinationDirectoryGuid !== scopeVolumeGuid) return undefined;
+	const sourceDev = liveCommittedReceiptFileDev(sourcePath, record.source?.identity ?? {}, platform, "exact");
+	const destinationDev = liveCommittedReceiptFileDev(
+		destinationPath,
+		record.destination?.identity ?? {},
+		platform,
+		"appendable",
+	);
+	if (
+		sourceDev === undefined ||
+		destinationDev === undefined ||
+		!isWindowsVolumeSerialDevice(sourceDev) ||
+		sourceDev !== destinationDev ||
+		!verifiedWindowsSerialTransition(scope, platform, scopeVolumeGuid, recordedSourceDev, sourceDev)
+	)
+		return undefined;
+	return { sourceDev, destinationDev, volumeGuid: scopeVolumeGuid };
+}
+
+/**
+ * Verify a committed receipt's persisted Windows volume GUID against live source
+ * and destination directories, and reconcile the recorded serial to the live
+ * file devices only when both endpoints still match the recorded file lineage.
+ */
+function validatedCommittedReceiptWindowsRebinding(
+	record: CommittedReceiptRecordShape,
+	platform: NodeJS.Platform,
+): CommittedReceiptWindowsRebinding | undefined {
+	if (platform !== "win32") return undefined;
+	const provenance = parseReceiptSourceVolumeGuid(record, platform);
+	if (!provenance?.present) return undefined;
+	const sourcePath = record.source?.path;
+	const destinationPath = record.destination?.path;
+	if (typeof sourcePath !== "string" || typeof destinationPath !== "string") return undefined;
+	const recordedSourceDev = canonicalPersistedReceiptDevice(record.source?.identity?.dev, platform);
+	const recordedDestinationDev = canonicalPersistedReceiptDevice(record.destination?.identity?.dev, platform);
+	if (
+		recordedSourceDev === undefined ||
+		recordedDestinationDev === undefined ||
+		!isWindowsVolumeSerialDevice(recordedSourceDev) ||
+		recordedSourceDev !== recordedDestinationDev
+	)
+		return undefined;
+	const sourceDirectoryGuid = windowsVolumeGuidForDirectory(
+		path.dirname(sourcePath),
+		ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
+	);
+	if (sourceDirectoryGuid !== provenance.guid) return undefined;
+	const destinationDirectoryGuid = windowsVolumeGuidForDirectory(
+		path.dirname(destinationPath),
+		ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
+	);
+	if (destinationDirectoryGuid !== provenance.guid) return undefined;
+	const sourceDev = liveCommittedReceiptFileDev(sourcePath, record.source?.identity ?? {}, platform, "exact");
+	// A migrated destination may append after commit; `receiptMatches` verifies
+	// the source-byte prefix while this layer only reconciles inode and volume.
+	const destinationDev = liveCommittedReceiptFileDev(
+		destinationPath,
+		record.destination?.identity ?? {},
+		platform,
+		"appendable",
+	);
+	if (sourceDev === undefined || destinationDev === undefined) return undefined;
+	return { sourceDev, destinationDev, volumeGuid: provenance.guid };
+}
+
+/** Resolve a committed receipt by its current name, falling back to the base sign-extended Windows name. */
+function committedReceiptPath(scope: ManagedScope, candidate: ManagedCandidate): string | undefined {
+	const current = receiptPathFor(scope, candidate);
+	if (fs.existsSync(current)) return current;
+	const legacyOperation = legacyStableOperationName(candidate);
+	if (legacyOperation !== undefined) {
+		const legacy = receiptPathFor(scope, candidate, "committed", legacyOperation);
+		if (fs.existsSync(legacy)) return legacy;
+	}
+	return undefined;
 }
 
 /** Destination path a readable receipt names, or `undefined` when the receipt cannot match any destination. */
@@ -1040,13 +1402,142 @@ const RECEIPT_INDEX_MAX_BYTES = 16 * 1024 * 1024;
  * entry spelled differently. Returns `undefined` when the receipts directory
  * exists but cannot be enumerated, or when it holds more than
  * {@link RECEIPT_INDEX_MAX_ENTRIES} entries or {@link RECEIPT_INDEX_MAX_BYTES}
- * of regular files; every legacy candidate then looks up its receipt by name
- * without the index having opened any receipt file first. The names are listed
- * in full first: Bun's `opendirSync` reads the whole directory on its first
- * `readSync`, so a partial listing would cost the same.
+ * of regular files; every legacy candidate then looks up its receipt by name,
+ * and a Windows serial-rebound receipt that misses that name is discovered when
+ * a matching v2 destination is visible. The names are listed in full first:
+ * Bun's `opendirSync` reads the whole directory on its first `readSync`, so a
+ * partial listing would cost the same.
  */
-function committedReceiptSources(scope: ManagedScope): ReadonlySet<string> | undefined {
-	const keys = new Set<string>();
+type CommittedReceiptSourceIndex = ReadonlyMap<string, string | null>;
+
+function committedReceiptSourceIndexKey(
+	record: CommittedReceiptRecordShape,
+	platform: NodeJS.Platform,
+	expectedScope: string,
+	scope?: ManagedScope,
+): string | undefined {
+	if (
+		record.schemaVersion !== 2 ||
+		record.state !== "committed" ||
+		record.policy !== "copy-retain" ||
+		record.scope !== expectedScope
+	)
+		return undefined;
+	const provenance = parseReceiptSourceVolumeGuid(record, platform);
+	if (provenance === undefined) return undefined;
+	const source = record.source;
+	const recorded = source?.identity;
+	let dev = canonicalPersistedReceiptDevice(recorded?.dev, platform);
+	if (dev === undefined) return undefined;
+	if (provenance.present) {
+		const rebound = validatedCommittedReceiptWindowsRebinding(record, platform);
+		if (!rebound) return undefined;
+		dev = rebound.sourceDev;
+	} else if (scope !== undefined && platform === "win32") {
+		const rebound = validatedLegacyCommittedReceiptWindowsRebinding(record, platform, scope);
+		if (rebound) dev = rebound.sourceDev;
+	}
+	return JSON.stringify([source?.path, dev, recorded?.ino, recorded?.size, recorded?.mtimeNs]);
+}
+
+/**
+ * Discover committed receipts under a historical Windows device serial for
+ * legacy candidates whose current-device receipt name does not exist.
+ */
+function discoverCommittedReceiptPaths(
+	scope: ManagedScope,
+	sources: readonly ManagedCandidate[],
+): ReadonlyMap<string, string | null> {
+	const discovered = new Map<string, string | null>();
+	if (sources.length === 0) return discovered;
+	const platform = receiptDevicePlatform(scope);
+	if (platform !== "win32") return discovered;
+	const expectedScope = scopeDigest(scope.platform, scope.canonicalCwd);
+	const targetsByPath = new Map<
+		string,
+		Array<{
+			readonly sourceKey: string;
+			readonly liveDev: string | undefined;
+			readonly ino: string;
+			readonly size: number;
+			readonly mtimeNs: string;
+		}>
+	>();
+	for (const source of sources) {
+		const target = {
+			sourceKey: receiptSourceKey(source),
+			liveDev: canonicalPersistedReceiptDevice(String(source.identity.dev), platform),
+			ino: String(source.identity.ino),
+			size: source.identity.size,
+			mtimeNs: String(source.identity.mtimeNs),
+		};
+		const list = targetsByPath.get(source.path);
+		if (list !== undefined) list.push(target);
+		else targetsByPath.set(source.path, [target]);
+	}
+	const directory = path.join(managedInternalDirectory(scope), MANAGED_RECEIPTS_DIRECTORY);
+	let names: string[];
+	try {
+		names = fs.readdirSync(directory);
+	} catch {
+		return discovered;
+	}
+	for (const name of names) {
+		if (!/^[a-f0-9]{64}\.json$/iu.test(name)) continue;
+		const entry = path.join(directory, name);
+		let size: number;
+		try {
+			const stat = fs.lstatSync(entry);
+			if (!stat.isFile()) continue;
+			size = stat.size;
+		} catch {
+			continue;
+		}
+		if (size > RECEIPT_INDEX_MAX_BYTES) continue;
+		let record: CommittedReceiptRecordShape;
+		try {
+			const value: unknown = JSON.parse(captureManagedFileNoFollowBounded(entry, size).bytes.toString("utf8"));
+			if (!value || typeof value !== "object") continue;
+			record = value as CommittedReceiptRecordShape;
+		} catch {
+			continue;
+		}
+		const sourcePath = record.source?.path;
+		if (typeof sourcePath !== "string") continue;
+		const targetList = targetsByPath.get(sourcePath);
+		if (targetList === undefined) continue;
+		const recorded = record.source?.identity;
+		const target = targetList.find(
+			item => recorded?.ino === item.ino && recorded?.size === item.size && recorded?.mtimeNs === item.mtimeNs,
+		);
+		if (target === undefined) continue;
+		const key = committedReceiptSourceIndexKey(record, platform, expectedScope, scope);
+		const exactMatch = key !== undefined && key === target.sourceKey;
+		if (!exactMatch) {
+			const recordedDev = canonicalPersistedReceiptDevice(recorded?.dev, platform);
+			const recordedDestinationDev = canonicalPersistedReceiptDevice(record.destination?.identity?.dev, platform);
+			if (
+				key === undefined ||
+				Object.hasOwn(record, "sourceVolumeGuid") ||
+				recordedDev === undefined ||
+				recordedDestinationDev === undefined ||
+				!isWindowsVolumeSerialDevice(recordedDev) ||
+				recordedDev !== recordedDestinationDev ||
+				target.liveDev === undefined ||
+				!isWindowsVolumeSerialDevice(target.liveDev) ||
+				recordedDev === target.liveDev
+			)
+				continue;
+		}
+		const existing = discovered.get(target.sourceKey);
+		if (existing === undefined) discovered.set(target.sourceKey, entry);
+		else if (existing !== entry) discovered.set(target.sourceKey, null);
+	}
+	return discovered;
+}
+
+function committedReceiptSources(scope: ManagedScope): CommittedReceiptSourceIndex | undefined {
+	const keys = new Map<string, string | null>();
 	const directory = path.join(managedInternalDirectory(scope), MANAGED_RECEIPTS_DIRECTORY);
 	let names: string[];
 	try {
@@ -1072,31 +1563,20 @@ function committedReceiptSources(scope: ManagedScope): ReadonlySet<string> | und
 		files.push({ entry, size });
 	}
 	const expectedScope = scopeDigest(scope.platform, scope.canonicalCwd);
+	const platform = receiptDevicePlatform(scope);
 	for (const { entry, size } of files) {
 		try {
 			const value: unknown = JSON.parse(captureManagedFileNoFollowBounded(entry, size).bytes.toString("utf8"));
 			if (!value || typeof value !== "object") continue;
-			const record = value as {
-				schemaVersion?: unknown;
-				state?: unknown;
-				policy?: unknown;
-				scope?: unknown;
-				source?: {
-					path?: unknown;
-					identity?: { dev?: unknown; ino?: unknown; size?: unknown; mtimeNs?: unknown };
-				};
-			};
-			if (
-				record.schemaVersion !== 2 ||
-				record.state !== "committed" ||
-				record.policy !== "copy-retain" ||
-				record.scope !== expectedScope
-			) {
-				continue;
-			}
-			const source = record.source;
-			const recorded = source?.identity;
-			keys.add(JSON.stringify([source?.path, recorded?.dev, recorded?.ino, recorded?.size, recorded?.mtimeNs]));
+			const key = committedReceiptSourceIndexKey(
+				value as CommittedReceiptRecordShape,
+				platform,
+				expectedScope,
+				scope,
+			);
+			if (key === undefined) continue;
+			if (!keys.has(key)) keys.set(key, entry);
+			else if (keys.get(key) !== entry) keys.set(key, null);
 		} catch (error) {
 			// A receipt that grew past its listed size may still match; look it up by name.
 			if ((error as Error).message === "artifact_capacity_exceeded") return undefined;
@@ -1117,16 +1597,27 @@ function receiptSourceKey(candidate: ListedManagedCandidate): string {
 	]);
 }
 
+export type ManagedCommittedReceiptMatch = "matched" | "unresolved_windows_serial_rebind" | "mismatch";
+
 export function receiptMatches(
 	receiptPath: string,
 	source: ManagedCandidate,
 	destination: ListedManagedCandidate,
 	scope: ManagedScope,
 ): boolean {
+	return receiptMatchStatus(receiptPath, source, destination, scope) === "matched";
+}
+
+export function receiptMatchStatus(
+	receiptPath: string,
+	source: ManagedCandidate,
+	destination: ListedManagedCandidate,
+	scope: ManagedScope,
+): ManagedCommittedReceiptMatch {
 	try {
 		const value: unknown = JSON.parse(captureManagedFileNoFollow(receiptPath).bytes.toString("utf8"));
-		if (!value || typeof value !== "object") return false;
-		const record = value as {
+		if (!value || typeof value !== "object") return "mismatch";
+		const record = value as CommittedReceiptRecordShape & {
 			schemaVersion?: unknown;
 			state?: unknown;
 			policy?: unknown;
@@ -1171,19 +1662,61 @@ export function receiptMatches(
 			record.source?.path !== source.path ||
 			record.source?.sha256 !== source.identity.sha256
 		)
-			return false;
+			return "mismatch";
+		const platform = receiptDevicePlatform(scope);
+		const provenance = parseReceiptSourceVolumeGuid(record, platform);
+		if (provenance === undefined) return "mismatch";
+		let serialRebound = false;
+		let unresolvedWindowsSerialRebind = false;
+		if (provenance.present) {
+			const volumeRebinding = validatedCommittedReceiptWindowsRebinding(record, platform);
+			if (
+				!volumeRebinding ||
+				volumeRebinding.sourceDev !== String(source.identity.dev) ||
+				volumeRebinding.destinationDev !== String(destination.identity.dev)
+			)
+				return "mismatch";
+			serialRebound = true;
+		} else if (platform === "win32") {
+			const recordedSourceDev = canonicalPersistedReceiptDevice(record.source?.identity?.dev, platform);
+			const recordedDestinationDev = canonicalPersistedReceiptDevice(record.destination?.identity?.dev, platform);
+			const liveSourceDev = String(source.identity.dev);
+			const liveDestinationDev = String(destination.identity.dev);
+			if (
+				recordedSourceDev !== undefined &&
+				recordedDestinationDev !== undefined &&
+				isWindowsVolumeSerialDevice(recordedSourceDev) &&
+				recordedSourceDev === recordedDestinationDev &&
+				(recordedSourceDev !== liveSourceDev || recordedDestinationDev !== liveDestinationDev)
+			) {
+				const legacyRebinding = validatedLegacyCommittedReceiptWindowsRebinding(record, platform, scope);
+				serialRebound = true;
+				if (
+					legacyRebinding === undefined ||
+					legacyRebinding.sourceDev !== liveSourceDev ||
+					legacyRebinding.destinationDev !== liveDestinationDev
+				)
+					unresolvedWindowsSerialRebind = true;
+			}
+		}
 		const exact = (
 			recorded: { dev?: unknown; ino?: unknown; size?: unknown; mtimeNs?: unknown } | undefined,
 			candidate: ListedManagedCandidate,
 		): boolean =>
-			recorded?.dev === String(candidate.identity.dev) &&
+			recorded !== undefined &&
+			(serialRebound ||
+				canonicalPersistedReceiptDevice(recorded.dev, platform) === String(candidate.identity.dev)) &&
 			recorded.ino === String(candidate.identity.ino) &&
 			recorded.size === candidate.identity.size &&
 			recorded.mtimeNs === String(candidate.identity.mtimeNs);
 		const lineage = (
 			recorded: { dev?: unknown; ino?: unknown } | undefined,
 			candidate: ListedManagedCandidate,
-		): boolean => recorded?.dev === String(candidate.identity.dev) && recorded.ino === String(candidate.identity.ino);
+		): boolean =>
+			recorded !== undefined &&
+			(serialRebound ||
+				canonicalPersistedReceiptDevice(recorded.dev, platform) === String(candidate.identity.dev)) &&
+			recorded.ino === String(candidate.identity.ino);
 		const sourceSnapshot = captureManagedFileNoFollow(source.path);
 		const destinationSnapshot = captureManagedFileNoFollow(destination.path);
 		const appendLineage =
@@ -1246,8 +1779,9 @@ export function receiptMatches(
 						tree: cleanupTree,
 					},
 					path.dirname(source.path),
+					platform,
 				));
-		return (
+		const matched =
 			record.schemaVersion === 2 &&
 			record.state === "committed" &&
 			record.policy === "copy-retain" &&
@@ -1266,10 +1800,11 @@ export function receiptMatches(
 			record.destination?.header?.id === destination.sessionId &&
 			record.destination?.header?.cwd === destination.cwd &&
 			lineage(record.destination?.identity, destination) &&
-			appendLineage
-		);
+			appendLineage;
+		if (!matched) return "mismatch";
+		return unresolvedWindowsSerialRebind ? "unresolved_windows_serial_rebind" : "matched";
 	} catch {
-		return false;
+		return "mismatch";
 	}
 }
 
@@ -1289,6 +1824,11 @@ export function artifactTreeSnapshot(value: unknown): NativeDirectoryTreeSnapsho
 				!item.relativePath.split(/[\\/]/).includes("..") &&
 				(item.kind === "file" || item.kind === "directory") &&
 				typeof item.dev === "string" &&
+				(item.quarantineDev === undefined ||
+					(typeof item.quarantineDev === "string" &&
+						/^(0|[1-9][0-9]*)$/u.test(item.quarantineDev) &&
+						item.quarantineDev.length <= 20 &&
+						BigInt(item.quarantineDev) <= U64_MAX)) &&
 				typeof item.ino === "string" &&
 				typeof item.size === "string" &&
 				typeof item.mtimeNs === "string" &&
@@ -1381,7 +1921,18 @@ function candidateRetiredStatIdentity(candidate: ListedManagedCandidate): Retire
 }
 
 /** Returns the target's identity only when every field has the type a candidate can carry. */
-function parseRetiredTargetIdentity(target: unknown): { stat: RetiredTargetStatIdentity; sha256: string } | undefined {
+function parseRetiredTargetIdentity(
+	target: unknown,
+	platform: NodeJS.Platform,
+):
+	| {
+			stat: RetiredTargetStatIdentity;
+			sha256: string;
+			path: string;
+			volumeGuid?: string;
+			directoryFileId?: string;
+	  }
+	| undefined {
 	if (!target || typeof target !== "object") return undefined;
 	const value = target as { path?: unknown; sessionId?: unknown; cwd?: unknown; identity?: unknown };
 	if (!value.identity || typeof value.identity !== "object") return undefined;
@@ -1393,6 +1944,23 @@ function parseRetiredTargetIdentity(target: unknown): { stat: RetiredTargetStatI
 		mtimeNs?: unknown;
 		sha256?: unknown;
 	};
+	let volumeGuid: string | undefined;
+	if (Object.hasOwn(value, "volumeGuid")) {
+		const raw = (value as { volumeGuid?: unknown }).volumeGuid;
+		if (typeof raw !== "string") return undefined;
+		const normalized = windowsVolumeGuidFromCanonicalPath(raw);
+		if (normalized === undefined || normalized.length !== raw.length) return undefined;
+		volumeGuid = normalized;
+	}
+	let directoryFileId: string | undefined;
+	if (Object.hasOwn(value, "directoryFileId")) {
+		const raw = (value as { directoryFileId?: unknown }).directoryFileId;
+		if (typeof raw !== "string") return undefined;
+		const normalized = normalizeWindowsFileId(raw);
+		if (normalized === undefined || normalized.length !== raw.length) return undefined;
+		directoryFileId = normalized;
+	}
+	if (directoryFileId !== undefined && volumeGuid === undefined) return undefined;
 	if (
 		typeof value.path !== "string" ||
 		typeof value.sessionId !== "string" ||
@@ -1405,19 +1973,98 @@ function parseRetiredTargetIdentity(target: unknown): { stat: RetiredTargetStatI
 		typeof identity.sha256 !== "string"
 	)
 		return undefined;
+	let dev: string;
+	try {
+		// Base-version tombstones stored a sign-extended Windows serial as a canonical u64.
+		dev = canonicalPersistedDeviceId(BigInt(identity.dev), platform).toString();
+	} catch {
+		return undefined;
+	}
 	return {
 		stat: [
 			value.path,
 			value.sessionId,
 			value.cwd,
 			identity.canonicalPath,
-			identity.dev,
+			dev,
 			identity.ino,
 			identity.size,
 			identity.mtimeNs,
 		],
 		sha256: identity.sha256,
+		path: value.path,
+		...(volumeGuid === undefined ? {} : { volumeGuid }),
+		...(directoryFileId === undefined ? {} : { directoryFileId }),
 	};
+}
+
+/** Rebind a tombstone target key after verifying same-volume provenance and the unchanged file. */
+function rebindRetiredListIdentity(
+	scope: ManagedScope,
+	platform: NodeJS.Platform,
+	identity: {
+		stat: RetiredTargetStatIdentity;
+		path: string;
+		volumeGuid?: string;
+		directoryFileId?: string;
+	},
+): RetiredTargetStatIdentity | undefined {
+	if (platform !== "win32") return identity.stat;
+	const directoryPath = path.dirname(identity.path);
+	let directoryStat: fs.BigIntStats;
+	try {
+		directoryStat = fs.lstatSync(directoryPath, { bigint: true });
+	} catch {
+		return identity.volumeGuid === undefined ? identity.stat : undefined;
+	}
+	try {
+		const observedDirectory = captureManagedDirectoryIdentity(
+			directoryPath,
+			directoryStat,
+			platform,
+			ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
+		);
+		if (identity.volumeGuid === undefined) {
+			// Legacy persisted identities cannot be established on ReFS without a full file identifier.
+			return isRefsFileSystem(observedDirectory.fileSystem) && identity.directoryFileId === undefined
+				? undefined
+				: identity.stat;
+		}
+		const observedScope = captureManagedDirectoryIdentity(
+			scope.directoryPath,
+			fs.lstatSync(scope.directoryPath, { bigint: true }),
+			platform,
+			ManagedSessionScopeTestHooks.resolveDirectoryIdentity,
+		);
+		if (observedScope.volumeGuid !== identity.volumeGuid) return undefined;
+		if (observedDirectory.volumeGuid !== identity.volumeGuid) return undefined;
+		if (identity.directoryFileId !== undefined) {
+			if (observedDirectory.fileId !== identity.directoryFileId) return undefined;
+		} else if (isRefsFileSystem(observedDirectory.fileSystem)) return undefined;
+		const observed = fs.lstatSync(identity.path, { bigint: true });
+		if (
+			!observed.isFile() ||
+			observed.isSymbolicLink() ||
+			String(canonicalFileId(observed.ino)) !== identity.stat[5] ||
+			Number(observed.size) !== identity.stat[6] ||
+			String(observed.mtimeNs) !== identity.stat[7]
+		)
+			return identity.stat;
+		const liveDev = canonicalDeviceId(observed.dev, platform).toString();
+		if (liveDev === identity.stat[4]) return identity.stat;
+		return [
+			identity.stat[0],
+			identity.stat[1],
+			identity.stat[2],
+			identity.stat[3],
+			liveDev,
+			identity.stat[5],
+			identity.stat[6],
+			identity.stat[7],
+		];
+	} catch {
+		return undefined;
+	}
 }
 
 /**
@@ -1445,6 +2092,7 @@ export function retiredTargetKeys(scope: ManagedScope): RetiredTargets {
 	const keys = new Map<string, Set<string>>();
 	const directory = path.join(managedInternalDirectory(scope), MANAGED_TOMBSTONES_DIRECTORY);
 	const digest = scopeDigest(scope.platform, scope.canonicalCwd);
+	const platform: NodeJS.Platform = scope.platform === "win32" ? "win32" : "linux";
 	try {
 		for (const name of fs.readdirSync(directory)) {
 			const pathname = path.join(directory, name);
@@ -1459,12 +2107,20 @@ export function retiredTargetKeys(scope: ManagedScope): RetiredTargets {
 			)
 				continue;
 			for (const target of record.targets) {
-				const identity = parseRetiredTargetIdentity(target);
+				const identity = parseRetiredTargetIdentity(target, platform);
 				if (!identity) continue;
-				const key = retiredIdentityKey(identity.stat);
+				const rebound = rebindRetiredListIdentity(scope, platform, identity);
+				if (rebound === undefined) continue;
+				const key = retiredIdentityKey(rebound);
 				const digests = keys.get(key) ?? new Set<string>();
 				digests.add(identity.sha256);
 				keys.set(key, digests);
+				if (platform === "win32" && identity.volumeGuid === undefined) {
+					const unresolvedKey = unresolvedWindowsRetiredIdentityKey(identity.stat);
+					const unresolved = keys.get(unresolvedKey) ?? new Set<string>();
+					unresolved.add(identity.sha256);
+					keys.set(unresolvedKey, unresolved);
+				}
 			}
 		}
 	} catch {
@@ -1473,14 +2129,36 @@ export function retiredTargetKeys(scope: ManagedScope): RetiredTargets {
 	return keys;
 }
 
+/**
+ * A base-version Windows tombstone persisted no volume GUID, so a device mismatch
+ * cannot be proven to be the same volume's serial renumbering. Keep that candidate
+ * unresolved: listing hides it from the resume inventory, while this key grants no
+ * cleanup or rebind authority outside tombstone-key comparisons.
+ */
+function unresolvedWindowsRetiredIdentityKey(identity: RetiredTargetStatIdentity): string {
+	return JSON.stringify([
+		identity[0],
+		identity[1],
+		identity[2],
+		identity[3],
+		"*",
+		identity[5],
+		identity[6],
+		identity[7],
+	]);
+}
+
 /** Whether a tombstone names this candidate's identity apart from its digest, so retirement depends on the digest. */
 export function mayBeRetiredIn(retired: RetiredTargets, candidate: ListedManagedCandidate): boolean {
-	return retired.has(retiredIdentityKey(candidateRetiredStatIdentity(candidate)));
+	const identity = candidateRetiredStatIdentity(candidate);
+	return retired.has(retiredIdentityKey(identity)) || retired.has(unresolvedWindowsRetiredIdentityKey(identity));
 }
 
 export function isRetiredIn(retired: RetiredTargets, candidate: ManagedCandidate): boolean {
+	const identity = candidateRetiredStatIdentity(candidate);
 	return (
-		retired.get(retiredIdentityKey(candidateRetiredStatIdentity(candidate)))?.has(candidate.identity.sha256) ?? false
+		(retired.get(retiredIdentityKey(identity))?.has(candidate.identity.sha256) ?? false) ||
+		(retired.get(unresolvedWindowsRetiredIdentityKey(identity))?.has(candidate.identity.sha256) ?? false)
 	);
 }
 
@@ -1603,9 +2281,11 @@ export function cleanupAuthorityMatches(
 			path.dirname(cleanup.retainedPath) !== parent ||
 			!stat.isDirectory() ||
 			stat.isSymbolicLink() ||
-			stat.dev !== cleanup.identity.dev ||
+			canonicalPersistedDeviceId(stat.dev, platform) !==
+				canonicalPersistedDeviceId(cleanup.identity.dev, platform) ||
 			stat.ino !== cleanup.identity.ino ||
-			parentStat.dev !== cleanup.identity.parentDev ||
+			canonicalPersistedDeviceId(parentStat.dev, platform) !==
+				canonicalPersistedDeviceId(cleanup.identity.parentDev, platform) ||
 			parentStat.ino !== cleanup.identity.parentIno
 		)
 			return false;
@@ -1618,7 +2298,8 @@ export function cleanupAuthorityMatches(
 			!snapshot.snapshot ||
 			!observedRoot ||
 			(platform === "win32"
-				? observedRoot.dev !== cleanup.identity.dev.toString() ||
+				? canonicalPersistedReceiptDevice(observedRoot.dev, platform) !==
+						canonicalPersistedDeviceId(cleanup.identity.dev, platform).toString() ||
 					observedRoot.ino !== cleanup.identity.ino.toString() ||
 					BigInt(observedRoot.size) !== cleanup.identity.size ||
 					BigInt(observedRoot.mtimeNs) !== cleanup.identity.mtimeNs
