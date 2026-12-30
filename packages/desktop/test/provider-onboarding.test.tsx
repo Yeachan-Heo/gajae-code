@@ -114,20 +114,22 @@ async function select(page: Page, title: string): Promise<void> {
 async function heldModelLists(page: Page): Promise<DesktopRequest[]> {
 	return page.evaluate(() => window.navigationFixture.requests().filter(request => request.method === "models.list"));
 }
+async function answerModelRequests(page: Page, requests: DesktopRequest[], models: DesktopModel[]): Promise<void> {
+	await page.evaluate(
+		(ids, result) => {
+			for (const id of ids) window.navigationFixture.emit({ type: "response", id, ok: true, result });
+		},
+		requests.map(request => request.id),
+		models,
+	);
+}
 async function answerModelLists(page: Page, after: number, models: DesktopModel[]): Promise<void> {
 	await page.waitForFunction(
 		after => window.navigationFixture.requests().filter(request => request.method === "models.list").length > after,
 		{},
 		after,
 	);
-	const held = (await heldModelLists(page)).slice(after);
-	await page.evaluate(
-		(ids, result) => {
-			for (const id of ids) window.navigationFixture.emit({ type: "response", id, ok: true, result });
-		},
-		held.map(request => request.id),
-		models,
-	);
+	await answerModelRequests(page, (await heldModelLists(page)).slice(after), models);
 }
 /** Re-publish the snapshot as a new object, as the Host does, so the app reloads its catalog. */
 function resnapshot(): void {
@@ -273,6 +275,145 @@ suite("Zero-model onboarding notice", () => {
 			await answerModelLists(page, reload, []);
 			await Bun.sleep(100);
 			expect(await page.evaluate(() => (window as unknown as { noticeGone: boolean }).noticeGone)).toBe(false);
+		} finally {
+			await context.close();
+		}
+	}, 30000);
+
+	test("keeps the selected model's name through same-owner refreshes and ignores stale answers", async () => {
+		const { context, page } = await fixture({ holdModelLists: true });
+		try {
+			const trigger = () =>
+				page.$eval(".model-trigger", button => ({
+					text: button.textContent?.trim() ?? "",
+					title: button.getAttribute("title") ?? "",
+					label: button.getAttribute("aria-label") ?? "",
+				}));
+			await select(page, "Oldest conversation · Idle");
+			await page.waitForFunction(() =>
+				document.querySelector(".model-trigger")?.textContent?.includes("Loading models…"),
+			);
+			expect(await trigger()).toEqual({
+				text: "Loading models…",
+				title: "Loading models…",
+				label: "Select model: Loading models…",
+			});
+			await answerModelLists(page, 0, [fixtureModel]);
+			await page.waitForFunction(() => document.querySelector(".model-trigger")?.textContent?.trim() === "Astra");
+
+			// A new snapshot refreshes the same conversation without clearing the resolved label.
+			const beforeRefresh = (await heldModelLists(page)).length;
+			await page.evaluate(resnapshot);
+			await page.waitForFunction(
+				after =>
+					window.navigationFixture.requests().filter(request => request.method === "models.list").length > after,
+				{},
+				beforeRefresh,
+			);
+			await Bun.sleep(100);
+			expect(await trigger()).toEqual({
+				text: "Astra",
+				title: "fixture/astra",
+				label: "Select model: Astra",
+			});
+			expect(await page.evaluate(() => document.body.textContent?.includes("Loading models…") ?? false)).toBe(false);
+			await answerModelLists(page, beforeRefresh, [{ ...fixtureModel, name: "Astra Prime" }]);
+			await page.waitForFunction(
+				() => document.querySelector(".model-trigger")?.textContent?.trim() === "Astra Prime",
+			);
+
+			// Two same-owner refreshes overlap: the older answer lands last and must not replace the newer name.
+			const beforeOverlap = (await heldModelLists(page)).length;
+			await page.evaluate(resnapshot);
+			await page.waitForFunction(
+				after =>
+					window.navigationFixture.requests().filter(request => request.method === "models.list").length > after,
+				{},
+				beforeOverlap,
+			);
+			const stale = (await heldModelLists(page)).slice(beforeOverlap);
+			await page.evaluate(resnapshot);
+			await page.waitForFunction(
+				after =>
+					window.navigationFixture.requests().filter(request => request.method === "models.list").length > after,
+				{},
+				beforeOverlap + stale.length,
+			);
+			await answerModelLists(page, beforeOverlap + stale.length, [{ ...fixtureModel, name: "Astra Latest" }]);
+			await page.waitForFunction(
+				() => document.querySelector(".model-trigger")?.textContent?.trim() === "Astra Latest",
+			);
+			await answerModelRequests(page, stale, [{ ...fixtureModel, name: "Astra Stale" }]);
+			await Bun.sleep(100);
+			expect(await trigger()).toMatchObject({ text: "Astra Latest", title: "fixture/astra" });
+
+			// A stale answer from the previous conversation cannot land after switching sessions.
+			const beforeSwitch = (await heldModelLists(page)).length;
+			await page.evaluate(resnapshot);
+			await page.waitForFunction(
+				after =>
+					window.navigationFixture.requests().filter(request => request.method === "models.list").length > after,
+				{},
+				beforeSwitch,
+			);
+			const oldConversation = (await heldModelLists(page)).slice(beforeSwitch);
+			await select(page, "Newest conversation · Done");
+			const switchBoundary = beforeSwitch + oldConversation.length;
+			await page.waitForFunction(
+				boundary =>
+					window.navigationFixture.requests().filter(request => request.method === "models.list").length > boundary,
+				{},
+				switchBoundary,
+			);
+			await Bun.sleep(100);
+			expect((await trigger()).text).toBe("Loading models…");
+			const newConversation = (await heldModelLists(page)).slice(switchBoundary);
+			expect(newConversation.every(request => request.params.sessionId === "new")).toBe(true);
+			await answerModelRequests(page, newConversation, [{ ...fixtureModel, name: "New conversation Astra" }]);
+			await page.waitForFunction(
+				() => document.querySelector(".model-trigger")?.textContent?.trim() === "New conversation Astra",
+			);
+			await answerModelRequests(page, oldConversation, [{ ...fixtureModel, name: "Old conversation Stale" }]);
+			await Bun.sleep(100);
+			expect(await trigger()).toMatchObject({ text: "New conversation Astra", title: "fixture/astra" });
+
+			// A stale answer from an older control generation of the same conversation is ignored too.
+			const beforeGeneration = (await heldModelLists(page)).length;
+			await page.evaluate(resnapshot);
+			await page.waitForFunction(
+				after =>
+					window.navigationFixture.requests().filter(request => request.method === "models.list").length > after,
+				{},
+				beforeGeneration,
+			);
+			const oldGeneration = (await heldModelLists(page)).slice(beforeGeneration);
+			const newRequests = (await heldModelLists(page)).filter(request => request.params.sessionId === "new").length;
+			await page.evaluate(() => {
+				const target = window.navigationFixture.snapshot().sessions.find(item => item.id === "new")!;
+				window.navigationFixture.emit({
+					type: "session",
+					session: { ...target, controlGeneration: 2, connection: { state: "connected" } },
+				});
+			});
+			await page.waitForFunction(
+				before =>
+					window.navigationFixture.requests().filter(
+						request => request.method === "models.list" && request.params.sessionId === "new",
+					).length > before,
+				{},
+				newRequests,
+			);
+			await Bun.sleep(100);
+			expect((await trigger()).text).toBe("Loading models…");
+			await answerModelLists(page, beforeGeneration + oldGeneration.length, [
+				{ ...fixtureModel, name: "Generation two Astra" },
+			]);
+			await page.waitForFunction(
+				() => document.querySelector(".model-trigger")?.textContent?.trim() === "Generation two Astra",
+			);
+			await answerModelRequests(page, oldGeneration, [{ ...fixtureModel, name: "Generation one Stale" }]);
+			await Bun.sleep(100);
+			expect(await trigger()).toMatchObject({ text: "Generation two Astra", title: "fixture/astra" });
 		} finally {
 			await context.close();
 		}

@@ -195,8 +195,10 @@ interface ModelCatalog {
 	models: DesktopModel[];
 	roles?: DesktopModelRolePreference[];
 	profiles?: DesktopModelProfile[];
-	/** The model list is still arriving. */
+	/** No settled list yet for this owner. */
 	loading: boolean;
+	/** A refresh keeps the last confirmed list visible. */
+	refreshing?: boolean;
 	/** Preferences (presets, roles) are still arriving; the model list does not wait for them. */
 	preferencesLoading?: boolean;
 	modelsError?: string;
@@ -1497,13 +1499,25 @@ export default function App() {
 		if (!selected || !connected || modelGeneration === null) return;
 		let alive = true;
 		const owner = modelOwner;
-		setModelCatalog({
-			sessionId: selected,
-			writerId: session?.writerId,
-			generation: modelGeneration,
-			models: [],
-			loading: true,
-			preferencesLoading: true,
+		const writerId = session?.writerId;
+		setModelCatalog(current => {
+			// Focus snapshots also trigger these reads. Keep the current selection until
+			// the same writer's replacement catalog arrives, including an empty list.
+			if (
+				current.sessionId === selected &&
+				current.generation === modelGeneration &&
+				current.writerId === writerId
+			) {
+				return { ...current, refreshing: true, preferencesLoading: true };
+			}
+			return {
+				sessionId: selected,
+				writerId,
+				generation: modelGeneration,
+				models: [],
+				loading: true,
+				preferencesLoading: true,
+			};
 		});
 		const refresh = refreshModelCatalog.current;
 		refreshModelCatalog.current = false;
@@ -1513,14 +1527,14 @@ export default function App() {
 		const land = (update: (current: ModelCatalog) => ModelCatalog) => {
 			if (!alive || modelOwnerRef.current !== owner) return;
 			setModelCatalog(current =>
-				current.sessionId === selected && current.generation === modelGeneration
+				current.sessionId === selected && current.generation === modelGeneration && current.writerId === writerId
 					? withCatalogError(update(current))
 					: current,
 			);
 		};
 		void request<DesktopModel[]>("models.list", { sessionId: selected, ...(refresh ? { refresh: true } : {}) }).then(
-			models => land(current => ({ ...current, models, loading: false, modelsError: undefined })),
-			error => land(current => ({ ...current, models: [], loading: false, modelsError: failure(error) })),
+			models => land(current => ({ ...current, models, loading: false, refreshing: false, modelsError: undefined })),
+			error => land(current => ({ ...current, loading: false, refreshing: false, modelsError: failure(error) })),
 		);
 		const readEpoch = defaultsWriteEpoch.current;
 		void request<DesktopPreferences>("preferences.get", { sessionId: selected }).then(
@@ -1540,7 +1554,15 @@ export default function App() {
 			},
 			// Unsupported preferences do not invalidate the owner's model registry.
 			// Leave their capabilities absent and their error visible, not fabricated.
-			error => land(current => ({ ...current, preferencesLoading: false, preferencesError: failure(error) })),
+			error =>
+				land(current => ({
+					...current,
+					roles: undefined,
+					profiles: undefined,
+					defaults: undefined,
+					preferencesLoading: false,
+					preferencesError: failure(error),
+				})),
 		);
 		return () => {
 			alive = false;
@@ -2682,7 +2704,7 @@ export default function App() {
 						refreshModelCatalog.current = true;
 						setModelCatalogRevision(value => value + 1);
 					}}
-					refreshing={catalog?.loading === true}
+					refreshing={catalog?.loading || catalog?.refreshing}
 					loading={loadingModels}
 					loadingProfiles={catalog?.preferencesLoading === true}
 					onApplyProfile={
