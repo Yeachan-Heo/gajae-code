@@ -1,5 +1,6 @@
 import * as os from "node:os";
 import * as path from "node:path";
+import { canonicalEnvKey, projectEnvSnapshot, startupProjectEnvModes } from "@gajae-code/utils/env-file";
 
 const runtimeVariables = new Set([
 	"PATH",
@@ -63,6 +64,21 @@ const desktopOnlyVariables = [
 	"GJC_DESKTOP_TRACE",
 ];
 
+/** Recorded before environment preparation scrubs the mode variables project dotenv selection uses. */
+const projectEnvModesAtStartup = startupProjectEnvModes();
+
+/** The operator-supplied ownership override, or none when a project dotenv supplied it. */
+function operatorSessionOwnership(environment: Record<string, string | undefined>): string | undefined {
+	const raw = environment.GJC_SESSION_OWNERSHIP;
+	if (raw === undefined || raw.trim() === "") return undefined;
+	const snapshot = projectEnvSnapshot(process.cwd(), { startupEnv: { ...environment, ...projectEnvModesAtStartup } });
+	if (snapshot.incomplete) return undefined;
+	const canonical = canonicalEnvKey("GJC_SESSION_OWNERSHIP");
+	const declared = snapshot.values[canonical];
+	if (declared !== undefined && (snapshot.dynamic.has(canonical) || declared === raw)) return undefined;
+	return raw;
+}
+
 /**
  * The environment an SDK broker the Host launches starts from. The broker outlives the Host and
  * launches hosts for other sessions (a phone or a chat resuming one), which must see the user's
@@ -95,6 +111,9 @@ export function brokerLaunchEnvironment(
 	for (const key of desktopOnlyVariables) delete environment[key];
 	environment.GJC_CODING_AGENT_DIR = agentDir;
 	environment.PI_CODING_AGENT_DIR = agentDir;
+	// Use the same launch-time decision even if a project file changes before broker startup.
+	if (prepared.GJC_SESSION_OWNERSHIP === undefined) delete environment.GJC_SESSION_OWNERSHIP;
+	else environment.GJC_SESSION_OWNERSHIP = prepared.GJC_SESSION_OWNERSHIP;
 	return environment;
 }
 
@@ -117,9 +136,12 @@ export function prepareDesktopEnvironment(environment: Record<string, string | u
 	// The SDK consults these opt-outs in the client, before any broker is spawned.
 	const disableSdk = environment.GJC_SDK_DISABLE === "1";
 	const attachOnly = environment.GJC_SDK_BROKER_AUTOSTART === "0";
+	// The SDK also checks this override's provenance itself; the Host keeps only the operator's.
+	const sessionOwnership = operatorSessionOwnership(environment);
 	isolateEnvironment(environment);
 	if (disableSdk) environment.GJC_SDK_DISABLE = "1";
 	if (attachOnly) environment.GJC_SDK_BROKER_AUTOSTART = "0";
+	if (sessionOwnership !== undefined) environment.GJC_SESSION_OWNERSHIP = sessionOwnership;
 	// Project plugin bundles are repository-controlled code; the Desktop Host has no
 	// durable user consent flow for them, so every session in its process excludes them.
 	environment.GJC_DISABLE_PROJECT_PLUGINS = "1";

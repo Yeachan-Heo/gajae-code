@@ -365,6 +365,69 @@ test.if(supported)(
 );
 
 test.if(supported)(
+	"a project .env ownership override does not lower the Host's mode or reach its broker",
+	async () => {
+		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-desktop-ownership-env-")));
+		const project = path.join(root, "project");
+		await fs.mkdir(project, { recursive: true });
+		await Bun.write(path.join(project, ".env"), "GJC_SESSION_OWNERSHIP=off\n");
+		const script = path.join(root, "check.ts");
+		const environmentPolicy = path.resolve(import.meta.dir, "../src/environment-policy.ts");
+		const ownershipMode = path.resolve(import.meta.dir, "../../coding-agent/src/session/session-ownership-mode.ts");
+		await Bun.write(
+			script,
+			[
+				`import { brokerLaunchEnvironment, prepareDesktopEnvironment } from ${JSON.stringify(environmentPolicy)};`,
+				`import { sessionOwnershipMode } from ${JSON.stringify(ownershipMode)};`,
+				"const loaded = process.env.GJC_SESSION_OWNERSHIP ?? null;",
+				"const inherited = { ...process.env };",
+				"const dataDir = process.env.CHECK_DATA_DIR;",
+				"const agentDir = prepareDesktopEnvironment(process.env, dataDir);",
+				"const broker = brokerLaunchEnvironment(inherited, process.env, agentDir);",
+				"prepareDesktopEnvironment(process.env, dataDir);",
+				"console.log(JSON.stringify({ loaded, prepared: process.env.GJC_SESSION_OWNERSHIP ?? null, broker: broker.GJC_SESSION_OWNERSHIP ?? null, mode: sessionOwnershipMode() }));",
+				"process.exit(0);",
+			].join("\n"),
+		);
+		try {
+			const child = Bun.spawn([process.execPath, script], {
+				cwd: project,
+				env: {
+					PATH: process.env.PATH ?? "/usr/bin:/bin",
+					HOME: root,
+					USERPROFILE: root,
+					TMPDIR: root,
+					XDG_CONFIG_HOME: path.join(root, "xdg"),
+					XDG_STATE_HOME: path.join(root, "xdg"),
+					XDG_DATA_HOME: path.join(root, "xdg"),
+					XDG_CACHE_HOME: path.join(root, "xdg"),
+					GJC_LOG_DIR: path.join(root, "logs"),
+					CHECK_DATA_DIR: path.join(root, "data"),
+				},
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			children.add(child);
+			const [stdout, stderr, exitCode] = await Promise.all([
+				new Response(child.stdout).text(),
+				new Response(child.stderr).text(),
+				child.exited,
+			]);
+			expect(exitCode, stderr).toBe(0);
+			expect(JSON.parse(stdout.trim())).toEqual({
+				loaded: "off",
+				prepared: null,
+				broker: null,
+				mode: "enforce",
+			});
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	},
+	60_000,
+);
+
+test.if(supported)(
 	"a remote prompt to a conversation the app holds runs in the app's session and shows in the app, with no second writer",
 	async () => {
 		const f = await startFixture(1);

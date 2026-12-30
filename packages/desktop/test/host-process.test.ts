@@ -59,10 +59,10 @@ test("shared policy reads the agent directory a terminal from the same environme
 	expect(prepareDesktopEnvironment({ HOME: home, GJC_CONFIG_DIR: "../elsewhere" }, dataDir)).toBe(
 		path.join(home, ".gjc", "agent"),
 	);
-	// A shell override of the ownership mode never reaches the app; config.yml decides.
+	// An operator can explicitly lower the global mode for this process only.
 	const lowered: Record<string, string | undefined> = { HOME: home, GJC_SESSION_OWNERSHIP: "off" };
 	prepareDesktopEnvironment(lowered, dataDir);
-	expect(lowered.GJC_SESSION_OWNERSHIP).toBeUndefined();
+	expect(lowered.GJC_SESSION_OWNERSHIP).toBe("off");
 });
 
 test("isolated policy rejects inherited installation roots and stays isolated on reuse", () => {

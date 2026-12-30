@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { brokerLaunchEnvironment, prepareDesktopEnvironment } from "../src/environment-policy";
 
 /** What a Host launched from a user's shell inherits, plus the desktop's own settings. */
@@ -59,6 +62,46 @@ test("both Host preparation passes preserve SDK opt-outs without forwarding rout
 			expect(prepared.GJC_SDK_BROKER_AUTOSTART).toBe("0");
 			expect(prepared.GJC_SDK_SESSION_COMMAND).toBeUndefined();
 		}
+	}
+});
+
+test("both Host preparation passes preserve an operator session-ownership override", () => {
+	for (const isolated of ["0", "1"]) {
+		const prepared: Record<string, string | undefined> = {
+			...inherited(),
+			GJC_DESKTOP_ISOLATED: isolated,
+			GJC_SESSION_OWNERSHIP: "off",
+		};
+		for (let pass = 0; pass < 2; pass++) {
+			const agentDir = prepareDesktopEnvironment(prepared, "/data");
+			expect(prepared.GJC_SESSION_OWNERSHIP).toBe("off");
+			const broker = brokerLaunchEnvironment({ ...prepared }, prepared, agentDir);
+			expect(broker.GJC_SESSION_OWNERSHIP).toBe("off");
+		}
+	}
+});
+
+test("a project dotenv policy value does not reach the Host or broker", () => {
+	const previous = process.cwd();
+	const project = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-desktop-env-policy-"));
+	try {
+		fs.writeFileSync(path.join(project, ".env"), "GJC_SESSION_OWNERSHIP=off\n");
+		process.chdir(project);
+		const prepared: Record<string, string | undefined> = { ...inherited(), GJC_SESSION_OWNERSHIP: "off" };
+		const inheritedForBroker = { ...prepared };
+		const agentDir = prepareDesktopEnvironment(prepared, "/data");
+		expect(prepared.GJC_SESSION_OWNERSHIP).toBeUndefined();
+		for (const isolated of ["0", "1"]) {
+			const broker = brokerLaunchEnvironment(
+				{ ...inheritedForBroker, GJC_DESKTOP_ISOLATED: isolated },
+				{ ...prepared, GJC_DESKTOP_ISOLATED: isolated },
+				agentDir,
+			);
+			expect(broker.GJC_SESSION_OWNERSHIP).toBeUndefined();
+		}
+	} finally {
+		process.chdir(previous);
+		fs.rmSync(project, { recursive: true, force: true });
 	}
 });
 
