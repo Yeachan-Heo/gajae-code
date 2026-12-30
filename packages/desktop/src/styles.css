@@ -802,9 +802,8 @@ summary { cursor: pointer; padding: 8px 0; overflow-wrap: anywhere; }
 .tool-call-intent { color: var(--muted); font-size: 0.75rem; word-break: keep-all; overflow-wrap: anywhere; }
 /* A failed row keeps its error status; its summary text stays readable without a filled card. */
 .tool-call.message-error { color: var(--text); }
-/* Expanded results are the only boxed surfaces: details, family bodies and output sit in a local
-   panel below the flat header, never around every row. */
-.tool-call > .tool-disclosure > .tool-call-details,
+/* Only the content gets a surface. Command, arguments and output share one heading level. */
+.tool-call .tool-disclosure .tool-detail-code,
 .tool-call > .tool-disclosure > .tool-output,
 .tool-call > .tool-disclosure > .todo-tool-body,
 .tool-call > .tool-disclosure > .tool-search-body {
@@ -814,17 +813,17 @@ summary { cursor: pointer; padding: 8px 0; overflow-wrap: anywhere; }
 	background: var(--surface);
 }
 .tool-call .tool-disclosure > .tool-output > pre.bounded-output { background: transparent; border-radius: calc(var(--radius-sm) - 1px); }
-.tool-call-details { display: flex; flex-direction: column; gap: 10px; padding: 10px 12px; min-width: 0; }
-.tool-call-details > .truncation-notice { margin: 0; }
+.tool-call-details { display: contents; }
+.tool-call-details > :is(.tool-detail-note, .tool-detail-error, .truncation-notice) { padding: 8px; }
+.tool-call-details > .truncation-notice { display: block; margin: 0; }
 .tool-detail-note { margin: 0; color: var(--muted); font-size: 0.8125rem; }
 .tool-detail-error { margin: 0; color: var(--tool-error-text); }
 .tool-call > .truncation-notice, .tool-call-details > .truncation-notice { color: var(--tool-quiet-text); }
-.tool-detail-section, .tool-diff-file { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-.tool-detail-heading { color: var(--muted); font-size: 0.75rem; font-weight: 600; }
-.tool-call > .tool-disclosure > .tool-output-heading { padding: 8px 8px 4px; }
-.tool-call > .tool-disclosure > .tool-output-heading + .tool-output { margin-top: 0; }
-.tool-output-heading { display: block; padding: 10px 12px 4px; }
-.tool-call-details .bounded-output { margin: 0; border: 1px solid var(--border-soft); border-radius: var(--radius-xs); }
+.tool-detail-section, .tool-diff-file { display: flex; flex-direction: column; min-width: 0; }
+.tool-diff-file { gap: 4px; }
+.tool-diff-file + .tool-diff-file { margin-top: 4px; }
+.tool-detail-heading { display: block; padding: 8px 8px 4px; color: var(--muted); font-size: 0.75rem; font-weight: 600; }
+.tool-call .tool-disclosure .tool-detail-heading + :is(.tool-detail-code, .tool-output) { margin-top: 0; }
 .tool-detail-code { white-space: pre-wrap; word-break: normal; overflow-wrap: anywhere; font-family: var(--mono); font-size: 0.8125rem; }
 .tool-diff-header { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-size: 0.75rem; }
 .tool-diff-path { min-width: 0; font-family: var(--mono); word-break: normal; overflow-wrap: anywhere; }

@@ -461,7 +461,7 @@ function ToolCallRow({
 					</div>
 				)}
 				{showDetails && Body === undefined && (
-					<span className="tool-detail-heading tool-output-heading">{t("tools.detailOutput")}</span>
+					<span className="tool-detail-heading">{t("tools.detailOutput")}</span>
 				)}
 				{Body ? <Body message={message} detail={detail} output={output} /> : output}
 			</details>

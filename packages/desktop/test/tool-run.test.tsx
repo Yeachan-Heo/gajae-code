@@ -79,6 +79,28 @@ const tag = (page: Page, selector: string) =>
 	page.$eval(selector, node => { (node as HTMLElement).dataset.fixtureTag = "kept"; });
 
 suite("tool cards and runs in a mounted transcript", () => {
+	test("Command, Arguments and Output have aligned labels and equal code surfaces", async () => {
+		const { context, page } = await fixture([call("call:a", "a", "done")], {
+			callId: "a", command: "printf '%s' '설치 로그 확인'", args: JSON.stringify({ timeout: 25, intent: "설치 로그와 앱 버전 확인" }, null, 2),
+		});
+		try {
+			await page.click(".tool-call summary");
+			await page.waitForSelector(".tool-detail-code", { visible: true });
+			for (const width of [1280, 390]) {
+				await page.setViewport({ width, height: 800 });
+				const rows = await page.$$eval(".tool-call .tool-detail-heading", headings => headings.map(heading => {
+					const block = heading.nextElementSibling!;
+					const label = heading.getBoundingClientRect();
+					const box = block.getBoundingClientRect();
+					const style = getComputedStyle(block);
+					return { name: heading.textContent, layout: [label.left, box.left, box.width, box.top - label.bottom, style.backgroundColor, style.borderRadius, style.borderWidth] };
+				}));
+				expect(rows.map(row => row.name)).toEqual(["Command", "Arguments", "Output"]);
+				for (const row of rows.slice(0, 2)) expect(row.layout).toEqual(rows[2]!.layout);
+			}
+		} finally { await closeComponentFixture(context, page); }
+	}, 30000);
+
 	test("expanded tool search shows its results directly below the summary without a blank panel", async () => {
 		const message = call("call:s", "s", "done", "tool-search");
 		message.toolName = "search_tool_bm25";
