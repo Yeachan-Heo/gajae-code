@@ -15,6 +15,31 @@ class TmuxPullHost extends VirtualTerminal {
 	}
 }
 
+function displayWidth(char: string): number {
+	const code = char.codePointAt(0) ?? 0;
+	return code >= 0x1100 && (code <= 0x115f || (code >= 0x2e80 && code <= 0xa4cf) || (code >= 0xac00 && code <= 0xd7a3))
+		? 2
+		: 1;
+}
+
+function wrapDisplay(line: string, width: number): string[] {
+	const rows: string[] = [];
+	let row = "";
+	let used = 0;
+	for (const char of line) {
+		const cell = displayWidth(char);
+		if (used + cell > width && row.length > 0) {
+			rows.push(row);
+			row = "";
+			used = 0;
+		}
+		row += char;
+		used += cell;
+	}
+	if (row.length > 0 || rows.length === 0) rows.push(row);
+	return rows;
+}
+
 function markerStats(term: VirtualTerminal, lineCount: number) {
 	const all = term.getScrollBuffer().map(line => Bun.stripANSI(line).trimEnd());
 	const viewport = all.slice(-term.rows);
@@ -50,7 +75,7 @@ describe("tmux height-growth history pull", () => {
 			moveToTranscriptTail() {},
 			isTranscriptSettled: () => true,
 			invalidate() {},
-			render: () => lines.slice(),
+			render: (width: number) => lines.flatMap(line => wrapDisplay(line, width)),
 		};
 		body.addChild(stream);
 		const footer = {
@@ -107,6 +132,7 @@ describe("tmux height-growth history pull", () => {
 			}
 			const stats = markerStats(term, 44);
 			expect(stats.missing).toEqual([]);
+			expect(stats.duplicates).toBe(0);
 			expect(stats.viewportBlanks).toBe(0);
 		} finally {
 			tui.stop();

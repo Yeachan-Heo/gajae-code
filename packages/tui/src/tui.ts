@@ -8295,7 +8295,9 @@ export class TUI extends Container {
 				height > frontierPreviousHeight
 			) {
 				const growth = height - frontierPreviousHeight;
-				if (
+				if (hostPullsHistory && width !== frontierPreviousWidth) {
+					// Width reflow maps the old frontier before the host pull applies.
+				} else if (
 					(hardwareCursorRow === oldBottom || hostPullsHistory) &&
 					(!narrowerReflow || this.terminal.reflowCursorLine === true || hostPullsHistory)
 				) {
@@ -9095,6 +9097,15 @@ export class TUI extends Container {
 						tail.some((row, i) => row !== newLines[start + count + i])
 					)
 						count = moved;
+				}
+			}
+			if (hostPullsHistory && height > frontierPreviousHeight && width !== frontierPreviousWidth) {
+				const pullTarget = Math.max(0, naturalViewportTop - leading);
+				const mappedNow = count > 0 ? bodyStart + count : Math.min(frontier, bodyStart);
+				if (mappedNow > pullTarget) {
+					count = Math.max(0, pullTarget - bodyStart);
+					this.#partialLaneRow = undefined;
+					this.#archivedMasks = this.#archivedMasks.filter(mask => mask.row < pullTarget);
 				}
 			}
 			if ((inspecting || reflow || bodyStart !== oldBodyStart) && (frontier > 0 || count > 0)) {
