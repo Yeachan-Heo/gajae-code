@@ -804,8 +804,9 @@ paths, endpoint replies and exception text are not included.
 | `provider.preset.add` | `{ presetId, apiKey?, baseUrl?, replace?, keepStoredKey? }` | `{ provider, saved, credential, catalogRefreshed, catalogStatus? }` |
 | `provider.custom.add` | `{ id, displayName?, compatibility, api?, baseUrl, apiKey, models?, discover?, replace?, keepStoredKey? }` | `{ provider, saved, credential, catalogRefreshed, catalogStatus? }` |
 | `provider.endpoint.get` | `{ provider }` | `{ provider, fields, values, source, keyless? }` |
-| `provider.endpoint.set` | `{ provider, values, keepStoredKey? }` | `{ provider, saved, shadowedBy?, catalogRefreshed, catalogStatus? }` |
+| `provider.endpoint.set` | `{ provider, values, keepStoredKey? }` | `{ provider, saved, shadowedBy?, catalogRefreshed, catalogStatus?, keyRequiredBeforeRequest? }` |
 
+- `provider.endpoint.set` reports `keyRequiredBeforeRequest: true` when the saved address required a missing key before discovery and the catalog result was `unauthenticated` or `unreachable`. Do not infer this reason by reading credentials after the save.
 - A pasted key is stored in `agent.db` with `credential: store`, replacing the
   provider's stored key. If the provider has signed-in (OAuth) accounts the add
   is refused with `signed_in_accounts` and they are left alone, with nothing
