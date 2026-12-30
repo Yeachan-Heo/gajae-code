@@ -1209,6 +1209,29 @@ test("blocks future acquisition when staging root identity cannot be captured", 
 	await expect(fs.lstat(lock)).rejects.toMatchObject({ code: "ENOENT" });
 });
 
+test.skipIf((process.platform !== "darwin" && process.platform !== "linux") || process.getuid?.() === 0)(
+	"acquires and releases a lock through a searchable parent directory without read permission",
+	async () => {
+		const { root } = await makeFixture();
+		const project = path.join(root, "project");
+		await fs.mkdir(project);
+		const file = path.join(project, "state");
+		await Bun.write(file, "unchanged");
+		// The project remains writable, but traversing to it only needs search permission on the parent.
+		const mode = (await fs.stat(root)).mode & 0o777;
+		await fs.chmod(root, 0o100);
+		let release: (() => Promise<void>) | undefined;
+		try {
+			release = await acquireFileLock(file, quickAcquire);
+			expect(await Bun.file(file).text()).toBe("unchanged");
+		} finally {
+			await release?.();
+			await fs.chmod(root, mode);
+		}
+		expect(await Bun.file(file).text()).toBe("unchanged");
+	},
+);
+
 test("revalidates expected Windows staging contents after a snapshot failure", async () => {
 	const { root, file, lock } = await makeFixture();
 	const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
