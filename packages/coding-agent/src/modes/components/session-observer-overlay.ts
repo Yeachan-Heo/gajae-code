@@ -1415,6 +1415,7 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 		const key = this.#selectedKey;
 		if (!key) return;
 		const last = this.#entries().at(-1);
+		if (!last && this.#previewLoading) return;
 		const signature = last
 			? `${last.id}\u0000${last.kind}\u0000${last.label ?? ""}\u0000${last.payload.text}`
 			: undefined;

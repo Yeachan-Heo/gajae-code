@@ -2225,6 +2225,7 @@ describe("Agent Hub immediate open and deferred retained loading", () => {
 				return view.scrollOffset === savedView.scrollOffset && view.scrollAnchorId === savedView.scrollAnchorId;
 			}, 2000);
 			expect(preview("GJC:a")).toContain("HEAD-MARKER");
+			expect(overlay.hubNewOutput).toBe(false);
 		} finally {
 			overlay.dispose();
 		}
