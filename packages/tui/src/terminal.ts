@@ -184,6 +184,8 @@ export interface Terminal {
 	readonly resizeReflow?: "all" | "except-cursor" | "clip";
 	/** Host wraps the cursor line during resize reflow; bottom cursor pulls history. */
 	readonly reflowCursorLine?: boolean;
+	/** Host restores recent scrollback rows into the viewport whenever height grows. */
+	readonly resizePullsHistory?: boolean;
 	// Vertical retention is independent of wrapping. Unspecified hosts track the cursor.
 	readonly resizeAnchor?: "top" | "bottom";
 
@@ -334,6 +336,10 @@ function unsubscribeFromStdinErrors(subscriber: (err: Error) => void): void {
 type Osc11QuerySource = "startup" | "poll" | "mode2031";
 type Osc11QueuedSource = Exclude<Osc11QuerySource, "startup">;
 
+function isDirectHerdr(): boolean {
+	return $env.TERM_PROGRAM === "herdr" && !isUnderTerminalMultiplexer();
+}
+
 function detectResizeReflow(): Terminal["resizeReflow"] {
 	// A multiplexer owns the pane's history and can reflow independently
 	// of the outer host. Never inherit its cursor-line exception.
@@ -351,11 +357,9 @@ function detectResizeReflow(): Terminal["resizeReflow"] {
  */
 export class ProcessTerminal implements Terminal {
 	readonly resizeReflow: Terminal["resizeReflow"] = detectResizeReflow();
-	readonly resizeAnchor: Terminal["resizeAnchor"] = isUnderPsmux()
-		? "top"
-		: $env.TERM_PROGRAM === "herdr" && !isUnderTerminalMultiplexer()
-			? "bottom"
-			: undefined;
+	readonly resizePullsHistory: Terminal["resizePullsHistory"] = isUnderTmux();
+	readonly reflowCursorLine: Terminal["reflowCursorLine"] = isDirectHerdr();
+	readonly resizeAnchor: Terminal["resizeAnchor"] = isUnderPsmux() ? "top" : isDirectHerdr() ? "bottom" : undefined;
 	#wasRaw = false;
 	#inputHandler?: (data: string) => void;
 	#resizeHandler?: () => void;

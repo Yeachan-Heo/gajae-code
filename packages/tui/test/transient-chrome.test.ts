@@ -434,3 +434,89 @@ describe("transient bottom chrome", () => {
 		}
 	});
 });
+
+describe("temporary bottom chrome live preview admission", () => {
+	for (const backed of [true, false] as const) {
+		it(`does not commit mutable preview rows while chrome is open (backed=${backed})`, async () => {
+			const term = new Host(120, 24, { reflow: undefined, reflowCursorLine: false });
+			const tui = new TUI(term, undefined, { widthSettleMs: 0 });
+			const chat = new Container();
+			const expectedCards: string[] = [];
+			for (let index = 0; index < 7; index++) {
+				const markers = ["a", "b", "c", "d"].map(suffix => `[card-${index}-${suffix}]`);
+				expectedCards.push(...markers);
+				chat.addChild({
+					moveToTranscriptTail() {},
+					isTranscriptSettled: () => true,
+					invalidate() {},
+					render: () => [`card-${index}-top`, ...markers, `card-${index}-bot`],
+				});
+			}
+			const todo = {
+				height: 19,
+				render: () => Array.from({ length: todo.height }, (_, index) => `[todo-${index}]`),
+				invalidate() {},
+			};
+			const status = { render: () => ["[status]"], invalidate() {} };
+			const editor = {
+				height: 2,
+				render: () => Array.from({ length: editor.height }, (_, index) => `[editor-${index}]`),
+				invalidate() {},
+			};
+			let liveStatus = "[live-running-1]";
+			let liveSettled = false;
+			const liveRows = () => [liveStatus, "[live-2]", "[live-3]", "[live-4]"];
+			const live = {
+				moveToTranscriptTail() {},
+				isTranscriptSettled: () => liveSettled,
+				invalidate() {},
+				...(backed ? { renderTranscriptStatus: () => liveRows() } : {}),
+				render: () => liveRows(),
+			};
+			tui.addChild(chat);
+			tui.addChild(todo);
+			tui.addChild(status);
+			tui.addChild(editor);
+			tui.setViewportAnchorComponent(chat);
+			tui.setBottomPinnedComponent(status);
+			tui.setViewportOutputSource({ identity: "chat", revision: 0n });
+			try {
+				tui.start();
+				await term.waitForRender();
+				editor.height = 19;
+				tui.setTemporaryBottomChrome(true);
+				tui.requestRender();
+				await term.waitForRender();
+				// Append a live tool while the selector remains open.
+				chat.addChild(live);
+				tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+				tui.requestRender();
+				await term.waitForRender();
+				// Repaint the mutable preview row.
+				liveStatus = "[live-running-2]";
+				tui.setViewportOutputSource({ identity: "chat", revision: 2n });
+				tui.requestRender();
+				await term.waitForRender();
+				// Settle and close the selector.
+				liveSettled = true;
+				editor.height = 2;
+				tui.setTemporaryBottomChrome(false);
+				tui.setViewportOutputSource({ identity: "chat", revision: 3n });
+				tui.requestRender();
+				await term.waitForRender();
+				const lines = term.getScrollBuffer().map(line => Bun.stripANSI(line).trimEnd());
+				expect(lines.filter(line => line === "[live-running-1]")).toEqual([]);
+				expect(lines.filter(line => line === "[live-running-2]")).toHaveLength(1);
+				const cardMarkers = lines
+					.map(line => /\[card-\d+-[a-z]+\]/.exec(line)?.[0])
+					.filter((value): value is string => value !== undefined);
+				expect(cardMarkers).toEqual(expectedCards);
+				const first = lines.findIndex(line => line.length > 0);
+				const last = lines.findLastIndex(line => line.length > 0);
+				expect(lines.slice(first, last + 1).filter(line => line.length === 0)).toEqual([]);
+			} finally {
+				tui.stop();
+			}
+		});
+	}
+});

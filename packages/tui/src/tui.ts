@@ -4920,7 +4920,6 @@ export class TUI extends Container {
 		if (this.#shell) this.exitShell({ sync: true });
 		if (
 			!temporary &&
-			this.#temporaryBottomChromeIsRequested() &&
 			this.#temporaryBottomChromeBaseLineCount !== undefined &&
 			this.#temporaryBottomChromeExtraLines > 0 &&
 			this.#latestRenderedLines.length > 0
@@ -8837,6 +8836,7 @@ export class TUI extends Container {
 		let viewportTop = Math.max(0, this.#maxLinesRendered - height);
 		let prevViewportTop = this.#viewportTopRow;
 		let hardwareCursorRow = this.#hardwareCursorRow;
+		const hostPullsHistory = this.terminal.resizePullsHistory === true;
 		const hostPulledOnHeightGrowth =
 			frontierPreviousHeight > 0 &&
 			height > frontierPreviousHeight &&
@@ -9772,32 +9772,27 @@ export class TUI extends Container {
 			newLines.length - (bodyStart + leading + (anchoredBody?.length ?? 0)) - frontierSpacerLineCount,
 		);
 		const hasBottomChrome = hasStickySuffix && pinnedChildIndex < this.children.length - 1;
-		const chromeGeometryStable =
+		const chromeBaselineCaptured =
 			hasBottomChrome &&
 			!initialRender &&
-			!widthChanged &&
-			!heightChanged &&
 			!transcriptIdentityReplaced &&
 			!transcriptRebuildPending &&
 			!tabWidthRepairPending &&
-			!ambiguousHeightGrowth &&
-			!liveTailPresent &&
-			!wasLiveTailActive &&
 			this.overlayStack.length === 0 &&
-			this.#manualViewportTop === undefined;
+			this.#manualViewportTop === undefined &&
+			anchoredBody !== undefined &&
+			this.#viewportOutputSource !== undefined &&
+			this.#paintedOutputSource === this.#viewportOutputSource &&
+			nextTailLineCount > previousTailLineCount;
 		let chromeOverlayActive = false;
 		let chromeOverlayExited = false;
 		const temporaryChromeRequested = this.#temporaryBottomChromeIsRequested();
 		if (temporaryChromeRequested) {
 			if (this.#temporaryBottomChromeBaseLineCount === undefined) {
-				if (
-					chromeGeometryStable &&
-					anchoredBody !== undefined &&
-					this.#viewportOutputSource !== undefined &&
-					this.#paintedOutputSource === this.#viewportOutputSource &&
-					anchoredBody.length === this.#latestBodyRows &&
-					nextTailLineCount > previousTailLineCount
-				) {
+				if (chromeBaselineCaptured) {
+					// Capture the pre-growth suffix baseline on the first chrome frame even
+					// when live output or resize makes the geometry unstable, so closing the
+					// chrome still arms the restoration path.
 					this.#temporaryBottomChromeBaseLineCount = previousTailLineCount;
 					chromeOverlayActive = true;
 				}
@@ -10422,22 +10417,42 @@ export class TUI extends Container {
 			this.#temporaryBottomChromeExtraLines = extraTail;
 			const openTop = Math.max(0, newLines.length - height);
 			const closedTop = Math.max(0, newLines.length - extraTail - height);
+			let commitTop = closedTop;
+			if (liveTailPresent) {
+				const livePreviewStart = preview?.start ?? transcriptPreviewStart;
+				const livePreviewBacked = preview ? preview.backed !== false : transcriptPreviewBacked;
+				if (
+					livePreviewStart !== undefined &&
+					(livePreviewBacked || openTop < livePreviewStart) &&
+					!widthChanged &&
+					!heightChanged &&
+					!this.overlayStack.length &&
+					this.#manualViewportTop === undefined
+				) {
+					const settlementSafeTop =
+						previewSettlementLineCount === null ? closedTop : Math.max(0, previewSettlementLineCount - height);
+					commitTop = Math.min(closedTop, livePreviewStart, settlementSafeTop);
+				} else {
+					// Defer admission until the live preview boundary is safe to cross.
+					commitTop = this.#nativeScrollbackViewportTop;
+				}
+			}
 			this.#inspectionSource = undefined;
 			this.#liveOverlapEnd = 0;
 			this.#scrollbackResumeViewportTop = undefined;
 			this.#suffixContractionFrontier = false;
-			if (closedTop > this.#nativeScrollbackViewportTop) {
+			if (commitTop > this.#nativeScrollbackViewportTop) {
 				if (
 					!this.#commitSettledRowsToScrollback(
 						newLines,
 						width,
 						height,
 						this.#nativeScrollbackViewportTop,
-						closedTop,
+						commitTop,
 					)
 				)
 					return;
-				this.#nativeScrollbackViewportTop = Math.max(this.#nativeScrollbackViewportTop, closedTop);
+				this.#nativeScrollbackViewportTop = Math.max(this.#nativeScrollbackViewportTop, commitTop);
 			}
 			viewportRepaint("temporary bottom chrome", openTop);
 			return;
@@ -10631,6 +10646,7 @@ export class TUI extends Container {
 				baseline < nextTranscriptLineCount &&
 				(prevViewportTop >= baseline || this.#liveOverlapEnd > 0 || lanePadding > 0);
 			const mayFillArchived =
+				!hostPullsHistory &&
 				visibleHardwareCursor() &&
 				!initialRender &&
 				!restartViewportRepaintPending &&
@@ -10705,6 +10721,7 @@ export class TUI extends Container {
 			const finalTop = naturalViewportTop;
 			if (anchoredBody && !chromeOverlayExited) {
 				const mayFillArchived =
+					!hostPullsHistory &&
 					visibleHardwareCursor() &&
 					!initialRender &&
 					!restartViewportRepaintPending &&
