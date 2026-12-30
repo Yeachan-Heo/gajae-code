@@ -524,6 +524,9 @@ jobs:
               runtime_dir="$(mktemp -d)"
               HOME="$runtime_dir/home" XDG_DATA_HOME="$runtime_dir/xdg" "${{ matrix.binary_path }}" --version
               HOME="$runtime_dir/home" XDG_DATA_HOME="$runtime_dir/xdg" "${{ matrix.binary_path }}" --smoke-test
+         - name: Verify release binary tool call
+           if: runner.os != 'Windows'
+           run: bun scripts/verify-release-binary-tool-call.ts "${{ matrix.binary_path }}"
          - name: Smoke release binary (Windows)
            if: runner.os == 'Windows'
            shell: pwsh
