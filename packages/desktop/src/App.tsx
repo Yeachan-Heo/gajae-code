@@ -3766,6 +3766,7 @@ export default function App() {
 										</Button>
 									)}
 									{session.messages.length === 0 &&
+										(!session.connection || session.connection.state === "connected") &&
 										(opening === session.id ? (
 											<div className="empty" role="status">
 												{t("shell.loadingConversation")}

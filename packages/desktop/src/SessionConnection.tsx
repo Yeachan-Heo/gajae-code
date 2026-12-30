@@ -73,7 +73,7 @@ function sentenceStart(text: string): string {
  * let go and before the app takes it (`released`). Held, it asks what to do, as the terminal's
  * held-session warning does: Fork into a new conversation, Continue here (only when the holder is a
  * host the SDK broker launched), View read-only or Cancel. Viewing read-only folds it to one line.
- * Released, it says who closed it and offers Continue here. The draft stays in the draft store.
+ * After Release, ask before reconnecting. The draft stays in the draft store.
  */
 export function HeldConversationNotice({
 	connection,
@@ -95,6 +95,7 @@ export function HeldConversationNotice({
 	onCancel: () => void;
 }) {
 	const held = connection.state === "held";
+	const reconnect = !held && !connection.closedBy;
 	const Icon = connectionIcons[held ? "held" : "released"];
 	const holder = holderPhrase(held ? connection.holder : connection.closedBy);
 	const titleId = useId();
@@ -115,7 +116,9 @@ export function HeldConversationNotice({
 			>
 				{kind === "fork"
 					? t(busy ? "connection.forking" : "connection.fork")
-					: t(busy ? "connection.continuing" : "connection.continueHere")}
+					: reconnect
+						? t(busy ? "connection.reconnecting" : "connection.reconnect")
+						: t(busy ? "connection.continuing" : "connection.continueHere")}
 			</Button>
 		);
 	};
@@ -140,7 +143,19 @@ export function HeldConversationNotice({
 						<span>{t(connection.closedBy ? "connection.closedBody" : "connection.releasedBody")}</span>
 					</div>
 				</div>
-				<div className="connection-notice-actions">{action("continue", true)}</div>
+				<div className="connection-notice-actions">
+					{action("continue", true)}
+					{reconnect && (
+						<Button
+							className="connection-notice-action"
+							data-action="cancel"
+							disabled={!!pending}
+							onClick={onCancel}
+						>
+							{t("connection.keepReleased")}
+						</Button>
+					)}
+				</div>
 			</div>
 		);
 	if (viewing)

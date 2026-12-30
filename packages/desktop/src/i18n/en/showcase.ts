@@ -426,7 +426,7 @@ export const showcase = {
 	"connection.showcaseHeading": "Conversation connection · held, released and read-only states",
 	"connection.showcaseNote":
 		"Design example · Fixture states of the composer replacement, header badge, sidebar mark and the Release confirmation. Buttons do nothing here.",
-	"connection.showcaseReleased": "Released from the app · Continue here",
+	"connection.showcaseReleased": "Session released · Reconnect or Keep released",
 	"connection.showcaseHeld": "Open in another terminal · Fork, View read-only or Cancel",
 	"connection.showcaseHeldHost": "Open in an SDK session host · Continue here offered",
 	"connection.showcaseHeldViewing": "Viewing read-only · open in another terminal",

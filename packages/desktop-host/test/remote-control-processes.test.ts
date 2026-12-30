@@ -406,12 +406,16 @@ test.if(supported)(
 	180_000,
 );
 
+// These tests compare both owners after broker round trips. Keep D outside the idle
+// sweep for the test budget; the short-grace cases below exercise that sweep separately.
+const closeIsolation = { deselectGraceMs: 180_000, sweepMs: 1_000, backgroundIdleMs: 600_000 };
+
 test.if(supported)(
 	"a remote close of one conversation releases it alone: the app stays up and keeps the others",
 	async () => {
 		const f = await startFixture(2);
 		const [c, d] = f.conversations;
-		const app = await startAppHost(f, [d!.id, c!.id]);
+		const app = await startAppHost(f, [d!.id, c!.id], closeIsolation);
 		await waitFor(
 			async () => (await liveRows(f, c!.sessionId)).some(row => row.pid === app.pid),
 			"the app's endpoint registration",
@@ -438,7 +442,7 @@ test.if(supported)(
 		const f = await startFixture(2);
 		const [c, d] = f.conversations;
 		const marker = path.join(f.root, "held");
-		const app = await startAppHost(f, [d!.id, c!.id], undefined, marker);
+		const app = await startAppHost(f, [d!.id, c!.id], closeIsolation, marker);
 		await waitFor(
 			async () => (await liveRows(f, c!.sessionId)).some(row => row.pid === app.pid),
 			"the app's endpoint registration",

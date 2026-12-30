@@ -413,6 +413,33 @@ suite("Session connection", () => {
 		}
 	}, 30000);
 
+	test("a manual release asks before reconnecting and keeps cancellation separate", async () => {
+		const { context, page } = await fixture();
+		try {
+			await mount(
+				page,
+				`import { HeldConversationNotice } from '/src/SessionConnection.tsx';`,
+				`const calls = window.releaseCalls = [];
+				ReactDOM.createRoot(root).render(h(HeldConversationNotice, {
+					connection: { state: 'released' }, viewing: false,
+					onContinue: () => calls.push('reconnect'), onCancel: () => calls.push('leave'),
+				}));`,
+			);
+			const reconnect = '[data-state="released"] [data-action="continue"]';
+			await page.waitForSelector(reconnect);
+			const calls = () => page.evaluate(() => (window as unknown as { releaseCalls: string[] }).releaseCalls);
+			expect(await calls()).toEqual([]);
+			expect(await page.$eval(reconnect, node => node.textContent)).toBe("Reconnect");
+			await page.click('[data-state="released"] [data-action="cancel"]');
+			expect(await calls()).toEqual(["leave"]);
+			await page.focus(reconnect);
+			await page.keyboard.press("Enter");
+			expect(await calls()).toEqual(["leave", "reconnect"]);
+		} finally {
+			await closeComponentFixture(context, page);
+		}
+	}, 30000);
+
 	test("a pending Continue here keeps its focus and a legible label, and ignores a second click", async () => {
 		const { context, page } = await fixture();
 		try {

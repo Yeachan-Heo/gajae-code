@@ -426,6 +426,8 @@ interface SavedSession {
 	scope?: SessionScope;
 	/** SDK transcript identity. The catalog `id` is the desktop identity and stays stable. */
 	sessionId?: string;
+	/** Only an explicit Release in this app requires consent to reopen, including after restart. */
+	manualRelease?: true;
 	/** App presentation only: an exact SDK cursor, never ownership or mutation authority. */
 	view?: SdkSessionView;
 	/**
@@ -1208,8 +1210,11 @@ export class DesktopHost {
 						throw new Error("Invalid saved session view");
 					session.viewTail = item.viewTail === null ? null : requiredString(item, "viewTail", 128);
 				}
-				// An earlier build's `disconnected` flag and `leftoverOwner` note are not read: who holds a
-				// conversation now comes from its claim, and a released one opens again when selected.
+				// Persist user intent, never an observation of another process's ownership.
+				if (item.manualRelease !== undefined) {
+					if (item.manualRelease !== true) throw new Error("Invalid manual release state");
+					session.manualRelease = true;
+				}
 				if (legacySessionId !== undefined) legacyRowIds.set(legacySessionId, session);
 				return session;
 			});
@@ -1924,7 +1929,7 @@ export class DesktopHost {
 	}
 	#connection(metadata: SavedSession): DesktopSessionConnection["state"] {
 		if (this.#held.has(metadata.id)) return "held";
-		return this.#released.has(metadata.id) ? "released" : "connected";
+		return metadata.manualRelease || this.#released.has(metadata.id) ? "released" : "connected";
 	}
 	#connectionDto(metadata: SavedSession): DesktopSessionConnection {
 		if (metadata.managed) {
@@ -1955,17 +1960,19 @@ export class DesktopHost {
 		return this.#pendingDeletion(metadata) !== undefined;
 	}
 	/** The app may open its own writer for this conversation. */
-	#writable(metadata: SavedSession): boolean {
+	#writable(metadata: SavedSession, intent?: "reconnect"): boolean {
 		return (
 			!this.#releasing.has(metadata.id) &&
 			!this.#hasPendingDeletion(metadata) &&
-			this.#connection(metadata) === "connected"
+			!this.#held.has(metadata.id) &&
+			!this.#released.has(metadata.id) &&
+			(!metadata.manualRelease || intent === "reconnect")
 		);
 	}
 	#notWritable(metadata: SavedSession): ConnectionRefusal {
 		if (this.#releasing.has(metadata.id)) return new ConnectionRefusal("releasing", RELEASING);
 		if (this.#hasPendingDeletion(metadata)) return new ConnectionRefusal("unavailable", PENDING_DELETE_TEXT);
-		if (this.#released.has(metadata.id)) return new ConnectionRefusal("released", RELEASED);
+		if (this.#connection(metadata) === "released") return new ConnectionRefusal("released", RELEASED);
 		return new HeldElsewhere(this.#held.get(metadata.id)?.holder);
 	}
 	/**
@@ -2106,7 +2113,7 @@ export class DesktopHost {
 			this.#held.delete(metadata.id);
 			this.#handover.delete(metadata.id);
 			this.#released.delete(metadata.id);
-			const live = await this.#open(metadata);
+			const live = await this.#open(metadata, "reconnect");
 			const previousReadOnly = this.#readOnly.get(metadata.id);
 			this.#readOnly.delete(metadata.id);
 			if (previousReadOnly) this.#discardOwner(metadata.id, previousReadOnly);
@@ -2210,14 +2217,14 @@ export class DesktopHost {
 			throw new Error("Workspace is closed. Open the folder again to use this conversation.");
 		return metadata;
 	}
-	async #open(metadata: SavedSession, manager?: SessionManager): Promise<LiveSession> {
+	async #open(metadata: SavedSession, intent?: "reconnect"): Promise<LiveSession> {
 		// Every conversation in the shared store, whichever surface created it, opens the way the
 		// terminal opens its own transcripts, with no exclusivity the terminal itself does not
 		// provide; listing one grants nothing. A row not placed in the store yet has nothing to open.
 		if (metadata.managed) throw new ConnectionRefusal("unavailable", UNPLACED);
 		// Every path that would open the app's own writer passes here; reads of a released
 		// conversation are answered from its transcript before they reach it.
-		if (!this.#writable(metadata)) throw this.#notWritable(metadata);
+		if (!this.#writable(metadata, intent)) throw this.#notWritable(metadata);
 		// The app was letting go of it on its own: open it again once that has finished.
 		for (
 			let releasing = this.#autoReleasing.get(metadata.id);
@@ -2225,6 +2232,7 @@ export class DesktopHost {
 			releasing = this.#autoReleasing.get(metadata.id)
 		)
 			await releasing;
+		if (!this.#writable(metadata, intent)) throw this.#notWritable(metadata);
 		const pending = this.#opening.get(metadata.id);
 		if (pending) return pending;
 		const existing = this.#live.get(metadata.id);
@@ -2234,7 +2242,7 @@ export class DesktopHost {
 			this.#refreshSessionServices(existing);
 			return existing;
 		}
-		const promise = this.#load(metadata, manager);
+		const promise = this.#load(metadata, intent);
 		this.#opening.set(metadata.id, promise);
 		try {
 			return await promise;
@@ -2242,13 +2250,14 @@ export class DesktopHost {
 			this.#opening.delete(metadata.id);
 		}
 	}
-	async #load(metadata: SavedSession, manager?: SessionManager): Promise<LiveSession> {
+	async #load(metadata: SavedSession, intent?: "reconnect"): Promise<LiveSession> {
+		if (metadata.manualRelease && intent !== "reconnect") throw this.#notWritable(metadata);
 		// A conversation this load creates has no catalog transcript yet; if it never
 		// publishes, its transcript must not survive as a conversation the user never got.
 		const createdHere = metadata.file === undefined;
 		let candidate: SessionCandidate;
 		try {
-			candidate = await this.#constructCandidate(metadata, manager);
+			candidate = await this.#constructCandidate(metadata);
 		} catch (error) {
 			// One writer at a time: the SDK claims the transcript as it opens it, and refuses, before
 			// writing anything, one another process holds. That conversation is shown read-only.
@@ -2264,12 +2273,14 @@ export class DesktopHost {
 			throw error;
 		}
 		const previousTitle = metadata.title;
+		const manualRelease = metadata.manualRelease;
 		try {
 			const live = this.#publishCandidate(candidate);
 			// The app holds the conversation's claim now.
 			this.#held.delete(metadata.id);
 			this.#handover.delete(metadata.id);
 			this.#released.delete(metadata.id);
+			if (intent === "reconnect") delete metadata.manualRelease;
 			const title = live.sdk.sessionManager.getSessionName();
 			if (title) metadata.title = title.slice(0, 200);
 			await this.#save();
@@ -2277,6 +2288,10 @@ export class DesktopHost {
 			return live;
 		} catch (error) {
 			metadata.title = previousTitle;
+			if (manualRelease) {
+				metadata.manualRelease = true;
+				this.#released.set(metadata.id, undefined);
+			}
 			const live = this.#live.get(metadata.id);
 			if (live) {
 				this.#rolledBackPublications.add(live);
@@ -4408,13 +4423,13 @@ export class DesktopHost {
 	 * terminal) can continue it. The final view is saved first, so Continue here lands where the app
 	 * left off unless someone appended. Work in progress needs explicit confirmation and is stopped
 	 * through Stop, whose receipts classify each input as usual. The row stays released, read-only,
-	 * until Continue here or a select takes it again.
+	 * until the user explicitly reconnects. A remote close does not set that preference.
 	 */
 	async #releaseConversation(
 		metadata: SavedSession,
 		confirm: boolean,
 		arrival: number,
-		budget = RELEASE_BUDGET,
+		origin: "desktop" | "remote",
 	): Promise<DesktopReleaseResult> {
 		// One release at a time: a Release already releasing this conversation finishes first.
 		for (let pending = this.#releasing.get(metadata.id); pending; pending = this.#releasing.get(metadata.id))
@@ -4440,7 +4455,7 @@ export class DesktopHost {
 			// Committed. Like a Stop, this ends anything an earlier input would start: every input that
 			// arrived before it is refused or handed back.
 			this.#recordRunStop(metadata.id, arrival);
-			return await this.#releaseWriter(metadata, live, stopping !== undefined, arrival, budget);
+			return await this.#releaseWriter(metadata, live, stopping !== undefined, arrival, origin);
 		} finally {
 			if (this.#releasing.get(metadata.id) === release.promise) this.#releasing.delete(metadata.id);
 			release.resolve();
@@ -4452,8 +4467,9 @@ export class DesktopHost {
 		found: LiveSession | undefined,
 		stopping: boolean,
 		arrival: number,
-		releaseBudget: ReleaseBudget,
+		origin: "desktop" | "remote",
 	): Promise<DesktopReleaseResult> {
+		const releaseBudget = origin === "desktop" ? RELEASE_BUDGET : REMOTE_RELEASE_BUDGET;
 		let live = found;
 		if (live) {
 			// Stopping is bounded like a workspace close's abort: a wedged run fails this Release
@@ -4502,7 +4518,19 @@ export class DesktopHost {
 			live = current;
 		}
 		// From here every writing request refuses, and nothing reopens the writer behind this.
-		if (!this.#held.has(metadata.id)) this.#released.set(metadata.id, undefined);
+		if (origin === "desktop" && !metadata.manualRelease) {
+			// The stop may refuse. Once settled, commit consent before giving up the claim,
+			// even when retirement has no view to save or no writer is currently open.
+			metadata.manualRelease = true;
+			try {
+				await this.#save();
+			} catch (error) {
+				delete metadata.manualRelease;
+				this.#emitRow(metadata);
+				throw error;
+			}
+		}
+		if (origin === "remote" && !this.#held.has(metadata.id)) this.#released.set(metadata.id, undefined);
 		this.#displaced.delete(metadata.id);
 		const failures: unknown[] = [];
 		if (live) {
@@ -4717,11 +4745,10 @@ export class DesktopHost {
 		clearTimeout(closing.timer);
 		live.remoteClosing = undefined;
 		if (this.#closed || this.#live.get(live.metadata.id) !== live) return;
-		void this.#releaseConversation(live.metadata, !closing.ifIdle, ++this.#arrivals, REMOTE_RELEASE_BUDGET).catch(
-			error =>
-				logger.error("Desktop could not release a conversation a remote client closed", {
-					error: this.#diagnostic(error),
-				}),
+		void this.#releaseConversation(live.metadata, !closing.ifIdle, ++this.#arrivals, "remote").catch(error =>
+			logger.error("Desktop could not release a conversation a remote client closed", {
+				error: this.#diagnostic(error),
+			}),
 		);
 	}
 	/**
@@ -4903,7 +4930,7 @@ export class DesktopHost {
 				} satisfies DesktopActivityUpdate;
 			case "session.fork":
 				// Fork into a new conversation: the held original is read in place, never written.
-				if (this.#held.has(metadata.id) || this.#released.has(metadata.id)) return this.#forkHeld(metadata, params);
+				if (this.#connection(metadata) !== "connected") return this.#forkHeld(metadata, params);
 				throw this.#notWritable(metadata);
 			case "session.delete": {
 				// The normal metadata-delete path persists deletion intent first and binds the unlink
@@ -5599,7 +5626,7 @@ export class DesktopHost {
 				await pending.catch(() => {});
 		if (method === "session.release") {
 			if (params.confirm !== undefined && typeof params.confirm !== "boolean") throw new Error("Invalid confirm");
-			return this.#releaseConversation(metadata, params.confirm === true, arrival);
+			return this.#releaseConversation(metadata, params.confirm === true, arrival, "desktop");
 		}
 		if (method === "session.select") this.#select(metadata.id);
 		if (method === "session.continue") return this.#continue(metadata);
@@ -5611,10 +5638,13 @@ export class DesktopHost {
 					? (this.#opening.get(metadata.id) ?? this.#releasing.get(metadata.id))
 					: undefined;
 			if (pending) await pending.catch(() => {});
-			// The process that held it may have let go since, and a released row is the app's to take:
-			// selecting asks the SDK again. A pending deletion, including failure to reopen it
-			// for writing, stays read-only.
-			if (method === "session.select" && !this.#releasing.has(metadata.id) && !this.#hasPendingDeletion(metadata)) {
+			// A select may retry a peer's old claim, never the user's explicit release.
+			if (
+				method === "session.select" &&
+				!metadata.manualRelease &&
+				!this.#releasing.has(metadata.id) &&
+				!this.#hasPendingDeletion(metadata)
+			) {
 				this.#held.delete(metadata.id);
 				this.#handover.delete(metadata.id);
 				this.#released.delete(metadata.id);

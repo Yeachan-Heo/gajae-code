@@ -835,7 +835,14 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		expect((await read(readOnlyAnswer)).text).toContain("소유권");
 		// Re-issuing the same page from the new view must not revive the previous view's reference.
 		await expect(read(liveAnswer)).rejects.toThrow("answer has changed");
-		await h.call("session.select", { sessionId: h.source.id });
+		// Selecting while the user's explicit Release stands joins it, stays released and attaches no writer.
+		const stillReleased = await h.call<DesktopSession>("session.select", { sessionId: h.source.id });
+		expect(stillReleased.connection).toEqual({ state: "released" });
+		expect(stillReleased.writerId).toBeUndefined();
+		expect(h.sessions).toHaveLength(1);
+		await expect(read(liveAnswer)).rejects.toThrow("answer has changed");
+		expect((await read(readOnlyAnswer)).text).toContain("소유권");
+		await h.call("session.continue", { sessionId: h.source.id });
 		await expect(read(readOnlyAnswer)).rejects.toThrow("answer has changed");
 		const liveAgain = await h.call<DesktopHistory>("history.get", { sessionId: h.source.id });
 		const liveAgainAnswer = liveAgain.messages.find(message => message.role === "assistant")!;
@@ -879,7 +886,13 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		const readOnlyAnswer = readOnlyPage.messages.find(message => message.role === "assistant")!;
 		expect((await read(readOnlyAnswer)).text).toContain("소유권");
 		await expect(read(liveAnswer)).rejects.toThrow("answer has changed");
-		await h.call("session.select", { sessionId: h.source.id });
+		const stillReleased = await h.call<DesktopSession>("session.select", { sessionId: h.source.id });
+		expect(stillReleased.connection).toEqual({ state: "released" });
+		expect(stillReleased.writerId).toBeUndefined();
+		expect(h.sessions).toHaveLength(1);
+		await expect(read(liveAnswer)).rejects.toThrow("answer has changed");
+		expect((await read(readOnlyAnswer)).text).toContain("소유권");
+		await h.call("session.continue", { sessionId: h.source.id });
 		await expect(read(readOnlyAnswer)).rejects.toThrow("answer has changed");
 		const liveOther = await h.call<DesktopHistory>("history.get", {
 			sessionId: h.source.id,
@@ -933,7 +946,13 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		expect(readOnlyAnswer.bodyRef!.chunks).not.toEqual(liveAnswer.bodyRef!.chunks);
 		await expect(read(liveAnswer)).rejects.toThrow("answer has changed");
 		expect((await read(readOnlyAnswer)).text).toContain("긴 답변");
-		const taken = await h.call<DesktopSession>("session.select", { sessionId: h.source.id });
+		const stillReleased = await h.call<DesktopSession>("session.select", { sessionId: h.source.id });
+		expect(stillReleased.connection).toEqual({ state: "released" });
+		expect(stillReleased.writerId).toBeUndefined();
+		expect(h.sessions).toHaveLength(1);
+		await expect(read(liveAnswer)).rejects.toThrow("answer has changed");
+		expect((await read(readOnlyAnswer)).text).toContain("긴 답변");
+		const taken = await h.call<DesktopSession>("session.continue", { sessionId: h.source.id });
 		const liveAgainAnswer = taken.messages.find(message => message.role === "assistant")!;
 		expect(liveAgainAnswer.bodyRef!.chunks).not.toEqual(readOnlyAnswer.bodyRef!.chunks);
 		await expect(read(readOnlyAnswer)).rejects.toThrow("answer has changed");

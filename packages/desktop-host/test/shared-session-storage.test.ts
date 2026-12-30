@@ -621,9 +621,9 @@ test("a released row saved before tails were recorded shows the terminal's conti
 	expect(page.messages.map(message => message.text)).toContain("continued in the terminal");
 	await h.close();
 	await h.restart();
-	const selected = await h.call<DesktopSession>("session.select", { sessionId });
-	expect(selected.connection).toEqual({ state: "connected" });
-	expect(selected.messages.map(message => message.text)).toContain("continued in the terminal");
+	const continued = await h.call<DesktopSession>("session.continue", { sessionId });
+	expect(continued.connection).toEqual({ state: "connected" });
+	expect(continued.messages.map(message => message.text)).toContain("continued in the terminal");
 });
 
 test("a recorded tail needs a saved view and an entry id", async () => {
@@ -1029,20 +1029,20 @@ test("Release lets go of the conversation without deleting it; Continue here reo
 	await h.close();
 });
 
-test("a release lasts for this run of the app; selecting the conversation takes it back", async () => {
+test("an explicit release waits for Continue here and stays released across a restart", async () => {
 	const h = await controlledFixture();
 	const sessionId = h.session.id;
 	await h.call("prompt", { sessionId, text: "app turn" });
 	await h.call("session.release", { sessionId });
-	// Nothing about the release is saved.
+	// The earlier build's Disconnect flag is not saved.
 	expect((await readCatalog(h.dataDir)).sessions[0]).not.toHaveProperty("disconnected");
 	const opened = h.created.length;
-	const selected = await h.call<DesktopSession>("session.select", { sessionId });
-	expect(selected.connection).toEqual({ state: "connected" });
+	const continued = await h.call<DesktopSession>("session.continue", { sessionId });
+	expect(continued.connection).toEqual({ state: "connected" });
 	expect(h.created).toHaveLength(opened + 1);
 	await h.call("session.release", { sessionId });
 	await h.restart();
-	expect(h.snapshot().sessions[0]?.connection).toEqual({ state: "connected" });
+	expect(h.snapshot().sessions[0]?.connection).toEqual({ state: "released" });
 });
 
 test("a Disconnect an earlier build saved is ignored: the conversation opens when selected", async () => {
@@ -1567,8 +1567,8 @@ test("a released conversation never shows another conversation's transcript foun
 	await Bun.write(file, await Bun.file(other.getSessionFile()!).text());
 	const history = await h.call<DesktopHistory>("history.get", { sessionId, offset: 0, limit: 50 });
 	expect(JSON.stringify(history.messages)).not.toContain("someone else's turn");
-	// Selecting it would take it back, and the SDK refuses a transcript that is not this conversation's.
-	await expect(h.call("session.select", { sessionId })).rejects.toThrow("does not match");
+	// Continuing here would take it back, and the SDK refuses a transcript that is not this conversation's.
+	await expect(h.call("session.continue", { sessionId })).rejects.toThrow("does not match");
 	const shown = h.snapshot().sessions.find(session => session.id === sessionId);
 	expect(JSON.stringify(shown?.messages)).not.toContain("someone else's turn");
 });

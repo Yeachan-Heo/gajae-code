@@ -544,6 +544,61 @@ describe.if(ownershipPeersSupported)("the app and a terminal on one session", ()
 		});
 	}, 60_000);
 
+	test("an explicit Release stays released across selects, focus and a Host restart until Continue here", async () => {
+		const h = await fixture();
+		await h.call("session.select", { sessionId: h.session.id });
+		const released = await h.call<{ released: boolean; session: DesktopSession }>("session.release", {
+			sessionId: h.session.id,
+		});
+		expect(released.released && released.session.connection).toEqual({ state: "released" });
+		// Selecting it again does not take it back: only Continue here does.
+		for (let attempt = 0; attempt < 2; attempt++) {
+			const shown = await h.call<DesktopSession>("session.select", { sessionId: h.session.id });
+			expect(shown.connection).toEqual({ state: "released" });
+		}
+		await h.call("app.focus", { focused: true });
+		expect(h.snapshot().sessions[0]?.connection).toEqual({ state: "released" });
+		await h.restart();
+		const afterRestart = await h.call<DesktopSession>("session.select", { sessionId: h.session.id });
+		expect(afterRestart.connection).toEqual({ state: "released" });
+		expect((await probeSessionOwners([h.sdkSessionId])).get(h.sdkSessionId)).toEqual({ state: "free" });
+		// The released conversation is still free for a terminal to open.
+		expect(await resumeInTerminal({ file: h.file, cwd: h.projectDir, agentDir: h.agentDir })).toMatchObject({
+			status: "opened",
+			sessionId: h.sdkSessionId,
+		});
+		const before = await Bun.file(h.file).text();
+		const prompt = await h.request("prompt", { sessionId: h.session.id, text: "not while released" });
+		expect(prompt).toMatchObject({ ok: false, connectionRefusal: "released" });
+		expect(await Bun.file(h.file).text()).toBe(before);
+		const continued = await h.call<DesktopSession>("session.continue", { sessionId: h.session.id });
+		expect(continued.connection).toEqual({ state: "connected" });
+		await h.restart();
+		const reopened = await h.call<DesktopSession>("session.select", { sessionId: h.session.id });
+		expect(reopened.connection).toEqual({ state: "connected" });
+		await h.call("prompt", { sessionId: h.session.id, text: "continued after the release" });
+		expect(await Bun.file(h.file).text()).toContain("continued after the release");
+		expect((await probeSessionOwners([h.sdkSessionId])).get(h.sdkSessionId)).toMatchObject({
+			state: "held",
+			self: true,
+			holder: { surface: "app", pid: process.pid },
+		});
+	}, 60_000);
+
+	test("a terminal winning the reconnect race keeps the manual release in effect", async () => {
+		const h = await fixture();
+		const params = { sessionId: h.session.id };
+		await h.call("session.release", params);
+		const terminal = await holdInTerminal(h.sdkSessionId);
+		const blocked = await h.call<DesktopSession>("session.continue", params);
+		expect(blocked.connection).toMatchObject({ state: "held", holder: { pid: terminal.pid } });
+		await terminal.kill();
+		await h.restart();
+		const selected = await h.call<DesktopSession>("session.select", params);
+		expect(selected.connection?.state).toBe("released");
+		expect((await probeSessionOwners([h.sdkSessionId])).get(h.sdkSessionId)?.state).toBe("free");
+	}, 60_000);
+
 	test("switching away lets go of the conversation shown before, once it is idle and the grace has passed", async () => {
 		const h = await fixture({ releaseTimings: { deselectGraceMs: 1_000, sweepMs: 50 } });
 		const other = await h.call<DesktopSession>("session.create", { projectId: h.project.id });
@@ -569,8 +624,8 @@ describe.if(ownershipPeersSupported)("the app and a terminal on one session", ()
 		const h = await fixture({ releaseTimings: { deselectGraceMs: 200, sweepMs: 50 } });
 		const other = await h.call<DesktopSession>("session.create", { projectId: h.project.id });
 		await h.call("session.release", { sessionId: h.session.id });
-		// Selecting it reopens it; the user moves on before that finishes.
-		const reopening = h.call<DesktopSession>("session.select", { sessionId: h.session.id });
+		// Continue here reopens it; the user moves on before that finishes.
+		const reopening = h.call<DesktopSession>("session.continue", { sessionId: h.session.id });
 		await h.call("session.select", { sessionId: other.id });
 		await reopening;
 		expect(await untilFree(h.sdkSessionId)).toBe("free");
