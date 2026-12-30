@@ -4,6 +4,7 @@ import {
 	ImageProtocol,
 	imageFallback,
 	isCursorNeutralImagePermittedInFallback,
+	isKittyImageTransmitted,
 	isTerminalGraphicsFallbackActive,
 	kittyImageId,
 	renderImage,
@@ -44,6 +45,7 @@ export class Image implements Component {
 	#cachedWidth?: number;
 	#cachedFallbackActive?: boolean;
 	#cachedProtocol?: ImageProtocol | null;
+	#cachedKittyImageId?: number;
 	// Computed lazily so non-kitty terminals never pay the hash cost.
 	#kittyImageId?: number;
 	readonly #kittyPlacementId = allocatePlacementId();
@@ -67,6 +69,7 @@ export class Image implements Component {
 		this.#cachedWidth = undefined;
 		this.#cachedFallbackActive = undefined;
 		this.#cachedProtocol = undefined;
+		this.#cachedKittyImageId = undefined;
 	}
 
 	get retainedBase64DataForTest(): string | undefined {
@@ -93,11 +96,17 @@ export class Image implements Component {
 			isTerminalGraphicsFallbackActive() &&
 			!(TERMINAL.imageProtocol === ImageProtocol.Kitty && isCursorNeutralImagePermittedInFallback());
 		const protocol = TERMINAL.imageProtocol;
+		const kittyDataMissing =
+			protocol === ImageProtocol.Kitty &&
+			!graphicsSuppressed &&
+			this.#cachedKittyImageId !== undefined &&
+			!isKittyImageTransmitted(this.#cachedKittyImageId);
 		if (
 			this.#cachedLines &&
 			this.#cachedWidth === width &&
 			this.#cachedFallbackActive === graphicsSuppressed &&
-			this.#cachedProtocol === protocol
+			this.#cachedProtocol === protocol &&
+			!kittyDataMissing
 		) {
 			return this.#cachedLines;
 		}
@@ -106,6 +115,7 @@ export class Image implements Component {
 		const maxWidth = cap != null && cap > 0 ? Math.min(width - 2, cap) : width - 2;
 
 		let lines: string[];
+		let cachedKittyImageId: number | undefined;
 
 		if (protocol && !graphicsSuppressed) {
 			const base64Data = this.#getBase64Data();
@@ -125,6 +135,7 @@ export class Image implements Component {
 				if (result) {
 					// Return `rows` lines so the TUI accounts for the image height.
 					if (result.cursorNeutral) {
+						cachedKittyImageId = this.#kittyImageId;
 						// Kitty a=p,C=1 placements neither move the cursor nor carry
 						// pixel data, so the escape lives on the FIRST row — the image
 						// anchors to that cell and no cursor-up trick is needed (the
@@ -158,6 +169,7 @@ export class Image implements Component {
 		this.#cachedWidth = width;
 		this.#cachedFallbackActive = graphicsSuppressed;
 		this.#cachedProtocol = protocol;
+		this.#cachedKittyImageId = cachedKittyImageId;
 
 		return lines;
 	}
