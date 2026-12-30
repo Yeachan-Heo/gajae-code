@@ -18,6 +18,7 @@ import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/sessio
 import { FileSessionStorage, SessionDeleteVerificationError } from "../session/session-storage";
 import type { CreateAgentSessionResult } from "./session";
 import { parseStoredSessionEntriesStrict } from "./session-readonly/format";
+import { readSessionMetadata } from "./session-readonly/metadata";
 
 function embeddedOwnership(owner: { readonly surface: SessionOwnerSurface } | undefined): {
 	surface: SessionOwnerSurface;
@@ -28,6 +29,20 @@ function embeddedOwnership(owner: { readonly surface: SessionOwnerSurface } | un
 /** Read-only previews may traverse unknown entry kinds without displaying their contents. */
 export interface EmbeddedTranscriptReadOptions {
 	unknownEntries?: "topology";
+}
+
+/** A transcript header's identity, without conversation text or session-management state. */
+export interface EmbeddedSessionMetadata {
+	readonly id: string;
+	readonly cwd: string;
+	readonly title?: string;
+}
+
+/** Read one transcript's header metadata without opening a session or exposing its messages. */
+export async function readEmbeddedSessionMetadata(file: string): Promise<EmbeddedSessionMetadata | undefined> {
+	const [metadata] = await readSessionMetadata([file]);
+	if (!metadata) return undefined;
+	return { id: metadata.id, cwd: metadata.cwd, ...(metadata.title === undefined ? {} : { title: metadata.title }) };
 }
 
 /** Where a transcript stands on disk relative to one open session's copy of it. */
@@ -487,6 +502,33 @@ export async function deleteEmbeddedFork(
 	return SessionManager.deleteExplicitCandidate(file, ownership, sessionId, { ...identity });
 }
 
+async function embeddedTranscriptPresent(file: string, expectedSessionId: string): Promise<boolean> {
+	if (!file.endsWith(".jsonl"))
+		throw new SessionDeleteVerificationError("containment", "Transcript path is not a .jsonl file");
+	if (!expectedSessionId) throw new SessionDeleteVerificationError("identity", "Expected session id is required");
+	// A dangling link is an occupied name, not authority to clean siblings.
+	try {
+		if (!(await fs.lstat(file)).isFile())
+			throw new SessionDeleteVerificationError("identity", "Transcript is not a regular file");
+		return true;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		return false;
+	}
+}
+
+async function finishMissingManagedDeletion(file: string, expectedSessionId: string): Promise<void> {
+	if (!(await resumeManagedSpillDeletion(file, expectedSessionId)))
+		new FileSessionStorage().assertMissingManagedSessionEmpty(file);
+}
+
+/** Resume recorded cleanup or verify absence. Never start deletion of a live transcript, even with the same ID. */
+export async function resumeMissingManagedSessionDeletion(file: string, expectedSessionId: string): Promise<void> {
+	if (await embeddedTranscriptPresent(file, expectedSessionId))
+		throw new SessionDeleteVerificationError("identity", "Managed transcript path is occupied");
+	await finishMissingManagedDeletion(file, expectedSessionId);
+}
+
 /**
  * The embedding must first release its writer and remove the durable catalog reference. The
  * deletion uses the configured ownership policy. Only enforce mode rejects a competing
@@ -501,24 +543,12 @@ export async function deleteEmbeddedSession(
 		expectedSessionId: string;
 	},
 ): Promise<void> {
-	if (!file.endsWith(".jsonl"))
-		throw new SessionDeleteVerificationError("containment", "Transcript path is not a .jsonl file");
-	if (!options?.expectedSessionId)
-		throw new SessionDeleteVerificationError("identity", "Expected session id is required");
-	const ownership = embeddedOwnership(options.owner);
-	// A dangling link is an occupied name, not authority to clean siblings.
-	try {
-		if (!(await fs.lstat(file)).isFile())
-			throw new SessionDeleteVerificationError("identity", "Transcript is not a regular file");
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-		if (options.managed) {
-			if (!(await resumeManagedSpillDeletion(file, options.expectedSessionId)))
-				new FileSessionStorage().assertMissingManagedSessionEmpty(file);
-			return;
-		}
-	}
-	if (!options.managed) return SessionManager.deleteExplicitCandidate(file, ownership, options.expectedSessionId);
-	if (await resumeManagedSpillDeletion(file, options.expectedSessionId)) return;
-	await SessionManager.deleteManagedCandidate(file, ownership, options.expectedSessionId);
+	const expectedSessionId = options?.expectedSessionId;
+	const managed = options?.managed;
+	const ownership = embeddedOwnership(options?.owner);
+	const present = await embeddedTranscriptPresent(file, expectedSessionId);
+	if (!managed) return SessionManager.deleteExplicitCandidate(file, ownership, expectedSessionId);
+	if (!present) return finishMissingManagedDeletion(file, expectedSessionId);
+	if (await resumeManagedSpillDeletion(file, expectedSessionId)) return;
+	await SessionManager.deleteManagedCandidate(file, ownership, expectedSessionId);
 }

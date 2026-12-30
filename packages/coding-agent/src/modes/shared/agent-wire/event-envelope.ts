@@ -80,6 +80,7 @@ export function agentSessionEventType(event: AgentSessionEvent): AgentWireEventT
 		case "notice":
 		case "model_fallback_switched":
 		case "thinking_level_changed":
+		case "model_changed":
 		case "goal_updated":
 			return event.type;
 		default:

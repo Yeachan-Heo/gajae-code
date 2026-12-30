@@ -2053,6 +2053,47 @@ describe("coordinator session state lock", () => {
 		expect(fsSync.existsSync(lockFile)).toBe(false);
 	});
 
+	it("reports the detached stale owner record after an exact-unlink hard-link refusal", async () => {
+		const { stateFile } = await seededRunningSession("lock-hard-link-recovery");
+		const lockFile = `${stateFile}.lock`;
+		const aliasFile = `${lockFile}.alias`;
+		const record = JSON.stringify({ pid: DEAD_PID, start_time: "unknown", token: "dead-owner-token" });
+		await fs.writeFile(lockFile, record);
+
+		let refused = false;
+		let quarantineFile: string | undefined;
+		setSessionStateLockNativeBindings(() => ({
+			...exactIdentityNativeBindings,
+			exactUnlink(target, identity) {
+				if (!refused && target === lockFile) {
+					refused = true;
+					if (!identity.quarantineName) throw new Error("expected quarantine name");
+					quarantineFile = path.join(path.dirname(lockFile), identity.quarantineName);
+					// A late hard link refuses the scrub after the placeholder exchange, and
+					// the canonical placeholder is already absent when the refusal is
+					// reported (a concurrent same-parent writer removed or replaced it), so
+					// the native reports only the detached record.
+					fsSync.linkSync(lockFile, aliasFile);
+					fsSync.renameSync(lockFile, quarantineFile);
+					fsSync.writeFileSync(lockFile, "");
+					fsSync.unlinkSync(lockFile);
+					return { ok: false, code: "hard_link_unsupported", detachedPath: quarantineFile };
+				}
+				return exactIdentityNativeBindings.exactUnlink(target, identity);
+			},
+		}));
+
+		await expect(reclaimStaleSessionStateLock(lockFile)).rejects.toBeInstanceOf(SessionStateLockUnavailableError);
+		expect(refused).toBe(true);
+		expect(quarantineFile).toBeDefined();
+		expect(fsSync.existsSync(lockFile)).toBe(false);
+		expect(await fs.readFile(quarantineFile!, "utf8")).toBe(record);
+		expect(await fs.readFile(aliasFile, "utf8")).toBe(record);
+		// The cleared canonical path lets a later acquisition recover without manual
+		// cleanup of an empty, unprovenanced owner record.
+		await expect(withSessionStateFileLock(stateFile, async () => "recovered")).resolves.toBe("recovered");
+	});
+
 	it("fails closed for an unqualified regular owner on a shared volume", async () => {
 		const { stateFile } = await seededRunningSession("lock-unqualified-owner");
 		const lockFile = `${stateFile}.lock`;

@@ -487,8 +487,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		return `Working…${interruptHint()}`;
 	}
 	autoCompactionEscapeHandler?: () => void;
-	retryEscapeHandler?: () => void;
-	retryEscapePrimed = false;
 	retryCountdownTimer?: NodeJS.Timeout;
 	unsubscribe?: () => void;
 	onInputCallback?: (input: SubmittedUserInput) => void;

@@ -765,6 +765,43 @@ describe("AskTool execution integrity", () => {
 		expect(emitGate).not.toHaveBeenCalled();
 	});
 
+	it("revokes a pending workflow gate when the last remote answer channel is lost", async () => {
+		const store = new MemoryGateStore();
+		const gateEmitter = new BrokerWorkflowGateEmitter("ask-gate-channel-lost", store);
+		const tool = new AskTool(
+			createSession({
+				hasUI: false,
+				getWorkflowGateEmitter: () => gateEmitter,
+			}),
+		);
+		const disposeFirst = gateEmitter.registerRemoteGateAnswerChannel();
+		const disposeSecond = gateEmitter.registerRemoteGateAnswerChannel();
+		let firstDisposed = false;
+		let secondDisposed = false;
+		try {
+			const pending = tool.execute(
+				"channel-lost",
+				{ questions: [{ id: "confirm", question: "Proceed?", options: [{ label: "Yes" }] }] },
+				undefined,
+				undefined,
+				undefined,
+			);
+			const gate = await waitForAskGate(gateEmitter, "confirm");
+			expect(store.get(gate.gate_id)?.status).toBe("pending");
+			firstDisposed = true;
+			disposeFirst();
+			expect(store.get(gate.gate_id)?.status).toBe("pending");
+			secondDisposed = true;
+			disposeSecond();
+			await expect(pending).rejects.toThrow("no active workflow-gate answer channel");
+			expect(store.get(gate.gate_id)?.status).toBe("quarantined");
+		} finally {
+			if (!firstDisposed) disposeFirst();
+			if (!secondDisposed) disposeSecond();
+			gateEmitter.fence();
+		}
+	});
+
 	it("rejects empty ordinary bodies before local or remote UI side effects", async () => {
 		const select = vi.fn(async () => "yes");
 		const awaitAnswer = vi.fn(async () => "yes");

@@ -2,6 +2,7 @@ import { ThinkingLevel } from "@gajae-code/agent-core";
 import {
 	type Api,
 	Effort,
+	getMiniMaxThinkingMode,
 	getSupportedEfforts,
 	type Model,
 	modelSupportsReasoningControl,
@@ -14,6 +15,11 @@ import {
 import { formatModelProfileDisplayLabel, type ModelProfileDefinition } from "../config/model-profiles";
 import { modelSupportsThinkingOff } from "../thinking";
 import { SYNTHETIC_PROVIDER_ID } from "./model-profile-model";
+
+/** A UI choice, not the internal Off sentinel used by transports with no effort control. */
+export function canDisableModelThinking(model: Model<Api>): boolean {
+	return getMiniMaxThinkingMode(model) !== "always-on" && modelSupportsThinkingOff(model);
+}
 
 export type Q10ThinkingEffort = Effort;
 export type Q10SettableThinkingLevel = typeof ThinkingLevel.Off | Q10ThinkingEffort;

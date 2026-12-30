@@ -1242,6 +1242,7 @@ export type AgentSessionEvent =
 	| { type: "subagent_steer_message"; message: CustomMessage }
 	| { type: "notice"; level: "info" | "warning" | "error"; message: string; source?: string }
 	| { type: "thinking_level_changed"; thinkingLevel: ThinkingLevel | undefined }
+	| { type: "model_changed"; model: string | null }
 	| { type: "goal_updated"; goal: Goal | null; state?: GoalModeState };
 
 export type QueuedInputDelivery = "steer" | "followUp";
@@ -1659,6 +1660,8 @@ export interface PromptOptions {
 	 * handles of that exact logical run until prompt settles. Observer errors are contained.
 	 * Does not fire for locally handled commands or skill invocations. Not a persistence fence. */
 	onRunAccepted?: (handle: AttemptRunHandle) => void | Promise<void>;
+	/** Terminal result of this prompt's local handler only; never emitted for a transformed model prompt. */
+	onLocalCommandOutcome?: (outcome: "completed" | "failed") => void;
 	/** Skill-only: prepared metadata before the durable fence (path/lineCount/cleanedArgs). */
 	onSkillPrepared?: (meta: { name: string; path: string; lineCount?: number; cleanedArgs?: string }) => void;
 	/** Optional invocation-scoped cancellation fence used before an accepted skill starts execution. */
@@ -1672,6 +1675,10 @@ export type QueuedRunStartFailure = { readonly disposition: "not-started"; reado
 export interface SendUserMessageOptions {
 	/** Internal ACP invocation policy, not an attachment-wide capability. */
 	holdAwaitedJobs?: boolean;
+	/** Explicit local video attachments; prepared under the invocation admission and cancellation fence. */
+	videoReferences?: VideoReferenceContent[];
+	/** Explicit local audio references; prepared under the invocation admission and cancellation fence. */
+	audioAttachments?: AudioFileReference[];
 	deliverAs?: QueuedInputDelivery;
 	/** Preserve a busy SDK dispatch as queued work across an admission fence. */
 	queuedAtDispatch?: boolean;
@@ -16190,7 +16197,9 @@ export class AgentSession {
 			this.#scheduledHiddenNextTurnGeneration = undefined;
 			this.#abortActiveMidRunBarriers();
 			this.abortCompaction();
-			this.abortRetry();
+			// A live fallback has left backoff. Disposal disconnects the agent_end
+			// bridge below, so no terminal event can release its waiting prompt.
+			if (!this.abortRetry()) this.#resolveRetry();
 			this.#quarantineAgentRunResources();
 			this.agent.abort();
 			this.agent.setMainAttemptScopeObserver(undefined);
@@ -20118,6 +20127,11 @@ export class AgentSession {
 		return this.agent.activeResourceRunId;
 	}
 
+	/** Exact SDK run correlation token for the active remote run, when any. */
+	get activeSdkRunToken(): string | undefined {
+		return this.#activeSdkRunToken;
+	}
+
 	/**
 	 * All messages including custom types like BashExecutionMessage. Request-scoped
 	 * ephemeral copies are retained only in `agent.state.messages` to keep the provider
@@ -22469,15 +22483,26 @@ export class AgentSession {
 
 		// Handle extension commands first (execute immediately, even during streaming)
 		if (expandPromptTemplates && text.startsWith("/")) {
-			const handled = await this.#tryExecuteExtensionCommand(text, hasUsableImage);
-			if (handled) {
+			const notifyLocalOutcome = (result: "completed" | "failed") => {
+				try {
+					const observed: unknown = options?.onLocalCommandOutcome?.(result);
+					if (observed !== undefined)
+						void Promise.resolve(observed).catch(() => logger.warn("Local command observer failed"));
+				} catch {
+					logger.warn("Local command observer failed");
+				}
+			};
+			const outcome = await this.#tryExecuteExtensionCommand(text, hasUsableImage);
+			if (outcome) {
+				notifyLocalOutcome(outcome);
 				return;
 			}
 
 			// Try custom commands (TypeScript slash commands)
 			const customResult = await this.#tryExecuteCustomCommand(text, hasUsableImage);
 			if (customResult !== null) {
-				if (customResult === "") {
+				if (customResult === "" || customResult === false) {
+					notifyLocalOutcome(customResult === false ? "failed" : "completed");
 					return;
 				}
 				text = customResult;
@@ -23725,11 +23750,8 @@ export class AgentSession {
 		}
 	}
 
-	/**
-	 * Try to execute an extension command. Returns true if command was found and executed.
-	 */
-	async #tryExecuteExtensionCommand(text: string, hasImages: boolean): Promise<boolean> {
-		if (!this.#extensionRunner) return false;
+	async #tryExecuteExtensionCommand(text: string, hasImages: boolean): Promise<"completed" | "failed" | undefined> {
+		if (!this.#extensionRunner) return;
 
 		// Parse command name and args
 		const spaceIndex = text.indexOf(" ");
@@ -23737,7 +23759,7 @@ export class AgentSession {
 		const args = spaceIndex === -1 ? "" : text.slice(spaceIndex + 1);
 
 		const command = this.#extensionRunner.getCommand(commandName);
-		if (!command) return false;
+		if (!command) return;
 		if (hasImages)
 			throw Object.assign(new Error("Local slash commands do not accept image attachments."), {
 				code: "invalid_input",
@@ -23748,7 +23770,7 @@ export class AgentSession {
 
 		try {
 			await command.handler(args, ctx);
-			return true;
+			return "completed";
 		} catch (err) {
 			// Emit error via extension runner
 			this.#extensionRunner.emitError({
@@ -23756,7 +23778,7 @@ export class AgentSession {
 				event: "command",
 				error: operatorErrorMessage(err, String(err)),
 			});
-			return true;
+			return "failed";
 		}
 	}
 
@@ -23904,9 +23926,9 @@ export class AgentSession {
 
 	/**
 	 * Try to execute a custom command. Returns the prompt string if found, null otherwise.
-	 * If the command returns void, returns empty string to indicate it was handled.
+	 * An empty string signals local completion; false signals a caught command error.
 	 */
-	async #tryExecuteCustomCommand(text: string, hasImages: boolean): Promise<string | null> {
+	async #tryExecuteCustomCommand(text: string, hasImages: boolean): Promise<string | null | false> {
 		if (this.#customCommands.length === 0 && this.#mcpPromptCommands.length === 0) return null;
 
 		// Parse command name and args
@@ -23951,7 +23973,7 @@ export class AgentSession {
 				const message = err instanceof Error ? err.message : String(err);
 				logger.error("Custom command failed", { commandName, error: message });
 			}
-			return ""; // Command was handled (with error)
+			return false;
 		}
 	}
 
@@ -24304,6 +24326,19 @@ export class AgentSession {
 			allowCancelAndSubmit: options?.allowCancelAndSubmit,
 		});
 		assertImagePlaceholdersHavePayload(text, images);
+		// The tracked submitter already owns the FIFO reservation. Taking another one
+		// here would wait on ourselves; prepare before publishing the queued message.
+		const sources = options?.videoReferences;
+		const videoReferences = sources?.length
+			? await this.#prepareVideoAttachments(sources, options?.reservationSignal)
+			: undefined;
+		if (sources?.length) {
+			if (options?.reservationSignal?.aborted) throw promptPreflightCancelledError();
+			this.#assertExternalSessionIngress({
+				allowTrackedSuccessor: options?.allowDuringSessionTransition,
+				allowCancelAndSubmit: options?.allowCancelAndSubmit,
+			});
+		}
 		const audioRequested = options?.claimsGenuineUserIntent === true;
 		const audioMentionPaths = audioRequested ? this.#queuedAudioMentionPaths(text, options.originalInputText) : [];
 		const audioSources = audioRequested ? options?.audioAttachments : undefined;
@@ -24326,10 +24361,12 @@ export class AgentSession {
 		const message = {
 			role: "user" as const,
 			content,
+			...(videoReferences ? { videoReferences } : {}),
 			...(preparedAudio?.attachments.length ? { audioAttachments: preparedAudio.attachments } : {}),
 			attribution: "user" as const,
 			timestamp: Date.now(),
 		};
+		if (sources?.length) this.#queuedVideoSources.set(message, sources);
 		return this.#queueFollowUpMessage(message, text || (images && images.length > 0 ? "[Image]" : ""), {
 			...options,
 			audioPrepared: true,
@@ -25647,6 +25684,8 @@ export class AgentSession {
 						this.#admitTrackedQueuedInput(trackedQueuedInput!, message, cancelQueued);
 				}
 				const queuedFollowUp = await this.#queueFollowUp(text, images, {
+					videoReferences: options?.videoReferences,
+					audioAttachments: options?.audioAttachments,
 					claimsGenuineUserIntent: true,
 					reservationSignal: options?.preflightSignal,
 					forceOneAtATime: Boolean(options?.queuedAtDispatch || options?.queuePolicy === "sequential"),
@@ -25685,6 +25724,8 @@ export class AgentSession {
 						this.#admitTrackedQueuedInput(trackedQueuedInput!, message, cancelQueued);
 				}
 				const queuedSteer = await this.#queueSteer(text, images, {
+					videoReferences: options?.videoReferences,
+					audioAttachments: options?.audioAttachments,
 					claimsGenuineUserIntent: true,
 					reservationSignal: options?.preflightSignal,
 					onPromoted: onQueuedPromoted,
@@ -25735,6 +25776,8 @@ export class AgentSession {
 				assertPreflightStillOpen();
 				this.#assertExpectedPromptRunFence(options?.expectedSdkRunToken);
 				const queuedSteer = await this.#queueSteer(text, images, {
+					videoReferences: options?.videoReferences,
+					audioAttachments: options?.audioAttachments,
 					claimsGenuineUserIntent: true,
 					reservationSignal: options?.preflightSignal,
 					onPromoted: onQueuedPromoted,
@@ -25779,6 +25822,8 @@ export class AgentSession {
 				expandPromptTemplates: false,
 				holdAwaitedJobs: options?.holdAwaitedJobs,
 				images,
+				videoReferences: options?.videoReferences,
+				audioAttachments: options?.audioAttachments,
 				sdkRunToken: internalOptions?.sdkRunToken,
 				expectedSdkRunToken: internalOptions?.expectedSdkRunToken,
 				// This token was read from the caller's run capability: a remote client's message.
@@ -26592,6 +26637,7 @@ export class AgentSession {
 		silent?: boolean;
 		sdkRunToken?: string;
 		preserveCompaction?: boolean;
+		preserveProcesses?: boolean;
 	}): void {
 		const abortGoalState = this.getGoalModeState();
 		this.#resetSessionRecapTurn();
@@ -26616,8 +26662,10 @@ export class AgentSession {
 		if (options?.preserveCompaction) this.#autoCompactionAbortController?.abort();
 		else this.abortCompaction();
 		this.abortHandoff();
-		this.abortBash();
-		this.abortEval();
+		if (!options?.preserveProcesses) {
+			this.abortBash();
+			this.abortEval();
+		}
 	}
 
 	/**
@@ -26672,6 +26720,7 @@ export class AgentSession {
 			| "internal";
 		silent?: boolean;
 		preserveCompaction?: boolean;
+		preserveProcesses?: boolean;
 	}): Promise<AbortOutcome> {
 		// Advance the admission epoch SYNCHRONOUSLY, before any await and before the
 		// shared-unwind branch. A second abort that piggybacks on the first unwind
@@ -26824,6 +26873,8 @@ export class AgentSession {
 			| "internal";
 		silent?: boolean;
 		preserveCompaction?: boolean;
+		/** Keep interactive Bash/Python executions under their own interrupt path. */
+		preserveProcesses?: boolean;
 	}): Promise<void> {
 		this.#btwPrefixLedger.clear();
 		const outcome = await this.#abortWithOutcome(options);
@@ -36344,6 +36395,7 @@ export class AgentSession {
 	#setAgentModelWithReasoningContext(model: Model | undefined): void {
 		this.#cancelPendingSessionRecap();
 		this.#reasoningControlContextGeneration++;
+		const previousModel = this.model;
 		this.agent.setModel(model);
 		// Publish the model-scoped tool synchronously, including temporary overrides and rollbacks.
 		if (this.#videoToolChangesFor(model)) {
@@ -36352,6 +36404,13 @@ export class AgentSession {
 				.filter((tool): tool is AgentTool => !!tool);
 			this.#setGuardedAgentTools(tools);
 			this.#invalidateDiscoveryCaches();
+		}
+		const identityChanged =
+			previousModel === undefined
+				? model !== undefined
+				: model === undefined || !modelsAreEqual(previousModel, model);
+		if (identityChanged) {
+			this.#emit({ type: "model_changed", model: model ? `${model.provider}/${model.id}` : null });
 		}
 	}
 
@@ -41328,13 +41387,19 @@ export class AgentSession {
 	}
 
 	/**
-	 * Cancel in-progress retry.
+	 * Cancel an in-progress retry backoff. Returns whether a backoff controller was
+	 * still active. A managed continuation clears the controller before its
+	 * provider request starts; without a controller this leaves the retry gate
+	 * pending so callers can abort the live request or pending continuation.
 	 */
-	abortRetry(): void {
+	abortRetry(): boolean {
 		this.#retryNowRequested = false;
-		this.#retryAbortController?.abort();
+		const controller = this.#retryAbortController;
+		if (!controller) return false;
+		controller.abort();
 		// Note: #retryAttempt is reset in the catch block of #handleRetryableError
 		this.#resolveRetry();
+		return true;
 	}
 
 	/**

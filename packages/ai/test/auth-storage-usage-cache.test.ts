@@ -450,6 +450,57 @@ describe("AuthStorage usage cache: last-good failure fallback", () => {
 		expect(reports[0]?.limits[0]?.amount.used).toBe(42);
 	});
 
+	it.each([
+		["with", true],
+		["without", false],
+	])("does not ask again before a 429's Retry-After (%s a last-good report)", async (_label, hasLastGood) => {
+		storage.close();
+		let calls = 0;
+		let limited = !hasLastGood;
+		const open = async () => {
+			const opened = new AuthStorage(store, {
+				usageProviderResolver: provider => (provider === "anthropic" ? claudeUsage.claudeUsageProvider : undefined),
+				usageRequestTimeoutMs: 3_000,
+				usageFetch: (async (input: string | URL | Request) => {
+					if (!String(input).endsWith("/usage")) return new Response("{}", { status: 404 });
+					calls += 1;
+					if (limited) return new Response("{}", { status: 429, headers: { "retry-after": "60" } });
+					return Response.json({ five_hour: { utilization: 42 } });
+				}) as unknown as typeof fetch,
+			});
+			await opened.reload();
+			return opened;
+		};
+		storage = await open();
+		if (hasLastGood) {
+			await storage.fetchUsageReports();
+			expireCachePayloads(store);
+			limited = true;
+		}
+		// The shortest cool-down: jitter must not cut into the provider's wait.
+		vi.spyOn(Math, "random").mockReturnValue(0);
+		const setCache = vi.spyOn(store, "setCache");
+		const limitedAt = Date.now();
+		await storage.fetchUsageReports();
+		// The row, stored in whole seconds, must last as long as the expiry inside it.
+		expect(setCache).toHaveBeenCalled();
+		for (const [, payload, expiresAtSec] of setCache.mock.calls)
+			expect(expiresAtSec * 1000).toBeGreaterThanOrEqual(JSON.parse(payload).expiresAt);
+		const before = calls;
+		limited = false;
+
+		const clock = vi.spyOn(Date, "now").mockReturnValue(limitedAt + 58_500);
+		const shown = hasLastGood ? 1 : 0;
+		expect(anthropicReports(await storage.fetchUsageReports())).toHaveLength(shown);
+		const sibling = await open();
+		expect(anthropicReports(await sibling.fetchUsageReports())).toHaveLength(shown);
+		expect(calls).toBe(before);
+
+		clock.mockReturnValue(limitedAt + 80_000);
+		expect(anthropicReports(await storage.fetchUsageReports())).toHaveLength(1);
+		expect(calls).toBe(before + 1);
+	});
+
 	it("does not resurrect a last-good report older than the retention window on failure", async () => {
 		let calls = 0;
 		const goldReport = makeReport("a@example.com");

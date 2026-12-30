@@ -331,9 +331,13 @@ a cancellation request is not proof that extension work was cleaned up.
 
 ## Project inventory and transcript forks
 
+`modelSupportsThinkingOff(model)` checks whether a model permits disabling reasoning, including advertised `supportsOff: false` and always-on models. Pass the model with its effective base URL: native MiniMax M2.x is always on, while M3 supports toggling. A model ID alone does not establish a native route. Use this check before offering Off on a configurable model; it does not imply that reasoning controls are available.
+
+`readEmbeddedSessionMetadata(file)` projects one caller-selected transcript to `{ id, cwd, title? }` using the same display rules as the session picker, or returns `undefined` when metadata is unavailable. The title may fall back to a summary. This neither claims a writer nor returns message lists. Validate identity and scope before display; this is not authorization for writes or deletion.
+
 `listEmbeddedProjectSessions({ cwd, agentDir, directory })` returns two independent read-only inventories. It rejects an empty `agentDir` or `directory` before listing either inventory; `agentDir` is never treated as an implicit default-profile alias. `managed` uses the project's resume picker policy, including project sessions. `local` lists the explicitly supplied session directory; callers must scope this directory themselves. Listing does not claim a writer or recover a session. Results can contain raw transcript text (including `firstMessage` and `allMessagesText`); redact it before display or logging.
 
-`forkEmbeddedSession({ file, cwd, directory })` copies the complete captured transcript, including inactive branches, to a new session. Use `{ file, cwd, managed: true, agentDir }` for a managed destination. The source is read without claiming it. The destination uses the caller's `owner.surface` or the current process surface. The caller must close the returned `SessionManager` or transfer it to a session that owns its lifetime. A failed capture rejects before destination setup. Destination setup, malformed schema, oversized input, and source identity revalidation failures before publication leave no destination transcript and are reported as ordinary retryable errors rather than `EmbeddedForkOutcomeUnknownError`. Even invalid entries can trigger managed scope setup or permission repair. In the same managed scope, a repair that changes the captured source identity invalidates the capture. `EmbeddedForkOutcomeUnknownError` means publication started and cannot be ruled out (including when a source identity check fails during or after publication): reconcile the destination files before retrying. `forkEmbeddedSession` uses `forkFromCaptured`'s default `shadow` session-memory mode, which skips the bounded fork path; transcripts above the 128 MiB eager hydration limit are rejected as `oversized` even though capture accepts larger transcripts. An empty inventory alone is not proof of absence, because reads can fail. The SDK does not roll back published evidence or automatically retry. A successful fork follows the session manager's normal terminal behavior, including a best-effort update of the `--continue` breadcrumb when a terminal ID exists.
+`forkEmbeddedSession({ file, cwd, directory })` copies the complete captured transcript, including inactive branches, to a new session. Use `{ file, cwd, managed: true, agentDir }` for a managed destination. The source is read without claiming it. Pass `expectedSourceSessionId` when forking a catalog row: a mismatch with the captured transcript rejects before destination setup, even if the path now points to another valid session. The destination uses the caller's `owner.surface` or the current process surface. The caller must close the returned `SessionManager` or transfer it to a session that owns its lifetime. A failed capture rejects before destination setup. Destination setup, malformed schema, oversized input, and source identity revalidation failures before publication leave no destination transcript and are reported as ordinary retryable errors rather than `EmbeddedForkOutcomeUnknownError`. Even invalid entries can trigger managed scope setup or permission repair. In the same managed scope, a repair that changes the captured source identity invalidates the capture. `EmbeddedForkOutcomeUnknownError` means publication started and cannot be ruled out (including when a source identity check fails during or after publication): reconcile the destination files before retrying. `forkEmbeddedSession` uses `forkFromCaptured`'s default `shadow` session-memory mode, which skips the bounded fork path; transcripts above the 128 MiB eager hydration limit are rejected as `oversized` even though capture accepts larger transcripts. An empty inventory alone is not proof of absence, because reads can fail. The SDK does not roll back published evidence or automatically retry. A successful fork follows the session manager's normal terminal behavior, including a best-effort update of the `--continue` breadcrumb when a terminal ID exists.
 
 For a successful captured fork, `manager.getForkPublication()` returns the staged writer's original `ForkPublication` (final file, session ID, managed flag and file identity), or `undefined` without file-backed writer evidence. The result is a copy, not a fresh stat. Appends and replacements do not update it. Switching to another session discards it; reopening a transcript does not recreate it. It is not authorization to delete a transcript or its artifacts.
 
@@ -441,6 +445,8 @@ After releasing the writer and durably removing the catalog reference, a trusted
 For a fork that the host has not published to its catalog, retain the writer's `getForkPublication()` result. After releasing the writer and rolling back any catalog reference, `deleteEmbeddedFork(receipt, owner)` checks the exact file generation as well as its ID. Never reconstruct the receipt by reopening the file or fall back to ID-only deletion after a refusal. The SDK exports `SessionDeleteVerificationError` to identify a verification failure and `safeManagedCandidateSessionId` to validate catalog IDs before use.
 
 Use a fresh managed path for each new session, including when a lifecycle launcher reuses a preallocated ID. After a completed retirement, `deleteEmbeddedSession` treats the same path and ID as a retry. If that path is occupied again, it refuses deletion with an identity error and preserves the new transcript and siblings. An ID-only call cannot distinguish a delayed retry from a request to delete the successor.
+
+When the host observed a missing managed transcript, use `resumeMissingManagedSessionDeletion(file, expectedSessionId)` with the original absolute path and recorded ID. This operation resumes only matching recorded cleanup or verifies that no payload needs removal. It cannot start a new deletion if a transcript appeared since the host checked, even with the same ID. Keep unresolved cleanup pending; never fall back to `deleteEmbeddedSession` on refusal.
 
 A missing managed transcript does not authorize sibling cleanup. Managed deletion records the identities of the spill files it inspected before retirement. After an interruption, managed scope recovery uses that record before marking cleanup complete. It does not rescan for new files or authorize replacements. An older deletion record without spill evidence cannot authorize this cleanup. Even if that record says cleanup completed, a retry reports pending cleanup when an untracked spill remains. A record for a different session ID cannot establish completion either: a missing path with residual payload stays pending, without deleting that payload.
 
@@ -798,8 +804,9 @@ paths, endpoint replies and exception text are not included.
 | `provider.preset.add` | `{ presetId, apiKey?, baseUrl?, replace?, keepStoredKey? }` | `{ provider, saved, credential, catalogRefreshed, catalogStatus? }` |
 | `provider.custom.add` | `{ id, displayName?, compatibility, api?, baseUrl, apiKey, models?, discover?, replace?, keepStoredKey? }` | `{ provider, saved, credential, catalogRefreshed, catalogStatus? }` |
 | `provider.endpoint.get` | `{ provider }` | `{ provider, fields, values, source, keyless? }` |
-| `provider.endpoint.set` | `{ provider, values, keepStoredKey? }` | `{ provider, saved, shadowedBy?, catalogRefreshed, catalogStatus? }` |
+| `provider.endpoint.set` | `{ provider, values, keepStoredKey? }` | `{ provider, saved, shadowedBy?, catalogRefreshed, catalogStatus?, keyRequiredBeforeRequest? }` |
 
+- `provider.endpoint.set` reports `keyRequiredBeforeRequest: true` when the saved address required a missing key before discovery and the catalog result was `unauthenticated` or `unreachable`. Do not infer this reason by reading credentials after the save.
 - A pasted key is stored in `agent.db` with `credential: store`, replacing the
   provider's stored key. If the provider has signed-in (OAuth) accounts the add
   is refused with `signed_in_accounts` and they are left alone, with nothing
@@ -1091,6 +1098,29 @@ canonical user-selected image bytes. Its `prompt(text, images, options)` and
 budget; creating another controller does not reset that budget. The queued
 method returns the same tracked submission receipt described above.
 
+Both methods accept optional `videoReferences` and `audioAttachments` alongside
+`images`. Build them with the SDK-exported `createVideoReference(filePath)` and
+`createAudioReference(filePath, { mimeType? })` helpers: they resolve an existing
+regular file to a local `VideoReferenceContent` or `AudioFileReference` with a
+canonical path and file identity, returning `undefined` for missing or
+unsupported paths. `AudioFileReference` is exported from the SDK entry point.
+The controller forwards these arrays explicitly with its own image payload and
+caller options; it does not pass arbitrary option keys through, load paths or
+URLs, or abort media preparation separately from `preflightSignal`. A
+non-array media option is rejected with `invalid_input` before image staging.
+
+Media references are bounded by the existing image admission guard and quota:
+the current model must still accept images and `images.blockImages` still
+applies to every mixed-media call. Preparing or attaching video and audio stays
+owned by `AgentSession` under the same invocation preflight signal and admission
+fence, including for queued submissions. Whether video is attached, omitted, or
+previewed and whether unsupported audio produces an in-band diagnostic follows
+the active model, session settings, and media limits; the SDK controller neither
+decodes nor bypasses those rules. Keep each canonical source file unchanged and
+available until the prompt is admitted or its queued submission is removed or
+executed. This is a trusted local-SDK surface, not a remote RPC or extension
+input contract, and reference paths/identities are never sent to providers.
+
 `dispose()` is permanent: the factory keeps returning that same revoked
 controller, and every later `prompt`/`submitUserMessage` on it rejects with
 `resource_gone`. Call it only when the session goes away — a newer committed
@@ -1110,6 +1140,8 @@ rechecked after an awaited callback. Use this fence to persist an
 embedder-owned delivery record before execution can begin, not as proof that
 execution or transcript persistence has happened: subsequent cancellation or
 ingress checks can still prevent a run.
+
+`AgentSession.prompt(text, { onLocalCommandOutcome })` reports `"completed"` or `"failed"` to that invocation when an extension or custom slash command handles the input locally. A caught handler exception reports `"failed"`; a command transformed into a model prompt follows the ordinary run callbacks instead. Observer errors do not change the outcome. This is not a durable acceptance fence or proof of a model turn.
 
 Direct `prompt` also accepts `onRunAccepted?: (handle: AttemptRunHandle) => void | Promise<void>`.
 It fires only after a run is accepted — after `onPreflightAcceptCommit` resolves
