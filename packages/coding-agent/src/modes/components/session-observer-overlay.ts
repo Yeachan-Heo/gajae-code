@@ -2760,11 +2760,11 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 			const desiredStart = Math.max(0, endBoundary - chunk);
 			const readStart = desiredStart > 0 ? desiredStart - 1 : 0;
 			const slice = await readTranscriptSlice(filePath, "span", readStart, endBoundary);
+			if (this.#disposed || this.#selectedKey !== sourceKey) return;
 			if (slice.status === "unstable" || slice.status === "unavailable") {
 				this.#scheduleOlderRetry();
 				return;
 			}
-			if (this.#disposed || this.#selectedKey !== sourceKey) return;
 			const current = this.#cache;
 			if (!current || current.path !== filePath || (current.windowStartOffset ?? 0) !== endBoundary) return;
 			if (this.#deferredLoadInFlight || this.#desiredDeferredLoad !== undefined) {
@@ -2778,6 +2778,14 @@ export class SessionObserverOverlayComponent extends TranscriptViewerOverlay {
 				current.ctimeNs !== slice.ctimeNs
 			) {
 				const currentStat = await statTranscriptFile(filePath);
+				if (
+					this.#disposed ||
+					this.#selectedKey !== sourceKey ||
+					this.#cache !== current ||
+					this.#deferredLoadInFlight ||
+					this.#desiredDeferredLoad !== undefined
+				)
+					return;
 				if (
 					currentStat !== "unavailable" &&
 					sameIdentity(current.identity, { dev: currentStat.dev, ino: currentStat.ino }) &&

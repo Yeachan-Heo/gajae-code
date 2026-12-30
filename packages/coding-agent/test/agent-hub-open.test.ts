@@ -2270,6 +2270,61 @@ describe("Agent Hub immediate open and deferred retained loading", () => {
 		}
 	});
 
+	test("older-history recovery does not overwrite a selection made while its stat is pending", async () => {
+		const directory = await tempDir();
+		const fileA = path.join(directory, "a-older-stat.jsonl");
+		const fileB = path.join(directory, "b-older-stat.jsonl");
+		const { records, lastId } = longPreviewRecords();
+		await Bun.write(fileA, transcript(records));
+		await Bun.write(fileB, transcript([messageLine("b1", "B-SELECTED-MARKER")]));
+		const registry = mainRegistry();
+		const rows = [retainedRow("a", { sessionFile: fileA }), retainedRow("b", { sessionFile: fileB })];
+		const overlay = hostedOverlay(registry, () => rows);
+		const preview = (key: string) => overlay.renderHubDetail(120, 20, { previewKey: key }).join("\n");
+		const realOpen = fs.promises.open.bind(fs.promises);
+		const aStatOpened = Promise.withResolvers<void>();
+		const releaseA = Promise.withResolvers<void>();
+		const bOpened = Promise.withResolvers<void>();
+		const releaseB = Promise.withResolvers<void>();
+		let aOpens = 0;
+		let bOpens = 0;
+		let openSpy: { mockRestore(): void } | undefined;
+		try {
+			await waitFor(() => preview("GJC:a").includes("TAIL-ROW-039"), 1000);
+			await Bun.write(fileA, transcript([...records, messageLine("a-new", "A-CHANGED", lastId)]));
+			openSpy = spyOn(fs.promises, "open").mockImplementation(async (...args) => {
+				const targetPath = String(args[0]);
+				if (targetPath === fileA) {
+					aOpens++;
+					if (aOpens === 2) {
+						aStatOpened.resolve();
+						await releaseA.promise;
+					}
+				} else if (targetPath === fileB) {
+					bOpens++;
+					if (bOpens === 1) {
+						bOpened.resolve();
+						await releaseB.promise;
+					}
+				}
+				return realOpen(...args);
+			});
+			overlay.scrollByLines(-1_000_000);
+			await aStatOpened.promise;
+			preview("GJC:b");
+			await bOpened.promise;
+			releaseA.resolve();
+			await Bun.sleep(20);
+			releaseB.resolve();
+			await waitFor(() => preview("GJC:b").includes("B-SELECTED-MARKER"), 1000);
+		} finally {
+			releaseA.resolve();
+			releaseB.resolve();
+			openSpy?.mockRestore();
+			overlay.dispose();
+		}
+	});
+
 	test("deferred preview rejects an in-place rewrite plus append instead of reusing cached entries", async () => {
 		const directory = await tempDir();
 		const file = path.join(directory, "rewrite-append.jsonl");
