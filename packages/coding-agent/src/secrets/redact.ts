@@ -6,6 +6,8 @@ const REDACTED = "[REDACTED]";
 
 export interface LinePreservingSecretRedactor {
 	hasSecrets(): boolean;
+	/** Whether any configured regex entry can match text that line-oriented caps split. */
+	hasRegex(): boolean;
 	redact(text: string): string;
 }
 
@@ -62,6 +64,7 @@ export function createLinePreservingSecretRedactor(entries: readonly SecretEntry
 
 	return {
 		hasSecrets: () => hasSecrets,
+		hasRegex: () => regexes.length > 0,
 		redact(text: string): string {
 			if (!hasSecrets || text.length === 0) return text;
 			const ranges: ExcerptSecretRange[] = findExcerptSecretRanges(text, plain);

@@ -17,6 +17,8 @@ export interface HttpSpotlightScorerOptions {
 	timeoutMs: number;
 	/** Existing secret redaction applied to every outbound string. */
 	redact?: (text: string) => string;
+	/** True when regex patterns cannot reliably mask a prefix split by column caps. */
+	hasRegexRedaction?: boolean;
 	model?: string;
 }
 
@@ -108,12 +110,19 @@ export class HttpSpotlightScorer implements SpotlightScorer {
 	readonly #timeoutMs: number;
 	readonly #model: string;
 	readonly #redact: (text: string) => string;
+	readonly #hasRegexRedaction: boolean;
 
 	constructor(options: HttpSpotlightScorerOptions) {
 		this.#url = options.url;
 		this.#timeoutMs = Math.max(1, Math.trunc(options.timeoutMs));
 		this.#model = options.model ?? DEFAULT_MODEL;
 		this.#redact = options.redact ?? (text => text);
+		this.#hasRegexRedaction = options.hasRegexRedaction === true;
+	}
+
+	/** Whether regex secret masking needs the complete source before column caps split a match. */
+	usesRegexRedaction(): boolean {
+		return this.#hasRegexRedaction;
 	}
 
 	/** Redact the complete result source before shape splits it into per-line items. */

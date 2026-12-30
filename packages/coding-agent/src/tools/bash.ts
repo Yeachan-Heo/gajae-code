@@ -1197,7 +1197,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			let redact: ((text: string) => string) | undefined;
 			if (settings.get("secrets.enabled") === true) {
 				try {
-					redact = await createOutboundRedactor(settings);
+					redact = (await createOutboundRedactor(settings))?.redact;
 				} catch {
 					return undefined;
 				}

@@ -46,19 +46,26 @@ export function resolveSpotlightConfig(settings: Settings | undefined): Spotligh
 	return { url, timeoutMs, minBytes };
 }
 
+export interface OutboundRedactor {
+	redact(text: string): string;
+	hasRegex: boolean;
+}
+
 /**
  * Build the outgoing redactor from the repo's existing secrets machinery, or undefined when disabled.
  * A secrets-file read/parse/validation failure throws so the caller refuses the scorer request
  * instead of sending unredacted output. An absent file remains a valid empty configuration.
  */
-export async function createOutboundRedactor(settings: Settings): Promise<((text: string) => string) | undefined> {
+export async function createOutboundRedactor(settings: Settings): Promise<OutboundRedactor | undefined> {
 	if (settings.get("secrets.enabled") !== true) return undefined;
 	const loaded = await loadSecretsWithStatus(settings.getCwd(), settings.getAgentDir());
 	if (loaded.failed) throw new Error("secrets load failed");
 	const entries = [...loaded.entries, ...collectEnvSecrets()];
 	if (entries.length === 0) return undefined;
 	const redactor = createLinePreservingSecretRedactor(entries);
-	return redactor.hasSecrets() ? (text: string) => redactor.redact(text) : undefined;
+	return redactor.hasSecrets()
+		? { redact: (text: string) => redactor.redact(text), hasRegex: redactor.hasRegex() }
+		: undefined;
 }
 
 /**
@@ -70,8 +77,13 @@ export async function createSpotlightScorer(
 	config: SpotlightConfig,
 ): Promise<HttpSpotlightScorer | undefined> {
 	try {
-		const redact = await createOutboundRedactor(settings);
-		return new HttpSpotlightScorer({ url: config.url, timeoutMs: config.timeoutMs, redact });
+		const redactor = await createOutboundRedactor(settings);
+		return new HttpSpotlightScorer({
+			url: config.url,
+			timeoutMs: config.timeoutMs,
+			redact: redactor?.redact,
+			hasRegexRedaction: redactor?.hasRegex ?? false,
+		});
 	} catch {
 		return undefined;
 	}

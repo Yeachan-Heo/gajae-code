@@ -598,7 +598,9 @@ export async function shapeBashWithSpotlight(input: {
 	sourceText: string;
 	baselineText: string;
 	baselineTruncated: boolean;
-	baseline: Pick<BashResult, "totalLines" | "artifactId" | "artifactTruncatedBytes" | "artifactFailureDiagnostic">;
+	baseline: Pick<BashResult, "totalLines" | "artifactId" | "artifactTruncatedBytes" | "artifactFailureDiagnostic"> & {
+		columnTruncatedLines?: number;
+	};
 	artifactPublisher: TerminalArtifactPublisher | undefined;
 	signal: AbortSignal | undefined;
 }): Promise<BashSpotlightShapeResult | undefined> {
@@ -622,6 +624,12 @@ export async function shapeBashWithSpotlight(input: {
 			if (countSpotlightSourceNewlines(input.sourceText) !== rawNewlines) return undefined;
 		}
 
+		const scorer = await createSpotlightScorer(input.settings, input.config);
+		if (!scorer) return undefined;
+		// Column caps can split a regex-configured secret before whole-source redaction
+		// sees it, leaving an unmatchable prefix. Refuse scoring when cuts occurred.
+		if ((input.baseline.columnTruncatedLines ?? 0) > 0 && scorer.usesRegexRedaction()) return undefined;
+
 		let artifactId = baselineArtifactComplete ? input.baseline.artifactId : undefined;
 		if (!artifactId) {
 			if (input.baseline.artifactFailureDiagnostic || !input.artifactPublisher) return undefined;
@@ -641,8 +649,6 @@ export async function shapeBashWithSpotlight(input: {
 		}
 		if (!artifactId) return undefined;
 
-		const scorer = await createSpotlightScorer(input.settings, input.config);
-		if (!scorer) return undefined;
 		const shaped = await shapeSpotlightResult({
 			text: input.sourceText,
 			baselineText: input.baselineText,

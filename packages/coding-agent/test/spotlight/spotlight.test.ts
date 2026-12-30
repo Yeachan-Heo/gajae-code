@@ -1680,6 +1680,31 @@ describe("Spotlight security and route regressions", () => {
 		}
 	});
 
+	test("refuses Bash Spotlight scoring when column caps can split a regex secret", async () => {
+		const secret = `tok_${"a".repeat(32)}`;
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-bash-regex-cap-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		await Bun.write(path.join(agentDir, "secrets.yml"), '- type: regex\n  content: "tok_[a-z0-9]{32}"\n');
+		try {
+			const server = scoringServer();
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				`secrets:\n  enabled: true\nspotlight:\n  enabled: true\n  url: ${server.url}\n  timeoutMs: 1000\n  minBytes: 100\ntools:\n  outputMaxColumns: 40\n  artifactSpillThreshold: 100000\n  maxInlineResultBytes: 100000\n`,
+			);
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+			const pad = "p".repeat(22);
+			const command = `seq 1 240 | awk 'BEGIN{n=121} { if ($1==n) printf "row %04d %s${secret} tail padding padding padding padding\\n", $1, "${pad}"; else printf "row %04d padding padding\\n", $1 }'`;
+			const { result } = await runBashModelPath(command, settings);
+			expect(result.shaping).toBeUndefined();
+			expect(server.requests).toHaveLength(0);
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
 	test("masks regex-configured secrets in Spotlight search artifacts and requests", async () => {
 		const secret = "tok_abc12345";
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-regex-agent-"));
