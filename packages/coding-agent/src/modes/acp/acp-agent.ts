@@ -5887,6 +5887,10 @@ export class AcpAgent implements AcpAgentHandlers {
 		let publicationGeneration = ingressPublicationGeneration ?? record.publicationGeneration;
 		const outcome = event.type === "agent_end" || event.type === "agent_failed" ? terminalOutcome(event) : undefined;
 		const isTerminal = event.type === "agent_end" || (event.type === "agent_failed" && outcome?.kind === "failed");
+		// Session-scoped model identity updates need no prompt correlation, but a
+		// frame naming another session must never publish into this one.
+		const sessionScopedModelChanged = !isTerminal && event.type === "model_changed";
+		if (sessionScopedModelChanged && !sdkFrameBelongsToSession(frame, event, id)) return;
 		if (event.type === "notice" && event.source === "autorouting" && typeof event.message === "string") {
 			record.routingInactiveNotice = event.message;
 			return;
@@ -6099,8 +6103,13 @@ export class AcpAgent implements AcpAgentHandlers {
 				this.#settlePrompt(id, record, activePrompt);
 			}
 		}
-		if (!isTerminal && derivedCorrelation === undefined) return;
-		if (!isTerminal && hasCorrelation(correlation) && !this.#ownsControlTurn(record, correlation)) {
+		if (!isTerminal && derivedCorrelation === undefined && !sessionScopedModelChanged) return;
+		if (
+			!isTerminal &&
+			!sessionScopedModelChanged &&
+			hasCorrelation(correlation) &&
+			!this.#ownsControlTurn(record, correlation)
+		) {
 			if (!activePrompt || activePrompt.settled) {
 				this.#holdForControlTurn(record, frame, publicationGeneration);
 				return;
@@ -6114,7 +6123,7 @@ export class AcpAgent implements AcpAgentHandlers {
 				return;
 			}
 		}
-		if (settledCorrelation) {
+		if (!sessionScopedModelChanged && settledCorrelation) {
 			// Frames for an already-settled correlation stay closed until an active prompt
 			// acknowledges the exact same identity.
 			if (activePrompt && !activePrompt.settled && !activePrompt.acknowledged) {
@@ -6169,7 +6178,9 @@ export class AcpAgent implements AcpAgentHandlers {
 				: mapAgentWireEventPayloadToAcpSessionUpdates(wirePayload as never, id, mapperOptions)
 			: event.type === "agent_failed" && object(event.error)
 				? mapAgentSessionEventToAcpSessionUpdates(event as unknown as AgentSessionEvent, id, mapperOptions)
-				: [];
+				: sessionScopedModelChanged
+					? mapAgentSessionEventToAcpSessionUpdates(event as unknown as AgentSessionEvent, id, mapperOptions)
+					: [];
 		for (const notification of notifications) {
 			if (
 				promptOwner &&

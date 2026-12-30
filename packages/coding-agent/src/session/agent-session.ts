@@ -1242,6 +1242,7 @@ export type AgentSessionEvent =
 	| { type: "subagent_steer_message"; message: CustomMessage }
 	| { type: "notice"; level: "info" | "warning" | "error"; message: string; source?: string }
 	| { type: "thinking_level_changed"; thinkingLevel: ThinkingLevel | undefined }
+	| { type: "model_changed"; model: string | null }
 	| { type: "goal_updated"; goal: Goal | null; state?: GoalModeState };
 
 export type QueuedInputDelivery = "steer" | "followUp";
@@ -20118,6 +20119,11 @@ export class AgentSession {
 		return this.agent.activeResourceRunId;
 	}
 
+	/** Exact SDK run correlation token for the active remote run, when any. */
+	get activeSdkRunToken(): string | undefined {
+		return this.#activeSdkRunToken;
+	}
+
 	/**
 	 * All messages including custom types like BashExecutionMessage. Request-scoped
 	 * ephemeral copies are retained only in `agent.state.messages` to keep the provider
@@ -26592,6 +26598,7 @@ export class AgentSession {
 		silent?: boolean;
 		sdkRunToken?: string;
 		preserveCompaction?: boolean;
+		preserveProcesses?: boolean;
 	}): void {
 		const abortGoalState = this.getGoalModeState();
 		this.#resetSessionRecapTurn();
@@ -26616,8 +26623,10 @@ export class AgentSession {
 		if (options?.preserveCompaction) this.#autoCompactionAbortController?.abort();
 		else this.abortCompaction();
 		this.abortHandoff();
-		this.abortBash();
-		this.abortEval();
+		if (!options?.preserveProcesses) {
+			this.abortBash();
+			this.abortEval();
+		}
 	}
 
 	/**
@@ -26672,6 +26681,7 @@ export class AgentSession {
 			| "internal";
 		silent?: boolean;
 		preserveCompaction?: boolean;
+		preserveProcesses?: boolean;
 	}): Promise<AbortOutcome> {
 		// Advance the admission epoch SYNCHRONOUSLY, before any await and before the
 		// shared-unwind branch. A second abort that piggybacks on the first unwind
@@ -26824,6 +26834,8 @@ export class AgentSession {
 			| "internal";
 		silent?: boolean;
 		preserveCompaction?: boolean;
+		/** Keep interactive Bash/Python executions under their own interrupt path. */
+		preserveProcesses?: boolean;
 	}): Promise<void> {
 		this.#btwPrefixLedger.clear();
 		const outcome = await this.#abortWithOutcome(options);
@@ -36344,6 +36356,7 @@ export class AgentSession {
 	#setAgentModelWithReasoningContext(model: Model | undefined): void {
 		this.#cancelPendingSessionRecap();
 		this.#reasoningControlContextGeneration++;
+		const previousModel = this.model;
 		this.agent.setModel(model);
 		// Publish the model-scoped tool synchronously, including temporary overrides and rollbacks.
 		if (this.#videoToolChangesFor(model)) {
@@ -36352,6 +36365,13 @@ export class AgentSession {
 				.filter((tool): tool is AgentTool => !!tool);
 			this.#setGuardedAgentTools(tools);
 			this.#invalidateDiscoveryCaches();
+		}
+		const identityChanged =
+			previousModel === undefined
+				? model !== undefined
+				: model === undefined || !modelsAreEqual(previousModel, model);
+		if (identityChanged) {
+			this.#emit({ type: "model_changed", model: model ? `${model.provider}/${model.id}` : null });
 		}
 	}
 
@@ -41328,13 +41348,19 @@ export class AgentSession {
 	}
 
 	/**
-	 * Cancel in-progress retry.
+	 * Cancel an in-progress retry backoff. Returns whether a backoff controller was
+	 * still active. A managed continuation clears the controller before its
+	 * provider request starts; without a controller this leaves the retry gate
+	 * pending so callers can abort the live request or pending continuation.
 	 */
-	abortRetry(): void {
+	abortRetry(): boolean {
 		this.#retryNowRequested = false;
-		this.#retryAbortController?.abort();
+		const controller = this.#retryAbortController;
+		if (!controller) return false;
+		controller.abort();
 		// Note: #retryAttempt is reset in the catch block of #handleRetryableError
 		this.#resolveRetry();
+		return true;
 	}
 
 	/**

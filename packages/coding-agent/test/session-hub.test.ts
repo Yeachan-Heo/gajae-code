@@ -206,7 +206,7 @@ test("mounted hub returns input to the same editor after browsing other tabs", a
 				editor,
 				editorContainer: { clear() {}, addChild() {}, detachChild() {} },
 				ircLedger: new IrcObservationLedger(),
-				session: {},
+				session: { getSessionAgentDir: () => "/tmp" },
 				sessionManager: { getEntries: () => [] },
 				settings: { getAgentDir: () => "/tmp" },
 				keybindings: { getKeys: () => ["ctrl+x"] },

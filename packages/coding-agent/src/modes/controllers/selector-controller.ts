@@ -127,6 +127,7 @@ function credentialStoreOperationError(action: "Login" | "Logout", error: unknow
 	return `${action} failed: credential store operation failed${typeof code === "string" ? ` (${code})` : ""}.`;
 }
 
+import { isCanonicalSessionId } from "../../sdk/session-id";
 import { sessionSubsessions } from "../../sdk/subsession-bootstrap";
 import { type RetainedSubsessionSummary, resolveRetainedTranscriptLinks } from "../../sdk/subsession-service";
 import {
@@ -163,6 +164,7 @@ import {
 } from "../../tools/implementations";
 import { copyToClipboard } from "../../utils/clipboard";
 import { setSessionTerminalTitle } from "../../utils/title-generator";
+import { formatAttachCommand } from "../attach-command";
 import { AgentDashboard } from "../components/agent-dashboard";
 import { AssistantMessageComponent } from "../components/assistant-message";
 import {
@@ -305,6 +307,10 @@ export class SelectorController {
 	#statusLinePreviewActive = false;
 	#transcriptViewerOpen = false;
 	#transcriptViewer?: TranscriptViewerOverlay;
+	#sessionObserverActive = false;
+	#sessionObserverParent?: InteractiveModeContext["session"];
+	#sessionObserverCleanup?: () => void;
+	#sessionObserverGeneration = 0;
 	#activeHubShell?: {
 		close(options?: { sync?: boolean }): void;
 		open(tab?: HubTab, id?: string): void;
@@ -315,7 +321,7 @@ export class SelectorController {
 	constructor(
 		private ctx: InteractiveModeContext,
 		credentialAutoImportStateStore?: CredentialAutoImportStateStore,
-		private readonly clipboard: (text: string) => void = copyToClipboard,
+		private readonly clipboard: (text: string) => unknown = copyToClipboard,
 	) {
 		this.#credentialAutoImportStateStore = credentialAutoImportStateStore;
 		this.#smartRouting = createRoutingSettingsService({
@@ -2689,6 +2695,12 @@ export class SelectorController {
 						done();
 						this.ctx.showSessionObserver("Sessions", sessionId);
 					},
+					onAttach: sessionId => {
+						if (!isCanonicalSessionId(sessionId)) return;
+						return this.clipboard(formatAttachCommand(sessionId, this.ctx.session.getSessionAgentDir()));
+					},
+					attachAgentDir: this.ctx.session.getSessionAgentDir(),
+					requestRender: () => this.ctx.ui.requestRender(),
 				},
 			);
 			return { component: selector, focus: selector };
@@ -3702,22 +3714,26 @@ export class SelectorController {
 		initial?: HubTab,
 		id?: string,
 	): Promise<void> {
-		if (this.#activeHubShell) {
-			this.#activeHubShell.open(initial, id);
-			return;
-		}
 		const parent = this.ctx.session;
+		if (this.#activeHubShell) {
+			if (this.#sessionObserverActive && this.#sessionObserverParent === parent) {
+				this.#activeHubShell.open(initial, id);
+				return;
+			}
+			this.#activeHubShell.close({ sync: true });
+		}
+		if (this.#sessionObserverActive) {
+			if (this.#sessionObserverParent === parent) return;
+			const previousCleanup = this.#sessionObserverCleanup;
+			this.#sessionObserverCleanup = undefined;
+			previousCleanup?.();
+		}
+		const runGeneration = ++this.#sessionObserverGeneration;
+		this.#sessionObserverActive = true;
+		this.#sessionObserverParent = parent;
 		const service = sessionSubsessions(parent);
-		if (service) await service.loadRetainedChildren().catch(() => undefined);
-		if (this.ctx.isStopped?.() || this.ctx.session !== parent || parent.isDisposed) return;
-		const offlineLinks: readonly RetainedSubsessionSummary[] = service
-			? []
-			: await resolveRetainedTranscriptLinks(this.ctx.sessionManager.getEntries(), this.ctx.settings.getAgentDir());
-		if (this.ctx.isStopped?.() || this.ctx.session !== parent || parent.isDisposed) return;
-		const hosted = () => {
-			if (this.ctx.session !== parent || parent.isDisposed || service !== sessionSubsessions(parent)) return [];
-			return [...(service?.focusRoster() ?? []), ...(service?.retainedRoster() ?? []), ...offlineLinks];
-		};
+		const parentEntries = service ? [] : this.ctx.sessionManager.getEntries();
+		const agentDir = this.ctx.settings.getAgentDir();
 		const observeKeys = this.ctx.keybindings.getKeys("app.session.observe");
 		const readSetting = <T>(read: () => T, fallback: T): T => {
 			try {
@@ -3726,14 +3742,64 @@ export class SelectorController {
 				return fallback;
 			}
 		};
+		let offlineLinks: readonly RetainedSubsessionSummary[] = [];
+		let hostedLoading = true;
+		let hostedError: string | undefined;
+		let cleaned = false;
+		let loadTimer: NodeJS.Timeout | undefined;
+		let offSession: (() => void) | undefined;
+		let selector: SessionObserverOverlayComponent | undefined;
+		let hub: SessionHub | undefined;
 		let offTask: (() => void) | undefined;
 		let offHosted: (() => void) | undefined;
 		let postmortemUnsub: (() => void) | undefined;
 		let closed = false;
-		let hub: SessionHub | undefined;
+		let cleanup = (): void => {};
+		let close!: (options?: { sync?: boolean }) => void;
 
-		const close = (options?: { sync?: boolean }) => {
-			if (closed) return;
+		const stillCurrent = (): boolean =>
+			!cleaned &&
+			runGeneration === this.#sessionObserverGeneration &&
+			!this.ctx.isStopped?.() &&
+			this.ctx.session === parent &&
+			!parent.isDisposed &&
+			service === sessionSubsessions(parent);
+
+		const hosted = () => {
+			if (this.ctx.session !== parent || parent.isDisposed || service !== sessionSubsessions(parent)) return [];
+			return [...(service?.focusRoster() ?? []), ...(service?.retainedRoster() ?? []), ...offlineLinks];
+		};
+
+		cleanup = () => {
+			if (cleaned) return;
+			if (!closed && this.#activeHubShell?.close === close) {
+				close();
+				return;
+			}
+			cleaned = true;
+			if (loadTimer !== undefined) {
+				clearTimeout(loadTimer);
+				loadTimer = undefined;
+			}
+			offSession?.();
+			offSession = undefined;
+			offTask?.();
+			offTask = undefined;
+			offHosted?.();
+			offHosted = undefined;
+			hub?.dispose();
+			if (runGeneration === this.#sessionObserverGeneration) {
+				this.#sessionObserverGeneration++;
+				if (this.#sessionObserverParent === parent) {
+					this.#sessionObserverActive = false;
+					this.#sessionObserverParent = undefined;
+					this.#sessionObserverCleanup = undefined;
+				}
+			}
+		};
+
+		close = (options?: { sync?: boolean }) => {
+			if (closed || cleaned || runGeneration !== this.#sessionObserverGeneration) return;
 			closed = true;
 			if (this.#activeHubShell?.close === close) this.#activeHubShell = undefined;
 			postmortemUnsub?.();
@@ -3742,22 +3808,26 @@ export class SelectorController {
 			try {
 				if (this.ctx.ui.shellActive) this.ctx.ui.exitShell(options);
 			} finally {
-				hub?.dispose();
-				hub = undefined;
-				offTask?.();
-				offHosted?.();
-				offTask = undefined;
-				offHosted = undefined;
+				cleanup();
 			}
 			this.ctx.mainRoot.focusComposer();
+			this.ctx.ui.requestRender();
 		};
-		const done = () => close();
 
-		const selector = new SessionObserverOverlayComponent(registry, done, [], {
+		const done = () => {
+			if (closed || cleaned || runGeneration !== this.#sessionObserverGeneration) return;
+			close();
+		};
+
+		selector = new SessionObserverOverlayComponent(registry, done, [], {
 			startOnRoster: true,
 			hosted,
+			hostedStatus: () => ({ loading: hostedLoading, error: hostedError }),
+			deferTranscriptLoad: true,
 			service,
 			requestRender: () => this.ctx.ui.requestRender(),
+			attachAgentDir: this.ctx.session.getSessionAgentDir(),
+			copyToClipboard: this.clipboard,
 			render: {
 				ui: this.ctx.ui,
 				cwd: () => this.ctx.sessionManager.getCwd(),
@@ -3782,9 +3852,16 @@ export class SelectorController {
 		});
 
 		const refresh = () => {
-			selector.refreshFromRegistry();
+			if (cleaned || runGeneration !== this.#sessionObserverGeneration) return;
+			selector?.refreshFromRegistry();
+			hub?.retryInitialTarget();
 			this.ctx.ui.requestRender();
 		};
+		if (typeof parent.subscribe === "function") {
+			offSession = parent.subscribe(event => {
+				if (event.type === "message_end") refresh();
+			});
+		}
 		offTask = registry.onChange(refresh);
 		offHosted = service?.onRosterChange(refresh);
 
@@ -3804,11 +3881,13 @@ export class SelectorController {
 				formatKey: key => this.ctx.keybindings.formatKeyHint(key),
 			},
 		);
+		this.#sessionObserverCleanup = cleanup;
 		const activeHub = hub;
 		this.ctx.mainRoot.setTransientListener(active => {
 			activeHub.setMainAttention(active);
 		});
-		const host: TuiShellHost = {
+		const host: TuiShellHost & { component: SessionHub } = {
+			component: activeHub,
 			view: (width, height) => activeHub.shellView(width, height),
 			handleInput: data => activeHub.handleInput(data),
 			handleMouse: (event, hit) => activeHub.handleShellMouse(event, hit),
@@ -3817,15 +3896,9 @@ export class SelectorController {
 		this.#activeHubShell = {
 			close,
 			open: (tab, targetId) => {
-				if (tab) {
-					activeHub.open(tab, targetId);
-				} else if (targetId) {
-					activeHub.open("Sessions", targetId);
-				} else if (activeHub.focus === "main") {
-					activeHub.enterSidebar();
-				} else {
-					close();
-				}
+				if (tab) activeHub.open(tab, targetId);
+				else if (targetId) activeHub.open("Sessions", targetId);
+				else if (activeHub.focus === "main") activeHub.enterSidebar();
 			},
 		};
 		postmortemUnsub = postmortem.register("agent-hub-shell", () => close({ sync: true }));
@@ -3836,6 +3909,33 @@ export class SelectorController {
 			throw error;
 		}
 		this.ctx.ui.requestRender();
+
+		const runLoad = async (): Promise<void> => {
+			loadTimer = undefined;
+			if (!stillCurrent()) return;
+			try {
+				if (service) {
+					await service.loadRetainedChildren();
+				} else {
+					const links = await resolveRetainedTranscriptLinks(parentEntries, agentDir);
+					if (!stillCurrent()) return;
+					offlineLinks = links;
+				}
+			} catch (error) {
+				if (stillCurrent()) {
+					hostedError =
+						error instanceof Error && error.message ? error.message : "Could not load retained sessions.";
+				}
+			}
+			if (!stillCurrent()) return;
+			hostedLoading = false;
+			selector?.refreshFromRegistry();
+			hub?.retryInitialTarget();
+			this.ctx.ui.requestRender();
+		};
+		loadTimer = setTimeout(() => {
+			void runLoad();
+		}, 0);
 	}
 
 	/** Restore the shell, drain pending main rows, and dispose hub state before shutdown. */

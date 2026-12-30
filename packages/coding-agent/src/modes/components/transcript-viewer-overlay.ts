@@ -57,6 +57,8 @@ export type TranscriptViewerOverlayOptions = {
 	maxExpandedLines?: number;
 	footerControls?: string;
 	getEntryText?: (entry: TranscriptViewerEntry, expanded: boolean) => string;
+	/** Empty-state line when the current source has no displayable entries yet. */
+	getEmptyText?: () => string;
 };
 
 type RenderedEntry = { lineStart: number; lineCount: number };
@@ -254,7 +256,7 @@ export class TranscriptViewerOverlay extends Container {
 		this.#viewportHeight = Math.max(5, available - Number(showRange));
 		this.#contentOrigin = header.length + 2;
 		const maxScroll = Math.max(0, this.#lines.length - this.#viewportHeight);
-		if (this.#followTailPending) {
+		if (this.#followTailPending || this.#followTailActive) {
 			this.#scrollOffset = maxScroll;
 			this.#followTailPending = false;
 		}
@@ -287,7 +289,7 @@ export class TranscriptViewerOverlay extends Container {
 		this.#viewportHeight = Math.max(1, viewportHeight);
 		this.#contentOrigin = Math.max(0, contentOrigin);
 		const maxScroll = Math.max(0, this.#lines.length - this.#viewportHeight);
-		if (this.#followTailPending) {
+		if (this.#followTailPending || this.#followTailActive) {
 			this.#scrollOffset = maxScroll;
 			this.#followTailPending = false;
 		}
@@ -516,7 +518,9 @@ export class TranscriptViewerOverlay extends Container {
 			// so PR2c can later separate virtual coordinates from materialized lines.
 			this.#renderedEntries.push({ lineStart: start, lineCount: entryLines.length });
 		}
-		this.#lines = lines.length ? lines : [theme.fg("dim", "No transcript entries yet.")];
+		this.#lines = lines.length
+			? lines
+			: [this.#options.getEmptyText?.() ?? theme.fg("dim", "No transcript entries yet.")];
 	}
 	#renderEntryLines(entry: TranscriptViewerEntry, contentWidth: number): string[] {
 		const selected = entry.id === this.selectedEntryId;

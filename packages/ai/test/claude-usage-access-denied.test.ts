@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -471,24 +472,296 @@ describe("Claude usage access denial", () => {
 		expect(requests.filter(name => name === "healthy")).toHaveLength(2);
 	});
 
-	it("keeps refusals in memory while the file is unusable and returns to it afterwards", async () => {
+	it("moves refusals kept in memory to the file once it is usable again", async () => {
 		const file = path.join(root, "refusals.db");
+		const first = { deniedAt: now, token: "a", direct: true };
+		const reopened = <T>(read: (refusals: UsageRefusalStore) => T): T => {
+			const refusals = new UsageRefusalStore(file, "broker");
+			try {
+				return read(refusals);
+			} finally {
+				refusals.close();
+			}
+		};
+		// Ended and replaced while the file is away, so the file must not win with its older copy.
+		reopened(refusals => {
+			refusals.record("ended", first);
+			refusals.record("replaced", first);
+		});
+		await fs.rename(file, `${file}.away`);
 		await fs.mkdir(file);
 		const refusals = new UsageRefusalStore(file, "broker");
 		try {
-			refusals.record("first", { deniedAt: now, token: "a" });
-			expect(refusals.get("first")).toMatchObject({ deniedAt: now, ended: false });
+			refusals.record("first", first);
+			refusals.record("closing", first);
+			refusals.end("ended", first);
+			refusals.record("replaced", { deniedAt: now + 1, token: "b" });
+			expect(refusals.get("first")).toMatchObject({ ...first, ended: false });
+
 			await fs.rmdir(file);
-			refusals.record("second", { deniedAt: now, token: "b" });
-			refusals.end("first", now);
-			refusals.record("first", { deniedAt: now, token: "a" });
-			expect(refusals.get("first")).toMatchObject({ ended: true });
-			const other = new UsageRefusalStore(file, "broker");
-			expect(other.get("second")).toMatchObject({ deniedAt: now, token: "b" });
-			other.close();
+			await fs.rename(`${file}.away`, file);
+			// A sibling learned of a later refusal meanwhile; the copy in memory must not replace it.
+			reopened(sibling => sibling.record("first", { deniedAt: now + 5, token: "c" }));
+			refusals.record("unrelated", first);
+			expect(refusals.get("closing")).toMatchObject(first);
+			reopened(other => {
+				expect(other.get("closing")).toMatchObject({ ...first, ended: false });
+				expect(other.get("ended")).toMatchObject({ ...first, ended: true });
+				expect(other.get("replaced")).toMatchObject({ deniedAt: now + 1, token: "b", ended: false });
+				expect(other.get("first")).toMatchObject({ deniedAt: now + 5, token: "c" });
+			});
 		} finally {
 			refusals.close();
 		}
+	});
+
+	it("still reads saved refusals while another process keeps the file locked for writing", async () => {
+		const file = path.join(root, "refusals.db");
+		const refusals = new UsageRefusalStore(file, "broker");
+		const other = new UsageRefusalStore(file, "broker");
+		refusals.record("saved", { deniedAt: now, token: "a" });
+		const writer = new Database(file);
+		try {
+			writer.run("BEGIN IMMEDIATE");
+			refusals.record("locked", { deniedAt: now, token: "b" });
+			const startedAt = performance.now();
+			expect(refusals.get("saved")).toMatchObject({ deniedAt: now, token: "a" });
+			expect(refusals.get("locked")).toMatchObject({ deniedAt: now, token: "b" });
+			expect(performance.now() - startedAt).toBeLessThan(500);
+			expect(other.get("locked")).toBeUndefined();
+
+			writer.run("ROLLBACK");
+			// Reading alone moves it to the file.
+			refusals.get("saved");
+			expect(other.get("locked")).toMatchObject({ deniedAt: now, token: "b" });
+		} finally {
+			writer.close();
+			other.close();
+			refusals.close();
+		}
+	});
+
+	it("saves refusals kept in memory when it closes after the file came back", async () => {
+		const file = path.join(root, "refusals.db");
+		await fs.mkdir(file);
+		const refusals = new UsageRefusalStore(file, "broker");
+		refusals.record("only", { deniedAt: now, token: "a" });
+		await fs.rmdir(file);
+		refusals.close();
+		const saved = new UsageRefusalStore(file, "broker");
+		expect(saved.get("only")).toMatchObject({ deniedAt: now, token: "a" });
+		saved.close();
+	});
+
+	it.each([
+		"scoped",
+		"aggregate",
+	] as const)("keeps a refusal when a broker without refusals sends a later %s report", async kind => {
+		await withBroker(async connect => {
+			const { client, remote, local } = await connect();
+			await checkAll(local);
+			const deniedAt = now;
+			expect(denial("lapsed", local)).toEqual({ deniedAt });
+
+			// Answered before the refusal, but dated by a profile lookup that finished after it.
+			const fetchedAt = now + 1_000;
+			now += 20_000;
+			const report = (name: string) => ({
+				provider: "anthropic" as const,
+				fetchedAt,
+				limits: [
+					{
+						id: "anthropic:5h",
+						label: "Claude 5 Hour",
+						scope: { provider: "anthropic" as const, windowId: "5h" },
+						amount: { usedFraction: 0.07, unit: "percent" as const },
+					},
+				],
+				metadata: { email: credential(name).email, orgId: `org-${name}` },
+			});
+			const reports = [report("lapsed"), report("healthy")];
+			// Claude can omit every identity field, and another provider's report is not affected.
+			const unowned = { ...report("lapsed"), metadata: {} };
+			const other = { ...unowned, provider: "openai-codex" as const };
+			const answer = vi
+				.spyOn(client, "fetchUsage")
+				.mockResolvedValue({ generatedAt: now, reports: [...reports, unowned, other] });
+			const read = () => local.fetchUsageReports(kind === "scoped" ? { provider: "anthropic" } : undefined);
+			expect((await read())?.map(entry => entry.metadata?.orgId ?? entry.provider)).toEqual([
+				"org-healthy",
+				"openai-codex",
+			]);
+			expect(await remote.getUsageReport("anthropic", credential("lapsed"))).toBeNull();
+			expect(await remote.getUsageReport("anthropic", credential("healthy"))).not.toBeNull();
+			expect(denial("lapsed", local)).toEqual({ deniedAt });
+			expect(local.getCachedUsageReport("anthropic", rowId("lapsed"))).toBeUndefined();
+			expect(local.getCachedUsageReport("anthropic", rowId("healthy"))).toBeDefined();
+
+			// The same report from a broker that sends refusals does prove the recovery.
+			now += 20_000;
+			answer.mockResolvedValue({ generatedAt: now, reports, denied: [] });
+			expect(await read()).toHaveLength(2);
+			expect(denial("lapsed", local)).toBeUndefined();
+		});
+	});
+
+	it("does not trust an earlier release that ended a refusal by a later-dated report", async () => {
+		await withBroker(async connect => {
+			const { client, remote, local } = await connect();
+			await checkAll(local);
+			const deniedAt = now;
+			now += 1_000;
+			respond.lapsed = () => usage(7);
+			await checkAll(local);
+			await remote.flushPresentationPersistence();
+			// What that release leaves behind: the later-dated report, and an ended row in a table without `proven_at`.
+			const file = path.join(root, "presentations-usage-refusals.db");
+			const earlier = new Database(file);
+			earlier.run("ALTER TABLE usage_refusals DROP COLUMN proven_at");
+			expect(earlier.query("SELECT denied_at, ended FROM usage_refusals").all()).toEqual([
+				{ denied_at: deniedAt, ended: 1 },
+			]);
+			expect(await fs.readFile(sidecar(), "utf8")).toContain(`"fetchedAt":${now}`);
+
+			const legacy = await client.fetchUsage(undefined, "anthropic");
+			const { denied: _denied, ...withoutDenied } = legacy;
+			const second = await connect();
+			const answer = vi.spyOn(second.client, "fetchUsage").mockResolvedValue(withoutDenied);
+			expect(denial("lapsed", second.local)).toEqual({ deniedAt });
+			expect(second.local.getCachedUsageReport("anthropic", rowId("lapsed"))).toBeUndefined();
+			const seen = await second.local.fetchUsageReports({ provider: "anthropic" });
+			expect(seen?.map(report => report.metadata?.orgId)).toEqual(["org-healthy"]);
+			expect(denial("lapsed", second.local)).toEqual({ deniedAt });
+
+			// A broker that sends refusals verifies the recovery, and that survives a restart.
+			now += 20_000;
+			answer.mockResolvedValue({ ...legacy, denied: [] });
+			expect(await second.local.fetchUsageReports({ provider: "anthropic" })).toHaveLength(2);
+			await second.remote.flushPresentationPersistence();
+			const third = await connect();
+			expect(denial("lapsed", third.local)).toBeUndefined();
+			expect(third.local.getCachedUsageReport("anthropic", rowId("lapsed"))).toBeDefined();
+
+			// The earlier release writes a new refusal to the same row and ends it: the old proof does not carry over.
+			const store = new UsageRefusalStore(file, "probe");
+			store.end("row", { deniedAt, token: "a" });
+			expect(store.get("row")).toMatchObject({ ended: true });
+			earlier.run("UPDATE usage_refusals SET denied_at = ?, ended = 1 WHERE key = 'row'", [deniedAt + 1]);
+			expect(store.get("row")).toMatchObject({ deniedAt: deniedAt + 1, ended: false });
+			store.close();
+			earlier.close();
+		});
+	});
+
+	it.each([
+		"scoped",
+		"aggregate",
+	])("filters a cached %s response from an older broker after a refusal", async route => {
+		await withBroker(async connect => {
+			const { client, remote, local } = await connect();
+			respond.lapsed = () => usage(7);
+			const { reports } = await client.fetchUsage(undefined, "anthropic");
+			const unowned = { ...reports[0]!, metadata: {} };
+			const answer = vi
+				.spyOn(client, "fetchUsage")
+				.mockResolvedValue({ generatedAt: now, reports: [...reports, unowned] });
+			const read = () =>
+				route === "scoped" ? remote.fetchUsageReportsForProvider("anthropic") : remote.fetchUsageReports();
+			expect(await read()).toHaveLength(3);
+
+			now += 1_000;
+			respond.lapsed = () => status(403);
+			await checkAll(local);
+			expect(denial("lapsed", local)).toEqual({ deniedAt: now });
+			expect((await read())?.map(entry => entry.metadata?.orgId)).toEqual(["org-healthy"]);
+			expect(answer).toHaveBeenCalledTimes(1);
+		});
+	});
+
+	it.each([
+		["without its report", false],
+		["with its report", true],
+	])("does not restore an earlier release's report after a crash between a recovery %s and its save", async (_label, reported) => {
+		await withBroker(async connect => {
+			const { client, remote, local } = await connect();
+			// Only a refusal the broker reported can end without a report.
+			if (reported) await checkAll(local);
+			else {
+				await checkAll(storage);
+				await local.fetchUsageReports({ provider: "anthropic" });
+			}
+			const deniedAt = now;
+			expect(denial("lapsed", local)).toEqual({ deniedAt });
+			now += 1_000;
+			respond.lapsed = () => usage(7);
+			await checkAll(local);
+			await remote.flushPresentationPersistence();
+			const earlier = new Database(path.join(root, "presentations-usage-refusals.db"));
+			earlier.run("ALTER TABLE usage_refusals DROP COLUMN proven_at");
+			earlier.close();
+			const saved = JSON.parse(await fs.readFile(sidecar(), "utf8"));
+			for (const records of Object.values<Record<string, { usage?: { acceptedAfterRefusal?: number } }>>(
+				saved.authorities,
+			))
+				for (const record of Object.values(records)) delete record.usage?.acceptedAfterRefusal;
+			const stale = JSON.stringify(saved);
+			await fs.writeFile(sidecar(), stale);
+
+			const second = await connect();
+			expect(denial("lapsed", second.local)).toEqual({ deniedAt });
+			now += 20_000;
+			const answer = await client.fetchUsage(undefined, "anthropic");
+			vi.spyOn(second.client, "fetchUsage").mockResolvedValue({
+				generatedAt: now,
+				reports: reported ? answer.reports : [],
+				denied: [],
+			});
+			await second.local.fetchUsageReports({ provider: "anthropic" });
+			expect(denial("lapsed", second.local)).toBeUndefined();
+			await second.remote.flushPresentationPersistence();
+
+			// The process died after the end was committed and before the sidecar was replaced.
+			await fs.writeFile(sidecar(), stale);
+			const third = await connect();
+			expect(denial("lapsed", third.local)).toBeUndefined();
+			expect(third.local.getCachedUsageReport("anthropic", rowId("lapsed"))).toBeUndefined();
+			expect(third.local.getCachedUsageReport("anthropic", rowId("healthy"))).toBeDefined();
+		});
+	});
+
+	it("sees an end written by a client that had to add the column first", () => {
+		const file = path.join(root, "refusals.db");
+		const refusal = { deniedAt: now, token: "a", direct: true };
+		const first = new UsageRefusalStore(file, "broker");
+		first.record("k", refusal);
+		first.close();
+		const earlier = new Database(file);
+		earlier.run("ALTER TABLE usage_refusals DROP COLUMN proven_at");
+		earlier.close();
+		const reader = new UsageRefusalStore(file, "broker");
+		const writer = new UsageRefusalStore(file, "broker");
+		try {
+			expect(reader.get("k")).toMatchObject({ ended: false });
+			writer.end("k", refusal);
+			expect(reader.get("k")).toMatchObject({ ended: true });
+			reader.record("k", { ...refusal, deniedAt: now + 1 });
+			expect(writer.get("k")).toMatchObject({ deniedAt: now + 1, ended: false });
+		} finally {
+			reader.close();
+			writer.close();
+		}
+	});
+
+	it("ends a refusal by a successful check while the broker sends no refusals", async () => {
+		await withBroker(async connect => {
+			const { local } = await connect();
+			await checkAll(local);
+			expect(denial("lapsed", local)).toBeDefined();
+			now += 1_000;
+			respond.lapsed = () => usage(7);
+			await checkAll(local);
+			expect(denial("lapsed", local)).toBeUndefined();
+		});
 	});
 
 	it("remembers a broker's refusal for as long as an older local report can be shown", async () => {
