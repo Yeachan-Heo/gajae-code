@@ -66,6 +66,7 @@ import {
 	BROKER_RUNTIME_ABORT_CAPABILITY_FIELD,
 	hasBrokerRuntimeAbortCapability,
 } from "../src/sdk/host/control/runtime-gate";
+import { TERMINAL_ABORT_EXPECTED_RUN_TOKEN_CAPABILITY } from "../src/sdk/protocol/terminal-abort-contract";
 import { resolveManagedScope } from "../src/sdk/session-readonly/scope";
 import { prepareManagedSessionScopeForWrite } from "../src/session/internal/managed-session-scope";
 import { SessionManager } from "../src/session/session-manager";
@@ -5350,6 +5351,7 @@ describe("SDK broker identity and discovery", () => {
 		const broker = new Broker({ agentDir: dir });
 		const requests: Array<Record<string, unknown>> = [];
 		let fenceOnNextOpen = false;
+		let hostCapabilities: string[] = [];
 		const server = Bun.serve({
 			hostname: "127.0.0.1",
 			port: 0,
@@ -5363,7 +5365,7 @@ describe("SDK broker identity and discovery", () => {
 						fenceOnNextOpen = false;
 						setPublicationObservationForTest(broker, "absent");
 					}
-					ws.send(JSON.stringify({ type: "hello" }));
+					ws.send(JSON.stringify({ type: "hello", capabilities: hostCapabilities }));
 				},
 				message(ws, message) {
 					const frame = JSON.parse(String(message)) as Record<string, unknown>;
@@ -5537,6 +5539,56 @@ describe("SDK broker identity and discovery", () => {
 			expect(listed).toMatchObject({ ok: true, result: { sessions: [{ sessionId }] } });
 			expect(JSON.stringify(listed)).not.toContain(directRow.abortCapability!);
 
+			// A still-running base-version host does not advertise token-bound terminal
+			// abort support, so the Broker refuses the new field instead of forwarding it.
+			const beforeUnsupported = requests.length;
+			expect(
+				await broker.handleRequest(
+					"session.control",
+					{
+						sessionId,
+						operation: "turn.abort",
+						input: {
+							mode: "terminal",
+							operator: true,
+							expectedSdkRunToken: "command-late:turn-late",
+						},
+						confirm: true,
+					},
+					"unsupported-token-abort-key",
+				),
+			).toEqual({
+				ok: false,
+				error: {
+					code: "operator_control_unsupported",
+					message: "session host does not support token-bound terminal abort",
+				},
+			});
+			expect(requests).toHaveLength(beforeUnsupported);
+
+			hostCapabilities = [TERMINAL_ABORT_EXPECTED_RUN_TOKEN_CAPABILITY];
+			expect(
+				await broker.handleRequest(
+					"session.control",
+					{
+						sessionId,
+						operation: "turn.abort",
+						input: {
+							mode: "terminal",
+							operator: true,
+							expectedSdkRunToken: "command-late:turn-late",
+						},
+						confirm: true,
+					},
+					"supported-token-abort-key",
+				),
+			).toMatchObject({ ok: true, result: { turn: "stopped" } });
+			expect(requests).toHaveLength(beforeUnsupported + 1);
+			expect(requests.at(-1)).toMatchObject({
+				input: { expectedSdkRunToken: "command-late:turn-late" },
+			});
+			hostCapabilities = [];
+
 			// A host that published neither marker (a gjc predating the operator route)
 			// is refused before the endpoint is opened, with a code distinct from a
 			// stale endpoint because retrying cannot succeed.
@@ -5573,7 +5625,7 @@ describe("SDK broker identity and discovery", () => {
 					message: "session host does not publish operator control authority",
 				},
 			});
-			expect(requests).toHaveLength(2);
+			expect(requests).toHaveLength(beforeUnsupported + 1);
 
 			await broker.index.append({
 				type: "host_registered",
@@ -5600,7 +5652,7 @@ describe("SDK broker identity and discovery", () => {
 				ok: false,
 				error: { code: "unavailable", message: "broker publication is unavailable" },
 			});
-			expect(requests).toHaveLength(2);
+			expect(requests).toHaveLength(beforeUnsupported + 1);
 		} finally {
 			setPublicationObservationForTest(broker, undefined);
 			server.stop(true);

@@ -43,6 +43,7 @@ for (const notifications of [false, true]) {
 			const failures: unknown[] = [];
 			let client: SdkClient | undefined;
 			let operator: SdkClient | undefined;
+			let responder: SdkClient | undefined;
 			let emitter: WorkflowGateEmitter | undefined;
 			let stopObserving: (() => void) | undefined;
 			try {
@@ -150,6 +151,13 @@ for (const notifications of [false, true]) {
 				operator = await SdkClient.connect(discovery.url, discovery.token, {
 					timeoutMs: 3_000,
 					reconnectAttempts: 0,
+				});
+				// Keep a remote gate answer channel online while the submitting client
+				// disconnects, so the pending question survives until the terminal abort.
+				responder = await SdkClient.connect(endpoint.url, endpoint.token, {
+					timeoutMs: 3_000,
+					reconnectAttempts: 0,
+					capabilities: ["gate_responder_v1"],
 				});
 				// Endpoint publication can precede the durable broker registration.
 				await waitFor(async () => {
@@ -293,6 +301,7 @@ for (const notifications of [false, true]) {
 					() => stopObserving?.(),
 					() => client?.close(),
 					() => operator?.close(),
+					() => responder?.close(),
 					() => vi.restoreAllMocks(),
 					() => (cleanup ? cleanupFixtureRoot(cleanup) : fs.rm(root, { recursive: true, force: true })),
 					() => resetSettingsForTest(),

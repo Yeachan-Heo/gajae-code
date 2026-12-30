@@ -44,6 +44,9 @@
   <a href="#文档">文档</a>
 </p>
 
+> **Gajae-Code 与 [gajae-way](https://github.com/Yeachan-Heo/gajae-way) 搭配使用。**
+> gajae-way 让编码代理进驻团队的 Slack、Discord 或 Telegram，并且可以用 `gjc` 作为引擎。终端里用 `gjc`，团队聊天里用 gajae-way。
+
 **可先澄清需求、制定并审批计划，再按证据执行 — 代理的提问可在终端、手机或你自己的 bot 上回复。**
 
 Gajae-Code（`gjc`）是一个外置编码代理 harness，可在任意仓库或 worktree 中运行。使用支持的订阅登录时，费用按对应服务的订阅及限额计算；选择按量计费的 API 提供商时，仍会产生相应费用。不用守在终端前。

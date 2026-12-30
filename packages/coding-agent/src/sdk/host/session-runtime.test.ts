@@ -16034,6 +16034,202 @@ test("SDK-only host cancels only the aborting requester's preflight while anothe
 	}
 });
 
+test("SDK-only host leaves a successor turn running when expectedSdkRunToken is stale", async () => {
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-expected-abort-token-"));
+	let seamAborts = 0;
+	const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<void> | void>();
+	const api = {
+		on(event: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<void> | void) {
+			handlers.set(event, handler);
+		},
+		sendUserMessage: async () => {},
+	} as unknown as ExtensionAPI;
+	const transport = memoryTransport();
+	const reconciliationStore = createReconciliationStore({
+		sessionFile: path.join(cwd, "session.json"),
+		sessionId: transport.sessionId,
+	});
+	createTestRuntimeExtension(api, {
+		agentDir: cwd,
+		createTransport: async () => transport,
+		terminalAbortSeams: {
+			getReconciliationStore: () => reconciliationStore,
+			getTerminalTurnEpoch: () => 7,
+			getActivePromptHandle: () => "successor-handle",
+			getActiveSdkRunToken: () => "command-successor:turn-successor",
+			cancelPendingPreflightForTerminalAbort: () => {},
+			abortPromptAndWaitWithTerminal: async () => {
+				seamAborts++;
+				return { status: "settled", terminalScope: {} };
+			},
+		},
+	});
+	const ctx = extensionContext(transport.sessionId, cwd);
+	try {
+		await handlers.get("session_start")?.({}, ctx);
+		const waitResponse = async (id: string) => {
+			const deadline = Date.now() + 15_000;
+			while (!transport.sent.some(frame => frame.id === id && frame.type === "control_response")) {
+				if (Date.now() > deadline) throw new Error(`Timed out waiting for ${id}`);
+				await Bun.sleep(20);
+			}
+			return transport.sent.find(frame => frame.id === id && frame.type === "control_response");
+		};
+		transport.feed("conn-a", {
+			type: "control_request",
+			id: "stale-token-abort",
+			operation: "turn.abort",
+			input: {
+				mode: "terminal",
+				expectedSdkRunToken: "command-original:turn-original",
+			},
+			idempotencyKey: "stale-token-abort-key",
+		} as SdkFrame);
+		expect(await waitResponse("stale-token-abort")).toMatchObject({
+			ok: true,
+			result: expect.objectContaining({ turn: "no_active_turn" }),
+		});
+		expect(seamAborts).toBe(0);
+	} finally {
+		await handlers.get("session_shutdown")?.({}, ctx);
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
+test("SDK-only host conflicts changed expectedSdkRunToken on durable terminal-abort replay after restart", async () => {
+	const cwd = await mkdtemp(path.join(os.tmpdir(), "gjc-expected-abort-token-restart-"));
+	const waitResponse = async (sent: SdkFrame[], id: string) => {
+		const deadline = Date.now() + 15_000;
+		while (!sent.some(frame => frame.id === id && frame.type === "control_response")) {
+			if (Date.now() > deadline) throw new Error(`Timed out waiting for ${id}`);
+			await Bun.sleep(20);
+		}
+		return sent.find(frame => frame.id === id && frame.type === "control_response");
+	};
+	const makeApi = () => {
+		const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<void> | void>();
+		const api = {
+			on(event: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<void> | void) {
+				handlers.set(event, handler);
+			},
+			sendUserMessage: async () => {},
+		} as unknown as ExtensionAPI;
+		return { handlers, api };
+	};
+	const transportA = memoryTransport();
+	const sessionId = transportA.sessionId;
+	const sessionFile = path.join(cwd, "session.json");
+	const storeA = createReconciliationStore({ sessionFile, sessionId });
+	const hostA = makeApi();
+	createTestRuntimeExtension(hostA.api, {
+		agentDir: cwd,
+		createTransport: async () => transportA,
+		terminalAbortSeams: {
+			getReconciliationStore: () => storeA,
+			getTerminalTurnEpoch: () => 7,
+			getActivePromptHandle: () => undefined,
+			getActiveSdkRunToken: () => "command-original:turn-original",
+			cancelPendingPreflightForTerminalAbort: () => {},
+			abortPromptAndWaitWithTerminal: async () => ({ status: "settled", terminalScope: {} }),
+		},
+	});
+	const ctx = extensionContext(sessionId, cwd);
+	try {
+		await hostA.handlers.get("session_start")?.({}, ctx);
+		transportA.feed("conn-a", {
+			type: "control_request",
+			id: "restart-token-abort-1",
+			operation: "turn.abort",
+			input: { mode: "terminal", expectedSdkRunToken: "command-original:turn-original" },
+			idempotencyKey: "restart-token-key",
+		} as SdkFrame);
+		expect(await waitResponse(transportA.sent, "restart-token-abort-1")).toMatchObject({
+			ok: true,
+			result: expect.objectContaining({ turn: "no_active_turn" }),
+		});
+		await hostA.handlers.get("session_shutdown")?.({}, ctx);
+
+		let seamAborts = 0;
+		const storeB = createReconciliationStore({ sessionFile, sessionId });
+		const transportB = memoryTransport();
+		const hostB = makeApi();
+		createTestRuntimeExtension(hostB.api, {
+			agentDir: cwd,
+			createTransport: async () => transportB,
+			terminalAbortSeams: {
+				getReconciliationStore: () => storeB,
+				getTerminalTurnEpoch: () => 7,
+				getActivePromptHandle: () => "successor-handle",
+				getActiveSdkRunToken: () => "command-successor:turn-successor",
+				cancelPendingPreflightForTerminalAbort: () => {},
+				abortPromptAndWaitWithTerminal: async () => {
+					seamAborts++;
+					return { status: "settled", terminalScope: {} };
+				},
+			},
+		});
+		await hostB.handlers.get("session_start")?.({}, ctx);
+		transportB.feed("conn-b", {
+			type: "control_request",
+			id: "restart-token-abort-2",
+			operation: "turn.abort",
+			input: { mode: "terminal", expectedSdkRunToken: "command-successor:turn-successor" },
+			idempotencyKey: "restart-token-key",
+		} as SdkFrame);
+		expect(await waitResponse(transportB.sent, "restart-token-abort-2")).toMatchObject({
+			ok: false,
+			error: expect.objectContaining({ code: "idempotency_conflict" }),
+		});
+		expect(seamAborts).toBe(0);
+		const legacyKey = "legacy-token-key";
+		const legacyInputHash = createHash("sha256")
+			.update(JSON.stringify({ mode: "terminal", scope: "turn" }))
+			.digest("hex");
+		await storeB.transactTerminalState(state => ({
+			scopes: [
+				{
+					selection: "turn",
+					idempotencyKeyHash: createHash("sha256").update(legacyKey).digest("hex"),
+					idempotencyInputHash: legacyInputHash,
+					turnDisposition: "no_effect",
+					terminalPublished: false,
+					ownedWorkDisposition: "not_requested",
+					automaticDeliveryDisposition: "none",
+					resumeOnOwnedCompletion: false,
+					turnContinuationFence: {
+						state: "retained",
+						abortedAttemptEpoch: 0,
+						blockedContinuationIds: [],
+						predecessorTombstones: [],
+						ownedCompletionPolicy: "disabled",
+					},
+					responseState: "sent",
+					responsePayloadHash: legacyInputHash,
+					acceptedAt: Date.now(),
+					terminalAt: Date.now(),
+				},
+				...state.scopes,
+			],
+			keys: state.keys,
+		}));
+		transportB.feed("conn-b", {
+			type: "control_request",
+			id: "legacy-token-abort",
+			operation: "turn.abort",
+			input: { mode: "terminal", expectedSdkRunToken: "command-successor:turn-successor" },
+			idempotencyKey: legacyKey,
+		} as SdkFrame);
+		expect(await waitResponse(transportB.sent, "legacy-token-abort")).toMatchObject({
+			ok: false,
+			error: expect.objectContaining({ code: "idempotency_conflict" }),
+		});
+		expect(seamAborts).toBe(0);
+		await hostB.handlers.get("session_shutdown")?.({}, ctx);
+	} finally {
+		await rm(cwd, { recursive: true, force: true });
+	}
+});
+
 test("SDK-only host keeps pending preflights on a stale conditional abort in the early no-active path", async () => {
 	// Review thread P2: a stale conditional abort must return a definitive
 	// no_active_turn without cancelling a separate pending prompt preflight.
