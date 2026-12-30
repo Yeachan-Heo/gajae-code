@@ -2015,12 +2015,18 @@ export class Editor implements Component, Focusable {
 	setText(text: string): void {
 		this.#historyIndex = -1; // Exit history browsing mode
 		this.#resetKillSequence();
+		const wasAutocompleting = this.isShowingAutocomplete();
+		this.#cancelAutocomplete();
 		this.#setTextInternal(text);
+		if (wasAutocompleting) this.onAutocompleteUpdate?.();
 	}
 
 	/** Reset the input buffer and paste state without invoking submission handlers. */
 	clear(): void {
+		const wasAutocompleting = this.isShowingAutocomplete();
+		this.#cancelAutocomplete();
 		this.#resetInputState();
+		if (wasAutocompleting) this.onAutocompleteUpdate?.();
 		if (this.onChange) this.onChange("");
 	}
 

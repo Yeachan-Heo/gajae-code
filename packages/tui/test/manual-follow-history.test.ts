@@ -1,5 +1,12 @@
 import { describe, expect, it } from "bun:test";
-import { Container, Text, TUI, type ViewportAnchorRender, type ViewportAnchorSource } from "@gajae-code/tui";
+import {
+	Container,
+	setKittyProtocolActive,
+	Text,
+	TUI,
+	type ViewportAnchorRender,
+	type ViewportAnchorSource,
+} from "@gajae-code/tui";
 import { VirtualTerminal, visible } from "./virtual-terminal";
 
 class OutputCard extends Text {
@@ -1184,6 +1191,59 @@ describe("host paging and initial paint regressions", () => {
 		}
 	});
 
+	it("notifies queued-input listeners for host-paged typing while Ctrl+C still dispatches immediately", async () => {
+		const term = new VirtualTerminal(48, 12, { isProcessTerminal: true });
+		const page = Promise.withResolvers<number | undefined>();
+		const offsets: number[] = [];
+		const queued: string[] = [];
+		const received: string[] = [];
+		const tui = new TUI(term, undefined, {
+			scrollHistory: async offset => {
+				offsets.push(offset);
+				if (offsets.length === 1) return page.promise;
+				return offset;
+			},
+		});
+		const body = new Container();
+		body.addChild(new Text(rows("row", 60).join("\n"), 0, 0));
+		const footer = Object.assign(new Text("status\neditor", 0, 0), {
+			handleInput(data: string) {
+				received.push(data);
+			},
+		});
+		tui.addChild(body);
+		tui.addChild(footer);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportAnchorComponent(body);
+		tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+		tui.setFocus(footer);
+		const unsubscribe = tui.addQueuedInputListener(data => queued.push(data));
+		try {
+			tui.start();
+			await term.waitForRender();
+			expect(tui.scrollViewportPages(-1)).toBe(true);
+			expect(offsets).toEqual([9]);
+
+			term.sendInput("x");
+			expect(queued).toEqual(["x"]);
+			expect(received).toEqual([]);
+			expect(offsets).toEqual([9]);
+
+			term.sendInput("\x03");
+			expect(queued).toEqual(["x"]);
+			expect(received).toEqual(["\x03"]);
+
+			page.resolve(0);
+			await Bun.sleep(0);
+			expect(offsets).toEqual([9]);
+			expect(received).toEqual(["\x03"]);
+		} finally {
+			unsubscribe();
+			page.resolve(0);
+			if (tui.isRunning) tui.stop();
+		}
+	});
+
 	it.each([
 		"acknowledged",
 		"failed",
@@ -1528,4 +1588,60 @@ describe("host paging and initial paint regressions", () => {
 				tui.stop();
 			}
 		});
+});
+
+describe("Ctrl+C input routing while host history is paged", () => {
+	it("delivers Kitty press/repeat to listeners and filters release while host paging is in flight", async () => {
+		const term = new VirtualTerminal(48, 12, { isProcessTerminal: true });
+		const page = Promise.withResolvers<number>();
+		const offsets: number[] = [];
+		const seen: string[] = [];
+		const received: string[] = [];
+		const tui = new TUI(term, undefined, {
+			scrollHistory: async offset => {
+				offsets.push(offset);
+				return offsets.length === 1 ? page.promise : offset;
+			},
+		});
+		const body = new Container();
+		body.addChild(new Text(rows("row", 60).join("\n"), 0, 0));
+		const footer = Object.assign(new Text("status\neditor", 0, 0), {
+			handleInput(data: string) {
+				received.push(data);
+			},
+		});
+		tui.addChild(body);
+		tui.addChild(footer);
+		tui.setBottomPinnedComponent(footer);
+		tui.setViewportAnchorComponent(body);
+		tui.setViewportOutputSource({ identity: "chat", revision: 1n });
+		tui.setFocus(footer);
+		const press = "\x1b[99;5u";
+		const repeat = "\x1b[99;5:2u";
+		const release = "\x1b[99;5:3u";
+		tui.addInputListener(data => {
+			seen.push(data);
+			if (data === press || data === repeat) return { consume: true };
+			return undefined;
+		});
+		setKittyProtocolActive(true);
+		try {
+			tui.start();
+			await term.waitForRender();
+			expect(tui.scrollViewportPages(-1)).toBe(true);
+			expect(tui.manualViewportActive).toBe(true);
+			term.sendInput(press);
+			term.sendInput(repeat);
+			term.sendInput(release);
+			expect(seen).toEqual([press, repeat, release]);
+			expect(received).toEqual([]);
+			page.resolve(9);
+			await Bun.sleep(0);
+			await term.flush();
+		} finally {
+			setKittyProtocolActive(false);
+			page.resolve(9);
+			tui.stop();
+		}
+	});
 });
