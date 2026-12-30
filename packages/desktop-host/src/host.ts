@@ -1,5 +1,5 @@
 import * as crypto from "node:crypto";
-import type * as nodeFs from "node:fs";
+import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -2353,11 +2353,20 @@ export class DesktopHost {
 	 * unlinking whatever now sits at that name. The trusted expected session id is required;
 	 * callers that lack it must preserve the transcript instead of asking the SDK to unlink it.
 	 */
-	async #deleteTranscript(file: string, scope: SessionScope | undefined, expectedSessionId: string): Promise<void> {
+	async #deleteTranscript(
+		file: string,
+		scope: SessionScope | undefined,
+		expectedSessionId: string,
+		fingerprint?: string,
+	): Promise<void> {
 		if (!expectedSessionId) throw new Error("Missing transcript identity for deletion");
-		await deleteEmbeddedSession(this.#sessionPath(file, scope), {
+		const pathname = this.#sessionPath(file, scope);
+		const expectedIdentity =
+			fingerprint === undefined ? undefined : await this.#deletionIdentity(pathname, fingerprint);
+		await deleteEmbeddedSession(pathname, {
 			...deleteOptions(scope),
 			expectedSessionId,
+			expectedIdentity,
 		});
 	}
 	/** A catalog row whose transcript was removed by another surface. */
@@ -2418,6 +2427,30 @@ export class DesktopHost {
 	}
 	#transcriptIdentity(metadata: SavedSession): string | undefined {
 		return metadata.sessionId ?? (metadata.managed ? metadata.id : undefined);
+	}
+	/** Bind the saved intent to the bytes the SDK will verify under the deletion claim. */
+	async #deletionIdentity(pathname: string, fingerprint: string) {
+		const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = nodeFs.constants;
+		const file = await fs.open(pathname, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+		try {
+			const stat = await file.stat();
+			if (!stat.isFile() || this.#statFingerprint(stat) !== fingerprint)
+				throw new Error("Transcript changed since deletion was requested");
+			const { dev, ino, nlink, mtimeNs } = await file.stat({ bigint: true });
+			const hash = new Bun.CryptoHasher("sha256");
+			const buffer = Buffer.allocUnsafe(64 * 1024);
+			for (let remaining = stat.size; remaining > 0; ) {
+				const { bytesRead } = await file.read(buffer, 0, Math.min(remaining, buffer.length));
+				if (!bytesRead) throw new Error("Transcript changed since deletion was requested");
+				hash.update(buffer.subarray(0, bytesRead));
+				remaining -= bytesRead;
+			}
+			if (this.#statFingerprint(await file.stat()) !== fingerprint)
+				throw new Error("Transcript changed since deletion was requested");
+			return { dev, ino, nlink, mtimeNs, size: stat.size, sha256: hash.digest("hex") };
+		} finally {
+			await file.close();
+		}
 	}
 	#statFingerprint(stat: nodeFs.Stats): string {
 		return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
@@ -2585,7 +2618,12 @@ export class DesktopHost {
 				// managed transcript still asks the SDK to confirm cleanup, including resuming an
 				// approved deletion recorded before an interruption.
 				if (currentFingerprint !== undefined) {
-					await this.#deleteTranscript(deletion.file, deletion.scope, expectedSessionId);
+					await this.#deleteTranscript(
+						deletion.file,
+						deletion.scope,
+						expectedSessionId,
+						deletion.transcriptFingerprint,
+					);
 				} else if (deletion.scope === "managed") {
 					await resumeMissingManagedSessionDeletion(
 						this.#sessionPath(deletion.file, deletion.scope),
@@ -2706,7 +2744,12 @@ export class DesktopHost {
 						expectedSessionId,
 					);
 				} else {
-					await this.#deleteTranscript(deletion.file, deletion.scope, expectedSessionId);
+					await this.#deleteTranscript(
+						deletion.file,
+						deletion.scope,
+						expectedSessionId,
+						deletion.transcriptFingerprint,
+					);
 				}
 			}
 		} catch (error) {

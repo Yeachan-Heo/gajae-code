@@ -1892,6 +1892,104 @@ test("a same-ID hard-link refusal preserves the catalog row and delivery receipt
 	expect(saved.pendingDeletes?.map(deletion => deletion.id)).toEqual([sessionId]);
 });
 
+test("an explicit desktop deletion refuses a same-ID append made after the host freshness check", async () => {
+	const h = await controlledFixture();
+	const sessionId = h.session.id;
+	await h.call("prompt", { sessionId, text: "app turn" });
+	const sdkId = h.sdk().sessionId;
+	const managedFile = h.sdk().sessionFile!;
+	const transcript = await Bun.file(managedFile).text();
+	await h.call("session.release", { sessionId });
+	await h.close();
+
+	// Move the row to the explicit desktop store so deletion takes the exact-delete path.
+	const privateRoot = path.join(h.dataDir, "sessions");
+	const privateDir = path.join(privateRoot, h.project.id);
+	await fs.mkdir(privateDir, { recursive: true });
+	const file = path.join(privateDir, "private-session.jsonl");
+	await Bun.write(file, transcript);
+	await fs.rm(managedFile);
+	const catalogPath = path.join(h.dataDir, "catalog.json");
+	const catalog = (await Bun.file(catalogPath).json()) as {
+		sessions: Array<{ id: string; file?: string; scope?: string; sessionId?: string }>;
+	};
+	const row = catalog.sessions.find(item => item.id === sessionId)!;
+	row.file = path.relative(privateRoot, file);
+	row.scope = "desktop";
+	row.sessionId = sdkId;
+	await Bun.write(catalogPath, JSON.stringify(catalog));
+	const artifacts = file.slice(0, -6);
+	await Bun.write(path.join(artifacts, "keep.txt"), "owned artifact");
+	const identitySize = (await fs.stat(file)).size;
+	const identitySha256 = crypto
+		.createHash("sha256")
+		.update(await Bun.file(file).bytes())
+		.digest("hex");
+	await h.restart();
+
+	const original = SessionManager.deleteExplicitCandidate.bind(SessionManager);
+	const calls: Array<Parameters<typeof original>> = [];
+	const spy = vi.spyOn(SessionManager, "deleteExplicitCandidate").mockImplementation(async (...args) => {
+		calls.push(args);
+		// The host has already checked the saved fingerprint and captured the identity the SDK
+		// verifies under its claim. This writer appends to the same transcript before that claim.
+		const terminal = h.track(await SessionManager.open(file, SessionManager.explicitDestination(privateDir)));
+		terminal.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "appended after the host freshness check" }],
+			timestamp: Date.now(),
+		});
+		await terminal.ensureOnDisk();
+		await terminal.flush();
+		expect(await terminal.closeStrict()).toMatchObject({ kind: "closed" });
+		return original(...args);
+	});
+	try {
+		await expect(h.call("session.delete", { sessionId })).rejects.toThrow(/transcript changed/i);
+	} finally {
+		spy.mockRestore();
+	}
+	expect(calls).toHaveLength(1);
+	const forwarded = calls[0]!;
+	// The host and SDK forward the whole call, including the captured transcript identity.
+	expect(forwarded).toHaveLength(4);
+	expect(forwarded.slice(0, 3)).toEqual([file, { surface: "app" }, sdkId]);
+	const expectedIdentity = forwarded[3];
+	if (!expectedIdentity) throw new Error("Expected deletion identity forwarded to the SDK");
+	expect(expectedIdentity.size).toBe(identitySize);
+	expect(expectedIdentity.sha256).toBe(identitySha256);
+	const appendedBytes = await Bun.file(file).text();
+	expect(appendedBytes).toContain("appended after the host freshness check");
+	expect(JSON.parse(appendedBytes.slice(0, appendedBytes.indexOf("\n"))).id).toBe(sdkId);
+	expect((await fs.stat(file)).size).toBeGreaterThan(identitySize);
+	expect(await Bun.file(path.join(artifacts, "keep.txt")).text()).toBe("owned artifact");
+	expect((await fs.stat(artifacts)).isDirectory()).toBe(true);
+	expect(h.snapshot().sessions.some(session => session.id === sessionId)).toBe(true);
+	const pending = (await Bun.file(catalogPath).json()) as {
+		sessions: Array<{ id: string }>;
+		pendingDeletes?: Array<{ id: string }>;
+	};
+	expect(pending.sessions.some(item => item.id === sessionId)).toBe(true);
+	expect(pending.pendingDeletes?.map(deletion => deletion.id)).toEqual([sessionId]);
+
+	const replay = vi.spyOn(SessionManager, "deleteExplicitCandidate");
+	try {
+		await h.restart();
+		expect(replay).not.toHaveBeenCalled();
+	} finally {
+		replay.mockRestore();
+	}
+	expect(await Bun.file(file).text()).toBe(appendedBytes);
+	expect(await Bun.file(path.join(artifacts, "keep.txt")).text()).toBe("owned artifact");
+	expect((await fs.stat(artifacts)).isDirectory()).toBe(true);
+	const saved = (await Bun.file(catalogPath).json()) as {
+		sessions: Array<{ id: string }>;
+		pendingDeletes?: Array<{ id: string }>;
+	};
+	expect(saved.sessions.some(item => item.id === sessionId)).toBe(true);
+	expect(saved.pendingDeletes ?? []).toEqual([]);
+});
+
 test("read-only deletion persists its intent before unlinking and keeps the row on failure", async () => {
 	const h = await controlledFixture();
 	const sessionId = h.session.id;
