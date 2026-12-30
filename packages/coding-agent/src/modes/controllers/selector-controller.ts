@@ -219,6 +219,7 @@ import { ToolExecutionComponent } from "../components/tool-execution";
 import type { StatusLineSettings } from "../components/tool-status-header";
 import { TranscriptViewerOverlay, transcriptViewerEntries } from "../components/transcript-viewer-overlay";
 import { TreeSelectorComponent } from "../components/tree-selector";
+import { UserMessageComponent } from "../components/user-message";
 import { UserMessageSelectorComponent } from "../components/user-message-selector";
 import type { JobsObserver } from "../jobs-observer";
 import type { SessionObserverRegistry } from "../session-observer-registry";
@@ -1495,6 +1496,8 @@ export class SelectorController {
 			case "showImages":
 				for (const child of this.ctx.chatContainer.children) {
 					if (child instanceof ToolExecutionComponent) {
+						child.setShowImages(value as boolean);
+					} else if (child instanceof UserMessageComponent) {
 						child.setShowImages(value as boolean);
 					}
 				}
