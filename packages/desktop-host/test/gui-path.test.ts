@@ -67,9 +67,11 @@ test("reads only zsh startup files for a zsh user when Bash startup files confli
 	});
 });
 
-test("reads only Bash startup files for a Bash user when zsh startup files conflict", async () => {
+test("reads only the first readable Bash login file when Bash and zsh startup files conflict", async () => {
 	await withHomeAsync(async home => {
 		await Bun.write(path.join(home, ".bash_profile"), "export PATH=/synthetic/bash/profile/bin\n");
+		await Bun.write(path.join(home, ".bash_login"), "export PATH=/synthetic/bash/login/bin\n");
+		await Bun.write(path.join(home, ".profile"), "export PATH=/synthetic/bash/posix/bin\n");
 		await Bun.write(path.join(home, ".bashrc"), "export PATH=/synthetic/bash/interactive/bin\n");
 		await Bun.write(path.join(home, ".zlogin"), "export PATH=/synthetic/zsh/login/bin\n");
 		const entries = pathEntries(
@@ -80,9 +82,59 @@ test("reads only Bash startup files for a Bash user when zsh startup files confl
 				platform: "darwin",
 			}),
 		);
-		expect(entries).toContain("/synthetic/bash/interactive/bin");
-		expect(entries).not.toContain("/synthetic/bash/profile/bin");
+		expect(entries).toContain("/synthetic/bash/profile/bin");
+		expect(entries).not.toContain("/synthetic/bash/login/bin");
+		expect(entries).not.toContain("/synthetic/bash/posix/bin");
+		expect(entries).not.toContain("/synthetic/bash/interactive/bin");
 		expect(entries).not.toContain("/synthetic/zsh/login/bin");
+	});
+});
+
+test("falls back through missing Bash login files in order without reading .bashrc", async () => {
+	await withHomeAsync(async home => {
+		const resolve = (): string[] =>
+			pathEntries(
+				resolveGuiPath({
+					inheritedPath: "/usr/bin:/bin",
+					home,
+					shell: "/bin/bash",
+					platform: "darwin",
+				}),
+			);
+		await Bun.write(path.join(home, ".bashrc"), "export PATH=/synthetic/bash/interactive/bin\n");
+		expect(resolve()).not.toContain("/synthetic/bash/interactive/bin");
+
+		await Bun.write(path.join(home, ".profile"), "export PATH=/synthetic/bash/posix/bin\n");
+		expect(resolve()).toContain("/synthetic/bash/posix/bin");
+		expect(resolve()).not.toContain("/synthetic/bash/interactive/bin");
+
+		await Bun.write(path.join(home, ".bash_login"), "export PATH=/synthetic/bash/login/bin\n");
+		expect(resolve()).toContain("/synthetic/bash/login/bin");
+		expect(resolve()).not.toContain("/synthetic/bash/posix/bin");
+		expect(resolve()).not.toContain("/synthetic/bash/interactive/bin");
+
+		await Bun.write(path.join(home, ".bash_profile"), "export PATH=/synthetic/bash/profile/bin\n");
+		expect(resolve()).toContain("/synthetic/bash/profile/bin");
+		expect(resolve()).not.toContain("/synthetic/bash/login/bin");
+		expect(resolve()).not.toContain("/synthetic/bash/posix/bin");
+	});
+});
+
+test("stops at the first readable Bash profile even when it sets no PATH", async () => {
+	await withHomeAsync(async home => {
+		await Bun.write(path.join(home, ".bash_profile"), "export EDITOR=vi\n");
+		await Bun.write(path.join(home, ".bash_login"), "export PATH=/synthetic/bash/login/bin\n");
+		await Bun.write(path.join(home, ".profile"), "export PATH=/synthetic/bash/posix/bin\n");
+		const entries = pathEntries(
+			resolveGuiPath({
+				inheritedPath: "/usr/bin:/bin",
+				home,
+				shell: "/bin/bash",
+				platform: "darwin",
+			}),
+		);
+		expect(entries).not.toContain("/synthetic/bash/login/bin");
+		expect(entries).not.toContain("/synthetic/bash/posix/bin");
 	});
 });
 

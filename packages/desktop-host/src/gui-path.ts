@@ -7,9 +7,11 @@ import { parseShellEnvFile, projectEnvDirs } from "@gajae-code/utils/env-file";
  * Startup files for the active shell, in the order a login shell reads them. Only static
  * assignments are interpreted; shell code is never executed to discover PATH. Files from another
  * shell family are not read, so a legacy Bash file cannot override a zsh PATH or vice versa.
+ * A Bash login shell reads only the first readable of its profile files; `.bashrc` is not an
+ * implicit login startup file.
  */
 const ZSH_STARTUP_FILES = [".zshenv", ".zprofile", ".zshrc", ".zlogin"] as const;
-const BASH_STARTUP_FILES = [".bash_profile", ".bashrc"] as const;
+const BASH_STARTUP_FILES = [".bash_profile", ".bash_login", ".profile"] as const;
 
 /**
  * Standard hidden per-user install directories a Finder-launched app does not inherit. Kept to
@@ -107,12 +109,27 @@ function shellStartupFiles(shell: string | undefined): ReadonlyArray<string> {
 	return [];
 }
 
+function readableStartupFile(filePath: string): boolean {
+	try {
+		if (!fs.statSync(filePath).isFile()) return false;
+		fs.accessSync(filePath, fs.constants.R_OK);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 function shellStartupPathEntries(home: string | undefined, shell: string | undefined): string[] {
 	if (home === undefined) return [];
+	const files = shellStartupFiles(shell);
+	const firstReadable = files === BASH_STARTUP_FILES;
 	let shellPath: string | undefined;
-	for (const filename of shellStartupFiles(shell)) {
-		const parsed = parseShellEnvFile(path.posix.join(home, filename));
+	for (const filename of files) {
+		const filePath = path.posix.join(home, filename);
+		if (firstReadable && !readableStartupFile(filePath)) continue;
+		const parsed = parseShellEnvFile(filePath);
 		if (parsed.PATH !== undefined) shellPath = parsed.PATH;
+		if (firstReadable) break;
 	}
 	return shellPath === undefined ? [] : parseShellPathValue(shellPath, home);
 }
