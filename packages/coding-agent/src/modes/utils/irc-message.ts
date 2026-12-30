@@ -17,6 +17,8 @@ export type ParsedIrcMessage = {
 	text: string;
 	timestamp: number;
 	kind: IrcMessageKind;
+	/** Optional tool-call linkage carried by send relays for the matching tool card. */
+	toolCallId?: string;
 };
 
 export interface IrcMessageBlock {
@@ -122,6 +124,8 @@ export function parseIrcMessage(message: IrcCustomMessage): ParsedIrcMessage | u
 	const to = normalizeIrcIdentity(rawTo);
 	const text = sanitizeText(rawText);
 	const explicitObservationId = stringDetail(message.details, "observationId");
+	const rawToolCallId = stringDetail(message.details, "toolCallId");
+	const toolCallId = rawToolCallId ? normalizeIrcIdentity(rawToolCallId) : undefined;
 	const observationId = associateSessionMessageObservationId(
 		message,
 		explicitObservationId ||
@@ -141,5 +145,6 @@ export function parseIrcMessage(message: IrcCustomMessage): ParsedIrcMessage | u
 		text,
 		timestamp,
 		kind,
+		...(toolCallId ? { toolCallId } : {}),
 	};
 }
