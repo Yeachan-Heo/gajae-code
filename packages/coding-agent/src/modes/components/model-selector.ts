@@ -1072,6 +1072,7 @@ export class ModelSelectorComponent extends Container {
 		if (!view) return;
 		this.#defaultRoleView = resolveDefaultModelRoleView({
 			savedChain: view.savedChain,
+			savedCleared: view.relation === "cleared",
 			settings: this.#settings,
 			modelRegistry: this.#modelRegistry,
 			credentialSessionId: this.#authSessionId,
@@ -3433,10 +3434,14 @@ export class ModelSelectorComponent extends Container {
 			const label = GJC_MODEL_ASSIGNMENT_TARGETS[role].tag ?? role.toUpperCase();
 			if (role === "default") {
 				const view = this.#currentDefaultRoleView();
-				if (view.savedHead !== undefined) {
+				if (view.savedHead !== undefined || view.relation === "cleared") {
 					const formatted = this.#formatDefaultRoleLabel(view, 200);
 					if (formatted) {
 						lines.push(theme.fg("dim", `  ${label}: ${formatted}`));
+						continue;
+					}
+					if (view.relation === "cleared") {
+						lines.push(theme.fg("dim", `  ${label}: cleared`));
 						continue;
 					}
 				}
@@ -3507,7 +3512,7 @@ export class ModelSelectorComponent extends Container {
 		if (thinkingLevel && thinkingLevel !== ThinkingLevel.Inherit) {
 			details.push(getThinkingLevelMetadata(thinkingLevel, model).label);
 		}
-		if (view.relation === "fallback" || view.relation === "temporary") {
+		if (view.relation === "fallback" || view.relation === "temporary" || view.relation === "cleared") {
 			details.push(view.relation);
 		}
 		if (view.relation === "thinking" || view.relation === "fallback" || view.relation === "temporary") {
@@ -4391,11 +4396,12 @@ export class ModelSelectorComponent extends Container {
 	#formatRoleBindingFor(role: ModelRoleTarget, maxWidth = ROLE_BINDING_MAX_WIDTH, color?: ThemeColor): string {
 		if (role.path === "modelRoles" && role.name === "default") {
 			const view = this.#currentDefaultRoleView();
-			if (this.#defaultRoleView !== undefined || view.savedHead !== undefined) {
+			if (this.#defaultRoleView !== undefined || view.savedHead !== undefined || view.relation === "cleared") {
 				if (view.displayModel !== undefined) {
 					const formatted = this.#formatDefaultRoleLabel(view, maxWidth, color);
 					if (formatted) return formatted;
 				}
+				if (view.relation === "cleared") return "cleared";
 				if (view.savedHead !== undefined) {
 					const displayed = truncateToWidth(cleanRoleText(view.savedHead).replace(/\s+/g, " ").trim(), maxWidth);
 					return `${displayed} (unavailable)`;

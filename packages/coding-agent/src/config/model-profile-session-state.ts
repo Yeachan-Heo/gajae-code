@@ -14,6 +14,9 @@ const StateSchema = z.object({
 	roleOverrides: z.object({ modelRoles: OverrideMap, agentModelOverrides: OverrideMap }),
 });
 export type SessionModelProfileState = z.infer<typeof StateSchema>;
+export type ModelProfileSessionStatePatch =
+	| { kind: "record"; profileName: string; sessionScoped: boolean }
+	| { kind: "restore"; state: SessionModelProfileState | null };
 export function snapshotModelProfileRoles(definition: Pick<ModelProfileDefinition, "modelMapping">) {
 	const bindings = resolveProfileBindings({ ...definition, name: "", requiredProviders: [], source: "user" });
 	return {

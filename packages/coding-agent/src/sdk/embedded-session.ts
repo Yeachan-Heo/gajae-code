@@ -315,6 +315,7 @@ export async function createEmbeddedAgentSession(
 	try {
 		const authStorage = sessionOptions.authStorage;
 		let embeddedModelSelectors: string[] | undefined;
+		let persistedSessionContext: ReturnType<SessionManager["buildSessionContext"]> | undefined;
 		// Leave auth construction to the SDK factory when this is the root control owner.
 		if (authStorage) {
 			registry = new ModelRegistry(authStorage, path.join(sessionOptions.agentDir, "models.yml"), settings, {
@@ -324,6 +325,22 @@ export async function createEmbeddedAgentSession(
 			// definitions until createAgentSession has established the credential scope.
 			await registry.refreshStatic();
 			const profile = registry.getModelProfiles().get(settings.get("modelProfile.default") ?? "");
+			const persistedContext = controlOnly ? undefined : manager.buildSessionContext();
+			const persistedProfileState = persistedContext?.sessionModelProfileState;
+			const persistedSelectors = [
+				...(persistedProfileState?.presetRoles?.defaultSelector !== undefined
+					? [persistedProfileState.presetRoles.defaultSelector]
+					: []),
+				...Object.values(persistedProfileState?.presetRoles?.modelRoles ?? {}),
+				...Object.values(persistedProfileState?.presetRoles?.agentModelOverrides ?? {}),
+				...Object.values(persistedProfileState?.roleOverrides.modelRoles ?? {}).filter(
+					(value): value is string | readonly string[] => value !== null,
+				),
+				...Object.values(persistedProfileState?.roleOverrides.agentModelOverrides ?? {}).filter(
+					(value): value is string | readonly string[] => value !== null,
+				),
+				...Object.values(persistedContext?.configuredModelChains ?? {}).flatMap(chain => chain.entries),
+			];
 			// Online discovery belongs to the factory after it has replayed the session's pins.
 			embeddedModelSelectors = controlOnly
 				? []
@@ -331,7 +348,9 @@ export async function createEmbeddedAgentSession(
 						...Object.values(profile?.modelMapping ?? {}),
 						...Object.values(settings.get("modelRoles") ?? {}),
 						...Object.values(settings.get("task.agentModelOverrides") ?? {}),
+						...persistedSelectors,
 					].flatMap(normalizeModelSelectorValue);
+			persistedSessionContext = persistedContext;
 		}
 		const factoryOptions: CreateAgentSessionOptions = {
 			...sessionOptions,
@@ -376,7 +395,7 @@ export async function createEmbeddedAgentSession(
 			!controlOnly &&
 			settings.get("modelProfile.default") &&
 			settings.get("session.resumeModelBehavior") !== "useCurrentDefault"
-				? manager.buildSessionContext()
+				? (persistedSessionContext ?? manager.buildSessionContext())
 				: undefined;
 		const restoresSavedDefault = Boolean(
 			savedContext?.configuredModelChains.default?.entries?.length || savedContext?.models.default,

@@ -26,7 +26,6 @@ import {
 export { resolveModelProfileName } from "./model-profile-contract";
 
 import { modelProfileMaterializationTranscriptIdentity } from "./model-profile-materialization-evidence";
-
 import {
 	buildDurableModelProfileRoleWritePatch,
 	type ConfiguredModelChainEntryLike,
@@ -47,6 +46,7 @@ import {
 	readSettingsDurableWriteEpoch,
 	withModelProfileMaterializationReceiptDigest,
 } from "./model-profile-ownership";
+import type { ModelProfileSessionStatePatch, SessionModelProfileState } from "./model-profile-session-state";
 import {
 	createRegistrySelectorIndex,
 	GJC_MODEL_ASSIGNMENT_TARGETS,
@@ -87,6 +87,7 @@ type ModelProfileActivationSession = Pick<
 		getModelProfileMaterializationTranscriptIdentity?: () => string | undefined;
 	};
 	setModelTemporary?: AgentSession["setModelTemporary"];
+	getSessionModelProfileState?: () => SessionModelProfileState | undefined;
 	setActiveModelProfile?: (
 		name: string | undefined,
 		activatedByThisProcess?: boolean,
@@ -314,6 +315,7 @@ export interface PreparedModelProfileActivation {
 	baseModelRoles: Record<string, ModelSelectorValue>;
 	previousDefaultChain: readonly string[] | undefined;
 	previousDefaultChainState: ConfiguredModelChainState | undefined;
+	previousSessionModelProfileState: SessionModelProfileState | undefined;
 	previousProfileInstalledOverrideState: AgentSessionProfileInstalledOverrideState | undefined;
 	previousSessionAgentModelOverrides: SessionAgentModelOverrideState | undefined;
 	preserveSessionAgentModelOverrides: boolean;
@@ -2709,6 +2711,7 @@ export async function prepareModelProfileActivation(
 			previousPersistedDefaultProfile: applySettings.getGlobal("modelProfile.default"),
 			previousDefaultChain: options.session.getConfiguredModelChain("default"),
 			previousDefaultChainState: options.session.getConfiguredModelChainState?.("default"),
+			previousSessionModelProfileState: options.session.getSessionModelProfileState?.(),
 			previousProfileInstalledOverrideState: installedState,
 			previousSessionAgentModelOverrides,
 			preserveSessionAgentModelOverrides: options.preserveManualOverrides === true,
@@ -3126,6 +3129,7 @@ export function publishPreparedModelProfileActivation(
 		ApplyModelProfileActivationOptions,
 		"preserveDefaultModelSelection" | "preserveLiveModelSelection" | "thinkingLevelOverride"
 	> = {},
+	sessionProfileState?: ModelProfileSessionStatePatch,
 ): void {
 	retireSessionAgentModelsForActivation(prepared);
 	if (!options.preserveDefaultModelSelection && (prepared.preparedDefaultModelSelection || !prepared.defaultModel)) {
@@ -3142,6 +3146,8 @@ export function publishPreparedModelProfileActivation(
 				"profile-activation",
 				prepared.profileName,
 				true,
+				undefined,
+				sessionProfileState,
 			);
 			if (prepared.defaultActiveIndex !== undefined) {
 				prepared.session.seedDefaultFallbackResolution?.(
@@ -3357,7 +3363,11 @@ async function persistPreparedModelProfileActivation(
 			options.validateCurrent?.(true);
 		};
 		assertCommittedCurrent();
-		publishPreparedModelProfileActivation(prepared, options);
+		publishPreparedModelProfileActivation(prepared, options, {
+			kind: "record",
+			profileName: prepared.profileName,
+			sessionScoped: false,
+		});
 		assertCurrent();
 		recordPublishedModelProfileActivationUsage(prepared);
 		options.onRuntimePublished?.();
@@ -3453,6 +3463,8 @@ export async function applyPreparedModelProfileActivation(
 					"profile-activation",
 					prepared.profileName,
 					true,
+					undefined,
+					{ kind: "record", profileName: prepared.profileName, sessionScoped: true },
 				);
 				if (prepared.defaultActiveIndex !== undefined) {
 					prepared.session.seedDefaultFallbackResolution?.(
@@ -3738,6 +3750,7 @@ export async function applyPreparedModelProfileActivation(
 					previousChain?.identity,
 					previousChain?.explicitHead ?? true,
 					previousChain?.preserveGlobalProfile,
+					{ kind: "restore", state: prepared.previousSessionModelProfileState ?? null },
 				),
 			);
 		}
@@ -4023,6 +4036,7 @@ export async function rollbackPreparedModelProfileActivation(
 					previousChain?.identity,
 					previousChain?.explicitHead ?? true,
 					previousChain?.preserveGlobalProfile,
+					{ kind: "restore", state: prepared.previousSessionModelProfileState ?? null },
 				),
 			);
 		}

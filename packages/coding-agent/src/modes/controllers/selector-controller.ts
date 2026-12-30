@@ -1751,8 +1751,13 @@ export class SelectorController {
 			fallbackIndex !== undefined &&
 			fallbackIndex > 0 &&
 			fallbackIndex < fallbackEntries.length;
+		const defaultRoleOverride = session.getSessionModelProfileState?.()?.roleOverrides.modelRoles.default;
+		const savedCleared =
+			savedChain === undefined &&
+			(defaultRoleOverride === null || (Array.isArray(defaultRoleOverride) && defaultRoleOverride.length === 0));
 		return resolveDefaultModelRoleView({
 			savedChain,
+			savedCleared,
 			settings: this.ctx.settings,
 			modelRegistry: session.modelRegistry,
 			credentialSessionId: session.credentialSessionId,

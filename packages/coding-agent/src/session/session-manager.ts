@@ -1254,7 +1254,14 @@ export type ConfiguredModelChainEntry = SharedConfiguredModelChainEntry;
 
 export type ConfiguredModelChain = Pick<
 	ConfiguredModelChainEntry,
-	"role" | "entries" | "origin" | "identity" | "preserveGlobalProfile" | "explicitHead" | "cleared"
+	| "role"
+	| "entries"
+	| "origin"
+	| "identity"
+	| "preserveGlobalProfile"
+	| "explicitHead"
+	| "cleared"
+	| "sessionModelProfileState"
 >;
 
 export interface DefaultModelSelectionEntriesOptions {
@@ -4025,6 +4032,17 @@ function projectSessionContext(
 				delete configuredModelChains[configuredChain.role];
 			} else if (configuredChain) {
 				configuredModelChains[configuredChain.role] = configuredChain;
+			}
+			if (configuredChain && "sessionModelProfileState" in configuredChain) {
+				if (configuredChain.sessionModelProfileState === null) sessionModelProfileState = undefined;
+				else {
+					const validated = ps.validateSessionModelProfileState(configuredChain.sessionModelProfileState);
+					if (validated) sessionModelProfileState = validated;
+					else
+						logger.warn("Ignored unreadable embedded session_model_profile_state chain payload", {
+							entryId: entry.id,
+						});
+				}
 			}
 		} else if (entry.type === "custom" && entry.customType === MODEL_PROFILE_OWNERSHIP_ENTRY) {
 			const validated = validateModelProfileOwnershipMarker(entry.data);
@@ -24940,6 +24958,9 @@ export class SessionManager {
 			origin: chain.origin,
 			identity: chain.identity,
 			...(preservesGlobalProfile(chain) ? { preserveGlobalProfile: true } : {}),
+			...(chain.sessionModelProfileState !== undefined
+				? { sessionModelProfileState: chain.sessionModelProfileState }
+				: {}),
 			explicitHead: chain.explicitHead,
 			cleared: chain.cleared,
 		};
@@ -25749,12 +25770,140 @@ export class SessionManager {
 	appendContextClearEntry(data?: Record<string, unknown>): string {
 		const ownershipMarker = this.getModelProfileOwnershipMarker();
 		const context = this.buildSessionContext();
-		const id = this.#appendContextClearRootWithId(data, this.#generateEntryId());
-		if (ownershipMarker) this.appendModelProfileOwnershipMarker(ownershipMarker);
-		if (context.sessionModelProfileState) this.appendSessionModelProfileState(context.sessionModelProfileState);
-		for (const chain of Object.values(context.configuredModelChains))
-			if (chain.origin !== "legacy_session") this.appendConfiguredModelChain(chain);
+		const id = this.#generateEntryId();
+		const entries: SessionEntry[] = [
+			{
+				type: "custom",
+				customType: "context_clear",
+				data,
+				id,
+				parentId: null,
+				timestamp: new Date().toISOString(),
+			},
+		];
+		let parentId = id;
+		const appendChild = (entry: SessionEntry): void => {
+			entry.parentId = parentId;
+			entries.push(entry);
+			parentId = entry.id;
+		};
+		if (ownershipMarker) {
+			const validated = validateModelProfileOwnershipMarker(ownershipMarker);
+			if (!validated) throw new InvalidModelProfileOwnershipError();
+			appendChild({
+				type: "custom",
+				customType: MODEL_PROFILE_OWNERSHIP_ENTRY,
+				data: validated,
+				id: this.#generateEntryId(),
+				parentId,
+				timestamp: new Date().toISOString(),
+			});
+		}
+		if (context.sessionModelProfileState) {
+			appendChild({
+				type: "custom",
+				customType: ps.SESSION_MODEL_PROFILE_STATE_ENTRY,
+				data: context.sessionModelProfileState,
+				id: this.#generateEntryId(),
+				parentId,
+				timestamp: new Date().toISOString(),
+			});
+		}
+		for (const chain of Object.values(context.configuredModelChains)) {
+			if (chain.origin === "legacy_session") continue;
+			appendChild({
+				type: "configured_model_chain",
+				id: this.#generateEntryId(),
+				parentId,
+				timestamp: new Date().toISOString(),
+				role: chain.role,
+				entries: [...chain.entries],
+				origin: chain.origin,
+				identity: chain.identity,
+				...(preservesGlobalProfile(chain) ? { preserveGlobalProfile: true } : {}),
+				...(chain.sessionModelProfileState !== undefined
+					? { sessionModelProfileState: chain.sessionModelProfileState }
+					: {}),
+				explicitHead: chain.explicitHead,
+				cleared: chain.cleared,
+			});
+		}
+		if (entries.length === 1) return this.#appendContextClearRootWithId(data, id);
+		this.#branchGeneration++;
+		this.#appendEntriesAtomically(entries);
 		return id;
+	}
+
+	/**
+	 * Append a parent/child entry group as one durable operation. The resident
+	 * branch advances only after the complete group is published; a pre-publication
+	 * failure rolls the resident state back so callers never observe a partial branch.
+	 */
+	#appendEntriesAtomically(entries: readonly SessionEntry[]): void {
+		this.#withSessionPersistenceFenceSync(() => {
+			this.#assertRecoveryHydrationWritable();
+			if (this.#strictClosePending) throw new Error("Session manager is closing.");
+			if (this.#persistError) {
+				throw new SessionAppendPersistenceError("prior_failure", entries[0]!.id, this.#persistError);
+			}
+			this.#deactivateColdForBranchMutation();
+			const previousLeafId = this.#leafId;
+			const previousEntryRevision = this.#entryRevision;
+			const previousLeafRevision = this.#leafRevision;
+			const previousLabelRevision = this.#labelRevision;
+			const previousFileLength = this.#fileEntries.length;
+			const previousHasResidentSentinel = this.#hasResidentSentinel;
+			const residentEntries = entries.map(entry =>
+				this.#prepareEntryForCurrentResidentStore(normalizeSessionEntryForStorage(entry)),
+			) as SessionEntry[];
+			for (const residentEntry of residentEntries) {
+				this.#fileEntries.push(residentEntry);
+				this.#byId.set(residentEntry.id, residentEntry);
+				if (residentEntry.type === "configured_model_chain" && residentEntry.role === "default")
+					this.#invalidateModelProfileMaterializationHistory();
+				if (this.#hasResidentSentinel === false && containsResidentSentinel(residentEntry))
+					this.#hasResidentSentinel = true;
+				if (this.#accumulateEntryUsage(residentEntry))
+					logger.warn("Skipped malformed or overflowing usage on appended entry", {
+						sessionFile: this.#sessionFile,
+						entryId: residentEntry.id,
+					});
+			}
+			this.#leafId = residentEntries.at(-1)?.id ?? previousLeafId;
+			for (let i = 0; i < residentEntries.length; i++) this.#bumpEntryRevision();
+			this.#leafRevision += residentEntries.length;
+			this.#labelRevision += residentEntries.filter(entry => entry.type === "label").length;
+			const rollback = (): void => {
+				this.#fileEntries.length = previousFileLength;
+				for (const residentEntry of residentEntries) this.#byId.delete(residentEntry.id);
+				this.#leafId = previousLeafId;
+				this.#entryRevision = previousEntryRevision;
+				this.#leafRevision = previousLeafRevision;
+				this.#labelRevision = previousLabelRevision;
+				this.#hasResidentSentinel = previousHasResidentSentinel;
+				this.#needsFullRewriteOnNextPersist = true;
+				this.#flushed = false;
+				this.#resetMaterializedCaches();
+			};
+			if (!this.persist || !this.#sessionFile) return;
+			if (!this.#ensuredOnDisk && !this.#needsFullRewriteOnNextPersist) {
+				const hasAssistant = this.#fileEntries.some(
+					entry => entry.type === "message" && entry.message.role === "assistant",
+				);
+				if (!hasAssistant) {
+					this.#flushed = false;
+					this.#ensuredOnDisk = false;
+					return;
+				}
+			}
+			const write = { handedOff: false };
+			try {
+				this.#rewriteFileSync(write);
+			} catch (error) {
+				if (!write.handedOff) rollback();
+				throw error;
+			}
+		});
 	}
 
 	#appendContextClearRootWithId(data: Record<string, unknown> | undefined, id: string): string {

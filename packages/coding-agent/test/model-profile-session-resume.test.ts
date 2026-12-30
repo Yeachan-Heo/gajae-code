@@ -1013,6 +1013,57 @@ describe("session-owned model profile state", () => {
 		}
 	});
 
+	it("reconciles session profile state embedded in an activation chain and clears it on rollback", () => {
+		const manager = SessionManager.inMemory(tempDir.path());
+		const state = {
+			version: 1 as const,
+			preset: "session-a",
+			sessionScoped: true,
+			roleOverrides: { modelRoles: {}, agentModelOverrides: {} },
+		};
+		manager.appendConfiguredModelChain({
+			role: "default",
+			entries: ["anthropic/claude-sonnet-4-5"],
+			origin: "profile-activation",
+			identity: "session-a",
+			explicitHead: true,
+			cleared: false,
+			sessionModelProfileState: state,
+		});
+		expect(manager.buildSessionContext().sessionModelProfileState).toEqual(state);
+		manager.appendConfiguredModelChain({
+			role: "default",
+			entries: ["anthropic/claude-sonnet-4-5"],
+			origin: "rollback",
+			explicitHead: true,
+			cleared: false,
+			sessionModelProfileState: null,
+		});
+		expect(manager.buildSessionContext().sessionModelProfileState).toBeUndefined();
+	});
+
+	it("sanitizes persisted profile names before printing a missing-profile warning", async () => {
+		const session = makeSession(resolveModel("claude-sonnet-4-5"), isolatedSettings());
+		const crafted = "missing-\u001b[31mred\u001b[0m-profile";
+		let resumed: AgentSession | undefined;
+		try {
+			session.sessionManager.appendCustomEntry("session_model_profile_state", {
+				version: 1,
+				preset: crafted,
+				sessionScoped: true,
+				roleOverrides: { modelRoles: {}, agentModelOverrides: {} },
+			});
+			const file = await saveFile(session);
+			resumed = await cold(isolatedSettings(), file);
+			expect(resumed.getActiveModelProfile()).toBe(crafted);
+			expect(resumed.configWarnings.some(warning => warning.includes("\u001b"))).toBe(false);
+			expect(resumed.configWarnings.some(warning => warning.includes("missing-"))).toBe(true);
+		} finally {
+			await resumed?.dispose();
+			await session.dispose();
+		}
+	});
+
 	it("logs a warning when a saved session profile state entry is unreadable", async () => {
 		const session = makeSession(resolveModel("claude-sonnet-4-5"), isolatedSettings());
 		try {

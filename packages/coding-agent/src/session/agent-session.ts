@@ -376,7 +376,11 @@ import {
 	readSettingsDurableWriteEpoch,
 	withModelProfileMaterializationReceiptDigest,
 } from "../config/model-profile-ownership";
-import { type SessionModelProfileState, snapshotModelProfileRoles } from "../config/model-profile-session-state";
+import {
+	type ModelProfileSessionStatePatch,
+	type SessionModelProfileState,
+	snapshotModelProfileRoles,
+} from "../config/model-profile-session-state";
 import { type ModelProfileDefinition, resolveProfileBindings } from "../config/model-profiles";
 import {
 	GJC_MODEL_ASSIGNMENT_TARGETS,
@@ -31943,14 +31947,23 @@ export class AgentSession {
 			!util.isDeepStrictEqual(snapshot, snapshotModelProfileRoles(definition));
 		const liveProfile = missing || changed ? undefined : resolved;
 		let liveApplied = false;
+		let liveSuperseded = false;
 		let liveError: string | undefined;
 		if (liveProfile !== undefined) {
 			try {
-				liveApplied =
-					(await this.#applyRestoredProfileRuntimeBindings(liveProfile, () => true)).status === "applied";
+				const outcome = await this.#applyRestoredProfileRuntimeBindings(liveProfile, () => true);
+				if (outcome.status === "applied") liveApplied = true;
+				else if (outcome.status === "superseded") liveSuperseded = true;
 			} catch (error) {
 				liveError = error instanceof Error ? error.message : String(error);
 			}
+		}
+		const safePreset = sanitizeDisplayLine(rawPreset);
+		if (liveSuperseded) {
+			const warning = `Saved session model preset "${safePreset}" could not be restored live because role settings changed concurrently; keeping current role settings.`;
+			this.configWarnings.push(warning);
+			this.emitNotice("warning", warning, "model-profile-restore");
+			return { restored: false };
 		}
 		if (!liveApplied) {
 			const fallback = snapshot ?? (definition ? snapshotModelProfileRoles(definition) : undefined);
@@ -31960,7 +31973,7 @@ export class AgentSession {
 			if (fallback?.defaultSelector !== undefined)
 				this.#applyOverride("default", "modelRoles", fallback.defaultSelector);
 			this.#applyOverrides("task.agentModelOverrides", fallback?.agentModelOverrides ?? {});
-			const warning = `Saved session model preset "${rawPreset}" ${liveError !== undefined ? `is unavailable: ${liveError}` : missing ? "is no longer defined" : changed ? "changed" : "could not be restored live"}; keeping saved choices.`;
+			const warning = `Saved session model preset "${safePreset}" ${liveError !== undefined ? `is unavailable: ${liveError}` : missing ? "is no longer defined" : changed ? "changed" : "could not be restored live"}; keeping saved choices.`;
 			this.configWarnings.push(warning);
 			this.emitNotice("warning", warning, "model-profile-restore");
 		}
@@ -32021,6 +32034,12 @@ export class AgentSession {
 		return getSessionContextForInternalRead(this.sessionManager).configuredModelChains[role]?.entries;
 	}
 
+	/** Return a snapshot of the persisted session model-profile state, if any. */
+	getSessionModelProfileState(): SessionModelProfileState | undefined {
+		const state = getSessionContextForInternalRead(this.sessionManager).sessionModelProfileState;
+		return state ? structuredClone(state) : undefined;
+	}
+
 	/** Return the persisted configured chain with its durable ownership metadata. */
 	getConfiguredModelChainState(role: string):
 		| {
@@ -32050,8 +32069,15 @@ export class AgentSession {
 		identity?: string,
 		explicitHead = true,
 		preserveGlobalProfile?: true,
+		sessionProfileState?: ModelProfileSessionStatePatch,
 	): void {
 		this.#assertRecoveryPublicationSafe();
+		const embeddedProfileState =
+			sessionProfileState === undefined
+				? undefined
+				: sessionProfileState.kind === "restore"
+					? sessionProfileState.state
+					: this.#sessionProfileState(sessionProfileState.profileName, sessionProfileState.sessionScoped);
 		this.sessionManager.appendConfiguredModelChain({
 			role,
 			entries: [...entries],
@@ -32060,6 +32086,7 @@ export class AgentSession {
 			explicitHead,
 			preserveGlobalProfile,
 			cleared: entries.length === 0,
+			...(embeddedProfileState !== undefined ? { sessionModelProfileState: embeddedProfileState } : {}),
 		});
 		if (role === "default") {
 			this.#defaultFallbackController = undefined;

@@ -109,6 +109,9 @@ export function normalizeConfiguredModelChainEntry(entry: unknown): ConfiguredMo
 		origin: typeof candidate.origin === "string" ? candidate.origin : "session",
 		...(typeof candidate.identity === "string" ? { identity: candidate.identity } : {}),
 		...(preservesGlobalProfile(candidate) ? { preserveGlobalProfile: true } : {}),
+		...("sessionModelProfileState" in candidate && candidate.sessionModelProfileState !== undefined
+			? { sessionModelProfileState: candidate.sessionModelProfileState }
+			: {}),
 		explicitHead: candidate.explicitHead === true,
 	};
 }
