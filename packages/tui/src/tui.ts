@@ -15,7 +15,7 @@ import {
 import { getKeybindings } from "./keybindings";
 import { isKeyRelease, matchesKey } from "./keys";
 import { renderMetrics } from "./metrics";
-import type { Terminal } from "./terminal";
+import type { HostResizeState, Terminal } from "./terminal";
 import {
 	encodeKittyPlacementDelete,
 	extractKittyPlacementReferences,
@@ -1409,6 +1409,246 @@ function reflowBoundaryText(line: string): string {
 	return Bun.stripANSI(line).replace(/\s+/g, "");
 }
 
+const HOST_RESIZE_QUERY_TIMEOUT_MS = 150;
+const HOST_RESIZE_PROBE_WINDOW_MS = 500;
+const HOST_RESIZE_GEOMETRY_PROBE_SLOW_MS = 40;
+const HOST_RESIZE_GEOMETRY_PROBE_BACKOFF_MS = 2000;
+
+interface HostHistoryFrameMap {
+	frontier: number;
+	prefix?: string;
+	uncertain?: boolean;
+}
+
+interface HostHistoryFrameContext {
+	previousLines?: string[];
+	previousFrontier?: number;
+	historySize?: number;
+	height?: number;
+	fallbackFrontier?: number;
+}
+
+/**
+ * Map the authoritative tail of host history back onto the rendered frame.
+ * Physical rows captured from tmux may wrap differently at the old width and
+ * the final history row may be a fragment of a row still split into the
+ * viewport, so matching runs over content with padding and box edges removed.
+ * A repeated match is accepted only near the position expected from the
+ * previous frame and tmux's history size; anything uncertain keeps the earlier
+ * frontier logic instead of falling back to zero.
+ */
+function mapHostHistoryToFrame(
+	newLines: string[],
+	historyLines: string[],
+	leading: number,
+	transcriptLineCount: number,
+	context?: HostHistoryFrameContext,
+): HostHistoryFrameMap {
+	const normalize = (line: string): string => reflowBoundaryText(line).replace(/[\u2500-\u257F]+/g, "");
+	const limit = Math.max(0, transcriptLineCount - leading);
+	const emptyHistoryFallback = (): HostHistoryFrameMap => {
+		const earlier = context?.fallbackFrontier ?? context?.previousFrontier;
+		if (earlier !== undefined) {
+			return { frontier: Math.max(0, Math.min(limit, earlier)), uncertain: true };
+		}
+		return { frontier: limit, uncertain: true };
+	};
+	const entries: Array<{ rawIndex: number; text: string; start: number; end: number }> = [];
+	let stream = "";
+	for (let rawIndex = 0; rawIndex < newLines.length; rawIndex++) {
+		const text = normalize(newLines[rawIndex] ?? "");
+		if (text.length === 0) continue;
+		const start = stream.length;
+		stream += text;
+		entries.push({ rawIndex, text, start, end: stream.length });
+	}
+	if (entries.length === 0) return emptyHistoryFallback();
+	const historyRows: string[] = [];
+	for (const line of historyLines) {
+		const text = normalize(line);
+		if (text.length > 0) historyRows.push(text);
+	}
+	if (historyRows.length === 0) return emptyHistoryFallback();
+	const historyStream = historyRows.join("");
+	if (historyStream.length === 0) return emptyHistoryFallback();
+
+	const resultAt = (pos: number): HostHistoryFrameMap => {
+		const clamped = Math.max(0, Math.min(stream.length, pos));
+		let rawStart = newLines.length;
+		let prefix: string | undefined;
+		for (const entry of entries) {
+			if (clamped <= entry.start) {
+				rawStart = entry.rawIndex;
+				prefix = undefined;
+				break;
+			}
+			if (clamped < entry.end) {
+				rawStart = entry.rawIndex;
+				prefix = entry.text.slice(0, clamped - entry.start);
+				break;
+			}
+		}
+		const frontier = Math.max(0, Math.min(limit, rawStart - leading));
+		return prefix ? { frontier, prefix } : { frontier };
+	};
+	const unmatched = (): HostHistoryFrameMap => {
+		let pos = 0;
+		for (const row of historyRows) {
+			if (stream.startsWith(row, pos)) pos += row.length;
+		}
+		const legacy = resultAt(pos);
+		if (legacy.frontier > 0 || limit === 0) return legacy;
+		return emptyHistoryFallback();
+	};
+
+	let expectedEnd = Number.NaN;
+	const historySize = context?.historySize;
+	const paneHeight = context?.height ?? 0;
+	if (historySize !== undefined && historySize > 0 && paneHeight > 0) {
+		let contentLength = stream.length;
+		if (context?.previousLines) {
+			let previousLength = 0;
+			for (const line of context.previousLines) previousLength += normalize(line).length;
+			if (previousLength > 0) contentLength = previousLength;
+		}
+		expectedEnd = (contentLength * historySize) / (historySize + paneHeight);
+	}
+	const tolerance = Math.max(32, stream.length * 0.35);
+	const nearExpected = (pos: number): boolean =>
+		!Number.isFinite(expectedEnd) || Math.abs(pos - expectedEnd) <= tolerance;
+
+	const exactMatches: Array<{ start: number; end: number }> = [];
+	let searchFrom = 0;
+	while (exactMatches.length < 512) {
+		const found = stream.indexOf(historyStream, searchFrom);
+		if (found < 0) break;
+		exactMatches.push({ start: found, end: found + historyStream.length });
+		searchFrom = found + 1;
+	}
+	if (exactMatches.length > 0) {
+		if (exactMatches.length === 1) return resultAt(exactMatches[0]!.end);
+		let bestExact = exactMatches[0]!;
+		let bestDistance = Number.isFinite(expectedEnd) ? Math.abs(bestExact.end - expectedEnd) : 0;
+		if (Number.isFinite(expectedEnd)) {
+			for (let index = 1; index < exactMatches.length; index++) {
+				const candidate = exactMatches[index]!;
+				const distance = Math.abs(candidate.end - expectedEnd);
+				if (
+					distance < bestDistance - 0.0001 ||
+					(Math.abs(distance - bestDistance) <= 0.0001 && candidate.end > bestExact.end)
+				) {
+					bestExact = candidate;
+					bestDistance = distance;
+				}
+			}
+		}
+		if (!Number.isFinite(expectedEnd) && historyLines.length >= 256) return unmatched();
+		if (Number.isFinite(expectedEnd) && !nearExpected(bestExact.end)) return unmatched();
+		return resultAt(bestExact.end);
+	}
+
+	const longestHistoryRow = historyRows.reduce((longest, row) => Math.max(longest, row.length), 0);
+	const resyncWindow = Math.max(64, longestHistoryRow * 2);
+	const anchorRows: string[] = [];
+	for (const row of historyRows) {
+		if (row.length < 3) continue;
+		if (stream.indexOf(row) >= 0) {
+			anchorRows.push(row);
+			if (anchorRows.length >= 2) break;
+		}
+	}
+	let bestPos = -1;
+	let bestMatched = 0;
+	let bestEnded = false;
+	let occurrences = 0;
+	const consider = (pos: number, matched: number, ended: boolean): void => {
+		if (bestPos < 0 || matched > bestMatched) {
+			bestPos = pos;
+			bestMatched = matched;
+			bestEnded = ended;
+			return;
+		}
+		if (matched !== bestMatched) return;
+		if (ended && !bestEnded) {
+			bestPos = pos;
+			bestEnded = true;
+			return;
+		}
+		if (!ended && bestEnded) return;
+		if (Number.isFinite(expectedEnd)) {
+			const bestDistance = Math.abs(bestPos - expectedEnd);
+			const distance = Math.abs(pos - expectedEnd);
+			if (distance < bestDistance - 0.0001 || (Math.abs(distance - bestDistance) <= 0.0001 && pos > bestPos)) {
+				bestPos = pos;
+			}
+			return;
+		}
+		if (pos > bestPos) bestPos = pos;
+	};
+	let lastSignificantIndex = -1;
+	for (let index = 0; index < historyRows.length; index++) {
+		if (historyRows[index]!.length >= 3) lastSignificantIndex = index;
+	}
+	for (const anchor of anchorRows) {
+		let from = 0;
+		while (occurrences < 512) {
+			const found = stream.indexOf(anchor, from);
+			if (found < 0) break;
+			from = found + 1;
+			occurrences++;
+			let pos = found + anchor.length;
+			let matched = anchor.length;
+			let started = false;
+			let lastMatchedIndex = -1;
+			for (let historyIndex = 0; historyIndex < historyRows.length; historyIndex++) {
+				const row = historyRows[historyIndex]!;
+				if (!started) {
+					if (row === anchor) {
+						started = true;
+						lastMatchedIndex = historyIndex;
+					}
+					continue;
+				}
+				if (stream.startsWith(row, pos)) {
+					pos += row.length;
+					matched += row.length;
+					lastMatchedIndex = historyIndex;
+					continue;
+				}
+				if (row.length < 3) continue;
+				const windowLimit = Math.min(stream.length, pos + resyncWindow + row.length);
+				let occurrence = stream.indexOf(row, pos + 1);
+				while (occurrence >= 0 && occurrence <= windowLimit) {
+					const after = occurrence + row.length;
+					const next = historyRows[historyIndex + 1];
+					const nextMatches =
+						next === undefined ||
+						next.length < 3 ||
+						stream.startsWith(next, after) ||
+						stream.indexOf(next, after) >= 0;
+					if (nextMatches) {
+						pos = after;
+						matched += row.length;
+						lastMatchedIndex = historyIndex;
+						break;
+					}
+					occurrence = stream.indexOf(row, occurrence + 1);
+				}
+			}
+			consider(pos, matched, lastSignificantIndex < 0 || lastMatchedIndex >= lastSignificantIndex);
+		}
+	}
+	if (bestPos < 0 || bestMatched < 3) return unmatched();
+	const wholeHistory = historyLines.length < 256;
+	const strongCoverage = bestMatched >= historyStream.length * 0.5;
+	const completeTail = wholeHistory && bestEnded;
+	if (!strongCoverage && !completeTail) return unmatched();
+	if (Number.isFinite(expectedEnd) && !completeTail && !nearExpected(bestPos)) return unmatched();
+	return resultAt(bestPos);
+}
+
+export const __mapHostHistoryToFrameForTest = mapHostHistoryToFrame;
+
 type LaneHistory = { rows: string[]; top: number; width: number; offset: number };
 type AnchoredHandoffState = {
 	frameLines: string[];
@@ -1964,6 +2204,23 @@ export class TUI extends Container {
 	#manualOutputNotice = false;
 	#manualPageCells: number | undefined;
 	#hostHistoryTop: number | undefined;
+	#heldTerminalWrites: string[] = [];
+	#hostResizeWriteHold = false;
+	#hostResizeQueryActive = false;
+	#hostResizeGeometryProbeDisabledUntil = 0;
+	#hostResizeProbeUntil = 0;
+	#hostResizeProbeScope = 0;
+	#hostResizeProbeCacheScope = -1;
+	#hostResizeProbeCache: { columns: number; rows: number } | undefined;
+	#hostGeometryOverride: { columns: number; rows: number } | undefined;
+	#stopping = false;
+	#hostResizeEpoch = 0;
+	#hostResizeHandledEpoch = 0;
+	#lastObservedHeight = 0;
+	#hostResizeQueryToken = 0;
+	#hostResizeController: AbortController | undefined;
+	#hostResizeTimeout: ReturnType<typeof setTimeout> | undefined;
+	#pendingHostResizeState: HostResizeState | undefined;
 	#pendingHostOffset: number | undefined;
 	#hostInput: string[] = [];
 	#inFlightHostOffset: number | undefined;
@@ -2131,6 +2388,20 @@ export class TUI extends Container {
 			enableMouse?: boolean;
 			/** Return the acknowledged offset, "unsent" before dispatch, or undefined for an uncertain result. */
 			scrollHistory?: (offsetFromBottom: number) => Promise<number | "unsent" | undefined>;
+			/**
+			 * Authoritative pane geometry/history query used under tmux after a
+			 * resize. The implementation drains earlier output and asks tmux for
+			 * the pane state. Returning undefined or timing out falls back to the
+			 * legacy resize reconciliation.
+			 */
+			queryHostResize?: (options: { signal: AbortSignal }) => Promise<HostResizeState | undefined>;
+			/**
+			 * Lightweight synchronous tmux pane geometry probe used before frame
+			 * writes. tmux applies a window resize to its pane grid before it updates
+			 * the child PTY size and emits SIGWINCH, so probing prevents an old-width
+			 * frame from landing on the new grid.
+			 */
+			queryHostResizeGeometry?: () => { columns: number; rows: number } | undefined;
 			copySelection?: (text: string) => void | Promise<void>;
 			/**
 			 * Trailing debounce for the settled width repair, in ms. `0` disables the
@@ -2861,6 +3132,7 @@ export class TUI extends Container {
 			pin?: "edge" | "stable";
 		},
 	): boolean {
+		this.#hostResizeProbeScope++;
 		const height = this.terminal.rows;
 		const width = this.terminal.columns;
 		if (height <= 0 || width <= 0 || this.#previousLines.length === 0) return false;
@@ -3045,6 +3317,7 @@ export class TUI extends Container {
 	}
 
 	followLiveViewport(): boolean {
+		this.#hostResizeProbeScope++;
 		if (this.#followHostHistory() && this.#manualViewportTop === undefined) return true;
 		try {
 			return this.#followLiveViewport();
@@ -3081,7 +3354,7 @@ export class TUI extends Container {
 		}
 		const liveViewportTop = Math.max(0, liveLines.length - height);
 		if (this.#manualAnchoredResume && !this.#latestHasLiveTail) {
-			this.#appendManualAnchoredResumeTail(liveLines, height);
+			this.#appendManualAnchoredResumeTail(liveLines, width, height);
 		} else {
 			if (this.#manualAnchoredResume) this.#remapManualAnchoredResumeFrontier(liveLines);
 			// Manual paging paints in place. The rows that left the *live* viewport
@@ -3723,7 +3996,12 @@ export class TUI extends Container {
 		this.#resetClickCount();
 		// Seed the observed width so a spurious post-start resize event (iTerm2 tab
 		// activation, the self-sent SIGWINCH after resume) is not read as a reflow.
+		this.#hostGeometryOverride = undefined;
+		this.#hostResizeGeometryProbeDisabledUntil = 0;
+		this.#hostResizeProbeUntil = 0;
+		this.#stopping = false;
 		this.#lastObservedWidth = this.terminal.columns;
+		this.#lastObservedHeight = this.terminal.rows;
 		try {
 			this.terminal.setMouseEnabled?.(this.options.enableMouse === true);
 			this.terminal.start(
@@ -3885,6 +4163,29 @@ export class TUI extends Container {
 		this.#rasterLeases.clear();
 	}
 	#markTerminalUnavailable(settleRenderWaiters = true): void {
+		if (this.#hostResizeQueryActive || this.#hostResizeWriteHold) {
+			this.#hostResizeQueryToken++;
+			if (this.#hostResizeTimeout !== undefined) {
+				clearTimeout(this.#hostResizeTimeout);
+				this.#hostResizeTimeout = undefined;
+			}
+			this.#hostResizeController?.abort();
+			this.#hostResizeController = undefined;
+			this.#hostResizeQueryActive = false;
+			this.#hostResizeWriteHold = false;
+			this.#pendingHostResizeState = undefined;
+		}
+		const held = this.#heldTerminalWrites.join("");
+		this.#heldTerminalWrites = [];
+		if (held.length > 0) {
+			// Best effort before declaring the terminal dead; keep the queued
+			// output observable when the failure was outside this write path.
+			try {
+				this.terminal.write(held);
+			} catch {
+				// The terminal is already unavailable; nothing else can receive it.
+			}
+		}
 		this.#invalidatePreparations();
 		this.#terminalGeneration++;
 		for (const record of this.#rasterCleanup.values()) record.terminalGeneration = this.#terminalGeneration;
@@ -3903,11 +4204,154 @@ export class TUI extends Container {
 
 	/** The only terminal write sink: copy APCs are in-process metadata and never reach the terminal. */
 	#emit(data: string): void {
-		this.terminal.write(stripCopyApcs(data));
+		const emitted = stripCopyApcs(data);
+		if (this.#hostResizeWriteHold) {
+			this.#heldTerminalWrites.push(emitted);
+			return;
+		}
+		this.terminal.write(emitted);
 	}
 
 	#writeTerminal(data: string, deferRenderFailure = false): boolean {
 		return this.#guardTerminalOperation(() => this.#emit(data), !deferRenderFailure);
+	}
+
+	#flushHeldTerminalWrites(): void {
+		if (this.#heldTerminalWrites.length === 0) return;
+		const data = this.#heldTerminalWrites.join("");
+		this.#heldTerminalWrites = [];
+		this.#guardTerminalOperation(() => this.terminal.write(data), true);
+	}
+
+	#cancelHostResizeWait(): void {
+		if (!this.#hostResizeQueryActive && !this.#hostResizeWriteHold && this.#heldTerminalWrites.length === 0) return;
+		this.#hostResizeQueryToken++;
+		if (this.#hostResizeTimeout !== undefined) {
+			clearTimeout(this.#hostResizeTimeout);
+			this.#hostResizeTimeout = undefined;
+		}
+		this.#hostResizeController?.abort();
+		this.#hostResizeController = undefined;
+		this.#hostResizeQueryActive = false;
+		this.#hostResizeWriteHold = false;
+		this.#pendingHostResizeState = undefined;
+		this.#flushHeldTerminalWrites();
+	}
+
+	#shouldStartHostResizeQuery(): boolean {
+		if (
+			this.options.queryHostResize === undefined ||
+			this.terminal.resizePullsHistory !== true ||
+			this.#hostResizeQueryActive ||
+			this.#pendingHostResizeState !== undefined ||
+			this.#previousHeight <= 0
+		) {
+			return false;
+		}
+		return this.#hostResizeEpoch > this.#hostResizeHandledEpoch;
+	}
+
+	#startHostResizeQuery(): void {
+		const query = this.options.queryHostResize;
+		if (!query) return;
+		const deadline = performance.now() + HOST_RESIZE_QUERY_TIMEOUT_MS;
+		const token = ++this.#hostResizeQueryToken;
+		const controller = new AbortController();
+		this.#hostResizeController = controller;
+		this.#hostResizeQueryActive = true;
+		this.#hostResizeWriteHold = true;
+		let settled = false;
+		const finish = (state: HostResizeState | undefined) => {
+			if (settled || token !== this.#hostResizeQueryToken || this.#stopped || !this.terminalAvailable) return;
+			settled = true;
+			if (this.#hostResizeTimeout !== undefined) {
+				clearTimeout(this.#hostResizeTimeout);
+				this.#hostResizeTimeout = undefined;
+			}
+			this.#hostResizeController = undefined;
+			this.#hostResizeQueryActive = false;
+			this.#hostResizeWriteHold = false;
+			this.#hostResizeHandledEpoch = this.#hostResizeEpoch;
+			if (state) {
+				this.#lastObservedWidth = state.columns;
+				this.#lastObservedHeight = state.rows;
+				this.#hostGeometryOverride = { columns: state.columns, rows: state.rows };
+				this.#armHostResizeProbeWindow();
+			} else {
+				this.#hostGeometryOverride = undefined;
+				this.#hostResizeGeometryProbeDisabledUntil = performance.now() + HOST_RESIZE_GEOMETRY_PROBE_BACKOFF_MS;
+			}
+			this.#pendingHostResizeState = state;
+			this.#flushHeldTerminalWrites();
+			if (!this.terminalAvailable || this.#stopped) return;
+			this.#renderRequested = true;
+			process.nextTick(() => this.#renderPreparedFrame());
+		};
+		this.#hostResizeTimeout = setTimeout(() => {
+			this.#hostResizeTimeout = undefined;
+			if (settled || token !== this.#hostResizeQueryToken) return;
+			controller.abort();
+			finish(undefined);
+		}, HOST_RESIZE_QUERY_TIMEOUT_MS);
+		const attempt = async () => {
+			let state: HostResizeState | undefined;
+			let queriedColumns = Number.NaN;
+			let queriedRows = Number.NaN;
+			while (!settled && token === this.#hostResizeQueryToken && performance.now() < deadline) {
+				const terminalColumns = this.terminal.columns;
+				const terminalRows = this.terminal.rows;
+				if (state && state.columns === terminalColumns && state.rows === terminalRows) {
+					finish(state);
+					return;
+				}
+				if (!state || terminalColumns !== queriedColumns || terminalRows !== queriedRows) {
+					queriedColumns = terminalColumns;
+					queriedRows = terminalRows;
+					try {
+						state = await query({ signal: controller.signal });
+					} catch {
+						state = undefined;
+					}
+					if (settled || token !== this.#hostResizeQueryToken) return;
+					if (
+						!state ||
+						!Number.isFinite(state.columns) ||
+						!Number.isFinite(state.rows) ||
+						!Array.isArray(state.historyLines)
+					) {
+						finish(undefined);
+						return;
+					}
+					const liveColumns = this.terminal.columns;
+					const liveRows = this.terminal.rows;
+					if (state.columns === liveColumns && state.rows === liveRows) {
+						finish(state);
+						return;
+					}
+					if (liveColumns !== queriedColumns || liveRows !== queriedRows) continue;
+				}
+				// tmux applies a pane-grid resize before updating the child PTY.
+				// If the lightweight geometry probe confirms the pane state, the
+				// state is authoritative now even while the kernel winsize lags.
+				if (state) {
+					const probe = this.#probeHostResizeGeometry(true);
+					if (probe) {
+						if (state.columns === probe.columns && state.rows === probe.rows) {
+							finish(state);
+							return;
+						}
+						// The pane moved again while the query was in flight.
+						state = undefined;
+						continue;
+					}
+				}
+				// Fall back to terminal-dimension validation for hosts without the
+				// geometry probe, and retry when a resize burst supersedes the state.
+				await new Promise<void>(resolve => setTimeout(resolve, 5));
+			}
+			finish(undefined);
+		};
+		void attempt();
 	}
 
 	#finishScrollbackFrame(): void {
@@ -4150,6 +4594,8 @@ export class TUI extends Container {
 	}
 
 	#stop(temporary: boolean): void {
+		this.#stopping = true;
+		this.#cancelHostResizeWait();
 		if (
 			!temporary &&
 			this.#temporaryBottomChromeBaseLineCount !== undefined &&
@@ -4157,8 +4603,9 @@ export class TUI extends Container {
 			this.#latestRenderedLines.length > 0
 		) {
 			const frame = this.#latestRenderedLines;
-			const width = Math.max(1, this.terminal.columns);
-			const height = Math.max(1, this.terminal.rows);
+			const geometry = this.#probeHostResizeGeometry(true, true) ?? this.#effectiveTerminalGeometry();
+			const width = Math.max(1, geometry.columns);
+			const height = Math.max(1, geometry.rows);
 			if (frame.length > height) {
 				const openTop = Math.max(0, frame.length - height);
 				const transcriptEnd = Math.min(this.#latestRenderedTranscriptLineCount, frame.length);
@@ -4512,10 +4959,25 @@ export class TUI extends Container {
 		// events coalesce inside one frame budget: a 100->90->100 burst would leave
 		// #previousWidth at 100 the whole time, so a commit-keyed debounce would
 		// never see the second transition and could skip the only repair frame.
-		const observedWidth = this.terminal.columns;
+		const terminalWidth = this.terminal.columns;
+		const terminalHeight = this.terminal.rows;
+		if (
+			this.#hostGeometryOverride &&
+			(terminalWidth !== this.#hostGeometryOverride.columns || terminalHeight !== this.#hostGeometryOverride.rows)
+		) {
+			this.#hostGeometryOverride = undefined;
+		}
+		const observedWidth = this.#hostGeometryOverride?.columns ?? terminalWidth;
+		const observedHeight = this.#hostGeometryOverride?.rows ?? terminalHeight;
 		const widthChanged = observedWidth !== this.#lastObservedWidth;
+		const observedHeightChanged = observedHeight !== this.#lastObservedHeight;
 		this.#lastObservedWidth = observedWidth;
-		const heightChanged = this.#previousHeight !== this.terminal.rows;
+		this.#lastObservedHeight = observedHeight;
+		if (widthChanged || observedHeightChanged) {
+			this.#hostResizeEpoch++;
+			this.#armHostResizeProbeWindow();
+		}
+		const heightChanged = this.#previousHeight !== observedHeight;
 		if (widthChanged) this.#scheduleWidthSettleRedraw();
 		this.requestRender(heightChanged && !this.#viewportRepaintHost(), "resize");
 	}
@@ -4672,7 +5134,8 @@ export class TUI extends Container {
 
 	/** The only preparation boundary, before generation capture and all renderer reads. */
 	#renderPreparedFrame(): void {
-		if (this.#stopped || this.#preparationDisposed) return;
+		if (this.#stopped || this.#stopping || this.#preparationDisposed) return;
+		this.#hostResizeProbeScope++;
 		if (!this.terminalAvailable) {
 			this.#markTerminalUnavailable();
 			return;
@@ -4720,6 +5183,12 @@ export class TUI extends Container {
 				return;
 			}
 		}
+		if (this.#hostResizeQueryActive) return;
+		if (this.#shouldStartHostResizeQuery()) {
+			this.#startHostResizeQuery();
+			return;
+		}
+		if (this.#syncObservedHostGeometry()) return;
 		const requestedGeneration = this.#renderRequestedGeneration;
 		this.#renderRequestedGeneration = 0;
 		this.#renderRequested = false;
@@ -4770,7 +5239,7 @@ export class TUI extends Container {
 	}
 
 	#requestRenderCore(force: boolean, source: string, generation: number): void {
-		if (this.#preparationDisposed) return;
+		if (this.#preparationDisposed || this.#stopping) return;
 		if (!this.terminalAvailable) {
 			this.#markTerminalUnavailable();
 			return;
@@ -4864,7 +5333,14 @@ export class TUI extends Container {
 	}
 
 	#scheduleRender(): void {
-		if (this.#preparationDisposed || this.#stopped || this.#renderTimer || !this.#renderRequested) {
+		if (
+			this.#preparationDisposed ||
+			this.#stopped ||
+			this.#stopping ||
+			this.#renderTimer ||
+			this.#hostResizeQueryActive ||
+			!this.#renderRequested
+		) {
 			return;
 		}
 		const elapsed = performance.now() - this.#lastRenderAt;
@@ -6840,6 +7316,7 @@ export class TUI extends Container {
 		fromTop: number,
 		toTop: number,
 	): boolean {
+		if (this.#staleHostFrameGeometry(width, height)) return false;
 		// Keep the scrolling chunks and the final repaint in one synchronized
 		// frame. Otherwise a full-height IND batch exposes an empty viewport.
 		if (!this.#beginScrollbackFrame()) return false;
@@ -6999,7 +7476,7 @@ export class TUI extends Container {
 		return Math.min(mappingStart, this.#anchoredHandoffRowForTokenOffset(lines, pending.pulledPrefixTokens));
 	}
 
-	#appendManualAnchoredResumeTail(liveLines: string[], height: number): void {
+	#appendManualAnchoredResumeTail(liveLines: string[], width: number, height: number): void {
 		const pending = this.#manualAnchoredResume;
 		if (!pending) return;
 		const prefixLines = pending.frameLines.slice(0, pending.frontier);
@@ -7039,6 +7516,10 @@ export class TUI extends Container {
 		let buffer = this.#appendAnchoredHistoryAdmission("", admitted, height);
 		buffer += "\x1b[?25l";
 		buffer = this.#frameSynchronizedOutput(buffer);
+		if (this.#staleHostFrameGeometry(width, height)) {
+			this.#manualAnchoredResume = pending;
+			return;
+		}
 		if (this.#writeRenderBufferAndReanchorImeCursor(buffer, null, liveLines.length)) {
 			this.#scrollbackResumeViewportTop = undefined;
 			this.#suffixContractionFrontier = false;
@@ -7209,7 +7690,7 @@ export class TUI extends Container {
 		frontierSpacerLineCount: number,
 		nextKittyPlacementSpans: KittyPlacementSpan[],
 		liveTailPresent: boolean,
-	): "done" | "continue" | "fallback" {
+	): "done" | "continue" | "fallback" | "skipped" {
 		const handoff = this.#anchoredHandoff;
 		if (!handoff) return "fallback";
 		const prefixLines = handoff.frameLines.slice(0, handoff.frontier);
@@ -7383,6 +7864,7 @@ export class TUI extends Container {
 		const cursor = this.#cursorControlSequence(cursorPos, newLines.length, cursorFromRow);
 		buffer += cursor.seq;
 		buffer = this.#frameSynchronizedOutput(buffer);
+		if (this.#staleHostFrameGeometry(width, height)) return "skipped";
 		const writeSucceeded = this.#writeRenderBufferAndReanchorImeCursor(buffer, cursorPos, newLines.length, () => {
 			this.#previousLines = newLines;
 			this.#previousWidth = width;
@@ -7439,12 +7921,11 @@ export class TUI extends Container {
 					: undefined;
 			this.#refreshPaintedLiveViewportObservation(height);
 		});
-		if (writeSucceeded) {
-			this.#anchoredHandoff = undefined;
-			// Replaying changed output broke the old soft-wrap chain.
-			if (!frameUnchanged) this.#liveResizeSeen = true;
-			else if (newLines.length > handoff.frameLines.length) this.#retainedReflowFrame = newLines;
-		}
+		if (!writeSucceeded) return "skipped";
+		this.#anchoredHandoff = undefined;
+		// Replaying changed output broke the old soft-wrap chain.
+		if (!frameUnchanged) this.#liveResizeSeen = true;
+		else if (newLines.length > handoff.frameLines.length) this.#retainedReflowFrame = newLines;
 		return "done";
 	}
 
@@ -7472,6 +7953,7 @@ export class TUI extends Container {
 			(paintManual ? this.#manualFrontierSpacerLineCount : this.#latestRenderedFrontierSpacerLineCount);
 		const suffixStart = transcriptLineCount + frontierSpacerLineCount;
 		if (height <= 0 || width <= 0) return false;
+		if (this.#staleHostFrameGeometry(width, height)) return false;
 		const maxViewportTop = Math.max(
 			0,
 			!paintManual
@@ -7680,6 +8162,7 @@ export class TUI extends Container {
 		}
 		buffer += cursorSeq;
 		buffer = this.#frameSynchronizedOutput(buffer);
+		if (this.#staleHostFrameGeometry(width, height)) return false;
 		let contentWritten = false;
 		const writeSucceeded = this.#writeRenderBufferAndReanchorImeCursor(
 			buffer,
@@ -7982,12 +8465,24 @@ export class TUI extends Container {
 		this.#widthSettleRenderQueued = false;
 		this.#tabWidthRepairPending = tabWidthRepairPending && this.#manualViewportTop !== undefined;
 		this.#forcedRenderQueued = false;
-		const width = this.terminal.columns;
-		const height = this.terminal.rows;
+		const effectiveGeometry = this.#effectiveTerminalGeometry();
+		const width = effectiveGeometry.columns;
+		const height = effectiveGeometry.rows;
+		if (
+			this.options.queryHostResize !== undefined &&
+			(width !== this.#lastObservedWidth || height !== this.#lastObservedHeight)
+		) {
+			this.requestResizeRender();
+			return;
+		}
+		const hostResizeState = this.#pendingHostResizeState;
+		this.#pendingHostResizeState = undefined;
+		const authoritativeHostResize = hostResizeState !== undefined;
 		let viewportTop = Math.max(0, this.#maxLinesRendered - height);
 		let prevViewportTop = this.#viewportTopRow;
 		let hardwareCursorRow = this.#hardwareCursorRow;
 		const hostPullsHistory = this.terminal.resizePullsHistory === true;
+		const tmuxHostPullsHistory = hostPullsHistory;
 		const hostPulledOnHeightGrowth =
 			frontierPreviousHeight > 0 &&
 			height > frontierPreviousHeight &&
@@ -8256,6 +8751,7 @@ export class TUI extends Container {
 		let usedWindowNormalize = false;
 		let stitched = false;
 		let frontierSpacerLineCount = 0;
+		let earlyHostResize: HostHistoryFrameMap | undefined;
 		let retainedFrontierContraction = false;
 		let strandedContraction = false;
 		let suffixOnlyContraction = false;
@@ -8342,6 +8838,7 @@ export class TUI extends Container {
 			// A terminal growing with its cursor at the bottom restores physical
 			// history rows first. Reconcile in old coordinates before width mapping.
 			if (
+				!authoritativeHostResize &&
 				anchoredBody &&
 				(!reviewingHistory || temporaryBottomChromeOpen) &&
 				!initialRender &&
@@ -8402,6 +8899,7 @@ export class TUI extends Container {
 			const maskPrefix = this.#partialLaneRow?.prefix;
 			let archivedBlanks = 0;
 			if (
+				!authoritativeHostResize &&
 				!reviewingHistory &&
 				(wasLiveTailActive || transcriptRebuildPending || anchoredBody) &&
 				(frontierPreviousWidth === width || anchoredBody) &&
@@ -8424,7 +8922,7 @@ export class TUI extends Container {
 			}
 			// Account for host reflow in the OLD coordinates, before either the
 			// running-card lane or the settled body maps its admitted prefix.
-			if (narrowerReflow) {
+			if (narrowerReflow && !authoritativeHostResize) {
 				const hostPulled =
 					height > frontierPreviousHeight &&
 					hardwareCursorRow === oldBottom &&
@@ -8734,6 +9232,31 @@ export class TUI extends Container {
 					settlingLiveTail ||
 					(anchoredBody &&
 						(this.#inspectionSource || this.#nativeScrollbackViewportTop > 0 || previousLeading > 0)));
+			// Map the authoritative tmux history before padding the live viewport, so
+			// spare rows can go below the transcript instead of above its continuation.
+			if (
+				hostResizeState &&
+				anchoredBody &&
+				!shortTool &&
+				!this.overlayStack.length &&
+				this.#manualViewportTop === undefined &&
+				!this.#temporaryBottomChromeIsRequested() &&
+				this.#temporaryBottomChromeBaseLineCount === undefined
+			) {
+				earlyHostResize = mapHostHistoryToFrame(
+					newLines,
+					hostResizeState.historyLines,
+					leading,
+					sourceTranscriptLineCount,
+					{
+						previousLines: this.#latestRenderedLines,
+						previousFrontier: this.#nativeScrollbackViewportTop,
+						historySize: hostResizeState.historySize,
+						height,
+						fallbackFrontier: this.#nativeScrollbackViewportTop,
+					},
+				);
+			}
 			if (hasStickySuffix && height > 0 && (this.#manualViewportTop === undefined || shortTool)) {
 				// Rebuilds start at their new transcript frontier. Forced redraws use the
 				// captured rendered dimensions rather than their -1 invalidation sentinels.
@@ -8779,10 +9302,29 @@ export class TUI extends Container {
 					retainedFrontierContraction && (suffixOnlyContraction || sourceTranscriptLineCount <= prevViewportTop);
 				// Live output always paints the natural tail. The scrollback frontier
 				// limits admission, not the rows available to the painter.
-				const minimumLineCount =
+				let minimumLineCount =
 					preserveLiveFrontier && !strandedContraction && !alignTail && !anchoredBody
 						? prevViewportTop + height
 						: height;
+				// tmux pulls rows out of history when a pane grows and pushes them in
+				// when it shrinks. Keep the live viewport starting at the first row
+				// after the committed history; if the frame is shorter than that,
+				// pad the spare rows directly above the pinned composer instead of
+				// leaving blank rows between history and the continuation.
+				if (
+					tmuxHostPullsHistory &&
+					anchoredBody &&
+					!shortTool &&
+					this.#manualViewportTop === undefined &&
+					!this.#temporaryBottomChromeIsRequested() &&
+					this.#temporaryBottomChromeBaseLineCount === undefined
+				) {
+					const frontier = Math.min(
+						sourceTranscriptLineCount,
+						earlyHostResize?.frontier ?? this.#nativeScrollbackViewportTop,
+					);
+					minimumLineCount = Math.max(minimumLineCount, frontier + height);
+				}
 				if (shortTool) {
 					// A short tool belongs next to the composer, not at the top of an empty screen.
 					leading = height - newLines.length;
@@ -9009,6 +9551,7 @@ export class TUI extends Container {
 				this.#latestBodyStart = bodyStart;
 				return;
 			}
+			if (outcome === "skipped") return;
 		}
 		const naturalViewportTop = Math.max(0, newLines.length - height);
 		const priorLogicalLineCount = Math.max(this.#previousLines.length, this.#maxLinesRendered);
@@ -9190,6 +9733,35 @@ export class TUI extends Container {
 				this.#nativeScrollbackViewportTop = mapped;
 				if (wasLiveTailActive) this.#liveTailBaselineViewportTop = mapped;
 				this.#scrollbackResumeViewportTop = mapped > naturalViewportTop ? mapped : undefined;
+				this.#suffixContractionFrontier = false;
+				mappedBody = true;
+			}
+		}
+		if (
+			hostResizeState &&
+			anchoredBody &&
+			!chromeOverlayActive &&
+			!chromeOverlayExited &&
+			!this.overlayStack.length &&
+			this.#manualViewportTop === undefined
+		) {
+			const mapped =
+				(earlyHostResize && !earlyHostResize.uncertain ? earlyHostResize : undefined) ??
+				mapHostHistoryToFrame(newLines, hostResizeState.historyLines, leading, nextTranscriptLineCount, {
+					previousLines: previousLogicalFrame,
+					previousFrontier: this.#nativeScrollbackViewportTop,
+					historySize: hostResizeState.historySize,
+					height,
+					fallbackFrontier: this.#nativeScrollbackViewportTop,
+				});
+			if (mapped.uncertain) {
+				mappedBody = true;
+			} else {
+				this.#nativeScrollbackViewportTop = mapped.frontier;
+				this.#archivedMasks = [];
+				this.#partialLaneRow = mapped.prefix ? { row: mapped.frontier, prefix: mapped.prefix } : undefined;
+				if (wasLiveTailActive) this.#liveTailBaselineViewportTop = mapped.frontier;
+				this.#scrollbackResumeViewportTop = mapped.frontier > naturalViewportTop ? mapped.frontier : undefined;
 				this.#suffixContractionFrontier = false;
 				mappedBody = true;
 			}
@@ -9413,6 +9985,7 @@ export class TUI extends Container {
 					: this.#cursorControlSequence(cursorPos, newLines.length, cursorRow);
 			buffer += seq;
 			buffer = this.#frameSynchronizedOutput(buffer);
+			if (this.#staleHostFrameGeometry(width, height)) return;
 			if (
 				!this.#writeRenderBufferAndReanchorImeCursor(buffer, cursorPos, newLines.length, () => {
 					this.#cursorRow = cursorRow;
@@ -9703,7 +10276,7 @@ export class TUI extends Container {
 		// Reflow can archive the last body row; a rewind must show the retained tail.
 		const overlapEnd = (top: number) => {
 			const end = leading + top;
-			const fullyArchived = end === nextTranscriptLineCount && bodyEndArchived;
+			const fullyArchived = end === nextTranscriptLineCount && (bodyEndArchived || hostPullsHistory);
 			return top > naturalViewportTop && (end < nextTranscriptLineCount || fullyArchived) ? end : 0;
 		};
 		if (inspecting && anchoredBody && !initialRender) {
@@ -10257,6 +10830,7 @@ export class TUI extends Container {
 				const { seq, toRow } = this.#cursorControlSequence(cursorPos, newLines.length, targetRow);
 				buffer += seq;
 				buffer = this.#frameSynchronizedOutput(buffer);
+				if (this.#staleHostFrameGeometry(width, height)) return;
 				if (
 					!this.#writeRenderBufferAndReanchorImeCursor(buffer, cursorPos, newLines.length, () => {
 						this.#cursorRow = targetRow;
@@ -10573,6 +11147,7 @@ export class TUI extends Container {
 		// Write entire buffer at once. Once those bytes are accepted, the painted
 		// frame and geometry are authoritative even when the optional IME cursor
 		// write subsequently detaches the terminal.
+		if (this.#staleHostFrameGeometry(width, height)) return;
 		if (
 			!this.#writeRenderBufferAndReanchorImeCursor(
 				buffer,
@@ -10714,6 +11289,91 @@ export class TUI extends Container {
 	}
 
 	#postRenderEmitter: (() => string | PostRenderEmission | null) | undefined;
+
+	#armHostResizeProbeWindow(): void {
+		this.#hostResizeProbeUntil = performance.now() + HOST_RESIZE_PROBE_WINDOW_MS;
+	}
+
+	#probeHostResizeGeometry(fresh = false, force = false): { columns: number; rows: number } | undefined {
+		const probe = this.options.queryHostResizeGeometry;
+		if (!probe || this.options.queryHostResize === undefined) return undefined;
+		const now = performance.now();
+		if (now < this.#hostResizeGeometryProbeDisabledUntil) return undefined;
+		if (!force && (now >= this.#hostResizeProbeUntil || this.#stopping)) return undefined;
+		if (!fresh && this.#hostResizeProbeCacheScope === this.#hostResizeProbeScope && this.#hostResizeProbeCache) {
+			return this.#hostResizeProbeCache;
+		}
+		let geometry: { columns: number; rows: number } | undefined;
+		try {
+			geometry = probe();
+		} catch {
+			geometry = undefined;
+		}
+		if (!geometry) {
+			this.#hostResizeGeometryProbeDisabledUntil = now + HOST_RESIZE_GEOMETRY_PROBE_BACKOFF_MS;
+			return undefined;
+		}
+		if (performance.now() - now >= HOST_RESIZE_GEOMETRY_PROBE_SLOW_MS) {
+			this.#hostResizeGeometryProbeDisabledUntil = performance.now() + HOST_RESIZE_GEOMETRY_PROBE_BACKOFF_MS;
+		}
+		if (!fresh) {
+			this.#hostResizeProbeCacheScope = this.#hostResizeProbeScope;
+			this.#hostResizeProbeCache = geometry;
+		}
+		return geometry;
+	}
+
+	#requestHostResizeFromProbe(probe: { columns: number; rows: number }): void {
+		this.#armHostResizeProbeWindow();
+		if (this.#hostResizeQueryActive) return;
+		if (this.#pendingHostResizeState?.columns === probe.columns && this.#pendingHostResizeState.rows === probe.rows)
+			return;
+		this.#pendingHostResizeState = undefined;
+		this.#hostGeometryOverride = undefined;
+		this.#hostResizeEpoch++;
+		this.#startHostResizeQuery();
+	}
+
+	#effectiveTerminalGeometry(): { columns: number; rows: number } {
+		const terminalColumns = this.terminal.columns;
+		const terminalRows = this.terminal.rows;
+		const override = this.#hostGeometryOverride;
+		if (override) {
+			if (terminalColumns === override.columns && terminalRows === override.rows) {
+				this.#hostGeometryOverride = undefined;
+			}
+			return { columns: override.columns, rows: override.rows };
+		}
+		return { columns: terminalColumns, rows: terminalRows };
+	}
+
+	#syncObservedHostGeometry(): boolean {
+		if (this.options.queryHostResize === undefined) return false;
+		const dimension = this.#effectiveTerminalGeometry();
+		const width = dimension.columns;
+		const height = dimension.rows;
+		const probe = this.#probeHostResizeGeometry();
+		if (probe && (probe.columns !== width || probe.rows !== height)) {
+			this.#requestHostResizeFromProbe(probe);
+			return true;
+		}
+		if (width === this.#lastObservedWidth && height === this.#lastObservedHeight) return false;
+		this.requestResizeRender();
+		return true;
+	}
+
+	#staleHostFrameGeometry(width: number, height: number): boolean {
+		if (this.options.queryHostResize === undefined || this.#stopping) return false;
+		const probe = this.#probeHostResizeGeometry();
+		if (probe && (probe.columns !== width || probe.rows !== height)) {
+			this.#requestHostResizeFromProbe(probe);
+			return true;
+		}
+		const live = this.#effectiveTerminalGeometry();
+		if (live.columns === width && live.rows === height) return false;
+		this.requestResizeRender();
+		return true;
+	}
 
 	#writeRenderBufferAndReanchorImeCursor(
 		buffer: string,

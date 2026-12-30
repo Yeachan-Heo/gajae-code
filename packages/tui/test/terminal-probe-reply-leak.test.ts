@@ -151,6 +151,36 @@ describe("ProcessTerminal probe-reply leaks", () => {
 		await sleep(50);
 		expectNoLeak(["\x1b[1;5R"]);
 	});
+
+	it("delivers normal keys while a drain output probe is pending", async () => {
+		const pending = terminal!.drainOutput();
+		process.stdin.emit("data", Buffer.from("x"));
+		await sleep(20);
+		process.stdin.emit("data", Buffer.from("\x1b[1;1R"));
+		expect(await pending).toBe(true);
+		await sleep(20);
+		expect(received).toContain("x");
+		expectNoLeak(["x"]);
+	});
+
+	it("drops a cursor report that arrives after a drain output timeout", async () => {
+		expect(await terminal!.drainOutput()).toBe(false);
+		process.stdin.emit("data", Buffer.from("\x1b[1;1R"));
+		await sleep(50);
+		expectNoLeak();
+	});
+
+	it("drops a split cursor report that arrives after the drain is aborted", async () => {
+		const controller = new AbortController();
+		const pending = terminal!.drainOutput(controller.signal);
+		controller.abort();
+		expect(await pending).toBe(false);
+		process.stdin.emit("data", Buffer.from("\x1b[1;"));
+		await sleep(15);
+		process.stdin.emit("data", Buffer.from("1R"));
+		await sleep(60);
+		expectNoLeak();
+	});
 });
 
 describe("Tui probe-reply leaks", () => {
