@@ -330,6 +330,10 @@ function unsubscribeFromStdinErrors(subscriber: (err: Error) => void): void {
 type Osc11QuerySource = "startup" | "poll" | "mode2031";
 type Osc11QueuedSource = Exclude<Osc11QuerySource, "startup">;
 
+function isDirectHerdr(): boolean {
+	return $env.TERM_PROGRAM === "herdr" && !isUnderTerminalMultiplexer();
+}
+
 function detectResizeReflow(): Terminal["resizeReflow"] {
 	// A multiplexer owns the pane's history and can reflow independently
 	// of the outer host. Never inherit its cursor-line exception.
@@ -348,11 +352,8 @@ function detectResizeReflow(): Terminal["resizeReflow"] {
 export class ProcessTerminal implements Terminal {
 	readonly resizeReflow: Terminal["resizeReflow"] = detectResizeReflow();
 	readonly resizePullsHistory: Terminal["resizePullsHistory"] = isUnderTmux();
-	readonly resizeAnchor: Terminal["resizeAnchor"] = isUnderPsmux()
-		? "top"
-		: $env.TERM_PROGRAM === "herdr" && !isUnderTerminalMultiplexer()
-			? "bottom"
-			: undefined;
+	readonly reflowCursorLine: Terminal["reflowCursorLine"] = isDirectHerdr();
+	readonly resizeAnchor: Terminal["resizeAnchor"] = isUnderPsmux() ? "top" : isDirectHerdr() ? "bottom" : undefined;
 	#wasRaw = false;
 	#inputHandler?: (data: string) => void;
 	#resizeHandler?: () => void;
