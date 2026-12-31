@@ -556,8 +556,7 @@ export class ManagedTaskPersistence {
 			return session;
 		};
 		const publication = this.#publication?.();
-		if (!publication) return open(false);
-		if (!publication.withPublication) throw new Error("Managed Task publication authority is unavailable");
+		if (!publication?.withPublication) return open(false);
 		return publication.withPublication(() => open(true));
 	}
 
@@ -582,8 +581,7 @@ export class ManagedTaskPersistence {
 			});
 		};
 		const publication = this.#publication?.();
-		if (!publication) return publish();
-		if (!publication.withPublication) throw new Error("Managed Task publication authority is unavailable");
+		if (!publication?.withPublication) return publish();
 		return publication.withPublication(publish);
 	}
 
@@ -599,8 +597,7 @@ export class ManagedTaskPersistence {
 			return publishReviewFindingsArtifact(artifacts, this.#taskId, findings, assertPublicationOwner);
 		};
 		const publication = this.#publication?.();
-		if (!publication) return publish();
-		if (!publication.withPublication) throw new Error("Managed Task publication authority is unavailable");
+		if (!publication?.withPublication) return publish();
 		return publication.withPublication(publish);
 	}
 }
