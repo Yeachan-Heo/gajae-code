@@ -554,6 +554,8 @@ async function writeVideoAudio(
 	maxBytes: number,
 ): Promise<void> {
 	const seek = Math.max(0, start - 0.5);
+	// Seeking to zero can make FFmpeg skip real samples at the start of MP4/AAC audio.
+	const inputSeek = seek > 0 ? ["-ss", seek.toFixed(6)] : [];
 	await decode(
 		input,
 		"ffmpeg",
@@ -561,8 +563,7 @@ async function writeVideoAudio(
 			"-nostdin",
 			"-abort_on",
 			"empty_output",
-			"-ss",
-			seek.toFixed(6),
+			...inputSeek,
 			"-i",
 			input.arg,
 			"-ss",

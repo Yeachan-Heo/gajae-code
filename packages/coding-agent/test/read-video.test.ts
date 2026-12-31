@@ -43,6 +43,18 @@ function canEncodeFixture(args: string[]): boolean {
 	}
 }
 
+function wavPcm(bytes: Uint8Array): Uint8Array {
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	let offset = 12;
+	while (offset + 8 <= bytes.length) {
+		const id = new TextDecoder().decode(bytes.subarray(offset, offset + 4));
+		const size = view.getUint32(offset + 4, true);
+		if (id === "data") return bytes.subarray(offset + 8, Math.min(bytes.length, offset + 8 + size));
+		offset += 8 + size + (size % 2);
+	}
+	throw new Error("WAV has no data chunk");
+}
+
 function symlinkCreationAllowed(): boolean {
 	const dir = fsSync.mkdtempSync(path.join(os.tmpdir(), "read-video-symlink-probe-"));
 	try {
@@ -352,6 +364,43 @@ describe("read tool video files", () => {
 			expect(transcribe).toHaveBeenCalledTimes(1);
 		},
 	);
+
+	test.skipIf(!hasMediaBinaries)("preserves the opening PCM samples when transcribing MP4/AAC audio", async () => {
+		let productWav: Uint8Array | undefined;
+		using transcribe = spyOn(transcriber, "transcribe").mockImplementation(async file => {
+			productWav = await Bun.file(file).bytes();
+			return "Speech fixture.";
+		});
+		const result = await runRead(createSession(workspaceDir), "clip.mp4:0-1:transcript");
+		expect(textOutput(result)).toBe("Speech fixture.");
+		expect(transcribe).toHaveBeenCalledTimes(1);
+		if (!productWav) throw new Error("Expected extracted transcript WAV");
+
+		const directPath = path.join(tempDir, "direct-start.wav");
+		runFfmpeg([
+			"-nostdin",
+			"-abort_on",
+			"empty_output",
+			"-i",
+			videoPath,
+			"-ss",
+			"0.000000",
+			"-t",
+			"1.000000",
+			"-vn",
+			"-ac",
+			"1",
+			"-ar",
+			"16000",
+			"-map",
+			"0:a:0",
+			"-c:a",
+			"pcm_s16le",
+			directPath,
+		]);
+		const directWav = await Bun.file(directPath).bytes();
+		expect(wavPcm(productWav)).toEqual(wavPcm(directWav));
+	});
 
 	test.skipIf(!canEncodeVideoWebm)("transcribes a whole video WebM without a media-capable model", async () => {
 		const name = "video-speech.webm";
