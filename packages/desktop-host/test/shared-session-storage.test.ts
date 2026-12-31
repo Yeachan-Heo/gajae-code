@@ -153,10 +153,12 @@ async function fixture(model?: Model) {
 		frames,
 		/** Waits for the workspace refresh a bootstrap started in the background. */
 		refreshed: () => host.workspacesRefreshed(),
-		restart: async (expectedCloseFailure?: string) => {
+		restart: async (expectedCloseFailure?: string, count = 1) => {
 			if (expectedCloseFailure)
 				await expect(host.close()).rejects.toMatchObject({
-					errors: [expect.objectContaining({ message: expect.stringContaining(expectedCloseFailure) })],
+					errors: Array.from({ length: count }, () =>
+						expect.objectContaining({ message: expect.stringContaining(expectedCloseFailure) }),
+					),
 				});
 			else await host.close();
 			await Promise.all(created.map(result => result.session.awaitDisposeCompletion()));
@@ -1814,6 +1816,45 @@ test("a catalog save during a new conversation's materialization does not persis
 	expect(after.sessions.map(row => row.id).sort()).toEqual([h.session.id, created.id].sort());
 	expect(after.sessions.find(row => row.id === created.id)?.file).toBeTruthy();
 });
+
+for (const failCompensation of [false, true]) {
+	test.if(process.platform !== "win32")(
+		`creation rollback syncs row removal before cleanup (compensation fails: ${failCompensation})`,
+		async () => {
+			const h = await controlledFixture();
+			const open = fs.open;
+			let transcript: string | undefined;
+			let presentDuringCompensation: boolean | undefined;
+			using observed = vi.spyOn(fs, "open").mockImplementation(async (name, flags, mode) => {
+				const handle = await open(name, flags, mode);
+				if (name !== h.dataDir) return handle;
+				const sync = handle.sync.bind(handle);
+				handle.sync = async () => {
+					const row = (await readCatalog(h.dataDir)).sessions.find(item => item.id !== h.session.id);
+					if (row && !transcript) {
+						transcript = path.join(h.agentDir, "sessions", row.file);
+						throw new Error("publication sync failed");
+					}
+					if (!row && transcript && presentDuringCompensation === undefined) {
+						presentDuringCompensation = await Bun.file(transcript).exists();
+						if (failCompensation) throw new Error("compensation sync failed");
+					}
+					await sync();
+				};
+				return handle;
+			});
+			await expect(h.call("session.create", { projectId: h.project.id })).rejects.toThrow(
+				failCompensation ? "Session publication and owned cleanup failed" : "directory sync failed",
+			);
+			observed.mockRestore();
+			expect(presentDuringCompensation).toBe(true);
+			if (!transcript) throw new Error("No published transcript");
+			expect(await Bun.file(transcript).exists()).toBe(failCompensation);
+			expect((await readCatalog(h.dataDir)).sessions.map(row => row.id)).toEqual([h.session.id]);
+			await h.restart("directory sync failed", failCompensation ? 2 : 1);
+		},
+	);
+}
 
 test("a released conversation never shows a credential the app knows, in its view or its history", async () => {
 	const h = await controlledFixture();

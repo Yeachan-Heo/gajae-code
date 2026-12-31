@@ -2375,6 +2375,10 @@ export class DesktopHost {
 			if (metadata.title !== previousTitle) this.#publishSnapshot();
 			return live;
 		} catch (error) {
+			// The rename may already have published the row, even if its directory sync
+			// rejected. Keep it out of later snapshots while the writer retires.
+			const publicationAttempted = createdHere && !this.#creating.has(metadata.id);
+			if (publicationAttempted) this.#creating.add(metadata.id);
 			metadata.title = previousTitle;
 			if (manualRelease) {
 				metadata.manualRelease = true;
@@ -2400,6 +2404,9 @@ export class DesktopHost {
 			// Only a proven-stopped writer may have its unpublished transcript removed.
 			if (createdHere && released) {
 				try {
+					// Serialize compensation behind every earlier snapshot. If this fails,
+					// retain the transcript: a crash may restore a catalog that still names it.
+					if (publicationAttempted) await this.#save();
 					await this.#discardUnpublishedTranscript(metadata);
 				} catch (cleanup) {
 					failures.push(cleanup);
