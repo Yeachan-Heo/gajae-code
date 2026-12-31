@@ -259,7 +259,7 @@ test("a broker that predates the marker refuses the close of an owner's row as p
 	expect(await stillAlive(h.owner)).toBe(true);
 });
 
-test("the same broker does signal a row that carries the process incarnation (why the owner's row omits it)", async () => {
+test("a row carrying only the process incarnation cannot pin signal authority without a lifecycle request", async () => {
 	process.env[LEGACY_BROKER_ENV] = "1";
 	const h = await ownerRow(
 		"owner-legacy-identity",
@@ -271,9 +271,9 @@ test("the same broker does signal a row that carries the process incarnation (wh
 		{ sessionId: "owner-legacy-identity" },
 		"owner-legacy-identity-key",
 	);
-	expect(answer).toMatchObject({ ok: true, result: { note: expect.stringContaining("sent SIGTERM") } });
-	expect(await stillAlive(h.owner)).toBe(false);
-	expect(h.owner.signalCode).toBe("SIGTERM");
+	expect(answer).toMatchObject({ ok: false, error: { code: "close_refused" } });
+	expect(await stillAlive(h.owner)).toBe(true);
+	expect(h.owner.signalCode).toBeNull();
 }, 20_000);
 
 test("a broker advertises owner-routed close in its discovery; one that predates it does not", async () => {

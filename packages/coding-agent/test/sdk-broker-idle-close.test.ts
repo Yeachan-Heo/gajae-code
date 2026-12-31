@@ -4,7 +4,11 @@ import * as path from "node:path";
 import { Broker } from "../src/sdk/broker/broker";
 import { endpointIncarnation } from "../src/sdk/broker/endpoint-authority";
 import { getBrokerIdentityKey } from "../src/sdk/broker/identity";
-import { setLifecycleCommandResolverForTest } from "../src/sdk/broker/lifecycle";
+import {
+	setLifecycleCommandResolverForTest,
+	setProcessIncarnationForTest,
+	writeEffectMarker,
+} from "../src/sdk/broker/lifecycle";
 import { processIncarnation } from "../src/sdk/broker/process-incarnation";
 import { SpawnAuthorityStore } from "../src/sdk/broker/spawn-authority";
 import { createSpawnSubstrateProvider } from "../src/sdk/broker/spawn-substrate";
@@ -472,6 +476,96 @@ test("an authority-targeted close completes when a graceful host retires behind 
 	} finally {
 		await host.broker.index.append({ type: "host_unregistered", ...fence }).catch(() => undefined);
 		await host.cleanup();
+	}
+}, 20_000);
+
+test("a retired target with a reused pid never signals an unregistered successor marker", async () => {
+	const root = await fs.mkdtemp(path.join(import.meta.dirname, ".tmp-retired-pid-"));
+	const agentDir = path.join(root, "agent");
+	const cwd = path.join(root, "workspace");
+	const stateRoot = path.join(root, "state");
+	const sessionId = "reused-pid-successor";
+	const pid = process.pid;
+	const currentIncarnation = processIncarnation(pid);
+	if (!currentIncarnation) throw new Error("Missing current process incarnation");
+	const retiredIncarnation = "linux:1";
+	const broker = new Broker({ agentDir });
+	const signals: NodeJS.Signals[] = [];
+	try {
+		await fs.mkdir(cwd, { recursive: true });
+		await fs.mkdir(path.join(stateRoot, "sdk"), { recursive: true });
+		// Simulate the OS reusing the retired pid: the broker observes the current
+		// process incarnation at that pid while the retired row keeps its old one.
+		setProcessIncarnationForTest(broker, candidate =>
+			candidate === pid ? currentIncarnation : processIncarnation(candidate),
+		);
+		const endpointGeneration = 3;
+		const endpointMtimeMs = 1_000_000;
+		const locator = { cwd, worktreeRoot: null, stateRoot };
+		await broker.index.append({
+			type: "host_registered",
+			sessionId,
+			locator,
+			endpointGeneration,
+			pid,
+			hostIncarnation: retiredIncarnation,
+			endpointMtimeMs,
+			lifecycleRequestId: "retired-request",
+		});
+		await broker.index.append({
+			type: "host_unregistered",
+			sessionId,
+			locator,
+			endpointGeneration,
+			pid,
+			hostIncarnation: retiredIncarnation,
+			endpointMtimeMs,
+			lifecycleRequestId: "retired-request",
+		});
+		// The resumed successor publishes its marker before its registration is visible.
+		await writeEffectMarker(stateRoot, sessionId, {
+			pid,
+			effectMarker: "successor-request",
+			incarnation: currentIncarnation,
+		});
+		const handleRequest = broker.handleRequest.bind(broker);
+		const requestSpy = spyOn(broker, "handleRequest").mockImplementation(async (operation, ...rest) =>
+			operation === "session.get_endpoint"
+				? { ok: false, error: { code: "resource_gone", message: "session endpoint is gone" } }
+				: await handleRequest(operation, ...rest),
+		);
+		const kill = spyOn(process, "kill").mockImplementation((candidate, signal) => {
+			if (signal === "SIGTERM" || signal === "SIGKILL") {
+				if (candidate === pid) signals.push(signal);
+				throw new Error("Test blocked process signal");
+			}
+			return true;
+		});
+		try {
+			await broker.index.refresh();
+			const row = broker.index.listSessions().sessions.find(session => session.sessionId === sessionId);
+			if (!row) throw new Error("Missing retired row");
+			const incarnation = endpointIncarnation(row, sessionId);
+			if (!incarnation) throw new Error("Missing endpoint incarnation");
+			const response = await broker.handleRequest(
+				"session.close",
+				{
+					sessionId,
+					endpointGeneration,
+					endpointIncarnation: incarnation,
+				},
+				"retired-reused-pid",
+			);
+			expect(signals).toEqual([]);
+			expect(response).toMatchObject({ ok: false, error: { code: "close_refused" } });
+		} finally {
+			kill.mockRestore();
+			requestSpy.mockRestore();
+		}
+	} finally {
+		setProcessIncarnationForTest(broker, undefined);
+		await broker.stop().catch(() => undefined);
+		await fs.rm(root, { recursive: true, force: true });
 	}
 }, 20_000);
 
