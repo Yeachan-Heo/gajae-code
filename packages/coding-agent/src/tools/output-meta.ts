@@ -1898,13 +1898,13 @@ async function wrappedExecute(
 					enabled: true,
 					stage: "shaping",
 					outcome: "skipped",
-					reason: "scorer-error",
+					reason: "redaction-failed",
 					sourceBytes,
 					triggerBytes: spotlightTriggerBytes(spotlightConfig, "search"),
 					tokensBefore: approxTokens,
 					tokensAfter: approxTokens,
 					...spotlightConfigProof(spotlightConfig),
-					decisionFallback: { enabled: false, attempted: false },
+					decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
 				};
 			} else if (
 				single &&

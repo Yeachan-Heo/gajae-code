@@ -440,6 +440,8 @@ export interface BashExecutorOptions {
 		| (() => SpotlightCallContext | undefined | Promise<SpotlightCallContext | undefined>);
 	/** Fail-closed eligibility failure recorded when the caller could not build a safe Spotlight context. */
 	spotlightContextFailureReason?: SpotlightSkipReason;
+	/** Post-shape notices the caller will append; reserved from exhaustive inline budgets. */
+	spotlightNoticeText?: string;
 	/** Stable secrets captured at tool admission for the Spotlight scorer and call context. */
 	spotlightSecretSnapshot?: OutboundSecretSnapshot;
 	/** Existing provider credential access for the opt-in decision fallback. */
@@ -1201,10 +1203,13 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				const baselineText = options?.baselineIncludesTruncationNotice
 					? `${summary.output}${formatOutputNotice(baselineMeta.get())}`
 					: summary.output;
+				const noticeText = options?.spotlightNoticeText ?? "";
+				const exhaustiveBudget =
+					resolveSpotlightExhaustiveMaxInlineBytes(settings) - Buffer.byteLength(noticeText, "utf-8");
 				const projectionResult = await buildExhaustiveProjection({
 					sourceText: spotlightSource.text,
 					matchMode: "all-lines",
-					maxInlineBytes: resolveSpotlightExhaustiveMaxInlineBytes(settings),
+					maxInlineBytes: exhaustiveBudget,
 					signal: options?.signal,
 					...(options?.artifactPublisher
 						? {
@@ -1245,7 +1250,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 						sourceBytes: Buffer.byteLength(spotlightSource.text, "utf-8"),
 						triggerBytes: spotlightTriggerBytes(spotlightConfig, "bash"),
 						tokensBefore: estimateTextTokensHeuristic(baselineText),
-						tokensAfter: estimateTextTokensHeuristic(projection.text),
+						tokensAfter: estimateTextTokensHeuristic(projection.text + noticeText),
 						...spotlightConfigProof(spotlightConfig),
 						decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
 						exhaustive: {
@@ -1360,7 +1365,8 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			tokensBefore: rawFinalSpotlightDecision.tokensBefore ?? fallbackTokens,
 			tokensAfter: rawFinalSpotlightDecision.tokensAfter ?? fallbackTokens,
 		};
-		const saveNotice = minimizedSaveResult ? minimizedSaveNotice(minimizedSaveResult, summary) : undefined;
+		const saveNotice =
+			!spotlightProjection && minimizedSaveResult ? minimizedSaveNotice(minimizedSaveResult, summary) : undefined;
 		const artifactFailureDiagnostic = spotlightProjection
 			? undefined
 			: minimizedSaveResult?.status === "failed"
@@ -1372,6 +1378,8 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 						artifactId: _ignoredArtifactId,
 						artifactTruncatedBytes: _ignoredArtifactTruncatedBytes,
 						artifactFailureDiagnostic: _ignoredArtifactFailureDiagnostic,
+						elidedBytes: _ignoredElidedBytes,
+						elidedLines: _ignoredElidedLines,
 						...rest
 					} = summary;
 					return rest;

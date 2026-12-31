@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentTool, AgentToolContext } from "@gajae-code/agent-core";
+import type { AgentTool, AgentToolContext, AgentToolResult } from "@gajae-code/agent-core";
 import { Settings } from "../../src/config/settings";
 import { executeBash } from "../../src/exec/bash-executor";
 import { createReadonlySessionManager, SessionManager } from "../../src/session/session-manager";
@@ -16,6 +16,8 @@ import { buildExhaustiveProjection } from "../../src/spotlight/exhaustive";
 import { isEnumerativeRequest, isExhaustiveRequest } from "../../src/spotlight/intent";
 import { shapeSpotlightResult, shapeSpotlightResultDetailed } from "../../src/spotlight/shape";
 import type { SpotlightCallContext, SpotlightScorer } from "../../src/spotlight/types";
+import type { ToolSession } from "../../src/tools";
+import { BashTool } from "../../src/tools/bash";
 import { wrapToolWithMetaNotice } from "../../src/tools/output-meta";
 
 const tempRoots: string[] = [];
@@ -41,6 +43,13 @@ function context(overrides: Partial<SpotlightCallContext> = {}): SpotlightCallCo
 		source: "",
 		...overrides,
 	};
+}
+
+function textOf(result: AgentToolResult): string {
+	return result.content
+		.filter((block): block is { type: "text"; text: string } => block.type === "text")
+		.map(block => block.text)
+		.join("\n");
 }
 
 describe("exhaustive request projection", () => {
@@ -584,6 +593,220 @@ describe("exhaustive request projection", () => {
 		}
 	});
 
+	test("all-lines exhaustive projection treats literal untrusted-content marker lines as data", async () => {
+		const source = "<untrusted-content>\nalpha\nbeta\n</untrusted-content>\n";
+		const built = await buildExhaustiveProjection({
+			sourceText: source,
+			matchMode: "all-lines",
+			maxInlineBytes: 10_000,
+		});
+		expect(built.ok).toBe(true);
+		if (!built.ok) return;
+		expect(built.projection.matchedLines).toBe(4);
+		expect(built.projection.text).toContain("<untrusted-content>");
+		expect(built.projection.text).toContain("</untrusted-content>");
+	});
+
+	test("BashTool exhaustive output reserves post-shape timeout notices inside the inline cap", async () => {
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "List every EVENT_APPLY line and report the exact count." }],
+			timestamp: Date.now(),
+		});
+		const settings = Settings.isolated({
+			"spotlight.enabled": true,
+			"tools.maxInlineResultBytes": 1,
+			"tools.bashOutputTailBytes": 1,
+		});
+		const session = {
+			cwd: process.cwd(),
+			hasUI: false,
+			skills: [],
+			getSessionFile: () => null,
+			settings,
+			getSessionSpawns: () => "*",
+			getSessionId: () => "spotlight-notice-reserve",
+			getAgentId: () => "0-Main",
+			captureArtifactPublication: () => (content: string, type: string) => manager.saveArtifact(content, type),
+		} as unknown as ToolSession;
+		const context = {
+			settings,
+			sessionManager: createReadonlySessionManager(manager),
+		} as unknown as AgentToolContext;
+		try {
+			const result = await new BashTool(session).execute(
+				"notice-reserve",
+				{
+					command: `seq 1 400 | awk '{printf "%d EVENT_APPLY payload padding padding\\n", $1}'`,
+					timeout: 999_999,
+				},
+				undefined,
+				undefined,
+				context,
+			);
+			const meta = (
+				result.details as
+					| {
+							meta?: { spotlight?: { stage?: string; outcome?: string }; truncation?: unknown };
+					  }
+					| undefined
+			)?.meta;
+			const text = textOf(result);
+			expect(meta?.spotlight).toMatchObject({ stage: "exhaustive", outcome: "projected" });
+			expect(text).toContain("Timeout clamped to");
+			expect(Buffer.byteLength(text, "utf-8")).toBeLessThanOrEqual(1024);
+		} finally {
+			await settings.close();
+		}
+	}, 20_000);
+
+	test("BashTool exhaustive head-page metadata ignores baseline head/tail middle elision", async () => {
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "List every EVENT_APPLY line and report the exact count." }],
+			timestamp: Date.now(),
+		});
+		const settings = Settings.isolated({
+			"spotlight.enabled": true,
+			"tools.bashOutputHeadBytes": 256,
+			"tools.bashOutputTailBytes": 1,
+			"tools.maxInlineResultBytes": 1,
+		});
+		const session = {
+			cwd: process.cwd(),
+			hasUI: false,
+			skills: [],
+			getSessionFile: () => null,
+			settings,
+			getSessionSpawns: () => "*",
+			getSessionId: () => "spotlight-head-page",
+			getAgentId: () => "0-Main",
+			captureArtifactPublication: () => (content: string, type: string) => manager.saveArtifact(content, type),
+		} as unknown as ToolSession;
+		const context = {
+			settings,
+			sessionManager: createReadonlySessionManager(manager),
+		} as unknown as AgentToolContext;
+		try {
+			const result = await new BashTool(session).execute(
+				"head-page-meta",
+				{
+					command: `seq 1 400 | awk '{printf "%d EVENT_APPLY payload padding padding\\n", $1}'`,
+					timeout: 5,
+				},
+				undefined,
+				undefined,
+				context,
+			);
+			const meta = (
+				result.details as
+					| {
+							meta?: {
+								spotlight?: { stage?: string; outcome?: string };
+								truncation?: {
+									direction?: string;
+									noticeOwner?: string;
+									shownRange?: { start?: number; end?: number };
+									elidedLines?: number;
+								};
+							};
+					  }
+					| undefined
+			)?.meta;
+			expect(meta?.spotlight).toMatchObject({ stage: "exhaustive", outcome: "projected" });
+			expect(meta?.truncation).toMatchObject({ direction: "head", noticeOwner: "body" });
+			expect(meta?.truncation?.shownRange?.start).toBe(1);
+			expect(meta?.truncation?.elidedLines).toBeUndefined();
+		} finally {
+			await settings.close();
+		}
+	}, 20_000);
+
+	test("Bash exhaustive projection reserves caller notice bytes inside the inline cap", async () => {
+		const cwd = await tempDir();
+		const lines = Array.from({ length: 400 }, (_, i) =>
+			i % 3 === 0
+				? `${i + 1} EVENT_APPLY ordinal=${i / 3 + 1} payload padding`
+				: `${i + 1} INFO heartbeat payload padding`,
+		);
+		await fs.writeFile(path.join(cwd, "events.log"), `${lines.join("\n")}\n`);
+		const settings = Settings.isolated({
+			"spotlight.enabled": true,
+			"tools.maxInlineResultBytes": 1,
+			"tools.bashOutputTailBytes": 1,
+		});
+		const noticeText = "\n\nSome post-shape notice padding padding padding";
+		try {
+			const result = await executeBash("grep EVENT_APPLY events.log", {
+				cwd,
+				timeout: 5_000,
+				settings,
+				spotlightContext: context({
+					task: "List every EVENT_APPLY line and report the exact count.",
+					recentTask: "List every EVENT_APPLY line and report the exact count.",
+				}),
+				spotlightNoticeText: noticeText,
+				artifactPublisher: async () => ({ status: "published", artifactId: "art-notice" }),
+				oneShot: true,
+			});
+			expect(result.spotlight).toMatchObject({ stage: "exhaustive", outcome: "projected" });
+			expect(Buffer.byteLength(result.output, "utf-8") + Buffer.byteLength(noticeText, "utf-8")).toBeLessThanOrEqual(
+				1024,
+			);
+		} finally {
+			await settings.close();
+		}
+	});
+
+	test("search Spotlight records redaction-failed when secrets cannot load", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-search-secret-status-"));
+		const project = path.join(root, "project");
+		const agent = path.join(root, "agent");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agent, { recursive: true });
+		try {
+			await Bun.write(
+				path.join(agent, "config.yml"),
+				"secrets:\n  enabled: true\nspotlight:\n  enabled: true\n  minBytes: 100\n  decision:\n    enabled: true\n",
+			);
+			await Bun.write(path.join(agent, "secrets.yml"), "broken: [yaml\n");
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir: agent });
+			const manager = SessionManager.inMemory();
+			const input = Array.from({ length: 300 }, (_, i) => `*${i + 1}|EVENT_APPLY padding padding padding`).join(
+				"\n",
+			);
+			const tool = {
+				name: "search",
+				description: "",
+				parameters: { type: "object", properties: {} },
+				execute: async () => ({ content: [{ type: "text", text: input }] }),
+			} as unknown as AgentTool;
+			try {
+				const result = await wrapToolWithMetaNotice(tool).execute("search-secret-fail", {}, undefined, undefined, {
+					settings,
+					sessionManager: createReadonlySessionManager(manager),
+				} as unknown as AgentToolContext);
+				const meta = (
+					result.details as
+						| {
+								meta?: {
+									spotlight?: { reason?: string; decisionFallback?: { enabled?: boolean } };
+								};
+						  }
+						| undefined
+				)?.meta;
+				expect(meta?.spotlight?.reason).toBe("redaction-failed");
+				expect(meta?.spotlight?.decisionFallback?.enabled).toBe(true);
+			} finally {
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
 	test("buildExhaustiveProjection rejects small budgets instead of flooring at 512 bytes", async () => {
 		const source = `${Array.from({ length: 200 }, (_, i) => `${i + 1} EVENT_APPLY row`).join("\n")}\n`;
 		expect(
@@ -667,9 +890,63 @@ describe("exhaustive request projection", () => {
 			} finally {
 				await malformedBaseUrl.close();
 			}
+			await Bun.write(
+				path.join(agent, "config.yml"),
+				`spotlight:\n  enabled: true\n  decision:\n    enabled: true\n    backend: openai\n    baseUrl: ${serverUrl}\n    model: 123\n`,
+			);
+			const malformedModel = await Settings.loadReadonly({ cwd: project, agentDir: agent });
+			try {
+				expect(resolveSpotlightDecisionConfig(malformedModel)).toBeUndefined();
+			} finally {
+				await malformedModel.close();
+			}
+			await Bun.write(
+				path.join(agent, "config.yml"),
+				`spotlight:\n  enabled: true\n  decision:\n    enabled: true\n    backend: openai\n    baseUrl: ${serverUrl}\n    timeoutMs: bad\n`,
+			);
+			const malformedTimeout = await Settings.loadReadonly({ cwd: project, agentDir: agent });
+			try {
+				expect(resolveSpotlightDecisionConfig(malformedTimeout)).toBeUndefined();
+			} finally {
+				await malformedTimeout.close();
+			}
 			expect(requests).toBe(0);
 		} finally {
 			server.stop(true);
+		}
+	});
+
+	test("malformed Spotlight switch values fail closed", async () => {
+		const root = await tempDir();
+		const project = path.join(root, "project");
+		const agent = path.join(root, "agent");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agent, { recursive: true });
+		await Bun.write(
+			path.join(agent, "config.yml"),
+			`spotlight:\n  enabled: "false"\n  url: http://127.0.0.1:9/score\n`,
+		);
+		const disabled = await Settings.loadReadonly({ cwd: project, agentDir: agent });
+		try {
+			expect(disabled.get("spotlight.enabled")).not.toBe(true);
+			expect(resolveSpotlightConfig(disabled)).toBeUndefined();
+		} finally {
+			await disabled.close();
+		}
+		await Bun.write(
+			path.join(agent, "config.yml"),
+			`spotlight:\n  enabled: true\n  preview:\n    enabled: "false"\n  guards:\n    enabled: 1\n  exhaustive:\n    enabled: "nope"\n`,
+		);
+		const malformedSwitches = await Settings.loadReadonly({ cwd: project, agentDir: agent });
+		try {
+			expect(resolveSpotlightConfig(malformedSwitches)).toMatchObject({
+				previewEnabled: false,
+				lossyPreviewEnabled: false,
+				guardsEnabled: false,
+				exhaustiveEnabled: false,
+			});
+		} finally {
+			await malformedSwitches.close();
 		}
 	});
 
@@ -951,12 +1228,12 @@ describe("exhaustive request projection", () => {
 
 	test("soft-frame eviction preserves protected status lines in frame positions", async () => {
 		const lines = Array.from({ length: 100 }, (_, i) => {
-			if (i === 1) return "status=404 padding padding padding padding padding padding";
+			if (i === 2) return "status=404 padding padding padding padding padding padding";
 			if (i === 30) return `rare exception event ${"x".repeat(260)}`;
 			return `row ${i} heartbeat padding padding padding padding padding`;
 		});
 		const text = `${lines.join("\n")}\n`;
-		const baselineText = [lines[0], lines[1], lines[30], ...lines.slice(96)].join("\n");
+		const baselineText = [lines[0], lines[1], lines[2], lines[30], ...lines.slice(96)].join("\n");
 		const result = await shapeSpotlightResult({
 			text,
 			baselineText,

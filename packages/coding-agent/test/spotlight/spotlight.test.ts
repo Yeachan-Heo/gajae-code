@@ -552,18 +552,18 @@ describe("Spotlight line shaping", () => {
 			artifact: { existingId: "grouped-headings-1" },
 		});
 		expect(result).not.toBeNull();
+		const shaped = result!.text;
+		expect(shaped).toContain("target-needle match");
+		expect(shaped).toContain(targetGroup[0]!);
+		expect(shaped).toContain(targetGroup[1]!);
 		for (const group of groups) {
-			const text = result!.text;
-			if (text.includes(group[1]!)) expect(text).toContain(group[0]!);
-			if (text.includes(group[2]!)) {
-				expect(text).toContain(group[0]!);
-				expect(text).toContain(group[1]!);
+			if (shaped.includes(group[1]!)) expect(shaped).toContain(group[0]!);
+			if (shaped.includes(group[2]!)) {
+				expect(shaped).toContain(group[0]!);
+				expect(shaped).toContain(group[1]!);
 			}
 		}
-		if (result!.text.includes("target-needle")) {
-			expect(result!.text).toContain(targetGroup[0]!);
-			expect(result!.text).toContain(targetGroup[1]!);
-		}
+		expect(groups.some(group => !shaped.includes(group[2]!))).toBe(true);
 	});
 
 	test("returns null when the scorer fails, throws, cancels, or the artifact cannot be saved", async () => {
@@ -926,6 +926,9 @@ describe("Spotlight tool-result integration", () => {
 		expect(await Bun.file(artifactPath!).text()).toBe(originalText);
 		const artifactLines = originalText.split("\n");
 		expect(meta!.shaping!.totalLines).toBe(artifactLines.length);
+		expect(meta!.shaping!.omittedRanges.reduce((total, range) => total + (range.end - range.start + 1), 0)).toBe(
+			meta!.shaping!.totalLines - meta!.shaping!.keptLines,
+		);
 		const firstRange = meta!.shaping!.omittedRanges[0]!;
 		expect(firstRange.start).toBeGreaterThanOrEqual(2);
 		expect(text).toMatch(new RegExp(`lines? ${firstRange.start}(?:-${firstRange.end})? omitted`));
@@ -1965,7 +1968,7 @@ describe("Spotlight security and route regressions", () => {
 				)?.meta;
 				expect(meta?.shaping).toBeUndefined();
 				expect(meta?.spotlight?.outcome).toBe("skipped");
-				expect(meta?.spotlight?.reason).toBe("scorer-error");
+				expect(meta?.spotlight?.reason).toBe("redaction-failed");
 
 				await Bun.write(path.join(agent, "secrets.yml"), '- type: regex\n  content: "[invalid"\n');
 				expect((await loadSecretsWithStatus(project, agent)).failed).toBe(true);
@@ -2402,6 +2405,140 @@ describe("Spotlight security and route regressions", () => {
 		}
 	});
 
+	test("ACP locally truncated Bash clears baseline retention state for complete exhaustive projection", async () => {
+		const settings = Settings.isolated({
+			"async.enabled": false,
+			"bash.autoBackground.enabled": false,
+			"spotlight.enabled": true,
+			"spotlight.minBytes": 100,
+			"tools.bashOutputHeadBytes": 0,
+			"tools.bashOutputTailBytes": 1024,
+			"tools.maxInlineResultBytes": 16,
+			"tools.artifactSpillThreshold": 100_000,
+		});
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "List every EVENT_APPLY line and report the exact count." }],
+			timestamp: Date.now(),
+		});
+		const lines = Array.from({ length: 210 }, (_, i) =>
+			i % 7 === 0 ? `${i + 1} EVENT_APPLY payload` : `${i + 1} INFO heartbeat`,
+		);
+		const stubText = `${lines.join("\n")}\n`;
+		const handle: ClientBridgeTerminalHandle = {
+			terminalId: "term-spotlight-locally-truncated",
+			waitForExit: async () => ({ exitCode: 0, signal: null }),
+			currentOutput: async () => ({ output: stubText, truncated: false }),
+			kill: async () => {},
+			release: async () => {},
+		};
+		const bridge: ClientBridge = { capabilities: { terminal: true }, createTerminal: async () => handle };
+		const session = {
+			cwd: process.cwd(),
+			hasUI: false,
+			skills: [],
+			getSessionFile: () => null,
+			settings,
+			getClientBridge: () => bridge,
+			getSessionId: () => "acp-locally-truncated-session",
+			getAgentId: () => "0-Main",
+			captureArtifactPublication: () => (content: string, type: string) => manager.saveArtifact(content, type),
+		} as unknown as ToolSession;
+		const context = {
+			settings,
+			sessionManager: createReadonlySessionManager(manager),
+		} as unknown as AgentToolContext;
+		try {
+			const result = await new BashTool(session).execute(
+				"acp-locally-truncated",
+				{ command: "list-events" },
+				undefined,
+				undefined,
+				context,
+			);
+			const meta = (
+				result.details as
+					| {
+							meta?: {
+								spotlight?: { stage?: string; outcome?: string; reason?: string };
+								truncation?: unknown;
+							};
+					  }
+					| undefined
+			)?.meta;
+			const text = textOf(result);
+			expect(meta?.spotlight).toMatchObject({
+				stage: "exhaustive",
+				outcome: "projected",
+				reason: "complete-list",
+			});
+			expect(text).toContain("[exhaustive: 210 non-empty output lines; complete list]");
+			expect(text).not.toContain("artifact://");
+			expect(text).not.toContain("(output truncated)");
+			expect(meta?.truncation).toBeUndefined();
+		} finally {
+			await settings.close();
+		}
+	});
+
+	test("ACP client-terminal Bash records skipped Spotlight metadata for truncated output", async () => {
+		const settings = Settings.isolated({
+			"async.enabled": false,
+			"bash.autoBackground.enabled": false,
+			"spotlight.enabled": true,
+			"spotlight.minBytes": 100,
+			"tools.bashOutputTailBytes": 1024,
+		});
+		const manager = SessionManager.inMemory();
+		const lines = Array.from({ length: 300 }, (_, i) => `row ${i + 1} payload padding padding`);
+		const stubText = `${lines.join("\n")}\n`;
+		const handle: ClientBridgeTerminalHandle = {
+			terminalId: "term-spotlight-truncated",
+			waitForExit: async () => ({ exitCode: 0, signal: null }),
+			currentOutput: async () => ({ output: stubText, truncated: true }),
+			kill: async () => {},
+			release: async () => {},
+		};
+		const bridge: ClientBridge = { capabilities: { terminal: true }, createTerminal: async () => handle };
+		const session = {
+			cwd: process.cwd(),
+			hasUI: false,
+			skills: [],
+			getSessionFile: () => null,
+			settings,
+			getClientBridge: () => bridge,
+			getSessionSpawns: () => "*",
+			getSessionId: () => "acp-truncated-session",
+			getAgentId: () => "0-Main",
+			captureArtifactPublication: () => undefined,
+		} as unknown as ToolSession;
+		const context = {
+			settings,
+			sessionManager: createReadonlySessionManager(manager),
+		} as unknown as AgentToolContext;
+		try {
+			const result = await new BashTool(session).execute(
+				"acp-truncated",
+				{ command: "cat-events" },
+				undefined,
+				undefined,
+				context,
+			);
+			const meta = (
+				result.details as
+					| {
+							meta?: { spotlight?: { stage?: string; outcome?: string; reason?: string; sourceBytes?: number } };
+					  }
+					| undefined
+			)?.meta;
+			expect(meta?.spotlight).toMatchObject({ stage: "shaping", outcome: "skipped", reason: "truncated-source" });
+			expect(meta?.spotlight?.sourceBytes ?? 0).toBeGreaterThanOrEqual(0);
+		} finally {
+			await settings.close();
+		}
+	});
+
 	test("ACP client-terminal Bash records redaction-failed metadata when secrets cannot load", async () => {
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-acp-secret-status-"));
 		const project = path.join(root, "project");
@@ -2740,6 +2877,70 @@ describe("Spotlight security and route regressions", () => {
 				expect(message?.meta?.shaping?.kind).toBe("spotlight");
 				expect(message?.meta?.spotlight?.enabled).toBe(true);
 				expect(message?.meta?.spotlight?.outcome).toBe("shaped");
+			} finally {
+				await session.dispose();
+			}
+		} finally {
+			authStorage.close();
+			await settings.close();
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	test("public AgentSession.executeBash records head-page metadata for exhaustive pageable results", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-session-exhaustive-"));
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"spotlight.enabled": true,
+			"tools.bashOutputTailBytes": 1,
+			"tools.maxInlineResultBytes": 1,
+		});
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "List every EVENT_APPLY line and report the exact count." }],
+			timestamp: Date.now(),
+		});
+		const authStorage = await AuthStorage.create(path.join(root, "testauth.db"));
+		try {
+			const modelRegistry = new ModelRegistry(authStorage);
+			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+			if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
+			const agent = new Agent({
+				initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+			});
+			const session = new AgentSession({
+				agent,
+				sessionManager: manager,
+				settings,
+				modelRegistry,
+			});
+			try {
+				const command = `seq 1 400 | awk '{printf "%d EVENT_APPLY payload padding padding\\n", $1}'`;
+				const result = await session.executeBash(command);
+				expect(result.spotlight).toMatchObject({
+					stage: "exhaustive",
+					outcome: "projected",
+					reason: "pageable-original",
+				});
+				expect(result.spotlight?.exhaustive?.pageable).toBe(true);
+				const message = session.messages.at(-1) as
+					| {
+							role?: string;
+							meta?: {
+								spotlight?: { stage?: string; exhaustive?: { pageable?: boolean } };
+								truncation?: {
+									direction?: string;
+									noticeOwner?: string;
+									shownRange?: { start?: number; end?: number };
+								};
+							};
+					  }
+					| undefined;
+				expect(message?.role).toBe("bashExecution");
+				expect(message?.meta?.spotlight).toMatchObject({ stage: "exhaustive" });
+				expect(message?.meta?.truncation).toMatchObject({ direction: "head", noticeOwner: "body" });
+				expect(message?.meta?.truncation?.shownRange?.start).toBe(1);
 			} finally {
 				await session.dispose();
 			}

@@ -814,6 +814,30 @@ describe("opt-in decision-model fallback", () => {
 		expect(outcome.shaped!.text).toContain("row 0051 lease renewal rejected clock skew payload");
 	});
 
+	test("empty request context fails closed without sending a decision request", async () => {
+		const server = serverWith(() => jsonResponse({}));
+		const scorer = new DecisionBlockSpotlightScorer({
+			backend: "openai",
+			baseUrl: `${server.url}/v1`,
+			authStorage: fakeAuthStorage("test-key"),
+			timeoutMs: 2_000,
+		});
+		expect(
+			await scorer.score(
+				["noise row", "more noise"],
+				makeContext({ task: "", recentTask: "", intent: "", searchTerms: "" }),
+			),
+		).toBeNull();
+		expect(server.requests).toHaveLength(0);
+		expect(scorer.lastSkipReason()).toBe("decision-no-match");
+		expect(scorer.decisionFallbackMeta()).toMatchObject({
+			enabled: true,
+			attempted: false,
+			requests: 0,
+			outcome: "no-match",
+		});
+	});
+
 	test("candidate-bound falls back to today's output without calling the decision model", async () => {
 		const server = serverWith(() => jsonResponse({}));
 		const scorer = new Bm25DecisionFallbackScorer({

@@ -66,7 +66,12 @@ export function resolveSpotlightDecisionConfig(settings: Settings | undefined): 
 	else if (rawBackend === "opengateway") backend = "opengateway";
 	else return undefined;
 	const rawModel = settings.get("spotlight.decision.model");
-	const model = typeof rawModel === "string" && rawModel.trim().length > 0 ? rawModel.trim() : undefined;
+	let model: string | undefined;
+	if (rawModel !== undefined && rawModel !== null) {
+		if (typeof rawModel !== "string") return undefined;
+		const trimmedModel = rawModel.trim();
+		if (trimmedModel.length > 0) model = trimmedModel;
+	}
 	const rawBaseUrl = settings.get("spotlight.decision.baseUrl");
 	let baseUrl: string | undefined;
 	if (rawBaseUrl !== undefined && rawBaseUrl !== null) {
@@ -82,13 +87,14 @@ export function resolveSpotlightDecisionConfig(settings: Settings | undefined): 
 			baseUrl = configuredBaseUrl;
 		}
 	}
-	const configuredTimeout = Math.trunc(
-		settings.get("spotlight.decision.timeoutMs") ?? SPOTLIGHT_DECISION_TIMEOUT_DEFAULT_MS,
-	);
-	const timeoutMs = Math.min(
-		SPOTLIGHT_DECISION_TIMEOUT_MAX_MS,
-		Math.max(1, Number.isFinite(configuredTimeout) ? configuredTimeout : SPOTLIGHT_DECISION_TIMEOUT_DEFAULT_MS),
-	);
+	const rawTimeout = settings.get("spotlight.decision.timeoutMs");
+	let timeoutMs = SPOTLIGHT_DECISION_TIMEOUT_DEFAULT_MS;
+	if (rawTimeout !== undefined && rawTimeout !== null) {
+		if (typeof rawTimeout !== "number" || !Number.isFinite(rawTimeout)) return undefined;
+		const configuredTimeout = Math.trunc(rawTimeout);
+		if (configuredTimeout < 1) return undefined;
+		timeoutMs = Math.min(SPOTLIGHT_DECISION_TIMEOUT_MAX_MS, configuredTimeout);
+	}
 	return {
 		enabled: true,
 		backend,
@@ -114,8 +120,22 @@ export function spotlightTriggerBytes(config: Pick<SpotlightConfig, "minBytes">,
  * with an http(s) URL the existing HTTP scorer is used. There is no default
  * remote endpoint, and a non-empty invalid URL keeps today's refusal.
  */
+function strictBooleanSetting(
+	settings: Settings,
+	key:
+		| "spotlight.preview.enabled"
+		| "spotlight.preview.lossy"
+		| "spotlight.guards.enabled"
+		| "spotlight.exhaustive.enabled",
+	defaultValue: boolean,
+): boolean {
+	const raw = settings.get(key);
+	if (raw === undefined || raw === null) return defaultValue;
+	return typeof raw === "boolean" ? raw : false;
+}
+
 export function resolveSpotlightConfig(settings: Settings | undefined): SpotlightConfig | undefined {
-	if (!settings?.get("spotlight.enabled")) return undefined;
+	if (settings?.get("spotlight.enabled") !== true) return undefined;
 	const rawUrl = settings.get("spotlight.url");
 	const configuredUrl = typeof rawUrl === "string" ? rawUrl.trim() : "";
 	let url: string | undefined;
@@ -139,10 +159,10 @@ export function resolveSpotlightConfig(settings: Settings | undefined): Spotligh
 		...(url !== undefined ? { url } : {}),
 		timeoutMs,
 		minBytes,
-		previewEnabled: settings.get("spotlight.preview.enabled") !== false,
-		lossyPreviewEnabled: settings.get("spotlight.preview.lossy") === true,
-		guardsEnabled: settings.get("spotlight.guards.enabled") !== false,
-		exhaustiveEnabled: settings.get("spotlight.exhaustive.enabled") !== false,
+		previewEnabled: strictBooleanSetting(settings, "spotlight.preview.enabled", true),
+		lossyPreviewEnabled: strictBooleanSetting(settings, "spotlight.preview.lossy", false),
+		guardsEnabled: strictBooleanSetting(settings, "spotlight.guards.enabled", true),
+		exhaustiveEnabled: strictBooleanSetting(settings, "spotlight.exhaustive.enabled", true),
 	};
 }
 

@@ -58,7 +58,11 @@ function parseSource(sourceText: string, matchMode: ExhaustiveMatchMode): Parsed
 	if (raw.length > 0 && raw[raw.length - 1] === "") raw.pop();
 	const first = raw[0];
 	const last = raw[raw.length - 1];
-	const fenced = raw.length >= 2 && first === "<untrusted-content>" && last === "</untrusted-content>";
+	const fenced =
+		matchMode === "formatted-search" &&
+		raw.length >= 2 &&
+		first === "<untrusted-content>" &&
+		last === "</untrusted-content>";
 	const start = fenced ? 1 : 0;
 	const end = fenced ? raw.length - 1 : raw.length;
 	const displayEntries: SourceEntry[] = [];

@@ -764,6 +764,7 @@ export async function shapeSpotlightResultDetailed(input: ShapeSpotlightInput): 
 		if (!finalized) return skip("no-saving");
 
 		const totalLines = splitLines(input.text).lines.length;
+		const retainedFenceLines = fenced ? 2 : 0;
 		const shaped: ShapeSpotlightSuccess = {
 			text: finalized.text,
 			meta: {
@@ -773,7 +774,7 @@ export async function shapeSpotlightResultDetailed(input: ShapeSpotlightInput): 
 				tokensAfter: finalized.tokensAfter,
 				capturedTokensBefore,
 				totalLines,
-				keptLines: finalized.keptLines,
+				keptLines: finalized.keptLines + retainedFenceLines,
 				omittedRanges: finalized.omittedRanges,
 			},
 		};

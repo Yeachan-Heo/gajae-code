@@ -91,8 +91,9 @@ today's output rather than allocating unbounded per-line state.
 
 When `spotlight.decision.enabled` is the boolean `true` (default `false`) and Spotlight has
 no configured URL, `Bm25DecisionFallbackScorer` runs local BM25 first. Malformed decision
-settings are fail-closed: a non-boolean enable value, an unrecognized backend, or a
-non-http(s) base URL resolves no decision config and sends no decision request. The
+settings are fail-closed: a non-boolean enable value, an unrecognized backend, a
+non-string model, a non-numeric/non-finite timeout, or a non-http(s) base URL
+resolves no decision config and sends no decision request. The
 decision model is called only when BM25 returns no usable signal; it is never
 called when Spotlight is disabled, when BM25 returns scores, or for an
 enumerative/list-all request. It reuses the existing `DecisionClient`
@@ -431,7 +432,10 @@ the complete source, not merely the count banner. The behavior has its own
 ## Independent switches and local records
 
 Preview, guards, and exhaustive handling each have separate switches so an
-ON-only ablation can isolate one feature without turning Spotlight off. The live
+ON-only ablation can isolate one feature without turning Spotlight off. Only the
+boolean `true` enables Spotlight; default-on sub-switches keep their boolean
+default and disable on boolean `false` or any malformed non-boolean value,
+which fails closed instead of leaving a feature enabled. The live
 runner's `--arms` profiles write and record exact settings per arm, and its
 local records include stage, reason, tokens before/after, follow-up reads, model
 requests, decision requests, and actual assistant-message cost when available.

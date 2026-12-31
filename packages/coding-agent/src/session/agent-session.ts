@@ -43035,7 +43035,17 @@ export class AgentSession {
 						}),
 					)
 					.get()
-			: outputMeta().truncationFromSummary(result, { direction: "tail" }).get();
+			: outputMeta()
+					.truncationFromSummary(result, {
+						direction:
+							result.spotlight?.stage === "exhaustive" && result.spotlight.exhaustive?.pageable === true
+								? "head"
+								: "tail",
+						...(result.spotlight?.stage === "exhaustive" && result.spotlight.exhaustive?.pageable === true
+							? { noticeOwner: "body" as const }
+							: {}),
+					})
+					.get();
 		const meta = result.spotlight ? { ...(rawMeta ?? {}), spotlight: result.spotlight } : rawMeta;
 		const bashMessage: BashExecutionMessage = {
 			role: "bashExecution",

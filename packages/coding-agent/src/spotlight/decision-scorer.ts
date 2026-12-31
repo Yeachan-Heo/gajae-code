@@ -213,6 +213,9 @@ export class DecisionBlockSpotlightScorer implements SpotlightScorer {
 		const requestText = [context.recentTask, context.task, context.intent, context.searchTerms]
 			.filter(part => part.trim().length > 0)
 			.join("\n");
+		if (requestText.trim().length === 0) {
+			return fail("decision-no-match", base("no-match", { attempted: false }));
+		}
 		const evidence = `Tool output ranking request:\n${requestText}`;
 		const questions = blocksResult.blocks.map((block, index) => ({
 			type: "choice" as const,
