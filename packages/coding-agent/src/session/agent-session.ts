@@ -30611,6 +30611,7 @@ export class AgentSession {
 					if (!exactRetirement) revokeExactMcpControls(this);
 					await exactRetirement?.commit();
 					revokeExactMcpControls(this);
+					this.retireSessionAgentModelOverrides();
 					this.#rekeyJobManagerForSessionIdentity(previousSessionIdentity, previousSessionFile);
 				} catch (error) {
 					try {
@@ -30663,7 +30664,6 @@ export class AgentSession {
 					SessionManager.claimProcessCwdOwnership(forkedManager);
 				}
 				this.#bindMoveListeners();
-				this.retireSessionAgentModelOverrides();
 				this.#commitSessionTransition();
 				this.#dropCopiedRestartSeedMessages();
 				settleForkPredecessorWork();
