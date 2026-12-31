@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { AgentToolContext } from "@gajae-code/agent-core";
 import * as compaction from "@gajae-code/agent-core/compaction";
 import { getBundledModel } from "@gajae-code/ai";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
@@ -10,6 +11,7 @@ import { Settings } from "@gajae-code/coding-agent/config/settings";
 import { type CreateAgentSessionOptions, createAgentSession } from "@gajae-code/coding-agent/sdk";
 import type { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import {
+	createReadonlySessionManager,
 	type ReadonlySessionManager,
 	SessionManager,
 	SessionManagerTestHooks,
@@ -21,8 +23,11 @@ import { attachExactMcpControls, getExactMcpControls } from "../src/runtime-mcp/
 import { reconciliationStorePath } from "../src/sdk/bus/reconciliation-store";
 import * as sdkRuntime from "../src/sdk/host/session-runtime";
 import { ArtifactManager } from "../src/session/artifacts";
+import type { ClientBridge } from "../src/session/client-bridge";
 import type { HostSessionStorage } from "../src/session/host-session-storage";
+import * as spotlightConfig from "../src/spotlight/config";
 import { BUILTIN_TOOL_DESCRIPTORS, LazyAgentTool, type ToolSession } from "../src/tools";
+import { BashTool } from "../src/tools/bash";
 import * as bashUrls from "../src/tools/bash-skill-urls";
 import * as scrapers from "../src/web/scrapers/types";
 import { createSessionStorage } from "./fixtures/host-session-storage-module";
@@ -146,6 +151,17 @@ function textOf(result: { content?: ReadonlyArray<{ type?: string; text?: string
 		.filter(block => block.type === "text")
 		.map(block => block.text ?? "")
 		.join("");
+}
+
+function deferSpotlightSecretSnapshot(): { entered: Promise<void>; proceed: () => void } {
+	const entered = Promise.withResolvers<void>();
+	const proceed = Promise.withResolvers<void>();
+	vi.spyOn(spotlightConfig, "loadOutboundSecretSnapshot").mockImplementation(async () => {
+		entered.resolve();
+		await proceed.promise;
+		return undefined;
+	});
+	return { entered: entered.promise, proceed: () => proceed.resolve() };
 }
 
 describe("SDK output artifact allocation", () => {
@@ -1396,6 +1412,238 @@ describe("SDK output artifact allocation", () => {
 		} finally {
 			release.resolve();
 			await session.dispose();
+		}
+	});
+
+	for (const mode of ["async", "foreground"] as const) {
+		for (const race of ["owner", "abort"] as const) {
+			it(`keeps dispatch evidence: ${mode} Bash refuses registration after Spotlight wait loses ${race === "owner" ? "owner" : "cancellation"}`, async () => {
+				const { session } = await createFixture("explicit", { asyncJobs: true, toolNames: ["bash"] });
+				const controller = new AbortController();
+				const deferred = deferSpotlightSecretSnapshot();
+				try {
+					await enableColdRetirement(session);
+					session.settings.set("spotlight.enabled", true);
+					session.settings.set("secrets.enabled", true);
+					const bash = session.getToolByName("bash");
+					const jobs = session.getAsyncJobManager();
+					if (!bash || !jobs) throw new Error("Expected async Bash");
+					const register = vi.spyOn(jobs, "register");
+					const marker = path.join(session.sessionManager.getCwd(), `dispatch-${mode}-${race}.marker`);
+					const context = {
+						sessionManager: createReadonlySessionManager(session.sessionManager),
+					} as unknown as AgentToolContext;
+					const pending = bash.execute(
+						`dispatch-evidence-${mode}-${race}`,
+						{ command: `printf leaked > '${marker}'`, async: mode === "async" },
+						controller.signal,
+						undefined,
+						context,
+					);
+					await withTimeout(deferred.entered, 3_000, "Missing Spotlight wait");
+					if (race === "owner") expect(await session.fork()).toBe(true);
+					else controller.abort();
+					deferred.proceed();
+					await expect(pending).rejects.toThrow(
+						race === "owner" ? "Tool session owner changed" : "Operation aborted",
+					);
+					expect(register).not.toHaveBeenCalled();
+					expect(fs.existsSync(marker)).toBe(false);
+				} finally {
+					deferred.proceed();
+					await session.dispose();
+				}
+			});
+		}
+	}
+
+	for (const race of ["owner", "abort"] as const) {
+		it(`keeps dispatch evidence: ACP Bash releases capacity and skips terminal creation after Spotlight wait loses ${race === "owner" ? "owner" : "cancellation"}`, async () => {
+			const { session } = await createFixture("explicit", { asyncJobs: true, toolNames: ["bash"] });
+			const controller = new AbortController();
+			const deferred = deferSpotlightSecretSnapshot();
+			try {
+				await enableColdRetirement(session);
+				session.settings.set("spotlight.enabled", true);
+				session.settings.set("secrets.enabled", true);
+				const createTerminal = vi.fn(async () => {
+					throw new Error("createTerminal must not be called");
+				});
+				session.setClientBridge({
+					capabilities: { terminal: true },
+					createTerminal,
+				} as unknown as ClientBridge);
+				const bash = session.getToolByName("bash");
+				const jobs = session.getAsyncJobManager();
+				if (!bash || !jobs) throw new Error("Expected ACP Bash");
+				const reserve = vi.spyOn(jobs, "reserveCapacity");
+				const release = vi.spyOn(jobs, "releaseCapacity");
+				const marker = path.join(session.sessionManager.getCwd(), `dispatch-acp-${race}.marker`);
+				const context = {
+					sessionManager: createReadonlySessionManager(session.sessionManager),
+				} as unknown as AgentToolContext;
+				const pending = bash.execute(
+					`dispatch-evidence-acp-${race}`,
+					{ command: `printf leaked > '${marker}'` },
+					controller.signal,
+					undefined,
+					context,
+				);
+				await withTimeout(deferred.entered, 3_000, "Missing Spotlight wait");
+				expect(reserve).toHaveBeenCalledTimes(1);
+				const admission = reserve.mock.results[0]?.value;
+				if (race === "owner") expect(await session.fork()).toBe(true);
+				else controller.abort();
+				deferred.proceed();
+				await expect(pending).rejects.toThrow(
+					race === "owner" ? "Tool session owner changed" : "Operation aborted",
+				);
+				expect(createTerminal).not.toHaveBeenCalled();
+				expect(admission).toBeDefined();
+				expect(release).toHaveBeenCalledWith(admission);
+				expect(fs.existsSync(marker)).toBe(false);
+			} finally {
+				deferred.proceed();
+				await session.dispose();
+			}
+		});
+	}
+
+	for (const race of ["owner", "abort"] as const) {
+		it(`keeps dispatch evidence: direct Bash refuses execution after Spotlight wait loses ${race === "owner" ? "owner" : "cancellation"}`, async () => {
+			const cwd = fs.mkdtempSync(path.join(os.tmpdir(), `pi-sdk-direct-dispatch-${Snowflake.next()}-`));
+			tempDirs.push(cwd);
+			const controller = new AbortController();
+			const deferred = deferSpotlightSecretSnapshot();
+			const sessionId = `direct-dispatch-${Snowflake.next()}`;
+			let owner = Symbol("direct dispatch owner");
+			try {
+				const settings = Settings.isolated({ "spotlight.enabled": true, "secrets.enabled": true });
+				const session = {
+					cwd,
+					hasUI: false,
+					settings,
+					getSessionFile: () => null,
+					getSessionId: () => sessionId,
+					getSessionIdentityGeneration: () => 1,
+					getArtifactOwnerToken: () => owner,
+					getSessionSpawns: () => "*",
+					getAsyncJobManager: () => undefined,
+					getClientBridge: () => undefined,
+				} as unknown as ToolSession;
+				const context = {
+					sessionManager: createReadonlySessionManager(SessionManager.inMemory(cwd)),
+				} as unknown as AgentToolContext;
+				const marker = path.join(cwd, `dispatch-direct-${race}.marker`);
+				const pending = new BashTool(session).execute(
+					`dispatch-evidence-direct-${race}`,
+					{ command: `printf leaked > '${marker}'` },
+					controller.signal,
+					undefined,
+					context,
+				);
+				await withTimeout(deferred.entered, 3_000, "Missing Spotlight wait");
+				if (race === "owner") owner = Symbol("successor direct owner");
+				else controller.abort();
+				deferred.proceed();
+				await expect(pending).rejects.toThrow(
+					race === "owner" ? "Tool session owner changed" : "Operation aborted",
+				);
+				expect(fs.existsSync(marker)).toBe(false);
+			} finally {
+				deferred.proceed();
+			}
+		});
+	}
+
+	it("keeps dispatch evidence: non-interactive PTY Bash refuses execution after Spotlight wait loses its owner", async () => {
+		const { session } = await createFixture("explicit", { asyncJobs: true, toolNames: ["bash"] });
+		const deferred = deferSpotlightSecretSnapshot();
+		try {
+			await enableColdRetirement(session);
+			session.settings.set("spotlight.enabled", true);
+			session.settings.set("secrets.enabled", true);
+			const bash = session.getToolByName("bash");
+			if (!bash) throw new Error("Expected PTY Bash");
+			const marker = path.join(session.sessionManager.getCwd(), "dispatch-pty-fallback.marker");
+			const context = {
+				sessionManager: createReadonlySessionManager(session.sessionManager),
+			} as unknown as AgentToolContext;
+			const pending = bash.execute(
+				"dispatch-evidence-pty-fallback",
+				{ command: `printf leaked > '${marker}'`, pty: true },
+				undefined,
+				undefined,
+				context,
+			);
+			await withTimeout(deferred.entered, 3_000, "Missing Spotlight wait");
+			expect(await session.fork()).toBe(true);
+			deferred.proceed();
+			await expect(pending).rejects.toThrow("Tool session owner changed");
+			expect(fs.existsSync(marker)).toBe(false);
+		} finally {
+			deferred.proceed();
+			await session.dispose();
+		}
+	});
+
+	it("keeps dispatch evidence: interactive PTY releases capacity and never starts after its owner changes", async () => {
+		const cwd = fs.mkdtempSync(path.join(os.tmpdir(), `pi-sdk-pty-dispatch-${Snowflake.next()}-`));
+		tempDirs.push(cwd);
+		const sessionId = `pty-dispatch-${Snowflake.next()}`;
+		let owner = Symbol("pty dispatch owner");
+		const jobs = new AsyncJobManager({ maxRunningJobs: 2, onJobComplete: async () => {} });
+		const previousGjcNoPty = Bun.env.GJC_NO_PTY;
+		const previousPiNoPty = Bun.env.PI_NO_PTY;
+		delete Bun.env.GJC_NO_PTY;
+		delete Bun.env.PI_NO_PTY;
+		try {
+			const session = {
+				cwd,
+				hasUI: false,
+				settings: Settings.isolated({
+					"async.enabled": false,
+					"bash.autoBackground.enabled": false,
+				}),
+				getSessionFile: () => null,
+				getSessionId: () => sessionId,
+				getSessionIdentityGeneration: () => 1,
+				getArtifactOwnerToken: () => owner,
+				getSessionSpawns: () => "*",
+				getAsyncJobManager: () => jobs,
+				getClientBridge: () => {
+					owner = Symbol("successor pty owner");
+					return undefined;
+				},
+			} as unknown as ToolSession;
+			const reserve = vi.spyOn(jobs, "reserveCapacity");
+			const release = vi.spyOn(jobs, "releaseCapacity");
+			const context = {
+				hasUI: true,
+				ui: {},
+				sessionManager: createReadonlySessionManager(SessionManager.inMemory(cwd)),
+			} as unknown as AgentToolContext;
+			const marker = path.join(cwd, "dispatch-pty.marker");
+			await expect(
+				new BashTool(session).execute(
+					"dispatch-evidence-pty",
+					{ command: `printf leaked > '${marker}'`, pty: true },
+					undefined,
+					undefined,
+					context,
+				),
+			).rejects.toThrow("Tool session owner changed");
+			expect(reserve).toHaveBeenCalledTimes(1);
+			const admission = reserve.mock.results[0]?.value;
+			expect(admission).toBeDefined();
+			expect(release).toHaveBeenCalledWith(admission);
+			expect(fs.existsSync(marker)).toBe(false);
+		} finally {
+			if (previousGjcNoPty === undefined) delete Bun.env.GJC_NO_PTY;
+			else Bun.env.GJC_NO_PTY = previousGjcNoPty;
+			if (previousPiNoPty === undefined) delete Bun.env.PI_NO_PTY;
+			else Bun.env.PI_NO_PTY = previousPiNoPty;
+			await jobs.dispose();
 		}
 	});
 

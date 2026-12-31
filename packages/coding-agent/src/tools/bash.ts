@@ -1354,6 +1354,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		onCompletion?: (jobId: string, backgrounded: boolean) => void;
 		/** Immutable attempt-scoped tool call id, when executed via a tool call. */
 		toolCallId?: string;
+		assertDispatch: () => void;
 		artifactPublication: SessionArtifactPublication | undefined;
 		/** Accepted activity declaration, mirrored into job progress and result details. */
 		activity?: BashActivityDeclaration;
@@ -1382,6 +1383,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			backgrounded ? { async: { state: "failed", jobId, type: "bash" }, ...activityDetails } : undefined;
 		const completion = Promise.withResolvers<ManagedBashJobCompletion>();
 
+		options.assertDispatch();
 		const jobId = manager.register(
 			"bash",
 			label,
@@ -2255,6 +2257,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 
 		const assertOwner = captureToolArtifactOwner(this.session);
 		const artifactPublication = captureBashArtifactPublication(this.session);
+		const assertDispatchReady = (): void => {
+			throwIfAborted(signal);
+			assertOwner();
+		};
 		const ptyUi = !asyncRequested && canUseInteractiveBashPty(pty, ctx) ? ctx?.ui : undefined;
 		const prepared = await this.#prepareBashExecution(
 			{ command: rawCommand, env: rawEnv, timeout: rawTimeout, cwd },
@@ -2284,6 +2290,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			);
 		}
 		if (directMasterSpawn && masterCapability !== undefined && !asyncRequested) {
+			assertDispatchReady();
 			return await this.#executeDirectMasterSpawn(
 				command,
 				commandCwd,
@@ -2307,6 +2314,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				throw new ToolError("Async job manager unavailable for this session.");
 			}
 			const spotlightInvocation = await this.#spotlightContextFor(command, toolCallId, ctx);
+			assertDispatchReady();
 			const job = this.#startManagedBashJob({
 				await: awaitRequested,
 				command,
@@ -2322,6 +2330,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				onUpdate,
 				startBackgrounded: true,
 				toolCallId,
+				assertDispatch: assertDispatchReady,
 				artifactPublication,
 				activity,
 				spotlightContext: spotlightInvocation?.context,
@@ -2365,6 +2374,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			const startBackgrounded = autoBackgroundWaitMs === 0;
 			const foreground = new BashForeground();
 			const spotlightInvocation = await this.#spotlightContextFor(command, toolCallId, ctx);
+			assertDispatchReady();
 			const job = this.#startManagedBashJob({
 				command,
 				commandCwd,
@@ -2384,6 +2394,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					ownedManager.acknowledgeDeliveries([jobId]);
 				},
 				toolCallId,
+				assertDispatch: assertDispatchReady,
 				artifactPublication,
 				activity,
 				spotlightContext: spotlightInvocation?.context,
@@ -2489,7 +2500,18 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		}
 		if (clientBridge?.capabilities.terminal && clientBridge.createTerminal && !pty) {
 			const clientAdmission = ownedManager?.reserveCapacity();
-			const spotlightInvocation = await this.#spotlightContextFor(command, toolCallId, ctx);
+			const spotlightInvocation = await this.#spotlightContextFor(command, toolCallId, ctx).catch(
+				(error: unknown) => {
+					if (clientAdmission) ownedManager?.releaseCapacity(clientAdmission);
+					throw error;
+				},
+			);
+			try {
+				assertDispatchReady();
+			} catch (error) {
+				if (clientAdmission) ownedManager?.releaseCapacity(clientAdmission);
+				throw error;
+			}
 			const clientHeadBytes = resolveBashOutputSinkHeadBytes(this.session.settings);
 			const clientTailBytes = resolveBashOutputSinkTailBytes(this.session.settings);
 			const runBoundedCleanup = async (
@@ -2508,16 +2530,17 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				]);
 				if (!completed) logger.warn(`ACP terminal ${label} timed out`, { terminalId: terminal.terminalId });
 			};
-			const createPromise = Promise.resolve().then(() =>
-				clientBridge.createTerminal!({
+			const createPromise = (async () => {
+				assertDispatchReady();
+				return clientBridge.createTerminal!({
 					command,
 					cwd: commandCwd,
 					env: resolvedEnv
 						? Object.entries(resolvedEnv).map(([name, value]) => ({ name, value: value as string }))
 						: undefined,
 					outputByteLimit: clientHeadBytes > 0 ? undefined : clientTailBytes,
-				}),
-			);
+				});
+			})();
 			const timeout = Promise.withResolvers<{ kind: "timeout" }>();
 			const abort = Promise.withResolvers<{ kind: "aborted" }>();
 			const onCreateAbort = (): void => abort.resolve({ kind: "aborted" });
@@ -2986,7 +3009,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			const bridgeForeground = new BashForeground();
 
 			try {
-				assertOwner();
+				assertDispatchReady();
 				bridgeJobId = bridgeManager.register(
 					"bash",
 					bridgeLabel,
@@ -3185,6 +3208,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		let ptyOutputSeen = false;
 		let ptyOutcome: BashInteractiveResult | undefined;
 		const spotlightInvocation = interactiveUi ? undefined : await this.#spotlightContextFor(command, toolCallId, ctx);
+		try {
+			assertDispatchReady();
+		} catch (error) {
+			if (ptyAdmission) ownedManager?.releaseCapacity(ptyAdmission);
+			throw error;
+		}
 		const result: BashResult | BashInteractiveResult = interactiveUi
 			? await runInteractiveBashPty(interactiveUi, {
 					command,
