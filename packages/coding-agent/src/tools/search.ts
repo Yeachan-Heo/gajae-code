@@ -17,6 +17,7 @@ import {
 	artifactDiscoveryFor,
 	guardDiscoveryDelivery,
 	retainDiscoverySecretPolicy,
+	revokeArtifactDiscovery,
 	takeDiscoveryDeliveryCheck,
 } from "../session/internal/artifact-discovery";
 import {
@@ -419,8 +420,10 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 
 			if (grant) {
 				// This is a search selector, never an artifact URL or filesystem path.
+				let policyLoaded = false;
 				try {
 					const secretSnapshot = await loadOutboundSecretSnapshot(this.session.settings);
+					policyLoaded = true;
 					const secretEntries = secretSnapshot?.entries ?? [];
 					throwIfSearchCancelled();
 					retainDiscoverySecretPolicy(this.session, secretEntries);
@@ -445,6 +448,7 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 					guardDiscoveryDelivery(output, check);
 					return output;
 				} catch {
+					if (!policyLoaded) revokeArtifactDiscovery(this.session);
 					throwIfSearchCancelled();
 					throw new ToolError("Approved artifact discovery is unavailable for this query");
 				}

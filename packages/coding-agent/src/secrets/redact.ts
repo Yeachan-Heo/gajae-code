@@ -63,7 +63,11 @@ export function createLinePreservingSecretRedactor(entries: readonly SecretEntry
 		// configured secret (for example a CRLF private key) can reach the redactor in
 		// a normalized form that no longer matches the literal configured value.
 		const displayForm = sanitizeDisplayLine(entry.content.replace(/[\t\u2028\u2029]+/gu, " "));
-		for (const value of [entry.content, sanitizeText(entry.content), displayForm]) {
+		const variants =
+			displayForm.trim().length === 0
+				? [entry.content, sanitizeText(entry.content)]
+				: [entry.content, sanitizeText(entry.content), displayForm];
+		for (const value of variants) {
 			if (value.length === 0 || seenPlain.has(value)) continue;
 			seenPlain.add(value);
 			plain.push(value);

@@ -40,6 +40,10 @@ export function retainDiscoverySecretPolicy(session: object, secretEntries: read
 	}
 }
 
+export function revokeArtifactDiscovery(session: object): void {
+	revokers.get(session)?.();
+}
+
 export function guardDiscoveryDelivery(result: object, check: () => boolean): void {
 	deliveries.set(result, check);
 }
@@ -127,16 +131,16 @@ export async function bindArtifactDiscovery(
 	if (!isCurrent()) throw refuse();
 	// Establish the configured-secret baseline before the grant exists, so a
 	// policy removal between bind and the first search is still a lease change.
-	let baseline: string | undefined;
+	let baseline: string;
 	try {
 		const snapshot = await loadOutboundSecretSnapshot(session.settings);
 		baseline = policyFingerprint(snapshot?.entries ?? []);
 	} catch {
-		baseline = undefined;
+		throw refuse();
 	}
 	if (!isCurrent()) throw refuse();
 	grants.set(session, Object.freeze({ scope, signal: controller.signal }));
 	revokers.set(session, revoke);
-	if (baseline !== undefined) policies.set(session, baseline);
+	policies.set(session, baseline);
 	return revoke;
 }

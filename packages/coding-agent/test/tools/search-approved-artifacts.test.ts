@@ -338,7 +338,51 @@ describe.skipIf(process.platform !== "linux")("search artifact discovery opt-in"
 	);
 
 	it.serial(
-		"refuses discovery when the configured secret policy cannot be loaded",
+		"revokes discovery when the configured secret policy becomes unreadable",
+		async () => {
+			const valid = "- type: regex\n  content: 'TOKEN-[0-9]{4}'\n";
+			const settings = await settingsForSecrets(valid);
+			const { target, transaction, expected } = await setup([
+				{ tool: "bash", bytes: Buffer.from("alpha TOKEN-1234 needle omega") },
+			]);
+			await recordPrivateArtifactAcceptance(target, transaction, expected);
+			const session = sessionFor(target, { generation: 1 }, settings);
+			await bindArtifactDiscovery(session, scope(target, transaction, [transaction.start]));
+			const tool = await searchTool(session);
+			const secretsPath = path.join(settings.getAgentDir(), "secrets.yml");
+			fs.writeFileSync(secretsPath, "not-a-list\n");
+			await expectRefusal(tool.execute("unreadable", { pattern: "alpha", paths: ["artifact://approved"] }));
+			expect(tool.description).not.toContain("artifact://approved");
+			fs.writeFileSync(secretsPath, valid);
+			await expectRefusal(tool.execute("after-repair", { pattern: "alpha", paths: ["artifact://approved"] }));
+		},
+		20_000,
+	);
+
+	it.serial(
+		"rejects concurrent bind and session change during the baseline load",
+		async () => {
+			const { target, transaction, expected } = await setup([
+				{ tool: "bash", bytes: Buffer.from("alpha needle omega") },
+			]);
+			await recordPrivateArtifactAcceptance(target, transaction, expected);
+			const state = { generation: 1 };
+			const session = sessionFor(target, state);
+			const pending = bindArtifactDiscovery(session, scope(target, transaction, [transaction.start]));
+			const concurrent = bindArtifactDiscovery(session, scope(target, transaction, [transaction.start]));
+			state.generation = 2;
+			await expect(concurrent).rejects.toThrow("artifact discovery");
+			await expect(pending).rejects.toThrow("artifact discovery");
+			const changing = sessionFor(target, { generation: 1 });
+			const inFlight = bindArtifactDiscovery(changing, scope(target, transaction, [transaction.start]));
+			Object.assign(changing, { taskDepth: 1 });
+			await expect(inFlight).rejects.toThrow("artifact discovery");
+		},
+		20_000,
+	);
+
+	it.serial(
+		"rejects binding when the configured secret policy cannot be loaded",
 		async () => {
 			for (const secretsYaml of ["not-a-list\n", "- type: regex\n  content: '(unclosed'\n"]) {
 				const settings = await settingsForSecrets(secretsYaml);
@@ -347,9 +391,11 @@ describe.skipIf(process.platform !== "linux")("search artifact discovery opt-in"
 				]);
 				await recordPrivateArtifactAcceptance(target, transaction, expected);
 				const session = sessionFor(target, { generation: 1 }, settings);
-				await bindArtifactDiscovery(session, scope(target, transaction, [transaction.start]));
+				await expect(
+					bindArtifactDiscovery(session, scope(target, transaction, [transaction.start])),
+				).rejects.toThrow("artifact discovery");
 				const tool = await searchTool(session);
-				await expectRefusal(tool.execute("refuse", { pattern: "needle", paths: ["artifact://approved"] }));
+				expect(tool.description).not.toContain("artifact://approved");
 			}
 		},
 		20_000,

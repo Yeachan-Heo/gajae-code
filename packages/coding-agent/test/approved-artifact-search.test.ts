@@ -277,6 +277,60 @@ describe("ApprovedArtifactSearch", () => {
 		}
 	});
 
+	it("preserves U+2028 and U+2029 line boundaries for anchored regex secrets", async () => {
+		const entries: SecretEntry[] = [{ type: "regex", content: "^TOKEN-[0-9]{4}$", flags: "m" }];
+		const store = new Map([
+			["12", record("12", `alpha\u2028TOK\u001b[31mEN-5678\u2028needle`)],
+			["13", record("13", `alpha\u2029TOK\u001b[31mEN-5678\u2029needle`)],
+		]);
+		const scope = createScope(
+			"session-a",
+			(_, id) => store.get(id) ?? null,
+			() => true,
+			entries,
+		);
+		await admit(scope, "12", "13");
+		expect(scope.search("TOKEN-5678").hits).toEqual([]);
+		const hits = scope.search("needle").hits;
+		expect(hits.map(hit => hit.id).sort()).toEqual(["12", "13"]);
+		for (const hit of hits) {
+			expect(hit.snippet).toContain("needle");
+			expect(hit.snippet).not.toMatch(/5678|TOKEN-/);
+		}
+	});
+
+	it("re-redacts after shrinking a snippet whose boundary redaction expands", async () => {
+		const entries: SecretEntry[] = [
+			{ type: "regex", content: "^LEAKME" },
+			{ type: "regex", content: "\\bTOKEN-[0-9]{4}\\b" },
+		];
+		const body = `${"x".repeat(1000)}LEAKME${"a".repeat(121)} needle ${"b".repeat(362)} TOKEN-12345XYZ`;
+		const scope = createScope(
+			"session-a",
+			(_, id) => (id === "10" ? record("10", body) : null),
+			() => true,
+			entries,
+		);
+		await admit(scope, "10");
+		const hits = scope.search("needle").hits;
+		expect(hits).toHaveLength(1);
+		expect(hits[0]!.snippet).toContain("needle");
+		expect(hits[0]!.snippet).not.toMatch(/LEAKME|TOKEN-1234/);
+		expect(Buffer.byteLength(hits[0]!.snippet)).toBeLessThanOrEqual(512);
+	});
+
+	it("does not redact common spaces for a whitespace-only plain secret", async () => {
+		const entries = plainSecrets("\t");
+		const scope = createScope(
+			"session-a",
+			(_, id) => (id === "11" ? record("11", "alpha needle omega") : null),
+			() => true,
+			entries,
+		);
+		await admit(scope, "11");
+		expect(scope.search("needle").hits[0]?.snippet).toBe("alpha needle omega");
+	});
+
 	it("withholds full-text hits from another generation or a null record", async () => {
 		const store = new Map<string, ArtifactCommittedRecord | null>([["1", record("1", "alpha", "g1", "d1")]]);
 		const scope = createScope("session-a", (_sessionId, id) => store.get(id) ?? null);

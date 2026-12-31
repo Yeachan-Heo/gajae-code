@@ -280,15 +280,17 @@ describe.skipIf(process.platform !== "linux")("hosted artifact search", () => {
 	);
 
 	it.serial(
-		"refuses discovery when the configured secret policy cannot be loaded",
+		"rejects binding when the configured secret policy cannot be loaded",
 		async () => {
 			const settings = await settingsForSecrets("not-a-list\n");
 			const f = await setup([{ tool: "bash", bytes: Buffer.from("alpha TOKEN-1234 needle omega") }]);
 			await acceptance.recordHostedArtifactAcceptance(f.target, f.transaction, f.expected, signal());
 			const session = sessionFor(f.target, { generation: 1 }, settings);
-			await bindArtifactDiscovery(session, scope(f.target, f.transaction, [f.transaction.start]));
+			await expect(
+				bindArtifactDiscovery(session, scope(f.target, f.transaction, [f.transaction.start])),
+			).rejects.toThrow("artifact discovery");
 			const tool = await searchTool(session);
-			await expectRefusal(tool.execute("refuse", { pattern: "needle", paths: ["artifact://approved"] }));
+			expect(tool.description).not.toContain("artifact://approved");
 		},
 		20_000,
 	);

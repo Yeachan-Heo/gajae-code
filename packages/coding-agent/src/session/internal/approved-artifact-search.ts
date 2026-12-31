@@ -28,11 +28,23 @@ const SNIPPET_BYTES = 512;
 
 function normalizeApprovedSearchLines(text: string): string {
 	return text
-		.replace(/\r\n?/gu, "\n")
-		.replace(/[\t\u2028\u2029]+/gu, " ")
+		.replace(/\r\n?|\u2028|\u2029/gu, "\n")
 		.split("\n")
 		.map(line => sanitizeDisplayLine(line))
 		.join("\n");
+}
+
+function redactBoundedSnippet(redact: (text: string) => string, snippet: string): string | undefined {
+	let candidate = snippet;
+	for (let attempt = 0; attempt < 8; attempt++) {
+		const redacted = redact(candidate);
+		const bytes = Buffer.byteLength(redacted);
+		if (bytes <= SNIPPET_BYTES) return redacted;
+		const overflow = bytes - SNIPPET_BYTES;
+		const nextBytes = Math.max(0, Buffer.byteLength(candidate) - overflow - 1);
+		candidate = truncateHeadBytes(candidate, nextBytes).text;
+	}
+	return undefined;
 }
 
 function excerpt(body: string, anchor: RegExp | undefined, literal: RegExp | undefined): string {
@@ -191,12 +203,14 @@ export class ApprovedArtifactSearch {
 			const candidates = result.kind === "fulltext" ? result.candidates : result.candidate ? [result.candidate] : [];
 			// Only the index can admit an observed row. Never reopen by ID: that
 			// could quote a different generation than the one that earned the hit.
-			const hits = candidates.map(({ id }) => {
+			const hits = candidates.flatMap(({ id }) => {
 				const snippet = excerpts.get(id);
 				if (snippet === undefined) throw new Error("artifact_search_snapshot_missing");
-				// Slicing can create a new boundary match; redact again and keep the cap.
-				const redacted = truncateHeadBytes(this.#redactText(snippet), SNIPPET_BYTES).text;
-				return { id, snippet: redacted };
+				// Slicing can create a new boundary match. Shrink before the last
+				// redaction rather than truncating a redacted string and creating a
+				// fresh boundary.
+				const redacted = redactBoundedSnippet(text => this.#redactText(text), snippet);
+				return redacted === undefined ? [] : [{ id, snippet: redacted }];
 			});
 			this.#assertCurrent();
 			return { kind: result.kind, hits };
