@@ -117,6 +117,25 @@ describe("desktop standalone Tauri crate coverage", () => {
 		}
 	});
 
+	test("desktop app icon changes select standalone Tauri checks and the icon asset regression", async () => {
+		const changedPath = "packages/desktop/icon.png";
+		const iconTest = "packages/desktop/test/icon.test.ts";
+		expect(await Bun.file(path.join(import.meta.dir, "..", iconTest)).exists()).toBe(true);
+		expect(isDesktopTauriPath(changedPath)).toBe(true);
+
+		const targeted = await planTargetedTasks([changedPath], [], []);
+		const keys = targeted.map(task => task.key);
+		expect(keys).toContain("desktop-tauri-check");
+		expect(keys).toContain("desktop-tauri-test");
+		expect(keys).toContain(`test:${iconTest}`);
+		expect(targeted.find(task => task.key === `test:${iconTest}`)?.command).toEqual(["bun", "test", iconTest]);
+		expect(targeted.find(task => task.key === `test:${iconTest}`)?.cwd).toBeUndefined();
+
+		const pushed = await planTasks([changedPath], packages);
+		expect(pushed.some(task => task.key === "desktop-tauri-check")).toBe(true);
+		expect(pushed.some(task => task.key === "desktop-tauri-test")).toBe(true);
+	});
+
 	test("non-app changes do not select standalone Tauri tasks", async () => {
 		for (const paths of [["packages/desktop/src/index.ts"], ["packages/coding-agent/src/cli.ts"]]) {
 			const pr = await planTargetedTasks(paths, [], []);

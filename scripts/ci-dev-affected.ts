@@ -333,6 +333,9 @@ const BEHAVIORAL_OWNER_TESTS: Readonly<Record<string, readonly string[]>> = {
 	"scripts/clean-core.ts": ["scripts/clean.test.ts"],
 	// Keep the absence guard scheduled for deletion or isolated resurrection.
 	"scripts/release-simplified.ts": ["scripts/release-policy.test.ts"],
+	// The desktop app icon feeds Tauri icon generation and its optical-margin test
+	// is named after the image basename, so direct basename mapping misses it.
+	"packages/desktop/icon.png": ["packages/desktop/test/icon.test.ts"],
 	"scripts/test-preload.ts": ["scripts/test-home-isolation.test.ts"],
 	"scripts/test-home-isolation.ts": ["scripts/test-home-isolation.test.ts"],
 	"scripts/test-home-isolation.test.ts": ["scripts/test-home-isolation.test.ts"],
@@ -2472,10 +2475,15 @@ export function isRustPath(changedPath: string): boolean {
 }
 
 // packages/desktop/src-tauri is a standalone Tauri workspace outside the root
-// Cargo workspace, so root Rust tasks never compile or test it. Select its
-// dedicated manifest checks whenever any file in that crate changes.
+// Cargo workspace, so root Rust tasks never compile or test it. The tracked
+// desktop app icon also feeds Tauri icon generation, so select the dedicated
+// manifest checks for the crate and the icon source.
 export function isDesktopTauriPath(changedPath: string): boolean {
-	return changedPath === "packages/desktop/src-tauri" || changedPath.startsWith("packages/desktop/src-tauri/");
+	return (
+		changedPath === "packages/desktop/icon.png" ||
+		changedPath === "packages/desktop/src-tauri" ||
+		changedPath.startsWith("packages/desktop/src-tauri/")
+	);
 }
 
 function addDesktopTauriTasks(tasks: Map<string, Task>): void {
