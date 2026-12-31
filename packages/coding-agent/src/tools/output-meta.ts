@@ -1485,6 +1485,8 @@ interface OutputRedaction {
 	artifactMasker: ((text: string) => string) | undefined;
 	/** Whether any configured secret regex can span line or window boundaries. */
 	hasRegex: boolean;
+	/** True when secret loading failed or produced entries without a full-source masker. */
+	redactionIncomplete: boolean;
 	/** Stable tool-start secrets for the Spotlight scorer and call context. */
 	spotlightSecretSnapshot: OutboundSecretSnapshot | undefined;
 }
@@ -1518,6 +1520,7 @@ async function outputRedactionFor(settings: Settings): Promise<OutputRedaction> 
 		plainSecrets: plain.length > 0 ? plain : undefined,
 		artifactMasker,
 		hasRegex,
+		redactionIncomplete: loaded.failed || (entries.length > 0 && artifactMasker === undefined),
 		spotlightSecretSnapshot: loaded.failed ? undefined : { entries: [...entries] },
 	};
 }
@@ -1700,19 +1703,21 @@ async function wrappedExecute(
 		let plainSecrets: readonly string[] | undefined;
 		let artifactMasker: ((text: string) => string) | undefined;
 		let hasRegex = false;
+		let redactionIncomplete = false;
 		let spotlightSecretSnapshot: OutboundSecretSnapshot | undefined;
 		if (settings?.get("secrets.enabled") === true) {
 			const outputRedaction = await outputRedactionFor(settings);
 			plainSecrets = outputRedaction.plainSecrets;
 			artifactMasker = outputRedaction.artifactMasker;
 			hasRegex = outputRedaction.hasRegex;
+			redactionIncomplete = outputRedaction.redactionIncomplete;
 			spotlightSecretSnapshot = outputRedaction.spotlightSecretSnapshot;
 			throwIfAborted(signal);
 		}
 		const run = () => originalExecute.call(this, toolCallId, params, signal, onUpdate, context);
 		let result =
-			plainSecrets || artifactMasker
-				? await runWithOutputRedaction(plainSecrets ?? [], run, artifactMasker, hasRegex)
+			plainSecrets || artifactMasker || redactionIncomplete
+				? await runWithOutputRedaction(plainSecrets ?? [], run, artifactMasker, hasRegex, redactionIncomplete)
 				: await run();
 
 		const spotlightConfig = settings ? resolveSpotlightConfig(settings) : undefined;

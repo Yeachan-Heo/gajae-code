@@ -89,6 +89,8 @@ interface OutputRedactionScope {
 	redact?: (text: string) => string;
 	/** Whether pattern-based redaction can match across lines or an evicted window boundary. */
 	hasRegex: boolean;
+	/** True when secret loading was incomplete, so filtered views cannot rely on full-source redaction. */
+	redactionIncomplete?: boolean;
 }
 
 const outputRedactionScope = new AsyncLocalStorage<OutputRedactionScope>();
@@ -103,8 +105,12 @@ export function runWithOutputRedaction<T>(
 	fn: () => T,
 	redact?: (text: string) => string,
 	hasRegex = redact !== undefined,
+	redactionIncomplete = false,
 ): T {
-	return outputRedactionScope.run({ plainSecrets, redact, hasRegex: redact !== undefined && hasRegex }, fn);
+	return outputRedactionScope.run(
+		{ plainSecrets, redact, hasRegex: redact !== undefined && hasRegex, redactionIncomplete },
+		fn,
+	);
 }
 
 /** Get the active redactor from AsyncLocalStorage, if any is set. */
@@ -115,6 +121,11 @@ export function activeOutputRedactor(): ((text: string) => string) | undefined {
 /** Whether the active redactor has regex entries that can match across an evicted window boundary. */
 function activeOutputRedactionHasRegex(): boolean {
 	return outputRedactionScope.getStore()?.hasRegex === true;
+}
+
+/** Whether secret loading was incomplete, so filtered views must fail closed. */
+function activeOutputRedactionIncomplete(): boolean {
+	return outputRedactionScope.getStore()?.redactionIncomplete === true;
 }
 
 /** Get the active plain secrets from AsyncLocalStorage, if any are set. */
@@ -1837,6 +1848,7 @@ export class OutputSink {
 	readonly #redact?: (text: string) => string;
 	/** Pattern-based redaction can span the evicted match-window boundary. */
 	readonly #hasRegexRedaction: boolean;
+	readonly #redactionIncomplete: boolean;
 	#matchSourceTrimmed = false;
 	#diagnostics = "";
 
@@ -1874,6 +1886,7 @@ export class OutputSink {
 		this.#captureProcessedOutput = captureProcessedOutput;
 		this.#redact = activeOutputRedactor();
 		this.#hasRegexRedaction = activeOutputRedactionHasRegex();
+		this.#redactionIncomplete = activeOutputRedactionIncomplete();
 		this.#plainSecrets = activePlainSecrets();
 		if (view && (view.match !== undefined || this.#redact !== undefined)) this.#matchSource = new TailChunkQueue();
 		if (sourceTruncated && this.#matchSource) this.#matchSourceTrimmed = true;
@@ -2599,6 +2612,14 @@ export class OutputSink {
 
 	/** Select the requested lines, plus a notice when `match` left the output non-contiguous. */
 	#selectView(view: OutputView): SelectedView {
+		if (this.#redactionIncomplete) {
+			return {
+				text: "",
+				omitted: true,
+				cutByLines: false,
+				notice: "[output withheld: secret loading was incomplete, so filtered output is not shown]",
+			};
+		}
 		if (view.match === undefined) {
 			return this.#matchSource ? this.#selectRedactedTail(view) : this.#selectTail(view);
 		}
@@ -2650,17 +2671,22 @@ export class OutputSink {
 			source,
 			matches.map(match => match.lineNumber),
 		);
-		const joined =
+		const columnCapped =
 			this.#maxColumns > 0
-				? truncateTextWithSecretAwareness(selected, this.#maxColumns, this.#plainSecrets ?? []).text
-				: selected;
-		const text = truncateTail(joined, { maxBytes: view.maxBytes, maxLines: Math.max(1, keep) }).content;
+				? truncateTextWithSecretAwareness(selected, this.#maxColumns, this.#plainSecrets ?? [])
+				: { text: selected, wasTruncated: false };
+		const tailTruncated = truncateTail(columnCapped.text, {
+			maxBytes: view.maxBytes,
+			maxLines: Math.max(1, keep),
+		});
+		const text = tailTruncated.content;
 		const shown = logicalLineCount(text);
+		const clipped = columnCapped.wasTruncated || tailTruncated.truncated;
 		const scope = this.#matchSourceTrimmed ? ` in the last ${formatBytes(MATCH_SOURCE_MAX_BYTES)} of output` : "";
 		const sourceLines = logicalLineCount(source);
 		return {
 			text,
-			omitted: this.#matchSourceTrimmed || shown < sourceLines,
+			omitted: this.#matchSourceTrimmed || shown < sourceLines || clipped,
 			cutByLines: false,
 			notice: `[output filter: ${total} matching line${total === 1 ? "" : "s"}${scope}${shown < total ? `; showing last ${shown}` : ""}]`,
 		};

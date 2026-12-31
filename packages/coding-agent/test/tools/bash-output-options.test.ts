@@ -195,6 +195,57 @@ describe("OutputSink view", () => {
 		expect(output).toContain("output filter withheld");
 	});
 
+	it("marks omission when redaction expands a matching line past the column cap", async () => {
+		const secret = "abc";
+		const result = await runWithOutputRedaction(
+			[secret],
+			async () => {
+				const published: string[] = [];
+				const sink = new OutputSink({
+					view: { match: "REDACTED", maxBytes: 1024 },
+					maxColumns: 8,
+					artifactPublisher: async content => {
+						published.push(content);
+						return { status: "published", artifactId: "7" };
+					},
+				});
+				sink.push(`${secret}\n`);
+				const summary = await sink.dump();
+				return { summary, published };
+			},
+			text => text.replaceAll(secret, "[REDACTED]"),
+		);
+		expect(result.summary.output).toContain("REDACTE…");
+		expect(result.summary.truncated).toBe(true);
+		expect(result.summary.artifactId).toBe("7");
+		expect(result.published).toEqual([`${secret}\n`]);
+	});
+
+	it("marks omission when redaction expands a matching line past the byte cap", async () => {
+		const secret = "abc";
+		const result = await runWithOutputRedaction(
+			[secret],
+			async () => {
+				const published: string[] = [];
+				const sink = new OutputSink({
+					view: { match: "REDACTED", maxBytes: 5 },
+					artifactPublisher: async content => {
+						published.push(content);
+						return { status: "published", artifactId: "7" };
+					},
+				});
+				sink.push(`${secret}\n`);
+				const summary = await sink.dump();
+				return { summary, published };
+			},
+			text => text.replaceAll(secret, "[REDACTED]"),
+		);
+		expect(result.summary.outputBytes).toBeLessThanOrEqual(5);
+		expect(result.summary.truncated).toBe(true);
+		expect(result.summary.artifactId).toBe("7");
+		expect(result.published).toEqual([`${secret}\n`]);
+	});
+
 	it("redacts before a lines-only view selects the last line of a multiline plain secret", async () => {
 		const secret = "first-private-line\nsecond-private-line";
 		const output = await runWithOutputRedaction(
@@ -274,6 +325,37 @@ describe("bash output option", () => {
 		} as unknown as AgentToolContext);
 		return result.content.map(block => (block.type === "text" ? block.text : "")).join("");
 	}
+
+	it("fails closed for a match view when secret loading partially fails", async () => {
+		const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "bash-output-options-agent-"));
+		const secretFirst = "secret-first-line";
+		const secretSecond = "secret-second-line";
+		try {
+			await fs.mkdir(path.join(dir, ".gjc"), { recursive: true });
+			await Bun.write(
+				path.join(agentDir, "secrets.yml"),
+				`- type: plain\n  content: |\n    ${secretFirst}\n    ${secretSecond}\n`,
+			);
+			// Keep the global entry while making the project secrets file fail validation.
+			await Bun.write(path.join(dir, ".gjc", "secrets.yml"), "- type: invalid\n  content: broken\n");
+			settings.override("secrets.enabled", true);
+			const cwdSpy = spyOn(settings, "getCwd").mockReturnValue(dir);
+			const agentDirSpy = spyOn(settings, "getAgentDir").mockReturnValue(agentDir);
+			try {
+				const text = await run(createTool(), {
+					command: `printf '%s\\n%s\\n' ${secretFirst} ${secretSecond}`,
+					output: { match: "secret-second" },
+				});
+				expect(text).not.toContain(secretSecond);
+				expect(text).toContain("output withheld");
+			} finally {
+				cwdSpy.mockRestore();
+				agentDirSpy.mockRestore();
+			}
+		} finally {
+			await fs.rm(agentDir, { recursive: true, force: true });
+		}
+	});
 
 	it("rejects out-of-range fields", () => {
 		const tool = createTool();
