@@ -584,8 +584,9 @@ test.if(supported)(
 				"the launched host's claim",
 			);
 		} finally {
-			// Close the launched host through the broker, before the lease stops the broker itself.
-			await broker(f, "session.close", { sessionId: c!.sessionId });
+			// This fixture only resumed the conversation. Require the endpoint to close it
+			// while idle, without falling back to a process signal during cleanup.
+			await broker(f, "session.close", { sessionId: c!.sessionId, ifIdle: true });
 			await waitFor(() => {
 				try {
 					process.kill(launched, 0);
