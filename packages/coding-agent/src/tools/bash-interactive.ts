@@ -18,6 +18,7 @@ import { Settings } from "../config/settings";
 import { NON_INTERACTIVE_ENV } from "../exec/non-interactive-env";
 import type { Theme } from "../modes/theme/theme";
 import {
+	type MatchSourceBudget,
 	OutputSink,
 	type OutputSummary,
 	type OutputView,
@@ -352,6 +353,7 @@ export async function runInteractiveBashPty(
 		spillThreshold?: number;
 		headBytes?: number;
 		outputView?: OutputView;
+		matchSourceBudget?: MatchSourceBudget;
 		settings?: Settings;
 		/** Receives live controls once the session is running; used to register a fold. */
 		onControls?: (controls: InteractivePtyControls) => void;
@@ -370,6 +372,7 @@ export async function runInteractiveBashPty(
 		headBytes: options.headBytes ?? resolveBashOutputSinkHeadBytes(settings),
 		maxColumns: resolveOutputMaxColumns(settings),
 		view: options.outputView,
+		matchSourceBudget: options.matchSourceBudget,
 	});
 	const { default: xterm } = await import("@xterm/headless");
 	const XtermTerminal = xterm.Terminal;

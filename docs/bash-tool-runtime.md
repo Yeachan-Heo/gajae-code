@@ -177,6 +177,7 @@ Both PTY and non-PTY paths use `OutputSink`.
 - retains a head window sized by `tools.bashOutputHeadBytes` (0 by default); a non-zero value opts Bash into head+tail middle elision,
 - tracks total bytes/lines seen,
 - if an artifact path exists and output overflows (or the file is already active), writes the stream up to the artifact hard cap; any omitted bytes are counted and disclosed instead of calling the artifact complete,
+- when configured-secret redaction is active, artifact publication masks the complete source with the active redactor and fails closed (no artifact reference) if redaction is incomplete or the masked output cannot be stored completely,
 - when memory threshold overflows, trims the in-memory buffer to the tail (UTF-8 boundary safe),
 - marks `truncated` when overflow/file spill occurs.
 
@@ -205,7 +206,7 @@ When the connected client owns terminal execution, GJC requests the same bounded
 
 - the default request retains the last 1 KiB; ACP truncates from the beginning at a UTF-8 character boundary,
 - `tools.bashOutputTailBytes` sets that requested tail limit,
-- an `output` option requests a finite client-side byte limit sized for local selection: the view's byte budget, or the 10 MiB match window (plus active plain-secret context); client truncation is surfaced as `(output truncated)`,
+- an `output` option omits the client-side byte limit so GJC can receive the full returned stream for selection and complete artifact capture; if the client still reports `truncated: true`, the partial capture is disclosed as `(output truncated)` and is not saved as a complete artifact,
 - a non-zero `tools.bashOutputHeadBytes` value omits the client-side byte limit so GJC can receive the complete returned stream, apply local head+tail middle elision, and save the full returned output when artifact storage is available,
 - if the client itself reports `truncated: true`, the returned bytes are already incomplete and GJC does not label an artifact made from that partial value as the full capture,
 - poll updates and timeout output use the same local retention policy; a complete oversized timeout capture is saved before the bounded error is surfaced when artifact storage is available.

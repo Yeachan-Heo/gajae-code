@@ -21,6 +21,7 @@ import {
 	DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS,
 	DEFAULT_ARTIFACT_MAX_BYTES,
 	DEFAULT_MAX_BYTES,
+	type MatchSourceBudget,
 	ORIGINAL_ARTIFACT_UNAVAILABLE,
 	OutputSink,
 	type OutputView,
@@ -408,6 +409,8 @@ export interface BashExecutorOptions {
 	headBytes?: number;
 	/** Caller-selected output view. Applies to the real output, so minimizing and Spotlight are skipped. */
 	outputView?: OutputView;
+	/** Shared aggregate budget for active match-source windows in one session. */
+	matchSourceBudget?: MatchSourceBudget;
 	/** Execute without retaining a native Shell in the persistent session registry. */
 	oneShot?: boolean;
 	/** Ignore user-configured shell command prefixes. Used by constrained read-only shells. */
@@ -757,6 +760,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		chunkThrottleMs: options?.onChunk ? 50 : 0,
 		captureProcessedOutput: spotlightRequested,
 		view: options?.outputView,
+		matchSourceBudget: options?.matchSourceBudget,
 	});
 
 	// sink.push() is synchronous — buffer management, counters, and onChunk

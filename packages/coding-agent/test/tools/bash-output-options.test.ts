@@ -9,6 +9,7 @@ import { resetSettingsForTest, Settings } from "@gajae-code/coding-agent/config/
 import { disposeAllShellSessions } from "@gajae-code/coding-agent/exec/bash-executor";
 import {
 	DEFAULT_ARTIFACT_MAX_BYTES,
+	MatchSourceBudget,
 	OutputSink,
 	type OutputView,
 	runWithOutputRedaction,
@@ -218,7 +219,7 @@ describe("OutputSink view", () => {
 		expect(result.summary.output).toContain("REDACTE…");
 		expect(result.summary.truncated).toBe(true);
 		expect(result.summary.artifactId).toBe("7");
-		expect(result.published).toEqual([`${secret}\n`]);
+		expect(result.published).toEqual(["[REDACTED]\n"]);
 	});
 
 	it("marks omission when redaction expands a matching line past the byte cap", async () => {
@@ -243,7 +244,135 @@ describe("OutputSink view", () => {
 		expect(result.summary.outputBytes).toBeLessThanOrEqual(5);
 		expect(result.summary.truncated).toBe(true);
 		expect(result.summary.artifactId).toBe("7");
-		expect(result.published).toEqual([`${secret}\n`]);
+		expect(result.published).toEqual(["[REDACTED]\n"]);
+	});
+
+	it("masks a filtered-view artifact with the active redactor", async () => {
+		const secret = "filtered-artifact-secret";
+		const result = await runWithOutputRedaction(
+			[secret],
+			async () => {
+				const published: string[] = [];
+				const sink = new OutputSink({
+					view: { match: "^keep$", maxBytes: 1024 },
+					artifactPublisher: async content => {
+						published.push(content);
+						return { status: "published", artifactId: "7" };
+					},
+				});
+				sink.push(`keep\n${secret}\n`);
+				return { summary: await sink.dump(), published };
+			},
+			text => text.replaceAll(secret, "[REDACTED]"),
+		);
+		expect(result.summary.artifactId).toBe("7");
+		expect(result.summary.truncated).toBe(true);
+		expect(result.published).toEqual(["keep\n[REDACTED]\n"]);
+		expect(result.published.join("")).not.toContain(secret);
+	});
+
+	it("fails closed before publishing an artifact when secret redaction is incomplete", async () => {
+		const secret = "partial-secret";
+		const published: string[] = [];
+		const summary = await runWithOutputRedaction(
+			[secret],
+			async () => {
+				const sink = new OutputSink({
+					view: { lines: 1, maxBytes: 1024 },
+					artifactPublisher: async content => {
+						published.push(content);
+						return { status: "published", artifactId: "7" };
+					},
+				});
+				sink.push(`keep\n${secret}\n`);
+				return sink.dump();
+			},
+			undefined,
+			false,
+			true,
+		);
+		expect(summary.artifactId).toBeUndefined();
+		expect(summary.artifactFailureDiagnostic).toContain("artifact withheld");
+		expect(published).toEqual([]);
+	});
+
+	it("fails closed when the active redactor leaves a configured secret in the artifact", async () => {
+		const secret = "unmasked-secret";
+		const published: string[] = [];
+		const summary = await runWithOutputRedaction(
+			[secret],
+			async () => {
+				const sink = new OutputSink({
+					view: { lines: 1, maxBytes: 1024 },
+					artifactPublisher: async content => {
+						published.push(content);
+						return { status: "published", artifactId: "7" };
+					},
+				});
+				sink.push(`keep\n${secret}\n`);
+				return sink.dump();
+			},
+			text => text,
+		);
+		expect(summary.artifactId).toBeUndefined();
+		expect(summary.artifactFailureDiagnostic).toContain("secret masking was incomplete");
+		expect(published).toEqual([]);
+	});
+
+	it("marks omission for a redacted no-match view clipped by the column cap", async () => {
+		const secret = "abc";
+		const result = await runWithOutputRedaction(
+			[secret],
+			async () => {
+				const published: string[] = [];
+				const sink = new OutputSink({
+					view: { maxBytes: 1024 },
+					maxColumns: 8,
+					artifactPublisher: async content => {
+						published.push(content);
+						return { status: "published", artifactId: "7" };
+					},
+				});
+				sink.push(`${secret}DONE`);
+				return { summary: await sink.dump(), published };
+			},
+			text => text.replaceAll(secret, "[REDACTED]"),
+		);
+		expect(result.summary.truncated).toBe(true);
+		expect(result.summary.artifactId).toBe("7");
+		expect(result.summary.output).toContain("…");
+		expect(result.published).toEqual(["[REDACTED]DONE"]);
+	});
+
+	it("reports the actual upstream-truncated match window size", async () => {
+		const sink = new OutputSink({
+			view: { match: "^m$", maxBytes: 1024 },
+			sourceTruncated: true,
+		});
+		sink.push("m\n".repeat(256 * 1024));
+		const summary = await sink.dump();
+		expect(summary.output).toContain("in the last 512.0KB of output");
+		expect(summary.output).not.toContain("10.0MB");
+	});
+
+	it("shares an aggregate match-source budget across concurrent sinks", async () => {
+		const budget = new MatchSourceBudget(8 * 1024);
+		const content = (label: string) => `EARLY\n${label}:${"x".repeat(9000)}\nEND\n`;
+		const sinkA = new OutputSink({ view: { match: "EARLY|END", maxBytes: 1024 }, matchSourceBudget: budget });
+		const sinkB = new OutputSink({ view: { match: "EARLY|END", maxBytes: 1024 }, matchSourceBudget: budget });
+		sinkA.push(content("a"));
+		sinkB.push(content("b"));
+		const a = await sinkA.dump();
+		const b = await sinkB.dump();
+		expect(a.output).toContain("1 matching line in the last 4.0KB of output");
+		expect(b.output).toContain("1 matching line in the last 4.0KB of output");
+		expect(a.output).not.toContain("EARLY");
+		expect(b.output).not.toContain("EARLY");
+		const sinkC = new OutputSink({ view: { match: "EARLY|END", maxBytes: 1024 }, matchSourceBudget: budget });
+		sinkC.push(content("c"));
+		const c = await sinkC.dump();
+		expect(c.output).toContain("1 matching line in the last 8.0KB of output");
+		expect(c.output).not.toContain("EARLY");
 	});
 
 	it("redacts before a lines-only view selects the last line of a multiline plain secret", async () => {

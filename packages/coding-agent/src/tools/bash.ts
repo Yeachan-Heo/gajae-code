@@ -57,11 +57,12 @@ import {
 	boundArtifactSaveDiagnostic,
 	DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS,
 	DEFAULT_ARTIFACT_MAX_BYTES,
+	MatchSourceBudget,
+	maskActiveSecretsForArtifact,
 	ORIGINAL_ARTIFACT_UNAVAILABLE,
 	OutputSink,
 	type OutputSummary,
 	type OutputView,
-	resolveOutputViewClientByteLimit,
 	streamTailUpdates,
 	TailBuffer,
 	type TerminalArtifactPublisher,
@@ -395,12 +396,24 @@ function formatBashFailureMessage(
 	return `${body}${body.length > 0 ? separator : ""}${suffix}`;
 }
 
+const sessionMatchSourceBudgets = new WeakMap<ToolSession, MatchSourceBudget>();
+
+function matchSourceBudgetForSession(session: ToolSession): MatchSourceBudget {
+	let budget = sessionMatchSourceBudgets.get(session);
+	if (!budget) {
+		budget = new MatchSourceBudget();
+		sessionMatchSourceBudgets.set(session, budget);
+	}
+	return budget;
+}
+
 async function boundClientTerminalOutput(
 	output: string,
 	alreadyTruncated: boolean,
 	settings: ToolSession["settings"],
 	view: OutputView | undefined,
 	captureProcessedOutput = false,
+	matchSourceBudget?: MatchSourceBudget,
 ): Promise<{
 	summary: OutputSummary;
 	locallyTruncated: boolean;
@@ -414,6 +427,7 @@ async function boundClientTerminalOutput(
 		captureProcessedOutput,
 		view,
 		sourceTruncated: alreadyTruncated,
+		matchSourceBudget,
 	});
 	sink.push(output);
 	const bounded = await sink.dump();
@@ -449,6 +463,7 @@ async function prepareClientTerminalOutput(
 		session.settings,
 		view,
 		options?.captureProcessedOutput,
+		matchSourceBudgetForSession(session),
 	);
 	let artifactSaveResult: BashOriginalArtifactSaveResult | undefined;
 	if (locallyTruncated && !current.truncated) {
@@ -538,14 +553,30 @@ function appendArtifactDetails(text: string, result: BashResult | BashInteractiv
 	return suffixParts.length > 0 ? `${text}${text.endsWith("\n") ? "" : "\n"}${suffixParts.join("\n\n")}` : text;
 }
 
+function prepareMaskedBashArtifact(
+	originalText: string,
+): { status: "ready"; text: string } | { status: "failed"; diagnostic: string } {
+	const masked = maskActiveSecretsForArtifact(originalText);
+	if (masked.status === "failed") return masked;
+	if (masked.secretRedactionActive && Buffer.byteLength(masked.content, "utf-8") > DEFAULT_ARTIFACT_MAX_BYTES) {
+		return {
+			status: "failed",
+			diagnostic: "artifact withheld because secret-masked output exceeds the artifact size limit",
+		};
+	}
+	return { status: "ready", text: masked.content };
+}
+
 async function publishBashOriginalArtifact(
 	artifactPublication: SessionArtifactPublication | undefined,
 	originalText: string,
 ): Promise<BashOriginalArtifactSaveResult> {
 	if (!artifactPublication) return { status: "unavailable" };
+	const prepared = prepareMaskedBashArtifact(originalText);
+	if (prepared.status === "failed") return { status: "failed", diagnostic: prepared.diagnostic };
 	try {
-		const artifactId = await artifactPublication(originalText, "bash-original");
-		return artifactId ? summarizeOriginalArtifactSave(artifactId, originalText) : { status: "unavailable" };
+		const artifactId = await artifactPublication(prepared.text, "bash-original");
+		return artifactId ? summarizeOriginalArtifactSave(artifactId, prepared.text) : { status: "unavailable" };
 	} catch (error) {
 		return { status: "failed", diagnostic: boundArtifactSaveDiagnostic(error) };
 	}
@@ -556,8 +587,10 @@ async function saveBashOriginalArtifact(
 	originalText: string,
 ): Promise<BashOriginalArtifactSaveResult> {
 	if (!artifactPublication) return { status: "unavailable" };
+	const prepared = prepareMaskedBashArtifact(originalText);
+	if (prepared.status === "failed") return { status: "failed", diagnostic: prepared.diagnostic };
 	const timeoutMs = DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS;
-	const outcome = await awaitBoundedArtifactOperation(() => artifactPublication(originalText, "bash-original"));
+	const outcome = await awaitBoundedArtifactOperation(() => artifactPublication(prepared.text, "bash-original"));
 	if (outcome.status === "timed-out") {
 		return { status: "failed", diagnostic: `artifact save timed out after ${timeoutMs}ms` };
 	}
@@ -568,7 +601,7 @@ async function saveBashOriginalArtifact(
 		return { status: "failed", diagnostic: boundArtifactSaveDiagnostic(outcome.error) };
 	}
 	const artifactId = outcome.value;
-	return artifactId ? summarizeOriginalArtifactSave(artifactId, originalText) : { status: "unavailable" };
+	return artifactId ? summarizeOriginalArtifactSave(artifactId, prepared.text) : { status: "unavailable" };
 }
 
 function createBashArtifactPublisher(
@@ -1416,6 +1449,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 								spillThreshold,
 								headBytes,
 								outputView: options.outputView,
+								matchSourceBudget: matchSourceBudgetForSession(this.session),
 								oneShot: true,
 								ignoreShellPrefix: this.#isolateRestrictedShell(),
 								disableShellSnapshot: true,
@@ -2133,6 +2167,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						artifactPublisher,
 						spillThreshold,
 						headBytes,
+						matchSourceBudget: matchSourceBudgetForSession(this.session),
 						oneShot: true,
 						ignoreShellPrefix: this.#isolateRestrictedShell() || prepared.directMasterSpawn,
 						disableShellSnapshot: true,
@@ -2486,12 +2521,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					env: resolvedEnv
 						? Object.entries(resolvedEnv).map(([name, value]) => ({ name, value: value as string }))
 						: undefined,
-					// A view keeps a finite client-side bound large enough for local selection.
-					outputByteLimit: outputView
-						? resolveOutputViewClientByteLimit(outputView, clientTailBytes)
-						: clientHeadBytes > 0
-							? undefined
-							: clientTailBytes,
+					// A view needs the whole stream, to select from it and to save what it omits.
+					outputByteLimit: outputView || clientHeadBytes > 0 ? undefined : clientTailBytes,
 				}),
 			);
 			const timeout = Promise.withResolvers<{ kind: "timeout" }>();
@@ -2821,6 +2852,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							pollOutput.truncated,
 							this.session.settings,
 							outputView,
+							false,
+							matchSourceBudgetForSession(this.session),
 						);
 						const pollText =
 							pollOutput.truncated || locallyTruncated
@@ -3224,6 +3257,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					spillThreshold,
 					headBytes,
 					outputView,
+					matchSourceBudget: matchSourceBudgetForSession(this.session),
 					onControls: controls => {
 						if (!ownedManager) return;
 						const ptyManager = ownedManager;
@@ -3398,6 +3432,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					spillThreshold,
 					headBytes,
 					outputView,
+					matchSourceBudget: matchSourceBudgetForSession(this.session),
 					onChunk: streamTailUpdates(tailBuffer, onUpdate),
 					// onChunk is throttled and drops chunks; the detector needs all of them.
 					onRawChunk: chunk => awaitingInput.push(chunk),

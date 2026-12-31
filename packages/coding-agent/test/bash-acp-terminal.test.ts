@@ -181,7 +181,7 @@ describe("BashTool ACP terminal routing", () => {
 		expect(result.details?.meta?.truncation?.artifactTruncatedBytes).toBeUndefined();
 	});
 
-	it("filters client-terminal output with a finite source limit for it", async () => {
+	it("filters client-terminal output and requests the whole stream for it", async () => {
 		const stubText = `error first\n${"middle\n".repeat(800)}error last\n`;
 		const saveArtifact = mock(async () => "acp-filtered");
 		const bridge: ClientBridge = {
@@ -199,13 +199,13 @@ describe("BashTool ACP terminal routing", () => {
 
 		const result = await tool.execute("call-filter", { command: "wide-output", output: { match: "^error" } });
 		const text = result.content.find(block => block.type === "text")?.text ?? "";
-		expect(createSpy.mock.calls[0]?.[0].outputByteLimit).toBe(DEFAULT_ARTIFACT_MAX_BYTES);
+		expect(createSpy.mock.calls[0]?.[0].outputByteLimit).toBeUndefined();
 		expect(text).toStartWith("error first\nerror last\n[output filter: 2 matching lines]");
 		expect(text).toContain("artifact://acp-filtered");
 		expect(saveArtifact).toHaveBeenCalledWith(stubText, "bash-original");
 
 		await tool.execute("call-budget", { command: "wide-output", output: { kib: 4 } });
-		expect(createSpy.mock.calls[1]?.[0].outputByteLimit).toBe(4 * 1024);
+		expect(createSpy.mock.calls[1]?.[0].outputByteLimit).toBeUndefined();
 		expect(saveArtifact).toHaveBeenCalledTimes(2);
 	});
 
@@ -230,7 +230,7 @@ describe("BashTool ACP terminal routing", () => {
 		});
 		const text = result.content.find(block => block.type === "text")?.text ?? "";
 
-		expect(createSpy.mock.calls[0]?.[0].outputByteLimit).toBe(DEFAULT_ARTIFACT_MAX_BYTES);
+		expect(createSpy.mock.calls[0]?.[0].outputByteLimit).toBeUndefined();
 		expect(text).toContain("(output truncated)");
 		expect(result.details?.meta?.truncation?.rangeBase).toBe("rendered");
 		expect(result.details?.meta?.truncation?.shownRange).toBeUndefined();
@@ -278,6 +278,38 @@ describe("BashTool ACP terminal routing", () => {
 			if (before === undefined) delete process.env.GJC_ACP_OUTPUT_TEST_SECRET;
 			else process.env.GJC_ACP_OUTPUT_TEST_SECRET = before;
 		}
+	});
+
+	it("reports the retained recovery range for an oversized ACP match view", async () => {
+		const pendingExit = Promise.withResolvers<{ exitCode: number | null; signal: string | null }>();
+		const output = "error line\n".repeat(50_000);
+		let reads = 0;
+		const handle: ClientBridgeTerminalHandle = {
+			terminalId: "term-match-scope",
+			waitForExit: async () => pendingExit.promise,
+			currentOutput: async () => {
+				reads++;
+				if (reads === 1) {
+					setTimeout(() => pendingExit.resolve({ exitCode: 0, signal: null }), 0);
+					return { output, truncated: false };
+				}
+				throw new Error("final output read failed");
+			},
+			kill: async () => {},
+			release: async () => {},
+		};
+		const bridge: ClientBridge = {
+			capabilities: { terminal: true },
+			createTerminal: async () => handle,
+		};
+		const result = await new BashTool(makeSession(bridge)).execute("call-match-scope", {
+			command: "wide-output",
+			output: { match: "^error" },
+		});
+		const text = result.content.find(block => block.type === "text")?.text ?? "";
+		expect(text).toContain("in the last 512.0KB of output");
+		expect(text).not.toContain("10.0MB");
+		expect(text).toContain("Terminal output recovery failed: final output read failed");
 	});
 
 	it("does not duplicate an artifact reference on failed truncated output", async () => {
@@ -425,6 +457,8 @@ describe("BashTool ACP terminal routing", () => {
 				const truncation = result.details?.meta?.truncation;
 				if (!truncation) throw new Error("missing initial ACP truncation");
 				expect(save).toHaveBeenCalledTimes(1);
+				expect(save.mock.calls[0]?.[0]).not.toContain(secret);
+				expect(save.mock.calls[0]?.[0]).toContain("[REDACTED]".repeat(32));
 				expect(text).toContain("[REDACTED]".repeat(32));
 				expect(text).not.toContain(secret);
 				expect(truncation.shownRange).toBeUndefined();
