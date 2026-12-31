@@ -392,9 +392,9 @@ async function verifyHeldOutNewStages(
 				scenario.replay.toolKind === "find") &&
 			raw.some(
 				line =>
-					/^Showing files \d+-\d+ of \d+/.test(line) ||
-					/^Showing lines \d+-\d+ of \d+/.test(line) ||
-					/^\d+ (?:matches|results) limit reached\./.test(line) ||
+					/^\[?Showing files \d+-\d+ of \d+/.test(line) ||
+					/^\[?Showing lines \d+-\d+ of \d+/.test(line) ||
+					/(?:^|\[|\. )\d+ (?:matches|results) limit reached\./.test(line) ||
 					/^Result limit reached(?:;|$)/.test(line) ||
 					/^find timed out after /i.test(line) ||
 					/^\[Truncated/.test(line),

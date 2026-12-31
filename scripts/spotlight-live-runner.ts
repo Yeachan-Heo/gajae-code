@@ -487,7 +487,7 @@ async function sourceState(
 		.filter(candidate => !isExcluded(candidate))
 		.sort();
 	for (const relative of untracked) {
-		digest.update(`U${relative.length}:${relative}\0`);
+		digest.update(`U${Buffer.byteLength(relative, "utf8")}:${relative}\0`);
 		try {
 			const bytes = await Bun.file(path.join(REPO_ROOT, relative)).arrayBuffer();
 			digest.update(`B${bytes.byteLength}:`);

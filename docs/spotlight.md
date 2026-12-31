@@ -300,8 +300,9 @@ settings, login methods, and local records export. `scripts/export-spotlight-rec
 exports stage/reason/tokens-before-after/follow-up-reads/model-requests/actual-cost
 records from session JSONL files or directories; it is local-only.
 
-The held-out set also includes captured high-variation RFC 3164 syslog and JSONL
-application logs read through Bash. Replay reports `RELEVANT DROP` when shaping
+The held-out set also includes an uncapped fenced Search output large enough to
+page, plus captured high-variation RFC 3164 syslog and JSONL application logs
+read through Bash. Replay reports `RELEVANT DROP` when shaping
 keeps fewer known relevant lines than today's output for either shaping arm,
 and verifies exhaustive projection and exact/lossy preview behavior over the
 held-out tool outputs and logs; those worse held-out outcomes are reported,

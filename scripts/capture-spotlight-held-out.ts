@@ -89,6 +89,47 @@ async function captureSearch(root: string): Promise<void> {
 	console.log(`search bytes=${Buffer.byteLength(text, "utf8")} lines=${text.split("\n").length}`);
 }
 
+async function captureSearchUncapped(root: string): Promise<void> {
+	const searchRoot = path.join(root, "search-uncapped-fixture");
+	for (let dirIndex = 0; dirIndex < 15; dirIndex++) {
+		const directory = `service-${String(dirIndex).padStart(2, "0")}`;
+		const lines = Array.from({ length: 12 }, (_, lineIndex) =>
+			`export function handleService${String(dirIndex).padStart(2, "0")}${String(lineIndex).padStart(2, "0")}(): number { return ${lineIndex}; }`,
+		);
+		await writeFixture(searchRoot, path.join("src", directory, "handlers.ts"), `${lines.join("\n")}\n`);
+	}
+	const session = makeSession(searchRoot);
+	const tool = new SearchTool(session);
+	const result = await tool.execute(
+		"heldout-search-uncapped",
+		{ pattern: "export function handleService", paths: ["src"], gitignore: false, timeout: 30 },
+		undefined,
+		undefined,
+		undefined,
+	);
+	const text = textOf(result);
+	const sample = {
+		id: 107,
+		slug: "heldout-search-uncapped-paged",
+		title: "Captured real uncapped SearchTool fenced output large enough to page exhaustively",
+		startingState: { files: {} },
+		prompts: ["Find the definition of handleService0707 and report its file and return value."],
+		checks: [{ kind: "answerContainsAllGroups", groups: [["service-07/handlers.ts"], ["return 7"]], caseInsensitive: true }],
+		replay: {
+			toolKind: "search",
+			output: { kind: "rawText", text },
+			task: "Find the definition of handleService0707 and report its file and return value.",
+			recentTask: "Find the definition of handleService0707 and report its file and return value.",
+			intent: "find handleService0707 definition",
+			searchTerms: "handleService0707 service-07 handlers.ts definition export function",
+			knownRelevantLines: ["export function handleService0707(): number { return 7; }"],
+			knownErrorLines: [],
+		},
+	};
+	await Bun.write(path.join(OUT_DIR, `${sample.slug}.json`), `${JSON.stringify(sample, null, 2)}\n`);
+	console.log(`search-uncapped bytes=${Buffer.byteLength(text, "utf8")} lines=${text.split("\n").length}`);
+}
+
 async function captureFind(root: string): Promise<void> {
 	const findRoot = path.join(root, "find-fixture");
 	for (let i = 0; i < 140; i++) {
@@ -332,6 +373,7 @@ async function main(): Promise<void> {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-spotlight-heldout-"));
 	try {
 		await captureSearch(root);
+		await captureSearchUncapped(root);
 		await captureFind(root);
 		await captureAstGrep(root);
 		await captureBash();
