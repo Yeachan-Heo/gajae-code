@@ -459,6 +459,126 @@ test("shared policy drops stale dotenv-loaded roots after startup and preserves 
 	}
 }, 60_000);
 
+test("launch PATH keeps only launcher-exported PATH through dev and source host before GUI resolution", async () => {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-desktop-policy-launch-path-"));
+	const project = path.join(root, "project");
+	const home = path.join(root, "home");
+	const runner = path.join(root, "runner");
+	const policySource = path.resolve(import.meta.dir, "../../desktop-host/src/environment-policy.ts");
+	const environmentEntry = path.resolve(import.meta.dir, "../../desktop-host/src/environment.ts");
+	const launcherPath = "/synthetic/launcher/bin:/usr/bin:/bin";
+	const dotenvPath = "/synthetic/dotenv/bin";
+	try {
+		await Promise.all([fs.mkdir(project), fs.mkdir(home), fs.mkdir(runner)]);
+		await Bun.write(path.join(project, ".env"), `PATH=${dotenvPath}\n`);
+		const probe = path.join(runner, "path-probe.ts");
+		await Bun.write(
+			probe,
+			`import { withoutProjectDotenvOverrides } from ${JSON.stringify(policySource)};\n` +
+				`import * as loaded from ${JSON.stringify(environmentEntry)};\n` +
+				`const filteredPath = withoutProjectDotenvOverrides({ ...Bun.env, PATH: ${JSON.stringify(dotenvPath)} }).PATH;\n` +
+				`console.log(JSON.stringify({ filteredPath, hostPath: process.env.PATH, brokerPath: loaded.desktopBrokerEnvironment.PATH }));\n`,
+		);
+		const proc = Bun.spawn([process.execPath, probe], {
+			cwd: project,
+			env: { PATH: launcherPath, HOME: home, USERPROFILE: home, SHELL: "/bin/sh" },
+			stdout: "pipe",
+			stderr: "pipe",
+			timeout: 10_000,
+			killSignal: "SIGKILL",
+		});
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+			proc.exited,
+		]);
+		expect(exitCode, stderr).toBe(0);
+		const result = JSON.parse(stdout.trim()) as {
+			filteredPath: string | null;
+			hostPath: string | null;
+			brokerPath: string | null;
+		};
+		expect(result.filteredPath).toBe(launcherPath);
+		expect(result.hostPath).not.toContain(dotenvPath);
+		expect(result.brokerPath).not.toContain(dotenvPath);
+		expect(result.hostPath).toContain("/synthetic/launcher/bin");
+		expect(result.brokerPath).toContain("/synthetic/launcher/bin");
+		if (process.platform !== "darwin") {
+			expect(result.hostPath).toBe(launcherPath);
+			expect(result.brokerPath).toBe(launcherPath);
+		}
+	} finally {
+		await fs.rm(root, { recursive: true, force: true });
+	}
+}, 30_000);
+
+test("launch PATH falls back to the safe system path and preserves a packaged operator PATH", async () => {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-desktop-policy-safe-path-"));
+	const project = path.join(root, "project");
+	const home = path.join(root, "home");
+	const runner = path.join(root, "runner");
+	const policySource = path.resolve(import.meta.dir, "../../desktop-host/src/environment-policy.ts");
+	const environmentEntry = path.resolve(import.meta.dir, "../../desktop-host/src/environment.ts");
+	const safeSystemPath = "/usr/bin:/bin:/usr/sbin:/sbin";
+	const operatorPath = "/synthetic/operator/bin:/usr/bin:/bin";
+	const dotenvPath = "/synthetic/dotenv/bin";
+	try {
+		await Promise.all([fs.mkdir(project), fs.mkdir(home), fs.mkdir(runner)]);
+		await Bun.write(path.join(project, ".env"), `PATH=${dotenvPath}\n`);
+		const probe = path.join(runner, "safe-path-probe.ts");
+		await Bun.write(
+			path.join(runner, "launch.ts"),
+			`import { withoutProjectDotenvOverrides } from ${JSON.stringify(policySource)};\n` +
+				`export const filteredPath = withoutProjectDotenvOverrides(Bun.env).PATH;\n`,
+		);
+		await Bun.write(
+			probe,
+			`import { filteredPath } from "./launch";\n` +
+				`import * as loaded from ${JSON.stringify(environmentEntry)};\n` +
+				`console.log(JSON.stringify({ filteredPath, hostPath: process.env.PATH ?? null, brokerPath: loaded.desktopBrokerEnvironment.PATH ?? null }));\n`,
+		);
+		const run = async (args: string[], env: Record<string, string>) => {
+			const proc = Bun.spawn([process.execPath, ...args, probe], {
+				cwd: project,
+				env: { HOME: home, USERPROFILE: home, SHELL: "/bin/sh", ...env },
+				stdout: "pipe",
+				stderr: "pipe",
+				timeout: 10_000,
+				killSignal: "SIGKILL",
+			});
+			const [stdout, stderr, exitCode] = await Promise.all([
+				new Response(proc.stdout).text(),
+				new Response(proc.stderr).text(),
+				proc.exited,
+			]);
+			expect(exitCode, stderr).toBe(0);
+			return JSON.parse(stdout.trim()) as {
+				filteredPath: string | null;
+				hostPath: string | null;
+				brokerPath: string | null;
+			};
+		};
+		const unavailable = await run([], {});
+		expect(unavailable.filteredPath).toBe(safeSystemPath);
+		expect(unavailable.hostPath).not.toContain(dotenvPath);
+		expect(unavailable.brokerPath).not.toContain(dotenvPath);
+		expect(unavailable.hostPath?.split(":").slice(0, 4)).toEqual(["/usr/bin", "/bin", "/usr/sbin", "/sbin"]);
+		expect(unavailable.brokerPath?.split(":").slice(0, 4)).toEqual(["/usr/bin", "/bin", "/usr/sbin", "/sbin"]);
+		const packaged = await run(["--no-env-file"], { PATH: operatorPath });
+		expect(packaged.filteredPath).toBe(operatorPath);
+		expect(packaged.hostPath).not.toContain(dotenvPath);
+		expect(packaged.brokerPath).not.toContain(dotenvPath);
+		expect(packaged.hostPath).toContain("/synthetic/operator/bin");
+		expect(packaged.brokerPath).toContain("/synthetic/operator/bin");
+		if (process.platform !== "darwin") {
+			expect(packaged.hostPath).toBe(operatorPath);
+			expect(packaged.brokerPath).toBe(operatorPath);
+		}
+	} finally {
+		await fs.rm(root, { recursive: true, force: true });
+	}
+}, 30_000);
+
 test("isolated policy rejects inherited installation roots and stays isolated on reuse", () => {
 	const dataDir = path.join(os.tmpdir(), "desktop-policy-isolated");
 	const environment: Record<string, string | undefined> = {

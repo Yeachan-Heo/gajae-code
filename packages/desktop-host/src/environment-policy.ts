@@ -166,10 +166,31 @@ export function filterDesktopLaunchRoots(environment: Record<string, string | un
 	}
 }
 
+/** Safe executable search path used when launch-time PATH provenance is unavailable. */
+const SAFE_SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+function launcherPath(): string {
+	const exported = exportedEnvValue("PATH");
+	return typeof exported === "string" && exported.trim().length > 0 ? exported : SAFE_SYSTEM_PATH;
+}
+
+/**
+ * Keep only the PATH the launcher exported. A project dotenv can load a PATH
+ * pointing into the checkout, and GUI path resolution would carry it into the
+ * Host and every broker it launches. When provenance is unavailable, use a safe
+ * system path instead.
+ */
+export function filterLaunchPath(environment: Record<string, string | undefined>): void {
+	for (const key of Object.keys(environment)) {
+		if (key !== "PATH" && key.toUpperCase() === "PATH") delete environment[key];
+	}
+	environment.PATH = launcherPath();
+}
+
 /**
  * A development launcher passes Bun's dotenv-loaded environment to its children. Drop the
- * configuration selections and desktop roots that a project dotenv supplied, so they cannot
- * arrive as if they were exported by the operator.
+ * configuration selections, desktop roots, and PATH that a project dotenv supplied, so they
+ * cannot arrive as if they were exported by the operator.
  */
 export function withoutProjectDotenvOverrides(
 	environment: Record<string, string | undefined>,
@@ -180,6 +201,7 @@ export function withoutProjectDotenvOverrides(
 		if (trustedEnvironmentValue(key, environment, project, true) === undefined) delete result[key];
 	}
 	filterDesktopLaunchRoots(result);
+	filterLaunchPath(result);
 	if (operatorSessionOwnership(environment, project) === undefined) delete result.GJC_SESSION_OWNERSHIP;
 	return result;
 }
