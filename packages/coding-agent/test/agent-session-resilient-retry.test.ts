@@ -143,7 +143,7 @@ function assistantMessage(
  *    capped at retry.maxDelayMs (ceiling, not give-up);
  *  - clearly-terminal coded errors (auth/400/not-found) surface immediately;
  *  - retry.enabled=false surfaces immediately;
- *  - first Esc (retryNow) skips the backoff; abortRetry cancels.
+ *  - retryNow skips the backoff; abortRetry cancels.
  */
 describe.serial("AgentSession resilient retry", () => {
 	const WATCHDOG_CASE_WALL_BUDGET_MS = 30_000;

@@ -1,0 +1,1 @@
+Score each item, a single line of tool output, from 0 to 1 for how useful it is to the agent's current task and tool call. Use 1 for lines that directly answer the task, show failures or state, or match the call intent; use 0 for unrelated noise. Return one score per item, in item order.

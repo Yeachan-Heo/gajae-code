@@ -326,8 +326,18 @@ export const WORKFLOW_MANIFEST: Record<CanonicalGjcWorkflowSkill, SkillManifest>
 	}),
 	ultragoal: manifest({
 		skill: "ultragoal",
-		states: ["missing", "goal-planning", "pending", "active", "blocked", "failed", "complete", "handoff"],
-		terminalStates: ["missing", "failed", "complete", "handoff"],
+		states: [
+			"missing",
+			"goal-planning",
+			"pending",
+			"active",
+			"blocked",
+			"failed",
+			"complete",
+			"handoff",
+			"cancelled",
+		],
+		terminalStates: ["missing", "failed", "complete", "handoff", "cancelled"],
 		transitions: [
 			{ from: "goal-planning", to: "pending", verb: "create-goals" },
 			{ from: "pending", to: "active", verb: "complete-goals" },

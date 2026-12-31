@@ -1067,8 +1067,15 @@ async function existingBackmergeBranchProblem(
 		.quiet()
 		.nothrow();
 	if (baseOnDev.exitCode !== 0) return "was not based on the current origin/dev history";
-	if (commits.slice(0, index).some(commit => commit.parents.length > 1)) {
-		return `contains an additional merge after the v${version} backmerge`;
+	// Merging dev updates the backmerge branch when dev moves, so later first-parent merges
+	// are valid only when every merged parent is already on origin/dev.
+	for (const commit of commits.slice(0, index)) {
+		for (const mergedParent of commit.parents.slice(1)) {
+			const onDev = await gitAt(repoDir, ["merge-base", "--is-ancestor", mergedParent, "origin/dev"])
+				.quiet()
+				.nothrow();
+			if (onDev.exitCode !== 0) return `contains an additional merge after the v${version} backmerge`;
+		}
 	}
 	const mainBase = await gitAt(repoDir, ["merge-base", "origin/main", branchRef]).quiet().nothrow();
 	if (mainBase.exitCode !== 0 || mainBase.stdout.toString().trim() !== releaseCommit) {

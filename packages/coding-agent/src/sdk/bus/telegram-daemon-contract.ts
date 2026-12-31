@@ -326,23 +326,48 @@ export const SDK_LIFECYCLE_ROUTER_PROTOCOL_VERSION = 1;
  * Generation 242 starts the daemon outside the project and without the `.env` of
  * the session that starts it.
  * Generation 243 lets a session host learn when its notification runtime is ready.
- * Generation 244 recovers abandoned daemon reload reservations without restarting a compatible replacement.
- * Generation 245 keeps headless notification asks on durable workflow gates when the interactive source bridges them.
- * Generation 246 carries hosted subsession parent lifecycle and notification authority changes.
- * Generation 246 reclaims scrubbed append lock files after release on Unix.
- * Generation 247 negotiates the provider human-reply capability so human-blocked
- * asks only accept provider-verified chat replies.
- * Generation 248 attests provider credential provenance bound to the exact
- * connection, replacing owners that only declare a client capability.
- * Generation 249 merges hosted subsession parent lifecycle changes with current dev daemon generation.
- * Generation 251 carries hosted subsession parent lifecycle and notification authority changes over dev generation 250.
+ * Generation 244 keeps headless notification asks on durable workflow gates when
+ * the interactive source bridges them.
+ * Generation 245 recovers abandoned daemon reload reservations without restarting a compatible replacement.
+ * Generation 246 reclaims scrubbed append lock files after release on Unix and
+ * carries hosted subsession parent lifecycle and notification authority changes.
+ * Generation 247 retires daemons for host tool capability changes and negotiates the provider human-reply
+ * capability so human-blocked asks only accept provider-verified chat replies.
+ * Generation 248 forwards conditional turn.abort through the broker and attests provider credential provenance
+ * bound to the exact connection, replacing owners that only declare a client capability.
+ * Generation 249 fences notification-adapter controls while local opt-out consent
+ * is revoked and retires opt-out-blind daemons before replacement.
+ * Generation 250 keeps router delivery fenced across same-ID transcript switches.
+ * Generation 251 retires daemons across the opt-out lifecycle lineage, the host tool
+ * capability and conditional turn.abort contracts, and the #8819 native
+ * process/resident-cache hot-path port.
+ * Generation 252 merges the provider human-reply and credential-attestation
+ * contract into that opt-out lifecycle lineage while dev carries hosted subsession
+ * parent lifecycle and notification authority changes.
  * Generation 253 keeps Telegram notification subscriptions attached across slow
- * frames and lets an idle host re-attach without displacing a live attachment.
- * Generation 254 binds native file publication to the terminal generation.
+ * frames while letting an idle host re-attach without displacing a live
+ * attachment, alongside the hosted subsession and opt-out lifecycle fences.
+ * Generation 254 is the first merged fence carrying both the opt-out lifecycle
+ * and slow-frame/idle re-attach contracts, and binds native file publication to
+ * the terminal generation.
  * Generation 255 verifies the staged transcript generation before native moves.
  * Generation 256 reports model admission refusals separately from provider failures.
+ * Generation 257 re-fences the notification opt-out lifecycle and slow-frame/idle
+ * re-attach contracts over the merged dev generation 256.
+ * Generation 258 was assigned independently on dev.
+ * Generation 259 re-fences the notification opt-out lifecycle and slow-frame/idle
+ * re-attach contracts over the merged dev generation 258.
+ * Generation 260 carries the attach operator-abort expectedSdkRunToken binding and
+ * attached notification-extension fencing over the merged dev generation 259.
+ * Generation 261 carries the host-session-storage binding and notification-extension
+ * host-storage fencing over the merged dev generation 260.
+ * Generation 262 was assigned independently on dev.
+ * Generation 263 re-fences Telegram daemon startup publication under the
+ * transition lock and retired-owner proofs over the merged dev generation 262.
+ * Generation 264 merges the human-authoritative goal force-drop seam over the
+ * merged dev generation 263.
  */
-export const DAEMON_GENERATION = 257;
+export const DAEMON_GENERATION = 264;
 
 /**
  * Serving-compatibility boundary for daemon lifecycle requests. Epoch 7

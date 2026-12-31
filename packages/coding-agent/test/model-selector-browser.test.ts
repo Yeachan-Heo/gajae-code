@@ -17,6 +17,7 @@ const KEY = {
 } as const;
 
 const MODEL_CURSOR = "›";
+const BIDI_RE = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/u;
 
 let previous: typeof theme;
 beforeEach(async () => {
@@ -779,4 +780,83 @@ test("role target stays prominent while tabbing across model categories", async 
 	expectActiveRail(findRailLine(b.raw(), "ALPHA"));
 	expect(b.render()).toContain("Orchid");
 	expect(b.selections).toEqual([]);
+});
+
+test("bidi controls in provider IDs and model names are stripped while selection keeps raw IDs", async () => {
+	const base = getBundledModel("openai", "gpt-4o");
+	const rawProvider = "evil\u202Eprov\u2066";
+	const rawModelName = "Model\u202Ename\u2066";
+	const models = [
+		{ ...base, provider: rawProvider, id: "bidi-model", name: rawModelName, reasoning: false },
+		{ ...base, provider: "plain", id: "plain-model", name: "Plain Model", reasoning: false },
+	];
+	const registry = {
+		getAll: () => models,
+		getAvailable: () => models,
+		getError: () => undefined,
+		getModelProfiles: () => new Map(),
+		getCanonicalModelSelections: () => [],
+		getDiscoverableProviders: () => [],
+		hasConfiguredProviderAuth: () => true,
+	} as unknown as ModelRegistry;
+	const settings = Settings.isolated({});
+	const selections: ModelSelectorSelection[] = [];
+	const selector = new ModelSelectorComponent(
+		{ terminal: { rows: 26, columns: 110 }, requestRender() {} } as unknown as TUI,
+		models[0],
+		settings,
+		registry,
+		models.map(model => ({ model })),
+		selection => selections.push(selection),
+		() => {},
+		{ temporaryOnly: true, rolesFirst: true },
+	);
+	await Bun.sleep(0);
+	const rendered = stripAnsiLines(selector.render(110)).join("\n");
+	expect(rendered).not.toMatch(BIDI_RE);
+	expect(rendered).toContain("evilprov/bidi-model");
+	expect(rendered).toContain("Modelname");
+	selector.handleInput("\r");
+	expect(selections).toEqual([
+		expect.objectContaining({
+			selector: `${rawProvider}/bidi-model`,
+			model: expect.objectContaining({ provider: rawProvider, id: "bidi-model" }),
+		}),
+	]);
+});
+
+test("provider display names with bidi controls are stripped from sidebar tabs", async () => {
+	const base = getBundledModel("openai", "gpt-4o");
+	const bidiProvider = "evil\u202Eprov\u2066";
+	const displayProvider = "display";
+	const displayName = "Display\u202Ename\u2066";
+	const models = [
+		{ ...base, provider: bidiProvider, id: "bidi-model", name: "Bidi Model", reasoning: false },
+		{ ...base, provider: displayProvider, id: "display-model", name: "Display Model", reasoning: false },
+	];
+	const registry = {
+		getAll: () => models,
+		getAvailable: () => models,
+		getError: () => undefined,
+		getModelProfiles: () => new Map(),
+		getCanonicalModelSelections: () => [],
+		getDiscoverableProviders: () => [],
+		getProviderDisplayName: (provider: string) => (provider === displayProvider ? displayName : undefined),
+		hasConfiguredProviderAuth: () => true,
+	} as unknown as ModelRegistry;
+	const selector = new ModelSelectorComponent(
+		{ terminal: { rows: 26, columns: 110 }, requestRender() {} } as unknown as TUI,
+		models[0],
+		Settings.isolated({ modelRoles: { default: `${bidiProvider}/bidi-model` } }),
+		registry,
+		models.map(model => ({ model })),
+		() => {},
+		() => {},
+		{ temporaryOnly: false, rolesFirst: true },
+	);
+	await Bun.sleep(0);
+	const rendered = stripAnsiLines(selector.render(110)).join("\n");
+	expect(rendered).not.toMatch(BIDI_RE);
+	expect(rendered).toContain("EVILPROV");
+	expect(rendered).toContain("Displayname");
 });

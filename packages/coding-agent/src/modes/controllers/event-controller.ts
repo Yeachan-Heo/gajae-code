@@ -162,6 +162,7 @@ export class EventController {
 	#renderedCustomMessages = new Set<string>();
 	#lastIntent: string | undefined = undefined;
 	#backgroundToolCallIds = new Set<string>();
+	#liveIrcToolComponents = new Set<ToolExecutionComponent>();
 	#readToolCallArgs = new Map<string, Record<string, unknown>>();
 	#readToolCallAssistantComponents = new Map<string, AssistantMessageComponent>();
 	#lastAssistantComponent: AssistantMessageComponent | undefined = undefined;
@@ -210,7 +211,18 @@ export class EventController {
 			subagent_steer_message: e => this.#handleSubagentSteerMessage(e),
 			notice: e => this.#handleNotice(e),
 			model_fallback_switched: e => this.#handleModelFallbackSwitched(e),
-			thinking_level_changed: async () => {},
+			thinking_level_changed: async () => {
+				this.ctx.statusLine.invalidate();
+				this.ctx.updateEditorBorderColor();
+				this.ctx.refreshModelSelectorConfiguration?.();
+				this.ctx.ui.requestRender();
+			},
+			model_changed: async () => {
+				this.ctx.statusLine.invalidate();
+				this.ctx.updateEditorBorderColor();
+				this.ctx.refreshModelSelectorConfiguration?.();
+				this.ctx.ui.requestRender();
+			},
 			goal_updated: async () => {},
 		} satisfies AgentSessionEventHandlers;
 	}
@@ -220,11 +232,6 @@ export class EventController {
 		this.resetAssistantTextPresentation();
 		this.#cancelIdleCompaction();
 		this.#clearRetryCountdown();
-		if (this.ctx.retryEscapeHandler) {
-			this.ctx.editor.onEscape = this.ctx.retryEscapeHandler;
-			this.ctx.retryEscapeHandler = undefined;
-		}
-		this.ctx.retryEscapePrimed = false;
 		if (this.ctx.autoCompactionEscapeHandler) {
 			this.ctx.editor.onEscape = this.ctx.autoCompactionEscapeHandler;
 			this.ctx.autoCompactionEscapeHandler = undefined;
@@ -493,20 +500,17 @@ export class EventController {
 		emitHostStatus("working");
 		this.ctx.promptSuggestion?.onAgentStart();
 		this.#lastIntent = undefined;
+		for (const component of this.#liveIrcToolComponents) component.settleIrcObservationWait();
+		this.#liveIrcToolComponents.clear();
 		this.#readToolCallArgs.clear();
 		this.#readToolCallAssistantComponents.clear();
 		this.#lastAssistantComponent = undefined;
-		if (this.ctx.retryEscapeHandler) {
-			this.ctx.editor.onEscape = this.ctx.retryEscapeHandler;
-			this.ctx.retryEscapeHandler = undefined;
-		}
 		if (this.ctx.retryLoader) {
 			this.ctx.retryLoader.stop();
 			this.#clearRetryCountdown();
 			this.ctx.retryLoader = undefined;
 			this.ctx.statusContainer.clear();
 		}
-		this.ctx.retryEscapePrimed = false;
 		this.#cancelIdleCompaction();
 		this.ctx.updateEditorBorderColor();
 		this.ctx.ensureLoadingAnimation();
@@ -536,10 +540,12 @@ export class EventController {
 	#cleanupIrcObservationIds(observationIds: readonly string[]): boolean {
 		const removedComponents = new Set<Component>();
 		for (const observationId of observationIds) {
-			for (const component of this.#renderedIrcComponents.get(observationId) ?? []) {
+			const liveComponents = this.#renderedIrcComponents.get(observationId);
+			for (const component of liveComponents ?? []) {
 				removedComponents.add(component);
 			}
 			this.#renderedIrcComponents.delete(observationId);
+			if (liveComponents) this.ctx.ircObservationPresence?.markAbsent(observationId);
 			for (const component of this.ctx.removeRenderedIrcInlineComponents(observationId) ?? []) {
 				removedComponents.add(component);
 			}
@@ -665,6 +671,7 @@ export class EventController {
 		for (const signature of this.#renderedCustomMessages) {
 			if (signature.startsWith("irc:")) this.#renderedCustomMessages.delete(signature);
 		}
+		this.ctx.ircObservationPresence?.reset();
 	}
 
 	async #handleSubagentSteerMessage(
@@ -691,6 +698,7 @@ export class EventController {
 		this.ctx.showStatus(`Fallback model: ${event.from} → ${event.to}`);
 		this.ctx.statusLine.invalidate();
 		this.ctx.updateEditorBorderColor();
+		this.ctx.refreshModelSelectorConfiguration?.();
 	}
 
 	async #handleNotice(event: Extract<AgentSessionEvent, { type: "notice" }>): Promise<void> {
@@ -787,6 +795,8 @@ export class EventController {
 							...hubReceiptOptions(content.name, this.ctx),
 							editFuzzyThreshold: settings.get("edit.fuzzyThreshold"),
 							editAllowFuzzy: settings.get("edit.fuzzyMatch"),
+							ircObservationPresence: this.ctx.ircObservationPresence,
+							ircSendLive: content.name === "irc",
 							onVisibleTranscriptMutation: () => this.#observeVisibleTranscriptMutation(),
 						},
 						tool,
@@ -796,6 +806,7 @@ export class EventController {
 					);
 					component.setExpanded(this.ctx.toolOutputExpanded);
 					this.ctx.pendingTools.set(content.id, component);
+					if (content.name === "irc") this.#liveIrcToolComponents.add(component);
 					addChatChild(this.ctx, component);
 					this.#recordVisibleTranscriptMutation();
 				} else {
@@ -923,6 +934,8 @@ export class EventController {
 					...hubReceiptOptions(event.toolName, this.ctx),
 					editFuzzyThreshold: settings.get("edit.fuzzyThreshold"),
 					editAllowFuzzy: settings.get("edit.fuzzyMatch"),
+					ircObservationPresence: this.ctx.ircObservationPresence,
+					ircSendLive: event.toolName === "irc",
 					onVisibleTranscriptMutation: () => this.#observeVisibleTranscriptMutation(),
 				},
 				tool,
@@ -932,6 +945,7 @@ export class EventController {
 			);
 			component.setExpanded(this.ctx.toolOutputExpanded);
 			this.ctx.pendingTools.set(event.toolCallId, component);
+			if (event.toolName === "irc") this.#liveIrcToolComponents.add(component);
 			addChatChild(this.ctx, component);
 			this.#recordVisibleTranscriptMutation();
 
@@ -1065,6 +1079,8 @@ export class EventController {
 		this.#backgroundToolCallIds = new Set(
 			Array.from(this.#backgroundToolCallIds).filter(toolCallId => this.ctx.pendingTools.has(toolCallId)),
 		);
+		for (const component of this.#liveIrcToolComponents) component.settleIrcObservationWait();
+		this.#liveIrcToolComponents.clear();
 		this.#readToolCallArgs.clear();
 		this.#readToolCallAssistantComponents.clear();
 		this.#lastAssistantComponent = undefined;
@@ -1176,24 +1192,7 @@ export class EventController {
 	}
 
 	async #handleAutoRetryStart(event: Extract<AgentSessionEvent, { type: "auto_retry_start" }>): Promise<void> {
-		// Preserve the ORIGINAL editor Escape handler across repeated retry
-		// starts: auto_retry_end only fires at final success/failure, so a
-		// second auto_retry_start must not snapshot the prior retry handler.
-		if (!this.ctx.retryEscapeHandler) {
-			this.ctx.retryEscapeHandler = this.ctx.editor.onEscape;
-		}
-		this.ctx.retryEscapePrimed = false;
-		let escPressed = false;
-		this.ctx.editor.onEscape = () => {
-			if (!escPressed) {
-				// First Esc: skip the backoff and retry immediately.
-				escPressed = true;
-				this.ctx.session.retryNow();
-			} else {
-				// Second Esc: cancel the retry entirely.
-				this.ctx.session.abortRetry();
-			}
-		};
+		// Keep the central interrupt handler active through backoff and the next request.
 		clearInteractiveActivityIndicator(this.ctx);
 		// Stop any prior retry loader/timer before installing a new one.
 		this.ctx.retryLoader?.stop();
@@ -1202,10 +1201,12 @@ export class EventController {
 		const attemptLabel = event.unbounded ? `attempt ${event.attempt}` : `${event.attempt}/${event.maxAttempts}`;
 		const reasonSuffix = reason ? ` — ${reason}` : "";
 		const deadline = Date.now() + event.delayMs;
+		const keyHint = this.ctx.keybindings?.getDisplayString("app.interrupt") ?? "esc";
+		const hint = keyHint ? ` (${keyHint} to cancel)` : "";
 		const buildMessage = () => {
-			const remainingSeconds = Math.max(0, Math.round((deadline - Date.now()) / 1000));
-			// First Esc retries immediately; a second Esc cancels.
-			return `Retrying (${attemptLabel})${reasonSuffix}, next in ${remainingSeconds}s… (esc to retry now)`;
+			const remainingSeconds = Math.ceil((deadline - Date.now()) / 1000);
+			const countdown = remainingSeconds > 0 ? `, next in ${remainingSeconds}s` : "";
+			return `Retrying (${attemptLabel})${reasonSuffix}${countdown}…${hint}`;
 		};
 		const retryLoader = new Loader(
 			this.ctx.ui,
@@ -1215,25 +1216,23 @@ export class EventController {
 			getSymbolTheme().spinnerFrames,
 		);
 		this.ctx.retryLoader = retryLoader;
-		this.ctx.retryCountdownTimer = setInterval(() => {
-			retryLoader.setMessage(buildMessage());
-		}, 1000);
+		if (deadline > Date.now()) {
+			this.ctx.retryCountdownTimer = setInterval(() => {
+				retryLoader.setMessage(buildMessage());
+				if (Date.now() >= deadline) this.#clearRetryCountdown();
+			}, 1000);
+		}
 		this.ctx.statusContainer.addChild(retryLoader);
 		this.ctx.ui.requestRender();
 	}
 
 	async #handleAutoRetryEnd(event: Extract<AgentSessionEvent, { type: "auto_retry_end" }>): Promise<void> {
-		if (this.ctx.retryEscapeHandler) {
-			this.ctx.editor.onEscape = this.ctx.retryEscapeHandler;
-			this.ctx.retryEscapeHandler = undefined;
-		}
 		if (this.ctx.retryLoader) {
 			this.ctx.retryLoader.stop();
 			this.#clearRetryCountdown();
 			this.ctx.retryLoader = undefined;
 			this.ctx.statusContainer.clear();
 		}
-		this.ctx.retryEscapePrimed = false;
 		if (!event.success) {
 			this.ctx.showError(`Retry failed after ${event.attempt} attempts: ${event.finalError || "Unknown error"}`);
 		}

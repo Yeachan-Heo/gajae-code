@@ -3,8 +3,9 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { NativeExactFileIdentity } from "@gajae-code/natives";
 import * as piNatives from "@gajae-code/natives";
-import { INHERITED_CONTEXT_INSTALL_V1, INHERITED_CONTEXT_INSTALL_V2 } from "../inherited-context";
+import { INHERITED_CONTEXT_INSTALL_V2 } from "../inherited-context";
 import { TURN_PROMPT_CORRELATION_CAPABILITY } from "../prompt-status";
+import { TERMINAL_ABORT_EXPECTED_RUN_TOKEN_CAPABILITY } from "../protocol/terminal-abort-contract";
 import {
 	AWAITING_INPUT_CAPABILITY,
 	CLIENT_PING_PONG_CAPABILITY,
@@ -244,9 +245,9 @@ export async function createSdkWebSocketTransport(
 											SESSION_HOST_OBSERVER_CAPABILITY,
 											CLIENT_PING_PONG_CAPABILITY,
 											"parent_capability_verify_v1",
-											INHERITED_CONTEXT_INSTALL_V1,
 											INHERITED_CONTEXT_INSTALL_V2,
 											TURN_PROMPT_CORRELATION_CAPABILITY,
+											TERMINAL_ABORT_EXPECTED_RUN_TOKEN_CAPABILITY,
 											...(supportsIdleRelease ? ["session.release_idle.v1"] : []),
 										],
 									}),

@@ -41,6 +41,7 @@ import {
 	hasAnthropicModelSamplingRestrictions,
 	isMiniMaxM4AnthropicModel,
 	mapEffortToAnthropicAdaptiveEffort,
+	modelUsesSampledVideoFrames,
 	requiresAnthropicThinkingDisableWhenOff,
 	supportsAnthropicAdaptiveThinkingDisplay as supportsAdaptiveThinkingDisplay,
 	supportsAnthropicOnDemandCompaction,
@@ -4781,6 +4782,9 @@ function buildParams(
 		...(options?.compaction ? { appendTrailingContinue: false } : {}),
 		baseUrl: effectiveBaseUrl,
 		endpointConfiguration: options?.endpointConfiguration,
+		sampledVideoFrames:
+			modelUsesSampledVideoFrames(model, effectiveBaseUrl) &&
+			context.tools?.some(tool => tool.name === "video_read") === true,
 	};
 
 	const params: AnthropicSamplingParams = {
@@ -5123,6 +5127,8 @@ export function convertAnthropicMessages(
 		baseUrl?: string;
 		/** Trusted routing configuration used to recognize the configured Foundry endpoint. */
 		endpointConfiguration?: EndpointConfiguration;
+		/** Project sampled preview frames and local video_read results into ordinary image blocks. */
+		sampledVideoFrames?: boolean;
 	},
 ): MessageParam[] {
 	const params: MessageParam[] = [];

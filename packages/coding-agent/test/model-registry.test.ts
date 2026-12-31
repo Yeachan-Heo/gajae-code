@@ -11,6 +11,7 @@ import {
 	getBundledModels,
 	getSupportedEfforts,
 	type Model,
+	modelSupportsSampledVideoFrames,
 	type OpenAICompat,
 	readModelCache,
 	resolveProviderModels,
@@ -6393,6 +6394,49 @@ describe("ModelRegistry", () => {
 
 			const llama = registry.find("ollama", "llama3.2:3b");
 			expect(llama?.reasoning).toBe(false);
+		});
+
+		test("preserves Ollama tool capability separately from vision for sampled video", async () => {
+			writeRawModelsJson({
+				ollama: {
+					baseUrl: "http://127.0.0.1:11434/v1",
+					api: "openai-responses",
+					auth: "none",
+					discovery: { type: "ollama" },
+				},
+			});
+
+			using _hook = hookFetch((input, init) => {
+				const url = String(input);
+				if (url === "http://127.0.0.1:11434/api/tags") {
+					return new Response(JSON.stringify({ models: [{ name: "vision-tools" }, { name: "vision-only" }] }), {
+						status: 200,
+						headers: { "Content-Type": "application/json" },
+					});
+				}
+				if (url === "http://127.0.0.1:11434/api/show") {
+					const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string };
+					const capabilities =
+						body.model === "vision-tools" ? ["completion", "vision", "tools"] : ["completion", "vision"];
+					return new Response(JSON.stringify({ capabilities }), {
+						status: 200,
+						headers: { "Content-Type": "application/json" },
+					});
+				}
+				throw new Error(`Unexpected request: ${url}`);
+			});
+
+			const registry = new ModelRegistry(authStorage, modelsJsonPath);
+			await registry.refresh();
+
+			const visionTools = registry.find("ollama", "vision-tools");
+			const visionOnly = registry.find("ollama", "vision-only");
+			expect(visionTools?.input).toEqual(["text", "image"]);
+			expect(visionTools?.supportsTools).toBe(true);
+			expect(visionTools ? modelSupportsSampledVideoFrames(visionTools) : undefined).toBe(true);
+			expect(visionOnly?.input).toEqual(["text", "image"]);
+			expect(visionOnly?.supportsTools).toBe(false);
+			expect(visionOnly ? modelSupportsSampledVideoFrames(visionOnly) : undefined).toBe(false);
 		});
 
 		test("preserves explicit reasoning effort opt-in through OpenAI models-list discovery", async () => {

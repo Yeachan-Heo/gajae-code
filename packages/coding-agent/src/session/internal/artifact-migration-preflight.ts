@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { canonicalFileId } from "../../sdk/session-readonly/inspection";
+import { canonicalDeviceId, canonicalFileId } from "../../sdk/session-readonly/inspection";
 import { type ArtifactIdInventory, inspectLegacyReceiptScope, inventoryArtifactIds } from "./artifact-id-inventory";
 import {
 	type ArtifactTranscriptInventory,
@@ -35,7 +35,7 @@ export async function inspectLegacyArtifactMigration(
 	const initial = fs.lstatSync(canonicalPath, { bigint: true, throwIfNoEntry: false });
 	let payload: ManagedSessionDescendantStore | undefined;
 	if (initial) {
-		const dev = canonicalFileId(initial.dev);
+		const dev = canonicalDeviceId(initial.dev);
 		if (!initial.isDirectory() || initial.isSymbolicLink() || dev !== store.subtreeRootAuthority.dev)
 			throw new Error("unsafe_artifacts");
 		payload = new ManagedSessionDescendantStore(

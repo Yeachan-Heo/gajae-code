@@ -38,7 +38,7 @@ export const __gjcInstallTokioRuntime = nativeBindings.__gjcInstallTokioRuntime;
 export const __piNativesConfinedFsV1 = nativeBindings.__piNativesConfinedFsV1;
 export const __piNativesPublishOutcomeV3 = nativeBindings.__piNativesPublishOutcomeV3;
 export const __piNativesTwoPassPruneV1 = nativeBindings.__piNativesTwoPassPruneV1;
-export const __piNativesV0_24_1 = nativeBindings.__piNativesV0_24_1;
+export const __piNativesV0_24_3 = nativeBindings.__piNativesV0_24_3;
 export const applyBashFixups = nativeBindings.applyBashFixups;
 export const applyOwnerOnlyFdSecurity = nativeBindings.applyOwnerOnlyFdSecurity;
 export const applyOwnerOnlyPathSecurity = nativeBindings.applyOwnerOnlyPathSecurity;
@@ -75,6 +75,7 @@ export const exactUnlink = nativeBindings.exactUnlink;
 export const exactUnlinkDirect = nativeBindings.exactUnlinkDirect;
 export const exactUnlinkDirectDetached = nativeBindings.exactUnlinkDirectDetached;
 export const exactUnlinkOpenFile = nativeBindings.exactUnlinkOpenFile;
+export const exactUnlinkRetained = nativeBindings.exactUnlinkRetained;
 export const executeShell = nativeBindings.executeShell;
 export const extractSegments = nativeBindings.extractSegments;
 export const flockExclusiveFd = nativeBindings.flockExclusiveFd;
@@ -155,6 +156,7 @@ export const visibleWidth = nativeBindings.visibleWidth;
 export const visibleWidths = nativeBindings.visibleWidths;
 export const walkerPoolStatus = nativeBindings.walkerPoolStatus;
 export const windowsOrdinalCaseFold = nativeBindings.windowsOrdinalCaseFold;
+export const windowsPayloadAbsentExpected = nativeBindings.windowsPayloadAbsentExpected;
 export const wrapTextWithAnsi = nativeBindings.wrapTextWithAnsi;
 
 // string/numeric enums (napi-rs string_enum produces TS-only const enum)

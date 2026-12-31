@@ -139,34 +139,36 @@ function request(row: (typeof OPERATIONS)[number]): ControlRequest {
 			? {}
 			: row.sdkId === "ask.answer"
 				? { id: "id", answer: "answer" }
-				: {
-						text: "text",
-						images: [],
-						id: "id",
-						answer: "answer",
-						response: "response",
-						choice: "choice",
-						name: "name",
-						args: [],
-						on: true,
-						op: "create",
-						objective: "goal",
-						items: [],
-						level: "high",
-						mode: "all",
-						cmd: "echo hi",
-						entryId: "entry",
-						target: "target",
-						patch: {},
-						components: [],
-						provider: "provider",
-						defs: [],
-						tier: "pro",
-						names: [],
-						before: "before",
-						after: "after",
-						path: "/tmp",
-					};
+				: row.sdkId === "mode.goal.operate"
+					? { op: "create", objective: "goal" }
+					: {
+							text: "text",
+							images: [],
+							id: "id",
+							answer: "answer",
+							response: "response",
+							choice: "choice",
+							name: "name",
+							args: [],
+							on: true,
+							op: "create",
+							objective: "goal",
+							items: [],
+							level: "high",
+							mode: "all",
+							cmd: "echo hi",
+							entryId: "entry",
+							target: "target",
+							patch: {},
+							components: [],
+							provider: "provider",
+							defs: [],
+							tier: "pro",
+							names: [],
+							before: "before",
+							after: "after",
+							path: "/tmp",
+						};
 	return {
 		id: row.id,
 		operation: row.sdkId,
@@ -1441,6 +1443,57 @@ test("turn.abort operator mode requires confirmation and preserves idempotency",
 		setBrokerRuntimeAbortCapabilityForTest(undefined);
 	}
 });
+test("turn.abort terminal forwards and validates an expected SDK run token", async () => {
+	const abort = OPERATIONS.find(row => row.sdkId === "turn.abort")!;
+	const calls: Array<Record<string, unknown>> = [];
+	const surface = {
+		abort: () => "legacy",
+		abortTerminal: (input: unknown, idempotencyKey?: string) => {
+			calls.push({ ...(input as Record<string, unknown>), idempotencyKey });
+			return "operator";
+		},
+	} as unknown as ControlSurface;
+	const capability = "expected-token-capability";
+	setBrokerRuntimeAbortCapabilityForTest(capability);
+	try {
+		const request = (input: Record<string, unknown>, idempotencyKey: string) =>
+			dispatchControl(surface, abort, {
+				id: "operator",
+				operation: abort.sdkId,
+				input,
+				idempotencyKey,
+				confirm: true,
+			});
+		const base = {
+			mode: "terminal",
+			scope: "turn",
+			operator: true,
+			[BROKER_RUNTIME_ABORT_CAPABILITY_FIELD]: capability,
+		};
+		expect(await request({ ...base, expectedSdkRunToken: "command:turn" }, "expected-valid")).toEqual({
+			id: "operator",
+			ok: true,
+			result: "operator",
+		});
+		expect(calls).toEqual([
+			{
+				mode: "terminal",
+				scope: "turn",
+				operator: true,
+				expectedSdkRunToken: "command:turn",
+				idempotencyKey: "expected-valid",
+			},
+		]);
+		expect(await request({ ...base, expectedSdkRunToken: "not-a-pair" }, "expected-invalid")).toMatchObject({
+			ok: false,
+			error: { code: "invalid_input" },
+		});
+		expect(calls).toHaveLength(1);
+	} finally {
+		setBrokerRuntimeAbortCapabilityForTest(undefined);
+	}
+});
+
 test("turn.abort terminal normalizes omitted scope before idempotency hashing", async () => {
 	const abort = OPERATIONS.find(row => row.sdkId === "turn.abort")!;
 	let calls = 0;

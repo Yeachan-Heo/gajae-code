@@ -13,6 +13,7 @@ import type { AcpClientPeer } from "../../src/modes/acp/acp-connection";
 import type { AcpStartupOptions } from "../../src/modes/acp/startup-options";
 import { writeBrokerDiscovery } from "../../src/sdk/broker/discovery";
 import { SessionIndex } from "../../src/sdk/broker/session-index";
+import { SESSION_INDEX_EVENT_VERSION } from "../../src/sdk/broker/state-version";
 
 setDefaultTimeout(20_000);
 
@@ -187,9 +188,11 @@ async function createBindingFixture(options: BindingFixtureOptions = {}) {
 		version: 1,
 		protocolVersion: 3,
 		packageGeneration: packageJson.version,
+		sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 		filtersSessionEnv: 1,
 		filtersEmbeddedLaunchEnv: 1,
 		exitReceipts: 1,
+		acpParentEnrollment: 1,
 		subsessions: 1,
 		ownerId: "bind-default-owner",
 		pid: process.pid,

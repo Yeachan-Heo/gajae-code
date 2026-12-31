@@ -117,7 +117,7 @@ describe("read video_file projection", () => {
 			expect(getVideoMediaBudget(messages, purpose, "native").remainingInlineBytes).toBe(
 				MAX_VIDEO_INLINE_BYTES - 2 * previewFrame.length,
 			);
-			expect(getVideoMediaBudget(messages, purpose, "codex").remainingInlineBytes).toBe(
+			expect(getVideoMediaBudget(messages, purpose, "sampled").remainingInlineBytes).toBe(
 				MAX_VIDEO_INLINE_BYTES - previewFrame.length,
 			);
 		}
@@ -218,7 +218,7 @@ describe("read video_file projection", () => {
 		expect(raw.lastIndexOf("function_call_output")).toBeLessThan(raw.indexOf("input_image"));
 	});
 
-	test("keeps Codex read images off other models, providers, proxies, disabled tools and errors", async () => {
+	test("samples Codex read previews for other image models and proxies, while disabled tools, text-only models and errors omit them", async () => {
 		const reference = makeReference({
 			codexPreview: {
 				durationSeconds: 4,
@@ -238,9 +238,10 @@ describe("read video_file projection", () => {
 		]) {
 			const model = { ...codex, ...overrides } as typeof codex;
 			const body = await buildTransformedCodexRequestBody(model, context, undefined);
-			expect(JSON.stringify(body)).not.toMatch(
-				/base64|input_image|input_video_reference|video_file|sourcePath|secret|private_identity/,
-			);
+			const raw = JSON.stringify(body);
+			expect(raw).toContain(previewFrame);
+			expect(raw).toContain("video_id=clip");
+			expect(raw).not.toMatch(/input_video_reference|video_file|sourcePath|secret|private_identity|codexPreview/);
 		}
 		const disabled = await buildTransformedCodexRequestBody(codex, makeContext(context.messages, []), undefined);
 		expect(JSON.stringify(disabled)).not.toMatch(/base64|input_image|video_file/);
@@ -252,6 +253,9 @@ describe("read video_file projection", () => {
 		);
 		expect(JSON.stringify(errored)).not.toMatch(/base64|input_image|video_file/);
 		expect(JSON.stringify(errored)).toContain("Read video file");
+		const textOnly = await buildTransformedCodexRequestBody({ ...codex, input: ["text"] }, context, undefined);
+		expect(JSON.stringify(textOnly)).not.toMatch(/base64|input_image|video_file/);
+		expect(JSON.stringify(textOnly)).toContain("Read video file");
 	});
 
 	test("projects native read references and selected JPEGs after the tool batch", () => {
@@ -296,7 +300,7 @@ describe("read video_file projection", () => {
 		expect(raw.indexOf("input_video_reference")).toBeLessThan(raw.indexOf(selectedFrame));
 	});
 
-	test("sends native references without frames and skips references carrying a Codex preview", () => {
+	test("sends native references and selected frames even when the read was previewed on another route", () => {
 		const referenceOnly = makeReadResult("call_1|fc_1", makeReference());
 		const noFrames = buildParams(
 			native,
@@ -330,23 +334,17 @@ describe("read video_file projection", () => {
 		).params;
 		const previewRaw = JSON.stringify(previewRequest);
 		expect(previewRaw).toContain("Read video file");
-		expect(previewRaw).not.toMatch(/input_video_reference|input_image|base64|codexPreview|sourcePath|secret/);
+		expect(previewRaw).toContain("input_video_reference");
+		expect(previewRaw).toContain(selectedFrame);
+		expect(previewRaw).not.toMatch(/codexPreview|sourcePath|secret|private_identity|video_file/);
 		expect(previewRaw).not.toContain(previewFrame);
-		expect(previewRaw).not.toContain(selectedFrame);
 	});
 
-	test("gates native read media on tools, endpoint, model, provider and result success", () => {
+	test("samples native read media on downgraded routes while disabled tools and invalid results omit it", () => {
 		const reference = makeReference();
 		const frames = [{ timestamp_seconds: 2, image_url: selectedFrame }];
 		const result = makeReadResult("call_1|fc_1", reference, frames);
-		const cases = [
-			buildParams(
-				native,
-				makeContext([makeAssistant(native, ["call_1|fc_1"]), result], []),
-				undefined,
-				undefined,
-				"none",
-			).params,
+		const sampledCases = [
 			buildParams(
 				native,
 				makeContext([makeAssistant(native, ["call_1|fc_1"]), result]),
@@ -377,6 +375,22 @@ describe("read video_file projection", () => {
 				undefined,
 				"none",
 			).params,
+		];
+		for (const request of sampledCases) {
+			const raw = JSON.stringify(request);
+			expect(raw).toContain("Read video file");
+			expect(raw).toContain("Selected frames in time order");
+			expect(raw).toContain(selectedFrame);
+			expect(raw).not.toMatch(/input_video_reference|codexPreview|sourcePath|secret|private_identity|video_file/);
+		}
+		const omittedCases = [
+			buildParams(
+				native,
+				makeContext([makeAssistant(native, ["call_1|fc_1"]), result], []),
+				undefined,
+				undefined,
+				"none",
+			).params,
 			buildParams(
 				native,
 				makeContext([makeAssistant(native, ["call_1|fc_1"]), { ...result, isError: true }]),
@@ -392,14 +406,14 @@ describe("read video_file projection", () => {
 				"none",
 			).params,
 		];
-		for (const request of cases) {
+		for (const request of omittedCases) {
 			const raw = JSON.stringify(request);
 			expect(raw).toContain("Read video file");
 			expect(raw).not.toMatch(/input_video_reference|input_image|base64|codexPreview|sourcePath|secret/);
 		}
 	});
 
-	test("strips unused video_file metadata from transformed history", () => {
+	test("keeps a sanitized native video_file handle and strips unused metadata from transformed history", () => {
 		const reference = makeReference();
 		const result = makeReadResult("call_1|fc_1", reference, [{ timestamp_seconds: 2, image_url: selectedFrame }]);
 		const otherProvider = transformMessages([makeAssistant(native, ["call_1|fc_1"]), result], {
@@ -422,7 +436,10 @@ describe("read video_file projection", () => {
 			}),
 		);
 		const nativeTransform = transformMessages([makeAssistant(native, ["call_1|fc_1"]), previewed], native as Model);
-		expect(JSON.stringify(nativeTransform)).not.toMatch(/codexPreview|sourceIdentity|sourcePath|secret/);
+		const nativeRaw = JSON.stringify(nativeTransform);
+		expect(nativeRaw).toContain('"type":"video_file"');
+		expect(nativeRaw).toContain('"videoId":"clip"');
+		expect(nativeRaw).not.toMatch(/base64|codexPreview|sourceIdentity|sourcePath|secret/);
 		const errored = transformMessages(
 			[makeAssistant(native, ["call_1|fc_1"]), { ...result, isError: true }],
 			native as Model,

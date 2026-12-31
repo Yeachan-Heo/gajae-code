@@ -44,7 +44,13 @@ export function createSubsessionService(
 ): SubsessionService {
 	const { agentDir, sessionManager, cwd, grant } = options;
 	const admitted = new Set<string>();
-	const router = createRouter({ agentDir, observer: true, turnStream: true, attachFilter: id => admitted.has(id) });
+	const router = createRouter({
+		agentDir,
+		observer: true,
+		turnStream: true,
+		subsessionRouter: true,
+		attachFilter: id => admitted.has(id),
+	});
 	const owner = new PersistentParentBrokerConnection(agentDir, sessionManager.getSessionId(), cwd, grant, () => {
 		admitted.clear();
 		options.onConnectionLost?.();
@@ -200,6 +206,7 @@ export function bindSessionSubsessions(session: AgentSession, options: Bootstrap
 	};
 
 	const bound: SessionSubsessions = Object.freeze({
+		agentDir: activeService.agentDir,
 		spawn: (input: SubsessionSpawnInput, signal?: AbortSignal): Promise<SubsessionReceipt> =>
 			activeService.spawn(input, signal),
 		reconcile: (reference: string, signal?: AbortSignal): Promise<SubsessionReceipt> =>

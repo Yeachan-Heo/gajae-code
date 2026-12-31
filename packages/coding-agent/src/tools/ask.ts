@@ -2020,6 +2020,18 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 				// The emitter revokes this ask's gate when the ask fails, so a late
 				// answer cannot advance it. The answer deadline aborts it too.
 				const revokeGate = new AbortController();
+				let answerChannelLost = false;
+				const stopAnswerChannelWatch = gateEmitter.onGateAnswerChannelChanged?.(() => {
+					if (
+						gateEmitter.hasRemoteGateAnswerChannel?.() === true &&
+						(!isExecutionApprovalQuestion || gateEmitter.hasExecutionApprovalAnswerChannel?.() === true)
+					)
+						return;
+					const source = answerSource();
+					if (source && isWorkflowGateBridgingAskSource(this.session.getSessionId?.(), source)) return;
+					answerChannelLost = true;
+					revokeGate.abort();
+				});
 				try {
 					// Recheck immediately before opening the gate: the channel might have been closed
 					// between the initial workflow-gate availability check and this point.
@@ -2032,11 +2044,15 @@ export class AskTool implements AgentTool<AskParametersSchema, AskToolDetails> {
 					answer = await awaitAskAnswer(() => untilAborted(signal, gateAnswer));
 				} catch (error) {
 					revokeGate.abort();
+					if (answerChannelLost) {
+						throw new ToolAbortError("Ask could not continue: no active workflow-gate answer channel remained");
+					}
 					if (error instanceof Error && error.name === "AbortError") {
 						throw new ToolAbortError("Ask input was cancelled");
 					}
 					throw error;
 				} finally {
+					stopAnswerChannelWatch?.();
 					stopGateObservation?.();
 				}
 				const decoded = gateAnswerToResult(gateQuestion, answer);

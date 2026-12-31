@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test, vi } from "bun:test";
-import { Effort } from "../src/model-thinking";
+import { Effort, modelSupportsSampledVideoFrames } from "../src/model-thinking";
 import { ollamaModelManagerOptions } from "../src/provider-models/openai-compat";
 import { streamOllama } from "../src/providers/ollama";
 import { NON_VISION_IMAGE_PLACEHOLDER } from "../src/providers/vision-guard";
@@ -66,6 +66,41 @@ describe("ollama local provider discovery", () => {
 		expect(model?.reasoning).toBe(true);
 		expect(model?.thinking).toEqual({ mode: "effort", minLevel: Effort.Minimal, maxLevel: Effort.High });
 		expect(model?.input).toEqual(["text", "image"]);
+		expect(model?.supportsTools).toBe(true);
+	});
+
+	test("records vision without tools as not tool-capable for sampled video", async () => {
+		global.fetch = vi.fn(async (input, init) => {
+			const url = String(input);
+			if (url === "http://127.0.0.1:11434/v1/models") {
+				return new Response(
+					JSON.stringify({ object: "list", data: [{ id: "vision-only:latest", object: "model" }] }),
+					{ status: 200, headers: { "Content-Type": "application/json" } },
+				);
+			}
+			if (url === "http://127.0.0.1:11434/api/show") {
+				const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string };
+				expect(body.model).toBe("vision-only:latest");
+				return new Response(
+					JSON.stringify({
+						capabilities: ["completion", "vision"],
+						model_info: { "vision.context_length": 32768 },
+					}),
+					{ status: 200, headers: { "Content-Type": "application/json" } },
+				);
+			}
+			throw new Error(`Unexpected URL: ${url}`);
+		}) as unknown as typeof fetch;
+
+		const options = ollamaModelManagerOptions();
+		const models = await options.fetchDynamicModels?.();
+		const model = models?.find(candidate => candidate.id === "vision-only:latest");
+
+		// The bundled reference does not contribute image capability without /api/show; ensure
+		// even an image-capable Ollama model without the tools capability is rejected.
+		const imageCapable = { ...model!, input: ["text", "image"] as ("text" | "image")[] };
+		expect(imageCapable.supportsTools).toBe(false);
+		expect(modelSupportsSampledVideoFrames(imageCapable)).toBe(false);
 	});
 });
 

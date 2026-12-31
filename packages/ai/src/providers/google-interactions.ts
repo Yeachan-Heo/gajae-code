@@ -4,6 +4,7 @@
  */
 import { setTimeout as delay } from "node:timers/promises";
 import { readSseJson } from "@gajae-code/utils";
+import { modelUsesSampledVideoFrames } from "../model-thinking";
 import { calculateCost } from "../models";
 import type {
 	AssistantMessage,
@@ -318,7 +319,10 @@ function convertMessages(model: Model<"google-interactions">, context: Context):
 			content: message.content.filter(block => block.type !== "thinking" && block.type !== "redactedThinking"),
 		};
 	});
-	const messages = transformMessages(replay, model);
+	const messages = transformMessages(replay, model, undefined, {
+		sampledVideoFrames:
+			modelUsesSampledVideoFrames(model) && context.tools?.some(tool => tool.name === "video_read") === true,
+	});
 	const steps: Step[] = [];
 	const supportsImages = model.input.includes("image");
 	for (const message of messages) {

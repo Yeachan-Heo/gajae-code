@@ -66,7 +66,9 @@ import {
 	BROKER_RUNTIME_ABORT_CAPABILITY_FIELD,
 	hasBrokerRuntimeAbortCapability,
 } from "../src/sdk/host/control/runtime-gate";
+import { TERMINAL_ABORT_EXPECTED_RUN_TOKEN_CAPABILITY } from "../src/sdk/protocol/terminal-abort-contract";
 import { resolveManagedScope } from "../src/sdk/session-readonly/scope";
+import { HOST_SESSION_STORAGE_MODULE_ENV, resetHostSessionStorageForTests } from "../src/session/host-session-storage";
 import { prepareManagedSessionScopeForWrite } from "../src/session/internal/managed-session-scope";
 import { SessionManager } from "../src/session/session-manager";
 import {
@@ -2405,7 +2407,7 @@ describe("SDK broker identity and discovery", () => {
 			child.stdin.end();
 		}
 		try {
-			const discovery = await waitForDiscovery(dir, children);
+			let discovery = await waitForDiscovery(dir, children);
 			// The losing broker exits once it observes the winner's discovery record.
 			// Poll instead of a fixed delay so the assertion is robust to CI scheduling
 			// (the loser's exit can lag the discovery write under load).
@@ -2416,6 +2418,16 @@ describe("SDK broker identity and discovery", () => {
 			expect(exited[0]?.exitCode).toBe(0);
 			const owner = children.find(child => child.exitCode === null);
 			expect(owner).toBeDefined();
+			// Discovery may briefly publish the contender that is about to exit; wait for
+			// the surviving broker's record before comparing PIDs.
+			for (let attempt = 0; attempt < 200; attempt++) {
+				const current = await readBrokerDiscovery(dir);
+				if (current?.pid === owner!.pid) {
+					discovery = current;
+					break;
+				}
+				await sleep(25);
+			}
 			expect(discovery.pid).toBe(owner!.pid!);
 			owner!.kill("SIGTERM");
 			await Promise.all(children.map(child => child.exited));
@@ -4029,6 +4041,59 @@ describe("SDK broker identity and discovery", () => {
 			await fs.rm(dir, { recursive: true, force: true });
 		}
 	});
+	it("replays a legacy file-delete receipt through file storage when host storage is configured", async () => {
+		const dir = await temp();
+		const cwd = path.join(dir, "repo");
+		const sessionId = "legacy-host-config-delete";
+		const sessionPath = await managedSessionPath(dir, cwd, sessionId);
+		await fs.writeFile(
+			sessionPath,
+			`${JSON.stringify({ type: "session", id: sessionId, timestamp: new Date().toISOString(), cwd })}\n`,
+		);
+		const broker = new Broker({ agentDir: dir });
+		const originalDelete = FileSessionStorage.prototype.deleteSessionVerified;
+		const previousModule = process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+		const previousRejected = process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+		FileSessionStorage.prototype.deleteSessionVerified = async target => ({
+			kind: "cleanup_pending" as const,
+			phase: "transcript" as const,
+			error: new Error("legacy cleanup remains pending"),
+			transcriptIdentity: target.transcriptIdentity,
+		});
+		try {
+			await broker.start();
+			const input = { sessionId, sessionPath, cwd };
+			const pending = (await broker.handleRequest(
+				"session.delete",
+				input,
+				"legacy-host-config-key",
+			)) as BrokerResponse;
+			expect(pending).toMatchObject({ ok: false, error: { code: "cleanup_pending" } });
+			if (pending.ok || !pending.error.cleanup) throw new Error("Expected a legacy cleanup receipt");
+			expect(pending.error.cleanup.hostStorage).toBeUndefined();
+			FileSessionStorage.prototype.deleteSessionVerified = originalDelete;
+			process.env[HOST_SESSION_STORAGE_MODULE_ENV] = path.join(
+				import.meta.dir,
+				"fixtures",
+				"host-session-storage-module.ts",
+			);
+			delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+			resetHostSessionStorageForTests();
+			const completed = await broker.handleRequest("session.delete", { sessionId }, "legacy-host-config-key");
+			expect(completed).toMatchObject({ ok: true, result: { sessionId } });
+			expect(syncFs.existsSync(sessionPath)).toBe(false);
+		} finally {
+			FileSessionStorage.prototype.deleteSessionVerified = originalDelete;
+			if (previousModule === undefined) delete process.env[HOST_SESSION_STORAGE_MODULE_ENV];
+			else process.env[HOST_SESSION_STORAGE_MODULE_ENV] = previousModule;
+			if (previousRejected === undefined) delete process.env.GJC_SESSION_STORAGE_MODULE_REJECTED;
+			else process.env.GJC_SESSION_STORAGE_MODULE_REJECTED = previousRejected;
+			resetHostSessionStorageForTests();
+			await broker.stop();
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+
 	it("rejects traversal and conflicting session-id aliases before lifecycle state access", async () => {
 		const dir = await temp();
 		const broker = new Broker({ agentDir: dir });
@@ -5341,7 +5406,7 @@ describe("SDK broker identity and discovery", () => {
 		}
 	});
 
-	it("routes confirmed operator terminal aborts with the indexed private capability", async () => {
+	it("rejects confirmed force drop and routes only terminal abort with the indexed private capability", async () => {
 		const dir = await temp();
 		const stateRoot = path.join(dir, ".gjc", "state");
 		const sessionId = "operator-abort";
@@ -5350,6 +5415,7 @@ describe("SDK broker identity and discovery", () => {
 		const broker = new Broker({ agentDir: dir });
 		const requests: Array<Record<string, unknown>> = [];
 		let fenceOnNextOpen = false;
+		let hostCapabilities: string[] = [];
 		const server = Bun.serve({
 			hostname: "127.0.0.1",
 			port: 0,
@@ -5363,7 +5429,7 @@ describe("SDK broker identity and discovery", () => {
 						fenceOnNextOpen = false;
 						setPublicationObservationForTest(broker, "absent");
 					}
-					ws.send(JSON.stringify({ type: "hello" }));
+					ws.send(JSON.stringify({ type: "hello", capabilities: hostCapabilities }));
 				},
 				message(ws, message) {
 					const frame = JSON.parse(String(message)) as Record<string, unknown>;
@@ -5407,6 +5473,14 @@ describe("SDK broker identity and discovery", () => {
 				endpointGeneration: 1,
 				pid: process.pid,
 			});
+			expect(
+				await broker.handleRequest(
+					"session.control",
+					{ sessionId, operation: "mode.goal.operate", input: { op: "drop", force: true }, confirm: true },
+					"goal-stop-key",
+				),
+			).toMatchObject({ ok: false, error: { code: "invalid_input" } });
+			expect(requests).toEqual([]);
 			expect(
 				await broker.handleRequest(
 					"session.control",
@@ -5537,6 +5611,56 @@ describe("SDK broker identity and discovery", () => {
 			expect(listed).toMatchObject({ ok: true, result: { sessions: [{ sessionId }] } });
 			expect(JSON.stringify(listed)).not.toContain(directRow.abortCapability!);
 
+			// A still-running base-version host does not advertise token-bound terminal
+			// abort support, so the Broker refuses the new field instead of forwarding it.
+			const beforeUnsupported = requests.length;
+			expect(
+				await broker.handleRequest(
+					"session.control",
+					{
+						sessionId,
+						operation: "turn.abort",
+						input: {
+							mode: "terminal",
+							operator: true,
+							expectedSdkRunToken: "command-late:turn-late",
+						},
+						confirm: true,
+					},
+					"unsupported-token-abort-key",
+				),
+			).toEqual({
+				ok: false,
+				error: {
+					code: "operator_control_unsupported",
+					message: "session host does not support token-bound terminal abort",
+				},
+			});
+			expect(requests).toHaveLength(beforeUnsupported);
+
+			hostCapabilities = [TERMINAL_ABORT_EXPECTED_RUN_TOKEN_CAPABILITY];
+			expect(
+				await broker.handleRequest(
+					"session.control",
+					{
+						sessionId,
+						operation: "turn.abort",
+						input: {
+							mode: "terminal",
+							operator: true,
+							expectedSdkRunToken: "command-late:turn-late",
+						},
+						confirm: true,
+					},
+					"supported-token-abort-key",
+				),
+			).toMatchObject({ ok: true, result: { turn: "stopped" } });
+			expect(requests).toHaveLength(beforeUnsupported + 1);
+			expect(requests.at(-1)).toMatchObject({
+				input: { expectedSdkRunToken: "command-late:turn-late" },
+			});
+			hostCapabilities = [];
+
 			// A host that published neither marker (a gjc predating the operator route)
 			// is refused before the endpoint is opened, with a code distinct from a
 			// stale endpoint because retrying cannot succeed.
@@ -5573,7 +5697,7 @@ describe("SDK broker identity and discovery", () => {
 					message: "session host does not publish operator control authority",
 				},
 			});
-			expect(requests).toHaveLength(2);
+			expect(requests).toHaveLength(beforeUnsupported + 1);
 
 			await broker.index.append({
 				type: "host_registered",
@@ -5600,7 +5724,7 @@ describe("SDK broker identity and discovery", () => {
 				ok: false,
 				error: { code: "unavailable", message: "broker publication is unavailable" },
 			});
-			expect(requests).toHaveLength(2);
+			expect(requests).toHaveLength(beforeUnsupported + 1);
 		} finally {
 			setPublicationObservationForTest(broker, undefined);
 			server.stop(true);

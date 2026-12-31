@@ -40,6 +40,7 @@ import type { ToolExecutionHandle } from "./components/tool-execution";
 import type { StatusLineComponent } from "./components/tool-status-header";
 import type { EventController } from "./controllers/event-controller";
 import type { IrcObservationLedger } from "./irc-observation-ledger";
+import type { IrcObservationPresence } from "./irc-observation-presence";
 import type { MainRoot } from "./main-root";
 import type { OAuthManualInputManager } from "./oauth-manual-input";
 import type { PromptSuggestionController } from "./prompt-suggestion-controller";
@@ -127,13 +128,7 @@ export function stopInteractiveActivityIndicator(
 export function clearInteractiveActivityLoaders(
 	ctx: Pick<
 		InteractiveModeContext,
-		| "autoCompactionLoader"
-		| "autoCompactionEscapeHandler"
-		| "retryLoader"
-		| "retryCountdownTimer"
-		| "retryEscapeHandler"
-		| "retryEscapePrimed"
-		| "editor"
+		"autoCompactionLoader" | "autoCompactionEscapeHandler" | "retryLoader" | "retryCountdownTimer" | "editor"
 	>,
 ): void {
 	ctx.autoCompactionLoader?.stop();
@@ -144,9 +139,6 @@ export function clearInteractiveActivityLoaders(
 	ctx.retryLoader = undefined;
 	if (ctx.retryCountdownTimer) clearInterval(ctx.retryCountdownTimer);
 	ctx.retryCountdownTimer = undefined;
-	if (ctx.retryEscapeHandler) ctx.editor.onEscape = ctx.retryEscapeHandler;
-	ctx.retryEscapeHandler = undefined;
-	ctx.retryEscapePrimed = false;
 }
 
 // The global interrupt listener runs before editor dispatch. Only the installed
@@ -239,6 +231,8 @@ export interface InteractiveModeContext {
 	/** Toggle only the current session; absent in ACP/lightweight test contexts. */
 	setCurrentSessionNotificationsEnabled?(enabled: boolean): Promise<NotificationSessionReconcileResult | undefined>;
 	readonly ircLedger: IrcObservationLedger;
+	/** Per-surface rendered IRC observation presence for send-card suppression. */
+	readonly ircObservationPresence?: IrcObservationPresence;
 	// State
 	isInitialized: boolean;
 	isBackgrounded: boolean;
@@ -261,8 +255,6 @@ export interface InteractiveModeContext {
 	autoCompactionLoader: Loader | undefined;
 	retryLoader: Loader | undefined;
 	autoCompactionEscapeHandler?: () => void;
-	retryEscapeHandler?: () => void;
-	retryEscapePrimed: boolean;
 	retryCountdownTimer?: NodeJS.Timeout;
 	unsubscribe?: () => void;
 	onInputCallback?: (input: SubmittedUserInput) => void;
@@ -461,6 +453,8 @@ export interface InteractiveModeContext {
 	showCustomizationDashboard(): void;
 	showAgentsDashboard(): void;
 	showModelSelector(options?: { temporaryOnly?: boolean; smartRoutingOnly?: boolean }): void;
+	/** Refresh an open model selector after live session state changes. */
+	refreshModelSelectorConfiguration?(): void;
 	setAutoroutingEnabled(enabled: boolean): Promise<void>;
 	showEffortSelector(): void;
 	showProviderOnboarding(): void;

@@ -69,8 +69,11 @@ export {
 	 */
 	setSessionOwnershipNoticeSink,
 } from "../session/session-ownership";
+export { SessionDeleteVerificationError } from "../session/session-storage";
 export { ACP_BUILTIN_SLASH_COMMANDS, executeAcpBuiltinSlashCommand } from "../slash-commands/acp-builtins";
 export type { SlashCommandResult, SlashCommandRuntime } from "../slash-commands/types";
+export { type AudioFileReference, createAudioReference } from "../utils/audio";
+export { createVideoReference } from "../utils/video";
 export * from "./activity-controls";
 
 export * from "./authorization-controls";
@@ -104,6 +107,7 @@ export type {
 	Q10ThinkingEffort,
 	Q10ThinkingMode,
 } from "./models";
+export { canDisableModelThinking as modelSupportsThinkingOff } from "./models";
 export * from "./notification-setup";
 export * from "./notification-setup-contract";
 export * from "./operator-controls";
@@ -119,6 +123,7 @@ export * as router from "./router";
 export * from "./routing-settings";
 export * from "./session";
 export * from "./session-directory";
+export { safeManagedCandidateSessionId } from "./session-readonly/scope";
 export * from "./settings-catalog";
 export * from "./side-conversation";
 export * from "./subsession-service";

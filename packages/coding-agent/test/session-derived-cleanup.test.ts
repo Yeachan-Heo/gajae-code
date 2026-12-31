@@ -3,6 +3,9 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as native from "@gajae-code/natives";
+import { reconcileSpillJournalTargetDevices } from "../src/session/internal/managed-session-scope";
+import { bindManagedSpillJournal, parseManagedSpillJournal } from "../src/session/internal/managed-spill-cleanup";
 import {
 	FileSessionStorage,
 	SessionDeleteVerificationError,
@@ -560,8 +563,9 @@ describe("session derived artifact cleanup", () => {
 			expect(fs.readFileSync(unrelatedSpill, "utf8")).toBe("foreign\n");
 
 			fs.chmodSync(plannedQuarantinePath, 0o600);
-			// The exchange left an unproven empty inode at the original path; it is not
-			// native creation proof, so the retry preserves both files and stays pending.
+			// Native cleanup reported the exchange placeholder. Its pathname alone cannot
+			// authorize deleting the current inode, so retry must preserve both files.
+			expect(pending.retainedPlaceholderPath).toBe(spillPath);
 			const blockedResult = await fixture.storage.deleteSessionDerivedArtifacts(
 				fixture.transcriptPath,
 				authorization,
@@ -570,8 +574,9 @@ describe("session derived artifact cleanup", () => {
 			if (blockedResult.kind !== "pending") throw new Error("Expected blocked cleanup to remain pending");
 			const blockedError = expectPending(blockedResult);
 			expect(blockedError.kind).toBe("identity");
-			expect(blockedError.message).toContain("empty replacement");
-			if (blockedResult.kind === "pending") expect(blockedResult.detachedPath).toBe(plannedQuarantinePath);
+			expect(blockedError.message).toBe("Native retained placeholder evidence remains");
+			expect(blockedResult.retainedPlaceholderPath).toBe(spillPath);
+			expect(blockedResult.detachedPath).toBe(plannedQuarantinePath);
 			expect(fs.readFileSync(spillPath, "utf8")).toBe("");
 			expect(fs.readFileSync(plannedQuarantinePath, "utf8")).toBe("authorized-index\n");
 
@@ -611,6 +616,7 @@ describe("session derived artifact cleanup", () => {
 			if (pending.kind !== "pending") throw new Error("Expected second spill to remain pending");
 			expect(pending.spillPath).toBe(spillB);
 			expect(pending.detachedPath).toBe(second.plannedQuarantinePath);
+			expect(pending.retainedPlaceholderPath).toBe(spillB);
 			expect(pending.completedSpills).toEqual([
 				{ spillPath: spillA, plannedQuarantinePath: first.plannedQuarantinePath },
 			]);
@@ -631,8 +637,9 @@ describe("session derived artifact cleanup", () => {
 			if (blocked.kind !== "pending") throw new Error("Expected blocked cleanup to remain pending");
 			const blockedError = expectPending(blocked);
 			expect(blockedError.kind).toBe("identity");
-			expect(blockedError.message).toContain("empty replacement");
-			if (blocked.kind === "pending") expect(blocked.detachedPath).toBe(second.plannedQuarantinePath);
+			expect(blockedError.message).toBe("Native retained placeholder evidence remains");
+			expect(blocked.retainedPlaceholderPath).toBe(spillB);
+			expect(blocked.detachedPath).toBe(second.plannedQuarantinePath);
 			expect(fs.lstatSync(first.plannedQuarantinePath, { bigint: true }).size).toBe(0n);
 			expect(fs.readFileSync(second.plannedQuarantinePath, "utf8")).toBe("tail\n");
 
@@ -1390,30 +1397,50 @@ describe("session derived artifact cleanup", () => {
 
 	it("authorizes and cleans spills for a case-variant transcript spelling on win32", async () => {
 		const fixture = makeFixture("Session.jsonl");
-		const actualSpill = writeSpill(fixture, "idx", "index\n");
 		const aliasTranscript = path.join(fixture.sessionsDir, "session.jsonl");
-		const mapAlias = (value: fs.PathLike): fs.PathLike =>
-			typeof value === "string" && value === aliasTranscript ? fixture.transcriptPath : value;
-		const lstatSync = fs.lstatSync.bind(fs);
-		vi.spyOn(fs, "lstatSync").mockImplementation(((pathname: fs.PathLike, options?: unknown) =>
-			lstatSync(mapAlias(pathname), options as never)) as typeof fs.lstatSync);
-		const openSync = fs.openSync.bind(fs);
-		vi.spyOn(fs, "openSync").mockImplementation(((pathname: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) =>
-			openSync(mapAlias(pathname), flags, mode)) as typeof fs.openSync);
-		// Prime the native loader while the host platform still matches the installed addon.
-		await fixture.storage.listFilesByMtime(fixture.sessionsDir, "*.jsonl");
+		const requestedSpill = `${aliasTranscript}.spill.idx`;
+		const listedSpill = `${fixture.transcriptPath}.spill.idx`;
+		if (process.platform !== "win32") {
+			vi.spyOn(native, "windowsOrdinalCaseFold").mockImplementation(value => value.toUpperCase());
+		}
+		if (pathExists(aliasTranscript)) {
+			writeSpill(fixture, "idx", "index\n");
+		} else {
+			// Case sensitivity belongs to the directory, including on Windows. Model the listing
+			// and alias lookups only when needed; native unlink always uses a real requested path.
+			fs.writeFileSync(requestedSpill, "index\n");
+			const readdir = fs.readdirSync.bind(fs);
+			vi.spyOn(fs, "readdirSync").mockImplementation(((directory: fs.PathLike, options?: unknown) => {
+				if (directory !== fixture.sessionsDir || options !== undefined) return readdir(directory, options as never);
+				return readdir(directory).map(name =>
+					name === path.basename(requestedSpill) ? path.basename(listedSpill) : name,
+				);
+			}) as typeof fs.readdirSync);
+			const mapAlias = (value: fs.PathLike): fs.PathLike => {
+				if (value === aliasTranscript) return fixture.transcriptPath;
+				if (value === listedSpill) return requestedSpill;
+				return value;
+			};
+			const lstatSync = fs.lstatSync.bind(fs);
+			vi.spyOn(fs, "lstatSync").mockImplementation(((pathname: fs.PathLike, options?: unknown) =>
+				lstatSync(mapAlias(pathname), options as never)) as typeof fs.lstatSync);
+			const openSync = fs.openSync.bind(fs);
+			vi.spyOn(fs, "openSync").mockImplementation(((pathname: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) =>
+				openSync(mapAlias(pathname), flags, mode)) as typeof fs.openSync);
+		}
 		const platform = Object.getOwnPropertyDescriptor(process, "platform");
 		Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
 		try {
 			const authorization = await fixture.storage.captureSessionDerivedArtifacts(aliasTranscript);
 			expect(authorization.transcriptPath).toBe(aliasTranscript);
-			expect(authorization.spillFiles.map(spill => spill.path)).toEqual([actualSpill]);
+			expect(authorization.spillFiles.map(spill => spill.path)).toEqual([requestedSpill]);
 			removeTranscript(fixture);
 
 			expect(await fixture.storage.deleteSessionDerivedArtifacts(aliasTranscript, authorization)).toEqual({
 				kind: "cleaned",
 			});
-			expect(pathExists(actualSpill)).toBe(false);
+			expect(pathExists(requestedSpill)).toBe(false);
+			expect(pathExists(listedSpill)).toBe(false);
 		} finally {
 			if (platform) Object.defineProperty(process, "platform", platform);
 		}
@@ -1437,5 +1464,149 @@ describe("session derived artifact cleanup", () => {
 		expect(expectPending(result).kind).toBe("containment");
 		expectPending(await fixture.storage.deleteSessionDerivedArtifacts(fixture.transcriptPath, authorization));
 		expect(fs.readFileSync(spillPath, "utf8")).toBe("replacement-index\n");
+	});
+	it("normalizes signed Windows device observations against a rebound spill authorization", async () => {
+		const fixture = makeFixture();
+		const spillPath = writeSpill(fixture, "idx", "authorized-index\n");
+		const scrubbedSpillPath = writeSpill(fixture, "tail", "scrubbed-index\n");
+		// Prime the native loader while the host platform still matches the installed addon.
+		await fixture.storage.listFilesByMtime(fixture.sessionsDir, "*.jsonl");
+		const canonicalDev = 0xf1234567n;
+		const signedDev = BigInt.asIntN(32, canonicalDev);
+		const rawLstat = fs.lstatSync.bind(fs);
+		const rawFstat = fs.fstatSync.bind(fs);
+		const rawOpen = fs.openSync.bind(fs);
+		const rawClose = fs.closeSync.bind(fs);
+		const realParentDev = rawLstat(fixture.sessionsDir, { bigint: true }).dev;
+		const realSpillDev = rawLstat(spillPath, { bigint: true }).dev;
+		const parentRoot = path.resolve(fixture.sessionsDir);
+		const underSessions = (target: unknown): boolean => {
+			const resolved = path.resolve(String(target));
+			return resolved === parentRoot || resolved.startsWith(`${parentRoot}${path.sep}`);
+		};
+		const withSignedDev = (stat: fs.BigIntStats): fs.BigIntStats =>
+			Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { dev: signedDev }) as fs.BigIntStats;
+		const descriptors = new Map<number, string>();
+		const open = vi.spyOn(fs, "openSync").mockImplementation(((
+			target: fs.PathLike,
+			flags: fs.OpenMode,
+			mode?: fs.Mode,
+		) => {
+			const descriptor = rawOpen(target, flags, mode);
+			descriptors.set(descriptor, path.resolve(String(target)));
+			return descriptor;
+		}) as typeof fs.openSync);
+		const close = vi.spyOn(fs, "closeSync").mockImplementation(((descriptor: number) => {
+			try {
+				return rawClose(descriptor);
+			} finally {
+				descriptors.delete(descriptor);
+			}
+		}) as typeof fs.closeSync);
+		const lstat = vi.spyOn(fs, "lstatSync").mockImplementation(((
+			target: fs.PathLike,
+			options?: fs.StatSyncOptions,
+		) => {
+			const stat = rawLstat(target, options) as fs.BigIntStats;
+			return typeof stat.dev === "bigint" && underSessions(target) ? withSignedDev(stat) : stat;
+		}) as typeof fs.lstatSync);
+		const fstat = vi.spyOn(fs, "fstatSync").mockImplementation(((
+			descriptor: number,
+			options?: fs.StatSyncOptions,
+		) => {
+			const stat = rawFstat(descriptor, options) as fs.BigIntStats;
+			const mapped = descriptors.get(descriptor);
+			return typeof stat.dev === "bigint" && mapped !== undefined && underSessions(mapped)
+				? withSignedDev(stat)
+				: stat;
+		}) as typeof fs.fstatSync);
+		const exactUnlink = native.exactUnlink;
+		const unlink = vi.spyOn(native, "exactUnlink").mockImplementation((pathname, identity) => {
+			const dev = pathname === spillPath ? realSpillDev : realParentDev;
+			return exactUnlink(pathname, {
+				...identity,
+				dev,
+				parentDev: realParentDev,
+			});
+		});
+		const platform = Object.getOwnPropertyDescriptor(process, "platform");
+		Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+		try {
+			const authorization = await fixture.storage.captureSessionDerivedArtifacts(fixture.transcriptPath);
+			expect(authorization.parentIdentity.dev).toBe(canonicalDev);
+			expect(authorization.spillFiles).toHaveLength(2);
+			expect(authorization.spillFiles.every(spill => spill.identity.dev === canonicalDev)).toBe(true);
+			const scrubbed = authorization.spillFiles.find(spill => spill.path === scrubbedSpillPath);
+			if (!scrubbed) throw new Error("Expected scrubbed spill authorization");
+			fs.renameSync(scrubbedSpillPath, scrubbed.plannedQuarantinePath);
+			fs.truncateSync(scrubbed.plannedQuarantinePath, 0);
+			removeTranscript(fixture);
+			expect(await fixture.storage.deleteSessionDerivedArtifacts(fixture.transcriptPath, authorization)).toEqual({
+				kind: "cleaned",
+			});
+			expect(pathExists(spillPath)).toBe(false);
+			expect(fs.lstatSync(scrubbed.plannedQuarantinePath, { bigint: true }).size).toBe(0n);
+		} finally {
+			if (platform) Object.defineProperty(process, "platform", platform);
+			unlink.mockRestore();
+			fstat.mockRestore();
+			lstat.mockRestore();
+			close.mockRestore();
+			open.mockRestore();
+		}
+	});
+
+	it("normalizes legacy Windows spill journal devices without serial rebinding", async () => {
+		const fixture = makeFixture();
+		const spillPath = writeSpill(fixture, "idx", "authorized-index\n");
+		const authorization = await authorize(fixture, [spillPath]);
+		const transcriptStat = fs.lstatSync(fixture.transcriptPath, { bigint: true });
+		const transcriptIdentity = {
+			canonicalPath: path.resolve(fixture.transcriptPath),
+			sessionId: "session-id",
+			dev: transcriptStat.dev,
+			ino: transcriptStat.ino,
+			size: Number(transcriptStat.size),
+			mtimeMs: Number(transcriptStat.mtimeMs),
+			mtimeNs: transcriptStat.mtimeNs,
+			sha256: sha256File(fixture.transcriptPath),
+		};
+		const target = { path: fixture.transcriptPath, sessionId: "session-id", identity: transcriptIdentity };
+		const journal = bindManagedSpillJournal(authorization, target);
+		if (!journal) throw new Error("Expected a managed spill journal");
+		const canonicalSerial = 0xf1234567n;
+		const signedSerial = BigInt.asIntN(32, canonicalSerial);
+		const liveSerial = 0x89abcdefn;
+		for (const legacySerial of [signedSerial, BigInt.asUintN(64, signedSerial)]) {
+			const raw = JSON.parse(
+				JSON.stringify(journal, (_key, value: unknown) => (typeof value === "bigint" ? value.toString() : value)),
+			) as Record<string, unknown>;
+			const legacyDev = legacySerial.toString();
+			(raw.targetIdentity as Record<string, unknown>).dev = legacyDev;
+			(raw.parentIdentity as Record<string, unknown>).dev = legacyDev;
+			for (const spill of raw.spillFiles as Array<{ identity: Record<string, unknown> }>) {
+				spill.identity.dev = legacyDev;
+			}
+			const parsed = parseManagedSpillJournal(raw, {
+				...target,
+				identity: { ...transcriptIdentity, dev: legacySerial },
+			});
+			const unchanged = reconcileSpillJournalTargetDevices(
+				parsed,
+				{ persistedDev: canonicalSerial, identity: { dev: canonicalSerial } },
+				"win32",
+			);
+			expect(unchanged.targetIdentity.dev).toBe(canonicalSerial);
+			expect(unchanged.parentIdentity.dev).toBe(canonicalSerial);
+			expect(unchanged.spillFiles.map(spill => spill.identity.dev)).toEqual([canonicalSerial]);
+			const rebound = reconcileSpillJournalTargetDevices(
+				parsed,
+				{ persistedDev: canonicalSerial, identity: { dev: liveSerial } },
+				"win32",
+			);
+			expect(rebound.targetIdentity.dev).toBe(liveSerial);
+			expect(rebound.parentIdentity.dev).toBe(liveSerial);
+			expect(rebound.spillFiles.map(spill => spill.identity.dev)).toEqual([liveSerial]);
+		}
 	});
 });

@@ -5,10 +5,13 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { getTerminalSessionsDir } from "@gajae-code/utils";
 import {
+	deleteEmbeddedFork,
 	EmbeddedForkOutcomeUnknownError,
 	forkEmbeddedSession,
 	listEmbeddedProjectSessions,
 	probeSessionOwners,
+	SessionDeleteVerificationError,
+	safeManagedCandidateSessionId,
 } from "../src/sdk";
 import { type SessionDestination, SessionManager } from "../src/session/session-manager";
 import { FileSessionStorage, type SessionStorageWriterOpenOptions } from "../src/session/session-storage";
@@ -212,6 +215,48 @@ describe("forkEmbeddedSession", () => {
 			expect(fork.getForkPublication()).toBeUndefined();
 		} finally {
 			await closeManagerStrict(fork);
+		}
+	});
+
+	it.each([true, false])("rolls back only the original fork generation (managed=%s)", async managed => {
+		const { root, cwd, agentDir } = await makeSyntheticProject("gjc-sdk-rollback-");
+		const source = await createBranchedSource(cwd, path.join(root, "source"));
+		const original = await Bun.file(source.file).text();
+		for (const replace of [false, true]) {
+			const fork = await forkEmbeddedSession({
+				file: source.file,
+				cwd,
+				...(managed ? { managed: true as const, agentDir } : { directory: path.join(root, "forks") }),
+			});
+			const receipt = fork.getForkPublication();
+			await closeManagerStrict(fork);
+			if (!receipt) throw new Error("Missing fork receipt");
+			expect(safeManagedCandidateSessionId(receipt.sessionId)).toBe(receipt.sessionId);
+			const contents = await Bun.file(receipt.file).text();
+			const artifact = path.join(receipt.file.slice(0, -6), "keep");
+			await Bun.write(artifact, "payload");
+			if (replace) {
+				await Bun.write(`${receipt.file}.new`, contents);
+				await fs.rename(`${receipt.file}.new`, receipt.file);
+				const refusal = await deleteEmbeddedFork(receipt, { surface: "app" }).catch((error: unknown) => error);
+				expect(refusal).toBeInstanceOf(SessionDeleteVerificationError);
+				expect(refusal).toMatchObject({ kind: "identity" });
+				expect(await Bun.file(receipt.file).text()).toBe(contents);
+				expect(await Bun.file(artifact).text()).toBe("payload");
+			} else {
+				await deleteEmbeddedFork(receipt, { surface: "app" });
+				expect(await Bun.file(receipt.file).exists()).toBe(false);
+				expect(await Bun.file(artifact).exists()).toBe(false);
+				const successor = `${receipt.file}.spill.capture-successor`;
+				await Bun.write(successor, "successor");
+				const other = { ...receipt, identity: { ...receipt.identity, ino: receipt.identity.ino + 1n } };
+				await expect(deleteEmbeddedFork(other, { surface: "app" })).rejects.toThrow(
+					managed ? "Transcript header is missing or unreadable" : "Missing matching fork deletion plan",
+				);
+				await deleteEmbeddedFork(receipt, { surface: "app" });
+				expect(await Bun.file(successor).text()).toBe("successor");
+			}
+			expect(await Bun.file(source.file).text()).toBe(original);
 		}
 	});
 
@@ -461,6 +506,118 @@ describe("forkEmbeddedSession", () => {
 			await closeManagerStrict(forked);
 		}
 		expect(await Bun.file(source.file).text()).toBe(original);
+	});
+
+	it("forks when the expected source session id matches the captured header", async () => {
+		const { root, cwd, agentDir } = await makeSyntheticProject("gjc-sdk-project-fork-expected-match-");
+		const source = await createBranchedSource(cwd, path.join(root, "source"));
+
+		const explicitFork = await forkEmbeddedSession({
+			file: source.file,
+			cwd,
+			directory: path.join(root, "fork-explicit"),
+			expectedSourceSessionId: source.id,
+		});
+		try {
+			expectForkedTranscript(explicitFork, source);
+		} finally {
+			await closeManagerStrict(explicitFork);
+		}
+
+		const managedFork = await forkEmbeddedSession({
+			file: source.file,
+			cwd,
+			managed: true,
+			agentDir,
+			expectedSourceSessionId: source.id,
+		});
+		try {
+			expectForkedTranscript(managedFork, source);
+		} finally {
+			await closeManagerStrict(managedFork);
+		}
+	});
+
+	it("rejects a swapped transcript before destination setup and closes the capture", async () => {
+		const { root, cwd, agentDir } = await makeSyntheticProject("gjc-sdk-project-fork-expected-swap-");
+		const source = await createBranchedSource(cwd, path.join(root, "source"));
+		const other = await createBranchedSource(cwd, path.join(root, "other"));
+		const destination = path.join(root, "fork-destination");
+		const swappedFile = path.join(root, "swapped.jsonl");
+		await Bun.write(swappedFile, await Bun.file(other.file).text());
+
+		const originalCapture = SessionManager.captureTranscriptStrict.bind(SessionManager);
+		let closeCount = 0;
+		using captureSpy = vi.spyOn(SessionManager, "captureTranscriptStrict").mockImplementation((...args) => {
+			const captured = originalCapture(...args);
+			if (captured.kind !== "captured") return captured;
+			const close = captured.snapshot.close.bind(captured.snapshot);
+			return {
+				kind: "captured" as const,
+				snapshot: {
+					...captured.snapshot,
+					close: () => {
+						closeCount += 1;
+						close();
+					},
+				},
+			};
+		});
+		using destinationSpy = vi.spyOn(SessionManager, "managedDestination");
+
+		const mismatched = forkEmbeddedSession({
+			file: source.file,
+			cwd,
+			directory: destination,
+			expectedSourceSessionId: other.id,
+		});
+		await expect(mismatched).rejects.not.toBeInstanceOf(EmbeddedForkOutcomeUnknownError);
+		await expect(mismatched).rejects.toThrow("source session id mismatch before publication");
+		await expect(mismatched).rejects.toMatchObject({ cause: { reason: "identity-mismatch" } });
+		expect(closeCount).toBe(1);
+		expect(destinationSpy).not.toHaveBeenCalled();
+		await expect(fs.access(destination)).rejects.toMatchObject({ code: "ENOENT" });
+
+		const swapped = forkEmbeddedSession({
+			file: swappedFile,
+			cwd,
+			managed: true,
+			agentDir,
+			expectedSourceSessionId: source.id,
+		});
+		await expect(swapped).rejects.not.toBeInstanceOf(EmbeddedForkOutcomeUnknownError);
+		await expect(swapped).rejects.toThrow("source session id mismatch before publication");
+		await expect(swapped).rejects.toMatchObject({ cause: { reason: "identity-mismatch" } });
+		expect(closeCount).toBe(2);
+		expect(destinationSpy).not.toHaveBeenCalled();
+		expect((await fs.readdir(agentDir)).filter(file => file.endsWith(".jsonl"))).toEqual([]);
+
+		const matched = forkEmbeddedSession({
+			file: source.file,
+			cwd,
+			directory: destination,
+			expectedSourceSessionId: source.id,
+		});
+		const forked = await matched;
+		try {
+			expectForkedTranscript(forked, source);
+		} finally {
+			await closeManagerStrict(forked);
+		}
+		await expect(captureSpy).toHaveBeenCalledTimes(3);
+	});
+
+	it("rejects an empty expected source session id before capture or destination setup", async () => {
+		const { root, cwd } = await makeSyntheticProject("gjc-sdk-project-fork-expected-empty-");
+		const source = await createBranchedSource(cwd, path.join(root, "source"));
+		const destination = path.join(root, "fork-destination");
+		using captureSpy = vi.spyOn(SessionManager, "captureTranscriptStrict");
+
+		await expect(
+			forkEmbeddedSession({ file: source.file, cwd, directory: destination, expectedSourceSessionId: "" }),
+		).rejects.toThrow("Expected source session id must not be empty");
+		expect(captureSpy).not.toHaveBeenCalled();
+		await expect(fs.access(destination)).rejects.toMatchObject({ code: "ENOENT" });
 	});
 
 	it("rejects an invalid capture without creating a destination", async () => {

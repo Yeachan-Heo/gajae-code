@@ -3506,7 +3506,6 @@ function assignOwnDataProperty(target: Record<string, unknown>, key: string, val
 	}
 	target[key] = value;
 }
-
 interface FlatPrimitiveRecordSnapshot {
 	detached: Record<string, unknown>;
 	jsonBytes: number;
@@ -3619,7 +3618,6 @@ function shallowEqualOwnDataProps(left: Record<string, unknown>, right: Record<s
 	}
 	return true;
 }
-
 function clonePlainToolCallBlockFast(block: Record<string, unknown>): AssistantMessage["content"][number] | undefined {
 	if (isProviderResolvedToolCall(block)) return undefined;
 	if (
