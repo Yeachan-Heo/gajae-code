@@ -1,4 +1,4 @@
- Before editor                                                  
+ Before editor
 +-- GOLDEN EDIT -----------------------------------------------+
 +- /he|                                                       -+
 > /help                           Show help                     

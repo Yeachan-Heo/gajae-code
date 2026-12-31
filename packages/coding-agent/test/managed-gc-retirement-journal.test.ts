@@ -46,7 +46,11 @@ import {
 	resolveManagedScopeForWrite,
 	taskArtifactOwnerStorageContextForScope,
 } from "../src/session/internal/managed-session-scope";
-import { acquireManagedLock, ManagedSessionDescendantStore } from "../src/session/internal/managed-session-storage";
+import {
+	acquireManagedLock,
+	ManagedSessionDescendantStore,
+	ManagedSessionStorageTestHooks,
+} from "../src/session/internal/managed-session-storage";
 import { managedSessionTransactionLockName } from "../src/session/internal/managed-session-transaction";
 import {
 	captureTaskArtifactOwnerDeletionEvidence,
@@ -4565,5 +4569,88 @@ describe("managed GC retirement journal", () => {
 		expect(recovered?.sessionId).toBe(fixture.target.sessionId);
 		const laterReceipt = readReceiptSuffix(fixture, "prepared");
 		expect((laterReceipt as Record<string, unknown>).state).toBe("prepared");
+	});
+
+	it("normalizes a signed Windows high-bit scope device at the discovery fence", async () => {
+		const canonicalSerial = 0xf1234567n;
+		const signedSerial = BigInt.asIntN(32, canonicalSerial);
+		const rawLstat = fs.lstatSync.bind(fs);
+		const rawFstat = fs.fstatSync.bind(fs);
+		const rawOpen = fs.openSync.bind(fs);
+		const rawClose = fs.closeSync.bind(fs);
+		let signedScopePath: string | undefined;
+		const descriptorPaths = new Map<number, string>();
+		const underScopeDirectory = (pathname: string) => /[\\/]v2-[a-z2-7]{52}(?:[\\/]|$)/u.test(path.resolve(pathname));
+		const withSerial = (stat: fs.BigIntStats, dev: bigint): fs.BigIntStats =>
+			Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { dev }) as fs.BigIntStats;
+		const open = vi.spyOn(fs, "openSync").mockImplementation(((
+			target: fs.PathLike,
+			flags: fs.OpenMode,
+			mode?: fs.Mode,
+		) => {
+			const descriptor = rawOpen(target, flags, mode);
+			descriptorPaths.set(descriptor, path.resolve(String(target)));
+			return descriptor;
+		}) as typeof fs.openSync);
+		const close = vi.spyOn(fs, "closeSync").mockImplementation(((descriptor: number) => {
+			try {
+				return rawClose(descriptor);
+			} finally {
+				descriptorPaths.delete(descriptor);
+			}
+		}) as typeof fs.closeSync);
+		const lstat = vi.spyOn(fs, "lstatSync").mockImplementation(((
+			target: fs.PathLike,
+			options?: fs.StatSyncOptions,
+		) => {
+			const stat = rawLstat(target, options) as fs.BigIntStats;
+			if (typeof stat.dev !== "bigint" || !underScopeDirectory(String(target))) return stat;
+			const dev =
+				signedScopePath !== undefined && path.resolve(String(target)) === path.resolve(signedScopePath)
+					? signedSerial
+					: canonicalSerial;
+			return withSerial(stat, dev);
+		}) as typeof fs.lstatSync);
+		const fstat = vi.spyOn(fs, "fstatSync").mockImplementation(((
+			descriptor: number,
+			options?: fs.StatSyncOptions,
+		) => {
+			const stat = rawFstat(descriptor, options) as fs.BigIntStats;
+			const mapped = descriptorPaths.get(descriptor);
+			if (typeof stat.dev !== "bigint" || !mapped || !underScopeDirectory(mapped)) return stat;
+			return withSerial(stat, canonicalSerial);
+		}) as typeof fs.fstatSync);
+		ManagedSessionScopeTestHooks.platform = "win32";
+		ManagedSessionScopeTestHooks.resolveDirectoryIdentity = pathname => {
+			const stat = fs.lstatSync(pathname, { bigint: true });
+			return {
+				ok: true,
+				platform: "win32",
+				canonicalPath: pathname,
+				dev: stat.dev.toString(),
+				ino: stat.ino.toString(),
+			};
+		};
+		ManagedSessionStorageTestHooks.forcePathBacked = true;
+		try {
+			const fixture = makeFixture("signed-windows-discovery-fence");
+			await publishManagedGcSessionRetirementReceipt(fixture.scope, preparedReceipt(fixture));
+			signedScopePath = fixture.scope.directoryPath;
+
+			const discovered = await discoverManagedGcSessionRetirementReceipts({
+				agentDir: fixture.agentDir,
+				sessionsRoot: fixture.sessionsRoot,
+			});
+			expect(discovered.map(item => item.receipt.transcriptPath)).toContain(fixture.transcriptPath);
+			expect(discovered[0]?.scope.directoryPath).toBe(fixture.scope.directoryPath);
+		} finally {
+			fstat.mockRestore();
+			lstat.mockRestore();
+			close.mockRestore();
+			open.mockRestore();
+			ManagedSessionScopeTestHooks.platform = undefined;
+			ManagedSessionScopeTestHooks.resolveDirectoryIdentity = undefined;
+			ManagedSessionStorageTestHooks.forcePathBacked = undefined;
+		}
 	});
 });

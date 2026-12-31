@@ -612,6 +612,17 @@ function resolveAgentRosterLabel(label: string | undefined, agentId: string, dis
 		sanitizeRosterLabel(displayName)
 	);
 }
+/**
+ * Wrap a per-call Cursor search tool with the same output-meta postprocessor
+ * used for registered tools, preserving its per-call SearchTool options.
+ */
+export function wrapCursorPerCallSearchTool(search: AgentTool, extensionRunner?: ExtensionRunner): AgentTool {
+	const wrapped = wrapToolWithMetaNotice(search);
+	return extensionRunner
+		? (new ExtensionToolWrapper(wrapped as unknown as AgentTool, extensionRunner) as AgentTool)
+		: (wrapped as unknown as AgentTool);
+}
+
 // Types
 export interface CreateAgentSessionOptions {
 	/** Trusted per-invocation consent for saved children of an in-memory parent. Default: false.
@@ -6831,10 +6842,10 @@ async function createRegisteredSession(
 					getEditReplaceTool: () => cursorReplaceEditTool,
 					createSearchTool: options => {
 						if (!toolRegistry.has("search")) return undefined;
-						const search = new SearchTool(toolSession, options);
-						return extensionRunner
-							? (new ExtensionToolWrapper(search as unknown as AgentTool, extensionRunner) as AgentTool)
-							: (search as unknown as AgentTool);
+						return wrapCursorPerCallSearchTool(
+							new SearchTool(toolSession, options) as unknown as AgentTool,
+							extensionRunner,
+						);
 					},
 					getToolContext: () => toolContextStore.getContext(),
 					emitEvent: event => cursorEventEmitter?.(event),

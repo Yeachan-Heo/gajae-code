@@ -183,8 +183,8 @@ export type ChatDaemonAction = "stop" | "reload";
  * gate on attached-session Router execution-approval responder negotiation.
  */
 export const CHAT_DAEMON_GENERATIONS: Readonly<Record<ChatDaemonKind, number>> = {
-	discord: 108,
-	slack: 114,
+	discord: 109,
+	slack: 115,
 };
 
 export function chatDaemonGeneration(kind: ChatDaemonKind): number {

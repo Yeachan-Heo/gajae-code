@@ -550,6 +550,10 @@ pub struct NativeCanonicalDirectoryIdentity {
 	pub ok:             bool,
 	pub platform:       Option<String>,
 	pub canonical_path: Option<String>,
+	pub dev:            Option<String>,
+	pub ino:            Option<String>,
+	pub file_id:        Option<String>,
+	pub file_system:    Option<String>,
 	pub code:           Option<String>,
 }
 
@@ -841,15 +845,18 @@ mod no_replace_access_denied_tests {
 #[derive(Clone, Debug, PartialEq, Eq)]
 
 pub struct NativeDirectoryTreeEntry {
-	pub relative_path: String,
-	pub kind:          String,
-	pub dev:           String,
-	pub ino:           String,
-	pub nlink:         String,
-	pub size:          String,
-	pub mtime_ns:      String,
-	pub ctime_ns:      String,
-	pub sha256:        Option<String>,
+	pub relative_path:  String,
+	pub kind:           String,
+	pub dev:            String,
+	/// Original device identifier used for existing quarantine names after a
+	/// verified serial rebind.
+	pub quarantine_dev: Option<String>,
+	pub ino:            String,
+	pub nlink:          String,
+	pub size:           String,
+	pub mtime_ns:       String,
+	pub ctime_ns:       String,
+	pub sha256:         Option<String>,
 }
 
 /// Stable evidence returned by `snapshot_directory_tree` and consumed verbatim
@@ -1854,12 +1861,23 @@ fn retained_file_identity_error(identity: &ExactFileIdentity) -> Option<&'static
 	}
 }
 impl NativeCanonicalDirectoryIdentity {
-	fn success(platform: &str, canonical_path: String) -> Self {
+	fn success(
+		platform: &str,
+		canonical_path: String,
+		dev: String,
+		ino: String,
+		file_id: Option<String>,
+		file_system: Option<String>,
+	) -> Self {
 		Self {
-			ok:             true,
-			platform:       Some(platform.to_owned()),
+			ok: true,
+			platform: Some(platform.to_owned()),
 			canonical_path: Some(canonical_path),
-			code:           None,
+			dev: Some(dev),
+			ino: Some(ino),
+			file_id,
+			file_system,
+			code: None,
 		}
 	}
 
@@ -1868,6 +1886,10 @@ impl NativeCanonicalDirectoryIdentity {
 			ok:             false,
 			platform:       None,
 			canonical_path: None,
+			dev:            None,
+			ino:            None,
+			file_id:        None,
+			file_system:    None,
 			code:           Some(code.to_owned()),
 		}
 	}
@@ -3549,8 +3571,6 @@ mod publication {
 }
 #[cfg(unix)]
 pub(crate) mod platform {
-	#[cfg(target_os = "linux")]
-	use std::os::unix::fs::MetadataExt;
 	#[cfg(test)]
 	use std::sync::{Mutex, OnceLock, mpsc};
 	use std::{
@@ -3560,7 +3580,7 @@ pub(crate) mod platform {
 		fs::{self, File},
 		os::{
 			fd::{AsRawFd, FromRawFd},
-			unix::ffi::OsStrExt,
+			unix::{ffi::OsStrExt, fs::MetadataExt},
 		},
 		path::{Component, Path, PathBuf},
 	};
@@ -3988,7 +4008,14 @@ pub(crate) mod platform {
 		let Some(canonical_path) = canonical.as_os_str().to_str() else {
 			return NativeCanonicalDirectoryIdentity::failure("not_utf8");
 		};
-		NativeCanonicalDirectoryIdentity::success("posix", canonical_path.to_owned())
+		NativeCanonicalDirectoryIdentity::success(
+			"posix",
+			canonical_path.to_owned(),
+			metadata.dev().to_string(),
+			metadata.ino().to_string(),
+			None,
+			None,
+		)
 	}
 
 	fn security_code(error: &std::io::Error) -> &'static str {
@@ -10290,6 +10317,7 @@ pub(crate) mod platform {
 			relative_path,
 			kind: kind.to_owned(),
 			dev: stat.st_dev.to_string(),
+			quarantine_dev: None,
 			ino: stat.st_ino.to_string(),
 			nlink: stat.st_nlink.to_string(),
 			size: (stat.st_size as u64).to_string(),
@@ -10815,7 +10843,13 @@ pub(crate) mod platform {
 	fn tree_quarantine_name(expected: &NativeDirectoryTreeEntry) -> CString {
 		let mut material = expected.relative_path.as_bytes().to_vec();
 		material.push(0);
-		material.extend_from_slice(expected.dev.as_bytes());
+		material.extend_from_slice(
+			expected
+				.quarantine_dev
+				.as_deref()
+				.unwrap_or(&expected.dev)
+				.as_bytes(),
+		);
 		material.push(0);
 		material.extend_from_slice(expected.ino.as_bytes());
 		CString::new(format!(".pi-tree-detached-{}", hex_digest(sha256(&material))))
@@ -14478,10 +14512,68 @@ mod platform {
 	const FILE_RENAME_POSIX_SEMANTICS: u32 = 0x2;
 	const FILE_CASE_SENSITIVE_INFO_CLASS: i32 = 23;
 	const FILE_CS_FLAG_CASE_SENSITIVE_DIR: u32 = 0x1;
+	const FILE_ID_INFO_CLASS: i32 = 18;
 
 	#[repr(C)]
 	struct FileCaseSensitiveInfo {
 		flags: u32,
+	}
+
+	#[repr(C)]
+	struct FileIdInfo {
+		_volume_serial_number: u64,
+		file_id:               [u8; 16],
+	}
+
+	fn file_system_name(handle: HANDLE) -> Option<String> {
+		let mut name_buffer = [0u16; 64];
+		let mut file_system_flags = 0;
+		let succeeded = unsafe {
+			GetVolumeInformationByHandleW(
+				handle,
+				null_mut(),
+				0,
+				null_mut(),
+				null_mut(),
+				&mut file_system_flags,
+				name_buffer.as_mut_ptr(),
+				name_buffer.len() as u32,
+			)
+		};
+		if succeeded == 0 {
+			return None;
+		}
+		let end = name_buffer
+			.iter()
+			.position(|unit| *unit == 0)
+			.unwrap_or(name_buffer.len());
+		String::from_utf16(&name_buffer[..end]).ok()
+	}
+
+	fn file_id_info(handle: HANDLE) -> Option<FileIdInfo> {
+		let mut information: FileIdInfo = unsafe { std::mem::zeroed() };
+		let succeeded = unsafe {
+			GetFileInformationByHandleEx(
+				handle,
+				FILE_ID_INFO_CLASS,
+				(&mut information as *mut FileIdInfo).cast(),
+				size_of::<FileIdInfo>() as u32,
+			)
+		};
+		if succeeded == 0 {
+			None
+		} else {
+			Some(information)
+		}
+	}
+
+	fn encode_file_id(file_id: &[u8; 16]) -> String {
+		use std::fmt::Write as _;
+		let mut encoded = String::with_capacity(32);
+		for byte in file_id {
+			let _ = write!(&mut encoded, "{byte:02x}");
+		}
+		encoded
 	}
 
 	#[repr(C)]
@@ -14709,9 +14801,28 @@ mod platform {
 			}
 			return NativeCanonicalDirectoryIdentity::failure("not_directory");
 		}
-		let result = final_path(handle)
-			.map(|canonical_path| NativeCanonicalDirectoryIdentity::success("win32", canonical_path))
-			.unwrap_or_else(NativeCanonicalDirectoryIdentity::failure);
+		let mut information: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+		let result = if unsafe { GetFileInformationByHandle(handle, &mut information) } == 0 {
+			NativeCanonicalDirectoryIdentity::failure(last_error_code())
+		} else {
+			let dev = u64::from(information.dwVolumeSerialNumber);
+			let ino =
+				(u64::from(information.nFileIndexHigh) << 32) | u64::from(information.nFileIndexLow);
+			let file_system = file_system_name(handle);
+			let file_id = file_id_info(handle).map(|information| encode_file_id(&information.file_id));
+			final_path(handle)
+				.map(|canonical_path| {
+					NativeCanonicalDirectoryIdentity::success(
+						"win32",
+						canonical_path,
+						dev.to_string(),
+						ino.to_string(),
+						file_id,
+						file_system,
+					)
+				})
+				.unwrap_or_else(NativeCanonicalDirectoryIdentity::failure)
+		};
 		unsafe {
 			CloseHandle(handle);
 		}
@@ -19403,6 +19514,7 @@ mod platform {
 			relative_path,
 			kind: kind.to_owned(),
 			dev: u64::from(information.dwVolumeSerialNumber).to_string(),
+			quarantine_dev: None,
 			ino: ino.to_string(),
 			nlink: information.nNumberOfLinks.to_string(),
 			size: size.to_string(),
@@ -19595,7 +19707,13 @@ mod platform {
 	fn tree_quarantine_name(expected: &NativeDirectoryTreeEntry) -> String {
 		let mut material = expected.relative_path.as_bytes().to_vec();
 		material.push(0);
-		material.extend_from_slice(expected.dev.as_bytes());
+		material.extend_from_slice(
+			expected
+				.quarantine_dev
+				.as_deref()
+				.unwrap_or(&expected.dev)
+				.as_bytes(),
+		);
 		material.push(0);
 		material.extend_from_slice(expected.ino.as_bytes());
 		format!(".pi-tree-detached-{}", hex_digest(sha256(&material)))

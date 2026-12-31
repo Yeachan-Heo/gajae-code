@@ -12,10 +12,12 @@ export class VirtualTerminal implements Terminal {
 	// @xterm/headless defaults to reflowCursorLine: false. Windows mode disables
 	// reflow and history pull on resize, matching a clipping host.
 	readonly resizeReflow: Terminal["resizeReflow"];
+	readonly reflowCursorLine: boolean;
 	private xterm: XtermTerminalType;
 	private inputHandler?: (data: string) => void;
 	private resizeHandler?: () => void;
 	#writeLog: string[] = [];
+	#preserveShrinkRows: boolean;
 	private _columns: number;
 	private _rows: number;
 
@@ -24,11 +26,18 @@ export class VirtualTerminal implements Terminal {
 	constructor(
 		columns = 80,
 		rows = 24,
-		options: { isProcessTerminal?: boolean; reflowCursorLine?: boolean; windowsMode?: boolean } = {},
+		options: {
+			isProcessTerminal?: boolean;
+			reflowCursorLine?: boolean;
+			windowsMode?: boolean;
+			preserveShrinkRows?: boolean;
+		} = {},
 	) {
-		const { isProcessTerminal, ...xtermOptions } = options;
+		const { isProcessTerminal, preserveShrinkRows, ...xtermOptions } = options;
 		this.#isProcessTerminal = isProcessTerminal === true;
+		this.#preserveShrinkRows = preserveShrinkRows === true;
 		this.resizeReflow = options.windowsMode === true ? "clip" : "except-cursor";
+		this.reflowCursorLine = options.reflowCursorLine === true;
 		this._columns = columns;
 		this._rows = rows;
 
@@ -172,6 +181,16 @@ export class VirtualTerminal implements Terminal {
 	 * Resize the terminal
 	 */
 	resize(columns: number, rows: number): void {
+		// Herdr shrinks its viewport from the top even when the cursor is not on
+		// the bottom row; xterm's default shrink drops the last line in that case.
+		if (rows < this._rows && this.#preserveShrinkRows) {
+			const core = this.xterm as unknown as { _core?: { _writeBuffer?: { writeSync?: (data: string) => void } } };
+			if (core._core?._writeBuffer?.writeSync) {
+				core._core._writeBuffer.writeSync(`\x1b[${this._rows};1H`);
+			} else {
+				this.xterm.write(`\x1b[${this._rows};1H`);
+			}
+		}
 		this._columns = columns;
 		this._rows = rows;
 		this.xterm.resize(columns, rows);

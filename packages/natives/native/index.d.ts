@@ -2505,7 +2505,7 @@ export declare function nativeBuildInfo(): BuildInfo
 
 /** Result of resolving an existing directory to its stable platform identity. */
 export type NativeCanonicalDirectoryIdentity =
-	| { ok: true; platform: "posix" | "win32"; canonicalPath: string; code?: never }
+	| { ok: true; platform: "posix" | "win32"; canonicalPath: string; dev: string; ino: string; fileId?: string; fileSystem?: string; code?: never }
 	| {
 			ok: false;
 			platform?: never;
@@ -2539,6 +2539,11 @@ export interface NativeDirectoryTreeEntry {
   relativePath: string
   kind: string
   dev: string
+  /**
+   * Original device identifier used for existing quarantine names after a
+   * verified serial rebind.
+   */
+  quarantineDev?: string
   ino: string
   nlink: string
   size: string

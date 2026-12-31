@@ -1,7 +1,14 @@
 import type { AgentToolResult } from "@gajae-code/agent-core";
 import type { ImageContent, TextContent } from "@gajae-code/ai/core";
 import type { OutputSummary, ReadWindow, TruncationResult } from "../session/streaming-output";
-import type { OutputMeta, TruncationOptions, TruncationSummaryOptions, TruncationTextOptions } from "./output-meta";
+import type { SpotlightShapingMeta } from "../spotlight/types";
+import type {
+	OutputMeta,
+	TruncationMeta,
+	TruncationOptions,
+	TruncationSummaryOptions,
+	TruncationTextOptions,
+} from "./output-meta";
 import { outputMeta } from "./output-meta";
 
 type ToolContent = Array<TextContent | ImageContent>;
@@ -82,6 +89,16 @@ export class ToolResultBuilder<TDetails extends DetailsWithMeta> {
 
 	retention(policy: "bash"): this {
 		this.#meta.retention(policy);
+		return this;
+	}
+
+	shaping(meta: SpotlightShapingMeta): this {
+		this.#meta.shaping(meta);
+		return this;
+	}
+
+	truncationMeta(meta: TruncationMeta): this {
+		this.#meta.truncationMeta(meta);
 		return this;
 	}
 

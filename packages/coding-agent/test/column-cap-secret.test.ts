@@ -388,6 +388,24 @@ describe("column cap plain-secret cut", () => {
 		}
 	});
 
+	test("processed output capture drops a retained secret prefix when a later chunk crosses the column cap", () => {
+		const chunks = [`${FILLER.repeat(720)}${CANARY.slice(0, 40)}`, `${CANARY.slice(40)}${FILLER.repeat(2000)}`];
+		runWithOutputRedaction([CANARY], () => {
+			const sink = new OutputSink({
+				maxColumns: COLUMN_CAP,
+				spillThreshold: 8000,
+				captureProcessedOutput: true,
+			});
+			sink.push(chunks[0]!);
+			expect(sink.peekProcessedOutput()).toEqual({ text: chunks[0], complete: true });
+			sink.push(chunks[1]!);
+			const captured = sink.peekProcessedOutput();
+			expect(captured?.complete).toBe(true);
+			expect(captured?.text).not.toContain(CANARY.slice(0, 8));
+			expect(captured?.text.endsWith("…")).toBe(true);
+		});
+	});
+
 	test("replace clears prior multiline secret context", async () => {
 		const secret = `line1\n${"2".repeat(900)}`;
 		const dumped = await runWithOutputRedaction([secret], async () => {
