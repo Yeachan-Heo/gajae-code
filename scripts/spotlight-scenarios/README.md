@@ -151,6 +151,11 @@ to their upstream behavior):
 | `spotlight.exhaustive.enabled` | `true` | Exhaustive count/list requests bypass shaping and return an exact count plus a complete list or pageable original artifact |
 | `spotlight.decision.enabled` | `false` | Opt-in bounded decision-model fallback after local BM25 finds no signal; reuses existing provider auth and redaction |
 
+`spotlight.enabled` is `true` by default in the product. For a live comparison,
+pass an explicit arm profile so each run writes the intended value; to run
+yourself with Spotlight off, set `spotlight.enabled: false` in the global
+config or turn it off in `/settings` → **Tools**.
+
 `--arms <comma-list>` selects arm profiles and is recorded in the result state:
 
 | Arm profile | Exact settings written under `spotlight:` |

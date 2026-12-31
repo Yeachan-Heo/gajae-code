@@ -1,18 +1,24 @@
 # Spotlight tool-output shaping
 
-Spotlight is an opt-in, user-configured line ranker for large tool results. It
-is the first slice of the upstream Spotlight experiment adapted for GJC: it shapes
-large Bash output and search-type results (the built-in `search`, `find`, and
-`ast_grep` tools). Compaction ranking is not part of this version.
+Spotlight is a user-configurable line ranker for large tool results, enabled by
+default. It is the first slice of the upstream Spotlight experiment adapted for
+GJC: it shapes large Bash output and search-type results (the built-in `search`,
+`find`, and `ast_grep` tools). Compaction ranking is not part of this version.
 
 ## Settings
 
 The core and opt-in fallback settings are visible under `/settings` →
-**Tools**. Spotlight is off by default and has no default remote endpoint.
+**Tools**. Spotlight has no default remote endpoint.
+
+To turn Spotlight off, open `/settings` → **Tools** and disable **Spotlight
+Output Shaping**, or set `spotlight.enabled: false` in the global operator
+config (`~/.gjc/agent/config.yml`, or under `$GJC_CODING_AGENT_DIR` when that
+override is set). Because this is a global/operator-only setting, project files
+and runtime overrides cannot turn it on or off for a project.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `spotlight.enabled` | `false` | Enable shaping for eligible large results. |
+| `spotlight.enabled` | `true` | Enable shaping for eligible large results. |
 | `spotlight.url` | unset | Optional HTTP endpoint for the scorer. Unset uses the built-in local BM25 scorer. |
 | `spotlight.timeoutMs` | `2000` | Time budget for one HTTP scoring request. |
 | `spotlight.minBytes` | `2600` | Minimum trigger floor (bytes). |
@@ -28,8 +34,8 @@ The core and opt-in fallback settings are visible under `/settings` →
 
 `spotlight.enabled`, `spotlight.url`, `spotlight.preview.*`, `spotlight.guards.enabled`,
 `spotlight.exhaustive.enabled`, and all `spotlight.decision.*` keys are
-global/operator-only. Project settings and runtime overrides cannot enable
-Spotlight, change its ablation switches, enable the decision fallback, or
+global/operator-only. Project settings and runtime overrides cannot change
+Spotlight, its ablation switches, the decision fallback, or
 redirect scorer egress; `spotlight.url` accepts `http://` and `https://`. With no URL, Spotlight
 uses the built-in local BM25 scorer in-process with no network access. A
 loopback endpoint such as `http://127.0.0.1:PORT` is the normal HTTP setup. Any

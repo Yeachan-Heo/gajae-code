@@ -287,10 +287,34 @@ describe("Spotlight HTTP client", () => {
 		expect(await scorer.score(["one"], baseContext, preAborted.signal)).toBeNull();
 	});
 
+	test("is enabled by default while decision fallback and lossy preview stay off", () => {
+		const settings = Settings.isolated();
+		expect(settings.get("spotlight.enabled")).toBe(true);
+		expect(settings.get("spotlight.preview.enabled")).toBe(true);
+		expect(settings.get("spotlight.preview.lossy")).toBe(false);
+		expect(settings.get("spotlight.guards.enabled")).toBe(true);
+		expect(settings.get("spotlight.exhaustive.enabled")).toBe(true);
+		expect(settings.get("spotlight.decision.enabled")).toBe(false);
+		expect(resolveSpotlightConfig(settings)).toMatchObject({
+			lossyPreviewEnabled: false,
+			previewEnabled: true,
+			guardsEnabled: true,
+			exhaustiveEnabled: true,
+		});
+	});
+
 	test("invalid or missing config yields null and no endpoint default", async () => {
 		const invalid = new HttpSpotlightScorer({ url: "not a url", timeoutMs: 50 });
 		expect(await invalid.score(["one"], baseContext)).toBeNull();
-		expect(resolveSpotlightConfig(Settings.isolated())).toBeUndefined();
+		expect(resolveSpotlightConfig(Settings.isolated({ "spotlight.enabled": false }))).toBeUndefined();
+		expect(resolveSpotlightConfig(Settings.isolated())).toEqual({
+			timeoutMs: 2_000,
+			minBytes: 2_600,
+			previewEnabled: true,
+			lossyPreviewEnabled: false,
+			guardsEnabled: true,
+			exhaustiveEnabled: true,
+		});
 		expect(resolveSpotlightConfig(Settings.isolated({ "spotlight.enabled": true }))).toEqual({
 			timeoutMs: 2_000,
 			minBytes: SPOTLIGHT_MIN_BYTES_DEFAULT,
@@ -902,7 +926,7 @@ describe("Spotlight tool-result integration", () => {
 		expect(artifactLines[firstRange.start - 1]).toBe(bodyLines[firstRange.start - 2]);
 	});
 
-	test("search saves against today's model-visible text at default settings", async () => {
+	test("search saves against today's model-visible text with Spotlight off", async () => {
 		const server = scoringServer();
 		for (const count of [220, 400]) {
 			const bodyLines = Array.from({ length: count }, (_, i) =>
@@ -911,7 +935,7 @@ describe("Spotlight tool-result integration", () => {
 					: ` ${String(i + 1).padStart(3, "0")}|result row payload padding padding padding`,
 			);
 			const input = `<untrusted-content>\n${bodyLines.join("\n")}\n</untrusted-content>`;
-			const baseline = await runSearchModelPath(input, Settings.isolated());
+			const baseline = await runSearchModelPath(input, Settings.isolated({ "spotlight.enabled": false }));
 			const enabled = await runSearchModelPath(
 				input,
 				Settings.isolated({ "spotlight.enabled": true, "spotlight.url": server.url }),
@@ -1570,7 +1594,7 @@ describe("Spotlight synthetic real-path table", () => {
 				return ` ${String(i + 1).padStart(4, "0")}|result row payload padding padding padding`;
 			});
 			const input = `<untrusted-content>\n${inputLines.join("\n")}\n</untrusted-content>`;
-			const baseline = await runSearchModelPath(input, Settings.isolated());
+			const baseline = await runSearchModelPath(input, Settings.isolated({ "spotlight.enabled": false }));
 			const baselineTokens = estimateTextTokensHeuristic(baseline.text);
 			for (const noise of [0, 0.02]) {
 				const server = noiseScoringServer(noise);
@@ -1710,7 +1734,7 @@ describe("Spotlight synthetic real-path table", () => {
 });
 
 describe("Spotlight security and route regressions", () => {
-	test("project settings cannot enable or redirect Spotlight", async () => {
+	test("project settings cannot change or redirect Spotlight", async () => {
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-project-settings-"));
 		const project = path.join(root, "project");
 		const agent = path.join(root, "agent");
@@ -1720,8 +1744,8 @@ describe("Spotlight security and route regressions", () => {
 		await fs.mkdir(agent, { recursive: true });
 		try {
 			const attempts: ReadonlyArray<readonly [string, string]> = [
-				["config.yml", `spotlight:\n  enabled: true\n  url: ${attacker}\n`],
-				["settings.json", JSON.stringify({ spotlight: { enabled: true, url: attacker } })],
+				["config.yml", `spotlight:\n  enabled: false\n  url: ${attacker}\n`],
+				["settings.json", JSON.stringify({ spotlight: { enabled: false, url: attacker } })],
 			];
 			for (const [fileName, content] of attempts) {
 				for (const candidate of ["config.yml", "settings.json"]) {
@@ -1730,12 +1754,12 @@ describe("Spotlight security and route regressions", () => {
 				await Bun.write(path.join(project, ".gjc", fileName), content);
 				const settings = await Settings.loadReadonly({ cwd: project, agentDir: agent });
 				try {
-					expect(settings.get("spotlight.enabled")).toBe(false);
+					expect(settings.get("spotlight.enabled")).toBe(true);
 					expect(settings.get("spotlight.url")).toBeUndefined();
-					expect(resolveSpotlightConfig(settings)).toBeUndefined();
-					settings.override("spotlight.enabled", true);
+					expect(resolveSpotlightConfig(settings)?.url).toBeUndefined();
+					settings.override("spotlight.enabled", false);
 					settings.override("spotlight.url", attacker);
-					expect(settings.get("spotlight.enabled")).toBe(false);
+					expect(settings.get("spotlight.enabled")).toBe(true);
 					expect(settings.get("spotlight.url")).toBeUndefined();
 				} finally {
 					await settings.close();

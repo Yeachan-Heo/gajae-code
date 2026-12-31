@@ -3005,15 +3005,15 @@ export const SETTINGS_SCHEMA = {
 		default: 4 * 1024 * 1024,
 	},
 
-	// Spotlight tool-output shaping (opt-in; no default remote endpoint)
+	// Spotlight tool-output shaping (enabled by default; no default remote endpoint)
 	"spotlight.enabled": {
 		type: "boolean",
-		default: false,
+		default: true,
 		ui: {
 			tab: "tools",
 			label: "Spotlight Output Shaping",
 			description:
-				"Rank lines of large Bash and search results against the current task and keep only relevant lines, with gap markers and the full original saved as an artifact. Shaped output is never larger in bytes or tokens than today's visible result. With no spotlight.url, a built-in local BM25 scorer runs in-process with no network access; setting spotlight.url uses the HTTP scorer instead. With the default 1 KB Bash tail, Bash gains relevance rather than size; direct token savings are mainly in search-type results. Off by default. Outbound tool output is masked only when secrets.enabled is on.",
+				"Rank lines of large Bash and search results against the current task and keep only relevant lines, with gap markers and the full original saved as an artifact. Shaped output is never larger in bytes or tokens than today's visible result. With no spotlight.url, a built-in local BM25 scorer runs in-process with no network access; setting spotlight.url uses the HTTP scorer instead. With the default 1 KB Bash tail, Bash gains relevance rather than size; direct token savings are mainly in search-type results. Turn Spotlight off in /settings -> Tools or set spotlight.enabled: false in global config; decision fallback and lossy preview remain separate opt-in switches. Outbound tool output is masked only when secrets.enabled is on.",
 		},
 	},
 	"spotlight.preview.enabled": {

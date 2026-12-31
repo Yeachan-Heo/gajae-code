@@ -386,7 +386,7 @@ describe("Built-in BM25 scorer without a URL", () => {
 	});
 
 	test("keeps tool schemas byte-identical when Spotlight is off and adds searchTerms when on", () => {
-		const disabled = Settings.isolated();
+		const disabled = Settings.isolated({ "spotlight.enabled": false });
 		const enabled = Settings.isolated({ "spotlight.enabled": true });
 		const makeSession = (settings: Settings): ToolSession =>
 			({
@@ -446,7 +446,7 @@ describe("Built-in BM25 scorer without a URL", () => {
 			await lazy.materialize();
 			expect(JSON.stringify(toolWireSchema(lazy))).toBe(before);
 		}
-		const disabledSession = makeSession(Settings.isolated());
+		const disabledSession = makeSession(Settings.isolated({ "spotlight.enabled": false }));
 		for (const name of ["search", "find", "ast_grep"] as const) {
 			const descriptor = BUILTIN_TOOL_DESCRIPTORS[name]!;
 			const lazy = new LazyAgentTool(descriptor, undefined, () => descriptor.load(disabledSession), disabledSession);
@@ -458,7 +458,7 @@ describe("Built-in BM25 scorer without a URL", () => {
 	});
 
 	test("already-loaded tools refresh the searchTerms schema when spotlight.enabled changes", () => {
-		const settings = Settings.isolated();
+		const settings = Settings.isolated({ "spotlight.enabled": false });
 		const session = {
 			settings,
 			cwd: "/tmp",
