@@ -2681,7 +2681,7 @@ export class OutputSink {
 		});
 		const text = tailTruncated.content;
 		const shown = logicalLineCount(text);
-		const clipped = columnCapped.wasTruncated || tailTruncated.truncated;
+		const clipped = columnCapped.wasTruncated || tailTruncated.truncated === true;
 		const scope = this.#matchSourceTrimmed ? ` in the last ${formatBytes(MATCH_SOURCE_MAX_BYTES)} of output` : "";
 		const sourceLines = logicalLineCount(source);
 		return {
