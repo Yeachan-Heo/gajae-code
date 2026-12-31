@@ -2824,6 +2824,46 @@ describe("session-owned model profile state", () => {
 		}
 	});
 
+	it("restores session model-role overlays when same-preset reactivation rolls back", async () => {
+		const saved = await createSavedSession("session-a");
+		const settings = isolatedSettings();
+		let resumed: AgentSession | undefined;
+		try {
+			resumed = await cold(settings, saved.file);
+			expect(resumed.getActiveModelProfile()).toBe("session-a");
+			expect(
+				resumed.setSessionModelRoleAssignments(
+					new Map([
+						["image", "anthropic/claude-opus-5-6"],
+						["default", null],
+					]),
+				),
+			).toBe(true);
+			expect(resumed.getEffectiveModelRole("image")).toBe("anthropic/claude-opus-5-6");
+			expect(resumed.getEffectiveModelRole("default")).toEqual([]);
+			const append = vi
+				.spyOn(resumed.sessionManager, "appendSessionModelProfileState")
+				.mockImplementationOnce(() => {
+					throw new Error("simulated profile state append failure");
+				});
+			try {
+				await expect(resumed.setDefaultModelProfileForControl("session-a")).rejects.toThrow(
+					"simulated profile state append failure",
+				);
+			} finally {
+				append.mockRestore();
+			}
+			expect(resumed.getActiveModelProfile()).toBe("session-a");
+			expect(resumed.getEffectiveModelRole("image")).toBe("anthropic/claude-opus-5-6");
+			expect(resumed.getEffectiveModelRole("default")).toEqual([]);
+		} finally {
+			await resumed?.dispose();
+			await saved.session.dispose();
+			await saved.settings.close();
+			await settings.close();
+		}
+	});
+
 	it("preserves a resumed task-role override when same-preset reactivation rolls back", async () => {
 		const saved = await createSavedSession("session-a");
 		const controls = createSdkPreferenceControls(saved.session);
@@ -2860,6 +2900,33 @@ describe("session-owned model profile state", () => {
 			await resumed?.dispose();
 			await saved.session.dispose();
 			await saved.settings.close();
+			await settings.close();
+		}
+	});
+
+	it("resolves vendor-separated delegation against a session-overlay default", async () => {
+		authStorage.setRuntimeApiKey("openai", "test-key");
+		const saved = await createSavedSession("session-a");
+		await saveFile(saved.session);
+		await saved.session.dispose();
+		await saved.settings.close();
+		const settings = isolatedSettings({ "compaction.enabled": false, "tools.discoveryMode": "all" });
+		let resumed: AgentSession | undefined;
+		try {
+			resumed = await coldResumeWithDiscoveredTools(settings, saved.file, modelRegistry);
+			expect(resumed.getActiveModelProfile()).toBe("session-a");
+			expect(resumed.getActiveToolNames()).not.toContain("task");
+			expect(resumed.systemPrompt.join("\n")).not.toContain("Delegate by default for multi-file changes");
+			const openai = modelRegistry.find("openai", "gpt-4o-mini");
+			if (!openai) throw new Error("Missing openai/gpt-4o-mini fixture model");
+			await resumed.setDefaultModelSelection(openai, undefined);
+			expect(resumed.resolveRoleModel("default")).toMatchObject({ provider: "openai", id: "gpt-4o-mini" });
+			await resumed.syncEagerDelegation();
+			await resumed.refreshBaseSystemPrompt();
+			expect(resumed.getActiveToolNames()).toContain("task");
+			expect(resumed.systemPrompt.join("\n")).toContain("Delegate by default for multi-file changes");
+		} finally {
+			await resumed?.dispose();
 			await settings.close();
 		}
 	});

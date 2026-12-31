@@ -135,6 +135,8 @@ type ModelProfileActivationSession = Pick<
 	getSessionAgentModelOverrideState?: AgentSession["getSessionAgentModelOverrideState"];
 	retireSessionAgentModelOverrides?: AgentSession["retireSessionAgentModelOverrides"];
 	restoreSessionAgentModelOverrides?: AgentSession["restoreSessionAgentModelOverrides"];
+	getSessionModelRoleOverrideState?: () => ReadonlyMap<string, ModelSelectorValue | null>;
+	restoreSessionModelRoleOverrideState?: (state: ReadonlyMap<string, ModelSelectorValue | null>) => void;
 	/** Re-apply vendor-separated delegation (task tool + prompt) after the role layer changed. */
 	syncEagerDelegation?: () => Promise<void>;
 	getSessionDefaultModelSelector?: () => string | undefined;
@@ -326,6 +328,7 @@ export interface PreparedModelProfileActivation {
 	previousSessionModelProfileState: SessionModelProfileState | undefined;
 	previousProfileInstalledOverrideState: AgentSessionProfileInstalledOverrideState | undefined;
 	previousSessionAgentModelOverrides: SessionAgentModelOverrideState | undefined;
+	previousSessionModelRoleOverrides: ReadonlyMap<string, ModelSelectorValue | null> | undefined;
 	preserveSessionAgentModelOverrides: boolean;
 	retiredSessionAgentModelRevision?: number;
 	preparedDefaultModelSelection: PreparedProfileModelSelection | undefined;
@@ -2314,6 +2317,7 @@ export async function prepareModelProfileActivation(
 	const previousModel = options.session.model;
 	const previousThinkingLevel = options.session.thinkingLevel;
 	const previousSessionAgentModelOverrides = options.session.getSessionAgentModelOverrideState?.();
+	const previousSessionModelRoleOverrides = options.session.getSessionModelRoleOverrideState?.();
 	const applySettings = options.settingsForApply ?? (options.settings as Settings);
 	const binding = {
 		sessionId: options.session.sessionId,
@@ -2722,6 +2726,7 @@ export async function prepareModelProfileActivation(
 			previousSessionModelProfileState: options.session.getSessionModelProfileState?.(),
 			previousProfileInstalledOverrideState: installedState,
 			previousSessionAgentModelOverrides,
+			previousSessionModelRoleOverrides,
 			preserveSessionAgentModelOverrides: options.preserveManualOverrides === true,
 			preparedDefaultModelSelection,
 			defaultChainPublished: false,
@@ -3890,6 +3895,7 @@ export async function rollbackPreparedModelProfileActivation(
 					prepared.session.getActivatedModelProfile?.(),
 					publishedState.activatedModelProfile,
 				));
+	const shouldRestoreSessionModelRoleOverrides = selectionIsCurrent() && canRollbackPublishedProfile();
 
 	// Role ownership follows publication tokens, not the displayed profile: a different
 	// profile may already be visible while both activations are still cancellable.
@@ -4110,6 +4116,11 @@ export async function rollbackPreparedModelProfileActivation(
 	if (restoredInstallation) {
 		restore("restore installed role tracking", () =>
 			prepared.session.restoreProfileInstalledOverrideState?.(restoredInstallation),
+		);
+	}
+	if (shouldRestoreSessionModelRoleOverrides && prepared.previousSessionModelRoleOverrides !== undefined) {
+		restore("restore session model-role overrides", () =>
+			prepared.session.restoreSessionModelRoleOverrideState?.(prepared.previousSessionModelRoleOverrides!),
 		);
 	}
 	restore("restore canonical model variant", () =>

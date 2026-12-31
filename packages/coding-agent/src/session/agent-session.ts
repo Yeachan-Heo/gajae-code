@@ -22606,6 +22606,23 @@ export class AgentSession {
 		return value === undefined ? undefined : structuredClone(value);
 	}
 
+	/** Session-owned model-role overlay snapshot for transactional profile activation rollback. */
+	getSessionModelRoleOverrideState(): ReadonlyMap<string, ModelSelectorValue | null> {
+		return new Map(
+			[...this.#sessionModelRoleOverrides].map(([role, value]) => [
+				role,
+				value === null ? null : structuredClone(value),
+			]),
+		);
+	}
+
+	/** Restore the session-owned model-role overlay snapshot after a rejected activation. */
+	restoreSessionModelRoleOverrideState(state: ReadonlyMap<string, ModelSelectorValue | null>): void {
+		this.#sessionModelRoleOverrides = new Map(
+			[...state].map(([role, value]) => [role, value === null ? null : structuredClone(value)]),
+		);
+	}
+
 	/** Effective task-role selectors, detached from both Settings and this session. */
 	getAgentModelOverrides(): Record<string, ModelSelectorValue> {
 		const agentOverrides: Record<string, ModelSelectorValue> = {
@@ -31930,12 +31947,18 @@ export class AgentSession {
 
 	async syncEagerDelegation(): Promise<void> {
 		const dirty = this.#markEagerDelegationDirty();
+		const effectiveDefaultRole = this.getEffectiveModelRole("default");
 		const { eagerTasks } = resolveEagerTaskDelegation({
 			settings: this.settings,
 			agentModelOverrides: this.getAgentModelOverrides(),
 			profile: this.#activeModelProfile
 				? this.#modelRegistry.getModelProfile?.(this.#activeModelProfile)
 				: undefined,
+			...(effectiveDefaultRole !== undefined
+				? { sessionDefaultRole: effectiveDefaultRole }
+				: this.settings.getModelRole("default") !== undefined
+					? { sessionDefaultRole: null }
+					: {}),
 		});
 		if (
 			!this.#explicitEmptyToolSelection &&

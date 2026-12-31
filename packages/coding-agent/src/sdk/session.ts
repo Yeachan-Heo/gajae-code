@@ -6951,10 +6951,16 @@ async function createRegisteredSession(
 		const resolveEagerTasks = (): boolean => {
 			const profileName = startupActiveModelProfile ?? settings.get("modelProfile.default");
 			const resolvedProfileName = profileName ? resolveModelProfileName(profileName, persistedProfiles) : undefined;
+			const effectiveDefaultRole = session?.getEffectiveModelRole("default");
 			return resolveEagerTaskDelegation({
 				settings,
 				profile: resolvedProfileName ? persistedProfiles.get(resolvedProfileName) : undefined,
 				agentModelOverrides: session?.getAgentModelOverrides(),
+				...(session && effectiveDefaultRole === undefined && settings.getModelRole("default") !== undefined
+					? { sessionDefaultRole: null }
+					: effectiveDefaultRole !== undefined
+						? { sessionDefaultRole: effectiveDefaultRole }
+						: {}),
 			}).eagerTasks;
 		};
 		const eagerTasks = resolveEagerTasks();

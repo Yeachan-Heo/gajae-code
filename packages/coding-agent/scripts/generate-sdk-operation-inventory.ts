@@ -120,6 +120,12 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 		"internal terminal-abort steering snapshot cleanup, not a user-facing SDK control seam",
 	"agent_session:getConfiguredModelChainState":
 		"internal model-profile transaction snapshot, not a user-facing SDK control seam",
+	"agent_session:getEffectiveModelRole":
+		"internal session-effective model role lookup for selector and profile consumers, not a user-facing SDK control seam",
+	"agent_session:getSessionModelRoleOverrideState":
+		"internal profile-activation rollback snapshot for session-owned model-role overlays, not a user-facing SDK control seam",
+	"agent_session:restoreSessionModelRoleOverrideState":
+		"internal profile-activation rollback restoration for session-owned model-role overlays, not a user-facing SDK control seam",
 	"agent_session:getSessionModelProfileState":
 		"internal persisted session-profile snapshot for selector/restore gating, not a user-facing SDK control seam",
 	"agent_session:isSessionScopedModelProfileSelection":
