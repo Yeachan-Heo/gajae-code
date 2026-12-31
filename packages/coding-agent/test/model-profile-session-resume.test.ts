@@ -9,16 +9,20 @@ import {
 } from "@gajae-code/coding-agent/config/model-profile-activation";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
+import { ModelSelectorComponent } from "@gajae-code/coding-agent/modes/components/model-selector";
+import { setThemeInstance, theme } from "@gajae-code/coding-agent/modes/theme/theme";
 import { AgentRegistry } from "@gajae-code/coding-agent/registry/agent-registry";
 import { createAgentSession, createEmbeddedAgentSession } from "@gajae-code/coding-agent/sdk";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionAppendPersistenceError, SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import type { TUI } from "@gajae-code/tui";
 import { logger, TempDir } from "@gajae-code/utils";
 import { YAML } from "bun";
 import { applyStartupModelProfilesForRoot } from "../src/main";
 import { createSdkPreferenceControls, type SdkPreferenceControls } from "../src/sdk/preference-controls";
 import { ManagedCommittedMutationError } from "../src/session/internal/managed-session-storage";
+import { loadTestTheme } from "./helpers/test-theme";
 
 describe("session-owned model profile state", () => {
 	let tempDir: TempDir;
@@ -1267,6 +1271,169 @@ describe("session-owned model profile state", () => {
 			await later?.dispose();
 			await resumed?.dispose();
 			await laterSettings?.close();
+			await saved.session.dispose();
+			await saved.settings.close();
+			await settings.close();
+		}
+	});
+
+	it("keeps a committed session role clear when post-commit delegation sync rejects", async () => {
+		const saved = await createSavedSession("session-a");
+		const settings = isolatedSettings();
+		let resumed: AgentSession | undefined;
+		try {
+			resumed = await cold(settings, saved.file);
+			expect(resumed.getActiveModelProfile()).toBe("session-a");
+			expect(resumed.getAgentModelOverrides().executor).toBe("anthropic/claude-opus-5-6");
+			// Assign a profile task role, then select a distinct live SDK role value.
+			expect(
+				resumed.setSessionModelRoleAssignments(new Map([["executor", "anthropic/claude-sonnet-4-6" as const]])),
+			).toBe(true);
+			expect(settings.get("task.agentModelOverrides").executor).toBe("anthropic/claude-sonnet-4-6");
+			await resumed.setSessionAgentModelSelection("executor", resolveModel("claude-sonnet-4-5"));
+			expect(resumed.hasSessionAgentModelOverride("executor")).toBe(true);
+			// Clearing removes the override, appends state, then resets Settings to the preset role.
+			const sync = vi.spyOn(resumed, "syncEagerDelegation");
+			let calls = 0;
+			sync.mockImplementation(async () => {
+				calls++;
+				if (calls === 2) throw new Error("injected post-commit delegation sync failure");
+			});
+			try {
+				await expect(resumed.setSessionAgentModelSelection("executor", null)).rejects.toThrow(
+					"injected post-commit delegation sync failure",
+				);
+			} finally {
+				sync.mockRestore();
+			}
+			expect(calls).toBe(2);
+			expect(resumed.hasSessionAgentModelOverride("executor")).toBe(false);
+			expect(resumed.getSessionModelProfileState()?.roleOverrides.agentModelOverrides.executor).toBeUndefined();
+			expect(settings.get("task.agentModelOverrides").executor).toBe("anthropic/claude-opus-5-6");
+			expect(resumed.getAgentModelOverrides().executor).toBe("anthropic/claude-opus-5-6");
+		} finally {
+			await resumed?.dispose();
+			await saved.session.dispose();
+			await saved.settings.close();
+			await settings.close();
+		}
+	});
+
+	it("does not admit session role edits after a restored preset is activated globally and the global default reloads", async () => {
+		const saved = await createSavedSession("session-a");
+		const settings = isolatedSettings();
+		let resumed: AgentSession | undefined;
+		let later: AgentSession | undefined;
+		let laterSettings: Settings | undefined;
+		try {
+			resumed = await cold(settings, saved.file);
+			expect(resumed.getActiveModelProfile()).toBe("session-a");
+			expect(resumed.wasSessionProfileRestored()).toBe(true);
+			expect(resumed.isSessionScopedModelProfileSelection()).toBe(true);
+			await resumed.setDefaultModelProfileForControl("session-a", { persistDefault: true });
+			expect(resumed.getActiveModelProfile()).toBe("session-a");
+			expect(resumed.getSessionModelProfileState()?.sessionScoped).toBe(false);
+			// Hot-reload global settings so the configured default differs from P while P stays active.
+			settings.set("modelProfile.default", "session-b");
+			expect(resumed.getActiveModelProfile()).toBe("session-a");
+			expect(resumed.isSessionScopedModelProfileSelection()).toBe(false);
+			const controls = createSdkPreferenceControls(resumed);
+			try {
+				const applied = await controls.setRole({ role: "executor", modelId: "anthropic/claude-sonnet-4-6" });
+				expect(applied.applied).toBe(true);
+			} finally {
+				controls.dispose();
+			}
+			expect(resumed.getAgentModelOverrides().executor).toBe("anthropic/claude-sonnet-4-6");
+			expect(resumed.getSessionModelProfileState()?.sessionScoped).toBe(false);
+			expect(resumed.getSessionModelProfileState()?.roleOverrides.agentModelOverrides.executor).toBeUndefined();
+			const file = await saveFile(resumed);
+			await resumed.dispose();
+			resumed = undefined;
+			laterSettings = isolatedSettings();
+			laterSettings.set("modelProfile.default", "session-b");
+			later = await cold(laterSettings, file);
+			expect(later.getActiveModelProfile()).toBe("session-b");
+			expect(later.getAgentModelOverrides().executor).toBe("anthropic/claude-sonnet-4-5");
+			expect(later.getSessionModelProfileState()?.roleOverrides.agentModelOverrides.executor).toBeUndefined();
+		} finally {
+			await later?.dispose();
+			await resumed?.dispose();
+			await laterSettings?.close();
+			await saved.session.dispose();
+			await saved.settings.close();
+			await settings.close();
+		}
+	});
+
+	it("shows and edits a cold-resumed session task-role override instead of the shared Settings baseline", async () => {
+		const saved = await createSavedSession("session-a");
+		const savedControls = createSdkPreferenceControls(saved.session);
+		try {
+			const applied = await savedControls.setRole({
+				role: "executor",
+				modelId: "anthropic/claude-sonnet-4-6",
+			});
+			expect(applied.applied).toBe(true);
+			await saveFile(saved.session);
+			await saved.session.dispose();
+		} finally {
+			savedControls.dispose();
+		}
+		const settings = isolatedSettings();
+		settings.set("task.agentModelOverrides", { executor: "anthropic/claude-opus-5-6" });
+		const baselineGlobal = structuredClone(settings.getGlobal("task.agentModelOverrides"));
+		const restoredSelector = "anthropic/claude-sonnet-4-6";
+		const previousTheme = theme;
+		let resumed: AgentSession | undefined;
+		let selector: ModelSelectorComponent | undefined;
+		const commits: Array<{ role: string; chain: readonly string[]; expectedChain: readonly string[] }> = [];
+		try {
+			setThemeInstance(await loadTestTheme());
+			resumed = await cold(settings, saved.file);
+			expect(resumed.getActiveModelProfile()).toBe("session-a");
+			expect(resumed.getAgentModelOverrides().executor).toBe(restoredSelector);
+			expect(settings.get("task.agentModelOverrides").executor).not.toBe(restoredSelector);
+			selector = new ModelSelectorComponent(
+				{ requestRender() {}, requestLayoutRender() {} } as unknown as TUI,
+				resumed.model,
+				settings,
+				modelRegistry,
+				modelRegistry.getAvailable(resumed.credentialSessionId).map(model => ({ model })),
+				() => {},
+				() => {},
+				{
+					rolesFirst: true,
+					activeModelProfile: resumed.getActiveModelProfile(),
+					currentThinkingLevel: resumed.thinkingLevel,
+					getAgentModelOverrides: () => resumed!.getAgentModelOverrides(),
+					onProfileRoleChainCommit: async change => {
+						commits.push({ role: change.role, chain: change.chain, expectedChain: change.expectedChain });
+						if (!resumed!.isSessionScopedModelProfileSelection()) return false;
+						return resumed!.setSessionModelRoleAssignments(new Map([[change.role as "executor", change.chain]]));
+					},
+				},
+			);
+			for (let i = 0; i < 8; i++) await Bun.sleep(0);
+			const rendered = Bun.stripANSI(selector.render(140).join("\n"));
+			const executorRow = rendered.split("\n").find(line => line.includes("EXECUTOR"));
+			expect(executorRow).toContain(restoredSelector);
+			expect(executorRow).not.toContain("anthropic/claude-opus-5-6");
+			selector.handleInput("\x1b[B");
+			selector.handleInput("t");
+			await Bun.sleep(0);
+			expect(commits).toHaveLength(1);
+			expect(commits[0]!.expectedChain).toEqual([restoredSelector]);
+			expect(commits[0]!.chain[0]).toStartWith(`${restoredSelector}:`);
+			expect(resumed.getSessionModelProfileState()?.roleOverrides.agentModelOverrides.executor).toBe(
+				commits[0]!.chain[0],
+			);
+			expect(resumed.getAgentModelOverrides().executor).toBe(commits[0]!.chain[0]);
+			expect(settings.getGlobal("task.agentModelOverrides")).toEqual(baselineGlobal);
+		} finally {
+			selector?.dispose?.();
+			await resumed?.dispose();
+			setThemeInstance(previousTheme);
 			await saved.session.dispose();
 			await saved.settings.close();
 			await settings.close();

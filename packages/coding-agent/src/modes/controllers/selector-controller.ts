@@ -1784,6 +1784,7 @@ export class SelectorController {
 			configuredDefaultChain: activeModelProfile ? session.getConfiguredModelChain?.("default") : undefined,
 			sessionDefaultChain: defaultRoleView.savedChain.length > 0 ? defaultRoleView.savedChain : undefined,
 			defaultRoleView,
+			getAgentModelOverrides: () => session.getAgentModelOverrides?.(),
 		};
 	}
 

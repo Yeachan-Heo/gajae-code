@@ -4,9 +4,11 @@ import { getBundledModel, type Model } from "@gajae-code/ai";
 import { restoreConcurrentProfileOverrides } from "@gajae-code/coding-agent/config/model-profile-activation";
 import type { ModelProfileDefinition } from "@gajae-code/coding-agent/config/model-profiles";
 import type { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
+import type { ModelSelectorValue } from "@gajae-code/coding-agent/config/model-selector-value";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
 import {
 	type ModelRoleDefaultsChange,
+	type ModelRoleProfileChainChange,
 	ModelSelectorComponent,
 	type ModelSelectorSelection,
 } from "@gajae-code/coding-agent/modes/components/model-selector";
@@ -87,6 +89,8 @@ function createSelector(
 		/** When set, the catalog stays empty until this promise resolves. */
 		catalogGate?: Promise<void>;
 		onRoleDefaultsChanged?: (change: ModelRoleDefaultsChange) => void;
+		getAgentModelOverrides?: () => Readonly<Record<string, ModelSelectorValue>> | undefined;
+		onProfileRoleChainCommit?: (change: ModelRoleProfileChainChange) => boolean | Promise<boolean>;
 	} = {},
 ) {
 	const profiles = options.profiles ?? new Map<string, ModelProfileDefinition>();
@@ -134,6 +138,8 @@ function createSelector(
 			roleRate: options.roleRate,
 			configuredDefaultChain: options.configuredDefaultChain,
 			sessionDefaultChain: options.sessionDefaultChain,
+			getAgentModelOverrides: options.getAgentModelOverrides,
+			onProfileRoleChainCommit: options.onProfileRoleChainCommit,
 			onRoleDefaultsChanged: change => {
 				changes.push(change);
 				options.onRoleDefaultsChanged?.(change);
@@ -709,6 +715,43 @@ test("inline thinking edit under an active preset reads the preset override chai
 		}),
 	]);
 	expect(s.view()).not.toContain("No selectable effort");
+});
+
+test("active preset task role display and edit use the session-merged overrides", async () => {
+	const gpt5 = getBundledModel("openai", "gpt-5")!;
+	const settings = Settings.isolated({
+		modelRoles: { default: id(o3) },
+		"task.agentModelOverrides": { executor: id(gpt4o) },
+	});
+	settings.override("task.agentModelOverrides", { executor: `${id(gpt4o)}:low` });
+	const commits: ModelRoleProfileChainChange[] = [];
+	const s = createSelector(settings, [o3, gpt4o, gpt4oMini, gpt5], {
+		activeModelProfile: "deepseek",
+		getAgentModelOverrides: () => ({ executor: `${id(gpt5)}:low` }),
+		onProfileRoleChainCommit: change => {
+			commits.push(change);
+			return true;
+		},
+	});
+	await settle();
+	const executorRow = s
+		.view(140)
+		.split("\n")
+		.find(line => line.includes("EXECUTOR"));
+	expect(executorRow).toContain(id(gpt5));
+	expect(executorRow).not.toContain(id(gpt4o));
+
+	s.press(down, "t");
+	await settle();
+	expect(commits).toEqual([
+		expect.objectContaining({
+			role: "executor",
+			target: "task.agentModelOverrides",
+			chain: [`${id(gpt5)}:medium`],
+			expectedChain: [`${id(gpt5)}:low`],
+		}),
+	]);
+	expect(settings.get("task.agentModelOverrides").executor).toBe(`${id(gpt4o)}:low`);
 });
 
 test("cycle and compaction edits reject concurrent external settings updates", async () => {

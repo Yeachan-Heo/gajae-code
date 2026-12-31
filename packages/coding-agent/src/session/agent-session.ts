@@ -22684,34 +22684,51 @@ export class AgentSession {
 			else delete this.#sessionAgentModelSelections[role];
 			this.#restoredSessionAgentModelOverrides.delete(role);
 			const revision = ++this.#sessionAgentModelSelectionRevision;
+			const restorePreviousSelection = async (): Promise<void> => {
+				if (
+					this.sessionId !== sessionId ||
+					this.sessionManager !== manager ||
+					manager.getSessionFile() !== sessionFile ||
+					manager.getSessionId() !== managerId ||
+					manager.getSessionIdentityGeneration() !== identityGeneration ||
+					this.#sessionTransitionGeneration !== generation ||
+					this.#isDisposed
+				)
+					return;
+				this.restoreSessionAgentModelOverrides(previous, revision);
+				if (hadRestoredAgentOverride)
+					this.#restoredSessionAgentModelOverrides.set(role, previousRestoredAgentOverride!);
+				if (this.#sessionTransitionKind === undefined && !this.#handoffTransitionActive) {
+					await this.syncEagerDelegation();
+				}
+			};
 			try {
 				await this.syncEagerDelegation();
-				if (this.#persistSessionProfileAgentRoleSelection(role, model)) await this.syncEagerDelegation();
 			} catch (error) {
 				const settlement = this.#classifyProfileStateAppendFailure(error);
 				if (settlement === "indeterminate") {
 					if (!this.#isDisposed && !this.#sessionAdmissionClosed) this.#fenceSessionAdmissionForUncertainty();
 					throw error;
 				}
-				if (
-					settlement === "not_committed" &&
-					this.sessionId === sessionId &&
-					this.sessionManager === manager &&
-					manager.getSessionFile() === sessionFile &&
-					manager.getSessionId() === managerId &&
-					manager.getSessionIdentityGeneration() === identityGeneration &&
-					this.#sessionTransitionGeneration === generation &&
-					!this.#isDisposed
-				) {
-					this.restoreSessionAgentModelOverrides(previous, revision);
-					if (hadRestoredAgentOverride)
-						this.#restoredSessionAgentModelOverrides.set(role, previousRestoredAgentOverride!);
-					if (this.#sessionTransitionKind === undefined && !this.#handoffTransitionActive) {
-						await this.syncEagerDelegation();
-					}
-				}
+				if (settlement === "not_committed") await restorePreviousSelection();
 				throw error;
 			}
+			let syncAfterPersistence = false;
+			try {
+				syncAfterPersistence = this.#persistSessionProfileAgentRoleSelection(role, model);
+			} catch (error) {
+				const settlement = this.#classifyProfileStateAppendFailure(error);
+				if (settlement === "indeterminate") {
+					if (!this.#isDisposed && !this.#sessionAdmissionClosed) this.#fenceSessionAdmissionForUncertainty();
+					throw error;
+				}
+				if (settlement === "not_committed") await restorePreviousSelection();
+				throw error;
+			}
+			// A successful profile-state append commits the selection. A later delegation
+			// refresh failure must not undo the committed live selection; delegation stays
+			// dirty and retries on the next turn.
+			if (syncAfterPersistence) await this.syncEagerDelegation();
 		});
 	}
 
@@ -33160,6 +33177,9 @@ export class AgentSession {
 		}
 	}
 	recordActivatedModelProfile(profileName: string, sessionScoped = true): void {
+		// Recording a non-session-scoped activation supersedes a restored session profile:
+		// the persisted state must not advertise session ownership after a global activation.
+		if (!sessionScoped) this.#restoredPersistentSessionProfileName = undefined;
 		if (!this.sessionManager.isReadOnlySnapshot())
 			this.sessionManager.appendSessionModelProfileState(this.#sessionProfileState(profileName, sessionScoped));
 	}
@@ -33175,10 +33195,16 @@ export class AgentSession {
 	}
 	#bootstrapProfileState(): SessionModelProfileState | undefined {
 		const context = getSessionContextForInternalRead(this.sessionManager);
-		if (context.sessionModelProfileState) return structuredClone(context.sessionModelProfileState);
+		const sessionScoped = this.#sessionScopedProfileName() !== undefined;
+		if (context.sessionModelProfileState) {
+			const state = structuredClone(context.sessionModelProfileState);
+			// Session-owned role edits must persist the same ownership the predicate admitted.
+			if (sessionScoped && state.preset !== null && state.sessionScoped !== true) state.sessionScoped = true;
+			return state;
+		}
 		const chain = context.configuredModelChains.default;
 		const preset = chain?.origin === "profile-activation" ? chain.identity : this.getActiveModelProfile();
-		return preset ? this.#sessionProfileState(preset, this.#sessionScopedProfileName() !== undefined) : undefined;
+		return preset ? this.#sessionProfileState(preset, sessionScoped) : undefined;
 	}
 	#applyOverride(role: string, targetPath: RoleWritePath, value: ModelSelectorValue | null): void {
 		const modelRoles = targetPath === "modelRoles";
@@ -33226,7 +33252,8 @@ export class AgentSession {
 	} {
 		const existing = getSessionContextForInternalRead(this.sessionManager).sessionModelProfileState;
 		const state = this.#bootstrapProfileState();
-		let stateNeedsPersist = false;
+		let stateNeedsPersist =
+			state !== undefined && existing !== undefined && state.sessionScoped !== existing.sessionScoped;
 		let defaultAssignment: { normalized: readonly string[]; stored: ModelSelectorValue } | undefined;
 		const overrides: Array<{ role: string; targetPath: RoleWritePath; value: ModelSelectorValue }> = [];
 		for (const [targetId, value] of assignments) {
