@@ -39,6 +39,30 @@ export interface ManagedGcArtifactPlan {
 	} | null;
 }
 
+/**
+ * Reconcile a captured plan's Windows volume serial after same-volume continuity
+ * has been verified. Other identity fields stay strict, and a plan recorded for
+ * an unrelated device is left untouched so the fence still refuses it.
+ */
+export function rebindManagedGcArtifactPlanDevice(
+	plan: ManagedGcArtifactPlan | undefined,
+	oldDevice: bigint,
+	newDevice: bigint,
+	platform: NodeJS.Platform,
+): ManagedGcArtifactPlan | undefined {
+	if (!plan?.directory) return plan;
+	let persisted: bigint;
+	try {
+		persisted = canonicalPersistedDeviceId(BigInt(plan.directory.dev), platform);
+	} catch {
+		return plan;
+	}
+	if (persisted !== canonicalPersistedDeviceId(oldDevice, platform)) return plan;
+	const reboundDevice = canonicalPersistedDeviceId(newDevice, platform).toString();
+	if (plan.directory.dev === reboundDevice) return plan;
+	return { ...plan, directory: { ...plan.directory, dev: reboundDevice } };
+}
+
 export interface ManagedGcSessionRetirementReceipt extends ManagedGcSessionRetirementTarget {
 	/** Only new GC prepared records carry this. It never authorizes deletion of a detached tree. */
 	readonly artifactPlan?: ManagedGcArtifactPlan;
@@ -398,9 +422,15 @@ export function parseManagedGcRetirementReceipt(
 				throw new Error("task_artifact_owner_continuation_outcome_mismatch");
 		}
 	}
+	const artifactPlan = planned ? parseArtifactPlan(record.artifactPlan) : undefined;
+	const reboundArtifactPlan = planned
+		? reboundWindowsDev
+			? rebindManagedGcArtifactPlanDevice(artifactPlan, identity.dev, normalizedTargetIdentity.dev, platform)
+			: artifactPlan
+		: undefined;
 	return {
 		state: state as ManagedGcSessionRetirementState,
-		...(planned ? { artifactPlan: parseArtifactPlan(record.artifactPlan) } : {}),
+		...(planned ? { artifactPlan: reboundArtifactPlan } : {}),
 		transcriptPath: target.transcriptPath,
 		sessionId: target.sessionId,
 		cwd: target.cwd,

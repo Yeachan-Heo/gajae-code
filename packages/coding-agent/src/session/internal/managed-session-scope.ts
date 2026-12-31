@@ -138,6 +138,7 @@ import {
 	managedGcRetirementIdentityRecord,
 	managedGcRetirementIdentityValue,
 	parseManagedGcRetirementReceipt,
+	rebindManagedGcArtifactPlanDevice,
 	sameIdentity,
 } from "./managed-gc-retirement-codec";
 import {
@@ -2932,8 +2933,15 @@ function rebindWindowsRetirementTarget(
 			throw new Error("task_artifact_owner_continuation_evidence_mismatch");
 		}
 		if (!util.isDeepStrictEqual(target.taskArtifactOwnerLocator, persistedEvidence.locator)) return target;
+		const artifactPlan = rebindManagedGcArtifactPlanDevice(
+			target.artifactPlan,
+			persistedDevice,
+			liveDevice,
+			platform,
+		);
 		return {
 			...target,
+			...(artifactPlan === undefined ? {} : { artifactPlan }),
 			transcriptIdentity: { ...target.transcriptIdentity, dev: liveDevice },
 			taskArtifactOwnerLocator: evidence.locator,
 			taskArtifactOwnerDeletionEvidence: evidence,
@@ -2979,8 +2987,13 @@ function rebindWindowsRetirementTarget(
 					throw new Error("task_artifact_owner_continuation_evidence_mismatch");
 				}
 			}
+			const artifactPlan =
+				persistedDevice === liveDevice
+					? target.artifactPlan
+					: rebindManagedGcArtifactPlanDevice(target.artifactPlan, persistedDevice, liveDevice, platform);
 			return {
 				...target,
+				...(artifactPlan === undefined ? {} : { artifactPlan }),
 				transcriptIdentity: normalizedTarget.transcriptIdentity,
 				taskArtifactOwnerLocator: evidence.locator,
 				taskArtifactOwnerDeletionEvidence: evidence,
@@ -3023,8 +3036,13 @@ function rebindWindowsRetirementTarget(
 		)
 	)
 		throw new Error("task_artifact_owner_continuation_transcript_replaced");
+	const artifactPlan =
+		persistedDevice === liveDevice
+			? target.artifactPlan
+			: rebindManagedGcArtifactPlanDevice(target.artifactPlan, persistedDevice, liveDevice, platform);
 	return {
 		...target,
+		...(artifactPlan === undefined ? {} : { artifactPlan }),
 		transcriptIdentity: live.transcriptIdentity,
 		taskArtifactOwnerLocator: evidence.locator,
 		taskArtifactOwnerDeletionEvidence: evidence,

@@ -259,6 +259,74 @@ async function publishPrepared(fixture: Fixture, version: 1 | 2 = 1) {
 	return { target, context, evidence, receipt };
 }
 
+function windowsVolumeDirectoryResolver(volumeGuid: string) {
+	return (pathname: string) => {
+		const stat = fs.lstatSync(pathname, { bigint: true });
+		return {
+			ok: true as const,
+			platform: "win32" as const,
+			canonicalPath: `${volumeGuid}\\${path.basename(pathname)}`,
+			dev: stat.dev.toString(),
+			ino: stat.ino.toString(),
+		};
+	};
+}
+
+async function stageV2WindowsSerialRebind(fixture: Fixture, volumeGuid: string) {
+	const artifactPath = fixture.transcriptPath.slice(0, -".jsonl".length);
+	fs.mkdirSync(artifactPath, { mode: 0o700 });
+	await Bun.write(path.join(artifactPath, "3.bash.log"), "prepared v2 rebind artifact", { mode: 0o600 });
+	const manifestPath = path.join(fixture.ownerPath, OWNER_MANIFEST);
+	const manifest = JSON.parse(await Bun.file(manifestPath).text()) as Record<string, unknown>;
+	await Bun.write(manifestPath, JSON.stringify({ ...manifest, directoryVolumeGuid: volumeGuid }), { mode: 0o600 });
+	const persisted = await publishPrepared(fixture, 2);
+	const plan = persisted.receipt.artifactPlan?.directory;
+	if (!plan) throw new Error("v2_artifact_plan_missing");
+	const currentDev = BigInt(plan.dev);
+	if (BigInt(fixture.locator.directoryDev) !== currentDev)
+		throw new Error("fixture_owner_and_artifact_devices_differ");
+	const oldDev = (currentDev + 1n) & 0xffffffffn;
+	if (oldDev === currentDev) throw new Error("fixture_old_serial_unchanged");
+	const header = JSON.parse((await Bun.file(fixture.transcriptPath).text()).split("\n")[0]!);
+	header.taskArtifactOwner = { ...header.taskArtifactOwner, directoryDev: oldDev.toString() };
+	const bytes = Buffer.from(`${JSON.stringify(header)}\n`);
+	await Bun.write(fixture.transcriptPath, bytes, { mode: 0o600 });
+	const transcriptStat = fs.lstatSync(fixture.transcriptPath, { bigint: true });
+	const preparedRecord = journalRecords(fixture.scope.directoryPath).find(
+		entry => entry.record.state === "prepared" && entry.record.transcriptPath === fixture.transcriptPath,
+	);
+	if (!preparedRecord) throw new Error("prepared_record_missing");
+	const oldEvidence = rebindTaskArtifactOwnerDeletionEvidence(
+		persisted.receipt.taskArtifactOwnerDeletionEvidence,
+		currentDev,
+		oldDev,
+		"win32",
+		volumeGuid,
+	);
+	const rawPlan = preparedRecord.record.artifactPlan as {
+		quarantineName: string;
+		directory: Record<string, string>;
+	};
+	await Bun.write(
+		preparedRecord.path,
+		`${JSON.stringify({
+			...preparedRecord.record,
+			transcriptIdentity: {
+				...(preparedRecord.record.transcriptIdentity as Record<string, unknown>),
+				dev: oldDev.toString(),
+				ino: transcriptStat.ino.toString(),
+				size: Number(transcriptStat.size),
+				mtimeNs: transcriptStat.mtimeNs.toString(),
+				sha256: crypto.createHash("sha256").update(bytes).digest("hex"),
+			},
+			taskArtifactOwnerDeletionEvidence: oldEvidence,
+			artifactPlan: { ...rawPlan, directory: { ...rawPlan.directory, dev: oldDev.toString() } },
+		})}\n`,
+		{ mode: 0o600 },
+	);
+	return { artifactPath, persisted, currentDev, oldDev, preparedRecordPath: preparedRecord.path };
+}
+
 async function runArtifactPhase(fixture: Fixture) {
 	const prepared = await publishPrepared(fixture);
 	const directory = path.dirname(fixture.transcriptPath);
@@ -1331,6 +1399,192 @@ describe("owner-aware disk session retirement", () => {
 		expect(receipt?.taskArtifactOwnerLocator.directoryDev).toBe(
 			persisted.receipt.taskArtifactOwnerLocator.directoryDev,
 		);
+	});
+
+	it("advances a v2 prepared retirement after a verified Windows volume serial rebind", async () => {
+		const volumeGuid = "\\\\?\\volume{11111111-2222-3333-4444-555555555555}";
+		const resolveDirectoryIdentity = windowsVolumeDirectoryResolver(volumeGuid);
+		ManagedSessionScopeTestHooks.platform = "win32";
+		ManagedSessionScopeTestHooks.resolveDirectoryIdentity = resolveDirectoryIdentity;
+		TaskArtifactOwnerAccessTestHooks.platform = "win32";
+		TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = resolveDirectoryIdentity;
+		const fixture = makeFixture();
+		const staged = await stageV2WindowsSerialRebind(fixture, volumeGuid);
+		// Model the completed Windows native removal even on POSIX hosts that retain the scrubbed namespace.
+		const remove = native.exactRemoveDirectoryTree;
+		const complete = vi.spyOn(native, "exactRemoveDirectoryTree").mockImplementation((pathname, tree, options) => {
+			if (!pathname.startsWith(fixture.root)) return remove(pathname, tree, options);
+			fs.rmSync(pathname, { recursive: true, force: true });
+			return { ok: true };
+		});
+		try {
+			const outcome = await retireSessionTranscript(
+				new FileSessionStorage(),
+				fixture.sessionsRoot,
+				fixture.transcriptPath,
+				new LegacyArtifactGcFence(),
+				{ managedScope: fixture.scope },
+			);
+			if (outcome.kind === "kept" || outcome.kind === "effect_unknown")
+				throw new Error(`v2 serial rebind retirement was refused: ${outcome.reason}`);
+			expect(outcome.kind).toBe("retired");
+			const receipt = await readManagedGcSessionRetirementReceipt(fixture.scope, fixture.transcriptPath);
+			expect(receipt?.artifactsRemoved).toBe(true);
+			expect(receipt?.state).toBe("owner_retired");
+			expect(receipt?.artifactPlan).toBeUndefined();
+			expect(fs.existsSync(staged.artifactPath)).toBe(false);
+		} finally {
+			complete.mockRestore();
+		}
+	});
+
+	it("refuses a v2 prepared serial rebind when the recorded evidence names another volume", async () => {
+		const volumeGuid = "\\\\?\\volume{11111111-2222-3333-4444-555555555555}";
+		const resolveDirectoryIdentity = windowsVolumeDirectoryResolver(volumeGuid);
+		ManagedSessionScopeTestHooks.platform = "win32";
+		ManagedSessionScopeTestHooks.resolveDirectoryIdentity = resolveDirectoryIdentity;
+		TaskArtifactOwnerAccessTestHooks.platform = "win32";
+		TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = resolveDirectoryIdentity;
+		const fixture = makeFixture();
+		const staged = await stageV2WindowsSerialRebind(fixture, volumeGuid);
+		const record = JSON.parse(await Bun.file(staged.preparedRecordPath).text());
+		const evidence = record.taskArtifactOwnerDeletionEvidence as Record<string, unknown>;
+		await Bun.write(
+			staged.preparedRecordPath,
+			`${JSON.stringify({
+				...record,
+				taskArtifactOwnerDeletionEvidence: {
+					...evidence,
+					volumeGuid: "\\\\?\\volume{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}",
+				},
+			})}\n`,
+			{ mode: 0o600 },
+		);
+		const outcome = await retireSessionTranscript(
+			new FileSessionStorage(),
+			fixture.sessionsRoot,
+			fixture.transcriptPath,
+			new LegacyArtifactGcFence(),
+			{ managedScope: fixture.scope },
+		);
+		expect(outcome.kind).toBe("kept");
+		if (outcome.kind === "kept") expect(outcome.reason).toContain("evidence_mismatch");
+		expect(fs.existsSync(fixture.transcriptPath)).toBe(true);
+		expect(fs.existsSync(staged.artifactPath)).toBe(true);
+	});
+
+	it.each([
+		"replaced directory",
+		"changed inode",
+	] as const)("refuses a v2 prepared serial rebind with a %s", async mode => {
+		const volumeGuid = "\\\\?\\volume{11111111-2222-3333-4444-555555555555}";
+		const resolveDirectoryIdentity = windowsVolumeDirectoryResolver(volumeGuid);
+		ManagedSessionScopeTestHooks.platform = "win32";
+		ManagedSessionScopeTestHooks.resolveDirectoryIdentity = resolveDirectoryIdentity;
+		TaskArtifactOwnerAccessTestHooks.platform = "win32";
+		TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = resolveDirectoryIdentity;
+		const fixture = makeFixture();
+		const staged = await stageV2WindowsSerialRebind(fixture, volumeGuid);
+		if (mode === "replaced directory") {
+			fs.rmSync(staged.artifactPath, { recursive: true, force: true });
+			fs.mkdirSync(staged.artifactPath, { mode: 0o700 });
+			await Bun.write(path.join(staged.artifactPath, "3.bash.log"), "replaced artifact directory", { mode: 0o600 });
+		} else {
+			const record = JSON.parse(await Bun.file(staged.preparedRecordPath).text());
+			const plan = record.artifactPlan as {
+				quarantineName: string;
+				directory: Record<string, string>;
+			};
+			await Bun.write(
+				staged.preparedRecordPath,
+				`${JSON.stringify({
+					...record,
+					artifactPlan: {
+						...plan,
+						directory: {
+							...plan.directory,
+							ino: (BigInt(plan.directory.ino) + 1n).toString(),
+						},
+					},
+				})}\n`,
+				{ mode: 0o600 },
+			);
+		}
+		const outcome = await retireSessionTranscript(
+			new FileSessionStorage(),
+			fixture.sessionsRoot,
+			fixture.transcriptPath,
+			new LegacyArtifactGcFence(),
+			{ managedScope: fixture.scope },
+		);
+		expect(outcome.kind).toBe("effect_unknown");
+		if (outcome.kind === "effect_unknown") expect(outcome.reason).toContain("artifact_directory_changed");
+		expect(fs.existsSync(fixture.transcriptPath)).toBe(true);
+		expect(fs.existsSync(staged.artifactPath)).toBe(true);
+	});
+
+	it("replays a v2 prepared serial rebind after a crash before the artifact phase", async () => {
+		const volumeGuid = "\\\\?\\volume{11111111-2222-3333-4444-555555555555}";
+		const resolveDirectoryIdentity = windowsVolumeDirectoryResolver(volumeGuid);
+		ManagedSessionScopeTestHooks.platform = "win32";
+		ManagedSessionScopeTestHooks.resolveDirectoryIdentity = resolveDirectoryIdentity;
+		TaskArtifactOwnerAccessTestHooks.platform = "win32";
+		TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = resolveDirectoryIdentity;
+		const fixture = makeFixture();
+		const staged = await stageV2WindowsSerialRebind(fixture, volumeGuid);
+		const remove = native.exactRemoveDirectoryTree;
+		const complete = vi.spyOn(native, "exactRemoveDirectoryTree").mockImplementation((pathname, tree, options) => {
+			if (!pathname.startsWith(fixture.root)) return remove(pathname, tree, options);
+			fs.rmSync(pathname, { recursive: true, force: true });
+			return { ok: true };
+		});
+		const originalDelete = FileSessionStorage.prototype.deleteSessionVerified;
+		let attempts = 0;
+		const crash = vi.spyOn(FileSessionStorage.prototype, "deleteSessionVerified").mockImplementation(async function (
+			this: FileSessionStorage,
+			target,
+			inspectProtocol,
+			verifyAuthority,
+			isScrubbed,
+		) {
+			attempts++;
+			if (attempts === 1) throw new Error("injected crash after prepared v2 rebind");
+			return originalDelete.call(this, target, inspectProtocol, verifyAuthority, isScrubbed);
+		});
+		try {
+			const first = await retireSessionTranscript(
+				new FileSessionStorage(),
+				fixture.sessionsRoot,
+				fixture.transcriptPath,
+				new LegacyArtifactGcFence(),
+				{ managedScope: fixture.scope },
+			);
+			expect(attempts).toBe(1);
+			expect(first.kind).toBe("kept");
+			if (first.kind === "kept") expect(first.reason).toContain("injected crash after prepared v2 rebind");
+			const raw = JSON.parse(await Bun.file(staged.preparedRecordPath).text());
+			expect(raw.state).toBe("prepared");
+			expect(raw.artifactPlan.directory.dev).toBe(staged.oldDev.toString());
+			expect(fs.existsSync(staged.artifactPath)).toBe(true);
+			const second = await retireSessionTranscript(
+				new FileSessionStorage(),
+				fixture.sessionsRoot,
+				fixture.transcriptPath,
+				new LegacyArtifactGcFence(),
+				{ managedScope: fixture.scope },
+			);
+			expect(attempts).toBeGreaterThanOrEqual(2);
+			if (second.kind === "kept" || second.kind === "effect_unknown")
+				throw new Error(`v2 serial rebind replay was refused: ${second.reason}`);
+			expect(second.kind).toBe("retired");
+			const receipt = await readManagedGcSessionRetirementReceipt(fixture.scope, fixture.transcriptPath);
+			expect(receipt?.artifactsRemoved).toBe(true);
+			expect(receipt?.state).toBe("owner_retired");
+			expect(fs.existsSync(staged.artifactPath)).toBe(false);
+		} finally {
+			crash.mockRestore();
+			complete.mockRestore();
+		}
 	});
 
 	for (const phase of ["prepared", "artifacts_removed"] as const) {
