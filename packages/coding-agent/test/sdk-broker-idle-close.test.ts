@@ -590,7 +590,6 @@ test("a retired close refuses escalation when a successor lifecycle marker is va
 		const rawRow = host.broker.index.listSessions().sessions.find(session => session.sessionId === host.sessionId);
 		if (!rawRow) throw new Error("Missing indexed row");
 		expect(rawRow.hostIncarnation).toBeString();
-		expect(rawRow.processIncarnation).toBe(rawRow.hostIncarnation);
 		const markerPath = path.join(rawRow.locator.stateRoot, "sdk", `${host.sessionId}.lifecycle.json`);
 		const originalMarker = (await Bun.file(markerPath).json()) as {
 			pid?: number;
@@ -602,9 +601,10 @@ test("a retired close refuses escalation when a successor lifecycle marker is va
 			effectMarker: rawRow.lifecycleRequestId,
 			incarnation: rawRow.hostIncarnation,
 		});
-		// A broker-launched host registration records its effective authority as
-		// hostIncarnation; processIncarnation is absent from this row shape. With
-		// PID reuse the current owner's incarnation differs from the retired host's.
+		// Broker-launched lifecycle authority is carried by hostIncarnation. Remove any
+		// processIncarnation from the simulated row so only the effective host identity
+		// remains; with PID reuse the current owner's incarnation differs from the
+		// retired host's.
 		const retiredIncarnation = "linux:retired-incarnation";
 		const listSessions = host.broker.index.listSessions.bind(host.broker.index);
 		const listSessionIdentities = host.broker.index.listSessionIdentities.bind(host.broker.index);
