@@ -126,16 +126,13 @@ test("rejected beforePublish keeps a staging directory replaced at its path", as
 test("a populated tree swapped in before staging ownership is captured is never deleted", async () => {
 	const { cwd, file } = await transcript();
 	const destination = path.join(cwd, "missing-session");
+	const staging = await fs.mkdtemp(path.join(cwd, ".missing-session.fork-staging-"));
+	cleanups.push(() => fs.rm(staging, { recursive: true, force: true }));
+	await fs.mkdir(path.join(staging, "nested"), { recursive: true });
 	const mkdtempSync = nodeFs.mkdtempSync;
-	let staging: string | undefined;
 	const swap = vi.spyOn(nodeFs, "mkdtempSync").mockImplementation(((prefix: string) => {
-		const created = mkdtempSync(prefix);
-		if (prefix.includes(".missing-session.fork-staging-")) {
-			staging = created;
-			nodeFs.renameSync(created, `${created}.displaced`);
-			nodeFs.mkdirSync(path.join(created, "nested"), { recursive: true });
-		}
-		return created;
+		if (prefix.includes(".missing-session.fork-staging-")) return staging;
+		return mkdtempSync(prefix);
 	}) as typeof nodeFs.mkdtempSync);
 	let published = false;
 	try {
@@ -152,7 +149,6 @@ test("a populated tree swapped in before staging ownership is captured is never 
 	} finally {
 		swap.mockRestore();
 	}
-	if (!staging) throw new Error("Missing private staging directory");
 	expect(published).toBe(false);
 	expect(await fs.readdir(staging)).toEqual(["nested"]);
 	expect(await fs.readdir(cwd)).not.toContain("missing-session");
