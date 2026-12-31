@@ -6,7 +6,8 @@ import {
 	logger,
 	structuredCloneJSON,
 } from "@gajae-code/utils";
-import OpenAI, { APIConnectionTimeoutError } from "openai";
+import type OpenAI from "openai";
+import { APIConnectionTimeoutError } from "openai";
 import type {
 	Tool as OpenAITool,
 	ResponseCreateParamsStreaming,
@@ -110,6 +111,7 @@ import {
 	splitBaseUrlQuery,
 } from "./openai-base-url";
 import { wrapOpenAIFetchForBoundedRateLimits } from "./openai-bounded-rate-limits";
+import { createOpenAIProviderClient } from "./openai-provider-client";
 import {
 	applyOpenAIRequestTransformBody,
 	applyOpenAIRequestTransformHeaders,
@@ -737,7 +739,7 @@ function createClient(
 		persistentReasoning,
 	);
 	return {
-		client: new OpenAI({
+		client: createOpenAIProviderClient(model.provider, {
 			apiKey,
 			baseURL: clientBaseUrl,
 			dangerouslyAllowBrowser: true,
