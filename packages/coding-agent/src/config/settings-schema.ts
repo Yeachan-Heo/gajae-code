@@ -3023,7 +3023,7 @@ export const SETTINGS_SCHEMA = {
 			tab: "tools",
 			label: "Spotlight exact log read preview",
 			description:
-				"When Spotlight is enabled, a plain bare read of a .log file may collapse runs of 8+ identical or line-numbered lines into an exact reversible preview (limited to 512 KiB, 10,000 lines and 120 records). The preview is used only after it decodes back byte-for-byte shorter than today's read output; explicit line ranges and :raw reads are unchanged. Separate switch for ON-only ablation. Off means no log preview even when Spotlight is enabled.",
+				"When Spotlight is enabled, a plain bare read of a .log file may collapse runs of 8+ identical or line-numbered lines into an exact reversible preview (limited to 512 KiB, 10,000 lines and 120 records). The preview is used only after it decodes back byte-for-byte shorter than today's read output; explicit line ranges and :raw reads are unchanged. Separate switch for ON-only ablation. Off disables only the exact preview; the experimental lossy preview remains controlled separately by spotlight.preview.lossy.",
 		},
 	},
 	"spotlight.preview.lossy": {

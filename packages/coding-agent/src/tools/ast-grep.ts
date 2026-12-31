@@ -16,7 +16,7 @@ import { createFileRecorder, formatResultPath } from "./file-recorder";
 import { formatGroupedFiles } from "./grouped-file-output";
 import { renderGroupedFileTree } from "./grouped-file-tree";
 import { formatMatchLine } from "./match-line-format";
-import type { OutputMeta } from "./output-meta";
+import { formatFullOutputReference, type OutputMeta } from "./output-meta";
 import { getActiveWorkspaceConfinement, resolveToolSearchScope } from "./path-utils";
 import {
 	appendParseErrorsBulletList,
@@ -420,14 +420,17 @@ export const astGrepToolRenderer = {
 			return new Text(lines.join("\n"), 0, 0);
 		}
 
+		const truncation = details?.meta?.truncation;
+		const truncated = Boolean(truncation);
 		const summaryParts = [formatCount("match", matchCount), formatCount("file", fileCount)];
 		const meta = [...summaryParts];
 		if (details?.scopePath) meta.push(`in ${details.scopePath}`);
 		meta.push(`searched ${filesSearched}`);
 		if (limitReached) meta.push(uiTheme.fg("warning", "limit reached"));
+		if (truncated) meta.push(uiTheme.fg("warning", "truncated"));
 		const description = args?.pat;
 		const header = renderStatusLine(
-			{ icon: limitReached ? "warning" : "success", title: "AST Grep", description, meta },
+			{ icon: limitReached || truncated ? "warning" : "success", title: "AST Grep", description, meta },
 			uiTheme,
 		);
 
@@ -440,6 +443,11 @@ export const astGrepToolRenderer = {
 		const extraLines: string[] = [];
 		if (limitReached) {
 			extraLines.push(uiTheme.fg("warning", "limit reached; narrow paths or increase limit"));
+		}
+		if (truncation) {
+			const reasons = [truncation.truncatedBy === "lines" ? "line limit" : "size limit"];
+			if (truncation.artifactId) reasons.push(formatFullOutputReference(truncation.artifactId));
+			extraLines.push(uiTheme.fg("warning", `truncated: ${reasons.join(", ")}`));
 		}
 		if (details?.parseErrors?.length) {
 			extraLines.push(

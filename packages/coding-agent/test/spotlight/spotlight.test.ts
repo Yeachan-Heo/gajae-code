@@ -668,6 +668,9 @@ describe("Spotlight line shaping", () => {
 			if (i === 400) return "GET /b status=302 padding padding padding";
 			if (i === 500) return "GET /c status=404 padding padding padding";
 			if (i === 600) return "GET /d status=500 padding padding padding";
+			if (i === 550) return '192.0.2.1 - - [10/Oct/2025:13:55:36 +0000] "GET /missing HTTP/1.1" 404 153';
+			if (i === 560) return "HTTP/1.1 503 Service Unavailable padding padding";
+			if (i === 570) return '192.0.2.1 - - [10/Oct/2025:13:55:36 +0000] "GET /ok HTTP/1.1" 200 100';
 			if (i === 800) return "needle target row 800 padding padding padding";
 			return `row ${i} padding padding padding padding padding`;
 		});
@@ -685,11 +688,14 @@ describe("Spotlight line shaping", () => {
 			"worker finished status=0",
 			"GET /c status=404",
 			"GET /d status=500",
+			'GET /missing HTTP/1.1" 404 153',
+			"HTTP/1.1 503 Service Unavailable",
 		]) {
 			expect(result!.text).toContain(kept);
 		}
 		expect(result!.text).not.toContain("GET /a status=200");
 		expect(result!.text).not.toContain("GET /b status=302");
+		expect(result!.text).not.toContain('GET /ok HTTP/1.1" 200 100');
 		expect(result!.meta.keptLines).toBeLessThan(lines.length);
 	});
 

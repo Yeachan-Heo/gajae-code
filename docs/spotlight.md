@@ -247,8 +247,9 @@ of omitted error/failure lines. When Bash output was already truncated today,
 a line visible in today's baseline whose digit/hex/UUID-normalized template
 occurs at most three times in an output dominated by a repeated template (at
 least eight occurrences) is treated as an exceptional line and kept ahead of
-ranked rows; the optional 2nd/3rd head and tail lines can be released to make
-room for it. This keeps one-off kernel, application, or access-log events from
+ranked rows; optional 2nd/3rd head and tail lines (never protected exit, status,
+or error lines) can be released to make room for it. This keeps one-off kernel,
+application, or access-log events from
 being silently dropped when their wording has weak lexical overlap with the
 query, without protecting ordinary non-repetitive output. For search results,
 file/directory headings and limit/skip/parse-issue summary lines (including
@@ -267,8 +268,9 @@ content line remains (and orphaned headings are removed with their last content
 line), and only pagination/skip/parse-issue notices are forced ahead of ranked
 content, so headings cannot crowd out the best-ranked match under a tight budget
 or longer artifact id.
-HTTP 2xx/3xx status lines in Bash are shaped like ordinary lines, while process
-exit phrases and exit/status codes (negative, <200, 4xx/5xx) remain protected.
+HTTP 2xx/3xx response lines in Bash are shaped like ordinary lines, while process
+exit phrases, exit/status codes (negative, <200, 4xx/5xx), and common HTTP
+status-line/access-log 4xx/5xx forms remain protected.
 Enumerative requests such as counting lines, listing every match, or asking how
 many are skipped as a whole without scoring (over-skipping safely keeps today's
 output), so all-match answers are not shaped. A bare noun such as a metric's

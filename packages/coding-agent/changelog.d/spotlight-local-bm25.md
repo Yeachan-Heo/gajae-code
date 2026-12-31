@@ -21,5 +21,6 @@
 - Deferred and already-loaded `bash`, `search`, `find`, and `ast_grep` tool schemas now expose `searchTerms` consistently while Spotlight is enabled without changing disabled schemas, and local BM25 refuses results above its 10,000-candidate bound to keep today's output.
 - Grouped search headings now follow their selected content lines instead of crowding out the best-ranked match, and enumerative/list-all requests skip Spotlight shaping entirely.
 - Malformed `spotlight.decision.*` values, non-finite `spotlight.minBytes`, and invalid log-preview/redaction states fail closed with accurate local metadata; ACP client-terminal Bash shares exhaustive count/list projection, pageable Bash projections preserve original totals and inline notice budgets, and the opt-in decision fallback prioritizes query-matching lines inside a selected block.
+- Bash exhaustive projections are no longer re-spilled by the generic output wrapper, clear stale baseline artifact-failure metadata, preserve original display content and head-page truncation metadata in Search/AST results, prune orphaned nested headings to a fixpoint while keeping protected frame headings, protect real HTTP 4xx/5xx status lines, and keep transient admission redaction failures classified as `redaction-failed`.
 
 by [@snowykr](https://github.com/snowykr),

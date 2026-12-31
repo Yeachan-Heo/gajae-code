@@ -1361,8 +1361,9 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			tokensAfter: rawFinalSpotlightDecision.tokensAfter ?? fallbackTokens,
 		};
 		const saveNotice = minimizedSaveResult ? minimizedSaveNotice(minimizedSaveResult, summary) : undefined;
-		const artifactFailureDiagnostic =
-			minimizedSaveResult?.status === "failed"
+		const artifactFailureDiagnostic = spotlightProjection
+			? undefined
+			: minimizedSaveResult?.status === "failed"
 				? (summary.artifactFailureDiagnostic ?? failedArtifactSaveDiagnostic(minimizedSaveResult.diagnostic))
 				: summary.artifactFailureDiagnostic;
 		const cleanProjectionSummary = spotlightProjection

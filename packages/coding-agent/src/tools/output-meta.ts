@@ -1100,6 +1100,18 @@ function artifactCapabilityForContext(context: AgentToolContext | undefined) {
 	return sessionArtifactCapability(context?.sessionManager);
 }
 
+function hasSpotlightExhaustiveProjection(details: unknown): boolean {
+	const meta = (details as { meta?: OutputMeta } | undefined)?.meta;
+	return meta?.spotlight?.stage === "exhaustive" && meta.spotlight.outcome === "projected";
+}
+
+function countTextLines(text: string): number {
+	if (text.length === 0) return 0;
+	let newlines = 0;
+	for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) newlines++;
+	return newlines + (text.endsWith("\n") ? 0 : 1);
+}
+
 async function spillLargeResultToArtifact(
 	result: AgentToolResult,
 	toolName: string,
@@ -1110,6 +1122,7 @@ async function spillLargeResultToArtifact(
 		return result;
 	}
 	if ((result.details as { meta?: OutputMeta } | undefined)?.meta?.shaping) return result;
+	if (hasSpotlightExhaustiveProjection(result.details)) return result;
 
 	const artifactCapability = artifactCapabilityForContext(context);
 	if (!artifactCapability) return result;
@@ -1265,6 +1278,7 @@ async function enforceInlineResultBackstop(
 	const { maxInlineBytes } = getSpillConfig(context?.settings);
 	if (maxInlineBytes <= 0) return result;
 	if ((result.details as { meta?: OutputMeta } | undefined)?.meta?.shaping) return result;
+	if (hasSpotlightExhaustiveProjection(result.details)) return result;
 
 	const textParts: string[] = [];
 	for (const block of result.content) {
@@ -1730,7 +1744,26 @@ async function shapeSearchResultWithSpotlight(args: {
 				},
 				...(projection.artifactId === undefined ? {} : { artifactId: projection.artifactId }),
 			});
-			const newMeta: OutputMeta = { ...restMeta, spotlight: decision };
+			const projectionLines = countTextLines(projection.text);
+			const projectionBytes = Buffer.byteLength(projection.text, "utf-8");
+			const pageableTruncation = projection.pageable
+				? {
+						direction: "head" as const,
+						noticeOwner: "body" as const,
+						truncatedBy: "lines" as const,
+						totalLines: countTextLines(sourceText),
+						totalBytes: sourceBytes,
+						outputLines: projectionLines,
+						outputBytes: projectionBytes,
+						shownRange: { start: 1, end: projectionLines },
+						...(projection.artifactId === undefined ? {} : { artifactId: projection.artifactId }),
+					}
+				: undefined;
+			const newMeta: OutputMeta = {
+				...restMeta,
+				...(pageableTruncation === undefined ? {} : { truncation: pageableTruncation }),
+				spotlight: decision,
+			};
 			const newContent = result.content.map(block =>
 				block.type === "text" ? { ...block, text: projection.text } : block,
 			);
@@ -1741,9 +1774,6 @@ async function shapeSearchResultWithSpotlight(args: {
 					details: {
 						...(result.details ?? {}),
 						meta: newMeta,
-						...(typeof (result.details as { displayContent?: unknown } | undefined)?.displayContent === "string"
-							? { displayContent: projection.text }
-							: {}),
 					},
 				},
 				decision,

@@ -14,7 +14,7 @@ import {
 } from "../../src/spotlight/config";
 import { buildExhaustiveProjection } from "../../src/spotlight/exhaustive";
 import { isEnumerativeRequest, isExhaustiveRequest } from "../../src/spotlight/intent";
-import { shapeSpotlightResultDetailed } from "../../src/spotlight/shape";
+import { shapeSpotlightResult, shapeSpotlightResultDetailed } from "../../src/spotlight/shape";
 import type { SpotlightCallContext, SpotlightScorer } from "../../src/spotlight/types";
 import { wrapToolWithMetaNotice } from "../../src/tools/output-meta";
 
@@ -718,6 +718,281 @@ describe("exhaustive request projection", () => {
 				oneShot: true,
 			});
 			expect(result.spotlight).toMatchObject({ stage: "exhaustive", outcome: "projected" });
+		} finally {
+			await settings.close();
+		}
+	});
+
+	test("successful Bash exhaustive projection clears stale baseline artifact failure metadata", async () => {
+		const cwd = await tempDir();
+		const lines = Array.from({ length: 400 }, (_, i) =>
+			i % 3 === 0 ? `${i + 1} EVENT_APPLY ordinal=${i / 3 + 1} status=ok` : `${i + 1} INFO heartbeat ok`,
+		);
+		await fs.writeFile(path.join(cwd, "events.log"), `${lines.join("\n")}\n`);
+		const settings = Settings.isolated({ "spotlight.enabled": true, "tools.bashOutputTailBytes": 1 });
+		try {
+			const result = await executeBash("grep EVENT_APPLY events.log", {
+				cwd,
+				timeout: 5_000,
+				settings,
+				spotlightContext: context({
+					task: "List every EVENT_APPLY line and report the exact count.",
+					recentTask: "List every EVENT_APPLY line and report the exact count.",
+				}),
+				artifactPublisher: async () => ({ status: "failed", diagnostic: "disk full" }),
+				oneShot: true,
+			});
+			expect(result.spotlight).toMatchObject({ stage: "exhaustive", outcome: "projected" });
+			expect(result.output).toContain("[exhaustive: 134 non-empty output lines; complete list]");
+			expect(result.artifactFailureDiagnostic).toBeUndefined();
+			expect(result.output).not.toContain("artifact unavailable");
+		} finally {
+			await settings.close();
+		}
+	});
+
+	test("generic output wrapper does not re-spill or re-cut exhaustive projections", async () => {
+		const manager = SessionManager.inMemory();
+		const settings = Settings.isolated({
+			"spotlight.enabled": true,
+			"tools.artifactSpillThreshold": 5,
+			"tools.artifactTailBytes": 1,
+			"tools.maxInlineResultBytes": 4,
+		});
+		const big = Array.from({ length: 120 }, (_, i) => `row ${i + 1} EVENT_APPLY payload padding padding`).join("\n");
+		const tool = {
+			name: "bash",
+			description: "",
+			parameters: { type: "object", properties: {} },
+			execute: async () => ({
+				content: [{ type: "text", text: big }],
+				details: {
+					meta: {
+						spotlight: {
+							version: 1,
+							enabled: true,
+							stage: "exhaustive",
+							outcome: "projected",
+							reason: "complete-list",
+							sourceBytes: big.length,
+							triggerBytes: 3_900,
+							tokensBefore: 1,
+							tokensAfter: 1,
+							decisionFallback: { enabled: false, attempted: false },
+							exhaustive: {
+								matchedLines: 120,
+								outputBytes: big.length,
+								pageable: false,
+								completeInOutput: true,
+							},
+						},
+					},
+				},
+			}),
+		} as unknown as AgentTool;
+		const agentContext = {
+			settings,
+			sessionManager: createReadonlySessionManager(manager),
+		} as unknown as AgentToolContext;
+		try {
+			const result = await wrapToolWithMetaNotice(tool).execute(
+				"exhaustive-rewrap",
+				{},
+				undefined,
+				undefined,
+				agentContext,
+			);
+			const body = result.content.find(block => block.type === "text")?.text ?? "";
+			const meta = (result.details as { meta?: { truncation?: unknown } } | undefined)?.meta;
+			expect(body).toBe(big);
+			expect(meta?.truncation).toBeUndefined();
+		} finally {
+			await settings.close();
+		}
+	});
+
+	test("search exhaustive pageable result keeps original displayContent and head-page truncation metadata", async () => {
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "List every match and report the exact count." }],
+			timestamp: Date.now(),
+		});
+		const settings = Settings.isolated({
+			"spotlight.enabled": true,
+			"tools.artifactSpillThreshold": 100_000,
+			"tools.maxInlineResultBytes": 1,
+		});
+		const rows = Array.from({ length: 300 }, (_, i) => `*${i + 1}|EVENT_APPLY row ${i} padding padding`);
+		const text = rows.join("\n");
+		const displayContent = rows.map(line => `│ ${line}`).join("\n");
+		const tool = {
+			name: "search",
+			description: "",
+			parameters: { type: "object", properties: {} },
+			execute: async () => ({ content: [{ type: "text", text }], details: { displayContent } }),
+		} as unknown as AgentTool;
+		const agentContext = {
+			settings,
+			sessionManager: createReadonlySessionManager(manager),
+		} as unknown as AgentToolContext;
+		try {
+			const result = await wrapToolWithMetaNotice(tool).execute(
+				"exhaustive-display",
+				{},
+				undefined,
+				undefined,
+				agentContext,
+			);
+			const details = result.details as {
+				displayContent?: string;
+				meta?: {
+					spotlight?: { stage?: string; reason?: string };
+					truncation?: { noticeOwner?: string; direction?: string; artifactId?: string };
+				};
+			};
+			expect(details.displayContent).toBe(displayContent);
+			expect(details.meta?.spotlight).toMatchObject({ stage: "exhaustive", reason: "pageable-original" });
+			expect(details.meta?.truncation).toMatchObject({ noticeOwner: "body", direction: "head" });
+			expect(details.meta?.truncation?.artifactId).toBeTruthy();
+		} finally {
+			await settings.close();
+		}
+	});
+
+	test("visibility trimming removes orphaned nested headings while preserving always-kept frame headings", async () => {
+		const lines = [
+			"# frame/",
+			"## keepframe.ts",
+			"",
+			"frame row three padding padding padding padding",
+			"# dirA/",
+			"## a.ts",
+		];
+		for (let i = 0; i < 60; i++) {
+			lines.push(
+				i === 20
+					? "target body needle payload padding padding padding"
+					: `*${i + 7}|row a ${i} padding padding padding`,
+			);
+		}
+		lines.push("# dirB/", "## gone.ts");
+		for (let i = 0; i < 50; i++) lines.push(`*${i + 80}|row b ${i} padding padding padding`);
+		lines.push("# tailgroup/", "## tail.ts");
+		for (let i = 0; i < 5; i++) lines.push(`*${i + 140}|tail row ${i} padding padding padding`);
+		const text = `<untrusted-content>\n${lines.join("\n")}\n</untrusted-content>`;
+		const scorer: SpotlightScorer = {
+			async score(items) {
+				return items.map(line => (line.includes("target body") ? 10 : 0));
+			},
+		};
+		const outcome = await shapeSpotlightResultDetailed({
+			text,
+			baselineText: text.slice(0, 2_140),
+			toolKind: "search",
+			context: context({ recentTask: "Debug the handler" }),
+			scorer,
+			minBytes: 1,
+			artifact: { save: async () => "art-orphan" },
+		});
+		expect(outcome.shaped).not.toBeNull();
+		const shapedText = outcome.shaped!.text;
+		expect(shapedText).not.toContain("# dirB/");
+		expect(shapedText).not.toContain("## gone.ts");
+		expect(shapedText).toContain("## keepframe.ts");
+		expect(shapedText).toContain("target body needle payload");
+	});
+
+	test("blank-heavy Bash output does not promote visible unique lines as exceptional", async () => {
+		function letters(value: number): string {
+			let out = "";
+			let n = value + 1;
+			while (n > 0) {
+				out += String.fromCharCode(97 + ((n - 1) % 26));
+				n = Math.floor((n - 1) / 26);
+			}
+			return out;
+		}
+		const lines: string[] = [];
+		for (let i = 0; i < 200; i++) {
+			if (i % 2 === 0) {
+				lines.push("");
+				continue;
+			}
+			if (i === 101) {
+				lines.push("needle evidence payload padding padding padding");
+				continue;
+			}
+			if (i === 163) {
+				lines.push("visit-marker-visible payload padding padding");
+				continue;
+			}
+			lines.push(`event-${letters(i)} payload padding padding padding`);
+		}
+		const text = lines.join("\n");
+		const outcome = await shapeSpotlightResultDetailed({
+			text,
+			baselineText: lines.slice(-20).join("\n"),
+			baselineTruncated: true,
+			toolKind: "bash",
+			context: context({ recentTask: "Find the needle evidence" }),
+			scorer: {
+				async score(items) {
+					return items.map(line => (line.includes("needle") ? 10 : 0));
+				},
+			},
+			minBytes: 1,
+			artifact: { save: async () => "art-blanks" },
+		});
+		expect(outcome.shaped).not.toBeNull();
+		expect(outcome.shaped!.text).toContain("needle evidence payload");
+		expect(outcome.shaped!.text).not.toContain("visit-marker-visible");
+	});
+
+	test("soft-frame eviction preserves protected status lines in frame positions", async () => {
+		const lines = Array.from({ length: 100 }, (_, i) => {
+			if (i === 1) return "status=404 padding padding padding padding padding padding";
+			if (i === 30) return `rare exception event ${"x".repeat(260)}`;
+			return `row ${i} heartbeat padding padding padding padding padding`;
+		});
+		const text = `${lines.join("\n")}\n`;
+		const baselineText = [lines[0], lines[1], lines[30], ...lines.slice(96)].join("\n");
+		const result = await shapeSpotlightResult({
+			text,
+			baselineText,
+			baselineTruncated: true,
+			toolKind: "bash",
+			context: context({ recentTask: "Inspect the exception" }),
+			scorer: {
+				async score(items) {
+					return items.map(item => (item.includes("heartbeat") ? 1 : 0));
+				},
+			},
+			minBytes: 1,
+			artifact: { existingId: "bash-soft-frame" },
+		});
+		expect(result).not.toBeNull();
+		expect(result!.text).toContain("status=404 padding");
+	});
+
+	test("admission redaction failure stays redaction-failed when completion secret load succeeds", async () => {
+		const cwd = await tempDir();
+		const settings = Settings.isolated({
+			"secrets.enabled": true,
+			"spotlight.enabled": true,
+			"spotlight.minBytes": 100,
+			"tools.bashOutputTailBytes": 1024,
+		});
+		try {
+			const result = await executeBash("seq 1 260", {
+				cwd,
+				timeout: 5_000,
+				settings,
+				spotlightContext: async () => undefined,
+				spotlightContextFailureReason: "redaction-failed",
+				oneShot: true,
+			});
+			expect(result.spotlight).toMatchObject({ outcome: "skipped", reason: "redaction-failed" });
 		} finally {
 			await settings.close();
 		}

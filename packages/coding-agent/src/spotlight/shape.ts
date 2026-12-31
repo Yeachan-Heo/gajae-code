@@ -40,12 +40,14 @@ export const SPOTLIGHT_EXCEPTION_MAX_LINES = 10_000;
 
 const ERROR_OR_FAILURE_PATTERN =
 	/\b(?:errors?|fail(?:ed|ing|s|ure|ures)?|fatal|exception|panic|traceback|denied|refused|aborted|segmentation\s+fault|assert(?:ion)?\s+failed|not\s+found|no\s+such\s+file|cannot|can't|unable)\b/i;
-// Process exit phrases and exit-code-like statuses (negative, <200) plus HTTP 4xx/5xx
-// stay protected. HTTP 2xx/3xx success and redirect statuses are shaped like any other line.
+// Process exit phrases, exit-code-like statuses (negative, <200), and HTTP 4xx/5xx
+// response/access-log forms stay protected. HTTP 2xx/3xx success and redirect
+// statuses are shaped like any other line.
 const STATUS_PATTERN =
-	/\b(?:exit\s+(?:code|status)|exited\s+with|command\s+exited|status\s*[:=]\s*(?:-?\d{1,2}|1\d{2}|[4-9]\d{2}))\b/i;
+	/\b(?:exit\s+(?:code|status)|exited\s+with|command\s+exited|status(?:_code)?"?\s*[:=]\s*(?:-?\d{1,2}|1\d{2}|[4-9]\d{2})|HTTP\/\d(?:\.\d)?"?\s+[45]\d{2})\b/i;
 /** Prior blanket status guard kept for `spotlight.guards.enabled: false` ON-only ablation. */
-const LEGACY_STATUS_PATTERN = /\b(?:exit\s+(?:code|status)|exited\s+with|command\s+exited|status\s*[:=]\s*-?\d+)\b/i;
+const LEGACY_STATUS_PATTERN =
+	/\b(?:exit\s+(?:code|status)|exited\s+with|command\s+exited|status(?:_code)?"?\s*[:=]\s*-?\d+|HTTP\/\d(?:\.\d)?"?\s+[45]\d{2})\b/i;
 const SEARCH_NOTICE_PATTERN = /^\s*(?:Showing files\b|Skipped\b|Result limit reached\b|Parse issues(?:\s*\(|:))/;
 const SEARCH_STRUCTURE_PATTERN =
 	/^\s*(?:#{1,6}\s|Showing files\b|Skipped\b|Result limit reached\b|Parse issues(?:\s*\(|:))/;
@@ -260,6 +262,7 @@ interface SelectionInput {
 	readonly ranked: readonly { readonly index: number; readonly score: number }[];
 	readonly scoreByIndex: ReadonlyMap<number, number>;
 	readonly budgetBytes: number;
+	readonly statusPattern: RegExp;
 }
 
 interface SelectionOutcome {
@@ -287,6 +290,7 @@ function findExceptionalBashLines(
 	if (!baselineTruncated || lines.length > SPOTLIGHT_EXCEPTION_MAX_LINES) return [];
 	const counts = new Map<string, number>();
 	for (const line of lines) {
+		if (line.trim().length === 0) continue;
 		const template = normalizedLogTemplate(line);
 		counts.set(template, (counts.get(template) ?? 0) + 1);
 	}
@@ -340,6 +344,7 @@ function selectWithinBudget(input: SelectionInput): SelectionOutcome | null {
 		ranked,
 		scoreByIndex,
 		budgetBytes,
+		statusPattern,
 	} = input;
 	if (budgetBytes <= 0) return null;
 	const budget = budgetBytes;
@@ -422,6 +427,7 @@ function selectWithinBudget(input: SelectionInput): SelectionOutcome | null {
 		const evicted: number[] = [];
 		for (const candidate of softFrame) {
 			if (!kept.has(candidate) || group.includes(candidate)) continue;
+			if (statusPattern.test(lines[candidate]!) || ERROR_OR_FAILURE_PATTERN.test(lines[candidate]!)) continue;
 			kept.delete(candidate);
 			keptSorted.splice(lowerBound(keptSorted, candidate), 1);
 			evicted.push(candidate);
@@ -676,6 +682,7 @@ export async function shapeSpotlightResultDetailed(input: ShapeSpotlightInput): 
 			ranked,
 			scoreByIndex,
 			budgetBytes: textBudget,
+			statusPattern: effectiveStatusPattern,
 		} as const;
 
 		const applyVisibilityConstraint = (
@@ -712,12 +719,23 @@ export async function shapeSpotlightResultDetailed(input: ShapeSpotlightInput): 
 					removalCursor++;
 					if (kept.delete(candidate)) {
 						if (input.toolKind === "search") {
-							for (const dependency of searchDependencies.get(candidate) ?? []) {
-								if (!kept.has(dependency)) continue;
-								const stillNeeded = [...kept].some(
-									index => index !== candidate && (searchDependencies.get(index) ?? []).includes(dependency),
-								);
-								if (!stillNeeded) kept.delete(dependency);
+							// Recompute heading dependencies to a fixpoint so removing the last
+							// row in a nested group also removes its now-orphaned ## file and # dir
+							// headings, while never deleting always-kept frame headings.
+							let pruned = true;
+							while (pruned) {
+								pruned = false;
+								for (let index = 0; index < lines.length; index++) {
+									if (!kept.has(index) || alwaysKept.has(index) || !/^#{1,2}\s/.test(lines[index]!)) continue;
+									const stillNeeded = [...kept].some(
+										keptIndex =>
+											keptIndex !== index && (searchDependencies.get(keptIndex) ?? []).includes(index),
+									);
+									if (!stillNeeded) {
+										kept.delete(index);
+										pruned = true;
+									}
+								}
 							}
 						}
 						removed = true;

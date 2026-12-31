@@ -576,6 +576,36 @@ describe("read tool log preview integration", () => {
 		}
 	});
 
+	test("disabling exact preview leaves experimental lossy preview independently controlled", async () => {
+		const root = await makeTemp("spotlight-read-exact-off-lossy-on-");
+		const logPath = path.join(root, "high-variation.log");
+		const lines = Array.from(
+			{ length: 240 },
+			(_, i) =>
+				`2026-07-01T00:00:00Z trace=${i.toString(16).padStart(12, "0")} latency=${(i % 47) + 1}ms INFO request done`,
+		);
+		await fs.writeFile(logPath, `${lines.join("\n")}\n`);
+		const settings = Settings.isolated({
+			"spotlight.enabled": true,
+			"spotlight.preview.enabled": false,
+			"spotlight.preview.lossy": true,
+		});
+		try {
+			const result = await wrappedRead(root, settings).execute(
+				"read-exact-off-lossy-on",
+				{ path: logPath },
+				undefined,
+				undefined,
+				{ settings } as AgentToolContext,
+			);
+			expect(logDecision(result)?.preview?.kind).toBe("lossy");
+			expect(logDecision(result)?.reason).toBe("lossy-high-variation");
+			expect(textOf(result)).toContain("[lossy log preview");
+		} finally {
+			await settings.close();
+		}
+	});
+
 	test("lossy preview allows a later non-enumerative task after an earlier list-all request", async () => {
 		const root = await makeTemp("spotlight-read-lossy-task-switch-");
 		const logPath = path.join(root, "high-variation.log");

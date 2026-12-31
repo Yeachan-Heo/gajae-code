@@ -89,7 +89,7 @@ import { buildSpotlightCallContext } from "../spotlight/context";
 import { buildExhaustiveProjection } from "../spotlight/exhaustive";
 import { isExhaustiveRequest } from "../spotlight/intent";
 import { SPOTLIGHT_SEARCH_TERMS_FIELD, spotlightSearchTermsSchema } from "../spotlight/schema";
-import type { SpotlightCallContext } from "../spotlight/types";
+import type { SpotlightCallContext, SpotlightSkipReason } from "../spotlight/types";
 import { renderStatusLine } from "../tui";
 import { CachedOutputBlock, getOutputBlockContentWidth } from "../tui/output-block";
 import { truncateToWidth } from "../tui/utils";
@@ -1242,6 +1242,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				readonly secretSnapshot: OutboundSecretSnapshot | undefined;
 				readonly authStorage: DecisionCredentialStore | undefined;
 				readonly credentialSessionId: string | undefined;
+				readonly contextFailureReason?: SpotlightSkipReason;
 		  }
 		| undefined
 	> {
@@ -1263,6 +1264,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					authStorage: ctx?.modelRegistry?.authStorage as DecisionCredentialStore | undefined,
 					credentialSessionId: ctx?.credentialSessionId,
 					context: async () => undefined,
+					contextFailureReason: "redaction-failed",
 				};
 			}
 		}
@@ -1316,6 +1318,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		spotlightSecretSnapshot?: OutboundSecretSnapshot;
 		spotlightAuthStorage?: DecisionCredentialStore;
 		spotlightCredentialSessionId?: string;
+		spotlightContextFailureReason?: SpotlightSkipReason;
 	}): ManagedBashJobHandle {
 		const manager = this.#resolveOwnedJobManager();
 		if (!manager) {
@@ -1401,6 +1404,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 								spotlightSecretSnapshot: options.spotlightSecretSnapshot,
 								spotlightAuthStorage: options.spotlightAuthStorage,
 								spotlightCredentialSessionId: options.spotlightCredentialSessionId,
+								spotlightContextFailureReason: options.spotlightContextFailureReason,
 							});
 					executionResult = result;
 					awaitingInput.dispose();
@@ -2258,6 +2262,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				spotlightSecretSnapshot: spotlightInvocation?.secretSnapshot,
 				spotlightAuthStorage: spotlightInvocation?.authStorage,
 				spotlightCredentialSessionId: spotlightInvocation?.credentialSessionId,
+				spotlightContextFailureReason: spotlightInvocation?.contextFailureReason,
 			});
 			const jobGeneration = asyncManager.getJob(job.jobId)?.generation ?? job.jobId;
 			job.setBackgrounded(true);
@@ -2322,6 +2327,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				spotlightSecretSnapshot: spotlightInvocation?.secretSnapshot,
 				spotlightAuthStorage: spotlightInvocation?.authStorage,
 				spotlightCredentialSessionId: spotlightInvocation?.credentialSessionId,
+				spotlightContextFailureReason: spotlightInvocation?.contextFailureReason,
 			});
 			const jobGeneration = ownedManager.getJob(job.jobId)?.generation ?? job.jobId;
 			if (startBackgrounded) {
@@ -2876,7 +2882,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 								enabled: true,
 								stage: "shaping",
 								outcome: "skipped",
-								reason: "redaction-failed",
+								reason: spotlightInvocation?.contextFailureReason ?? "redaction-failed",
 								sourceBytes: spotlightSourceBytes,
 								triggerBytes: spotlightTrigger,
 								tokensBefore: baselineTokens,
@@ -3444,6 +3450,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					spotlightSecretSnapshot: spotlightInvocation?.secretSnapshot,
 					spotlightAuthStorage: spotlightInvocation?.authStorage,
 					spotlightCredentialSessionId: spotlightInvocation?.credentialSessionId,
+					spotlightContextFailureReason: spotlightInvocation?.contextFailureReason,
 					baselineIncludesTruncationNotice: true,
 					ignoreShellPrefix: this.#isolateRestrictedShell() || directMasterSpawn,
 					// Even an ordinary command name could be a destructive snapshot alias.

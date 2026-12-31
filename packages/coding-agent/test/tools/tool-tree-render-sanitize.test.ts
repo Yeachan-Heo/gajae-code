@@ -133,6 +133,42 @@ describe("tool tree render controls", () => {
 		expect(err.render(200).join("\n")).toContain("disk full");
 	});
 
+	it("shows pageable exhaustive truncation metadata in the ast grep renderer", async () => {
+		const theme = await loadTestTheme();
+		const display = "  1: EVENT_APPLY row";
+		const grep = astGrepToolRenderer.renderResult(
+			{
+				content: [{ type: "text", text: display }],
+				details: {
+					matchCount: 300,
+					fileCount: 1,
+					filesSearched: 1,
+					displayContent: display,
+					searchPath: "proj",
+					meta: {
+						truncation: {
+							direction: "head",
+							noticeOwner: "body",
+							truncatedBy: "lines",
+							totalLines: 300,
+							totalBytes: 12_000,
+							outputLines: 20,
+							outputBytes: 800,
+							shownRange: { start: 1, end: 20 },
+							artifactId: "art-page",
+						},
+					},
+				},
+			} as never,
+			{ expanded: true, isPartial: false },
+			theme!,
+			{ pat: "EVENT_APPLY" },
+		);
+		const rendered = grep.render(200).join("\n");
+		expect(rendered).toContain("truncated");
+		expect(rendered).toContain("Read artifact://art-page for full output");
+	});
+
 	it("property: tree list display lines match sanitizeText, seed 446, 64 inputs", () => {
 		const next = mulberry32(446);
 		const alphabet = "abcDEF012 ._-:/";
