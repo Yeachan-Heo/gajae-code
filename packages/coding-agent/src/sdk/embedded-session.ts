@@ -449,7 +449,11 @@ export async function createEmbeddedAgentSession(
 		if (!controlOnly && sessionOptions.slashCommands === undefined)
 			created.session.setSlashCommands(await loadSessionSlashCommands(sessionOptions.cwd));
 		const defaultProfile = settings.get("modelProfile.default");
-		let pendingProfile = !controlOnly && !!defaultProfile && !restoresSavedDefault && !startupOwnsModel;
+		// A role-only session profile can restore without a saved default chain/model, so the
+		// saved-default guard alone must not let global activation replace the restored preset.
+		const restoredSessionProfile = created.session.getActiveModelProfile() !== undefined;
+		let pendingProfile =
+			!controlOnly && !!defaultProfile && !restoresSavedDefault && !startupOwnsModel && !restoredSessionProfile;
 		const applyDefaultProfile = async (): Promise<string | undefined> => {
 			if (!pendingProfile || !defaultProfile) return undefined;
 			pendingProfile = false;

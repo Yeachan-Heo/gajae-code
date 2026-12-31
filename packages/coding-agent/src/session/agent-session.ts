@@ -21648,6 +21648,7 @@ export class AgentSession {
 			const revision = ++this.#sessionAgentModelSelectionRevision;
 			try {
 				await this.syncEagerDelegation();
+				if (this.#persistSessionProfileAgentRoleSelection(role, model)) await this.syncEagerDelegation();
 			} catch (error) {
 				if (
 					this.sessionId === sessionId &&
@@ -21666,6 +21667,46 @@ export class AgentSession {
 				throw error;
 			}
 		});
+	}
+
+	/**
+	 * SDK task-role choices stay runtime-owned unless a session-scoped profile owns the role.
+	 * Under such a preset, persist them in session profile role overrides so cold resume keeps
+	 * the choice; clearing resets to the preset's snapshotted role (or inherited settings when unmapped).
+	 */
+	#persistSessionProfileAgentRoleSelection(role: SessionAgentModelRole, model: Model | null): boolean {
+		if (this.#sessionScopedProfileName() === undefined) return false;
+		const state = this.#bootstrapProfileState();
+		if (!state) return false;
+		const path: RoleWritePath = "task.agentModelOverrides";
+		const overrides = state.roleOverrides.agentModelOverrides;
+		if (model) {
+			const selector = `${model.provider}/${model.id}`;
+			if (!util.isDeepStrictEqual(overrides[role], selector)) {
+				overrides[role] = selector;
+				this.sessionManager.appendSessionModelProfileState(state);
+			}
+			this.markProfileRoleOverrideManual(path, role);
+			return false;
+		}
+		if (Object.hasOwn(overrides, role)) {
+			delete overrides[role];
+			this.sessionManager.appendSessionModelProfileState(state);
+		}
+		const presetValue = state.presetRoles?.agentModelOverrides[role];
+		const current = { ...(this.settings.getOverride(path) ?? {}) };
+		const next = { ...current };
+		if (presetValue !== undefined) next[role] = structuredClone(presetValue);
+		else delete next[role];
+		let settingsChanged = false;
+		if (!util.isDeepStrictEqual(next, current)) {
+			publishRoleOverrideMap(this.settings, path, next, [role]);
+			settingsChanged = true;
+		}
+		if (presetValue !== undefined) this.#activeProfileInstalledAgentOverrideValues.set(role, presetValue);
+		else this.#activeProfileInstalledAgentOverrideValues.delete(role);
+		this.#activeProfileManualAgentModelOverrides.delete(role);
+		return settingsChanged;
 	}
 
 	resolveRoleModel(role: string): Model | undefined {

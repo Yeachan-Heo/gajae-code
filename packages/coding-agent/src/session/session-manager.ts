@@ -1701,7 +1701,9 @@ function isValidPersistedReducerState(value: ReducerState): boolean {
 
 function isProviderStateEntry(entry: SessionEntry): boolean {
 	return (
-		(entry.type === "custom" && entry.customType === MODEL_PROFILE_OWNERSHIP_ENTRY) ||
+		(entry.type === "custom" &&
+			(entry.customType === MODEL_PROFILE_OWNERSHIP_ENTRY ||
+				entry.customType === ps.SESSION_MODEL_PROFILE_STATE_ENTRY)) ||
 		[
 			"thinking_level_change",
 			"model_change",
@@ -1717,7 +1719,10 @@ function isProviderStateEntry(entry: SessionEntry): boolean {
 
 function providerStateEntryKey(entry: SessionEntry): string | undefined {
 	if (!isProviderStateEntry(entry)) return undefined;
-	if (entry.type === "custom" && entry.customType === MODEL_PROFILE_OWNERSHIP_ENTRY)
+	if (
+		entry.type === "custom" &&
+		(entry.customType === MODEL_PROFILE_OWNERSHIP_ENTRY || entry.customType === ps.SESSION_MODEL_PROFILE_STATE_ENTRY)
+	)
 		return `${entry.type}:${entry.customType}`;
 	if (entry.type === "configured_model_chain") {
 		// A staged selection can carry its thinking change on the chain record. Keep
