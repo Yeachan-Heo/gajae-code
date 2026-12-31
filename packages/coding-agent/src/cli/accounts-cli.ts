@@ -151,7 +151,7 @@ async function runList(flags: AccountsCommandArgs["flags"]): Promise<void> {
 		writeText(
 			accounts.map(account => {
 				const identity = account.identityLabel ?? "(no identity)";
-				const usage = account.usage?.freshness ?? "unknown";
+				const usage = account.usageAccessDenied ? "access-denied" : (account.usage?.freshness ?? "unknown");
 				const health = account.health.status;
 				return `${account.provider}\tid=${account.id}\t${account.credentialKind}\t${identity}\t${account.source}\t${
 					account.disabled ? "disabled" : "active"

@@ -233,7 +233,7 @@ describe("buildConversationTitleInputWithFallback", () => {
 	it("skips missing resident text blobs and falls back to the summary", () => {
 		for (const shape of ["string", "blocks"] as const) {
 			const session = SessionManager.inMemory("/cwd", new MemorySessionStorage());
-			const lostText = `lost resident prompt ${shape} ${"x".repeat(2048)}`;
+			const lostText = `lost resident prompt ${shape} ${"x".repeat(16_384)}`;
 			session.appendMessage({
 				role: "user",
 				content: shape === "string" ? lostText : [{ type: "text", text: lostText }],

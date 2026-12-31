@@ -1,4 +1,12 @@
-import { Editor, type EditorTopBorder, type KeyId, matchesKey, parseKittySequence } from "@gajae-code/tui";
+import {
+	canonicalizeKeyId,
+	Editor,
+	type EditorTopBorder,
+	type KeyId,
+	matchesKey,
+	parseKittySequence,
+	resolveKeyMatchCandidates,
+} from "@gajae-code/tui";
 import { BracketedPasteHandler } from "@gajae-code/tui/bracketed-paste";
 import { type AppKeybinding, KEYBINDINGS } from "../../config/keybindings";
 import type { InteractiveModeContext } from "../types";
@@ -53,6 +61,32 @@ const CONFIGURABLE_EDITOR_ACTIONS = [
 	"app.clipboard.copyPrompt",
 ] as const satisfies readonly ConfigurableEditorAction[];
 
+const ACTION_DISPATCH_ORDER: readonly ConfigurableEditorAction[] = [
+	"app.clipboard.pasteImage",
+	"app.editor.external",
+	"app.model.selectTemporary",
+	"app.suspend",
+	"app.thinking.toggle",
+	"app.model.select",
+	"app.history.search",
+	"app.tools.expand",
+	"app.commandPalette.open",
+	"app.model.cycleBackward",
+	"app.model.cycleForward",
+	"app.thinking.cycle",
+	"app.interrupt",
+	"app.clear",
+	"app.exit",
+	"app.message.dequeue",
+	"app.message.queue",
+	"app.clipboard.copyPrompt",
+];
+
+const SHIFTED_ASCII_LETTERS: ReadonlyArray<string> = Array.from(
+	{ length: 26 },
+	(_, index) => `shift+${String.fromCharCode(97 + index)}`,
+);
+
 const DEFAULT_ACTION_KEYS = Object.fromEntries(
 	CONFIGURABLE_EDITOR_ACTIONS.map(action => {
 		const defaultKeys = KEYBINDINGS[action].defaultKeys;
@@ -84,6 +118,10 @@ interface PendingPasteDecision {
  * Custom editor that handles configurable app-level shortcuts for coding-agent.
  */
 export class CustomEditor extends Editor {
+	isTemporaryBottomChromeActive(): boolean {
+		return this.isShowingAutocomplete();
+	}
+
 	rememberImageDraft(
 		text: string,
 		owner: InteractiveModeContext["pendingImages"],
@@ -162,6 +200,11 @@ export class CustomEditor extends Editor {
 	#actionKeys = new Map<ConfigurableEditorAction, KeyId[]>(
 		Object.entries(DEFAULT_ACTION_KEYS).map(([action, keys]) => [action as ConfigurableEditorAction, [...keys]]),
 	);
+	#actionsByCanonicalKey = new Map<string, ConfigurableEditorAction[]>();
+	#customHandlersByCanonicalKey = new Map<string, Array<() => boolean | undefined>>();
+	#actionKeysSet = new Set<KeyId>();
+	#printableAsciiBound = new Uint8Array(128);
+	#keyIndexesDirty = true;
 	#pasteHandler = new BracketedPasteHandler();
 	#pasteDecisionPending = false;
 	#pasteDecisionToken = 0;
@@ -191,11 +234,245 @@ export class CustomEditor extends Editor {
 
 	setActionKeys(action: ConfigurableEditorAction, keys: KeyId[]): void {
 		this.#actionKeys.set(action, [...keys]);
+		this.#keyIndexesDirty = true;
 	}
 
 	/** Returns whether a built-in editor action consumes this configured key before custom handlers. */
 	hasActionKey(key: KeyId): boolean {
-		return [...this.#actionKeys.values()].some(keys => keys.includes(key));
+		this.#ensureKeyIndexes();
+		return this.#actionKeysSet.has(key);
+	}
+
+	#markPrintableAsciiBound(canonical: string): void {
+		if (canonical === "space") {
+			this.#printableAsciiBound[0x20] = 1;
+		} else if (canonical.length === 1) {
+			const code = canonical.charCodeAt(0);
+			if (code >= 0x21 && code <= 0x7e) {
+				this.#printableAsciiBound[code] = 1;
+			}
+		} else if (canonical.length === 7 && canonical.startsWith("shift+")) {
+			const code = canonical.charCodeAt(6);
+			if (code >= 0x61 && code <= 0x7a) {
+				this.#printableAsciiBound[code - 32] = 1;
+			}
+		}
+	}
+
+	#ensureKeyIndexes(): void {
+		if (!this.#keyIndexesDirty) return;
+		this.#keyIndexesDirty = false;
+		this.#actionsByCanonicalKey.clear();
+		this.#customHandlersByCanonicalKey.clear();
+		this.#actionKeysSet.clear();
+		this.#printableAsciiBound.fill(0);
+
+		for (const keys of this.#actionKeys.values()) {
+			for (const key of keys) {
+				this.#actionKeysSet.add(key);
+			}
+		}
+
+		for (const action of ACTION_DISPATCH_ORDER) {
+			const keys = this.#actionKeys.get(action);
+			if (!keys) continue;
+			for (const key of keys) {
+				const canonical = canonicalizeKeyId(key);
+				if (canonical === undefined) continue;
+				let list = this.#actionsByCanonicalKey.get(canonical);
+				if (!list) {
+					list = [action];
+					this.#actionsByCanonicalKey.set(canonical, list);
+				} else if (!list.includes(action)) {
+					list.push(action);
+				}
+				this.#markPrintableAsciiBound(canonical);
+			}
+		}
+
+		for (const [keyId, handler] of this.#customKeyHandlers) {
+			const canonical = canonicalizeKeyId(keyId);
+			if (canonical === undefined) continue;
+			let list = this.#customHandlersByCanonicalKey.get(canonical);
+			if (!list) {
+				list = [handler];
+				this.#customHandlersByCanonicalKey.set(canonical, list);
+			} else {
+				list.push(handler);
+			}
+			this.#markPrintableAsciiBound(canonical);
+		}
+	}
+
+	#dispatchAction(action: ConfigurableEditorAction): boolean {
+		switch (action) {
+			case "app.clipboard.pasteImage":
+				if (this.onPasteImage) {
+					void this.onPasteImage();
+					return true;
+				}
+				return false;
+			case "app.editor.external":
+				if (this.onExternalEditor) {
+					this.onExternalEditor();
+					return true;
+				}
+				return false;
+			case "app.model.selectTemporary":
+				if (this.onSelectModelTemporary) {
+					this.onSelectModelTemporary();
+					return true;
+				}
+				return false;
+			case "app.suspend":
+				if (this.onSuspend) {
+					this.onSuspend();
+					return true;
+				}
+				return false;
+			case "app.thinking.toggle":
+				if (this.onToggleThinking) {
+					this.onToggleThinking();
+					return true;
+				}
+				return false;
+			case "app.model.select":
+				if (this.onSelectModel) {
+					this.onSelectModel();
+					return true;
+				}
+				return false;
+			case "app.history.search":
+				if (this.onHistorySearch) {
+					this.onHistorySearch();
+					return true;
+				}
+				return false;
+			case "app.tools.expand":
+				if (this.onExpandTools) {
+					this.onExpandTools();
+					return true;
+				}
+				return false;
+			case "app.commandPalette.open":
+				if (this.onOpenCommandPalette) {
+					this.onOpenCommandPalette();
+					return true;
+				}
+				return false;
+			case "app.model.cycleBackward":
+				if (this.onCycleModelBackward) {
+					this.onCycleModelBackward();
+					return true;
+				}
+				return false;
+			case "app.model.cycleForward":
+				if (this.onCycleModelForward) {
+					this.onCycleModelForward();
+					return true;
+				}
+				return false;
+			case "app.thinking.cycle":
+				if (this.onCycleThinkingLevel) {
+					this.onCycleThinkingLevel();
+					return true;
+				}
+				return false;
+			case "app.interrupt":
+				// Priority consumers (e.g. the btw panel) win over transient onEscape handlers.
+				if (this.onInterruptPriority?.()) {
+					return true;
+				}
+				if (this.onEscape) {
+					this.onEscape();
+					return true;
+				}
+				return false;
+			case "app.clear":
+				if (this.onClear) {
+					this.onClear();
+					return true;
+				}
+				return false;
+			case "app.exit":
+				// Always consume the shortcut so it never reaches the parent handler;
+				// firing onExit is the controller's chance to snapshot the current text
+				// as a draft before shutting down.
+				this.onExit?.();
+				return true;
+			case "app.message.dequeue":
+				if (this.onDequeue) {
+					this.onDequeue();
+					return true;
+				}
+				return false;
+			case "app.message.queue":
+				if (this.onQueue) {
+					this.onQueue();
+					return true;
+				}
+				return false;
+			case "app.clipboard.copyPrompt":
+				if (this.onCopyPrompt) {
+					this.onCopyPrompt();
+					return true;
+				}
+				return false;
+			default:
+				return false;
+		}
+	}
+
+	#dispatchIndexedActions(primary: string | undefined, secondary: string | undefined): boolean {
+		const primaryActions = primary !== undefined ? this.#actionsByCanonicalKey.get(primary) : undefined;
+		const secondaryActions =
+			secondary !== undefined && secondary !== primary ? this.#actionsByCanonicalKey.get(secondary) : undefined;
+		if (!primaryActions && !secondaryActions) return false;
+		if (!secondaryActions) {
+			for (const action of primaryActions!) {
+				if (this.#dispatchAction(action)) return true;
+			}
+			return false;
+		}
+		if (!primaryActions) {
+			for (const action of secondaryActions) {
+				if (this.#dispatchAction(action)) return true;
+			}
+			return false;
+		}
+		for (const action of ACTION_DISPATCH_ORDER) {
+			if (primaryActions.includes(action) || secondaryActions.includes(action)) {
+				if (this.#dispatchAction(action)) return true;
+			}
+		}
+		return false;
+	}
+
+	#dispatchIndexedCustomHandlers(data: string, primary: string | undefined, secondary: string | undefined): boolean {
+		const primaryHandlers = primary !== undefined ? this.#customHandlersByCanonicalKey.get(primary) : undefined;
+		const secondaryHandlers =
+			secondary !== undefined && secondary !== primary
+				? this.#customHandlersByCanonicalKey.get(secondary)
+				: undefined;
+		if (!primaryHandlers && !secondaryHandlers) return false;
+		if (!secondaryHandlers) {
+			for (const handler of primaryHandlers!) {
+				if (handler() !== false) return true;
+			}
+			return false;
+		}
+		if (!primaryHandlers) {
+			for (const handler of secondaryHandlers) {
+				if (handler() !== false) return true;
+			}
+			return false;
+		}
+		for (const [keyId, handler] of this.#customKeyHandlers) {
+			if (matchesKey(data, keyId)) {
+				if (handler() !== false) return true;
+			}
+		}
+		return false;
 	}
 
 	#matchesAction(data: string, action: ConfigurableEditorAction): boolean {
@@ -212,6 +489,7 @@ export class CustomEditor extends Editor {
 	 */
 	setCustomKeyHandler(key: KeyId, handler: () => boolean | undefined): void {
 		this.#customKeyHandlers.set(key, handler);
+		this.#keyIndexesDirty = true;
 	}
 
 	/**
@@ -219,6 +497,7 @@ export class CustomEditor extends Editor {
 	 */
 	removeCustomKeyHandler(key: KeyId): void {
 		this.#customKeyHandlers.delete(key);
+		this.#keyIndexesDirty = true;
 	}
 
 	/**
@@ -226,6 +505,7 @@ export class CustomEditor extends Editor {
 	 */
 	clearCustomKeyHandlers(): void {
 		this.#customKeyHandlers.clear();
+		this.#keyIndexesDirty = true;
 	}
 
 	#clearPasteDecisionTimeout(): void {
@@ -381,6 +661,42 @@ export class CustomEditor extends Editor {
 			return;
 		}
 
+		// O(1) fast path for single-byte printable ASCII characters when not buffering
+		// a bracketed paste: skips Kitty parsing, paste framing, pageUp/pageDown, and
+		// all sequential action/custom-handler scans when no binding claims the key.
+		if (data.length === 1 && !this.#pasteHandler.hasPendingFrame) {
+			const code = data.charCodeAt(0);
+			if (code >= 0x20 && code <= 0x7e) {
+				this.onViewportFollowLive?.();
+				this.#ensureKeyIndexes();
+				if (this.#printableAsciiBound[code] !== 0) {
+					const canonical =
+						code === 0x20 ? "space" : code >= 0x41 && code <= 0x5a ? SHIFTED_ASCII_LETTERS[code - 0x41]! : data;
+					const actions = this.#actionsByCanonicalKey.get(canonical);
+					if (actions) {
+						for (const action of actions) {
+							if (this.#dispatchAction(action)) return;
+						}
+					}
+					if (code === 0x3f && this.getText().length === 0 && this.onShowHotkeys) {
+						this.onShowHotkeys();
+						return;
+					}
+					const handlers = this.#customHandlersByCanonicalKey.get(canonical);
+					if (handlers) {
+						for (const handler of handlers) {
+							if (handler() !== false) return;
+						}
+					}
+				} else if (code === 0x3f && this.getText().length === 0 && this.onShowHotkeys) {
+					this.onShowHotkeys();
+					return;
+				}
+				super.handleInput(data);
+				return;
+			}
+		}
+
 		const parsed = parseKittySequence(data);
 		if (parsed && (parsed.modifier & 64) !== 0 && this.onCapsLock) {
 			// Caps Lock is modifier bit 64
@@ -416,131 +732,36 @@ export class CustomEditor extends Editor {
 		if (!matchesKey(data, "pageUp") && !matchesKey(data, "pageDown")) {
 			this.onViewportFollowLive?.();
 		}
-		// Intercept configured image paste (async - fires and handles result)
-		if (this.#matchesAction(data, "app.clipboard.pasteImage") && this.onPasteImage) {
-			void this.onPasteImage();
-			return;
-		}
 
-		// Intercept configured external editor shortcut
-		if (this.#matchesAction(data, "app.editor.external") && this.onExternalEditor) {
-			this.onExternalEditor();
-			return;
-		}
-
-		// Intercept configured temporary model selector shortcut
-		if (this.#matchesAction(data, "app.model.selectTemporary") && this.onSelectModelTemporary) {
-			this.onSelectModelTemporary();
-			return;
-		}
-
-		// Intercept configured suspend shortcut
-		if (this.#matchesAction(data, "app.suspend") && this.onSuspend) {
-			this.onSuspend();
-			return;
-		}
-
-		// Intercept configured thinking block visibility toggle
-		if (this.#matchesAction(data, "app.thinking.toggle") && this.onToggleThinking) {
-			this.onToggleThinking();
-			return;
-		}
-
-		// Intercept configured model selector shortcut
-		if (this.#matchesAction(data, "app.model.select") && this.onSelectModel) {
-			this.onSelectModel();
-			return;
-		}
-
-		// Intercept configured history search shortcut
-		if (this.#matchesAction(data, "app.history.search") && this.onHistorySearch) {
-			this.onHistorySearch();
-			return;
-		}
-
-		// Intercept configured tool output expansion shortcut
-		if (this.#matchesAction(data, "app.tools.expand") && this.onExpandTools) {
-			this.onExpandTools();
-			return;
-		}
-
-		// Intercept configured command palette shortcut before model cycling (Ctrl+P default).
-		if (this.#matchesAction(data, "app.commandPalette.open") && this.onOpenCommandPalette) {
-			this.onOpenCommandPalette();
-			return;
-		}
-		// Intercept configured backward model cycling (check before forward cycling)
-		if (this.#matchesAction(data, "app.model.cycleBackward") && this.onCycleModelBackward) {
-			this.onCycleModelBackward();
-			return;
-		}
-
-		// Intercept configured forward model cycling
-		if (this.#matchesAction(data, "app.model.cycleForward") && this.onCycleModelForward) {
-			this.onCycleModelForward();
-			return;
-		}
-
-		// Intercept configured thinking level cycling
-		if (this.#matchesAction(data, "app.thinking.cycle") && this.onCycleThinkingLevel) {
-			this.onCycleThinkingLevel();
-			return;
-		}
-
-		// Intercept configured interrupt shortcut.
-		if (this.#matchesAction(data, "app.interrupt")) {
-			// Priority consumers (e.g. the btw panel) win over transient onEscape handlers.
-			if (this.onInterruptPriority?.()) {
+		this.#ensureKeyIndexes();
+		const resolved = data === "\x08" ? undefined : resolveKeyMatchCandidates(data);
+		if (resolved !== undefined && !resolved.useFallback) {
+			if (this.#dispatchIndexedActions(resolved.primary, resolved.secondary)) {
 				return;
 			}
-			if (this.onEscape) {
-				this.onEscape();
+			if (data === "?" && this.getText().length === 0 && this.onShowHotkeys) {
+				this.onShowHotkeys();
 				return;
 			}
-		}
-
-		// Intercept configured clear shortcut
-		if (this.#matchesAction(data, "app.clear") && this.onClear) {
-			this.onClear();
-			return;
-		}
-
-		// Intercept configured exit shortcut. Always consume the shortcut so it
-		// never reaches the parent handler; firing onExit is the controller's
-		// chance to snapshot the current text as a draft before shutting down.
-		if (this.#matchesAction(data, "app.exit")) {
-			this.onExit?.();
-			return;
-		}
-
-		// Intercept configured dequeue shortcut (restore queued message to editor)
-		if (this.#matchesAction(data, "app.message.dequeue") && this.onDequeue) {
-			this.onDequeue();
-			return;
-		}
-
-		// Intercept configured queue shortcut (send message after current turn)
-		if (this.#matchesAction(data, "app.message.queue") && this.onQueue) {
-			this.onQueue();
-			return;
-		}
-
-		// Intercept configured copy-prompt shortcut
-		if (this.#matchesAction(data, "app.clipboard.copyPrompt") && this.onCopyPrompt) {
-			this.onCopyPrompt();
-			return;
-		}
-
-		// Intercept ? when editor is empty to show hotkeys
-		if (data === "?" && this.getText().length === 0 && this.onShowHotkeys) {
-			this.onShowHotkeys();
-			return;
-		}
-
-		// Check custom key handlers (extensions)
-		for (const [keyId, handler] of this.#customKeyHandlers) {
-			if (matchesKey(data, keyId)) {
-				if (handler() !== false) return;
+			if (this.#dispatchIndexedCustomHandlers(data, resolved.primary, resolved.secondary)) {
+				return;
+			}
+		} else {
+			for (const action of ACTION_DISPATCH_ORDER) {
+				if (this.#matchesAction(data, action) && this.#dispatchAction(action)) {
+					return;
+				}
+			}
+			// Intercept ? when editor is empty to show hotkeys
+			if (data === "?" && this.getText().length === 0 && this.onShowHotkeys) {
+				this.onShowHotkeys();
+				return;
+			}
+			// Check custom key handlers (extensions)
+			for (const [keyId, handler] of this.#customKeyHandlers) {
+				if (matchesKey(data, keyId)) {
+					if (handler() !== false) return;
+				}
 			}
 		}
 

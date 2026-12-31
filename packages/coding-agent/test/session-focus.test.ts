@@ -16,6 +16,7 @@ import { initTheme } from "../src/modes/theme/theme";
 import type { InteractiveModeContext } from "../src/modes/types";
 import { TASK_SUBAGENT_EVENT_CHANNEL, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../src/task/types";
 import { EventBus } from "../src/utils/event-bus";
+import { createMainRootStub } from "./helpers/main-root-stub";
 
 beforeAll(async () => {
 	initTheme();
@@ -144,7 +145,7 @@ describe("focused sub-session", () => {
 			const ctx = {
 				editor,
 				settings: { getAgentDir: () => "/tmp" },
-				session: {},
+				session: { getSessionAgentDir: () => "/tmp" },
 				sessionManager: { getEntries: () => [] },
 				keybindings: { getKeys: () => ["ctrl+s"] },
 				ui: {
@@ -159,6 +160,19 @@ describe("focused sub-session", () => {
 					requestRender: () => {},
 				},
 			} as unknown as InteractiveModeContext;
+			const context = ctx as unknown as {
+				editor: unknown;
+				editorContainer: { clear(): void; addChild(child: unknown): void; detachChild?(child: unknown): void };
+				ui: { setFocus(component: unknown): void; requestRender(): void };
+				restoreComposer?: () => void;
+				mainRoot?: unknown;
+			};
+			context.mainRoot = createMainRootStub({
+				editor,
+				editorContainer: { clear() {}, addChild() {} },
+				ui: context.ui,
+				getRestoreComposer: () => context.restoreComposer,
+			});
 			await new SelectorController(ctx).showSessionObserver(registry);
 			expect(focused).not.toBe(editor);
 			if (returnViaRoster) {

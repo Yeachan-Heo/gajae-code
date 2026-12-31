@@ -14,6 +14,7 @@ import {
 	tokenFingerprint,
 } from "./config";
 import { daemonPaths, HEARTBEAT_TTL_MS } from "./daemon-paths";
+import { DAEMON_RECOVERY_RESTART_ENV, isDaemonRecoveryRestartAuthorized } from "./daemon-recovery-fence";
 import { doctorDaemonIdentityMatches, doctorDaemonOccupancySettled } from "./doctor-daemon-restart";
 import { type NotificationDebrisSweepReport, sweepNotificationDebris } from "./notification-service";
 import {
@@ -310,6 +311,11 @@ export async function runDaemonInternal(argv: string[], deps: RunDaemonInternalD
 	const smoke = argv.includes("--smoke");
 	const agentDir = argValue(argv, "--agent-dir");
 	if (smoke) return runDaemonSmoke({ agentDir });
+	// Telegram ownership is reserved by the launcher; the detached daemon only
+	// carries the recovery grant through initial ready publication and must not
+	// expose it to descendants.
+	const recoveryRestartAuthorized = isDaemonRecoveryRestartAuthorized();
+	delete process.env[DAEMON_RECOVERY_RESTART_ENV];
 	const ownerId = argValue(argv, "--owner-id");
 	if (!ownerId) throw new Error("missing --owner-id");
 	if (!ownerProcessIsAlive(ownerId, deps)) {
@@ -432,6 +438,7 @@ export async function runDaemonInternal(argv: string[], deps: RunDaemonInternalD
 		btw: cfg.btw,
 		keepAliveWithoutAttachments: true,
 		pid: deps.processPid ?? process.pid,
+		recoveryRestartAuthorized,
 		control: createDaemonControlHooks(settings as Settings),
 		topicRegistryAuthority,
 		installationHostId,

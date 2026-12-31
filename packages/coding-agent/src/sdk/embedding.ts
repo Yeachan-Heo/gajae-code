@@ -3,21 +3,50 @@ import * as fs from "node:fs/promises";
 import type { AgentMessage } from "@gajae-code/agent-core";
 import { isRecord } from "@gajae-code/utils";
 import { inspectSessionSchema } from "../session/internal/bounded-transcript";
+import { resumeManagedSpillDeletion } from "../session/internal/managed-session-scope";
 import {
 	buildSessionContext,
 	type FileEntry,
+	type ForkPublication,
 	migrateSessionEntries,
 	RESUME_TRANSCRIPT_MAX_BYTES,
 	type RestartSeedProjectionPolicy,
 	type SessionEntry,
-	type SessionManager,
+	SessionManager,
 } from "../session/session-manager";
+import { type SessionOwnerSurface, sessionOwnerSurface } from "../session/session-ownership";
+import {
+	FileSessionStorage,
+	SessionDeleteVerificationError,
+	type SessionStorageFileIdentity,
+} from "../session/session-storage";
 import type { CreateAgentSessionResult } from "./session";
 import { parseStoredSessionEntriesStrict } from "./session-readonly/format";
+import { readSessionMetadata } from "./session-readonly/metadata";
+
+function embeddedOwnership(owner: { readonly surface: SessionOwnerSurface } | undefined): {
+	surface: SessionOwnerSurface;
+} {
+	return { surface: owner?.surface ?? sessionOwnerSurface() };
+}
 
 /** Read-only previews may traverse unknown entry kinds without displaying their contents. */
 export interface EmbeddedTranscriptReadOptions {
 	unknownEntries?: "topology";
+}
+
+/** A transcript header's identity, without conversation text or session-management state. */
+export interface EmbeddedSessionMetadata {
+	readonly id: string;
+	readonly cwd: string;
+	readonly title?: string;
+}
+
+/** Read one transcript's header metadata without opening a session or exposing its messages. */
+export async function readEmbeddedSessionMetadata(file: string): Promise<EmbeddedSessionMetadata | undefined> {
+	const [metadata] = await readSessionMetadata([file]);
+	if (!metadata) return undefined;
+	return { id: metadata.id, cwd: metadata.cwd, ...(metadata.title === undefined ? {} : { title: metadata.title }) };
 }
 
 /** Where a transcript stands on disk relative to one open session's copy of it. */
@@ -459,4 +488,91 @@ export function isEmbeddedWriteUncertain(
 	session: Pick<CreateAgentSessionResult["session"], "sessionManager">,
 ): boolean {
 	return session.sessionManager.hasUncertainTranscriptWrite();
+}
+
+/** Roll back an unpublished fork only after releasing its writer and undoing its catalog entry. */
+export async function deleteEmbeddedFork(
+	publication: ForkPublication,
+	owner: { readonly surface: SessionOwnerSurface },
+): Promise<void> {
+	const { file, sessionId, identity } = publication;
+	if (!sessionId || !identity)
+		throw new SessionDeleteVerificationError("identity", "Missing fork publication evidence");
+	const ownership = embeddedOwnership(owner);
+	if (publication.managed) {
+		if (await resumeManagedSpillDeletion(file, sessionId, identity)) return;
+		return SessionManager.deleteManagedCandidate(file, ownership, sessionId, { ...identity });
+	}
+	return SessionManager.deleteExplicitCandidate(file, ownership, sessionId, { ...identity });
+}
+
+async function embeddedTranscriptPresent(file: string, expectedSessionId: string): Promise<boolean> {
+	if (!file.endsWith(".jsonl"))
+		throw new SessionDeleteVerificationError("containment", "Transcript path is not a .jsonl file");
+	if (!expectedSessionId) throw new SessionDeleteVerificationError("identity", "Expected session id is required");
+	// A dangling link is an occupied name, not authority to clean siblings.
+	try {
+		if (!(await fs.lstat(file)).isFile())
+			throw new SessionDeleteVerificationError("identity", "Transcript is not a regular file");
+		return true;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		return false;
+	}
+}
+
+async function finishMissingManagedDeletion(file: string, expectedSessionId: string): Promise<void> {
+	if (!(await resumeManagedSpillDeletion(file, expectedSessionId)))
+		new FileSessionStorage().assertMissingManagedSessionEmpty(file);
+}
+
+/** Resume recorded cleanup or verify absence. Never start deletion of a live transcript, even with the same ID. */
+export async function resumeMissingManagedSessionDeletion(file: string, expectedSessionId: string): Promise<void> {
+	if (await embeddedTranscriptPresent(file, expectedSessionId))
+		throw new SessionDeleteVerificationError("identity", "Managed transcript path is occupied");
+	await finishMissingManagedDeletion(file, expectedSessionId);
+}
+
+/**
+ * Resume only a recorded private explicit-delete plan, or verify that no derived
+ * payload remains. Never start deletion of a live transcript, even with the same
+ * ID, and never capture or seal a new retirement generation.
+ */
+export async function resumeMissingExplicitSessionDeletion(
+	file: string,
+	expectedSessionId: string,
+	owner?: { readonly surface: SessionOwnerSurface },
+): Promise<void> {
+	if (await embeddedTranscriptPresent(file, expectedSessionId))
+		throw new SessionDeleteVerificationError("identity", "Explicit transcript path is occupied");
+	await SessionManager.resumeMissingExplicitSessionDeletion(file, embeddedOwnership(owner), expectedSessionId);
+}
+
+/**
+ * The embedding must first release its writer and remove the durable catalog reference. The
+ * deletion uses the configured ownership policy. Only enforce mode rejects a competing
+ * holder; observe and off modes are not exclusive.
+ */
+export async function deleteEmbeddedSession(
+	file: string,
+	options: {
+		managed?: true;
+		owner?: { readonly surface: SessionOwnerSurface };
+		/** Refuse to unlink unless the transcript header still names this SDK session id. */
+		expectedSessionId: string;
+		/** Bind deletion to the exact transcript observed when the host authorized removal. */
+		expectedIdentity?: Readonly<SessionStorageFileIdentity>;
+	},
+): Promise<void> {
+	const expectedSessionId = options?.expectedSessionId;
+	const expectedIdentity = options?.expectedIdentity === undefined ? undefined : { ...options.expectedIdentity };
+	const managed = options?.managed;
+	const ownership = embeddedOwnership(options?.owner);
+	const present = await embeddedTranscriptPresent(file, expectedSessionId);
+	if (expectedIdentity && !present)
+		throw new SessionDeleteVerificationError("identity", "Expected transcript is absent");
+	if (!managed) return SessionManager.deleteExplicitCandidate(file, ownership, expectedSessionId, expectedIdentity);
+	if (!present) return finishMissingManagedDeletion(file, expectedSessionId);
+	if (await resumeManagedSpillDeletion(file, expectedSessionId, expectedIdentity)) return;
+	await SessionManager.deleteManagedCandidate(file, ownership, expectedSessionId, expectedIdentity);
 }

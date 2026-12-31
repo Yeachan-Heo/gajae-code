@@ -1,15 +1,16 @@
 import { scheduler } from "node:timers/promises";
 import { getClaudeCodeVersion } from "../providers/claude-code-version";
-import type {
-	CredentialRankingStrategy,
-	UsageAmount,
-	UsageFetchContext,
-	UsageFetchParams,
-	UsageLimit,
-	UsageProvider,
-	UsageReport,
-	UsageStatus,
-	UsageWindow,
+import {
+	type CredentialRankingStrategy,
+	UsageAccessDeniedError,
+	type UsageAmount,
+	type UsageFetchContext,
+	type UsageFetchParams,
+	type UsageLimit,
+	type UsageProvider,
+	type UsageReport,
+	type UsageStatus,
+	type UsageWindow,
 } from "../usage";
 import { isRecord, toNumber } from "../utils";
 
@@ -75,6 +76,8 @@ interface ClaudeUsageResponse {
 type ClaudeUsagePayload = {
 	payload: ClaudeUsageResponse;
 	orgId?: string;
+	/** When the provider answered `/usage`. */
+	fetchedAt: number;
 };
 
 function parseIsoTime(value: string | undefined): number | undefined {
@@ -207,22 +210,28 @@ async function fetchUsagePayload(
 
 	let lastPayload: ClaudeUsageResponse | null = null;
 	let lastOrgId: string | undefined;
+	let lastFetchedAt = 0;
 	for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
 		try {
 			const response = await ctx.fetch(url, { headers, signal });
+			const fetchedAt = Date.now();
 			const orgId = response.headers.get("anthropic-organization-id")?.trim() || undefined;
 			lastOrgId = orgId ?? lastOrgId;
 
 			if (!response.ok) {
 				const retryable = isRetryableStatus(response.status);
-				const delayMs = nextRetryDelayMs(attempt, response.headers.get("retry-after"), deadlineAt);
+				const retryAfter = response.headers.get("retry-after");
+				const delayMs = nextRetryDelayMs(attempt, retryAfter, deadlineAt);
 				ctx.logger?.warn("Claude usage fetch failed", {
 					status: response.status,
 					statusText: response.statusText,
 					attempt,
 					willRetry: retryable && delayMs !== undefined,
 				});
+				if (response.status === 403) throw new UsageAccessDeniedError("anthropic");
 				if (!retryable) return null;
+				if (delayMs === undefined && retryAfter?.trim())
+					ctx.onRetryAfter?.(fetchedAt + retryDelayMs(attempt, retryAfter));
 				if (!(await waitBeforeRetry(delayMs, signal, ctx.retryWait))) break;
 				continue;
 			}
@@ -231,7 +240,8 @@ async function fetchUsagePayload(
 			if (isRecord(parsed)) {
 				const payload = parsed as ClaudeUsageResponse;
 				lastPayload = payload;
-				if (hasUsageData(payload)) return { payload, orgId };
+				lastFetchedAt = fetchedAt;
+				if (hasUsageData(payload)) return { payload, orgId, fetchedAt };
 			}
 
 			const delayMs = nextRetryDelayMs(attempt, null, deadlineAt);
@@ -241,6 +251,7 @@ async function fetchUsagePayload(
 			});
 			if (!(await waitBeforeRetry(delayMs, signal, ctx.retryWait))) break;
 		} catch (error) {
+			if (error instanceof UsageAccessDeniedError) throw error;
 			if (isAbortError(error, signal)) return null;
 			const delayMs = nextRetryDelayMs(attempt, null, deadlineAt);
 			ctx.logger?.warn("Claude usage fetch error", {
@@ -252,7 +263,7 @@ async function fetchUsagePayload(
 		}
 	}
 
-	return lastPayload ? { payload: lastPayload, orgId: lastOrgId } : null;
+	return lastPayload ? { payload: lastPayload, orgId: lastOrgId, fetchedAt: lastFetchedAt } : null;
 }
 
 interface ClaudeProfile {
@@ -432,7 +443,9 @@ async function fetchClaudeUsage(params: UsageFetchParams, ctx: UsageFetchContext
 
 	const report: UsageReport = {
 		provider: params.provider,
-		fetchedAt: Date.now(),
+		// When usage was answered, not when the profile lookup above finished: a
+		// refusal received in between is newer than this report.
+		fetchedAt: payloadResult.fetchedAt,
 		limits,
 		metadata: {
 			endpoint: url,

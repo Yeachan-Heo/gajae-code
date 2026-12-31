@@ -4,6 +4,23 @@ import { SelectorController } from "@gajae-code/coding-agent/modes/controllers/s
 import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/types";
 import type { SlashCommand } from "@gajae-code/tui";
 import { SessionHeldError } from "../../../src/session/session-owner-holder";
+import { createMainRootStub } from "../../helpers/main-root-stub";
+
+function attachMainRoot(ctx: InteractiveModeContext): void {
+	const context = ctx as unknown as {
+		editor: unknown;
+		editorContainer: { clear(): void; addChild(child: unknown): void; detachChild?(child: unknown): void };
+		ui: { setFocus(component: unknown): void; requestRender(): void };
+		restoreComposer?: () => void;
+		mainRoot?: unknown;
+	};
+	context.mainRoot = createMainRootStub({
+		editor: context.editor,
+		editorContainer: context.editorContainer,
+		ui: context.ui,
+		getRestoreComposer: () => context.restoreComposer,
+	});
+}
 
 describe("SelectorController command palette", () => {
 	it("surfaces rejected handlers without an unhandled rejection", async () => {
@@ -18,6 +35,7 @@ describe("SelectorController command palette", () => {
 			ui: { setFocus: vi.fn(), requestRender: vi.fn() },
 			showError,
 		} as unknown as InteractiveModeContext;
+		attachMainRoot(ctx);
 		const controller = new SelectorController(ctx);
 		const unhandled = vi.fn();
 		process.on("unhandledRejection", unhandled);
@@ -49,6 +67,7 @@ describe("SelectorController command palette", () => {
 			ui: { setFocus: vi.fn(), requestRender: vi.fn() },
 			showError,
 		} as unknown as InteractiveModeContext;
+		attachMainRoot(ctx);
 		const refusal = new SessionHeldError("held-session-5", { surface: "terminal", pid: 4646 });
 		new SelectorController(ctx).showCommandPalette(
 			[{ name: "drop", description: "Drop" }] as SlashCommand[],
@@ -74,6 +93,7 @@ describe("SelectorController command palette", () => {
 			ui: { setFocus: vi.fn(), requestRender: vi.fn() },
 			showError,
 		} as unknown as InteractiveModeContext;
+		attachMainRoot(ctx);
 		const controller = new SelectorController(ctx);
 
 		controller.showCommandPalette(
@@ -106,6 +126,7 @@ describe("SelectorController command palette", () => {
 			ui: { setFocus: vi.fn(), requestRender: vi.fn() },
 			showError: vi.fn(() => order.push("error")),
 		} as unknown as InteractiveModeContext;
+		attachMainRoot(ctx);
 		const controller = new SelectorController(ctx);
 
 		controller.showCommandPalette(
@@ -148,6 +169,7 @@ describe("SelectorController command palette", () => {
 			ui: { setFocus: vi.fn(), requestRender: vi.fn() },
 			showError: vi.fn(),
 		} as unknown as InteractiveModeContext;
+		attachMainRoot(ctx);
 		const controller = new SelectorController(ctx);
 
 		controller.showCommandPalette(

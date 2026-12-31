@@ -207,6 +207,19 @@ function makeSiblingTarget(fixture: Fixture): SiblingTarget {
 	return { scope, transcriptPath, candidate };
 }
 
+function addQuarantineDev(evidence: TaskArtifactOwnerDeletionEvidence): TaskArtifactOwnerDeletionEvidence {
+	return {
+		...evidence,
+		treeSnapshot: {
+			...evidence.treeSnapshot,
+			entries: evidence.treeSnapshot.entries.map(entry => ({
+				...entry,
+				quarantineDev: entry.quarantineDev ?? entry.dev,
+			})),
+		},
+	};
+}
+
 function removeTranscript(scope: ManagedScope, transcriptPath: string): void {
 	const context = taskArtifactOwnerStorageContextForScope(scope);
 	const identity = managedDirectoryIdentityForScope(scope);
@@ -322,6 +335,37 @@ describe("managed GC owner-cleanup API", () => {
 				sessionId: fixture.sessionId,
 				taskArtifactOwnerDeletionEvidence: fixture.evidence,
 			});
+		});
+	});
+
+	it("accepts additive quarantineDev provenance in tombstone owner cleanup guards", async () => {
+		const fixtureWithJournalProvenance = makeFixture();
+		const journalEvidence = addQuarantineDev(fixtureWithJournalProvenance.evidence);
+		await withAuthority(fixtureWithJournalProvenance, async authority => {
+			await authority.publishReceipt({
+				...authority.bindTarget(fixtureWithJournalProvenance.transcriptPath),
+				state: "prepared",
+				taskArtifactOwnerDeletionEvidence: journalEvidence,
+			});
+			const prepared = await prepareManagedGcOwnerTarget(authority, {
+				...fixtureWithJournalProvenance.candidate,
+				taskArtifactOwnerDeletionEvidence: fixtureWithJournalProvenance.evidence,
+			});
+			expect(prepared.taskArtifactOwnerDeletionEvidence).toEqual(journalEvidence);
+		});
+
+		const fixtureWithTombstoneProvenance = makeFixture();
+		const tombstoneEvidence = addQuarantineDev(fixtureWithTombstoneProvenance.evidence);
+		await withAuthority(fixtureWithTombstoneProvenance, async authority => {
+			await prepareManagedGcOwnerTarget(authority, fixtureWithTombstoneProvenance.candidate);
+			const target = {
+				...fixtureWithTombstoneProvenance.candidate,
+				taskArtifactOwnerDeletionEvidence: tombstoneEvidence,
+			};
+			const prepared = await prepareManagedGcOwnerTarget(authority, target);
+			expect(prepared.taskArtifactOwnerDeletionEvidence).toEqual(fixtureWithTombstoneProvenance.evidence);
+			const fields = await managedGcOwnerDeleteFields(authority, target);
+			expect(fields.taskArtifactOwnerDeletionEvidence).toEqual(fixtureWithTombstoneProvenance.evidence);
 		});
 	});
 

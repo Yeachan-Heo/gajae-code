@@ -48,6 +48,7 @@ export async function promptHeldSession(
 			// As in `selectSession`: finish the stdin dispatch before detaching, then resolve.
 			setImmediate(() => {
 				ui.stop();
+				ui.dispose();
 				resolve(choice);
 			});
 		},
@@ -83,6 +84,7 @@ export async function selectSession(
 		// pause or restore the terminal underneath the next TUI's startup.
 		setImmediate(() => {
 			ui.stop();
+			ui.dispose();
 			resolve(selection);
 		});
 	};

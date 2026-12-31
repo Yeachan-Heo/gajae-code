@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { renameNoReplacePath } from "@gajae-code/natives";
+import * as piNatives from "@gajae-code/natives";
 import { getAgentDir, isEnoent, isFsError, logger } from "@gajae-code/utils";
 import { JSONC, YAML } from "bun";
 import type { ZodType } from "zod/v4";
@@ -48,7 +48,7 @@ function discardStaged(tmpPath: string): void {
 
 /** Publish the completed private file when `link` is not supported. Never replaces `ymlPath`. */
 function publishStagedWithoutHardLink(tmpPath: string, ymlPath: string): void {
-	const published = renameNoReplacePath(tmpPath, ymlPath);
+	const published = piNatives.renameNoReplacePath(tmpPath, ymlPath);
 	if (!published.ok && published.reason !== "destination_exists") {
 		discardStaged(tmpPath);
 		throw new Error(`config migration could not publish without a hard link (${published.reason})`);

@@ -681,12 +681,21 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
 					return { ...m, attribution: m.attribution ?? "agent" };
 				case "assistant":
 					return m;
-				case "toolResult":
-					return {
-						...m,
-						content: frameDebugToolResult(m as ToolResultMessage),
-						attribution: m.attribution ?? "agent",
+				case "toolResult": {
+					const toolResult = m as ToolResultMessage;
+					const converted: ToolResultMessage = {
+						role: "toolResult",
+						toolCallId: toolResult.toolCallId,
+						toolName: toolResult.toolName,
+						content: frameDebugToolResult(toolResult),
+						isError: toolResult.isError,
+						attribution: toolResult.attribution ?? "agent",
+						timestamp: toolResult.timestamp,
 					};
+					if (toolResult.providerMetadata !== undefined) converted.providerMetadata = toolResult.providerMetadata;
+					if (toolResult.prunedAt !== undefined) converted.prunedAt = toolResult.prunedAt;
+					return converted;
+				}
 				default:
 					m satisfies never;
 					return undefined;

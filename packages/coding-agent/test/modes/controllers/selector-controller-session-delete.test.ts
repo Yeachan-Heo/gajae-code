@@ -9,6 +9,7 @@ import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/type
 import type { SessionInfo } from "@gajae-code/coding-agent/session/session-manager";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { FileSessionStorage } from "@gajae-code/coding-agent/session/session-storage";
+import { createMainRootStub } from "../../helpers/main-root-stub";
 
 type TestContext = InteractiveModeContext & {
 	editorContainer: {
@@ -46,6 +47,7 @@ function createContext(currentSessionFile: string): {
 	prepareManagedCandidateForStrictAdoption: Mock<(targetPath: string) => Promise<string>>;
 	listForResumePickerReadOnly: Mock<(scope?: "current" | "all") => Promise<SessionInfo[]>>;
 	switchSession: Mock<(targetPath: string) => Promise<boolean>>;
+	setTemporaryBottomChrome: Mock<(active: boolean) => void>;
 } {
 	const calls: string[] = [];
 	let managedDestination = false;
@@ -79,6 +81,7 @@ function createContext(currentSessionFile: string): {
 		sessionId = targetPath;
 		return true;
 	});
+	const setTemporaryBottomChrome = vi.fn<(active: boolean) => void>();
 	const prepareManagedCandidateForStrictAdoption = vi.fn(async (targetPath: string) => targetPath);
 	const listForResumePickerReadOnly = vi.fn(async (_scope?: "current" | "all") => [] as SessionInfo[]);
 	const ctx = {
@@ -86,6 +89,7 @@ function createContext(currentSessionFile: string): {
 		editor: {},
 		ui: {
 			setFocus: vi.fn(),
+			setTemporaryBottomChrome,
 			requestRender: vi.fn(() => {
 				calls.push("ui.requestRender");
 			}),
@@ -174,6 +178,19 @@ function createContext(currentSessionFile: string): {
 		showHookConfirm,
 		shutdown: vi.fn(async () => undefined),
 	} as unknown as TestContext;
+	const context = ctx as unknown as {
+		editor: unknown;
+		editorContainer: typeof editorContainer;
+		ui: { setFocus(component: unknown): void; requestRender(): void };
+		restoreComposer?: () => void;
+		mainRoot?: unknown;
+	};
+	context.mainRoot = createMainRootStub({
+		editor: context.editor,
+		editorContainer,
+		ui: context.ui,
+		getRestoreComposer: () => context.restoreComposer,
+	});
 
 	return {
 		ctx,
@@ -192,6 +209,7 @@ function createContext(currentSessionFile: string): {
 		prepareManagedCandidateForStrictAdoption,
 		listForResumePickerReadOnly,
 		switchSession,
+		setTemporaryBottomChrome,
 	};
 }
 
@@ -394,12 +412,15 @@ describe("SelectorController session deletion", () => {
 	});
 
 	it("lists sessions through the active manager's captured destination authority", async () => {
-		const { ctx, listForResumePickerReadOnly } = createContext("/tmp/project/sessions/a.jsonl");
+		const { ctx, listForResumePickerReadOnly, setTemporaryBottomChrome } = createContext(
+			"/tmp/project/sessions/a.jsonl",
+		);
 		const controller = new SelectorController(ctx);
 
 		await controller.showSessionSelector();
 
 		expect(listForResumePickerReadOnly).toHaveBeenCalledWith();
+		expect(setTemporaryBottomChrome.mock.calls).toEqual([[true]]);
 	});
 
 	it("leaves startup-only sessions out of the /resume selector (#8028)", async () => {

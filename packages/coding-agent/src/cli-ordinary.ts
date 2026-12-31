@@ -136,6 +136,12 @@ export async function runOrdinaryCli(argv: string[]): Promise<void> {
 			return;
 		}
 	}
+	// Pure `--version` / `-v` fast exit after admission & malloc-env boundaries,
+	// avoiding the `cli-main` and root-flags import graph entirely.
+	if (argv.length === 1 && (argv[0] === "--version" || argv[0] === "-v")) {
+		process.stdout.write(`${APP_NAME}/${VERSION}\n`);
+		return;
+	}
 	if (argv.length >= 2 && argv[0] === "internal" && argv[1] === "broker-hop") {
 		await runBrokerHopFromArgv(argv.slice(2));
 		return;

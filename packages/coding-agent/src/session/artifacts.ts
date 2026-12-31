@@ -10,18 +10,11 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import {
-	exactRemoveDirectoryTree,
-	exactUnlink,
-	exactUnlinkDirect,
-	type NativeDirectoryTreeEntry,
-	type NativeDirectoryTreeSnapshot,
-	renameNoReplacePath,
-	renameNoReplacePathAsync,
-	snapshotDirectoryTree,
-} from "@gajae-code/natives";
+import type { NativeDirectoryTreeEntry, NativeDirectoryTreeSnapshot } from "@gajae-code/natives";
+import * as piNatives from "@gajae-code/natives";
 import { logger } from "@gajae-code/utils";
 import {
+	canonicalDeviceId,
 	canonicalFileId,
 	MANAGED_ARTIFACT_MAX_FILE_BYTES,
 	type ManagedFileSnapshot,
@@ -41,6 +34,7 @@ import {
 	ManagedSessionDescendantStore,
 	ManagedTreeMoveOutcomeError,
 	managedDirectoryRoot,
+	managedDirectoryRootFromStat,
 	publishManagedFileNoReplace,
 	publishManagedFileNoReplaceSync,
 	removePublishedFileExpected,
@@ -313,7 +307,7 @@ export class ArtifactManager {
 		const current = fsSync.lstatSync(directory, { bigint: true });
 		if (
 			!current.isDirectory() ||
-			canonicalFileId(current.dev) !== this.#issuedPathRoot.dev ||
+			canonicalDeviceId(current.dev) !== this.#issuedPathRoot.dev ||
 			canonicalFileId(current.ino) !== this.#issuedPathRoot.ino
 		)
 			throw new Error("artifact_staging_root_changed");
@@ -854,7 +848,7 @@ export class ArtifactManager {
 
 	#inventory(directory = this.#dir): NativeDirectoryTreeSnapshot {
 		if (this.#store) return this.#store.captureTree("");
-		const result = snapshotDirectoryTree(directory);
+		const result = piNatives.snapshotDirectoryTree(directory);
 		if (!result.ok || !result.snapshot) throw new Error(result.code ?? "unsafe_staged_artifact");
 		const tree = result.snapshot;
 		if (tree.rootDev !== String(this.#issuedPathRoot?.dev) || tree.rootIno !== String(this.#issuedPathRoot?.ino))
@@ -965,18 +959,19 @@ export class ArtifactManager {
 			const temporary = fsSync.mkdtempSync(path.join(parentRoot.canonicalPath, ".issuing-"));
 			const initial = fsSync.lstatSync(temporary, { bigint: true });
 			if (!initial.isDirectory()) throw new Error("unsafe_staged_artifact");
+			// Capture the full native identity while the private directory is still
+			// at its issuing path, then bind that identity to the published name.
 			pathRoot = {
+				...managedDirectoryRootFromStat(temporary, initial),
 				canonicalPath: path.join(parentRoot.canonicalPath, attemptId),
-				dev: canonicalFileId(initial.dev),
-				ino: canonicalFileId(initial.ino),
 			};
 			const outcome = classifyNativePublishOutcome(
-				await renameNoReplacePathAsync(temporary, pathRoot.canonicalPath),
+				await piNatives.renameNoReplacePathAsync(temporary, pathRoot.canonicalPath),
 			);
 			if (mayCleanCurrentStaging(outcome)) {
 				// Never remove a reused or populated name. A filesystem without
 				// exact detach support must retain the private directory instead.
-				const { snapshot, ok } = snapshotDirectoryTree(temporary);
+				const { snapshot, ok } = piNatives.snapshotDirectoryTree(temporary);
 				if (
 					ok &&
 					snapshot &&
@@ -984,7 +979,7 @@ export class ArtifactManager {
 					snapshot.rootIno === String(pathRoot.ino) &&
 					snapshot.entries.every(entry => !entry.relativePath)
 				) {
-					const cleanup = exactRemoveDirectoryTree(temporary, snapshot, {
+					const cleanup = piNatives.exactRemoveDirectoryTree(temporary, snapshot, {
 						dev: parentRoot.dev,
 						ino: parentRoot.ino,
 					});
@@ -1276,7 +1271,7 @@ export class ArtifactManager {
 			if (!root) throw new Error("unsafe_staged_artifact");
 			const parent = fsSync.lstatSync(path.dirname(this.#dir), { bigint: true });
 			const quarantineName = `.retiring-${randomUUID()}`;
-			const result = exactUnlink(this.#dir, {
+			const result = piNatives.exactUnlink(this.#dir, {
 				directory: true,
 				dev: BigInt(root.dev),
 				ino: BigInt(root.ino),
@@ -1298,7 +1293,7 @@ export class ArtifactManager {
 					if (
 						current?.isDirectory() &&
 						(String(current.dev) !== root.dev || String(current.ino) !== root.ino) &&
-						renameNoReplacePath(recovery, this.#dir).ok
+						piNatives.renameNoReplacePath(recovery, this.#dir).ok
 					)
 						recovery = undefined;
 				}
@@ -1363,7 +1358,7 @@ export class ArtifactManager {
 				if (!held.isFile() || held.dev !== BigInt(file.dev) || held.ino !== BigInt(file.ino))
 					throw new Error("artifact_staging_inventory_changed");
 			}
-			const removed = exactUnlinkDirect(pathname, {
+			const removed = piNatives.exactUnlinkDirect(pathname, {
 				dev: BigInt(file.dev),
 				ino: BigInt(file.ino),
 				nlink: 1n,
@@ -1416,7 +1411,7 @@ export class ArtifactManager {
 					} finally {
 						fsSync.closeSync(recovery);
 					}
-					const restored = renameNoReplacePath(retained, pathname);
+					const restored = piNatives.renameNoReplacePath(retained, pathname);
 					if (!restored.ok)
 						throw new Error(`artifact_staging_inventory_changed; recovery: ${retained}`, { cause: restored });
 					throw new Error("artifact_staging_inventory_changed");
@@ -1504,7 +1499,7 @@ export class ArtifactManager {
 			if (!root?.isDirectory()) throw new Error("unsafe_staged_artifact");
 			this.#assertPathRoot();
 			const bound = this.#issuedPathRoot ?? managedDirectoryRoot(this.#dir);
-			if (bound.dev !== canonicalFileId(root.dev) || bound.ino !== canonicalFileId(root.ino))
+			if (bound.dev !== canonicalDeviceId(root.dev) || bound.ino !== canonicalFileId(root.ino))
 				throw new Error("unsafe_staged_artifact");
 			store = new ManagedSessionDescendantStore(
 				bound,

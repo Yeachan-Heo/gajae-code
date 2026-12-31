@@ -187,6 +187,7 @@ function captureTaskExecutionScope(session: ToolSession): {
 	]);
 	for (const key of [
 		"getSessionFile",
+		"getHostSessionStorage",
 		"getSessionSpawns",
 		"getSessionId",
 		"getAsyncEndpointId",
@@ -2595,6 +2596,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						persistArtifacts: hasDurableOutputBacking,
 						artifactsDir: effectiveArtifactsDir,
 						managedPersistence,
+						hostSessionStorage: session.getHostSessionStorage?.(),
 						contextFile: contextFilePath,
 						ircAvailable: hasAvailableIrcTool(session),
 						enableLsp: subagentLspEnabled,
@@ -2695,6 +2697,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						persistArtifacts: hasDurableOutputBacking,
 						artifactsDir: effectiveArtifactsDir,
 						managedPersistence,
+						hostSessionStorage: session.getHostSessionStorage?.(),
 						contextFile: contextFilePath,
 						ircAvailable: hasAvailableIrcTool(session),
 						enableLsp: subagentLspEnabled,

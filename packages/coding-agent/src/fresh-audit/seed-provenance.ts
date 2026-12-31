@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import * as path from "node:path";
 import type { ImageContent, TextContent } from "@gajae-code/ai/core";
-import { flushDirectoryEntryPath } from "@gajae-code/natives";
+import * as piNatives from "@gajae-code/natives";
 import { getBlobsDir } from "@gajae-code/utils";
 import { canonicalJson } from "../sdk/broker/canonical-json";
 import { buildStoredSessionEntries } from "../sdk/session-readonly/format";
@@ -153,7 +153,8 @@ function cleanupProof(record: RestartSeedProvenance, intentDigest: string): stri
 async function syncSuccessorDirectory(sessionFile: string): Promise<void> {
 	const parent = path.dirname(sessionFile);
 	if (process.platform === "win32") {
-		if (!flushDirectoryEntryPath(parent).ok) throw new Error("Could not sync restart transcript directory.");
+		if (!piNatives.flushDirectoryEntryPath(parent).ok)
+			throw new Error("Could not sync restart transcript directory.");
 		return;
 	}
 	const handle = await fsPromises.open(parent, "r");

@@ -1,7 +1,12 @@
 import { beforeAll, expect, test } from "bun:test";
 import type { AgentEvent } from "@gajae-code/agent-core";
-import { type MouseEvent, visibleWidth } from "@gajae-code/tui";
+import { DEFAULT_WHEEL_LINES, type MouseEvent, type Terminal, TUI, visibleWidth } from "@gajae-code/tui";
 import { Settings } from "../src/config/settings";
+import {
+	formatAttachCommand,
+	formatAttachCommandAffordance,
+	resolveAttachCommandLauncher,
+} from "../src/modes/attach-command";
 import type { JobsOverlayController } from "../src/modes/components/jobs-overlay";
 import { SessionHub } from "../src/modes/components/session-hub";
 import { SessionObserverOverlayComponent } from "../src/modes/components/session-observer-overlay";
@@ -33,6 +38,8 @@ interface FixtureOptions {
 	id?: string;
 	jobs?: JobsSnapshot;
 	withTasks?: boolean;
+	attachAgentDir?: string;
+	copyToClipboard?: (text: string) => unknown;
 }
 
 async function fixture(options: FixtureOptions = {}) {
@@ -116,6 +123,8 @@ async function fixture(options: FixtureOptions = {}) {
 			actions.push(`steer:${id}:${text}`);
 		},
 		requestRender: () => {},
+		attachAgentDir: options.attachAgentDir ?? "/tmp/gjc-agent",
+		copyToClipboard: options.copyToClipboard,
 	});
 	const offRoster = service.onRosterChange(() => sessions.refreshFromRegistry());
 	const jobs: JobsOverlayController & { acked: boolean } = {
@@ -491,6 +500,177 @@ test("manual transcript anchor survives new output and resize until G resumes fo
 	expect(followed).not.toContain("New output — G to follow");
 	expect(followed).toContain("alpha line 15");
 	await f.dispose();
+});
+
+test("hosted detail shows the attach command hint and copies it with a", async () => {
+	const copied: string[] = [];
+	const f = await fixture({
+		copyToClipboard: text => {
+			copied.push(text);
+		},
+	});
+	try {
+		f.focus("alpha");
+		await flush(6);
+		const before = f.view(120, 36);
+		expect(before).toContain("attach from another terminal: gjc attach alpha --agent-dir /tmp/gjc-agent");
+		expect(before).toContain("a:attach");
+		f.hub.handleInput("a");
+		expect(copied).toEqual(["gjc attach alpha --agent-dir /tmp/gjc-agent"]);
+		expect(f.view(120, 36)).toContain(
+			"Attach from another terminal: gjc attach alpha --agent-dir /tmp/gjc-agent (copied)",
+		);
+	} finally {
+		await f.dispose();
+	}
+});
+
+test("attach command quoting preserves an agent directory with spaces and quotes", async () => {
+	const copied: string[] = [];
+	const f = await fixture({
+		attachAgentDir: "/tmp/gjc agent/it's",
+		copyToClipboard: text => {
+			copied.push(text);
+		},
+	});
+	try {
+		f.focus("alpha");
+		await flush(6);
+		expect(f.view(120, 36)).toContain(
+			"attach from another terminal: gjc attach alpha --agent-dir '/tmp/gjc agent/it'\\''s'",
+		);
+		f.hub.handleInput("a");
+		expect(copied).toEqual(["gjc attach alpha --agent-dir '/tmp/gjc agent/it'\\''s'"]);
+	} finally {
+		await f.dispose();
+	}
+});
+
+test("attach copy waits for clipboard delivery and reports SSH failures", async () => {
+	const pending: Array<ReturnType<typeof Promise.withResolvers<void>>> = [];
+	const f = await fixture({
+		copyToClipboard: () => {
+			const deferred = Promise.withResolvers<void>();
+			pending.push(deferred);
+			return deferred.promise;
+		},
+	});
+	try {
+		f.focus("alpha");
+		await flush(6);
+		f.hub.handleInput("a");
+		await flush();
+		expect(pending).toHaveLength(1);
+		const waiting = f.view(120, 36);
+		expect(waiting).toContain("Attach from another terminal: gjc attach alpha --agent-dir /tmp/gjc-agent");
+		expect(waiting).not.toContain("(copied)");
+		pending[0]!.resolve();
+		await flush();
+		expect(f.view(120, 36)).toContain(
+			"Attach from another terminal: gjc attach alpha --agent-dir /tmp/gjc-agent (copied)",
+		);
+
+		f.hub.handleInput("a");
+		await flush();
+		expect(pending).toHaveLength(2);
+		expect(f.view(120, 36)).not.toContain("(copied)");
+		pending[1]!.reject(new Error("ssh clipboard delivery failed"));
+		await flush();
+		const failed = f.view(120, 36);
+		expect(failed).toContain("Failed to copy attach command: ssh clipboard delivery failed");
+		expect(failed).not.toContain("(copied)");
+	} finally {
+		await f.dispose();
+	}
+});
+
+test("windows attach commands default to cmd.exe quoting and offer PowerShell quoting", () => {
+	expect(formatAttachCommand("alpha", "C:\\Users\\O'Brien\\gjc agent", "win32")).toBe(
+		'gjc attach alpha --agent-dir "C:\\Users\\O\'Brien\\gjc agent"',
+	);
+	expect(formatAttachCommand("alpha", "C:\\Users\\O'Brien\\gjc agent", "win32", "powershell")).toBe(
+		"gjc attach 'alpha' --agent-dir 'C:\\Users\\O''Brien\\gjc agent'",
+	);
+	expect(formatAttachCommandAffordance('gjc attach alpha --agent-dir "C:\\gjc agent"', "win32")).toBe(
+		'cmd.exe: gjc attach alpha --agent-dir "C:\\gjc agent"',
+	);
+	const percentPrefix = "powershell -NoLogo -NoProfile -EncodedCommand ";
+	const percentCmd = formatAttachCommand("alpha", "C:\\Users\\%USERNAME%\\gjc%PATH%", "win32");
+	expect(percentCmd).not.toContain("%");
+	expect(percentCmd.startsWith(percentPrefix)).toBe(true);
+	const percentEncoded = percentCmd.slice(percentPrefix.length);
+	expect(/^[A-Za-z0-9+/]+=*$/u.test(percentEncoded)).toBe(true);
+	expect(Buffer.from(percentEncoded, "base64").toString("utf16le")).toBe(
+		"gjc attach 'alpha' --agent-dir 'C:\\Users\\%USERNAME%\\gjc%PATH%'",
+	);
+	const percentSession = formatAttachCommand("a%PATH%", "C:\\gjc agent", "win32");
+	expect(percentSession).not.toContain("%");
+	expect(percentSession.startsWith(percentPrefix)).toBe(true);
+	expect(Buffer.from(percentSession.slice(percentPrefix.length), "base64").toString("utf16le")).toBe(
+		"gjc attach 'a%PATH%' --agent-dir 'C:\\gjc agent'",
+	);
+	for (const agentDir of ["C:\\Users\\a!USERNAME!\\gjc agent", "C:\\Users\\a!\\gjc"]) {
+		const cmd = formatAttachCommand("alpha", agentDir, "win32");
+		expect(cmd).not.toContain("!");
+		const prefix = "powershell -NoLogo -NoProfile -EncodedCommand ";
+		expect(cmd.startsWith(prefix)).toBe(true);
+		const encoded = cmd.slice(prefix.length);
+		expect(/^[A-Za-z0-9+/]+=*$/u.test(encoded)).toBe(true);
+		expect(Buffer.from(encoded, "base64").toString("utf16le")).toBe(
+			`gjc attach 'alpha' --agent-dir '${agentDir.replaceAll("'", "''")}'`,
+		);
+	}
+	expect(formatAttachCommand("alpha", "C:\\Users\\a!USERNAME!\\gjc agent", "win32", "powershell")).toBe(
+		"gjc attach 'alpha' --agent-dir 'C:\\Users\\a!USERNAME!\\gjc agent'",
+	);
+});
+
+test("source-run attach commands use the active Bun launcher", () => {
+	expect(
+		resolveAttachCommandLauncher("linux", {
+			argv: ["/opt/bun/bin/bun", "/repo/packages/coding-agent/src/cli.ts"],
+			execPath: "/opt/bun/bin/bun",
+			compiled: false,
+		}),
+	).toEqual(["/opt/bun/bin/bun", "/repo/packages/coding-agent/src/cli.ts"]);
+	expect(
+		resolveAttachCommandLauncher("linux", {
+			argv: ["/opt/bun/bin/bun", "src/cli.ts"],
+			execPath: "/opt/bun/bin/bun",
+			cwd: "/repo/packages/coding-agent",
+			compiled: false,
+		}),
+	).toEqual(["/opt/bun/bin/bun", "/repo/packages/coding-agent/src/cli.ts"]);
+	expect(
+		resolveAttachCommandLauncher("linux", {
+			argv: ["/opt/bun/bin/bun", "/repo/packages/coding-agent/test/attach.test.ts"],
+			execPath: "/opt/bun/bin/bun",
+			compiled: false,
+		}),
+	).toEqual(["gjc"]);
+	expect(
+		resolveAttachCommandLauncher("linux", {
+			argv: ["gjc"],
+			execPath: "/home/user/.local/bin/gjc",
+			compiled: true,
+		}),
+	).toEqual(["gjc"]);
+	expect(
+		formatAttachCommand("alpha", "/tmp/gjc agent", "linux", undefined, [
+			"/opt/my bun/bun",
+			"/repo/with space/cli.ts",
+		]),
+	).toBe("'/opt/my bun/bun' '/repo/with space/cli.ts' attach alpha --agent-dir '/tmp/gjc agent'");
+	const percentLauncher = formatAttachCommand("alpha", "C:\\gjc agent", "win32", undefined, [
+		"C:\\Users\\%USERNAME%\\bun.exe",
+		"C:\\repo\\cli.ts",
+	]);
+	expect(percentLauncher).not.toContain("%");
+	const prefix = "powershell -NoLogo -NoProfile -EncodedCommand ";
+	expect(percentLauncher.startsWith(prefix)).toBe(true);
+	expect(Buffer.from(percentLauncher.slice(prefix.length), "base64").toString("utf16le")).toBe(
+		"'C:\\Users\\%USERNAME%\\bun.exe' 'C:\\repo\\cli.ts' attach 'alpha' --agent-dir 'C:\\gjc agent'",
+	);
 });
 
 test("long CJK labels keep source and state badges inside narrow width", async () => {
@@ -932,5 +1112,339 @@ test("session view keeps the main-style composer field visible with read-only st
 		expect(finished).not.toContain("Steer done · Task");
 	} finally {
 		await f.dispose();
+	}
+});
+
+test("wheel scrolls the wide Sessions preview transcript without moving roster focus or selection", async () => {
+	const f = await fixture({ withTasks: false });
+	try {
+		f.children.get("beta")!.read = async () => ({
+			entries: Array.from({ length: 40 }, (_, i) => ({
+				id: `beta-${i}`,
+				text: JSON.stringify({ role: "assistant", body: `beta line ${i}` }),
+			})),
+			truncated: false,
+			retentionGap: false,
+		});
+		f.keys("j");
+		await flush();
+		const before = f.view(120, 36);
+		expect(before).toContain("beta line 39");
+		expect(before).toContain("FOLLOW");
+		expect(f.sessions.onRoster).toBe(true);
+		const offset = f.sessions.captureView().scrollOffset;
+		const selectedEntry = f.sessions.selectedEntryId;
+		const rosterKey = f.sessions.rosterSelectionKey;
+		f.hub.handleMouse({
+			kind: "wheel",
+			direction: -1,
+			x: 100,
+			y: 10,
+			localX: 100,
+			localY: 10,
+		} as MouseEvent);
+		expect(f.sessions.onRoster).toBe(true);
+		expect(f.sessions.rosterSelectionKey).toBe(rosterKey);
+		expect(f.sessions.selectedEntryId).toBe(selectedEntry);
+		expect(f.sessions.followingTail).toBe(false);
+		expect(f.sessions.captureView().scrollOffset).toBe(offset - DEFAULT_WHEEL_LINES);
+		const after = f.view(120, 36);
+		expect(after).not.toContain("FOLLOW");
+		expect(after).not.toBe(before);
+	} finally {
+		await f.dispose();
+	}
+});
+
+test("wheel scrolls a focused Sessions transcript in wide and narrow layouts", async () => {
+	const f = await fixture({ withTasks: false });
+	try {
+		f.children.get("alpha")!.read = async () => ({
+			entries: Array.from({ length: 40 }, (_, i) => ({
+				id: `alpha-${i}`,
+				text: JSON.stringify({ role: "assistant", body: `alpha line ${i}` }),
+			})),
+			truncated: false,
+			retentionGap: false,
+		});
+		f.focus(f.alpha.handle);
+		await flush();
+		expect(f.view(120, 36)).toContain("alpha line 39");
+		const selectedEntry = f.sessions.selectedEntryId;
+		const wideOffset = f.sessions.captureView().scrollOffset;
+		f.hub.handleMouse({
+			kind: "wheel",
+			direction: -1,
+			x: 100,
+			y: 10,
+			localX: 100,
+			localY: 10,
+		} as MouseEvent);
+		expect(f.sessions.captureView().scrollOffset).toBe(wideOffset - DEFAULT_WHEEL_LINES);
+		expect(f.sessions.selectedEntryId).toBe(selectedEntry);
+		f.view(80, 24);
+		const narrowOffset = f.sessions.captureView().scrollOffset;
+		f.hub.handleMouse({
+			kind: "wheel",
+			direction: -1,
+			x: 40,
+			y: 10,
+			localX: 40,
+			localY: 10,
+		} as MouseEvent);
+		expect(f.sessions.captureView().scrollOffset).toBe(Math.max(0, narrowOffset - DEFAULT_WHEEL_LINES));
+		expect(f.sessions.selectedEntryId).toBe(selectedEntry);
+	} finally {
+		await f.dispose();
+	}
+});
+
+test("wheel over the Sessions roster never scrolls the preview", async () => {
+	const f = await fixture({ withTasks: false });
+	try {
+		f.children.get("beta")!.read = async () => ({
+			entries: Array.from({ length: 40 }, (_, i) => ({
+				id: `beta-${i}`,
+				text: JSON.stringify({ role: "assistant", body: `beta line ${i}` }),
+			})),
+			truncated: false,
+			retentionGap: false,
+		});
+		f.keys("j");
+		await flush();
+		const before = f.view(120, 36);
+		expect(before).toContain("beta line 39");
+		const offset = f.sessions.captureView().scrollOffset;
+		f.hub.handleMouse({
+			kind: "wheel",
+			direction: -1,
+			x: 5,
+			y: 10,
+			localX: 5,
+			localY: 10,
+		} as MouseEvent);
+		expect(f.sessions.captureView().scrollOffset).toBe(offset);
+		expect(f.sessions.followingTail).toBe(true);
+		expect(f.view(120, 36)).toBe(before);
+	} finally {
+		await f.dispose();
+	}
+});
+
+test("wheel scrolls the Jobs list and IRC history", async () => {
+	const jobs: JobsSnapshot = {
+		...EMPTY_JOBS_SNAPSHOT,
+		foldedJobs: Array.from({ length: 16 }, (_, i) => ({
+			id: `j${i}`,
+			kind: "bash",
+			label: `Job ${String(i).padStart(2, "0")}`,
+			generation: "g",
+			status: "completed",
+			backgrounded: true,
+			deliveryState: "delivered",
+		})),
+	};
+	const jobsFixture = await fixture({ withTasks: false, initial: "Jobs", jobs });
+	try {
+		const before = jobsFixture.view(120, 36).split("\n");
+		const firstJob = before.find(line => line.includes("Job 00"))!;
+		const marker = firstJob.slice(0, firstJob.indexOf("bash"));
+		expect(marker.trim().length).toBeGreaterThan(0);
+		jobsFixture.hub.handleMouse({
+			kind: "wheel",
+			direction: 1,
+			x: 50,
+			y: 10,
+			localX: 50,
+			localY: 10,
+		} as MouseEvent);
+		const after = jobsFixture.view(120, 36).split("\n");
+		const moved = after.find(line => line.includes("Job 03"))!;
+		expect(moved.slice(0, moved.indexOf("bash"))).toBe(marker);
+		expect(after.find(line => line.includes("Job 00"))!.slice(0, firstJob.indexOf("bash"))).not.toBe(marker);
+	} finally {
+		await jobsFixture.dispose();
+	}
+	const ircFixture = await fixture({ withTasks: false, initial: "IRC" });
+	try {
+		for (let i = 0; i < 40; i++)
+			ircFixture.ledger.observe({
+				observationId: String(i),
+				text: `검토 ${i}`,
+				timestamp: 1,
+				from: "alpha",
+				to: "beta",
+				kind: "incoming",
+			});
+		expect(ircFixture.view(80, 24)).toContain("검토 39");
+		ircFixture.hub.handleMouse({
+			kind: "wheel",
+			direction: -1,
+			x: 40,
+			y: 10,
+			localX: 40,
+			localY: 10,
+		} as MouseEvent);
+		const scrolled = ircFixture.view(80, 24);
+		expect(scrolled).toContain("검토 33");
+		expect(scrolled).not.toContain("검토 39");
+		ircFixture.hub.handleMouse({
+			kind: "wheel",
+			direction: 1,
+			x: 40,
+			y: 10,
+			localX: 40,
+			localY: 10,
+		} as MouseEvent);
+		expect(ircFixture.view(80, 24)).toContain("검토 39");
+	} finally {
+		await ircFixture.dispose();
+	}
+});
+
+function foldedJobsSnapshot(count: number): JobsSnapshot {
+	return {
+		...EMPTY_JOBS_SNAPSHOT,
+		foldedJobs: Array.from({ length: count }, (_, i) => ({
+			id: `j${i}`,
+			kind: "bash",
+			label: `Job ${String(i).padStart(2, "0")}`,
+			generation: "g",
+			status: "completed",
+			backgrounded: true,
+			deliveryState: "delivered",
+		})),
+	};
+}
+
+function wheelEvent(direction: -1 | 1): MouseEvent {
+	return { kind: "wheel", direction, x: 50, y: 10, localX: 50, localY: 10 } as MouseEvent;
+}
+
+function selectedRow(view: string, pattern: RegExp): string | undefined {
+	return view
+		.split("\n")
+		.find(line => /^\S/.test(line) && pattern.test(line))
+		?.match(pattern)?.[1];
+}
+
+test("wheel clamps the Jobs list at both ends and never wraps a short list", async () => {
+	const jobs = await fixture({ withTasks: false, initial: "Jobs", jobs: foldedJobsSnapshot(16) });
+	try {
+		const view = () => jobs.view(120, 36);
+		const selectedJob = (text: string) => selectedRow(text, /Job (\d\d)/);
+		expect(selectedJob(view())).toBe("00");
+		jobs.hub.handleWheel(wheelEvent(-1));
+		expect(selectedJob(view())).toBe("00");
+		for (let i = 0; i < 5; i++) jobs.hub.handleWheel(wheelEvent(1));
+		expect(selectedJob(view())).toBe("15");
+		jobs.hub.handleWheel(wheelEvent(1));
+		expect(selectedJob(view())).toBe("15");
+		jobs.keys("j");
+		expect(selectedJob(view())).toBe("00");
+		jobs.keys("k");
+		expect(selectedJob(view())).toBe("15");
+	} finally {
+		await jobs.dispose();
+	}
+
+	const short = await fixture({ withTasks: false, initial: "Jobs", jobs: foldedJobsSnapshot(3) });
+	try {
+		const view = () => short.view(120, 36);
+		const selectedJob = (text: string) => selectedRow(text, /Job (\d\d)/);
+		expect(selectedJob(view())).toBe("00");
+		short.hub.handleWheel(wheelEvent(1));
+		expect(selectedJob(view())).toBe("02");
+		short.hub.handleWheel(wheelEvent(1));
+		expect(selectedJob(view())).toBe("02");
+		short.hub.handleWheel(wheelEvent(-1));
+		expect(selectedJob(view())).toBe("00");
+		short.hub.handleWheel(wheelEvent(-1));
+		expect(selectedJob(view())).toBe("00");
+	} finally {
+		await short.dispose();
+	}
+});
+
+test("wheel clamps the Jobs detail action list at both ends", async () => {
+	const detail = await fixture({
+		withTasks: false,
+		initial: "Jobs",
+		jobs: {
+			...EMPTY_JOBS_SNAPSHOT,
+			monitors: [{ id: "m1", label: "live monitor", status: "running", startTime: 1 }],
+		},
+	});
+	try {
+		const view = () => detail.view(120, 36);
+		const selectedLabel = (text: string) => selectedRow(text, /(Status|Output|Back|Started)/);
+		detail.keys("\r");
+		expect(selectedLabel(view())).toContain("Status");
+		detail.hub.handleWheel(wheelEvent(1));
+		expect(selectedLabel(view())).toContain("Output");
+		detail.hub.handleWheel(wheelEvent(1));
+		expect(selectedLabel(view())).toContain("Back");
+		detail.hub.handleWheel(wheelEvent(1));
+		expect(selectedLabel(view())).toContain("Back");
+		detail.hub.handleWheel(wheelEvent(-1));
+		expect(selectedLabel(view())).toContain("Started");
+		detail.hub.handleWheel(wheelEvent(-1));
+		expect(selectedLabel(view())).toContain("Status");
+		detail.hub.handleWheel(wheelEvent(-1));
+		expect(selectedLabel(view())).toContain("Status");
+	} finally {
+		await detail.dispose();
+	}
+});
+
+test("TUI routes SGR wheel events through SessionHub.handleWheel", async () => {
+	const jobs = await fixture({ withTasks: false, initial: "Jobs", jobs: foldedJobsSnapshot(16) });
+	try {
+		jobs.view(120, 36);
+		let input: ((data: string) => void) | undefined;
+		const terminal = {
+			columns: 120,
+			rows: 36,
+			available: true,
+			kittyProtocolActive: false,
+			start(handler: (data: string) => void) {
+				input = handler;
+			},
+			stop() {},
+			drainInput: async () => {},
+			write() {},
+			moveBy() {},
+			hideCursor() {},
+			showCursor() {},
+			clearLine() {},
+			clearFromCursor() {},
+			clearScreen() {},
+			setTitle() {},
+			setProgress() {},
+		} as unknown as Terminal;
+		const tui = new TUI(terminal, undefined, { enableMouse: true });
+		const wheels: MouseEvent[] = [];
+		const handleWheel = jobs.hub.handleWheel.bind(jobs.hub);
+		jobs.hub.handleWheel = event => {
+			wheels.push(event);
+			handleWheel(event);
+		};
+		tui.showOverlay(jobs.hub, { anchor: "bottom-center", width: "100%", maxHeight: "100%", margin: 0 });
+		tui.setFocus(jobs.hub);
+		tui.start();
+		await Bun.sleep(1);
+		try {
+			const view = () => jobs.view(120, 36);
+			expect(selectedRow(view(), /Job (\d\d)/)).toBe("00");
+			input!("\x1b[<65;60;10M");
+			await Bun.sleep(1);
+			expect(wheels).toHaveLength(1);
+			expect(wheels[0]).toMatchObject({ kind: "wheel", direction: 1, x: 60, y: 10, localX: 60, localY: 10 });
+			expect(selectedRow(view(), /Job (\d\d)/)).toBe("03");
+		} finally {
+			tui.stop();
+		}
+	} finally {
+		await jobs.dispose();
 	}
 });

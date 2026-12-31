@@ -753,7 +753,7 @@ export declare function __piNativesTwoPassPruneV1(): void
  * `packages/natives/native/index.js` (which derives the name from
  * `package.json#version`).
  */
-export declare function __piNativesV0_24_1(): void
+export declare function __piNativesV0_24_3(): void
 
 /**
  * Apply conservative pre-execution rewrites to a bash command.
@@ -1509,6 +1509,21 @@ export declare function exactUnlinkDirectDetached(path: string, identity: Native
  * unlink protocol.
  */
 export declare function exactUnlinkOpenFile(path: string, callerFd: number, quarantineName: string): NativeExactUnlinkResult
+
+/**
+ * Quarantine and scrub one regular, single-link payload in its original
+ * parent, preserving the original inode as durable zero-byte proof.
+ *
+ * This never uses the exchange placeholder protocol. The caller must bind the
+ * parent, link count, byte hash and ctime; aliases, missing parent evidence,
+ * unbound metadata or filesystems without no-replace rename fail closed. When
+ * `path` already names the quarantine entry (same basename), the caller must
+ * supply a newly captured exact identity including the detached file's ctime;
+ * that generation and hash are revalidated before an authorized zero-byte
+ * payload may complete or any nonempty payload is scrubbed. Named Windows data
+ * streams and stream-specifying paths fail closed before mutation.
+ */
+export declare function exactUnlinkRetained(path: string, identity: NativeExactFileIdentity): NativeExactUnlinkResult
 
 /**
  * Execute a brush shell command.
@@ -2479,7 +2494,7 @@ export declare function nativeBuildInfo(): BuildInfo
 
 /** Result of resolving an existing directory to its stable platform identity. */
 export type NativeCanonicalDirectoryIdentity =
-	| { ok: true; platform: "posix" | "win32"; canonicalPath: string; code?: never }
+	| { ok: true; platform: "posix" | "win32"; canonicalPath: string; dev: string; ino: string; fileId?: string; fileSystem?: string; code?: never }
 	| {
 			ok: false;
 			platform?: never;
@@ -2513,6 +2528,11 @@ export interface NativeDirectoryTreeEntry {
   relativePath: string
   kind: string
   dev: string
+  /**
+   * Original device identifier used for existing quarantine names after a
+   * verified serial rebind.
+   */
+  quarantineDev?: string
   ino: string
   nlink: string
   size: string
@@ -2602,8 +2622,10 @@ export interface NativeExactUnlinkResult {
   ok: boolean
   code?: string
   /**
-   * True only when retained directory payloads were descriptor-scrubbed and
-   * every file plus containing directory namespace was fsynced before return.
+   * True only when every retained directory payload or retained regular-file
+   * payload was descriptor-scrubbed to zero bytes (or already matched an
+   * authorized zero-byte identity) and every retained file plus containing
+   * directory namespace was fsynced before return.
    */
   payloadDurable?: boolean
   /**
@@ -2874,10 +2896,15 @@ export interface NotificationEndpoint {
 export declare function openRecoveryFsRoot(path: string): RecoveryFsRoot
 
 /**
- * Open a managed root only if its descriptor matches the previously captured
- * directory and is owner-only. Check before touching the recovery sidecar.
+ * Open a managed root whose descriptor matches the captured directory
+ * identity.
+ *
+ * When `require_owner_only` is set, the root must also be owner-only. Check
+ * before touching the recovery sidecar. Callers clear `require_owner_only`
+ * only for a configured root that managed storage deliberately leaves at its
+ * own mode.
  */
-export declare function openRecoveryFsRootExpected(path: string, expectedDev: string, expectedIno: string): RecoveryFsRoot
+export declare function openRecoveryFsRootExpected(path: string, expectedDev: string, expectedIno: string, requireOwnerOnly: boolean): RecoveryFsRoot
 
 /** Parsed Kitty keyboard protocol sequence result for a Kitty input sequence. */
 export interface ParsedKittyResult {
@@ -3705,6 +3732,12 @@ export interface WindowsJobMemoryProbeResult {
  * expansions.
  */
 export declare function windowsOrdinalCaseFold(value: string): string
+
+/**
+ * Read-only proof for a retained Windows file or directory. A zero-length
+ * default stream alone cannot establish that there is no remaining payload.
+ */
+export declare function windowsPayloadAbsentExpected(path: string, dev: bigint, ino: bigint, directory: boolean): boolean
 
 /** Profiling results returned to JavaScript. */
 export interface WorkProfile {

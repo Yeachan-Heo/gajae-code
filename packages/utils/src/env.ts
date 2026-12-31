@@ -1,8 +1,16 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { canonicalEnvKey, getAgentDir, getConfigRootDir, getTrustedHomeDir, pathIdentityKey } from "./dirs";
-import { exportedEnvValue } from "./exported-env";
+import { isEmbeddedCompiledModule } from "./cli-metadata";
+import {
+	canonicalEnvKey,
+	getAgentDir,
+	getConfigRootDir,
+	getTrustedHomeDir,
+	initialProjectEnvSnapshotFor,
+	pathIdentityKey,
+} from "./dirs";
+import { exportedEnvValue, startupEnvValue } from "./exported-env";
 import { isSafeEnvName, isSafeEnvValue } from "./spawn-env";
 
 export { filterProcessEnv, isSafeEnvName, isSafeEnvValue } from "./spawn-env";
@@ -93,6 +101,12 @@ function loadProjectEnv(): {
 	incomplete?: boolean;
 } {
 	const cwd = process.cwd();
+	// Provenance also covers what Bun's autoload read from these files, which can
+	// differ from the values this function installs, so it is kept separate.
+	const { values: declared, dynamic, incomplete } = initialProjectEnvSnapshotFor(cwd) ?? projectEnvSnapshot(cwd);
+	if (!incomplete && dynamic.size === 0 && Object.keys(declared).length === 0) {
+		return { values: declared, loadedValues: {}, dynamic };
+	}
 	const nodeEnv = process.env.NODE_ENV || Bun.env.NODE_ENV;
 	// projectEnvSnapshot covers this file list, so a loaded value stays project-controlled.
 	const files = projectEnvLayerFiles(nodeEnv);
@@ -107,9 +121,6 @@ function loadProjectEnv(): {
 			if (dir === launchProjectDir()) launched.add(key);
 		}
 	}
-	// Provenance also covers what Bun's autoload read from these files, which can
-	// differ from the values this function installs, so it is kept separate.
-	const { values: declared, dynamic, incomplete } = projectEnvSnapshot(cwd);
 
 	const resolved = new Map<string, string>();
 	const resolving = new Set<string>();
@@ -150,10 +161,10 @@ type TrustedAgentEnvRead =
 	| { status: "unavailable"; values: Record<string, string> }
 	| { status: "ok"; values: Record<string, string> };
 
-function readTrustedAgentEnv(): TrustedAgentEnvRead {
+function readTrustedAgentEnv(agentDir?: string): TrustedAgentEnvRead {
 	let filePath: string;
 	try {
-		filePath = path.join(getAgentDir(), ".env");
+		filePath = path.join(agentDir ?? getAgentDir(), ".env");
 	} catch {
 		return { status: "unavailable", values: {} };
 	}
@@ -270,14 +281,24 @@ const homeEnv = trustedEnvHome && !credentialHomeIsCwd ? parseEnvFile(path.join(
 let piEnv: Record<string, string> = {};
 let agentEnv: Record<string, string> = {};
 let agentEnvDir: string | undefined;
+let initialTrustedAgentEnv: TrustedAgentEnvRead = { status: "unavailable", values: {} };
 try {
-	piEnv = parseEnvFile(path.join(getConfigRootDir(), ".env"));
+	const configRootDir = getConfigRootDir();
 	agentEnvDir = getAgentDir();
-	agentEnv = parseEnvFile(path.join(agentEnvDir, ".env"));
+	initialTrustedAgentEnv = readTrustedAgentEnv(agentEnvDir);
+	agentEnv =
+		initialTrustedAgentEnv.status === "ok"
+			? initialTrustedAgentEnv.values
+			: initialTrustedAgentEnv.status === "missing"
+				? {}
+				: parseEnvFile(path.join(agentEnvDir, ".env"));
+	piEnv =
+		path.resolve(configRootDir) === path.resolve(agentEnvDir)
+			? agentEnv
+			: parseEnvFile(path.join(configRootDir, ".env"));
 } catch {
 	// Keep credential resolution fail-closed when trusted user state is unavailable.
 }
-const initialTrustedAgentEnv = readTrustedAgentEnv();
 const projectLoadedEnv: Record<string, string | undefined> = Object.fromEntries(
 	Object.keys(projectEnv).map(key => [key, Bun.env[key]]),
 );
@@ -391,6 +412,10 @@ function installDeniedDefaultSpawnEnv(baseline: Record<string, string>, deniedKe
  * declares the same value: that inherited value is the session policy (or an
  * operator export), and a project declaration must not cancel it. A project-only
  * declaration, including a dynamic one, is dropped.
+ * `GJC_SESSION_STORAGE_MODULE` names a module the SDK broker and session hosts import
+ * to build transcript storage. A repository `.env` must not select code imported into
+ * them; a shell export is kept unless it is the same string the project declares, or
+ * the project declaration is dynamic.
  */
 const PROJECT_DENIED_ENV_NAMES = [
 	"NODE_TLS_REJECT_UNAUTHORIZED",
@@ -405,7 +430,22 @@ const PROJECT_DENIED_ENV_NAMES = [
 	"GJC_AGY_PERMISSION_MODE",
 	"GJC_DEVIN_CLI_PATH",
 	"GJC_DEVIN_PERMISSION_MODE",
+	"GJC_SESSION_STORAGE_MODULE",
 ] as const;
+
+/**
+ * Internal launch state: the launching environment configured
+ * `GJC_SESSION_STORAGE_MODULE`, but project dotenv provenance made that value ambiguous
+ * and sanitization removed it. Carried across broker/session-host launches so a scrubbed
+ * operator configuration is never treated as genuinely unset (which would fall back to
+ * plaintext file storage).
+ */
+export const HOST_SESSION_STORAGE_MODULE_REJECTED_ENV = "GJC_SESSION_STORAGE_MODULE_REJECTED";
+
+function launchingEnvValue(name: string): string | undefined | null {
+	const exported = exportedEnvValue(name);
+	return exported === null ? startupEnvValue(name) : exported;
+}
 
 /**
  * Denied project names whose launching-environment value is authoritative even
@@ -486,6 +526,7 @@ if (defaultSpawnScrubKeys.size > 0) {
 		if (value !== undefined) deniedSpawnBaseline[envKey] = value;
 	}
 }
+let hostSessionStorageModuleRejected = false;
 for (const name of PROJECT_DENIED_ENV_NAMES) {
 	const key = canonicalEnvKey(name);
 	const runtime = Bun.env[name];
@@ -494,9 +535,24 @@ for (const name of PROJECT_DENIED_ENV_NAMES) {
 	const declared = projectEnv[key];
 	if (declared === undefined && !projectSnapshot.dynamic.has(key)) continue;
 	if (projectDeniedValueShouldDrop(name, key, runtime, declared, projectSnapshot.dynamic.has(key))) {
+		if (key === canonicalEnvKey("GJC_SESSION_STORAGE_MODULE")) {
+			const exported = launchingEnvValue(name);
+			if (exported === null || (typeof exported === "string" && exported.length > 0))
+				hostSessionStorageModuleRejected = true;
+		}
 		delete Bun.env[name];
 	}
 }
+const inheritedHostSessionStorageRejected = launchingEnvValue(HOST_SESSION_STORAGE_MODULE_REJECTED_ENV);
+const hostSessionStorageRejectionKeyLower = HOST_SESSION_STORAGE_MODULE_REJECTED_ENV.toLowerCase();
+for (const name of Object.keys(Bun.env)) {
+	if (name.toLowerCase() === hostSessionStorageRejectionKeyLower) delete Bun.env[name];
+}
+if (
+	hostSessionStorageModuleRejected ||
+	(typeof inheritedHostSessionStorageRejected === "string" && inheritedHostSessionStorageRejected.length > 0)
+)
+	Bun.env[HOST_SESSION_STORAGE_MODULE_REJECTED_ENV] = "1";
 if (deniedSpawnBaseline !== undefined) installDeniedDefaultSpawnEnv(deniedSpawnBaseline, defaultSpawnScrubKeys);
 const projectDeniedKeys = new Set<string>(PROJECT_DENIED_ENV_NAMES.map(canonicalEnvKey));
 
@@ -530,6 +586,7 @@ for (const key of RESTRICTIVE_SETTINGS.keys()) {
  * acquire owner context it did not inherit. Inherited values are left untouched.
  */
 const LAUNCHER_ONLY_ENV_NAMES = [
+	HOST_SESSION_STORAGE_MODULE_REJECTED_ENV,
 	"GJC_MANAGED_OWNER_CHILD_TOKEN",
 	"GJC_MANAGED_OWNER_RUN_ID",
 	"GJC_MANAGED_OWNER_INCARNATION",
@@ -569,6 +626,7 @@ for (const file of projectDotenvWithheld ? userEnvFiles : [projectSnapshot.loade
 	for (const key in file) {
 		if (file === projectSnapshot.loadedValues && projectDeniedKeys.has(key)) continue;
 		if (launcherOnlyKeys.has(canonicalEnvKey(key))) continue;
+		if (key.toLowerCase() === hostSessionStorageRejectionKeyLower) continue;
 		if (!Bun.env[key]) {
 			Bun.env[key] = file[key];
 			if (file !== projectSnapshot.loadedValues) {
@@ -825,16 +883,7 @@ export function isBunTestRuntime(): boolean {
 	return Bun.env.BUN_ENV === "test" || Bun.env.NODE_ENV === "test";
 }
 
-/**
- * True when `moduleUrl` is a Bun standalone-binary module.
- * Bun rewrites `import.meta.url` for every module bundled into the executable
- * to an embedded virtual-filesystem path (`$bunfs`, `~BUN`, or `%7EBUN`).
- * This does not read the environment. `PI_COMPILED` is not evidence: a project
- * `.env` can declare it, and the launching shell can export it.
- */
-export function isEmbeddedCompiledModule(moduleUrl: string = import.meta.url): boolean {
-	return moduleUrl.includes("$bunfs") || moduleUrl.includes("~BUN") || moduleUrl.includes("%7EBUN");
-}
+export { isEmbeddedCompiledModule } from "./cli-metadata";
 
 /**
  * True when Bun's own dotenv autoload ran in this process: a source-run Bun program

@@ -385,14 +385,22 @@ export class UiHelpers {
 		return this.#renderedIrcInlineComponents;
 	}
 
+	#markIrcObservationPresent(message: ParsedIrcMessage): void {
+		this.ctx.ircObservationPresence?.markPresent(message.observationId, message.toolCallId);
+	}
+
 	removeRenderedIrcInlineComponents(observationId: string): readonly Component[] | undefined {
 		const components = this.#renderedIrcInlineComponents.get(observationId);
 		this.#renderedIrcInlineComponents.delete(observationId);
+		if (components) this.ctx.ircObservationPresence?.markAbsent(observationId);
 		return components;
 	}
 
 	resetRenderedIrcInlineComponents(): readonly (readonly Component[])[] {
 		const components = [...this.#renderedIrcInlineComponents.values()];
+		for (const observationId of this.#renderedIrcInlineComponents.keys()) {
+			this.ctx.ircObservationPresence?.markAbsent(observationId);
+		}
 		this.#renderedIrcInlineComponents.clear();
 		return components;
 	}
@@ -405,6 +413,7 @@ export class UiHelpers {
 			showHint ? ` · ${arrival.resolvedToggleKey} opens Agent Hub: IRC` : undefined,
 		);
 		for (const component of components) addChatChild(this.ctx, component);
+		this.#markIrcObservationPresent(message);
 		return components;
 	}
 
@@ -413,6 +422,7 @@ export class UiHelpers {
 		if (this.#suppressIrcInlineAdd === 0) {
 			for (const component of components) addChatChild(this.ctx, component);
 		}
+		this.#markIrcObservationPresent(message);
 		return components;
 	}
 	#captureRebuiltIrcObservation(message: ParsedIrcMessage): Component[] {
@@ -529,6 +539,7 @@ export class UiHelpers {
 			parentAgentId: session?.getAgentId?.(),
 			retryAttempt: session?.retryAttempt,
 			hintSession: session,
+			ircObservationPresence: ctx.ircObservationPresence,
 			getToolByName: name => session?.getToolByName?.(name),
 			getMessageRenderer: customType => session?.extensionRunner?.getMessageRenderer(customType),
 			populateHistory: text => ctx.editor?.addToHistory?.(text),
@@ -588,6 +599,7 @@ export class UiHelpers {
 		const persistedIrcObservationIds = new Set<string>();
 		this.#resetViewportAnchorOccurrencePass();
 		this.#renderedIrcInlineComponents.clear();
+		this.ctx.ircObservationPresence?.reset();
 		const host = this.#transcriptHost({
 			history: true,
 			persistedIrcObservationIds,
@@ -700,7 +712,7 @@ export class UiHelpers {
 		if (this.ctx.isBackgrounded) {
 			return;
 		}
-		this.ctx.editor.setText("");
+		this.ctx.editor.clear();
 		this.ctx.pendingImages = [];
 		this.ctx.ui.requestRender();
 	}

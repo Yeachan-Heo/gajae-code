@@ -4,7 +4,7 @@ import { constants as fsConstants, type Stats } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { flushDirectoryEntryPath } from "@gajae-code/natives";
+import * as piNatives from "@gajae-code/natives";
 import { sanitizeDisplayLine } from "@gajae-code/utils/sanitize-text";
 import { type FileLockOptions, withFileLock } from "../config/file-lock";
 import { captureManagedFileNoFollowBounded } from "../sdk/session-readonly/inspection";
@@ -133,6 +133,8 @@ export interface StateWriterOptions {
 	 * chmodded or repaired.
 	 */
 	privateDurable?: { directory: string };
+	/** Sync the temporary file and parent directory chain before returning a durable marker publication. */
+	durable?: true;
 	receipt?: StateWriterReceiptContext;
 	audit?: StateWriterAuditContext;
 	sourceRevision?: number;
@@ -915,7 +917,7 @@ async function flushWindowsPublicationDirectory(directoryPath: string): Promise<
 		await hook(directoryPath);
 		return;
 	}
-	const result = flushDirectoryEntryPath(directoryPath);
+	const result = piNatives.flushDirectoryEntryPath(directoryPath);
 	if (!result.ok) {
 		throw new Error(`durable publication directory barrier failed: ${result.code ?? "io_error"}`);
 	}
@@ -1389,8 +1391,13 @@ export async function writeJsonAtomic(
 	value: unknown,
 	options?: StateWriterOptions,
 ): Promise<string> {
-	const filePath = resolveGjcTarget(targetPath, cwdForOptions(options));
-	await atomicWrite(filePath, jsonText(withWorkflowReceipt(value, buildReceipt(options))));
+	const cwd = cwdForOptions(options);
+	const filePath = resolveGjcTarget(targetPath, cwd);
+	await atomicWrite(
+		filePath,
+		jsonText(withWorkflowReceipt(value, buildReceipt(options))),
+		options?.durable ? cwd : undefined,
+	);
 	await maybeAudit(filePath, options);
 	return filePath;
 }

@@ -119,23 +119,23 @@ describe("SessionManager lazy resident walks and cold-spill fast paths", () => {
 	it("preserves buildSessionContext parity across resident text/image blobs, compaction eviction, and branch summaries", async () => {
 		const root = makeTempDir("gjc-lazy-resident-parity-");
 		const sessionDir = path.join(root, "sessions");
-		const largeResidentUser = `resident-user-${"u".repeat(2048)}`;
+		const largeResidentUser = `resident-user-${"u".repeat(16_384)}`;
 		const largeResidentImage = Buffer.from("png-payload-".repeat(200)).toString("base64");
-		const largeCompactionSummary = `compaction-summary-${"c".repeat(2048)}`;
-		const largeBranchSummary = `branch-summary-${"b".repeat(2048)}`;
-		const keptAssistantText = `kept-assistant-${"k".repeat(2048)}`;
+		const largeCompactionSummary = `compaction-summary-${"c".repeat(16_384)}`;
+		const largeBranchSummary = `branch-summary-${"b".repeat(16_384)}`;
+		const keptAssistantText = `kept-assistant-${"k".repeat(16_384)}`;
 
 		const manager = SessionManager.create(root, sessionDir);
 		let reopened: SessionManager | undefined;
 		try {
 			const oldUserId = manager.appendMessage({
 				role: "user",
-				content: [{ type: "text", text: `evicted-old-user-${"o".repeat(2048)}` }],
+				content: [{ type: "text", text: `evicted-old-user-${"o".repeat(16_384)}` }],
 				timestamp: 1,
 			});
 			const oldCustomId = manager.appendCustomMessageEntry(
 				"side-custom",
-				[{ type: "text", text: `evicted-custom-${"s".repeat(2048)}` }],
+				[{ type: "text", text: `evicted-custom-${"s".repeat(16_384)}` }],
 				true,
 				{ nested: { tag: "side-tag" } },
 			);
@@ -234,7 +234,7 @@ describe("SessionManager lazy resident walks and cold-spill fast paths", () => {
 			// Appending a large resident message immediately bypasses context cache
 			const residentId = manager.appendMessage({
 				role: "user",
-				content: `large-${"r".repeat(2048)}`,
+				content: `large-${"r".repeat(16_384)}`,
 				timestamp: 2,
 			});
 			manager.buildSessionContext();

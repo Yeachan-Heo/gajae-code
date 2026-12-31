@@ -1,5 +1,3 @@
-// Keep this native-backed helper out of the utils root barrel: only callers
-// that need stable path identity should load the native package.
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as nativeBindings from "@gajae-code/natives";

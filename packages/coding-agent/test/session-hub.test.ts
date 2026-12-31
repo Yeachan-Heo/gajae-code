@@ -16,6 +16,7 @@ import { type BuiltinSlashCommandRuntime, executeBuiltinSlashCommand } from "../
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../src/task/types";
 import { SubsessionTool } from "../src/tools/subsession";
 import { EventBus } from "../src/utils/event-bus";
+import { createMainRootStub } from "./helpers/main-root-stub";
 
 beforeAll(async () => {
 	initTheme();
@@ -179,25 +180,44 @@ test("mounted hub returns input to the same editor after browsing other tabs", a
 	};
 	let focus = editor;
 	let hidden = 0;
-	const controller = new SelectorController({
-		editor,
-		ircLedger: new IrcObservationLedger(),
-		session: {},
-		sessionManager: { getEntries: () => [] },
-		settings: { getAgentDir: () => "/tmp" },
-		keybindings: { getKeys: () => ["ctrl+x"] },
-		ui: {
-			showOverlay: () => ({
-				hide() {
-					hidden++;
+	const controller = new SelectorController(
+		(() => {
+			const ctx = {
+				editor,
+				editorContainer: { clear() {}, addChild() {}, detachChild() {} },
+				ircLedger: new IrcObservationLedger(),
+				session: { getSessionAgentDir: () => "/tmp" },
+				sessionManager: { getEntries: () => [] },
+				settings: { getAgentDir: () => "/tmp" },
+				keybindings: { getKeys: () => ["ctrl+x"] },
+				ui: {
+					showOverlay: () => ({
+						hide() {
+							hidden++;
+						},
+					}),
+					setFocus(component: typeof editor) {
+						focus = component;
+					},
+					requestRender() {},
 				},
-			}),
-			setFocus(component: typeof editor) {
-				focus = component;
-			},
-			requestRender() {},
-		},
-	} as unknown as InteractiveModeContext);
+			} as unknown as InteractiveModeContext;
+			const context = ctx as unknown as {
+				editor: unknown;
+				editorContainer: { clear(): void; addChild(child: unknown): void; detachChild?(child: unknown): void };
+				ui: { setFocus(component: unknown): void; requestRender(): void };
+				restoreComposer?: () => void;
+				mainRoot?: unknown;
+			};
+			context.mainRoot = createMainRootStub({
+				editor: context.editor,
+				editorContainer: context.editorContainer,
+				ui: context.ui,
+				getRestoreComposer: () => context.restoreComposer,
+			});
+			return ctx;
+		})(),
+	);
 	for (let i = 0; i < 2; i++) {
 		await controller.showSessionObserver(registry);
 		for (const key of ["\t", "\t", "g", back]) focus.handleInput(key);

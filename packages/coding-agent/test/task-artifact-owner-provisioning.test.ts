@@ -7,6 +7,7 @@ import {
 	ManagedSessionDescendantStore,
 	prepareManagedDirectoryRoot,
 } from "../src/session/internal/managed-session-storage";
+import { TaskArtifactOwnerAccessTestHooks } from "../src/session/internal/task-artifact-owner-access";
 import {
 	ensureManagedTaskArtifactOwner,
 	type ManagedTaskArtifactOwner,
@@ -302,6 +303,63 @@ describe("managed task artifact owner provisioning", () => {
 			await attempt.catch(() => {});
 			fs.rmSync(lockPath, { force: true });
 			fs.rmSync(displacedLock, { force: true });
+		}
+	});
+
+	it.each([
+		["recorded locator", true],
+		["existing owner directory", false],
+	] as const)("enrolls a legacy owner volume GUID during %s restore under the owner lock", async (_label, withLocator) => {
+		const fixture = makeFixture();
+		const volumeGuid = "\\\\?\\volume{11111111-2222-3333-4444-555555555555}";
+		let owner: ManagedTaskArtifactOwner | undefined;
+		let restored: ManagedTaskArtifactOwner | undefined;
+		try {
+			owner = await ensureManagedTaskArtifactOwner(fixture.context, fixture.sessionId, undefined);
+			const manifestPath = path.join(owner.manager.dir, OWNER_MANIFEST);
+			const ownerLocator = owner.locator;
+			await Bun.write(
+				manifestPath,
+				`${JSON.stringify({
+					schemaVersion: ownerLocator.schemaVersion,
+					ownerId: ownerLocator.ownerId,
+					directoryDev: ownerLocator.directoryDev,
+					directoryIno: ownerLocator.directoryIno,
+					sessionId: fixture.sessionId,
+				})}\n`,
+			);
+			fs.chmodSync(manifestPath, 0o600);
+			closeOwner(owner);
+			owner = undefined;
+			TaskArtifactOwnerAccessTestHooks.platform = "win32";
+			TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = pathname => {
+				const stat = fs.lstatSync(pathname, { bigint: true });
+				return {
+					ok: true,
+					platform: "win32",
+					canonicalPath: volumeGuid,
+					dev: stat.dev.toString(),
+					ino: stat.ino.toString(),
+				};
+			};
+
+			restored = await ensureManagedTaskArtifactOwner(
+				fixture.context,
+				fixture.sessionId,
+				withLocator ? ownerLocator : undefined,
+			);
+			expect(restored.locator).toEqual(ownerLocator);
+			const parsed: unknown = JSON.parse(await Bun.file(manifestPath).text());
+			expect(parsed).toEqual({
+				...ownerLocator,
+				sessionId: fixture.sessionId,
+				directoryVolumeGuid: volumeGuid,
+			});
+		} finally {
+			closeOwner(restored);
+			closeOwner(owner);
+			TaskArtifactOwnerAccessTestHooks.platform = undefined;
+			TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = undefined;
 		}
 	});
 

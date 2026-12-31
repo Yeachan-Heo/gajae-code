@@ -377,6 +377,11 @@ export function loadFromCandidates({ candidates, requireCandidate, validateCandi
 			attempt = requireCandidate(candidate);
 			const bindings = attempt?.[STAGED_CANDIDATE_ATTEMPT] ? attempt.bindings : attempt;
 			validateCandidate(bindings, candidate);
+			// Install process-global runtime state only after the candidate is
+			// accepted; rejected candidates must never keep a Tokio/Rayon pool alive.
+			if (typeof bindings.__gjcInstallTokioRuntime === "function") {
+				bindings.__gjcInstallTokioRuntime();
+			}
 			return { bindings, errors };
 		} catch (err) {
 			if (err instanceof StagedCandidateChangedError) throw err;
@@ -868,6 +873,16 @@ export function validateLoadedBindings(ctx, bindings, candidate) {
 			`Loaded ${candidate} but it lacks required retained rename capability \`RecoveryFsRoot.prototype.renameManagedFileNoReplaceAsync\`.`,
 		);
 	}
+	if (typeof bindings.exactUnlinkRetained !== "function") {
+		throw new Error(
+			`Loaded ${candidate} but it lacks required retained unlink capability \`exactUnlinkRetained\`.`,
+		);
+	}
+	if (typeof bindings.windowsPayloadAbsentExpected !== "function") {
+		throw new Error(
+			`Loaded ${candidate} but it lacks required Windows payload absence capability \`windowsPayloadAbsentExpected\`.`,
+		);
+	}
 }
 
 function buildHelpMessage(ctx) {
@@ -1018,9 +1033,6 @@ export function loadNative(options = {}) {
 				validateStagedCandidate(ctx, candidate);
 				preloadSiblingNativeRuntime(ctx, candidate, options.loadNativeLibrary ?? loadSiblingNativeLibrary);
 				const bindings = options.requireCandidate ? options.requireCandidate(candidate) : require_(candidate);
-				if (typeof bindings.__gjcInstallTokioRuntime === "function") {
-					bindings.__gjcInstallTokioRuntime();
-				}
 				return releaseLease ? { [STAGED_CANDIDATE_ATTEMPT]: true, bindings, release: releaseLease } : bindings;
 			} catch (error) {
 				releaseLease?.();

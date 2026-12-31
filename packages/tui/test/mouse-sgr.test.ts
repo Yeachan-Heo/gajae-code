@@ -437,4 +437,77 @@ describe("SGR mouse input", () => {
 		expect(DEFAULT_WHEEL_LINES).toBe(3);
 		tui.stop();
 	});
+
+	test("wheel over a focused overlay that handles the wheel is delivered locally without scrolling the transcript", async () => {
+		const terminal = new VirtualTerminal(40, 10);
+		const tui = new TUI(terminal, undefined, { enableMouse: true });
+		tui.addChild({
+			render: () => Array.from({ length: 30 }, (_value, index) => `line-${index}`),
+			invalidate: () => {},
+		});
+		const wheels: unknown[] = [];
+		const overlay: Component = {
+			render: () => ["overlay"],
+			invalidate: () => {},
+			handleWheel: event => wheels.push(event),
+		};
+		tui.showOverlay(overlay, { anchor: "bottom-center", width: 20 });
+		tui.start();
+		await terminal.waitForRender();
+		expect(terminal.getViewport()[0]?.trimEnd()).toBe("line-20");
+
+		terminal.sendInput("\x1b[<64;20;10M");
+		await terminal.flush();
+		expect(wheels).toEqual([{ kind: "wheel", direction: -1, x: 20, y: 10, localX: 10, localY: 1 }]);
+		expect(terminal.getViewport()[0]?.trimEnd()).toBe("line-20");
+		tui.stop();
+	});
+
+	test("wheel over a focused overlay without a wheel handler still scrolls the transcript", async () => {
+		const terminal = new VirtualTerminal(40, 10);
+		const tui = new TUI(terminal, undefined, { enableMouse: true });
+		tui.addChild({
+			render: () => Array.from({ length: 30 }, (_value, index) => `line-${index}`),
+			invalidate: () => {},
+		});
+		const overlay: Component = {
+			render: () => ["overlay"],
+			invalidate: () => {},
+			handleMouse: () => {},
+		};
+		tui.showOverlay(overlay, { anchor: "bottom-center", width: 20 });
+		tui.start();
+		await terminal.waitForRender();
+
+		terminal.sendInput("\x1b[<64;20;10M");
+		await terminal.flush();
+		expect(terminal.getViewport()[0]?.trimEnd()).toBe("line-17");
+		tui.stop();
+	});
+
+	test("wheel outside a wheel-handling overlay still scrolls the transcript", async () => {
+		const terminal = new VirtualTerminal(40, 10);
+		const tui = new TUI(terminal, undefined, { enableMouse: true });
+		tui.addChild({
+			render: () => Array.from({ length: 30 }, (_value, index) => `line-${index}`),
+			invalidate: () => {},
+		});
+		const wheels: unknown[] = [];
+		tui.showOverlay(
+			{
+				render: () => ["overlay"],
+				invalidate: () => {},
+				handleWheel: event => wheels.push(event),
+			},
+			{ anchor: "bottom-center", width: 20 },
+		);
+		tui.start();
+		await terminal.waitForRender();
+
+		terminal.sendInput("\x1b[<64;2;2M");
+		await terminal.flush();
+		expect(wheels).toEqual([]);
+		expect(terminal.getViewport()[0]?.trimEnd()).toBe("line-17");
+		tui.stop();
+	});
 });

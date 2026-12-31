@@ -7,6 +7,7 @@ import { AcpAgent } from "../../src/modes/acp/acp-agent";
 import type { AcpClientPeer } from "../../src/modes/acp/acp-connection";
 import { AcpSdkAdapter } from "../../src/sdk/acp/adapter";
 import { writeBrokerDiscovery } from "../../src/sdk/broker/discovery";
+import { SESSION_INDEX_EVENT_VERSION } from "../../src/sdk/broker/state-version";
 import { SdkClientError } from "../../src/sdk/client";
 import {
 	type ExactSessionAuthorityFixture,
@@ -391,9 +392,11 @@ export function createFixture(
 			version: 1,
 			protocolVersion: 3,
 			packageGeneration: packageJson.version,
+			sessionIndexVersion: SESSION_INDEX_EVENT_VERSION,
 			filtersSessionEnv: 1,
 			filtersEmbeddedLaunchEnv: 1,
 			exitReceipts: 1,
+			acpParentEnrollment: 1,
 			subsessions: 1,
 			ownerId: "test-owner",
 			pid: process.pid,

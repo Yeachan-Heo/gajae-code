@@ -292,6 +292,56 @@ describe("Astra video_read", () => {
 		expect(auto.tool_choice).toBe("auto");
 		expect(auto.tools as unknown).toEqual([{ type: "video_read", execution: "client" }]);
 	});
+	it("allows forcing the local video_read function on sampled non-Astra Responses models", async () => {
+		const base = getBundledModel("openai", "gpt-4.1") as Model<"openai-responses">;
+		const sampled = { ...base, compat: { ...base.compat, toolChoiceSupport: "named" as const } };
+		const videoTool = {
+			name: "video_read",
+			description: "Inspect videos",
+			parameters: { type: "object", properties: {} },
+		} as Tool;
+		const choice = { type: "tool", name: "video_read" } as const;
+		const { params: built } = buildParams(
+			sampled,
+			{ messages: [user], tools: [videoTool] },
+			{ toolChoice: choice },
+			undefined,
+			"none",
+		);
+		expect(built.tool_choice).toEqual({ type: "function", name: "video_read" });
+		expect(
+			(built.tools as Array<{ type?: string; name?: string }>).some(
+				t => t.type === "function" && t.name === "video_read",
+			),
+		).toBe(true);
+		expect(
+			mapOpenAIResponsesToolChoiceForTools(
+				{ type: "function", function: { name: "video_read" } },
+				[videoTool],
+				sampled,
+			),
+		).toEqual({ type: "function", name: "video_read" });
+
+		let sent = "";
+		let fetchCalls = 0;
+		const reply = await streamOpenAIResponses(
+			sampled,
+			{ messages: [user], tools: [videoTool] },
+			{
+				apiKey: "test-key",
+				requestMaxRetries: 0,
+				toolChoice: choice,
+				fetch: (async (_url: unknown, init?: RequestInit) => {
+					fetchCalls++;
+					sent = String(init?.body);
+					return Response.json({ error: { message: "stop" } }, { status: 400 });
+				}) as typeof fetch,
+			},
+		).result();
+		expect(fetchCalls).toBe(1);
+		expect(reply.stopReason).toBe("error");
+		expect(sent).toContain('"tool_choice":{"type":"function","name":"video_read"}');
+	});
 	it("charges encoded audio URLs and decoded audio across full replacement histories", () => {
 		const prefix = "data:audio/wav;base64,";
 		const audio_url = prefix + "A".repeat(Math.floor((MAX_VIDEO_MEDIA_BYTES - prefix.length) / 4) * 4);

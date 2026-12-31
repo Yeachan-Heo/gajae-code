@@ -5,6 +5,7 @@ import { ThinkingSelectorComponent } from "@gajae-code/coding-agent/modes/compon
 import { SelectorController } from "@gajae-code/coding-agent/modes/controllers/selector-controller";
 import { initTheme } from "@gajae-code/coding-agent/modes/theme/theme";
 import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/types";
+import { createMainRootStub } from "../../helpers/main-root-stub";
 
 function stripAnsi(text: string): string {
 	return text.replace(/\x1b\[[0-9;]*m/g, "");
@@ -120,6 +121,11 @@ describe("SelectorController effort selector", () => {
 			updateEditorTopBorder: vi.fn(),
 			showStatus: (text: string) => statuses.push(text),
 		} as unknown as InteractiveModeContext;
+		(ctx as unknown as { mainRoot: unknown }).mainRoot = createMainRootStub({
+			editor: ctx.editor,
+			editorContainer,
+			ui: ctx.ui,
+		});
 		const controller = new SelectorController(ctx);
 
 		controller.showEffortSelector();
@@ -187,6 +193,11 @@ describe("SelectorController effort selector", () => {
 			notifyConfigChanged,
 			showStatus: (text: string) => statuses.push(text),
 		} as unknown as InteractiveModeContext;
+		(ctx as unknown as { mainRoot: unknown }).mainRoot = createMainRootStub({
+			editor: ctx.editor,
+			editorContainer,
+			ui: ctx.ui,
+		});
 		const controller = new SelectorController(ctx);
 
 		controller.showEffortSelector();
@@ -237,6 +248,11 @@ describe("SelectorController effort selector", () => {
 			updateEditorTopBorder: vi.fn(),
 			showStatus: vi.fn(),
 		} as unknown as InteractiveModeContext;
+		(ctx as unknown as { mainRoot: unknown }).mainRoot = createMainRootStub({
+			editor: ctx.editor,
+			editorContainer,
+			ui: ctx.ui,
+		});
 		const controller = new SelectorController(ctx);
 
 		controller.showEffortSelector();
@@ -288,6 +304,11 @@ describe("SelectorController effort selector", () => {
 			showError,
 		} as unknown as InteractiveModeContext;
 		try {
+			(ctx as unknown as { mainRoot: unknown }).mainRoot = createMainRootStub({
+				editor: ctx.editor,
+				editorContainer,
+				ui: ctx.ui,
+			});
 			const controller = new SelectorController(ctx);
 			controller.showEffortSelector();
 			const selector = editorContainer.children[0];

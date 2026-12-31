@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as readline from "node:readline";
 import type { ShellRunOptions } from "@gajae-code/natives";
+import { APP_NAME } from "@gajae-code/utils/cli-metadata";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import {
 	BASH_SHELL_WORKER_ARG,
@@ -55,10 +56,39 @@ function signalFromExitCode(code: number | null): NodeJS.Signals | null {
 	return (match?.[0] as NodeJS.Signals | undefined) ?? null;
 }
 
+function helperUpdateHint(): string {
+	return `${APP_NAME} may have been updated while this session was open; restart this session to use the updated binary.`;
+}
+
+function looksLikeCliHelpOutput(line: string): boolean {
+	const trimmed = line.trim();
+	if (/\bAI coding assistant\b/i.test(trimmed)) return true;
+	if (/\bShow this help\b/i.test(trimmed)) return true;
+	if (/^(?:USAGE|COMMANDS|ARGUMENTS|FLAGS|EXAMPLES)$/.test(trimmed)) return true;
+	if (trimmed.startsWith(`${APP_NAME} v`)) return true;
+	if (trimmed === `$ ${APP_NAME}` || trimmed.startsWith(`$ ${APP_NAME} `)) return true;
+	return false;
+}
+
+function stderrRejectsHelperArgv(stderr: string): boolean {
+	return (
+		stderr.includes(BASH_SHELL_WORKER_ARG) &&
+		/\b(?:unknown\s+(?:option|argument)|unexpected\s+argument)\b/i.test(stderr)
+	);
+}
+
+function invalidProtocolOutputError(line: string, stderr: string): Error {
+	const message = `Isolated shell worker emitted invalid protocol output: ${line}`;
+	if (!looksLikeCliHelpOutput(line) && !stderrRejectsHelperArgv(stderr)) return new Error(message);
+	return new Error(`${message}\n${helperUpdateHint()}`);
+}
+
 function workerExitError(code: number | null, signal: NodeJS.Signals | null, stderr: string): Error {
 	const status = signal ? `signal ${signal}` : `exit code ${code ?? "unknown"}`;
 	const diagnostic = stderr.trim();
-	return new Error(`Isolated shell worker exited with ${status}${diagnostic ? `: ${diagnostic}` : ""}`);
+	const message = `Isolated shell worker exited with ${status}${diagnostic ? `: ${diagnostic}` : ""}`;
+	if (!stderrRejectsHelperArgv(diagnostic)) return new Error(message);
+	return new Error(`${message}\n${helperUpdateHint()}`);
 }
 
 export class IsolatedShell {
@@ -237,7 +267,7 @@ export class IsolatedShell {
 		try {
 			response = JSON.parse(line) as BashShellWorkerResponse;
 		} catch {
-			this.#terminal(new Error(`Isolated shell worker emitted invalid protocol output: ${line}`));
+			this.#terminal(invalidProtocolOutputError(line, this.#stderr));
 			this.#terminateWorker();
 			return;
 		}
@@ -354,102 +384,117 @@ export class IsolatedShell {
 	}
 }
 
+const SMOKE_POLL_INTERVAL_MS = 5;
+
 export async function smokeTestIsolatedShell(): Promise<void> {
 	if (process.platform === "win32") return;
-	const persistent = new IsolatedShell();
-	try {
-		await persistent.run({ command: "export GJC_SHELL_SMOKE=ok", timeoutMs: 5_000 });
-		const result = await persistent.run({ command: 'printf "%s" "$GJC_SHELL_SMOKE"', timeoutMs: 5_000 });
-		if (result.exitCode !== 0) throw new Error(`isolated shell smoke exited ${result.exitCode}`);
-	} finally {
-		await persistent.close();
-	}
 
-	const markerId = crypto.randomUUID();
-	const pidFile = path.join(os.tmpdir(), `gjc-shell-smoke-${markerId}.pid`);
-	const readyFile = path.join(os.tmpdir(), `gjc-shell-smoke-${markerId}.ready`);
-	const runtimePidFile = path.join(os.tmpdir(), `gjc-shell-smoke-${markerId}.runtime`);
-	const quotedPidFile = `'${pidFile.replaceAll("'", "'\\''")}'`;
-	const quotedReadyFile = `'${readyFile.replaceAll("'", "'\\''")}'`;
-	const quotedRuntimePidFile = `'${runtimePidFile.replaceAll("'", "'\\''")}'`;
-	let descendantPid: number | undefined;
-	let runtimePid: number | undefined;
-	// Declared outside the try so the `finally` can retire the worker and settle
-	// the started run on EVERY exit path. A readiness failure used to escape with
-	// only the marker files removed, leaving the persistent worker alive and the
-	// run's rejection unobserved — and the deadlines below make that window long.
-	let signalled: IsolatedShell | undefined;
-	let runPromise: Promise<IsolatedShellRunResult> | undefined;
-	try {
-		signalled = new IsolatedShell();
-		// The descendant marker is written with content: the in-shell wait loop
-		// below tests `-s` (non-empty), so an empty marker would never satisfy it
-		// and the command would always burn its whole timeout instead of parking
-		// in the intended `sleep`. The budget is generous because this runs as a
-		// release smoke check on cold hosts (a first-boot Intel macOS runner
-		// needed longer than 5s just to start the worker/supervisor/runtime
-		// chain) — the smoke still kills the runtime long before it elapses.
-		runPromise = signalled.run({
-			command: `echo $$ > ${quotedRuntimePidFile}; /bin/sh -c 'trap "" TERM; echo $$ > "$1"; echo ready > "$2"; sleep 5' sh ${quotedPidFile} ${quotedReadyFile} & while [ ! -s ${quotedReadyFile} ]; do sleep 0.01; done; sleep 30`,
-			timeoutMs: 60_000,
-		});
-		const readyDeadline = Date.now() + 30_000;
-		const descendantReady = (): boolean => Bun.file(readyFile).size > 0;
-		while (Date.now() < readyDeadline && !descendantReady()) await Bun.sleep(25);
-		if (!descendantReady()) throw new Error("isolated shell smoke descendant did not become ready");
-		descendantPid = Number.parseInt(await Bun.file(pidFile).text(), 10);
-		runtimePid = Number.parseInt(await Bun.file(runtimePidFile).text(), 10);
-		const supervisorPid = signalled.supervisorPid();
-		if (!supervisorPid) throw new Error("isolated shell smoke supervisor has no pid");
-		process.kill(supervisorPid, "SIGTERM");
-		await Bun.sleep(25);
-		process.kill(runtimePid, "SIGKILL");
-		const result = await runPromise;
-		if (result.exitCode !== 137 || result.signal !== "SIGKILL" || result.cancelled) {
-			throw new Error(`isolated shell signal smoke failed: ${JSON.stringify(result)}`);
+	const checkPersistent = async (): Promise<void> => {
+		const persistent = new IsolatedShell();
+		try {
+			await persistent.run({ command: "export GJC_SHELL_SMOKE=ok", timeoutMs: 5_000 });
+			const result = await persistent.run({ command: 'printf "%s" "$GJC_SHELL_SMOKE"', timeoutMs: 5_000 });
+			if (result.exitCode !== 0) throw new Error(`isolated shell smoke exited ${result.exitCode}`);
+		} finally {
+			await persistent.close();
 		}
-		let descendantGone = false;
-		// Reaping an ignored-SIGTERM descendant goes through the supervisor's
-		// group escalation, which a loaded or cold host can take seconds to
-		// complete; a one-second window turned that latency into a failure.
-		const reapDeadline = Date.now() + 15_000;
-		while (Date.now() < reapDeadline) {
-			try {
-				process.kill(descendantPid, 0);
-				await Bun.sleep(25);
-			} catch {
-				descendantGone = true;
-				break;
+	};
+
+	const checkSignalled = async (): Promise<void> => {
+		const markerId = crypto.randomUUID();
+		const pidFile = path.join(os.tmpdir(), `gjc-shell-smoke-${markerId}.pid`);
+		const readyFile = path.join(os.tmpdir(), `gjc-shell-smoke-${markerId}.ready`);
+		const runtimePidFile = path.join(os.tmpdir(), `gjc-shell-smoke-${markerId}.runtime`);
+		const quotedPidFile = `'${pidFile.replaceAll("'", "'\\''")}'`;
+		const quotedReadyFile = `'${readyFile.replaceAll("'", "'\\''")}'`;
+		const quotedRuntimePidFile = `'${runtimePidFile.replaceAll("'", "'\\''")}'`;
+		let descendantPid: number | undefined;
+		let runtimePid: number | undefined;
+		// Declared outside the try so the `finally` can retire the worker and settle
+		// the started run on EVERY exit path. A readiness failure used to escape with
+		// only the marker files removed, leaving the persistent worker alive and the
+		// run's rejection unobserved — and the deadlines below make that window long.
+		let signalled: IsolatedShell | undefined;
+		let runPromise: Promise<IsolatedShellRunResult> | undefined;
+		try {
+			signalled = new IsolatedShell();
+			// The descendant marker is written with content: the in-shell wait loop
+			// below tests `-s` (non-empty), so an empty marker would never satisfy it
+			// and the command would always burn its whole timeout instead of parking
+			// in the intended `sleep`. The budget is generous because this runs as a
+			// release smoke check on cold hosts (a first-boot Intel macOS runner
+			// needed longer than 5s just to start the worker/supervisor/runtime
+			// chain) — the smoke still kills the runtime long before it elapses.
+			runPromise = signalled.run({
+				command: `echo $$ > ${quotedRuntimePidFile}; /bin/sh -c 'trap "" TERM; echo $$ > "$1"; echo ready > "$2"; sleep 5' sh ${quotedPidFile} ${quotedReadyFile} & while [ ! -s ${quotedReadyFile} ]; do sleep 0.01; done; sleep 30`,
+				timeoutMs: 60_000,
+			});
+			const readyDeadline = Date.now() + 30_000;
+			const descendantReady = (): boolean => Bun.file(readyFile).size > 0;
+			while (Date.now() < readyDeadline && !descendantReady()) await Bun.sleep(SMOKE_POLL_INTERVAL_MS);
+			if (!descendantReady()) throw new Error("isolated shell smoke descendant did not become ready");
+			descendantPid = Number.parseInt(await Bun.file(pidFile).text(), 10);
+			runtimePid = Number.parseInt(await Bun.file(runtimePidFile).text(), 10);
+			const supervisorPid = signalled.supervisorPid();
+			if (!supervisorPid) throw new Error("isolated shell smoke supervisor has no pid");
+			process.kill(supervisorPid, "SIGTERM");
+			await Bun.sleep(25);
+			process.kill(runtimePid, "SIGKILL");
+			const result = await runPromise;
+			if (result.exitCode !== 137 || result.signal !== "SIGKILL" || result.cancelled) {
+				throw new Error(`isolated shell signal smoke failed: ${JSON.stringify(result)}`);
 			}
+			let descendantGone = false;
+			// Reaping an ignored-SIGTERM descendant goes through the supervisor's
+			// group escalation, which a loaded or cold host can take seconds to
+			// complete; a one-second window turned that latency into a failure.
+			const reapDeadline = Date.now() + 15_000;
+			while (Date.now() < reapDeadline) {
+				try {
+					process.kill(descendantPid, 0);
+					await Bun.sleep(SMOKE_POLL_INTERVAL_MS);
+				} catch {
+					descendantGone = true;
+					break;
+				}
+			}
+			if (!descendantGone) throw new Error(`isolated shell smoke left descendant ${descendantPid} alive`);
+		} finally {
+			// Observe the run BEFORE touching the worker: retiring it settles
+			// whatever is pending, and a handler attached afterwards would let that
+			// rejection surface unhandled and mask the real smoke error.
+			const settled = runPromise?.catch(() => {});
+			// `close()` alone is graceful — it waits for the worker to finish the
+			// command, which on the failure path still has its `sleep` ahead of it.
+			// Abort first so an abandoned probe is cut immediately, then retire the
+			// worker so nothing outlives this function on any exit path.
+			await signalled?.abort().catch(() => {});
+			await signalled?.close().catch(() => {});
+			await settled;
+			await Promise.all([
+				fs.rm(pidFile, { force: true }),
+				fs.rm(readyFile, { force: true }),
+				fs.rm(runtimePidFile, { force: true }),
+			]);
 		}
-		if (!descendantGone) throw new Error(`isolated shell smoke left descendant ${descendantPid} alive`);
-	} finally {
-		// Observe the run BEFORE touching the worker: retiring it settles
-		// whatever is pending, and a handler attached afterwards would let that
-		// rejection surface unhandled and mask the real smoke error.
-		const settled = runPromise?.catch(() => {});
-		// `close()` alone is graceful — it waits for the worker to finish the
-		// command, which on the failure path still has its `sleep` ahead of it.
-		// Abort first so an abandoned probe is cut immediately, then retire the
-		// worker so nothing outlives this function on any exit path.
-		await signalled?.abort().catch(() => {});
-		await signalled?.close().catch(() => {});
-		await settled;
-		await Promise.all([
-			fs.rm(pidFile, { force: true }),
-			fs.rm(readyFile, { force: true }),
-			fs.rm(runtimePidFile, { force: true }),
-		]);
-	}
+	};
 
-	const userSignal = new IsolatedShell();
-	const userSignalResult = await userSignal.run({ command: "kill -USR1 $$", timeoutMs: 5_000 });
-	const expectedUserSignalExit = 128 + os.constants.signals.SIGUSR1;
-	if (
-		userSignalResult.exitCode !== expectedUserSignalExit ||
-		userSignalResult.signal !== "SIGUSR1" ||
-		userSignalResult.cancelled
-	) {
-		throw new Error(`isolated shell SIGUSR1 smoke failed: ${JSON.stringify(userSignalResult)}`);
-	}
+	const checkUserSignal = async (): Promise<void> => {
+		const userSignal = new IsolatedShell();
+		try {
+			const userSignalResult = await userSignal.run({ command: "kill -USR1 $$", timeoutMs: 5_000 });
+			const expectedUserSignalExit = 128 + os.constants.signals.SIGUSR1;
+			if (
+				userSignalResult.exitCode !== expectedUserSignalExit ||
+				userSignalResult.signal !== "SIGUSR1" ||
+				userSignalResult.cancelled
+			) {
+				throw new Error(`isolated shell SIGUSR1 smoke failed: ${JSON.stringify(userSignalResult)}`);
+			}
+		} finally {
+			await userSignal.close();
+		}
+	};
+
+	await Promise.all([checkPersistent(), checkSignalled(), checkUserSignal()]);
 }

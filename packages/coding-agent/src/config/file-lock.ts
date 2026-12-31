@@ -1,4 +1,4 @@
-import { dlopen, FFIType } from "bun:ffi";
+import * as BunFfi from "bun:ffi";
 import * as crypto from "node:crypto";
 import type { BigIntStats } from "node:fs";
 import * as fsSync from "node:fs";
@@ -12,16 +12,7 @@ import type {
 	NativeNoReplaceResult,
 	RecoveryFsPublishResult,
 } from "@gajae-code/natives";
-import {
-	exactRestore,
-	exactUnlinkDirect,
-	exactUnlinkOpenFile,
-	linkNoReplacePathAsync,
-	openRecoveryFsRoot,
-	renameDirectoryNoReplacePathAsync,
-	renameNoReplacePathAsync,
-	snapshotDirectoryTree,
-} from "@gajae-code/natives";
+import * as piNatives from "@gajae-code/natives";
 import { logger } from "@gajae-code/utils";
 import { isEnoent } from "@gajae-code/utils/fs-error";
 import { nativeProcessBindings } from "@gajae-code/utils/native-process";
@@ -356,9 +347,9 @@ export const FileLockTestHooks: {
 	cleanupPendingStaging?: (stagingPath: string) => Promise<void>;
 	stagingRootIdentity?: (stagingPath: string) => FileLockStagingRootIdentity | Promise<FileLockStagingRootIdentity>;
 	nativePublicationBindings?: () => {
-		renameNoReplacePathAsync: typeof renameNoReplacePathAsync;
-		renameDirectoryNoReplacePathAsync: typeof renameDirectoryNoReplacePathAsync;
-		linkNoReplacePathAsync?: typeof linkNoReplacePathAsync;
+		renameNoReplacePathAsync: typeof piNatives.renameNoReplacePathAsync;
+		renameDirectoryNoReplacePathAsync: typeof piNatives.renameDirectoryNoReplacePathAsync;
+		linkNoReplacePathAsync?: typeof piNatives.linkNoReplacePathAsync;
 	};
 	stagingIdentityEvidence?: () => {
 		processIncarnation: string | null;
@@ -367,7 +358,7 @@ export const FileLockTestHooks: {
 	processIncarnation?: (pid: number) => string | null;
 	nativeQuarantineBindings?: () => NativeFileLockBindings;
 	nativeExactRemovalProbe?: () => boolean | Promise<boolean>;
-	nativeRestoreBinding?: () => typeof exactRestore;
+	nativeRestoreBinding?: () => typeof piNatives.exactRestore;
 } = {};
 
 type FileLockAcquisitionRetryBudget = {
@@ -995,7 +986,7 @@ async function writeLockInfo(
 				const quarantineName = `${path.basename(infoPath)}.cleanup.${crypto.randomUUID()}`;
 				const cleanup = await (FileLockTestHooks.stagingInfoCleanup
 					? FileLockTestHooks.stagingInfoCleanup(infoPath, handle.fd, quarantineName)
-					: exactUnlinkOpenFile(infoPath, handle.fd, quarantineName));
+					: piNatives.exactUnlinkOpenFile(infoPath, handle.fd, quarantineName));
 				if (!cleanup.ok && cleanup.code !== "not_found")
 					throw Object.assign(
 						new Error(`Identity-bound cleanup of staged file-lock info failed: ${cleanup.code ?? "unknown"}.`),
@@ -1699,7 +1690,7 @@ async function removeRemovalRecord(recordPath: string, expectedBytes: string): P
 		const bytes = await readBoundedRemovalRecordBytes(recordPath);
 		if (!bytes || !sameRemovalRecordBytes(bytes.toString("utf8"), expectedBytes)) return "kept";
 		if ((await FileLockTestHooks.beforeRemovalRecordUnlink?.(recordPath)) === false) return "kept";
-		const unlinked = exactUnlinkDirect(recordPath, {
+		const unlinked = piNatives.exactUnlinkDirect(recordPath, {
 			dev: canonicalLockDeviceId(stat.dev),
 			ino: canonicalLockFileId(stat.ino),
 			size: stat.size,
@@ -1841,7 +1832,7 @@ async function publishRemovalRecord(
 	try {
 		await fs.chmod(staged, 0o600);
 		await FileLockTestHooks.beforeRemovalOwnerPublish?.(transitionPath);
-		const published = await renameNoReplacePathAsync(staged, recordPath);
+		const published = await piNatives.renameNoReplacePathAsync(staged, recordPath);
 		if (published.ok) {
 			localRemovalRecords.set(recordPath, { bytes, resumable, inFlight: true });
 			publishedLocally = true;
@@ -1947,7 +1938,7 @@ async function exactRemoveLockTree(
 			}
 		}
 		const afterLockDirectoryRetired = FileLockTestHooks.afterLockDirectoryRetired;
-		if (!detachOnly && (afterLockDirectoryRetired || FileLockTestHooks.nativeQuarantineBindings === undefined)) {
+		if (!detachOnly && afterLockDirectoryRetired) {
 			const detached = bindings.exactRemoveDirectoryTree(lockPath, snapshot, parentIdentity, true);
 			if (!detached.ok) return detached;
 			if (
@@ -1957,7 +1948,7 @@ async function exactRemoveLockTree(
 			)
 				return { ok: false, code: "identity_mismatch", detachedPath: detached.detachedPath };
 			markLocalRemovalResumable(transitionPath, snapshot.rootDev, snapshot.rootIno);
-			await afterLockDirectoryRetired?.(lockPath, transitionPath);
+			await afterLockDirectoryRetired(lockPath, transitionPath);
 			try {
 				const removeResult = bindings.exactRemoveDirectoryTree(transitionPath, snapshot, parentIdentity);
 				if (!removeResult.ok && isResultTransientFailure(removeResult)) {
@@ -1971,8 +1962,23 @@ async function exactRemoveLockTree(
 				throw error;
 			}
 		}
-		// Custom test bindings without phase-aware receipts keep their one-call removal behavior.
-		return bindings.exactRemoveDirectoryTree(lockPath, snapshot, parentIdentity, detachOnly);
+		// Without a retirement fault-injection hook, detach and scrub in a single native call.
+		try {
+			const removeResult = bindings.exactRemoveDirectoryTree(lockPath, snapshot, parentIdentity, detachOnly);
+			if (
+				!detachOnly &&
+				!removeResult.ok &&
+				removeResult.detachedPath === transitionPath &&
+				(removeResult.code === "cleanup_pending" || isResultTransientFailure(removeResult))
+			) {
+				markLocalRemovalResumable(transitionPath, snapshot.rootDev, snapshot.rootIno);
+			}
+			return removeResult;
+		} catch (error) {
+			if (!detachOnly && isTransientReleaseError(error))
+				markLocalRemovalResumable(transitionPath, snapshot.rootDev, snapshot.rootIno);
+			throw error;
+		}
 	} finally {
 		markLocalRemovalCompleted(transitionPath, publishedRecordBytes);
 		await clearRemovalRecord(transitionPath);
@@ -2005,7 +2011,7 @@ async function adoptOrphanedFileLockRemovalTransition(
 		"orphan_transition"
 	)
 		return false;
-	const captured = snapshotDirectoryTree(transitionPath);
+	const captured = piNatives.snapshotDirectoryTree(transitionPath);
 	if (!captured.ok || !captured.snapshot) return false;
 	const snapshot = captured.snapshot;
 	if (!recordedOwner && !isEmptyRemovalTransition(snapshot, orphanAgeMs)) return false;
@@ -2238,7 +2244,7 @@ async function matchesCommittedFileLockPublication(
 	} catch (error) {
 		if (!isEnoent(error)) throw error;
 	}
-	const published = snapshotDirectoryTree(lockPath);
+	const published = piNatives.snapshotDirectoryTree(lockPath);
 	return (
 		published.ok && published.snapshot !== undefined && sameFileLockTreeAfterPublication(staged, published.snapshot)
 	);
@@ -2265,7 +2271,7 @@ async function rollbackPublishedFileLock(
 			mtimeNs: BigInt(root.mtimeNs),
 			directory: true,
 		};
-		const restore = FileLockTestHooks.nativeRestoreBinding?.() ?? exactRestore;
+		const restore = FileLockTestHooks.nativeRestoreBinding?.() ?? piNatives.exactRestore;
 		let rollback = restore(lockPath, pendingPath, restoreIdentity);
 		// A peer handle inside the published directory refuses the rename before anything
 		// moves (STATUS_ACCESS_DENIED / sharing violation). Retry only that pre-mutation
@@ -2299,7 +2305,7 @@ async function rollbackPublishedFileLock(
 		}
 		// A root-only restore is not authority to delete substituted descendants.
 		// Leave the retained tree untouched unless the complete snapshot still matches.
-		const restored = snapshotDirectoryTree(pendingPath);
+		const restored = piNatives.snapshotDirectoryTree(pendingPath);
 		if (!restored.ok || !restored.snapshot || !sameFileLockTreeAfterPublication(stagedSnapshot, restored.snapshot)) {
 			throw new Error(`Failed to verify rolled back file lock: ${restored.code ?? "identity_mismatch"}.`);
 		}
@@ -2326,7 +2332,7 @@ async function rollbackPublishedFileLock(
 		}
 		return;
 	}
-	const authority = openRecoveryFsRoot(canonicalParent);
+	const authority = piNatives.openRecoveryFsRoot(canonicalParent);
 	let rollback: RecoveryFsPublishResult | undefined;
 	const errors: unknown[] = [];
 	try {
@@ -3368,9 +3374,12 @@ function stageInExpectedParent(pending: string, expected: Pick<BigIntStats, "dev
 		const parent = fsSync.fstatSync(fd, { bigint: true });
 		if (!parent.isDirectory() || parent.dev !== expected.dev || parent.ino !== expected.ino)
 			throw new Error("File lock parent changed");
-		mkdirAt ??= dlopen(process.platform === "darwin" ? "/usr/lib/libSystem.B.dylib" : "libc.so.6", {
-			mkdirat: { args: [FFIType.i32, FFIType.cstring, FFIType.u32], returns: FFIType.i32 },
-		}).symbols.mkdirat;
+		if (!mkdirAt) {
+			const { dlopen, FFIType } = BunFfi;
+			mkdirAt = dlopen(process.platform === "darwin" ? "/usr/lib/libSystem.B.dylib" : "libc.so.6", {
+				mkdirat: { args: [FFIType.i32, FFIType.cstring, FFIType.u32], returns: FFIType.i32 },
+			}).symbols.mkdirat;
+		}
 		FileLockTestHooks.beforePinnedMkdir?.(pending);
 		if (mkdirAt(fd, path.basename(pending), 0o700) !== 0) throw new Error("Could not stage lock in approved parent");
 	} finally {
@@ -3516,10 +3525,14 @@ async function tryAcquireLock(
 				throw new FileLockStagingCleanupError(lockPath, pendingPath, error);
 			}
 		} else {
-			const staged = snapshotDirectoryTree(canonicalPendingPath);
+			const staged = piNatives.snapshotDirectoryTree(canonicalPendingPath);
 			if (!staged.ok || !staged.snapshot) {
+				const hint =
+					process.platform === "darwin" && staged.code === "io_error"
+						? " Check access permissions for the lock directory and its parent directories, including macOS privacy permissions for the terminal app."
+						: "";
 				const failure = new Error(
-					`Failed to snapshot staged file lock: ${staged.code ?? "unknown"}.`,
+					`Failed to snapshot staged file lock: ${staged.code ?? "unknown"}.${hint}`,
 				) as NodeJS.ErrnoException;
 				if (staged.code) failure.code = staged.code;
 				throw failure;
@@ -3535,8 +3548,8 @@ async function tryAcquireLock(
 			);
 		const stagedIdentity = fileLockDirIdentityFromNativeSnapshot(stagedTree);
 		const publication = FileLockTestHooks.nativePublicationBindings?.() ?? {
-			renameNoReplacePathAsync,
-			renameDirectoryNoReplacePathAsync,
+			renameNoReplacePathAsync: piNatives.renameNoReplacePathAsync,
+			renameDirectoryNoReplacePathAsync: piNatives.renameDirectoryNoReplacePathAsync,
 		};
 		const published = await publishNoReplaceWithTransientRetry(
 			publication.renameNoReplacePathAsync,
@@ -3622,7 +3635,7 @@ async function tryAcquireLock(
 					previousOwnerHostIds,
 				);
 				if (transitionState !== null) {
-					const publishedSnapshot = snapshotDirectoryTree(destinationPath);
+					const publishedSnapshot = piNatives.snapshotDirectoryTree(destinationPath);
 					if (
 						!publishedSnapshot.ok ||
 						!publishedSnapshot.snapshot ||
@@ -3647,7 +3660,7 @@ async function tryAcquireLock(
 						// failure. Release the staged generation at the path that actually
 						// retains it, rather than retrying against the now-vacant canonical name.
 						try {
-							const stagedAgain = snapshotDirectoryTree(canonicalPendingPath);
+							const stagedAgain = piNatives.snapshotDirectoryTree(canonicalPendingPath);
 							if (
 								stagedAgain.ok &&
 								stagedAgain.snapshot &&
@@ -4136,7 +4149,7 @@ async function publishFencedOwnerRecord(
 	if (!stagedIdentity) throw new Error("Staged fenced owner identity is unavailable.");
 	try {
 		const publication = FileLockTestHooks.nativePublicationBindings?.();
-		const rename = publication?.renameNoReplacePathAsync ?? renameNoReplacePathAsync;
+		const rename = publication?.renameNoReplacePathAsync ?? piNatives.renameNoReplacePathAsync;
 		const published = await publishNoReplaceWithTransientRetry(rename, staged, ownerPath, retryBudget.signal);
 		if (isSuccessfulNativePublication(published, "primary")) return { kind: "published", stagedIdentity };
 		if (!isPreMutationUnsupportedRenameResult(published)) {
@@ -4144,7 +4157,7 @@ async function publishFencedOwnerRecord(
 				? { kind: "ambiguous", stagedIdentity }
 				: { kind: "not_published" };
 		}
-		const link = publication?.linkNoReplacePathAsync ?? linkNoReplacePathAsync;
+		const link = publication?.linkNoReplacePathAsync ?? piNatives.linkNoReplacePathAsync;
 		const linked = await publishNoReplaceWithTransientRetry(link, staged, ownerPath, retryBudget.signal);
 		if (isSuccessfulNativePublication(linked, "link")) return { kind: "published", stagedIdentity };
 		return isAmbiguousNativePublication(linked, "link")

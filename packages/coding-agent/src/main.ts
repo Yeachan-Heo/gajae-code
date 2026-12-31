@@ -17,6 +17,7 @@ import {
 	getAgentDir,
 	getConfigRootDir,
 	getEffectiveLogsDir,
+	getEscapingLegacyAgentDir,
 	getNativesDir,
 	getPluginsDir,
 	getProjectDir,
@@ -110,11 +111,14 @@ import {
 	SessionIndex,
 	type SessionLocatorV2,
 } from "./sdk/broker/session-index";
+import { daemonPaths } from "./sdk/bus/daemon-paths";
+import { hasPendingDaemonRetirement } from "./sdk/bus/daemon-recovery-fence";
 import {
 	type CreateAgentSessionOptions,
 	type CreateAgentSessionResult,
 	createAgentSession,
 	discoverAuthStorage,
+	ModelSettingsLockedError,
 } from "./sdk/session";
 import type { ResumeSessionIdentity } from "./sdk/session-readonly/storage";
 import type { SpawnRelationV1 } from "./sdk/subsession-relation";
@@ -127,7 +131,7 @@ import { isUnsentTurnRefusal } from "./session/internal/prompt-ingress-refusal";
 import { probeHeldSessions, resolveSessionOwnership } from "./session/internal/session-claim-set";
 import { SessionMigrationBusyError } from "./session/internal/session-open-errors";
 import { composeOperatorMessage, operatorErrorMessage } from "./session/operator-error-message";
-import { markInteractiveParent, setPrimaryControlSurface } from "./session/primary-control-surface";
+import { markInteractiveParent, markPrintParent, setPrimaryControlSurface } from "./session/primary-control-surface";
 import { excludeMetadataOnlySessions } from "./session/resume-picker-filter";
 import {
 	isConfinementSupported,
@@ -137,6 +141,8 @@ import {
 } from "./session/session-confinement";
 import { checkSessionHandover, handOverSession, type SessionHandoverWaitOptions } from "./session/session-handover";
 import {
+	establishHostStorageIdentityForSessionManager,
+	hostStorageModuleForSessionManager,
 	resolveResumableSession,
 	SESSION_OVERSIZED_RECOVERY_MESSAGE,
 	SessionArtifactCapacityError,
@@ -192,6 +198,30 @@ import { installHerdrReporter } from "./utils/herdr-pane";
 const MANAGED_OWNER_SUPERVISOR_ARG = "--internal-managed-owner-supervisor";
 const MANAGED_OWNER_CHILD_TOKEN_ENV = "GJC_MANAGED_OWNER_CHILD_TOKEN";
 const TMUX_OWNER_ISOLATION_ARG = "--internal-tmux-owner-isolation";
+
+async function recoverPendingNotificationDaemonRetirement(settingsInstance: Settings): Promise<void> {
+	const intentPath = daemonPaths(settingsInstance.getAgentDir()).recoveryIntent;
+	if (!(await Bun.file(intentPath).exists())) return;
+	try {
+		const { recoverPendingDaemonRetirement } = await import("./cli/managed-notify-recovery");
+		await recoverPendingDaemonRetirement(settingsInstance);
+	} catch (error) {
+		logger.warn("Pending post-update notification recovery unavailable", {
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
+}
+
+/**
+ * Older versions resolved some rooted config directory names outside the home
+ * directory. An update started by one of them leaves its recovery marker there,
+ * where this version's startup recovery does not look.
+ */
+async function strandedNotificationRecoveryWarning(): Promise<string | undefined> {
+	const agentDir = getEscapingLegacyAgentDir();
+	if (agentDir === undefined || !(await hasPendingDaemonRetirement(agentDir))) return undefined;
+	return `An earlier update stopped notification daemons under ${agentDir} and did not finish. GJC_CONFIG_DIR or PI_CONFIG_DIR points outside the home directory, which is no longer supported. Set GJC_CODING_AGENT_DIR to ${agentDir} and start gjc again to restore them.`;
+}
 
 async function checkForNewVersion(
 	currentVersion: string,
@@ -2438,6 +2468,8 @@ export async function registerDirectSession(
 
 	const register = async (sessionId: string): Promise<void> => {
 		const locator = await resolveSessionLocator(activeManager.getCwd(), agentDir);
+		const hostStorageModule = hostStorageModuleForSessionManager(activeManager);
+		const hostStorageIdentity = establishHostStorageIdentityForSessionManager(activeManager);
 		try {
 			await sessionIndex.append({
 				type: "host_registered",
@@ -2446,6 +2478,8 @@ export async function registerDirectSession(
 				endpointGeneration: 0,
 				pid: process.pid,
 				...(activeManager.isFilesystemConfined?.() === true ? { filesystemScope: "cwd" as const } : {}),
+				...(hostStorageModule === undefined ? {} : { hostStorageModule }),
+				...(hostStorageIdentity === undefined ? {} : { hostStorageIdentity }),
 				...(directSessionIncarnation ? { processIncarnation: directSessionIncarnation } : {}),
 				...(dependencies.masterRole && directSessionIncarnation
 					? {
@@ -3159,6 +3193,14 @@ export async function runRootCommand(
 
 	// Initialize discovery system with settings for provider persistence
 	logger.time("initializeWithSettings", initializeWithSettings, settingsInstance);
+	// A prior updater may have been interrupted after retiring notification
+	// daemons but before recovering them from the installed runtime.
+	await recoverPendingNotificationDaemonRetirement(settingsInstance);
+	const strandedRecoveryWarning = await strandedNotificationRecoveryWarning();
+	if (strandedRecoveryWarning) {
+		if (isInteractive) notifs.push({ kind: "warn", message: strandedRecoveryWarning });
+		else process.stderr.write(`${chalk.yellow(`Warning: ${strandedRecoveryWarning}`)}\n`);
+	}
 
 	// Plan mode switches to the `plan` model role; --plan / GJC_PLAN_MODEL override it
 	// for this run only (ephemeral, not persisted).
@@ -3463,7 +3505,9 @@ export async function runRootCommand(
 	};
 	sessionOptions.hasUI = isInteractive;
 	sessionOptions.notificationHostModeSupported = isInteractive;
-	sessionOptions.sdkHostModeSupported = isInteractive;
+	// Print parents also need a private SDK host endpoint for authenticated
+	// parent-owner enrollment; ACP itself is broker-backed and builds no local session.
+	sessionOptions.sdkHostModeSupported = isInteractive || mode !== "acp";
 	setPrimaryControlSurface(sessionOptions, "cli");
 	sessionOptions.settings = settingsInstance;
 	sessionOptions.masterModeContext = masterModeContext;
@@ -3591,8 +3635,12 @@ export async function runRootCommand(
 			pi.on("agent_end", sync);
 		},
 	];
-	if (isInteractive && !parsedArgs.apiKey && !parsedArgs.noTools && sessionOptions.extensions.length === 1) {
-		markInteractiveParent(sessionOptions, authStorage, modelRegistry, sessionOptions.extensions[0]);
+	if (!parsedArgs.noTools && sessionOptions.extensions.length === 1) {
+		if (isInteractive) {
+			markInteractiveParent(sessionOptions, authStorage, modelRegistry, sessionOptions.extensions[0]);
+		} else if (mode !== "acp") {
+			markPrintParent(sessionOptions, authStorage, modelRegistry, sessionOptions.extensions[0]);
+		}
 	}
 	const createAgentSessionImpl = deps.createAgentSession ?? createAgentSession;
 	const createSession: CreateSessionForMain = async (options, context): Promise<CreateAgentSessionResult> => {
@@ -3619,6 +3667,23 @@ export async function runRootCommand(
 			if (!deps.suppressProcessExit) await postmortem.cleanup();
 		}
 	} else {
+		let createdSession: CreateAgentSessionResult;
+		try {
+			createdSession = await createSession(sessionOptions, { skipPostCreateModelRefresh: hasRootStartupProfile });
+		} catch (error) {
+			if (!(error instanceof ModelSettingsLockedError)) throw error;
+			process.stderr.write(`${error.message}\n`);
+			if (!deps.suppressProcessExit) process.exitCode = 1;
+			await sessionManager?.close().catch(closeError => {
+				logger.warn("Failed to close session manager after model settings lock startup error", {
+					error: closeError instanceof Error ? closeError.message : String(closeError),
+				});
+			});
+			authStorage.close();
+			stopThemeWatcher();
+			await postmortem.cleanup();
+			return;
+		}
 		const {
 			session,
 			setToolUIContext,
@@ -3628,7 +3693,7 @@ export async function runRootCommand(
 			startDeferredMcpConfig,
 			startDeferredMemoryBackend,
 			eventBus,
-		} = await createSession(sessionOptions, { skipPostCreateModelRefresh: hasRootStartupProfile });
+		} = createdSession;
 		liveSession = session;
 		applyCliRuntimeApiKeyOverride(authStorage, parsedArgs.apiKey, session.model);
 		// Herdr integration: report gjc lifecycle state when running in a herdr TUI

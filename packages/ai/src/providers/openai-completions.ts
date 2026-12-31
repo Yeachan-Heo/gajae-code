@@ -31,6 +31,7 @@ import {
 	getSupportedEfforts,
 	isGroqCompoundReasoningUnsupported,
 	modelSupportsReasoningControl,
+	modelUsesSampledVideoFrames,
 	requireSupportedEffort,
 	type StandardEffort,
 } from "../model-thinking";
@@ -99,6 +100,7 @@ import {
 	captureUnicodeEscapeEvidence,
 	isCompleteJson,
 	parseStreamingJson,
+	shouldRefreshStreamingPartialJson,
 } from "../utils/json-parse";
 import { resolveProviderFetch } from "../utils/loopback-transport";
 import { parseGitHubCopilotApiKey } from "../utils/oauth/github-copilot";
@@ -920,6 +922,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 			const toolBlocksByIndex = new Map<number, StreamingToolBlock>();
 			const toolBlocksById = new Map<string, StreamingToolBlock>();
 			const toolBlockIndices = new WeakMap<StreamingToolBlock, number>();
+			const toolBlockLastParsedLength = new WeakMap<StreamingToolBlock, number>();
 			const toolBlocksByIdAll = new Map<string, Set<StreamingToolBlock>>();
 			const toolBlockIndicesById = new Map<string, Set<number>>();
 			let lastToolBlock: StreamingToolBlock | undefined;
@@ -1071,6 +1074,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 				toolBlock.arguments = parseStreamingJson(toolBlock.partialArgs ?? "");
 				captureUnicodeEscapeEvidence(toolBlock, toolBlock.partialArgs ?? "");
 				delete toolBlock.partialArgs;
+				toolBlockLastParsedLength.delete(toolBlock as StreamingToolBlock);
 				publishBlockEvent({ type: "toolcall_end", contentIndex, toolCall: toolBlock, partial: output });
 			};
 			const appendText = (message: AssistantMessage, text: string): void => {
@@ -1694,8 +1698,18 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 									let delta = "";
 									if (toolCall.function?.arguments) {
 										delta = toolCall.function.arguments;
-										block.partialArgs += toolCall.function.arguments;
-										block.arguments = parseStreamingJson(block.partialArgs);
+										block.partialArgs += delta;
+										const lastParsedArgsLength = toolBlockLastParsedLength.get(block) ?? 0;
+										if (
+											shouldRefreshStreamingPartialJson(
+												block.partialArgs.length,
+												lastParsedArgsLength,
+												delta.length,
+											)
+										) {
+											block.arguments = parseStreamingJson(block.partialArgs);
+											toolBlockLastParsedLength.set(block, block.partialArgs.length);
+										}
 									}
 									if (created) {
 										if (isPotentiallyAmbiguousToolName(block.name)) {
@@ -1856,7 +1870,10 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 					continue;
 				}
 				const partial = (block as { partialArgs?: string }).partialArgs;
-				if (partial !== undefined) captureUnicodeEscapeEvidence(block, partial);
+				if (partial !== undefined) {
+					block.arguments = parseStreamingJson(partial);
+					captureUnicodeEscapeEvidence(block, partial);
+				}
 			}
 
 			// Recovered and repaired calls obey both the caller's logical tool choice
@@ -2099,7 +2116,20 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 			}
 			stream.end();
 		} catch (error) {
-			for (const block of output.content) delete (block as any).index;
+			for (const block of output.content) {
+				if (block.type === "toolCall") {
+					const toolBlock = block as ToolCall & { partialArgs?: string };
+					if (typeof toolBlock.partialArgs === "string" && toolBlock.partialArgs.length > 0) {
+						const parsed = parseStreamingJson(toolBlock.partialArgs);
+						if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+							toolBlock.arguments = parsed;
+						}
+						captureUnicodeEscapeEvidence(toolBlock, toolBlock.partialArgs);
+					}
+					delete toolBlock.partialArgs;
+				}
+				delete (block as any).index;
+			}
 			// Our own abort landed here. Classify it before the generic transport
 			// path turns it into a retryable provider error. A caller abort still
 			// wins: the user's cancel is the more meaningful intent. Keyed on the
@@ -2869,7 +2899,10 @@ export function convertMessages(
 		if (model.provider === "openai") return id.length > 40 ? id.slice(0, 40) : id;
 		return id;
 	};
-	const transformedMessages = transformMessages(context.messages, model, id => normalizeToolCallId(id));
+	const transformedMessages = transformMessages(context.messages, model, id => normalizeToolCallId(id), {
+		sampledVideoFrames:
+			modelUsesSampledVideoFrames(model) && context.tools?.some(tool => tool.name === "video_read") === true,
+	});
 
 	type ToolCallReplaySlot = { kind: "mapped"; toolCallId: string } | { kind: "dropped" };
 	const remappedToolCallIds = new Map<string, ToolCallReplaySlot[]>();

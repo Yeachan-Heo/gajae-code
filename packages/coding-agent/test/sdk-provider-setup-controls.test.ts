@@ -173,6 +173,7 @@ describe("SDK secure-local provider setup controls", () => {
 				saved: true,
 				catalogRefreshed: false,
 				catalogStatus: "unauthenticated",
+				keyRequiredBeforeRequest: true,
 			});
 			expect((await models())[provider].auth).toBeUndefined();
 			await authorization.execute("auth.apiKey.store", { provider, key: "test-key" });
@@ -1555,12 +1556,16 @@ describe("SDK secure-local provider setup controls", () => {
 				["vllm", "http://127.0.0.1:9/v1"],
 				["ollama", "http://127.0.0.1:9"],
 				["lm-studio", "http://127.0.0.1:9/v1"],
-			] as const)
-				expect(await controls.execute("provider.endpoint.set", { provider, values: { baseUrl } })).toMatchObject({
+			] as const) {
+				const saved = await controls.execute("provider.endpoint.set", { provider, values: { baseUrl } });
+				expect(saved).toMatchObject({
 					saved: true,
 					catalogRefreshed: false,
 					catalogStatus: "unreachable",
 				});
+				// Nothing was keyless before a request here: a failed fetch is not key prevention.
+				expect(saved).not.toHaveProperty("keyRequiredBeforeRequest");
+			}
 		});
 
 		// A descriptor-discovered provider keeps no discovery state: only a fetch from the address it is
@@ -1964,7 +1969,10 @@ describe("SDK secure-local provider setup controls", () => {
 	it("saves a remote vLLM or SGLang endpoint without a key as needing one, and never writes auth: none there", async () => {
 		for (const provider of ["vllm", "sglang"]) {
 			const values = { baseUrl: `https://${provider}.example.test/v1` };
-			expect(await controls.execute("provider.endpoint.set", { provider, values })).toMatchObject({ saved: true });
+			expect(await controls.execute("provider.endpoint.set", { provider, values })).toMatchObject({
+				saved: true,
+				keyRequiredBeforeRequest: true,
+			});
 			expect((await models())[provider]).toEqual({
 				api: "openai-completions",
 				discovery: { type: provider },
@@ -2049,7 +2057,7 @@ describe("SDK secure-local provider setup controls", () => {
 		expect(auth.get("vllm")).toBeUndefined();
 		expect(
 			await controls.execute("provider.endpoint.set", { provider: "vllm", values: { baseUrl: remote } }),
-		).toMatchObject({ saved: true });
+		).toMatchObject({ saved: true, keyRequiredBeforeRequest: true });
 		expect((await models()).vllm).toEqual({
 			api: "openai-completions",
 			discovery: { type: "vllm" },
@@ -2062,6 +2070,92 @@ describe("SDK secure-local provider setup controls", () => {
 		expect(auth.get("vllm")).toEqual({ type: "api_key", key, origin: "https://gpu.example.test" });
 		expect(await registry.getApiKeyForProvider("vllm")).toBe(key);
 		expect(remoteRequests).toEqual([`https://gpu.example.test/v1/models Bearer ${key}`]);
+	});
+
+	it("reports keyRequiredBeforeRequest only while saving a remote keyless endpoint prevented its request", async () => {
+		useRealRefresh();
+		const remote = "https://gpu.example.test/v1";
+		const requests: string[] = [];
+		const guard = hookFetch((input, init, original) => {
+			const request = input instanceof Request ? input : undefined;
+			const url = new URL(request ? request.url : String(input));
+			if (url.hostname === "127.0.0.1") return original(input, init);
+			const sent = new Headers(request?.headers ?? init?.headers).get("authorization") ?? "-";
+			requests.push(`${url.href} ${sent}`);
+			return new Response("offline", { status: 503 });
+		});
+		restore.push(() => guard[Symbol.dispose]());
+		const set = (extra: Record<string, unknown> = {}) =>
+			controls.execute("provider.endpoint.set", { provider: "vllm", values: { baseUrl: remote }, ...extra });
+		// No key resolves: the refresh cannot contact the address and says a key is required first.
+		expect(await set()).toMatchObject({
+			saved: true,
+			catalogRefreshed: false,
+			catalogStatus: "unauthenticated",
+			keyRequiredBeforeRequest: true,
+		});
+		expect(requests).toEqual([]);
+		// An unreachable refresh for the same keyless entry carries the flag too.
+		const failing = spyOn(registry, "refreshProvider").mockRejectedValueOnce(new Error("offline"));
+		restore.push(() => failing.mockRestore());
+		expect(await set()).toMatchObject({
+			saved: true,
+			catalogRefreshed: false,
+			catalogStatus: "unreachable",
+			keyRequiredBeforeRequest: true,
+		});
+		// Once a key for the address is stored, the failed fetch was attempted and is not key prevention;
+		// the flag is not inferred from prior saves or later credential state.
+		await auth.set("vllm", { type: "api_key", key: "sk-vllm-remote", origin: "https://gpu.example.test" });
+		const fetched = await set({ keepStoredKey: true });
+		expect(fetched).toMatchObject({
+			saved: true,
+			catalogRefreshed: false,
+			catalogStatus: "unreachable",
+		});
+		expect(fetched).not.toHaveProperty("keyRequiredBeforeRequest");
+		expect(requests.some(line => line.endsWith("Bearer sk-vllm-remote"))).toBe(true);
+	});
+
+	it("does not report keyRequiredBeforeRequest when another process stores a key before the refresh", async () => {
+		useRealRefresh();
+		const remote = "https://gpu.example.test/v1";
+		const requests: string[] = [];
+		const guard = hookFetch((input, init, original) => {
+			const request = input instanceof Request ? input : undefined;
+			const url = new URL(request ? request.url : String(input));
+			if (url.hostname === "127.0.0.1") return original(input, init);
+			const sent = new Headers(request?.headers ?? init?.headers).get("authorization") ?? "-";
+			requests.push(`${url.href} ${sent}`);
+			return new Response("offline", { status: 503 });
+		});
+		restore.push(() => guard[Symbol.dispose]());
+		const peer = await AuthStorage.create(path.join(dir, "auth.db"));
+		restore.push(() => peer.close());
+		const original = registry.refreshProvider.bind(registry);
+		const refresh = spyOn(registry, "refreshProvider").mockImplementation(
+			async (provider, strategy, credentialSessionId, options) => {
+				await peer.set("vllm", {
+					type: "api_key",
+					key: "sk-peer-before-refresh",
+					origin: "https://gpu.example.test",
+				});
+				await auth.reloadFresh();
+				return original(provider, strategy, credentialSessionId, options);
+			},
+		);
+		restore.push(() => refresh.mockRestore());
+		const saved = await controls.execute("provider.endpoint.set", {
+			provider: "vllm",
+			values: { baseUrl: remote },
+		});
+		expect(saved).toMatchObject({
+			saved: true,
+			catalogRefreshed: false,
+			catalogStatus: "unreachable",
+		});
+		expect(saved).not.toHaveProperty("keyRequiredBeforeRequest");
+		expect(requests.some(line => line.endsWith("Bearer sk-peer-before-refresh"))).toBe(true);
 	});
 
 	it("moves a vLLM server whose key is bound to this computer, and the new address needs its own key", async () => {

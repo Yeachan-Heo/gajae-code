@@ -166,7 +166,7 @@ function buildResidentColdToolArgumentSession(): {
 	largeArgument: string;
 } {
 	const session = SessionManager.inMemory("/cwd", new MemorySessionStorage());
-	const largeArgument = `resident-argument-${"z".repeat(5_000)}`;
+	const largeArgument = `resident-argument-${"z".repeat(17_000)}`;
 	const oldAssistantEntryId = session.appendMessage({
 		...assistantMessage("resident-cold-tool"),
 		content: [
@@ -250,7 +250,7 @@ function buildMixedResidentAggregateToolArgumentSession(persisted: boolean): {
 	const session = persisted
 		? SessionManager.create("/cwd", "/sessions", storage)
 		: SessionManager.inMemory("/cwd", storage);
-	const residentPayload = `mixed-resident-argument-${"r".repeat(5_000)}`;
+	const residentPayload = `mixed-resident-argument-${"r".repeat(17_000)}`;
 	const aggregatePayload = Array.from({ length: 20_000 }, (_, index) => ({
 		index,
 		text: `mixed-small-${index}-${"a".repeat(80)}`,
@@ -536,9 +536,9 @@ describe("SessionManager compacted cold-spill eviction", () => {
 
 	it("materializes resident compaction provider-visible fields for replay context", () => {
 		const { session, firstKeptEntryId } = buildLargeSession(4, false);
-		const summary = `resident replay summary ${"s".repeat(5_000)}`;
-		const encryptedContent = `resident encrypted ${"e".repeat(5_000)}`;
-		const nestedText = `resident nested text ${"t".repeat(5_000)}`;
+		const summary = `resident replay summary ${"s".repeat(17_000)}`;
+		const encryptedContent = `resident encrypted ${"e".repeat(17_000)}`;
+		const nestedText = `resident nested text ${"t".repeat(17_000)}`;
 		const compactionEntryId = session.appendCompaction(
 			summary,
 			"short",
@@ -619,7 +619,7 @@ describe("SessionManager compacted cold-spill eviction", () => {
 	it("materializes resident branch summary text for replay context", () => {
 		const session = SessionManager.inMemory("/cwd", new MemorySessionStorage());
 		const anchor = session.appendMessage({ role: "user", content: "anchor", timestamp: Date.now() });
-		const summary = `resident branch summary ${"b".repeat(5_000)}`;
+		const summary = `resident branch summary ${"b".repeat(17_000)}`;
 		const summaryId = session.branchWithSummary(anchor, summary);
 		const canonical = session.getCanonicalEntryForTests(summaryId);
 		expect(canonical?.type).toBe("branch_summary");
@@ -751,8 +751,8 @@ describe("SessionManager compacted cold-spill eviction", () => {
 	});
 	it("does not materialize promoted resident text as a heap string (originalChars is byte length)", () => {
 		const session = SessionManager.inMemory("/cwd", new MemorySessionStorage());
-		// Multi-byte text: UTF-8 byte length (6000) > JS string length (2000).
-		const text = "각".repeat(2000);
+		// Multi-byte text: UTF-8 byte length (51000) > JS string length (17000) and >= TEXT_EXTERNALIZE_THRESHOLD (16384).
+		const text = "각".repeat(17_000);
 		const expectedBytes = Buffer.byteLength(text, "utf8");
 		expect(expectedBytes).toBeGreaterThan(text.length);
 		const oldEntryId = session.appendMessage({
@@ -874,7 +874,7 @@ describe("SessionManager compacted cold-spill eviction", () => {
 				index,
 				text: `persisted-self-contained-${index}`,
 			}));
-			const residentPayload = `persisted-resident-argument-${"r".repeat(5_000)}`;
+			const residentPayload = `persisted-resident-argument-${"r".repeat(17_000)}`;
 			const selfContainedEntryId = session.appendMessage({
 				...assistantMessage("persisted-self-contained"),
 				content: [
@@ -967,7 +967,7 @@ describe("SessionManager compacted cold-spill eviction", () => {
 		let reopened: SessionManager | undefined;
 		try {
 			const session = SessionManager.create(root, SessionManager.getDefaultSessionDir(root, root));
-			const residentPayload = `mixed-persisted-resident-argument-${"r".repeat(5_000)}`;
+			const residentPayload = `mixed-persisted-resident-argument-${"r".repeat(17_000)}`;
 			const aggregatePayload = Array.from({ length: 20_000 }, (_, index) => ({
 				index,
 				text: `mixed-persisted-small-${index}-${"a".repeat(80)}`,

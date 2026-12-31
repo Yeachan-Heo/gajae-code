@@ -15,6 +15,7 @@ import type { SdkFrame } from "../src/sdk/host/types";
 import {
 	credentialStoreFingerprint,
 	INHERITED_CONTEXT_INSTALL_V2,
+	INHERITED_PROJECT_PLUGIN_POLICY,
 	type InheritedContextV2,
 	isInheritedContextV1,
 	isInheritedContextV2,
@@ -23,7 +24,11 @@ import { trackTempDirs } from "./helpers/tracked-temp-dirs";
 
 const temporary = trackTempDirs();
 
-async function fixture(parentFrameSupported = true, negotiatedCapabilities?: readonly string[]) {
+async function fixture(
+	parentFrameSupported: boolean | "legacy" = true,
+	negotiatedCapabilities?: readonly string[],
+	disableProjectPlugins = false,
+) {
 	const root = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-capability-"));
 	const cwd = path.join(root, "workspace");
 	await fs.mkdir(cwd);
@@ -40,6 +45,7 @@ async function fixture(parentFrameSupported = true, negotiatedCapabilities?: rea
 		readOnly: false,
 		plan: false,
 		processExecution: true,
+		...(disableProjectPlugins ? { disableProjectPlugins: true as const } : {}),
 	};
 	const grant = await createParentCapabilityGrant(
 		"parent-session",
@@ -72,7 +78,12 @@ async function fixture(parentFrameSupported = true, negotiatedCapabilities?: rea
 					JSON.stringify({
 						type: "hello",
 						protocolVersion: 3,
-						capabilities: parentFrameSupported ? ["parent_capability_verify_v1"] : [],
+						capabilities: parentFrameSupported
+							? [
+									"parent_capability_verify_v1",
+									...(parentFrameSupported === "legacy" ? [] : [INHERITED_PROJECT_PLUGIN_POLICY]),
+								]
+							: [],
 					}),
 				);
 			},
@@ -191,6 +202,48 @@ describe("private live parent enrollment", () => {
 		expect(await grant.verify(frame)).toEqual({ ok: false, nonce: "", epoch: "" });
 		expect(() => grant.capability).toThrow("Parent enrollment has been revoked.");
 	});
+	it("rechecks revocation after an awaited parent-context callback", async () => {
+		const cwd = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-context-revoke-"));
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let reads = 0;
+		const grant = await createParentCapabilityGrant(
+			"parent",
+			cwd,
+			() => true,
+			async () => {
+				reads += 1;
+				entered.resolve();
+				await release.promise;
+				return {
+					version: 1 as const,
+					agentDir: cwd,
+					auth: "persisted" as const,
+					authStore: "a".repeat(64),
+					enableMcpAutoload: false,
+					modelId: "anthropic/claude-sonnet-4-5",
+					tools: [],
+					mcpTools: {},
+					readOnly: false,
+					plan: false,
+				};
+			},
+		);
+		const pending = grant.verify({
+			ownerSessionId: "parent",
+			cwd,
+			nonce: "c".repeat(32),
+			epoch: grant.epoch,
+			capability: grant.capability,
+			contextRequired: true,
+		});
+		await entered.promise;
+		expect(reads).toBe(1);
+		grant.revoke();
+		release.resolve();
+		expect(await pending).toEqual({ ok: false, nonce: "", epoch: "" });
+		expect(() => grant.capability).toThrow("Parent enrollment has been revoked.");
+	});
 	it("synchronous revocation cancels a challenge already canonicalizing cwd", async () => {
 		const cwd = await temporary.mkdtemp(path.join(os.tmpdir(), "gjc-parent-revoke-flight-"));
 		const grant = await createParentCapabilityGrant("parent", cwd);
@@ -212,6 +265,19 @@ describe("private live parent enrollment", () => {
 			);
 			expect(f.observed).toEqual([]);
 			expect(f.responses).toEqual([]);
+		} finally {
+			await f.dispose();
+		}
+	});
+	it("allows legacy enrollment but refuses context before challenging a policy-unaware parent", async () => {
+		const f = await fixture("legacy");
+		try {
+			expect(await verifyParentCapability(f.index, f.input)).toBeDefined();
+			const challenges = f.observed.length;
+			await expect(verifyParentCapability(f.index, { ...f.input, contextRequired: true })).rejects.toThrow(
+				"update the parent host",
+			);
+			expect(f.observed).toHaveLength(challenges);
 		} finally {
 			await f.dispose();
 		}
@@ -292,6 +358,47 @@ describe("private live parent enrollment", () => {
 			expect(
 				modern.clientHellos.some(
 					frame => Array.isArray(frame.capabilities) && frame.capabilities.includes(INHERITED_CONTEXT_INSTALL_V2),
+				),
+			).toBe(true);
+		} finally {
+			await modern.dispose();
+		}
+	});
+
+	it("rejects a project-plugin policy for peers that did not negotiate the extension", async () => {
+		for (const negotiated of [[], [INHERITED_CONTEXT_INSTALL_V2]] as const) {
+			const legacy = await fixture(true, negotiated, true);
+			try {
+				await expect(
+					verifyParentCapability(legacy.index, {
+						...legacy.input,
+						contextRequired: true,
+					}),
+				).rejects.toThrow("unsupported_project_plugin_policy");
+				const result = legacy.responses.find(frame => frame.type === "parent_capability_verify_result");
+				expect(result).toMatchObject({ ok: false, error: "unsupported_project_plugin_policy" });
+				expect("context" in result!).toBe(false);
+				expect(JSON.stringify(legacy.responses)).not.toContain('"context"');
+				expect(JSON.stringify(legacy.responses)).not.toContain("disableProjectPlugins");
+			} finally {
+				await legacy.dispose();
+			}
+		}
+	});
+
+	it("delivers a project-plugin policy to a peer that negotiated the extension", async () => {
+		const modern = await fixture(true, [INHERITED_CONTEXT_INSTALL_V2, INHERITED_PROJECT_PLUGIN_POLICY], true);
+		try {
+			const verified = await verifyParentCapability(modern.index, {
+				...modern.input,
+				contextRequired: true,
+			});
+			expect(verified?.context && isInheritedContextV2(verified.context)).toBe(true);
+			expect(verified?.context?.disableProjectPlugins).toBe(true);
+			expect(
+				modern.clientHellos.some(
+					frame =>
+						Array.isArray(frame.capabilities) && frame.capabilities.includes(INHERITED_PROJECT_PLUGIN_POLICY),
 				),
 			).toBe(true);
 		} finally {

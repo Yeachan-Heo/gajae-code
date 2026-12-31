@@ -48,7 +48,12 @@ import {
 import { neutralizeReservedControlTokens, normalizeResponsesToolCallId, sanitizeJsonStrings } from "../utils";
 import type { AssistantMessageEventStream } from "../utils/event-stream";
 import { SERVER_OVERLOADED_PROVIDER_CODE } from "../utils/fallback-transport";
-import { captureUnicodeEscapeEvidence, isCompleteJson, parseStreamingJson } from "../utils/json-parse";
+import {
+	captureUnicodeEscapeEvidence,
+	isCompleteJson,
+	parseStreamingJson,
+	shouldRefreshStreamingPartialJson,
+} from "../utils/json-parse";
 import { audioInputPart } from "../utils/openai-responses-audio";
 import {
 	isVideoCall,
@@ -422,13 +427,13 @@ export function appendResponsesToolResultMessages<TApi extends Api>(
 	strictResponsesPairing: boolean,
 	knownCallIds: ReadonlySet<string>,
 	customCallIds?: ReadonlySet<string>,
-	options?: { videoFileEnabled?: boolean },
+	options?: { videoFileEnabled?: boolean; audioInput?: boolean },
 ): void {
 	const supportsImages = model.input.includes("image");
 	const imageParts: ResponseInputContent[] = [];
 	const audioParts: ResponseInputContent[] = [];
 	const videoParts: ResponseInputContent[] = [];
-	const supportsAudio = modelSupportsAudioInput(model);
+	const supportsAudio = options?.audioInput ?? modelSupportsAudioInput(model);
 	const supportsNativeVideo = options?.videoFileEnabled === true && modelSupportsVideoRead(model);
 
 	for (const toolResult of toolResults) {
@@ -451,7 +456,7 @@ export function appendResponsesToolResultMessages<TApi extends Api>(
 		}
 		if (supportsNativeVideo) {
 			const videoFile = readVideoFileOutput(toolResult);
-			if (videoFile && videoFile.reference.codexPreview === undefined) {
+			if (videoFile) {
 				const { callId } = normalizeResponsesToolCallId(toolResult.toolCallId);
 				if (strictResponsesPairing && !knownCallIds.has(callId)) continue;
 				videoParts.push(
@@ -781,6 +786,7 @@ export async function processResponsesStream<TApi extends Api>(
 		 * must not emit a second `toolcall_end`/`text_end`/`thinking_end`.
 		 */
 		finalized: boolean;
+		lastParsedArgsLength: number;
 	}
 	// Per-item argument buffer keyed on stable item identity. Multiple tool-call
 	// items can stream interleaved argument deltas in one response, so a single
@@ -842,6 +848,7 @@ export async function processResponsesStream<TApi extends Api>(
 			addedArguments: item.type === "function_call" ? (item.arguments ?? "") : "",
 			ambiguousIdentity: false,
 			finalized: false,
+			lastParsedArgsLength: 0,
 		};
 		// Primary key prefers the stable item id; if the wire omits it, fall back to
 		// the positional index. A synthetic key keeps the entry addressable as lastKey
@@ -910,533 +917,569 @@ export async function processResponsesStream<TApi extends Api>(
 		if (found.length > 0 || refusalText === undefined) refusalText = found;
 	};
 
-	let sawTerminalEvent = false;
-	for await (const event of openaiStream) {
-		if (event.type === "response.created") {
-			output.responseId = event.response.id;
-		} else if (event.type === "response.output_item.added") {
-			if (!sawFirstToken) {
-				sawFirstToken = true;
-				options?.onFirstToken?.();
+	const finalizeOpenToolCallItems = (): void => {
+		for (const entry of items.values()) {
+			if (entry.item.type !== "function_call" || entry.block.type !== "toolCall") continue;
+			const partial = entry.block.partialJson;
+			if (partial.length > 0 && entry.lastParsedArgsLength < partial.length) {
+				const parsed = parseStreamingJson(partial);
+				if (isJsonRecord(parsed)) {
+					entry.block.arguments = parsed;
+				}
+				captureUnicodeEscapeEvidence(entry.block, partial);
+				entry.lastParsedArgsLength = partial.length;
 			}
-			const item = event.item as ResponseOutputItem | ResponsesVideoCallItem;
-			const outputIndex = event.output_index;
-			if ((item.type === "function_call" || item.type === "custom_tool_call") && item.name === "video_read")
-				continue;
-			observeRefusal(item);
-			if (item.type === "reasoning") {
-				const block: ThinkingContent = { type: "thinking", thinking: "", itemId: item.id };
-				const entry = registerEntry(item, block, outputIndex);
-				stream.push({ type: "thinking_start", contentIndex: entry.blockContentIndex, partial: output });
-			} else if (item.type === "message") {
-				const block: TextContent = { type: "text", text: "" };
-				const entry = registerEntry(item, block, outputIndex);
-				stream.push({ type: "text_start", contentIndex: entry.blockContentIndex, partial: output });
-			} else if (item.type === "function_call") {
-				const block: ToolCall & { partialJson: string } = {
-					type: "toolCall",
-					id: encodeResponsesToolCallId(item.call_id, item.id),
-					name: item.name,
-					arguments: {},
-					partialJson: "",
-				};
-				const entry = registerEntry(item, block, outputIndex);
-				stream.push({ type: "toolcall_start", contentIndex: entry.blockContentIndex, partial: output });
-			} else if (item.type === "video_metadata_call" || item.type === "video_read_call") {
-				if (supportsVideoRead && isClientVideoCall(item, options?.videoIds)) {
-					const block = videoCallStreamingBlock(item);
-					pendingVideo.add(block);
+		}
+	};
+
+	let sawTerminalEvent = false;
+	try {
+		for await (const event of openaiStream) {
+			if (event.type === "response.created") {
+				output.responseId = event.response.id;
+			} else if (event.type === "response.output_item.added") {
+				if (!sawFirstToken) {
+					sawFirstToken = true;
+					options?.onFirstToken?.();
+				}
+				const item = event.item as ResponseOutputItem | ResponsesVideoCallItem;
+				const outputIndex = event.output_index;
+				if ((item.type === "function_call" || item.type === "custom_tool_call") && item.name === "video_read")
+					continue;
+				observeRefusal(item);
+				if (item.type === "reasoning") {
+					const block: ThinkingContent = { type: "thinking", thinking: "", itemId: item.id };
+					const entry = registerEntry(item, block, outputIndex);
+					stream.push({ type: "thinking_start", contentIndex: entry.blockContentIndex, partial: output });
+				} else if (item.type === "message") {
+					const block: TextContent = { type: "text", text: "" };
+					const entry = registerEntry(item, block, outputIndex);
+					stream.push({ type: "text_start", contentIndex: entry.blockContentIndex, partial: output });
+				} else if (item.type === "function_call") {
+					const block: ToolCall & { partialJson: string } = {
+						type: "toolCall",
+						id: encodeResponsesToolCallId(item.call_id, item.id),
+						name: item.name,
+						arguments: {},
+						partialJson: "",
+					};
+					const entry = registerEntry(item, block, outputIndex);
+					stream.push({ type: "toolcall_start", contentIndex: entry.blockContentIndex, partial: output });
+				} else if (item.type === "video_metadata_call" || item.type === "video_read_call") {
+					if (supportsVideoRead && isClientVideoCall(item, options?.videoIds)) {
+						const block = videoCallStreamingBlock(item);
+						pendingVideo.add(block);
+						const entry = registerEntry(item, block, outputIndex);
+						stream.push({ type: "toolcall_start", contentIndex: entry.blockContentIndex, partial: output });
+					}
+				} else if (item.type === "custom_tool_call") {
+					const block: ToolCall & { partialJson: string } = {
+						type: "toolCall",
+						id: encodeResponsesToolCallId(item.call_id, item.id),
+						// Preserve the raw wire name (e.g. `apply_patch`). The agent-loop
+						// dispatcher matches it against both `Tool.name` and
+						// `Tool.customWireName`, so this stays wire-accurate through
+						// history replay while still routing to the right handler.
+						name: item.name,
+						arguments: { input: item.input ?? "" },
+						customWireName: item.name,
+						// Custom tools stream a raw string, but we reuse `partialJson` as the
+						// accumulation buffer so later code that inspects the field still works.
+						partialJson: item.input ?? "",
+					};
 					const entry = registerEntry(item, block, outputIndex);
 					stream.push({ type: "toolcall_start", contentIndex: entry.blockContentIndex, partial: output });
 				}
-			} else if (item.type === "custom_tool_call") {
-				const block: ToolCall & { partialJson: string } = {
-					type: "toolCall",
-					id: encodeResponsesToolCallId(item.call_id, item.id),
-					// Preserve the raw wire name (e.g. `apply_patch`). The agent-loop
-					// dispatcher matches it against both `Tool.name` and
-					// `Tool.customWireName`, so this stays wire-accurate through
-					// history replay while still routing to the right handler.
-					name: item.name,
-					arguments: { input: item.input ?? "" },
-					customWireName: item.name,
-					// Custom tools stream a raw string, but we reuse `partialJson` as the
-					// accumulation buffer so later code that inspects the field still works.
-					partialJson: item.input ?? "",
-				};
-				const entry = registerEntry(item, block, outputIndex);
-				stream.push({ type: "toolcall_start", contentIndex: entry.blockContentIndex, partial: output });
-			}
-		} else if (event.type === "response.reasoning_summary_part.added") {
-			const entry = resolveEntry(event.item_id, event.output_index, "always");
-			if (entry?.item.type === "reasoning" && entry.block.type === "thinking") {
-				entry.item.summary = entry.item.summary || [];
-				entry.item.summary.push(event.part);
-				if (!entry.summaryStarted) {
-					entry.summaryStarted = true;
-					stream.push({ type: "reasoning_summary_start", contentIndex: entry.blockContentIndex, partial: output });
+			} else if (event.type === "response.reasoning_summary_part.added") {
+				const entry = resolveEntry(event.item_id, event.output_index, "always");
+				if (entry?.item.type === "reasoning" && entry.block.type === "thinking") {
+					entry.item.summary = entry.item.summary || [];
+					entry.item.summary.push(event.part);
+					if (!entry.summaryStarted) {
+						entry.summaryStarted = true;
+						stream.push({
+							type: "reasoning_summary_start",
+							contentIndex: entry.blockContentIndex,
+							partial: output,
+						});
+					}
 				}
-			}
-		} else if (event.type === "response.reasoning_summary_text.delta") {
-			const entry = resolveEntry(event.item_id, event.output_index, "always");
-			if (entry?.item.type === "reasoning" && entry.block.type === "thinking") {
-				entry.item.summary = entry.item.summary || [];
-				const lastPart = entry.item.summary[entry.item.summary.length - 1];
-				if (lastPart) {
+			} else if (event.type === "response.reasoning_summary_text.delta") {
+				const entry = resolveEntry(event.item_id, event.output_index, "always");
+				if (entry?.item.type === "reasoning" && entry.block.type === "thinking") {
+					entry.item.summary = entry.item.summary || [];
+					const lastPart = entry.item.summary[entry.item.summary.length - 1];
+					if (lastPart) {
+						entry.block.thinking += event.delta;
+						entry.summaryBuffer += event.delta;
+						lastPart.text += event.delta;
+						stream.push({
+							type: "reasoning_summary_delta",
+							contentIndex: entry.blockContentIndex,
+							delta: event.delta,
+							partial: output,
+						});
+					}
+				}
+			} else if (event.type === "response.reasoning_summary_part.done") {
+				const entry = resolveEntry(event.item_id, event.output_index, "always");
+				if (entry?.item.type === "reasoning" && entry.block.type === "thinking") {
+					entry.item.summary = entry.item.summary || [];
+					const lastPart = entry.item.summary[entry.item.summary.length - 1];
+					if (lastPart) {
+						entry.block.thinking += "\n\n";
+						entry.summaryBuffer += "\n\n";
+						lastPart.text += "\n\n";
+						stream.push({
+							type: "reasoning_summary_delta",
+							contentIndex: entry.blockContentIndex,
+							delta: "\n\n",
+							partial: output,
+						});
+					}
+				}
+			} else if (event.type === "response.reasoning_text.delta") {
+				// Raw reasoning text delta from local providers that stream thinking
+				// directly rather than via the OpenAI summary tracking protocol.
+				const entry = resolveEntry(event.item_id, event.output_index, "always");
+				if (entry?.item.type === "reasoning" && entry.block.type === "thinking") {
 					entry.block.thinking += event.delta;
-					entry.summaryBuffer += event.delta;
-					lastPart.text += event.delta;
+					entry.rawBuffer += event.delta;
 					stream.push({
-						type: "reasoning_summary_delta",
+						type: "thinking_delta",
 						contentIndex: entry.blockContentIndex,
 						delta: event.delta,
 						partial: output,
 					});
 				}
-			}
-		} else if (event.type === "response.reasoning_summary_part.done") {
-			const entry = resolveEntry(event.item_id, event.output_index, "always");
-			if (entry?.item.type === "reasoning" && entry.block.type === "thinking") {
-				entry.item.summary = entry.item.summary || [];
-				const lastPart = entry.item.summary[entry.item.summary.length - 1];
-				if (lastPart) {
-					entry.block.thinking += "\n\n";
-					entry.summaryBuffer += "\n\n";
-					lastPart.text += "\n\n";
-					stream.push({
-						type: "reasoning_summary_delta",
-						contentIndex: entry.blockContentIndex,
-						delta: "\n\n",
-						partial: output,
-					});
-				}
-			}
-		} else if (event.type === "response.reasoning_text.delta") {
-			// Raw reasoning text delta from local providers that stream thinking
-			// directly rather than via the OpenAI summary tracking protocol.
-			const entry = resolveEntry(event.item_id, event.output_index, "always");
-			if (entry?.item.type === "reasoning" && entry.block.type === "thinking") {
-				entry.block.thinking += event.delta;
-				entry.rawBuffer += event.delta;
-				stream.push({
-					type: "thinking_delta",
-					contentIndex: entry.blockContentIndex,
-					delta: event.delta,
-					partial: output,
-				});
-			}
-		} else if (event.type === "response.content_part.added") {
-			const entry = resolveEntry(event.item_id, event.output_index, "always");
-			if (event.part.type === "refusal") observeRefusal(event.part);
-			if (entry?.item.type === "message") {
-				entry.item.content = entry.item.content || [];
-				if (event.part.type === "output_text" || event.part.type === "refusal") {
-					entry.item.content.push(event.part);
-				}
-			}
-		} else if (event.type === "response.output_text.delta") {
-			const entry = resolveEntry(event.item_id, event.output_index, "always");
-			if (entry?.item.type === "message" && entry.block.type === "text") {
-				const lastPart = entry.item.content?.[entry.item.content.length - 1];
-				if (lastPart?.type === "output_text") {
-					entry.block.text += event.delta;
-					lastPart.text += event.delta;
-					stream.push({
-						type: "text_delta",
-						contentIndex: entry.blockContentIndex,
-						delta: event.delta,
-						partial: output,
-					});
-				}
-			}
-		} else if (event.type === "response.refusal.delta") {
-			if (refusalText === undefined) refusalText = "";
-			const entry = resolveEntry(event.item_id, event.output_index, "always");
-			if (entry?.item.type === "message" && entry.block.type === "text") {
-				const lastPart = entry.item.content?.[entry.item.content.length - 1];
-				if (lastPart?.type === "refusal") {
-					entry.block.text += event.delta;
-					lastPart.refusal += event.delta;
-					stream.push({
-						type: "text_delta",
-						contentIndex: entry.blockContentIndex,
-						delta: event.delta,
-						partial: output,
-					});
-				}
-			}
-		} else if (event.type === "response.function_call_arguments.delta") {
-			const entry = resolveEntry(event.item_id, event.output_index, "no-key");
-			if (entry?.item.type === "function_call" && entry.block.type === "toolCall") {
-				entry.block.partialJson += event.delta;
-				entry.block.arguments = parseStreamingJson(entry.block.partialJson);
-				stream.push({
-					type: "toolcall_delta",
-					contentIndex: entry.blockContentIndex,
-					delta: event.delta,
-					partial: output,
-				});
-			}
-		} else if (event.type === "response.function_call_arguments.done") {
-			const entry = resolveEntry(event.item_id, event.output_index, "no-key");
-			if (entry?.item.type === "function_call" && entry.block.type === "toolCall") {
-				entry.block.partialJson = event.arguments;
-				entry.block.arguments = parseStreamingJson(entry.block.partialJson);
-			}
-		} else if (event.type === "response.custom_tool_call_input.delta") {
-			const entry = resolveEntry(event.item_id, event.output_index, "no-key");
-			if (entry?.item.type === "custom_tool_call" && entry.block.type === "toolCall") {
-				entry.block.partialJson += event.delta;
-				entry.block.arguments = { input: entry.block.partialJson };
-				stream.push({
-					type: "toolcall_delta",
-					contentIndex: entry.blockContentIndex,
-					delta: event.delta,
-					partial: output,
-				});
-			}
-		} else if (event.type === "response.custom_tool_call_input.done") {
-			const entry = resolveEntry(event.item_id, event.output_index, "no-key");
-			if (entry?.item.type === "custom_tool_call" && entry.block.type === "toolCall") {
-				entry.block.partialJson = event.input;
-				entry.block.arguments = { input: event.input };
-			}
-		} else if (event.type === "response.output_item.done") {
-			const item = structuredCloneJSON(event.item) as ResponseOutputItem | ResponsesVideoCallItem;
-			if ((item.type === "function_call" || item.type === "custom_tool_call") && item.name === "video_read")
-				continue;
-			observeRefusal(item);
-			if (!isVideoCall(item.type)) options?.onOutputItemDone?.(item);
-			// A tool item may be registered under its call id alone (relays that omit
-			// item ids in `added`) and then introduce an item id in the terminal event,
-			// so both identities are tried before the positional fallback.
-			const isToolItem = item.type === "function_call" || item.type === "custom_tool_call";
-			const isCallItem =
-				item.type === "function_call" ||
-				item.type === "custom_tool_call" ||
-				item.type === "video_metadata_call" ||
-				item.type === "video_read_call";
-			const entry =
-				resolveEntry(item.id, event.output_index, "never") ??
-				(isCallItem && item.call_id ? resolveEntry(item.call_id, event.output_index, "never") : undefined);
-			// A duplicate terminal event for an item already finalized (dropped) must
-			// not emit a second end event. After finalization the entry is gone from
-			// the map, so a second `output_item.done` for the same tool item resolves
-			// to no live entry — skip it rather than re-emitting.
-			// An orphan terminal event (no preceding `output_item.added`, so no live
-			// entry) for a tool item must not synthesize a phantom block at a stale
-			// content index. Only finalize tool items that resolved to a live entry.
-			if (isToolItem && (!entry || isVideoCall(entry.item.type))) continue;
-			if (item.type === "reasoning") {
-				// Prefer the streamed summary buffer only when it carries real text. When it
-				// holds only synthetic separators (e.g. a part.done arrived before/without any
-				// summary_text delta), fall back to the canonical `item.summary` from
-				// output_item.done so the materialized summaryText is not blank/separator-only.
-				const bufferSummary = entry?.summaryBuffer ?? "";
-				const itemSummary = item.summary?.map(part => part.text).join("\n\n") ?? "";
-				const summaryText = bufferSummary.trim() ? bufferSummary : itemSummary;
-				const rawText =
-					entry?.rawBuffer || (item.content?.[0]?.type === "reasoning_text" ? (item.content[0].text ?? "") : "");
-				const reasoningBlock =
-					entry?.block.type === "thinking"
-						? entry.block
-						: (output.content.find(b => b.type === "thinking" && (b as ThinkingContent).itemId === item.id) as
-								| ThinkingContent
-								| undefined);
-				if (reasoningBlock) {
-					const mutable = reasoningBlock as {
-						provenance?: "summary" | "raw" | "mixed";
-						summaryText?: string;
-						rawText?: string;
-					};
-					if (mutable.provenance === undefined) {
-						if (mutable.summaryText === undefined && summaryText) mutable.summaryText = summaryText;
-						if (mutable.rawText === undefined && rawText) mutable.rawText = rawText;
-						mutable.provenance =
-							summaryText && rawText ? "mixed" : summaryText ? "summary" : rawText ? "raw" : undefined;
+			} else if (event.type === "response.content_part.added") {
+				const entry = resolveEntry(event.item_id, event.output_index, "always");
+				if (event.part.type === "refusal") observeRefusal(event.part);
+				if (entry?.item.type === "message") {
+					entry.item.content = entry.item.content || [];
+					if (event.part.type === "output_text" || event.part.type === "refusal") {
+						entry.item.content.push(event.part);
 					}
-					// Finalized display string must exclude raw CoT when a summary exists.
-					// Derive it from the STORED write-once provenance fields (falling back to
-					// this event's locals only for a first classification) so a later or
-					// duplicate finalization carrying only raw can never overwrite a summary/
-					// mixed block's safe display with raw CoT. Raw-only stays raw.
-					{
-						const effSummary = mutable.summaryText ?? summaryText;
-						const effRaw = mutable.rawText ?? rawText;
-						reasoningBlock.thinking = mutable.provenance === "raw" ? effRaw : effSummary || effRaw;
+				}
+			} else if (event.type === "response.output_text.delta") {
+				const entry = resolveEntry(event.item_id, event.output_index, "always");
+				if (entry?.item.type === "message" && entry.block.type === "text") {
+					const lastPart = entry.item.content?.[entry.item.content.length - 1];
+					if (lastPart?.type === "output_text") {
+						entry.block.text += event.delta;
+						lastPart.text += event.delta;
+						stream.push({
+							type: "text_delta",
+							contentIndex: entry.blockContentIndex,
+							delta: event.delta,
+							partial: output,
+						});
 					}
-					reasoningBlock.thinkingSignature = JSON.stringify(item);
-					const reasoningBlockIndex =
-						entry?.block === reasoningBlock ? entry.blockContentIndex : output.content.indexOf(reasoningBlock);
-					if (summaryText) {
-						// If the summary text came only from the canonical item.summary (no
-						// streamed summary deltas/part.added), no reasoning_summary_start was
-						// emitted. Emit one now so consumers that open a summary on start
-						// (e.g. the Responses SSE encoder) don't receive an orphaned end.
-						if (!entry?.summaryStarted) {
+				}
+			} else if (event.type === "response.refusal.delta") {
+				if (refusalText === undefined) refusalText = "";
+				const entry = resolveEntry(event.item_id, event.output_index, "always");
+				if (entry?.item.type === "message" && entry.block.type === "text") {
+					const lastPart = entry.item.content?.[entry.item.content.length - 1];
+					if (lastPart?.type === "refusal") {
+						entry.block.text += event.delta;
+						lastPart.refusal += event.delta;
+						stream.push({
+							type: "text_delta",
+							contentIndex: entry.blockContentIndex,
+							delta: event.delta,
+							partial: output,
+						});
+					}
+				}
+			} else if (event.type === "response.function_call_arguments.delta") {
+				const entry = resolveEntry(event.item_id, event.output_index, "no-key");
+				if (entry?.item.type === "function_call" && entry.block.type === "toolCall") {
+					entry.block.partialJson += event.delta;
+					if (
+						shouldRefreshStreamingPartialJson(
+							entry.block.partialJson.length,
+							entry.lastParsedArgsLength,
+							event.delta.length,
+						)
+					) {
+						entry.block.arguments = parseStreamingJson(entry.block.partialJson);
+						entry.lastParsedArgsLength = entry.block.partialJson.length;
+					}
+					stream.push({
+						type: "toolcall_delta",
+						contentIndex: entry.blockContentIndex,
+						delta: event.delta,
+						partial: output,
+					});
+				}
+			} else if (event.type === "response.function_call_arguments.done") {
+				const entry = resolveEntry(event.item_id, event.output_index, "no-key");
+				if (entry?.item.type === "function_call" && entry.block.type === "toolCall") {
+					entry.block.partialJson = event.arguments;
+					entry.block.arguments = parseStreamingJson(entry.block.partialJson);
+					entry.lastParsedArgsLength = entry.block.partialJson.length;
+				}
+			} else if (event.type === "response.custom_tool_call_input.delta") {
+				const entry = resolveEntry(event.item_id, event.output_index, "no-key");
+				if (entry?.item.type === "custom_tool_call" && entry.block.type === "toolCall") {
+					entry.block.partialJson += event.delta;
+					entry.block.arguments = { input: entry.block.partialJson };
+					stream.push({
+						type: "toolcall_delta",
+						contentIndex: entry.blockContentIndex,
+						delta: event.delta,
+						partial: output,
+					});
+				}
+			} else if (event.type === "response.custom_tool_call_input.done") {
+				const entry = resolveEntry(event.item_id, event.output_index, "no-key");
+				if (entry?.item.type === "custom_tool_call" && entry.block.type === "toolCall") {
+					entry.block.partialJson = event.input;
+					entry.block.arguments = { input: event.input };
+				}
+			} else if (event.type === "response.output_item.done") {
+				const item = structuredCloneJSON(event.item) as ResponseOutputItem | ResponsesVideoCallItem;
+				if ((item.type === "function_call" || item.type === "custom_tool_call") && item.name === "video_read")
+					continue;
+				observeRefusal(item);
+				if (!isVideoCall(item.type)) options?.onOutputItemDone?.(item);
+				// A tool item may be registered under its call id alone (relays that omit
+				// item ids in `added`) and then introduce an item id in the terminal event,
+				// so both identities are tried before the positional fallback.
+				const isToolItem = item.type === "function_call" || item.type === "custom_tool_call";
+				const isCallItem =
+					item.type === "function_call" ||
+					item.type === "custom_tool_call" ||
+					item.type === "video_metadata_call" ||
+					item.type === "video_read_call";
+				const entry =
+					resolveEntry(item.id, event.output_index, "never") ??
+					(isCallItem && item.call_id ? resolveEntry(item.call_id, event.output_index, "never") : undefined);
+				// A duplicate terminal event for an item already finalized (dropped) must
+				// not emit a second end event. After finalization the entry is gone from
+				// the map, so a second `output_item.done` for the same tool item resolves
+				// to no live entry — skip it rather than re-emitting.
+				// An orphan terminal event (no preceding `output_item.added`, so no live
+				// entry) for a tool item must not synthesize a phantom block at a stale
+				// content index. Only finalize tool items that resolved to a live entry.
+				if (isToolItem && (!entry || isVideoCall(entry.item.type))) continue;
+				if (item.type === "reasoning") {
+					// Prefer the streamed summary buffer only when it carries real text. When it
+					// holds only synthetic separators (e.g. a part.done arrived before/without any
+					// summary_text delta), fall back to the canonical `item.summary` from
+					// output_item.done so the materialized summaryText is not blank/separator-only.
+					const bufferSummary = entry?.summaryBuffer ?? "";
+					const itemSummary = item.summary?.map(part => part.text).join("\n\n") ?? "";
+					const summaryText = bufferSummary.trim() ? bufferSummary : itemSummary;
+					const rawText =
+						entry?.rawBuffer ||
+						(item.content?.[0]?.type === "reasoning_text" ? (item.content[0].text ?? "") : "");
+					const reasoningBlock =
+						entry?.block.type === "thinking"
+							? entry.block
+							: (output.content.find(b => b.type === "thinking" && (b as ThinkingContent).itemId === item.id) as
+									| ThinkingContent
+									| undefined);
+					if (reasoningBlock) {
+						const mutable = reasoningBlock as {
+							provenance?: "summary" | "raw" | "mixed";
+							summaryText?: string;
+							rawText?: string;
+						};
+						if (mutable.provenance === undefined) {
+							if (mutable.summaryText === undefined && summaryText) mutable.summaryText = summaryText;
+							if (mutable.rawText === undefined && rawText) mutable.rawText = rawText;
+							mutable.provenance =
+								summaryText && rawText ? "mixed" : summaryText ? "summary" : rawText ? "raw" : undefined;
+						}
+						// Finalized display string must exclude raw CoT when a summary exists.
+						// Derive it from the STORED write-once provenance fields (falling back to
+						// this event's locals only for a first classification) so a later or
+						// duplicate finalization carrying only raw can never overwrite a summary/
+						// mixed block's safe display with raw CoT. Raw-only stays raw.
+						{
+							const effSummary = mutable.summaryText ?? summaryText;
+							const effRaw = mutable.rawText ?? rawText;
+							reasoningBlock.thinking = mutable.provenance === "raw" ? effRaw : effSummary || effRaw;
+						}
+						reasoningBlock.thinkingSignature = JSON.stringify(item);
+						const reasoningBlockIndex =
+							entry?.block === reasoningBlock ? entry.blockContentIndex : output.content.indexOf(reasoningBlock);
+						if (summaryText) {
+							// If the summary text came only from the canonical item.summary (no
+							// streamed summary deltas/part.added), no reasoning_summary_start was
+							// emitted. Emit one now so consumers that open a summary on start
+							// (e.g. the Responses SSE encoder) don't receive an orphaned end.
+							if (!entry?.summaryStarted) {
+								stream.push({
+									type: "reasoning_summary_start",
+									contentIndex: reasoningBlockIndex,
+									partial: output,
+								});
+							}
 							stream.push({
-								type: "reasoning_summary_start",
+								type: "reasoning_summary_end",
 								contentIndex: reasoningBlockIndex,
+								content: summaryText,
 								partial: output,
 							});
 						}
 						stream.push({
-							type: "reasoning_summary_end",
+							type: "thinking_end",
 							contentIndex: reasoningBlockIndex,
-							content: summaryText,
+							content: reasoningBlock.thinking,
 							partial: output,
 						});
 					}
+					dropEntry(item.id, event.output_index);
+				} else if (item.type === "message" && entry?.block.type === "text") {
+					const block = entry.block;
+					block.text = item.content
+						.map(part => (part.type === "output_text" ? (part.text ?? "") : (part.refusal ?? "")))
+						.join("");
+					block.textSignature = encodeTextSignatureV1(item.id, item.phase ?? undefined);
 					stream.push({
-						type: "thinking_end",
-						contentIndex: reasoningBlockIndex,
-						content: reasoningBlock.thinking,
+						type: "text_end",
+						contentIndex: entry.blockContentIndex,
+						content: block.text,
 						partial: output,
 					});
-				}
-				dropEntry(item.id, event.output_index);
-			} else if (item.type === "message" && entry?.block.type === "text") {
-				const block = entry.block;
-				block.text = item.content
-					.map(part => (part.type === "output_text" ? (part.text ?? "") : (part.refusal ?? "")))
-					.join("");
-				block.textSignature = encodeTextSignatureV1(item.id, item.phase ?? undefined);
-				stream.push({
-					type: "text_end",
-					contentIndex: entry.blockContentIndex,
-					content: block.text,
-					partial: output,
-				});
-				dropEntry(item.id, event.output_index);
-			} else if (item.type === "function_call") {
-				// The terminal item is canonical. Some compatible Responses relays put an
-				// empty placeholder in output_item.added and only provide real arguments
-				// here. When streamed arguments also exist, require agreement rather than
-				// silently choosing one source — but compare the decoded payloads, since a
-				// relay that re-serializes the terminal item (different key spacing or
-				// escaping) is not a disagreement about what the model asked for.
-				const streamedArguments = entry?.block.type === "toolCall" ? entry.block.partialJson : "";
-				const finalArguments = item.arguments ?? "";
-				const hasStreamedArguments = streamedArguments.length > 0;
-				const hasFinalArguments = finalArguments.length > 0;
-				const conflictingArgumentSources =
-					hasStreamedArguments &&
-					hasFinalArguments &&
-					streamedArguments !== finalArguments &&
-					!isEquivalentJsonPayload(streamedArguments, finalArguments);
-				// Source precedence: terminal, then streamed deltas, then the `added`
-				// snapshot. The last one only matters for relays that never emit deltas
-				// and leave the terminal `arguments` empty; without it their real payload
-				// would silently degrade to `{}`.
-				const rawArguments = hasFinalArguments
-					? finalArguments
-					: hasStreamedArguments
-						? streamedArguments
-						: (entry?.addedArguments ?? "");
-				const decodedArguments =
-					conflictingArgumentSources || !isCompleteJson(rawArguments)
-						? undefined
-						: parseStreamingJson(rawArguments);
-				// Function-call arguments must decode to a JSON object; `null`, arrays and
-				// scalars cannot be dispatched against a tool schema, so they fail closed
-				// instead of reaching validation as a non-record value. An ambiguous
-				// tool-call identity (duplicate call_id, id/call_id collision) also fails
-				// closed: attribution of the streamed/terminal payload is unsafe.
-				const ambiguousIdentity = entry?.ambiguousIdentity ?? false;
-				const incompleteArguments = ambiguousIdentity || !isJsonRecord(decodedArguments);
-				const args = incompleteArguments ? {} : (decodedArguments as Record<string, unknown>);
-				// Typed reason lets the agent loop give accurate recovery guidance instead
-				// of always suggesting "split the work" (truncation-only) for a malformed
-				// or conflicting terminal payload, or an ambiguous identity.
-				const incompleteArgumentsReason: "malformed" | "conflicting" | "ambiguous" | undefined = incompleteArguments
-					? ambiguousIdentity
-						? "ambiguous"
-						: conflictingArgumentSources
-							? "conflicting"
-							: "malformed"
-					: undefined;
-				const toolCall: ToolCall = {
-					type: "toolCall",
-					id: encodeResponsesToolCallId(item.call_id, item.id),
-					name: item.name,
-					arguments: args,
-					...(incompleteArguments ? { incompleteArguments: true, incompleteArgumentsReason } : {}),
-				};
-				captureUnicodeEscapeEvidence(toolCall, rawArguments);
-				if (entry?.block.type === "toolCall") {
-					entry.block.id = toolCall.id;
-					entry.block.name = toolCall.name;
-					entry.block.arguments = args;
-					delete entry.block.escapedNonAsciiArguments;
-					delete entry.block.escapedUnicodeArgumentEvidence;
-					captureUnicodeEscapeEvidence(entry.block, rawArguments);
-					if (incompleteArguments) {
-						entry.block.incompleteArguments = true;
-						entry.block.incompleteArgumentsReason = incompleteArgumentsReason;
-					} else {
-						delete entry.block.incompleteArguments;
-						delete entry.block.incompleteArgumentsReason;
+					dropEntry(item.id, event.output_index);
+				} else if (item.type === "function_call") {
+					// The terminal item is canonical. Some compatible Responses relays put an
+					// empty placeholder in output_item.added and only provide real arguments
+					// here. When streamed arguments also exist, require agreement rather than
+					// silently choosing one source — but compare the decoded payloads, since a
+					// relay that re-serializes the terminal item (different key spacing or
+					// escaping) is not a disagreement about what the model asked for.
+					const streamedArguments = entry?.block.type === "toolCall" ? entry.block.partialJson : "";
+					const finalArguments = item.arguments ?? "";
+					const hasStreamedArguments = streamedArguments.length > 0;
+					const hasFinalArguments = finalArguments.length > 0;
+					const conflictingArgumentSources =
+						hasStreamedArguments &&
+						hasFinalArguments &&
+						streamedArguments !== finalArguments &&
+						!isEquivalentJsonPayload(streamedArguments, finalArguments);
+					// Source precedence: terminal, then streamed deltas, then the `added`
+					// snapshot. The last one only matters for relays that never emit deltas
+					// and leave the terminal `arguments` empty; without it their real payload
+					// would silently degrade to `{}`.
+					const rawArguments = hasFinalArguments
+						? finalArguments
+						: hasStreamedArguments
+							? streamedArguments
+							: (entry?.addedArguments ?? "");
+					const decodedArguments =
+						conflictingArgumentSources || !isCompleteJson(rawArguments)
+							? undefined
+							: parseStreamingJson(rawArguments);
+					// Function-call arguments must decode to a JSON object; `null`, arrays and
+					// scalars cannot be dispatched against a tool schema, so they fail closed
+					// instead of reaching validation as a non-record value. An ambiguous
+					// tool-call identity (duplicate call_id, id/call_id collision) also fails
+					// closed: attribution of the streamed/terminal payload is unsafe.
+					const ambiguousIdentity = entry?.ambiguousIdentity ?? false;
+					const incompleteArguments = ambiguousIdentity || !isJsonRecord(decodedArguments);
+					const args = incompleteArguments ? {} : (decodedArguments as Record<string, unknown>);
+					// Typed reason lets the agent loop give accurate recovery guidance instead
+					// of always suggesting "split the work" (truncation-only) for a malformed
+					// or conflicting terminal payload, or an ambiguous identity.
+					const incompleteArgumentsReason: "malformed" | "conflicting" | "ambiguous" | undefined =
+						incompleteArguments
+							? ambiguousIdentity
+								? "ambiguous"
+								: conflictingArgumentSources
+									? "conflicting"
+									: "malformed"
+							: undefined;
+					const toolCall: ToolCall = {
+						type: "toolCall",
+						id: encodeResponsesToolCallId(item.call_id, item.id),
+						name: item.name,
+						arguments: args,
+						...(incompleteArguments ? { incompleteArguments: true, incompleteArgumentsReason } : {}),
+					};
+					captureUnicodeEscapeEvidence(toolCall, rawArguments);
+					if (entry?.block.type === "toolCall") {
+						entry.block.id = toolCall.id;
+						entry.block.name = toolCall.name;
+						entry.block.arguments = args;
+						delete entry.block.escapedNonAsciiArguments;
+						delete entry.block.escapedUnicodeArgumentEvidence;
+						captureUnicodeEscapeEvidence(entry.block, rawArguments);
+						if (incompleteArguments) {
+							entry.block.incompleteArguments = true;
+							entry.block.incompleteArgumentsReason = incompleteArgumentsReason;
+						} else {
+							delete entry.block.incompleteArguments;
+							delete entry.block.incompleteArgumentsReason;
+						}
 					}
+					const contentIndex = entry?.blockContentIndex ?? output.content.length - 1;
+					dropEntry(item.id, event.output_index, item.call_id);
+					stream.push({ type: "toolcall_end", contentIndex, toolCall, partial: output });
+				} else if (item.type === "custom_tool_call") {
+					const rawInput =
+						entry?.block.type === "toolCall" && entry.block.partialJson
+							? entry.block.partialJson
+							: (item.input ?? "");
+					const toolCall: ToolCall = {
+						type: "toolCall",
+						id: encodeResponsesToolCallId(item.call_id, item.id),
+						name: item.name,
+						arguments: { input: rawInput },
+						customWireName: item.name,
+					};
+					if (entry?.block.type === "toolCall") {
+						entry.block.id = toolCall.id;
+						entry.block.name = toolCall.name;
+						entry.block.arguments = { input: rawInput };
+					}
+					const contentIndex = entry?.blockContentIndex ?? output.content.length - 1;
+					dropEntry(item.id, event.output_index, item.call_id);
+					stream.push({ type: "toolcall_end", contentIndex, toolCall, partial: output });
+				} else if (item.type === "video_metadata_call" || item.type === "video_read_call") {
+					if (!supportsVideoRead || !isClientVideoCall(item, options?.videoIds)) continue;
+					if (item.type === "video_read_call" && item.status !== "completed") continue;
+					item.execution = "client"; // Replay always requires explicit execution.
+					const identityKeys = [
+						...(item.id ? [idKey(item.id)] : []),
+						...(item.call_id ? [callKey(item.call_id)] : []),
+						...(hasIndex(event.output_index) ? [idxKey(event.output_index)] : []),
+					];
+					if (identityKeys.some(key => finalizedVideoCalls.has(key))) continue;
+					if (
+						entry &&
+						(entry.ambiguousIdentity ||
+							entry.item.type !== item.type ||
+							entry.item.id !== item.id ||
+							entry.item.call_id !== item.call_id)
+					)
+						continue;
+					options?.onOutputItemDone?.(item);
+					const toolCall = videoCallToolCall(item);
+					const block = entry?.block.type === "toolCall" ? entry.block : undefined;
+					if (block) {
+						block.id = toolCall.id;
+						block.name = toolCall.name;
+						block.arguments = toolCall.arguments;
+						pendingVideo.delete(block);
+						block.providerMetadata = toolCall.providerMetadata;
+						delete (block as ToolCall & { partialJson?: string }).partialJson;
+					} else {
+						// A response relay may skip `output_item.added`; synthesize the final
+						// block once so the tool call still reaches the assistant message.
+						output.content.push(toolCall);
+					}
+					for (const key of identityKeys) finalizedVideoCalls.add(key);
+					const contentIndex = block ? entry!.blockContentIndex : output.content.length - 1;
+					dropEntry(item.id, event.output_index, item.call_id);
+					stream.push({ type: "toolcall_end", contentIndex, toolCall, partial: output });
 				}
-				const contentIndex = entry?.blockContentIndex ?? output.content.length - 1;
-				dropEntry(item.id, event.output_index, item.call_id);
-				stream.push({ type: "toolcall_end", contentIndex, toolCall, partial: output });
-			} else if (item.type === "custom_tool_call") {
-				const rawInput =
-					entry?.block.type === "toolCall" && entry.block.partialJson
-						? entry.block.partialJson
-						: (item.input ?? "");
-				const toolCall: ToolCall = {
-					type: "toolCall",
-					id: encodeResponsesToolCallId(item.call_id, item.id),
-					name: item.name,
-					arguments: { input: rawInput },
-					customWireName: item.name,
-				};
-				if (entry?.block.type === "toolCall") {
-					entry.block.id = toolCall.id;
-					entry.block.name = toolCall.name;
-					entry.block.arguments = { input: rawInput };
+			} else if (event.type === "response.completed" || event.type === "response.incomplete") {
+				sawTerminalEvent = true;
+				const response = event.response;
+				observeRefusal(response?.output);
+				if (refusalText === undefined) {
+					for (const entry of items.values()) observeRefusal(entry.item);
 				}
-				const contentIndex = entry?.blockContentIndex ?? output.content.length - 1;
-				dropEntry(item.id, event.output_index, item.call_id);
-				stream.push({ type: "toolcall_end", contentIndex, toolCall, partial: output });
-			} else if (item.type === "video_metadata_call" || item.type === "video_read_call") {
-				if (!supportsVideoRead || !isClientVideoCall(item, options?.videoIds)) continue;
-				if (item.type === "video_read_call" && item.status !== "completed") continue;
-				item.execution = "client"; // Replay always requires explicit execution.
-				const identityKeys = [
-					...(item.id ? [idKey(item.id)] : []),
-					...(item.call_id ? [callKey(item.call_id)] : []),
-					...(hasIndex(event.output_index) ? [idxKey(event.output_index)] : []),
-				];
-				if (identityKeys.some(key => finalizedVideoCalls.has(key))) continue;
-				if (
-					entry &&
-					(entry.ambiguousIdentity ||
-						entry.item.type !== item.type ||
-						entry.item.id !== item.id ||
-						entry.item.call_id !== item.call_id)
-				)
-					continue;
-				options?.onOutputItemDone?.(item);
-				const toolCall = videoCallToolCall(item);
-				const block = entry?.block.type === "toolCall" ? entry.block : undefined;
-				if (block) {
-					block.id = toolCall.id;
-					block.name = toolCall.name;
-					block.arguments = toolCall.arguments;
-					pendingVideo.delete(block);
-					block.providerMetadata = toolCall.providerMetadata;
-					delete (block as ToolCall & { partialJson?: string }).partialJson;
-				} else {
-					// A response relay may skip `output_item.added`; synthesize the final
-					// block once so the tool call still reaches the assistant message.
-					output.content.push(toolCall);
+				if (response?.id) {
+					output.responseId = response.id;
 				}
-				for (const key of identityKeys) finalizedVideoCalls.add(key);
-				const contentIndex = block ? entry!.blockContentIndex : output.content.length - 1;
-				dropEntry(item.id, event.output_index, item.call_id);
-				stream.push({ type: "toolcall_end", contentIndex, toolCall, partial: output });
-			}
-		} else if (event.type === "response.completed" || event.type === "response.incomplete") {
-			sawTerminalEvent = true;
-			const response = event.response;
-			observeRefusal(response?.output);
-			if (refusalText === undefined) {
-				for (const entry of items.values()) observeRefusal(entry.item);
-			}
-			if (response?.id) {
-				output.responseId = response.id;
-			}
-			populateResponsesUsageFromResponse(output, response?.usage);
-			calculateCost(model, output.usage);
-			// Apply service tier cost multiplier (ultrafast = 6x, priority = 2x, flex = 0.5x)
-			const effectiveServiceTier = parseResolvedServiceTier(response?.service_tier) ?? options?.serviceTier;
-			output.serviceTier = parseResolvedServiceTier(effectiveServiceTier);
-			const multiplier = getResponsesServiceTierCostMultiplier(effectiveServiceTier);
-			if (multiplier !== 1) {
-				output.usage.cost.input *= multiplier;
-				output.usage.cost.output *= multiplier;
-				output.usage.cost.cacheRead *= multiplier;
-				output.usage.cost.cacheWrite *= multiplier;
-				output.usage.cost.total =
-					output.usage.cost.input +
-					output.usage.cost.output +
-					output.usage.cost.cacheRead +
-					output.usage.cost.cacheWrite;
-			}
-			// A `response.incomplete` frame is terminal because the response was cut
-			// short, so the event type itself proves truncation. Deriving `length`
-			// from the event rather than trusting `response.status` stops a relay that
-			// drops or rewrites the status from turning a truncated turn into a plain
-			// `stop`/`toolUse` that would dispatch a tool call carrying repaired
-			// partial arguments with no `incompleteArguments` flag.
-			const terminalStatus = response?.status;
-			output.stopReason =
-				event.type === "response.incomplete" && terminalStatus !== "failed" && terminalStatus !== "cancelled"
-					? "length"
-					: mapOpenAIResponsesStopReason(terminalStatus);
-			if (output.stopReason === "length" && response?.incomplete_details?.reason === "content_filter") {
-				// Diagnostic only: retain truncation guards and never grant safety-stop
-				// authority or change fallback policy based on a wire-provided reason.
-				output.errorMessage =
-					"Provider reported content_filter: the response was stopped by content filtering, not an output-token limit.";
-			}
-			if (response?.status === "failed" || response?.status === "cancelled") {
-				const error = response?.error ?? (response as any)?.status_details?.error;
-				const details = response?.incomplete_details;
-				const statusDetailsReason = (response as any)?.status_details?.reason;
+				populateResponsesUsageFromResponse(output, response?.usage);
+				calculateCost(model, output.usage);
+				// Apply service tier cost multiplier (ultrafast = 6x, priority = 2x, flex = 0.5x)
+				const effectiveServiceTier = parseResolvedServiceTier(response?.service_tier) ?? options?.serviceTier;
+				output.serviceTier = parseResolvedServiceTier(effectiveServiceTier);
+				const multiplier = getResponsesServiceTierCostMultiplier(effectiveServiceTier);
+				if (multiplier !== 1) {
+					output.usage.cost.input *= multiplier;
+					output.usage.cost.output *= multiplier;
+					output.usage.cost.cacheRead *= multiplier;
+					output.usage.cost.cacheWrite *= multiplier;
+					output.usage.cost.total =
+						output.usage.cost.input +
+						output.usage.cost.output +
+						output.usage.cost.cacheRead +
+						output.usage.cost.cacheWrite;
+				}
+				// A `response.incomplete` frame is terminal because the response was cut
+				// short, so the event type itself proves truncation. Deriving `length`
+				// from the event rather than trusting `response.status` stops a relay that
+				// drops or rewrites the status from turning a truncated turn into a plain
+				// `stop`/`toolUse` that would dispatch a tool call carrying repaired
+				// partial arguments with no `incompleteArguments` flag.
+				const terminalStatus = response?.status;
+				output.stopReason =
+					event.type === "response.incomplete" && terminalStatus !== "failed" && terminalStatus !== "cancelled"
+						? "length"
+						: mapOpenAIResponsesStopReason(terminalStatus);
+				if (output.stopReason === "length" && response?.incomplete_details?.reason === "content_filter") {
+					// Diagnostic only: retain truncation guards and never grant safety-stop
+					// authority or change fallback policy based on a wire-provided reason.
+					output.errorMessage =
+						"Provider reported content_filter: the response was stopped by content filtering, not an output-token limit.";
+				}
+				if (response?.status === "failed" || response?.status === "cancelled") {
+					const error = response?.error ?? (response as any)?.status_details?.error;
+					const details = response?.incomplete_details;
+					const statusDetailsReason = (response as any)?.status_details?.reason;
+					const message = error
+						? `${error.code || "unknown"}: ${error.message || "no message"}`
+						: details?.reason
+							? `incomplete: ${details.reason}`
+							: typeof statusDetailsReason === "string" && statusDetailsReason.length > 0
+								? `status_details: ${statusDetailsReason}`
+								: "Unknown error (no error details in response)";
+					// A `cancelled` response is not a capacity rejection and may already
+					// have produced observable work, so only the `failed` status carries
+					// the typed code onward.
+					throw createResponsesFailedError(message, response.status === "failed" ? error?.code : undefined);
+				}
+				// A response cut short for length (`incomplete`) may have stopped
+				// mid-tool-call. Any tool-call item still tracked in `items` never
+				// received its terminal `output_item.done`, so it was cut off; flag it
+				// (along with any finalized-but-unparseable JSON call) so the agent loop
+				// rejects it instead of executing repaired/partial arguments.
+				const openBlocks = new Set<unknown>(Array.from(items.values(), entry => entry.block));
+				finalizeOpenToolCallItems();
+				// An added-only snapshot cannot authorize a local read, even on a nominally completed turn.
+				if (pendingVideo.size) {
+					output.content = output.content.filter(block => block.type !== "toolCall" || !pendingVideo.has(block));
+				}
+				flagTruncatedToolCalls(output, output.stopReason, block => !openBlocks.has(block));
+				if (output.content.some(block => block.type === "toolCall") && output.stopReason === "stop") {
+					output.stopReason = "toolUse";
+				}
+				if (refusalText !== undefined) {
+					output.stopReason = "error";
+					output.errorMessage = formatResponsesRefusalMessage(refusalText);
+					mintProviderSafetyStop(
+						output,
+						"refusal",
+						PROVIDER_SAFETY_STOP_ADAPTER_CAPABILITY,
+						options?.providerSafetyStop?.callerTransport,
+						options?.providerSafetyStop?.adapterInvocation,
+					);
+				}
+			} else if (event.type === "error") {
+				throw createResponsesStreamFailureError(`Error Code ${event.code}: ${event.message}` || "Unknown error");
+			} else if (event.type === "response.failed") {
+				sawTerminalEvent = true;
+				const error = event.response?.error ?? (event.response as any)?.status_details?.error;
+				const details = event.response?.incomplete_details;
 				const message = error
 					? `${error.code || "unknown"}: ${error.message || "no message"}`
 					: details?.reason
 						? `incomplete: ${details.reason}`
-						: typeof statusDetailsReason === "string" && statusDetailsReason.length > 0
-							? `status_details: ${statusDetailsReason}`
-							: "Unknown error (no error details in response)";
-				// A `cancelled` response is not a capacity rejection and may already
-				// have produced observable work, so only the `failed` status carries
-				// the typed code onward.
-				throw createResponsesFailedError(message, response.status === "failed" ? error?.code : undefined);
+						: "Unknown error (no error details in response)";
+				throw createResponsesFailedError(message, error?.code);
 			}
-			// A response cut short for length (`incomplete`) may have stopped
-			// mid-tool-call. Any tool-call item still tracked in `items` never
-			// received its terminal `output_item.done`, so it was cut off; flag it
-			// (along with any finalized-but-unparseable JSON call) so the agent loop
-			// rejects it instead of executing repaired/partial arguments.
-			const openBlocks = new Set<unknown>(Array.from(items.values(), entry => entry.block));
-			// An added-only snapshot cannot authorize a local read, even on a nominally completed turn.
-			if (pendingVideo.size) {
-				output.content = output.content.filter(block => block.type !== "toolCall" || !pendingVideo.has(block));
-			}
-			flagTruncatedToolCalls(output, output.stopReason, block => !openBlocks.has(block));
-			if (output.content.some(block => block.type === "toolCall") && output.stopReason === "stop") {
-				output.stopReason = "toolUse";
-			}
-			if (refusalText !== undefined) {
-				output.stopReason = "error";
-				output.errorMessage = formatResponsesRefusalMessage(refusalText);
-				mintProviderSafetyStop(
-					output,
-					"refusal",
-					PROVIDER_SAFETY_STOP_ADAPTER_CAPABILITY,
-					options?.providerSafetyStop?.callerTransport,
-					options?.providerSafetyStop?.adapterInvocation,
-				);
-			}
-		} else if (event.type === "error") {
-			throw createResponsesStreamFailureError(`Error Code ${event.code}: ${event.message}` || "Unknown error");
-		} else if (event.type === "response.failed") {
-			sawTerminalEvent = true;
-			const error = event.response?.error ?? (event.response as any)?.status_details?.error;
-			const details = event.response?.incomplete_details;
-			const message = error
-				? `${error.code || "unknown"}: ${error.message || "no message"}`
-				: details?.reason
-					? `incomplete: ${details.reason}`
-					: "Unknown error (no error details in response)";
-			throw createResponsesFailedError(message, error?.code);
 		}
+	} finally {
+		finalizeOpenToolCallItems();
 	}
 	return sawTerminalEvent;
 }

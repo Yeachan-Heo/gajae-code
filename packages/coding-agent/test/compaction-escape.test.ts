@@ -25,6 +25,7 @@ import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { TempDir } from "@gajae-code/utils";
+import { createHumanCancellationMarker, humanCancellationPath } from "../src/gjc-runtime/ultragoal-cancellation";
 import { PromptPreflightCancelledError } from "../src/session/internal/prompt-ingress-refusal";
 
 const noop = () => {};
@@ -57,6 +58,7 @@ async function runScenario(
 		queue?: "steer" | "followUp";
 		secondSteer?: boolean;
 		allowCompaction?: boolean;
+		foreignHold?: boolean;
 		editorEscape?: boolean;
 		preflight?: boolean;
 		usagePreflight?: boolean;
@@ -501,6 +503,12 @@ async function runScenario(
 			expect(calls).toBe(0);
 			return { presses, calls, sequence };
 		}
+		if (options.foreignHold) {
+			await Bun.write(
+				humanCancellationPath(temp.path(), manager.getSessionId()),
+				JSON.stringify(await createHumanCancellationMarker(temp.path(), manager.getSessionId())),
+			);
+		}
 		if (options.allowCompaction || options.hookVeto) compactRelease.resolve();
 		else press();
 		if (options.unwindBatch) {
@@ -553,7 +561,7 @@ async function runScenario(
 		// A stale deferred UI flush must not replay the cancelled batch after idle.
 		await uiHelpers.flushCompactionQueue();
 		expect(presses, `${name}: ${sequence.join(" -> ")}`).toBe(
-			options.unwindBatch ? 2 : options.hookVeto && !options.goal && !options.queue ? 0 : 1,
+			options.unwindBatch ? 2 : options.foreignHold || (options.hookVeto && !options.goal && !options.queue) ? 0 : 1,
 		);
 		expect(calls).toBe(
 			options.unwindBatch
@@ -566,7 +574,7 @@ async function runScenario(
 						: 1
 					: options.preflight || options.manual
 						? 0
-						: options.allowCompaction
+						: options.allowCompaction && !options.foreignHold
 							? 2
 							: 1,
 		);
@@ -633,6 +641,9 @@ test("a threshold abort", async () => {
 }, 20000);
 test("b overflow abort", async () => {
 	expect((await runScenario("overflow", { overflow: true })).presses).toBe(1);
+}, 20000);
+test("foreign hold vetoes completed overflow retry without a local stop", async () => {
+	await runScenario("foreign-hold", { overflow: true, goal: true, allowCompaction: true, foreignHold: true });
 }, 20000);
 test("b control completed overflow retries", async () => {
 	expect((await runScenario("overflow-success-control", { overflow: true, allowCompaction: true })).calls).toBe(2);

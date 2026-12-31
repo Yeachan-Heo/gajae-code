@@ -23,6 +23,7 @@ import {
 	verifyOwnerOnlyPathSecurity,
 	verifyOwnerOnlyPathSecurityExpected,
 	windowsOrdinalCaseFold,
+	windowsPayloadAbsentExpected,
 } from "../native/index.js";
 
 const temporaryDirectories: string[] = [];
@@ -87,6 +88,25 @@ describe("directory case sensitivity API", () => {
 describe.skipIf(process.platform !== "win32")("Windows native path identity", () => {
 	it("reports the case-sensitivity flag for an ordinary directory", async () => {
 		expect(directoryCaseSensitive(await temporaryDirectory())).toBe(false);
+	});
+
+	it("binds stream absence to the inspected directory and refuses a stream added before detach", async () => {
+		const parent = await temporaryDirectory();
+		const root = path.join(parent, "tree");
+		const nested = path.join(root, "nested");
+		await fs.mkdir(nested, { recursive: true });
+		const stat = await fs.lstat(nested, { bigint: true });
+		expect(windowsPayloadAbsentExpected(nested, stat.dev, stat.ino, true)).toBe(true);
+		expect(windowsPayloadAbsentExpected(root, stat.dev, stat.ino, true)).toBe(false);
+		const before = snapshotDirectoryTree(root);
+		if (!before.ok || !before.snapshot) throw new Error(before.code ?? "Missing snapshot");
+		const stream = `${nested}:retained`;
+		await fs.writeFile(stream, "preserve");
+		expect(windowsPayloadAbsentExpected(nested, stat.dev, stat.ino, true)).toBe(false);
+		expect(snapshotDirectoryTree(root)).toMatchObject({ ok: false, code: "named_stream_unsupported" });
+		const { parentDev: dev, parentIno: ino } = await parentIdentity(root);
+		expect(exactRemoveDirectoryTree(root, before.snapshot, { dev, ino }, true).ok).toBe(false);
+		expect(await fs.readFile(stream, "utf8")).toBe("preserve");
 	});
 
 	it("folds Windows ordinal case without Unicode expansions", () => {
@@ -1336,6 +1356,10 @@ setTimeout(() => { try { fs.closeSync(fd); } catch {} process.exit(0); }, Number
 		const direct = canonicalExistingDirectoryIdentity(mixedCase);
 		const caseAlias = canonicalExistingDirectoryIdentity(path.join(root, "mixedcase"));
 		expect(direct.ok).toBe(true);
+		if (direct.ok) {
+			expect(direct.fileId).toMatch(/^[0-9a-f]{32}$/);
+			expect(direct.fileSystem).toBeDefined();
+		}
 		expect(caseAlias).toEqual(direct);
 	});
 

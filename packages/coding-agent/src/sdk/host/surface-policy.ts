@@ -156,6 +156,12 @@ export interface SdkCapabilities {
 	 * fields. Older hosts omit it and silently ignore `exchanges`.
 	 */
 	btwAskExchangesVersion: 1;
+	/**
+	 * `1` when the host rejects SDK force-drop attempts before any ordinary goal effect and keeps
+	 * human-authoritative force stop in the owning interactive terminal. Older hosts omit it and
+	 * silently ignore `force`, performing an ordinary drop.
+	 */
+	humanGoalStopVersion: 1;
 	/** Startup surface that owns host-level permission and lifecycle authority. */
 	primaryControlSurface: "cli" | "sdk";
 }
@@ -180,6 +186,7 @@ export function createSdkCapabilities(
 		hostTools,
 		promptTerminalOutcomeVersion: 1,
 		btwAskExchangesVersion: 1,
+		humanGoalStopVersion: 1,
 		primaryControlSurface,
 	};
 }

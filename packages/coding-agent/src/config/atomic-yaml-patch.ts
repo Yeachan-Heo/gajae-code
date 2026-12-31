@@ -4,7 +4,7 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { NativeExactFileIdentity, NativeExactUnlinkResult, NativeNoReplaceResult } from "@gajae-code/natives";
-import { exactReplacePath, exactUnlink } from "@gajae-code/natives";
+import * as piNatives from "@gajae-code/natives";
 import { isCompiledBinary } from "@gajae-code/utils/env";
 import { YAML } from "bun";
 import type { AtomicYamlNativeWorkerRequest, AtomicYamlNativeWorkerResponse } from "./atomic-yaml-patch-worker";
@@ -1003,7 +1003,7 @@ async function writeAtomicYaml(
 						// single-component quarantine destination (authority survives
 						// a post-detach crash); the placeholder is exchanged into it
 						// and cleaned up within the same protocol.
-						const removed = exactUnlink(configPath, {
+						const removed = piNatives.exactUnlink(configPath, {
 							...publishedIdentity,
 							quarantineName: `.${path.basename(configPath)}.${process.pid}.${nodeCrypto.randomUUID()}.quarantine`,
 						});
@@ -1057,7 +1057,12 @@ async function writeAtomicYaml(
 							if (restoreIdentity === null) {
 								throw new Error("staged restore disappeared");
 							}
-							const replaced = exactReplacePath(restoreTemp, configPath, restoreIdentity, publishedIdentity);
+							const replaced = piNatives.exactReplacePath(
+								restoreTemp,
+								configPath,
+								restoreIdentity,
+								publishedIdentity,
+							);
 							if (!replaced.ok) {
 								throw new Error(
 									"the canonical target was replaced by another writer; the old content was not restored",

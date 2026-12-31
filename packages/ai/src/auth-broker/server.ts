@@ -54,6 +54,8 @@ import {
 	AUTH_BROKER_REPLACE_RECEIPT_VERSION,
 	AUTH_BROKER_SNAPSHOT_INCARNATION_HEADER,
 	AUTH_BROKER_SNAPSHOT_INCARNATION_VERSION,
+	AUTH_BROKER_USAGE_DENIALS_HEADER,
+	AUTH_BROKER_USAGE_DENIALS_VERSION,
 	DEFAULT_AUTH_BROKER_BIND,
 	DEFAULT_REFRESH_INTERVAL_MS,
 	DEFAULT_REFRESH_SKEW_MS,
@@ -823,8 +825,12 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 						// large and unstable. Everything UI-relevant lives in `limits` and
 						// `metadata`.
 						const trimmed = reports.map(({ raw: _raw, ...rest }) => rest);
+						const denied =
+							req.headers.get(AUTH_BROKER_USAGE_DENIALS_HEADER) === AUTH_BROKER_USAGE_DENIALS_VERSION
+								? opts.storage.listUsageAccessDenials(scopedProvider ?? undefined)
+								: undefined;
 						logger.info("auth-broker usage served", { peer, reports: trimmed.length });
-						return json(200, { generatedAt: Date.now(), reports: trimmed });
+						return json(200, { generatedAt: Date.now(), reports: trimmed, ...(denied ? { denied } : {}) });
 					} catch (error) {
 						const message = cleanReason(error) ?? "Usage fetch failed";
 						logger.warn("auth-broker usage fetch failed", { peer, error: message });

@@ -27,6 +27,7 @@ import {
 import type { CredentialDiscoveryResult, DiscoveryOptions, ImportableCredential } from "../src/setup/credential-import";
 import * as credentialImport from "../src/setup/credential-import";
 import { executeBuiltinSlashCommand } from "../src/slash-commands/builtin-registry";
+import { createMainRootStub } from "./helpers/main-root-stub";
 import { loadTestTheme } from "./helpers/test-theme";
 
 const testTheme = await loadTestTheme();
@@ -928,6 +929,19 @@ describe("bare /login external credential import gate", () => {
 				},
 			},
 		} as never;
+		const context = ctx as unknown as {
+			editor: unknown;
+			editorContainer: { clear(): void; addChild(child: unknown): void; detachChild?(child: unknown): void };
+			ui: { setFocus(component: unknown): void; requestRender(): void };
+			restoreComposer?: () => void;
+			mainRoot?: unknown;
+		};
+		context.mainRoot = createMainRootStub({
+			editor: context.editor,
+			editorContainer,
+			ui: context.ui,
+			getRestoreComposer: () => context.restoreComposer,
+		});
 		return {
 			controller: new SelectorController(ctx, stateStore),
 			importCalls,

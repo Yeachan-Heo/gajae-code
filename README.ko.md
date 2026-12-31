@@ -45,6 +45,9 @@
   <a href="#문서">문서</a>
 </p>
 
+> **Gajae-Code와 [gajae-way](https://github.com/Yeachan-Heo/gajae-way)를 같이 쓰세요.**
+> gajae-way는 팀 Slack·Discord·Telegram에 코딩 에이전트를 넣어 주며, `gjc`를 엔진으로 쓸 수 있습니다. 터미널에서는 `gjc`를, 팀 대화방에서는 gajae-way를 쓰면 됩니다.
+
 **지원되는 구독 플랜을 연결하고, 필요하면 계획 워크플로로 범위를 정한 뒤 증거와 함께 실행하고 — 알림을 설정하면 터미널·휴대폰·자체 봇에서도 에이전트 질문에 답할 수 있습니다.**
 
 Gajae-Code(`gjc`)는 외부 코딩 에이전트 하네스입니다. 지원되는 구독 로그인은 이미 결제 중인 플랜을 활용할 수 있습니다. API 키나 자체 엔드포인트를 쓰면 요금은 해당 제공자의 정책을 따릅니다. 알림을 설정하면 터미널을 떠나서도 질문에 답할 수 있습니다.
@@ -518,6 +521,10 @@ bun run dev:doctor     # 링크 검증
 ## 기여자 & 계보
 
 [Yeachan-Heo](https://github.com/Yeachan-Heo), [IYENTeam](https://github.com/IYENTeam), [HaD0Yun](https://github.com/HaD0Yun), [probepark](https://github.com/probepark), [snowykr](https://github.com/snowykr)에게 감사드립니다. 저장소 유지관리자와 GitHub 접근 권한은 [MAINTAINERS.md](MAINTAINERS.md)에 정리되어 있습니다. GJC는 작은 에이전트 하네스 계보에서 얻은 교훈 위에 세워졌으며, 역사적 어트리뷰션은 [NOTICE.md](NOTICE.md)에 있습니다.
+
+## 문의
+
+문의, 협업, 취재: [contact@layofflabs.com](mailto:contact@layofflabs.com)
 
 ## 라이선스
 

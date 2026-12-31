@@ -90,7 +90,7 @@ describe.skipIf(process.platform !== "linux")("native recovery filesystem author
 		await fs.mkdir(root, { mode: 0o700 });
 		const { recovery, artifact, name } = await seedExpiredCompletedPredecessor(root);
 		const current = await fs.stat(root, { bigint: true });
-		const open = (dev: bigint, ino: bigint) => openRecoveryFsRootExpected(root, dev.toString(), ino.toString());
+		const open = (dev: bigint, ino: bigint) => openRecoveryFsRootExpected(root, dev.toString(), ino.toString(), true);
 		expect(() => open(prior.dev, prior.ino)).toThrow("identity_mismatch");
 		expect(() => open(current.dev + 1n, current.ino)).toThrow("identity_mismatch");
 		await fs.chmod(root, 0o755);
@@ -106,6 +106,29 @@ describe.skipIf(process.platform !== "linux")("native recovery filesystem author
 				totalReapedBytes: "9",
 				totalFailures: "0",
 			});
+			expect(await Bun.file(artifact).exists()).toBe(false);
+		} finally {
+			authority.close();
+		}
+	});
+
+	it("checks only directory identity before reaping when owner-only is not required", async () => {
+		const parent = await temporaryDirectory();
+		const root = path.join(parent, "root");
+		await fs.mkdir(root, { mode: 0o700 });
+		const prior = await fs.stat(root, { bigint: true });
+		await fs.rename(root, path.join(parent, "displaced"));
+		await fs.mkdir(root, { mode: 0o700 });
+		const { recovery, artifact, name } = await seedExpiredCompletedPredecessor(root);
+		await fs.chmod(root, 0o755);
+		const current = await fs.stat(root, { bigint: true });
+		const open = (dev: bigint, ino: bigint) =>
+			openRecoveryFsRootExpected(root, dev.toString(), ino.toString(), false);
+		expect(() => open(prior.dev, prior.ino)).toThrow("identity_mismatch");
+		expect(await fs.readdir(recovery)).toEqual([name]);
+		const authority = open(current.dev, current.ino);
+		try {
+			expect(authority.recoveryReaperMetrics()).toMatchObject({ ok: true, totalReapedFiles: "1" });
 			expect(await Bun.file(artifact).exists()).toBe(false);
 		} finally {
 			authority.close();
