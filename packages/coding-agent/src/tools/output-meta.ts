@@ -478,7 +478,7 @@ export class OutputMetaBuilder {
 			totalBytes: summary.totalBytes,
 			outputLines: summary.outputLines,
 			outputBytes: summary.outputBytes,
-			shownRange: { start: shownStart, end: shownEnd },
+			...(summary.viewFiltered ? {} : { shownRange: { start: shownStart, end: shownEnd } }),
 			artifactId: summary.artifactId,
 			artifactTruncatedBytes,
 			artifactFailureDiagnostic,

@@ -61,6 +61,7 @@ import {
 	OutputSink,
 	type OutputSummary,
 	type OutputView,
+	resolveOutputViewClientByteLimit,
 	streamTailUpdates,
 	TailBuffer,
 	type TerminalArtifactPublisher,
@@ -407,7 +408,13 @@ async function boundClientTerminalOutput(
 }> {
 	const tailBytes = resolveBashOutputSinkTailBytes(settings);
 	const headBytes = resolveBashOutputSinkHeadBytes(settings);
-	const sink = new OutputSink({ spillThreshold: tailBytes, headBytes, captureProcessedOutput, view });
+	const sink = new OutputSink({
+		spillThreshold: tailBytes,
+		headBytes,
+		captureProcessedOutput,
+		view,
+		sourceTruncated: alreadyTruncated,
+	});
 	sink.push(output);
 	const bounded = await sink.dump();
 	return {
@@ -2479,8 +2486,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					env: resolvedEnv
 						? Object.entries(resolvedEnv).map(([name, value]) => ({ name, value: value as string }))
 						: undefined,
-					// A view needs the whole stream, to select from it and to save what it omits.
-					outputByteLimit: outputView || clientHeadBytes > 0 ? undefined : clientTailBytes,
+					// A view keeps a finite client-side bound large enough for local selection.
+					outputByteLimit: outputView
+						? resolveOutputViewClientByteLimit(outputView, clientTailBytes)
+						: clientHeadBytes > 0
+							? undefined
+							: clientTailBytes,
 				}),
 			);
 			const timeout = Promise.withResolvers<{ kind: "timeout" }>();

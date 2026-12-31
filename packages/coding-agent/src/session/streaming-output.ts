@@ -123,6 +123,17 @@ function activePlainSecrets(): readonly string[] | undefined {
 	return secrets && secrets.length > 0 ? secrets : undefined;
 }
 
+function activePlainSecretContextBytes(): number {
+	return (
+		activePlainSecrets()?.reduce((max, secret) => {
+			for (const value of [secret, sanitizeText(secret)]) {
+				max = Math.max(max, Buffer.byteLength(value, "utf-8"));
+			}
+			return max;
+		}, 0) ?? 0
+	);
+}
+
 /**
  * Pull a column-cap end back to the start of any plain secret that crosses it.
  * A secret that ends on the cut stays, so a later whole-string obfuscator can match it.
@@ -320,6 +331,8 @@ export interface OutputSinkOptions {
 	captureProcessedOutput?: boolean;
 	/** Overrides `spillThreshold` and `headBytes` and selects the lines `dump()` returns. */
 	view?: OutputView;
+	/** True when the input is already missing leading bytes (for example an upstream client cap). */
+	sourceTruncated?: boolean;
 }
 
 export interface TruncationResult {
@@ -1674,12 +1687,29 @@ export class BoundedChunkAccumulator {
 /** How much recent output a `match` view can search. */
 const MATCH_SOURCE_MAX_BYTES = DEFAULT_ARTIFACT_MAX_BYTES;
 
+/**
+ * Finite client-side retention needed before local view selection. A match view, or an
+ * active secret redactor (which redacts before selection), needs the same bounded source
+ * window the sink uses locally; other views only need their requested byte budget.
+ */
+export function resolveOutputViewClientByteLimit(view: OutputView, fallbackBytes: number): number {
+	const needsSourceWindow = view.match !== undefined || activeOutputRedactor() !== undefined;
+	const localBytes = needsSourceWindow ? MATCH_SOURCE_MAX_BYTES + activePlainSecretContextBytes() : view.maxBytes;
+	return Math.max(fallbackBytes, localBytes);
+}
+
 interface SelectedView {
 	text: string;
 	notice: string;
 	/** True when the selection left out output that the byte budget alone would not report. */
 	omitted: boolean;
 	cutByLines: boolean;
+}
+
+/** Logical line count: a trailing newline terminates the last line rather than adding one. */
+function logicalLineCount(text: string): number {
+	if (text.length === 0) return 0;
+	return countNewlines(text) + (text.endsWith(NL) ? 0 : 1);
 }
 
 /** Last `count` lines of `text`; a trailing newline terminates the last line rather than adding one. */
@@ -1729,7 +1759,7 @@ function sliceAfterNewlines(text: string, count: number): string {
 }
 
 export class OutputSink {
-	readonly #tail = new TailChunkQueue();
+	#tail = new TailChunkQueue();
 	#head = "";
 	#headBytes = 0;
 	#headRetentionDisabled = false;
@@ -1738,6 +1768,7 @@ export class OutputSink {
 	#processedBytes = 0;
 	#processedLines = 0; // newline count after sanitize/column-cap
 	#sawData = false;
+	#endsWithNewline = false;
 	#truncated = false;
 	#lastChunkTime = Number.NEGATIVE_INFINITY;
 	#pendingChunks: string[] = [];
@@ -1824,6 +1855,7 @@ export class OutputSink {
 			coalesceSanitize = process.env.PI_OUTPUT_SANITIZE_COALESCE === "1",
 			captureProcessedOutput = false,
 			view,
+			sourceTruncated = false,
 		} = options ?? {};
 		// Managed callers omit artifactPath at the allocation boundary; explicit callers
 		// retain the existing pathname-backed streaming contract.
@@ -1844,14 +1876,9 @@ export class OutputSink {
 		this.#hasRegexRedaction = activeOutputRedactionHasRegex();
 		this.#plainSecrets = activePlainSecrets();
 		if (view && (view.match !== undefined || this.#redact !== undefined)) this.#matchSource = new TailChunkQueue();
+		if (sourceTruncated && this.#matchSource) this.#matchSourceTrimmed = true;
 		this.#plainSecretContextChars = this.#plainSecrets?.reduce((max, secret) => Math.max(max, secret.length), 0) ?? 0;
-		this.#matchSourceContextBytes =
-			this.#plainSecrets?.reduce((max, secret) => {
-				for (const value of [secret, sanitizeText(secret)]) {
-					max = Math.max(max, Buffer.byteLength(value, "utf-8"));
-				}
-				return max;
-			}, 0) ?? 0;
+		this.#matchSourceContextBytes = activePlainSecretContextBytes();
 	}
 
 	#headText(): string {
@@ -1978,6 +2005,7 @@ export class OutputSink {
 			this.#sawData = true;
 			rawNewlines = countNewlines(rawChunk);
 			this.#totalLines += rawNewlines;
+			this.#endsWithNewline = rawChunk.endsWith(NL);
 		}
 
 		// Mirror the original, unsanitized/uncapped bytes. Until the artifact sink is
@@ -2506,6 +2534,7 @@ export class OutputSink {
 		this.#totalLines = countNewlines(text);
 		this.#processedLines = this.#totalLines;
 		this.#sawData = text.length > 0;
+		this.#endsWithNewline = text.length > 0 && text.endsWith(NL);
 		this.#truncated = replacementBytes > this.#headBytes + this.#tail.totalBytes;
 		this.#currentLineBytes = 0;
 		this.#columnEllipsisAdded = false;
@@ -2585,9 +2614,13 @@ export class OutputSink {
 			const windowText = truncateTailBytes(retained, MATCH_SOURCE_MAX_BYTES).text;
 			const windowStart = retained.length - windowText.length;
 			const firstNewline = windowText.indexOf(NL);
-			const dropped =
-				firstNewline === -1 ? retained.slice(0, windowStart) : retained.slice(0, windowStart + firstNewline + 1);
-			source = sliceAfterNewlines(redacted, countNewlines(dropped));
+			if (firstNewline === -1) {
+				// The whole window is a suffix of one line whose start was evicted.
+				source = "";
+			} else {
+				const dropped = retained.slice(0, windowStart + firstNewline + 1);
+				source = sliceAfterNewlines(redacted, countNewlines(dropped));
+			}
 		}
 		const counted = search(source, { pattern: view.match, mode: "count" as never });
 		if (counted.error) {
@@ -2622,9 +2655,9 @@ export class OutputSink {
 				? truncateTextWithSecretAwareness(selected, this.#maxColumns, this.#plainSecrets ?? []).text
 				: selected;
 		const text = truncateTail(joined, { maxBytes: view.maxBytes, maxLines: Math.max(1, keep) }).content;
-		const shown = text.length > 0 ? countNewlines(text) + 1 : 0;
+		const shown = logicalLineCount(text);
 		const scope = this.#matchSourceTrimmed ? ` in the last ${formatBytes(MATCH_SOURCE_MAX_BYTES)} of output` : "";
-		const sourceLines = countNewlines(source) + (source.length > 0 && !source.endsWith(NL) ? 1 : 0);
+		const sourceLines = logicalLineCount(source);
 		return {
 			text,
 			omitted: this.#matchSourceTrimmed || shown < sourceLines,
@@ -2663,6 +2696,7 @@ export class OutputSink {
 		const totalLines = this.#sawData ? this.#totalLines + 1 : 0;
 		// Select before publishing: a view that omits output must keep an artifact.
 		const view = this.#view ? this.#selectView(this.#view) : undefined;
+		const viewTotalLines = this.#sawData ? this.#totalLines + (this.#endsWithNewline ? 0 : 1) : 0;
 		if (view?.omitted) this.#truncated = true;
 
 		let artifactId: string | undefined;
@@ -2746,7 +2780,7 @@ export class OutputSink {
 			const parts = [view.text, view.notice, this.#diagnostics].filter(part => part.length > 0);
 			body = parts.reduce((text, part) => `${text}${text === "" || text.endsWith(NL) ? "" : NL}${part}`, "");
 			outputBytes = Buffer.byteLength(view.text, "utf-8");
-			outputLines = view.text.length > 0 ? countNewlines(view.text) + 1 : 0;
+			outputLines = logicalLineCount(view.text);
 		}
 
 		if (this.#columnDroppedBytes > 0) this.#truncated = true;
@@ -2754,7 +2788,7 @@ export class OutputSink {
 		return {
 			output: `${noticeLine}${body}`,
 			truncated: this.#truncated,
-			totalLines,
+			totalLines: view ? viewTotalLines : totalLines,
 			totalBytes: this.#totalBytes,
 			outputLines,
 			outputBytes,

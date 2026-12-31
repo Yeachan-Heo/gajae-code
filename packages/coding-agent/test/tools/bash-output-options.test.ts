@@ -15,7 +15,7 @@ import {
 } from "@gajae-code/coding-agent/session/streaming-output";
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
 import { BashTool, type BashToolInput } from "../../src/tools/bash";
-import { wrapToolWithMetaNotice } from "../../src/tools/output-meta";
+import { OutputMetaBuilder, wrapToolWithMetaNotice } from "../../src/tools/output-meta";
 
 async function dumpView(chunks: string[], view: OutputView, maxColumns = 0) {
 	const published: string[] = [];
@@ -62,7 +62,12 @@ describe("OutputSink view", () => {
 			const { summary } = await dumpView([text], { lines: 2, maxBytes: 1024 });
 			expect(summary.output).toBe(expected);
 			expect(summary.truncated).toBe(true);
+			expect(summary.totalLines).toBe(3);
+			expect(summary.outputLines).toBe(2);
 		}
+		const { summary } = await dumpView(["a\nb\nc\n"], { lines: 2, maxBytes: 1024 });
+		const meta = new OutputMetaBuilder().truncationFromSummary(summary, { direction: "tail" }).get();
+		expect(meta?.truncation?.shownRange).toEqual({ start: 2, end: 3 });
 	});
 
 	it("does not mark output truncated or publish it when the view keeps everything", async () => {
@@ -115,6 +120,24 @@ describe("OutputSink view", () => {
 		});
 		expect(summary.output).toStartWith("late error\n[output filter: 1 matching line in the last 10");
 		expect(summary.truncated).toBe(true);
+	});
+
+	it("does not search a truncated single-line suffix as a complete line", async () => {
+		const needle = "needle-in-suffix";
+		const { summary } = await dumpView([`${"x".repeat(DEFAULT_ARTIFACT_MAX_BYTES + 64)}${needle}`], {
+			match: needle,
+			maxBytes: 1024,
+		});
+		expect(summary.output).toBe("[output filter: 0 matching lines in the last 10.0MB of output]");
+		expect(summary.truncated).toBe(true);
+	});
+
+	it("omits shownRange for filtered output metadata", async () => {
+		const { summary } = await dumpView(["error first\nkeep\nkeep two\n"], { match: "^error", maxBytes: 1024 });
+		expect(summary.viewFiltered).toBe(true);
+		const meta = new OutputMetaBuilder().truncationFromSummary(summary, { direction: "tail" }).get();
+		expect(meta?.truncation?.rangeBase).toBe("rendered");
+		expect(meta?.truncation?.shownRange).toBeUndefined();
 	});
 
 	it("redacts before filtering so one line of a multiline secret cannot escape", async () => {
