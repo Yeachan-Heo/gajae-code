@@ -198,6 +198,12 @@ Practical effect:
 
 If file sink creation fails (I/O error, missing path, etc.), sink silently falls back to in-memory truncation only; full output is not persisted.
 
+### Optional pre-admission spill
+
+`tools.preAdmissionArtifactSpill` is off by default. When enabled, the session can replace an oversized text result with a preview and receipt before building provider context. This is separate from the tool's own truncation. Above the 10 MiB artifact limit the original stays inline: a stored prefix would not match the receipt's full-text digest. If storage fails, is saturated or has not settled within the shared one-second wait, admission keeps the original message unchanged. A late save may still write data but cannot rewrite the admitted message. Replaying the same message object in an `AgentSession` preserves each admission but does not repeat the spill decision; distinct objects with the same tool call ID remain independent. The limit applies per save, not to the entire provider request, and cannot preempt synchronous I/O.
+
+At most two of the eight shared in-flight artifact operations can be optional pre-admission spills. A timeout releases the caller, not the slot; each slot is returned only when its save settles. If all eight slots are occupied, a pathless `OutputSink` whose terminal publication never started keeps its capped raw content. Its owner can explicitly call `dump()` again on the same sink after capacity returns. Calls are serial: await each dump before another push or dump. When the byte limit cuts a UTF-8 character, later chunks count as omitted rather than filling the unused bytes. There is no background retry, command replay or durable queue. Once publication starts, even a timeout or rejection is final for that sink.
+
 ## URL access model
 
 ## `blob:` references

@@ -222,6 +222,7 @@ import {
 } from "./provider-send-freshness";
 import { createSessionWorkLease, type SessionWorkLease, type SessionWorkLeaseHandle } from "./session-work-lease";
 import {
+	awaitBoundedArtifactOperation,
 	boundArtifactSaveDiagnostic,
 	DEFAULT_ARTIFACT_MAX_BYTES,
 	type TerminalArtifactPublisher,
@@ -11786,8 +11787,13 @@ export class AgentSession {
 	// are synchronous dispatch only; their async work cannot otherwise gate the
 	// next tool-result provider request.
 	#pendingContextTransformations: Promise<void> = Promise.resolve();
+	readonly #spillDecisions = new WeakSet<ToolResultMessage>();
 
 	async #spillOversizedToolResultBeforeAdmission(message: ToolResultMessage): Promise<void> {
+		// Every emission keeps its own canonical admission, but the live history
+		// can hold the same object twice. Never rewrite it after its first decision.
+		if (this.#spillDecisions.has(message)) return;
+		this.#spillDecisions.add(message);
 		if (!this.settings.get("tools.preAdmissionArtifactSpill")) return;
 		// A failed spill already replaced the original with an excerpt. Never advertise that excerpt as the full output.
 		if (message.details?.meta?.truncation?.artifactFailureDiagnostic) return;
@@ -11801,11 +11807,24 @@ export class AgentSession {
 			contextWindow && contextWindow > 0 ? Math.floor(contextWindow * 0.05) : 8_000,
 		);
 		if (thresholdTokens <= 0 || estimateTextTokensHeuristic(fullText) <= thresholdTokens) return;
+		// A pre-admission receipt promises the complete text and its digest.
+		// saveArtifact would instead publish a prefix and a truncation notice.
+		const totalBytes = Buffer.byteLength(fullText, "utf-8");
+		if (totalBytes > DEFAULT_ARTIFACT_MAX_BYTES) return;
 
 		try {
 			this.#assertRecoveryPublicationSafe();
-			const artifactId = await this.sessionManager.saveArtifact(fullText, "tool-result");
-			if (!artifactId) return;
+			const publish = this.sessionManager.captureArtifactPublication();
+			// Bound only storage. A late writer must never edit a message already
+			// admitted to the transcript or handed to the provider.
+			const saved = await awaitBoundedArtifactOperation(() => {
+				this.#assertRecoveryPublicationSafe();
+				return publish(fullText, "tool-result");
+			}, "pre-admission");
+			if (saved.status === "failed") throw saved.error;
+			if (saved.status !== "settled" || !saved.value) return;
+			this.#assertRecoveryPublicationSafe();
+			const artifactId = saved.value;
 			const digest = crypto.createHash("sha256").update(fullText).digest("hex");
 			// Cut the preview from redacted text. The artifact stores fullText.
 			const obfuscator = this.#obfuscator;
@@ -11819,7 +11838,7 @@ export class AgentSession {
 				.truncationFromText(preview, {
 					direction: "middle",
 					totalLines: fullText.split("\n").length,
-					totalBytes: Buffer.byteLength(fullText, "utf-8"),
+					totalBytes,
 					artifactId,
 				})
 				.get();
