@@ -33374,6 +33374,16 @@ export class AgentSession {
 			this.#applyOverride("default", "modelRoles", savedDefault.length === 1 ? savedDefault[0]! : savedDefault);
 		this.#applyOverrides("modelRoles", state?.roleOverrides.modelRoles ?? {});
 		this.#applyRestoredSessionAgentModelOverrides(state?.roleOverrides.agentModelOverrides ?? {});
+		// The factory computed eager delegation before saved session roles were replayed.
+		// Vendor-separated saved overrides must activate the task tool for prompt admission.
+		try {
+			await this.syncEagerDelegation();
+		} catch (error) {
+			logger.warn("Failed to sync eager delegation after restoring saved session profile roles", {
+				profile: resolved,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
 		this.#restoredPersistentSessionProfileName = resolved;
 		return { restored: true, profileName: rawPreset };
 	}

@@ -182,6 +182,32 @@ describe("session-owned model profile state", () => {
 		return created.session;
 	}
 
+	async function coldResumeWithDiscoveredTools(settings: Settings, file: string, registry: ModelRegistry) {
+		const manager = await SessionManager.open(file);
+		const created = await createAgentSession({
+			cwd: tempDir.path(),
+			agentDir: tempDir.path(),
+			authStorage,
+			modelRegistry: registry,
+			settings,
+			sessionManager: manager,
+			agentId: `profile-resume-tools-${crypto.randomUUID()}`,
+			agentRegistry: new AgentRegistry(),
+			disableExtensionDiscovery: true,
+			extensions: [],
+			skills: [],
+			rules: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			enableMCP: false,
+			enableLsp: false,
+			skipPythonPreflight: true,
+			deferOptionalModelRefresh: true,
+		});
+		return created.session;
+	}
+
 	async function saveFile(session: AgentSession): Promise<string> {
 		await session.sessionManager.ensureOnDisk();
 		await session.sessionManager.flush();
@@ -2459,6 +2485,126 @@ describe("session-owned model profile state", () => {
 			await resumed?.dispose();
 			await saved.session.dispose();
 			await saved.settings.close();
+			await settings.close();
+		}
+	});
+
+	it("activates eager task delegation after replaying cold-resumed role overrides", async () => {
+		authStorage.setRuntimeApiKey("openai", "test-key");
+		const modelsFile = path.join(tempDir.path(), "models-vendor-split.yml");
+		await Bun.write(
+			modelsFile,
+			`profiles:
+  vendor-split:
+    required_providers: [openai, anthropic]
+    model_mapping:
+      default: openai/gpt-4o-mini
+      executor: openai/gpt-4o-mini
+      planner: openai/gpt-4o-mini
+`,
+		);
+		const registry = new ModelRegistry(authStorage, modelsFile);
+		const sessionDir = path.join(tempDir.path(), "vendor-split-live-sessions");
+		const savedManager = SessionManager.create(tempDir.path(), sessionDir);
+		savedManager.appendSessionModelProfileState({
+			version: 1,
+			preset: "vendor-split",
+			sessionScoped: true,
+			presetRoles: {
+				defaultSelector: "openai/gpt-4o-mini",
+				modelRoles: {},
+				agentModelOverrides: {
+					executor: "openai/gpt-4o-mini",
+					planner: "openai/gpt-4o-mini",
+				},
+			},
+			roleOverrides: {
+				modelRoles: {},
+				agentModelOverrides: { executor: "anthropic/claude-opus-5-6" },
+			},
+		});
+		savedManager.appendConfiguredModelChain({
+			role: "default",
+			entries: ["openai/gpt-4o-mini"],
+			origin: "profile-activation",
+			identity: "vendor-split",
+			explicitHead: true,
+		});
+		await savedManager.ensureOnDisk();
+		await savedManager.flush();
+		const sessionFile = savedManager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected saved session file");
+		await savedManager.close();
+
+		const settings = isolatedSettings({ "compaction.enabled": false, "tools.discoveryMode": "all" });
+		let resumed: AgentSession | undefined;
+		try {
+			resumed = await coldResumeWithDiscoveredTools(settings, sessionFile, registry);
+			expect(resumed.getActiveModelProfile()).toBe("vendor-split");
+			expect(resumed.getAgentModelOverrides().executor).toBe("anthropic/claude-opus-5-6");
+			expect(resumed.getActiveToolNames()).toContain("task");
+			expect(resumed.systemPrompt.join("\n")).toContain("Delegate by default for multi-file changes");
+		} finally {
+			await resumed?.dispose();
+			await settings.close();
+		}
+	});
+
+	it("activates eager task delegation when the cold-resumed preset falls back to its role snapshot", async () => {
+		authStorage.setRuntimeApiKey("openai", "test-key");
+		const modelsFile = path.join(tempDir.path(), "models-vendor-split-edited.yml");
+		await Bun.write(
+			modelsFile,
+			`profiles:
+  vendor-split:
+    required_providers: [openai, anthropic]
+    model_mapping:
+      default: openai/gpt-4o-mini
+      executor: openai/gpt-4o-mini
+      planner: openai/gpt-4o-mini
+`,
+		);
+		const registry = new ModelRegistry(authStorage, modelsFile);
+		const sessionDir = path.join(tempDir.path(), "vendor-split-snapshot-sessions");
+		const savedManager = SessionManager.create(tempDir.path(), sessionDir);
+		savedManager.appendSessionModelProfileState({
+			version: 1,
+			preset: "vendor-split",
+			sessionScoped: true,
+			presetRoles: {
+				defaultSelector: "openai/gpt-4o-mini",
+				modelRoles: {},
+				agentModelOverrides: {
+					executor: "anthropic/claude-opus-5-6",
+					planner: "openai/gpt-4o-mini",
+				},
+			},
+			roleOverrides: { modelRoles: {}, agentModelOverrides: {} },
+		});
+		savedManager.appendConfiguredModelChain({
+			role: "default",
+			entries: ["openai/gpt-4o-mini"],
+			origin: "profile-activation",
+			identity: "vendor-split",
+			explicitHead: true,
+		});
+		await savedManager.ensureOnDisk();
+		await savedManager.flush();
+		const sessionFile = savedManager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected saved session file");
+		await savedManager.close();
+
+		const settings = isolatedSettings({ "compaction.enabled": false, "tools.discoveryMode": "all" });
+		let resumed: AgentSession | undefined;
+		try {
+			resumed = await coldResumeWithDiscoveredTools(settings, sessionFile, registry);
+			expect(resumed.getActiveModelProfile()).toBe("vendor-split");
+			expect(resumed.getAgentModelOverrides().executor).toBe("anthropic/claude-opus-5-6");
+			expect(resumed.configWarnings.some(warning => warning.includes("changed"))).toBe(true);
+			expect(resumed.getActiveToolNames()).toContain("task");
+			expect(resumed.systemPrompt.join("\n")).toContain("Delegate by default for multi-file changes");
+		} finally {
+			await resumed?.dispose();
 			await settings.close();
 		}
 	});
