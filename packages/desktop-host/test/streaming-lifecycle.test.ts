@@ -1075,7 +1075,7 @@ describe("desktop streaming lifecycle", () => {
 	});
 
 	test("a Stop while a queued steer is being admitted preserves a previous failed-turn banner", async () => {
-		const { call, snapshot, session, sdk, control } = await launch();
+		const { call, snapshot, session, sdk, control, frames } = await launch();
 		const failed = call("prompt", { sessionId: session.id, text: "first failure" }, "first-failure");
 		await Promise.race([
 			control.started,
@@ -1127,7 +1127,23 @@ describe("desktop streaming lifecycle", () => {
 		expect(await stopping).toBeNull();
 		expect(await steer).toBeNull();
 		await background.catch(() => {});
+		// The SDK run can settle before the Host finishes its agent_end view save.
+		// The banner must survive even while that save still holds the busy fence.
+		const afterAbort = frames.length;
 		state = await snapshot();
+		expect(state.sessions[0]).toMatchObject({ error: "Prompt failed", errorOwner: "first-failure" });
+		if (state.sessions[0]?.status === "running") {
+			const settled = () =>
+				frames
+					.slice(afterAbort)
+					.some(
+						frame =>
+							frame.type === "session" && frame.session.id === session.id && frame.session.status !== "running",
+					);
+			for (let i = 0; i < 400 && !settled(); i++) await Bun.sleep(5);
+			expect(settled()).toBe(true);
+			state = await snapshot();
+		}
 		expect(state.sessions[0]).toMatchObject({
 			status: "error",
 			error: "Prompt failed",
