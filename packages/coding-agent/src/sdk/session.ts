@@ -8650,7 +8650,16 @@ async function createRegisteredSession(
 				!hasExplicitModel &&
 				(!acceptedInheritedProfileName || acceptedInheritedProfileName === acceptedPersistedProfileName);
 			const restored = canRestorePersistedProfile && (await session.restorePersistedSessionModelProfile()).restored;
-			if (!restored && startupActiveModelProfile) session.setActiveModelProfile(startupActiveModelProfile);
+			const persistedGlobalOnlyWithoutDefault =
+				existingSession.sessionModelProfileState !== undefined &&
+				existingSession.sessionModelProfileState.sessionScoped !== true &&
+				settings.get("modelProfile.default") === undefined;
+			if (
+				!restored &&
+				startupActiveModelProfile &&
+				!(!acceptedInheritedProfileName && persistedGlobalOnlyWithoutDefault)
+			)
+				session.setActiveModelProfile(startupActiveModelProfile);
 		}
 		// Materialization committed the new default chain before the interrupted session append.
 		// Make that chain effective for the first turn; read-only snapshots keep it in memory only.

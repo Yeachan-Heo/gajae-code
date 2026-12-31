@@ -363,6 +363,7 @@ import {
 	buildDurableModelProfileRoleWritePatch,
 	buildDurableModelProfileRoleWriteRestorePatch,
 	commitDurableModelProfileOwnershipWithResult,
+	createModelProfileActivationReceiptDigest,
 	createModelProfileMaterializationReceiptDigest,
 	type DurableModelProfileOwnership,
 	isCurrentInterruptedModelProfileMaterialization,
@@ -374,6 +375,7 @@ import {
 	type ModelProfileRoleWriteSettingsPath,
 	modelProfileRoleWriteKey,
 	modelProfileRoleWriteRolesForPatches,
+	readDurableModelProfileActivationReceiptDigest,
 	readDurableModelProfileMaterializationReceipt,
 	readDurableModelProfileOwnership,
 	readDurableModelProfileOwnershipFromRaw,
@@ -384,6 +386,7 @@ import {
 	withModelProfileMaterializationReceiptDigest,
 } from "../config/model-profile-ownership";
 import {
+	canonicalizeSessionModelProfileState,
 	type ModelProfileSessionStatePatch,
 	type SessionModelProfileState,
 	snapshotModelProfileRoles,
@@ -4238,6 +4241,8 @@ export class AgentSession {
 		| undefined;
 	#activeProfileInstalledRoles = new Map<string, ModelSelectorValue | undefined>();
 	#restoredPersistentSessionProfileName: string | undefined;
+	#staleSessionProfileActivationRetired = false;
+	#sessionModelRoleOverrides = new Map<string, ModelSelectorValue | null>();
 	#activeProfileInstalledAgentOverrides = new Map<string, ModelSelectorValue | undefined>();
 	#activeProfileInstalledRoleValues = new Map<string, ModelSelectorValue>();
 	#activeProfileInstalledAgentOverrideValues = new Map<string, ModelSelectorValue>();
@@ -22758,51 +22763,23 @@ export class AgentSession {
 			this.#appendSessionProfileStateForRoleSelection(state);
 		}
 		const presetValue = state.presetRoles?.agentModelOverrides[role];
-		const current = { ...(this.settings.getOverride(path) ?? {}) };
-		const next = { ...current };
-		let restoredOwnedBaseline = false;
+		let layerChanged = false;
 		if (presetValue !== undefined) {
-			next[role] = structuredClone(presetValue);
-		} else if (this.#activeProfileInstalledAgentOverrides.has(role)) {
-			// The preset does not map this role. Reset only a value this session installed
-			// and return to its tracked baseline; an inherited runtime binding stays intact.
-			const installed = this.#activeProfileInstalledAgentOverrideValues.get(role);
-			const ownedEntryRevision = this.#activeProfileInstalledAgentOverrideEntryRevisions.get(role);
-			const ownsCurrent =
-				installed !== undefined &&
-				util.isDeepStrictEqual(
-					normalizeModelSelectorValue(current[role]),
-					normalizeModelSelectorValue(installed),
-				) &&
-				(ownedEntryRevision === undefined ||
-					this.settings.getOverrideEntryRevision(path, role) === ownedEntryRevision);
-			if (ownsCurrent) {
-				const baseline = this.#activeProfileInstalledAgentOverrides.get(role);
-				if (baseline === undefined) delete next[role];
-				else next[role] = structuredClone(baseline);
-				restoredOwnedBaseline = true;
-			}
-		}
-		let settingsChanged = false;
-		if (!util.isDeepStrictEqual(next, current)) {
-			publishRoleOverrideMap(this.settings, path, next, [role]);
-			this.#activeProfileInstalledAgentOverrideEntryRevisions.set(
-				role,
-				this.settings.getOverrideEntryRevision(path, role),
-			);
-			settingsChanged = true;
-		}
-		if (presetValue !== undefined) {
+			this.#restoredSessionAgentModelOverrides.set(role, structuredClone(presetValue));
 			this.#activeProfileInstalledAgentOverrideValues.set(role, presetValue);
-		} else if (restoredOwnedBaseline) {
+			layerChanged = true;
+		} else if (this.#activeProfileInstalledAgentOverrides.has(role)) {
+			this.#restoredSessionAgentModelOverrides.delete(role);
 			this.#activeProfileInstalledAgentOverrides.delete(role);
 			this.#activeProfileInstalledAgentOverrideValues.delete(role);
 			this.#activeProfileInstalledAgentOverrideEntryRevisions.delete(role);
+			layerChanged = true;
 		} else {
 			this.#activeProfileInstalledAgentOverrideValues.delete(role);
+			layerChanged = this.#restoredSessionAgentModelOverrides.delete(role);
 		}
 		this.#activeProfileManualAgentModelOverrides.delete(role);
-		return settingsChanged;
+		return layerChanged;
 	}
 
 	resolveRoleModel(role: string): Model | undefined {
@@ -30740,6 +30717,7 @@ export class AgentSession {
 		if (name !== this.#activeModelProfile) {
 			this.#clearFailedProfileRoleExclusions();
 			this.#restoredSessionAgentModelOverrides.clear();
+			this.#sessionModelRoleOverrides.clear();
 			this.#activeProfileManualModelRoles.clear();
 			this.#activeProfileManualAgentModelOverrides.clear();
 			if (name !== undefined) this.#sessionLocalModelSelection = false;
@@ -30772,6 +30750,9 @@ export class AgentSession {
 
 	wasSessionProfileRestored(): boolean {
 		return this.#restoredPersistentSessionProfileName !== undefined;
+	}
+	wasStaleSessionProfileActivationRetired(): boolean {
+		return this.#staleSessionProfileActivationRetired;
 	}
 	getActiveModelProfile(): string | undefined {
 		return this.#activeModelProfile;
@@ -32052,6 +32033,10 @@ export class AgentSession {
 		if (this.#failedProfileModelRoleExclusions.has(role)) {
 			return this.#failedProfileModelRoleExclusions.get(role);
 		}
+		if (this.#sessionModelRoleOverrides.has(role)) {
+			const value = this.#sessionModelRoleOverrides.get(role);
+			return value === null ? undefined : value;
+		}
 		return this.settings.getModelRole(role);
 	}
 
@@ -32226,6 +32211,7 @@ export class AgentSession {
 		)
 			return;
 		this.#restoredSessionAgentModelOverrides.clear();
+		this.#sessionModelRoleOverrides.clear();
 		const sessionScopedCleanup =
 			explicitSessionOwnership ||
 			(this.getActiveModelProfile() !== undefined &&
@@ -33208,6 +33194,7 @@ export class AgentSession {
 	recordActivatedModelProfile(profileName: string, sessionScoped = true): void {
 		// Recording a non-session-scoped activation supersedes a restored session profile:
 		// the persisted state must not advertise session ownership after a global activation.
+		this.#sessionModelRoleOverrides.clear();
 		if (!sessionScoped) this.#restoredPersistentSessionProfileName = undefined;
 		if (!this.sessionManager.isReadOnlySnapshot())
 			this.sessionManager.appendSessionModelProfileState(this.#sessionProfileState(profileName, sessionScoped));
@@ -33237,28 +33224,17 @@ export class AgentSession {
 	}
 	#applyOverride(role: string, targetPath: RoleWritePath, value: ModelSelectorValue | null): void {
 		const modelRoles = targetPath === "modelRoles";
-		if (!modelRoles) {
-			this.#restoredSessionAgentModelOverrides.delete(role);
-			const selections = this.#ownedSessionAgentModelSelections();
-			if (Object.hasOwn(selections, role)) {
-				delete selections[role];
-				this.#sessionAgentModelSelectionRevision++;
-			}
+		if (modelRoles) {
+			this.#sessionModelRoleOverrides.set(role, value === null ? null : structuredClone(value));
+			this.markProfileRoleOverrideManual(targetPath, role);
+			return;
 		}
-		const installed = modelRoles ? this.#activeProfileInstalledRoles : this.#activeProfileInstalledAgentOverrides;
-		const current = { ...(this.settings.getOverride(targetPath) ?? {}) };
-		if (!installed.has(role)) installed.set(role, current[role]);
-		current[role] = value === null ? [] : structuredClone(value);
-		// Leaving the preset only reverts roles that still hold the value this session installed.
-		(modelRoles ? this.#activeProfileInstalledRoleValues : this.#activeProfileInstalledAgentOverrideValues).set(
-			role,
-			current[role],
-		);
-		publishRoleOverrideMap(this.settings, targetPath, current, [role]);
-		(modelRoles
-			? this.#activeProfileInstalledRoleEntryRevisions
-			: this.#activeProfileInstalledAgentOverrideEntryRevisions
-		).set(role, this.settings.getOverrideEntryRevision(targetPath, role));
+		this.#restoredSessionAgentModelOverrides.set(role, value === null ? [] : structuredClone(value));
+		const selections = this.#ownedSessionAgentModelSelections();
+		if (Object.hasOwn(selections, role)) {
+			delete selections[role];
+			this.#sessionAgentModelSelectionRevision++;
+		}
 		this.markProfileRoleOverrideManual(targetPath, role);
 	}
 	#applyOverrides(targetPath: RoleWritePath, roles: SessionRoleOverrides): void {
@@ -33266,7 +33242,6 @@ export class AgentSession {
 	}
 	/** Keep restored session-owned agent roles effective for this session without publishing to shared Settings. */
 	#applyRestoredSessionAgentModelOverrides(roles: SessionRoleOverrides): void {
-		this.#restoredSessionAgentModelOverrides.clear();
 		for (const [role, value] of Object.entries(roles)) {
 			this.#restoredSessionAgentModelOverrides.set(role, value === null ? [] : structuredClone(value));
 			this.markProfileRoleOverrideManual("task.agentModelOverrides", role);
@@ -33380,10 +33355,52 @@ export class AgentSession {
 		return missing;
 	}
 
+	#staleSessionProfileActivationReceiptMatches(state: SessionModelProfileState | undefined): boolean {
+		if (state?.sessionScoped !== true) return false;
+		const storedDigest = readDurableModelProfileActivationReceiptDigest(
+			this.settings.getGlobal("modelProfile.roleWrites"),
+		);
+		if (storedDigest === undefined) return false;
+		let ownership: DurableModelProfileOwnership;
+		try {
+			ownership = readDurableModelProfileOwnership(this.settings);
+		} catch {
+			return false;
+		}
+		if (ownership.marker.kind !== "profile") return false;
+		const expected = createModelProfileActivationReceiptDigest({
+			sessionId: this.sessionManager.getSessionId(),
+			transcriptIdentity: modelProfileMaterializationTranscriptIdentity(this.sessionManager.getSessionFile()),
+			previousChainEntryId: this.sessionManager.getModelProfileMaterializationKey(),
+			ownershipVersion: ownership.version,
+			marker: ownership.marker,
+			stateFingerprint: canonicalizeSessionModelProfileState(state),
+		});
+		return expected !== undefined && expected === storedDigest;
+	}
+
+	#retireStaleSessionProfileActivation(): void {
+		this.#staleSessionProfileActivationRetired = true;
+		this.#restoredPersistentSessionProfileName = undefined;
+		this.#recordProfileCleared();
+		const chain = getSessionContextForInternalRead(this.sessionManager).configuredModelChains.default;
+		if (
+			!this.sessionManager.isReadOnlySnapshot() &&
+			chain?.origin === "profile-activation" &&
+			chain.identity !== undefined
+		)
+			this.setConfiguredModelChain("default", [], "profile-activation");
+		this.setActiveModelProfile(undefined);
+	}
+
 	async restorePersistedSessionModelProfile(): Promise<{ restored: boolean; profileName?: string }> {
 		if (this.settings.get("session.resumeModelBehavior") === "useCurrentDefault") return { restored: false };
 		const context = getSessionContextForInternalRead(this.sessionManager);
 		const { sessionModelProfileState: state, configuredModelChains } = context;
+		if (this.#staleSessionProfileActivationReceiptMatches(state)) {
+			this.#retireStaleSessionProfileActivation();
+			return { restored: false };
+		}
 		const chain = configuredModelChains.default;
 		const legacyPreset = chain?.origin === "profile-activation" ? chain.identity : undefined;
 		const rawPreset =
@@ -35272,7 +35289,7 @@ export class AgentSession {
 			for (let offset = 1; offset <= roleOrder.length; offset++) {
 				const role = roleOrder[(start + offset) % roleOrder.length]!;
 				if (role === current?.role) break;
-				for (const selector of resolveConfiguredModelPatterns(this.settings.getModelRole(role), this.settings)) {
+				for (const selector of resolveConfiguredModelPatterns(this.#effectiveModelRoleValue(role), this.settings)) {
 					const discovery = this.#deferredDiscovery(selector);
 					if (discovery) {
 						await discovery;

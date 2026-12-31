@@ -27,9 +27,11 @@ export { resolveModelProfileName } from "./model-profile-contract";
 
 import { modelProfileMaterializationTranscriptIdentity } from "./model-profile-materialization-evidence";
 import {
+	attachModelProfileActivationReceipt,
 	buildDurableModelProfileRoleWritePatch,
 	type ConfiguredModelChainEntryLike,
 	commitDurableModelProfileOwnershipWithResult,
+	createModelProfileActivationReceiptDigest,
 	createModelProfileMaterializationReceiptDigest,
 	type DurableModelProfileOwnership,
 	ModelProfileApplyCommittedError,
@@ -46,7 +48,11 @@ import {
 	readSettingsDurableWriteEpoch,
 	withModelProfileMaterializationReceiptDigest,
 } from "./model-profile-ownership";
-import type { ModelProfileSessionStatePatch, SessionModelProfileState } from "./model-profile-session-state";
+import {
+	canonicalizeSessionModelProfileState,
+	type ModelProfileSessionStatePatch,
+	type SessionModelProfileState,
+} from "./model-profile-session-state";
 import {
 	createRegistrySelectorIndex,
 	GJC_MODEL_ASSIGNMENT_TARGETS,
@@ -3348,6 +3354,25 @@ async function persistPreparedModelProfileActivation(
 			extraPatches,
 			assertPreparationCurrent,
 			options.observedOwnership ?? prepared.observedOwnership,
+			(current, ownership) => {
+				const previousState = prepared.previousSessionModelProfileState;
+				if (previousState?.sessionScoped !== true) return [];
+				const digest = createModelProfileActivationReceiptDigest({
+					sessionId: session.sessionManager?.getSessionId?.() ?? session.sessionId,
+					transcriptIdentity: modelProfileMaterializationTranscriptIdentity(
+						session.sessionManager?.getSessionFile?.(),
+					),
+					previousChainEntryId:
+						session.sessionManager?.getModelProfileMaterializationKey?.() ??
+						(session.sessionManager?.getBranch
+							? readConfiguredModelChainEntryId(session.sessionManager.getBranch())
+							: undefined),
+					ownershipVersion: ownership.version,
+					marker: ownership.marker,
+					stateFingerprint: canonicalizeSessionModelProfileState(previousState),
+				});
+				return attachModelProfileActivationReceipt(current, extraPatches, digest);
+			},
 		);
 		prepared.committedOwnership = commit.ownership;
 		// Settings win first; the transcript is a separate commit, never a global transaction.

@@ -25,4 +25,19 @@ export function snapshotModelProfileRoles(definition: Pick<ModelProfileDefinitio
 		agentModelOverrides: structuredClone(bindings.agentModelOverrides),
 	};
 }
+function canonicalValue(value: unknown): unknown {
+	if (Array.isArray(value)) return value.map(entry => canonicalValue(entry));
+	if (value && typeof value === "object") {
+		const record = value as Record<string, unknown>;
+		return Object.fromEntries(
+			Object.keys(record)
+				.sort()
+				.flatMap(key => (record[key] === undefined ? [] : [[key, canonicalValue(record[key])]])),
+		);
+	}
+	return value;
+}
+export function canonicalizeSessionModelProfileState(state: SessionModelProfileState | undefined): string {
+	return JSON.stringify(canonicalValue(state) ?? null);
+}
 export const validateSessionModelProfileState = (value: unknown) => StateSchema.safeParse(value).data;

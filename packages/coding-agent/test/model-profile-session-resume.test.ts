@@ -475,7 +475,7 @@ describe("session-owned model profile state", () => {
 				assignments: new Map([["executor", edited]]),
 			});
 			expect(a.getAgentModelOverrides().executor).toBe(edited);
-			expect(s.get("task.agentModelOverrides")?.executor).toBe(edited);
+			expect(s.get("task.agentModelOverrides")?.executor).not.toBe(edited);
 			expect(s.getGlobal("task.agentModelOverrides")).toEqual({ critic: "anthropic/claude-sonnet-4-6" });
 			const file = await saveFile(a);
 			await a.dispose();
@@ -863,7 +863,7 @@ describe("session-owned model profile state", () => {
 	it("keeps a cleared session role cleared across resume even when global settings set that role", async () => {
 		const saved = await createSavedSession("session-a");
 		saved.session.setSessionModelRoleAssignments(new Map([["critic", null]]));
-		expect(saved.settings.get("task.agentModelOverrides").critic).toEqual([]);
+		expect(saved.session.getAgentModelOverrides().critic).toEqual([]);
 		expect(saved.settings.getGlobal("task.agentModelOverrides")?.critic).toBe("anthropic/claude-sonnet-4-6");
 		expect(
 			saved.session.sessionManager.buildSessionContext().sessionModelProfileState?.roleOverrides.agentModelOverrides
@@ -903,7 +903,7 @@ describe("session-owned model profile state", () => {
 				executor: "anthropic/claude-opus-5-6",
 				critic: "anthropic/claude-sonnet-4-5:high",
 			});
-			expect(source.settings.get("modelRoles").default).toContain("anthropic/claude-opus-5-6");
+			expect(source.settings.get("modelRoles")?.default).toBeUndefined();
 			expect(source.model).toMatchObject({ provider: "anthropic", id: "claude-opus-5-6" });
 			expect(source.thinkingLevel).toBe(ThinkingLevel.Low);
 			expect(sourceSettings.getGlobal("modelProfile.default")).toBeUndefined();
@@ -954,7 +954,7 @@ describe("session-owned model profile state", () => {
 					executor: "anthropic/claude-opus-5-6",
 					critic: "anthropic/claude-sonnet-4-5:high",
 				});
-				expect(settings.get("modelRoles").default).toContain("anthropic/claude-opus-5-6");
+				expect(settings.get("modelRoles")?.default).toBeUndefined();
 				expect(created.session.model).toMatchObject({ provider: "anthropic", id: "claude-opus-5-6" });
 				expect(settings.getGlobal("modelProfile.default")).toBeUndefined();
 				expect(settings.getGlobal("task.agentModelOverrides")).toEqual({
@@ -1130,7 +1130,7 @@ describe("session-owned model profile state", () => {
 				appendChain.mockRestore();
 			}
 			expect(session.model).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-6" });
-			expect(settings.get("task.agentModelOverrides")).toMatchObject({
+			expect(session.getAgentModelOverrides()).toMatchObject({
 				critic: "anthropic/claude-sonnet-4-6",
 			});
 			const chain = session.sessionManager
@@ -1333,7 +1333,7 @@ describe("session-owned model profile state", () => {
 			expect(
 				session.setSessionModelRoleAssignments(new Map([["executor", "anthropic/claude-sonnet-4-6" as const]])),
 			).toBe(true);
-			expect(settings.get("task.agentModelOverrides").executor).toBe("anthropic/claude-sonnet-4-6");
+			expect(session.getAgentModelOverrides().executor).toBe("anthropic/claude-sonnet-4-6");
 			const applied = await controls.setRole({ role: "executor", modelId: "anthropic/claude-sonnet-4-5" });
 			expect(applied.applied).toBe(true);
 			expect(session.getAgentModelOverrides().executor).toBe("anthropic/claude-sonnet-4-5");
@@ -1360,7 +1360,7 @@ describe("session-owned model profile state", () => {
 			expect(
 				resumed.setSessionModelRoleAssignments(new Map([["executor", "anthropic/claude-sonnet-4-6" as const]])),
 			).toBe(true);
-			expect(settings.get("task.agentModelOverrides").executor).toBe("anthropic/claude-sonnet-4-6");
+			expect(resumed.getAgentModelOverrides().executor).toBe("anthropic/claude-sonnet-4-6");
 			await resumed.setSessionAgentModelSelection("executor", resolveModel("claude-sonnet-4-5"));
 			expect(resumed.hasSessionAgentModelOverride("executor")).toBe(true);
 			// Clearing removes the override, appends state, then resets Settings to the preset role.
@@ -1620,7 +1620,7 @@ describe("session-owned model profile state", () => {
 			const beforeThinking = reopened.thinkingLevel;
 			await reopened.setSessionModelRoleAssignments(new Map([["critic", ["anthropic/claude-sonnet-4-6:max"]]]));
 			await reopened.setSessionModelRoleAssignments(new Map([["default", ["anthropic/claude-opus-5-6:high"]]]));
-			expect(settings.get("task.agentModelOverrides").critic).toBe("anthropic/claude-sonnet-4-6:max");
+			expect(settings.get("task.agentModelOverrides").critic).not.toBe("anthropic/claude-sonnet-4-6:max");
 			expect(reopened.getAgentModelOverrides().critic).toBe("anthropic/claude-sonnet-4-6:max");
 			expect(reopened.model).toEqual(beforeModel);
 			expect(reopened.thinkingLevel).toBe(beforeThinking);
@@ -1638,7 +1638,7 @@ describe("session-owned model profile state", () => {
 				expect(await switched.switchSession(file!)).toBe(true);
 				expect(switched.getActiveModelProfile()).toBe("session-a");
 				expect(switched.getAgentModelOverrides().critic).toBe("anthropic/claude-sonnet-4-6:max");
-				expect(switchSettings.get("modelRoles").default).toContain("anthropic/claude-opus-5-6:high");
+				expect(switchSettings.get("modelRoles")?.default).toBeUndefined();
 				expect(switched.thinkingLevel).toBe(ThinkingLevel.High);
 				expect(switchSettings.getGlobal("task.agentModelOverrides")).toEqual({
 					critic: "anthropic/claude-sonnet-4-6",
@@ -1942,7 +1942,7 @@ describe("session-owned model profile state", () => {
 				{ persistDefault: false },
 			);
 			session.setSessionModelRoleAssignments(new Map([["executor", "anthropic/claude-sonnet-4-6" as const]]));
-			expect(settings.get("task.agentModelOverrides")).toMatchObject({ executor: "anthropic/claude-sonnet-4-6" });
+			expect(session.getAgentModelOverrides()).toMatchObject({ executor: "anthropic/claude-sonnet-4-6" });
 			await saveFile(session);
 			expect(await session.newSession()).toBe(true);
 			expect(session.getActiveModelProfile()).toBeUndefined();
@@ -1995,11 +1995,11 @@ describe("session-owned model profile state", () => {
 				{ persistDefault: false },
 			);
 			session.setSessionModelRoleAssignments(new Map([["default", null]]));
-			expect(settings.get("modelRoles").default).toEqual([]);
+			expect(session.getSessionModelProfileState()?.roleOverrides.modelRoles.default).toBeNull();
 			const file = await saveFile(session);
 			resumed = await cold(resumedSettings, file);
 			expect(resumed.getActiveModelProfile()).toBe("session-a");
-			expect(resumedSettings.get("modelRoles").default).toEqual([]);
+			expect(resumed.getSessionModelProfileState()?.roleOverrides.modelRoles.default).toBeNull();
 			await resumed.setModel(resolveModel("claude-sonnet-4-6"), "default", {
 				cause: "user-selection",
 				selector: "anthropic/claude-sonnet-4-6",
@@ -2010,7 +2010,8 @@ describe("session-owned model profile state", () => {
 			resumed = undefined;
 			later = await cold(laterSettings, file);
 			expect(later.model).toMatchObject({ id: "claude-sonnet-4-6" });
-			expect(JSON.stringify(laterSettings.get("modelRoles").default)).toContain("claude-sonnet-4-6");
+			expect(later.getSessionDefaultModelSelector()).toContain("claude-sonnet-4-6");
+			expect(laterSettings.get("modelRoles")?.default).toBeUndefined();
 		} finally {
 			await later?.dispose();
 			await resumed?.dispose();
@@ -2186,7 +2187,7 @@ describe("session-owned model profile state", () => {
 				expect(
 					session.setSessionModelRoleAssignments(new Map([["critic", "anthropic/claude-sonnet-4-6:max"]])),
 				).toBe(true);
-				expect(settings.get("task.agentModelOverrides").critic).toBe("anthropic/claude-sonnet-4-6:max");
+				expect(session.getAgentModelOverrides().critic).toBe("anthropic/claude-sonnet-4-6:max");
 				expect(session.getSessionModelProfileState()?.roleOverrides.agentModelOverrides.critic).toBe(
 					"anthropic/claude-sonnet-4-6:max",
 				);
@@ -2977,6 +2978,252 @@ describe("session-owned model profile state", () => {
 		} finally {
 			await resumed?.dispose();
 			await settings.close();
+		}
+	});
+
+	it("retires stale session-scoped state after a committed global activation with interrupted publication", async () => {
+		const saved = await createSavedSession("session-a");
+		const settings = isolatedSettings();
+		let resumed: AgentSession | undefined;
+		let recovered: AgentSession | undefined;
+		try {
+			resumed = await cold(settings, saved.file);
+			expect(resumed.getActiveModelProfile()).toBe("session-a");
+			expect(resumed.wasSessionProfileRestored()).toBe(true);
+			const appendChain = vi
+				.spyOn(resumed.sessionManager, "appendConfiguredModelChain")
+				.mockImplementation(() => {});
+			const appendState = vi
+				.spyOn(resumed.sessionManager, "appendSessionModelProfileState")
+				.mockImplementation(() => {});
+			try {
+				await resumed.setDefaultModelProfileForControl("session-b", { persistDefault: true });
+			} finally {
+				appendChain.mockRestore();
+				appendState.mockRestore();
+			}
+			expect(settings.getGlobal("modelProfile.default")).toBe("session-b");
+			await resumed.dispose();
+			resumed = undefined;
+			recovered = await cold(settings, saved.file);
+			expect(recovered.getActiveModelProfile()).toBe("session-b");
+			expect(recovered.model).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-6" });
+			expect(recovered.getAgentModelOverrides()).toMatchObject({
+				executor: "anthropic/claude-sonnet-4-5",
+				planner: "anthropic/claude-opus-5-6",
+				critic: "anthropic/claude-opus-5-6",
+			});
+		} finally {
+			await recovered?.dispose();
+			await resumed?.dispose();
+			await saved.session.dispose();
+			await saved.settings.close();
+			await settings.close();
+		}
+	});
+
+	it("resolves the current global profile roles for an embedded global-owned saved chain", async () => {
+		const sessionDir = path.join(tempDir.path(), "embedded-global-role-sessions");
+		const manager = SessionManager.create(tempDir.path(), sessionDir);
+		manager.appendConfiguredModelChain({
+			role: "default",
+			entries: ["anthropic/claude-sonnet-4-5"],
+			origin: "profile-activation",
+			identity: "session-a",
+			explicitHead: true,
+			cleared: false,
+			sessionModelProfileState: {
+				version: 1,
+				preset: "session-a",
+				sessionScoped: false,
+				presetRoles: {
+					defaultSelector: "anthropic/claude-sonnet-4-5",
+					modelRoles: {},
+					agentModelOverrides: {
+						executor: "anthropic/claude-opus-5-6",
+						architect: "anthropic/claude-opus-5-6",
+						planner: "anthropic/claude-sonnet-4-6",
+						critic: "anthropic/claude-sonnet-4-5",
+					},
+				},
+				roleOverrides: { modelRoles: {}, agentModelOverrides: {} },
+			},
+		});
+		await manager.ensureOnDisk();
+		await manager.flush();
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("Expected embedded global profile transcript");
+		await manager.close();
+
+		await Bun.write(
+			path.join(tempDir.path(), "config.yml"),
+			YAML.stringify({ modelProfile: { default: "session-b" }, compaction: { enabled: false } }),
+		);
+		const embedded = await createEmbeddedAgentSession({
+			cwd: tempDir.path(),
+			agentDir: tempDir.path(),
+			authStorage,
+			storage: { directory: sessionDir, file },
+			systemPrompt: ["Test"],
+			trustedPromptOnly: true,
+			disableExtensionDiscovery: true,
+			enableMCP: false,
+			enableLsp: false,
+			slashCommands: [],
+			toolNames: [],
+			skipPythonPreflight: true,
+		});
+		try {
+			expect(embedded.session.model).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-5" });
+			expect(embedded.session.getActiveModelProfile()).toBe("session-b");
+			expect(embedded.session.getAgentModelOverrides()).toMatchObject({
+				executor: "anthropic/claude-sonnet-4-5",
+				planner: "anthropic/claude-opus-5-6",
+				critic: "anthropic/claude-opus-5-6",
+			});
+		} finally {
+			await embedded.session.dispose();
+			await embedded.releaseResources();
+		}
+
+		const clearedDir = path.join(tempDir.path(), "embedded-cleared-global-role-sessions");
+		const clearedManager = SessionManager.create(tempDir.path(), clearedDir);
+		clearedManager.appendConfiguredModelChain({
+			role: "default",
+			entries: ["anthropic/claude-sonnet-4-5"],
+			origin: "profile-activation",
+			identity: "session-a",
+			explicitHead: true,
+			cleared: false,
+			sessionModelProfileState: {
+				version: 1,
+				preset: "session-a",
+				sessionScoped: false,
+				roleOverrides: { modelRoles: {}, agentModelOverrides: {} },
+			},
+		});
+		await clearedManager.ensureOnDisk();
+		await clearedManager.flush();
+		const clearedFile = clearedManager.getSessionFile();
+		if (!clearedFile) throw new Error("Expected embedded cleared global profile transcript");
+		await clearedManager.close();
+
+		await Bun.write(path.join(tempDir.path(), "config.yml"), YAML.stringify({ compaction: { enabled: false } }));
+		const cleared = await createEmbeddedAgentSession({
+			cwd: tempDir.path(),
+			agentDir: tempDir.path(),
+			authStorage,
+			storage: { directory: clearedDir, file: clearedFile },
+			systemPrompt: ["Test"],
+			trustedPromptOnly: true,
+			disableExtensionDiscovery: true,
+			enableMCP: false,
+			enableLsp: false,
+			slashCommands: [],
+			toolNames: [],
+			skipPythonPreflight: true,
+		});
+		try {
+			expect(cleared.session.model).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-5" });
+			expect(cleared.session.getActiveModelProfile()).toBeUndefined();
+			expect(cleared.session.getAgentModelOverrides().executor).toBeUndefined();
+			expect(cleared.session.resolveRoleModel("executor")).toBeUndefined();
+		} finally {
+			await cleared.session.dispose();
+			await cleared.releaseResources();
+		}
+	});
+
+	it("keeps live session-scoped role edits out of Settings shared by sibling sessions", async () => {
+		const profileName = "default-only-shared-live";
+		const modelsFile = path.join(tempDir.path(), "models-default-only-live.yml");
+		await Bun.write(
+			modelsFile,
+			YAML.stringify({
+				profiles: {
+					[profileName]: {
+						required_providers: ["anthropic"],
+						model_mapping: { default: "anthropic/claude-sonnet-4-5" },
+					},
+				},
+			}),
+		);
+		const registry = new ModelRegistry(authStorage, modelsFile);
+		const sessionDir = path.join(tempDir.path(), "shared-settings-live-sessions");
+		const savedManager = SessionManager.create(tempDir.path(), sessionDir);
+		savedManager.appendSessionModelProfileState({
+			version: 1,
+			preset: profileName,
+			sessionScoped: true,
+			presetRoles: { defaultSelector: "anthropic/claude-sonnet-4-5", modelRoles: {}, agentModelOverrides: {} },
+			roleOverrides: { modelRoles: {}, agentModelOverrides: {} },
+		});
+		savedManager.appendConfiguredModelChain({
+			role: "default",
+			entries: ["anthropic/claude-sonnet-4-5"],
+			origin: "profile-activation",
+			identity: profileName,
+			explicitHead: true,
+		});
+		await savedManager.ensureOnDisk();
+		await savedManager.flush();
+		const sessionFile = savedManager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected saved live-edit session file");
+		await savedManager.close();
+
+		const sharedSettings = isolatedSettings();
+		sharedSettings.set("task.agentModelOverrides", { critic: "anthropic/claude-sonnet-4-6" });
+		const baseOptions = {
+			cwd: tempDir.path(),
+			agentDir: tempDir.path(),
+			authStorage,
+			modelRegistry: registry,
+			settings: sharedSettings,
+			agentRegistry: new AgentRegistry(),
+			disableExtensionDiscovery: true,
+			extensions: [],
+			skills: [],
+			rules: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			enableMCP: false,
+			enableLsp: false,
+			toolNames: [],
+			skipPythonPreflight: true,
+			deferOptionalModelRefresh: true,
+		};
+		const sibling = (
+			await createAgentSession({
+				...baseOptions,
+				sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
+				agentId: `shared-live-sibling-${crypto.randomUUID()}`,
+			})
+		).session;
+		let resumed: AgentSession | undefined;
+		try {
+			const manager = await SessionManager.open(sessionFile);
+			const created = await createAgentSession({
+				...baseOptions,
+				sessionManager: manager,
+				agentId: `shared-live-resume-${crypto.randomUUID()}`,
+			});
+			resumed = created.session;
+			expect(resumed.getActiveModelProfile()).toBe(profileName);
+			const edited = "anthropic/claude-opus-5-6";
+			expect(resumed.setSessionModelRoleAssignments(new Map([["executor", edited as const]]))).toBe(true);
+			expect(resumed.getAgentModelOverrides().executor).toBe(edited);
+			expect(resumed.resolveRoleModel("executor")).toMatchObject({ provider: "anthropic", id: "claude-opus-5-6" });
+			expect(sharedSettings.get("task.agentModelOverrides").executor).toBeUndefined();
+			expect(sibling.getAgentModelOverrides().executor).toBeUndefined();
+			expect(sibling.resolveRoleModel("executor")).toBeUndefined();
+			expect(sharedSettings.getGlobal("task.agentModelOverrides")).toEqual({
+				critic: "anthropic/claude-sonnet-4-6",
+			});
+		} finally {
+			await resumed?.dispose();
+			await sibling.dispose();
+			await sharedSettings.close();
 		}
 	});
 });
