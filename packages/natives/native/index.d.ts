@@ -1181,12 +1181,14 @@ export declare function copyToClipboard(text: string): void
 
 /**
  * Create an exclusive owner-only `.lock` file relative to the pinned parent
- * directory, durably write `data` through the creation handle before it
- * closes, and return `"exists"` for an existing entry or `"dev:ino"` for the
- * newly created file.
+ * directory. The complete record is written and synced through an owner-only
+ * private staging handle, then published at the `.lock` name with atomic
+ * no-replace semantics. Return `"exists"` for an existing entry or
+ * `"dev:ino"` for the newly published file.
  *
- * The initial lease record must contain 1..=4096 bytes. Never unlink an
- * uncertain write by name: a successor may already occupy that name.
+ * The initial lease record must contain 1..=4096 bytes. A failed record write
+ * removes only the verified private staging inode, never an existing or
+ * replacement `.lock` entry.
  */
 export declare function createPinnedLockFile(path: string, parentDev: string, parentIno: string, data: Uint8Array): string
 
