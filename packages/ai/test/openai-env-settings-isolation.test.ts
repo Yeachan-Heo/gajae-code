@@ -1,6 +1,8 @@
 import { describe, expect, it } from "bun:test";
+import { AzureOpenAI, default as OpenAI } from "openai";
 import { streamAzureOpenAIResponses } from "../src/providers/azure-openai-responses";
 import { streamOpenAICompletions } from "../src/providers/openai-completions";
+import { createAzureOpenAIProviderClient, createOpenAIProviderClient } from "../src/providers/openai-provider-client";
 import { streamOpenAIResponses } from "../src/providers/openai-responses";
 import type { Context, Model } from "../src/types";
 import { createBaseModel, createSseResponse } from "./openai-tool-choice-test-helpers";
@@ -201,6 +203,43 @@ describe("OpenAI account env settings isolation", () => {
 			expect(headers.get("authorization")).toBe("Bearer provider-key");
 		} finally {
 			restore();
+		}
+	});
+
+	it("constructs non-OpenAI completions and Azure clients without a global process", async () => {
+		const descriptor = Object.getOwnPropertyDescriptor(globalThis, "process");
+		Object.defineProperty(globalThis, "process", { value: undefined, configurable: true, writable: true });
+		try {
+			const captured: Headers[] = [];
+			const completions = await streamOpenAICompletions(nonOpenAIModel("openai-completions"), SIMPLE_CONTEXT, {
+				apiKey: "provider-key",
+				fetch: capturingFetch(captured, COMPLETIONS_EVENTS),
+			}).result();
+
+			expect(completions.stopReason).toBe("stop");
+			expect(captured).toHaveLength(1);
+			expect(captured[0]!.get("openai-organization")).toBeNull();
+			expect(captured[0]!.get("authorization")).toBe("Bearer provider-key");
+
+			const compatibleClient = createOpenAIProviderClient("compatible", {
+				apiKey: "provider-key",
+				baseURL: "https://example.test/v1",
+			});
+			expect(compatibleClient).toBeInstanceOf(OpenAI);
+			expect(compatibleClient.organization).toBeNull();
+			expect(compatibleClient.project).toBeNull();
+
+			const azureClient = createAzureOpenAIProviderClient({
+				apiKey: "provider-key",
+				endpoint: "https://example.openai.azure.com",
+				apiVersion: "2024-02-01",
+				deployment: "deploy",
+			});
+			expect(azureClient).toBeInstanceOf(AzureOpenAI);
+			expect(azureClient.organization).toBeNull();
+			expect(azureClient.project).toBeNull();
+		} finally {
+			if (descriptor) Object.defineProperty(globalThis, "process", descriptor);
 		}
 	});
 });

@@ -15,14 +15,18 @@ import type { AzureClientOptions } from "openai/azure";
 const OPENAI_ACCOUNT_ENV_VARS = ["OPENAI_ORG_ID", "OPENAI_PROJECT_ID", "OPENAI_CUSTOM_HEADERS"] as const;
 
 function withoutOpenAIAccountEnv<T>(create: () => T): T {
-	const previous = OPENAI_ACCOUNT_ENV_VARS.map(name => [name, process.env[name]] as const);
+	// Supported browser runtimes may not provide a global `process`; only mask
+	// when an environment object exists. Explicit null overrides still apply.
+	const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
+	if (!env || typeof env !== "object") return create();
+	const previous = OPENAI_ACCOUNT_ENV_VARS.map(name => [name, env[name]] as const);
 	try {
-		for (const name of OPENAI_ACCOUNT_ENV_VARS) delete process.env[name];
+		for (const name of OPENAI_ACCOUNT_ENV_VARS) delete env[name];
 		return create();
 	} finally {
 		for (const [name, value] of previous) {
-			if (value === undefined) delete process.env[name];
-			else process.env[name] = value;
+			if (value === undefined) delete env[name];
+			else env[name] = value;
 		}
 	}
 }
