@@ -378,8 +378,10 @@ export async function generateFileMentionMessages(
 		audioBudget?: VideoMediaBudget;
 		/** Gate signal propagated to audio probing and preparation. */
 		signal?: AbortSignal;
+		/** Why the active model/request cannot receive video frames. */
+		videoUnavailableReason?: string;
 	},
-	supportsVideoRead = false,
+	supportsVideoFrames = false,
 ): Promise<AgentMessage[]> {
 	if (filePaths.length === 0) return [];
 
@@ -449,7 +451,8 @@ export async function generateFileMentionMessages(
 		const audioMimeLabel = extensionAudioMime ?? (audioOnlyWebm ? "audio/webm" : undefined);
 		const isAudioMention = audioMimeLabel !== undefined;
 		const isVideoMention = !isAudioMention && videoMimeType(canonicalPath) !== undefined;
-		const mediaReattach = exact && ((supportsVideoRead && isVideoMention) || (supportsAudioInput && isAudioMention));
+		const mediaReattach =
+			exact && ((supportsVideoFrames && isVideoMention) || (supportsAudioInput && isAudioMention));
 		// Duplicate suppression, keyed by absolute path: same path shown earlier this
 		// batch or recently in the conversation → compact note, no re-read (the path
 		// stays referenced so the model can re-fetch via the read tool).
@@ -506,7 +509,7 @@ export async function generateFileMentionMessages(
 			const videoMime = videoMimeType(canonicalPath);
 			if (videoMime) {
 				const sizeNote = formatBytes(stat.size);
-				if (supportsVideoRead && exact) {
+				if (supportsVideoFrames && exact) {
 					const video = await createVideoReference(canonicalPath);
 					if (video && video.sourcePath === canonicalPath) {
 						files.push({
@@ -521,7 +524,7 @@ export async function generateFileMentionMessages(
 				// Never read a video container as text, even when native video input is unavailable.
 				files.push({
 					path: resolvedPath,
-					content: `(video not attached: native video input is unavailable for this request; ${resolvedPath}, ${videoMime}, ${sizeNote})`,
+					content: `(video not attached: ${options?.videoUnavailableReason ?? "this model cannot view video frames"}; ${resolvedPath}, ${videoMime}, ${sizeNote})`,
 					byteSize: stat.size,
 				});
 				continue;

@@ -1651,6 +1651,13 @@ export interface Model<TApi extends Api = any> {
 	 * provider/id heuristics.
 	 */
 	output?: ("text" | "image")[];
+	/**
+	 * Per-model tool-calling capability when discovery explicitly advertises it.
+	 * Absent defers to the provider contract; `false` rejects routes that depend on a
+	 * local follow-up tool call, and `true` records verified tool support (e.g. Ollama's
+	 * `/api/show` `tools` capability).
+	 */
+	supportsTools?: boolean;
 	cost: ModelCost;
 	/** Optional long-context rates selected from the request's total input-token count. */
 	longContextPricing?: LongContextPricing;

@@ -1957,6 +1957,7 @@ interface CustomModelsResult {
 type OllamaDiscoveredModelMetadata = {
 	reasoning: boolean;
 	input: ("text" | "image")[];
+	supportsTools: boolean;
 	contextWindow?: number;
 };
 
@@ -8473,6 +8474,7 @@ export class ModelRegistry {
 				return {
 					reasoning: normalized.has("thinking"),
 					input: supportsVision ? ["text", "image"] : ["text"],
+					supportsTools: normalized.has("tools"),
 					contextWindow,
 				};
 			}
@@ -8480,6 +8482,7 @@ export class ModelRegistry {
 				return {
 					reasoning: false,
 					input: ["text"],
+					supportsTools: false,
 					contextWindow,
 				};
 			}
@@ -8487,6 +8490,7 @@ export class ModelRegistry {
 			return {
 				reasoning: capabilities.thinking === true,
 				input: supportsVision ? ["text", "image"] : ["text"],
+				supportsTools: capabilities.tools === true,
 				contextWindow,
 			};
 		} catch {
@@ -8546,6 +8550,7 @@ export class ModelRegistry {
 				baseUrl: `${endpoint}/v1`,
 				reasoning: metadata?.reasoning ?? false,
 				input: metadata?.input ?? ["text"],
+				supportsTools: metadata?.supportsTools ?? false,
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 				contextWindow: metadata?.contextWindow ?? 128000,
 				maxTokens: Math.min(metadata?.contextWindow ?? Number.POSITIVE_INFINITY, 8192),
