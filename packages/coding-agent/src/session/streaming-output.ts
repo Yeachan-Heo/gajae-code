@@ -86,6 +86,7 @@ const CHUNK_FLUSH_CHARS = 64 * 1024;
 interface OutputRedactionScope {
 	plainSecrets: readonly string[];
 	redact?: (text: string) => string;
+	secretsLoadFailed?: boolean;
 }
 
 const outputRedactionScope = new AsyncLocalStorage<OutputRedactionScope>();
@@ -95,13 +96,19 @@ export function runWithOutputRedaction<T>(
 	plainSecrets: readonly string[],
 	fn: () => T,
 	redact?: (text: string) => string,
+	secretsLoadFailed = false,
 ): T {
-	return outputRedactionScope.run({ plainSecrets, redact }, fn);
+	return outputRedactionScope.run({ plainSecrets, redact, secretsLoadFailed }, fn);
 }
 
 /** Get the active redactor from AsyncLocalStorage, if any is set. */
 export function activeOutputRedactor(): ((text: string) => string) | undefined {
 	return outputRedactionScope.getStore()?.redact;
+}
+
+/** True when secrets are enabled in this tool call but loading/redaction failed. */
+export function activeOutputRedactionFailed(): boolean {
+	return outputRedactionScope.getStore()?.secretsLoadFailed === true;
 }
 
 /** Get the active plain secrets from AsyncLocalStorage, if any are set. */

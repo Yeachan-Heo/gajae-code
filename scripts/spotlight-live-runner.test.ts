@@ -2,7 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { spotlightArmYaml, spotlightEnabledYaml } from "./spotlight-live-runner";
+import { extractSessionRecords } from "./export-spotlight-records";
+import { buildMarkdown, proofValidation, spotlightArmYaml, spotlightEnabledYaml } from "./spotlight-live-runner";
 
 const RUNNER = path.join(import.meta.dir, "spotlight-live-runner.ts");
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
@@ -354,6 +355,114 @@ describe("Spotlight live runner fake-server harness", () => {
 		expect(refusedEnv.exitCode).toBe(2);
 		expect(refusedEnv.stderr).toContain(`${missingEnvName} is not set`);
 	}, 30_000);
+
+	test("exports session cost from assistant usage.cost.total and marks partial cost unavailable", () => {
+		const assistant = (costTotal: unknown) =>
+			JSON.stringify({
+				type: "message",
+				message: {
+					role: "assistant",
+					usage: costTotal === undefined ? { input: 10, output: 2 } : { input: 10, output: 2, cost: { total: costTotal } },
+					content: [],
+				},
+			});
+		const tool = JSON.stringify({
+			type: "message",
+			message: {
+				role: "toolResult",
+				toolName: "search",
+				details: { meta: { spotlight: { enabled: false, outcome: "skipped", reason: "disabled", stage: "disabled", tokensBefore: 12, tokensAfter: 12 } } },
+			},
+		});
+		const complete = extractSessionRecords([assistant(0.25), assistant(0.5), tool], { session: "s1" });
+		expect(complete.costAvailable).toBe(true);
+		expect(complete.actualCostUsd).toBe(0.75);
+		expect(complete.records[0]).toMatchObject({ stage: "disabled", reason: "disabled", tokensBefore: 12, tokensAfter: 12 });
+		expect(complete.records[0]?.actualCostUsd).toBe(0.75);
+		const partial = extractSessionRecords([assistant(0.25), assistant(undefined), tool], { session: "s2" });
+		expect(partial.costAvailable).toBe(false);
+		expect(partial.actualCostUsd).toBeNull();
+	});
+
+	test("ON-only full runs do not report a false live-pass gate and strict on-decision proof requires the switch", () => {
+		const runs = [];
+		for (let scenarioId = 1; scenarioId <= 12; scenarioId++) {
+			for (let runIndex = 0; runIndex < 3; runIndex++) {
+				runs.push({
+					scenarioId,
+					scenarioSlug: `scenario-${scenarioId}`,
+					arm: "on" as const,
+					runIndex,
+					orderIndex: scenarioId * 3 + runIndex,
+					passed: true,
+					metrics: {
+						uncachedInputTokens: 100,
+						cachedInputTokens: 0,
+						cacheWriteInputTokens: 0,
+						totalInputTokens: 100,
+						outputTokens: 10,
+						toolCalls: 1,
+						reopenedResults: 0,
+						reopenCalls: 0,
+						wallMs: 5,
+					},
+					checks: [],
+				});
+			}
+		}
+		const md = buildMarkdown({
+			version: 1,
+			headSha: "a".repeat(40),
+			sourceDirty: false,
+			model: "fake/test-model",
+			platform: process.platform,
+			arch: process.arch,
+			osRelease: os.release(),
+			smoke: false,
+			scenarioIds: Array.from({ length: 12 }, (_, i) => i + 1),
+			runsPerArm: 3,
+			arms: ["on"],
+			createdAt: "",
+			updatedAt: "",
+			runs,
+			invalidAttempts: [],
+		} as unknown as Parameters<typeof buildMarkdown>[0]);
+		expect(md).toContain(
+			"| Live passes with Spotlight on are at least as many as with it off, and no task goes from passing all 3 runs to failing 2 or more | not measured |",
+		);
+		const usage = {
+			uncachedInputTokens: 0,
+			cachedInputTokens: 0,
+			cacheWriteInputTokens: 0,
+			outputTokens: 0,
+			totalTokens: 0,
+		};
+		const baseAnalysis = {
+			lines: [],
+			usage,
+			toolCalls: 0,
+			finalAnswer: "",
+			providerErrors: [],
+			toolSpotlight: [],
+			reopenedResults: 0,
+			reopenCalls: 0,
+		};
+		const decisionState = {
+			enabled: true,
+			scorer: "bm25",
+			urlConfigured: false,
+			previewEnabled: true,
+			lossyPreviewEnabled: false,
+			guardsEnabled: true,
+			exhaustiveEnabled: true,
+		};
+		expect(
+			proofValidation({ ...baseAnalysis, spotlightStates: [{ ...decisionState, decisionFallbackEnabled: false }] }, "on-decision"),
+		).toEqual({ ok: false, reason: "decision-switch-mismatch" });
+		expect(
+			proofValidation({ ...baseAnalysis, spotlightStates: [{ ...decisionState, decisionFallbackEnabled: true }] }, "on-decision"),
+		).toEqual({ ok: true });
+	});
 
 	test("spotlight YAML edit changes only spotlight.enabled and preserves other settings", () => {
 		const original = "# keep\nmodel: openai/gpt\nspotlight:\n  url: http://127.0.0.1:9/score\n  enabled: false\ntheme: dark\n";

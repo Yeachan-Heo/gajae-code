@@ -113,8 +113,8 @@ export function extractSessionRecords(
 	const readCalls: ToolCallInfo[] = [];
 	const pendingRecords: PendingRecord[] = [];
 	let mainModelRequests = 0;
+	let costedAssistantMessages = 0;
 	let costTotal = 0;
-	let costAvailable = false;
 	let entryIndex = 0;
 
 	for (const raw of lines) {
@@ -132,11 +132,12 @@ export function extractSessionRecords(
 		const role = message.role;
 		if (role === "assistant") {
 			mainModelRequests++;
-			const cost = isRecord(message.cost) ? message.cost : undefined;
+			const usage = isRecord(message.usage) ? message.usage : undefined;
+			const cost = isRecord(usage?.cost) ? usage.cost : undefined;
 			const total = finiteOrNull(cost?.total);
 			if (total !== null) {
 				costTotal += total;
-				costAvailable = true;
+				costedAssistantMessages++;
 			}
 			const content = Array.isArray(message.content) ? message.content : [];
 			for (const block of content) {
@@ -211,6 +212,7 @@ export function extractSessionRecords(
 	}
 
 	let decisionModelRequests = 0;
+	const costAvailable = mainModelRequests > 0 && costedAssistantMessages === mainModelRequests;
 	const records: ExportRecord[] = [];
 	for (const pending of pendingRecords) {
 		let followUpReads = 0;

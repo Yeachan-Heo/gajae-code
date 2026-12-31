@@ -20,6 +20,8 @@ import { Settings } from "../packages/coding-agent/src/config/settings";
 import { SessionManager, createReadonlySessionManager } from "../packages/coding-agent/src/session/session-manager";
 import { OutputSink } from "../packages/coding-agent/src/session/streaming-output";
 import { Bm25SpotlightScorer } from "../packages/coding-agent/src/spotlight/bm25";
+import { buildExhaustiveProjection } from "../packages/coding-agent/src/spotlight/exhaustive";
+import { buildExactLogPreview, buildLossyLogPreview } from "../packages/coding-agent/src/spotlight/log-preview";
 import { shapeSpotlightResult } from "../packages/coding-agent/src/spotlight/shape";
 import type { SpotlightCallContext } from "../packages/coding-agent/src/spotlight/types";
 import {
@@ -318,22 +320,76 @@ function printTable(label: string, results: readonly ScenarioResult[]): void {
 	}
 	console.log("");
 	for (const scenario of results) {
-		const termsArm = scenario.arms.find(arm => arm.arm === "search-terms")!;
-		if (termsArm.relevantKept < termsArm.relevantKeptToday) {
-			console.log(
-				`RELEVANT DROP scenario ${scenario.scenario.id} (${scenario.scenario.slug}): kept ${termsArm.relevantKept}/${termsArm.relevantTotal}, today ${termsArm.relevantKeptToday}/${termsArm.relevantTotal}`,
-			);
-		}
-		if (termsArm.errorLinesLost > 0) {
-			console.log(
-				`ERROR LINE LOST scenario ${scenario.scenario.id} (${scenario.scenario.slug}): ${termsArm.errorLinesLost} line(s) kept today were not kept`,
-			);
+		for (const arm of scenario.arms) {
+			if (arm.relevantKept < arm.relevantKeptToday) {
+				console.log(
+					`RELEVANT DROP scenario ${scenario.scenario.id} (${scenario.scenario.slug}) arm=${arm.arm}: kept ${arm.relevantKept}/${arm.relevantTotal}, today ${arm.relevantKeptToday}/${arm.relevantTotal}`,
+				);
+			}
+			if (arm.errorLinesLost > 0) {
+				console.log(
+					`ERROR LINE LOST scenario ${scenario.scenario.id} (${scenario.scenario.slug}) arm=${arm.arm}: ${arm.errorLinesLost} line(s) kept today were not kept`,
+				);
+			}
 		}
 	}
 	console.log("");
 	console.log(`${label} ${summarize(results, "intent-only")}`);
 	console.log(`${label} ${summarize(results, "search-terms")}`);
 	console.log("");
+}
+
+async function verifyHeldOutNewStages(
+	heldOut: readonly Scenario[],
+): Promise<{ exhaustivePassed: number; exhaustiveTotal: number; previewFailures: string[] }> {
+	let exhaustivePassed = 0;
+	let exhaustiveTotal = 0;
+	const previewFailures: string[] = [];
+	for (const scenario of heldOut) {
+		const outputLines = replayOutputLines(scenario);
+		const source = sourceTextForOutput(scenario.replay.toolKind, outputLines);
+		const matchMode = scenario.replay.toolKind === "search" || scenario.replay.toolKind === "ast_grep" ? "formatted-search" : "all-lines";
+		const raw = source.split("\n");
+		if (raw[0] === "<untrusted-content>" && raw[raw.length - 1] === "</untrusted-content>" && source.endsWith("\n")) raw.pop();
+		const fenced = raw[0] === "<untrusted-content>" && raw[raw.length - 1] === "</untrusted-content>";
+		const inner = fenced ? raw.slice(1, -1) : raw;
+		const expected =
+			matchMode === "formatted-search"
+				? inner.filter(line => /^\*\d+\|/.test(line))
+				: inner.filter(line => line.trim().length > 0);
+		let saved: string | undefined;
+		const built = await buildExhaustiveProjection({
+			sourceText: source,
+			matchMode,
+			saveArtifact: async original => {
+				saved = original;
+				return "heldout-exhaustive";
+			},
+		});
+		exhaustiveTotal++;
+		const artifactMarker = "artifact:" + "//heldout-exhaustive";
+		const ok =
+			built.ok &&
+			built.projection.matchedLines === expected.length &&
+			(built.projection.completeInOutput
+				? expected.every(line => built.projection.text.includes(line))
+				: saved === source && built.projection.text.includes(artifactMarker));
+		if (ok) exhaustivePassed++;
+		else previewFailures.push(`exhaustive ${scenario.slug}`);
+		if (scenario.replay.toolKind === "bash" && scenario.slug.includes("log")) {
+			const rawSource = outputLines.join("\n") + "\n";
+			const bytes = Buffer.from(rawSource, "utf-8");
+			const baselineBytes = bytes.byteLength;
+			const exact = buildExactLogPreview(bytes, { baselineBytes });
+			const lossy = buildLossyLogPreview(bytes, { baselineBytes, readPath: `${scenario.slug}.log` });
+			console.log(
+				`HELD-OUT PREVIEW ${scenario.slug}: exact=${exact.ok ? "ok" : exact.reason} lossy=${lossy.ok ? "ok" : lossy.reason}`,
+			);
+			if (!exact.ok && !lossy.ok) previewFailures.push(`preview ${scenario.slug}`);
+		}
+	}
+	console.log(`HELD-OUT EXHAUSTIVE/VERIFIED: ${exhaustivePassed}/${exhaustiveTotal}`);
+	return { exhaustivePassed, exhaustiveTotal, previewFailures };
 }
 
 async function main(): Promise<void> {
@@ -348,6 +404,10 @@ async function main(): Promise<void> {
 
 	printTable("fixed", fixedResults);
 	printTable("held-out", heldOutResults);
+	const newStageChecks = await verifyHeldOutNewStages(heldOut);
+	if (newStageChecks.previewFailures.length > 0) {
+		console.log(`HELD-OUT NEW-STAGE ISSUES: ${newStageChecks.previewFailures.join(", ")}`);
+	}
 	const fixedOneToEleven = fixedResults.filter(result => result.scenario.id <= 11);
 	console.log(`fixed 1-11 ${summarize(fixedOneToEleven, "intent-only")}`);
 	console.log(`fixed 1-11 ${summarize(fixedOneToEleven, "search-terms")}`);

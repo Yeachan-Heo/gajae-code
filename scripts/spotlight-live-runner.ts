@@ -924,7 +924,7 @@ function classifyProviderFailure(text: string): string {
 	return "provider-error";
 }
 
-function proofValidation(
+export function proofValidation(
 	analysis: SessionAnalysis,
 	arm: Arm,
 ): { ok: true } | { ok: false; reason: string } {
@@ -937,20 +937,20 @@ function proofValidation(
 			if (state.enabled !== true) return { ok: false, reason: "spotlight-disabled-in-on-run" };
 			if (state.scorer !== "bm25") return { ok: false, reason: "scorer-not-builtin-bm25" };
 			if (state.urlConfigured !== false) return { ok: false, reason: "spotlight-url-configured" };
-			if (state.previewEnabled !== undefined && state.previewEnabled !== settings.previewEnabled) {
+			if (state.previewEnabled !== settings.previewEnabled) {
 				return { ok: false, reason: "preview-switch-mismatch" };
 			}
-			if (state.lossyPreviewEnabled !== undefined && state.lossyPreviewEnabled !== settings.lossyPreviewEnabled) {
+			if (state.lossyPreviewEnabled !== settings.lossyPreviewEnabled) {
 				return { ok: false, reason: "lossy-preview-switch-mismatch" };
 			}
-			if (state.guardsEnabled !== undefined && state.guardsEnabled !== settings.guardsEnabled) {
+			if (state.guardsEnabled !== settings.guardsEnabled) {
 				return { ok: false, reason: "guards-switch-mismatch" };
 			}
-			if (state.exhaustiveEnabled !== undefined && state.exhaustiveEnabled !== settings.exhaustiveEnabled) {
+			if (state.exhaustiveEnabled !== settings.exhaustiveEnabled) {
 				return { ok: false, reason: "exhaustive-switch-mismatch" };
 			}
-			if (settings.decisionEnabled !== true && state.decisionFallbackEnabled === true) {
-				return { ok: false, reason: "decision-fallback-enabled" };
+			if (state.decisionFallbackEnabled !== settings.decisionEnabled) {
+				return { ok: false, reason: "decision-switch-mismatch" };
 			}
 		}
 	}
@@ -1275,7 +1275,7 @@ function runSort(a: CompletedRun, b: CompletedRun): number {
 	return a.scenarioId - b.scenarioId || a.orderIndex - b.orderIndex;
 }
 
-function buildMarkdown(state: ResultsState): string {
+export function buildMarkdown(state: ResultsState): string {
 	const runs = [...state.runs].sort(runSort);
 	const byTask = new Map<number, { slug: string; byArm: Map<Arm, CompletedRun[]> }>();
 	for (const run of runs) {
@@ -1350,11 +1350,12 @@ function buildMarkdown(state: ResultsState): string {
 	lines.push("| Gate item | Status | Evidence |");
 	lines.push("| --- | --- | --- |");
 	const fullRun = !state.smoke && state.runsPerArm === 3 && state.scenarioIds.length === 12;
+	const hasOffOnPair = state.arms.includes("off") && state.arms.includes("on");
 	const totalOffPasses = runs.filter(run => run.arm === "off" && run.passed).length;
 	const totalOnPasses = runs.filter(run => run.arm === "on" && run.passed).length;
 	let livePassGate: "pass" | "fail" | "not measured" = "not measured";
-	let livePassEvidence = "not measured (full 12-scenario, 3-runs/arm comparison required)";
-	if (fullRun) {
+	let livePassEvidence = "not measured (full 12-scenario, 3-runs/arm off/on comparison required)";
+	if (fullRun && hasOffOnPair) {
 		let regression = false;
 		const regressionTasks: number[] = [];
 		for (const [taskId, group] of byTask) {
@@ -1562,7 +1563,11 @@ async function main(): Promise<void> {
 		state = validateResultsState(JSON.parse(existing));
 		if (state.headSha !== headSha) throw new RunnerUsageError("--resume result file belongs to a different HEAD");
 		if (state.model !== options.model) throw new RunnerUsageError("--resume result file belongs to a different model");
-		if (state.platform !== process.platform || state.arch !== process.arch) {
+		if (
+			state.platform !== process.platform ||
+			state.arch !== process.arch ||
+			state.osRelease !== os.release()
+		) {
 			throw new RunnerUsageError("--resume result file belongs to a different OS/architecture");
 		}
 		if (state.smoke !== selected.smoke || state.runsPerArm !== runsPerArm) {

@@ -26,9 +26,11 @@ The core and opt-in fallback settings are visible under `/settings` →
 | `spotlight.guards.enabled` | `true` | Narrowed Bash status guard; `false` restores the prior blanket status-line protection for ON-only ablation. Error/failure lines stay protected either way. |
 | `spotlight.exhaustive.enabled` | `true` | Exhaustive count/list requests bypass shaping and return an exact count plus a complete list or pageable original. `false` restores normal shaping for ablation. |
 
-`spotlight.enabled`, `spotlight.url`, and all `spotlight.decision.*` keys are
+`spotlight.enabled`, `spotlight.url`, `spotlight.preview.*`, `spotlight.guards.enabled`,
+`spotlight.exhaustive.enabled`, and all `spotlight.decision.*` keys are
 global/operator-only. Project settings and runtime overrides cannot enable
-Spotlight, enable the decision fallback, or redirect scorer egress; `spotlight.url` accepts `http://` and `https://`. With no URL, Spotlight
+Spotlight, change its ablation switches, enable the decision fallback, or
+redirect scorer egress; `spotlight.url` accepts `http://` and `https://`. With no URL, Spotlight
 uses the built-in local BM25 scorer in-process with no network access. A
 loopback endpoint such as `http://127.0.0.1:PORT` is the normal HTTP setup. Any
 non-loopback URL sends tool output off this machine, so use only an endpoint you
@@ -90,8 +92,9 @@ credential store and provider/base-URL resolution, the existing outbound
 redaction callback, and the same redacted source snapshot as the HTTP scorer.
 
 Fallback input is grouped into bounded contiguous blocks (at most 64 question
-blocks, 8 lines and 1,000 characters per block, 24,000 total characters and
-6,000 input tokens) and sent in one request under the configured timeout and
+blocks, 8 lines and 1,000 characters per block, with total-character and
+input-token budgets that include the evidence and repeated per-question
+instructions, not just block bodies, and 6,000 input tokens) and sent in one request under the configured timeout and
 response-size cap. Each block payload is compact and redacted: repeated
 digit-normalized templates are sent as a count plus one redacted sample line
 per template rather than duplicating every line. The model ranks blocks (it
@@ -299,8 +302,10 @@ records from session JSONL files or directories; it is local-only.
 
 The held-out set also includes captured high-variation RFC 3164 syslog and JSONL
 application logs read through Bash. Replay reports `RELEVANT DROP` when shaping
-keeps fewer known relevant lines than today's output; those worse held-out
-outcomes are reported, not hidden.
+keeps fewer known relevant lines than today's output for either shaping arm,
+and verifies exhaustive projection and exact/lossy preview behavior over the
+held-out tool outputs and logs; those worse held-out outcomes are reported,
+not hidden.
 
 ## Synthetic fake-ranker measurements
 
@@ -349,7 +354,8 @@ change, line-numbering conflict, column cap, conflict marker, cancellation, or
 file size/mtime change during the read falls back to today's read output and
 records a local skip reason.
 
-`spotlight.preview.lossy` is a separate setting, off by default and experimental.
+Only the first plain read of a given log per ReadTool instance takes the
+preview path; later plain reads use normal read behavior. `spotlight.preview.lossy` is a separate setting, off by default and experimental.
 It keeps first/last lines, rare templates, warning/error lines with neighbours,
 and latency extremes as original lines, marks omitted ranges, and points to
 `<path>:1-<total>` and `<path>:raw` for the exact original. It is never used for
@@ -357,13 +363,17 @@ full, explicit-range, or count requests, and an exact preview is attempted first
 
 ## Exhaustive requests
 
-When the request asks for every match, an exact count, or a complete/full list,
-Spotlight skips ranking. Instead it deterministically counts non-empty matching
-output lines and returns an exact count plus either the complete compact list
-(when it fits in the 10 KiB inline budget) or the saved original as a pageable
-artifact with an exact line range for every remaining match. Every listed line
-is verified against the complete source, not merely the count banner. The
-behavior has its own `spotlight.exhaustive.enabled` switch.
+When the request asks for every match, an exact count, or a complete list,
+Spotlight skips ranking. Instead it deterministically counts matching output
+rows and returns an exact count plus either the complete compact list (when it
+fits in the 10 KiB inline budget) or the saved original as a pageable artifact
+with original physical line ranges for every match. Grouped Search and AST
+results preserve their untrusted-content fence and count only `*N|` match rows
+(headers, context rows, and notices are not counted); other tools count
+non-empty result lines. Exhaustive projection requires the normal size trigger,
+so tiny Bash outputs are never rewritten. Every listed line is verified against
+the complete source, not merely the count banner. The behavior has its own
+`spotlight.exhaustive.enabled` switch.
 
 ## Independent switches and local records
 
@@ -386,7 +396,7 @@ at least 100 tokens, the result is exactly the existing output path. The
 disabled path performs no scorer call and no output change. Local-only
 `details.meta.spotlight` records the shaped/skipped outcome, distinct skip
 reason (`disabled`, `too-small`, `no-match`, `all-protected`, `no-saving`,
-`artifact-failure`, `aborted`, `not-eligible`, `scorer-error`,
+`artifact-failure`, `aborted`, `not-eligible`, `scorer-error`, `redaction-failed`,
 `candidate-bound`, `enumerative-request`, `decision-cap`, `decision-no-match`,
 `decision-all-relevant`, `decision-failed`), effective scorer/URL-configured
 proof fields, and decision-fallback diagnostics when available; it is never

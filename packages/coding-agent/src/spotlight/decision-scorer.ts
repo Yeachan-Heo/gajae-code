@@ -214,6 +214,32 @@ export class DecisionBlockSpotlightScorer implements SpotlightScorer {
 				{ value: "irrelevant", description: "The block does not contain lines needed for the request." },
 			],
 		}));
+		const requestChars =
+			evidence.length +
+			questions.reduce(
+				(sum, question) =>
+					sum +
+					question.name.length +
+					question.instructions.length +
+					question.choices.reduce(
+						(choiceSum, choice) => choiceSum + choice.value.length + choice.description.length,
+						0,
+					),
+				0,
+			);
+		const requestTokens = estimateTextTokensHeuristic(
+			`${evidence}\n${questions.map(question => `${question.instructions}\n${question.choices.map(choice => `${choice.value}: ${choice.description}`).join("\n")}`).join("\n")}`,
+		);
+		if (requestChars > maxTotalChars || requestTokens > maxInputTokens) {
+			return fail(
+				"decision-cap",
+				base("capped", {
+					errorCode: "request_budget",
+					budgetChars: requestChars,
+					budgetTokens: requestTokens,
+				}),
+			);
+		}
 
 		const client = new DecisionClient({
 			backend,

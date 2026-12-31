@@ -41,7 +41,7 @@ import {
 	spotlightTriggerBytes,
 } from "../spotlight/config";
 import { buildExhaustiveProjection } from "../spotlight/exhaustive";
-import { isEnumerativeRequest } from "../spotlight/intent";
+import { isExhaustiveRequest } from "../spotlight/intent";
 import { countSpotlightSourceNewlines, shapeSpotlightResultDetailed } from "../spotlight/shape";
 import type { SpotlightCallContext, SpotlightDecisionMeta, SpotlightShapingMeta } from "../spotlight/types";
 import { type ConfineNetworkMode, sandboxedShellCommand } from "../tools/confine-sandbox";
@@ -1178,10 +1178,12 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			resolveSpotlightDecisionConfig(settings) !== undefined;
 		if (spotlightConfig && spotlightSource?.complete && spotlightSource.text.length > 0 && !minimized) {
 			const context = await loadSpotlightContext();
+			const exhaustiveSourceBytes = Buffer.byteLength(spotlightSource.text, "utf-8");
 			if (
 				context &&
 				spotlightConfig.exhaustiveEnabled &&
-				isEnumerativeRequest(context) &&
+				isExhaustiveRequest(context) &&
+				exhaustiveSourceBytes >= spotlightTriggerBytes(spotlightConfig, "bash") &&
 				!spotlightSecretSnapshotFailed
 			) {
 				const baselineMeta = new OutputMetaBuilder();
@@ -1191,6 +1193,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 					: summary.output;
 				const projectionResult = await buildExhaustiveProjection({
 					sourceText: spotlightSource.text,
+					matchMode: "all-lines",
 					signal: options?.signal,
 					...(options?.artifactPublisher
 						? {
@@ -1212,13 +1215,15 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				});
 				if (projectionResult.ok) {
 					const projection = projectionResult.projection;
+					const projectionBytes = Buffer.byteLength(projection.text, "utf-8");
+					const projectionLines = outputLineCount(projection.text);
 					spotlightProjection = {
 						text: projection.text,
-						outputLines: outputLineCount(projection.text),
-						outputBytes: Buffer.byteLength(projection.text, "utf-8"),
+						outputLines: projectionLines,
+						outputBytes: projectionBytes,
 						...(projection.artifactId === undefined ? {} : { artifactId: projection.artifactId }),
-						totalLines: projection.matchedLines,
-						totalBytes: Buffer.byteLength(projection.text, "utf-8"),
+						totalLines: projectionLines,
+						totalBytes: projectionBytes,
 					};
 					spotlightDecision = {
 						version: 1,
@@ -1324,7 +1329,8 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
 			};
 		}
-		const finalSpotlightDecision: SpotlightDecisionMeta = spotlightDecision ?? {
+		const fallbackTokens = estimateTextTokensHeuristic(summary.output);
+		const rawFinalSpotlightDecision: SpotlightDecisionMeta = spotlightDecision ?? {
 			version: 1,
 			enabled: spotlightConfig !== undefined,
 			outcome: "skipped",
@@ -1333,16 +1339,33 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			...(spotlightConfig === undefined ? { urlConfigured: false } : spotlightConfigProof(spotlightConfig)),
 			decisionFallback: { enabled: false, attempted: false },
 		};
+		const finalSpotlightDecision: SpotlightDecisionMeta = {
+			...rawFinalSpotlightDecision,
+			stage: rawFinalSpotlightDecision.stage ?? (spotlightConfig === undefined ? "disabled" : "shaping"),
+			tokensBefore: rawFinalSpotlightDecision.tokensBefore ?? fallbackTokens,
+			tokensAfter: rawFinalSpotlightDecision.tokensAfter ?? fallbackTokens,
+		};
 		const saveNotice = minimizedSaveResult ? minimizedSaveNotice(minimizedSaveResult, summary) : undefined;
 		const artifactFailureDiagnostic =
 			minimizedSaveResult?.status === "failed"
 				? (summary.artifactFailureDiagnostic ?? failedArtifactSaveDiagnostic(minimizedSaveResult.diagnostic))
 				: summary.artifactFailureDiagnostic;
+		const cleanProjectionSummary = spotlightProjection
+			? (() => {
+					const {
+						artifactId: _ignoredArtifactId,
+						artifactTruncatedBytes: _ignoredArtifactTruncatedBytes,
+						artifactFailureDiagnostic: _ignoredArtifactFailureDiagnostic,
+						...rest
+					} = summary;
+					return rest;
+				})()
+			: summary;
 		return {
 			exitCode: winner.result.exitCode,
 			...(winner.result.signal ? { signal: winner.result.signal } : {}),
 			cancelled: false,
-			...summary,
+			...cleanProjectionSummary,
 			...(spotlightProjection
 				? {
 						output: spotlightProjection.text,

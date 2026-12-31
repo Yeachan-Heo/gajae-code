@@ -31,6 +31,7 @@ import type { ToolSession } from "../sdk";
 import type { SessionEntry } from "../session/session-manager";
 import type { ReadSegment, ReadWindow, TruncationDirection, TruncationResult } from "../session/streaming-output";
 import {
+	activeOutputRedactionFailed,
 	activeOutputRedactor,
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
@@ -552,6 +553,7 @@ export async function tryLogReadPreview(args: {
 		return skip("invalid-utf8");
 	}
 	if (decoded.includes("\n<<<<<<< ") || decoded.startsWith("<<<<<<< ")) return skip("conflict-markers");
+	if (activeOutputRedactionFailed()) return skip("redaction-failed");
 	const redactor = activeOutputRedactor();
 	if (redactor) {
 		const masked = redactor(decoded);
@@ -561,31 +563,35 @@ export async function tryLogReadPreview(args: {
 	}
 
 	const baselineBytes = Buffer.byteLength(args.baselineOutputText, "utf-8");
-	const exact = buildExactLogPreview(source, {
-		numbered: args.lineNumbers,
-		baselineBytes,
-	});
-	if (exact.ok) {
-		const preview = exact.preview;
-		const decision = stamp({
-			version: 1,
-			enabled: true,
-			stage: "preview",
-			outcome: "previewed",
-			reason: "exact-reversible",
-			sourceBytes,
-			tokensBefore,
-			tokensAfter: estimateTextTokensHeuristic(preview.text),
-			preview: {
-				kind: "exact",
-				inputBytes: raw.byteLength,
-				outputBytes: preview.outputBytes,
-				inputLines: preview.inputLines,
-				outputRecords: preview.outputRecords,
-				collapsedRuns: preview.collapsedRuns,
-			},
+	let exactReason = "preview-disabled";
+	if (config.previewEnabled) {
+		const exact = buildExactLogPreview(source, {
+			numbered: args.lineNumbers,
+			baselineBytes,
 		});
-		return { text: preview.text, decision };
+		if (exact.ok) {
+			const preview = exact.preview;
+			const decision = stamp({
+				version: 1,
+				enabled: true,
+				stage: "preview",
+				outcome: "previewed",
+				reason: "exact-reversible",
+				sourceBytes,
+				tokensBefore,
+				tokensAfter: estimateTextTokensHeuristic(preview.text),
+				preview: {
+					kind: "exact",
+					inputBytes: raw.byteLength,
+					outputBytes: preview.outputBytes,
+					inputLines: preview.inputLines,
+					outputRecords: preview.outputRecords,
+					collapsedRuns: preview.collapsedRuns,
+				},
+			});
+			return { text: preview.text, decision };
+		}
+		exactReason = exact.reason;
 	}
 
 	if (config.lossyPreviewEnabled) {
@@ -619,7 +625,7 @@ export async function tryLogReadPreview(args: {
 		}
 		return skip(`lossy-${lossy.reason}`);
 	}
-	return skip(exact.reason);
+	return skip(exactReason);
 }
 
 const READ_CHUNK_SIZE = 8 * 1024;
@@ -1739,6 +1745,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 
 	readonly #autoResizeImages: boolean;
 	readonly #defaultLimit: number;
+	readonly #logPreviewSeen = new Set<string>();
 
 	constructor(private readonly session: ToolSession) {
 		this.#autoResizeImages = session.settings.get("images.autoResize");
@@ -3542,6 +3549,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						!rawSelector &&
 						params.truncation === undefined &&
 						absolutePath.toLowerCase().endsWith(".log") &&
+						!this.#logPreviewSeen.has(absolutePath) &&
 						previewConfig !== undefined &&
 						(previewConfig.previewEnabled || previewConfig.lossyPreviewEnabled);
 					const rawCapture: RawByteCapture | undefined = logPreviewCandidate
@@ -3838,6 +3846,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					) {
 						const firstBlock = content.find((block): block is TextContent => block.type === "text");
 						if (firstBlock) {
+							this.#logPreviewSeen.add(absolutePath);
 							const applied = await tryLogReadPreview({
 								readPath: localReadPath,
 								fileSize,

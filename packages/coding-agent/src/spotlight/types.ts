@@ -78,6 +78,8 @@ export interface SpotlightDecisionFallbackMeta {
 	readonly cachedInputTokens?: number;
 	readonly elapsedMs?: number;
 	readonly errorCode?: string;
+	readonly budgetChars?: number;
+	readonly budgetTokens?: number;
 }
 
 /** Local-only Spotlight preview/exhaustive diagnostics persisted with a tool result. */
@@ -107,7 +109,7 @@ export interface SpotlightDecisionMeta {
 	readonly enabled: boolean;
 	readonly outcome: "shaped" | "skipped" | "previewed" | "projected";
 	/** Local pipeline stage that produced this record. */
-	readonly stage?: "shaping" | "preview" | "lossy-preview" | "exhaustive" | "decision";
+	readonly stage?: "shaping" | "preview" | "lossy-preview" | "exhaustive" | "decision" | "disabled";
 	readonly reason?: SpotlightSkipReason | string;
 	readonly sourceBytes: number;
 	readonly triggerBytes?: number;

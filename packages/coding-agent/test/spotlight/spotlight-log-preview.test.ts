@@ -376,6 +376,84 @@ describe("read tool log preview integration", () => {
 		}
 	});
 
+	test("preview.enabled=false does not run exact preview when lossy preview is enabled", async () => {
+		const root = await makeTemp("spotlight-read-preview-switch-");
+		const logPath = path.join(root, "high-variation.log");
+		const lines = Array.from(
+			{ length: 240 },
+			(_, i) =>
+				`2026-07-01T00:00:00Z trace=${i.toString(16).padStart(12, "0")} latency=${(i % 47) + 1}ms INFO request done`,
+		);
+		await fs.writeFile(logPath, `${lines.join("\n")}\n`);
+		const settings = Settings.isolated({
+			"spotlight.enabled": true,
+			"spotlight.preview.enabled": false,
+			"spotlight.preview.lossy": true,
+		});
+		try {
+			const result = await wrappedRead(root, settings).execute(
+				"read-lossy-only",
+				{ path: logPath },
+				undefined,
+				undefined,
+				{ settings } as AgentToolContext,
+			);
+			expect(logDecision(result)?.preview?.kind).toBe("lossy");
+			expect(logDecision(result)?.reason).toBe("lossy-high-variation");
+			expect(textOf(result)).toContain("[lossy log preview");
+		} finally {
+			await settings.close();
+		}
+	});
+
+	test("a malformed secrets file fails closed for log preview", async () => {
+		const root = await makeTemp("spotlight-read-secrets-fail-");
+		const agent = path.join(root, "agent");
+		await fs.mkdir(agent, { recursive: true });
+		const logPath = path.join(root, "secret.log");
+		await fs.writeFile(
+			logPath,
+			Array.from({ length: 120 }, (_, i) => `line ${i + 1} canary-secret-value-1234567890`).join("\n") + "\n",
+		);
+		await Bun.write(path.join(agent, "config.yml"), "secrets:\n  enabled: true\nspotlight:\n  enabled: true\n");
+		await Bun.write(path.join(agent, "secrets.yml"), "broken: [yaml\n");
+		const settings = await Settings.loadReadonly({ cwd: root, agentDir: agent });
+		try {
+			const result = await wrappedRead(root, settings).execute(
+				"read-secrets-fail",
+				{ path: logPath },
+				undefined,
+				undefined,
+				{ settings } as AgentToolContext,
+			);
+			expect(logDecision(result)?.reason).toBe("redaction-failed");
+			expect(textOf(result)).not.toContain("[log-preview");
+		} finally {
+			await settings.close();
+		}
+	});
+
+	test("only the first plain read of the same log takes the preview path", async () => {
+		const root = await makeTemp("spotlight-read-first-only-");
+		const logPath = path.join(root, "repeat.log");
+		await fs.writeFile(logPath, lineNumberedLog(220));
+		const settings = Settings.isolated({ "spotlight.enabled": true });
+		try {
+			const tool = wrappedRead(root, settings);
+			const first = await tool.execute("read-first", { path: logPath }, undefined, undefined, {
+				settings,
+			} as AgentToolContext);
+			expect(textOf(first)).toContain("[log-preview v1");
+			const second = await tool.execute("read-second", { path: logPath }, undefined, undefined, {
+				settings,
+			} as AgentToolContext);
+			expect(textOf(second)).not.toContain("[log-preview v1");
+			expect(logDecision(second)?.stage).not.toBe("preview");
+		} finally {
+			await settings.close();
+		}
+	});
+
 	test("lossy preview is off by default and is blocked for full/count requests", async () => {
 		const root = await makeTemp("spotlight-read-lossy-");
 		const logPath = path.join(root, "high-variation.log");

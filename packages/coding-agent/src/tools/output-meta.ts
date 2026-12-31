@@ -45,7 +45,7 @@ import {
 } from "../spotlight/config";
 import { buildSpotlightCallContext } from "../spotlight/context";
 import { buildExhaustiveProjection } from "../spotlight/exhaustive";
-import { isEnumerativeRequest } from "../spotlight/intent";
+import { isExhaustiveRequest } from "../spotlight/intent";
 import { shapeSpotlightResultDetailed } from "../spotlight/shape";
 import type { SpotlightDecisionMeta, SpotlightShapingMeta } from "../spotlight/types";
 
@@ -1508,19 +1508,21 @@ async function outputRedactionFor(settings: Settings): Promise<OutputRedaction> 
 		plain.push(entry.content);
 	}
 	let artifactMasker: ((text: string) => string) | undefined;
+	let secretsLoadFailed = loaded.failed;
 	if (!loaded.failed && entries.length > 0) {
 		try {
 			const redactor = createLinePreservingSecretRedactor(entries);
 			if (redactor.hasSecrets()) artifactMasker = (text: string) => redactor.redact(text);
 		} catch {
 			artifactMasker = undefined;
+			secretsLoadFailed = true;
 		}
 	}
 	return {
 		plainSecrets: plain.length > 0 ? plain : undefined,
 		artifactMasker,
-		spotlightSecretSnapshot: loaded.failed ? undefined : { entries: [...entries] },
-		secretsLoadFailed: loaded.failed,
+		spotlightSecretSnapshot: secretsLoadFailed ? undefined : { entries: [...entries] },
+		secretsLoadFailed,
 	};
 }
 
@@ -1625,15 +1627,19 @@ async function shapeSearchResultWithSpotlight(args: {
 		config !== undefined && config.url === undefined && resolveSpotlightDecisionConfig(settings) !== undefined;
 	const stamp = (decision: SpotlightDecisionMeta): SpotlightDecisionMeta =>
 		config ? { ...decision, ...spotlightConfigProof(config) } : decision;
+	const approxTokens = estimateTextTokensHeuristic(sourceText);
 	const skip = (reason: string): { result: AgentToolResult; decision: SpotlightDecisionMeta } => ({
 		result,
 		decision: stamp({
 			version: 1,
 			enabled: config !== undefined,
+			stage: config === undefined ? "disabled" : "shaping",
 			outcome: "skipped",
 			reason,
 			sourceBytes,
 			triggerBytes,
+			tokensBefore: approxTokens,
+			tokensAfter: approxTokens,
 			decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
 		}),
 	});
@@ -1673,9 +1679,10 @@ async function shapeSearchResultWithSpotlight(args: {
 	});
 	const capability = sessionArtifactCapability(context?.sessionManager);
 
-	if (config.exhaustiveEnabled && isEnumerativeRequest(callContext)) {
+	if (config.exhaustiveEnabled && isExhaustiveRequest(callContext)) {
 		const projectionResult = await buildExhaustiveProjection({
 			sourceText,
+			matchMode: toolName === "search" || toolName === "ast_grep" ? "formatted-search" : "all-lines",
 			signal: args.signal,
 			...(capability
 				? {
@@ -1809,8 +1816,8 @@ async function wrappedExecute(
 		}
 		const run = () => originalExecute.call(this, toolCallId, params, signal, onUpdate, context);
 		let result =
-			plainSecrets || artifactMasker
-				? await runWithOutputRedaction(plainSecrets ?? [], run, artifactMasker)
+			plainSecrets || artifactMasker || secretsLoadFailed
+				? await runWithOutputRedaction(plainSecrets ?? [], run, artifactMasker, secretsLoadFailed)
 				: await run();
 
 		const spotlightConfig = settings ? resolveSpotlightConfig(settings) : undefined;
@@ -1825,13 +1832,17 @@ async function wrappedExecute(
 				spotlightConfig !== undefined &&
 				spotlightConfig.url === undefined &&
 				resolveSpotlightDecisionConfig(settings) !== undefined;
+			const approxTokens = single ? estimateTextTokensHeuristic(single) : 0;
 			if (!spotlightConfig) {
 				spotlightDecision = {
 					version: 1,
 					enabled: false,
+					stage: "disabled",
 					outcome: "skipped",
 					reason: "disabled",
 					sourceBytes,
+					tokensBefore: approxTokens,
+					tokensAfter: approxTokens,
 					urlConfigured: false,
 					decisionFallback: { enabled: false, attempted: false },
 				};
@@ -1839,10 +1850,13 @@ async function wrappedExecute(
 				spotlightDecision = {
 					version: 1,
 					enabled: true,
+					stage: "shaping",
 					outcome: "skipped",
 					reason: "scorer-error",
 					sourceBytes,
 					triggerBytes: spotlightTriggerBytes(spotlightConfig, "search"),
+					tokensBefore: approxTokens,
+					tokensAfter: approxTokens,
 					...spotlightConfigProof(spotlightConfig),
 					decisionFallback: { enabled: false, attempted: false },
 				};
@@ -1868,10 +1882,13 @@ async function wrappedExecute(
 				spotlightDecision = {
 					version: 1,
 					enabled: true,
+					stage: "shaping",
 					outcome: "skipped",
 					reason: !single || isJsonProtocolText(single) ? "not-eligible" : "too-small",
 					sourceBytes,
 					triggerBytes: spotlightTriggerBytes(spotlightConfig, "search"),
+					tokensBefore: approxTokens,
+					tokensAfter: approxTokens,
 					...spotlightConfigProof(spotlightConfig),
 					decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
 				};

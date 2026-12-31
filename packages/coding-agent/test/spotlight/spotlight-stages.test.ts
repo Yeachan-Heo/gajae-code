@@ -2,12 +2,15 @@ import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { AgentTool, AgentToolContext } from "@gajae-code/agent-core";
 import { Settings } from "../../src/config/settings";
 import { executeBash } from "../../src/exec/bash-executor";
+import { createReadonlySessionManager, SessionManager } from "../../src/session/session-manager";
 import { resolveSpotlightConfig } from "../../src/spotlight/config";
 import { buildExhaustiveProjection } from "../../src/spotlight/exhaustive";
 import { shapeSpotlightResultDetailed } from "../../src/spotlight/shape";
 import type { SpotlightCallContext, SpotlightScorer } from "../../src/spotlight/types";
+import { wrapToolWithMetaNotice } from "../../src/tools/output-meta";
 
 const tempRoots: string[] = [];
 
@@ -71,6 +74,103 @@ describe("exhaustive request projection", () => {
 		expect(Buffer.byteLength(built.projection.text, "utf8")).toBeLessThanOrEqual(10 * 1024);
 	});
 
+	test("formatted search projection preserves fencing, ignores headers/context, and maps physical ranges", async () => {
+		const grouped = [
+			"# src/",
+			"## handlers.ts",
+			"*42|EVENT_APPLY first",
+			" 43|context not a match",
+			"",
+			"*99|EVENT_APPLY second",
+			"Showing files 1-1 of 1.",
+		];
+		const source = `<untrusted-content>\n${grouped.join("\n")}\n</untrusted-content>`;
+		const built = await buildExhaustiveProjection({ sourceText: source, matchMode: "formatted-search" });
+		expect(built.ok).toBe(true);
+		if (!built.ok) return;
+		expect(built.projection.matchedLines).toBe(2);
+		expect(built.projection.text.startsWith("<untrusted-content>\n")).toBe(true);
+		expect(built.projection.text.endsWith("\n</untrusted-content>")).toBe(true);
+		expect(built.projection.text).toContain("*42|EVENT_APPLY first");
+		expect(built.projection.text).toContain("*99|EVENT_APPLY second");
+		expect(built.projection.text).not.toContain("context not a match");
+		expect(built.projection.text).not.toContain("## handlers.ts");
+
+		const many = [
+			"# src/",
+			"## handlers.ts",
+			...Array.from({ length: 200 }, (_, i) => `*${i + 3}|EVENT_APPLY row ${i + 1}`),
+		];
+		const manySource = `<untrusted-content>\n${many.join("\n")}\n</untrusted-content>`;
+		let saved: string | undefined;
+		const page = await buildExhaustiveProjection({
+			sourceText: manySource,
+			matchMode: "formatted-search",
+			maxInlineBytes: 512,
+			saveArtifact: async original => {
+				saved = original;
+				return "art-search";
+			},
+		});
+		expect(page.ok).toBe(true);
+		if (!page.ok) return;
+		expect(saved).toBe(manySource);
+		expect(page.projection.matchedLines).toBe(200);
+		expect(page.projection.pageable).toBe(true);
+		expect(page.projection.text).toContain("artifact://art-search:1-204");
+		// Match 1 is on physical line 4 (wrapper + two headers precede it).
+		expect(page.projection.text).toContain("original lines 4-");
+		expect(page.projection.text).toContain("Remaining matching lines");
+	});
+
+	test("search wrapper reapplies fencing and only projects formatted match rows", async () => {
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "Inspect the matches and list every match with an exact count." }],
+			timestamp: Date.now(),
+		});
+		const settings = Settings.isolated({
+			"spotlight.enabled": true,
+			"tools.artifactSpillThreshold": 100_000,
+			"tools.maxInlineResultBytes": 100_000,
+		});
+		const rows = [
+			"# src/",
+			"## handlers.ts",
+			...Array.from({ length: 140 }, (_, i) => `*${i + 2}|EVENT_APPLY row ${i + 1} padding padding padding`),
+		];
+		const text = `<untrusted-content>\n${rows.join("\n")}\n</untrusted-content>`;
+		const tool = {
+			name: "search",
+			description: "",
+			parameters: { type: "object", properties: {} },
+			execute: async () => ({ content: [{ type: "text", text }] }),
+		} as unknown as AgentTool;
+		const context = {
+			settings,
+			sessionManager: createReadonlySessionManager(manager),
+		} as unknown as AgentToolContext;
+		try {
+			const result = await wrapToolWithMetaNotice(tool).execute("list-matches", {}, undefined, undefined, context);
+			const output = result.content.find(block => block.type === "text");
+			const body = output?.type === "text" ? output.text : "";
+			expect(body.startsWith("<untrusted-content>\n")).toBe(true);
+			expect(body.endsWith("\n</untrusted-content>")).toBe(true);
+			expect(body).toContain("[exhaustive: 140 matching lines; complete list]");
+			expect(body).not.toContain("## handlers.ts");
+			const meta = (
+				result.details as
+					| { meta?: { spotlight?: { stage?: string; exhaustive?: { matchedLines?: number } } } }
+					| undefined
+			)?.meta;
+			expect(meta?.spotlight?.stage).toBe("exhaustive");
+			expect(meta?.spotlight?.exhaustive?.matchedLines).toBe(140);
+		} finally {
+			await settings.close();
+		}
+	});
+
 	test("falls back cleanly when a pageable artifact is unavailable", async () => {
 		const source = `${Array.from({ length: 2_000 }, (_, i) => `${i + 1} long line padding padding padding`).join("\n")}\n`;
 		expect(await buildExhaustiveProjection({ sourceText: source })).toEqual({
@@ -117,6 +217,19 @@ describe("exhaustive request projection", () => {
 			const matches = result.output.split("\n").filter(line => line.includes("EVENT_APPLY ordinal="));
 			expect(matches).toHaveLength(137);
 			expect(result.truncated).toBe(false);
+
+			const tiny = await executeBash("printf 'alpha\\nbeta\\n'", {
+				cwd,
+				timeout: 5_000,
+				settings,
+				spotlightContext: context({
+					task: "List every line and report the exact count.",
+					recentTask: "List every line and report the exact count.",
+				}),
+				oneShot: true,
+			});
+			expect(tiny.spotlight?.stage).not.toBe("exhaustive");
+			expect(tiny.output).not.toContain("[exhaustive:");
 
 			const offSettings = Settings.isolated({
 				"spotlight.enabled": true,
