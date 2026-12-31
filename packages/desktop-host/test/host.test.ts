@@ -1852,9 +1852,9 @@ describe("catalog-owned selected-entry forks with the real SDK", () => {
 		} finally {
 			restoreDisposal?.();
 		}
-		// A fork saves the ancestor exclusion, the child, then the rollback. Unproven disposal
-		// must leave the private ancestor excluded through the cleanup retry.
-		const compensationWrites = ownership === "failed session load" ? 1 : 3;
+		// The provisional exclusion precedes SDK publication. The verified path, child row,
+		// and rollback each require a separate durable write before the cleanup retry.
+		const compensationWrites = ownership === "failed session load" ? 1 : 4;
 		expect(catalogWrites).toBe(compensationWrites);
 		const candidate = h.sessions[1]!.session;
 		expect(candidate.sessionLifecycle.disposed).toBe(false);

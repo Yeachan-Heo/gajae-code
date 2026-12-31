@@ -202,7 +202,7 @@ interface SharedCatalog {
 	pendingBranches?: Array<{
 		projectId: string;
 		scope: "desktop" | "managed";
-		file: string;
+		file?: string;
 		sessionId: string;
 	}>;
 }
@@ -1512,6 +1512,22 @@ test("a refresh collected before an ordinary fork is held cannot duplicate its c
 	expect((await readCatalog(h.dataDir)).sessions).toHaveLength(2);
 }, 15_000);
 
+test("a refused publication clears its provisional branch and exclusion", async () => {
+	const h = await controlledFixture();
+	const sessionId = h.session.id;
+	await h.call("prompt", { sessionId, text: "first turn" });
+	const id = crypto.randomUUID();
+	using publication = vi.spyOn(sdk, "forkEmbeddedSession").mockImplementation(async options => {
+		await options.beforePublish?.(id);
+		expect((await readCatalog(h.dataDir)).released).toContain(id);
+		throw new Error("publication refused");
+	});
+	await expect(h.call("session.fork", { sessionId, entryId: h.lastUser() })).rejects.toThrow("publication refused");
+	const catalog = await readCatalog(h.dataDir);
+	expect(catalog.pendingBranches).toBeUndefined();
+	expect(catalog.released ?? []).not.toContain(id);
+});
+
 test("the private branch copy is already excluded when the SDK returns it", async () => {
 	const h = await controlledFixture();
 	const sessionId = h.session.id;
@@ -1567,7 +1583,11 @@ test("restart just before the branch catalog commit discovers the child but not 
 	expect(h.snapshot().sessions).toHaveLength(2);
 });
 
-test("restart after a branch copy's exclusion before its child recovers that copy once across restarts", async () => {
+test.each([
+	"provisional",
+	"recorded",
+	"removed",
+] as const)("restart after branch exclusion reconciles a %s copy once", async stage => {
 	const h = await controlledFixture();
 	const sessionId = h.session.id;
 	await h.call("prompt", { sessionId, text: "first turn" });
@@ -1584,6 +1604,7 @@ test("restart after a branch copy's exclusion before its child recovers that cop
 	const sourceBytes = await Bun.file(sourcePath).text();
 	const rename = fs.rename;
 	let beforeChild: SharedCatalog | undefined;
+	let provisional: SharedCatalog | undefined;
 	const capture = vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
 		if (to === catalogPath && !beforeChild) {
 			const next: SharedCatalog = await Bun.file(String(from)).json();
@@ -1592,8 +1613,10 @@ test("restart after a branch copy's exclusion before its child recovers that cop
 				next.sessions[0]!.id === sessionId &&
 				next.released?.length === 1 &&
 				next.pendingBranches?.length === 1
-			)
-				beforeChild = next;
+			) {
+				if (next.pendingBranches[0]?.file) beforeChild = next;
+				else provisional = next;
+			}
 		}
 		await rename(from, to);
 	});
@@ -1606,7 +1629,8 @@ test("restart after a branch copy's exclusion before its child recovers that cop
 	const pending = beforeChild.pendingBranches![0]!;
 	const originalRow = beforeChild.sessions.find(row => row.id === sessionId);
 	if (!originalRow) throw new Error("Original conversation missing from pre-branch catalog");
-	const copyPath = transcriptPathOf(pending);
+	if (!pending.file) throw new Error("Missing materialized copy path");
+	const copyPath = transcriptPathOf({ scope: pending.scope, file: pending.file });
 	expect(await Bun.file(copyPath).exists()).toBe(true);
 	const copyBytes = await Bun.file(copyPath).text();
 	// Leave only the pre-branch copy: move the successor transcript outside the shared store.
@@ -1621,7 +1645,26 @@ test("restart after a branch copy's exclusion before its child recovers that cop
 	// Recreate the exact durable catalog saved after copy exclusion, before the child existed.
 	expect(beforeChild.sessions.map(row => row.id)).toEqual([sessionId]);
 	expect(beforeChild.released).toContain(pending.sessionId);
-	await Bun.write(catalogPath, JSON.stringify(beforeChild));
+	if (!provisional) throw new Error("Missing pre-publication exclusion");
+	await Bun.write(catalogPath, JSON.stringify(stage === "provisional" ? provisional : beforeChild));
+	if (stage === "removed") {
+		await fs.unlink(copyPath);
+		const resume = sdk.resumeMissingManagedSessionDeletion;
+		using recovery = vi
+			.spyOn(sdk, "resumeMissingManagedSessionDeletion")
+			.mockRejectedValueOnce(new Error("cleanup unavailable"))
+			.mockImplementation(resume);
+		await h.restart();
+		expect(recovery).toHaveBeenCalledWith(copyPath, pending.sessionId);
+		expect((await readCatalog(h.dataDir)).pendingBranches).toEqual(beforeChild.pendingBranches);
+		expect((await readCatalog(h.dataDir)).released).toContain(pending.sessionId);
+		await h.restart();
+		const cleaned = await readCatalog(h.dataDir);
+		expect(cleaned.pendingBranches).toBeUndefined();
+		expect(cleaned.released ?? []).not.toContain(pending.sessionId);
+		expect(await Bun.file(sourcePath).text()).toBe(sourceBytes);
+		return;
+	}
 	const assertRecovered = async () => {
 		await h.call("bootstrap");
 		await h.refreshed();

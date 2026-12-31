@@ -28,6 +28,7 @@ import {
 	deleteEmbeddedFork,
 	deleteEmbeddedSession,
 	type EmbeddedAgentSessionResult,
+	EmbeddedForkOutcomeUnknownError,
 	type EmbeddedTranscriptTail,
 	type ExtensionUIContext,
 	type ExtensionUIDialogOptions,
@@ -468,7 +469,9 @@ interface PendingSessionDeletion {
 interface PendingBranch {
 	projectId: string;
 	scope: SessionScope;
-	file: string;
+	/** Before publication only the generated ID and source lineage are known. */
+	sourceId?: string;
+	file?: string;
 	sessionId: string;
 }
 
@@ -1249,11 +1252,19 @@ export class DesktopHost {
 					const item = record(value);
 					if (!item || (item.scope !== "managed" && item.scope !== "desktop"))
 						throw new Error("Invalid pending branch");
-					const file = requiredString(item, "file");
-					this.#sessionPath(file, item.scope);
+					const file = item.file === undefined ? undefined : requiredString(item, "file");
+					const sourceId = item.sourceId === undefined ? undefined : requiredString(item, "sourceId", 128);
+					if (file) this.#sessionPath(file, item.scope);
+					else if (!sourceId || !safeManagedCandidateSessionId(sourceId)) throw new Error("Invalid branch source");
 					const sessionId = requiredString(item, "sessionId", 128);
 					if (!released?.includes(sessionId)) throw new Error("Invalid branch exclusion");
-					pendingBranches.push({ projectId: identifier(item, "projectId"), scope: item.scope, file, sessionId });
+					pendingBranches.push({
+						projectId: identifier(item, "projectId"),
+						scope: item.scope,
+						file,
+						sessionId,
+						sourceId,
+					});
 				}
 			}
 			const pendingDeletes = catalog.pendingDeletes;
@@ -2585,7 +2596,7 @@ export class DesktopHost {
 		if (deletion.sessionId) identities.add(deletion.sessionId);
 		this.#deletedTranscripts.set(resolved, identities);
 	}
-	#resumePendingCleanup(deletion: PendingSessionDeletion, sessionId: string): Promise<void> {
+	#resumePendingCleanup(deletion: Pick<PendingSessionDeletion, "file" | "scope">, sessionId: string): Promise<void> {
 		const file = this.#sessionPath(deletion.file, deletion.scope);
 		return deletion.scope === "managed"
 			? resumeMissingManagedSessionDeletion(file, sessionId)
@@ -3399,13 +3410,15 @@ export class DesktopHost {
 								assertSource();
 								releasedAncestor = this.#releaseId(id);
 								if (!releasedAncestor) throw new Error("Fork copy identity already excluded");
-								try {
-									await this.#save();
-									assertSource();
-								} catch (error) {
-									this.#unrelease(releasedAncestor);
-									throw error;
-								}
+								pendingBranch = {
+									projectId: project.id,
+									scope: source.scope ?? "desktop",
+									sourceId: expectedSourceSessionId,
+									sessionId: id,
+								};
+								this.#catalog.pendingBranches = [...(this.#catalog.pendingBranches ?? []), pendingBranch];
+								await this.#save();
+								assertSource();
 							},
 				...(source.scope === "managed" ? { agentDir: this.agentDir, managed: true as const } : { directory }),
 			});
@@ -3427,9 +3440,9 @@ export class DesktopHost {
 				const scope = source.scope ?? "desktop";
 				const file = path.relative(this.#storageRoot(scope), copy.file);
 				this.#sessionPath(file, scope);
-				if (releasedAncestor !== copiedId) throw new Error("Fork copy was not excluded before publication");
-				pendingBranch = { projectId: project.id, scope, file, sessionId: copiedId };
-				this.#catalog.pendingBranches = [...(this.#catalog.pendingBranches ?? []), pendingBranch];
+				if (!pendingBranch || pendingBranch.sessionId !== copiedId)
+					throw new Error("Fork copy was not excluded before publication");
+				pendingBranch.file = file;
 				await this.#save();
 				assertSource();
 				const result = await candidate.factory.branch(entryId);
@@ -3525,6 +3538,11 @@ export class DesktopHost {
 				failures.push(failure);
 			}
 			this.#catalog.sessions = this.#catalog.sessions.filter(item => item !== fork);
+			if (!manager && pendingBranch && !(error instanceof EmbeddedForkOutcomeUnknownError)) {
+				this.#finishBranch(pendingBranch);
+				this.#unrelease(releasedAncestor);
+				pendingBranch = undefined;
+			}
 			if (pendingBranch && !this.#catalog.pendingBranches?.includes(pendingBranch))
 				this.#catalog.pendingBranches = [...(this.#catalog.pendingBranches ?? []), pendingBranch];
 			let rollbackSaved = false;
@@ -6931,15 +6949,25 @@ export class DesktopHost {
 			const project = this.#catalog.projects.find(item => item.id === branch.projectId);
 			if (!project) continue;
 			try {
+				if (branch.file && (await this.#transcriptFingerprint(branch.file, branch.scope)) === undefined) {
+					await this.#resumePendingCleanup({ file: branch.file, scope: branch.scope }, branch.sessionId);
+					this.#unrelease(branch.sessionId);
+					this.#finishBranch(branch);
+					await this.#save();
+					continue;
+				}
 				const inventory = await listEmbeddedProjectSessions({
 					cwd: project.path,
 					agentDir: this.agentDir,
 					directory: path.join(this.dataDir, "sessions", project.id),
 				});
 				const sessions = branch.scope === "managed" ? inventory.managed : inventory.local;
-				const copyPath = this.#sessionPath(branch.file, branch.scope);
-				const copy = sessions.find(item => item.id === branch.sessionId && path.resolve(item.path) === copyPath);
-				if (!copy || pathIdentityKey(copy.cwd) !== pathIdentityKey(project.path)) continue;
+				const matches = sessions.filter(item => item.id === branch.sessionId);
+				const copy = matches[0];
+				if (matches.length !== 1 || !copy || pathIdentityKey(copy.cwd) !== pathIdentityKey(project.path)) continue;
+				const copyPath = path.resolve(copy.path);
+				if (branch.file && this.#sessionPath(branch.file, branch.scope) !== copyPath) continue;
+				if (branch.sourceId && copy.parentSessionPath !== branch.sourceId) continue;
 				const children = sessions.filter(
 					item => item.parentSessionPath === copyPath || item.parentSessionPath === copy.id,
 				);
