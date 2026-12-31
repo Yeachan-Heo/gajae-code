@@ -2314,6 +2314,157 @@ describe("Spotlight security and route regressions", () => {
 		});
 	});
 
+	test("ACP client-terminal Bash supports exhaustive count/list projection", async () => {
+		const settings = Settings.isolated({
+			"async.enabled": false,
+			"bash.autoBackground.enabled": false,
+			"spotlight.enabled": true,
+			"spotlight.minBytes": 100,
+			"tools.bashOutputHeadBytes": 0,
+			"tools.bashOutputTailBytes": 1024,
+			"tools.maxInlineResultBytes": 1024,
+			"tools.artifactSpillThreshold": 100_000,
+		});
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "List every line and report the exact count." }],
+			timestamp: Date.now(),
+		});
+		const lines = Array.from({ length: 300 }, (_, i) => `${i + 1} EVENT_APPLY payload padding padding`);
+		const stubText = `${lines.join("\n")}\n`;
+		const handle: ClientBridgeTerminalHandle = {
+			terminalId: "term-spotlight-exhaustive",
+			waitForExit: async () => ({ exitCode: 0, signal: null }),
+			currentOutput: async () => ({ output: stubText, truncated: false }),
+			kill: async () => {},
+			release: async () => {},
+		};
+		const bridge: ClientBridge = { capabilities: { terminal: true }, createTerminal: async () => handle };
+		const session = {
+			cwd: process.cwd(),
+			hasUI: false,
+			skills: [],
+			getSessionFile: () => null,
+			settings,
+			getClientBridge: () => bridge,
+			getSessionId: () => "acp-exhaustive-session",
+			getAgentId: () => "0-Main",
+			captureArtifactPublication: () => (content: string, type: string) => manager.saveArtifact(content, type),
+		} as unknown as ToolSession;
+		const context = {
+			settings,
+			sessionManager: createReadonlySessionManager(manager),
+		} as unknown as AgentToolContext;
+		try {
+			const result = await new BashTool(session).execute(
+				"acp-exhaustive",
+				{ command: "list-events" },
+				undefined,
+				undefined,
+				context,
+			);
+			const meta = (
+				result.details as
+					| {
+							meta?: {
+								spotlight?: { stage?: string; outcome?: string; reason?: string };
+								truncation?: {
+									direction?: string;
+									noticeOwner?: string;
+									totalLines?: number;
+									outputLines?: number;
+								};
+							};
+					  }
+					| undefined
+			)?.meta;
+			const text = textOf(result);
+			expect(meta?.spotlight).toMatchObject({
+				stage: "exhaustive",
+				outcome: "projected",
+				reason: "pageable-original",
+			});
+			expect(meta?.truncation?.noticeOwner).toBe("body");
+			expect(meta?.truncation?.direction).toBe("head");
+			expect(meta?.truncation?.totalLines ?? 0).toBeGreaterThanOrEqual(300);
+			expect(meta?.truncation?.outputLines ?? 0).toBeLessThan(meta?.truncation?.totalLines ?? 0);
+			expect(text).toContain("[exhaustive: 300 non-empty output lines; pageable original artifact://");
+			expect(text).toContain("Page 1 shows original output lines 1-");
+		} finally {
+			await settings.close();
+		}
+	});
+
+	test("ACP client-terminal Bash records redaction-failed metadata when secrets cannot load", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-acp-secret-status-"));
+		const project = path.join(root, "project");
+		const agent = path.join(root, "agent");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agent, { recursive: true });
+		try {
+			await Bun.write(
+				path.join(agent, "config.yml"),
+				"secrets:\n  enabled: true\nspotlight:\n  enabled: true\n  minBytes: 100\ntools:\n  bashOutputTailBytes: 1024\n",
+			);
+			await Bun.write(path.join(agent, "secrets.yml"), "broken: [yaml\n");
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir: agent });
+			const manager = SessionManager.inMemory();
+			const lines = Array.from({ length: 300 }, (_, i) => `row ${i + 1} payload padding padding padding`);
+			const stubText = `${lines.join("\n")}\n`;
+			const handle: ClientBridgeTerminalHandle = {
+				terminalId: "term-spotlight-secret-status",
+				waitForExit: async () => ({ exitCode: 0, signal: null }),
+				currentOutput: async () => ({ output: stubText, truncated: false }),
+				kill: async () => {},
+				release: async () => {},
+			};
+			const bridge: ClientBridge = { capabilities: { terminal: true }, createTerminal: async () => handle };
+			const session = {
+				cwd: project,
+				hasUI: false,
+				skills: [],
+				getSessionFile: () => null,
+				settings,
+				getClientBridge: () => bridge,
+				getSessionSpawns: () => "*",
+				getSessionId: () => "acp-secret-status-session",
+				getAgentId: () => "0-Main",
+				captureArtifactPublication: () => undefined,
+			} as unknown as ToolSession;
+			const context = {
+				settings,
+				sessionManager: createReadonlySessionManager(manager),
+			} as unknown as AgentToolContext;
+			try {
+				const result = await new BashTool(session).execute(
+					"acp-secret-fail",
+					{ command: "cat-events" },
+					undefined,
+					undefined,
+					context,
+				);
+				const meta = (
+					result.details as
+						| {
+								meta?: {
+									shaping?: unknown;
+									spotlight?: { reason?: string; sourceBytes?: number };
+								};
+						  }
+						| undefined
+				)?.meta;
+				expect(meta?.shaping).toBeUndefined();
+				expect(meta?.spotlight?.reason).toBe("redaction-failed");
+				expect(meta?.spotlight?.sourceBytes ?? 0).toBeGreaterThan(0);
+			} finally {
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
 	test("redacts ACP Bash call context before clamping when secrets are enabled", async () => {
 		const secret = "bash-boundary-secret-1234567890";
 		const previous = process.env.SPOTLIGHT_BASH_BOUNDARY_SECRET;

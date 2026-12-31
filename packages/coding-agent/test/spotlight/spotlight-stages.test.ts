@@ -6,7 +6,12 @@ import type { AgentTool, AgentToolContext } from "@gajae-code/agent-core";
 import { Settings } from "../../src/config/settings";
 import { executeBash } from "../../src/exec/bash-executor";
 import { createReadonlySessionManager, SessionManager } from "../../src/session/session-manager";
-import { resolveSpotlightConfig } from "../../src/spotlight/config";
+import {
+	resolveSpotlightConfig,
+	resolveSpotlightDecisionConfig,
+	SPOTLIGHT_MIN_BYTES_DEFAULT,
+	spotlightTriggerBytes,
+} from "../../src/spotlight/config";
 import { buildExhaustiveProjection } from "../../src/spotlight/exhaustive";
 import { isEnumerativeRequest, isExhaustiveRequest } from "../../src/spotlight/intent";
 import { shapeSpotlightResultDetailed } from "../../src/spotlight/shape";
@@ -486,6 +491,236 @@ describe("exhaustive request projection", () => {
 		expect(shapedText).toContain("target body needle payload");
 		expect(shapedText).toContain("# src/");
 		expect(shapedText).toContain("## handler.ts");
+	});
+
+	test("pageable Bash exhaustive projections preserve original totals and head-page metadata", async () => {
+		const cwd = await tempDir();
+		const lines = Array.from({ length: 800 }, (_, i) => `${i + 1} EVENT_APPLY payload padding padding padding`);
+		await fs.writeFile(path.join(cwd, "all.log"), `${lines.join("\n")}\n`);
+		const settings = Settings.isolated({
+			"spotlight.enabled": true,
+			"tools.maxInlineResultBytes": 2,
+			"tools.artifactSpillThreshold": 100_000,
+		});
+		try {
+			const sourceBytes = Buffer.byteLength(`${lines.join("\n")}\n`, "utf-8");
+			const result = await executeBash("cat all.log", {
+				cwd,
+				timeout: 5_000,
+				settings,
+				spotlightContext: context({
+					task: "List every line and report the exact count.",
+					recentTask: "List every line and report the exact count.",
+				}),
+				artifactPublisher: async () => ({ status: "published", artifactId: "art-totals" }),
+				oneShot: true,
+			});
+			expect(result.spotlight).toMatchObject({
+				stage: "exhaustive",
+				outcome: "projected",
+				reason: "pageable-original",
+				exhaustive: { matchedLines: 800, completeInOutput: false, pageable: true },
+			});
+			expect(result.totalLines).toBeGreaterThan(700);
+			expect(result.totalBytes).toBe(sourceBytes);
+			expect(result.truncated).toBe(true);
+			expect(result.outputLines).toBeLessThan(result.totalLines);
+			expect(result.outputBytes).toBeLessThan(result.totalBytes);
+			expect(result.output).toContain("artifact://art-totals:1-800");
+			expect(result.artifactId).toBe("art-totals");
+		} finally {
+			await settings.close();
+		}
+	});
+
+	test("search exhaustive projection accounts for the post-shape notice inline cap", async () => {
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "List every match and report the exact count." }],
+			timestamp: Date.now(),
+		});
+		const settings = Settings.isolated({
+			"spotlight.enabled": true,
+			"tools.artifactSpillThreshold": 100_000,
+			"tools.maxInlineResultBytes": 1,
+		});
+		const rows = Array.from({ length: 400 }, (_, i) => `*${i + 1}|EVENT_APPLY row ${i} padding padding`);
+		const text = rows.join("\n");
+		const tool = {
+			name: "search",
+			description: "",
+			parameters: { type: "object", properties: {} },
+			execute: async () => ({
+				content: [{ type: "text", text }],
+				details: { meta: { limits: { columnTruncated: { maxColumn: 120 } } } },
+			}),
+		} as unknown as AgentTool;
+		const agentContext = {
+			settings,
+			sessionManager: createReadonlySessionManager(manager),
+		} as unknown as AgentToolContext;
+		try {
+			const result = await wrapToolWithMetaNotice(tool).execute(
+				"notice-cap",
+				{},
+				undefined,
+				undefined,
+				agentContext,
+			);
+			const output = result.content.find(block => block.type === "text");
+			const body = output?.type === "text" ? output.text : "";
+			const meta = (
+				result.details as
+					| { meta?: { spotlight?: { stage?: string; reason?: string }; limits?: { columnTruncated?: unknown } } }
+					| undefined
+			)?.meta;
+			expect(meta?.spotlight?.stage).toBe("exhaustive");
+			expect(meta?.limits?.columnTruncated).toEqual({ maxColumn: 120 });
+			expect(body).toContain("Some lines truncated to 120 chars");
+			expect(Buffer.byteLength(body, "utf-8")).toBeLessThanOrEqual(1024);
+		} finally {
+			await settings.close();
+		}
+	});
+
+	test("buildExhaustiveProjection rejects small budgets instead of flooring at 512 bytes", async () => {
+		const source = `${Array.from({ length: 200 }, (_, i) => `${i + 1} EVENT_APPLY row`).join("\n")}\n`;
+		expect(
+			await buildExhaustiveProjection({
+				sourceText: source,
+				maxInlineBytes: 1,
+				saveArtifact: async () => "art-small-budget",
+			}),
+		).toEqual({
+			ok: false,
+			reason: "inline-budget",
+		});
+	});
+
+	test("malformed decision settings fail closed before any decision request", async () => {
+		let requests = 0;
+		const server = Bun.serve({
+			port: 0,
+			fetch() {
+				requests++;
+				return Response.json({});
+			},
+		});
+		const root = await tempDir();
+		const project = path.join(root, "project");
+		const agent = path.join(root, "agent");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agent, { recursive: true });
+		const serverUrl = `http://127.0.0.1:${server.port}`;
+		try {
+			await Bun.write(
+				path.join(agent, "config.yml"),
+				`spotlight:\n  enabled: true\n  minBytes: 100\n  decision:\n    enabled: "not-a-bool"\n    backend: openai\n    baseUrl: ${serverUrl}\n`,
+			);
+			const malformedEnabled = await Settings.loadReadonly({ cwd: project, agentDir: agent });
+			try {
+				expect(malformedEnabled.get("spotlight.decision.enabled")).not.toBe(true);
+				expect(resolveSpotlightDecisionConfig(malformedEnabled)).toBeUndefined();
+				const manager = SessionManager.inMemory();
+				manager.appendMessage({
+					role: "user",
+					content: [{ type: "text", text: "Find the missing migration status." }],
+					timestamp: Date.now(),
+				});
+				const input = Array.from({ length: 180 }, (_, i) => `row ${i + 1} payload padding padding padding`).join(
+					"\n",
+				);
+				const result = await wrapToolWithMetaNotice({
+					name: "search",
+					description: "",
+					parameters: { type: "object", properties: {} },
+					execute: async () => ({ content: [{ type: "text", text: input }] }),
+				} as unknown as AgentTool).execute("malformed-decision-enabled", {}, undefined, undefined, {
+					settings: malformedEnabled,
+					sessionManager: createReadonlySessionManager(manager),
+				} as unknown as AgentToolContext);
+				const meta = (result.details as { meta?: { spotlight?: { decisionFallback?: { enabled?: boolean } } } })
+					?.meta;
+				expect(meta?.spotlight?.decisionFallback?.enabled).toBe(false);
+				expect(requests).toBe(0);
+			} finally {
+				await malformedEnabled.close();
+			}
+			await Bun.write(
+				path.join(agent, "config.yml"),
+				`spotlight:\n  enabled: true\n  decision:\n    enabled: true\n    backend: openGateway\n    baseUrl: ${serverUrl}\n`,
+			);
+			const malformedBackend = await Settings.loadReadonly({ cwd: project, agentDir: agent });
+			try {
+				expect(resolveSpotlightDecisionConfig(malformedBackend)).toBeUndefined();
+			} finally {
+				await malformedBackend.close();
+			}
+			await Bun.write(
+				path.join(agent, "config.yml"),
+				`spotlight:\n  enabled: true\n  decision:\n    enabled: true\n    backend: openai\n    baseUrl: ftp://127.0.0.1/decide\n`,
+			);
+			const malformedBaseUrl = await Settings.loadReadonly({ cwd: project, agentDir: agent });
+			try {
+				expect(resolveSpotlightDecisionConfig(malformedBaseUrl)).toBeUndefined();
+			} finally {
+				await malformedBaseUrl.close();
+			}
+			expect(requests).toBe(0);
+		} finally {
+			server.stop(true);
+		}
+	});
+
+	test("invalid spotlight.minBytes falls back to a finite default trigger", async () => {
+		const root = await tempDir();
+		const project = path.join(root, "project");
+		const agent = path.join(root, "agent");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agent, { recursive: true });
+		await Bun.write(path.join(agent, "config.yml"), "spotlight:\n  enabled: true\n  minBytes: large\n");
+		const settings = await Settings.loadReadonly({ cwd: project, agentDir: agent });
+		try {
+			const config = resolveSpotlightConfig(settings);
+			expect(config?.minBytes).toBe(SPOTLIGHT_MIN_BYTES_DEFAULT);
+			expect(Number.isFinite(spotlightTriggerBytes(config!, "bash"))).toBe(true);
+			const small = Array.from({ length: 50 }, (_, i) => `row ${i + 1} needle payload padding padding padding`).join(
+				"\n",
+			);
+			const outcome = await shapeSpotlightResultDetailed({
+				text: small,
+				baselineText: small,
+				toolKind: "search",
+				context: context({ searchTerms: "needle" }),
+				scorer: {
+					async score(items) {
+						return items.map((_, index) => (index === 25 ? 2 : 0));
+					},
+				},
+				minBytes: config!.minBytes,
+				artifact: { save: async () => "art-minbytes" },
+			});
+			expect(outcome.shaped).toBeNull();
+			expect(outcome.decision.reason).toBe("too-small");
+
+			const cwd = await tempDir();
+			const lines = Array.from({ length: 150 }, (_, i) => `${i + 1} EVENT_APPLY payload padding padding`);
+			await fs.writeFile(path.join(cwd, "all.log"), `${lines.join("\n")}\n`);
+			const result = await executeBash("cat all.log", {
+				cwd,
+				timeout: 5_000,
+				settings,
+				spotlightContext: context({
+					task: "List every line and report the exact count.",
+					recentTask: "List every line and report the exact count.",
+				}),
+				oneShot: true,
+			});
+			expect(result.spotlight).toMatchObject({ stage: "exhaustive", outcome: "projected" });
+		} finally {
+			await settings.close();
+		}
 	});
 
 	test("ast-grep parse-issue notices stay in shaped search structure", async () => {

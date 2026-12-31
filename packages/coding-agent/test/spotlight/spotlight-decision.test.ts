@@ -408,10 +408,10 @@ describe("opt-in decision-model fallback", () => {
 			true,
 		);
 		expect(capturedQuestions.every(question => question.instructions.length <= 1_000)).toBe(true);
-		expect(scores.slice(40, 48).every(score => score === 2)).toBe(true);
+		expect(scores.slice(40, 48).every(score => score >= 2 && score < 3)).toBe(true);
 		expect(scores[39]).toBe(1);
 		expect(scores[48]).toBe(1);
-		expect(scores.every(score => score === 0 || score === 1 || score === 2)).toBe(true);
+		expect(scores.every(score => score === 0 || score === 1 || (score >= 2 && score < 3))).toBe(true);
 
 		const wrapper = new Bm25DecisionFallbackScorer({
 			backend: "openai",
@@ -774,6 +774,44 @@ describe("opt-in decision-model fallback", () => {
 			totalTokens: 16,
 			outcome: "selected",
 		});
+	});
+
+	test("tight-budget shaping preserves the query-matching line last in a decision-selected block", async () => {
+		const lines = Array.from({ length: 200 }, (_, index) => {
+			const n = index + 1;
+			return n === 51
+				? "row 0051 lease renewal rejected clock skew payload padding padding"
+				: `row ${String(n).padStart(4, "0")} payload padding padding padding padding padding`;
+		});
+		const text = `${lines.join("\n")}\n`;
+		const server = serverWith(request => {
+			const questions = (request.body?.questions ?? []) as Array<{ name: string; instructions: string }>;
+			return choiceAnswers(questions, question =>
+				question.instructions.includes("clock skew") ? "relevant" : "irrelevant",
+			);
+		});
+		const scorer = new DecisionBlockSpotlightScorer({
+			backend: "openai",
+			baseUrl: `${server.url}/v1`,
+			authStorage: fakeAuthStorage("test-key"),
+			timeoutMs: 2_000,
+		});
+		const outcome = await shapeSpotlightResultDetailed({
+			text,
+			baselineText: text.slice(0, 620),
+			baselineTruncated: true,
+			toolKind: "bash",
+			context: makeContext({
+				task: "Find the lease renewal rejection reason",
+				recentTask: "Find the lease renewal rejection reason",
+				searchTerms: "clock skew",
+			}),
+			scorer,
+			minBytes: 1,
+			artifact: { save: async () => "art-tight" },
+		});
+		expect(outcome.shaped).not.toBeNull();
+		expect(outcome.shaped!.text).toContain("row 0051 lease renewal rejected clock skew payload");
 	});
 
 	test("candidate-bound falls back to today's output without calling the decision model", async () => {

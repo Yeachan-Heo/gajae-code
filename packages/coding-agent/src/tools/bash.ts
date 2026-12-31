@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@gajae-code/agent-core";
+import { estimateTextTokensHeuristic } from "@gajae-code/agent-core/compaction";
 import type { DecisionCredentialStore } from "@gajae-code/ai/decision-client";
 import type { Component } from "@gajae-code/tui";
 import { getKeybindings, ImageProtocol, TERMINAL, Text, visibleWidth } from "@gajae-code/tui";
@@ -75,12 +76,18 @@ import {
 import {
 	createOutboundRedactor,
 	createOutboundRedactorFromSnapshot,
+	isJsonProtocolText,
 	loadOutboundSecretSnapshot,
 	type OutboundRedactor,
 	type OutboundSecretSnapshot,
 	resolveSpotlightConfig,
+	resolveSpotlightDecisionConfig,
+	spotlightConfigProof,
+	spotlightTriggerBytes,
 } from "../spotlight/config";
 import { buildSpotlightCallContext } from "../spotlight/context";
+import { buildExhaustiveProjection } from "../spotlight/exhaustive";
+import { isExhaustiveRequest } from "../spotlight/intent";
 import { SPOTLIGHT_SEARCH_TERMS_FIELD, spotlightSearchTermsSchema } from "../spotlight/schema";
 import type { SpotlightCallContext } from "../spotlight/types";
 import { renderStatusLine } from "../tui";
@@ -112,6 +119,7 @@ import {
 	OutputMetaBuilder,
 	resolveBashOutputSinkHeadBytes,
 	resolveBashOutputSinkTailBytes,
+	resolveSpotlightExhaustiveMaxInlineBytes,
 	spotlightShapedTruncationMeta,
 	stripOutputNotice,
 } from "./output-meta";
@@ -1161,9 +1169,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				}),
 			);
 		} else {
+			const exhaustivePageable =
+				spotlightMeta?.stage === "exhaustive" && spotlightMeta.exhaustive?.pageable === true;
 			resultBuilder.truncationFromSummary(result, {
-				direction: "tail",
-				...(shortArtifactInBody ? { noticeOwner: "body" } : {}),
+				direction: exhaustivePageable ? "head" : "tail",
+				...(shortArtifactInBody || exhaustivePageable ? { noticeOwner: "body" } : {}),
 				...(artifactFailureOwnedByBody ? { artifactFailureNoticeOwner: "body" } : {}),
 			});
 		}
@@ -2847,43 +2857,160 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					prepared.processedOutput?.complete &&
 					prepared.processedOutput.text.length > 0
 				) {
+					const spotlightSourceText = prepared.processedOutput.text;
+					const spotlightSourceBytes = Buffer.byteLength(spotlightSourceText, "utf-8");
+					const spotlightTrigger = spotlightTriggerBytes(spotlightConfig, "bash");
+					const decisionFallbackEnabled =
+						spotlightConfig.url === undefined &&
+						resolveSpotlightDecisionConfig(this.session.settings) !== undefined;
+					const baselineMeta = new OutputMetaBuilder();
+					baselineMeta.truncationFromSummary(prepared.summary, { direction: "tail" });
+					const baselineText = `${prepared.summary.output}${formatOutputNotice(baselineMeta.get())}`;
 					const context = await spotlightInvocation?.context();
-					if (context) {
-						const baselineMeta = new OutputMetaBuilder();
-						baselineMeta.truncationFromSummary(prepared.summary, { direction: "tail" });
-						const baselineText = `${prepared.summary.output}${formatOutputNotice(baselineMeta.get())}`;
-						const spotlightOutcome = await shapeBashWithSpotlight({
-							settings: this.session.settings,
-							config: spotlightConfig,
-							context,
-							sourceText: prepared.processedOutput.text,
-							baselineText,
-							baselineTruncated: prepared.summary.truncated,
-							baseline: prepared.summary,
-							artifactPublisher: createBashArtifactPublisher(artifactPublication),
-							secretSnapshot: spotlightInvocation?.secretSnapshot,
-							decisionAuth: {
-								...(spotlightInvocation?.authStorage === undefined
-									? {}
-									: { authStorage: spotlightInvocation.authStorage }),
-								...(spotlightInvocation?.credentialSessionId === undefined
-									? {}
-									: { credentialSessionId: spotlightInvocation.credentialSessionId }),
+					if (!context) {
+						const baselineTokens = estimateTextTokensHeuristic(baselineText);
+						bridgeResult = {
+							...bridgeResult,
+							spotlight: {
+								version: 1,
+								enabled: true,
+								stage: "shaping",
+								outcome: "skipped",
+								reason: "redaction-failed",
+								sourceBytes: spotlightSourceBytes,
+								triggerBytes: spotlightTrigger,
+								tokensBefore: baselineTokens,
+								tokensAfter: baselineTokens,
+								...spotlightConfigProof(spotlightConfig),
+								decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
 							},
-							signal: runSignal ?? signal,
-						});
-						bridgeResult = { ...bridgeResult, spotlight: spotlightOutcome.decision };
-						const spotlightShape = spotlightOutcome.shaped;
-						if (spotlightShape) {
-							bridgeResult = {
-								...bridgeResult,
-								output: spotlightShape.text,
-								outputLines: spotlightShape.outputLines,
-								outputBytes: spotlightShape.outputBytes,
-								artifactId: spotlightShape.artifactId,
-								truncated: true,
-								shaping: spotlightShape.meta,
-							};
+						};
+					} else {
+						const artifactPublisher = createBashArtifactPublisher(artifactPublication);
+						let spotlightHandled = false;
+						if (
+							spotlightConfig.exhaustiveEnabled &&
+							isExhaustiveRequest(context) &&
+							spotlightSourceBytes >= spotlightTrigger &&
+							!isJsonProtocolText(spotlightSourceText)
+						) {
+							const projectionResult = await buildExhaustiveProjection({
+								sourceText: spotlightSourceText,
+								matchMode: "all-lines",
+								maxInlineBytes: resolveSpotlightExhaustiveMaxInlineBytes(this.session.settings),
+								signal: runSignal ?? signal,
+								saveArtifact: async (original: string): Promise<string | undefined> => {
+									if (runSignal?.aborted || signal?.aborted) return undefined;
+									const outcome = await awaitBoundedArtifactOperation(() =>
+										artifactPublisher(original, {
+											totalBytes: Buffer.byteLength(original, "utf-8"),
+											omittedBytes: 0,
+										}),
+									);
+									if (outcome.status !== "settled") return undefined;
+									const published = outcome.value;
+									if (
+										published.status !== "published" ||
+										published.artifactId.length === 0 ||
+										(published.omittedBytes ?? 0) > 0
+									) {
+										return undefined;
+									}
+									return published.artifactId;
+								},
+							});
+							if (projectionResult.ok) {
+								const projection = projectionResult.projection;
+								const projectionLines =
+									projection.text.length === 0
+										? 0
+										: (projection.text.match(/\n/g)?.length ?? 0) + (projection.text.endsWith("\n") ? 0 : 1);
+								const projectionMeta = {
+									version: 1 as const,
+									enabled: true as const,
+									stage: "exhaustive" as const,
+									outcome: "projected" as const,
+									reason: projection.completeInOutput
+										? ("complete-list" as const)
+										: ("pageable-original" as const),
+									sourceBytes: spotlightSourceBytes,
+									triggerBytes: spotlightTrigger,
+									tokensBefore: estimateTextTokensHeuristic(baselineText),
+									tokensAfter: estimateTextTokensHeuristic(projection.text),
+									...spotlightConfigProof(spotlightConfig),
+									decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
+									exhaustive: {
+										matchedLines: projection.matchedLines,
+										outputBytes: Buffer.byteLength(projection.text, "utf-8"),
+										pageable: projection.pageable,
+										...(projection.pages === undefined ? {} : { pages: projection.pages }),
+										...(projection.artifactId === undefined ? {} : { artifactId: projection.artifactId }),
+										completeInOutput: projection.completeInOutput,
+									},
+									...(projection.artifactId === undefined ? {} : { artifactId: projection.artifactId }),
+								};
+								bridgeResult = {
+									...bridgeResult,
+									output: projection.text,
+									outputLines: projectionLines,
+									outputBytes: Buffer.byteLength(projection.text, "utf-8"),
+									...(projection.artifactId === undefined ? {} : { artifactId: projection.artifactId }),
+									truncated: projection.pageable,
+									spotlight: projectionMeta,
+								};
+								spotlightHandled = true;
+							} else if (projectionResult.reason === "aborted") {
+								bridgeResult = {
+									...bridgeResult,
+									spotlight: {
+										version: 1,
+										enabled: true,
+										stage: "shaping",
+										outcome: "skipped",
+										reason: "aborted",
+										sourceBytes: spotlightSourceBytes,
+										triggerBytes: spotlightTrigger,
+										...spotlightConfigProof(spotlightConfig),
+										decisionFallback: { enabled: false, attempted: false },
+									},
+								};
+								spotlightHandled = true;
+							}
+						}
+						if (!spotlightHandled) {
+							const spotlightOutcome = await shapeBashWithSpotlight({
+								settings: this.session.settings,
+								config: spotlightConfig,
+								context,
+								sourceText: spotlightSourceText,
+								baselineText,
+								baselineTruncated: prepared.summary.truncated,
+								baseline: prepared.summary,
+								artifactPublisher,
+								secretSnapshot: spotlightInvocation?.secretSnapshot,
+								decisionAuth: {
+									...(spotlightInvocation?.authStorage === undefined
+										? {}
+										: { authStorage: spotlightInvocation.authStorage }),
+									...(spotlightInvocation?.credentialSessionId === undefined
+										? {}
+										: { credentialSessionId: spotlightInvocation.credentialSessionId }),
+								},
+								signal: runSignal ?? signal,
+							});
+							bridgeResult = { ...bridgeResult, spotlight: spotlightOutcome.decision };
+							const spotlightShape = spotlightOutcome.shaped;
+							if (spotlightShape) {
+								bridgeResult = {
+									...bridgeResult,
+									output: spotlightShape.text,
+									outputLines: spotlightShape.outputLines,
+									outputBytes: spotlightShape.outputBytes,
+									artifactId: spotlightShape.artifactId,
+									truncated: true,
+									shaping: spotlightShape.meta,
+								};
+							}
 						}
 					}
 				}

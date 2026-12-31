@@ -89,8 +89,10 @@ today's output rather than allocating unbounded per-line state.
 
 ### Opt-in decision-model fallback
 
-When `spotlight.decision.enabled` is true (default `false`) and Spotlight has
-no configured URL, `Bm25DecisionFallbackScorer` runs local BM25 first. The
+When `spotlight.decision.enabled` is the boolean `true` (default `false`) and Spotlight has
+no configured URL, `Bm25DecisionFallbackScorer` runs local BM25 first. Malformed decision
+settings are fail-closed: a non-boolean enable value, an unrecognized backend, or a
+non-http(s) base URL resolves no decision config and sends no decision request. The
 decision model is called only when BM25 returns no usable signal; it is never
 called when Spotlight is disabled, when BM25 returns scores, or for an
 enumerative/list-all request. It reuses the existing `DecisionClient`
@@ -106,10 +108,12 @@ instructions, not just block bodies, and 6,000 input tokens) and sent in one req
 response-size cap. Each block payload is compact and redacted: repeated
 digit-normalized templates are sent as a count plus one redacted sample line
 per template rather than duplicating every line. The model ranks blocks (it
-never supplies output text). Selected blocks receive score 2 and their adjacent
-neighbouring lines receive score 1, so ranking plus neighbouring context is kept
-without an absolute 0.5 or other score cutoff; final model-visible lines are
-always the original lines, never the normalized decision payload. The fallback
+never supplies output text). Selected blocks receive at least score 2, with a
+local query-term-overlap tiebreak inside each selected block so a query-matching
+line late in the block is not dropped first under a tight shaping budget; their
+adjacent neighbouring lines receive score 1, so ranking plus neighbouring context
+is kept without an absolute 0.5 or other score cutoff; final model-visible lines
+are always the original lines, never the normalized decision payload. The fallback
 runs only on large results still uncertain after local BM25 and never after an
 exact preview or exhaustive projection. The 10,000-candidate BM25 bound is also
 fail-closed when decision fallback is enabled: above the bound, today's output
@@ -138,7 +142,9 @@ change the schema and a session's prompt cache is not invalidated.
 The effective trigger is `max(spotlight.minBytes, 2600)` bytes for
 search-type results and `max(spotlight.minBytes, 3900)` bytes for Bash output.
 The default `2600` therefore means search starts at 2,600 bytes and Bash at
-3,900 bytes. Results below the trigger are left untouched.
+3,900 bytes; a non-numeric/malformed `spotlight.minBytes` falls back to that
+finite default instead of disabling the trigger. Results below the trigger are
+left untouched.
 
 When `secrets.enabled` is on, the complete source is redacted before it is split
 into scoring items so multiline secrets that span line items are masked, and
@@ -403,12 +409,15 @@ output rows and returns an exact count plus either the complete compact list
 (when it fits in the inline budget) or a bounded first page pointing to the saved
 original artifact with its exact full physical line range; the footer never
 enumerates unbounded per-match ranges. The inline budget is
-`min(10 KiB, tools.maxInlineResultBytes)` (10 KiB when that setting is 0).
-Exhaustive projection is intentionally exempt from the non-exhaustive
-never-larger bound because an all-match request may need the complete list
-beyond today's truncated baseline; it remains bounded by that inline budget and
-falls back to today's output if projection cannot fit or save a complete
-artifact. Grouped Search and AST results preserve their untrusted-content fence,
+`min(10 KiB, tools.maxInlineResultBytes)` (10 KiB when that setting is 0), with
+any post-shape output notice reserved out of that budget so the final inline
+result stays within the cap. Pageable Bash projections preserve the original
+output's total line/byte counts while marking the result truncated with a
+body-owned head-page notice. Exhaustive projection is intentionally exempt from
+the non-exhaustive never-larger bound because an all-match request may need the
+complete list beyond today's truncated baseline; it remains bounded by that
+inline budget and falls back to today's output if projection cannot fit or save
+a complete artifact. Grouped Search and AST results preserve their untrusted-content fence,
 retain group headers/context/notices as structure, and count only `*N|` match
 rows; Find counts path rows while excluding skipped-missing and timeout notices;
 Bash counts and labels non-empty output lines ("N non-empty output lines").

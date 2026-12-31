@@ -52,16 +52,36 @@ export interface SpotlightDecisionConfig {
 	readonly timeoutMs: number;
 }
 
-/** Resolve the opt-in decision fallback settings; undefined unless explicitly enabled. */
+/**
+ * Resolve the opt-in decision fallback settings; undefined unless explicitly
+ * enabled with a valid backend and base URL. Malformed settings fail closed so
+ * an invalid value can never trigger remote egress.
+ */
 export function resolveSpotlightDecisionConfig(settings: Settings | undefined): SpotlightDecisionConfig | undefined {
-	if (!settings?.get("spotlight.decision.enabled")) return undefined;
+	if (settings?.get("spotlight.decision.enabled") !== true) return undefined;
 	const rawBackend = settings.get("spotlight.decision.backend");
-	const backend: DecisionBackend =
-		rawBackend === "typesafe" ? "typesafe" : rawBackend === "opengateway" ? "opengateway" : "openai";
+	let backend: DecisionBackend;
+	if (rawBackend === undefined || rawBackend === "openai") backend = "openai";
+	else if (rawBackend === "typesafe") backend = "typesafe";
+	else if (rawBackend === "opengateway") backend = "opengateway";
+	else return undefined;
 	const rawModel = settings.get("spotlight.decision.model");
 	const model = typeof rawModel === "string" && rawModel.trim().length > 0 ? rawModel.trim() : undefined;
 	const rawBaseUrl = settings.get("spotlight.decision.baseUrl");
-	const baseUrl = typeof rawBaseUrl === "string" && rawBaseUrl.trim().length > 0 ? rawBaseUrl.trim() : undefined;
+	let baseUrl: string | undefined;
+	if (rawBaseUrl !== undefined && rawBaseUrl !== null) {
+		if (typeof rawBaseUrl !== "string") return undefined;
+		const configuredBaseUrl = rawBaseUrl.trim();
+		if (configuredBaseUrl) {
+			try {
+				const parsed = new URL(configuredBaseUrl);
+				if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
+			} catch {
+				return undefined;
+			}
+			baseUrl = configuredBaseUrl;
+		}
+	}
 	const configuredTimeout = Math.trunc(
 		settings.get("spotlight.decision.timeoutMs") ?? SPOTLIGHT_DECISION_TIMEOUT_DEFAULT_MS,
 	);
@@ -113,7 +133,8 @@ export function resolveSpotlightConfig(settings: Settings | undefined): Spotligh
 		SPOTLIGHT_TIMEOUT_MAX_MS,
 		Math.max(1, Number.isFinite(configuredTimeoutMs) ? configuredTimeoutMs : 2_000),
 	);
-	const minBytes = Math.max(1, Math.trunc(settings.get("spotlight.minBytes") ?? SPOTLIGHT_MIN_BYTES_DEFAULT));
+	const configuredMinBytes = Math.trunc(settings.get("spotlight.minBytes") ?? SPOTLIGHT_MIN_BYTES_DEFAULT);
+	const minBytes = Math.max(1, Number.isFinite(configuredMinBytes) ? configuredMinBytes : SPOTLIGHT_MIN_BYTES_DEFAULT);
 	return {
 		...(url !== undefined ? { url } : {}),
 		timeoutMs,

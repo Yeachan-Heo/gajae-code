@@ -20,5 +20,6 @@
 - Successful HTTP 2xx/3xx status lines no longer force Bash output to be kept; process exit/status lines and 4xx/5xx statuses remain protected.
 - Deferred and already-loaded `bash`, `search`, `find`, and `ast_grep` tool schemas now expose `searchTerms` consistently while Spotlight is enabled without changing disabled schemas, and local BM25 refuses results above its 10,000-candidate bound to keep today's output.
 - Grouped search headings now follow their selected content lines instead of crowding out the best-ranked match, and enumerative/list-all requests skip Spotlight shaping entirely.
+- Malformed `spotlight.decision.*` values, non-finite `spotlight.minBytes`, and invalid log-preview/redaction states fail closed with accurate local metadata; ACP client-terminal Bash shares exhaustive count/list projection, pageable Bash projections preserve original totals and inline notice budgets, and the opt-in decision fallback prioritizes query-matching lines inside a selected block.
 
 by [@snowykr](https://github.com/snowykr),

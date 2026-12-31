@@ -1169,8 +1169,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 					outputLines: number;
 					outputBytes: number;
 					artifactId?: string;
-					totalLines: number;
-					totalBytes: number;
+					pageable: boolean;
 			  }
 			| undefined;
 		let spotlightContextValue: SpotlightCallContext | undefined;
@@ -1235,8 +1234,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 						outputLines: projectionLines,
 						outputBytes: projectionBytes,
 						...(projection.artifactId === undefined ? {} : { artifactId: projection.artifactId }),
-						totalLines: projectionLines,
-						totalBytes: projectionBytes,
+						pageable: projection.pageable,
 					};
 					spotlightDecision = {
 						version: 1,
@@ -1391,9 +1389,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 						...(spotlightProjection.artifactId === undefined
 							? {}
 							: { artifactId: spotlightProjection.artifactId }),
-						totalLines: spotlightProjection.totalLines,
-						totalBytes: spotlightProjection.totalBytes,
-						truncated: false,
+						truncated: spotlightProjection.pageable,
 					}
 				: {}),
 			...(spotlightShape

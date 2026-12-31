@@ -1671,6 +1671,8 @@ async function shapeSearchResultWithSpotlight(args: {
 	// Match what wrappedExecute's appendOutputNotice will show the model today.
 	const baselineVisibleText = baselineBodyText + formatOutputNotice(existingMeta);
 	const postShapeNotice = formatOutputNotice(restMeta);
+	const postShapeNoticeBytes = Buffer.byteLength(postShapeNotice, "utf-8");
+	const exhaustiveBudget = resolveSpotlightExhaustiveMaxInlineBytes(settings) - postShapeNoticeBytes;
 
 	let branch: SessionEntry[] = [];
 	try {
@@ -1687,7 +1689,7 @@ async function shapeSearchResultWithSpotlight(args: {
 	});
 	const capability = sessionArtifactCapability(context?.sessionManager);
 
-	if (config.exhaustiveEnabled && isExhaustiveRequest(callContext)) {
+	if (config.exhaustiveEnabled && isExhaustiveRequest(callContext) && exhaustiveBudget > 0) {
 		const projectionResult = await buildExhaustiveProjection({
 			sourceText,
 			matchMode:
@@ -1696,7 +1698,7 @@ async function shapeSearchResultWithSpotlight(args: {
 					: toolName === "find"
 						? "find-paths"
 						: "all-lines",
-			maxInlineBytes: resolveSpotlightExhaustiveMaxInlineBytes(settings),
+			maxInlineBytes: exhaustiveBudget,
 			signal: args.signal,
 			...(capability
 				? {
@@ -1716,7 +1718,7 @@ async function shapeSearchResultWithSpotlight(args: {
 				sourceBytes,
 				triggerBytes,
 				tokensBefore: estimateTextTokensHeuristic(baselineVisibleText),
-				tokensAfter: estimateTextTokensHeuristic(projection.text),
+				tokensAfter: estimateTextTokensHeuristic(projection.text + postShapeNotice),
 				decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
 				exhaustive: {
 					matchedLines: projection.matchedLines,

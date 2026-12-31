@@ -14,7 +14,8 @@ import {
 	OPENAI_DEFAULT_MODEL,
 	TYPESAFE_DEFAULT_MODEL,
 } from "@gajae-code/ai/decision-client";
-import { Bm25SpotlightScorer } from "./bm25";
+import { tokenizeSearchText } from "../utils/bm25";
+import { Bm25SpotlightScorer, buildBm25Query } from "./bm25";
 import type {
 	SpotlightCallContext,
 	SpotlightDecisionFallbackMeta,
@@ -379,13 +380,27 @@ export class DecisionBlockSpotlightScorer implements SpotlightScorer {
 			);
 		}
 		const scores = Array.from<number>({ length: items.length }).fill(0);
-		// Selected block lines rank first; adjacent item lines get lower rank so the
+		// Selected block lines rank first; within a selected block, local query-term
+		// overlap breaks ties so a relevant line late in the block is not dropped
+		// first under a tight shaping budget. Adjacent lines get lower rank so the
 		// final selection includes neighbouring context without any score cutoff.
+		const query = buildBm25Query(context);
+		let totalQueryWeight = 0;
+		for (const weight of query.values()) totalQueryWeight += weight;
 		const selectedItems = new Set<number>();
 		for (const blockIndex of selectedBlocks) {
 			const block = blocksResult.blocks[blockIndex]!;
 			for (const itemIndex of block.itemIndexes) {
-				scores[itemIndex] = 2;
+				let overlap = 0;
+				if (totalQueryWeight > 0) {
+					const matchedTerms = new Set<string>();
+					for (const token of tokenizeSearchText(items[itemIndex]!)) {
+						if (matchedTerms.has(token) || !query.has(token)) continue;
+						matchedTerms.add(token);
+						overlap += query.get(token)!;
+					}
+				}
+				scores[itemIndex] = 2 + (totalQueryWeight > 0 ? overlap / totalQueryWeight : 0);
 				selectedItems.add(itemIndex);
 			}
 		}

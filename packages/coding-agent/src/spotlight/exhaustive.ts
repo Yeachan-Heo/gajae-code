@@ -103,7 +103,8 @@ export async function buildExhaustiveProjection(
 	input: BuildExhaustiveProjectionInput,
 ): Promise<ExhaustiveProjectionResult> {
 	if (input.signal?.aborted) return { ok: false, reason: "aborted" };
-	const maxInlineBytes = Math.max(512, input.maxInlineBytes ?? SPOTLIGHT_EXHAUSTIVE_MAX_INLINE_BYTES);
+	const maxInlineBytes = input.maxInlineBytes ?? SPOTLIGHT_EXHAUSTIVE_MAX_INLINE_BYTES;
+	if (!Number.isFinite(maxInlineBytes) || maxInlineBytes <= 0) return { ok: false, reason: "inline-budget" };
 	const matchMode = input.matchMode ?? "all-lines";
 	const countLabel = matchMode === "all-lines" ? "non-empty output lines" : "matching lines";
 	const parsed = parseSource(input.sourceText, matchMode);
