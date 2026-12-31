@@ -3952,6 +3952,26 @@ describe("journal closed", () => {
 	it.each([
 		false,
 		true,
+	])("role custody: refuses a pre-discovery receipt and tombstone exchange (prune: %s)", async prune => {
+		const fixture = makeFixture();
+		await publishPrepared(fixture, 2);
+		const ordinary = writeSession(fixture.scope, `gc-ordinary-${crypto.randomUUID()}`, fixture.cwd);
+		await backdate(ordinary, 90);
+		writeSession(fixture.scope, "newest-session", fixture.cwd);
+		const internal = path.join(fixture.scope.directoryPath, MANAGED_INTERNAL_DIRECTORY);
+		const receipts = path.join(internal, MANAGED_RECEIPTS_DIRECTORY);
+		const tombstones = path.join(internal, "tombstones");
+		fs.renameSync(receipts, `${receipts}.hold`);
+		fs.renameSync(tombstones, receipts);
+		fs.renameSync(`${receipts}.hold`, tombstones);
+		const before = snapshotTree(fixture.scope.directoryPath);
+		await runGc(fixture, prune);
+		expect(fs.existsSync(ordinary)).toBe(true);
+		expect(snapshotTree(fixture.scope.directoryPath)).toEqual(before);
+	});
+	it.each([
+		false,
+		true,
 	])("journal closed: completed owner_retired receipt with an absent transcript allows ordinary collection without rescanning a large fake opendir inventory (prune: %s)", async prune => {
 		const fixture = makeFixture();
 		const artifactsA = fixture.transcriptPath.slice(0, -".jsonl".length);

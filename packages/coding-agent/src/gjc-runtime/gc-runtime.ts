@@ -32,6 +32,7 @@ import { getDefault } from "../config/settings-schema";
 import { listHarnessRootRegistriesForGc } from "../harness-control-plane/storage";
 import { SessionIndex } from "../sdk/broker/session-index";
 import { UnsupportedStateVersionError } from "../sdk/broker/state-version";
+import { canonicalDeviceId, canonicalFileId } from "../sdk/session-readonly/inspection";
 import {
 	MANAGED_INTERNAL_DIRECTORY,
 	MANAGED_SESSION_BINDING_FILE,
@@ -55,6 +56,7 @@ import {
 	resolveHostSessionStorageModule,
 } from "../session/host-session-storage";
 import {
+	gcReservationKey,
 	inspectDisplacedGcTrees,
 	isArtifactSweepResidue,
 	LegacyArtifactGcFence,
@@ -66,7 +68,6 @@ import {
 	ManagedGcArtifactJournal,
 	resolveManagedGcScopeForRead,
 } from "../session/internal/managed-session-scope";
-
 import {
 	inspectSessionTranscriptFormatBounded,
 	probeSessionRetirement,
@@ -1311,13 +1312,15 @@ async function walkGcDiskTranscripts(input: {
 			if (!internal?.isDirectory() || internal.isSymbolicLink()) unverifiedScope = true;
 			else
 				try {
-					const roles = await fsp.readdir(path.join(directory, MANAGED_INTERNAL_DIRECTORY), {
-						withFileTypes: true,
-					});
-					const expected = MANAGED_GC_PROTOCOL_ROLES;
-					unverifiedScope =
-						roles.length !== expected.length ||
-						expected.some(name => !roles.some(role => role.name === name && role.isDirectory()));
+					const expected = new Set<string>(MANAGED_GC_PROTOCOL_ROLES);
+					const roles = await fsp.opendir(path.join(directory, MANAGED_INTERNAL_DIRECTORY), { bufferSize: 4 });
+					for await (const role of roles) {
+						if (!role.isDirectory() || !expected.delete(role.name)) {
+							unverifiedScope = true;
+							break;
+						}
+					}
+					unverifiedScope ||= expected.size !== 0;
 				} catch {
 					unverifiedScope = true;
 				}
@@ -1541,8 +1544,9 @@ async function runGcDiskSessions(input: {
 					transcript.fence.bindReservations(plannedDirectories, path.relative(surface.root, transcript.path));
 					try {
 						const sibling = await fsp.lstat(transcript.path.slice(0, -".jsonl".length), { bigint: true });
-						const target = plannedDirectories.get(`${sibling.dev}:${sibling.ino}`);
-						missing.delete(`${sibling.dev}:${sibling.ino}`);
+						const key = gcReservationKey(sibling.dev, sibling.ino);
+						const target = plannedDirectories.get(key);
+						missing.delete(key);
 						if (target !== undefined && target !== path.relative(surface.root, transcript.path)) {
 							transcript.fence.reserveSibling();
 							byPath.get(target)?.fence.reserveSibling();
@@ -2896,8 +2900,8 @@ async function removeGcDiskEntry(
 				const file = captureRegularFileIdentity(target, identity.size);
 				if (
 					!file ||
-					file.dev !== identity.dev ||
-					file.ino !== identity.ino ||
+					file.dev !== canonicalDeviceId(identity.dev) ||
+					file.ino !== canonicalFileId(identity.ino) ||
 					file.ctimeNs !== identity.ctimeNs ||
 					file.mtimeNs !== identity.mtimeNs
 				)
@@ -2909,14 +2913,14 @@ async function removeGcDiskEntry(
 				const result = exactUnlink(path.join(physicalParent, path.basename(target)), {
 					sha256: file.sha256,
 					quarantineName,
-					dev: identity.dev,
-					ino: identity.ino,
+					dev: file.dev,
+					ino: file.ino,
 					nlink: identity.nlink,
 					size: identity.size,
 					mtimeNs: identity.mtimeNs,
 					ctimeNs: identity.ctimeNs,
-					parentDev: parent.dev,
-					parentIno: parent.ino,
+					parentDev: canonicalDeviceId(parent.dev),
+					parentIno: canonicalFileId(parent.ino),
 					directory: false,
 				});
 				const recoveryPaths = [
@@ -2935,7 +2939,7 @@ async function removeGcDiskEntry(
 					return { removed: false, reason: `entry_remove_failed: ${result.code ?? "unknown"}`, withheld: true };
 				const debris = path.join(physicalParent, quarantineName);
 				const proof = captureRegularFileIdentity(debris, 0n);
-				if (proof && proof.dev === identity.dev && proof.ino === identity.ino && proof.size === 0) {
+				if (proof && proof.dev === file.dev && proof.ino === file.ino && proof.size === 0) {
 					// Renaming changes ctime. Bind only the inert zero-byte inode, its
 					// parent, single link, content and modification time across that rename.
 					const cleanup = exactUnlinkDirect(debris, {
@@ -2945,8 +2949,8 @@ async function removeGcDiskEntry(
 						mtimeNs: proof.mtimeNs,
 						sha256: proof.sha256,
 						size: 0n,
-						parentDev: parent.dev,
-						parentIno: parent.ino,
+						parentDev: canonicalDeviceId(parent.dev),
+						parentIno: canonicalFileId(parent.ino),
 						quarantineName: `.gjc-sweep-empty-${crypto.randomUUID()}`,
 					});
 					if (!cleanup.ok)

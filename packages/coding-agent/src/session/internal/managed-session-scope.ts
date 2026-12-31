@@ -124,6 +124,7 @@ import { verifyTaskArtifactOwnerPhysicalRetirement } from "../task-artifact-owne
 import { artifactTreePayloadAbsent, artifactTreeReplayCompatible } from "./artifact-tree-replay";
 import {
 	captureGcArtifactPlan,
+	gcReservationKey,
 	inspectDisplacedGcTrees,
 	LegacyArtifactGcFence,
 	RetirementPrefixBudget,
@@ -2271,8 +2272,8 @@ function managedGcJournalCapacity(): never {
 
 function managedGcDirectoryEvidence(stat: fs.BigIntStats): ManagedGcDirectoryEvidence {
 	return {
-		dev: stat.dev.toString(),
-		ino: stat.ino.toString(),
+		dev: canonicalDeviceId(stat.dev, ManagedSessionScopeTestHooks.platform ?? process.platform).toString(),
+		ino: canonicalFileId(stat.ino).toString(),
 		mtimeNs: stat.mtimeNs.toString(),
 		ctimeNs: stat.ctimeNs.toString(),
 		mode: stat.mode.toString(),
@@ -3308,6 +3309,33 @@ function managedGcOptionalReceiptDirectoryInventory(
 	return managedGcReceiptDirectoryInventory(scope, store, operation);
 }
 
+// A swap before discovery preserves the three names while hiding a journal.
+// Other roles can withhold deletion but never supply replay authority.
+function assertGcReceiptPlacement(
+	scope: ManagedScope,
+	store: ManagedSessionDescendantStore,
+	operation: ManagedGcInventoryOperation,
+): void {
+	for (const role of [MANAGED_LOCKS_DIRECTORY, MANAGED_TOMBSTONES_DIRECTORY]) {
+		const relative = `${MANAGED_INTERNAL_DIRECTORY}/${role}`;
+		managedGcReserveInventoryWork(operation);
+		if (!managedGcOptionalRoleIdentity(store, relative)) continue;
+		managedGcStreamDirectoryInventory(
+			path.join(scope.directoryPath, relative),
+			entry => {
+				if (
+					entry.name.toLowerCase().startsWith(MANAGED_GC_RETIREMENT_PREFIX) &&
+					!(role === MANAGED_LOCKS_DIRECTORY && isManagedGcLockRoleName(entry.name))
+				)
+					throw new Error("managed_gc_scope_authority_mismatch");
+				return false;
+			},
+			() => false,
+			operation,
+		);
+	}
+}
+
 function managedGcDiscoveryScopeFence(
 	scope: ManagedScope,
 	store: ManagedSessionDescendantStore,
@@ -4051,6 +4079,7 @@ function hasManagedGcRetirementJournalWithoutWorkspace(
 			const internalDirectoryIdentity = store.captureDirectoryIdentity(MANAGED_INTERNAL_DIRECTORY);
 			managedGcReserveInventoryWork(operation);
 			const locksDirectoryIdentity = managedGcOptionalRoleIdentity(store, MANAGED_GC_RETIREMENT_LOCKS);
+			assertGcReceiptPlacement(scope, store, operation);
 			const policy: ManagedSessionSecurityPolicy =
 				scope.platform === "win32" ? "windows-existing-verify-first" : "default";
 			managedGcReserveInventoryWork(operation, 2);
@@ -4106,7 +4135,7 @@ function rememberReservation(
 ): void {
 	const dir = prepared.artifactPlan?.directory;
 	if (!dir) return;
-	const key = `${dir.dev}:${dir.ino}`;
+	const key = gcReservationKey(dir.dev, dir.ino);
 	const source = path.relative(scope.sessionsRoot, prepared.transcriptPath);
 	if (index.has(key) && index.get(key) !== source) throw new Error("retirement_journal_protected");
 	index.set(key, source);
@@ -4259,6 +4288,9 @@ async function discoverManagedGcSessionRetirementReceiptsWithOperation(
 				!binding.bytes.equals(bindingBytes)
 			)
 				throw new Error("managed_gc_scope_authority_mismatch");
+			// Disk collection consumes these pins. The protocol inspector already
+			// inventories and validates every role under this same operation budget.
+			if (input.onScopeRolePins) assertGcReceiptPlacement(scope, store, operation);
 			const scopeFence = managedGcDiscoveryScopeFence(
 				scope,
 				store,

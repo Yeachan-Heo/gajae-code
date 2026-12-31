@@ -811,6 +811,9 @@ async function retireGcOwnerTranscript(
 		return cleanupPending("transcript_not_deleted", evidence, ownerOutcome, true, "transcript");
 	} catch (error) {
 		if (receipt?.state === "prepared" && !artifactsRemoved) {
+			const removed = receipt.artifactPlan?.directory;
+			if (removed && target.legacyArtifactGcFence.removedPlan(target.transcriptPath, removed))
+				return unknownPreparedEffect(errorMessage(error));
 			// Native capture may reject a newly arrived link without returning its name.
 			const refusal = target.legacyArtifactGcFence.recheck(target.transcriptPath);
 			if (refusal) return unknownPreparedEffect(refusal);

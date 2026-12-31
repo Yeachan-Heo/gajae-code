@@ -2107,7 +2107,7 @@ export class ManagedSessionDescendantStore {
 				return null;
 			}
 			if (named.isSymbolicLink()) throw new Error(`Managed path contains symlink: ${canonicalPath}`);
-			if (!named.isDirectory() || canonicalFileId(named.dev) !== this.#subtreeRoot.dev)
+			if (!named.isDirectory() || canonicalDeviceId(named.dev, managedStoragePlatform()) !== this.#subtreeRoot.dev)
 				throw new Error("unsafe_artifacts");
 			const fd = fs.openSync(
 				canonicalPath,
@@ -2123,7 +2123,11 @@ export class ManagedSessionDescendantStore {
 				);
 				if (!security.ok) throw securityError(canonicalPath, security);
 				assertManagedDirectoryRoot(current);
-				current = { canonicalPath, dev: canonicalFileId(named.dev), ino: canonicalFileId(named.ino) };
+				current = {
+					canonicalPath,
+					dev: canonicalDeviceId(named.dev, managedStoragePlatform()),
+					ino: canonicalFileId(named.ino),
+				};
 				assertManagedDirectoryRoot(current);
 			} finally {
 				fs.closeSync(fd);
@@ -5944,7 +5948,10 @@ function openPublishedLease(lockPath: string, pin: ManagedLockDirectoryPin, reco
 	);
 	if (created === "exists") throw Object.assign(new Error("lock already exists"), { code: "EEXIST" });
 	const named = fs.lstatSync(lockPath, { bigint: true });
-	if (`${canonicalFileId(named.dev)}:${canonicalFileId(named.ino)}` !== created || named.nlink !== 1n)
+	if (
+		`${canonicalDeviceId(named.dev, managedStoragePlatform())}:${canonicalFileId(named.ino)}` !== created ||
+		named.nlink !== 1n
+	)
 		throw new Error("managed_lock_identity_changed");
 	return openVerifiedLockReleaseDescriptor(lockPath, named);
 }
@@ -5963,7 +5970,7 @@ export async function acquireManagedLock(
 		const named = fs.lstatSync(locksDirectory, { bigint: true });
 		if (
 			!named.isDirectory() ||
-			canonicalFileId(named.dev).toString() !== pin.dev ||
+			canonicalDeviceId(named.dev, managedStoragePlatform()).toString() !== pin.dev ||
 			canonicalFileId(named.ino).toString() !== pin.ino
 		)
 			throw new Error("managed_lock_directory_invalid");

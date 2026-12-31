@@ -2,7 +2,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as util from "node:util";
-import { MANAGED_ARTIFACT_MAX_FILES } from "../../sdk/session-readonly/inspection";
+import { canonicalDeviceId, canonicalFileId, MANAGED_ARTIFACT_MAX_FILES } from "../../sdk/session-readonly/inspection";
 import { GC_ARTIFACT_QUARANTINE_NAME, type ManagedGcArtifactPlan } from "./managed-gc-retirement-codec";
 
 /** Shared across discovery, retirement and per-file sweep. Unverifiable
@@ -82,11 +82,17 @@ type Refusal =
 	| "artifact_quarantine_retained"
 	| "artifact_directory_changed";
 
+// A reservation can only withhold deletion. On Windows a volume serial
+// can change, so a file ID collision across volumes must also withhold.
+// Positive removal authority always requires the full directory identity.
+export function gcReservationKey(dev: string | bigint, ino: string | bigint): string {
+	return `${process.platform === "win32" ? "win" : canonicalDeviceId(BigInt(dev))}:${canonicalFileId(BigInt(ino))}`;
+}
 function directoryIdentity(root: fs.BigIntStats): NonNullable<ManagedGcArtifactPlan["directory"]> {
 	if (!root.isDirectory() || root.isSymbolicLink()) throw new Error("artifact_namespace_check_failed");
 	return {
-		dev: String(root.dev),
-		ino: String(root.ino),
+		dev: String(canonicalDeviceId(root.dev)),
+		ino: String(canonicalFileId(root.ino)),
 		nlink: String(root.nlink),
 		size: String(root.size),
 		mtimeNs: String(root.mtimeNs),
@@ -124,7 +130,7 @@ export function inspectDisplacedGcTrees(
 				const child = path.join(current, entry.name);
 				const stat = fs.lstatSync(child, { bigint: true });
 				if (!stat.isDirectory()) throw new Error("artifact_directory_changed");
-				const source = reservations?.get(`${stat.dev}:${stat.ino}`);
+				const source = reservations?.get(gcReservationKey(stat.dev, stat.ino));
 				const location = path.relative(sessionsRoot, child);
 				if (source && `${location}.jsonl` !== source) observe?.(source, location);
 				pending.push(child);
@@ -200,7 +206,10 @@ export class LegacyArtifactGcFence {
 			const current = fs.lstatSync(directory, { bigint: true });
 			// Unlink changes the sibling itself, never its parent. A round trip
 			// through another scope changes both even when dev:ino is unchanged.
-			if (this.#initialRoot === `${current.dev}:${current.ino}` && generation === this.sweepGeneration(directory))
+			if (
+				this.#initialRoot === `${canonicalDeviceId(current.dev)}:${canonicalFileId(current.ino)}` &&
+				generation === this.sweepGeneration(directory)
+			)
 				this.#rootChange = current.ctimeNs;
 			else this.reserveSibling();
 		} catch {
@@ -213,7 +222,11 @@ export class LegacyArtifactGcFence {
 		this.#children ??= new Map();
 		const children = this.#children;
 		if (!stat.isDirectory() || children.size >= MANAGED_ARTIFACT_MAX_FILES) this.reserveSibling();
-		else children.set(`${stat.dev}:${stat.ino}`, { path: child, ctimeNs: stat.ctimeNs });
+		else
+			children.set(`${canonicalDeviceId(stat.dev)}:${canonicalFileId(stat.ino)}`, {
+				path: child,
+				ctimeNs: stat.ctimeNs,
+			});
 	}
 
 	observeNestedDirectory(
@@ -238,7 +251,11 @@ export class LegacyArtifactGcFence {
 		for (const [identity, child] of this.#children) {
 			try {
 				const stat = fs.lstatSync(child.path, { bigint: true });
-				if (stat.isDirectory() && `${stat.dev}:${stat.ino}` === identity && stat.ctimeNs === child.ctimeNs)
+				if (
+					stat.isDirectory() &&
+					`${canonicalDeviceId(stat.dev)}:${canonicalFileId(stat.ino)}` === identity &&
+					stat.ctimeNs === child.ctimeNs
+				)
 					continue;
 			} catch {
 				/* A missing subtree cannot authorize recursive deletion. */
@@ -288,7 +305,7 @@ export class LegacyArtifactGcFence {
 
 	bindInitialRoot(root: string): void {
 		const stat = fs.lstatSync(root, { bigint: true, throwIfNoEntry: false });
-		this.#initialRoot = stat ? `${stat.dev}:${stat.ino}` : null;
+		this.#initialRoot = stat ? `${canonicalDeviceId(stat.dev)}:${canonicalFileId(stat.ino)}` : null;
 		this.#rootChange = stat?.ctimeNs;
 	}
 
@@ -298,7 +315,7 @@ export class LegacyArtifactGcFence {
 	}
 
 	observeIdentity(dev: string, ino: string, nested = false): void {
-		const source = this.#reservations?.get(`${dev}:${ino}`);
+		const source = this.#reservations?.get(gcReservationKey(dev, ino));
 		if (
 			(source && (nested || source !== this.#source)) ||
 			(nested && this.#initialRoot !== undefined && !this.#children?.has(`${dev}:${ino}`))
@@ -338,7 +355,7 @@ export class LegacyArtifactGcFence {
 	checkDirectory(root: fs.BigIntStats): Refusal | undefined {
 		if (
 			this.#initialRoot !== undefined &&
-			(this.#initialRoot !== `${root.dev}:${root.ino}` ||
+			(this.#initialRoot !== `${canonicalDeviceId(root.dev)}:${canonicalFileId(root.ino)}` ||
 				(this.#rootChange !== root.ctimeNs && this.#reason !== "artifact_namespace_present")) &&
 			!this.#plan
 		) {
@@ -359,12 +376,23 @@ export class LegacyArtifactGcFence {
 			const base = name.toLowerCase().replace(/\.removing$/u, "");
 			const managed = /^\.gjc-delete-[0-9a-f]{64}-artifacts-\d+$/u.test(base);
 			const planned = this.#plan?.directory;
-			if (!managed && planned && transcriptPath && name !== path.basename(transcriptPath, ".jsonl")) {
+			// Once this invocation proved exact removal, a new directory can reuse
+			// its inode. The reserved quarantine name still blocks independently.
+			if (
+				!managed &&
+				planned &&
+				transcriptPath &&
+				!this.removedPlan(transcriptPath, planned) &&
+				name !== path.basename(transcriptPath, ".jsonl")
+			) {
 				const other = fs.lstatSync(path.join(path.dirname(transcriptPath), name), {
 					bigint: true,
 					throwIfNoEntry: false,
 				});
-				if (other?.isDirectory() && String(other.dev) === planned.dev && String(other.ino) === planned.ino) {
+				if (
+					other?.isDirectory() &&
+					gcReservationKey(other.dev, other.ino) === gcReservationKey(planned.dev, planned.ino)
+				) {
 					this.#reason = "artifact_quarantine_retained";
 					return;
 				}
