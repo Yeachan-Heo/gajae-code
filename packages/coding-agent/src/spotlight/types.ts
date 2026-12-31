@@ -69,7 +69,7 @@ export interface SpotlightDecisionFallbackMeta {
 	readonly enabled: boolean;
 	readonly attempted: boolean;
 	readonly outcome?: "selected" | "no-match" | "all-relevant" | "failed" | "capped" | "aborted";
-	readonly backend?: "openai" | "typesafe";
+	readonly backend?: "openai" | "typesafe" | "opengateway";
 	readonly blocks?: number;
 	readonly requests?: number;
 	readonly inputTokens?: number;
