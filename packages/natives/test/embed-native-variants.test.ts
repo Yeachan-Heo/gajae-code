@@ -65,6 +65,7 @@ describe("embed native variant selection", () => {
 			windowsPayloadAbsentExpected: () => false,
 			retireTranscript: () => ({}),
 			recoverTranscriptRetirements: () => ({}),
+			createPinnedLockFile: () => undefined,
 			RecoveryFsRoot: class {
 				renameManagedFileNoReplaceAsync() {
 					return Promise.resolve();
@@ -86,6 +87,9 @@ describe("embed native variant selection", () => {
 		expect(missingRequiredAddonExports({ ...addon, retireTranscript: undefined })).toEqual(["retireTranscript"]);
 		expect(missingRequiredAddonExports({ ...addon, recoverTranscriptRetirements: undefined })).toEqual([
 			"recoverTranscriptRetirements",
+		]);
+		expect(missingRequiredAddonExports({ ...addon, createPinnedLockFile: undefined })).toEqual([
+			"createPinnedLockFile",
 		]);
 	});
 

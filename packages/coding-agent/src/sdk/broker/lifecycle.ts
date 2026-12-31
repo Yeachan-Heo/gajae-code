@@ -2,6 +2,7 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import type { NativeExactFileIdentity, NativeExactUnlinkResult } from "@gajae-code/natives";
 import { type InheritedLaunchBinding, isInheritedLaunchBinding } from "../inherited-context";
@@ -643,7 +644,7 @@ export function setEnsureReusableNodeModulesForTest(
 
 let lifecycleHostPlatformForTest: NodeJS.Platform | undefined;
 
-/** Deterministic platform seam for Windows-only ready-then-exit tolerance. */
+/** Deterministic platform seam for host-platform lifecycle behavior. */
 export function setLifecycleHostPlatformForTest(platform: NodeJS.Platform | undefined): void {
 	lifecycleHostPlatformForTest = platform;
 }
@@ -5510,9 +5511,14 @@ export async function readSessionLifecycleFailureForTest(
 type SignalTarget = {
 	locator: { stateRoot: string };
 	pid: number;
+	endpointGeneration?: number;
 	lifecycleRequestId?: string;
 	processIncarnation?: string;
+	hostIncarnation?: string;
+	terminal?: boolean;
 };
+
+type DurableSignalProof = { pid: number; incarnation: string };
 
 /**
  * The spawn-time marker is the strongest evidence — the broker itself wrote it for
@@ -5522,19 +5528,71 @@ type SignalTarget = {
  * source it started with. The registration its host published into the broker-owned
  * index carries the same pid-to-incarnation binding, outlives the workspace, and is
  * therefore consulted when the marker is absent. A marker naming a different process
- * is contradiction rather than absence and still refuses the signal, and either
- * source is only accepted while the pid's current OS incarnation still matches it.
+ * is contradiction rather than absence and still refuses the signal. A marker is only
+ * accepted while its pid and incarnation name the current OS process; when the row
+ * carries a lifecycle request or a pinned effective incarnation, the marker must
+ * match that authority too. Legacy unretired rows without either require a live
+ * matching broker registration, and marker-less rows require an explicit process
+ * incarnation on the row (owner-routed rows omit it on purpose).
  */
-async function hasDurableProcessIdentity(target: SignalTarget, id: string, expected?: EffectMarker): Promise<boolean> {
+async function hasDurableProcessIdentity(
+	broker: BrokerIndex,
+	target: SignalTarget,
+	id: string,
+	expected?: EffectMarker,
+): Promise<DurableSignalProof | undefined> {
+	if (expected && target.pid !== expected.pid) return undefined;
+	const targetIncarnation = effectiveCloseIncarnation(target);
+	if (expected) {
+		if (target.lifecycleRequestId !== undefined && target.lifecycleRequestId !== expected.effectMarker)
+			return undefined;
+		if (targetIncarnation !== undefined && targetIncarnation !== expected.incarnation) return undefined;
+	}
+	// Read the marker before any awaited work that can race a PID reuse. The OS
+	// incarnation is sampled last, after every filesystem and index check.
 	const marker = await readEffectMarker(lifecycleMarkerPath(target.locator.stateRoot, id));
-	if (marker)
-		return (
-			marker.pid === target.pid &&
-			(!expected || sameEffectMarker(marker, expected)) &&
-			marker.incarnation === processIncarnation(target.pid)
-		);
-	if (expected && (expected.pid !== target.pid || target.lifecycleRequestId !== expected.effectMarker)) return false;
-	return target.processIncarnation !== undefined && target.processIncarnation === processIncarnation(target.pid);
+	let legacyLiveRegistration = false;
+	if (marker) {
+		if (marker.pid !== target.pid) return undefined;
+		if (expected) {
+			if (!sameEffectMarker(marker, expected)) return undefined;
+		} else if (targetIncarnation !== undefined) {
+			if (marker.incarnation !== targetIncarnation) return undefined;
+		} else {
+			if (target.terminal === true || typeof target.endpointGeneration !== "number") return undefined;
+			legacyLiveRegistration = broker.index
+				.listSessionIdentities(undefined, new Set([id]))
+				.some(
+					candidate =>
+						candidate.sessionId === id &&
+						candidate.pid === target.pid &&
+						candidate.endpointGeneration === target.endpointGeneration &&
+						candidate.terminal === false &&
+						candidate.terminalUncertain !== true,
+				);
+			if (!legacyLiveRegistration) return undefined;
+		}
+	} else if (expected) {
+		if (target.lifecycleRequestId !== expected.effectMarker) return undefined;
+		if (targetIncarnation === undefined || targetIncarnation !== expected.incarnation) return undefined;
+	} else if (target.processIncarnation === undefined) {
+		// Without a lifecycle request or marker, dev's contract requires an explicit
+		// process incarnation on the row. Owner-routed rows omit it on purpose so
+		// hostIncarnation alone can never authorize signalling a shared owner.
+		return undefined;
+	}
+	const currentIncarnation = processIncarnation(target.pid);
+	if (currentIncarnation === undefined) return undefined;
+	if (marker) {
+		if (marker.incarnation !== currentIncarnation) return undefined;
+		return { pid: target.pid, incarnation: currentIncarnation };
+	}
+	if (expected) {
+		if (targetIncarnation !== currentIncarnation) return undefined;
+		return { pid: target.pid, incarnation: currentIncarnation };
+	}
+	if (target.processIncarnation !== currentIncarnation) return undefined;
+	return { pid: target.pid, incarnation: currentIncarnation };
 }
 
 async function hasOwnedReadinessEvidence(
@@ -5844,7 +5902,7 @@ async function removeOwnedLifecycleArtifacts(
 		} catch {
 			return false;
 		}
-		if (parsed.pid !== expected.pid || observeProcess(expected.pid, expected.incarnation) !== "exited") return false;
+		if (parsed.pid !== expected.pid) return false;
 		if (createHash("sha256").update(endpoint.bytes).digest("hex") !== endpoint.digest) return false;
 		// Bind the deletion to the expected process incarnation and endpoint
 		// identity, rechecking immediately before unlink: a successor launch for
@@ -5856,6 +5914,7 @@ async function removeOwnedLifecycleArtifacts(
 		const preUnlinkMarker = await readEffectMarker(lifecycleMarkerPath(root, id));
 		if (!lifecycleProofWithinDeadline(proofBudget)) return false;
 		if (!preUnlinkMarker || !sameEffectMarker(preUnlinkMarker, expected)) return false;
+		if (observeProcess(expected.pid, expected.incarnation) !== "exited") return false;
 		const endpointRemoval = exactUnlinkLifecycleFile(
 			endpointSource,
 			endpoint.identity,
@@ -6153,7 +6212,7 @@ async function terminateSpawnedChild(
 		observation = observe();
 	}
 	if (observation === "alive") {
-		if (!(await signalVerifiedSession({ locator: { stateRoot: root }, pid }, id, "SIGTERM", expected))) {
+		if (!(await signalVerifiedSession(broker, { locator: { stateRoot: root }, pid }, id, "SIGTERM", expected))) {
 			observation = observe();
 			await recheckOwnedExitObservation();
 			if (observation !== "exited") {
@@ -6167,7 +6226,7 @@ async function terminateSpawnedChild(
 		}
 	}
 	if (observation === "alive") {
-		if (!(await signalVerifiedSession({ locator: { stateRoot: root }, pid }, id, "SIGKILL", expected))) {
+		if (!(await signalVerifiedSession(broker, { locator: { stateRoot: root }, pid }, id, "SIGKILL", expected))) {
 			observation = observe();
 			await recheckOwnedExitObservation();
 			if (observation !== "exited") {
@@ -6341,6 +6400,7 @@ async function terminateSpawnedChild(
 }
 
 async function signalVerifiedSession(
+	broker: BrokerIndex,
 	record: SignalTarget,
 	id: string,
 	signal: NodeJS.Signals,
@@ -6351,13 +6411,31 @@ async function signalVerifiedSession(
 	// observation positively classifies the pid as absent. Treat that as a
 	// successful no-op so close can continue with endpoint/index cleanup rather
 	// than escalating to an unverifiable signal and reporting terminal uncertainty.
-	if (!(await hasDurableProcessIdentity(record, id, expected)))
+	if (!(await hasDurableProcessIdentity(broker, record, id, expected)))
 		return observeProcessIncarnation(record.pid).status === "absent";
 	try {
-		if (!(await hasDurableProcessIdentity(record, id, expected)))
+		const proof = await hasDurableProcessIdentity(broker, record, id, expected);
+		if (!proof) return observeProcessIncarnation(record.pid).status === "absent";
+		if (processIncarnation(record.pid) !== proof.incarnation)
 			return observeProcessIncarnation(record.pid).status === "absent";
-		process.kill(record.pid, signal);
-		return true;
+		const signalNumber = os.constants.signals[signal];
+		if (signalNumber === undefined) return false;
+		const hostPlatform = lifecycleHostPlatform();
+		if (hostPlatform === "linux" || hostPlatform === "win32") {
+			// Bind delivery to the verified OS incarnation where the platform supports
+			// it (pidfd on Linux, process handle on Windows) so a later pid reuse cannot
+			// redirect the signal to another process.
+			const reference = nativeLifecycle().Process.fromPid(record.pid);
+			if (!reference) return observeProcessIncarnation(record.pid).status === "absent";
+			if (reference.incarnation !== proof.incarnation) return false;
+			if (reference.signalRoot(signalNumber)) return true;
+			return observeProcessIncarnation(record.pid).status === "absent";
+		}
+		// Platforms without an identity-bound signal primitive (Darwin) cannot pin
+		// delivery to the verified incarnation: a raw process.kill after the
+		// incarnation check leaves a pid-reuse window that can signal a successor.
+		// Fail closed; close callers record terminal uncertainty after the bounded wait.
+		return false;
 	} catch {
 		return observeProcessIncarnation(record.pid).status === "absent";
 	}
@@ -6379,6 +6457,7 @@ async function removeExactDeadSessionEndpoint(
 	attempt = 0,
 	authorizedSource?: string,
 	durablePlaceholders?: Set<string>,
+	processExitObserver?: StableProcessExitObserver,
 ): Promise<boolean> {
 	if (record.endpointMtimeMs === undefined) return await endpointRemoved(record.locator.stateRoot, id);
 	await broker.index.refresh();
@@ -6477,6 +6556,7 @@ async function removeExactDeadSessionEndpoint(
 			return false;
 		await handle.close();
 		handle = undefined;
+		if (!observedProcessExited(record.pid, record.processIncarnation, processExitObserver)) return false;
 		const removed = exactUnlinkLifecycleFile(
 			endpointSource,
 			{
@@ -6514,6 +6594,7 @@ async function removeExactDeadSessionEndpoint(
 				attempt + 1,
 				removed.detachedPath,
 				durablePlaceholders,
+				processExitObserver,
 			);
 		return false;
 	} catch {
@@ -6645,7 +6726,17 @@ async function waitForClose(
 					file => durablePlaceholders.add(path.resolve(file)),
 				);
 			if (retainedUnknown) return false;
-			if (!(await removeExactDeadSessionEndpoint(broker, id, record, 0, undefined, durablePlaceholders)))
+			if (
+				!(await removeExactDeadSessionEndpoint(
+					broker,
+					id,
+					record,
+					0,
+					undefined,
+					durablePlaceholders,
+					processExitObserver,
+				))
+			)
 				return false;
 			if (
 				expected &&
@@ -8416,7 +8507,15 @@ type CloseRecord = {
 	lifecycleRequestId?: string;
 	closeCapability?: string;
 	processIncarnation?: string;
+	hostIncarnation?: string;
 };
+
+function effectiveCloseIncarnation(
+	record: Pick<CloseRecord, "hostIncarnation" | "processIncarnation">,
+): string | undefined {
+	const incarnation = record.hostIncarnation ?? record.processIncarnation;
+	return typeof incarnation === "string" && incarnation.length > 0 ? incarnation : undefined;
+}
 
 function requestedCloseAuthority(input: Input): { authority: CloseAuthority | undefined } | { error: BrokerResponse } {
 	const endpointGeneration = input.endpointGeneration;
@@ -8496,6 +8595,7 @@ async function revalidateCloseGeneration(
 	id: string,
 	expected: CloseRecord,
 	authority: CloseAuthority | undefined,
+	signalAuthority: EffectMarker | undefined,
 ): Promise<BrokerResponse | undefined> {
 	await broker.index.refresh();
 	const current = broker.index.listSessions().sessions.find(session => session.sessionId === id);
@@ -8507,9 +8607,41 @@ async function revalidateCloseGeneration(
 		expected.endpointMtimeMs = current.endpointMtimeMs;
 		return undefined;
 	}
-	return authority && current && sameCloseGeneration(expected, current) && sameCloseAuthority(authority, current, id)
-		? undefined
-		: fail("endpoint_stale", "session endpoint is stale");
+	const sameLiveGeneration =
+		authority !== undefined &&
+		current !== undefined &&
+		sameCloseGeneration(expected, current) &&
+		sameCloseAuthority(authority, current, id);
+	if (sameLiveGeneration) return undefined;
+	// Once a host unregisters, the public authority may switch to a generation-0
+	// handover fence row while that same host finishes disposing. That is the
+	// target generation retiring, not a successor: escalation after the bounded
+	// graceful wait must still be able to signal the identified process.
+	const identities = broker.index.listSessionIdentities(undefined, new Set([id]));
+	const hasLiveSuccessor = identities.some(
+		candidate =>
+			candidate.live &&
+			candidate.endpointGeneration > 0 &&
+			!(candidate.endpointGeneration === expected.endpointGeneration && candidate.pid === expected.pid),
+	);
+	if (!hasLiveSuccessor && signalAuthority !== undefined) {
+		const expectedIncarnation = effectiveCloseIncarnation(expected);
+		const retired = identities.some(candidate => {
+			if (!candidate.terminal || candidate.terminalUncertain) return false;
+			if (
+				expectedIncarnation === undefined ||
+				effectiveCloseIncarnation(candidate) !== expectedIncarnation ||
+				candidate.lifecycleRequestId !== signalAuthority.effectMarker
+			)
+				return false;
+			if (authority) {
+				return sameCloseEndpointIdentity(expected, candidate) && sameCloseAuthority(authority, candidate, id);
+			}
+			return sameCloseEndpointIdentity(expected, candidate) || sameCloseStoredProcessIdentity(expected, candidate);
+		});
+		if (retired) return undefined;
+	}
+	return fail("endpoint_stale", "session endpoint is stale");
 }
 
 function isTransportFailure(error: unknown): error is SdkClientError {
@@ -9556,9 +9688,12 @@ async function executeLifecycleResponse(
 		if (requestedAuthority.authority && !sameCloseAuthority(requestedAuthority.authority, record, id))
 			return fail("endpoint_stale", "session endpoint is stale");
 		await broker.ledger.transition(identity, "effect_started", { intendedSessionId: id, effectMarker: randomUUID() });
+		const signalIncarnation = effectiveCloseIncarnation(record);
 		const signalAuthority: EffectMarker | undefined =
-			typeof record.lifecycleRequestId === "string" && typeof record.processIncarnation === "string"
-				? { pid: record.pid, effectMarker: record.lifecycleRequestId, incarnation: record.processIncarnation }
+			typeof record.lifecycleRequestId === "string" &&
+			record.lifecycleRequestId.length > 0 &&
+			signalIncarnation !== undefined
+				? { pid: record.pid, effectMarker: record.lifecycleRequestId, incarnation: signalIncarnation }
 				: undefined;
 		let processExitObserver = stableProcessExitObserver(record);
 
@@ -9652,7 +9787,13 @@ async function executeLifecycleResponse(
 					refreshedEndpoint.token !== endpoint.token
 				)
 					return fail("endpoint_stale", "session endpoint is stale");
-				const stale = await revalidateCloseGeneration(broker, id, record, requestedAuthority.authority);
+				const stale = await revalidateCloseGeneration(
+					broker,
+					id,
+					record,
+					requestedAuthority.authority,
+					signalAuthority,
+				);
 				if (stale) return stale;
 				// A launched host proves the close with its lifecycle request; a host whose owner
 				// closes the session in place, with the close marker it published.
@@ -9715,7 +9856,13 @@ async function executeLifecycleResponse(
 				return fail("close_refused", "Session endpoint could not accept an idle-fenced close.", undefined, {
 					closeDispatched,
 				});
-			const stale = await revalidateCloseGeneration(broker, id, record, requestedAuthority.authority);
+			const stale = await revalidateCloseGeneration(
+				broker,
+				id,
+				record,
+				requestedAuthority.authority,
+				signalAuthority,
+			);
 			if (stale) return stale;
 			processExitObserver ??= stableProcessExitObserver(record);
 			const exited =
@@ -9724,7 +9871,7 @@ async function executeLifecycleResponse(
 					processIncarnationForBroker(broker, value),
 				) === "exited";
 			if (!exited) {
-				if (!(await signalVerifiedSession(record, id, "SIGTERM", signalAuthority)))
+				if (!(await signalVerifiedSession(broker, record, id, "SIGTERM", signalAuthority)))
 					return fail(
 						"close_refused",
 						"Session endpoint is unavailable and its durable process identity could not be verified.",
@@ -9748,9 +9895,15 @@ async function executeLifecycleResponse(
 				"The session's owner accepted the close but did not let go of the session in time; its process is never signalled.",
 			);
 		if (!closed && !usedSignalFallback) {
-			const stale = await revalidateCloseGeneration(broker, id, record, requestedAuthority.authority);
+			const stale = await revalidateCloseGeneration(
+				broker,
+				id,
+				record,
+				requestedAuthority.authority,
+				signalAuthority,
+			);
 			if (stale) return stale;
-			if (!(await signalVerifiedSession(record, id, "SIGTERM", signalAuthority))) {
+			if (!(await signalVerifiedSession(broker, record, id, "SIGTERM", signalAuthority))) {
 				await recordTerminalUncertain(broker, id, record.locator.stateRoot, record.pid);
 				return fail(
 					"terminal_uncertain",
@@ -9762,9 +9915,15 @@ async function executeLifecycleResponse(
 			closed = await waitForClose(broker, id, record, CLOSE_TIMEOUT_MS, processExitObserver);
 		}
 		if (!closed) {
-			const stale = await revalidateCloseGeneration(broker, id, record, requestedAuthority.authority);
+			const stale = await revalidateCloseGeneration(
+				broker,
+				id,
+				record,
+				requestedAuthority.authority,
+				signalAuthority,
+			);
 			if (stale) return stale;
-			if (!(await signalVerifiedSession(record, id, "SIGKILL", signalAuthority))) {
+			if (!(await signalVerifiedSession(broker, record, id, "SIGKILL", signalAuthority))) {
 				await recordTerminalUncertain(broker, id, record.locator.stateRoot, record.pid);
 				return fail(
 					"terminal_uncertain",

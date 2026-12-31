@@ -2,15 +2,15 @@ import { describe, expect, test } from "bun:test";
 import { type DiscoveryPrecedenceCandidate, resolveDiscoveryPrecedence } from "../src/cli/customize-doctor-precedence";
 
 const CANDIDATE_SHAPES: readonly DiscoveryPrecedenceCandidate[] = [
-	{ key: "read", provider: "repository", scope: "project", eligible: false, enabled: true },
-	{ key: "read", provider: "native", scope: "user", eligible: true, enabled: true },
-	{ key: "read", provider: "claude", scope: "user", eligible: true, enabled: true },
-	{ key: "read", provider: "disabled", scope: "user", eligible: true, enabled: false },
-	{ key: "write", provider: "repository", scope: "project", eligible: false, enabled: true },
-	{ key: "write", provider: "native", scope: "user", eligible: true, enabled: true },
-	{ key: "write", provider: "codex", scope: "user", eligible: true, enabled: true },
-	{ key: "write", provider: "disabled", scope: "user", eligible: true, enabled: false },
-	{ key: undefined, provider: "native", scope: "user", eligible: true, enabled: true },
+	{ key: "read", name: "read", provider: "repository", scope: "project", eligible: false, enabled: true },
+	{ key: "read", name: "read", provider: "native", scope: "user", eligible: true, enabled: true },
+	{ key: "read", name: "read", provider: "claude", scope: "user", eligible: true, enabled: true },
+	{ key: "read", name: "read", provider: "disabled", scope: "user", eligible: true, enabled: false },
+	{ key: "write", name: "write", provider: "repository", scope: "project", eligible: false, enabled: true },
+	{ key: "write", name: "write", provider: "native", scope: "user", eligible: true, enabled: true },
+	{ key: "write", name: "write", provider: "codex", scope: "user", eligible: true, enabled: true },
+	{ key: "write", name: "write", provider: "disabled", scope: "user", eligible: true, enabled: false },
+	{ key: undefined, name: "unknown", provider: "native", scope: "user", eligible: true, enabled: true },
 ];
 
 function generateSequences<T>(values: readonly T[], maxLength: number): T[][] {
@@ -58,7 +58,12 @@ describe("customize doctor discovery precedence", () => {
 					if (!owner) throw new Error("missing expected precedence owner");
 					expect(result).toEqual({
 						shadowed: true,
-						shadowedBy: { provider: owner.provider, scope: owner.scope },
+						shadowedBy: {
+							name: owner.name,
+							provider: owner.provider,
+							scope: owner.scope,
+							...(owner.path ? { path: owner.path } : {}),
+						},
 					});
 				}
 				if (!candidate.eligible) expect(result.shadowedBy).toBeUndefined();

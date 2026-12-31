@@ -181,10 +181,12 @@ export type ChatDaemonAction = "stop" | "reload";
  * 106 / 112.
  * Discord generation 108 / Slack generation 114 carry the Secure Local authority
  * gate on attached-session Router execution-approval responder negotiation.
+ * Discord generation 110 / Slack generation 116 re-fence stage 9 native retained
+ * path and pinned-lock authority changes over the merged dev generation 109 / 115.
  */
 export const CHAT_DAEMON_GENERATIONS: Readonly<Record<ChatDaemonKind, number>> = {
-	discord: 109,
-	slack: 115,
+	discord: 110,
+	slack: 116,
 };
 
 export function chatDaemonGeneration(kind: ChatDaemonKind): number {

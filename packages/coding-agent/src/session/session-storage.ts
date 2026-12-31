@@ -43,6 +43,7 @@ import {
 } from "../sdk/session-readonly/storage";
 import { artifactTreeReplayCompatible } from "./internal/artifact-tree-replay";
 import { type ExplicitDeletePlan, runExplicitDelete } from "./internal/explicit-delete-journal";
+import type { LegacyArtifactGcFence } from "./internal/legacy-artifact-gc-fence";
 import type { ManagedGcProtocolScopeInspector } from "./internal/managed-session-scope";
 import {
 	ensureManagedDirectory,
@@ -878,6 +879,8 @@ export interface VerifiedSessionDeleteTarget {
 	 */
 	expectedArtifactsIdentity?: SessionStorageFileIdentity;
 	artifactsAbsentAtAuthorization?: true;
+	/** Legacy retention must never adopt a namespace that appeared after planning. */
+	legacyArtifactGcFence?: LegacyArtifactGcFence;
 	/** Stable native recursive-tree evidence captured before artifact detachment. */
 	expectedArtifactsTree?: NativeDirectoryTreeSnapshot;
 	/** Identity-bound quarantine path retained when recursive artifact cleanup failed. */
@@ -1252,7 +1255,10 @@ function spillBirthtime(stat: fs.BigIntStats): bigint | undefined {
 	return typeof stat.birthtimeNs === "bigint" && stat.birthtimeNs > 0n ? stat.birthtimeNs : undefined;
 }
 
-function captureRegularFileIdentity(pathname: string): SessionDerivedFileIdentity | undefined {
+export function captureRegularFileIdentity(
+	pathname: string,
+	maxBytes?: bigint,
+): SessionDerivedFileIdentity | undefined {
 	let pre: fs.BigIntStats;
 	try {
 		pre = fs.lstatSync(pathname, { bigint: true });
@@ -1277,6 +1283,8 @@ function captureRegularFileIdentity(pathname: string): SessionDerivedFileIdentit
 	}
 	try {
 		const before = fs.fstatSync(fd, { bigint: true });
+		if (maxBytes !== undefined && before.size > maxBytes)
+			throw new SessionDeleteVerificationError("identity", "Derived artifact exceeds identity hash budget");
 		if (
 			!before.isFile() ||
 			before.nlink !== 1n ||
@@ -1290,9 +1298,13 @@ function captureRegularFileIdentity(pathname: string): SessionDerivedFileIdentit
 			throw new SessionDeleteVerificationError("identity", "Derived artifact changed before identity capture");
 		const hash = createHash("sha256");
 		const buffer = Buffer.allocUnsafe(64 * 1024);
+		// A concurrent appender must not extend the work beyond the observed file.
+		const limit = Number(before.size);
+		if (!Number.isSafeInteger(limit))
+			throw new SessionDeleteVerificationError("identity", "Unrepresentable artifact size");
 		let total = 0;
-		for (;;) {
-			const read = fs.readSync(fd, buffer, 0, buffer.length, null);
+		while (total < limit) {
+			const read = fs.readSync(fd, buffer, 0, Math.min(buffer.length, limit - total), null);
 			if (read === 0) break;
 			hash.update(buffer.subarray(0, read));
 			total += read;
@@ -5785,12 +5797,19 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 						ownerEvidence.locator,
 						taskArtifactOwnerStorageContext,
 						inspectProtocol,
+						target.legacyArtifactGcFence,
 					)
 				)
 					return new SessionDeleteVerificationError(
 						"artifacts",
 						"task_artifact_owner_shared_with_sibling_transcript",
 					);
+				// The sibling scan can discover a detached artifact tree even if it
+				// finds no other transcript. Honor that evidence on every pass.
+				const reason = artifactsRemoved
+					? target.legacyArtifactGcFence?.recheckRemoved(transcriptPath)
+					: target.legacyArtifactGcFence?.reason;
+				if (reason) return new SessionDeleteVerificationError("artifacts", reason);
 				return undefined;
 			} catch (error) {
 				return new SessionDeleteVerificationError(
@@ -5963,6 +5982,9 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 		}
 
 		const artifactsDir = transcriptPath.slice(0, -6);
+		const fence = target.legacyArtifactGcFence;
+		const refusal = fence?.recheck(transcriptPath);
+		if (refusal) throw new SessionDeleteVerificationError("artifacts", refusal);
 		const artifactsIdentity = this.#optionalDirectoryIdentity(artifactsDir);
 		if (artifactsAbsentAtAuthorization && artifactsIdentity)
 			throw new SessionDeleteVerificationError(
@@ -6078,16 +6100,39 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			) {
 				throw new SessionDeleteVerificationError("artifacts", "Artifact directory changed before deletion");
 			}
+			const changed = fence?.checkDirectory(artifactStat);
+			if (changed) throw new SessionDeleteVerificationError("artifacts", changed);
 			const observedArtifactsTree = snapshotDirectoryTree(artifactsDir);
+			if (fence) {
+				const root = observedArtifactsTree.entries.find(
+					entry => entry.relativePath === "" && entry.kind === "directory",
+				);
+				if (
+					!root ||
+					root.dev !== String(artifactsIdentity.dev) ||
+					root.ino !== String(canonicalFileId(artifactStat.ino)) ||
+					root.ctimeNs !== String(artifactStat.ctimeNs)
+				)
+					throw new SessionDeleteVerificationError("artifacts", "artifact_directory_changed");
+				fence.checkDirectory(fs.lstatSync(artifactsDir, { bigint: true }));
+				for (const entry of observedArtifactsTree.entries) {
+					fence.observe(entry.relativePath);
+					if (entry.kind === "directory" && entry.relativePath !== "")
+						fence.observeNestedDirectory(artifactsDir, entry);
+				}
+				if (fence.reason) throw new SessionDeleteVerificationError("artifacts", fence.reason);
+			}
 			if (expectedArtifactsTree && !sameArtifactTreeSnapshot(observedArtifactsTree, expectedArtifactsTree))
 				throw new SessionDeleteVerificationError("artifacts", "Artifact tree changed before root detach");
 			const artifactsTree = expectedArtifactsTree ?? observedArtifactsTree;
+			if (target.legacyArtifactGcFence) verifyTranscriptDeletionAuthority?.();
 			const detach = nativeExactUnlink(artifactsDir, {
-				dev: artifactStat.dev,
+				dev: artifactsIdentity.dev,
 				ino: artifactStat.ino,
 				nlink: artifactStat.nlink,
 				size: artifactStat.size,
 				mtimeNs: artifactStat.mtimeNs,
+				...(fence ? { ctimeNs: artifactStat.ctimeNs } : {}),
 				parentDev: authorizedTranscriptParentIdentity.dev,
 				parentIno: authorizedTranscriptParentIdentity.ino,
 				directory: true,
@@ -6099,6 +6144,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 					`Exact artifact detach rejected: ${detach.ok ? "missing_path" : detach.code}`,
 				);
 			}
+			let detachDurabilityError: SessionDeleteVerificationError | undefined;
 			if (!detach.ok && process.platform !== "win32") {
 				let descriptor: number | undefined;
 				try {
@@ -6115,27 +6161,28 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 						throw new Error("parent_changed");
 					fs.fsyncSync(descriptor);
 				} catch (error) {
-					return {
-						kind: "cleanup_pending",
-						phase: "artifacts",
-						error: new SessionDeleteVerificationError("artifacts", "durability_failed", {
-							cause: toError(error),
-						}),
-						artifactsIdentity,
-						detachedArtifactsPath: detach.detachedPath,
-						artifactsTree,
-						transcriptIdentity,
-						...ownerResultFields(),
-					};
+					detachDurabilityError = new SessionDeleteVerificationError("artifacts", "durability_failed", {
+						cause: toError(error),
+					});
 				} finally {
 					if (descriptor !== undefined) fs.closeSync(descriptor);
 				}
 			}
-			if (!detach.ok && process.platform === "win32") {
+			// Syncing the parent does not reconcile unknown names left by an exchange.
+			if (
+				!detach.ok &&
+				(detachDurabilityError ||
+					process.platform === "win32" ||
+					detach.retainedUnknownPath ||
+					detach.retainedPlaceholderPath ||
+					detach.retainedSuccessorPath)
+			) {
 				return {
 					kind: "cleanup_pending",
 					phase: "artifacts",
-					error: new SessionDeleteVerificationError("artifacts", `Exact artifact detach retained: ${detach.code}`),
+					error:
+						detachDurabilityError ??
+						new SessionDeleteVerificationError("artifacts", `Exact artifact detach retained: ${detach.code}`),
 					artifactsIdentity,
 					detachedArtifactsPath: detach.detachedPath,
 					artifactsTree,
@@ -6146,6 +6193,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 					...ownerResultFields(),
 				};
 			}
+			if (target.legacyArtifactGcFence) verifyTranscriptDeletionAuthority?.();
 			const removal = removeDirectoryTreeExact(
 				detach.detachedPath,
 				artifactsTree,
@@ -6199,6 +6247,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 					...ownerResultFields(),
 				};
 			}
+			fence?.recordRemoval(transcriptPath, artifactStat);
 		}
 		if (!artifactsRemoved) {
 			if (process.platform !== "win32") {

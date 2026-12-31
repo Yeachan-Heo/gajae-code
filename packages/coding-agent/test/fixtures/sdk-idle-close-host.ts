@@ -17,6 +17,8 @@ let holdTurns = true;
 let raceProbe = false;
 let unsupported = false;
 let rejectCloseResponse = false;
+let slowCloseExit = false;
+let slowCloseDelayed = false;
 const sendTo = NotificationServer.prototype.sendTo;
 NotificationServer.prototype.sendTo = function (connectionId, message) {
 	const frame = JSON.parse(message);
@@ -62,6 +64,16 @@ await runSessionHost({
 		const session = result.session;
 		Object.defineProperty(session.model!, "api", { value: "idle-close-fixture" });
 		session.agent.streamFn = mock.stream;
+		const dispose = session.dispose.bind(session);
+		session.dispose = async options => {
+			const result = await dispose(options);
+			if (slowCloseExit && !slowCloseDelayed) {
+				slowCloseDelayed = true;
+				// Stay alive after the host has unregistered and removed its endpoint.
+				await Bun.sleep(3_000);
+			}
+			return result;
+		};
 		const prepareClose = session.prepareCloseIfIdle.bind(session);
 		session.prepareCloseIfIdle = () => {
 			if (unsupported) throw Object.assign(new Error("Idle close unavailable"), { code: "operation_prohibited" });
@@ -101,6 +113,7 @@ await runSessionHost({
 				if (action === "/race") raceProbe = true;
 				if (action === "/unsupported") unsupported = true;
 				if (action === "/reject-close") rejectCloseResponse = true;
+				if (action === "/slow-close") slowCloseExit = true;
 				if (action === "/job") {
 					const manager = AsyncJobManager.instance();
 					if (!manager) throw new Error("No owned job manager");

@@ -888,6 +888,11 @@ export function validateLoadedBindings(ctx, bindings, candidate) {
 			throw new Error(`Loaded ${candidate} but it lacks required transcript retirement capability \`${name}\`.`);
 		}
 	}
+	if (typeof bindings.createPinnedLockFile !== "function") {
+		throw new Error(
+			`Loaded ${candidate} but it lacks required pinned lock creation capability \`createPinnedLockFile\`.`,
+		);
+	}
 }
 
 function buildHelpMessage(ctx) {
