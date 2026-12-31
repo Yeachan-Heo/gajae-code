@@ -223,10 +223,17 @@ The head three and tail three lines are always kept. For Bash, exit/status
 lines are always kept too, and error/failure lines are kept first but bounded
 when they alone exceed the budget: the first and last error lines and the
 best-ranked remaining error lines are selected, and markers report the number
-of omitted error/failure lines. For search results, file/directory headings and
-limit/skip summary lines are kept as structure when they fit; a content line
-that merely contains an error word is ranked like any other line and is never
-automatically forced.
+of omitted error/failure lines. When Bash output was already truncated today,
+a line visible in today's baseline whose digit/hex/UUID-normalized template
+occurs at most three times in an output dominated by a repeated template (at
+least eight occurrences) is treated as an exceptional line and kept ahead of
+ranked rows; the optional 2nd/3rd head and tail lines can be released to make
+room for it. This keeps one-off kernel, application, or access-log events from
+being silently dropped when their wording has weak lexical overlap with the
+query, without protecting ordinary non-repetitive output. For search results,
+file/directory headings and limit/skip summary lines are kept as structure when
+they fit; a content line that merely contains an error word is ranked like any
+other line and is never automatically forced.
 
 Selection has no absolute score cut-off: scores are comparable only within one
 call, so lines are considered in descending rank order, including zero and small
@@ -236,9 +243,11 @@ pagination/skip notices are forced ahead of ranked content, so headings cannot
 crowd out the best-ranked match under a tight budget or longer artifact id.
 HTTP 2xx/3xx status lines in Bash are shaped like ordinary lines, while process
 exit phrases and exit/status codes (negative, <200, 4xx/5xx) remain protected.
-Enumerative requests such as counting or listing every match are skipped as a
-whole without scoring (over-skipping safely keeps today's output), so all-match
-answers are not shaped. Each per-tool window budget counts the real rendered
+Enumerative requests such as counting lines, listing every match, or asking how
+many are skipped as a whole without scoring (over-skipping safely keeps today's
+output), so all-match answers are not shaped. A bare noun such as a metric's
+"count" (for example "report the processed_requests count") is not treated as
+an enumeration request. Each per-tool window budget counts the real rendered
 text including gap markers. When the budget allows, Bash keeps one line of
 context on each side of a selected line; context is skipped for a line when the
 neighbour group does not fit. Adjacent omitted lines share markers, so marker
@@ -291,7 +300,8 @@ disabled, BM25 without explicit search terms, and BM25 with search terms, with
 known relevant/error-line checks, deterministic command checks, and a
 5,000-line shaping timing. The held-out samples include real grouped search
 headers, a 140-file find tree, real ast_grep 50-match cap output, and real Bash
-executor output; fixed scenarios remain untouched.
+executor output, including RFC 3164 syslog, JSONL, nginx combined access,
+Android logcat, and CSV metric formats; fixed scenarios remain untouched.
 
 `scripts/spotlight-live-runner.ts` is the one-command live off/on runner for
 the fixed scenarios (fresh temp projects/sessions, sequential alternating 3

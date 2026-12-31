@@ -8,7 +8,7 @@ import { executeBash } from "../../src/exec/bash-executor";
 import { createReadonlySessionManager, SessionManager } from "../../src/session/session-manager";
 import { resolveSpotlightConfig } from "../../src/spotlight/config";
 import { buildExhaustiveProjection } from "../../src/spotlight/exhaustive";
-import { isExhaustiveRequest } from "../../src/spotlight/intent";
+import { isEnumerativeRequest, isExhaustiveRequest } from "../../src/spotlight/intent";
 import { shapeSpotlightResultDetailed } from "../../src/spotlight/shape";
 import type { SpotlightCallContext, SpotlightScorer } from "../../src/spotlight/types";
 import { wrapToolWithMetaNotice } from "../../src/tools/output-meta";
@@ -194,6 +194,17 @@ describe("exhaustive request projection", () => {
 		});
 		expect(isExhaustiveRequest(context("Give me a complete list of errors"))).toBe(true);
 		expect(isExhaustiveRequest(context("Show the full file"))).toBe(false);
+		expect(isEnumerativeRequest(context("How many EVENT_APPLY lines are there?"))).toBe(true);
+		expect(isEnumerativeRequest(context("List every match and report the exact count."))).toBe(true);
+		// A noun such as a metric's "count" is not a request to enumerate lines.
+		expect(
+			isEnumerativeRequest(
+				context(
+					"Report the configured max_connections value and the processed_requests count.",
+					"Report the configured max_connections value and the processed_requests count.",
+				),
+			),
+		).toBe(false);
 	});
 
 	test("sparse pageable exhaustive output stays within the inline budget", async () => {

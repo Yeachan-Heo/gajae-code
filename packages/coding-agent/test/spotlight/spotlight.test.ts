@@ -738,6 +738,30 @@ describe("Spotlight line shaping", () => {
 		expect(result!.text).toContain("row 121 padding");
 	});
 
+	test("keeps a rare exceptional line from today's truncated Bash tail when BM25 ranks repetitive rows higher", async () => {
+		const lines = Array.from({ length: 300 }, (_, index) => {
+			if (index === 296) {
+				return "Jul  4 11:42:17 edge-07 kernel: nvme0n1 I/O hung for 18s; device reset scheduled";
+			}
+			return `Jul  4 11:23:${String(index % 60).padStart(2, "0")} edge-0${(index % 9) + 1} storage: heartbeat queue depth=${index % 17} latency=${(index % 13) + 2}ms id=${index * 17} ok`;
+		});
+		const baselineText = lines.slice(289).join("\n");
+		const result = await shapeSpotlightResult({
+			text: `${lines.join("\n")}\n`,
+			baselineText,
+			baselineTruncated: true,
+			toolKind: "bash",
+			context: baseContext,
+			scorer: {
+				score: async items => items.map(item => (item.includes("heartbeat") ? 1 : 0)),
+			},
+			artifact: { existingId: "exceptional-1" },
+		});
+		expect(result).not.toBeNull();
+		expect(result!.text).toContain("nvme0n1");
+		expect(result!.text).toContain("artifact://exceptional-1");
+	});
+
 	test("uses the per-tool window budget rather than the baseline size", async () => {
 		const lines = Array.from({ length: 1000 }, (_, i) => `row ${i} padding padding padding padding`);
 		const text = lines.join("\n");

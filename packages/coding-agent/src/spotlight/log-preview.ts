@@ -341,7 +341,8 @@ export function buildExactLogPreview(
 const LOSSY_ALERT_PATTERN =
 	/\b(?:error|warn(?:ing)?|fatal|exception|panic|timeout|denied|refused|fail(?:ed|ure)?|traceback|assert(?:ion)?\s+failed)\b|status\s*[:=]\s*[45]\d\d|exit\s+(?:code|status)\s*[:=]\s*-?[1-9]\d*/i;
 
-function lossyTemplate(line: string): string {
+/** Digit/hex/UUID-normalized template used by log previews and exception detection. */
+export function normalizedLogTemplate(line: string): string {
 	return line
 		.replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "{{uuid}}")
 		.replace(/\b[0-9a-f]{12,}\b/gi, "{{hex}}")
@@ -372,7 +373,7 @@ export function buildLossyLogPreview(source: Uint8Array, options: BuildLossyLogP
 	if (lines.length === 0) return { ok: false, reason: "empty" };
 	if (lines.length > maxLines) return { ok: false, reason: "lines-limit" };
 
-	const templates = lines.map(lossyTemplate);
+	const templates = lines.map(normalizedLogTemplate);
 	const templateCounts = new Map<string, number>();
 	const firstByTemplate = new Map<string, number>();
 	const minLatency = new Map<string, { index: number; value: number }>();

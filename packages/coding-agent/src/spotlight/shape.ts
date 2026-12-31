@@ -13,6 +13,7 @@
 import { estimateTextTokensHeuristic } from "@gajae-code/agent-core/compaction";
 import { SPOTLIGHT_BASH_TRIGGER_BYTES, SPOTLIGHT_SEARCH_TRIGGER_BYTES } from "./config";
 import { isEnumerativeRequest } from "./intent";
+import { normalizedLogTemplate } from "./log-preview";
 import type {
 	SpotlightCallContext,
 	SpotlightDecisionFallbackMeta,
@@ -32,6 +33,9 @@ const PLACEHOLDER_ARTIFACT_ID = "0".repeat(24);
 export const SPOTLIGHT_BASH_WINDOW_BUDGET = 3_000;
 export const SPOTLIGHT_SEARCH_WINDOW_BUDGET = 2_000;
 export const SPOTLIGHT_MIN_SAVED_TOKENS = 100;
+export const SPOTLIGHT_RARE_TEMPLATE_MAX_COUNT = 3;
+export const SPOTLIGHT_REPEATED_TEMPLATE_MIN_COUNT = 8;
+export const SPOTLIGHT_EXCEPTION_MAX_LINES = 10_000;
 
 const ERROR_OR_FAILURE_PATTERN =
 	/\b(?:errors?|fail(?:ed|ing|s|ure|ures)?|fatal|exception|panic|traceback|denied|refused|aborted|segmentation\s+fault|assert(?:ion)?\s+failed|not\s+found|no\s+such\s+file|cannot|can't|unable)\b/i;
@@ -245,7 +249,9 @@ interface SelectionInput {
 	readonly artifactId: string;
 	readonly prefixes: FlagPrefixes;
 	readonly alwaysKept: ReadonlySet<number>;
+	readonly softFrame: readonly number[];
 	readonly errorIndexes: readonly number[];
+	readonly exceptionIndexes: readonly number[];
 	readonly structureIndexes: readonly number[];
 	readonly searchDependencies: ReadonlyMap<number, readonly number[]>;
 	readonly ranked: readonly { readonly index: number; readonly score: number }[];
@@ -259,6 +265,51 @@ interface SelectionOutcome {
 	readonly keptLines: number;
 	readonly kept: Set<number>;
 	readonly removable: readonly number[];
+}
+
+/**
+ * Lines whose normalized template is rare (at most 3 occurrences) inside an
+ * otherwise repetitive Bash log. A one-off event line such as a kernel I/O
+ * hang or a rare JSONL event differs structurally from the background rows,
+ * so it must stay eligible even when its wording has weak lexical overlap
+ * with the query. Non-repetitive output (for example code or diffs) has no
+ * dominant repeated template and returns no exceptional lines.
+ */
+function findExceptionalBashLines(
+	lines: readonly string[],
+	baselineText: string,
+	baselineTruncated: boolean,
+	statusPattern: RegExp,
+): number[] {
+	if (!baselineTruncated || lines.length > SPOTLIGHT_EXCEPTION_MAX_LINES) return [];
+	const counts = new Map<string, number>();
+	for (const line of lines) {
+		const template = normalizedLogTemplate(line);
+		counts.set(template, (counts.get(template) ?? 0) + 1);
+	}
+	let hasRepeatedTemplate = false;
+	for (const count of counts.values()) {
+		if (count >= SPOTLIGHT_REPEATED_TEMPLATE_MIN_COUNT) {
+			hasRepeatedTemplate = true;
+			break;
+		}
+	}
+	if (!hasRepeatedTemplate) return [];
+	const rare: number[] = [];
+	for (let index = 0; index < lines.length; index++) {
+		const line = lines[index]!;
+		if (line.trim().length === 0) continue;
+		// Errors and status lines have their own explicit guards.
+		if (ERROR_OR_FAILURE_PATTERN.test(line) || statusPattern.test(line)) continue;
+		if (!baselineText.includes(line)) continue;
+		if (counts.get(normalizedLogTemplate(line))! <= SPOTLIGHT_RARE_TEMPLATE_MAX_COUNT) {
+			rare.push(index);
+		}
+	}
+	// If most lines are unique, rare-template frequency is not a useful
+	// exception signal; avoid crowding the selection budget with them.
+	if (rare.length === 0 || rare.length > Math.max(8, Math.floor(lines.length / 4))) return [];
+	return rare;
 }
 
 function trackByRank(indexes: readonly number[], scoreByIndex: ReadonlyMap<number, number>): number[] {
@@ -281,6 +332,7 @@ function selectWithinBudget(input: SelectionInput): SelectionOutcome | null {
 		artifactId,
 		prefixes,
 		alwaysKept,
+		softFrame,
 		searchDependencies,
 		ranked,
 		scoreByIndex,
@@ -356,12 +408,42 @@ function selectWithinBudget(input: SelectionInput): SelectionOutcome | null {
 	// notices unconditional, and let selected lines bring their own headings.
 	const forcedIndexes =
 		toolKind === "bash"
-			? input.errorIndexes
+			? [...input.errorIndexes, ...input.exceptionIndexes]
 			: input.structureIndexes.filter(index => /^\s*(?:Showing files\b|Skipped\b)/.test(lines[index]!));
+	const exceptionSet = new Set(input.exceptionIndexes);
+	const evictSoftFrameFor = (group: readonly number[]): boolean => {
+		const evicted: number[] = [];
+		for (const candidate of softFrame) {
+			if (!kept.has(candidate) || group.includes(candidate)) continue;
+			kept.delete(candidate);
+			keptSorted.splice(lowerBound(keptSorted, candidate), 1);
+			evicted.push(candidate);
+			footprint = Buffer.byteLength(
+				render(lines, kept, artifactId, trailingNewline, fenced, toolKind, prefixes).text,
+				"utf-8",
+			);
+			if (tryAddGroup(group)) return true;
+		}
+		// Restore soft frame when the exceptional line still cannot fit.
+		for (const index of evicted) {
+			if (kept.has(index)) continue;
+			kept.add(index);
+			keptSorted.splice(lowerBound(keptSorted, index), 0, index);
+		}
+		footprint = Buffer.byteLength(
+			render(lines, kept, artifactId, trailingNewline, fenced, toolKind, prefixes).text,
+			"utf-8",
+		);
+		return false;
+	};
 	for (const index of trackByRank(forcedIndexes, scoreByIndex)) {
 		if (kept.has(index)) continue;
 		// Forced lines claim budget before context so first/last/best-ranked errors stay prioritized.
-		tryAddGroup(toolKind === "search" ? withRequiredHeadings(index) : [index]);
+		const group = toolKind === "search" ? withRequiredHeadings(index) : [index];
+		if (tryAddGroup(group)) continue;
+		// An exceptionally rare line visible in today's truncated baseline matters
+		// more than the optional 2nd/3rd frame lines, so release those before dropping it.
+		if (exceptionSet.has(index)) evictSoftFrameFor(group);
 	}
 
 	const forcedSet = new Set(forcedIndexes);
@@ -482,6 +564,9 @@ export async function shapeSpotlightResultDetailed(input: ShapeSpotlightInput): 
 		const alwaysKept = new Set<number>();
 		for (let i = 0; i < FORCED_HEAD_LINES; i++) alwaysKept.add(i);
 		for (let i = lines.length - FORCED_TAIL_LINES; i < lines.length; i++) alwaysKept.add(i);
+		const softFrame: number[] = [];
+		for (let i = FORCED_HEAD_LINES - 1; i >= 1; i--) softFrame.push(i);
+		for (let i = lines.length - FORCED_TAIL_LINES; i < lines.length - 1; i++) softFrame.push(i);
 		if (input.toolKind === "bash") {
 			const statusPattern = input.guardsEnabled === false ? LEGACY_STATUS_PATTERN : STATUS_PATTERN;
 			for (let i = 0; i < lines.length; i++) {
@@ -541,6 +626,16 @@ export async function shapeSpotlightResultDetailed(input: ShapeSpotlightInput): 
 				if (!alwaysKept.has(i) && structureFlags[i]) structureIndexes.push(i);
 			}
 		}
+		const effectiveStatusPattern = input.guardsEnabled === false ? LEGACY_STATUS_PATTERN : STATUS_PATTERN;
+		const exceptionIndexes =
+			input.toolKind === "bash"
+				? findExceptionalBashLines(
+						lines,
+						baselineText,
+						input.baselineTruncated === true,
+						effectiveStatusPattern,
+					).filter(index => !alwaysKept.has(index))
+				: [];
 		const prefixes: FlagPrefixes = {
 			errors: buildPrefix(errorFlags),
 			structures: buildPrefix(structureFlags),
@@ -559,7 +654,9 @@ export async function shapeSpotlightResultDetailed(input: ShapeSpotlightInput): 
 			toolKind: input.toolKind,
 			prefixes,
 			alwaysKept,
+			softFrame,
 			errorIndexes,
+			exceptionIndexes,
 			structureIndexes,
 			searchDependencies,
 			ranked,

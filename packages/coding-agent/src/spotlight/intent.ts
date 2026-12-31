@@ -1,7 +1,9 @@
 import type { SpotlightCallContext } from "./types";
 
 const ENUMERATIVE_REQUEST_PATTERNS: readonly RegExp[] = [
-	/\b(?:count|counts|counting|tally|tallies|enumerate|enumerating)\b/i,
+	/\b(?:count|counts|counting)\s+(?:the\s+)?(?:all|every|each|matches|match|lines?|results?|entries|items?|occurrences?)\b/i,
+	/\b(?:count|counts|counting)\s+of\s+(?:the\s+)?(?:matches|lines?|results?|entries|items?|occurrences?)\b/i,
+	/\b(?:tally|tallies|enumerate|enumerating)\b/i,
 	/\b(?:how\s+many|number\s+of|total\s+number|exact\s+count)\b/i,
 	/\b(?:list|show|give|report)\s+(?:all|every|each)\b/i,
 	/\b(?:all|every|each)\s+(?:matches|match|results?|lines?|files?|entries|items?|warnings?|errors?)\b/i,
@@ -13,7 +15,9 @@ const ENUMERATIVE_REQUEST_PATTERNS: readonly RegExp[] = [
 ];
 
 const EXHAUSTIVE_REQUEST_PATTERNS: readonly RegExp[] = [
-	/\b(?:count|counts|counting|tally|tallies|enumerate|enumerating)\b/i,
+	/\b(?:count|counts|counting)\s+(?:the\s+)?(?:all|every|each|matches|match|lines?|results?|entries|items?|occurrences?)\b/i,
+	/\b(?:count|counts|counting)\s+of\s+(?:the\s+)?(?:matches|lines?|results?|entries|items?|occurrences?)\b/i,
+	/\b(?:tally|tallies|enumerate|enumerating)\b/i,
 	/\b(?:complete|full)\s+list\b/i,
 	/\b(?:how\s+many|number\s+of|total\s+number|exact\s+count)\b/i,
 	/\b(?:list|show|give|report)\s+(?:all|every|each)\b/i,

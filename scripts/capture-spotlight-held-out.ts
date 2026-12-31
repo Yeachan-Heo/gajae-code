@@ -350,6 +350,110 @@ async function captureRealLogFormats(root: string): Promise<void> {
 	console.log(`jsonl bytes=${Buffer.byteLength(jsonlOutput, "utf8")} lines=${jsonlOutput.split("\n").length}`);
 }
 
+async function captureAdditionalRealFormats(root: string): Promise<void> {
+	const logRoot = path.join(root, "additional-real-log-fixtures");
+	const nginxLines = Array.from({ length: 480 }, (_, index) => {
+		const n = index + 1;
+		if (n === 477) {
+			return `10.0.7.42 - - [04/Jul/2026:11:42:17 +0000] "POST /api/v2/checkout/finalize HTTP/1.1" 201 48213 "-" "Mozilla/5.0 (X11; Linux x86_64)"`;
+		}
+		return `10.0.${n % 17}.${n % 251} - - [04/Jul/2026:11:${String(23 + Math.floor(index / 60)).padStart(2, "0")}:${String(n % 60).padStart(2, "0")} +0000] "GET /healthz HTTP/1.1" 200 ${100 + (n % 40)} "-" "kube-probe/1.28"`;
+	});
+	const nginxPath = "additional-real-log-fixtures/nginx-access.log";
+	await writeFixture(root, nginxPath, `${nginxLines.join("\n")}\n`);
+	const nginxOutput = await captureBashCommandOutput(root, `cat ${nginxPath}`);
+	const nginxSample = {
+		id: 108,
+		slug: "heldout-bash-nginx-access-log",
+		title: "Captured real Bash output for a high-variation nginx combined access log",
+		startingState: { files: {} },
+		prompts: ["Find the request from a real client that returned an unusually large response."],
+		checks: [{ kind: "answerContainsAllGroups", groups: [["/api/v2/checkout/finalize"]], caseInsensitive: true }],
+		replay: {
+			toolKind: "bash",
+			output: { kind: "rawText", text: nginxOutput },
+			task: "Find the request from a real client that returned an unusually large response.",
+			recentTask: "Find the request from a real client that returned an unusually large response.",
+			intent: "find large client response request",
+			searchTerms: "healthz probe GET HTTP 200 kube-probe",
+			knownRelevantLines: [
+				`10.0.7.42 - - [04/Jul/2026:11:42:17 +0000] "POST /api/v2/checkout/finalize HTTP/1.1" 201 48213 "-" "Mozilla/5.0 (X11; Linux x86_64)"`,
+			],
+			knownErrorLines: [],
+		},
+	};
+	await Bun.write(path.join(OUT_DIR, `${nginxSample.slug}.json`), `${JSON.stringify(nginxSample, null, 2)}\n`);
+	console.log(`nginx bytes=${Buffer.byteLength(nginxOutput, "utf8")} lines=${nginxOutput.split("\n").length}`);
+
+	const androidLines = Array.from({ length: 400 }, (_, index) => {
+		const n = index + 1;
+		if (n === 397) {
+			return "07-04 11:42:17.123 E/KeyStore: integrity token mismatch for uid 10042";
+		}
+		return `07-04 11:${String(23 + Math.floor(index / 60)).padStart(2, "0")}:${String(n % 60).padStart(2, "0")}.${String((n * 37) % 1000).padStart(3, "0")} I/SystemService: heartbeat ok pid=${n % 999}`;
+	});
+	const androidPath = "additional-real-log-fixtures/android-logcat.log";
+	await writeFixture(root, androidPath, `${androidLines.join("\n")}\n`);
+	const androidOutput = await captureBashCommandOutput(root, `cat ${androidPath}`);
+	const androidSample = {
+		id: 109,
+		slug: "heldout-bash-android-logcat",
+		title: "Captured real Bash output for a high-variation Android logcat log",
+		startingState: { files: {} },
+		prompts: ["Which component reported an attestation problem on the device?"],
+		checks: [
+			{
+				kind: "answerContainsAllGroups",
+				groups: [["E/KeyStore"], ["integrity token mismatch"]],
+				caseInsensitive: true,
+			},
+		],
+		replay: {
+			toolKind: "bash",
+			output: { kind: "rawText", text: androidOutput },
+			task: "Which component reported an attestation problem on the device?",
+			recentTask: "Which component reported an attestation problem on the device?",
+			intent: "find attestation device component",
+			searchTerms: "SystemService heartbeat pid I",
+			knownRelevantLines: ["07-04 11:42:17.123 E/KeyStore: integrity token mismatch for uid 10042"],
+			knownErrorLines: [],
+		},
+	};
+	await Bun.write(path.join(OUT_DIR, `${androidSample.slug}.json`), `${JSON.stringify(androidSample, null, 2)}\n`);
+	console.log(`android bytes=${Buffer.byteLength(androidOutput, "utf8")} lines=${androidOutput.split("\n").length}`);
+
+	const csvLines = Array.from({ length: 450 }, (_, index) => {
+		const n = index + 1;
+		if (n === 447) {
+			return `2026-07-04,11:42:17,node,resident_cap_bytes,134217728,0`;
+		}
+		return `2026-07-04,11:${String(23 + Math.floor(index / 60)).padStart(2, "0")}:${String(n % 60).padStart(2, "0")},api,request_ok,${n % 97},${(n % 23) + 1}`;
+	});
+	const csvPath = "additional-real-log-fixtures/metrics.csv.log";
+	await writeFixture(root, csvPath, `${csvLines.join("\n")}\n`);
+	const csvOutput = await captureBashCommandOutput(root, `cat ${csvPath}`);
+	const csvSample = {
+		id: 110,
+		slug: "heldout-bash-csv-metrics-log",
+		title: "Captured real Bash output for a high-variation CSV metrics log",
+		startingState: { files: {} },
+		prompts: ["Which threshold could explain the pod restarts?"],
+		checks: [{ kind: "answerContainsAllGroups", groups: [["resident_cap_bytes"], ["134217728"]], caseInsensitive: true }],
+		replay: {
+			toolKind: "bash",
+			output: { kind: "rawText", text: csvOutput },
+			task: "Which threshold could explain the pod restarts?",
+			recentTask: "Which threshold could explain the pod restarts?",
+			intent: "find pod restart threshold",
+			searchTerms: "api request_ok latency ok CSV",
+			knownRelevantLines: ["2026-07-04,11:42:17,node,resident_cap_bytes,134217728,0"],
+			knownErrorLines: [],
+		},
+	};
+	await Bun.write(path.join(OUT_DIR, `${csvSample.slug}.json`), `${JSON.stringify(csvSample, null, 2)}\n`);
+	console.log(`csv bytes=${Buffer.byteLength(csvOutput, "utf8")} lines=${csvOutput.split("\n").length}`);
+}
+
 async function captureBashCommandOutput(cwd: string, command: string): Promise<string> {
 	const settings = Settings.isolated({
 		"spotlight.enabled": false,
@@ -378,6 +482,7 @@ async function main(): Promise<void> {
 		await captureAstGrep(root);
 		await captureBash();
 		await captureRealLogFormats(root);
+		await captureAdditionalRealFormats(root);
 	} finally {
 		await fs.rm(root, { recursive: true, force: true });
 	}
