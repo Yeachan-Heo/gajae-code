@@ -4,6 +4,7 @@ import * as path from "node:path";
 import {
 	INHERITED_CONTEXT_INSTALL_V1,
 	INHERITED_CONTEXT_INSTALL_V2,
+	INHERITED_PROJECT_PLUGIN_POLICY,
 	type InheritedContext,
 	inheritedContextForVersion,
 	isInheritedContext,
@@ -48,6 +49,12 @@ export class ParentCapabilityUnsupportedError extends Error {
 	constructor() {
 		super("parent capability unsupported by host");
 		this.name = "ParentCapabilityUnsupportedError";
+	}
+}
+
+export class UnsupportedProjectPluginPolicyError extends Error {
+	constructor(peer: "parent host" | "broker") {
+		super(`unsupported_project_plugin_policy: update the ${peer} to support ${INHERITED_PROJECT_PLUGIN_POLICY}.`);
 	}
 }
 
@@ -198,16 +205,34 @@ async function challengeHost(
 						result.reject(new ParentCapabilityUnsupportedError());
 						return;
 					}
+					// An older parent cannot distinguish an unrestricted session from an omitted policy.
+					if (input.contextRequired === true && !frame.capabilities.includes(INHERITED_PROJECT_PLUGIN_POLICY)) {
+						result.reject(new UnsupportedProjectPluginPolicyError("parent host"));
+						return;
+					}
 					sent = true;
 					socket?.send(
 						JSON.stringify({
 							type: "hello",
 							protocolVersion: 3,
-							capabilities: [INHERITED_CONTEXT_INSTALL_V1, INHERITED_CONTEXT_INSTALL_V2],
+							capabilities: [
+								INHERITED_CONTEXT_INSTALL_V1,
+								INHERITED_CONTEXT_INSTALL_V2,
+								INHERITED_PROJECT_PLUGIN_POLICY,
+							],
 						}),
 					);
 					socket?.send(JSON.stringify({ type: "parent_capability_verify", id: input.nonce, ...input }));
 				} else if (sent && frame.type === "parent_capability_verify_result") {
+					if (
+						input.contextRequired === true &&
+						frame.id === input.nonce &&
+						frame.ok === false &&
+						frame.error === "unsupported_project_plugin_policy"
+					) {
+						result.reject(new UnsupportedProjectPluginPolicyError("broker"));
+						return;
+					}
 					result.resolve(
 						frame.id === input.nonce &&
 							frame.ok === true &&
@@ -229,7 +254,8 @@ async function challengeHost(
 		});
 		return await result.promise;
 	} catch (error) {
-		if (error instanceof ParentCapabilityUnsupportedError) throw error;
+		if (error instanceof ParentCapabilityUnsupportedError || error instanceof UnsupportedProjectPluginPolicyError)
+			throw error;
 		return undefined;
 	} finally {
 		clearTimeout(timer);
@@ -272,7 +298,8 @@ export async function verifyParentCapability(
 			...(allowed.context ? { context: allowed.context } : {}),
 		};
 	} catch (error) {
-		if (error instanceof ParentCapabilityUnsupportedError) throw error;
+		if (error instanceof ParentCapabilityUnsupportedError || error instanceof UnsupportedProjectPluginPolicyError)
+			throw error;
 		return undefined;
 	}
 }
