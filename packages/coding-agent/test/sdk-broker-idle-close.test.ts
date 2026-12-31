@@ -10,6 +10,7 @@ import {
 	writeEffectMarker,
 } from "../src/sdk/broker/lifecycle";
 import { processIncarnation } from "../src/sdk/broker/process-incarnation";
+import type { IndexedSession } from "../src/sdk/broker/session-index";
 import { SpawnAuthorityStore } from "../src/sdk/broker/spawn-authority";
 import { createSpawnSubstrateProvider } from "../src/sdk/broker/spawn-substrate";
 import { SdkClient } from "../src/sdk/client";
@@ -607,9 +608,7 @@ test("a retired close refuses escalation when a successor lifecycle marker is va
 		const retiredIncarnation = "linux:retired-incarnation";
 		const listSessions = host.broker.index.listSessions.bind(host.broker.index);
 		const listSessionIdentities = host.broker.index.listSessionIdentities.bind(host.broker.index);
-		const retiredRowShape = <T extends { sessionId: string; hostIncarnation?: string; processIncarnation?: string }>(
-			rows: T[],
-		): T[] =>
+		const retiredRowShape = (rows: IndexedSession[]): IndexedSession[] =>
 			rows.map(row => {
 				if (row.sessionId !== host.sessionId) return row;
 				const { processIncarnation: _ignored, ...rest } = row;
