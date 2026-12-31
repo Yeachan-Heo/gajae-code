@@ -1682,7 +1682,12 @@ async function shapeSearchResultWithSpotlight(args: {
 	if (config.exhaustiveEnabled && isExhaustiveRequest(callContext)) {
 		const projectionResult = await buildExhaustiveProjection({
 			sourceText,
-			matchMode: toolName === "search" || toolName === "ast_grep" ? "formatted-search" : "all-lines",
+			matchMode:
+				toolName === "search" || toolName === "ast_grep"
+					? "formatted-search"
+					: toolName === "find"
+						? "find-paths"
+						: "all-lines",
 			signal: args.signal,
 			...(capability
 				? {
@@ -1871,11 +1876,25 @@ async function wrappedExecute(
 							meta?: OutputMeta;
 							truncation?: { truncated?: boolean };
 							linesTruncated?: boolean;
+							truncated?: boolean;
+							fileLimitReached?: number;
+							perFileLimitReached?: number;
+							resultLimitReached?: number;
+							limitReached?: boolean;
+							limits?: { resultLimit?: { reached?: number }; matchLimit?: { reached?: number } };
 					  }
 					| undefined;
 				const preSpillMeta = preSpillDetails?.meta;
 				searchSourceAlreadyTruncated =
-					preSpillMeta?.truncation !== undefined || preSpillDetails?.truncation?.truncated === true;
+					preSpillMeta?.truncation !== undefined ||
+					preSpillDetails?.truncation?.truncated === true ||
+					preSpillDetails?.truncated === true ||
+					preSpillDetails?.fileLimitReached !== undefined ||
+					preSpillDetails?.perFileLimitReached !== undefined ||
+					preSpillDetails?.resultLimitReached !== undefined ||
+					preSpillDetails?.limitReached === true ||
+					preSpillDetails?.limits?.resultLimit !== undefined ||
+					preSpillDetails?.limits?.matchLimit !== undefined;
 				searchColumnTruncated =
 					preSpillDetails?.linesTruncated === true || preSpillMeta?.limits?.columnTruncated !== undefined;
 			} else {

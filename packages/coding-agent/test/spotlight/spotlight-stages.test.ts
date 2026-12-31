@@ -8,6 +8,7 @@ import { executeBash } from "../../src/exec/bash-executor";
 import { createReadonlySessionManager, SessionManager } from "../../src/session/session-manager";
 import { resolveSpotlightConfig } from "../../src/spotlight/config";
 import { buildExhaustiveProjection } from "../../src/spotlight/exhaustive";
+import { isExhaustiveRequest } from "../../src/spotlight/intent";
 import { shapeSpotlightResultDetailed } from "../../src/spotlight/shape";
 import type { SpotlightCallContext, SpotlightScorer } from "../../src/spotlight/types";
 import { wrapToolWithMetaNotice } from "../../src/tools/output-meta";
@@ -93,8 +94,10 @@ describe("exhaustive request projection", () => {
 		expect(built.projection.text.endsWith("\n</untrusted-content>")).toBe(true);
 		expect(built.projection.text).toContain("*42|EVENT_APPLY first");
 		expect(built.projection.text).toContain("*99|EVENT_APPLY second");
-		expect(built.projection.text).not.toContain("context not a match");
-		expect(built.projection.text).not.toContain("## handlers.ts");
+		// Structure stays, but only `*N|` rows count as matches.
+		expect(built.projection.text).toContain("## handlers.ts");
+		expect(built.projection.text).toContain(" 43|context not a match");
+		expect(built.projection.text).toContain("Showing files 1-1 of 1.");
 
 		const many = [
 			"# src/",
@@ -118,9 +121,9 @@ describe("exhaustive request projection", () => {
 		expect(page.projection.matchedLines).toBe(200);
 		expect(page.projection.pageable).toBe(true);
 		expect(page.projection.text).toContain("artifact://art-search:1-204");
-		// Match 1 is on physical line 4 (wrapper + two headers precede it).
-		expect(page.projection.text).toContain("original lines 4-");
-		expect(page.projection.text).toContain("Remaining matching lines");
+		expect(page.projection.text).toContain("Page 1 shows original output lines 1-");
+		expect(page.projection.text).toContain("of 200 matching lines");
+		expect(Buffer.byteLength(page.projection.text, "utf8")).toBeLessThanOrEqual(512);
 	});
 
 	test("search wrapper reapplies fencing and only projects formatted match rows", async () => {
@@ -158,7 +161,7 @@ describe("exhaustive request projection", () => {
 			expect(body.startsWith("<untrusted-content>\n")).toBe(true);
 			expect(body.endsWith("\n</untrusted-content>")).toBe(true);
 			expect(body).toContain("[exhaustive: 140 matching lines; complete list]");
-			expect(body).not.toContain("## handlers.ts");
+			expect(body).toContain("## handlers.ts");
 			const meta = (
 				result.details as
 					| { meta?: { spotlight?: { stage?: string; exhaustive?: { matchedLines?: number } } } }
@@ -177,6 +180,91 @@ describe("exhaustive request projection", () => {
 			ok: false,
 			reason: "artifact-unavailable",
 		});
+	});
+
+	test("conservative exhaustive predicate accepts complete lists but not full-file requests", () => {
+		const context = (recentTask: string, task = "list all files") => ({
+			task,
+			recentTask,
+			said: "",
+			intent: "",
+			searchTerms: "",
+			commands: [],
+			source: "",
+		});
+		expect(isExhaustiveRequest(context("Give me a complete list of errors"))).toBe(true);
+		expect(isExhaustiveRequest(context("Show the full file"))).toBe(false);
+	});
+
+	test("sparse pageable exhaustive output stays within the inline budget", async () => {
+		const entries: string[] = [];
+		for (let i = 0; i < 400; i++) entries.push(`*${i + 1}|EVENT_APPLY sparse row ${i}`, "");
+		const source = `<untrusted-content>\n${entries.join("\n")}\n</untrusted-content>`;
+		let saved: string | undefined;
+		const built = await buildExhaustiveProjection({
+			sourceText: source,
+			matchMode: "formatted-search",
+			maxInlineBytes: 512,
+			saveArtifact: async original => {
+				saved = original;
+				return "art-sparse";
+			},
+		});
+		expect(built.ok).toBe(true);
+		if (!built.ok) return;
+		expect(saved).toBe(source);
+		expect(built.projection.matchedLines).toBe(400);
+		expect(built.projection.pageable).toBe(true);
+		expect(Buffer.byteLength(built.projection.text, "utf8")).toBeLessThanOrEqual(512);
+		expect(built.projection.text).toContain("artifact://art-sparse:1-");
+	});
+
+	test("Find path counting excludes skipped-missing and timeout notices", async () => {
+		const lines = [
+			"src/a.ts",
+			"src/b.ts",
+			...Array.from({ length: 200 }, (_, i) => "src/" + String(i).padStart(3, "0") + "/file.ts"),
+			"Skipped missing paths: /missing/one",
+		];
+		const built = await buildExhaustiveProjection({ sourceText: `${lines.join("\n")}\n`, matchMode: "find-paths" });
+		expect(built.ok).toBe(true);
+		if (!built.ok) return;
+		expect(built.projection.matchedLines).toBe(202);
+		expect(built.projection.text).toContain("Skipped missing paths:");
+	});
+
+	test("capped search results skip exhaustive projection", async () => {
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "List every match and report the exact count." }],
+			timestamp: Date.now(),
+		});
+		const settings = Settings.isolated({ "spotlight.enabled": true });
+		const rows = Array.from({ length: 160 }, (_, i) => `*${i + 1}|EVENT_APPLY row ${i} padding padding padding`);
+		const text = `<untrusted-content>\n${rows.join("\n")}\n</untrusted-content>`;
+		const tool = {
+			name: "search",
+			description: "",
+			parameters: { type: "object", properties: {} },
+			execute: async () => ({
+				content: [{ type: "text", text }],
+				details: { truncated: true, resultLimitReached: true },
+			}),
+		} as unknown as AgentTool;
+		const context = {
+			settings,
+			sessionManager: createReadonlySessionManager(manager),
+		} as unknown as AgentToolContext;
+		try {
+			const result = await wrapToolWithMetaNotice(tool).execute("capped-list", {}, undefined, undefined, context);
+			const meta = (result.details as { meta?: { spotlight?: { stage?: string; reason?: string } } } | undefined)
+				?.meta;
+			expect(meta?.spotlight?.stage).not.toBe("exhaustive");
+			expect(meta?.spotlight?.reason).toBe("truncated-source");
+		} finally {
+			await settings.close();
+		}
 	});
 
 	test("Bash exhaustive handling counts and lists every grep match, and switch disables it", async () => {

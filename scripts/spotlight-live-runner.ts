@@ -1170,12 +1170,15 @@ function classifyInvalidRun(args: {
 	if (timedOut) return { reason: "run-timeout", retryable: true };
 	if (sessionError) return { reason: sessionError, retryable: sessionError === "missing-session" };
 	if (!analysis) return { reason: "missing-session", retryable: true };
+	const proof = proofValidation(analysis, arm);
+	if (!proof.ok && proof.reason !== "missing-spotlight-state") {
+		return { reason: `proof-${proof.reason}`, retryable: false };
+	}
 	if (analysis.providerErrors.length > 0) {
 		const category = classifyProviderFailure(analysis.providerErrors.join("\n"));
 		return { reason: category, retryable: true };
 	}
 	if (exitCode !== 0) return { reason: "process-exit", retryable: true };
-	const proof = proofValidation(analysis, arm);
 	if (!proof.ok) return { reason: `proof-${proof.reason}`, retryable: false };
 	return undefined;
 }
@@ -1350,12 +1353,16 @@ export function buildMarkdown(state: ResultsState): string {
 	lines.push("| Gate item | Status | Evidence |");
 	lines.push("| --- | --- | --- |");
 	const fullRun = !state.smoke && state.runsPerArm === 3 && state.scenarioIds.length === 12;
+	const cleanFullRun = fullRun && !state.sourceDirty;
 	const hasOffOnPair = state.arms.includes("off") && state.arms.includes("on");
 	const totalOffPasses = runs.filter(run => run.arm === "off" && run.passed).length;
 	const totalOnPasses = runs.filter(run => run.arm === "on" && run.passed).length;
 	let livePassGate: "pass" | "fail" | "not measured" = "not measured";
-	let livePassEvidence = "not measured (full 12-scenario, 3-runs/arm off/on comparison required)";
-	if (fullRun && hasOffOnPair) {
+	let livePassEvidence =
+		fullRun && state.sourceDirty
+			? "not measured (source working tree was dirty)"
+			: "not measured (full 12-scenario, 3-runs/arm off/on comparison required)";
+	if (cleanFullRun && hasOffOnPair) {
 		let regression = false;
 		const regressionTasks: number[] = [];
 		for (const [taskId, group] of byTask) {
@@ -1376,8 +1383,11 @@ export function buildMarkdown(state: ResultsState): string {
 	);
 
 	let medianInputGate: "pass" | "fail" | "not measured" = "not measured";
-	let medianInputEvidence = "not measured (requires tasks 1-11 at 3 runs/arm)";
-	if (fullRun) {
+	let medianInputEvidence =
+		fullRun && state.sourceDirty
+			? "not measured (source working tree was dirty)"
+			: "not measured (requires tasks 1-11 at 3 runs/arm)";
+	if (cleanFullRun && hasOffOnPair) {
 		const deltas: number[] = [];
 		const percentDeltas: number[] = [];
 		let complete = true;
@@ -1410,8 +1420,11 @@ export function buildMarkdown(state: ResultsState): string {
 	);
 
 	let task12Gate: "pass" | "fail" | "not measured" = "not measured";
-	let task12Evidence = "not measured (requires task 12 at 3 runs/arm)";
-	if (fullRun) {
+	let task12Evidence =
+		fullRun && state.sourceDirty
+			? "not measured (source working tree was dirty)"
+			: "not measured (requires task 12 at 3 runs/arm)";
+	if (cleanFullRun && hasOffOnPair) {
 		const group = byTask.get(12);
 		if (group && runsFor(group, "off").length === 3 && runsFor(group, "on").length === 3) {
 			const off = medianMetric(runsFor(group, "off"), "totalInputTokens");
@@ -1436,7 +1449,7 @@ export function buildMarkdown(state: ResultsState): string {
 		"| Shaping a 5,000-line result takes under 200 ms at p95 | not measured | Measured by the replay benchmark (`bun scripts/spotlight-replay.ts`) |",
 	);
 	lines.push(
-		"| Gate and scenarios unchanged after results were seen | pass | Runner loads the committed fixed scenario files read-only and does not edit thresholds or scenarios |",
+		`| Gate and scenarios unchanged after results were seen | ${state.sourceDirty ? "not measured" : "pass"} | ${state.sourceDirty ? "Source working tree was dirty; commit a clean checkout before reporting this gate" : "Runner loads the committed fixed scenario files read-only and does not edit thresholds or scenarios"} |`,
 	);
 	lines.push("");
 	lines.push(GATE_FOOTER);
@@ -1578,6 +1591,9 @@ async function main(): Promise<void> {
 		}
 		if (state.arms.join(",") !== options.arms.join(",")) {
 			throw new RunnerUsageError("--resume result file used different arm profiles");
+		}
+		if (state.sourceDirty !== dirty) {
+			throw new RunnerUsageError("--resume result file belongs to a different source cleanliness state");
 		}
 		state.abortedReason = undefined;
 	} else {

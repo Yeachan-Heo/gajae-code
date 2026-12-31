@@ -214,22 +214,44 @@ export class DecisionBlockSpotlightScorer implements SpotlightScorer {
 				{ value: "irrelevant", description: "The block does not contain lines needed for the request." },
 			],
 		}));
-		const requestChars =
-			evidence.length +
-			questions.reduce(
-				(sum, question) =>
-					sum +
-					question.name.length +
-					question.instructions.length +
-					question.choices.reduce(
-						(choiceSum, choice) => choiceSum + choice.value.length + choice.description.length,
-						0,
-					),
-				0,
+		let serializedPayload: string;
+		try {
+			const redactText = this.#options.redact ?? ((text: string) => text);
+			const redactedEvidence = redactText(evidence);
+			const redactedQuestions = questions.map(question => ({
+				type: question.type,
+				name: redactText(question.name),
+				instructions: redactText(question.instructions),
+				choices: question.choices.map(choice => ({
+					value: choice.value,
+					description: choice.description === undefined ? undefined : redactText(choice.description),
+				})),
+			}));
+			const modelName = this.#options.model ?? (backend === "openai" ? "gpt-5.2" : "typesafe-model");
+			const openAIEnvelope = JSON.stringify({
+				model: redactText(modelName),
+				input: redactedEvidence,
+				questions: redactedQuestions,
+			});
+			const typeSafeQuestions = Object.fromEntries(
+				redactedQuestions.map(question => [
+					question.name,
+					{ type: question.type, instructions: question.instructions, choices: question.choices },
+				]),
 			);
-		const requestTokens = estimateTextTokensHeuristic(
-			`${evidence}\n${questions.map(question => `${question.instructions}\n${question.choices.map(choice => `${choice.value}: ${choice.description}`).join("\n")}`).join("\n")}`,
-		);
+			const typeSafeEnvelope = JSON.stringify({
+				model: redactText(modelName),
+				state: redactedEvidence,
+				questions: typeSafeQuestions,
+			});
+			// Conservative envelope overhead covers provider-specific keys and JSON framing.
+			serializedPayload =
+				(openAIEnvelope.length >= typeSafeEnvelope.length ? openAIEnvelope : typeSafeEnvelope) + "x".repeat(128);
+		} catch {
+			return fail("decision-failed", base("failed", { errorCode: "redaction_failed" }));
+		}
+		const requestChars = serializedPayload.length;
+		const requestTokens = estimateTextTokensHeuristic(serializedPayload);
 		if (requestChars > maxTotalChars || requestTokens > maxInputTokens) {
 			return fail(
 				"decision-cap",

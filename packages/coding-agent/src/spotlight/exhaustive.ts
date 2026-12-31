@@ -1,11 +1,15 @@
 /**
  * Deterministic exhaustive-request projection.
  *
- * When a request explicitly asks for every match or an exact count, Spotlight
- * bypasses ranking and returns an exact count plus a complete compact list. If
- * the complete list would exceed the inline budget, the untouched original is
- * saved as an artifact and the body carries a bounded first page plus the
- * exact artifact line range for every remaining match.
+ * When a request explicitly asks for every match, an exact count, or a complete
+ * list, Spotlight bypasses ranking and returns an exact count plus a complete
+ * compact list. If the complete list would exceed the inline budget, the
+ * untouched original is saved as an artifact and the body carries a bounded
+ * first page plus a pointer to the complete original.
+ *
+ * Formatted Search/AST output retains its group headers and attached structure
+ * while counting only `*N|` match rows. Find output counts path rows and ignores
+ * skipped-missing/timeout notices. Bash output counts non-empty result lines.
  */
 
 export const SPOTLIGHT_EXHAUSTIVE_MAX_INLINE_BYTES = 10 * 1024;
@@ -23,14 +27,13 @@ export type ExhaustiveProjectionResult =
 	| { readonly ok: true; readonly projection: ExhaustiveProjection }
 	| { readonly ok: false; readonly reason: string };
 
-export type ExhaustiveMatchMode = "all-lines" | "formatted-search";
+export type ExhaustiveMatchMode = "all-lines" | "formatted-search" | "find-paths";
 
 export interface BuildExhaustiveProjectionInput {
 	readonly sourceText: string;
 	readonly maxInlineBytes?: number;
 	readonly saveArtifact?: (original: string) => Promise<string | undefined>;
 	readonly signal?: AbortSignal;
-	/** How to identify result lines; grouped Search/AST output uses formatted match rows. */
 	readonly matchMode?: ExhaustiveMatchMode;
 }
 
@@ -40,10 +43,14 @@ interface SourceEntry {
 }
 
 interface ParsedSource {
-	readonly entries: SourceEntry[];
+	readonly displayEntries: SourceEntry[];
+	readonly matchEntries: SourceEntry[];
 	readonly fenced: boolean;
 	readonly totalPhysicalLines: number;
 }
+
+const FORMATTED_MATCH_PATTERN = /^\*\d+\|/;
+const FIND_NOTICE_PATTERN = /^(?:Skipped missing paths:|find timed out after |No files found(?: matching pattern)?)/;
 
 function parseSource(sourceText: string, matchMode: ExhaustiveMatchMode): ParsedSource {
 	const raw = sourceText.split("\n");
@@ -54,38 +61,36 @@ function parseSource(sourceText: string, matchMode: ExhaustiveMatchMode): Parsed
 	const fenced = raw.length >= 2 && first === "<untrusted-content>" && last === "</untrusted-content>";
 	const start = fenced ? 1 : 0;
 	const end = fenced ? raw.length - 1 : raw.length;
-	const formattedPattern = /^\*\d+\|/;
-	const entries: SourceEntry[] = [];
+	const displayEntries: SourceEntry[] = [];
+	const matchEntries: SourceEntry[] = [];
 	for (let i = start; i < end; i++) {
 		const line = raw[i]!;
 		if (line.trim().length === 0) continue;
-		if (matchMode === "formatted-search" && !formattedPattern.test(line)) continue;
-		entries.push({ line, physicalLine: i + 1 });
+		const entry = { line, physicalLine: i + 1 };
+		displayEntries.push(entry);
+		if (matchMode === "formatted-search") {
+			if (FORMATTED_MATCH_PATTERN.test(line)) matchEntries.push(entry);
+		} else if (matchMode === "find-paths") {
+			if (!FIND_NOTICE_PATTERN.test(line)) matchEntries.push(entry);
+		} else {
+			matchEntries.push(entry);
+		}
 	}
-	return { entries, fenced, totalPhysicalLines: raw.length };
+	return { displayEntries, matchEntries, fenced, totalPhysicalLines: raw.length };
 }
 
 function wrapFence(text: string, fenced: boolean): string {
 	return fenced ? `<untrusted-content>\n${text}\n</untrusted-content>` : text;
 }
 
-function formatLineRanges(lines: readonly number[]): string {
-	if (lines.length === 0) return "none";
-	const ranges: string[] = [];
-	let start = lines[0]!;
-	let previous = start;
-	for (let i = 1; i < lines.length; i++) {
-		const line = lines[i]!;
-		if (line === previous + 1) {
-			previous = line;
-			continue;
-		}
-		ranges.push(start === previous ? String(start) : `${start}-${previous}`);
-		start = line;
-		previous = line;
-	}
-	ranges.push(start === previous ? String(start) : `${start}-${previous}`);
-	return ranges.join(",");
+function pageableFooter(
+	artifactId: string,
+	shownCount: number,
+	shownMatches: number,
+	totalMatches: number,
+	totalPhysicalLines: number,
+): string {
+	return `[Page 1 shows original output lines 1-${shownCount} (${shownMatches} of ${totalMatches} matching lines). Read artifact://${artifactId}:1-${totalPhysicalLines} for the complete original and page by original line range.]`;
 }
 
 export async function buildExhaustiveProjection(
@@ -94,8 +99,8 @@ export async function buildExhaustiveProjection(
 	if (input.signal?.aborted) return { ok: false, reason: "aborted" };
 	const maxInlineBytes = Math.max(512, input.maxInlineBytes ?? SPOTLIGHT_EXHAUSTIVE_MAX_INLINE_BYTES);
 	const parsed = parseSource(input.sourceText, input.matchMode ?? "all-lines");
-	const entries = parsed.entries;
-	const matchedLines = entries.length;
+	const displayEntries = parsed.displayEntries;
+	const matchedLines = parsed.matchEntries.length;
 	if (matchedLines === 0) {
 		const text = wrapFence("[exhaustive: 0 matching lines; complete list]", parsed.fenced);
 		return {
@@ -110,7 +115,10 @@ export async function buildExhaustiveProjection(
 	}
 
 	const completeHeader = `[exhaustive: ${matchedLines} matching lines; complete list]`;
-	const completeText = wrapFence([completeHeader, ...entries.map(entry => entry.line)].join("\n"), parsed.fenced);
+	const completeText = wrapFence(
+		[completeHeader, ...displayEntries.map(entry => entry.line)].join("\n"),
+		parsed.fenced,
+	);
 	if (Buffer.byteLength(completeText, "utf-8") <= maxInlineBytes) {
 		if (input.signal?.aborted) return { ok: false, reason: "aborted" };
 		return {
@@ -130,27 +138,41 @@ export async function buildExhaustiveProjection(
 	if (!artifactId) return { ok: false, reason: "artifact-failure" };
 
 	const header = `[exhaustive: ${matchedLines} matching lines; pageable original artifact://${artifactId}]`;
-	const buildPage = (shownCount: number): string => {
-		const shown = entries.slice(0, shownCount);
-		const remaining = entries.slice(shownCount);
-		const shownRanges = formatLineRanges(shown.map(entry => entry.physicalLine));
-		const remainingNotice =
-			remaining.length === 0
-				? ""
-				: ` Remaining matching lines ${shownCount + 1}-${matchedLines} are at original lines ${formatLineRanges(remaining.map(entry => entry.physicalLine))}.`;
-		const footer = `[Page 1 shows matching lines 1-${shownCount} of ${matchedLines} at original lines ${shownRanges}. Read artifact://${artifactId}:1-${parsed.totalPhysicalLines} for the complete original; page by original line range.${remainingNotice}]`;
-		return wrapFence([header, ...shown.map(entry => entry.line), footer].join("\n"), parsed.fenced);
-	};
+	const fenceOverhead = parsed.fenced ? Buffer.byteLength("<untrusted-content>\n\n</untrusted-content>", "utf-8") : 0;
+	const matchLineSet = new Set(parsed.matchEntries.map(entry => entry.physicalLine));
+	// Build monotonically: body bytes only grow and the footer only grows with digit
+	// counts, so the first overflow ends the scan. Sparse ranges never enlarge the
+	// footer because it points at the pageable original rather than enumerating them.
 	let shown = 0;
-	for (let count = 1; count <= entries.length; count++) {
-		if (Buffer.byteLength(buildPage(count), "utf-8") > maxInlineBytes) break;
-		shown = count;
+	let shownMatches = 0;
+	let bodyBytes = Buffer.byteLength(header, "utf-8");
+	for (let count = 1; count <= displayEntries.length; count++) {
+		const entry = displayEntries[count - 1]!;
+		if (matchLineSet.has(entry.physicalLine)) shownMatches++;
+		bodyBytes += Buffer.byteLength(entry.line, "utf-8") + 1;
+		const footer = pageableFooter(artifactId, count, shownMatches, matchedLines, parsed.totalPhysicalLines);
+		const totalBytes = fenceOverhead + bodyBytes + 1 + Buffer.byteLength(footer, "utf-8");
+		if (totalBytes <= maxInlineBytes) shown = count;
+		else break;
 	}
+	const buildPage = (count: number): string => {
+		const body = displayEntries.slice(0, count).map(entry => entry.line);
+		let matches = 0;
+		for (let i = 0; i < count; i++) {
+			if (matchLineSet.has(displayEntries[i]!.physicalLine)) matches++;
+		}
+		const footer = pageableFooter(artifactId, count, matches, matchedLines, parsed.totalPhysicalLines);
+		return wrapFence([header, ...body, footer].join("\n"), parsed.fenced);
+	};
 	if (shown === 0) {
+		const fallback = buildPage(0);
+		if (Buffer.byteLength(fallback, "utf-8") > maxInlineBytes) {
+			return { ok: false, reason: "inline-budget" };
+		}
 		return {
 			ok: true,
 			projection: {
-				text: buildPage(0),
+				text: fallback,
 				matchedLines,
 				completeInOutput: false,
 				pageable: true,
@@ -158,12 +180,14 @@ export async function buildExhaustiveProjection(
 			},
 		};
 	}
+	const text = buildPage(shown);
+	if (Buffer.byteLength(text, "utf-8") > maxInlineBytes) return { ok: false, reason: "inline-budget" };
 	return {
 		ok: true,
 		projection: {
-			text: buildPage(shown),
+			text,
 			matchedLines,
-			completeInOutput: shown === matchedLines,
+			completeInOutput: shown === displayEntries.length,
 			pageable: true,
 			artifactId,
 		},

@@ -366,11 +366,13 @@ full, explicit-range, or count requests, and an exact preview is attempted first
 When the request asks for every match, an exact count, or a complete list,
 Spotlight skips ranking. Instead it deterministically counts matching output
 rows and returns an exact count plus either the complete compact list (when it
-fits in the 10 KiB inline budget) or the saved original as a pageable artifact
-with original physical line ranges for every match. Grouped Search and AST
-results preserve their untrusted-content fence and count only `*N|` match rows
-(headers, context rows, and notices are not counted); other tools count
-non-empty result lines. Exhaustive projection requires the normal size trigger,
+fits in the 10 KiB inline budget) or a bounded first page pointing to the saved
+original artifact with its exact full physical line range; the footer never
+enumerates unbounded per-match ranges. Grouped Search and AST
+results preserve their untrusted-content fence, retain group headers/context/notices
+as structure, and count only `*N|` match rows; Find counts path rows while
+excluding skipped-missing and timeout notices; Bash counts non-empty result
+lines. Exhaustive projection requires the normal size trigger,
 so tiny Bash outputs are never rewritten. Every listed line is verified against
 the complete source, not merely the count banner. The behavior has its own
 `spotlight.exhaustive.enabled` switch.

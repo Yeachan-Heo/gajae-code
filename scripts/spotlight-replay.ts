@@ -347,16 +347,30 @@ async function verifyHeldOutNewStages(
 	const previewFailures: string[] = [];
 	for (const scenario of heldOut) {
 		const outputLines = replayOutputLines(scenario);
-		const source = sourceTextForOutput(scenario.replay.toolKind, outputLines);
-		const matchMode = scenario.replay.toolKind === "search" || scenario.replay.toolKind === "ast_grep" ? "formatted-search" : "all-lines";
+		const source =
+			scenario.replay.output.kind === "rawText"
+				? scenario.replay.output.text
+				: sourceTextForOutput(scenario.replay.toolKind, outputLines);
+		const matchMode =
+			scenario.replay.toolKind === "search" || scenario.replay.toolKind === "ast_grep"
+				? "formatted-search"
+				: scenario.replay.toolKind === "find"
+					? "find-paths"
+					: "all-lines";
 		const raw = source.split("\n");
-		if (raw[0] === "<untrusted-content>" && raw[raw.length - 1] === "</untrusted-content>" && source.endsWith("\n")) raw.pop();
+		if (raw[raw.length - 1] === "") raw.pop();
 		const fenced = raw[0] === "<untrusted-content>" && raw[raw.length - 1] === "</untrusted-content>";
 		const inner = fenced ? raw.slice(1, -1) : raw;
 		const expected =
 			matchMode === "formatted-search"
 				? inner.filter(line => /^\*\d+\|/.test(line))
-				: inner.filter(line => line.trim().length > 0);
+				: matchMode === "find-paths"
+					? inner.filter(
+							line =>
+								line.trim().length > 0 &&
+								!/^(?:Skipped missing paths:|find timed out after |No files found(?: matching pattern)?)/.test(line),
+						)
+					: inner.filter(line => line.trim().length > 0);
 		let saved: string | undefined;
 		const built = await buildExhaustiveProjection({
 			sourceText: source,
@@ -367,18 +381,21 @@ async function verifyHeldOutNewStages(
 			},
 		});
 		exhaustiveTotal++;
-		const artifactMarker = "artifact:" + "//heldout-exhaustive";
+		const artifactMarker = "artifact://heldout-exhaustive";
+		const fenceCount = (built.ok ? built.projection.text : "").split("<untrusted-content>").length - 1;
 		const ok =
 			built.ok &&
 			built.projection.matchedLines === expected.length &&
+			(!fenced || fenceCount === 1) &&
 			(built.projection.completeInOutput
 				? expected.every(line => built.projection.text.includes(line))
-				: saved === source && built.projection.text.includes(artifactMarker));
+				: saved === source &&
+					built.projection.text.includes(`artifact://heldout-exhaustive:1-${raw.length}`) &&
+					(built.projection.text.startsWith("<untrusted-content>\n") || !fenced));
 		if (ok) exhaustivePassed++;
 		else previewFailures.push(`exhaustive ${scenario.slug}`);
 		if (scenario.replay.toolKind === "bash" && scenario.slug.includes("log")) {
-			const rawSource = outputLines.join("\n") + "\n";
-			const bytes = Buffer.from(rawSource, "utf-8");
+			const bytes = Buffer.from(source, "utf-8");
 			const baselineBytes = bytes.byteLength;
 			const exact = buildExactLogPreview(bytes, { baselineBytes });
 			const lossy = buildLossyLogPreview(bytes, { baselineBytes, readPath: `${scenario.slug}.log` });
@@ -421,12 +438,16 @@ async function main(): Promise<void> {
 	console.log(
 		`REPLAY GATE fixed relevant lines kept total >= today: ${fixedTotals.relevantAfter >= fixedTotals.relevantToday ? "PASS" : "FAIL"} (today ${fixedTotals.relevantToday}, after ${fixedTotals.relevantAfter})`,
 	);
-	const allErrorLost = [...fixedResults, ...heldOutResults].reduce(
-		(sum, result) => sum + result.arms.find(arm => arm.arm === "search-terms")!.errorLinesLost,
-		0,
-	);
+	const errorLostByArm = ["intent-only", "search-terms"].map(arm => {
+		const lost = [...fixedResults, ...heldOutResults].reduce(
+			(sum, result) => sum + result.arms.find(candidate => candidate.arm === arm)!.errorLinesLost,
+			0,
+		);
+		return { arm, lost };
+	});
+	const allErrorLost = errorLostByArm.reduce((sum, entry) => sum + entry.lost, 0);
 	console.log(
-		`REPLAY GATE no error line kept today lost: ${allErrorLost === 0 ? "PASS" : "FAIL"} (${allErrorLost} lost)`,
+		`REPLAY GATE no error line kept today lost: ${allErrorLost === 0 ? "PASS" : "FAIL"} (${errorLostByArm.map(entry => `${entry.arm} ${entry.lost}`).join(", ")})`,
 	);
 	const commandChecks = await runCommandChecks(fixed);
 	if (commandChecks.total > 0) {

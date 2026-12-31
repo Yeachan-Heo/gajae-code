@@ -14,6 +14,7 @@ const ENUMERATIVE_REQUEST_PATTERNS: readonly RegExp[] = [
 
 const EXHAUSTIVE_REQUEST_PATTERNS: readonly RegExp[] = [
 	/\b(?:count|counts|counting|tally|tallies|enumerate|enumerating)\b/i,
+	/\b(?:complete|full)\s+list\b/i,
 	/\b(?:how\s+many|number\s+of|total\s+number|exact\s+count)\b/i,
 	/\b(?:list|show|give|report)\s+(?:all|every|each)\b/i,
 	/\b(?:all|every|each)\s+(?:matches|match|results?|lines?|files?|entries|items?|warnings?|errors?)\b/i,
