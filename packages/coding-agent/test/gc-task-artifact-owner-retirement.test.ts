@@ -1523,6 +1523,43 @@ describe("owner-aware disk session retirement", () => {
 		expect(await readManagedGcSessionRetirementReceipt(fixture.scope, fixture.transcriptPath)).toEqual(receipt);
 	});
 
+	it("phase proof: preserves the orphan owner and journal if the transcript reappears after recheckRemoved", async () => {
+		const fixture = makeFixture();
+		await backdate(fixture.transcriptPath, 90);
+		const { receipt } = await publishArtifactsRemoved(fixture);
+		const transcript = fs.readFileSync(fixture.transcriptPath);
+		fs.unlinkSync(fixture.transcriptPath);
+		writeSession(fixture.scope, "newest-session", fixture.cwd);
+		const owner = snapshotTree(fixture.ownerPath);
+		const journal = journalRecords(fixture.scope.directoryPath);
+		const original = LegacyArtifactGcFence.prototype.recheckRemoved;
+		let injected = false;
+		const spy = vi.spyOn(LegacyArtifactGcFence.prototype, "recheckRemoved").mockImplementation(function (
+			this: LegacyArtifactGcFence,
+			transcriptPath: string,
+		) {
+			const refusal = original.call(this, transcriptPath);
+			if (!injected && transcriptPath === fixture.transcriptPath) {
+				injected = true;
+				fs.writeFileSync(fixture.transcriptPath, transcript, { mode: 0o600 });
+			}
+			return refusal;
+		});
+		try {
+			const report = await runGc(fixture, true);
+			expect(injected).toBe(true);
+			const record = report.surfaces.sessions.records.find(item => item.path === fixture.transcriptPath);
+			expect(record?.action).toBe("reclaim_failed");
+			expect(record?.reason).toContain("task_artifact_owner_orphan_transcript_reappeared");
+			expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcript);
+			expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
+			expect(journalRecords(fixture.scope.directoryPath)).toEqual(journal);
+			expect(await readManagedGcSessionRetirementReceipt(fixture.scope, fixture.transcriptPath)).toEqual(receipt);
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
 	it("preserves a replaced owner authority during actual GC pruning", async () => {
 		const fixture = makeFixture();
 		await backdate(fixture.transcriptPath, 90);
@@ -1795,6 +1832,148 @@ describe("owner-aware disk session retirement", () => {
 				);
 			}
 		}
+	});
+
+	it.each([
+		1, 2,
+	] as const)("managed delete takeover preserves a v%i prepared owner and journal when a GC quarantine remains", async version => {
+		for (const suffix of ["", ".removing"] as const) {
+			const fixture = makeFixture();
+			await backdate(fixture.transcriptPath, 90);
+			writeSession(fixture.scope, "newest-session", fixture.cwd);
+			const sibling = fixture.transcriptPath.slice(0, -6);
+			fs.mkdirSync(sibling, { mode: 0o700 });
+			await Bun.write(path.join(sibling, "3.bash.log"), "managed delete payload", { mode: 0o600 });
+			const prepared = await publishPrepared(fixture, version);
+			const quarantineName =
+				version === 2
+					? prepared.receipt.artifactPlan?.quarantineName
+					: `.gjc-delete-gc-${crypto.randomUUID()}-artifacts`;
+			if (!quarantineName) throw new Error("fixture_quarantine_missing");
+			const quarantinePath = path.join(fixture.scope.directoryPath, `${quarantineName}${suffix}`);
+			fs.mkdirSync(quarantinePath, { mode: 0o700 });
+			await Bun.write(path.join(quarantinePath, "next-id"), "counter", { mode: 0o600 });
+			const listed = listManagedCandidates(fixture.scope);
+			if (listed.kind !== "complete") throw new Error(`fixture_candidate_list_failed:${listed.code}`);
+			const candidate = listed.owned.find(entry => entry.path === fixture.transcriptPath);
+			if (!candidate) throw new Error("fixture_candidate_missing");
+			const owner = snapshotTree(fixture.ownerPath);
+			const transcript = fs.readFileSync(fixture.transcriptPath);
+			const quarantine = snapshotTree(quarantinePath);
+			const journal = journalRecords(fixture.scope.directoryPath);
+			const result = await deleteManagedSessionCandidate(fixture.scope, candidate);
+			expect(result.kind).toBe("error");
+			if (result.kind === "error")
+				expect(result.message).toContain(
+					version === 2 ? "artifact_quarantine_retained" : "artifact_quarantine_unattributed",
+				);
+			expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcript);
+			expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
+			expect(snapshotTree(quarantinePath)).toEqual(quarantine);
+			expect(journalRecords(fixture.scope.directoryPath)).toEqual(journal);
+			expect(await readManagedGcSessionRetirementReceiptReadOnly(fixture.scope, fixture.transcriptPath)).toEqual(
+				prepared.receipt,
+			);
+		}
+	});
+
+	it.each([
+		"",
+		".removing",
+	] as const)("managed delete takeover preserves a v2 artifacts_removed owner and journal when its quarantine reappears (%s)", async suffix => {
+		const fixture = makeFixture();
+		await backdate(fixture.transcriptPath, 90);
+		writeSession(fixture.scope, "newest-session", fixture.cwd);
+		const sibling = fixture.transcriptPath.slice(0, -6);
+		fs.mkdirSync(sibling, { mode: 0o700 });
+		await Bun.write(path.join(sibling, "3.bash.log"), "managed delete payload", { mode: 0o600 });
+		const prepared = await publishPrepared(fixture, 2);
+		const plan = prepared.receipt.artifactPlan;
+		if (!plan?.directory) throw new Error("fixture_artifact_plan_missing");
+		const removal = new LegacyArtifactGcFence();
+		removal.beginPreparedReplay(plan);
+		const original = fs.lstatSync(sibling, { bigint: true });
+		fs.rmSync(sibling, { recursive: true });
+		removal.recordRemoval(fixture.transcriptPath, original);
+		const artifactsRemoved = await publishManagedGcSessionRetirementReceipt(
+			fixture.scope,
+			{
+				...prepared.target,
+				state: "artifacts_removed",
+				taskArtifactOwnerDeletionEvidence: prepared.evidence,
+				artifactsRemoved: true,
+			},
+			removal,
+		);
+		const quarantinePath = path.join(fixture.scope.directoryPath, `${plan.quarantineName}${suffix}`);
+		fs.mkdirSync(quarantinePath, { mode: 0o700 });
+		await Bun.write(path.join(quarantinePath, "next-id"), "counter", { mode: 0o600 });
+		const listed = listManagedCandidates(fixture.scope);
+		if (listed.kind !== "complete") throw new Error(`fixture_candidate_list_failed:${listed.code}`);
+		const candidate = listed.owned.find(entry => entry.path === fixture.transcriptPath);
+		if (!candidate) throw new Error("fixture_candidate_missing");
+		const owner = snapshotTree(fixture.ownerPath);
+		const transcript = fs.readFileSync(fixture.transcriptPath);
+		const quarantine = snapshotTree(quarantinePath);
+		const journal = journalRecords(fixture.scope.directoryPath);
+		const result = await deleteManagedSessionCandidate(fixture.scope, candidate);
+		expect(result.kind).toBe("error");
+		if (result.kind === "error") expect(result.message).toContain("artifact_quarantine_retained");
+		expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcript);
+		expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
+		expect(snapshotTree(quarantinePath)).toEqual(quarantine);
+		expect(journalRecords(fixture.scope.directoryPath)).toEqual(journal);
+		expect(await readManagedGcSessionRetirementReceiptReadOnly(fixture.scope, fixture.transcriptPath)).toEqual(
+			artifactsRemoved,
+		);
+	});
+
+	it("managed delete takeover rejects a v2 directory:null plan after a late sibling appears", async () => {
+		const fixture = makeFixture();
+		await backdate(fixture.transcriptPath, 90);
+		writeSession(fixture.scope, "newest-session", fixture.cwd);
+		const target = bindManagedGcSessionRetirementTarget(fixture.scope, fixture.transcriptPath);
+		const context = taskArtifactOwnerStorageContextForScope(fixture.scope);
+		const evidence = captureTaskArtifactOwnerDeletionEvidence(
+			context,
+			fixture.sessionId,
+			target.taskArtifactOwnerLocator,
+		);
+		if (!evidence) throw new Error("fixture_owner_evidence_missing");
+		const quarantineName = `.gjc-delete-gc-${crypto.randomUUID()}-artifacts`;
+		await publishManagedGcSessionRetirementReceipt(fixture.scope, {
+			...target,
+			state: "prepared",
+			artifactPlan: { quarantineName, directory: null },
+			taskArtifactOwnerDeletionEvidence: evidence,
+		});
+		const artifactsRemoved = await publishManagedGcSessionRetirementReceipt(fixture.scope, {
+			...target,
+			state: "artifacts_removed",
+			taskArtifactOwnerDeletionEvidence: evidence,
+			artifactsRemoved: true,
+		});
+		const sibling = fixture.transcriptPath.slice(0, -6);
+		fs.mkdirSync(sibling, { mode: 0o700 });
+		await Bun.write(path.join(sibling, "late.log"), "late payload", { mode: 0o600 });
+		const listed = listManagedCandidates(fixture.scope);
+		if (listed.kind !== "complete") throw new Error(`fixture_candidate_list_failed:${listed.code}`);
+		const candidate = listed.owned.find(entry => entry.path === fixture.transcriptPath);
+		if (!candidate) throw new Error("fixture_candidate_missing");
+		const owner = snapshotTree(fixture.ownerPath);
+		const transcript = fs.readFileSync(fixture.transcriptPath);
+		const late = snapshotTree(sibling);
+		const journal = journalRecords(fixture.scope.directoryPath);
+		const result = await deleteManagedSessionCandidate(fixture.scope, candidate);
+		expect(result.kind).toBe("error");
+		if (result.kind === "error") expect(result.message).toContain("artifact_directory_changed");
+		expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcript);
+		expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
+		expect(snapshotTree(sibling)).toEqual(late);
+		expect(journalRecords(fixture.scope.directoryPath)).toEqual(journal);
+		expect(await readManagedGcSessionRetirementReceiptReadOnly(fixture.scope, fixture.transcriptPath)).toEqual(
+			artifactsRemoved,
+		);
 	});
 
 	it("journal boundary: protects a replacement when a later state has lost its prepared record", async () => {

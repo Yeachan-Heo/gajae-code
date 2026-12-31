@@ -579,6 +579,7 @@ async function advanceManagedGcOwnerRetirement(
 	evidence: TaskArtifactOwnerDeletionEvidence,
 	guard: LegacyArtifactGcFence,
 	journal?: ManagedGcArtifactJournal,
+	transcriptState: "live" | "orphan" = "live",
 ): Promise<ManagedGcOwnerProgress> {
 	if (receipt.state === "owner_retired") {
 		const outcome = receipt.taskArtifactOwnerRetirementOutcome;
@@ -601,6 +602,10 @@ async function advanceManagedGcOwnerRetirement(
 	const refusal = guard.recheckRemoved(receipt.transcriptPath);
 	if (refusal) throw new Error(refusal);
 	journal?.assertRoles(scope);
+	// The sibling scan deliberately skips the journal's own transcript name.
+	// Reject even a dangling symlink installed there while the scan yielded.
+	if (transcriptState === "orphan" && fs.lstatSync(receipt.transcriptPath, { throwIfNoEntry: false }))
+		throw new Error("task_artifact_owner_orphan_transcript_reappeared");
 	const outcome = retireTaskArtifactOwner(context, evidence, previousContinuation);
 	if (outcome.kind === "completed") {
 		const retired = await publishManagedGcSessionRetirementReceipt(
@@ -880,6 +885,7 @@ export async function retireOrphanSessionTranscript(
 			evidence,
 			guard,
 			continuation.journal,
+			"orphan",
 		);
 		ownerOutcome = progress.outcome;
 		ownerRetired = progress.kind === "owner_retired";

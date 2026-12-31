@@ -42,6 +42,7 @@ export interface ManagedGcOwnerCleanupAuthority {
 	readonly storageContext: TaskArtifactOwnerStorageContext;
 	readonly inspectProtocol: ManagedGcProtocolScopeInspector;
 	readonly assertOwned: () => void;
+	readonly assertRemovalFence: (fence: LegacyArtifactGcFence, transcriptPath: string) => void;
 	readonly bindTarget: (transcriptPath: string) => ManagedGcSessionRetirementTarget;
 	readonly readReceipt: (transcriptPath: string) => Promise<ManagedGcSessionRetirementReceipt | undefined>;
 	readonly publishReceipt: (
@@ -368,6 +369,7 @@ export async function retireManagedGcOwnerAfterArtifacts(
 	const previous = receipt.taskArtifactOwnerRetirementOutcome;
 	const continuation = previous && previous.kind !== "completed" ? previous.continuation : undefined;
 	authority.assertOwned();
+	if (removal) authority.assertRemovalFence(removal, target.path);
 	const outcome = retireTaskArtifactOwner(authority.storageContext, evidence, continuation);
 	authority.assertOwned();
 	if (outcome.kind === "completed") {

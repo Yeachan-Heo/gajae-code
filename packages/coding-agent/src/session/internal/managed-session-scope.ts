@@ -131,6 +131,7 @@ import {
 } from "./legacy-artifact-gc-fence";
 import {
 	continuationExtendsPrevious,
+	type ManagedGcArtifactPlan,
 	type ManagedGcSessionRetirementReceipt,
 	type ManagedGcSessionRetirementState,
 	type ManagedGcSessionRetirementTarget,
@@ -862,7 +863,11 @@ export function canonicalBindingOpenFlags(platform: NodeJS.Platform = process.pl
 	return (platform === "win32" ? fs.constants.O_RDWR : fs.constants.O_RDONLY) | fs.constants.O_NOFOLLOW;
 }
 
-export function fsyncCanonicalBinding(bindingPath: string, expected: string): void {
+export function fsyncCanonicalBinding(
+	bindingPath: string,
+	expected: string,
+	platform: NodeJS.Platform = process.platform,
+): void {
 	let captured: ManagedFileSnapshot;
 	try {
 		captured = captureManagedFileNoFollow(bindingPath);
@@ -877,8 +882,8 @@ export function fsyncCanonicalBinding(bindingPath: string, expected: string): vo
 		descriptor = fs.openSync(bindingPath, canonicalBindingOpenFlags());
 		const before = fs.fstatSync(descriptor, { bigint: true });
 		if (
-			canonicalDeviceId(before.dev) !== captured.identity.dev ||
-			before.ino !== captured.identity.ino ||
+			canonicalDeviceId(before.dev, platform) !== captured.identity.dev ||
+			canonicalFileId(before.ino) !== captured.identity.ino ||
 			before.size !== BigInt(captured.identity.size) ||
 			before.mtimeNs !== captured.identity.mtimeNs
 		)
@@ -886,8 +891,8 @@ export function fsyncCanonicalBinding(bindingPath: string, expected: string): vo
 		fs.fsyncSync(descriptor);
 		const after = fs.fstatSync(descriptor, { bigint: true });
 		if (
-			canonicalDeviceId(after.dev) !== captured.identity.dev ||
-			after.ino !== captured.identity.ino ||
+			canonicalDeviceId(after.dev, platform) !== captured.identity.dev ||
+			canonicalFileId(after.ino) !== captured.identity.ino ||
 			after.size !== BigInt(captured.identity.size) ||
 			after.mtimeNs !== captured.identity.mtimeNs
 		)
@@ -935,7 +940,7 @@ export async function ensureManagedScope(
 		}
 		const validated = validateExistingBinding(scope);
 		if (validated) return validated;
-		if (bindingCollision) fsyncCanonicalBinding(bindingPath, binding);
+		if (bindingCollision) fsyncCanonicalBinding(bindingPath, binding, managedScopePlatform(scope));
 
 		const preparedDirectory = fs.lstatSync(scope.directoryPath, { bigint: true });
 		if (!preparedDirectory.isDirectory() || preparedDirectory.isSymbolicLink()) throw new Error("reparse_point");
@@ -1936,6 +1941,11 @@ function managedGcOwnerCleanupAuthority(scope: ManagedScope, lock: ManagedStorag
 		storageContext: taskArtifactOwnerStorageContextForScope(scope),
 		inspectProtocol: managedGcProtocolInspectorForLock(scope, lock),
 		assertOwned: () => lock.assertOwned(),
+		assertRemovalFence: (fence, transcriptPath) => {
+			lock.assertOwned();
+			assertManagedGcRemovalAbsent(scope, fence, transcriptPath);
+			lock.assertOwned();
+		},
 		bindTarget: transcriptPath => bindManagedGcSessionRetirementTarget(scope, transcriptPath),
 		readReceipt: async transcriptPath => {
 			lock.assertOwned();
@@ -2001,16 +2011,182 @@ async function managedGcOwnerDeleteFields(
 	return managedGcOwnerDeleteFieldsInternal(managedGcOwnerCleanupAuthority(scope, lock), target);
 }
 
+interface PreparedManagedGcRemoval {
+	readonly fence: LegacyArtifactGcFence;
+	readonly plan?: ManagedGcArtifactPlan;
+	readonly state?: ManagedGcSessionRetirementReceipt["state"];
+}
+
+function managedGcObserveScopeForFence(
+	scope: ManagedScope,
+	fence: LegacyArtifactGcFence,
+	transcriptPath: string,
+	allowedNames?: ReadonlySet<string>,
+): void {
+	let directory: fs.Dir;
+	try {
+		directory = fs.opendirSync(scope.directoryPath);
+	} catch (error) {
+		if (hasFsCode(error, "ENOENT")) throw new Error("artifact_quarantine_unattributed");
+		throw error;
+	}
+	let observed = 0;
+	try {
+		for (let entry = directory.readSync(); entry; entry = directory.readSync()) {
+			if (++observed > MANAGED_ARTIFACT_MAX_FILES) managedGcJournalCapacity();
+			if (allowedNames?.has(entry.name)) continue;
+			fence.observeScope([entry.name], transcriptPath);
+			if (fence.reason) throw new Error(fence.reason);
+		}
+	} finally {
+		directory.closeSync();
+	}
+}
+
+function managedGcRemovalAbsentRefusal(fence: LegacyArtifactGcFence, transcriptPath: string): string | undefined {
+	return fence.recheckRemoved(transcriptPath);
+}
+
+function assertManagedGcPreparedPreamble(
+	scope: ManagedScope,
+	prepared: PreparedManagedGcRemoval,
+	transcriptPath: string,
+	allowedNames?: ReadonlySet<string>,
+): void {
+	managedGcObserveScopeForFence(scope, prepared.fence, transcriptPath, allowedNames);
+	// v2 plans (including directory:null) authorize an exact root. v1 has no
+	// attribution, so scope names above are the only bounded quarantine check.
+	if (prepared.plan) {
+		const refusal = prepared.fence.recheck(transcriptPath);
+		if (refusal) throw new Error(refusal);
+		if (
+			prepared.state === "prepared" &&
+			prepared.plan.directory &&
+			!fs.lstatSync(transcriptPath.slice(0, -".jsonl".length), { throwIfNoEntry: false })
+		)
+			throw new Error("artifact_removal_effect_unknown");
+	}
+}
+
+function assertManagedGcRemovalAbsent(scope: ManagedScope, fence: LegacyArtifactGcFence, transcriptPath: string): void {
+	managedGcObserveScopeForFence(scope, fence, transcriptPath);
+	const refusal = managedGcRemovalAbsentRefusal(fence, transcriptPath);
+	if (refusal) throw new Error(refusal);
+}
+
+function managedGcPreparedArtifactEffectVerifier(
+	scope: ManagedScope,
+	prepared: PreparedManagedGcRemoval,
+	transcriptPath: string,
+	allowedNames: ReadonlySet<string>,
+	plannedArtifactsPath: string,
+): () => void {
+	const artifactRoot = transcriptPath.slice(0, -6);
+	return () => {
+		const root = fs.lstatSync(artifactRoot, { bigint: true, throwIfNoEntry: false });
+		if (root) {
+			managedGcObserveScopeForFence(scope, prepared.fence, transcriptPath, allowedNames);
+			if (prepared.plan) {
+				const refusal = prepared.fence.recheck(transcriptPath);
+				if (refusal) throw new Error(refusal);
+			} else if (prepared.fence.reason) {
+				throw new Error(prepared.fence.reason);
+			}
+			return;
+		}
+		const detached = [plannedArtifactsPath, `${plannedArtifactsPath}.removing`].some(pathname =>
+			fs.lstatSync(pathname, { throwIfNoEntry: false }),
+		);
+		if (detached) {
+			managedGcObserveScopeForFence(scope, prepared.fence, transcriptPath, allowedNames);
+			if (prepared.fence.reason) throw new Error(prepared.fence.reason);
+			return;
+		}
+		const plannedDirectory = prepared.plan?.directory;
+		if (plannedDirectory && !prepared.fence.removedPlan(transcriptPath, plannedDirectory))
+			throw new Error("artifact_removal_effect_unknown");
+		assertManagedGcRemovalAbsent(scope, prepared.fence, transcriptPath);
+	};
+}
+
+function managedGcPendingArtifactNames(
+	scope: ManagedScope,
+	receipts: readonly (CleanupReceipt | undefined)[],
+	retainedProof?: { readonly path: string },
+): ReadonlySet<string> {
+	const names = new Set<string>();
+	const add = (pathname: string | undefined): void => {
+		if (!pathname || path.dirname(pathname) !== scope.directoryPath) return;
+		const base = path.basename(pathname);
+		const stem = base.endsWith(".removing") ? base.slice(0, -".removing".length) : base;
+		names.add(stem);
+		names.add(`${stem}.removing`);
+	};
+	for (const receipt of receipts) {
+		if (!receipt) continue;
+		add(receipt.plannedArtifactsPath);
+		add(receipt.detachedArtifactsPath);
+		add(receipt.retainedArtifactsSuccessorPath);
+		add(receipt.retainedArtifactsPlaceholderPath);
+		add(receipt.retainedArtifactsUnknownPath);
+	}
+	add(retainedProof?.path);
+	return names;
+}
+
+function assertManagedGcArtifactsRemovedState(
+	scope: ManagedScope,
+	transcriptPath: string,
+	prepared: ManagedGcSessionRetirementReceipt,
+	removal: LegacyArtifactGcFence | undefined,
+	currentState: ManagedGcSessionRetirementState,
+): void {
+	const fence = removal ?? new LegacyArtifactGcFence();
+	fence.beginPreparedReplay(prepared.artifactPlan);
+	const planned = prepared.artifactPlan?.directory;
+	if (planned && currentState === "prepared" && !removal?.removedPlan(transcriptPath, planned)) {
+		inspectDisplacedGcTrees(
+			scope.sessionsRoot,
+			new Map([[gcReservationKey(planned.dev, planned.ino), path.relative(scope.sessionsRoot, transcriptPath)]]),
+			() => {
+				throw new Error("artifact_quarantine_retained");
+			},
+		);
+		throw new Error("artifact_removal_effect_unknown");
+	}
+	assertManagedGcRemovalAbsent(scope, fence, transcriptPath);
+}
+
+async function managedGcReadPreparedRemoval(
+	scope: ManagedScope,
+	transcriptPath: string,
+): Promise<
+	{ readonly prepared: ManagedGcSessionRetirementReceipt; readonly state: ManagedGcSessionRetirementState } | undefined
+> {
+	return withManagedGcRetirementJournal(
+		scope,
+		transcriptPath,
+		async (trusted, store, lock) => {
+			const read = readManagedGcSessionRetirementReceiptUnlocked(scope, transcriptPath, trusted, store, {
+				kind: "leased-journal",
+				lock,
+			});
+			return read.prepared && read.receipt ? { prepared: read.prepared, state: read.receipt.state } : undefined;
+		},
+		{ createRoles: false },
+	);
+}
+
 async function managedGcPreparedRemovalFence(
 	scope: ManagedScope,
 	target: RetiredTarget,
-): Promise<LegacyArtifactGcFence | undefined> {
+): Promise<PreparedManagedGcRemoval | undefined> {
 	if (!target.taskArtifactOwnerDeletionEvidence) return undefined;
-	const receipt = await readManagedGcSessionRetirementReceipt(scope, target.path);
-	if (receipt?.state !== "prepared" || !receipt.artifactPlan?.directory) return undefined;
+	const read = await managedGcReadPreparedRemoval(scope, target.path);
+	if (!read) return undefined;
 	const fence = new LegacyArtifactGcFence();
-	fence.beginPreparedReplay(receipt.artifactPlan);
-	return fence;
+	fence.beginPreparedReplay(read.prepared.artifactPlan);
+	return { fence, plan: read.prepared.artifactPlan, state: read.state };
 }
 
 async function publishManagedGcArtifactsRemoved(
@@ -2087,8 +2263,8 @@ function managedGcScopeStore(scope: ManagedScope, trusted: ManagedGcTrustedScope
 		scope.agentDir,
 		{
 			canonicalPath: scope.directoryPath,
-			dev: canonicalDeviceId(trusted.identity.dev),
-			ino: BigInt.asUintN(64, trusted.identity.ino),
+			dev: canonicalDeviceId(trusted.identity.dev, managedScopePlatform(scope)),
+			ino: canonicalFileId(trusted.identity.ino),
 		},
 	);
 }
@@ -2101,8 +2277,8 @@ function managedGcScopeReader(scope: ManagedScope, trusted: ManagedGcTrustedScop
 		scope.agentDir,
 		{
 			canonicalPath: scope.directoryPath,
-			dev: canonicalDeviceId(trusted.identity.dev),
-			ino: BigInt.asUintN(64, trusted.identity.ino),
+			dev: canonicalDeviceId(trusted.identity.dev, managedScopePlatform(scope)),
+			ino: canonicalFileId(trusted.identity.ino),
 		},
 		"read-only",
 	);
@@ -3341,7 +3517,7 @@ function isMisplacedGcReceiptRoleName(relative: string, name: string): boolean {
 function managedGcRoleDirectoryEvidenceKey(scope: ManagedScope, relative: string): string {
 	try {
 		const stat = fs.lstatSync(path.join(scope.directoryPath, relative), { bigint: true });
-		return `${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.mode}`;
+		return `${canonicalDeviceId(stat.dev, managedScopePlatform(scope))}:${canonicalFileId(stat.ino)}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.mode}`;
 	} catch (error) {
 		if (hasFsCode(error, "ENOENT")) return "absent";
 		throw error;
@@ -3419,7 +3595,7 @@ function managedGcAssertDiscoveryScopeFence(
 			currentScope.isSymbolicLink() ||
 			canonicalDeviceId(currentScope.dev, managedScopePlatform(fence.scope)).toString() !==
 				fence.scopeIdentity.dev ||
-			currentScope.ino.toString() !== fence.scopeIdentity.ino
+			canonicalFileId(currentScope.ino).toString() !== fence.scopeIdentity.ino
 		)
 			throw new Error("managed_gc_scope_authority_mismatch");
 		managedGcReserveInventoryWork(operation);
@@ -3640,7 +3816,16 @@ export class ManagedGcArtifactJournal {
 	readonly #unverified = new Set<string>();
 	readonly #aliasReservations = new Set<string>();
 	readonly #rolePins = new Map<string, ManagedGcScopeRolePin>();
-	readonly #receiptPlacement = new Map<string, { readonly key: string; readonly clean: boolean }>();
+	readonly #receiptPlacement = new Map<string, Map<string, { readonly key: string; readonly clean: boolean }>>();
+	readonly #lookupBudgets = new Map<string, number>();
+	#remainingLookups = MANAGED_GC_INVENTORY_MAX_WORK_UNITS;
+	#reserveLookups(count: number): void {
+		if (count > this.#remainingLookups) {
+			this.#remainingLookups = 0;
+			managedGcJournalCapacity();
+		}
+		this.#remainingLookups -= count;
+	}
 
 	/** Bind the role identities authenticated by one discovery pass for this scope. */
 	pinScopeRole(pin: ManagedGcScopeRolePin): void {
@@ -3697,57 +3882,64 @@ export class ManagedGcArtifactJournal {
 		if (!locks) throw new Error("managed_gc_scope_authority_mismatch");
 		return locks;
 	}
-	#remainingLookups = MANAGED_GC_INVENTORY_MAX_WORK_UNITS;
 	#receiptPlacementClean(scope: ManagedScope, store: ManagedSessionDescendantStore): boolean {
-		let key: string;
-		try {
-			key = managedGcReceiptPlacementGeneration(scope);
-		} catch {
-			return false;
-		}
-		const cached = this.#receiptPlacement.get(scope.directoryPath);
-		if (cached?.key === key) return cached.clean;
-		if (this.#remainingLookups < 8) {
-			this.#remainingLookups = 0;
-			this.#receiptPlacement.set(scope.directoryPath, { key, clean: false });
-			return false;
-		}
-		let clean = true;
-		try {
-			store.assertBound();
-			const operation = newManagedGcInspectionOperation();
-			for (const relative of MANAGED_GC_MISPLACEMENT_ROLES) {
-				if (!managedGcOptionalRoleIdentity(store, relative)) continue;
-				this.#reserveLookups(8);
-				managedGcStreamDirectoryInventory(
-					path.join(scope.directoryPath, relative),
-					entry => {
-						// Charge both passes while reading, not after an over-budget scan.
-						this.#reserveLookups(1);
-						if (isMisplacedGcReceiptRoleName(relative, entry.name))
-							throw new Error("managed_gc_scope_authority_mismatch");
-						return false;
-					},
-					() => false,
-					operation,
-				);
+		const cachedForScope =
+			this.#receiptPlacement.get(scope.directoryPath) ??
+			new Map<string, { readonly key: string; readonly clean: boolean }>();
+		this.#receiptPlacement.set(scope.directoryPath, cachedForScope);
+		for (const relative of MANAGED_GC_MISPLACEMENT_ROLES) {
+			let key: string;
+			try {
+				key = managedGcRoleDirectoryEvidenceKey(scope, relative);
+			} catch {
+				return false;
 			}
-			store.assertBound();
-			clean = key === managedGcReceiptPlacementGeneration(scope);
-		} catch {
-			this.#remainingLookups = 0;
-			this.#receiptPlacement.set(scope.directoryPath, { key, clean: false });
-			return false;
+			const cached = cachedForScope.get(relative);
+			if (cached?.key === key) {
+				if (!cached.clean) return false;
+				continue;
+			}
+			const budgetKey = `${scope.directoryPath}|${relative}`;
+			let budget = this.#lookupBudgets.get(budgetKey) ?? MANAGED_GC_INVENTORY_MAX_WORK_UNITS;
+			const reserve = (count: number): void => {
+				if (count > budget) {
+					budget = 0;
+					this.#lookupBudgets.set(budgetKey, 0);
+					managedGcJournalCapacity();
+				}
+				budget -= count;
+				this.#lookupBudgets.set(budgetKey, budget);
+			};
+			try {
+				store.assertBound();
+				const operation = newManagedGcInspectionOperation();
+				if (managedGcOptionalRoleIdentity(store, relative)) {
+					reserve(8);
+					managedGcStreamDirectoryInventory(
+						path.join(scope.directoryPath, relative),
+						entry => {
+							// Charge both passes while reading, not after an over-budget scan.
+							reserve(1);
+							if (isMisplacedGcReceiptRoleName(relative, entry.name))
+								throw new Error("managed_gc_scope_authority_mismatch");
+							return false;
+						},
+						() => false,
+						operation,
+					);
+				}
+				store.assertBound();
+				if (key !== managedGcRoleDirectoryEvidenceKey(scope, relative)) {
+					cachedForScope.set(relative, { key, clean: false });
+					return false;
+				}
+				cachedForScope.set(relative, { key, clean: true });
+			} catch {
+				cachedForScope.set(relative, { key, clean: false });
+				return false;
+			}
 		}
-		this.#receiptPlacement.set(scope.directoryPath, { key, clean });
-		return clean;
-	}
-	#reserveLookups(count: number): void {
-		if (count > this.#remainingLookups) {
-			this.#remainingLookups = 0;
-			managedGcJournalCapacity();
-		}
-		this.#remainingLookups -= count;
+		return true;
 	}
 	readonly #scopes = new Map<
 		string,
@@ -4062,9 +4254,10 @@ function hasManagedGcRetirementJournalWithoutWorkspace(
 	assertRoot();
 	managedGcReserveInventoryWork(operation);
 	const rootAuthority = managedDirectoryRoot(rootPath);
+	const rootPlatform = managedScopePlatform(scope);
 	if (
-		rootAuthority.dev !== canonicalDeviceId(rootIdentity.dev) ||
-		rootAuthority.ino !== BigInt.asUintN(64, rootIdentity.ino)
+		rootAuthority.dev !== canonicalDeviceId(rootIdentity.dev, rootPlatform) ||
+		rootAuthority.ino !== canonicalFileId(rootIdentity.ino)
 	)
 		throw new Error("managed_gc_scope_authority_mismatch");
 	managedGcReserveInventoryWork(operation, 2);
@@ -4076,8 +4269,8 @@ function hasManagedGcRetirementJournalWithoutWorkspace(
 		scope.agentDir,
 		{
 			canonicalPath: scope.directoryPath,
-			dev: canonicalDeviceId(identity.dev),
-			ino: BigInt.asUintN(64, identity.ino),
+			dev: canonicalDeviceId(identity.dev, rootPlatform),
+			ino: canonicalFileId(identity.ino),
 		},
 		"read-only",
 	);
@@ -4182,7 +4375,7 @@ function hasManagedGcRetirementJournalWithoutWorkspace(
 			onInventory(
 				{
 					scope,
-					scopeIdentity: { dev: identity.dev.toString(), ino: identity.ino.toString() },
+					scopeIdentity: managedGcDirectoryEvidence(identity),
 					binding,
 					internalDirectoryIdentity,
 					locksDirectoryIdentity,
@@ -4197,8 +4390,8 @@ function hasManagedGcRetirementJournalWithoutWorkspace(
 							scope.agentDir,
 							{
 								canonicalPath: scope.directoryPath,
-								dev: canonicalDeviceId(identity.dev),
-								ino: BigInt.asUintN(64, identity.ino),
+								dev: canonicalDeviceId(identity.dev, managedScopePlatform(scope)),
+								ino: canonicalFileId(identity.ino),
 							},
 							"read-only",
 						);
@@ -4304,7 +4497,8 @@ async function discoverManagedGcSessionRetirementReceiptsWithOperation(
 		entry => /^v2-[a-z2-7]{52}$/u.test(entry.name),
 		operation,
 	);
-	if (rootInventory.evidence.dev !== rootStat.dev.toString() || rootInventory.evidence.ino !== rootStat.ino.toString())
+	const rootEvidence = managedGcDirectoryEvidence(rootStat);
+	if (rootInventory.evidence.dev !== rootEvidence.dev || rootInventory.evidence.ino !== rootEvidence.ino)
 		throw new Error("managed_gc_scope_authority_mismatch");
 	const entries = rootInventory.entries;
 	managedGcReserveInventoryWork(operation, entries.length);
@@ -4516,7 +4710,7 @@ function managedGcProtocolDirectorySnapshot(
 	managedGcReserveInventoryWork(operation);
 	const retained = store.captureDirectoryIdentity(relativePath);
 	if (
-		retained.dev !== canonicalDeviceId(before.dev).toString() ||
+		retained.dev !== canonicalDeviceId(before.dev, managedScopePlatform(scope)).toString() ||
 		retained.ino !== canonicalFileId(before.ino).toString()
 	)
 		throw new Error("managed_gc_protocol_directory_identity_mismatch");
@@ -4561,7 +4755,12 @@ function managedGcProtocolFileSnapshot(
 	const native = nativeScope();
 	const security = validateNativeSecurityResult(
 		process.platform === "win32"
-			? native.verifyOwnerOnlyPathSecurityExpected(pathname, "file", canonicalDeviceId(before.dev), before.ino)
+			? native.verifyOwnerOnlyPathSecurityExpected(
+					pathname,
+					"file",
+					canonicalDeviceId(before.dev),
+					canonicalFileId(before.ino),
+				)
 			: native.verifyOwnerOnlyPathSecurity(pathname, "file"),
 		"verify",
 		"file",
@@ -4605,7 +4804,7 @@ function managedGcProtocolFileSnapshot(
 		before.mtimeNs !== after.mtimeNs ||
 		before.ctimeNs !== after.ctimeNs ||
 		before.mode !== after.mode ||
-		snapshot.identity.dev !== canonicalDeviceId(before.dev) ||
+		snapshot.identity.dev !== canonicalDeviceId(before.dev, managedScopePlatform(scope)) ||
 		snapshot.identity.ino !== canonicalFileId(before.ino) ||
 		snapshot.identity.nlink !== before.nlink ||
 		snapshot.identity.size !== Number(before.size) ||
@@ -5267,6 +5466,8 @@ async function publishRetirementState(
 				if (!prepared) throw new Error("task_artifact_owner_continuation_state_missing");
 				assertSameManagedGcImmutableAuthority(prepared, receipt);
 				assertManagedGcTranscriptUnchangedOrAbsent(scope, prepared, true);
+				if (receipt.state !== "prepared")
+					assertManagedGcArtifactsRemovedState(scope, receipt.transcriptPath, prepared, removal, current.state);
 				if (receipt.state === "prepared") {
 					managedGcReceiptForPublication(scope, receipt, trusted.ownerContext);
 					return current;
@@ -5323,55 +5524,6 @@ async function publishRetirementState(
 				);
 			}
 			const relativePath = managedGcRetirementReceiptRelativePath(receipt.transcriptPath, receipt.state, attempt);
-			if (
-				receipt.state === "artifacts_removed" &&
-				currentRead.prepared &&
-				(producer === "disk-gc" || currentRead.prepared.artifactPlan)
-			) {
-				// Detach can finish before this collector acquires the journal lock.
-				// Keep the exact removal witness across lock acquisition. A new fence
-				// cannot distinguish an immediately recycled inode from a moved tree.
-				const fence = removal ?? new LegacyArtifactGcFence();
-				fence.beginPreparedReplay(currentRead.prepared.artifactPlan);
-				const planned = currentRead.prepared.artifactPlan?.directory;
-				if (planned && !removal?.removedPlan(receipt.transcriptPath, planned)) {
-					inspectDisplacedGcTrees(
-						scope.sessionsRoot,
-						new Map([
-							[
-								gcReservationKey(planned.dev, planned.ino),
-								path.relative(scope.sessionsRoot, receipt.transcriptPath),
-							],
-						]),
-						() => {
-							throw new Error("artifact_quarantine_retained");
-						},
-					);
-					// Even an exhaustive scan cannot distinguish an external rename
-					// from a completed unlink. Keep prepared until removal is proven.
-					throw new Error("artifact_removal_effect_unknown");
-				}
-				if (producer === "disk-gc") {
-					// A managed delete may take over either version while we wait.
-					// Bound the final inspection, including unrelated directory entries.
-					const directory = fs.opendirSync(scope.directoryPath);
-					try {
-						let count = 0;
-						for (let entry = directory.readSync(); entry; entry = directory.readSync()) {
-							if (++count > MANAGED_ARTIFACT_MAX_FILES) managedGcJournalCapacity();
-							fence.observeScope([entry.name], receipt.transcriptPath);
-							if (fence.reason) throw new Error(fence.reason);
-						}
-					} finally {
-						directory.closeSync();
-					}
-				}
-				const refusal =
-					producer === "disk-gc"
-						? fence.recheckRemoved(receipt.transcriptPath)
-						: fence.recheck(receipt.transcriptPath);
-				if (refusal) throw new Error(refusal);
-			}
 			journal?.assertRoles(scope, store);
 			publishManagedGcReceiptNoReplace(store, lock, relativePath, record);
 			const persistedRead = readManagedGcSessionRetirementReceiptUnlocked(
@@ -5691,12 +5843,15 @@ type RetainedArtifactsRootReceipt = {
 	tree: NativeDirectoryTreeSnapshot;
 };
 
-function retainedArtifactsRootReceipt(receipt: CleanupReceipt): RetainedArtifactsRootReceipt | undefined {
+function retainedArtifactsRootReceipt(
+	receipt: CleanupReceipt,
+	platform: NodeJS.Platform = process.platform,
+): RetainedArtifactsRootReceipt | undefined {
 	const pathname = receipt.detachedArtifactsPath ?? deterministicRemovalRoot(receipt.plannedArtifactsPath);
 	if (!fs.existsSync(pathname)) return undefined;
 	if (!isQuarantinePath(receipt.target, pathname) || !receipt.expectedArtifactsIdentity)
 		throw new Error("durability_failed");
-	const identity = artifactIdentityAt(pathname);
+	const identity = artifactIdentityAt(pathname, platform);
 	if (
 		!identity ||
 		identity.dev !== receipt.expectedArtifactsIdentity.dev ||
@@ -5764,7 +5919,7 @@ function retainedArtifactsRootMatches(
 	const proof = retainedArtifactsRootProof(record);
 	if (!proof) return true;
 	if (!fs.existsSync(proof.path)) return true;
-	const observed = artifactIdentityAt(proof.path);
+	const observed = artifactIdentityAt(proof.path, platform);
 	if (
 		!observed ||
 		observed.dev !== BigInt(reconcilePersistedTargetDeviceString(proof.identity.dev.toString(), target, platform)) ||
@@ -6248,7 +6403,7 @@ function scrubbedArtifactRootMatchesReceipt(
 			const rawProof = retainedArtifactsRootProof(record);
 			if (!rawProof || rawProof.path !== alias) continue;
 			const proof = reconcileRetainedArtifactsRootProof(rawProof, target, managedScopePlatform(scope));
-			if (scrubbedArtifactsProofMatches(alias, proof)) return true;
+			if (scrubbedArtifactsProofMatches(alias, proof, managedScopePlatform(scope))) return true;
 		} catch (error) {
 			if (isManagedGcJournalCapacityError(error))
 				throw new SessionDeleteVerificationError("artifacts", (error as Error).message, { cause: error });
@@ -6281,10 +6436,14 @@ function verifiedCleanupArtifactsRemovedPlan(
 	};
 }
 
-function scrubbedArtifactsProofMatches(alias: string, proof: RetainedArtifactsRootReceipt): boolean {
+function scrubbedArtifactsProofMatches(
+	alias: string,
+	proof: RetainedArtifactsRootReceipt,
+	platform: NodeJS.Platform = process.platform,
+): boolean {
 	if (proof.path !== alias) return false;
 	try {
-		const observed = artifactIdentityAt(alias);
+		const observed = artifactIdentityAt(alias, platform);
 		if (!observed || observed.dev !== proof.identity.dev || observed.ino !== proof.identity.ino) return false;
 		const tree = snapshotArtifactTree(alias);
 		return artifactTreePayloadAbsent(tree) && artifactTreeReplayCompatible(tree, proof.tree);
@@ -6357,7 +6516,7 @@ function verifyHistoricalArtifactPlansAbsent(
 			const proof = rawProof
 				? reconcileRetainedArtifactsRootProof(rawProof, target, managedScopePlatform(scope))
 				: undefined;
-			if (!proof || !scrubbedArtifactsProofMatches(alias, proof))
+			if (!proof || !scrubbedArtifactsProofMatches(alias, proof, managedScopePlatform(scope)))
 				throw new SessionDeleteVerificationError(
 					"artifacts",
 					"Authorized artifact removal root remains after restart",
@@ -6399,7 +6558,7 @@ async function publishCleanupArtifactsRemoved(
 	receipt: CleanupReceipt,
 	lock: ManagedStorageLock,
 ): Promise<void> {
-	const retainedArtifactsRoot = retainedArtifactsRootReceipt(receipt);
+	const retainedArtifactsRoot = retainedArtifactsRootReceipt(receipt, managedScopePlatform(scope));
 	const persistedRetainedArtifactsRoot = retainedArtifactsRoot
 		? {
 				...retainedArtifactsRoot,
@@ -6521,6 +6680,7 @@ function cleanupRootsAbsent(
 	target: RetiredTarget,
 	pending: CleanupReceipt,
 	allowedRetainedArtifactsRoot?: string,
+	platform: NodeJS.Platform = process.platform,
 ): boolean {
 	// An earlier probe may have observed a live transcript that was moved
 	// before the root checks. Absence is never a verified destruction receipt.
@@ -6643,7 +6803,7 @@ function cleanupRootsAbsent(
 			!retainedArtifactPayloadAbsent(allowedRetainedArtifactsRoot)
 		)
 			return false;
-		assertRetainedArtifactsAuthority(pending);
+		assertRetainedArtifactsAuthority(pending, platform);
 		roots.delete(allowedRetainedArtifactsRoot);
 	}
 	for (const pathname of roots) {
@@ -6666,7 +6826,7 @@ function cleanupRootsAbsent(
 		return false;
 	}
 	if (allowedRetainedArtifactsRoot) {
-		assertRetainedArtifactsAuthority(pending);
+		assertRetainedArtifactsAuthority(pending, platform);
 		if (!retainedArtifactPayloadAbsent(allowedRetainedArtifactsRoot)) return false;
 	}
 	return true;
@@ -6676,7 +6836,7 @@ function sameArtifactRootIdentity(left: SessionStorageFileIdentity, right: Sessi
 	return left.dev === right.dev && left.ino === right.ino;
 }
 
-function assertRetainedArtifactsAuthority(pending: CleanupReceipt): void {
+function assertRetainedArtifactsAuthority(pending: CleanupReceipt, platform: NodeJS.Platform = process.platform): void {
 	if (!pending.detachedArtifactsPath) return;
 	if (!pending.expectedArtifactsIdentity || !pending.expectedArtifactsTree) throw new Error("durability_failed");
 	try {
@@ -6685,7 +6845,7 @@ function assertRetainedArtifactsAuthority(pending: CleanupReceipt): void {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
 		throw new Error("durability_failed");
 	}
-	const observed = artifactIdentityAt(pending.detachedArtifactsPath);
+	const observed = artifactIdentityAt(pending.detachedArtifactsPath, platform);
 	const observedTree = snapshotArtifactTree(pending.detachedArtifactsPath);
 	if (
 		!observed ||
@@ -6739,8 +6899,13 @@ function resyncLegacyQuarantine(tombstone: string, target: RetiredTarget, pendin
 		throw new Error("durability_failed");
 }
 
-function probePlannedCleanupDetach(tombstone: string, target: RetiredTarget, pending: CleanupReceipt): CleanupReceipt {
-	assertRetainedArtifactsAuthority(pending);
+function probePlannedCleanupDetach(
+	tombstone: string,
+	target: RetiredTarget,
+	pending: CleanupReceipt,
+	platform: NodeJS.Platform = process.platform,
+): CleanupReceipt {
+	assertRetainedArtifactsAuthority(pending, platform);
 	pending = resyncRetainedTranscriptUnknown(target, pending);
 
 	let detachedArtifactsPath = pending.detachedArtifactsPath;
@@ -6753,7 +6918,7 @@ function probePlannedCleanupDetach(tombstone: string, target: RetiredTarget, pen
 	for (const pathname of detachedCandidates) {
 		if (!fs.existsSync(pathname)) continue;
 		if (!pending.expectedArtifactsIdentity || !pending.expectedArtifactsTree) throw new Error("durability_failed");
-		const observed = artifactIdentityAt(pathname);
+		const observed = artifactIdentityAt(pathname, platform);
 		const observedTree = snapshotArtifactTree(pathname);
 		if (
 			!observed ||
@@ -6969,13 +7134,16 @@ function resolvedRetainedTranscriptUnknown(target: RetiredTarget, pending: Clean
 	return !!scrubbedRetainedTranscriptMatches(target, pathname, managedRetainedTranscriptProof(target));
 }
 
-function artifactIdentityAt(pathname: string): SessionStorageFileIdentity | undefined {
+function artifactIdentityAt(
+	pathname: string,
+	platform: NodeJS.Platform = process.platform,
+): SessionStorageFileIdentity | undefined {
 	try {
 		const stat = fs.lstatSync(pathname, { bigint: true });
 		if (stat.isSymbolicLink() || !stat.isDirectory()) return undefined;
 		return {
-			dev: canonicalDeviceId(stat.dev),
-			ino: stat.ino,
+			dev: canonicalDeviceId(stat.dev, platform),
+			ino: canonicalFileId(stat.ino),
 			size: Number(stat.size),
 			mtimeNs: stat.mtimeNs,
 			sha256: "",
@@ -7272,13 +7440,16 @@ function parseCleanupReceiptRecord(
 	};
 }
 
-function artifactIdentityForCleanup(target: { path: string }): SessionStorageFileIdentity | undefined {
+function artifactIdentityForCleanup(
+	target: { path: string },
+	platform: NodeJS.Platform = process.platform,
+): SessionStorageFileIdentity | undefined {
 	try {
 		const stat = fs.lstatSync(target.path.slice(0, -6), { bigint: true });
 		if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error("unsafe_artifacts");
 		return {
-			dev: canonicalDeviceId(stat.dev),
-			ino: stat.ino,
+			dev: canonicalDeviceId(stat.dev, platform),
+			ino: canonicalFileId(stat.ino),
 			size: Number(stat.size),
 			mtimeNs: stat.mtimeNs,
 			sha256: "",
@@ -7289,11 +7460,12 @@ function artifactIdentityForCleanup(target: { path: string }): SessionStorageFil
 	}
 }
 
-function captureArtifactPolicy(target: { path: string }) {
-	const expectedArtifactsIdentity = artifactIdentityForCleanup(target);
+function captureArtifactPolicy(target: { path: string }, platform: NodeJS.Platform = process.platform) {
+	const expectedArtifactsIdentity = artifactIdentityForCleanup(target, platform);
 	if (!expectedArtifactsIdentity) return { approval: null, policy: { artifactsAbsentAtAuthorization: true as const } };
 	const expectedArtifactsTree = snapshotArtifactTree(target.path.slice(0, -6));
-	if (!deepSame(expectedArtifactsIdentity, artifactIdentityForCleanup(target))) throw new Error("source_changed");
+	if (!deepSame(expectedArtifactsIdentity, artifactIdentityForCleanup(target, platform)))
+		throw new Error("source_changed");
 	const approval = transcriptArtifactApproval(expectedArtifactsIdentity, expectedArtifactsTree);
 	return { approval, policy: { expectedArtifactsIdentity, expectedArtifactsTree } };
 }
@@ -7310,14 +7482,21 @@ export function transcriptArtifactApproval(
 }
 
 /** Keep names and contents out of the caller's portable approval. */
-export function captureTranscriptArtifactApproval(file: string): string | null {
+export function captureTranscriptArtifactApproval(
+	file: string,
+	platform: NodeJS.Platform = process.platform,
+): string | null {
 	if (!/\.jsonl$/i.test(file)) throw new Error("source_changed");
-	return captureArtifactPolicy({ path: file }).approval;
+	return captureArtifactPolicy({ path: file }, platform).approval;
 }
 
 /** Publish the very snapshot checked against the request, never a later observation. */
-function verifiedDeleteArtifactPolicy(target: RetiredTarget, identity: TranscriptDeleteIdentity) {
-	const { approval, policy } = captureArtifactPolicy(target);
+function verifiedDeleteArtifactPolicy(
+	target: RetiredTarget,
+	identity: TranscriptDeleteIdentity,
+	platform: NodeJS.Platform = process.platform,
+) {
+	const { approval, policy } = captureArtifactPolicy(target, platform);
 	if (approval !== identity.artifacts) throw new Error("source_changed");
 	return policy;
 }
@@ -7342,6 +7521,7 @@ function nextCleanupReceipt(
 	target: RetiredTarget,
 	pending: CleanupReceipt | undefined,
 	recordArtifactAbsence = false,
+	platform: NodeJS.Platform = process.platform,
 ): CleanupReceipt {
 	const attempt = (pending?.attempt ?? 0) + 1;
 	const directory = path.dirname(target.path);
@@ -7354,7 +7534,7 @@ function nextCleanupReceipt(
 		pending?.expectedArtifactsTree ?? (pending === undefined ? target.expectedArtifactsTree : undefined);
 	const expectedArtifactsIdentity = preservedAbsence
 		? undefined
-		: (persistedIdentity ?? artifactIdentityForCleanup(target));
+		: (persistedIdentity ?? artifactIdentityForCleanup(target, platform));
 	const expectedArtifactsTree = preservedAbsence
 		? undefined
 		: (persistedTree ?? (expectedArtifactsIdentity ? snapshotArtifactTree(target.path.slice(0, -6)) : undefined));
@@ -7489,10 +7669,25 @@ async function continueDetachedArtifactCleanup(
 		},
 		scope,
 		target,
+		undefined,
+		undefined,
+		removal
+			? managedGcPreparedArtifactEffectVerifier(
+					scope,
+					{ fence: removal },
+					target.path,
+					managedGcPendingArtifactNames(
+						scope,
+						[pendingEvidence],
+						pendingEvidence.detachedArtifactsPath ? { path: pendingEvidence.detachedArtifactsPath } : undefined,
+					),
+					pendingEvidence.detachedArtifactsPath ?? pendingEvidence.plannedArtifactsPath,
+				)
+			: undefined,
 	);
 	if (deletion.kind === "cleanup_pending" && deletion.phase === "task_artifact_owner") {
 		await persistManagedGcStorageOwnerDisposition(scope, target, deletion, lock, removal);
-		const retry = nextCleanupReceipt(target, pendingEvidence);
+		const retry = nextCleanupReceipt(target, pendingEvidence, false, managedScopePlatform(scope));
 		const pending = cleanupPendingEvidence(retry, pendingEvidence, deletion);
 		await publishCleanupPending(scope, tombstone, pending, lock);
 		return { deletion, pendingEvidence: pending };
@@ -7507,7 +7702,7 @@ async function continueDetachedArtifactCleanup(
 			)
 		)
 			throw new Error("durability_failed");
-		const followup = nextCleanupReceipt(target, pendingEvidence);
+		const followup = nextCleanupReceipt(target, pendingEvidence, false, managedScopePlatform(scope));
 		pendingEvidence = cleanupPendingEvidence(followup, pendingEvidence, deletion);
 		await publishCleanupPending(scope, tombstone, pendingEvidence, lock);
 	} else if (deletion.kind !== "artifacts_removed") {
@@ -7558,7 +7753,7 @@ async function persistManagedOwnerTranscriptDeletion(
 				? { ...latest, artifactsRemovedAttempt: fallback.artifactsRemovedAttempt }
 				: latest;
 		},
-		nextReceipt: latest => nextCleanupReceipt(target, latest),
+		nextReceipt: latest => nextCleanupReceipt(target, latest, false, managedScopePlatform(scope)),
 		publishPending: receipt => publishCleanupPending(scope, tombstone, receipt, lock),
 	});
 }
@@ -7796,7 +7991,12 @@ async function publishCleanupCompleted(
 					(cleanupArtifactsRemoved(scope, tombstone, target, pending.attempt) ? pending.attempt : undefined);
 				// Keep any exact detach observed after a crash bound to the new
 				// attempt before rotating the planned quarantine names.
-				const retry = nextCleanupReceipt(target, probePlannedCleanupDetach(tombstone, target, pending));
+				const retry = nextCleanupReceipt(
+					target,
+					probePlannedCleanupDetach(tombstone, target, pending, managedScopePlatform(scope)),
+					false,
+					managedScopePlatform(scope),
+				);
 				await publishCleanupPending(
 					scope,
 					tombstone,
@@ -9308,7 +9508,9 @@ async function reconcileTombstones(
 				if (hasLiveManagedTranscriptOwner(target.sessionId, target.path)) continue;
 				try {
 					const pending = pendingCleanupReceipt(scope, tombstone, target);
-					const observedPending = pending ? probePlannedCleanupDetach(tombstone, target, pending) : undefined;
+					const observedPending = pending
+						? probePlannedCleanupDetach(tombstone, target, pending, managedScopePlatform(scope))
+						: undefined;
 					try {
 						fs.lstatSync(target.path);
 					} catch (error) {
@@ -9320,7 +9522,8 @@ async function reconcileTombstones(
 								!observedPending?.detachedTranscriptPath
 							)
 								throw new Error("durability_failed");
-							const replayReceipt = observedPending ?? nextCleanupReceipt(target, pending);
+							const replayReceipt =
+								observedPending ?? nextCleanupReceipt(target, pending, false, managedScopePlatform(scope));
 							const artifactsEvidence = cleanupArtifactsRemovedEvidence(
 								scope,
 								tombstone,
@@ -9337,6 +9540,7 @@ async function reconcileTombstones(
 									target,
 									replayReceipt,
 									artifactsEvidence.retainedArtifactsRootPath,
+									managedScopePlatform(scope),
 								) &&
 								(!target.taskArtifactOwnerDeletionEvidence ||
 									pending?.taskArtifactOwnerTranscriptDeleted === true)
@@ -9347,11 +9551,14 @@ async function reconcileTombstones(
 									fs.existsSync(existingCleanupReceiptPath(tombstone, target, "completed", 1))
 								)
 									continue;
+								const orphanRemoval = await managedGcPreparedRemovalFence(scope, target);
+								if (orphanRemoval) assertManagedGcRemovalAbsent(scope, orphanRemoval.fence, target.path);
 								const ownerProgress = await retireManagedGcOwnerAfterArtifacts(
 									scope,
 									target,
 									lockedTargets,
 									lock,
+									orphanRemoval?.fence,
 								);
 								if (ownerProgress.state === "pending" || ownerProgress.state === "payload_retired") continue;
 								fsyncManagedParent(target.path);
@@ -9371,8 +9578,8 @@ async function reconcileTombstones(
 							observedPending.detachedTranscriptPath !== pending?.detachedTranscriptPath);
 					let active =
 						discoveredDetach || (observedPending && requiresFreshCleanupPlan(observedPending))
-							? nextCleanupReceipt(target, observedPending)
-							: (observedPending ?? nextCleanupReceipt(target, undefined));
+							? nextCleanupReceipt(target, observedPending, false, managedScopePlatform(scope))
+							: (observedPending ?? nextCleanupReceipt(target, undefined, false, managedScopePlatform(scope)));
 					const initialArtifactsRemovedAttempt =
 						pending?.artifactsRemovedAttempt ??
 						active.artifactsRemovedAttempt ??
@@ -9405,6 +9612,29 @@ async function reconcileTombstones(
 							detachedArtifactsPath: initialRetainedProof.path,
 							artifactsPayloadDurable: true,
 						};
+					const preparedRemoval = await managedGcPreparedRemovalFence(scope, target);
+					const managedArtifactsRemoved = cleanupArtifactsRemoved(
+						scope,
+						tombstone,
+						target,
+						pending?.artifactsRemovedAttempt ??
+							active.artifactsRemovedAttempt ??
+							pending?.attempt ??
+							active.attempt,
+					);
+					const artifactsPhaseComplete =
+						managedArtifactsRemoved ||
+						(preparedRemoval?.state !== undefined && preparedRemoval.state !== "prepared");
+					if (preparedRemoval) {
+						if (artifactsPhaseComplete) assertManagedGcRemovalAbsent(scope, preparedRemoval.fence, target.path);
+						else
+							assertManagedGcPreparedPreamble(
+								scope,
+								preparedRemoval,
+								target.path,
+								managedGcPendingArtifactNames(scope, [active, observedPending], initialRetainedProof),
+							);
+					}
 					if (!observedPending || discoveredDetach || requiresFreshCleanupPlan(observedPending))
 						await publishCleanupPending(scope, tombstone, active, lock);
 					const initialTarget = observedPending?.detachedTranscriptPath
@@ -9415,19 +9645,11 @@ async function reconcileTombstones(
 						scope,
 						target,
 						lockedTargets,
-						cleanupArtifactsRemoved(
-							scope,
-							tombstone,
-							target,
-							pending?.artifactsRemovedAttempt ??
-								active.artifactsRemovedAttempt ??
-								pending?.attempt ??
-								active.attempt,
-						),
+						managedArtifactsRemoved,
 						lock,
+						preparedRemoval?.fence,
 					);
 					if (ownerProgress.state === "pending") continue;
-					const preparedRemovalFence = await managedGcPreparedRemovalFence(scope, target);
 					let deletion = await deleteSessionVerifiedWithFence(
 						"reconcile",
 						"initial",
@@ -9468,7 +9690,7 @@ async function reconcileTombstones(
 							retainedTranscriptUnknownPath: active.retainedTranscriptUnknownPath,
 							plannedArtifactsPath: active.plannedArtifactsPath,
 							plannedTranscriptPath: active.plannedTranscriptPath,
-							...(preparedRemovalFence ? { legacyArtifactGcFence: preparedRemovalFence } : {}),
+							...(preparedRemoval ? { legacyArtifactGcFence: preparedRemoval.fence } : {}),
 							...(initialArtifactsRemoved ? { artifactsRemoved: true as const } : {}),
 						},
 						scope,
@@ -9478,13 +9700,37 @@ async function reconcileTombstones(
 							? receiptBoundScrubbedArtifactsVerifier(scope, tombstone, target, initialArtifactsRemovedAttempt)
 							: undefined,
 						initialArtifactsRemoved
-							? transcriptDeletionAuthorityVerifier(scope, tombstone, target, initialArtifactsRemovedAttempt)
-							: undefined,
+							? preparedRemoval
+								? () => {
+										transcriptDeletionAuthorityVerifier(
+											scope,
+											tombstone,
+											target,
+											initialArtifactsRemovedAttempt,
+										)();
+										assertManagedGcRemovalAbsent(scope, preparedRemoval.fence, target.path);
+									}
+								: transcriptDeletionAuthorityVerifier(scope, tombstone, target, initialArtifactsRemovedAttempt)
+							: preparedRemoval
+								? managedGcPreparedArtifactEffectVerifier(
+										scope,
+										preparedRemoval,
+										target.path,
+										managedGcPendingArtifactNames(scope, [active, observedPending], initialRetainedProof),
+										active.plannedArtifactsPath,
+									)
+								: undefined,
 					);
 					if (deletion.kind === "artifacts_removed") {
-						await publishManagedGcArtifactsRemoved(scope, target, lock, preparedRemovalFence);
+						await publishManagedGcArtifactsRemoved(scope, target, lock, preparedRemoval?.fence);
 						await publishCleanupArtifactsRemoved(scope, tombstone, active, lock);
-						ownerProgress = await retireManagedGcOwnerAfterArtifacts(scope, target, lockedTargets, lock);
+						ownerProgress = await retireManagedGcOwnerAfterArtifacts(
+							scope,
+							target,
+							lockedTargets,
+							lock,
+							preparedRemoval?.fence,
+						);
 						if (ownerProgress.state === "pending") continue;
 						const retainedProof = cleanupArtifactsRemovedReceipt(scope, tombstone, target, active.attempt);
 						active = {
@@ -9532,6 +9778,7 @@ async function reconcileTombstones(
 								retainedTranscriptSuccessorPath: active.retainedTranscriptSuccessorPath,
 								retainedTranscriptPlaceholderPath: active.retainedTranscriptPlaceholderPath,
 								retainedTranscriptUnknownPath: active.retainedTranscriptUnknownPath,
+								...(preparedRemoval ? { legacyArtifactGcFence: preparedRemoval.fence } : {}),
 								artifactsRemoved: true,
 							},
 							scope,
@@ -9552,12 +9799,22 @@ async function reconcileTombstones(
 										active.artifactsRemovedAttempt ?? active.attempt,
 									)
 								: undefined,
-							transcriptDeletionAuthorityVerifier(
-								scope,
-								tombstone,
-								target,
-								active.artifactsRemovedAttempt ?? active.attempt,
-							),
+							preparedRemoval
+								? () => {
+										transcriptDeletionAuthorityVerifier(
+											scope,
+											tombstone,
+											target,
+											active.artifactsRemovedAttempt ?? active.attempt,
+										)();
+										assertManagedGcRemovalAbsent(scope, preparedRemoval.fence, target.path);
+									}
+								: transcriptDeletionAuthorityVerifier(
+										scope,
+										tombstone,
+										target,
+										active.artifactsRemovedAttempt ?? active.attempt,
+									),
 						);
 					}
 					if (deletion.kind === "cleanup_pending") {
@@ -9567,12 +9824,12 @@ async function reconcileTombstones(
 								target,
 								deletion,
 								lock,
-								preparedRemovalFence,
+								preparedRemoval?.fence,
 							);
 							continue;
 						}
 						assertAuthorizedCleanupPending(target, active, deletion);
-						const retry = nextCleanupReceipt(target, active);
+						const retry = nextCleanupReceipt(target, active, false, managedScopePlatform(scope));
 						let pendingEvidence = cleanupPendingEvidence(retry, active, deletion);
 						await publishCleanupPending(scope, tombstone, pendingEvidence, lock);
 						if (deletion.phase === "artifacts") {
@@ -9588,7 +9845,7 @@ async function reconcileTombstones(
 									observedPending?.detachedTranscriptPath,
 									lock,
 									"reconcile",
-									preparedRemovalFence,
+									preparedRemoval?.fence,
 								));
 							}
 							if (
@@ -9598,9 +9855,15 @@ async function reconcileTombstones(
 									!retainedArtifactPayloadAbsent(deletion.detachedArtifactsPath))
 							)
 								continue;
-							await publishManagedGcArtifactsRemoved(scope, target, lock, preparedRemovalFence);
+							await publishManagedGcArtifactsRemoved(scope, target, lock, preparedRemoval?.fence);
 							await publishCleanupArtifactsRemoved(scope, tombstone, pendingEvidence, lock);
-							ownerProgress = await retireManagedGcOwnerAfterArtifacts(scope, target, lockedTargets, lock);
+							ownerProgress = await retireManagedGcOwnerAfterArtifacts(
+								scope,
+								target,
+								lockedTargets,
+								lock,
+								preparedRemoval?.fence,
+							);
 							if (ownerProgress.state === "pending") continue;
 							const retainedProof = cleanupArtifactsRemovedReceipt(
 								scope,
@@ -9652,6 +9915,7 @@ async function reconcileTombstones(
 									retainedTranscriptSuccessorPath: pendingEvidence.retainedTranscriptSuccessorPath,
 									retainedTranscriptPlaceholderPath: pendingEvidence.retainedTranscriptPlaceholderPath,
 									retainedTranscriptUnknownPath: pendingEvidence.retainedTranscriptUnknownPath,
+									...(preparedRemoval ? { legacyArtifactGcFence: preparedRemoval.fence } : {}),
 									artifactsRemoved: true,
 								},
 								scope,
@@ -9668,12 +9932,22 @@ async function reconcileTombstones(
 									target,
 									pendingEvidence.artifactsRemovedAttempt ?? pendingEvidence.attempt,
 								),
-								transcriptDeletionAuthorityVerifier(
-									scope,
-									tombstone,
-									target,
-									pendingEvidence.artifactsRemovedAttempt ?? pendingEvidence.attempt,
-								),
+								preparedRemoval
+									? () => {
+											transcriptDeletionAuthorityVerifier(
+												scope,
+												tombstone,
+												target,
+												pendingEvidence.artifactsRemovedAttempt ?? pendingEvidence.attempt,
+											)();
+											assertManagedGcRemovalAbsent(scope, preparedRemoval.fence, target.path);
+										}
+									: transcriptDeletionAuthorityVerifier(
+											scope,
+											tombstone,
+											target,
+											pendingEvidence.artifactsRemovedAttempt ?? pendingEvidence.attempt,
+										),
 							);
 							if (deletion.kind === "cleanup_pending" && deletion.phase === "task_artifact_owner") {
 								ownerProgress = await persistManagedGcStorageOwnerDisposition(
@@ -9681,7 +9955,7 @@ async function reconcileTombstones(
 									target,
 									deletion,
 									lock,
-									preparedRemovalFence,
+									preparedRemoval?.fence,
 								);
 								continue;
 							}
@@ -9692,7 +9966,12 @@ async function reconcileTombstones(
 										deletion.transcriptPayloadDurable !== true)
 								)
 									throw new Error("durability_failed");
-								const followup = nextCleanupReceipt(target, pendingEvidence);
+								const followup = nextCleanupReceipt(
+									target,
+									pendingEvidence,
+									false,
+									managedScopePlatform(scope),
+								);
 								pendingEvidence = cleanupPendingEvidence(followup, pendingEvidence, deletion);
 								await publishCleanupPending(scope, tombstone, pendingEvidence, lock);
 							}
@@ -9714,6 +9993,7 @@ async function reconcileTombstones(
 										retainedArtifactPayloadAbsent(pendingEvidence.detachedArtifactsPath)
 										? pendingEvidence.detachedArtifactsPath
 										: undefined,
+									managedScopePlatform(scope),
 								))
 						)
 							continue;
@@ -10414,7 +10694,11 @@ async function deleteManagedSessionCandidateInternal(
 				? [
 						{
 							...preparedTargets[0]!,
-							...verifiedDeleteArtifactPolicy(preparedTargets[0]!, expected.identity),
+							...verifiedDeleteArtifactPolicy(
+								preparedTargets[0]!,
+								expected.identity,
+								managedScopePlatform(scope),
+							),
 							...(spillCleanup ? { spillCleanup } : {}),
 							...(spillRetry ? { spillRetry } : {}),
 						},
@@ -10498,7 +10782,9 @@ async function deleteManagedSessionCandidateInternal(
 		for (const target of targets) {
 			lock.assertOwned();
 			const pending = expected ? undefined : pendingCleanupReceipt(scope, tombstone, target);
-			const observedPending = pending ? probePlannedCleanupDetach(tombstone, target, pending) : undefined;
+			const observedPending = pending
+				? probePlannedCleanupDetach(tombstone, target, pending, managedScopePlatform(scope))
+				: undefined;
 			try {
 				fs.lstatSync(target.path);
 			} catch (error) {
@@ -10515,10 +10801,24 @@ async function deleteManagedSessionCandidateInternal(
 						);
 						if (
 							!artifactsEvidence ||
-							!cleanupRootsAbsent(tombstone, target, pending, artifactsEvidence.retainedArtifactsRootPath)
+							!cleanupRootsAbsent(
+								tombstone,
+								target,
+								pending,
+								artifactsEvidence.retainedArtifactsRootPath,
+								managedScopePlatform(scope),
+							)
 						)
 							return finish(cleanupPending("artifacts", "task_artifact_owner_retirement_pending"));
-						const ownerProgress = await retireManagedGcOwnerAfterArtifacts(scope, target, targets, lock);
+						const orphanRemoval = await managedGcPreparedRemovalFence(scope, target);
+						if (orphanRemoval) assertManagedGcRemovalAbsent(scope, orphanRemoval.fence, target.path);
+						const ownerProgress = await retireManagedGcOwnerAfterArtifacts(
+							scope,
+							target,
+							targets,
+							lock,
+							orphanRemoval?.fence,
+						);
 						if (ownerProgress.state === "pending" || ownerProgress.state === "payload_retired")
 							return finish(
 								cleanupPending("artifacts", ownerProgress.message ?? "task_artifact_owner_retirement_pending"),
@@ -10537,10 +10837,24 @@ async function deleteManagedSessionCandidateInternal(
 					);
 					if (
 						artifactsEvidence &&
-						cleanupRootsAbsent(tombstone, target, observedPending, artifactsEvidence.retainedArtifactsRootPath) &&
+						cleanupRootsAbsent(
+							tombstone,
+							target,
+							observedPending,
+							artifactsEvidence.retainedArtifactsRootPath,
+							managedScopePlatform(scope),
+						) &&
 						(!target.taskArtifactOwnerDeletionEvidence || pending?.taskArtifactOwnerTranscriptDeleted === true)
 					) {
-						const ownerProgress = await retireManagedGcOwnerAfterArtifacts(scope, target, targets, lock);
+						const orphanRemoval = await managedGcPreparedRemovalFence(scope, target);
+						if (orphanRemoval) assertManagedGcRemovalAbsent(scope, orphanRemoval.fence, target.path);
+						const ownerProgress = await retireManagedGcOwnerAfterArtifacts(
+							scope,
+							target,
+							targets,
+							lock,
+							orphanRemoval?.fence,
+						);
 						if (ownerProgress.state === "pending" || ownerProgress.state === "payload_retired")
 							return finish(
 								cleanupPending("artifacts", ownerProgress.message ?? "task_artifact_owner_retirement_pending"),
@@ -10577,8 +10891,8 @@ async function deleteManagedSessionCandidateInternal(
 					observedPending.detachedTranscriptPath !== pending?.detachedTranscriptPath);
 			let active =
 				discoveredDetach || (observedPending && requiresFreshCleanupPlan(observedPending))
-					? nextCleanupReceipt(target, observedPending)
-					: (observedPending ?? nextCleanupReceipt(target, undefined));
+					? nextCleanupReceipt(target, observedPending, false, managedScopePlatform(scope))
+					: (observedPending ?? nextCleanupReceipt(target, undefined, false, managedScopePlatform(scope)));
 			const initialArtifactsRemovedAttempt =
 				pending?.artifactsRemovedAttempt ?? active.artifactsRemovedAttempt ?? pending?.attempt ?? active.attempt;
 			const initialArtifactsRemoved =
@@ -10603,6 +10917,27 @@ async function deleteManagedSessionCandidateInternal(
 					detachedArtifactsPath: initialRetainedProof.path,
 					artifactsPayloadDurable: true,
 				};
+			const preparedRemoval = await managedGcPreparedRemovalFence(scope, target);
+			const managedArtifactsRemoved =
+				!expected &&
+				cleanupArtifactsRemoved(
+					scope,
+					tombstone,
+					target,
+					pending?.artifactsRemovedAttempt ?? active.artifactsRemovedAttempt ?? pending?.attempt ?? active.attempt,
+				);
+			const artifactsPhaseComplete =
+				managedArtifactsRemoved || (preparedRemoval?.state !== undefined && preparedRemoval.state !== "prepared");
+			if (preparedRemoval) {
+				if (artifactsPhaseComplete) assertManagedGcRemovalAbsent(scope, preparedRemoval.fence, target.path);
+				else
+					assertManagedGcPreparedPreamble(
+						scope,
+						preparedRemoval,
+						target.path,
+						managedGcPendingArtifactNames(scope, [active, observedPending], initialRetainedProof),
+					);
+			}
 			if (!observedPending || discoveredDetach || requiresFreshCleanupPlan(observedPending))
 				await publishCleanupPending(scope, tombstone, active, lock, expected !== undefined);
 			const initialTarget = observedPending?.detachedTranscriptPath
@@ -10619,23 +10954,14 @@ async function deleteManagedSessionCandidateInternal(
 				scope,
 				target,
 				targets,
-				!expected &&
-					cleanupArtifactsRemoved(
-						scope,
-						tombstone,
-						target,
-						pending?.artifactsRemovedAttempt ??
-							active.artifactsRemovedAttempt ??
-							pending?.attempt ??
-							active.attempt,
-					),
+				managedArtifactsRemoved,
 				lock,
+				preparedRemoval?.fence,
 			);
 			if (ownerProgress.state === "pending")
 				return finish(
 					cleanupPending("artifacts", ownerProgress.message ?? "task_artifact_owner_retirement_pending"),
 				);
-			const preparedRemovalFence = await managedGcPreparedRemovalFence(scope, target);
 			let deletion = await deleteSessionVerifiedWithFence(
 				"direct",
 				"initial",
@@ -10672,7 +10998,7 @@ async function deleteManagedSessionCandidateInternal(
 					retainedTranscriptUnknownPath: active.retainedTranscriptUnknownPath,
 					plannedArtifactsPath: active.plannedArtifactsPath,
 					plannedTranscriptPath: active.plannedTranscriptPath,
-					...(preparedRemovalFence ? { legacyArtifactGcFence: preparedRemovalFence } : {}),
+					...(preparedRemoval ? { legacyArtifactGcFence: preparedRemoval.fence } : {}),
 					...(initialArtifactsRemoved ? { artifactsRemoved: true as const } : {}),
 				},
 				scope,
@@ -10682,14 +11008,33 @@ async function deleteManagedSessionCandidateInternal(
 					? receiptBoundScrubbedArtifactsVerifier(scope, tombstone, target, initialArtifactsRemovedAttempt)
 					: undefined,
 				initialArtifactsRemoved
-					? transcriptDeletionAuthorityVerifier(scope, tombstone, target, initialArtifactsRemovedAttempt)
-					: undefined,
+					? preparedRemoval
+						? () => {
+								transcriptDeletionAuthorityVerifier(scope, tombstone, target, initialArtifactsRemovedAttempt)();
+								assertManagedGcRemovalAbsent(scope, preparedRemoval.fence, target.path);
+							}
+						: transcriptDeletionAuthorityVerifier(scope, tombstone, target, initialArtifactsRemovedAttempt)
+					: preparedRemoval
+						? managedGcPreparedArtifactEffectVerifier(
+								scope,
+								preparedRemoval,
+								target.path,
+								managedGcPendingArtifactNames(scope, [active, observedPending], initialRetainedProof),
+								active.plannedArtifactsPath,
+							)
+						: undefined,
 			);
 			if (deletion.kind === "deleted") transcriptUnlinked = true;
 			if (deletion.kind === "artifacts_removed") {
-				await publishManagedGcArtifactsRemoved(scope, target, lock, preparedRemovalFence);
+				await publishManagedGcArtifactsRemoved(scope, target, lock, preparedRemoval?.fence);
 				await publishCleanupArtifactsRemoved(scope, tombstone, active, lock);
-				ownerProgress = await retireManagedGcOwnerAfterArtifacts(scope, target, targets, lock);
+				ownerProgress = await retireManagedGcOwnerAfterArtifacts(
+					scope,
+					target,
+					targets,
+					lock,
+					preparedRemoval?.fence,
+				);
 				if (ownerProgress.state === "pending")
 					return finish(
 						cleanupPending("artifacts", ownerProgress.message ?? "task_artifact_owner_retirement_pending"),
@@ -10739,6 +11084,7 @@ async function deleteManagedSessionCandidateInternal(
 						retainedTranscriptSuccessorPath: active.retainedTranscriptSuccessorPath,
 						retainedTranscriptPlaceholderPath: active.retainedTranscriptPlaceholderPath,
 						retainedTranscriptUnknownPath: active.retainedTranscriptUnknownPath,
+						...(preparedRemoval ? { legacyArtifactGcFence: preparedRemoval.fence } : {}),
 						artifactsRemoved: true,
 					},
 					scope,
@@ -10759,12 +11105,22 @@ async function deleteManagedSessionCandidateInternal(
 								active.artifactsRemovedAttempt ?? active.attempt,
 							)
 						: undefined,
-					transcriptDeletionAuthorityVerifier(
-						scope,
-						tombstone,
-						target,
-						active.artifactsRemovedAttempt ?? active.attempt,
-					),
+					preparedRemoval
+						? () => {
+								transcriptDeletionAuthorityVerifier(
+									scope,
+									tombstone,
+									target,
+									active.artifactsRemovedAttempt ?? active.attempt,
+								)();
+								assertManagedGcRemovalAbsent(scope, preparedRemoval.fence, target.path);
+							}
+						: transcriptDeletionAuthorityVerifier(
+								scope,
+								tombstone,
+								target,
+								active.artifactsRemovedAttempt ?? active.attempt,
+							),
 				);
 				if (deletion.kind === "deleted") transcriptUnlinked = true;
 			}
@@ -10775,12 +11131,12 @@ async function deleteManagedSessionCandidateInternal(
 						target,
 						deletion,
 						lock,
-						preparedRemovalFence,
+						preparedRemoval?.fence,
 					);
 					return finish(cleanupPending("artifacts", ownerProgress.message ?? deletion.error.message));
 				}
 				assertAuthorizedCleanupPending(target, active, deletion);
-				const retry = nextCleanupReceipt(target, active);
+				const retry = nextCleanupReceipt(target, active, false, managedScopePlatform(scope));
 				let pendingEvidence = cleanupPendingEvidence(retry, active, deletion);
 				await publishCleanupPending(scope, tombstone, pendingEvidence, lock);
 				if (deletion.phase === "artifacts") {
@@ -10798,7 +11154,7 @@ async function deleteManagedSessionCandidateInternal(
 							observedPending?.detachedTranscriptPath,
 							lock,
 							"direct",
-							preparedRemovalFence,
+							preparedRemoval?.fence,
 						));
 						if (deletion.kind === "deleted") transcriptUnlinked = true;
 					}
@@ -10814,9 +11170,15 @@ async function deleteManagedSessionCandidateInternal(
 								"Exact cleanup remains pending because descriptor-bound final deletion is unavailable.",
 							),
 						);
-					await publishManagedGcArtifactsRemoved(scope, target, lock, preparedRemovalFence);
+					await publishManagedGcArtifactsRemoved(scope, target, lock, preparedRemoval?.fence);
 					await publishCleanupArtifactsRemoved(scope, tombstone, pendingEvidence, lock);
-					ownerProgress = await retireManagedGcOwnerAfterArtifacts(scope, target, targets, lock);
+					ownerProgress = await retireManagedGcOwnerAfterArtifacts(
+						scope,
+						target,
+						targets,
+						lock,
+						preparedRemoval?.fence,
+					);
 					if (ownerProgress.state === "pending")
 						return finish(
 							cleanupPending("artifacts", ownerProgress.message ?? "task_artifact_owner_retirement_pending"),
@@ -10894,7 +11256,7 @@ async function deleteManagedSessionCandidateInternal(
 							target,
 							deletion,
 							lock,
-							preparedRemovalFence,
+							preparedRemoval?.fence,
 						);
 						return finish(cleanupPending("artifacts", ownerProgress.message ?? deletion.error.message));
 					}
@@ -10905,7 +11267,7 @@ async function deleteManagedSessionCandidateInternal(
 								deletion.transcriptPayloadDurable !== true)
 						)
 							throw new Error("durability_failed");
-						const followup = nextCleanupReceipt(target, pendingEvidence);
+						const followup = nextCleanupReceipt(target, pendingEvidence, false, managedScopePlatform(scope));
 						pendingEvidence = cleanupPendingEvidence(followup, pendingEvidence, deletion);
 						await publishCleanupPending(scope, tombstone, pendingEvidence, lock);
 					}
@@ -10923,6 +11285,7 @@ async function deleteManagedSessionCandidateInternal(
 								retainedArtifactPayloadAbsent(pendingEvidence.detachedArtifactsPath)
 								? pendingEvidence.detachedArtifactsPath
 								: undefined,
+							managedScopePlatform(scope),
 						))
 				)
 					return finish(
