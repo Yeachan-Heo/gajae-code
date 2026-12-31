@@ -44,10 +44,10 @@ import {
 	spotlightTriggerBytes,
 } from "../spotlight/config";
 import { buildSpotlightCallContext } from "../spotlight/context";
-import { buildExhaustiveProjection } from "../spotlight/exhaustive";
+import { buildExhaustiveProjection, SPOTLIGHT_EXHAUSTIVE_MAX_INLINE_BYTES } from "../spotlight/exhaustive";
 import { isExhaustiveRequest } from "../spotlight/intent";
 import { shapeSpotlightResultDetailed } from "../spotlight/shape";
-import type { SpotlightDecisionMeta, SpotlightShapingMeta } from "../spotlight/types";
+import type { SpotlightDecisionMeta, SpotlightShapingMeta, SpotlightSkipReason } from "../spotlight/types";
 
 import { formatBytes, wrapBrackets } from "./render-utils";
 import { renderError, ToolError, throwIfAborted } from "./tool-errors";
@@ -1081,6 +1081,14 @@ export function resolveOutputMaxColumns(s: Settings | undefined): number {
 	return s?.get("tools.outputMaxColumns") ?? getDefault("tools.outputMaxColumns");
 }
 
+/** Effective inline cap for exhaustive projection: the 10 KiB default, tightened by `tools.maxInlineResultBytes` when set. */
+export function resolveSpotlightExhaustiveMaxInlineBytes(s: Settings | undefined): number {
+	const configured = getSpillConfig(s).maxInlineBytes;
+	return configured > 0
+		? Math.min(SPOTLIGHT_EXHAUSTIVE_MAX_INLINE_BYTES, configured)
+		: SPOTLIGHT_EXHAUSTIVE_MAX_INLINE_BYTES;
+}
+
 /**
  * If the tool result text exceeds the spill threshold, save the full output
  * as a session artifact and replace the content with a head+tail (middle
@@ -1628,7 +1636,7 @@ async function shapeSearchResultWithSpotlight(args: {
 	const stamp = (decision: SpotlightDecisionMeta): SpotlightDecisionMeta =>
 		config ? { ...decision, ...spotlightConfigProof(config) } : decision;
 	const approxTokens = estimateTextTokensHeuristic(sourceText);
-	const skip = (reason: string): { result: AgentToolResult; decision: SpotlightDecisionMeta } => ({
+	const skip = (reason: SpotlightSkipReason): { result: AgentToolResult; decision: SpotlightDecisionMeta } => ({
 		result,
 		decision: stamp({
 			version: 1,
@@ -1688,6 +1696,7 @@ async function shapeSearchResultWithSpotlight(args: {
 					: toolName === "find"
 						? "find-paths"
 						: "all-lines",
+			maxInlineBytes: resolveSpotlightExhaustiveMaxInlineBytes(settings),
 			signal: args.signal,
 			...(capability
 				? {

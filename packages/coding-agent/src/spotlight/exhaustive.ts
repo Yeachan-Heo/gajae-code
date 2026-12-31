@@ -90,12 +90,13 @@ function pageableFooter(
 	shownMatches: number,
 	totalMatches: number,
 	totalPhysicalLines: number,
+	countLabel: string,
 ): string {
 	const shown =
 		firstPhysicalLine === undefined || lastPhysicalLine === undefined
 			? "no output lines"
 			: `original output lines ${firstPhysicalLine}-${lastPhysicalLine}`;
-	return `[Page 1 shows ${shown} (${shownMatches} of ${totalMatches} matching lines). Read artifact://${artifactId}:1-${totalPhysicalLines} for the complete original and page by original line range.]`;
+	return `[Page 1 shows ${shown} (${shownMatches} of ${totalMatches} ${countLabel}). Read artifact://${artifactId}:1-${totalPhysicalLines} for the complete original and page by original line range.]`;
 }
 
 export async function buildExhaustiveProjection(
@@ -103,11 +104,13 @@ export async function buildExhaustiveProjection(
 ): Promise<ExhaustiveProjectionResult> {
 	if (input.signal?.aborted) return { ok: false, reason: "aborted" };
 	const maxInlineBytes = Math.max(512, input.maxInlineBytes ?? SPOTLIGHT_EXHAUSTIVE_MAX_INLINE_BYTES);
-	const parsed = parseSource(input.sourceText, input.matchMode ?? "all-lines");
+	const matchMode = input.matchMode ?? "all-lines";
+	const countLabel = matchMode === "all-lines" ? "non-empty output lines" : "matching lines";
+	const parsed = parseSource(input.sourceText, matchMode);
 	const displayEntries = parsed.displayEntries;
 	const matchedLines = parsed.matchEntries.length;
 	if (matchedLines === 0 && displayEntries.length === 0) {
-		const text = wrapFence("[exhaustive: 0 matching lines; complete list]", parsed.fenced);
+		const text = wrapFence(`[exhaustive: 0 ${countLabel}; complete list]`, parsed.fenced);
 		return {
 			ok: true,
 			projection: {
@@ -119,7 +122,7 @@ export async function buildExhaustiveProjection(
 		};
 	}
 
-	const completeHeader = `[exhaustive: ${matchedLines} matching lines; complete list]`;
+	const completeHeader = `[exhaustive: ${matchedLines} ${countLabel}; complete list]`;
 	const completeText = wrapFence(
 		[completeHeader, ...displayEntries.map(entry => entry.line)].join("\n"),
 		parsed.fenced,
@@ -142,7 +145,7 @@ export async function buildExhaustiveProjection(
 	if (input.signal?.aborted) return { ok: false, reason: "aborted" };
 	if (!artifactId) return { ok: false, reason: "artifact-failure" };
 
-	const header = `[exhaustive: ${matchedLines} matching lines; pageable original artifact://${artifactId}]`;
+	const header = `[exhaustive: ${matchedLines} ${countLabel}; pageable original artifact://${artifactId}]`;
 	const fenceOverhead = parsed.fenced ? Buffer.byteLength("<untrusted-content>\n\n</untrusted-content>", "utf-8") : 0;
 	const matchLineSet = new Set(parsed.matchEntries.map(entry => entry.physicalLine));
 	// Build monotonically: body bytes only grow and the footer only grows with digit
@@ -163,6 +166,7 @@ export async function buildExhaustiveProjection(
 			shownMatches,
 			matchedLines,
 			parsed.totalPhysicalLines,
+			countLabel,
 		);
 		const totalBytes = fenceOverhead + bodyBytes + 1 + Buffer.byteLength(footer, "utf-8");
 		if (totalBytes <= maxInlineBytes) shown = count;
@@ -181,6 +185,7 @@ export async function buildExhaustiveProjection(
 			matches,
 			matchedLines,
 			parsed.totalPhysicalLines,
+			countLabel,
 		);
 		return wrapFence([header, ...body, footer].join("\n"), parsed.fenced);
 	};

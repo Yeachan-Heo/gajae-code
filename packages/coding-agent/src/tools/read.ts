@@ -51,7 +51,7 @@ import {
 	SPOTLIGHT_LOG_PREVIEW_MAX_BYTES,
 	SPOTLIGHT_LOG_PREVIEW_MAX_LINES,
 } from "../spotlight/log-preview";
-import type { SpotlightCallContext, SpotlightDecisionMeta } from "../spotlight/types";
+import type { SpotlightCallContext, SpotlightDecisionMeta, SpotlightSkipReason } from "../spotlight/types";
 import { fileHyperlink, renderCodeCell, renderMarkdownCell, renderStatusLine, tryResolveInternalUrlSync } from "../tui";
 import { CachedOutputBlock } from "../tui/output-block";
 import { audioMimeType, createAudioReference, isAudioOnlyWebm, prepareAudio } from "../utils/audio";
@@ -523,7 +523,7 @@ export async function tryLogReadPreview(args: {
 		...spotlightConfigProof(config),
 		decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
 	});
-	const skip = (reason: string): LogPreviewReadApplication => ({
+	const skip = (reason: SpotlightSkipReason): LogPreviewReadApplication => ({
 		text: args.baselineOutputText,
 		decision: stamp({
 			version: 1,
@@ -537,6 +537,7 @@ export async function tryLogReadPreview(args: {
 		}),
 	});
 
+	const outputMaxColumns = resolveOutputMaxColumns(args.settings);
 	if (args.columnTruncated > 0) return skip("column-truncated");
 	if (args.rawCapture === undefined || args.rawCapture.overflow) return skip("bytes-limit");
 	if (args.totalFileLines > SPOTLIGHT_LOG_PREVIEW_MAX_LINES) return skip("lines-limit");
@@ -555,15 +556,20 @@ export async function tryLogReadPreview(args: {
 	if (decoded.includes("\n<<<<<<< ") || decoded.startsWith("<<<<<<< ")) return skip("conflict-markers");
 	if (activeOutputRedactionFailed()) return skip("redaction-failed");
 	const redactor = activeOutputRedactor();
+	let maskedText = decoded;
 	if (redactor) {
 		const masked = redactor(decoded);
 		if (countLogNewlines(masked) !== countLogNewlines(decoded)) return skip("redaction-layout-change");
 		source = Buffer.from(masked, "utf-8");
+		maskedText = masked;
 		if (source.byteLength > SPOTLIGHT_LOG_PREVIEW_MAX_BYTES) return skip("bytes-limit");
+	}
+	if (outputMaxColumns > 0 && maskedText.split("\n").some(line => line.length > outputMaxColumns)) {
+		return skip("column-truncated");
 	}
 
 	const baselineBytes = Buffer.byteLength(args.baselineOutputText, "utf-8");
-	let exactReason = "preview-disabled";
+	let exactReason: SpotlightSkipReason = "preview-disabled";
 	if (config.previewEnabled) {
 		const exact = buildExactLogPreview(source, {
 			numbered: args.lineNumbers,

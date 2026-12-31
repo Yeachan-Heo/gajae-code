@@ -42935,6 +42935,7 @@ export class AgentSession {
 				const spotlightConfig = resolveSpotlightConfig(this.settings);
 				let spotlightContext: SpotlightCallContext | undefined;
 				let spotlightSecretSnapshot: OutboundSecretSnapshot | undefined;
+				let spotlightContextFailure = false;
 				if (spotlightConfig) {
 					try {
 						if (this.settings.get("secrets.enabled") === true) {
@@ -42950,6 +42951,7 @@ export class AgentSession {
 						});
 					} catch {
 						spotlightContext = undefined;
+						spotlightContextFailure = true;
 					}
 				}
 				const artifactPublisher: TerminalArtifactPublisher | undefined = spotlightContext
@@ -42992,7 +42994,9 @@ export class AgentSession {
 									? {}
 									: { spotlightCredentialSessionId: this.credentialSessionId }),
 							}
-						: {}),
+						: spotlightContextFailure
+							? { spotlightContextFailureReason: "redaction-failed" as const }
+							: {}),
 				});
 			}
 

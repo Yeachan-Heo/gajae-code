@@ -7,7 +7,7 @@
 - Local comparison script `scripts/spotlight-bench.ts` and local session artifact-reopen counter `scripts/spotlight-artifact-reopen.ts`.
 - Explicit opt-in `spotlight.decision.*` fallback runs only when local BM25 has no signal on large outputs, with bounded blocks, token/request/time caps, existing credentials/redaction, local-only decision metadata, and fail-closed behavior.
 - Held-out real-tool replay samples (including captured syslog, JSONL, nginx access, Android logcat, and CSV metric logs) and the one-command live off/on runner (smoke/full/resume/token cap) with fake-server harness tests; fixed scenarios and thresholds remain unchanged.
-- Detailed local Spotlight skip/decision metadata attached to shaped-tool results, plus print-mode session startup `spotlight-state` proof for live runs.
+- Detailed local Spotlight skip/decision metadata attached to shaped-tool results with every emitted stage/reason enumerated in `SpotlightSkipReason`, plus print-mode session startup `spotlight-state` proof for live runs.
 
 ### Changed
 

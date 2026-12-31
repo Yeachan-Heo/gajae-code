@@ -48,7 +48,7 @@ describe("exhaustive request projection", () => {
 		expect(built.projection.matchedLines).toBe(137);
 		expect(built.projection.completeInOutput).toBe(true);
 		expect(built.projection.pageable).toBe(false);
-		expect(built.projection.text).toContain("[exhaustive: 137 matching lines; complete list]");
+		expect(built.projection.text).toContain("[exhaustive: 137 non-empty output lines; complete list]");
 		for (const line of lines) expect(built.projection.text).toContain(line);
 	});
 
@@ -194,8 +194,13 @@ describe("exhaustive request projection", () => {
 		});
 		expect(isExhaustiveRequest(context("Give me a complete list of errors"))).toBe(true);
 		expect(isExhaustiveRequest(context("Show the full file"))).toBe(false);
+		expect(isExhaustiveRequest(context("Debug and fix all errors in the build"))).toBe(false);
 		expect(isEnumerativeRequest(context("How many EVENT_APPLY lines are there?"))).toBe(true);
 		expect(isEnumerativeRequest(context("List every match and report the exact count."))).toBe(true);
+		// The current request wins; an enumerative opening task must not poison a later task.
+		expect(isEnumerativeRequest(context("Debug the database migration", "list all files"))).toBe(false);
+		expect(isExhaustiveRequest(context("Debug the database migration", "list all files"))).toBe(false);
+		expect(isEnumerativeRequest(context("", "list all files"))).toBe(true);
 		// A noun such as a metric's "count" is not a request to enumerate lines.
 		expect(
 			isEnumerativeRequest(
@@ -323,12 +328,27 @@ describe("exhaustive request projection", () => {
 				reason: "complete-list",
 				exhaustive: { matchedLines: 137, completeInOutput: true },
 			});
-			expect(result.output).toContain("[exhaustive: 137 matching lines; complete list]");
+			expect(result.output).toContain("[exhaustive: 137 non-empty output lines; complete list]");
 			expect(result.output).toContain("EVENT_APPLY ordinal=1 ");
 			expect(result.output).toContain("EVENT_APPLY ordinal=137 ");
 			const matches = result.output.split("\n").filter(line => line.includes("EVENT_APPLY ordinal="));
 			expect(matches).toHaveLength(137);
 			expect(result.truncated).toBe(false);
+
+			const jsonLines = Array.from({ length: 300 }, (_, i) =>
+				JSON.stringify({ id: i, event: "EVENT_APPLY", value: "payload padding padding padding" }),
+			);
+			await fs.writeFile(path.join(cwd, "data.json"), `${jsonLines.join("\n")}\n`);
+			const jsonResult = await executeBash("cat data.json", {
+				cwd,
+				timeout: 5_000,
+				settings,
+				spotlightContext: promptContext,
+				oneShot: true,
+			});
+			expect(jsonResult.spotlight?.stage).not.toBe("exhaustive");
+			expect(jsonResult.output).not.toContain("[exhaustive:");
+			expect(jsonResult.output).toContain("EVENT_APPLY");
 
 			const tiny = await executeBash("printf 'alpha\\nbeta\\n'", {
 				cwd,
@@ -363,6 +383,141 @@ describe("exhaustive request projection", () => {
 		} finally {
 			await settings.close();
 		}
+	});
+
+	test("Bash exhaustive projection obeys tools.maxInlineResultBytes and rejects truncated publisher artifacts", async () => {
+		const cwd = await tempDir();
+		const lines = Array.from({ length: 500 }, (_, i) =>
+			i % 3 === 0
+				? `${i + 1} EVENT_APPLY ordinal=${i / 3 + 1} padding padding padding`
+				: `${i + 1} INFO heartbeat ok`,
+		);
+		await fs.writeFile(path.join(cwd, "events.log"), `${lines.join("\n")}\n`);
+		const promptContext = context({
+			task: "Inspect events.log, list every EVENT_APPLY line and report the exact count.",
+			recentTask: "Inspect events.log, list every EVENT_APPLY line and report the exact count.",
+		});
+		const settings = Settings.isolated({ "spotlight.enabled": true, "tools.maxInlineResultBytes": 2 });
+		try {
+			const published = await executeBash("grep EVENT_APPLY events.log", {
+				cwd,
+				timeout: 5_000,
+				settings,
+				spotlightContext: promptContext,
+				artifactPublisher: async () => ({ status: "published", artifactId: "art-cap" }),
+				oneShot: true,
+			});
+			expect(published.spotlight).toMatchObject({
+				stage: "exhaustive",
+				outcome: "projected",
+				reason: "pageable-original",
+			});
+			expect(Buffer.byteLength(published.output, "utf-8")).toBeLessThanOrEqual(2 * 1024);
+			expect(published.output).toContain("artifact://art-cap");
+
+			const truncated = await executeBash("grep EVENT_APPLY events.log", {
+				cwd,
+				timeout: 5_000,
+				settings,
+				spotlightContext: promptContext,
+				artifactPublisher: async () => ({ status: "published", artifactId: "art-partial", omittedBytes: 1 }),
+				oneShot: true,
+			});
+			expect(truncated.output).not.toContain("[exhaustive:");
+			expect(truncated.output).not.toContain("artifact://art-partial");
+		} finally {
+			await settings.close();
+		}
+	});
+
+	test("search headings are not scored independently and selected rows keep their headings", async () => {
+		const rows = Array.from({ length: 80 }, (_, i) => `*${i + 10}|row ${i} padding padding padding padding padding`);
+		rows[50] = "*60|target body needle payload padding padding padding";
+		const grouped = ["", "", "", "# src/", "## needle.ts", ...rows].join("\n");
+		const text = `<untrusted-content>\n${grouped}\n</untrusted-content>`;
+		const scored: string[] = [];
+		const scorer: SpotlightScorer = {
+			async score(items) {
+				scored.push(...items);
+				return items.map(item => (item.includes("target body") ? 2 : 0));
+			},
+		};
+		const outcome = await shapeSpotlightResultDetailed({
+			text,
+			baselineText: text,
+			toolKind: "search",
+			context: context({
+				recentTask: "Debug the request handler",
+				task: "list all files",
+				searchTerms: "needle target",
+			}),
+			scorer,
+			minBytes: 1,
+			artifact: { save: async () => "art-headings" },
+		});
+		expect(scored.some(line => /^\s*#/.test(line))).toBe(false);
+		expect(outcome.shaped).not.toBeNull();
+		expect(outcome.shaped?.text).toContain("target body needle payload");
+		expect(outcome.shaped?.text).toContain("# src/");
+		expect(outcome.shaped?.text).toContain("## needle.ts");
+	});
+
+	test("visibility trimming keeps dependency headings with kept rows and removes orphans", async () => {
+		const rows = Array.from({ length: 65 }, (_, i) => `*${i + 10}|row ${i} padding padding padding padding`);
+		rows[60] = "*70|target body needle payload padding padding";
+		const grouped = ["", "", "", "# src/", "## handler.ts", ...rows].join("\n");
+		const text = `<untrusted-content>\n${grouped}\n</untrusted-content>`;
+		const scorer: SpotlightScorer = {
+			async score(items) {
+				return items.map(item => (item.includes("target body") ? 3 : 1));
+			},
+		};
+		const outcome = await shapeSpotlightResultDetailed({
+			text,
+			baselineText: text.slice(0, 2140),
+			toolKind: "search",
+			context: context({ recentTask: "Debug the request handler" }),
+			scorer,
+			minBytes: 1,
+			artifact: { save: async () => "art-trim" },
+		});
+		expect(outcome.shaped).not.toBeNull();
+		const shapedText = outcome.shaped!.text;
+		expect(shapedText).toContain("target body needle payload");
+		expect(shapedText).toContain("# src/");
+		expect(shapedText).toContain("## handler.ts");
+	});
+
+	test("ast-grep parse-issue notices stay in shaped search structure", async () => {
+		const rows = Array.from({ length: 60 }, (_, i) => `*${i + 2}|row ${i} padding padding padding padding`);
+		rows[30] = "*32|target body needle payload padding padding";
+		const grouped = [
+			"",
+			"",
+			"",
+			"# src/",
+			"## handler.ts",
+			...rows,
+			"Parse issues:",
+			"src/bad.ts: unsupported syntax",
+		].join("\n");
+		const text = `<untrusted-content>\n${grouped}\n</untrusted-content>`;
+		const scorer: SpotlightScorer = {
+			async score(items) {
+				return items.map(item => (item.includes("target body") ? 2 : 0));
+			},
+		};
+		const outcome = await shapeSpotlightResultDetailed({
+			text,
+			baselineText: text,
+			toolKind: "search",
+			context: context({ recentTask: "Debug the handler" }),
+			scorer,
+			minBytes: 1,
+			artifact: { save: async () => "art-ast-notices" },
+		});
+		expect(outcome.shaped).not.toBeNull();
+		expect(outcome.shaped?.text).toContain("Parse issues:");
 	});
 });
 

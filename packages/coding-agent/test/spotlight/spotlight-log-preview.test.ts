@@ -179,6 +179,34 @@ describe("exact reversible log preview codec", () => {
 		expect(lossy.preview.text).toContain(":raw");
 		expect(lossy.preview.text).not.toContain("{{n}}");
 	});
+
+	test("lossy preview reserves first/last lines and latency extremes before alert neighbours", () => {
+		const lines = Array.from(
+			{ length: 400 },
+			(_, i) =>
+				`2026-07-01T00:00:00Z trace=${i.toString(16).padStart(12, "0")} latency=${(i % 47) + 1}ms INFO request done`,
+		);
+		for (let i = 5; i < 250; i += 10) {
+			lines[i] =
+				`2026-07-01T00:00:00Z trace=${i.toString(16).padStart(12, "0")} latency=${(i % 47) + 1}ms WARN downstream retry`;
+		}
+		lines[300] = "2026-07-01T00:00:00Z trace=eeeeeeeeeeee latency=999ms UNIQUE latency spike extremum-max";
+		lines[0] = "2026-07-01T00:00:00Z trace=aaaaaaaaaaaa latency=3ms INFO first-line-marker";
+		lines[1] = "2026-07-01T00:00:00Z trace=bbbbbbbbbbbb latency=4ms INFO second-line-marker";
+		lines[398] = "2026-07-01T00:00:00Z trace=cccccccccccc latency=5ms INFO penultimate-marker";
+		lines[399] = "2026-07-01T00:00:00Z trace=dddddddddddd latency=6ms INFO last-line-marker";
+		const lossy = buildLossyLogPreview(Buffer.from(`${lines.join("\n")}\n`, "utf8"), {
+			readPath: "logs/app.log",
+			baselineBytes: 100 * 1024,
+		});
+		expect(lossy.ok).toBe(true);
+		if (!lossy.ok) return;
+		expect(lossy.preview.text).toContain("first-line-marker");
+		expect(lossy.preview.text).toContain("second-line-marker");
+		expect(lossy.preview.text).toContain("penultimate-marker");
+		expect(lossy.preview.text).toContain("last-line-marker");
+		expect(lossy.preview.text).toContain("extremum-max");
+	});
 });
 
 describe("read tool log preview integration", () => {
@@ -332,6 +360,37 @@ describe("read tool log preview integration", () => {
 		} finally {
 			await off.close();
 			await on.close();
+		}
+	});
+
+	test("whole-source column caps skip log preview even when the baseline receipt did not truncate columns", async () => {
+		const settings = Settings.isolated({ "spotlight.enabled": true, "tools.outputMaxColumns": 64 });
+		try {
+			const lines = Array.from({ length: 20 }, (_, i) => `line ${i + 1} short heartbeat`);
+			lines[15] = `late line ${"x".repeat(120)}`;
+			const content = Buffer.from(`${lines.join("\n")}\n`, "utf8");
+			const applied = await tryLogReadPreview({
+				readPath: "logs/late.log",
+				fileSize: content.byteLength,
+				totalFileLines: lines.length,
+				rawCapture: {
+					maxBytes: 4096,
+					chunks: [content],
+					totalBytes: content.byteLength,
+					overflow: false,
+				},
+				baselineOutputText: "baseline read output",
+				lineNumbers: false,
+				config: resolveSpotlightConfig(settings)!,
+				settings,
+				callContext: { task: "", recentTask: "", said: "", intent: "", searchTerms: "", commands: [], source: "" },
+				columnTruncated: 0,
+			});
+			expect(applied?.decision.outcome).toBe("skipped");
+			expect(applied?.decision.reason).toBe("column-truncated");
+			expect(applied?.text).toBe("baseline read output");
+		} finally {
+			await settings.close();
 		}
 	});
 
@@ -514,6 +573,46 @@ describe("read tool log preview integration", () => {
 		} finally {
 			await offLossy.close();
 			await onLossy.close();
+		}
+	});
+
+	test("lossy preview allows a later non-enumerative task after an earlier list-all request", async () => {
+		const root = await makeTemp("spotlight-read-lossy-task-switch-");
+		const logPath = path.join(root, "high-variation.log");
+		const lines = Array.from(
+			{ length: 240 },
+			(_, i) =>
+				`2026-07-01T00:00:00Z trace=${i.toString(16).padStart(12, "0")} latency=${(i % 47) + 1}ms INFO request done`,
+		);
+		await fs.writeFile(logPath, `${lines.join("\n")}\n`);
+		const settings = Settings.isolated({ "spotlight.enabled": true, "spotlight.preview.lossy": true });
+		try {
+			const manager = SessionManager.inMemory();
+			manager.appendMessage({
+				role: "user",
+				content: [{ type: "text", text: "list all files" }],
+				timestamp: Date.now(),
+			});
+			manager.appendMessage({
+				role: "user",
+				content: [{ type: "text", text: "Debug the idle gateway timeout" }],
+				timestamp: Date.now() + 1,
+			});
+			const context = {
+				settings,
+				sessionManager: createReadonlySessionManager(manager),
+			} as unknown as AgentToolContext;
+			const result = await wrappedRead(root, settings).execute(
+				"read-lossy-switch",
+				{ path: logPath },
+				undefined,
+				undefined,
+				context,
+			);
+			expect(logDecision(result)?.preview?.kind).toBe("lossy");
+			expect(logDecision(result)?.reason).toBe("lossy-high-variation");
+		} finally {
+			await settings.close();
 		}
 	});
 });

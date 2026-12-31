@@ -21,6 +21,7 @@ import type {
 	SpotlightOmittedRange,
 	SpotlightScorer,
 	SpotlightShapingMeta,
+	SpotlightSkipReason,
 } from "./types";
 
 const FENCE_OPEN = "<untrusted-content>\n";
@@ -45,7 +46,9 @@ const STATUS_PATTERN =
 	/\b(?:exit\s+(?:code|status)|exited\s+with|command\s+exited|status\s*[:=]\s*(?:-?\d{1,2}|1\d{2}|[4-9]\d{2}))\b/i;
 /** Prior blanket status guard kept for `spotlight.guards.enabled: false` ON-only ablation. */
 const LEGACY_STATUS_PATTERN = /\b(?:exit\s+(?:code|status)|exited\s+with|command\s+exited|status\s*[:=]\s*-?\d+)\b/i;
-const SEARCH_STRUCTURE_PATTERN = /^\s*(?:#{1,6}\s|Showing files\b|Skipped\b)/;
+const SEARCH_NOTICE_PATTERN = /^\s*(?:Showing files\b|Skipped\b|Result limit reached\b|Parse issues(?:\s*\(|:))/;
+const SEARCH_STRUCTURE_PATTERN =
+	/^\s*(?:#{1,6}\s|Showing files\b|Skipped\b|Result limit reached\b|Parse issues(?:\s*\(|:))/;
 
 interface FlagPrefixes {
 	readonly errors: readonly number[];
@@ -117,7 +120,7 @@ function buildSearchHeadingDependencies(lines: readonly string[]): ReadonlyMap<n
 		}
 		if (currentFile === undefined) continue;
 		if (line.trim().length === 0) continue;
-		if (/^\s*(?:Showing files\b|Skipped\b)/.test(line)) continue;
+		if (SEARCH_NOTICE_PATTERN.test(line)) continue;
 		dependencies.set(i, currentDirectory === undefined ? [currentFile] : [currentDirectory, currentFile]);
 	}
 	return dependencies;
@@ -409,7 +412,7 @@ function selectWithinBudget(input: SelectionInput): SelectionOutcome | null {
 	const forcedIndexes =
 		toolKind === "bash"
 			? [...input.errorIndexes, ...input.exceptionIndexes]
-			: input.structureIndexes.filter(index => /^\s*(?:Showing files\b|Skipped\b)/.test(lines[index]!));
+			: input.structureIndexes.filter(index => SEARCH_NOTICE_PATTERN.test(lines[index]!));
 	const forcedOrder =
 		toolKind === "bash"
 			? [...trackByRank(input.errorIndexes, scoreByIndex), ...trackByRank(input.exceptionIndexes, scoreByIndex)]
@@ -476,8 +479,14 @@ function selectWithinBudget(input: SelectionInput): SelectionOutcome | null {
 	const final = render(lines, kept, artifactId, trailingNewline, fenced, toolKind, prefixes);
 	if (Buffer.byteLength(final.text, "utf-8") > budget) return null;
 	const forcedAndAlways = new Set([...alwaysKept, ...forcedIndexes]);
+	const dependencyProtected = new Set<number>();
+	if (toolKind === "search") {
+		for (const index of kept) {
+			for (const dependency of searchDependencies.get(index) ?? []) dependencyProtected.add(dependency);
+		}
+	}
 	const removable = [...kept]
-		.filter(index => !forcedAndAlways.has(index))
+		.filter(index => !forcedAndAlways.has(index) && !dependencyProtected.has(index))
 		.sort((a, b) => (scoreByIndex.get(a) ?? 0) - (scoreByIndex.get(b) ?? 0) || b - a);
 	return {
 		text: final.text,
@@ -507,7 +516,7 @@ export async function shapeSpotlightResultDetailed(input: ShapeSpotlightInput): 
 		input.scorer.decisionFallbackMeta?.() ?? { enabled: false, attempted: false };
 	const baselineTokensBefore = estimateTextTokensHeuristic(input.baselineText ?? input.text);
 	const skip = (
-		reason: string,
+		reason: SpotlightSkipReason,
 		extra: Partial<
 			Pick<SpotlightDecisionMeta, "candidateLines" | "protectedLines" | "tokensBefore" | "tokensAfter">
 		> = {},
@@ -592,6 +601,7 @@ export async function shapeSpotlightResultDetailed(input: ShapeSpotlightInput): 
 		for (let i = 0; i < lines.length; i++) {
 			if (alwaysKept.has(i)) continue;
 			if (lines[i]!.trim().length === 0) continue;
+			if (input.toolKind === "search" && SEARCH_STRUCTURE_PATTERN.test(lines[i]!)) continue;
 			itemIndexes.push(i);
 		}
 		if (itemIndexes.length === 0) {
@@ -701,6 +711,15 @@ export async function shapeSpotlightResultDetailed(input: ShapeSpotlightInput): 
 					const candidate = outcome.removable[removalCursor]!;
 					removalCursor++;
 					if (kept.delete(candidate)) {
+						if (input.toolKind === "search") {
+							for (const dependency of searchDependencies.get(candidate) ?? []) {
+								if (!kept.has(dependency)) continue;
+								const stillNeeded = [...kept].some(
+									index => index !== candidate && (searchDependencies.get(index) ?? []).includes(dependency),
+								);
+								if (!stillNeeded) kept.delete(dependency);
+							}
+						}
 						removed = true;
 						break;
 					}

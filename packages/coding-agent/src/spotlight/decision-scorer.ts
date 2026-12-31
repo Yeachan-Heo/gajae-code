@@ -15,7 +15,12 @@ import {
 	TYPESAFE_DEFAULT_MODEL,
 } from "@gajae-code/ai/decision-client";
 import { Bm25SpotlightScorer } from "./bm25";
-import type { SpotlightCallContext, SpotlightDecisionFallbackMeta, SpotlightScorer } from "./types";
+import type {
+	SpotlightCallContext,
+	SpotlightDecisionFallbackMeta,
+	SpotlightScorer,
+	SpotlightSkipReason,
+} from "./types";
 
 export const SPOTLIGHT_DECISION_MAX_BLOCKS = 64;
 export const SPOTLIGHT_DECISION_BLOCK_LINES = 8;
@@ -145,7 +150,7 @@ function buildBlocks(
 export class DecisionBlockSpotlightScorer implements SpotlightScorer {
 	readonly #options: DecisionFallbackOptions;
 	#lastMeta: SpotlightDecisionFallbackMeta;
-	#lastSkipReason: string | undefined;
+	#lastSkipReason: SpotlightSkipReason | undefined;
 
 	constructor(options: DecisionFallbackOptions) {
 		this.#options = options;
@@ -156,7 +161,7 @@ export class DecisionBlockSpotlightScorer implements SpotlightScorer {
 		return this.#lastMeta;
 	}
 
-	lastSkipReason(): string | undefined {
+	lastSkipReason(): SpotlightSkipReason | undefined {
 		return this.#lastSkipReason;
 	}
 
@@ -193,7 +198,7 @@ export class DecisionBlockSpotlightScorer implements SpotlightScorer {
 			outcome,
 			...extra,
 		});
-		const fail = (reason: string, meta: SpotlightDecisionFallbackMeta): null => {
+		const fail = (reason: SpotlightSkipReason, meta: SpotlightDecisionFallbackMeta): null => {
 			this.#lastSkipReason = reason;
 			this.#lastMeta = meta;
 			return null;
@@ -433,7 +438,7 @@ export class Bm25DecisionFallbackScorer implements SpotlightScorer {
 	readonly #redactSource: ((text: string) => string) | undefined;
 	readonly #hasRegexRedaction: boolean;
 	#lastMeta: SpotlightDecisionFallbackMeta;
-	#lastSkipReason: string | undefined;
+	#lastSkipReason: SpotlightSkipReason | undefined;
 
 	constructor(options: Bm25DecisionFallbackOptions) {
 		this.#backend = options.backend;
@@ -469,7 +474,7 @@ export class Bm25DecisionFallbackScorer implements SpotlightScorer {
 		return this.#hasRegexRedaction;
 	}
 
-	lastSkipReason(): string | undefined {
+	lastSkipReason(): SpotlightSkipReason | undefined {
 		return this.#lastSkipReason;
 	}
 

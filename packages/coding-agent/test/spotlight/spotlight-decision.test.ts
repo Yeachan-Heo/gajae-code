@@ -796,6 +796,29 @@ describe("opt-in decision-model fallback", () => {
 		});
 	});
 
+	test("5,000-line log fails closed at the decision block cap with zero model requests", async () => {
+		const server = serverWith(() => jsonResponse({}));
+		const scorer = new Bm25DecisionFallbackScorer({
+			backend: "openai",
+			baseUrl: `${server.url}/v1`,
+			authStorage: fakeAuthStorage("test-key"),
+			timeoutMs: 2_000,
+		});
+		const lines = Array.from({ length: 5_000 }, (_, index) => `2026-07-01T00:00:00Z row=${index} heartbeat ok`);
+		expect(await scorer.score(lines, makeContext({ searchTerms: "unmatched-term" }))).toBeNull();
+		expect(server.requests).toHaveLength(0);
+		expect(scorer.lastSkipReason()).toBe("decision-cap");
+		expect(scorer.decisionFallbackMeta()).toMatchObject({
+			enabled: true,
+			backend: "openai",
+			attempted: true,
+			blocks: 0,
+			requests: 0,
+			outcome: "capped",
+			errorCode: "block_cap",
+		});
+	});
+
 	test("records candidate-bound skip metadata when local BM25 exceeds its line bound", async () => {
 		const lines = Array.from({ length: 10_050 }, (_, index) =>
 			index === 5_000 ? "needle login target row" : `noise row ${index} padding padding padding padding`,

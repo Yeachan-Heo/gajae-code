@@ -438,17 +438,18 @@ async function verifyHeldOutNewStages(
 		const pageHeader = pageLines[0];
 		const pageFooter = pageLines[pageLines.length - 1];
 		const pageBody = pageLines.slice(1, -1);
-		const completeHeader = `[exhaustive: ${expected.length} matching lines; complete list]`;
+		const countLabel = matchMode === "all-lines" ? "non-empty output lines" : "matching lines";
+		const completeHeader = `[exhaustive: ${expected.length} ${countLabel}; complete list]`;
 		const completeBody = pageLines.slice(1);
 		const completeMatches =
 			pageHeader === completeHeader &&
 			completeBody.length === displayEntries.length &&
 			completeBody.every((line, index) => displayEntries[index]?.line === line) &&
 			expected.every(line => completeBody.includes(line));
-		const pageableHeader = `[exhaustive: ${expected.length} matching lines; pageable original artifact://heldout-exhaustive]`;
+		const pageableHeader = `[exhaustive: ${expected.length} ${countLabel}; pageable original artifact://heldout-exhaustive]`;
 		const prefixMatches = pageBody.every((line, index) => displayEntries[index]?.line === line);
 		const pageSpan = pageFooter?.match(/original output lines (\d+)-(\d+)/);
-		const footerCounts = pageFooter?.match(/\((\d+) of (\d+) matching lines\)/);
+		const footerCounts = pageFooter?.match(new RegExp(`\\((\\d+) of (\\d+) ${countLabel}\\)`));
 		const isMatchRow = (line: string): boolean =>
 			matchMode === "formatted-search"
 				? /^\*\d+\|/.test(line)

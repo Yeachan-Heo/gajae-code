@@ -1248,7 +1248,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				secretSnapshot = await loadOutboundSecretSnapshot(settings);
 				admissionRedactor = createOutboundRedactorFromSnapshot(secretSnapshot);
 			} catch {
-				return undefined;
+				return {
+					secretSnapshot: undefined,
+					authStorage: ctx?.modelRegistry?.authStorage as DecisionCredentialStore | undefined,
+					credentialSessionId: ctx?.credentialSessionId,
+					context: async () => undefined,
+				};
 			}
 		}
 		return {

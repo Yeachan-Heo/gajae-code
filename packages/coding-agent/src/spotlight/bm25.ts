@@ -7,7 +7,7 @@
  * scores the same) it returns null so the caller keeps today's output.
  */
 import { bm25Idf, bm25TermWeight, tokenizeSearchText } from "../utils/bm25";
-import type { SpotlightCallContext, SpotlightScorer } from "./types";
+import type { SpotlightCallContext, SpotlightScorer, SpotlightSkipReason } from "./types";
 
 /**
  * Maximum candidate lines the local scorer will index. Larger results fall back
@@ -50,14 +50,14 @@ export function buildBm25Query(context: SpotlightCallContext): Map<string, numbe
 }
 
 export class Bm25SpotlightScorer implements SpotlightScorer {
-	#lastSkipReason: string | undefined;
+	#lastSkipReason: SpotlightSkipReason | undefined;
 
 	/** Local scoring has no outbound redaction contract. */
 	usesRegexRedaction(): boolean {
 		return false;
 	}
 
-	lastSkipReason(): string | undefined {
+	lastSkipReason(): SpotlightSkipReason | undefined {
 		return this.#lastSkipReason;
 	}
 

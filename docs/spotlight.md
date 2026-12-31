@@ -32,9 +32,9 @@ and runtime overrides cannot turn it on or off for a project.
 | `spotlight.guards.enabled` | `true` | Narrowed Bash status guard; `false` restores the prior blanket status-line protection for ON-only ablation. Error/failure lines stay protected either way. |
 | `spotlight.exhaustive.enabled` | `true` | Exhaustive count/list requests bypass shaping and return an exact count plus a complete list or pageable original. `false` restores normal shaping for ablation. |
 
-`spotlight.enabled`, `spotlight.url`, `spotlight.preview.*`, `spotlight.guards.enabled`,
-`spotlight.exhaustive.enabled`, and all `spotlight.decision.*` keys are
-global/operator-only. Project settings and runtime overrides cannot change
+`spotlight.enabled`, `spotlight.url`, `spotlight.timeoutMs`, `spotlight.minBytes`,
+`spotlight.preview.*`, `spotlight.guards.enabled`, `spotlight.exhaustive.enabled`,
+and all `spotlight.decision.*` keys are global/operator-only. Project settings and runtime overrides cannot change
 Spotlight, its ablation switches, the decision fallback, or
 redirect scorer egress; `spotlight.url` accepts `http://` and `https://`. With no URL, Spotlight
 uses the built-in local BM25 scorer in-process with no network access. A
@@ -118,7 +118,10 @@ missing-key, timeout, abort, refusal, malformed, block-cap, and transport
 failures fail closed: no output change and no user-visible message. Per-call
 local metadata records whether fallback was enabled/attempted, backend,
 block/request counts, outcome, error code, input/output/total/cached tokens, and
-elapsed time.
+elapsed time. With 64 blocks of 8 lines the effective candidate bound is at most
+512 lines (often fewer when long lines hit the 1,000-character block or total
+character/token budgets); a result above that bound fails closed as
+`decision-cap` in local metadata without sending any request.
 
 The optional `searchTerms` tool argument (a string) is present in the tool
 schemas of `bash`, `search`, `find`, and `ast_grep` only while
@@ -182,11 +185,14 @@ consumes `recentTask` and `searchTerms` directly through its weighted query.
 
 ## What gets shaped
 
-Spotlight never makes a tool result larger than today's model-visible output.
-The effective budget is `min(per-tool window budget, bytes of today's visible
-result)`, where today's visible result includes its truncation notice when GJC
-would append one. The shaped output must also not exceed today's visible output
-in estimated tokens. With the default `tools.bashOutputTailBytes` (1 KB), a large
+Non-exhaustive shaped output never makes a tool result larger than today's
+model-visible output. The effective budget is `min(per-tool window budget, bytes
+of today's visible result)`, where today's visible result includes its
+truncation notice when GJC would append one. The shaped output must also not
+exceed today's visible output in estimated tokens. Exhaustive projection (below)
+is the deliberate exception: an explicit all-match request may receive a
+complete list or pageable first page larger than today's truncated baseline,
+bounded by `min(10 KiB, tools.maxInlineResultBytes)`. With the default `tools.bashOutputTailBytes` (1 KB), a large
 Bash result already costs about 1 KB today, so Spotlight gains line relevance
 rather than reducing size; the direct token saving is mainly in search-type
 results (and in Bash runs configured with a larger tail).
@@ -199,7 +205,7 @@ results (and in Bash runs configured with a larger tail).
   raw stream and shaping uses the processed stream, Spotlight checks that their
   line structure matches before claiming artifact line numbers. If the native
   shell minimizer already rewrote output, its one pass stands and Spotlight does
-  does not run again. Completed non-PTY ACP client-terminal Bash output and
+  not run again. Completed non-PTY ACP client-terminal Bash output and
   public `AgentSession.executeBash()` / SDK direct shell output go through the
   same eligibility, shaping, artifact, and fallback handling (skipping output
   that the client already reports as truncated).
@@ -209,9 +215,11 @@ results (and in Bash runs configured with a larger tail).
   in the budget. Only a result with a single text block is eligible, so images
   and multi-block or structured payloads are left alone. JSON object/array
   payloads are also left alone.
-- **Excluded**: `read` (including explicit line ranges and raw reads), small
-  results under the effective trigger, images, structured/JSON protocol results,
-  and every other tool.
+- **Excluded from BM25 shaping**: `read` (explicit line ranges and `:raw` reads
+  are always unchanged; only the first plain bare `.log` read may take the
+  exact/lossy preview below), small results under the effective trigger, images,
+  structured/JSON protocol results, and every other tool. Exhaustive count/list
+  requests use the projection path below instead of shaping.
 
 If today's Bash visible result is already truncated, the goal is better lines at
 the same or smaller size: Spotlight requires only that the shaped output is not
@@ -237,16 +245,22 @@ ranked rows; the optional 2nd/3rd head and tail lines can be released to make
 room for it. This keeps one-off kernel, application, or access-log events from
 being silently dropped when their wording has weak lexical overlap with the
 query, without protecting ordinary non-repetitive output. For search results,
-file/directory headings and limit/skip summary lines are kept as structure when
-they fit; a content line that merely contains an error word is ranked like any
-other line and is never automatically forced.
+file/directory headings and limit/skip/parse-issue summary lines (including
+ast-grep's `Result limit reached` and `Parse issues` notices) are kept as
+structure when they fit; headings are not scored as independent candidates and
+selected content lines bring their owning directory/file headings through
+`searchDependencies`. A content line that merely contains an error word is
+ranked like any other line and is never automatically forced.
 
 Selection has no absolute score cut-off: scores are comparable only within one
 call, so lines are considered in descending rank order, including zero and small
 negative/positive scores. For grouped search output, selected content lines
-bring their owning directory/file headings through `searchDependencies`; only
-pagination/skip notices are forced ahead of ranked content, so headings cannot
-crowd out the best-ranked match under a tight budget or longer artifact id.
+bring their owning directory/file headings through `searchDependencies`;
+dependency headings are protected from visibility trimming while any dependent
+content line remains (and orphaned headings are removed with their last content
+line), and only pagination/skip/parse-issue notices are forced ahead of ranked
+content, so headings cannot crowd out the best-ranked match under a tight budget
+or longer artifact id.
 HTTP 2xx/3xx status lines in Bash are shaped like ordinary lines, while process
 exit phrases and exit/status codes (negative, <200, 4xx/5xx) remain protected.
 Enumerative requests such as counting lines, listing every match, or asking how
@@ -375,23 +389,30 @@ records a local skip reason.
 
 Only the first plain read of a given log per ReadTool instance takes the
 preview path; later plain reads use normal read behavior. `spotlight.preview.lossy` is a separate setting, off by default and experimental.
-It keeps first/last lines, rare templates, warning/error lines with neighbours,
-and latency extremes as original lines, marks omitted ranges, and points to
-`<path>:1-<total>` and `<path>:raw` for the exact original. It is never used for
+It prioritizes first/last lines and latency extremes, then warning/error lines
+with neighbours and rare templates as original lines, marks omitted ranges, and
+points to `<path>:1-<total>` and `<path>:raw` for the exact original. It is never used for
 full, explicit-range, or count requests, and an exact preview is attempted first.
 
 ## Exhaustive requests
 
-When the request asks for every match, an exact count, or a complete list,
-Spotlight skips ranking. Instead it deterministically counts matching output
-rows and returns an exact count plus either the complete compact list (when it
-fits in the 10 KiB inline budget) or a bounded first page pointing to the saved
+When the request explicitly asks for every match, an exact count, or a complete
+list (standalone action phrases such as "fix all errors" are not exhaustive
+requests), Spotlight skips ranking. Instead it deterministically counts matching
+output rows and returns an exact count plus either the complete compact list
+(when it fits in the inline budget) or a bounded first page pointing to the saved
 original artifact with its exact full physical line range; the footer never
-enumerates unbounded per-match ranges. Grouped Search and AST
-results preserve their untrusted-content fence, retain group headers/context/notices
-as structure, and count only `*N|` match rows; Find counts path rows while
-excluding skipped-missing and timeout notices; Bash counts non-empty result
-lines. Exhaustive projection requires the normal size trigger,
+enumerates unbounded per-match ranges. The inline budget is
+`min(10 KiB, tools.maxInlineResultBytes)` (10 KiB when that setting is 0).
+Exhaustive projection is intentionally exempt from the non-exhaustive
+never-larger bound because an all-match request may need the complete list
+beyond today's truncated baseline; it remains bounded by that inline budget and
+falls back to today's output if projection cannot fit or save a complete
+artifact. Grouped Search and AST results preserve their untrusted-content fence,
+retain group headers/context/notices as structure, and count only `*N|` match
+rows; Find counts path rows while excluding skipped-missing and timeout notices;
+Bash counts and labels non-empty output lines ("N non-empty output lines").
+Exhaustive projection requires the normal size trigger,
 so tiny Bash outputs are never rewritten. Every listed line is verified against
 the complete source, not merely the count banner. The behavior has its own
 `spotlight.exhaustive.enabled` switch.
@@ -412,14 +433,23 @@ When Spotlight is disabled, unconfigured, cancelled, timed out, returns no
 usable scores (including a BM25 no-signal result: no term matches or all scores
 equal, above the 10,000-candidate bound, or an opt-in decision fallback failure),
 is an enumerative/list-all request, cannot save the artifact, would exceed
-today's visible size or tokens, or (for a fully visible result) would not save
-at least 100 tokens, the result is exactly the existing output path. The
+today's visible size or tokens (for non-exhaustive shaping), or (for a fully
+visible result) would not save at least 100 tokens, the result is exactly the
+existing output path. The
 disabled path performs no scorer call and no output change. Local-only
-`details.meta.spotlight` records the shaped/skipped outcome, distinct skip
-reason (`disabled`, `too-small`, `no-match`, `all-protected`, `no-saving`,
-`artifact-failure`, `aborted`, `not-eligible`, `scorer-error`, `redaction-failed`,
-`candidate-bound`, `enumerative-request`, `decision-cap`, `decision-no-match`,
-`decision-all-relevant`, `decision-failed`), effective scorer/URL-configured
+`details.meta.spotlight` records the shaped/skipped outcome, distinct stage and
+reason (`disabled`, `too-small`, `too-large`, `no-match`, `all-protected`,
+`no-saving`, `artifact-failure`, `aborted`, `not-eligible`, `already-shaped`,
+`column-truncated`, `truncated-source`, `scorer-error`, `redaction-failed`,
+`redaction-layout-change`, `candidate-bound`, `enumerative-request`,
+`decision-cap`, `decision-no-match`, `decision-all-relevant`, `decision-failed`,
+`bytes-limit`, `lines-limit`, `invalid-utf8`, `conflict-markers`,
+`file-changed-during-read`, `preview-disabled`, `empty`, `records-limit`,
+`decode-mismatch`, `not-shorter`, `lossy-not-allowed-enumerative`,
+`lossy-empty`, `lossy-bytes-limit`, `lossy-invalid-utf8`, `lossy-lines-limit`,
+`lossy-records-limit`, `lossy-not-shorter`, `exact-reversible`,
+`lossy-high-variation`, `complete-list`, `pageable-original`), effective
+scorer/URL-configured
 proof fields, and decision-fallback diagnostics when available; it is never
 model-visible.
 

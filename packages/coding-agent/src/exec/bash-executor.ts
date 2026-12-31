@@ -43,7 +43,12 @@ import {
 import { buildExhaustiveProjection } from "../spotlight/exhaustive";
 import { isExhaustiveRequest } from "../spotlight/intent";
 import { countSpotlightSourceNewlines, shapeSpotlightResultDetailed } from "../spotlight/shape";
-import type { SpotlightCallContext, SpotlightDecisionMeta, SpotlightShapingMeta } from "../spotlight/types";
+import type {
+	SpotlightCallContext,
+	SpotlightDecisionMeta,
+	SpotlightShapingMeta,
+	SpotlightSkipReason,
+} from "../spotlight/types";
 import { type ConfineNetworkMode, sandboxedShellCommand } from "../tools/confine-sandbox";
 import { confineSourceWorkerRefusal } from "../tools/confine-source-worker";
 import {
@@ -53,6 +58,7 @@ import {
 	OutputMetaBuilder,
 	resolveOutputMaxColumns,
 	resolveOutputSinkHeadBytes,
+	resolveSpotlightExhaustiveMaxInlineBytes,
 } from "../tools/output-meta";
 import { getOrCreateSnapshot } from "../utils/shell-snapshot";
 import { IsolatedShell } from "./isolated-shell";
@@ -432,6 +438,8 @@ export interface BashExecutorOptions {
 	spotlightContext?:
 		| SpotlightCallContext
 		| (() => SpotlightCallContext | undefined | Promise<SpotlightCallContext | undefined>);
+	/** Fail-closed eligibility failure recorded when the caller could not build a safe Spotlight context. */
+	spotlightContextFailureReason?: SpotlightSkipReason;
 	/** Stable secrets captured at tool admission for the Spotlight scorer and call context. */
 	spotlightSecretSnapshot?: OutboundSecretSnapshot;
 	/** Existing provider credential access for the opt-in decision fallback. */
@@ -635,7 +643,7 @@ export async function shapeBashWithSpotlight(input: {
 		...decision,
 		...spotlightConfigProof(input.config),
 	});
-	const skip = (reason: string): BashSpotlightOutcome => ({
+	const skip = (reason: SpotlightSkipReason): BashSpotlightOutcome => ({
 		decision: stamp({
 			version: 1,
 			enabled: true,
@@ -771,7 +779,9 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	const minimizer = buildMinimizerOptions(resolveTrustedShellMinimizer(settings));
 	const spotlightConfig = resolveSpotlightConfig(settings);
 	const spotlightContextOption = options?.spotlightContext;
-	const spotlightRequested = spotlightConfig !== undefined && spotlightContextOption !== undefined;
+	const spotlightRequested =
+		spotlightConfig !== undefined &&
+		(spotlightContextOption !== undefined || options?.spotlightContextFailureReason !== undefined);
 	let spotlightSecretSnapshot = options?.spotlightSecretSnapshot;
 	let spotlightSecretSnapshotFailed = false;
 	if (spotlightRequested && settings.get("secrets.enabled") === true && spotlightSecretSnapshot === undefined) {
@@ -1184,7 +1194,8 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				spotlightConfig.exhaustiveEnabled &&
 				isExhaustiveRequest(context) &&
 				exhaustiveSourceBytes >= spotlightTriggerBytes(spotlightConfig, "bash") &&
-				!spotlightSecretSnapshotFailed
+				!spotlightSecretSnapshotFailed &&
+				!isJsonProtocolText(spotlightSource.text)
 			) {
 				const baselineMeta = new OutputMetaBuilder();
 				baselineMeta.truncationFromSummary(summary, { direction: "tail" });
@@ -1194,6 +1205,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				const projectionResult = await buildExhaustiveProjection({
 					sourceText: spotlightSource.text,
 					matchMode: "all-lines",
+					maxInlineBytes: resolveSpotlightExhaustiveMaxInlineBytes(settings),
 					signal: options?.signal,
 					...(options?.artifactPublisher
 						? {
@@ -1208,6 +1220,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 									if (outcome.status !== "settled") return undefined;
 									const published = outcome.value;
 									if (published.status !== "published" || published.artifactId.length === 0) return undefined;
+									if ((published.omittedBytes ?? 0) > 0) return undefined;
 									return published.artifactId;
 								},
 							}
@@ -1292,7 +1305,9 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 					version: 1,
 					enabled: true,
 					outcome: "skipped",
-					reason: spotlightSecretSnapshotFailed ? "scorer-error" : "not-eligible",
+					reason:
+						options?.spotlightContextFailureReason ??
+						(spotlightSecretSnapshotFailed ? "redaction-failed" : "not-eligible"),
 					sourceBytes: Buffer.byteLength(spotlightSource.text, "utf-8"),
 					triggerBytes: spotlightTriggerBytes(spotlightConfig, "bash"),
 					...spotlightConfigProof(spotlightConfig),
@@ -1311,13 +1326,15 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			};
 		} else {
 			const sourceText = spotlightSource?.text ?? "";
-			const reason = minimized
-				? "not-eligible"
-				: sourceText.length === 0
-					? "too-small"
-					: Buffer.byteLength(sourceText, "utf-8") < spotlightTriggerBytes(spotlightConfig, "bash")
+			const reason =
+				options?.spotlightContextFailureReason ??
+				(minimized
+					? "not-eligible"
+					: sourceText.length === 0
 						? "too-small"
-						: "not-eligible";
+						: Buffer.byteLength(sourceText, "utf-8") < spotlightTriggerBytes(spotlightConfig, "bash")
+							? "too-small"
+							: "not-eligible");
 			spotlightDecision = {
 				version: 1,
 				enabled: true,

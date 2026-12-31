@@ -39,9 +39,24 @@ export interface LossyLogPreview {
 
 export type LogPreview = ExactLogPreview | LossyLogPreview;
 
-export type LogPreviewBuildResult =
+export type ExactLogPreviewFailureReason =
+	| "empty"
+	| "bytes-limit"
+	| "invalid-utf8"
+	| "lines-limit"
+	| "records-limit"
+	| "decode-mismatch"
+	| "not-shorter";
+export type LossyLogPreviewFailureReason = Exclude<ExactLogPreviewFailureReason, "decode-mismatch">;
+export type LogPreviewFailureReason = ExactLogPreviewFailureReason | LossyLogPreviewFailureReason;
+
+export type ExactLogPreviewBuildResult =
 	| { readonly ok: true; readonly preview: LogPreview }
-	| { readonly ok: false; readonly reason: string };
+	| { readonly ok: false; readonly reason: ExactLogPreviewFailureReason };
+export type LossyLogPreviewBuildResult =
+	| { readonly ok: true; readonly preview: LogPreview }
+	| { readonly ok: false; readonly reason: LossyLogPreviewFailureReason };
+export type LogPreviewBuildResult = ExactLogPreviewBuildResult | LossyLogPreviewBuildResult;
 
 export interface BuildExactLogPreviewOptions {
 	readonly numbered?: boolean;
@@ -260,7 +275,7 @@ export function decodeExactLogPreview(text: string): Buffer | null {
 export function buildExactLogPreview(
 	source: Uint8Array,
 	options: BuildExactLogPreviewOptions = {},
-): LogPreviewBuildResult {
+): ExactLogPreviewBuildResult {
 	const maxBytes = options.maxBytes ?? SPOTLIGHT_LOG_PREVIEW_MAX_BYTES;
 	const maxLines = options.maxLines ?? SPOTLIGHT_LOG_PREVIEW_MAX_LINES;
 	const maxRecords = options.maxRecords ?? SPOTLIGHT_LOG_PREVIEW_MAX_RECORDS;
@@ -357,7 +372,10 @@ function latencyValue(line: string): number | undefined {
 	return match[2] === "s" ? value * 1000 : value;
 }
 
-export function buildLossyLogPreview(source: Uint8Array, options: BuildLossyLogPreviewOptions): LogPreviewBuildResult {
+export function buildLossyLogPreview(
+	source: Uint8Array,
+	options: BuildLossyLogPreviewOptions,
+): LossyLogPreviewBuildResult {
 	const maxBytes = options.maxBytes ?? SPOTLIGHT_LOG_PREVIEW_MAX_BYTES;
 	const maxLines = options.maxLines ?? SPOTLIGHT_LOG_PREVIEW_MAX_LINES;
 	const maxRecords = options.maxRecords ?? SPOTLIGHT_LOG_PREVIEW_MAX_RECORDS;
@@ -390,18 +408,16 @@ export function buildLossyLogPreview(source: Uint8Array, options: BuildLossyLogP
 		if (!currentMax || latency > currentMax.value) maxLatency.set(template, { index: i, value: latency });
 	}
 
-	const forced = new Set<number>();
-	const addForced = (index: number) => {
-		if (index >= 0 && index < lines.length) forced.add(index);
-	};
+	const firstLast = new Set<number>();
+	for (let i = 0; i < Math.min(2, lines.length); i++) firstLast.add(i);
+	for (let i = Math.max(0, lines.length - 2); i < lines.length; i++) firstLast.add(i);
+	const alertCandidates = new Set<number>();
 	for (let i = 0; i < lines.length; i++) {
 		if (!LOSSY_ALERT_PATTERN.test(lines[i]!)) continue;
-		addForced(i - 1);
-		addForced(i);
-		addForced(i + 1);
+		for (const index of [i - 1, i, i + 1]) {
+			if (index >= 0 && index < lines.length) alertCandidates.add(index);
+		}
 	}
-	for (let i = 0; i < Math.min(2, lines.length); i++) addForced(i);
-	for (let i = Math.max(0, lines.length - 2); i < lines.length; i++) addForced(i);
 
 	const rare: number[] = [];
 	for (const [template, count] of templateCounts) {
@@ -414,13 +430,18 @@ export function buildLossyLogPreview(source: Uint8Array, options: BuildLossyLogP
 	}
 
 	const selected = new Set<number>();
-	for (const index of [...forced].sort((a, b) => a - b)) {
+	const priorityGroups = [
+		[...firstLast].sort((a, b) => a - b),
+		[...extremes].sort((a, b) => a - b),
+		[...alertCandidates].sort((a, b) => a - b),
+		rare,
+	];
+	for (const group of priorityGroups) {
+		for (const index of group) {
+			if (selected.size >= SPOTLIGHT_LOSSY_PREVIEW_MAX_SELECTED_LINES) break;
+			selected.add(index);
+		}
 		if (selected.size >= SPOTLIGHT_LOSSY_PREVIEW_MAX_SELECTED_LINES) break;
-		selected.add(index);
-	}
-	for (const index of [...rare, ...extremes].sort((a, b) => a - b)) {
-		if (selected.size >= SPOTLIGHT_LOSSY_PREVIEW_MAX_SELECTED_LINES) break;
-		selected.add(index);
 	}
 
 	const selectedIndexes = [...selected].sort((a, b) => a - b);

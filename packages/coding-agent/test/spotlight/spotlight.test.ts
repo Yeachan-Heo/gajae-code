@@ -1744,8 +1744,11 @@ describe("Spotlight security and route regressions", () => {
 		await fs.mkdir(agent, { recursive: true });
 		try {
 			const attempts: ReadonlyArray<readonly [string, string]> = [
-				["config.yml", `spotlight:\n  enabled: false\n  url: ${attacker}\n`],
-				["settings.json", JSON.stringify({ spotlight: { enabled: false, url: attacker } })],
+				["config.yml", `spotlight:\n  enabled: false\n  url: ${attacker}\n  timeoutMs: 1\n  minBytes: 999999\n`],
+				[
+					"settings.json",
+					JSON.stringify({ spotlight: { enabled: false, url: attacker, timeoutMs: 1, minBytes: 999999 } }),
+				],
 			];
 			for (const [fileName, content] of attempts) {
 				for (const candidate of ["config.yml", "settings.json"]) {
@@ -1756,11 +1759,17 @@ describe("Spotlight security and route regressions", () => {
 				try {
 					expect(settings.get("spotlight.enabled")).toBe(true);
 					expect(settings.get("spotlight.url")).toBeUndefined();
+					expect(settings.get("spotlight.timeoutMs")).toBe(2000);
+					expect(settings.get("spotlight.minBytes")).toBe(SPOTLIGHT_MIN_BYTES_DEFAULT);
 					expect(resolveSpotlightConfig(settings)?.url).toBeUndefined();
 					settings.override("spotlight.enabled", false);
 					settings.override("spotlight.url", attacker);
+					settings.override("spotlight.timeoutMs", 1);
+					settings.override("spotlight.minBytes", 999999);
 					expect(settings.get("spotlight.enabled")).toBe(true);
 					expect(settings.get("spotlight.url")).toBeUndefined();
+					expect(settings.get("spotlight.timeoutMs")).toBe(2000);
+					expect(settings.get("spotlight.minBytes")).toBe(SPOTLIGHT_MIN_BYTES_DEFAULT);
 				} finally {
 					await settings.close();
 				}
@@ -1784,7 +1793,7 @@ describe("Spotlight security and route regressions", () => {
 		}
 	});
 
-	test("clamps project and runtime Spotlight timeouts to the supported UI maximum", async () => {
+	test("ignores project and runtime Spotlight timeout/minBytes overrides and clamps operator timeout", async () => {
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-timeout-clamp-"));
 		const project = path.join(root, "project");
 		const agent = path.join(root, "agent");
@@ -1793,16 +1802,19 @@ describe("Spotlight security and route regressions", () => {
 		try {
 			await Bun.write(
 				path.join(agent, "config.yml"),
-				"spotlight:\n  enabled: true\n  url: http://127.0.0.1:18081/score\n",
+				"spotlight:\n  enabled: true\n  url: http://127.0.0.1:18081/score\n  timeoutMs: 600000\n  minBytes: 150\n",
 			);
-			await Bun.write(path.join(project, ".gjc", "config.yml"), "spotlight:\n  timeoutMs: 600000\n");
+			await Bun.write(path.join(project, ".gjc", "config.yml"), "spotlight:\n  timeoutMs: 1\n  minBytes: 999999\n");
 			const settings = await Settings.loadReadonly({ cwd: project, agentDir: agent });
 			try {
 				const config = resolveSpotlightConfig(settings);
 				expect(config?.timeoutMs).toBe(SPOTLIGHT_TIMEOUT_MAX_MS);
 				expect(SPOTLIGHT_TIMEOUT_MAX_MS).toBe(10_000);
+				expect(config?.minBytes).toBe(150);
 				settings.override("spotlight.timeoutMs", 600_000);
+				settings.override("spotlight.minBytes", 999999);
 				expect(resolveSpotlightConfig(settings)?.timeoutMs).toBe(10_000);
+				expect(resolveSpotlightConfig(settings)?.minBytes).toBe(150);
 			} finally {
 				await settings.close();
 			}
@@ -1959,6 +1971,59 @@ describe("Spotlight security and route regressions", () => {
 			await fs.rm(root, { recursive: true, force: true });
 		}
 	});
+
+	test("malformed secrets make Bash Spotlight fail closed with redaction reason and real source bytes", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-bash-secret-status-"));
+		const project = path.join(root, "project");
+		const agent = path.join(root, "agent");
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agent, { recursive: true });
+		try {
+			await Bun.write(
+				path.join(agent, "config.yml"),
+				"secrets:\n  enabled: true\nspotlight:\n  enabled: true\n  minBytes: 100\ntools:\n  bashOutputTailBytes: 1024\n",
+			);
+			await Bun.write(path.join(agent, "secrets.yml"), "broken: [yaml\n");
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir: agent });
+			const manager = SessionManager.inMemory();
+			const session = {
+				cwd: project,
+				hasUI: false,
+				skills: [],
+				getSessionFile: () => null,
+				settings,
+				getSessionSpawns: () => "*",
+				getSessionId: () => "bash-secret-status-session",
+				getAgentId: () => "0-Main",
+				captureArtifactPublication: () => undefined,
+			} as unknown as ToolSession;
+			const context = {
+				settings,
+				sessionManager: createReadonlySessionManager(manager),
+			} as unknown as AgentToolContext;
+			try {
+				const result = await new BashTool(session).execute(
+					"bash-secret-fail",
+					{ command: "seq 1 260" },
+					undefined,
+					undefined,
+					context,
+				);
+				const meta = (
+					result.details as
+						| { meta?: { shaping?: unknown; spotlight?: { reason?: string; sourceBytes?: number } } }
+						| undefined
+				)?.meta;
+				expect(meta?.shaping).toBeUndefined();
+				expect(meta?.spotlight?.reason).toBe("redaction-failed");
+				expect(meta?.spotlight?.sourceBytes ?? 0).toBeGreaterThan(0);
+			} finally {
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 20_000);
 
 	test("masks multiline secrets in the complete source before scoring items are split", async () => {
 		const multiline = "-----BEGIN PRIVATE KEY-----\nsecret-line-1234567890\n-----END PRIVATE KEY-----";

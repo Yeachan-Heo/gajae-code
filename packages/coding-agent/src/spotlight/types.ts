@@ -43,7 +43,7 @@ export interface SpotlightScorer {
 	/** True when regex secret masking needs the complete source before column caps split a match. */
 	usesRegexRedaction?(): boolean;
 	/** Why the most recent score() returned null, when the scorer can distinguish causes. */
-	lastSkipReason?(): string | undefined;
+	lastSkipReason?(): SpotlightSkipReason | undefined;
 	/** Per-call decision-model fallback diagnostics, when this scorer can invoke it. */
 	decisionFallbackMeta?(): SpotlightDecisionFallbackMeta | undefined;
 }
@@ -51,19 +51,46 @@ export interface SpotlightScorer {
 export type SpotlightSkipReason =
 	| "disabled"
 	| "too-small"
+	| "too-large"
 	| "no-match"
 	| "all-protected"
 	| "no-saving"
 	| "artifact-failure"
 	| "aborted"
 	| "not-eligible"
+	| "already-shaped"
+	| "column-truncated"
+	| "truncated-source"
 	| "scorer-error"
+	| "redaction-failed"
+	| "redaction-layout-change"
 	| "candidate-bound"
+	| "enumerative-request"
 	| "decision-cap"
 	| "decision-no-match"
 	| "decision-all-relevant"
 	| "decision-failed"
-	| "enumerative-request";
+	| "bytes-limit"
+	| "lines-limit"
+	| "invalid-utf8"
+	| "conflict-markers"
+	| "file-changed-during-read"
+	| "preview-disabled"
+	| "empty"
+	| "records-limit"
+	| "decode-mismatch"
+	| "not-shorter"
+	| "lossy-not-allowed-enumerative"
+	| "lossy-empty"
+	| "lossy-bytes-limit"
+	| "lossy-invalid-utf8"
+	| "lossy-lines-limit"
+	| "lossy-records-limit"
+	| "lossy-not-shorter"
+	| "exact-reversible"
+	| "lossy-high-variation"
+	| "complete-list"
+	| "pageable-original";
 
 export interface SpotlightDecisionFallbackMeta {
 	readonly enabled: boolean;
@@ -110,7 +137,7 @@ export interface SpotlightDecisionMeta {
 	readonly outcome: "shaped" | "skipped" | "previewed" | "projected";
 	/** Local pipeline stage that produced this record. */
 	readonly stage?: "shaping" | "preview" | "lossy-preview" | "exhaustive" | "decision" | "disabled";
-	readonly reason?: SpotlightSkipReason | string;
+	readonly reason?: SpotlightSkipReason;
 	readonly sourceBytes: number;
 	readonly triggerBytes?: number;
 	/** Estimated tokens of today's model-visible output before this stage. */
