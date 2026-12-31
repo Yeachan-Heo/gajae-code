@@ -249,6 +249,8 @@ export interface ProfileInstalledOverrideOwnership {
 
 export interface ApplyModelProfileActivationOptions {
 	persistDefault?: boolean;
+	/** Record this non-durable activation as an explicit session choice, even when it matches the global default. */
+	recordSessionScoped?: boolean;
 	thinkingLevelOverride?: ThinkingLevel;
 	preserveDefaultModelSelection?: boolean;
 	preserveLiveModelSelection?: boolean;
@@ -3409,6 +3411,7 @@ export async function applyPreparedModelProfileActivation(
 		prepared.session.recordActivatedModelProfile?.(prepared.profileName, false);
 		return;
 	}
+	const recordSessionScoped = options.recordSessionScoped ?? true;
 	let activationStage = "model preparation";
 	let runtimePublicationStarted = false;
 	let modelMutationStarted = false;
@@ -3464,7 +3467,7 @@ export async function applyPreparedModelProfileActivation(
 					prepared.profileName,
 					true,
 					undefined,
-					{ kind: "record", profileName: prepared.profileName, sessionScoped: true },
+					{ kind: "record", profileName: prepared.profileName, sessionScoped: recordSessionScoped },
 				);
 				if (prepared.defaultActiveIndex !== undefined) {
 					prepared.session.seedDefaultFallbackResolution?.(
@@ -3574,7 +3577,7 @@ export async function applyPreparedModelProfileActivation(
 			assertProfileSessionIdentity(prepared);
 			options.signal?.throwIfAborted();
 			if (options.isCurrent?.() === false) throw new ModelProfileActivationSupersededError();
-			prepared.session.recordActivatedModelProfile?.(prepared.profileName, true);
+			prepared.session.recordActivatedModelProfile?.(prepared.profileName, recordSessionScoped);
 		}
 	} catch (error) {
 		const activationWasCancelled =

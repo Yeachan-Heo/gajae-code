@@ -6965,6 +6965,21 @@ describe("SDK preference controls", () => {
 		expect(f.session.getActiveModelProfile()).toBeUndefined();
 	});
 
+	it("commits a global model selection beneath a session-scoped profile", async () => {
+		const f = await fixture(true);
+		installProfiles(f, firstDefaultProfile);
+		const selected = await f.controls.selectProfile({ name: firstDefaultProfile.name, scope: "session" });
+		expect(selected).toMatchObject({ scope: "session", durability: "session", applied: true });
+		expect(f.session.isSessionScopedModelProfileSelection()).toBe(true);
+		const result = await f.controls.selectModel({ provider: first.provider, modelId: second.id, scope: "global" });
+		expect(result).toMatchObject({ scope: "global", durability: "persisted", applied: true });
+		expect(await globalConfig(f)).toMatchObject({
+			modelRoles: { default: expect.stringContaining(`fixture/${second.id}`) },
+		});
+		expect(f.settings.getGlobal("modelRoles")?.default).toContain(`fixture/${second.id}`);
+		expect(f.session.model).toMatchObject({ provider: first.provider, id: second.id });
+	});
+
 	it("persists global config atomically and project config without simulating live application", async () => {
 		const f = await fixture(true);
 		const commit = vi.spyOn(f.settings, "commitAtomicBatchWithCurrent");

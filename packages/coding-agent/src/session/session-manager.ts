@@ -26012,7 +26012,7 @@ export class SessionManager {
 				this.#rewriteFileSync(write);
 			} catch (error) {
 				if (!write.handedOff) rollback();
-				throw error;
+				throw this.#recordPersistError(error, write.handedOff);
 			}
 		});
 	}

@@ -630,6 +630,8 @@ async function applyStartupModelProfilesWithPolicy(
 			runtimeBindingsOnly?: boolean;
 			userSelectionRevision?: number;
 			projectSourcedDefault?: boolean;
+			/** A startup default profile is inherited global state, not an explicit session choice. */
+			inheritedGlobalDefault?: boolean;
 		} = {},
 	): Promise<boolean> => {
 		const isCurrent =
@@ -661,6 +663,7 @@ async function applyStartupModelProfilesWithPolicy(
 					},
 					{
 						persistDefault,
+						...(options.inheritedGlobalDefault ? { recordSessionScoped: false } : {}),
 						thinkingLevelOverride: options.thinkingLevelOverride,
 						isCurrent,
 					},
@@ -749,6 +752,7 @@ async function applyStartupModelProfilesWithPolicy(
 					runtimeBindingsOnly: args.session.hasRecoveredDefaultFallbackChain(),
 					userSelectionRevision,
 					projectSourcedDefault: defaultProfileProjectSourced,
+					inheritedGlobalDefault: true,
 				})) && applied;
 		}
 		if (args.parsedArgs.mpreset && (!profileNames || profileNames.has(args.parsedArgs.mpreset))) {

@@ -616,6 +616,7 @@ export class SdkPreferenceControls {
 			try {
 				if (scope === "global") {
 					await this.#session.setDefaultModelSelection(model, undefined, {
+						scope: "global",
 						onBeforeMutation: () => this.#assertIdentity(),
 					});
 				} else {

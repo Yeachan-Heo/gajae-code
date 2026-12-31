@@ -31892,11 +31892,10 @@ export class AgentSession {
 	#sessionProfileState(preset: string, sessionScoped: boolean): SessionModelProfileState {
 		const name = resolveModelProfileName(preset, this.#modelRegistry.getModelProfiles?.() ?? new Map());
 		const definition = this.#modelRegistry.getModelProfile?.(name);
-		const durable = this.#modelProfileNamesMatch(this.settings.get("modelProfile.default"), name);
 		return {
 			version: 1,
 			preset: name,
-			sessionScoped: sessionScoped && !durable,
+			sessionScoped,
 			...(definition ? { presetRoles: snapshotModelProfileRoles(definition) } : {}),
 			roleOverrides: { modelRoles: {}, agentModelOverrides: {} },
 		};
@@ -33350,6 +33349,8 @@ export class AgentSession {
 			recordUsage?: boolean;
 			/** Internal setModel intent; SDK concrete selection deliberately omits this. */
 			selectionIntent?: { selector: string; chain?: readonly string[] };
+			/** Explicit SDK preference scope; global selections must commit durable config. */
+			scope?: "session" | "global";
 			assignments?: ReadonlyMap<GjcModelAssignmentTargetId, string>;
 			/** Internal role cycle: keep role configurations while promoting resumable selection intent. */
 			roleCycle?: { role: string; chain: readonly string[] };
@@ -33441,7 +33442,7 @@ export class AgentSession {
 						throw new Error("Session changed while selecting model");
 					}
 					const sessionScopedPreset = this.#sessionScopedProfileName();
-					if (sessionScopedPreset) {
+					if (sessionScopedPreset && options?.scope !== "global") {
 						const actualOwnership = readDurableModelProfileOwnership(this.settings);
 						if (!util.isDeepStrictEqual(actualOwnership, observedAtRequest))
 							throw new ModelProfileOwnershipConflictError(

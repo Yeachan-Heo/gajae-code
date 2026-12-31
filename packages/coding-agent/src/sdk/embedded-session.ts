@@ -335,9 +335,7 @@ export async function createEmbeddedAgentSession(
 	};
 	try {
 		const authStorage = sessionOptions.authStorage;
-		let embeddedModelSelectors: string[] | undefined;
-		let persistedSessionContext: SessionContext | undefined;
-		// Leave auth construction to the SDK factory when this is the root control owner.
+		// Leave auth construction and registry creation to the SDK factory when this is the root control owner.
 		if (authStorage) {
 			registry = new ModelRegistry(authStorage, path.join(sessionOptions.agentDir, "models.yml"), settings, {
 				agentDir: sessionOptions.agentDir,
@@ -345,36 +343,37 @@ export async function createEmbeddedAgentSession(
 			// Even offline discovery can refresh expired OAuth tokens. Load only static
 			// definitions until createAgentSession has established the credential scope.
 			await registry.refreshStatic();
-			const profile = registry.getModelProfiles().get(settings.get("modelProfile.default") ?? "");
-			const persistedContext = controlOnly ? undefined : manager.buildSessionContext();
-			const legacyProfile = legacyRestorableModelProfile(registry, settings, persistedContext);
-			const persistedProfileState = persistedContext?.sessionModelProfileState;
-			const persistedSelectors = [
-				...(persistedProfileState?.presetRoles?.defaultSelector !== undefined
-					? [persistedProfileState.presetRoles.defaultSelector]
-					: []),
-				...Object.values(persistedProfileState?.presetRoles?.modelRoles ?? {}),
-				...Object.values(persistedProfileState?.presetRoles?.agentModelOverrides ?? {}),
-				...Object.values(persistedProfileState?.roleOverrides.modelRoles ?? {}).filter(
-					(value): value is string | readonly string[] => value !== null,
-				),
-				...Object.values(persistedProfileState?.roleOverrides.agentModelOverrides ?? {}).filter(
-					(value): value is string | readonly string[] => value !== null,
-				),
-				...Object.values(persistedContext?.configuredModelChains ?? {}).flatMap(chain => chain.entries),
-			];
-			// Online discovery belongs to the factory after it has replayed the session's pins.
-			embeddedModelSelectors = controlOnly
-				? []
-				: [
-						...Object.values(profile?.modelMapping ?? {}),
-						...Object.values(legacyProfile?.modelMapping ?? {}),
-						...Object.values(settings.get("modelRoles") ?? {}),
-						...Object.values(settings.get("task.agentModelOverrides") ?? {}),
-						...persistedSelectors,
-					].flatMap(normalizeModelSelectorValue);
-			persistedSessionContext = persistedContext;
 		}
+		const persistedContext = controlOnly ? undefined : manager.buildSessionContext();
+		const persistedProfileState = persistedContext?.sessionModelProfileState;
+		const persistedSelectors = [
+			...(persistedProfileState?.presetRoles?.defaultSelector !== undefined
+				? [persistedProfileState.presetRoles.defaultSelector]
+				: []),
+			...Object.values(persistedProfileState?.presetRoles?.modelRoles ?? {}),
+			...Object.values(persistedProfileState?.presetRoles?.agentModelOverrides ?? {}),
+			...Object.values(persistedProfileState?.roleOverrides.modelRoles ?? {}).filter(
+				(value): value is string | readonly string[] => value !== null,
+			),
+			...Object.values(persistedProfileState?.roleOverrides.agentModelOverrides ?? {}).filter(
+				(value): value is string | readonly string[] => value !== null,
+			),
+			...Object.values(persistedContext?.configuredModelChains ?? {}).flatMap(chain => chain.entries),
+		];
+		const profile = registry?.getModelProfiles().get(settings.get("modelProfile.default") ?? "");
+		const legacyProfile = registry ? legacyRestorableModelProfile(registry, settings, persistedContext) : undefined;
+		// Online discovery belongs to the factory after it has replayed the session's pins. The
+		// factory-owned registry needs the persisting transcript's role selectors too.
+		const embeddedModelSelectors = controlOnly
+			? []
+			: [
+					...Object.values(profile?.modelMapping ?? {}),
+					...Object.values(legacyProfile?.modelMapping ?? {}),
+					...Object.values(settings.get("modelRoles") ?? {}),
+					...Object.values(settings.get("task.agentModelOverrides") ?? {}),
+					...persistedSelectors,
+				].flatMap(normalizeModelSelectorValue);
+		const persistedSessionContext: SessionContext | undefined = persistedContext;
 		const factoryOptions: CreateAgentSessionOptions = {
 			...sessionOptions,
 			...(controlOnly
@@ -406,7 +405,8 @@ export async function createEmbeddedAgentSession(
 					}
 				: {}),
 			settings,
-			...(registry ? { modelRegistry: registry, embeddedModelSelectors } : {}),
+			...(registry ? { modelRegistry: registry } : {}),
+			embeddedModelSelectors,
 			agentRegistry: sessionOptions.agentRegistry ?? new AgentRegistry(),
 			sessionManager: manager,
 		};

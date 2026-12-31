@@ -395,6 +395,51 @@ describe("session-owned model profile state", () => {
 		}
 	});
 
+	it("keeps an explicit session selection of the global preset owned across role edits and resume", async () => {
+		const s = initialState("session-b");
+		s.set("task.agentModelOverrides", { critic: "anthropic/claude-sonnet-4-6" });
+		const a = await cold(s);
+		let aDisposed = false;
+		let s2: Settings | undefined;
+		try {
+			expect(a.getActiveModelProfile()).toBe("session-b");
+			expect(a.getSessionModelProfileState()?.sessionScoped).toBe(false);
+			const controls = createSdkPreferenceControls(a);
+			try {
+				const selected = await controls.selectProfile({ name: "session-b", scope: "session" });
+				expect(selected).toMatchObject({ scope: "session", applied: true });
+			} finally {
+				controls.dispose();
+			}
+			expect(a.getSessionModelProfileState()?.sessionScoped).toBe(true);
+			expect(a.isSessionScopedModelProfileSelection()).toBe(true);
+			const edited = "anthropic/claude-opus-5-6:high";
+			await materializeActiveModelProfileAssignments({
+				session: a,
+				settings: s,
+				assignments: new Map([["executor", edited]]),
+			});
+			expect(a.getAgentModelOverrides().executor).toBe(edited);
+			expect(s.get("task.agentModelOverrides")?.executor).toBe(edited);
+			expect(s.getGlobal("task.agentModelOverrides")).toEqual({ critic: "anthropic/claude-sonnet-4-6" });
+			const file = await saveFile(a);
+			await a.dispose();
+			aDisposed = true;
+			s2 = initialState("session-a");
+			const b = await cold(s2, file);
+			try {
+				expect(b.getActiveModelProfile()).toBe("session-b");
+				expect(b.getAgentModelOverrides().executor).toBe(edited);
+			} finally {
+				await b.dispose();
+			}
+		} finally {
+			if (!aDisposed) await a.dispose();
+			if (s2) await s2.close();
+			await s.close();
+		}
+	});
+
 	it("restores global role settings set by hand without a preset", async () => {
 		const s = initialState();
 		s.set("modelRoles", { default: "anthropic/claude-sonnet-4-5" });

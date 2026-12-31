@@ -1281,10 +1281,12 @@ describe("#7824 configuration reload that changes the active profile in a root T
 			thinkingLevel: ThinkingLevel.Off,
 		});
 
-		expect(f.session.getActiveModelProfile()).toBeUndefined();
+		expect(f.session.getActiveModelProfile()).toBe(profileName);
 		expect(f.settings.getGlobal("modelProfile.default")).toBeUndefined();
-		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: `${initialSelector}:off` });
-		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: fallbackSelector });
+		expect(f.settings.getGlobal("modelRoles")).toEqual({ default: initialSelector });
+		expect(f.settings.getGlobal("task.agentModelOverrides")).toEqual({ executor: initialSelector });
+		expect(f.settings.get("modelRoles").default).toBe(`${initialSelector}:off`);
+		expect(f.settings.get("task.agentModelOverrides").executor).toBe(fallbackSelector);
 	});
 });
 
