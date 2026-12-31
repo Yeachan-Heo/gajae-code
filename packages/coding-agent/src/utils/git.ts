@@ -1779,7 +1779,8 @@ export const stash = {
 		try {
 			currentStash = await ref.resolve(cwd, "refs/stash");
 		} catch (err) {
-			if (!pushFailure) throw err;
+			// The push may already have moved user changes out of the working tree.
+			// Keep list evidence and return recovery coordinates instead of throwing.
 			resolveFailure = err instanceof Error ? err.message : String(err);
 			currentStash = null;
 		}
@@ -1798,11 +1799,18 @@ export const stash = {
 				}
 				return { oid: owned.oid, marker, message: stashMessage };
 			}
-			// Proven no-op: the list succeeded without a new marker and the stash ref did not move.
-			if (!pushFailure && currentStash === previousStash) return false;
+			// Proven no-op only when every post-effect observation succeeded: the list
+			// had no new marker and the stash ref did not move.
+			if (!pushFailure && !resolveFailure && currentStash === previousStash) return false;
 		}
+		let subjectFailure: string | undefined;
 		if (currentStash && currentStash !== previousStash) {
-			const subject = await stashSubject(cwd, currentStash);
+			let subject: string | undefined;
+			try {
+				subject = await stashSubject(cwd, currentStash);
+			} catch (err) {
+				subjectFailure = err instanceof Error ? err.message : String(err);
+			}
 			if (subject?.includes(marker)) {
 				if (pushFailure) {
 					return {
@@ -1815,15 +1823,20 @@ export const stash = {
 				return { oid: currentStash, marker, message: stashMessage };
 			}
 		}
-		const evidenceReason = listFailure
-			? `stash list failed: ${listFailure}`
-			: resolveFailure
-				? `refs/stash lookup failed: ${resolveFailure}`
+		const observationFailures = [
+			listFailure ? `stash list failed: ${listFailure}` : undefined,
+			resolveFailure ? `refs/stash lookup failed: ${resolveFailure}` : undefined,
+			subjectFailure ? `stash subject lookup failed: ${subjectFailure}` : undefined,
+		].filter((failure): failure is string => Boolean(failure));
+		const evidenceReason =
+			observationFailures.length > 0
+				? observationFailures.join("; ")
 				: `could not match ownership marker in stash evidence (refs/stash ${currentStash ?? "absent"} vs previous ${previousStash ?? "absent"})`;
 		return {
 			marker,
 			message: stashMessage,
 			reason: pushFailure ? `stash push failed: ${pushFailure}; ${evidenceReason}` : evidenceReason,
+			...(subjectFailure && currentStash && currentStash !== previousStash ? { oid: currentStash } : {}),
 		};
 	},
 	/** Pop the most recent stash entry, optionally restoring its staged state. */

@@ -359,6 +359,11 @@ describe("worktree isolation helpers", () => {
 		expect(ourEntries).toHaveLength(1);
 		const ourOid = ourEntries[0]!.split(" ")[0]!;
 		expect(result.stashPreserved?.oid).toBe(ourOid);
+		expect(result.stashRestore).toEqual({
+			applied: false,
+			dropped: false,
+			preserved: { oid: ourOid, message: result.stashPreserved!.message },
+		});
 		expect(await fs.readFile(path.join(repo, "merged.txt"), "utf8")).toContain("<<<<<<<");
 		expect(await fs.readFile(path.join(repo, "first.txt"), "utf8")).toBe("applied\n");
 		expect(await fs.readdir(repo)).not.toContain("second.txt");
@@ -467,7 +472,11 @@ describe("worktree isolation helpers", () => {
 
 		const result = await mergeTaskBranches(repo, [{ branchName: taskBranch, taskId: "task-1" }]);
 
-		expect(result).toEqual({ failed: [], merged: [taskBranch] });
+		expect(result).toEqual({
+			failed: [],
+			merged: [taskBranch],
+			stashRestore: { applied: true, dropped: true },
+		});
 		expect(await fs.readFile(path.join(repo, "merged.txt"), "utf8")).toBe("task branch change\n");
 		expect(await runGit(repo, ["status", "--porcelain=v1"])).toBe("M  staged.txt");
 		expect(await runGit(repo, ["diff", "--cached", "--", "staged.txt"])).toContain("+local staged change");
@@ -1203,6 +1212,39 @@ describe("worktree isolation helpers", () => {
 		expect(await fs.readFile(path.join(repo, "merged.txt"), "utf8")).toBe("base version\n");
 	});
 
+	it("dispatch evidence: keeps list-proven stash recovery when refs/stash lookup throws after push", async () => {
+		const { baseBranch, repo } = await createGitRepo();
+		const taskBranch = "task/list-proven-stash";
+		await runGit(repo, ["checkout", "-b", taskBranch]);
+		await fs.writeFile(path.join(repo, "task.txt"), "applied\n");
+		await runGit(repo, ["add", "task.txt"]);
+		await runGit(repo, ["commit", "-m", "task change"]);
+		await runGit(repo, ["checkout", baseBranch]);
+		await fs.writeFile(path.join(repo, "merged.txt"), "local change\n");
+
+		const realResolve = gitUtils.ref.resolve.bind(gitUtils.ref);
+		let stashLookups = 0;
+		vi.spyOn(gitUtils.ref, "resolve").mockImplementation(async (cwd, refName, signal) => {
+			if (refName === "refs/stash") {
+				stashLookups += 1;
+				if (stashLookups === 2) throw new Error("refs/stash lookup failed after push");
+			}
+			return realResolve(cwd, refName, signal);
+		});
+
+		const result = await mergeTaskBranches(repo, [{ branchName: taskBranch, taskId: "list-proven" }]);
+
+		expect(stashLookups).toBe(2);
+		expect(result.merged).toEqual([taskBranch]);
+		expect(result.failed).toEqual([]);
+		expect(result.stashUnverified).toBeUndefined();
+		expect(result.restoreConflict).toBeUndefined();
+		expect(result.stashRestore).toEqual({ applied: true, dropped: true });
+		expect(await fs.readFile(path.join(repo, "task.txt"), "utf8")).toBe("applied\n");
+		expect(await fs.readFile(path.join(repo, "merged.txt"), "utf8")).toBe("local change\n");
+		expect(await runGit(repo, ["stash", "list"])).toBe("");
+	});
+
 	it("settlement proof: preserves the applied first commit and stash restore conflict when ownership is lost", async () => {
 		const { baseBranch, repo } = await createGitRepo();
 		await runGit(repo, ["checkout", "-b", "task/first"]);
@@ -1241,6 +1283,11 @@ describe("worktree isolation helpers", () => {
 		expect(ourEntries).toHaveLength(1);
 		const ourOid = ourEntries[0]!.split(" ")[0]!;
 		expect(result.stashPreserved?.oid).toBe(ourOid);
+		expect(result.stashRestore).toEqual({
+			applied: false,
+			dropped: false,
+			preserved: { oid: ourOid, message: result.stashPreserved!.message },
+		});
 		expect(await fs.readFile(path.join(repo, "merged.txt"), "utf8")).toContain("<<<<<<<");
 		expect(await fs.readFile(path.join(repo, "first.txt"), "utf8")).toBe("applied\n");
 		expect(await fs.readdir(repo)).not.toContain("second.txt");

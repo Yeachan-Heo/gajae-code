@@ -334,6 +334,83 @@ export function subagentRunOutcomeFromSingleResult(
 	}
 	return finalText;
 }
+
+interface TaskSafeEffectReceipt {
+	appliedBranches: string[];
+	failedBranches: string[];
+	patchesApplied?: boolean;
+	hadPatchChanges?: boolean;
+	nestedApplied?: boolean;
+	stashRestore?: {
+		applied: boolean;
+		dropped: boolean;
+		failed: boolean;
+		preserved?: { oid: string; message: string };
+	};
+	stashUnverified?: { marker: string; oid?: string };
+	remainingBranches?: string[];
+}
+
+function isOwnershipLossError(error: unknown): boolean {
+	const message = error instanceof Error ? error.message : String(error);
+	return message === "Tool session owner changed";
+}
+
+/**
+ * Build a bounded error receipt for ownership loss after side effects.
+ * It deliberately carries only apply/restore outcomes and recovery coordinates;
+ * task outputs and artifact URLs remain private.
+ */
+function formatOwnershipLossReceipt(error: unknown, receipt: TaskSafeEffectReceipt): string | undefined {
+	if (!isOwnershipLossError(error)) return undefined;
+	const lines: string[] = [];
+	if (receipt.appliedBranches.length > 0) {
+		lines.push(`Merged: ${receipt.appliedBranches.join(", ")}.`);
+	}
+	if (receipt.failedBranches.length > 0) {
+		lines.push(`Failed: ${receipt.failedBranches.join(", ")}.`);
+	}
+	if (receipt.patchesApplied !== undefined) {
+		if (!receipt.patchesApplied) {
+			lines.push("Patches were not applied.");
+		} else {
+			lines.push(receipt.hadPatchChanges === false ? "Applied patches: no changes." : "Applied patches: yes.");
+		}
+	}
+	if (receipt.nestedApplied !== undefined) {
+		lines.push(
+			receipt.nestedApplied ? "Nested repository patches applied." : "Nested repository patches were not applied.",
+		);
+	}
+	if (receipt.stashUnverified) {
+		const oid = receipt.stashUnverified.oid ? `; stash OID: ${receipt.stashUnverified.oid}` : "";
+		lines.push(
+			`Stash push unverified; no branches were cherry-picked. Recovery marker: ${receipt.stashUnverified.marker}${oid}.`,
+		);
+	}
+	if (receipt.remainingBranches && receipt.remainingBranches.length > 0) {
+		lines.push(`Remaining task branches: ${receipt.remainingBranches.join(", ")}.`);
+	}
+	if (receipt.stashRestore) {
+		if (receipt.stashRestore.failed) {
+			lines.push("Stash restore conflict: stash restore failed; entry preserved.");
+		} else {
+			lines.push(
+				receipt.stashRestore.dropped
+					? "Stash restore: applied and dropped."
+					: "Stash restore: applied; entry preserved.",
+			);
+		}
+		if (receipt.stashRestore.preserved) {
+			lines.push(
+				`Stash entry preserved: ${receipt.stashRestore.preserved.oid} (${receipt.stashRestore.preserved.message}).`,
+			);
+		}
+	}
+	if (lines.length === 0) return undefined;
+	return `Tool session owner changed\nSafe error receipt: ${lines.join(" ")}`;
+}
+
 function rememberPortableTaskOutput(
 	job: AsyncJob | undefined,
 	receipts: readonly TaskResultReceipt[] | undefined,
@@ -2307,6 +2384,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			});
 		};
 
+		const safeEffectReceipt: TaskSafeEffectReceipt = { appliedBranches: [], failedBranches: [] };
 		let successResult: AgentToolResult<TaskToolDetails>;
 		try {
 			// Check self-recursion prevention
@@ -3125,6 +3203,43 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 							throwIfAborted(signal);
 							const mergeResult = await mergeTaskBranches(repoRoot, branchEntries, this.#assertOwner, signal);
 							const restoreConflict = mergeResult.restoreConflict;
+							safeEffectReceipt.appliedBranches = [...mergeResult.merged];
+							safeEffectReceipt.failedBranches = [...mergeResult.failed];
+							if (mergeResult.stashUnverified) {
+								safeEffectReceipt.stashUnverified = {
+									marker: mergeResult.stashUnverified.marker,
+									...(mergeResult.stashUnverified.oid ? { oid: mergeResult.stashUnverified.oid } : {}),
+								};
+							}
+							if (mergeResult.stashRestore) {
+								safeEffectReceipt.stashRestore = {
+									applied: mergeResult.stashRestore.applied,
+									dropped: mergeResult.stashRestore.dropped,
+									failed: Boolean(restoreConflict || !mergeResult.stashRestore.applied),
+									...(mergeResult.stashRestore.preserved
+										? {
+												preserved: {
+													oid: mergeResult.stashRestore.preserved.oid,
+													message: mergeResult.stashRestore.preserved.message,
+												},
+											}
+										: {}),
+								};
+							} else if (restoreConflict || mergeResult.stashPreserved) {
+								safeEffectReceipt.stashRestore = {
+									applied: Boolean(!restoreConflict && mergeResult.stashPreserved),
+									dropped: false,
+									failed: Boolean(restoreConflict),
+									...(mergeResult.stashPreserved
+										? {
+												preserved: {
+													oid: mergeResult.stashPreserved.oid,
+													message: mergeResult.stashPreserved.message,
+												},
+											}
+										: {}),
+								};
+							}
 							const preservedPart =
 								mergeResult.stashPreserved && !restoreConflict
 									? `\n\nStash entry preserved: ${mergeResult.stashPreserved.oid} (${mergeResult.stashPreserved.message}). Another stash entry owns the shared stack top; remove this entry manually only after verifying the restored changes.`
@@ -3229,6 +3344,12 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 							}
 							const remaining = cleanup?.preserved ?? [];
 							if (remaining.length > 0) {
+								safeEffectReceipt.remainingBranches = [
+									...new Set([
+										...(safeEffectReceipt.remainingBranches ?? []),
+										...remaining.map(entry => entry.branchName),
+									]),
+								];
 								const refs = remaining.map(entry => `${entry.branchName} (${entry.reason})`).join(", ");
 								mergeSummary += `\n\n<system-notification>Applied task branches remain in the repository because cleanup did not remove them: ${refs}.</system-notification>`;
 							} else if (cleanupError) {
@@ -3281,11 +3402,15 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 												signal,
 											});
 											hadAnyChanges = true;
+											safeEffectReceipt.patchesApplied = true;
+											safeEffectReceipt.hadPatchChanges = true;
 										} catch {
 											this.#assertOwner();
 											throwIfAborted(signal);
 											changesApplied = false;
 											hadAnyChanges = false;
+											safeEffectReceipt.patchesApplied = false;
+											safeEffectReceipt.hadPatchChanges = false;
 										}
 									}
 								}
@@ -3295,6 +3420,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						if (changesApplied && rootPatchTexts.length > 0 && baseline) {
 							changesApplied = await verifyRootPatchesApplied(repoRoot, baseline, rootPatchTexts);
 						}
+						safeEffectReceipt.patchesApplied = changesApplied;
+						safeEffectReceipt.hadPatchChanges = hadAnyChanges;
 
 						for (const result of results) {
 							const patchBytes = result.patchPath ? isolatedPatchBytes.get(result.patchPath) : undefined;
@@ -3394,6 +3521,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						if (!baseline || !(await verifyNestedPatchesApplied(repoRoot, baseline, allNestedPatches))) {
 							throw new Error("Nested repository persistence proof failed");
 						}
+						safeEffectReceipt.nestedApplied = true;
 						for (const result of results) {
 							const rootApplied =
 								mergeMode !== "branch"
@@ -3416,6 +3544,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						}
 					} catch {
 						changesApplied = false;
+						safeEffectReceipt.nestedApplied = false;
 						for (const result of results) {
 							if (result.nestedPatches?.length) setRecoveryAvailable(result);
 						}
@@ -3485,8 +3614,12 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				details,
 			};
 		} catch (err) {
+			const ownershipReceipt = formatOwnershipLossReceipt(err, safeEffectReceipt);
+			const failureText = ownershipReceipt
+				? `Task execution failed: ${ownershipReceipt}`
+				: `Task execution failed: ${err}`;
 			return {
-				content: [{ type: "text", text: `Task execution failed: ${err}` }],
+				content: [{ type: "text", text: failureText }],
 				details: {
 					projectAgentsDir,
 					results: [],
@@ -3494,7 +3627,13 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				},
 			};
 		}
-		this.#assertOwner();
+		try {
+			this.#assertOwner();
+		} catch (err) {
+			const ownershipReceipt = formatOwnershipLossReceipt(err, safeEffectReceipt);
+			if (ownershipReceipt) throw new ToolError(ownershipReceipt);
+			throw err;
+		}
 		return successResult;
 	}
 }

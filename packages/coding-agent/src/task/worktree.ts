@@ -7,7 +7,7 @@ import type * as natives from "@gajae-code/natives";
 
 import { getWorktreeDir, getWorktreesDir, hashPath, logger, Snowflake } from "@gajae-code/utils";
 import { throwIfAborted } from "../tools/tool-errors";
-import type { StashEntry, StashUnverified } from "../utils/git";
+import type { StashEntry, StashRestoreResult, StashUnverified } from "../utils/git";
 import * as git from "../utils/git";
 import { allocateDisjointIsolationDir, assertIsolationTeardownTarget, removeIsolationDirectory } from "./isolation-dir";
 
@@ -597,6 +597,8 @@ export interface MergeBranchResult {
 	stashPreserved?: { oid: string; message: string };
 	/** Failure restoring this call's stashed changes; reported even beside another conflict. */
 	restoreConflict?: string;
+	/** Actual restore result for this call's stash entry, when one was created. */
+	stashRestore?: StashRestoreResult;
 	/** Stash push could not be proven or exited abnormally; no cherry-pick ran and this identifies the entry. */
 	stashUnverified?: StashUnverified;
 }
@@ -647,6 +649,7 @@ export async function mergeTaskBranches(
 	let conflictResult: MergeBranchResult | undefined;
 	let stashPreserved: { oid: string; message: string } | undefined;
 	let restoreConflict: string | undefined;
+	let stashRestore: StashRestoreResult | undefined;
 
 	try {
 		for (const { branchName, commitSha } of branches) {
@@ -701,6 +704,7 @@ export async function mergeTaskBranches(
 		if (stashEntry) {
 			try {
 				const restored = await git.stash.restoreOwned(repoRoot, stashEntry, { index: true });
+				stashRestore = restored;
 				if (restored.preserved) {
 					stashPreserved = restored.preserved;
 					logger.warn("Preserved task stash after merge; exclusive stack ownership not proven", {
@@ -721,6 +725,11 @@ export async function mergeTaskBranches(
 							: String(err);
 				restoreConflict = `stash restore: cherry-picked changes conflict with uncommitted edits (${detail}). Run \`git stash apply --index ${stashEntry.oid}\` and resolve manually.`;
 				stashPreserved = { oid: stashEntry.oid, message: stashEntry.message };
+				stashRestore = {
+					applied: false,
+					dropped: false,
+					preserved: { oid: stashEntry.oid, message: stashEntry.message },
+				};
 				logger.warn("Failed to restore stashed changes after task merge; stash entry preserved", {
 					error: detail,
 					stashOid: stashEntry?.oid,
@@ -737,6 +746,7 @@ export async function mergeTaskBranches(
 	const result: MergeBranchResult = conflictResult ?? { merged, failed };
 	if (restoreConflict) result.restoreConflict = restoreConflict;
 	if (stashPreserved) result.stashPreserved = stashPreserved;
+	if (stashRestore) result.stashRestore = stashRestore;
 	return result;
 }
 

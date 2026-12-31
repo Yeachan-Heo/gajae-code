@@ -899,11 +899,104 @@ describe("isolated task persistence recovery", () => {
 			const resultText = await running;
 
 			expect(resultText).toContain("Tool session owner changed");
+			expect(resultText).toContain("Safe error receipt:");
+			if (barrier === "cherry-pick") {
+				expect(resultText).toMatch(/Merged: gjc\/task\/(?:0-EffectOne|1-EffectTwo)\./);
+				expect(resultText).not.toContain("Failed:");
+			} else {
+				expect(resultText).toMatch(/Failed: gjc\/task\/(?:0-EffectOne|1-EffectTwo)\./);
+				expect(resultText).not.toContain("Merged:");
+			}
+			expect(resultText).toContain("Stash restore: applied and dropped.");
+			expect(resultText).not.toContain("local://");
 			expect(stashPush).toHaveBeenCalledTimes(1);
 			expect(stashPush).toHaveBeenCalledWith("/repo", "gjc-task-merge", expect.any(Object));
 			expect(restore).toHaveBeenCalledTimes(1);
 			expect(restore).toHaveBeenCalledWith("/repo", owned, { index: true });
 			expect(cherryPick).toHaveBeenCalledTimes(barrier === "stash" ? 0 : 1);
+		} finally {
+			release.resolve();
+			owner.releaseArtifactManager(storeB);
+			await owner.close();
+		}
+	});
+
+	it("dispatch evidence: preserves partial branch apply and stash recovery coordinates after owner loss without exposing output or URLs", async () => {
+		mockIsolation();
+		using rootA = TempDir.createSync("gjc-dispatch-receipt-a-");
+		using rootB = TempDir.createSync("gjc-dispatch-receipt-b-");
+		using agentRoot = TempDir.createSync("gjc-dispatch-receipt-agent-");
+		const owner = SessionManager.inMemory("/repo");
+		const storeA = new ArtifactManager(rootA.path());
+		const storeB = new ArtifactManager(rootB.path());
+		owner.adoptArtifactManager(storeA);
+		let artifactsDir = rootA.path();
+		const session = createOwnedSession(owner, () => artifactsDir, agentRoot.path(), "branch");
+		const replaceStore = () => {
+			artifactsDir = rootB.path();
+			owner.adoptArtifactManager(storeB);
+		};
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const outputSentinel = "SECRET_CHILD_OUTPUT_NEVER_IN_DISPATCH_RECEIPT";
+		const stderrSentinel = "SECRET_CHILD_STDERR_NEVER_IN_DISPATCH_RECEIPT";
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => ({
+			...makeResult(options.id, 0),
+			output: `${outputSentinel}:${options.id}`,
+			stderr: stderrSentinel,
+		}));
+		vi.spyOn(worktreeModule, "commitToBranch").mockImplementation(async (_dir, _baseline, taskId) => ({
+			branchName: `gjc/task/${taskId}`,
+			nestedPatches: [],
+		}));
+		vi.spyOn(worktreeModule, "captureDeltaPatch").mockResolvedValue({ rootPatch: "root patch", nestedPatches: [] });
+		vi.spyOn(worktreeModule, "cleanupTaskBranches").mockResolvedValue({ removed: [], preserved: [] });
+		const owned = {
+			oid: "a".repeat(40),
+			marker: "gjc-stash-owner:dispatch-marker",
+			message: "gjc-task-merge gjc-stash-owner:dispatch-marker",
+		};
+		const stashPush = vi.spyOn(git.stash, "push").mockResolvedValue(owned);
+		const restore = vi
+			.spyOn(git.stash, "restoreOwned")
+			.mockRejectedValue(new Error("local uncommitted changes conflict with restored stash"));
+		let cherryPickCalls = 0;
+		const abort = git.cherryPick.abort;
+		const cherryPick = vi.spyOn(git, "cherryPick").mockImplementation(
+			Object.assign(
+				async () => {
+					cherryPickCalls += 1;
+					if (cherryPickCalls === 1) {
+						entered.resolve();
+						await release.promise;
+					}
+				},
+				{ abort },
+			),
+		);
+		try {
+			const tool = await TaskTool.create(session);
+			const running = runTask(tool, [task("EffectOne"), task("EffectTwo")]);
+			await entered.promise;
+			replaceStore();
+			release.resolve();
+			const resultText = await running;
+
+			expect(resultText).toContain("Tool session owner changed");
+			expect(resultText).toContain("Safe error receipt:");
+			expect(resultText).toMatch(/Merged: gjc\/task\/(?:0-EffectOne|1-EffectTwo)\./);
+			expect(resultText).not.toContain("Failed:");
+			expect(resultText).toContain("Stash restore conflict:");
+			expect(resultText).toContain(`Stash entry preserved: ${owned.oid} (${owned.message}).`);
+			expect(resultText).not.toContain(outputSentinel);
+			expect(resultText).not.toContain(stderrSentinel);
+			expect(resultText).not.toContain("agent://");
+			expect(resultText).not.toContain("local://");
+			expect(resultText).not.toContain("artifact://");
+			expect(stashPush).toHaveBeenCalledTimes(1);
+			expect(restore).toHaveBeenCalledTimes(1);
+			expect(restore).toHaveBeenCalledWith("/repo", owned, { index: true });
+			expect(cherryPick).toHaveBeenCalledTimes(1);
 		} finally {
 			release.resolve();
 			owner.releaseArtifactManager(storeB);
