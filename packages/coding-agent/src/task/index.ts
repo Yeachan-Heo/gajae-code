@@ -341,7 +341,7 @@ interface TaskSafeEffectReceipt {
 	failedBranches: string[];
 	publishedBranches?: Array<{ branchName: string; commitSha?: string; reason?: string }>;
 	rootPatches?: {
-		outcome: "applied" | "not_applied" | "applied_unverified";
+		outcome: "applied" | "not_applied" | "applied_unverified" | "apply_uncertain";
 		hadChanges?: boolean;
 	};
 	nestedPatches?: {
@@ -352,10 +352,22 @@ interface TaskSafeEffectReceipt {
 		applied: boolean;
 		dropped: boolean;
 		failed: boolean;
-		cleanupFailure?: string;
+		cleanupUnconfirmed?: boolean;
 		preserved?: { oid: string; message: string };
 	};
 	stashUnverified?: { marker: string; oid?: string };
+}
+
+const SAFE_BRANCH_CLEANUP_REASONS: ReadonlySet<string> = new Set([
+	"commit ownership was not recorded",
+	"branch ref moved or is checked out",
+	"Operation aborted",
+	"Tool session owner changed",
+	"branch ref cleanup failed",
+]);
+
+function safeBranchCleanupReason(reason: string): string {
+	return SAFE_BRANCH_CLEANUP_REASONS.has(reason) ? reason : "branch ref cleanup failed";
 }
 
 function isOwnershipLossError(error: unknown): boolean {
@@ -390,6 +402,11 @@ function formatOwnershipLossReceipt(error: unknown, receipt: TaskSafeEffectRecei
 			case "applied_unverified":
 				lines.push("Patches were applied but verification failed; changes may remain in the owner worktree.");
 				break;
+			case "apply_uncertain":
+				lines.push(
+					"Patch application did not finish cleanly; changes may remain in the owner worktree. Inspect the worktree before retrying.",
+				);
+				break;
 		}
 	}
 	if (receipt.nestedPatches) {
@@ -423,7 +440,9 @@ function formatOwnershipLossReceipt(error: unknown, receipt: TaskSafeEffectRecei
 	if (receipt.publishedBranches && receipt.publishedBranches.length > 0) {
 		const branches = receipt.publishedBranches.map(entry => {
 			const ref = `refs/heads/${entry.branchName}`;
-			const detail = [entry.commitSha, entry.reason].filter(Boolean).join("; ");
+			const detail = [entry.commitSha, entry.reason ? safeBranchCleanupReason(entry.reason) : undefined]
+				.filter(Boolean)
+				.join("; ");
 			return detail ? `${ref} (${detail})` : ref;
 		});
 		lines.push(`Remaining task branches: ${branches.join(", ")}.`);
@@ -435,16 +454,14 @@ function formatOwnershipLossReceipt(error: unknown, receipt: TaskSafeEffectRecei
 			);
 		} else if (receipt.stashRestore.dropped) {
 			lines.push("Stash restore: applied and dropped.");
-		} else if (receipt.stashRestore.cleanupFailure) {
-			lines.push(
-				`Stash restore: applied; cleanup not confirmed (${receipt.stashRestore.cleanupFailure}). Do not re-apply the stash.`,
-			);
+		} else if (receipt.stashRestore.cleanupUnconfirmed) {
+			lines.push("Stash restore: applied; cleanup not confirmed. Do not re-apply the stash.");
 		} else {
 			lines.push("Stash restore: applied; entry preserved.");
 		}
 		if (receipt.stashRestore.preserved) {
 			lines.push(
-				`Stash entry preserved: ${receipt.stashRestore.preserved.oid} (${receipt.stashRestore.preserved.message}).`,
+				`Stash entry preserved: ${receipt.stashRestore.preserved.oid} (${receipt.stashRestore.preserved.message}). Verify this exact OID in the stash list before removing it.`,
 			);
 		}
 	}
@@ -3216,6 +3233,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			let changesApplied: boolean | null = null;
 			let hadAnyChanges = false;
 			let rootPatchPhysicalApplied = false;
+			let rootPatchApplyUncertain = false;
 			let rootPatchTexts: string[] = [];
 			let mergedBranchesForNestedPatches: Set<string> | null = null;
 			let mergedBranchesForPersistence: Set<string> | null = null;
@@ -3271,9 +3289,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 									applied: mergeResult.stashRestore.applied,
 									dropped: mergeResult.stashRestore.dropped,
 									failed: Boolean(restoreConflict || !mergeResult.stashRestore.applied),
-									...(mergeResult.stashRestore.cleanupFailure
-										? { cleanupFailure: mergeResult.stashRestore.cleanupFailure }
-										: {}),
+									...(mergeResult.stashRestore.cleanupFailure ? { cleanupUnconfirmed: true } : {}),
 									...(mergeResult.stashRestore.preserved
 										? {
 												preserved: {
@@ -3302,8 +3318,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 							const preservedPart =
 								mergeResult.stashPreserved && !restoreConflict
 									? stashCleanupFailure
-										? `\n\nStash entry preserved: ${mergeResult.stashPreserved.oid} (${mergeResult.stashPreserved.message}). The stash was already applied, but cleanup was not confirmed: ${stashCleanupFailure}. Do not re-apply this entry; remove it manually only after verifying the restored changes.`
-										: `\n\nStash entry preserved: ${mergeResult.stashPreserved.oid} (${mergeResult.stashPreserved.message}). Another stash entry owns the shared stack top; remove this entry manually only after verifying the restored changes.`
+										? `\n\nStash entry preserved: ${mergeResult.stashPreserved.oid} (${mergeResult.stashPreserved.message}). The stash was already applied, but cleanup was not confirmed: ${stashCleanupFailure}. Do not re-apply this entry; verify this exact OID in the stash list and remove it manually only after verifying the restored changes.`
+										: `\n\nStash entry preserved: ${mergeResult.stashPreserved.oid} (${mergeResult.stashPreserved.message}). Verify this exact OID in the stash list; remove it manually only after verifying the restored changes.`
 									: "";
 							const mergedBranchNames = new Set(
 								mergeResult.merged.filter(branchName => !mergeResult.failed.includes(branchName)),
@@ -3417,18 +3433,21 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 								safeEffectReceipt.publishedBranches = [
 									...published.map(entry => {
 										const reason = reasons.get(entry.branchName);
-										return reason ? { ...entry, reason } : entry;
+										return reason ? { ...entry, reason: safeBranchCleanupReason(reason) } : entry;
 									}),
 									...remaining
 										.filter(entry => !tracked.has(entry.branchName))
-										.map(entry => ({ branchName: entry.branchName, reason: entry.reason })),
+										.map(entry => ({
+											branchName: entry.branchName,
+											reason: safeBranchCleanupReason(entry.reason),
+										})),
 								];
 								const refs = remaining.map(entry => `${entry.branchName} (${entry.reason})`).join(", ");
 								mergeSummary += `\n\n<system-notification>Applied task branches remain in the repository because cleanup did not remove them: ${refs}.</system-notification>`;
 							} else if (cleanupError) {
 								if (safeEffectReceipt.publishedBranches?.length) {
 									safeEffectReceipt.publishedBranches = safeEffectReceipt.publishedBranches.map(entry =>
-										entry.reason ? entry : { ...entry, reason: `cleanup failed: ${cleanupError}` },
+										entry.reason ? entry : { ...entry, reason: "branch ref cleanup failed" },
 									);
 								}
 								mergeSummary += `\n\n<system-notification>Applied task branches were persisted but temporary branch cleanup failed: ${cleanupError}. Remaining temporary branch refs may require manual removal.</system-notification>`;
@@ -3477,10 +3496,14 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 									if (changesApplied) {
 										this.#assertOwner();
 										throwIfAborted(signal);
+										let rootPatchEffectStarted = false;
 										try {
 											await git.patch.applyText(repoRoot, combinedPatch, {
 												assertOwner: this.#assertOwner,
 												signal,
+												onEffectStart: () => {
+													rootPatchEffectStarted = true;
+												},
 											});
 											rootPatchPhysicalApplied = true;
 											hadAnyChanges = true;
@@ -3488,11 +3511,16 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 											// later ownership loss occurs before verification completes.
 											safeEffectReceipt.rootPatches = { outcome: "applied_unverified", hadChanges: true };
 										} catch {
-											this.#assertOwner();
-											throwIfAborted(signal);
 											changesApplied = false;
 											hadAnyChanges = false;
-											safeEffectReceipt.rootPatches = { outcome: "not_applied" };
+											if (rootPatchEffectStarted) {
+												rootPatchApplyUncertain = true;
+												safeEffectReceipt.rootPatches = { outcome: "apply_uncertain" };
+											} else {
+												safeEffectReceipt.rootPatches = { outcome: "not_applied" };
+											}
+											this.#assertOwner();
+											throwIfAborted(signal);
 										}
 									} else {
 										safeEffectReceipt.rootPatches = { outcome: "not_applied" };
@@ -3508,9 +3536,11 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 							? changesApplied
 								? { outcome: "applied", hadChanges: hadAnyChanges }
 								: { outcome: "applied_unverified", hadChanges: hadAnyChanges }
-							: changesApplied
-								? { outcome: "applied", hadChanges: hadAnyChanges }
-								: { outcome: "not_applied" };
+							: rootPatchApplyUncertain
+								? { outcome: "apply_uncertain" }
+								: changesApplied
+									? { outcome: "applied", hadChanges: hadAnyChanges }
+									: { outcome: "not_applied" };
 
 						for (const result of results) {
 							const patchBytes = result.patchPath ? isolatedPatchBytes.get(result.patchPath) : undefined;
@@ -3555,7 +3585,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						} else {
 							const notification = rootPatchPhysicalApplied
 								? "<system-notification>Patches were applied but verification failed; check the owner worktree before retrying. Affected tasks remain recovery-only.</system-notification>"
-								: "<system-notification>Patches were not applied and must be handled manually.</system-notification>";
+								: rootPatchApplyUncertain
+									? "<system-notification>Patch application did not finish cleanly; changes may remain in the owner worktree. Inspect the worktree before retrying. Affected tasks remain recovery-only.</system-notification>"
+									: "<system-notification>Patches were not applied and must be handled manually.</system-notification>";
 							const patchList =
 								patchPaths.length > 0
 									? `\n\nPatch artifacts: ${patchPaths.length} preserved for internal merge recovery.`

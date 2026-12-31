@@ -98,6 +98,8 @@ export interface PatchOptions {
 	readonly signal?: AbortSignal;
 	/** Revalidated immediately before the Git effect, after staging awaits. */
 	readonly assertOwner?: () => void;
+	/** Called after admission succeeds, immediately before Git starts the write. */
+	readonly onEffectStart?: () => void;
 }
 
 export interface StashPushOptions {
@@ -1673,6 +1675,7 @@ export const patch = {
 		throwIfAborted(options.signal);
 		// Admission ends before Git starts. Once accepted, the write runs to
 		// completion so cancellation cannot kill it with partial changes left.
+		options.onEffectStart?.();
 		await runEffect(cwd, buildApplyArgs(patchPath, options), { env: options.env });
 	},
 
@@ -1902,7 +1905,8 @@ export const stash = {
 			cleanupFailure = `stash cleanup failed after apply: ${err instanceof Error ? err.message : String(err)}`;
 		}
 		if (!cleanupFailure) {
-			// Another entry owns the shared stack top; keep the exact entry untouched.
+			// Cleanup was not proven because more than one stash entry exists; keep
+			// this exact entry untouched for OID-based manual verification.
 			return {
 				applied: true,
 				dropped: false,

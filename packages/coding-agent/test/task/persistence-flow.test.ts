@@ -1206,6 +1206,58 @@ describe("isolated task persistence recovery", () => {
 		}
 	});
 
+	it.each([
+		"preserved_reason",
+		"cleanup_throws",
+	] as const)("phase proof: strips raw branch cleanup diagnostics from the ownership-loss receipt (%s)", async mode => {
+		mockIsolation();
+		using rootA = TempDir.createSync("gjc-branch-reason-sanitize-a-");
+		using rootB = TempDir.createSync("gjc-branch-reason-sanitize-b-");
+		using agentRoot = TempDir.createSync("gjc-branch-reason-sanitize-agent-");
+		const owner = SessionManager.inMemory("/repo");
+		const storeA = new ArtifactManager(rootA.path());
+		const storeB = new ArtifactManager(rootB.path());
+		owner.adoptArtifactManager(storeA);
+		let artifactsDir = rootA.path();
+		const session = createOwnedSession(owner, () => artifactsDir, agentRoot.path(), "branch");
+		const replaceStore = () => {
+			artifactsDir = rootB.path();
+			owner.adoptArtifactManager(storeB);
+		};
+		const branchName = "gjc/task/CleanupRawSentinel";
+		const commitSha = "3".repeat(40);
+		const sentinel = "SECRET_BRANCH_REASON /tmp/private/repo artifact://retained";
+		vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(makeResult("CleanupRawSentinel", 0));
+		vi.spyOn(worktreeModule, "commitToBranch").mockResolvedValue({
+			branchName,
+			commitSha,
+			nestedPatches: [],
+		});
+		vi.spyOn(worktreeModule, "captureDeltaPatch").mockResolvedValue({ rootPatch: "", nestedPatches: [] });
+		vi.spyOn(worktreeModule, "mergeTaskBranches").mockResolvedValue({ merged: [branchName], failed: [] });
+		vi.spyOn(worktreeModule, "cleanupTaskBranches").mockImplementation(async () => {
+			replaceStore();
+			if (mode === "cleanup_throws") throw new Error(`git branch cleanup failed: ${sentinel}`);
+			return {
+				removed: [],
+				preserved: [{ branchName, reason: `git branch -D failed: ${sentinel}` }],
+			};
+		});
+		try {
+			const resultText = await runTask(await TaskTool.create(session), [task("CleanupRawSentinel")]);
+
+			expect(resultText).toContain("Tool session owner changed");
+			expect(resultText).toContain("Safe error receipt:");
+			expect(resultText).toContain(`refs/heads/${branchName} (${commitSha}; branch ref cleanup failed)`);
+			expect(resultText).not.toContain("SECRET_BRANCH_REASON");
+			expect(resultText).not.toContain("/tmp/private/repo");
+			expect(resultText).not.toContain("artifact://retained");
+		} finally {
+			owner.releaseArtifactManager(storeB);
+			await owner.close();
+		}
+	});
+
 	it("lease boundary: removes only confirmed branch cleanup from the published ref/SHA receipt", async () => {
 		mockIsolation();
 		using rootA = TempDir.createSync("gjc-branch-cleanup-lease-a-");
@@ -1370,7 +1422,7 @@ describe("isolated task persistence recovery", () => {
 		expect(resultText).not.toContain("git stash apply");
 	});
 
-	it("lease boundary: distinguishes an applied stash from unconfirmed cleanup and never recommends re-apply", async () => {
+	it("phase proof: lease boundary distinguishes an applied stash from unconfirmed cleanup without raw git diagnostics", async () => {
 		mockIsolation();
 		using rootA = TempDir.createSync("gjc-stash-lease-a-");
 		using rootB = TempDir.createSync("gjc-stash-lease-b-");
@@ -1391,6 +1443,7 @@ describe("isolated task persistence recovery", () => {
 			message: "gjc-task-merge gjc-stash-owner:lease",
 		};
 		const branchName = "gjc/task/StashLease";
+		const cleanupSentinel = "/tmp/private/repo artifact://SECRET_STASH_CLEANUP";
 		vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(makeResult("StashLease", 0));
 		vi.spyOn(worktreeModule, "commitToBranch").mockResolvedValue({
 			branchName,
@@ -1409,7 +1462,7 @@ describe("isolated task persistence recovery", () => {
 					applied: true,
 					dropped: false,
 					preserved: { oid: owned.oid, message: owned.message },
-					cleanupFailure: "stash list failed after apply: frozen index lock",
+					cleanupFailure: `stash list failed after apply: ${cleanupSentinel}`,
 				},
 			};
 		});
@@ -1423,10 +1476,40 @@ describe("isolated task persistence recovery", () => {
 			expect(resultText).toContain(`Stash entry preserved: ${owned.oid} (${owned.message}).`);
 			expect(resultText).not.toContain("Stash restore conflict");
 			expect(resultText).not.toContain("git stash apply");
+			expect(resultText).not.toContain("SECRET_STASH_CLEANUP");
+			expect(resultText).not.toContain("/tmp/private/repo");
+			expect(resultText).not.toContain("artifact://");
+			expect(resultText).not.toContain("stash list failed after apply");
 		} finally {
 			owner.releaseArtifactManager(storeB);
 			await owner.close();
 		}
+	});
+
+	it("phase proof: guides exact-OID stash verification without asserting who owns the shared stack top", async () => {
+		mockIsolation();
+		const branchName = "gjc/task/StashMultiTop";
+		const owned = { oid: "b".repeat(40), message: "gjc-task-merge gjc-stash-owner:multi-top" };
+		vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(makeResult("StashMultiTop", 0));
+		vi.spyOn(worktreeModule, "commitToBranch").mockResolvedValue({
+			branchName,
+			commitSha: "d".repeat(40),
+			nestedPatches: [],
+		});
+		vi.spyOn(worktreeModule, "captureDeltaPatch").mockResolvedValue({ rootPatch: "", nestedPatches: [] });
+		vi.spyOn(worktreeModule, "mergeTaskBranches").mockResolvedValue({
+			merged: [branchName],
+			failed: [],
+			stashPreserved: owned,
+		});
+		vi.spyOn(worktreeModule, "cleanupTaskBranches").mockResolvedValue({ removed: [branchName], preserved: [] });
+
+		const resultText = await runTask(await TaskTool.create(createSession("branch")), [task("StashMultiTop")]);
+
+		expect(resultText).toContain(`Stash entry preserved: ${owned.oid} (${owned.message}).`);
+		expect(resultText).toContain("Verify this exact OID in the stash list");
+		expect(resultText).not.toContain("Another stash entry owns the shared stack top");
+		expect(resultText).not.toContain("shared stack top");
 	});
 
 	it("delivery proof: reports applied_unverified root patch when post-apply verification mismatches", async () => {
@@ -1489,6 +1572,91 @@ describe("isolated task persistence recovery", () => {
 			);
 			expect(resultText).not.toContain("Patches were not applied.");
 			expect(resultText).not.toContain("Applied patches: yes.");
+		} finally {
+			owner.releaseArtifactManager(storeB);
+			await owner.close();
+		}
+	});
+
+	it.each([
+		"before_effect",
+		"after_effect",
+	] as const)("phase proof: distinguishes root patch rejection before Git execution from uncertain partial apply (%s)", async phase => {
+		mockIsolation();
+		vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(makeResult("RootPatchPhase", 0));
+		vi.spyOn(worktreeModule, "captureDeltaPatch").mockResolvedValue({
+			rootPatch: "root patch",
+			nestedPatches: [],
+		});
+		vi.spyOn(git.patch, "canApplyText").mockResolvedValue(true);
+		const applyText = vi.spyOn(git.patch, "applyText").mockImplementation(async (_cwd, _patch, options) => {
+			if (phase === "after_effect") {
+				expect(options?.onEffectStart).toBeFunction();
+				options?.onEffectStart?.();
+			}
+			throw new Error("simulated git apply failure");
+		});
+		const verifyRoot = vi.spyOn(worktreeModule, "verifyRootPatchesApplied").mockResolvedValue(true);
+		const applyNested = vi.spyOn(worktreeModule, "applyNestedPatches").mockResolvedValue();
+
+		const resultText = await runTask(await TaskTool.create(createSession()), [task("RootPatchPhase")]);
+
+		expect(applyText).toHaveBeenCalledTimes(1);
+		expect(verifyRoot).not.toHaveBeenCalled();
+		expect(applyNested).not.toHaveBeenCalled();
+		if (phase === "before_effect") {
+			expect(resultText).toContain("Patches were not applied and must be handled manually.");
+			expect(resultText).not.toContain("Patch application did not finish cleanly");
+		} else {
+			expect(resultText).toContain(
+				"Patch application did not finish cleanly; changes may remain in the owner worktree. Inspect the worktree before retrying.",
+			);
+			expect(resultText).not.toContain("Patches were not applied and must be handled manually.");
+		}
+	});
+
+	it("phase proof: reports uncertain root patch in safe receipt after post-effect failure and owner loss", async () => {
+		mockIsolation();
+		using rootA = TempDir.createSync("gjc-root-uncertain-lease-a-");
+		using rootB = TempDir.createSync("gjc-root-uncertain-lease-b-");
+		using agentRoot = TempDir.createSync("gjc-root-uncertain-lease-agent-");
+		const owner = SessionManager.inMemory("/repo");
+		const storeA = new ArtifactManager(rootA.path());
+		const storeB = new ArtifactManager(rootB.path());
+		owner.adoptArtifactManager(storeA);
+		let artifactsDir = rootA.path();
+		const session = createOwnedSession(owner, () => artifactsDir, agentRoot.path());
+		const replaceStore = () => {
+			artifactsDir = rootB.path();
+			owner.adoptArtifactManager(storeB);
+		};
+		const sentinel = "SECRET_APPLY_FAILURE /tmp/private/repo artifact://partial-apply";
+		vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(makeResult("RootUncertainLease", 0));
+		vi.spyOn(worktreeModule, "captureDeltaPatch").mockResolvedValue({
+			rootPatch: "root patch",
+			nestedPatches: [],
+		});
+		vi.spyOn(git.patch, "canApplyText").mockResolvedValue(true);
+		const applyText = vi.spyOn(git.patch, "applyText").mockImplementation(async (_cwd, _patch, options) => {
+			options?.onEffectStart?.();
+			replaceStore();
+			throw new Error(`simulated partial write: ${sentinel}`);
+		});
+		const verifyRoot = vi.spyOn(worktreeModule, "verifyRootPatchesApplied").mockResolvedValue(true);
+		try {
+			const resultText = await runTask(await TaskTool.create(session), [task("RootUncertainLease")]);
+
+			expect(applyText).toHaveBeenCalledTimes(1);
+			expect(verifyRoot).not.toHaveBeenCalled();
+			expect(resultText).toContain("Tool session owner changed");
+			expect(resultText).toContain("Safe error receipt:");
+			expect(resultText).toContain(
+				"Patch application did not finish cleanly; changes may remain in the owner worktree. Inspect the worktree before retrying.",
+			);
+			expect(resultText).not.toContain("Patches were not applied.");
+			expect(resultText).not.toContain("SECRET_APPLY_FAILURE");
+			expect(resultText).not.toContain("/tmp/private/repo");
+			expect(resultText).not.toContain("artifact://partial-apply");
 		} finally {
 			owner.releaseArtifactManager(storeB);
 			await owner.close();

@@ -6,7 +6,7 @@ import * as path from "node:path";
 import type * as natives from "@gajae-code/natives";
 
 import { getWorktreeDir, getWorktreesDir, hashPath, logger, Snowflake } from "@gajae-code/utils";
-import { throwIfAborted } from "../tools/tool-errors";
+import { ToolAbortError, throwIfAborted } from "../tools/tool-errors";
 import type { StashEntry, StashRestoreResult, StashUnverified } from "../utils/git";
 import * as git from "../utils/git";
 import { allocateDisjointIsolationDir, assertIsolationTeardownTarget, removeIsolationDirectory } from "./isolation-dir";
@@ -278,6 +278,15 @@ export class NestedPatchApplyError extends Error {
 	}
 }
 
+const BRANCH_CLEANUP_FAILED_REASON = "branch ref cleanup failed";
+
+function safeBranchCleanupReason(error: unknown): string {
+	if (error instanceof ToolAbortError) return ToolAbortError.MESSAGE;
+	const message = error instanceof Error ? error.message : String(error);
+	if (message === "Tool session owner changed") return message;
+	return BRANCH_CLEANUP_FAILED_REASON;
+}
+
 export async function applyNestedPatches(
 	repoRoot: string,
 	patches: NestedRepoPatch[],
@@ -309,22 +318,36 @@ export async function applyNestedPatches(
 		prepared.push({ relativePath, nestedDir, combinedPatch });
 	}
 
-	const applied: typeof prepared = [];
+	const rollbackEntries: typeof prepared = [];
 	try {
 		for (const entry of prepared) {
 			assertOwner?.();
 			throwIfAborted(signal);
-			await git.patch.applyText(entry.nestedDir, entry.combinedPatch, { assertOwner, signal });
+			let effectStarted = false;
+			try {
+				await git.patch.applyText(entry.nestedDir, entry.combinedPatch, {
+					assertOwner,
+					signal,
+					onEffectStart: () => {
+						effectStarted = true;
+					},
+				});
+			} catch (error) {
+				// Once Git started writing, the failed repository may hold partial
+				// changes; include it in the reverse-apply list.
+				if (effectStarted) rollbackEntries.push(entry);
+				throw error;
+			}
 			// Record the completed write before observing cancellation so rollback
 			// also reverses the repository whose apply just finished.
-			applied.push(entry);
+			rollbackEntries.push(entry);
 			assertOwner?.();
 			throwIfAborted(signal);
 		}
 	} catch (error) {
-		const appliedRepos = applied.map(entry => entry.relativePath);
+		const appliedRepos = rollbackEntries.map(entry => entry.relativePath);
 		const rollbackFailures: string[] = [];
-		for (const entry of applied.reverse()) {
+		for (const entry of [...rollbackEntries].reverse()) {
 			try {
 				await git.patch.applyText(entry.nestedDir, entry.combinedPatch, { reverse: true });
 			} catch {
@@ -862,11 +885,12 @@ export async function cleanupTaskBranches(
 				removed.push(branch);
 			}
 		} catch (err) {
-			const reason = err instanceof Error ? err.message : String(err);
+			const rawReason = err instanceof Error ? err.message : String(err);
+			const reason = safeBranchCleanupReason(err);
 			logger.warn("cleanupTaskBranches: failed to conditionally delete branch ref; preserving", {
 				branch,
 				expectedRef,
-				reason,
+				reason: rawReason,
 			});
 			preserved.push({ branchName: branch, reason });
 			// Stop mutating refs once authority or cancellation has changed; mark
@@ -875,7 +899,7 @@ export async function cleanupTaskBranches(
 				assertOwner?.();
 				throwIfAborted(signal);
 			} catch (authorityErr) {
-				stopReason = authorityErr instanceof Error ? authorityErr.message : String(authorityErr);
+				stopReason = safeBranchCleanupReason(authorityErr);
 			}
 		}
 	}

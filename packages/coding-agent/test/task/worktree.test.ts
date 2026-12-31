@@ -991,6 +991,36 @@ describe("worktree isolation helpers", () => {
 		expect(await fs.readFile(path.join(repo, "merged.txt"), "utf8")).toBe("base version\n");
 	});
 
+	it("phase proof: signals apply effect start only after ownership and cancellation admission", async () => {
+		const { repo } = await createGitRepo();
+		await fs.writeFile(path.join(repo, "merged.txt"), "changed version\n");
+		const patchText = `${await runGit(repo, ["diff", "--", "merged.txt"])}\n`;
+		await runGit(repo, ["checkout", "--", "merged.txt"]);
+		let starts = 0;
+
+		await expect(
+			gitUtils.patch.applyText(repo, patchText, {
+				assertOwner: () => {
+					throw new Error("Tool session owner changed");
+				},
+				onEffectStart: () => {
+					starts += 1;
+				},
+			}),
+		).rejects.toThrow("Tool session owner changed");
+		expect(starts).toBe(0);
+		expect(await fs.readFile(path.join(repo, "merged.txt"), "utf8")).toBe("base version\n");
+
+		await gitUtils.patch.applyText(repo, patchText, {
+			onEffectStart: () => {
+				starts += 1;
+			},
+		});
+
+		expect(starts).toBe(1);
+		expect(await fs.readFile(path.join(repo, "merged.txt"), "utf8")).toBe("changed version\n");
+	});
+
 	it.skipIf(process.platform === "win32")(
 		"records a completed root patch after cancellation starts the running Git apply",
 		async () => {
@@ -1329,6 +1359,24 @@ describe("worktree isolation helpers", () => {
 		expect(await runGit(repo, ["rev-parse", `refs/heads/${second}`])).toBe(commitSha);
 	});
 
+	it("phase proof: sanitizes raw branch cleanup diagnostics from returned preserved reasons", async () => {
+		const { repo } = await createGitRepo();
+		const commitSha = await runGit(repo, ["rev-parse", "HEAD"]);
+		const branchName = "gjc/task/CleanupRawDiagnostic";
+		await runGit(repo, ["branch", branchName, commitSha]);
+		const sentinel = "/tmp/private/repo artifact://SECRET_BRANCH_CLEANUP";
+		vi.spyOn(gitUtils.ref, "tryDelete").mockRejectedValue(new Error(`git update-ref failed: ${sentinel}`));
+
+		const cleanup = await cleanupTaskBranches(repo, [{ branchName, commitSha }]);
+
+		expect(cleanup.removed).toEqual([]);
+		expect(cleanup.preserved).toEqual([{ branchName, reason: "branch ref cleanup failed" }]);
+		expect(JSON.stringify(cleanup)).not.toContain("SECRET_BRANCH_CLEANUP");
+		expect(JSON.stringify(cleanup)).not.toContain("/tmp/private/repo");
+		expect(JSON.stringify(cleanup)).not.toContain("artifact://");
+		expect(await runGit(repo, ["rev-parse", `refs/heads/${branchName}`])).toBe(commitSha);
+	});
+
 	it("effect receipt: reports abnormal stash push marker and OID without applying task branches", async () => {
 		const { baseBranch, repo } = await createGitRepo();
 		const taskBranch = "task/abnormal-stash";
@@ -1548,6 +1596,67 @@ describe("worktree isolation helpers", () => {
 		expect(failure.appliedRepos).toEqual(["nested-a"]);
 		expect(failure.rollbackFailures).toEqual(["nested-a"]);
 		expect(await fs.readFile(path.join(nestedDirs[0]!, "value.txt"), "utf8")).toBe("task-0\n");
+	});
+
+	it.each([
+		"reverse_succeeds",
+		"reverse_fails",
+	] as const)("phase proof: includes the partially written nested repository in rollback after mid-apply failure (%s)", async rollbackMode => {
+		const { repo } = await createGitRepo();
+		const nestedDirs = [path.join(repo, "nested-a"), path.join(repo, "nested-b")];
+		const patches: Array<{ relativePath: string; patch: string }> = [];
+		for (const [index, nested] of nestedDirs.entries()) {
+			await fs.mkdir(nested, { recursive: true });
+			await runGit(nested, ["init"]);
+			await runGit(nested, ["config", "user.email", "nested@example.com"]);
+			await runGit(nested, ["config", "user.name", "Nested"]);
+			await fs.writeFile(path.join(nested, "value.txt"), `base-${index}\n`);
+			await runGit(nested, ["add", "value.txt"]);
+			await runGit(nested, ["commit", "-m", "base"]);
+			await fs.writeFile(path.join(nested, "value.txt"), `task-${index}\n`);
+			patches.push({
+				relativePath: path.basename(nested),
+				patch: `${await runGit(nested, ["diff", "--binary", "--", "value.txt"])}\n`,
+			});
+			await runGit(nested, ["checkout", "--", "value.txt"]);
+		}
+		const realApply = gitUtils.patch.applyText.bind(gitUtils.patch);
+		const reverseCalls: string[] = [];
+		vi.spyOn(gitUtils.patch, "applyText").mockImplementation(async (cwd, patch, options = {}) => {
+			if (!options.reverse && cwd === nestedDirs[1]) {
+				options.onEffectStart?.();
+				await fs.writeFile(path.join(nestedDirs[1]!, "value.txt"), "partial\n");
+				throw new Error("simulated partial apply failure");
+			}
+			if (options.reverse) {
+				reverseCalls.push(cwd);
+				if (cwd === nestedDirs[1]) {
+					if (rollbackMode === "reverse_fails") throw new Error("simulated rollback failure");
+					await fs.writeFile(path.join(nestedDirs[1]!, "value.txt"), "base-1\n");
+					return;
+				}
+			}
+			await realApply(cwd, patch, options);
+		});
+		let error: unknown;
+		try {
+			await applyNestedPatches(repo, patches);
+		} catch (err) {
+			error = err;
+		}
+
+		expect(error).toBeInstanceOf(NestedPatchApplyError);
+		const failure = error as NestedPatchApplyError;
+		expect(reverseCalls).toEqual([nestedDirs[1], nestedDirs[0]]);
+		expect(failure.appliedRepos).toEqual(["nested-a", "nested-b"]);
+		expect(failure.rollbackFailures).toEqual(rollbackMode === "reverse_fails" ? ["nested-b"] : []);
+		expect(failure.message).toContain(
+			rollbackMode === "reverse_fails" ? "rollback failed for: nested-b" : "earlier nested patches were rolled back",
+		);
+		expect(await fs.readFile(path.join(nestedDirs[0]!, "value.txt"), "utf8")).toBe("base-0\n");
+		expect(await fs.readFile(path.join(nestedDirs[1]!, "value.txt"), "utf8")).toBe(
+			rollbackMode === "reverse_fails" ? "partial\n" : "base-1\n",
+		);
 	});
 
 	it("delivery proof: keeps applied patch when temporary patch cleanup fails", async () => {
