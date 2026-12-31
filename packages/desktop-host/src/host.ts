@@ -467,6 +467,13 @@ interface PendingSessionDeletion {
 	/** Path/content identity captured when deletion was requested; replay refuses a changed transcript. */
 	transcriptFingerprint?: string;
 }
+interface PendingBranch {
+	projectId: string;
+	scope: SessionScope;
+	file: string;
+	sessionId: string;
+}
+
 interface Catalog {
 	version: 1;
 	projects: DesktopProject[];
@@ -478,6 +485,8 @@ interface Catalog {
 	 * that deleted its transcript drops its identity again, so the list holds no finished history.
 	 */
 	released?: string[];
+	/** Copies excluded from discovery while their branch has no durable catalog row. */
+	pendingBranches?: PendingBranch[];
 	/** Retryable deletion attempts, replayed at startup until the transcript is confirmed gone. */
 	pendingDeletes?: PendingSessionDeletion[];
 }
@@ -1235,6 +1244,20 @@ export class DesktopHost {
 					released.some(id => typeof id !== "string" || safeManagedCandidateSessionId(id) === undefined))
 			)
 				throw new Error("Invalid desktop catalog");
+			const pendingBranches: PendingBranch[] = [];
+			if (catalog.pendingBranches !== undefined) {
+				if (!Array.isArray(catalog.pendingBranches)) throw new Error("Invalid desktop catalog");
+				for (const value of catalog.pendingBranches) {
+					const item = record(value);
+					if (!item || (item.scope !== "managed" && item.scope !== "desktop"))
+						throw new Error("Invalid pending branch");
+					const file = requiredString(item, "file");
+					this.#sessionPath(file, item.scope);
+					const sessionId = requiredString(item, "sessionId", 128);
+					if (!released?.includes(sessionId)) throw new Error("Invalid branch exclusion");
+					pendingBranches.push({ projectId: identifier(item, "projectId"), scope: item.scope, file, sessionId });
+				}
+			}
 			const pendingDeletes = catalog.pendingDeletes;
 			let parsedPendingDeletes: PendingSessionDeletion[] | undefined;
 			if (pendingDeletes !== undefined) {
@@ -1270,10 +1293,12 @@ export class DesktopHost {
 				projects,
 				sessions,
 				...(released?.length ? { released } : {}),
+				...(pendingBranches.length ? { pendingBranches } : {}),
 				...(parsedPendingDeletes?.length ? { pendingDeletes: parsedPendingDeletes } : {}),
 			};
 		}
 		await this.#replayPendingDeletions();
+		await this.#recoverBranches();
 		this.#control = await createEmbeddedAgentSession({
 			cwd: this.dataDir,
 			agentDir: this.agentDir,
@@ -3326,6 +3351,7 @@ export class DesktopHost {
 		const ownedFiles = new Map<string, ForkPublication>();
 		let copiedGeneration: number | undefined;
 		let releasedAncestor: string | undefined;
+		let pendingBranch: PendingBranch | undefined;
 		const rememberOwnedFile = (writer: SessionManager) => {
 			const receipt = writer.getForkPublication();
 			if (writer !== manager || !receipt || receipt.managed !== (source.scope === "managed"))
@@ -3357,7 +3383,10 @@ export class DesktopHost {
 			ownedFiles.delete(receipt.file);
 			await deleteEmbeddedFork(receipt, APP_OWNER);
 			// Only a proven rollback of our copy can retire its discovery exclusion.
-			if (receipt.sessionId === releasedAncestor && this.#unrelease(releasedAncestor)) await this.#save();
+			if (receipt.sessionId === releasedAncestor && this.#unrelease(releasedAncestor)) {
+				if (pendingBranch) this.#finishBranch(pendingBranch);
+				await this.#save();
+			}
 		};
 		try {
 			assertSource();
@@ -3381,7 +3410,15 @@ export class DesktopHost {
 					throw new Error("Invalid entry ID for branching");
 				// Persist the private copy's exclusion before the SDK can materialize a child.
 				// A restart before the child's catalog commit may discover B, but never A as well.
+				const copy = manager.getForkPublication();
+				if (!copy || copy.sessionId !== copiedId) throw new Error("Fork copy changed before branching");
+				const scope = source.scope ?? "desktop";
+				const file = path.relative(this.#storageRoot(scope), copy.file);
+				this.#sessionPath(file, scope);
 				releasedAncestor = this.#releaseId(copiedId);
+				if (!releasedAncestor) throw new Error("Fork copy identity already excluded");
+				pendingBranch = { projectId: project.id, scope, file, sessionId: copiedId };
+				(this.#catalog.pendingBranches ??= []).push(pendingBranch);
 				await this.#save();
 				assertSource();
 				const result = await candidate.factory.branch(entryId);
@@ -3406,6 +3443,7 @@ export class DesktopHost {
 			this.#opening.set(fork.id, publication.promise);
 			this.#pendingForks.add(fork.id);
 			this.#catalog.sessions.push(fork);
+			if (pendingBranch) this.#finishBranch(pendingBranch);
 			await this.#save();
 			assertSource();
 			published = this.#publishCandidate(candidate);
@@ -3476,6 +3514,8 @@ export class DesktopHost {
 				failures.push(failure);
 			}
 			this.#catalog.sessions = this.#catalog.sessions.filter(item => item !== fork);
+			if (pendingBranch && !this.#catalog.pendingBranches?.includes(pendingBranch))
+				(this.#catalog.pendingBranches ??= []).push(pendingBranch);
 			let rollbackSaved = false;
 			try {
 				await this.#save();
@@ -6872,6 +6912,68 @@ export class DesktopHost {
 	#release(metadata: SavedSession): string | undefined {
 		return this.#releaseId(metadata.sessionId ?? (metadata.managed ? metadata.id : undefined));
 	}
+	#finishBranch(branch: PendingBranch): void {
+		const remaining = this.#catalog.pendingBranches?.filter(item => item !== branch);
+		if (remaining?.length) this.#catalog.pendingBranches = remaining;
+		else delete this.#catalog.pendingBranches;
+	}
+
+	/** Recover visibility, never deletion authority, from an interrupted branch. */
+	async #recoverBranches(): Promise<void> {
+		for (const branch of this.#catalog.pendingBranches ?? []) {
+			const project = this.#catalog.projects.find(item => item.id === branch.projectId);
+			if (!project) continue;
+			try {
+				const inventory = await listEmbeddedProjectSessions({
+					cwd: project.path,
+					agentDir: this.agentDir,
+					directory: path.join(this.dataDir, "sessions", project.id),
+				});
+				const sessions = branch.scope === "managed" ? inventory.managed : inventory.local;
+				const copyPath = this.#sessionPath(branch.file, branch.scope);
+				const copy = sessions.find(item => item.id === branch.sessionId && path.resolve(item.path) === copyPath);
+				if (!copy || pathIdentityKey(copy.cwd) !== pathIdentityKey(project.path)) continue;
+				const children = sessions.filter(
+					item => item.parentSessionPath === copyPath || item.parentSessionPath === copy.id,
+				);
+				if (children.length > 1) continue;
+				const target = children[0] ?? copy;
+				if (
+					pathIdentityKey(target.cwd) !== pathIdentityKey(project.path) ||
+					!safeManagedCandidateSessionId(target.id)
+				)
+					continue;
+				if (target !== copy && this.#catalog.released?.includes(target.id)) continue;
+				const file = path.relative(this.#storageRoot(branch.scope), target.path);
+				this.#sessionPath(file, branch.scope);
+				if (
+					this.#catalog.sessions.some(
+						row =>
+							row.sessionId === target.id ||
+							row.id === target.id ||
+							(row.file && this.#sessionPath(row.file, row.scope) === path.resolve(target.path)),
+					)
+				)
+					continue;
+				this.#catalog.sessions.push({
+					id: crypto.randomUUID(),
+					projectId: project.id,
+					scope: branch.scope,
+					file,
+					sessionId: target.id,
+					title: (target.title || target.firstMessage.trim() || "Untitled session").slice(0, 200),
+					starred: target.starred,
+				});
+				if (target === copy) this.#unrelease(copy.id);
+				this.#finishBranch(branch);
+			} catch (error) {
+				console.error(`Desktop could not recover an interrupted branch: ${this.#diagnostic(error)}`);
+				continue;
+			}
+			await this.#save();
+		}
+	}
+
 	#releaseId(id: string | undefined): string | undefined {
 		const previous = this.#catalog.released;
 		if (id === undefined || previous?.includes(id)) return undefined;

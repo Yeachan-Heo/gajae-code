@@ -199,6 +199,12 @@ interface SharedCatalog {
 		disconnected?: true;
 	}>;
 	released?: string[];
+	pendingBranches?: Array<{
+		projectId: string;
+		scope: "desktop" | "managed";
+		file: string;
+		sessionId: string;
+	}>;
 }
 
 async function readCatalog(dataDir: string): Promise<SharedCatalog> {
@@ -1493,6 +1499,89 @@ test("restart just before the branch catalog commit discovers the child but not 
 		[beforeCommit.sessions[0]!.sessionId, childId].sort(),
 	);
 	expect(h.snapshot().sessions).toHaveLength(2);
+});
+
+test("restart after a branch copy's exclusion before its child recovers that copy once across restarts", async () => {
+	const h = await controlledFixture();
+	const sessionId = h.session.id;
+	await h.call("prompt", { sessionId, text: "first turn" });
+	await h.call("prompt", { sessionId, text: "second turn" });
+	const catalogPath = path.join(h.dataDir, "catalog.json");
+	const transcriptPathOf = (row: { file: string; scope: "desktop" | "managed" }) =>
+		path.join(
+			row.scope === "managed" ? path.join(h.agentDir, "sessions") : path.join(h.dataDir, "sessions"),
+			row.file,
+		);
+	const sourceRow = (await readCatalog(h.dataDir)).sessions.find(row => row.id === sessionId);
+	if (!sourceRow) throw new Error("Original conversation row missing");
+	const sourcePath = transcriptPathOf(sourceRow);
+	const sourceBytes = await Bun.file(sourcePath).text();
+	const rename = fs.rename;
+	let beforeChild: SharedCatalog | undefined;
+	const capture = vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+		if (to === catalogPath && !beforeChild) {
+			const next: SharedCatalog = await Bun.file(String(from)).json();
+			if (
+				next.sessions.length === 1 &&
+				next.sessions[0]!.id === sessionId &&
+				next.released?.length === 1 &&
+				next.pendingBranches?.length === 1
+			)
+				beforeChild = next;
+		}
+		await rename(from, to);
+	});
+	try {
+		await h.call("session.fork", { sessionId, entryId: h.lastUser() });
+	} finally {
+		capture.mockRestore();
+	}
+	if (!beforeChild) throw new Error("Branch copy exclusion was not observed");
+	const pending = beforeChild.pendingBranches![0]!;
+	const originalRow = beforeChild.sessions.find(row => row.id === sessionId);
+	if (!originalRow) throw new Error("Original conversation missing from pre-branch catalog");
+	const copyPath = transcriptPathOf(pending);
+	expect(await Bun.file(copyPath).exists()).toBe(true);
+	const copyBytes = await Bun.file(copyPath).text();
+	// Leave only the pre-branch copy: move the successor transcript outside the shared store.
+	const afterFork = await readCatalog(h.dataDir);
+	const successor = afterFork.sessions.find(row => row.id !== sessionId);
+	if (!successor) throw new Error("Fork successor was not observed");
+	const successorPath = transcriptPathOf(successor);
+	const isolated = await fs.mkdtemp(path.join(h.dataDir, "successor-holdout-"));
+	await fs.rename(successorPath, path.join(isolated, path.basename(successorPath)));
+	expect(await Bun.file(successorPath).exists()).toBe(false);
+	await h.close();
+	// Recreate the exact durable catalog saved after copy exclusion, before the child existed.
+	expect(beforeChild.sessions.map(row => row.id)).toEqual([sessionId]);
+	expect(beforeChild.released).toContain(pending.sessionId);
+	await Bun.write(catalogPath, JSON.stringify(beforeChild));
+	const assertRecovered = async () => {
+		await h.call("bootstrap");
+		await h.refreshed();
+		const catalog = await readCatalog(h.dataDir);
+		expect(catalog.sessions.find(row => row.id === sessionId)).toEqual(originalRow);
+		const copies = catalog.sessions.filter(row => row.sessionId === pending.sessionId || row.file === pending.file);
+		expect(copies).toHaveLength(1);
+		expect(copies[0]).toMatchObject({
+			projectId: h.project.id,
+			scope: pending.scope,
+			file: pending.file,
+			sessionId: pending.sessionId,
+		});
+		expect(catalog.pendingBranches ?? []).toEqual([]);
+		expect(catalog.released ?? []).not.toContain(pending.sessionId);
+		const shown = h.snapshot().sessions;
+		expect(shown.map(item => item.id).sort()).toEqual([sessionId, copies[0]!.id].sort());
+		expect(shown.filter(item => item.id === copies[0]!.id)).toHaveLength(1);
+		expect(await Bun.file(sourcePath).text()).toBe(sourceBytes);
+		expect(await Bun.file(copyPath).text()).toBe(copyBytes);
+		return copies[0]!.id;
+	};
+	await h.restart();
+	const copyRowId = await assertRecovered();
+	await h.restart();
+	expect(await assertRecovered()).toBe(copyRowId);
 });
 
 test("a fork made before released identities were recorded still hides its private ancestor", async () => {
