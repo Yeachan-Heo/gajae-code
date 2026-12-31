@@ -1413,6 +1413,27 @@ describe("job tool delivery proof regressions", () => {
 		}
 	});
 
+	test("phase proof: cancelling A cannot cancel B registered by the cancellation listener", async () => {
+		const value = manager(50);
+		const tool = new JobTool(jobToolSession(value, "0-Owner", "batch-cancel"));
+		const release = Promise.withResolvers<string>();
+		const first = value.register("bash", "first", async () => release.promise, { id: "first", ownerId: "0-Owner" });
+		let registered = false;
+		const unsubscribe = value.onChange(() => {
+			if (registered || value.getJob(first)) return;
+			registered = true;
+			value.register("bash", "second", async () => release.promise, { id: "second", ownerId: "0-Owner" });
+		});
+		try {
+			await tool.execute("batch-cancel", { cancel: [first, "second"] });
+			expect(registered).toBe(true);
+			expect(value.getJob("second")?.status).toBe("running");
+		} finally {
+			unsubscribe();
+			release.resolve("finished");
+		}
+	});
+
 	test("custody proof: cancel + poll + tail pin the pre-wait generation against a same-owner reused ID", async () => {
 		resetTerminalAbortRegistriesForTests();
 		let unsubscribe: (() => void) | undefined;

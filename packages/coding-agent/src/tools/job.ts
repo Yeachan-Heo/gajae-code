@@ -164,8 +164,14 @@ export class JobTool implements AgentTool<typeof jobSchema, JobToolDetails> {
 		const cancelJobs = this.#captureOwnedJobs(manager, cancelIds, ownerId);
 		const pollJobs = requestedPollIds ? this.#captureOwnedJobs(manager, requestedPollIds, ownerId) : undefined;
 		const cancelOutcomes: CancelOutcome[] = [];
+		const admitted = new Map(cancelJobs.map(job => [job.id, job.generation]));
 		for (const id of cancelIds) {
 			const existing = manager.getJob(id);
+			// Cancelling an earlier job can synchronously register another one.
+			if (existing && existing.generation !== admitted.get(id)) {
+				cancelOutcomes.push({ id, status: "not_found", message: `Background job not found: ${id}` });
+				continue;
+			}
 			if (!existing || (ownerId && existing.ownerId !== ownerId)) {
 				const tombstone = manager.purgeMonitorTombstone(id, ownerFilter);
 				cancelOutcomes.push(
