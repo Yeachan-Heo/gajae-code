@@ -1209,6 +1209,221 @@ describe("Spotlight tool-result integration", () => {
 		}
 	});
 
+	test("masks multiline secrets in Bash Spotlight artifacts and rendered lines with local BM25", async () => {
+		const secret = "-----BEGIN PRIVATE KEY-----\nsecret-line-1234567890\n-----END PRIVATE KEY-----";
+		const previous = process.env.SPOTLIGHT_BASH_MULTILINE_KEY;
+		process.env.SPOTLIGHT_BASH_MULTILINE_KEY = secret;
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "Find the needle row in this large log." }],
+			timestamp: Date.now(),
+		});
+		const settings = Settings.isolated({
+			"async.enabled": false,
+			"bash.autoBackground.enabled": false,
+			"secrets.enabled": true,
+			"spotlight.enabled": true,
+			"spotlight.minBytes": 100,
+			"tools.artifactSpillThreshold": 100_000,
+			"tools.maxInlineResultBytes": 100_000,
+		});
+		const session = {
+			cwd: process.cwd(),
+			hasUI: false,
+			skills: [],
+			getSessionFile: () => null,
+			settings,
+			getSessionSpawns: () => "*",
+			getSessionId: () => "bash-spotlight-multiline-secret",
+			getAgentId: () => "0-Main",
+			captureArtifactPublication: () => (content: string, type: string) => manager.saveArtifact(content, type),
+		} as unknown as ToolSession;
+		const context = {
+			settings,
+			sessionManager: createReadonlySessionManager(manager),
+		} as unknown as AgentToolContext;
+		try {
+			const command = `seq 1 260 | awk 'BEGIN{s=ENVIRON["SPOTLIGHT_BASH_MULTILINE_KEY"]} { if ($1 == 41) printf "row %04d secret start\\n%s\\nend padding padding\\n", $1, s; else if ($1 == 81) printf "row %04d needle payload padding padding padding\\n", $1; else printf "row %04d noise padding padding padding padding\\n", $1 }'`;
+			const result = await new BashTool(session).execute(
+				"bash-multiline-secret",
+				{ command, timeout: 5 },
+				undefined,
+				undefined,
+				context,
+			);
+			const details = result.details as {
+				shaping?: SpotlightShapingMeta;
+				meta?: { shaping?: SpotlightShapingMeta };
+			};
+			const shaping = details.meta?.shaping ?? details.shaping;
+			expect(shaping?.kind).toBe("spotlight");
+			const visibleText = textOf(result);
+			expect(visibleText).toContain("needle payload");
+			expect(visibleText).not.toContain("secret-line-1234567890");
+			expect(visibleText).not.toContain("BEGIN PRIVATE KEY");
+			expect(visibleText).not.toContain("END PRIVATE KEY");
+			const artifactPath = await manager.getArtifactPath(shaping!.artifactId);
+			expect(artifactPath).toBeTruthy();
+			const artifactText = await Bun.file(artifactPath!).text();
+			expect(artifactText).not.toContain("secret-line-1234567890");
+			expect(artifactText).not.toContain("BEGIN PRIVATE KEY");
+			expect(artifactText).toContain("[REDACTED]");
+		} finally {
+			if (previous === undefined) delete process.env.SPOTLIGHT_BASH_MULTILINE_KEY;
+			else process.env.SPOTLIGHT_BASH_MULTILINE_KEY = previous;
+			await settings.close();
+		}
+	}, 20_000);
+
+	test("masks secrets in managed Bash exhaustive pageable artifacts", async () => {
+		const secret = "exhaustive-secret-1234567890";
+		const previous = process.env.SPOTLIGHT_BASH_EXHAUSTIVE_SECRET;
+		process.env.SPOTLIGHT_BASH_EXHAUSTIVE_SECRET = secret;
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "List every row and report the exact count." }],
+			timestamp: Date.now(),
+		});
+		const settings = Settings.isolated({
+			"async.enabled": false,
+			"bash.autoBackground.enabled": false,
+			"secrets.enabled": true,
+			"spotlight.enabled": true,
+			"spotlight.minBytes": 100,
+			"tools.artifactSpillThreshold": 100_000,
+			"tools.maxInlineResultBytes": 500,
+		});
+		const session = {
+			cwd: process.cwd(),
+			hasUI: false,
+			skills: [],
+			getSessionFile: () => null,
+			settings,
+			getSessionSpawns: () => "*",
+			getSessionId: () => "bash-exhaustive-secret",
+			getAgentId: () => "0-Main",
+			captureArtifactPublication: () => (content: string, type: string) => manager.saveArtifact(content, type),
+		} as unknown as ToolSession;
+		const context = {
+			settings,
+			sessionManager: createReadonlySessionManager(manager),
+		} as unknown as AgentToolContext;
+		try {
+			const command = `seq 1 260 | awk 'BEGIN{s=ENVIRON["SPOTLIGHT_BASH_EXHAUSTIVE_SECRET"]} { if ($1 == 41) printf "row %04d leaked %s padding padding padding\\n", $1, s; else printf "row %04d payload padding padding padding padding\\n", $1 }'`;
+			const result = await new BashTool(session).execute(
+				"bash-exhaustive-secret",
+				{ command, timeout: 5 },
+				undefined,
+				undefined,
+				context,
+			);
+			const meta = (
+				result.details as
+					| {
+							meta?: {
+								spotlight?: { stage?: string; outcome?: string; artifactId?: string };
+							};
+					  }
+					| undefined
+			)?.meta;
+			expect(meta?.spotlight).toMatchObject({ stage: "exhaustive", outcome: "projected" });
+			const visibleText = textOf(result);
+			expect(visibleText).not.toContain(secret);
+			const artifactPath = await manager.getArtifactPath(meta?.spotlight?.artifactId ?? "");
+			expect(artifactPath).toBeTruthy();
+			const artifactText = await Bun.file(artifactPath!).text();
+			expect(artifactText).not.toContain(secret);
+			expect(artifactText).toContain("[REDACTED]");
+		} finally {
+			if (previous === undefined) delete process.env.SPOTLIGHT_BASH_EXHAUSTIVE_SECRET;
+			else process.env.SPOTLIGHT_BASH_EXHAUSTIVE_SECRET = previous;
+			await settings.close();
+		}
+	}, 20_000);
+
+	test("masks secrets in ACP exhaustive pageable artifacts", async () => {
+		const secret = "acp-exhaustive-secret-1234567890";
+		const previous = process.env.SPOTLIGHT_ACP_EXHAUSTIVE_SECRET;
+		process.env.SPOTLIGHT_ACP_EXHAUSTIVE_SECRET = secret;
+		const manager = SessionManager.inMemory();
+		manager.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "List every row and report the exact count." }],
+			timestamp: Date.now(),
+		});
+		const lines = Array.from({ length: 260 }, (_, i) =>
+			i === 40
+				? `row ${i + 1} leaked ${secret} padding padding padding`
+				: `row ${i + 1} payload padding padding padding`,
+		);
+		const stubText = `${lines.join("\n")}\n`;
+		const handle: ClientBridgeTerminalHandle = {
+			terminalId: "term-spotlight-exhaustive-secret",
+			waitForExit: async () => ({ exitCode: 0, signal: null }),
+			currentOutput: async () => ({ output: stubText, truncated: false }),
+			kill: async () => {},
+			release: async () => {},
+		};
+		const bridge: ClientBridge = { capabilities: { terminal: true }, createTerminal: async () => handle };
+		const settings = Settings.isolated({
+			"async.enabled": false,
+			"bash.autoBackground.enabled": false,
+			"secrets.enabled": true,
+			"spotlight.enabled": true,
+			"spotlight.minBytes": 100,
+			"tools.artifactSpillThreshold": 100_000,
+			"tools.maxInlineResultBytes": 500,
+		});
+		const session = {
+			cwd: process.cwd(),
+			hasUI: false,
+			skills: [],
+			getSessionFile: () => null,
+			settings,
+			getClientBridge: () => bridge,
+			getSessionSpawns: () => "*",
+			getSessionId: () => "acp-exhaustive-secret",
+			getAgentId: () => "0-Main",
+			captureArtifactPublication: () => (content: string, type: string) => manager.saveArtifact(content, type),
+		} as unknown as ToolSession;
+		const context = {
+			settings,
+			sessionManager: createReadonlySessionManager(manager),
+		} as unknown as AgentToolContext;
+		try {
+			const result = await new BashTool(session).execute(
+				"acp-exhaustive-secret",
+				{ command: "cat-events" },
+				undefined,
+				undefined,
+				context,
+			);
+			const meta = (
+				result.details as
+					| {
+							meta?: {
+								spotlight?: { stage?: string; outcome?: string; artifactId?: string };
+							};
+					  }
+					| undefined
+			)?.meta;
+			expect(meta?.spotlight).toMatchObject({ stage: "exhaustive", outcome: "projected" });
+			const visibleText = textOf(result);
+			expect(visibleText).not.toContain(secret);
+			const artifactPath = await manager.getArtifactPath(meta?.spotlight?.artifactId ?? "");
+			expect(artifactPath).toBeTruthy();
+			const artifactText = await Bun.file(artifactPath!).text();
+			expect(artifactText).not.toContain(secret);
+			expect(artifactText).toContain("[REDACTED]");
+		} finally {
+			if (previous === undefined) delete process.env.SPOTLIGHT_ACP_EXHAUSTIVE_SECRET;
+			else process.env.SPOTLIGHT_ACP_EXHAUSTIVE_SECRET = previous;
+			await settings.close();
+		}
+	}, 20_000);
+
 	test("redacts boundary-crossing context fields and special-character search parameters", async () => {
 		const secret = 'boundary-secret\n"quoted"\\tail-1234567890';
 		const previous = process.env.SPOTLIGHT_BOUNDARY_SECRET;
@@ -2533,7 +2748,7 @@ describe("Spotlight security and route regressions", () => {
 					| undefined
 			)?.meta;
 			expect(meta?.spotlight).toMatchObject({ stage: "shaping", outcome: "skipped", reason: "truncated-source" });
-			expect(meta?.spotlight?.sourceBytes ?? 0).toBeGreaterThanOrEqual(0);
+			expect(meta?.spotlight?.sourceBytes).toBe(Buffer.byteLength(stubText, "utf-8"));
 		} finally {
 			await settings.close();
 		}

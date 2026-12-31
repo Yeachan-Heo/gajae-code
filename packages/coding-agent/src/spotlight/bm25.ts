@@ -51,10 +51,21 @@ export function buildBm25Query(context: SpotlightCallContext): Map<string, numbe
 
 export class Bm25SpotlightScorer implements SpotlightScorer {
 	#lastSkipReason: SpotlightSkipReason | undefined;
+	readonly #redactSource: ((text: string) => string) | undefined;
+	readonly #hasRegexRedaction: boolean;
 
-	/** Local scoring has no outbound redaction contract. */
+	constructor(options: { redact?: (text: string) => string; hasRegexRedaction?: boolean } = {}) {
+		this.#redactSource = options.redact;
+		this.#hasRegexRedaction = options.hasRegexRedaction === true;
+	}
+
+	/** Whether regex secret masking needs the complete source before column caps split a match. */
 	usesRegexRedaction(): boolean {
-		return false;
+		return this.#hasRegexRedaction;
+	}
+
+	redactSource(text: string): string {
+		return this.#redactSource ? this.#redactSource(text) : text;
 	}
 
 	lastSkipReason(): SpotlightSkipReason | undefined {

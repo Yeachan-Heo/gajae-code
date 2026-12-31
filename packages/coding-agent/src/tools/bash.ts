@@ -526,6 +526,12 @@ function formatBashNoticeReserve(notices: readonly string[] | undefined): string
 	return filtered.length === 0 ? "" : `\n\n${filtered.join("\n")}`;
 }
 
+function countNewlines(text: string): number {
+	let count = 0;
+	for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) count++;
+	return count;
+}
+
 function appendArtifactDetails(text: string, result: BashResult | BashInteractiveResult): string {
 	const suffixParts: string[] = [];
 	const reference = artifactReferenceForResult(result);
@@ -2902,11 +2908,32 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					} else {
 						const artifactPublisher = createBashArtifactPublisher(artifactPublication);
 						let spotlightHandled = false;
+						let acpArtifactMasker: ((text: string) => string) | undefined;
+						let acpRedactionFailed = false;
+						let acpProjectionSource = spotlightSourceText;
+						if (this.session.settings.get("secrets.enabled") === true) {
+							try {
+								acpArtifactMasker = (
+									await createOutboundRedactor(this.session.settings, spotlightInvocation?.secretSnapshot)
+								)?.redact;
+							} catch {
+								acpRedactionFailed = true;
+							}
+						}
+						if (acpArtifactMasker) {
+							const maskedSource = acpArtifactMasker(spotlightSourceText);
+							if (countNewlines(maskedSource) !== countNewlines(spotlightSourceText)) {
+								acpRedactionFailed = true;
+							} else {
+								acpProjectionSource = maskedSource;
+							}
+						}
 						if (
 							spotlightConfig.exhaustiveEnabled &&
 							isExhaustiveRequest(context) &&
 							spotlightSourceBytes >= spotlightTrigger &&
-							!isJsonProtocolText(spotlightSourceText)
+							!acpRedactionFailed &&
+							!isJsonProtocolText(acpProjectionSource)
 						) {
 							const reservedAcpNotices: string[] = [];
 							for (const notice of pendingNotices) reservedAcpNotices.push(notice);
@@ -2914,7 +2941,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 								reservedAcpNotices.push(`Terminal output recovery failed: ${finalReadDiagnostic}`);
 							const reservedNoticeText = formatBashNoticeReserve(reservedAcpNotices);
 							const projectionResult = await buildExhaustiveProjection({
-								sourceText: spotlightSourceText,
+								sourceText: acpProjectionSource,
 								matchMode: "all-lines",
 								maxInlineBytes:
 									resolveSpotlightExhaustiveMaxInlineBytes(this.session.settings) -
@@ -2922,9 +2949,17 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 								signal: runSignal ?? signal,
 								saveArtifact: async (original: string): Promise<string | undefined> => {
 									if (runSignal?.aborted || signal?.aborted) return undefined;
+									const maskedOriginal = acpArtifactMasker ? acpArtifactMasker(original) : original;
+									if (
+										acpArtifactMasker &&
+										(countNewlines(maskedOriginal) !== countNewlines(original) ||
+											Buffer.byteLength(maskedOriginal, "utf-8") > DEFAULT_ARTIFACT_MAX_BYTES)
+									) {
+										return undefined;
+									}
 									const outcome = await awaitBoundedArtifactOperation(() =>
-										artifactPublisher(original, {
-											totalBytes: Buffer.byteLength(original, "utf-8"),
+										artifactPublisher(maskedOriginal, {
+											totalBytes: Buffer.byteLength(maskedOriginal, "utf-8"),
 											omittedBytes: 0,
 										}),
 									);
@@ -2956,7 +2991,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 										: ("pageable-original" as const),
 									sourceBytes: spotlightSourceBytes,
 									triggerBytes: spotlightTrigger,
-									tokensBefore: estimateTextTokensHeuristic(baselineText),
+									tokensBefore: estimateTextTokensHeuristic(baselineText + reservedNoticeText),
 									tokensAfter: estimateTextTokensHeuristic(projection.text + reservedNoticeText),
 									...spotlightConfigProof(spotlightConfig),
 									decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
@@ -3003,7 +3038,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 										sourceBytes: spotlightSourceBytes,
 										triggerBytes: spotlightTrigger,
 										...spotlightConfigProof(spotlightConfig),
-										decisionFallback: { enabled: false, attempted: false },
+										decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
 									},
 								};
 								spotlightHandled = true;
@@ -3056,15 +3091,17 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					const decisionFallbackEnabled =
 						spotlightConfig.url === undefined &&
 						resolveSpotlightDecisionConfig(this.session.settings) !== undefined;
-					const reason = finalOutput.truncated
-						? "truncated-source"
-						: prepared.processedOutput?.complete !== true
-							? "not-eligible"
-							: spotlightSourceText.length === 0
-								? "too-small"
-								: spotlightSourceBytes < spotlightTrigger
+					const reason =
+						spotlightInvocation?.contextFailureReason ??
+						(finalOutput.truncated
+							? "truncated-source"
+							: prepared.processedOutput?.complete !== true
+								? "not-eligible"
+								: spotlightSourceText.length === 0
 									? "too-small"
-									: "not-eligible";
+									: spotlightSourceBytes < spotlightTrigger
+										? "too-small"
+										: "not-eligible");
 					bridgeResult = {
 						...bridgeResult,
 						spotlight: {

@@ -948,6 +948,30 @@ describe("exhaustive request projection", () => {
 		} finally {
 			await malformedSwitches.close();
 		}
+		await Bun.write(
+			path.join(agent, "config.yml"),
+			`spotlight:\n  enabled: true\n  minBytes: false\n  timeoutMs: false\n  preview:\n    enabled: null\n  guards:\n    enabled: null\n  exhaustive:\n    enabled: null\n`,
+		);
+		const nullSwitches = await Settings.loadReadonly({ cwd: project, agentDir: agent });
+		try {
+			expect(resolveSpotlightConfig(nullSwitches)).toMatchObject({
+				previewEnabled: false,
+				lossyPreviewEnabled: false,
+				guardsEnabled: false,
+				exhaustiveEnabled: false,
+				minBytes: SPOTLIGHT_MIN_BYTES_DEFAULT,
+				timeoutMs: 2_000,
+			});
+		} finally {
+			await nullSwitches.close();
+		}
+		await Bun.write(path.join(agent, "config.yml"), "spotlight:\n  enabled: true\n  url: 123\n");
+		const malformedUrl = await Settings.loadReadonly({ cwd: project, agentDir: agent });
+		try {
+			expect(resolveSpotlightConfig(malformedUrl)).toBeUndefined();
+		} finally {
+			await malformedUrl.close();
+		}
 	});
 
 	test("invalid spotlight.minBytes falls back to a finite default trigger", async () => {
@@ -1224,6 +1248,31 @@ describe("exhaustive request projection", () => {
 		expect(outcome.shaped).not.toBeNull();
 		expect(outcome.shaped!.text).toContain("needle evidence payload");
 		expect(outcome.shaped!.text).not.toContain("visit-marker-visible");
+	});
+
+	test("negative multi-digit status lines stay protected during shaping", async () => {
+		const lines = Array.from({ length: 100 }, (_, i) => {
+			if (i === 45) return "worker finished status=-100 padding padding padding padding padding";
+			return `row ${i} heartbeat padding padding padding padding padding padding`;
+		});
+		const text = `${lines.join("\n")}\n`;
+		const baselineText = lines.slice(-20).join("\n");
+		const result = await shapeSpotlightResult({
+			text,
+			baselineText,
+			baselineTruncated: true,
+			toolKind: "bash",
+			context: context({ recentTask: "Inspect worker status" }),
+			scorer: {
+				async score(items) {
+					return items.map(item => (item.includes("status=-100") ? 0 : 1));
+				},
+			},
+			minBytes: 1,
+			artifact: { save: async () => "art-negative-status" },
+		});
+		expect(result).not.toBeNull();
+		expect(result!.text).toContain("status=-100");
 	});
 
 	test("soft-frame eviction preserves protected status lines in frame positions", async () => {

@@ -130,14 +130,18 @@ function strictBooleanSetting(
 	defaultValue: boolean,
 ): boolean {
 	const raw = settings.get(key);
-	if (raw === undefined || raw === null) return defaultValue;
+	if (raw === undefined) return defaultValue;
 	return typeof raw === "boolean" ? raw : false;
 }
 
 export function resolveSpotlightConfig(settings: Settings | undefined): SpotlightConfig | undefined {
 	if (settings?.get("spotlight.enabled") !== true) return undefined;
 	const rawUrl = settings.get("spotlight.url");
-	const configuredUrl = typeof rawUrl === "string" ? rawUrl.trim() : "";
+	let configuredUrl = "";
+	if (rawUrl !== undefined && rawUrl !== null) {
+		if (typeof rawUrl !== "string") return undefined;
+		configuredUrl = rawUrl.trim();
+	}
 	let url: string | undefined;
 	if (configuredUrl) {
 		try {
@@ -148,13 +152,16 @@ export function resolveSpotlightConfig(settings: Settings | undefined): Spotligh
 		}
 		url = configuredUrl;
 	}
-	const configuredTimeoutMs = Math.trunc(settings.get("spotlight.timeoutMs") ?? 2_000);
-	const timeoutMs = Math.min(
-		SPOTLIGHT_TIMEOUT_MAX_MS,
-		Math.max(1, Number.isFinite(configuredTimeoutMs) ? configuredTimeoutMs : 2_000),
-	);
-	const configuredMinBytes = Math.trunc(settings.get("spotlight.minBytes") ?? SPOTLIGHT_MIN_BYTES_DEFAULT);
-	const minBytes = Math.max(1, Number.isFinite(configuredMinBytes) ? configuredMinBytes : SPOTLIGHT_MIN_BYTES_DEFAULT);
+	const rawTimeoutMs = settings.get("spotlight.timeoutMs");
+	const configuredTimeoutMs =
+		typeof rawTimeoutMs === "number" && Number.isFinite(rawTimeoutMs) ? Math.trunc(rawTimeoutMs) : 2_000;
+	const timeoutMs = Math.min(SPOTLIGHT_TIMEOUT_MAX_MS, Math.max(1, configuredTimeoutMs));
+	const rawMinBytes = settings.get("spotlight.minBytes");
+	const configuredMinBytes =
+		typeof rawMinBytes === "number" && Number.isFinite(rawMinBytes)
+			? Math.trunc(rawMinBytes)
+			: SPOTLIGHT_MIN_BYTES_DEFAULT;
+	const minBytes = Math.max(1, configuredMinBytes);
 	return {
 		...(url !== undefined ? { url } : {}),
 		timeoutMs,
@@ -237,13 +244,70 @@ export async function createOutboundRedactor(
 
 /**
  * Create the scorer for a resolved config. Without a URL this returns the
- * built-in local BM25 scorer (no network, no redaction needed). With a URL it
- * returns the HTTP scorer, or undefined when secret redaction cannot be
- * prepared so unredacted tool output is never sent.
+ * built-in local BM25 scorer (no network); secret masking is still prepared
+ * when enabled so rendered lines and saved artifacts cannot leak secrets. With
+ * a URL it returns the HTTP scorer. A secret-redaction setup failure returns a
+ * typed failure so callers can record `redaction-failed` instead of a generic
+ * scorer error.
  */
 export interface SpotlightDecisionAuthContext {
 	readonly authStorage?: DecisionCredentialStore;
 	readonly credentialSessionId?: string;
+}
+
+export interface SpotlightScorerSetupResult {
+	readonly scorer?: SpotlightScorer;
+	readonly failure?: "redaction-failed" | "scorer-error";
+}
+
+export async function createSpotlightScorerDetailed(
+	settings: Settings,
+	config: SpotlightConfig,
+	secretSnapshot?: OutboundSecretSnapshot,
+	decisionAuth?: SpotlightDecisionAuthContext,
+): Promise<SpotlightScorerSetupResult> {
+	let redactor: OutboundRedactor | undefined;
+	try {
+		redactor = await createOutboundRedactor(settings, secretSnapshot);
+	} catch {
+		return { failure: "redaction-failed" };
+	}
+	try {
+		if (!config.url) {
+			const decisionConfig = resolveSpotlightDecisionConfig(settings);
+			if (!decisionConfig) {
+				return {
+					scorer: new Bm25SpotlightScorer({
+						...(redactor === undefined ? {} : { redact: redactor.redact, hasRegexRedaction: redactor.hasRegex }),
+					}),
+				};
+			}
+			return {
+				scorer: new Bm25DecisionFallbackScorer({
+					backend: decisionConfig.backend,
+					...(decisionConfig.model === undefined ? {} : { model: decisionConfig.model }),
+					...(decisionConfig.baseUrl === undefined ? {} : { baseUrl: decisionConfig.baseUrl }),
+					...(decisionAuth?.authStorage === undefined ? {} : { authStorage: decisionAuth.authStorage }),
+					...(decisionAuth?.credentialSessionId === undefined
+						? {}
+						: { credentialSessionId: decisionAuth.credentialSessionId }),
+					redact: redactor?.redact,
+					hasRegexRedaction: redactor?.hasRegex ?? false,
+					timeoutMs: decisionConfig.timeoutMs,
+				}),
+			};
+		}
+		return {
+			scorer: new HttpSpotlightScorer({
+				url: config.url,
+				timeoutMs: config.timeoutMs,
+				redact: redactor?.redact,
+				hasRegexRedaction: redactor?.hasRegex ?? false,
+			}),
+		};
+	} catch {
+		return { failure: "scorer-error" };
+	}
 }
 
 export async function createSpotlightScorer(
@@ -252,39 +316,7 @@ export async function createSpotlightScorer(
 	secretSnapshot?: OutboundSecretSnapshot,
 	decisionAuth?: SpotlightDecisionAuthContext,
 ): Promise<SpotlightScorer | undefined> {
-	if (!config.url) {
-		const decisionConfig = resolveSpotlightDecisionConfig(settings);
-		if (!decisionConfig) return new Bm25SpotlightScorer();
-		let redactor: OutboundRedactor | undefined;
-		try {
-			redactor = await createOutboundRedactor(settings, secretSnapshot);
-		} catch {
-			return undefined;
-		}
-		return new Bm25DecisionFallbackScorer({
-			backend: decisionConfig.backend,
-			...(decisionConfig.model === undefined ? {} : { model: decisionConfig.model }),
-			...(decisionConfig.baseUrl === undefined ? {} : { baseUrl: decisionConfig.baseUrl }),
-			...(decisionAuth?.authStorage === undefined ? {} : { authStorage: decisionAuth.authStorage }),
-			...(decisionAuth?.credentialSessionId === undefined
-				? {}
-				: { credentialSessionId: decisionAuth.credentialSessionId }),
-			redact: redactor?.redact,
-			hasRegexRedaction: redactor?.hasRegex ?? false,
-			timeoutMs: decisionConfig.timeoutMs,
-		});
-	}
-	try {
-		const redactor = await createOutboundRedactor(settings, secretSnapshot);
-		return new HttpSpotlightScorer({
-			url: config.url,
-			timeoutMs: config.timeoutMs,
-			redact: redactor?.redact,
-			hasRegexRedaction: redactor?.hasRegex ?? false,
-		});
-	} catch {
-		return undefined;
-	}
+	return (await createSpotlightScorerDetailed(settings, config, secretSnapshot, decisionAuth)).scorer;
 }
 
 /** True for a JSON object/array protocol payload; those results are left untouched. */

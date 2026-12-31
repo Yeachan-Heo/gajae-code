@@ -33,7 +33,7 @@ import {
 	truncateTail,
 } from "../session/streaming-output";
 import {
-	createSpotlightScorer,
+	createSpotlightScorerDetailed,
 	isJsonProtocolText,
 	type OutboundSecretSnapshot,
 	resolveSpotlightConfig,
@@ -1781,11 +1781,12 @@ async function shapeSearchResultWithSpotlight(args: {
 		}
 	}
 
-	const scorer = await createSpotlightScorer(settings, config, args.secretSnapshot, {
+	const scorerSetup = await createSpotlightScorerDetailed(settings, config, args.secretSnapshot, {
 		...(context?.modelRegistry?.authStorage === undefined ? {} : { authStorage: context.modelRegistry.authStorage }),
 		...(context?.credentialSessionId === undefined ? {} : { credentialSessionId: context.credentialSessionId }),
 	});
-	if (!scorer) return skip("scorer-error");
+	if (!scorerSetup.scorer) return skip(scorerSetup.failure ?? "scorer-error");
+	const scorer = scorerSetup.scorer;
 
 	const existingArtifactId = existingMeta?.truncation?.artifactId;
 	const outcome = await shapeSpotlightResultDetailed({

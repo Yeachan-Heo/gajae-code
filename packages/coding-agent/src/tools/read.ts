@@ -540,7 +540,6 @@ export async function tryLogReadPreview(args: {
 	const outputMaxColumns = resolveOutputMaxColumns(args.settings);
 	if (args.columnTruncated > 0) return skip("column-truncated");
 	if (args.rawCapture === undefined || args.rawCapture.overflow) return skip("bytes-limit");
-	if (args.totalFileLines > SPOTLIGHT_LOG_PREVIEW_MAX_LINES) return skip("lines-limit");
 	if (args.rawCapture.changed === true || args.rawCapture.totalBytes !== args.fileSize) {
 		return skip("file-changed-during-read");
 	}
@@ -553,6 +552,8 @@ export async function tryLogReadPreview(args: {
 	} catch {
 		return skip("invalid-utf8");
 	}
+	const logicalLines = decoded.length === 0 ? 0 : countLogNewlines(decoded) + (decoded.endsWith("\n") ? 0 : 1);
+	if (logicalLines > SPOTLIGHT_LOG_PREVIEW_MAX_LINES) return skip("lines-limit");
 	if (decoded.includes("\n<<<<<<< ") || decoded.startsWith("<<<<<<< ")) return skip("conflict-markers");
 	if (activeOutputRedactionFailed()) return skip("redaction-failed");
 	const redactor = activeOutputRedactor();

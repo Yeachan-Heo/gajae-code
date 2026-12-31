@@ -492,6 +492,26 @@ describe("read tool log preview integration", () => {
 		}
 	});
 
+	test("accepts a newline-terminated log at the 10,000-line preview limit", async () => {
+		const root = await makeTemp("spotlight-read-preview-10k-");
+		const logPath = path.join(root, "limit.log");
+		await fs.writeFile(logPath, `${Array.from({ length: 10_000 }, () => "same line").join("\n")}\n`);
+		const settings = Settings.isolated({ "spotlight.enabled": true });
+		try {
+			const result = await wrappedRead(root, settings).execute(
+				"read-preview-10k",
+				{ path: logPath },
+				undefined,
+				undefined,
+				{ settings } as AgentToolContext,
+			);
+			expect(logDecision(result)?.reason).toBe("exact-reversible");
+			expect(textOf(result)).toContain("[log-preview v1");
+		} finally {
+			await settings.close();
+		}
+	});
+
 	test("only the first plain read of the same log takes the preview path", async () => {
 		const root = await makeTemp("spotlight-read-first-only-");
 		const logPath = path.join(root, "repeat.log");

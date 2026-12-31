@@ -150,17 +150,20 @@ left untouched.
 When `secrets.enabled` is on, the complete source is redacted before it is split
 into scoring items so multiline secrets that span line items are masked, and
 context strings (including `searchTerms`) are redacted too. Plain and
-regex-configured secrets are both covered. Spotlight captures the active secret
-set when the tool is admitted and unions it with the completion-time load, so a
-secrets file that is removed or rewritten while a command runs cannot drop
-redaction for that command's egress. A search artifact saved by Spotlight uses
-the same line-preserving masker before storing it; a masked copy that cannot
-preserve line mapping or exceeds the artifact byte cap is rejected rather than
-saved as an incomplete “full output”. A missing secrets file is a valid empty
-configuration, while any read, parse, or validation failure refuses the HTTP
-scorer request and masked artifact save. **Outbound masking applies only when
-`secrets.enabled` is on**; with it off, HTTP scorer output is sent and artifacts
-are saved as-is. The built-in BM25 scorer makes no outbound request.
+regex-configured secrets are both covered, including for the built-in local
+BM25 scorer. Shaped output renders the verified redacted lines (not the raw
+lines), so omitted secret fragments cannot reappear around gap markers. Spotlight
+captures the active secret set when the tool is admitted and unions it with the
+completion-time load, so a secrets file that is removed or rewritten while a
+command runs cannot drop redaction for that command's egress or artifacts. Search
+and Bash artifacts saved by Spotlight use the same line-preserving masker before
+storing them; a masked copy that cannot preserve line mapping or exceeds the
+artifact byte cap is rejected rather than saved as an incomplete “full output”. A
+missing secrets file is a valid empty configuration, while any read, parse, or
+validation failure refuses the Spotlight scorer and masked artifact save.
+**Outbound masking applies only when `secrets.enabled` is on**; with it off,
+HTTP scorer output is sent and artifacts are saved as-is. The built-in BM25
+scorer makes no outbound request.
 
 ## Scorer wire format
 
@@ -392,9 +395,10 @@ bytes byte-for-byte before the shorter display is used. Limits are 512 KiB,
 10,000 lines and 120 records. The preview consumes the already-authorized and
 masked read stream; it does not perform a second filesystem read. Explicit line
 ranges and `:raw` are unchanged. Any limit, invalid UTF-8, redaction layout
-change, line-numbering conflict, column cap, conflict marker, cancellation, or
-file size/mtime change during the read falls back to today's read output and
-records a local skip reason.
+change, line-numbering conflict, column cap, conflict marker, or file
+size/mtime change during the read falls back to today's read output and records
+a local skip reason. Cancellation aborts the read before preview instead of
+returning a fallback receipt.
 
 Only the first plain read of a given log per ReadTool instance takes the
 preview path; later plain reads use normal read behavior. `spotlight.preview.lossy` is a separate setting, off by default and experimental.

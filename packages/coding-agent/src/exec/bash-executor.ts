@@ -29,7 +29,8 @@ import {
 	truncateHeadBytes,
 } from "../session/streaming-output";
 import {
-	createSpotlightScorer,
+	createOutboundRedactor,
+	createSpotlightScorerDetailed,
 	isJsonProtocolText,
 	loadOutboundSecretSnapshot,
 	type OutboundSecretSnapshot,
@@ -675,20 +676,30 @@ export async function shapeBashWithSpotlight(input: {
 			if (countSpotlightSourceNewlines(input.sourceText) !== rawNewlines) return skip("not-eligible");
 		}
 
-		const scorer = await createSpotlightScorer(
+		const setup = await createSpotlightScorerDetailed(
 			input.settings,
 			input.config,
 			input.secretSnapshot,
 			input.decisionAuth,
 		);
-		if (!scorer) return skip("scorer-error");
+		if (!setup.scorer) return skip(setup.failure ?? "scorer-error");
+		const scorer = setup.scorer;
 		// Column caps can split a regex-configured secret before whole-source redaction
 		// sees it, leaving an unmatchable prefix. Refuse scoring when cuts occurred.
 		if ((input.baseline.columnTruncatedLines ?? 0) > 0 && scorer.usesRegexRedaction?.() === true) {
 			return skip("not-eligible");
 		}
+		const mask = input.settings.get("secrets.enabled") === true ? scorer.redactSource?.bind(scorer) : undefined;
+		const maskedSourceText = mask ? mask(input.sourceText) : input.sourceText;
+		if (mask && countSpotlightSourceNewlines(maskedSourceText) !== countSpotlightSourceNewlines(input.sourceText)) {
+			return skip("redaction-layout-change");
+		}
+		const maskingActive = maskedSourceText !== input.sourceText;
+		if (maskingActive && Buffer.byteLength(maskedSourceText, "utf-8") > DEFAULT_ARTIFACT_MAX_BYTES) {
+			return skip("too-large");
+		}
 
-		const existingArtifactId = baselineArtifactComplete ? input.baseline.artifactId : undefined;
+		const existingArtifactId = baselineArtifactComplete && !maskingActive ? input.baseline.artifactId : undefined;
 		if (!existingArtifactId && (input.baseline.artifactFailureDiagnostic || !input.artifactPublisher)) {
 			return skip("artifact-failure");
 		}
@@ -713,8 +724,20 @@ export async function shapeBashWithSpotlight(input: {
 					? undefined
 					: async (): Promise<string | undefined> => {
 							if (!artifactPublisher || input.signal?.aborted) return undefined;
+							const maskedOriginal = mask ? mask(input.sourceText) : input.sourceText;
+							if (
+								mask &&
+								(countSpotlightSourceNewlines(maskedOriginal) !==
+									countSpotlightSourceNewlines(input.sourceText) ||
+									Buffer.byteLength(maskedOriginal, "utf-8") > DEFAULT_ARTIFACT_MAX_BYTES)
+							) {
+								return undefined;
+							}
 							const outcome = await awaitBoundedArtifactOperation(() =>
-								artifactPublisher(input.sourceText, { totalBytes: sourceBytes, omittedBytes: 0 }),
+								artifactPublisher(maskedOriginal, {
+									totalBytes: Buffer.byteLength(maskedOriginal, "utf-8"),
+									omittedBytes: 0,
+								}),
 							);
 							if (outcome.status !== "settled") return undefined;
 							const published = outcome.value;
@@ -1187,15 +1210,44 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			spotlightConfig !== undefined &&
 			spotlightConfig.url === undefined &&
 			resolveSpotlightDecisionConfig(settings) !== undefined;
+		let spotlightContextLoadFailed = false;
 		if (spotlightConfig && spotlightSource?.complete && spotlightSource.text.length > 0 && !minimized) {
 			const context = await loadSpotlightContext();
+			if (context === undefined && settings.get("secrets.enabled") === true) {
+				spotlightContextLoadFailed = true;
+			}
 			const exhaustiveSourceBytes = Buffer.byteLength(spotlightSource.text, "utf-8");
+			let exhaustiveRedactionFailed = false;
+			let exhaustiveMask: ((text: string) => string) | undefined;
+			if (
+				context &&
+				spotlightConfig.exhaustiveEnabled &&
+				isExhaustiveRequest(context) &&
+				!spotlightSecretSnapshotFailed &&
+				settings.get("secrets.enabled") === true
+			) {
+				try {
+					exhaustiveMask = (await createOutboundRedactor(settings, spotlightSecretSnapshot))?.redact;
+				} catch {
+					exhaustiveRedactionFailed = true;
+				}
+			}
+			let exhaustiveSourceText = spotlightSource.text;
+			if (exhaustiveMask) {
+				const maskedSource = exhaustiveMask(spotlightSource.text);
+				if (countSpotlightSourceNewlines(maskedSource) !== countSpotlightSourceNewlines(spotlightSource.text)) {
+					exhaustiveRedactionFailed = true;
+				} else {
+					exhaustiveSourceText = maskedSource;
+				}
+			}
 			if (
 				context &&
 				spotlightConfig.exhaustiveEnabled &&
 				isExhaustiveRequest(context) &&
 				exhaustiveSourceBytes >= spotlightTriggerBytes(spotlightConfig, "bash") &&
 				!spotlightSecretSnapshotFailed &&
+				!exhaustiveRedactionFailed &&
 				!isJsonProtocolText(spotlightSource.text)
 			) {
 				const baselineMeta = new OutputMetaBuilder();
@@ -1207,7 +1259,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				const exhaustiveBudget =
 					resolveSpotlightExhaustiveMaxInlineBytes(settings) - Buffer.byteLength(noticeText, "utf-8");
 				const projectionResult = await buildExhaustiveProjection({
-					sourceText: spotlightSource.text,
+					sourceText: exhaustiveSourceText,
 					matchMode: "all-lines",
 					maxInlineBytes: exhaustiveBudget,
 					signal: options?.signal,
@@ -1215,9 +1267,18 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 						? {
 								saveArtifact: async (original: string): Promise<string | undefined> => {
 									if (!options.artifactPublisher || options.signal?.aborted) return undefined;
+									const maskedOriginal = exhaustiveMask ? exhaustiveMask(original) : original;
+									if (
+										exhaustiveMask &&
+										(countSpotlightSourceNewlines(maskedOriginal) !==
+											countSpotlightSourceNewlines(original) ||
+											Buffer.byteLength(maskedOriginal, "utf-8") > DEFAULT_ARTIFACT_MAX_BYTES)
+									) {
+										return undefined;
+									}
 									const outcome = await awaitBoundedArtifactOperation(() =>
-										options.artifactPublisher!(original, {
-											totalBytes: Buffer.byteLength(original, "utf-8"),
+										options.artifactPublisher!(maskedOriginal, {
+											totalBytes: Buffer.byteLength(maskedOriginal, "utf-8"),
 											omittedBytes: 0,
 										}),
 									);
@@ -1249,7 +1310,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 						reason: projection.completeInOutput ? "complete-list" : "pageable-original",
 						sourceBytes: Buffer.byteLength(spotlightSource.text, "utf-8"),
 						triggerBytes: spotlightTriggerBytes(spotlightConfig, "bash"),
-						tokensBefore: estimateTextTokensHeuristic(baselineText),
+						tokensBefore: estimateTextTokensHeuristic(baselineText + noticeText),
 						tokensAfter: estimateTextTokensHeuristic(projection.text + noticeText),
 						...spotlightConfigProof(spotlightConfig),
 						decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
@@ -1273,7 +1334,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 						sourceBytes: Buffer.byteLength(spotlightSource.text, "utf-8"),
 						triggerBytes: spotlightTriggerBytes(spotlightConfig, "bash"),
 						...spotlightConfigProof(spotlightConfig),
-						decisionFallback: { enabled: false, attempted: false },
+						decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
 					};
 				}
 			}
@@ -1310,7 +1371,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 					outcome: "skipped",
 					reason:
 						options?.spotlightContextFailureReason ??
-						(spotlightSecretSnapshotFailed ? "redaction-failed" : "not-eligible"),
+						(spotlightSecretSnapshotFailed || spotlightContextLoadFailed ? "redaction-failed" : "not-eligible"),
 					sourceBytes: Buffer.byteLength(spotlightSource.text, "utf-8"),
 					triggerBytes: spotlightTriggerBytes(spotlightConfig, "bash"),
 					...spotlightConfigProof(spotlightConfig),

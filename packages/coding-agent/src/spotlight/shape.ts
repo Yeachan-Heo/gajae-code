@@ -44,7 +44,7 @@ const ERROR_OR_FAILURE_PATTERN =
 // response/access-log forms stay protected. HTTP 2xx/3xx success and redirect
 // statuses are shaped like any other line.
 const STATUS_PATTERN =
-	/\b(?:exit\s+(?:code|status)|exited\s+with|command\s+exited|status(?:_code)?"?\s*[:=]\s*(?:-?\d{1,2}|1\d{2}|[4-9]\d{2})|HTTP\/\d(?:\.\d)?"?\s+[45]\d{2})\b/i;
+	/\b(?:exit\s+(?:code|status)|exited\s+with|command\s+exited|status(?:_code)?"?\s*[:=]\s*(?:-\d+|\d{1,2}|1\d{2}|[4-9]\d{2})|HTTP\/\d(?:\.\d)?"?\s+[45]\d{2})\b/i;
 /** Prior blanket status guard kept for `spotlight.guards.enabled: false` ON-only ablation. */
 const LEGACY_STATUS_PATTERN =
 	/\b(?:exit\s+(?:code|status)|exited\s+with|command\s+exited|status(?:_code)?"?\s*[:=]\s*-?\d+|HTTP\/\d(?:\.\d)?"?\s+[45]\d{2})\b/i;
@@ -580,6 +580,7 @@ export async function shapeSpotlightResultDetailed(input: ShapeSpotlightInput): 
 			}
 		}
 
+		const renderLines = scoringLines;
 		const alwaysKept = new Set<number>();
 		for (let i = 0; i < FORCED_HEAD_LINES; i++) alwaysKept.add(i);
 		for (let i = lines.length - FORCED_TAIL_LINES; i < lines.length; i++) alwaysKept.add(i);
@@ -668,7 +669,7 @@ export async function shapeSpotlightResultDetailed(input: ShapeSpotlightInput): 
 			input.toolKind === "bash" && input.baselineTruncated === true ? 0 : SPOTLIGHT_MIN_SAVED_TOKENS;
 
 		const selectionInputBase = {
-			lines,
+			lines: renderLines,
 			fenced,
 			trailingNewline,
 			toolKind: input.toolKind,
@@ -698,7 +699,7 @@ export async function shapeSpotlightResultDetailed(input: ShapeSpotlightInput): 
 			let removalCursor = 0;
 			while (true) {
 				if (kept.size >= lines.length) return null;
-				const final = render(lines, kept, artifactId, trailingNewline, fenced, input.toolKind, prefixes);
+				const final = render(renderLines, kept, artifactId, trailingNewline, fenced, input.toolKind, prefixes);
 				const visible = final.text + suffix;
 				const textBytes = Buffer.byteLength(final.text, "utf-8");
 				const visibleBytes = Buffer.byteLength(visible, "utf-8");
@@ -726,7 +727,8 @@ export async function shapeSpotlightResultDetailed(input: ShapeSpotlightInput): 
 							while (pruned) {
 								pruned = false;
 								for (let index = 0; index < lines.length; index++) {
-									if (!kept.has(index) || alwaysKept.has(index) || !/^#{1,2}\s/.test(lines[index]!)) continue;
+									if (!kept.has(index) || alwaysKept.has(index) || !/^#{1,2}\s/.test(renderLines[index]!))
+										continue;
 									const stillNeeded = [...kept].some(
 										keptIndex =>
 											keptIndex !== index && (searchDependencies.get(keptIndex) ?? []).includes(index),
