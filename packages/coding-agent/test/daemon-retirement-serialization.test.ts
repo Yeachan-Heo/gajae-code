@@ -778,6 +778,40 @@ describe("config root that older versions resolved outside the home directory", 
 		expect(output).not.toContain("RETIRED");
 	}, 30_000);
 
+	async function startCli(root: string, env: Record<string, string>): Promise<string> {
+		const home = path.join(root, "home", "user");
+		await fsp.mkdir(home, { recursive: true });
+		const childEnv: Record<string, string | undefined> = { ...process.env, HOME: home, USERPROFILE: home };
+		for (const key of ["GJC_CODING_AGENT_DIR", "PI_CODING_AGENT_DIR", "GJC_CONFIG_DIR", "PI_CONFIG_DIR"])
+			delete childEnv[key];
+		const child = Bun.spawn(
+			[
+				process.execPath,
+				path.resolve(import.meta.dir, "../src/cli.ts"),
+				"-p",
+				"--model",
+				"no-such-provider/no-such-model",
+				"hi",
+			],
+			{ cwd: home, env: { ...childEnv, ...env }, stdin: "ignore", stdout: "ignore", stderr: "pipe" },
+		);
+		const stderr = await new Response(child.stderr).text();
+		await child.exited;
+		return stderr;
+	}
+
+	test("startup names the old agent directory only while an update is unfinished there", async () => {
+		const root = await tempAgentDir();
+		const oldAgentDir = path.join(root, "home", "cfg", "agent");
+		const guidance = `Set GJC_CODING_AGENT_DIR to ${oldAgentDir} `;
+		expect(await startCli(root, { GJC_CONFIG_DIR: "/../cfg" })).not.toContain(guidance);
+
+		const intentPath = daemonPaths(oldAgentDir).recoveryIntent;
+		await Bun.write(intentPath, "{}");
+		expect(await startCli(root, { GJC_CONFIG_DIR: "/../cfg" })).toContain(guidance);
+		expect(await Bun.file(intentPath).exists()).toBe(true);
+	}, 90_000);
+
 	test("retires normally once the old agent directory is selected explicitly", async () => {
 		const agentDir = path.join(await tempAgentDir(), "cfg", "agent");
 		const { output } = await runRecovery(
