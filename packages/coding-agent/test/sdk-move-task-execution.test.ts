@@ -186,7 +186,7 @@ async function createHarness(
 	handler: (context: Context) => Promise<MockResponse>,
 	storage: "managed" | "explicit" = "managed",
 	providerSessionId?: string,
-	options?: { forkContext?: boolean },
+	options?: { forkContext?: boolean; autorouting?: boolean },
 ): Promise<Harness> {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-sdk-task-move-execution-"));
 	const cwdA = path.join(root, "workspace-a");
@@ -205,6 +205,12 @@ async function createHarness(
 		"task.maxConcurrency": 1,
 		"task.enableLsp": false,
 		"task.agentModelOverrides": { executor: `${provider}/${MODEL_ID}`, critic: `${provider}/${MODEL_ID}` },
+		...(options?.autorouting
+			? {
+					"task.autorouting.enabled": true,
+					"task.autorouting.tiers": { fast: [`${provider}/${MODEL_ID}`] },
+				}
+			: {}),
 		...(options?.forkContext ? { "task.forkContext.enabled": true } : {}),
 		"bash.autoBackground.enabled": false,
 		"bashInterceptor.enabled": false,
@@ -1818,6 +1824,112 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			]);
 			const job = harness.manager.getJob(jobId);
 			if (!job) throw new Error("Expected the admitted managed Task job");
+			let jobSettled = false;
+			const observedJob = job.promise.then(
+				() => {
+					jobSettled = true;
+				},
+				() => {
+					jobSettled = true;
+				},
+			);
+			await waitForFile(readyPath);
+			SessionManagerTestHooks.beforeRewriteFence = async () => {
+				if (paused || !parent.hasPendingCwdMove()) return;
+				paused = true;
+				rewriteEntered.resolve();
+				await releaseRewrite.promise;
+			};
+			const moving = parent.moveTo(harness.cwdB);
+			await rewriteEntered.promise;
+			expect(parent.hasPendingCwdMove()).toBe(true);
+			await Bun.write(goPath, "go");
+			await waitForFile(donePath);
+			await Bun.sleep(25);
+			expect(jobSettled).toBe(false);
+			expect(await countFilesContaining(harness.root, spillMarker)).toBe(0);
+			releaseRewrite.resolve();
+			await expect(moving).resolves.toBeUndefined();
+			await observedJob;
+			expect(jobSettled).toBe(true);
+			expect(parent.getCwd()).toBe(harness.cwdB);
+			expect(parent.getSessionFile()).not.toBe(file);
+			expect(recordFor(harness.manager, "A-first")?.status).toBe("completed");
+			const artifacts = parent.getArtifactManager();
+			if (!artifacts) throw new Error("Expected the destination managed artifact manager");
+			expect(artifacts.getManagedStore()).toBeDefined();
+			expect(await countArtifactFilesContaining(artifacts.dir, spillMarker)).toBeGreaterThan(0);
+		} finally {
+			releaseRewrite.resolve();
+			await Bun.write(goPath, "go").catch(() => undefined);
+			SessionManagerTestHooks.beforeRewriteFence = previousRewriteFence;
+			setAgentDir(previousDir);
+			await harness.dispose();
+			await fs.rm(root, { recursive: true, force: true }).catch(() => undefined);
+		}
+	}, 60_000);
+
+	it("delivery proof: holds an actual managed autorouting staged child's Bash spill at the parent move lease boundary", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-sdk-autorouting-staged-delivery-proof-"));
+		const readyPath = path.join(root, "autorouting-spill-ready");
+		const goPath = path.join(root, "autorouting-spill-go");
+		const donePath = path.join(root, "autorouting-spill-done");
+		const assignmentToken = "autorouting-staged-delivery-proof-assignment";
+		const spillMarker = "managed-stage-spill-delivery-proof";
+		const command = `printf ready > '${readyPath}'; while [ ! -f '${goPath}' ]; do sleep 0.02; done; part1='managed-stage-spill'; part2='-delivery-proof'; line="$part1$part2"; i=0; while [ "$i" -lt 240 ]; do printf '%s\\n' "$line"; i=$((i + 1)); done; printf done > '${donePath}'`;
+		let childTurns = 0;
+		const harness = await createHarness(
+			async context => {
+				const latestUser = context.messages.toReversed().find(message => message.role === "user");
+				const text = latestUser
+					? typeof latestUser.content === "string"
+						? latestUser.content
+						: latestUser.content
+								.filter(block => block.type === "text")
+								.map(block => block.text)
+								.join("\n")
+					: "";
+				if (!text.includes(assignmentToken)) return stopReply("Parent notification received.");
+				childTurns += 1;
+				if (childTurns === 1) {
+					return {
+						content: [
+							{
+								type: "toolCall",
+								id: "autorouting-staged-delivery-proof-bash",
+								name: "bash",
+								arguments: { command, timeout: 20 },
+							},
+						],
+						stopReason: "toolUse",
+					};
+				}
+				return yieldCall("A-first");
+			},
+			"managed",
+			undefined,
+			{ autorouting: true },
+		);
+		const previousDir = getAgentDir();
+		const previousRewriteFence = SessionManagerTestHooks.beforeRewriteFence;
+		const parent = harness.session.sessionManager;
+		const file = parent.getSessionFile();
+		if (!file) throw new Error("Expected a managed transcript file");
+		const rewriteEntered = Promise.withResolvers<void>();
+		const releaseRewrite = Promise.withResolvers<void>();
+		let paused = false;
+		try {
+			setAgentDir(harness.root);
+			const jobId = await admit(harness, "autorouting-staged-delivery-proof", [
+				{
+					id: "A-first",
+					description: "managed autorouting staged delivery proof",
+					assignment: `${assignmentToken}: run the gated Bash command and emit its spill output.`,
+					tier: "fast",
+				},
+			]);
+			const job = harness.manager.getJob(jobId);
+			if (!job) throw new Error("Expected the admitted autorouting Task job");
 			let jobSettled = false;
 			const observedJob = job.promise.then(
 				() => {

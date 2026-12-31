@@ -10417,6 +10417,8 @@ export class SessionManager {
 	#stagedArtifactOwner?: { parent: ArtifactManager; attempt: ArtifactManager };
 	#stagedCommitArtifacts: { parent: ArtifactManager; attempt: ArtifactManager } | undefined;
 	#stagedMutation: Promise<void> | undefined;
+	#stagedParentMoveLease?: { release: () => void };
+	#stagedParentArtifactsResolver?: () => ArtifactManager;
 	#preparedNewSessionCleanupInProgress = false;
 	/** Active cold-sidecar runtime (retirement + lazy resolution). Undefined when disabled. */
 	#sidecarRuntime: SessionMemorySidecarRuntime | undefined = undefined;
@@ -15367,6 +15369,33 @@ export class SessionManager {
 		}
 	}
 
+	async #acquireStagedParentMoveLease(manager: ArtifactManager, waitForSettlement: boolean): Promise<void> {
+		for (;;) {
+			let pendingOwner: SessionManager | undefined;
+			for (const owner of artifactManagerOwnerSessions.get(manager) ?? []) {
+				if (owner === this) continue;
+				if (owner.#moveRecoveryRequired) throw new Error("session_move_recovery_required");
+				if (owner.#artifactPublicationBarrier) {
+					pendingOwner = owner;
+					break;
+				}
+			}
+			if (!pendingOwner || !waitForSettlement) break;
+			await pendingOwner.#awaitMovePublicationSettlement();
+		}
+		this.#releaseStagedParentMoveLease();
+		this.#stagedParentMoveLease = {
+			release: acquireSharedArtifactPublicationLease(manager),
+		};
+	}
+
+	#releaseStagedParentMoveLease(): void {
+		const lease = this.#stagedParentMoveLease;
+		if (!lease) return;
+		this.#stagedParentMoveLease = undefined;
+		lease.release();
+	}
+
 	async #enterArtifactPublication(): Promise<() => void> {
 		for (;;) {
 			if (this.#moveRecoveryRequired) throw new Error("session_move_recovery_required");
@@ -17225,6 +17254,18 @@ export class SessionManager {
 		this.#managedTranscriptRelocationParentArtifacts = undefined;
 	}
 
+	#installPromotedStagedRelocationResolver(expectedParent: ArtifactManager | undefined): void {
+		const resolver = this.#stagedParentArtifactsResolver;
+		if (!resolver) return;
+		this.#stagedParentArtifactsResolver = undefined;
+		if (!expectedParent) throw new Error("managed_transcript_relocation_parent_authority_unavailable");
+		const currentParent = resolver();
+		if (currentParent !== expectedParent || this.#adoptedArtifactManager !== expectedParent)
+			throw new Error("managed_transcript_relocation_parent_authority_unavailable");
+		expectedParent.assertManagedBinding();
+		this.registerManagedTranscriptRelocationResolver(resolver);
+	}
+
 	#refreshManagedTranscriptRelocation(sessionFile = this.#sessionFile): void {
 		const currentSessionFile = this.#sessionFile;
 		const resolver = this.#managedTranscriptRelocationResolver;
@@ -17252,7 +17293,8 @@ export class SessionManager {
 		if (path.basename(nextSessionFile) !== transcriptName)
 			throw new Error("managed_transcript_relocation_transcript_name_mismatch");
 
-		if (this.#stagedPublication) throw new Error("managed_transcript_relocation_staged_publication_unavailable");
+		if (this.#stagedPublication && !this.#stagedPublication.committed)
+			throw new Error("managed_transcript_relocation_staged_publication_unavailable");
 		if (this.#persistWriter || this.#persistWriterPath)
 			throw new Error("managed_transcript_relocation_writer_unavailable");
 		if (this.#boundedManagedSource) throw new Error("managed_transcript_relocation_bounded_source_unavailable");
@@ -22694,6 +22736,8 @@ export class SessionManager {
 		this.#ownershipClaims.recordTranscript();
 		this.#ownershipClaims.releaseAll();
 		this.#clearManagedTranscriptRelocationResolver();
+		this.#stagedParentArtifactsResolver = undefined;
+		this.#releaseStagedParentMoveLease();
 		const runtime = this.#sidecarRuntime;
 		if (runtime) {
 			runtime.enabled = false;
@@ -29852,7 +29896,7 @@ export class SessionManager {
 		};
 		const parentArtifacts =
 			artifactParent ?? new ArtifactManager(finalPath.endsWith(".jsonl") ? finalPath.slice(0, -6) : finalPath);
-		return manager.#initializeStagedSession(parentArtifacts);
+		return manager.#initializeStagedSession(parentArtifacts, false);
 	}
 
 	/** Managed-authority variant of {@link openStaged}; also requires FileSessionStorage. */
@@ -29865,6 +29909,8 @@ export class SessionManager {
 		filesystemScope?: FilesystemScope,
 		cwd: string = getProjectDir(),
 		artifactParent?: ArtifactManager,
+		parentArtifactsResolver?: () => ArtifactManager,
+		parentPublicationHeld = false,
 	): Promise<SessionManager> {
 		assertStagedSessionInputs(attemptId, storage);
 
@@ -29904,10 +29950,11 @@ export class SessionManager {
 			committed: false,
 			discarded: false,
 		};
-		return manager.#initializeStagedSession(artifactParent ?? new ArtifactManager(store));
+		manager.#stagedParentArtifactsResolver = parentArtifactsResolver;
+		return manager.#initializeStagedSession(artifactParent ?? new ArtifactManager(store), parentPublicationHeld);
 	}
 
-	async #initializeStagedSession(parent: ArtifactManager): Promise<SessionManager> {
+	async #initializeStagedSession(parent: ArtifactManager, parentPublicationHeld: boolean): Promise<SessionManager> {
 		const staged = this.#stagedPublication!;
 		const assertTranscriptAbsent = (): void => {
 			staged.managedParentStore?.assertBound();
@@ -29915,28 +29962,34 @@ export class SessionManager {
 			if (fs.lstatSync(staged.stagedSessionFile, { throwIfNoEntry: false }))
 				throw new Error("Staged session attempt already exists");
 		};
-		assertTranscriptAbsent();
-		const attempt = await parent.createAttemptStaging(staged.attemptId);
+		if (staged.managedParentStore) await this.#acquireStagedParentMoveLease(parent, !parentPublicationHeld);
 		try {
-			// Issuance reserves only the artifact root. A transcript that appeared while
-			// waiting belongs to another writer and must never enter discardStaged.
 			assertTranscriptAbsent();
-			await this.#initializeFreshTranscriptAt(staged.stagedSessionFile, true);
-			this.adoptArtifactManager(attempt, parent);
-			staged.managedParentStore?.assertBound();
-			return this;
-		} catch (error) {
+			const attempt = await parent.createAttemptStaging(staged.attemptId);
 			try {
-				// No successful handoff: never infer authority to delete a transcript
-				// from the fact that initialization started, even on a late error.
-				await attempt.discardAttemptStaging();
-			} catch (cleanupError) {
-				if (isAuthorizedPendingCleanup(toError(cleanupError))) throw error;
-				throw new AggregateError(
-					[toError(error), toError(cleanupError)],
-					"Staged session open and cleanup both failed.",
-				);
+				// Issuance reserves only the artifact root. A transcript that appeared while
+				// waiting belongs to another writer and must never enter discardStaged.
+				assertTranscriptAbsent();
+				await this.#initializeFreshTranscriptAt(staged.stagedSessionFile, true);
+				this.adoptArtifactManager(attempt, parent);
+				staged.managedParentStore?.assertBound();
+				return this;
+			} catch (error) {
+				try {
+					// No successful handoff: never infer authority to delete a transcript
+					// from the fact that initialization started, even on a late error.
+					await attempt.discardAttemptStaging();
+				} catch (cleanupError) {
+					if (isAuthorizedPendingCleanup(toError(cleanupError))) throw error;
+					throw new AggregateError(
+						[toError(error), toError(cleanupError)],
+						"Staged session open and cleanup both failed.",
+					);
+				}
+				throw error;
 			}
+		} catch (error) {
+			this.#releaseStagedParentMoveLease();
 			throw error;
 		}
 	}
@@ -29999,6 +30052,9 @@ export class SessionManager {
 			!parentArtifacts?.ownsAttemptStaging(stagedManager, staged.attemptId)
 		)
 			throw new Error("Staged session artifact root does not match the staged attempt.");
+		const stagedRelocationResolver = this.#stagedParentArtifactsResolver;
+		if (stagedRelocationResolver && stagedRelocationResolver() !== parentArtifacts)
+			throw new Error("managed_transcript_relocation_parent_authority_unavailable");
 		let artifactsPublished = false;
 		let publication: "not_committed" | "unknown" | "published" = "not_committed";
 		try {
@@ -30065,6 +30121,11 @@ export class SessionManager {
 			if (!staged.deferArtifactFinalize) {
 				writeTerminalBreadcrumb(this.cwd, staged.finalSessionFile);
 				parentArtifacts.finalizeLastAttemptCommit(stagedManager);
+				try {
+					this.#installPromotedStagedRelocationResolver(parentArtifacts);
+				} finally {
+					this.#releaseStagedParentMoveLease();
+				}
 			}
 		} catch (error) {
 			const cleanupErrors: Error[] = [];
@@ -30105,6 +30166,8 @@ export class SessionManager {
 			}
 			if (cleanupErrors.length > 0)
 				throw new AggregateError([toError(error), ...cleanupErrors], "Staged publication and cleanup both failed.");
+			this.#stagedParentArtifactsResolver = undefined;
+			this.#releaseStagedParentMoveLease();
 			throw error;
 		}
 	}
@@ -30132,6 +30195,11 @@ export class SessionManager {
 		if (artifacts) artifacts.parent.finalizeLastAttemptCommit(artifacts.attempt);
 		staged.deferArtifactFinalize = false;
 		writeTerminalBreadcrumb(this.cwd, staged.finalSessionFile);
+		try {
+			this.#installPromotedStagedRelocationResolver(artifacts?.parent);
+		} finally {
+			this.#releaseStagedParentMoveLease();
+		}
 	}
 
 	/** Only the recorded generation can authorize withdrawal and subsequent artifact rollback. */
@@ -30165,6 +30233,8 @@ export class SessionManager {
 		if (artifacts) await artifacts.parent.rollbackLastAttemptCommit(artifacts.attempt);
 		staged.committed = false;
 		staged.discarded = true;
+		this.#stagedParentArtifactsResolver = undefined;
+		this.#releaseStagedParentMoveLease();
 	}
 
 	/** Refresh the owned final snapshot after post-fence session metadata is appended. */
@@ -30276,6 +30346,8 @@ export class SessionManager {
 		}
 		if (cleanupErrors.length > 0) throw new AggregateError(cleanupErrors, "Staged session cleanup failed.");
 		staged.discarded = true;
+		this.#stagedParentArtifactsResolver = undefined;
+		this.#releaseStagedParentMoveLease();
 	}
 	#removeIssuedTranscript(): void {
 		const current = this.#captureIssuedTranscript();

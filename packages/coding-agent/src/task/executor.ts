@@ -493,7 +493,6 @@ export interface ExecutorOptions {
 }
 
 export class ManagedTaskPersistence {
-	readonly #artifacts: ArtifactManager;
 	readonly #taskId: string;
 	readonly #getArtifacts: () => ArtifactManager;
 	readonly #publication?: () => SessionArtifactPublication | undefined;
@@ -504,7 +503,6 @@ export class ManagedTaskPersistence {
 		getArtifacts: () => ArtifactManager = () => artifacts,
 		publication?: () => SessionArtifactPublication | undefined,
 	) {
-		this.#artifacts = artifacts;
 		this.#taskId = validateAllocatedTaskId(taskId);
 		this.#getArtifacts = getArtifacts;
 		this.#publication = publication;
@@ -536,22 +534,31 @@ export class ManagedTaskPersistence {
 		return session;
 	}
 	async openStagedSession(cwd: string, attemptId?: string, filesystemScope?: "cwd"): Promise<SessionManager> {
-		const store = this.#artifacts.getManagedStore();
-		if (!store) throw new Error("Managed task persistence authority is unavailable");
-		this.#artifacts.assertManagedBinding();
-		const sessionFile = path.join(this.#artifacts.dir, `${this.#taskId}.jsonl`);
-		const session = await SessionManager.stagedNestedManaged(
-			sessionFile,
-			SessionManager.nestedManagedDestination(store, this.#artifacts.dir),
-			store,
-			undefined,
-			attemptId,
-			filesystemScope,
-			cwd,
-			this.#artifacts,
-		);
-		this.#artifacts.assertManagedBinding();
-		return session;
+		const open = async (parentPublicationHeld: boolean) => {
+			const artifacts = this.#getArtifacts();
+			const store = artifacts.getManagedStore();
+			if (!store) throw new Error("Managed task persistence authority is unavailable");
+			artifacts.assertManagedBinding();
+			const sessionFile = path.join(artifacts.dir, `${this.#taskId}.jsonl`);
+			const session = await SessionManager.stagedNestedManaged(
+				sessionFile,
+				SessionManager.nestedManagedDestination(store, artifacts.dir),
+				store,
+				undefined,
+				attemptId,
+				filesystemScope,
+				cwd,
+				artifacts,
+				this.#getArtifacts,
+				parentPublicationHeld,
+			);
+			artifacts.assertManagedBinding();
+			return session;
+		};
+		const publication = this.#publication?.();
+		if (!publication) return open(false);
+		if (!publication.withPublication) throw new Error("Managed Task publication authority is unavailable");
+		return publication.withPublication(() => open(true));
 	}
 
 	async publishOutput(rawOutput: string, metadata: Uint8Array): Promise<void> {
