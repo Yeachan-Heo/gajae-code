@@ -78,7 +78,7 @@ function nativeSessionStorage(): NativeManagedSessionStorage {
 	return require("@gajae-code/natives") as NativeManagedSessionStorage;
 }
 
-function managedStoragePlatform(): NodeJS.Platform {
+export function managedStoragePlatform(): NodeJS.Platform {
 	return ManagedSessionScopeTestHooks.platform ?? process.platform;
 }
 
