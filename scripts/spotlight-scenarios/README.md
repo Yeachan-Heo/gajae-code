@@ -28,7 +28,8 @@ reports `RELEVANT DROP` for each shaping arm when a held-out result keeps fewer
 known relevant lines than today's output, and checks exhaustive projection and
 exact/lossy preview behavior on the held-out fixtures; those worse held-out
 outcomes are reported alongside the fixed-set improvement rather than tuned
-away.
+away. Held-out slugs ending in `-paged` must remain uncapped and pageable: replay
+rejects them if they become capped or fit inline instead of paging.
 
 Replay `command` checks in tasks 1 and 2 are final-state agent-edit checks, not
 replay preconditions: on an untouched starting state they fail as expected

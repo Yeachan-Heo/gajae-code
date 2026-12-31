@@ -17,9 +17,9 @@
         ],
         [
           "return 7",
-                "returns 7",
-                "return value is 7",
-                "return value: 7"
+          "returns 7",
+          "return value is 7",
+          "return value: 7"
         ]
       ],
       "caseInsensitive": true

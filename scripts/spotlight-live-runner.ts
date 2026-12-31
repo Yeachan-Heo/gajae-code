@@ -472,10 +472,11 @@ async function sourceState(
 	const isExcluded = (candidate: string): boolean =>
 		excludedRelative.includes(candidate) || excludedTempPatterns.some(pattern => pattern.test(candidate));
 	const entries = parsePorcelainStatus(status.stdout).filter(entry => !entry.paths.every(isExcluded));
+	const compareCodeUnits = (left: string, right: string): number => (left < right ? -1 : left > right ? 1 : 0);
 	const sortedEntries = [...entries].sort(
 		(left, right) =>
-			left.status.localeCompare(right.status) ||
-			left.paths.join("\0").localeCompare(right.paths.join("\0")),
+			compareCodeUnits(left.status, right.status) ||
+			compareCodeUnits(left.paths.join("\0"), right.paths.join("\0")),
 	);
 	const digest = new Bun.CryptoHasher("sha256");
 	for (const entry of sortedEntries) {

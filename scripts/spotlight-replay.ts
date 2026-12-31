@@ -345,6 +345,7 @@ async function verifyHeldOutNewStages(
 	let exhaustivePassed = 0;
 	let exhaustiveTotal = 0;
 	let exhaustiveSkippedCapped = 0;
+	let pagedVerified = 0;
 	const previewFailures: string[] = [];
 	for (const scenario of heldOut) {
 		const outputLines = replayOutputLines(scenario);
@@ -386,16 +387,13 @@ async function verifyHeldOutNewStages(
 			);
 			if (!exact.ok && !lossy.ok) previewFailures.push(`preview ${scenario.slug}`);
 		}
+		const pageableRequired = scenario.slug.endsWith("-paged");
 		const isCappedNoticeLine = (line: string): boolean => {
 			if (line.startsWith("[") && line.endsWith("]")) {
-				return line
-					.slice(1, -1)
-					.split(". ")
-					.some(part =>
-						/^(?:Showing (?:files|lines|\d+ of|last|head|tail|first)|Some lines truncated to \d+ chars|\d+ (?:matches|results) limit reached\.)/.test(
-							part,
-						),
-					);
+				const inner = line.slice(1, -1);
+				return /(?:^|\. )(?:Showing (?:files|lines|\d+ of|last|head|tail|first)|Some lines truncated to \d+ chars|\d+ (?:matches|results) limit reached\.|Truncated|Result limit reached)/.test(
+					inner,
+				);
 			}
 			return (
 				/^Showing files \d+-\d+ of \d+(?:\.|$)/.test(line) ||
@@ -410,8 +408,12 @@ async function verifyHeldOutNewStages(
 				scenario.replay.toolKind === "ast_grep" ||
 				scenario.replay.toolKind === "find") && raw.some(isCappedNoticeLine);
 		if (cappedNotice) {
-			exhaustiveSkippedCapped++;
-			console.log(`HELD-OUT EXHAUSTIVE SKIP ${scenario.slug}: capped source is excluded by production truncated-source guard`);
+			if (pageableRequired) {
+				previewFailures.push(`exhaustive paged fixture became capped ${scenario.slug}`);
+			} else {
+				exhaustiveSkippedCapped++;
+				console.log(`HELD-OUT EXHAUSTIVE SKIP ${scenario.slug}: capped source is excluded by production truncated-source guard`);
+			}
 			continue;
 		}
 		let saved: string | undefined;
@@ -470,7 +472,6 @@ async function verifyHeldOutNewStages(
 			pageSpan !== null &&
 			pageSpan[1] === String(displayEntries[0]?.physicalLine) &&
 			pageSpan[2] === String(displayEntries[pageBody.length - 1]?.physicalLine);
-		const pageableRequired = scenario.slug.endsWith("-paged");
 		const ok =
 			built.ok &&
 			built.projection.matchedLines === expected.length &&
@@ -481,11 +482,14 @@ async function verifyHeldOutNewStages(
 				: saved === source &&
 					pageSpanMatches &&
 					built.projection.text.includes(`artifact://heldout-exhaustive:1-${raw.length}`));
-		if (ok) exhaustivePassed++;
-		else previewFailures.push(`exhaustive ${scenario.slug}`);
+		if (ok) {
+			exhaustivePassed++;
+			if (pageableRequired) pagedVerified++;
+		} else previewFailures.push(`exhaustive ${scenario.slug}`);
 	}
+	if (pagedVerified === 0) previewFailures.push("exhaustive no paged fixture verified");
 	console.log(
-		`HELD-OUT EXHAUSTIVE/VERIFIED: ${exhaustivePassed}/${exhaustiveTotal} (capped fixtures skipped: ${exhaustiveSkippedCapped})`,
+		`HELD-OUT EXHAUSTIVE/VERIFIED: ${exhaustivePassed}/${exhaustiveTotal} (capped fixtures skipped: ${exhaustiveSkippedCapped}; paged verified: ${pagedVerified})`,
 	);
 	return { exhaustivePassed, exhaustiveTotal, previewFailures };
 }
