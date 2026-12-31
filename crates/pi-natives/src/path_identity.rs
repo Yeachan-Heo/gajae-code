@@ -14645,6 +14645,11 @@ mod platform {
 		static EXACT_REPLACE_RETAINED_PUBLISH_STATUS_INJECT: std::cell::Cell<Option<i32>> =
 			const { std::cell::Cell::new(None) };
 	}
+	#[cfg(test)]
+	thread_local! {
+		pub(super) static WINDOWS_PINNED_LOCK_EXIT_BEFORE_PUBLICATION: std::cell::Cell<bool> =
+			const { std::cell::Cell::new(false) };
+	}
 
 	#[cfg(test)]
 	pub(super) fn inject_exact_replace_destination_open_sharing_violations(count: u32) {
@@ -15101,6 +15106,11 @@ mod platform {
 	unsafe extern "system" {
 		#[link_name = "RtlUpcaseUnicodeChar"]
 		fn rtl_upcase_unicode_char(source_character: u16) -> u16;
+
+		fn NtQueryAttributesFile(
+			object_attributes: *mut ObjectAttributes,
+			file_information: *mut c_void,
+		) -> i32;
 
 		fn NtCreateFile(
 			file_handle: *mut HANDLE,
@@ -18391,10 +18401,34 @@ mod platform {
 		parent_ino: u64,
 		data: &[u8],
 	) -> Result<String, String> {
-		use std::{
-			io::Write as _,
-			os::windows::io::{AsRawHandle, FromRawHandle},
-		};
+		create_pinned_lock_file_with(
+			path,
+			parent_dev,
+			parent_ino,
+			data,
+			write_windows_pinned_lock_record,
+		)
+	}
+
+	#[cfg(test)]
+	pub(super) fn create_pinned_lock_file_with_record_writer(
+		path: &Path,
+		parent_dev: u64,
+		parent_ino: u64,
+		data: &[u8],
+		write_record: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+	) -> Result<String, String> {
+		create_pinned_lock_file_with(path, parent_dev, parent_ino, data, write_record)
+	}
+
+	fn create_pinned_lock_file_with(
+		path: &Path,
+		parent_dev: u64,
+		parent_ino: u64,
+		data: &[u8],
+		write_record: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+	) -> Result<String, String> {
+		use std::os::windows::io::AsRawHandle;
 
 		let leaf = super::pinned_lock_leaf_name(path)?;
 		super::validate_pinned_lock_data(data)?;
@@ -18412,40 +18446,22 @@ mod platform {
 			return Err("identity_mismatch".to_owned());
 		}
 		let leaf_os = std::ffi::OsStr::new(leaf);
-		let desired_access =
-			GENERIC_WRITE | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC | 0x0001_0000;
-		let handle = match open_relative_with_disposition(
-			parent.target,
-			leaf_os,
-			desired_access,
-			false,
-			FILE_SHARE_READ,
-			FILE_CREATE,
-		) {
-			Ok(handle) => handle,
-			Err(status)
-				if status == STATUS_OBJECT_NAME_COLLISION || status == STATUS_FILE_IS_A_DIRECTORY =>
-			{
-				return Ok("exists".to_owned());
-			},
-			Err(status) => return Err(ntstatus_code(status).to_owned()),
-		};
-		// SAFETY: handle was freshly created by NtCreateFile and is owned by this call;
-		// File closes it exactly once on every return.
-		let mut file = unsafe { std::fs::File::from_raw_handle(handle) };
-		let raw: HANDLE = file.as_raw_handle().cast();
-		let mut created: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-		// SAFETY: raw is the live creation handle and created is writable output
-		// storage.
-		if unsafe { GetFileInformationByHandle(raw, &mut created) } == 0 {
-			let code = last_error_code().to_owned();
-			remove_failed_windows_pinned_lock(parent.target, leaf_os, raw);
-			return Err(code);
+		// Preserve the existing-entry fast path without touching the directory;
+		// publication still rechecks atomically in case a contender wins later.
+		if windows_pinned_lock_entry_exists(parent.target, leaf_os)? {
+			return Ok("exists".to_owned());
 		}
+		// The private staging entry is the only object this call may write. It
+		// receives the owner-only ACL and the complete synced record before any
+		// publication can expose the `.lock` name.
+		let (staging, mut file, created) = create_windows_pinned_lock_staging(parent.target)?;
+		let raw: HANDLE = file.as_raw_handle().cast();
+		let staging_os = std::ffi::OsStr::new(&staging);
+		let cleanup_staging = || remove_failed_windows_pinned_lock(parent.target, staging_os, raw);
 		if created.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0
 			|| created.nNumberOfLinks != 1
 		{
-			remove_failed_windows_pinned_lock(parent.target, leaf_os, raw);
+			cleanup_staging();
 			return Err("not_regular_file".to_owned());
 		}
 		let dev = u64::from(created.dwVolumeSerialNumber);
@@ -18453,7 +18469,7 @@ mod platform {
 		let sid = match current_user_sid() {
 			Ok(sid) => sid,
 			Err(()) => {
-				remove_failed_windows_pinned_lock(parent.target, leaf_os, raw);
+				cleanup_staging();
 				return Err("acl_unavailable".to_owned());
 			},
 		};
@@ -18462,7 +18478,7 @@ mod platform {
 			let code = applied
 				.code
 				.unwrap_or_else(|| "acl_apply_failed".to_owned());
-			remove_failed_windows_pinned_lock(parent.target, leaf_os, raw);
+			cleanup_staging();
 			return Err(code);
 		}
 		let verified = verify_owner_only_handle(raw, "file");
@@ -18470,18 +18486,151 @@ mod platform {
 			let code = verified
 				.code
 				.unwrap_or_else(|| "acl_verify_failed".to_owned());
-			remove_failed_windows_pinned_lock(parent.target, leaf_os, raw);
+			cleanup_staging();
 			return Err(code);
 		}
-		if let Err(error) = file.write_all(data).and_then(|()| file.sync_all()) {
+		if let Err(error) = write_record(&mut file, data) {
 			let code = error
 				.raw_os_error()
 				.map_or("io_error", |code| super::windows_error_code(code as u32))
 				.to_owned();
-			remove_failed_windows_pinned_lock(parent.target, leaf_os, raw);
+			cleanup_staging();
 			return Err(code);
 		}
-		Ok(format!("{dev}:{ino}"))
+		if !windows_named_object_is(parent.target, staging_os, raw).unwrap_or(false) {
+			cleanup_staging();
+			return Err("identity_mismatch".to_owned());
+		}
+		#[cfg(test)]
+		if WINDOWS_PINNED_LOCK_EXIT_BEFORE_PUBLICATION.with(|exit| exit.get()) {
+			std::process::exit(75);
+		}
+		let target_wide: Vec<u16> = leaf_os.encode_wide().collect();
+		match rename_handle_status(raw, parent.target, &target_wide, false) {
+			Ok(()) => {
+				if !windows_named_object_is(parent.target, leaf_os, raw).unwrap_or(false) {
+					return Err("identity_mismatch".to_owned());
+				}
+				Ok(format!("{dev}:{ino}"))
+			},
+			Err(status)
+				if status == STATUS_OBJECT_NAME_COLLISION || status == STATUS_FILE_IS_A_DIRECTORY =>
+			{
+				cleanup_staging();
+				Ok("exists".to_owned())
+			},
+			Err(status) => {
+				let exists = windows_pinned_lock_entry_exists(parent.target, leaf_os).unwrap_or(false);
+				cleanup_staging();
+				if exists {
+					Ok("exists".to_owned())
+				} else {
+					Err(ntstatus_code(status).to_owned())
+				}
+			},
+		}
+	}
+
+	fn write_windows_pinned_lock_record(
+		file: &mut std::fs::File,
+		data: &[u8],
+	) -> std::io::Result<()> {
+		use std::io::Write as _;
+
+		file.write_all(data).and_then(|()| file.sync_all())
+	}
+
+	const WINDOWS_PINNED_LOCK_ACCESS: u32 =
+		GENERIC_WRITE | FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC | 0x0001_0000;
+
+	fn pinned_lock_staging_name() -> String {
+		static NEXT_PINNED_LOCK_STAGING: std::sync::atomic::AtomicU64 =
+			std::sync::atomic::AtomicU64::new(0);
+		let sequence = NEXT_PINNED_LOCK_STAGING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+		let nanos = std::time::SystemTime::now()
+			.duration_since(std::time::UNIX_EPOCH)
+			.map_or(0, |duration| duration.as_nanos());
+		format!(".gjc-pinned-lock-stage-{:x}-{:x}-{:x}", std::process::id(), sequence, nanos,)
+	}
+
+	fn create_windows_pinned_lock_staging(
+		parent: HANDLE,
+	) -> Result<(String, std::fs::File, BY_HANDLE_FILE_INFORMATION), String> {
+		use std::os::windows::io::{AsRawHandle, FromRawHandle};
+
+		const STAGING_ATTEMPTS: u32 = 16;
+
+		for _ in 0..STAGING_ATTEMPTS {
+			let staging = pinned_lock_staging_name();
+			let staging_os = std::ffi::OsStr::new(&staging);
+			match open_relative_with_disposition(
+				parent,
+				staging_os,
+				WINDOWS_PINNED_LOCK_ACCESS,
+				false,
+				FILE_SHARE_READ,
+				FILE_CREATE,
+			) {
+				Ok(handle) => {
+					// SAFETY: handle was freshly created by NtCreateFile and is owned by
+					// this call; File closes it exactly once on every return.
+					let file = unsafe { std::fs::File::from_raw_handle(handle) };
+					let raw: HANDLE = file.as_raw_handle().cast();
+					let mut created: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+					// SAFETY: raw is the live creation handle and created is writable output
+					// storage.
+					if unsafe { GetFileInformationByHandle(raw, &mut created) } == 0 {
+						let code = last_error_code().to_owned();
+						remove_failed_windows_pinned_lock(parent, staging_os, raw);
+						return Err(code);
+					}
+					return Ok((staging, file, created));
+				},
+				Err(status)
+					if status == STATUS_OBJECT_NAME_COLLISION
+						|| status == STATUS_FILE_IS_A_DIRECTORY => {},
+				Err(status) => return Err(ntstatus_code(status).to_owned()),
+			}
+		}
+		Err("quarantine_collision".to_owned())
+	}
+
+	fn windows_pinned_lock_entry_exists(
+		parent: HANDLE,
+		name: &std::ffi::OsStr,
+	) -> Result<bool, &'static str> {
+		let mut name: Vec<u16> = name.encode_wide().collect();
+		if name.is_empty()
+			|| name.iter().any(|unit| *unit == 0)
+			|| name.len() > (u16::MAX as usize / 2)
+		{
+			return Err("invalid_request");
+		}
+		let name_bytes = (name.len() * size_of::<u16>()) as u16;
+		let mut object_name = UnicodeString {
+			length:         name_bytes,
+			maximum_length: name_bytes,
+			buffer:         name.as_mut_ptr(),
+		};
+		let mut attributes = ObjectAttributes {
+			length: size_of::<ObjectAttributes>() as u32,
+			root_directory: parent,
+			object_name: &mut object_name,
+			attributes: 0,
+			security_descriptor: null_mut(),
+			security_quality_of_service: null_mut(),
+		};
+		let mut information: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+		// SAFETY: attributes names a live UTF-16 leaf relative to the retained parent
+		// handle, and information is writable FILE_BASIC_INFORMATION-sized storage.
+		let status = unsafe { NtQueryAttributesFile(&mut attributes, (&raw mut information).cast()) };
+		if status >= 0 {
+			Ok(true)
+		} else if ntstatus_code(status) == "not_found" {
+			Ok(false)
+		} else {
+			Err(ntstatus_code(status))
+		}
 	}
 
 	fn remove_failed_windows_pinned_lock(parent: HANDLE, leaf: &std::ffi::OsStr, handle: HANDLE) {
@@ -25217,6 +25366,165 @@ mod pinned_lock_file_tests {
 		assert_eq!(metadata.len(), 4096);
 		assert_eq!(created, format!("{}:{}", metadata.dev(), metadata.ino()));
 		assert_eq!(fs::read(&path).expect("read maximum lock"), maximum);
+	}
+}
+
+#[cfg(all(test, windows))]
+mod pinned_lock_file_windows_tests {
+	use std::{
+		ffi::OsString,
+		fs,
+		path::{Path, PathBuf},
+		sync::atomic::{AtomicU64, Ordering},
+	};
+
+	use super::platform;
+
+	static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(0);
+
+	struct TempDir(PathBuf);
+
+	impl TempDir {
+		fn new() -> Self {
+			let id = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
+			let path =
+				std::env::temp_dir().join(format!("gjc-pinned-lock-{}-{id}", std::process::id()));
+			fs::create_dir(&path).expect("exclusively create pinned lock test dir");
+			Self(path)
+		}
+	}
+
+	impl Drop for TempDir {
+		fn drop(&mut self) {
+			let _ = fs::remove_dir_all(&self.0);
+		}
+	}
+
+	fn parent_identity(path: &Path) -> (u64, u64) {
+		let identity = platform::canonical_existing_directory_identity(path);
+		assert!(identity.ok, "directory identity failed: {:?}", identity.code);
+		(
+			identity
+				.dev
+				.expect("directory dev")
+				.parse()
+				.expect("numeric directory dev"),
+			identity
+				.ino
+				.expect("directory ino")
+				.parse()
+				.expect("numeric directory ino"),
+		)
+	}
+
+	fn parent_entries(path: &Path) -> Vec<OsString> {
+		let mut entries: Vec<_> = fs::read_dir(path)
+			.expect("list lock parent")
+			.map(|entry| entry.expect("read lock parent entry").file_name())
+			.collect();
+		entries.sort();
+		entries
+	}
+
+	#[test]
+	fn windows_pinned_lock_phase_proof_publishes_complete_acl_lock_without_staging() {
+		let root = TempDir::new();
+		let path = root.0.join("scope.lock");
+		let (dev, ino) = parent_identity(&root.0);
+		let data = b"{\"attempt\":1}\n";
+		let created =
+			platform::create_pinned_lock_file(&path, dev, ino, data).expect("create pinned lock");
+		let metadata = fs::symlink_metadata(&path).expect("stat created lock");
+		assert!(metadata.is_file());
+		assert_eq!(metadata.len(), data.len() as u64);
+		assert_eq!(created, format!("{dev}:{ino}"));
+		assert_eq!(fs::read(&path).expect("read lock record"), data);
+		let verified = platform::verify_owner_only_path_security(&path, "file");
+		assert!(verified.ok, "lock ACL is not owner-only: {:?}", verified.code);
+		assert_eq!(parent_entries(&root.0), vec![OsString::from("scope.lock")]);
+	}
+
+	#[test]
+	fn windows_pinned_lock_phase_proof_collision_preserves_existing_entry() {
+		let root = TempDir::new();
+		let path = root.0.join("scope.lock");
+		let existing = b"{\"attempt\":\"winner\"}\n";
+		fs::write(&path, existing).expect("seed existing lock");
+		let (dev, ino) = parent_identity(&root.0);
+		assert_eq!(
+			platform::create_pinned_lock_file(&path, dev, ino, b"{\"attempt\":\"loser\"}\n"),
+			Ok("exists".to_owned())
+		);
+		assert_eq!(fs::read(&path).expect("read existing lock"), existing);
+		assert_eq!(parent_entries(&root.0), vec![OsString::from("scope.lock")]);
+
+		let directory = root.0.join("directory.lock");
+		fs::create_dir(&directory).expect("seed occupied lock directory");
+		assert_eq!(
+			platform::create_pinned_lock_file(&directory, dev, ino, b"{\"attempt\":\"loser\"}\n"),
+			Ok("exists".to_owned())
+		);
+		assert!(directory.is_dir());
+		assert_eq!(parent_entries(&root.0), vec![
+			OsString::from("directory.lock"),
+			OsString::from("scope.lock")
+		]);
+	}
+
+	#[test]
+	fn windows_pinned_lock_phase_proof_failed_record_cleans_private_staging() {
+		let root = TempDir::new();
+		let path = root.0.join("failed.lock");
+		let (dev, ino) = parent_identity(&root.0);
+		let result = platform::create_pinned_lock_file_with_record_writer(
+			&path,
+			dev,
+			ino,
+			b"{\"attempt\":1}\n",
+			|_, _| Err(std::io::Error::other("injected first record failure")),
+		);
+		assert_eq!(result, Err("io_error".to_owned()));
+		assert!(!path.exists(), "failed record must not publish a partial lock");
+		let entries = parent_entries(&root.0);
+		assert!(entries.is_empty(), "private staging must be cleaned: {entries:?}");
+	}
+
+	#[test]
+	fn windows_pinned_lock_phase_proof_interruption_before_publication_leaves_no_final_lock() {
+		const CHILD: &str = "GJC_TEST_INTERRUPTED_WINDOWS_PINNED_LOCK";
+		const PARENT: &str = "GJC_TEST_PINNED_LOCK_PARENT";
+		if std::env::var_os(CHILD).is_some() {
+			let root = PathBuf::from(std::env::var_os(PARENT).expect("pinned lock parent env"));
+			let path = root.join("scope.lock");
+			let (dev, ino) = parent_identity(&root);
+			platform::WINDOWS_PINNED_LOCK_EXIT_BEFORE_PUBLICATION.with(|exit| exit.set(true));
+			let result = platform::create_pinned_lock_file(&path, dev, ino, b"{\"attempt\":1}\n");
+			panic!("did not stop before publication: {result:?}");
+		}
+		let root = TempDir::new();
+		let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
+			.arg("--exact")
+			.arg(concat!(
+				"path_identity::pinned_lock_file_windows_tests::",
+				"windows_pinned_lock_phase_proof_interruption_before_publication_leaves_no_final_lock"
+			))
+			.env(CHILD, "1")
+			.env(PARENT, &root.0)
+			.status()
+			.expect("run interrupted pinned-lock child");
+		assert_eq!(status.code(), Some(75));
+		assert!(
+			!root.0.join("scope.lock").exists(),
+			"interrupted staging must not publish the .lock name"
+		);
+		let entries = parent_entries(&root.0);
+		assert_eq!(entries.len(), 1, "expected only private staging: {entries:?}");
+		let staging = entries[0].to_string_lossy();
+		assert!(staging.starts_with(".gjc-pinned-lock-stage-"), "{staging}");
+		assert_eq!(
+			fs::read(root.0.join(&entries[0])).expect("read interrupted private staging"),
+			b"{\"attempt\":1}\n"
+		);
 	}
 }
 

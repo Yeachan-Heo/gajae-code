@@ -1751,4 +1751,108 @@ setTimeout(() => { try { fs.closeSync(fd); } catch {} process.exit(0); }, Number
 			),
 		).toBe(false);
 	});
+
+	it("publishes a complete owner-only Windows pinned lock without staging residue (phase proof)", async () => {
+		const root = await temporaryDirectory();
+		const lock = path.join(root, "scope.lock");
+		const record = '{"attemptId":"owner"}\n';
+		const parent = await parentIdentity(lock);
+		const created = createPinnedLockFile(
+			lock,
+			parent.parentDev.toString(),
+			parent.parentIno.toString(),
+			Buffer.from(record),
+		);
+		const stat = await fs.stat(lock, { bigint: true });
+		expect(stat.isFile()).toBe(true);
+		expect(created).toBe(`${stat.dev}:${stat.ino}`);
+		expect(stat.nlink).toBe(1n);
+		expect(stat.size).toBe(BigInt(Buffer.byteLength(record)));
+		expect(await fs.readFile(lock, "utf8")).toBe(record);
+		expect(verifyOwnerOnlyPathSecurityExpected(lock, "file", stat.dev, stat.ino)).toEqual({ ok: true });
+		expect(await fs.readdir(root)).toEqual(["scope.lock"]);
+	});
+
+	it("keeps an existing Windows pinned lock unchanged on collision (phase proof)", async () => {
+		const root = await temporaryDirectory();
+		const lock = path.join(root, "scope.lock");
+		const existing = '{"attemptId":"winner"}\n';
+		await fs.writeFile(lock, existing);
+		await fs.chmod(lock, 0o600);
+		const before = await fs.stat(lock, { bigint: true });
+		const parent = await parentIdentity(lock);
+		expect(
+			createPinnedLockFile(
+				lock,
+				parent.parentDev.toString(),
+				parent.parentIno.toString(),
+				Buffer.from('{"attemptId":"loser"}\n'),
+			),
+		).toBe("exists");
+		const after = await fs.stat(lock, { bigint: true });
+		expect({ dev: after.dev, ino: after.ino, size: after.size }).toEqual({
+			dev: before.dev,
+			ino: before.ino,
+			size: before.size,
+		});
+		expect(await fs.readFile(lock, "utf8")).toBe(existing);
+		expect(await fs.readdir(root)).toEqual(["scope.lock"]);
+
+		const occupied = path.join(root, "directory.lock");
+		await fs.mkdir(occupied);
+		expect(
+			createPinnedLockFile(
+				occupied,
+				parent.parentDev.toString(),
+				parent.parentIno.toString(),
+				Buffer.from('{"attemptId":"loser"}\n'),
+			),
+		).toBe("exists");
+		const directoryStat = await fs.stat(occupied);
+		expect(directoryStat.isDirectory()).toBe(true);
+		expect((await fs.readdir(root)).sort()).toEqual(["directory.lock", "scope.lock"]);
+	});
+
+	it("publishes no Windows pinned lock or private staging after request failure (phase proof)", async () => {
+		const root = await temporaryDirectory();
+		const lock = path.join(root, "scope.lock");
+		const parent = await parentIdentity(lock);
+		expect(() =>
+			createPinnedLockFile(
+				lock,
+				(parent.parentDev + 1n).toString(),
+				parent.parentIno.toString(),
+				Buffer.from('{"attemptId":"mismatch"}\n'),
+			),
+		).toThrow("identity_mismatch");
+		expect(() =>
+			createPinnedLockFile(lock, parent.parentDev.toString(), parent.parentIno.toString(), Buffer.alloc(0)),
+		).toThrow("invalid_request");
+		expect(await fs.readdir(root)).toEqual([]);
+	});
+
+	it("contrasts interrupted Windows private staging with atomic publication (phase proof)", async () => {
+		const root = await temporaryDirectory();
+		const lock = path.join(root, "scope.lock");
+		const interrupted = path.join(root, ".gjc-pinned-lock-stage-interrupted");
+		const partial = '{"attemptId":"interrupted"}';
+		await fs.writeFile(interrupted, partial);
+		expect(await fs.readdir(root)).toEqual([".gjc-pinned-lock-stage-interrupted"]);
+		await expect(fs.stat(lock)).rejects.toMatchObject({ code: "ENOENT" });
+
+		const record = '{"attemptId":"published"}\n';
+		const parent = await parentIdentity(lock);
+		const created = createPinnedLockFile(
+			lock,
+			parent.parentDev.toString(),
+			parent.parentIno.toString(),
+			Buffer.from(record),
+		);
+		const stat = await fs.stat(lock, { bigint: true });
+		expect(created).toBe(`${stat.dev}:${stat.ino}`);
+		expect(await fs.readFile(lock, "utf8")).toBe(record);
+		expect(await fs.readFile(interrupted, "utf8")).toBe(partial);
+		expect((await fs.readdir(root)).sort()).toEqual([".gjc-pinned-lock-stage-interrupted", "scope.lock"]);
+		expect(verifyOwnerOnlyPathSecurityExpected(lock, "file", stat.dev, stat.ino)).toEqual({ ok: true });
+	});
 });
