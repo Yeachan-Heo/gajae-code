@@ -1506,6 +1506,55 @@ describe("provider onboarding setup core", () => {
 		}
 	});
 
+	it("adds QuickSilver Pro with seeded chat models and their limits", async () => {
+		const modelsPath = await tempModelsPath();
+		const result = await addApiCompatibleProvider({ preset: "quicksilverpro", modelsPath });
+		const image = ["text", "image"];
+		const seeded = [
+			{ id: "deepseek-v4.1-flash-1214", input: image, contextWindow: 1_048_576, maxTokens: 131_072 },
+			{ id: "gpt-6.2-sol", input: image, contextWindow: 1_050_000, maxTokens: 128_000 },
+			{ id: "glm-5.4", input: ["text"], contextWindow: 1_048_576, maxTokens: 131_072 },
+			{ id: "kimi-k3.1-pro", input: image, contextWindow: 1_048_576, maxTokens: 131_072 },
+			{ id: "qwen4-max", input: image, contextWindow: 1_000_000, maxTokens: 131_072 },
+		];
+		const parsed = YAML.parse(await Bun.file(modelsPath).text()) as {
+			providers?: Record<string, { discovery?: unknown; disableImplicitDiscovery?: unknown; models?: unknown }>;
+		};
+		const provider = parsed.providers?.quicksilverpro;
+
+		expect(result.providerId).toBe("quicksilverpro");
+		expect(result.presetName).toBe("QuickSilver Pro");
+		expect(result.credentialSource).toBe("env");
+		expect(provider).toMatchObject({
+			baseUrl: "https://api.quicksilverpro.io/v1",
+			api: "openai-completions",
+			apiKeyEnv: "QUICKSILVERPRO_API_KEY",
+			compat: { supportsStore: false, maxTokensField: "max_tokens" },
+		});
+		expect(provider?.discovery).toBeUndefined();
+		expect(provider?.disableImplicitDiscovery).toBe(true);
+		expect(result.modelIds).toEqual(seeded.map(model => model.id));
+		expect(provider?.models).toEqual(seeded);
+		expect(findProviderPreset("quicksilver-pro")?.id).toBe("quicksilverpro");
+
+		const authStorage = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
+		authStorage.setRuntimeApiKey("quicksilverpro", "test-key");
+		const registry = new ModelRegistry(authStorage, modelsPath, Settings.isolated(), { automaticRefresh: false });
+		try {
+			expect(registry.mayDiscoverModels("quicksilverpro")).toBe(false);
+			for (const model of seeded) {
+				expect(registry.find("quicksilverpro", model.id)).toMatchObject({
+					...model,
+					baseUrl: "https://api.quicksilverpro.io/v1",
+					api: "openai-completions",
+				});
+			}
+		} finally {
+			await registry.dispose();
+			authStorage.close();
+		}
+	});
+
 	it("rejects preset context windows for unknown models or invalid sizes", () => {
 		expect(() => validateModelContextWindow({ other: 1000 }, ["model"], "example")).toThrow("unknown model 'other'");
 		for (const value of [0, -1, 1.5, Number.NaN]) {
