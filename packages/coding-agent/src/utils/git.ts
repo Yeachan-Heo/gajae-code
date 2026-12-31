@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -1776,7 +1775,7 @@ export const stash = {
 		const previousStash = await ref.resolve(cwd, "refs/stash");
 		options.assertOwner?.();
 		throwIfAborted(options.signal);
-		const marker = `gjc-stash-owner:${randomUUID()}`;
+		const marker = `gjc-stash-owner:${crypto.randomUUID()}`;
 		const stashMessage = message ? `${message} ${marker}` : marker;
 		const args = ["stash", "push", "--include-untracked", "-m", stashMessage];
 		let pushFailure: string | undefined;

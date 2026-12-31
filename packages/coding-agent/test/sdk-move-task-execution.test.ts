@@ -15,7 +15,7 @@ import { kNoAuth, ModelRegistry } from "../src/config/model-registry";
 import { Settings } from "../src/config/settings";
 import { sessionRuntimeDir } from "../src/gjc-runtime/session-layout";
 import * as sdkModule from "../src/sdk";
-import { createAgentSession } from "../src/sdk";
+import { type CreateAgentSessionResult, createAgentSession } from "../src/sdk";
 import { getSessionClientControls } from "../src/sdk/session-client-controls";
 import type { AgentSession, AgentSessionEvent } from "../src/session/agent-session";
 import { ArtifactManager } from "../src/session/artifacts";
@@ -591,7 +591,7 @@ function reviewEvidenceSessionResult(session: AgentSession) {
 		extensionsResult: {},
 		setToolUIContext: () => {},
 		eventBus: new EventBus(),
-	} as unknown as Awaited<ReturnType<typeof sdkModule.createAgentSession>>;
+	} as unknown as CreateAgentSessionResult;
 }
 
 function reviewEvidenceBaseOptions(id: string, root: string, index = 0): ExecutorOptions {

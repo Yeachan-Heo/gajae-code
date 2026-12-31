@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { createHash } from "node:crypto";
+import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -549,7 +549,7 @@ describe("SearchTool internal URL resolution", () => {
 					kind: "agent-output",
 					sizeBytes: bytes.byteLength,
 					lineCount: 1,
-					sha256: createHash("sha256").update(bytes).digest("hex"),
+					sha256: crypto.createHash("sha256").update(bytes).digest("hex"),
 					createdAt: "2026-01-01T00:00:00.000Z",
 				}),
 			);

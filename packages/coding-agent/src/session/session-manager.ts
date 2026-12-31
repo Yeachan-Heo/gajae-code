@@ -10148,10 +10148,14 @@ async function awaitSharedArtifactPublicationsIdle(manager: ArtifactManager): Pr
 		const state = sharedArtifactPublicationLeases.get(manager);
 		if (!state || state.active === 0) return;
 		const lease = state;
-		lease.idle ??= new Promise(resolve => {
-			lease.release = resolve;
-		});
-		await lease.idle;
+		let idle = lease.idle;
+		if (!idle) {
+			const deferred = Promise.withResolvers<void>();
+			idle = deferred.promise;
+			lease.idle = deferred.promise;
+			lease.release = deferred.resolve;
+		}
+		await idle;
 	}
 }
 

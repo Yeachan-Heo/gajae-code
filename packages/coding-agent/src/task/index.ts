@@ -116,6 +116,7 @@ import {
 	NestedPatchApplyError,
 	parseIsolationMode,
 	serializeRecoveryPatchBundle,
+	type TaskBranchCleanupResult,
 	verifyNestedPatchesApplied,
 	verifyRootPatchesApplied,
 	type WorktreeBaseline,
@@ -3412,7 +3413,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						// branches that already applied, and only remaining refs are
 						// reported for manual removal.
 						if (changesApplied && branchEntries.length > 0) {
-							let cleanup: Awaited<ReturnType<typeof cleanupTaskBranches>> | undefined;
+							let cleanup: TaskBranchCleanupResult | undefined;
 							let cleanupError: string | undefined;
 							try {
 								cleanup = await cleanupTaskBranches(repoRoot, branchEntries, this.#assertOwner, signal);
