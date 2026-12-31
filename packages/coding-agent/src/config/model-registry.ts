@@ -2209,6 +2209,10 @@ function applyModelOverride(model: Model<Api>, override: ModelOverride): Model<A
 			cacheRead: override.cost.cacheRead ?? model.cost.cacheRead,
 			cacheWrite: override.cost.cacheWrite ?? model.cost.cacheWrite,
 		};
+		// Explicit base rates replace inherited reference/discovery tiers; keeping them
+		// would bill above-threshold requests at rates the override never configured.
+		result.longContextPricing = undefined;
+		result.longContextPricingTiers = undefined;
 	}
 	if (override.headers) {
 		result.headers = { ...model.headers, ...override.headers };
