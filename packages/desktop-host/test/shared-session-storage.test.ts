@@ -2332,6 +2332,74 @@ test("an explicit desktop deletion refuses a same-ID append made after the host 
 	expect(saved.pendingDeletes ?? []).toEqual([]);
 });
 
+test("a failed final view save rejects startup-pending deletion and reopens with a fresh writer", async () => {
+	const startupEntered = Promise.withResolvers<void>();
+	const releaseStartup = Promise.withResolvers<void>();
+	const createEmbedded = sdk.createEmbeddedAgentSession;
+	let heldStartup = false;
+	vi.spyOn(sdk, "createEmbeddedAgentSession").mockImplementation(async options => {
+		const result = await createEmbedded(options);
+		if (!heldStartup && !options.controlOnly) {
+			heldStartup = true;
+			const initializeUI = result.initializeUI.bind(result);
+			vi.spyOn(result, "initializeUI").mockImplementation(async ui => {
+				startupEntered.resolve();
+				await releaseStartup.promise;
+				return initializeUI(ui);
+			});
+		}
+		return result;
+	});
+	try {
+		const h = await controlledFixture();
+		const sessionId = h.session.id;
+		const live = h.sdk();
+		const file = live.sessionFile!;
+		const manager = live.sessionManager;
+		live.sessionManager.appendMessage({
+			role: "user",
+			content: [{ type: "text", text: "before failed deletion" }],
+			timestamp: Date.now(),
+		});
+		live.agent.replaceMessages(manager.buildSessionContext().messages);
+		await startupEntered.promise;
+		const flush = manager.flush.bind(manager);
+		let failFlush = false;
+		vi.spyOn(manager, "flush").mockImplementation(async () => {
+			if (!failFlush) return flush();
+			failFlush = false;
+			releaseStartup.resolve();
+			throw new Error("final view save failed");
+		});
+		failFlush = true;
+		try {
+			await expect(h.call("session.delete", { sessionId })).rejects.toThrow(
+				"Session failed to release all owned resources",
+			);
+		} finally {
+			failFlush = false;
+		}
+		expect(live.sessionLifecycle.disposed).toBe(true);
+		await live.awaitDisposeCompletion();
+		expect(await Bun.file(file).exists()).toBe(true);
+		const retained = await readCatalog(h.dataDir);
+		expect(retained.sessions.some(row => row.id === sessionId)).toBe(true);
+		expect(retained.pendingDeletes ?? []).toEqual([]);
+		const createdBefore = h.created.length;
+		const selected = await h.call<DesktopSession>("session.select", { sessionId });
+		expect(selected.id).toBe(sessionId);
+		expect(h.created).toHaveLength(createdBefore + 1);
+		const fresh = h.sdk();
+		expect(fresh).not.toBe(live);
+		expect(fresh.sessionLifecycle.disposed).toBe(false);
+		expect(fresh.sessionFile).toBe(file);
+		await h.call("prompt", { sessionId, text: "written by the fresh writer" });
+		expect(await Bun.file(file).text()).toContain("written by the fresh writer");
+	} finally {
+		releaseStartup.resolve();
+	}
+});
+
 test("read-only deletion persists its intent before unlinking and keeps the row on failure", async () => {
 	const h = await controlledFixture();
 	const sessionId = h.session.id;

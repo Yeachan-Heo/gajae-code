@@ -7294,9 +7294,18 @@ export class DesktopHost {
 	async #deleteSession(live: LiveSession, metadata: SavedSession): Promise<null> {
 		this.#cancelQuestions(live);
 		live.queued.clear();
-		await this.#disposeLive(live);
-		// Only this copy: a successor another request opened meanwhile is never dropped undisposed.
-		if (this.#live.get(metadata.id) === live) this.#live.delete(metadata.id);
+		const evict = () => {
+			if (this.#live.get(metadata.id) === live) this.#live.delete(metadata.id);
+		};
+		try {
+			await this.#disposeLive(live);
+		} catch (error) {
+			// A failed view save must not delete the transcript or strand a disposed writer.
+			// A bounded teardown failure alone is not evidence that ownership was released.
+			void this.#cleanupRuns.get(live)?.then(evict, () => {});
+			throw error;
+		}
+		evict();
 		return this.#forgetMissingSession(metadata);
 	}
 	#startAutoTitle(live: LiveSession, text: string): void {
