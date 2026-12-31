@@ -1461,6 +1461,21 @@ function renameFixtureTranscript(fixture: Fixture, extra: number): Fixture {
 	return { ...fixture, transcriptPath, target };
 }
 
+function namedTranscriptFixture(fixture: Fixture, transcriptFileName: string): Fixture {
+	const transcriptPath = path.join(fixture.scope.directoryPath, transcriptFileName);
+	const transcriptStore = openScopeStore(fixture.scope);
+	try {
+		transcriptStore.publishNoReplaceSync(transcriptFileName, fs.readFileSync(fixture.transcriptPath));
+	} finally {
+		transcriptStore.close();
+	}
+	return {
+		...fixture,
+		transcriptPath,
+		target: bindManagedGcSessionRetirementTarget(fixture.scope, transcriptPath),
+	};
+}
+
 function uncertainContinuation(fixture: Fixture): TaskArtifactOwnerRetirementContinuation {
 	return {
 		schemaVersion: 1,
@@ -2353,9 +2368,22 @@ describe("managed GC retirement journal", () => {
 			fs.closeSync(receiptFd);
 		}
 
-		// Rebind the same inode so only the encoded path grows, by exactly one byte.
-		const over = renameFixtureTranscript(fixture, 1);
-		expect(Buffer.byteLength(over.transcriptPath)).toBe(Buffer.byteLength(fixture.transcriptPath) + 1);
+		// Rebind a fresh inode so the candidate is not a journaled alias, then size
+		// its name so the encoded path grows to exactly one byte over the limit.
+		let over = namedTranscriptFixture(fixture, `fixture${"x".repeat(120)}.jsonl`);
+		const overLength = preparedReceiptLineByteLength(over);
+		const extra = 120 + (MANAGED_SESSION_READ_RANGE_MAX_BYTES + 1 - overLength);
+		if (extra < 1 || extra > 240) throw new Error("fixture_oversized_receipt_size_unavailable");
+		if (extra !== 120) {
+			const transcriptPath = path.join(fixture.scope.directoryPath, `fixture${"x".repeat(extra)}.jsonl`);
+			fs.renameSync(over.transcriptPath, transcriptPath);
+			over = {
+				...over,
+				transcriptPath,
+				target: bindManagedGcSessionRetirementTarget(fixture.scope, transcriptPath),
+			};
+		}
+		expect(preparedReceiptLineByteLength(over)).toBe(MANAGED_SESSION_READ_RANGE_MAX_BYTES + 1);
 		const overReceipt = preparedReceipt(over);
 		const before = managedReceiptInventory(fixture.scope);
 		const stringify = spyOn(JSON, "stringify");
