@@ -331,6 +331,62 @@ describe("ApprovedArtifactSearch", () => {
 		expect(scope.search("needle").hits[0]?.snippet).toBe("alpha needle omega");
 	});
 
+	it("keeps boundary regex matches redacted across cap truncation without leaking prefixes", async () => {
+		const entries: SecretEntry[] = [
+			{ type: "regex", content: "^L" },
+			{ type: "regex", content: "[A-Z0-9]{18}$" },
+		];
+		const token = "LEAKTOKEN123456789";
+		const snippet = `L${"a".repeat(126)} needle ${"b".repeat(359)}${token}`;
+		expect(Buffer.byteLength(snippet)).toBe(512);
+		const body = `${`x`.repeat(10)}${snippet}.`;
+		const scope = createScope(
+			"session-a",
+			(_, id) => (id === "14" ? record("14", body) : null),
+			() => true,
+			entries,
+		);
+		await admit(scope, "14");
+		const hits = scope.search("needle").hits;
+		expect(hits).toHaveLength(1);
+		expect(hits[0]!.snippet).toContain("needle");
+		expect(hits[0]!.snippet).not.toMatch(/LEAKTOKE/);
+		expect(Buffer.byteLength(hits[0]!.snippet)).toBeLessThanOrEqual(512);
+	});
+
+	it("preserves U+2028 and U+2029 consumed by an earlier redacted match", async () => {
+		const entries: SecretEntry[] = [
+			{ type: "regex", content: "^TOKEN-[0-9]{4}$", flags: "m" },
+			{ type: "regex", content: "END\\s*" },
+		];
+		const scope = createScope(
+			"session-a",
+			(_, id) => (id === "15" ? record("15", `END\u2028TOK\u001b[31mEN-5678\u2028needle`) : null),
+			() => true,
+			entries,
+		);
+		await admit(scope, "15");
+		expect(scope.search("TOKEN-5678").hits).toEqual([]);
+		const hits = scope.search("needle").hits;
+		expect(hits).toHaveLength(1);
+		expect(hits[0]!.snippet).toContain("needle");
+		expect(hits[0]!.snippet).not.toMatch(/5678|TOKEN-/);
+	});
+
+	it("masks plain secrets that flatten mixed line-terminator and tab spacing", async () => {
+		const entries = plainSecrets("a\u2028\tb");
+		const scope = createScope(
+			"session-a",
+			(_, id) => (id === "16" ? record("16", "before a\u2028\t\u001b[31mb needle") : null),
+			() => true,
+			entries,
+		);
+		await admit(scope, "16");
+		const snippet = scope.search("needle").hits[0]?.snippet ?? "";
+		expect(snippet).toContain("[REDACTED]");
+		expect(snippet).not.toMatch(/a {2}b|a\tb/);
+	});
+
 	it("withholds full-text hits from another generation or a null record", async () => {
 		const store = new Map<string, ArtifactCommittedRecord | null>([["1", record("1", "alpha", "g1", "d1")]]);
 		const scope = createScope("session-a", (_sessionId, id) => store.get(id) ?? null);

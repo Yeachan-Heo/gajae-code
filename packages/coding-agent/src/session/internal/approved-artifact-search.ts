@@ -38,11 +38,10 @@ function redactBoundedSnippet(redact: (text: string) => string, snippet: string)
 	let candidate = snippet;
 	for (let attempt = 0; attempt < 8; attempt++) {
 		const redacted = redact(candidate);
-		const bytes = Buffer.byteLength(redacted);
-		if (bytes <= SNIPPET_BYTES) return redacted;
-		const overflow = bytes - SNIPPET_BYTES;
-		const nextBytes = Math.max(0, Buffer.byteLength(candidate) - overflow - 1);
-		candidate = truncateHeadBytes(candidate, nextBytes).text;
+		const bounded = truncateHeadBytes(redacted, SNIPPET_BYTES).text;
+		if (bounded === redacted) return redacted;
+		// The truncation can create a fresh tail boundary; redact that result too.
+		candidate = bounded;
 	}
 	return undefined;
 }
@@ -206,9 +205,8 @@ export class ApprovedArtifactSearch {
 			const hits = candidates.flatMap(({ id }) => {
 				const snippet = excerpts.get(id);
 				if (snippet === undefined) throw new Error("artifact_search_snapshot_missing");
-				// Slicing can create a new boundary match. Shrink before the last
-				// redaction rather than truncating a redacted string and creating a
-				// fresh boundary.
+				// Slicing can create a new boundary match. Redact, cap, and repeat
+				// until the final redaction fits without a following truncation.
 				const redacted = redactBoundedSnippet(text => this.#redactText(text), snippet);
 				return redacted === undefined ? [] : [{ id, snippet: redacted }];
 			});

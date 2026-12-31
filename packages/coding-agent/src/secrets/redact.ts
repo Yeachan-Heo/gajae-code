@@ -29,12 +29,13 @@ function mergeOverlappingRanges(ranges: ExcerptSecretRange[]): ExcerptSecretRang
 
 /** Keep every newline sequence in a match so line-indexed items stay aligned. */
 function redactMatchPreservingLines(match: string): string {
-	if (!match.includes("\n") && !match.includes("\r")) return REDACTED;
+	if (!match.includes("\n") && !match.includes("\r") && !match.includes("\u2028") && !match.includes("\u2029"))
+		return REDACTED;
 	let output = "";
 	let hasSegmentText = false;
 	for (let i = 0; i < match.length; i++) {
 		const char = match[i]!;
-		if (char === "\n" || char === "\r") {
+		if (char === "\n" || char === "\r" || char === "\u2028" || char === "\u2029") {
 			if (hasSegmentText) {
 				output += REDACTED;
 				hasSegmentText = false;
@@ -46,6 +47,15 @@ function redactMatchPreservingLines(match: string): string {
 	}
 	if (hasSegmentText) output += REDACTED;
 	return output;
+}
+
+function displaySecretForm(content: string): string {
+	const lineSafe = content
+		.replace(/\r\n?|\u2028|\u2029/gu, "\n")
+		.split("\n")
+		.map(line => sanitizeDisplayLine(line))
+		.join("\n");
+	return sanitizeDisplayLine(lineSafe.replace(/[\t\u2028\u2029]+/gu, " "));
 }
 
 /**
@@ -62,7 +72,7 @@ export function createLinePreservingSecretRedactor(entries: readonly SecretEntry
 		// Captured output passes through sanitizeText before outbound redaction, so a
 		// configured secret (for example a CRLF private key) can reach the redactor in
 		// a normalized form that no longer matches the literal configured value.
-		const displayForm = sanitizeDisplayLine(entry.content.replace(/[\t\u2028\u2029]+/gu, " "));
+		const displayForm = displaySecretForm(entry.content);
 		const variants =
 			displayForm.trim().length === 0
 				? [entry.content, sanitizeText(entry.content)]
