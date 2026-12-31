@@ -58,6 +58,7 @@ const requiredAddonExports = [
 	"windowsPayloadAbsentExpected",
 	"retireTranscript",
 	"recoverTranscriptRetirements",
+	"createPinnedLockFile",
 ] as const;
 
 export function missingRequiredAddonExports(bindings: Record<string, unknown>): string[] {

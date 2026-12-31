@@ -131,6 +131,8 @@ describe("probeWindowsJobMemory", () => {
 		expect(() => validate(retained)).toThrow("retireTranscript");
 		const retirement = { ...retained, retireTranscript: () => undefined };
 		expect(() => validate(retirement)).toThrow("recoverTranscriptRetirements");
-		validate({ ...retirement, recoverTranscriptRetirements: () => undefined });
+		const recovered = { ...retirement, recoverTranscriptRetirements: () => undefined };
+		expect(() => validate(recovered)).toThrow("createPinnedLockFile");
+		validate({ ...recovered, createPinnedLockFile: () => undefined });
 	});
 });
