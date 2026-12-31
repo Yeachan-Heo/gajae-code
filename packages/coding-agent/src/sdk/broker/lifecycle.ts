@@ -2378,8 +2378,10 @@ export function prepareSpawnChildHostLaunch(
 						...(hasRestriction(inherited, "GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN")
 							? { GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN: "1" }
 							: {}),
-						...(input.inheritedContext.disableProjectPlugins ||
-						hasRestriction(inherited, "GJC_DISABLE_PROJECT_PLUGINS")
+						// Broker recovery strips GJC_SESSION_*; do not turn a parent's policy into
+						// an operator default for every other session the replacement broker starts.
+						...(input.inheritedContext.disableProjectPlugins ? { GJC_SESSION_DISABLE_PROJECT_PLUGINS: "1" } : {}),
+						...(hasRestriction(inherited, "GJC_DISABLE_PROJECT_PLUGINS")
 							? { GJC_DISABLE_PROJECT_PLUGINS: "1" }
 							: {}),
 					}

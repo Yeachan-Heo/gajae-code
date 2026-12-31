@@ -151,6 +151,7 @@ import { ExtensionRuntime } from "../extensibility/extensions/loader";
 import { type ConstrainedPluginHook, loadConstrainedPluginHooks } from "../extensibility/gjc-plugins/constrained-hooks";
 import { resolveCurrentPhaseForParent } from "../extensibility/gjc-plugins/injection";
 import { currentActivationFingerprint } from "../extensibility/gjc-plugins/lifecycle";
+import { projectPluginsDisabled } from "../extensibility/gjc-plugins/registry";
 import {
 	buildPluginMcpConfigs,
 	type GjcPluginMcpServerProvenance,
@@ -1875,8 +1876,7 @@ async function createRegisteredSession(
 	const { mcpManager: suppliedMcpManager, inheritedMcpManager: parentMcpManager } = options;
 	const requireProjectMcpOptIn =
 		options.requireProjectMcpOptIn === true || options.inheritedContext?.requireProjectMcpOptIn === true;
-	const disableProjectPlugins =
-		process.env.GJC_DISABLE_PROJECT_PLUGINS === "1" || options.inheritedContext?.disableProjectPlugins === true;
+	const disableProjectPlugins = projectPluginsDisabled() || options.inheritedContext?.disableProjectPlugins === true;
 	// The later parent challenge must report the policy used at discovery, not mutable caller options.
 	const enableMcpAutoload =
 		options.enableMcpAutoload !== false && options.inheritedContext?.enableMcpAutoload !== false;
@@ -5691,7 +5691,7 @@ async function createRegisteredSession(
 						...(credentialRowId === undefined ? {} : { credentialRowId }),
 						enableMcpAutoload,
 						...(requireProjectMcpOptIn ? { requireProjectMcpOptIn: true as const } : {}),
-						...(disableProjectPlugins || process.env.GJC_DISABLE_PROJECT_PLUGINS === "1"
+						...(disableProjectPlugins || projectPluginsDisabled()
 							? { disableProjectPlugins: true as const }
 							: {}),
 						modelId: `${currentModel.provider}/${currentModel.id}`,
