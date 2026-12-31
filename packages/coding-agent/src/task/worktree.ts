@@ -97,10 +97,15 @@ async function captureUntrackedPatch(repoRoot: string, untracked: readonly strin
 	const untrackedDiffs = await Promise.all(
 		untracked.map(async entry => {
 			const absolutePath = path.join(repoRoot, entry);
-			const stat = await fs.lstat(absolutePath);
-			if (stat.isFile()) {
-				const handle = await fs.open(absolutePath, "r");
-				await handle.close();
+			try {
+				const stat = await fs.lstat(absolutePath);
+				if (stat.isFile()) {
+					const handle = await fs.open(absolutePath, "r");
+					await handle.close();
+				}
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === "ENOENT") return "";
+				throw error;
 			}
 			return await git.diff(repoRoot, {
 				allowFailure: true,
@@ -301,6 +306,32 @@ async function captureRepoCurrentTreeWithApply(repoDir: string): Promise<string>
 	]);
 }
 
+async function changedPathsBetween(repoDir: string, baseTree: string, headTree: string): Promise<string[]> {
+	if (baseTree === headTree) return [];
+	const output = await git.diff.tree(repoDir, baseTree, headTree, {
+		nameOnly: true,
+		noRenames: true,
+		zeroTerminated: true,
+	});
+	return output.split("\0").filter(Boolean);
+}
+
+async function samePathsBetween(
+	repoDir: string,
+	leftTree: string,
+	rightTree: string,
+	paths: readonly string[],
+): Promise<boolean> {
+	if (leftTree === rightTree || paths.length === 0) return true;
+	const output = await git.diff.tree(repoDir, leftTree, rightTree, {
+		nameOnly: true,
+		noRenames: true,
+		zeroTerminated: true,
+		files: paths,
+	});
+	return output.trim() === "";
+}
+
 /** Preflight every nested delta, then roll back earlier repositories if a later apply fails. */
 export class NestedPatchApplyError extends Error {
 	readonly appliedRepos: readonly string[];
@@ -368,8 +399,10 @@ export async function applyNestedPatches(
 		nestedDir: string;
 		combinedPatch: string;
 		beforeTree: string;
-		expectedTree: string;
-		unverified?: boolean;
+		mode: "applied" | "partial" | "unverified";
+		afterTree?: string;
+		expectedPostimage?: string;
+		touchedPaths?: string[];
 	}
 	const rollbackEntries: RollbackEntry[] = [];
 	try {
@@ -383,35 +416,65 @@ export async function applyNestedPatches(
 					signal,
 				});
 			} catch (error) {
-				const afterTree = await captureRepoCurrentTreeWithApply(entry.nestedDir);
-				if (afterTree !== beforeTree) {
-					let expectedPostimage: string | undefined;
-					try {
+				let classification: "none" | "partial" | "unverified" = "none";
+				let afterTree: string | undefined;
+				let expectedPostimage: string | undefined;
+				let touchedPaths: string[] | undefined;
+				try {
+					afterTree = await captureRepoCurrentTreeWithApply(entry.nestedDir);
+					if (afterTree !== beforeTree) {
 						expectedPostimage = await writeSyntheticTreeWithApply(entry.nestedDir, beforeTree, [
 							entry.combinedPatch,
 						]);
-					} catch {}
-					// A concurrent writer can install the exact postimage after preflight,
-					// making forward apply reject with our preimage gone. Never reverse that
-					// state; only a partial state that is not the complete postimage is proven
-					// as this invocation's mutation and remains eligible for compensation.
-					const unverified = expectedPostimage === afterTree;
+						touchedPaths = await changedPathsBetween(entry.nestedDir, beforeTree, expectedPostimage);
+						if (touchedPaths.length > 0) {
+							const unchangedBefore = await samePathsBetween(
+								entry.nestedDir,
+								beforeTree,
+								afterTree,
+								touchedPaths,
+							);
+							if (!unchangedBefore) {
+								// A concurrent writer can install the exact postimage after preflight,
+								// making forward apply reject with our preimage gone. Judge only the
+								// patch-touched paths so unrelated concurrent changes cannot turn that
+								// state into an apparent partial write.
+								const postimagePresent = await samePathsBetween(
+									entry.nestedDir,
+									expectedPostimage,
+									afterTree,
+									touchedPaths,
+								);
+								classification = postimagePresent ? "unverified" : "partial";
+							}
+						}
+					}
+				} catch {
+					classification = "unverified";
+				}
+				if (classification === "unverified") {
 					rollbackEntries.push({
 						...entry,
 						beforeTree,
-						expectedTree: afterTree,
-						...(unverified ? { unverified: true } : {}),
+						mode: "unverified",
+						...(expectedPostimage ? { expectedPostimage } : {}),
+						...(touchedPaths ? { touchedPaths } : {}),
+					});
+				} else if (classification === "partial") {
+					rollbackEntries.push({
+						...entry,
+						beforeTree,
+						mode: "partial",
+						afterTree,
+						expectedPostimage,
+						touchedPaths,
 					});
 				}
 				throw error;
 			}
 			// Record the completed write before observing cancellation so rollback
 			// also reverses the repository whose apply just finished.
-			rollbackEntries.push({
-				...entry,
-				beforeTree,
-				expectedTree: await captureRepoCurrentTreeWithApply(entry.nestedDir),
-			});
+			rollbackEntries.push({ ...entry, beforeTree, mode: "applied" });
 			assertOwner?.();
 			throwIfAborted(signal);
 		}
@@ -420,23 +483,48 @@ export async function applyNestedPatches(
 		const rollbackFailures: string[] = [];
 		const rollbackUnverified: string[] = [];
 		for (const entry of [...rollbackEntries].reverse()) {
-			if (entry.unverified) {
+			if (entry.mode === "unverified") {
 				rollbackUnverified.push(entry.relativePath);
 				continue;
 			}
+			let expectedPostimage: string;
+			let touchedPaths: string[];
+			let currentTree: string;
 			try {
-				const currentTree = await captureRepoCurrentTreeWithApply(entry.nestedDir);
-				if (currentTree !== entry.expectedTree) {
-					// A concurrent writer changed this repository after our mutation;
+				expectedPostimage =
+					entry.expectedPostimage ??
+					(await writeSyntheticTreeWithApply(entry.nestedDir, entry.beforeTree, [entry.combinedPatch]));
+				touchedPaths =
+					entry.touchedPaths ?? (await changedPathsBetween(entry.nestedDir, entry.beforeTree, expectedPostimage));
+				if (touchedPaths.length === 0) {
+					rollbackUnverified.push(entry.relativePath);
+					continue;
+				}
+				currentTree = await captureRepoCurrentTreeWithApply(entry.nestedDir);
+				const targetTree = entry.mode === "partial" ? entry.afterTree! : expectedPostimage;
+				if (!(await samePathsBetween(entry.nestedDir, targetTree, currentTree, touchedPaths))) {
+					// A concurrent writer changed a patch-touched path after our mutation;
 					// reversing now could erase their state.
 					rollbackUnverified.push(entry.relativePath);
 					continue;
 				}
+			} catch {
+				rollbackUnverified.push(entry.relativePath);
+				continue;
+			}
+			try {
 				await git.patch.applyText(entry.nestedDir, entry.combinedPatch, { reverse: true });
-				const restoredTree = await captureRepoCurrentTreeWithApply(entry.nestedDir);
-				if (restoredTree !== entry.beforeTree) rollbackUnverified.push(entry.relativePath);
 			} catch {
 				rollbackFailures.push(entry.relativePath);
+				continue;
+			}
+			try {
+				const restoredTree = await captureRepoCurrentTreeWithApply(entry.nestedDir);
+				if (!(await samePathsBetween(entry.nestedDir, entry.beforeTree, restoredTree, touchedPaths))) {
+					rollbackUnverified.push(entry.relativePath);
+				}
+			} catch {
+				rollbackUnverified.push(entry.relativePath);
 			}
 		}
 		const message = error instanceof Error ? error.message : String(error);

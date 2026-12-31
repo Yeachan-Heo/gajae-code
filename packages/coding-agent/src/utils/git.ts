@@ -1140,11 +1140,24 @@ export const diff = Object.assign(
 			cwd: string,
 			base: string,
 			headRef: string,
-			options: { binary?: boolean; signal?: AbortSignal; allowFailure?: boolean } = {},
+			options: {
+				binary?: boolean;
+				nameOnly?: boolean;
+				noRenames?: boolean;
+				zeroTerminated?: boolean;
+				files?: readonly string[];
+				signal?: AbortSignal;
+				allowFailure?: boolean;
+			} = {},
 		): Promise<string> {
-			const args = ["diff-tree", "-r", "-p"];
+			const args = ["diff-tree", "-r"];
+			if (options.nameOnly) args.push("--name-only");
+			else args.push("-p");
 			if (options.binary) args.push("--binary");
+			if (options.noRenames) args.push("--no-renames");
+			if (options.zeroTerminated) args.push("-z");
 			args.push(base, headRef);
+			if (options.files?.length) args.push("--", ...options.files);
 			if (options.allowFailure) {
 				return (await runCommand(cwd, args, { readOnly: true, signal: options.signal })).stdout;
 			}

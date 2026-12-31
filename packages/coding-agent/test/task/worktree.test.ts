@@ -1680,7 +1680,8 @@ describe("worktree isolation helpers", () => {
 		await runGit(nested, ["config", "user.email", "nested@example.com"]);
 		await runGit(nested, ["config", "user.name", "Nested"]);
 		await fs.writeFile(path.join(nested, "value.txt"), "base\n");
-		await runGit(nested, ["add", "value.txt"]);
+		await fs.writeFile(path.join(nested, "other.txt"), "other\n");
+		await runGit(nested, ["add", "value.txt", "other.txt"]);
 		await runGit(nested, ["commit", "-m", "base"]);
 		await fs.writeFile(path.join(nested, "value.txt"), "task\n");
 		const patch = `${await runGit(nested, ["diff", "--binary", "--", "value.txt"])}\n`;
@@ -1689,9 +1690,12 @@ describe("worktree isolation helpers", () => {
 		const realApplyText = gitUtils.patch.applyText.bind(gitUtils.patch);
 		vi.spyOn(gitUtils.patch, "applyText").mockImplementation(async (cwd, patchText, options = {}) => {
 			if (!options.reverse && cwd === nested) {
-				// A concurrent writer installs the exact postimage after preflight, so the
-				// real forward `git apply` rejects because its preimage is gone.
+				// A concurrent writer installs the exact postimage after preflight, plus
+				// unrelated tracked and untracked changes, so the real forward `git apply`
+				// rejects because its preimage is gone.
 				await fs.writeFile(path.join(nested, "value.txt"), "task\n");
+				await fs.writeFile(path.join(nested, "other.txt"), "concurrent\n");
+				await fs.writeFile(path.join(nested, "extra.txt"), "extra\n");
 			}
 			await realApplyText(cwd, patchText, options);
 		});
@@ -1711,6 +1715,8 @@ describe("worktree isolation helpers", () => {
 		expect(failure.message).toContain("rollback unverified for: nested-race");
 		expect(failure.message).not.toContain("earlier nested patches were rolled back");
 		expect(await fs.readFile(path.join(nested, "value.txt"), "utf8")).toBe("task\n");
+		expect(await fs.readFile(path.join(nested, "other.txt"), "utf8")).toBe("concurrent\n");
+		expect(await fs.readFile(path.join(nested, "extra.txt"), "utf8")).toBe("extra\n");
 	});
 
 	it("delivery proof: keeps applied patch when temporary patch cleanup fails", async () => {
