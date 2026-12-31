@@ -454,6 +454,48 @@ describe("session-owned model profile state", () => {
 		}
 	});
 
+	it("cleans up explicit session-scoped edits to the global preset when resuming into a session that inherits it", async () => {
+		const s = initialState("session-b");
+		s.set("task.agentModelOverrides", { critic: "anthropic/claude-sonnet-4-6" });
+		const a = await cold(s);
+		try {
+			expect(a.getActiveModelProfile()).toBe("session-b");
+			expect(a.getSessionModelProfileState()?.sessionScoped).toBe(false);
+			const controls = createSdkPreferenceControls(a);
+			try {
+				const selected = await controls.selectProfile({ name: "session-b", scope: "session" });
+				expect(selected).toMatchObject({ scope: "session", applied: true });
+			} finally {
+				controls.dispose();
+			}
+			expect(a.getSessionModelProfileState()?.sessionScoped).toBe(true);
+			expect(a.isSessionScopedModelProfileSelection()).toBe(true);
+			const edited = "anthropic/claude-opus-5-6:high";
+			await materializeActiveModelProfileAssignments({
+				session: a,
+				settings: s,
+				assignments: new Map([["executor", edited]]),
+			});
+			expect(a.getAgentModelOverrides().executor).toBe(edited);
+			const targetSettings = initialState("session-b");
+			const target = await cold(targetSettings);
+			const targetFile = await saveFile(target);
+			await target.dispose();
+			await targetSettings.close();
+			expect(await a.switchSession(targetFile)).toBe(true);
+			expect(a.getActiveModelProfile()).toBe("session-b");
+			expect(a.isSessionScopedModelProfileSelection()).toBe(false);
+			expect(a.model?.id).toBe(profileB.model);
+			expect(a.getAgentModelOverrides().executor).toBe(profileB.executor);
+			expect(a.getAgentModelOverrides().planner).toBe(profileB.planner);
+			expect(a.getAgentModelOverrides().critic).toBe(profileB.critic);
+			expect(s.getGlobal("task.agentModelOverrides")).toEqual({ critic: "anthropic/claude-sonnet-4-6" });
+		} finally {
+			await a.dispose();
+			await s.close();
+		}
+	});
+
 	it("cleans up explicit session-scoped edits to the global preset on a new session", async () => {
 		const s = initialState("session-b");
 		s.set("task.agentModelOverrides", { critic: "anthropic/claude-sonnet-4-6" });

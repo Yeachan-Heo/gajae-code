@@ -45301,6 +45301,16 @@ export class AgentSession {
 			const previousSessionLocalModelSelection = this.#sessionLocalModelSelection;
 			const previousThinkingLevel = this.#thinkingLevel;
 			const previousActiveModelProfile = this.#activeModelProfile;
+			const previousSessionScopedProfileOwnership = this.#sessionScopedProfileName() !== undefined;
+			const previousSessionProfileState = getSessionContextForInternalRead(
+				this.sessionManager,
+			).sessionModelProfileState;
+			const previousSessionOwnsProfileEdits =
+				previousSessionScopedProfileOwnership &&
+				(Object.keys(previousSessionProfileState?.roleOverrides.modelRoles ?? {}).length > 0 ||
+					Object.keys(previousSessionProfileState?.roleOverrides.agentModelOverrides ?? {}).length > 0 ||
+					this.#activeProfileManualModelRoles.size > 0 ||
+					this.#activeProfileManualAgentModelOverrides.size > 0);
 			const previousRestoredPersistentSessionProfileName = this.#restoredPersistentSessionProfileName;
 			const previousModelRolesOverride = structuredClone(this.settings.getOverride("modelRoles"));
 			const previousAgentModelOverridesOverride = structuredClone(
@@ -45553,8 +45563,12 @@ export class AgentSession {
 				// profile activation to reinstall its role and delegation bindings. Any
 				// session-only or different predecessor profile must still be removed
 				// before resolving the successor's default chain.
+				// Session-owned role edits belong to the predecessor; never retain that
+				// runtime layer across a switch into a session that merely inherits the
+				// same global preset.
 				const retainsDurableProfileLayer =
 					switchingToDifferentSession &&
+					!previousSessionOwnsProfileEdits &&
 					targetActiveModelProfile !== undefined &&
 					targetActiveModelProfile === configuredProfileIdentity &&
 					liveProfileIdentity === targetActiveModelProfile;
@@ -45563,6 +45577,7 @@ export class AgentSession {
 					this.#resetSessionScopedModelProfileState({
 						preserveDefaultConfiguredChain: true,
 						force: true,
+						sessionOwned: previousSessionScopedProfileOwnership || this.#sessionScopedProfileName() !== undefined,
 					});
 				}
 				if (switchingToDifferentSession) this.#restoredPersistentSessionProfileName = undefined;
