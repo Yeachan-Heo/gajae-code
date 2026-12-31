@@ -5100,7 +5100,20 @@ function transcriptJournal(profile: string, create: boolean): string | undefined
 	if (process.platform !== "linux" && process.platform !== "darwin") return;
 	const directory = path.join(profile, "transcript-retirements");
 	if (!create && !fs.lstatSync(directory, { throwIfNoEntry: false })) return;
-	if (create) fs.mkdirSync(profile, { recursive: true, mode: 0o700 });
+	if (create) {
+		const missing: string[] = [];
+		let probe = path.resolve(profile);
+		while (!fs.lstatSync(probe, { throwIfNoEntry: false })) {
+			missing.push(probe);
+			const parent = path.dirname(probe);
+			if (parent === probe) break;
+			probe = parent;
+		}
+		fs.mkdirSync(profile, { recursive: true, mode: 0o700 });
+		// Persist every newly created profile directory entry before trusting the
+		// journal directory created inside it.
+		for (const created of missing.reverse()) fsyncDirectory(path.dirname(created));
+	}
 	const root = managedDirectoryRoot(profile);
 	const journal = path.join(root.canonicalPath, "transcript-retirements");
 	if (create) {
