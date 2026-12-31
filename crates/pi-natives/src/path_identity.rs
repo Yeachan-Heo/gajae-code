@@ -7711,14 +7711,14 @@ pub(crate) mod platform {
 		// directory, so a rename-published successor cannot be deleted by cleanup.
 		#[cfg(test)]
 		pause_before_exchange_for_test();
-		// Hashing can be lengthy. Recheck the authorized generation immediately
-		// before exchange; the exchange itself advances ctime.
-		let changed = !identity.directory
-			&& identity.ctime_ns.is_some_and(|ns| {
-				published_source_stat(parent_fd, &name, &named).is_none_or(|stat| {
-					stat.st_nlink != named.st_nlink || stat_ctime_ns(&stat) != i128::from(ns)
-				})
-			});
+		// Hashing and tree inspection can be lengthy. Recheck the authorized
+		// generation immediately before exchange; the exchange itself advances ctime,
+		// so compare the still-named source before the rename, not after it.
+		let changed = identity.ctime_ns.is_some_and(|ns| {
+			published_source_stat(parent_fd, &name, &named).is_none_or(|stat| {
+				stat.st_nlink != named.st_nlink || stat_ctime_ns(&stat) != i128::from(ns)
+			})
+		});
 		let exchange = if changed {
 			Err("identity_mismatch")
 		} else {
@@ -8222,7 +8222,7 @@ pub(crate) mod platform {
 	) -> Option<libc::stat> {
 		let mut current: libc::stat = unsafe { std::mem::zeroed() };
 		if unsafe { libc::fstatat(parent_fd, name.as_ptr(), &mut current, libc::AT_SYMLINK_NOFOLLOW) }
-			!= 0 || current.st_mode & libc::S_IFMT != libc::S_IFREG
+			!= 0 || current.st_mode & libc::S_IFMT != source.st_mode & libc::S_IFMT
 			|| current.st_dev != source.st_dev
 			|| current.st_ino != source.st_ino
 			|| current.st_size != source.st_size
@@ -15720,6 +15720,13 @@ mod platform {
 		}
 	}
 
+	/// Convert a Windows FILETIME (100-nanosecond ticks since 1601-01-01 UTC) to
+	/// Unix-epoch nanoseconds. Bun's `BigIntStats.ctimeNs` and `mtimeNs` use
+	/// this same Unix-epoch nanosecond representation on Windows.
+	fn windows_filetime_to_unix_ns(filetime: i128) -> i128 {
+		(filetime - 116_444_736_000_000_000i128) * 100
+	}
+
 	fn handle_identity_matches(
 		information: &BY_HANDLE_FILE_INFORMATION,
 		identity: &ExactFileIdentity,
@@ -15729,7 +15736,7 @@ mod platform {
 		let size = (u64::from(information.nFileSizeHigh) << 32) | u64::from(information.nFileSizeLow);
 		let filetime = (u64::from(information.ftLastWriteTime.dwHighDateTime) << 32)
 			| u64::from(information.ftLastWriteTime.dwLowDateTime);
-		let mtime_ns = i128::from(filetime) * 100 - 11_644_473_600_000_000_000i128;
+		let mtime_ns = windows_filetime_to_unix_ns(i128::from(filetime));
 		u64::from(information.dwVolumeSerialNumber) == identity.dev
 			&& ino == identity.ino
 			&& size == identity.size
@@ -15743,7 +15750,7 @@ mod platform {
 	/// them.
 	fn handle_change_time_ns(handle: HANDLE) -> Option<i128> {
 		handle_basic_info(handle)
-			.map(|basic| i128::from(basic.ChangeTime) * 100 - 11_644_473_600_000_000_000i128)
+			.map(|basic| windows_filetime_to_unix_ns(i128::from(basic.ChangeTime)))
 	}
 
 	fn handle_metadata_change_time_matches(handle: HANDLE, identity: &ExactFileIdentity) -> bool {
@@ -16805,7 +16812,7 @@ mod platform {
 			let parent_information = file_information(parent.target);
 			let filetime = (u64::from(information.ftLastWriteTime.dwHighDateTime) << 32)
 				| u64::from(information.ftLastWriteTime.dwLowDateTime);
-			let mtime_ns = i128::from(filetime) * 100 - 11_644_473_600_000_000_000i128;
+			let mtime_ns = windows_filetime_to_unix_ns(i128::from(filetime));
 			ExactFileIdentity {
 				dev:               u64::from(information.dwVolumeSerialNumber),
 				ino:               (u64::from(information.nFileIndexHigh) << 32)
@@ -17007,7 +17014,7 @@ mod platform {
 		let basic = handle_basic_info(destination.target)?;
 		let ino = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
 		let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
-		let unix_ns = |time: i64| i128::from(time) * 100 - 11_644_473_600_000_000_000i128;
+		let unix_ns = |time: i64| windows_filetime_to_unix_ns(i128::from(time));
 		Some(super::RecoveryFsIdentity {
 			dev:      info.dwVolumeSerialNumber.to_string(),
 			ino:      ino.to_string(),
@@ -17468,9 +17475,12 @@ mod platform {
 		{
 			return NativeExactUnlinkResult::failure("hard_link_unsupported");
 		}
-		if !identity.directory
-			&& (digest_handle(handle.target).ok().as_ref() != identity.sha256.as_ref()
-				|| !handle_metadata_change_time_matches(handle.target, identity))
+		// A rename advances ChangeTime, so validate the caller's directory generation
+		// before renaming it into quarantine; post-rename checks must not compare
+		// ChangeTime against the pre-rename value.
+		if (!identity.directory
+			&& digest_handle(handle.target).ok().as_ref() != identity.sha256.as_ref())
+			|| !handle_metadata_change_time_matches(handle.target, identity)
 		{
 			return NativeExactUnlinkResult::failure("identity_mismatch");
 		}
@@ -19509,7 +19519,7 @@ mod platform {
 		let size = (u64::from(information.nFileSizeHigh) << 32) | u64::from(information.nFileSizeLow);
 		let filetime = (u64::from(information.ftLastWriteTime.dwHighDateTime) << 32)
 			| u64::from(information.ftLastWriteTime.dwLowDateTime);
-		let mtime_ns = i128::from(filetime) * 100 - 11_644_473_600_000_000_000i128;
+		let mtime_ns = windows_filetime_to_unix_ns(i128::from(filetime));
 		Ok(NativeDirectoryTreeEntry {
 			relative_path,
 			kind: kind.to_owned(),
@@ -20269,8 +20279,8 @@ mod platform {
 			let parent = handle.parent().expect("retained parent handle");
 			let mut parent_info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
 			assert_ne!(unsafe { GetFileInformationByHandle(parent, &mut parent_info) }, 0);
-			let mtime_ns = i128::from(basic.LastWriteTime) * 100 - 11_644_473_600_000_000_000i128;
-			let ctime_ns = i128::from(basic.ChangeTime) * 100 - 11_644_473_600_000_000_000i128;
+			let mtime_ns = windows_filetime_to_unix_ns(i128::from(basic.LastWriteTime));
+			let ctime_ns = windows_filetime_to_unix_ns(i128::from(basic.ChangeTime));
 			ExactFileIdentity {
 				dev:               u64::from(info.dwVolumeSerialNumber),
 				ino:               (u64::from(info.nFileIndexHigh) << 32)
@@ -20290,6 +20300,91 @@ mod platform {
 				allow_hard_link:   false,
 				require_hard_link: false,
 			}
+		}
+
+		fn directory_identity(path: &Path) -> ExactFileIdentity {
+			let handle = match open_exact(path, "directory", FILE_READ_ATTRIBUTES) {
+				Ok(handle) => handle,
+				Err(result) => panic!("open metadata generation identity directory: {:?}", result.code),
+			};
+			let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+			assert_ne!(unsafe { GetFileInformationByHandle(handle.target, &mut info) }, 0);
+			let basic = handle_basic_info(handle.target).expect("read directory basic info");
+			let parent = handle.parent().expect("retained parent handle");
+			let mut parent_info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+			assert_ne!(unsafe { GetFileInformationByHandle(parent, &mut parent_info) }, 0);
+			let mtime_ns = windows_filetime_to_unix_ns(i128::from(basic.LastWriteTime));
+			let ctime_ns = windows_filetime_to_unix_ns(i128::from(basic.ChangeTime));
+			ExactFileIdentity {
+				dev:               u64::from(info.dwVolumeSerialNumber),
+				ino:               (u64::from(info.nFileIndexHigh) << 32)
+					| u64::from(info.nFileIndexLow),
+				nlink:             Some(u64::from(info.nNumberOfLinks)),
+				parent_dev:        Some(u64::from(parent_info.dwVolumeSerialNumber)),
+				parent_ino:        Some(
+					(u64::from(parent_info.nFileIndexHigh) << 32) | u64::from(parent_info.nFileIndexLow),
+				),
+				size:              (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow),
+				mtime_ns:          i64::try_from(mtime_ns).expect("mtime fits i64"),
+				ctime_ns:          Some(i64::try_from(ctime_ns).expect("ctime fits i64")),
+				directory:         true,
+				detach_only:       false,
+				quarantine_name:   None,
+				sha256:            None,
+				allow_hard_link:   false,
+				require_hard_link: false,
+			}
+		}
+
+		#[test]
+		fn windows_filetime_conversion_matches_unix_epoch_nanoseconds() {
+			assert_eq!(windows_filetime_to_unix_ns(0), -11_644_473_600_000_000_000i128);
+			assert_eq!(windows_filetime_to_unix_ns(116_444_736_000_000_000i128), 0);
+			assert_eq!(
+				windows_filetime_to_unix_ns(116_444_736_000_000_000i128 + 10_000_000),
+				1_000_000_000
+			);
+		}
+
+		#[test]
+		fn directory_change_time_mismatch_refuses_detach_but_rename_advance_is_allowed() {
+			let temporary = TempDir::new();
+			let target = temporary.0.join("target");
+			let away = temporary.0.join("away");
+			let quarantine = temporary.0.join(".quarantine");
+			fs::create_dir(&target).expect("create target directory");
+			let original = directory_identity(&target);
+			// Rename away and back while preserving inode, size, mtime, and contents;
+			// ChangeTime follows the system clock tick, so repeat until it advances.
+			let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+			while directory_identity(&target).ctime_ns == original.ctime_ns {
+				assert!(std::time::Instant::now() < deadline, "directory ChangeTime did not advance");
+				fs::rename(&target, &away).expect("rename target directory away");
+				fs::rename(&away, &target).expect("rename target directory back");
+				std::thread::sleep(std::time::Duration::from_millis(20));
+			}
+			let changed = directory_identity(&target);
+			assert_eq!(changed.ino, original.ino);
+			assert_eq!(changed.size, original.size);
+			assert_eq!(changed.mtime_ns, original.mtime_ns);
+			assert_ne!(changed.ctime_ns, original.ctime_ns);
+
+			let mut stale = changed.clone();
+			stale.ctime_ns = original.ctime_ns;
+			stale.quarantine_name = Some(".quarantine".to_owned());
+			let refused = exact_unlink(&target, &stale);
+			assert!(!refused.ok);
+			assert_eq!(refused.code.as_deref(), Some("identity_mismatch"));
+			assert!(target.is_dir(), "mismatched generation must not be quarantined");
+			assert!(!quarantine.exists(), "refusal must not create quarantine entry");
+
+			let mut current = directory_identity(&target);
+			current.quarantine_name = Some(".quarantine".to_owned());
+			let detached = exact_unlink(&target, &current);
+			assert!(detached.ok, "detach current directory: {:?}", detached.code);
+			assert_eq!(detached.detached_path.as_deref(), Some(quarantine.to_string_lossy().as_ref()));
+			assert!(!target.exists());
+			assert!(quarantine.is_dir());
 		}
 
 		#[test]
@@ -20885,10 +20980,10 @@ static PATH_IDENTITY_HOOK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::ne
 mod exact_unlink_placeholder_tests {
 	use std::{
 		fs,
-		os::unix::fs::MetadataExt,
+		os::unix::fs::{MetadataExt, PermissionsExt},
 		sync::{MutexGuard, mpsc},
 		thread,
-		time::{SystemTime, UNIX_EPOCH},
+		time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 	};
 
 	use super::{
@@ -20975,6 +21070,76 @@ mod exact_unlink_placeholder_tests {
 		assert_eq!(current.nlink(), 1);
 		assert_eq!(result.code.as_deref(), Some("identity_mismatch"));
 		assert_eq!(fs::read(&target).expect("preserved target"), b"stale");
+		assert!(!root.join(".quarantine").exists());
+		fs::remove_dir_all(root).expect("cleanup");
+	}
+
+	#[test]
+	fn directory_ctime_change_after_hashing_refuses_exchange() {
+		let _guard = exchange_hook_test_guard();
+		let root = std::env::temp_dir().join(format!(
+			"gjc-unlink-dir-ctime-{}-{}",
+			std::process::id(),
+			SystemTime::now()
+				.duration_since(UNIX_EPOCH)
+				.unwrap()
+				.as_nanos()
+		));
+		fs::create_dir(&root).expect("create root");
+		let target = root.join("target");
+		fs::create_dir(&target).expect("create target directory");
+		let original = fs::metadata(&target).expect("stat target");
+		let ctime = original.ctime_nsec() + original.ctime() * 1_000_000_000;
+		let identity = ExactFileIdentity {
+			dev:               original.dev(),
+			ino:               original.ino(),
+			nlink:             Some(original.nlink()),
+			parent_dev:        None,
+			parent_ino:        None,
+			size:              original.size(),
+			mtime_ns:          original.mtime_nsec() + original.mtime() * 1_000_000_000,
+			ctime_ns:          Some(ctime),
+			directory:         true,
+			detach_only:       false,
+			quarantine_name:   Some(".quarantine".to_owned()),
+			sha256:            None,
+			allow_hard_link:   false,
+			require_hard_link: false,
+		};
+		let (entered_tx, entered_rx) = mpsc::channel();
+		let (resume_tx, resume_rx) = mpsc::channel();
+		platform::set_before_exchange_hook(Some((entered_tx, resume_rx)));
+		let path = target.clone();
+		let unlink = thread::spawn(move || platform::exact_unlink(&path, &identity));
+		entered_rx
+			.recv_timeout(Duration::from_secs(5))
+			.expect("before exchange");
+		let deadline = Instant::now() + Duration::from_secs(5);
+		let current = loop {
+			let current = fs::metadata(&target).expect("stat changed target directory");
+			if current.ctime_nsec() + current.ctime() * 1_000_000_000 != ctime {
+				break current;
+			}
+			assert!(Instant::now() < deadline, "directory ctime did not advance");
+			let next_mode = if current.mode() & 0o777 == 0o700 {
+				0o755
+			} else {
+				0o700
+			};
+			fs::set_permissions(&target, fs::Permissions::from_mode(next_mode))
+				.expect("change directory mode");
+			thread::sleep(Duration::from_millis(10));
+		};
+		assert_eq!(current.ino(), original.ino());
+		assert_eq!(current.size(), original.size());
+		assert_eq!(
+			current.mtime_nsec() + current.mtime() * 1_000_000_000,
+			original.mtime_nsec() + original.mtime() * 1_000_000_000
+		);
+		resume_tx.send(()).expect("resume");
+		let result = unlink.join().expect("exact unlink thread");
+		assert_eq!(result.code.as_deref(), Some("identity_mismatch"));
+		assert!(target.is_dir());
 		assert!(!root.join(".quarantine").exists());
 		fs::remove_dir_all(root).expect("cleanup");
 	}
