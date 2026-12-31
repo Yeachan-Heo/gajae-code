@@ -697,25 +697,61 @@ function buildReplayPromptBlocks(messages: readonly Message[], supportsImages: b
 		return agyAcpMessageBlocks(last, supportsImages);
 	}
 	if (last.role === "user" || last.role === "developer") {
-		const priorText = messages
-			.slice(0, -1)
+		const prior = messages.slice(0, -1);
+		const priorText = prior
 			.map(formatMessageForReplay)
 			.filter(text => text.length > 0)
 			.join("\n\n");
 		const tailBlocks = agyAcpMessageBlocks(last, supportsImages);
 		if (priorText.length === 0) return tailBlocks;
+		const priorImages = replayImageBlocks(prior, supportsImages);
+		if (priorImages.length === 0) {
+			return [
+				{
+					type: "text",
+					text: `<conversation_history>\n${priorText}\n</conversation_history>\n\nCurrent turn:`,
+				},
+				...tailBlocks,
+			];
+		}
 		return [
 			{
 				type: "text",
-				text: `<conversation_history>\n${priorText}\n</conversation_history>\n\nCurrent turn:`,
+				text: `<conversation_history>\n${priorText}\n</conversation_history>`,
 			},
+			...priorImages,
+			{ type: "text", text: "Current turn:" },
 			...tailBlocks,
 		];
 	}
 	const fullText = messages.map(formatMessageForReplay).join("\n\n");
-	return fullText.length > 0
-		? [{ type: "text", text: `<conversation_history>\n${fullText}\n</conversation_history>` }]
-		: [];
+	const images = replayImageBlocks(messages, supportsImages);
+	const blocks: ContentBlock[] = [];
+	if (fullText.length > 0) {
+		blocks.push({ type: "text", text: `<conversation_history>\n${fullText}\n</conversation_history>` });
+	}
+	blocks.push(...images);
+	return blocks;
+}
+
+/** Projected history images must reach the remote agent as ACP image blocks, not text placeholders. */
+function replayImageBlocks(messages: readonly Message[], supportsImages: boolean): ContentBlock[] {
+	if (!supportsImages) return [];
+	const blocks: ContentBlock[] = [];
+	for (const message of messages) {
+		if (message.role !== "user" && message.role !== "developer" && message.role !== "toolResult") continue;
+		const content = message.content;
+		if (typeof content === "string") continue;
+		for (const item of content) {
+			if (item.type === "image") blocks.push({ type: "image", data: item.data, mimeType: item.mimeType });
+		}
+	}
+	return blocks;
+}
+
+/** Exported for direct coverage of sampled-video history replay. */
+export function buildReplayPromptBlocksForTest(messages: readonly Message[], supportsImages: boolean): ContentBlock[] {
+	return buildReplayPromptBlocks(messages, supportsImages);
 }
 
 function toolResultToMcpResult(message: ToolResultMessage): McpToolCallResult {
@@ -1294,6 +1330,25 @@ function refuseAgentModeMaintenance(options: AntigravityAcpOptions | undefined):
 			"Antigravity ACP in agent mode requires a session identity (providerSessionId). GJC utility one-shots are not supported in agent mode.",
 		);
 	}
+}
+
+function contextCarriesUnserializedVideo(context: Context): boolean {
+	const messages = Array.isArray(context.messages) ? context.messages : [];
+	return messages.some(message => {
+		if (message.role === "user") return (message.videoReferences?.length ?? 0) > 0;
+		if (message.role !== "toolResult") return false;
+		const metadata = message.providerMetadata;
+		return (
+			metadata?.type === "video_file" || (metadata?.type === "video_read" && typeof metadata.output !== "string")
+		);
+	});
+}
+
+function refuseAgentModeVideo(context: Context): void {
+	if (!contextCarriesUnserializedVideo(context)) return;
+	throw new Error(
+		"Antigravity ACP in agent mode cannot deliver video attachments or sampled video tool results. Switch to bridge mode (default) so GJC can send the sampled frames.",
+	);
 }
 
 const AGY_ACP_INSTALL_HINT =
@@ -1916,6 +1971,7 @@ class AntigravityAcpBridge implements ProviderSessionState {
 		turn.stream.push({ type: "start", partial: output });
 		try {
 			refuseAgentModeMaintenance(options);
+			refuseAgentModeVideo(context);
 		} catch (error) {
 			output.stopReason = "error";
 			output.errorMessage = errorMessage(error);
