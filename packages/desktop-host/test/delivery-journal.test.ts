@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { DeliveryJournal } from "../src/delivery-journal";
+import { writeDesktopState } from "../src/durable-state";
 
 const directories: string[] = [];
 async function directory(): Promise<string> {
@@ -14,6 +15,29 @@ afterEach(async () => {
 	vi.restoreAllMocks();
 	for (const dir of directories.splice(0)) await fs.rm(dir, { recursive: true, force: true });
 });
+
+for (const stage of ["file", "directory"]) {
+	test.if(stage === "file" || process.platform !== "win32")(
+		`catalog ${stage} sync failure is not acknowledged`,
+		async () => {
+			const dir = await directory();
+			const catalog = Bun.file(path.join(dir, "catalog.json"));
+			await Bun.write(catalog, "old");
+			const open = fs.open;
+			vi.spyOn(fs, "open").mockImplementation(async (file, flags, mode) => {
+				const handle = await open(file, flags, mode);
+				if (stage === "directory" ? file === dir : flags === "wx")
+					handle.sync = async () => {
+						throw new Error("sync failed");
+					};
+				return handle;
+			});
+			await expect(writeDesktopState(dir, "catalog", "new")).rejects.toThrow("sync failed");
+			expect(await fs.readdir(dir)).toEqual(["catalog.json"]);
+			expect(await catalog.text()).toBe(stage === "file" ? "old" : "new");
+		},
+	);
+}
 
 describe("delivery journal", () => {
 	test("serializes duplicate admission and preserves metadata across restart", async () => {

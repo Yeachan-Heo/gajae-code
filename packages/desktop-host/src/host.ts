@@ -91,6 +91,7 @@ import { type PreparedDesktopAttachmentInput, prepareDesktopAttachmentInput } fr
 import { createDesktopBtwController, type DesktopBtwController } from "./btw-controls";
 import { DesktopComposerCompletion, readDesktopCompletionInput } from "./composer-completion";
 import { DeliveryJournal } from "./delivery-journal";
+import { writeDesktopState } from "./durable-state";
 import { prepareDesktopEnvironment, resolveDesktopDataDir } from "./environment-policy";
 import {
 	createDesktopGatePresenter,
@@ -1716,13 +1717,7 @@ export class DesktopHost {
 				for (const removal of rollbacks) removal.rollback?.(snapshot);
 				content = JSON.stringify(snapshot);
 			}
-			const temporary = path.join(this.dataDir, `catalog.${crypto.randomUUID()}.tmp`);
-			try {
-				await Bun.write(temporary, content, { mode: 0o600 });
-				await fs.rename(temporary, path.join(this.dataDir, "catalog.json"));
-			} finally {
-				await fs.rm(temporary, { force: true });
-			}
+			await writeDesktopState(this.dataDir, "catalog", content);
 		});
 		// Keep the queue drain separate from failure history: a later successful
 		// rollback or teardown write cannot erase an earlier persistence failure.

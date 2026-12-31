@@ -1,6 +1,5 @@
-import * as crypto from "node:crypto";
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { writeDesktopState } from "./durable-state";
 import type { DesktopDeliveryReceipt } from "./protocol";
 
 const active = new Set<DesktopDeliveryReceipt["disposition"]>(["pending", "accepted", "queued"]);
@@ -172,31 +171,10 @@ export class DeliveryJournal {
 	}
 
 	async #save(receipts: Map<string, DesktopDeliveryReceipt>, acknowledged = this.#acknowledged): Promise<void> {
-		const temporary = path.join(this.directory, `deliveries.${crypto.randomUUID()}.tmp`);
-		try {
-			const file = await fs.open(temporary, "wx", 0o600);
-			try {
-				await file.writeFile(
-					JSON.stringify({ version: 1, receipts: [...receipts.values()], acknowledged: [...acknowledged] }),
-				);
-				await file.sync();
-			} finally {
-				await file.close();
-			}
-			await fs.rename(temporary, path.join(this.directory, "deliveries.json"));
-			// Windows does not expose a directory fsync through Bun/Node. The synced temporary
-			// file and atomic rename still commit the file; only the renamed entry's crash
-			// durability is weaker there, matching the managed session storage contract.
-			if (process.platform !== "win32") {
-				const directory = await fs.open(this.directory, "r");
-				try {
-					await directory.sync();
-				} finally {
-					await directory.close();
-				}
-			}
-		} finally {
-			await fs.rm(temporary, { force: true });
-		}
+		await writeDesktopState(
+			this.directory,
+			"deliveries",
+			JSON.stringify({ version: 1, receipts: [...receipts.values()], acknowledged: [...acknowledged] }),
+		);
 	}
 }

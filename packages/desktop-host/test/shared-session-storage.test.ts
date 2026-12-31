@@ -1081,6 +1081,39 @@ test("Release lets go of the conversation without deleting it; Continue here reo
 	await h.close();
 });
 
+test("Release syncs catalog bytes before rename and the directory before acknowledging", async () => {
+	const h = await controlledFixture();
+	const sessionId = h.session.id;
+	await h.call("prompt", { sessionId, text: "app turn" });
+	const events: string[] = [];
+	const open = fs.open;
+	const rename = fs.rename;
+	using observeOpen = vi.spyOn(fs, "open").mockImplementation(async (file, flags, mode) => {
+		const handle = await open(file, flags, mode);
+		const directory = file === h.dataDir;
+		if (
+			directory ||
+			(typeof file === "string" && file.startsWith(path.join(h.dataDir, "catalog.")) && file.endsWith(".tmp"))
+		) {
+			const sync = handle.sync.bind(handle);
+			handle.sync = async () => {
+				await sync();
+				events.push(directory ? "directory" : "file");
+			};
+		}
+		return handle;
+	});
+	using observeRename = vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+		await rename(from, to);
+		if (to === path.join(h.dataDir, "catalog.json")) events.push("rename");
+	});
+	await h.call("session.release", { sessionId });
+	const expected = process.platform === "win32" ? ["file", "rename"] : ["file", "rename", "directory"];
+	expect(events.length).toBeGreaterThan(0);
+	for (let index = 0; index < events.length; index += expected.length)
+		expect(events.slice(index, index + expected.length)).toEqual(expected);
+});
+
 test("an explicit release waits for Continue here and stays released across a restart", async () => {
 	const h = await controlledFixture();
 	const sessionId = h.session.id;
