@@ -9,6 +9,7 @@ import { endpointIncarnation } from "../src/sdk/broker/endpoint-authority";
 import { getBrokerIdentityKey } from "../src/sdk/broker/identity";
 import {
 	setLifecycleCommandResolverForTest,
+	setLifecycleHostPlatformForTest,
 	setProcessIncarnationForTest,
 	writeEffectMarker,
 } from "../src/sdk/broker/lifecycle";
@@ -479,6 +480,60 @@ test("an authority-targeted close completes when a graceful host retires behind 
 			result: { sessionId: host.sessionId, note: expect.stringContaining("sent SIGTERM") },
 		});
 	} finally {
+		await host.broker.index.append({ type: "host_unregistered", ...fence }).catch(() => undefined);
+		await host.cleanup();
+	}
+}, 20_000);
+
+test("a graceful retired-target close on Darwin fails closed without raw process signalling", async () => {
+	const host = await fixture();
+	const realKill = process.kill;
+	const kill = spyOn(process, "kill");
+	const signalRoot = spyOn(native.Process.prototype, "signalRoot");
+	const fenceIncarnation = processIncarnation(process.pid);
+	const fence = {
+		sessionId: host.sessionId,
+		locator: { cwd: host.root, worktreeRoot: null, stateRoot: host.agentDir },
+		endpointGeneration: 0,
+		pid: process.pid,
+		...(fenceIncarnation === undefined ? {} : { processIncarnation: fenceIncarnation }),
+	};
+	try {
+		await host.idle();
+		await host.state("slow-close");
+		await host.broker.index.refresh();
+		const row = host.broker.index.listSessions().sessions.find(session => session.sessionId === host.sessionId);
+		if (!row) throw new Error("Missing indexed row");
+		const hostPid = row.pid;
+		const incarnation = endpointIncarnation(row, host.sessionId);
+		if (!incarnation) throw new Error("Missing endpoint incarnation");
+		await host.broker.index.append({ type: "host_registered", ...fence });
+		setLifecycleHostPlatformForTest("darwin");
+		const closed = await host.broker.handleRequest(
+			"session.close",
+			{
+				sessionId: host.sessionId,
+				ifIdle: true,
+				endpointGeneration: row.endpointGeneration,
+				endpointIncarnation: incarnation,
+			},
+			"slow-exit-darwin",
+		);
+		expect(closed).toMatchObject({ ok: false, error: { code: "terminal_uncertain" } });
+		expect(terminatingSignals(kill)).toEqual([]);
+		expect(signalRoot).not.toHaveBeenCalled();
+		await waitFor(async () => {
+			try {
+				realKill(hostPid, 0);
+				return undefined;
+			} catch (error) {
+				return (error as NodeJS.ErrnoException).code === "ESRCH" ? true : undefined;
+			}
+		}, "graceful host exit");
+	} finally {
+		setLifecycleHostPlatformForTest(undefined);
+		kill.mockRestore();
+		signalRoot.mockRestore();
 		await host.broker.index.append({ type: "host_unregistered", ...fence }).catch(() => undefined);
 		await host.cleanup();
 	}

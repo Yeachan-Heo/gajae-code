@@ -644,7 +644,7 @@ export function setEnsureReusableNodeModulesForTest(
 
 let lifecycleHostPlatformForTest: NodeJS.Platform | undefined;
 
-/** Deterministic platform seam for Windows-only ready-then-exit tolerance. */
+/** Deterministic platform seam for host-platform lifecycle behavior. */
 export function setLifecycleHostPlatformForTest(platform: NodeJS.Platform | undefined): void {
 	lifecycleHostPlatformForTest = platform;
 }
@@ -6420,7 +6420,8 @@ async function signalVerifiedSession(
 			return observeProcessIncarnation(record.pid).status === "absent";
 		const signalNumber = os.constants.signals[signal];
 		if (signalNumber === undefined) return false;
-		if (process.platform === "linux" || process.platform === "win32") {
+		const hostPlatform = lifecycleHostPlatform();
+		if (hostPlatform === "linux" || hostPlatform === "win32") {
 			// Bind delivery to the verified OS incarnation where the platform supports
 			// it (pidfd on Linux, process handle on Windows) so a later pid reuse cannot
 			// redirect the signal to another process.
@@ -6430,8 +6431,11 @@ async function signalVerifiedSession(
 			if (reference.signalRoot(signalNumber)) return true;
 			return observeProcessIncarnation(record.pid).status === "absent";
 		}
-		process.kill(record.pid, signal);
-		return true;
+		// Platforms without an identity-bound signal primitive (Darwin) cannot pin
+		// delivery to the verified incarnation: a raw process.kill after the
+		// incarnation check leaves a pid-reuse window that can signal a successor.
+		// Fail closed; close callers record terminal uncertainty after the bounded wait.
+		return false;
 	} catch {
 		return observeProcessIncarnation(record.pid).status === "absent";
 	}
