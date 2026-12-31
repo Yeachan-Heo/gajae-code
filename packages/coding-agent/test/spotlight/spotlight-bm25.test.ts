@@ -413,14 +413,20 @@ describe("Built-in BM25 scorer without a URL", () => {
 		const lines = sampleLines(5000, {
 			2500: "target needle authentication failed with code 401",
 		});
+		const text = `<untrusted-content>\n${lines.join("\n")}\n</untrusted-content>`;
 		const context = makeContext({ searchTerms: "needle authentication 401" });
-		const scorer = new Bm25SpotlightScorer();
-		const items = lines.slice();
 		const started = performance.now();
 		for (let i = 0; i < 3; i++) {
-			const scores = await scorer.score(items, context);
-			expect(scores).not.toBeNull();
-			expect(scores![2500]!).toBeGreaterThan(scores![0]!);
+			const shaped = await shapeSpotlightResult({
+				text,
+				baselineText: text,
+				toolKind: "search",
+				context,
+				scorer: new Bm25SpotlightScorer(),
+				artifact: { save: async () => "perf-artifact" },
+			});
+			expect(shaped).not.toBeNull();
+			expect(shaped!.text).toContain("target needle authentication failed with code 401");
 		}
 		const elapsedPerRun = (performance.now() - started) / 3;
 		expect(elapsedPerRun).toBeLessThan(200);

@@ -222,7 +222,12 @@ Two local, offline scripts report the comparison used for this change:
   and counts how often a later tool call references the saved full artifact via
   `artifact://<id>`. It reads local files only and sends nothing anywhere.
 
-Both scripts are deterministic and write nothing outside stdout.
+Both scripts are deterministic and write nothing outside stdout. The 12
+fixed verification scenarios live in `scripts/spotlight-scenarios/` with their
+starting state, exact prompts, scripted checks, and replay samples. Run
+`bun scripts/spotlight-replay.ts` to replay every scenario through today's
+output, BM25 without explicit search terms, and BM25 with search terms, with
+known relevant/error-line checks and a 5,000-line shaping timing.
 
 ## Synthetic fake-ranker measurements
 

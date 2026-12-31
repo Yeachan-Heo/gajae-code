@@ -243,7 +243,7 @@ function summarize(results: readonly ScenarioResult[], arm: ArmResult["arm"]): s
 		if (selected.shaped) shapedCount++;
 	}
 	const delta = todayTokens === 0 ? 0 : ((afterTokens - todayTokens) / todayTokens) * 100;
-	return `arm=${arm} todayTokens=${todayTokens} afterTokens=${afterTokens} delta=${delta.toFixed(2)}% relevantKept=${relevantAfter}/${relevantToday} errorLinesLost=${errorLost} shaped=${shapedCount}/${results.length}`;
+	return `arm=${arm} todayTokens=${todayTokens} afterTokens=${afterTokens} delta=${delta.toFixed(2)}% relevantKeptAfter=${relevantAfter} relevantKeptToday=${relevantToday} errorLinesLost=${errorLost} shaped=${shapedCount}/${results.length}`;
 }
 
 async function main(): Promise<void> {
