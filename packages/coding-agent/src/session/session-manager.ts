@@ -4048,6 +4048,35 @@ function projectSessionContext(
 	const configuredModelChains: Record<string, ConfiguredModelChain> = {};
 	let sessionModelProfileState: ps.SessionModelProfileState | undefined;
 	let modelProfileOwnershipMarker: ModelProfileOwnershipMarker | undefined;
+	const retireSavedSessionRoleOverride = (role: string): void => {
+		if (!sessionModelProfileState) return;
+		const overrides = sessionModelProfileState.roleOverrides;
+		if (Object.hasOwn(overrides.modelRoles, role)) delete overrides.modelRoles[role];
+		if (Object.hasOwn(overrides.agentModelOverrides, role)) delete overrides.agentModelOverrides[role];
+	};
+	const selectorMatchesModelChange = (value: unknown, model: string): boolean => {
+		const selectors = Array.isArray(value) ? value : [value];
+		return selectors.some(
+			selector => typeof selector === "string" && (selector === model || selector.startsWith(`${model}:`)),
+		);
+	};
+	const reconcileModelChangeRoleOverride = (role: string, model: string | undefined): void => {
+		if (!sessionModelProfileState) return;
+		const overrides = sessionModelProfileState.roleOverrides;
+		const hasModelRole = Object.hasOwn(overrides.modelRoles, role);
+		const hasAgentRole = Object.hasOwn(overrides.agentModelOverrides, role);
+		if (!hasModelRole && !hasAgentRole) return;
+		// A head-native role selection already committed in the same state payload as its
+		// model_change; an older saved override naming another model is a legacy selection.
+		if (
+			model &&
+			(selectorMatchesModelChange(overrides.modelRoles[role], model) ||
+				selectorMatchesModelChange(overrides.agentModelOverrides[role], model))
+		)
+			return;
+		if (hasModelRole) delete overrides.modelRoles[role];
+		if (hasAgentRole) delete overrides.agentModelOverrides[role];
+	};
 
 	let compaction: CompactionEntry | null = null;
 	const injectedTtsrRulesSet = new Set<string>();
@@ -4085,6 +4114,7 @@ function projectSessionContext(
 				models[role] = entry.model;
 				if (role === "default") hasExplicitDefaultModel = true;
 			}
+			if (role !== "default") reconcileModelChangeRoleOverride(role, entry.model);
 		} else if (entry.type === "configured_model_chain") {
 			const selectionThinkingLevel = configuredModelChainSelectionThinkingLevel(entry);
 			if (selectionThinkingLevel !== undefined) thinkingLevel = selectionThinkingLevel ?? "off";
@@ -4122,12 +4152,21 @@ function projectSessionContext(
 				configuredChain.role === "default" &&
 				configuredChain.origin === "profile-activation" &&
 				configuredChain.identity !== undefined &&
-				sessionModelProfileState !== undefined &&
-				sessionModelProfileState.preset !== configuredChain.identity
+				sessionModelProfileState !== undefined
 			) {
 				// A legacy profile activation (no embedded state payload) on the same branch
-				// supersedes any earlier session-owned profile state naming another preset.
+				// supersedes any earlier session-owned profile state, even when it names the
+				// same preset: the legacy activation could not carry refreshed session roles.
 				sessionModelProfileState = undefined;
+			} else if (
+				configuredChain &&
+				configuredChain.role !== "default" &&
+				configuredChain.origin === "model_selection" &&
+				sessionModelProfileState !== undefined
+			) {
+				// A later legacy non-default role selection supersedes only that role's saved
+				// session override; other session-owned role overrides remain intact.
+				retireSavedSessionRoleOverride(configuredChain.role);
 			}
 		} else if (entry.type === "custom" && entry.customType === MODEL_PROFILE_OWNERSHIP_ENTRY) {
 			const validated = validateModelProfileOwnershipMarker(entry.data);
@@ -20669,7 +20708,12 @@ export class SessionManager {
 						try {
 							if (write) write.handedOff = true;
 							const replacement = this.#replaceSessionFileSync(tempPath, sessionFile);
-							if (replacement.kind === "restored_previous") throw replacement.error;
+							if (replacement.kind === "restored_previous") {
+								// The previous transcript is canonical again: this attempt definitely did not
+								// publish, so callers may roll back resident state.
+								if (write) write.handedOff = false;
+								throw replacement.error;
+							}
 							tempConsumed = true;
 						} finally {
 							publicationLock?.releaseSync();
@@ -25943,16 +25987,6 @@ export class SessionManager {
 				timestamp: new Date().toISOString(),
 			});
 		}
-		if (context.sessionModelProfileState) {
-			appendChild({
-				type: "custom",
-				customType: ps.SESSION_MODEL_PROFILE_STATE_ENTRY,
-				data: context.sessionModelProfileState,
-				id: this.#generateEntryId(),
-				parentId,
-				timestamp: new Date().toISOString(),
-			});
-		}
 		for (const chain of Object.values(context.configuredModelChains)) {
 			if (chain.origin === "legacy_session") continue;
 			appendChild({
@@ -25965,8 +25999,23 @@ export class SessionManager {
 				origin: chain.origin,
 				identity: chain.identity,
 				...(preservesGlobalProfile(chain) ? { preserveGlobalProfile: true } : {}),
+				...(chain.sessionModelProfileState !== undefined
+					? { sessionModelProfileState: context.sessionModelProfileState ?? null }
+					: {}),
 				explicitHead: chain.explicitHead,
 				cleared: chain.cleared,
+			});
+		}
+		// Emit the effective state last: replayed chains must not retire or overwrite the
+		// state this clear carried forward.
+		if (context.sessionModelProfileState) {
+			appendChild({
+				type: "custom",
+				customType: ps.SESSION_MODEL_PROFILE_STATE_ENTRY,
+				data: context.sessionModelProfileState,
+				id: this.#generateEntryId(),
+				parentId,
+				timestamp: new Date().toISOString(),
 			});
 		}
 		if (entries.length === 1) return this.#appendContextClearRootWithId(data, id);

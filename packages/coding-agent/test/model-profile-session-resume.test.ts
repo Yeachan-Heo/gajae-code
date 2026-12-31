@@ -773,6 +773,105 @@ describe("session-owned model profile state", () => {
 		}
 	});
 
+	it("invalidates stale session-scoped profile state after a newer same-preset legacy profile activation", async () => {
+		const saved = await createSavedSession("session-a");
+		let resumed: AgentSession | undefined;
+		const settings = isolatedSettings();
+		try {
+			saved.session.setSessionModelRoleAssignments(new Map([["executor", "anthropic/claude-sonnet-4-6" as const]]));
+			const before = saved.session.sessionManager.buildSessionContext();
+			expect(before.sessionModelProfileState).toMatchObject({
+				preset: "session-a",
+				sessionScoped: true,
+				roleOverrides: { agentModelOverrides: { executor: "anthropic/claude-sonnet-4-6" } },
+			});
+			// Simulate a newer base-version activation of the same preset: it appends a
+			// profile-activation chain without any refreshed sessionModelProfileState payload.
+			saved.session.sessionManager.appendConfiguredModelChain({
+				role: "default",
+				entries: ["anthropic/claude-sonnet-4-5"],
+				origin: "profile-activation",
+				identity: "session-a",
+				explicitHead: true,
+				cleared: false,
+			});
+			await saveFile(saved.session);
+			const context = saved.session.sessionManager.buildSessionContext();
+			expect(context.sessionModelProfileState).toBeUndefined();
+			await saved.session.dispose();
+			resumed = await cold(settings, saved.file);
+			expect(resumed.getActiveModelProfile()).toBe("session-a");
+			expect(resumed.getAgentModelOverrides().executor).toBe("anthropic/claude-opus-5-6");
+			expect(resumed.resolveRoleModel("executor")?.id).toBe("claude-opus-5-6");
+		} finally {
+			await resumed?.dispose();
+			await saved.session.dispose();
+			await saved.settings.close();
+			await settings.close();
+		}
+	});
+
+	it("reconciles a later legacy non-default model_change with the saved session role override", async () => {
+		const saved = await createSavedSession("session-a");
+		let resumed: AgentSession | undefined;
+		const settings = isolatedSettings();
+		try {
+			saved.session.setSessionModelRoleAssignments(new Map([["executor", "anthropic/claude-sonnet-4-6" as const]]));
+			// Simulate a base-version user selection for a non-default role on the same branch.
+			saved.session.sessionManager.appendModelChange("anthropic/claude-opus-5-6", "executor");
+			await saveFile(saved.session);
+			const context = saved.session.sessionManager.buildSessionContext();
+			expect(context.sessionModelProfileState?.roleOverrides.agentModelOverrides.executor).toBeUndefined();
+			expect(context.sessionModelProfileState?.roleOverrides.agentModelOverrides.critic).toBe(
+				"anthropic/claude-sonnet-4-5:high",
+			);
+			await saved.session.dispose();
+			settings.set("task.agentModelOverrides", { executor: "anthropic/claude-opus-5-6" });
+			resumed = await cold(settings, saved.file);
+			expect(resumed.getAgentModelOverrides().executor).toBe("anthropic/claude-opus-5-6");
+			expect(resumed.getAgentModelOverrides().critic).toBe("anthropic/claude-sonnet-4-5:high");
+			expect(resumed.resolveRoleModel("executor")?.id).toBe("claude-opus-5-6");
+		} finally {
+			await resumed?.dispose();
+			await saved.session.dispose();
+			await saved.settings.close();
+			await settings.close();
+		}
+	});
+
+	it("reconciles a later legacy non-default model_selection chain with the saved session role override", async () => {
+		const saved = await createSavedSession("session-a");
+		let resumed: AgentSession | undefined;
+		const settings = isolatedSettings();
+		try {
+			saved.session.setSessionModelRoleAssignments(new Map([["executor", "anthropic/claude-sonnet-4-6" as const]]));
+			saved.session.sessionManager.appendConfiguredModelChain({
+				role: "executor",
+				entries: ["anthropic/claude-opus-5-6"],
+				origin: "model_selection",
+				explicitHead: true,
+				cleared: false,
+			});
+			await saveFile(saved.session);
+			const context = saved.session.sessionManager.buildSessionContext();
+			expect(context.sessionModelProfileState?.roleOverrides.agentModelOverrides.executor).toBeUndefined();
+			expect(context.sessionModelProfileState?.roleOverrides.agentModelOverrides.critic).toBe(
+				"anthropic/claude-sonnet-4-5:high",
+			);
+			await saved.session.dispose();
+			settings.set("task.agentModelOverrides", { executor: "anthropic/claude-opus-5-6" });
+			resumed = await cold(settings, saved.file);
+			expect(resumed.getAgentModelOverrides().executor).toBe("anthropic/claude-opus-5-6");
+			expect(resumed.getAgentModelOverrides().critic).toBe("anthropic/claude-sonnet-4-5:high");
+			expect(resumed.resolveRoleModel("executor")?.id).toBe("claude-opus-5-6");
+		} finally {
+			await resumed?.dispose();
+			await saved.session.dispose();
+			await saved.settings.close();
+			await settings.close();
+		}
+	});
+
 	it("retires stale session-scoped profile state after a later base-version model_selection chain", async () => {
 		const saved = await createSavedSession("session-a");
 		let resumed: AgentSession | undefined;
@@ -1796,6 +1895,57 @@ describe("session-owned model profile state", () => {
 		}
 	});
 
+	it("preserves session profile state across clearContext when a default model_selection chain carries it", async () => {
+		const saved = await createSavedSession("session-a");
+		const resumedSettings = isolatedSettings();
+		let resumed: AgentSession | undefined;
+		try {
+			const state = saved.session.sessionManager.buildSessionContext().sessionModelProfileState;
+			expect(state).toMatchObject({ preset: "session-a", sessionScoped: true });
+			// Head role selection preserves the default chain origin and embeds the resulting state.
+			saved.session.sessionManager.appendConfiguredModelChain({
+				role: "default",
+				entries: ["anthropic/claude-sonnet-4-6"],
+				origin: "model_selection",
+				explicitHead: true,
+				cleared: false,
+				sessionModelProfileState: state,
+			});
+			await saveFile(saved.session);
+			expect(saved.session.sessionManager.buildSessionContext()).toMatchObject({
+				configuredModelChains: { default: { origin: "model_selection", entries: ["anthropic/claude-sonnet-4-6"] } },
+				sessionModelProfileState: {
+					preset: "session-a",
+					sessionScoped: true,
+					roleOverrides: { agentModelOverrides: { critic: "anthropic/claude-sonnet-4-5:high" } },
+				},
+			});
+			expect(await saved.session.clearContext()).toBe(true);
+			const cleared = saved.session.sessionManager.buildSessionContext();
+			expect(cleared.sessionModelProfileState?.roleOverrides.agentModelOverrides.critic).toBe(
+				"anthropic/claude-sonnet-4-5:high",
+			);
+			expect(cleared.configuredModelChains.default).toMatchObject({
+				origin: "model_selection",
+				entries: ["anthropic/claude-sonnet-4-6"],
+			});
+			const file = await saveFile(saved.session);
+			await saved.session.dispose();
+			resumed = await cold(resumedSettings, file);
+			expect(resumed.getActiveModelProfile()).toBe("session-a");
+			expect(resumed.getSessionModelProfileState()?.roleOverrides.agentModelOverrides.critic).toBe(
+				"anthropic/claude-sonnet-4-5:high",
+			);
+			expect(resumed.getAgentModelOverrides().critic).toBe("anthropic/claude-sonnet-4-5:high");
+			expect(resumed.getConfiguredModelChain("default")).toEqual(["anthropic/claude-sonnet-4-6"]);
+		} finally {
+			await resumed?.dispose();
+			await saved.session.dispose();
+			await saved.settings.close();
+			await resumedSettings.close();
+		}
+	});
+
 	it("keeps a session role edit after clearContext without a new default selection", async () => {
 		const settings = isolatedSettings();
 		const session = makeSession(resolveModel("claude-sonnet-4-5"), settings);
@@ -2719,19 +2869,21 @@ describe("session-owned model profile state", () => {
 		const overriddenSelector = "anthropic/claude-sonnet-4-6";
 		const sessionDir = path.join(tempDir.path(), "shared-settings-sessions");
 		const savedManager = SessionManager.create(tempDir.path(), sessionDir);
-		savedManager.appendSessionModelProfileState({
-			version: 1,
+		const profileState = {
+			version: 1 as const,
 			preset: profileName,
 			sessionScoped: true,
 			presetRoles: { defaultSelector: "anthropic/claude-sonnet-4-5", modelRoles: {}, agentModelOverrides: {} },
 			roleOverrides: { modelRoles: {}, agentModelOverrides: { executor: overriddenSelector } },
-		});
+		};
+		savedManager.appendSessionModelProfileState(profileState);
 		savedManager.appendConfiguredModelChain({
 			role: "default",
 			entries: ["anthropic/claude-sonnet-4-5"],
 			origin: "profile-activation",
 			identity: profileName,
 			explicitHead: true,
+			sessionModelProfileState: profileState,
 		});
 		await savedManager.ensureOnDisk();
 		await savedManager.flush();
@@ -3057,8 +3209,8 @@ describe("session-owned model profile state", () => {
 		const registry = new ModelRegistry(authStorage, modelsFile);
 		const sessionDir = path.join(tempDir.path(), "vendor-split-live-sessions");
 		const savedManager = SessionManager.create(tempDir.path(), sessionDir);
-		savedManager.appendSessionModelProfileState({
-			version: 1,
+		const profileState = {
+			version: 1 as const,
 			preset: "vendor-split",
 			sessionScoped: true,
 			presetRoles: {
@@ -3073,13 +3225,15 @@ describe("session-owned model profile state", () => {
 				modelRoles: {},
 				agentModelOverrides: { executor: "anthropic/claude-opus-5-6" },
 			},
-		});
+		};
+		savedManager.appendSessionModelProfileState(profileState);
 		savedManager.appendConfiguredModelChain({
 			role: "default",
 			entries: ["openai/gpt-4o-mini"],
 			origin: "profile-activation",
 			identity: "vendor-split",
 			explicitHead: true,
+			sessionModelProfileState: profileState,
 		});
 		await savedManager.ensureOnDisk();
 		await savedManager.flush();
@@ -3118,8 +3272,8 @@ describe("session-owned model profile state", () => {
 		const registry = new ModelRegistry(authStorage, modelsFile);
 		const sessionDir = path.join(tempDir.path(), "vendor-split-snapshot-sessions");
 		const savedManager = SessionManager.create(tempDir.path(), sessionDir);
-		savedManager.appendSessionModelProfileState({
-			version: 1,
+		const profileState = {
+			version: 1 as const,
 			preset: "vendor-split",
 			sessionScoped: true,
 			presetRoles: {
@@ -3131,13 +3285,15 @@ describe("session-owned model profile state", () => {
 				},
 			},
 			roleOverrides: { modelRoles: {}, agentModelOverrides: {} },
-		});
+		};
+		savedManager.appendSessionModelProfileState(profileState);
 		savedManager.appendConfiguredModelChain({
 			role: "default",
 			entries: ["openai/gpt-4o-mini"],
 			origin: "profile-activation",
 			identity: "vendor-split",
 			explicitHead: true,
+			sessionModelProfileState: profileState,
 		});
 		await savedManager.ensureOnDisk();
 		await savedManager.flush();
