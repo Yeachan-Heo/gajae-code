@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, type Mock, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Broker } from "../src/sdk/broker/broker";
@@ -485,8 +485,8 @@ test("a retired close refuses escalation when a successor lifecycle marker is va
 		pid: process.pid,
 		...(fenceIncarnation === undefined ? {} : { processIncarnation: fenceIncarnation }),
 	};
-	let listSpy: ReturnType<typeof spyOn> | undefined;
-	let identitiesSpy: ReturnType<typeof spyOn> | undefined;
+	let listSpy: Mock<typeof host.broker.index.listSessions> | undefined;
+	let identitiesSpy: Mock<typeof host.broker.index.listSessionIdentities> | undefined;
 	const kill = spyOn(process, "kill").mockImplementation((() => true) as typeof process.kill);
 	try {
 		await host.idle();
@@ -519,7 +519,7 @@ test("a retired close refuses escalation when a successor lifecycle marker is va
 			rows.map(row => {
 				if (row.sessionId !== host.sessionId) return row;
 				const { processIncarnation: _ignored, ...rest } = row;
-				return { ...rest, hostIncarnation: retiredIncarnation };
+				return { ...rest, hostIncarnation: retiredIncarnation } as T;
 			});
 		listSpy = spyOn(host.broker.index, "listSessions").mockImplementation(() => {
 			const listed = listSessions();
@@ -748,7 +748,7 @@ for (const mismatch of [false, true]) {
 for (const closeFailure of ["gone", "throws"] as const) {
 	test(`managed idle cleanup reconciles verify-to-gone race when close ${closeFailure}`, async () => {
 		const host = await fixture(true, true);
-		let verifySpy: ReturnType<typeof spyOn> | undefined;
+		let verifySpy: Mock<typeof host.provider.verify> | undefined;
 		try {
 			await waitFor(async () => ((await host.state()).turnEntered ? true : undefined), "managed seed turn");
 			await host.state("release");
