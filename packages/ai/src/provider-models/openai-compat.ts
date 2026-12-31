@@ -2,6 +2,7 @@ import { $credentialEnv } from "@gajae-code/utils";
 import type { ModelManagerOptions } from "../model-manager";
 import { Effort, getAnthropicModelFamily, STANDARD_THINKING_EFFORTS, THINKING_EFFORTS } from "../model-thinking";
 import { getBundledModels } from "../models";
+import { OPENGATEWAY_BASE_URL } from "../providers/opengateway-base-url";
 import type { Api, FetchImpl, Model, ModelInput, Provider, ThinkingConfig } from "../types";
 import { isAnthropicOAuthToken, isRecord, toBoolean, toNumber, toPositiveNumber } from "../utils";
 import {
@@ -1320,7 +1321,6 @@ export interface OpenGatewayModelManagerConfig {
 	baseUrl?: string;
 }
 
-export const OPENGATEWAY_BASE_URL = "https://apis.opengateway.ai/v1";
 /** OpenGateway serves accelerated deployments of an upstream model as `<upstream id>-ultrafast`. */
 const OPENGATEWAY_ULTRAFAST_SUFFIX = "-ultrafast";
 

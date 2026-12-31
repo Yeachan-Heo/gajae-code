@@ -1,6 +1,6 @@
 ### Added
 
-- Add OpenGateway as a `DecisionClient` backend using System One requests on `/v1/decisions` and reusing the existing `opengateway` provider id, default base URL and `OPENGATEWAY_API_KEY`/`AuthStorage` resolution.
+- Add OpenGateway as a `DecisionClient` backend using System One requests on `/v1/decisions` and reusing the existing `opengateway` provider id, default base URL (plus captured `OPENGATEWAY_BASE_URL` routing) and `OPENGATEWAY_API_KEY`/`AuthStorage` resolution.
 - Accept JSON object or array evidence in `DecisionClient` requests, with recursive redaction of every string value and object key before sending, and `--model` plus OpenGateway support in the decision-client live-check script.
 
 ### Changed

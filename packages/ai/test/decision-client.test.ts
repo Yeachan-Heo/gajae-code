@@ -934,7 +934,7 @@ console.log(JSON.stringify({ fourHundred: await summarize(400), fourHundredOne: 
 				};
 				const [predicate, choice, score] = body.questions;
 				return jsonResponse({
-					model: "gpt-6-luna",
+					model: "gpt-[masked]",
 					usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
 					answers: [
 						{ type: "predicate", name: predicate!.name, probability: 0.5 },
@@ -967,6 +967,7 @@ console.log(JSON.stringify({ fourHundred: await summarize(400), fourHundredOne: 
 					backend: "openai",
 					apiKey: "test-key",
 					baseUrl: `${server.url}/v1`,
+					model: "gpt-SECRET",
 					redact: text => text.replaceAll("SECRET", "[masked]"),
 				});
 				return client.decide({
@@ -991,6 +992,7 @@ console.log(JSON.stringify({ fourHundred: await summarize(400), fourHundredOne: 
 		);
 		expect(captured?.bodyText).not.toContain("SECRET");
 		expect(captured?.body).toMatchObject({
+			model: "gpt-[masked]",
 			input: "evidence [masked]",
 			questions: [
 				{ name: "p_[masked]", instructions: "Does [masked] apply?" },
@@ -1006,6 +1008,7 @@ console.log(JSON.stringify({ fourHundred: await summarize(400), fourHundredOne: 
 		});
 		expect(result.ok).toBe(true);
 		if (result.ok) {
+			expect(result.model).toBe("gpt-[masked]");
 			expect(result.answers.map(answer => answer.name)).toEqual(["p_SECRET", "c", "s"]);
 			expect(result.answers[1]).toMatchObject({
 				type: "choice",
@@ -1022,6 +1025,123 @@ console.log(JSON.stringify({ fourHundred: await summarize(400), fourHundredOne: 
 					{ value: 1, label: "high", probability: 0.5 },
 				],
 			});
+		}
+	});
+
+	test("System One backends redact custom model, names, choices and levels and map answers back", async () => {
+		for (const backend of ["typesafe", "opengateway"] as const) {
+			let captured: FakeRequest | undefined;
+			const expectedCriteria =
+				backend === "typesafe"
+					? ["low [masked]", { label: "high_[masked]", description: "[masked] level" }]
+					: ["low [masked]", "high_[masked]: [masked] level"];
+			const result = await withFakeServer(
+				request => {
+					captured = request;
+					const body = request.body as {
+						questions: Record<
+							string,
+							{
+								type: string;
+								criteria?:
+									| Record<string, string | null>
+									| Array<string | { label: string; description?: string }>;
+							}
+						>;
+					};
+					const scoreCriteria = body.questions["s_[masked]"]?.criteria as Array<
+						string | { label: string; description?: string }
+					>;
+					return jsonResponse({
+						model: "model-[masked]",
+						usage:
+							backend === "typesafe"
+								? { input_tokens: 1, output_tokens: 1 }
+								: { input_tokens: 1, output_tokens: 0, total_tokens: 1 },
+						answers: {
+							"p_[masked]": { type: "noul", noul: 0.5 },
+							"c_[masked]": {
+								type: "choice",
+								choice: "yes_[masked]",
+								confidence: 0.9,
+								probabilities: { "yes_[masked]": 0.9, no: 0.1 },
+							},
+							"s_[masked]": {
+								type: "score",
+								score: 0.5,
+								confidence: 0.5,
+								legend: { "0": scoreCriteria[0], "1": scoreCriteria[1] },
+								probabilities: { "0": 0.5, "1": 0.5 },
+							},
+						},
+					});
+				},
+				async server => {
+					const client = new DecisionClient({
+						backend,
+						apiKey: "test-key",
+						baseUrl: backend === "typesafe" ? server.url : `${server.url}/v1`,
+						model: "model-SECRET",
+						redact: text => text.replaceAll("SECRET", "[masked]"),
+					});
+					return client.decide({
+						evidence: "evidence SECRET",
+						questions: [
+							{ type: "predicate", name: "p_SECRET", instructions: "Does SECRET apply?" },
+							{
+								type: "choice",
+								name: "c_SECRET",
+								instructions: "Pick SECRET",
+								choices: [{ value: "yes_SECRET", description: "SECRET option" }, { value: "no" }],
+							},
+							{
+								type: "score",
+								name: "s_SECRET",
+								instructions: "Rate SECRET",
+								levels: ["low SECRET", { label: "high_SECRET", description: "SECRET level" }],
+							},
+						],
+					});
+				},
+			);
+			expect(captured?.bodyText, backend).not.toContain("SECRET");
+			expect(captured?.body, backend).toMatchObject({
+				model: "model-[masked]",
+				state: "evidence [masked]",
+				questions: {
+					"p_[masked]": { type: "noul", instructions: "Does [masked] apply?" },
+					"c_[masked]": {
+						type: "choice",
+						instructions: "Pick [masked]",
+						criteria: { "yes_[masked]": "[masked] option", no: null },
+					},
+					"s_[masked]": {
+						type: "score",
+						instructions: "Rate [masked]",
+						criteria: expectedCriteria,
+					},
+				},
+			});
+			expect(result.ok, backend).toBe(true);
+			if (result.ok) {
+				expect(result.model).toBe("model-[masked]");
+				expect(result.answers.map(answer => answer.name)).toEqual(["p_SECRET", "c_SECRET", "s_SECRET"]);
+				expect(result.answers[1]).toMatchObject({
+					type: "choice",
+					choice: "yes_SECRET",
+					probabilities: [
+						{ value: "yes_SECRET", probability: 0.9 },
+						{ value: "no", probability: 0.1 },
+					],
+				});
+				expect(result.answers[2]).toMatchObject({
+					type: "score",
+					probabilities: [
+						{ value: 0, label: "low SECRET", probability: 0.5 },
+						{ value: 1, label: "high_SECRET", probability: 0.5 },
+					],
+				});
+			}
 		}
 	});
 
@@ -1062,6 +1182,10 @@ console.log(JSON.stringify({ fourHundred: await summarize(400), fourHundredOne: 
 		});
 		expect(collision.ok).toBe(false);
 		if (!collision.ok) expect(collision.error.code).toBe("redaction_failed");
+		const blanked = new DecisionClient({ ...options, redact: () => "  " });
+		const blankResult = await blanked.decide({ evidence: "evidence", questions: [predicateQuestion] });
+		expect(blankResult.ok).toBe(false);
+		if (!blankResult.ok) expect(blankResult.error.code).toBe("redaction_failed");
 		expect(requests).toBe(0);
 	});
 
@@ -1190,6 +1314,10 @@ console.log(JSON.stringify({ fourHundred: await summarize(400), fourHundredOne: 
 			{ evidence: "evidence", questions: [] },
 			{
 				evidence: "evidence",
+				questions: [{ type: "predicate", name: " ", instructions: "blank name" }],
+			},
+			{
+				evidence: "evidence",
 				questions: [predicateQuestion, { type: "predicate", name: "is_urgent", instructions: "duplicate name" }],
 			},
 			{
@@ -1224,6 +1352,20 @@ console.log(JSON.stringify({ fourHundred: await summarize(400), fourHundredOne: 
 		for (const request of invalidRequests) {
 			const result = await client.decide(request);
 			expect(result.ok).toBe(false);
+			if (!result.ok) expect(result.error.code).toBe("invalid_request");
+		}
+		const gatewayClient = new DecisionClient({
+			backend: "opengateway",
+			apiKey: "test-key",
+			baseUrl: "http://127.0.0.1:1/v1",
+			fetch: fetchFn,
+		});
+		for (const name of [" ", "\t\n"]) {
+			const result = await gatewayClient.decide({
+				evidence: "evidence",
+				questions: [{ type: "predicate", name, instructions: "blank name" }],
+			});
+			expect(result.ok, JSON.stringify(name)).toBe(false);
 			if (!result.ok) expect(result.error.code).toBe("invalid_request");
 		}
 		expect(requests).toBe(0);
@@ -1514,39 +1656,82 @@ console.log(JSON.stringify({ ok: result.ok, seen }));
 		const moduleUrl = pathToFileURL(path.resolve(import.meta.dir, "../src/decision-client.ts")).href;
 		const script = `
 import { DecisionClient } from ${JSON.stringify(moduleUrl)};
-const seen = [];
-const client = new DecisionClient({
-	backend: "opengateway",
-	fetch: async (input, init) => {
-		seen.push({ url: String(input), auth: new Headers(init?.headers).get("authorization") });
-		return Response.json({ model: "sionic-ai/decider-4b", answers: { is_urgent: { type: "noul", noul: 0.5 } }, usage: { input_tokens: 1, output_tokens: 0, total_tokens: 1 } });
-	},
-});
-const result = await client.decide({ evidence: "e", questions: [{ type: "predicate", name: "is_urgent", instructions: "?" }] });
-console.log(JSON.stringify({ ok: result.ok, seen }));
+const capture = async options => {
+	const seen = [];
+	const client = new DecisionClient({
+		backend: "opengateway",
+		...options,
+		fetch: async (input, init) => {
+			seen.push({ url: String(input), auth: new Headers(init?.headers).get("authorization") });
+			return Response.json({ model: "sionic-ai/decider-4b", answers: { is_urgent: { type: "noul", noul: 0.5 } }, usage: { input_tokens: 1, output_tokens: 0, total_tokens: 1 } });
+		},
+	});
+	const result = await client.decide({ evidence: "e", questions: [{ type: "predicate", name: "is_urgent", instructions: "?" }] });
+	return { ok: result.ok, seen };
+};
+console.log(JSON.stringify({ defaulted: await capture({}), explicit: await capture({ baseUrl: "https://explicit.example.test/v1" }) }));
 `;
 		const tempHome = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-decision-client-test-"));
 		try {
-			const child = Bun.spawnSync(["bun", "-e", script], {
+			const baseEnv = {
+				PATH: Bun.env.PATH ?? "",
+				HOME: tempHome,
+				GJC_CODING_AGENT_DIR: tempHome,
+				OPENGATEWAY_API_KEY: "opengateway-env-test-key",
+			};
+			const proxied = Bun.spawnSync(["bun", "-e", script], {
 				cwd: process.cwd(),
-				env: {
-					PATH: Bun.env.PATH ?? "",
-					HOME: tempHome,
-					GJC_CODING_AGENT_DIR: tempHome,
-					OPENGATEWAY_API_KEY: "opengateway-env-test-key",
-				},
+				env: { ...baseEnv, OPENGATEWAY_BASE_URL: "https://gateway-proxy.example.test/v1" },
 				stdout: "pipe",
 				stderr: "pipe",
 			});
-			expect(child.exitCode, child.stderr.toString()).toBe(0);
-			expect(JSON.parse(child.stdout.toString())).toEqual({
-				ok: true,
-				seen: [
-					{
-						url: "https://apis.opengateway.ai/v1/decisions",
-						auth: "Bearer opengateway-env-test-key",
-					},
-				],
+			expect(proxied.exitCode, proxied.stderr.toString()).toBe(0);
+			expect(JSON.parse(proxied.stdout.toString())).toEqual({
+				defaulted: {
+					ok: true,
+					seen: [
+						{
+							url: "https://gateway-proxy.example.test/v1/decisions",
+							auth: "Bearer opengateway-env-test-key",
+						},
+					],
+				},
+				explicit: {
+					ok: true,
+					seen: [
+						{
+							url: "https://explicit.example.test/v1/decisions",
+							auth: "Bearer opengateway-env-test-key",
+						},
+					],
+				},
+			});
+			const defaulted = Bun.spawnSync(["bun", "-e", script], {
+				cwd: process.cwd(),
+				env: baseEnv,
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			expect(defaulted.exitCode, defaulted.stderr.toString()).toBe(0);
+			expect(JSON.parse(defaulted.stdout.toString())).toEqual({
+				defaulted: {
+					ok: true,
+					seen: [
+						{
+							url: "https://apis.opengateway.ai/v1/decisions",
+							auth: "Bearer opengateway-env-test-key",
+						},
+					],
+				},
+				explicit: {
+					ok: true,
+					seen: [
+						{
+							url: "https://explicit.example.test/v1/decisions",
+							auth: "Bearer opengateway-env-test-key",
+						},
+					],
+				},
 			});
 		} finally {
 			await fs.rm(tempHome, { recursive: true, force: true });
@@ -1853,6 +2038,28 @@ console.log(JSON.stringify({ ok: result.ok, seen }));
 		expect(openAiArray.ok).toBe(false);
 		if (!openAiArray.ok) expect(openAiArray.error.code).toBe("invalid_request");
 		expect(openAiArrayRequests).toBe(0);
+		let openAiObjectArrayRequests = 0;
+		let seenOpenAIInput: unknown;
+		const openAiObjectArray = await new DecisionClient({
+			backend: "openai",
+			apiKey: "test-key",
+			baseUrl: "http://127.0.0.1:1/v1",
+			redact: text => text.replaceAll("SECRET", "[masked]"),
+			fetch: async (_input, init) => {
+				openAiObjectArrayRequests++;
+				seenOpenAIInput = (JSON.parse(String(init?.body)) as { input: unknown }).input;
+				return jsonResponse({
+					model: "gpt-6-luna",
+					answers: [{ type: "predicate", name: "is_urgent", probability: 0.5 }],
+					usage: { input_tokens: 1, output_tokens: 0, total_tokens: 1 },
+				});
+			},
+		}).decide({ evidence: [{ SECRET: "SECRET" }] as DecisionEvidence, questions: [predicateQuestion] });
+		expect(openAiObjectArray.ok).toBe(true);
+		expect(seenOpenAIInput).toEqual([
+			{ role: "user", content: [{ type: "input_json", data: [{ "[masked]": "[masked]" }] }] },
+		]);
+		expect(openAiObjectArrayRequests).toBe(1);
 		const colliding = new DecisionClient({
 			backend: "typesafe",
 			apiKey: "test-key",

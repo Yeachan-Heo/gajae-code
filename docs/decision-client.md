@@ -60,8 +60,8 @@ servers or in-process fetch stubs.
 
 | Backend | Endpoint | Request format | Question limit | Default model | Credential type | Live-tested |
 | --- | --- | --- | --- | --- | --- | --- |
-| OpenAI Decisions | `POST https://api.openai.com/v1/decisions` (or configured OpenAI base URL) | OpenAI Decisions: `input`, array `questions` | 400 by default; caller may lower via `maxQuestionsPerRequest` | `gpt-6-luna` | OpenAI API key: explicit `apiKey`, `AuthStorage` provider `openai`, or `OPENAI_API_KEY`; OAuth rejected | No |
-| OpenGateway | `POST https://apis.opengateway.ai/v1/decisions` (or explicit `baseUrl`) | System One: `state`, object `questions`, `noul` | 64 by default; caller may lower via `maxQuestionsPerRequest` | `sionic-ai/decider-4b` (override with `model`) | OpenGateway API key: explicit `apiKey`, `AuthStorage` provider `opengateway`, or `OPENGATEWAY_API_KEY`; OAuth rejected | Yes — one run by `@snowykr` on the prior PR #9118 head: 3 question types, 64 questions, and 65-questions HTTP 400. That run used the previous OpenAI-format call path; this System One OpenGateway backend has not been live-tested |
+| OpenAI Decisions | `POST https://api.openai.com/v1/decisions` (or `OPENAI_BASE_URL` captured routing) | OpenAI Decisions: `input`, array `questions` | 400 on `api.openai.com`; 64 default for custom OpenAI-compatible base URLs (caller may lower, or set an asserted 1–400 limit on custom endpoints) | `gpt-6-luna` | OpenAI API key: explicit `apiKey`, `AuthStorage` provider `openai`, or `OPENAI_API_KEY`; OAuth rejected | No |
+| OpenGateway | `POST https://apis.opengateway.ai/v1/decisions` (or captured `OPENGATEWAY_BASE_URL` / explicit `baseUrl`) | System One: `state`, object `questions`, `noul` | 64 by default; caller may lower via `maxQuestionsPerRequest` | `sionic-ai/decider-4b` (override with `model`) | OpenGateway API key: explicit `apiKey`, `AuthStorage` provider `opengateway`, or `OPENGATEWAY_API_KEY`; OAuth rejected | Only `@snowykr`'s prior PR #9118 OpenGateway run (3 question types, 64 questions, 65-question HTTP 400); that run used the old OpenAI-format path, so this System One backend is not live-tested |
 | TypeSafe System One | `POST https://api.typesafe.ai/v1/systemone` (or explicit `baseUrl`) | System One: `state`, object `questions`, `noul` | No documented question-count limit (64K/32K token context limits only); no batching unless `maxQuestionsPerRequest` is set | `jev-latest` | TypeSafe API key: explicit `apiKey` or `AuthStorage` provider `typesafe`; no provider environment mapping; OAuth rejected | No |
 
 ## Backends and mapping
@@ -71,11 +71,13 @@ servers or in-process fetch stubs.
   answers. Choice criteria are sent as an array of `{ value, description? }`; score
   criteria are sent as an array of `{ label, description? }`. Score probabilities are
   returned as an array with level labels. Usage includes `total_tokens` and optional
-  cached/reasoning token details. Requests above 400 questions are split into batches.
+  cached input token details (`cachedInputTokens`); other usage details such as
+  reasoning tokens are ignored. Requests above 400 questions are split into batches.
 - **OpenGateway** (`POST /v1/decisions`, System One format, default model
   `sionic-ai/decider-4b`): reuses the existing OpenGateway provider id (`opengateway`),
-  existing base URL (`https://apis.opengateway.ai/v1`) and existing credential resolution;
-  it does not add a second credential store or require callers to rewrite paths. It sends
+  default base URL (`https://apis.opengateway.ai/v1`), captured `OPENGATEWAY_BASE_URL`
+  routing and existing credential resolution; it does not add a second credential store
+  or require callers to rewrite paths. It sends
   `predicate` as `noul`, `choice` with a criteria object mapping option names to
   descriptions or `null`, and `score` with a string criteria array (if both a level label
   and description are supplied, the criterion is `${label}: ${description}`). Answers are
@@ -115,12 +117,13 @@ ends the call.
 evidence is validated as JSON (finite numbers, no `undefined`, functions, symbols,
 non-plain objects, sparse arrays or cycles; top-level values must be an object or array)
 and rejected with `invalid_request` before any request when invalid. OpenAI receives JSON
-evidence as a user message `input_json` content part in `input`, and an OpenAI JSON
-top-level array must contain objects to match `input_json`; OpenGateway and TypeSafe
-receive it as `state` and accept any JSON array. Redaction is applied recursively to every string value and every
-object key before serialization; if two object keys redact to the same key, or the
-callback throws/returns a non-string, the call fails with `redaction_failed` before any
-request. The caller's original evidence object is not mutated.
+evidence as a user message `input_json` content part in `input`; its schema accepts a
+JSON object or an array of objects, so an OpenAI top-level array must contain objects.
+OpenGateway and TypeSafe receive it as `state` and accept any JSON array.
+Redaction is applied recursively to every string value and every object key before
+serialization; if two object keys redact to the same key, or the callback throws/returns
+a non-string, the call fails with `redaction_failed` before any request. The caller's
+original evidence object is not mutated.
 
 ## Credentials, endpoints and limits
 
@@ -129,17 +132,19 @@ endpoint setting. It uses an explicit `apiKey` or an existing `AuthStorage`-shap
 `authStorage` (which must expose both `getApiKey` and `captureOAuthCredential`). OpenAI
 otherwise reuses the existing provider environment-key resolution (`OPENAI_API_KEY`),
 and its base URL reuses `resolveOpenAIProviderBaseUrl` (`OPENAI_BASE_URL`). OpenGateway
-reuses the existing `opengateway` provider id, `OPENGATEWAY_API_KEY` resolution, existing
-default base URL, and an explicit `baseUrl` override. TypeSafe uses an explicit `apiKey`
-or a key resolved through the supplied `authStorage`, plus an explicit `baseUrl` or the
+reuses the existing `opengateway` provider id, `OPENGATEWAY_API_KEY` resolution,
+default base URL and `resolveOpenGatewayProviderBaseUrl` (`OPENGATEWAY_BASE_URL`
+captured routing or explicit `baseUrl`; a provider `baseUrl` from models config should
+be passed explicitly as `baseUrl`). TypeSafe uses an explicit `apiKey` or a key resolved
+through the supplied `authStorage`, plus an explicit `baseUrl` or the
 `https://api.typesafe.ai` default. OAuth credentials are not used: official OpenAI
 Decisions docs describe API-key authentication, and whether ChatGPT/Codex OAuth
 credentials can call `/v1/decisions` is unverified, so the client fails closed
 (`unsupported_credential`) whenever the credential resolution reports an OAuth credential.
 
-`maxQuestionsPerRequest` defaults by endpoint: 400 for OpenAI's default endpoint, 64 for
-OpenGateway, no limit for TypeSafe, and 64 for an unknown custom OpenAI-compatible
-endpoint. The conservative 64-question default for unknown custom endpoints avoids
+`maxQuestionsPerRequest` defaults by endpoint: 400 for OpenAI's default `api.openai.com`
+endpoint, 64 for OpenAI-compatible custom base URLs, 64 for OpenGateway, no limit for
+TypeSafe, and 64 for an unknown custom OpenAI-compatible endpoint. The conservative 64-question default for unknown custom endpoints avoids
 silently assuming a larger limit that would turn a valid large call into an HTTP 400.
 Callers may lower it; for an unknown custom endpoint they may also set it to a known
 limit up to 400. Values above OpenAI's 400 or OpenGateway's 64 maximum, or invalid values
@@ -157,11 +162,12 @@ endpoint behaviour is unverified.
 
 ## Manual live check (opt-in)
 
-This script is never run in tests or CI. It sends one harmless synthetic sample with
-one predicate, one choice and one score question, resolves keys only from existing
-provider environment variables or the existing `AuthStorage` credential database,
-and reports a backend with no key as skipped. It prints typed answers, usage, latency
-and typed error codes, never keys, headers or raw response bodies.
+This script is never run against live endpoints in tests or CI; repository tests invoke
+it only with a local fake server. It sends one harmless synthetic sample with one
+predicate, one choice and one score question, resolves keys only from existing provider
+environment variables or the existing `AuthStorage` credential database, and reports a
+backend with no key as skipped. It prints typed answers, usage, latency and typed error
+codes, never keys, headers or raw response bodies.
 
 ```sh
 bun packages/ai/scripts/decision-client-live-check.ts [--backend openai|typesafe|opengateway|all] [--model MODEL] [--base-url URL]

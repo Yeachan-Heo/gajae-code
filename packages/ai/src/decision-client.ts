@@ -1,6 +1,6 @@
 import type { EndpointConfiguration } from "@gajae-code/utils";
-import { OPENGATEWAY_BASE_URL } from "./provider-models/openai-compat";
 import { appendUrlPath, isOpenAIHostBaseUrl, resolveOpenAIProviderBaseUrl } from "./providers/openai-base-url";
+import { resolveOpenGatewayProviderBaseUrl } from "./providers/opengateway-base-url";
 import { getEnvApiKey } from "./stream";
 import type { FetchImpl } from "./types";
 
@@ -155,9 +155,11 @@ export interface DecisionClientOptions {
 	readonly timeoutMs?: number;
 	readonly maxResponseBytes?: number;
 	/**
-	 * Maximum questions sent in one request. Defaults to 400 for OpenAI's default endpoint,
-	 * 64 for OpenGateway and unknown custom OpenAI-compatible endpoints, and no count
-	 * limit for TypeSafe. Callers may lower it to split into smaller batches.
+	 * Maximum questions sent in one request. Defaults to 400 for OpenAI's default
+	 * api.openai.com endpoint, 64 for OpenGateway and unknown custom OpenAI-compatible
+	 * endpoints, and no count limit for TypeSafe. Callers may lower it; for an unknown
+	 * custom endpoint they may set an asserted limit up to 400. Values above OpenAI's 400
+	 * or OpenGateway's 64 maximum, or invalid values, fail configuration.
 	 */
 	readonly maxQuestionsPerRequest?: number;
 	/** Applied to every outbound caller-supplied string before batching or serialization. */
@@ -334,7 +336,7 @@ function validateRequest(
 		if (
 			!isRecord(entry) ||
 			typeof entry.name !== "string" ||
-			entry.name.length === 0 ||
+			entry.name.trim().length === 0 ||
 			typeof entry.instructions !== "string"
 		)
 			return failure("invalid_request");
@@ -523,7 +525,7 @@ function prepareRequest(
 	for (const question of validated.questions) {
 		const name = applyRedaction(config.redact, question.name);
 		if (!name.ok) return name;
-		if (name.value.length === 0 || names.has(name.value)) return failure("redaction_failed");
+		if (name.value.trim().length === 0 || names.has(name.value)) return failure("redaction_failed");
 		names.add(name.value);
 		const instructions = applyRedaction(config.redact, question.instructions);
 		if (!instructions.ok) return instructions;
@@ -652,8 +654,7 @@ function resolveClientConfig(
 			baseUrl = resolveOpenAIProviderBaseUrl(raw.baseUrl as string | undefined, "api_key", endpointConfiguration);
 			endpointUrl = appendUrlPath(baseUrl, "decisions");
 		} else if (backend === "opengateway") {
-			const explicit = typeof raw.baseUrl === "string" ? raw.baseUrl.trim() : "";
-			baseUrl = explicit.length > 0 ? explicit : OPENGATEWAY_BASE_URL;
+			baseUrl = resolveOpenGatewayProviderBaseUrl(raw.baseUrl as string | undefined, endpointConfiguration);
 			endpointUrl = appendUrlPath(baseUrl, "decisions");
 		} else {
 			const explicit = typeof raw.baseUrl === "string" ? raw.baseUrl.trim() : "";
