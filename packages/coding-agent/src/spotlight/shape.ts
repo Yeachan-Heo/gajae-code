@@ -16,10 +16,23 @@ import type { SpotlightCallContext, SpotlightOmittedRange, SpotlightScorer, Spot
 
 const FENCE_OPEN = "<untrusted-content>\n";
 const FENCE_CLOSE = "\n</untrusted-content>";
-const generatedOutputNotices = new WeakMap<SpotlightShapingMeta, readonly string[]>();
+
+export interface SpotlightGeneratedOutputNotice {
+	readonly text: string;
+	readonly occurrence: number;
+}
+
+const generatedOutputNotices = new WeakMap<SpotlightShapingMeta, readonly SpotlightGeneratedOutputNotice[]>();
 
 /** Generated marker notices that carry the final artifact link for this shaping result. */
 export function spotlightGeneratedOutputNotices(meta: SpotlightShapingMeta | undefined): readonly string[] {
+	return meta ? (generatedOutputNotices.get(meta)?.map(notice => notice.text) ?? []) : [];
+}
+
+/** Generated marker notices with their exact ordinal among identical text occurrences. */
+export function spotlightGeneratedOutputNoticeDetails(
+	meta: SpotlightShapingMeta | undefined,
+): readonly SpotlightGeneratedOutputNotice[] {
 	return meta ? (generatedOutputNotices.get(meta) ?? []) : [];
 }
 
@@ -159,10 +172,10 @@ function render(
 	fenced: boolean,
 	toolKind: "bash" | "search",
 	prefixes: FlagPrefixes,
-): { text: string; omittedRanges: SpotlightOmittedRange[]; markers: string[] } {
+): { text: string; omittedRanges: SpotlightOmittedRange[]; markers: SpotlightGeneratedOutputNotice[] } {
 	const pieces: string[] = [];
 	const omittedRanges: SpotlightOmittedRange[] = [];
-	const markers: string[] = [];
+	const markerPieces: { text: string; pieceIndex: number }[] = [];
 	let i = 0;
 	while (i < lines.length) {
 		if (kept.has(i)) {
@@ -178,12 +191,31 @@ function render(
 			end: markerLineNumber(end, fenced),
 		});
 		const marker = markerText(start, end, artifactId, { fenced, toolKind, prefixes });
-		markers.push(marker);
+		markerPieces.push({ text: marker, pieceIndex: pieces.length });
 		pieces.push(marker);
+	}
+	const pieceOffsets: number[] = [];
+	let offset = 0;
+	for (const piece of pieces) {
+		pieceOffsets.push(offset);
+		offset += piece.length + 1;
 	}
 	let body = pieces.join("\n");
 	if (trailingNewline) body += "\n";
+	const fenceOffset = fenced ? FENCE_OPEN.length : 0;
 	if (fenced) body = `${FENCE_OPEN}${body}${FENCE_CLOSE}`;
+	const markers = markerPieces.map(entry => {
+		const generatedAt = fenceOffset + pieceOffsets[entry.pieceIndex]!;
+		let occurrence = 0;
+		let cursor = 0;
+		while (true) {
+			const found = body.indexOf(entry.text, cursor);
+			if (found < 0 || found >= generatedAt) break;
+			occurrence++;
+			cursor = found + entry.text.length;
+		}
+		return { text: entry.text, occurrence };
+	});
 	return { text: body, omittedRanges, markers };
 }
 
@@ -244,7 +276,7 @@ interface SelectionInput {
 interface SelectionOutcome {
 	readonly text: string;
 	readonly omittedRanges: readonly SpotlightOmittedRange[];
-	readonly markers: readonly string[];
+	readonly markers: readonly SpotlightGeneratedOutputNotice[];
 	readonly keptLines: number;
 	readonly kept: Set<number>;
 	readonly removable: readonly number[];
@@ -521,7 +553,7 @@ export async function shapeSpotlightResult(input: ShapeSpotlightInput): Promise<
 		): {
 			text: string;
 			omittedRanges: readonly SpotlightOmittedRange[];
-			markers: readonly string[];
+			markers: readonly SpotlightGeneratedOutputNotice[];
 			keptLines: number;
 			tokensAfter: number;
 		} | null => {

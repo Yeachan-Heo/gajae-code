@@ -81,7 +81,7 @@ import {
 	resolveSpotlightConfig,
 } from "../spotlight/config";
 import { buildSpotlightCallContext } from "../spotlight/context";
-import { spotlightGeneratedOutputNotices } from "../spotlight/shape";
+import { spotlightGeneratedOutputNoticeDetails } from "../spotlight/shape";
 import type { SpotlightCallContext } from "../spotlight/types";
 import { renderStatusLine } from "../tui";
 import { CachedOutputBlock, getOutputBlockContentWidth } from "../tui/output-block";
@@ -523,10 +523,13 @@ function rememberBashOutputNotice(job: AsyncJob | undefined, result: BashResult 
 	if (!job) return;
 	const shaping = "shaping" in result ? (result as BashResult).shaping : undefined;
 	if (shaping) {
-		for (const notice of spotlightGeneratedOutputNotices(shaping)) {
-			const portable = notice.replace(`artifact://${shaping.artifactId}`, "[Output saved in the previous session.]");
-			if (portable !== notice) rememberAsyncOutputNotice(job, notice, portable);
-			else rememberAsyncOutputNotice(job, notice);
+		for (const notice of spotlightGeneratedOutputNoticeDetails(shaping)) {
+			const portable = notice.text.replace(
+				`artifact://${shaping.artifactId}`,
+				"[Output saved in the previous session.]",
+			);
+			if (portable !== notice.text) rememberAsyncOutputNotice(job, notice.text, portable, notice.occurrence);
+			else rememberAsyncOutputNotice(job, notice.text, "[Output saved in the previous session.]", notice.occurrence);
 		}
 	}
 	if (!result.artifactId) return;

@@ -311,7 +311,7 @@ import {
 } from "../async";
 import { AwaitedJobs } from "../async/awaited-jobs";
 import { asyncJobEndpointId as deriveAsyncJobEndpointId } from "../async/endpoint-id";
-import { prepareAsyncDeliveryText } from "../async/result-formatting";
+import { buildFailedAsyncDeliveryText, prepareAsyncDeliveryText } from "../async/result-formatting";
 import { reset as resetCapabilities } from "../capability";
 import type { Rule } from "../capability/rule";
 import type { SourceMeta } from "../capability/types";
@@ -10327,9 +10327,7 @@ export class AgentSession {
 						);
 					} catch (error) {
 						const reason = truncateHeadBytes(operatorErrorMessage(error), 1024).text;
-						const bounded = truncateHeadBytes(outcome, fallbackBytes);
-						const result = `${bounded.text}${bounded.bytes < Buffer.byteLength(outcome) ? "\n[Outcome truncated because artifact formatting failed.]" : ""}\nOutcome formatting failed for ${job.id}: ${reason}`;
-						deliveryText = () => ({ result });
+						deliveryText = () => buildFailedAsyncDeliveryText(job, outcome, reason, fallbackBytes);
 						if (isCurrent() && !this.#isDisposed)
 							this.emitNotice(
 								"warning",
