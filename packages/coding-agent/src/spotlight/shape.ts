@@ -27,7 +27,10 @@ export const SPOTLIGHT_MIN_SAVED_TOKENS = 100;
 
 const ERROR_OR_FAILURE_PATTERN =
 	/\b(?:errors?|fail(?:ed|ing|s|ure|ures)?|fatal|exception|panic|traceback|denied|refused|aborted|segmentation\s+fault|assert(?:ion)?\s+failed|not\s+found|no\s+such\s+file|cannot|can't|unable)\b/i;
-const STATUS_PATTERN = /\b(?:exit\s+(?:code|status)|exited\s+with|command\s+exited|status\s*[:=]\s*-?\d+)\b/i;
+// Process exit phrases and exit-code-like statuses (negative, <200) plus HTTP 4xx/5xx
+// stay protected. HTTP 2xx/3xx success and redirect statuses are shaped like any other line.
+const STATUS_PATTERN =
+	/\b(?:exit\s+(?:code|status)|exited\s+with|command\s+exited|status\s*[:=]\s*(?:-?\d{1,2}|1\d{2}|[4-9]\d{2}))\b/i;
 const SEARCH_STRUCTURE_PATTERN = /^\s*(?:#{1,6}\s|Showing files\b|Skipped\b)/;
 
 interface FlagPrefixes {

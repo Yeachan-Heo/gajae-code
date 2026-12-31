@@ -621,6 +621,42 @@ describe("Spotlight line shaping", () => {
 		expect(result!.meta.omittedRanges.length).toBeGreaterThan(0);
 	});
 
+	test("protects exit statuses and HTTP 4xx/5xx but shapes 2xx/3xx status lines", async () => {
+		const lines = Array.from({ length: 1000 }, (_, i) => {
+			if (i < 3) return `head line ${i}`;
+			if (i >= 997) return `tail line ${i}`;
+			if (i === 100) return "exit status: 7";
+			if (i === 150) return "exit code: 3";
+			if (i === 200) return "worker finished status=0 padding padding padding";
+			if (i === 300) return "GET /a status=200 padding padding padding";
+			if (i === 400) return "GET /b status=302 padding padding padding";
+			if (i === 500) return "GET /c status=404 padding padding padding";
+			if (i === 600) return "GET /d status=500 padding padding padding";
+			if (i === 800) return "needle target row 800 padding padding padding";
+			return `row ${i} padding padding padding padding padding`;
+		});
+		const result = await shapeSpotlightResult({
+			text: lines.join("\n"),
+			toolKind: "bash",
+			context: baseContext,
+			scorer: { score: async items => items.map(item => (item.includes("needle") ? 1 : 0)) },
+			artifact: { existingId: "bash-status-1" },
+		});
+		expect(result).not.toBeNull();
+		for (const kept of [
+			"exit status: 7",
+			"exit code: 3",
+			"worker finished status=0",
+			"GET /c status=404",
+			"GET /d status=500",
+		]) {
+			expect(result!.text).toContain(kept);
+		}
+		expect(result!.text).not.toContain("GET /a status=200");
+		expect(result!.text).not.toContain("GET /b status=302");
+		expect(result!.meta.keptLines).toBeLessThan(lines.length);
+	});
+
 	test("shapes a search result made entirely of lines matching an error pattern", async () => {
 		const lines = Array.from(
 			{ length: 1000 },
