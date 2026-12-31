@@ -66,7 +66,11 @@ import {
 import { normalizeSystemPrompts, sanitizeJsonStrings } from "../utils";
 import { createAbortSourceTracker } from "../utils/abort";
 import { AssistantMessageEventStream } from "../utils/event-stream";
-import { EMPTY_RESPONSE_PROVIDER_CODE, transportFailureFacts } from "../utils/fallback-transport";
+import {
+	EMPTY_RESPONSE_PROVIDER_CODE,
+	INVALID_TOOL_CALL_ERROR_CODE,
+	transportFailureFacts,
+} from "../utils/fallback-transport";
 import { toFirepassWireModelId, toFireworksWireModelId } from "../utils/fireworks-model-id";
 import {
 	type CapturedHttpErrorResponse,
@@ -2174,8 +2178,10 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (
 			output.errorMessage =
 				localAbortReason?.message ??
 				(await finalizeErrorMessage(normalizedError, rawRequestDump, capturedErrorResponse));
+			const errorBody = (normalizedError as { error?: { code?: unknown; metadata?: { raw?: string } } })?.error;
+			if (errorBody?.code === INVALID_TOOL_CALL_ERROR_CODE) output.errorCode = INVALID_TOOL_CALL_ERROR_CODE;
 			// Some providers via OpenRouter include extra details here.
-			const rawMetadata = (normalizedError as { error?: { metadata?: { raw?: string } } })?.error?.metadata?.raw;
+			const rawMetadata = errorBody?.metadata?.raw;
 			if (rawMetadata) output.errorMessage += `\n${rawMetadata}`;
 			output.errorMessage = rewriteCopilotError(
 				output.errorMessage,
