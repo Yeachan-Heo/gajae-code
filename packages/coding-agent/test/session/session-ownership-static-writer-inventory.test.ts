@@ -421,7 +421,7 @@ const DEFERRED_WRITERS: Record<string, string> = {
 	deleteExplicitCandidate:
 		"deletes a --session-dir session under a scoped claim of its header's id (4d; session-factory-claims.test.ts)",
 	resumeMissingExplicitSessionDeletion:
-		"resumes only a recorded --session-dir explicit deletion under a scoped claim of its expected id, including enforce refusal when another process holds it (4d; session-factory-claims.test.ts)",
+		"resumes or finishes a recorded --session-dir explicit deletion under a scoped claim of its expected id, including enforce refusal when another process holds it (4d; session-factory-claims.test.ts, sdk-embedding-ownership.test.ts)",
 	prepareManagedCandidateForWrite:
 		"migration of a legacy-directory candidate under a scoped claim, read in place for a held fork source (session-factory-claims.test.ts)",
 	openNestedManaged: "a subagent child: exempt until per-child claims (design §13 L2; session-factory-claims.test.ts)",
