@@ -1841,6 +1841,22 @@ export class ModelSettingsLockedError extends Error {
 	}
 }
 
+/** Replace blocked images and strip video replay metadata from a tool result before provider serialization. */
+export function stripBlockedToolResultMedia(message: ToolResultMessage): ToolResultMessage {
+	if (!message.providerMetadata && !message.content.some(item => item.type === "image")) return message;
+	const content: ToolResultMessage["content"] = [];
+	for (const item of message.content) {
+		if (item.type !== "image") {
+			content.push(item);
+			continue;
+		}
+		const previous = content.at(-1);
+		if (previous?.type === "text" && previous.text === "Image reading is disabled.") continue;
+		content.push({ type: "text", text: "Image reading is disabled." });
+	}
+	return { ...message, content, providerMetadata: undefined };
+}
+
 export async function createAgentSession(options: CreateAgentSessionOptions = {}): Promise<CreateAgentSessionResult> {
 	const registration = beginAgentRegistration(options);
 	try {
@@ -6850,6 +6866,7 @@ async function createRegisteredSession(
 					emitEvent: event => cursorEventEmitter?.(event),
 					createEventEmitter: () => agent.createExternalEventEmitterForCurrentRun(),
 					filesystemRoot: () => (sessionManager.isFilesystemConfined() ? sessionManager.getCwd() : undefined),
+					imagesBlocked: () => settings.get("images.blockImages") === true,
 				});
 			}
 			return cursorExecHandlersInstance;
@@ -8165,6 +8182,8 @@ async function createRegisteredSession(
 				return stream;
 			},
 			cursorExecHandlers,
+			cursorOnToolResult: message =>
+				settings.get("images.blockImages") === true ? stripBlockedToolResultMedia(message) : message,
 			transformToolCallArguments: (args, _toolName) => {
 				let result = args;
 				const maxTimeout = settings.get("tools.maxTimeout");
