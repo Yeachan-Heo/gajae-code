@@ -53,7 +53,17 @@ function cloneEvent(event: GoalRuntimeEvent): GoalRuntimeEvent {
 	return { ...event };
 }
 
-function createHarness(initial: { state?: GoalModeState; usage?: GoalTokenUsage; now?: number } = {}) {
+function createHarness(
+	initial: {
+		state?: GoalModeState;
+		usage?: GoalTokenUsage;
+		now?: number;
+		canContinue?: () => boolean | Promise<boolean>;
+		assertCanActivate?: GoalRuntimeHost["assertCanActivate"];
+		getOwnership?: () => string | undefined;
+		onEmit?: (event: GoalRuntimeEvent) => void | Promise<void>;
+	} = {},
+) {
 	let state = cloneState(initial.state);
 	let usage = createUsage(initial.usage);
 	let now = initial.now ?? 0;
@@ -62,6 +72,9 @@ function createHarness(initial: { state?: GoalModeState; usage?: GoalTokenUsage;
 	const hiddenMessages: Array<{ customType: string; content: string; deliverAs?: "steer" | "followUp" | "nextTurn" }> =
 		[];
 	const host: GoalRuntimeHost = {
+		assertCanActivate: initial.assertCanActivate,
+		getOwnership: initial.getOwnership,
+		canContinue: initial.canContinue,
 		getState: () => cloneState(state),
 		setState: next => {
 			state = cloneState(next);
@@ -69,6 +82,7 @@ function createHarness(initial: { state?: GoalModeState; usage?: GoalTokenUsage;
 		getCurrentUsage: () => createUsage(usage),
 		emit: async event => {
 			events.push(cloneEvent(event));
+			await initial.onEmit?.(event);
 		},
 		persist: (mode, persistedState) => {
 			persists.push({ mode, state: cloneState(persistedState) });
@@ -81,6 +95,9 @@ function createHarness(initial: { state?: GoalModeState; usage?: GoalTokenUsage;
 	return {
 		runtime: new GoalRuntime(host),
 		getState: () => cloneState(state),
+		setState: (next: GoalModeState | undefined) => {
+			state = cloneState(next);
+		},
 		setUsage: (next: Partial<GoalTokenUsage>) => {
 			usage = createUsage(next);
 		},
@@ -237,6 +254,44 @@ describe("goal runtime", () => {
 		expect(harness.persists.at(-1)?.mode).toBe("goal");
 	});
 
+	it("keeps the exported prompt builders synchronous and exposes hold-aware async variants", async () => {
+		let checks = 0;
+		const harness = createHarness({
+			state: { enabled: true, mode: "active", goal: createGoal() },
+			canContinue: async () => {
+				checks++;
+				return false;
+			},
+		});
+
+		// The exported contract stays synchronous: existing callers receive
+		// string | undefined and never await a prompt build.
+		expect(harness.runtime.buildActivePrompt()).toBeTypeOf("string");
+		expect(harness.runtime.buildContinuationPrompt()).toBeTypeOf("string");
+		expect(checks).toBe(0);
+
+		// Hold-aware surfaces opt into the asynchronous veto explicitly.
+		expect(await harness.runtime.buildActivePromptIfAllowed()).toBeUndefined();
+		expect(await harness.runtime.buildContinuationPromptIfAllowed()).toBeUndefined();
+		expect(checks).toBe(2);
+	});
+
+	it("awaits an asynchronous continuation veto during thread restore", async () => {
+		let checks = 0;
+		const harness = createHarness({
+			state: { enabled: true, mode: "active", goal: createGoal() },
+			canContinue: async () => {
+				checks++;
+				return false;
+			},
+		});
+
+		const resumed = await harness.runtime.onThreadResumed();
+		expect(checks).toBe(1);
+		expect(resumed).toBeUndefined();
+		expect(harness.events).toEqual([]);
+	});
+
 	it("keeps active goals active when a thread resumes", async () => {
 		const harness = createHarness({
 			state: { enabled: true, mode: "active", goal: createGoal() },
@@ -359,6 +414,172 @@ describe("goal runtime", () => {
 		await expect(harness.runtime.createGoal({ objective: "Second" })).rejects.toThrow(
 			"cannot create a new goal because this session already has a goal",
 		);
+	});
+
+	it("rejects creating a goal when session ownership changes during activation admission", async () => {
+		const activationEntered = Promise.withResolvers<void>();
+		const activationRelease = Promise.withResolvers<void>();
+		let owner = "session-a";
+		const harness = createHarness({
+			getOwnership: () => owner,
+			assertCanActivate: async () => {
+				activationEntered.resolve();
+				await activationRelease.promise;
+			},
+		});
+
+		const creating = harness.runtime.createGoal({
+			objective: "Ship from session A",
+			provenance: { source: "ultragoal", runId: "session-a", goalId: "goal-created" },
+		});
+		await activationEntered.promise;
+		owner = "session-b";
+		activationRelease.resolve();
+
+		await expect(creating).rejects.toThrow("Goal creation ownership changed");
+		expect(harness.getState()).toBeUndefined();
+		expect(harness.persists).toEqual([]);
+		expect(harness.events).toEqual([]);
+	});
+
+	it("rejects replacing a goal when session ownership changes during activation admission", async () => {
+		const activationEntered = Promise.withResolvers<void>();
+		const activationRelease = Promise.withResolvers<void>();
+		let owner = "session-a";
+		const harness = createHarness({
+			state: {
+				enabled: false,
+				mode: "active",
+				goal: createGoal({ id: "goal-a", objective: "Paused source", status: "paused" }),
+			},
+			getOwnership: () => owner,
+			assertCanActivate: async () => {
+				activationEntered.resolve();
+				await activationRelease.promise;
+			},
+		});
+
+		const replacing = harness.runtime.replaceGoal({ objective: "Replace from session A" });
+		await activationEntered.promise;
+		owner = "session-b";
+		harness.setState({
+			enabled: true,
+			mode: "active",
+			goal: createGoal({ id: "goal-b", objective: "Destination goal", status: "active" }),
+		});
+		activationRelease.resolve();
+
+		await expect(replacing).rejects.toThrow("Goal replacement ownership changed");
+		expect(harness.getState()).toMatchObject({ enabled: true, goal: { id: "goal-b", status: "active" } });
+		expect(harness.persists).toEqual([]);
+		expect(harness.events).toEqual([]);
+	});
+
+	it("rejects resuming a paused goal when session ownership or destination state changes during activation", async () => {
+		const activationEntered = Promise.withResolvers<void>();
+		const activationRelease = Promise.withResolvers<void>();
+		let owner = "session-a";
+		const harness = createHarness({
+			state: {
+				enabled: false,
+				mode: "active",
+				goal: createGoal({ id: "goal-a", status: "paused" }),
+			},
+			getOwnership: () => owner,
+			assertCanActivate: async () => {
+				activationEntered.resolve();
+				await activationRelease.promise;
+			},
+		});
+
+		const resuming = harness.runtime.resumeGoal();
+		await activationEntered.promise;
+		owner = "session-b";
+		harness.setState({
+			enabled: true,
+			mode: "active",
+			goal: createGoal({ id: "goal-b", objective: "Destination goal", status: "active" }),
+		});
+		activationRelease.resolve();
+
+		await expect(resuming).rejects.toThrow("Goal resume ownership changed");
+		expect(harness.getState()).toMatchObject({ enabled: true, goal: { id: "goal-b", status: "active" } });
+		expect(harness.persists).toEqual([]);
+		expect(harness.events).toEqual([]);
+	});
+
+	it("rejects a queued drop when session ownership or goal changes behind accounting", async () => {
+		const activationEntered = Promise.withResolvers<void>();
+		const activationRelease = Promise.withResolvers<void>();
+		let owner = "session-a";
+		const harness = createHarness({
+			state: {
+				enabled: false,
+				mode: "active",
+				goal: createGoal({ id: "goal-a", status: "paused" }),
+			},
+			getOwnership: () => owner,
+			assertCanActivate: async () => {
+				activationEntered.resolve();
+				await activationRelease.promise;
+			},
+		});
+
+		const resuming = harness.runtime.resumeGoal();
+		await activationEntered.promise;
+		const dropping = harness.runtime.dropGoal({ expectedOwnership: "session-a", expectedGoalId: "goal-a" });
+		owner = "session-b";
+		harness.setState({
+			enabled: true,
+			mode: "active",
+			goal: createGoal({ id: "goal-b", objective: "Destination goal", status: "active" }),
+		});
+		const resumeError = resuming.then(
+			() => undefined,
+			error => error as Error,
+		);
+		const dropError = dropping.then(
+			() => undefined,
+			error => error as Error,
+		);
+		activationRelease.resolve();
+		expect((await resumeError)?.message).toContain("Goal resume ownership changed");
+		expect((await dropError)?.message).toContain("Goal drop ownership changed");
+		expect(harness.getState()).toMatchObject({ enabled: true, goal: { id: "goal-b", status: "active" } });
+		expect(harness.persists).toEqual([]);
+		expect(harness.events).toEqual([]);
+	});
+
+	it("rejects a guarded drop when session ownership changes during goal_updated delivery", async () => {
+		const emitEntered = Promise.withResolvers<void>();
+		const emitRelease = Promise.withResolvers<void>();
+		let owner = "session-a";
+		const harness = createHarness({
+			state: {
+				enabled: false,
+				mode: "active",
+				goal: createGoal({ id: "goal-a", status: "paused" }),
+			},
+			getOwnership: () => owner,
+			onEmit: async () => {
+				emitEntered.resolve();
+				await emitRelease.promise;
+			},
+		});
+
+		const dropping = harness.runtime.dropGoal({ expectedOwnership: "session-a", expectedGoalId: "goal-a" });
+		await emitEntered.promise;
+		owner = "session-b";
+		harness.setState({
+			enabled: true,
+			mode: "active",
+			goal: createGoal({ id: "goal-b", objective: "Destination goal", status: "active" }),
+		});
+		emitRelease.resolve();
+
+		await expect(dropping).rejects.toThrow("Goal drop ownership changed");
+		expect(harness.getState()).toMatchObject({ enabled: true, goal: { id: "goal-b", status: "active" } });
+		expect(harness.persists).toEqual([]);
 	});
 
 	it("replaces an active goal with a fresh active goal", async () => {

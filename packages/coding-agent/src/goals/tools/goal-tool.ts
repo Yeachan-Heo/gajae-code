@@ -39,6 +39,8 @@ export function buildGoalToolResponse(goal: Goal | null | undefined): GoalToolRe
 }
 
 function rejectUnsupportedGoalArgs(params: Record<string, unknown>): void {
+	if ("force" in params)
+		throw new ToolError("force is human-only; the model goal tool cannot invoke /goal drop --force.");
 	if ("token_budget" in params || "tokenBudget" in params) {
 		throw new ToolError("token_budget is not supported for goals");
 	}

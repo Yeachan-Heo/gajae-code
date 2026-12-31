@@ -1381,6 +1381,10 @@
       {
         "id": "handoff",
         "terminal": true
+      },
+      {
+        "id": "cancelled",
+        "terminal": true
       }
     ],
     "stopReleasingPhases": [
@@ -1395,7 +1399,8 @@
       "missing",
       "failed",
       "complete",
-      "handoff"
+      "handoff",
+      "cancelled"
     ],
     "transitions": [
       {
