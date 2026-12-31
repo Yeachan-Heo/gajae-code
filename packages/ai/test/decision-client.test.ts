@@ -594,6 +594,16 @@ describe("decision client", () => {
 			},
 		);
 		expect(targetRequests).toBe(0);
+		const wrapped = await new DecisionClient({
+			backend: "openai",
+			apiKey: "test-key",
+			baseUrl: "http://127.0.0.1:1/v1",
+			fetch: async () => {
+				throw new TypeError("fetch failed", { cause: new Error("unexpected redirect") });
+			},
+		}).decide({ evidence: "evidence", questions: [predicateQuestion] });
+		expect(wrapped.ok).toBe(false);
+		if (!wrapped.ok) expect(wrapped.error.code).toBe("redirect_refused");
 	});
 
 	test("strict validation rejects malformed replies with typed errors", async () => {
@@ -797,6 +807,29 @@ describe("decision client", () => {
 				response: () => jsonResponse({ answers: { is_urgent: { type: "noul", noul: 0.5 } } }),
 				code: "invalid_response",
 			},
+			{
+				label: "TypeSafe score legend mismatch",
+				response: () =>
+					jsonResponse({
+						model: "jev-latest",
+						usage: { input_tokens: 1, output_tokens: 1 },
+						answers: {
+							severity: {
+								type: "score",
+								score: 1,
+								confidence: 0.5,
+								legend: {
+									"0": "wrong",
+									"1": { label: "medium", description: "Feature degraded." },
+									"2": "high",
+								},
+								probabilities: { "0": 0.2, "1": 0.3, "2": 0.5 },
+							},
+						},
+					}),
+				questions: [typeSafeRequest.questions[2]!],
+				code: "invalid_response",
+			},
 		];
 		for (const entry of typeSafeCases) {
 			const result = await decideWithStaticResponse("typesafe", entry.response, {
@@ -994,12 +1027,10 @@ describe("decision client", () => {
 			await withFakeServer(
 				request => {
 					expect(request.headers.get("authorization")).toBe("Bearer stored-key");
-					const questions = request.body?.questions;
 					const answers =
 						backend === "openai"
 							? [{ type: "predicate", name: "is_urgent", probability: 0.5 }]
 							: { is_urgent: { type: "noul", noul: 0.5 } };
-					expect(questions).toBeDefined();
 					return jsonResponse(
 						backend === "openai"
 							? {

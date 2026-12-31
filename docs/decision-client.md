@@ -18,7 +18,7 @@ import { DecisionClient } from "@gajae-code/ai/decision-client";
 
 const client = new DecisionClient({
 	backend: "openai", // or "typesafe"
-	authStorage, // existing AuthStorage; apiKey or OPENAI_API_KEY/TYPESAFE_API_KEY also work
+	authStorage, // existing AuthStorage; apiKey or OpenAI OPENAI_API_KEY also work
 	credentialSessionId,
 	redact: text => scrubSecrets(text),
 });

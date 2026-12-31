@@ -110,8 +110,8 @@ export type DecisionResult =
 	| {
 			readonly ok: true;
 			readonly answers: readonly DecisionAnswer[];
-			readonly usage?: DecisionUsage;
-			readonly model?: string;
+			readonly usage: DecisionUsage;
+			readonly model: string;
 	  }
 	| { readonly ok: false; readonly error: DecisionError };
 
@@ -655,8 +655,7 @@ function buildTypeSafeQuestion(question: PreparedQuestion): Record<string, unkno
 	if (question.type === "choice") {
 		const criteria = Object.create(null) as Record<string, string | null>;
 		for (const choice of question.choices) {
-			if (typeof choice.redactedValue !== "string") throw new Error("boolean choice");
-			criteria[choice.redactedValue] = choice.description ?? null;
+			criteria[choice.redactedValue as string] = choice.description ?? null;
 		}
 		return { type: "choice", instructions: question.instructions, criteria };
 	}
@@ -790,7 +789,17 @@ async function postBatch(
 }
 
 function isRedirectError(error: unknown): boolean {
-	return error instanceof Error && /redirect/i.test(error.message);
+	const seen = new Set<unknown>();
+	let current: unknown = error;
+	while (current !== undefined && current !== null && !seen.has(current)) {
+		seen.add(current);
+		if (typeof current === "string") return /redirect/i.test(current);
+		if (typeof current !== "object") break;
+		const candidate = current as { message?: unknown; cause?: unknown };
+		if (typeof candidate.message === "string" && /redirect/i.test(candidate.message)) return true;
+		current = candidate.cause;
+	}
+	return false;
 }
 
 function hasDuplicateJsonKeys(text: string): boolean {
@@ -871,42 +880,35 @@ function parseJson(text: string): { ok: true; value: unknown } | DecisionFailure
 	return { ok: true, value };
 }
 
-function parseOpenAIUsage(value: unknown): { ok: true; usage: DecisionUsage } | DecisionFailure {
-	if (!isRecord(value)) return failure("invalid_response");
-	if (!isNonNegativeInteger(value.input_tokens) || !isNonNegativeInteger(value.output_tokens))
+function parseBasicUsage(value: unknown): { ok: true; inputTokens: number; outputTokens: number } | DecisionFailure {
+	if (!isRecord(value) || !isNonNegativeInteger(value.input_tokens) || !isNonNegativeInteger(value.output_tokens))
 		return failure("invalid_response");
+	return { ok: true, inputTokens: value.input_tokens, outputTokens: value.output_tokens };
+}
+
+function parseOpenAIUsage(value: unknown): { ok: true; usage: DecisionUsage } | DecisionFailure {
+	const basics = parseBasicUsage(value);
+	if (!basics.ok) return basics;
+	const record = value as Record<string, unknown>;
 	let totalTokens: number | undefined;
-	if (value.total_tokens !== undefined) {
-		if (!isNonNegativeInteger(value.total_tokens)) return failure("invalid_response");
-		totalTokens = value.total_tokens;
+	if (record.total_tokens !== undefined) {
+		if (!isNonNegativeInteger(record.total_tokens)) return failure("invalid_response");
+		totalTokens = record.total_tokens;
 	}
 	let cachedInputTokens: number | undefined;
-	if (value.input_tokens_details !== undefined) {
-		if (!isRecord(value.input_tokens_details)) return failure("invalid_response");
+	if (record.input_tokens_details !== undefined) {
+		if (!isRecord(record.input_tokens_details)) return failure("invalid_response");
 		if (
-			value.input_tokens_details.cached_tokens !== undefined &&
-			!isNonNegativeInteger(value.input_tokens_details.cached_tokens)
+			record.input_tokens_details.cached_tokens !== undefined &&
+			!isNonNegativeInteger(record.input_tokens_details.cached_tokens)
 		)
 			return failure("invalid_response");
-		if (
-			value.input_tokens_details.cache_write_tokens !== undefined &&
-			!isNonNegativeInteger(value.input_tokens_details.cache_write_tokens)
-		)
-			return failure("invalid_response");
-		if (isNonNegativeInteger(value.input_tokens_details.cached_tokens))
-			cachedInputTokens = value.input_tokens_details.cached_tokens;
-	}
-	if (value.output_tokens_details !== undefined) {
-		if (!isRecord(value.output_tokens_details)) return failure("invalid_response");
-		if (
-			value.output_tokens_details.reasoning_tokens !== undefined &&
-			!isNonNegativeInteger(value.output_tokens_details.reasoning_tokens)
-		)
-			return failure("invalid_response");
+		if (isNonNegativeInteger(record.input_tokens_details.cached_tokens))
+			cachedInputTokens = record.input_tokens_details.cached_tokens;
 	}
 	const usage: DecisionUsage = {
-		inputTokens: value.input_tokens,
-		outputTokens: value.output_tokens,
+		inputTokens: basics.inputTokens,
+		outputTokens: basics.outputTokens,
 		...(totalTokens === undefined ? {} : { totalTokens }),
 		...(cachedInputTokens === undefined ? {} : { cachedInputTokens }),
 	};
@@ -914,10 +916,9 @@ function parseOpenAIUsage(value: unknown): { ok: true; usage: DecisionUsage } | 
 }
 
 function parseTypeSafeUsage(value: unknown): { ok: true; usage: DecisionUsage } | DecisionFailure {
-	if (!isRecord(value)) return failure("invalid_response");
-	if (!isNonNegativeInteger(value.input_tokens) || !isNonNegativeInteger(value.output_tokens))
-		return failure("invalid_response");
-	return { ok: true, usage: { inputTokens: value.input_tokens, outputTokens: value.output_tokens } };
+	const basics = parseBasicUsage(value);
+	if (!basics.ok) return basics;
+	return { ok: true, usage: { inputTokens: basics.inputTokens, outputTokens: basics.outputTokens } };
 }
 
 function validateChoiceAnswer(
@@ -1016,9 +1017,17 @@ function validateScoreAnswer(
 			return failure("invalid_response");
 		for (let index = 0; index < levels.length; index++) {
 			const key = String(index);
+			const level = levels[index]!;
 			const legendValue = raw.legend[key];
-			if (typeof legendValue !== "string" && !isRecord(legendValue) && !Array.isArray(legendValue))
+			if (level.description === undefined) {
+				if (typeof legendValue !== "string" || legendValue !== level.label) return failure("invalid_response");
+			} else if (
+				!isRecord(legendValue) ||
+				legendValue.label !== level.label ||
+				legendValue.description !== level.description
+			) {
 				return failure("invalid_response");
+			}
 			const value = rawProbabilities[key];
 			if (typeof value !== "number") return failure("invalid_response");
 			if (!isProbability(value)) return failure("invalid_probability");
@@ -1033,6 +1042,21 @@ function validateScoreAnswer(
 		probabilities.push({ value: index, label: levels[index]!.originalLabel, probability });
 	}
 	return { type: "score", name: question.originalName, score: raw.score, confidence: raw.confidence, probabilities };
+}
+
+function validateAnswerForQuestion(
+	question: PreparedQuestion,
+	raw: Record<string, unknown>,
+	backend: DecisionBackend,
+): DecisionAnswer | DecisionFailure {
+	if (question.type === "predicate") {
+		const probability = backend === "openai" ? raw.probability : raw.noul;
+		if (typeof probability !== "number") return failure("invalid_response");
+		if (!isProbability(probability)) return failure("invalid_probability");
+		return { type: "predicate", name: question.originalName, probability };
+	}
+	if (question.type === "choice") return validateChoiceAnswer(question, raw, backend);
+	return validateScoreAnswer(question, raw, backend);
 }
 
 function validateOpenAIAnswers(
@@ -1061,19 +1085,9 @@ function validateOpenAIAnswers(
 			continue;
 		}
 		if (raw.type !== question.type) return failure("invalid_response");
-		if (question.type === "predicate") {
-			if (typeof raw.probability !== "number") return failure("invalid_response");
-			if (!isProbability(raw.probability)) return failure("invalid_probability");
-			answers.push({ type: "predicate", name: question.originalName, probability: raw.probability });
-		} else if (question.type === "choice") {
-			const answer = validateChoiceAnswer(question, raw, "openai");
-			if ("ok" in answer) return answer;
-			answers.push(answer);
-		} else {
-			const answer = validateScoreAnswer(question, raw, "openai");
-			if ("ok" in answer) return answer;
-			answers.push(answer);
-		}
+		const answer = validateAnswerForQuestion(question, raw, "openai");
+		if ("ok" in answer) return answer;
+		answers.push(answer);
 	}
 	return { ok: true, answers };
 }
@@ -1096,19 +1110,9 @@ function validateTypeSafeAnswers(
 		if (!isRecord(raw)) return failure("invalid_response");
 		const expectedType = question.type === "predicate" ? "noul" : question.type;
 		if (raw.type !== expectedType) return failure("invalid_response");
-		if (question.type === "predicate") {
-			if (typeof raw.noul !== "number") return failure("invalid_response");
-			if (!isProbability(raw.noul)) return failure("invalid_probability");
-			answers.push({ type: "predicate", name: question.originalName, probability: raw.noul });
-		} else if (question.type === "choice") {
-			const answer = validateChoiceAnswer(question, raw, "typesafe");
-			if ("ok" in answer) return answer;
-			answers.push(answer);
-		} else {
-			const answer = validateScoreAnswer(question, raw, "typesafe");
-			if ("ok" in answer) return answer;
-			answers.push(answer);
-		}
+		const answer = validateAnswerForQuestion(question, raw, "typesafe");
+		if ("ok" in answer) return answer;
+		answers.push(answer);
 	}
 	return { ok: true, answers };
 }
@@ -1134,8 +1138,7 @@ function validateBatchResponse(
 	return { ok: true, answers: answersResult.answers, usage: usageResult.usage, model: envelope.model };
 }
 
-function addUsage(total: DecisionUsage | undefined, usage: DecisionUsage | undefined): DecisionUsage | undefined {
-	if (!usage) return total;
+function addUsage(total: DecisionUsage | undefined, usage: DecisionUsage): DecisionUsage {
 	const sum = (left: number | undefined, right: number | undefined): number | undefined => {
 		if (left === undefined && right === undefined) return undefined;
 		return (left ?? 0) + (right ?? 0);
@@ -1178,7 +1181,7 @@ export class DecisionClient {
 			if (!credential.ok) return credential;
 			const batches = splitQuestions(config, prepared.request.questions);
 			const answers: DecisionAnswer[] = [];
-			let usage: DecisionUsage | undefined;
+			let usage: DecisionUsage = {};
 			let model: string | undefined;
 			for (const batch of batches) {
 				if (deadline.reason()) return failure(deadline.reason()!);
@@ -1189,14 +1192,10 @@ export class DecisionClient {
 				if (!validated.ok) return validated;
 				answers.push(...validated.answers);
 				usage = addUsage(usage, validated.usage);
-				if (model === undefined && validated.model !== undefined) model = validated.model;
+				model ??= validated.model;
 			}
-			const result: DecisionSuccess = {
-				ok: true,
-				answers,
-				...(usage === undefined ? {} : { usage }),
-				...(model === undefined ? {} : { model }),
-			};
+			if (model === undefined) return failure("invalid_response");
+			const result: DecisionSuccess = { ok: true, answers, usage, model };
 			return result;
 		} catch (error) {
 			if (error instanceof DecisionStop) return failure(error.stop);
