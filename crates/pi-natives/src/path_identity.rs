@@ -8128,6 +8128,7 @@ pub(crate) mod platform {
 		create_pinned_lock_file_with(path, parent_dev, parent_ino, data, write_record)
 	}
 
+	#[allow(clippy::unnecessary_cast, reason = "libc stat field widths differ between Unix targets")]
 	fn create_pinned_lock_file_with(
 		path: &Path,
 		parent_dev: u64,
@@ -8142,6 +8143,7 @@ pub(crate) mod platform {
 			Err(result) => return Err(result.code.unwrap_or_else(|| "io_error".to_owned())),
 		};
 		let result = (|| -> Result<String, String> {
+			// SAFETY: zeroed libc::stat is valid writable output storage for fstat.
 			let mut parent: libc::stat = unsafe { std::mem::zeroed() };
 			// SAFETY: parent_fd is the live no-follow parent descriptor and parent is
 			// writable stat output storage.
@@ -8156,6 +8158,7 @@ pub(crate) mod platform {
 			}
 			// Preserve the existing-entry fast path without touching the directory;
 			// publication still rechecks atomically in case a contender wins later.
+			// SAFETY: zeroed libc::stat is valid writable output storage for fstatat.
 			let mut existing: libc::stat = unsafe { std::mem::zeroed() };
 			// SAFETY: parent_fd is live, name is NUL-terminated, and existing is
 			// writable stat output storage; AT_SYMLINK_NOFOLLOW never follows an entry.
@@ -8274,6 +8277,7 @@ pub(crate) mod platform {
 			// SAFETY: fd is a freshly created descriptor owned by this call; File closes
 			// it exactly once on every return.
 			let file = unsafe { File::from_raw_fd(fd) };
+			// SAFETY: zeroed libc::stat is valid writable output storage for fstat.
 			let mut created: libc::stat = unsafe { std::mem::zeroed() };
 			// SAFETY: file holds the live creation descriptor and created is writable stat
 			// output storage.
@@ -8292,12 +8296,14 @@ pub(crate) mod platform {
 
 	/// True only while `name` still resolves to the exact regular inode created
 	/// by this call. Never authorize deletion or publication of a replacement.
+	#[allow(clippy::unnecessary_cast, reason = "libc stat field widths differ between Unix targets")]
 	fn pinned_lock_entry_matches(
 		parent_fd: libc::c_int,
 		name: &CString,
 		dev: u64,
 		ino: u64,
 	) -> bool {
+		// SAFETY: zeroed libc::stat is valid writable output storage for fstatat.
 		let mut named: libc::stat = unsafe { std::mem::zeroed() };
 		// SAFETY: parent_fd is live, name is NUL-terminated, and named is writable
 		// output storage; AT_SYMLINK_NOFOLLOW refuses a substituted link.
@@ -8307,12 +8313,14 @@ pub(crate) mod platform {
 			&& named.st_mode & libc::S_IFMT == libc::S_IFREG
 	}
 
+	#[allow(clippy::unnecessary_cast, reason = "libc stat field widths differ between Unix targets")]
 	fn unlink_pinned_lock_staging(
 		parent_fd: libc::c_int,
 		staging: &CString,
 		dev: u64,
 		ino: u64,
 	) -> bool {
+		// SAFETY: zeroed libc::stat is valid writable output storage for fstatat.
 		let mut named: libc::stat = unsafe { std::mem::zeroed() };
 		// SAFETY: parent_fd is live, staging is NUL-terminated, and named is writable
 		// output storage; AT_SYMLINK_NOFOLLOW refuses a substituted link.
@@ -25699,6 +25707,10 @@ const PINNED_LOCK_MAX_DATA_BYTES: usize = 4096;
 
 /// Validate that `path` ends in a single normal `.lock` component and cannot
 /// escape the descriptor-relative parent lookup.
+#[allow(
+	clippy::case_sensitive_file_extension_comparisons,
+	reason = "the lock component is lowercase"
+)]
 fn pinned_lock_leaf_name(path: &Path) -> Result<&str, &'static str> {
 	let encoded = path.as_os_str().as_encoded_bytes();
 	if encoded.is_empty()
@@ -25720,7 +25732,7 @@ fn pinned_lock_leaf_name(path: &Path) -> Result<&str, &'static str> {
 	Ok(name)
 }
 
-fn validate_pinned_lock_data(data: &[u8]) -> Result<(), &'static str> {
+const fn validate_pinned_lock_data(data: &[u8]) -> Result<(), &'static str> {
 	if data.is_empty() || data.len() > PINNED_LOCK_MAX_DATA_BYTES {
 		Err("invalid_request")
 	} else {
@@ -25729,10 +25741,12 @@ fn validate_pinned_lock_data(data: &[u8]) -> Result<(), &'static str> {
 }
 
 /// Create an exclusive owner-only `.lock` file relative to the pinned parent
-/// directory. The complete record is written and synced through an owner-only
-/// private staging handle, then published at the `.lock` name with atomic
-/// no-replace semantics. Return `"exists"` for an existing entry or
-/// `"dev:ino"` for the newly published file.
+/// directory.
+///
+/// The complete record is written and synced through an owner-only private
+/// staging handle, then published at the `.lock` name with atomic no-replace
+/// semantics. Return `"exists"` for an existing entry or `"dev:ino"` for the
+/// newly published file.
 ///
 /// The initial lease record must contain 1..=4096 bytes. A failed record write
 /// removes only the verified private staging inode, never an existing or
@@ -25752,5 +25766,5 @@ pub fn create_pinned_lock_file(
 		.map_err(|_| napi::Error::from_reason("invalid_request"))?;
 	let bytes: &[u8] = data.as_ref();
 	platform::create_pinned_lock_file(Path::new(&path), parent_dev, parent_ino, bytes)
-		.map_err(|code| napi::Error::from_reason(code))
+		.map_err(napi::Error::from_reason)
 }

@@ -1181,10 +1181,12 @@ export declare function copyToClipboard(text: string): void
 
 /**
  * Create an exclusive owner-only `.lock` file relative to the pinned parent
- * directory. The complete record is written and synced through an owner-only
- * private staging handle, then published at the `.lock` name with atomic
- * no-replace semantics. Return `"exists"` for an existing entry or
- * `"dev:ino"` for the newly published file.
+ * directory.
+ *
+ * The complete record is written and synced through an owner-only private
+ * staging handle, then published at the `.lock` name with atomic no-replace
+ * semantics. Return `"exists"` for an existing entry or `"dev:ino"` for the
+ * newly published file.
  *
  * The initial lease record must contain 1..=4096 bytes. A failed record write
  * removes only the verified private staging inode, never an existing or
