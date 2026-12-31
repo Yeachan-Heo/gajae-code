@@ -1194,7 +1194,7 @@ function isModelInputArray(value: unknown): value is Model<Api>["input"] {
 	}
 	for (let i = 0; i < value.length; i++) {
 		const item = value[i];
-		if (item !== "text" && item !== "image" && item !== "audio") {
+		if (item !== "text" && item !== "image" && item !== "audio" && item !== "video") {
 			return false;
 		}
 	}
