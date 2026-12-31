@@ -137,6 +137,9 @@ export function ollamaCloudModelManagerOptions(
 							? (["text", "image"] as Array<"text" | "image">)
 							: (["text"] as Array<"text">)
 						: ((reference?.input as Array<"text" | "image"> | undefined) ?? (["text"] as Array<"text">));
+					// Vision and tool calling are independent /api/show capabilities. Unknown or
+					// missing metadata must not be treated as tool-capable.
+					const supportsTools = capabilities ? capabilities.includes("tools") : false;
 					const resolvedName = entry.name && entry.name !== id ? entry.name : (reference?.name ?? id);
 					return {
 						id,
@@ -147,6 +150,7 @@ export function ollamaCloudModelManagerOptions(
 						reasoning,
 						thinking,
 						input,
+						supportsTools,
 						cost: reference?.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 						contextWindow,
 						maxTokens: reference?.maxTokens ?? Math.min(contextWindow, OLLAMA_CLOUD_UNKNOWN_MAX_TOKENS),

@@ -508,9 +508,13 @@ export function agyAcpMessageBlocks(
 	return blocks;
 }
 
-function acpRequestMessages(model: Model<"antigravity-acp">, context: Context): Message[] {
+function acpRequestMessages(model: Model<"antigravity-acp">, context: Context, mode: AntigravityAcpMode): Message[] {
 	const messages = Array.isArray(context.messages) ? context.messages : [];
-	if (!modelUsesSampledVideoFrames(model) || context.tools?.some(tool => tool.name === "video_read") !== true)
+	if (
+		mode === "agent" ||
+		!modelUsesSampledVideoFrames(model, undefined, { antigravityAcpMode: mode }) ||
+		context.tools?.some(tool => tool.name === "video_read") !== true
+	)
 		return messages;
 	return projectSampledVideoFrames(messages);
 }
@@ -1964,7 +1968,7 @@ class AntigravityAcpBridge implements ProviderSessionState {
 				return;
 			}
 			const blocks = agyAcpPromptBlocks(
-				{ ...context, messages: acpRequestMessages(model, context) },
+				{ ...context, messages: acpRequestMessages(model, context, "agent") },
 				this.supportsImages,
 			);
 			if (blocks.length === 0) {
@@ -2083,7 +2087,7 @@ class AntigravityAcpBridge implements ProviderSessionState {
 			}
 
 			const messages = Array.isArray(context.messages) ? context.messages : [];
-			const projectedMessages = acpRequestMessages(model, context);
+			const projectedMessages = acpRequestMessages(model, context, "bridge");
 			const { hash: toolsHash, mcpTools } = computeToolsSignature(context.tools);
 			const hasTools = mcpTools.length > 0;
 			const systemPromptHash = hashText(serializeSystemPrompt(context.systemPrompt));

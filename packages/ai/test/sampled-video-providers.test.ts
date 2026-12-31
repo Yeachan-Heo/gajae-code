@@ -172,6 +172,44 @@ describe("sampled video across provider wire formats", () => {
 		expect(modelSupportsVideoAttachments(model)).toBe(false);
 	});
 
+	test("Ollama vision models require the advertised tools capability for sampled video", () => {
+		const base = getBundledModel("ollama-cloud", "gemma4:31b") as Model<"ollama-chat">;
+		const visionOnly = { ...base, input: ["text", "image"] as ("text" | "image")[], supportsTools: false };
+		expect(modelSupportsSampledVideoFrames(visionOnly)).toBe(false);
+		expect(modelUsesSampledVideoFrames(visionOnly)).toBe(false);
+		expect(modelSupportsVideoAttachments(visionOnly)).toBe(false);
+
+		const unknown = { ...base, input: ["text", "image"] as ("text" | "image")[], supportsTools: undefined };
+		expect(modelSupportsSampledVideoFrames(unknown)).toBe(false);
+
+		const withTools = { ...visionOnly, supportsTools: true };
+		expect(modelSupportsSampledVideoFrames(withTools)).toBe(true);
+		expect(modelSupportsVideoAttachments(withTools)).toBe(true);
+	});
+
+	test("Antigravity ACP admits sampled video only in bridge mode", () => {
+		const model = {
+			...getBundledModel("anthropic", "claude-3-5-sonnet-20240620"),
+			api: "antigravity-acp",
+			provider: "agy",
+			baseUrl: "acp://agy-cli",
+		} as Model<"antigravity-acp">;
+		const previous = process.env.GJC_AGY_MODE;
+		try {
+			delete process.env.GJC_AGY_MODE;
+			expect(modelSupportsSampledVideoFrames(model)).toBe(true);
+			expect(modelUsesSampledVideoFrames(model, undefined, { antigravityAcpMode: "agent" })).toBe(false);
+
+			process.env.GJC_AGY_MODE = "agent";
+			expect(modelSupportsSampledVideoFrames(model)).toBe(false);
+			expect(modelSupportsVideoAttachments(model)).toBe(false);
+			expect(modelUsesSampledVideoFrames(model, undefined, { antigravityAcpMode: "bridge" })).toBe(true);
+		} finally {
+			if (previous === undefined) delete process.env.GJC_AGY_MODE;
+			else process.env.GJC_AGY_MODE = previous;
+		}
+	});
+
 	test("text-only models receive no sampled frames", () => {
 		const base = getBundledModel("anthropic", "claude-3-5-sonnet-20240620") as Model<"anthropic-messages">;
 		const model = { ...base, input: ["text"] as const } as Model<"anthropic-messages">;

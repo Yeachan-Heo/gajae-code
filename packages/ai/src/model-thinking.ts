@@ -1,3 +1,4 @@
+import { $credentialEnv } from "@gajae-code/utils";
 import { supportsBedrockClaudePromptCaching } from "./bedrock-claude-cache-policy";
 import {
 	CODEX_GENERIC_CONTEXT_WINDOW,
@@ -1394,20 +1395,45 @@ function isAstraCodexVideoEndpoint(model: ApiModel<Api>, resolvedBaseUrl?: strin
 	return true;
 }
 
+export interface SampledVideoFrameOptions {
+	/** Explicit Antigravity ACP mode override; otherwise resolved from GJC_AGY_MODE (default bridge). */
+	antigravityAcpMode?: "bridge" | "agent";
+}
+
+function antigravityAcpAgentMode(options?: SampledVideoFrameOptions): boolean {
+	const configured = options?.antigravityAcpMode;
+	if (configured !== undefined) return configured === "agent";
+	return $credentialEnv("GJC_AGY_MODE")?.trim().toLowerCase() === "agent";
+}
+
+function isOllamaRoute(model: ApiModel<Api>): boolean {
+	return model.provider === "ollama" || model.provider === "ollama-cloud" || model.api === "ollama-chat";
+}
+
 /**
  * Image-capable models that can call tools receive sampled timestamped frames
  * instead of the native video tool. Tool-calling is enforced at request boundaries by
  * requiring the local `video_read` tool; image generation models are excluded, as are
- * providers that cannot use the local follow-up tool (see below).
+ * providers and modes that cannot use the local follow-up tool (see below).
  */
-export function modelSupportsSampledVideoFrames(model: ApiModel<Api> | null | undefined): boolean {
+export function modelSupportsSampledVideoFrames(
+	model: ApiModel<Api> | null | undefined,
+	options?: SampledVideoFrameOptions,
+): boolean {
 	if (!model?.input.includes("image")) return false;
+	if (model.supportsTools === false) return false;
+	// Ollama's /api/show advertises `tools` independently of `vision`. Only trust the route
+	// when discovery explicitly confirmed tool calling; never infer it from image input.
+	if (isOllamaRoute(model) && model.supportsTools !== true) return false;
 	// Kiro wire messages carry images only on userInputMessage (max 4, 3.75 MB base64) and
 	// its tool results are text-only, so sampled video frames cannot be delivered reliably.
 	if (model.provider === "kiro" || model.api === "kiro-codewhisperer-stream") return false;
 	// Devin ACP executes its own tools and GJC never re-executes Devin tool calls, so the
 	// local video_read follow-up tool is not callable during a Devin turn.
 	if (model.provider === "devin" || model.api === "devin-acp") return false;
+	// Antigravity agent mode runs its own agent with provider-resolved tool calls, so the
+	// local video_read follow-up never dispatches. Bridge mode publishes GJC tools via MCP.
+	if (model.api === "antigravity-acp" && antigravityAcpAgentMode(options)) return false;
 	return model.output === undefined || model.output.includes("text");
 }
 
@@ -1415,8 +1441,9 @@ export function modelSupportsSampledVideoFrames(model: ApiModel<Api> | null | un
 export function modelUsesSampledVideoFrames(
 	model: ApiModel<Api> | null | undefined,
 	resolvedBaseUrl?: string,
+	options?: SampledVideoFrameOptions,
 ): boolean {
-	return modelSupportsSampledVideoFrames(model) && !modelSupportsVideoRead(model, resolvedBaseUrl);
+	return modelSupportsSampledVideoFrames(model, options) && !modelSupportsVideoRead(model, resolvedBaseUrl);
 }
 
 /** Only verified Astra routes accept inline sound. Never infer support from an alias or an image capability. */

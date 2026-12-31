@@ -121,6 +121,7 @@ export const MODEL_FIELD_POLICIES = {
 	reasoning: "rebind",
 	input: "rebind",
 	output: "rebind",
+	supportsTools: "rebind",
 	cost: "ignore",
 	longContextPricing: "ignore",
 	premiumMultiplier: "ignore",

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
+import { modelSupportsSampledVideoFrames } from "../src/model-thinking";
 import { ollamaCloudModelManagerOptions } from "../src/provider-models/ollama";
 import { completeSimple, getEnvApiKey, stream, streamSimple } from "../src/stream";
 import type { Context, Model, Tool } from "../src/types";
@@ -109,10 +110,46 @@ describe("ollama-cloud provider support", () => {
 		expect(gpt?.input).toEqual(["text", "image"]);
 		expect(qwen?.name).toBe("Qwen 3 32B");
 		expect(qwen?.input).toEqual(["text", "image"]);
+		expect(gpt?.supportsTools).toBe(false);
+		expect(qwen?.supportsTools).toBe(false);
+		expect(gpt ? modelSupportsSampledVideoFrames(gpt) : undefined).toBe(false);
 		expect(global.fetch).toHaveBeenCalledWith(
 			"https://ollama.com/api/tags",
 			expect.objectContaining({ method: "GET" }),
 		);
+	});
+
+	test("records the tools capability separately from vision", async () => {
+		global.fetch = vi.fn(async (input, init) => {
+			const url = String(input);
+			if (url === "https://ollama.com/api/tags") {
+				return new Response(JSON.stringify({ models: [{ name: "tool-vision" }, { name: "vision-only" }] }), {
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				});
+			}
+			if (url === "https://ollama.com/api/show") {
+				const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string };
+				return new Response(
+					JSON.stringify({
+						capabilities:
+							body.model === "tool-vision" ? ["completion", "vision", "tools"] : ["completion", "vision"],
+					}),
+					{ status: 200, headers: { "Content-Type": "application/json" } },
+				);
+			}
+			throw new Error(`Unexpected URL: ${url}`);
+		}) as unknown as typeof fetch;
+
+		const options = ollamaCloudModelManagerOptions({ apiKey: "cloud-test-key" });
+		const models = await options.fetchDynamicModels?.();
+		const toolVision = models?.find(model => model.id === "tool-vision");
+		const visionOnly = models?.find(model => model.id === "vision-only");
+
+		expect(toolVision?.supportsTools).toBe(true);
+		expect(toolVision ? modelSupportsSampledVideoFrames(toolVision) : undefined).toBe(true);
+		expect(visionOnly?.supportsTools).toBe(false);
+		expect(visionOnly ? modelSupportsSampledVideoFrames(visionOnly) : undefined).toBe(false);
 	});
 
 	test("bounds unknown model output limits by the discovered context window", async () => {
