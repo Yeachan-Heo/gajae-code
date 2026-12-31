@@ -19,6 +19,7 @@ import {
 	isManagedLockQuarantineName,
 	ManagedSessionDescendantStore,
 	prepareManagedDirectoryRoot,
+	reapScrubbedProtocolRemnantsSync,
 } from "../src/session/internal/managed-session-storage";
 import {
 	captureTaskArtifactOwnerDeletionEvidence,
@@ -319,6 +320,50 @@ describe("verified storage consumes task artifact owners", () => {
 			}
 			expect(snapshot?.directories.find(directory => directory.role === "receipts")?.files).toHaveLength(1);
 			expect(filesystemSnapshot(fixture.root)).toEqual(before);
+		} finally {
+			await lock.release();
+		}
+	});
+
+	it("accepts and reaps an interrupted pinned-lock staging remnant without invalidating protocol inspection", async () => {
+		const fixture = await makeFixture();
+		const target = bindManagedGcSessionRetirementTarget(fixture.scope, fixture.transcriptPath);
+		await publishManagedGcSessionRetirementReceipt(fixture.scope, {
+			...target,
+			state: "prepared",
+			taskArtifactOwnerDeletionEvidence: fixture.evidence,
+		});
+		const inspect = managedGcProtocolScopeInspectorForScope(fixture.scope);
+		const locksPath = path.join(fixture.scope.directoryPath, ".gjc-managed-session-internal", "locks");
+		const stagingName = ".gjc-pinned-lock-stage-1a-0-ffff";
+		const stagingPath = path.join(locksPath, stagingName);
+		fs.writeFileSync(stagingPath, "interrupted lock publication", { mode: 0o600 });
+		const old = new Date(Date.now() - 60 * 60 * 1000);
+		fs.utimesSync(stagingPath, old, old);
+		const lock = await acquireManagedLock(
+			locksPath,
+			`gc-retirement-${crypto
+				.createHash("sha256")
+				.update("managed-gc-retirement-scope-lock-v1", "utf8")
+				.digest("hex")}`,
+			fixture.context.rootAuthority,
+		);
+		try {
+			const [before] = await inspect([protocolInputFor(fixture.scope)]);
+			expect(
+				before?.directories
+					.find(directory => directory.role === "locks")
+					?.files.some(file => file.name === stagingName),
+			).toBe(true);
+			const reaped = reapScrubbedProtocolRemnantsSync(locksPath);
+			expect(reaped.failures).toBe(0);
+			expect(fs.existsSync(stagingPath)).toBe(false);
+			const [after] = await inspect([protocolInputFor(fixture.scope)]);
+			expect(
+				after?.directories
+					.find(directory => directory.role === "locks")
+					?.files.some(file => file.name === stagingName),
+			).toBe(false);
 		} finally {
 			await lock.release();
 		}

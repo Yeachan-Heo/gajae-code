@@ -1245,6 +1245,31 @@ describe("owner-aware disk session retirement", () => {
 		expect(payloadEntry).toMatchObject({ dev: currentDev.toString(), quarantineDev: currentDev.toString() });
 	});
 
+	it("reads a retirement journal after restoring the same transcript bytes on Windows", async () => {
+		const volumeGuid = "\\\\?\\volume{11111111-2222-3333-4444-555555555555}";
+		const resolveDirectoryIdentity = (pathname: string) => {
+			const stat = fs.lstatSync(pathname, { bigint: true });
+			return {
+				ok: true as const,
+				platform: "win32" as const,
+				canonicalPath: `${volumeGuid}\\${path.basename(pathname)}`,
+				dev: stat.dev.toString(),
+				ino: stat.ino.toString(),
+			};
+		};
+		ManagedSessionScopeTestHooks.platform = "win32";
+		ManagedSessionScopeTestHooks.resolveDirectoryIdentity = resolveDirectoryIdentity;
+		TaskArtifactOwnerAccessTestHooks.platform = "win32";
+		TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = resolveDirectoryIdentity;
+		const fixture = makeFixture();
+		const { receipt } = await publishArtifactsRemoved(fixture);
+		const transcript = fs.readFileSync(fixture.transcriptPath);
+		const restored = path.join(fixture.root, "restored-transcript.jsonl");
+		fs.writeFileSync(restored, transcript, { mode: 0o600 });
+		fs.renameSync(restored, fixture.transcriptPath);
+		expect(await readManagedGcSessionRetirementReceipt(fixture.scope, fixture.transcriptPath)).toEqual(receipt);
+	});
+
 	for (const phase of ["prepared", "artifacts_removed"] as const) {
 		it(`advances a legacy base-format ${phase} continuation on the same Windows volume`, async () => {
 			const volumeGuid = "\\\\?\\volume{11111111-2222-3333-4444-555555555555}";

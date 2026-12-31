@@ -277,7 +277,7 @@ async function withAuthority<T>(
 		bindTarget: transcriptPath => bindManagedGcSessionRetirementTarget(scope, transcriptPath),
 		readReceipt: async transcriptPath => {
 			lock.assertOwned();
-			const receipt = await readManagedGcSessionRetirementReceipt(scope, transcriptPath);
+			const receipt = await readManagedGcSessionRetirementReceipt(scope, transcriptPath, false);
 			lock.assertOwned();
 			return receipt;
 		},
@@ -341,6 +341,21 @@ describe("managed GC owner-cleanup API", () => {
 				sessionId: fixture.sessionId,
 				taskArtifactOwnerDeletionEvidence: fixture.evidence,
 			});
+		});
+	});
+
+	it("rejects a restored same-content transcript from mutating cleanup receipt reads", async () => {
+		const fixture = makeFixture();
+		await withAuthority(fixture, async authority => {
+			await prepareManagedGcOwnerTarget(authority, fixture.candidate);
+			const bytes = fs.readFileSync(fixture.transcriptPath);
+			const replacement = path.join(fixture.root, "restored-transcript.jsonl");
+			fs.writeFileSync(replacement, bytes, { mode: 0o600 });
+			fs.renameSync(replacement, fixture.transcriptPath);
+			await expect(authority.readReceipt(fixture.transcriptPath)).rejects.toThrow(
+				"task_artifact_owner_continuation_transcript_replaced",
+			);
+			expect(fs.readFileSync(fixture.transcriptPath)).toEqual(bytes);
 		});
 	});
 

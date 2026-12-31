@@ -152,6 +152,7 @@ import {
 	ensureManagedDirectory,
 	fsyncManagedArtifactTree,
 	isManagedLockQuarantineName,
+	isPinnedLockStagingName,
 	MANAGED_ARTIFACT_COPY_BATCH_SIZE,
 	type ManagedDirectoryRoot,
 	ManagedPublishError,
@@ -1612,6 +1613,7 @@ export function prepareManagedSessionScopeForWriteSync(
 		stage = "tombstones_directory";
 		ensureManagedDirectory(path.join(internal, MANAGED_TOMBSTONES_DIRECTORY), root, policy);
 		reapScrubbedProtocolRemnantsSync(scope.directoryPath);
+		reapScrubbedProtocolRemnantsSync(path.join(internal, MANAGED_LOCKS_DIRECTORY));
 		return { kind: "resolved", scope };
 	} catch (error) {
 		const publication = error instanceof ManagedPublishError ? error : undefined;
@@ -1949,7 +1951,7 @@ function managedGcOwnerCleanupAuthority(scope: ManagedScope, lock: ManagedStorag
 		bindTarget: transcriptPath => bindManagedGcSessionRetirementTarget(scope, transcriptPath),
 		readReceipt: async transcriptPath => {
 			lock.assertOwned();
-			const receipt = await readManagedGcSessionRetirementReceipt(scope, transcriptPath);
+			const receipt = await readManagedGcSessionRetirementReceipt(scope, transcriptPath, false);
 			lock.assertOwned();
 			return receipt;
 		},
@@ -2866,6 +2868,7 @@ function rebindWindowsRetirementTarget(
 	scope: ManagedScope,
 	target: ManagedGcSessionRetirementReceipt,
 	ownerContext: TaskArtifactOwnerStorageContext,
+	allowRestoredContent = false,
 ): ManagedGcSessionRetirementReceipt {
 	if (managedScopePlatform(scope) !== "win32") return target;
 	let live: ManagedGcSessionRetirementTarget;
@@ -2941,7 +2944,11 @@ function rebindWindowsRetirementTarget(
 	if (
 		scopeIdentity.volumeGuid === undefined ||
 		transcriptVolumeGuid === undefined ||
-		transcriptVolumeGuid !== scopeIdentity.volumeGuid ||
+		transcriptVolumeGuid !== scopeIdentity.volumeGuid
+	)
+		throw new Error("task_artifact_owner_continuation_transcript_replaced");
+	if (allowRestoredContent && sameManagedGcTranscriptContent(live, target)) return target;
+	if (
 		live.transcriptIdentity.ino !== target.transcriptIdentity.ino ||
 		live.transcriptIdentity.nlink !== target.transcriptIdentity.nlink ||
 		live.transcriptIdentity.size !== target.transcriptIdentity.size ||
@@ -3274,6 +3281,7 @@ function readManagedGcPreparedAuthority(
 		readonly value: unknown;
 		readonly history: MutableManagedGcReceiptHistory;
 	},
+	allowRestoredContent = false,
 ): ManagedGcSessionRetirementReceipt | undefined {
 	const snapshot =
 		bootstrap?.snapshot ??
@@ -3304,7 +3312,7 @@ function readManagedGcPreparedAuthority(
 		managedScopePlatform(scope),
 	);
 	if (prepared.state !== "prepared") throw new Error("task_artifact_owner_continuation_state_missing");
-	return rebindWindowsRetirementTarget(scope, prepared, ownerContext);
+	return rebindWindowsRetirementTarget(scope, prepared, ownerContext, allowRestoredContent);
 }
 function assertSameManagedGcImmutableAuthority(
 	prepared: ManagedGcSessionRetirementReceipt,
@@ -3330,6 +3338,7 @@ function readManagedGcSessionRetirementReceiptUnlocked(
 		readonly value: unknown;
 		readonly history: MutableManagedGcReceiptHistory;
 	},
+	allowRestoredContent = false,
 ): {
 	readonly receipt: ManagedGcSessionRetirementReceipt | undefined;
 	readonly prepared: ManagedGcSessionRetirementReceipt | undefined;
@@ -3369,12 +3378,13 @@ function readManagedGcSessionRetirementReceiptUnlocked(
 		store,
 		historyBytes,
 		preparedBootstrap,
+		allowRestoredContent,
 	);
 	if (!prepared) {
 		throw new Error("task_artifact_owner_continuation_state_missing");
 	}
 	const target = prepared;
-	assertManagedGcTranscriptUnchangedOrAbsent(scope, target, true, true);
+	assertManagedGcTranscriptUnchangedOrAbsent(scope, target, true, allowRestoredContent);
 	managedGcReserveInventoryWork(operation, names.length);
 	const nameSet = new Set(names);
 	if (!nameSet.has(preparedName)) throw new Error("task_artifact_owner_continuation_state_missing");
@@ -4030,6 +4040,7 @@ export class ManagedGcArtifactJournal {
 						inventory,
 						names,
 						header,
+						true,
 					).receipt?.state === "owner_retired";
 				if (directoryKey && !retired) identities.add(directoryKey);
 				paths.set(header.transcriptPath, retired ? directoryKey : undefined);
@@ -4159,15 +4170,26 @@ export class ManagedGcArtifactJournal {
 export async function readManagedGcSessionRetirementReceipt(
 	scope: ManagedScope,
 	transcriptPath: string,
+	allowRestoredContent = true,
 ): Promise<ManagedGcSessionRetirementReceipt | undefined> {
 	const result = await withManagedGcRetirementJournal(
 		scope,
 		transcriptPath,
 		(trusted, store, lock) =>
-			readManagedGcSessionRetirementReceiptUnlocked(scope, transcriptPath, trusted, store, {
-				kind: "leased-journal",
-				lock,
-			}),
+			readManagedGcSessionRetirementReceiptUnlocked(
+				scope,
+				transcriptPath,
+				trusted,
+				store,
+				{
+					kind: "leased-journal",
+					lock,
+				},
+				undefined,
+				undefined,
+				undefined,
+				allowRestoredContent,
+			),
 		{ createRoles: false },
 	);
 	return result.receipt;
@@ -4211,6 +4233,9 @@ export async function readManagedGcSessionRetirementReceiptReadOnly(
 				store,
 				operation,
 				inventory,
+				undefined,
+				undefined,
+				true,
 			);
 			receipt = read.receipt;
 			// The detach plan is immutable and lives only in the first record.
@@ -4372,6 +4397,7 @@ function hasManagedGcRetirementJournalWithoutWorkspace(
 						before,
 						names,
 						header,
+						true,
 					);
 					if (terminal.receipt?.state === "owner_retired") continue;
 				}
@@ -4646,6 +4672,7 @@ async function discoverManagedGcSessionRetirementReceiptsWithOperation(
 					receiptInventory,
 					group,
 					header,
+					true,
 				);
 				const receipt = read.receipt;
 				if (!receipt) throw new Error("task_artifact_owner_continuation_state_missing");
@@ -5185,7 +5212,12 @@ function managedGcProtocolScopeInspectorWithOperation(
 								);
 							captured = managedGcProtocolFileSnapshot(candidateScope, store, relative, receiptHistories);
 							if (role === MANAGED_LOCKS_DIRECTORY) {
-								if (isManagedLockQuarantineName(name)) {
+								if (isPinnedLockStagingName(name)) {
+									// An interrupted private pinned-lock publication is an inert
+									// staging remnant, never a lock role. The snapshot already proved
+									// a single-link owner-only regular file.
+									if (captured.identity.size > 4096) throw new Error("managed_gc_protocol_lock_role_invalid");
+								} else if (isManagedLockQuarantineName(name)) {
 									if (
 										captured.snapshot.bytes.byteLength !== 0 ||
 										captured.identity.size !== 0 ||
@@ -7782,7 +7814,7 @@ async function persistManagedOwnerTranscriptDeletion(
 async function cleanupCompleted(scope: ManagedScope, tombstone: string, target: RetiredTarget): Promise<boolean> {
 	try {
 		const ownerReceipt = target.taskArtifactOwnerDeletionEvidence
-			? await readManagedGcSessionRetirementReceipt(scope, target.path)
+			? await readManagedGcSessionRetirementReceipt(scope, target.path, false)
 			: undefined;
 		if (
 			target.taskArtifactOwnerDeletionEvidence &&
@@ -7972,7 +8004,7 @@ async function publishCleanupCompleted(
 	lock: ManagedStorageLock,
 ): Promise<CleanupCompletionResult> {
 	const ownerReceipt = target.taskArtifactOwnerDeletionEvidence
-		? await readManagedGcSessionRetirementReceipt(scope, target.path)
+		? await readManagedGcSessionRetirementReceipt(scope, target.path, false)
 		: undefined;
 	if (
 		target.taskArtifactOwnerDeletionEvidence &&

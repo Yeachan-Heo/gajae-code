@@ -650,6 +650,13 @@ export function isManagedLockQuarantineName(name: string): boolean {
 	);
 }
 
+const PINNED_LOCK_STAGING_NAME = /^\.gjc-pinned-lock-stage-[0-9a-f]{1,16}-[0-9a-f]{1,16}-[0-9a-f]{1,32}$/u;
+
+/** Private staging names used by native pinned-lock publication before its no-replace rename. */
+export function isPinnedLockStagingName(name: string): boolean {
+	return PINNED_LOCK_STAGING_NAME.test(name);
+}
+
 function replacementReceiptPublisher(bytes: Uint8Array): ReplacementReceiptPublisher | undefined {
 	let record: Record<string, unknown> | undefined;
 	try {
@@ -1274,24 +1281,29 @@ export function reapScrubbedProtocolRemnantsSync(
 	let parentIdentity: ReaperParentIdentity | undefined;
 	for (const name of names) {
 		const terminalRemnant = SCRUBBED_REMNANT_PREFIXES.some(prefix => name.startsWith(prefix));
-		const replacementCandidate = !terminalRemnant && REPLACEMENT_STAGING_NAME.test(name);
-		const quarantineCandidate = !terminalRemnant && REAPER_QUARANTINE_NAME.test(name);
-		if (!terminalRemnant && !replacementCandidate && !quarantineCandidate) continue;
+		const pinnedStagingCandidate = !terminalRemnant && isPinnedLockStagingName(name);
+		const replacementCandidate = !terminalRemnant && !pinnedStagingCandidate && REPLACEMENT_STAGING_NAME.test(name);
+		const quarantineCandidate = !terminalRemnant && !pinnedStagingCandidate && REAPER_QUARANTINE_NAME.test(name);
+		if (!terminalRemnant && !pinnedStagingCandidate && !replacementCandidate && !quarantineCandidate) continue;
 		const alias = terminalRemnant
 			? undefined
-			: replacementCandidate
-				? stagingAliasesPublishedDestinationSync(directory, name)
-				: remnantReapAliasesPublishedDestinationSync(directory, name);
-		if (!terminalRemnant && !alias) continue;
+			: pinnedStagingCandidate
+				? undefined
+				: replacementCandidate
+					? stagingAliasesPublishedDestinationSync(directory, name)
+					: remnantReapAliasesPublishedDestinationSync(directory, name);
+		if (!terminalRemnant && !pinnedStagingCandidate && !alias) continue;
 		const pathname = path.join(directory, name);
 		try {
 			// The alias probe already stat'ed the staging entry; reuse that exact
 			// observation rather than re-stating the pathname, which would only add
 			// another window. Identity is enforced at removal by the native
 			// primitive, not by how many times the name is looked up.
-			const named = terminalRemnant ? fs.lstatSync(pathname, { bigint: true }) : alias?.staging;
+			const named =
+				terminalRemnant || pinnedStagingCandidate ? fs.lstatSync(pathname, { bigint: true }) : alias?.staging;
 			if (!named || !isRegularReaperFile(named)) continue;
 			if (terminalRemnant && (named.nlink !== 1n || named.size !== 0n)) continue;
+			if (pinnedStagingCandidate && named.nlink !== 1n) continue;
 			if (named.mtimeMs > cutoff) continue;
 			const bound = protectedSlots.get(name);
 			if (
@@ -1310,7 +1322,13 @@ export function reapScrubbedProtocolRemnantsSync(
 				}
 				parentIdentity = { dev: parent.dev, ino: parent.ino };
 			}
-			const removed = exactReaperUnlinkSync(pathname, named, sha256, !terminalRemnant, parentIdentity);
+			const removed = exactReaperUnlinkSync(
+				pathname,
+				named,
+				sha256,
+				!terminalRemnant && !pinnedStagingCandidate,
+				parentIdentity,
+			);
 			if (removed.ok) reaped += 1;
 			else {
 				let parentKindMismatch = false;
@@ -1363,23 +1381,28 @@ export async function reapScrubbedProtocolRemnants(
 	let parentIdentity: ReaperParentIdentity | undefined;
 	for (const name of names) {
 		const terminalRemnant = SCRUBBED_REMNANT_PREFIXES.some(prefix => name.startsWith(prefix));
-		const replacementCandidate = !terminalRemnant && REPLACEMENT_STAGING_NAME.test(name);
-		const quarantineCandidate = !terminalRemnant && REAPER_QUARANTINE_NAME.test(name);
-		if (!terminalRemnant && !replacementCandidate && !quarantineCandidate) continue;
+		const pinnedStagingCandidate = !terminalRemnant && isPinnedLockStagingName(name);
+		const replacementCandidate = !terminalRemnant && !pinnedStagingCandidate && REPLACEMENT_STAGING_NAME.test(name);
+		const quarantineCandidate = !terminalRemnant && !pinnedStagingCandidate && REAPER_QUARANTINE_NAME.test(name);
+		if (!terminalRemnant && !pinnedStagingCandidate && !replacementCandidate && !quarantineCandidate) continue;
 		if (++scanned % SCRUBBED_REMNANT_REAP_BATCH_SIZE === 0) await Bun.sleep(0);
 		const alias = terminalRemnant
 			? undefined
-			: replacementCandidate
-				? await stagingAliasesPublishedDestination(directory, name)
-				: await remnantReapAliasesPublishedDestination(directory, name);
-		if (!terminalRemnant && !alias) continue;
+			: pinnedStagingCandidate
+				? undefined
+				: replacementCandidate
+					? await stagingAliasesPublishedDestination(directory, name)
+					: await remnantReapAliasesPublishedDestination(directory, name);
+		if (!terminalRemnant && !pinnedStagingCandidate && !alias) continue;
 		const pathname = path.join(directory, name);
 		try {
 			// Same reuse as the sync twin: one probe observation, one identity-bound
 			// removal.
-			const named = terminalRemnant ? await fsp.lstat(pathname, { bigint: true }) : alias?.staging;
+			const named =
+				terminalRemnant || pinnedStagingCandidate ? await fsp.lstat(pathname, { bigint: true }) : alias?.staging;
 			if (!named || !isRegularReaperFile(named)) continue;
 			if (terminalRemnant && (named.nlink !== 1n || named.size !== 0n)) continue;
+			if (pinnedStagingCandidate && named.nlink !== 1n) continue;
 			if (named.mtimeMs > cutoff) continue;
 			const bound = protectedSlots.get(name);
 			if (
@@ -1403,7 +1426,13 @@ export async function reapScrubbedProtocolRemnants(
 				}
 				parentIdentity = { dev: parentDev, ino: parentIno };
 			}
-			const removed = await exactReaperUnlinkSync(pathname, named, sha256, !terminalRemnant, parentIdentity);
+			const removed = await exactReaperUnlinkSync(
+				pathname,
+				named,
+				sha256,
+				!terminalRemnant && !pinnedStagingCandidate,
+				parentIdentity,
+			);
 			if (removed.ok) reaped += 1;
 			else {
 				let parentKindMismatch = false;
