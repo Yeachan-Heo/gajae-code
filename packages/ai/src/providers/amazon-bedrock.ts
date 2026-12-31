@@ -15,6 +15,7 @@ import type { Effort } from "../model-thinking";
 import {
 	hasAnthropicModelSamplingRestrictions,
 	mapEffortToAnthropicAdaptiveEffort,
+	modelUsesSampledVideoFrames,
 	requireSupportedEffort,
 	requiresAnthropicThinkingDisableWhenOff,
 	supportsAnthropicAdaptiveThinkingDisplay as supportsAdaptiveThinkingDisplay,
@@ -801,7 +802,10 @@ function convertMessages(
 ): WireMessage[] {
 	const result: WireMessage[] = [];
 	const supportsImages = model.input.includes("image");
-	const transformedMessages = transformMessages(context.messages, model, normalizeToolCallId);
+	const transformedMessages = transformMessages(context.messages, model, normalizeToolCallId, {
+		sampledVideoFrames:
+			modelUsesSampledVideoFrames(model) && context.tools?.some(tool => tool.name === "video_read") === true,
+	});
 
 	for (let i = 0; i < transformedMessages.length; i++) {
 		const m = transformedMessages[i];

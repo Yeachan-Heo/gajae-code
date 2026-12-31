@@ -31,6 +31,7 @@ import {
 	getSupportedEfforts,
 	isGroqCompoundReasoningUnsupported,
 	modelSupportsReasoningControl,
+	modelUsesSampledVideoFrames,
 	requireSupportedEffort,
 	type StandardEffort,
 } from "../model-thinking";
@@ -2898,7 +2899,10 @@ export function convertMessages(
 		if (model.provider === "openai") return id.length > 40 ? id.slice(0, 40) : id;
 		return id;
 	};
-	const transformedMessages = transformMessages(context.messages, model, id => normalizeToolCallId(id));
+	const transformedMessages = transformMessages(context.messages, model, id => normalizeToolCallId(id), {
+		sampledVideoFrames:
+			modelUsesSampledVideoFrames(model) && context.tools?.some(tool => tool.name === "video_read") === true,
+	});
 
 	type ToolCallReplaySlot = { kind: "mapped"; toolCallId: string } | { kind: "dropped" };
 	const remappedToolCallIds = new Map<string, ToolCallReplaySlot[]>();

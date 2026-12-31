@@ -12,6 +12,7 @@ import type {
 	ResponseInput,
 } from "openai/resources/responses/responses";
 import { isProviderSafetyStopAdapterInvocation } from "../adapter-internals/provider-safety-stop";
+import { modelSupportsAudioInput, modelUsesSampledVideoFrames } from "../model-thinking";
 import { getEnvApiKey } from "../stream";
 import type {
 	AssistantMessage,
@@ -435,7 +436,12 @@ function convertMessages(
 	resolvedBaseUrl?: string,
 ): ResponseInput {
 	const messages: ResponseInput = [];
-	const transformedMessages = transformMessages(context.messages, model, normalizeResponsesToolCallIdForTransform);
+	const audioInput = modelSupportsAudioInput(model, resolvedBaseUrl);
+	const transformedMessages = transformMessages(context.messages, model, normalizeResponsesToolCallIdForTransform, {
+		sampledVideoFrames:
+			modelUsesSampledVideoFrames(model) && context.tools?.some(tool => tool.name === "video_read") === true,
+		audioInput,
+	});
 	const knownCallIds = new Set<string>();
 
 	const systemPrompts = normalizeSystemPrompts(context.systemPrompt);
@@ -454,7 +460,17 @@ function convertMessages(
 	let pendingToolResults: ToolResultMessage[] = [];
 	const flushPendingToolResults = (): void => {
 		if (pendingToolResults.length === 0) return;
-		appendResponsesToolResultMessages(messages, pendingToolResults, model, strictResponsesPairing, knownCallIds);
+		appendResponsesToolResultMessages(
+			messages,
+			pendingToolResults,
+			model,
+			strictResponsesPairing,
+			knownCallIds,
+			undefined,
+			{
+				audioInput,
+			},
+		);
 		pendingToolResults = [];
 	};
 	for (const msg of transformedMessages) {
@@ -484,13 +500,11 @@ function convertMessages(
 }
 
 function convertTools(tools: Tool[]): OpenAITool[] {
-	return tools
-		.filter(tool => tool.name !== "video_read")
-		.map(tool => ({
-			type: "function",
-			name: tool.name,
-			description: tool.description || "",
-			parameters: sanitizeSchemaForOpenAIResponses(flattenToolRootCombinators(toolWireSchema(tool))),
-			strict: false,
-		}));
+	return tools.map(tool => ({
+		type: "function",
+		name: tool.name,
+		description: tool.description || "",
+		parameters: sanitizeSchemaForOpenAIResponses(flattenToolRootCombinators(toolWireSchema(tool))),
+		strict: false,
+	}));
 }

@@ -1103,6 +1103,14 @@ function preferDiscoveryLimit(discoveryLimit: number, fallbackLimit: number): nu
 	return discoveryLimit;
 }
 
+// First-party providers whose long-context tiers are re-derived by generated model policies.
+const GENERATED_LONG_CONTEXT_PRICING_PROVIDERS: ReadonlySet<string> = new Set([
+	"anthropic",
+	"amazon-bedrock",
+	"openai",
+	"openai-codex",
+]);
+
 function normalizeModelList<TApi extends Api>(value: unknown): Model<TApi>[] {
 	if (!Array.isArray(value)) {
 		return [];
@@ -1111,8 +1119,12 @@ function normalizeModelList<TApi extends Api>(value: unknown): Model<TApi>[] {
 	for (const item of value) {
 		if (isModelLike(item) && !isRetiredModel(item)) {
 			const model = enrichModelThinking(item as Model<TApi>);
-			// Generated policies re-derive tiers; OpenRouter's tier comes from its own discovery payload.
-			if (model.provider !== "openrouter") model.longContextPricing = undefined;
+			// Generated policies re-derive tiers for first-party providers; OpenRouter and
+			// AI API tiers come from their discovery payloads and stay on the row.
+			if (GENERATED_LONG_CONTEXT_PRICING_PROVIDERS.has(model.provider)) {
+				model.longContextPricing = undefined;
+				model.longContextPricingTiers = undefined;
+			}
 			models.push({ ...model, name: sanitizeModelDisplayName(model.name, model.id) });
 		}
 	}
