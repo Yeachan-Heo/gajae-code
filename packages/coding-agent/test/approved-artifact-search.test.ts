@@ -387,6 +387,59 @@ describe("ApprovedArtifactSearch", () => {
 		expect(snippet).not.toMatch(/a {2}b|a\tb/);
 	});
 
+	it("redacts boundary matches repeatedly when one replacement enables another", async () => {
+		const entries: SecretEntry[] = [
+			{ type: "regex", content: "^LEAK" },
+			{ type: "regex", content: "\\bTOKEN-[0-9]{4}\\b" },
+		];
+		const body = `xLEAKTOKEN-1234 ${"z".repeat(112)} needle omega`;
+		const scope = createScope(
+			"session-a",
+			(_, id) => (id === "17" ? record("17", body) : null),
+			() => true,
+			entries,
+		);
+		await admit(scope, "17");
+		const hits = scope.search("needle").hits;
+		expect(hits).toHaveLength(1);
+		expect(hits[0]!.snippet).toContain("needle");
+		expect(hits[0]!.snippet).not.toMatch(/LEAK|TOKEN-1234/);
+	});
+
+	it("redacts chained body matches to a fixed point before indexing", async () => {
+		const entries: SecretEntry[] = [
+			{ type: "regex", content: "LEAK x" },
+			{ type: "regex", content: "\\bTOKEN-[0-9]{4}\\b" },
+		];
+		const scope = createScope(
+			"session-a",
+			(_, id) => (id === "18" ? record("18", "LEAK\nxTOKEN-1234 needle") : null),
+			() => true,
+			entries,
+		);
+		await admit(scope, "18");
+		expect(scope.search("TOKEN").hits).toEqual([]);
+		const hits = scope.search("needle").hits;
+		expect(hits).toHaveLength(1);
+		expect(hits[0]!.snippet).toContain("needle");
+		expect(hits[0]!.snippet).not.toMatch(/TOKEN-1234/);
+	});
+
+	it("drops a document when redaction cannot remove a marker-matching secret", async () => {
+		const entries: SecretEntry[] = [
+			{ type: "plain", content: "secret" },
+			{ type: "regex", content: "\\[REDACTED\\]" },
+		];
+		const scope = createScope(
+			"session-a",
+			(_, id) => (id === "19" ? record("19", "alpha secret needle") : null),
+			() => true,
+			entries,
+		);
+		await admit(scope, "19");
+		expect(scope.search("needle").hits).toEqual([]);
+	});
+
 	it("withholds full-text hits from another generation or a null record", async () => {
 		const store = new Map<string, ArtifactCommittedRecord | null>([["1", record("1", "alpha", "g1", "d1")]]);
 		const scope = createScope("session-a", (_sessionId, id) => store.get(id) ?? null);

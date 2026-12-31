@@ -9,6 +9,7 @@ export interface LinePreservingSecretRedactor {
 	hasSecrets(): boolean;
 	/** Whether any configured regex entry can match text that line-oriented caps split. */
 	hasRegex(): boolean;
+	hasMatch(text: string): boolean;
 	redact(text: string): string;
 }
 
@@ -88,27 +89,34 @@ export function createLinePreservingSecretRedactor(entries: readonly SecretEntry
 		.map(entry => compileSecretRegex(entry.content, entry.flags));
 	const hasSecrets = plain.length > 0 || regexes.length > 0;
 
+	const collectRanges = (text: string): ExcerptSecretRange[] => {
+		const ranges: ExcerptSecretRange[] = findExcerptSecretRanges(text, plain);
+		for (const regex of regexes) {
+			regex.lastIndex = 0;
+			for (;;) {
+				const match = regex.exec(text);
+				if (match === null) break;
+				if (match[0].length === 0) {
+					if (regex.lastIndex >= text.length) break;
+					regex.lastIndex++;
+					continue;
+				}
+				ranges.push({ start: match.index, end: match.index + match[0].length });
+			}
+		}
+		return ranges.length === 0 ? [] : mergeOverlappingRanges(ranges);
+	};
+
 	return {
 		hasSecrets: () => hasSecrets,
 		hasRegex: () => regexes.length > 0,
+		hasMatch(text: string): boolean {
+			return hasSecrets && text.length > 0 && collectRanges(text).length > 0;
+		},
 		redact(text: string): string {
 			if (!hasSecrets || text.length === 0) return text;
-			const ranges: ExcerptSecretRange[] = findExcerptSecretRanges(text, plain);
-			for (const regex of regexes) {
-				regex.lastIndex = 0;
-				for (;;) {
-					const match = regex.exec(text);
-					if (match === null) break;
-					if (match[0].length === 0) {
-						if (regex.lastIndex >= text.length) break;
-						regex.lastIndex++;
-						continue;
-					}
-					ranges.push({ start: match.index, end: match.index + match[0].length });
-				}
-			}
-			if (ranges.length === 0) return text;
-			const merged = mergeOverlappingRanges(ranges);
+			const merged = collectRanges(text);
+			if (merged.length === 0) return text;
 			let output = "";
 			let end = 0;
 			for (const range of merged) {
