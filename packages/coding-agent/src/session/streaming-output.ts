@@ -2932,6 +2932,32 @@ export class OutputSink {
 			);
 	}
 
+	/**
+	 * Release shared match-source registration and retained buffers when execution fails
+	 * before `dump()` (for example shell startup or run rejection). Idempotent; a sink
+	 * that already dumped may still be disposed from cleanup paths.
+	 */
+	dispose(): void {
+		this.#unregisterMatchSourceBudget();
+		if (this.#chunkTimer !== undefined) {
+			clearTimeout(this.#chunkTimer);
+			this.#chunkTimer = undefined;
+		}
+		this.#pendingChunks = [];
+		this.#pendingChunkChars = 0;
+		this.#coalesceBuf = "";
+		this.#matchSource?.clear();
+		this.#tail.clear();
+		this.#head = "";
+		this.#headBytes = 0;
+		this.#columnLine = "";
+		this.#columnLineContext = "";
+		this.#pendingFileWrites = undefined;
+		this.#pendingFileWriteBytes = 0;
+		this.#pendingArtifactContent = undefined;
+		this.#processedCapture = undefined;
+	}
+
 	async dump(notice?: string): Promise<OutputSummary> {
 		this.#flushCoalesced();
 		this.#flushPendingChunks();

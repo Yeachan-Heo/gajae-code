@@ -800,13 +800,16 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				...(await sink.dump("Command cancelled")),
 			};
 		}
+		sink.dispose();
 		throw error;
 	}
 	// Non-persistent invocations still need an owned native Shell so its lifetime
 	// can be ended explicitly. executeShell creates a native shell outside the
 	// persistent registry, leaving its cleanup untrackable by the host process.
-	const oneShotShell = !usePersistentShell
-		? await createShell(
+	let oneShotShell: Shell | undefined;
+	if (!usePersistentShell) {
+		try {
+			oneShotShell = await createShell(
 				{
 					sessionEnv: shellEnv,
 					snapshotPath: snapshotPath ?? undefined,
@@ -814,8 +817,12 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				},
 				undefined,
 				options?.signal,
-			)
-		: undefined;
+			);
+		} catch (error) {
+			sink.dispose();
+			throw error;
+		}
+	}
 	let activeShell = shellSession ?? oneShotShell;
 	if (options?.signal?.aborted) {
 		if (shellSession && shellSessions.get(sessionKey) === shellSession) shellSessions.delete(sessionKey);
@@ -1196,6 +1203,9 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		if (abortPromise) {
 			await Promise.race([abortPromise.catch(() => undefined), Bun.sleep(CANCEL_CLEANUP_WAIT_MS)]);
 		}
+		// Normal dump paths already unregister; dispose is idempotent and releases the
+		// sink on failure paths that never reached dump.
+		sink.dispose();
 	}
 }
 

@@ -181,7 +181,7 @@ describe("BashTool ACP terminal routing", () => {
 		expect(result.details?.meta?.truncation?.artifactTruncatedBytes).toBeUndefined();
 	});
 
-	it("filters client-terminal output and requests the whole stream for it", async () => {
+	it("filters client-terminal output and requests a bounded client capture for it", async () => {
 		const stubText = `error first\n${"middle\n".repeat(800)}error last\n`;
 		const saveArtifact = mock(async () => "acp-filtered");
 		const bridge: ClientBridge = {
@@ -199,13 +199,13 @@ describe("BashTool ACP terminal routing", () => {
 
 		const result = await tool.execute("call-filter", { command: "wide-output", output: { match: "^error" } });
 		const text = result.content.find(block => block.type === "text")?.text ?? "";
-		expect(createSpy.mock.calls[0]?.[0].outputByteLimit).toBeUndefined();
+		expect(createSpy.mock.calls[0]?.[0].outputByteLimit).toBe(DEFAULT_ARTIFACT_MAX_BYTES);
 		expect(text).toStartWith("error first\nerror last\n[output filter: 2 matching lines]");
 		expect(text).toContain("artifact://acp-filtered");
 		expect(saveArtifact).toHaveBeenCalledWith(stubText, "bash-original");
 
 		await tool.execute("call-budget", { command: "wide-output", output: { kib: 4 } });
-		expect(createSpy.mock.calls[1]?.[0].outputByteLimit).toBeUndefined();
+		expect(createSpy.mock.calls[1]?.[0].outputByteLimit).toBe(DEFAULT_ARTIFACT_MAX_BYTES);
 		expect(saveArtifact).toHaveBeenCalledTimes(2);
 	});
 
@@ -223,15 +223,19 @@ describe("BashTool ACP terminal routing", () => {
 			createTerminal: async () => handle,
 		};
 		const createSpy = spyOn(bridge, "createTerminal");
+		const saveArtifact = mock(async () => "must-not-save-partial");
 
-		const result = await new BashTool(makeSession(bridge)).execute("call-filter-truncated", {
+		const result = await new BashTool(makeSession(bridge, { saveArtifact })).execute("call-filter-truncated", {
 			command: "wide-output",
 			output: { match: "^error" },
 		});
 		const text = result.content.find(block => block.type === "text")?.text ?? "";
 
-		expect(createSpy.mock.calls[0]?.[0].outputByteLimit).toBeUndefined();
+		expect(createSpy.mock.calls[0]?.[0].outputByteLimit).toBe(DEFAULT_ARTIFACT_MAX_BYTES);
+		expect(text).toContain("in the last");
 		expect(text).toContain("(output truncated)");
+		expect(saveArtifact).not.toHaveBeenCalled();
+		expect(result.details?.meta?.truncation?.artifactId).toBeUndefined();
 		expect(result.details?.meta?.truncation?.rangeBase).toBe("rendered");
 		expect(result.details?.meta?.truncation?.shownRange).toBeUndefined();
 	});

@@ -186,6 +186,9 @@ const COORDINATOR_ONLY_BASH_ENV = [
 ] as const;
 const DEFAULT_AUTO_BACKGROUND_THRESHOLD_MS = 60_000;
 const ACP_RELEASE_TIMEOUT_MS = 1_000;
+// Output views need a bounded client capture. Keep the ACP retention cap equal to GJC's
+// match-search window and artifact hard cap instead of requesting an unbounded snapshot.
+const ACP_OUTPUT_VIEW_BYTE_LIMIT = DEFAULT_ARTIFACT_MAX_BYTES;
 const READ_ONLY_BASH_ENV: Record<string, string> = {
 	GREP_OPTIONS: "",
 	GREP_COLOR: "",
@@ -429,16 +432,20 @@ async function boundClientTerminalOutput(
 		sourceTruncated: alreadyTruncated,
 		matchSourceBudget,
 	});
-	sink.push(output);
-	const bounded = await sink.dump();
-	return {
-		summary: {
-			...bounded,
-			truncated: alreadyTruncated || bounded.truncated,
-		},
-		locallyTruncated: bounded.truncated,
-		processedOutput: captureProcessedOutput ? sink.peekProcessedOutput() : undefined,
-	};
+	try {
+		sink.push(output);
+		const bounded = await sink.dump();
+		return {
+			summary: {
+				...bounded,
+				truncated: alreadyTruncated || bounded.truncated,
+			},
+			locallyTruncated: bounded.truncated,
+			processedOutput: captureProcessedOutput ? sink.peekProcessedOutput() : undefined,
+		};
+	} finally {
+		sink.dispose();
+	}
 }
 
 interface PreparedClientTerminalOutput {
@@ -2521,8 +2528,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					env: resolvedEnv
 						? Object.entries(resolvedEnv).map(([name, value]) => ({ name, value: value as string }))
 						: undefined,
-					// A view needs the whole stream, to select from it and to save what it omits.
-					outputByteLimit: outputView || clientHeadBytes > 0 ? undefined : clientTailBytes,
+					// A view selects from a finite client capture; source truncation is reported
+					// by the view and artifact paths rather than requesting an unbounded stream.
+					outputByteLimit: outputView
+						? ACP_OUTPUT_VIEW_BYTE_LIMIT
+						: clientHeadBytes > 0
+							? undefined
+							: clientTailBytes,
 				}),
 			);
 			const timeout = Promise.withResolvers<{ kind: "timeout" }>();

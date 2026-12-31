@@ -206,7 +206,7 @@ When the connected client owns terminal execution, GJC requests the same bounded
 
 - the default request retains the last 1 KiB; ACP truncates from the beginning at a UTF-8 character boundary,
 - `tools.bashOutputTailBytes` sets that requested tail limit,
-- an `output` option omits the client-side byte limit so GJC can receive the full returned stream for selection and complete artifact capture; if the client still reports `truncated: true`, the partial capture is disclosed as `(output truncated)` and is not saved as a complete artifact,
+- an `output` option requests at most 10 MiB (`DEFAULT_ARTIFACT_MAX_BYTES`, matching GJC's match-search window and artifact hard cap) instead of an unbounded stream; if the command exceeds that cap the client truncates from the beginning and GJC reports source truncation in the view (the match scope names the retained window and the result adds `(output truncated)`) and does not save the partial capture as a complete artifact,
 - a non-zero `tools.bashOutputHeadBytes` value omits the client-side byte limit so GJC can receive the complete returned stream, apply local head+tail middle elision, and save the full returned output when artifact storage is available,
 - if the client itself reports `truncated: true`, the returned bytes are already incomplete and GJC does not label an artifact made from that partial value as the full capture,
 - poll updates and timeout output use the same local retention policy; a complete oversized timeout capture is saved before the bounded error is surfaced when artifact storage is available.

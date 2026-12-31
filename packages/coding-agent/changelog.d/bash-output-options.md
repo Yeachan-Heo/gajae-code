@@ -4,4 +4,5 @@
 
 ### Changed
 
+- ACP client-terminal output-view calls request a finite 10 MiB retention cap and report source truncation in the view and artifact semantics instead of asking the client for an unbounded stream.
 - The system prompt and `bash` tool description now tell the model to size its first `read` or `bash` call instead of re-reading truncated output, and the `bash` description shows the configured output budget.

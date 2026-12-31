@@ -375,6 +375,21 @@ describe("OutputSink view", () => {
 		expect(c.output).not.toContain("EARLY");
 	});
 
+	it("releases a match-source budget participant on dispose without dump", async () => {
+		const budget = new MatchSourceBudget(8 * 1024);
+		const content = (label: string) => `EARLY\n${label}:${"x".repeat(9000)}\nEND\n`;
+		const failed = new OutputSink({ view: { match: "EARLY|END", maxBytes: 1024 }, matchSourceBudget: budget });
+		failed.push(content("failed"));
+		failed.dispose();
+		failed.dispose();
+
+		const next = new OutputSink({ view: { match: "EARLY|END", maxBytes: 1024 }, matchSourceBudget: budget });
+		next.push(content("next"));
+		const summary = await next.dump();
+		expect(summary.output).toContain("1 matching line in the last 8.0KB of output");
+		expect(summary.output).not.toContain("EARLY");
+	});
+
 	it("redacts before a lines-only view selects the last line of a multiline plain secret", async () => {
 		const secret = "first-private-line\nsecond-private-line";
 		const output = await runWithOutputRedaction(
