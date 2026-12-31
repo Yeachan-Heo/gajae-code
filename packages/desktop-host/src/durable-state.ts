@@ -2,6 +2,12 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 
+export class StatePublishedError extends Error {
+	constructor(cause: unknown) {
+		super("State published but directory sync failed; crash durability is unknown", { cause });
+	}
+}
+
 /** Sync the new bytes before publication and the renamed entry before acknowledging the write. */
 export async function writeDesktopState(
 	directory: string,
@@ -24,10 +30,15 @@ export async function writeDesktopState(
 	}
 	// Bun/Node cannot sync directory entries on Windows. The file itself was still synced.
 	if (process.platform === "win32") return;
-	const parent = await fs.open(directory, "r");
 	try {
-		await parent.sync();
-	} finally {
-		await parent.close();
+		const parent = await fs.open(directory, "r");
+		try {
+			await parent.sync();
+		} finally {
+			await parent.close();
+		}
+	} catch (error) {
+		if (name === "catalog") throw new StatePublishedError(error);
+		throw error;
 	}
 }

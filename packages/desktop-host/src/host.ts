@@ -91,7 +91,7 @@ import { type PreparedDesktopAttachmentInput, prepareDesktopAttachmentInput } fr
 import { createDesktopBtwController, type DesktopBtwController } from "./btw-controls";
 import { DesktopComposerCompletion, readDesktopCompletionInput } from "./composer-completion";
 import { DeliveryJournal } from "./delivery-journal";
-import { writeDesktopState } from "./durable-state";
+import { StatePublishedError, writeDesktopState } from "./durable-state";
 import { prepareDesktopEnvironment, resolveDesktopDataDir } from "./environment-policy";
 import {
 	createDesktopGatePresenter,
@@ -476,9 +476,29 @@ interface PendingBranch {
 	sessionId: string;
 }
 
+interface SavedProject extends DesktopProject {
+	directoryIdentity?: string;
+}
+
+async function projectIdentity(directory: string): Promise<string> {
+	const stat = await fs.lstat(directory, { bigint: true });
+	if (!stat.isDirectory() || stat.ino === 0n || (await fs.realpath(directory)) !== directory)
+		throw new Error("Project directory unavailable or changed");
+	return `${stat.dev}:${stat.ino}`;
+}
+
+async function verifyProject(project: SavedProject): Promise<void> {
+	if (!project.directoryIdentity || project.directoryIdentity !== (await projectIdentity(project.path)))
+		throw new Error("Project directory unavailable or changed");
+}
+
+function publicProject({ directoryIdentity: _, ...project }: SavedProject): DesktopProject {
+	return project;
+}
+
 interface Catalog {
 	version: 1;
-	projects: DesktopProject[];
+	projects: SavedProject[];
 	sessions: SavedSession[];
 	/**
 	 * SDK transcript identities whose rows this app removed while their transcript may remain: a
@@ -1144,7 +1164,7 @@ export class DesktopHost {
 			const catalog = record(value);
 			if (catalog?.version !== 1 || !Array.isArray(catalog.projects) || !Array.isArray(catalog.sessions))
 				throw new Error("Invalid desktop catalog");
-			const projects = catalog.projects.map(value => {
+			const projects: SavedProject[] = catalog.projects.map(value => {
 				const item = record(value);
 				if (!item) throw new Error("Invalid desktop project");
 				if (item.closed !== undefined && typeof item.closed !== "boolean")
@@ -1153,6 +1173,8 @@ export class DesktopHost {
 					id: identifier(item, "id"),
 					name: requiredString(item, "name", 200),
 					path: requiredString(item, "path"),
+					directoryIdentity:
+						item.directoryIdentity === undefined ? undefined : requiredString(item, "directoryIdentity", 128),
 					...(item.closed === true ? { closed: true } : {}),
 				};
 			});
@@ -1307,6 +1329,15 @@ export class DesktopHost {
 				...(parsedPendingDeletes?.length ? { pendingDeletes: parsedPendingDeletes } : {}),
 			};
 		}
+		// Older catalogs did not store a directory identity. Pin the first available
+		// canonical directory before any SDK consumer can use it; never replace a pin.
+		let pinned = false;
+		for (const project of this.#catalog.projects) {
+			if (project.directoryIdentity) continue;
+			project.directoryIdentity = await projectIdentity(project.path).catch(() => undefined);
+			if (project.directoryIdentity) pinned = true;
+		}
+		if (pinned) await this.#save();
 		await this.#replayPendingDeletions();
 		await this.#recoverBranches();
 		this.#control = await createEmbeddedAgentSession({
@@ -2181,7 +2212,7 @@ export class DesktopHost {
 		const compactBudget = Math.floor(500_000 / Math.max(1, this.#catalog.sessions.length));
 		const snapshot: DesktopSnapshot = {
 			protocolVersion: PROTOCOL_VERSION,
-			projects: this.#catalog.projects.filter(project => !project.closed).map(project => ({ ...project })),
+			projects: this.#catalog.projects.filter(project => !project.closed).map(publicProject),
 			sessions: this.#catalog.sessions
 				.filter(
 					session =>
@@ -2260,6 +2291,9 @@ export class DesktopHost {
 		return metadata;
 	}
 	async #open(metadata: SavedSession, intent?: "reconnect"): Promise<LiveSession> {
+		const project = this.#catalog.projects.find(row => row.id === metadata.projectId);
+		if (!project) throw new Error("Project directory unavailable");
+		await verifyProject(project);
 		// Every conversation in the shared store, whichever surface created it, opens the way the
 		// terminal opens its own transcripts, with no exclusivity the terminal itself does not
 		// provide; listing one grants nothing. A row not placed in the store yet has nothing to open.
@@ -2430,6 +2464,7 @@ export class DesktopHost {
 		let outside = false;
 		let listedId: string | undefined;
 		try {
+			await verifyProject(project);
 			const { managed } = await listEmbeddedProjectSessions({
 				cwd: project.path,
 				agentDir: this.agentDir,
@@ -2727,6 +2762,13 @@ export class DesktopHost {
 		try {
 			await this.#save();
 		} catch (error) {
+			if (error instanceof StatePublishedError) {
+				// The visible catalog already authorizes replay. Keep subsequent snapshots consistent.
+				throw new Error(
+					"Deletion request recorded but durability is uncertain. Deletion may complete on restart.",
+					{ cause: error },
+				);
+			}
 			if (added) {
 				rollback.rollback = catalog => {
 					const pending = catalog.pendingDeletes;
@@ -2896,7 +2938,8 @@ export class DesktopHost {
 		branchPending = false,
 	): Promise<SessionCandidate> {
 		const project = this.#catalog.projects.find(item => item.id === metadata.projectId);
-		if (!project || !(await fs.stat(project.path)).isDirectory()) throw new Error("Project directory unavailable");
+		if (!project) throw new Error("Project directory unavailable");
+		await verifyProject(project);
 		const directory = await this.#sessionDirectory(project.path, metadata);
 		if (metadata.scope !== "managed") await fs.mkdir(directory, { recursive: true, mode: 0o700 });
 		const savedIdentity = this.#transcriptIdentity(metadata);
@@ -2916,6 +2959,7 @@ export class DesktopHost {
 			}
 		}
 		const remote = (await this.#remoteControlled(metadata)) ? this.#remoteControlFor(metadata.id) : undefined;
+		await verifyProject(project);
 		const result = await createEmbeddedAgentSession({
 			branchPending,
 			cwd: project.path,
@@ -2973,6 +3017,7 @@ export class DesktopHost {
 				},
 			});
 		try {
+			await verifyProject(project);
 			if (existingFile !== undefined && savedIdentity !== undefined && result.session.sessionId !== savedIdentity)
 				throw new Error("Saved session identity does not match transcript");
 			for (const [kind, warning] of [
@@ -3393,6 +3438,7 @@ export class DesktopHost {
 		};
 		try {
 			assertSource();
+			await verifyProject(project);
 			manager = await forkEmbeddedSession({
 				file: sourceFile,
 				expectedSourceSessionId,
@@ -5479,7 +5525,8 @@ export class DesktopHost {
 		if (method === "project.open") {
 			const resolved = await fs.realpath(requiredString(params, "path"));
 			if (!(await fs.stat(resolved)).isDirectory()) throw new Error("Project must be a directory");
-			return this.#withProject(resolved, () => this.#openProject(resolved));
+			const identity = await projectIdentity(resolved);
+			return this.#withProject(resolved, () => this.#openProject(resolved, identity));
 		}
 		if (method === "project.close") {
 			const projectId = identifier(params, "projectId");
@@ -6755,7 +6802,8 @@ export class DesktopHost {
 	 * owner check included. `placed` are rows an earlier build saved without a transcript path
 	 * that this listing can now give one.
 	 */
-	async #discoverProjectSessions(project: DesktopProject): Promise<Discovery> {
+	async #discoverProjectSessions(project: SavedProject): Promise<Discovery> {
+		await verifyProject(project);
 		// A listing can overlap a live prompt or star write. Never replace its newer state with
 		// a result captured before that write, or apply a result to a replacement transcript.
 		const before: Discovery["before"] = new Map();
@@ -6904,14 +6952,18 @@ export class DesktopHost {
 	}
 
 	/** Restores or refreshes a workspace under the same fence used by close. */
-	async #openProject(resolved: string): Promise<DesktopProject> {
+	async #openProject(resolved: string, identity: string): Promise<DesktopProject> {
 		const existing = this.#catalog.projects.find(item => item.path === resolved);
-		const project: DesktopProject = existing ?? {
+		if (existing?.directoryIdentity && existing.directoryIdentity !== identity)
+			throw new Error("Project directory unavailable or changed");
+		const project: SavedProject = existing ?? {
 			id: crypto.randomUUID(),
 			name: (path.basename(resolved) || resolved).slice(0, 200),
 			path: resolved,
 		};
+		project.directoryIdentity = identity;
 		const discovery = await this.#discoverProjectSessions(project);
+		await verifyProject(project);
 		const closed = project.closed;
 		delete project.closed;
 		if (!existing) this.#catalog.projects.push(project);
@@ -6925,7 +6977,7 @@ export class DesktopHost {
 			throw error;
 		}
 		this.#publishSnapshot();
-		return project;
+		return publicProject(project);
 	}
 
 	/** Records a removed row's transcript identity in the next catalog save; returns it if this added it. */
@@ -6951,6 +7003,7 @@ export class DesktopHost {
 					await this.#save();
 					continue;
 				}
+				await verifyProject(project);
 				const inventory = await listEmbeddedProjectSessions({
 					cwd: project.path,
 					agentDir: this.agentDir,
@@ -7109,6 +7162,7 @@ export class DesktopHost {
 		// Queued behind a close or reopen of the same path: refresh only what is still open.
 		if (this.#closed || project.closed || !this.#catalog.projects.includes(project)) return false;
 		const discovery = await this.#discoverProjectSessions(project);
+		await verifyProject(project);
 		if (this.#closed) return false;
 		const undo = this.#mergeDiscovered(project, discovery);
 		if (!undo) return discovery.unplacedChanged;

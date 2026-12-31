@@ -153,8 +153,12 @@ async function fixture(model?: Model) {
 		frames,
 		/** Waits for the workspace refresh a bootstrap started in the background. */
 		refreshed: () => host.workspacesRefreshed(),
-		restart: async () => {
-			await host.close();
+		restart: async (expectedCloseFailure?: string) => {
+			if (expectedCloseFailure)
+				await expect(host.close()).rejects.toMatchObject({
+					errors: [expect.objectContaining({ message: expect.stringContaining(expectedCloseFailure) })],
+				});
+			else await host.close();
 			await Promise.all(created.map(result => result.session.awaitDisposeCompletion()));
 			host = createHost();
 			await host.initialize();
@@ -199,6 +203,7 @@ interface SharedCatalog {
 		disconnected?: true;
 	}>;
 	released?: string[];
+	pendingDeletes?: Array<{ id: string }>;
 	pendingBranches?: Array<{
 		projectId: string;
 		scope: "desktop" | "managed";
@@ -1112,6 +1117,29 @@ test("Release syncs catalog bytes before rename and the directory before acknowl
 	expect(events.length).toBeGreaterThan(0);
 	for (let index = 0; index < events.length; index += expected.length)
 		expect(events.slice(index, index + expected.length)).toEqual(expected);
+});
+
+test.each(["directory", "symlink"])("a replaced project %s cannot reopen a saved workspace", async kind => {
+	const h = await controlledFixture();
+	const sessionId = h.session.id;
+	await h.call("prompt", { sessionId, text: "original" });
+	await h.call("session.release", { sessionId });
+	const original = `${h.projectDir}-original`;
+	await fs.rename(h.projectDir, original);
+	if (kind === "symlink") await fs.symlink(original, h.projectDir, "junction");
+	else await fs.mkdir(h.projectDir);
+	await h.restart();
+	const opened = h.created.length;
+	await expect(h.call("session.continue", { sessionId })).rejects.toThrow("Project directory unavailable or changed");
+	await expect(h.call("session.create", { projectId: h.project.id })).rejects.toThrow(
+		"Project directory unavailable or changed",
+	);
+	expect(h.created).toHaveLength(opened);
+	if (kind === "symlink") await fs.unlink(h.projectDir);
+	else await fs.rmdir(h.projectDir);
+	await fs.rename(original, h.projectDir);
+	const continued = await h.call<DesktopSession>("session.continue", { sessionId });
+	expect(continued.connection?.state).toBe("connected");
 });
 
 test("an explicit release waits for Continue here and stays released across a restart", async () => {
@@ -2514,6 +2542,35 @@ test("a connected deletion retry succeeds while its transcript is unchanged", as
 	expect(after.sessions.some(row => row.id === sessionId)).toBe(false);
 	expect(after.pendingDeletes ?? []).toEqual([]);
 });
+
+test.if(process.platform !== "win32")(
+	"a published deletion with failed directory sync warns about replay and stays pending",
+	async () => {
+		const h = await controlledFixture();
+		const sessionId = h.session.id;
+		await h.call("prompt", { sessionId, text: "preserve until replay" });
+		const file = h.sdk().sessionFile!;
+		await h.call("session.release", { sessionId });
+		const open = fs.open;
+		using observed = vi.spyOn(fs, "open").mockImplementation(async (name, flags, mode) => {
+			const handle = await open(name, flags, mode);
+			if (name === h.dataDir && (await readCatalog(h.dataDir)).pendingDeletes?.length) {
+				handle.sync = async () => {
+					throw new Error("directory sync failed");
+				};
+			}
+			return handle;
+		});
+		await expect(h.call("session.delete", { sessionId })).rejects.toThrow("Deletion may complete on restart");
+		observed.mockRestore();
+		expect(await Bun.file(file).exists()).toBe(true);
+		expect((await readCatalog(h.dataDir)).pendingDeletes?.[0]?.id).toBe(sessionId);
+		await expect(h.call("session.continue", { sessionId })).rejects.toThrow("pending deletion");
+		await h.restart("directory sync failed");
+		expect(await Bun.file(file).exists()).toBe(false);
+		expect((await readCatalog(h.dataDir)).pendingDeletes).toBeUndefined();
+	},
+);
 
 test("a duplicate connected delete preserves the in-flight pending deletion", async () => {
 	const h = await controlledFixture();
