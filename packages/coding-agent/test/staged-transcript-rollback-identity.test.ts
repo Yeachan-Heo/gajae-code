@@ -4,7 +4,12 @@ import { appendFile, mkdir, readdir, readFile, rename, stat, unlink, utimes, wri
 import { tmpdir } from "node:os";
 import path from "node:path";
 import * as native from "@gajae-code/natives";
-import { ManagedSessionDescendantStore } from "../src/session/internal/managed-session-storage";
+import { logger } from "@gajae-code/utils";
+import {
+	ManagedSessionDescendantStore,
+	ManagedSessionStorageTestHooks,
+	recoverStagedTranscriptRetirements,
+} from "../src/session/internal/managed-session-storage";
 import { SessionManager } from "../src/session/session-manager";
 import { trackTempDirs } from "./helpers/tracked-temp-dirs";
 
@@ -70,6 +75,140 @@ async function replaceWithCopy(final: string) {
 	await rename(`${final}.next`, final);
 	return bytes;
 }
+
+for (const managed of [false, true]) {
+	it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
+		`revisits both retirement parents on the next ${managed ? "managed" : "plain"} staged attempt`,
+		async () => {
+			const previous = ManagedSessionStorageTestHooks.forcePathBacked;
+			ManagedSessionStorageTestHooks.forcePathBacked = true;
+			try {
+				const { manager, store, final } = await candidate(managed);
+				const canonicalFinal = path.join(fs.realpathSync(path.dirname(final)), path.basename(final));
+				const staging = manager.getSessionFile();
+				if (!staging) throw new Error("Missing staging path");
+				using retire = spyOn(native, "retireTranscript");
+				await manager.commitStaged(deferred);
+				await manager.rollbackCommittedStaged();
+				const withdrawn = retire.mock.calls.find(([file]) => file === canonicalFinal);
+				if (!withdrawn) throw new Error("Missing journaled withdrawal");
+				const journal = withdrawn[2];
+				if (store)
+					expect(journal).toBe(path.join(fs.realpathSync(store.profileAgentDir), "transcript-retirements"));
+				const peer = path.join(path.dirname(staging), `.gjc-remove-${process.pid}-${crypto.randomUUID()}`);
+				await mkdir(peer, { mode: 0o700 });
+				await writeFile(path.join(peer, "payload"), "unissued", { mode: 0o600 });
+				const parent = await stat(path.dirname(staging), { bigint: true });
+				const partial = path.join(journal, `retire-v1-${parent.dev}-${parent.ino}-${path.basename(peer)}`);
+				await writeFile(partial, "torn", { mode: 0o600, flag: "wx" });
+				using replay = spyOn(native, "recoverTranscriptRetirements");
+				const next = store
+					? await SessionManager.openStagedNestedManaged(
+							canonicalFinal,
+							SessionManager.nestedManagedDestination(store, store.dir),
+							store,
+						)
+					: await SessionManager.openStaged(canonicalFinal);
+				const second = next.getSessionFile();
+				expect(second).not.toBe(staging);
+				expect(replay).toHaveBeenCalledWith(path.dirname(canonicalFinal), journal);
+				expect(replay).toHaveBeenCalledWith(path.dirname(staging), journal);
+				await next.discardStaged();
+				expect(retire.mock.calls.some(([file, , dir]) => file === second && dir === journal)).toBe(true);
+				expect(await readFile(path.join(peer, "payload"), "utf8")).toBe("unissued");
+				expect(await readFile(partial, "utf8")).toBe("torn");
+				await unlink(partial);
+			} finally {
+				ManagedSessionStorageTestHooks.forcePathBacked = previous;
+			}
+		},
+	);
+}
+
+it.skipIf(process.platform !== "linux")(
+	"does not require the path retirement journal for retained sessions",
+	async () => {
+		const { manager, store, final } = await candidate(true);
+		if (!store) throw new Error("Missing retained store");
+		const collision = path.join(store.profileAgentDir, "transcript-retirements");
+		await writeFile(collision, "reserved", { flag: "wx", mode: 0o600 });
+		await manager.discardStaged();
+		using warn = spyOn(logger, "warn").mockImplementation(() => {});
+		const next = await SessionManager.openStagedNestedManaged(
+			final,
+			SessionManager.nestedManagedDestination(store, store.dir),
+			store,
+		);
+		await next.discardStaged();
+		expect(await readFile(collision, "utf8")).toBe("reserved");
+		expect(
+			warn.mock.calls.some(
+				([message, meta]) =>
+					message === "Cannot inspect staged transcript retirements" &&
+					(meta as { code?: string } | undefined)?.code === "unsafe_transcript_journal",
+			),
+		).toBe(true);
+	},
+);
+
+it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
+	"skips an absent retirement parent but reports other parent lookup failures",
+	async () => {
+		const root = await temp.mkdtemp(path.join(tmpdir(), "gjc-retirement-parent-"));
+		const profile = path.join(root, "profile");
+		const journal = path.join(profile, "transcript-retirements");
+		await mkdir(profile, { mode: 0o700 });
+		await mkdir(journal, { mode: 0o700 });
+		using warn = spyOn(logger, "warn").mockImplementation(() => {});
+		using replay = spyOn(native, "recoverTranscriptRetirements");
+		recoverStagedTranscriptRetirements(profile, path.join(root, "missing-parent"));
+		expect(replay).not.toHaveBeenCalled();
+		expect(warn).not.toHaveBeenCalled();
+		const blocker = path.join(root, "blocker");
+		await writeFile(blocker, "file", { mode: 0o600 });
+		recoverStagedTranscriptRetirements(profile, path.join(blocker, "child"));
+		expect(replay).not.toHaveBeenCalled();
+		expect(warn).toHaveBeenCalledWith("Cannot inspect staged transcript retirement parent", { code: "ENOTDIR" });
+	},
+);
+
+it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
+	"does not warn when a fresh nested session has no final parent directory yet",
+	async () => {
+		const previous = ManagedSessionStorageTestHooks.forcePathBacked;
+		ManagedSessionStorageTestHooks.forcePathBacked = true;
+		try {
+			const root = await temp.mkdtemp(path.join(tmpdir(), "gjc-staged-fresh-"));
+			const cwd = path.join(root, "cwd");
+			const agentDir = path.join(root, "agent");
+			await mkdir(cwd);
+			await mkdir(agentDir);
+			const parent = SessionManager.create(cwd, SessionManager.managedDestination(cwd, agentDir));
+			parents.push(parent);
+			await parent.flush();
+			const artifacts = parent.getArtifactManager();
+			await artifacts?.save("parent sibling", "sibling");
+			const store = artifacts?.getManagedStore();
+			if (!store) throw new Error("Missing managed parent");
+			const journal = path.join(store.profileAgentDir, "transcript-retirements");
+			await mkdir(journal, { mode: 0o700 });
+			const directory = path.join(store.dir, "fresh-child");
+			const final = path.join(directory, "candidate.jsonl");
+			using warn = spyOn(logger, "warn").mockImplementation(() => {});
+			const manager = await SessionManager.openStagedNestedManaged(
+				final,
+				SessionManager.nestedManagedDestination(store, directory),
+				store,
+			);
+			expect(
+				warn.mock.calls.filter(([message]) => message === "Staged transcript retirement remains pending"),
+			).toEqual([]);
+			await manager.discardStaged();
+		} finally {
+			ManagedSessionStorageTestHooks.forcePathBacked = previous;
+		}
+	},
+);
 
 it("rejects a header changed immediately after no-replace publication", async () => {
 	const root = await temp.mkdtemp(path.join(tmpdir(), "gjc-header-receipt-"));
@@ -270,13 +409,13 @@ it("revokes managed writes and artifact access before withdrawal can re-enter", 
 	await manager.commitStaged(deferred);
 	const remove = store.removeExpected.bind(store);
 	let observed = false;
-	using _hook = spyOn(store, "removeExpected").mockImplementation((relative, expected) => {
+	using _hook = spyOn(store, "removeExpected").mockImplementation((relative, expected, kind) => {
 		if (relative === path.basename(final)) {
 			observed = true;
 			expect(manager.getArtifactManager()).toBeNull();
 			expect(() => manager.appendSessionInit(metadata)).toThrow("staged_session_write_refused");
 		}
-		remove(relative, expected);
+		remove(relative, expected, kind);
 	});
 	await manager.rollbackCommittedStaged();
 	expect(observed).toBe(true);
