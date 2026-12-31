@@ -1660,16 +1660,14 @@ describe("worktree isolation helpers", () => {
 
 		expect(error).toBeInstanceOf(NestedPatchApplyError);
 		const failure = error as NestedPatchApplyError;
-		expect(reverseCalls).toEqual([nestedDirs[1], nestedDirs[0]]);
+		expect(reverseCalls).toEqual([nestedDirs[0]]);
 		expect(failure.appliedRepos).toEqual(["nested-a", "nested-b"]);
-		expect(failure.rollbackFailures).toEqual(rollbackMode === "reverse_fails" ? ["nested-b"] : []);
-		expect(failure.message).toContain(
-			rollbackMode === "reverse_fails" ? "rollback failed for: nested-b" : "earlier nested patches were rolled back",
-		);
+		expect(failure.rollbackFailures).toEqual(["nested-b"]);
+		expect(failure.rollbackUnverified).toEqual(["nested-b"]);
+		expect(failure.message).toContain("rollback unverified for: nested-b");
+		expect(failure.message).not.toContain("earlier nested patches were rolled back");
 		expect(await fs.readFile(path.join(nestedDirs[0]!, "value.txt"), "utf8")).toBe("base-0\n");
-		expect(await fs.readFile(path.join(nestedDirs[1]!, "value.txt"), "utf8")).toBe(
-			rollbackMode === "reverse_fails" ? "partial\n" : "base-1\n",
-		);
+		expect(await fs.readFile(path.join(nestedDirs[1]!, "value.txt"), "utf8")).toBe("partial\n");
 	});
 
 	it("race proof: preserves a concurrent exact postimage when a nested forward apply rejects", async () => {
@@ -1717,6 +1715,93 @@ describe("worktree isolation helpers", () => {
 		expect(await fs.readFile(path.join(nested, "value.txt"), "utf8")).toBe("task\n");
 		expect(await fs.readFile(path.join(nested, "other.txt"), "utf8")).toBe("concurrent\n");
 		expect(await fs.readFile(path.join(nested, "extra.txt"), "utf8")).toBe("extra\n");
+	});
+
+	it("race proof: preserves a concurrent exact postimage with same-file unrelated edits", async () => {
+		const { repo } = await createGitRepo();
+		const nested = path.join(repo, "nested-same-file");
+		await fs.mkdir(nested, { recursive: true });
+		await runGit(nested, ["init"]);
+		await runGit(nested, ["config", "user.email", "nested@example.com"]);
+		await runGit(nested, ["config", "user.name", "Nested"]);
+		const base = "line1\nline2\nline3\nline4\nline5\n";
+		await fs.writeFile(path.join(nested, "value.txt"), base);
+		await runGit(nested, ["add", "value.txt"]);
+		await runGit(nested, ["commit", "-m", "base"]);
+		await fs.writeFile(path.join(nested, "value.txt"), "task\nline2\nline3\nline4\nline5\n");
+		const patch = `${await runGit(nested, ["diff", "--binary", "--", "value.txt"])}\n`;
+		await runGit(nested, ["checkout", "--", "value.txt"]);
+
+		const realApplyText = gitUtils.patch.applyText.bind(gitUtils.patch);
+		vi.spyOn(gitUtils.patch, "applyText").mockImplementation(async (cwd, patchText, options = {}) => {
+			if (!options.reverse && cwd === nested) {
+				// Concurrent writer installs the exact postimage on line 1 and edits
+				// line 5, outside the patch hunk, in the same touched file.
+				await fs.writeFile(path.join(nested, "value.txt"), "task\nline2\nline3\nline4\nconcurrent\n");
+			}
+			await realApplyText(cwd, patchText, options);
+		});
+
+		let error: unknown;
+		try {
+			await applyNestedPatches(repo, [{ relativePath: "nested-same-file", patch }]);
+		} catch (err) {
+			error = err;
+		}
+
+		expect(error).toBeInstanceOf(NestedPatchApplyError);
+		const failure = error as NestedPatchApplyError;
+		expect(failure.rollbackUnverified).toEqual(["nested-same-file"]);
+		expect(failure.message).toContain("rollback unverified for: nested-same-file");
+		expect(await fs.readFile(path.join(nested, "value.txt"), "utf8")).toBe("task\nline2\nline3\nline4\nconcurrent\n");
+	});
+
+	it("race proof: compares bracket patch paths literally during applied rollback", async () => {
+		const { repo } = await createGitRepo();
+		const nestedA = path.join(repo, "nested-a");
+		const nestedB = path.join(repo, "nested-b");
+		await fs.mkdir(path.join(nestedA, "app", "[id]"), { recursive: true });
+		await fs.mkdir(path.join(nestedA, "app", "i"), { recursive: true });
+		await runGit(nestedA, ["init"]);
+		await runGit(nestedA, ["config", "user.email", "nested@example.com"]);
+		await runGit(nestedA, ["config", "user.name", "Nested"]);
+		await fs.writeFile(path.join(nestedA, "app", "[id]", "page.txt"), "base\n");
+		await fs.writeFile(path.join(nestedA, "app", "i", "page.txt"), "sibling\n");
+		await runGit(nestedA, ["add", "."]);
+		await runGit(nestedA, ["commit", "-m", "base"]);
+		await fs.writeFile(path.join(nestedA, "app", "[id]", "page.txt"), "task\n");
+		const bracketPatch = `${await runGit(nestedA, ["diff", "--binary", "--", ":(literal)app/[id]/page.txt"])}\n`;
+		await runGit(nestedA, ["checkout", "--", ":(literal)app/[id]/page.txt"]);
+
+		await fs.mkdir(nestedB, { recursive: true });
+		await runGit(nestedB, ["init"]);
+		await runGit(nestedB, ["config", "user.email", "nested@example.com"]);
+		await runGit(nestedB, ["config", "user.name", "Nested"]);
+		await fs.writeFile(path.join(nestedB, "value.txt"), "base\n");
+		await runGit(nestedB, ["add", "value.txt"]);
+		await runGit(nestedB, ["commit", "-m", "base"]);
+		await fs.writeFile(path.join(nestedB, "value.txt"), "task\n");
+		const laterPatch = `${await runGit(nestedB, ["diff", "--binary", "--", "value.txt"])}\n`;
+		await runGit(nestedB, ["checkout", "--", "value.txt"]);
+
+		const realApplyText = gitUtils.patch.applyText.bind(gitUtils.patch);
+		vi.spyOn(gitUtils.patch, "applyText").mockImplementation(async (cwd, patchText, options = {}) => {
+			if (!options.reverse && cwd === nestedB) {
+				// Change only a sibling matched by the unescaped bracket pathspec.
+				await fs.writeFile(path.join(nestedA, "app", "i", "page.txt"), "concurrent\n");
+				throw new Error("simulated later apply failure");
+			}
+			await realApplyText(cwd, patchText, options);
+		});
+
+		await expect(
+			applyNestedPatches(repo, [
+				{ relativePath: "nested-a", patch: bracketPatch },
+				{ relativePath: "nested-b", patch: laterPatch },
+			]),
+		).rejects.toThrow("earlier nested patches were rolled back");
+		expect(await fs.readFile(path.join(nestedA, "app", "[id]", "page.txt"), "utf8")).toBe("base\n");
+		expect(await fs.readFile(path.join(nestedA, "app", "i", "page.txt"), "utf8")).toBe("concurrent\n");
 	});
 
 	it("delivery proof: keeps applied patch when temporary patch cleanup fails", async () => {

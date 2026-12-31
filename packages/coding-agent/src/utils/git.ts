@@ -1145,6 +1145,7 @@ export const diff = Object.assign(
 				nameOnly?: boolean;
 				noRenames?: boolean;
 				zeroTerminated?: boolean;
+				literalPathspecs?: boolean;
 				files?: readonly string[];
 				signal?: AbortSignal;
 				allowFailure?: boolean;
@@ -1156,6 +1157,7 @@ export const diff = Object.assign(
 			if (options.binary) args.push("--binary");
 			if (options.noRenames) args.push("--no-renames");
 			if (options.zeroTerminated) args.push("-z");
+			if (options.literalPathspecs) args.unshift("--literal-pathspecs");
 			args.push(base, headRef);
 			if (options.files?.length) args.push("--", ...options.files);
 			if (options.allowFailure) {

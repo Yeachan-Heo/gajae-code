@@ -327,6 +327,7 @@ async function samePathsBetween(
 		nameOnly: true,
 		noRenames: true,
 		zeroTerminated: true,
+		literalPathspecs: true,
 		files: paths,
 	});
 	return output.trim() === "";
@@ -399,8 +400,7 @@ export async function applyNestedPatches(
 		nestedDir: string;
 		combinedPatch: string;
 		beforeTree: string;
-		mode: "applied" | "partial" | "unverified";
-		afterTree?: string;
+		mode: "applied" | "unverified";
 		expectedPostimage?: string;
 		touchedPaths?: string[];
 	}
@@ -416,60 +416,27 @@ export async function applyNestedPatches(
 					signal,
 				});
 			} catch (error) {
-				let classification: "none" | "partial" | "unverified" = "none";
-				let afterTree: string | undefined;
-				let expectedPostimage: string | undefined;
-				let touchedPaths: string[] | undefined;
+				let unverified = false;
 				try {
-					afterTree = await captureRepoCurrentTreeWithApply(entry.nestedDir);
-					if (afterTree !== beforeTree) {
-						expectedPostimage = await writeSyntheticTreeWithApply(entry.nestedDir, beforeTree, [
+					const afterTree = await captureRepoCurrentTreeWithApply(entry.nestedDir);
+					unverified = afterTree !== beforeTree;
+					if (unverified) {
+						const expectedPostimage = await writeSyntheticTreeWithApply(entry.nestedDir, beforeTree, [
 							entry.combinedPatch,
 						]);
-						touchedPaths = await changedPathsBetween(entry.nestedDir, beforeTree, expectedPostimage);
-						if (touchedPaths.length > 0) {
-							const unchangedBefore = await samePathsBetween(
-								entry.nestedDir,
-								beforeTree,
-								afterTree,
-								touchedPaths,
-							);
-							if (!unchangedBefore) {
-								// A concurrent writer can install the exact postimage after preflight,
-								// making forward apply reject with our preimage gone. Judge only the
-								// patch-touched paths so unrelated concurrent changes cannot turn that
-								// state into an apparent partial write.
-								const postimagePresent = await samePathsBetween(
-									entry.nestedDir,
-									expectedPostimage,
-									afterTree,
-									touchedPaths,
-								);
-								classification = postimagePresent ? "unverified" : "partial";
-							}
-						}
+						const touchedPaths = await changedPathsBetween(entry.nestedDir, beforeTree, expectedPostimage);
+						// Holds the write only when patch-touched paths actually changed. A
+						// rejected forward apply never proves mutation ownership: a concurrent
+						// writer can install the exact postimage (even with same-file edits),
+						// so preserve the tree and report rollback unverified instead of reversing.
+						unverified =
+							touchedPaths.length === 0 ||
+							!(await samePathsBetween(entry.nestedDir, beforeTree, afterTree, touchedPaths));
 					}
 				} catch {
-					classification = "unverified";
+					unverified = true;
 				}
-				if (classification === "unverified") {
-					rollbackEntries.push({
-						...entry,
-						beforeTree,
-						mode: "unverified",
-						...(expectedPostimage ? { expectedPostimage } : {}),
-						...(touchedPaths ? { touchedPaths } : {}),
-					});
-				} else if (classification === "partial") {
-					rollbackEntries.push({
-						...entry,
-						beforeTree,
-						mode: "partial",
-						afterTree,
-						expectedPostimage,
-						touchedPaths,
-					});
-				}
+				if (unverified) rollbackEntries.push({ ...entry, beforeTree, mode: "unverified" });
 				throw error;
 			}
 			// Record the completed write before observing cancellation so rollback
@@ -501,10 +468,9 @@ export async function applyNestedPatches(
 					continue;
 				}
 				currentTree = await captureRepoCurrentTreeWithApply(entry.nestedDir);
-				const targetTree = entry.mode === "partial" ? entry.afterTree! : expectedPostimage;
-				if (!(await samePathsBetween(entry.nestedDir, targetTree, currentTree, touchedPaths))) {
-					// A concurrent writer changed a patch-touched path after our mutation;
-					// reversing now could erase their state.
+				if (!(await samePathsBetween(entry.nestedDir, expectedPostimage, currentTree, touchedPaths))) {
+					// A concurrent writer changed a patch-touched path after our applied
+					// mutation; reversing now could erase their state.
 					rollbackUnverified.push(entry.relativePath);
 					continue;
 				}

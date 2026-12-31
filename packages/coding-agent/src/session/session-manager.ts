@@ -6737,7 +6737,7 @@ export async function syncSessionMoveDirectory(
 	openDirectory: (directory: string) => Promise<SessionMoveDirectoryHandle> = value => fs.promises.open(value, "r"),
 ): Promise<void> {
 	if (platform === "win32") return;
-	SessionManagerTestHooks.beforeSessionMoveDirectorySync?.(directory);
+	await SessionManagerTestHooks.beforeSessionMoveDirectorySync?.(directory);
 	const handle = await openDirectory(directory);
 	try {
 		await handle.sync();
@@ -9755,11 +9755,11 @@ export const SessionManagerTestHooks: {
 	afterForkTranscriptPublished?: () => void | Promise<void>;
 	beforeEphemeralArtifactManagerInstall?: (dir: string) => void | Promise<void>;
 	/** Runs before a header patch touches the header, so a throw leaves it unapplied. */
-	beforeHeaderPatch?: (patch: HeaderPatchRecord["patch"]) => void;
+	beforeHeaderPatch?: (patch: HeaderPatchRecord["patch"]) => void | Promise<void>;
 	/** Runs after an explicit native rename, before its post-rename identity confirmation. */
 	afterSessionMoveRename?: (source: string, destination: string) => void | Promise<void>;
 	/** Runs before a post-rename directory fsync. */
-	beforeSessionMoveDirectorySync?: (directory: string) => void;
+	beforeSessionMoveDirectorySync?: (directory: string) => void | Promise<void>;
 	beforePersistPatchFence?: (attempt: number) => void;
 	beforeTitlePatchPersistence?: () => Promise<void>;
 	beforeTitleRewriteFence?: () => Promise<void>;
@@ -25485,7 +25485,7 @@ export class SessionManager {
 			restoreOnFailure?: boolean;
 		},
 	): Promise<void> {
-		SessionManagerTestHooks.beforeHeaderPatch?.(patch);
+		await SessionManagerTestHooks.beforeHeaderPatch?.(patch);
 		if (options?.allowStrictClose) {
 			if (this.#recoveryHydrationContext) throw new Error("recovery_hydration_not_promoted");
 		} else this.#assertRecoveryHydrationWritable();

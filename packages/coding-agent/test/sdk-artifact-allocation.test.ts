@@ -1994,8 +1994,8 @@ describe("SDK output artifact allocation", () => {
 			if (!hostTranscript.includes("retained fork tail")) throw new Error("Expected the host transcript tail");
 			const localDecoy = hostTranscript.replace("retained fork tail", "local decoy tail");
 			const sessionDir = path.dirname(sessionFile);
-			fs.mkdirSync(sessionDir, { recursive: true });
-			fs.writeFileSync(sessionFile, localDecoy, "utf8");
+			await fs.promises.mkdir(sessionDir, { recursive: true });
+			await Bun.write(sessionFile, localDecoy);
 			const forkFrom = vi.spyOn(SessionManager, "forkFrom");
 
 			await expect(session.fork()).rejects.toThrow(
@@ -2004,8 +2004,8 @@ describe("SDK output artifact allocation", () => {
 
 			expect(forkFrom).not.toHaveBeenCalled();
 			expect(session.sessionManager).toBe(original);
-			expect(fs.readFileSync(sessionFile, "utf8")).toBe(localDecoy);
-			expect(fs.readdirSync(sessionDir).filter(name => name.endsWith(".jsonl"))).toEqual([
+			expect(await Bun.file(sessionFile).text()).toBe(localDecoy);
+			expect((await fs.promises.readdir(sessionDir)).filter(name => name.endsWith(".jsonl"))).toEqual([
 				path.basename(sessionFile),
 			]);
 			expect(hostStorage.readTextSync(sessionFile)).toContain("retained fork tail");
@@ -2041,8 +2041,8 @@ describe("SDK output artifact allocation", () => {
 			const hostTranscript = hostStorage.readTextSync(sessionFile);
 			const localDecoy = hostTranscript.replace("retained fork tail", "local decoy tail");
 			const sessionDir = path.dirname(sessionFile);
-			fs.mkdirSync(sessionDir, { recursive: true });
-			fs.writeFileSync(sessionFile, localDecoy, "utf8");
+			await fs.promises.mkdir(sessionDir, { recursive: true });
+			await Bun.write(sessionFile, localDecoy);
 			const mock = createMockModel({
 				handler: async (_context, options) => {
 					signals.push(options?.signal);
@@ -2067,7 +2067,7 @@ describe("SDK output artifact allocation", () => {
 			expect(session.agent.state.isStreaming).toBe(true);
 			expect(signals).toHaveLength(1);
 			expect(signals[0]?.aborted).toBe(false);
-			expect(fs.readFileSync(sessionFile, "utf8")).toBe(localDecoy);
+			expect(await Bun.file(sessionFile).text()).toBe(localDecoy);
 			expect(hostStorage.readTextSync(sessionFile)).toContain("retained fork tail");
 
 			release.resolve();

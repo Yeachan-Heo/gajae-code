@@ -1,5 +1,4 @@
 import { describe, expect, it, vi } from "bun:test";
-import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -43,6 +42,15 @@ import {
 import { makeAssistantMessage } from "./session-manager/helpers";
 import "../src/tools/review";
 import { EventBus } from "../src/utils/event-bus";
+
+async function pathExists(target: string): Promise<boolean> {
+	try {
+		await fs.access(target);
+		return true;
+	} catch {
+		return false;
+	}
+}
 
 const PROVIDER = "sdk-task-move-fixture";
 const MODEL_ID = "task-move-child";
@@ -2630,11 +2638,11 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			const existingId = await parent.saveArtifact("retained before failed restore", "sdk");
 			if (!existingId) throw new Error("Expected a retained artifact before the failed restore");
 			let patchReached = false;
-			SessionManagerTestHooks.beforeHeaderPatch = patch => {
+			SessionManagerTestHooks.beforeHeaderPatch = async patch => {
 				if (patch.cwd === undefined) return;
 				patchReached = true;
-				fsSync.mkdirSync(sourceArtifactsDir, { recursive: true, mode: 0o700 });
-				fsSync.writeFileSync(path.join(sourceArtifactsDir, "foreign.txt"), foreignText, { mode: 0o600 });
+				await fs.mkdir(sourceArtifactsDir, { recursive: true, mode: 0o700 });
+				await fs.writeFile(path.join(sourceArtifactsDir, "foreign.txt"), foreignText, { mode: 0o600 });
 				throw new Error("move header rejected after source recreation");
 			};
 			const move = harness.session.getToolForExecution("move_session");
@@ -2664,7 +2672,7 @@ describe("public SDK Task execution retains its admitted workspace across move",
 				sessionRuntimeDir(harness.cwdB, parent.getSessionId()),
 				"runtime-state-rescope.json",
 			);
-			expect(fsSync.existsSync(journal)).toBe(true);
+			expect(await pathExists(journal)).toBe(true);
 		} finally {
 			SessionManagerTestHooks.beforeHeaderPatch = undefined;
 			if (original) parent.releaseArtifactManager(original);
@@ -2681,11 +2689,11 @@ describe("public SDK Task execution retains its admitted workspace across move",
 		const sourceArtifactsDir = file.slice(0, -6);
 		let patchReached = false;
 		try {
-			SessionManagerTestHooks.beforeHeaderPatch = patch => {
+			SessionManagerTestHooks.beforeHeaderPatch = async patch => {
 				if (patch.cwd === undefined) return;
 				patchReached = true;
-				fsSync.mkdirSync(sourceArtifactsDir, { recursive: true, mode: 0o700 });
-				fsSync.writeFileSync(path.join(sourceArtifactsDir, "foreign.txt"), "foreign recreated source artifact\n", {
+				await fs.mkdir(sourceArtifactsDir, { recursive: true, mode: 0o700 });
+				await fs.writeFile(path.join(sourceArtifactsDir, "foreign.txt"), "foreign recreated source artifact\n", {
 					mode: 0o600,
 				});
 				throw new Error("move header rejected under recovery admission");
@@ -2722,7 +2730,7 @@ describe("public SDK Task execution retains its admitted workspace across move",
 					content: "must not be written\n",
 				}),
 			).rejects.toThrow();
-			expect(fsSync.existsSync(path.join(harness.cwdA, "recovery-admission-write.txt"))).toBe(false);
+			expect(await pathExists(path.join(harness.cwdA, "recovery-admission-write.txt"))).toBe(false);
 		} finally {
 			SessionManagerTestHooks.beforeHeaderPatch = undefined;
 			await harness.dispose();
@@ -2909,7 +2917,7 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			SessionManagerTestHooks.afterSessionMoveRename = undefined;
 			SessionManagerTestHooks.beforeSessionMoveDirectorySync = undefined;
 			expect(renamed).toHaveLength(2);
-			expect(fsSync.existsSync(renamed[0]!)).toBe(false);
+			expect(await pathExists(renamed[0]!)).toBe(false);
 			expect(parent.getCwd()).toBe(harness.cwdA);
 			expect(parent.getSessionFile()).toBe(file);
 			expect(parent.requiresMoveRecovery()).toBe(false);
@@ -2953,7 +2961,7 @@ describe("public SDK Task execution retains its admitted workspace across move",
 				"Atomic session rename did not preserve the captured source identity",
 			);
 			if (!renamedDestination) throw new Error("Expected the post-rename destination");
-			expect(fsSync.existsSync(file)).toBe(false);
+			expect(await pathExists(file)).toBe(false);
 			expect(await fs.readFile(renamedDestination, "utf8")).toBe("foreign replacement after rename\n");
 			expect(aborts).toHaveLength(1);
 			expect(afterMoves).toHaveLength(0);
@@ -2969,7 +2977,7 @@ describe("public SDK Task execution retains its admitted workspace across move",
 				sessionRuntimeDir(harness.cwdB, parent.getSessionId()),
 				"runtime-state-rescope.json",
 			);
-			expect(fsSync.existsSync(journal)).toBe(true);
+			expect(await pathExists(journal)).toBe(true);
 		} finally {
 			SessionManagerTestHooks.afterSessionMoveRename = undefined;
 			removeAbort();
@@ -3001,12 +3009,12 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			SessionManagerTestHooks.afterSessionMoveRename = (_source, destination) => {
 				renamedDestination ??= destination;
 			};
-			SessionManagerTestHooks.beforeSessionMoveDirectorySync = () => {
+			SessionManagerTestHooks.beforeSessionMoveDirectorySync = async () => {
 				if (replaced || !renamedDestination) return;
 				replaced = true;
 				const replacement = `${renamedDestination}.replacement`;
-				fsSync.writeFileSync(replacement, foreignTranscript, { mode: 0o600 });
-				fsSync.renameSync(replacement, renamedDestination);
+				await fs.writeFile(replacement, foreignTranscript, { mode: 0o600 });
+				await fs.rename(replacement, renamedDestination);
 				throw new Error("injected post-rename effect failure");
 			};
 			await expect(parent.moveTo(harness.cwdB)).rejects.toThrow("Failed to rollback move:");
@@ -3014,7 +3022,7 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			SessionManagerTestHooks.beforeSessionMoveDirectorySync = undefined;
 			if (!renamedDestination) throw new Error("Expected the post-rename destination");
 			expect(replaced).toBe(true);
-			expect(fsSync.existsSync(file)).toBe(false);
+			expect(await pathExists(file)).toBe(false);
 			expect(await fs.readFile(renamedDestination, "utf8")).toBe(foreignTranscript);
 			expect(aborts).toHaveLength(1);
 			expect(afterMoves).toHaveLength(0);
@@ -3028,7 +3036,7 @@ describe("public SDK Task execution retains its admitted workspace across move",
 				sessionRuntimeDir(harness.cwdB, parent.getSessionId()),
 				"runtime-state-rescope.json",
 			);
-			expect(fsSync.existsSync(journal)).toBe(true);
+			expect(await pathExists(journal)).toBe(true);
 		} finally {
 			SessionManagerTestHooks.afterSessionMoveRename = undefined;
 			SessionManagerTestHooks.beforeSessionMoveDirectorySync = undefined;
@@ -3066,14 +3074,14 @@ describe("public SDK Task execution retains its admitted workspace across move",
 				if (source === file) return;
 				artifactDestination ??= destination;
 			};
-			SessionManagerTestHooks.beforeSessionMoveDirectorySync = directory => {
+			SessionManagerTestHooks.beforeSessionMoveDirectorySync = async directory => {
 				if (replaced || !artifactDestination) return;
 				if (directory !== path.dirname(artifactDestination)) return;
 				replaced = true;
 				movedAwayDestination = `${artifactDestination}.moved-away`;
-				fsSync.renameSync(artifactDestination, movedAwayDestination);
-				fsSync.mkdirSync(artifactDestination, { mode: 0o700 });
-				fsSync.writeFileSync(path.join(artifactDestination, "foreign.txt"), foreignArtifact, { mode: 0o600 });
+				await fs.rename(artifactDestination, movedAwayDestination);
+				await fs.mkdir(artifactDestination, { mode: 0o700 });
+				await fs.writeFile(path.join(artifactDestination, "foreign.txt"), foreignArtifact, { mode: 0o600 });
 				throw new Error("injected post-rename artifact effect failure");
 			};
 			await expect(parent.moveTo(harness.cwdB)).rejects.toThrow("Failed to rollback move:");
@@ -3082,7 +3090,7 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			if (!artifactDestination || !movedAwayDestination)
 				throw new Error("Expected the post-rename artifact destination");
 			expect(replaced).toBe(true);
-			expect(fsSync.existsSync(sourceArtifactsDir)).toBe(false);
+			expect(await pathExists(sourceArtifactsDir)).toBe(false);
 			expect(await fs.readFile(path.join(artifactDestination, "foreign.txt"), "utf8")).toBe(foreignArtifact);
 			expect(await fs.readFile(path.join(movedAwayDestination, "kept.txt"), "utf8")).toBe("kept before move\n");
 			expect(aborts).toHaveLength(1);
@@ -3096,7 +3104,7 @@ describe("public SDK Task execution retains its admitted workspace across move",
 				sessionRuntimeDir(harness.cwdB, parent.getSessionId()),
 				"runtime-state-rescope.json",
 			);
-			expect(fsSync.existsSync(journal)).toBe(true);
+			expect(await pathExists(journal)).toBe(true);
 		} finally {
 			SessionManagerTestHooks.afterSessionMoveRename = undefined;
 			SessionManagerTestHooks.beforeSessionMoveDirectorySync = undefined;
@@ -3413,13 +3421,13 @@ describe("public SDK Task execution retains its admitted workspace across move",
 				"managed_transcript_relocation_parent_authority_unavailable",
 			);
 			expect(swapped).toBe(true);
-			expect(fsSync.existsSync(finalSession)).toBe(false);
+			expect(await pathExists(finalSession)).toBe(false);
 			// Native retirement can retain a private recovery copy. It must never
 			// be published under an ID or remain in the attempt workspace.
 			expect(await parent.getPath("0")).toBeNull();
 			await expect(parent.readRange("0")).rejects.toThrow("artifact://0 not found");
 			const recovery = path.join(artifactsDir, ".gjc-recovery");
-			const retained = fsSync.existsSync(recovery) ? await countFilesContaining(recovery, marker) : 0;
+			const retained = (await pathExists(recovery)) ? await countFilesContaining(recovery, marker) : 0;
 			expect(await countFilesContaining(artifactsDir, marker)).toBe(retained);
 		} finally {
 			SessionManagerTestHooks.beforeRewriteFence = previousRewriteFence;
@@ -3459,20 +3467,20 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			child.appendSessionInit({ systemPrompt: "custody", task: `artifact://${id}`, tools: [] });
 			const committed = child;
 			await committed.commitStaged({ deferArtifactFinalize: true });
-			expect(fsSync.existsSync(finalSession)).toBe(true);
+			expect(await pathExists(finalSession)).toBe(true);
 			expect(await parent.readRange("0")).toBe(marker);
 			currentParent = replacement;
 			expect(() => committed.assertStagedCommitAuthority()).toThrow(
 				"managed_transcript_relocation_parent_authority_unavailable",
 			);
 			await committed.rollbackCommittedStaged();
-			expect(fsSync.existsSync(finalSession)).toBe(false);
+			expect(await pathExists(finalSession)).toBe(false);
 			// Native retirement can retain a private recovery copy. It must never
 			// be published under an ID or remain in the attempt workspace.
 			expect(await parent.getPath("0")).toBeNull();
 			await expect(parent.readRange("0")).rejects.toThrow("artifact://0 not found");
 			const recovery = path.join(artifactsDir, ".gjc-recovery");
-			const retained = fsSync.existsSync(recovery) ? await countFilesContaining(recovery, marker) : 0;
+			const retained = (await pathExists(recovery)) ? await countFilesContaining(recovery, marker) : 0;
 			expect(await countFilesContaining(artifactsDir, marker)).toBe(retained);
 		} finally {
 			if (child) await child.close().catch(() => undefined);
@@ -3619,15 +3627,15 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			child.appendSessionInit({ systemPrompt: "phase proof", task: `artifact://${id}`, tools: [] });
 			const committed = child;
 			await committed.commitStaged({ deferArtifactFinalize: true });
-			expect(fsSync.existsSync(finalSession)).toBe(true);
+			expect(await pathExists(finalSession)).toBe(true);
 			committed.finalizeStagedCommit();
 			await committed.rollbackCommittedStaged();
-			expect(fsSync.existsSync(finalSession)).toBe(true);
+			expect(await pathExists(finalSession)).toBe(true);
 			const publishedPath = await parent.getPath("0");
 			expect(publishedPath).not.toBeNull();
 			expect(await parent.readRange("0")).toBe(marker);
 			const recovery = path.join(artifactsDir, ".gjc-recovery");
-			const retained = fsSync.existsSync(recovery) ? await countFilesContaining(recovery, marker) : 0;
+			const retained = (await pathExists(recovery)) ? await countFilesContaining(recovery, marker) : 0;
 			expect(await countFilesContaining(artifactsDir, marker)).toBeGreaterThan(retained);
 		} finally {
 			if (child) await child.close().catch(() => undefined);
@@ -3714,7 +3722,7 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			expect(harness.manager.getJob(jobId)?.errorText).toContain("Tool session owner changed");
 			expect(await fs.readFile(path.join(originalArtifactsDir, "0-A-first.jsonl"), "utf8")).toContain(marker);
 			const recovery = path.join(originalArtifactsDir, ".gjc-recovery");
-			const retained = fsSync.existsSync(recovery) ? await countFilesContaining(recovery, marker) : 0;
+			const retained = (await pathExists(recovery)) ? await countFilesContaining(recovery, marker) : 0;
 			expect(await countFilesContaining(originalArtifactsDir, marker)).toBeGreaterThan(retained);
 			expect(publishedArtifactId).toBeDefined();
 			const publishedPath = await originalParentArtifacts.getPath(publishedArtifactId!);
@@ -3811,7 +3819,7 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			expect(harness.manager.getJob(jobId)?.errorText).toContain("Tool session owner changed");
 			expect(await fs.readFile(path.join(originalArtifactsDir, "0-A-first.jsonl"), "utf8")).toContain(marker);
 			const recovery = path.join(originalArtifactsDir, ".gjc-recovery");
-			const retained = fsSync.existsSync(recovery) ? await countFilesContaining(recovery, marker) : 0;
+			const retained = (await pathExists(recovery)) ? await countFilesContaining(recovery, marker) : 0;
 			expect(await countFilesContaining(originalArtifactsDir, marker)).toBeGreaterThan(retained);
 			expect(publishedArtifactId).toBeDefined();
 			const publishedPath = await originalParentArtifacts.getPath(publishedArtifactId!);
@@ -3889,7 +3897,7 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			expect(finalResult?.preflightFailure).toBeUndefined();
 			expect(await fs.readFile(path.join(originalArtifactsDir, "0-A-first.jsonl"), "utf8")).toContain(marker);
 			const recovery = path.join(originalArtifactsDir, ".gjc-recovery");
-			const retained = fsSync.existsSync(recovery) ? await countFilesContaining(recovery, marker) : 0;
+			const retained = (await pathExists(recovery)) ? await countFilesContaining(recovery, marker) : 0;
 			expect(await countFilesContaining(originalArtifactsDir, marker)).toBeGreaterThan(retained);
 		} finally {
 			registerSpy.mockRestore();
