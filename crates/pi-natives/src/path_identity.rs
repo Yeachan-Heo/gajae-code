@@ -8716,6 +8716,8 @@ pub(crate) mod platform {
 			Option<Box<dyn FnOnce(&mut libc::stat)>>,
 		> = const { std::cell::Cell::new(None) };
 		pub(super) static AFTER_TRANSCRIPT_DETACH: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+		pub(super) static AFTER_TRANSCRIPT_PAYLOAD_UNLINK: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+		pub(super) static AFTER_TRANSCRIPT_SLOT_RMDIR: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 		pub(super) static BEFORE_PUBLICATION_DETACH: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 		pub(super) static EXIT_AFTER_PUBLICATION_DETACH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 		pub(super) static EXIT_AFTER_RETIREMENT_SCRUB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -9054,6 +9056,10 @@ pub(crate) mod platform {
 			if !valid() {
 				return Err(INVALID);
 			}
+			#[cfg(test)]
+			if let Some(hook) = super::AFTER_TRANSCRIPT_PAYLOAD_UNLINK.take() {
+				hook();
+			}
 			// SAFETY: the verified slot is still named by this retained parent.
 			if unsafe {
 				libc::unlinkat(parent.file.as_raw_fd(), component.as_ptr(), libc::AT_REMOVEDIR)
@@ -9062,6 +9068,10 @@ pub(crate) mod platform {
 				return Err(INVALID);
 			}
 			sync(&parent.file)?;
+			#[cfg(test)]
+			if let Some(hook) = super::AFTER_TRANSCRIPT_SLOT_RMDIR.take() {
+				hook();
+			}
 			intent.consume()
 		}
 
@@ -23456,6 +23466,26 @@ mod exact_replace_path_tests {
 			panic!("retirement missed the requested boundary");
 		}
 
+		#[test]
+		fn transcript_recovery_sigkill_child() {
+			let Ok(boundary) = std::env::var("GJC_TEST_TRANSCRIPT_RECOVERY_KILL_BOUNDARY") else {
+				return;
+			};
+			let parent = std::env::current_dir().unwrap();
+			let journal = parent.join("journal");
+			let kill: Box<dyn FnOnce()> = Box::new(|| {
+				// SAFETY: raise targets only this dedicated test subprocess.
+				unsafe { libc::raise(libc::SIGKILL) };
+			});
+			match boundary.as_str() {
+				"after_payload_unlink" => platform::AFTER_TRANSCRIPT_PAYLOAD_UNLINK.set(Some(kill)),
+				"after_slot_rmdir" => platform::AFTER_TRANSCRIPT_SLOT_RMDIR.set(Some(kill)),
+				_ => unreachable!(),
+			}
+			platform::recover_transcript_retirements(&parent, &journal).unwrap();
+			panic!("recovery missed the requested boundary");
+		}
+
 		fn killed_transcript(boundary: &str) -> (TempDir, PathBuf, PathBuf, PathBuf) {
 			use std::os::unix::process::ExitStatusExt;
 
@@ -23479,6 +23509,48 @@ mod exact_replace_path_tests {
 			assert_eq!(payload.exists(), boundary == "after");
 			assert_eq!(source.exists(), boundary == "before");
 			(root, source, journal, payload)
+		}
+
+		fn killed_transcript_recovery(boundary: &str) -> (TempDir, PathBuf, PathBuf, PathBuf) {
+			use std::os::unix::process::ExitStatusExt;
+
+			let (root, source, journal, payload) = killed_transcript("after");
+			fs::write(&source, b"successor").unwrap();
+			let status = std::process::Command::new(std::env::current_exe().unwrap())
+				.arg("--exact")
+				.arg(concat!(
+					"path_identity::exact_replace_path_tests::linked_receipts::",
+					"transcript_recovery_sigkill_child"
+				))
+				.env("GJC_TEST_TRANSCRIPT_RECOVERY_KILL_BOUNDARY", boundary)
+				.current_dir(&root.0)
+				.status()
+				.unwrap();
+			assert_eq!(status.signal(), Some(libc::SIGKILL));
+			(root, source, journal, payload)
+		}
+
+		#[test]
+		fn transcript_recovery_finishes_after_payload_unlink_or_slot_rmdir() {
+			for boundary in ["after_payload_unlink", "after_slot_rmdir"] {
+				let (root, source, journal, payload) = killed_transcript_recovery(boundary);
+				let slot = root.0.join(SLOT);
+				if boundary == "after_payload_unlink" {
+					assert!(!payload.exists());
+					assert!(slot.is_dir());
+					assert_eq!(fs::read_dir(&slot).unwrap().count(), 0);
+				} else {
+					assert!(!slot.exists());
+				}
+				assert_eq!(fs::read_dir(&journal).unwrap().count(), 1);
+				assert_eq!(fs::read(&source).unwrap(), b"successor");
+				platform::recover_transcript_retirements(&root.0, &journal).unwrap();
+				assert!(!slot.exists());
+				assert_eq!(fs::read_dir(&journal).unwrap().count(), 0);
+				assert_eq!(fs::read(&source).unwrap(), b"successor");
+				platform::recover_transcript_retirements(&root.0, &journal).unwrap();
+				assert_eq!(fs::read(&source).unwrap(), b"successor");
+			}
 		}
 
 		#[test]
