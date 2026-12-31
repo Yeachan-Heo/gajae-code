@@ -265,16 +265,61 @@ export async function captureDeltaPatch(isolationDir: string, baseline: Worktree
 	return { rootPatch, nestedPatches, ...(captureErrors.length ? { captureErrors } : {}) };
 }
 
+async function writeSyntheticTreeWithApply(
+	repoDir: string,
+	baseTreeish: string,
+	patches: readonly string[],
+): Promise<string> {
+	const tempIndex = path.join(os.tmpdir(), `gjc-task-index-${Snowflake.next()}`);
+	const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-task-patch-"));
+	try {
+		await git.readTree(repoDir, baseTreeish, { env: { GIT_INDEX_FILE: tempIndex } });
+		let patchIndex = 0;
+		for (const patch of patches) {
+			if (!patch.trim()) continue;
+			const patchPath = path.join(tempDir, `patch-${patchIndex++}`);
+			await fs.writeFile(patchPath, patch, { mode: 0o600 });
+			await git.patch.apply(repoDir, patchPath, { cached: true, env: { GIT_INDEX_FILE: tempIndex } });
+		}
+		return await git.writeTree(repoDir, { env: { GIT_INDEX_FILE: tempIndex } });
+	} finally {
+		await fs.rm(tempIndex, { force: true });
+		await fs.rm(tempDir, { recursive: true, force: true });
+	}
+}
+
+async function captureRepoCurrentTreeWithApply(repoDir: string): Promise<string> {
+	const currentHead = (await git.head.sha(repoDir)) ?? "";
+	const currentStaged = await git.diff(repoDir, { binary: true, cached: true });
+	const currentUnstaged = await git.diff(repoDir, { binary: true });
+	const currentUntracked = await git.ls.untracked(repoDir);
+	const currentUntrackedPatch = await captureUntrackedPatch(repoDir, currentUntracked);
+	return await writeSyntheticTreeWithApply(repoDir, currentHead, [
+		currentStaged,
+		currentUnstaged,
+		currentUntrackedPatch,
+	]);
+}
+
 /** Preflight every nested delta, then roll back earlier repositories if a later apply fails. */
 export class NestedPatchApplyError extends Error {
 	readonly appliedRepos: readonly string[];
 	readonly rollbackFailures: readonly string[];
+	readonly rollbackUnverified: readonly string[];
 
-	constructor(message: string, details: { appliedRepos: readonly string[]; rollbackFailures: readonly string[] }) {
+	constructor(
+		message: string,
+		details: {
+			appliedRepos: readonly string[];
+			rollbackFailures: readonly string[];
+			rollbackUnverified?: readonly string[];
+		},
+	) {
 		super(message);
 		this.name = "NestedPatchApplyError";
 		this.appliedRepos = [...details.appliedRepos];
 		this.rollbackFailures = [...details.rollbackFailures];
+		this.rollbackUnverified = [...(details.rollbackUnverified ?? [])];
 	}
 }
 
@@ -318,49 +363,97 @@ export async function applyNestedPatches(
 		prepared.push({ relativePath, nestedDir, combinedPatch });
 	}
 
-	const rollbackEntries: typeof prepared = [];
+	interface RollbackEntry {
+		relativePath: string;
+		nestedDir: string;
+		combinedPatch: string;
+		beforeTree: string;
+		expectedTree: string;
+		unverified?: boolean;
+	}
+	const rollbackEntries: RollbackEntry[] = [];
 	try {
 		for (const entry of prepared) {
 			assertOwner?.();
 			throwIfAborted(signal);
-			let effectStarted = false;
+			const beforeTree = await captureRepoCurrentTreeWithApply(entry.nestedDir);
 			try {
 				await git.patch.applyText(entry.nestedDir, entry.combinedPatch, {
 					assertOwner,
 					signal,
-					onEffectStart: () => {
-						effectStarted = true;
-					},
 				});
 			} catch (error) {
-				// Once Git started writing, the failed repository may hold partial
-				// changes; include it in the reverse-apply list.
-				if (effectStarted) rollbackEntries.push(entry);
+				const afterTree = await captureRepoCurrentTreeWithApply(entry.nestedDir);
+				if (afterTree !== beforeTree) {
+					let expectedPostimage: string | undefined;
+					try {
+						expectedPostimage = await writeSyntheticTreeWithApply(entry.nestedDir, beforeTree, [
+							entry.combinedPatch,
+						]);
+					} catch {}
+					// A concurrent writer can install the exact postimage after preflight,
+					// making forward apply reject with our preimage gone. Never reverse that
+					// state; only a partial state that is not the complete postimage is proven
+					// as this invocation's mutation and remains eligible for compensation.
+					const unverified = expectedPostimage === afterTree;
+					rollbackEntries.push({
+						...entry,
+						beforeTree,
+						expectedTree: afterTree,
+						...(unverified ? { unverified: true } : {}),
+					});
+				}
 				throw error;
 			}
 			// Record the completed write before observing cancellation so rollback
 			// also reverses the repository whose apply just finished.
-			rollbackEntries.push(entry);
+			rollbackEntries.push({
+				...entry,
+				beforeTree,
+				expectedTree: await captureRepoCurrentTreeWithApply(entry.nestedDir),
+			});
 			assertOwner?.();
 			throwIfAborted(signal);
 		}
 	} catch (error) {
 		const appliedRepos = rollbackEntries.map(entry => entry.relativePath);
 		const rollbackFailures: string[] = [];
+		const rollbackUnverified: string[] = [];
 		for (const entry of [...rollbackEntries].reverse()) {
+			if (entry.unverified) {
+				rollbackUnverified.push(entry.relativePath);
+				continue;
+			}
 			try {
+				const currentTree = await captureRepoCurrentTreeWithApply(entry.nestedDir);
+				if (currentTree !== entry.expectedTree) {
+					// A concurrent writer changed this repository after our mutation;
+					// reversing now could erase their state.
+					rollbackUnverified.push(entry.relativePath);
+					continue;
+				}
 				await git.patch.applyText(entry.nestedDir, entry.combinedPatch, { reverse: true });
+				const restoredTree = await captureRepoCurrentTreeWithApply(entry.nestedDir);
+				if (restoredTree !== entry.beforeTree) rollbackUnverified.push(entry.relativePath);
 			} catch {
 				rollbackFailures.push(entry.relativePath);
 			}
 		}
 		const message = error instanceof Error ? error.message : String(error);
-		const rollback = rollbackFailures.length
-			? `; rollback failed for: ${rollbackFailures.join(", ")}`
+		const rollbackSegments: string[] = [];
+		if (rollbackUnverified.length) {
+			rollbackSegments.push(`rollback unverified for: ${rollbackUnverified.join(", ")}`);
+		}
+		if (rollbackFailures.length) {
+			rollbackSegments.push(`rollback failed for: ${rollbackFailures.join(", ")}`);
+		}
+		const rollback = rollbackSegments.length
+			? `; ${rollbackSegments.join("; ")}`
 			: "; earlier nested patches were rolled back";
 		throw new NestedPatchApplyError(`Nested repository patch application failed: ${message}${rollback}`, {
 			appliedRepos,
-			rollbackFailures,
+			rollbackFailures: [...rollbackFailures, ...rollbackUnverified],
+			rollbackUnverified,
 		});
 	}
 }

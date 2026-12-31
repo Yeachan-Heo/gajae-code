@@ -1672,6 +1672,47 @@ describe("worktree isolation helpers", () => {
 		);
 	});
 
+	it("race proof: preserves a concurrent exact postimage when a nested forward apply rejects", async () => {
+		const { repo } = await createGitRepo();
+		const nested = path.join(repo, "nested-race");
+		await fs.mkdir(nested, { recursive: true });
+		await runGit(nested, ["init"]);
+		await runGit(nested, ["config", "user.email", "nested@example.com"]);
+		await runGit(nested, ["config", "user.name", "Nested"]);
+		await fs.writeFile(path.join(nested, "value.txt"), "base\n");
+		await runGit(nested, ["add", "value.txt"]);
+		await runGit(nested, ["commit", "-m", "base"]);
+		await fs.writeFile(path.join(nested, "value.txt"), "task\n");
+		const patch = `${await runGit(nested, ["diff", "--binary", "--", "value.txt"])}\n`;
+		await runGit(nested, ["checkout", "--", "value.txt"]);
+
+		const realApplyText = gitUtils.patch.applyText.bind(gitUtils.patch);
+		vi.spyOn(gitUtils.patch, "applyText").mockImplementation(async (cwd, patchText, options = {}) => {
+			if (!options.reverse && cwd === nested) {
+				// A concurrent writer installs the exact postimage after preflight, so the
+				// real forward `git apply` rejects because its preimage is gone.
+				await fs.writeFile(path.join(nested, "value.txt"), "task\n");
+			}
+			await realApplyText(cwd, patchText, options);
+		});
+
+		let error: unknown;
+		try {
+			await applyNestedPatches(repo, [{ relativePath: "nested-race", patch }]);
+		} catch (err) {
+			error = err;
+		}
+
+		expect(error).toBeInstanceOf(NestedPatchApplyError);
+		const failure = error as NestedPatchApplyError;
+		expect(failure.appliedRepos).toEqual(["nested-race"]);
+		expect(failure.rollbackFailures).toEqual(["nested-race"]);
+		expect(failure.rollbackUnverified).toEqual(["nested-race"]);
+		expect(failure.message).toContain("rollback unverified for: nested-race");
+		expect(failure.message).not.toContain("earlier nested patches were rolled back");
+		expect(await fs.readFile(path.join(nested, "value.txt"), "utf8")).toBe("task\n");
+	});
+
 	it("delivery proof: keeps applied patch when temporary patch cleanup fails", async () => {
 		const { repo } = await createGitRepo();
 		await fs.writeFile(path.join(repo, "merged.txt"), "task version\n");
