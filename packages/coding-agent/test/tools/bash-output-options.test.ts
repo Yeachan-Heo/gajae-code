@@ -7,7 +7,12 @@ import { validateToolArguments } from "@gajae-code/ai/utils/validation";
 import { AsyncJobManager } from "@gajae-code/coding-agent/async";
 import { resetSettingsForTest, Settings } from "@gajae-code/coding-agent/config/settings";
 import { disposeAllShellSessions } from "@gajae-code/coding-agent/exec/bash-executor";
-import { OutputSink, type OutputView, runWithOutputRedaction } from "@gajae-code/coding-agent/session/streaming-output";
+import {
+	DEFAULT_ARTIFACT_MAX_BYTES,
+	OutputSink,
+	type OutputView,
+	runWithOutputRedaction,
+} from "@gajae-code/coding-agent/session/streaming-output";
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
 import { BashTool, type BashToolInput } from "../../src/tools/bash";
 import { wrapToolWithMetaNotice } from "../../src/tools/output-meta";
@@ -124,6 +129,26 @@ describe("OutputSink view", () => {
 			text => text.replaceAll(secret, "[masked]"),
 		);
 		expect(output).toBe("[output filter: 0 matching lines]");
+	});
+
+	it("redacts a multiline secret straddling the search window boundary", async () => {
+		const secret = "key-first\nkey-second";
+		// The rolling 10 MiB window starts inside the secret's first line.
+		const prefix = "x".repeat(95);
+		const trailing = "y".repeat(DEFAULT_ARTIFACT_MAX_BYTES - 15);
+		const output = await runWithOutputRedaction(
+			[secret],
+			async () => {
+				const sink = new OutputSink({ view: { match: "key", maxBytes: 1024 } });
+				sink.push(`${prefix}${secret}${trailing}`);
+				const summary = await sink.dump();
+				expect(summary.truncated).toBe(true);
+				return summary.output;
+			},
+			text => text.replaceAll(secret, "mask-first\nmask-second"),
+		);
+		expect(output).not.toContain("key-second");
+		expect(output).toBe("[output filter: 0 matching lines in the last 10.0MB of output]");
 	});
 
 	it("never filters harness diagnostics", async () => {

@@ -1704,6 +1704,18 @@ function sourceLinesAt(source: string, lineNumbers: readonly number[]): string {
 	return lineNumbers.map(number => lines.get(number) ?? "").join(NL);
 }
 
+/** Drop `count` newline-terminated lines from the start of `text`. */
+function sliceAfterNewlines(text: string, count: number): string {
+	if (count <= 0) return text;
+	let start = 0;
+	for (let line = 0; line < count; line++) {
+		const newline = text.indexOf(NL, start);
+		if (newline === -1) return "";
+		start = newline + 1;
+	}
+	return text.slice(start);
+}
+
 export class OutputSink {
 	readonly #tail = new TailChunkQueue();
 	#head = "";
@@ -1736,6 +1748,8 @@ export class OutputSink {
 	/** Plain secrets captured when this sink is built inside an active redaction scope. */
 	readonly #plainSecrets?: readonly string[];
 	readonly #plainSecretContextChars: number;
+	/** Bytes retained before the match window so the redactor sees secrets that cross its boundary. */
+	readonly #matchSourceContextBytes: number;
 	/** Text already retained for the open line. A later chunk may shorten it. */
 	#columnLine = "";
 	/** Bounded suffix of prior uncapped output, preserved for multiline secrets. */
@@ -1816,6 +1830,13 @@ export class OutputSink {
 		this.#redact = activeOutputRedactor();
 		this.#plainSecrets = activePlainSecrets();
 		this.#plainSecretContextChars = this.#plainSecrets?.reduce((max, secret) => Math.max(max, secret.length), 0) ?? 0;
+		this.#matchSourceContextBytes =
+			this.#plainSecrets?.reduce((max, secret) => {
+				for (const value of [secret, sanitizeText(secret)]) {
+					max = Math.max(max, Buffer.byteLength(value, "utf-8"));
+				}
+				return max;
+			}, 0) ?? 0;
 	}
 
 	#headText(): string {
@@ -1931,7 +1952,7 @@ export class OutputSink {
 		if (this.#matchSource && sanitizedChunk.length > 0) {
 			this.#matchSource.push(sanitizedChunk, Buffer.byteLength(sanitizedChunk, "utf-8"));
 			if (this.#matchSource.totalBytes > MATCH_SOURCE_MAX_BYTES) this.#matchSourceTrimmed = true;
-			this.#matchSource.amortizeTo(MATCH_SOURCE_MAX_BYTES);
+			this.#matchSource.amortizeTo(MATCH_SOURCE_MAX_BYTES + this.#matchSourceContextBytes);
 		}
 
 		const rawBytes = rawChunk.length > 0 ? Buffer.byteLength(rawChunk, "utf-8") : 0;
@@ -2502,12 +2523,21 @@ export class OutputSink {
 	/** Select the requested lines, plus a notice when `match` left the output non-contiguous. */
 	#selectView(view: OutputView): SelectedView {
 		if (view.match === undefined || !this.#matchSource) return this.#selectTail(view);
-		this.#matchSource.trimTo(MATCH_SOURCE_MAX_BYTES);
-		let source = this.#matchSource.join(true);
-		// Trimming can cut a line in half; a fragment must not match as a line.
-		if (this.#matchSourceTrimmed) source = source.slice(source.indexOf(NL) + 1);
+		this.#matchSource.trimTo(MATCH_SOURCE_MAX_BYTES + this.#matchSourceContextBytes);
+		const retained = this.#matchSource.join(true);
 		// Redact first: a filter could otherwise return one line of a multiline secret.
-		if (this.#redact) source = this.#redact(source);
+		const redacted = this.#redact ? this.#redact(retained) : retained;
+		let source = redacted;
+		if (this.#matchSourceTrimmed) {
+			// Trimming can cut a line in half; a fragment must not match as a line. Drop
+			// the context prefix plus the (possibly partial) first line of the window.
+			const windowText = truncateTailBytes(retained, MATCH_SOURCE_MAX_BYTES).text;
+			const windowStart = retained.length - windowText.length;
+			const firstNewline = windowText.indexOf(NL);
+			const dropped =
+				firstNewline === -1 ? retained.slice(0, windowStart) : retained.slice(0, windowStart + firstNewline + 1);
+			source = sliceAfterNewlines(redacted, countNewlines(dropped));
+		}
 		const counted = search(source, { pattern: view.match, mode: "count" as never });
 		if (counted.error) {
 			// The command already ran, so return its tail rather than losing the result.
@@ -2583,7 +2613,7 @@ export class OutputSink {
 				artifactId = await this.#publishTerminalArtifact();
 			}
 			if (!this.#artifactFinalizationFailed && this.#artifactPath) {
-				if (this.#artifactTruncatedBytes > 0) this.#createFileSink();
+				if (view?.omitted || this.#artifactTruncatedBytes > 0) this.#createFileSink();
 				await this.#writeArtifactTruncationNotice();
 				if (this.#file) {
 					try {

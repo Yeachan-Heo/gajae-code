@@ -294,6 +294,23 @@ describe("OutputSink amortized sink differential parity", () => {
 		expect(shortDump.totalLines).toBe(1);
 	});
 
+	test("file-backed artifactPath opens when a view omits output", async () => {
+		const dir = await makeTempDir();
+		const artifactPath = path.join(dir, "view.log");
+		const sink = new OutputSink({
+			artifactPath,
+			artifactId: "file-view",
+			view: { lines: 1, maxBytes: 1024 },
+		});
+		sink.push("one\ntwo\n");
+		const summary = await sink.dump();
+
+		expect(summary.output).toBe("two\n");
+		expect(summary.truncated).toBe(true);
+		expect(summary.artifactId).toBe("file-view");
+		expect(await fs.readFile(artifactPath, "utf8")).toBe("one\ntwo\n");
+	});
+
 	test("file-backed artifactPath preserves raw \\r\\n and exact cap truncation across amortized tail", async () => {
 		const dir = await makeTempDir();
 		const artifactPath = path.join(dir, "parity.log");
