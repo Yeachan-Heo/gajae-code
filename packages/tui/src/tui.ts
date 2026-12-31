@@ -23,6 +23,7 @@ import {
 	isImageProtocolForced,
 	isUnderTerminalMultiplexer,
 	type KittyPlacementReference,
+	restoreKittyImagesAfterClear,
 	SIXEL_FALLBACK_PLACEHOLDER,
 	setCellDimensions,
 	setTerminalImageProtocol,
@@ -10093,6 +10094,7 @@ export class TUI extends Container {
 			if (clear)
 				buffer +=
 					!forceScrollbackClear && shouldPreserveScrollbackOnFullClear ? "\x1b[2J\x1b[H" : "\x1b[2J\x1b[H\x1b[3J";
+			if (clear) buffer += restoreKittyImagesAfterClear(nextKittyPlacementSpans);
 			let page: string[] | undefined;
 			if (anchoredBody && this.#needsCursorPage() && newLines.length >= height && !nextKittyPlacementSpans.length) {
 				const visible = newLines.slice(-height);
