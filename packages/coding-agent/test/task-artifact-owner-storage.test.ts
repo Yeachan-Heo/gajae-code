@@ -541,6 +541,91 @@ describe("verified storage consumes task artifact owners", () => {
 		}
 	});
 
+	it("rejects oversized reaper-quarantine and foreign locks entries before unbounded protocol reads", async () => {
+		const fixture = await makeFixture();
+		const target = bindManagedGcSessionRetirementTarget(fixture.scope, fixture.transcriptPath);
+		await publishManagedGcSessionRetirementReceipt(fixture.scope, {
+			...target,
+			state: "prepared",
+			taskArtifactOwnerDeletionEvidence: fixture.evidence,
+		});
+		const inspect = managedGcProtocolScopeInspectorForScope(fixture.scope);
+		const locksPath = path.join(fixture.scope.directoryPath, ".gjc-managed-session-internal", "locks");
+		const destinationName = `gc-retirement-${crypto.createHash("sha256").update("oversized-quarantine").digest("hex")}.lock`;
+		const names = [
+			`.gjc-remnant-reap-${Buffer.from(destinationName).toString("hex")}-${crypto.randomUUID()}`,
+			"foreign-lock-entry",
+		];
+		const realReadExpected = ManagedSessionDescendantStore.prototype.readExpected;
+		const readSpy = vi.spyOn(ManagedSessionDescendantStore.prototype, "readExpected").mockImplementation(function (
+			this: ManagedSessionDescendantStore,
+			relativePath: string,
+		) {
+			if (names.some(name => relativePath.endsWith(`/locks/${name}`)))
+				throw new Error("unexpected_unbounded_protocol_lock_read");
+			return realReadExpected.call(this, relativePath);
+		});
+		try {
+			for (const name of names) {
+				const entryPath = path.join(locksPath, name);
+				try {
+					fs.writeFileSync(entryPath, "x".repeat(4097), { mode: 0o600 });
+					const before = filesystemSnapshot(fixture.root);
+					await expect(inspect([protocolInputFor(fixture.scope)])).rejects.toThrow(
+						"managed_gc_protocol_lock_role_invalid",
+					);
+					expect(fs.existsSync(entryPath)).toBe(true);
+					expect(filesystemSnapshot(fixture.root)).toEqual(before);
+				} finally {
+					if (fs.existsSync(entryPath)) fs.unlinkSync(entryPath);
+				}
+			}
+		} finally {
+			readSpy.mockRestore();
+		}
+	});
+
+	it("enforces descriptor-bound lock protocol size admission when a lock grows after lstat", async () => {
+		const fixture = await makeFixture();
+		const target = bindManagedGcSessionRetirementTarget(fixture.scope, fixture.transcriptPath);
+		await publishManagedGcSessionRetirementReceipt(fixture.scope, {
+			...target,
+			state: "prepared",
+			taskArtifactOwnerDeletionEvidence: fixture.evidence,
+		});
+		const inspect = managedGcProtocolScopeInspectorForScope(fixture.scope);
+		const locksPath = path.join(fixture.scope.directoryPath, ".gjc-managed-session-internal", "locks");
+		const lockName = `gc-retirement-${crypto.createHash("sha256").update("descriptor-bound-growth").digest("hex")}`;
+		const lock = await acquireManagedLock(
+			locksPath,
+			lockName,
+			fixture.context.rootAuthority,
+			fixture.context.securityPolicy,
+		);
+		const originalSize = fs.statSync(lock.path).size;
+		let grew = false;
+		const realOpenSync = fs.openSync;
+		const openSpy = vi.spyOn(fs, "openSync").mockImplementation(((
+			pathLike: fs.PathLike,
+			flags: fs.OpenMode,
+			mode?: fs.Mode,
+		) => {
+			if (!grew && pathLike === lock.path) {
+				grew = true;
+				fs.truncateSync(lock.path, 4097);
+			}
+			return realOpenSync(pathLike, flags, mode);
+		}) as typeof fs.openSync);
+		try {
+			await expect(inspect([protocolInputFor(fixture.scope)])).rejects.toThrow("managed_gc_protocol_lock_invalid");
+			expect(grew).toBe(true);
+		} finally {
+			openSpy.mockRestore();
+			fs.truncateSync(lock.path, originalSize);
+			await lock.release();
+		}
+	});
+
 	it("recovers a crash-left terminal-remnant reaper quarantine", async () => {
 		const fixture = await makeFixture();
 		const directory = path.join(fixture.root, ".remnant-reaper-recovery");

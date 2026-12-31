@@ -4793,6 +4793,19 @@ export const MANAGED_GC_PROTOCOL_ROLES: readonly ManagedGcProtocolRole[] = [
 	MANAGED_TOMBSTONES_DIRECTORY,
 ];
 const MANAGED_GC_PROTOCOL_MAX_ENTRIES = MANAGED_ARTIFACT_MAX_FILES;
+const MANAGED_GC_LOCK_PROTOCOL_MAX_BYTES = 4096;
+
+function managedGcLockProtocolBoundedRead(
+	name: string,
+): { readonly maxBytes: number; readonly capacityError: string } | undefined {
+	if (isPinnedLockStagingName(name))
+		return { maxBytes: MANAGED_GC_LOCK_PROTOCOL_MAX_BYTES, capacityError: "managed_gc_protocol_lock_role_invalid" };
+	if (isManagedLockQuarantineName(name))
+		return { maxBytes: 0, capacityError: "managed_gc_protocol_lock_quarantine_invalid" };
+	if (isManagedGcLockRoleName(name))
+		return { maxBytes: MANAGED_GC_LOCK_PROTOCOL_MAX_BYTES, capacityError: "managed_gc_protocol_lock_invalid" };
+	return undefined;
+}
 
 function managedGcProtocolDirectoryStat(pathname: string): fs.BigIntStats {
 	const stat = fs.lstatSync(pathname, { bigint: true });
@@ -4853,6 +4866,7 @@ function managedGcProtocolFileSnapshot(
 	relativePath: string,
 	receiptHistories?: Map<string, MutableManagedGcReceiptHistory>,
 	preReadSizeCheck?: (before: fs.BigIntStats) => void,
+	boundedRead?: { readonly maxBytes: number; readonly capacityError: string },
 ): {
 	readonly snapshot: ManagedFileSnapshot;
 	readonly identity: ManagedGcProtocolFileSnapshot;
@@ -4898,6 +4912,14 @@ function managedGcProtocolFileSnapshot(
 			snapshot = store.readExpectedBounded(relativePath, CLEANUP_RECEIPT_REPLAY_MAX_BYTES);
 		} catch (error) {
 			if (error instanceof Error && error.message === "artifact_capacity_exceeded") cleanupReceiptReplayCapacity();
+			throw error;
+		}
+	} else if (boundedRead) {
+		try {
+			snapshot = store.readExpectedBounded(relativePath, boundedRead.maxBytes);
+		} catch (error) {
+			if (error instanceof Error && error.message === "artifact_capacity_exceeded")
+				throw new Error(boundedRead.capacityError);
 			throw error;
 		}
 	} else {
@@ -5282,25 +5304,23 @@ function managedGcProtocolScopeInspectorWithOperation(
 									new Uint8Array(),
 									journals,
 								);
-							const lockPreReadSizeCheck =
-								role === MANAGED_LOCKS_DIRECTORY
-									? (before: fs.BigIntStats): void => {
-											if (isPinnedLockStagingName(name)) {
-												if (before.size > 4096n) throw new Error("managed_gc_protocol_lock_role_invalid");
-											} else if (isManagedLockQuarantineName(name)) {
-												if (before.size !== 0n)
-													throw new Error("managed_gc_protocol_lock_quarantine_invalid");
-											} else if (isManagedGcLockRoleName(name) && before.size > 4096n) {
-												throw new Error("managed_gc_protocol_lock_invalid");
-											}
-										}
-									: undefined;
+							const lockBoundedRead =
+								role === MANAGED_LOCKS_DIRECTORY ? managedGcLockProtocolBoundedRead(name) : undefined;
+							if (role === MANAGED_LOCKS_DIRECTORY && !lockBoundedRead)
+								throw new Error("managed_gc_protocol_lock_role_invalid");
+							const lockPreReadSizeCheck = lockBoundedRead
+								? (before: fs.BigIntStats): void => {
+										if (before.size > BigInt(lockBoundedRead.maxBytes))
+											throw new Error(lockBoundedRead.capacityError);
+									}
+								: undefined;
 							captured = managedGcProtocolFileSnapshot(
 								candidateScope,
 								store,
 								relative,
 								receiptHistories,
 								lockPreReadSizeCheck,
+								lockBoundedRead,
 							);
 							if (role === MANAGED_LOCKS_DIRECTORY) {
 								if (isPinnedLockStagingName(name)) {
