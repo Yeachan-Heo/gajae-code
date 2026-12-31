@@ -1120,8 +1120,9 @@ export interface AssistantMessage {
 	 * Bounded, redaction-safe failure classifier for a terminal provider/runtime
 	 * failure (a safe token matching `[A-Za-z0-9._-]{1,64}`), e.g.
 	 * `upstream_stream_interrupted`. Set by the provider/agent that owns the
-	 * classifier; never raw provider text and never a retry-admission fact (retry
-	 * policy keys on `transportFailure`, not on this diagnostic).
+	 * classifier; never raw provider text and not a retry-admission fact (retry
+	 * policy keys on `transportFailure`), with one exception: `invalid_tool_call`
+	 * admits the bounded retry under default retry settings.
 	 */
 	errorCode?: string;
 	errorKind?: AssistantErrorKind;
