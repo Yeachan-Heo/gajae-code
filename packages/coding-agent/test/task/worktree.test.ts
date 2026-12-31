@@ -1011,6 +1011,19 @@ describe("worktree isolation helpers", () => {
 		expect(starts).toBe(0);
 		expect(await fs.readFile(path.join(repo, "merged.txt"), "utf8")).toBe("base version\n");
 
+		const aborted = new AbortController();
+		aborted.abort();
+		await expect(
+			gitUtils.patch.applyText(repo, patchText, {
+				signal: aborted.signal,
+				onEffectStart: () => {
+					starts += 1;
+				},
+			}),
+		).rejects.toThrow("Operation aborted");
+		expect(starts).toBe(0);
+		expect(await fs.readFile(path.join(repo, "merged.txt"), "utf8")).toBe("base version\n");
+
 		await gitUtils.patch.applyText(repo, patchText, {
 			onEffectStart: () => {
 				starts += 1;

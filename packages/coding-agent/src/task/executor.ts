@@ -3037,15 +3037,20 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 				error = undefined;
 			} else if (!abortSignal.aborted) {
 				error = formatExecutionError(err);
+				const postFenceBeforeRequest = options.preflightDurable && preflightFenceCrossed && !llmRequestStarted;
 				if (options.preflightDurable && preflightFenceCrossed) {
-					const facts = transportFactsFromError(err) ?? transportFailureFacts(err);
-					preflightFailure = facts
-						? { kind: "transport", class: classifyFallbackTrigger(facts).class }
-						: { kind: "transport", class: "other" };
+					// A callback failure after finalized publication does not describe a
+					// transport failure; the transcript and artifacts are already visible.
+					if (!postFenceBeforeRequest) {
+						const facts = transportFactsFromError(err) ?? transportFailureFacts(err);
+						preflightFailure = facts
+							? { kind: "transport", class: classifyFallbackTrigger(facts).class }
+							: { kind: "transport", class: "other" };
+					}
 				} else if (options.preflightProbe || options.preflightDurable) {
 					preflightFailure = classifyAutoroutingPreflightFailure(err, preflightOperation);
 				}
-				if (!llmRequestStarted)
+				if (!llmRequestStarted && !postFenceBeforeRequest)
 					setupFailure = createSetupFailureSummary(err instanceof AggregateError ? error : err);
 			}
 		} finally {

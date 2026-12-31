@@ -26,6 +26,7 @@ import {
 	SessionManager,
 	SessionManagerTestHooks,
 } from "../src/session/session-manager";
+import * as executorModule from "../src/task/executor";
 import {
 	createManagedTaskPersistence,
 	type ExecutorOptions,
@@ -34,6 +35,7 @@ import {
 } from "../src/task/executor";
 import {
 	type AgentDefinition,
+	type SingleResult,
 	type SubagentLifecyclePayload,
 	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
 	type TaskParams,
@@ -113,8 +115,10 @@ async function countArtifactFilesContaining(dir: string, needle: string): Promis
 	let count = 0;
 	for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
 		const entryPath = path.join(dir, entry.name);
-		if (entry.isDirectory()) count += await countArtifactFilesContaining(entryPath, needle);
-		else if (entry.isFile() && !entry.name.endsWith(".jsonl")) {
+		if (entry.isDirectory()) {
+			if (entry.name === ".gjc-recovery" || entry.name === ".staging") continue;
+			count += await countArtifactFilesContaining(entryPath, needle);
+		} else if (entry.isFile() && !entry.name.endsWith(".jsonl")) {
 			const contents = await fs.readFile(entryPath).catch(() => undefined);
 			if (contents?.includes(needle)) count += 1;
 		}
@@ -3634,6 +3638,8 @@ describe("public SDK Task execution retains its admitted workspace across move",
 
 	it("phase proof: finalizes staged start before a synchronous change-listener authority swap", async () => {
 		const marker = "phase-proof-change-listener-marker";
+		const artifactMarker = "phase-proof-change-artifact-marker";
+		let publishedArtifactId: string | undefined;
 		const harness = await createHarness(
 			async context => {
 				if (!contextContainsMarker(context, marker)) return stopReply("Parent notification received.");
@@ -3668,6 +3674,15 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			parent.releaseArtifactManager(adopted);
 			adopted.getManagedStore()?.close();
 		};
+		const realCommit = SessionManager.prototype.commitStaged;
+		const commitSpy = vi.spyOn(SessionManager.prototype, "commitStaged").mockImplementation(async function (
+			this: SessionManager,
+			options?: { deferArtifactFinalize?: boolean },
+		) {
+			const artifactId = await this.saveArtifact(artifactMarker, "tool");
+			if (artifactId) publishedArtifactId = artifactId;
+			return realCommit.call(this, options);
+		});
 		const unsubscribe = harness.manager.onChange(() => {
 			if (swapped) return;
 			const record = harness.manager.getSubagentRecords().find(entry => entry.subagentId.endsWith("A-first"));
@@ -3701,10 +3716,19 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			const recovery = path.join(originalArtifactsDir, ".gjc-recovery");
 			const retained = fsSync.existsSync(recovery) ? await countFilesContaining(recovery, marker) : 0;
 			expect(await countFilesContaining(originalArtifactsDir, marker)).toBeGreaterThan(retained);
+			expect(publishedArtifactId).toBeDefined();
+			const publishedPath = await originalParentArtifacts.getPath(publishedArtifactId!);
+			expect(publishedPath).not.toBeNull();
+			expect(publishedPath!).not.toContain(`${path.sep}.gjc-recovery${path.sep}`);
+			expect(publishedPath!.endsWith(".jsonl")).toBe(false);
+			expect(await originalParentArtifacts.readRange(publishedArtifactId!)).toBe(artifactMarker);
+			expect(await countArtifactFilesContaining(originalArtifactsDir, artifactMarker)).toBeGreaterThan(0);
+			expect(await countFilesContaining(replacementDir, artifactMarker)).toBe(0);
 			expect(await countFilesContaining(replacementDir, marker)).toBe(0);
 		} finally {
 			unsubscribe();
 			restoreReplacement();
+			commitSpy.mockRestore();
 			finalizeSpy.mockRestore();
 			setAgentDir(previousDir);
 			await harness.dispose();
@@ -3713,6 +3737,8 @@ describe("public SDK Task execution retains its admitted workspace across move",
 
 	it("phase proof: finalizes staged start before a synchronous started-listener authority swap", async () => {
 		const marker = "phase-proof-started-listener-marker";
+		const artifactMarker = "phase-proof-started-artifact-marker";
+		let publishedArtifactId: string | undefined;
 		const harness = await createHarness(
 			async context => {
 				if (!contextContainsMarker(context, marker)) return stopReply("Parent notification received.");
@@ -3747,6 +3773,15 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			parent.releaseArtifactManager(adopted);
 			adopted.getManagedStore()?.close();
 		};
+		const realCommit = SessionManager.prototype.commitStaged;
+		const commitSpy = vi.spyOn(SessionManager.prototype, "commitStaged").mockImplementation(async function (
+			this: SessionManager,
+			options?: { deferArtifactFinalize?: boolean },
+		) {
+			const artifactId = await this.saveArtifact(artifactMarker, "tool");
+			if (artifactId) publishedArtifactId = artifactId;
+			return realCommit.call(this, options);
+		});
 		const unsubscribe = harness.eventBus.on(TASK_SUBAGENT_LIFECYCLE_CHANNEL, data => {
 			const lifecycle = data as SubagentLifecyclePayload;
 			if (swapped || lifecycle.status !== "started" || lifecycle.description !== "phase proof started listener")
@@ -3778,10 +3813,19 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			const recovery = path.join(originalArtifactsDir, ".gjc-recovery");
 			const retained = fsSync.existsSync(recovery) ? await countFilesContaining(recovery, marker) : 0;
 			expect(await countFilesContaining(originalArtifactsDir, marker)).toBeGreaterThan(retained);
+			expect(publishedArtifactId).toBeDefined();
+			const publishedPath = await originalParentArtifacts.getPath(publishedArtifactId!);
+			expect(publishedPath).not.toBeNull();
+			expect(publishedPath!).not.toContain(`${path.sep}.gjc-recovery${path.sep}`);
+			expect(publishedPath!.endsWith(".jsonl")).toBe(false);
+			expect(await originalParentArtifacts.readRange(publishedArtifactId!)).toBe(artifactMarker);
+			expect(await countArtifactFilesContaining(originalArtifactsDir, artifactMarker)).toBeGreaterThan(0);
+			expect(await countFilesContaining(replacementDir, artifactMarker)).toBe(0);
 			expect(await countFilesContaining(replacementDir, marker)).toBe(0);
 		} finally {
 			unsubscribe();
 			restoreReplacement();
+			commitSpy.mockRestore();
 			finalizeSpy.mockRestore();
 			setAgentDir(previousDir);
 			await harness.dispose();
@@ -3815,6 +3859,13 @@ describe("public SDK Task execution retains its admitted workspace across move",
 		const registerSpy = vi.spyOn(harness.manager, "registerLiveHandle").mockImplementation(() => {
 			throw new Error("phase proof live handle registration failed");
 		});
+		const realRunSubprocess = executorModule.runSubprocess;
+		let finalResult: SingleResult | undefined;
+		const runSpy = vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			const result = await realRunSubprocess(options);
+			finalResult = result;
+			return result;
+		});
 		try {
 			setAgentDir(harness.root);
 			const jobId = await admit(harness, "phase-proof-registration", [
@@ -3829,12 +3880,20 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			expect(registerSpy).toHaveBeenCalled();
 			expect(finalized).toBe(true);
 			expect(recordFor(harness.manager, "A-first")?.status).toBe("failed");
+			const failedJob = harness.manager.getJob(jobId);
+			expect(failedJob?.errorText).toContain("Task failed; error recorded.");
+			expect(failedJob?.setupFailureSummary).toBeUndefined();
+			expect(finalResult?.preflightFenceCrossed).toBe(true);
+			expect(finalResult?.preflightCommitFailure).toBe(true);
+			expect(finalResult?.setupFailure).toBeUndefined();
+			expect(finalResult?.preflightFailure).toBeUndefined();
 			expect(await fs.readFile(path.join(originalArtifactsDir, "0-A-first.jsonl"), "utf8")).toContain(marker);
 			const recovery = path.join(originalArtifactsDir, ".gjc-recovery");
 			const retained = fsSync.existsSync(recovery) ? await countFilesContaining(recovery, marker) : 0;
 			expect(await countFilesContaining(originalArtifactsDir, marker)).toBeGreaterThan(retained);
 		} finally {
 			registerSpy.mockRestore();
+			runSpy.mockRestore();
 			finalizeSpy.mockRestore();
 			setAgentDir(previousDir);
 			await harness.dispose();

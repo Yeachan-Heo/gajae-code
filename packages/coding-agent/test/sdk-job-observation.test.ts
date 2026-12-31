@@ -1437,6 +1437,51 @@ describe("job tool delivery proof regressions", () => {
 		}
 	});
 
+	test("phase proof: foreign live job preserves observer-owned monitor tombstone purge ordering", async () => {
+		const value = manager(0);
+		const tool = new JobTool(jobToolSession(value, "0-Owner", "tombstone-order"));
+		const sharedId = "tombstone-order-shared";
+		let purged = 0;
+		value.register("bash", "owned monitor", async () => "done", {
+			id: sharedId,
+			ownerId: "0-Owner",
+			metadata: { monitor: true },
+			lifecycle: {
+				onTombstonePurge: () => {
+					purged += 1;
+				},
+			},
+		});
+		const monitorDone = value.getJob(sharedId)!.promise;
+		await monitorDone;
+		const deadline = Date.now() + 2_000;
+		while (value.getJob(sharedId) !== undefined && Date.now() < deadline) await Bun.sleep(1);
+		expect(value.getJob(sharedId)).toBeUndefined();
+		expect(value.getMonitorTombstone(sharedId, { ownerId: "0-Owner" })).toBeDefined();
+
+		const release = Promise.withResolvers<string>();
+		value.register("bash", "foreign live", async () => release.promise, {
+			id: sharedId,
+			ownerId: "0-Other",
+		});
+		const foreignDone = value.getJob(sharedId)!.promise;
+		try {
+			const result = await tool.execute("tombstone-order", { cancel: [sharedId] });
+			expect(purged).toBe(1);
+			expect(value.getMonitorTombstone(sharedId, { ownerId: "0-Owner" })).toBeUndefined();
+			expect(result.details?.cancelled?.[0]?.status).toBe("already_completed");
+			const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+			expect(text).toContain("Monitor job");
+			expect(text).toContain("purged queued notifications");
+			expect(value.getJob(sharedId)?.status).toBe("running");
+			expect(value.getJob(sharedId)?.ownerId).toBe("0-Other");
+			expect(value.getJob(sharedId)?.abortController.signal.aborted).toBe(false);
+		} finally {
+			release.resolve("finished");
+			await foreignDone;
+		}
+	});
+
 	test("custody proof: cancel + poll + tail pin the pre-wait generation against a same-owner reused ID", async () => {
 		resetTerminalAbortRegistriesForTests();
 		let unsubscribe: (() => void) | undefined;
