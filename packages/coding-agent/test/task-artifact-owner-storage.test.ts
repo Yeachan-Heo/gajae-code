@@ -682,7 +682,7 @@ describe("verified storage consumes task artifact owners", () => {
 		);
 		try {
 			fs.mkdirSync(directory, { mode: 0o700 });
-			fs.writeFileSync(remnantPath, "", { mode: 0o600 });
+			await Bun.write(remnantPath, "", { mode: 0o600 });
 			const old = new Date(Date.now() - 60 * 60 * 1000);
 			fs.utimesSync(remnantPath, old, old);
 			fs.renameSync(remnantPath, quarantinePath);

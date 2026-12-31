@@ -91,7 +91,7 @@ describe.skipIf(process.platform === "win32")("Unix pinned lock custody proof", 
 		const root = await temporaryDirectory();
 		const lock = path.join(root, "scope.lock");
 		const existing = '{"attemptId":"winner"}\n';
-		await fs.writeFile(lock, existing);
+		await Bun.write(lock, existing);
 		await fs.chmod(lock, 0o600);
 		const before = await fs.stat(lock, { bigint: true });
 		const parent = await fs.stat(root, { bigint: true });
@@ -112,7 +112,7 @@ describe.skipIf(process.platform === "win32")("Unix pinned lock custody proof", 
 			mode: before.mode,
 			size: before.size,
 		});
-		expect(await fs.readFile(lock, "utf8")).toBe(existing);
+		expect(await Bun.file(lock).text()).toBe(existing);
 		expect(await fs.readdir(root)).toEqual(["scope.lock"]);
 	});
 });
@@ -1701,7 +1701,7 @@ setTimeout(() => { try { fs.closeSync(fd); } catch {} process.exit(0); }, Number
 		const child = path.join(tree, "child");
 		const file = path.join(child, "state.jsonl");
 		await fs.mkdir(child, { recursive: true });
-		await fs.writeFile(file, "stable artifacts");
+		await Bun.write(file, "stable artifacts");
 		const renameUntilDistinct = async (target: string, away: string) => {
 			const deadline = Date.now() + 5000;
 			let stat = await fs.stat(target, { bigint: true });
@@ -1709,7 +1709,7 @@ setTimeout(() => { try { fs.closeSync(fd); } catch {} process.exit(0); }, Number
 				if (Date.now() > deadline) throw new Error(`ChangeTime did not diverge for ${target}`);
 				await fs.rename(target, away);
 				await fs.rename(away, target);
-				await new Promise(resolve => setTimeout(resolve, 20));
+				await Bun.sleep(20);
 				stat = await fs.stat(target, { bigint: true });
 			}
 			return stat;
@@ -1720,7 +1720,7 @@ setTimeout(() => { try { fs.closeSync(fd); } catch {} process.exit(0); }, Number
 			if (Date.now() > fileDeadline) throw new Error(`ChangeTime did not diverge for ${file}`);
 			await fs.chmod(file, 0o444);
 			await fs.chmod(file, 0o644);
-			await new Promise(resolve => setTimeout(resolve, 20));
+			await Bun.sleep(20);
 			fileStat = await fs.stat(file, { bigint: true });
 		}
 		const childStat = await renameUntilDistinct(child, path.join(parent, "child-away"));
@@ -1768,7 +1768,7 @@ setTimeout(() => { try { fs.closeSync(fd); } catch {} process.exit(0); }, Number
 		expect(created).toBe(`${stat.dev}:${stat.ino}`);
 		expect(stat.nlink).toBe(1n);
 		expect(stat.size).toBe(BigInt(Buffer.byteLength(record)));
-		expect(await fs.readFile(lock, "utf8")).toBe(record);
+		expect(await Bun.file(lock).text()).toBe(record);
 		expect(verifyOwnerOnlyPathSecurityExpected(lock, "file", stat.dev, stat.ino)).toEqual({ ok: true });
 		expect(await fs.readdir(root)).toEqual(["scope.lock"]);
 	});
@@ -1777,7 +1777,7 @@ setTimeout(() => { try { fs.closeSync(fd); } catch {} process.exit(0); }, Number
 		const root = await temporaryDirectory();
 		const lock = path.join(root, "scope.lock");
 		const existing = '{"attemptId":"winner"}\n';
-		await fs.writeFile(lock, existing);
+		await Bun.write(lock, existing);
 		await fs.chmod(lock, 0o600);
 		const before = await fs.stat(lock, { bigint: true });
 		const parent = await parentIdentity(lock);
@@ -1795,7 +1795,7 @@ setTimeout(() => { try { fs.closeSync(fd); } catch {} process.exit(0); }, Number
 			ino: before.ino,
 			size: before.size,
 		});
-		expect(await fs.readFile(lock, "utf8")).toBe(existing);
+		expect(await Bun.file(lock).text()).toBe(existing);
 		expect(await fs.readdir(root)).toEqual(["scope.lock"]);
 
 		const occupied = path.join(root, "directory.lock");
@@ -1836,7 +1836,7 @@ setTimeout(() => { try { fs.closeSync(fd); } catch {} process.exit(0); }, Number
 		const lock = path.join(root, "scope.lock");
 		const interrupted = path.join(root, ".gjc-pinned-lock-stage-interrupted");
 		const partial = '{"attemptId":"interrupted"}';
-		await fs.writeFile(interrupted, partial);
+		await Bun.write(interrupted, partial);
 		expect(await fs.readdir(root)).toEqual([".gjc-pinned-lock-stage-interrupted"]);
 		await expect(fs.stat(lock)).rejects.toMatchObject({ code: "ENOENT" });
 
@@ -1850,8 +1850,8 @@ setTimeout(() => { try { fs.closeSync(fd); } catch {} process.exit(0); }, Number
 		);
 		const stat = await fs.stat(lock, { bigint: true });
 		expect(created).toBe(`${stat.dev}:${stat.ino}`);
-		expect(await fs.readFile(lock, "utf8")).toBe(record);
-		expect(await fs.readFile(interrupted, "utf8")).toBe(partial);
+		expect(await Bun.file(lock).text()).toBe(record);
+		expect(await Bun.file(interrupted).text()).toBe(partial);
 		expect((await fs.readdir(root)).sort()).toEqual([".gjc-pinned-lock-stage-interrupted", "scope.lock"]);
 		expect(verifyOwnerOnlyPathSecurityExpected(lock, "file", stat.dev, stat.ino)).toEqual({ ok: true });
 	});

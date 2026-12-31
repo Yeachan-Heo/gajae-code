@@ -996,7 +996,7 @@ describe("owner-aware disk session retirement", () => {
 					const detachedPath = path.join(path.dirname(fixture.transcriptPath), detachedName);
 					fs.renameSync(sibling, detachedPath);
 					const retainedMarker = path.join(detachedPath, markerName);
-					const transcript = fs.readFileSync(fixture.transcriptPath);
+					const transcript = Buffer.from(await Bun.file(fixture.transcriptPath).bytes());
 					const owner = snapshotTree(fixture.ownerPath);
 					const detached = snapshotTree(detachedPath);
 					const journal = journalRecords(fixture.scope.directoryPath);
@@ -1015,7 +1015,7 @@ describe("owner-aware disk session retirement", () => {
 							expect(record?.task_artifact_owner_retired).toBeUndefined();
 							expect(record?.task_artifact_owner_payload_retired).toBeUndefined();
 							expect(report.totals.failed).toBeGreaterThan(0);
-							expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcript);
+							expect(Buffer.from(await Bun.file(fixture.transcriptPath).bytes())).toEqual(transcript);
 							expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
 							expect(snapshotTree(detachedPath)).toEqual(detached);
 							if (markerKind === "dangling") expect(fs.readlinkSync(retainedMarker)).toBe("absent");
@@ -1263,9 +1263,9 @@ describe("owner-aware disk session retirement", () => {
 		TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = resolveDirectoryIdentity;
 		const fixture = makeFixture();
 		const { receipt } = await publishArtifactsRemoved(fixture);
-		const transcript = fs.readFileSync(fixture.transcriptPath);
+		const transcript = Buffer.from(await Bun.file(fixture.transcriptPath).bytes());
 		const restored = path.join(fixture.root, "restored-transcript.jsonl");
-		fs.writeFileSync(restored, transcript, { mode: 0o600 });
+		await Bun.write(restored, transcript, { mode: 0o600 });
 		fs.renameSync(restored, fixture.transcriptPath);
 		expect(await readManagedGcSessionRetirementReceipt(fixture.scope, fixture.transcriptPath)).toEqual(receipt);
 	});
@@ -1290,10 +1290,10 @@ describe("owner-aware disk session retirement", () => {
 		const persisted = await publishPrepared(fixture);
 		const currentDev = BigInt(fixture.locator.directoryDev);
 		const oldDev = (currentDev + 1n) & 0xffffffffn;
-		const header = JSON.parse(fs.readFileSync(fixture.transcriptPath, "utf8").split("\n")[0]!);
+		const header = JSON.parse((await Bun.file(fixture.transcriptPath).text()).split("\n")[0]!);
 		header.taskArtifactOwner = { ...header.taskArtifactOwner, directoryDev: oldDev.toString() };
 		const bytes = Buffer.from(`${JSON.stringify(header)}\n`);
-		fs.writeFileSync(fixture.transcriptPath, bytes, { mode: 0o600 });
+		await Bun.write(fixture.transcriptPath, bytes, { mode: 0o600 });
 		const transcriptStat = fs.lstatSync(fixture.transcriptPath, { bigint: true });
 		const preparedRecord = journalRecords(fixture.scope.directoryPath).find(
 			entry => entry.record.state === "prepared" && entry.record.transcriptPath === fixture.transcriptPath,
@@ -1306,7 +1306,7 @@ describe("owner-aware disk session retirement", () => {
 			"win32",
 			volumeGuid,
 		);
-		fs.writeFileSync(
+		await Bun.write(
 			preparedRecord.path,
 			`${JSON.stringify({
 				...preparedRecord.record,
@@ -1323,7 +1323,7 @@ describe("owner-aware disk session retirement", () => {
 			{ mode: 0o600 },
 		);
 		const restored = path.join(fixture.root, "restored-serial-transcript.jsonl");
-		fs.writeFileSync(restored, bytes, { mode: 0o600 });
+		await Bun.write(restored, bytes, { mode: 0o600 });
 		fs.renameSync(restored, fixture.transcriptPath);
 		const receipt = await readManagedGcSessionRetirementReceiptReadOnly(fixture.scope, fixture.transcriptPath);
 		expect(receipt?.state).toBe("prepared");
@@ -1615,7 +1615,7 @@ describe("owner-aware disk session retirement", () => {
 		const fixture = makeFixture();
 		await backdate(fixture.transcriptPath, 90);
 		const { receipt } = await publishArtifactsRemoved(fixture);
-		const transcript = fs.readFileSync(fixture.transcriptPath);
+		const transcript = Buffer.from(await Bun.file(fixture.transcriptPath).bytes());
 		fs.unlinkSync(fixture.transcriptPath);
 		writeSession(fixture.scope, "newest-session", fixture.cwd);
 		const owner = snapshotTree(fixture.ownerPath);
@@ -1639,7 +1639,7 @@ describe("owner-aware disk session retirement", () => {
 			const record = report.surfaces.sessions.records.find(item => item.path === fixture.transcriptPath);
 			expect(record?.action).toBe("reclaim_failed");
 			expect(record?.reason).toContain("task_artifact_owner_orphan_transcript_reappeared");
-			expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcript);
+			expect(Buffer.from(await Bun.file(fixture.transcriptPath).bytes())).toEqual(transcript);
 			expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
 			expect(journalRecords(fixture.scope.directoryPath)).toEqual(journal);
 			expect(await readManagedGcSessionRetirementReceipt(fixture.scope, fixture.transcriptPath)).toEqual(receipt);
@@ -1896,7 +1896,7 @@ describe("owner-aware disk session retirement", () => {
 				"prepared",
 			);
 			const owner = snapshotTree(fixture.ownerPath);
-			const transcript = fs.readFileSync(fixture.transcriptPath);
+			const transcript = Buffer.from(await Bun.file(fixture.transcriptPath).bytes());
 			const quarantine = snapshotTree(quarantinePath);
 			const before = snapshotTree(fixture.root);
 			for (const prune of [false, true]) {
@@ -1911,7 +1911,7 @@ describe("owner-aware disk session retirement", () => {
 					"retention_incomplete: artifact_quarantine_unattributed: prepared_artifact_effect_unknown",
 				);
 				expect(snapshotTree(fixture.root)).toEqual(before);
-				expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcript);
+				expect(Buffer.from(await Bun.file(fixture.transcriptPath).bytes())).toEqual(transcript);
 				expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
 				expect(snapshotTree(quarantinePath)).toEqual(quarantine);
 				expect(journalRecords(fixture.scope.directoryPath)).toEqual(journal);
@@ -1946,7 +1946,7 @@ describe("owner-aware disk session retirement", () => {
 			const candidate = listed.owned.find(entry => entry.path === fixture.transcriptPath);
 			if (!candidate) throw new Error("fixture_candidate_missing");
 			const owner = snapshotTree(fixture.ownerPath);
-			const transcript = fs.readFileSync(fixture.transcriptPath);
+			const transcript = Buffer.from(await Bun.file(fixture.transcriptPath).bytes());
 			const quarantine = snapshotTree(quarantinePath);
 			const journal = journalRecords(fixture.scope.directoryPath);
 			const result = await deleteManagedSessionCandidate(fixture.scope, candidate);
@@ -1955,7 +1955,7 @@ describe("owner-aware disk session retirement", () => {
 				expect(result.message).toContain(
 					version === 2 ? "artifact_quarantine_retained" : "artifact_quarantine_unattributed",
 				);
-			expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcript);
+			expect(Buffer.from(await Bun.file(fixture.transcriptPath).bytes())).toEqual(transcript);
 			expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
 			expect(snapshotTree(quarantinePath)).toEqual(quarantine);
 			expect(journalRecords(fixture.scope.directoryPath)).toEqual(journal);
@@ -2001,13 +2001,13 @@ describe("owner-aware disk session retirement", () => {
 		const candidate = listed.owned.find(entry => entry.path === fixture.transcriptPath);
 		if (!candidate) throw new Error("fixture_candidate_missing");
 		const owner = snapshotTree(fixture.ownerPath);
-		const transcript = fs.readFileSync(fixture.transcriptPath);
+		const transcript = Buffer.from(await Bun.file(fixture.transcriptPath).bytes());
 		const quarantine = snapshotTree(quarantinePath);
 		const journal = journalRecords(fixture.scope.directoryPath);
 		const result = await deleteManagedSessionCandidate(fixture.scope, candidate);
 		expect(result.kind).toBe("error");
 		if (result.kind === "error") expect(result.message).toContain("artifact_quarantine_retained");
-		expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcript);
+		expect(Buffer.from(await Bun.file(fixture.transcriptPath).bytes())).toEqual(transcript);
 		expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
 		expect(snapshotTree(quarantinePath)).toEqual(quarantine);
 		expect(journalRecords(fixture.scope.directoryPath)).toEqual(journal);
@@ -2049,13 +2049,13 @@ describe("owner-aware disk session retirement", () => {
 		const candidate = listed.owned.find(entry => entry.path === fixture.transcriptPath);
 		if (!candidate) throw new Error("fixture_candidate_missing");
 		const owner = snapshotTree(fixture.ownerPath);
-		const transcript = fs.readFileSync(fixture.transcriptPath);
+		const transcript = Buffer.from(await Bun.file(fixture.transcriptPath).bytes());
 		const late = snapshotTree(sibling);
 		const journal = journalRecords(fixture.scope.directoryPath);
 		const result = await deleteManagedSessionCandidate(fixture.scope, candidate);
 		expect(result.kind).toBe("error");
 		if (result.kind === "error") expect(result.message).toContain("artifact_directory_changed");
-		expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcript);
+		expect(Buffer.from(await Bun.file(fixture.transcriptPath).bytes())).toEqual(transcript);
 		expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
 		expect(snapshotTree(sibling)).toEqual(late);
 		expect(journalRecords(fixture.scope.directoryPath)).toEqual(journal);
@@ -2115,7 +2115,7 @@ describe("owner-aware disk session retirement", () => {
 		const designatedRemoving = path.join(path.dirname(fixture.transcriptPath), `${quarantineName}.removing`);
 		fs.renameSync(sibling, designatedRemoving);
 		await Bun.write(path.join(designatedRemoving, "next-id"), "counter", { mode: 0o600 });
-		const transcript = fs.readFileSync(fixture.transcriptPath);
+		const transcript = Buffer.from(await Bun.file(fixture.transcriptPath).bytes());
 		const owner = snapshotTree(fixture.ownerPath);
 		const journal = journalRecords(fixture.scope.directoryPath);
 		const quarantine = snapshotTree(designatedRemoving);
@@ -2131,7 +2131,7 @@ describe("owner-aware disk session retirement", () => {
 			prepared,
 		);
 		expect(journalRecords(fixture.scope.directoryPath)).toEqual(journal);
-		expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcript);
+		expect(Buffer.from(await Bun.file(fixture.transcriptPath).bytes())).toEqual(transcript);
 		expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
 		expect(snapshotTree(designatedRemoving)).toEqual(quarantine);
 		expect(await Bun.file(path.join(designatedRemoving, "next-id")).text()).toBe("counter");
@@ -2184,7 +2184,7 @@ describe("owner-aware disk session retirement", () => {
 				fs.mkdirSync(quarantinePath, { mode: 0o700 });
 				await Bun.write(path.join(quarantinePath, "next-id"), "counter", { mode: 0o600 });
 				const owner = snapshotTree(fixture.ownerPath);
-				const transcript = orphan ? undefined : fs.readFileSync(fixture.transcriptPath);
+				const transcript = orphan ? undefined : Buffer.from(await Bun.file(fixture.transcriptPath).bytes());
 				const before = snapshotTree(fixture.root);
 				const journal = journalRecords(fixture.scope.directoryPath);
 				for (const prune of [false, true]) {
@@ -2200,7 +2200,7 @@ describe("owner-aware disk session retirement", () => {
 					expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
 					expect(journalRecords(fixture.scope.directoryPath)).toEqual(journal);
 					expect(await Bun.file(path.join(quarantinePath, "next-id")).text()).toBe("counter");
-					if (transcript) expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcript);
+					if (transcript) expect(Buffer.from(await Bun.file(fixture.transcriptPath).bytes())).toEqual(transcript);
 					expect(
 						await readManagedGcSessionRetirementReceiptReadOnly(fixture.scope, fixture.transcriptPath),
 					).toEqual(removed);
@@ -2233,7 +2233,7 @@ describe("owner-aware disk session retirement", () => {
 		fs.rmdirSync(fixture.cwd);
 		const beforeDry = snapshotTree(fixture.root);
 		const ownerA = snapshotTree(fixture.ownerPath);
-		const transcriptA = fs.readFileSync(fixture.transcriptPath);
+		const transcriptA = Buffer.from(await Bun.file(fixture.transcriptPath).bytes());
 		const journalA = journalRecords(fixture.scope.directoryPath);
 		for (const prune of [false, true]) {
 			const report = await runGc(fixture, prune);
@@ -2250,7 +2250,7 @@ describe("owner-aware disk session retirement", () => {
 			expect(fs.existsSync(newestB)).toBe(true);
 			expect(fs.existsSync(preservedMarker)).toBe(true);
 			expect(snapshotTree(fixture.ownerPath)).toEqual(ownerA);
-			expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcriptA);
+			expect(Buffer.from(await Bun.file(fixture.transcriptPath).bytes())).toEqual(transcriptA);
 			expect(journalRecords(fixture.scope.directoryPath)).toEqual(journalA);
 			if (!prune) expect(snapshotTree(fixture.root)).toEqual(beforeDry);
 		}
@@ -2297,7 +2297,7 @@ describe("owner-aware disk session retirement", () => {
 		const renamedLog = path.join(renamedArtifacts, "3.bash.log");
 		const renamedMarker = path.join(renamedArtifacts, ".artifact-id-9");
 		writeSession(fixture.scope, "newest-session", fixture.cwd);
-		const transcript = fs.readFileSync(renamedTranscript);
+		const transcript = Buffer.from(await Bun.file(renamedTranscript).bytes());
 		const owner = snapshotTree(fixture.ownerPath);
 		const journal = journalRecords(fixture.scope.directoryPath);
 		const before = snapshotTree(fixture.root);
@@ -2312,7 +2312,7 @@ describe("owner-aware disk session retirement", () => {
 				expect(record?.reason).toBe("retirement_journal_protected");
 			}
 			expect(snapshotTree(fixture.root)).toEqual(before);
-			expect(fs.readFileSync(renamedTranscript)).toEqual(transcript);
+			expect(Buffer.from(await Bun.file(renamedTranscript).bytes())).toEqual(transcript);
 			expect(await Bun.file(renamedLog).text()).toBe("prepared output");
 			expect(fs.existsSync(renamedMarker)).toBe(true);
 			expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
@@ -2357,7 +2357,7 @@ describe("owner-aware disk session retirement", () => {
 		const retired = await readManagedGcSessionRetirementReceiptReadOnly(fixture.scope, fixture.transcriptPath);
 		if (retired?.state !== "owner_retired") throw new Error(`fixture_owner_retired_missing:${retired?.state}`);
 		expect(retired.taskArtifactOwnerRetirementOutcome?.kind).toBe("completed");
-		const transcript = fs.readFileSync(fixture.transcriptPath);
+		const transcript = Buffer.from(await Bun.file(fixture.transcriptPath).bytes());
 		const journal = journalRecords(fixture.scope.directoryPath);
 		expect(journal.map(entry => entry.record.state).sort()).toEqual([
 			"artifacts_removed",
@@ -2416,7 +2416,7 @@ describe("owner-aware disk session retirement", () => {
 			error: expectedError,
 			task_artifact_owner_retired: true,
 		});
-		expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcript);
+		expect(Buffer.from(await Bun.file(fixture.transcriptPath).bytes())).toEqual(transcript);
 		expect(await Bun.file(path.join(quarantine, "next-id")).text()).toBe("1");
 		if (!quarantineSnapshot) throw new Error("Missing injected quarantine snapshot");
 		expect(snapshotTree(quarantine)).toEqual(quarantineSnapshot);
@@ -2456,7 +2456,7 @@ describe("owner-aware disk session retirement", () => {
 		const renamedLog = path.join(renamedArtifacts, "3.bash.log");
 		const renamedHighestClaim = path.join(renamedArtifacts, ".artifact-id-9");
 		expect(new ManagedGcArtifactJournal().isProtected(fixture.scope, renamedTranscript)).toBe(true);
-		const transcript = fs.readFileSync(renamedTranscript);
+		const transcript = Buffer.from(await Bun.file(renamedTranscript).bytes());
 		const owner = snapshotTree(fixture.ownerPath);
 		const journal = journalRecords(fixture.scope.directoryPath);
 		const before = snapshotTree(fixture.root);
@@ -2471,7 +2471,7 @@ describe("owner-aware disk session retirement", () => {
 				expect(record?.reason).toBe("retirement_journal_protected");
 			}
 			expect(snapshotTree(fixture.root)).toEqual(before);
-			expect(fs.readFileSync(renamedTranscript)).toEqual(transcript);
+			expect(Buffer.from(await Bun.file(renamedTranscript).bytes())).toEqual(transcript);
 			expect(await Bun.file(renamedLog).text()).toBe("prepared output");
 			expect(fs.existsSync(renamedHighestClaim)).toBe(true);
 			expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
@@ -2516,7 +2516,7 @@ describe("owner-aware disk session retirement", () => {
 		const renamedLog = path.join(renamedArtifacts, "3.bash.log");
 		const renamedHighestClaim = path.join(renamedArtifacts, ".artifact-id-9");
 		expect(new ManagedGcArtifactJournal().isProtected(fixture.scope, renamedTranscript)).toBe(true);
-		const transcript = fs.readFileSync(renamedTranscript);
+		const transcript = Buffer.from(await Bun.file(renamedTranscript).bytes());
 		const owner = snapshotTree(fixture.ownerPath);
 		const journal = journalRecords(fixture.scope.directoryPath);
 		const before = snapshotTree(fixture.root);
@@ -2531,7 +2531,7 @@ describe("owner-aware disk session retirement", () => {
 				expect(record?.reason).toBe("retirement_journal_protected");
 			}
 			expect(snapshotTree(fixture.root)).toEqual(before);
-			expect(fs.readFileSync(renamedTranscript)).toEqual(transcript);
+			expect(Buffer.from(await Bun.file(renamedTranscript).bytes())).toEqual(transcript);
 			expect(await Bun.file(renamedLog).text()).toBe("prepared output");
 			expect(fs.existsSync(renamedHighestClaim)).toBe(true);
 			expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
@@ -2586,7 +2586,7 @@ describe("owner-aware disk session retirement", () => {
 		// the completed artifact phase on hosts that defer cleanup.
 		const prepared = await publishPrepared(fixture, 1);
 		expect(prepared.receipt.state).toBe("prepared");
-		const transcript = fs.readFileSync(fixture.transcriptPath);
+		const transcript = Buffer.from(await Bun.file(fixture.transcriptPath).bytes());
 		const owner = snapshotTree(fixture.ownerPath);
 		const journal = journalRecords(fixture.scope.directoryPath);
 		let injected = false;
@@ -2609,7 +2609,7 @@ describe("owner-aware disk session retirement", () => {
 		const record = report.surfaces.sessions.records.find(item => item.path === fixture.transcriptPath);
 		expect(record?.action).not.toBe("reclaimed");
 		expect(record?.reason).toContain("artifact_directory_changed");
-		expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcript);
+		expect(Buffer.from(await Bun.file(fixture.transcriptPath).bytes())).toEqual(transcript);
 		expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
 		expect(await Bun.file(log).text()).toBe("reappeared output");
 		expect(journalRecords(fixture.scope.directoryPath)).toEqual(journal);
@@ -2628,7 +2628,7 @@ describe("owner-aware disk session retirement", () => {
 		const log = path.join(sibling, "3.bash.log");
 		fs.mkdirSync(sibling, { mode: 0o700 });
 		await Bun.write(log, "reappeared output", { mode: 0o600 });
-		const transcript = fs.readFileSync(fixture.transcriptPath);
+		const transcript = Buffer.from(await Bun.file(fixture.transcriptPath).bytes());
 		const owner = snapshotTree(fixture.ownerPath);
 		const journal = journalRecords(fixture.scope.directoryPath);
 		const report = await runGc(fixture, true);
@@ -2637,7 +2637,7 @@ describe("owner-aware disk session retirement", () => {
 		expect(record?.reason).toContain("artifact_directory_changed");
 		expect(record?.task_artifact_owner_retired).toBeUndefined();
 		expect(record?.task_artifact_owner_payload_retired).toBeUndefined();
-		expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcript);
+		expect(Buffer.from(await Bun.file(fixture.transcriptPath).bytes())).toEqual(transcript);
 		expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
 		expect(await Bun.file(log).text()).toBe("reappeared output");
 		expect(journalRecords(fixture.scope.directoryPath)).toEqual(journal);
@@ -2686,7 +2686,7 @@ describe("owner-aware disk session retirement", () => {
 		});
 		const report = await runGc(fixture, true);
 		expect(injected).toBe(true);
-		const replaced = fs.readFileSync(fixture.transcriptPath);
+		const replaced = Buffer.from(await Bun.file(fixture.transcriptPath).bytes());
 		const replacedHeader = JSON.parse(replaced.toString("utf8").split("\n")[0]!) as Record<string, unknown>;
 		expect(replacedHeader).toMatchObject({
 			type: "session",
@@ -2709,7 +2709,7 @@ describe("owner-aware disk session retirement", () => {
 		expect(fs.existsSync(sibling)).toBe(true);
 		expect(await Bun.file(log).text()).toBe("prepared output");
 		expect(fs.existsSync(marker)).toBe(true);
-		expect(fs.readFileSync(fixture.transcriptPath)).toEqual(replaced);
+		expect(Buffer.from(await Bun.file(fixture.transcriptPath).bytes())).toEqual(replaced);
 		expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
 		expect(journalRecords(fixture.scope.directoryPath)).toEqual(journal);
 		expect(prepared.receipt.state).toBe("prepared");
@@ -2759,7 +2759,7 @@ describe("owner-aware disk session retirement", () => {
 		const renamedSibling = path.join(renamedScopeDirectory, path.basename(sibling));
 		const renamedLog = path.join(renamedSibling, "3.bash.log");
 		const renamedMarker = path.join(renamedSibling, ".artifact-id-9");
-		const transcript = fs.readFileSync(renamedTranscript);
+		const transcript = Buffer.from(await Bun.file(renamedTranscript).bytes());
 		const owner = snapshotTree(fixture.ownerPath);
 		const journal = journalRecords(renamedScopeDirectory);
 		for (const prune of [false, true]) {
@@ -2772,7 +2772,7 @@ describe("owner-aware disk session retirement", () => {
 			expect(report.surfaces.artifacts.records.find(item => item.path === renamedMarker)?.action).toBe("keep");
 			expect(await Bun.file(renamedLog).text()).toBe("prepared output");
 			expect(fs.existsSync(renamedMarker)).toBe(true);
-			expect(fs.readFileSync(renamedTranscript)).toEqual(transcript);
+			expect(Buffer.from(await Bun.file(renamedTranscript).bytes())).toEqual(transcript);
 			expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
 			expect(journalRecords(renamedScopeDirectory)).toEqual(journal);
 		}
@@ -2819,7 +2819,7 @@ describe("owner-aware disk session retirement", () => {
 		});
 		const report = await runGc(fixture, true);
 		expect(injected).toBe(true);
-		const replaced = fs.readFileSync(fixture.transcriptPath);
+		const replaced = Buffer.from(await Bun.file(fixture.transcriptPath).bytes());
 		const replacedHeader = JSON.parse(replaced.toString("utf8").split("\n")[0]!) as Record<string, unknown>;
 		expect(replacedHeader).toMatchObject({
 			type: "session",
@@ -2831,7 +2831,7 @@ describe("owner-aware disk session retirement", () => {
 		const record = report.surfaces.sessions.records.find(item => item.path === fixture.transcriptPath);
 		expect(record?.action).toBe("keep");
 		expect(record?.reason).toMatch(/^retention_declined:/);
-		expect(fs.readFileSync(fixture.transcriptPath)).toEqual(replaced);
+		expect(Buffer.from(await Bun.file(fixture.transcriptPath).bytes())).toEqual(replaced);
 		expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
 		expect(journalRecords(fixture.scope.directoryPath)).toEqual(journal);
 	});
@@ -2846,7 +2846,7 @@ describe("owner-aware disk session retirement", () => {
 		const log = path.join(sibling, "3.bash.log");
 		fs.mkdirSync(sibling, { mode: 0o700 });
 		await Bun.write(log, "reappeared output", { mode: 0o600 });
-		const transcript = fs.readFileSync(fixture.transcriptPath);
+		const transcript = Buffer.from(await Bun.file(fixture.transcriptPath).bytes());
 		const owner = snapshotTree(fixture.ownerPath);
 		const journal = journalRecords(fixture.scope.directoryPath);
 		for (const prune of [false, true]) {
@@ -2856,7 +2856,7 @@ describe("owner-aware disk session retirement", () => {
 			expect(record?.reason).toContain("artifact_directory_changed");
 			expect(record?.task_artifact_owner_retired).toBeUndefined();
 			expect(record?.task_artifact_owner_payload_retired).toBeUndefined();
-			expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcript);
+			expect(Buffer.from(await Bun.file(fixture.transcriptPath).bytes())).toEqual(transcript);
 			expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
 			expect(await Bun.file(log).text()).toBe("reappeared output");
 			expect(journalRecords(fixture.scope.directoryPath)).toEqual(journal);
@@ -3098,7 +3098,7 @@ describe("owner-aware disk session retirement", () => {
 		const log = path.join(quarantinePath, "3.bash.log");
 		const marker = path.join(quarantinePath, ".artifact-id-9");
 		const quarantineTranscript = path.join(directory, `${quarantineName}.jsonl`);
-		fs.writeFileSync(
+		await Bun.write(
 			quarantineTranscript,
 			`${JSON.stringify({ type: "session", id: quarantineName, cwd: fixture.cwd, version: 5 })}\n`,
 			{ mode: 0o600 },
@@ -3108,9 +3108,9 @@ describe("owner-aware disk session retirement", () => {
 		writeSession(fixture.scope, "newest-session", fixture.cwd);
 		const journal = journalRecords(directory);
 		expect(journal.map(entry => entry.record.state)).toEqual(["prepared"]);
-		const preparedTranscript = fs.readFileSync(fixture.transcriptPath);
+		const preparedTranscript = Buffer.from(await Bun.file(fixture.transcriptPath).bytes());
 		const quarantineTree = snapshotTree(quarantinePath);
-		const quarantineBytes = fs.readFileSync(quarantineTranscript);
+		const quarantineBytes = Buffer.from(await Bun.file(quarantineTranscript).bytes());
 		const owner = snapshotTree(fixture.ownerPath);
 		const scopeBefore = snapshotTree(directory);
 		for (const prune of [false, true]) {
@@ -3121,8 +3121,8 @@ describe("owner-aware disk session retirement", () => {
 			const logRecord = report.surfaces.artifacts.records.find(item => item.path === log);
 			expect(logRecord).toMatchObject({ action: "keep", reason: "retirement_journal_protected" });
 			expect(fs.existsSync(marker)).toBe(true);
-			expect(fs.readFileSync(quarantineTranscript)).toEqual(quarantineBytes);
-			expect(fs.readFileSync(fixture.transcriptPath)).toEqual(preparedTranscript);
+			expect(Buffer.from(await Bun.file(quarantineTranscript).bytes())).toEqual(quarantineBytes);
+			expect(Buffer.from(await Bun.file(fixture.transcriptPath).bytes())).toEqual(preparedTranscript);
 			expect(snapshotTree(quarantinePath)).toEqual(quarantineTree);
 			expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
 			expect(snapshotTree(directory)).toEqual(scopeBefore);
@@ -3197,10 +3197,10 @@ describe("owner-aware disk session retirement", () => {
 		const renamedExpiredLog = path.join(renamedExpiredSibling, "3.bash.log");
 		const journal = journalRecords(renamedScopePath);
 		expect(journal.map(entry => entry.record.state)).toEqual(["prepared"]);
-		const preparedTranscriptBytes = fs.readFileSync(renamedPreparedTranscript);
-		const preparedLogBytes = fs.readFileSync(renamedPreparedLog);
-		const expiredTranscriptBytes = fs.readFileSync(renamedExpiredTranscript);
-		const expiredLogBytes = fs.readFileSync(renamedExpiredLog);
+		const preparedTranscriptBytes = Buffer.from(await Bun.file(renamedPreparedTranscript).bytes());
+		const preparedLogBytes = Buffer.from(await Bun.file(renamedPreparedLog).bytes());
+		const expiredTranscriptBytes = Buffer.from(await Bun.file(renamedExpiredTranscript).bytes());
+		const expiredLogBytes = Buffer.from(await Bun.file(renamedExpiredLog).bytes());
 		const owner = snapshotTree(fixture.ownerPath);
 		const scopeBefore = snapshotTree(renamedScopePath);
 		for (const prune of [false, true]) {
@@ -3216,10 +3216,10 @@ describe("owner-aware disk session retirement", () => {
 			});
 			const expiredLogRecord = report.surfaces.artifacts.records.find(item => item.path === renamedExpiredLog);
 			expect(expiredLogRecord).toMatchObject({ action: "keep", reason: "retirement_journal_protected" });
-			expect(fs.readFileSync(renamedPreparedTranscript)).toEqual(preparedTranscriptBytes);
-			expect(fs.readFileSync(renamedPreparedLog)).toEqual(preparedLogBytes);
-			expect(fs.readFileSync(renamedExpiredTranscript)).toEqual(expiredTranscriptBytes);
-			expect(fs.readFileSync(renamedExpiredLog)).toEqual(expiredLogBytes);
+			expect(Buffer.from(await Bun.file(renamedPreparedTranscript).bytes())).toEqual(preparedTranscriptBytes);
+			expect(Buffer.from(await Bun.file(renamedPreparedLog).bytes())).toEqual(preparedLogBytes);
+			expect(Buffer.from(await Bun.file(renamedExpiredTranscript).bytes())).toEqual(expiredTranscriptBytes);
+			expect(Buffer.from(await Bun.file(renamedExpiredLog).bytes())).toEqual(expiredLogBytes);
 			expect(fs.existsSync(path.join(renamedPreparedSibling, ".artifact-id-9"))).toBe(true);
 			expect(fs.existsSync(path.join(renamedExpiredSibling, ".artifact-id-9"))).toBe(true);
 			expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
@@ -3251,7 +3251,7 @@ describe("owner-aware disk session retirement", () => {
 		fs.renameSync(fixture.transcriptPath, renamedTranscript);
 		fs.renameSync(originalSibling, renamedSibling);
 		const stagedReplacement = path.join(directory, `${renamedStem}.replacement.jsonl`);
-		fs.writeFileSync(
+		await Bun.write(
 			stagedReplacement,
 			`${JSON.stringify({ type: "session", id: fixture.sessionId, cwd: fixture.cwd, version: 5 })}\n`,
 			{ mode: 0o600 },
@@ -3265,7 +3265,7 @@ describe("owner-aware disk session retirement", () => {
 		expect(renamedSiblingStat.dev).toBe(siblingStat.dev);
 		expect(fs.existsSync(fixture.transcriptPath)).toBe(false);
 		expect(fs.existsSync(originalSibling)).toBe(false);
-		const header = JSON.parse(fs.readFileSync(renamedTranscript, "utf8").split("\n")[0]!) as Record<string, unknown>;
+		const header = JSON.parse((await Bun.file(renamedTranscript).text()).split("\n")[0]!) as Record<string, unknown>;
 		expect(header).toMatchObject({ type: "session", id: fixture.sessionId, cwd: fixture.cwd, version: 5 });
 		expect(header.taskArtifactOwner).toBeUndefined();
 		await backdate(renamedTranscript, age);
@@ -3281,37 +3281,37 @@ describe("owner-aware disk session retirement", () => {
 		const legacyFreeSibling = path.join(legacyControl, "free");
 		fs.mkdirSync(legacyFreeSibling, { mode: 0o700 });
 		const legacyFreeLog = path.join(legacyFreeSibling, "3.bash.log");
-		fs.writeFileSync(
+		await Bun.write(
 			legacyFreeTranscript,
 			`${JSON.stringify({ type: "session", id: "free", cwd: fixture.cwd, version: 3 })}\n`,
 			{ mode: 0o600 },
 		);
-		fs.writeFileSync(legacyFreeLog, "unreferenced old output", { mode: 0o600 });
+		await Bun.write(legacyFreeLog, "unreferenced old output", { mode: 0o600 });
 		// A claimless highest payload is itself allocator evidence, not garbage.
-		fs.writeFileSync(path.join(legacyFreeSibling, ".artifact-id-9"), "", { mode: 0o600 });
+		await Bun.write(path.join(legacyFreeSibling, ".artifact-id-9"), "", { mode: 0o600 });
 		await backdate(legacyFreeTranscript, 5);
 		await backdate(legacyFreeLog, 90);
-		fs.writeFileSync(
+		await Bun.write(
 			path.join(legacyControl, "newest.jsonl"),
 			`${JSON.stringify({ type: "session", id: "newest-control", cwd: fixture.cwd, version: 3 })}\n`,
 			{ mode: 0o600 },
 		);
 		const legacyExpiredTranscript = path.join(legacyExpired, "expired.jsonl");
-		fs.writeFileSync(
+		await Bun.write(
 			legacyExpiredTranscript,
 			`${JSON.stringify({ type: "session", id: "expired", cwd: fixture.cwd, version: 3 })}\n`,
 			{ mode: 0o600 },
 		);
 		await backdate(legacyExpiredTranscript, 90);
-		fs.writeFileSync(
+		await Bun.write(
 			path.join(legacyExpired, "newest.jsonl"),
 			`${JSON.stringify({ type: "session", id: "newest-expired", cwd: fixture.cwd, version: 3 })}\n`,
 			{ mode: 0o600 },
 		);
 		const journal = journalRecords(directory);
 		expect(journal.map(entry => entry.record.state)).toEqual(["prepared"]);
-		const transcriptBytes = fs.readFileSync(renamedTranscript);
-		const logBytes = fs.readFileSync(renamedLog);
+		const transcriptBytes = Buffer.from(await Bun.file(renamedTranscript).bytes());
+		const logBytes = Buffer.from(await Bun.file(renamedLog).bytes());
 		const owner = snapshotTree(fixture.ownerPath);
 		const scopeBefore = snapshotTree(directory);
 		for (const prune of [false, true]) {
@@ -3321,8 +3321,8 @@ describe("owner-aware disk session retirement", () => {
 			if (age === 90) expect(replacementRecord?.reason).toContain("retirement_journal_protected");
 			const logRecord = report.surfaces.artifacts.records.find(item => item.path === renamedLog);
 			expect(logRecord).toMatchObject({ action: "keep", reason: "retirement_journal_protected" });
-			expect(fs.readFileSync(renamedTranscript)).toEqual(transcriptBytes);
-			expect(fs.readFileSync(renamedLog)).toEqual(logBytes);
+			expect(Buffer.from(await Bun.file(renamedTranscript).bytes())).toEqual(transcriptBytes);
+			expect(Buffer.from(await Bun.file(renamedLog).bytes())).toEqual(logBytes);
 			expect(fs.existsSync(renamedMarker)).toBe(true);
 			expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
 			expect(snapshotTree(directory)).toEqual(scopeBefore);
@@ -3351,15 +3351,15 @@ describe("owner-aware disk session retirement", () => {
 		fs.mkdirSync(stagingDirectory, { mode: 0o700 });
 		const attemptId = crypto.randomUUID();
 		const stagedPath = path.join(stagingDirectory, `${attemptId}.jsonl`);
-		fs.writeFileSync(
+		await Bun.write(
 			stagedPath,
 			`${JSON.stringify({ type: "session", id: `staged-${attemptId}`, cwd: fixture.cwd, version: 3 })}\n`,
 			{ mode: 0o600 },
 		);
 		await backdate(stagedPath, 90);
 		writeSession(fixture.scope, "newest", fixture.cwd);
-		const stagingBytes = fs.readFileSync(stagingTranscript);
-		const stagedBytes = fs.readFileSync(stagedPath);
+		const stagingBytes = Buffer.from(await Bun.file(stagingTranscript).bytes());
+		const stagedBytes = Buffer.from(await Bun.file(stagedPath).bytes());
 		const owner = snapshotTree(fixture.ownerPath);
 		const scopeBefore = snapshotTree(fixture.scope.directoryPath);
 		const journal = journalRecords(fixture.scope.directoryPath);
@@ -3375,8 +3375,8 @@ describe("owner-aware disk session retirement", () => {
 				reason: "retirement_journal_protected",
 			});
 			expect(snapshotTree(fixture.scope.directoryPath)).toEqual(scopeBefore);
-			expect(fs.readFileSync(stagingTranscript)).toEqual(stagingBytes);
-			expect(fs.readFileSync(stagedPath)).toEqual(stagedBytes);
+			expect(Buffer.from(await Bun.file(stagingTranscript).bytes())).toEqual(stagingBytes);
+			expect(Buffer.from(await Bun.file(stagedPath).bytes())).toEqual(stagedBytes);
 			expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
 			expect(journalRecords(fixture.scope.directoryPath)).toEqual(journal);
 		}
@@ -3414,7 +3414,7 @@ describe("owner-aware disk session retirement", () => {
 				artifactsRemoved: true,
 			}),
 		).rejects.toThrow("artifact_quarantine_retained");
-		const transcript = fs.readFileSync(fixture.transcriptPath);
+		const transcript = Buffer.from(await Bun.file(fixture.transcriptPath).bytes());
 		const owner = snapshotTree(fixture.ownerPath);
 		const scopeBefore = snapshotTree(fixture.scope.directoryPath);
 		const retainedBefore = snapshotTree(retained);
@@ -3435,7 +3435,7 @@ describe("owner-aware disk session retirement", () => {
 			expect(snapshotTree(fixture.scope.directoryPath)).toEqual(scopeBefore);
 			expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
 			expect(snapshotTree(retained)).toEqual(retainedBefore);
-			expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcript);
+			expect(Buffer.from(await Bun.file(fixture.transcriptPath).bytes())).toEqual(transcript);
 			expect(journalRecords(fixture.scope.directoryPath)).toEqual(journal);
 			expect(await Bun.file(path.join(retained, "next-id")).text()).toBe("42");
 			expect(await readManagedGcSessionRetirementReceiptReadOnly(fixture.scope, fixture.transcriptPath)).toEqual(
@@ -3476,8 +3476,8 @@ describe("owner-aware disk session retirement", () => {
 		writeSession(scopeB, "newest-session", cwdB);
 		const movedLog = path.join(artifactsB, "3.bash.log");
 		const movedMarker = path.join(artifactsB, ".artifact-id-9");
-		const transcriptA = fs.readFileSync(fixture.transcriptPath);
-		const transcriptBBytes = fs.readFileSync(transcriptBPath);
+		const transcriptA = Buffer.from(await Bun.file(fixture.transcriptPath).bytes());
+		const transcriptBBytes = Buffer.from(await Bun.file(transcriptBPath).bytes());
 		const scopeABefore = snapshotTree(fixture.scope.directoryPath);
 		const scopeBBefore = snapshotTree(scopeB.directoryPath);
 		const owner = snapshotTree(fixture.ownerPath);
@@ -3506,8 +3506,8 @@ describe("owner-aware disk session retirement", () => {
 			expect(snapshotTree(fixture.scope.directoryPath)).toEqual(scopeABefore);
 			expect(snapshotTree(scopeB.directoryPath)).toEqual(scopeBBefore);
 			expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
-			expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcriptA);
-			expect(fs.readFileSync(transcriptBPath)).toEqual(transcriptBBytes);
+			expect(Buffer.from(await Bun.file(fixture.transcriptPath).bytes())).toEqual(transcriptA);
+			expect(Buffer.from(await Bun.file(transcriptBPath).bytes())).toEqual(transcriptBBytes);
 			expect(await Bun.file(movedLog).text()).toBe("prepared cross-scope output");
 			expect(fs.existsSync(movedMarker)).toBe(true);
 			expect(journalRecords(fixture.scope.directoryPath)).toEqual(journalA);
@@ -3553,7 +3553,7 @@ describe("owner-aware disk session retirement", () => {
 		expect(await readManagedGcSessionRetirementReceiptReadOnly(fixture.scope, fixture.transcriptPath)).toEqual(
 			prepared.receipt,
 		);
-		const transcriptBytes = fs.readFileSync(fixture.transcriptPath);
+		const transcriptBytes = Buffer.from(await Bun.file(fixture.transcriptPath).bytes());
 		const movedBefore = snapshotTree(moved);
 		const owner = snapshotTree(fixture.ownerPath);
 		const scopeABefore = snapshotTree(fixture.scope.directoryPath);
@@ -3571,7 +3571,7 @@ describe("owner-aware disk session retirement", () => {
 		expect(await Bun.file(path.join(moved, "next-id")).text()).toBe("42");
 		expect(await Bun.file(path.join(moved, "3.bash.log")).text()).toBe("prepared cross-scope output");
 		expect(fs.existsSync(path.join(moved, ".artifact-id-9"))).toBe(true);
-		expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcriptBytes);
+		expect(Buffer.from(await Bun.file(fixture.transcriptPath).bytes())).toEqual(transcriptBytes);
 		expect(snapshotTree(fixture.scope.directoryPath)).toEqual(scopeABefore);
 		expect(snapshotTree(scopeB.directoryPath)).toEqual(scopeBBefore);
 		expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
@@ -3609,8 +3609,8 @@ describe("owner-aware disk session retirement", () => {
 		fs.renameSync(artifactsA, retained);
 		await Bun.write(path.join(retained, "next-id"), "42", { mode: 0o600 });
 		writeSession(scopeB, "newest-session", cwdB);
-		const transcriptA = fs.readFileSync(fixture.transcriptPath);
-		const transcriptB = fs.readFileSync(transcriptBPath);
+		const transcriptA = Buffer.from(await Bun.file(fixture.transcriptPath).bytes());
+		const transcriptB = Buffer.from(await Bun.file(transcriptBPath).bytes());
 		const retainedBefore = snapshotTree(retained);
 		const owner = snapshotTree(fixture.ownerPath);
 		const scopeABefore = snapshotTree(fixture.scope.directoryPath);
@@ -3631,8 +3631,8 @@ describe("owner-aware disk session retirement", () => {
 			/retirement_journal_protected|artifact_directory_changed|artifact_quarantine_retained|unverified_entry/,
 		);
 		expect(fs.existsSync(transcriptBPath)).toBe(true);
-		expect(fs.readFileSync(transcriptBPath)).toEqual(transcriptB);
-		expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcriptA);
+		expect(Buffer.from(await Bun.file(transcriptBPath).bytes())).toEqual(transcriptB);
+		expect(Buffer.from(await Bun.file(fixture.transcriptPath).bytes())).toEqual(transcriptA);
 		expect(snapshotTree(retained)).toEqual(retainedBefore);
 		expect(await Bun.file(path.join(retained, "next-id")).text()).toBe("42");
 		expect(await Bun.file(ordinaryLog).text()).toBe("ordinary expired output");
@@ -3669,8 +3669,8 @@ describe("owner-aware disk session retirement", () => {
 		writeSession(scopeB, "newest-session", cwdB);
 		const artifactsB = transcriptBPath.slice(0, -".jsonl".length);
 		const originalStat = fs.lstatSync(artifactsA, { bigint: true });
-		const transcriptA = fs.readFileSync(fixture.transcriptPath);
-		const transcriptB = fs.readFileSync(transcriptBPath);
+		const transcriptA = Buffer.from(await Bun.file(fixture.transcriptPath).bytes());
+		const transcriptB = Buffer.from(await Bun.file(transcriptBPath).bytes());
 		const owner = snapshotTree(fixture.ownerPath);
 		const journalA = journalRecords(fixture.scope.directoryPath);
 		const journalB = journalRecords(scopeB.directoryPath);
@@ -3711,8 +3711,8 @@ describe("owner-aware disk session retirement", () => {
 		expect(fs.existsSync(path.join(artifactsB, "3.bash.log"))).toBe(true);
 		expect(await Bun.file(path.join(artifactsB, "3.bash.log")).text()).toBe("prepared cross-scope output");
 		expect(fs.existsSync(path.join(artifactsB, ".artifact-id-9"))).toBe(true);
-		expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcriptA);
-		expect(fs.readFileSync(transcriptBPath)).toEqual(transcriptB);
+		expect(Buffer.from(await Bun.file(fixture.transcriptPath).bytes())).toEqual(transcriptA);
+		expect(Buffer.from(await Bun.file(transcriptBPath).bytes())).toEqual(transcriptB);
 		expect(snapshotTree(fixture.scope.directoryPath)).toEqual(scopeABefore);
 		expect(snapshotTree(scopeB.directoryPath)).toEqual(scopeBBefore);
 		expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
@@ -3744,8 +3744,8 @@ describe("owner-aware disk session retirement", () => {
 		writeSession(scopeB, "newest-session", cwdB);
 		const artifactsB = transcriptBPath.slice(0, -".jsonl".length);
 		const originalStat = fs.lstatSync(artifactsA, { bigint: true });
-		const transcriptA = fs.readFileSync(fixture.transcriptPath);
-		const transcriptB = fs.readFileSync(transcriptBPath);
+		const transcriptA = Buffer.from(await Bun.file(fixture.transcriptPath).bytes());
+		const transcriptB = Buffer.from(await Bun.file(transcriptBPath).bytes());
 		const owner = snapshotTree(fixture.ownerPath);
 		const journalB = journalRecords(scopeB.directoryPath);
 		expect(journalRecords(fixture.scope.directoryPath)).toEqual([]);
@@ -3791,8 +3791,8 @@ describe("owner-aware disk session retirement", () => {
 		expect(fs.existsSync(path.join(artifactsB, "3.bash.log"))).toBe(true);
 		expect(await Bun.file(path.join(artifactsB, "3.bash.log")).text()).toBe("prepared cross-scope output");
 		expect(fs.existsSync(path.join(artifactsB, ".artifact-id-9"))).toBe(true);
-		expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcriptA);
-		expect(fs.readFileSync(transcriptBPath)).toEqual(transcriptB);
+		expect(Buffer.from(await Bun.file(fixture.transcriptPath).bytes())).toEqual(transcriptA);
+		expect(Buffer.from(await Bun.file(transcriptBPath).bytes())).toEqual(transcriptB);
 		expect(snapshotTree(fixture.scope.directoryPath)).toEqual(scopeABefore);
 		expect(snapshotTree(scopeB.directoryPath)).toEqual(scopeBBefore);
 		expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
@@ -3821,9 +3821,9 @@ describe("owner-aware disk session retirement", () => {
 		const transcriptBPath = writeSession(scopeB, "newest-b", cwdB);
 		const budgetDirectory = transcriptBPath.slice(0, -".jsonl".length);
 		fs.mkdirSync(budgetDirectory, { mode: 0o700 });
-		const transcriptA = fs.readFileSync(fixture.transcriptPath);
-		const transcriptB = fs.readFileSync(transcriptBPath);
-		const sourceLogBytes = fs.readFileSync(sourceLog);
+		const transcriptA = Buffer.from(await Bun.file(fixture.transcriptPath).bytes());
+		const transcriptB = Buffer.from(await Bun.file(transcriptBPath).bytes());
+		const sourceLogBytes = Buffer.from(await Bun.file(sourceLog).bytes());
 		const scopeABefore = snapshotTree(fixture.scope.directoryPath);
 		const scopeBBefore = snapshotTree(scopeB.directoryPath);
 		const artifactsABefore = snapshotTree(artifactsA);
@@ -3867,9 +3867,9 @@ describe("owner-aware disk session retirement", () => {
 		const markerRecord = report.surfaces.artifacts.records.find(item => item.path === sourceMarker);
 		expect(markerRecord?.action).toBe("keep");
 		expect(report.totals.failed).toBe(0);
-		expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcriptA);
-		expect(fs.readFileSync(transcriptBPath)).toEqual(transcriptB);
-		expect(fs.readFileSync(sourceLog)).toEqual(sourceLogBytes);
+		expect(Buffer.from(await Bun.file(fixture.transcriptPath).bytes())).toEqual(transcriptA);
+		expect(Buffer.from(await Bun.file(transcriptBPath).bytes())).toEqual(transcriptB);
+		expect(Buffer.from(await Bun.file(sourceLog).bytes())).toEqual(sourceLogBytes);
 		expect(fs.existsSync(sourceMarker)).toBe(true);
 		expect(snapshotTree(fixture.scope.directoryPath)).toEqual(scopeABefore);
 		expect(snapshotTree(scopeB.directoryPath)).toEqual(scopeBBefore);
@@ -3916,8 +3916,8 @@ describe("owner-aware disk session retirement", () => {
 		const movedStat = fs.lstatSync(artifactsB, { bigint: true });
 		expect(movedStat.dev).toBe(originalStat.dev);
 		expect(movedStat.ino).toBe(originalStat.ino);
-		const transcriptB = fs.readFileSync(transcriptBPath);
-		const movedLogBytes = fs.readFileSync(movedLog);
+		const transcriptB = Buffer.from(await Bun.file(transcriptBPath).bytes());
+		const movedLogBytes = Buffer.from(await Bun.file(movedLog).bytes());
 		const owner = snapshotTree(fixture.ownerPath);
 		const scopeBefore = snapshotTree(renamedScopePath);
 		const scopeBBefore = snapshotTree(scopeB.directoryPath);
@@ -3942,8 +3942,8 @@ describe("owner-aware disk session retirement", () => {
 		const markerRecord = report.surfaces.artifacts.records.find(item => item.path === movedMarker);
 		expect(markerRecord?.action).toBe("keep");
 		expect(fs.existsSync(transcriptBPath)).toBe(true);
-		expect(fs.readFileSync(transcriptBPath)).toEqual(transcriptB);
-		expect(fs.readFileSync(movedLog)).toEqual(movedLogBytes);
+		expect(Buffer.from(await Bun.file(transcriptBPath).bytes())).toEqual(transcriptB);
+		expect(Buffer.from(await Bun.file(movedLog).bytes())).toEqual(movedLogBytes);
 		expect(fs.existsSync(movedMarker)).toBe(true);
 		expect(snapshotTree(renamedScopePath)).toEqual(scopeBefore);
 		expect(snapshotTree(scopeB.directoryPath)).toEqual(scopeBBefore);
@@ -3990,8 +3990,8 @@ describe("owner-aware disk session retirement", () => {
 		fs.rmSync(cwdC, { recursive: true });
 		const artifactsBStat = fs.lstatSync(artifactsB, { bigint: true });
 		const originalArtifactsAStat = fs.lstatSync(artifactsA, { bigint: true });
-		const transcriptA = fs.readFileSync(fixture.transcriptPath);
-		const transcriptB = fs.readFileSync(transcriptBPath);
+		const transcriptA = Buffer.from(await Bun.file(fixture.transcriptPath).bytes());
+		const transcriptB = Buffer.from(await Bun.file(transcriptBPath).bytes());
 		const owner = snapshotTree(fixture.ownerPath);
 		expect(journalRecords(fixture.scope.directoryPath)).toEqual([]);
 		expect(journalRecords(scopeB.directoryPath)).toEqual([]);
@@ -4037,8 +4037,8 @@ describe("owner-aware disk session retirement", () => {
 		expect(await Bun.file(path.join(movedA, "next-id")).text()).toBe("42");
 		expect(await Bun.file(path.join(movedA, "3.bash.log")).text()).toBe("late prepared cross-scope output");
 		expect(await Bun.file(retainedSentinel).text()).toBe("existing retained file");
-		expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcriptA);
-		expect(fs.readFileSync(transcriptBPath)).toEqual(transcriptB);
+		expect(Buffer.from(await Bun.file(fixture.transcriptPath).bytes())).toEqual(transcriptA);
+		expect(Buffer.from(await Bun.file(transcriptBPath).bytes())).toEqual(transcriptB);
 		expect(snapshotTree(fixture.scope.directoryPath)).toEqual(scopeABefore);
 		expect(snapshotTree(scopeB.directoryPath)).toEqual(scopeBBefore);
 		expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
@@ -4083,9 +4083,9 @@ describe("owner-aware disk session retirement", () => {
 		const nonstandard = path.join(fixture.sessionsRoot, "renamed-scope-with-internal-protocol");
 		fs.mkdirSync(nonstandard, { mode: 0o700 });
 		const deniedInternal = path.resolve(path.join(nonstandard, MANAGED_INTERNAL_DIRECTORY));
-		const transcriptA = fs.readFileSync(fixture.transcriptPath);
-		const transcriptB = fs.readFileSync(transcriptBPath);
-		const ordinaryBytes = fs.readFileSync(ordinaryLog);
+		const transcriptA = Buffer.from(await Bun.file(fixture.transcriptPath).bytes());
+		const transcriptB = Buffer.from(await Bun.file(transcriptBPath).bytes());
+		const ordinaryBytes = Buffer.from(await Bun.file(ordinaryLog).bytes());
 		const owner = snapshotTree(fixture.ownerPath);
 		const movedBefore = snapshotTree(retained);
 		const scopeABefore = snapshotTree(fixture.scope.directoryPath);
@@ -4123,9 +4123,9 @@ describe("owner-aware disk session retirement", () => {
 		expect(await Bun.file(path.join(retained, "next-id")).text()).toBe("42");
 		expect(await Bun.file(path.join(retained, "3.bash.log")).text()).toBe("discovery-denied cross-scope output");
 		expect(fs.existsSync(ordinaryLog)).toBe(true);
-		expect(fs.readFileSync(ordinaryLog)).toEqual(ordinaryBytes);
-		expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcriptA);
-		expect(fs.readFileSync(transcriptBPath)).toEqual(transcriptB);
+		expect(Buffer.from(await Bun.file(ordinaryLog).bytes())).toEqual(ordinaryBytes);
+		expect(Buffer.from(await Bun.file(fixture.transcriptPath).bytes())).toEqual(transcriptA);
+		expect(Buffer.from(await Bun.file(transcriptBPath).bytes())).toEqual(transcriptB);
 		expect(snapshotTree(fixture.scope.directoryPath)).toEqual(scopeABefore);
 		expect(snapshotTree(scopeB.directoryPath)).toEqual(scopeBBefore);
 		expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
@@ -4172,9 +4172,9 @@ describe("owner-aware disk session retirement", () => {
 		const receipts = path.join(internal, MANAGED_RECEIPTS_DIRECTORY);
 		const savedReceipts = path.join(internal, "saved-receipts");
 		fs.renameSync(receipts, savedReceipts);
-		const transcriptA = fs.readFileSync(fixture.transcriptPath);
-		const transcriptB = fs.readFileSync(transcriptBPath);
-		const ordinaryBytes = fs.readFileSync(ordinaryLog);
+		const transcriptA = Buffer.from(await Bun.file(fixture.transcriptPath).bytes());
+		const transcriptB = Buffer.from(await Bun.file(transcriptBPath).bytes());
+		const ordinaryBytes = Buffer.from(await Bun.file(ordinaryLog).bytes());
 		const owner = snapshotTree(fixture.ownerPath);
 		const movedBefore = snapshotTree(retained);
 		const scopeABefore = snapshotTree(fixture.scope.directoryPath);
@@ -4204,9 +4204,9 @@ describe("owner-aware disk session retirement", () => {
 		expect(await Bun.file(path.join(retained, "next-id")).text()).toBe("42");
 		expect(await Bun.file(path.join(retained, "3.bash.log")).text()).toBe("renamed-role prepared cross-scope output");
 		expect(fs.existsSync(ordinaryLog)).toBe(true);
-		expect(fs.readFileSync(ordinaryLog)).toEqual(ordinaryBytes);
-		expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcriptA);
-		expect(fs.readFileSync(transcriptBPath)).toEqual(transcriptB);
+		expect(Buffer.from(await Bun.file(ordinaryLog).bytes())).toEqual(ordinaryBytes);
+		expect(Buffer.from(await Bun.file(fixture.transcriptPath).bytes())).toEqual(transcriptA);
+		expect(Buffer.from(await Bun.file(transcriptBPath).bytes())).toEqual(transcriptB);
 		expect(snapshotTree(fixture.scope.directoryPath)).toEqual(scopeABefore);
 		expect(snapshotTree(scopeB.directoryPath)).toEqual(scopeBBefore);
 		expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
@@ -4347,7 +4347,7 @@ describe("journal closed", () => {
 		});
 
 		const journalBefore = journalRecords(fixture.scope.directoryPath);
-		const ordinaryBytes = fs.readFileSync(ordinaryLog);
+		const ordinaryBytes = Buffer.from(await Bun.file(ordinaryLog).bytes());
 		// Some hosts retain a scrubbed directory. Model successful removal only
 		// for the same ordinary tree, independently of its random detach name.
 		const ordinaryRoot = fs.lstatSync(ordinaryArtifacts, { bigint: true });
@@ -4365,7 +4365,7 @@ describe("journal closed", () => {
 		expect(largeEntriesRead).toBe(0);
 		expect(fs.existsSync(ordinaryTranscript)).toBe(!prune);
 		expect(fs.existsSync(ordinaryLog)).toBe(!prune);
-		if (!prune) expect(fs.readFileSync(ordinaryLog)).toEqual(ordinaryBytes);
+		if (!prune) expect(Buffer.from(await Bun.file(ordinaryLog).bytes())).toEqual(ordinaryBytes);
 		expect(fs.existsSync(fixture.ownerPath)).toBe(false);
 		expect(fs.existsSync(fixture.transcriptPath)).toBe(false);
 		expect(await readManagedGcSessionRetirementReceiptReadOnly(fixture.scope, fixture.transcriptPath)).toEqual(
@@ -4395,9 +4395,9 @@ describe("journal closed", () => {
 		await backdate(siblingMarker, 90);
 		const newestB = writeSession(scopeB, "newest-b", cwdB);
 		const siblingStat = fs.lstatSync(artifactsB, { bigint: true });
-		const siblingBytes = fs.readFileSync(siblingLog);
-		const transcriptA = fs.readFileSync(fixture.transcriptPath);
-		const transcriptBytesB = fs.readFileSync(transcriptB);
+		const siblingBytes = Buffer.from(await Bun.file(siblingLog).bytes());
+		const transcriptA = Buffer.from(await Bun.file(fixture.transcriptPath).bytes());
+		const transcriptBytesB = Buffer.from(await Bun.file(transcriptB).bytes());
 		const owner = snapshotTree(fixture.ownerPath);
 		expect(journalRecords(fixture.scope.directoryPath)).toEqual([]);
 		expect(journalRecords(scopeB.directoryPath)).toEqual([]);
@@ -4448,11 +4448,11 @@ describe("journal closed", () => {
 		expect(markerRecord?.action).toBe("keep");
 		expect(report.totals.failed).toBe(0);
 		expect(fs.existsSync(artifactsA)).toBe(false);
-		expect(fs.readFileSync(siblingLog)).toEqual(siblingBytes);
+		expect(Buffer.from(await Bun.file(siblingLog).bytes())).toEqual(siblingBytes);
 		expect(fs.existsSync(siblingMarker)).toBe(true);
 		expect(snapshotTree(artifactsB)).toEqual(siblingBefore);
-		expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcriptA);
-		expect(fs.readFileSync(transcriptB)).toEqual(transcriptBytesB);
+		expect(Buffer.from(await Bun.file(fixture.transcriptPath).bytes())).toEqual(transcriptA);
+		expect(Buffer.from(await Bun.file(transcriptB).bytes())).toEqual(transcriptBytesB);
 		expect(fs.existsSync(newestB)).toBe(true);
 		expect(snapshotTree(fixture.scope.directoryPath)).toEqual(scopeABefore);
 		expect(snapshotTree(scopeB.directoryPath)).toEqual(scopeBBefore);
@@ -4485,8 +4485,8 @@ describe("journal generation", () => {
 		const internal = path.join(fixture.scope.directoryPath, MANAGED_INTERNAL_DIRECTORY);
 		const receipts = path.join(internal, MANAGED_RECEIPTS_DIRECTORY);
 		const savedReceipts = path.join(internal, "saved-receipts");
-		const transcriptBytes = fs.readFileSync(ordinaryTranscript);
-		const logBytes = fs.readFileSync(log);
+		const transcriptBytes = Buffer.from(await Bun.file(ordinaryTranscript).bytes());
+		const logBytes = Buffer.from(await Bun.file(log).bytes());
 		let injected = false;
 		const originalSweep = ManagedGcArtifactJournal.prototype.sweepUnjournaledGcArtifacts;
 		vi.spyOn(ManagedGcArtifactJournal.prototype, "sweepUnjournaledGcArtifacts").mockImplementation(async function (
@@ -4519,9 +4519,9 @@ describe("journal generation", () => {
 		// The sweep must not recreate an empty receipts role after the authenticated one moved.
 		expect(fs.existsSync(receipts)).toBe(false);
 		expect(fs.existsSync(ordinaryTranscript)).toBe(true);
-		expect(fs.readFileSync(ordinaryTranscript)).toEqual(transcriptBytes);
+		expect(Buffer.from(await Bun.file(ordinaryTranscript).bytes())).toEqual(transcriptBytes);
 		expect(fs.existsSync(log)).toBe(true);
-		expect(fs.readFileSync(log)).toEqual(logBytes);
+		expect(Buffer.from(await Bun.file(log).bytes())).toEqual(logBytes);
 		expect(fs.existsSync(marker)).toBe(true);
 		expect(fs.existsSync(fixtureLog)).toBe(true);
 		expect(journalRecords(fixture.scope.directoryPath).map(entry => entry.record.state)).toEqual(["prepared"]);
@@ -4642,7 +4642,7 @@ describe("journal generation", () => {
 		const newestB = writeSession(scopeB, "newest-b", cwdB);
 		const artifactsA = fixture.transcriptPath.slice(0, -".jsonl".length);
 		const nestedStat = fs.lstatSync(nested, { bigint: true });
-		const transcriptBBytes = fs.readFileSync(transcriptB);
+		const transcriptBBytes = Buffer.from(await Bun.file(transcriptB).bytes());
 
 		let injected = false;
 		let nestedBefore: string[] = [];
@@ -4680,7 +4680,7 @@ describe("journal generation", () => {
 		expect(sessionRecord?.reason).toContain("artifact_directory_changed");
 		expect(report.totals.failed).toBe(0);
 		expect(fs.existsSync(transcriptB)).toBe(true);
-		expect(fs.readFileSync(transcriptB)).toEqual(transcriptBBytes);
+		expect(Buffer.from(await Bun.file(transcriptB).bytes())).toEqual(transcriptBBytes);
 		expect(fs.existsSync(nestedLog)).toBe(true);
 		expect(await Bun.file(nestedLog).text()).toBe("nested race output");
 		expect(snapshotTree(nested)).toEqual(nestedBefore);
@@ -4773,9 +4773,9 @@ describe("journal generation", () => {
 
 		const movedLog = path.join(movedArtifactsB, "3.bash.log");
 		const movedMarker = path.join(movedArtifactsB, ".artifact-id-9");
-		const transcriptA = fs.readFileSync(movedTranscriptB);
-		const transcriptCBefore = fs.readFileSync(transcriptC);
-		const logBytes = fs.readFileSync(movedLog);
+		const transcriptA = Buffer.from(await Bun.file(movedTranscriptB).bytes());
+		const transcriptCBefore = Buffer.from(await Bun.file(transcriptC).bytes());
+		const logBytes = Buffer.from(await Bun.file(movedLog).bytes());
 		const scopeABefore = snapshotTree(fixture.scope.directoryPath);
 		const scopeBBefore = snapshotTree(scopeB.directoryPath);
 		const scopeCBefore = snapshotTree(scopeC.directoryPath);
@@ -4804,9 +4804,9 @@ describe("journal generation", () => {
 			withheld: true,
 		});
 		expect(report.totals.failed).toBe(0);
-		expect(fs.readFileSync(movedTranscriptB)).toEqual(transcriptA);
-		expect(fs.readFileSync(transcriptC)).toEqual(transcriptCBefore);
-		expect(fs.readFileSync(movedLog)).toEqual(logBytes);
+		expect(Buffer.from(await Bun.file(movedTranscriptB).bytes())).toEqual(transcriptA);
+		expect(Buffer.from(await Bun.file(transcriptC).bytes())).toEqual(transcriptCBefore);
+		expect(Buffer.from(await Bun.file(movedLog).bytes())).toEqual(logBytes);
 		expect(await Bun.file(movedLog).text()).toBe("prepared v1 output");
 		expect(fs.existsSync(movedMarker)).toBe(true);
 		expect(fs.existsSync(newestB)).toBe(true);
@@ -4839,10 +4839,10 @@ describe("journal generation", () => {
 		await backdate(siblingNext, 90);
 		await backdate(siblingMarker, 90);
 		const newestB = writeSession(scopeB, "newest-b", cwdB);
-		const transcriptBBytes = fs.readFileSync(transcriptB);
+		const transcriptBBytes = Buffer.from(await Bun.file(transcriptB).bytes());
 		const artifactsA = fixture.transcriptPath.slice(0, -".jsonl".length);
-		const firstBytes = fs.readFileSync(siblingLog);
-		const nextBytes = fs.readFileSync(siblingNext);
+		const firstBytes = Buffer.from(await Bun.file(siblingLog).bytes());
+		const nextBytes = Buffer.from(await Bun.file(siblingNext).bytes());
 		expect(journalRecords(fixture.scope.directoryPath)).toEqual([]);
 		expect(journalRecords(scopeB.directoryPath)).toEqual([]);
 
@@ -4879,7 +4879,7 @@ describe("journal generation", () => {
 		const preservedBytes = firstRemoved === siblingLog ? nextBytes : firstBytes;
 		expect(fs.existsSync(removedPath)).toBe(false);
 		expect(fs.existsSync(preservedPath)).toBe(true);
-		expect(fs.readFileSync(preservedPath)).toEqual(preservedBytes);
+		expect(Buffer.from(await Bun.file(preservedPath).bytes())).toEqual(preservedBytes);
 		expect(fs.existsSync(siblingMarker)).toBe(true);
 		expect(report.surfaces.sessions.records.find(item => item.path === transcriptB)).toMatchObject({
 			action: "keep",
@@ -4895,7 +4895,7 @@ describe("journal generation", () => {
 		});
 		expect(report.totals.failed).toBe(0);
 		expect(snapshotTree(artifactsB)).toEqual(artifactsBefore);
-		expect(fs.readFileSync(transcriptB)).toEqual(transcriptBBytes);
+		expect(Buffer.from(await Bun.file(transcriptB).bytes())).toEqual(transcriptBBytes);
 		expect(fs.existsSync(newestB)).toBe(true);
 		expect(snapshotTree(fixture.scope.directoryPath)).toEqual(scopeABefore);
 		expect(journalRecords(fixture.scope.directoryPath)).toEqual(journalBefore);
@@ -4925,7 +4925,7 @@ describe("journal arrival", () => {
 		fs.mkdirSync(external, { mode: 0o700 });
 		await Bun.write(path.join(external, "3.bash.log"), "external flat output", { mode: 0o600 });
 		await Bun.write(path.join(external, ".artifact-id-9"), "", { mode: 0o600 });
-		const transcript = fs.readFileSync(fixture.transcriptPath);
+		const transcript = Buffer.from(await Bun.file(fixture.transcriptPath).bytes());
 		const owner = snapshotTree(fixture.ownerPath);
 		const journal = journalRecords(fixture.scope.directoryPath);
 		expect(journal.map(entry => entry.record.state)).toEqual(["prepared"]);
@@ -4967,7 +4967,7 @@ describe("journal arrival", () => {
 			expect(fs.existsSync(displaced)).toBe(true);
 			expect(snapshotTree(displaced)).toEqual(originalBefore);
 		}
-		expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcript);
+		expect(Buffer.from(await Bun.file(fixture.transcriptPath).bytes())).toEqual(transcript);
 		expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
 		expect(journalRecords(fixture.scope.directoryPath)).toEqual(journal);
 		expect(journalRecords(fixture.scope.directoryPath).map(entry => entry.record.state)).toEqual(["prepared"]);
@@ -4991,7 +4991,7 @@ describe("journal arrival", () => {
 		await Bun.write(path.join(artifactsB, ".artifact-id-9"), "", { mode: 0o600 });
 		await backdate(artifactPath, 90);
 		const newestB = writeSession(scopeB, "newest-b", cwdB);
-		const transcriptBBytes = fs.readFileSync(transcriptB);
+		const transcriptBBytes = Buffer.from(await Bun.file(transcriptB).bytes());
 		const replacementBytes = Buffer.from("replacement artifact output", "utf8");
 		let injected = false;
 		const originalUnlink = native.exactUnlink;
@@ -5012,8 +5012,8 @@ describe("journal arrival", () => {
 		expect(record?.action).not.toBe("reclaimed");
 		expect(record?.withheld).toBe(true);
 		expect(fs.existsSync(artifactPath)).toBe(true);
-		expect(fs.readFileSync(artifactPath)).toEqual(replacementBytes);
-		expect(fs.readFileSync(transcriptB)).toEqual(transcriptBBytes);
+		expect(Buffer.from(await Bun.file(artifactPath).bytes())).toEqual(replacementBytes);
+		expect(Buffer.from(await Bun.file(transcriptB).bytes())).toEqual(transcriptBBytes);
 		expect(fs.existsSync(newestB)).toBe(true);
 	});
 });
@@ -5039,7 +5039,7 @@ describe("journal sweep proof", () => {
 		fs.utimesSync(artifactPath, artifactMtime, artifactMtime);
 		const originalIdentity = fs.lstatSync(artifactPath, { bigint: true });
 		const newestB = writeSession(scopeB, "newest-b", cwdB);
-		const transcriptBBytes = fs.readFileSync(transcriptB);
+		const transcriptBBytes = Buffer.from(await Bun.file(transcriptB).bytes());
 
 		let candidateStatSeen = false;
 		let injected = false;
@@ -5059,7 +5059,7 @@ describe("journal sweep proof", () => {
 			}
 			if (!injected && candidateStatSeen && targetPath === artifactPath && options === undefined) {
 				const stat = await originalLstat(pathname, options as never);
-				fs.writeFileSync(artifactPath, replacementBytes, { mode: 0o600 });
+				await Bun.write(artifactPath, replacementBytes, { mode: 0o600 });
 				fs.utimesSync(artifactPath, artifactMtime, artifactMtime);
 				injected = true;
 				return stat;
@@ -5075,9 +5075,9 @@ describe("journal sweep proof", () => {
 		expect(record?.action).not.toBe("reclaimed");
 		expect(record?.withheld).toBe(true);
 		expect(fs.existsSync(artifactPath)).toBe(true);
-		expect(fs.readFileSync(artifactPath)).toEqual(replacementBytes);
+		expect(Buffer.from(await Bun.file(artifactPath).bytes())).toEqual(replacementBytes);
 		expect(fs.lstatSync(artifactPath, { bigint: true }).mtimeNs).toBe(originalIdentity.mtimeNs);
-		expect(fs.readFileSync(transcriptB)).toEqual(transcriptBBytes);
+		expect(Buffer.from(await Bun.file(transcriptB).bytes())).toEqual(transcriptBBytes);
 		expect(fs.existsSync(newestB)).toBe(true);
 	});
 
@@ -5097,7 +5097,7 @@ describe("journal sweep proof", () => {
 		await Bun.write(path.join(artifactsB, ".artifact-id-9"), "", { mode: 0o600 });
 		await backdate(artifactPath, 90);
 		const newestB = writeSession(scopeB, "newest-b", cwdB);
-		const transcriptBBytes = fs.readFileSync(transcriptB);
+		const transcriptBBytes = Buffer.from(await Bun.file(transcriptB).bytes());
 		const canonicalArtifactPath = path.join(fs.realpathSync(artifactsB), path.basename(artifactPath));
 		let detachedPath: string | undefined;
 		const originalUnlink = native.exactUnlink;
@@ -5138,7 +5138,7 @@ describe("journal sweep proof", () => {
 		expect(firstReport.totals.failed).toBeGreaterThan(0);
 		expect(fs.existsSync(artifactPath)).toBe(false);
 		expect(fs.existsSync(recoveryPath)).toBe(true);
-		expect(fs.readFileSync(recoveryPath)).toEqual(originalBytes);
+		expect(Buffer.from(await Bun.file(recoveryPath).bytes())).toEqual(originalBytes);
 		const recoveryBefore = fs.lstatSync(recoveryPath, { bigint: true });
 
 		const secondReport = await runGc(fixture, true);
@@ -5147,14 +5147,14 @@ describe("journal sweep proof", () => {
 		);
 		expect(detachedRecord).toMatchObject({ action: "keep", withheld: true });
 		expect(fs.existsSync(recoveryPath)).toBe(true);
-		expect(fs.readFileSync(recoveryPath)).toEqual(originalBytes);
+		expect(Buffer.from(await Bun.file(recoveryPath).bytes())).toEqual(originalBytes);
 		const recoveryAfter = fs.lstatSync(recoveryPath, { bigint: true });
 		expect(recoveryAfter.dev).toBe(recoveryBefore.dev);
 		expect(recoveryAfter.ino).toBe(recoveryBefore.ino);
 		expect(recoveryAfter.size).toBe(recoveryBefore.size);
 		expect(recoveryAfter.mtimeNs).toBe(recoveryBefore.mtimeNs);
 		expect(recoveryAfter.ctimeNs).toBe(recoveryBefore.ctimeNs);
-		expect(fs.readFileSync(transcriptB)).toEqual(transcriptBBytes);
+		expect(Buffer.from(await Bun.file(transcriptB).bytes())).toEqual(transcriptBBytes);
 		expect(fs.existsSync(newestB)).toBe(true);
 	});
 
@@ -5183,7 +5183,7 @@ describe("journal sweep proof", () => {
 		expect(movedStat.dev).toBe(siblingStat.dev);
 		expect(movedStat.ino).toBe(siblingStat.ino);
 		expect(fs.existsSync(sibling)).toBe(false);
-		const transcript = fs.readFileSync(fixture.transcriptPath);
+		const transcript = Buffer.from(await Bun.file(fixture.transcriptPath).bytes());
 		const owner = snapshotTree(fixture.ownerPath);
 		const scopeBefore = snapshotTree(fixture.scope.directoryPath);
 		const quarantineBefore = snapshotTree(quarantine);
@@ -5196,10 +5196,10 @@ describe("journal sweep proof", () => {
 			expect(record?.action).not.toBe("would_reclaim");
 			expect(record?.action).not.toBe("reclaimed");
 			expect(fs.existsSync(fixture.transcriptPath)).toBe(true);
-			expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcript);
+			expect(Buffer.from(await Bun.file(fixture.transcriptPath).bytes())).toEqual(transcript);
 			expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
 			expect(snapshotTree(quarantine)).toEqual(quarantineBefore);
-			expect(fs.readFileSync(path.join(quarantine, "3.bash.log"))).toEqual(logBytes);
+			expect(Buffer.from(await Bun.file(path.join(quarantine, "3.bash.log")).bytes())).toEqual(logBytes);
 			expect(fs.existsSync(path.join(quarantine, ".artifact-id-9"))).toBe(true);
 			expect(snapshotTree(fixture.scope.directoryPath)).toEqual(scopeBefore);
 			expect(journalRecords(fixture.scope.directoryPath)).toEqual(journal);
@@ -5231,7 +5231,7 @@ describe("journal effect capture", () => {
 		await Bun.write(path.join(artifactsB, ".artifact-id-9"), "", { mode: 0o600 });
 		await backdate(artifactPath, 90);
 		const newestB = writeSession(scopeB, "newest-b", cwdB);
-		const transcriptBBytes = fs.readFileSync(transcriptB);
+		const transcriptBBytes = Buffer.from(await Bun.file(transcriptB).bytes());
 		const canonicalArtifactPath = path.join(fs.realpathSync(artifactsB), path.basename(artifactPath));
 		const successorBytes = Buffer.from("successor artifact output", "utf8");
 		let detachedPath: string | undefined;
@@ -5308,8 +5308,8 @@ describe("journal effect capture", () => {
 		expect(failedRecord?.reason).toContain("recovery");
 		expect(firstReport.totals.failed).toBeGreaterThan(0);
 		expect(fs.existsSync(artifactPath)).toBe(false);
-		expect(fs.readFileSync(detached)).toEqual(Buffer.alloc(0));
-		expect(fs.readFileSync(retained)).toEqual(retainedBytes);
+		expect(Buffer.from(await Bun.file(detached).bytes())).toEqual(Buffer.alloc(0));
+		expect(Buffer.from(await Bun.file(retained).bytes())).toEqual(retainedBytes);
 		await backdate(detached, 90);
 		await backdate(retained, 90);
 		const artifactsBefore = snapshotTree(artifactsB);
@@ -5333,9 +5333,9 @@ describe("journal effect capture", () => {
 		});
 		expect(secondReport.totals.failed).toBe(0);
 		expect(snapshotTree(artifactsB)).toEqual(artifactsBefore);
-		expect(fs.readFileSync(detached)).toEqual(Buffer.alloc(0));
-		expect(fs.readFileSync(retained)).toEqual(retainedBytes);
-		expect(fs.readFileSync(transcriptB)).toEqual(transcriptBBytes);
+		expect(Buffer.from(await Bun.file(detached).bytes())).toEqual(Buffer.alloc(0));
+		expect(Buffer.from(await Bun.file(retained).bytes())).toEqual(retainedBytes);
+		expect(Buffer.from(await Bun.file(transcriptB).bytes())).toEqual(transcriptBBytes);
 		expect(fs.existsSync(newestB)).toBe(true);
 	});
 
@@ -5352,7 +5352,7 @@ describe("journal effect capture", () => {
 		await Bun.write(originalMarker, "", { mode: 0o600 });
 		await backdate(originalLog, 90);
 		await backdate(originalMarker, 90);
-		const transcriptBytes = fs.readFileSync(fixture.transcriptPath);
+		const transcriptBytes = Buffer.from(await Bun.file(fixture.transcriptPath).bytes());
 		const owner = snapshotTree(fixture.ownerPath);
 		const displaced = path.join(fixture.root, "original-flat-sibling");
 		const staged = path.join(fixture.root, "replacement-flat-sibling");
@@ -5394,14 +5394,14 @@ describe("journal effect capture", () => {
 		});
 		expect(report.totals.failed).toBe(0);
 		expect(fs.existsSync(fixture.transcriptPath)).toBe(true);
-		expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcriptBytes);
+		expect(Buffer.from(await Bun.file(fixture.transcriptPath).bytes())).toEqual(transcriptBytes);
 		const currentSibling = fs.lstatSync(sibling, { bigint: true });
 		expect(currentSibling.dev).toBe(stagedStat.dev);
 		expect(currentSibling.ino).toBe(stagedStat.ino);
 		expect(fs.readdirSync(sibling)).toEqual(["foreign.bin"]);
-		expect(fs.readFileSync(path.join(sibling, "foreign.bin"))).toEqual(foreignBytes);
+		expect(Buffer.from(await Bun.file(path.join(sibling, "foreign.bin")).bytes())).toEqual(foreignBytes);
 		expect(fs.existsSync(displaced)).toBe(true);
-		expect(fs.readFileSync(path.join(displaced, "3.bash.log"))).toEqual(originalLogBytes);
+		expect(Buffer.from(await Bun.file(path.join(displaced, "3.bash.log")).bytes())).toEqual(originalLogBytes);
 		expect(fs.existsSync(path.join(displaced, ".artifact-id-9"))).toBe(true);
 		expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
 		expect(journalRecords(fixture.scope.directoryPath)).toEqual([]);
@@ -5433,13 +5433,13 @@ describe("journal effect capture", () => {
 		fs.renameSync(fixture.transcriptPath, renamedTranscript);
 		fs.renameSync(originalSibling, renamedSibling);
 		const rewrittenHeader = `${JSON.stringify({ type: "session", id: fixture.sessionId, cwd: fixture.cwd, version: 5 })}\n`;
-		fs.writeFileSync(renamedTranscript, rewrittenHeader, { mode: 0o600 });
+		await Bun.write(renamedTranscript, rewrittenHeader, { mode: 0o600 });
 		const rewrittenStat = fs.lstatSync(renamedTranscript, { bigint: true });
 		expect(rewrittenStat.ino).toBe(transcriptStat.ino);
 		expect(rewrittenStat.dev).toBe(transcriptStat.dev);
 		expect(fs.lstatSync(renamedSibling, { bigint: true }).ino).toBe(siblingStat.ino);
 		expect(fs.lstatSync(renamedSibling, { bigint: true }).dev).toBe(siblingStat.dev);
-		const header = JSON.parse(fs.readFileSync(renamedTranscript, "utf8").split("\n")[0]!) as Record<string, unknown>;
+		const header = JSON.parse((await Bun.file(renamedTranscript).text()).split("\n")[0]!) as Record<string, unknown>;
 		expect(header).toMatchObject({ type: "session", id: fixture.sessionId, cwd: fixture.cwd, version: 5 });
 		expect(header.taskArtifactOwner).toBeUndefined();
 		expect(fs.existsSync(fixture.transcriptPath)).toBe(false);
@@ -5449,7 +5449,7 @@ describe("journal effect capture", () => {
 		const renamedLog = path.join(renamedSibling, "3.bash.log");
 		const renamedMarker = path.join(renamedSibling, ".artifact-id-9");
 		expect(new ManagedGcArtifactJournal().isProtected(fixture.scope, renamedTranscript)).toBe(true);
-		const transcriptBytes = fs.readFileSync(renamedTranscript);
+		const transcriptBytes = Buffer.from(await Bun.file(renamedTranscript).bytes());
 		const owner = snapshotTree(fixture.ownerPath);
 		const siblingBefore = snapshotTree(renamedSibling);
 		const journal = journalRecords(fixture.scope.directoryPath);
@@ -5470,9 +5470,9 @@ describe("journal effect capture", () => {
 			}
 			expect(report.totals.failed).toBe(0);
 			expect(fs.existsSync(renamedTranscript)).toBe(true);
-			expect(fs.readFileSync(renamedTranscript)).toEqual(transcriptBytes);
+			expect(Buffer.from(await Bun.file(renamedTranscript).bytes())).toEqual(transcriptBytes);
 			expect(snapshotTree(renamedSibling)).toEqual(siblingBefore);
-			expect(fs.readFileSync(renamedLog)).toEqual(logBytes);
+			expect(Buffer.from(await Bun.file(renamedLog).bytes())).toEqual(logBytes);
 			expect(fs.existsSync(renamedMarker)).toBe(true);
 			expect(fs.existsSync(fixture.transcriptPath)).toBe(false);
 			expect(fs.existsSync(originalSibling)).toBe(false);
@@ -5488,7 +5488,7 @@ describe("journal effect capture", () => {
 		const fixture = makeFixture();
 		const directory = path.dirname(fixture.transcriptPath);
 		const transcriptPath = path.join(directory, `ordinary-${crypto.randomUUID()}.jsonl`);
-		fs.writeFileSync(
+		await Bun.write(
 			transcriptPath,
 			`${JSON.stringify({ type: "session", id: `ordinary-${crypto.randomUUID()}`, cwd: fixture.cwd, version: 3 })}\n`,
 			{ mode: 0o600 },
@@ -5506,7 +5506,7 @@ describe("journal effect capture", () => {
 			`${JSON.stringify({ type: "session", id: freshId, cwd: fixture.cwd, version: 5 })}\n`,
 		);
 		const stagedTranscript = path.join(fixture.root, "fresh-session.staged");
-		fs.writeFileSync(stagedTranscript, freshTranscriptBytes, { mode: 0o600 });
+		await Bun.write(stagedTranscript, freshTranscriptBytes, { mode: 0o600 });
 		const stagedSibling = path.join(fixture.root, "fresh-sibling.staged");
 		fs.mkdirSync(stagedSibling, { mode: 0o700 });
 		const freshLogBytes = Buffer.from("fresh sibling output", "utf8");
@@ -5515,7 +5515,7 @@ describe("journal effect capture", () => {
 		await backdate(path.join(stagedSibling, "3.bash.log"), 90);
 		await backdate(path.join(stagedSibling, ".artifact-id-9"), 90);
 		const displaced = path.join(fixture.root, "displaced-expired-sibling");
-		const fixtureTranscriptBytes = fs.readFileSync(fixture.transcriptPath);
+		const fixtureTranscriptBytes = Buffer.from(await Bun.file(fixture.transcriptPath).bytes());
 
 		let injected = false;
 		const originalLstat = fsPromises.lstat.bind(fsPromises);
@@ -5553,11 +5553,11 @@ describe("journal effect capture", () => {
 		}
 		expect(report.totals.failed).toBe(0);
 		expect(fs.existsSync(transcriptPath)).toBe(true);
-		expect(fs.readFileSync(transcriptPath)).toEqual(freshTranscriptBytes);
-		expect(fs.readFileSync(path.join(originalSibling, "3.bash.log"))).toEqual(freshLogBytes);
+		expect(Buffer.from(await Bun.file(transcriptPath).bytes())).toEqual(freshTranscriptBytes);
+		expect(Buffer.from(await Bun.file(path.join(originalSibling, "3.bash.log")).bytes())).toEqual(freshLogBytes);
 		expect(fs.existsSync(path.join(originalSibling, ".artifact-id-9"))).toBe(true);
 		expect(fs.existsSync(displaced)).toBe(true);
-		expect(fs.readFileSync(fixture.transcriptPath)).toEqual(fixtureTranscriptBytes);
+		expect(Buffer.from(await Bun.file(fixture.transcriptPath).bytes())).toEqual(fixtureTranscriptBytes);
 	});
 });
 
@@ -5586,7 +5586,7 @@ describe("artifact root settlement proof", () => {
 		const directory = path.dirname(fixture.transcriptPath);
 		const sessionId = `ordinary-${crypto.randomUUID()}`;
 		const transcriptPath = path.join(directory, `${sessionId}.jsonl`);
-		fs.writeFileSync(
+		await Bun.write(
 			transcriptPath,
 			`${JSON.stringify({ type: "session", id: sessionId, cwd: fixture.cwd, version: 3 })}\n`,
 			{ mode: 0o600 },
@@ -5601,7 +5601,7 @@ describe("artifact root settlement proof", () => {
 		await backdate(marker, 90);
 		await backdate(transcriptPath, 90);
 		writeSession(fixture.scope, "newest-session", fixture.cwd);
-		const transcriptBytes = fs.readFileSync(transcriptPath);
+		const transcriptBytes = Buffer.from(await Bun.file(transcriptPath).bytes());
 		const owner = snapshotTree(fixture.ownerPath);
 		const displaced = path.join(fixture.root, "displaced-ordinary-root");
 		const injected = displaceAfterRootDiscovery(sibling, displaced);
@@ -5616,7 +5616,7 @@ describe("artifact root settlement proof", () => {
 		});
 		expect(report.totals.failed).toBe(0);
 		expect(fs.existsSync(transcriptPath)).toBe(true);
-		expect(fs.readFileSync(transcriptPath)).toEqual(transcriptBytes);
+		expect(Buffer.from(await Bun.file(transcriptPath).bytes())).toEqual(transcriptBytes);
 		expect(fs.existsSync(sibling)).toBe(false);
 		expect(fs.existsSync(displaced)).toBe(true);
 		expect(await Bun.file(path.join(displaced, "3.bash.log")).text()).toBe("ordinary expired output");
@@ -5642,7 +5642,7 @@ describe("artifact root settlement proof", () => {
 		const prepared = await publishPrepared(fixture, 1);
 		expect(prepared.receipt.state).toBe("prepared");
 		expect(prepared.receipt.artifactPlan).toBeUndefined();
-		const transcript = fs.readFileSync(fixture.transcriptPath);
+		const transcript = Buffer.from(await Bun.file(fixture.transcriptPath).bytes());
 		const owner = snapshotTree(fixture.ownerPath);
 		const journal = journalRecords(fixture.scope.directoryPath);
 		expect(journal.map(entry => entry.record.state)).toEqual(["prepared"]);
@@ -5661,7 +5661,7 @@ describe("artifact root settlement proof", () => {
 		});
 		expect(report.totals.failed).toBeGreaterThan(0);
 		expect(fs.existsSync(fixture.transcriptPath)).toBe(true);
-		expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcript);
+		expect(Buffer.from(await Bun.file(fixture.transcriptPath).bytes())).toEqual(transcript);
 		expect(fs.existsSync(sibling)).toBe(false);
 		expect(fs.existsSync(displaced)).toBe(true);
 		expect(await Bun.file(path.join(displaced, "3.bash.log")).text()).toBe("v1 prepared output");
@@ -5725,7 +5725,7 @@ describe("custody proof", () => {
 		const displaced = path.join(fixture.root, "custody-proof-displaced-tree");
 		fs.renameSync(sibling, displaced);
 		const displacedBefore = snapshotTree(displaced);
-		const transcript = fs.readFileSync(fixture.transcriptPath);
+		const transcript = Buffer.from(await Bun.file(fixture.transcriptPath).bytes());
 		const owner = snapshotTree(fixture.ownerPath);
 		const journal = journalRecords(fixture.scope.directoryPath);
 		expect(journal.map(entry => entry.record.state)).toEqual(["prepared"]);
@@ -5742,7 +5742,7 @@ describe("custody proof", () => {
 		expect(fs.existsSync(sibling)).toBe(false);
 		expect(snapshotTree(displaced)).toEqual(displacedBefore);
 		expect(await Bun.file(path.join(displaced, "3.bash.log")).text()).toBe("custody proof payload");
-		expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcript);
+		expect(Buffer.from(await Bun.file(fixture.transcriptPath).bytes())).toEqual(transcript);
 		expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
 		expect(journalRecords(fixture.scope.directoryPath)).toEqual(journal);
 		expect(await readManagedGcSessionRetirementReceiptReadOnly(fixture.scope, fixture.transcriptPath)).toEqual(
@@ -5764,7 +5764,7 @@ describe("custody proof", () => {
 		const prepared = await publishPrepared(fixture, 2);
 		expect(prepared.receipt.state).toBe("prepared");
 		writeSession(fixture.scope, "newest-session", fixture.cwd);
-		const transcript = fs.readFileSync(fixture.transcriptPath);
+		const transcript = Buffer.from(await Bun.file(fixture.transcriptPath).bytes());
 		const owner = snapshotTree(fixture.ownerPath);
 		const preparedRecord = journalRecords(fixture.scope.directoryPath).find(
 			entry => entry.record.state === "prepared",
@@ -5796,7 +5796,7 @@ describe("custody proof", () => {
 		expect(fs.existsSync(preparedRecord.path)).toBe(false);
 		expect(journalRecords(fixture.scope.directoryPath).map(entry => entry.record.state)).toEqual(["prepared"]);
 		expect(fs.existsSync(fixture.transcriptPath)).toBe(true);
-		expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcript);
+		expect(Buffer.from(await Bun.file(fixture.transcriptPath).bytes())).toEqual(transcript);
 		expect(fs.existsSync(sourceLog)).toBe(true);
 		expect(fs.existsSync(sourceMarker)).toBe(true);
 		expect(snapshotTree(fixture.ownerPath)).toEqual(owner);

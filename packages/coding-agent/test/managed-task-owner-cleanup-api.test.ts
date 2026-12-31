@@ -348,14 +348,14 @@ describe("managed GC owner-cleanup API", () => {
 		const fixture = makeFixture();
 		await withAuthority(fixture, async authority => {
 			await prepareManagedGcOwnerTarget(authority, fixture.candidate);
-			const bytes = fs.readFileSync(fixture.transcriptPath);
+			const bytes = Buffer.from(await Bun.file(fixture.transcriptPath).bytes());
 			const replacement = path.join(fixture.root, "restored-transcript.jsonl");
-			fs.writeFileSync(replacement, bytes, { mode: 0o600 });
+			await Bun.write(replacement, bytes, { mode: 0o600 });
 			fs.renameSync(replacement, fixture.transcriptPath);
 			await expect(authority.readReceipt(fixture.transcriptPath)).rejects.toThrow(
 				"task_artifact_owner_continuation_transcript_replaced",
 			);
-			expect(fs.readFileSync(fixture.transcriptPath)).toEqual(bytes);
+			expect(Buffer.from(await Bun.file(fixture.transcriptPath).bytes())).toEqual(bytes);
 		});
 	});
 
