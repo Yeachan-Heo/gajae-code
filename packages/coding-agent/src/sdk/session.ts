@@ -28,7 +28,6 @@ import {
 	type KnownProvider,
 	type Message,
 	type Model,
-	modelSupportsCodexVideoFrames,
 	modelSupportsVideoAttachments,
 	type ProviderSessionState,
 	type ResolvedApiKey,
@@ -38,8 +37,8 @@ import {
 	type ToolResultMessage,
 	type VideoReferenceContent,
 } from "@gajae-code/ai/core";
-import { CodexVideoReplayWindow } from "@gajae-code/ai/utils/codex-video";
 import { submittedVideoIds } from "@gajae-code/ai/utils/openai-responses-video";
+import { SampledVideoReplayWindow } from "@gajae-code/ai/utils/sampled-video";
 import { registerFinalizedModelClone } from "@gajae-code/ai/utils/trusted-model-clone";
 import type { Component } from "@gajae-code/tui";
 import {
@@ -1841,6 +1840,22 @@ export class ModelSettingsLockedError extends Error {
 		}
 		return new ModelSettingsLockedError("Model settings are being saved; try again in a moment.", true);
 	}
+}
+
+/** Replace blocked images and strip video replay metadata from a tool result before provider serialization. */
+export function stripBlockedToolResultMedia(message: ToolResultMessage): ToolResultMessage {
+	if (!message.providerMetadata && !message.content.some(item => item.type === "image")) return message;
+	const content: ToolResultMessage["content"] = [];
+	for (const item of message.content) {
+		if (item.type !== "image") {
+			content.push(item);
+			continue;
+		}
+		const previous = content.at(-1);
+		if (previous?.type === "text" && previous.text === "Image reading is disabled.") continue;
+		content.push({ type: "text", text: "Image reading is disabled." });
+	}
+	return { ...message, content, providerMetadata: undefined };
 }
 
 export async function createAgentSession(options: CreateAgentSessionOptions = {}): Promise<CreateAgentSessionResult> {
@@ -4064,11 +4079,11 @@ async function createRegisteredSession(
 			compactedEntries().flatMap(entry => (entry.type === "message" ? attachedVideos(entry.message) : []));
 
 		// Restore only missing compacted videos, newest-first and within the same replay window
-		// as Codex preview projection. Retained IDs are skipped before any external blob load;
+		// as sampled preview projection. Retained IDs are skipped before any external blob load;
 		// older previews outside the window keep video_id text so video_read can still resolve them.
-		const CODEX_COMPACTED_PREVIEW_OMITTED =
+		const SAMPLED_COMPACTED_PREVIEW_OMITTED =
 			"Preview omitted from the replay window. Request a short interval with video_read.";
-		const missingCompactedVideos = (retained: Set<string>, replay: CodexVideoReplayWindow | undefined) => {
+		const missingCompactedVideos = (retained: Set<string>, replay: SampledVideoReplayWindow | undefined) => {
 			const missing: VideoReferenceContent[] = [];
 			const entries = compactedEntries();
 			if (replay) entries.reverse();
@@ -4098,7 +4113,7 @@ async function createRegisteredSession(
 							continue;
 						}
 					}
-					missing.push({ ...ref, codexPreview: CODEX_COMPACTED_PREVIEW_OMITTED });
+					missing.push({ ...ref, codexPreview: SAMPLED_COMPACTED_PREVIEW_OMITTED });
 				}
 			}
 			return missing;
@@ -4519,7 +4534,7 @@ async function createRegisteredSession(
 			discoverableToolAllowedNames: options.discoverableToolAllowedNames,
 			canReadAudio: () => session?.canReadAudio() === true,
 			canReadVideo: () => session?.canReadVideo() === true,
-			useCodexVideoFrames: () => modelSupportsCodexVideoFrames(session?.model),
+			useSampledVideoFrames: () => session?.usesSampledVideoFrames?.() === true,
 			getVideoMessages: () => {
 				if (
 					!modelSupportsVideoAttachments(session?.model) ||
@@ -6860,6 +6875,7 @@ async function createRegisteredSession(
 					emitEvent: event => cursorEventEmitter?.(event),
 					createEventEmitter: () => agent.createExternalEventEmitterForCurrentRun(),
 					filesystemRoot: () => (sessionManager.isFilesystemConfined() ? sessionManager.getCwd() : undefined),
+					imagesBlocked: () => settings.get("images.blockImages") === true,
 				});
 			}
 			return cursorExecHandlersInstance;
@@ -7335,9 +7351,7 @@ async function createRegisteredSession(
 					);
 					if (next?.role === "user" && summaryIndex >= 0) {
 						const retained = submittedVideoIds(history.items);
-						const replay = modelSupportsCodexVideoFrames(session.model)
-							? new CodexVideoReplayWindow()
-							: undefined;
+						const replay = session.usesSampledVideoFrames() ? new SampledVideoReplayWindow() : undefined;
 						// Newer live results and retained attachments take priority over compacted previews.
 						for (let i = converted.length - 1; i >= 0; i--) {
 							const message = converted[i];
@@ -8177,6 +8191,8 @@ async function createRegisteredSession(
 				return stream;
 			},
 			cursorExecHandlers,
+			cursorOnToolResult: message =>
+				settings.get("images.blockImages") === true ? stripBlockedToolResultMedia(message) : message,
 			transformToolCallArguments: (args, _toolName) => {
 				let result = args;
 				const maxTimeout = settings.get("tools.maxTimeout");

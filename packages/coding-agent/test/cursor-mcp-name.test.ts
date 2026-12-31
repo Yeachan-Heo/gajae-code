@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import type { AgentTool } from "@gajae-code/agent-core";
+import type { ToolResultProviderMetadata } from "@gajae-code/ai/core";
 import { CursorExecHandlers } from "../src/cursor";
 import { cursorMcpDispatchName } from "../src/cursor-mcp-name";
 
@@ -58,5 +59,87 @@ describe("CursorExecHandlers.mcp", () => {
 		});
 		expect(refused.isError).toBe(true);
 		expect(calls).toEqual(["eval"]);
+	});
+
+	it("suppresses in-flight frames when images.blockImages is enabled mid-tool", async () => {
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let blocked = false;
+		const providerMetadata: ToolResultProviderMetadata = {
+			type: "video_read",
+			execution: "client",
+			codex: true,
+			output: { frames: [{ timestamp_seconds: 1, image_url: "data:image/jpeg;base64,YQ==" }] },
+		};
+		const videoTool = {
+			name: "video_read",
+			execute: async () => {
+				started.resolve();
+				await release.promise;
+				return {
+					content: [
+						{ type: "text", text: "1 sampled frame at 1.0s" },
+						{ type: "image", data: "YQ==", mimeType: "image/jpeg" },
+					],
+					details: {},
+					providerMetadata,
+				};
+			},
+		} as unknown as AgentTool;
+		const handlers = new CursorExecHandlers({
+			cwd: "/tmp",
+			tools: new Map<string, AgentTool>([["video_read", videoTool]]),
+			imagesBlocked: () => blocked,
+		});
+		const pending = handlers.mcp({
+			name: "video_read",
+			providerIdentifier: "pi-agent",
+			toolName: "video_read",
+			toolCallId: "call-video",
+			args: {},
+			rawArgs: {},
+		});
+		await started.promise;
+		blocked = true;
+		release.resolve();
+		const result = await pending;
+		expect(result.isError).toBe(false);
+		expect(result.providerMetadata).toBeUndefined();
+		expect(result.content.some(item => item.type === "image")).toBe(false);
+		expect(result.content).toEqual([
+			{ type: "text", text: "1 sampled frame at 1.0s" },
+			{ type: "text", text: "Image reading is disabled." },
+		]);
+	});
+
+	it("keeps provider video metadata for sampled-frame projection when images remain enabled", async () => {
+		const providerMetadata: ToolResultProviderMetadata = {
+			type: "video_read",
+			execution: "client",
+			codex: true,
+			output: { frames: [{ timestamp_seconds: 1, image_url: "data:image/jpeg;base64,YQ==" }] },
+		};
+		const videoTool = {
+			name: "video_read",
+			execute: async () => ({
+				content: [{ type: "text", text: "1 sampled frame at 1.0s" }],
+				details: {},
+				providerMetadata,
+			}),
+		} as unknown as AgentTool;
+		const handlers = new CursorExecHandlers({
+			cwd: "/tmp",
+			tools: new Map<string, AgentTool>([["video_read", videoTool]]),
+			imagesBlocked: () => false,
+		});
+		const result = await handlers.mcp({
+			name: "video_read",
+			providerIdentifier: "pi-agent",
+			toolName: "video_read",
+			toolCallId: "call-video",
+			args: {},
+			rawArgs: {},
+		});
+		expect(result.providerMetadata).toEqual(providerMetadata);
 	});
 });

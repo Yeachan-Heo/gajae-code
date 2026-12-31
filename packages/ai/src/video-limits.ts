@@ -60,7 +60,7 @@ export function getVideoMediaBudget(
 		| { role: string; files?: { image?: ImageContent; audio?: AudioAttachment }[]; providerPayload?: unknown }
 	)[],
 	purpose: "video-read" | "audio-admission" = "video-read",
-	route?: "native" | "codex",
+	route?: "native" | "sampled",
 ): VideoMediaBudget {
 	const includeRecordings = purpose === "video-read";
 	let budget = new VideoMediaBudget();
@@ -99,7 +99,7 @@ export function getVideoMediaBudget(
 		) {
 			const { reference, frames } = message.providerMetadata.output;
 			const preview = reference.codexPreview;
-			const transport = preview === undefined ? "native" : "codex";
+			const transport = preview === undefined ? "native" : "sampled";
 			if (!message.isError && message.toolName === "read" && (!route || route === transport)) {
 				const samples = typeof preview === "object" ? preview?.frames : frames;
 				if (samples?.length) budget.consumeRead({ frames: samples });
@@ -107,9 +107,9 @@ export function getVideoMediaBudget(
 		}
 		if ("providerMetadata" in message && message.providerMetadata?.type === "video_read") {
 			const { output, codex } = message.providerMetadata;
-			const transport = codex ? "codex" : "native";
+			const transport = codex ? "sampled" : "native";
 			if (typeof output !== "string" && (!route || route === transport)) {
-				// Codex projects the soundtrack to input_audio, unlike a native atomic read.
+				// Sampled routes project the soundtrack to input_audio, unlike a native atomic read.
 				budget.consumeRead(codex && !includeRecordings ? { frames: output.frames } : output);
 			}
 		}

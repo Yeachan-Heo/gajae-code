@@ -7,9 +7,9 @@ import { TempDir } from "@gajae-code/utils/temp";
 import { createVideoReference, videoFileIdentity } from "../src/utils/video";
 import {
 	executeVideoRead,
-	prepareCodexVideo,
+	prepareVideoPreview,
 	probeVideoReadMetadata,
-	readCodexVideoFrames,
+	readSampledVideoFrames,
 } from "../src/utils/video-read";
 
 const hasMediaBinaries = Bun.which("ffmpeg") !== null && Bun.which("ffprobe") !== null;
@@ -457,8 +457,8 @@ describe("video_read decoder", () => {
 				"aac",
 				file,
 			]);
-			const reference = await prepareCodexVideo(await attach(file));
-			for (const read of [executeVideoRead, readCodexVideoFrames]) {
+			const reference = await prepareVideoPreview(await attach(file));
+			for (const read of [executeVideoRead, readSampledVideoFrames]) {
 				await expect(
 					read(reference, { startSeconds: 0, endSeconds: 1201, modalities: ["audio"] }),
 				).resolves.toContain("20 minutes");
@@ -536,11 +536,11 @@ describe("video_read decoder", () => {
 
 		describe("Codex Astra sampled frames", () => {
 			it("prepares bounded 1 fps previews without upscaling or mutating the reference", async () => {
-				const prepared = await prepareCodexVideo(video);
+				const prepared = await prepareVideoPreview(video);
 				expect(prepared).not.toBe(video);
 				expect(video.codexPreview).toBeUndefined();
 				if (!prepared.codexPreview || typeof prepared.codexPreview === "string") {
-					throw new Error("Expected a prepared Codex preview");
+					throw new Error("Expected a prepared video preview");
 				}
 				const preview = prepared.codexPreview;
 				expect(preview.durationSeconds).toBeGreaterThan(0.8);
@@ -562,9 +562,9 @@ describe("video_read decoder", () => {
 			});
 
 			it("uniformly samples long previews up to 8 frames including late scenes", async () => {
-				const prepared = await prepareCodexVideo(long);
+				const prepared = await prepareVideoPreview(long);
 				if (!prepared.codexPreview || typeof prepared.codexPreview === "string") {
-					throw new Error("Expected a prepared Codex preview");
+					throw new Error("Expected a prepared video preview");
 				}
 				const preview = prepared.codexPreview;
 				expect(preview.frames.length).toBe(8);
@@ -584,9 +584,9 @@ describe("video_read decoder", () => {
 			});
 
 			it("caps previews at 640 and follow-ups at 1280 while preserving aspect", async () => {
-				const prepared = await prepareCodexVideo(large);
+				const prepared = await prepareVideoPreview(large);
 				if (!prepared.codexPreview || typeof prepared.codexPreview === "string") {
-					throw new Error("Expected a prepared Codex preview");
+					throw new Error("Expected a prepared video preview");
 				}
 				expect(prepared.codexPreview.width).toBe(1600);
 				expect(prepared.codexPreview.height).toBe(900);
@@ -595,7 +595,7 @@ describe("video_read decoder", () => {
 					height: 360,
 				});
 
-				const capped = await readCodexVideoFrames(prepared, {
+				const capped = await readSampledVideoFrames(prepared, {
 					startSeconds: 0,
 					endSeconds: 0.5,
 					modalities: ["frames"],
@@ -606,7 +606,7 @@ describe("video_read decoder", () => {
 				expect(capped.audio).toBeUndefined();
 				expect(jpegDimensionsFromBase64(capped.frames![0]!.image_url)).toEqual({ width: 1280, height: 720 });
 
-				const smaller = await readCodexVideoFrames(prepared, {
+				const smaller = await readSampledVideoFrames(prepared, {
 					startSeconds: 0,
 					endSeconds: 0.5,
 					modalities: ["frames"],
@@ -615,7 +615,7 @@ describe("video_read decoder", () => {
 				if (typeof smaller === "string") throw new Error(smaller);
 				expect(jpegDimensionsFromBase64(smaller.frames![0]!.image_url)).toEqual({ width: 320, height: 180 });
 
-				const clamped = await readCodexVideoFrames(prepared, {
+				const clamped = await readSampledVideoFrames(prepared, {
 					startSeconds: 0,
 					endSeconds: 0.5,
 					modalities: ["frames"],
@@ -626,8 +626,8 @@ describe("video_read decoder", () => {
 			});
 
 			it("respects fps, accurate offsets for single short intervals, and crop", async () => {
-				const prepared = await prepareCodexVideo(video);
-				const offset = await readCodexVideoFrames(prepared, {
+				const prepared = await prepareVideoPreview(video);
+				const offset = await readSampledVideoFrames(prepared, {
 					startSeconds: 0.4,
 					endSeconds: 0.5,
 					modalities: ["frames"],
@@ -637,7 +637,7 @@ describe("video_read decoder", () => {
 				expect(offset.frames?.length).toBe(1);
 				expect(offset.frames![0]!.timestamp_seconds).toBeCloseTo(0.4, 5);
 
-				const rate = await readCodexVideoFrames(prepared, {
+				const rate = await readSampledVideoFrames(prepared, {
 					startSeconds: 0,
 					endSeconds: 1,
 					modalities: ["frames"],
@@ -647,7 +647,7 @@ describe("video_read decoder", () => {
 				expect(rate.frames?.length).toBe(3);
 				expect(rate.frames?.map(frame => Number(frame.timestamp_seconds.toFixed(2)))).toEqual([0, 0.33, 0.67]);
 
-				const cropped = await readCodexVideoFrames(prepared, {
+				const cropped = await readSampledVideoFrames(prepared, {
 					startSeconds: 0,
 					endSeconds: 0.5,
 					modalities: ["frames"],
@@ -657,21 +657,21 @@ describe("video_read decoder", () => {
 				expect(jpegDimensionsFromBase64(cropped.frames![0]!.image_url)).toEqual({ width: 16, height: 12 });
 			});
 
-			it("enforces the 12-frame cap, audio and inline budgets, and preview marker", async () => {
-				const prepared = await prepareCodexVideo(video);
+			it("enforces the 12-frame cap, audio and inline budgets, and reads without a preview", async () => {
+				const prepared = await prepareVideoPreview(video);
 				const request = {
 					startSeconds: 0,
 					endSeconds: 1,
 					modalities: ["frames"] as const,
 					frames: { fps: 1 },
 				};
-				const tooMany = await readCodexVideoFrames(prepared, { ...request, frames: { fps: 13 } });
+				const tooMany = await readSampledVideoFrames(prepared, { ...request, frames: { fps: 13 } });
 				expect(typeof tooMany).toBe("string");
 				expect(tooMany as string).toContain("12");
-				await expect(readCodexVideoFrames(prepared, request, { remainingInlineBytes: 100 })).resolves.toBe(
+				await expect(readSampledVideoFrames(prepared, request, { remainingInlineBytes: 100 })).resolves.toBe(
 					VIDEO_LIMIT_DIAGNOSTIC,
 				);
-				const audio = await readCodexVideoFrames(prepared, {
+				const audio = await readSampledVideoFrames(prepared, {
 					...request,
 					modalities: ["frames", "audio"],
 				});
@@ -679,15 +679,16 @@ describe("video_read decoder", () => {
 				expect(audio.frames).toHaveLength(1);
 				expect(audio.audio?.audio_url).toStartWith("data:audio/wav;base64,");
 				await expect(
-					readCodexVideoFrames(
+					readSampledVideoFrames(
 						prepared,
 						{ startSeconds: 0, endSeconds: 1, modalities: ["audio"] },
 						{ remainingAudioBytes: 100 },
 					),
 				).resolves.toBe(VIDEO_LIMIT_DIAGNOSTIC);
-				await expect(readCodexVideoFrames(video, request)).resolves.toBe(
-					"The video preview is unavailable. Attach the video again.",
-				);
+				// A clip attached on a native route has no preview, but stays readable after a model switch.
+				const withoutPreview = await readSampledVideoFrames(video, request);
+				if (typeof withoutPreview === "string") throw new Error(withoutPreview);
+				expect(withoutPreview.frames).toHaveLength(1);
 			});
 
 			it("revalidates the original for a short crop after automatic preview failure", async () => {
@@ -700,13 +701,13 @@ describe("video_read decoder", () => {
 					modalities: ["frames"] as const,
 					frames: { fps: 10, crop: { x: 8, y: 6, width: 32, height: 24 }, size: { width: 16, height: 12 } },
 				};
-				const cropped = await readCodexVideoFrames(failedPreview, request);
+				const cropped = await readSampledVideoFrames(failedPreview, request);
 				if (typeof cropped === "string") throw new Error(cropped);
 				expect(cropped.frames?.length).toBe(1);
 				expect(jpegDimensionsFromBase64(cropped.frames![0]!.image_url)).toEqual({ width: 16, height: 12 });
 
 				await Bun.write(changedPath, "changed after attachment");
-				await expect(readCodexVideoFrames(failedPreview, request)).resolves.toBe(
+				await expect(readSampledVideoFrames(failedPreview, request)).resolves.toBe(
 					"The attached video changed or is unavailable. Attach the file again.",
 				);
 			});
@@ -714,18 +715,18 @@ describe("video_read decoder", () => {
 			it("handles cancellation and sanitized preview diagnostics", async () => {
 				const controller = new AbortController();
 				controller.abort();
-				const cancelled = await prepareCodexVideo(video, controller.signal);
+				const cancelled = await prepareVideoPreview(video, controller.signal);
 				expect(cancelled.codexPreview).toBe("The video read was cancelled.");
 				expect(video.codexPreview).toBeUndefined();
-				const prepared = await prepareCodexVideo(video);
+				const prepared = await prepareVideoPreview(video);
 				await expect(
-					readCodexVideoFrames(
+					readSampledVideoFrames(
 						prepared,
 						{ startSeconds: 0, endSeconds: 0.5, modalities: ["frames"], frames: { fps: 1 } },
 						{ signal: controller.signal },
 					),
 				).resolves.toBe("The video read was cancelled.");
-				const missing = await prepareCodexVideo({
+				const missing = await prepareVideoPreview({
 					...invalidRef,
 					sourcePath: path.join(testDir.path(), "missing.mp4"),
 				});
