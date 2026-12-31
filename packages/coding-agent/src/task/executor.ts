@@ -2864,11 +2864,12 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 						});
 						await openedSessionManager.refreshStagedCommitSnapshot();
 						checkAbort();
+						openedSessionManager.assertStagedCommitAuthority();
 						registerLiveHandle();
 						emitLifecycleStart();
-						// Visibility is irreversible, including when a lifecycle listener cancels synchronously.
-						preflightFenceCrossed = true;
 						openedSessionManager.finalizeStagedCommit();
+						// Visibility is irreversible after promotion authority and finalization, including when a lifecycle listener cancels synchronously.
+						preflightFenceCrossed = true;
 						finishPublicationCleanup?.();
 						finishPublicationCleanup = undefined;
 					} catch (error) {

@@ -3345,4 +3345,223 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			await fs.rm(root, { recursive: true, force: true });
 		}
 	}, 30_000);
+
+	it("custody proof: rolls back a staged promotion when the parent store is replaced during publication", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-custody-staged-before-commit-"));
+		const artifactsDir = path.join(root, "artifacts");
+		await fs.mkdir(artifactsDir, { recursive: true });
+		const store = new ManagedSessionDescendantStore(managedDirectoryRoot(root), artifactsDir);
+		const parent = new ArtifactManager(store);
+		const finalSession = path.join(artifactsDir, "0-custody-child.jsonl");
+		const marker = "custody-before-promotion-marker";
+		let currentParent = parent;
+		const replacementDir = path.join(root, "replacement-artifacts");
+		await fs.mkdir(replacementDir, { recursive: true });
+		const replacement = new ArtifactManager(replacementDir);
+		let child: SessionManager | undefined;
+		const previousRewriteFence = SessionManagerTestHooks.beforeRewriteFence;
+		let swapped = false;
+		try {
+			child = await SessionManager.stagedNestedManaged(
+				finalSession,
+				SessionManager.nestedManagedDestination(store, artifactsDir),
+				store,
+				undefined,
+				"custody-before",
+				undefined,
+				root,
+				parent,
+				() => currentParent,
+			);
+			const id = await child.saveArtifact(marker, "tool");
+			if (!id) throw new Error("Expected staged artifact");
+			child.appendSessionInit({ systemPrompt: "custody", task: `artifact://${id}`, tools: [] });
+			SessionManagerTestHooks.beforeRewriteFence = async () => {
+				if (swapped) return;
+				swapped = true;
+				currentParent = replacement;
+			};
+			await expect(child.commitStaged({ deferArtifactFinalize: true })).rejects.toThrow(
+				"managed_transcript_relocation_parent_authority_unavailable",
+			);
+			expect(swapped).toBe(true);
+			expect(fsSync.existsSync(finalSession)).toBe(false);
+			// Native retirement can retain a private recovery copy. It must never
+			// be published under an ID or remain in the attempt workspace.
+			expect(await parent.getPath("0")).toBeNull();
+			await expect(parent.readRange("0")).rejects.toThrow("artifact://0 not found");
+			const recovery=path.join(artifactsDir,".gjc-recovery");
+			const retained=fsSync.existsSync(recovery)?await countFilesContaining(recovery,marker):0;
+			expect(await countFilesContaining(artifactsDir, marker)).toBe(retained);
+		} finally {
+			SessionManagerTestHooks.beforeRewriteFence = previousRewriteFence;
+			if (child) await child.close().catch(() => undefined);
+			store.close();
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	it("custody proof: rolls back a committed staged promotion when the parent store is replaced before final authority", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-custody-staged-after-commit-"));
+		const artifactsDir = path.join(root, "artifacts");
+		await fs.mkdir(artifactsDir, { recursive: true });
+		const store = new ManagedSessionDescendantStore(managedDirectoryRoot(root), artifactsDir);
+		const parent = new ArtifactManager(store);
+		const finalSession = path.join(artifactsDir, "0-custody-child.jsonl");
+		const marker = "custody-after-promotion-marker";
+		let currentParent = parent;
+		const replacementDir = path.join(root, "replacement-artifacts");
+		await fs.mkdir(replacementDir, { recursive: true });
+		const replacement = new ArtifactManager(replacementDir);
+		let child: SessionManager | undefined;
+		try {
+			child = await SessionManager.stagedNestedManaged(
+				finalSession,
+				SessionManager.nestedManagedDestination(store, artifactsDir),
+				store,
+				undefined,
+				"custody-after",
+				undefined,
+				root,
+				parent,
+				() => currentParent,
+			);
+			const id = await child.saveArtifact(marker, "tool");
+			if (!id) throw new Error("Expected staged artifact");
+			child.appendSessionInit({ systemPrompt: "custody", task: `artifact://${id}`, tools: [] });
+			const committed = child;
+			await committed.commitStaged({ deferArtifactFinalize: true });
+			expect(fsSync.existsSync(finalSession)).toBe(true);
+			expect(await parent.readRange("0")).toBe(marker);
+			currentParent = replacement;
+			expect(() => committed.assertStagedCommitAuthority()).toThrow(
+				"managed_transcript_relocation_parent_authority_unavailable",
+			);
+			await committed.rollbackCommittedStaged();
+			expect(fsSync.existsSync(finalSession)).toBe(false);
+			// Native retirement can retain a private recovery copy. It must never
+			// be published under an ID or remain in the attempt workspace.
+			expect(await parent.getPath("0")).toBeNull();
+			await expect(parent.readRange("0")).rejects.toThrow("artifact://0 not found");
+			const recovery=path.join(artifactsDir,".gjc-recovery");
+			const retained=fsSync.existsSync(recovery)?await countFilesContaining(recovery,marker):0;
+			expect(await countFilesContaining(artifactsDir, marker)).toBe(retained);
+		} finally {
+			if (child) await child.close().catch(() => undefined);
+			store.close();
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	it("custody proof: releases promoted staged children from the long-lived parent artifact owner registry", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-custody-staged-child-release-"));
+		const artifactsDir = path.join(root, "artifacts");
+		await fs.mkdir(artifactsDir, { recursive: true });
+		const store = new ManagedSessionDescendantStore(managedDirectoryRoot(root), artifactsDir);
+		const parent = new ArtifactManager(store);
+		const refs: WeakRef<SessionManager>[] = [];
+		const promoteAndClose = async (index: number): Promise<WeakRef<SessionManager>> => {
+			let child: SessionManager | undefined = await SessionManager.stagedNestedManaged(
+				path.join(artifactsDir, `0-custody-${index}.jsonl`),
+				SessionManager.nestedManagedDestination(store, artifactsDir),
+				store,
+				undefined,
+				`custody-${index}`,
+				undefined,
+				root,
+				parent,
+				() => parent,
+			);
+			const id = await child.saveArtifact(`custody child ${index}`, "tool");
+			if (!id) throw new Error("Expected staged artifact");
+			child.appendSessionInit({ systemPrompt: "custody", task: `artifact://${id}`, tools: [] });
+			await child.commitStaged();
+			const ref = new WeakRef(child);
+			await child.close();
+			child = undefined;
+			return ref;
+		};
+		try {
+			for (let index = 0; index < 4; index++) refs.push(await promoteAndClose(index));
+			for (let attempt = 0; attempt < 30 && refs.some(ref => ref.deref() !== undefined); attempt++) {
+				Bun.gc(true);
+				await Bun.sleep(5);
+			}
+			expect(refs.every(ref => ref.deref() === undefined)).toBe(true);
+		} finally {
+			store.close();
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	it("custody proof: rechecks promoted parent authority before publishing child start and rolls back", async () => {
+		const marker = "custody-executor-final-authority-marker";
+		const harness = await createHarness(
+			async context => {
+				const latestUser = context.messages.toReversed().find(message => message.role === "user");
+				const text = latestUser
+					? typeof latestUser.content === "string"
+						? latestUser.content
+						: latestUser.content
+								.filter(block => block.type === "text")
+								.map(block => block.text)
+								.join("\n")
+					: "";
+				if (!text.includes(marker)) return stopReply("Parent notification received.");
+				return yieldCall("A-first");
+			},
+			"managed",
+			undefined,
+			{ autorouting: true },
+		);
+		const previousDir = getAgentDir();
+		const parent = harness.session.sessionManager;
+		const originalParentArtifacts = parent.getArtifactManager();
+		if (!originalParentArtifacts) throw new Error("Expected the original parent artifact manager");
+		const originalArtifactsDir = originalParentArtifacts.dir;
+		const replacementDir = path.join(harness.root, "custody-replacement-artifacts");
+		await fs.mkdir(replacementDir, { recursive: true });
+		let replacement: ArtifactManager | undefined;
+		let swapped = false;
+		const realRefresh = SessionManager.prototype.refreshStagedCommitSnapshot;
+		const refreshSpy = vi
+			.spyOn(SessionManager.prototype, "refreshStagedCommitSnapshot")
+			.mockImplementation(async function (this: SessionManager) {
+				const result = await realRefresh.call(this);
+				if (this !== parent && !swapped) {
+					swapped = true;
+					replacement = new ArtifactManager(
+						new ManagedSessionDescendantStore(managedDirectoryRoot(harness.root), replacementDir),
+					);
+					parent.adoptArtifactManager(replacement);
+				}
+				return result;
+			});
+		const registerSpy = vi.spyOn(harness.manager, "registerLiveHandle");
+		try {
+			setAgentDir(harness.root);
+			const jobId = await admit(harness, "custody-final-authority", [
+				{
+					id: "A-first",
+					description: "custody final authority",
+					assignment: `${marker}: complete the routed task.`,
+					tier: "fast",
+				},
+			]);
+			await harness.manager.getJob(jobId)?.promise;
+			expect(swapped).toBe(true);
+			expect(registerSpy).not.toHaveBeenCalled();
+			expect(recordFor(harness.manager, "A-first")?.status).toBe("failed");
+			expect(await countFilesContaining(originalArtifactsDir, marker)).toBe(0);
+		} finally {
+			refreshSpy.mockRestore();
+			registerSpy.mockRestore();
+			if (replacement) {
+				parent.releaseArtifactManager(replacement);
+				replacement.getManagedStore()?.close();
+			}
+			setAgentDir(previousDir);
+			await harness.dispose();
+		}
+	}, 60_000);
 });
