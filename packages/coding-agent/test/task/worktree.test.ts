@@ -322,7 +322,7 @@ describe("worktree isolation helpers", () => {
 		},
 	);
 
-	it("effect capture: reports a stash restore conflict beside a cancelled second cherry-pick and preserves the exact stash entry", async () => {
+	it("custody proof: reports a stash restore conflict beside a cancelled second cherry-pick and preserves the exact stash entry", async () => {
 		const { baseBranch, repo } = await createGitRepo();
 		await runGit(repo, ["checkout", "-b", "task/first"]);
 		await fs.writeFile(path.join(repo, "merged.txt"), "task branch change\n");
@@ -354,6 +354,8 @@ describe("worktree isolation helpers", () => {
 		expect(result.failed).toEqual(["task/second"]);
 		expect(result.conflict).toContain("Operation aborted after partial merge");
 		expect(result.conflict).toContain("stash restore");
+		expect(result.restoreConflict).toContain("Changes may be partially applied");
+		expect(result.restoreConflict).not.toContain("git stash apply");
 		expect(result.restoreConflict).toContain("stash restore");
 		const stashEntries = (await runGit(repo, ["stash", "list", "--format=%H %s"])).split("\n");
 		const ourEntries = stashEntries.filter(line => line.includes("gjc-task-merge"));

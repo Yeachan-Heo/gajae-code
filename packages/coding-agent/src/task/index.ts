@@ -430,7 +430,9 @@ function formatOwnershipLossReceipt(error: unknown, receipt: TaskSafeEffectRecei
 	}
 	if (receipt.stashRestore) {
 		if (receipt.stashRestore.failed) {
-			lines.push("Stash restore conflict: stash restore failed; entry preserved.");
+			lines.push(
+				"Stash restore conflict: changes may be partially applied. Inspect the worktree and index before recovery. Do not blindly re-apply the stash.",
+			);
 		} else if (receipt.stashRestore.dropped) {
 			lines.push("Stash restore: applied and dropped.");
 		} else if (receipt.stashRestore.cleanupFailure) {

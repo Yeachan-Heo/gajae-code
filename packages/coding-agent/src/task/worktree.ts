@@ -784,7 +784,7 @@ export async function mergeTaskBranches(
 						: err instanceof Error
 							? err.message
 							: String(err);
-				restoreConflict = `stash restore: cherry-picked changes conflict with uncommitted edits (${detail}). Run \`git stash apply --index ${stashEntry.oid}\` and resolve manually.`;
+				restoreConflict = `stash restore: restoration was not confirmed (${detail}). Changes may be partially applied. Inspect \`git status\`, the index, and stash ${stashEntry.oid} before resolving conflicts. Do not blindly re-apply the stash.`;
 				stashPreserved = { oid: stashEntry.oid, message: stashEntry.message };
 				stashRestore = {
 					applied: false,
