@@ -1320,7 +1320,7 @@ export interface OpenGatewayModelManagerConfig {
 	baseUrl?: string;
 }
 
-const OPENGATEWAY_BASE_URL = "https://apis.opengateway.ai/v1";
+export const OPENGATEWAY_BASE_URL = "https://apis.opengateway.ai/v1";
 /** OpenGateway serves accelerated deployments of an upstream model as `<upstream id>-ultrafast`. */
 const OPENGATEWAY_ULTRAFAST_SUFFIX = "-ultrafast";
 
