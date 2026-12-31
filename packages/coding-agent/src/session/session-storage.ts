@@ -6060,8 +6060,8 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 				);
 				if (
 					!root ||
-					root.dev !== String(artifactStat.dev) ||
-					root.ino !== String(artifactStat.ino) ||
+					root.dev !== String(artifactsIdentity.dev) ||
+					root.ino !== String(canonicalFileId(artifactStat.ino)) ||
 					root.ctimeNs !== String(artifactStat.ctimeNs)
 				)
 					throw new SessionDeleteVerificationError("artifacts", "artifact_directory_changed");
@@ -6078,7 +6078,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			const artifactsTree = expectedArtifactsTree ?? observedArtifactsTree;
 			if (target.legacyArtifactGcFence) verifyTranscriptDeletionAuthority?.();
 			const detach = nativeExactUnlink(artifactsDir, {
-				dev: artifactStat.dev,
+				dev: artifactsIdentity.dev,
 				ino: artifactStat.ino,
 				nlink: artifactStat.nlink,
 				size: artifactStat.size,
@@ -6095,6 +6095,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 					`Exact artifact detach rejected: ${detach.ok ? "missing_path" : detach.code}`,
 				);
 			}
+			let detachDurabilityError: SessionDeleteVerificationError | undefined;
 			if (!detach.ok && process.platform !== "win32") {
 				let descriptor: number | undefined;
 				try {
@@ -6111,27 +6112,28 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 						throw new Error("parent_changed");
 					fs.fsyncSync(descriptor);
 				} catch (error) {
-					return {
-						kind: "cleanup_pending",
-						phase: "artifacts",
-						error: new SessionDeleteVerificationError("artifacts", "durability_failed", {
-							cause: toError(error),
-						}),
-						artifactsIdentity,
-						detachedArtifactsPath: detach.detachedPath,
-						artifactsTree,
-						transcriptIdentity,
-						...ownerResultFields(),
-					};
+					detachDurabilityError = new SessionDeleteVerificationError("artifacts", "durability_failed", {
+						cause: toError(error),
+					});
 				} finally {
 					if (descriptor !== undefined) fs.closeSync(descriptor);
 				}
 			}
-			if (!detach.ok && process.platform === "win32") {
+			// Syncing the parent does not reconcile unknown names left by an exchange.
+			if (
+				!detach.ok &&
+				(detachDurabilityError ||
+					process.platform === "win32" ||
+					detach.retainedUnknownPath ||
+					detach.retainedPlaceholderPath ||
+					detach.retainedSuccessorPath)
+			) {
 				return {
 					kind: "cleanup_pending",
 					phase: "artifacts",
-					error: new SessionDeleteVerificationError("artifacts", `Exact artifact detach retained: ${detach.code}`),
+					error:
+						detachDurabilityError ??
+						new SessionDeleteVerificationError("artifacts", `Exact artifact detach retained: ${detach.code}`),
 					artifactsIdentity,
 					detachedArtifactsPath: detach.detachedPath,
 					artifactsTree,
