@@ -27,10 +27,11 @@ import {
 	finalizeProviderDispatch,
 	invokeProviderDispatchAdmission,
 	markLocalDispatchRefusal,
+	markLocalDispatchRefusalError,
 } from "../utils/provider-dispatch";
 import { getRetryAfterMsFromHeaders, getShouldRetryFromHeaders } from "../utils/retry-after";
 import { toolWireSchema } from "../utils/schema";
-import { GOOGLE_INLINE_VIDEO_FALLBACK_MAX_BYTES } from "../video-limits";
+import { GOOGLE_INLINE_VIDEO_FALLBACK_MAX_BYTES, googleInlineVideoRequestBodyError } from "../video-limits";
 import { classifyGoogleInteractionsError } from "./google-interactions-errors";
 import { transformMessages } from "./transform-messages";
 import { NON_VISION_IMAGE_PLACEHOLDER } from "./vision-guard";
@@ -96,6 +97,22 @@ interface InteractionRequest {
 	system_instruction?: string;
 	tools?: { type: "function"; name: string; description: string; parameters: Record<string, unknown> }[];
 	generation_config?: GenerationConfig;
+}
+
+function hasInteractionsInlineVideo(payload: unknown): boolean {
+	if (!payload || typeof payload !== "object") return false;
+	const input = (payload as { input?: unknown }).input;
+	if (!Array.isArray(input)) return false;
+	for (const step of input) {
+		if (!step || typeof step !== "object") continue;
+		const record = step as { type?: unknown; content?: unknown; result?: unknown };
+		const content = record.type === "function_result" ? record.result : record.content;
+		if (!Array.isArray(content)) continue;
+		if (content.some(part => part && typeof part === "object" && (part as { type?: unknown }).type === "video")) {
+			return true;
+		}
+	}
+	return false;
 }
 
 class GoogleInteractionsResponseError extends Error {
@@ -171,6 +188,11 @@ export const streamGoogleInteractions: StreamFunction<"google-interactions"> = (
 			if (nextPayload !== undefined) payload = nextPayload;
 			options?.onPayloadObserved?.(payload, model, options.attemptScope, signal);
 			const body = JSON.stringify(sanitizeJsonStrings(payload));
+			const inlineVideoSizeError = googleInlineVideoRequestBodyError(body, hasInteractionsInlineVideo(payload));
+			if (inlineVideoSizeError) {
+				markLocalDispatchRefusalError(inlineVideoSizeError);
+				throw inlineVideoSizeError;
+			}
 
 			const response = await retryRequest(
 				async () => {

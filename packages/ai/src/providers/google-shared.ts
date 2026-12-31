@@ -35,6 +35,7 @@ import {
 	finalizeProviderDispatch,
 	invokeProviderDispatchAdmission,
 	markLocalDispatchRefusal,
+	markLocalDispatchRefusalError,
 } from "../utils/provider-dispatch";
 import { normalizeSchemaForCCA, normalizeSchemaForGoogle, toolWireSchema } from "../utils/schema";
 import { GeminiHeaderRunawayError, GeminiHeaderRunDetector, isGeminiModel } from "../utils/thinking-loop";
@@ -43,7 +44,7 @@ import {
 	markToolChoiceIncapability,
 	resolveToolChoice,
 } from "../utils/tool-choice-capability";
-import { GOOGLE_INLINE_VIDEO_FALLBACK_MAX_BYTES } from "../video-limits";
+import { GOOGLE_INLINE_VIDEO_FALLBACK_MAX_BYTES, googleInlineVideoRequestBodyError } from "../video-limits";
 import { GoogleFunctionCallStream } from "./google-function-call-stream";
 import type {
 	Content,
@@ -989,6 +990,26 @@ export interface GoogleGenAIRequestPlan {
 	fetch?: FetchImpl;
 }
 
+function hasGenerateContentInlineVideo(body: Record<string, unknown>): boolean {
+	const contents = body.contents;
+	if (!Array.isArray(contents)) return false;
+	for (const content of contents) {
+		if (!content || typeof content !== "object") continue;
+		const parts = (content as { parts?: unknown }).parts;
+		if (!Array.isArray(parts)) continue;
+		for (const part of parts) {
+			if (!part || typeof part !== "object") continue;
+			const partRecord = part as { inlineData?: unknown; inline_data?: unknown };
+			const inlineData = partRecord.inlineData ?? partRecord.inline_data;
+			if (!inlineData || typeof inlineData !== "object") continue;
+			const inlineRecord = inlineData as { mimeType?: unknown; mime_type?: unknown };
+			const mimeType = inlineRecord.mimeType ?? inlineRecord.mime_type;
+			if (typeof mimeType === "string" && mimeType.toLowerCase().startsWith("video/")) return true;
+		}
+	}
+	return false;
+}
+
 export function streamGoogleGenAI<T extends "google-generative-ai" | "google-vertex">(args: {
 	model: Model<T>;
 	options: GoogleSharedStreamOptions | undefined;
@@ -1055,6 +1076,14 @@ export function streamGoogleGenAI<T extends "google-generative-ai" | "google-ver
 			};
 			options?.onStreamCreated?.();
 			const serializedBody = JSON.stringify(wireBody);
+			const inlineVideoSizeError = googleInlineVideoRequestBodyError(
+				serializedBody,
+				hasGenerateContentInlineVideo(wireBody),
+			);
+			if (inlineVideoSizeError) {
+				markLocalDispatchRefusalError(inlineVideoSizeError);
+				throw inlineVideoSizeError;
+			}
 			const finalizeDispatch = await invokeProviderDispatchAdmission(options?.onProviderDispatch, {
 				api: model.api,
 				url: plan.url,
@@ -1114,6 +1143,14 @@ export function streamGoogleGenAI<T extends "google-generative-ai" | "google-ver
 					wireBody = paramsToWireBody(params);
 					options?.onStreamCreated?.();
 					const retryBody = JSON.stringify(wireBody);
+					const retryInlineVideoSizeError = googleInlineVideoRequestBodyError(
+						retryBody,
+						hasGenerateContentInlineVideo(wireBody),
+					);
+					if (retryInlineVideoSizeError) {
+						markLocalDispatchRefusalError(retryInlineVideoSizeError);
+						throw retryInlineVideoSizeError;
+					}
 					const finalizeRetryDispatch = await invokeProviderDispatchAdmission(options?.onProviderDispatch, {
 						api: model.api,
 						url: plan.url,

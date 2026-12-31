@@ -61,7 +61,15 @@ export async function readVerifiedInlineVideo(
 		}
 		const size = Number(opened.size);
 		if (4 * Math.ceil(size / 3) > maxEncodedBytes) return undefined;
-		const bytes = await handle.readFile();
+		const readLimit = Math.min(size + 1, maxEncodedBytes);
+		const buffer = Buffer.allocUnsafe(readLimit);
+		let readBytes = 0;
+		while (readBytes < readLimit) {
+			const { bytesRead } = await handle.read(buffer, readBytes, readLimit - readBytes, readBytes);
+			if (bytesRead === 0) break;
+			readBytes += bytesRead;
+		}
+		const bytes = buffer.subarray(0, readBytes);
 		if (bytes.length !== size || options?.signal?.aborted) return undefined;
 		const afterHandle = await handle.stat({ bigint: true });
 		if (

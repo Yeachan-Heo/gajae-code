@@ -49,6 +49,16 @@ export function googleInlineVideoMimeType(mimeType: string): string | undefined 
 	return GOOGLE_INLINE_VIDEO_MIME_TYPE_SET.has(name) ? name : undefined;
 }
 
+/** Local error when a post-hook serialized body carries inline video above the Google request ceiling. */
+export function googleInlineVideoRequestBodyError(serializedBody: string, hasInlineVideo: boolean): Error | undefined {
+	if (!hasInlineVideo) return undefined;
+	const bytes = Buffer.byteLength(serializedBody, "utf8");
+	if (bytes <= GOOGLE_INLINE_VIDEO_MAX_REQUEST_BYTES) return undefined;
+	return new Error(
+		`Google inline video request is ${bytes} bytes, exceeding the ${GOOGLE_INLINE_VIDEO_MAX_REQUEST_BYTES}-byte limit. Remove or shorten the inline video and retry.`,
+	);
+}
+
 export const MAX_AUDIO_DURATION_SECONDS = 20 * 60;
 export const MAX_AUDIO_BYTES = 64 * 1024 * 1024;
 export const MAX_VIDEO_INLINE_BYTES = 512 * 1024 * 1024 - 1;

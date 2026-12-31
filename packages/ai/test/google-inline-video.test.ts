@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -17,7 +17,7 @@ import type {
 	UserMessage,
 	VideoReferenceContent,
 } from "../src/types";
-import { videoFileIdentity } from "../src/utils/inline-video";
+import { readVerifiedInlineVideo, videoFileIdentity } from "../src/utils/inline-video";
 import { GOOGLE_INLINE_VIDEO_MAX_REQUEST_BYTES } from "../src/video-limits";
 
 const previewFrame = "data:image/jpeg;base64,YQ==";
@@ -340,5 +340,181 @@ describe("Google inline video transmission", () => {
 		expect(modelUsesSampledVideoFrames(openaiAstra)).toBe(false);
 		expect(modelSupportsVideoRead(codexAstra)).toBe(false);
 		expect(modelUsesSampledVideoFrames(codexAstra)).toBe(true);
+	});
+});
+
+describe("Google inline video request bounds", () => {
+	test("bounds the inline video read and rejects a file that grows after stat", async () => {
+		await withTempDir(async dir => {
+			const original = "verified-video";
+			const { reference, file } = await createReference(dir, "clip.mp4", original);
+			const realOpen = fs.open.bind(fs);
+			let totalRead = 0;
+			let grew = false;
+			let closed = false;
+			const append = "X".repeat(64 * 1024);
+			const openSpy = spyOn(fs, "open").mockImplementation((async (...args: unknown[]) => {
+				const realHandle = await (realOpen as (...input: unknown[]) => Promise<fs.FileHandle>)(...args);
+				const wrapped = {
+					stat: async (options?: { bigint?: boolean }) => {
+						const result = options?.bigint ? await realHandle.stat({ bigint: true }) : await realHandle.stat();
+						if (!grew) {
+							grew = true;
+							await fs.appendFile(file, append);
+						}
+						return result;
+					},
+					read: async (buffer: Buffer, offset: number, length: number, position: number) => {
+						const result = await realHandle.read(buffer, offset, length, position);
+						totalRead += result.bytesRead;
+						return result;
+					},
+					readFile: async () => {
+						const result = await realHandle.readFile();
+						totalRead += result.length;
+						return result;
+					},
+					close: async () => {
+						closed = true;
+						return realHandle.close();
+					},
+				} as unknown as fs.FileHandle;
+				return wrapped;
+			}) as unknown as typeof fs.open);
+			try {
+				expect(await readVerifiedInlineVideo(reference)).toBeUndefined();
+				expect(grew).toBe(true);
+				expect(totalRead).toBeLessThanOrEqual(Buffer.byteLength(original) + 1);
+				expect(closed).toBe(true);
+			} finally {
+				openSpy.mockRestore();
+			}
+		});
+	});
+
+	test("handles short reads without exceeding the validated size bound", async () => {
+		await withTempDir(async dir => {
+			const original = "short-read-video-bytes";
+			const { reference } = await createReference(dir, "clip.mp4", original);
+			const realOpen = fs.open.bind(fs);
+			let closed = false;
+			const openSpy = spyOn(fs, "open").mockImplementation((async (...args: unknown[]) => {
+				const realHandle = await (realOpen as (...input: unknown[]) => Promise<fs.FileHandle>)(...args);
+				const wrapped = {
+					stat: async (options?: { bigint?: boolean }) =>
+						options?.bigint ? realHandle.stat({ bigint: true }) : realHandle.stat(),
+					read: async (buffer: Buffer, offset: number, length: number, position: number) =>
+						realHandle.read(buffer, offset, Math.min(length, 3), position),
+					readFile: async () => realHandle.readFile(),
+					close: async () => {
+						closed = true;
+						return realHandle.close();
+					},
+				} as unknown as fs.FileHandle;
+				return wrapped;
+			}) as unknown as typeof fs.open);
+			try {
+				const payload = await readVerifiedInlineVideo(reference);
+				expect(payload).toEqual({ mimeType: "video/mp4", data: Buffer.from(original).toString("base64") });
+				expect(closed).toBe(true);
+			} finally {
+				openSpy.mockRestore();
+			}
+		});
+	});
+
+	test("rejects a post-hook GenerateContent body that exceeds the inline video limit", async () => {
+		await withTempDir(async dir => {
+			const { reference } = await createReference(dir, "clip.mp4", "small-video");
+			const model = getBundledModel("google", "gemini-3-pro-preview") as Model<"google-generative-ai">;
+			let fetched = false;
+			const result = await streamGoogle(model, contextWithReferences(reference), {
+				apiKey: "test-key",
+				onPayload: payload => {
+					const request = payload as { contents: unknown[] };
+					return {
+						...request,
+						contents: [
+							...request.contents,
+							{ role: "user", parts: [{ text: "X".repeat(GOOGLE_INLINE_VIDEO_MAX_REQUEST_BYTES) }] },
+						],
+					};
+				},
+				fetch: (async () => {
+					fetched = true;
+					return new Response("data: [DONE]\n\n", {
+						status: 200,
+						headers: { "content-type": "text/event-stream" },
+					});
+				}) as FetchImpl,
+			}).result();
+			expect(fetched).toBe(false);
+			expect(result.stopReason).toBe("error");
+			expect(result.errorKind).toBe("local_dispatch_refusal");
+			expect(result.errorMessage).toContain("Google inline video request");
+			expect(result.errorMessage).toContain(String(GOOGLE_INLINE_VIDEO_MAX_REQUEST_BYTES));
+		});
+	});
+
+	test("rejects a post-hook Interactions body that exceeds the inline video limit", async () => {
+		await withTempDir(async dir => {
+			const { reference } = await createReference(dir, "clip.mp4", "small-video");
+			const model = getBundledModel("google-ai-ultra", "gemini-4-hydrogen") as Model<"google-interactions">;
+			let fetched = false;
+			const result = await streamGoogleInteractions(model, contextWithReferences(reference), {
+				apiKey: "test-key",
+				onPayload: payload => {
+					const request = payload as { input: unknown[] };
+					return {
+						...request,
+						input: [
+							...request.input,
+							{
+								type: "user_input",
+								content: [{ type: "text", text: "X".repeat(GOOGLE_INLINE_VIDEO_MAX_REQUEST_BYTES) }],
+							},
+						],
+					};
+				},
+				fetch: (async () => {
+					fetched = true;
+					return new Response("data: [DONE]\n\n", {
+						status: 200,
+						headers: { "content-type": "text/event-stream" },
+					});
+				}) as FetchImpl,
+			}).result();
+			expect(fetched).toBe(false);
+			expect(result.stopReason).toBe("error");
+			expect(result.errorKind).toBe("local_dispatch_refusal");
+			expect(result.errorMessage).toContain("Google inline video request");
+		});
+	});
+
+	test("does not apply the inline video limit when the post-hook body carries no inline video", async () => {
+		await withTempDir(async dir => {
+			const { reference } = await createReference(dir, "clip.mp4", "small-video");
+			const model = getBundledModel("google", "gemini-3-pro-preview") as Model<"google-generative-ai">;
+			let fetchedBody = "";
+			await streamGoogle(model, contextWithReferences(reference), {
+				apiKey: "test-key",
+				onPayload: payload => {
+					const request = payload as { contents?: unknown };
+					return {
+						...request,
+						contents: [{ role: "user", parts: [{ text: "X".repeat(GOOGLE_INLINE_VIDEO_MAX_REQUEST_BYTES) }] }],
+					};
+				},
+				fetch: (async (_url: unknown, init?: RequestInit) => {
+					fetchedBody = String(init?.body ?? "");
+					return new Response("data: [DONE]\n\n", {
+						status: 200,
+						headers: { "content-type": "text/event-stream" },
+					});
+				}) as FetchImpl,
+			}).result();
+			expect(Buffer.byteLength(fetchedBody, "utf8")).toBeGreaterThan(GOOGLE_INLINE_VIDEO_MAX_REQUEST_BYTES);
+			expect(fetchedBody).not.toContain('"inlineData"');
+		});
 	});
 });

@@ -763,10 +763,16 @@ function isGeminiModelId(modelId: string): boolean {
 }
 
 function applyGeneratedModelPolicy(model: ApiModel<Api>, parsedModel: ParsedModel): void {
-	if (isGeminiModelId(model.id) && !model.input.includes("video")) {
-		// All Gemini models accept video input on the Gemini API.
-		// https://ai.google.dev/gemini-api/docs/video-understanding
-		model.input = [...model.input, "video"];
+	if (isGeminiModelId(model.id)) {
+		// Advertise video only when this route can deliver it: inline on the official
+		// Google APIs, or sampled frames where the existing sampled-frame rules allow.
+		const candidate = model.input.includes("video") ? model : { ...model, input: [...model.input, "video" as const] };
+		const supportsVideo = modelSupportsInlineVideo(candidate) || modelUsesSampledVideoFrames(candidate);
+		if (supportsVideo && !model.input.includes("video")) {
+			model.input = [...model.input, "video"];
+		} else if (!supportsVideo && model.input.includes("video")) {
+			model.input = model.input.filter(item => item !== "video");
+		}
 	}
 	if ((isAstraVideoEndpoint(model) || isAstraCodexVideoEndpoint(model)) && !model.input.includes("audio")) {
 		model.input = [...model.input, "audio"];
