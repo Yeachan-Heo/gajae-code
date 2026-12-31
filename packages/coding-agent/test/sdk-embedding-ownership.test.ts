@@ -5,7 +5,12 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getTrustedHomeDir } from "@gajae-code/utils";
-import { deleteEmbeddedSession, readEmbeddedSessionMetadata, resumeMissingManagedSessionDeletion } from "../src/sdk";
+import {
+	deleteEmbeddedSession,
+	readEmbeddedSessionMetadata,
+	resumeMissingExplicitSessionDeletion,
+	resumeMissingManagedSessionDeletion,
+} from "../src/sdk";
 import { CURRENT_SESSION_VERSION } from "../src/sdk/session-readonly/format";
 import {
 	bindManagedCandidateDigest,
@@ -1172,7 +1177,22 @@ await deleteEmbeddedSession(${JSON.stringify(file)},{expectedSessionId:${JSON.st
 	expect(await fs.readFile(spill, "utf8")).toBe("replacement");
 }, 30000);
 
+test("resume-only explicit cleanup never captures unapproved artifacts or deletes a live same-ID replacement", async () => {
+	const { cwd, file, sessionId } = await transcript();
+	const missing = path.join(cwd, "missing.jsonl");
+	const resume = () => resumeMissingExplicitSessionDeletion(missing, sessionId, { surface: "app" });
+	await resume();
+	const spill = `${missing}.spill.capture-later`;
+	await Bun.write(spill, "later payload");
+	await expect(resume()).rejects.toThrow("cleanup is pending");
+	await fs.copyFile(file, missing);
+	await expect(resume()).rejects.toThrow("occupied");
+	expect(await Bun.file(missing).text()).toBe(await Bun.file(file).text());
+	expect(await Bun.file(spill).text()).toBe("later payload");
+});
+
 test.each([
+	"resume-only",
 	"before-tree-receipt",
 	"tree-receipt",
 	"detached",
@@ -1253,7 +1273,14 @@ await deleteEmbeddedSession(${JSON.stringify(file)},{expectedSessionId:${JSON.st
 		expect(await fs.readFile(spill, "utf8")).toBe("spill");
 		await fs.rename(`${root}.moved`, second);
 	}
-	await deleteEmbeddedSession(file, { expectedSessionId: sessionId });
+	if (phase === "resume-only") {
+		await expect(resumeMissingExplicitSessionDeletion(file, "other-session")).rejects.toThrow("cleanup is pending");
+		expect(await fs.readFile(spill, "utf8")).toBe("spill");
+		await resumeMissingExplicitSessionDeletion(file, sessionId);
+		await resumeMissingExplicitSessionDeletion(file, sessionId);
+	} else {
+		await deleteEmbeddedSession(file, { expectedSessionId: sessionId });
+	}
 	expect(await exists(spill)).toBe(false);
 	expect(await fs.readFile(added, "utf8")).toBe("new");
 	expect(await exists(root)).toBe(false);

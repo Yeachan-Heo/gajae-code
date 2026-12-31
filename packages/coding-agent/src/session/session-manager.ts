@@ -30539,6 +30539,22 @@ export class SessionManager {
 		);
 	}
 
+	/**
+	 * Resume only a recorded explicit deletion plan for an absent transcript; never
+	 * capture a new plan or retire a replacement generation.
+	 */
+	static async resumeMissingExplicitSessionDeletion(
+		sessionPath: string,
+		ownership?: SessionOwnershipDecision,
+		expectedSessionId?: string,
+	): Promise<void> {
+		if (!expectedSessionId) throw new SessionDeleteVerificationError("identity", "Missing explicit session id");
+		const storage = new FileSessionStorage();
+		await withScopedSessionClaim(resolveSessionOwnership(ownership), expectedSessionId, "delete", () =>
+			storage.resumeMissingExplicitSessionDeletion(sessionPath, expectedSessionId),
+		);
+	}
+
 	/** Delete a managed transcript bound to an independently supplied id and exact file identity. */
 	static async deleteTranscriptVerified(
 		sessionPath: string,
