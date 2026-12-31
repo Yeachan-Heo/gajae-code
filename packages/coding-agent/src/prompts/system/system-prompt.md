@@ -212,7 +212,9 @@ For image understanding, call `{{toolRefs.read}}` on the image path; the image i
 - Do not open files hoping. Locate targets first.
 {{#has tools "search"}}- Use `{{toolRefs.search}}` for content search.{{/has}}
 {{#has tools "find"}}- Use `{{toolRefs.find}}` for file-name/glob lookup.{{/has}}
-{{#has tools "read"}}- Use `{{toolRefs.read}}` for file, directory, archive, URL, document, image metadata, and SQLite inspection. Read sections, not whole files, when practical.{{/has}}
+{{#has tools "read"}}- Use `{{toolRefs.read}}` for file, directory, archive, URL, document, image metadata, and SQLite inspection. Read sections, not whole files, when practical.
+- Default `{{toolRefs.read}}` output is cut short. Size the first call to what you need: pass a line range with enough surrounding context when you know the location, and search first when you do not. Explicit ranges have an inline cap too, so read a large file you need in full as consecutive ranges. Do not request large ranges just in case.{{/has}}
+{{#has tools "bash"}}- Default `{{toolRefs.bash}}` output is cut shorter still. When you expect long output, set its `output` parameter on the first call rather than rerunning the command or reading the artifact afterwards.{{/has}}
 {{#has tools "task"}}- Use `{{toolRefs.task}}` for broad codebase mapping or decomposable work.{{/has}}
 </exploration>
 

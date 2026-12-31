@@ -1,0 +1,7 @@
+### Added
+
+- Added a per-call `output` option to the `bash` tool: `match` keeps lines matching a regex, `lines` keeps the last N lines, and `kib` sets the inline budget up to 10 KiB. Omitted output is still saved as an artifact when storage is available.
+
+### Changed
+
+- The system prompt and `bash` tool description now tell the model to size its first `read` or `bash` call instead of re-reading truncated output, and the `bash` description shows the configured output budget.

@@ -49,12 +49,18 @@ Use it only for sanctioned GJC workflow CLI persistence or state read/write/cont
 {{else}}
 - Use bash only for terminal operations that dedicated tools do not cover.
 {{/when}}
-- Never pipe through `| head -n N` or `| tail -n N` — output is already truncated. Recover omitted output only when the result includes an `artifact://<id>` footer or metadata reference; truncation without a reference leaves the visible output incomplete with no recoverable artifact.
+- Never pipe through `| head -n N` or `| tail -n N` — output is already truncated; use the `output` parameter to choose matching or trailing lines. Recover omitted output only when the result includes an `artifact://<id>` footer or metadata reference; truncation without a reference leaves the visible output incomplete with no recoverable artifact.
 - Never redirect with `2>&1` or `2>/dev/null` — stdout and stderr are already merged.
 </critical>
 
 <output>
 - Returns output and exit code.
+- By default only the last {{outputTailKib}} KiB{{#if outputHeadKib}} and the first {{outputHeadKib}} KiB{{/if}} of long output is returned. When you expect more and need it, set `output` on the first call instead of reading the artifact afterwards:
+  - `output: { match: "(?i)error|fail" }` returns only matching lines, for builds, tests, and logs.
+  - `output: { lines: 80 }` returns the last 80 lines.
+  - `output: { kib: 6 }` sets the inline budget, up to {{outputMaxKib}} KiB. It is {{outputMaxKib}} KiB when only `match` or `lines` is set.
+  - Fields combine: `match` first, then `lines`, then `kib`. Leave `output` unset for short output; do not raise it just in case.
+- `output` selects from the command's real output, so the heuristic minimizer is skipped. Omitted output is still saved as an artifact when storage is available.
 - Truncated output is recoverable only when the result includes an `artifact://<id>` footer or metadata reference; truncation evidence without such a reference means the visible output is incomplete and no artifact is recoverable.
 - Exit codes shown on non-zero exit
 </output>
@@ -75,6 +81,6 @@ Use it only for sanctioned GJC workflow CLI persistence or state read/write/cont
 
 # Output minimizer
 
-- Bash stdout/stderr may be rewritten before you see it: long output keeps only the last 1 KiB by default to reduce noise and input-token use. The `tools.bashOutputTailBytes` / `tools.bashOutputHeadBytes` settings set the tail budget or retain both ends. Prefer focused commands and dedicated `search`/`find` tools over producing broad output. Test/lint runners (e.g. `bun test`, `cargo test`, ESLint) are also passed through heuristic filters that drop noise and keep failures.
+- Bash stdout/stderr may be rewritten before you see it: long output is cut to the default budget above, set by `tools.bashOutputTailBytes` / `tools.bashOutputHeadBytes`. Prefer focused commands and dedicated `search`/`find` tools over producing broad output. Test/lint runners (e.g. `bun test`, `cargo test`, ESLint) are also passed through heuristic filters that drop noise and keep failures.
 - When the local minimizer changes visible text, successful artifact storage appends a footer containing an `artifact://<id>` reference. Complete artifacts are labeled as full output; hard-capped artifacts report omitted bytes instead. If artifact allocation/storage is unavailable before a writer/save operation is attempted, truncation may have no reference or diagnostic. If an artifact writer/save operation is attempted and fails, a bounded diagnostic is emitted without inventing an artifact URI.
 - ACP/client-terminal output can arrive already truncated from the beginning. Treat any truncation notice or metadata as evidence that the visible tail is incomplete. Recover omitted output only when an `artifact://` footer or metadata reference is present; truncation evidence without a reference means the visible output is incomplete and no artifact is recoverable. Output with neither truncation evidence nor an artifact reference is the complete emitted output.

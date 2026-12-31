@@ -23,6 +23,7 @@ import {
 	DEFAULT_MAX_BYTES,
 	ORIGINAL_ARTIFACT_UNAVAILABLE,
 	OutputSink,
+	type OutputView,
 	type TerminalArtifactPublisher,
 	truncateHeadBytes,
 } from "../session/streaming-output";
@@ -405,6 +406,8 @@ export interface BashExecutorOptions {
 	spillThreshold?: number;
 	/** Optional Bash-specific retained head budget in bytes. */
 	headBytes?: number;
+	/** Caller-selected output view. Applies to the real output, so minimizing and Spotlight are skipped. */
+	outputView?: OutputView;
 	/** Execute without retaining a native Shell in the persistent session registry. */
 	oneShot?: boolean;
 	/** Ignore user-configured shell command prefixes. Used by constrained read-only shells. */
@@ -451,6 +454,10 @@ export interface BashResult {
 	artifactFailureDiagnostic?: string;
 	/** Present when Spotlight rank-based shaping produced this output. */
 	shaping?: SpotlightShapingMeta;
+	/** Inline byte budget requested by the caller's output view. */
+	viewBytes?: number;
+	/** True when the caller's output view filtered lines. */
+	viewFiltered?: boolean;
 }
 
 const shellSessions = new Map<string, Shell>();
@@ -721,7 +728,8 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	const minimizer = buildMinimizerOptions(resolveTrustedShellMinimizer(settings));
 	const spotlightConfig = resolveSpotlightConfig(settings);
 	const spotlightContextOption = options?.spotlightContext;
-	const spotlightRequested = spotlightConfig !== undefined && spotlightContextOption !== undefined;
+	const spotlightRequested =
+		spotlightConfig !== undefined && spotlightContextOption !== undefined && options?.outputView === undefined;
 	let spotlightSecretSnapshot = options?.spotlightSecretSnapshot;
 	let spotlightSecretSnapshotFailed = false;
 	if (spotlightRequested && settings.get("secrets.enabled") === true && spotlightSecretSnapshot === undefined) {
@@ -748,6 +756,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		// event loop when commands produce massive output (e.g. seq 1 50M).
 		chunkThrottleMs: options?.onChunk ? 50 : 0,
 		captureProcessedOutput: spotlightRequested,
+		view: options?.outputView,
 	});
 
 	// sink.push() is synchronous — buffer management, counters, and onChunk
@@ -1034,7 +1043,8 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		// raw stream for the minimized text, persist the original as a session
 		// artifact, and splice an artifact footer into the visible text so the agent
 		// can retrieve retained raw bytes without a false completeness claim.
-		const minimized = winner.result.minimized;
+		// An explicit view selects from the real output, which the sink already holds.
+		const minimized = options?.outputView ? undefined : winner.result.minimized;
 		let minimizedSaveResult: BashArtifactSaveResult | undefined;
 		if (minimized && minimized.text !== minimized.originalText) {
 			sink.replace(minimized.text);
@@ -1095,7 +1105,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		const crashNotice = formatCrashDiagnosticNotice(crashReport);
 		if (crashNotice) {
 			const separator = "\n";
-			sink.push(`${separator}${crashNotice}\n`);
+			sink.pushDiagnostic(`${separator}${crashNotice}\n`);
 		}
 
 		// Normal completion

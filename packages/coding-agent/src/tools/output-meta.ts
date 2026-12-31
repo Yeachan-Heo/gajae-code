@@ -144,6 +144,8 @@ export interface OutputMeta {
 	 * budgets; absent means the shared `tools.artifact*Bytes` budgets.
 	 */
 	retention?: "bash";
+	/** Tail budget this call requested; replaces the settings budgets for its excerpt. */
+	retentionBytes?: number;
 }
 
 // =============================================================================
@@ -447,8 +449,9 @@ export class OutputMetaBuilder {
 			return this;
 		}
 
-		const truncatedBy: "lines" | "bytes" =
-			summary.outputBytes < summary.totalBytes
+		const truncatedBy: "lines" | "bytes" = summary.viewCutByLines
+			? "lines"
+			: summary.outputBytes < summary.totalBytes
 				? "bytes"
 				: summary.outputLines < summary.totalLines
 					? "lines"
@@ -469,6 +472,8 @@ export class OutputMetaBuilder {
 			direction,
 			truncatedBy,
 			...owner,
+			// Filtered lines are not contiguous, so a source line range would be false.
+			...(summary.viewFiltered ? { rangeBase: "rendered" as const } : {}),
 			totalLines,
 			totalBytes: summary.totalBytes,
 			outputLines: summary.outputLines,
@@ -602,8 +607,9 @@ export class OutputMetaBuilder {
 	}
 
 	/** Declare which settings budget this output's inline excerpt. */
-	retention(policy: "bash"): this {
+	retention(policy: "bash", bytes?: number): this {
 		this.#meta.retention = policy;
+		if (bytes !== undefined) this.#meta.retentionBytes = bytes;
 		return this;
 	}
 
@@ -1051,6 +1057,7 @@ function resolveInlineExcerptBudgets(
 	s: Settings | undefined,
 ): { headBytes: number; tailBytes: number } {
 	const meta: OutputMeta | undefined = result.details?.meta;
+	if (meta?.retentionBytes !== undefined) return { headBytes: 0, tailBytes: meta.retentionBytes };
 	if (meta?.retention === "bash") {
 		return { headBytes: resolveBashOutputSinkHeadBytes(s), tailBytes: resolveBashOutputSinkTailBytes(s) };
 	}

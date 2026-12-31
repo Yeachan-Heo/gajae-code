@@ -226,6 +226,22 @@ export interface OutputSummary {
 	artifactTruncatedBytes?: number;
 	/** Bounded diagnostic when artifact writer or terminal publisher creation, write, finalization, or publication failed. */
 	artifactFailureDiagnostic?: string;
+	/** Inline byte budget the caller requested for this output; later caps must honor it. */
+	viewBytes?: number;
+	/** True when a line filter chose the output, so it has no contiguous source line range. */
+	viewFiltered?: boolean;
+	/** True when the view's line count, not its byte budget, decided what was cut. */
+	viewCutByLines?: boolean;
+}
+
+/** Caller-selected view of the final output. The raw stream still goes to the artifact. */
+export interface OutputView {
+	/** Keep only lines matching this regex. */
+	match?: string;
+	/** Keep at most this many trailing lines, counted after `match`. */
+	lines?: number;
+	/** Keep at most this many trailing bytes. */
+	maxBytes: number;
 }
 
 export interface OutputSinkOptions {
@@ -289,6 +305,8 @@ export interface OutputSinkOptions {
 	coalesceSanitize?: boolean;
 	/** Retain the processed (sanitized, column-capped) stream for Spotlight shaping. Off by default. */
 	captureProcessedOutput?: boolean;
+	/** Overrides `spillThreshold` and `headBytes` and selects the lines `dump()` returns. */
+	view?: OutputView;
 }
 
 export interface TruncationResult {
@@ -1640,6 +1658,28 @@ export class BoundedChunkAccumulator {
 	}
 }
 
+/** How much recent output a `match` view can search. */
+const MATCH_SOURCE_MAX_BYTES = DEFAULT_ARTIFACT_MAX_BYTES;
+
+interface SelectedView {
+	text: string;
+	notice: string;
+	/** True when the selection left out output that the byte budget alone would not report. */
+	omitted: boolean;
+	cutByLines: boolean;
+}
+
+/** Last `count` lines of `text`; a trailing newline terminates the last line rather than adding one. */
+function lastLines(text: string, count: number): string {
+	let start = text.endsWith(NL) ? text.length - 1 : text.length;
+	for (let kept = 0; kept < count; kept++) {
+		if (start <= 0) return text;
+		start = text.lastIndexOf(NL, start - 1);
+		if (start === -1) return text;
+	}
+	return text.slice(start + 1);
+}
+
 export class OutputSink {
 	readonly #tail = new TailChunkQueue();
 	#head = "";
@@ -1710,6 +1750,12 @@ export class OutputSink {
 	#processedCaptureBytes = 0;
 	#processedCaptureOverflow = false;
 	#coalesceBuf = "";
+	readonly #view?: OutputView;
+	/** Sanitized text before the column cap, so `match` sees whole lines. Keeps the newest bytes. */
+	readonly #matchSource?: TailChunkQueue;
+	readonly #redact?: (text: string) => string;
+	#matchSourceTrimmed = false;
+	#diagnostics = "";
 
 	constructor(options?: OutputSinkOptions) {
 		const {
@@ -1725,13 +1771,15 @@ export class OutputSink {
 			artifactPublisher,
 			coalesceSanitize = process.env.PI_OUTPUT_SANITIZE_COALESCE === "1",
 			captureProcessedOutput = false,
+			view,
 		} = options ?? {};
 		// Managed callers omit artifactPath at the allocation boundary; explicit callers
 		// retain the existing pathname-backed streaming contract.
 		this.#artifactPath = artifactPath;
 		this.#artifactId = artifactId;
-		this.#spillThreshold = spillThreshold;
-		this.#headLimit = Math.max(0, headBytes);
+		this.#view = view;
+		this.#spillThreshold = view?.maxBytes ?? spillThreshold;
+		this.#headLimit = view ? 0 : Math.max(0, headBytes);
 		this.#maxColumns = Math.max(0, maxColumns);
 		this.#onChunk = onChunk;
 		this.#onRawChunk = onRawChunk;
@@ -1740,6 +1788,8 @@ export class OutputSink {
 		this.#artifactPublisher = artifactPublisher;
 		this.#coalesceSanitize = coalesceSanitize;
 		this.#captureProcessedOutput = captureProcessedOutput;
+		if (view?.match !== undefined) this.#matchSource = new TailChunkQueue();
+		this.#redact = activeOutputRedactor();
 		this.#plainSecrets = activePlainSecrets();
 		this.#plainSecretContextChars = this.#plainSecrets?.reduce((max, secret) => Math.max(max, secret.length), 0) ?? 0;
 	}
@@ -1854,6 +1904,11 @@ export class OutputSink {
 		}
 
 		this.#queueChunk(sanitizedChunk);
+		if (this.#matchSource && sanitizedChunk.length > 0) {
+			this.#matchSource.push(sanitizedChunk, Buffer.byteLength(sanitizedChunk, "utf-8"));
+			if (this.#matchSource.totalBytes > MATCH_SOURCE_MAX_BYTES) this.#matchSourceTrimmed = true;
+			this.#matchSource.amortizeTo(MATCH_SOURCE_MAX_BYTES);
+		}
 
 		const rawBytes = rawChunk.length > 0 ? Buffer.byteLength(rawChunk, "utf-8") : 0;
 		this.#totalBytes += rawBytes;
@@ -2406,6 +2461,60 @@ export class OutputSink {
 		return { text: this.#processedCapture?.peek() ?? "", complete: !this.#processedCaptureOverflow };
 	}
 
+	/** Add harness text that a view must never filter out or trim. */
+	pushDiagnostic(text: string): void {
+		if (this.#view) this.#diagnostics += text;
+		else this.push(text);
+	}
+
+	/** Select the last lines of the retained tail. */
+	#selectTail(view: OutputView): SelectedView {
+		const tail = this.#tailText();
+		const text = view.lines === undefined ? tail : lastLines(tail, view.lines);
+		const cutByLines = text.length < tail.length;
+		return { text, notice: "", omitted: cutByLines, cutByLines };
+	}
+
+	/** Select the requested lines, plus a notice when `match` left the output non-contiguous. */
+	#selectView(view: OutputView): SelectedView {
+		if (view.match === undefined || !this.#matchSource) return this.#selectTail(view);
+		this.#matchSource.trimTo(MATCH_SOURCE_MAX_BYTES);
+		let source = this.#matchSource.join(true);
+		// Trimming can cut a line in half; a fragment must not match as a line.
+		if (this.#matchSourceTrimmed) source = source.slice(source.indexOf(NL) + 1);
+		// Redact first: a filter could otherwise return one line of a multiline secret.
+		if (this.#redact) source = this.#redact(source);
+		const { search } = require("@gajae-code/natives") as Pick<typeof import("@gajae-code/natives"), "search">;
+		const counted = search(source, { pattern: view.match, mode: "count" as never });
+		if (counted.error) {
+			// The command already ran, so return its tail rather than losing the result.
+			return {
+				...this.#selectTail(view),
+				notice: `[output filter failed: ${counted.error}; showing unfiltered tail]`,
+			};
+		}
+		const total = counted.matchCount;
+		// Every retained line costs at least one byte, so this bounds the match objects.
+		const keep = Math.min(total, view.lines ?? view.maxBytes, view.maxBytes);
+		const matches =
+			keep === 0 ? [] : search(source, { pattern: view.match, offset: total - keep, maxCount: keep }).matches;
+		const selected = matches.map(match => match.line).join(NL);
+		const joined =
+			this.#maxColumns > 0
+				? truncateTextWithSecretAwareness(selected, this.#maxColumns, this.#plainSecrets ?? []).text
+				: selected;
+		const text = truncateTail(joined, { maxBytes: view.maxBytes, maxLines: Math.max(1, keep) }).content;
+		const shown = text.length > 0 ? countNewlines(text) + 1 : 0;
+		const scope = this.#matchSourceTrimmed ? ` in the last ${formatBytes(MATCH_SOURCE_MAX_BYTES)} of output` : "";
+		const sourceLines = countNewlines(source) + (source.length > 0 && !source.endsWith(NL) ? 1 : 0);
+		return {
+			text,
+			omitted: this.#matchSourceTrimmed || shown < sourceLines,
+			cutByLines: false,
+			notice: `[output filter: ${total} matching line${total === 1 ? "" : "s"}${scope}${shown < total ? `; showing last ${shown}` : ""}]`,
+		};
+	}
+
 	/** A separate original-output save owns the raw stream, including any omission accounting. */
 	settleOriginalPublication(result: TerminalArtifactPublishResult): void {
 		if (this.#artifactPath || this.#artifactPublishAttempted) return;
@@ -2434,6 +2543,9 @@ export class OutputSink {
 		this.#trimTailTo(this.#spillThreshold);
 		const noticeLine = notice ? `[${notice}]\n` : "";
 		const totalLines = this.#sawData ? this.#totalLines + 1 : 0;
+		// Select before publishing: a view that omits output must keep an artifact.
+		const view = this.#view ? this.#selectView(this.#view) : undefined;
+		if (view?.omitted) this.#truncated = true;
 
 		let artifactId: string | undefined;
 		if (this.#finalized) {
@@ -2512,6 +2624,13 @@ export class OutputSink {
 			outputLines = tailLines;
 		}
 
+		if (view) {
+			const parts = [view.text, view.notice, this.#diagnostics].filter(part => part.length > 0);
+			body = parts.reduce((text, part) => `${text}${text === "" || text.endsWith(NL) ? "" : NL}${part}`, "");
+			outputBytes = Buffer.byteLength(view.text, "utf-8");
+			outputLines = view.text.length > 0 ? countNewlines(view.text) + 1 : 0;
+		}
+
 		if (this.#columnDroppedBytes > 0) this.#truncated = true;
 		this.#throwChunkError();
 		return {
@@ -2528,6 +2647,9 @@ export class OutputSink {
 			artifactTruncatedBytes: this.#artifactTruncatedBytes > 0 ? this.#artifactTruncatedBytes : undefined,
 			artifactFailureDiagnostic: this.#artifactFailureDiagnostic,
 			artifactId,
+			...(this.#view ? { viewBytes: this.#view.maxBytes } : {}),
+			...(this.#view?.match !== undefined ? { viewFiltered: true } : {}),
+			...(view?.cutByLines ? { viewCutByLines: true } : {}),
 		};
 	}
 }

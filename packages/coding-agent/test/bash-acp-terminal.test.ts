@@ -181,6 +181,34 @@ describe("BashTool ACP terminal routing", () => {
 		expect(result.details?.meta?.truncation?.artifactTruncatedBytes).toBeUndefined();
 	});
 
+	it("filters client-terminal output and requests the whole stream for it", async () => {
+		const stubText = `error first\n${"middle\n".repeat(800)}error last\n`;
+		const saveArtifact = mock(async () => "acp-filtered");
+		const bridge: ClientBridge = {
+			capabilities: { terminal: true },
+			createTerminal: async () => ({
+				terminalId: "term-filter",
+				waitForExit: async () => ({ exitCode: 0, signal: null }),
+				currentOutput: async () => ({ output: stubText, truncated: false }),
+				kill: async () => {},
+				release: async () => {},
+			}),
+		};
+		const createSpy = spyOn(bridge, "createTerminal");
+		const tool = new BashTool(makeSession(bridge, { saveArtifact }));
+
+		const result = await tool.execute("call-filter", { command: "wide-output", output: { match: "^error" } });
+		const text = result.content.find(block => block.type === "text")?.text ?? "";
+		expect(createSpy.mock.calls[0]?.[0].outputByteLimit).toBeUndefined();
+		expect(text).toStartWith("error first\nerror last\n[output filter: 2 matching lines]");
+		expect(text).toContain("artifact://acp-filtered");
+		expect(saveArtifact).toHaveBeenCalledWith(stubText, "bash-original");
+
+		await tool.execute("call-budget", { command: "wide-output", output: { kib: 4 } });
+		expect(createSpy.mock.calls[1]?.[0].outputByteLimit).toBeUndefined();
+		expect(saveArtifact).toHaveBeenCalledTimes(2);
+	});
+
 	it("does not duplicate an artifact reference on failed truncated output", async () => {
 		const stubText = `HEAD\n${"middle\n".repeat(800)}TAIL\n`;
 		const saveArtifact = mock(async () => "acp-failed-output");

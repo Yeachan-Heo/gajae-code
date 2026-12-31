@@ -1,0 +1,238 @@
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import type { AgentToolContext } from "@gajae-code/agent-core";
+import { validateToolArguments } from "@gajae-code/ai/utils/validation";
+import { AsyncJobManager } from "@gajae-code/coding-agent/async";
+import { resetSettingsForTest, Settings } from "@gajae-code/coding-agent/config/settings";
+import { disposeAllShellSessions } from "@gajae-code/coding-agent/exec/bash-executor";
+import { OutputSink, type OutputView, runWithOutputRedaction } from "@gajae-code/coding-agent/session/streaming-output";
+import type { ToolSession } from "@gajae-code/coding-agent/tools";
+import { BashTool, type BashToolInput } from "../../src/tools/bash";
+import { wrapToolWithMetaNotice } from "../../src/tools/output-meta";
+
+async function dumpView(chunks: string[], view: OutputView, maxColumns = 0) {
+	const published: string[] = [];
+	const sink = new OutputSink({
+		view,
+		maxColumns,
+		artifactPublisher: async content => {
+			published.push(content);
+			return { status: "published", artifactId: "7" };
+		},
+	});
+	for (const chunk of chunks) sink.push(chunk);
+	return { summary: await sink.dump(), published };
+}
+
+describe("OutputSink view", () => {
+	it("filters lines split across chunks and keeps the raw stream as the artifact", async () => {
+		const { summary, published } = await dumpView(["ok 1\nerr", "or a\nok 2\nerror b\n"], {
+			match: "^error",
+			maxBytes: 1024,
+		});
+		expect(summary.output).toBe("error a\nerror b\n[output filter: 2 matching lines]");
+		expect(summary.artifactId).toBe("7");
+		expect(published).toEqual(["ok 1\nerror a\nok 2\nerror b\n"]);
+	});
+
+	it("applies lines after match", async () => {
+		const { summary } = await dumpView(["e1\nx\ne2\nx\ne3\nx\n"], { match: "^e", lines: 2, maxBytes: 1024 });
+		expect(summary.output).toBe("e2\ne3\n[output filter: 3 matching lines; showing last 2]");
+	});
+
+	it("reports zero matches and keeps the output recoverable", async () => {
+		const { summary, published } = await dumpView(["one\ntwo\n"], { match: "absent", maxBytes: 1024 });
+		expect(summary.output).toBe("[output filter: 0 matching lines]");
+		expect(summary.artifactId).toBe("7");
+		expect(published).toEqual(["one\ntwo\n"]);
+	});
+
+	it("keeps exactly the last N lines with or without a trailing newline", async () => {
+		for (const [text, expected] of [
+			["a\nb\nc\n", "b\nc\n"],
+			["a\nb\nc", "b\nc"],
+		] as const) {
+			const { summary } = await dumpView([text], { lines: 2, maxBytes: 1024 });
+			expect(summary.output).toBe(expected);
+			expect(summary.truncated).toBe(true);
+		}
+	});
+
+	it("does not mark output truncated or publish it when the view keeps everything", async () => {
+		const { summary, published } = await dumpView(["a\nb\n"], { lines: 5, maxBytes: 1024 });
+		expect(summary.output).toBe("a\nb\n");
+		expect(summary.truncated).toBe(false);
+		expect(published).toEqual([]);
+	});
+
+	it("bounds matching output by bytes", async () => {
+		const lines = Array.from({ length: 500 }, (_, i) => `error ${i} ${"x".repeat(40)}`).join("\n");
+		const { summary } = await dumpView([lines], { match: "error", maxBytes: 1024 });
+		expect(summary.outputBytes).toBeLessThanOrEqual(1024);
+		expect(summary.output).toContain("error 499");
+		expect(summary.output).toContain("500 matching lines; showing last");
+	});
+
+	it("matches text beyond the column cap and caps only the displayed line", async () => {
+		const { summary } = await dumpView(
+			[`${"x".repeat(100)} ERR`, "OR\nok\n"],
+			{ match: "ERROR$", maxBytes: 1024 },
+			20,
+		);
+		expect(summary.output).toBe(`${"x".repeat(20)}…\n[output filter: 1 matching line]`);
+		expect(summary.artifactId).toBe("7");
+	});
+
+	it("does not claim truncation when every line matches", async () => {
+		const { summary, published } = await dumpView(["a\nb\n"], { match: ".", maxBytes: 1024 });
+		expect(summary.truncated).toBe(false);
+		expect(published).toEqual([]);
+	});
+
+	it("searches the newest output when the stream exceeds the search window", async () => {
+		const filler = `${"y".repeat(1023)}\n`.repeat(1024);
+		const { summary } = await dumpView(["early error\n", ...Array(24).fill(filler), "late error\n"], {
+			match: "error",
+			maxBytes: 1024,
+		});
+		expect(summary.output).toStartWith("late error\n[output filter: 1 matching line in the last 10");
+		expect(summary.truncated).toBe(true);
+	});
+
+	it("redacts before filtering so one line of a multiline secret cannot escape", async () => {
+		const secret = "key-first\nkey-second";
+		const output = await runWithOutputRedaction(
+			[secret],
+			async () => {
+				const sink = new OutputSink({ view: { match: "key", maxBytes: 1024 } });
+				sink.push(`before\n${secret}\nafter\n`);
+				return (await sink.dump()).output;
+			},
+			text => text.replaceAll(secret, "[masked]"),
+		);
+		expect(output).toBe("[output filter: 0 matching lines]");
+	});
+
+	it("never filters harness diagnostics", async () => {
+		const sink = new OutputSink({ view: { match: "keep", maxBytes: 1024 } });
+		sink.push("keep\ndrop\n");
+		sink.pushDiagnostic("crash report saved\n");
+		expect((await sink.dump()).output).toBe("keep\n[output filter: 1 matching line]\ncrash report saved\n");
+	});
+});
+
+describe("bash output option", () => {
+	let dir: string;
+	let settings: Settings;
+	let manager: AsyncJobManager | undefined;
+
+	beforeEach(async () => {
+		dir = fs.mkdtempSync(path.join(os.tmpdir(), "bash-output-options-"));
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true, cwd: dir });
+		settings = Settings.isolated({ "async.enabled": false, "bash.autoBackground.enabled": false });
+	});
+
+	afterEach(async () => {
+		await manager?.dispose({ timeoutMs: 1_000 });
+		manager = undefined;
+		await disposeAllShellSessions();
+		resetSettingsForTest();
+		fs.rmSync(dir, { recursive: true, force: true });
+	});
+
+	function createTool(managed = false): BashTool {
+		if (managed) manager = new AsyncJobManager({ onJobComplete: async () => {} });
+		return new BashTool({
+			cwd: dir,
+			hasUI: false,
+			settings,
+			getAsyncJobManager: () => manager,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			getSessionId: () => "output-options",
+			captureArtifactPublication: () => async () => "3",
+		} as unknown as ToolSession);
+	}
+
+	async function run(tool: BashTool, input: BashToolInput): Promise<string> {
+		const wrapped = wrapToolWithMetaNotice(tool);
+		const result = await wrapped.execute("call", input, undefined, undefined, {
+			settings,
+		} as unknown as AgentToolContext);
+		return result.content.map(block => (block.type === "text" ? block.text : "")).join("");
+	}
+
+	it("rejects out-of-range fields", () => {
+		const tool = createTool();
+		const validate = (output: unknown) =>
+			validateToolArguments(tool, {
+				type: "toolCall",
+				id: "call",
+				name: "bash",
+				arguments: { command: "true", output },
+			});
+		expect(validate({ match: "x", lines: 3, kib: 2 }).output).toEqual({ match: "x", lines: 3, kib: 2 });
+		for (const output of [{ kib: 11 }, { kib: 0 }, { lines: 0 }, { lines: 1.5 }, { match: "" }]) {
+			expect(() => validate(output)).toThrow();
+		}
+	});
+
+	it("keeps the configured default without the option", async () => {
+		const text = await run(createTool(), { command: "seq 1 2000" });
+		expect(text).toContain("2000");
+		expect(text).not.toContain("\n1700\n");
+	});
+
+	for (const managed of [false, true]) {
+		describe(managed ? "managed job" : "direct execution", () => {
+			it("returns the requested lines past the default budget and links the artifact", async () => {
+				using registerSpy = spyOn(AsyncJobManager.prototype, "register");
+				const text = await run(createTool(managed), { command: "seq 1 2000", output: { lines: 1000 } });
+				expect(text.startsWith("1001\n")).toBe(true);
+				expect(text).toContain("\n2000\n");
+				expect(text).toContain("artifact://3");
+				expect(text).not.toContain("KB limit");
+				expect(registerSpy.mock.calls.length).toBe(managed ? 1 : 0);
+			});
+
+			it("returns only matching lines", async () => {
+				const text = await run(createTool(managed), { command: "seq 1 2000", output: { match: "^19.0$" } });
+				expect(text.startsWith("1900\n1910\n")).toBe(true);
+				expect(text).toContain("[output filter: 10 matching lines]");
+				expect(text).toContain("artifact://3");
+			});
+
+			it("keeps the requested budget and exit status when the command fails", async () => {
+				const error = await run(createTool(managed), {
+					command: "seq 1 2000; exit 3",
+					output: { kib: 8 },
+				}).catch((e: Error) => e);
+				expect(error).toBeInstanceOf(Error);
+				const message = (error as Error).message;
+				expect(message).toContain("Command exited with code 3");
+				expect(Buffer.byteLength(message)).toBeGreaterThan(7 * 1024);
+			});
+		});
+	}
+
+	it("does not cut a full 10 KiB view a second time", async () => {
+		const text = await run(createTool(), { command: "seq 1 20000", output: { kib: 10 } });
+		expect(Buffer.byteLength(text)).toBeGreaterThan(10_000);
+		expect(text).toContain("\n20000\n");
+	});
+
+	it("still applies a shared inline cap smaller than the requested budget", async () => {
+		settings.override("tools.maxInlineResultBytes", 4);
+		const text = await run(createTool(), { command: "seq 1 20000", output: { kib: 10 } });
+		expect(Buffer.byteLength(text)).toBeGreaterThan(3 * 1024);
+		expect(Buffer.byteLength(text)).toBeLessThan(5 * 1024);
+	});
+
+	it("shows the configured default budget in the description", () => {
+		settings.override("tools.bashOutputTailBytes", 5);
+		expect(createTool().description).toContain("only the last 5 KiB of long output");
+	});
+});
