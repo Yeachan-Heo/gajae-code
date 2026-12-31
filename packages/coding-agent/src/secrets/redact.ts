@@ -1,4 +1,4 @@
-import { sanitizeText } from "@gajae-code/utils";
+import { sanitizeDisplayLine, sanitizeText } from "@gajae-code/utils";
 import { type ExcerptSecretRange, findExcerptSecretRanges } from "../session/internal/mask-excerpt-secrets";
 import type { SecretEntry } from "./obfuscator";
 import { compileSecretRegex } from "./regex";
@@ -62,7 +62,8 @@ export function createLinePreservingSecretRedactor(entries: readonly SecretEntry
 		// Captured output passes through sanitizeText before outbound redaction, so a
 		// configured secret (for example a CRLF private key) can reach the redactor in
 		// a normalized form that no longer matches the literal configured value.
-		for (const value of [entry.content, sanitizeText(entry.content)]) {
+		const displayForm = sanitizeDisplayLine(entry.content.replace(/[\t\u2028\u2029]+/gu, " "));
+		for (const value of [entry.content, sanitizeText(entry.content), displayForm]) {
 			if (value.length === 0 || seenPlain.has(value)) continue;
 			seenPlain.add(value);
 			plain.push(value);

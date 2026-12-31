@@ -270,6 +270,26 @@ describe.skipIf(process.platform !== "linux")("accepted artifact search", () => 
 	);
 
 	it.serial(
+		"keeps distinct secret entries even when NUL would collide legacy keys",
+		async () => {
+			const { target, transaction, expected } = await setup([
+				{ tool: "bash", bytes: Buffer.from("alpha foo needle omega") },
+			]);
+			await recordPrivateArtifactAcceptance(target, transaction, expected);
+			const current = scope(target, transaction, [transaction.start]);
+			const entries: SecretEntry[] = [
+				{ type: "plain", content: "foo\0bar" },
+				{ type: "plain", content: "foo", flags: "bar\0" },
+			];
+			expect(await runSearch(current, "alpha", signal(), entries)).toEqual({
+				kind: "fulltext",
+				hits: [{ id: String(transaction.start), snippet: "alpha [REDACTED] needle omega" }],
+			});
+		},
+		20_000,
+	);
+
+	it.serial(
 		"masks configured regex entries before indexing and excerpt selection",
 		async () => {
 			const { target, transaction, expected } = await setup([

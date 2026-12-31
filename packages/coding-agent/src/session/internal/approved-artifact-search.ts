@@ -26,6 +26,15 @@ interface ApprovedArtifactHit {
 
 const SNIPPET_BYTES = 512;
 
+function normalizeApprovedSearchLines(text: string): string {
+	return text
+		.replace(/\r\n?/gu, "\n")
+		.replace(/[\t\u2028\u2029]+/gu, " ")
+		.split("\n")
+		.map(line => sanitizeDisplayLine(line))
+		.join("\n");
+}
+
 function excerpt(body: string, anchor: RegExp | undefined, literal: RegExp | undefined): string {
 	// unicode61 can split where JavaScript sees a combining mark. Prefer a
 	// whole word, then a literal on the same masked snapshot, never a reread.
@@ -129,10 +138,13 @@ export class ApprovedArtifactSearch {
 			return null;
 		// Mask before both tokenization and slicing. A query hit alone could
 		// otherwise disclose a secret even if the displayed text were clean.
-		// Redact raw text first for multiline patterns, then normalize exactly as
-		// delivery does and redact again so a secret joined by display sanitization
-		// is masked before an excerpt boundary can cut it.
-		const normalized = sanitizeDisplayLine(this.#redactText(body).replace(/[\t\u2028\u2029]+/gu, " "));
+		// Redact raw text, then a line-preserving sanitized form so multiline and
+		// line-anchored patterns still match, then the delivery-normalized form so
+		// display-flattened secrets are masked before an excerpt boundary can cut
+		// them. The final excerpt is redacted again with the same policy.
+		const rawMasked = this.#redactText(body);
+		const lineMasked = this.#redactText(normalizeApprovedSearchLines(rawMasked));
+		const normalized = sanitizeDisplayLine(lineMasked.replace(/[\t\u2028\u2029]+/gu, " "));
 		const masked = this.#redactText(normalized);
 		if (Buffer.byteLength(masked) > ARTIFACT_SEARCH_MAX_BODY_BYTES) return null;
 		this.#collect?.(id, masked);
@@ -182,7 +194,9 @@ export class ApprovedArtifactSearch {
 			const hits = candidates.map(({ id }) => {
 				const snippet = excerpts.get(id);
 				if (snippet === undefined) throw new Error("artifact_search_snapshot_missing");
-				return { id, snippet };
+				// Slicing can create a new boundary match; redact again and keep the cap.
+				const redacted = truncateHeadBytes(this.#redactText(snippet), SNIPPET_BYTES).text;
+				return { id, snippet: redacted };
 			});
 			this.#assertCurrent();
 			return { kind: result.kind, hits };

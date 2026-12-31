@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import * as path from "node:path";
-import type { SecretEntry } from "../../secrets";
+import { type SecretEntry, secretEntryKey } from "../../secrets";
+import { loadOutboundSecretSnapshot } from "../../spotlight/config";
 import type { ToolSession } from "../../tools";
 import type { AcceptedArtifactSearchScope } from "./accepted-artifact-search";
 
@@ -24,7 +25,7 @@ const policies = new WeakMap<object, string>();
 
 function policyFingerprint(entries: readonly SecretEntry[]): string {
 	const seen = new Set<string>();
-	for (const entry of entries) seen.add(`${entry.type}\0${entry.content}\0${entry.flags ?? ""}`);
+	for (const entry of entries) seen.add(secretEntryKey(entry));
 	return createHash("sha256")
 		.update(JSON.stringify([...seen].sort()))
 		.digest("hex");
@@ -32,15 +33,11 @@ function policyFingerprint(entries: readonly SecretEntry[]): string {
 
 export function retainDiscoverySecretPolicy(session: object, secretEntries: readonly SecretEntry[]): void {
 	if (!grants.get(session)) throw new Error("Session artifact discovery is unavailable");
-	const fingerprint = policyFingerprint(secretEntries);
 	const current = policies.get(session);
-	if (current === undefined) {
-		policies.set(session, fingerprint);
-		return;
+	if (current === undefined || current !== policyFingerprint(secretEntries)) {
+		revokers.get(session)?.();
+		throw new Error("Session artifact discovery is unavailable");
 	}
-	if (current === fingerprint) return;
-	revokers.get(session)?.();
-	throw new Error("Session artifact discovery is unavailable");
 }
 
 export function guardDiscoveryDelivery(result: object, check: () => boolean): void {
@@ -59,7 +56,10 @@ export function artifactDiscoveryFor(session: object): DiscoveryGrant | undefine
 
 /** Trusted offline hosts only. Bind before createTools. Exclude writers and GC
  * through final delivery, including cancellation. No session path discovery. */
-export function bindArtifactDiscovery(session: ToolSession, input: AcceptedArtifactSearchScope): () => void {
+export async function bindArtifactDiscovery(
+	session: ToolSession,
+	input: AcceptedArtifactSearchScope,
+): Promise<() => void> {
 	const refuse = () => new Error("Session artifact discovery is unavailable");
 	if (grants.has(session)) throw refuse();
 	// Reserve the object before consulting any host callbacks, including getters.
@@ -125,7 +125,18 @@ export function bindArtifactDiscovery(session: ToolSession, input: AcceptedArtif
 		isCurrent,
 	});
 	if (!isCurrent()) throw refuse();
+	// Establish the configured-secret baseline before the grant exists, so a
+	// policy removal between bind and the first search is still a lease change.
+	let baseline: string | undefined;
+	try {
+		const snapshot = await loadOutboundSecretSnapshot(session.settings);
+		baseline = policyFingerprint(snapshot?.entries ?? []);
+	} catch {
+		baseline = undefined;
+	}
+	if (!isCurrent()) throw refuse();
 	grants.set(session, Object.freeze({ scope, signal: controller.signal }));
 	revokers.set(session, revoke);
+	if (baseline !== undefined) policies.set(session, baseline);
 	return revoke;
 }

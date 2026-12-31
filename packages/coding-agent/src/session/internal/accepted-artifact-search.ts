@@ -1,5 +1,5 @@
 import { isEmbeddedCompiledModule } from "@gajae-code/utils/env";
-import type { SecretEntry } from "../../secrets";
+import { type SecretEntry, secretEntryKey } from "../../secrets";
 import type { ArtifactAcceptanceTarget, HostedArtifactAcceptanceTarget } from "./artifact-acceptance";
 import { guardDiscoveryDelivery } from "./artifact-discovery";
 import { type ArtifactGroupIdentity, validateArtifactGroupIdentity } from "./artifact-group-record";
@@ -61,7 +61,7 @@ function snapshotSecretEntries(plainSecrets: readonly string[], secretEntries: r
 	const seen = new Set<string>();
 	let total = 0;
 	const add = (entry: SecretEntry): void => {
-		const key = `${entry.type}\0${entry.content}\0${entry.flags ?? ""}`;
+		const key = secretEntryKey(entry);
 		if (seen.has(key)) return;
 		seen.add(key);
 		total += entry.content.length;

@@ -146,7 +146,7 @@ describe.skipIf(process.platform !== "linux")("search artifact discovery opt-in"
 			const unapprovedId = approvedId + 1;
 			await recordPrivateArtifactAcceptance(target, transaction, expected);
 			const session = sessionFor(target);
-			bindArtifactDiscovery(session, scope(target, transaction, [approvedId], ["hunter2"]));
+			await bindArtifactDiscovery(session, scope(target, transaction, [approvedId], ["hunter2"]));
 			const tool = await searchTool(session);
 			const run = async (callId: string, pattern: string, timeout?: number) =>
 				resultText(
@@ -202,7 +202,7 @@ describe.skipIf(process.platform !== "linux")("search artifact discovery opt-in"
 			const approvedIds = [transaction.start, transaction.start + 1];
 			await recordPrivateArtifactAcceptance(target, transaction, expected);
 			const session = sessionFor(target, { generation: 1 }, settings);
-			bindArtifactDiscovery(session, scope(target, transaction, approvedIds));
+			await bindArtifactDiscovery(session, scope(target, transaction, approvedIds));
 			const tool = await searchTool(session);
 			const nearby = await tool.execute("nearby", { pattern: "needle", paths: ["artifact://approved"] });
 			const text = resultText(nearby);
@@ -241,7 +241,7 @@ describe.skipIf(process.platform !== "linux")("search artifact discovery opt-in"
 			const approvedId = transaction.start;
 			await recordPrivateArtifactAcceptance(target, transaction, expected);
 			const session = sessionFor(target);
-			bindArtifactDiscovery(session, scope(target, transaction, [approvedId], ["hunter2"]));
+			await bindArtifactDiscovery(session, scope(target, transaction, [approvedId], ["hunter2"]));
 			const tool = await searchTool(session);
 			const result = await tool.execute("sanitized", { pattern: "needle", paths: ["artifact://approved"] });
 			const text = resultText(result);
@@ -258,17 +258,25 @@ describe.skipIf(process.platform !== "linux")("search artifact discovery opt-in"
 	it.serial(
 		"redacts sanitize-joined secrets straddling an excerpt boundary on the direct route",
 		async () => {
-			const settings = await settingsForSecrets("- type: regex\n  content: 'TOKEN-[0-9]{4}'\n");
+			const settings = await settingsForSecrets(
+				"- type: regex\n  content: 'TOKEN-[0-9]{4}'\n- type: regex\n  content: '^BEGINLINE-[0-9]{4}$'\n  flags: m\n- type: plain\n  content: \"BEGIN-SECRET\\nsecret-hidden\\nEND-SECRET\"\n",
+			);
 			const ansi = `TOK\u001b[31mEN-5678${"y".repeat(120)} needle`;
 			const control = `sec\u0007retpassword123${"x".repeat(120)} needle`;
+			const lines = `alpha\nBEGIN\u001b[31mLINE-5678\nneedle`;
+			const crlf = "before BEGIN-SECRET\r\nsecret-hidden\r\nEND-SECRET needle";
+			const flattened = "before BEGIN-SECRET secret-hidden END-SECRET needle";
 			const { target, transaction, expected } = await setup([
 				{ tool: "bash", bytes: Buffer.from(ansi) },
 				{ tool: "bash", bytes: Buffer.from(control) },
+				{ tool: "bash", bytes: Buffer.from(lines) },
+				{ tool: "bash", bytes: Buffer.from(crlf) },
+				{ tool: "bash", bytes: Buffer.from(flattened) },
 			]);
-			const approvedIds = [transaction.start, transaction.start + 1];
+			const approvedIds = [0, 1, 2, 3, 4].map(offset => transaction.start + offset);
 			await recordPrivateArtifactAcceptance(target, transaction, expected);
 			const session = sessionFor(target, { generation: 1 }, settings);
-			bindArtifactDiscovery(session, scope(target, transaction, approvedIds, ["secretpassword123"]));
+			await bindArtifactDiscovery(session, scope(target, transaction, approvedIds, ["secretpassword123"]));
 			const tool = await searchTool(session);
 			const result = await tool.execute("boundary-joined", {
 				pattern: "needle",
@@ -277,10 +285,11 @@ describe.skipIf(process.platform !== "linux")("search artifact discovery opt-in"
 			const text = resultText(result);
 			const display = (result.details as { displayContent?: string } | undefined)?.displayContent ?? "";
 			for (const out of [text, display]) {
-				expect(out).toContain(`ID ${approvedIds[0]}:`);
-				expect(out).toContain(`ID ${approvedIds[1]}:`);
+				for (const id of approvedIds) expect(out).toContain(`ID ${id}:`);
 				expect(out).toContain("needle");
-				expect(out).not.toMatch(/EN-5678|5678|secretpassword123|word123|TOKEN-/);
+				expect(out).not.toMatch(
+					/EN-5678|5678|secretpassword123|word123|TOKEN-|BEGINLINE|BEGIN-SECRET|secret-hidden|END-SECRET/,
+				);
 				expect(out).not.toMatch(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/);
 			}
 		},
@@ -296,7 +305,7 @@ describe.skipIf(process.platform !== "linux")("search artifact discovery opt-in"
 			]);
 			await recordPrivateArtifactAcceptance(target, transaction, expected);
 			const session = sessionFor(target, { generation: 1 }, settings);
-			bindArtifactDiscovery(session, scope(target, transaction, [transaction.start]));
+			await bindArtifactDiscovery(session, scope(target, transaction, [transaction.start]));
 			const tool = await searchTool(session);
 			const before = resultText(
 				await tool.execute("before-change", { pattern: "alpha", paths: ["artifact://approved"] }),
@@ -305,6 +314,24 @@ describe.skipIf(process.platform !== "linux")("search artifact discovery opt-in"
 			expect(before).not.toContain("TOKEN-1234");
 			fs.writeFileSync(path.join(settings.getAgentDir(), "secrets.yml"), "[]\n");
 			await expectRefusal(tool.execute("after-change", { pattern: "alpha", paths: ["artifact://approved"] }));
+			expect(tool.description).not.toContain("artifact://approved");
+		},
+		20_000,
+	);
+
+	it.serial(
+		"refuses discovery when configured secrets are removed before the first search",
+		async () => {
+			const settings = await settingsForSecrets("- type: regex\n  content: 'TOKEN-[0-9]{4}'\n");
+			const { target, transaction, expected } = await setup([
+				{ tool: "bash", bytes: Buffer.from("alpha TOKEN-1234 needle omega") },
+			]);
+			await recordPrivateArtifactAcceptance(target, transaction, expected);
+			const session = sessionFor(target, { generation: 1 }, settings);
+			await bindArtifactDiscovery(session, scope(target, transaction, [transaction.start]));
+			const tool = await searchTool(session);
+			fs.writeFileSync(path.join(settings.getAgentDir(), "secrets.yml"), "[]\n");
+			await expectRefusal(tool.execute("first", { pattern: "alpha", paths: ["artifact://approved"] }));
 			expect(tool.description).not.toContain("artifact://approved");
 		},
 		20_000,
@@ -320,7 +347,7 @@ describe.skipIf(process.platform !== "linux")("search artifact discovery opt-in"
 				]);
 				await recordPrivateArtifactAcceptance(target, transaction, expected);
 				const session = sessionFor(target, { generation: 1 }, settings);
-				bindArtifactDiscovery(session, scope(target, transaction, [transaction.start]));
+				await bindArtifactDiscovery(session, scope(target, transaction, [transaction.start]));
 				const tool = await searchTool(session);
 				await expectRefusal(tool.execute("refuse", { pattern: "needle", paths: ["artifact://approved"] }));
 			}
@@ -337,7 +364,7 @@ describe.skipIf(process.platform !== "linux")("search artifact discovery opt-in"
 			]);
 			await recordPrivateArtifactAcceptance(target, transaction, expected);
 			const session = sessionFor(target, { generation: 1 }, settings);
-			bindArtifactDiscovery(session, scope(target, transaction, [transaction.start]));
+			await bindArtifactDiscovery(session, scope(target, transaction, [transaction.start]));
 			const tool = await searchTool(session);
 			await expect(
 				tool.execute("slow-regex", { pattern: "needle", paths: ["artifact://approved"], timeout: 1 }),
@@ -364,13 +391,13 @@ describe.skipIf(process.platform !== "linux")("search artifact discovery opt-in"
 				{ filesystemRoot: target.transcripts.dir },
 			] as Partial<ToolSession>[];
 			for (const override of invalid)
-				expect(() =>
+				await expect(
 					bindArtifactDiscovery(
 						{ ...session, ...override } as ToolSession,
 						scope(target, transaction, [approvedId]),
 					),
-				).toThrow();
-			bindArtifactDiscovery(session, scope(target, transaction, [approvedId]));
+				).rejects.toThrow();
+			await bindArtifactDiscovery(session, scope(target, transaction, [approvedId]));
 			const tool = await searchTool(session);
 			expect(tool.description).toContain("artifact://approved");
 			const original = resultText(
@@ -394,7 +421,7 @@ describe.skipIf(process.platform !== "linux")("search artifact discovery opt-in"
 			state.generation += 1;
 			expect(tool.description).not.toContain("artifact://approved");
 			state.generation -= 1;
-			expect(() => bindArtifactDiscovery(session, scope(target, transaction, [approvedId]))).toThrow(
+			await expect(bindArtifactDiscovery(session, scope(target, transaction, [approvedId]))).rejects.toThrow(
 				"artifact discovery",
 			);
 			await expectRefusal(tool.execute("transition", { pattern: "needle", paths: ["artifact://approved"] }));
@@ -409,7 +436,7 @@ describe.skipIf(process.platform !== "linux")("search artifact discovery opt-in"
 			const { target, transaction, expected } = await setup([{ tool: "bash", bytes: Buffer.from("needle") }]);
 			await recordPrivateArtifactAcceptance(target, transaction, expected);
 			const session = sessionFor(target);
-			const revoke = bindArtifactDiscovery(session, scope(target, transaction, [transaction.start]));
+			const revoke = await bindArtifactDiscovery(session, scope(target, transaction, [transaction.start]));
 			const tool = await searchTool(session);
 			const execute = SearchTool.prototype.execute;
 			const spy = vi.spyOn(SearchTool.prototype, "execute").mockImplementationOnce(async function (
@@ -439,7 +466,7 @@ describe.skipIf(process.platform !== "linux")("search artifact discovery opt-in"
 			]);
 			await recordPrivateArtifactAcceptance(target, transaction, expected);
 			const session = sessionFor(target);
-			const revoke = bindArtifactDiscovery(session, scope(target, transaction, [transaction.start]));
+			const revoke = await bindArtifactDiscovery(session, scope(target, transaction, [transaction.start]));
 			const tool = await searchTool(session);
 			const events: string[] = [];
 			const post = Worker.prototype.postMessage;

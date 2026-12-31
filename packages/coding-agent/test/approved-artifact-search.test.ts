@@ -230,6 +230,53 @@ describe("ApprovedArtifactSearch", () => {
 		}
 	});
 
+	it("masks multiline plain secrets across CRLF and display-flattened forms", async () => {
+		const entries = plainSecrets("BEGIN-SECRET\nhidden\nEND-SECRET");
+		const store = new Map([
+			["5", record("5", "before BEGIN-SECRET\r\nhidden\r\nEND-SECRET needle")],
+			["6", record("6", "before BEGIN-SECRET hidden END-SECRET needle")],
+		]);
+		const scope = createScope(
+			"session-a",
+			(_, id) => store.get(id) ?? null,
+			() => true,
+			entries,
+		);
+		await admit(scope, "5", "6");
+		expect(scope.search("hidden").hits).toEqual([]);
+		const hits = scope.search("needle").hits;
+		expect(hits.map(hit => hit.id).sort()).toEqual(["5", "6"]);
+		for (const hit of hits) {
+			expect(hit.snippet).toContain("needle");
+			expect(hit.snippet).not.toMatch(/BEGIN-SECRET|hidden|END-SECRET/);
+		}
+	});
+
+	it("masks line-anchored and boundary-sensitive regex secrets without losing lines", async () => {
+		const entries: SecretEntry[] = [
+			{ type: "regex", content: "^TOKEN-[0-9]{4}$", flags: "m" },
+			{ type: "regex", content: "\\bTOKEN-[0-9]{4}\\b" },
+		];
+		const store = new Map([
+			["7", record("7", `alpha\nTOK\u001b[31mEN-5678\nneedle`)],
+			["8", record("8", `xTOKEN-1234 ${"a".repeat(116)} needle`)],
+		]);
+		const scope = createScope(
+			"session-a",
+			(_, id) => store.get(id) ?? null,
+			() => true,
+			entries,
+		);
+		await admit(scope, "7", "8");
+		for (const secret of ["EN-5678", "1234"]) expect(scope.search(secret).hits).toEqual([]);
+		const hits = scope.search("needle").hits;
+		expect(hits.map(hit => hit.id).sort()).toEqual(["7", "8"]);
+		for (const hit of hits) {
+			expect(hit.snippet).toContain("needle");
+			expect(hit.snippet).not.toMatch(/5678|1234|TOKEN-/);
+		}
+	});
+
 	it("withholds full-text hits from another generation or a null record", async () => {
 		const store = new Map<string, ArtifactCommittedRecord | null>([["1", record("1", "alpha", "g1", "d1")]]);
 		const scope = createScope("session-a", (_sessionId, id) => store.get(id) ?? null);

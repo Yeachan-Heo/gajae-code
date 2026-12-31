@@ -166,16 +166,16 @@ describe.skipIf(process.platform !== "linux")("hosted artifact search", () => {
 				{ filesystemRoot: f.target.transcripts.dir },
 			] as Partial<ToolSession>[];
 			for (const override of invalid)
-				expect(() =>
+				await expect(
 					bindArtifactDiscovery(
 						{ ...session, ...override } as ToolSession,
 						scope(f.target, f.transaction, [approvedId]),
 					),
-				).toThrow();
+				).rejects.toThrow();
 			const ids = [approvedId];
 			const owner = { ...f.target.owner };
 			const boundTarget: acceptance.HostedArtifactAcceptanceTarget = { ...f.target, owner };
-			bindArtifactDiscovery(session, scope(boundTarget, f.transaction, ids, ["hunter2"]));
+			await bindArtifactDiscovery(session, scope(boundTarget, f.transaction, ids, ["hunter2"]));
 			Object.assign(owner, { generation: "mutated-generation", attemptId: crypto.randomUUID() });
 			ids.push(unapprovedId);
 			Object.assign(boundTarget, { owner: { ...owner, generation: "replaced-owner" } });
@@ -249,7 +249,7 @@ describe.skipIf(process.platform !== "linux")("hosted artifact search", () => {
 			const approvedIds = [f.transaction.start, f.transaction.start + 1];
 			await acceptance.recordHostedArtifactAcceptance(f.target, f.transaction, f.expected, signal());
 			const session = sessionFor(f.target, { generation: 1 }, settings);
-			bindArtifactDiscovery(session, scope(f.target, f.transaction, approvedIds));
+			await bindArtifactDiscovery(session, scope(f.target, f.transaction, approvedIds));
 			const tool = await searchTool(session);
 			const nearby = await tool.execute("nearby", { pattern: "needle", paths: ["artifact://approved"] });
 			const text = resultText(nearby);
@@ -286,7 +286,7 @@ describe.skipIf(process.platform !== "linux")("hosted artifact search", () => {
 			const f = await setup([{ tool: "bash", bytes: Buffer.from("alpha TOKEN-1234 needle omega") }]);
 			await acceptance.recordHostedArtifactAcceptance(f.target, f.transaction, f.expected, signal());
 			const session = sessionFor(f.target, { generation: 1 }, settings);
-			bindArtifactDiscovery(session, scope(f.target, f.transaction, [f.transaction.start]));
+			await bindArtifactDiscovery(session, scope(f.target, f.transaction, [f.transaction.start]));
 			const tool = await searchTool(session);
 			await expectRefusal(tool.execute("refuse", { pattern: "needle", paths: ["artifact://approved"] }));
 		},
@@ -299,7 +299,7 @@ describe.skipIf(process.platform !== "linux")("hosted artifact search", () => {
 			const f = await setup([{ tool: "bash", bytes: Buffer.from("needle accepted") }]);
 			await acceptance.recordHostedArtifactAcceptance(f.target, f.transaction, f.expected, signal());
 			const session = sessionFor(f.target);
-			bindArtifactDiscovery(session, scope(f.target, f.transaction, [f.transaction.start]));
+			await bindArtifactDiscovery(session, scope(f.target, f.transaction, [f.transaction.start]));
 			const tool = await searchTool(session);
 			const execute = SearchTool.prototype.execute;
 			const spy = vi.spyOn(SearchTool.prototype, "execute").mockImplementationOnce(async function (
@@ -350,7 +350,10 @@ describe.skipIf(process.platform !== "linux")("hosted artifact search", () => {
 					signal(),
 				);
 				const session = sessionFor(current.target);
-				bindArtifactDiscovery(session, scope(current.target, current.transaction, [current.transaction.start]));
+				await bindArtifactDiscovery(
+					session,
+					scope(current.target, current.transaction, [current.transaction.start]),
+				);
 				const tool = await searchTool(session);
 				const run = async () =>
 					resultText(await tool.execute("search", { pattern: "needle", paths: ["artifact://approved"] }));
