@@ -1,15 +1,14 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { canonicalDeviceId, canonicalFileId } from "../../sdk/session-readonly/inspection";
 import { type ArtifactIdInventory, inspectLegacyReceiptScope, inventoryArtifactIds } from "./artifact-id-inventory";
 import {
 	type ArtifactTranscriptInventory,
 	captureInventoryTranscript,
 	inventoryArtifactTranscript,
 } from "./artifact-transcript-inventory";
-import { ManagedSessionDescendantStore } from "./managed-session-storage";
+import { ManagedSessionDescendantStore, managedDirectoryRootFromStat } from "./managed-session-storage";
 
-interface LegacyArtifactEvidence {
+export interface LegacyArtifactEvidence {
 	readonly transcript: ArtifactTranscriptInventory;
 	/** Absence is distinct from an existing empty directory. */
 	readonly artifacts: ArtifactIdInventory | null;
@@ -35,16 +34,16 @@ export async function inspectLegacyArtifactMigration(
 	const initial = fs.lstatSync(canonicalPath, { bigint: true, throwIfNoEntry: false });
 	let payload: ManagedSessionDescendantStore | undefined;
 	if (initial) {
-		const dev = canonicalDeviceId(initial.dev);
-		if (!initial.isDirectory() || initial.isSymbolicLink() || dev !== store.subtreeRootAuthority.dev)
-			throw new Error("unsafe_artifacts");
+		if (!initial.isDirectory() || initial.isSymbolicLink()) throw new Error("unsafe_artifacts");
+		const payloadRoot = managedDirectoryRootFromStat(canonicalPath, initial);
+		if (payloadRoot.dev !== store.subtreeRootAuthority.dev) throw new Error("unsafe_artifacts");
 		payload = new ManagedSessionDescendantStore(
 			store.subtreeRootAuthority,
 			canonicalPath,
 			undefined,
 			store.securityPolicy,
 			store.profileAgentDir,
-			{ canonicalPath, dev, ino: canonicalFileId(initial.ino) },
+			payloadRoot,
 			"read-only",
 		);
 	}

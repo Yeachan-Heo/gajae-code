@@ -364,5 +364,70 @@ describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")(
 				ManagedSessionScopeTestHooks.resolveDirectoryIdentity = undefined;
 			}
 		});
+		it("accepts a Windows ReFS payload root with full captured identity", async () => {
+			const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "artifact-migration-refs-"));
+			const payloadPath = path.join(dir, payloadName);
+			const rawLstat = fs.lstatSync.bind(fs);
+			const rawFstat = fs.fstatSync.bind(fs);
+			const platform = Object.getOwnPropertyDescriptor(process, "platform");
+			Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+			ManagedSessionScopeTestHooks.platform = "win32";
+			ManagedSessionScopeTestHooks.resolveDirectoryIdentity = pathname => {
+				const stat = rawLstat(pathname, { bigint: true });
+				return {
+					ok: true,
+					platform: "win32",
+					canonicalPath: `\\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\${path.basename(String(pathname))}`,
+					dev: "-1",
+					ino: stat.ino.toString(),
+					fileId: stat.ino.toString(16).padStart(32, "0").slice(-32),
+					fileSystem: "ReFS",
+				};
+			};
+			const signed = (stat: fs.BigIntStats): fs.BigIntStats =>
+				Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { dev: -1n }) as fs.BigIntStats;
+			const lstat = vi.spyOn(fs, "lstatSync").mockImplementation(((
+				target: fs.PathLike,
+				options?: fs.StatSyncOptions,
+			) => {
+				const stat = rawLstat(target, options) as fs.BigIntStats;
+				if (typeof stat.dev !== "bigint") return stat;
+				const resolved = path.resolve(String(target));
+				return resolved === path.resolve(dir) || resolved.startsWith(`${path.resolve(dir)}${path.sep}`)
+					? signed(stat)
+					: stat;
+			}) as typeof fs.lstatSync);
+			const fstat = vi.spyOn(fs, "fstatSync").mockImplementation(((
+				descriptor: number,
+				options?: fs.StatSyncOptions,
+			) => {
+				const stat = rawFstat(descriptor, options) as fs.BigIntStats;
+				return typeof stat.dev === "bigint" ? signed(stat) : stat;
+			}) as typeof fs.fstatSync);
+			const verifyExpected = vi
+				.spyOn(native, "verifyOwnerOnlyPathSecurityExpected")
+				.mockReturnValue({ ok: true } as NativeOwnerOnlySecurityResult);
+			const verify = vi
+				.spyOn(native, "verifyOwnerOnlyPathSecurity")
+				.mockReturnValue({ ok: true } as NativeOwnerOnlySecurityResult);
+			try {
+				const store = new ManagedSessionDescendantStore(managedDirectoryRoot(dir), dir);
+				stores.push(store);
+				await Bun.write(path.join(dir, name), lines(header));
+				fs.mkdirSync(payloadPath, { mode: 0o700 });
+				const evidence = await inspectLegacyArtifactMigration(store, name, "s");
+				expect(evidence.transcript.recordCount).toBe(1);
+			} finally {
+				lstat.mockRestore();
+				fstat.mockRestore();
+				verifyExpected.mockRestore();
+				verify.mockRestore();
+				Object.defineProperty(process, "platform", platform!);
+				ManagedSessionScopeTestHooks.platform = undefined;
+				ManagedSessionScopeTestHooks.resolveDirectoryIdentity = undefined;
+				for (const store of stores.splice(0)) store.close();
+				fs.rmSync(dir, { recursive: true, force: true });
+			}
+		});
 	},
 );
