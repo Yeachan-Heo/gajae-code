@@ -18,8 +18,8 @@ const ERROR_MESSAGE =
 	"Model output contains an unrecoverable tool call. Previously delivered tool calls must not be executed again on retry.";
 
 /** Error body of oMLX v0.8.9, which sends the same object in the stream and as an HTTP 500 body. */
-function errorBody(code = "invalid_tool_call") {
-	return { error: { message: ERROR_MESSAGE, type: "server_error", param: null, code } };
+function errorBody(code = "invalid_tool_call", message = ERROR_MESSAGE) {
+	return { error: { message, type: "server_error", param: null, code } };
 }
 
 function chunk(delta: Record<string, unknown>, finishReason: string | null = null) {
@@ -67,7 +67,11 @@ describe.serial("AgentSession retry of a tool call the server refused", () => {
 	});
 
 	/** Serves `replies` in order and repeats the last one. No `retry.*` setting is configured unless given. */
-	function start(replies: Array<() => Response>, settingsOverrides: Record<string, unknown> = {}) {
+	function start(
+		replies: Array<() => Response>,
+		settingsOverrides: Record<string, unknown> = {},
+		fallbacks: string[] = [],
+	) {
 		const requests: Array<{ messages: unknown[] }> = [];
 		const events: AgentSessionEvent[] = [];
 		const counts = { toolRuns: 0 };
@@ -104,7 +108,8 @@ describe.serial("AgentSession retry of a tool call the server refused", () => {
 			},
 		};
 		const settings = Settings.isolated({ "compaction.enabled": false, ...settingsOverrides });
-		settings.setModelRole("default", `${PROVIDER}/${MODEL_ID}`);
+		const selector = `${PROVIDER}/${MODEL_ID}`;
+		settings.set("modelRoles", { default: fallbacks.length > 0 ? [selector, ...fallbacks] : selector });
 		const agent = new Agent({
 			getApiKey: () => "test-key",
 			initialState: { model, systemPrompt: ["Test"], tools: [probe], messages: [] },
@@ -166,6 +171,47 @@ describe.serial("AgentSession retry of a tool call the server refused", () => {
 		);
 		expect(run.retryEnds()).toEqual([expect.objectContaining({ success: false, finalError: ERROR_MESSAGE })]);
 		expect(run.lastAssistant()).toMatchObject({ stopReason: "error", errorMessage: ERROR_MESSAGE });
+	});
+
+	it("stops at the default retry limit when the message reads like a transient failure", async () => {
+		skipBackoff();
+		const message = "Malformed tool call, please retry your request";
+		const transient = () => sse(errorBody(undefined, message));
+		const run = start([transient, transient, transient, transient, answered]);
+
+		await run.session.prompt("go");
+		await run.session.waitForIdle();
+
+		expect(run.requests).toHaveLength(4);
+		expect(run.retryStarts()).toEqual(
+			[1, 2, 3].map(attempt => expect.objectContaining({ attempt, maxAttempts: 3, unbounded: false })),
+		);
+		expect(run.lastAssistant()).toMatchObject({ stopReason: "error", errorMessage: message });
+	});
+
+	it("keeps the unbounded transient retry of a configured retry.* setting", async () => {
+		skipBackoff();
+		const transient = () => sse(errorBody(undefined, "Malformed tool call, please retry your request"));
+		const run = start([transient, transient, transient, answered], { "retry.maxRetries": 1 });
+
+		await run.session.prompt("go");
+		await run.session.waitForIdle();
+
+		expect(run.requests).toHaveLength(4);
+		expect(run.lastAssistant().stopReason).toBe("stop");
+	});
+
+	it("keeps terminal wording terminal on a managed fallback chain", async () => {
+		skipBackoff();
+		authStorage.setRuntimeApiKey("openai", "test-key");
+		const terminal = () => sse(errorBody(undefined, "Invalid request: invalid schema"));
+		const run = start([terminal, answered], {}, ["openai/gpt-4o-mini"]);
+
+		await run.session.prompt("go");
+		await run.session.waitForIdle();
+
+		expect(run.requests).toHaveLength(1);
+		expect(run.lastAssistant().stopReason).toBe("error");
 	});
 
 	it("sends nothing more when the user stops during the wait", async () => {

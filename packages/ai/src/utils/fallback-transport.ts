@@ -39,18 +39,18 @@ export const EMPTY_RESPONSE_PROVIDER_CODE = "empty_response";
  */
 export const PROVIDER_PROTOCOL_MISMATCH_ERROR_CODE = "provider_protocol_mismatch";
 /**
+ * Code an OpenAI-compatible server sends when the model wrote a tool call the server
+ * could not parse. Carried on `AssistantMessage.errorCode`, not in the transport facts:
+ * facts would change managed fallback and configured retry decisions. Case-sensitive.
+ */
+export const INVALID_TOOL_CALL_ERROR_CODE = "invalid_tool_call";
+/**
  * OpenAI's typed capacity-overload code. It arrives without an HTTP status —
  * inside an HTTP 200 terminal Responses envelope or a Codex error event — so the
  * code itself is the only structured evidence of the failure and must survive
  * the existence gate below. It is always compared case-sensitively.
  */
 export const SERVER_OVERLOADED_PROVIDER_CODE = "server_is_overloaded";
-/**
- * Code an OpenAI-compatible server sends when the model wrote a tool call the
- * server could not parse. Inside an HTTP 200 stream it arrives without a status,
- * so it must survive the existence gate below. Compared case-sensitively.
- */
-export const INVALID_TOOL_CALL_PROVIDER_CODE = "invalid_tool_call";
 
 export type TransportHeaders = Headers | Record<string, string | undefined>;
 
@@ -281,12 +281,11 @@ export function transportFailureFacts(
 		!isContextOverflowCode(normalizedCode) &&
 		normalizedCode !== STREAM_FIRST_EVENT_TIMEOUT_PROVIDER_CODE &&
 		normalizedCode !== EMPTY_RESPONSE_PROVIDER_CODE &&
-		// Matched case-sensitively against the raw code: these provider-owned
-		// codes can open the gate on their own, so a cased or padded variant
+		// Matched case-sensitively against the raw code: this is the one gate a
+		// provider-owned code can open on its own, so a cased or padded variant
 		// must not materialize facts that would disqualify an unrelated
 		// bare-default retry.
 		providerCode !== SERVER_OVERLOADED_PROVIDER_CODE &&
-		providerCode !== INVALID_TOOL_CALL_PROVIDER_CODE &&
 		!credentialModelUnavailable &&
 		requestBytes === undefined &&
 		firstEventElapsedMs === undefined &&
