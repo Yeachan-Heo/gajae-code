@@ -95,23 +95,22 @@ export interface VideoReadExecutionOptions {
 	readonly remainingAudioBytes?: number;
 }
 
-async function withVideo<T>(
+function withVideo<T>(
 	reference: VideoReferenceContent,
 	signal: AbortSignal | undefined,
 	run: (input: VideoInput, info: VideoInfo) => Promise<T>,
 ): Promise<T | string> {
+	return withVideoFile(reference, signal, async input => run(input, await probe(input)));
+}
+
+async function withVideoFile<T>(
+	reference: VideoReferenceContent,
+	signal: AbortSignal | undefined,
+	run: (input: VideoInput) => Promise<T>,
+): Promise<T | string> {
 	if (signal?.aborted) return CANCELLED;
 	try {
-		return await withVerifiedMediaFile(
-			reference,
-			signal,
-			VIDEO_MESSAGES,
-			async input => {
-				const info = await probe(input);
-				return await run(input, info);
-			},
-			{ allowEmpty: false },
-		);
+		return await withVerifiedMediaFile(reference, signal, VIDEO_MESSAGES, run, { allowEmpty: false });
 	} catch (error) {
 		if (signal?.aborted) return CANCELLED;
 		return error instanceof MediaDiagnostic ? error.message : PROBE_FAILED;
@@ -145,7 +144,10 @@ function validSize(width: number, height: number): boolean {
 	);
 }
 
-async function probe(input: VideoInput): Promise<VideoInfo> {
+async function probeVideoStreams(input: VideoInput): Promise<{
+	streams: ProbeStream[];
+	format: { duration?: string; start_time?: string };
+}> {
 	const chunks: Uint8Array[] = [];
 	let bytes = 0;
 	await decode(input, "ffprobe", ["-print_format", "json", "-show_format", "-show_streams", input.arg], chunk => {
@@ -153,8 +155,11 @@ async function probe(input: VideoInput): Promise<VideoInfo> {
 		if (bytes > 8 * 1024 * 1024) throw new MediaDiagnostic(PROBE_FAILED);
 		chunks.push(chunk);
 	});
-	const { streams, format }: { streams: ProbeStream[]; format: { duration?: string; start_time?: string } } =
-		JSON.parse(Buffer.concat(chunks).toString());
+	return JSON.parse(Buffer.concat(chunks).toString());
+}
+
+async function probe(input: VideoInput): Promise<VideoInfo> {
+	const { streams, format } = await probeVideoStreams(input);
 	const videos = streams.filter(s => s.codec_type === "video" && s.disposition?.attached_pic !== 1);
 	const video = videos.find(s => s.disposition?.default === 1) ?? videos[0];
 	if (!video) throw new MediaDiagnostic("The file has no video stream.");
@@ -506,8 +511,49 @@ async function readAudio(
 	// Use a seekable, private output so ffmpeg can finalize WAV/M4A headers.
 	using tmp = TempDir.createSync("gjc-video-audio-");
 	const output = path.join(tmp.path(), m4a ? "slice.m4a" : "slice.wav");
-	const seek = Math.max(0, start - 0.5);
 	const codec = m4a ? ["-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart"] : ["-c:a", "pcm_s16le"];
+	await writeVideoAudio(input, start, end, output, AUDIO_RATE, codec, maxBytes);
+	return prefix + (await Bun.file(output).bytes()).toBase64();
+}
+
+/** Extract the requested speech source to a caller-owned private WAV file. */
+export function extractVideoTranscriptAudio(
+	reference: VideoReferenceContent,
+	output: string,
+	range: { startSeconds: number; endSeconds: number } | undefined,
+	signal?: AbortSignal,
+): Promise<string | undefined> {
+	return withVideoFile(reference, signal, async input => {
+		const { streams, format } = await probeVideoStreams(input);
+		const video = streams.find(stream => stream.codec_type === "video" && stream.disposition?.attached_pic !== 1);
+		const audio = streams.find(stream => stream.codec_type === "audio");
+		if (!video) throw new MediaDiagnostic("The file has no video stream.");
+		if (!audio) throw new MediaDiagnostic("This video has no audio track.");
+		const duration = Number(format.duration) || Number(audio.duration) || Number(video.duration);
+		const start = range?.startSeconds ?? 0;
+		const end =
+			range && !Number.isFinite(duration) ? range.endSeconds : Math.min(range?.endSeconds ?? duration, duration);
+		if (!Number.isFinite(start) || start < 0 || !Number.isFinite(end) || end - start < 0.02) {
+			throw new MediaDiagnostic("Choose a nonempty audio interval inside the video.");
+		}
+		if (end - start > MAX_AUDIO_DURATION_SECONDS) throw new MediaDiagnostic(AUDIO_LIMIT);
+		const rate = 16_000;
+		const maxBytes = Math.ceil((end - start) * rate) * 2 + 1024;
+		await writeVideoAudio(input, start, end, output, rate, ["-map", "0:a:0", "-c:a", "pcm_s16le"], maxBytes);
+		return undefined;
+	});
+}
+
+async function writeVideoAudio(
+	input: VideoInput,
+	start: number,
+	end: number,
+	output: string,
+	rate: number,
+	codec: string[],
+	maxBytes: number,
+): Promise<void> {
+	const seek = Math.max(0, start - 0.5);
 	await decode(
 		input,
 		"ffmpeg",
@@ -522,12 +568,12 @@ async function readAudio(
 			"-ss",
 			(start - seek).toFixed(6),
 			"-t",
-			duration.toFixed(6),
+			(end - start).toFixed(6),
 			"-vn",
 			"-ac",
 			"1",
 			"-ar",
-			String(AUDIO_RATE),
+			String(rate),
 			...codec,
 			...STRIP_METADATA_ARGS,
 			"-fs",
@@ -539,7 +585,6 @@ async function readAudio(
 	const audio = Bun.file(output);
 	if (audio.size > maxBytes) throw new MediaDiagnostic(VIDEO_LIMIT_DIAGNOSTIC);
 	if (audio.size < 600) throw new MediaDiagnostic("The decoder produced too little audio for this interval.");
-	return prefix + (await audio.bytes()).toBase64();
 }
 
 /** Approximate CFR placement only when ffprobe cannot report the decoded frame's real time. */

@@ -1,9 +1,9 @@
 import { $which, logger } from "@gajae-code/utils";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
+import { TempDir } from "@gajae-code/utils/temp";
 import { $ } from "bun";
-import { hostCommandCwd } from "../tools/workspace-confine";
 import { getRecorderInstallHint } from "./setup";
-import { resolvePython } from "./transcriber";
+import { hasPythonWhisper, resolvePython } from "./transcriber";
 
 export interface DownloadProgress {
 	stage: string;
@@ -46,21 +46,14 @@ async function ensurePythonWhisper(options?: EnsureOptions): Promise<void> {
 		throw new Error("Python not found. Install Python 3.8+ from https://python.org");
 	}
 
-	// Check if whisper module is already importable
-	const check = Bun.spawnSync([pythonCmd, "-c", "import whisper"], {
-		// `python -c` imports modules from its working directory first.
-		cwd: hostCommandCwd(),
-		env: projectSafeSpawnEnv(),
-		stdout: "pipe",
-		stderr: "pipe",
-	});
-	if (check.exitCode === 0) return;
+	if (hasPythonWhisper(pythonCmd)) return;
 
 	options?.onProgress?.({ stage: "Installing openai-whisper (this may take a few minutes)..." });
 	logger.debug("Installing openai-whisper via pip");
 
-	const install = await $`${pythonCmd} -m pip install -q openai-whisper`
-		.cwd(hostCommandCwd())
+	using cwd = TempDir.createSync("@gjc-whisper-install-");
+	const install = await $`${pythonCmd} -E -m pip install -q openai-whisper`
+		.cwd(cwd.path())
 		.env(projectSafeSpawnEnv())
 		.quiet()
 		.nothrow();

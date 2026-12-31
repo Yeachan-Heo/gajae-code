@@ -1,10 +1,11 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { VideoReferenceContent } from "@gajae-code/ai/core";
 import { Settings } from "../src/config/settings";
+import * as transcriber from "../src/stt/transcriber";
 import type { ToolSession } from "../src/tools";
 import { ReadTool } from "../src/tools/read";
 import { ToolError } from "../src/tools/tool-errors";
@@ -61,6 +62,22 @@ const canEncodeWebm = canEncodeFixture([
 	"lavfi",
 	"-i",
 	"sine=frequency=440:duration=0.5",
+	"-c:a",
+	"libopus",
+	"-f",
+	"webm",
+]);
+const canEncodeVideoWebm = canEncodeFixture([
+	"-f",
+	"lavfi",
+	"-i",
+	"color=size=64x48:duration=0.5",
+	"-f",
+	"lavfi",
+	"-i",
+	"sine=frequency=440:duration=0.5",
+	"-c:v",
+	"libvpx",
 	"-c:a",
 	"libopus",
 	"-f",
@@ -267,8 +284,8 @@ describe("read tool video files", () => {
 		}
 	});
 
-	test.skipIf(!hasMediaBinaries)(":0-1 returns bounded frames inside the requested interval", async () => {
-		const result = await runRead(createSession(workspaceDir, { canReadVideo: true }), "clip.mp4:0-1");
+	test.skipIf(!hasMediaBinaries)("clock intervals return bounded frames inside the requested interval", async () => {
+		const result = await runRead(createSession(workspaceDir, { canReadVideo: true }), "clip.mp4:0:00-0:01");
 		const output = expectVideoFile(result);
 
 		expect(output.reference.codexPreview).toBeUndefined();
@@ -295,6 +312,69 @@ describe("read tool video files", () => {
 		expectVideoId(textOutput(result), output.reference.videoId);
 		expectTextOnly(result);
 	});
+
+	test.skipIf(!hasMediaBinaries)(
+		"transcribes only the selected audio and returns text even without video capability",
+		async () => {
+			let audioPath = "";
+			using transcribe = spyOn(transcriber, "transcribe").mockImplementation(async file => {
+				audioPath = file;
+				expect(path.relative(os.tmpdir(), file)).toMatch(/^gjc-video-transcript-/);
+				const wav = await Bun.file(file).bytes();
+				expect(new TextDecoder().decode(wav.subarray(0, 4))).toBe("RIFF");
+				expect(wav.length).toBeGreaterThan(32_000);
+				expect(wav.length).toBeLessThan(33_024);
+				return "Speech fixture.";
+			});
+			const session = createSession(workspaceDir);
+			const result = await runRead(session, "clip.mp4:0:00-0:01:transcript");
+			expect(textOutput(result)).toBe("Speech fixture.");
+			expect(result.providerMetadata).toBeUndefined();
+			expect(await Bun.file(audioPath).exists()).toBe(false);
+			const blocked = createSession(workspaceDir, { settings: { "images.blockImages": true } });
+			expect(textOutput(await runRead(blocked, "clip.mp4:transcript"))).toContain("transcript unavailable");
+			expect(textOutput(await runRead(session, `${outsideVideoPath}:transcript`))).toContain(
+				"inside this workspace",
+			);
+			expect(textOutput(await runRead(session, "clip.mp4:1:30-2:30:transcript"))).toContain("inside the video");
+			await expect(runRead(session, "clip.mp4:2:30-1:30:transcript")).rejects.toThrow("Invalid transcript interval");
+			expect(transcribe).toHaveBeenCalledTimes(1);
+		},
+	);
+
+	test.skipIf(!canEncodeVideoWebm)("transcribes a whole video WebM without a media-capable model", async () => {
+		const name = "video-speech.webm";
+		runFfmpeg(["-i", videoPath, "-c:v", "libvpx", "-c:a", "libopus", path.join(workspaceDir, name)]);
+		using transcribe = spyOn(transcriber, "transcribe").mockResolvedValue("Whole speech.");
+		const result = await runRead(createSession(workspaceDir), `${name}:transcript`);
+		expect(textOutput(result)).toBe("Whole speech.");
+		expectTextOnly(result);
+		expect(result.providerMetadata).toBeUndefined();
+		expect(transcribe).toHaveBeenCalledTimes(1);
+	});
+
+	test.skipIf(!canEncodeVideoWebm)("accepts a bounded clip of a WebM with no declared duration", async () => {
+		const name = "live-speech.webm";
+		runFfmpeg(["-i", videoPath, "-c:v", "libvpx", "-c:a", "libopus", "-live", "1", path.join(workspaceDir, name)]);
+		using transcribe = spyOn(transcriber, "transcribe").mockResolvedValue("Bounded speech.");
+		const session = createSession(workspaceDir);
+		expect(textOutput(await runRead(session, `${name}:transcript`))).toContain("transcript unavailable");
+		expect(textOutput(await runRead(session, `${name}:0-1:transcript`))).toBe("Bounded speech.");
+		expect(transcribe).toHaveBeenCalledTimes(1);
+	});
+
+	test.skipIf(!hasMediaBinaries)(
+		"preserves a UTF-8 prefix when a single transcript line exceeds the output limit",
+		async () => {
+			using transcribe = spyOn(transcriber, "transcribe").mockResolvedValue("음성 ".repeat(20_000));
+			const result = textOutput(await runRead(createSession(workspaceDir), "clip.mp4:transcript"));
+			expect(result).toStartWith("음성 음성 ");
+			expect(result).toContain("Transcript truncated");
+			expect(result).not.toContain("�");
+			expect(Buffer.byteLength(result)).toBeLessThanOrEqual(50 * 1024);
+			expect(transcribe).toHaveBeenCalledTimes(1);
+		},
+	);
 
 	test.skipIf(!hasMediaBinaries)("rejects a negative video selector with ToolError", async () => {
 		const tool = new ReadTool(createSession(workspaceDir, { canReadVideo: true }));

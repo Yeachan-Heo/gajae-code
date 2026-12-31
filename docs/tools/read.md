@@ -98,9 +98,11 @@ URL selectors are parsed separately in `packages/coding-agent/src/tools/fetch.ts
 
 ### Local videos
 
-For models that [can use video](../models.md#local-video) (image-capable, tool-calling models except Kiro and Devin ACP), with `read` and the built-in `video_read` enabled, use an exact local workspace path. A bare `demo.mp4` provides metadata and a video ID; eligible image-capable models also receive a silent preview (or the native OpenAI reference on Astra). `demo.mp4:0` selects the first decoded frame (zero-based), `demo.mp4:5s` or `demo.mp4:0:05` selects a timestamp, and `demo.mp4:2-6` samples up to eight frames from the interval in seconds. Frame numbers select decoded frames; displayed times can be approximate. Use the ID, never the path, with `video_read` for further frames, or for sound only when the model supports audio input; otherwise the result states that sound was not included.
+For models that [can use video](../models.md#local-video) (image-capable, tool-calling models except Kiro and Devin ACP), with `read` and the built-in `video_read` enabled, use an exact local workspace path. A bare `demo.mp4` provides metadata and a video ID; eligible image-capable models also receive a silent preview (or the native OpenAI reference on Astra). `demo.mp4:0` selects the first decoded frame (zero-based), `demo.mp4:5s` or `demo.mp4:0:05` selects a timestamp, and `demo.mp4:2-6` samples up to eight frames from the interval. Use `demo.mp4:1:30-2:30` for clock timestamps. Frame numbers select decoded frames; displayed times can be approximate. Use the ID, never the path, with `video_read` for further frames, or for sound only when the model supports audio input; otherwise the result states that sound was not included.
 
 `read` does not attach videos by suffix match, across workspace boundaries, in confinement, or when images are blocked. It does not copy the original video. Moving, replacing or deleting it prevents further decoding from that ID. Previously saved samples can still replay within the active branch and transport.
+
+For speech as text, use `demo.mp4:transcript` or `demo.mp4:1:30-2:30:transcript`. Set up local Whisper with `gjc setup stt`; file transcription uses `stt.modelName` and `stt.language` but does not enable or access the microphone. GJC decodes the first audio track with FFmpeg, locally transcribes at most 20 minutes per request, and returns only text. No audio or frames are attached. The video must be an exact workspace file; blocked-media and confined sessions cannot transcribe it.
 
 ### Local recordings
 

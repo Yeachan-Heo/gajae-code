@@ -1,6 +1,7 @@
+import * as path from "node:path";
 import { $which, logger } from "@gajae-code/utils";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
-import { hostCommandCwd } from "../tools/workspace-confine";
+import { TempDir } from "@gajae-code/utils/temp";
 import transcribeScript from "./transcribe.py" with { type: "text" };
 
 export interface TranscribeOptions {
@@ -10,6 +11,33 @@ export interface TranscribeOptions {
 }
 
 const TRANSCRIBE_TIMEOUT_MS = 120_000;
+const OUTPUT_LIMIT = 256 * 1024;
+
+export function hasPythonWhisper(python: string): boolean {
+	using cwd = TempDir.createSync("@gjc-whisper-check-");
+	return (
+		Bun.spawnSync([python, "-E", "-c", "import whisper"], {
+			cwd: cwd.path(),
+			env: projectSafeSpawnEnv(),
+			stdout: "ignore",
+			stderr: "ignore",
+		}).exitCode === 0
+	);
+}
+
+async function collectOutput(stream: ReadableStream<Uint8Array>, stop: () => void): Promise<string> {
+	const chunks: Uint8Array[] = [];
+	let size = 0;
+	for await (const chunk of stream) {
+		size += chunk.length;
+		if (size > OUTPUT_LIMIT) {
+			stop();
+			return "";
+		}
+		chunks.push(chunk);
+	}
+	return Buffer.concat(chunks, size).toString("utf-8");
+}
 
 /**
  * Find a usable Python command.
@@ -43,43 +71,47 @@ export async function transcribe(audioPath: string, options?: TranscribeOptions)
 
 	logger.debug("Transcribing with Python whisper", { pythonCmd, audioPath, modelName, language });
 
-	const proc = Bun.spawn([pythonCmd, "-c", transcribeScript, audioPath, modelName, language], {
-		// `python -c` imports modules from its working directory first.
-		cwd: hostCommandCwd(),
+	using cwd = TempDir.createSync("@gjc-whisper-");
+	options?.signal?.throwIfAborted();
+	// Keep user-installed Whisper available, but exclude workspace modules and PYTHONPATH.
+	const proc = Bun.spawn([pythonCmd, "-E", "-c", transcribeScript, path.resolve(audioPath), modelName, language], {
+		cwd: cwd.path(),
 		env: projectSafeSpawnEnv(),
 		stdout: "pipe",
 		stderr: "pipe",
 	});
 
-	if (options?.signal?.aborted) {
-		proc.kill();
-		options.signal.throwIfAborted();
-	}
-
-	const onAbort = () => proc.kill();
+	const onAbort = () => proc.kill("SIGKILL");
 	options?.signal?.addEventListener("abort", onAbort, { once: true });
 
 	let timedOut = false;
+	let overflow = false;
+	const stopOnOverflow = () => {
+		overflow = true;
+		onAbort();
+	};
 
 	const killTimer = setTimeout(() => {
 		timedOut = true;
 		logger.error("Python whisper transcription timed out, killing process", { timeoutMs: TRANSCRIBE_TIMEOUT_MS });
-		proc.kill();
+		onAbort();
 	}, TRANSCRIBE_TIMEOUT_MS);
 
-	const exitCode = await proc.exited;
-	clearTimeout(killTimer);
-	options?.signal?.removeEventListener("abort", onAbort);
-
+	const [exitCode, stdout, stderr] = await Promise.all([
+		proc.exited,
+		collectOutput(proc.stdout, stopOnOverflow),
+		collectOutput(proc.stderr, stopOnOverflow),
+	]).finally(() => {
+		clearTimeout(killTimer);
+		options?.signal?.removeEventListener("abort", onAbort);
+	});
 	options?.signal?.throwIfAborted();
-
-	const stdout = await new Response(proc.stdout).text();
-	const stderr = await new Response(proc.stderr).text();
 
 	if (timedOut) {
 		throw new Error(`Transcription timed out after ${Math.round(TRANSCRIBE_TIMEOUT_MS / 1000)}s`);
 	}
 
+	if (overflow) throw new Error("Speech recognition output is too large. Use a shorter interval.");
 	if (exitCode !== 0) {
 		logger.error("Python whisper transcription failed", { exitCode, stderr: stderr.trim() });
 		if (stderr.includes("No module named 'whisper'")) {
