@@ -17,7 +17,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { getAgentDir, setAgentDir } from "@gajae-code/utils";
+import { getAgentDir, getPluginsDir, setAgentDir } from "@gajae-code/utils";
 import {
 	type CustomizeDoctorReport,
 	type CustomizeDoctorSurface,
@@ -28,8 +28,11 @@ import {
 import { Settings } from "../src/config/settings";
 import { SKILL_LOADER_SCAN_AGGREGATE_MAX_BYTES } from "../src/discovery/helpers";
 import { functionHookGrantHash, normalizeFunctionHookGrant } from "../src/extensibility/extensions/function-hooks";
+import { discoverAndLoadExtensions } from "../src/extensibility/extensions/loader";
 import { loadSkills, SKILL_CUSTOM_DIRECTORY_LIMIT } from "../src/extensibility/skills";
 import { loadAllMCPConfigs } from "../src/runtime-mcp/config";
+import { omitUnapprovedProjectStdio } from "../src/runtime-mcp/manager";
+import { resolveNativeProjectMcpAutoload } from "../src/runtime-mcp/startup-policy";
 
 const tempDirs: string[] = [];
 
@@ -248,8 +251,16 @@ describe.serial("customize doctor (#4288)", () => {
 		const report = await runCustomizeDoctor(cwd, Settings.isolated({}));
 
 		const mcps = itemsByName(report, "mcp");
-		expect(mcps.get("fixture-broken")).toMatchObject({ status: "rejected", reason: "invalid-config" });
-		expect(mcps.get("fixture-off")).toMatchObject({ status: "disabled", reason: "disabled-server" });
+		expect(mcps.get("fixture-broken")).toMatchObject({
+			status: "rejected",
+			reason: "invalid-config",
+			severity: "warning",
+		});
+		expect(mcps.get("fixture-off")).toMatchObject({
+			status: "disabled",
+			reason: "disabled-server",
+			severity: "info",
+		});
 		expect(mcps.get("fixture-userinfo")).toMatchObject({ status: "rejected", reason: "policy-blocked" });
 		// The userinfo password is part of the rejected endpoint policy surface;
 		// it must never appear in either output format.
@@ -266,8 +277,11 @@ describe.serial("customize doctor (#4288)", () => {
 		expect(ralplanCopy).toMatchObject({
 			status: "shadowed",
 			reason: "shadowed-by-precedence",
-			precedence: { shadowedBy: { provider: "bundled", scope: "native" } },
+			severity: "info",
+			precedence: { shadowedBy: { name: "ralplan", provider: "bundled", scope: "native" } },
 		});
+		expect(text).toContain("ralplan  [shadowed/info]");
+		expect(text).toContain("shadowed by ralplan from bundled/native");
 
 		const bundles = itemsByName(report, "plugin-bundle");
 		expect(bundles.get("fixture-bundle")).toMatchObject({ status: "quarantined", reason: "quarantined" });
@@ -449,6 +463,232 @@ describe.serial("customize doctor (#4288)", () => {
 		expect(JSON.stringify(report)).not.toContain("secret");
 	});
 
+	it("matches marketplace startup by namespaced name, provider, and normalized path", async () => {
+		const cwd = await makeTempProject();
+		const installPath = path.join(path.dirname(cwd), `gjc-doctor-cache-${path.basename(cwd)}`);
+		tempDirs.push(installPath);
+		const marketplaceSkillPath = await makeSkill(
+			path.join(installPath, "skills"),
+			"market-skill",
+			"Marketplace skill",
+		);
+		await writeJson(path.join(cwd, ".gjc", "plugins", "installed_plugins.json"), {
+			version: 2,
+			plugins: {
+				"demo-pack@demo-market": [{ scope: "project", installPath, version: "1.0.0" }],
+			},
+		});
+		await makeSkill(path.join(cwd, ".claude", "skills"), "demo-pack:market-skill", "Foreign exact-name candidate");
+		await makeSkill(path.join(cwd, ".codex", "skills"), "demo-pack:market-skill", "Codex exact-name candidate");
+		const settings = Settings.isolated({ "skills.enabled": true, disabledProviders: ["claude"] });
+		const startup = await loadSkills({
+			...settings.getGroup("skills"),
+			cwd,
+			disabledExtensions: settings.get("disabledExtensions"),
+		});
+		const report = await runCustomizeDoctor(cwd, settings);
+		const startupSkill = startup.skills.find(skill => skill.name === "demo-pack:market-skill");
+		const marketplaceItem = surface(report, "skill").items.find(
+			item => item.provider === "claude-plugins" && item.name === "demo-pack:market-skill",
+		);
+		const foreignItem = surface(report, "skill").items.find(
+			item => item.provider === "claude" && item.name === "demo-pack:market-skill",
+		);
+		const codexItem = surface(report, "skill").items.find(
+			item => item.provider === "codex" && item.name === "demo-pack:market-skill",
+		);
+		expect(startupSkill?._source?.provider).toBe("claude-plugins");
+		expect(startupSkill?.filePath).toBe(marketplaceSkillPath);
+		expect(marketplaceItem).toMatchObject({
+			provider: "claude-plugins",
+			path: marketplaceSkillPath,
+			status: "loaded",
+			reason: "loaded",
+			severity: "info",
+		});
+		expect(foreignItem).toMatchObject({
+			provider: "claude",
+			status: "ignored",
+			reason: "source-ignored",
+			severity: "info",
+		});
+		expect(foreignItem?.effectiveWinner).toMatchObject({
+			name: "demo-pack:market-skill",
+			provider: "claude-plugins",
+			scope: "project",
+			path: marketplaceSkillPath,
+		});
+		expect(foreignItem?.precedence.shadowedBy).toBeUndefined();
+		expect(codexItem).toMatchObject({
+			provider: "codex",
+			status: "ignored",
+			reason: "source-ignored",
+			severity: "info",
+		});
+		expect(codexItem?.effectiveWinner).toMatchObject({
+			name: "demo-pack:market-skill",
+			provider: "claude-plugins",
+			scope: "project",
+			path: marketplaceSkillPath,
+		});
+		expect(codexItem?.precedence.shadowedBy).toBeUndefined();
+		expect(report.schemaVersion).toBe(2);
+	});
+
+	it("uses runtime skill scope order for marketplace collisions and ignores foreign copies", async () => {
+		const cwd = await makeTempProject();
+		const previousAgentDir = getAgentDir();
+		const agentDir = path.join(cwd, "user-agent");
+		setAgentDir(agentDir);
+		try {
+			const installPath = path.join(path.dirname(cwd), `gjc-doctor-order-${path.basename(cwd)}`);
+			tempDirs.push(installPath);
+			const marketplaceSkillPath = await makeSkill(
+				path.join(installPath, "skills"),
+				"shared-skill",
+				"Marketplace project skill",
+			);
+			const userSkillPath = await makeSkill(
+				path.join(agentDir, "skills"),
+				"demo-pack:shared-skill",
+				"Native user skill",
+			);
+			await writeJson(path.join(cwd, ".gjc", "plugins", "installed_plugins.json"), {
+				version: 2,
+				plugins: {
+					"demo-pack@demo-market": [{ scope: "project", installPath, version: "1.0.0" }],
+				},
+			});
+			await makeSkill(path.join(cwd, ".claude", "skills"), "demo-pack:shared-skill", "Foreign skill");
+
+			const settings = Settings.isolated({ "skills.enabled": true });
+			const startup = await loadSkills({
+				...settings.getGroup("skills"),
+				cwd,
+				disabledExtensions: settings.get("disabledExtensions"),
+			});
+			const report = await runCustomizeDoctor(cwd, settings);
+			const sameName = surface(report, "skill").items.filter(item => item.name === "demo-pack:shared-skill");
+			const marketplaceItem = sameName.find(item => item.provider === "claude-plugins");
+			const userItem = sameName.find(item => item.provider === "native" && item.scope === "user");
+			const foreignItem = sameName.find(item => item.provider === "claude");
+			const startupSkill = startup.skills.find(skill => skill.name === "demo-pack:shared-skill");
+
+			expect(startupSkill?._source?.provider).toBe("claude-plugins");
+			expect(startupSkill?.filePath).toBe(marketplaceSkillPath);
+			expect(userItem?.path).toBe(userSkillPath);
+			expect(marketplaceItem).toMatchObject({
+				status: "loaded",
+				provider: "claude-plugins",
+				path: marketplaceSkillPath,
+			});
+			expect(userItem).toMatchObject({ status: "shadowed", provider: "native", scope: "user" });
+			expect(userItem?.precedence.shadowedBy).toMatchObject({
+				name: "demo-pack:shared-skill",
+				provider: "claude-plugins",
+				scope: "project",
+				path: marketplaceSkillPath,
+			});
+			expect(foreignItem).toMatchObject({ status: "ignored", reason: "source-ignored", provider: "claude" });
+			expect(foreignItem?.precedence.shadowedBy).toBeUndefined();
+			expect(foreignItem?.effectiveWinner).toMatchObject({ provider: "claude-plugins", path: marketplaceSkillPath });
+		} finally {
+			setAgentDir(previousAgentDir);
+		}
+	});
+
+	it("projects a plugin extension winner over an excluded project extension", async () => {
+		const cwd = await makeTempProject();
+		const previousAgentDir = getAgentDir();
+		const previousXdgDataHome = process.env.XDG_DATA_HOME;
+		const xdgDataHome = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-doctor-plugin-projection-"));
+		tempDirs.push(xdgDataHome);
+		const agentDir = path.join(xdgDataHome, "agent");
+		process.env.XDG_DATA_HOME = xdgDataHome;
+		setAgentDir(agentDir);
+		let releaseStartup: (() => Promise<void>) | undefined;
+		try {
+			const pluginsDir = getPluginsDir();
+			const pluginPath = path.join(pluginsDir, "node_modules", "doctor-plugin");
+			const pluginExtensionPath = path.join(pluginPath, "extensions", "same-name.ts");
+			const projectExtensionPath = path.join(cwd, ".gjc", "extensions", "same-name.ts");
+			await writeJson(path.join(pluginsDir, "package.json"), {
+				name: "gjc-plugins",
+				private: true,
+				dependencies: { "doctor-plugin": "1.0.0" },
+			});
+			await writeJson(path.join(pluginPath, "package.json"), {
+				name: "doctor-plugin",
+				version: "1.0.0",
+				gjc: { extensions: ["./extensions/same-name.ts"] },
+			});
+			await fs.mkdir(path.dirname(projectExtensionPath), { recursive: true });
+			await fs.mkdir(path.dirname(pluginExtensionPath), { recursive: true });
+			await Bun.write(projectExtensionPath, "export default function() {}\n");
+			await Bun.write(pluginExtensionPath, "export default function() {}\n");
+
+			const startup = await discoverAndLoadExtensions([], cwd, undefined, [], { agentDir });
+			releaseStartup = startup.release;
+			expect(startup.errors).toHaveLength(0);
+			expect(startup.extensions.map(extension => extension.path)).toContain(pluginExtensionPath);
+			expect(startup.extensions.map(extension => extension.path)).not.toContain(projectExtensionPath);
+
+			const report = await runCustomizeDoctor(cwd, Settings.isolated({}));
+			const projectItem = surface(report, "extension").items.find(item => item.path === projectExtensionPath);
+			expect(projectItem).toMatchObject({ status: "shadowed", reason: "shadowed-by-precedence" });
+			expect(projectItem?.precedence.shadowedBy).toMatchObject({
+				name: "same-name",
+				provider: "plugin",
+				scope: "user",
+				path: pluginExtensionPath,
+			});
+			expect(projectItem?.effectiveWinner).toMatchObject({
+				name: "same-name",
+				provider: "plugin",
+				scope: "user",
+				path: pluginExtensionPath,
+			});
+
+			const secondPluginExtensionPath = path.join(pluginPath, "another", "same-name.ts");
+			const globalConfiguredPath = projectExtensionPath;
+			await fs.mkdir(path.dirname(secondPluginExtensionPath), { recursive: true });
+			await Bun.write(secondPluginExtensionPath, "export default function() {}\n");
+			await writeJson(path.join(pluginPath, "package.json"), {
+				name: "doctor-plugin",
+				version: "1.0.0",
+				gjc: { extensions: ["./extensions/same-name.ts", "./another/same-name.ts"] },
+			});
+			await releaseStartup?.();
+			releaseStartup = undefined;
+			const ambiguousSettings = Settings.isolated({ extensions: [globalConfiguredPath] });
+			const ambiguousStartup = await discoverAndLoadExtensions([globalConfiguredPath], cwd, undefined, [], {
+				agentDir,
+				settings: ambiguousSettings,
+			});
+			releaseStartup = ambiguousStartup.release;
+			expect(ambiguousStartup.errors).toHaveLength(0);
+			expect(ambiguousStartup.extensions.map(extension => extension.path)).toContain(pluginExtensionPath);
+			expect(ambiguousStartup.extensions.map(extension => extension.path)).toContain(secondPluginExtensionPath);
+			expect(ambiguousStartup.extensions.map(extension => extension.path)).toContain(globalConfiguredPath);
+
+			const ambiguousReport = await runCustomizeDoctor(cwd, ambiguousSettings);
+			const ambiguousProjectItem = surface(ambiguousReport, "extension").items.find(
+				item => item.path === projectExtensionPath,
+			);
+			expect(ambiguousProjectItem?.status).toBe("stored-only");
+			expect(ambiguousProjectItem?.precedence.shadowedBy).toBeUndefined();
+			expect(ambiguousProjectItem?.effectiveWinner).toBeUndefined();
+			expect(ambiguousProjectItem?.detail).toContain("cannot establish whether it shares this name");
+			expect(ambiguousProjectItem?.detail).not.toContain("alongside another same-name module");
+			expect(ambiguousProjectItem?.detail).not.toContain("not selected by session startup");
+		} finally {
+			await releaseStartup?.();
+			if (previousXdgDataHome === undefined) delete process.env.XDG_DATA_HOME;
+			else process.env.XDG_DATA_HOME = previousXdgDataHome;
+			setAgentDir(previousAgentDir);
+		}
+	});
+
 	it("agrees with session-startup consumers (loadSkills, loadAllMCPConfigs)", async () => {
 		const cwd = await makeTempProject();
 		await makeSkill(path.join(cwd, ".gjc", "skills"), "fixture-loaded", "Loaded by startup");
@@ -462,9 +702,13 @@ describe.serial("customize doctor (#4288)", () => {
 		await makeSkill(path.join(cwd, ".claude", "skills"), "fixture-foreign", "Never loaded by startup");
 		await writeJson(path.join(cwd, ".gjc", "mcp.json"), {
 			mcpServers: {
-				"fixture-connectable": { command: "true" },
+				"fixture-connectable": { url: "https://example.invalid/mcp" },
 				"fixture-autoload-off": { command: "true", autoload: false },
+				"fixture-project-stdio": { command: "true" },
 			},
+		});
+		await writeJson(path.join(cwd, ".claude", "mcp.json"), {
+			mcpServers: { "fixture-autoload-off": { command: "foreign", enabled: true } },
 		});
 
 		const settings = Settings.isolated({});
@@ -504,21 +748,137 @@ describe.serial("customize doctor (#4288)", () => {
 		expect(bundled[0]).toMatchObject({ status: "loaded", reason: "loaded" });
 
 		// MCP startup projection agreement: connectable mirrors loadAllMCPConfigs.
-		const projection = await loadAllMCPConfigs(cwd);
+		const projectMcp = resolveNativeProjectMcpAutoload(settings, false);
+		const projection = await loadAllMCPConfigs(cwd, {
+			agentDir: getAgentDir(),
+			nativeOnly: true,
+			autoloadOnly: true,
+			settings,
+			confined: false,
+			...projectMcp,
+		});
+		omitUnapprovedProjectStdio(projection.configs, projection.sources, projectMcp.allowProjectStdio);
 		const mcps = itemsByName(report, "mcp");
 		const fixture = mcps.get("fixture-connectable");
 		expect(Object.keys(projection.configs)).toContain("fixture-connectable");
 		expect(fixture?.mcp?.connectable).toBe(true);
 		expect(fixture?.status).toBe("stored-only");
 		expect(fixture?.restartRequired).toBe(true);
+		expect(mcps.get("fixture-project-stdio")?.mcp?.connectable).toBe(false);
+		expect(mcps.get("fixture-autoload-off")?.mcp?.connectable).toBe(false);
+		const foreignAutoloadOff = surface(report, "mcp").items.find(
+			item => item.provider === "claude" && item.name === "fixture-autoload-off",
+		);
+		expect(foreignAutoloadOff?.mcp?.connectable).toBe(false);
+		expect(foreignAutoloadOff?.effectiveWinner).toBeUndefined();
 		expect(mcps.get("fixture-autoload-off")?.restartRequired).toBe(true);
 	});
-	it("disabled native provider does not shadow an enabled lower-priority source (bug A)", async () => {
+
+	it("does not promote a valid MCP duplicate after the selected owner is rejected", async () => {
 		const cwd = await makeTempProject();
-		// Same skill name from two providers: native (.gjc, priority 100) and
-		// agents (.agent, priority 70). When the native provider is disabled,
-		// the disabled native must never own the dedup key in the winner map,
-		// so the agents item is NOT incorrectly marked shadowed-by-precedence.
+		const previousAgentDir = getAgentDir();
+		const agentDir = path.join(cwd, "user-agent");
+		setAgentDir(agentDir);
+		try {
+			const name = "fixture-invalid-mcp-owner";
+			const projectConfigPath = path.join(cwd, ".gjc", "mcp.json");
+			const userConfigPath = path.join(agentDir, "mcp.json");
+			await writeJson(projectConfigPath, {
+				mcpServers: { [name]: { enabled: true } },
+			});
+			await writeJson(userConfigPath, {
+				mcpServers: { [name]: { command: "true", enabled: true } },
+			});
+			await writeJson(path.join(cwd, ".claude", "mcp.json"), {
+				mcpServers: { [name]: { command: "foreign-server", enabled: true } },
+			});
+
+			const startup = await loadAllMCPConfigs(cwd);
+			expect(startup.configs).not.toHaveProperty(name);
+
+			const report = await runCustomizeDoctor(cwd, Settings.isolated({}));
+			const namedItems = surface(report, "mcp").items.filter(item => item.name === name);
+			const rejectedOwner = namedItems.find(item => item.path === projectConfigPath);
+			const shadowedDuplicate = namedItems.find(item => item.path === userConfigPath);
+			const foreignItem = namedItems.find(item => item.provider === "claude");
+
+			expect(namedItems.filter(item => item.status === "rejected")).toHaveLength(1);
+			expect(rejectedOwner).toMatchObject({ status: "rejected", reason: "invalid-config", severity: "warning" });
+			expect(shadowedDuplicate).toMatchObject({
+				status: "shadowed",
+				reason: "shadowed-by-precedence",
+				severity: "info",
+			});
+			expect(shadowedDuplicate?.mcp).toBeUndefined();
+			expect(shadowedDuplicate?.precedence.shadowedBy).toBeUndefined();
+			expect(shadowedDuplicate?.effectiveWinner).toBeUndefined();
+			expect(shadowedDuplicate?.detail).not.toMatch(/effective item|takes precedence|wins to/i);
+			expect(foreignItem).toMatchObject({
+				provider: "claude",
+				status: "ignored",
+				reason: "source-ignored",
+				severity: "info",
+			});
+			expect(foreignItem?.mcp).toMatchObject({ connectable: false });
+			expect(foreignItem?.precedence.shadowedBy).toBeUndefined();
+			expect(foreignItem?.effectiveWinner).toBeUndefined();
+			expect(foreignItem?.detail).not.toMatch(/effective item|takes precedence|wins to/i);
+		} finally {
+			setAgentDir(previousAgentDir);
+		}
+	});
+
+	it("keeps foreign MCP candidates non-connectable beside a native owner", async () => {
+		const cwd = await makeTempProject();
+		const name = "fixture-native-foreign-mcp-collision";
+		await writeJson(path.join(cwd, ".gjc", "mcp.json"), {
+			mcpServers: { [name]: { command: "true", enabled: true } },
+		});
+		await writeJson(path.join(cwd, ".claude", "mcp.json"), {
+			mcpServers: { [name]: { command: "foreign", enabled: true } },
+		});
+
+		const report = await runCustomizeDoctor(cwd, Settings.isolated({}));
+		const sameName = surface(report, "mcp").items.filter(item => item.name === name);
+		const nativeItem = sameName.find(item => item.provider === "native");
+		const foreignItem = sameName.find(item => item.provider === "claude");
+		expect(nativeItem).toMatchObject({ status: "stored-only", mcp: { connectable: false } });
+		expect(foreignItem).toMatchObject({ status: "ignored", reason: "source-ignored", mcp: { connectable: false } });
+		expect(foreignItem?.effectiveWinner).toBeUndefined();
+		expect(foreignItem?.precedence.shadowedBy).toBeUndefined();
+	});
+
+	it("keeps a user autoload-off MCP non-connectable beside its foreign duplicate", async () => {
+		const cwd = await makeTempProject();
+		const previousAgentDir = getAgentDir();
+		const agentDir = path.join(cwd, "user-agent");
+		setAgentDir(agentDir);
+		try {
+			const name = "fixture-user-autoload-off";
+			await writeJson(path.join(agentDir, "mcp.json"), {
+				mcpServers: { [name]: { command: "true", autoload: false } },
+			});
+			await writeJson(path.join(cwd, ".claude", "mcp.json"), {
+				mcpServers: { [name]: { command: "foreign", enabled: true } },
+			});
+
+			const report = await runCustomizeDoctor(cwd, Settings.isolated({}));
+			const items = surface(report, "mcp").items.filter(item => item.name === name);
+			const userItem = items.find(item => item.provider === "native" && item.scope === "user");
+			const foreignItem = items.find(item => item.provider === "claude");
+			expect(userItem?.mcp?.connectable).toBe(false);
+			expect(userItem?.detail).toContain("autoload");
+			expect(foreignItem?.mcp?.connectable).toBe(false);
+			expect(foreignItem?.effectiveWinner).toBeUndefined();
+		} finally {
+			setAgentDir(previousAgentDir);
+		}
+	});
+
+	it("disabledProviders does not override skill startup precedence", async () => {
+		const cwd = await makeTempProject();
+		// Skills startup ignores disabledProviders: native remains the selected
+		// owner, while the direct foreign convention remains import-only.
 		await makeSkill(path.join(cwd, ".gjc", "skills"), "fixture-collision", "Native project skill");
 		await makeSkill(path.join(cwd, ".agent", "skills"), "fixture-collision", "Agent project skill");
 
@@ -527,25 +887,35 @@ describe.serial("customize doctor (#4288)", () => {
 			disabledProviders: ["native"],
 		});
 
+		const startup = await loadSkills({
+			...settings.getGroup("skills"),
+			cwd,
+			disabledExtensions: settings.get("disabledExtensions"),
+		});
+		const startupSkill = startup.skills.find(skill => skill.name === "fixture-collision");
 		const report = await runCustomizeDoctor(cwd, settings);
 		const items = surface(report, "skill").items.filter(i => i.name === "fixture-collision");
-
-		// The native item is listed/reported as disabled-provider.
 		const nativeItem = items.find(i => i.provider === "native");
-		expect(nativeItem).toMatchObject({
-			status: "disabled",
-			reason: "disabled-provider",
-		});
-
-		// The agents item must NOT be shadowed by the disabled native provider.
-		// Without the fix it would report "shadowed-by-precedence" with
-		// shadowedBy.provider === "native", which is incorrect: a disabled
-		// provider has no effective precedence. With the fix, the agents item
-		// reaches its natural classification (source-ignored) instead.
 		const agentItem = items.find(i => i.provider === "agents");
-		expect(agentItem?.status).not.toBe("shadowed");
-		expect(agentItem?.reason).not.toBe("shadowed-by-precedence");
-		expect(agentItem?.precedence?.shadowedBy).toBeUndefined();
+		expect(startupSkill?._source?.provider).toBe("native");
+		expect(nativeItem).toMatchObject({ status: "loaded", reason: "loaded", severity: "info" });
+		expect(agentItem).toMatchObject({ status: "ignored", reason: "source-ignored", severity: "info" });
+		expect(agentItem?.precedence.shadowedBy).toBeUndefined();
+
+		const bothDisabledReport = await runCustomizeDoctor(
+			cwd,
+			Settings.isolated({ "skills.enabled": true, disabledProviders: ["native", "agents"] }),
+		);
+		const bothDisabledItems = surface(bothDisabledReport, "skill").items.filter(i => i.name === "fixture-collision");
+		const stillLoadedNative = bothDisabledItems.find(i => i.provider === "native");
+		const stillIgnoredAgent = bothDisabledItems.find(i => i.provider === "agents");
+		expect(stillLoadedNative).toMatchObject({ status: "loaded", reason: "loaded", severity: "info" });
+		expect(stillIgnoredAgent).toMatchObject({
+			status: "ignored",
+			reason: "source-ignored",
+			severity: "info",
+		});
+		expect(stillIgnoredAgent?.precedence.shadowedBy).toBeUndefined();
 	});
 
 	it("uses the shared custom-root selector and reports roots skipped by the directory limit", async () => {
@@ -605,11 +975,16 @@ describe.serial("customize doctor (#4288)", () => {
 		expect(customItem).toMatchObject({
 			status: "shadowed",
 			reason: "shadowed-by-precedence",
+			severity: "info",
 		});
 		expect(customItem?.precedence?.shadowedBy).toMatchObject({
+			name: "fixture-custom-collision",
 			provider: "native",
 			scope: "project",
 		});
+		const text = renderCustomizeDoctorText(report);
+		expect(text).toContain("fixture-custom-collision  [shadowed/info]");
+		expect(text).toContain("shadowed by fixture-custom-collision from native/project");
 
 		// Startup agreement: loadSkills only keeps the native copy.
 		const startup = await loadSkills({

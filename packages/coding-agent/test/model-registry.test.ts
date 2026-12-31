@@ -7,6 +7,7 @@ import * as path from "node:path";
 import {
 	type Api,
 	type Context,
+	calculateCost,
 	Effort,
 	getBundledModels,
 	getSupportedEfforts,
@@ -4647,6 +4648,39 @@ describe("ModelRegistry", () => {
 			expect(sonnet?.cost.input).toBe(99);
 			// Other cost fields should be preserved from built-in
 			expect(sonnet?.cost.output).toBeGreaterThan(0);
+		});
+
+		test("cost override suppresses inherited long-context pricing tiers", () => {
+			writeRawModelsJson({
+				"custom-quicksilver": {
+					baseUrl: "https://api.quicksilverpro.io/v1",
+					apiKey: "TEST_KEY",
+					api: "openai-completions",
+					models: [{ id: "gpt-6.2-sol", name: "GPT-6.2 Sol", input: ["text", "image"] }],
+					modelOverrides: {
+						"gpt-6.2-sol": {
+							cost: { input: 3, output: 20, cacheRead: 0.5, cacheWrite: 6 },
+						},
+					},
+				},
+			});
+
+			const registry = new ModelRegistry(authStorage, modelsJsonPath);
+			const model = registry.find("custom-quicksilver", "gpt-6.2-sol");
+			expect(model?.cost).toEqual({ input: 3, output: 20, cacheRead: 0.5, cacheWrite: 6 });
+			expect(model?.longContextPricing).toBeUndefined();
+			expect(model?.longContextPricingTiers).toBeUndefined();
+
+			const totalAtInput = (input: number) =>
+				calculateCost(model!, {
+					input,
+					cacheRead: 0,
+					cacheWrite: 0,
+					output: 1000,
+					totalTokens: input + 1000,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				}).total;
+			expect(totalAtInput(300_000)).toBeCloseTo((300_000 * 3 + 1000 * 20) / 1_000_000, 9);
 		});
 
 		test("model override can add headers", () => {

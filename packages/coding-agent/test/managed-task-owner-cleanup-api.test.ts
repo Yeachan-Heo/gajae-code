@@ -268,10 +268,16 @@ async function withAuthority<T>(
 			return snapshots;
 		},
 		assertOwned: () => lock.assertOwned(),
+		assertRemovalFence: (fence, transcriptPath) => {
+			lock.assertOwned();
+			const refusal = fence.recheckRemoved(transcriptPath);
+			if (refusal) throw new Error(refusal);
+			lock.assertOwned();
+		},
 		bindTarget: transcriptPath => bindManagedGcSessionRetirementTarget(scope, transcriptPath),
 		readReceipt: async transcriptPath => {
 			lock.assertOwned();
-			const receipt = await readManagedGcSessionRetirementReceipt(scope, transcriptPath);
+			const receipt = await readManagedGcSessionRetirementReceipt(scope, transcriptPath, false);
 			lock.assertOwned();
 			return receipt;
 		},
@@ -335,6 +341,21 @@ describe("managed GC owner-cleanup API", () => {
 				sessionId: fixture.sessionId,
 				taskArtifactOwnerDeletionEvidence: fixture.evidence,
 			});
+		});
+	});
+
+	it("rejects a restored same-content transcript from mutating cleanup receipt reads", async () => {
+		const fixture = makeFixture();
+		await withAuthority(fixture, async authority => {
+			await prepareManagedGcOwnerTarget(authority, fixture.candidate);
+			const bytes = Buffer.from(await Bun.file(fixture.transcriptPath).bytes());
+			const replacement = path.join(fixture.root, "restored-transcript.jsonl");
+			await Bun.write(replacement, bytes, { mode: 0o600 });
+			fs.renameSync(replacement, fixture.transcriptPath);
+			await expect(authority.readReceipt(fixture.transcriptPath)).rejects.toThrow(
+				"task_artifact_owner_continuation_transcript_replaced",
+			);
+			expect(Buffer.from(await Bun.file(fixture.transcriptPath).bytes())).toEqual(bytes);
 		});
 	});
 

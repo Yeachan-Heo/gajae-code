@@ -32530,17 +32530,16 @@ export class SessionManager {
 					if (toError(cleanupError).message !== "cleanup_pending") cleanupErrors.push(toError(cleanupError));
 				}
 			}
-			if (!privateStagingPublished && privateStagingDir) {
-				const stagingSnapshot = privateStagingSnapshot ?? privateStagingOwnedRoot;
-				if (stagingSnapshot) {
-					const cleanupError = removeVerifiedForkStaging(privateStagingDir, stagingSnapshot);
-					if (cleanupError) cleanupErrors.push(new Error(cleanupError));
-				}
+			if (!privateStagingPublished && privateStagingDir && privateStagingOwnedRoot) {
+				const cleanupError = removeOwnedForkStaging(privateStagingDir, privateStagingOwnedRoot);
+				if (cleanupError) cleanupErrors.push(new Error(cleanupError));
 			}
 			if (cleanupErrors.length > 0) {
-				throw new Error(`Failed to clean up fork destination: ${cleanupErrors[0]!.message}`, {
-					cause: toError(error),
-				});
+				const original = toError(error);
+				throw new Error(
+					`Failed to clean up fork destination: ${cleanupErrors[0]!.message} (original error: ${original.message})`,
+					{ cause: original },
+				);
 			}
 			if (authorityFailure) return authorityFailure;
 			throw error;

@@ -6013,6 +6013,55 @@ describe("FileSessionStorage.deleteSessionVerified artifact-first", () => {
 		expect(await fsp.stat(transcriptPath).catch(() => null)).toBeNull();
 	});
 
+	it("custody proof: retains all uncertain detach paths even when the parent sync succeeds", async () => {
+		const transcriptPath = await createTranscript("detached-unknown-names");
+		const sibling = transcriptPath.slice(0, -6);
+		await fsp.mkdir(sibling, { mode: 0o700 });
+		await Bun.write(path.join(sibling, "payload"), "retained");
+		const authority = storage.captureVerifiedDeleteArtifactsSync(transcriptPath);
+		if (authority.kind !== "present") throw new Error("Expected captured artifact authority");
+		const detachedPath = path.join(tempDir, ".gjc-delete-uncertain-artifacts");
+		const retainedUnknownPath = path.join(tempDir, ".unknown");
+		const unlink = vi.spyOn(native, "exactUnlink").mockImplementationOnce(pathname => {
+			expect(pathname).toBe(sibling);
+			fs.renameSync(pathname, detachedPath);
+			fs.mkdirSync(pathname);
+			fs.mkdirSync(retainedUnknownPath);
+			return {
+				ok: false,
+				code: "cleanup_pending",
+				detachedPath,
+				retainedPlaceholderPath: pathname,
+				retainedUnknownPath,
+			};
+		});
+		try {
+			const result = await storage.deleteSessionVerified({
+				sessionsRoot: tempDir,
+				transcriptPath,
+				sessionId: "session-id",
+				cwd: tempDir,
+				transcriptIdentity: verifiedIdentity(transcriptPath),
+				expectedArtifactsIdentity: authority.identity,
+				expectedArtifactsTree: authority.tree,
+				plannedArtifactsPath: detachedPath,
+				plannedTranscriptPath: path.join(tempDir, ".gjc-delete-uncertain-transcript"),
+			});
+			expect(result).toMatchObject({
+				kind: "cleanup_pending",
+				phase: "artifacts",
+				detachedArtifactsPath: detachedPath,
+				retainedPlaceholderPath: sibling,
+				retainedUnknownPath,
+			});
+			expect(await Bun.file(path.join(detachedPath, "payload")).text()).toBe("retained");
+			for (const retained of [transcriptPath, sibling, retainedUnknownPath])
+				expect(fs.existsSync(retained)).toBe(true);
+		} finally {
+			unlink.mockRestore();
+		}
+	});
+
 	it("replays persisted artifact-tree authority after a detach-before-removal crash", async () => {
 		const transcriptPath = await createTranscript("crash-after-artifact-detach");
 		const artifactsDir = transcriptPath.slice(0, -6);

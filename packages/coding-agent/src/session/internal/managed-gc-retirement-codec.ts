@@ -27,7 +27,45 @@ export interface ManagedGcSessionRetirementTarget {
 	readonly taskArtifactOwnerLocator: TaskArtifactOwnerLocator;
 }
 
+export interface ManagedGcArtifactPlan {
+	readonly quarantineName: string;
+	readonly directory: {
+		dev: string;
+		ino: string;
+		nlink: string;
+		size: string;
+		mtimeNs: string;
+		ctimeNs: string;
+	} | null;
+}
+
+/**
+ * Reconcile a captured plan's Windows volume serial after same-volume continuity
+ * has been verified. Other identity fields stay strict, and a plan recorded for
+ * an unrelated device is left untouched so the fence still refuses it.
+ */
+export function rebindManagedGcArtifactPlanDevice(
+	plan: ManagedGcArtifactPlan | undefined,
+	oldDevice: bigint,
+	newDevice: bigint,
+	platform: NodeJS.Platform,
+): ManagedGcArtifactPlan | undefined {
+	if (!plan?.directory) return plan;
+	let persisted: bigint;
+	try {
+		persisted = canonicalPersistedDeviceId(BigInt(plan.directory.dev), platform);
+	} catch {
+		return plan;
+	}
+	if (persisted !== canonicalPersistedDeviceId(oldDevice, platform)) return plan;
+	const reboundDevice = canonicalPersistedDeviceId(newDevice, platform).toString();
+	if (plan.directory.dev === reboundDevice) return plan;
+	return { ...plan, directory: { ...plan.directory, dev: reboundDevice } };
+}
+
 export interface ManagedGcSessionRetirementReceipt extends ManagedGcSessionRetirementTarget {
+	/** Only new GC prepared records carry this. It never authorizes deletion of a detached tree. */
+	readonly artifactPlan?: ManagedGcArtifactPlan;
 	readonly state: ManagedGcSessionRetirementState;
 	readonly taskArtifactOwnerDeletionEvidence: TaskArtifactOwnerDeletionEvidence;
 	readonly artifactsRemoved?: true;
@@ -89,6 +127,39 @@ export function managedGcRetirementIdentityValue(value: unknown): SessionStorage
 		size: value.size,
 		mtimeNs: BigInt(value.mtimeNs),
 		sha256: value.sha256,
+	};
+}
+
+export const GC_ARTIFACT_QUARANTINE_NAME =
+	/^\.gjc-delete-gc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-artifacts$/u;
+
+function parseArtifactPlan(value: unknown): ManagedGcArtifactPlan {
+	if (
+		!isRecord(value) ||
+		Object.keys(value).length !== 2 ||
+		typeof value.quarantineName !== "string" ||
+		!GC_ARTIFACT_QUARANTINE_NAME.test(value.quarantineName)
+	)
+		throw new Error("managed_gc_artifact_plan_invalid");
+	const { quarantineName, directory } = value;
+	if (directory === null) return { quarantineName, directory };
+	if (!isRecord(directory) || Object.keys(directory).length !== 6) throw new Error("managed_gc_artifact_plan_invalid");
+	const decimal = (key: string, signed = false): string => {
+		const field = directory[key];
+		if (typeof field !== "string" || !(signed ? /^(?:0|-?[1-9]\d{0,19})$/u : /^(?:0|[1-9]\d{0,19})$/u).test(field))
+			throw new Error("managed_gc_artifact_plan_invalid");
+		return field;
+	};
+	return {
+		quarantineName,
+		directory: {
+			dev: decimal("dev"),
+			ino: decimal("ino"),
+			nlink: decimal("nlink"),
+			size: decimal("size"),
+			mtimeNs: decimal("mtimeNs", true),
+			ctimeNs: decimal("ctimeNs", true),
+		},
 	};
 }
 
@@ -179,6 +250,8 @@ export function parseManagedGcRetirementReceipt(
 		"transcriptIdentity",
 		"taskArtifactOwnerDeletionEvidence",
 	];
+	const planned = state === "prepared" && record.schemaVersion === 2;
+	if (planned) commonKeys.push("artifactPlan");
 	const outcomeValue = record.taskArtifactOwnerRetirementOutcome;
 	const outcomeKind = isRecord(outcomeValue) ? outcomeValue.kind : undefined;
 	const expectedKeys =
@@ -209,7 +282,7 @@ export function parseManagedGcRetirementReceipt(
 		!expectedKeys ||
 		Object.keys(record).length !== expectedKeys.length ||
 		!expectedKeys.every(key => key in record) ||
-		record.schemaVersion !== 1 ||
+		(!planned && record.schemaVersion !== 1) ||
 		record.scope !== scopeDigest ||
 		record.transcriptPath !== target.transcriptPath ||
 		record.sessionId !== target.sessionId ||
@@ -349,8 +422,15 @@ export function parseManagedGcRetirementReceipt(
 				throw new Error("task_artifact_owner_continuation_outcome_mismatch");
 		}
 	}
+	const artifactPlan = planned ? parseArtifactPlan(record.artifactPlan) : undefined;
+	const reboundArtifactPlan = planned
+		? reboundWindowsDev
+			? rebindManagedGcArtifactPlanDevice(artifactPlan, identity.dev, normalizedTargetIdentity.dev, platform)
+			: artifactPlan
+		: undefined;
 	return {
 		state: state as ManagedGcSessionRetirementState,
+		...(planned ? { artifactPlan: reboundArtifactPlan } : {}),
 		transcriptPath: target.transcriptPath,
 		sessionId: target.sessionId,
 		cwd: target.cwd,
