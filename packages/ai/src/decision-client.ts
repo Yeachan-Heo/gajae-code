@@ -1,9 +1,10 @@
 import type { EndpointConfiguration } from "@gajae-code/utils";
-import { appendUrlPath, resolveOpenAIProviderBaseUrl } from "./providers/openai-base-url";
+import { appendUrlPath, isOpenAIHostBaseUrl, resolveOpenAIProviderBaseUrl } from "./providers/openai-base-url";
+import { resolveOpenGatewayProviderBaseUrl } from "./providers/opengateway-base-url";
 import { getEnvApiKey } from "./stream";
 import type { FetchImpl } from "./types";
 
-export type DecisionBackend = "openai" | "typesafe";
+export type DecisionBackend = "openai" | "typesafe" | "opengateway";
 
 export type DecisionChoiceValue = string | boolean;
 
@@ -36,9 +37,22 @@ export interface DecisionScoreQuestion {
 
 export type DecisionQuestion = DecisionPredicateQuestion | DecisionChoiceQuestion | DecisionScoreQuestion;
 
+export type DecisionJsonPrimitive = string | number | boolean | null;
+
+export interface DecisionJsonObject {
+	readonly [key: string]: DecisionJsonValue;
+}
+
+export type DecisionJsonArray = readonly DecisionJsonValue[];
+
+export type DecisionJsonValue = DecisionJsonPrimitive | DecisionJsonObject | DecisionJsonArray;
+
+/** Evidence evaluated by every question. It leaves the machine when a request is sent. */
+export type DecisionEvidence = string | DecisionJsonObject | DecisionJsonArray;
+
 export interface DecisionRequest {
 	/** Evidence evaluated by every question. It leaves the machine when a request is sent. */
-	readonly evidence: string;
+	readonly evidence: DecisionEvidence;
 	readonly questions: readonly DecisionQuestion[];
 }
 
@@ -98,7 +112,8 @@ export type DecisionErrorCode =
 	| "invalid_probability"
 	| "missing_answer"
 	| "duplicate_answer"
-	| "unknown_answer";
+	| "unknown_answer"
+	| "model_mismatch";
 
 export interface DecisionError {
 	readonly code: DecisionErrorCode;
@@ -139,6 +154,14 @@ export interface DecisionClientOptions {
 	readonly fetch?: FetchImpl;
 	readonly timeoutMs?: number;
 	readonly maxResponseBytes?: number;
+	/**
+	 * Maximum questions sent in one request. Defaults to 400 for OpenAI's default
+	 * api.openai.com endpoint, 64 for OpenGateway and unknown custom OpenAI-compatible
+	 * endpoints, and no count limit for TypeSafe. Callers may lower it; for an unknown
+	 * custom endpoint they may set an asserted limit up to 400. Values above OpenAI's 400
+	 * or OpenGateway's 64 maximum, or invalid values, fail configuration.
+	 */
+	readonly maxQuestionsPerRequest?: number;
 	/** Applied to every outbound caller-supplied string before batching or serialization. */
 	readonly redact?: (text: string) => string;
 }
@@ -149,8 +172,11 @@ export interface DecisionCallOptions {
 
 export const OPENAI_DEFAULT_MODEL = "gpt-6-luna";
 export const TYPESAFE_DEFAULT_MODEL = "jev-latest";
+export const OPEN_GATEWAY_DEFAULT_MODEL = "sionic-ai/decider-4b";
 const TYPESAFE_DEFAULT_BASE_URL = "https://api.typesafe.ai";
 const OPENAI_MAX_QUESTIONS = 400;
+const OPEN_GATEWAY_MAX_QUESTIONS = 64;
+const UNKNOWN_ENDPOINT_MAX_QUESTIONS = 64;
 const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024;
 const MAX_TIMEOUT_MS = 600_000;
@@ -176,6 +202,7 @@ const ERROR_MESSAGES: Readonly<Record<DecisionErrorCode, string>> = {
 	missing_answer: "The decision backend omitted an answer.",
 	duplicate_answer: "The decision backend returned a duplicate answer.",
 	unknown_answer: "The decision backend returned an answer for an unknown question.",
+	model_mismatch: "The decision backend reported different models across batches.",
 };
 
 type DecisionFailure = { readonly ok: false; readonly error: DecisionError };
@@ -286,13 +313,19 @@ interface NormalizedQuestion {
 	readonly levels?: readonly { readonly label: string; readonly description?: string }[];
 }
 
+function isDecisionEvidenceShape(value: unknown): value is DecisionEvidence {
+	if (typeof value === "string") return true;
+	if (Array.isArray(value)) return true;
+	return isRecord(value);
+}
+
 function validateRequest(
 	request: DecisionRequest,
-): { ok: true; evidence: string; questions: NormalizedQuestion[] } | DecisionFailure {
+): { ok: true; evidence: DecisionEvidence; questions: NormalizedQuestion[] } | DecisionFailure {
 	const raw = request as unknown;
 	if (
 		!isRecord(raw) ||
-		typeof raw.evidence !== "string" ||
+		!isDecisionEvidenceShape(raw.evidence) ||
 		!Array.isArray(raw.questions) ||
 		raw.questions.length === 0
 	)
@@ -303,7 +336,7 @@ function validateRequest(
 		if (
 			!isRecord(entry) ||
 			typeof entry.name !== "string" ||
-			entry.name.length === 0 ||
+			entry.name.trim().length === 0 ||
 			typeof entry.instructions !== "string"
 		)
 			return failure("invalid_request");
@@ -371,9 +404,13 @@ type PreparedQuestion =
 	| (PreparedQuestionBase & { readonly type: "choice"; readonly choices: readonly PreparedChoice[] })
 	| (PreparedQuestionBase & { readonly type: "score"; readonly levels: readonly PreparedLevel[] });
 
+type PreparedEvidence =
+	| { readonly kind: "text"; readonly text: string }
+	| { readonly kind: "json"; readonly value: DecisionJsonValue };
+
 interface PreparedRequest {
 	readonly model: string;
-	readonly evidence: string;
+	readonly evidence: PreparedEvidence;
 	readonly questions: readonly PreparedQuestion[];
 }
 
@@ -390,6 +427,86 @@ function applyRedaction(
 	}
 }
 
+function redactJsonValue(
+	value: unknown,
+	redact: (text: string) => string,
+	ancestors: WeakSet<object>,
+): { ok: true; value: DecisionJsonValue } | DecisionFailure {
+	try {
+		if (value === null || typeof value === "boolean") return { ok: true, value };
+		if (typeof value === "number") {
+			if (!Number.isFinite(value)) return failure("invalid_request");
+			return { ok: true, value };
+		}
+		if (typeof value === "string") {
+			const redacted = applyRedaction(redact, value);
+			if (!redacted.ok) return redacted;
+			return { ok: true, value: redacted.value };
+		}
+		if (Array.isArray(value)) {
+			if (ancestors.has(value)) return failure("invalid_request");
+			ancestors.add(value);
+			try {
+				const result: DecisionJsonValue[] = [];
+				for (let index = 0; index < value.length; index++) {
+					if (!(index in value)) return failure("invalid_request");
+					const item = redactJsonValue(value[index], redact, ancestors);
+					if (!item.ok) return item;
+					result.push(item.value);
+				}
+				return { ok: true, value: result };
+			} finally {
+				ancestors.delete(value);
+			}
+		}
+		if (typeof value === "object") {
+			const prototype = Object.getPrototypeOf(value);
+			if (prototype !== Object.prototype && prototype !== null) return failure("invalid_request");
+			if (Object.getOwnPropertySymbols(value).length > 0) return failure("invalid_request");
+			if (ancestors.has(value)) return failure("invalid_request");
+			ancestors.add(value);
+			try {
+				const result = Object.create(null) as Record<string, DecisionJsonValue>;
+				const seenKeys = new Set<string>();
+				for (const key of Object.keys(value)) {
+					const redactedKey = applyRedaction(redact, key);
+					if (!redactedKey.ok) return redactedKey;
+					if (seenKeys.has(redactedKey.value)) return failure("redaction_failed");
+					seenKeys.add(redactedKey.value);
+					const child = redactJsonValue((value as Record<string, unknown>)[key], redact, ancestors);
+					if (!child.ok) return child;
+					result[redactedKey.value] = child.value;
+				}
+				return { ok: true, value: result };
+			} finally {
+				ancestors.delete(value);
+			}
+		}
+		return failure("invalid_request");
+	} catch {
+		return failure("invalid_request");
+	}
+}
+
+function prepareEvidence(
+	evidence: DecisionEvidence,
+	redact: (text: string) => string,
+	backend: DecisionBackend,
+): { ok: true; evidence: PreparedEvidence } | DecisionFailure {
+	if (typeof evidence === "string") {
+		const redacted = applyRedaction(redact, evidence);
+		if (!redacted.ok) return redacted;
+		return { ok: true, evidence: { kind: "text", text: redacted.value } };
+	}
+	if (evidence === null || typeof evidence !== "object") return failure("invalid_request");
+	const redacted = redactJsonValue(evidence, redact, new WeakSet());
+	if (!redacted.ok) return redacted;
+	if (backend === "openai" && Array.isArray(redacted.value) && redacted.value.some(item => !isRecord(item))) {
+		return failure("invalid_request");
+	}
+	return { ok: true, evidence: { kind: "json", value: redacted.value } };
+}
+
 function prepareRequest(
 	request: DecisionRequest,
 	config: ResolvedClientConfig,
@@ -397,7 +514,7 @@ function prepareRequest(
 	const validated = validateRequest(request);
 	if (!validated.ok) return validated;
 	for (const question of validated.questions) {
-		if (config.backend === "typesafe" && question.type === "choice") {
+		if ((config.backend === "typesafe" || config.backend === "opengateway") && question.type === "choice") {
 			if (question.choices?.some(choice => typeof choice.value === "boolean"))
 				return failure("unsupported_question");
 		}
@@ -405,14 +522,14 @@ function prepareRequest(
 	const model = applyRedaction(config.redact, config.model);
 	if (!model.ok) return model;
 	if (model.value.trim().length === 0) return failure("redaction_failed");
-	const evidence = applyRedaction(config.redact, validated.evidence);
-	if (!evidence.ok) return evidence;
+	const preparedEvidence = prepareEvidence(validated.evidence, config.redact, config.backend);
+	if (!preparedEvidence.ok) return preparedEvidence;
 	const names = new Set<string>();
 	const questions: PreparedQuestion[] = [];
 	for (const question of validated.questions) {
 		const name = applyRedaction(config.redact, question.name);
 		if (!name.ok) return name;
-		if (name.value.length === 0 || names.has(name.value)) return failure("redaction_failed");
+		if (name.value.trim().length === 0 || names.has(name.value)) return failure("redaction_failed");
 		names.add(name.value);
 		const instructions = applyRedaction(config.redact, question.instructions);
 		if (!instructions.ok) return instructions;
@@ -467,17 +584,18 @@ function prepareRequest(
 		}
 		questions.push({ ...base, type: "score", levels });
 	}
-	return { ok: true, request: { model: model.value, evidence: evidence.value, questions } };
+	return { ok: true, request: { model: model.value, evidence: preparedEvidence.evidence, questions } };
 }
 
 interface ResolvedClientConfig {
 	readonly backend: DecisionBackend;
-	readonly provider: "openai" | "typesafe";
+	readonly provider: DecisionBackend;
 	readonly model: string;
 	readonly baseUrl: string;
 	readonly endpointUrl: string;
 	readonly timeoutMs: number;
 	readonly maxResponseBytes: number;
+	readonly maxQuestionsPerRequest: number | undefined;
 	readonly fetchFn: FetchImpl;
 	readonly authStorage?: DecisionCredentialStore;
 	readonly credentialSessionId?: string;
@@ -492,9 +610,15 @@ function resolveClientConfig(
 	const raw = options as unknown;
 	if (!isRecord(raw)) return failure("invalid_configuration");
 	const backend = raw.backend;
-	if (backend !== "openai" && backend !== "typesafe") return failure("invalid_configuration");
-	const provider = backend === "openai" ? "openai" : "typesafe";
-	const defaultModel = backend === "openai" ? OPENAI_DEFAULT_MODEL : TYPESAFE_DEFAULT_MODEL;
+	if (backend !== "openai" && backend !== "typesafe" && backend !== "opengateway")
+		return failure("invalid_configuration");
+	const provider = backend;
+	const defaultModel =
+		backend === "openai"
+			? OPENAI_DEFAULT_MODEL
+			: backend === "typesafe"
+				? TYPESAFE_DEFAULT_MODEL
+				: OPEN_GATEWAY_DEFAULT_MODEL;
 	let model = defaultModel;
 	if (raw.model !== undefined) {
 		if (typeof raw.model !== "string" || raw.model.trim().length === 0) return failure("invalid_configuration");
@@ -533,6 +657,9 @@ function resolveClientConfig(
 		if (backend === "openai") {
 			baseUrl = resolveOpenAIProviderBaseUrl(raw.baseUrl as string | undefined, "api_key", endpointConfiguration);
 			endpointUrl = appendUrlPath(baseUrl, "decisions");
+		} else if (backend === "opengateway") {
+			baseUrl = resolveOpenGatewayProviderBaseUrl(raw.baseUrl as string | undefined, endpointConfiguration);
+			endpointUrl = appendUrlPath(baseUrl, "decisions");
 		} else {
 			const explicit = typeof raw.baseUrl === "string" ? raw.baseUrl.trim() : "";
 			baseUrl = explicit.length > 0 ? explicit : TYPESAFE_DEFAULT_BASE_URL;
@@ -548,6 +675,23 @@ function resolveClientConfig(
 	} catch {
 		return failure("invalid_configuration");
 	}
+	const knownOpenAIEndpoint = backend === "openai" && isOpenAIHostBaseUrl(baseUrl);
+	let maxQuestionsPerRequest: number | undefined =
+		backend === "typesafe"
+			? undefined
+			: backend === "opengateway"
+				? OPEN_GATEWAY_MAX_QUESTIONS
+				: knownOpenAIEndpoint
+					? OPENAI_MAX_QUESTIONS
+					: UNKNOWN_ENDPOINT_MAX_QUESTIONS;
+	if (raw.maxQuestionsPerRequest !== undefined) {
+		if (!isNonNegativeInteger(raw.maxQuestionsPerRequest) || raw.maxQuestionsPerRequest < 1)
+			return failure("invalid_configuration");
+		const requested = raw.maxQuestionsPerRequest;
+		if (backend === "openai" && requested > OPENAI_MAX_QUESTIONS) return failure("invalid_configuration");
+		if (backend === "opengateway" && requested > OPEN_GATEWAY_MAX_QUESTIONS) return failure("invalid_configuration");
+		maxQuestionsPerRequest = requested;
+	}
 	return {
 		ok: true,
 		config: {
@@ -558,6 +702,7 @@ function resolveClientConfig(
 			endpointUrl,
 			timeoutMs,
 			maxResponseBytes,
+			maxQuestionsPerRequest,
 			fetchFn: fetchFn as FetchImpl,
 			authStorage: raw.authStorage as DecisionCredentialStore | undefined,
 			credentialSessionId: raw.credentialSessionId as string | undefined,
@@ -614,10 +759,11 @@ function splitQuestions(
 	config: ResolvedClientConfig,
 	questions: readonly PreparedQuestion[],
 ): readonly (readonly PreparedQuestion[])[] {
-	if (config.backend !== "openai") return [questions];
+	const limit = config.maxQuestionsPerRequest;
+	if (limit === undefined || questions.length <= limit) return [questions];
 	const batches: PreparedQuestion[][] = [];
-	for (let index = 0; index < questions.length; index += OPENAI_MAX_QUESTIONS) {
-		batches.push(questions.slice(index, index + OPENAI_MAX_QUESTIONS));
+	for (let index = 0; index < questions.length; index += limit) {
+		batches.push(questions.slice(index, index + limit));
 	}
 	return batches;
 }
@@ -648,7 +794,14 @@ function buildOpenAIQuestion(question: PreparedQuestion): Record<string, unknown
 	};
 }
 
-function buildTypeSafeQuestion(question: PreparedQuestion): Record<string, unknown> {
+function openGatewayScoreCriterion(level: { readonly label: string; readonly description?: string }): string {
+	return level.description === undefined ? level.label : `${level.label}: ${level.description}`;
+}
+
+function buildSystemOneQuestion(
+	question: PreparedQuestion,
+	backend: "typesafe" | "opengateway",
+): Record<string, unknown> {
 	if (question.type === "predicate") {
 		return { type: "noul", instructions: question.instructions };
 	}
@@ -663,7 +816,11 @@ function buildTypeSafeQuestion(question: PreparedQuestion): Record<string, unkno
 		type: "score",
 		instructions: question.instructions,
 		criteria: question.levels.map(level =>
-			level.description === undefined ? level.label : { label: level.label, description: level.description },
+			backend === "opengateway"
+				? openGatewayScoreCriterion(level)
+				: level.description === undefined
+					? level.label
+					: { label: level.label, description: level.description },
 		),
 	};
 }
@@ -674,11 +831,16 @@ function buildBatchBody(
 	batch: readonly PreparedQuestion[],
 ): Record<string, unknown> {
 	if (config.backend === "openai") {
-		return { model: prepared.model, input: prepared.evidence, questions: batch.map(buildOpenAIQuestion) };
+		const input =
+			prepared.evidence.kind === "text"
+				? prepared.evidence.text
+				: [{ role: "user", content: [{ type: "input_json", data: prepared.evidence.value }] }];
+		return { model: prepared.model, input, questions: batch.map(buildOpenAIQuestion) };
 	}
 	const questions = Object.create(null) as Record<string, unknown>;
-	for (const question of batch) questions[question.redactedName] = buildTypeSafeQuestion(question);
-	return { model: prepared.model, state: prepared.evidence, questions };
+	for (const question of batch) questions[question.redactedName] = buildSystemOneQuestion(question, config.backend);
+	const state = prepared.evidence.kind === "text" ? prepared.evidence.text : prepared.evidence.value;
+	return { model: prepared.model, state, questions };
 }
 
 function cancelReader(reader: { cancel(): Promise<void> }): void {
@@ -915,6 +1077,21 @@ function parseOpenAIUsage(value: unknown): { ok: true; usage: DecisionUsage } | 
 	return { ok: true, usage };
 }
 
+function parseOpenGatewayUsage(value: unknown): { ok: true; usage: DecisionUsage } | DecisionFailure {
+	const basics = parseBasicUsage(value);
+	if (!basics.ok) return basics;
+	const record = value as Record<string, unknown>;
+	if (!isNonNegativeInteger(record.total_tokens)) return failure("invalid_response");
+	return {
+		ok: true,
+		usage: {
+			inputTokens: basics.inputTokens,
+			outputTokens: basics.outputTokens,
+			totalTokens: record.total_tokens,
+		},
+	};
+}
+
 function parseTypeSafeUsage(value: unknown): { ok: true; usage: DecisionUsage } | DecisionFailure {
 	const basics = parseBasicUsage(value);
 	if (!basics.ok) return basics;
@@ -1019,13 +1196,17 @@ function validateScoreAnswer(
 			const key = String(index);
 			const level = levels[index]!;
 			const legendValue = raw.legend[key];
-			if (level.description === undefined) {
-				if (typeof legendValue !== "string" || legendValue !== level.label) return failure("invalid_response");
-			} else if (
-				!isRecord(legendValue) ||
-				legendValue.label !== level.label ||
-				legendValue.description !== level.description
-			) {
+			if (backend === "typesafe") {
+				if (level.description === undefined) {
+					if (typeof legendValue !== "string" || legendValue !== level.label) return failure("invalid_response");
+				} else if (
+					!isRecord(legendValue) ||
+					legendValue.label !== level.label ||
+					legendValue.description !== level.description
+				) {
+					return failure("invalid_response");
+				}
+			} else if (typeof legendValue !== "string" || legendValue !== openGatewayScoreCriterion(level)) {
 				return failure("invalid_response");
 			}
 			const value = rawProbabilities[key];
@@ -1092,9 +1273,10 @@ function validateOpenAIAnswers(
 	return { ok: true, answers };
 }
 
-function validateTypeSafeAnswers(
+function validateSystemOneAnswers(
 	rawAnswers: unknown,
 	batch: readonly PreparedQuestion[],
+	backend: "typesafe" | "opengateway",
 ): { ok: true; answers: DecisionAnswer[] } | DecisionFailure {
 	if (!isRecord(rawAnswers)) return failure("invalid_response");
 	const expected = new Set(batch.map(question => question.redactedName));
@@ -1110,7 +1292,7 @@ function validateTypeSafeAnswers(
 		if (!isRecord(raw)) return failure("invalid_response");
 		const expectedType = question.type === "predicate" ? "noul" : question.type;
 		if (raw.type !== expectedType) return failure("invalid_response");
-		const answer = validateAnswerForQuestion(question, raw, "typesafe");
+		const answer = validateAnswerForQuestion(question, raw, backend);
 		if ("ok" in answer) return answer;
 		answers.push(answer);
 	}
@@ -1129,11 +1311,15 @@ function validateBatchResponse(
 	const answersResult =
 		config.backend === "openai"
 			? validateOpenAIAnswers(envelope.answers, batch)
-			: validateTypeSafeAnswers(envelope.answers, batch);
+			: validateSystemOneAnswers(envelope.answers, batch, config.backend);
 	if (!answersResult.ok) return answersResult;
 	if (typeof envelope.model !== "string") return failure("invalid_response");
 	const usageResult =
-		config.backend === "openai" ? parseOpenAIUsage(envelope.usage) : parseTypeSafeUsage(envelope.usage);
+		config.backend === "openai"
+			? parseOpenAIUsage(envelope.usage)
+			: config.backend === "opengateway"
+				? parseOpenGatewayUsage(envelope.usage)
+				: parseTypeSafeUsage(envelope.usage);
 	if (!usageResult.ok) return usageResult;
 	return { ok: true, answers: answersResult.answers, usage: usageResult.usage, model: envelope.model };
 }
@@ -1190,9 +1376,10 @@ export class DecisionClient {
 				if (!posted.ok) return posted;
 				const validated = validateBatchResponse(config, posted.text, batch);
 				if (!validated.ok) return validated;
+				if (model === undefined) model = validated.model;
+				else if (model !== validated.model) return failure("model_mismatch");
 				answers.push(...validated.answers);
 				usage = addUsage(usage, validated.usage);
-				model ??= validated.model;
 			}
 			if (model === undefined) return failure("invalid_response");
 			const result: DecisionSuccess = { ok: true, answers, usage, model };
