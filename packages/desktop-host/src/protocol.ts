@@ -324,9 +324,9 @@ export interface DesktopSessionHolder {
  * Who writes a conversation, whichever surface created it. `connected`: the app holds it, or claims
  * it when it is used. `held`: another gjc process holds its claim, so the app shows it read-only;
  * while it is the selected conversation the Host checks again every few seconds and on window focus.
- * `released`: the user released it (`session.release`), or its holder let go while the app showed
- * it; nobody holds it, it is shown read-only, and Continue here (`session.continue`) or a select
- * takes it. A release lasts for this run of the app only.
+ * `released`: shown read-only. An explicit `session.release` persists across app restarts until
+ * the user reconnects with `session.continue`; selecting the row does not reclaim it. When another
+ * holder lets go, the release is process-local and selection can reconnect automatically.
  */
 export interface DesktopSessionConnection {
 	/**
