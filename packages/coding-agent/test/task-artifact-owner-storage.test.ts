@@ -415,6 +415,44 @@ describe("verified storage consumes task artifact owners", () => {
 		}
 	});
 
+	it("recovers a crash-left pinned-lock repair quarantine alias during protocol inspection", async () => {
+		const fixture = await makeFixture();
+		const target = bindManagedGcSessionRetirementTarget(fixture.scope, fixture.transcriptPath);
+		await publishManagedGcSessionRetirementReceipt(fixture.scope, {
+			...target,
+			state: "prepared",
+			taskArtifactOwnerDeletionEvidence: fixture.evidence,
+		});
+		const inspect = managedGcProtocolScopeInspectorForScope(fixture.scope);
+		const locksPath = path.join(fixture.scope.directoryPath, ".gjc-managed-session-internal", "locks");
+		const lock = await acquireManagedLock(
+			locksPath,
+			`gc-retirement-${crypto
+				.createHash("sha256")
+				.update("managed-gc-retirement-scope-lock-v1", "utf8")
+				.digest("hex")}`,
+			fixture.context.rootAuthority,
+		);
+		const stagingPath = path.join(locksPath, ".gjc-pinned-lock-stage-4d-0-feed");
+		const quarantinePath = path.join(
+			locksPath,
+			`.gjc-remnant-reap-${Buffer.from(path.basename(lock.path)).toString("hex")}-${crypto.randomUUID()}`,
+		);
+		try {
+			fs.linkSync(lock.path, stagingPath);
+			fs.renameSync(stagingPath, quarantinePath);
+			expect(fs.lstatSync(lock.path, { bigint: true }).nlink).toBe(2n);
+			const [snapshot] = await inspect([protocolInputFor(fixture.scope)]);
+			expect(snapshot?.directories.find(directory => directory.role === "locks")?.files.length).toBeGreaterThan(0);
+			expect(fs.existsSync(quarantinePath)).toBe(false);
+			expect(fs.lstatSync(lock.path, { bigint: true }).nlink).toBe(1n);
+		} finally {
+			if (fs.existsSync(quarantinePath)) fs.unlinkSync(quarantinePath);
+			if (fs.existsSync(stagingPath)) fs.unlinkSync(stagingPath);
+			await lock.release();
+		}
+	});
+
 	it("reclaims a released pinned lock with a crash-left staging hardlink", async () => {
 		const fixture = await makeFixture();
 		const locksPath = path.join(fixture.scope.directoryPath, ".gjc-managed-session-internal", "locks");

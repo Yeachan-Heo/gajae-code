@@ -5248,10 +5248,12 @@ function managedGcProtocolScopeInspectorWithOperation(
 				managedGcReserveInventoryWork(operation, 2);
 				const directories: ManagedGcProtocolDirectorySnapshot[] = [];
 				const receiptHistories = new Map<string, MutableManagedGcReceiptHistory>();
-				repairPinnedLockStagingHardLinksSync(
+				const repaired = repairPinnedLockStagingHardLinksSync(
 					path.join(candidateScope.directoryPath, MANAGED_INTERNAL_DIRECTORY, MANAGED_LOCKS_DIRECTORY),
 					isManagedGcLockRoleName,
+					amount => managedGcReserveInventoryWork(operation, amount),
 				);
+				if (repaired.failures > 0) throw new Error("managed_gc_protocol_lock_repair_failed");
 				for (const role of MANAGED_GC_PROTOCOL_ROLES) {
 					const directory = managedGcProtocolDirectorySnapshot(candidateScope, store, role, operation);
 					managedGcReserveInventoryWork(operation, directory.names.length);

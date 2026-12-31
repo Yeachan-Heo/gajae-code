@@ -3609,6 +3609,12 @@ pub(crate) mod platform {
 
 	#[cfg(test)]
 	thread_local! {
+		static RENAME_NO_REPLACE_UNAVAILABLE_INJECT: std::cell::Cell<u32> =
+			const { std::cell::Cell::new(0) };
+	}
+
+	#[cfg(test)]
+	thread_local! {
 		static ROOT_PARENT_FSYNC_FAIL_ON_CALL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 	}
 	#[cfg(test)]
@@ -3673,6 +3679,28 @@ pub(crate) mod platform {
 	#[cfg(test)]
 	pub(super) fn inject_rename_no_replace_eintr(count: u32) {
 		RENAME_NO_REPLACE_EINTR_INJECT.with(|remaining| remaining.set(count));
+	}
+
+	#[cfg(test)]
+	pub(super) fn inject_rename_no_replace_unavailable(count: u32) {
+		RENAME_NO_REPLACE_UNAVAILABLE_INJECT.with(|remaining| remaining.set(count));
+	}
+
+	#[cfg(test)]
+	fn take_injected_rename_no_replace_unavailable() -> bool {
+		RENAME_NO_REPLACE_UNAVAILABLE_INJECT.with(|remaining| {
+			let current = remaining.get();
+			if current == 0 {
+				return false;
+			}
+			remaining.set(current - 1);
+			true
+		})
+	}
+
+	#[cfg(not(test))]
+	const fn take_injected_rename_no_replace_unavailable() -> bool {
+		false
 	}
 
 	#[cfg(test)]
@@ -6376,6 +6404,9 @@ pub(crate) mod platform {
 		// times so a stray signal during a large migration cannot surface as a
 		// spurious, unretried failure. Any other errno is returned immediately.
 		for _ in 0..EINTR_RETRY_LIMIT {
+			if take_injected_rename_no_replace_unavailable() {
+				return Err("invalid_request");
+			}
 			if take_injected_rename_no_replace_eintr() {
 				continue;
 			}
@@ -6527,6 +6558,9 @@ pub(crate) mod platform {
 		// times so a stray signal during a large migration cannot surface as a
 		// spurious, unretried failure. Any other errno is returned immediately.
 		for _ in 0..EINTR_RETRY_LIMIT {
+			if take_injected_rename_no_replace_unavailable() {
+				return Err("invalid_request");
+			}
 			if take_injected_rename_no_replace_eintr() {
 				continue;
 			}
@@ -7193,6 +7227,29 @@ pub(crate) mod platform {
 		if let Err(code) =
 			rename_checked_no_replace(parent_fd, parent_fd, &name, &quarantine, Some(&verified))
 		{
+			if matches!(code, "atomic_unavailable" | "invalid_request")
+				&& identity.allow_hard_link
+				&& identity.require_hard_link
+			{
+				match exact_regular_matches(parent_fd, &name, identity) {
+					Ok(true) => {
+						// SAFETY: parent_fd is live and name is a verified regular
+						// hard-link alias component; removing one live alias restores
+						// the preserved published link.
+						if unsafe { libc::unlinkat(parent_fd, name.as_ptr(), 0) } == 0 {
+							return close_parent(NativeExactUnlinkResult::success());
+						}
+						let error = std::io::Error::last_os_error();
+						return close_parent(NativeExactUnlinkResult::failure(security_code(&error)));
+					},
+					Ok(false) => {
+						return close_parent(NativeExactUnlinkResult::failure("identity_mismatch"));
+					},
+					Err(failure) => {
+						return close_parent(NativeExactUnlinkResult::failure(failure));
+					},
+				}
+			}
 			return close_parent(NativeExactUnlinkResult::failure(code));
 		}
 		let detached_path = path
@@ -25163,7 +25220,7 @@ mod pinned_lock_file_tests {
 		},
 	};
 
-	use super::platform;
+	use super::{ExactFileIdentity, platform, sha256};
 
 	static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(0);
 
@@ -25374,6 +25431,47 @@ mod pinned_lock_file_tests {
 		assert_eq!(metadata.len(), 4096);
 		assert_eq!(created, format!("{}:{}", metadata.dev(), metadata.ino()));
 		assert_eq!(fs::read(&path).expect("read maximum lock"), maximum);
+	}
+
+	#[test]
+	fn hardlink_surplus_alias_repair_falls_back_without_no_replace_rename() {
+		let root = TempDir::new();
+		let staging = root.0.join("staging.lock");
+		let published = root.0.join("live.lock");
+		let record = b"{\"attempt\":1}\n";
+		fs::write(&staging, record).expect("seed staging lock record");
+		fs::set_permissions(&staging, fs::Permissions::from_mode(0o600))
+			.expect("set staging lock mode");
+		fs::hard_link(&staging, &published).expect("link published lock alias");
+		let metadata = fs::metadata(&staging).expect("stat staging lock");
+		let (parent_dev, parent_ino) = parent_identity(&root.0);
+		let identity = ExactFileIdentity {
+			dev:               metadata.dev(),
+			ino:               metadata.ino(),
+			nlink:             Some(metadata.nlink()),
+			parent_dev:        Some(parent_dev),
+			parent_ino:        Some(parent_ino),
+			size:              metadata.size(),
+			mtime_ns:          metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000,
+			ctime_ns:          None,
+			directory:         false,
+			detach_only:       false,
+			quarantine_name:   Some(".ignored-quarantine".to_owned()),
+			sha256:            Some(sha256(record)),
+			allow_hard_link:   true,
+			require_hard_link: true,
+		};
+		platform::inject_rename_no_replace_unavailable(1);
+		let result = platform::exact_unlink_direct(&staging, &identity);
+		assert!(result.ok, "direct hardlink alias cleanup: {:?}", result.code);
+		assert!(!staging.exists());
+		assert_eq!(fs::read(&published).expect("read preserved lock"), record);
+		assert_eq!(
+			fs::metadata(&published)
+				.expect("stat preserved lock")
+				.nlink(),
+			1
+		);
 	}
 }
 

@@ -1285,87 +1285,164 @@ function readBoundedReaperFileSync(
 	}
 }
 
+export interface PinnedLockStagingRepairResult {
+	readonly repaired: number;
+	readonly failures: number;
+}
+
+function remnantReapLockRoleName(name: string, isLockRoleName: (name: string) => boolean): string | undefined {
+	const destination = remnantReapDestination(name);
+	return destination && isLockRoleName(destination) ? destination : undefined;
+}
+
 /**
  * A filesystem without atomic no-replace rename can publish a pinned lock by
  * hard-linking its private staging inode at the `.lock` name. A crash before
  * the staging name is unlinked leaves two aliases (nlink 2). Reap only the
- * surplus staging name after proving exactly one valid lock role aliases the
- * same inode and the record is a complete managed lock record.
+ * surplus staging name (or the quarantine alias left by an interrupted earlier
+ * repair) after proving exactly one valid lock role aliases the same inode and
+ * the record is a complete managed lock record. Repair quarantines encode the
+ * published lock role name so any crash between native detach and unlink stays
+ * recoverable by the next repair pass.
  */
 export function repairPinnedLockStagingHardLinksSync(
 	directory: string,
 	isLockRoleName: (name: string) => boolean,
-): number {
-	let names: string[];
+	reserve?: (amount: number) => void,
+): PinnedLockStagingRepairResult {
+	let handle: fs.Dir;
 	try {
-		names = fs.readdirSync(directory);
+		handle = fs.opendirSync(directory);
 	} catch (error) {
-		if (isEnoent(error)) return 0;
+		if (isEnoent(error)) return { repaired: 0, failures: 0 };
 		throw error;
 	}
-	if (!names.some(isPinnedLockStagingName)) return 0;
-	let repaired = 0;
-	let parentIdentity: ReaperParentIdentity | undefined;
-	for (const name of names) {
-		if (!isPinnedLockStagingName(name)) continue;
-		const stagingPath = path.join(directory, name);
-		let staging: fs.BigIntStats;
+	const stagingNames: string[] = [];
+	const quarantineCandidates: { readonly name: string; readonly destination: string }[] = [];
+	const lockRoleNames: string[] = [];
+	try {
+		for (;;) {
+			const entry = handle.readSync();
+			if (!entry) break;
+			reserve?.(1);
+			const name = entry.name;
+			if (isPinnedLockStagingName(name)) {
+				stagingNames.push(name);
+			} else if (isLockRoleName(name)) {
+				lockRoleNames.push(name);
+			} else {
+				const destination = remnantReapLockRoleName(name, isLockRoleName);
+				if (destination) quarantineCandidates.push({ name, destination });
+			}
+		}
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+	} finally {
+		handle.closeSync();
+	}
+	if (stagingNames.length === 0 && quarantineCandidates.length === 0) return { repaired: 0, failures: 0 };
+
+	type RepairCandidate = {
+		readonly pathname: string;
+		readonly stat: fs.BigIntStats;
+		readonly destination?: string;
+	};
+	const candidates: RepairCandidate[] = [];
+	const observeCandidate = (name: string, destination?: string): void => {
+		reserve?.(1);
+		const pathname = path.join(directory, name);
+		let stat: fs.BigIntStats;
 		try {
-			staging = fs.lstatSync(stagingPath, { bigint: true });
+			stat = fs.lstatSync(pathname, { bigint: true });
+		} catch (error) {
+			if (isEnoent(error)) return;
+			throw error;
+		}
+		if (!isRegularReaperFile(stat) || stat.nlink !== 2n || stat.size > 4096n) return;
+		candidates.push({ pathname, stat, ...(destination ? { destination } : {}) });
+	};
+	for (const name of stagingNames) observeCandidate(name);
+	for (const candidate of quarantineCandidates) observeCandidate(candidate.name, candidate.destination);
+	if (candidates.length === 0) return { repaired: 0, failures: 0 };
+
+	const lockAliases = new Map<string, { matches: number; name?: string; pathname?: string }>();
+	for (const name of lockRoleNames) {
+		reserve?.(1);
+		const pathname = path.join(directory, name);
+		let named: fs.BigIntStats;
+		try {
+			named = fs.lstatSync(pathname, { bigint: true });
 		} catch (error) {
 			if (isEnoent(error)) continue;
 			throw error;
 		}
-		if (!isRegularReaperFile(staging) || staging.nlink !== 2n || staging.size > 4096n) continue;
-		let match: { readonly name: string; readonly pathname: string } | undefined;
-		let matches = 0;
-		for (const other of names) {
-			if (other === name || !isLockRoleName(other)) continue;
-			const otherPath = path.join(directory, other);
-			let named: fs.BigIntStats;
-			try {
-				named = fs.lstatSync(otherPath, { bigint: true });
-			} catch (error) {
-				if (isEnoent(error)) continue;
-				throw error;
-			}
-			if (
-				!isRegularReaperFile(named) ||
-				named.dev !== staging.dev ||
-				named.ino !== staging.ino ||
-				named.nlink !== 2n
-			)
-				continue;
-			matches += 1;
-			if (matches > 1) break;
-			match = { name: other, pathname: otherPath };
+		if (!isRegularReaperFile(named) || named.nlink !== 2n) continue;
+		const key = `${named.dev.toString()}:${named.ino.toString()}`;
+		const existing = lockAliases.get(key);
+		if (!existing) {
+			lockAliases.set(key, { matches: 1, name, pathname });
+		} else {
+			existing.matches += 1;
+			existing.name = undefined;
+			existing.pathname = undefined;
 		}
-		if (matches !== 1 || !match) continue;
-		const stagingRecord = readBoundedReaperFileSync(stagingPath, staging, 4096);
-		if (!stagingRecord || !parseManagedLockRecord(stagingRecord.bytes)) continue;
+	}
+
+	let repaired = 0;
+	let failures = 0;
+	let parentIdentity: ReaperParentIdentity | undefined;
+	for (const candidate of candidates) {
+		reserve?.(1);
+		const key = `${candidate.stat.dev.toString()}:${candidate.stat.ino.toString()}`;
+		const alias = lockAliases.get(key);
+		if (!alias) continue;
+		const { matches, name: aliasName, pathname: aliasPathname } = alias;
+		if (matches !== 1) continue;
+		if (!aliasName || !aliasPathname) continue;
+		if (candidate.destination !== undefined && aliasName !== candidate.destination) continue;
+		const candidateRecord = readBoundedReaperFileSync(candidate.pathname, candidate.stat, 4096);
+		if (!candidateRecord || !parseManagedLockRecord(candidateRecord.bytes)) continue;
 		let published: fs.BigIntStats;
 		try {
-			published = fs.lstatSync(match.pathname, { bigint: true });
+			published = fs.lstatSync(aliasPathname, { bigint: true });
 		} catch (error) {
 			if (isEnoent(error)) continue;
 			throw error;
 		}
 		if (
 			!isRegularReaperFile(published) ||
-			published.dev !== staging.dev ||
-			published.ino !== staging.ino ||
+			published.dev !== candidate.stat.dev ||
+			published.ino !== candidate.stat.ino ||
 			published.nlink !== 2n
 		)
 			continue;
 		if (!parentIdentity) {
-			const parent = fs.lstatSync(directory, { bigint: true });
-			if (!parent.isDirectory() || parent.isSymbolicLink()) continue;
+			reserve?.(1);
+			let parent: fs.BigIntStats;
+			try {
+				parent = fs.lstatSync(directory, { bigint: true });
+			} catch (error) {
+				if (isEnoent(error)) continue;
+				throw error;
+			}
+			if (!parent.isDirectory() || parent.isSymbolicLink()) {
+				failures += 1;
+				continue;
+			}
 			parentIdentity = { dev: parent.dev, ino: parent.ino };
 		}
-		const removed = exactReaperUnlinkSync(stagingPath, staging, stagingRecord.sha256, true, parentIdentity);
+		const removed = exactReaperUnlinkSync(
+			candidate.pathname,
+			candidate.stat,
+			candidateRecord.sha256,
+			true,
+			parentIdentity,
+			remnantReapQuarantineName(aliasPathname),
+		);
 		if (removed.ok) repaired += 1;
+		else if (!isBenignReaperRace(removed)) failures += 1;
 	}
-	return repaired;
+	return { repaired, failures };
 }
 
 /**
@@ -1387,24 +1464,27 @@ export function reapScrubbedProtocolRemnantsSync(
 	minAgeMs: number = SCRUBBED_REMNANT_MIN_AGE_MS,
 	lockRoleName?: (name: string) => boolean,
 ): ScrubbedProtocolRemnantReapResult {
-	let repairFailures = 0;
+	let repairResult: PinnedLockStagingRepairResult = { repaired: 0, failures: 0 };
 	if (lockRoleName) {
 		try {
-			repairPinnedLockStagingHardLinksSync(directory, lockRoleName);
+			repairResult = repairPinnedLockStagingHardLinksSync(directory, lockRoleName);
 		} catch {
-			repairFailures = 1;
+			repairResult = { repaired: 0, failures: 1 };
 		}
 	}
 	let names: string[];
 	try {
 		names = fs.readdirSync(directory);
 	} catch (error) {
-		return reportScrubbedProtocolRemnantReap(0, repairFailures + (isEnoent(error) ? 0 : 1));
+		return reportScrubbedProtocolRemnantReap(
+			repairResult.repaired,
+			repairResult.failures + (isEnoent(error) ? 0 : 1),
+		);
 	}
 	const protectedSlots = pendingReceiptSlots(names);
 	const cutoff = Date.now() - minAgeMs;
-	let reaped = 0;
-	let failures = repairFailures;
+	let reaped = repairResult.repaired;
+	let failures = repairResult.failures;
 	// Immutable expected identity only; native reopens and revalidates the parent per unlink.
 	let parentIdentity: ReaperParentIdentity | undefined;
 	for (const name of names) {
@@ -1496,24 +1576,27 @@ export async function reapScrubbedProtocolRemnants(
 	expectedParent?: ReaperParentIdentity,
 	lockRoleName?: (name: string) => boolean,
 ): Promise<ScrubbedProtocolRemnantReapResult> {
-	let repairFailures = 0;
+	let repairResult: PinnedLockStagingRepairResult = { repaired: 0, failures: 0 };
 	if (lockRoleName) {
 		try {
-			repairPinnedLockStagingHardLinksSync(directory, lockRoleName);
+			repairResult = repairPinnedLockStagingHardLinksSync(directory, lockRoleName);
 		} catch {
-			repairFailures = 1;
+			repairResult = { repaired: 0, failures: 1 };
 		}
 	}
 	let names: string[];
 	try {
 		names = await fsp.readdir(directory);
 	} catch (error) {
-		return reportScrubbedProtocolRemnantReap(0, repairFailures + (isEnoent(error) ? 0 : 1));
+		return reportScrubbedProtocolRemnantReap(
+			repairResult.repaired,
+			repairResult.failures + (isEnoent(error) ? 0 : 1),
+		);
 	}
 	const protectedSlots = pendingReceiptSlots(names);
 	const cutoff = Date.now() - minAgeMs;
-	let reaped = 0;
-	let failures = repairFailures;
+	let reaped = repairResult.repaired;
+	let failures = repairResult.failures;
 	let scanned = 0;
 	let parentIdentity: ReaperParentIdentity | undefined;
 	for (const name of names) {
@@ -6315,7 +6398,8 @@ export async function acquireManagedLock(
 			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
 			const lockLeaf = path.basename(lockPath);
 			try {
-				repairPinnedLockStagingHardLinksSync(locksDirectory, name => name === lockLeaf);
+				const repair = repairPinnedLockStagingHardLinksSync(locksDirectory, name => name === lockLeaf);
+				if (repair.failures > 0) throw new Error("managed_lock_staging_repair_failed");
 			} catch {
 				/* retry owner observation without repair */
 			}
