@@ -55,7 +55,8 @@ export function runExplicitDelete(
 	apply: (plan: ExplicitDeletePlan, replay: boolean, tree: TreeRemovalProgress) => void,
 	live: boolean,
 	forkIdentity?: SessionStorageFileIdentity,
-): void {
+	requireExistingPlan = false,
+): boolean {
 	const store = new ManagedSessionDescendantStore(managedDirectoryRoot(directory), directory);
 	try {
 		const key = createHash("sha256")
@@ -85,11 +86,12 @@ export function runExplicitDelete(
 				!Buffer.from(completed.bytes).equals(createHash("sha256").update(previous.bytes).digest())
 			)
 				throw new Error("Completed deletion conflicts with current session");
-			return;
+			return true;
 		}
 		const treeName = `${key}.tree-complete`;
 		const treeReceipt = store.readExpected(treeName);
 		if (treeReceipt && !previous) throw new Error("Missing original deletion plan");
+		if (!existing && requireExistingPlan) return false;
 		const plan = existing ?? capture();
 		if (
 			plan.path !== pathname ||
@@ -117,6 +119,7 @@ export function runExplicitDelete(
 			},
 		});
 		store.publishNoReplaceSync(receipt, digest);
+		return true;
 	} finally {
 		store.close();
 	}

@@ -451,6 +451,28 @@ fn directed_frame_kind(json: &str) -> String {
 	kind.to_owned()
 }
 
+fn valid_parent_capability_verify_result(frame: &serde_json::Value) -> bool {
+	let Some(object) = frame.as_object() else {
+		return false;
+	};
+	if !["id", "nonce", "epoch"]
+		.iter()
+		.all(|key| frame.get(key).is_some_and(serde_json::Value::is_string))
+	{
+		return false;
+	}
+	if object.contains_key("error") {
+		return frame.get("error").and_then(serde_json::Value::as_str)
+			== Some("unsupported_project_plugin_policy")
+			&& frame.get("ok").and_then(serde_json::Value::as_bool) == Some(false)
+			&& !object.contains_key("context")
+			&& only_keys(frame, &["type", "id", "ok", "nonce", "epoch", "error"]);
+	}
+	only_keys(frame, &["type", "id", "ok", "nonce", "epoch", "context"])
+		&& frame.get("ok").is_some_and(serde_json::Value::is_boolean)
+		&& frame.get("context").is_none_or(valid_inherited_context)
+}
+
 /// Validate the host-to-client directed envelope before it enters a connection
 /// writer. The host can only direct typed v3 envelopes; raw WebSocket text is
 /// deliberately not an escape hatch around transport policy.
@@ -470,16 +492,7 @@ fn validate_directed_frame(json: String) -> Option<(String, RequiredCapabilities
 		{
 			return None;
 		},
-		Some("parent_capability_verify_result")
-			if (!only_keys(&frame, &["type", "id", "ok", "nonce", "epoch", "context"])
-				|| !["id", "nonce", "epoch"]
-					.iter()
-					.all(|key| frame.get(key).is_some_and(serde_json::Value::is_string))
-				|| !frame.get("ok").is_some_and(serde_json::Value::is_boolean)
-				|| frame
-					.get("context")
-					.is_some_and(|context| !valid_inherited_context(context))) =>
-		{
+		Some("parent_capability_verify_result") if !valid_parent_capability_verify_result(&frame) => {
 			return None;
 		},
 		_ => {},
@@ -2512,6 +2525,7 @@ async fn handle_conn(ws: ConnectionWebSocket, state: Arc<ServerState>, cancel: C
 		hello.capabilities.extend([
 			capabilities::PARENT_CAPABILITY_VERIFY_V1.to_owned(),
 			capabilities::INHERITED_CONTEXT_INSTALL_V2.to_owned(),
+			capabilities::INHERITED_PROJECT_PLUGIN_POLICY_V1.to_owned(),
 			capabilities::TURN_PROMPT_CORRELATION_V1.to_owned(),
 		]);
 	}
@@ -3218,6 +3232,7 @@ fn valid_inherited_context(value: &serde_json::Value) -> bool {
 			"credentialRowId",
 			"enableMcpAutoload",
 			"requireProjectMcpOptIn",
+			"disableProjectPlugins",
 			"modelId",
 			"tools",
 			"mcpTools",
@@ -3237,6 +3252,7 @@ fn valid_inherited_context(value: &serde_json::Value) -> bool {
 				"credentialRowId",
 				"enableMcpAutoload",
 				"requireProjectMcpOptIn",
+				"disableProjectPlugins",
 				"modelId",
 				"tools",
 				"mcpTools",
@@ -3264,6 +3280,9 @@ fn valid_inherited_context(value: &serde_json::Value) -> bool {
 		} && value
 		.get("requireProjectMcpOptIn")
 		.is_none_or(|value| value.as_bool() == Some(true))
+		&& value
+			.get("disableProjectPlugins")
+			.is_none_or(|value| value.as_bool() == Some(true))
 		&& value.get("authStore").is_some_and(hex_locator)
 		&& match auth {
 			Some("persisted") => value
@@ -4616,6 +4635,64 @@ mod tests {
 	}
 
 	#[test]
+	fn inherited_context_validators_accept_true_only_disable_project_plugins() {
+		for version in [1, 2] {
+			let mut frame = context_install_fixture();
+			frame["context"]["version"] = serde_json::json!(version);
+			if version == 1 {
+				frame["context"]
+					.as_object_mut()
+					.unwrap()
+					.remove("processExecution");
+			}
+			let result = |context: &serde_json::Value| {
+				serde_json::json!({
+					"type": "parent_capability_verify_result",
+					"id": "verify",
+					"ok": true,
+					"nonce": "nonce",
+					"epoch": "epoch",
+					"context": context,
+				})
+			};
+			let mut install = frame.clone();
+			install["context"]["disableProjectPlugins"] = serde_json::json!(true);
+			assert!(is_v3_frame(&install.to_string()), "version {version} install");
+			assert!(
+				validate_directed_frame(result(&install["context"]).to_string()).is_some(),
+				"version {version} verify"
+			);
+
+			let absent = &frame;
+			assert!(is_v3_frame(&absent.to_string()), "version {version} absent");
+			assert!(
+				validate_directed_frame(result(&absent["context"]).to_string()).is_some(),
+				"version {version} absent verify"
+			);
+
+			for invalid in [
+				serde_json::json!(false),
+				serde_json::json!("true"),
+				serde_json::json!(1),
+				serde_json::json!(null),
+				serde_json::json!([]),
+				serde_json::json!({}),
+			] {
+				let mut frame = frame.clone();
+				frame["context"]["disableProjectPlugins"] = invalid.clone();
+				assert!(
+					!is_v3_frame(&frame.to_string()),
+					"version {version} install accepted {invalid}"
+				);
+				assert!(
+					validate_directed_frame(result(&frame["context"]).to_string()).is_none(),
+					"version {version} verify accepted {invalid}"
+				);
+			}
+		}
+	}
+
+	#[test]
 	fn inherited_context_install_accepts_hosted_lineage_and_runtime_auth() {
 		let mut persisted = context_install_fixture();
 		persisted["context"]["rootSessionId"] = serde_json::json!("parent-01234567890");
@@ -4747,6 +4824,31 @@ mod tests {
 	}
 
 	#[test]
+	fn parent_capability_refusal_policy_error_is_directed() {
+		let refusal = serde_json::json!({
+			"type": "parent_capability_verify_result",
+			"id": "verify",
+			"ok": false,
+			"nonce": "",
+			"epoch": "",
+			"error": "unsupported_project_plugin_policy",
+		});
+		assert!(validate_directed_frame(refusal.to_string()).is_some());
+		for rejected in [
+			serde_json::json!({"type":"parent_capability_verify_result","id":"verify","ok":false,"nonce":"","epoch":"","error":"other"}),
+			serde_json::json!({"type":"parent_capability_verify_result","id":"verify","ok":false,"nonce":"","epoch":"","error":null}),
+			serde_json::json!({"type":"parent_capability_verify_result","id":"verify","ok":false,"nonce":"","epoch":"","error":7}),
+			serde_json::json!({"type":"parent_capability_verify_result","id":"verify","ok":true,"nonce":"","epoch":"","error":"unsupported_project_plugin_policy"}),
+			serde_json::json!({"type":"parent_capability_verify_result","id":"verify","nonce":"","epoch":"","error":"unsupported_project_plugin_policy"}),
+			serde_json::json!({"type":"parent_capability_verify_result","id":"verify","ok":false,"nonce":"","epoch":"","error":"unsupported_project_plugin_policy","context":context_install_fixture()["context"].clone()}),
+			serde_json::json!({"type":"parent_capability_verify_result","id":"verify","ok":false,"nonce":"","epoch":"","error":"unsupported_project_plugin_policy","context":null}),
+			serde_json::json!({"type":"parent_capability_verify_result","id":"verify","ok":false,"nonce":"","epoch":"","error":"unsupported_project_plugin_policy","extra":true}),
+		] {
+			assert!(validate_directed_frame(rejected.to_string()).is_none(), "accepted {rejected}");
+		}
+	}
+
+	#[test]
 	fn parent_context_extension_and_private_egress_are_validated() {
 		for required in [true, false] {
 			assert!(is_v3_frame(&serde_json::json!({"type": "parent_capability_verify", "id": "verify", "contextRequired": required}).to_string()));
@@ -4794,6 +4896,7 @@ mod tests {
 				cap == capabilities::PARENT_CAPABILITY_VERIFY_V1
 					|| cap == capabilities::INHERITED_CONTEXT_INSTALL_V1
 					|| cap == capabilities::INHERITED_CONTEXT_INSTALL_V2
+					|| cap == capabilities::INHERITED_PROJECT_PLUGIN_POLICY_V1
 					|| cap == capabilities::TURN_PROMPT_CORRELATION_V1
 			}));
 			for request in [
@@ -4860,6 +4963,11 @@ mod tests {
 			hello
 				.capabilities
 				.contains(&capabilities::INHERITED_CONTEXT_INSTALL_V2.into())
+		);
+		assert!(
+			hello
+				.capabilities
+				.contains(&capabilities::INHERITED_PROJECT_PLUGIN_POLICY_V1.into())
 		);
 		let owner_id = hello.connection_id.unwrap();
 		let mut observer = connect(&handle, "secret").await;
@@ -4934,6 +5042,142 @@ mod tests {
 			.await
 			.unwrap();
 		assert!(matches!(next_server_msg(&mut late).await, ServerMessage::Pong(_)));
+		handle.stop();
+	}
+
+	#[tokio::test]
+	async fn inherited_project_plugin_policy_negotiates_only_with_live_frame_consumer() {
+		let handle = start(ServerConfig::new("s", "secret")).await.unwrap();
+		let mut updates = handle
+			.take_capability_receiver()
+			.expect("capability receiver");
+		let mut ws = connect(&handle, "secret").await;
+		let hello = next_server_hello(&mut ws).await;
+		assert!(
+			!hello
+				.capabilities
+				.iter()
+				.any(|cap| cap == capabilities::INHERITED_PROJECT_PLUGIN_POLICY_V1)
+		);
+		send_hello(&mut ws, vec![capabilities::INHERITED_PROJECT_PLUGIN_POLICY_V1.into()]).await;
+		let update = timeout(Duration::from_secs(2), updates.recv())
+			.await
+			.expect("timed out waiting for capability update")
+			.expect("capability receiver closed");
+		assert_eq!(update.capabilities, vec![capabilities::INHERITED_PROJECT_PLUGIN_POLICY_V1]);
+		handle.stop();
+
+		let handle = start(ServerConfig::new("s", "secret")).await.unwrap();
+		let _frames = handle.take_frame_receiver().expect("frame receiver");
+		let mut ws = connect(&handle, "secret").await;
+		let hello = next_server_hello(&mut ws).await;
+		assert!(
+			hello
+				.capabilities
+				.iter()
+				.any(|cap| cap == capabilities::INHERITED_PROJECT_PLUGIN_POLICY_V1)
+		);
+		handle.stop();
+	}
+
+	#[tokio::test]
+	async fn parent_verification_delivers_project_plugin_policy_and_rejects_malformed_values() {
+		let handle = start(ServerConfig::new("s", "secret")).await.unwrap();
+		let mut frames = handle.take_frame_receiver().expect("frame receiver");
+		let mut owner = connect(&handle, "secret").await;
+		let hello = next_server_hello(&mut owner).await;
+		assert!(
+			hello
+				.capabilities
+				.contains(&capabilities::INHERITED_PROJECT_PLUGIN_POLICY_V1.into())
+		);
+		assert!(
+			hello
+				.capabilities
+				.contains(&capabilities::PARENT_CAPABILITY_VERIFY_V1.into())
+		);
+		let owner_id = hello.connection_id.unwrap();
+		send_hello(&mut owner, vec![
+			capabilities::PARENT_CAPABILITY_VERIFY_V1.into(),
+			capabilities::INHERITED_CONTEXT_INSTALL_V2.into(),
+			capabilities::INHERITED_PROJECT_PLUGIN_POLICY_V1.into(),
+		])
+		.await;
+		let request = serde_json::json!({
+			"type": "parent_capability_verify",
+			"id": "verify-policy",
+			"nonce": "nonce",
+			"ownerSessionId": "parent-session",
+			"epoch": "epoch",
+			"capability": "capability",
+			"cwd": "/tmp",
+			"contextRequired": true,
+		});
+		owner
+			.send(Message::Text(request.to_string()))
+			.await
+			.unwrap();
+		let (source, raw) = timeout(Duration::from_secs(2), frames.recv())
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(source, owner_id);
+		assert_eq!(serde_json::from_str::<serde_json::Value>(&raw).unwrap(), request);
+		for version in [1, 2] {
+			let mut context = context_install_fixture()["context"].clone();
+			context["version"] = serde_json::json!(version);
+			if version == 1 {
+				context.as_object_mut().unwrap().remove("processExecution");
+			}
+			context["disableProjectPlugins"] = serde_json::json!(true);
+			let result = serde_json::json!({
+				"type": "parent_capability_verify_result",
+				"id": "verify-policy",
+				"ok": true,
+				"nonce": "nonce",
+				"epoch": "epoch",
+				"context": context,
+			});
+			handle
+				.send_to(&owner_id, result.to_string())
+				.expect("policy result delivered");
+			let Message::Text(raw) = timeout(Duration::from_secs(2), owner.next())
+				.await
+				.unwrap()
+				.unwrap()
+				.unwrap()
+			else {
+				panic!("expected text")
+			};
+			assert_eq!(serde_json::from_str::<serde_json::Value>(&raw).unwrap(), result);
+		}
+		for malformed in [
+			serde_json::json!(false),
+			serde_json::json!("true"),
+			serde_json::json!(1),
+			serde_json::json!(null),
+		] {
+			let mut context = context_install_fixture()["context"].clone();
+			context["disableProjectPlugins"] = malformed.clone();
+			let result = serde_json::json!({
+				"type": "parent_capability_verify_result",
+				"id": "verify-policy",
+				"ok": true,
+				"nonce": "nonce",
+				"epoch": "epoch",
+				"context": context,
+			});
+			let rejected = handle.send_to(&owner_id, result.to_string()).unwrap_err();
+			assert_eq!(rejected.kind, DirectedDeliveryErrorKind::InvalidFrame, "{malformed}");
+		}
+		owner
+			.send(Message::Text(r#"{"type":"ping","nonce":"barrier"}"#.into()))
+			.await
+			.unwrap();
+		assert!(matches!(
+			next_server_msg(&mut owner).await,
+			ServerMessage::Pong(Pong { nonce }) if nonce == "barrier"
+		));
 		handle.stop();
 	}
 

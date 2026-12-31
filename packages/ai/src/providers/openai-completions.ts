@@ -160,6 +160,7 @@ import {
 } from "./openai-base-url";
 import { wrapOpenAIFetchForBoundedRateLimits } from "./openai-bounded-rate-limits";
 import { detectOpenAICompat, type ResolvedOpenAICompat, resolveOpenAICompat } from "./openai-completions-compat";
+import { createOpenAIProviderClient } from "./openai-provider-client";
 import {
 	applyOpenAIRequestTransformBody,
 	applyOpenAIRequestTransformHeaders,
@@ -2404,7 +2405,7 @@ async function createClient(
 		effectiveIdleTimeoutOverride,
 	);
 	return {
-		client: new OpenAI({
+		client: createOpenAIProviderClient(model.provider, {
 			apiKey,
 			baseURL: clientBaseUrl,
 			dangerouslyAllowBrowser: true,

@@ -5,7 +5,7 @@ import {
 	logger,
 	readEndpointConfiguration,
 } from "@gajae-code/utils";
-import { APIConnectionTimeoutError, AzureOpenAI } from "openai";
+import { APIConnectionTimeoutError } from "openai";
 import type {
 	Tool as OpenAITool,
 	ResponseCreateParamsStreaming,
@@ -48,6 +48,7 @@ import {
 	resolveToolChoice,
 } from "../utils/tool-choice-capability";
 import { wrapOpenAIFetchForBoundedRateLimits } from "./openai-bounded-rate-limits";
+import { createAzureOpenAIProviderClient } from "./openai-provider-client";
 import { normalizeOpenAIResponsesPromptCacheKey, supportsDeveloperRole } from "./openai-responses";
 import {
 	appendResponsesToolResultMessages,
@@ -372,7 +373,7 @@ function createClient(
 	// Bound HTTP request timeout to the first-event window so a stalled-before-headers
 	// fetch cannot wait the SDK's 10-minute default before the transport watchdog arms.
 	const sdkTimeoutMs = resolveOpenAISdkRequestTimeoutMs(model.provider, options?.streamFirstEventTimeoutMs);
-	return new AzureOpenAI({
+	return createAzureOpenAIProviderClient({
 		apiKey,
 		apiVersion,
 		dangerouslyAllowBrowser: true,
