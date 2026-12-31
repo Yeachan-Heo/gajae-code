@@ -5,7 +5,7 @@
  * a summary of the branch being left so context isn't lost.
  */
 
-import type { Model, ProviderSessionState, SimpleStreamOptions } from "@gajae-code/ai";
+import type { Model, ProviderSessionState, SimpleStreamOptions } from "@gajae-code/ai/types";
 import { assertEndpointConfiguration, type EndpointConfiguration, prompt } from "@gajae-code/utils";
 import { type AgentTelemetry, instrumentedCompleteSimple } from "../telemetry";
 import type { AgentMessage } from "../types";

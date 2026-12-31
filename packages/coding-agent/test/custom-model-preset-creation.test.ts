@@ -19,6 +19,7 @@ import { setThemeInstance } from "@gajae-code/coding-agent/modes/theme/theme";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import type { TUI } from "@gajae-code/tui";
 import { YAML } from "bun";
+import { createMainRootStub } from "./helpers/main-root-stub";
 import { loadTestTheme } from "./helpers/test-theme";
 
 let tempDir: string;
@@ -921,6 +922,11 @@ describe("custom model preset creation", () => {
 				throw new Error("notify failed");
 			},
 		};
+		(ctx as unknown as { mainRoot: unknown }).mainRoot = createMainRootStub({
+			editor: ctx.editor,
+			editorContainer: ctx.editorContainer,
+			ui: ctx.ui,
+		});
 
 		new SelectorController(ctx as never).showModelSelector();
 		await Bun.sleep(0);

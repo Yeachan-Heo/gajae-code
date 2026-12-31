@@ -15,6 +15,7 @@ import type { Effort } from "../model-thinking";
 import {
 	hasAnthropicModelSamplingRestrictions,
 	mapEffortToAnthropicAdaptiveEffort,
+	modelUsesSampledVideoFrames,
 	requireSupportedEffort,
 	requiresAnthropicThinkingDisableWhenOff,
 	supportsAnthropicAdaptiveThinkingDisplay as supportsAdaptiveThinkingDisplay,
@@ -41,7 +42,11 @@ import { normalizeToolCallId, resolveCacheRetention, sanitizeJsonStrings } from 
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { transportFailureFacts } from "../utils/fallback-transport";
 import { appendRawHttpRequestDumpFor400, type RawHttpRequestDump, withHttpStatus } from "../utils/http-inspector";
-import { captureUnicodeEscapeEvidence, parseStreamingJson } from "../utils/json-parse";
+import {
+	captureUnicodeEscapeEvidence,
+	parseStreamingJson,
+	shouldRefreshStreamingPartialJson,
+} from "../utils/json-parse";
 import {
 	finalizeProviderDispatch,
 	invokeProviderDispatch,
@@ -91,6 +96,7 @@ export interface BedrockOptions extends StreamOptions {
 }
 
 type Block = (TextContent | ThinkingContent | ToolCall) & { index?: number; partialJson?: string };
+const bedrockToolCallLastParsedLength = new WeakMap<ToolCall, number>();
 
 // ---------- Bedrock wire-format types ----------
 // Mirrors only what we actually consume from `ConverseStreamRequest` /
@@ -512,15 +518,14 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 				throw new Error(output.errorMessage ?? "An unknown error occurred");
 			}
 
+			finalizeOpenBedrockBlocks(blocks);
+
 			output.duration = Date.now() - startTime;
 			if (firstTokenTime) output.ttft = firstTokenTime - startTime;
 			stream.push({ type: "done", reason: output.stopReason, message: output });
 			stream.end();
 		} catch (error) {
-			for (const block of output.content) {
-				delete (block as Block).index;
-				delete (block as Block).partialJson;
-			}
+			finalizeOpenBedrockBlocks(blocks);
 			output.stopReason = options.signal?.aborted ? "aborted" : "error";
 			markLocalDispatchRefusal(output, error);
 			output.errorStatus = extractHttpStatusFromError(error);
@@ -556,6 +561,23 @@ export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 
 	return stream;
 };
+
+function finalizeOpenBedrockBlocks(blocks: Block[]): void {
+	for (const block of blocks) {
+		if (block.type === "toolCall") {
+			if (typeof block.partialJson === "string" && block.partialJson.trim()) {
+				const parsedArguments: unknown = parseStreamingJson(block.partialJson);
+				if (parsedArguments !== null && typeof parsedArguments === "object" && !Array.isArray(parsedArguments)) {
+					block.arguments = parsedArguments as Record<string, unknown>;
+				}
+				captureUnicodeEscapeEvidence(block, block.partialJson);
+			}
+			bedrockToolCallLastParsedLength.delete(block);
+		}
+		delete block.index;
+		delete block.partialJson;
+	}
+}
 
 function safeParsePayload(payload: Uint8Array): unknown {
 	if (payload.length === 0) return {};
@@ -614,9 +636,14 @@ function handleContentBlockDelta(
 			stream.push({ type: "text_delta", contentIndex: index, delta: delta.text, partial: output });
 		}
 	} else if (delta?.toolUse && block?.type === "toolCall") {
-		block.partialJson = (block.partialJson || "") + (delta.toolUse.input || "");
-		block.arguments = parseStreamingJson(block.partialJson);
-		stream.push({ type: "toolcall_delta", contentIndex: index, delta: delta.toolUse.input || "", partial: output });
+		const inputDelta = delta.toolUse.input || "";
+		block.partialJson = (block.partialJson || "") + inputDelta;
+		const lastParsedArgsLength = bedrockToolCallLastParsedLength.get(block) ?? 0;
+		if (shouldRefreshStreamingPartialJson(block.partialJson.length, lastParsedArgsLength, inputDelta.length)) {
+			block.arguments = parseStreamingJson(block.partialJson);
+			bedrockToolCallLastParsedLength.set(block, block.partialJson.length);
+		}
+		stream.push({ type: "toolcall_delta", contentIndex: index, delta: inputDelta, partial: output });
 	} else if (delta?.reasoningContent) {
 		let thinkingBlock = block;
 		let thinkingIndex = index;
@@ -695,6 +722,7 @@ function handleContentBlockStop(
 			block.arguments = parseStreamingJson(block.partialJson);
 			captureUnicodeEscapeEvidence(block, block.partialJson ?? "");
 			delete (block as Block).partialJson;
+			bedrockToolCallLastParsedLength.delete(block);
 			stream.push({ type: "toolcall_end", contentIndex: index, toolCall: block, partial: output });
 			break;
 	}
@@ -774,7 +802,10 @@ function convertMessages(
 ): WireMessage[] {
 	const result: WireMessage[] = [];
 	const supportsImages = model.input.includes("image");
-	const transformedMessages = transformMessages(context.messages, model, normalizeToolCallId);
+	const transformedMessages = transformMessages(context.messages, model, normalizeToolCallId, {
+		sampledVideoFrames:
+			modelUsesSampledVideoFrames(model) && context.tools?.some(tool => tool.name === "video_read") === true,
+	});
 
 	for (let i = 0; i < transformedMessages.length; i++) {
 		const m = transformedMessages[i];

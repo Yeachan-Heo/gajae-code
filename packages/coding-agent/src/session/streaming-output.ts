@@ -109,16 +109,30 @@ const COLUMN_CAP_BATCH_CHARS = 64 * 1024;
 // Pressure-flush live output rather than retaining an unbounded throttle window.
 const CHUNK_FLUSH_CHARS = 64 * 1024;
 
-const outputPlainSecrets = new AsyncLocalStorage<readonly string[]>();
+interface OutputRedactionScope {
+	plainSecrets: readonly string[];
+	redact?: (text: string) => string;
+}
 
-/** Run `fn` while column caps can see these plain secrets. */
-export function runWithOutputRedaction<T>(plainSecrets: readonly string[], fn: () => T): T {
-	return outputPlainSecrets.run(plainSecrets, fn);
+const outputRedactionScope = new AsyncLocalStorage<OutputRedactionScope>();
+
+/** Run `fn` while column caps can see these plain secrets and tool formatters can redact raw text. */
+export function runWithOutputRedaction<T>(
+	plainSecrets: readonly string[],
+	fn: () => T,
+	redact?: (text: string) => string,
+): T {
+	return outputRedactionScope.run({ plainSecrets, redact }, fn);
+}
+
+/** Get the active redactor from AsyncLocalStorage, if any is set. */
+export function activeOutputRedactor(): ((text: string) => string) | undefined {
+	return outputRedactionScope.getStore()?.redact;
 }
 
 /** Get the active plain secrets from AsyncLocalStorage, if any are set. */
 function activePlainSecrets(): readonly string[] | undefined {
-	const secrets = outputPlainSecrets.getStore();
+	const secrets = outputRedactionScope.getStore()?.plainSecrets;
 	return secrets && secrets.length > 0 ? secrets : undefined;
 }
 
@@ -299,6 +313,8 @@ export interface OutputSinkOptions {
 	 * (default OFF — the per-chunk path is byte-identical to historical behavior).
 	 */
 	coalesceSanitize?: boolean;
+	/** Retain the processed (sanitized, column-capped) stream for Spotlight shaping. Off by default. */
+	captureProcessedOutput?: boolean;
 }
 
 export interface TruncationResult {
@@ -1611,6 +1627,18 @@ export class BoundedChunkAccumulator {
 		return blocks + this.#batch.length;
 	}
 
+	peek(): string {
+		const parts: string[] = [];
+		for (let i = this.#blocks.length - 1; i >= 0; i--) {
+			const block = this.#blocks[i];
+			if (block !== undefined) parts.push(block);
+		}
+		if (this.#batch.length > 0) {
+			parts.push(this.#batch.length === 1 ? this.#batch[0]! : this.#batch.join(""));
+		}
+		return parts.length === 0 ? "" : parts.length === 1 ? parts[0]! : parts.join("");
+	}
+
 	consume(): string {
 		const parts: string[] = [];
 		for (let i = this.#blocks.length - 1; i >= 0; i--) {
@@ -1623,6 +1651,18 @@ export class BoundedChunkAccumulator {
 			this.#batch.length = 0;
 		}
 		return parts.length === 0 ? "" : parts.length === 1 ? parts[0]! : parts.join("");
+	}
+
+	/** Remove a trailing suffix already pushed; returns false if it is not the current suffix. */
+	retractSuffix(suffix: string): boolean {
+		if (suffix.length === 0) return true;
+		const text = this.peek();
+		if (!text.endsWith(suffix)) return false;
+		const remaining = text.slice(0, -suffix.length);
+		this.#batch.length = 0;
+		this.#blocks.length = 0;
+		if (remaining.length > 0) this.push(remaining);
+		return true;
 	}
 }
 
@@ -1691,6 +1731,10 @@ export class OutputSink {
 	readonly #artifactMaxBytes: number;
 	readonly #artifactPublisher?: TerminalArtifactPublisher;
 	readonly #coalesceSanitize: boolean;
+	readonly #captureProcessedOutput: boolean;
+	#processedCapture?: BoundedChunkAccumulator;
+	#processedCaptureBytes = 0;
+	#processedCaptureOverflow = false;
 	#coalesceBuf = "";
 
 	constructor(options?: OutputSinkOptions) {
@@ -1706,6 +1750,7 @@ export class OutputSink {
 			artifactMaxBytes = DEFAULT_ARTIFACT_MAX_BYTES,
 			artifactPublisher,
 			coalesceSanitize = process.env.PI_OUTPUT_SANITIZE_COALESCE === "1",
+			captureProcessedOutput = false,
 		} = options ?? {};
 		// Managed callers omit artifactPath at the allocation boundary; explicit callers
 		// retain the existing pathname-backed streaming contract.
@@ -1720,6 +1765,7 @@ export class OutputSink {
 		this.#artifactMaxBytes = Math.max(0, artifactMaxBytes);
 		this.#artifactPublisher = artifactPublisher;
 		this.#coalesceSanitize = coalesceSanitize;
+		this.#captureProcessedOutput = captureProcessedOutput;
 		this.#plainSecrets = activePlainSecrets();
 		this.#plainSecretContextChars = this.#plainSecrets?.reduce((max, secret) => Math.max(max, secret.length), 0) ?? 0;
 	}
@@ -1899,6 +1945,15 @@ export class OutputSink {
 		visibleBytes = visibleChunk.length > 0 ? Buffer.byteLength(visibleChunk, "utf-8") : 0,
 		visibleNewlines = visibleChunk.length > 0 ? countNewlines(visibleChunk) : 0,
 	): void {
+		if (this.#captureProcessedOutput && visibleChunk.length > 0) {
+			this.#processedCapture ??= new BoundedChunkAccumulator();
+			if (this.#processedCaptureBytes + visibleBytes <= this.#artifactMaxBytes) {
+				this.#processedCapture.push(visibleChunk);
+				this.#processedCaptureBytes += visibleBytes;
+			} else {
+				this.#processedCaptureOverflow = true;
+			}
+		}
 		if (visibleChunk.length > 0) {
 			this.#processedBytes += visibleBytes;
 			this.#processedLines += visibleNewlines;
@@ -2048,6 +2103,14 @@ export class OutputSink {
 			const nextHead = truncateHeadBytes(this.#head, startByte);
 			this.#head = nextHead.text;
 			this.#headBytes = nextHead.bytes;
+		}
+		const retractedBytes = Math.max(0, this.#processedBytes - startByte);
+		if (this.#captureProcessedOutput && !this.#processedCaptureOverflow) {
+			if (this.#processedCapture?.retractSuffix(suffix)) {
+				this.#processedCaptureBytes = Math.max(0, this.#processedCaptureBytes - retractedBytes);
+			} else {
+				this.#processedCaptureOverflow = true;
+			}
 		}
 		this.#processedBytes = Math.max(0, this.#processedBytes - bytes);
 		this.#processedLines = Math.max(0, this.#processedLines - countNewlines(suffix));
@@ -2355,6 +2418,14 @@ export class OutputSink {
 		this.#columnEllipsisAdded = false;
 		this.#columnDroppedBytes = 0;
 		this.#columnTruncatedLines = 0;
+	}
+
+	/** Processed stream retained only when `captureProcessedOutput` is enabled. */
+	peekProcessedOutput(): { text: string; complete: boolean } | undefined {
+		if (!this.#captureProcessedOutput) return undefined;
+		// Coalesced mode buffers small outputs until dump(); flush first so a snapshot sees the complete stream.
+		this.#flushCoalesced();
+		return { text: this.#processedCapture?.peek() ?? "", complete: !this.#processedCaptureOverflow };
 	}
 
 	/** A separate original-output save owns the raw stream, including any omission accounting. */

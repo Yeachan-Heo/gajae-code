@@ -100,8 +100,8 @@ function treeHas(root: string, needle: string): boolean {
 	return false;
 }
 
-const ASSISTANT_CANARY = `sk-live-CANARY518-assistant-${"A".repeat(1200)}`;
-const TOOL_CANARY = `sk-live-CANARY518-tool-${"T".repeat(1200)}`;
+const ASSISTANT_CANARY = `sk-live-CANARY518-assistant-${"A".repeat(16_384)}`;
+const TOOL_CANARY = `sk-live-CANARY518-tool-${"T".repeat(16_384)}`;
 
 function useDefaultProfile(): void {
 	delete process.env.GJC_CONFIG_DIR;

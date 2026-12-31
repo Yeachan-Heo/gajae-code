@@ -33,12 +33,12 @@ import {
 import { computeContextBreakdown, renderContextUsage } from "../../modes/utils/context-usage";
 import { buildHotkeysMarkdown, formatHotkeyMarkdownCode } from "../../modes/utils/hotkeys-markdown";
 import { buildToolsMarkdown } from "../../modes/utils/tools-markdown";
-
 import type { AuthStorage } from "../../session/auth-storage";
 import { computeCacheMissCostSummary, formatCacheMissSummaryLines } from "../../session/cache-economics";
 import { ContextClearDeliveryError } from "../../session/context-clear";
 import { operatorErrorMessage } from "../../session/operator-error-message";
 import type { NewSessionOptions } from "../../session/session-manager";
+import type { UsageDeniedAccount } from "../../slash-commands/helpers/usage-report";
 import { outputMeta } from "../../tools/output-meta";
 import { resolveToCwd, stripOuterDoubleQuotes } from "../../tools/path-utils";
 import { replaceTabs } from "../../tools/render-utils";
@@ -134,6 +134,12 @@ export function buildHelpMarkdown(keybindings: Pick<KeybindingsManager, "getAcce
 		`- Type \`/\` to browse slash commands, then use ${autocompleteNavigationKeys} and ${autocompleteConfirmKeys}.`,
 		"- Type `#` to browse prompt actions like starting a session, pasting an image, or moving the cursor.",
 		"- Type `!` for shell commands and `$` for Python snippets.",
+		"",
+		"**Stopping autonomous work**",
+		"",
+		"Type `/goal pause` to park the inline goal, or `/goal drop` and confirm to remove it. These human commands work during streaming and bypass the model's guarded goal tool. Neither command abandons a durable Ultragoal run.",
+		`They do not interrupt the current turn: pause/drop first, then press ${formatHotkeyMarkdownCode(displayKey("app.interrupt"))}. A queued steer can make the first interrupt continue instead.`,
+		"For a permanent run stop, type `/goal drop --force` and confirm. This human-only action abandons Ultragoal, revokes automatic continuation, and requests termination of the turn and its exact owned work. It keeps the plan and ledger as audit history without marking unfinished work complete. An uncertainty warning is not proof of execution termination. Start again explicitly in a new session.",
 	].join("\n");
 }
 
@@ -837,7 +843,7 @@ export class CommandController {
 		this.ctx.ui.requestRender();
 	}
 
-	async handleUsageCommand(reports?: UsageReport[] | null): Promise<void> {
+	async handleUsageCommand(reports?: UsageReport[] | null, denied: UsageDeniedAccount[] = []): Promise<void> {
 		let usageReports = reports ?? null;
 		if (!usageReports) {
 			const provider = this.ctx.session as { fetchUsageReports?: () => Promise<UsageReport[] | null> };
@@ -863,7 +869,10 @@ export class CommandController {
 		}
 
 		const availableWidth = Math.max(40, (this.ctx.ui.terminal.columns ?? 100) - 2);
-		const output = renderUsageReports(usageReports, theme, Date.now(), availableWidth);
+		const output = [
+			renderUsageReports(usageReports, theme, Date.now(), availableWidth),
+			...renderUsageDeniedAccounts(denied, theme),
+		].join("\n");
 		this.ctx.chatContainer.addChild(new Spacer(1));
 		this.ctx.chatContainer.addChild(new Text(output, 1, 0));
 		this.ctx.ui.requestRender();
@@ -2456,6 +2465,16 @@ interface UsageLimitGroup {
 	windowLabel: string;
 	limits: UsageLimit[];
 	reports: UsageReport[];
+}
+
+/** Panel lines for accounts the provider refuses usage data for. */
+export function renderUsageDeniedAccounts(accounts: UsageDeniedAccount[], uiTheme: typeof theme): string[] {
+	if (accounts.length === 0) return [];
+	return [
+		"",
+		uiTheme.bold(uiTheme.fg("error", "Usage access denied (HTTP 403)")),
+		...accounts.map(account => `  ${formatProviderName(account.provider)}: ${account.label}`),
+	];
 }
 
 export function renderUsageReports(

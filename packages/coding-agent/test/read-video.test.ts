@@ -117,7 +117,7 @@ function createSession(
 	cwd: string,
 	options: {
 		canReadVideo?: boolean;
-		useCodexVideoFrames?: boolean;
+		useSampledVideoFrames?: boolean;
 		canReadAudio?: boolean;
 		settings?: Record<string, unknown>;
 	} = {},
@@ -134,8 +134,8 @@ function createSession(
 		}),
 		settings: Settings.isolated({ "read.summarize.enabled": false, ...options.settings }),
 		...(options.canReadVideo !== undefined ? { canReadVideo: () => options.canReadVideo === true } : {}),
-		...(options.useCodexVideoFrames !== undefined
-			? { useCodexVideoFrames: () => options.useCodexVideoFrames === true }
+		...(options.useSampledVideoFrames !== undefined
+			? { useSampledVideoFrames: () => options.useSampledVideoFrames === true }
 			: {}),
 		...(options.canReadAudio !== undefined ? { canReadAudio: () => options.canReadAudio === true } : {}),
 	} as unknown as ToolSession;
@@ -199,10 +199,10 @@ function expectJpegFrames(frames: VideoFrame[] | null | undefined, bounds: { min
 	return frames;
 }
 
-function expectCodexPreviewFrames(reference: VideoReferenceContent): VideoFrame[] {
+function expectVideoPreviewFrames(reference: VideoReferenceContent): VideoFrame[] {
 	const preview = reference.codexPreview;
 	expect(preview !== undefined && typeof preview === "object").toBe(true);
-	if (!preview || typeof preview === "string") throw new Error("Expected a prepared Codex preview");
+	if (!preview || typeof preview === "string") throw new Error("Expected a prepared video preview");
 	expect(preview.durationSeconds).toBeGreaterThan(0);
 	return preview.frames;
 }
@@ -222,12 +222,12 @@ describe("read tool video files", () => {
 	});
 
 	test.skipIf(!hasMediaBinaries)("bare Codex read keeps frames in reference.codexPreview only", async () => {
-		const session = createSession(workspaceDir, { canReadVideo: true, useCodexVideoFrames: true });
+		const session = createSession(workspaceDir, { canReadVideo: true, useSampledVideoFrames: true });
 		const result = await runRead(session, "clip.mp4");
 		const output = expectVideoFile(result);
 
 		expect(output.frames).toBeUndefined();
-		const frames = expectJpegFrames(expectCodexPreviewFrames(output.reference), { min: 1, max: 8 });
+		const frames = expectJpegFrames(expectVideoPreviewFrames(output.reference), { min: 1, max: 8 });
 		expect(frames.length).toBeGreaterThan(0);
 		expectVideoId(textOutput(result), output.reference.videoId);
 		expectTextOnly(result);
@@ -282,12 +282,12 @@ describe("read tool video files", () => {
 	});
 
 	test.skipIf(!hasMediaBinaries)("Codex explicit selection stores selected frames in codexPreview only", async () => {
-		const session = createSession(workspaceDir, { canReadVideo: true, useCodexVideoFrames: true });
+		const session = createSession(workspaceDir, { canReadVideo: true, useSampledVideoFrames: true });
 		const result = await runRead(session, "clip.mp4:0-1");
 		const output = expectVideoFile(result);
 
 		expect(output.frames).toBeUndefined();
-		const frames = expectJpegFrames(expectCodexPreviewFrames(output.reference), { min: 1, max: 8 });
+		const frames = expectJpegFrames(expectVideoPreviewFrames(output.reference), { min: 1, max: 8 });
 		for (const frame of frames) {
 			expect(frame.timestamp_seconds).toBeGreaterThanOrEqual(0);
 			expect(frame.timestamp_seconds).toBeLessThan(1);
@@ -353,7 +353,7 @@ describe("read tool video files", () => {
 			}),
 			createSession(workspaceDir, {
 				canReadVideo: true,
-				useCodexVideoFrames: true,
+				useSampledVideoFrames: true,
 				settings: { "images.blockImages": true },
 			}),
 		];
@@ -367,10 +367,10 @@ describe("read tool video files", () => {
 		const voicePath = path.join(workspaceDir, "voice.webm");
 		runFfmpeg(["-f", "lavfi", "-i", "sine=frequency=440:duration=0.5", "-c:a", "libopus", "-f", "webm", voicePath]);
 		try {
-			for (const codexVideoFrames of [false, true]) {
+			for (const sampledVideoFrames of [false, true]) {
 				const session = createSession(workspaceDir, {
 					canReadVideo: true,
-					useCodexVideoFrames: codexVideoFrames,
+					useSampledVideoFrames: sampledVideoFrames,
 					canReadAudio: true,
 				});
 				const result = await runRead(session, "voice.webm");

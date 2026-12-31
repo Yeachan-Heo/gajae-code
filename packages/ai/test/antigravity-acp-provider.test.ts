@@ -33,13 +33,14 @@ import {
 	agyAcpSelectPermissionOption,
 	agyAcpStopReason,
 	agyAcpToolArguments,
+	buildReplayPromptBlocksForTest,
 	classifyAgyAcpError,
 	fetchAntigravityAcpModels,
 	streamAntigravityAcp,
 } from "../src/providers/antigravity-acp";
 import { getProviderRuntimeDescriptor } from "../src/providers/register-builtins";
 import { stream, streamSimple } from "../src/stream";
-import type { Context, Model, ProviderSessionState, Tool } from "../src/types";
+import type { Context, Message, Model, ProviderSessionState, Tool } from "../src/types";
 import { isProviderResolvedToolCall } from "../src/utils/block-symbols";
 import { classifyFallbackTrigger } from "../src/utils/fallback-transport";
 
@@ -292,6 +293,90 @@ describe("antigravity-acp pure helpers & registration", () => {
 		expect(agyAcpBridgeIdentity("conv-1", "bridge", "/repo", ["agy", "acp"])).toContain(
 			"antigravity-acp:conv-1:bridge:/repo",
 		);
+	});
+
+	test("replay preserves projected history images as ACP content blocks", () => {
+		const preview = { type: "image" as const, data: "YQ==", mimeType: "image/jpeg" };
+		const followUp = { type: "image" as const, data: "Yg==", mimeType: "image/jpeg" };
+		const messages: Message[] = [
+			{
+				role: "user",
+				timestamp: 1,
+				content: [{ type: "text", text: "Inspect clip" }, preview],
+				videoReferences: [
+					{
+						type: "video",
+						videoId: "clip",
+						mimeType: "video/mp4",
+						sourcePath: "/tmp/clip.mp4",
+						codexPreview: {
+							durationSeconds: 2,
+							width: 32,
+							height: 18,
+							frames: [{ timestamp_seconds: 0.5, image_url: "data:image/jpeg;base64,YQ==" }],
+						},
+					},
+				],
+			},
+			{
+				role: "toolResult",
+				timestamp: 2,
+				toolCallId: "call_1",
+				toolName: "video_read",
+				isError: false,
+				content: [{ type: "text", text: "1 sampled frame" }, followUp],
+			},
+			{ role: "user", timestamp: 3, content: "Next question" },
+		];
+
+		const blocks = buildReplayPromptBlocksForTest(messages, true);
+		expect(blocks).toContainEqual(preview);
+		expect(blocks).toContainEqual(followUp);
+		expect(blocks[0]).toMatchObject({ type: "text", text: expect.stringContaining("<conversation_history>") });
+		expect(blocks.at(-1)).toEqual({ type: "text", text: "Next question" });
+
+		const omitted = buildReplayPromptBlocksForTest(messages, false);
+		expect(omitted.some(block => block.type === "image")).toBe(false);
+	});
+
+	test("agent mode refuses video-bearing requests before dispatch", async () => {
+		const dir = makeTempDir("@agy-agent-video-");
+		const model = makeAgyModel();
+		const context: Context = {
+			messages: [
+				{
+					role: "user",
+					timestamp: 1,
+					content: "Inspect clip",
+					videoReferences: [
+						{
+							type: "video",
+							videoId: "clip",
+							mimeType: "video/mp4",
+							sourcePath: "/tmp/clip.mp4",
+							codexPreview: {
+								durationSeconds: 1,
+								width: 16,
+								height: 16,
+								frames: [{ timestamp_seconds: 0.5, image_url: "data:image/jpeg;base64,YQ==" }],
+							},
+						},
+					],
+				},
+			],
+		};
+		const result = await streamAntigravityAcp(model, context, {
+			providerSessionState: createStateMap(),
+			sessionId: "sess-agent-video",
+			antigravityAcp: {
+				cliPath: process.execPath,
+				cliArgs: [FIXTURE_AGENT],
+				cwd: dir.path(),
+				mode: "agent",
+			},
+		}).result();
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain("bridge mode");
 	});
 
 	test("reports modelSupportsMaintenanceCalls and provider-details accurately", () => {

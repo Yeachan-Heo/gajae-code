@@ -49,7 +49,7 @@ import {
 } from "../../sdk/acp";
 import { hasAcpFinalTextContent, resolveAcpFinalText } from "../../sdk/acp/final-text";
 import type { SessionLifecycleMcpServer } from "../../sdk/acp/mcp";
-import { readBrokerDiscovery } from "../../sdk/broker/discovery";
+import { readAcpParentBootstrap, readBrokerDiscovery } from "../../sdk/broker/discovery";
 import { ensureBroker } from "../../sdk/broker/ensure";
 import { brokerLockRefusalApiMessage, normalizeBrokerLockRefusalError } from "../../sdk/broker/lock-refusal";
 import { canonicalSessionCwd } from "../../sdk/broker/session-index";
@@ -93,6 +93,7 @@ import {
 	type AcpIndexedSessionRow,
 	type AcpSessionHistoryRow,
 	AcpSessionListCursors,
+	type AcpSessionListPage,
 	acpSessionInfos,
 	listAcpSavedTranscripts,
 	mergeAcpSessionHistory,
@@ -325,7 +326,12 @@ type UncertainPromptRecoveryResult =
 	| { kind: "ownership_lost" };
 type PromptPhaseOwner = PromptWaiter | "background" | undefined;
 
-type BrokerConnection = { adapter: AcpSdkAdapter; client: SdkClient };
+type BrokerConnection = {
+	adapter: AcpSdkAdapter;
+	client: SdkClient;
+	hostSessionStorageModule?: string;
+	hostSessionStorageIdentity?: string;
+};
 type PendingAttachment = { epoch: number; task: Promise<void> };
 
 type PromptAdmissionSettlement = { kind: "cancelled" } | { kind: "rejected"; error: AcpSdkAdapterError };
@@ -479,6 +485,7 @@ type BrokerSession = {
 	sessionId: string;
 	locator?: { cwd?: string; worktreeRoot?: string | null; stateRoot?: string };
 	live?: boolean;
+	terminal?: boolean;
 	endpointGeneration?: number;
 	endpointMtimeMs?: number;
 	filesystemScope?: string;
@@ -606,6 +613,7 @@ function acpIndexedSessionRows(
 		rows.push({
 			sessionId: value.sessionId,
 			cwd: value.locator.cwd,
+			...(value.terminal === true ? { terminal: true } : {}),
 			...(typeof value.title === "string" && value.title ? { title: value.title } : {}),
 			...(activityMs === undefined ? {} : { activityMs }),
 		});
@@ -2415,20 +2423,35 @@ export class AcpAgent implements AcpAgentHandlers {
 	async listSessions(params: ListSessionsRequest): Promise<ListSessionsResponse> {
 		if (params.cwd) this.#assertAbsoluteCwd(params.cwd);
 		const canonicalCwd = params.cwd ? await canonicalSessionCwd(params.cwd) : undefined;
-		const page = params.cursor
-			? this.#sessionListCursors.resume(params.cursor, canonicalCwd)
-			: this.#sessionListCursors.start(canonicalCwd, await this.#sessionHistory(params.cwd, canonicalCwd));
+		let page: AcpSessionListPage;
+		if (params.cursor) {
+			// A continuation serves its immutable local snapshot; it must not require a live broker.
+			page = this.#sessionListCursors.resume(params.cursor, canonicalCwd);
+		} else {
+			const connection = await this.#brokerConnection();
+			page = this.#sessionListCursors.start(
+				canonicalCwd,
+				await this.#sessionHistory(connection, params.cwd, canonicalCwd),
+				connection.hostSessionStorageModule,
+				connection.hostSessionStorageIdentity,
+			);
+		}
 		return {
-			sessions: await acpSessionInfos(page.rows, this.#knownSessionMetadata),
+			sessions: await acpSessionInfos(page.rows, this.#knownSessionMetadata, {
+				agentDir: this.#agentDir,
+				...(page.hostSessionStorageModule ? { brokerVerifiedModule: page.hostSessionStorageModule } : {}),
+				...(page.hostSessionStorageIdentity ? { brokerVerifiedIdentity: page.hostSessionStorageIdentity } : {}),
+			}),
 			...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
 		};
 	}
 
 	async #sessionHistory(
+		connection: BrokerConnection,
 		cwd: string | null | undefined,
 		canonicalCwd: string | undefined,
 	): Promise<AcpSessionHistoryRow[]> {
-		const adapter = await this.#brokerAdapter();
+		const adapter = connection.adapter;
 		const listing = await collectAcpSessionList(input => adapter.global("session.list", input));
 		const listed = (Array.isArray(listing.sessions) ? listing.sessions : []).filter(item => {
 			const candidate = object(item);
@@ -2461,19 +2484,24 @@ export class AcpAgent implements AcpAgentHandlers {
 			scopedIds.add(candidate.sessionId);
 			scoped.push(session);
 		}
-		const transcripts = await listAcpSavedTranscripts({
+		const saved = await listAcpSavedTranscripts({
 			agentDir: this.#agentDir,
 			...(cwd ? { cwd, canonicalCwd } : {}),
+			...(connection.hostSessionStorageModule ? { brokerVerifiedModule: connection.hostSessionStorageModule } : {}),
+			...(connection.hostSessionStorageIdentity
+				? { brokerVerifiedIdentity: connection.hostSessionStorageIdentity }
+				: {}),
 		});
 		const visibleScoped = scoped.filter(session => {
 			const candidate = object(session) as BrokerSession | undefined;
 			if (candidate?.filesystemScope === "cwd") return false;
-			return typeof candidate?.sessionId !== "string" || !transcripts.confinedSessionIds.has(candidate.sessionId);
+			return typeof candidate?.sessionId !== "string" || !saved.confinedSessionIds.has(candidate.sessionId);
 		});
 		return mergeAcpSessionHistory(
 			acpIndexedSessionRows(visibleScoped, this.#knownSessionMetadata),
 			indexedIds,
-			transcripts.transcripts.filter(transcript => !this.#ephemeralSessionIds.has(transcript.sessionId)),
+			saved.transcripts.filter(transcript => !this.#ephemeralSessionIds.has(transcript.sessionId)),
+			{ hostStored: saved.hostStored },
 		);
 	}
 
@@ -5446,9 +5474,11 @@ export class AcpAgent implements AcpAgentHandlers {
 				await ensureBroker({ agentDir: this.#agentDir });
 				const discovery = await readSdkBrokerDiscovery(this.#agentDir);
 				if (!discovery) throw new AcpSdkAdapterError("unavailable", "SDK broker discovery is unavailable.");
+				const acpBootstrapToken = await readAcpParentBootstrap(this.#agentDir);
 				this.#brokerEndpoint = { connection: pending, url: discovery.url, token: discovery.token };
 				const client = await SdkClient.connect(discovery.url, discovery.token, {
 					...ACP_SESSION_RECONNECT,
+					...(acpBootstrapToken === null ? {} : { acpParentEnrollment: true, acpBootstrapToken }),
 				});
 				const adapter = new AcpSdkAdapter({ client });
 				adapter.onReconnectFailed(() => {
@@ -5456,7 +5486,16 @@ export class AcpAgent implements AcpAgentHandlers {
 					void adapter.close().catch(() => undefined);
 				});
 				await adapter.start();
-				return { adapter, client };
+				return {
+					adapter,
+					client,
+					...(discovery.hostSessionStorageModule
+						? { hostSessionStorageModule: discovery.hostSessionStorageModule }
+						: {}),
+					...(discovery.hostSessionStorageIdentity
+						? { hostSessionStorageIdentity: discovery.hostSessionStorageIdentity }
+						: {}),
+				};
 			})();
 			this.#broker = pending;
 		}
@@ -5887,6 +5926,10 @@ export class AcpAgent implements AcpAgentHandlers {
 		let publicationGeneration = ingressPublicationGeneration ?? record.publicationGeneration;
 		const outcome = event.type === "agent_end" || event.type === "agent_failed" ? terminalOutcome(event) : undefined;
 		const isTerminal = event.type === "agent_end" || (event.type === "agent_failed" && outcome?.kind === "failed");
+		// Session-scoped model identity updates need no prompt correlation, but a
+		// frame naming another session must never publish into this one.
+		const sessionScopedModelChanged = !isTerminal && event.type === "model_changed";
+		if (sessionScopedModelChanged && !sdkFrameBelongsToSession(frame, event, id)) return;
 		if (event.type === "notice" && event.source === "autorouting" && typeof event.message === "string") {
 			record.routingInactiveNotice = event.message;
 			return;
@@ -6099,8 +6142,13 @@ export class AcpAgent implements AcpAgentHandlers {
 				this.#settlePrompt(id, record, activePrompt);
 			}
 		}
-		if (!isTerminal && derivedCorrelation === undefined) return;
-		if (!isTerminal && hasCorrelation(correlation) && !this.#ownsControlTurn(record, correlation)) {
+		if (!isTerminal && derivedCorrelation === undefined && !sessionScopedModelChanged) return;
+		if (
+			!isTerminal &&
+			!sessionScopedModelChanged &&
+			hasCorrelation(correlation) &&
+			!this.#ownsControlTurn(record, correlation)
+		) {
 			if (!activePrompt || activePrompt.settled) {
 				this.#holdForControlTurn(record, frame, publicationGeneration);
 				return;
@@ -6114,7 +6162,7 @@ export class AcpAgent implements AcpAgentHandlers {
 				return;
 			}
 		}
-		if (settledCorrelation) {
+		if (!sessionScopedModelChanged && settledCorrelation) {
 			// Frames for an already-settled correlation stay closed until an active prompt
 			// acknowledges the exact same identity.
 			if (activePrompt && !activePrompt.settled && !activePrompt.acknowledged) {
@@ -6152,6 +6200,7 @@ export class AcpAgent implements AcpAgentHandlers {
 		}
 		const mapperOptions = {
 			cwd: record.cwd,
+			agentDir: this.#agentDir,
 			getToolArgs: (id: string) => record.toolArgs.get(id),
 			getMessageProgress: (message: unknown) => {
 				if (!object(message)) return undefined;
@@ -6169,7 +6218,9 @@ export class AcpAgent implements AcpAgentHandlers {
 				: mapAgentWireEventPayloadToAcpSessionUpdates(wirePayload as never, id, mapperOptions)
 			: event.type === "agent_failed" && object(event.error)
 				? mapAgentSessionEventToAcpSessionUpdates(event as unknown as AgentSessionEvent, id, mapperOptions)
-				: [];
+				: sessionScopedModelChanged
+					? mapAgentSessionEventToAcpSessionUpdates(event as unknown as AgentSessionEvent, id, mapperOptions)
+					: [];
 		for (const notification of notifications) {
 			if (
 				promptOwner &&
@@ -7069,7 +7120,7 @@ export class AcpAgent implements AcpAgentHandlers {
 					isError: true,
 				} as never,
 				id,
-				{ cwd, getToolArgs: () => tool.args },
+				{ cwd, agentDir: this.#agentDir, getToolArgs: () => tool.args },
 			)) {
 				const record = this.#sessions.get(id);
 				if (!record || record.adapter !== expectedAdapter) return undefined;
@@ -7341,7 +7392,11 @@ export class AcpAgent implements AcpAgentHandlers {
 							isError: message.isError === true,
 						} as never,
 						id,
-						{ cwd: record.cwd, getToolArgs: toolCallId => replayTools.get(toolCallId)?.args },
+						{
+							cwd: record.cwd,
+							agentDir: this.#agentDir,
+							getToolArgs: toolCallId => replayTools.get(toolCallId)?.args,
+						},
 					)) {
 						await this.#publishSessionUpdate(id, notification, adapter);
 					}

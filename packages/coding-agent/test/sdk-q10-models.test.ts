@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { ThinkingLevel } from "@gajae-code/agent-core";
 import { type Api, Effort, type Model } from "@gajae-code/ai";
+import { modelSupportsThinkingOff } from "../src/sdk";
 import { projectQ10Models } from "../src/sdk/models.js";
 
 const thinking = {
@@ -61,6 +62,20 @@ describe("Q10 model projection", () => {
 		const rows = projectQ10Models({ models: [noOff, withOff] });
 		expect(rows[0]?.thinking.validLevels).toEqual([Effort.Low, Effort.Medium, Effort.High]);
 		expect(rows[1]?.thinking.validLevels).toEqual([ThinkingLevel.Off, Effort.Low, Effort.Medium, Effort.High]);
+		expect(modelSupportsThinkingOff(noOff)).toBe(false);
+		expect(modelSupportsThinkingOff(withOff)).toBe(true);
+	});
+
+	it("distinguishes native MiniMax always-on routes from toggles and endpoint overrides", () => {
+		for (const route of [
+			{ provider: "minimax", api: "anthropic-messages", baseUrl: "https://api.minimax.io/anthropic" },
+			{ provider: "minimax-code-cn", api: "openai-completions", baseUrl: "https://api.minimaxi.com/v1" },
+		]) {
+			const native = model({ ...route, id: "MiniMax-M2.7", thinking: undefined });
+			expect(modelSupportsThinkingOff(native)).toBe(false);
+			expect(modelSupportsThinkingOff({ ...native, id: "MiniMax-M3" })).toBe(true);
+			expect(modelSupportsThinkingOff({ ...native, baseUrl: "https://example.invalid/v1" })).toBe(true);
+		}
 	});
 
 	it("projects an advertised default-Off state without inventing an effort defaultLevel", () => {

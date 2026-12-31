@@ -1,7 +1,12 @@
 import { readFileSync } from "node:fs";
 import { $credentialEnv } from "@gajae-code/utils";
 import { registerProviderSafetyStopModel } from "./adapter-internals/provider-safety-stop";
-import { getAnthropicCacheWriteOneHourRate, getAnthropicModelCost, getOpenAIModelCost } from "./model-pricing";
+import {
+	getAnthropicCacheWriteOneHourRate,
+	getAnthropicModelCost,
+	getNodecodeModelCost,
+	getOpenAIModelCost,
+} from "./model-pricing";
 import { isRetiredModelKey } from "./model-retirements";
 import { applyGeneratedModelPolicies, Effort } from "./model-thinking";
 // `with { type: "file" }` is embedded by `bun build --compile` and resolves to
@@ -10,7 +15,7 @@ import { applyGeneratedModelPolicies, Effort } from "./model-thinking";
 // NOT emitted into the bunfs, and its cwd-fallback masks the failure whenever
 // the process runs inside a repo checkout — see PR body for the minimal repro.
 import modelsJsonPath from "./models.json" with { type: "file" };
-import type { Api, KnownProvider, Model, ModelCost, Usage } from "./types";
+import type { Api, KnownProvider, LongContextPricing, Model, ModelCost, Usage } from "./types";
 
 /**
  * Static bundled model registry loaded lazily from `models.json`.
@@ -143,11 +148,20 @@ export function getBundledModels(provider: GeneratedProvider): Model<Api>[] {
 	return models ? (Array.from(models.values()) as Model<Api>[]) : [];
 }
 
-/** OpenRouter's tier comes from its own discovery payload (pricing.overrides), not a canonical table. */
+/** OpenRouter and AI API prompt-length tiers come from discovery payloads, not canonical tables. */
 function getDiscoveredLongContextCost<TApi extends Api>(
 	model: Model<TApi>,
 	inputTokens: number,
 ): ModelCost | undefined {
+	if (model.longContextPricingTiers !== undefined) {
+		let matched: LongContextPricing | undefined;
+		for (const tier of model.longContextPricingTiers) {
+			if (inputTokens > tier.threshold && (matched === undefined || tier.threshold > matched.threshold)) {
+				matched = tier;
+			}
+		}
+		return matched?.cost;
+	}
 	if (model.provider !== "openrouter" || !model.longContextPricing) return undefined;
 	return inputTokens > model.longContextPricing.threshold ? model.longContextPricing.cost : undefined;
 }
@@ -157,6 +171,7 @@ export function calculateCost<TApi extends Api>(model: Model<TApi>, usage: Usage
 	const pricing =
 		getAnthropicModelCost(model, inputTokens) ??
 		getOpenAIModelCost(model, inputTokens) ??
+		getNodecodeModelCost(model, inputTokens) ??
 		getDiscoveredLongContextCost(model, inputTokens) ??
 		model.cost;
 	usage.cost.input = (pricing.input / 1000000) * usage.input;

@@ -41,6 +41,7 @@ import {
 	hasAnthropicModelSamplingRestrictions,
 	isMiniMaxM4AnthropicModel,
 	mapEffortToAnthropicAdaptiveEffort,
+	modelUsesSampledVideoFrames,
 	requiresAnthropicThinkingDisableWhenOff,
 	supportsAnthropicAdaptiveThinkingDisplay as supportsAdaptiveThinkingDisplay,
 	supportsAnthropicOnDemandCompaction,
@@ -129,6 +130,7 @@ import {
 	isCompleteJson,
 	parseJsonWithRepair,
 	parseStreamingJson,
+	shouldRefreshStreamingPartialJson,
 } from "../utils/json-parse";
 import { parseGitHubCopilotApiKey } from "../utils/oauth/github-copilot";
 import { GLM_ZCODE_ANTHROPIC_BASE_URL } from "../utils/oauth/glm-zcode";
@@ -2764,6 +2766,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 			const summarizedThinking =
 				(params.thinking as { display?: AnthropicThinkingDisplay } | undefined)?.display === "summarized";
 			const reasoningBuffers = new WeakMap<object, string>();
+			const toolCallLastParsedLength = new WeakMap<ToolCall, number>();
 			const getBlockByAnthropicIndex = (anthropicIndex: number) => {
 				const block = blocksByAnthropicIndex.get(anthropicIndex);
 				if (!block) return { block: undefined, contentIndex: -1 };
@@ -3119,7 +3122,17 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 									}
 									const jsonDelta = rawJsonDelta;
 									block.partialJson += jsonDelta;
-									block.arguments = parseStreamingJson(block.partialJson);
+									const lastParsedArgsLength = toolCallLastParsedLength.get(block) ?? 0;
+									if (
+										shouldRefreshStreamingPartialJson(
+											block.partialJson.length,
+											lastParsedArgsLength,
+											jsonDelta.length,
+										)
+									) {
+										block.arguments = parseStreamingJson(block.partialJson);
+										toolCallLastParsedLength.set(block, block.partialJson.length);
+									}
 									stream.push({
 										type: "toolcall_delta",
 										contentIndex: index,
@@ -3195,6 +3208,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 										captureUnicodeEscapeEvidence(block, block.partialJson);
 									}
 									delete (block as { partialJson?: string }).partialJson;
+									toolCallLastParsedLength.delete(block);
 									stream.push({
 										type: "toolcall_end",
 										contentIndex: index,
@@ -3778,10 +3792,18 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 					block.incompleteArguments = true;
 					block.incompleteArgumentsReason = "truncated";
 					if (block.partialJson.trim()) {
-						block.arguments = parseStreamingJson(block.partialJson);
+						const parsedArguments: unknown = parseStreamingJson(block.partialJson);
+						if (
+							parsedArguments !== null &&
+							typeof parsedArguments === "object" &&
+							!Array.isArray(parsedArguments)
+						) {
+							block.arguments = parsedArguments as Record<string, unknown>;
+						}
 						captureUnicodeEscapeEvidence(block, block.partialJson);
 					}
 					delete (block as { partialJson?: string }).partialJson;
+					toolCallLastParsedLength.delete(block);
 				}
 			}
 			blocksByAnthropicIndex.clear();
@@ -3821,6 +3843,20 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 			stream.end();
 		} catch (error) {
 			for (const block of output.content) {
+				if (block.type === "toolCall") {
+					const partialJson = (block as { partialJson?: string }).partialJson;
+					if (typeof partialJson === "string" && partialJson.trim()) {
+						const parsedArguments: unknown = parseStreamingJson(partialJson);
+						if (
+							parsedArguments !== null &&
+							typeof parsedArguments === "object" &&
+							!Array.isArray(parsedArguments)
+						) {
+							block.arguments = parsedArguments as Record<string, unknown>;
+						}
+						captureUnicodeEscapeEvidence(block, partialJson);
+					}
+				}
 				delete (block as { index?: number }).index;
 				delete (block as { partialJson?: string }).partialJson;
 			}
@@ -4746,6 +4782,9 @@ function buildParams(
 		...(options?.compaction ? { appendTrailingContinue: false } : {}),
 		baseUrl: effectiveBaseUrl,
 		endpointConfiguration: options?.endpointConfiguration,
+		sampledVideoFrames:
+			modelUsesSampledVideoFrames(model, effectiveBaseUrl) &&
+			context.tools?.some(tool => tool.name === "video_read") === true,
 	};
 
 	const params: AnthropicSamplingParams = {
@@ -5088,6 +5127,8 @@ export function convertAnthropicMessages(
 		baseUrl?: string;
 		/** Trusted routing configuration used to recognize the configured Foundry endpoint. */
 		endpointConfiguration?: EndpointConfiguration;
+		/** Project sampled preview frames and local video_read results into ordinary image blocks. */
+		sampledVideoFrames?: boolean;
 	},
 ): MessageParam[] {
 	const params: MessageParam[] = [];

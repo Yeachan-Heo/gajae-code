@@ -72,3 +72,14 @@ export function formatBunRuntimeError(opts: {
 	}
 	return `${lines.join("\n")}\n`;
 }
+
+/**
+ * True when `moduleUrl` is a Bun standalone-binary module.
+ * Bun rewrites `import.meta.url` for every module bundled into the executable
+ * to an embedded virtual-filesystem path (`$bunfs`, `~BUN`, or `%7EBUN`).
+ * This does not read the environment. `PI_COMPILED` is not evidence: a project
+ * `.env` can declare it, and the launching shell can export it.
+ */
+export function isEmbeddedCompiledModule(moduleUrl: string = import.meta.url): boolean {
+	return moduleUrl.includes("$bunfs") || moduleUrl.includes("~BUN") || moduleUrl.includes("%7EBUN");
+}

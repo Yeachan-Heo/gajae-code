@@ -130,7 +130,7 @@ async function createManagedPersistedSession(
 }
 
 async function appendResidentPayloads(sm: SessionManager, label: string): Promise<string[]> {
-	const texts = Array.from({ length: 3 }, (_, index) => `${label} ${index} ${"r".repeat(4096)}`);
+	const texts = Array.from({ length: 3 }, (_, index) => `${label} ${index} ${"r".repeat(16_384)}`);
 	for (const text of texts) sm.appendMessage(assistantMessage(text));
 	await sm.flush();
 	return texts;
@@ -371,10 +371,10 @@ async function stageMemoryGuardRecovery(
 
 describe("resident-store transition seam", () => {
 	it("B1-T1 adopts a managed session from a different workspace under the same agent directory and persists to it", async () => {
-		const aText = `cross-workspace A ${"a".repeat(4096)}`;
+		const aText = `cross-workspace A ${"a".repeat(16_384)}`;
 		const a = await createManagedPersistedSession(aText);
 		await a.sm.close();
-		const bText = `cross-workspace B ${"b".repeat(4096)}`;
+		const bText = `cross-workspace B ${"b".repeat(16_384)}`;
 		const b = await createManagedPersistedSession(bText);
 		try {
 			expect(path.dirname(a.sessionFile)).not.toBe(path.dirname(b.sessionFile));
@@ -382,7 +382,7 @@ describe("resident-store transition seam", () => {
 			await expect(b.sm.setSessionFile(a.sessionFile)).resolves.toBeUndefined();
 			expect(b.sm.getSessionFile()).toBe(a.sessionFile);
 			expectReadable(b.sm, aText);
-			const appended = `cross-workspace appended ${"x".repeat(4096)}`;
+			const appended = `cross-workspace appended ${"x".repeat(16_384)}`;
 			b.sm.appendMessage(assistantMessage(appended));
 			await b.sm.flush();
 			expect(fs.readFileSync(a.sessionFile, "utf8")).toContain(appended);
@@ -403,9 +403,9 @@ describe("resident-store transition seam", () => {
 	it.skipIf(process.platform !== "linux")(
 		"B1-T2 releases the derived managed authority when a cross-workspace switch fails",
 		async () => {
-			const a = await createManagedPersistedSession(`cross-workspace rollback A ${"a".repeat(4096)}`);
+			const a = await createManagedPersistedSession(`cross-workspace rollback A ${"a".repeat(16_384)}`);
 			await a.sm.close();
-			const bText = `cross-workspace rollback B ${"b".repeat(4096)}`;
+			const bText = `cross-workspace rollback B ${"b".repeat(16_384)}`;
 			const b = await createManagedPersistedSession(bText);
 			const closes = vi.spyOn(native.RecoveryFsRoot.prototype, "close");
 			try {
@@ -420,7 +420,7 @@ describe("resident-store transition seam", () => {
 				expect(closes).toHaveBeenCalledTimes(1);
 				expect(b.sm.getSessionFile()).toBe(b.sessionFile);
 				expectReadable(b.sm, bText);
-				const appended = `cross-workspace rollback appended ${"r".repeat(4096)}`;
+				const appended = `cross-workspace rollback appended ${"r".repeat(16_384)}`;
 				b.sm.appendMessage(assistantMessage(appended));
 				await b.sm.flush();
 				expect(fs.readFileSync(b.sessionFile, "utf8")).toContain(appended);
@@ -431,11 +431,11 @@ describe("resident-store transition seam", () => {
 	);
 
 	it("B1-T3 rejects a managed session-file switch to a directory outside the managed root", async () => {
-		const managedText = `containment ${"c".repeat(4096)}`;
+		const managedText = `containment ${"c".repeat(16_384)}`;
 		const managed = await createManagedPersistedSession(managedText);
 		const outsideCwd = makeTempDir("gjc-resident-transition-outside-");
 		const outside = SessionManager.create(outsideCwd, path.join(outsideCwd, "sessions"));
-		outside.appendMessage(assistantMessage(`outside ${"o".repeat(4096)}`));
+		outside.appendMessage(assistantMessage(`outside ${"o".repeat(16_384)}`));
 		await outside.ensureOnDisk();
 		await outside.flush();
 		const outsideFile = outside.getSessionFile();
@@ -453,10 +453,10 @@ describe("resident-store transition seam", () => {
 	});
 
 	it("B1-T4 fails closed when a new session is started after a cross-workspace adoption", async () => {
-		const aText = `cross-workspace fork A ${"a".repeat(4096)}`;
+		const aText = `cross-workspace fork A ${"a".repeat(16_384)}`;
 		const a = await createManagedPersistedSession(aText);
 		await a.sm.close();
-		const b = await createManagedPersistedSession(`cross-workspace fork B ${"b".repeat(4096)}`);
+		const b = await createManagedPersistedSession(`cross-workspace fork B ${"b".repeat(16_384)}`);
 		try {
 			await expect(b.sm.setSessionFile(a.sessionFile)).resolves.toBeUndefined();
 			await expect(b.sm.fork()).rejects.toThrow(/Managed (?:writer|transcript) escaped its session directory/u);
@@ -469,7 +469,7 @@ describe("resident-store transition seam", () => {
 	});
 
 	it("T5a installs the staged prepared-session pair after candidate disk failure and disposes the predecessor", async () => {
-		const predecessor = await createPersistedSession(`prepared predecessor ${"p".repeat(4096)}`);
+		const predecessor = await createPersistedSession(`prepared predecessor ${"p".repeat(16_384)}`);
 		const prepared = await predecessor.sm.prepareNewSession();
 		predecessor.sm.appendPreparedCustomMessageEntry(prepared, "large", LARGE_DISK_PAYLOAD, true);
 		const restoreRootMode = poisonResidentCacheRootMode();
@@ -488,7 +488,7 @@ describe("resident-store transition seam", () => {
 	});
 
 	it("T5a verifies staged resident references before installing a fallback", async () => {
-		const predecessorText = `staged verification predecessor ${"p".repeat(4096)}`;
+		const predecessorText = `staged verification predecessor ${"p".repeat(16_384)}`;
 		const predecessor = await createPersistedSession(predecessorText);
 		const prepared = await predecessor.sm.prepareNewSession();
 		predecessor.sm.appendPreparedCustomMessageEntry(prepared, "large", LARGE_DISK_PAYLOAD, true);
@@ -524,7 +524,7 @@ describe("resident-store transition seam", () => {
 	});
 
 	it("T5a rethrows generic preparation errors without replacing the predecessor", async () => {
-		const predecessorText = `generic prepare predecessor ${"p".repeat(4096)}`;
+		const predecessorText = `generic prepare predecessor ${"p".repeat(16_384)}`;
 		const predecessor = await createPersistedSession(predecessorText);
 		const prepared = await predecessor.sm.prepareNewSession();
 		predecessor.sm.appendPreparedCustomMessageEntry(prepared, "large", LARGE_DISK_PAYLOAD, true);
@@ -551,7 +551,7 @@ describe("resident-store transition seam", () => {
 	});
 
 	it("T5a round-trips a >1 MiB prepared payload from the committed disk store and disposes the predecessor last", async () => {
-		const predecessor = await createPersistedSession(`prepared success predecessor ${"p".repeat(4096)}`);
+		const predecessor = await createPersistedSession(`prepared success predecessor ${"p".repeat(16_384)}`);
 		const prepared = await predecessor.sm.prepareNewSession();
 		predecessor.sm.appendPreparedCustomMessageEntry(prepared, "large", LARGE_DISK_PAYLOAD, true);
 		try {
@@ -571,9 +571,9 @@ describe("resident-store transition seam", () => {
 	});
 
 	it("T5b retains the live session, resident store, and breadcrumb when setSessionFile preparation fails", async () => {
-		const target = await createPersistedSession(`switch target ${"t".repeat(4096)}`);
+		const target = await createPersistedSession(`switch target ${"t".repeat(16_384)}`);
 		await target.sm.close();
-		const predecessorText = `switch predecessor ${"p".repeat(4096)}`;
+		const predecessorText = `switch predecessor ${"p".repeat(16_384)}`;
 		const predecessor = await createPersistedSession(predecessorText);
 		const breadcrumb = await overwriteBreadcrumb("set-session-file");
 		const restoreRootMode = poisonResidentCacheRootMode();
@@ -594,7 +594,7 @@ describe("resident-store transition seam", () => {
 	});
 
 	it("T5b rejects a malformed switch candidate without mutating the live predecessor", async () => {
-		const predecessorText = `malformed switch predecessor ${"p".repeat(4096)}`;
+		const predecessorText = `malformed switch predecessor ${"p".repeat(16_384)}`;
 		const predecessor = await createPersistedSession(predecessorText);
 		const corruptFile = path.join(makeTempDir("gjc-resident-transition-corrupt-"), "corrupt.jsonl");
 		fs.writeFileSync(corruptFile, "{ malformed JSONL\n", { mode: 0o600 });
@@ -611,8 +611,8 @@ describe("resident-store transition seam", () => {
 	});
 
 	it("T5b preserves cached resident content after a live cache-root symlink swap", async () => {
-		const firstText = `symlink-swap first ${"a".repeat(4096)}`;
-		const secondText = `symlink-swap second ${"b".repeat(4096)}`;
+		const firstText = `symlink-swap first ${"a".repeat(16_384)}`;
+		const secondText = `symlink-swap second ${"b".repeat(16_384)}`;
 		const predecessor = await createPersistedSession(firstText);
 		const cacheRoot = residentCacheRoot();
 		const backup = path.join(makeTempDir("gjc-resident-transition-cache-backup-"), "verified-cache");
@@ -636,7 +636,7 @@ describe("resident-store transition seam", () => {
 	});
 
 	it("T5b recovers every persisted resident blob beyond the buffer LRU after a cache-root swap", async () => {
-		const firstText = `demotion fallback first ${"f".repeat(4096)}`;
+		const firstText = `demotion fallback first ${"f".repeat(16_384)}`;
 		const predecessor = await createPersistedSession(firstText);
 		const payloads = Array.from({ length: DEMOTION_RECOVERY_PAYLOAD_COUNT }, (_, index) =>
 			demotionRecoveryPayload(index),
@@ -653,7 +653,7 @@ describe("resident-store transition seam", () => {
 		fs.mkdirSync(attacker, { mode: 0o700 });
 		fs.renameSync(cacheRoot, backup);
 		fs.symlinkSync(attacker, cacheRoot, "dir");
-		const triggerText = `demotion fallback trigger ${"t".repeat(4096)}`;
+		const triggerText = `demotion fallback trigger ${"t".repeat(16_384)}`;
 		try {
 			predecessor.sm.appendMessage(assistantMessage(triggerText));
 			expect(messageTexts(predecessor.sm)).toEqual([firstText, ...payloads, triggerText]);
@@ -669,14 +669,14 @@ describe("resident-store transition seam", () => {
 	});
 
 	it("T5b falls back to memory when a live switch cannot create a resident cache instance", async () => {
-		const target = await createPersistedSession(`readonly switch target ${"t".repeat(4096)}`);
+		const target = await createPersistedSession(`readonly switch target ${"t".repeat(16_384)}`);
 		await target.sm.close();
-		const predecessor = await createPersistedSession(`readonly switch predecessor ${"p".repeat(4096)}`);
+		const predecessor = await createPersistedSession(`readonly switch predecessor ${"p".repeat(16_384)}`);
 		const restoreRootMode = makeResidentCacheRootReadOnly();
 		try {
 			await expect(predecessor.sm.setSessionFile(target.sessionFile)).resolves.toBeUndefined();
 			expect(predecessor.sm.getSessionFile()).toBe(target.sessionFile);
-			expectReadable(predecessor.sm, `readonly switch target ${"t".repeat(4096)}`);
+			expectReadable(predecessor.sm, `readonly switch target ${"t".repeat(16_384)}`);
 			expect(predecessor.sm.getObservabilityStatsForTests().residentCacheAdoptFallbackCount).toBe(1);
 			expect(predecessor.sm.getObservabilityStatsForTests().residentCacheTrustRejectCount).toBe(1);
 		} finally {
@@ -686,7 +686,7 @@ describe("resident-store transition seam", () => {
 	});
 
 	it("T5b retains the predecessor after fork and restoreState preparation failures", async () => {
-		const forkText = `fork predecessor ${"f".repeat(4096)}`;
+		const forkText = `fork predecessor ${"f".repeat(16_384)}`;
 		const forkPredecessor = await createPersistedSession(forkText);
 		const forkInventoryBefore = fs
 			.readdirSync(path.dirname(forkPredecessor.sessionFile))
@@ -711,7 +711,7 @@ describe("resident-store transition seam", () => {
 			await forkPredecessor.sm.close();
 		}
 
-		const restoreText = `restore predecessor ${"r".repeat(4096)}`;
+		const restoreText = `restore predecessor ${"r".repeat(16_384)}`;
 		const restorePredecessor = await createPersistedSession(restoreText);
 		const snapshot = restorePredecessor.sm.captureState();
 		const restoreStateRootMode = poisonResidentCacheRootMode();
@@ -728,7 +728,7 @@ describe("resident-store transition seam", () => {
 	});
 
 	it("T5b opens a poisoned-root session with a memory fallback and no resident cache directory", async () => {
-		const text = `open fallback ${"o".repeat(4096)}`;
+		const text = `open fallback ${"o".repeat(16_384)}`;
 		const source = await createPersistedSession(text);
 		await source.sm.close();
 		const root = residentCacheRoot();
@@ -779,10 +779,10 @@ describe("resident-store transition seam", () => {
 
 	it("T5d rolls back live-switch candidates for every resident write and index-build failure seam", async () => {
 		for (const failure of residentTransitionFailures) {
-			const target = await createPersistedSession(`switch target ${failure.label} ${"t".repeat(4096)}`);
+			const target = await createPersistedSession(`switch target ${failure.label} ${"t".repeat(16_384)}`);
 			await appendResidentPayloads(target.sm, `switch target ${failure.label}`);
 			await target.sm.close();
-			const predecessorText = `switch predecessor ${failure.label} ${"p".repeat(4096)}`;
+			const predecessorText = `switch predecessor ${failure.label} ${"p".repeat(16_384)}`;
 			const predecessor = await createPersistedSession(predecessorText);
 			try {
 				await expectResidentTransitionFailure(failure, () => predecessor.sm.setSessionFile(target.sessionFile), 4);
@@ -801,8 +801,8 @@ describe("resident-store transition seam", () => {
 			for (const failure of residentTransitionFailures) {
 				const predecessor =
 					destination === "managed"
-						? await createManagedPersistedSession(`fork managed ${failure.label} ${"m".repeat(4096)}`)
-						: await createPersistedSession(`fork explicit ${failure.label} ${"e".repeat(4096)}`);
+						? await createManagedPersistedSession(`fork managed ${failure.label} ${"m".repeat(16_384)}`)
+						: await createPersistedSession(`fork explicit ${failure.label} ${"e".repeat(16_384)}`);
 				await appendResidentPayloads(predecessor.sm, `fork ${destination} ${failure.label}`);
 				const transcriptDirectory = path.dirname(predecessor.sessionFile);
 				const transcriptInventory = fs
@@ -830,7 +830,7 @@ describe("resident-store transition seam", () => {
 
 	it("T5d removes fork transcripts when post-publication identity capture fails", async () => {
 		for (const destination of ["explicit", "managed"] as const) {
-			const text = `fork identity capture ${destination} ${"f".repeat(4096)}`;
+			const text = `fork identity capture ${destination} ${"f".repeat(16_384)}`;
 			const predecessor =
 				destination === "managed" ? await createManagedPersistedSession(text) : await createPersistedSession(text);
 			const transcriptDirectory = path.dirname(predecessor.sessionFile);
@@ -860,7 +860,7 @@ describe("resident-store transition seam", () => {
 
 	it("T5d removes custom-storage fork transcripts when post-publication snapshot capture fails", async () => {
 		const storage = new MemorySessionStorage();
-		const predecessorText = `custom storage fork predecessor ${"c".repeat(4096)}`;
+		const predecessorText = `custom storage fork predecessor ${"c".repeat(16_384)}`;
 		const predecessor = SessionManager.create("/custom-storage", "/sessions", storage);
 		predecessor.appendMessage(assistantMessage(predecessorText));
 		await predecessor.ensureOnDisk();
@@ -881,7 +881,7 @@ describe("resident-store transition seam", () => {
 			expect(storage.listFilesSync("/sessions", "*.jsonl").sort()).toEqual(transcriptInventory);
 			expectReadable(predecessor, predecessorText);
 
-			const continuedText = `custom storage fork recovery ${"r".repeat(4096)}`;
+			const continuedText = `custom storage fork recovery ${"r".repeat(16_384)}`;
 			predecessor.appendMessage(assistantMessage(continuedText));
 			await predecessor.flush();
 			expectReadable(predecessor, continuedText);
@@ -894,7 +894,7 @@ describe("resident-store transition seam", () => {
 
 	it("T5d retains move and restore predecessors for every resident write and index-build failure seam", async () => {
 		for (const failure of residentTransitionFailures) {
-			const moveText = `move predecessor ${failure.label} ${"m".repeat(4096)}`;
+			const moveText = `move predecessor ${failure.label} ${"m".repeat(16_384)}`;
 			const movePredecessor = await createPersistedSession(moveText);
 			await appendResidentPayloads(movePredecessor.sm, `move ${failure.label}`);
 			const newCwd = makeTempDir("gjc-resident-transition-move-target-");
@@ -909,7 +909,7 @@ describe("resident-store transition seam", () => {
 			}
 			expect(residentCacheDirs()).toEqual([]);
 
-			const restoreText = `restore predecessor ${failure.label} ${"r".repeat(4096)}`;
+			const restoreText = `restore predecessor ${failure.label} ${"r".repeat(16_384)}`;
 			const restorePredecessor = await createPersistedSession(restoreText);
 			await appendResidentPayloads(restorePredecessor.sm, `restore ${failure.label}`);
 			const snapshot = restorePredecessor.sm.captureState();
@@ -930,7 +930,7 @@ describe("resident-store transition seam", () => {
 			const root = makeTempDir("gjc-resident-transition-promotion-");
 			const texts = Array.from(
 				{ length: 3 },
-				(_, index) => `promotion predecessor ${failure.label} ${index} ${"p".repeat(4096)}`,
+				(_, index) => `promotion predecessor ${failure.label} ${index} ${"p".repeat(16_384)}`,
 			);
 			const staged = await stageMemoryGuardRecovery(root, path.join(root, "restore"), texts);
 			const stagingFile = staged.manager.getSessionFile();
@@ -957,8 +957,8 @@ describe("resident-store transition seam", () => {
 			for (const populated of [false, true]) {
 				const predecessor =
 					destination === "managed"
-						? await createManagedPersistedSession(`legacy managed ${String(populated)} ${"m".repeat(4096)}`)
-						: await createPersistedSession(`legacy explicit ${String(populated)} ${"e".repeat(4096)}`);
+						? await createManagedPersistedSession(`legacy managed ${String(populated)} ${"m".repeat(16_384)}`)
+						: await createPersistedSession(`legacy explicit ${String(populated)} ${"e".repeat(16_384)}`);
 				const sourceArtifacts = predecessor.sm.getArtifactsDir();
 				if (!sourceArtifacts) throw new Error("Expected source artifacts directory");
 				createLegacyResidentCacheArtifacts(sourceArtifacts, populated);
@@ -984,7 +984,7 @@ describe("resident-store transition seam", () => {
 
 	it("T5e preserves artifact_source_changed cleanup for managed and explicit legacy-cache manifests", async () => {
 		for (const destination of ["explicit", "managed"] as const) {
-			const sourceText = `legacy source change ${destination} ${"s".repeat(4096)}`;
+			const sourceText = `legacy source change ${destination} ${"s".repeat(16_384)}`;
 			const predecessor =
 				destination === "managed"
 					? await createManagedPersistedSession(sourceText)
@@ -1049,15 +1049,15 @@ describe("resident-store transition seam", () => {
 	it.skipIf(process.platform === "win32")(
 		"T5c retains the live store on rejected cold rollback and transfers candidate ownership through close",
 		async () => {
-			const targetText = `rollback live target ${"t".repeat(4096)}`;
+			const targetText = `rollback live target ${"t".repeat(16_384)}`;
 			const target = await createPersistedSession(targetText);
 			const targetId = target.sm.getSessionId();
 			const targetLeaf = target.sm.getLeafId();
 			await target.sm.close();
-			const oldText = `rollback cold prefix ${"o".repeat(4096)}`;
+			const oldText = `rollback cold prefix ${"o".repeat(16_384)}`;
 			const source = await createPersistedSession(oldText);
 			const oldId = source.sm.getLeafId();
-			const keptText = `rollback retained payload ${"k".repeat(4096)}`;
+			const keptText = `rollback retained payload ${"k".repeat(16_384)}`;
 			const keptMessage = assistantMessage(keptText);
 			const previousHook = SessionManagerTestHooks.beforeColdRollbackCommit;
 			try {
@@ -1142,7 +1142,7 @@ describe("resident-store transition seam", () => {
 					expect(fs.readFileSync(source.sessionFile, "utf8")).toBe(sourceBytes);
 					expect(fs.readFileSync(target.sessionFile, "utf8")).toBe(targetBytes);
 				}
-				const appended = `rollback continued writing ${"w".repeat(4096)}`;
+				const appended = `rollback continued writing ${"w".repeat(16_384)}`;
 				source.sm.appendMessage(assistantMessage(appended));
 				await source.sm.flush();
 				expect(fs.readFileSync(source.sessionFile, "utf8")).toContain(appended);
@@ -1162,7 +1162,7 @@ describe("resident-store transition seam", () => {
 
 	it("T6 aborts recovery promotion before staging removal when candidate preparation cannot trust the cache root", async () => {
 		const root = makeTempDir("gjc-resident-transition-recovery-prepare-");
-		const text = `recovery prepare predecessor ${"m".repeat(4096)}`;
+		const text = `recovery prepare predecessor ${"m".repeat(16_384)}`;
 		const staged = await stageMemoryGuardRecovery(root, path.join(root, "restore"), text);
 		const stagingFile = staged.manager.getSessionFile();
 		if (!stagingFile) throw new Error("Expected staged recovery transcript");
@@ -1191,7 +1191,7 @@ describe("resident-store transition seam", () => {
 		const cwd = path.join(root, "workspace");
 		fs.mkdirSync(cwd, { recursive: true });
 		const destination = SessionManager.managedDestination(cwd, getAgentDir());
-		const text = `recovery publish predecessor ${"m".repeat(4096)}`;
+		const text = `recovery publish predecessor ${"m".repeat(16_384)}`;
 		const staged = await stageMemoryGuardRecovery(root, destination, text);
 		const stagingFile = staged.manager.getSessionFile();
 		if (!stagingFile) throw new Error("Expected staged recovery transcript");

@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import * as fs from "node:fs/promises";
-import { type GeneratedProvider, getBundledModel, type Usage } from "@gajae-code/ai";
+import { type GeneratedProvider, getBundledModel } from "@gajae-code/ai/models";
+import type { Usage } from "@gajae-code/ai/types";
 import { getConfigRootDir, getStatsDbPath, redactCrashSecrets } from "@gajae-code/utils";
 import { readSessionOwnershipStats } from "./session-ownership";
 import type {

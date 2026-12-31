@@ -37,7 +37,7 @@ describe.skipIf(process.platform !== "win32")("Windows resident-cache disk gate"
 		const memoryPutSync = vi.spyOn(MemoryBlobStore.prototype, "putSync");
 		const diskStoreAdoption = vi.spyOn(EphemeralBlobStore, "adoptVerifiedDir");
 		const manager = SessionManager.create(cwd, path.join(root, "sessions"));
-		const text = `native Windows resident cache gate ${"w".repeat(4096)}`;
+		const text = `native Windows resident cache gate ${"w".repeat(16_384)}`;
 		try {
 			manager.appendMessage({ role: "user", content: text, timestamp: Date.now() });
 			await manager.ensureOnDisk();

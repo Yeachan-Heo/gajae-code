@@ -28,7 +28,7 @@ async function settleAndCollect(): Promise<void> {
 describe("SessionManager materialized cache retention", () => {
 	it("rematerializes resident-backed contexts instead of strongly caching them", async () => {
 		SessionManagerTestHooks.materializedCacheMaxBytesOverride = 1024 * 1024;
-		const text = `below-cap ${"a".repeat(1024)}`;
+		const text = `below-cap ${"a".repeat(16_384)}`;
 		const manager = createSession(text);
 		try {
 			readPair(manager, text);

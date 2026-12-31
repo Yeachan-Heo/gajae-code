@@ -572,6 +572,9 @@ function normalizeCanonicalBaseKey(rawKey: string): string | undefined {
 		if (code < 0x21 || code > 0x7e) return undefined;
 		return code >= 0x41 && code <= 0x5a ? String.fromCharCode(code + 32) : rawKey;
 	}
+	if (rawKey === "pageUp" || rawKey === "pageDown" || CANONICAL_NAMED_BASE_KEYS.has(rawKey)) {
+		return rawKey;
+	}
 	for (let i = 0; i < rawKey.length; i++) {
 		if (rawKey.charCodeAt(i) > 0x7f) return undefined;
 	}
@@ -593,49 +596,90 @@ function normalizeCanonicalBaseKey(rawKey: string): string | undefined {
 }
 
 function computeCanonicalKeyId(keyId: string): string | undefined {
-	const s = keyId.trim();
-	if (s.length === 0) return undefined;
+	const rawLen = keyId.length;
+	if (rawLen === 0) return undefined;
+	if (rawLen === 1) {
+		const code = keyId.charCodeAt(0);
+		if (code < 0x21 || code > 0x7e) return undefined;
+		return code >= 0x41 && code <= 0x5a ? String.fromCharCode(code + 32) : keyId;
+	}
 
-	let prefix: string;
+	const firstCode = keyId.charCodeAt(0);
+	const lastCode = keyId.charCodeAt(rawLen - 1);
+	const s = firstCode > 0x20 && firstCode <= 0x7e && lastCode > 0x20 && lastCode <= 0x7e ? keyId : keyId.trim();
+	const sLen = s.length;
+	if (sLen === 0) return undefined;
+	if (sLen === 1) {
+		const code = s.charCodeAt(0);
+		if (code < 0x21 || code > 0x7e) return undefined;
+		return code >= 0x41 && code <= 0x5a ? String.fromCharCode(code + 32) : s;
+	}
+
+	const firstPlus = s.indexOf("+");
+	if (firstPlus === -1) {
+		return normalizeCanonicalBaseKey(s);
+	}
+
+	let end = sLen;
 	let forcedKeyPlus = false;
-	if (s === "+") {
-		prefix = "";
+	if (s.charCodeAt(end - 1) === 0x2b && s.charCodeAt(end - 2) === 0x2b) {
+		end -= 2;
+		if (end === 0 || s.charCodeAt(end - 1) === 0x2b) return undefined;
 		forcedKeyPlus = true;
-	} else if (s.endsWith("++")) {
-		const stripped = s.slice(0, -2);
-		if (stripped.length === 0 || stripped.endsWith("+")) return undefined;
-		prefix = stripped;
-		forcedKeyPlus = true;
-	} else {
-		prefix = s;
 	}
 
 	let modifier = 0;
 	let key: string | undefined = forcedKeyPlus ? "+" : undefined;
-	const parts = prefix.split("+");
-	for (let i = 0; i < parts.length; i++) {
-		const part = parts[i]!.trim();
-		if (part.length === 0) {
-			if (forcedKeyPlus && i + 1 === parts.length) continue;
+	let pos = 0;
+	while (pos <= end) {
+		const nextPlus = pos === 0 ? firstPlus : s.indexOf("+", pos);
+		const tokenEnd = nextPlus === -1 || nextPlus >= end ? end : nextPlus;
+		let part: string;
+		if (tokenEnd === pos) {
 			return undefined;
 		}
-		const lower = part.toLowerCase();
-		if (lower === "ctrl") {
+		const pFirst = s.charCodeAt(pos);
+		const pLast = s.charCodeAt(tokenEnd - 1);
+		part =
+			pFirst > 0x20 && pFirst <= 0x7e && pLast > 0x20 && pLast <= 0x7e
+				? s.slice(pos, tokenEnd)
+				: s.slice(pos, tokenEnd).trim();
+		if (part.length === 0) return undefined;
+
+		if (part === "ctrl") {
 			if ((!forcedKeyPlus && key !== undefined) || (modifier & KITTY_MOD_CTRL) !== 0) return undefined;
 			modifier |= KITTY_MOD_CTRL;
-		} else if (lower === "shift") {
+		} else if (part === "shift") {
 			if ((!forcedKeyPlus && key !== undefined) || (modifier & KITTY_MOD_SHIFT) !== 0) return undefined;
 			modifier |= KITTY_MOD_SHIFT;
-		} else if (lower === "alt" || lower === "option" || lower === "meta") {
+		} else if (part === "alt") {
 			if ((!forcedKeyPlus && key !== undefined) || (modifier & KITTY_MOD_ALT) !== 0) return undefined;
 			modifier |= KITTY_MOD_ALT;
-		} else if (lower === "command" || lower === "cmd" || lower === "super") {
+		} else if (part === "super") {
 			if ((!forcedKeyPlus && key !== undefined) || (modifier & KITTY_MOD_SUPER) !== 0) return undefined;
 			modifier |= KITTY_MOD_SUPER;
 		} else {
-			if (key !== undefined) return undefined;
-			key = part;
+			const lower = part.toLowerCase();
+			if (lower === "ctrl") {
+				if ((!forcedKeyPlus && key !== undefined) || (modifier & KITTY_MOD_CTRL) !== 0) return undefined;
+				modifier |= KITTY_MOD_CTRL;
+			} else if (lower === "shift") {
+				if ((!forcedKeyPlus && key !== undefined) || (modifier & KITTY_MOD_SHIFT) !== 0) return undefined;
+				modifier |= KITTY_MOD_SHIFT;
+			} else if (lower === "alt" || lower === "option" || lower === "meta") {
+				if ((!forcedKeyPlus && key !== undefined) || (modifier & KITTY_MOD_ALT) !== 0) return undefined;
+				modifier |= KITTY_MOD_ALT;
+			} else if (lower === "command" || lower === "cmd" || lower === "super") {
+				if ((!forcedKeyPlus && key !== undefined) || (modifier & KITTY_MOD_SUPER) !== 0) return undefined;
+				modifier |= KITTY_MOD_SUPER;
+			} else {
+				if (key !== undefined) return undefined;
+				key = part;
+			}
 		}
+
+		if (nextPlus === -1 || nextPlus >= end) break;
+		pos = nextPlus + 1;
 	}
 
 	if (key === undefined) return undefined;
@@ -849,6 +893,9 @@ export function isKeyRepeat(data: string): boolean {
 }
 
 export function parseKittySequence(data: string): ParsedKittySequence | null {
+	if (data.length < 4 || data.charCodeAt(0) !== 0x1b || data.charCodeAt(1) !== 0x5b) {
+		return null;
+	}
 	const result = nativeKeys().parseKittySequence(data);
 	if (!result) return null;
 	return {
@@ -1075,6 +1122,67 @@ export function matchesKey(data: string, keyId: KeyId): boolean {
 	if (len === 1) {
 		const code = data.charCodeAt(0);
 		if (code > 0x7f) return false;
+		if (code >= 0x20 && code <= 0x7e) {
+			const kLen = keyId.length;
+			if (kLen === 0) return false;
+			if (code === 0x20) {
+				if (keyId === "space") return true;
+				if (
+					kLen === 5 &&
+					(keyId.charCodeAt(0) | 0x20) === 0x73 &&
+					(keyId.charCodeAt(1) | 0x20) === 0x70 &&
+					(keyId.charCodeAt(2) | 0x20) === 0x61 &&
+					(keyId.charCodeAt(3) | 0x20) === 0x63 &&
+					(keyId.charCodeAt(4) | 0x20) === 0x65
+				) {
+					return true;
+				}
+				const first = keyId.charCodeAt(0);
+				const last = keyId.charCodeAt(kLen - 1);
+				if (first > 0x20 && first <= 0x7e && last > 0x20 && last <= 0x7e) return false;
+				return canonicalizeKeyId(keyId) === "space";
+			}
+			if (code >= 0x41 && code <= 0x5a) {
+				if (kLen < 7) return false;
+				const lowerCode = code + 32;
+				if (
+					kLen === 7 &&
+					(keyId.charCodeAt(6) | 0x20) === lowerCode &&
+					keyId.charCodeAt(5) === 0x2b &&
+					(keyId.charCodeAt(0) | 0x20) === 0x73 &&
+					(keyId.charCodeAt(1) | 0x20) === 0x68 &&
+					(keyId.charCodeAt(2) | 0x20) === 0x69 &&
+					(keyId.charCodeAt(3) | 0x20) === 0x66 &&
+					(keyId.charCodeAt(4) | 0x20) === 0x74
+				) {
+					return true;
+				}
+				const first = keyId.charCodeAt(0);
+				const last = keyId.charCodeAt(kLen - 1);
+				if (first > 0x20 && first <= 0x7e && last > 0x20 && last <= 0x7e) {
+					if (kLen === 7 || (first | 0x20) !== 0x73 || (last | 0x20) !== lowerCode) return false;
+				}
+				return canonicalizeKeyId(keyId) === SINGLE_BYTE_CANONICAL_MATCH_KEY[code];
+			}
+			if (keyId === data) return true;
+			if (kLen === 1) {
+				return code >= 0x61 && code <= 0x7a && keyId.charCodeAt(0) === code - 32;
+			}
+			if (
+				code === 0x2b &&
+				kLen === 4 &&
+				(keyId.charCodeAt(0) | 0x20) === 0x70 &&
+				(keyId.charCodeAt(1) | 0x20) === 0x6c &&
+				(keyId.charCodeAt(2) | 0x20) === 0x75 &&
+				(keyId.charCodeAt(3) | 0x20) === 0x73
+			) {
+				return true;
+			}
+			const first = keyId.charCodeAt(0);
+			const last = keyId.charCodeAt(kLen - 1);
+			if (first > 0x20 && first <= 0x7e && last > 0x20 && last <= 0x7e) return false;
+			return canonicalizeKeyId(keyId) === data;
+		}
 		const canonicalKeyId = canonicalizeKeyId(keyId);
 		if (canonicalKeyId === undefined) return false;
 		if (canonicalKeyId === SINGLE_BYTE_CANONICAL_MATCH_KEY[code]) return true;

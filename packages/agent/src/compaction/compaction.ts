@@ -62,9 +62,9 @@ import {
 	createFileOps,
 	extractFileOpsFromMessage,
 	type FileOperations,
+	forEachSerializedConversationPart,
 	IMAGE_TOKEN_ESTIMATE,
 	SUMMARIZATION_SYSTEM_PROMPT,
-	serializeConversation,
 	stripLegacyThinkingParts,
 	upsertFileOperations,
 } from "./utils";
@@ -1877,6 +1877,8 @@ function boundSummaryToOutputBudgetToTokens(summary: string, maxTokens: number, 
 const SUMMARY_FENCE_OPEN = "<untrusted-content>\n";
 const SUMMARY_FENCE_CLOSE = "\n</untrusted-content>";
 
+const SUMMARY_FENCE_CLOSER_RE = /<\/(untrusted-content|conversation|previous-summary|summary)(?:[ \t\n\r\f]+)?>/gi;
+
 /**
  * Neutralize sequences that would close wrapper tags used in the compaction prompt
  * (conversation, untrusted-content, previous-summary, summary), without lossy HTML
@@ -1884,15 +1886,146 @@ const SUMMARY_FENCE_CLOSE = "\n</untrusted-content>";
  * syntax instead. Whitespace before ">" still closes the tag, so those spellings go too.
  */
 function escapeSummaryFenceClosers(text: string): string {
-	return text
-		.replace(/<\/untrusted-content>/gi, "<\u200b/untrusted-content>")
-		.replace(/<\/untrusted-content[ \t\n\r\f]+>/gi, "<\u200b/untrusted-content>")
-		.replace(/<\/conversation>/gi, "<\u200b/conversation>")
-		.replace(/<\/conversation[ \t\n\r\f]+>/gi, "<\u200b/conversation>")
-		.replace(/<\/previous-summary>/gi, "<\u200b/previous-summary>")
-		.replace(/<\/previous-summary[ \t\n\r\f]+>/gi, "<\u200b/previous-summary>")
-		.replace(/<\/summary>/gi, "<\u200b/summary>")
-		.replace(/<\/summary[ \t\n\r\f]+>/gi, "<\u200b/summary>");
+	if (!text.includes("</")) return text;
+	return text.replace(SUMMARY_FENCE_CLOSER_RE, (_match, tag: string) => `<\u200b/${tag.toLowerCase()}>`);
+}
+
+function boundedExcerptPreservesContent(bounded: string, hasNonWhitespace: boolean, clipped: boolean): boolean {
+	if (!bounded) return false;
+	if (!hasNonWhitespace) return true;
+	if (!clipped) return true;
+	const markerStart = bounded.indexOf("\n\n[... ");
+	if (markerStart < 0) return true;
+	const markerEnd = bounded.indexOf(" ...]\n\n", markerStart);
+	if (markerEnd < 0) return true;
+	return markerStart > 0 || markerEnd + " ...]\n\n".length < bounded.length;
+}
+
+/**
+ * Stream conversation serialization, fence-closer escaping, and token budgeting
+ * in a single pass so oversized sessions keep only the bounded head and tail
+ * windows in memory instead of allocating and copying the full concatenated text.
+ */
+function serializeAndBoundConversationForSummary(
+	messages: Message[],
+	inputBudgetTokens: number | undefined,
+	what: string,
+	purpose = "so this summarization request fits within the model context window",
+): { bounded: string; hasNonWhitespace: boolean; clipped: boolean } {
+	if (inputBudgetTokens === undefined) {
+		const parts: string[] = [];
+		let hasNonWhitespace = false;
+		forEachSerializedConversationPart(messages, part => {
+			const escaped = escapeSummaryFenceClosers(part);
+			if (!hasNonWhitespace && escaped.trim().length > 0) hasNonWhitespace = true;
+			parts.push(escaped);
+		});
+		return { bounded: parts.join("\n\n"), hasNonWhitespace, clipped: false };
+	}
+	if (inputBudgetTokens <= 0) {
+		let hasNonWhitespace = false;
+		forEachSerializedConversationPart(messages, part => {
+			if (!hasNonWhitespace && part.trim().length > 0) hasNonWhitespace = true;
+		});
+		return { bounded: "", hasNonWhitespace, clipped: hasNonWhitespace };
+	}
+
+	// Every code unit costs at least 1 / HEURISTIC_BYTES_PER_TOKEN tokens, so both
+	// an unclipped conversation and the head/tail slices of a clipped one fit inside
+	// `inputBudgetTokens * HEURISTIC_BYTES_PER_TOKEN` characters.
+	const maxKeepChars = inputBudgetTokens * HEURISTIC_BYTES_PER_TOKEN;
+	const headChunks: string[] = [];
+	let headChars = 0;
+	const tailChunks: string[] = [];
+	let tailStartIndex = 0;
+	let tailChars = 0;
+	let totalLength = 0;
+	let totalDense = 0;
+	let totalOtherChars = 0;
+	let hasNonWhitespace = false;
+	let partCount = 0;
+
+	const pushChunk = (chunk: string) => {
+		if (chunk.length === 0) return;
+		if (headChars < maxKeepChars) {
+			const remaining = maxKeepChars - headChars;
+			if (chunk.length <= remaining) {
+				headChunks.push(chunk);
+				headChars += chunk.length;
+			} else {
+				headChunks.push(chunk.slice(0, remaining));
+				headChars = maxKeepChars;
+			}
+		}
+		if (chunk.length >= maxKeepChars) {
+			tailChunks.length = 0;
+			tailStartIndex = 0;
+			tailChunks.push(chunk.slice(chunk.length - maxKeepChars));
+			tailChars = maxKeepChars;
+		} else {
+			tailChunks.push(chunk);
+			tailChars += chunk.length;
+			while (tailChars > maxKeepChars && tailStartIndex < tailChunks.length) {
+				const excess = tailChars - maxKeepChars;
+				const oldest = tailChunks[tailStartIndex]!;
+				if (oldest.length <= excess) {
+					tailChars -= oldest.length;
+					tailChunks[tailStartIndex] = "";
+					tailStartIndex++;
+				} else {
+					tailChunks[tailStartIndex] = oldest.slice(excess);
+					tailChars -= excess;
+					break;
+				}
+			}
+			if (tailStartIndex > 64 && tailStartIndex * 2 >= tailChunks.length) {
+				tailChunks.splice(0, tailStartIndex);
+				tailStartIndex = 0;
+			}
+		}
+	};
+
+	forEachSerializedConversationPart(messages, part => {
+		const escaped = escapeSummaryFenceClosers(part);
+		if (!hasNonWhitespace && escaped.trim().length > 0) hasNonWhitespace = true;
+		if (partCount > 0) {
+			totalLength += 2;
+			totalOtherChars += 2;
+			pushChunk("\n\n");
+		}
+		partCount++;
+		totalLength += escaped.length;
+		const counts = estimateFragmentTokensHeuristic(escaped);
+		totalDense += counts.dense;
+		totalOtherChars += counts.otherChars;
+		pushChunk(escaped);
+	});
+
+	const totalEstimatedTokens = Math.ceil(totalDense + Math.max(0, totalOtherChars) / HEURISTIC_BYTES_PER_TOKEN);
+	if (totalEstimatedTokens <= inputBudgetTokens) {
+		return { bounded: headChunks.join(""), hasNonWhitespace, clipped: false };
+	}
+
+	const headSource = headChunks.join("");
+	const tailSource = tailStartIndex > 0 ? tailChunks.slice(tailStartIndex).join("") : tailChunks.join("");
+	const assemble = (head: string, tail: string): string => {
+		const elided = totalLength - head.length - tail.length;
+		return `${head}\n\n[... ${elided} characters of ${what} elided ${purpose} ...]\n\n${tail}`;
+	};
+	const bareMarker = assemble("", "");
+	const fitsBudget = (candidate: string) => estimateTextTokensHeuristic(candidate) <= inputBudgetTokens;
+	const charsPerToken = totalLength / totalEstimatedTokens;
+	let budgetChars = Math.floor(inputBudgetTokens * charsPerToken);
+	for (let attempt = 0; attempt < 12 && budgetChars > 0; attempt++) {
+		const headLen = Math.floor(budgetChars * 0.35);
+		const tailLen = Math.max(0, budgetChars - headLen);
+		const head = headSource.slice(0, headLen);
+		const tail = tailLen > 0 ? tailSource.slice(Math.max(0, tailSource.length - tailLen)) : "";
+		const assembled = assemble(head, tail);
+		if (fitsBudget(assembled)) return { bounded: assembled, hasNonWhitespace, clipped: true };
+		budgetChars = Math.floor(budgetChars * 0.8);
+	}
+	return { bounded: fitsBudget(bareMarker) ? bareMarker : "", hasNonWhitespace, clipped: true };
 }
 
 /**
@@ -1963,7 +2096,6 @@ export async function generateSummary(
 	// Serialize conversation to text so model doesn't try to continue it
 	// Convert to LLM messages first (handles custom app messages when caller provides a transformer).
 	const llmMessages = (options?.convertToLlm ?? convertToLlm)(currentMessages);
-	const serializedConversation = escapeSummaryFenceClosers(serializeConversation(llmMessages));
 	// The stored summary stays unchanged; only this outbound copy is converted.
 	// A summary stored before issue #8204 can carry copied thinking parts; they
 	// leave the outbound copy first.
@@ -1990,14 +2122,15 @@ export async function generateSummary(
 		}
 		conversationBudgetTokens = inputBudgetTokens - estimateTextTokensHeuristic(outboundPreviousSummary);
 	}
-	const boundedConversation =
-		conversationBudgetTokens === undefined
-			? serializedConversation
-			: boundTextToTokens(serializedConversation, conversationBudgetTokens, "older conversation");
+	const {
+		bounded: boundedConversation,
+		hasNonWhitespace: conversationHasContent,
+		clipped: conversationClipped,
+	} = serializeAndBoundConversationForSummary(llmMessages, conversationBudgetTokens, "older conversation");
 	if (
 		inputBudgetTokens !== undefined &&
-		serializedConversation.trim() &&
-		!boundedTextPreservesContent(boundedConversation, serializedConversation)
+		conversationHasContent &&
+		!boundedExcerptPreservesContent(boundedConversation, conversationHasContent, conversationClipped)
 	) {
 		throw new Error(
 			`Summarization failed: model context window ${model.contextWindow} cannot fit the conversation history`,
@@ -3127,15 +3260,15 @@ async function generateTurnPrefixSummary(
 	const { maxTokens, inputBudgetTokens } = budgets;
 
 	const llmMessages = (options?.convertToLlm ?? convertToLlm)(messages);
-	const serializedConversation = escapeSummaryFenceClosers(serializeConversation(llmMessages));
-	const boundedConversation =
-		inputBudgetTokens === undefined
-			? serializedConversation
-			: boundTextToTokens(serializedConversation, inputBudgetTokens, "older conversation");
+	const {
+		bounded: boundedConversation,
+		hasNonWhitespace: conversationHasContent,
+		clipped: conversationClipped,
+	} = serializeAndBoundConversationForSummary(llmMessages, inputBudgetTokens, "older conversation");
 	if (
 		inputBudgetTokens !== undefined &&
-		serializedConversation.trim() &&
-		!boundedTextPreservesContent(boundedConversation, serializedConversation)
+		conversationHasContent &&
+		!boundedExcerptPreservesContent(boundedConversation, conversationHasContent, conversationClipped)
 	) {
 		throw new Error(
 			`Turn prefix summarization failed: model context window ${model.contextWindow} cannot fit the conversation history`,

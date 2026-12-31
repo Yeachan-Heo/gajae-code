@@ -7,7 +7,8 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { exactReplacePath, type NativeExactFileIdentity } from "@gajae-code/natives";
+import type { NativeExactFileIdentity } from "@gajae-code/natives";
+import * as piNatives from "@gajae-code/natives";
 import { isEnoent } from "@gajae-code/utils";
 import { invalidate as invalidateFsCache } from "../capability/fs";
 import { withFileLock } from "../config/file-lock";
@@ -432,7 +433,7 @@ export async function updateMCPBooleanExact(
 		}
 		const source = await exactIdentity(tmpPath);
 		if (!source) throw new Error("MCP config identity unavailable");
-		const replaced = exactReplacePath(tmpPath, filePath, source, expected.identity);
+		const replaced = piNatives.exactReplacePath(tmpPath, filePath, source, expected.identity);
 		if (!replaced.ok) throw new Error(`MCP config replacement failed: ${replaced.code ?? "unknown"}`);
 		const parentHandle = await fs.promises.open(path.dirname(filePath), "r");
 		try {
@@ -509,7 +510,7 @@ export async function restoreMCPBooleanExact(
 		}
 		const source = await exactIdentity(tmpPath);
 		if (!source) return { status: "failed", reason: "restore identity unavailable" };
-		const replaced = exactReplacePath(tmpPath, filePath, source, current.identity);
+		const replaced = piNatives.exactReplacePath(tmpPath, filePath, source, current.identity);
 		if (!replaced.ok) return { status: "failed", reason: "restore_publication_unverified" };
 		const verified = await exactSnapshot(filePath);
 		if (!verified) return { status: "failed", reason: "post-restore verification unavailable" };

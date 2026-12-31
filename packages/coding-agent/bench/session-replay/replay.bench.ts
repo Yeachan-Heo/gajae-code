@@ -544,6 +544,11 @@ function createRecordedTools(messages: SessionMessage[]): AgentTool[] {
 	});
 }
 
+function disposeVirtualTerminal(terminal: VirtualTerminal): void {
+	const host = terminal as unknown as { xterm?: { dispose?: () => void } };
+	host.xterm?.dispose?.();
+}
+
 function messageHasToolCalls(message: Message): message is AssistantMessage {
 	return message.role === "assistant";
 }
@@ -671,7 +676,10 @@ async function replayEntry(
 	} finally {
 		unsubscribe();
 		tui.stop();
+		tui.dispose();
+		disposeVirtualTerminal(terminal);
 		await session.dispose();
+		await modelRegistry.dispose();
 		await sessionManager.close();
 		authStorage.close();
 		await fs.rm(tmpRoot, { recursive: true, force: true });
@@ -798,6 +806,8 @@ async function runKeystrokeScenario(originMs: number): Promise<HarnessMark[]> {
 		return marks;
 	} finally {
 		tui.stop();
+		tui.dispose();
+		disposeVirtualTerminal(terminal);
 	}
 }
 
@@ -821,6 +831,7 @@ async function runCompactionScenario(
 	let manager: SessionManager | undefined;
 	let session: AgentSession | undefined;
 	let authStorage: AuthStorage | undefined;
+	let modelRegistry: ModelRegistry | undefined;
 	const mock = createMockModel();
 	const model: Model = { ...mock.model, api: "session-replay-summary", provider: "session-replay", contextWindow: Math.min(mock.model.contextWindow, 8_192) };
 	try {
@@ -832,7 +843,7 @@ async function runCompactionScenario(
 		});
 		authStorage = await AuthStorage.create(path.join(copied.root, "auth.db"));
 		authStorage.setRuntimeApiKey(model.provider, "session-replay-compaction-benchmark-key");
-		const modelRegistry = new ModelRegistry(authStorage);
+		modelRegistry = new ModelRegistry(authStorage);
 		const settings = Settings.isolated({ "compaction.enabled": true, "compaction.strategy": "context-full", "todo.reminders": false });
 		session = new AgentSession({ agent, sessionManager: manager, settings, modelRegistry });
 		const start = performance.now();
@@ -847,6 +858,7 @@ async function runCompactionScenario(
 		};
 	} finally {
 		await session?.dispose();
+		await modelRegistry?.dispose();
 		await manager?.close();
 		authStorage?.close();
 		unregisterCustomApis(unregisterSummarizer);

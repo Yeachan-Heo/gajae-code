@@ -6,8 +6,8 @@ import { ThinkingLevel } from "@gajae-code/agent-core/thinking";
 import { $pickenv, logger } from "@gajae-code/utils";
 import { CliParseError } from "@gajae-code/utils/cli";
 import { parseThinkingLevel } from "../thinking";
+import { BUILTIN_TOOL_NAME_SET, BUILTIN_TOOL_NAMES } from "../tools/builtin-tool-names";
 import type { ConfineNetworkMode } from "../tools/confine-sandbox";
-import { BUILTIN_TOOLS } from "../tools/descriptors";
 import {
 	type ConsumerLaunchFlagName,
 	LAUNCH_PARSE_FLAGS,
@@ -29,7 +29,7 @@ const INTERNAL_ROOT_FLAG_TOKENS = new Set([
 	"-v",
 	"--session",
 	"--provider-session-id",
-	// Hidden until production subsession bootstrap is wired.
+	// Invocation-only persisted-child consent flag, documented with subsessions.
 	"--allow-persisted-children",
 ]);
 
@@ -369,12 +369,12 @@ export function parseArgs(args: string[], authority: ParseArgsAuthority = "local
 				.filter(Boolean);
 			const validTools: string[] = [];
 			for (const name of toolNames) {
-				if (name in BUILTIN_TOOLS) {
+				if (BUILTIN_TOOL_NAME_SET.has(name)) {
 					validTools.push(name);
 				} else {
 					logger.warn("Unknown tool passed to --tools", {
 						tool: name,
-						validTools: Object.keys(BUILTIN_TOOLS),
+						validTools: [...BUILTIN_TOOL_NAMES],
 					});
 				}
 			}

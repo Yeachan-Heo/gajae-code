@@ -110,6 +110,7 @@ function createRuntime() {
 		getGeneration: () => 0,
 		getCachedCredentialHealth: () => ({ status: "unknown", reason: null }),
 		getCachedUsageReport: (_provider: string, credentialId: number) => cachedUsage.get(credentialId),
+		getUsageAccessDenial: () => undefined,
 		getSessionCredentialRowId: (provider: string, sessionId?: string) =>
 			activeCredentialRows.get(`${sessionId ?? ""}\u0000${provider}`),
 		hasRuntimeApiKey: () => false,

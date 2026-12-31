@@ -471,7 +471,6 @@ function fatalErrorForLog(fatal: FatalDiagnostic): Error {
 // Main thread: full signal handling (SIGINT, SIGTERM, SIGHUP) + exceptions + exit
 // Worker thread: exit only (workers use self.addEventListener for exceptions)
 let inspectorOpened = false;
-
 /**
  * Operator-facing guidance carried by a typed error. A fatal record keeps the
  * raw diagnostic; this is additive so the user learns what to do next instead

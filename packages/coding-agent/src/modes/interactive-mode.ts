@@ -3,11 +3,12 @@ import type { CompactionOutcome } from "@gajae-code/agent-core/compaction";
 import type { AssistantMessage, ImageContent, Message, UsageReport } from "@gajae-code/ai/core";
 import type { Component, EditorTheme, SlashCommand } from "@gajae-code/tui";
 import {
-	Container,
+	type Container,
 	clearGajaePetGifCache,
 	clearRenderCache,
 	getRenderCacheRetainedBytes,
 	isUnderTerminalMultiplexer,
+	isUnderTmux,
 	Loader,
 	onImageProtocolChanged,
 	ProcessTerminal,
@@ -66,6 +67,7 @@ import type { SessionContext, SessionManager } from "../session/session-manager"
 import { getRecentSessions, getSessionMessageEntryId } from "../session/session-manager";
 import { SessionHeldError } from "../session/session-ownership";
 import { createDefaultPaseoAnnounceDependencies, startPaseoAnnouncement } from "../setup/paseo/announce";
+import type { UsageDeniedAccount } from "../slash-commands/helpers/usage-report";
 import type { LspStartupServerInfo } from "../tools";
 import { registerMemoryPressureCacheClearer } from "../tools/resource-gc";
 import { formatPhaseDisplayName } from "../tools/todo-write";
@@ -117,7 +119,9 @@ import { SSHCommandController } from "./controllers/ssh-command-controller";
 import type { SttModeController } from "./controllers/stt-controller";
 import { TodoCommandController } from "./controllers/todo-command-controller";
 import { IrcObservationLedger } from "./irc-observation-ledger";
+import { IrcObservationPresence } from "./irc-observation-presence";
 import { JobsObserver } from "./jobs-observer";
+import { MainRoot } from "./main-root";
 import { OAuthManualInputManager } from "./oauth-manual-input";
 import { PromptSuggestionController } from "./prompt-suggestion-controller";
 import { SessionObserverRegistry } from "./session-observer-registry";
@@ -134,6 +138,7 @@ import {
 	onThemeChange,
 	theme,
 } from "./theme/theme";
+import { createTmuxResizeStateQuery, queryTmuxPaneGeometry } from "./tmux-resize-state";
 import { type RegisterTranscriptItem, TranscriptItemRegistry, transcriptItemId } from "./transcript-item-registry";
 import {
 	type ActivityIndicatorStopOptions,
@@ -419,20 +424,44 @@ export class InteractiveMode implements InteractiveModeContext {
 	historyStorage?: HistoryStorage;
 	#historyStorageLoad?: Promise<HistoryStorage | undefined>;
 	readonly ircLedger = new IrcObservationLedger();
+	readonly ircObservationPresence = new IrcObservationPresence();
 
 	ui: TUI;
-	chatContainer: Container;
-	pendingMessagesContainer: Container;
-	statusContainer: Container;
-	todoContainer: Container;
-	btwContainer: Container;
-	editor: CustomEditor;
-	editorContainer: Container;
-	hookWidgetContainerAbove: Container;
-	hookWidgetContainerBelow: Container;
-	petFloorContainer: Container = new Container();
+	mainRoot: MainRoot;
+	get chatContainer(): Container {
+		return this.mainRoot.chatContainer;
+	}
+	get pendingMessagesContainer(): Container {
+		return this.mainRoot.pendingMessagesContainer;
+	}
+	get statusContainer(): Container {
+		return this.mainRoot.statusContainer;
+	}
+	get todoContainer(): Container {
+		return this.mainRoot.todoContainer;
+	}
+	get btwContainer(): Container {
+		return this.mainRoot.btwContainer;
+	}
+	get editor(): CustomEditor {
+		return this.mainRoot.editor;
+	}
+	get editorContainer(): Container {
+		return this.mainRoot.editorContainer;
+	}
+	get hookWidgetContainerAbove(): Container {
+		return this.mainRoot.hookWidgetContainerAbove;
+	}
+	get hookWidgetContainerBelow(): Container {
+		return this.mainRoot.hookWidgetContainerBelow;
+	}
+	get petFloorContainer(): Container {
+		return this.mainRoot.petFloorContainer;
+	}
 	petWidget: GajaePetWidget | undefined;
-	statusLine: StatusLineComponent;
+	get statusLine(): StatusLineComponent {
+		return this.mainRoot.statusLine;
+	}
 
 	isInitialized = false;
 	isBackgrounded = false;
@@ -460,8 +489,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		return `Working…${interruptHint()}`;
 	}
 	autoCompactionEscapeHandler?: () => void;
-	retryEscapeHandler?: () => void;
-	retryEscapePrimed = false;
 	retryCountdownTimer?: NodeJS.Timeout;
 	unsubscribe?: () => void;
 	onInputCallback?: (input: SubmittedUserInput) => void;
@@ -725,9 +752,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			);
 		}
 
-		this.ui = new TUI(new ProcessTerminal(), settings.get("showHardwareCursor"), {
+		const terminal = new ProcessTerminal();
+		this.ui = new TUI(terminal, settings.get("showHardwareCursor"), {
 			enableMouse: settings.get("mouse.enabled"),
 			scrollHistory: isUnderTerminalMultiplexer() ? undefined : createHerdrHistoryScroller(),
+			queryHostResize: isUnderTmux() ? createTmuxResizeStateQuery(terminal) : undefined,
+			queryHostResizeGeometry: isUnderTmux() ? () => queryTmuxPaneGeometry() : undefined,
 			copySelection: async text => {
 				try {
 					await copyToClipboard(text);
@@ -749,12 +779,26 @@ export class InteractiveMode implements InteractiveModeContext {
 			});
 		}
 		this.ui.setClearOnShrink(settings.get("clearOnShrink"));
-		this.chatContainer = new Container();
-		this.pendingMessagesContainer = new Container();
-		this.statusContainer = new Container();
-		this.todoContainer = new Container();
-		this.btwContainer = new Container();
-		this.editor = new CustomEditor(getEditorTheme());
+		const statusLine = new StatusLineComponent(session, {
+			version: this.#version,
+			focusDomain: "composer",
+			keyDisplayContext: this.#keyDisplayContext,
+			onUpdate: () => {
+				this.updateEditorChrome();
+				this.ui.requestRender();
+			},
+		});
+		const editor = new CustomEditor(getEditorTheme());
+		this.mainRoot = new MainRoot({
+			host: this.ui,
+			editor,
+			statusLine,
+			restoreComposerMount: () => {
+				if (!this.petWidget) return false;
+				this.petWidget.remountComposer();
+				return true;
+			},
+		});
 		configureDefaultComposerChrome(this.editor);
 		this.editor.setPlaceholder(this.#getComposerPlaceholder());
 		this.editor.setUseTerminalCursor(this.ui.getShowHardwareCursor());
@@ -775,19 +819,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		};
 		process.stdout.on("resize", this.#resizeHandler);
 		this.editor.setHistoryStorageLoader(() => this.ensureHistoryStorage());
-		this.hookWidgetContainerAbove = new Container();
-		this.hookWidgetContainerBelow = new Container();
-		this.editorContainer = new Container();
-		this.editorContainer.addChild(this.editor);
-		this.statusLine = new StatusLineComponent(session, {
-			version: this.#version,
-			focusDomain: "composer",
-			keyDisplayContext: this.#keyDisplayContext,
-			onUpdate: () => {
-				this.updateEditorChrome();
-				this.ui.requestRender();
-			},
-		});
 		this.statusLine.setAutoCompactEnabled(session.autoCompactionEnabled);
 		this.#eventBusUnsubscribers.push(
 			this.session.subscribeCommittedSessionSwitch(() => {
@@ -938,20 +969,8 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#welcomeComponent.playIntro(() => this.ui.requestRender());
 		}
 
-		this.ui.addChild(this.chatContainer);
-		this.ui.setViewportAnchorComponent(this.chatContainer);
-
-		this.ui.addChild(this.pendingMessagesContainer);
-		this.ui.addChild(this.statusContainer);
-		this.ui.addChild(this.todoContainer);
-		this.ui.addChild(this.btwContainer);
-		this.ui.addChild(this.statusLine); // Main status rail + hook statuses; composer chrome is rendered by the editor.
-		this.ui.addChild(this.hookWidgetContainerAbove);
-		this.ui.addChild(this.editorContainer);
-		this.ui.addChild(this.petFloorContainer);
-		this.ui.addChild(this.hookWidgetContainerBelow);
-		this.ui.setBottomPinnedComponent(this.statusLine);
-		this.ui.setFocus(this.editor);
+		this.mainRoot.mount();
+		this.mainRoot.focusComposer();
 		this.ui.setViewportOutputSource({
 			identity: this.#viewportOutputIdentity,
 			revision: this.#viewportOutputRevision,
@@ -1666,17 +1685,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	restoreComposer(): void {
-		if (this.petWidget) {
-			this.petWidget.remountComposer();
-		} else {
-			this.editorContainer.clear();
-			this.editorContainer.addChild(this.editor);
-		}
-		// Re-mounting after a cancelled action must invalidate the editor so the
-		// inline prompt suggestion is rendered again on the restored composer.
-		this.editor.invalidate();
-		this.ui.setFocus(this.editor);
-		this.ui.requestRender();
+		this.mainRoot.restoreComposer();
 	}
 
 	#createPetWidget(editor: CustomEditor): GajaePetWidget {
@@ -1968,6 +1977,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#subprocessTeardownUnsubscribe();
 		}
 		if (wasInitialized) this.ui.stop();
+		this.ui.dispose();
 		this.isInitialized = false;
 	}
 
@@ -2108,10 +2118,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		const petMode = settings.get("pet.mode");
 		this.petWidget?.dispose();
 
-		this.editorContainer.clear();
-		this.editor = nextEditor;
-		this.editorContainer.addChild(nextEditor);
-		this.ui.setFocus(nextEditor);
+		this.mainRoot.replaceEditor(nextEditor);
+		this.mainRoot.focus(nextEditor);
 
 		this.petWidget = this.#createPetWidget(nextEditor);
 		this.petWidget.setMode(petMode);
@@ -2462,8 +2470,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#commandController.handleSessionCommand();
 	}
 
-	handleUsageCommand(reports?: UsageReport[] | null): Promise<void> {
-		return this.#commandController.handleUsageCommand(reports);
+	handleUsageCommand(reports?: UsageReport[] | null, denied?: UsageDeniedAccount[]): Promise<void> {
+		return this.#commandController.handleUsageCommand(reports, denied);
 	}
 
 	async handleChangelogCommand(showFull = false): Promise<void> {
@@ -2763,6 +2771,10 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	showModelSelector(options?: { temporaryOnly?: boolean; smartRoutingOnly?: boolean }): void {
 		this.#selectorController.showModelSelector(options);
+	}
+
+	refreshModelSelectorConfiguration(): void {
+		this.#selectorController.refreshConfiguration();
 	}
 
 	setAutoroutingEnabled(enabled: boolean): Promise<void> {

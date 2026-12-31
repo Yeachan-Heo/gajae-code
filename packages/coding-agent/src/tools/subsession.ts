@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
+import * as path from "node:path";
 import type { AgentTool, AgentToolResult } from "@gajae-code/agent-core";
 import { prompt } from "@gajae-code/utils";
 import * as z from "zod/v4";
+import { formatAttachCommand } from "../modes/attach-command";
 import subsessionDescription from "../prompts/tools/subsession.md" with { type: "text" };
 import { SdkClientError } from "../sdk/client/client";
 import { SubsessionError, type SubsessionService } from "../sdk/subsession-service";
@@ -95,6 +97,16 @@ function requestKey(toolCallId: string): string {
 	return createHash("sha256").update(toolCallId).digest("hex");
 }
 
+function attachCommandForReceipt(sessionId: string, agentDir: string | undefined): { attachCommand?: string } {
+	try {
+		const resolved = agentDir?.trim() ? path.resolve(agentDir) : undefined;
+		return { attachCommand: formatAttachCommand(sessionId, resolved) };
+	} catch {
+		// A formatting failure must not replace an admitted child receipt or hide its identity.
+		return {};
+	}
+}
+
 function receipt(details: Receipt, isError = false): AgentToolResult<Receipt> {
 	// Transcript entries and turn content share the text field. Frame only the
 	// model view, leaving exact references, status and SDK details intact.
@@ -175,11 +187,19 @@ export class SubsessionTool implements AgentTool<typeof subsessionSchema, Receip
 						}
 						throw new SubsessionError("aborted", errorMessages.aborted);
 					}
-					return receipt({ action: input.action, ...spawned });
+					return receipt({
+						action: input.action,
+						...spawned,
+						...attachCommandForReceipt(spawned.sessionId, service.agentDir),
+					});
 				}
 				case "reconcile": {
 					const reconciled = await service.reconcile(required(input.reference), signal);
-					return receipt({ action: input.action, ...reconciled });
+					return receipt({
+						action: input.action,
+						...reconciled,
+						...attachCommandForReceipt(reconciled.sessionId, service.agentDir),
+					});
 				}
 				case "prompt":
 					return receipt({

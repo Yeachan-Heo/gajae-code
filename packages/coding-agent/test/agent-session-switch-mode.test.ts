@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as path from "node:path";
 import { Agent, type AgentMessage } from "@gajae-code/agent-core";
 import { getBundledModel } from "@gajae-code/ai";
@@ -12,6 +12,7 @@ import { SessionManager } from "@gajae-code/coding-agent/session/session-manager
 import type { ToolSession } from "@gajae-code/coding-agent/tools";
 import { enforcePlanModeWrite } from "@gajae-code/coding-agent/tools/plan-mode-guard";
 import { TempDir } from "@gajae-code/utils";
+import * as ultragoalCancellation from "../src/gjc-runtime/ultragoal-cancellation";
 
 function goal(id: string, objective: string): Goal {
 	return {
@@ -303,5 +304,40 @@ describe("AgentSession switchSession plan and goal mode", () => {
 		expect(
 			session.messages.some(message => message.role === "custom" && message.customType === "goal-mode-context"),
 		).toBe(false);
+	});
+
+	it("does not apply a predecessor hold veto to a successor goal with the same id", async () => {
+		const { session, tempDir } = await createSession();
+		const sharedGoal = goal("shared-goal", "Shared objective");
+		const other = await persistOtherSession(tempDir, { mode: "goal", goal: sharedGoal });
+		const holdEntered = Promise.withResolvers<void>();
+		const holdRelease = Promise.withResolvers<boolean>();
+		let holdChecks = 0;
+		const held = spyOn(ultragoalCancellation, "inlineGoalCancellationEvidenceExists").mockImplementation(async () => {
+			holdChecks++;
+			if (holdChecks === 1) {
+				holdEntered.resolve();
+				return await holdRelease.promise;
+			}
+			return false;
+		});
+		try {
+			const predecessor = session.setGoalModeState({ enabled: true, mode: "active", goal: sharedGoal });
+			await holdEntered.promise;
+			expect(await session.switchSession(other)).toBe(true);
+			expect(session.getGoalModeState()).toMatchObject({
+				enabled: true,
+				goal: { id: "shared-goal", status: "active" },
+			});
+			holdRelease.resolve(true);
+			await predecessor;
+			expect(session.getGoalModeState()).toMatchObject({
+				enabled: true,
+				goal: { id: "shared-goal", status: "active" },
+			});
+		} finally {
+			holdRelease.resolve(false);
+			held.mockRestore();
+		}
 	});
 });

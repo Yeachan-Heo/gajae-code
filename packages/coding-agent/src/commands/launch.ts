@@ -4,7 +4,7 @@
 
 import { APP_NAME, getAgentDir, getProjectDir, setProjectDir, VERSION } from "@gajae-code/utils";
 import { Args, Command } from "@gajae-code/utils/cli";
-import { assertLocalLaunchArgs, parseArgs } from "../cli/args";
+import { assertLocalLaunchArgs, type Args as LaunchArgs, parseArgs } from "../cli/args";
 import { ROOT_LAUNCH_FLAGS } from "../cli/root-flags";
 import { asConfigDirectoryError, ConfigDirectoryError } from "../config/machine-identity";
 import { writeCoordinatorAtomic } from "../coordinator-mcp/durability";
@@ -120,6 +120,24 @@ async function reserveLaunchWorktreePreflight(
 	}
 }
 
+function shouldConsiderDefaultTmuxLaunch(parsed: LaunchArgs, env: NodeJS.ProcessEnv = process.env): boolean {
+	if (env.GJC_TMUX_LAUNCHED === "1") return false;
+	const rawPolicy = env.GJC_LAUNCH_POLICY?.trim().toLowerCase();
+	if (rawPolicy === "direct") return false;
+	if (rawPolicy !== "tmux" && (env.GJC_NO_TMUX === "1" || env.GJC_NO_TMUX === "true")) return false;
+	const interactiveRoot =
+		Boolean(process.stdin.isTTY) &&
+		Boolean(process.stdout.isTTY) &&
+		!parsed.help &&
+		!parsed.version &&
+		!parsed.print &&
+		parsed.mode === undefined &&
+		parsed.export === undefined &&
+		parsed.listModels === undefined;
+	if (!interactiveRoot) return false;
+	return parsed.tmux === true || Boolean(env.TMUX && env.TMUX_PANE?.trim());
+}
+
 export default class Index extends Command {
 	static description = "Red-claw AI coding assistant";
 	static hidden = true;
@@ -216,17 +234,20 @@ export default class Index extends Command {
 			const launchParsed = parseArgs(launch.args, "deferred");
 			if (launchParsed.mode !== "acp") assertLocalLaunchArgs(launchParsed);
 			assertMasterLaunchArgs(launchParsed);
-			if (
-				launchDefaultTmuxIfNeeded({
-					parsed: launchParsed,
-					rawArgs: launch.args,
-					cwd: launch.cwd,
-					worktreeBranch: launch.worktree.enabled && !launch.worktree.detached ? launch.worktree.branchName : null,
-					project: launch.cwd,
-					launchProjectDir: launch.worktree.enabled ? launchProjectDir : undefined,
-				})
-			)
-				return;
+			if (shouldConsiderDefaultTmuxLaunch(launchParsed)) {
+				if (
+					launchDefaultTmuxIfNeeded({
+						parsed: launchParsed,
+						rawArgs: launch.args,
+						cwd: launch.cwd,
+						worktreeBranch:
+							launch.worktree.enabled && !launch.worktree.detached ? launch.worktree.branchName : null,
+						project: launch.cwd,
+						launchProjectDir: launch.worktree.enabled ? launchProjectDir : undefined,
+					})
+				)
+					return;
+			}
 			// Fast path: `--list-models` (and `gjc models`) never runs an agent session,
 			// TUI, MCP servers, or edit tools, so avoid loading `main.ts` and the session graph.
 			if (launchParsed.listModels !== undefined && !launchParsed.confine) {

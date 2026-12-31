@@ -4,8 +4,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { kProviderResolvedToolCall } from "@gajae-code/ai/utils/block-symbols";
 import { createNotificationsExtension } from "../src/sdk/bus/index";
-import { TOOL_ACTIVITY_CAPABILITY } from "../src/sdk/bus/telegram-daemon";
-import { POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY } from "../src/sdk/host/host";
+import { ASK_SELECTED_ACK_CAPABILITY, TOOL_ACTIVITY_CAPABILITY } from "../src/sdk/bus/telegram-daemon";
+import { NOTIFICATION_ROUTER_CAPABILITY, POSITIONED_NOTIFICATION_EFFECTS_CAPABILITY } from "../src/sdk/host/host";
 import {
 	cleanupFixtureRoots,
 	createNotificationFixtureRoot,
@@ -33,6 +33,7 @@ async function waitFor(pred: () => boolean, ms = 4000, label = "condition"): Pro
 }
 
 type Handler = (event: unknown, ctx: unknown) => unknown;
+type Command = { handler: (args: string, ctx: unknown) => Promise<void> | void };
 type Frame = {
 	type: string;
 	id?: string;
@@ -81,13 +82,17 @@ async function setup(
 	ws: WebSocket;
 	token: string;
 	sid: string;
+	commands: Map<string, Command>;
 }> {
 	const handlers = new Map<string, Handler>();
+	const commands = new Map<string, Command>();
 	const api = {
 		on: (event: string, handler: Handler) => {
 			handlers.set(event, handler);
 		},
-		registerCommand: () => {},
+		registerCommand: (name: string, command: Command) => {
+			commands.set(name, command);
+		},
 		sendUserMessage: options?.sendUserMessageOverride ?? (() => {}),
 	} as never;
 
@@ -114,6 +119,7 @@ async function setup(
 				? undefined
 				: (options.contextUsage ?? { tokens: 12, contextWindow: 100, percent: 12, source: "provider_anchor" }),
 		getModel: () => (options.model === false ? undefined : (options.model ?? { id: "test-model" })),
+		ui: { notify: () => {} },
 	} as never;
 	registerNotificationRuntime(cleanup, {
 		key: `notification-session:${sid}`,
@@ -138,7 +144,7 @@ async function setup(
 	});
 	// Let the server-side connection subscribe before any (unbuffered) broadcast.
 	await sleep(250);
-	return { handlers, ctx, frames, ws, token, sid };
+	return { handlers, ctx, frames, ws, token, sid, commands };
 }
 
 test("assistant text preceding an ask is flushed before the ask and not duplicated at turn_end", async () => {
@@ -1804,6 +1810,102 @@ test("inbound user_message acks accepted at preflight acceptance and rejected on
 		expect(sendCalls.length).toBe(5);
 	} finally {
 		// Do not leave the extension awaiting a held prompt if any assertion fails.
+		for (const call of sendCalls) call.resolve();
+		await Promise.allSettled(sendCalls.map(call => call.promise));
+		if (prevEnv === undefined) delete process.env.GJC_NOTIFICATIONS;
+		else process.env.GJC_NOTIFICATIONS = prevEnv;
+	}
+}, 30000);
+
+// Review regression: consent revocation must abort an already-pending
+// notification-origin inbound preflight before acceptance, without sending an
+// accepted acknowledgement or starting the prompt after revocation.
+test("consent revocation aborts a pending inbound preflight before acceptance", async () => {
+	const prevEnv = process.env.GJC_NOTIFICATIONS;
+	process.env.GJC_NOTIFICATIONS = "1";
+	type AdmissionOptions = {
+		preflightSignal?: AbortSignal;
+		onPreflightAcceptCommit?: () => void;
+		onPreflightAccepted?: () => void;
+	};
+	type Submission = {
+		content: unknown;
+		options: AdmissionOptions;
+		promise: Promise<void>;
+		resolve: () => void;
+		reject: (reason?: unknown) => void;
+	};
+	const sendCalls: Submission[] = [];
+	try {
+		const { ctx, frames, ws, token, sid, commands } = await setup({
+			sendUserMessageOverride: (content, options) => {
+				const held = Promise.withResolvers<void>();
+				sendCalls.push({ content, options: options as AdmissionOptions, ...held });
+				return held.promise;
+			},
+		});
+		ws.send(
+			JSON.stringify({
+				type: "event_replay",
+				id: "revocation-router-ready",
+				sinceGeneration: 0,
+				sinceSeq: 0,
+				capabilities: [NOTIFICATION_ROUTER_CAPABILITY, ASK_SELECTED_ACK_CAPABILITY],
+			}),
+		);
+		await waitFor(
+			() => frames.some(frame => frame.type === "event_replay_result" && frame.id === "revocation-router-ready"),
+			3000,
+			"notification router handshake",
+		);
+		const acks = (updateId: number) =>
+			frames
+				.filter(frame => frame.type === "inbound_ack" && frame.updateId === updateId)
+				.map(frame => ({
+					state: (frame as { state?: string }).state,
+					reason: frame.reason,
+					updateId: frame.updateId,
+				}));
+
+		const pendingUpdateId = 9101;
+		ws.send(
+			JSON.stringify({
+				type: "user_message",
+				sessionId: sid,
+				token,
+				text: "held preflight",
+				updateId: pendingUpdateId,
+			}),
+		);
+		await waitFor(() => sendCalls.length === 1, 3000, "pending inbound submission");
+		const pending = sendCalls[0]!;
+		expect(pending.options.preflightSignal).toBeDefined();
+		expect(pending.options.preflightSignal?.aborted).toBe(false);
+
+		await commands.get("notify")!.handler("off", ctx);
+		expect(pending.options.preflightSignal?.aborted).toBe(true);
+		expect(() => pending.options.onPreflightAcceptCommit!()).toThrow("notification consent is revoked");
+		pending.reject(new Error("preflight cancelled after revocation"));
+		await pending.promise.catch(() => {});
+		await waitFor(() => acks(pendingUpdateId).length > 0, 3000, "revoked pending inbound acknowledgement");
+		expect(acks(pendingUpdateId)).toEqual([
+			{ state: "dropped", reason: "consent_revoked", updateId: pendingUpdateId },
+		]);
+
+		const afterUpdateId = 9102;
+		ws.send(
+			JSON.stringify({
+				type: "user_message",
+				sessionId: sid,
+				token,
+				text: "after revocation",
+				updateId: afterUpdateId,
+			}),
+		);
+		await waitFor(() => acks(afterUpdateId).length > 0, 3000, "post-revocation inbound drop acknowledgement");
+		expect(sendCalls.length).toBe(1);
+		expect(acks(afterUpdateId)).toEqual([{ state: "dropped", reason: "consent_revoked", updateId: afterUpdateId }]);
+	} finally {
 		for (const call of sendCalls) call.resolve();
 		await Promise.allSettled(sendCalls.map(call => call.promise));
 		if (prevEnv === undefined) delete process.env.GJC_NOTIFICATIONS;

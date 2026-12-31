@@ -9,6 +9,7 @@ import {
 	buildCandidateList,
 	filterCandidatesByVariant,
 	filterStaleLocalCandidates,
+	missingRequiredAddonExports,
 	parseEmbedVariants,
 } from "../scripts/embed-native";
 
@@ -48,6 +49,38 @@ describe("embed native variant selection", () => {
 		expect(() => filterCandidatesByVariant(candidates, parseEmbedVariants("baseline"), "darwin-arm64")).toThrow(
 			/selected no candidates for darwin-arm64/,
 		);
+	});
+
+	it("requires the retained exact-unlink capability in embedded addons", () => {
+		const addon = {
+			nativeBuildInfo: () => ({}),
+			probeWindowsJobMemory: () => ({}),
+			currentExecutablePath: () => ({}),
+			readOwnerOnlyFile: () => ({}),
+			__piNativesConfinedFsV1: () => ({}),
+			__piNativesPublishOutcomeV3: () => ({}),
+			publishLinkedFileNoReplace: () => ({}),
+			publishLinkedFileNoReplaceAsync: () => ({}),
+			exactUnlinkRetained: () => ({}),
+			windowsPayloadAbsentExpected: () => false,
+			RecoveryFsRoot: class {
+				renameManagedFileNoReplaceAsync() {
+					return Promise.resolve();
+				}
+			},
+		};
+
+		expect(missingRequiredAddonExports(addon)).toEqual([]);
+		expect(missingRequiredAddonExports({ ...addon, exactUnlinkRetained: undefined })).toEqual([
+			"exactUnlinkRetained",
+		]);
+		expect(
+			missingRequiredAddonExports({
+				...addon,
+				windowsPayloadAbsentExpected: undefined,
+				windowsPayloadAbsent: () => false,
+			}),
+		).toEqual(["windowsPayloadAbsentExpected"]);
 	});
 
 	it("selects only the rebuilt variant for implicit embedding after a version bump", async () => {
