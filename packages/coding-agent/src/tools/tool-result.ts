@@ -87,8 +87,8 @@ export class ToolResultBuilder<TDetails extends DetailsWithMeta> {
 		return this;
 	}
 
-	retention(policy: "bash"): this {
-		this.#meta.retention(policy);
+	retention(policy: "bash", bytes?: number): this {
+		this.#meta.retention(policy, bytes);
 		return this;
 	}
 
