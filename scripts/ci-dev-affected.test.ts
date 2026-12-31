@@ -169,6 +169,57 @@ describe("desktop standalone Tauri crate coverage", () => {
 		expect(workflow.indexOf("Install Tauri native build dependencies", fastEnd)).toBe(-1);
 		expect(workflow.indexOf("Generate Tauri crate icons", fastEnd)).toBe(-1);
 	});
+
+	test("Main CI full plan and matrix prepare the standalone Tauri crate tasks", async () => {
+		const tasks = planFullTasks(packages);
+		const tauri = tasks.filter(task => task.key.startsWith("desktop-tauri-"));
+		expect(tauri.map(task => task.key).sort()).toEqual(["desktop-tauri-check", "desktop-tauri-test"]);
+		for (const task of tauri) {
+			expect(task.cwd).toBe(resolvePackageCwd("packages/desktop"));
+			expect(task.capabilities).toEqual({ rust: true, nextest: false, nativeConsumer: false, nativeProducer: false });
+		}
+		expect(tauri.find(task => task.key === "desktop-tauri-check")?.command).toEqual(packageScriptCommand("check:tauri"));
+		expect(tauri.find(task => task.key === "desktop-tauri-test")?.command).toEqual(packageScriptCommand("test:tauri"));
+		const entries = await describeTasks(tauri);
+		expect(entries.every(entry => entry.rust && !entry.nextest && !entry.native && !entry.nativeBuild && entry.cwd === "packages/desktop")).toBe(true);
+
+		const workflow = await Bun.file(path.join(import.meta.dir, "..", ".github", "workflows", "ci.yml")).text();
+		const shardsStart = workflow.indexOf("\n   main_shards:\n");
+		const shardsEnd = workflow.indexOf("\n   acp_conformance:\n", shardsStart);
+		expect(shardsStart).toBeGreaterThan(0);
+		expect(shardsEnd).toBeGreaterThan(shardsStart);
+		const shardsJob = workflow.slice(shardsStart, shardsEnd);
+		const installStart = shardsJob.indexOf("- name: Install Tauri native build dependencies");
+		const iconStart = shardsJob.indexOf("- name: Generate Tauri crate icons", installStart);
+		const runStart = shardsJob.indexOf("- name: Run task shard", iconStart);
+		expect(installStart).toBeGreaterThan(0);
+		expect(iconStart).toBeGreaterThan(installStart);
+		expect(runStart).toBeGreaterThan(iconStart);
+		const installStep = shardsJob.slice(installStart, iconStart);
+		expect(installStep).toContain("if: ${{ contains(matrix.key, 'desktop-tauri-') }}");
+		expect(installStep).not.toContain("matrix.keys");
+		for (const token of [
+			"sudo apt-get update",
+			"build-essential",
+			"libwebkit2gtk-4.1-dev",
+			"libgtk-3-dev",
+			"libsoup-3.0-dev",
+			"libayatana-appindicator3-dev",
+			"librsvg2-dev",
+			"libxdo-dev",
+			"libssl-dev",
+			"pkg-config",
+		]) {
+			expect(installStep).toContain(token);
+		}
+		expect(installStep).not.toContain("||");
+		const iconStep = shardsJob.slice(iconStart, runStart);
+		expect(iconStep).toContain("if: ${{ contains(matrix.key, 'desktop-tauri-') }}");
+		expect(iconStep).toContain("working-directory: packages/desktop");
+		expect(iconStep).toContain("run: bun run icons");
+		expect(workflow.indexOf("Install Tauri native build dependencies", shardsEnd)).toBe(-1);
+		expect(workflow.indexOf("Generate Tauri crate icons", shardsEnd)).toBe(-1);
+	});
 });
 
 describe("dev-ci canonical-plan workflow contract", () => {

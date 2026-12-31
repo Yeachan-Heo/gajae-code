@@ -723,6 +723,9 @@ export function planFullTasks(packages: readonly WorkspacePackage[]): Task[] {
 	addRustTestTasks(tasks);
 	add(tasks, "cli-smoke", "GJC CLI smoke test", ["bun", "run", "ci:test:smoke"]);
 	add(tasks, "runtime-check", "Runtime checks (needs native addon)", ["bun", "run", "check:runtime"], resolvePackageCwd("packages/coding-agent"));
+	// packages/desktop/src-tauri is a standalone Cargo workspace outside the root
+	// workspace, so rust-check/rust-test never compile or test it.
+	addDesktopTauriTasks(tasks);
 	// root-check (ci:check:full) is intentionally omitted: Main CI runs it in the
 	// dedicated native-free `check` job, so emitting it here would double-run it.
 	return Array.from(tasks.values());
