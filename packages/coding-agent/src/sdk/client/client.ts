@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { validateOrdinaryGoalOperateInput } from "../../goals/state";
 import { PROVIDER_HUMAN_REPLY_ATTESTATION_TYPE, providerHumanReplyProof } from "../provider-human-reply-proof";
 import {
 	EXECUTION_APPROVAL_PROOF_FIELD,
@@ -561,6 +562,10 @@ export class SdkClient {
 		input: Record<string, unknown> = {},
 		options: SdkRequestOptions = {},
 	): Promise<unknown> {
+		if (operation === "mode.goal.operate") {
+			const invalid = validateOrdinaryGoalOperateInput(input);
+			if (invalid) throw new SdkClientError(invalid.code, invalid.message);
+		}
 		return await this.#request(
 			{
 				type: "control_request",
@@ -1431,8 +1436,8 @@ export class SdkClient {
 		incarnation.rejectHello = undefined;
 		if (deferSettlement && resolveHello) this.#deferMessageSettlement(resolveHello);
 		else resolveHello?.();
-		// Replay consumers must hold live frames immediately, even when the hello
-		// promise settles on a later task to avoid re-entering Bun's receiver.
+		// Reconnect observers must arm their replay barriers before the next live
+		// frame arrives; only promise settlement needs to yield past the receiver.
 		if (reconnecting) this.#notifyReconnectHandlers();
 	}
 
