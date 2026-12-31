@@ -5517,6 +5517,8 @@ type SignalTarget = {
 	terminal?: boolean;
 };
 
+type DurableSignalProof = { pid: number; incarnation: string };
+
 /**
  * The spawn-time marker is the strongest evidence — the broker itself wrote it for
  * exactly this pid — but it lives in the session's own workspace state root. A
@@ -5531,52 +5533,65 @@ type SignalTarget = {
  * match that authority too. Legacy unretired rows without either require a live
  * matching broker registration, and marker-less rows require an explicit process
  * incarnation on the row (owner-routed rows omit it on purpose).
- */ async function hasDurableProcessIdentity(
+ */
+async function hasDurableProcessIdentity(
 	broker: BrokerIndex,
 	target: SignalTarget,
 	id: string,
 	expected?: EffectMarker,
-): Promise<boolean> {
-	if (expected && target.pid !== expected.pid) return false;
+): Promise<DurableSignalProof | undefined> {
+	if (expected && target.pid !== expected.pid) return undefined;
 	const targetIncarnation = effectiveCloseIncarnation(target);
 	if (expected) {
-		if (target.lifecycleRequestId !== undefined && target.lifecycleRequestId !== expected.effectMarker) return false;
-		if (targetIncarnation !== undefined && targetIncarnation !== expected.incarnation) return false;
+		if (target.lifecycleRequestId !== undefined && target.lifecycleRequestId !== expected.effectMarker)
+			return undefined;
+		if (targetIncarnation !== undefined && targetIncarnation !== expected.incarnation) return undefined;
+	}
+	// Read the marker before any awaited work that can race a PID reuse. The OS
+	// incarnation is sampled last, after every filesystem and index check.
+	const marker = await readEffectMarker(lifecycleMarkerPath(target.locator.stateRoot, id));
+	let legacyLiveRegistration = false;
+	if (marker) {
+		if (marker.pid !== target.pid) return undefined;
+		if (expected) {
+			if (!sameEffectMarker(marker, expected)) return undefined;
+		} else if (targetIncarnation !== undefined) {
+			if (marker.incarnation !== targetIncarnation) return undefined;
+		} else {
+			if (target.terminal === true || typeof target.endpointGeneration !== "number") return undefined;
+			legacyLiveRegistration = broker.index
+				.listSessionIdentities(undefined, new Set([id]))
+				.some(
+					candidate =>
+						candidate.sessionId === id &&
+						candidate.pid === target.pid &&
+						candidate.endpointGeneration === target.endpointGeneration &&
+						candidate.terminal === false &&
+						candidate.terminalUncertain !== true,
+				);
+			if (!legacyLiveRegistration) return undefined;
+		}
+	} else if (expected) {
+		if (target.lifecycleRequestId !== expected.effectMarker) return undefined;
+		if (targetIncarnation === undefined || targetIncarnation !== expected.incarnation) return undefined;
+	} else if (target.processIncarnation === undefined) {
+		// Without a lifecycle request or marker, dev's contract requires an explicit
+		// process incarnation on the row. Owner-routed rows omit it on purpose so
+		// hostIncarnation alone can never authorize signalling a shared owner.
+		return undefined;
 	}
 	const currentIncarnation = processIncarnation(target.pid);
-	const marker = await readEffectMarker(lifecycleMarkerPath(target.locator.stateRoot, id));
+	if (currentIncarnation === undefined) return undefined;
 	if (marker) {
-		if (marker.pid !== target.pid || marker.incarnation !== currentIncarnation) return false;
-		if (expected) return sameEffectMarker(marker, expected);
-		// Legacy rows without a lifecycle request can still be signalled while their
-		// marker names exactly this live process. A pinned effective incarnation must
-		// also match; without one, a retired row cannot prove the marker belongs to
-		// its own process rather than a PID-reused successor.
-		if (targetIncarnation !== undefined) return marker.incarnation === targetIncarnation;
-		if (target.terminal === true || typeof target.endpointGeneration !== "number") return false;
-		return broker.index
-			.listSessionIdentities(undefined, new Set([id]))
-			.some(
-				candidate =>
-					candidate.sessionId === id &&
-					candidate.pid === target.pid &&
-					candidate.endpointGeneration === target.endpointGeneration &&
-					candidate.terminal === false &&
-					candidate.terminalUncertain !== true,
-			);
+		if (marker.incarnation !== currentIncarnation) return undefined;
+		return { pid: target.pid, incarnation: currentIncarnation };
 	}
 	if (expected) {
-		if (target.lifecycleRequestId !== expected.effectMarker) return false;
-		return (
-			targetIncarnation !== undefined &&
-			targetIncarnation === expected.incarnation &&
-			targetIncarnation === currentIncarnation
-		);
+		if (targetIncarnation !== currentIncarnation) return undefined;
+		return { pid: target.pid, incarnation: currentIncarnation };
 	}
-	// Without a lifecycle request or marker, dev's contract requires an explicit
-	// process incarnation on the row. Owner-routed rows omit it on purpose so
-	// hostIncarnation alone can never authorize signalling a shared owner.
-	return target.processIncarnation !== undefined && target.processIncarnation === currentIncarnation;
+	if (target.processIncarnation !== currentIncarnation) return undefined;
+	return { pid: target.pid, incarnation: currentIncarnation };
 }
 
 async function hasOwnedReadinessEvidence(
@@ -5886,7 +5901,7 @@ async function removeOwnedLifecycleArtifacts(
 		} catch {
 			return false;
 		}
-		if (parsed.pid !== expected.pid || observeProcess(expected.pid, expected.incarnation) !== "exited") return false;
+		if (parsed.pid !== expected.pid) return false;
 		if (createHash("sha256").update(endpoint.bytes).digest("hex") !== endpoint.digest) return false;
 		// Bind the deletion to the expected process incarnation and endpoint
 		// identity, rechecking immediately before unlink: a successor launch for
@@ -5898,6 +5913,7 @@ async function removeOwnedLifecycleArtifacts(
 		const preUnlinkMarker = await readEffectMarker(lifecycleMarkerPath(root, id));
 		if (!lifecycleProofWithinDeadline(proofBudget)) return false;
 		if (!preUnlinkMarker || !sameEffectMarker(preUnlinkMarker, expected)) return false;
+		if (observeProcess(expected.pid, expected.incarnation) !== "exited") return false;
 		const endpointRemoval = exactUnlinkLifecycleFile(
 			endpointSource,
 			endpoint.identity,
@@ -6397,7 +6413,9 @@ async function signalVerifiedSession(
 	if (!(await hasDurableProcessIdentity(broker, record, id, expected)))
 		return observeProcessIncarnation(record.pid).status === "absent";
 	try {
-		if (!(await hasDurableProcessIdentity(broker, record, id, expected)))
+		const proof = await hasDurableProcessIdentity(broker, record, id, expected);
+		if (!proof) return observeProcessIncarnation(record.pid).status === "absent";
+		if (processIncarnation(record.pid) !== proof.incarnation)
 			return observeProcessIncarnation(record.pid).status === "absent";
 		process.kill(record.pid, signal);
 		return true;
@@ -6422,6 +6440,7 @@ async function removeExactDeadSessionEndpoint(
 	attempt = 0,
 	authorizedSource?: string,
 	durablePlaceholders?: Set<string>,
+	processExitObserver?: StableProcessExitObserver,
 ): Promise<boolean> {
 	if (record.endpointMtimeMs === undefined) return await endpointRemoved(record.locator.stateRoot, id);
 	await broker.index.refresh();
@@ -6520,6 +6539,7 @@ async function removeExactDeadSessionEndpoint(
 			return false;
 		await handle.close();
 		handle = undefined;
+		if (!observedProcessExited(record.pid, record.processIncarnation, processExitObserver)) return false;
 		const removed = exactUnlinkLifecycleFile(
 			endpointSource,
 			{
@@ -6557,6 +6577,7 @@ async function removeExactDeadSessionEndpoint(
 				attempt + 1,
 				removed.detachedPath,
 				durablePlaceholders,
+				processExitObserver,
 			);
 		return false;
 	} catch {
@@ -6688,7 +6709,17 @@ async function waitForClose(
 					file => durablePlaceholders.add(path.resolve(file)),
 				);
 			if (retainedUnknown) return false;
-			if (!(await removeExactDeadSessionEndpoint(broker, id, record, 0, undefined, durablePlaceholders)))
+			if (
+				!(await removeExactDeadSessionEndpoint(
+					broker,
+					id,
+					record,
+					0,
+					undefined,
+					durablePlaceholders,
+					processExitObserver,
+				))
+			)
 				return false;
 			if (
 				expected &&
