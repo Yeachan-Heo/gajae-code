@@ -1785,6 +1785,8 @@ export class SelectorController {
 			sessionDefaultChain: defaultRoleView.savedChain.length > 0 ? defaultRoleView.savedChain : undefined,
 			defaultRoleView,
 			getAgentModelOverrides: () => session.getAgentModelOverrides?.(),
+			getModelRole: (role: string) =>
+				session.getEffectiveModelRole ? session.getEffectiveModelRole(role) : this.ctx.settings.getModelRole(role),
 		};
 	}
 

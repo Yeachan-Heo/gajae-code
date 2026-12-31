@@ -20056,7 +20056,7 @@ export class AgentSession {
 		const getCustomToolContext = (): CustomToolContext => ({
 			sessionManager: createReadonlySessionManager(this.sessionManager),
 			modelRegistry: this.#modelRegistry,
-			settings: createCustomToolSettings(this.settings),
+			settings: createCustomToolSettings(this.settings, role => this.#effectiveModelRoleValue(role)),
 			credentialSessionId: this.credentialSessionId,
 			model: this.model,
 			isIdle: () => !this.isStreaming,
@@ -20355,7 +20355,7 @@ export class AgentSession {
 		return {
 			sessionManager: createReadonlySessionManager(this.sessionManager),
 			modelRegistry: this.#modelRegistry,
-			settings: createCustomToolSettings(this.settings),
+			settings: createCustomToolSettings(this.settings, role => this.#effectiveModelRoleValue(role)),
 			credentialSessionId: this.credentialSessionId,
 			model: this.model,
 			isIdle: () => !this.isStreaming,
@@ -22598,6 +22598,12 @@ export class AgentSession {
 			file: this.sessionManager.getSessionFile(),
 			identityGeneration: this.sessionManager.getSessionIdentityGeneration(),
 		};
+	}
+
+	/** Effective session model role value, including session-owned overlays. */
+	getEffectiveModelRole(role: string): ModelSelectorValue | undefined {
+		const value = this.#effectiveModelRoleValue(role);
+		return value === undefined ? undefined : structuredClone(value);
 	}
 
 	/** Effective task-role selectors, detached from both Settings and this session. */
@@ -34898,7 +34904,10 @@ export class AgentSession {
 							runtimeDefaultAssignment = plan.defaultAssignment?.stored;
 							runtimeOverrides = plan.overrides;
 							if (plan.defaultAssignment) stagedDefaultChain = plan.defaultAssignment.normalized;
-						} else if (!existingProfileState) {
+						} else {
+							// A replacement chain supersedes the previous latest chain in the
+							// bounded provider-state reducer, so carry the authoritative profile
+							// state forward instead of dropping earlier saved role edits.
 							stagedProfileState = this.#bootstrapProfileState();
 						}
 						// Selecting a concrete default clears a saved DEFAULT-clear marker in the same
@@ -45590,6 +45599,7 @@ export class AgentSession {
 					this.#activeProfileManualModelRoles.size > 0 ||
 					this.#activeProfileManualAgentModelOverrides.size > 0);
 			const previousRestoredPersistentSessionProfileName = this.#restoredPersistentSessionProfileName;
+			const previousSessionModelRoleOverrides = new Map(this.#sessionModelRoleOverrides);
 			const previousRestoredSessionAgentModelOverrides = new Map(this.#restoredSessionAgentModelOverrides);
 			const previousModelRolesOverride = structuredClone(this.settings.getOverride("modelRoles"));
 			const previousAgentModelOverridesOverride = structuredClone(
@@ -46578,6 +46588,7 @@ export class AgentSession {
 				this.#preProfileModel = previousPreProfileModel;
 				this.#activeModelProfile = previousActiveModelProfile;
 				this.#restoredPersistentSessionProfileName = previousRestoredPersistentSessionProfileName;
+				this.#sessionModelRoleOverrides = previousSessionModelRoleOverrides;
 				this.#restoredSessionAgentModelOverrides = previousRestoredSessionAgentModelOverrides;
 				if (!auditRecovery) this.#restoreWorkflowGateEmitter(suspendedWorkflowGateEmitter);
 				this.#rekeyHindsightMemoryForCurrentSessionId();

@@ -105,7 +105,7 @@ import {
 	resolveStartupModelRefreshSelectors,
 	type ScopedModelSelection,
 } from "../config/model-resolver";
-import { normalizeModelSelectorValue } from "../config/model-selector-value";
+import { type ModelSelectorValue, normalizeModelSelectorValue } from "../config/model-selector-value";
 import { loadPromptTemplates as loadPromptTemplatesInternal, type PromptTemplate } from "../config/prompt-templates";
 import { Settings, type SkillsSettings } from "../config/settings";
 import { resolveEagerTaskDelegation } from "../config/task-delegation";
@@ -1115,11 +1115,14 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 
 // Internal Helpers
 
-function createCustomToolContext(ctx: ExtensionContext): CustomToolContext {
+function createCustomToolContext(
+	ctx: ExtensionContext,
+	getModelRole?: (role: string) => ModelSelectorValue | undefined,
+): CustomToolContext {
 	return {
 		sessionManager: ctx.sessionManager,
 		modelRegistry: ctx.modelRegistry,
-		settings: ctx.settings ? createCustomToolSettings(ctx.settings) : undefined,
+		settings: ctx.settings ? createCustomToolSettings(ctx.settings, getModelRole) : undefined,
 		get credentialSessionId() {
 			return ctx.credentialSessionId;
 		},
@@ -1145,7 +1148,10 @@ const TOOL_DEFINITION_MARKER = Symbol("__isToolDefinition");
  */
 export { createAppendOnlyContextManager, providerSupportsAppendOnlyAuto, resolveAppendOnlyMode };
 
-function customToolToDefinition(tool: CustomTool): ToolDefinition {
+function customToolToDefinition(
+	tool: CustomTool,
+	getModelRole?: (role: string) => ModelSelectorValue | undefined,
+): ToolDefinition {
 	const definition: ToolDefinition & { [TOOL_DEFINITION_MARKER]: true } = {
 		name: tool.name,
 		label: tool.label,
@@ -1157,8 +1163,10 @@ function customToolToDefinition(tool: CustomTool): ToolDefinition {
 		mcpServerName: tool.mcpServerName,
 		mcpToolName: tool.mcpToolName,
 		execute: (toolCallId, params, signal, onUpdate, ctx) =>
-			tool.execute(toolCallId, params, onUpdate, createCustomToolContext(ctx), signal),
-		onSession: tool.onSession ? (event, ctx) => tool.onSession?.(event, createCustomToolContext(ctx)) : undefined,
+			tool.execute(toolCallId, params, onUpdate, createCustomToolContext(ctx, getModelRole), signal),
+		onSession: tool.onSession
+			? (event, ctx) => tool.onSession?.(event, createCustomToolContext(ctx, getModelRole))
+			: undefined,
 		renderCall: tool.renderCall,
 		renderResult: tool.renderResult
 			? (result, options, theme): Component => {
@@ -1176,17 +1184,20 @@ function customToolToDefinition(tool: CustomTool): ToolDefinition {
 	return definition;
 }
 
-function createCustomToolsExtension(tools: CustomTool[]): ExtensionFactory {
+function createCustomToolsExtension(
+	tools: CustomTool[],
+	getModelRole?: (role: string) => ModelSelectorValue | undefined,
+): ExtensionFactory {
 	return api => {
 		for (const tool of tools) {
-			api.registerTool(customToolToDefinition(tool));
+			api.registerTool(customToolToDefinition(tool, getModelRole));
 		}
 
 		const runOnSession = async (event: CustomToolSessionEvent, ctx: ExtensionContext) => {
 			for (const tool of tools) {
 				if (!tool.onSession) continue;
 				try {
-					await tool.onSession(event, createCustomToolContext(ctx));
+					await tool.onSession(event, createCustomToolContext(ctx, getModelRole));
 				} catch (err) {
 					logger.warn("Custom tool onSession error", { tool: tool.name, error: safeErrorForLog(err) });
 				}
@@ -2167,6 +2178,8 @@ async function createRegisteredSession(
 	let agent: Agent;
 	let sessionAgent: Agent | undefined;
 	let session!: AgentSession;
+	const resolveSessionModelRole = (role: string): ModelSelectorValue | undefined =>
+		session ? session.getEffectiveModelRole(role) : settings.getModelRole(role);
 	let sessionManager!: SessionManager;
 	let hasSession = false;
 	let parentCapabilityGrant: ParentCapabilityGrant | undefined;
@@ -5514,7 +5527,9 @@ async function createRegisteredSession(
 		const inlineExtensions: ExtensionFactory[] = [...(options.extensions ?? [])];
 		const discoveredHookExtensions: Array<{ factory: ExtensionFactory; name: string }> = [];
 		if (customTools.length > 0) {
-			inlineExtensions.push(createCustomToolsExtension(omitPluginMcpNameShadows(customTools)));
+			inlineExtensions.push(
+				createCustomToolsExtension(omitPluginMcpNameShadows(customTools), resolveSessionModelRole),
+			);
 		}
 		if (!options.disableExtensionDiscovery && !sessionManager.isFilesystemConfined()) {
 			try {
@@ -6741,7 +6756,7 @@ async function createRegisteredSession(
 			const allCustomTools = [
 				...registeredTools,
 				...(options.customTools?.map(tool => {
-					const definition = isCustomTool(tool) ? customToolToDefinition(tool) : tool;
+					const definition = isCustomTool(tool) ? customToolToDefinition(tool, resolveSessionModelRole) : tool;
 					return { definition, extensionPath: "<sdk>" };
 				}) ?? []),
 			];
@@ -6759,7 +6774,7 @@ async function createRegisteredSession(
 				isIdle: () => !session?.isStreaming,
 				hasQueuedMessages: () => (session?.queuedMessageCount ?? 0) > 0,
 				abort: () => session?.abort(),
-				settings: createCustomToolSettings(settings),
+				settings: createCustomToolSettings(settings, resolveSessionModelRole),
 			});
 			wrappedExtensionTools = (options.customTools ?? [])
 				.filter(isCustomTool)

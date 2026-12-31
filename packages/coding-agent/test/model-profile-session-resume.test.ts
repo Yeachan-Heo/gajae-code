@@ -9,6 +9,7 @@ import {
 } from "@gajae-code/coding-agent/config/model-profile-activation";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import { Settings } from "@gajae-code/coding-agent/config/settings";
+import type { CustomTool } from "@gajae-code/coding-agent/extensibility/custom-tools/types";
 import { ModelSelectorComponent } from "@gajae-code/coding-agent/modes/components/model-selector";
 import { setThemeInstance, theme } from "@gajae-code/coding-agent/modes/theme/theme";
 import { AgentRegistry } from "@gajae-code/coding-agent/registry/agent-registry";
@@ -16,9 +17,11 @@ import { createAgentSession, createEmbeddedAgentSession } from "@gajae-code/codi
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
 import { SessionAppendPersistenceError, SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import { resolveImageRoleModel } from "@gajae-code/coding-agent/tools/image-gen";
 import type { TUI } from "@gajae-code/tui";
 import { logger, TempDir } from "@gajae-code/utils";
 import { YAML } from "bun";
+import * as z from "zod/v4";
 import { applyStartupModelProfilesForRoot } from "../src/main";
 import { createSdkPreferenceControls, type SdkPreferenceControls } from "../src/sdk/preference-controls";
 import { ManagedCommittedMutationError } from "../src/session/internal/managed-session-storage";
@@ -3224,6 +3227,230 @@ describe("session-owned model profile state", () => {
 			await resumed?.dispose();
 			await sibling.dispose();
 			await sharedSettings.close();
+		}
+	});
+
+	it("carries staged session profile state into a replacement default chain", async () => {
+		const settings = isolatedSettings();
+		const session = makeSession(resolveModel("claude-sonnet-4-5"), settings);
+		const resumedSettings = isolatedSettings();
+		let reopened: AgentSession | undefined;
+		try {
+			await activateModelProfile(
+				{ session, modelRegistry, settings, profileName: "session-a" },
+				{ persistDefault: false },
+			);
+			await session.setDefaultModelSelection(resolveModel("claude-sonnet-4-6"), ThinkingLevel.Off, {
+				roleCycle: { role: "critic", chain: ["anthropic/claude-sonnet-4-6"] },
+			});
+			await session.setDefaultModelSelection(resolveModel("claude-opus-5-6"), ThinkingLevel.Off);
+			const defaultChains = session.sessionManager
+				.getBranch()
+				.filter(
+					(entry): entry is Extract<typeof entry, { type: "configured_model_chain" }> =>
+						entry.type === "configured_model_chain" && entry.role === "default",
+				);
+			expect(defaultChains.length).toBeGreaterThanOrEqual(2);
+			expect(defaultChains.at(-1)?.sessionModelProfileState).toMatchObject({
+				preset: "session-a",
+				sessionScoped: true,
+				roleOverrides: { agentModelOverrides: { critic: "anthropic/claude-sonnet-4-6" } },
+			});
+			const file = await saveFile(session);
+			await session.dispose();
+			reopened = await cold(resumedSettings, file);
+			expect(reopened.model).toMatchObject({ provider: "anthropic", id: "claude-opus-5-6" });
+			expect(reopened.getActiveModelProfile()).toBe("session-a");
+			expect(reopened.getAgentModelOverrides().critic).toBe("anthropic/claude-sonnet-4-6");
+		} finally {
+			await reopened?.dispose();
+			await session.dispose();
+			await settings.close();
+			await resumedSettings.close();
+		}
+	});
+
+	it("restores session model-role overrides after a failed session switch", async () => {
+		const settings = isolatedSettings();
+		const manager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "failed-switch-source"));
+		manager.appendSessionModelProfileState({
+			version: 1,
+			preset: "session-a",
+			sessionScoped: true,
+			presetRoles: { defaultSelector: "anthropic/claude-sonnet-4-5", modelRoles: {}, agentModelOverrides: {} },
+			roleOverrides: { modelRoles: {}, agentModelOverrides: {} },
+		});
+		manager.appendConfiguredModelChain({
+			role: "default",
+			entries: ["anthropic/claude-sonnet-4-5"],
+			origin: "profile-activation",
+			identity: "session-a",
+			explicitHead: true,
+		});
+		const session = makeSession(resolveModel("claude-sonnet-4-5"), settings, manager);
+		try {
+			const restored = await session.restorePersistedSessionModelProfile();
+			expect(restored.restored).toBe(true);
+			expect(session.getActiveModelProfile()).toBe("session-a");
+			expect(session.setSessionModelRoleAssignments(new Map([["default", null]]))).toBe(true);
+			expect(session.resolveConfiguredDefaultModel()).toBeUndefined();
+			const targetManager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "failed-switch-target"));
+			targetManager.appendConfiguredModelChain({
+				role: "default",
+				entries: ["anthropic/missing-switch-target"],
+				origin: "profile-activation",
+				identity: "session-a",
+				explicitHead: true,
+			});
+			await targetManager.ensureOnDisk();
+			await targetManager.flush();
+			const targetFile = targetManager.getSessionFile();
+			if (!targetFile) throw new Error("Expected failed-switch target session file");
+			await targetManager.close();
+			expect(await session.switchSession(targetFile)).toBe(false);
+			expect(session.getEffectiveModelRole("default")).toEqual([]);
+			expect(session.resolveConfiguredDefaultModel()).toBeUndefined();
+		} finally {
+			await session.dispose();
+			await settings.close();
+		}
+	});
+
+	it("forwards session-owned IMAGE role overrides to custom tool consumers and the selector baseline", async () => {
+		const profileName = "image-probe-session";
+		const modelsFile = path.join(tempDir.path(), "models-image-probe.yml");
+		await Bun.write(
+			modelsFile,
+			YAML.stringify({
+				profiles: {
+					[profileName]: {
+						required_providers: ["anthropic"],
+						model_mapping: { default: "anthropic/claude-sonnet-4-5" },
+					},
+				},
+			}),
+		);
+		const registry = new ModelRegistry(authStorage, modelsFile);
+		const sessionDir = path.join(tempDir.path(), "image-probe-sessions");
+		const savedManager = SessionManager.create(tempDir.path(), sessionDir);
+		savedManager.appendSessionModelProfileState({
+			version: 1,
+			preset: profileName,
+			sessionScoped: true,
+			presetRoles: { defaultSelector: "anthropic/claude-sonnet-4-5", modelRoles: {}, agentModelOverrides: {} },
+			roleOverrides: { modelRoles: {}, agentModelOverrides: {} },
+		});
+		savedManager.appendConfiguredModelChain({
+			role: "default",
+			entries: ["anthropic/claude-sonnet-4-5"],
+			origin: "profile-activation",
+			identity: profileName,
+			explicitHead: true,
+		});
+		await savedManager.ensureOnDisk();
+		await savedManager.flush();
+		const sessionFile = savedManager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected image-probe session file");
+		await savedManager.close();
+
+		const settings = isolatedSettings();
+		const baselineImage = "anthropic/claude-sonnet-4-5";
+		const editedImage = "anthropic/claude-opus-5-6";
+		settings.set("modelRoles", { image: baselineImage });
+		const observed: Array<string | undefined> = [];
+		const probeTool: CustomTool = {
+			name: "probe_image_role",
+			label: "ProbeImageRole",
+			description: "Resolve the effective image role model",
+			parameters: z.object({}),
+			async execute(_toolCallId, _params, _onUpdate, ctx) {
+				const model = resolveImageRoleModel(ctx.settings!, registry);
+				const resolved = model ? `${model.provider}/${model.id}` : undefined;
+				observed.push(resolved);
+				return { content: [{ type: "text", text: resolved ?? "none" }], details: undefined };
+			},
+		};
+		let resumed: AgentSession | undefined;
+		const previousTheme = theme;
+		let selector: ModelSelectorComponent | undefined;
+		const commits: Array<{ role: string; expectedChain: readonly string[] }> = [];
+		try {
+			setThemeInstance(await loadTestTheme());
+			const manager = await SessionManager.open(sessionFile);
+			const created = await createAgentSession({
+				cwd: tempDir.path(),
+				agentDir: tempDir.path(),
+				authStorage,
+				modelRegistry: registry,
+				settings,
+				sessionManager: manager,
+				agentId: `image-probe-${crypto.randomUUID()}`,
+				agentRegistry: new AgentRegistry(),
+				disableExtensionDiscovery: true,
+				extensions: [],
+				skills: [],
+				rules: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableMCP: false,
+				enableLsp: false,
+				toolNames: [],
+				skipPythonPreflight: true,
+				deferOptionalModelRefresh: true,
+				customTools: [probeTool],
+			});
+			resumed = created.session;
+			expect(resumed.getActiveModelProfile()).toBe(profileName);
+			expect(settings.getModelRole("image")).toBe(baselineImage);
+			const probe = resumed.agent.state.tools.find(tool => tool.name === "probe_image_role");
+			expect(probe).toBeDefined();
+			await probe!.execute("probe-baseline", {}, undefined, undefined);
+			expect(observed.at(-1)).toBe(baselineImage);
+
+			expect(resumed.setSessionModelRoleAssignments(new Map([["image", editedImage]]))).toBe(true);
+			expect(settings.getModelRole("image")).toBe(baselineImage);
+			await probe!.execute("probe-edited", {}, undefined, undefined);
+			expect(observed.at(-1)).toBe(editedImage);
+
+			selector = new ModelSelectorComponent(
+				{ requestRender() {}, requestLayoutRender() {} } as unknown as TUI,
+				resumed.model,
+				settings,
+				registry,
+				registry.getAvailable(resumed.credentialSessionId).map(model => ({ model })),
+				() => {},
+				() => {},
+				{
+					rolesFirst: true,
+					activeModelProfile: resumed.getActiveModelProfile(),
+					currentThinkingLevel: resumed.thinkingLevel,
+					getAgentModelOverrides: () => resumed!.getAgentModelOverrides(),
+					getModelRole: role => resumed!.getEffectiveModelRole(role),
+					onProfileRoleChainCommit: async change => {
+						commits.push({ role: change.role, expectedChain: change.expectedChain });
+						return resumed!.setSessionModelRoleAssignments(new Map([[change.role as "image", change.chain]]));
+					},
+				},
+			);
+			for (let i = 0; i < 8; i++) await Bun.sleep(0);
+			const rendered = Bun.stripANSI(selector.render(150).join("\n"));
+			const imageRow = rendered.split("\n").find(line => line.includes("IMAGE"));
+			expect(imageRow).toContain("claude-opus-5-6");
+			expect(imageRow).not.toContain("claude-sonnet-4-5");
+			for (let i = 0; i < 5; i++) selector.handleInput("\x1b[B");
+			selector.handleInput("x");
+			await Bun.sleep(0);
+			expect(commits).toHaveLength(1);
+			expect(commits[0]!.expectedChain[0]).toStartWith(editedImage);
+			expect(settings.getModelRole("image")).toBe(baselineImage);
+			await probe!.execute("probe-cleared", {}, undefined, undefined);
+			expect(observed.at(-1)).toBeUndefined();
+		} finally {
+			selector?.dispose?.();
+			await resumed?.dispose();
+			setThemeInstance(previousTheme);
+			await settings.close();
 		}
 	});
 });
