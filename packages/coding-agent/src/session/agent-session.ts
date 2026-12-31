@@ -182,6 +182,7 @@ import {
 	type FallbackAttemptToken,
 	type FallbackTrigger,
 	type FallbackTriggerClass,
+	INVALID_TOOL_CALL_PROVIDER_CODE,
 	isRejectedAccessTokenFailure,
 	PROVIDER_PROTOCOL_MISMATCH_ERROR_CODE,
 	SERVER_OVERLOADED_PROVIDER_CODE,
@@ -2278,6 +2279,26 @@ function isBareDefaultAnthropicOverload(message: AssistantMessage): boolean {
 		message.api === "anthropic-messages" &&
 		isAnthropicOverloadedEnvelope(message.errorMessage) &&
 		!hasBareDefaultRetryDisqualifyingFacts(message) &&
+		!assistantMessageHasVisibleOrToolContent(message)
+	);
+}
+
+/**
+ * True when an OpenAI-compatible server refused the model's own malformed tool
+ * call inside the stream and the attempt delivered nothing else. The typed code
+ * is the evidence; prose is never read. A status, a retry header or a provider
+ * retry ceiling is a different failure and keeps its own policy.
+ */
+function isBareDefaultInvalidToolCall(message: AssistantMessage): boolean {
+	const facts = message.transportFailure;
+	return (
+		message.api === "openai-completions" &&
+		message.errorKind === undefined &&
+		message.errorStatus === undefined &&
+		facts?.openaiErrorCode === INVALID_TOOL_CALL_PROVIDER_CODE &&
+		facts.status === undefined &&
+		facts.headers === undefined &&
+		facts.retryMaxAttempts === undefined &&
 		!assistantMessageHasVisibleOrToolContent(message)
 	);
 }
@@ -42086,7 +42107,17 @@ export class AgentSession {
 		// own typed overload code on a content-free attempt carrying no conflicting
 		// transport facts, so replaying it cannot duplicate observable work.
 		const canReplayEmptyResponse = emptyResponse && (this.#retryAttempt === 0 || this.#hasCleanRetryReplaySafety);
-		if (!managedFallback && !legacyRetryConfigured && !canReplayRotatedCredential && !canReplayEmptyResponse) {
+		// The model usually writes a malformed call after earlier tool results of
+		// the same run, so this checks the failed attempt, not the whole run. The
+		// failed attempt ran no tool, and finished tool results stay in context.
+		const canReplayInvalidToolCall = scopeWasClean && isBareDefaultInvalidToolCall(message);
+		if (
+			!managedFallback &&
+			!legacyRetryConfigured &&
+			!canReplayRotatedCredential &&
+			!canReplayEmptyResponse &&
+			!canReplayInvalidToolCall
+		) {
 			if (
 				(!canReplayProviderOverload &&
 					!canReplayBareDefaultCodexFailure &&

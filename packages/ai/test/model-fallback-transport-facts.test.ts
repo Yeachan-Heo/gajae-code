@@ -147,8 +147,8 @@ describe("fallback transport facts", () => {
 	});
 
 	it("leaves near-miss and case-variant overload codes untyped and unclassified", () => {
-		// The overload code is the only code that opens the existence gate on its
-		// own, so it is matched case-sensitively: a cased or padded variant must
+		// The overload code opens the existence gate on its own, so it is matched
+		// case-sensitively: a cased or padded variant must
 		// neither materialize facts nor classify as a server failure.
 		for (const code of [
 			"server_is_overloaded_now",
@@ -167,6 +167,19 @@ describe("fallback transport facts", () => {
 				class: "other",
 			});
 		}
+	});
+
+	it("retains a statusless invalid_tool_call code without giving it a retry class", () => {
+		const facts = transportFailureFacts({ error: { type: "server_error", code: "invalid_tool_call" } });
+		expect(facts).toMatchObject({
+			kind: "transport",
+			status: undefined,
+			providerCode: "invalid_tool_call",
+			openaiErrorCode: "invalid_tool_call",
+		});
+		expect(transportFailureFacts(facts)).toEqual(facts);
+		expect(classifyFallbackTrigger(facts)).toEqual({ class: "other" });
+		expect(transportFailureFacts({ error: { code: "INVALID_TOOL_CALL" } })).toBeUndefined();
 	});
 
 	it("normalizes provider transport metadata without parsing error text", () => {
