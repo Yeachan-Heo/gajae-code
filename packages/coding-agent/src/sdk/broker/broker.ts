@@ -22,6 +22,13 @@ import {
 } from "../../gjc-runtime/launch-worktree";
 import { type LaunchWorktreeReservation, reserveLaunchWorktree } from "../../gjc-runtime/launch-worktree-reservation";
 import { readExistingStateForMutation, withWorkflowStateLock } from "../../gjc-runtime/state-writer";
+import {
+	ensureHostSessionStorageIdentity,
+	hostSessionStorageBindingsMatch,
+	loadHostSessionStorage,
+	resolveConfiguredHostSessionStorageModule,
+	resolveCurrentHostSessionStorageIdentity,
+} from "../../session/host-session-storage";
 import { SessionManager } from "../../session/session-manager";
 import type { SessionOwnerHolderSummary } from "../../session/session-ownership";
 import type {
@@ -37,6 +44,7 @@ import {
 import { createDefaultSdkHostModelResolver, type SdkHostModelResolver } from "../host/model-pin";
 import {
 	INHERITED_CONTEXT_INSTALL_V2,
+	INHERITED_PROJECT_PLUGIN_POLICY,
 	type InheritedContext,
 	inheritedContextForVersion,
 	inheritedContextFrame,
@@ -115,6 +123,7 @@ import {
 } from "./identity";
 import { UNVERIFIED_EMBEDDED_LAUNCH_ENV_REFUSAL } from "./launch-environment-provenance";
 import {
+	brokerHostSessionStorageModule,
 	canonicalDeleteLocatorPath,
 	executeLifecycle,
 	hasSessionLifecycleFailureEvidence,
@@ -123,9 +132,10 @@ import {
 	type LifecycleFailureArtifact,
 	markLifecycleRequestReceived,
 	prepareBrokerLaunchWorktree,
-	prepareSpawnChildHostLaunch,
+	prepareSpawnChildHostLaunchWithHostStorageProbe,
 	processIncarnationForBroker,
 	readSessionLifecycleFailure,
+	resolveHostStoredSavedSession,
 	supportsEphemeralSessions,
 	validateBrokerModelPresetSync,
 	writeEffectMarker,
@@ -171,7 +181,7 @@ import {
 } from "./managed-task-dag";
 import { reconcileRunningManagedVerification, verifyManagedTaskAttempt } from "./managed-task-verification";
 import { createMasterCapabilityVerifier, readEndpoint } from "./master-capability";
-import { verifyParentCapability } from "./parent-capability";
+import { UnsupportedProjectPluginPolicyError, verifyParentCapability } from "./parent-capability";
 import { type BrokerConnectionIdentity, type ParentConnectionLease, ParentConnections } from "./parent-connections";
 import {
 	isProcessIncarnation,
@@ -394,6 +404,12 @@ export type BrokerArtifactTree = {
 export type BrokerCleanupEvidence = {
 	phase: "artifacts" | "transcript" | "metadata" | "lifecycle";
 	cleanupReceiptVersion?: 1;
+	/** Delete cleanup replayed through the configured host session store instead of managed files. */
+	hostStorage?: true;
+	/** Trusted module specifier of the host store that owns this receipt; replay refuses any other provider. */
+	hostStorageModule?: string;
+	/** Effective-store identity persisted with the receipt; replay refuses a different backend behind the module. */
+	hostStorageIdentity?: string;
 	/** Ledger-bound deletion target; never reconstructed from a retry request. */
 	sessionsRoot?: string;
 	transcriptPath?: string;
@@ -2552,7 +2568,8 @@ export class Broker {
 			)
 				return error("not_owned", "Parent and child must use the same persisted authentication profile.");
 			parent = { connection: connection!, lease: authorized.lease, context: authorized.host.context };
-		} catch {
+		} catch (cause) {
+			if (cause instanceof UnsupportedProjectPluginPolicyError) return error("unavailable", cause.message);
 			return error(
 				"not_owned",
 				"Parent connection or inherited context was denied. Re-enroll a live parent using persisted auth login without runtime keys, selectors or client-backed tools.",
@@ -2638,7 +2655,8 @@ export class Broker {
 			)
 				return error("not_owned", "Parent and child must use the same persisted authentication profile.");
 			parent = { connection: connection!, lease: authorized.lease, context: authorized.host.context };
-		} catch {
+		} catch (cause) {
+			if (cause instanceof UnsupportedProjectPluginPolicyError) return error("unavailable", cause.message);
 			return error(
 				"not_owned",
 				"Parent connection or inherited context was denied. Re-enroll a live parent using persisted auth login without runtime keys, selectors or client-backed tools.",
@@ -3944,7 +3962,8 @@ export class Broker {
 		// ambiguous, never an ordinary pre-effect failure.
 		let launchedProof: SpawnSubstrateProof | undefined;
 		let pinnedRegistration: SpawnHostRegistration | undefined;
-		let contextInstallationPending = false;
+		let contextInstallFailure: string | undefined;
+		let hostStorageProbeCleanup: (() => void) | undefined;
 		try {
 			if (current.state === "prepared") {
 				if (admission.worktreePlan) {
@@ -4041,7 +4060,7 @@ export class Broker {
 							},
 						}
 					: undefined;
-				const prep = prepareSpawnChildHostLaunch(this, {
+				const prepared = await prepareSpawnChildHostLaunchWithHostStorageProbe(this, {
 					cwd: admission.cwd,
 					childId,
 					...(spawnRelation === undefined ? {} : { spawnProvenance: spawnRelation }),
@@ -4057,6 +4076,8 @@ export class Broker {
 					...(admission.modelId === undefined ? {} : { modelId: admission.modelId }),
 					...(admission.modelPreset === undefined ? {} : { modelPreset: admission.modelPreset }),
 				});
+				const prep = prepared.launch;
+				hostStorageProbeCleanup = prepared.hostStorageProbeCleanup;
 				if (admission.managedAttempt && admission.managedBinding && admission.managedNativeVector) {
 					try {
 						current = await withManagedNativeEffectAuthorized(
@@ -4470,7 +4491,8 @@ export class Broker {
 				pinnedRegistration = registration.registration;
 				if (admission.parent) {
 					const { lease, connection, context } = admission.parent;
-					contextInstallationPending = true;
+					contextInstallFailure =
+						"Inherited child context was not installed. Update host support for inherited_context_install_v2 and retry with a live parent using persisted auth.";
 					lease.assertCurrent(connection);
 					const authorityKey = await getSecureLocalAuthority(this.settings.agentDir);
 					const binding = { childId: prep.childId, leaseId: lease.id, grantEpoch: lease.epoch };
@@ -4479,6 +4501,10 @@ export class Broker {
 						sessionId: prep.childId,
 						pinned: pinnedRegistration,
 						frameWithCapabilities: (id, _row, capabilities) => {
+							if (context.disableProjectPlugins && !capabilities.has(INHERITED_PROJECT_PLUGIN_POLICY)) {
+								contextInstallFailure = `Inherited child context was not installed. Update the child host to support ${INHERITED_PROJECT_PLUGIN_POLICY}.`;
+								throw new Error(contextInstallFailure);
+							}
 							const childContext = inheritedContextForVersion(
 								{
 									...context,
@@ -4497,7 +4523,7 @@ export class Broker {
 					});
 					lease.assertCurrent(connection);
 					if (installed.frame?.ok !== true) throw new Error("Inherited child context installation was denied.");
-					contextInstallationPending = false;
+					contextInstallFailure = undefined;
 				}
 				// Taken now, while the registration is fresh, so attribution never depends
 				// on where a symlinked spelling points later.
@@ -4763,9 +4789,7 @@ export class Broker {
 					const failure: SpawnSubstrateFailure = {
 						substrateKind: launchedProof?.substrateKind ?? "headless",
 						code: "child_registration_failed",
-						message: contextInstallationPending
-							? "Inherited child context was not installed. Update host support for inherited_context_install_v2 and retry with a live parent using persisted auth."
-							: "session.spawn child host failed before registration",
+						message: contextInstallFailure ?? "session.spawn child host failed before registration",
 					};
 					try {
 						await store.persistTransition(lifecycleIdentity, {
@@ -4825,6 +4849,7 @@ export class Broker {
 					)
 				: error("spawn_failed", "session.spawn could not be advanced durably");
 		} finally {
+			hostStorageProbeCleanup?.();
 			const state = store.claim(lifecycleIdentity)?.state;
 			if (
 				state === "closed" ||
@@ -6389,6 +6414,18 @@ export class Broker {
 			this.#transport = new BrokerTransport(this, token, this.settings.port);
 			const port = await this.#transport.start();
 			this.#throwIfStartupAborted();
+			const hostSessionStorage = resolveConfiguredHostSessionStorageModule();
+			let hostSessionStorageIdentity: string | undefined;
+			if (hostSessionStorage.kind === "trusted") {
+				const loading = loadHostSessionStorage(undefined, { failOnRejected: true });
+				if (loading) {
+					try {
+						hostSessionStorageIdentity = ensureHostSessionStorageIdentity(await loading, this.settings.agentDir);
+					} catch {
+						// The store may be unavailable at startup; launches fail closed when it is required.
+					}
+				}
+			}
 			this.discovery = {
 				version: 1,
 				protocolVersion: 3,
@@ -6407,6 +6444,14 @@ export class Broker {
 				...(process.env.GJC_SDK_TEST_BROKER_WITHOUT_OWNER_CLOSE === "1" ? {} : { ownerSessionClose: 1 as const }),
 				filtersSessionEnv: 1,
 				...(this.settings.embeddedLaunchEnvVerified ? { filtersEmbeddedLaunchEnv: 1 as const } : {}),
+				...(hostSessionStorage.kind === "trusted"
+					? {
+							hostSessionStorageModule: hostSessionStorage.specifier,
+							...(hostSessionStorageIdentity === undefined ? {} : { hostSessionStorageIdentity }),
+						}
+					: hostSessionStorage.kind === "unset"
+						? {}
+						: { hostSessionStorageRejected: 1 as const }),
 				exitReceipts: 1,
 				acpParentEnrollment: 1,
 				subsessions: 1,
@@ -7100,7 +7145,11 @@ export class Broker {
 		if (!record.live) return error("resource_gone", "session endpoint record is gone");
 		return this.#readEndpoint(record, authority);
 	}
-	async #readLifecycleReplayEndpoint(sessionId: string): Promise<LifecycleReplayEndpoint | BrokerResponse> {
+	async #readLifecycleReplayEndpoint(
+		sessionId: string,
+		configuredHostStorageModule: string | undefined,
+		configuredHostStorageIdentity: string | undefined,
+	): Promise<LifecycleReplayEndpoint | BrokerResponse> {
 		await this.index.refresh();
 		const record = this.index.listSessions().sessions.find(session => session.sessionId === sessionId);
 		if (!record) return error("resource_gone", "session endpoint record is gone");
@@ -7108,6 +7157,16 @@ export class Broker {
 			return error("terminal_uncertain", "Session ownership is uncertain and cannot be replayed safely");
 		if (!isSessionAuthorityEligible(record) || !record.live)
 			return error("resource_gone", "session endpoint record is gone");
+		if (
+			!hostSessionStorageBindingsMatch(
+				{ module: record.hostStorageModule, identity: record.hostStorageIdentity },
+				{ module: configuredHostStorageModule, identity: configuredHostStorageIdentity },
+			)
+		)
+			return error(
+				"live_session",
+				"Live session host is bound to a different host session storage provider; close or relaunch it before resuming.",
+			);
 		const endpointMtimeMs = record.endpointMtimeMs;
 		if (
 			!Number.isSafeInteger(record.endpointGeneration) ||
@@ -7416,6 +7475,8 @@ export class Broker {
 				lifecycleRequestId: _lifecycleRequestId,
 				abortCapability: _abortCapability,
 				closeCapability: _closeCapability,
+				hostStorageModule: _hostStorageModule,
+				hostStorageIdentity: _hostStorageIdentity,
 				notificationsOptOut: _notificationsOptOut,
 				...publicSession
 			} = session;
@@ -7720,6 +7781,17 @@ export class Broker {
 			const resolveSessionId = typeof input.resolveSessionId === "string" ? input.resolveSessionId : undefined;
 			const cwd = typeof input.cwd === "string" ? input.cwd : undefined;
 			if (resolveSessionId && cwd) {
+				const hosted = await resolveHostStoredSavedSession(this, cwd, resolveSessionId);
+				if (hosted)
+					return {
+						...page,
+						result: {
+							...pageResult,
+							...("savedSession" in hosted
+								? { savedSession: hosted.savedSession }
+								: { savedSessionOmission: hosted.omission }),
+						},
+					};
 				const scope = await resolveManagedSessionScope({ cwd, agentDir: this.settings.agentDir });
 				let listed =
 					scope.kind === "resolved" ? await listManagedSessionCandidates({ scope: scope.scope }) : undefined;
@@ -8022,7 +8094,26 @@ export class Broker {
 									);
 						if (!replayIncarnation)
 							return error("endpoint_stale", "lifecycle replay lacks original endpoint authority");
-						const refreshed = await this.#readLifecycleReplayEndpoint(replaySessionId);
+						let configuredHostStorageModule: string | undefined;
+						try {
+							configuredHostStorageModule = brokerHostSessionStorageModule();
+						} catch (cause) {
+							return error("invalid_input", cause instanceof Error ? cause.message : String(cause));
+						}
+						if (operation === "session.fork" && configuredHostStorageModule !== undefined)
+							return error(
+								"invalid_input",
+								"A host-supplied session store supports create and resume, not fork.",
+							);
+						const configuredHostStorageIdentity =
+							configuredHostStorageModule === undefined
+								? undefined
+								: await resolveCurrentHostSessionStorageIdentity(this.settings.agentDir);
+						const refreshed = await this.#readLifecycleReplayEndpoint(
+							replaySessionId,
+							configuredHostStorageModule,
+							configuredHostStorageIdentity,
+						);
 						if (isBrokerResponse(refreshed)) return refreshed;
 						if (refreshed.endpointIncarnation !== replayIncarnation)
 							return error("endpoint_stale", "lifecycle replay target was replaced");

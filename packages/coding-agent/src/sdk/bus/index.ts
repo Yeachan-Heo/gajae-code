@@ -65,6 +65,7 @@ import {
 } from "../../config/settings";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "../../extensibility/extensions";
 import { INTERACTIVE_SELECTOR_RESUME_ORIGIN } from "../../extensibility/shared-events";
+import { isOrdinaryGoalOperation } from "../../goals/state";
 import { toAgentWireEventPayload, toCompactTurnStreamEventPayload } from "../../modes/shared/agent-wire/event-envelope";
 import {
 	NotificationGatePolicyChangedError,
@@ -77,6 +78,10 @@ import type { BtwTextExchange } from "../../session/btw-contract";
 import type { ClientBridge } from "../../session/client-bridge";
 import { attestHostAskAnswerSource } from "../../session/internal/ask-source-attestation";
 import { isQueuedSubmissionUncertainError } from "../../session/internal/prompt-ingress-refusal";
+import {
+	establishHostStorageIdentityForSessionManager,
+	hostStorageModuleForSessionManager,
+} from "../../session/session-manager";
 import {
 	createSessionWorkLease,
 	type SessionWorkLease,
@@ -2997,6 +3002,7 @@ function sdkControlSurface(
 		lookupSteer?: KindAwareReconciliation["lookupSteer"];
 	},
 	terminalAbortSeams?: {
+		registerHumanGoalStopAbort?: (abort: (key: string) => Promise<unknown>) => void;
 		getTerminalTurnEpoch: () => number | undefined;
 		getActiveSdkRunToken?: () => string | undefined;
 		cancelPendingPreflightForTerminalAbort: () => void;
@@ -4173,11 +4179,11 @@ function sdkControlSurface(
 		operateGoal: (op, objective) => {
 			if (!bindings.has("operateGoal") || !ctx.operateGoal)
 				return unavailable("mode.goal.operate", "no goal-mode seam is installed")();
-			if (!["create", "get", "resume", "pause", "complete", "drop"].includes(op))
+			if (!isOrdinaryGoalOperation(op))
 				throw Object.assign(new Error("mode.goal.operate requires a supported op."), { code: "invalid_input" });
 			if (objective !== undefined && typeof objective !== "string")
 				throw Object.assign(new Error("mode.goal.operate objective must be a string."), { code: "invalid_input" });
-			return ctx.operateGoal(op as "create" | "get" | "resume" | "pause" | "complete" | "drop", objective);
+			return ctx.operateGoal(op, objective);
 		},
 		replaceTodo: items => typed("todo.replace", { items }),
 		preferenceControl: (operation, input) => typed(operation, input),
@@ -4371,6 +4377,9 @@ function sdkControlSurface(
 		installedOperations: surfacePolicy.installedControls,
 		revisionProvider: resource => (resource === "config" ? String(configRevision.current) : undefined),
 	};
+	terminalAbortSeams?.registerHumanGoalStopAbort?.(async key =>
+		surface.abortTerminal!({ mode: "terminal", scope: "owned", operator: true }, key),
+	);
 	return surface;
 }
 
@@ -4877,6 +4886,7 @@ export function createNotificationsExtension(
 		 * preflight outside the durable admission path (review thread P2).
 		 */
 		terminalAbortSeams?: {
+			registerHumanGoalStopAbort?: (abort: (key: string) => Promise<unknown>) => void;
 			/** Factory-owned identity shared with direct SDK image admission, never client supplied. */
 			getImageAdmissionSession?: () => object;
 			/** Definitive event-driven observation; never mutates the owning run. */
@@ -10644,7 +10654,12 @@ export function createNotificationsExtension(
 
 			if (agentDir) {
 				try {
-					await ensureBroker({ agentDir });
+					await ensureBroker({
+						agentDir,
+						...(lifecycleStartupCapability?.hostSessionStorageModule
+							? { verifiedHostSessionStorageModule: lifecycleStartupCapability.hostSessionStorageModule }
+							: {}),
+					});
 					throwIfLifecycleStopped();
 					const index = await new SessionIndex(agentDir).open();
 					throwIfLifecycleStopped();
@@ -10654,6 +10669,8 @@ export function createNotificationsExtension(
 					const endpointMtimeMs = Number(endpointIdentity.mtimeNs) / 1_000_000;
 					const endpointFileId = `${endpointIdentity.dev}:${endpointIdentity.ino}`;
 					const hostProcessIncarnation = processIncarnation(process.pid);
+					const hostStorageModule = hostStorageModuleForSessionManager(ctx.sessionManager);
+					const hostStorageIdentity = establishHostStorageIdentityForSessionManager(ctx.sessionManager);
 					const direct = await reattestMasterSessionIdentity({
 						index,
 						locator,
@@ -10664,6 +10681,8 @@ export function createNotificationsExtension(
 						sessionId: id,
 						pid: process.pid,
 						processIncarnation: hostProcessIncarnation,
+						hostStorageModule,
+						hostStorageIdentity,
 					});
 					throwIfLifecycleStopped();
 					await host.registerWithBroker({
@@ -10692,6 +10711,8 @@ export function createNotificationsExtension(
 								...(hostProcessIncarnation ? { processIncarnation: hostProcessIncarnation } : {}),
 								endpointMtimeMs,
 								endpointFileId,
+								...(hostStorageModule === undefined ? {} : { hostStorageModule }),
+								...(hostStorageIdentity === undefined ? {} : { hostStorageIdentity }),
 								...(masterRole ? { masterRole } : {}),
 								...(options.ephemeral ? { ephemeral: true } : {}),
 								...(lifecycleRequestId ? { lifecycleRequestId } : {}),
@@ -10719,6 +10740,12 @@ export function createNotificationsExtension(
 									? {}
 									: { hostIncarnation: expected.hostIncarnation }),
 								...(expected.masterRole === undefined ? {} : { masterRole: expected.masterRole }),
+								...(expected.hostStorageModule === undefined
+									? {}
+									: { hostStorageModule: expected.hostStorageModule }),
+								...(expected.hostStorageIdentity === undefined
+									? {}
+									: { hostStorageIdentity: expected.hostStorageIdentity }),
 								activity: input.activity,
 								ts: input.activity.at,
 							});

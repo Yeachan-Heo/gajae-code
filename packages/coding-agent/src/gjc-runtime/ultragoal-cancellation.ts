@@ -1,0 +1,799 @@
+import * as crypto from "node:crypto";
+import * as fsSync from "node:fs";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import { getAgentDir, getAgentProfileAuthority, getTrustedHomeDir, resolveEquivalentPath } from "@gajae-code/utils";
+import { signHostEvidenceEnvelope, verifyHostEvidenceStatus } from "../config/machine-identity";
+import { sessionStateDir, sessionUltragoalDir } from "./session-layout";
+
+export function humanCancellationPath(cwd: string, sessionId: string): string {
+	return path.join(sessionUltragoalDir(cwd, sessionId), "human-cancellation.json");
+}
+
+/**
+ * Shared per-session lock serializing stop-marker publication with hold-aware
+ * state writes. It sits beside mode state, not under the Ultragoal plan
+ * directory, so acquiring it never makes an absent plan directory look present.
+ */
+export function ultragoalStopFenceLockPath(cwd: string, sessionId: string): string {
+	return path.join(sessionStateDir(cwd, sessionId), "ultragoal-stop-fence");
+}
+
+export function publicationGenerationPath(cwd: string, sessionId: string): string {
+	return path.join(sessionUltragoalDir(cwd, sessionId), "publication-generation.json");
+}
+
+export function stoppedHistoryFencePath(cwd: string, sessionId: string): string {
+	return path.join(sessionUltragoalDir(cwd, sessionId), "stopped-history.json");
+}
+
+const INLINE_CANCELLATION_PREFIX = "inline-cancellation-";
+
+export function inlineGoalCancellationPath(cwd: string, sessionId: string, goalId: string): string {
+	const key = crypto.createHash("sha256").update(goalId).digest("hex");
+	return path.join(sessionUltragoalDir(cwd, sessionId), `${INLINE_CANCELLATION_PREFIX}${key}.json`);
+}
+
+export type HumanCancellationMarker = ({ held: true; goalId: string } | { held: true; scope: "run" }) & {
+	stopGeneration?: string;
+};
+export type SignedHumanCancellationMarker = HumanCancellationMarker & {
+	hostAuth: string;
+	hostAuthKeyId: string;
+};
+export type InlineGoalCancellationMarker = { held: true; publicationPending?: true; eventId?: string };
+export type SignedInlineGoalCancellationMarker = InlineGoalCancellationMarker & {
+	hostAuth: string;
+	hostAuthKeyId: string;
+};
+export type PublicationGenerationMarker = {
+	generation: string;
+	retirePendingEventIds: string[];
+	hostAuth: string;
+	hostAuthKeyId: string;
+};
+export type StoppedHistoryState = "stopped" | "resumed";
+export type StoppedHistoryMarker = { state: StoppedHistoryState; stopGenerations?: string[] };
+export type SignedStoppedHistoryMarker = StoppedHistoryMarker & {
+	hostAuth: string;
+	hostAuthKeyId: string;
+};
+
+const HUMAN_CANCELLATION_DOMAIN = "ultragoal-human-cancellation";
+const INLINE_CANCELLATION_DOMAIN = "ultragoal-inline-cancellation";
+const PUBLICATION_GENERATION_DOMAIN = "ultragoal-publication-generation";
+const STOPPED_HISTORY_DOMAIN = "ultragoal-stopped-history";
+const STOP_RECOVERY_DIRECTORY = "ultragoal-stop-recovery";
+const STOP_RECOVERY_HOME_DIRECTORY = ".gjc-ultragoal-stop-recovery";
+const STOP_RECOVERY_KEY_FILENAME = "recovery.secret";
+const STOP_RECOVERY_KEY_PATTERN = /^[0-9a-f]{64}$/;
+const HARD_LINK_UNAVAILABLE_CODES = new Set(["EPERM", "EOPNOTSUPP", "ENOSYS", "EXDEV"]);
+
+function stopRecoveryDirectories(): string[] {
+	const directories = [path.join(getAgentDir(), STOP_RECOVERY_DIRECTORY)];
+	if (getAgentProfileAuthority() === "default") {
+		try {
+			directories.push(path.join(getTrustedHomeDir(), STOP_RECOVERY_HOME_DIRECTORY));
+		} catch {
+			// A missing trustworthy home leaves only the agent-directory recovery location.
+		}
+	}
+	return [...new Set(directories)];
+}
+
+function stopRecoveryDigest(domain: string, payload: string, hostAuth: string, keyId: unknown): string {
+	return crypto
+		.createHash("sha256")
+		.update(JSON.stringify(["ultragoal-stop-recovery:v1", domain, payload, hostAuth, keyId ?? null]))
+		.digest("hex");
+}
+
+function stopRecoveryHmac(keyHex: string, domain: string, payload: string, hostAuth: string, keyId: unknown): string {
+	return crypto
+		.createHmac("sha256", Buffer.from(keyHex, "hex"))
+		.update(JSON.stringify(["ultragoal-stop-recovery:hmac:v1", domain, payload, hostAuth, keyId ?? null]))
+		.digest("hex");
+}
+
+async function readRegularUtf8File(file: string): Promise<string | undefined> {
+	try {
+		const before = await fs.lstat(file);
+		if (!before.isFile() || before.isSymbolicLink()) return undefined;
+		const handle = await fs.open(file, fsSync.constants.O_RDONLY | (fsSync.constants.O_NOFOLLOW ?? 0));
+		try {
+			const stat = await handle.stat();
+			if (!stat.isFile() || stat.dev !== before.dev || stat.ino !== before.ino) return undefined;
+			return await Bun.file(handle.fd).text();
+		} finally {
+			await handle.close();
+		}
+	} catch {
+		return undefined;
+	}
+}
+
+async function readStopRecoveryKey(file: string, retries = 0): Promise<string | undefined> {
+	for (let attempt = 0; attempt <= retries; attempt++) {
+		const raw = (await readRegularUtf8File(file))?.trim();
+		if (raw !== undefined && STOP_RECOVERY_KEY_PATTERN.test(raw)) return raw;
+		if (raw === undefined && attempt === 0) return undefined;
+		if (attempt < retries) await Bun.sleep(10);
+	}
+	return undefined;
+}
+
+async function writeExclusiveStopRecoveryKey(file: string, key: string): Promise<void> {
+	const handle = await fs.open(file, "wx", 0o600);
+	try {
+		await Bun.write(Bun.file(handle.fd), `${key}\n`);
+		await handle.chmod(0o600);
+		await handle.sync();
+	} finally {
+		await handle.close();
+	}
+}
+
+async function syncStopRecoveryDirectory(file: string): Promise<void> {
+	if (process.platform === "win32") return;
+	const handle = await fs.open(path.dirname(file), "r");
+	try {
+		await handle.sync();
+	} finally {
+		await handle.close();
+	}
+}
+
+async function loadOrCreateStopRecoveryKey(file: string): Promise<string | undefined> {
+	const existing = (await readRegularUtf8File(file))?.trim();
+	if (existing !== undefined) {
+		if (STOP_RECOVERY_KEY_PATTERN.test(existing)) return existing;
+		return await readStopRecoveryKey(file, 4);
+	}
+	const key = crypto.randomBytes(32).toString("hex");
+	const temporary = `${file}.${crypto.randomBytes(8).toString("hex")}`;
+	try {
+		const handle = await fs.open(temporary, "wx", 0o600);
+		try {
+			await Bun.write(Bun.file(handle.fd), `${key}\n`);
+			await handle.chmod(0o600);
+			await handle.sync();
+		} finally {
+			await handle.close();
+		}
+		try {
+			await fs.link(temporary, file);
+			await syncStopRecoveryDirectory(file);
+			return (await readStopRecoveryKey(file, 4)) ?? key;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "EEXIST") return await readStopRecoveryKey(file, 4);
+			if (!HARD_LINK_UNAVAILABLE_CODES.has(code ?? "")) throw error;
+		}
+		try {
+			await writeExclusiveStopRecoveryKey(file, key);
+			await syncStopRecoveryDirectory(file);
+			return key;
+		} catch (writeError) {
+			if ((writeError as NodeJS.ErrnoException).code !== "EEXIST") throw writeError;
+			return await readStopRecoveryKey(file, 4);
+		}
+	} catch {
+		return undefined;
+	} finally {
+		await fs.rm(temporary, { force: true }).catch(() => undefined);
+	}
+}
+
+async function writeStopRecoveryReceipt(
+	directory: string,
+	digest: string,
+	domain: string,
+	hmac: string,
+): Promise<boolean> {
+	const file = path.join(directory, `${digest}.json`);
+	const temporary = path.join(directory, `.${digest}.json-${crypto.randomBytes(8).toString("hex")}`);
+	try {
+		const handle = await fs.open(temporary, "wx", 0o600);
+		try {
+			await Bun.write(Bun.file(handle.fd), `${JSON.stringify({ version: 1, digest, domain, hmac })}\n`);
+			await handle.chmod(0o600);
+			await handle.sync();
+		} finally {
+			await handle.close();
+		}
+		await fs.rename(temporary, file);
+		return true;
+	} catch {
+		return false;
+	} finally {
+		await fs.rm(temporary, { force: true }).catch(() => undefined);
+	}
+}
+
+/**
+ * Persist an independent host-owned receipt for signed stop evidence. The
+ * receipt is authenticated with its own durable recovery key (separate from the
+ * installation-key continuity copies), so an existing stop marker still fences
+ * recovery when the installation secret and continuity copies are unavailable.
+ */
+async function recordStopRecoveryReceipt(
+	domain: string,
+	payload: string,
+	hostAuth: string,
+	keyId: string,
+): Promise<boolean> {
+	const digest = stopRecoveryDigest(domain, payload, hostAuth, keyId);
+	for (const directory of stopRecoveryDirectories()) {
+		try {
+			await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+			if (process.platform !== "win32") await fs.chmod(directory, 0o700);
+			const key = await loadOrCreateStopRecoveryKey(path.join(directory, STOP_RECOVERY_KEY_FILENAME));
+			if (!key) continue;
+			if (
+				await writeStopRecoveryReceipt(
+					directory,
+					digest,
+					domain,
+					stopRecoveryHmac(key, domain, payload, hostAuth, keyId),
+				)
+			)
+				return true;
+		} catch {
+			// Try the remaining host recovery locations.
+		}
+	}
+	return false;
+}
+
+async function hasStopRecoveryReceipt(
+	domain: string,
+	payload: string,
+	hostAuth: string,
+	keyId: unknown,
+): Promise<boolean> {
+	const digest = stopRecoveryDigest(domain, payload, hostAuth, keyId);
+	for (const directory of stopRecoveryDirectories()) {
+		const raw = await readRegularUtf8File(path.join(directory, `${digest}.json`));
+		if (raw === undefined) continue;
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(raw);
+		} catch {
+			continue;
+		}
+		if (!isRecord(parsed) || parsed.version !== 1 || parsed.digest !== digest || parsed.domain !== domain) continue;
+		const keyText = (await readRegularUtf8File(path.join(directory, STOP_RECOVERY_KEY_FILENAME)))?.trim();
+		if (keyText && /^[0-9a-f]{64}$/.test(keyText)) {
+			const expected = stopRecoveryHmac(keyText, domain, payload, hostAuth, keyId);
+			if (
+				typeof parsed.hmac === "string" &&
+				HOST_AUTH_PATTERN.test(parsed.hmac) &&
+				crypto.timingSafeEqual(Buffer.from(parsed.hmac, "hex"), Buffer.from(expected, "hex"))
+			)
+				return true;
+			continue;
+		}
+		// A host-owned receipt for this exact evidence remains recovery evidence when
+		// its recovery key is itself unavailable.
+		return true;
+	}
+	return false;
+}
+
+/**
+ * The shared run-level fence records the inline goal active at confirmation time.
+ * A stop confirmed without a captured goal writes an explicit run-only fence so
+ * later ordinary goals are not mistaken for the cancelled goal.
+ */
+function humanMarkerShape(goalId?: string, stopGeneration?: string): HumanCancellationMarker {
+	const marker: HumanCancellationMarker = goalId ? { held: true, goalId } : { held: true, scope: "run" };
+	if (stopGeneration !== undefined) marker.stopGeneration = stopGeneration;
+	return marker;
+}
+
+/**
+ * Sign and verify every marker with one canonical cwd identity so a session
+ * reopened through an equivalent workspace alias (symlink, macOS `/private`)
+ * still authenticates the fence written under the other spelling.
+ */
+function markerCwdIdentity(cwd: string): string {
+	return resolveEquivalentPath(cwd);
+}
+
+function humanMarkerPayload(cwd: string, sessionId: string, marker: HumanCancellationMarker): string {
+	const payload: unknown[] = [
+		"human-cancellation",
+		markerCwdIdentity(cwd),
+		sessionId,
+		"goalId" in marker ? marker.goalId : null,
+		"scope" in marker ? marker.scope : null,
+	];
+	if (marker.stopGeneration !== undefined) payload.push(marker.stopGeneration);
+	return JSON.stringify(payload);
+}
+
+function inlineMarkerPayload(
+	cwd: string,
+	sessionId: string,
+	file: string,
+	marker: InlineGoalCancellationMarker,
+): string {
+	return JSON.stringify([
+		"inline-cancellation",
+		markerCwdIdentity(cwd),
+		sessionId,
+		path.basename(file),
+		marker.publicationPending === true,
+		marker.eventId ?? null,
+	]);
+}
+
+function publicationMarkerPayload(
+	cwd: string,
+	sessionId: string,
+	generation: string,
+	retirePendingEventIds: readonly string[],
+): string {
+	return JSON.stringify([
+		"publication-generation",
+		markerCwdIdentity(cwd),
+		sessionId,
+		generation,
+		retirePendingEventIds,
+	]);
+}
+
+function stoppedHistoryMarkerPayload(cwd: string, sessionId: string, marker: StoppedHistoryMarker): string {
+	const payload: unknown[] = ["stopped-history", markerCwdIdentity(cwd), sessionId, marker.state];
+	if (marker.stopGenerations !== undefined) payload.push(marker.stopGenerations);
+	return JSON.stringify(payload);
+}
+
+export async function createHumanCancellationMarker(
+	cwd: string,
+	sessionId: string,
+	goalId?: string,
+	stopGeneration: string = crypto.randomUUID(),
+): Promise<SignedHumanCancellationMarker> {
+	const marker = humanMarkerShape(goalId, stopGeneration);
+	const payload = humanMarkerPayload(cwd, sessionId, marker);
+	const envelope = await signHostEvidenceEnvelope(HUMAN_CANCELLATION_DOMAIN, payload);
+	if (
+		!(await recordStopRecoveryReceipt(HUMAN_CANCELLATION_DOMAIN, payload, envelope.hostAuth, envelope.hostAuthKeyId))
+	) {
+		throw new Error("Unable to persist host stop recovery evidence");
+	}
+	return { ...marker, ...envelope };
+}
+
+type InlineMarkerOptions = { publicationPending?: boolean; eventId?: string };
+
+function inlineMarkerShape(options: InlineMarkerOptions): InlineGoalCancellationMarker {
+	if (options.publicationPending) {
+		if (!options.eventId) throw new Error("Pending inline cancellation marker requires a publication event id.");
+		return { held: true, publicationPending: true, eventId: options.eventId };
+	}
+	return { held: true, eventId: options.eventId ?? crypto.randomUUID() };
+}
+
+export async function createInlineGoalCancellationMarker(
+	cwd: string,
+	sessionId: string,
+	goalId: string,
+	options: InlineMarkerOptions = {},
+): Promise<SignedInlineGoalCancellationMarker> {
+	return createInlineGoalCancellationMarkerAtFile(
+		cwd,
+		sessionId,
+		inlineGoalCancellationPath(cwd, sessionId, goalId),
+		options,
+	);
+}
+
+export async function createInlineGoalCancellationMarkerAtFile(
+	cwd: string,
+	sessionId: string,
+	file: string,
+	options: InlineMarkerOptions = {},
+): Promise<SignedInlineGoalCancellationMarker> {
+	const marker = inlineMarkerShape(options);
+	const payload = inlineMarkerPayload(cwd, sessionId, file, marker);
+	const envelope = await signHostEvidenceEnvelope(INLINE_CANCELLATION_DOMAIN, payload);
+	if (
+		!(await recordStopRecoveryReceipt(INLINE_CANCELLATION_DOMAIN, payload, envelope.hostAuth, envelope.hostAuthKeyId))
+	) {
+		throw new Error("Unable to persist host stop recovery evidence");
+	}
+	return { ...marker, ...envelope };
+}
+
+export async function createPublicationGenerationMarker(
+	cwd: string,
+	sessionId: string,
+	eventId: string,
+	retirePendingEventIds: readonly string[] = [],
+): Promise<PublicationGenerationMarker> {
+	if (!eventId) throw new Error("Publication generation requires an event id.");
+	const retire = [...new Set(retirePendingEventIds)].filter(id => id !== eventId).sort();
+	const envelope = await signHostEvidenceEnvelope(
+		PUBLICATION_GENERATION_DOMAIN,
+		publicationMarkerPayload(cwd, sessionId, eventId, retire),
+	);
+	return { generation: eventId, retirePendingEventIds: retire, ...envelope };
+}
+
+export async function createStoppedHistoryMarker(
+	cwd: string,
+	sessionId: string,
+	state: StoppedHistoryState = "stopped",
+	stopGenerations: readonly string[] = [],
+): Promise<SignedStoppedHistoryMarker> {
+	const marker: StoppedHistoryMarker = {
+		state,
+		stopGenerations: [...new Set(stopGenerations)].filter(generation => generation.length > 0).sort(),
+	};
+	const payload = stoppedHistoryMarkerPayload(cwd, sessionId, marker);
+	const envelope = await signHostEvidenceEnvelope(STOPPED_HISTORY_DOMAIN, payload);
+	if (!(await recordStopRecoveryReceipt(STOPPED_HISTORY_DOMAIN, payload, envelope.hostAuth, envelope.hostAuthKeyId))) {
+		throw new Error("Unable to persist host stop recovery evidence");
+	}
+	return { ...marker, ...envelope };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+async function readRegularJsonFile(file: string): Promise<unknown | undefined> {
+	try {
+		const stat = await fs.lstat(file);
+		if (!stat.isFile()) return undefined;
+		return (await Bun.file(file).json()) as unknown;
+	} catch {
+		return undefined;
+	}
+}
+
+type MarkerVerification<T> =
+	| { state: "absent" }
+	| { state: "trusted"; marker: T }
+	| { state: "unverifiable"; marker: T };
+
+const HOST_AUTH_PATTERN = /^[0-9a-f]{64}$/;
+const HOST_AUTH_KEY_ID_PATTERN = /^[0-9a-f]{32}$/;
+
+async function verifyMarkerEvidence<T>(
+	domain: string,
+	payload: string,
+	hostAuth: unknown,
+	keyId: unknown,
+	marker: T,
+): Promise<MarkerVerification<T>> {
+	if (typeof hostAuth !== "string" || !HOST_AUTH_PATTERN.test(hostAuth)) return { state: "absent" };
+	if (keyId !== undefined && (typeof keyId !== "string" || !HOST_AUTH_KEY_ID_PATTERN.test(keyId))) {
+		return { state: "absent" };
+	}
+	const verification = await verifyHostEvidenceStatus(domain, payload, hostAuth, keyId);
+	if (verification === "valid") return { state: "trusted", marker };
+	if (await hasStopRecoveryReceipt(domain, payload, hostAuth, keyId)) return { state: "unverifiable", marker };
+	return { state: "absent" };
+}
+
+async function readAuthenticatedHumanMarker(
+	cwd: string,
+	sessionId: string,
+): Promise<MarkerVerification<HumanCancellationMarker>> {
+	const raw = await readRegularJsonFile(humanCancellationPath(cwd, sessionId));
+	if (!isRecord(raw) || raw.held !== true) return { state: "absent" };
+	const hostAuth = raw.hostAuth;
+	if (typeof hostAuth !== "string") return { state: "absent" };
+	const keyId = Object.hasOwn(raw, "hostAuthKeyId") ? raw.hostAuthKeyId : undefined;
+	const keys = Object.keys(raw);
+	let marker: HumanCancellationMarker;
+	if (
+		keys.some(
+			key =>
+				key !== "held" &&
+				key !== "goalId" &&
+				key !== "scope" &&
+				key !== "stopGeneration" &&
+				key !== "hostAuth" &&
+				key !== "hostAuthKeyId",
+		)
+	)
+		return { state: "absent" };
+	const stopGeneration = Object.hasOwn(raw, "stopGeneration") ? raw.stopGeneration : undefined;
+	if (stopGeneration !== undefined && (typeof stopGeneration !== "string" || stopGeneration.length === 0))
+		return { state: "absent" };
+	if (Object.hasOwn(raw, "goalId")) {
+		if (typeof raw.goalId !== "string" || raw.goalId.length === 0) return { state: "absent" };
+		marker = { held: true, goalId: raw.goalId };
+	} else if (raw.scope === "run") {
+		marker = { held: true, scope: "run" };
+	} else {
+		return { state: "absent" };
+	}
+	if (stopGeneration !== undefined) marker.stopGeneration = stopGeneration;
+	return await verifyMarkerEvidence(
+		HUMAN_CANCELLATION_DOMAIN,
+		humanMarkerPayload(cwd, sessionId, marker),
+		hostAuth,
+		keyId,
+		marker,
+	);
+}
+
+async function readAuthenticatedInlineMarker(
+	cwd: string,
+	sessionId: string,
+	file: string,
+): Promise<MarkerVerification<InlineGoalCancellationMarker>> {
+	const raw = await readRegularJsonFile(file);
+	if (!isRecord(raw) || raw.held !== true) return { state: "absent" };
+	const hostAuth = raw.hostAuth;
+	if (typeof hostAuth !== "string") return { state: "absent" };
+	const keyId = Object.hasOwn(raw, "hostAuthKeyId") ? raw.hostAuthKeyId : undefined;
+	const keys = Object.keys(raw);
+	if (
+		keys.some(
+			key =>
+				key !== "held" &&
+				key !== "publicationPending" &&
+				key !== "eventId" &&
+				key !== "hostAuth" &&
+				key !== "hostAuthKeyId",
+		)
+	)
+		return { state: "absent" };
+	const publicationPending = Object.hasOwn(raw, "publicationPending") ? raw.publicationPending : undefined;
+	if (publicationPending !== undefined && publicationPending !== true) return { state: "absent" };
+	const eventId = Object.hasOwn(raw, "eventId") ? raw.eventId : undefined;
+	if (eventId !== undefined && (typeof eventId !== "string" || eventId.length === 0)) return { state: "absent" };
+	if (publicationPending === true && eventId === undefined) return { state: "absent" };
+	const marker: InlineGoalCancellationMarker = publicationPending
+		? { held: true, publicationPending: true, eventId: eventId as string }
+		: { held: true, ...(eventId !== undefined ? { eventId } : {}) };
+	return await verifyMarkerEvidence(
+		INLINE_CANCELLATION_DOMAIN,
+		inlineMarkerPayload(cwd, sessionId, file, marker),
+		hostAuth,
+		keyId,
+		marker,
+	);
+}
+
+async function scanAuthenticatedInlineMarkers(
+	cwd: string,
+	sessionId: string,
+): Promise<{ entries: Array<{ file: string; marker: InlineGoalCancellationMarker }>; unreadable: boolean }> {
+	const dir = sessionUltragoalDir(cwd, sessionId);
+	let dirents: { name: string; isFile(): boolean }[];
+	try {
+		dirents = await fs.readdir(dir, { withFileTypes: true });
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { entries: [], unreadable: false };
+		// Unreadable state cannot establish that it is safe to continue.
+		return { entries: [], unreadable: true };
+	}
+	const entries: Array<{ file: string; marker: InlineGoalCancellationMarker }> = [];
+	for (const entry of dirents) {
+		if (!entry.name.startsWith(INLINE_CANCELLATION_PREFIX) || !entry.name.endsWith(".json")) continue;
+		if (!entry.isFile()) continue;
+		const file = path.join(dir, entry.name);
+		const result = await readAuthenticatedInlineMarker(cwd, sessionId, file);
+		if (result.state !== "absent") entries.push({ file, marker: result.marker });
+	}
+	return { entries, unreadable: false };
+}
+
+/** Read the identity carried by an authenticated shared fence without following symlinks. */
+export async function readHumanCancellationGoalId(cwd: string, sessionId: string): Promise<string | undefined> {
+	const result = await readAuthenticatedHumanMarker(cwd, sessionId);
+	if (result.state === "absent") return undefined;
+	return "goalId" in result.marker ? result.marker.goalId : undefined;
+}
+
+/**
+ * User-provenance goals may bypass the Ultragoal run hold so fresh ordinary
+ * goals remain admissible after a stop. Unauthenticated workspace markers
+ * never hold; a host-published stop marker whose installation key is
+ * unavailable fails closed through its independent recovery receipt.
+ */
+export async function humanCancellationHoldsGoal(cwd: string, sessionId: string, goalId: string): Promise<boolean> {
+	const result = await readAuthenticatedHumanMarker(cwd, sessionId);
+	if (result.state === "absent") return false;
+	if (result.state === "unverifiable") return true;
+	return "goalId" in result.marker ? result.marker.goalId === goalId : false;
+}
+
+/**
+ * A marker written before publication-generation replacement stays pending
+ * until that replacement commits. First-plan admission fails closed while any
+ * authenticated pending marker remains, so a failed generation write cannot
+ * let a stale creator publish past an interrupted stop.
+ */
+export async function hasPendingInlineGoalCancellation(cwd: string, sessionId: string): Promise<boolean> {
+	const { entries, unreadable } = await scanAuthenticatedInlineMarkers(cwd, sessionId);
+	if (unreadable) return true;
+	return entries.some(entry => entry.marker.publicationPending === true);
+}
+
+export async function listPendingInlineGoalCancellations(
+	cwd: string,
+	sessionId: string,
+): Promise<Array<{ file: string; eventId: string }>> {
+	const { entries } = await scanAuthenticatedInlineMarkers(cwd, sessionId);
+	const pending: Array<{ file: string; eventId: string }> = [];
+	for (const entry of entries) {
+		if (entry.marker.publicationPending === true && entry.marker.eventId) {
+			pending.push({ file: entry.file, eventId: entry.marker.eventId });
+		}
+	}
+	return pending;
+}
+
+export async function readPublicationGeneration(
+	cwd: string,
+	sessionId: string,
+): Promise<{ generation: string; retirePendingEventIds: string[] } | undefined> {
+	const raw = await readRegularJsonFile(publicationGenerationPath(cwd, sessionId));
+	if (!isRecord(raw)) return undefined;
+	const keys = Object.keys(raw);
+	if (
+		keys.some(
+			key =>
+				key !== "generation" && key !== "retirePendingEventIds" && key !== "hostAuth" && key !== "hostAuthKeyId",
+		)
+	)
+		return undefined;
+	const generation = raw.generation;
+	const retirePendingEventIds = raw.retirePendingEventIds;
+	const hostAuth = raw.hostAuth;
+	const keyId = Object.hasOwn(raw, "hostAuthKeyId") ? raw.hostAuthKeyId : undefined;
+	if (typeof generation !== "string" || generation.length === 0 || typeof hostAuth !== "string") return undefined;
+	if (
+		!Array.isArray(retirePendingEventIds) ||
+		retirePendingEventIds.some(eventId => typeof eventId !== "string" || eventId.length === 0)
+	)
+		return undefined;
+	if (
+		(await verifyHostEvidenceStatus(
+			PUBLICATION_GENERATION_DOMAIN,
+			publicationMarkerPayload(cwd, sessionId, generation, retirePendingEventIds),
+			hostAuth,
+			keyId,
+		)) !== "valid"
+	) {
+		return undefined;
+	}
+	return { generation, retirePendingEventIds: [...retirePendingEventIds] };
+}
+
+async function readAuthenticatedStoppedHistoryFence(
+	cwd: string,
+	sessionId: string,
+): Promise<MarkerVerification<StoppedHistoryMarker>> {
+	const raw = await readRegularJsonFile(stoppedHistoryFencePath(cwd, sessionId));
+	if (!isRecord(raw)) return { state: "absent" };
+	const keys = Object.keys(raw);
+	if (keys.some(key => key !== "state" && key !== "stopGenerations" && key !== "hostAuth" && key !== "hostAuthKeyId"))
+		return { state: "absent" };
+	if (raw.state !== "stopped" && raw.state !== "resumed") return { state: "absent" };
+	const hostAuth = raw.hostAuth;
+	if (typeof hostAuth !== "string") return { state: "absent" };
+	const keyId = Object.hasOwn(raw, "hostAuthKeyId") ? raw.hostAuthKeyId : undefined;
+	let stopGenerations: string[] | undefined;
+	if (Object.hasOwn(raw, "stopGenerations")) {
+		if (
+			!Array.isArray(raw.stopGenerations) ||
+			raw.stopGenerations.some(generation => typeof generation !== "string" || generation.length === 0)
+		)
+			return { state: "absent" };
+		stopGenerations = [...raw.stopGenerations];
+	}
+	const marker: StoppedHistoryMarker =
+		stopGenerations === undefined ? { state: raw.state } : { state: raw.state, stopGenerations };
+	return verifyMarkerEvidence(
+		STOPPED_HISTORY_DOMAIN,
+		stoppedHistoryMarkerPayload(cwd, sessionId, marker),
+		hostAuth,
+		keyId,
+		marker,
+	);
+}
+
+/** Persistent distinction between a stopped transcript tail and work admitted after the stop. */
+export async function readStoppedHistoryState(cwd: string, sessionId: string): Promise<StoppedHistoryState | "absent"> {
+	const verification = await readAuthenticatedStoppedHistoryFence(cwd, sessionId);
+	return verification.state === "absent" ? "absent" : verification.marker.state;
+}
+
+export async function readStoppedHistoryMarker(
+	cwd: string,
+	sessionId: string,
+): Promise<StoppedHistoryMarker | undefined> {
+	const verification = await readAuthenticatedStoppedHistoryFence(cwd, sessionId);
+	return verification.state === "absent" ? undefined : verification.marker;
+}
+
+/**
+ * Collect the authenticated stop-generation ids carried by current stop evidence.
+ * A resumed-history marker only supersedes the generations it recorded, so any
+ * newer committed stop generation invalidates it during recovery.
+ */
+export async function readAuthenticatedStopGenerations(
+	cwd: string,
+	sessionId: string,
+): Promise<{ generations: string[]; ungenerated: boolean; unreadable: boolean }> {
+	const generations = new Set<string>();
+	let ungenerated = false;
+	const human = await readAuthenticatedHumanMarker(cwd, sessionId);
+	if (human.state !== "absent") {
+		if (human.marker.stopGeneration !== undefined) generations.add(human.marker.stopGeneration);
+		else ungenerated = true;
+	}
+	const inline = await scanAuthenticatedInlineMarkers(cwd, sessionId);
+	for (const entry of inline.entries) {
+		if (entry.marker.eventId !== undefined) generations.add(entry.marker.eventId);
+		else ungenerated = true;
+	}
+	return {
+		generations: [...generations].sort(),
+		ungenerated,
+		unreadable: inline.unreadable,
+	};
+}
+
+/** Whether a persisted `resumed` marker is stale against a newer authenticated stop. */
+export async function resumedHistorySupersededByStop(cwd: string, sessionId: string): Promise<boolean> {
+	const verification = await readAuthenticatedStoppedHistoryFence(cwd, sessionId);
+	if (verification.state === "absent" || verification.marker.state !== "resumed") return false;
+	const superseded = new Set(verification.marker.stopGenerations ?? []);
+	const current = await readAuthenticatedStopGenerations(cwd, sessionId);
+	if (current.unreadable || current.ungenerated) return true;
+	return current.generations.some(generation => !superseded.has(generation));
+}
+
+/** A stopped-history fence keeps a fresh host from resuming the stopped transcript tail. */
+export async function stoppedHistoryFenceExists(cwd: string, sessionId: string): Promise<boolean> {
+	return (await readStoppedHistoryState(cwd, sessionId)) === "stopped";
+}
+
+/**
+ * Project files can veto continuation only when they carry authenticated host
+ * evidence; a host-published stop marker whose installation key is unavailable
+ * remains held through its independent recovery receipt.
+ */
+export async function isUltragoalRunHeld(cwd: string, sessionId: string): Promise<boolean> {
+	return (await readAuthenticatedHumanMarker(cwd, sessionId)).state !== "absent";
+}
+
+export async function inlineGoalCancellationEvidenceExists(
+	cwd: string,
+	sessionId: string,
+	goalId: string,
+): Promise<boolean> {
+	const file = inlineGoalCancellationPath(cwd, sessionId, goalId);
+	return (await readAuthenticatedInlineMarker(cwd, sessionId, file)).state !== "absent";
+}
+
+/**
+ * A committed goal-scoped inline stop remains authoritative session-level recovery
+ * evidence when the stopped-history fence is missing, even after the goal is cleared.
+ */
+export async function committedInlineGoalCancellationExists(cwd: string, sessionId: string): Promise<boolean> {
+	const { entries, unreadable } = await scanAuthenticatedInlineMarkers(cwd, sessionId);
+	if (unreadable) return true;
+	return entries.some(entry => entry.marker.publicationPending !== true);
+}
+
+export async function cancellationEvidenceExists(file: string): Promise<boolean> {
+	try {
+		await fs.lstat(file);
+		return true;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+		// An unreadable state directory cannot establish that it is safe to continue.
+		return true;
+	}
+}

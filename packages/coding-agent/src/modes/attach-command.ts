@@ -81,23 +81,25 @@ export function formatAttachCommandAffordance(command: string, platform: NodeJS.
 
 /**
  * Format the command another terminal can paste to attach to a hosted session.
- * The host broker's agent directory is explicit so a caller with a different
- * default directory still resolves the same broker. Native Windows commands are
- * quoted for cmd.exe by default; pass `shell: "powershell"` for a PowerShell copy.
+ * The host broker's agent directory is explicit when supplied so a caller with a
+ * different default directory still resolves the same broker; omitting it uses
+ * the destination CLI's default directory. Native Windows commands are quoted
+ * for cmd.exe by default; pass `shell: "powershell"` for a PowerShell copy.
  */
 export function formatAttachCommand(
 	sessionId: string,
-	agentDir: string,
+	agentDir: string | undefined,
 	platform: NodeJS.Platform = process.platform,
 	shell?: AttachCommandShell,
 	launcher?: readonly string[],
 ): string {
 	const effectiveShell = shell ?? (platform === "win32" ? "cmd" : "posix");
 	const commandLauncher = launcher && launcher.length > 0 ? [...launcher] : resolveAttachCommandLauncher(platform);
+	const scopeValues = agentDir === undefined ? [] : [agentDir];
 	if (
 		platform === "win32" &&
 		effectiveShell === "cmd" &&
-		[...commandLauncher, sessionId, agentDir].some(value => value.includes("!") || value.includes("%"))
+		[...commandLauncher, sessionId, ...scopeValues].some(value => value.includes("!") || value.includes("%"))
 	) {
 		// Interactive cmd.exe parses the whole pasted line before running it, and
 		// setlocal has no effect outside a script, so delayed expansion can rewrite
@@ -113,5 +115,7 @@ export function formatAttachCommand(
 		commandLauncher.length === 1 && commandLauncher[0] === "gjc"
 			? "gjc"
 			: commandLauncher.map(token => shellQuoteArgument(token, platform, effectiveShell)).join(" ");
-	return `${formattedLauncher} attach ${shellQuoteArgument(sessionId, platform, effectiveShell)} --agent-dir ${shellQuoteArgument(agentDir, platform, effectiveShell)}`;
+	const formattedAgentDir =
+		agentDir === undefined ? "" : ` --agent-dir ${shellQuoteArgument(agentDir, platform, effectiveShell)}`;
+	return `${formattedLauncher} attach ${shellQuoteArgument(sessionId, platform, effectiveShell)}${formattedAgentDir}`;
 }

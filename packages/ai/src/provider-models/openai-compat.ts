@@ -383,6 +383,7 @@ async function fetchOllamaNativeModels(
 				reasoning: metadata.reasoning ?? false,
 				thinking: metadata.thinking,
 				input: metadata.input ?? ["text"],
+				supportsTools: metadata.supportsTools === true,
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 				contextWindow: metadata.contextWindow,
 				maxTokens: metadata.maxTokens,
@@ -409,6 +410,7 @@ interface OllamaResolvedMetadata {
 	reasoning?: boolean;
 	thinking?: ThinkingConfig;
 	input?: ("text" | "image")[];
+	supportsTools?: boolean;
 }
 
 interface OllamaShowMetadata {
@@ -418,6 +420,7 @@ interface OllamaShowMetadata {
 	reasoning?: boolean;
 	thinking?: ThinkingConfig;
 	input?: ("text" | "image")[];
+	supportsTools?: boolean;
 }
 
 function getOllamaContextWindow(modelInfo: Record<string, unknown> | undefined): number | undefined {
@@ -484,6 +487,7 @@ async function fetchOllamaShowMetadata(
 					? (["text", "image"] as Array<"text" | "image">)
 					: (["text"] as Array<"text">)
 				: undefined,
+			supportsTools: capabilities ? capabilities.includes("tools") : undefined,
 		};
 	} catch {
 		// fall through; caller decides on the fallback
@@ -506,7 +510,11 @@ function createOllamaMetadataResolver(nativeBaseUrl: string): (modelId: string) 
 			const metadata = await fetchOllamaShowMetadata(nativeBaseUrl, modelId);
 			if (!metadata) {
 				cache.delete(modelId);
-				return { contextWindow: OLLAMA_FALLBACK_CONTEXT_WINDOW, maxTokens: OLLAMA_DEFAULT_MAX_TOKENS };
+				return {
+					contextWindow: OLLAMA_FALLBACK_CONTEXT_WINDOW,
+					maxTokens: OLLAMA_DEFAULT_MAX_TOKENS,
+					supportsTools: false,
+				};
 			}
 			return {
 				...metadata,
@@ -1056,6 +1064,7 @@ export function ollamaModelManagerOptions(config?: OllamaModelManagerConfig): Mo
 						if (metadata.input) {
 							model.input = metadata.input;
 						}
+						model.supportsTools = metadata.supportsTools === true;
 					}),
 				);
 				return openAiCompatible;

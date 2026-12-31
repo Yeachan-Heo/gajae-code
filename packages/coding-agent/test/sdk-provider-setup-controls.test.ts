@@ -2117,6 +2117,47 @@ describe("SDK secure-local provider setup controls", () => {
 		expect(requests.some(line => line.endsWith("Bearer sk-vllm-remote"))).toBe(true);
 	});
 
+	it("does not report keyRequiredBeforeRequest when another process stores a key before the refresh", async () => {
+		useRealRefresh();
+		const remote = "https://gpu.example.test/v1";
+		const requests: string[] = [];
+		const guard = hookFetch((input, init, original) => {
+			const request = input instanceof Request ? input : undefined;
+			const url = new URL(request ? request.url : String(input));
+			if (url.hostname === "127.0.0.1") return original(input, init);
+			const sent = new Headers(request?.headers ?? init?.headers).get("authorization") ?? "-";
+			requests.push(`${url.href} ${sent}`);
+			return new Response("offline", { status: 503 });
+		});
+		restore.push(() => guard[Symbol.dispose]());
+		const peer = await AuthStorage.create(path.join(dir, "auth.db"));
+		restore.push(() => peer.close());
+		const original = registry.refreshProvider.bind(registry);
+		const refresh = spyOn(registry, "refreshProvider").mockImplementation(
+			async (provider, strategy, credentialSessionId, options) => {
+				await peer.set("vllm", {
+					type: "api_key",
+					key: "sk-peer-before-refresh",
+					origin: "https://gpu.example.test",
+				});
+				await auth.reloadFresh();
+				return original(provider, strategy, credentialSessionId, options);
+			},
+		);
+		restore.push(() => refresh.mockRestore());
+		const saved = await controls.execute("provider.endpoint.set", {
+			provider: "vllm",
+			values: { baseUrl: remote },
+		});
+		expect(saved).toMatchObject({
+			saved: true,
+			catalogRefreshed: false,
+			catalogStatus: "unreachable",
+		});
+		expect(saved).not.toHaveProperty("keyRequiredBeforeRequest");
+		expect(requests.some(line => line.endsWith("Bearer sk-peer-before-refresh"))).toBe(true);
+	});
+
 	it("moves a vLLM server whose key is bound to this computer, and the new address needs its own key", async () => {
 		for (const cleanup of restore.splice(0).reverse()) cleanup();
 		const remoteRequests: string[] = [];

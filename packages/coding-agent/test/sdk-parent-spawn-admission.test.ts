@@ -41,6 +41,7 @@ import {
 	credentialStoreFingerprint,
 	hostedChildToolAllowlist,
 	INHERITED_CONTEXT_INSTALL_V2,
+	INHERITED_PROJECT_PLUGIN_POLICY,
 	type InheritedContext,
 	InheritedContextGate,
 	type InheritedContextV2,
@@ -59,7 +60,7 @@ import { trackTempDirs } from "./helpers/tracked-temp-dirs";
 const temporary = trackTempDirs();
 
 async function fixture(
-	mode: "supported" | "unsupported" | "legacy-v1" | "missing" = "supported",
+	mode: "supported" | "unsupported" | "legacy-v1" | "legacy-v2" | "legacy-verifier" | "missing" = "supported",
 	persistent: boolean | "bootstrap" = false,
 	existingRoot?: string,
 	recoveredChildAlive = false,
@@ -199,7 +200,12 @@ async function fixture(
 			},
 			// This fixture's broker advertises the current inherited-context version
 			// through the parent handshake; production wires the transport map here.
-			connectionCapabilities: () => new Set([INHERITED_CONTEXT_INSTALL_V2]),
+			connectionCapabilities: () =>
+				new Set(
+					mode === "legacy-verifier"
+						? [INHERITED_CONTEXT_INSTALL_V2]
+						: [INHERITED_CONTEXT_INSTALL_V2, INHERITED_PROJECT_PLUGIN_POLICY],
+				),
 			query: async (_connection, frame) => {
 				if (frame.query === "turn.result") return { id: frame.id, ok: true, result: routerResult };
 				return {
@@ -280,9 +286,14 @@ async function fixture(
 				);
 				childGate.bindCredentialStore("test-store");
 				childUrl = await host(request.sessionId, request.stateRoot, childGate, request.cwd);
-				if (mode === "unsupported" || mode === "legacy-v1") {
+				if (mode === "unsupported" || mode === "legacy-v1" || mode === "legacy-v2") {
 					// An actual old-host hello: no request is accepted or answered by this endpoint.
-					const capabilities = mode === "legacy-v1" ? ["inherited_context_install_v1"] : [];
+					const capabilities =
+						mode === "legacy-v2"
+							? [INHERITED_CONTEXT_INSTALL_V2]
+							: mode === "legacy-v1"
+								? ["inherited_context_install_v1"]
+								: [];
 					const old = Bun.serve({
 						hostname: "127.0.0.1",
 						port: 0,
@@ -2238,6 +2249,35 @@ describe("connection-owned parent spawn admission", () => {
 			}
 		});
 	}
+
+	it("reports missing plugin policy support before launching for an older verifier", async () => {
+		const f = await fixture("legacy-verifier");
+		try {
+			f.context.disableProjectPlugins = true;
+			await expect(f.spawn()).rejects.toMatchObject({
+				code: "unavailable",
+				message: expect.stringContaining("unsupported_project_plugin_policy"),
+			});
+			expect(f.counts.launches).toBe(0);
+		} finally {
+			await f.dispose();
+		}
+	});
+
+	it("names the missing extension when a V2 child lacks plugin policy support", async () => {
+		const f = await fixture("legacy-v2");
+		try {
+			f.context.disableProjectPlugins = true;
+			await expect(f.spawn()).rejects.toMatchObject({
+				code: "spawn_failed",
+				message: expect.stringContaining(INHERITED_PROJECT_PLUGIN_POLICY),
+			});
+			expect(f.counts).toEqual({ launches: 1, seeds: 0, closes: 1 });
+			expect(f.frame).toBeUndefined();
+		} finally {
+			await f.dispose();
+		}
+	});
 
 	for (const mode of ["unsupported", "legacy-v1", "missing"] as const) {
 		it(`${mode} install closes the child, retires the claim and permits a new request`, async () => {

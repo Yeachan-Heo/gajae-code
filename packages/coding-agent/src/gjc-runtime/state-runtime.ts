@@ -106,6 +106,7 @@ import {
 	readWorkflowTransactionJournal,
 	reserveWorkflowRunDirectory,
 	type StateWriterAuditContext,
+	type StateWriterOptions,
 	softDelete,
 	updateWorkflowTransactionJournal,
 	type WorkflowEnvelopeIntegrityMismatch,
@@ -115,6 +116,7 @@ import {
 	writeArtifact,
 	writeGuardedWorkflowEnvelopeAtomic,
 } from "./state-writer";
+import { isUltragoalRunHeld, ultragoalStopFenceLockPath } from "./ultragoal-cancellation";
 import { bindUltragoalPlanningToCompletedPlan, readUltragoalPlanSnapshot } from "./ultragoal-runtime";
 import {
 	anchorInputFileArgs,
@@ -1368,6 +1370,41 @@ async function syncWorkflowSkillState(options: {
 }
 
 /**
+ * Serialize a hold-aware Ultragoal state write with stop-marker publication.
+ * The hold decision and the mode-state publication both happen while holding
+ * the shared per-session stop-fence lock, so a write admitted before a
+ * force-stop either commits before the fence becomes visible or refuses.
+ */
+async function withHoldAwareStateWriteLock<T>(
+	filePath: string,
+	write: () => Promise<T>,
+	options: StateWriterOptions,
+	sessionId?: string,
+): Promise<T> {
+	return await withWorkflowStateLock(
+		filePath,
+		async () => {
+			if (sessionId === undefined) return await write();
+			const cwd = options.cwd ?? process.cwd();
+			return await withWorkflowStateLock(
+				ultragoalStopFenceLockPath(cwd, sessionId),
+				async () => {
+					if (await isUltragoalRunHeld(cwd, sessionId)) {
+						throw new StateCommandError(
+							2,
+							"Ultragoal is on hold; refusing state mutation. Start a new run in a new session.",
+						);
+					}
+					return await write();
+				},
+				options,
+			);
+		},
+		options,
+	);
+}
+
+/**
  * Reconcile a workflow skill's mode-state + active-state/HUD from a caller-derived
  * payload. Unlike `gjc state write`, this is a derived repair: callers reconcile from
  * an authoritative source (e.g. the ultragoal plan/ledger), where intermediate
@@ -1399,7 +1436,16 @@ export async function reconcileWorkflowSkillState(options: {
 	});
 	return withWorkflowStateLock(
 		path.relative(options.cwd, modeStateFile(options.cwd, options.mode, sessionId)),
-		async () => reconcileWorkflowSkillStateUnlocked(options, sessionId),
+		async () => {
+			if (options.mode !== "ultragoal") return reconcileWorkflowSkillStateUnlocked(options, sessionId);
+			// Serialize the final hold decision and state publication with stop-fence
+			// publication, not only the mode-state lock.
+			return await withWorkflowStateLock(
+				ultragoalStopFenceLockPath(options.cwd, sessionId),
+				() => reconcileWorkflowSkillStateUnlocked(options, sessionId),
+				{ cwd: options.cwd },
+			);
+		},
 		{ cwd: options.cwd },
 	);
 }
@@ -1536,6 +1582,9 @@ async function reconcileWorkflowSkillStateUnlocked(
 	sessionId: string,
 ): Promise<{ stateFile: string }> {
 	const { cwd, mode, threadId, turnId, active, payload } = options;
+	if (mode === "ultragoal" && active && (await isUltragoalRunHeld(cwd, sessionId))) {
+		throw new StateCommandError(2, "Ultragoal is on hold; refusing reactivation. Start a new run in a new session.");
+	}
 	const filePath = modeStateFile(cwd, mode, sessionId);
 	if (options.verifyUltragoalPlanAbsent) {
 		if (mode !== "ultragoal" || active || options.ultragoalPlanSha256) {
@@ -1848,6 +1897,12 @@ async function handleWrite(args: readonly string[], cwd: string): Promise<StateC
 	const { gjcSessionId: sessionId, threadId, turnId, payload } = selectors;
 	if (!payload) throw new StateCommandError(2, "gjc state write requires --input '<json>'");
 	const mode = selectors.mode ?? (await inferModeFromActiveState(cwd, sessionId));
+	if (mode === "ultragoal" && (await isUltragoalRunHeld(cwd, sessionId))) {
+		throw new StateCommandError(
+			2,
+			"Ultragoal is on hold; refusing state mutation. Start a new run in a new session.",
+		);
+	}
 	if (!mode)
 		throw new StateCommandError(
 			2,
@@ -1863,7 +1918,7 @@ async function handleWrite(args: readonly string[], cwd: string): Promise<StateC
 	}
 	const filePath = modeStateFile(cwd, mode, sessionId);
 	const forced = hasFlag(args, "--force");
-	return await withWorkflowStateLock(
+	return await withHoldAwareStateWriteLock(
 		filePath,
 		async () => {
 			const existingRead = await readExistingStateForMutation(filePath);
@@ -2097,6 +2152,7 @@ async function handleWrite(args: readonly string[], cwd: string): Promise<StateC
 			};
 		},
 		{ cwd },
+		mode === "ultragoal" ? sessionId : undefined,
 	);
 }
 
@@ -5222,6 +5278,9 @@ async function handleHandoffUnlocked(
 ): Promise<StateCommandResult> {
 	const { selectors, caller, callee, calleeIsWorkflow, callerPath, calleePath } = resolved;
 	const { gjcSessionId: sessionId, threadId, turnId } = selectors;
+	if (callee === "ultragoal" && (await isUltragoalRunHeld(cwd, sessionId))) {
+		throw new StateCommandError(2, "Ultragoal is on hold; refusing handoff. Start a new run in a new session.");
+	}
 	const forced = hasFlag(args, "--force");
 	const executionBoundaryFlag = parseRalplanExecutionBoundaryArgs(args);
 	let cliExecutionBoundary: RalplanExecutionBoundary | undefined;

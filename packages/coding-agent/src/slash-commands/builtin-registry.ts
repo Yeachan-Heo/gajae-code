@@ -309,7 +309,7 @@ function providerSetupUsage(): string {
 	return [
 		"Provider onboarding",
 		"Presets: /provider add --preset <id> [--force]",
-		"Preset IDs and aliases include minimax, zai, alibaba, cline, command-code, goat, ionet, runcrate, cheaper-inference, standardcompute, uberllm, martllm, requesty, llmtr, worldrouter, teamorouter, atlara, aigrow, airub, straitly, impact-relay, hopscotch, morse, kunavo, bf16, xindu, droprouter, flatkey, gmicloud, haryai, voight, nodecode, oaklm, and trustedrouter.",
+		"Preset IDs and aliases include minimax, zai, alibaba, cline, command-code, goat, ionet, runcrate, cheaper-inference, standardcompute, uberllm, martllm, requesty, llmtr, worldrouter, teamorouter, atlara, aigrow, airub, straitly, impact-relay, hopscotch, morse, kunavo, bf16, xindu, droprouter, flatkey, gmicloud, haryai, voight, nodecode, oaklm, trustedrouter, and aiapi-network.",
 		`API providers: ${MODEL_ONBOARDING_API_PROVIDER_COMMAND} [--force]`,
 		`Available presets:\n${formatProviderPresetList()}`,
 		"Credential status: /provider status",
@@ -1198,9 +1198,17 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 		subcommands: [
 			{ name: "set", description: "Set or replace the goal", usage: "<objective>" },
 			{ name: "show", description: "Show current goal details" },
-			{ name: "pause", description: "Pause the current goal" },
+			{ name: "pause", description: "Human pause: park the inline goal; does not interrupt the running turn" },
 			{ name: "resume", description: "Resume a paused goal" },
-			{ name: "drop", description: "Drop the current goal" },
+			{
+				name: "drop",
+				description: "Human drop: remove the inline goal after confirmation; does not abandon Ultragoal",
+				usage: "[--force]",
+			},
+			{
+				name: "drop --force",
+				description: "Human-only force drop: stop and abandon Ultragoal; preserve audit history",
+			},
 		],
 		inlineHint: "[objective]",
 		allowArgs: true,

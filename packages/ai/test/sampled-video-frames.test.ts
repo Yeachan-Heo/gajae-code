@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { getBundledModel, modelSupportsCodexVideoFrames, modelSupportsVideoRead } from "../src/core";
+import { getBundledModel, modelSupportsSampledVideoFrames, modelSupportsVideoRead } from "../src/core";
 import { buildTransformedCodexRequestBody, streamOpenAICodexResponses } from "../src/providers/openai-codex-responses";
 import { buildParams } from "../src/providers/openai-responses";
 import type { AssistantMessage, Context, Model, Tool, ToolResultMessage, UserMessage } from "../src/types";
@@ -93,7 +93,7 @@ describe("Codex Astra sampled videos", () => {
 		expect(user.content).toBe("inspect");
 		expect(result.content).toHaveLength(1);
 	});
-	test("keeps sampled images off other models, disabled tools, proxies and the native API", async () => {
+	test("samples preview frames for every image model and proxy, while disabled tools and text-only models omit them", async () => {
 		for (const overrides of [
 			{ id: "gpt-6.2-sol" },
 			{ provider: "gateway" },
@@ -103,18 +103,23 @@ describe("Codex Astra sampled videos", () => {
 			{ baseUrl: "https://chatgpt.com/backend-api/other" },
 		]) {
 			const model = { ...codex, ...overrides };
-			expect(modelSupportsCodexVideoFrames(model)).toBe(false);
+			expect(modelSupportsSampledVideoFrames(model)).toBe(true);
 			const body = await buildTransformedCodexRequestBody(model, context, undefined);
-			expect(JSON.stringify(body)).not.toMatch(
-				/input_video_reference|video_read_call|input_image|base64|private_identity|secret/,
-			);
-			expect(body.tools).toEqual([]);
+			const raw = JSON.stringify(body);
+			expect(raw).toContain(preview);
+			expect(raw).toContain(detail);
+			expect(raw).not.toMatch(/input_video_reference|video_read_call|private_identity|secret/);
+			expect(body.tools).toMatchObject([{ type: "function", name: "video_read" }]);
 		}
 		const disabled = await buildTransformedCodexRequestBody(codex, { ...context, tools: [] }, undefined);
 		expect(JSON.stringify(disabled)).not.toContain("base64");
+		const disabledTools = (disabled.tools ?? []) as Array<{ type?: string; name?: string }>;
+		expect(disabledTools.some(tool => tool.type === "function" && tool.name === "video_read")).toBe(false);
+		const textOnly = await buildTransformedCodexRequestBody({ ...codex, input: ["text"] }, context, undefined);
+		expect(JSON.stringify(textOnly)).not.toMatch(/base64|input_image|video_id=clip/);
 		const native = getBundledModel("openai", "gpt-6.3-astra") as Model<"openai-responses">;
 		const body = buildParams(native, context, undefined, undefined, "none").params;
-		expect(JSON.stringify(body)).not.toMatch(/base64|input_video_reference|video_read_call/);
+		expect(JSON.stringify(body)).not.toMatch(/base64|video_read_call/);
 		expect(JSON.stringify(body)).toContain("1 frame at 2s");
 	});
 	test("never turns a missing preview blob into an external image URL", async () => {

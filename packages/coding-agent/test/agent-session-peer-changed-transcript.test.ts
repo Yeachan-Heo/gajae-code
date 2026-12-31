@@ -509,6 +509,25 @@ describe("AgentSession on a transcript another process changed", () => {
 		expect(JSON.stringify(outcomes)).not.toContain(secretError);
 	});
 
+	it("reports a caught extension slash command throw as failed when an error listener throws", async () => {
+		const harness = await setup({ withHooks: true });
+		const outcomes: unknown[] = [];
+		const runner = harness.session.extensionRunner;
+		if (!runner) throw new Error("Expected extension runner");
+		const unsubscribe = runner.onError(() => {
+			throw new Error("listener-error-marker");
+		});
+		try {
+			await harness.session.prompt("/r5-fail secret-args-marker", {
+				onLocalCommandOutcome: (outcome: unknown) => outcomes.push(outcome),
+			});
+		} finally {
+			unsubscribe();
+		}
+
+		expect(outcomes).toEqual(["failed"]);
+	});
+
 	it("does not report a local command outcome for an ordinary model prompt", async () => {
 		const harness = await setup({ withHooks: true });
 		const outcomes: unknown[] = [];

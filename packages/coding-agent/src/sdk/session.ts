@@ -28,7 +28,6 @@ import {
 	type KnownProvider,
 	type Message,
 	type Model,
-	modelSupportsCodexVideoFrames,
 	modelSupportsVideoAttachments,
 	type ProviderSessionState,
 	type ResolvedApiKey,
@@ -38,8 +37,8 @@ import {
 	type ToolResultMessage,
 	type VideoReferenceContent,
 } from "@gajae-code/ai/core";
-import { CodexVideoReplayWindow } from "@gajae-code/ai/utils/codex-video";
 import { submittedVideoIds } from "@gajae-code/ai/utils/openai-responses-video";
+import { SampledVideoReplayWindow } from "@gajae-code/ai/utils/sampled-video";
 import { registerFinalizedModelClone } from "@gajae-code/ai/utils/trusted-model-clone";
 import type { Component } from "@gajae-code/tui";
 import {
@@ -151,6 +150,7 @@ import { ExtensionRuntime } from "../extensibility/extensions/loader";
 import { type ConstrainedPluginHook, loadConstrainedPluginHooks } from "../extensibility/gjc-plugins/constrained-hooks";
 import { resolveCurrentPhaseForParent } from "../extensibility/gjc-plugins/injection";
 import { currentActivationFingerprint } from "../extensibility/gjc-plugins/lifecycle";
+import { projectPluginsDisabled } from "../extensibility/gjc-plugins/registry";
 import {
 	buildPluginMcpConfigs,
 	type GjcPluginMcpServerProvenance,
@@ -171,6 +171,7 @@ import { loadSkills, type Skill, type SkillWarning, setActiveSkills } from "../e
 import type { FileSlashCommand } from "../extensibility/slash-commands";
 import { resolvePath } from "../extensibility/utils";
 import { auditSdkHosts } from "../fresh-audit/seed-transition";
+import { registerHumanGoalStopAbortHost } from "../gjc-runtime/ultragoal-human-stop-service";
 import type { HindsightSessionState } from "../hindsight/state";
 import { normalizePluginHook } from "../hooks/normalize";
 import { initializeLocalRoot, LocalProtocolHandler, type LocalProtocolOptions } from "../internal-urls";
@@ -612,6 +613,17 @@ function resolveAgentRosterLabel(label: string | undefined, agentId: string, dis
 		sanitizeRosterLabel(displayName)
 	);
 }
+/**
+ * Wrap a per-call Cursor search tool with the same output-meta postprocessor
+ * used for registered tools, preserving its per-call SearchTool options.
+ */
+export function wrapCursorPerCallSearchTool(search: AgentTool, extensionRunner?: ExtensionRunner): AgentTool {
+	const wrapped = wrapToolWithMetaNotice(search);
+	return extensionRunner
+		? (new ExtensionToolWrapper(wrapped as unknown as AgentTool, extensionRunner) as AgentTool)
+		: (wrapped as unknown as AgentTool);
+}
+
 // Types
 export interface CreateAgentSessionOptions {
 	/** Trusted per-invocation consent for saved children of an in-memory parent. Default: false.
@@ -1831,6 +1843,22 @@ export class ModelSettingsLockedError extends Error {
 	}
 }
 
+/** Replace blocked images and strip video replay metadata from a tool result before provider serialization. */
+export function stripBlockedToolResultMedia(message: ToolResultMessage): ToolResultMessage {
+	if (!message.providerMetadata && !message.content.some(item => item.type === "image")) return message;
+	const content: ToolResultMessage["content"] = [];
+	for (const item of message.content) {
+		if (item.type !== "image") {
+			content.push(item);
+			continue;
+		}
+		const previous = content.at(-1);
+		if (previous?.type === "text" && previous.text === "Image reading is disabled.") continue;
+		content.push({ type: "text", text: "Image reading is disabled." });
+	}
+	return { ...message, content, providerMetadata: undefined };
+}
+
 export async function createAgentSession(options: CreateAgentSessionOptions = {}): Promise<CreateAgentSessionResult> {
 	const registration = beginAgentRegistration(options);
 	try {
@@ -1875,6 +1903,7 @@ async function createRegisteredSession(
 	const { mcpManager: suppliedMcpManager, inheritedMcpManager: parentMcpManager } = options;
 	const requireProjectMcpOptIn =
 		options.requireProjectMcpOptIn === true || options.inheritedContext?.requireProjectMcpOptIn === true;
+	const disableProjectPlugins = projectPluginsDisabled() || options.inheritedContext?.disableProjectPlugins === true;
 	// The later parent challenge must report the policy used at discovery, not mutable caller options.
 	const enableMcpAutoload =
 		options.enableMcpAutoload !== false && options.inheritedContext?.enableMcpAutoload !== false;
@@ -2437,6 +2466,7 @@ async function createRegisteredSession(
 		// Project plugins run with the language server's authority, outside the shell sandbox.
 		const enableLsp = !sessionManager.isFilesystemConfined() && (options.enableLsp ?? true);
 		const includeProjectPlugins = !sessionManager.isFilesystemConfined();
+		const includeProjectPluginScope = includeProjectPlugins && !disableProjectPlugins;
 		// A confined session loads no GJC plugin bundle at all (tools, hooks, system
 		// appendices, MCP servers), project or user scope: the user's own install is
 		// an operator grant that still runs outside the sandbox with the operator's
@@ -3798,10 +3828,12 @@ async function createRegisteredSession(
 			const nextCustomTools: CustomTool[] = [];
 			if (loadInstalledPlugins) {
 				try {
-					const declarations = await getGjcPluginToolDeclarations(to, { includeProject: includeProjectPlugins });
+					const declarations = await getGjcPluginToolDeclarations(to, {
+						includeProject: includeProjectPluginScope,
+					});
 					const pluginToolResult = await loadAlwaysOnPluginTools({
 						cwd: to,
-						includeProject: includeProjectPlugins,
+						includeProject: includeProjectPluginScope,
 						// A captured name is free only while the outgoing cwd still owns its registry entry:
 						// its MCP tool or the exact plugin object. Any other owner keeps the name reserved.
 						reservedToolNames: session.getAllToolNames().filter(name => {
@@ -3852,7 +3884,7 @@ async function createRegisteredSession(
 					const { configs: pluginConfigs } = loadInstalledPlugins
 						? await buildPluginMcpConfigs({
 								cwd: to,
-								includeProject: includeProjectPlugins,
+								includeProject: includeProjectPluginScope,
 								excludeProjectScope: !projectMcp.enableProjectConfig || projectMcp.excludeProjectScope,
 							})
 						: { configs: {} };
@@ -4052,11 +4084,11 @@ async function createRegisteredSession(
 			compactedEntries().flatMap(entry => (entry.type === "message" ? attachedVideos(entry.message) : []));
 
 		// Restore only missing compacted videos, newest-first and within the same replay window
-		// as Codex preview projection. Retained IDs are skipped before any external blob load;
+		// as sampled preview projection. Retained IDs are skipped before any external blob load;
 		// older previews outside the window keep video_id text so video_read can still resolve them.
-		const CODEX_COMPACTED_PREVIEW_OMITTED =
+		const SAMPLED_COMPACTED_PREVIEW_OMITTED =
 			"Preview omitted from the replay window. Request a short interval with video_read.";
-		const missingCompactedVideos = (retained: Set<string>, replay: CodexVideoReplayWindow | undefined) => {
+		const missingCompactedVideos = (retained: Set<string>, replay: SampledVideoReplayWindow | undefined) => {
 			const missing: VideoReferenceContent[] = [];
 			const entries = compactedEntries();
 			if (replay) entries.reverse();
@@ -4086,7 +4118,7 @@ async function createRegisteredSession(
 							continue;
 						}
 					}
-					missing.push({ ...ref, codexPreview: CODEX_COMPACTED_PREVIEW_OMITTED });
+					missing.push({ ...ref, codexPreview: SAMPLED_COMPACTED_PREVIEW_OMITTED });
 				}
 			}
 			return missing;
@@ -4434,6 +4466,7 @@ async function createRegisteredSession(
 					}
 				: {}),
 			getSessionFile: () => sessionManager.getSessionFile() ?? null,
+			getHostSessionStorage: () => sessionManager.getHostSessionStorage(),
 			getSessionAgentDir: () => session?.getSessionAgentDir() ?? options.agentDir ?? settings.getAgentDir(),
 			getEvalKernelOwnerId: () => evalKernelOwnerId,
 			assertEvalExecutionAllowed: () => {
@@ -4506,7 +4539,7 @@ async function createRegisteredSession(
 			discoverableToolAllowedNames: options.discoverableToolAllowedNames,
 			canReadAudio: () => session?.canReadAudio() === true,
 			canReadVideo: () => session?.canReadVideo() === true,
-			useCodexVideoFrames: () => modelSupportsCodexVideoFrames(session?.model),
+			useSampledVideoFrames: () => session?.usesSampledVideoFrames?.() === true,
 			getVideoMessages: () => {
 				if (
 					!modelSupportsVideoAttachments(session?.model) ||
@@ -4724,7 +4757,7 @@ async function createRegisteredSession(
 		// tool activation so an entry cannot be live on both paths.
 		const gjcToolDeclarations = trustedPromptOnly
 			? undefined
-			: await getGjcPluginToolDeclarations(cwd, { includeProject: includeProjectPlugins });
+			: await getGjcPluginToolDeclarations(cwd, { includeProject: includeProjectPluginScope });
 
 		const gjcSubskillToolContext = options.gjcSubskillToolContext;
 		if (gjcSubskillToolContext?.parent.trim() && gjcSubskillToolContext.phase.trim()) {
@@ -4734,7 +4767,7 @@ async function createRegisteredSession(
 				parent: gjcSubskillToolContext.parent,
 				phase: gjcSubskillToolContext.phase,
 				reservedToolNames: getReservedSubskillToolNames(),
-				includeProject: includeProjectPlugins,
+				includeProject: includeProjectPluginScope,
 			});
 			if (pluginTools.length > 0) {
 				customTools.push(...pluginTools);
@@ -4752,7 +4785,7 @@ async function createRegisteredSession(
 					parent: skill.name,
 					phase,
 					reservedToolNames: getReservedSubskillToolNames(),
-					includeProject: includeProjectPlugins,
+					includeProject: includeProjectPluginScope,
 				});
 				if (pluginTools.length > 0) {
 					customTools.push(...pluginTools);
@@ -4769,7 +4802,7 @@ async function createRegisteredSession(
 		if (!trustedPromptOnly) {
 			try {
 				gjcActivationGeneration = gjcActivationGenerationFor(
-					await currentActivationFingerprint({ cwd, includeProject: includeProjectPlugins }),
+					await currentActivationFingerprint({ cwd, includeProject: includeProjectPluginScope }),
 				);
 			} catch (error) {
 				// Without a readable activation generation no snapshot can be proven
@@ -4790,7 +4823,7 @@ async function createRegisteredSession(
 					cwd,
 					reservedToolNames: [...getReservedSubskillToolNames(), ...customTools.map(tool => tool.name)],
 					declarations: gjcToolDeclarations,
-					includeProject: includeProjectPlugins,
+					includeProject: includeProjectPluginScope,
 				});
 				if (pluginToolResult.tools.length > 0) {
 					customTools.push(...pluginToolResult.tools);
@@ -5041,7 +5074,7 @@ async function createRegisteredSession(
 				const pluginResult = loadInstalledPlugins
 					? await buildPluginMcpConfigs({
 							cwd,
-							includeProject: includeProjectPlugins,
+							includeProject: includeProjectPluginScope,
 							excludeProjectScope: !projectMcp.enableProjectConfig || projectMcp.excludeProjectScope,
 						})
 					: { configs: {}, quarantine: [], serverProvenance: new Map() };
@@ -5261,7 +5294,7 @@ async function createRegisteredSession(
 				} = loadInstalledPlugins
 					? await buildPluginMcpConfigs({
 							cwd,
-							includeProject: includeProjectPlugins,
+							includeProject: includeProjectPluginScope,
 							excludeProjectScope: !projectMcp.enableProjectConfig || projectMcp.excludeProjectScope,
 						})
 					: { configs: {}, quarantine: [], serverProvenance: new Map() };
@@ -5480,7 +5513,7 @@ async function createRegisteredSession(
 				const pluginHookResult = await loadConstrainedPluginHooks({
 					cwd,
 					activationGeneration: gjcActivationGeneration,
-					includeProject: includeProjectPlugins,
+					includeProject: includeProjectPluginScope,
 				});
 				if (pluginHookResult.hooks.length > 0) {
 					inlineExtensions.push(createPluginHooksExtension(pluginHookResult.hooks));
@@ -5685,6 +5718,9 @@ async function createRegisteredSession(
 						...(credentialRowId === undefined ? {} : { credentialRowId }),
 						enableMcpAutoload,
 						...(requireProjectMcpOptIn ? { requireProjectMcpOptIn: true as const } : {}),
+						...(disableProjectPlugins || projectPluginsDisabled()
+							? { disableProjectPlugins: true as const }
+							: {}),
 						modelId: `${currentModel.provider}/${currentModel.id}`,
 						tools: activeToolNames,
 						mcpTools: Object.fromEntries(mcpToolEntries),
@@ -5823,6 +5859,10 @@ async function createRegisteredSession(
 							// INTERNAL terminal-abort seams, threaded directly from the
 							// owning session (NOT on the public extension context).
 							terminalAbortSeams: {
+								registerHumanGoalStopAbort: abort => {
+									if (!session) throw new Error("Human stop session is not initialized.");
+									registerHumanGoalStopAbortHost(session, abort);
+								},
 								getTerminalRunOwnerForEvent: event => {
 									if (!session) throw new Error("Terminal owner session is not initialized.");
 									return session.getTerminalRunOwnerForEvent(event);
@@ -5921,6 +5961,10 @@ async function createRegisteredSession(
 							// INTERNAL terminal-abort seams, threaded directly from the
 							// owning session (NOT on the public extension context).
 							terminalAbortSeams: {
+								registerHumanGoalStopAbort: abort => {
+									if (!session) throw new Error("Human stop session is not initialized.");
+									registerHumanGoalStopAbortHost(session, abort);
+								},
 								getReconciliationStore: () => {
 									const sessionId = sessionManager.getSessionId();
 									const sessionFile = sessionManager.getSessionFile();
@@ -6050,7 +6094,7 @@ async function createRegisteredSession(
 							cwd,
 							eventBus,
 							settings.get("disabledExtensions"),
-							{ agentDir, profileAuthority, settings, includeProject: includeProjectPlugins },
+							{ agentDir, profileAuthority, settings, includeProject: includeProjectPluginScope },
 						);
 			} catch (error) {
 				logger.warn(
@@ -6830,15 +6874,16 @@ async function createRegisteredSession(
 					getEditReplaceTool: () => cursorReplaceEditTool,
 					createSearchTool: options => {
 						if (!toolRegistry.has("search")) return undefined;
-						const search = new SearchTool(toolSession, options);
-						return extensionRunner
-							? (new ExtensionToolWrapper(search as unknown as AgentTool, extensionRunner) as AgentTool)
-							: (search as unknown as AgentTool);
+						return wrapCursorPerCallSearchTool(
+							new SearchTool(toolSession, options) as unknown as AgentTool,
+							extensionRunner,
+						);
 					},
 					getToolContext: () => toolContextStore.getContext(),
 					emitEvent: event => cursorEventEmitter?.(event),
 					createEventEmitter: () => agent.createExternalEventEmitterForCurrentRun(),
 					filesystemRoot: () => (sessionManager.isFilesystemConfined() ? sessionManager.getCwd() : undefined),
+					imagesBlocked: () => settings.get("images.blockImages") === true,
 				});
 			}
 			return cursorExecHandlersInstance;
@@ -6951,7 +6996,7 @@ async function createRegisteredSession(
 				try {
 					pluginSystemAppendices = await renderAlwaysOnSystemAppendices({
 						cwd: getLiveCwd(),
-						includeProject: includeProjectPlugins,
+						includeProject: includeProjectPluginScope,
 					});
 				} catch (error) {
 					gjcProducersComplete = false;
@@ -6985,6 +7030,12 @@ async function createRegisteredSession(
 				reasoningLanguage: settings.get("reasoningLanguage"),
 				intentField: resolveIntentFieldForModel(intentTracingEnabled, activeModel),
 				toolDiscoveryActive: effectiveDiscoveryMode === "all" || mcpDiscoveryEnabled,
+				subsessionDiscoverable:
+					parentCapabilityGrant !== undefined &&
+					(options.discoverableToolAllowedNames === undefined ||
+						options.discoverableToolAllowedNames.some(name => name.toLowerCase() === "subsession")) &&
+					toolRegistry.has("subsession") &&
+					!toolNames.includes("subsession"),
 				eagerTasks: resolveEagerTasks(),
 				secretsEnabled,
 				taskIsolationEnabled: settings.get("task.isolation.mode") !== "none",
@@ -7308,9 +7359,7 @@ async function createRegisteredSession(
 					);
 					if (next?.role === "user" && summaryIndex >= 0) {
 						const retained = submittedVideoIds(history.items);
-						const replay = modelSupportsCodexVideoFrames(session.model)
-							? new CodexVideoReplayWindow()
-							: undefined;
+						const replay = session.usesSampledVideoFrames() ? new SampledVideoReplayWindow() : undefined;
 						// Newer live results and retained attachments take priority over compacted previews.
 						for (let i = converted.length - 1; i >= 0; i--) {
 							const message = converted[i];
@@ -8150,6 +8199,8 @@ async function createRegisteredSession(
 				return stream;
 			},
 			cursorExecHandlers,
+			cursorOnToolResult: message =>
+				settings.get("images.blockImages") === true ? stripBlockedToolResultMedia(message) : message,
 			transformToolCallArguments: (args, _toolName) => {
 				let result = args;
 				const maxTimeout = settings.get("tools.maxTimeout");

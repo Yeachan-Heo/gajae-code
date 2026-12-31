@@ -9,7 +9,7 @@ import type { FileMentionMessage } from "../src/session/messages";
 import type { ToolSession } from "../src/tools";
 import { VideoReadTool, videoReadSchema } from "../src/tools/video-read";
 import { createVideoReference } from "../src/utils/video";
-import { prepareCodexVideo } from "../src/utils/video-read";
+import { prepareVideoPreview } from "../src/utils/video-read";
 
 const hasMediaBinaries = Bun.which("ffmpeg") !== null && Bun.which("ffprobe") !== null;
 
@@ -22,7 +22,7 @@ const fakeTheme = {
 
 function createSession(
 	messages: readonly AgentMessage[],
-	options?: { codexVideoFrames?: boolean; canReadAudio?: boolean },
+	options?: { sampledVideoFrames?: boolean; canReadAudio?: boolean },
 ): ToolSession {
 	return {
 		cwd: "/workspace",
@@ -31,8 +31,8 @@ function createSession(
 		getSessionFile: () => null,
 		getSessionSpawns: () => null,
 		getVideoMessages: () => messages,
-		...(options?.codexVideoFrames !== undefined
-			? { useCodexVideoFrames: () => options.codexVideoFrames === true }
+		...(options?.sampledVideoFrames !== undefined
+			? { useSampledVideoFrames: () => options.sampledVideoFrames === true }
 			: {}),
 		...(options?.canReadAudio !== undefined ? { canReadAudio: () => options.canReadAudio === true } : {}),
 	};
@@ -145,12 +145,12 @@ describe("VideoReadTool", () => {
 		).toBe(true);
 	});
 
-	test("Codex reads require a Codex attachment and reject path and unsupported audio requests", async () => {
+	test("sampled reads require an attached reference and reject path and unsupported audio requests", async () => {
 		const messages = [
 			createVideoUser("native"),
 			createVideoUser("clip", { durationSeconds: 4.25, width: 640, height: 360, frames: [] }),
 		];
-		const tool = new VideoReadTool(createSession(messages, { codexVideoFrames: true }));
+		const tool = new VideoReadTool(createSession(messages, { sampledVideoFrames: true }));
 		const invalid = await tool.execute("path", { action: "read", video_id: "/secret/local/clip.mp4" });
 		expect(invalid.details?.diagnostic).toContain("Unknown video_id");
 		expect(JSON.stringify(invalid)).not.toContain("/secret");
@@ -162,7 +162,7 @@ describe("VideoReadTool", () => {
 		});
 		const audio = await tool.execute("audio", { action: "read", video_id: "clip", modalities: ["audio"] });
 		expect(audio.details?.diagnostic).toContain("Audio is not available");
-		const unsupported = new VideoReadTool(createSession(messages, { codexVideoFrames: true, canReadAudio: false }));
+		const unsupported = new VideoReadTool(createSession(messages, { sampledVideoFrames: true, canReadAudio: false }));
 		const mixed = await unsupported.execute("mixed", {
 			action: "read",
 			video_id: "clip",
@@ -171,14 +171,14 @@ describe("VideoReadTool", () => {
 		expect(mixed.details?.diagnostic).toContain("Audio is not available");
 		expect(JSON.stringify(mixed)).not.toContain("/secret");
 		const missing = await tool.execute("missing", { action: "metadata", video_id: "native" });
-		expect(missing.details?.diagnostic).toContain("no Codex preview");
+		expect(missing.details?.diagnostic).toContain("Attach the file again");
 		const native = new VideoReadTool(createSession(messages));
 		const other = await native.execute("other", { action: "metadata", video_id: "clip" });
-		expect(other.details?.diagnostic).toContain("cannot be used by native");
+		expect(other.details?.diagnostic).toContain("Attach the file again");
 	});
 
 	test.skipIf(!hasMediaBinaries)(
-		"Codex reads support frames, audio-only, and mixed audio when audio input is allowed",
+		"sampled reads support frames, audio-only, and mixed audio when audio input is allowed",
 		async () => {
 			using tmp = TempDir.createSync("@gjc-video-read-tool-test-");
 			const clip = path.join(tmp.path(), "clip.mp4");
@@ -213,11 +213,11 @@ describe("VideoReadTool", () => {
 			if (generated.exitCode !== 0) throw new Error("Failed to generate video fixture");
 			const attached = await createVideoReference(clip);
 			if (!attached) throw new Error("Failed to attach video fixture");
-			const reference = await prepareCodexVideo(attached);
+			const reference = await prepareVideoPreview(attached);
 			if (typeof reference.codexPreview === "string") throw new Error(reference.codexPreview);
 			const videoId = reference.videoId;
 			const messages: AgentMessage[] = [{ role: "user", content: "", videoReferences: [reference], timestamp: 1 }];
-			const tool = new VideoReadTool(createSession(messages, { codexVideoFrames: true, canReadAudio: true }));
+			const tool = new VideoReadTool(createSession(messages, { sampledVideoFrames: true, canReadAudio: true }));
 
 			const metadata = await tool.execute("meta", { action: "metadata", video_id: videoId });
 			expect(metadata.details).toMatchObject({ action: "metadata", videoId, hasAudio: true });

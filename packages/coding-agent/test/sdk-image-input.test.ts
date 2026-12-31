@@ -1236,6 +1236,41 @@ test("queued mixed media forwards explicit media options with receipt and cleanu
 	await evaluation.done;
 });
 
+test("tracked media-only prompts are accepted while an empty tracked prompt is refused", async () => {
+	const session = buildSession();
+	const { video, audio } = await mixedMediaRefs();
+	const evaluation = holdEvaluation(session);
+	await expect(session.submitUserMessage("", { deliverAs: "followUp", trackSubmission: true })).rejects.toMatchObject({
+		code: "invalid_input",
+	});
+	await expect(
+		session.submitUserMessage("   ", { deliverAs: "followUp", trackSubmission: true, videoReferences: [] }),
+	).rejects.toMatchObject({ code: "invalid_input" });
+	const videoSubmission = await session.submitUserMessage("", {
+		deliverAs: "followUp",
+		trackSubmission: true,
+		videoReferences: [video],
+	});
+	const videoQueued = session.agent.snapshotFollowUp()[0];
+	if (videoQueued?.role !== "user" || !Array.isArray(videoQueued.content))
+		throw new Error("Expected queued video-only user message");
+	expect(videoQueued.content[0]).toEqual({ type: "text", text: "[Video]" });
+	await cancel(videoSubmission);
+	const audioSubmission = await session.submitUserMessage("", {
+		deliverAs: "followUp",
+		trackSubmission: true,
+		audioAttachments: [audio],
+	});
+	const audioQueued = session.agent.snapshotFollowUp()[0];
+	if (audioQueued?.role !== "user" || !Array.isArray(audioQueued.content))
+		throw new Error("Expected queued audio-only user message");
+	expect(audioQueued.content[0]).toEqual({ type: "text", text: "[Audio]" });
+	await cancel(audioSubmission);
+	expect(providerCalls).toBe(0);
+	evaluation.release();
+	await evaluation.done;
+});
+
 test("queued mixed media rejects invalid options and releases failed dispatch quota", async () => {
 	const baseline = getPromptImageProcessBudgetSnapshot();
 	const session = buildSession();

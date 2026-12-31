@@ -453,7 +453,22 @@ function createMessageComponents(
 				host.populateHistory?.(rawText);
 			}
 			const anchorId = message.role === "user" && !isSynthetic ? host.userAnchorId?.(message) : undefined;
-			return [new UserMessageComponent(displayText, isSynthetic, anchorId)];
+			const images =
+				message.role === "user" && !isSynthetic && typeof content !== "string"
+					? content.filter((part): part is ImageContent => part.type === "image")
+					: [];
+			const imageOptions =
+				images.length > 0
+					? {
+							images,
+							showImages: host.showImages,
+							requestRepaint: () => {
+								if (host.requestEntryRender) host.requestEntryRender(entryId);
+								else host.ui.requestRender();
+							},
+						}
+					: undefined;
+			return [new UserMessageComponent(displayText, isSynthetic, anchorId, imageOptions)];
 		}
 		case "assistant": {
 			return [
