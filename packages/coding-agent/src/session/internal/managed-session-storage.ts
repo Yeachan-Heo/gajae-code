@@ -1305,40 +1305,53 @@ function remnantReapLockRoleName(name: string, isLockRoleName: (name: string) =>
  * published lock role name so any crash between native detach and unlink stays
  * recoverable by the next repair pass.
  */
+export interface PinnedLockStagingRepairOptions {
+	readonly names?: readonly string[];
+	readonly reserve?: (amount: number) => void;
+}
+
 export function repairPinnedLockStagingHardLinksSync(
 	directory: string,
 	isLockRoleName: (name: string) => boolean,
-	reserve?: (amount: number) => void,
+	options: PinnedLockStagingRepairOptions = {},
 ): PinnedLockStagingRepairResult {
-	let handle: fs.Dir;
-	try {
-		handle = fs.opendirSync(directory);
-	} catch (error) {
-		if (isEnoent(error)) return { repaired: 0, failures: 0 };
-		throw error;
-	}
+	const { reserve } = options;
 	const stagingNames: string[] = [];
 	const quarantineCandidates: { readonly name: string; readonly destination: string }[] = [];
 	const lockRoleNames: string[] = [];
-	try {
-		for (;;) {
-			const entry = handle.readSync();
-			if (!entry) break;
-			reserve?.(1);
-			const name = entry.name;
-			if (isPinnedLockStagingName(name)) {
-				stagingNames.push(name);
-			} else if (isLockRoleName(name)) {
-				lockRoleNames.push(name);
-			} else {
-				const destination = remnantReapLockRoleName(name, isLockRoleName);
-				if (destination) quarantineCandidates.push({ name, destination });
-			}
+	const classify = (name: string): void => {
+		if (isPinnedLockStagingName(name)) {
+			stagingNames.push(name);
+		} else if (isLockRoleName(name)) {
+			lockRoleNames.push(name);
+		} else {
+			const destination = remnantReapLockRoleName(name, isLockRoleName);
+			if (destination) quarantineCandidates.push({ name, destination });
 		}
-	} catch (error) {
-		if (!isEnoent(error)) throw error;
-	} finally {
-		handle.closeSync();
+	};
+	if (options.names) {
+		for (const name of options.names) classify(name);
+	} else {
+		reserve?.(4);
+		let handle: fs.Dir;
+		try {
+			handle = fs.opendirSync(directory, { bufferSize: 1 });
+		} catch (error) {
+			if (isEnoent(error)) return { repaired: 0, failures: 0 };
+			throw error;
+		}
+		try {
+			for (;;) {
+				reserve?.(1);
+				const entry = handle.readSync();
+				if (!entry) break;
+				classify(entry.name);
+			}
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+		} finally {
+			handle.closeSync();
+		}
 	}
 	if (stagingNames.length === 0 && quarantineCandidates.length === 0) return { repaired: 0, failures: 0 };
 
