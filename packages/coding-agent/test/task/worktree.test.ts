@@ -1547,4 +1547,139 @@ describe("worktree isolation helpers", () => {
 		expect(failure.rollbackFailures).toEqual(["nested-a"]);
 		expect(await fs.readFile(path.join(nestedDirs[0]!, "value.txt"), "utf8")).toBe("task-0\n");
 	});
+
+	it("delivery proof: keeps applied patch when temporary patch cleanup fails", async () => {
+		const { repo } = await createGitRepo();
+		await fs.writeFile(path.join(repo, "merged.txt"), "task version\n");
+		const patchText = `${await runGit(repo, ["diff", "--binary", "--", "merged.txt"])}\n`;
+		await runGit(repo, ["checkout", "--", "merged.txt"]);
+		const realRm = fsSync.promises.rm;
+		vi.spyOn(fsSync.promises, "rm").mockImplementation((async (target, options) => {
+			if (String(target).includes("gjc-git-patch-")) {
+				throw new Error("simulated temporary patch cleanup failure");
+			}
+			return await realRm(target, options);
+		}) as typeof fsSync.promises.rm);
+
+		await expect(gitUtils.patch.applyText(repo, patchText)).resolves.toBeUndefined();
+
+		expect(await fs.readFile(path.join(repo, "merged.txt"), "utf8")).toBe("task version\n");
+	});
+
+	it("delivery proof: rolls back nested patch despite temporary patch cleanup failure", async () => {
+		const { repo } = await createGitRepo();
+		const nestedDirs = [path.join(repo, "nested-a"), path.join(repo, "nested-b")];
+		const patches: Array<{ relativePath: string; patch: string }> = [];
+		for (const [index, nested] of nestedDirs.entries()) {
+			await fs.mkdir(nested, { recursive: true });
+			await runGit(nested, ["init"]);
+			await runGit(nested, ["config", "user.email", "nested@example.com"]);
+			await runGit(nested, ["config", "user.name", "Nested"]);
+			await fs.writeFile(path.join(nested, "value.txt"), `base-${index}\n`);
+			await runGit(nested, ["add", "value.txt"]);
+			await runGit(nested, ["commit", "-m", "base"]);
+			await fs.writeFile(path.join(nested, "value.txt"), `task-${index}\n`);
+			patches.push({
+				relativePath: path.basename(nested),
+				patch: `${await runGit(nested, ["diff", "--binary", "--", "value.txt"])}\n`,
+			});
+			await runGit(nested, ["checkout", "--", "value.txt"]);
+		}
+		const realRm = fsSync.promises.rm;
+		vi.spyOn(fsSync.promises, "rm").mockImplementation((async (target, options) => {
+			if (String(target).includes("gjc-git-patch-")) {
+				throw new Error("simulated temporary patch cleanup failure");
+			}
+			return await realRm(target, options);
+		}) as typeof fsSync.promises.rm);
+		const realApply = gitUtils.patch.applyText.bind(gitUtils.patch);
+		vi.spyOn(gitUtils.patch, "applyText").mockImplementation(async (cwd, patch, options = {}) => {
+			if (!options.reverse && cwd === nestedDirs[1]) throw new Error("simulated later apply failure");
+			await realApply(cwd, patch, options);
+		});
+
+		await expect(applyNestedPatches(repo, patches)).rejects.toThrow("earlier nested patches were rolled back");
+		expect(await fs.readFile(path.join(nestedDirs[0]!, "value.txt"), "utf8")).toBe("base-0\n");
+		expect(await fs.readFile(path.join(nestedDirs[1]!, "value.txt"), "utf8")).toBe("base-1\n");
+	});
+
+	it.each([
+		"tryRemove",
+		"fsRm",
+	] as const)("delivery proof: keeps published branch coordinates when temporary worktree cleanup fails via %s", async mode => {
+		const { repo } = await createGitRepo();
+		const baseline = await captureBaseline(repo);
+		await fs.writeFile(path.join(repo, "merged.txt"), "task change\n");
+		if (mode === "tryRemove") {
+			vi.spyOn(gitUtils.worktree, "tryRemove").mockRejectedValue(
+				new Error("simulated branch worktree remove failure"),
+			);
+		} else {
+			const realRm = fs.rm;
+			vi.spyOn(fs, "rm").mockImplementation((async (target, options) => {
+				if (String(target).includes("gjc-branch-")) {
+					throw new Error("simulated branch worktree cleanup failure");
+				}
+				return await realRm(target, options);
+			}) as typeof fs.rm);
+		}
+		const taskId = mode === "tryRemove" ? "DeliveryCleanupRemove" : "DeliveryCleanupRm";
+
+		const result = await commitToBranch(repo, baseline, taskId, "description");
+
+		expect(result?.branchName).toBe(`gjc/task/${taskId}`);
+		expect(result?.commitSha).toBe(await runGit(repo, ["rev-parse", `refs/heads/${result?.branchName}`]));
+		expect(result?.cleanupFailure).toContain(
+			mode === "tryRemove"
+				? "simulated branch worktree remove failure"
+				: "simulated branch worktree cleanup failure",
+		);
+		expect(await runGit(repo, ["show", `${result?.branchName}:merged.txt`])).toBe("task change");
+	});
+
+	it("delivery proof: omits unconfirmed stash OID when subject lookup throws", async () => {
+		const { baseBranch, repo } = await createGitRepo();
+		const taskBranch = "task/unconfirmed-stash-subject";
+		await runGit(repo, ["checkout", "-b", taskBranch]);
+		await fs.writeFile(path.join(repo, "task.txt"), "must not apply yet\n");
+		await runGit(repo, ["add", "task.txt"]);
+		await runGit(repo, ["commit", "-m", "task change"]);
+		await runGit(repo, ["checkout", baseBranch]);
+		await fs.writeFile(path.join(repo, "merged.txt"), "dirty change\n");
+
+		const realSpawn = Bun.spawn.bind(Bun);
+		let failList = true;
+		let throwSubject = true;
+		vi.spyOn(Bun, "spawn").mockImplementation(((command: string[], options?: Record<string, unknown>) => {
+			if (
+				Array.isArray(command) &&
+				command[0] === "git" &&
+				typeof options?.cwd === "string" &&
+				options.cwd === repo
+			) {
+				if (failList && command.includes("stash") && command.includes("list")) {
+					return realSpawn(["git", "rev-parse", "--verify", "refs/gjc-missing-evidence"], options as never);
+				}
+				if (throwSubject && command.includes("show") && command.includes("--format=%s")) {
+					throw new Error("simulated stash subject lookup failure");
+				}
+			}
+			return realSpawn(command, options as never);
+		}) as unknown as typeof Bun.spawn);
+
+		const result = await mergeTaskBranches(repo, [{ branchName: taskBranch, taskId: "stash-subject" }]);
+		failList = false;
+		throwSubject = false;
+		expect(result.merged).toEqual([]);
+		expect(result.failed).toEqual([taskBranch]);
+		expect(result.stashUnverified).toBeDefined();
+		expect(result.stashUnverified).not.toHaveProperty("oid");
+		expect(result.conflict).toContain(result.stashUnverified!.marker);
+		const stashOid = await runGit(repo, ["rev-parse", "refs/stash"]);
+		expect(result.conflict).not.toContain(stashOid);
+		expect(JSON.stringify(result)).not.toContain(stashOid);
+		expect(await runGit(repo, ["stash", "list", "--format=%H %s"])).toContain(result.stashUnverified!.marker);
+		expect(await fs.readdir(repo)).not.toContain("task.txt");
+		expect(await fs.readFile(path.join(repo, "merged.txt"), "utf8")).toBe("base version\n");
+	});
 });

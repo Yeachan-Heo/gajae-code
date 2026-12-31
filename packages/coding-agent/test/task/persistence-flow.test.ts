@@ -1428,4 +1428,94 @@ describe("isolated task persistence recovery", () => {
 			await owner.close();
 		}
 	});
+
+	it("delivery proof: reports applied_unverified root patch when post-apply verification mismatches", async () => {
+		mockIsolation();
+		vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(makeResult("RootUnverified", 0));
+		vi.spyOn(worktreeModule, "captureDeltaPatch").mockResolvedValue({
+			rootPatch: "root patch",
+			nestedPatches: [],
+		});
+		vi.spyOn(git.patch, "canApplyText").mockResolvedValue(true);
+		const applyText = vi.spyOn(git.patch, "applyText").mockResolvedValue();
+		const verifyRoot = vi.spyOn(worktreeModule, "verifyRootPatchesApplied").mockResolvedValue(false);
+		const applyNested = vi.spyOn(worktreeModule, "applyNestedPatches").mockResolvedValue();
+
+		const resultText = await runTask(await TaskTool.create(createSession()), [task("RootUnverified")]);
+
+		expect(applyText).toHaveBeenCalledTimes(1);
+		expect(verifyRoot).toHaveBeenCalledTimes(1);
+		expect(applyNested).not.toHaveBeenCalled();
+		expect(resultText).toContain(
+			"Patches were applied but verification failed; check the owner worktree before retrying.",
+		);
+		expect(resultText).not.toContain("Patches were not applied and must be handled manually.");
+	});
+
+	it("delivery proof: reports applied_unverified root patch in safe receipt after ownership loss", async () => {
+		mockIsolation();
+		using rootA = TempDir.createSync("gjc-root-patch-lease-a-");
+		using rootB = TempDir.createSync("gjc-root-patch-lease-b-");
+		using agentRoot = TempDir.createSync("gjc-root-patch-lease-agent-");
+		const owner = SessionManager.inMemory("/repo");
+		const storeA = new ArtifactManager(rootA.path());
+		const storeB = new ArtifactManager(rootB.path());
+		owner.adoptArtifactManager(storeA);
+		let artifactsDir = rootA.path();
+		const session = createOwnedSession(owner, () => artifactsDir, agentRoot.path());
+		const replaceStore = () => {
+			artifactsDir = rootB.path();
+			owner.adoptArtifactManager(storeB);
+		};
+		vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(makeResult("RootPatchLease", 0));
+		vi.spyOn(worktreeModule, "captureDeltaPatch").mockResolvedValue({
+			rootPatch: "root patch",
+			nestedPatches: [],
+		});
+		vi.spyOn(git.patch, "canApplyText").mockResolvedValue(true);
+		const applyText = vi.spyOn(git.patch, "applyText").mockResolvedValue();
+		vi.spyOn(worktreeModule, "verifyRootPatchesApplied").mockImplementation(async () => {
+			replaceStore();
+			return false;
+		});
+		try {
+			const resultText = await runTask(await TaskTool.create(session), [task("RootPatchLease")]);
+
+			expect(applyText).toHaveBeenCalledTimes(1);
+			expect(resultText).toContain("Tool session owner changed");
+			expect(resultText).toContain("Safe error receipt:");
+			expect(resultText).toContain(
+				"Patches were applied but verification failed; changes may remain in the owner worktree.",
+			);
+			expect(resultText).not.toContain("Patches were not applied.");
+			expect(resultText).not.toContain("Applied patches: yes.");
+		} finally {
+			owner.releaseArtifactManager(storeB);
+			await owner.close();
+		}
+	});
+
+	it("delivery proof: surfaces published branch coordinates despite temporary worktree cleanup failure", async () => {
+		mockIsolation();
+		const branchName = "gjc/task/BranchWorktreeCleanup";
+		const commitSha = "e".repeat(40);
+		vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(makeResult("BranchWorktreeCleanup", 0));
+		vi.spyOn(worktreeModule, "commitToBranch").mockResolvedValue({
+			branchName,
+			commitSha,
+			nestedPatches: [],
+			cleanupFailure: "temporary worktree cleanup failed",
+		});
+		vi.spyOn(worktreeModule, "captureDeltaPatch").mockResolvedValue({ rootPatch: "", nestedPatches: [] });
+		vi.spyOn(worktreeModule, "mergeTaskBranches").mockResolvedValue({ merged: [branchName], failed: [] });
+		vi.spyOn(worktreeModule, "cleanupTaskBranches").mockResolvedValue({ removed: [branchName], preserved: [] });
+
+		const resultText = await runTask(await TaskTool.create(createSession("branch")), [task("BranchWorktreeCleanup")]);
+
+		expect(resultText).toContain("Merged 1 branch: gjc/task/BranchWorktreeCleanup");
+		expect(resultText).toContain(
+			"Temporary task branch worktree cleanup failed after branch publication: 0-BranchWorktreeCleanup: temporary worktree cleanup failed.",
+		);
+		expect(resultText).toContain("changes persisted to the owner worktree");
+	});
 });

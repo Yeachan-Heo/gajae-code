@@ -340,8 +340,10 @@ interface TaskSafeEffectReceipt {
 	appliedBranches: string[];
 	failedBranches: string[];
 	publishedBranches?: Array<{ branchName: string; commitSha?: string; reason?: string }>;
-	patchesApplied?: boolean;
-	hadPatchChanges?: boolean;
+	rootPatches?: {
+		outcome: "applied" | "not_applied" | "applied_unverified";
+		hadChanges?: boolean;
+	};
 	nestedPatches?: {
 		outcome: "applied" | "not_applied" | "applied_unverified" | "rollback_failed";
 		rollbackFailed?: string[];
@@ -375,11 +377,19 @@ function formatOwnershipLossReceipt(error: unknown, receipt: TaskSafeEffectRecei
 	if (receipt.failedBranches.length > 0) {
 		lines.push(`Failed: ${receipt.failedBranches.join(", ")}.`);
 	}
-	if (receipt.patchesApplied !== undefined) {
-		if (!receipt.patchesApplied) {
-			lines.push("Patches were not applied.");
-		} else {
-			lines.push(receipt.hadPatchChanges === false ? "Applied patches: no changes." : "Applied patches: yes.");
+	if (receipt.rootPatches) {
+		switch (receipt.rootPatches.outcome) {
+			case "applied":
+				lines.push(
+					receipt.rootPatches.hadChanges === false ? "Applied patches: no changes." : "Applied patches: yes.",
+				);
+				break;
+			case "not_applied":
+				lines.push("Patches were not applied.");
+				break;
+			case "applied_unverified":
+				lines.push("Patches were applied but verification failed; changes may remain in the owner worktree.");
+				break;
 		}
 	}
 	if (receipt.nestedPatches) {
@@ -2398,6 +2408,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const progressMap = new Map<number, AgentProgress>();
 		const isolatedPatchBytes = new Map<string, Buffer>();
 		const branchCommits = new Map<string, string>();
+		const branchWorktreeCleanupFailures: string[] = [];
 
 		// Update callback
 		const emitProgress = () => {
@@ -3024,6 +3035,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 								this.#assertOwner,
 								signal,
 							);
+							if (commitResult?.cleanupFailure) {
+								branchWorktreeCleanupFailures.push(`${task.id}: ${commitResult.cleanupFailure}`);
+							}
 							if (commitResult?.branchName) {
 								if (commitResult.commitSha) branchCommits.set(commitResult.branchName, commitResult.commitSha);
 								safeEffectReceipt.publishedBranches ??= [];
@@ -3199,6 +3213,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			let mergeSummary = "";
 			let changesApplied: boolean | null = null;
 			let hadAnyChanges = false;
+			let rootPatchPhysicalApplied = false;
 			let rootPatchTexts: string[] = [];
 			let mergedBranchesForNestedPatches: Set<string> | null = null;
 			let mergedBranchesForPersistence: Set<string> | null = null;
@@ -3417,6 +3432,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 								mergeSummary += `\n\n<system-notification>Applied task branches were persisted but temporary branch cleanup failed: ${cleanupError}. Remaining temporary branch refs may require manual removal.</system-notification>`;
 							}
 						}
+						if (branchWorktreeCleanupFailures.length > 0) {
+							mergeSummary += `\n\n<system-notification>Temporary task branch worktree cleanup failed after branch publication: ${branchWorktreeCleanupFailures.join("; ")}.</system-notification>`;
+						}
 					} else {
 						// Patch mode: combine and apply only successful task patches. Failed/interrupted patches remain recovery-only.
 						const successfulPatchResults = results.filter(
@@ -3462,17 +3480,20 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 												assertOwner: this.#assertOwner,
 												signal,
 											});
+											rootPatchPhysicalApplied = true;
 											hadAnyChanges = true;
-											safeEffectReceipt.patchesApplied = true;
-											safeEffectReceipt.hadPatchChanges = true;
+											// Keep the physical effect visible even if post-apply proof throws or
+											// later ownership loss occurs before verification completes.
+											safeEffectReceipt.rootPatches = { outcome: "applied_unverified", hadChanges: true };
 										} catch {
 											this.#assertOwner();
 											throwIfAborted(signal);
 											changesApplied = false;
 											hadAnyChanges = false;
-											safeEffectReceipt.patchesApplied = false;
-											safeEffectReceipt.hadPatchChanges = false;
+											safeEffectReceipt.rootPatches = { outcome: "not_applied" };
 										}
+									} else {
+										safeEffectReceipt.rootPatches = { outcome: "not_applied" };
 									}
 								}
 							}
@@ -3481,8 +3502,13 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						if (changesApplied && rootPatchTexts.length > 0 && baseline) {
 							changesApplied = await verifyRootPatchesApplied(repoRoot, baseline, rootPatchTexts);
 						}
-						safeEffectReceipt.patchesApplied = changesApplied;
-						safeEffectReceipt.hadPatchChanges = hadAnyChanges;
+						safeEffectReceipt.rootPatches = rootPatchPhysicalApplied
+							? changesApplied
+								? { outcome: "applied", hadChanges: hadAnyChanges }
+								: { outcome: "applied_unverified", hadChanges: hadAnyChanges }
+							: changesApplied
+								? { outcome: "applied", hadChanges: hadAnyChanges }
+								: { outcome: "not_applied" };
 
 						for (const result of results) {
 							const patchBytes = result.patchPath ? isolatedPatchBytes.get(result.patchPath) : undefined;
@@ -3525,8 +3551,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						if (changesApplied) {
 							mergeSummary = hadAnyChanges ? "\n\nApplied patches: yes" : "\n\nNo changes to apply.";
 						} else {
-							const notification =
-								"<system-notification>Patches were not applied and must be handled manually.</system-notification>";
+							const notification = rootPatchPhysicalApplied
+								? "<system-notification>Patches were applied but verification failed; check the owner worktree before retrying. Affected tasks remain recovery-only.</system-notification>"
+								: "<system-notification>Patches were not applied and must be handled manually.</system-notification>";
 							const patchList =
 								patchPaths.length > 0
 									? `\n\nPatch artifacts: ${patchPaths.length} preserved for internal merge recovery.`

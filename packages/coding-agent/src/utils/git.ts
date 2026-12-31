@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { $inheritedEnv, $which, hasFsCode, isEnoent, startupProjectEnvSnapshot } from "@gajae-code/utils";
+import { $inheritedEnv, $which, hasFsCode, isEnoent, logger, startupProjectEnvSnapshot } from "@gajae-code/utils";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import {
 	parseDiffHunks as parseCommitDiffHunks,
@@ -701,6 +701,20 @@ async function writeTempPatch(content: string): Promise<string> {
 	} catch (error) {
 		await fs.promises.rm(tempDir, { recursive: true, force: true });
 		throw error;
+	}
+}
+
+/**
+ * Temporary patch cleanup is diagnostic only: a failed removal must never
+ * overwrite the result of an already completed Git apply or check.
+ */
+async function removeTempPatch(tempPath: string): Promise<void> {
+	try {
+		await fs.promises.rm(path.dirname(tempPath), { recursive: true, force: true });
+	} catch (error) {
+		logger.warn("git.patch: temporary patch cleanup failed", {
+			error: error instanceof Error ? error.message : String(error),
+		});
 	}
 }
 
@@ -1671,7 +1685,7 @@ export const patch = {
 			throwIfAborted(options.signal);
 			await patch.apply(cwd, tempPath, options);
 		} finally {
-			await fs.promises.rm(path.dirname(tempPath), { recursive: true, force: true });
+			await removeTempPatch(tempPath);
 		}
 	},
 
@@ -1692,7 +1706,7 @@ export const patch = {
 		try {
 			return await patch.canApply(cwd, tempPath, options);
 		} finally {
-			await fs.promises.rm(path.dirname(tempPath), { recursive: true, force: true });
+			await removeTempPatch(tempPath);
 		}
 	},
 
@@ -1837,12 +1851,13 @@ export const stash = {
 		const evidenceReason =
 			observationFailures.length > 0
 				? observationFailures.join("; ")
-				: `could not match ownership marker in stash evidence (refs/stash ${currentStash ?? "absent"} vs previous ${previousStash ?? "absent"})`;
+				: `could not match ownership marker in stash evidence (refs/stash ${currentStash ? "present" : "absent"} vs previous ${previousStash ? "present" : "absent"})`;
+		// Never report a shared-stack top OID unless the ownership marker proved
+		// it belongs to this call.
 		return {
 			marker,
 			message: stashMessage,
 			reason: pushFailure ? `stash push failed: ${pushFailure}; ${evidenceReason}` : evidenceReason,
-			...(subjectFailure && currentStash && currentStash !== previousStash ? { oid: currentStash } : {}),
 		};
 	},
 	/** Pop the most recent stash entry, optionally restoring its staged state. */

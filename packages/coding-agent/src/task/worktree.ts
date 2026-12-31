@@ -498,6 +498,8 @@ export interface CommitToBranchResult {
 	branchName?: string;
 	commitSha?: string;
 	nestedPatches: NestedRepoPatch[];
+	/** Temporary worktree cleanup failed after the commit/branch effect; the returned coordinates remain valid. */
+	cleanupFailure?: string;
 }
 
 /**
@@ -525,6 +527,27 @@ async function retireTaskBranch(
 	}
 	await git.ref.update(repoRoot, branchRef, expected, "", { noDeref: true });
 	return false;
+}
+
+/**
+ * Remove the temporary branch worktree without discarding an already published
+ * branch/commit result. Cleanup failures are returned as a separate diagnostic.
+ */
+async function cleanupBranchWorktree(repoRoot: string, tmpDir: string): Promise<string | undefined> {
+	const failures: string[] = [];
+	try {
+		if (!(await git.worktree.tryRemove(repoRoot, tmpDir))) {
+			failures.push("git worktree remove did not succeed");
+		}
+	} catch (err) {
+		failures.push(`git worktree remove failed: ${errorMessage(err)}`);
+	}
+	try {
+		await fs.rm(tmpDir, { recursive: true, force: true });
+	} catch (err) {
+		failures.push(`temporary worktree directory removal failed: ${errorMessage(err)}`);
+	}
+	return failures.length > 0 ? failures.join("; ") : undefined;
 }
 
 /**
@@ -561,6 +584,7 @@ export async function commitToBranch(
 			throw new Error(`Cannot create task branch ${branchName}: baseline HEAD commit is unavailable.`);
 		}
 		const tmpDir = path.join(os.tmpdir(), `gjc-branch-${Snowflake.next()}`);
+		let cleanupFailure: string | undefined;
 		try {
 			assertOwner?.();
 			throwIfAborted(signal);
@@ -597,12 +621,25 @@ export async function commitToBranch(
 			await git.branch.create(repoRoot, branchName, sha, signal);
 			commitSha = sha;
 		} finally {
-			await git.worktree.tryRemove(repoRoot, tmpDir);
-			await fs.rm(tmpDir, { recursive: true, force: true });
+			cleanupFailure = await cleanupBranchWorktree(repoRoot, tmpDir);
+			if (cleanupFailure) {
+				logger.warn("commitToBranch: temporary branch worktree cleanup failed", {
+					taskId,
+					branchName: rootPatch.trim() ? branchName : undefined,
+					commitSha,
+					cleanupFailure,
+				});
+			}
 		}
+		return {
+			branchName: rootPatch.trim() ? branchName : undefined,
+			commitSha,
+			nestedPatches,
+			...(cleanupFailure ? { cleanupFailure } : {}),
+		};
 	}
 
-	return { branchName: rootPatch.trim() ? branchName : undefined, commitSha, nestedPatches };
+	return { branchName: undefined, commitSha, nestedPatches };
 }
 
 export interface MergeBranchResult {
