@@ -2070,8 +2070,14 @@ test("a legacy private transcript keeps its data on unverifiable replay and reso
 	expect(replayed.pendingDeletes ?? []).toEqual([]);
 	expect(await Bun.file(legacyFile).text()).toBe(bytes);
 	expect(deletion).not.toHaveBeenCalled();
-	// Opening the legacy row records the transcript identity it actually loaded, so the
-	// normal exact-delete contract applies once the conversation is opened.
+	// A valid same-project replacement cannot become the old row's identity.
+	const replacement = bytes.replaceAll(legacySessionId, Bun.randomUUIDv7());
+	await Bun.write(legacyFile, replacement);
+	await expect(h.call("session.select", { sessionId: legacyId })).rejects.toThrow("identity does not match");
+	expect(await Bun.file(legacyFile).text()).toBe(replacement);
+	expect(deletion).not.toHaveBeenCalled();
+	await Bun.write(legacyFile, bytes);
+	// Only the original SDK identity may be recorded for future exact deletion.
 	await h.call("session.select", { sessionId: legacyId });
 	const loaded = (await Bun.file(catalogPath).json()) as {
 		sessions: Array<{ id: string; scope?: string; sessionId?: string }>;

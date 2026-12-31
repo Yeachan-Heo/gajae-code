@@ -2951,7 +2951,16 @@ export class DesktopHost {
 		await verifyProject(project);
 		const directory = await this.#sessionDirectory(project.path, metadata);
 		if (metadata.scope !== "managed") await fs.mkdir(directory, { recursive: true, mode: 0o700 });
-		const savedIdentity = this.#transcriptIdentity(metadata);
+		// Earlier private catalogs saved the SDK-generated timestamp_UUID.jsonl name
+		// before they stored a separate sessionId. Its recorded suffix predates any
+		// replacement. Use it only for opening, never to authorize deletion replay.
+		const savedIdentity =
+			this.#transcriptIdentity(metadata) ??
+			(metadata.file && metadata.scope !== "managed"
+				? /^\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/.exec(
+						path.basename(metadata.file),
+					)?.[1]
+				: undefined);
 		let existingFile: string | undefined;
 		if (metadata.file) {
 			// A recorded transcript that is gone must fail rather than let the SDK
@@ -2960,12 +2969,9 @@ export class DesktopHost {
 			const root = await fs.realpath(this.#storageRoot(metadata.scope));
 			if (!existingFile.startsWith(`${root}${path.sep}`) || !(await fs.stat(existingFile)).isFile())
 				throw new Error("Invalid saved session file");
-			if (savedIdentity !== undefined) {
-				// A replacement conversation at the saved path is not this row. Refuse it
-				// before the SDK opens the transcript for writing.
-				const header = await readEmbeddedSessionMetadata(existingFile);
-				if (header?.id !== savedIdentity) throw new Error("Saved session identity does not match transcript");
-			}
+			if (!savedIdentity) throw new Error("Cannot verify saved session identity");
+			const header = await readEmbeddedSessionMetadata(existingFile);
+			if (header?.id !== savedIdentity) throw new Error("Saved session identity does not match transcript");
 		}
 		const remote = (await this.#remoteControlled(metadata)) ? this.#remoteControlFor(metadata.id) : undefined;
 		await verifyProject(project);
