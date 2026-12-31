@@ -5444,3 +5444,161 @@ describe("artifact root settlement proof", () => {
 		expect(fs.lstatSync(sparsePath, { bigint: true }).size).toBe(BigInt(sparseSize));
 	});
 });
+
+describe("custody proof", () => {
+	it("custody proof: withholds v2 prepared takeover when the planned artifact tree moved outside the sessions root", async () => {
+		const fixture = makeFixture();
+		await backdate(fixture.transcriptPath, 90);
+		writeSession(fixture.scope, "newest-session", fixture.cwd);
+		const sibling = fixture.transcriptPath.slice(0, -6);
+		fs.mkdirSync(sibling, { mode: 0o700 });
+		await Bun.write(path.join(sibling, "3.bash.log"), "custody proof payload", { mode: 0o600 });
+		const prepared = await publishPrepared(fixture, 2);
+		expect(prepared.receipt.artifactPlan?.directory).toBeDefined();
+		const displaced = path.join(fixture.root, "custody-proof-displaced-tree");
+		fs.renameSync(sibling, displaced);
+		const displacedBefore = snapshotTree(displaced);
+		const transcript = fs.readFileSync(fixture.transcriptPath);
+		const owner = snapshotTree(fixture.ownerPath);
+		const journal = journalRecords(fixture.scope.directoryPath);
+		expect(journal.map(entry => entry.record.state)).toEqual(["prepared"]);
+		const listed = listManagedCandidates(fixture.scope);
+		if (listed.kind !== "complete") throw new Error(`fixture_candidate_list_failed:${listed.code}`);
+		const candidate = listed.owned.find(entry => entry.path === fixture.transcriptPath);
+		if (!candidate) throw new Error("fixture_candidate_missing");
+
+		const result = await deleteManagedSessionCandidate(fixture.scope, candidate);
+		expect(result.kind).not.toBe("deleted");
+		expect(result.kind).not.toBe("already_deleted");
+		if (!("message" in result)) throw new Error(`Unexpected takeover: ${result.kind}`);
+		expect(result.message).toContain("artifact_removal_effect_unknown");
+		expect(fs.existsSync(sibling)).toBe(false);
+		expect(snapshotTree(displaced)).toEqual(displacedBefore);
+		expect(await Bun.file(path.join(displaced, "3.bash.log")).text()).toBe("custody proof payload");
+		expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcript);
+		expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
+		expect(journalRecords(fixture.scope.directoryPath)).toEqual(journal);
+		expect(await readManagedGcSessionRetirementReceiptReadOnly(fixture.scope, fixture.transcriptPath)).toEqual(
+			prepared.receipt,
+		);
+	});
+
+	it("custody proof: rejects a receipt moved into tombstones after the placement scan and before the initial receipt capture", async () => {
+		const fixture = makeFixture();
+		await backdate(fixture.transcriptPath, 90);
+		const sibling = fixture.transcriptPath.slice(0, -6);
+		fs.mkdirSync(sibling, { mode: 0o700 });
+		const sourceLog = path.join(sibling, "3.bash.log");
+		const sourceMarker = path.join(sibling, ".artifact-id-9");
+		await Bun.write(sourceLog, "custody proof output", { mode: 0o600 });
+		await Bun.write(sourceMarker, "", { mode: 0o600 });
+		await backdate(sourceLog, 90);
+		await backdate(sourceMarker, 90);
+		const prepared = await publishPrepared(fixture, 2);
+		expect(prepared.receipt.state).toBe("prepared");
+		writeSession(fixture.scope, "newest-session", fixture.cwd);
+		const transcript = fs.readFileSync(fixture.transcriptPath);
+		const owner = snapshotTree(fixture.ownerPath);
+		const preparedRecord = journalRecords(fixture.scope.directoryPath).find(
+			entry => entry.record.state === "prepared",
+		);
+		if (!preparedRecord) throw new Error("fixture_prepared_journal_missing");
+		const tombstones = path.join(fixture.scope.directoryPath, MANAGED_INTERNAL_DIRECTORY, "tombstones");
+		const tombstoneTarget = path.join(tombstones, path.basename(preparedRecord.path));
+		const originalOpendir = fs.opendirSync.bind(fs);
+		const originalLstat = fs.lstatSync.bind(fs);
+		let tombstoneOpens = 0;
+		let injected = false;
+		vi.spyOn(fs, "opendirSync").mockImplementation(((pathname: fs.PathLike, options?: fs.OpenDirOptions) => {
+			if (path.resolve(String(pathname)) === path.resolve(tombstones)) tombstoneOpens++;
+			return options === undefined ? originalOpendir(pathname) : originalOpendir(pathname, options);
+		}) as typeof fs.opendirSync);
+		vi.spyOn(fs, "lstatSync").mockImplementation(((pathname: fs.PathLike, options?: fs.StatSyncOptions) => {
+			const result = originalLstat(pathname as never, options as never);
+			if (!injected && path.resolve(String(pathname)) === path.resolve(tombstones) && tombstoneOpens >= 2) {
+				injected = true;
+				fs.renameSync(preparedRecord.path, tombstoneTarget);
+			}
+			return result;
+		}) as typeof fs.lstatSync);
+
+		const report = await runGc(fixture, true);
+		expect(injected).toBe(true);
+		expect(JSON.stringify(report.errors)).toContain("managed_gc_scope_authority_mismatch");
+		expect(fs.existsSync(tombstoneTarget)).toBe(true);
+		expect(fs.existsSync(preparedRecord.path)).toBe(false);
+		expect(journalRecords(fixture.scope.directoryPath).map(entry => entry.record.state)).toEqual(["prepared"]);
+		expect(fs.existsSync(fixture.transcriptPath)).toBe(true);
+		expect(fs.readFileSync(fixture.transcriptPath)).toEqual(transcript);
+		expect(fs.existsSync(sourceLog)).toBe(true);
+		expect(fs.existsSync(sourceMarker)).toBe(true);
+		expect(snapshotTree(fixture.ownerPath)).toEqual(owner);
+	});
+
+	it("custody proof: withholds the locked sweep when a prepared receipt is displaced between discovery roles and the sweep assertion", async () => {
+		const fixture = makeFixture();
+		const ordinaryTranscript = writeSession(fixture.scope, `gc-owner-free-${crypto.randomUUID()}`, fixture.cwd);
+		const prepared = await publishPrepared(fixture, 2);
+		expect(prepared.receipt.state).toBe("prepared");
+		const preparedRecord = journalRecords(fixture.scope.directoryPath).find(
+			entry => entry.record.state === "prepared",
+		);
+		if (!preparedRecord) throw new Error("fixture_prepared_journal_missing");
+		fs.mkdirSync(path.join(fixture.scope.directoryPath, MANAGED_INTERNAL_DIRECTORY, "locks"), {
+			recursive: true,
+			mode: 0o700,
+		});
+		const journal = new ManagedGcArtifactJournal();
+		await discoverManagedGcSessionRetirementReceipts({
+			agentDir: fixture.agentDir,
+			sessionsRoot: fixture.sessionsRoot,
+			onScopeRolePins: pins => {
+				for (const pin of pins) journal.pinScopeRole(pin);
+			},
+		});
+		const tombstones = path.join(fixture.scope.directoryPath, MANAGED_INTERNAL_DIRECTORY, "tombstones");
+		let displaced = false;
+		await expect(
+			journal.sweepUnjournaledGcArtifacts(fixture.scope, ordinaryTranscript, async assertOwned => {
+				fs.renameSync(preparedRecord.path, path.join(tombstones, path.basename(preparedRecord.path)));
+				displaced = true;
+				assertOwned();
+			}),
+		).rejects.toThrow("managed_gc_scope_authority_mismatch");
+		expect(displaced).toBe(true);
+		expect(fs.existsSync(preparedRecord.path)).toBe(false);
+		const preserved = journalRecords(fixture.scope.directoryPath);
+		expect(preserved.map(entry => entry.record.state)).toEqual(["prepared"]);
+	});
+
+	it("custody proof: reuses the receipt placement result across repeated checks of unchanged role evidence", async () => {
+		const fixture = makeFixture();
+		const prepared = await publishPrepared(fixture, 2);
+		expect(prepared.receipt.state).toBe("prepared");
+		fs.mkdirSync(path.join(fixture.scope.directoryPath, MANAGED_INTERNAL_DIRECTORY, "locks"), {
+			recursive: true,
+			mode: 0o700,
+		});
+		const journal = new ManagedGcArtifactJournal();
+		await discoverManagedGcSessionRetirementReceipts({
+			agentDir: fixture.agentDir,
+			sessionsRoot: fixture.sessionsRoot,
+			onScopeRolePins: pins => {
+				for (const pin of pins) journal.pinScopeRole(pin);
+			},
+		});
+		const tombstones = path.join(fixture.scope.directoryPath, MANAGED_INTERNAL_DIRECTORY, "tombstones");
+		const originalOpendir = fs.opendirSync.bind(fs);
+		let tombstoneOpens = 0;
+		vi.spyOn(fs, "opendirSync").mockImplementation(((pathname: fs.PathLike, options?: fs.OpenDirOptions) => {
+			if (path.resolve(String(pathname)) === path.resolve(tombstones)) tombstoneOpens++;
+			return options === undefined ? originalOpendir(pathname) : originalOpendir(pathname, options);
+		}) as typeof fs.opendirSync);
+		expect(journal.isProtected(fixture.scope, fixture.transcriptPath)).toBe(true);
+		const firstOpens = tombstoneOpens;
+		expect(firstOpens).toBeGreaterThan(0);
+		for (let index = 0; index < 20; index++)
+			expect(journal.isProtected(fixture.scope, fixture.transcriptPath)).toBe(true);
+		expect(tombstoneOpens).toBe(firstOpens);
+	});
+});

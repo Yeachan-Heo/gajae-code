@@ -1943,9 +1943,9 @@ function managedGcOwnerCleanupAuthority(scope: ManagedScope, lock: ManagedStorag
 			lock.assertOwned();
 			return receipt;
 		},
-		publishReceipt: async receipt => {
+		publishReceipt: async (receipt, removal) => {
 			lock.assertOwned();
-			const published = await publishRetirementState(scope, receipt, "managed-delete");
+			const published = await publishRetirementState(scope, receipt, "managed-delete", removal);
 			lock.assertOwned();
 			return published;
 		},
@@ -2001,12 +2001,25 @@ async function managedGcOwnerDeleteFields(
 	return managedGcOwnerDeleteFieldsInternal(managedGcOwnerCleanupAuthority(scope, lock), target);
 }
 
+async function managedGcPreparedRemovalFence(
+	scope: ManagedScope,
+	target: RetiredTarget,
+): Promise<LegacyArtifactGcFence | undefined> {
+	if (!target.taskArtifactOwnerDeletionEvidence) return undefined;
+	const receipt = await readManagedGcSessionRetirementReceipt(scope, target.path);
+	if (receipt?.state !== "prepared" || !receipt.artifactPlan?.directory) return undefined;
+	const fence = new LegacyArtifactGcFence();
+	fence.beginPreparedReplay(receipt.artifactPlan);
+	return fence;
+}
+
 async function publishManagedGcArtifactsRemoved(
 	scope: ManagedScope,
 	target: RetiredTarget,
 	lock: ManagedStorageLock,
+	removal?: LegacyArtifactGcFence,
 ): Promise<ManagedGcSessionRetirementReceipt | undefined> {
-	return publishManagedGcArtifactsRemovedInternal(managedGcOwnerCleanupAuthority(scope, lock), target);
+	return publishManagedGcArtifactsRemovedInternal(managedGcOwnerCleanupAuthority(scope, lock), target, removal);
 }
 
 async function retireManagedGcOwnerAfterArtifacts(
@@ -2014,11 +2027,13 @@ async function retireManagedGcOwnerAfterArtifacts(
 	target: RetiredTarget,
 	tombstoneTargets: readonly RetiredTarget[],
 	lock: ManagedStorageLock,
+	removal?: LegacyArtifactGcFence,
 ): Promise<ManagedGcOwnerProgress> {
 	return retireManagedGcOwnerAfterArtifactsInternal(
 		managedGcOwnerCleanupAuthority(scope, lock),
 		target,
 		tombstoneTargets,
+		removal,
 	);
 }
 
@@ -2027,11 +2042,13 @@ async function persistManagedGcStorageOwnerDisposition(
 	target: RetiredTarget,
 	deletion: Extract<VerifiedSessionDeleteResult, { kind: "cleanup_pending"; phase: "task_artifact_owner" }>,
 	lock: ManagedStorageLock,
+	removal?: LegacyArtifactGcFence,
 ): Promise<ManagedGcOwnerProgress> {
 	return persistManagedGcStorageOwnerDispositionInternal(
 		managedGcOwnerCleanupAuthority(scope, lock),
 		target,
 		deletion,
+		removal,
 	);
 }
 
@@ -2041,12 +2058,14 @@ async function managedGcOwnerProgressBeforeDelete(
 	tombstoneTargets: readonly RetiredTarget[],
 	artifactsRemoved: boolean,
 	lock: ManagedStorageLock,
+	removal?: LegacyArtifactGcFence,
 ): Promise<ManagedGcOwnerProgress> {
 	return managedGcOwnerProgressBeforeDeleteInternal(
 		managedGcOwnerCleanupAuthority(scope, lock),
 		target,
 		tombstoneTargets,
 		artifactsRemoved,
+		removal,
 	);
 }
 
@@ -3309,6 +3328,31 @@ function managedGcOptionalReceiptDirectoryInventory(
 	return managedGcReceiptDirectoryInventory(scope, store, operation);
 }
 
+const MANAGED_GC_MISPLACEMENT_ROLES = [
+	MANAGED_GC_RETIREMENT_LOCKS,
+	`${MANAGED_INTERNAL_DIRECTORY}/${MANAGED_TOMBSTONES_DIRECTORY}`,
+] as const;
+
+function isMisplacedGcReceiptRoleName(relative: string, name: string): boolean {
+	if (!name.toLowerCase().startsWith(MANAGED_GC_RETIREMENT_PREFIX)) return false;
+	return !(relative === MANAGED_GC_RETIREMENT_LOCKS && isManagedGcLockRoleName(name));
+}
+
+function managedGcRoleDirectoryEvidenceKey(scope: ManagedScope, relative: string): string {
+	try {
+		const stat = fs.lstatSync(path.join(scope.directoryPath, relative), { bigint: true });
+		return `${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.mode}`;
+	} catch (error) {
+		if (hasFsCode(error, "ENOENT")) return "absent";
+		throw error;
+	}
+}
+
+/** Stable generation for the roles that can hide a displaced receipt. */
+function managedGcReceiptPlacementGeneration(scope: ManagedScope): string {
+	return MANAGED_GC_MISPLACEMENT_ROLES.map(relative => managedGcRoleDirectoryEvidenceKey(scope, relative)).join("|");
+}
+
 // A swap before discovery preserves the three names while hiding a journal.
 // Other roles can withhold deletion but never supply replay authority.
 function assertGcReceiptPlacement(
@@ -3316,17 +3360,13 @@ function assertGcReceiptPlacement(
 	store: ManagedSessionDescendantStore,
 	operation: ManagedGcInventoryOperation,
 ): void {
-	for (const role of [MANAGED_LOCKS_DIRECTORY, MANAGED_TOMBSTONES_DIRECTORY]) {
-		const relative = `${MANAGED_INTERNAL_DIRECTORY}/${role}`;
+	for (const relative of MANAGED_GC_MISPLACEMENT_ROLES) {
 		managedGcReserveInventoryWork(operation);
 		if (!managedGcOptionalRoleIdentity(store, relative)) continue;
 		managedGcStreamDirectoryInventory(
 			path.join(scope.directoryPath, relative),
 			entry => {
-				if (
-					entry.name.toLowerCase().startsWith(MANAGED_GC_RETIREMENT_PREFIX) &&
-					!(role === MANAGED_LOCKS_DIRECTORY && isManagedGcLockRoleName(entry.name))
-				)
+				if (isMisplacedGcReceiptRoleName(relative, entry.name))
 					throw new Error("managed_gc_scope_authority_mismatch");
 				return false;
 			},
@@ -3600,6 +3640,7 @@ export class ManagedGcArtifactJournal {
 	readonly #unverified = new Set<string>();
 	readonly #aliasReservations = new Set<string>();
 	readonly #rolePins = new Map<string, ManagedGcScopeRolePin>();
+	readonly #receiptPlacement = new Map<string, { readonly key: string; readonly clean: boolean }>();
 
 	/** Bind the role identities authenticated by one discovery pass for this scope. */
 	pinScopeRole(pin: ManagedGcScopeRolePin): void {
@@ -3650,12 +3691,57 @@ export class ManagedGcArtifactJournal {
 		}
 		store.assertBound();
 		if (!this.#scopeRoleMatchesPin(scope, store)) throw new Error("managed_gc_scope_authority_mismatch");
+		if (!this.#receiptPlacementClean(scope, store)) throw new Error("managed_gc_scope_authority_mismatch");
 		store.assertBound();
 		const locks = this.#rolePins.get(scope.directoryPath)?.locksDirectory;
 		if (!locks) throw new Error("managed_gc_scope_authority_mismatch");
 		return locks;
 	}
 	#remainingLookups = MANAGED_GC_INVENTORY_MAX_WORK_UNITS;
+	#receiptPlacementClean(scope: ManagedScope, store: ManagedSessionDescendantStore): boolean {
+		let key: string;
+		try {
+			key = managedGcReceiptPlacementGeneration(scope);
+		} catch {
+			return false;
+		}
+		const cached = this.#receiptPlacement.get(scope.directoryPath);
+		if (cached?.key === key) return cached.clean;
+		if (this.#remainingLookups < 8) {
+			this.#remainingLookups = 0;
+			this.#receiptPlacement.set(scope.directoryPath, { key, clean: false });
+			return false;
+		}
+		let clean = true;
+		try {
+			store.assertBound();
+			const operation = newManagedGcInspectionOperation();
+			for (const relative of MANAGED_GC_MISPLACEMENT_ROLES) {
+				if (!managedGcOptionalRoleIdentity(store, relative)) continue;
+				this.#reserveLookups(8);
+				managedGcStreamDirectoryInventory(
+					path.join(scope.directoryPath, relative),
+					entry => {
+						// Charge both passes while reading, not after an over-budget scan.
+						this.#reserveLookups(1);
+						if (isMisplacedGcReceiptRoleName(relative, entry.name))
+							throw new Error("managed_gc_scope_authority_mismatch");
+						return false;
+					},
+					() => false,
+					operation,
+				);
+			}
+			store.assertBound();
+			clean = key === managedGcReceiptPlacementGeneration(scope);
+		} catch {
+			this.#remainingLookups = 0;
+			this.#receiptPlacement.set(scope.directoryPath, { key, clean: false });
+			return false;
+		}
+		this.#receiptPlacement.set(scope.directoryPath, { key, clean });
+		return clean;
+	}
 	#reserveLookups(count: number): void {
 		if (count > this.#remainingLookups) {
 			this.#remainingLookups = 0;
@@ -3685,6 +3771,7 @@ export class ManagedGcArtifactJournal {
 		store.verifyRootSecurity();
 		store.assertBound();
 		if (!this.#scopeRoleMatchesPin(scope, store)) return true;
+		if (!this.#receiptPlacementClean(scope, store)) return true;
 		if (readManagedGcReceiptSnapshot(store, managedGcRetirementReceiptRelativePath(transcriptPath, "prepared")))
 			return true;
 		const directory = path.join(scope.directoryPath, MANAGED_GC_RETIREMENT_RECEIPTS);
@@ -4014,6 +4101,8 @@ function hasManagedGcRetirementJournalWithoutWorkspace(
 		};
 		const before = readNames();
 		managedGcReserveInventoryWork(operation);
+		const placementBefore = managedGcReceiptPlacementGeneration(scope);
+		assertGcReceiptPlacement(scope, store, operation);
 		const currentBinding = store.readExpected(MANAGED_SESSION_BINDING_FILE);
 		const after = readNames();
 		if (
@@ -4021,7 +4110,8 @@ function hasManagedGcRetirementJournalWithoutWorkspace(
 			!util.isDeepStrictEqual(binding.identity, currentBinding.identity) ||
 			!binding.bytes.equals(currentBinding.bytes) ||
 			(before === undefined) !== (after === undefined) ||
-			(before !== undefined && after !== undefined && !managedGcSameReceiptDirectoryInventory(before, after))
+			(before !== undefined && after !== undefined && !managedGcSameReceiptDirectoryInventory(before, after)) ||
+			placementBefore !== managedGcReceiptPlacementGeneration(scope)
 		)
 			throw new Error("managed_gc_scope_authority_mismatch");
 		managedGcReserveInventoryWork(operation);
@@ -4073,13 +4163,19 @@ function hasManagedGcRetirementJournalWithoutWorkspace(
 				}
 				rememberReservation(reservations, scope, prepared);
 			}
+			const finalNames = readNames();
+			if (
+				!finalNames ||
+				!managedGcSameReceiptDirectoryInventory(before, finalNames) ||
+				placementBefore !== managedGcReceiptPlacementGeneration(scope)
+			)
+				throw new Error("managed_gc_scope_authority_mismatch");
 		}
 		if (onInventory) {
 			managedGcReserveInventoryWork(operation);
 			const internalDirectoryIdentity = store.captureDirectoryIdentity(MANAGED_INTERNAL_DIRECTORY);
 			managedGcReserveInventoryWork(operation);
 			const locksDirectoryIdentity = managedGcOptionalRoleIdentity(store, MANAGED_GC_RETIREMENT_LOCKS);
-			assertGcReceiptPlacement(scope, store, operation);
 			const policy: ManagedSessionSecurityPolicy =
 				scope.platform === "win32" ? "windows-existing-verify-first" : "default";
 			managedGcReserveInventoryWork(operation, 2);
@@ -4288,9 +4384,6 @@ async function discoverManagedGcSessionRetirementReceiptsWithOperation(
 				!binding.bytes.equals(bindingBytes)
 			)
 				throw new Error("managed_gc_scope_authority_mismatch");
-			// Disk collection consumes these pins. The protocol inspector already
-			// inventories and validates every role under this same operation budget.
-			if (input.onScopeRolePins) assertGcReceiptPlacement(scope, store, operation);
 			const scopeFence = managedGcDiscoveryScopeFence(
 				scope,
 				store,
@@ -4302,6 +4395,21 @@ async function discoverManagedGcSessionRetirementReceiptsWithOperation(
 				},
 				operation,
 			);
+			// Disk collection consumes these pins. The protocol inspector already
+			// inventories and validates every role under this same operation budget.
+			if (input.onScopeRolePins) {
+				const placementBefore = managedGcReceiptPlacementGeneration(scope);
+				assertGcReceiptPlacement(scope, store, operation);
+				const currentReceipts = managedGcOptionalReceiptDirectoryInventory(scope, store, operation);
+				if (
+					(scopeFence.receiptInventory === undefined) !== (currentReceipts === undefined) ||
+					(scopeFence.receiptInventory !== undefined &&
+						currentReceipts !== undefined &&
+						!managedGcSameReceiptDirectoryInventory(scopeFence.receiptInventory, currentReceipts)) ||
+					placementBefore !== managedGcReceiptPlacementGeneration(scope)
+				)
+					throw new Error("managed_gc_scope_authority_mismatch");
+			}
 			managedGcReserveInventoryWork(operation);
 			scopeFences.push(scopeFence);
 			const receiptInventory = scopeFence.receiptInventory;
@@ -5225,25 +5333,25 @@ async function publishRetirementState(
 				// cannot distinguish an immediately recycled inode from a moved tree.
 				const fence = removal ?? new LegacyArtifactGcFence();
 				fence.beginPreparedReplay(currentRead.prepared.artifactPlan);
+				const planned = currentRead.prepared.artifactPlan?.directory;
+				if (planned && !removal?.removedPlan(receipt.transcriptPath, planned)) {
+					inspectDisplacedGcTrees(
+						scope.sessionsRoot,
+						new Map([
+							[
+								gcReservationKey(planned.dev, planned.ino),
+								path.relative(scope.sessionsRoot, receipt.transcriptPath),
+							],
+						]),
+						() => {
+							throw new Error("artifact_quarantine_retained");
+						},
+					);
+					// Even an exhaustive scan cannot distinguish an external rename
+					// from a completed unlink. Keep prepared until removal is proven.
+					throw new Error("artifact_removal_effect_unknown");
+				}
 				if (producer === "disk-gc") {
-					const planned = currentRead.prepared.artifactPlan?.directory;
-					if (planned && !removal?.removedPlan(receipt.transcriptPath, planned)) {
-						inspectDisplacedGcTrees(
-							scope.sessionsRoot,
-							new Map([
-								[
-									gcReservationKey(planned.dev, planned.ino),
-									path.relative(scope.sessionsRoot, receipt.transcriptPath),
-								],
-							]),
-							() => {
-								throw new Error("artifact_quarantine_retained");
-							},
-						);
-						// Even an exhaustive scan cannot distinguish an external rename
-						// from a completed unlink. Keep prepared until removal is proven.
-						throw new Error("artifact_removal_effect_unknown");
-					}
 					// A managed delete may take over either version while we wait.
 					// Bound the final inspection, including unrelated directory entries.
 					const directory = fs.opendirSync(scope.directoryPath);
@@ -7342,6 +7450,7 @@ async function continueDetachedArtifactCleanup(
 	fallbackDetachedTranscriptPath: string | undefined,
 	lock: ManagedStorageLock,
 	flow: ManagedVerifiedDeleteTestEvent["flow"],
+	removal?: LegacyArtifactGcFence,
 ): Promise<{ deletion: VerifiedSessionDeleteResult; pendingEvidence: CleanupReceipt }> {
 	const deletion = await deleteSessionVerifiedWithFence(
 		flow,
@@ -7376,12 +7485,13 @@ async function continueDetachedArtifactCleanup(
 			retainedTranscriptUnknownPath: pendingEvidence.retainedTranscriptUnknownPath,
 			plannedArtifactsPath: pendingEvidence.plannedArtifactsPath,
 			plannedTranscriptPath: pendingEvidence.plannedTranscriptPath,
+			...(removal ? { legacyArtifactGcFence: removal } : {}),
 		},
 		scope,
 		target,
 	);
 	if (deletion.kind === "cleanup_pending" && deletion.phase === "task_artifact_owner") {
-		await persistManagedGcStorageOwnerDisposition(scope, target, deletion, lock);
+		await persistManagedGcStorageOwnerDisposition(scope, target, deletion, lock, removal);
 		const retry = nextCleanupReceipt(target, pendingEvidence);
 		const pending = cleanupPendingEvidence(retry, pendingEvidence, deletion);
 		await publishCleanupPending(scope, tombstone, pending, lock);
@@ -9317,6 +9427,7 @@ async function reconcileTombstones(
 						lock,
 					);
 					if (ownerProgress.state === "pending") continue;
+					const preparedRemovalFence = await managedGcPreparedRemovalFence(scope, target);
 					let deletion = await deleteSessionVerifiedWithFence(
 						"reconcile",
 						"initial",
@@ -9357,6 +9468,7 @@ async function reconcileTombstones(
 							retainedTranscriptUnknownPath: active.retainedTranscriptUnknownPath,
 							plannedArtifactsPath: active.plannedArtifactsPath,
 							plannedTranscriptPath: active.plannedTranscriptPath,
+							...(preparedRemovalFence ? { legacyArtifactGcFence: preparedRemovalFence } : {}),
 							...(initialArtifactsRemoved ? { artifactsRemoved: true as const } : {}),
 						},
 						scope,
@@ -9370,7 +9482,7 @@ async function reconcileTombstones(
 							: undefined,
 					);
 					if (deletion.kind === "artifacts_removed") {
-						await publishManagedGcArtifactsRemoved(scope, target, lock);
+						await publishManagedGcArtifactsRemoved(scope, target, lock, preparedRemovalFence);
 						await publishCleanupArtifactsRemoved(scope, tombstone, active, lock);
 						ownerProgress = await retireManagedGcOwnerAfterArtifacts(scope, target, lockedTargets, lock);
 						if (ownerProgress.state === "pending") continue;
@@ -9450,7 +9562,13 @@ async function reconcileTombstones(
 					}
 					if (deletion.kind === "cleanup_pending") {
 						if (deletion.phase === "task_artifact_owner") {
-							ownerProgress = await persistManagedGcStorageOwnerDisposition(scope, target, deletion, lock);
+							ownerProgress = await persistManagedGcStorageOwnerDisposition(
+								scope,
+								target,
+								deletion,
+								lock,
+								preparedRemovalFence,
+							);
 							continue;
 						}
 						assertAuthorizedCleanupPending(target, active, deletion);
@@ -9470,6 +9588,7 @@ async function reconcileTombstones(
 									observedPending?.detachedTranscriptPath,
 									lock,
 									"reconcile",
+									preparedRemovalFence,
 								));
 							}
 							if (
@@ -9479,7 +9598,7 @@ async function reconcileTombstones(
 									!retainedArtifactPayloadAbsent(deletion.detachedArtifactsPath))
 							)
 								continue;
-							await publishManagedGcArtifactsRemoved(scope, target, lock);
+							await publishManagedGcArtifactsRemoved(scope, target, lock, preparedRemovalFence);
 							await publishCleanupArtifactsRemoved(scope, tombstone, pendingEvidence, lock);
 							ownerProgress = await retireManagedGcOwnerAfterArtifacts(scope, target, lockedTargets, lock);
 							if (ownerProgress.state === "pending") continue;
@@ -9557,7 +9676,13 @@ async function reconcileTombstones(
 								),
 							);
 							if (deletion.kind === "cleanup_pending" && deletion.phase === "task_artifact_owner") {
-								ownerProgress = await persistManagedGcStorageOwnerDisposition(scope, target, deletion, lock);
+								ownerProgress = await persistManagedGcStorageOwnerDisposition(
+									scope,
+									target,
+									deletion,
+									lock,
+									preparedRemovalFence,
+								);
 								continue;
 							}
 							if (deletion.kind === "cleanup_pending") {
@@ -10510,6 +10635,7 @@ async function deleteManagedSessionCandidateInternal(
 				return finish(
 					cleanupPending("artifacts", ownerProgress.message ?? "task_artifact_owner_retirement_pending"),
 				);
+			const preparedRemovalFence = await managedGcPreparedRemovalFence(scope, target);
 			let deletion = await deleteSessionVerifiedWithFence(
 				"direct",
 				"initial",
@@ -10546,6 +10672,7 @@ async function deleteManagedSessionCandidateInternal(
 					retainedTranscriptUnknownPath: active.retainedTranscriptUnknownPath,
 					plannedArtifactsPath: active.plannedArtifactsPath,
 					plannedTranscriptPath: active.plannedTranscriptPath,
+					...(preparedRemovalFence ? { legacyArtifactGcFence: preparedRemovalFence } : {}),
 					...(initialArtifactsRemoved ? { artifactsRemoved: true as const } : {}),
 				},
 				scope,
@@ -10560,7 +10687,7 @@ async function deleteManagedSessionCandidateInternal(
 			);
 			if (deletion.kind === "deleted") transcriptUnlinked = true;
 			if (deletion.kind === "artifacts_removed") {
-				await publishManagedGcArtifactsRemoved(scope, target, lock);
+				await publishManagedGcArtifactsRemoved(scope, target, lock, preparedRemovalFence);
 				await publishCleanupArtifactsRemoved(scope, tombstone, active, lock);
 				ownerProgress = await retireManagedGcOwnerAfterArtifacts(scope, target, targets, lock);
 				if (ownerProgress.state === "pending")
@@ -10643,7 +10770,13 @@ async function deleteManagedSessionCandidateInternal(
 			}
 			if (deletion.kind === "cleanup_pending") {
 				if (deletion.phase === "task_artifact_owner") {
-					ownerProgress = await persistManagedGcStorageOwnerDisposition(scope, target, deletion, lock);
+					ownerProgress = await persistManagedGcStorageOwnerDisposition(
+						scope,
+						target,
+						deletion,
+						lock,
+						preparedRemovalFence,
+					);
 					return finish(cleanupPending("artifacts", ownerProgress.message ?? deletion.error.message));
 				}
 				assertAuthorizedCleanupPending(target, active, deletion);
@@ -10665,6 +10798,7 @@ async function deleteManagedSessionCandidateInternal(
 							observedPending?.detachedTranscriptPath,
 							lock,
 							"direct",
+							preparedRemovalFence,
 						));
 						if (deletion.kind === "deleted") transcriptUnlinked = true;
 					}
@@ -10680,7 +10814,7 @@ async function deleteManagedSessionCandidateInternal(
 								"Exact cleanup remains pending because descriptor-bound final deletion is unavailable.",
 							),
 						);
-					await publishManagedGcArtifactsRemoved(scope, target, lock);
+					await publishManagedGcArtifactsRemoved(scope, target, lock, preparedRemovalFence);
 					await publishCleanupArtifactsRemoved(scope, tombstone, pendingEvidence, lock);
 					ownerProgress = await retireManagedGcOwnerAfterArtifacts(scope, target, targets, lock);
 					if (ownerProgress.state === "pending")
@@ -10755,7 +10889,13 @@ async function deleteManagedSessionCandidateInternal(
 					);
 					if (deletion.kind === "deleted") transcriptUnlinked = true;
 					if (deletion.kind === "cleanup_pending" && deletion.phase === "task_artifact_owner") {
-						ownerProgress = await persistManagedGcStorageOwnerDisposition(scope, target, deletion, lock);
+						ownerProgress = await persistManagedGcStorageOwnerDisposition(
+							scope,
+							target,
+							deletion,
+							lock,
+							preparedRemovalFence,
+						);
 						return finish(cleanupPending("artifacts", ownerProgress.message ?? deletion.error.message));
 					}
 					if (deletion.kind === "cleanup_pending") {
