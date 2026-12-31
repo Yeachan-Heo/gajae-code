@@ -17578,6 +17578,7 @@ mod platform {
 			super::{ExactFileIdentity, STATUS_ACCESS_DENIED, apply_owner_only_path_security, sha256},
 			BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle, HANDLE, exact_replace_retained,
 			inject_exact_replace_retained_publish_status, open_directory_exact,
+			windows_filetime_to_unix_ns,
 		};
 
 		static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
