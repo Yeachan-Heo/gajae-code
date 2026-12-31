@@ -253,6 +253,7 @@ import {
 	mayCleanManagedTreeStaging,
 	publicationIdentity,
 	publishManagedFileNoReplace,
+	recoverStagedTranscriptRetirements,
 	removePublishedFileExpected,
 	renameFlagsUnsupported,
 	replaceManagedFileSync,
@@ -28868,6 +28869,11 @@ export class SessionManager {
 			if (fs.lstatSync(staged.stagedSessionFile, { throwIfNoEntry: false }))
 				throw new Error("Staged session attempt already exists");
 		};
+		staged.managedParentStore?.assertBound();
+		staged.managedStagingStore?.assertBound();
+		const profile = this.#residentCacheProfileAgentDir();
+		recoverStagedTranscriptRetirements(profile, path.dirname(staged.finalSessionFile));
+		recoverStagedTranscriptRetirements(profile, path.dirname(staged.stagedSessionFile));
 		assertTranscriptAbsent();
 		const attempt = await parent.createAttemptStaging(staged.attemptId);
 		try {
@@ -29098,8 +29104,17 @@ export class SessionManager {
 			if (!expected) throw new Error("staged_session_publish_missing");
 			this.#assertDiscardTranscriptAllowed(expected.bytes);
 			if (staged.managedParentStore)
-				staged.managedParentStore.removeExpected(path.basename(staged.finalSessionFile), expected);
-			else removePublishedFileExpected(staged.finalSessionFile, expected.identity);
+				staged.managedParentStore.removeExpected(
+					path.basename(staged.finalSessionFile),
+					expected,
+					"staged-transcript",
+				);
+			else
+				removePublishedFileExpected(
+					staged.finalSessionFile,
+					expected.identity,
+					this.#residentCacheProfileAgentDir(),
+				);
 			if (fs.lstatSync(staged.finalSessionFile, { throwIfNoEntry: false }))
 				throw new Error("staged_session_identity_changed");
 		} catch (error) {
@@ -29211,8 +29226,14 @@ export class SessionManager {
 		// A failed move proves non-publication, not continued ownership of the staging name.
 		try {
 			if (!staged.moveSource) this.#removeIssuedTranscript();
-			else if (staged.managedStagingStore) staged.managedStagingStore.removeExpected(stagedName, staged.moveSource);
-			else removePublishedFileExpected(staged.stagedSessionFile, staged.moveSource.identity);
+			else if (staged.managedStagingStore)
+				staged.managedStagingStore.removeExpected(stagedName, staged.moveSource, "staged-transcript");
+			else
+				removePublishedFileExpected(
+					staged.stagedSessionFile,
+					staged.moveSource.identity,
+					this.#residentCacheProfileAgentDir(),
+				);
 		} catch (error) {
 			// An already absent source completes a failed move's cleanup, but a
 			// missing parent or any other generation/authority error does not.
@@ -29233,8 +29254,8 @@ export class SessionManager {
 		const current = this.#captureIssuedTranscript();
 		if (!current) return;
 		const { managedStagingStore: store, stagedSessionFile: file } = this.#stagedPublication!;
-		if (store) store.removeExpected(path.basename(file), current);
-		else removePublishedFileExpected(file, current.identity);
+		if (store) store.removeExpected(path.basename(file), current, "staged-transcript");
+		else removePublishedFileExpected(file, current.identity, this.#residentCacheProfileAgentDir());
 	}
 
 	#captureIssuedTranscript(): ManagedFileSnapshot | undefined {
@@ -31047,6 +31068,7 @@ export class SessionManager {
 			!snapshot.storage.existsSync(dir)
 				? fs.mkdtempSync(path.join(path.dirname(dir), `.${path.basename(dir)}.fork-staging-`))
 				: undefined;
+		let privateStagingOwnedRoot: native.NativeDirectoryTreeSnapshot | undefined;
 		const forkDestination = privateStagingDir ? explicitDestination(privateStagingDir) : destination;
 		let managedForkStore: ManagedSessionDescendantStore | undefined;
 		let managedForkTranscript: ManagedFileSnapshot | null = null;
@@ -31058,6 +31080,17 @@ export class SessionManager {
 		let forkTranscriptRecorder: ForkTranscriptPublicationRecorder | undefined;
 
 		try {
+			if (privateStagingDir) {
+				// Capture deletion authority before callbacks or staging writes can fail. The
+				// root must still be empty: a populated tree here was not created by this fork,
+				// and exact removal against an empty snapshot can never delete contents.
+				const capturedStaging = nativeSessionManager().snapshotDirectoryTree(privateStagingDir);
+				if (!capturedStaging.ok || !capturedStaging.snapshot)
+					throw new Error(capturedStaging.code ?? "fork_staging_snapshot_failed");
+				if (capturedStaging.snapshot.entries.some(entry => entry.relativePath !== ""))
+					throw new Error("fork_staging_identity_mismatch");
+				privateStagingOwnedRoot = capturedStaging.snapshot;
+			}
 			manager = new SessionManager(cwd, privateStagingDir ?? dir, true, owner, snapshot.storage, forkDestination);
 			manager.#sessionMemoryMode = sessionMemoryMode;
 			await resolveBlobRefsInEntries(forkEntries, manager.#blobStore);
@@ -31252,8 +31285,8 @@ export class SessionManager {
 			if (manager.#sessionFile) writeTerminalBreadcrumb(manager.cwd, manager.#sessionFile);
 			return { kind: "forked", manager };
 		} catch (error) {
+			const cleanupErrors: Error[] = [];
 			if (manager) {
-				const cleanupErrors: Error[] = [];
 				const stagingTreeCleanupOwnsTranscript =
 					privateStagingDir !== undefined && !privateStagingPublished && privateStagingSnapshot !== undefined;
 				// A failed directory durability barrier leaves published evidence for reconciliation.
@@ -31275,21 +31308,20 @@ export class SessionManager {
 				} catch (cleanupError) {
 					if (toError(cleanupError).message !== "cleanup_pending") cleanupErrors.push(toError(cleanupError));
 				}
-				if (!privateStagingPublished && privateStagingDir && privateStagingSnapshot) {
-					const removed = nativeSessionManager().exactRemoveDirectoryTree(
-						privateStagingDir,
-						privateStagingSnapshot,
-					);
-					if (!removed.ok && removed.code !== "not_found" && removed.code !== "cleanup_pending")
-						cleanupErrors.push(new Error(removed.code ?? "fork_staging_cleanup_failed"));
-				}
-				if (cleanupErrors.length > 0) {
-					throw new Error(`Failed to clean up fork destination: ${cleanupErrors[0]!.message}`, {
-						cause: toError(error),
-					});
-				}
-				if (authorityFailure) return authorityFailure;
 			}
+			if (!privateStagingPublished && privateStagingDir) {
+				const stagingSnapshot = privateStagingSnapshot ?? privateStagingOwnedRoot;
+				if (stagingSnapshot) {
+					const cleanupError = removeVerifiedForkStaging(privateStagingDir, stagingSnapshot);
+					if (cleanupError) cleanupErrors.push(new Error(cleanupError));
+				}
+			}
+			if (cleanupErrors.length > 0) {
+				throw new Error(`Failed to clean up fork destination: ${cleanupErrors[0]!.message}`, {
+					cause: toError(error),
+				});
+			}
+			if (authorityFailure) return authorityFailure;
 			throw error;
 		}
 	}
