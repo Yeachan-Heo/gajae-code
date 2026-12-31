@@ -41,16 +41,18 @@ function createModel<TApi extends Api>(overrides: {
 	provider: Provider;
 	reasoning?: boolean;
 	compat?: Model<TApi>["compat"];
+	input?: Model<TApi>["input"];
+	baseUrl?: string;
 }): Model<TApi> {
 	return enrichModelThinking({
 		id: overrides.id,
 		name: overrides.id,
 		api: overrides.api,
 		provider: overrides.provider,
-		baseUrl: TEST_PROVIDER_BASE_URLS[overrides.provider] ?? "",
+		baseUrl: overrides.baseUrl ?? TEST_PROVIDER_BASE_URLS[overrides.provider] ?? "",
 		reasoning: overrides.reasoning ?? true,
 		compat: overrides.compat,
-		input: ["text"],
+		input: overrides.input ?? ["text"],
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: 200000,
 		maxTokens: 32000,
@@ -1193,6 +1195,92 @@ describe("generated model policies", () => {
 		for (const model of models) {
 			expect(model.contextWindow).toBe(372_000);
 		}
+	});
+
+	it("advertises Gemini video input only where inline or sampled delivery is verified", () => {
+		const cursorTextOnly = createModel({
+			id: "gemini-3.6-flash-high",
+			api: "cursor-agent",
+			provider: "cursor",
+			baseUrl: "https://api2.cursor.sh",
+			input: ["text", "video"],
+		});
+		const cursorImage = createModel({
+			id: "gemini-3-flash",
+			api: "cursor-agent",
+			provider: "cursor",
+			baseUrl: "https://api2.cursor.sh",
+			input: ["text", "image"],
+		});
+		const googleInline = createModel({
+			id: "gemini-live-2.5-flash-preview-native-audio",
+			api: "google-generative-ai",
+			provider: "google",
+			input: ["text"],
+		});
+		const ultraInline = createModel({
+			id: "gemini-4-neon",
+			api: "google-interactions",
+			provider: "google-ai-ultra",
+			baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+			input: ["text"],
+		});
+		const vertexSampled = createModel({
+			id: "gemini-3-pro-preview",
+			api: "google-vertex",
+			provider: "google-vertex",
+			input: ["text", "image"],
+		});
+		const vertexTextOnly = createModel({
+			id: "gemini-3-pro-preview",
+			api: "google-vertex",
+			provider: "google-vertex",
+			input: ["text"],
+		});
+		const openRouterSampled = createModel({
+			id: "google/gemini-3-pro-preview",
+			api: "openai-completions",
+			provider: "openrouter",
+			baseUrl: "https://openrouter.ai/api/v1",
+			input: ["text", "image"],
+		});
+		const kiroSampledExcluded = createModel({
+			id: "gemini-3-pro-preview",
+			api: "kiro-codewhisperer-stream",
+			provider: "kiro",
+			baseUrl: "https://q.us-east-1.amazonaws.com/",
+			input: ["text", "image"],
+		});
+		const devinSampledExcluded = createModel({
+			id: "gemini-3-pro-preview",
+			api: "devin-acp",
+			provider: "devin",
+			baseUrl: "acp://devin-cli",
+			input: ["text", "image"],
+		});
+		const models: Model<Api>[] = [
+			cursorTextOnly,
+			cursorImage,
+			googleInline,
+			ultraInline,
+			vertexSampled,
+			vertexTextOnly,
+			openRouterSampled,
+			kiroSampledExcluded,
+			devinSampledExcluded,
+		];
+
+		applyGeneratedModelPolicies(models);
+
+		expect(cursorTextOnly.input).toEqual(["text"]);
+		expect(cursorImage.input).toEqual(["text", "image", "video"]);
+		expect(googleInline.input).toEqual(["text", "video"]);
+		expect(ultraInline.input).toEqual(["text", "video"]);
+		expect(vertexSampled.input).toEqual(["text", "image", "video"]);
+		expect(vertexTextOnly.input).toEqual(["text"]);
+		expect(openRouterSampled.input).toEqual(["text", "image", "video"]);
+		expect(kiroSampledExcluded.input).toEqual(["text", "image"]);
+		expect(devinSampledExcluded.input).toEqual(["text", "image"]);
 	});
 });
 
