@@ -1398,6 +1398,7 @@ type ArtifactByteSink = {
 	settled(): Promise<void> | undefined;
 	writeFailed(): boolean;
 	end(): Promise<void>;
+	discard(): Promise<void>;
 };
 
 function artifactNoFollowFlag(): number {
@@ -1452,6 +1453,7 @@ function publishArtifactStaging(stagingPath: string, destination: string, staged
 class ArtifactStagingSink implements ArtifactByteSink {
 	#fd: number | undefined;
 	#ended = false;
+	#discarded = false;
 	#queued = 0;
 	#busy = false;
 	#pending: Buffer | undefined;
@@ -1607,6 +1609,38 @@ class ArtifactStagingSink implements ArtifactByteSink {
 		} catch (error) {
 			unlinkStagingIfSame(this.#stagingPath, staged);
 			throw error;
+		}
+	}
+
+	async discard(): Promise<void> {
+		if (this.#discarded) return;
+		this.#discarded = true;
+		this.#ended = true;
+		this.#pending = undefined;
+		this.#pendingLen = 0;
+		this.#queued = 0;
+		await this.#tail;
+		const fd = this.#fd;
+		this.#fd = undefined;
+		if (fd !== undefined) {
+			if (this.#inPlace) {
+				try {
+					fs.ftruncateSync(fd, 0);
+				} catch {
+					// The artifact is withheld even if the pre-existing destination cannot be emptied.
+				}
+			}
+			try {
+				fs.closeSync(fd);
+			} catch {
+				// Best-effort close; the artifact is withheld either way.
+			}
+		}
+		if (this.#inPlace) return;
+		try {
+			if (!fs.lstatSync(this.#stagingPath).isSymbolicLink()) fs.unlinkSync(this.#stagingPath);
+		} catch {
+			// Staging is already gone.
 		}
 	}
 }
@@ -2605,6 +2639,20 @@ export class OutputSink {
 		return true;
 	}
 
+	async #discardFileSink(): Promise<void> {
+		const file = this.#file;
+		this.#file = undefined;
+		this.#fileReady = false;
+		this.#pendingFileWrites = undefined;
+		this.#pendingFileWriteBytes = 0;
+		if (!file) return;
+		try {
+			await file.sink.discard();
+		} catch (error) {
+			this.#recordArtifactFailure("end", error);
+		}
+	}
+
 	async #publishTerminalArtifact(): Promise<string | undefined> {
 		if (
 			!this.#shouldPublishTerminalArtifact() ||
@@ -2983,8 +3031,9 @@ export class OutputSink {
 				} else if (view?.omitted || this.#artifactTruncatedBytes > 0) {
 					this.#createFileSink();
 				}
+				if (this.#artifactFinalizationFailed) await this.#discardFileSink();
 				await this.#writeArtifactTruncationNotice();
-				if (this.#file) {
+				if (!this.#artifactFinalizationFailed && this.#file) {
 					try {
 						await this.#file.sink.end();
 						artifactId = this.#file.artifactId;
@@ -2992,8 +3041,7 @@ export class OutputSink {
 					} catch (error) {
 						this.#recordArtifactFailure(this.#file.sink.writeFailed() ? "write" : "end", error);
 						this.#artifactFinalizationFailed = true;
-						this.#file = undefined;
-						this.#fileReady = false;
+						await this.#discardFileSink();
 					}
 				}
 			}

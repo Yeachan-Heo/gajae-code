@@ -319,6 +319,61 @@ describe("OutputSink view", () => {
 		expect(published).toEqual([]);
 	});
 
+	it("withholds and discards a pathname-backed view artifact after the writer opened by byte overflow", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "bash-output-options-artifact-"));
+		const artifactPath = path.join(dir, "view.log");
+		const secret = "unmasked-path-secret";
+		try {
+			const summary = await runWithOutputRedaction(
+				[secret],
+				async () => {
+					const sink = new OutputSink({
+						view: { maxBytes: 1024 },
+						artifactPath,
+						artifactId: "byte-overflow",
+					});
+					sink.push(`${secret}\n${"x".repeat(2048)}\n`);
+					return sink.dump();
+				},
+				text => text,
+			);
+			expect(summary.artifactId).toBeUndefined();
+			expect(summary.artifactFailureDiagnostic).toContain("artifact withheld");
+			expect(await fs.readdir(dir)).toEqual([]);
+			await expect(fs.lstat(artifactPath)).rejects.toThrow();
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("withholds and discards a pathname-backed view artifact after the writer opened by column truncation", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "bash-output-options-artifact-"));
+		const artifactPath = path.join(dir, "view.log");
+		const secret = "unmasked-path-secret";
+		try {
+			const summary = await runWithOutputRedaction(
+				[secret],
+				async () => {
+					const sink = new OutputSink({
+						view: { lines: 1, maxBytes: 1024 },
+						maxColumns: 4,
+						artifactPath,
+						artifactId: "column-truncation",
+					});
+					sink.push(`abcdef\n${secret}\n`);
+					return sink.dump();
+				},
+				text => text,
+			);
+			expect(summary.artifactId).toBeUndefined();
+			expect(summary.artifactFailureDiagnostic).toContain("artifact withheld");
+			expect(await fs.readdir(dir)).toEqual([]);
+			await expect(fs.lstat(artifactPath)).rejects.toThrow();
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+
 	it("marks omission for a redacted no-match view clipped by the column cap", async () => {
 		const secret = "abc";
 		const result = await runWithOutputRedaction(
