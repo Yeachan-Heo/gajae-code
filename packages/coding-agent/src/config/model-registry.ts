@@ -8969,6 +8969,7 @@ export class ModelRegistry {
 				continue;
 			}
 			safeCatalogRows++;
+			const id = item.id.trim();
 			const metadata = kunavo && isRecord(item.kunavo) ? item.kunavo : undefined;
 			if (kunavo) {
 				const endpoint = metadata?.endpoint;
@@ -8993,10 +8994,12 @@ export class ModelRegistry {
 				}
 				if (item.features !== undefined && capabilities === undefined) malformedRows = true;
 				recognizedAiapiRows++;
-				// Agent turns send tools, so skip a row that lists its features without `tools`.
-				if (item.type !== "text" || capabilities?.includes("tools") === false) continue;
+				// Agent turns send tools, so admit only text rows that explicitly advertise `tools`.
+				if (item.type !== "text" || capabilities?.includes("tools") !== true) {
+					withheldModelIds.push(id);
+					continue;
+				}
 			}
-			const id = item.id.trim();
 			// A row advertising only `openai-response`/`openai-responses` is selectable
 			// only when discovery routes it to a Responses API. A completions-routed
 			// provider would post it to `/chat/completions`, contradicting the catalog.

@@ -2009,7 +2009,7 @@ describe("provider onboarding setup core", () => {
 				.sort();
 		try {
 			await registry.refreshProvider(providerId, "online");
-			expect(ids()).toEqual(["claude-sonnet-5.6", chat.id, "gpt-6.1-terra", "no-feature-list"]);
+			expect(ids()).toEqual(["claude-sonnet-5.6", chat.id, "gpt-6.1-terra"]);
 			const deepseek = registry.find(providerId, chat.id)!;
 			expect(deepseek).toMatchObject({
 				api: "openai-completions",
@@ -2045,12 +2045,7 @@ describe("provider onboarding setup core", () => {
 				input: ["text", "image"],
 				reasoning: false,
 			});
-			expect(registry.find(providerId, "no-feature-list")?.cost).toEqual({
-				input: 1,
-				output: 3,
-				cacheRead: 1,
-				cacheWrite: 1,
-			});
+			expect(registry.find(providerId, "no-feature-list")).toBeUndefined();
 
 			// Rows with an unknown type or price cannot prove that the last good chat model is gone.
 			for (const row of [{ id: "no-type" }, { ...chat, price_usd: {} }]) {
@@ -2066,7 +2061,7 @@ describe("provider onboarding setup core", () => {
 			data = [chat];
 			await registry.refreshProvider(providerId, "online");
 			data = [
-				{ ...text, id: "new-model", price_usd: { input_per_1m: 0.2, output_per_1m: 0.8 } },
+				{ ...text, id: "new-model", features: ["tools"], price_usd: { input_per_1m: 0.2, output_per_1m: 0.8 } },
 				{ ...chat, id: "bad-price-row", price_usd: {} },
 				{ ...chat, id: "unknown-type-row", type: "hologram" },
 			];
@@ -2079,6 +2074,30 @@ describe("provider onboarding setup core", () => {
 				path.join(path.dirname(modelsPath), "models.db"),
 			);
 			expect(cached?.dynamicModelIds ?? []).toEqual(expect.arrayContaining([chat.id, "new-model"]));
+
+			// An explicitly excluded previously admitted row stays withheld even when another row is malformed.
+			for (const excludedRow of [
+				{ ...chat, type: "image" },
+				{ ...chat, features: ["reasoning"] },
+			]) {
+				data = [chat];
+				await registry.refreshProvider(providerId, "online");
+				data = [
+					{ ...chat, id: "partial-model", price_usd: { input_per_1m: 0.2, output_per_1m: 0.8 } },
+					excludedRow,
+					{ ...chat, id: "malformed-row", price_usd: {} },
+				];
+				await registry.refreshProvider(providerId, "online");
+				expect(ids()).toEqual(["partial-model"]);
+				const partialCache = readModelCache<Api>(
+					providerId,
+					24 * 60 * 60 * 1000,
+					Date.now,
+					path.join(path.dirname(modelsPath), "models.db"),
+				);
+				expect(partialCache?.dynamicModelIds ?? []).not.toContain(chat.id);
+				expect(partialCache?.withheldModelIds ?? []).toContain(chat.id);
+			}
 
 			for (const rows of [[image], []]) {
 				data = [chat];
