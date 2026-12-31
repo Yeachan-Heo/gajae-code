@@ -8711,6 +8711,7 @@ pub(crate) mod platform {
 
 	#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 	thread_local! {
+		pub(super) static BEFORE_TRANSCRIPT_INTENT_LOCK: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 		pub(super) static BEFORE_PUBLICATION_LOCK: std::cell::Cell<
 			Option<Box<dyn FnOnce(&mut libc::stat)>>,
 		> = const { std::cell::Cell::new(None) };
@@ -8757,6 +8758,8 @@ pub(crate) mod platform {
 		#[derive(serde::Serialize, serde::Deserialize)]
 		#[serde(deny_unknown_fields)]
 		struct Record {
+			// Rename changes ctime; birth time also distinguishes a recycled inode.
+			created:  Option<std::time::SystemTime>,
 			intent:   (libc::dev_t, libc::ino_t),
 			parent:   (libc::dev_t, libc::ino_t),
 			slot:     (libc::dev_t, libc::ino_t),
@@ -8830,7 +8833,13 @@ pub(crate) mod platform {
 				if !create {
 					match statat(&dir.file, &name) {
 						Err(e) if e.code.as_deref() == Some("not_found") => return Ok(None),
-						Ok(s) if s.st_mode & libc::S_IFMT == libc::S_IFREG && s.st_nlink == 1 => {},
+						// O_EXCL exposes the empty record before its creator obtains flock.
+						// The first byte is written only after the writer owns the lock.
+						Ok(s) if s.st_mode & libc::S_IFMT == libc::S_IFREG && s.st_nlink == 1 => {
+							if s.st_size == 0 {
+								return Ok(None);
+							}
+						},
 						_ => return Err(INVALID),
 					}
 				}
@@ -8850,6 +8859,10 @@ pub(crate) mod platform {
 				}
 				// SAFETY: openat transferred ownership of this descriptor.
 				let file = unsafe { File::from_raw_fd(fd) };
+				#[cfg(test)]
+				if create && let Some(hook) = super::BEFORE_TRANSCRIPT_INTENT_LOCK.take() {
+					hook();
+				}
 				// SAFETY: file owns fd throughout the operation, including consumption.
 				if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
 					if !create
@@ -8897,11 +8910,13 @@ pub(crate) mod platform {
 			slot: &CheckedPathAuthority,
 			expected: &ExactFileIdentity,
 			original: &libc::stat,
+			locked: &File,
 		) -> Result<Intent<'a>, &'static str> {
 			let name = expected.quarantine_name.clone().ok_or(INVALID)?;
 			let leaf = CString::new(prefix(parent) + &name).map_err(|_| INVALID)?;
 			let mut intent = Intent::lock(dir, leaf, true)?.ok_or(INVALID)?;
 			let record = Record {
+				created: locked.metadata().map_err(|_| INVALID)?.created().ok(),
 				intent: key(&intent.stat),
 				parent: key(&parent.initial),
 				slot: key(&slot.initial),
@@ -9017,7 +9032,10 @@ pub(crate) mod platform {
 				};
 				// Rename changes ctime. Require every stable field, then pin the
 				// observed post-rename generation across the last name check.
-				let hashed = linked_generation(fd, &leaf, &expected, 1, None, None)?;
+				// Without a stable creation time the original process can still
+				// retire its locked generation, but a restart must keep the evidence.
+				let created = record.created.ok_or(INVALID)?;
+				let hashed = linked_generation(fd, &leaf, &expected, 1, None, Some(created))?;
 				intent.check()?;
 				if hashed.st_mode != record.mode
 					|| hashed.st_gid != record.gid
@@ -9186,7 +9204,7 @@ pub(crate) mod platform {
 		}
 		let intent = journal
 			.as_ref()
-			.map(|dir| transcript::prepare(dir, &parent, &detached, expected, &original))
+			.map(|dir| transcript::prepare(dir, &parent, &detached, expected, &original, &lock))
 			.transpose()
 			.inspect_err(|_| {
 				remove_empty();
@@ -23492,7 +23510,18 @@ mod exact_replace_path_tests {
 
 		#[test]
 		fn transcript_replay_rejects_changed_or_replaced_private_generation() {
-			for change in ["digest", "alias", "mode", "replacement", "slot", "extra", "intent"] {
+			for change in [
+				"digest",
+				"alias",
+				"mode",
+				"replacement",
+				"slot",
+				"extra",
+				"intent",
+				"reused",
+				"unsupported",
+				"owner",
+			] {
 				let (root, source, journal, payload) = killed_transcript("after");
 				fs::write(&source, b"successor").unwrap();
 				let backup = root.0.join("backup");
@@ -23520,6 +23549,32 @@ mod exact_replace_path_tests {
 						fs::rename(backup.join("payload"), &payload).unwrap();
 					},
 					"extra" => fs::write(root.0.join(SLOT).join("other"), b"extra").unwrap(),
+					"reused" | "unsupported" | "owner" => {
+						// Model a different birth time with every other field (even inode and
+						// digest) equal, a filesystem without birth-time support, or an intent
+						// addressed to another parent directory.
+						let entry = fs::read_dir(&journal)
+							.unwrap()
+							.next()
+							.unwrap()
+							.unwrap()
+							.path();
+						let bytes = fs::read(&entry).unwrap();
+						let mut record: serde_json::Value =
+							serde_json::from_slice(&bytes[..bytes.len() - 32]).unwrap();
+						if change == "owner" {
+							record["parent"] = serde_json::json!([0, 0]);
+						} else {
+							record["created"] = if change == "reused" {
+								serde_json::to_value(std::time::UNIX_EPOCH).unwrap()
+							} else {
+								serde_json::Value::Null
+							};
+						}
+						let mut updated = serde_json::to_vec(&record).unwrap();
+						updated.extend_from_slice(&super::sha256(&updated));
+						fs::write(entry, updated).unwrap();
+					},
 					"intent" => {
 						let entry = fs::read_dir(&journal)
 							.unwrap()
@@ -23550,12 +23605,28 @@ mod exact_replace_path_tests {
 			expected.quarantine_name = Some(SLOT.to_owned());
 			let parent = root.0.clone();
 			let dir = journal.clone();
+			let before_parent = parent.clone();
+			let before_dir = dir.clone();
+			platform::BEFORE_TRANSCRIPT_INTENT_LOCK.set(Some(Box::new(move || {
+				platform::recover_transcript_retirements(&before_parent, &before_dir).unwrap();
+				assert_eq!(fs::read_dir(before_dir).unwrap().count(), 1);
+			})));
 			platform::AFTER_TRANSCRIPT_DETACH.set(Some(Box::new(move || {
 				platform::recover_transcript_retirements(&parent, &dir).unwrap();
 				assert_eq!(fs::read(parent.join(SLOT).join("payload")).unwrap(), b"payload");
-				assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+				assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+				let entry = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+				let bytes = fs::read(&entry).unwrap();
+				let record: serde_json::Value =
+					serde_json::from_slice(&bytes[..bytes.len() - 32]).unwrap();
+				let observed = fs::metadata(parent.join(SLOT).join("payload"))
+					.unwrap()
+					.created()
+					.ok();
+				assert_eq!(record["created"], serde_json::to_value(observed).unwrap());
 			})));
 			platform::retire_transcript(&source, &expected, &journal).unwrap();
+			assert!(platform::BEFORE_TRANSCRIPT_INTENT_LOCK.take().is_none());
 			assert!(!source.exists() && !root.0.join(SLOT).exists());
 			assert_eq!(fs::read_dir(journal).unwrap().count(), 0);
 		}

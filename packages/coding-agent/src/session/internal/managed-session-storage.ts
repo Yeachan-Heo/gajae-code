@@ -5112,7 +5112,15 @@ function transcriptJournal(profile: string, create: boolean): string | undefined
 }
 
 export function recoverStagedTranscriptRetirements(profile: string, parent: string): void {
-	const journal = transcriptJournal(profile, false);
+	let journal: string | undefined;
+	try {
+		journal = transcriptJournal(profile, false);
+	} catch (error) {
+		// A conflicting profile entry is not an intent and must not block a
+		// retained session. Actual withdrawal still requires a secure journal.
+		logger.warn("Cannot inspect staged transcript retirements", { code: (error as NodeJS.ErrnoException).code });
+		return;
+	}
 	if (!journal) return;
 	const result = nativeSessionStorage().recoverTranscriptRetirements(parent, journal);
 	// An incomplete intent cannot authorize any deletion. Preserve it, but don't
