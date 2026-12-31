@@ -357,11 +357,7 @@ describe("verified storage consumes task artifact owners", () => {
 					.find(directory => directory.role === "locks")
 					?.files.some(file => file.name === stagingName),
 			).toBe(true);
-			const reaped = reapScrubbedProtocolRemnantsSync(
-				locksPath,
-				15 * 60 * 1000,
-				isManagedGcLockRoleName,
-			);
+			const reaped = reapScrubbedProtocolRemnantsSync(locksPath, 15 * 60 * 1000, isManagedGcLockRoleName);
 			expect(reaped.failures).toBe(0);
 			expect(fs.existsSync(stagingPath)).toBe(false);
 			const [after] = await inspect([protocolInputFor(fixture.scope)]);
