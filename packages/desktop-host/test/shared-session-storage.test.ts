@@ -1465,7 +1465,7 @@ test("a workspace refresh never shrinks the open conversation's transcript", asy
 	expect(shown?.messages).toEqual(selected.messages);
 });
 
-test("a refresh collected before fork exclusion cannot publish the private copy after branching", async () => {
+test("a refresh collected before an ordinary fork is held cannot duplicate its catalog row", async () => {
 	const h = await controlledFixture();
 	const sessionId = h.session.id;
 	await h.call("prompt", { sessionId, text: "first turn" });
@@ -1503,7 +1503,7 @@ test("a refresh collected before fork exclusion cannot publish the private copy 
 		return manager;
 	});
 	try {
-		await h.call("session.fork", { sessionId, entryId: h.lastUser() });
+		await h.call("session.fork", { sessionId });
 	} finally {
 		resume.resolve();
 	}
@@ -1511,6 +1511,25 @@ test("a refresh collected before fork exclusion cannot publish the private copy 
 	expect(h.snapshot().sessions).toHaveLength(2);
 	expect((await readCatalog(h.dataDir)).sessions).toHaveLength(2);
 }, 15_000);
+
+test("the private branch copy is already excluded when the SDK returns it", async () => {
+	const h = await controlledFixture();
+	const sessionId = h.session.id;
+	await h.call("prompt", { sessionId, text: "first turn" });
+	await h.call("prompt", { sessionId, text: "second turn" });
+	const fork = sdk.forkEmbeddedSession;
+	using publication = vi.spyOn(sdk, "forkEmbeddedSession").mockImplementation(async options => {
+		const manager = await fork(options);
+		expect((await readCatalog(h.dataDir)).released).toContain(manager.getSessionId());
+		await h.call("bootstrap");
+		await h.refreshed();
+		expect(h.snapshot().sessions).toHaveLength(1);
+		return manager;
+	});
+	await h.call("session.fork", { sessionId, entryId: h.lastUser() });
+	expect(publication).toHaveBeenCalledTimes(1);
+	expect(h.snapshot().sessions).toHaveLength(2);
+});
 
 test("restart just before the branch catalog commit discovers the child but not its private copy", async () => {
 	const h = await controlledFixture();

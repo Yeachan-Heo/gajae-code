@@ -56,6 +56,7 @@ import {
 	resolveManagedSessionScope,
 	resolveSessionOwnership,
 	restoreSessionView,
+	resumeMissingExplicitSessionDeletion,
 	resumeMissingManagedSessionDeletion,
 	type SdkComposerObservation,
 	type SdkPreferenceOutcome,
@@ -2588,11 +2589,10 @@ export class DesktopHost {
 		this.#deletedTranscripts.set(resolved, identities);
 	}
 	#resumePendingCleanup(deletion: PendingSessionDeletion, sessionId: string): Promise<void> {
-		// An explicit delete can remove the transcript before it finishes the artifact tree.
-		// A fresh absent-path delete could capture unrelated files, so keep the intent instead.
-		if (deletion.scope !== "managed")
-			throw new Error("Private session cleanup is pending. Its catalog entry was retained.");
-		return resumeMissingManagedSessionDeletion(this.#sessionPath(deletion.file, deletion.scope), sessionId);
+		const file = this.#sessionPath(deletion.file, deletion.scope);
+		return deletion.scope === "managed"
+			? resumeMissingManagedSessionDeletion(file, sessionId)
+			: resumeMissingExplicitSessionDeletion(file, sessionId, APP_OWNER);
 	}
 
 	/** Replays interrupted deletions before any listing can hide a surviving transcript. */
@@ -3395,6 +3395,21 @@ export class DesktopHost {
 				expectedSourceSessionId,
 				cwd: project.path,
 				owner: APP_OWNER,
+				beforePublish:
+					entryId === undefined
+						? undefined
+						: async id => {
+								assertSource();
+								releasedAncestor = this.#releaseId(id);
+								if (!releasedAncestor) throw new Error("Fork copy identity already excluded");
+								try {
+									await this.#save();
+									assertSource();
+								} catch (error) {
+									this.#unrelease(releasedAncestor);
+									throw error;
+								}
+							},
 				...(source.scope === "managed" ? { agentDir: this.agentDir, managed: true as const } : { directory }),
 			});
 			this.#holdTranscript(manager);
@@ -3415,8 +3430,7 @@ export class DesktopHost {
 				const scope = source.scope ?? "desktop";
 				const file = path.relative(this.#storageRoot(scope), copy.file);
 				this.#sessionPath(file, scope);
-				releasedAncestor = this.#releaseId(copiedId);
-				if (!releasedAncestor) throw new Error("Fork copy identity already excluded");
+				if (releasedAncestor !== copiedId) throw new Error("Fork copy was not excluded before publication");
 				pendingBranch = { projectId: project.id, scope, file, sessionId: copiedId };
 				this.#catalog.pendingBranches = [...(this.#catalog.pendingBranches ?? []), pendingBranch];
 				await this.#save();
