@@ -121,7 +121,7 @@ describe("exhaustive request projection", () => {
 		expect(page.projection.matchedLines).toBe(200);
 		expect(page.projection.pageable).toBe(true);
 		expect(page.projection.text).toContain("artifact://art-search:1-204");
-		expect(page.projection.text).toContain("Page 1 shows original output lines 1-");
+		expect(page.projection.text).toContain("Page 1 shows original output lines 2-");
 		expect(page.projection.text).toContain("of 200 matching lines");
 		expect(Buffer.byteLength(page.projection.text, "utf8")).toBeLessThanOrEqual(512);
 	});
@@ -217,6 +217,7 @@ describe("exhaustive request projection", () => {
 		expect(built.projection.pageable).toBe(true);
 		expect(Buffer.byteLength(built.projection.text, "utf8")).toBeLessThanOrEqual(512);
 		expect(built.projection.text).toContain("artifact://art-sparse:1-");
+		expect(built.projection.text).toContain("Page 1 shows original output lines 2-");
 	});
 
 	test("Find path counting excludes skipped-missing and timeout notices", async () => {
@@ -231,6 +232,18 @@ describe("exhaustive request projection", () => {
 		if (!built.ok) return;
 		expect(built.projection.matchedLines).toBe(202);
 		expect(built.projection.text).toContain("Skipped missing paths:");
+
+		const zero = await buildExhaustiveProjection({
+			sourceText: "Skipped missing paths: /missing/one\nNo files found\n",
+			matchMode: "find-paths",
+		});
+		expect(zero.ok).toBe(true);
+		if (!zero.ok) return;
+		expect(zero.projection.matchedLines).toBe(0);
+		expect(zero.projection.completeInOutput).toBe(true);
+		expect(zero.projection.text).toContain("[exhaustive: 0 matching lines; complete list]");
+		expect(zero.projection.text).toContain("Skipped missing paths: /missing/one");
+		expect(zero.projection.text).toContain("No files found");
 	});
 
 	test("capped search results skip exhaustive projection", async () => {

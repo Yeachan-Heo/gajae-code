@@ -344,6 +344,7 @@ async function verifyHeldOutNewStages(
 ): Promise<{ exhaustivePassed: number; exhaustiveTotal: number; previewFailures: string[] }> {
 	let exhaustivePassed = 0;
 	let exhaustiveTotal = 0;
+	let exhaustiveSkippedCapped = 0;
 	const previewFailures: string[] = [];
 	for (const scenario of heldOut) {
 		const outputLines = replayOutputLines(scenario);
@@ -360,6 +361,11 @@ async function verifyHeldOutNewStages(
 		const raw = source.split("\n");
 		if (raw[raw.length - 1] === "") raw.pop();
 		const fenced = raw[0] === "<untrusted-content>" && raw[raw.length - 1] === "</untrusted-content>";
+		if (/Result limit reached; narrow paths|Showing files \d+-\d+ of \d+/.test(source)) {
+			exhaustiveSkippedCapped++;
+			console.log(`HELD-OUT EXHAUSTIVE SKIP ${scenario.slug}: capped source is excluded by production truncated-source guard`);
+			continue;
+		}
 		const inner = fenced ? raw.slice(1, -1) : raw;
 		const expected =
 			matchMode === "formatted-search"
@@ -381,8 +387,25 @@ async function verifyHeldOutNewStages(
 			},
 		});
 		exhaustiveTotal++;
-		const artifactMarker = "artifact://heldout-exhaustive";
-		const fenceCount = (built.ok ? built.projection.text : "").split("<untrusted-content>").length - 1;
+		const projectionText = built.ok ? built.projection.text : "";
+		const fenceCount = projectionText.split("<untrusted-content>").length - 1;
+		const projectionLines = projectionText.split("\n");
+		const pageLines = fenced ? projectionLines.slice(1, -1) : projectionLines;
+		const pageHeader = pageLines.find(line => line.startsWith("[exhaustive:"));
+		const pageFooter = pageLines.find(line => line.startsWith("[Page 1 shows"));
+		const pageBody = pageLines.filter(line => line !== pageHeader && line !== pageFooter);
+		const displayEntries = inner
+			.map((line, index) => ({ line, physicalLine: index + (fenced ? 2 : 1) }))
+			.filter(entry => entry.line.trim().length > 0);
+		const prefixMatches = pageBody.every((line, index) => displayEntries[index]?.line === line);
+		const pageSpan = pageFooter?.match(/original output lines (\d+)-(\d+)/);
+		const pageSpanMatches =
+			pageBody.length > 0 &&
+			prefixMatches &&
+			pageSpan !== undefined &&
+			pageSpan !== null &&
+			pageSpan[1] === String(displayEntries[0]?.physicalLine) &&
+			pageSpan[2] === String(displayEntries[pageBody.length - 1]?.physicalLine);
 		const ok =
 			built.ok &&
 			built.projection.matchedLines === expected.length &&
@@ -390,6 +413,7 @@ async function verifyHeldOutNewStages(
 			(built.projection.completeInOutput
 				? expected.every(line => built.projection.text.includes(line))
 				: saved === source &&
+					pageSpanMatches &&
 					built.projection.text.includes(`artifact://heldout-exhaustive:1-${raw.length}`) &&
 					(built.projection.text.startsWith("<untrusted-content>\n") || !fenced));
 		if (ok) exhaustivePassed++;
@@ -405,7 +429,9 @@ async function verifyHeldOutNewStages(
 			if (!exact.ok && !lossy.ok) previewFailures.push(`preview ${scenario.slug}`);
 		}
 	}
-	console.log(`HELD-OUT EXHAUSTIVE/VERIFIED: ${exhaustivePassed}/${exhaustiveTotal}`);
+	console.log(
+		`HELD-OUT EXHAUSTIVE/VERIFIED: ${exhaustivePassed}/${exhaustiveTotal} (capped fixtures skipped: ${exhaustiveSkippedCapped})`,
+	);
 	return { exhaustivePassed, exhaustiveTotal, previewFailures };
 }
 
@@ -434,9 +460,12 @@ async function main(): Promise<void> {
 	console.log(
 		`REPLAY GATE fixed-1-11 token reduction >=10%: ${oneToElevenReduction >= 0.1 ? "PASS" : "FAIL"} (${(oneToElevenReduction * 100).toFixed(2)}%)`,
 	);
-	const fixedTotals = totalsFor(fixedResults, "search-terms");
+	const relevantByArm = (["intent-only", "search-terms"] as const).map(arm => ({ arm, totals: totalsFor(fixedResults, arm) }));
+	const relevantGatePass = relevantByArm.every(
+		entry => entry.totals.relevantAfter >= entry.totals.relevantToday,
+	);
 	console.log(
-		`REPLAY GATE fixed relevant lines kept total >= today: ${fixedTotals.relevantAfter >= fixedTotals.relevantToday ? "PASS" : "FAIL"} (today ${fixedTotals.relevantToday}, after ${fixedTotals.relevantAfter})`,
+		`REPLAY GATE fixed relevant lines kept total >= today: ${relevantGatePass ? "PASS" : "FAIL"} (${relevantByArm.map(entry => `${entry.arm} today ${entry.totals.relevantToday}, after ${entry.totals.relevantAfter}`).join("; ")})`,
 	);
 	const errorLostByArm = ["intent-only", "search-terms"].map(arm => {
 		const lost = [...fixedResults, ...heldOutResults].reduce(

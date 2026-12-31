@@ -85,12 +85,17 @@ function wrapFence(text: string, fenced: boolean): string {
 
 function pageableFooter(
 	artifactId: string,
-	shownCount: number,
+	firstPhysicalLine: number | undefined,
+	lastPhysicalLine: number | undefined,
 	shownMatches: number,
 	totalMatches: number,
 	totalPhysicalLines: number,
 ): string {
-	return `[Page 1 shows original output lines 1-${shownCount} (${shownMatches} of ${totalMatches} matching lines). Read artifact://${artifactId}:1-${totalPhysicalLines} for the complete original and page by original line range.]`;
+	const shown =
+		firstPhysicalLine === undefined || lastPhysicalLine === undefined
+			? "no output lines"
+			: `original output lines ${firstPhysicalLine}-${lastPhysicalLine}`;
+	return `[Page 1 shows ${shown} (${shownMatches} of ${totalMatches} matching lines). Read artifact://${artifactId}:1-${totalPhysicalLines} for the complete original and page by original line range.]`;
 }
 
 export async function buildExhaustiveProjection(
@@ -101,7 +106,7 @@ export async function buildExhaustiveProjection(
 	const parsed = parseSource(input.sourceText, input.matchMode ?? "all-lines");
 	const displayEntries = parsed.displayEntries;
 	const matchedLines = parsed.matchEntries.length;
-	if (matchedLines === 0) {
+	if (matchedLines === 0 && displayEntries.length === 0) {
 		const text = wrapFence("[exhaustive: 0 matching lines; complete list]", parsed.fenced);
 		return {
 			ok: true,
@@ -146,11 +151,19 @@ export async function buildExhaustiveProjection(
 	let shown = 0;
 	let shownMatches = 0;
 	let bodyBytes = Buffer.byteLength(header, "utf-8");
+	const firstPhysicalLine = displayEntries[0]?.physicalLine;
 	for (let count = 1; count <= displayEntries.length; count++) {
 		const entry = displayEntries[count - 1]!;
 		if (matchLineSet.has(entry.physicalLine)) shownMatches++;
 		bodyBytes += Buffer.byteLength(entry.line, "utf-8") + 1;
-		const footer = pageableFooter(artifactId, count, shownMatches, matchedLines, parsed.totalPhysicalLines);
+		const footer = pageableFooter(
+			artifactId,
+			firstPhysicalLine,
+			entry.physicalLine,
+			shownMatches,
+			matchedLines,
+			parsed.totalPhysicalLines,
+		);
 		const totalBytes = fenceOverhead + bodyBytes + 1 + Buffer.byteLength(footer, "utf-8");
 		if (totalBytes <= maxInlineBytes) shown = count;
 		else break;
@@ -161,7 +174,14 @@ export async function buildExhaustiveProjection(
 		for (let i = 0; i < count; i++) {
 			if (matchLineSet.has(displayEntries[i]!.physicalLine)) matches++;
 		}
-		const footer = pageableFooter(artifactId, count, matches, matchedLines, parsed.totalPhysicalLines);
+		const footer = pageableFooter(
+			artifactId,
+			count === 0 ? undefined : firstPhysicalLine,
+			count === 0 ? undefined : displayEntries[count - 1]?.physicalLine,
+			matches,
+			matchedLines,
+			parsed.totalPhysicalLines,
+		);
 		return wrapFence([header, ...body, footer].join("\n"), parsed.fenced);
 	};
 	if (shown === 0) {

@@ -223,11 +223,12 @@ export class DecisionBlockSpotlightScorer implements SpotlightScorer {
 				name: redactText(question.name),
 				instructions: redactText(question.instructions),
 				choices: question.choices.map(choice => ({
-					value: choice.value,
+					value: typeof choice.value === "string" ? redactText(choice.value) : choice.value,
 					description: choice.description === undefined ? undefined : redactText(choice.description),
 				})),
 			}));
-			const modelName = this.#options.model ?? (backend === "openai" ? "gpt-5.2" : "typesafe-model");
+			// Mirrors DecisionClient's backend default model names for budget accounting.
+			const modelName = this.#options.model ?? (backend === "openai" ? "gpt-6-luna" : "jev-latest");
 			const openAIEnvelope = JSON.stringify({
 				model: redactText(modelName),
 				input: redactedEvidence,

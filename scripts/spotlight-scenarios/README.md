@@ -85,9 +85,9 @@ bun run build:native
 
 Full runs require a clean working tree so the reported HEAD SHA identifies the
 exact source. `--allow-dirty` bypasses that guard for local smoke/harness
-validation only; do not use it for reported comparison results. Resume rejects
-a different source cleanliness state, and full-run live gates remain not
-measured when the source was dirty.
+validation only; do not use it for reported comparison results. Resume rejects a different source
+cleanliness state or a changed dirty-tree status digest, and full-run live gates
+remain not measured when the source was dirty.
 
 ### Login method 1: API-key environment variable
 

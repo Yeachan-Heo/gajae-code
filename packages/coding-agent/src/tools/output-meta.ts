@@ -1881,7 +1881,6 @@ async function wrappedExecute(
 							perFileLimitReached?: number;
 							resultLimitReached?: number;
 							limitReached?: boolean;
-							limits?: { resultLimit?: { reached?: number }; matchLimit?: { reached?: number } };
 					  }
 					| undefined;
 				const preSpillMeta = preSpillDetails?.meta;
@@ -1893,8 +1892,9 @@ async function wrappedExecute(
 					preSpillDetails?.perFileLimitReached !== undefined ||
 					preSpillDetails?.resultLimitReached !== undefined ||
 					preSpillDetails?.limitReached === true ||
-					preSpillDetails?.limits?.resultLimit !== undefined ||
-					preSpillDetails?.limits?.matchLimit !== undefined;
+					preSpillMeta?.limits?.resultLimit !== undefined ||
+					preSpillMeta?.limits?.matchLimit !== undefined ||
+					preSpillMeta?.limits?.headLimit !== undefined;
 				searchColumnTruncated =
 					preSpillDetails?.linesTruncated === true || preSpillMeta?.limits?.columnTruncated !== undefined;
 			} else {

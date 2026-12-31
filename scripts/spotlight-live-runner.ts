@@ -162,6 +162,7 @@ interface ResultsState {
 	readonly version: 1;
 	readonly headSha: string;
 	readonly sourceDirty: boolean;
+	readonly sourceStatusDigest?: string;
 	readonly model: string;
 	readonly platform: string;
 	readonly arch: string;
@@ -417,12 +418,27 @@ async function git(args: readonly string[]): Promise<{ exitCode: number; stdout:
 	return { exitCode, stdout, stderr };
 }
 
-async function sourceState(): Promise<{ headSha: string; dirty: boolean }> {
+async function sourceState(
+	excludedPaths: readonly string[] = [],
+): Promise<{ headSha: string; dirty: boolean; statusDigest: string }> {
 	const head = await git(["rev-parse", "HEAD"]);
 	if (head.exitCode !== 0) throw new RunnerStopError("Unable to read git HEAD; run from a git checkout");
-	const status = await git(["status", "--porcelain"]);
+	const status = await git(["status", "--porcelain=v1", "-uall"]);
 	if (status.exitCode !== 0) throw new RunnerStopError("Unable to read git status");
-	return { headSha: head.stdout.trim(), dirty: status.stdout.trim().length > 0 };
+	const excludedRelative = excludedPaths
+		.map(target => path.relative(REPO_ROOT, path.resolve(target)).split(path.sep).join("/"))
+		.filter(relative => relative.length > 0 && relative !== ".." && !relative.startsWith("../"));
+	const statusLines = status.stdout
+		.split("\n")
+		.filter(line => line.length >= 4)
+		.filter(line => {
+			const payload = line.slice(3);
+			const paths = payload.split(" -> ").map(part => part.replace(/^"|"$/g, ""));
+			return !paths.every(part => excludedRelative.includes(part));
+		});
+	const filteredStatus = statusLines.join("\n");
+	const statusDigest = new Bun.CryptoHasher("sha256").update(filteredStatus).digest("hex");
+	return { headSha: head.stdout.trim(), dirty: filteredStatus.length > 0, statusDigest };
 }
 
 function defaultAgentDir(): string {
@@ -1227,6 +1243,7 @@ function validateResultsState(value: unknown): ResultsState {
 	}
 	if (
 		typeof value.sourceDirty !== "boolean" ||
+		(value.sourceStatusDigest !== undefined && typeof value.sourceStatusDigest !== "string") ||
 		typeof value.smoke !== "boolean" ||
 		!Array.isArray(value.scenarioIds) ||
 		!value.scenarioIds.every(item => typeof item === "number") ||
@@ -1559,7 +1576,12 @@ async function main(): Promise<void> {
 	const options = parseOptions(process.argv.slice(2));
 	const agentDir = options.agentDir ? await validateDedicatedAgentDir(options.agentDir) : undefined;
 	const selected = await resolveSelectedScenarios(options);
-	const { headSha, dirty } = await sourceState();
+	const excludedOutputPaths = [
+		options.resultsPath,
+		options.resultsPath.replace(/\.json$/i, "") + ".md",
+		...(options.recordsOut === undefined ? [] : [options.recordsOut]),
+	];
+	const { headSha, dirty, statusDigest } = await sourceState(excludedOutputPaths);
 	if (!selected.smoke && dirty && !options.allowDirty) {
 		throw new RunnerUsageError("Source working tree is dirty; commit/stash or pass --allow-dirty for harness validation");
 	}
@@ -1595,6 +1617,12 @@ async function main(): Promise<void> {
 		if (state.sourceDirty !== dirty) {
 			throw new RunnerUsageError("--resume result file belongs to a different source cleanliness state");
 		}
+		if (
+			(dirty && state.sourceStatusDigest !== statusDigest) ||
+			(state.sourceStatusDigest !== undefined && state.sourceStatusDigest !== statusDigest)
+		) {
+			throw new RunnerUsageError("--resume result file source working tree changed since the run started");
+		}
 		state.abortedReason = undefined;
 	} else {
 		try {
@@ -1607,6 +1635,7 @@ async function main(): Promise<void> {
 			version: 1,
 			headSha,
 			sourceDirty: dirty,
+			sourceStatusDigest: statusDigest,
 			model: options.model,
 			platform: process.platform,
 			arch: process.arch,
