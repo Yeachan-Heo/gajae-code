@@ -144,6 +144,8 @@ export interface OutputMeta {
 	 * budgets; absent means the shared `tools.artifact*Bytes` budgets.
 	 */
 	retention?: "bash";
+	/** Tail budget this call requested; replaces the settings budgets for its excerpt. */
+	retentionBytes?: number;
 }
 
 // =============================================================================
@@ -447,8 +449,9 @@ export class OutputMetaBuilder {
 			return this;
 		}
 
-		const truncatedBy: "lines" | "bytes" =
-			summary.outputBytes < summary.totalBytes
+		const truncatedBy: "lines" | "bytes" = summary.viewCutByLines
+			? "lines"
+			: summary.outputBytes < summary.totalBytes
 				? "bytes"
 				: summary.outputLines < summary.totalLines
 					? "lines"
@@ -469,11 +472,13 @@ export class OutputMetaBuilder {
 			direction,
 			truncatedBy,
 			...owner,
+			// Filtered lines are not contiguous, so a source line range would be false.
+			...(summary.viewFiltered ? { rangeBase: "rendered" as const } : {}),
 			totalLines,
 			totalBytes: summary.totalBytes,
 			outputLines: summary.outputLines,
 			outputBytes: summary.outputBytes,
-			shownRange: { start: shownStart, end: shownEnd },
+			...(summary.viewFiltered ? {} : { shownRange: { start: shownStart, end: shownEnd } }),
 			artifactId: summary.artifactId,
 			artifactTruncatedBytes,
 			artifactFailureDiagnostic,
@@ -602,8 +607,9 @@ export class OutputMetaBuilder {
 	}
 
 	/** Declare which settings budget this output's inline excerpt. */
-	retention(policy: "bash"): this {
+	retention(policy: "bash", bytes?: number): this {
 		this.#meta.retention = policy;
+		if (bytes !== undefined) this.#meta.retentionBytes = bytes;
 		return this;
 	}
 
@@ -1051,6 +1057,7 @@ function resolveInlineExcerptBudgets(
 	s: Settings | undefined,
 ): { headBytes: number; tailBytes: number } {
 	const meta: OutputMeta | undefined = result.details?.meta;
+	if (meta?.retentionBytes !== undefined) return { headBytes: 0, tailBytes: meta.retentionBytes };
 	if (meta?.retention === "bash") {
 		return { headBytes: resolveBashOutputSinkHeadBytes(s), tailBytes: resolveBashOutputSinkTailBytes(s) };
 	}
@@ -1476,6 +1483,10 @@ interface OutputRedaction {
 	plainSecrets: readonly string[] | undefined;
 	/** Masks every configured secret type (plain and regex) while preserving line mapping. */
 	artifactMasker: ((text: string) => string) | undefined;
+	/** Whether any configured secret regex can span line or window boundaries. */
+	hasRegex: boolean;
+	/** True when secret loading failed or produced entries without a full-source masker. */
+	redactionIncomplete: boolean;
 	/** Stable tool-start secrets for the Spotlight scorer and call context. */
 	spotlightSecretSnapshot: OutboundSecretSnapshot | undefined;
 }
@@ -1492,17 +1503,24 @@ async function outputRedactionFor(settings: Settings): Promise<OutputRedaction> 
 		plain.push(entry.content);
 	}
 	let artifactMasker: ((text: string) => string) | undefined;
+	let hasRegex = false;
 	if (!loaded.failed && entries.length > 0) {
 		try {
 			const redactor = createLinePreservingSecretRedactor(entries);
-			if (redactor.hasSecrets()) artifactMasker = (text: string) => redactor.redact(text);
+			if (redactor.hasSecrets()) {
+				artifactMasker = (text: string) => redactor.redact(text);
+				hasRegex = redactor.hasRegex();
+			}
 		} catch {
 			artifactMasker = undefined;
+			hasRegex = false;
 		}
 	}
 	return {
 		plainSecrets: plain.length > 0 ? plain : undefined,
 		artifactMasker,
+		hasRegex,
+		redactionIncomplete: loaded.failed || (entries.length > 0 && artifactMasker === undefined),
 		spotlightSecretSnapshot: loaded.failed ? undefined : { entries: [...entries] },
 	};
 }
@@ -1684,18 +1702,22 @@ async function wrappedExecute(
 		const settings = context?.settings;
 		let plainSecrets: readonly string[] | undefined;
 		let artifactMasker: ((text: string) => string) | undefined;
+		let hasRegex = false;
+		let redactionIncomplete = false;
 		let spotlightSecretSnapshot: OutboundSecretSnapshot | undefined;
 		if (settings?.get("secrets.enabled") === true) {
 			const outputRedaction = await outputRedactionFor(settings);
 			plainSecrets = outputRedaction.plainSecrets;
 			artifactMasker = outputRedaction.artifactMasker;
+			hasRegex = outputRedaction.hasRegex;
+			redactionIncomplete = outputRedaction.redactionIncomplete;
 			spotlightSecretSnapshot = outputRedaction.spotlightSecretSnapshot;
 			throwIfAborted(signal);
 		}
 		const run = () => originalExecute.call(this, toolCallId, params, signal, onUpdate, context);
 		let result =
-			plainSecrets || artifactMasker
-				? await runWithOutputRedaction(plainSecrets ?? [], run, artifactMasker)
+			plainSecrets || artifactMasker || redactionIncomplete
+				? await runWithOutputRedaction(plainSecrets ?? [], run, artifactMasker, hasRegex, redactionIncomplete)
 				: await run();
 
 		const spotlightConfig = settings ? resolveSpotlightConfig(settings) : undefined;

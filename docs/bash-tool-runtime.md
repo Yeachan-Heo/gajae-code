@@ -32,7 +32,7 @@ The `[Timeout: …]` footer shows the configured limit, not a timeout error. For
 - extracts a leading `cd <path> && ...` into `cwd` when `cwd` was not supplied,
 - rejects `async: true` when `async.enabled` is false,
 - optionally removes harmless trailing `| head ...` / `| tail ...` limiters through `applyBashFixups()` when `bash.stripTrailingHeadTail` is enabled,
-- leaves output-window selection to `OutputSink`: the `tools.bashOutputTailBytes` tail budget (1 KiB by default), plus head+tail middle elision when `tools.bashOutputHeadBytes` is non-zero (0 by default). The shared `tools.artifactTailBytes` / `tools.artifactHeadBytes` keys do not apply to Bash output: every final Bash result carries `details.meta.retention = "bash"`, and the post-processing wrapper (`wrapToolWithMetaNotice` threshold spill and the `tools.maxInlineResultBytes` inline backstop) reads that stamp rather than the wrapped tool's name, so a Bash result returned by `recipe` is budgeted the same way. Inside the shared size cap (`tools.maxInlineResultBytes`, 12 KB by default) the backstop caps head and tail independently by the Bash keys, so the cap only ever shrinks a Bash excerpt. Only the cap itself and `tools.artifactTailLines` remain shared.
+- leaves output-window selection to `OutputSink`: the `tools.bashOutputTailBytes` tail budget (1 KiB by default), plus head+tail middle elision when `tools.bashOutputHeadBytes` is non-zero (0 by default). The shared `tools.artifactTailBytes` / `tools.artifactHeadBytes` keys do not apply to Bash output: every final Bash result carries `details.meta.retention = "bash"`, and the post-processing wrapper (`wrapToolWithMetaNotice` threshold spill and the `tools.maxInlineResultBytes` inline backstop) reads that stamp rather than the wrapped tool's name, so a Bash result returned by `recipe` is budgeted the same way. Inside the shared size cap (`tools.maxInlineResultBytes`, 12 KB by default) the backstop caps head and tail independently by the Bash keys, so the cap only ever shrinks a Bash excerpt. Only the cap itself and `tools.artifactTailLines` remain shared. A call that sets `output` replaces these budgets for that result: the sink applies the requested view and stamps `details.meta.retentionBytes`, which the wrapper uses instead of the Bash keys.
 
 ## 2) Optional interception (blocked-command path)
 
@@ -177,6 +177,7 @@ Both PTY and non-PTY paths use `OutputSink`.
 - retains a head window sized by `tools.bashOutputHeadBytes` (0 by default); a non-zero value opts Bash into head+tail middle elision,
 - tracks total bytes/lines seen,
 - if an artifact path exists and output overflows (or the file is already active), writes the stream up to the artifact hard cap; any omitted bytes are counted and disclosed instead of calling the artifact complete,
+- when configured-secret redaction is active, artifact publication masks the complete source with the active redactor and fails closed (no artifact reference) if redaction is incomplete or the masked output cannot be stored completely,
 - when memory threshold overflows, trims the in-memory buffer to the tail (UTF-8 boundary safe),
 - marks `truncated` when overflow/file spill occurs.
 
@@ -205,7 +206,8 @@ When the connected client owns terminal execution, GJC requests the same bounded
 
 - the default request retains the last 1 KiB; ACP truncates from the beginning at a UTF-8 character boundary,
 - `tools.bashOutputTailBytes` sets that requested tail limit,
-- a non-zero `tools.bashOutputHeadBytes` value omits the client-side byte limit so GJC can receive the complete returned stream, apply local head+tail middle elision, and save the full returned output when artifact storage is available,
+- an `output` option requests at most 10 MiB (`DEFAULT_ARTIFACT_MAX_BYTES`, matching GJC's match-search window and artifact hard cap) instead of an unbounded stream; if the command exceeds that cap the client truncates from the beginning and GJC reports source truncation in the view (the match scope names the retained window and the result adds `(output truncated)`) and does not save the partial capture as a complete artifact,
+- a non-zero `tools.bashOutputHeadBytes` value omits the client-side byte limit when no `output` option is set so GJC can receive the complete returned stream, apply local head+tail middle elision, and save the full returned output when artifact storage is available,
 - if the client itself reports `truncated: true`, the returned bytes are already incomplete and GJC does not label an artifact made from that partial value as the full capture,
 - poll updates and timeout output use the same local retention policy; a complete oversized timeout capture is saved before the bounded error is surfaced when artifact storage is available.
 
