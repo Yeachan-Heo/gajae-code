@@ -2209,6 +2209,10 @@ function applyModelOverride(model: Model<Api>, override: ModelOverride): Model<A
 			cacheRead: override.cost.cacheRead ?? model.cost.cacheRead,
 			cacheWrite: override.cost.cacheWrite ?? model.cost.cacheWrite,
 		};
+		// Explicit base rates replace inherited reference/discovery tiers; keeping them
+		// would bill above-threshold requests at rates the override never configured.
+		result.longContextPricing = undefined;
+		result.longContextPricingTiers = undefined;
 	}
 	if (override.headers) {
 		result.headers = { ...model.headers, ...override.headers };
@@ -2568,6 +2572,11 @@ function finalizeCustomModel(model: CustomModelOverlay, options: CustomModelBuil
 		(options.useDefaults ? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } : undefined);
 	const input = resolvedModel.input ?? reference?.input ?? (options.useDefaults ? ["text"] : undefined);
 	const output = resolvedModel.output ?? reference?.output;
+	const longContextPricing = resolvedModel.cost === undefined ? reference?.longContextPricing : undefined;
+	const longContextPricingTiers =
+		resolvedModel.cost === undefined
+			? (reference?.longContextPricingTiers ?? (longContextPricing ? [longContextPricing] : undefined))
+			: undefined;
 	const modelReasoningEffortMap = hasReasoningEffortMap(resolvedModel.compat);
 	const referenceCompat = modelReasoningEffortMap ? omitReasoningEffortMap(reference?.compat) : reference?.compat;
 	return enrichModelThinking({
@@ -2583,6 +2592,8 @@ function finalizeCustomModel(model: CustomModelOverlay, options: CustomModelBuil
 		input: input as Model<Api>["input"],
 		output: output as ("text" | "image")[] | undefined,
 		cost,
+		longContextPricing,
+		longContextPricingTiers,
 		contextWindow:
 			resolvedModel.contextWindow ?? reference?.contextWindow ?? (options.useDefaults ? 128000 : undefined),
 		maxTokens: resolvedModel.maxTokens ?? reference?.maxTokens ?? (options.useDefaults ? 16384 : undefined),
