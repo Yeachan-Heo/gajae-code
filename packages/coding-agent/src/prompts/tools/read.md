@@ -55,7 +55,7 @@ Reading an audio file attaches it to the conversation when the active model supp
 
 # Video
 
-With `video_read` enabled, any model that accepts images and can call tools reads an exact workspace video path for a preview or native reference; text-only models receive a text explanation instead of frames. Use `demo.mp4:0` for the first frame (zero-based), `demo.mp4:5s` or `demo.mp4:0:05` for a timestamp, or `demo.mp4:2-6` for sampled frames. Previews are silent. Image-capable models receive timestamped sampled frames as ordinary images; OpenAI native models such as Astra receive an opaque video reference. Use the returned `video_id` with `video_read` for more frames, or for sound only when the model supports audio input (otherwise the result states that sound was not included).
+With `video_read` enabled, image-capable models that can call tools (except Kiro and Devin ACP) read an exact workspace video path for a preview or native reference; text-only models and excluded providers receive a text explanation instead of frames. Use `demo.mp4:0` for the first frame (zero-based), `demo.mp4:5s` or `demo.mp4:0:05` for a timestamp, or `demo.mp4:2-6` for sampled frames. Previews are silent. Eligible image-capable models receive timestamped sampled frames as ordinary images; OpenAI native models such as Astra receive an opaque video reference. Use the returned `video_id` with `video_read` for more frames, or for sound only when the model supports audio input (otherwise the result states that sound was not included).
 
 # Archives
 

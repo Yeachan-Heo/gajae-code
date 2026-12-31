@@ -1318,7 +1318,7 @@ Install `ffprobe` and `ffmpeg` on `PATH`. GJC can send verified WAV, MP3, M4A, O
 
 ### Local video
 
-With `ffprobe` and `ffmpeg` on `PATH`, mention `@recording.mp4` in a prompt inside the workspace, or pass an explicit file argument. Any model that accepts image input and can call tools can use video; text-only models receive a clear message that video frames cannot be sent.
+With `ffprobe` and `ffmpeg` on `PATH`, mention `@recording.mp4` in a prompt inside the workspace, or pass an explicit file argument. Models that accept image input and can call tools can use video, except Kiro and Devin ACP; text-only models and those excluded providers receive a clear message that video frames cannot be sent.
 
 ```sh
 gjc --model anthropic/claude-sonnet-4-5 -p @recording.mp4 "What changes between 4 and 6 seconds?"
@@ -1327,11 +1327,11 @@ gjc --model openai/gpt-6.3-astra -p @recording.mp4 "When does the demo start?"
 
 Pasting a single ordinary video path in the TUI inserts text, not an attachment. Use `@recording.mp4` for an explicit attachment. For multiple eligible video paths, choose **Attach media** or press Esc to paste the text. Selecting files in Finder and using the clipboard paste action counts as confirmation. Finder file selections are not read when the clipboard uses the SSH transport; paste the path as text instead. A Finder path is not pasted if its name contains an `@` mention of another file. GJC checks the tracks at submission, not when inserting the mention. Supported containers: MP4, MOV, MKV, WebM, M4V, AVI and WMV. Audio-only WebM follows the recording path.
 
-With both `read` and `video_read` enabled, an image-capable model can also [read a workspace video](tools/read.md#local-videos) without a prior mention. For example, ask “Find the screen recording and tell me what happened at 5 seconds.” To explicitly attach a file outside the workspace, use a separate CLI file argument as shown above.
+With both `read` and `video_read` enabled, an eligible image-capable model can also [read a workspace video](tools/read.md#local-videos) without a prior mention. For example, ask “Find the screen recording and tell me what happened at 5 seconds.” To explicitly attach a file outside the workspace, use a separate CLI file argument as shown above.
 
 On Windows, both binaries must support the `fd` input protocol (check `ffprobe -protocols` and `ffmpeg -protocols`). GJC passes a verified, seekable file handle to each decoder instead of letting it reopen the attachment path.
 
-**Sampled frames (image-capable models and proxies).** GJC automatically sends up to eight timestamped JPEG samples as ordinary images, not the MP4. The local `video_read` function requests another interval from the original file (up to 12 frames per read). Previews are silent; for events between samples, request another interval. Providers receive frame images through their existing image paths, including images in tool results where supported, and existing placeholders where a tool result cannot carry images. Short events can be missed; specify the time range of interest.
+**Sampled frames (eligible image-capable models and proxies).** GJC automatically sends up to eight timestamped JPEG samples as ordinary images, not the MP4. The local `video_read` function requests another interval from the original file (up to 12 frames per read). Previews are silent; for events between samples, request another interval. Providers receive frame images through their existing image paths, including images in tool results where supported, and existing placeholders where a tool result cannot carry images. Short events can be missed; specify the time range of interest. Kiro is excluded because its wire messages accept images only on limited user-input slots and its tool results are text-only, so sampled frames cannot be delivered reliably. Devin ACP is excluded because it runs its own agent and tools, so the local `video_read` follow-up tool is not callable there.
 
 **Audio stays limited to GPT-6.3 Astra.** Only models where `modelSupportsAudioInput` is already true (official OpenAI Responses and official ChatGPT Codex endpoints for Astra) receive soundtracks. Elsewhere the model is told sound was not included and cannot request audio. Declaring `audio` on another model or gateway does not enable transmission.
 

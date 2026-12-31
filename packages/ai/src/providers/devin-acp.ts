@@ -41,7 +41,6 @@ import {
 import { $inheritedEnv, canonicalEnvKey, startupProjectEnvSnapshot, VERSION } from "@gajae-code/utils";
 import { projectSafeSpawnEnv } from "@gajae-code/utils/shell-config";
 import { assertAgentCliCwd } from "../agent-cli-cwd";
-import { modelUsesSampledVideoFrames } from "../model-thinking";
 import type {
 	Api,
 	AssistantMessage,
@@ -61,7 +60,6 @@ import {
 	invokeProviderDispatch,
 	markLocalDispatchRefusal,
 } from "../utils/provider-dispatch";
-import { projectSampledVideoFrames } from "../utils/sampled-video";
 import {
 	type AcpAgentPeer,
 	type AcpClientHandlers,
@@ -294,13 +292,6 @@ export function devinAcpResolvePermissionMode(
 	const raw = env[DEVIN_ACP_PERMISSION_MODE_ENV]?.trim().toLowerCase();
 	if (raw === undefined || raw.length === 0) return "allow";
 	return raw === "allow" ? "allow" : "deny";
-}
-
-function devinRequestMessages(model: Model<"devin-acp">, context: Context): Context["messages"] {
-	const messages = Array.isArray(context.messages) ? context.messages : [];
-	if (!modelUsesSampledVideoFrames(model) || context.tools?.some(tool => tool.name === "video_read") !== true)
-		return messages;
-	return projectSampledVideoFrames(messages);
 }
 
 /** Build the ACP prompt content blocks for the newest user turn. */
@@ -854,10 +845,7 @@ class DevinAcpBridge implements ProviderSessionState {
 			if (session === null || turn.settled) return;
 			await this.#selectModel(model.id);
 			if (turn.settled) return;
-			const blocks = devinAcpPromptBlocks(
-				{ ...context, messages: devinRequestMessages(model, context) },
-				this.supportsImages,
-			);
+			const blocks = devinAcpPromptBlocks(context, this.supportsImages);
 			if (blocks.length === 0) {
 				throw new Error(
 					"Devin ACP turns require a user message to forward; an empty prompt is not sent to the agent.",

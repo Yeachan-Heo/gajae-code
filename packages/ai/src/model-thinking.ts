@@ -1395,15 +1395,19 @@ function isAstraCodexVideoEndpoint(model: ApiModel<Api>, resolvedBaseUrl?: strin
 }
 
 /**
- * Models that accept images and can call tools receive sampled timestamped frames
+ * Image-capable models that can call tools receive sampled timestamped frames
  * instead of the native video tool. Tool-calling is enforced at request boundaries by
- * requiring the local `video_read` tool; image generation models are excluded here.
+ * requiring the local `video_read` tool; image generation models are excluded, as are
+ * providers that cannot use the local follow-up tool (see below).
  */
 export function modelSupportsSampledVideoFrames(model: ApiModel<Api> | null | undefined): boolean {
 	if (!model?.input.includes("image")) return false;
 	// Kiro wire messages carry images only on userInputMessage (max 4, 3.75 MB base64) and
 	// its tool results are text-only, so sampled video frames cannot be delivered reliably.
 	if (model.provider === "kiro" || model.api === "kiro-codewhisperer-stream") return false;
+	// Devin ACP executes its own tools and GJC never re-executes Devin tool calls, so the
+	// local video_read follow-up tool is not callable during a Devin turn.
+	if (model.provider === "devin" || model.api === "devin-acp") return false;
 	return model.output === undefined || model.output.includes("text");
 }
 

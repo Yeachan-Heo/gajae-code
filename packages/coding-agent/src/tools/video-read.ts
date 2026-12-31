@@ -138,8 +138,9 @@ function sanitizeDisplayText(value: unknown, maxLength = 160): string {
  *
  * Declared as a native Responses tool (`{ type: "video_read", execution: "client" }`) on
  * models whose catalog compat sets `supportsVideoRead: true`, and as an ordinary local
- * tool on every image-capable tool-calling model. Never opens model-supplied filesystem
- * paths: every `video_id` resolves strictly against videos attached or read in this session.
+ * tool on eligible image-capable tool-calling models (excluding Kiro and Devin ACP).
+ * Never opens model-supplied filesystem paths: every `video_id` resolves strictly against
+ * videos attached or read in this session.
  */
 export class VideoReadTool implements AgentTool<typeof videoReadSchema, VideoReadToolDetails, Theme> {
 	readonly name = "video_read";

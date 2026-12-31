@@ -159,6 +159,19 @@ describe("sampled video across provider wire formats", () => {
 		expect(modelSupportsVideoAttachments(model)).toBe(false);
 	});
 
+	test("Devin ACP routes do not advertise sampled video because Devin runs its own tools", () => {
+		const model = {
+			...getBundledModel("anthropic", "claude-3-5-sonnet-20240620"),
+			api: "devin-acp",
+			provider: "devin",
+			baseUrl: "acp://devin-cli",
+		} as Model<"devin-acp">;
+		expect(model.input).toContain("image");
+		expect(modelSupportsSampledVideoFrames(model)).toBe(false);
+		expect(modelUsesSampledVideoFrames(model)).toBe(false);
+		expect(modelSupportsVideoAttachments(model)).toBe(false);
+	});
+
 	test("text-only models receive no sampled frames", () => {
 		const base = getBundledModel("anthropic", "claude-3-5-sonnet-20240620") as Model<"anthropic-messages">;
 		const model = { ...base, input: ["text"] as const } as Model<"anthropic-messages">;
