@@ -340,6 +340,7 @@ describe("/provider preset CLI surface", () => {
 			"nodecode",
 			"oaklm",
 			"openai-compatible-proxy",
+			"quicksilverpro",
 			"requesty",
 			"runcrate",
 			"standardcompute",
