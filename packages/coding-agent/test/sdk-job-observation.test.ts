@@ -1420,14 +1420,17 @@ describe("job tool delivery proof regressions", () => {
 		const first = value.register("bash", "first", async () => release.promise, { id: "first", ownerId: "0-Owner" });
 		let registered = false;
 		const unsubscribe = value.onChange(() => {
-			if (registered || value.getJob(first)) return;
+			if (registered) return;
+			const current = value.getJob(first);
+			if (!current || current.status === "running") return;
 			registered = true;
 			value.register("bash", "second", async () => release.promise, { id: "second", ownerId: "0-Owner" });
 		});
 		try {
-			await tool.execute("batch-cancel", { cancel: [first, "second"] });
+			const result = await tool.execute("batch-cancel", { cancel: [first, "second"] });
 			expect(registered).toBe(true);
 			expect(value.getJob("second")?.status).toBe("running");
+			expect(result.details?.cancelled?.find(entry => entry.id === "second")?.status).toBe("not_found");
 		} finally {
 			unsubscribe();
 			release.resolve("finished");

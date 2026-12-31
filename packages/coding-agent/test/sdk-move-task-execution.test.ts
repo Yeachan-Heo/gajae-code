@@ -3619,8 +3619,12 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			committed.finalizeStagedCommit();
 			await committed.rollbackCommittedStaged();
 			expect(fsSync.existsSync(finalSession)).toBe(true);
+			const publishedPath = await parent.getPath("0");
+			expect(publishedPath).not.toBeNull();
 			expect(await parent.readRange("0")).toBe(marker);
-			expect(await countFilesContaining(artifactsDir, marker)).toBeGreaterThan(0);
+			const recovery = path.join(artifactsDir, ".gjc-recovery");
+			const retained = fsSync.existsSync(recovery) ? await countFilesContaining(recovery, marker) : 0;
+			expect(await countFilesContaining(artifactsDir, marker)).toBeGreaterThan(retained);
 		} finally {
 			if (child) await child.close().catch(() => undefined);
 			store.close();
@@ -3689,8 +3693,15 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			await harness.manager.getJob(jobId)?.promise;
 			expect(swapped).toBe(true);
 			expect(finalizedBeforeListener).toBe(true);
-			expect(recordFor(harness.manager, "A-first")?.status).toBe("completed");
-			expect(await countFilesContaining(originalArtifactsDir, marker)).toBeGreaterThan(0);
+			// Swapping artifact authority retires the running child, but only after its
+			// staged publication was already finalized into the original store.
+			expect(recordFor(harness.manager, "A-first")?.status).toBe("failed");
+			expect(harness.manager.getJob(jobId)?.errorText).toContain("Tool session owner changed");
+			expect(await fs.readFile(path.join(originalArtifactsDir, "0-A-first.jsonl"), "utf8")).toContain(marker);
+			const recovery = path.join(originalArtifactsDir, ".gjc-recovery");
+			const retained = fsSync.existsSync(recovery) ? await countFilesContaining(recovery, marker) : 0;
+			expect(await countFilesContaining(originalArtifactsDir, marker)).toBeGreaterThan(retained);
+			expect(await countFilesContaining(replacementDir, marker)).toBe(0);
 		} finally {
 			unsubscribe();
 			restoreReplacement();
@@ -3761,8 +3772,13 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			await harness.manager.getJob(jobId)?.promise;
 			expect(swapped).toBe(true);
 			expect(finalizedBeforeListener).toBe(true);
-			expect(recordFor(harness.manager, "A-first")?.status).toBe("completed");
-			expect(await countFilesContaining(originalArtifactsDir, marker)).toBeGreaterThan(0);
+			expect(recordFor(harness.manager, "A-first")?.status).toBe("failed");
+			expect(harness.manager.getJob(jobId)?.errorText).toContain("Tool session owner changed");
+			expect(await fs.readFile(path.join(originalArtifactsDir, "0-A-first.jsonl"), "utf8")).toContain(marker);
+			const recovery = path.join(originalArtifactsDir, ".gjc-recovery");
+			const retained = fsSync.existsSync(recovery) ? await countFilesContaining(recovery, marker) : 0;
+			expect(await countFilesContaining(originalArtifactsDir, marker)).toBeGreaterThan(retained);
+			expect(await countFilesContaining(replacementDir, marker)).toBe(0);
 		} finally {
 			unsubscribe();
 			restoreReplacement();
@@ -3813,7 +3829,10 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			expect(registerSpy).toHaveBeenCalled();
 			expect(finalized).toBe(true);
 			expect(recordFor(harness.manager, "A-first")?.status).toBe("failed");
-			expect(await countFilesContaining(originalArtifactsDir, marker)).toBeGreaterThan(0);
+			expect(await fs.readFile(path.join(originalArtifactsDir, "0-A-first.jsonl"), "utf8")).toContain(marker);
+			const recovery = path.join(originalArtifactsDir, ".gjc-recovery");
+			const retained = fsSync.existsSync(recovery) ? await countFilesContaining(recovery, marker) : 0;
+			expect(await countFilesContaining(originalArtifactsDir, marker)).toBeGreaterThan(retained);
 		} finally {
 			registerSpy.mockRestore();
 			finalizeSpy.mockRestore();

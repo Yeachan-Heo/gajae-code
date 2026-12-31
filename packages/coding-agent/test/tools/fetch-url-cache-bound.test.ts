@@ -12,6 +12,7 @@ import {
 } from "@gajae-code/coding-agent/tools/fetch";
 import * as scrapers from "@gajae-code/coding-agent/web/scrapers/types";
 import { Snowflake } from "@gajae-code/utils";
+import * as urlGuard from "../../src/web/insane/url-guard";
 
 describe("read-URL cache bound", () => {
 	let testDir: string;
@@ -20,6 +21,12 @@ describe("read-URL cache bound", () => {
 		testDir = path.join(os.tmpdir(), `fetch-url-cache-bound-${Snowflake.next()}`);
 		await fs.mkdir(testDir, { recursive: true });
 		readUrlCacheTestHooks.reset();
+		// The fixture domain is not resolved here; keep DNS off the ownership paths
+		// under test while http loading remains real or explicitly spied.
+		vi.spyOn(urlGuard, "validatePublicHttpUrl").mockImplementation(async rawUrl => {
+			const url = new URL(rawUrl);
+			return { ok: true, url, addresses: ["93.184.216.34"] };
+		});
 	});
 
 	afterEach(async () => {

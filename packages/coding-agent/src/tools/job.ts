@@ -167,11 +167,6 @@ export class JobTool implements AgentTool<typeof jobSchema, JobToolDetails> {
 		const admitted = new Map(cancelJobs.map(job => [job.id, job.generation]));
 		for (const id of cancelIds) {
 			const existing = manager.getJob(id);
-			// Cancelling an earlier job can synchronously register another one.
-			if (existing && existing.generation !== admitted.get(id)) {
-				cancelOutcomes.push({ id, status: "not_found", message: `Background job not found: ${id}` });
-				continue;
-			}
 			if (!existing || (ownerId && existing.ownerId !== ownerId)) {
 				const tombstone = manager.purgeMonitorTombstone(id, ownerFilter);
 				cancelOutcomes.push(
@@ -183,6 +178,12 @@ export class JobTool implements AgentTool<typeof jobSchema, JobToolDetails> {
 							}
 						: { id, status: "not_found", message: `Background job not found: ${id}` },
 				);
+				continue;
+			}
+			// Cancelling an earlier job can synchronously register another one. Only
+			// cancel the exact generation admitted at entry, never a successor.
+			if (existing.generation !== admitted.get(id)) {
+				cancelOutcomes.push({ id, status: "not_found", message: `Background job not found: ${id}` });
 				continue;
 			}
 			if (existing.status !== "running") {

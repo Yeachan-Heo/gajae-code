@@ -29,6 +29,7 @@ import * as spotlightConfig from "../src/spotlight/config";
 import { BUILTIN_TOOL_DESCRIPTORS, LazyAgentTool, type ToolSession } from "../src/tools";
 import { BashTool } from "../src/tools/bash";
 import * as bashUrls from "../src/tools/bash-skill-urls";
+import * as urlGuard from "../src/web/insane/url-guard";
 import * as scrapers from "../src/web/scrapers/types";
 import { createSessionStorage } from "./fixtures/host-session-storage-module";
 import { withFixtureBrokerEnvironment } from "./helpers/fixture-broker-cleanup";
@@ -1796,6 +1797,13 @@ describe("SDK output artifact allocation", () => {
 			expect(await session.switchSession(file)).toBe(true);
 			await enableColdRetirement(session);
 			const generation = original.getSessionIdentityGeneration();
+			// Keep the ownership regression hermetic: real DNS is irrelevant here and
+			// must not decide whether the delayed URL request starts.
+			vi.spyOn(urlGuard, "validatePublicHttpUrl").mockImplementation(async rawUrl => {
+				const url = new URL(rawUrl);
+				expect(url.hostname).toBe("example.com");
+				return { ok: true, url, addresses: ["93.184.216.34"] };
+			});
 			vi.spyOn(scrapers, "loadPage").mockImplementationOnce(async url => {
 				started.resolve();
 				await release.promise;
