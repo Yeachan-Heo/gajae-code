@@ -753,7 +753,7 @@ export declare function __piNativesTwoPassPruneV1(): void
  * `packages/natives/native/index.js` (which derives the name from
  * `package.json#version`).
  */
-export declare function __piNativesV0_24_1(): void
+export declare function __piNativesV0_24_3(): void
 
 /**
  * Apply conservative pre-execution rewrites to a bash command.
@@ -2494,7 +2494,7 @@ export declare function nativeBuildInfo(): BuildInfo
 
 /** Result of resolving an existing directory to its stable platform identity. */
 export type NativeCanonicalDirectoryIdentity =
-	| { ok: true; platform: "posix" | "win32"; canonicalPath: string; code?: never }
+	| { ok: true; platform: "posix" | "win32"; canonicalPath: string; dev: string; ino: string; fileId?: string; fileSystem?: string; code?: never }
 	| {
 			ok: false;
 			platform?: never;
@@ -2528,6 +2528,11 @@ export interface NativeDirectoryTreeEntry {
   relativePath: string
   kind: string
   dev: string
+  /**
+   * Original device identifier used for existing quarantine names after a
+   * verified serial rebind.
+   */
+  quarantineDev?: string
   ino: string
   nlink: string
   size: string
@@ -3231,6 +3236,9 @@ export declare function readOwnerOnlyFile(path: string, maxBytes: number): Nativ
  */
 export declare function reassertRawTty(fd: number): boolean
 
+/** Replay only private retirements bound to the current transcript directory. */
+export declare function recoverTranscriptRetirements(parent: string, journal: string): NativeExactUnlinkResult
+
 export interface RecoveryFsIdentity {
   dev: string
   ino: string
@@ -3414,6 +3422,9 @@ export declare function retainBrokerPublication(agentDir: string): NativeRetaine
 export interface RetireIfUnclaimedResult {
   status: 'retired' | 'already_terminal' | 'claimed' | 'stale'
 }
+
+/** Retire one staged transcript under a durable profile-local intent. */
+export declare function retireTranscript(path: string, identity: NativeExactFileIdentity, journal: string): NativeExactUnlinkResult
 
 /** A raw v3 SDK frame paired with its actual WebSocket connection id. */
 export interface SdkFrameEvent {

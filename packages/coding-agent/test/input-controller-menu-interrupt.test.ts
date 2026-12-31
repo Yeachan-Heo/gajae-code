@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, type Mock, test, vi } from "bun:test";
 import { Effort, getBundledModel } from "@gajae-code/ai";
 import { KeybindingsManager } from "@gajae-code/coding-agent/config/keybindings";
 import type { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
@@ -11,7 +11,20 @@ import { InputController } from "@gajae-code/coding-agent/modes/controllers/inpu
 import { SelectorController } from "@gajae-code/coding-agent/modes/controllers/selector-controller";
 import { initTheme } from "@gajae-code/coding-agent/modes/theme/theme";
 import type { InteractiveModeContext } from "@gajae-code/coding-agent/modes/types";
-import { type Component, Container, type KeyId, matchesKey, setKeybindings, TUI } from "@gajae-code/tui";
+import { UiHelpers } from "@gajae-code/coding-agent/modes/utils/ui-helpers";
+import {
+	type AutocompleteProvider,
+	CombinedAutocompleteProvider,
+	type Component,
+	Container,
+	type KeyId,
+	matchesKey,
+	setKeybindings,
+	setKittyProtocolActive,
+	Text,
+	TUI,
+} from "@gajae-code/tui";
+import { TempDir } from "@gajae-code/utils";
 import { defaultEditorTheme } from "../../tui/test/test-themes";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal";
 import { ThemeSelectorComponent } from "../src/modes/components/theme-selector";
@@ -34,9 +47,64 @@ afterEach(() => {
 	vi.restoreAllMocks();
 });
 
-function createHarness(interrupt: KeyId | KeyId[] = "escape", clear: KeyId | KeyId[] = "ctrl+c") {
+type Harness = {
+	terminal: VirtualTerminal;
+	ui: TUI;
+	editor: CustomEditor;
+	ctx: InteractiveModeContext;
+	session: {
+		isCompacting: boolean;
+		isGeneratingHandoff: boolean;
+		isRetrying: boolean;
+		isStreaming: boolean;
+		isBashRunning: boolean;
+		isEvalRunning: boolean;
+		drainableQueuedMessageCount: number;
+		hasQueuedSteering: boolean;
+		clearQueue: Mock<() => { steering: unknown[]; followUp: unknown[] }>;
+		abortCompaction: Mock<() => void>;
+		abortHandoff: Mock<() => void>;
+		retryNow: Mock<() => void>;
+		abortRetry: Mock<() => void>;
+		abort: Mock<() => Promise<void>>;
+		abortBash: Mock<() => void>;
+		abortEval: Mock<() => void>;
+		modelRegistry: { authStorage: { set: () => Promise<void> } };
+	};
+	input: InputController;
+	events: EventController;
+	selectors: SelectorController;
+	clock: { now: () => number; advance: (ms: number) => void };
+	spies: {
+		abortCompaction: Mock<() => void>;
+		abortHandoff: Mock<() => void>;
+		retryNow: Mock<() => void>;
+		abortRetry: Mock<() => void>;
+		abort: Mock<() => Promise<void>>;
+		abortBash: Mock<() => void>;
+		abortEval: Mock<() => void>;
+		handleBtwEscape: Mock<() => boolean>;
+		hasActiveBtw: Mock<() => boolean>;
+	};
+	close: () => void;
+};
+
+type HarnessOptions = {
+	scrollHistory?: (offset: number) => Promise<number | "unsent" | undefined>;
+	beforeStart?: (parts: { ui: TUI; editor: CustomEditor; editorContainer: Container }) => void;
+};
+
+function createHarness(
+	interrupt: KeyId | KeyId[] = "escape",
+	clear: KeyId | KeyId[] = "ctrl+c",
+	options: HarnessOptions = {},
+): Harness {
 	const terminal = new VirtualTerminal(100, 40);
-	const ui = new TUI(terminal);
+	const ui = new TUI(
+		terminal,
+		undefined,
+		options.scrollHistory ? { scrollHistory: options.scrollHistory } : undefined,
+	);
 	const keybindings = KeybindingsManager.inMemory({ "app.interrupt": interrupt, "app.clear": clear });
 	setKeybindings(keybindings);
 	const editor = new CustomEditor(defaultEditorTheme);
@@ -45,7 +113,7 @@ function createHarness(interrupt: KeyId | KeyId[] = "escape", clear: KeyId | Key
 	const abortCompaction = vi.fn();
 	const abortHandoff = vi.fn();
 	const retryNow = vi.fn();
-	const abortRetry = vi.fn();
+	const abortRetry = vi.fn(() => true);
 	const abort = vi.fn(async () => {});
 	const abortBash = vi.fn();
 	const abortEval = vi.fn();
@@ -114,10 +182,18 @@ function createHarness(interrupt: KeyId | KeyId[] = "escape", clear: KeyId | Key
 		ui: context.ui,
 		getRestoreComposer: () => context.restoreComposer,
 	});
-	const input = new InputController(ctx);
+	let clockNow = 1_000_000;
+	const clock = {
+		now: () => clockNow,
+		advance: (ms: number) => {
+			clockNow += ms;
+		},
+	};
+	const input = new InputController(ctx, { now: clock.now });
 	input.setupKeyHandlers();
 	const events = new EventController(ctx);
 	const selectors = new SelectorController(ctx);
+	options.beforeStart?.({ ui, editor, editorContainer });
 	ui.addChild(editorContainer);
 	ui.setFocus(editor);
 	ui.start();
@@ -130,6 +206,7 @@ function createHarness(interrupt: KeyId | KeyId[] = "escape", clear: KeyId | Key
 		input,
 		events,
 		selectors,
+		clock,
 		spies: {
 			abortCompaction,
 			abortHandoff,
@@ -149,20 +226,20 @@ function createHarness(interrupt: KeyId | KeyId[] = "escape", clear: KeyId | Key
 	};
 }
 
-function expectNoInterrupt(h: ReturnType<typeof createHarness>) {
+function expectNoInterrupt(h: Harness) {
 	expect(h.session.clearQueue).not.toHaveBeenCalled();
 	expect(h.spies.abort).not.toHaveBeenCalled();
 	expect(h.spies.abortCompaction).not.toHaveBeenCalled();
 }
 
-function expectUserInterrupt(h: ReturnType<typeof createHarness>) {
+function expectUserInterrupt(h: Harness) {
 	expect(h.spies.abort).toHaveBeenCalledTimes(1);
 	expect(h.spies.abort).toHaveBeenCalledWith(expect.objectContaining({ cause: "user_interrupt" }));
 	expect(h.spies.abortCompaction).not.toHaveBeenCalled();
 	expect(h.spies.abortHandoff).not.toHaveBeenCalled();
 }
 
-function expectCompactionInterrupt(h: ReturnType<typeof createHarness>) {
+function expectCompactionInterrupt(h: Harness) {
 	expectUserInterrupt(h);
 	expect(h.session.clearQueue).toHaveBeenCalledTimes(1);
 }
@@ -326,6 +403,139 @@ describe("autocomplete owns Escape before background work", () => {
 	}
 });
 
+describe("Ctrl+C clears autocomplete drafts while work runs", () => {
+	function installComposerClear(h: Harness) {
+		h.ctx.clearEditor = () => {
+			h.editor.setText("");
+			h.ctx.pendingImages = [];
+		};
+		h.ctx.lastSigintTime = 0;
+	}
+
+	async function waitForAutocomplete(editor: CustomEditor, visible = true): Promise<void> {
+		for (let attempt = 0; attempt < 100 && editor.isShowingAutocomplete() !== visible; attempt++) {
+			await Bun.sleep(10);
+		}
+		expect(editor.isShowingAutocomplete()).toBe(visible);
+	}
+
+	test("clears a slash-command completion draft, closes the popup, then aborts on the next Ctrl+C", async () => {
+		const h = createHarness();
+		try {
+			installComposerClear(h);
+			h.session.isStreaming = true;
+			h.editor.setAutocompleteProvider(
+				new CombinedAutocompleteProvider([{ name: "model", description: "Switch model" }], process.cwd()),
+			);
+			h.terminal.sendInput("/mod");
+			await waitForAutocomplete(h.editor);
+			expect(h.editor.getText()).toBe("/mod");
+
+			h.terminal.sendInput("\x03");
+			expect(h.editor.getText()).toBe("");
+			expect(h.editor.isShowingAutocomplete()).toBe(false);
+			expect(h.spies.abort).not.toHaveBeenCalled();
+
+			h.clock.advance(750);
+			h.terminal.sendInput("\x03");
+			expect(h.spies.abort).toHaveBeenCalledTimes(1);
+		} finally {
+			h.close();
+		}
+	});
+
+	test("clears an @ file completion draft, closes the popup, then aborts on the next Ctrl+C", async () => {
+		const temp = TempDir.createSync("@gjc-at-autocomplete-");
+		const h = createHarness();
+		try {
+			await Bun.write(temp.join("sample.txt"), "sample\n");
+			installComposerClear(h);
+			h.session.isStreaming = true;
+			h.editor.setAutocompleteProvider(new CombinedAutocompleteProvider([], temp.path()));
+			h.terminal.sendInput("@sam");
+			await waitForAutocomplete(h.editor);
+			expect(h.editor.getText()).toBe("@sam");
+
+			h.terminal.sendInput("\x03");
+			expect(h.editor.getText()).toBe("");
+			expect(h.editor.isShowingAutocomplete()).toBe(false);
+			expect(h.spies.abort).not.toHaveBeenCalled();
+
+			h.clock.advance(750);
+			h.terminal.sendInput("\x03");
+			expect(h.spies.abort).toHaveBeenCalledTimes(1);
+		} finally {
+			h.close();
+			temp.removeSync();
+		}
+	});
+
+	for (const kind of ["slash", "file"] as const) {
+		test(`discards a delayed ${kind} completion result that resolves after Ctrl+C clear`, async () => {
+			const temp = TempDir.createSync("@gjc-delayed-autocomplete-");
+			const h = createHarness();
+			const secondStarted = Promise.withResolvers<void>();
+			const releaseSecond = Promise.withResolvers<void>();
+			try {
+				await Bun.write(temp.join("sample.txt"), "sample\n");
+				installComposerClear(h);
+				h.session.isStreaming = true;
+				const base =
+					kind === "slash"
+						? new CombinedAutocompleteProvider([{ name: "model", description: "Switch model" }], process.cwd())
+						: new CombinedAutocompleteProvider([], temp.path());
+				let calls = 0;
+				let applyCalls = 0;
+				const provider: AutocompleteProvider = {
+					async getSuggestions(lines, cursorLine, cursorCol) {
+						calls++;
+						if (calls === 2) {
+							secondStarted.resolve();
+							await releaseSecond.promise;
+						}
+						return base.getSuggestions(lines, cursorLine, cursorCol);
+					},
+					applyCompletion(lines, cursorLine, cursorCol, item, prefix) {
+						applyCalls++;
+						return base.applyCompletion(lines, cursorLine, cursorCol, item, prefix);
+					},
+				};
+				h.editor.setAutocompleteProvider(provider);
+
+				const trigger = kind === "slash" ? "/" : "@";
+				const suffix = kind === "slash" ? "mod" : "sam";
+				const draft = `${trigger}${suffix}`;
+				h.terminal.sendInput(trigger);
+				await waitForAutocomplete(h.editor);
+				h.terminal.sendInput(suffix);
+				await secondStarted.promise;
+				expect(h.editor.isShowingAutocomplete()).toBe(true);
+				expect(h.editor.getText()).toBe(draft);
+
+				h.terminal.sendInput("\x03");
+				expect(h.editor.getText()).toBe("");
+				expect(h.editor.isShowingAutocomplete()).toBe(false);
+				expect(h.spies.abort).not.toHaveBeenCalled();
+
+				releaseSecond.resolve();
+				await Bun.sleep(20);
+				expect(calls).toBe(2);
+				expect(applyCalls).toBe(0);
+				expect(h.editor.getText()).toBe("");
+				expect(h.editor.isShowingAutocomplete()).toBe(false);
+
+				h.clock.advance(750);
+				h.terminal.sendInput("\x03");
+				expect(h.spies.abort).toHaveBeenCalledTimes(1);
+			} finally {
+				releaseSecond.resolve();
+				h.close();
+				temp.removeSync();
+			}
+		});
+	}
+});
+
 describe("focused menus own interrupt before background work", () => {
 	for (const overlay of [false, true]) {
 		for (const state of maintenanceCases) {
@@ -347,8 +557,7 @@ describe("focused menus own interrupt before background work", () => {
 					h.terminal.sendInput("\x1b");
 					if (state === "manual handoff") expect(h.spies.abortHandoff).toHaveBeenCalledTimes(1);
 					else if (state === "retry") {
-						expect(h.spies.retryNow).toHaveBeenCalledTimes(1);
-						h.terminal.sendInput("\x1b");
+						expect(h.spies.retryNow).not.toHaveBeenCalled();
 						expect(h.spies.abortRetry).toHaveBeenCalledTimes(1);
 					} else expectCompactionInterrupt(h);
 				} finally {
@@ -396,7 +605,7 @@ describe("focused menus own interrupt before background work", () => {
 		}
 	});
 
-	test("retry event does not skip backoff or prime cancellation behind a menu", async () => {
+	test("a menu consumes Esc before the next Esc cancels retry backoff", async () => {
 		const h = createHarness();
 		try {
 			await h.events.handleEvent({
@@ -410,9 +619,7 @@ describe("focused menus own interrupt before background work", () => {
 			h.terminal.sendInput("\x1b");
 			expect(m.cancel).toHaveBeenCalledTimes(1);
 			expect(h.spies.retryNow).not.toHaveBeenCalled();
-			expect(h.ctx.retryEscapePrimed).toBe(false);
-			h.terminal.sendInput("\x1b");
-			expect(h.spies.retryNow).toHaveBeenCalledTimes(1);
+			expect(h.spies.abortRetry).not.toHaveBeenCalled();
 			h.terminal.sendInput("\x1b");
 			expect(h.spies.abortRetry).toHaveBeenCalledTimes(1);
 		} finally {
@@ -528,23 +735,78 @@ describe("focused menus own interrupt before background work", () => {
 		}
 	});
 
-	test("a menu does not clear or consume an already-primed retry gesture", () => {
-		const h = createHarness();
+	test("a remapped interrupt cancels a repeated retry without starting another attempt", async () => {
+		const h = createHarness("ctrl+x");
 		try {
-			h.session.isRetrying = true;
-			h.terminal.sendInput("\x1b");
-			expect(h.spies.retryNow).toHaveBeenCalledTimes(1);
-			const m = mountMenu(h, true);
-			h.terminal.sendInput("\x1b");
-			expect(m.cancel).toHaveBeenCalledTimes(1);
-			expect(h.ctx.retryEscapePrimed).toBe(true);
-			expect(h.spies.abortRetry).not.toHaveBeenCalled();
-			h.terminal.sendInput("\x1b");
+			const originalEscape = h.editor.onEscape;
+			for (const attempt of [2, 3]) {
+				await h.events.handleEvent({
+					type: "auto_retry_start",
+					attempt,
+					maxAttempts: 3,
+					delayMs: 0,
+					errorMessage: "transient error",
+				});
+			}
+			expect(h.editor.onEscape).toBe(originalEscape);
+			const status = h.ctx.statusContainer.render(120).join(" ");
+			expect(status).toContain(` (${h.ctx.keybindings.getDisplayString("app.interrupt")} to cancel)`);
+			expect(status).not.toContain("next in 0s");
+			expect(h.ctx.retryCountdownTimer).toBeUndefined();
+			h.terminal.sendInput("\x18");
 			expect(h.spies.abortRetry).toHaveBeenCalledTimes(1);
+			expect(h.spies.retryNow).not.toHaveBeenCalled();
 		} finally {
 			h.close();
 		}
 	});
+
+	for (const live of [false, true]) {
+		test(`a remapped interrupt cancels a ${live ? "live" : "backoff"} retry while the command palette is focused`, async () => {
+			const h = createHarness("ctrl+x");
+			try {
+				if (live) {
+					h.session.isRetrying = true;
+					h.session.isStreaming = true;
+				} else {
+					await h.events.handleEvent({
+						type: "auto_retry_start",
+						attempt: 1,
+						maxAttempts: 3,
+						delayMs: 10_000,
+						errorMessage: "rate limit",
+					});
+					const status = h.ctx.statusContainer.render(120).join(" ");
+					expect(status).toContain(` (${h.ctx.keybindings.getDisplayString("app.interrupt")} to cancel)`);
+				}
+				const paletteCancelled = vi.fn();
+				h.selectors.showSelector(done => {
+					const palette = new CommandPaletteComponent(
+						[],
+						() => {},
+						() => {
+							paletteCancelled();
+							done();
+						},
+					);
+					return { component: palette, focus: palette };
+				});
+				h.terminal.sendInput("\x18");
+				if (live) {
+					expect(h.spies.abort).toHaveBeenCalledTimes(1);
+					expect(h.spies.abort).toHaveBeenCalledWith(
+						expect.objectContaining({ cause: "user_interrupt", preserveProcesses: true }),
+					);
+				} else {
+					expect(h.spies.abortRetry).toHaveBeenCalledTimes(1);
+				}
+				expect(h.spies.retryNow).not.toHaveBeenCalled();
+				expect(paletteCancelled).not.toHaveBeenCalled();
+			} finally {
+				h.close();
+			}
+		});
+	}
 
 	test("Ctrl+C retains global abort semantics while a menu is focused", () => {
 		const h = createHarness();
@@ -862,4 +1124,223 @@ describe("focused menus own interrupt before background work", () => {
 			}
 		});
 	}
+});
+
+describe("Legacy Ctrl+C repeat handling through the TUI", () => {
+	test("swallows legacy repeats after a draft clear and aborts after the onset window", () => {
+		const h = createHarness();
+		try {
+			h.ctx.clearEditor = () => {
+				h.editor.setText("");
+				h.ctx.pendingImages = [];
+			};
+			h.ctx.lastSigintTime = 0;
+			const shutdown = vi.fn(() => Promise.resolve());
+			h.ctx.shutdown = shutdown;
+			h.session.isStreaming = true;
+			h.editor.setText("draft message");
+
+			h.terminal.sendInput("\x03");
+			expect(h.editor.getText()).toBe("");
+			expect(h.spies.abort).not.toHaveBeenCalled();
+
+			h.clock.advance(40);
+			h.terminal.sendInput("\x03");
+			h.clock.advance(40);
+			h.terminal.sendInput("\x03");
+			expect(h.spies.abort).not.toHaveBeenCalled();
+			expect(shutdown).not.toHaveBeenCalled();
+
+			h.clock.advance(750);
+			h.terminal.sendInput("\x03");
+			expect(h.spies.abort).toHaveBeenCalledTimes(1);
+		} finally {
+			h.close();
+		}
+	});
+
+	test("ends the legacy hold when an unbound character is typed", () => {
+		const h = createHarness();
+		try {
+			const clearEditor = vi.fn(() => {
+				h.editor.setText("");
+				h.ctx.pendingImages = [];
+			});
+			h.ctx.clearEditor = clearEditor;
+			h.ctx.lastSigintTime = 0;
+			const shutdown = vi.fn(() => Promise.resolve());
+			h.ctx.shutdown = shutdown;
+			h.session.isStreaming = true;
+			h.editor.setText("draft message");
+
+			h.terminal.sendInput("\x03");
+			expect(h.editor.getText()).toBe("");
+			expect(clearEditor).toHaveBeenCalledTimes(1);
+			expect(h.spies.abort).not.toHaveBeenCalled();
+
+			h.terminal.sendInput("x");
+			expect(h.editor.getText()).toBe("x");
+			h.clock.advance(20);
+			h.terminal.sendInput("\x03");
+			expect(h.editor.getText()).toBe("");
+			expect(clearEditor).toHaveBeenCalledTimes(2);
+			expect(h.spies.abort).not.toHaveBeenCalled();
+			expect(shutdown).not.toHaveBeenCalled();
+
+			h.clock.advance(750);
+			h.terminal.sendInput("\x03");
+			expect(h.spies.abort).toHaveBeenCalledTimes(1);
+		} finally {
+			h.close();
+		}
+	});
+
+	test("disarms the legacy hold when typing is queued behind host-history paging", async () => {
+		const page = Promise.withResolvers<number | undefined>();
+		let hostCalls = 0;
+		const h = createHarness("escape", "ctrl+c", {
+			scrollHistory: async offset => {
+				if (hostCalls++ === 0) return page.promise;
+				return offset;
+			},
+			beforeStart: ({ ui, editorContainer }) => {
+				const body = new Container();
+				body.addChild(new Text(Array.from({ length: 80 }, (_, index) => `row ${index}`).join("\n"), 0, 0));
+				ui.addChild(body);
+				ui.setBottomPinnedComponent(editorContainer);
+				ui.setViewportAnchorComponent(body);
+				ui.setViewportOutputSource({ identity: "chat", revision: 1n });
+			},
+		});
+		try {
+			h.ctx.clearEditor = () => new UiHelpers(h.ctx).clearEditor();
+			h.ctx.lastSigintTime = 0;
+			h.ctx.shutdown = vi.fn(() => Promise.resolve());
+			h.session.isStreaming = true;
+			h.editor.setText("draft message");
+			h.ui.requestRender(true);
+			await h.terminal.waitForRender();
+			expect(h.ui.scrollViewportPages(-1)).toBe(true);
+
+			h.terminal.sendInput("\x03");
+			expect(h.editor.getText()).toBe("");
+			expect(h.spies.abort).not.toHaveBeenCalled();
+
+			h.terminal.sendInput("x");
+			expect(h.editor.getText()).toBe("");
+
+			h.clock.advance(20);
+			h.terminal.sendInput("\x03");
+			expect(h.spies.abort).toHaveBeenCalledTimes(1);
+			expect(h.spies.abort).toHaveBeenCalledWith(expect.objectContaining({ cause: "user_interrupt" }));
+		} finally {
+			page.resolve(0);
+			await Bun.sleep(0);
+			h.close();
+		}
+	});
+
+	test("active-work Ctrl+C clear discards large-paste backing so yank and submit do not expand stale payload", () => {
+		const h = createHarness();
+		try {
+			h.ctx.clearEditor = () => new UiHelpers(h.ctx).clearEditor();
+			h.ctx.lastSigintTime = 0;
+			h.ctx.shutdown = vi.fn(() => Promise.resolve());
+			h.session.isStreaming = true;
+			const payload = Array.from({ length: 12 }, (_, index) => `payload line ${index + 1}`).join("\n");
+			h.editor.setText("prefix ");
+			h.editor.handleInput(`\x1b[200~${payload}\x1b[201~`);
+			const marker = h.editor.getText().match(/\[paste #\d+ \+\d+ lines\]/)?.[0];
+			if (!marker) throw new Error("expected collapsed paste marker");
+			expect(h.editor.getExpandedText()).toContain("payload line 1");
+
+			// Kill the marker into the kill ring, leaving the prefix as the draft.
+			h.editor.handleInput("\x01");
+			for (let index = 0; index < "prefix ".length; index++) h.editor.handleInput("\x1b[C");
+			h.editor.handleInput("\x0b");
+			expect(h.editor.getText()).toBe("prefix ");
+
+			// Active-work Ctrl+C clears the draft and must discard paste backing + ids.
+			h.terminal.sendInput("\x03");
+			expect(h.editor.getText()).toBe("");
+			expect(h.editor.getExpandedText()).toBe("");
+			expect(h.spies.abort).not.toHaveBeenCalled();
+
+			h.terminal.sendInput("\x19");
+			expect(h.editor.getText()).toContain(marker);
+			expect(h.editor.getExpandedText()).not.toContain("payload line 1");
+
+			let submitted: string | undefined;
+			h.editor.onSubmit = text => {
+				submitted = text;
+			};
+			h.terminal.sendInput("\r");
+			expect(submitted).toContain(marker);
+			expect(submitted).not.toContain("payload line 1");
+		} finally {
+			h.close();
+		}
+	});
+});
+
+describe("Kitty Ctrl+C draft clearing through the TUI", () => {
+	test("clears a focused draft once and repeat/release never abort running work", () => {
+		setKittyProtocolActive(true);
+		const h = createHarness();
+		try {
+			h.ctx.clearEditor = () => {
+				h.editor.setText("");
+				h.ctx.pendingImages = [];
+			};
+			h.ctx.lastSigintTime = 0;
+			h.session.isStreaming = true;
+			h.editor.setText("draft message");
+
+			h.terminal.sendInput("\x1b[99;5u");
+			expect(h.editor.getText()).toBe("");
+			expect(h.spies.abort).not.toHaveBeenCalled();
+
+			h.terminal.sendInput("\x1b[99;5:2u");
+			h.terminal.sendInput("\x1b[99;5:3u");
+			expect(h.spies.abort).not.toHaveBeenCalled();
+
+			h.terminal.sendInput("\x1b[99;5u");
+			expect(h.spies.abort).toHaveBeenCalledTimes(1);
+			expect(h.spies.abort).toHaveBeenCalledWith(expect.objectContaining({ cause: "user_interrupt" }));
+		} finally {
+			setKittyProtocolActive(false);
+			h.close();
+		}
+	});
+
+	test("swallows idle Kitty repeat so a single press clear does not exit via double-press", async () => {
+		setKittyProtocolActive(true);
+		const h = createHarness();
+		try {
+			const clearEditor = vi.fn(() => {
+				h.editor.setText("");
+				h.ctx.pendingImages = [];
+			});
+			h.ctx.clearEditor = clearEditor;
+			const shutdown = vi.fn(() => Promise.resolve());
+			h.ctx.shutdown = shutdown;
+			h.ctx.lastSigintTime = 0;
+			h.editor.setText("draft message");
+
+			h.terminal.sendInput("\x1b[99;5u");
+			await Bun.sleep(0);
+			expect(h.editor.getText()).toBe("");
+			expect(clearEditor).toHaveBeenCalledTimes(1);
+			expect(shutdown).not.toHaveBeenCalled();
+
+			h.terminal.sendInput("\x1b[99;5:2u");
+			h.terminal.sendInput("\x1b[99;5:3u");
+			await Bun.sleep(0);
+			expect(clearEditor).toHaveBeenCalledTimes(1);
+			expect(shutdown).not.toHaveBeenCalled();
+		} finally {
+			setKittyProtocolActive(false);
+			h.close();
+		}
+	});
 });

@@ -2,9 +2,11 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { Image } from "@gajae-code/tui/components/image";
 import {
 	type CellDimensions,
+	encodeKittyPlacement,
 	encodeKittyPlacementDelete,
 	encodeKittyTransmission,
 	encodeKittyTransmit,
+	extractKittyPlacementRecords,
 	extractKittyPlacementReferences,
 	getCellDimensions,
 	ImageProtocol,
@@ -529,6 +531,27 @@ describe("kitty transmit/placement split (dedup on repaint)", () => {
 		expect(model.images.size).toBe(1);
 		expect(model.placements.size).toBe(2);
 		expect(transmitted).toHaveLength(1);
+	});
+
+	it("encodes cropped Kitty source geometry without changing extracted placement references", () => {
+		const sequence = encodeKittyPlacement({
+			imageId: 7,
+			placementId: 8,
+			columns: 4,
+			rows: 2,
+			source: { x: 0, y: 25, width: 100, height: 75 },
+		});
+
+		expect(sequence).toBe("\x1b_Ga=p,i=7,p=8,c=4,r=2,x=0,y=25,w=100,h=75,C=1,q=2\x1b\\");
+		expect(extractKittyPlacementRecords(sequence)).toEqual([
+			{
+				imageId: 7,
+				placementId: 8,
+				rows: 2,
+				geometry: { columns: 4, sourceWidthPx: 100, sourceHeightPx: 75 },
+			},
+		]);
+		expect(extractKittyPlacementReferences(sequence)).toEqual([{ imageId: 7, placementId: 8, rows: 2 }]);
 	});
 
 	it("extracts multiple bounded placement commands from one line", () => {

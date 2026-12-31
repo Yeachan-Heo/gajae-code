@@ -1,5 +1,10 @@
 import { describe, expect, it } from "bun:test";
+import * as path from "node:path";
+import { getAgentDir } from "@gajae-code/utils";
+import { getExtraHelpText } from "../src/cli/fast-help";
+import { getPublicCommand } from "../src/cli/public-command-registry";
 import { commands, routeRootArgv } from "../src/cli-main";
+import { resolveAttachAgentDir } from "../src/commands/attach";
 
 describe("CLI command registry", () => {
 	it("registers the model preset registry control command", async () => {
@@ -97,5 +102,27 @@ describe("CLI command registry", () => {
 		const cmd = (await entry?.load()) as { description?: string } | undefined;
 		expect(cmd).toBeDefined();
 		expect(cmd?.description ?? "").toMatch(/auth-gateway/i);
+	});
+
+	it("registers `attach` for a running child and advertises it in fast help", async () => {
+		const entry = commands.find(c => c.name === "attach");
+		expect(entry).toBeDefined();
+		expect(routeRootArgv(["attach", "ses_abc123"])).toEqual(["attach", "ses_abc123"]);
+		const cmd = (await entry?.load()) as
+			| { description?: string; flags?: Record<string, unknown>; prototype?: { run?: unknown } }
+			| undefined;
+		expect(cmd?.description ?? "").toMatch(/attach to a running gjc child session/i);
+		expect(cmd?.flags?.["agent-dir"]).toBeDefined();
+		expect(getPublicCommand(["attach"])?.flags["agent-dir"]).toBeDefined();
+		expect(typeof cmd?.prototype?.run).toBe("function");
+		expect(getExtraHelpText()).toContain("attach <sessionId>");
+	});
+
+	it("resolves attach --agent-dir to the parent-scoped broker directory", () => {
+		expect(resolveAttachAgentDir("/tmp/custom agent dir")).toBe(path.resolve("/tmp/custom agent dir"));
+		expect(resolveAttachAgentDir("/tmp/custom agent dir ")).toBe(path.resolve("/tmp/custom agent dir "));
+		expect(resolveAttachAgentDir(" ")).toBe(path.resolve(" "));
+		expect(resolveAttachAgentDir("")).toBe(getAgentDir());
+		expect(resolveAttachAgentDir(undefined)).toBe(getAgentDir());
 	});
 });

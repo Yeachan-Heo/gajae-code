@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { loadNative, validateLoadedBindings } from "../native/loader-state.js";
 
 describe("native runtime installation", () => {
-	it("installs the runtime once immediately after addon loading and before validation", () => {
+	it("installs the runtime once after the candidate passes validation", () => {
 		const events: string[] = [];
 		const bindings = loadNative({
 			context: {
@@ -22,7 +22,40 @@ describe("native runtime installation", () => {
 			validateCandidate: () => events.push("validate"),
 		});
 
-		expect(events).toEqual(["dlopen:candidate.node", "runtime", "validate"]);
+		expect(events).toEqual(["dlopen:candidate.node", "validate", "runtime"]);
+		expect(typeof bindings.__gjcInstallTokioRuntime).toBe("function");
+	});
+
+	it("never installs the runtime for a rejected candidate before falling back", () => {
+		const events: string[] = [];
+		const bindings = loadNative({
+			context: {
+				isCompiledBinary: false,
+				platformTag: "win32-x64",
+				packageVersion: "test",
+				candidates: ["stale.node", "current.node"],
+			},
+			extractEmbeddedAddons: () => [],
+			stageNodeModulesAddon: () => [],
+			requireCandidate: candidate => {
+				events.push(`dlopen:${candidate}`);
+				return {
+					__gjcInstallTokioRuntime: () => events.push(`runtime:${candidate}`),
+				};
+			},
+			validateCandidate: (_candidateBindings, candidate) => {
+				events.push(`validate:${candidate}`);
+				if (candidate === "stale.node") throw new Error("stale version sentinel");
+			},
+		});
+
+		expect(events).toEqual([
+			"dlopen:stale.node",
+			"validate:stale.node",
+			"dlopen:current.node",
+			"validate:current.node",
+			"runtime:current.node",
+		]);
 		expect(typeof bindings.__gjcInstallTokioRuntime).toBe("function");
 	});
 
@@ -63,6 +96,8 @@ describe("native runtime installation", () => {
 			},
 			exactUnlinkRetained: () => undefined,
 			windowsPayloadAbsentExpected: () => false,
+			retireTranscript: () => undefined,
+			recoverTranscriptRetirements: () => undefined,
 		};
 		const { exactUnlinkRetained: _exactUnlinkRetained, ...stale } = currentBindings;
 		const { windowsPayloadAbsentExpected: _windowsPayloadAbsentExpected, ...stalePayloadAbsence } = currentBindings;
@@ -81,6 +116,22 @@ describe("native runtime installation", () => {
 				"stale-payload-absence.node",
 			),
 		).toThrow("windowsPayloadAbsentExpected");
+		const { retireTranscript: _retireTranscript, ...staleRetirement } = currentBindings;
+		const { recoverTranscriptRetirements: _recoverTranscriptRetirements, ...staleRecovery } = currentBindings;
+		expect(() =>
+			validateLoadedBindings(
+				{ versionSentinelExport: "__piNativesVCurrent", packageVersion: "current" },
+				staleRetirement,
+				"stale-retire-transcript.node",
+			),
+		).toThrow("retireTranscript");
+		expect(() =>
+			validateLoadedBindings(
+				{ versionSentinelExport: "__piNativesVCurrent", packageVersion: "current" },
+				staleRecovery,
+				"stale-recover-transcript.node",
+			),
+		).toThrow("recoverTranscriptRetirements");
 		expect(() =>
 			validateLoadedBindings(
 				{ versionSentinelExport: "__piNativesVCurrent", packageVersion: "current" },

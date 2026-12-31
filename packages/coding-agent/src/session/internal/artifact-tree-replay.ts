@@ -7,7 +7,7 @@ function artifactTreeQuarantineName(entry: ManagedArtifactTreeEntry): string {
 	const material = Buffer.concat([
 		Buffer.from(entry.relativePath),
 		Buffer.from([0]),
-		Buffer.from(entry.dev),
+		Buffer.from(entry.quarantineDev ?? entry.dev),
 		Buffer.from([0]),
 		Buffer.from(entry.ino),
 	]);

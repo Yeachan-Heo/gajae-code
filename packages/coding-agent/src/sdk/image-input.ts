@@ -9,11 +9,16 @@ import {
 	type QueuedInputDelivery,
 	type QueuedInputQueuePolicy,
 	type QueuedInputSubmission,
+	type SendUserMessageOptions,
 } from "../session/agent-session";
 import { PromptImageUploadStore, retirePromptImageReservation } from "./host/prompt-image-upload";
 
 export interface SessionImagePromptOptions {
 	expandPromptTemplates?: boolean;
+	/** Explicit local video references; AgentSession prepares them under the same preflight signal. */
+	videoReferences?: PromptOptions["videoReferences"];
+	/** Explicit local audio references; AgentSession prepares them under the same preflight signal. */
+	audioAttachments?: PromptOptions["audioAttachments"];
 	preflightSignal?: AbortSignal;
 	/** Awaited preflight persistence fence, not proof of execution or transcript durability. */
 	onPreflightAcceptCommit?: () => void | Promise<void>;
@@ -24,6 +29,10 @@ export interface SessionImagePromptOptions {
 export interface SessionImageSubmissionOptions {
 	deliverAs: QueuedInputDelivery;
 	queuePolicy?: QueuedInputQueuePolicy;
+	/** Explicit local video references; AgentSession prepares them under the same preflight signal. */
+	videoReferences?: SendUserMessageOptions["videoReferences"];
+	/** Explicit local audio references; AgentSession prepares them under the same preflight signal. */
+	audioAttachments?: SendUserMessageOptions["audioAttachments"];
 	preflightSignal?: AbortSignal;
 	/** Awaited before queue admission; execution still requires the tracked receipt. */
 	onPreflightAcceptCommit?: () => void | Promise<void>;
@@ -45,6 +54,13 @@ const controllers = new WeakMap<AgentSession, BoundSessionImageInput>();
 
 function failure(code: string, message: string): never {
 	throw Object.assign(new Error(message), { code });
+}
+
+function assertMediaOptions(options: { videoReferences?: unknown; audioAttachments?: unknown }): void {
+	if (options.videoReferences !== undefined && !Array.isArray(options.videoReferences))
+		failure("invalid_input", "videoReferences must be an array of local video references.");
+	if (options.audioAttachments !== undefined && !Array.isArray(options.audioAttachments))
+		failure("invalid_input", "audioAttachments must be an array of local audio references.");
 }
 
 function scopeKey(scope: AttemptScopeRef): string {
@@ -216,6 +232,7 @@ class BoundSessionImageInput implements SessionImageInput {
 		options: SessionImagePromptOptions = {},
 	): Promise<void> {
 		if (typeof text !== "string") failure("invalid_input", "Prompt text must be a string.");
+		assertMediaOptions(options);
 		this.#guard();
 		if (this.#session.isStreaming || this.#session.hasPostPromptWork)
 			failure("busy", "Use submitUserMessage for queued image input.");
@@ -251,6 +268,8 @@ class BoundSessionImageInput implements SessionImageInput {
 				failure("busy", "Use submitUserMessage for queued image input.");
 			const promptOptions: PromptOptions = {
 				images: reservation.images,
+				videoReferences: options.videoReferences,
+				audioAttachments: options.audioAttachments,
 				expandPromptTemplates: options.expandPromptTemplates,
 				preflightSignal: options.preflightSignal,
 				// AgentSession invokes the durable commit callback INSTEAD OF the
@@ -301,6 +320,7 @@ class BoundSessionImageInput implements SessionImageInput {
 			(options.queuePolicy !== undefined && !["respect-mode", "sequential"].includes(options.queuePolicy))
 		)
 			failure("invalid_input", "Queued image input requires text and deliverAs: steer or followUp.");
+		assertMediaOptions(options);
 		const reservation = await this.#prepare(rawImages, options.preflightSignal);
 		let executionStarted = false;
 		const terminalHandles = new Map<string, string>();
@@ -318,6 +338,8 @@ class BoundSessionImageInput implements SessionImageInput {
 			const submission = await this.#session.submitUserMessage([{ type: "text", text }, ...reservation.images], {
 				deliverAs: options.deliverAs,
 				queuePolicy: options.queuePolicy,
+				videoReferences: options.videoReferences,
+				audioAttachments: options.audioAttachments,
 				trackSubmission: true,
 				preflightSignal: options.preflightSignal,
 				onPreflightAcceptCommit: async () => {

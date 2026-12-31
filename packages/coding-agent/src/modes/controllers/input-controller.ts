@@ -5,6 +5,9 @@ import type { ClipboardImage } from "@gajae-code/natives";
 import {
 	type AutocompleteProvider,
 	getKeybindings,
+	isKeyRelease,
+	isKeyRepeat,
+	isKittyProtocolActive,
 	type Keybinding,
 	matchesKey,
 	type SlashCommand,
@@ -68,7 +71,12 @@ import {
 import { invalidateSessionTitleGeneration } from "../../utils/session-title-generation";
 import { generateSessionTitle, setSessionTerminalTitle } from "../../utils/title-generator";
 import { ActionRegistry, APP_ACTION_METADATA } from "../action-registry";
-import { CommandPalette, type CommandPaletteAction, type CommandPaletteEntry } from "../components/command-palette";
+import {
+	CommandPalette,
+	type CommandPaletteAction,
+	CommandPaletteComponent,
+	type CommandPaletteEntry,
+} from "../components/command-palette";
 import type { PasteTextContext } from "../components/custom-editor";
 import { QueuePaneComponent } from "../components/queue-pane";
 import { type QueuedMessageMoveDirection, QueuedMessageSelectorComponent } from "../components/queued-message-selector";
@@ -116,6 +124,22 @@ export const BACKGROUND_FOLD_DOUBLE_PRESS_MS = 750;
 
 const DRAFT_CLEAR_DOUBLE_ESCAPE_WINDOW_MS = 800;
 const EMPTY_EDITOR_DOUBLE_ESCAPE_WINDOW_MS = 500;
+/**
+ * Legacy terminals (Windows Terminal and other non-Kitty input paths) have no
+ * key repeat/release metadata: holding a clear key delivers ordinary repeated
+ * key bytes. After a draft-clearing press the first follow-up is a repeat when
+ * it arrives before the OS initial key-repeat delay. 700 ms covers common
+ * default initial delays (macOS ~225 ms, Windows ~250-500 ms, GNOME ~500 ms)
+ * with jitter margin while still expiring before a deliberate second press.
+ */
+const LEGACY_CLEAR_REPEAT_ONSET_WINDOW_MS = 700;
+/**
+ * Once repeats have started, a held key continues at the OS repeat rate
+ * (commonly 30-100 ms). 150 ms covers slow configured rates without turning
+ * a long rolling window into an unbounded hold that could swallow deliberate
+ * presses forever.
+ */
+const LEGACY_CLEAR_REPEAT_CONTINUATION_WINDOW_MS = 150;
 const ITERM_PET_DRAG_PATH_PATTERN = /^\/var\/folders\/[^/]+\/[^/]+\/T\/iTerm2\.[A-Za-z0-9]+\.gajae-pet\.(?:png|gif)$/;
 
 function isItermPetDragPaste(text: string): boolean {
@@ -131,6 +155,7 @@ interface ClipboardReaders {
 interface InputControllerDependencies {
 	loadPastedImageBatch?: typeof loadPastedImageBatch;
 	clipboard?: Partial<ClipboardReaders>;
+	now?: () => number;
 }
 
 function isExpandable(obj: unknown): obj is Expandable {
@@ -167,6 +192,8 @@ export class InputController {
 	readonly actionRegistry: ActionRegistry<void>;
 	readonly #loadPastedImageBatch: typeof loadPastedImageBatch;
 	readonly #clipboard: ClipboardReaders;
+	readonly #now: () => number;
+	#legacyClearRepeat: { key: string; lastTime: number; repeatsStarted: boolean } | undefined;
 	/** Session id with an automatic-title request pending, if any. */
 	#autoTitleInFlightSessionId: string | undefined;
 	#deferredSubmission?: {
@@ -193,6 +220,7 @@ export class InputController {
 			readMacFileUrls: readMacFileUrlsFromClipboard,
 			...dependencies.clipboard,
 		};
+		this.#now = dependencies.now ?? (() => Date.now());
 		this.actionRegistry = new ActionRegistry({
 			context: undefined,
 			showError: actionId => this.ctx.showError(actionId),
@@ -421,6 +449,7 @@ export class InputController {
 	}
 
 	#globalInterruptUnsubscribe: (() => void) | undefined;
+	#queuedInputUnsubscribe: (() => void) | undefined;
 	#oauthCopyUnsubscribe: (() => void) | undefined;
 	#draftClearEscapeText: string | undefined;
 	// A second Enter empties the editor again. Keep its claim even after its hook finishes.
@@ -510,14 +539,6 @@ export class InputController {
 		return Boolean(this.ctx.hookSelector || this.ctx.hookInput || this.ctx.hookEditor);
 	}
 
-	#isRetryBackoffActive(): boolean {
-		return Boolean(
-			this.ctx.retryLoader ||
-				this.ctx.retryEscapeHandler ||
-				(this.ctx.session.isRetrying && !this.ctx.session.isStreaming),
-		);
-	}
-
 	#isSteerConsumePending(): boolean {
 		return this.#steerConsume?.session === this.ctx.session;
 	}
@@ -540,6 +561,77 @@ export class InputController {
 		consume?.unsubscribe();
 	}
 
+	#isRetryBackoffActive(): boolean {
+		return Boolean(this.ctx.retryLoader || (this.ctx.session.isRetrying && !this.ctx.session.isStreaming));
+	}
+
+	#hasActiveWorkForClear(): boolean {
+		if (this.ctx.hasPendingSubmission()) return true;
+		const session = this.ctx.session;
+		return (
+			session.isStreaming ||
+			session.isCompacting ||
+			session.isBashRunning ||
+			session.isEvalRunning ||
+			session.isGeneratingHandoff ||
+			session.drainableQueuedMessageCount > 0 ||
+			(this.ctx.compactionQueuedMessages?.length ?? 0) > 0 ||
+			this.ctx.autoCompactionLoader !== undefined ||
+			this.ctx.autoCompactionEscapeHandler !== undefined ||
+			this.#isRetryBackoffActive()
+		);
+	}
+
+	#shouldClearComposerDraftInsteadOfWork(): boolean {
+		if (this.ctx.isBackgrounded) return false;
+		if (this.ctx.ui.getFocusedComponent?.() !== this.ctx.editor) return false;
+		if (!this.#composerHasDraft() || !this.#hasActiveWorkForClear()) return false;
+		return true;
+	}
+
+	#composerHasDraft(): boolean {
+		return this.ctx.editor.getText().trim().length > 0 || (this.ctx.pendingImages?.length ?? 0) > 0;
+	}
+
+	#clearDraft(): void {
+		this.#revokeComposerClaims();
+		this.ctx.clearEditor();
+	}
+
+	#armLegacyClearRepeat(data: string): void {
+		this.#legacyClearRepeat = undefined;
+		// Kitty input carries press/repeat/release metadata, so a fresh press is
+		// always distinguishable there and keeps immediate second-press abort.
+		if (isKittyProtocolActive()) return;
+		this.#legacyClearRepeat = { key: data, lastTime: this.#now(), repeatsStarted: false };
+	}
+
+	#consumeLegacyClearRepeat(data: string): boolean {
+		const hold = this.#legacyClearRepeat;
+		if (!hold) return false;
+		if (hold.key !== data) {
+			this.#legacyClearRepeat = undefined;
+			return false;
+		}
+		const now = this.#now();
+		const elapsed = now - hold.lastTime;
+		if (!hold.repeatsStarted) {
+			if (elapsed >= LEGACY_CLEAR_REPEAT_ONSET_WINDOW_MS) {
+				this.#legacyClearRepeat = undefined;
+				return false;
+			}
+			hold.repeatsStarted = true;
+			hold.lastTime = now;
+			return true;
+		}
+		if (elapsed >= LEGACY_CLEAR_REPEAT_CONTINUATION_WINDOW_MS) {
+			this.#legacyClearRepeat = undefined;
+			return false;
+		}
+		hold.lastTime = now;
+		return true;
+	}
+
 	#handlePendingSteerInterrupt(): boolean {
 		if (!this.#steerConsume) return false;
 		const pending = this.#isSteerConsumePending();
@@ -551,14 +643,63 @@ export class InputController {
 		return true;
 	}
 
+	#focusedCommandPalette(): boolean {
+		return this.ctx.ui.getFocusedComponent?.() instanceof CommandPaletteComponent;
+	}
+
+	#handleRetryInterrupt(options?: { abortProcesses?: boolean }): boolean {
+		const session = this.ctx.session;
+		const wasRetrying = session.isRetrying;
+		const abortProcesses = options?.abortProcesses === true;
+		if (!this.ctx.retryLoader && !wasRetrying) return false;
+		const abortProcessesForClear = (): void => {
+			if (!abortProcesses) return;
+			// app.clear is a global work abort, so independent Bash/Eval executions
+			// are cancelled alongside the retry instead of being preserved.
+			if (session.isBashRunning) session.abortBash();
+			if (session.isEvalRunning) session.abortEval();
+		};
+		if (session.isStreaming) {
+			// A live retry request (even after agent_start cleared the loader) needs a
+			// session interrupt. Independent Bash/Eval executions keep their own
+			// interrupt path unless the caller asked to abort them.
+			abortProcessesForClear();
+			this.restoreQueuedMessagesToEditor({ abort: true, preserveProcesses: !abortProcesses });
+			return true;
+		}
+		// Read isRetrying before abortRetry(): a cancelled backoff resolves the
+		// retry promise and clears that flag.
+		if (session.abortRetry()) {
+			abortProcessesForClear();
+			return true;
+		}
+		if (wasRetrying) {
+			// The backoff controller cleared before the continuation was accepted;
+			// abort the session so later requests are refused by the advanced
+			// generation; the interrupt path still preserves Bash/Eval while clear
+			// aborts them.
+			abortProcessesForClear();
+			this.restoreQueuedMessagesToEditor({ abort: true, preserveProcesses: !abortProcesses });
+			return true;
+		}
+		// A stale retry loader with no retry lifecycle left cannot cancel
+		// anything; let the remaining interrupt paths handle the key.
+		return false;
+	}
+
 	#handleCancellableWorkEscape(options: {
 		loading?: boolean;
 		processes?: boolean;
 		modes?: boolean;
 		maintenance?: boolean;
-		retry?: "escape" | "clear";
 		streaming?: boolean;
+		retryAbortsProcesses?: boolean;
 	}): boolean {
+		// Retry interruption owns the key ahead of independent Bash/Eval processes,
+		// preserving them for the interrupt path; clear opts into aborting them.
+		// After agent_start clears the loader, isRetrying still identifies the live
+		// request until its terminal agent_end resolves the retry lifecycle.
+		if (this.#handleRetryInterrupt({ abortProcesses: options.retryAbortsProcesses === true })) return true;
 		if (options.loading && this.ctx.loadingAnimation) {
 			if (this.ctx.cancelPendingSubmission()) {
 				return true;
@@ -654,18 +795,6 @@ export class InputController {
 			this.ctx.session.abortHandoff();
 			return true;
 		}
-		if (options.retry) {
-			if (this.#isRetryBackoffActive()) {
-				if (options.retry === "clear" || this.ctx.retryEscapePrimed) {
-					this.ctx.session.abortRetry();
-				} else {
-					this.ctx.retryEscapePrimed = true;
-					this.ctx.session.retryNow();
-				}
-				return true;
-			}
-			this.ctx.retryEscapePrimed = false;
-		}
 		if (
 			options.streaming &&
 			(this.ctx.session.isStreaming ||
@@ -690,21 +819,55 @@ export class InputController {
 			return;
 		}
 		this.#globalInterruptUnsubscribe?.();
+		this.#queuedInputUnsubscribe?.();
+		this.#queuedInputUnsubscribe = undefined;
+		if (typeof this.ctx.ui.addQueuedInputListener === "function") {
+			// Host-history paging can hold typing before input listeners see it. A
+			// non-clear key still ends a legacy clear hold so the next fresh press
+			// aborts work instead of being swallowed as a repeat.
+			this.#queuedInputUnsubscribe = this.ctx.ui.addQueuedInputListener(data => {
+				if (!this.#matchesClearKey(data)) {
+					this.#legacyClearRepeat = undefined;
+				}
+			});
+		}
 		this.#globalInterruptUnsubscribe = this.ctx.ui.addInputListener(data => {
 			const kb = this.ctx.keybindings;
+			const isClearKey = this.#matchesClearKey(data);
+			// Typing or any other key ends a legacy clear hold, even when it is not
+			// a registered keybinding and the fast path below skips it.
+			if (!isClearKey) {
+				this.#legacyClearRepeat = undefined;
+			}
 			if (typeof kb.hasAnyMatch === "function" && !kb.hasAnyMatch(data)) {
 				return undefined;
 			}
 			const isInterruptKey = this.#matchesInterruptKey(data);
-			const isClearKey = this.#matchesClearKey(data);
 			if (!isInterruptKey && !isClearKey) {
 				return undefined;
+			}
+			// One physical clear press does one thing: swallow Kitty repeat/release events
+			// before they can clear again, abort running work, or arm double-press exit.
+			if (isClearKey && (isKeyRelease(data) || isKeyRepeat(data))) {
+				return { consume: true };
+			}
+			// Legacy events have no repeat metadata; swallow only the bounded hold
+			// sequence started by a draft-clearing press, never a fresh press.
+			if (isClearKey && this.#consumeLegacyClearRepeat(data)) {
+				return { consume: true };
 			}
 			// Listeners run before focused handleInput. Yield interrupt/back to the
 			// focused UI before touching BTW, maintenance, retries or workflow state.
 			// Clear (Ctrl+C by default) remains a global abort, even if the same
 			// key is also configured as interrupt.
 			if (isInterruptKey && !isClearKey && focusedUiOwnsInterrupt(this.ctx, data)) {
+				// The command palette handles Escape itself but sends any other key
+				// to its search field. A remapped app.interrupt advertised as the
+				// retry-cancel key must still cancel an active retry from there.
+				if (!matchesKey(data, "escape") && this.#focusedCommandPalette() && this.#handleRetryInterrupt()) {
+					this.#resetEscapeGestures();
+					return { consume: true };
+				}
 				this.#resetEscapeGestures();
 				return undefined;
 			}
@@ -717,6 +880,12 @@ export class InputController {
 				return undefined;
 			}
 			if (isClearKey) {
+				if (this.#shouldClearComposerDraftInsteadOfWork()) {
+					this.#clearDraft();
+					this.#resetEscapeGestures();
+					this.#armLegacyClearRepeat(data);
+					return { consume: true };
+				}
 				if (this.#handlePendingSteerInterrupt()) return { consume: true };
 				if (
 					this.#handleCancellableWorkEscape({
@@ -724,8 +893,8 @@ export class InputController {
 						processes: true,
 						modes: true,
 						maintenance: true,
-						retry: "clear",
 						streaming: true,
+						retryAbortsProcesses: true,
 					})
 				) {
 					this.#resetEscapeGestures();
@@ -759,7 +928,6 @@ export class InputController {
 					processes: hookDialogActive,
 					modes: false,
 					maintenance: true,
-					retry: "escape",
 					streaming: hookDialogActive,
 				})
 			) {
@@ -781,7 +949,7 @@ export class InputController {
 		return this.#interruptCounts.get(sessionId) ?? 0;
 	}
 
-	#abortInteractive(options?: { silent?: boolean }): Promise<void> {
+	#abortInteractive(options?: { silent?: boolean; preserveProcesses?: boolean }): Promise<void> {
 		this.ctx.goalModeController?.onUserInterrupt();
 		const sessionId = this.ctx.sessionManager.getSessionId();
 		this.#interruptCounts.set(sessionId, this.#interruptCountFor(sessionId) + 1);
@@ -790,6 +958,7 @@ export class InputController {
 			timeoutMs: INTERACTIVE_ABORT_CLEANUP_TIMEOUT_MS,
 			cause: "user_interrupt",
 			silent: options?.silent,
+			...(options?.preserveProcesses ? { preserveProcesses: true } : {}),
 		});
 	}
 	/** An explicit composer clear discards a follow-up still waiting on input extensions. */
@@ -818,7 +987,7 @@ export class InputController {
 		this.#installOAuthCopyListener();
 
 		// An open btw panel must stay dismissable with Esc even while another
-		// controller (auto-compaction, auto-retry, manual compaction, etc.) has
+		// controller (auto-compaction, manual compaction, etc.) has
 		// temporarily replaced editor.onEscape. This priority hook is never
 		// swapped out, so it always wins for the interrupt key.
 		this.ctx.editor.onInterruptPriority = () => {
@@ -837,7 +1006,7 @@ export class InputController {
 				return;
 			}
 			if (this.#handlePendingSteerInterrupt()) return;
-			if (this.#handleCancellableWorkEscape({ maintenance: true, retry: "escape" })) {
+			if (this.#handleCancellableWorkEscape({ maintenance: true })) {
 				this.#resetEscapeGestures();
 				return;
 			}
@@ -847,7 +1016,6 @@ export class InputController {
 					processes: true,
 					modes: true,
 					maintenance: true,
-					retry: "escape",
 					streaming: true,
 				})
 			) {
@@ -1552,12 +1720,11 @@ export class InputController {
 	}
 
 	handleCtrlC(): void {
-		const now = Date.now();
+		const now = this.#now();
 		if (now - this.ctx.lastSigintTime < 500) {
 			void this.ctx.shutdown();
 		} else {
-			this.#revokeComposerClaims();
-			this.ctx.clearEditor();
+			this.#clearDraft();
 			this.ctx.lastSigintTime = now;
 		}
 	}
@@ -2486,7 +2653,11 @@ export class InputController {
 		return 1;
 	}
 
-	restoreQueuedMessagesToEditor(options?: { abort?: boolean; currentText?: string }): number {
+	restoreQueuedMessagesToEditor(options?: {
+		abort?: boolean;
+		preserveProcesses?: boolean;
+		currentText?: string;
+	}): number {
 		this.ctx.locallySubmittedUserSignatures.clear();
 		// Keep attachments keyed by queue position: two rows can have identical text.
 		const attachments: Record<"steer" | "followUp", (readonly ImageContent[])[]> = { steer: [], followUp: [] };
@@ -2499,7 +2670,7 @@ export class InputController {
 		if (allQueued.length === 0) {
 			this.ctx.updatePendingMessagesDisplay();
 			if (options?.abort) {
-				void this.#abortInteractive();
+				void this.#abortInteractive({ preserveProcesses: options.preserveProcesses });
 			}
 			return 0;
 		}
@@ -2529,7 +2700,7 @@ export class InputController {
 		this.ctx.updatePendingMessagesDisplay();
 		if (options?.abort) {
 			this.ctx.showStatus("Restored unsent queued messages to the editor");
-			void this.#abortInteractive();
+			void this.#abortInteractive({ preserveProcesses: options.preserveProcesses });
 		}
 		return allQueued.length;
 	}
@@ -2570,11 +2741,6 @@ export class InputController {
 			clearInterval(this.ctx.retryCountdownTimer);
 			this.ctx.retryCountdownTimer = undefined;
 		}
-		if (this.ctx.retryEscapeHandler) {
-			this.ctx.editor.onEscape = this.ctx.retryEscapeHandler;
-			this.ctx.retryEscapeHandler = undefined;
-		}
-		this.ctx.retryEscapePrimed = false;
 		this.ctx.statusContainer.clear();
 		this.ctx.statusLine.dispose();
 

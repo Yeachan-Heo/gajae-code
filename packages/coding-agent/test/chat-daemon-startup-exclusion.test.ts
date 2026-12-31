@@ -33,6 +33,8 @@ import {
 	releaseChatDaemonOwnership,
 	renewChatDaemonHeartbeat,
 } from "../src/sdk/bus/chat-daemon-control";
+import { daemonPaths } from "../src/sdk/bus/daemon-paths";
+import { DAEMON_RECOVERY_RESTART_ENV } from "../src/sdk/bus/daemon-recovery-fence";
 import { acquireDaemonStartupExclusion, daemonStartupExclusionPath } from "../src/sdk/bus/daemon-startup-exclusion";
 
 function tempAgentDir(): string {
@@ -172,6 +174,42 @@ describe("chat daemon startup exclusion integration", () => {
 		expect(state.transportHealthy).toBe(false);
 		expect(typeof state.stoppedAt).toBe("number");
 		expect(fs.existsSync(paths.lock)).toBe(false);
+	});
+
+	test("a pending notification recovery intent fences ordinary ownership publication until the recovery restart grant is active", async () => {
+		const agentDir = tempAgentDir();
+		const probe = { pidAlive: () => true, pidIncarnation: () => "linux:40001" };
+		await fs.promises.mkdir(path.dirname(daemonPaths(agentDir).recoveryIntent), { recursive: true });
+		await fs.promises.writeFile(daemonPaths(agentDir).recoveryIntent, "{}");
+		expect(
+			await acquireChatDaemonOwnership({
+				agentDir,
+				kind: "discord",
+				ownerId: "fenced-owner",
+				pid: process.pid,
+				identity: "identity-fenced",
+				incarnation: "linux:40001",
+				...probe,
+			}),
+		).toBe(false);
+		const previous = process.env[DAEMON_RECOVERY_RESTART_ENV];
+		process.env[DAEMON_RECOVERY_RESTART_ENV] = "1";
+		try {
+			expect(
+				await acquireChatDaemonOwnership({
+					agentDir,
+					kind: "discord",
+					ownerId: "authorized-owner",
+					pid: process.pid,
+					identity: "identity-authorized",
+					incarnation: "linux:40001",
+					...probe,
+				}),
+			).toBe(true);
+		} finally {
+			if (previous === undefined) delete process.env[DAEMON_RECOVERY_RESTART_ENV];
+			else process.env[DAEMON_RECOVERY_RESTART_ENV] = previous;
+		}
 	});
 
 	test("captureChatDaemonOwnerLockLease distinguishes absent from unreadable and never follows a symlink", async () => {

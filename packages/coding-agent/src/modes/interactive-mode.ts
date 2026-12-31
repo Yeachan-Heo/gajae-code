@@ -8,6 +8,7 @@ import {
 	clearRenderCache,
 	getRenderCacheRetainedBytes,
 	isUnderTerminalMultiplexer,
+	isUnderTmux,
 	Loader,
 	onImageProtocolChanged,
 	ProcessTerminal,
@@ -118,6 +119,7 @@ import { SSHCommandController } from "./controllers/ssh-command-controller";
 import type { SttModeController } from "./controllers/stt-controller";
 import { TodoCommandController } from "./controllers/todo-command-controller";
 import { IrcObservationLedger } from "./irc-observation-ledger";
+import { IrcObservationPresence } from "./irc-observation-presence";
 import { JobsObserver } from "./jobs-observer";
 import { MainRoot } from "./main-root";
 import { OAuthManualInputManager } from "./oauth-manual-input";
@@ -136,6 +138,7 @@ import {
 	onThemeChange,
 	theme,
 } from "./theme/theme";
+import { createTmuxResizeStateQuery, queryTmuxPaneGeometry } from "./tmux-resize-state";
 import { type RegisterTranscriptItem, TranscriptItemRegistry, transcriptItemId } from "./transcript-item-registry";
 import {
 	type ActivityIndicatorStopOptions,
@@ -421,6 +424,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	historyStorage?: HistoryStorage;
 	#historyStorageLoad?: Promise<HistoryStorage | undefined>;
 	readonly ircLedger = new IrcObservationLedger();
+	readonly ircObservationPresence = new IrcObservationPresence();
 
 	ui: TUI;
 	mainRoot: MainRoot;
@@ -485,8 +489,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		return `Working…${interruptHint()}`;
 	}
 	autoCompactionEscapeHandler?: () => void;
-	retryEscapeHandler?: () => void;
-	retryEscapePrimed = false;
 	retryCountdownTimer?: NodeJS.Timeout;
 	unsubscribe?: () => void;
 	onInputCallback?: (input: SubmittedUserInput) => void;
@@ -750,9 +752,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			);
 		}
 
-		this.ui = new TUI(new ProcessTerminal(), settings.get("showHardwareCursor"), {
+		const terminal = new ProcessTerminal();
+		this.ui = new TUI(terminal, settings.get("showHardwareCursor"), {
 			enableMouse: settings.get("mouse.enabled"),
 			scrollHistory: isUnderTerminalMultiplexer() ? undefined : createHerdrHistoryScroller(),
+			queryHostResize: isUnderTmux() ? createTmuxResizeStateQuery(terminal) : undefined,
+			queryHostResizeGeometry: isUnderTmux() ? () => queryTmuxPaneGeometry() : undefined,
 			copySelection: async text => {
 				try {
 					await copyToClipboard(text);

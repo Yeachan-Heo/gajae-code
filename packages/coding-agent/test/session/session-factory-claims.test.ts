@@ -682,6 +682,24 @@ describe.if(supported)("enforce refusals (5a)", () => {
 		expect(await state(id)).toBe("free");
 	});
 
+	it("enforce: resumeMissingExplicitSessionDeletion refuses a held explicit session before resuming its cleanup", async () => {
+		const place = await workspace();
+		const directory = path.join(place.root, "explicit");
+		await fs.mkdir(directory, { recursive: true });
+		const file = path.join(directory, "missing.jsonl");
+		const id = "resume-missing-explicit-session";
+		SessionOwnershipTestHooks.mode = "enforce";
+		const pid = await holdInAnotherProcess(id);
+		const before = await tree(place.root);
+		await expect(
+			SessionManager.resumeMissingExplicitSessionDeletion(file, { surface: "terminal" }, id),
+		).rejects.toThrow(`Can't delete this session: it is open in another terminal (pid ${pid}).`);
+		expect(await tree(place.root)).toEqual(before);
+		expect((await inspectSessionOwners()).held.filter(sidecar => sidecar.self && sidecar.sessionId === id)).toEqual(
+			[],
+		);
+	});
+
 	it("observe adds no await: the switch admission and the held probes return undefined at once, even for a held session", async () => {
 		const place = await workspace();
 		const target = await committed(place);

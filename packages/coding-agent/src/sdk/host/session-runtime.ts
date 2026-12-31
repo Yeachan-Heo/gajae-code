@@ -37,13 +37,17 @@ import {
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "../../extensibility/extensions";
 import { tagSdkLifecycleObserver } from "../../extensibility/extensions/function-hooks-internal";
 import type { AgentEndEvent } from "../../extensibility/shared-events";
-import { normalizeGoal } from "../../goals/state";
+import { isOrdinaryGoalOperation, normalizeGoal } from "../../goals/state";
 import { toAgentWireEventPayload, toCompactTurnStreamEventPayload } from "../../modes/shared/agent-wire/event-envelope";
 import type { AgentSessionEvent, QueuedRunStartFailure } from "../../session/agent-session";
 import { clearContextForCommand } from "../../session/context-clear";
 import { isQueuedSubmissionUncertainError } from "../../session/internal/prompt-ingress-refusal";
 import { RESPONSE_LANGUAGE_REMINDER_TYPE } from "../../session/response-language";
 import type { SdkRunCapability } from "../../session/sdk-run-capability";
+import {
+	establishHostStorageIdentityForSessionManager,
+	hostStorageModuleForSessionManager,
+} from "../../session/session-manager";
 import {
 	boundTerminalRetentionState,
 	findOwnedRegistrationsForTurn,
@@ -114,6 +118,7 @@ import { TOOL_CALL_BOUNDARY_GRACE_MS, waitForToolCallBoundary } from "../prompt-
 import { containsSecretConfigKey, validateRequiredPromptText } from "../protocol/adapter-validation";
 import { OPERATIONS } from "../protocol/operation-registry";
 import { MAX_DURABLE_TERMINAL_RESERVATIONS } from "../protocol/terminal-abort-contract";
+import { PROVIDER_HUMAN_REPLY_ATTESTATION_TYPE } from "../provider-human-reply-proof";
 import { type ReceiptState, reduceReceiptState } from "../receipt-state";
 import {
 	createKindAwareReconciliation,
@@ -147,8 +152,11 @@ import {
 } from "./control/runtime-gate";
 import { ExternalPermissionRuntime } from "./external-permissions";
 import {
+	canDeliverSdkEvent,
 	EXECUTION_APPROVAL_RESPONDER_CAPABILITY,
 	GATE_RESPONDER_CAPABILITY,
+	isAmbiguousLegacyNotificationAdapterCapabilities,
+	isNotificationAdapterCapabilities,
 	SessionSdkHost,
 	type SessionSdkHostOptions,
 	TURN_STREAM_CAPABILITY,
@@ -411,6 +419,13 @@ export interface SessionSdkRuntimeOptions
 	configOverrides?: Map<string, unknown>;
 	/** Stable master lineage identity retained across session switches/branches. */
 	masterOwnerSessionId?: string;
+	/**
+	 * Live-event delivery boundary for `connectionEventBlocked`: while active,
+	 * publication avoids transport-wide broadcast and targets only positively
+	 * classified eligible connections, so an authenticated socket that has not
+	 * yet sent an inbound frame cannot bypass the filter.
+	 */
+	connectionEventFenceActive?: () => boolean;
 }
 
 export interface SdkOnlyInvocationRecord extends InvocationCorrelation {
@@ -493,6 +508,8 @@ export interface SdkOnlyReconciliationStore {
 }
 
 export interface SdkOnlyTerminalAbortSeams {
+	/** Trusted in-process human controls; deliberately absent from ExtensionContext. */
+	registerHumanGoalStopAbort?: (abort: (key: string) => Promise<unknown>) => void;
 	/** Factory-owned identity for shared image budgets; never supplied by a client or extension context. */
 	getImageAdmissionSession?: () => object;
 	/** Definitive event-driven observation: never abort, seal or quarantine a run to reclaim images. */
@@ -500,6 +517,7 @@ export interface SdkOnlyTerminalAbortSeams {
 	getReconciliationStore?: () => SdkOnlyReconciliationStore | undefined;
 	getTerminalTurnEpoch: () => number | undefined;
 	getActivePromptHandle: () => string | undefined;
+	getActiveSdkRunToken?: () => string | undefined;
 	onDeadlineRecoveryCheckpointForTests?: (checkpoint: SdkOnlyDeadlineRecoveryCheckpoint) => void;
 	onPersistenceInstrumentationForTests?: (event: PersistenceInstrumentationEvent) => void;
 	/** Re-read the active prompt's owning SDK connection for the owner-mismatch
@@ -579,6 +597,10 @@ function isStringArray(value: unknown): value is string[] {
 	return Array.isArray(value) && value.every((item: unknown) => typeof item === "string");
 }
 
+function sdkFrameKind(frame: SdkFrame): string {
+	return typeof frame.kind === "string" ? frame.kind : typeof frame.type === "string" ? frame.type : "event";
+}
+
 // Both the native notification adapter and the SDK-only adapter forward the
 // exact verifier. Associate teardown with that enrollment, never a reusable ID.
 type ParentVerifier = NonNullable<SessionSdkHostOptions["parentCapabilityVerify"]>;
@@ -594,9 +616,13 @@ export class SessionSdkSessionRuntime {
 	readonly transport: SessionSdkTransport;
 	readonly #connectionCapabilities = new Map<string, ReadonlySet<string>>();
 	readonly #connectionIds = new Set<string>();
+	readonly #providerAttestedConnections = new Set<string>();
+	readonly #legacyRoleResolvedConnections = new Set<string>();
 	readonly #btwControllers = new Map<string, Set<AbortController>>();
 	#btwStopping = false;
 	readonly #connectionCapabilitiesProvider: (connectionId: string) => ReadonlySet<string> | undefined;
+	readonly #connectionEventBlocked?: (connectionId: string, kind: string) => boolean;
+	readonly #connectionEventFenceActive?: () => boolean;
 	readonly #connectionDisposer?: () => void;
 	readonly #malformedDisposer?: () => void;
 	readonly #capabilitiesDisposer?: () => void;
@@ -607,6 +633,8 @@ export class SessionSdkSessionRuntime {
 	constructor(options: SessionSdkRuntimeOptions) {
 		if (options.parentCapabilityVerify) this.#closeParent = parentCleanups.get(options.parentCapabilityVerify);
 		this.transport = options.transport;
+		this.#connectionEventBlocked = options.connectionEventBlocked;
+		this.#connectionEventFenceActive = options.connectionEventFenceActive;
 		this.#connectionCapabilitiesProvider =
 			options.connectionCapabilities ?? (connectionId => this.#connectionCapabilities.get(connectionId));
 		this.host = new SessionSdkHost({
@@ -644,6 +672,12 @@ export class SessionSdkSessionRuntime {
 			onFrame: handler =>
 				options.transport.onFrame((connectionId, frame) => {
 					this.#connectionIds.add(connectionId);
+					if (frame.type === PROVIDER_HUMAN_REPLY_ATTESTATION_TYPE && frame.connectionId === connectionId) {
+						this.#providerAttestedConnections.add(connectionId);
+						this.#legacyRoleResolvedConnections.delete(connectionId);
+					} else if (frame.type !== "hello" && !this.#providerAttestedConnections.has(connectionId)) {
+						this.#legacyRoleResolvedConnections.add(connectionId);
+					}
 					if (
 						!options.connectionCapabilities &&
 						frame.type === "event_replay" &&
@@ -661,6 +695,8 @@ export class SessionSdkSessionRuntime {
 		this.#connectionDisposer = options.transport.onConnectionClose?.(connectionId => {
 			this.#connectionIds.delete(connectionId);
 			this.#connectionCapabilities.delete(connectionId);
+			this.#providerAttestedConnections.delete(connectionId);
+			this.#legacyRoleResolvedConnections.delete(connectionId);
 			for (const controller of this.#btwControllers.get(connectionId) ?? []) controller.abort();
 			options.onDisconnected?.(connectionId);
 			this.host.handleDisconnect(connectionId);
@@ -703,7 +739,22 @@ export class SessionSdkSessionRuntime {
 				? frame
 				: { kind: typeof frame.type === "string" ? frame.type : "event", payload: frame };
 		const event = this.host.emitEvent(eventInput);
-		this.transport.broadcastFrame?.(event);
+		const kind = String(event.kind);
+		const connectionEventBlocked = this.#connectionEventBlocked;
+		if (connectionEventBlocked === undefined || this.#connectionEventFenceActive?.() === false) {
+			this.transport.broadcastFrame?.(event);
+			return;
+		}
+		// Live delivery and replay must share the same per-connection fence: a
+		// blocked notification adapter -- and any authenticated socket the host
+		// has not positively classified yet -- must not receive this frame through
+		// the transport-wide broadcast while ordinary SDK clients continue to.
+		const recipients = [...this.#connectionIds].filter(
+			connectionId =>
+				connectionEventBlocked(connectionId, kind) !== true &&
+				canDeliverSdkEvent(kind, this.#connectionCapabilitiesProvider(connectionId)),
+		);
+		this.sendFrameToConnections(recipients, event);
 	}
 
 	/**
@@ -718,6 +769,7 @@ export class SessionSdkSessionRuntime {
 	 * disturb the turn producing the content.
 	 */
 	sendFrameTo(connectionId: string, frame: SdkFrame): void {
+		if (this.#connectionEventBlocked?.(connectionId, sdkFrameKind(frame)) === true) return;
 		try {
 			const result = this.transport.sendFrame(connectionId, frame);
 			if (result instanceof Promise) result.catch(() => undefined);
@@ -731,13 +783,35 @@ export class SessionSdkSessionRuntime {
 		return this.#connectionCapabilitiesProvider(connectionId)?.has(capability) === true;
 	}
 
+	/** Snapshot negotiated capabilities for one connection, if still live. */
+	connectionCapabilities(connectionId: string): ReadonlySet<string> | undefined {
+		return this.#connectionCapabilitiesProvider(connectionId);
+	}
+
+	/**
+	 * Resolve the opt-out delivery role. Explicit notification markers and
+	 * provider-attested legacy adapters are blocked; an unmarked legacy
+	 * observer+turn-stream connection stays conservatively blocked only until
+	 * its first non-hello frame identifies a subsession router or ordinary SDK
+	 * client.
+	 */
+	connectionHasNotificationAdapterRole(connectionId: string): boolean {
+		if (this.#providerAttestedConnections.has(connectionId)) return true;
+		const capabilities = this.#connectionCapabilitiesProvider(connectionId);
+		if (isNotificationAdapterCapabilities(capabilities)) return true;
+		return (
+			isAmbiguousLegacyNotificationAdapterCapabilities(capabilities) &&
+			!this.#legacyRoleResolvedConnections.has(connectionId)
+		);
+	}
+
 	/** Snapshot connections that negotiated every capability in the requirement set. */
-	connectionIdsWithCapabilities(required: readonly string[]): string[] {
+	connectionIdsWithCapabilities(required: readonly string[], kind?: string): string[] {
 		return [...this.#connectionIds].flatMap(connectionId => {
 			const capabilities = this.#connectionCapabilitiesProvider(connectionId);
-			return capabilities !== undefined && required.every(capability => capabilities.has(capability))
-				? [connectionId]
-				: [];
+			if (capabilities === undefined || !required.every(capability => capabilities.has(capability))) return [];
+			if (kind !== undefined && this.#connectionEventBlocked?.(connectionId, kind) === true) return [];
+			return [connectionId];
 		});
 	}
 
@@ -754,7 +828,9 @@ export class SessionSdkSessionRuntime {
 			// Same contract as sendFrameTo: delivery failure never disturbs the turn.
 			return;
 		}
+		const kind = sdkFrameKind(frame);
 		for (const connectionId of recipients) {
+			if (this.#connectionEventBlocked?.(connectionId, kind) === true) continue;
 			try {
 				this.transport.sendSerializedFrame(connectionId, serialized);
 			} catch {
@@ -769,7 +845,7 @@ export class SessionSdkSessionRuntime {
 		frame: SdkFrame,
 		excluding: ReadonlySet<string> = new Set(),
 	): void {
-		const recipients = this.connectionIdsWithCapabilities(required).filter(
+		const recipients = this.connectionIdsWithCapabilities(required, sdkFrameKind(frame)).filter(
 			connectionId => !excluding.has(connectionId),
 		);
 		this.sendFrameToConnections(recipients, frame);
@@ -938,6 +1014,8 @@ export interface CreateSdkSessionRuntimeOptions {
 	agentDir: string;
 	/** Temporary session intent retained on every broker registration. */
 	ephemeral?: boolean;
+	/** Session opted out of managed notification delivery; notification daemons skip attachment. */
+	notificationsOptOut?: boolean;
 	/** Lifecycle-owned sessions require broker publication before they become usable. */
 	brokerRegistrationRequired?: boolean;
 	/** Trusted broker-issued lifecycle marker bound to lifecycle host index events. */
@@ -4033,6 +4111,7 @@ function createControlSurface(
 			mode: "terminal";
 			scope?: "turn" | "owned";
 			operator?: boolean;
+			expectedSdkRunToken?: string;
 			expectedTurnId?: string;
 			expectedHoldGeneration?: number;
 		},
@@ -4071,6 +4150,7 @@ function createControlSurface(
 					mode: "terminal",
 					scope,
 					...(input.operator === true ? { operator: true } : {}),
+					...(input.expectedSdkRunToken !== undefined ? { expectedSdkRunToken: input.expectedSdkRunToken } : {}),
 					...(input.expectedTurnId !== undefined ? { expectedTurnId: input.expectedTurnId } : {}),
 					...(input.expectedHoldGeneration !== undefined
 						? { expectedHoldGeneration: input.expectedHoldGeneration }
@@ -4457,8 +4537,11 @@ function createControlSurface(
 				return result;
 			};
 			const abortingConnectionId = sdkControlRequesterContext.getStore();
-			let handle = terminalAbortSeams.getActivePromptHandle();
-			let epoch = terminalAbortSeams.getTerminalTurnEpoch();
+			const expectedTurnActive = (): boolean =>
+				input.expectedSdkRunToken === undefined ||
+				terminalAbortSeams.getActiveSdkRunToken?.() === input.expectedSdkRunToken;
+			let handle = expectedTurnActive() ? terminalAbortSeams.getActivePromptHandle() : undefined;
+			let epoch = expectedTurnActive() ? terminalAbortSeams.getTerminalTurnEpoch() : undefined;
 			// Set when the no-effect reservation found an existing SAME-input row or
 			// tombstone: the caller re-runs the replay snapshot instead of returning
 			// a no-active result over the original row's replay authority (review
@@ -4535,7 +4618,11 @@ function createControlSurface(
 				await finalizeNoEffectReservation(result);
 				return result;
 			};
+			const expectedRunTokenMismatch = (): boolean =>
+				input.expectedSdkRunToken !== undefined &&
+				terminalAbortSeams.getActiveSdkRunToken?.() !== input.expectedSdkRunToken;
 			const conditionalIdentityMismatch = (): boolean =>
+				expectedRunTokenMismatch() ||
 				(input.expectedTurnId !== undefined && activePromptOwner.turnId !== input.expectedTurnId) ||
 				(input.expectedHoldGeneration !== undefined &&
 					(activePromptOwner.awaitedHoldGeneration ?? 0) !== input.expectedHoldGeneration);
@@ -4572,8 +4659,8 @@ function createControlSurface(
 				// fall through to ACTIVE terminalization when it won the race
 				// (review thread P1); the active-turn marker write replaces the
 				// no-effect reservation.
-				const recheckedHandle = terminalAbortSeams.getActivePromptHandle();
-				const recheckedEpoch = terminalAbortSeams.getTerminalTurnEpoch();
+				const recheckedHandle = expectedTurnActive() ? terminalAbortSeams.getActivePromptHandle() : undefined;
+				const recheckedEpoch = expectedTurnActive() ? terminalAbortSeams.getTerminalTurnEpoch() : undefined;
 				if (!recheckedHandle || recheckedEpoch === undefined) {
 					// An accepted SDK queue owner is independent of the root prompt. Remove
 					// only this requester's exact queued submissions, and do not claim the
@@ -4640,8 +4727,8 @@ function createControlSurface(
 				// connection now owns the turn, fall through to ACTIVE
 				// terminalization (the active-turn marker write replaces the
 				// no-effect reservation) (review thread P1).
-				const recheckedHandle = terminalAbortSeams.getActivePromptHandle();
-				const recheckedEpoch = terminalAbortSeams.getTerminalTurnEpoch();
+				const recheckedHandle = expectedTurnActive() ? terminalAbortSeams.getActivePromptHandle() : undefined;
+				const recheckedEpoch = expectedTurnActive() ? terminalAbortSeams.getTerminalTurnEpoch() : undefined;
 				const recheckedOwners = currentOwnerConnectionIds();
 				if (
 					!recheckedHandle ||
@@ -4814,6 +4901,7 @@ function createControlSurface(
 			// A new prompt won the race while the marker was being persisted. Never
 			// apply this request to that later handle; replay remains a safe uncertainty.
 			if (
+				!expectedTurnActive() ||
 				terminalAbortSeams.getActivePromptHandle() !== handle ||
 				terminalAbortSeams.getTerminalTurnEpoch() !== epoch
 			) {
@@ -5051,6 +5139,9 @@ function createControlSurface(
 	 * Ephemeral side question (`/btw`): answered from the session-owned runner,
 	 * owning no turn and appending nothing to the transcript.
 	 */
+	terminalAbortSeams?.registerHumanGoalStopAbort?.(key =>
+		terminalAbort({ mode: "terminal", scope: "owned", operator: true }, key),
+	);
 	const askBtw = createBtwAskHandler(askEphemeralQuestion);
 	// A steer with a clientRef is reserved durably before dispatch, so a retry of
 	// the same clientRef replays the recorded outcome instead of queueing again.
@@ -5371,8 +5462,15 @@ function createControlSurface(
 			);
 		},
 		setPlanMode: on => (ctx.setPlanMode ? ctx.setPlanMode(on) : unavailable("mode.plan.set")()),
-		operateGoal: (op, objective) =>
-			ctx.operateGoal ? ctx.operateGoal(op as never, objective) : unavailable("mode.goal.operate")(),
+		operateGoal: (op, objective) => {
+			// The SDK surface has no force-drop capability; fail closed on any
+			// non-ordinary operation before the ordinary drop path can run.
+			if (!isOrdinaryGoalOperation(op))
+				throw Object.assign(new Error("mode.goal.operate requires a supported op."), { code: "invalid_input" });
+			if (objective !== undefined && typeof objective !== "string")
+				throw Object.assign(new Error("mode.goal.operate objective must be a string."), { code: "invalid_input" });
+			return ctx.operateGoal ? ctx.operateGoal(op, objective) : unavailable("mode.goal.operate")();
+		},
 		replaceTodo: items => typed("todo.replace", { items }),
 		preferenceControl: (operation, input) => typed(operation, input),
 
@@ -5661,6 +5759,8 @@ export async function reattestMasterSessionIdentity(input: {
 	sessionId: string;
 	pid: number;
 	processIncarnation: string | undefined;
+	hostStorageModule?: string;
+	hostStorageIdentity?: string;
 }): Promise<MasterRoleAttestationV2 | undefined> {
 	const masterRole = masterDirectAttestation(input);
 	if (!masterRole) return undefined;
@@ -5677,6 +5777,8 @@ export async function reattestMasterSessionIdentity(input: {
 		);
 	});
 	if (!directExists) {
+		if (input.hostStorageModule !== undefined && input.hostStorageIdentity === undefined)
+			throw new Error("Host session storage identity is required to publish a host-store registration.");
 		await input.index.append({
 			type: "host_registered",
 			sessionId: input.sessionId,
@@ -5684,6 +5786,8 @@ export async function reattestMasterSessionIdentity(input: {
 			endpointGeneration: 0,
 			pid: input.pid,
 			processIncarnation: input.processIncarnation,
+			...(input.hostStorageModule === undefined ? {} : { hostStorageModule: input.hostStorageModule }),
+			...(input.hostStorageIdentity === undefined ? {} : { hostStorageIdentity: input.hostStorageIdentity }),
 			...(input.ephemeral ? { ephemeral: true } : {}),
 			masterRole,
 		});
@@ -5704,6 +5808,18 @@ function quiescingFrame(frame: Record<string, unknown>): Record<string, unknown>
 		return { type: "transport_error", id, code: error.code, message: error.message };
 	if (frame.type === "provider_heartbeat" || frame.type === "lease_release")
 		return { type: "transport_error", code: "session_quiescing", message: error.message };
+	return undefined;
+}
+
+/** Refuse inbound control/query dispatch from a notification adapter on an opted-out host. */
+export function notificationOptOutFrame(frame: Record<string, unknown>): Record<string, unknown> | undefined {
+	const error = {
+		code: "operation_prohibited",
+		message: "Notification adapters cannot dispatch controls to an opted-out session.",
+	};
+	const id = typeof frame.id === "string" ? frame.id : "";
+	if (frame.type === "control_request") return { type: "control_response", id, ok: false, error };
+	if (frame.type === "query_request") return { type: "query_response", id, ok: false, error };
 	return undefined;
 }
 
@@ -5883,8 +5999,25 @@ export function createIdleReleaseHandler(options: {
 	};
 }
 
+/** Mirrors hard notification env opt-outs locally so the SDK host stays decoupled from notification adapters. */
+function isNotificationsEnvOptedOut(env: NodeJS.ProcessEnv): boolean {
+	if (env.GJC_NOTIFICATIONS === "0") return true;
+	const notify = env.GJC_NOTIFY?.trim().toLowerCase();
+	return notify === "off" || notify === "0" || notify === "false";
+}
+
+/** True when this SDK-only host must withhold delivery from notification-adapter connections. */
+function isNotificationAdapterConnection(
+	runtime: Pick<SessionSdkSessionRuntime, "connectionHasNotificationAdapterRole"> | undefined,
+	connectionId: string,
+): boolean {
+	return runtime?.connectionHasNotificationAdapterRole(connectionId) ?? false;
+}
+
 /** Install a complete SDK host for a session when notifications are inactive. */
 export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: CreateSdkSessionRuntimeOptions): void {
+	const notificationsOptedOut = (): boolean =>
+		options.notificationsOptOut === true || isNotificationsEnvOptedOut(process.env);
 	let sdkRuntimeGeneration = 0;
 	let retireProviderInstallations: (() => void) | undefined;
 	const acceptedImages = new Map<
@@ -6497,7 +6630,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			// correlation. Whether it also counts as demand is the observer capability's
 			// concern, not delivery's.
 			const observers = current.runtime
-				.connectionIdsWithCapabilities([TURN_STREAM_CAPABILITY])
+				.connectionIdsWithCapabilities([TURN_STREAM_CAPABILITY], event.type)
 				.filter(connectionId => !delivered.has(connectionId));
 			if (observers.length === 0) return;
 			if (!isMessageUpdate) {
@@ -7594,7 +7727,10 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		const current = lifecycleStateForContext(ctx, "agent_start");
 		const activeInvocation = current?.activeInvocation;
 		if (!current) return;
-		const streamConnections = current.runtime.connectionIdsWithCapabilities([TURN_STREAM_CAPABILITY]);
+		const streamConnections = current.runtime.connectionIdsWithCapabilities(
+			[TURN_STREAM_CAPABILITY],
+			typeof event?.type === "string" ? event.type : "event",
+		);
 		const batch = activeInvocation
 			? current.openLifecycleBatches.find(candidate =>
 					candidate.invocations.some(
@@ -8772,6 +8908,11 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		runtime = new SessionSdkSessionRuntime({
 			secureLocalAuthority,
 			transport,
+			connectionEventBlocked: connectionId =>
+				notificationsOptedOut() && isNotificationAdapterConnection(runtime, connectionId),
+			connectionQueryResponseBlocked: connectionId =>
+				notificationsOptedOut() && isNotificationAdapterConnection(runtime, connectionId),
+			connectionEventFenceActive: notificationsOptedOut,
 			onBrokerRegistered: options.onBrokerRegistered,
 			allocateEventGeneration: (sessionId, floor) =>
 				allocateSessionEventGeneration(options.agentDir, sessionId, floor),
@@ -8799,8 +8940,13 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 				}
 				return options.abortInheritedSeed?.(token) ?? false;
 			},
-			onFrameAdmission: (_connectionId, frame) =>
-				inputGate.quiescing ? quiescingFrame(frame as Record<string, unknown>) : undefined,
+			onFrameAdmission: (connectionId, frame) => {
+				if (notificationsOptedOut() && isNotificationAdapterConnection(runtime, connectionId)) {
+					const rejected = notificationOptOutFrame(frame as Record<string, unknown>);
+					if (rejected !== undefined) return rejected;
+				}
+				return inputGate.quiescing ? quiescingFrame(frame as Record<string, unknown>) : undefined;
+			},
 			releaseIdle: createIdleReleaseHandler({
 				ctx,
 				sessionId,
@@ -9015,6 +9161,22 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 		// Extension message_update hooks are queued while final/tool hooks are not.
 		// Use only the synchronous session boundary so those paths cannot reorder or duplicate content.
 		const disposeStream = ctx.onSessionEvent?.(event => {
+			if (event.type === "model_changed") {
+				// Model identity is session state, not prompt content: publish it as a
+				// session-scoped frame so idle controls and extensions reach SDK and ACP
+				// observers without an active turn or correlation.
+				try {
+					runtime.emitEvent({
+						kind: "model_changed",
+						sessionId: ctx.sessionManager.getSessionId(),
+						payload: toAgentWireEventPayload(event),
+					});
+				} catch (error) {
+					logger.warn("sdk: model_changed publication failed", {
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
+			}
 			if (STREAMED_TURN_EVENT_TYPES.has(event.type)) streamTurnEvent(event, ctx);
 		});
 		const disposeGate = (): void => {
@@ -9069,6 +9231,13 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 			}
 		};
 		const startupImageCapture = captureStartupRuntimeImage();
+		const ensureCurrentBroker = () => {
+			const verifiedHostSessionStorageModule = hostStorageModuleForSessionManager(ctx.sessionManager);
+			return (options.ensureBrokerImpl ?? ensureBroker)({
+				agentDir: options.agentDir,
+				...(verifiedHostSessionStorageModule === undefined ? {} : { verifiedHostSessionStorageModule }),
+			});
+		};
 		const registerBroker = async (): Promise<void> => {
 			if (brokerRecoveryStopped || brokerRegistered) return;
 			if (brokerRegistrationInFlight !== undefined) {
@@ -9079,12 +9248,14 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 				try {
 					if (options.brokerRegistrationRequired && !options.lifecycleRequestId)
 						throw new Error("Lifecycle broker registration requires a request identity.");
-					await (options.ensureBrokerImpl ?? ensureBroker)({ agentDir: options.agentDir });
+					await ensureCurrentBroker();
 					if (brokerRecoveryStopped) return;
 					const index = await new SessionIndex(options.agentDir).open();
 					if (brokerRecoveryStopped) return;
 					const locator = await resolveSessionLocator(ctx.cwd, stateRoot);
 					const effectiveIncarnation = processIncarnation(process.pid);
+					const hostStorageModule = hostStorageModuleForSessionManager(ctx.sessionManager);
+					const hostStorageIdentity = establishHostStorageIdentityForSessionManager(ctx.sessionManager);
 					const direct = await reattestMasterSessionIdentity({
 						index,
 						locator,
@@ -9095,6 +9266,8 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 						sessionId,
 						pid: process.pid,
 						processIncarnation: effectiveIncarnation,
+						hostStorageModule,
+						hostStorageIdentity,
 					});
 					if (brokerRecoveryStopped) return;
 					let brokerRegistrationEvent: SessionIndexEvent | undefined;
@@ -9125,6 +9298,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 								processIncarnation: effectiveIncarnation,
 								direct,
 							});
+							const notificationsOptOut = notificationsOptedOut();
 							const published = await index.append({
 								type: "host_registered",
 								...input,
@@ -9132,10 +9306,13 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 								pid: process.pid,
 								endpointMtimeMs,
 								endpointFileId,
+								...(hostStorageModule === undefined ? {} : { hostStorageModule }),
+								...(hostStorageIdentity === undefined ? {} : { hostStorageIdentity }),
 								...(ctx.sessionManager.isFilesystemConfined?.() === true
 									? { filesystemScope: "cwd" as const }
 									: {}),
 								...(options.ephemeral ? { ephemeral: true } : {}),
+								notificationsOptOut,
 								...(options.lifecycleRequestId ? { lifecycleRequestId: options.lifecycleRequestId } : {}),
 								...(masterRole ? { masterRole } : {}),
 							});
@@ -9171,6 +9348,12 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 									? {}
 									: { hostIncarnation: expected.hostIncarnation }),
 								...(expected.masterRole === undefined ? {} : { masterRole: expected.masterRole }),
+								...(expected.hostStorageModule === undefined
+									? {}
+									: { hostStorageModule: expected.hostStorageModule }),
+								...(expected.hostStorageIdentity === undefined
+									? {}
+									: { hostStorageIdentity: expected.hostStorageIdentity }),
 								...(expected.filesystemScope === undefined
 									? {}
 									: { filesystemScope: expected.filesystemScope }),
@@ -9233,7 +9416,7 @@ export function createSdkSessionRuntimeExtension(api: ExtensionAPI, options: Cre
 					return;
 				}
 				if (brokerRecoveryStopped) return;
-				if (brokerRegistered) await (options.ensureBrokerImpl ?? ensureBroker)({ agentDir: options.agentDir });
+				if (brokerRegistered) await ensureCurrentBroker();
 				else {
 					// Optional registration logs and resolves on failure; recovery must still count it
 					// as a failed attempt so the backoff holds instead of resetting every tick.

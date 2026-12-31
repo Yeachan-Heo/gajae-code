@@ -24,6 +24,7 @@ import {
 import { SessionIndex } from "../src/sdk/broker/session-index";
 import { ArtifactManager } from "../src/session/artifacts";
 import { listCanonicalBlobs, removeCanonicalBlob } from "../src/session/blob-store";
+import { HOST_SESSION_STORAGE_MODULE_ENV, resetHostSessionStorageForTests } from "../src/session/host-session-storage";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -2345,6 +2346,65 @@ describe("gjc gc --disk (session tool artifacts)", () => {
 					disk.surfaces.natives.reclaimable_bytes +
 					disk.surfaces.backups.reclaimable_bytes,
 			);
+		} finally {
+			await fsp.rm(fixture.root, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("gjc gc --disk host-stored transcript blob liveness", () => {
+	test("keeps a blob referenced only by a configured host-store transcript", async () => {
+		const fixture = await makeTestRoot();
+		const envNames = [HOST_SESSION_STORAGE_MODULE_ENV, "GJC_TEST_VAULT_DIR", "GJC_TEST_VAULT_LOGICAL_ROOT"] as const;
+		const previous = Object.fromEntries(envNames.map(name => [name, process.env[name]]));
+		try {
+			const vault = path.join(fixture.root, "vault");
+			const vaultModule = path.join(import.meta.dir, "fixtures", "host-session-vault-module.ts");
+			await fsp.mkdir(vault, { recursive: true });
+			process.env.GJC_TEST_VAULT_DIR = vault;
+			process.env.GJC_TEST_VAULT_LOGICAL_ROOT = fixture.sessionsRoot;
+			resetHostSessionStorageForTests();
+			fixture.env[HOST_SESSION_STORAGE_MODULE_ENV] = vaultModule;
+			const hash = await writeBlob(fixture, "host-transcript payload", 5);
+			const transcript = [
+				JSON.stringify({ type: "session", version: 3, id: "hosted-1", cwd: fixture.root }),
+				JSON.stringify({ type: "message", role: "user", content: `blob:sha256:${hash}` }),
+			].join("\n");
+			await fsp.writeFile(path.join(vault, "hosted-1.jsonl"), `${transcript}\n`);
+			const report = await runDisk(fixture, ["--disk", "--prune", "--json"]);
+			const disk = requireDisk(report);
+			expect(reasonById(disk, "blobs").get(hash)).toBe("keep:referenced_by_surviving_session");
+			expect(await Bun.file(path.join(fixture.blobsDir, hash)).exists()).toBe(true);
+		} finally {
+			for (const name of envNames) {
+				const value = previous[name];
+				if (value === undefined) delete process.env[name];
+				else process.env[name] = value;
+			}
+			resetHostSessionStorageForTests();
+			await fsp.rm(fixture.root, { recursive: true, force: true });
+		}
+	});
+
+	test("withholds blob prune when the index records host-bound sessions the gc process cannot read", async () => {
+		const fixture = await makeTestRoot();
+		try {
+			const hash = await writeBlob(fixture, "unreadable host-store payload", 5);
+			const index = new SessionIndex(fixture.agentDir);
+			await index.append({
+				type: "host_registered",
+				sessionId: "hosted-indexed",
+				locator: { cwd: fixture.root, worktreeRoot: null, stateRoot: fixture.agentDir },
+				endpointGeneration: 0,
+				pid: process.pid,
+				hostStorageModule: path.join(fixture.root, "host-store.mjs"),
+			});
+			const report = await runDisk(fixture, ["--disk", "--prune", "--json"]);
+			const disk = requireDisk(report);
+			expect(reasonById(disk, "blobs").get(hash)).toBe(
+				"keep:withheld_evidence_incomplete: host_store_references_unavailable",
+			);
+			expect(await Bun.file(path.join(fixture.blobsDir, hash)).exists()).toBe(true);
 		} finally {
 			await fsp.rm(fixture.root, { recursive: true, force: true });
 		}

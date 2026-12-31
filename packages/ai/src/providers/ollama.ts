@@ -1,4 +1,5 @@
 import { extractHttpStatusFromError, fetchWithRetry } from "@gajae-code/utils";
+import { modelUsesSampledVideoFrames } from "../model-thinking";
 import { getEnvApiKey } from "../stream";
 import type {
 	Api,
@@ -249,7 +250,10 @@ function convertMessages(model: Model<"ollama-chat">, context: Context): OllamaM
 	messages.push(...context.messages);
 	const isCloud = model.provider === "ollama-cloud";
 	const supportsImages = model.input.includes("image");
-	return transformMessages(messages, model).map(msg => {
+	return transformMessages(messages, model, undefined, {
+		sampledVideoFrames:
+			modelUsesSampledVideoFrames(model) && context.tools?.some(tool => tool.name === "video_read") === true,
+	}).map(msg => {
 		const converted = convertMessage(msg, supportsImages);
 		// Ollama cloud rejects requests when assistant history messages contain the `thinking`
 		// field — it's valid in model responses but not accepted as a history input. Strip it

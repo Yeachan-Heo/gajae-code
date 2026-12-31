@@ -4,6 +4,10 @@ export type GoalStatus = "active" | "paused" | "complete" | "dropped";
 
 export type GoalProvenance = { source: "ultragoal"; runId: string; goalId: string } | { source: "user" };
 
+export function isInheritedUltragoalGoal(goal: Goal | undefined, sessionId: string): boolean {
+	return goal?.provenance?.source === "ultragoal" && goal.provenance.runId !== sessionId;
+}
+
 export interface Goal {
 	id: string;
 	objective: string;
@@ -13,6 +17,29 @@ export interface Goal {
 	createdAt: number;
 	updatedAt: number;
 	provenance?: GoalProvenance;
+}
+
+export const ORDINARY_GOAL_OPERATIONS = ["create", "get", "resume", "pause", "complete", "drop"] as const;
+export type OrdinaryGoalOperation = (typeof ORDINARY_GOAL_OPERATIONS)[number];
+export function isOrdinaryGoalOperation(value: unknown): value is OrdinaryGoalOperation {
+	return typeof value === "string" && (ORDINARY_GOAL_OPERATIONS as readonly string[]).includes(value);
+}
+
+export interface GoalOperateInputError {
+	code: "invalid_input";
+	message: string;
+}
+
+export function validateOrdinaryGoalOperateInput(input: Record<string, unknown>): GoalOperateInputError | undefined {
+	if (Object.hasOwn(input, "force"))
+		return { code: "invalid_input", message: "Confirm /goal drop --force in the owning terminal instead." };
+	if (Object.keys(input).some(key => key !== "op" && key !== "objective"))
+		return { code: "invalid_input", message: "mode.goal.operate accepts only ordinary op and objective fields." };
+	if (!isOrdinaryGoalOperation(input.op))
+		return { code: "invalid_input", message: "mode.goal.operate requires a supported op." };
+	if (input.objective !== undefined && typeof input.objective !== "string")
+		return { code: "invalid_input", message: "mode.goal.operate objective must be a string." };
+	return undefined;
 }
 
 export interface GoalModeState {

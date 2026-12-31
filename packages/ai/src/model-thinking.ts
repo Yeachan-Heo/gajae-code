@@ -1,3 +1,4 @@
+import { $credentialEnv } from "@gajae-code/utils";
 import { supportsBedrockClaudePromptCaching } from "./bedrock-claude-cache-policy";
 import {
 	CODEX_GENERIC_CONTEXT_WINDOW,
@@ -756,8 +757,24 @@ function anthropicModelHasRealXHighEffort<TApi extends Api>(model: ApiModel<TApi
 	return false;
 }
 
+function isGeminiModelId(modelId: string): boolean {
+	const id = getCanonicalModelId(modelId).toLowerCase();
+	return id === "gemini" || id.startsWith("gemini-") || id.startsWith("gemini.") || id.startsWith("gemini_");
+}
+
 function applyGeneratedModelPolicy(model: ApiModel<Api>, parsedModel: ParsedModel): void {
-	if ((isAstraVideoEndpoint(model) || modelSupportsCodexVideoFrames(model)) && !model.input.includes("audio")) {
+	if (isGeminiModelId(model.id)) {
+		// Advertise video only when this route can deliver it: inline on the official
+		// Google APIs, or sampled frames where the existing sampled-frame rules allow.
+		const candidate = model.input.includes("video") ? model : { ...model, input: [...model.input, "video" as const] };
+		const supportsVideo = modelSupportsInlineVideo(candidate) || modelUsesSampledVideoFrames(candidate);
+		if (supportsVideo && !model.input.includes("video")) {
+			model.input = [...model.input, "video"];
+		} else if (!supportsVideo && model.input.includes("video")) {
+			model.input = model.input.filter(item => item !== "video");
+		}
+	}
+	if ((isAstraVideoEndpoint(model) || isAstraCodexVideoEndpoint(model)) && !model.input.includes("audio")) {
 		model.input = [...model.input, "audio"];
 	}
 	if (isAstraVideoEndpoint(model) && !(model.compat && "supportsVideoRead" in model.compat)) {
@@ -1356,6 +1373,62 @@ function isAstraVideoEndpoint(model: ApiModel<Api>, resolvedBaseUrl?: string): b
 	return true;
 }
 
+const GOOGLE_OFFICIAL_HOST = "generativelanguage.googleapis.com";
+const GOOGLE_OFFICIAL_API_PATH = "/v1beta";
+
+/** Exact official Google API endpoint. Any custom host, path, or credential redirect stays unverified. */
+function isOfficialGoogleApiBase(baseUrl: string | undefined): boolean {
+	const trimmed = baseUrl?.trim();
+	if (!trimmed) return true;
+	let url: URL | null;
+	try {
+		url = URL.parse(trimmed);
+	} catch {
+		return false;
+	}
+	if (!url) return false;
+	if (
+		url.protocol !== "https:" ||
+		url.host !== GOOGLE_OFFICIAL_HOST ||
+		url.username ||
+		url.password ||
+		url.search ||
+		url.hash
+	) {
+		return false;
+	}
+	const apiPath = url.pathname.replace(/\/+$/, "");
+	return apiPath === GOOGLE_OFFICIAL_API_PATH || apiPath === "/v1";
+}
+
+/**
+ * Whether the catalog declares inline video input for this model.
+ * The capability alone never authorizes transmission on an unverified route.
+ */
+export function modelSupportsVideoInput(model: ApiModel<Api> | null | undefined): boolean {
+	return model?.input.includes("video") ?? false;
+}
+
+/**
+ * Inline video is verified only for Gemini on the official Google APIs:
+ * `google-generative-ai` (GenerateContent inlineData) and `google-interactions`
+ * (Interactions `type: "video"` content). Vertex AI stays on sampled frames because
+ * this route is not verified against an official video-input contract.
+ * https://ai.google.dev/gemini-api/docs/video-understanding
+ */
+export function modelSupportsInlineVideo(model: ApiModel<Api> | null | undefined, resolvedBaseUrl?: string): boolean {
+	if (!model || !modelSupportsVideoInput(model)) return false;
+	if (model.wireModelId !== undefined && model.wireModelId !== model.id) return false;
+	const verifiedRoute =
+		(model.provider === "google" && model.api === "google-generative-ai") ||
+		(model.provider === "google-ai-ultra" && model.api === "google-interactions");
+	if (!verifiedRoute) return false;
+	for (const baseUrl of [model.baseUrl, resolvedBaseUrl]) {
+		if (!isOfficialGoogleApiBase(baseUrl)) return false;
+	}
+	return true;
+}
+
 /** Check both catalog and resolved endpoint: credentials can redirect an otherwise official model. */
 export function modelSupportsVideoRead(model: ApiModel<Api> | null | undefined, resolvedBaseUrl?: string): boolean {
 	return (
@@ -1366,40 +1439,104 @@ export function modelSupportsVideoRead(model: ApiModel<Api> | null | undefined, 
 	);
 }
 
-/** ChatGPT Codex rejects native video_read. Only this verified route receives sampled images. */
-export function modelSupportsCodexVideoFrames(model: ApiModel<Api> | null | undefined): boolean {
+/** Verified official Codex route. It rejects the native video tool; audio stays limited to Astra there. */
+function isAstraCodexVideoEndpoint(model: ApiModel<Api>, resolvedBaseUrl?: string): boolean {
 	if (
-		model?.provider !== "openai-codex" ||
+		model.provider !== "openai-codex" ||
 		model.api !== "openai-codex-responses" ||
 		model.id !== "gpt-6.3-astra" ||
 		(model.wireModelId ?? model.id) !== model.id ||
 		!model.input.includes("image")
 	)
 		return false;
-	if (!model.baseUrl) return true;
-	const url = URL.parse(model.baseUrl);
+	for (const baseUrl of [model.baseUrl, resolvedBaseUrl]) {
+		if (!baseUrl) continue;
+		const url = URL.parse(baseUrl);
+		if (
+			!(
+				url?.origin === "https://chatgpt.com" &&
+				!url.username &&
+				!url.password &&
+				!url.search &&
+				!url.hash &&
+				/^\/backend-api(?:\/codex(?:\/responses)?)?\/*$/.test(url.pathname)
+			)
+		)
+			return false;
+	}
+	return true;
+}
+
+export interface SampledVideoFrameOptions {
+	/** Explicit Antigravity ACP mode override; otherwise resolved from GJC_AGY_MODE (default bridge). */
+	antigravityAcpMode?: "bridge" | "agent";
+}
+
+function antigravityAcpAgentMode(options?: SampledVideoFrameOptions): boolean {
+	const configured = options?.antigravityAcpMode;
+	if (configured !== undefined) return configured === "agent";
+	return $credentialEnv("GJC_AGY_MODE")?.trim().toLowerCase() === "agent";
+}
+
+function isOllamaRoute(model: ApiModel<Api>): boolean {
+	return model.provider === "ollama" || model.provider === "ollama-cloud" || model.api === "ollama-chat";
+}
+
+/**
+ * Image-capable models that can call tools receive sampled timestamped frames
+ * instead of the native video tool. Tool-calling is enforced at request boundaries by
+ * requiring the local `video_read` tool; image generation models are excluded, as are
+ * providers and modes that cannot use the local follow-up tool (see below).
+ */
+export function modelSupportsSampledVideoFrames(
+	model: ApiModel<Api> | null | undefined,
+	options?: SampledVideoFrameOptions,
+): boolean {
+	if (!model?.input.includes("image")) return false;
+	if (model.supportsTools === false) return false;
+	// Ollama's /api/show advertises `tools` independently of `vision`. Only trust the route
+	// when discovery explicitly confirmed tool calling; never infer it from image input.
+	if (isOllamaRoute(model) && model.supportsTools !== true) return false;
+	// Kiro wire messages carry images only on userInputMessage (max 4, 3.75 MB base64) and
+	// its tool results are text-only, so sampled video frames cannot be delivered reliably.
+	if (model.provider === "kiro" || model.api === "kiro-codewhisperer-stream") return false;
+	// Devin ACP executes its own tools and GJC never re-executes Devin tool calls, so the
+	// local video_read follow-up tool is not callable during a Devin turn.
+	if (model.provider === "devin" || model.api === "devin-acp") return false;
+	// Antigravity agent mode runs its own agent with provider-resolved tool calls, so the
+	// local video_read follow-up never dispatches. Bridge mode publishes GJC tools via MCP.
+	if (model.api === "antigravity-acp" && antigravityAcpAgentMode(options)) return false;
+	return model.output === undefined || model.output.includes("text");
+}
+
+/** Whether the active route must use the sampled-frame transport instead of native video_read. */
+export function modelUsesSampledVideoFrames(
+	model: ApiModel<Api> | null | undefined,
+	resolvedBaseUrl?: string,
+	options?: SampledVideoFrameOptions,
+): boolean {
 	return (
-		url?.origin === "https://chatgpt.com" &&
-		!url.username &&
-		!url.password &&
-		!url.search &&
-		!url.hash &&
-		/^\/backend-api(?:\/codex(?:\/responses)?)?\/*$/.test(url.pathname)
+		modelSupportsSampledVideoFrames(model, options) &&
+		!modelSupportsVideoRead(model, resolvedBaseUrl) &&
+		!modelSupportsInlineVideo(model, resolvedBaseUrl)
 	);
 }
 
 /** Only verified Astra routes accept inline sound. Never infer support from an alias or an image capability. */
 export function modelSupportsAudioInput(model: ApiModel<Api> | null | undefined, resolvedBaseUrl?: string): boolean {
 	if (!model?.input.includes("audio")) return false;
-	return (
-		isAstraVideoEndpoint(model, resolvedBaseUrl) ||
-		(modelSupportsCodexVideoFrames(model) &&
-			(!resolvedBaseUrl || modelSupportsCodexVideoFrames({ ...model, baseUrl: resolvedBaseUrl })))
-	);
+	return isAstraVideoEndpoint(model, resolvedBaseUrl) || isAstraCodexVideoEndpoint(model, resolvedBaseUrl);
 }
 
-export function modelSupportsVideoAttachments(model: ApiModel<Api> | null | undefined): boolean {
-	return modelSupportsVideoRead(model) || modelSupportsCodexVideoFrames(model);
+export function modelSupportsVideoAttachments(
+	model: ApiModel<Api> | null | undefined,
+	resolvedBaseUrl?: string,
+): boolean {
+	return (
+		modelSupportsVideoRead(model, resolvedBaseUrl) ||
+		modelSupportsInlineVideo(model, resolvedBaseUrl) ||
+		modelSupportsSampledVideoFrames(model)
+	);
 }
 
 /** The endpoints whose operators ship the experimental persistent contract. */

@@ -26,6 +26,7 @@ import {
 	notificationConfigFromFile,
 	resolveNotificationProvider,
 } from "./config";
+import { DAEMON_RECOVERY_RESTART_ENV } from "./daemon-recovery-fence";
 import { doctorDaemonIdentityMatches, doctorDaemonOccupancySettled } from "./doctor-daemon-restart";
 
 export interface ChatDaemonRuntimeHandle {
@@ -214,6 +215,9 @@ export async function runChatDaemonInternal(
 		}))
 	)
 		return;
+	// The recovery grant is single-purpose for initial ownership publication;
+	// descendants spawned by the live daemon must not inherit it.
+	delete process.env[DAEMON_RECOVERY_RESTART_ENV];
 
 	let incarnation: string | undefined;
 	let runtime: ChatDaemonRuntimeHandle | undefined;

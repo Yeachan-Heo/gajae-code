@@ -1,6 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
+import { validateOrdinaryGoalOperateInput } from "../../goals/state";
 import { PROVIDER_HUMAN_REPLY_ATTESTATION_TYPE, providerHumanReplyProof } from "../provider-human-reply-proof";
-import { SECURE_LOCAL_PROOF_FIELD, secureLocalFrameOperation } from "../secure-local-controls";
+import {
+	EXECUTION_APPROVAL_PROOF_FIELD,
+	SECURE_LOCAL_PROOF_FIELD,
+	secureLocalFrameOperation,
+} from "../secure-local-controls";
 import { lifecycleFingerprint } from "./lifecycle-fingerprint";
 
 export type SdkErrorCode =
@@ -177,6 +182,10 @@ export interface SdkClientOptions {
 	deadline?: number;
 	/** Optional client capabilities sent in the protocol hello handshake. */
 	capabilities?: readonly string[];
+	/** Request the broker-issued ACP parent-enrollment capability for this connection. */
+	acpParentEnrollment?: boolean;
+	/** Private ACP bootstrap credential; required before the broker issues the capability. */
+	acpBootstrapToken?: string;
 	/** Notification-provider credential used to attest this connection for human-blocked replies. */
 	providerHumanReplyCredential?: string;
 
@@ -393,6 +402,9 @@ export class SdkClient {
 	readonly #closeGraceMs: number;
 	readonly #deadline?: number;
 	readonly #capabilities?: readonly string[];
+	readonly #acpParentEnrollment: boolean;
+	readonly #acpBootstrapToken?: string;
+	#acpParentCapability?: string;
 	readonly #providerHumanReplyCredential?: string;
 	#currentSocketRecord: Incarnation | null = null;
 	#opening: Cycle | null = null;
@@ -422,6 +434,8 @@ export class SdkClient {
 		this.#deadline =
 			typeof options.deadline === "number" && Number.isFinite(options.deadline) ? options.deadline : undefined;
 		this.#capabilities = options.capabilities;
+		this.#acpParentEnrollment = options.acpParentEnrollment === true;
+		this.#acpBootstrapToken = options.acpBootstrapToken;
 		this.#providerHumanReplyCredential =
 			typeof options.providerHumanReplyCredential === "string" && options.providerHumanReplyCredential.length > 0
 				? options.providerHumanReplyCredential
@@ -528,17 +542,30 @@ export class SdkClient {
 		return current?.idleReleaseV1 === true && this.#isActive(current);
 	}
 
-	/** Whether the current authenticated host hello advertised a capability. */
-	hasHostCapability(capability: string): boolean {
+	/** True when the current server hello advertised the named capability. */
+	supportsCapability(capability: string): boolean {
 		const current = this.#currentSocketRecord;
 		return this.#isActive(current) && current?.capabilities?.has(capability) === true;
 	}
 
+	/** Whether the current authenticated host hello advertised a capability. */
+	hasHostCapability(capability: string): boolean {
+		return this.supportsCapability(capability);
+	}
+
+	/** Broker-issued capability for ACP parent enrollment on the active connection. */
+	get acpParentCapability(): string | undefined {
+		return this.#acpParentCapability;
+	}
 	async control(
 		operation: string,
 		input: Record<string, unknown> = {},
 		options: SdkRequestOptions = {},
 	): Promise<unknown> {
+		if (operation === "mode.goal.operate") {
+			const invalid = validateOrdinaryGoalOperateInput(input);
+			if (invalid) throw new SdkClientError(invalid.code, invalid.message);
+		}
 		return await this.#request(
 			{
 				type: "control_request",
@@ -688,13 +715,18 @@ export class SdkClient {
 		frame = snapshot as Frame;
 		if (frame.type === "query_request" && Object.hasOwn(frame, "operation"))
 			throw new SdkClientError("invalid_input", "Query requests cannot shadow their query with an operation.");
-		// Only secure-local frames preserve the exact correlation identity covered
-		// by their proof. A proof field on an ordinary request grants no identity.
-		const signed = secureLocalFrameOperation(frame) !== undefined && Object.hasOwn(frame, SECURE_LOCAL_PROOF_FIELD);
-		if (
-			signed &&
-			(typeof frame[SECURE_LOCAL_PROOF_FIELD] !== "string" || typeof frame.id !== "string" || frame.id.length === 0)
-		)
+		// Only frames carrying a supported SDK proof preserve the exact correlation
+		// identity covered by that proof. A proof field on an ordinary request
+		// grants no identity.
+		const secureLocalSigned =
+			secureLocalFrameOperation(frame) !== undefined && Object.hasOwn(frame, SECURE_LOCAL_PROOF_FIELD);
+		const executionApprovalSigned =
+			frame.type === "control_request" &&
+			frame.operation === "workflow.gate_answer" &&
+			Object.hasOwn(frame, EXECUTION_APPROVAL_PROOF_FIELD);
+		const signed = secureLocalSigned || executionApprovalSigned;
+		const proofField = secureLocalSigned ? SECURE_LOCAL_PROOF_FIELD : EXECUTION_APPROVAL_PROOF_FIELD;
+		if (signed && (typeof frame[proofField] !== "string" || typeof frame.id !== "string" || frame.id.length === 0))
 			throw new SdkClientError(
 				"invalid_input",
 				"Signed SDK requests require an exact nonempty correlation identity.",
@@ -1065,6 +1097,10 @@ export class SdkClient {
 		try {
 			const url = new URL(this.#url);
 			url.searchParams.set("token", this.#token);
+			if (this.#acpParentEnrollment && this.#acpBootstrapToken) {
+				url.searchParams.set("acpParentEnrollment", "1");
+				url.searchParams.set("acpBootstrap", this.#acpBootstrapToken);
+			}
 			const socket = new WebSocket(url);
 			const incarnation: Incarnation = {
 				generation: ++this.#incarnationGeneration,
@@ -1383,6 +1419,12 @@ export class SdkClient {
 		);
 		incarnation.capabilities = capabilities;
 		incarnation.idleReleaseV1 = capabilities.has("session.release_idle.v1");
+		this.#acpParentCapability =
+			this.#acpParentEnrollment &&
+			typeof frame.acpParentCapability === "string" &&
+			frame.acpParentCapability.length > 0
+				? frame.acpParentCapability
+				: undefined;
 		this.connectionId = connectionId;
 		incarnation.phase = "active";
 		this.#currentSocketRecord = incarnation;
@@ -1394,8 +1436,8 @@ export class SdkClient {
 		incarnation.rejectHello = undefined;
 		if (deferSettlement && resolveHello) this.#deferMessageSettlement(resolveHello);
 		else resolveHello?.();
-		// Replay consumers must hold live frames immediately, even when the hello
-		// promise settles on a later task to avoid re-entering Bun's receiver.
+		// Reconnect observers must arm their replay barriers before the next live
+		// frame arrives; only promise settlement needs to yield past the receiver.
 		if (reconnecting) this.#notifyReconnectHandlers();
 	}
 

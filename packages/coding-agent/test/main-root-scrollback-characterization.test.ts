@@ -1,5 +1,6 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test, vi } from "bun:test";
 import * as path from "node:path";
+import { defaultMessageQueueKeysForPlatform, KeybindingsManager } from "@gajae-code/coding-agent/config/keybindings";
 import { type MainRootCheckpoint, runMainRootScrollbackScenario } from "./helpers/main-root-scrollback";
 
 const goldenPath = path.join(import.meta.dirname, "fixtures", "tui", "main-root-scrollback-golden.json");
@@ -14,7 +15,13 @@ const goldenPath = path.join(import.meta.dirname, "fixtures", "tui", "main-root-
 describe("main root scrollback characterization", () => {
 	test("full scrollback plus screen matches the pre-extraction baseline across dialogs, streaming, manual history and resize", async () => {
 		const expected = (await Bun.file(goldenPath).json()) as MainRootCheckpoint[];
-		const actual = await runMainRootScrollbackScenario();
+		// The scenario renders Linux hints. Pin the effective binding too, independent of host and user remaps.
+		const bindings = vi
+			.spyOn(KeybindingsManager, "create")
+			.mockImplementation(() =>
+				KeybindingsManager.inMemory({ "app.message.queue": defaultMessageQueueKeysForPlatform("linux") }),
+			);
+		const actual = await runMainRootScrollbackScenario().finally(() => bindings.mockRestore());
 		expect(actual.map(checkpoint => checkpoint.name)).toEqual(expected.map(checkpoint => checkpoint.name));
 		for (let index = 0; index < expected.length; index++) {
 			expect(actual[index]?.scrollback).toEqual(expected[index]?.scrollback);

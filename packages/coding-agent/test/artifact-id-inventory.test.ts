@@ -56,6 +56,31 @@ describe.skipIf(process.platform !== "darwin" && process.platform !== "linux")("
 		expect(capture).toHaveBeenCalledTimes(4);
 	});
 
+	it("accepts a sign-extended Windows device id for an unchanged directory", async () => {
+		const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "artifact-inventory-signed-device-"));
+		const root = managedDirectoryRoot(dir);
+		const store = {
+			dir,
+			subtreeRootAuthority: { ...root, dev: 0xffffffffn },
+			verifyRootSecurity() {},
+			captureArtifactDescriptor: () => null,
+		} as unknown as ManagedSessionDescendantStore;
+		const platform = Object.getOwnPropertyDescriptor(process, "platform");
+		const lstatSync = fs.lstatSync.bind(fs);
+		try {
+			Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+			vi.spyOn(fs, "lstatSync").mockImplementation(((target: fs.PathLike, options?: fs.StatSyncOptions) => {
+				const stat = lstatSync(target, options) as fs.BigIntStats;
+				if (typeof stat.dev !== "bigint" || path.resolve(String(target)) !== path.resolve(dir)) return stat;
+				return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { dev: -1n }) as fs.BigIntStats;
+			}) as typeof fs.lstatSync);
+			expect(await inventoryArtifactIds(store)).toMatchObject({ distinctIdCount: 0, observedNextIdLowerBound: 0n });
+		} finally {
+			if (platform) Object.defineProperty(process, "platform", platform);
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	it("counts an oversized sparse payload and reports exhaustion exactly", async () => {
 		const store = openStore();
 		leaf(store, `${Number.MAX_SAFE_INTEGER}.tool.log`, MANAGED_ARTIFACT_MAX_FILE_BYTES + 1);

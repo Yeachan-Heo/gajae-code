@@ -5,7 +5,13 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getTrustedHomeDir } from "@gajae-code/utils";
-import { deleteEmbeddedSession } from "../src/sdk";
+import {
+	deleteEmbeddedSession,
+	readEmbeddedSessionMetadata,
+	resumeMissingExplicitSessionDeletion,
+	resumeMissingManagedSessionDeletion,
+} from "../src/sdk";
+import { CURRENT_SESSION_VERSION } from "../src/sdk/session-readonly/format";
 import {
 	bindManagedCandidateDigest,
 	listManagedCandidates,
@@ -23,9 +29,11 @@ import {
 	prepareRuntimeLockDirectory,
 	SessionDeleteVerificationError,
 	type SessionDerivedTranscriptIdentity,
+	type SessionStorageFileIdentity,
 	type SessionStorageSecurityContext,
 } from "../src/session/session-storage";
 
+const MKFIFO = process.platform === "win32" ? null : Bun.which("mkfifo");
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
 	while (cleanups.length) await cleanups.pop()?.();
@@ -36,6 +44,18 @@ const exists = (target: string) =>
 		() => true,
 		() => false,
 	);
+
+async function transcriptIdentity(file: string): Promise<SessionStorageFileIdentity> {
+	const [stat, bytes] = await Promise.all([fs.stat(file, { bigint: true }), fs.readFile(file)]);
+	return {
+		dev: stat.dev,
+		ino: stat.ino,
+		mtimeNs: stat.mtimeNs,
+		size: Number(stat.size),
+		sha256: createHash("sha256").update(bytes).digest("hex"),
+	};
+}
+
 const republishedTranscript = `${JSON.stringify({ type: "session", id: "republished-session", cwd: "/republished" })}\n`;
 
 /** A persisted managed transcript that no process holds. */
@@ -228,6 +248,47 @@ test.each([
 });
 
 test.each([
+	true,
+	undefined,
+] as const)("expected identity refuses a same-ID append and current evidence permits deletion (managed=%s)", async managed => {
+	const { file, sessionId } = await transcript();
+	const artifactsDir = file.slice(0, -6);
+	const artifact = path.join(artifactsDir, "keep.txt");
+	const sidecar = `${file}.spill.capture-stale`;
+	await fs.mkdir(artifactsDir, { recursive: true });
+	await Promise.all([fs.writeFile(artifact, "keep"), fs.writeFile(sidecar, "keep sidecar")]);
+	const originalIdentity = await transcriptIdentity(file);
+	const appended = `${JSON.stringify({
+		type: "message",
+		id: "appended-turn",
+		message: { role: "user", content: "later turn", timestamp: 2 },
+	})}\n`;
+	await fs.appendFile(file, appended);
+	const changedBytes = await fs.readFile(file);
+	expect(JSON.parse(changedBytes.toString("utf8").split("\n", 1)[0]!).id).toBe(sessionId);
+	await expect(
+		deleteEmbeddedSession(file, {
+			managed,
+			expectedSessionId: sessionId,
+			expectedIdentity: originalIdentity,
+		}),
+	).rejects.toMatchObject({ kind: "identity" });
+	expect((await fs.readFile(file)).equals(changedBytes)).toBe(true);
+	expect(await fs.readFile(artifact, "utf8")).toBe("keep");
+	expect(await fs.readFile(sidecar, "utf8")).toBe("keep sidecar");
+	const currentIdentity = await transcriptIdentity(file);
+	expect(currentIdentity.sha256).not.toBe(originalIdentity.sha256);
+	await deleteEmbeddedSession(file, {
+		managed,
+		expectedSessionId: sessionId,
+		expectedIdentity: currentIdentity,
+	});
+	expect(await exists(file)).toBe(false);
+	expect(await exists(artifactsDir)).toBe(false);
+	expect(await exists(sidecar)).toBe(false);
+});
+
+test.each([
 	false,
 	true,
 ])("managed cleanup does not adopt a staged payload added after capture (existing=%s)", async existing => {
@@ -402,23 +463,45 @@ test("managed replay accepts canonical retained evidence without granting replac
 	}
 }, 30_000);
 
-test("SDK retries a managed spill journal without needing a separate scope open", async () => {
+test("absence-only replay refuses a same-ID transcript and unapproved payload without a tombstone", async () => {
 	const { file, sessionId } = await transcript();
+	const bytes = await Bun.file(file).text();
+	const spill = `${file}.spill.capture-later`;
+	await fs.unlink(file);
+	await fs.writeFile(spill, "unapproved");
+	const resume = () => resumeMissingManagedSessionDeletion(file, sessionId);
+	await expect(resume()).rejects.toMatchObject({ kind: "artifacts" });
+	await fs.writeFile(file, bytes);
+	await expect(resume()).rejects.toMatchObject({ kind: "identity" });
+	expect(await Bun.file(file).text()).toBe(bytes);
+	expect(await Bun.file(spill).text()).toBe("unapproved");
+	await fs.unlink(file);
+	await fs.unlink(spill);
+	await expect(resume()).resolves.toBeUndefined();
+});
+
+test.each([
+	"delete",
+	"absence-only",
+] as const)("SDK retries a managed spill journal without needing a separate scope open (%s)", async mode => {
+	const { file, sessionId } = await transcript();
+	const retry = (expectedSessionId: string) =>
+		mode === "absence-only"
+			? resumeMissingManagedSessionDeletion(file, expectedSessionId)
+			: deleteEmbeddedSession(file, { managed: true, expectedSessionId });
 	const spill = `${file}.spill.capture-original`;
 	await fs.writeFile(spill, "original");
 	const child = crashManagedDeletionAfterTranscriptUnlink(file, sessionId);
 	expect(child.exitCode, child.stderr.toString()).toBe(86);
-	await expect(
-		deleteEmbeddedSession(file, { managed: true, expectedSessionId: "another-session" }),
-	).rejects.toMatchObject({
+	await expect(retry("another-session")).rejects.toMatchObject({
 		kind: "artifacts",
 		message: "Managed session cleanup is pending",
 	});
 	expect(await fs.readFile(spill, "utf8")).toBe("original");
-	await deleteEmbeddedSession(file, { managed: true, expectedSessionId: sessionId });
+	await retry(sessionId);
 	expect(await exists(spill)).toBe(false);
 	await fs.writeFile(spill, "replacement");
-	await deleteEmbeddedSession(file, { managed: true, expectedSessionId: sessionId });
+	await retry(sessionId);
 	expect(await fs.readFile(spill, "utf8")).toBe("replacement");
 }, 30000);
 
@@ -437,6 +520,27 @@ test.each([
 	expect(await exists(file)).toBe(false);
 	expect(await exists(spill)).toBe(false);
 	expect(await fs.readFile(`${file}.spill.capture-new`, "utf8")).toBe("keep");
+}, 30000);
+
+test("an interrupted managed deletion refuses a different expected identity", async () => {
+	const { file, sessionId } = await transcript();
+	const child = crashManagedDeletionAfterTranscriptUnlink(file, sessionId, false, true);
+	expect(child.exitCode, child.stderr.toString()).toBe(86);
+	expect(await exists(file)).toBe(true);
+	const wrong = { ...(await transcriptIdentity(file)), sha256: "0".repeat(64) };
+	await expect(
+		deleteEmbeddedSession(file, { managed: true, expectedSessionId: sessionId, expectedIdentity: wrong }),
+	).rejects.toThrow();
+	expect(await exists(file)).toBe(true);
+}, 30000);
+
+test("an interrupted managed deletion resumes with the matching expected identity", async () => {
+	const { file, sessionId } = await transcript();
+	const child = crashManagedDeletionAfterTranscriptUnlink(file, sessionId, false, true);
+	expect(child.exitCode, child.stderr.toString()).toBe(86);
+	const expectedIdentity = await transcriptIdentity(file);
+	await deleteEmbeddedSession(file, { managed: true, expectedSessionId: sessionId, expectedIdentity });
+	expect(await exists(file)).toBe(false);
 }, 30000);
 
 test("a displaced managed transcript cannot be certified by absence", async () => {
@@ -1073,7 +1177,22 @@ await deleteEmbeddedSession(${JSON.stringify(file)},{expectedSessionId:${JSON.st
 	expect(await fs.readFile(spill, "utf8")).toBe("replacement");
 }, 30000);
 
+test("resume-only explicit cleanup never captures unapproved artifacts or deletes a live same-ID replacement", async () => {
+	const { cwd, file, sessionId } = await transcript();
+	const missing = path.join(cwd, "missing.jsonl");
+	const resume = () => resumeMissingExplicitSessionDeletion(missing, sessionId, { surface: "app" });
+	await resume();
+	const spill = `${missing}.spill.capture-later`;
+	await Bun.write(spill, "later payload");
+	await expect(resume()).rejects.toThrow("cleanup is pending");
+	await fs.copyFile(file, missing);
+	await expect(resume()).rejects.toThrow("occupied");
+	expect(await Bun.file(missing).text()).toBe(await Bun.file(file).text());
+	expect(await Bun.file(spill).text()).toBe("later payload");
+});
+
 test.each([
+	"resume-only",
 	"before-tree-receipt",
 	"tree-receipt",
 	"detached",
@@ -1154,7 +1273,14 @@ await deleteEmbeddedSession(${JSON.stringify(file)},{expectedSessionId:${JSON.st
 		expect(await fs.readFile(spill, "utf8")).toBe("spill");
 		await fs.rename(`${root}.moved`, second);
 	}
-	await deleteEmbeddedSession(file, { expectedSessionId: sessionId });
+	if (phase === "resume-only") {
+		await expect(resumeMissingExplicitSessionDeletion(file, "other-session")).rejects.toThrow("cleanup is pending");
+		expect(await fs.readFile(spill, "utf8")).toBe("spill");
+		await resumeMissingExplicitSessionDeletion(file, sessionId);
+		await resumeMissingExplicitSessionDeletion(file, sessionId);
+	} else {
+		await deleteEmbeddedSession(file, { expectedSessionId: sessionId });
+	}
 	expect(await exists(spill)).toBe(false);
 	expect(await fs.readFile(added, "utf8")).toBe("new");
 	expect(await exists(root)).toBe(false);
@@ -1490,3 +1616,79 @@ test("explicit absent-path deletion rejects a non-.jsonl path and preserves the 
 	expect(await fs.readFile(keptFile, "utf8")).toBe("keep");
 	expect(await fs.readFile(fileTrimmed, "utf8")).toBe("keep");
 });
+
+test("embedded metadata returns only the patched header identity without writing the transcript", async () => {
+	const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-embedding-metadata-")));
+	cleanups.push(() => fs.rm(root, { recursive: true, force: true }));
+	const file = path.join(root, "metadata.jsonl");
+	const records = [
+		{
+			type: "session",
+			version: CURRENT_SESSION_VERSION,
+			id: "metadata-session",
+			cwd: "/original/project",
+			title: "Original title",
+			timestamp: "2026-01-02T03:04:05.000Z",
+			starredPatchVersion: 1,
+		},
+		{ type: "message", id: "first", message: { role: "user", content: "private conversation text" } },
+		{ type: "header_patch", patch: { cwd: "/patched/project", title: "Patched title", starred: true } },
+	];
+	await Bun.write(file, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
+	const before = await fs.stat(file, { bigint: true });
+	const metadata = await readEmbeddedSessionMetadata(file);
+	expect(metadata).toEqual({ id: "metadata-session", cwd: "/patched/project", title: "Patched title" });
+	const after = await fs.stat(file, { bigint: true });
+	expect([after.ino, after.size, after.mtimeNs, after.ctimeNs]).toEqual([
+		before.ino,
+		before.size,
+		before.mtimeNs,
+		before.ctimeNs,
+	]);
+});
+
+test("embedded metadata omits unreadable and headerless transcripts without creating directories", async () => {
+	const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-embedding-metadata-")));
+	cleanups.push(() => fs.rm(root, { recursive: true, force: true }));
+	const missing = path.join(root, "missing", "metadata.jsonl");
+	expect(await readEmbeddedSessionMetadata(missing)).toBeUndefined();
+	await expect(fs.lstat(path.dirname(missing))).rejects.toMatchObject({ code: "ENOENT" });
+	const headerless = path.join(root, "headerless.jsonl");
+	await Bun.write(
+		headerless,
+		`${JSON.stringify({ type: "message", id: "first", message: { role: "user", content: "text" } })}\n`,
+	);
+	expect(await readEmbeddedSessionMetadata(headerless)).toBeUndefined();
+});
+
+test.skipIf(MKFIFO === null)(
+	"embedded metadata rejects a POSIX FIFO without blocking",
+	async () => {
+		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "gjc-embedding-metadata-")));
+		cleanups.push(() => fs.rm(root, { recursive: true, force: true }));
+		const fifo = path.join(root, "metadata.jsonl");
+		const made = Bun.spawnSync([MKFIFO as string, fifo]);
+		expect(made.exitCode).toBe(0);
+		const sdkUrl = new URL("../src/sdk/index.ts", import.meta.url).href;
+		const script = `
+import { readEmbeddedSessionMetadata } from ${JSON.stringify(sdkUrl)};
+const metadata = await readEmbeddedSessionMetadata(process.env.FIFO_PATH);
+if (metadata !== undefined) process.exit(3);
+process.exit(0);
+`;
+		const child = Bun.spawn([process.execPath, "-e", script], {
+			cwd: path.join(import.meta.dir, ".."),
+			env: { ...process.env, FIFO_PATH: fifo },
+			stdout: "ignore",
+			stderr: "pipe",
+		});
+		const timer = setTimeout(() => child.kill(9), 15_000);
+		try {
+			const [code, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+			expect(code, stderr).toBe(0);
+		} finally {
+			clearTimeout(timer);
+		}
+	},
+	20_000,
+);

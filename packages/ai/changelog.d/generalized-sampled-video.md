@@ -1,0 +1,4 @@
+### Changed
+
+- Sampled video frames now work for image-capable, tool-calling models (excluding Kiro and Devin ACP), not only GPT-6.3 Astra on Codex. Eligible providers that accept images carry timestamped preview and follow-up `video_read` frames through their regular image path, including tool-result images where supported; providers whose API cannot place images in tool results keep their existing image handling. Kiro's wire messages cannot reliably deliver sampled frames, and Devin ACP runs its own tools so it cannot call the local `video_read` tool.
+- Native OpenAI Responses video references and audio support are unchanged for GPT-6.3 Astra. Other models and proxies use local `video_read` and sampled frames, and models without verified audio support are told that sound was not included.

@@ -9,6 +9,7 @@ import {
 	withWorkflowStateLock,
 	writeGuardedJsonAtomic,
 	writeGuardedWorkflowEnvelopeAtomic,
+	writeJsonAtomic,
 } from "@gajae-code/coding-agent/gjc-runtime/state-writer";
 import { WORKFLOW_STATE_VERSION } from "@gajae-code/coding-agent/skill-state/workflow-state-contract";
 import { flushDirectoryEntryPath } from "@gajae-code/natives";
@@ -340,6 +341,18 @@ describe("state-writer concurrency (issue #646)", () => {
 		} finally {
 			renameSpy.mockRestore();
 		}
+		expect(await fs.readdir(outside)).toEqual([]);
+	});
+
+	it("writeJsonAtomic durable markers reject symlinked publication ancestors", async () => {
+		if (process.platform === "win32") return;
+		const root = await tempDir();
+		const outside = await tempDir();
+		await fs.mkdir(path.join(root, ".gjc"), { recursive: true });
+		await fs.symlink(outside, path.join(root, ".gjc", "state"), "dir");
+		await expect(
+			writeJsonAtomic(path.join(".gjc", "state", "marker.json"), { held: true }, { cwd: root, durable: true }),
+		).rejects.toThrow(/ELOOP|symbolic|real directory/);
 		expect(await fs.readdir(outside)).toEqual([]);
 	});
 

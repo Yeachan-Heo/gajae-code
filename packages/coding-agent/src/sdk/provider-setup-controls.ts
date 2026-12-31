@@ -10,7 +10,13 @@ import {
 	resolveOAuthStorageProvider,
 } from "@gajae-code/ai/core";
 import { resolveLoopbackOpenAIBaseUrl } from "@gajae-code/ai/utils/discovery/openai-compatible";
-import { isDirectLoopbackHost, isLoopbackHost } from "@gajae-code/ai/utils/loopback-transport";
+import {
+	CUSTOM_PROVIDER_ID,
+	isDirectLoopbackUrlHostname,
+	isLoopbackUrlHostname,
+	urlSuffix,
+	validEndpointUrl,
+} from "@gajae-code/ai/utils/provider-input";
 import { $pickCredentialEnv, $rotatingCredentialEnv } from "@gajae-code/utils/env";
 import { FileLockAcquireError, isPersistentLockFailure } from "../config/file-lock";
 import type { ProviderDiscoveryStatus } from "../config/model-discovery-manager";
@@ -97,6 +103,12 @@ export interface ProviderSetupSaved {
 	credential?: "stored" | "environment" | "unverified" | "unavailable";
 	/** The saved endpoint does not apply: an environment endpoint takes precedence (Azure). */
 	shadowedBy?: "env";
+	/**
+	 * The saved endpoint needs a key before any request to it: discovery did not contact the address.
+	 * Set only by `provider.endpoint.set` from the refresh itself; never inferred from later credential
+	 * state.
+	 */
+	keyRequiredBeforeRequest?: true;
 	/** The changed provider's catalog was fetched from its address and lists models. */
 	catalogRefreshed: boolean;
 	/** Why not, when `catalogRefreshed` is false. */
@@ -110,7 +122,9 @@ export interface ProviderSetupSaved {
  */
 export type ProviderCatalogStatus = "unreachable" | "unauthenticated" | "empty" | "stale" | "config_error";
 
-type CatalogOutcome = { catalogRefreshed: true } | { catalogRefreshed: false; catalogStatus: ProviderCatalogStatus };
+type CatalogOutcome =
+	| { catalogRefreshed: true }
+	| { catalogRefreshed: false; catalogStatus: ProviderCatalogStatus; keyRequiredBeforeRequest?: true };
 
 const DISCOVERY_CATALOG_STATUS: Readonly<Record<ProviderDiscoveryStatus, ProviderCatalogStatus | undefined>> = {
 	ok: undefined,
@@ -196,17 +210,17 @@ function endpointUrl(raw: string, rule: "https" | "loopback" | "https-or-loopbac
 	} catch {
 		invalid("Enter a full address, such as https://example.com/v1.");
 	}
-	if (url.username || url.password || (url.protocol !== "https:" && url.protocol !== "http:"))
+	if (!validEndpointUrl(url))
 		invalid("Enter an address that starts with http:// or https://, without a user name or password.");
-	// An empty `#` or `?` is not reflected in hash/search, so check the text too.
-	if (url.hash || raw.includes("#")) invalid("Remove the # part from the address.");
 	// endpoint.get never returns a query, so one could not be read back or kept.
-	if (url.search || raw.includes("?")) invalid("Remove the ? part from the address.");
+	// An empty `#` or `?` is not reflected in hash/search, so check the raw text too.
+	if (url.hash || raw.includes("#")) invalid("Remove the # part from the address.");
+	if (url.search || urlSuffix(raw) === "query") invalid("Remove the ? part from the address.");
 	// The discovery transport's classifier (as onboarding uses): `localhost`, `*.localhost` and loopback
 	// addresses may use plain http. oMLX and Rapid-MLX only take the addresses their runtime keeps
 	// (`*.localhost` is replaced by the default there), so they use the narrower loopback check.
-	const loopback = isDirectLoopbackHost(url.hostname);
-	if (rule === "loopback" && !isLoopbackHost(url.hostname))
+	const loopback = isDirectLoopbackUrlHostname(url.hostname);
+	if (rule === "loopback" && !isLoopbackUrlHostname(url.hostname))
 		invalid("This provider runs on this computer; use a localhost address.");
 	if (rule === "https" && url.protocol !== "https:") invalid("The address must use https.");
 	if (url.protocol === "http:" && !loopback) invalid("The address must use https unless it is on this computer.");
@@ -350,8 +364,6 @@ function endpointFields(provider: string): readonly ProviderEndpointField[] {
 
 /** Provider ids `provider.endpoint.get/set` accept. */
 export const PROVIDER_ENDPOINT_PROVIDERS: readonly string[] = Object.keys(ENDPOINTS);
-
-const CUSTOM_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 
 /**
  * Trusted, exact-session service for provider registration: presets, custom
@@ -608,13 +620,13 @@ export class ProviderSetupControls {
 		commit: CommitReload,
 		originPin?: () => { provider: string; baseUrl: string } | undefined,
 	): ModelsConfigCommit {
-		return rename => {
+		return (rename, stagedFile) => {
 			try {
 				const auth = this.#session.modelRegistry.authStorage;
 				const pin = originPin?.();
 				const run = (): void => {
 					validate();
-					commit.hold();
+					commit.hold(stagedFile);
 					rename();
 				};
 				if (pin) auth.underCredentialWriteLockWithOriginPin(pin.provider, pin.baseUrl, run);
@@ -736,7 +748,11 @@ export class ProviderSetupControls {
 			if (!this.#current()) return { catalogRefreshed: false, catalogStatus: "unreachable" };
 			await registry.refreshProvider(provider, "online", this.#credentialSessionId);
 		} catch {
-			return { catalogRefreshed: false, catalogStatus: "unreachable" };
+			return {
+				catalogRefreshed: false,
+				catalogStatus: "unreachable",
+				...(needsKey ? { keyRequiredBeforeRequest: true } : {}),
+			};
 		}
 		if (!this.#current()) return { catalogRefreshed: false, catalogStatus: "unreachable" };
 		if (registry.getError()?.id === "models") return { catalogRefreshed: false, catalogStatus: "config_error" };
@@ -744,9 +760,21 @@ export class ProviderSetupControls {
 		// bundled descriptor keep no state: only a fetch from the configured endpoint is a refresh, as
 		// bundled entries or a stale cached catalog would list models after a failed one too.
 		const state = registry.getProviderDiscoveryState(provider);
-		if (needsKey && state?.status === "idle") return { catalogRefreshed: false, catalogStatus: "unauthenticated" };
+		if (state?.status === "unauthenticated" || (needsKey && state?.status === "idle"))
+			return {
+				catalogRefreshed: false,
+				catalogStatus: "unauthenticated",
+				keyRequiredBeforeRequest: true,
+			};
 		const catalogStatus = state ? DISCOVERY_CATALOG_STATUS[state.status] : this.#descriptorCatalogStatus(provider);
-		return catalogStatus ? { catalogRefreshed: false, catalogStatus } : { catalogRefreshed: true };
+		if (!catalogStatus) return { catalogRefreshed: true };
+		return {
+			catalogRefreshed: false,
+			catalogStatus,
+			...(needsKey && state === undefined && catalogStatus === "unreachable"
+				? { keyRequiredBeforeRequest: true }
+				: {}),
+		};
 	}
 
 	#descriptorCatalogStatus(provider: string): ProviderCatalogStatus | undefined {
@@ -951,7 +979,7 @@ export class ProviderSetupControls {
 
 	async #addCustom(input: Record<string, unknown>): Promise<ProviderSetupSaved> {
 		const id = text(input.id, 64, "The provider id is malformed.");
-		if (!CUSTOM_ID.test(id))
+		if (!CUSTOM_PROVIDER_ID.test(id))
 			invalid("The provider id may use lowercase letters, digits, dots, dashes and underscores.");
 		let displayName: string | undefined;
 		if (input.displayName !== undefined) {
@@ -1019,7 +1047,7 @@ export class ProviderSetupControls {
 		const registry = this.#session.modelRegistry;
 		const auth = registry.authStorage;
 		const storageProvider = resolveOAuthStorageProvider(provider);
-		const remote = !isDirectLoopbackHost(new URL(baseUrl).hostname);
+		const remote = !isDirectLoopbackUrlHostname(new URL(baseUrl).hostname);
 		const keepStoredKey = optionalBoolean(input.keepStoredKey);
 		// Resolve every stored key command before taking the lock; inside it nothing runs and a row
 		// added or changed since then counts as no key.
@@ -1180,11 +1208,12 @@ export class ProviderSetupControls {
 			if (transition) await transition.release();
 		}
 		const shadowed = spec.envFirst && spec.env() !== undefined;
+		const catalog = await this.#refresh(provider, commit, needsKey);
 		return {
 			provider,
 			saved: true,
 			...(shadowed ? { shadowedBy: "env" } : {}),
-			...(await this.#refresh(provider, commit, needsKey)),
+			...catalog,
 		};
 	}
 

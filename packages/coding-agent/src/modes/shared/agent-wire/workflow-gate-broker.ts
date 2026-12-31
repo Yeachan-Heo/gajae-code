@@ -119,6 +119,8 @@ export interface WorkflowGateEmitter {
 	/** Whether a connected responder can provide authenticated human-origin execution approval. */
 	hasExecutionApprovalAnswerChannel?(): boolean;
 	registerExecutionApprovalAnswerChannel?(): () => void;
+	/** Subscribe to changes in remote gate/approval answer-channel availability. */
+	onGateAnswerChannelChanged?(listener: () => void): () => void;
 	/** Opens a gate and awaits its answer. Revocation through `options.signal` is required. */
 	emitGate(input: OpenGateInput, options: EmitGateOptions): Promise<unknown>;
 	onGateEmitted?(listener: (gate: WorkflowGate) => void): () => void;
@@ -177,6 +179,7 @@ export class BrokerWorkflowGateEmitter implements WorkflowGateEmitter {
 	readonly #store: GateStore;
 	readonly #emitterHooks: Pick<BrokerHooks, "advance">;
 	#runtimeTurnProvider: (() => string | undefined) | undefined;
+	readonly #answerChannelListeners = new Set<() => void>();
 	#remoteGateAnswerChannelCount = 0;
 	#executionApprovalAnswerChannelCount = 0;
 
@@ -206,8 +209,10 @@ export class BrokerWorkflowGateEmitter implements WorkflowGateEmitter {
 
 	registerRemoteGateAnswerChannel(): () => void {
 		this.#remoteGateAnswerChannelCount += 1;
+		this.#notifyAnswerChannelChanged();
 		return () => {
 			this.#remoteGateAnswerChannelCount = Math.max(0, this.#remoteGateAnswerChannelCount - 1);
+			this.#notifyAnswerChannelChanged();
 		};
 	}
 
@@ -217,9 +222,30 @@ export class BrokerWorkflowGateEmitter implements WorkflowGateEmitter {
 
 	registerExecutionApprovalAnswerChannel(): () => void {
 		this.#executionApprovalAnswerChannelCount += 1;
+		this.#notifyAnswerChannelChanged();
 		return () => {
 			this.#executionApprovalAnswerChannelCount = Math.max(0, this.#executionApprovalAnswerChannelCount - 1);
+			this.#notifyAnswerChannelChanged();
 		};
+	}
+
+	onGateAnswerChannelChanged(listener: () => void): () => void {
+		this.#answerChannelListeners.add(listener);
+		return () => {
+			this.#answerChannelListeners.delete(listener);
+		};
+	}
+
+	#notifyAnswerChannelChanged(): void {
+		for (const listener of [...this.#answerChannelListeners]) {
+			try {
+				listener();
+			} catch (error) {
+				logger.warn("Workflow gate answer-channel listener failed", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
 	}
 
 	setRuntimeTurnProvider(provider: (() => string | undefined) | null): void {

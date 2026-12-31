@@ -427,13 +427,13 @@ export function appendResponsesToolResultMessages<TApi extends Api>(
 	strictResponsesPairing: boolean,
 	knownCallIds: ReadonlySet<string>,
 	customCallIds?: ReadonlySet<string>,
-	options?: { videoFileEnabled?: boolean },
+	options?: { videoFileEnabled?: boolean; audioInput?: boolean },
 ): void {
 	const supportsImages = model.input.includes("image");
 	const imageParts: ResponseInputContent[] = [];
 	const audioParts: ResponseInputContent[] = [];
 	const videoParts: ResponseInputContent[] = [];
-	const supportsAudio = modelSupportsAudioInput(model);
+	const supportsAudio = options?.audioInput ?? modelSupportsAudioInput(model);
 	const supportsNativeVideo = options?.videoFileEnabled === true && modelSupportsVideoRead(model);
 
 	for (const toolResult of toolResults) {
@@ -456,7 +456,7 @@ export function appendResponsesToolResultMessages<TApi extends Api>(
 		}
 		if (supportsNativeVideo) {
 			const videoFile = readVideoFileOutput(toolResult);
-			if (videoFile && videoFile.reference.codexPreview === undefined) {
+			if (videoFile) {
 				const { callId } = normalizeResponsesToolCallId(toolResult.toolCallId);
 				if (strictResponsesPairing && !knownCallIds.has(callId)) continue;
 				videoParts.push(

@@ -2,6 +2,11 @@ import { beforeAll, expect, test } from "bun:test";
 import type { AgentEvent } from "@gajae-code/agent-core";
 import { DEFAULT_WHEEL_LINES, type MouseEvent, type Terminal, TUI, visibleWidth } from "@gajae-code/tui";
 import { Settings } from "../src/config/settings";
+import {
+	formatAttachCommand,
+	formatAttachCommandAffordance,
+	resolveAttachCommandLauncher,
+} from "../src/modes/attach-command";
 import type { JobsOverlayController } from "../src/modes/components/jobs-overlay";
 import { SessionHub } from "../src/modes/components/session-hub";
 import { SessionObserverOverlayComponent } from "../src/modes/components/session-observer-overlay";
@@ -33,6 +38,8 @@ interface FixtureOptions {
 	id?: string;
 	jobs?: JobsSnapshot;
 	withTasks?: boolean;
+	attachAgentDir?: string;
+	copyToClipboard?: (text: string) => unknown;
 }
 
 async function fixture(options: FixtureOptions = {}) {
@@ -116,6 +123,8 @@ async function fixture(options: FixtureOptions = {}) {
 			actions.push(`steer:${id}:${text}`);
 		},
 		requestRender: () => {},
+		attachAgentDir: options.attachAgentDir ?? "/tmp/gjc-agent",
+		copyToClipboard: options.copyToClipboard,
 	});
 	const offRoster = service.onRosterChange(() => sessions.refreshFromRegistry());
 	const jobs: JobsOverlayController & { acked: boolean } = {
@@ -491,6 +500,177 @@ test("manual transcript anchor survives new output and resize until G resumes fo
 	expect(followed).not.toContain("New output — G to follow");
 	expect(followed).toContain("alpha line 15");
 	await f.dispose();
+});
+
+test("hosted detail shows the attach command hint and copies it with a", async () => {
+	const copied: string[] = [];
+	const f = await fixture({
+		copyToClipboard: text => {
+			copied.push(text);
+		},
+	});
+	try {
+		f.focus("alpha");
+		await flush(6);
+		const before = f.view(120, 36);
+		expect(before).toContain("attach from another terminal: gjc attach alpha --agent-dir /tmp/gjc-agent");
+		expect(before).toContain("a:attach");
+		f.hub.handleInput("a");
+		expect(copied).toEqual(["gjc attach alpha --agent-dir /tmp/gjc-agent"]);
+		expect(f.view(120, 36)).toContain(
+			"Attach from another terminal: gjc attach alpha --agent-dir /tmp/gjc-agent (copied)",
+		);
+	} finally {
+		await f.dispose();
+	}
+});
+
+test("attach command quoting preserves an agent directory with spaces and quotes", async () => {
+	const copied: string[] = [];
+	const f = await fixture({
+		attachAgentDir: "/tmp/gjc agent/it's",
+		copyToClipboard: text => {
+			copied.push(text);
+		},
+	});
+	try {
+		f.focus("alpha");
+		await flush(6);
+		expect(f.view(120, 36)).toContain(
+			"attach from another terminal: gjc attach alpha --agent-dir '/tmp/gjc agent/it'\\''s'",
+		);
+		f.hub.handleInput("a");
+		expect(copied).toEqual(["gjc attach alpha --agent-dir '/tmp/gjc agent/it'\\''s'"]);
+	} finally {
+		await f.dispose();
+	}
+});
+
+test("attach copy waits for clipboard delivery and reports SSH failures", async () => {
+	const pending: Array<ReturnType<typeof Promise.withResolvers<void>>> = [];
+	const f = await fixture({
+		copyToClipboard: () => {
+			const deferred = Promise.withResolvers<void>();
+			pending.push(deferred);
+			return deferred.promise;
+		},
+	});
+	try {
+		f.focus("alpha");
+		await flush(6);
+		f.hub.handleInput("a");
+		await flush();
+		expect(pending).toHaveLength(1);
+		const waiting = f.view(120, 36);
+		expect(waiting).toContain("Attach from another terminal: gjc attach alpha --agent-dir /tmp/gjc-agent");
+		expect(waiting).not.toContain("(copied)");
+		pending[0]!.resolve();
+		await flush();
+		expect(f.view(120, 36)).toContain(
+			"Attach from another terminal: gjc attach alpha --agent-dir /tmp/gjc-agent (copied)",
+		);
+
+		f.hub.handleInput("a");
+		await flush();
+		expect(pending).toHaveLength(2);
+		expect(f.view(120, 36)).not.toContain("(copied)");
+		pending[1]!.reject(new Error("ssh clipboard delivery failed"));
+		await flush();
+		const failed = f.view(120, 36);
+		expect(failed).toContain("Failed to copy attach command: ssh clipboard delivery failed");
+		expect(failed).not.toContain("(copied)");
+	} finally {
+		await f.dispose();
+	}
+});
+
+test("windows attach commands default to cmd.exe quoting and offer PowerShell quoting", () => {
+	expect(formatAttachCommand("alpha", "C:\\Users\\O'Brien\\gjc agent", "win32")).toBe(
+		'gjc attach alpha --agent-dir "C:\\Users\\O\'Brien\\gjc agent"',
+	);
+	expect(formatAttachCommand("alpha", "C:\\Users\\O'Brien\\gjc agent", "win32", "powershell")).toBe(
+		"gjc attach 'alpha' --agent-dir 'C:\\Users\\O''Brien\\gjc agent'",
+	);
+	expect(formatAttachCommandAffordance('gjc attach alpha --agent-dir "C:\\gjc agent"', "win32")).toBe(
+		'cmd.exe: gjc attach alpha --agent-dir "C:\\gjc agent"',
+	);
+	const percentPrefix = "powershell -NoLogo -NoProfile -EncodedCommand ";
+	const percentCmd = formatAttachCommand("alpha", "C:\\Users\\%USERNAME%\\gjc%PATH%", "win32");
+	expect(percentCmd).not.toContain("%");
+	expect(percentCmd.startsWith(percentPrefix)).toBe(true);
+	const percentEncoded = percentCmd.slice(percentPrefix.length);
+	expect(/^[A-Za-z0-9+/]+=*$/u.test(percentEncoded)).toBe(true);
+	expect(Buffer.from(percentEncoded, "base64").toString("utf16le")).toBe(
+		"gjc attach 'alpha' --agent-dir 'C:\\Users\\%USERNAME%\\gjc%PATH%'",
+	);
+	const percentSession = formatAttachCommand("a%PATH%", "C:\\gjc agent", "win32");
+	expect(percentSession).not.toContain("%");
+	expect(percentSession.startsWith(percentPrefix)).toBe(true);
+	expect(Buffer.from(percentSession.slice(percentPrefix.length), "base64").toString("utf16le")).toBe(
+		"gjc attach 'a%PATH%' --agent-dir 'C:\\gjc agent'",
+	);
+	for (const agentDir of ["C:\\Users\\a!USERNAME!\\gjc agent", "C:\\Users\\a!\\gjc"]) {
+		const cmd = formatAttachCommand("alpha", agentDir, "win32");
+		expect(cmd).not.toContain("!");
+		const prefix = "powershell -NoLogo -NoProfile -EncodedCommand ";
+		expect(cmd.startsWith(prefix)).toBe(true);
+		const encoded = cmd.slice(prefix.length);
+		expect(/^[A-Za-z0-9+/]+=*$/u.test(encoded)).toBe(true);
+		expect(Buffer.from(encoded, "base64").toString("utf16le")).toBe(
+			`gjc attach 'alpha' --agent-dir '${agentDir.replaceAll("'", "''")}'`,
+		);
+	}
+	expect(formatAttachCommand("alpha", "C:\\Users\\a!USERNAME!\\gjc agent", "win32", "powershell")).toBe(
+		"gjc attach 'alpha' --agent-dir 'C:\\Users\\a!USERNAME!\\gjc agent'",
+	);
+});
+
+test("source-run attach commands use the active Bun launcher", () => {
+	expect(
+		resolveAttachCommandLauncher("linux", {
+			argv: ["/opt/bun/bin/bun", "/repo/packages/coding-agent/src/cli.ts"],
+			execPath: "/opt/bun/bin/bun",
+			compiled: false,
+		}),
+	).toEqual(["/opt/bun/bin/bun", "/repo/packages/coding-agent/src/cli.ts"]);
+	expect(
+		resolveAttachCommandLauncher("linux", {
+			argv: ["/opt/bun/bin/bun", "src/cli.ts"],
+			execPath: "/opt/bun/bin/bun",
+			cwd: "/repo/packages/coding-agent",
+			compiled: false,
+		}),
+	).toEqual(["/opt/bun/bin/bun", "/repo/packages/coding-agent/src/cli.ts"]);
+	expect(
+		resolveAttachCommandLauncher("linux", {
+			argv: ["/opt/bun/bin/bun", "/repo/packages/coding-agent/test/attach.test.ts"],
+			execPath: "/opt/bun/bin/bun",
+			compiled: false,
+		}),
+	).toEqual(["gjc"]);
+	expect(
+		resolveAttachCommandLauncher("linux", {
+			argv: ["gjc"],
+			execPath: "/home/user/.local/bin/gjc",
+			compiled: true,
+		}),
+	).toEqual(["gjc"]);
+	expect(
+		formatAttachCommand("alpha", "/tmp/gjc agent", "linux", undefined, [
+			"/opt/my bun/bun",
+			"/repo/with space/cli.ts",
+		]),
+	).toBe("'/opt/my bun/bun' '/repo/with space/cli.ts' attach alpha --agent-dir '/tmp/gjc agent'");
+	const percentLauncher = formatAttachCommand("alpha", "C:\\gjc agent", "win32", undefined, [
+		"C:\\Users\\%USERNAME%\\bun.exe",
+		"C:\\repo\\cli.ts",
+	]);
+	expect(percentLauncher).not.toContain("%");
+	const prefix = "powershell -NoLogo -NoProfile -EncodedCommand ";
+	expect(percentLauncher.startsWith(prefix)).toBe(true);
+	expect(Buffer.from(percentLauncher.slice(prefix.length), "base64").toString("utf16le")).toBe(
+		"'C:\\Users\\%USERNAME%\\bun.exe' 'C:\\repo\\cli.ts' attach 'alpha' --agent-dir 'C:\\gjc agent'",
+	);
 });
 
 test("long CJK labels keep source and state badges inside narrow width", async () => {

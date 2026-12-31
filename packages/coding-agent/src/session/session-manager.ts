@@ -120,6 +120,7 @@ import {
 	sessionVersionForScope,
 } from "../sdk/session-readonly/format";
 import {
+	canonicalDeviceId,
 	canonicalFileId,
 	captureManagedFileNoFollow,
 	captureManagedFilePrefixNoFollow,
@@ -130,12 +131,14 @@ import {
 } from "../sdk/session-readonly/inspection";
 import {
 	applySessionListHeaderPatch,
+	readRetainedSessionMetadata,
 	readSessionListPrefix,
 	readSessionListTrailingPatches,
 	readSessionMetadata,
 	SESSION_LIST_PREFIX_BYTES,
 	type SessionListHeader,
 	type SessionMetadata,
+	sessionListPrefixCoversFile,
 } from "../sdk/session-readonly/metadata";
 import {
 	bindManagedCandidateDigest,
@@ -145,9 +148,11 @@ import {
 	resolveManagedScope,
 } from "../sdk/session-readonly/scope";
 import {
+	FileSessionReader,
 	type ResumeSessionIdentity,
 	SESSION_RANGE_READ_MAX_BYTES,
 	type SessionStorageRangeSnapshot,
+	type SessionStorageReader,
 	type SessionStorageSnapshot,
 	type SessionStorageStat,
 } from "../sdk/session-readonly/storage";
@@ -184,6 +189,11 @@ import {
 	resolveTextBlobSync,
 	sweepResidentCacheRoot,
 } from "./blob-store";
+import {
+	ensureHostSessionStorageIdentityForSessionsDir,
+	type HostSessionStorage,
+	hostSessionStorageModuleIdentityFor,
+} from "./host-session-storage";
 import { openVerifiedArtifactById } from "./internal/artifact-reader";
 import {
 	BOUNDED_FIRST_OPEN_MAX_LINE_BYTES,
@@ -243,6 +253,7 @@ import {
 	mayCleanManagedTreeStaging,
 	publicationIdentity,
 	publishManagedFileNoReplace,
+	recoverStagedTranscriptRetirements,
 	removePublishedFileExpected,
 	renameFlagsUnsupported,
 	replaceManagedFileSync,
@@ -3534,6 +3545,48 @@ function cloneAndFreezeSnapshot<T>(value: T): T {
 	return cloned;
 }
 
+type HostStorageBindingState = {
+	module: string;
+	identity: string | undefined;
+	establish: () => string | undefined;
+};
+
+const sessionHostStorageBindings = new WeakMap<object, HostStorageBindingState>();
+
+/**
+ * Module identity of the host-supplied store owning a manager's transcripts, if any.
+ * Works for both the concrete manager and its immutable read-only facade.
+ */
+export function hostStorageModuleForSessionManager(value: unknown): string | undefined {
+	return value !== null && typeof value === "object" ? sessionHostStorageBindings.get(value)?.module : undefined;
+}
+
+/**
+ * Stable effective-store identity of the host-supplied store backing a manager's transcripts.
+ * Works for both the concrete manager and its immutable read-only facade.
+ */
+export function hostStorageIdentityForSessionManager(value: unknown): string | undefined {
+	return value !== null && typeof value === "object" ? sessionHostStorageBindings.get(value)?.identity : undefined;
+}
+
+/**
+ * Re-prove the manager's effective host-store identity through its configured store before
+ * registration publishes a binding. Returns undefined for the ordinary file store; throws when
+ * a configured host store cannot prove its identity instead of appending an incomplete row.
+ */
+export function establishHostStorageIdentityForSessionManager(value: unknown): string | undefined {
+	if (value === null || typeof value !== "object") return undefined;
+	const binding = sessionHostStorageBindings.get(value);
+	if (binding === undefined) return undefined;
+	const identity = binding.establish();
+	if (identity === undefined)
+		throw new Error(
+			"Host session storage identity could not be proven before registration; refusing to publish an incomplete store binding.",
+		);
+	binding.identity = identity;
+	return identity;
+}
+
 /** Creates an immutable facade that never exposes SessionManager mutation authority. */
 export function createReadonlySessionManager(manager: SessionManager): ReadonlySessionManager {
 	const facade = Object.freeze({
@@ -3565,6 +3618,8 @@ export function createReadonlySessionManager(manager: SessionManager): ReadonlyS
 		isFilesystemConfined: () => manager.isFilesystemConfined(),
 	});
 	readonlySessionArtifactCapabilities.set(facade, sessionArtifactCapability(manager)!);
+	const hostStorageBinding = sessionHostStorageBindings.get(manager);
+	if (hostStorageBinding !== undefined) sessionHostStorageBindings.set(facade, hostStorageBinding);
 	return facade;
 }
 
@@ -6521,7 +6576,7 @@ async function getSortedSessions(
 ): Promise<RecentSessionInfo[]> {
 	await recoverOrphanedBackups(sessionDir, storage);
 	try {
-		let candidates: Array<{ path: string; mtime: number }> | undefined;
+		let candidates: Array<{ path: string; mtime: number; size?: number }> | undefined;
 		if (storage.listFilesByMtime) {
 			try {
 				candidates = (await storage.listFilesByMtime(sessionDir, "*.jsonl")).map(candidate => ({
@@ -6539,7 +6594,8 @@ async function getSortedSessions(
 		}
 		candidates ??= storage.listFilesSync(sessionDir, "*.jsonl").flatMap(path => {
 			try {
-				return [{ path, mtime: storage.statSync(path).mtimeMs }];
+				const stat = storage.statSync(path);
+				return [{ path, mtime: stat.mtimeMs, size: stat.size }];
 			} catch {
 				return [];
 			}
@@ -6562,7 +6618,8 @@ async function getSortedSessions(
 				batch.map(async candidate => {
 					try {
 						const buffer = Buffer.allocUnsafe(SESSION_LIST_PREFIX_BYTES);
-						const content = await readSessionListPrefix(candidate.path, storage, buffer);
+						const prefix = await readSessionListPrefix(candidate.path, storage, buffer);
+						const content = prefix.content;
 						const entries = parseJsonlLenient<Record<string, unknown>>(content);
 						let header = entries[0];
 						if (!header && !content.includes("\n")) {
@@ -6578,7 +6635,15 @@ async function getSortedSessions(
 						if (!header) return undefined;
 						if (header.type !== "session" || typeof header.id !== "string" || !isSupportedSessionHeader(header))
 							return undefined;
-						if (typeof header.version === "number" && header.version >= 4) {
+						const fileSize =
+							prefix.bytesRead === undefined && candidate.size === undefined
+								? storage.statSync(candidate.path).size
+								: candidate.size;
+						if (
+							!sessionListPrefixCoversFile(prefix, fileSize) &&
+							typeof header.version === "number" &&
+							header.version >= 4
+						) {
 							for (const patch of await readSessionListTrailingPatches(candidate.path, storage, false)) {
 								applySessionListHeaderPatch(header as unknown as SessionListHeader, patch);
 							}
@@ -8929,7 +8994,7 @@ export function readAuthorizedProjectSessionTranscript(
 				if (expected.size > BigInt(maxBytes)) return undefined;
 				captured = captureManagedFilePrefixNoFollow(candidate, maxBytes + 1);
 				if (
-					captured.identity.dev !== BigInt.asUintN(64, expected.dev) ||
+					captured.identity.dev !== canonicalDeviceId(expected.dev) ||
 					captured.identity.ino !== BigInt.asUintN(64, expected.ino) ||
 					captured.identity.nlink !== expected.nlink ||
 					captured.identity.size !== Number(expected.size) ||
@@ -10278,6 +10343,7 @@ export class SessionManager {
 	};
 
 	readonly #storage: SessionStorage;
+	readonly #hostSessionStorage: HostSessionStorage | undefined;
 	readonly #managedSidecarFileStorage = new FileSessionStorage();
 	private constructor(
 		private cwd: string,
@@ -10292,6 +10358,19 @@ export class SessionManager {
 	) {
 		if (filesystemScope) assertConfinementSupported();
 		this.#expectedConfinedRoot = expectedConfinedRoot;
+		const hostStorageModule = hostSessionStorageModuleIdentityFor(storage);
+		this.#hostSessionStorage =
+			hostStorageModule !== undefined || (persist && !(storage instanceof FileSessionStorage))
+				? (storage as HostSessionStorage)
+				: undefined;
+		if (hostStorageModule !== undefined) {
+			const establish = () => ensureHostSessionStorageIdentityForSessionsDir(storage, sessionDir);
+			sessionHostStorageBindings.set(this, {
+				module: hostStorageModule,
+				identity: establish(),
+				establish,
+			});
+		}
 		this.#ownershipClaims = new SessionClaimSet(persist ? ownership : "exempt", sessionId =>
 			sessionId === this.#sessionId ? this.#sessionFile : undefined,
 		);
@@ -16628,11 +16707,34 @@ export class SessionManager {
 		if (this.#managedTranscriptStoreCache) {
 			if (this.#managedTranscriptStoreCache.directory !== sessionDir)
 				throw new Error("Managed transcript store transition was not verified");
-			return this.#managedTranscriptStoreCache.store;
+			const store = this.#managedTranscriptStoreCache.store;
+			this.#refreshManagedStoreSerialRebinding(store);
+			return store;
 		}
 		const store = managedStoreFromContext(this.destination.securityContext, sessionDir);
 		this.#managedTranscriptStoreCache = { directory: sessionDir, store };
+		this.#refreshManagedStoreSerialRebinding(store);
 		return store;
+	}
+	#refreshManagedStoreSerialRebinding(store: ManagedSessionDescendantStore): void {
+		if (store.subtreeRootAuthority.volumeGuid === undefined) return;
+		store.assertBound();
+		const reconcile = (dev: bigint): bigint => store.reconcileVerifiedSerialDevice(dev);
+		const expectedIdentity = this.#managedPersistExpectedIdentity;
+		if (expectedIdentity) {
+			const dev = reconcile(expectedIdentity.dev);
+			if (dev !== expectedIdentity.dev) this.#managedPersistExpectedIdentity = { ...expectedIdentity, dev };
+		}
+		const range = this.#managedRangeExpectedDescriptor;
+		if (range) {
+			const dev = reconcile(range.dev);
+			if (dev !== range.dev) this.#managedRangeExpectedDescriptor = { ...range, dev };
+		}
+		const bounded = this.#boundedManagedSource;
+		if (bounded && bounded.store === store) {
+			const dev = reconcile(bounded.descriptor.dev);
+			if (dev !== bounded.descriptor.dev) bounded.descriptor = { ...bounded.descriptor, dev };
+		}
 	}
 	#releaseManagedSidecarCache(): void {
 		this.#managedSidecarAuthorityStore?.close();
@@ -16756,6 +16858,7 @@ export class SessionManager {
 			boundedManagedSource &&
 			path.resolve(filePath) === path.resolve(boundedManagedSource.path)
 		) {
+			this.#refreshManagedStoreSerialRebinding(boundedManagedSource.store);
 			return boundedManagedSource.store.readRangeExpectedSync(
 				path.basename(filePath),
 				start,
@@ -16796,6 +16899,7 @@ export class SessionManager {
 			boundedManagedSource &&
 			path.resolve(filePath) === path.resolve(boundedManagedSource.path)
 		) {
+			this.#refreshManagedStoreSerialRebinding(boundedManagedSource.store);
 			const descriptor = boundedManagedSource.store.descriptorExpected(path.basename(filePath));
 			if (!descriptor || !sameDescriptor(boundedManagedSource.descriptor, descriptor))
 				throw new Error("source_changed");
@@ -21058,7 +21162,7 @@ export class SessionManager {
 			sourceDescriptor = closed;
 			explicitAppendExpectation = {
 				...closed,
-				dev: canonicalFileId(sourceDescriptor.dev),
+				dev: canonicalDeviceId(sourceDescriptor.dev),
 				ino: canonicalFileId(sourceDescriptor.ino),
 				nlink: 1n,
 				sha256,
@@ -21283,7 +21387,7 @@ export class SessionManager {
 							const left = storage.statSync(this.#sessionFile);
 							attempted = !sameSessionStorageStat(stage.explicitAppendExpectation, {
 								...left,
-								dev: canonicalFileId(left.dev),
+								dev: canonicalDeviceId(left.dev),
 								ino: canonicalFileId(left.ino),
 							});
 							throw writeError;
@@ -22763,6 +22867,11 @@ export class SessionManager {
 
 	getSessionFile(): string | undefined {
 		return this.#sessionFile;
+	}
+
+	/** Host-supplied transcript storage owning this manager's transcripts, if any. */
+	getHostSessionStorage(): HostSessionStorage | undefined {
+		return this.#hostSessionStorage;
 	}
 	/**
 	 * On-disk transcript file size in bytes. Returns 0 when the file is
@@ -25271,11 +25380,13 @@ export class SessionManager {
 	 */
 	assertTranscriptUnchanged(): void {
 		if (this.#persistError instanceof ManagedAppendIdentityMismatchError) throw this.#persistError;
-		const expected = this.#managedPersistExpectedIdentity;
 		const sessionFile = this.#sessionFile;
-		if (this.destination.kind !== "managed" || !expected || !sessionFile) return;
+		if (this.destination.kind !== "managed" || !this.#managedPersistExpectedIdentity || !sessionFile) return;
+		const store = this.#managedTranscriptStore(sessionFile);
+		const expected = this.#managedPersistExpectedIdentity;
+		if (!expected) return;
 		const relativePath = path.basename(sessionFile);
-		const observed = this.#managedTranscriptStore(sessionFile).captureBoundedAppendExpectation(relativePath);
+		const observed = store.captureBoundedAppendExpectation(relativePath);
 		if (!observed) return;
 		if (
 			observed.dev !== expected.dev.toString() ||
@@ -28023,6 +28134,13 @@ export class SessionManager {
 			if (opened.code === "migration_busy") throw new SessionMigrationBusyError();
 			throw new Error(`Could not open managed session: ${opened.message}`);
 		}
+		if (opened.recovery) {
+			logger.warn("Managed session opened in recovery mode with unresolved legacy artifacts", {
+				code: opened.recovery.code,
+				receiptPath: opened.recovery.receiptPath,
+				message: opened.recovery.message,
+			});
+		}
 		assertManagedDestinationBound();
 		return opened.path;
 	}
@@ -28253,6 +28371,7 @@ export class SessionManager {
 	async #tryForkFromCapturedBounded(
 		snapshot: CapturedSessionTranscriptSnapshot,
 		onPublicationStarted?: () => void,
+		beforePublish?: (sessionId: string) => Promise<void>,
 	): Promise<StrictSessionForkResult | undefined> {
 		if (
 			this.#effectiveSessionMemoryMode(snapshot.identity.size) !== "enabled" ||
@@ -28362,6 +28481,21 @@ export class SessionManager {
 		if (this.#ownershipClaims.claiming) await this.#ownershipClaims.claim(fresh.sessionId);
 		// The fork's transcript is published before this manager binds any id, so the check names it.
 		this.#ownershipClaims.checkWrite("fork successor", fresh.sessionId);
+		if (beforePublish) {
+			const beforeCallback = snapshot.revalidate();
+			if (beforeCallback.kind !== "valid") {
+				await this.close();
+				return beforeCallback;
+			}
+			await beforePublish(fresh.sessionId);
+			// Re-check the claim and source authority after the callback's asynchronous gap.
+			this.#ownershipClaims.checkWrite("fork successor", fresh.sessionId);
+			const afterCallback = snapshot.revalidate();
+			if (afterCallback.kind !== "valid") {
+				await this.close();
+				return afterCallback;
+			}
+		}
 		const staged = snapshot.storage.openStagedWriter(fresh.sessionFile, {
 			securityContext: this.destination.kind === "managed" ? this.destination.securityContext : undefined,
 		});
@@ -28735,6 +28869,11 @@ export class SessionManager {
 			if (fs.lstatSync(staged.stagedSessionFile, { throwIfNoEntry: false }))
 				throw new Error("Staged session attempt already exists");
 		};
+		staged.managedParentStore?.assertBound();
+		staged.managedStagingStore?.assertBound();
+		const profile = this.#residentCacheProfileAgentDir();
+		recoverStagedTranscriptRetirements(profile, path.dirname(staged.finalSessionFile));
+		recoverStagedTranscriptRetirements(profile, path.dirname(staged.stagedSessionFile));
 		assertTranscriptAbsent();
 		const attempt = await parent.createAttemptStaging(staged.attemptId);
 		try {
@@ -28965,8 +29104,17 @@ export class SessionManager {
 			if (!expected) throw new Error("staged_session_publish_missing");
 			this.#assertDiscardTranscriptAllowed(expected.bytes);
 			if (staged.managedParentStore)
-				staged.managedParentStore.removeExpected(path.basename(staged.finalSessionFile), expected);
-			else removePublishedFileExpected(staged.finalSessionFile, expected.identity);
+				staged.managedParentStore.removeExpected(
+					path.basename(staged.finalSessionFile),
+					expected,
+					"staged-transcript",
+				);
+			else
+				removePublishedFileExpected(
+					staged.finalSessionFile,
+					expected.identity,
+					this.#residentCacheProfileAgentDir(),
+				);
 			if (fs.lstatSync(staged.finalSessionFile, { throwIfNoEntry: false }))
 				throw new Error("staged_session_identity_changed");
 		} catch (error) {
@@ -29078,8 +29226,14 @@ export class SessionManager {
 		// A failed move proves non-publication, not continued ownership of the staging name.
 		try {
 			if (!staged.moveSource) this.#removeIssuedTranscript();
-			else if (staged.managedStagingStore) staged.managedStagingStore.removeExpected(stagedName, staged.moveSource);
-			else removePublishedFileExpected(staged.stagedSessionFile, staged.moveSource.identity);
+			else if (staged.managedStagingStore)
+				staged.managedStagingStore.removeExpected(stagedName, staged.moveSource, "staged-transcript");
+			else
+				removePublishedFileExpected(
+					staged.stagedSessionFile,
+					staged.moveSource.identity,
+					this.#residentCacheProfileAgentDir(),
+				);
 		} catch (error) {
 			// An already absent source completes a failed move's cleanup, but a
 			// missing parent or any other generation/authority error does not.
@@ -29100,8 +29254,8 @@ export class SessionManager {
 		const current = this.#captureIssuedTranscript();
 		if (!current) return;
 		const { managedStagingStore: store, stagedSessionFile: file } = this.#stagedPublication!;
-		if (store) store.removeExpected(path.basename(file), current);
-		else removePublishedFileExpected(file, current.identity);
+		if (store) store.removeExpected(path.basename(file), current, "staged-transcript");
+		else removePublishedFileExpected(file, current.identity, this.#residentCacheProfileAgentDir());
 	}
 
 	#captureIssuedTranscript(): ManagedFileSnapshot | undefined {
@@ -30251,6 +30405,7 @@ export class SessionManager {
 		managedAgentDir?: string,
 		storage: SessionStorage = new FileSessionStorage(),
 		extraResumeCwds: readonly string[] = [],
+		options?: { retainedHeadersOnly?: boolean },
 	): Promise<SessionInfo[]> {
 		if (!(storage instanceof FileSessionStorage)) return [];
 		const sessionsRoot = getSessionsDir(managedAgentDir);
@@ -30262,11 +30417,16 @@ export class SessionManager {
 		if (resolved.kind === "error") return [];
 		const listing = listManagedCandidates(resolved.scope);
 		if (listing.kind === "error") return [];
-		const managed = await collectSessionsFromFiles(
-			listing.owned.filter(candidate => !isStagedSessionPath(candidate.path)).map(candidate => candidate.path),
-			storage,
-		);
-		const inventories: SessionInfo[][] = [managed, await collectProjectSessions(cwd, storage)];
+		const managedPaths = listing.owned
+			.filter(candidate => !isStagedSessionPath(candidate.path))
+			.map(candidate => candidate.path);
+		const managed = options?.retainedHeadersOnly
+			? await readRetainedSessionMetadata(managedPaths, storage)
+			: await collectSessionsFromFiles(managedPaths, storage);
+		const project = options?.retainedHeadersOnly
+			? await readRetainedSessionMetadata(listProjectSessionTranscriptFiles(cwd), storage)
+			: await collectProjectSessions(cwd, storage);
+		const inventories: SessionInfo[][] = [managed, project];
 		const seenCwds = new Set([normalizePathForComparison(cwd)]);
 		for (const extraCwd of extraResumeCwds) {
 			const normalizedExtra = normalizePathForComparison(extraCwd);
@@ -30280,12 +30440,12 @@ export class SessionManager {
 			if (extraResolved.kind !== "resolved") continue;
 			const extraListing = listManagedCandidates(extraResolved.scope);
 			if (extraListing.kind !== "complete") continue;
-			const extraManaged = await collectSessionsFromFiles(
-				extraListing.owned
-					.filter(candidate => !isStagedSessionPath(candidate.path))
-					.map(candidate => candidate.path),
-				storage,
-			);
+			const extraPaths = extraListing.owned
+				.filter(candidate => !isStagedSessionPath(candidate.path))
+				.map(candidate => candidate.path);
+			const extraManaged = options?.retainedHeadersOnly
+				? await readRetainedSessionMetadata(extraPaths, storage)
+				: await collectSessionsFromFiles(extraPaths, storage);
 			inventories.push(extraManaged);
 		}
 		return mergeSessionInventories(...inventories);
@@ -30397,6 +30557,22 @@ export class SessionManager {
 			throw new SessionDeleteVerificationError("identity", "Transcript header id does not match authorization");
 		await withScopedSessionClaim(resolveSessionOwnership(ownership), expectedSessionId, "delete", () =>
 			storage.deleteSessionWithArtifactsExact(sessionPath, expectedSessionId),
+		);
+	}
+
+	/**
+	 * Resume only a recorded explicit deletion plan for an absent transcript; never
+	 * capture a new plan or retire a replacement generation.
+	 */
+	static async resumeMissingExplicitSessionDeletion(
+		sessionPath: string,
+		ownership?: SessionOwnershipDecision,
+		expectedSessionId?: string,
+	): Promise<void> {
+		if (!expectedSessionId) throw new SessionDeleteVerificationError("identity", "Missing explicit session id");
+		const storage = new FileSessionStorage();
+		await withScopedSessionClaim(resolveSessionOwnership(ownership), expectedSessionId, "delete", () =>
+			storage.resumeMissingExplicitSessionDeletion(sessionPath, expectedSessionId),
 		);
 	}
 
@@ -30647,9 +30823,14 @@ export class SessionManager {
 	 * Whether the transcript at `filePath` is confined, judged from the bounded header prefix
 	 * the session listing reads: no capture, claim, or full read. A fast refusal ahead of work
 	 * a confined target must not reach; the manager opened afterwards stays authoritative.
+	 * Read errors reject instead of reporting unconfined so callers can refuse before loading
+	 * project settings from a possibly confined root.
 	 */
-	static async isConfinedTranscriptHeader(filePath: string): Promise<boolean> {
-		const [listed] = await readSessionMetadata([filePath]).catch(() => []);
+	static async isConfinedTranscriptHeader(
+		filePath: string,
+		storage: SessionStorageReader = new FileSessionReader(),
+	): Promise<boolean> {
+		const [listed] = await readSessionMetadata([filePath], storage, undefined, { throwOnReadError: true });
 		return listed !== undefined && sessionMatchesConfinement(listed, true);
 	}
 
@@ -30733,6 +30914,7 @@ export class SessionManager {
 		sourceEntryId?: string | null,
 		ownership?: SessionOwnershipDecision,
 		onPublicationStarted?: () => void,
+		beforePublish?: (sessionId: string) => Promise<void>,
 	): Promise<StrictSessionForkResult> {
 		const owner = resolveSessionOwnership(ownership);
 		if (
@@ -30798,7 +30980,7 @@ export class SessionManager {
 			}
 			let bounded: StrictSessionForkResult | undefined;
 			try {
-				bounded = await boundedManager.#tryForkFromCapturedBounded(snapshot, onPublicationStarted);
+				bounded = await boundedManager.#tryForkFromCapturedBounded(snapshot, onPublicationStarted, beforePublish);
 			} catch (error) {
 				boundedManager.#clearBoundedManagedSource();
 				await boundedManager.close().catch(() => {});
@@ -30886,6 +31068,7 @@ export class SessionManager {
 			!snapshot.storage.existsSync(dir)
 				? fs.mkdtempSync(path.join(path.dirname(dir), `.${path.basename(dir)}.fork-staging-`))
 				: undefined;
+		let privateStagingOwnedRoot: native.NativeDirectoryTreeSnapshot | undefined;
 		const forkDestination = privateStagingDir ? explicitDestination(privateStagingDir) : destination;
 		let managedForkStore: ManagedSessionDescendantStore | undefined;
 		let managedForkTranscript: ManagedFileSnapshot | null = null;
@@ -30897,6 +31080,17 @@ export class SessionManager {
 		let forkTranscriptRecorder: ForkTranscriptPublicationRecorder | undefined;
 
 		try {
+			if (privateStagingDir) {
+				// Capture deletion authority before callbacks or staging writes can fail. The
+				// root must still be empty: a populated tree here was not created by this fork,
+				// and exact removal against an empty snapshot can never delete contents.
+				const capturedStaging = nativeSessionManager().snapshotDirectoryTree(privateStagingDir);
+				if (!capturedStaging.ok || !capturedStaging.snapshot)
+					throw new Error(capturedStaging.code ?? "fork_staging_snapshot_failed");
+				if (capturedStaging.snapshot.entries.some(entry => entry.relativePath !== ""))
+					throw new Error("fork_staging_identity_mismatch");
+				privateStagingOwnedRoot = capturedStaging.snapshot;
+			}
 			manager = new SessionManager(cwd, privateStagingDir ?? dir, true, owner, snapshot.storage, forkDestination);
 			manager.#sessionMemoryMode = sessionMemoryMode;
 			await resolveBlobRefsInEntries(forkEntries, manager.#blobStore);
@@ -30940,6 +31134,21 @@ export class SessionManager {
 			forkTranscriptRecorder = recorder;
 			if (manager.#ownershipClaims.claiming) await manager.#ownershipClaims.claim(fresh.sessionId);
 			manager.#ownershipClaims.checkWrite("fork successor");
+			if (beforePublish) {
+				const beforeCallback = snapshot.revalidate();
+				if (beforeCallback.kind !== "valid") {
+					authorityFailure = beforeCallback;
+					throw new Error("Captured fork source authority changed before destination publication.");
+				}
+				await beforePublish(fresh.sessionId);
+				// Re-check the claim and source authority after the callback's asynchronous gap.
+				manager.#ownershipClaims.checkWrite("fork successor");
+				const afterCallback = snapshot.revalidate();
+				if (afterCallback.kind !== "valid") {
+					authorityFailure = afterCallback;
+					throw new Error("Captured fork source authority changed before destination publication.");
+				}
+			}
 			// Publish each already-parsed entry through the staged writer without joining
 			// another whole-file string/Buffer. The parse/resident graph is still the
 			// compatibility path; retired cold history is never omitted.
@@ -31076,8 +31285,8 @@ export class SessionManager {
 			if (manager.#sessionFile) writeTerminalBreadcrumb(manager.cwd, manager.#sessionFile);
 			return { kind: "forked", manager };
 		} catch (error) {
+			const cleanupErrors: Error[] = [];
 			if (manager) {
-				const cleanupErrors: Error[] = [];
 				const stagingTreeCleanupOwnsTranscript =
 					privateStagingDir !== undefined && !privateStagingPublished && privateStagingSnapshot !== undefined;
 				// A failed directory durability barrier leaves published evidence for reconciliation.
@@ -31099,21 +31308,19 @@ export class SessionManager {
 				} catch (cleanupError) {
 					if (toError(cleanupError).message !== "cleanup_pending") cleanupErrors.push(toError(cleanupError));
 				}
-				if (!privateStagingPublished && privateStagingDir && privateStagingSnapshot) {
-					const removed = nativeSessionManager().exactRemoveDirectoryTree(
-						privateStagingDir,
-						privateStagingSnapshot,
-					);
-					if (!removed.ok && removed.code !== "not_found" && removed.code !== "cleanup_pending")
-						cleanupErrors.push(new Error(removed.code ?? "fork_staging_cleanup_failed"));
-				}
-				if (cleanupErrors.length > 0) {
-					throw new Error(`Failed to clean up fork destination: ${cleanupErrors[0]!.message}`, {
-						cause: toError(error),
-					});
-				}
-				if (authorityFailure) return authorityFailure;
 			}
+			if (!privateStagingPublished && privateStagingDir && privateStagingOwnedRoot) {
+				const cleanupError = removeOwnedForkStaging(privateStagingDir, privateStagingOwnedRoot);
+				if (cleanupError) cleanupErrors.push(new Error(cleanupError));
+			}
+			if (cleanupErrors.length > 0) {
+				const original = toError(error);
+				throw new Error(
+					`Failed to clean up fork destination: ${cleanupErrors[0]!.message} (original error: ${original.message})`,
+					{ cause: original },
+				);
+			}
+			if (authorityFailure) return authorityFailure;
 			throw error;
 		}
 	}
@@ -32155,6 +32362,7 @@ export class SessionManager {
 	static async listAll(
 		storage: SessionStorage = new FileSessionStorage(),
 		managedAgentDir?: string,
+		options?: { retainedHeadersOnly?: boolean },
 	): Promise<SessionInfo[]> {
 		if (!(storage instanceof FileSessionStorage)) return [];
 		const sessionsRoot = getSessionsDir(managedAgentDir);
@@ -32163,7 +32371,9 @@ export class SessionManager {
 			const seedFiles = directories
 				.filter(entry => entry.isDirectory())
 				.flatMap(entry => storage.listFilesSync(path.join(sessionsRoot, entry.name), "*.jsonl"));
-			const seedSessions = await collectSessionsFromFiles(seedFiles, storage);
+			const seedSessions = options?.retainedHeadersOnly
+				? await readRetainedSessionMetadata(seedFiles, storage)
+				: await collectSessionsFromFiles(seedFiles, storage);
 			const logicalFiles = new Set<string>(
 				seedSessions.map(session => session.path).filter(sessionPath => !isStagedSessionPath(sessionPath)),
 			);
@@ -32191,7 +32401,9 @@ export class SessionManager {
 				for (const candidate of listing.owned)
 					if (!isStagedSessionPath(candidate.path)) logicalFiles.add(candidate.path);
 			}
-			return await collectSessionsFromFiles([...logicalFiles], storage);
+			return options?.retainedHeadersOnly
+				? await readRetainedSessionMetadata([...logicalFiles], storage)
+				: await collectSessionsFromFiles([...logicalFiles], storage);
 		} catch {
 			return [];
 		}

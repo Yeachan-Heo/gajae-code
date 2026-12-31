@@ -6078,6 +6078,7 @@ fn tree_entry(
 		relative_path,
 		kind: kind.to_owned(),
 		dev: stat.st_dev.to_string(),
+		quarantine_dev: None,
 		ino: stat.st_ino.to_string(),
 		nlink: stat.st_nlink.to_string(),
 		size: (stat.st_size as u64).to_string(),
