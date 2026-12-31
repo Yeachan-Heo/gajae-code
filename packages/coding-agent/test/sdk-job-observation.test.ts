@@ -1359,10 +1359,10 @@ describe("job tool delivery proof regressions", () => {
 				"bash",
 				"owner original",
 				async ({ signal }) => {
-					await new Promise<void>(resolve => {
-						if (signal.aborted) resolve();
-						else signal.addEventListener("abort", () => resolve(), { once: true });
-					});
+					const abortWait = Promise.withResolvers<void>();
+					if (signal.aborted) abortWait.resolve();
+					else signal.addEventListener("abort", () => abortWait.resolve(), { once: true });
+					await abortWait.promise;
 					return "own-cancelled-result";
 				},
 				{ id: sharedId, ownerId: "0-Owner" },
@@ -1504,10 +1504,10 @@ describe("job tool delivery proof regressions", () => {
 				"bash",
 				"owner original",
 				async ({ signal }) => {
-					await new Promise<void>(resolve => {
-						if (signal.aborted) resolve();
-						else signal.addEventListener("abort", () => resolve(), { once: true });
-					});
+					const abortWait = Promise.withResolvers<void>();
+					if (signal.aborted) abortWait.resolve();
+					else signal.addEventListener("abort", () => abortWait.resolve(), { once: true });
+					await abortWait.promise;
 					return "original-cancelled-result";
 				},
 				{ id: sharedId, ownerId: "0-Owner" },
