@@ -2620,6 +2620,100 @@ describe("Spotlight security and route regressions", () => {
 		}
 	});
 
+	test("masks secrets in ACP exhaustive projections and artifacts", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-acp-exhaustive-secret-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const secret = "acp-exhaustive-secret-1234567890";
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		await Bun.write(path.join(agentDir, "secrets.yml"), `- type: plain\n  content: ${secret}\n`);
+		try {
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				`secrets:\n  enabled: true\nspotlight:\n  enabled: true\n  minBytes: 100\ntools:\n  bashOutputHeadBytes: 0\n  bashOutputTailBytes: 1024\n  maxInlineResultBytes: 1024\n  artifactSpillThreshold: 100000\n`,
+			);
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+			const manager = SessionManager.inMemory();
+			manager.appendMessage({
+				role: "user",
+				content: [{ type: "text", text: "List every EVENT_APPLY line and report the exact count." }],
+				timestamp: Date.now(),
+			});
+			const lines = Array.from({ length: 300 }, (_, i) =>
+				i === 80
+					? `${i + 1} EVENT_APPLY needle ${secret} padding padding`
+					: `${i + 1} EVENT_APPLY payload padding padding`,
+			);
+			const stubText = `${lines.join("\n")}\n`;
+			const handle: ClientBridgeTerminalHandle = {
+				terminalId: "term-spotlight-exhaustive-secret",
+				waitForExit: async () => ({ exitCode: 0, signal: null }),
+				currentOutput: async () => ({ output: stubText, truncated: false }),
+				kill: async () => {},
+				release: async () => {},
+			};
+			const bridge: ClientBridge = { capabilities: { terminal: true }, createTerminal: async () => handle };
+			const session = {
+				cwd: project,
+				hasUI: false,
+				skills: [],
+				getSessionFile: () => null,
+				settings,
+				getClientBridge: () => bridge,
+				getSessionId: () => "acp-exhaustive-secret-session",
+				getAgentId: () => "0-Main",
+				captureArtifactPublication: () => (content: string, type: string) => manager.saveArtifact(content, type),
+			} as unknown as ToolSession;
+			const context = {
+				settings,
+				sessionManager: createReadonlySessionManager(manager),
+			} as unknown as AgentToolContext;
+			try {
+				const result = await wrapToolWithMetaNotice(new BashTool(session)).execute(
+					"acp-exhaustive-secret",
+					{ command: "list-events" },
+					undefined,
+					undefined,
+					context,
+				);
+				const decision = (
+					result.details as
+						| {
+								meta?: {
+									spotlight?: {
+										stage?: string;
+										outcome?: string;
+										exhaustive?: { artifactId?: string };
+									};
+								};
+						  }
+						| undefined
+				)?.meta?.spotlight;
+				expect(decision).toMatchObject({ stage: "exhaustive", outcome: "projected" });
+				const visible = textOf(result);
+				expect(visible).not.toContain(secret);
+				expect(visible).toContain("REDACTED");
+				const artifactPath = await manager.getArtifactPath(decision!.exhaustive!.artifactId!);
+				expect(artifactPath).toBeTruthy();
+				const artifact = await Bun.file(artifactPath!).text();
+				expect(artifact).not.toContain(secret);
+				expect(artifact).toContain("REDACTED");
+				const artifactsDir = manager.getArtifactsDir();
+				if (artifactsDir) {
+					for (const entry of await fs.readdir(artifactsDir)) {
+						const published = await Bun.file(path.join(artifactsDir, entry)).text();
+						expect(published).not.toContain(secret);
+					}
+				}
+			} finally {
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
 	test("ACP locally truncated Bash clears baseline retention state for complete exhaustive projection", async () => {
 		const settings = Settings.isolated({
 			"async.enabled": false,
@@ -3165,6 +3259,170 @@ describe("Spotlight security and route regressions", () => {
 			await fs.rm(root, { recursive: true, force: true });
 		}
 	}, 30_000);
+
+	test("masks plain secrets in AST-Grep and Find exhaustive projections and artifacts", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-exhaustive-secret-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const secret = "exhaustive-secret-1234567890";
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		await Bun.write(path.join(agentDir, "secrets.yml"), `- type: plain\n  content: ${secret}\n`);
+		try {
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				`secrets:\n  enabled: true\nspotlight:\n  enabled: true\n  minBytes: 100\ntools:\n  artifactSpillThreshold: 100000\n  maxInlineResultBytes: 400\n`,
+			);
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+			try {
+				for (const toolName of ["ast_grep", "find"] as const) {
+					const lines = Array.from({ length: 240 }, (_, i) =>
+						i === 80
+							? toolName === "ast_grep"
+								? `*${i + 1}|src/file.ts:${i + 1}: needle ${secret} padding padding padding`
+								: `src/${secret}/file-${i + 1}.ts padding padding padding`
+							: toolName === "ast_grep"
+								? `*${i + 1}|src/file.ts:${i + 1}: noise padding padding padding padding padding`
+								: `src/dir-${i + 1}/file-${i + 1}.ts padding padding padding`,
+					);
+					const input = lines.join("\n");
+					const manager = SessionManager.inMemory();
+					manager.appendMessage({
+						role: "user",
+						content: [{ type: "text", text: "List every matching line and report the exact count." }],
+						timestamp: Date.now(),
+					});
+					const context = {
+						settings,
+						sessionManager: createReadonlySessionManager(manager),
+					} as unknown as AgentToolContext;
+					const result = await wrapToolWithMetaNotice(
+						makeSearchTool(toolName, [{ type: "text", text: input }]),
+					).execute(`${toolName}-exhaustive-secret`, {}, undefined, undefined, context);
+					const decision = (
+						result.details as
+							| {
+									meta?: {
+										spotlight?: {
+											stage?: string;
+											outcome?: string;
+											exhaustive?: { artifactId?: string };
+										};
+									};
+							  }
+							| undefined
+					)?.meta?.spotlight;
+					expect(decision).toMatchObject({ stage: "exhaustive", outcome: "projected" });
+					const visible = textOf(result);
+					expect(visible).not.toContain(secret);
+					expect(visible).toContain("REDACTED");
+					const artifactPath = await manager.getArtifactPath(decision!.exhaustive!.artifactId!);
+					expect(artifactPath).toBeTruthy();
+					const artifact = await Bun.file(artifactPath!).text();
+					expect(artifact).not.toContain(secret);
+					expect(artifact).toContain("REDACTED");
+				}
+			} finally {
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	test("public AgentSession.executeBash prevents column caps splitting sanitized plain secrets", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-session-plain-cap-"));
+		const project = path.join(root, "project");
+		const agentDir = path.join(root, "agent");
+		const secret = "S3CR3T\u0007-PLAIN-SECRET-1234567890";
+		await fs.mkdir(project, { recursive: true });
+		await fs.mkdir(agentDir, { recursive: true });
+		const secretPath = path.join(root, "secret.txt");
+		await Bun.write(secretPath, secret);
+		await Bun.write(path.join(agentDir, "secrets.yml"), `- type: plain\n  content: ${JSON.stringify(secret)}\n`);
+		const server = scoringServer();
+		try {
+			await Bun.write(
+				path.join(agentDir, "config.yml"),
+				`secrets:\n  enabled: true\nspotlight:\n  enabled: true\n  url: ${server.url}\n  timeoutMs: 1000\n  minBytes: 100\ntools:\n  outputMaxColumns: 40\n  bashOutputTailBytes: 100000\n  artifactSpillThreshold: 100000\n  maxInlineResultBytes: 100000\n`,
+			);
+			const settings = await Settings.loadReadonly({ cwd: project, agentDir });
+			const authStorage = await AuthStorage.create(path.join(root, "testauth.db"));
+			try {
+				const modelRegistry = new ModelRegistry(authStorage);
+				const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+				if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
+				const agent = new Agent({
+					initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+				});
+				const manager = SessionManager.inMemory();
+				const session = new AgentSession({
+					agent,
+					sessionManager: manager,
+					settings,
+					modelRegistry,
+				});
+				try {
+					const command = `sec=$(cat '${secretPath}'); seq 1 240 | awk -v s="$sec" 'BEGIN{n=230} { if ($1==n) printf "%020d needle %s padding padding padding padding\\n", $1, s; else printf "row %04d payload padding padding padding padding\\n", $1 }'`;
+					const result = await session.executeBash(command);
+					expect(result.output).not.toContain("S3CR3T");
+					expect(result.shaping).toBeUndefined();
+					expect(JSON.stringify(server.requests)).not.toContain("S3CR3T");
+					expect(server.requests).toHaveLength(0);
+					if (result.artifactId) {
+						const artifactPath = await manager.getArtifactPath(result.artifactId);
+						expect(artifactPath).toBeTruthy();
+						const artifact = await Bun.file(artifactPath!).text();
+						expect(artifact).not.toContain("S3CR3T");
+					}
+					const message = session.messages.at(-1) as
+						| { role?: string; meta?: { spotlight?: { reason?: string } } }
+						| undefined;
+					expect(message?.role).toBe("bashExecution");
+					expect(message?.meta?.spotlight?.reason).toBe("column-truncated");
+				} finally {
+					await session.dispose();
+				}
+			} finally {
+				authStorage.close();
+				await settings.close();
+			}
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	test("records skipped Search token metadata against the post-spill visible baseline", async () => {
+		const manager = SessionManager.inMemory();
+		const input = Array.from(
+			{ length: 260 },
+			(_, i) => `*${i + 1}|row ${i} padding padding padding padding padding`,
+		).join("\n");
+		const context = {
+			settings: Settings.isolated({
+				"spotlight.enabled": true,
+				"spotlight.minBytes": 100,
+				"tools.artifactSpillThreshold": 1,
+				"tools.maxInlineResultBytes": 1,
+			}),
+			sessionManager: createReadonlySessionManager(manager),
+		} as unknown as AgentToolContext;
+		const result = await wrapToolWithMetaNotice(
+			makeSearchTool("search", [{ type: "text", text: input }], { truncated: true }),
+		).execute("search-column-skip", {}, undefined, undefined, context);
+		const meta = (
+			result.details as
+				| {
+						meta?: {
+							spotlight?: { outcome?: string; reason?: string; tokensBefore?: number; tokensAfter?: number };
+						};
+				  }
+				| undefined
+		)?.meta?.spotlight;
+		expect(meta).toMatchObject({ outcome: "skipped", reason: "truncated-source" });
+		expect(meta?.tokensBefore).toBe(meta?.tokensAfter);
+		expect(meta!.tokensBefore!).toBeLessThan(estimateTextTokensHeuristic(input) / 2);
+	});
 
 	test("captures coalesced Bash output before taking the Spotlight snapshot", async () => {
 		const previous = process.env.PI_OUTPUT_SANITIZE_COALESCE;

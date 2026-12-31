@@ -54,6 +54,8 @@ import type {
 import type { FoldAdapter } from "../session/fold-coordinator";
 import type { SessionArtifactPublication } from "../session/session-manager";
 import {
+	activeOutputRedactionFailed,
+	activeOutputRedactor,
 	awaitBoundedArtifactOperation,
 	boundArtifactSaveDiagnostic,
 	DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS,
@@ -532,6 +534,17 @@ function countNewlines(text: string): number {
 	return count;
 }
 
+function maskArtifactForActiveRedaction(text: string): { ok: true; text: string } | { ok: false; diagnostic: string } {
+	if (activeOutputRedactionFailed()) return { ok: false, diagnostic: "failed: secret redaction failed" };
+	const redactor = activeOutputRedactor();
+	if (!redactor) return { ok: true, text };
+	const masked = redactor(text);
+	if (countNewlines(masked) !== countNewlines(text)) {
+		return { ok: false, diagnostic: "failed: artifact redaction changed line layout" };
+	}
+	return { ok: true, text: masked };
+}
+
 function appendArtifactDetails(text: string, result: BashResult | BashInteractiveResult): string {
 	const suffixParts: string[] = [];
 	const reference = artifactReferenceForResult(result);
@@ -547,7 +560,9 @@ async function publishBashOriginalArtifact(
 ): Promise<BashOriginalArtifactSaveResult> {
 	if (!artifactPublication) return { status: "unavailable" };
 	try {
-		const artifactId = await artifactPublication(originalText, "bash-original");
+		const masked = maskArtifactForActiveRedaction(originalText);
+		if (!masked.ok) return { status: "failed", diagnostic: masked.diagnostic };
+		const artifactId = await artifactPublication(masked.text, "bash-original");
 		return artifactId ? summarizeOriginalArtifactSave(artifactId, originalText) : { status: "unavailable" };
 	} catch (error) {
 		return { status: "failed", diagnostic: boundArtifactSaveDiagnostic(error) };
@@ -559,8 +574,10 @@ async function saveBashOriginalArtifact(
 	originalText: string,
 ): Promise<BashOriginalArtifactSaveResult> {
 	if (!artifactPublication) return { status: "unavailable" };
+	const masked = maskArtifactForActiveRedaction(originalText);
+	if (!masked.ok) return { status: "failed", diagnostic: masked.diagnostic };
 	const timeoutMs = DEFAULT_ARTIFACT_FINALIZATION_TIMEOUT_MS;
-	const outcome = await awaitBoundedArtifactOperation(() => artifactPublication(originalText, "bash-original"));
+	const outcome = await awaitBoundedArtifactOperation(() => artifactPublication(masked.text, "bash-original"));
 	if (outcome.status === "timed-out") {
 		return { status: "failed", diagnostic: `artifact save timed out after ${timeoutMs}ms` };
 	}
@@ -580,7 +597,9 @@ function createBashArtifactPublisher(
 	return async (content, _info): Promise<TerminalArtifactPublishResult> => {
 		if (!artifactPublication) return { status: "unavailable" };
 		try {
-			const artifactId = await artifactPublication(content, "bash");
+			const masked = maskArtifactForActiveRedaction(content);
+			if (!masked.ok) return { status: "failed", diagnostic: masked.diagnostic };
+			const artifactId = await artifactPublication(masked.text, "bash");
 			return artifactId ? { status: "published", artifactId } : { status: "unavailable" };
 		} catch (error) {
 			return { status: "failed", diagnostic: boundArtifactSaveDiagnostic(error) };
@@ -2886,9 +2905,19 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					const baselineMeta = new OutputMetaBuilder();
 					baselineMeta.truncationFromSummary(prepared.summary, { direction: "tail" });
 					const baselineText = `${prepared.summary.output}${formatOutputNotice(baselineMeta.get())}`;
+					const bridgeShapeNotices: string[] = [];
+					for (const notice of pendingNotices) bridgeShapeNotices.push(notice);
+					if (prepared.artifactSaveNotice) bridgeShapeNotices.push(prepared.artifactSaveNotice);
+					if (finalReadDiagnostic)
+						bridgeShapeNotices.push(`Terminal output recovery failed: ${finalReadDiagnostic}`);
+					const bridgeBaselineNotices: string[] = [];
+					if (finalOutput.truncated || prepared.locallyTruncated) bridgeBaselineNotices.push("(output truncated)");
+					bridgeBaselineNotices.push(...bridgeShapeNotices);
+					const baselineVisibleText = baselineText + formatBashNoticeReserve(bridgeBaselineNotices);
+					const shapeVisibleSuffix = formatBashNoticeReserve(bridgeShapeNotices);
 					const context = await spotlightInvocation?.context();
 					if (!context) {
-						const baselineTokens = estimateTextTokensHeuristic(baselineText);
+						const baselineTokens = estimateTextTokensHeuristic(baselineVisibleText);
 						bridgeResult = {
 							...bridgeResult,
 							spotlight: {
@@ -2928,10 +2957,15 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 								acpProjectionSource = maskedSource;
 							}
 						}
+						const acpRawNewlines = Math.max(0, (prepared.summary.totalLines ?? 0) - 1);
+						const acpSourceNewlines = countNewlines(spotlightSourceText);
 						if (
 							spotlightConfig.exhaustiveEnabled &&
 							isExhaustiveRequest(context) &&
 							spotlightSourceBytes >= spotlightTrigger &&
+							(prepared.summary.columnTruncatedLines ?? 0) === 0 &&
+							(prepared.summary.artifactTruncatedBytes ?? 0) === 0 &&
+							acpSourceNewlines === acpRawNewlines &&
 							!acpRedactionFailed &&
 							!isJsonProtocolText(acpProjectionSource)
 						) {
@@ -2991,7 +3025,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 										: ("pageable-original" as const),
 									sourceBytes: spotlightSourceBytes,
 									triggerBytes: spotlightTrigger,
-									tokensBefore: estimateTextTokensHeuristic(baselineText + reservedNoticeText),
+									tokensBefore: estimateTextTokensHeuristic(baselineVisibleText),
 									tokensAfter: estimateTextTokensHeuristic(projection.text + reservedNoticeText),
 									...spotlightConfigProof(spotlightConfig),
 									decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
@@ -3050,7 +3084,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 								config: spotlightConfig,
 								context,
 								sourceText: spotlightSourceText,
-								baselineText,
+								baselineText: baselineVisibleText,
+								...(shapeVisibleSuffix.length === 0 ? {} : { visibleSuffix: shapeVisibleSuffix }),
 								baselineTruncated: prepared.summary.truncated,
 								baseline: prepared.summary,
 								artifactPublisher,
@@ -3087,7 +3122,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					const baselineMeta = new OutputMetaBuilder();
 					baselineMeta.truncationFromSummary(prepared.summary, { direction: "tail" });
 					const baselineText = `${prepared.summary.output}${formatOutputNotice(baselineMeta.get())}`;
-					const baselineTokens = estimateTextTokensHeuristic(baselineText);
+					const fallbackNotices: string[] = [];
+					if (finalOutput.truncated || prepared.locallyTruncated) fallbackNotices.push("(output truncated)");
+					for (const notice of pendingNotices) fallbackNotices.push(notice);
+					if (prepared.artifactSaveNotice) fallbackNotices.push(prepared.artifactSaveNotice);
+					if (finalReadDiagnostic) fallbackNotices.push(`Terminal output recovery failed: ${finalReadDiagnostic}`);
+					const baselineTokens = estimateTextTokensHeuristic(
+						baselineText + formatBashNoticeReserve(fallbackNotices),
+					);
 					const decisionFallbackEnabled =
 						spotlightConfig.url === undefined &&
 						resolveSpotlightDecisionConfig(this.session.settings) !== undefined;

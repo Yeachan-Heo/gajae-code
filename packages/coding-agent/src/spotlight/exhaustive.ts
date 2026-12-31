@@ -116,6 +116,7 @@ export async function buildExhaustiveProjection(
 	const matchedLines = parsed.matchEntries.length;
 	if (matchedLines === 0 && displayEntries.length === 0) {
 		const text = wrapFence(`[exhaustive: 0 ${countLabel}; complete list]`, parsed.fenced);
+		if (Buffer.byteLength(text, "utf-8") > maxInlineBytes) return { ok: false, reason: "inline-budget" };
 		return {
 			ok: true,
 			projection: {

@@ -629,6 +629,7 @@ export async function shapeBashWithSpotlight(input: {
 	context: SpotlightCallContext;
 	sourceText: string;
 	baselineText: string;
+	visibleSuffix?: string;
 	baselineTruncated: boolean;
 	baseline: Pick<BashResult, "totalLines" | "artifactId" | "artifactTruncatedBytes" | "artifactFailureDiagnostic"> & {
 		columnTruncatedLines?: number;
@@ -699,7 +700,14 @@ export async function shapeBashWithSpotlight(input: {
 			return skip("too-large");
 		}
 
-		const existingArtifactId = baselineArtifactComplete && !maskingActive ? input.baseline.artifactId : undefined;
+		const secretsEnabled = input.settings.get("secrets.enabled") === true;
+		// A raw baseline artifact may still contain unmatched secrets; never reuse it
+		// while secret masking is enabled. Publish a fresh masked copy instead.
+		const existingArtifactId =
+			baselineArtifactComplete && !maskingActive && !secretsEnabled ? input.baseline.artifactId : undefined;
+		if ((input.baseline.columnTruncatedLines ?? 0) > 0 && existingArtifactId === undefined) {
+			return skip("column-truncated");
+		}
 		if (!existingArtifactId && (input.baseline.artifactFailureDiagnostic || !input.artifactPublisher)) {
 			return skip("artifact-failure");
 		}
@@ -708,6 +716,7 @@ export async function shapeBashWithSpotlight(input: {
 		const outcome = await shapeSpotlightResultDetailed({
 			text: input.sourceText,
 			baselineText: input.baselineText,
+			...(input.visibleSuffix === undefined ? {} : { visibleSuffix: input.visibleSuffix }),
 			baselineTruncated: input.baselineTruncated,
 			toolKind: "bash",
 			context: input.context,
@@ -1241,11 +1250,16 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 					exhaustiveSourceText = maskedSource;
 				}
 			}
+			const exhaustiveRawNewlines = Math.max(0, (summary.totalLines ?? 0) - 1);
+			const exhaustiveSourceNewlines = countSpotlightSourceNewlines(spotlightSource.text);
 			if (
 				context &&
 				spotlightConfig.exhaustiveEnabled &&
 				isExhaustiveRequest(context) &&
 				exhaustiveSourceBytes >= spotlightTriggerBytes(spotlightConfig, "bash") &&
+				(summary.columnTruncatedLines ?? 0) === 0 &&
+				(summary.artifactTruncatedBytes ?? 0) === 0 &&
+				exhaustiveSourceNewlines === exhaustiveRawNewlines &&
 				!spotlightSecretSnapshotFailed &&
 				!exhaustiveRedactionFailed &&
 				!isJsonProtocolText(spotlightSource.text)
@@ -1344,12 +1358,14 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				const baselineText = options?.baselineIncludesTruncationNotice
 					? `${summary.output}${formatOutputNotice(baselineMeta.get())}`
 					: summary.output;
+				const noticeText = options?.spotlightNoticeText ?? "";
 				const outcome = await shapeBashWithSpotlight({
 					settings,
 					config: spotlightConfig,
 					context,
 					sourceText: spotlightSource.text,
-					baselineText,
+					baselineText: baselineText + noticeText,
+					...(noticeText.length === 0 ? {} : { visibleSuffix: noticeText }),
 					baselineTruncated: summary.truncated,
 					baseline: summary,
 					artifactPublisher: options?.artifactPublisher,
@@ -1410,7 +1426,12 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
 			};
 		}
-		const fallbackTokens = estimateTextTokensHeuristic(summary.output);
+		const fallbackBaselineMeta = new OutputMetaBuilder();
+		fallbackBaselineMeta.truncationFromSummary(summary, { direction: "tail" });
+		const fallbackBaselineText = options?.baselineIncludesTruncationNotice
+			? `${summary.output}${formatOutputNotice(fallbackBaselineMeta.get())}`
+			: summary.output;
+		const fallbackTokens = estimateTextTokensHeuristic(fallbackBaselineText + (options?.spotlightNoticeText ?? ""));
 		const rawFinalSpotlightDecision: SpotlightDecisionMeta = spotlightDecision ?? {
 			version: 1,
 			enabled: spotlightConfig !== undefined,

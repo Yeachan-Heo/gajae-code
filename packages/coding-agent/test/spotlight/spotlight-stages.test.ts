@@ -274,7 +274,42 @@ describe("exhaustive request projection", () => {
 		expect(zero.projection.text).toContain("[exhaustive: 0 matching lines; complete list]");
 		expect(zero.projection.text).toContain("Skipped missing paths: /missing/one");
 		expect(zero.projection.text).toContain("No files found");
+
+		const cappedZero = await buildExhaustiveProjection({
+			sourceText: "   \n\n",
+			matchMode: "all-lines",
+			maxInlineBytes: 20,
+		});
+		expect(cappedZero).toEqual({ ok: false, reason: "inline-budget" });
 	});
+
+	test("Bash exhaustive projection skips column-capped processed output", async () => {
+		const cwd = await tempDir();
+		const settings = Settings.isolated({
+			"spotlight.enabled": true,
+			"spotlight.minBytes": 100,
+			"tools.outputMaxColumns": 40,
+			"tools.bashOutputTailBytes": 100_000,
+		});
+		try {
+			const result = await executeBash(
+				`seq 1 240 | awk '{printf "row %04d EVENT_APPLY padding padding padding padding\\n", $1}'`,
+				{
+					cwd,
+					timeout: 5_000,
+					settings,
+					spotlightContext: context({ task: "List every EVENT_APPLY line and report the exact count." }),
+					oneShot: true,
+				},
+			);
+			expect(result.exitCode).toBe(0);
+			expect(result.spotlight).toMatchObject({ outcome: "skipped", reason: "column-truncated" });
+			expect(result.output).not.toContain("[exhaustive:");
+			expect(result.artifactId).toBeUndefined();
+		} finally {
+			await settings.close();
+		}
+	}, 20_000);
 
 	test("capped search results skip exhaustive projection", async () => {
 		const manager = SessionManager.inMemory();

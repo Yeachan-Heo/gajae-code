@@ -225,6 +225,7 @@ import { createSessionWorkLease, type SessionWorkLease, type SessionWorkLeaseHan
 import {
 	boundArtifactSaveDiagnostic,
 	DEFAULT_ARTIFACT_MAX_BYTES,
+	runWithOutputRedaction,
 	type TerminalArtifactPublisher,
 	truncateHeadBytes,
 } from "./streaming-output";
@@ -665,7 +666,6 @@ import {
 } from "../skill-state/workflow-mutation-guard";
 import {
 	createOutboundRedactorFromSnapshot,
-	loadOutboundSecretSnapshot,
 	type OutboundSecretSnapshot,
 	resolveSpotlightConfig,
 } from "../spotlight/config";
@@ -708,7 +708,12 @@ import type { CheckpointState } from "../tools/checkpoint";
 import type { ConfineNetworkMode } from "../tools/confine-sandbox";
 import { type CredentialBoundary, createHostedChildCredentialBoundary } from "../tools/credential-boundary";
 import { githubPermissionIntent } from "../tools/github-side-effect";
-import { outputMeta, spotlightShapedTruncationMeta, wrapToolWithMetaNotice } from "../tools/output-meta";
+import {
+	outputMeta,
+	outputRedactionFor,
+	spotlightShapedTruncationMeta,
+	wrapToolWithMetaNotice,
+} from "../tools/output-meta";
 import {
 	normalizeLocalScheme,
 	resolveReadPath,
@@ -42906,6 +42911,25 @@ export class AgentSession {
 			manager.getCwd() === cwd;
 
 		try {
+			const secretsEnabled = this.settings.get("secrets.enabled") === true;
+			const outputRedaction = secretsEnabled ? await outputRedactionFor(this.settings) : undefined;
+			const secretsLoadFailed = outputRedaction?.secretsLoadFailed === true;
+			const countLineBreaks = (text: string): number => {
+				let count = 0;
+				for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) count++;
+				return count;
+			};
+			const publishRedactedArtifact = async (content: string, toolType: string): Promise<string | undefined> => {
+				if (secretsEnabled && secretsLoadFailed) {
+					throw new Error("secret redaction failed");
+				}
+				const masker = outputRedaction?.artifactMasker;
+				const masked = masker ? masker(content) : content;
+				if (masker && countLineBreaks(masked) !== countLineBreaks(content)) {
+					throw new Error("artifact redaction changed line layout");
+				}
+				return publishArtifact(masked, toolType);
+			};
 			let result: BashResult | undefined;
 			if (!signal.aborted && ownsSession() && this.#extensionRunner?.hasHandlers("user_bash")) {
 				const hookResult = await this.#extensionRunner.emitUserBash({
@@ -42938,17 +42962,23 @@ export class AgentSession {
 				let spotlightContextFailure = false;
 				if (spotlightConfig) {
 					try {
-						if (this.settings.get("secrets.enabled") === true) {
-							spotlightSecretSnapshot = await loadOutboundSecretSnapshot(this.settings);
+						if (secretsEnabled) {
+							if (secretsLoadFailed || outputRedaction?.spotlightSecretSnapshot === undefined) {
+								spotlightContextFailure = true;
+							} else {
+								spotlightSecretSnapshot = outputRedaction.spotlightSecretSnapshot;
+							}
 						}
-						const redactor = createOutboundRedactorFromSnapshot(spotlightSecretSnapshot);
-						spotlightContext = buildSpotlightCallContext({
-							branch: [...manager.getBranch()],
-							toolName: "bash",
-							params: { command },
-							source: command,
-							redact: redactor?.redact,
-						});
+						if (!spotlightContextFailure) {
+							const redactor = createOutboundRedactorFromSnapshot(spotlightSecretSnapshot);
+							spotlightContext = buildSpotlightCallContext({
+								branch: [...manager.getBranch()],
+								toolName: "bash",
+								params: { command },
+								source: command,
+								redact: redactor?.redact,
+							});
+						}
 					} catch {
 						spotlightContext = undefined;
 						spotlightContextFailure = true;
@@ -42957,47 +42987,56 @@ export class AgentSession {
 				const artifactPublisher: TerminalArtifactPublisher | undefined = spotlightContext
 					? async content => {
 							try {
-								const artifactId = await publishArtifact(content, "bash");
+								const artifactId = await publishRedactedArtifact(content, "bash");
 								return artifactId ? { status: "published", artifactId } : { status: "unavailable" };
 							} catch (error) {
 								return { status: "failed", diagnostic: boundArtifactSaveDiagnostic(error) };
 							}
 						}
 					: undefined;
-				result = await executeBashCommand(command, {
-					onChunk,
-					settings: this.settings,
-					signal,
-					sessionKey: sessionId,
-					cwd,
-					sandboxRoot,
-					confineNetworkMode,
-					timeout: clampTimeout("bash") * 1000,
-					env: {
-						...buildGjcRuntimeSessionEnv({
-							sessionFile: null,
-							sessionId,
-							cwd,
-							skipProjectSettings: this.#skipWorkflowProjectSettings(),
-						}),
-						GJC_CODING_AGENT_DIR: this.getSessionAgentDir(),
-					},
-					onMinimizedSave: originalText => saveAgentBashOriginalArtifact(publishArtifact, originalText),
-					...(artifactPublisher ? { artifactPublisher } : {}),
-					...(spotlightContext
-						? {
-								spotlightContext,
-								baselineIncludesTruncationNotice: true,
-								spotlightSecretSnapshot,
-								spotlightAuthStorage: this.#modelRegistry.authStorage,
-								...(this.credentialSessionId === undefined
-									? {}
-									: { spotlightCredentialSessionId: this.credentialSessionId }),
-							}
-						: spotlightContextFailure
-							? { spotlightContextFailureReason: "redaction-failed" as const }
-							: {}),
-				});
+				const runExecute = () =>
+					executeBashCommand(command, {
+						onChunk,
+						settings: this.settings,
+						signal,
+						sessionKey: sessionId,
+						cwd,
+						sandboxRoot,
+						confineNetworkMode,
+						timeout: clampTimeout("bash") * 1000,
+						env: {
+							...buildGjcRuntimeSessionEnv({
+								sessionFile: null,
+								sessionId,
+								cwd,
+								skipProjectSettings: this.#skipWorkflowProjectSettings(),
+							}),
+							GJC_CODING_AGENT_DIR: this.getSessionAgentDir(),
+						},
+						onMinimizedSave: originalText => saveAgentBashOriginalArtifact(publishRedactedArtifact, originalText),
+						...(artifactPublisher ? { artifactPublisher } : {}),
+						...(spotlightContext
+							? {
+									spotlightContext,
+									baselineIncludesTruncationNotice: true,
+									spotlightSecretSnapshot,
+									spotlightAuthStorage: this.#modelRegistry.authStorage,
+									...(this.credentialSessionId === undefined
+										? {}
+										: { spotlightCredentialSessionId: this.credentialSessionId }),
+								}
+							: spotlightContextFailure
+								? { spotlightContextFailureReason: "redaction-failed" as const }
+								: {}),
+					});
+				result = outputRedaction
+					? await runWithOutputRedaction(
+							outputRedaction.plainSecrets ?? [],
+							runExecute,
+							outputRedaction.artifactMasker,
+							secretsLoadFailed,
+						)
+					: await runExecute();
 			}
 
 			if (ownsSession()) {

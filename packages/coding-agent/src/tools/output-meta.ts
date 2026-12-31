@@ -13,6 +13,7 @@ import type {
 } from "@gajae-code/agent-core";
 import { estimateTextTokensHeuristic } from "@gajae-code/agent-core/compaction";
 import type { ImageContent, TextContent } from "@gajae-code/ai/core";
+import { sanitizeText } from "@gajae-code/utils";
 import { getDefault, type Settings } from "../config/settings";
 import { formatGroupedDiagnosticMessages } from "../lsp/utils";
 import type { Theme } from "../modes/theme/theme";
@@ -33,6 +34,7 @@ import {
 	truncateTail,
 } from "../session/streaming-output";
 import {
+	createOutboundRedactor,
 	createSpotlightScorerDetailed,
 	isJsonProtocolText,
 	type OutboundSecretSnapshot,
@@ -1508,7 +1510,7 @@ function inlineExcerpt(
 // Tool wrapper
 // =============================================================================
 
-interface OutputRedaction {
+export interface OutputRedaction {
 	plainSecrets: readonly string[] | undefined;
 	/** Masks every configured secret type (plain and regex) while preserving line mapping. */
 	artifactMasker: ((text: string) => string) | undefined;
@@ -1518,16 +1520,19 @@ interface OutputRedaction {
 	secretsLoadFailed: boolean;
 }
 
-async function outputRedactionFor(settings: Settings): Promise<OutputRedaction> {
+export async function outputRedactionFor(settings: Settings): Promise<OutputRedaction> {
 	const { collectEnvSecrets, createLinePreservingSecretRedactor, loadSecretsWithStatus } = await import("../secrets");
 	const loaded = await loadSecretsWithStatus(settings.getCwd(), settings.getAgentDir());
 	const entries = [...loaded.entries, ...collectEnvSecrets()];
 	const plain: string[] = [];
 	const seen = new Set<string>();
 	for (const entry of entries) {
-		if (entry.type !== "plain" || entry.content.length === 0 || seen.has(entry.content)) continue;
-		seen.add(entry.content);
-		plain.push(entry.content);
+		if (entry.type !== "plain" || entry.content.length === 0) continue;
+		for (const value of [entry.content, sanitizeText(entry.content)]) {
+			if (value.length === 0 || seen.has(value)) continue;
+			seen.add(value);
+			plain.push(value);
+		}
 	}
 	let artifactMasker: ((text: string) => string) | undefined;
 	let secretsLoadFailed = loaded.failed;
@@ -1649,7 +1654,10 @@ async function shapeSearchResultWithSpotlight(args: {
 		config !== undefined && config.url === undefined && resolveSpotlightDecisionConfig(settings) !== undefined;
 	const stamp = (decision: SpotlightDecisionMeta): SpotlightDecisionMeta =>
 		config ? { ...decision, ...spotlightConfigProof(config) } : decision;
-	const approxTokens = estimateTextTokensHeuristic(sourceText);
+	const existingMeta: OutputMeta | undefined = result.details?.meta;
+	const baselineBodyText = singleShapeableText(result.content);
+	const baselineVisibleText = baselineBodyText ? baselineBodyText + formatOutputNotice(existingMeta) : sourceText;
+	const baselineTokens = estimateTextTokensHeuristic(baselineVisibleText);
 	const skip = (reason: SpotlightSkipReason): { result: AgentToolResult; decision: SpotlightDecisionMeta } => ({
 		result,
 		decision: stamp({
@@ -1660,8 +1668,8 @@ async function shapeSearchResultWithSpotlight(args: {
 			reason,
 			sourceBytes,
 			triggerBytes,
-			tokensBefore: approxTokens,
-			tokensAfter: approxTokens,
+			tokensBefore: baselineTokens,
+			tokensAfter: baselineTokens,
 			decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
 		}),
 	});
@@ -1672,18 +1680,14 @@ async function shapeSearchResultWithSpotlight(args: {
 	// redaction sees it, so outbound scoring cannot reliably mask those matches.
 	if (columnTruncated && secretsActive) return skip("column-truncated");
 	if (sourceBytes > DEFAULT_ARTIFACT_MAX_BYTES) return skip("too-large");
-	const existingMeta: OutputMeta | undefined = result.details?.meta;
 	if (existingMeta?.shaping) {
 		return skip("already-shaped");
 	}
-	const baselineBodyText = singleShapeableText(result.content);
 	if (!baselineBodyText) return skip("not-eligible");
 	if (existingMeta?.truncation?.artifactFailureDiagnostic && !existingMeta.truncation.artifactId)
 		return skip("artifact-failure");
 	if (!config) return skip("disabled");
 	const { truncation: _baselineTruncation, ...restMeta } = existingMeta ?? {};
-	// Match what wrappedExecute's appendOutputNotice will show the model today.
-	const baselineVisibleText = baselineBodyText + formatOutputNotice(existingMeta);
 	const postShapeNotice = formatOutputNotice(restMeta);
 	const postShapeNoticeBytes = Buffer.byteLength(postShapeNotice, "utf-8");
 	const exhaustiveBudget = resolveSpotlightExhaustiveMaxInlineBytes(settings) - postShapeNoticeBytes;
@@ -1704,8 +1708,25 @@ async function shapeSearchResultWithSpotlight(args: {
 	const capability = sessionArtifactCapability(context?.sessionManager);
 
 	if (config.exhaustiveEnabled && isExhaustiveRequest(callContext) && exhaustiveBudget > 0) {
+		let exhaustiveMasker: ((text: string) => string) | undefined;
+		if (settings.get("secrets.enabled") === true) {
+			try {
+				exhaustiveMasker = (await createOutboundRedactor(settings, args.secretSnapshot))?.redact;
+			} catch {
+				return skip("redaction-failed");
+			}
+		}
+		let projectionSourceText = sourceText;
+		if (exhaustiveMasker) {
+			const masked = exhaustiveMasker(sourceText);
+			if (countNewlineCharacters(masked) !== countNewlineCharacters(sourceText))
+				return skip("redaction-layout-change");
+			if (Buffer.byteLength(masked, "utf-8") > DEFAULT_ARTIFACT_MAX_BYTES) return skip("too-large");
+			projectionSourceText = masked;
+		}
+		const projectionMasker = exhaustiveMasker ?? artifactMasker;
 		const projectionResult = await buildExhaustiveProjection({
-			sourceText,
+			sourceText: projectionSourceText,
 			matchMode:
 				toolName === "search" || toolName === "ast_grep"
 					? "formatted-search"
@@ -1717,7 +1738,7 @@ async function shapeSearchResultWithSpotlight(args: {
 			...(capability
 				? {
 						saveArtifact: (original: string): Promise<string | undefined> =>
-							saveMaskedSpotlightArtifact(capability, original, artifactMasker, toolName),
+							saveMaskedSpotlightArtifact(capability, original, projectionMasker, toolName),
 					}
 				: {}),
 		});
@@ -1981,6 +2002,18 @@ async function wrappedExecute(
 			});
 			result = shaped.result;
 			spotlightDecision = shaped.decision;
+		}
+		if (spotlightDecision?.outcome === "skipped") {
+			const finalMeta: OutputMeta | undefined = result.details?.meta;
+			const finalBody = singleShapeableText(result.content);
+			if (finalBody) {
+				const baselineTokens = estimateTextTokensHeuristic(finalBody + formatOutputNotice(finalMeta));
+				spotlightDecision = {
+					...spotlightDecision,
+					tokensBefore: baselineTokens,
+					tokensAfter: baselineTokens,
+				};
+			}
 		}
 		if (spotlightDecision) result = attachSpotlightDecision(result, spotlightDecision);
 
