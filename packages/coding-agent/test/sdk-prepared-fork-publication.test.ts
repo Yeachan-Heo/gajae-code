@@ -89,8 +89,7 @@ test("rejected beforePublish with a missing destination removes the private stag
 			},
 		}),
 	).rejects.toThrow("destination setup failed before publication");
-	expect(nodeFs.existsSync(destination)).toBe(false);
-	expect(nodeFs.readdirSync(cwd)).toEqual([]);
+	expect(await fs.readdir(cwd)).toEqual([]);
 });
 
 test("rejected beforePublish keeps a staging directory replaced at its path", async () => {
@@ -103,12 +102,12 @@ test("rejected beforePublish keeps a staging directory replaced at its path", as
 			cwd,
 			directory: destination,
 			beforePublish: async () => {
-				const staging = nodeFs.readdirSync(cwd).find(entry => entry.startsWith(".missing-session.fork-staging-"));
+				const staging = (await fs.readdir(cwd)).find(entry => entry.startsWith(".missing-session.fork-staging-"));
 				if (!staging) throw new Error("Missing private staging directory");
 				const original = path.join(cwd, staging);
 				const displaced = `${original}.displaced`;
-				nodeFs.renameSync(original, displaced);
-				nodeFs.mkdirSync(original);
+				await fs.rename(original, displaced);
+				await fs.mkdir(original);
 				await Bun.write(path.join(original, "foreign.txt"), "foreign");
 				replacement = original;
 				cleanups.push(async () => {
@@ -120,8 +119,43 @@ test("rejected beforePublish keeps a staging directory replaced at its path", as
 		}),
 	).rejects.toThrow();
 	if (!replacement) throw new Error("Missing replacement staging directory");
-	expect(nodeFs.readdirSync(replacement)).toEqual(["foreign.txt"]);
+	expect(await fs.readdir(replacement)).toEqual(["foreign.txt"]);
 	expect(await Bun.file(path.join(replacement, "foreign.txt")).text()).toBe("foreign");
+});
+
+test("a populated tree swapped in before staging ownership is captured is never deleted", async () => {
+	const { cwd, file } = await transcript();
+	const destination = path.join(cwd, "missing-session");
+	const mkdtempSync = nodeFs.mkdtempSync;
+	let staging: string | undefined;
+	const swap = vi.spyOn(nodeFs, "mkdtempSync").mockImplementation(((prefix: string) => {
+		const created = mkdtempSync(prefix);
+		if (prefix.includes(".missing-session.fork-staging-")) {
+			staging = created;
+			nodeFs.renameSync(created, `${created}.displaced`);
+			nodeFs.mkdirSync(path.join(created, "nested"), { recursive: true });
+		}
+		return created;
+	}) as typeof nodeFs.mkdtempSync);
+	let published = false;
+	try {
+		await expect(
+			forkEmbeddedSession({
+				file,
+				cwd,
+				directory: destination,
+				beforePublish: async () => {
+					published = true;
+				},
+			}),
+		).rejects.toThrow();
+	} finally {
+		swap.mockRestore();
+	}
+	if (!staging) throw new Error("Missing private staging directory");
+	expect(published).toBe(false);
+	expect(await fs.readdir(staging)).toEqual(["nested"]);
+	expect(await fs.readdir(cwd)).not.toContain("missing-session");
 });
 
 async function replaceWithSameBytes(target: string): Promise<string> {

@@ -31047,15 +31047,7 @@ export class SessionManager {
 			!snapshot.storage.existsSync(dir)
 				? fs.mkdtempSync(path.join(path.dirname(dir), `.${path.basename(dir)}.fork-staging-`))
 				: undefined;
-		// Establish deletion authority while the private staging root is empty and
-		// still ours, before callbacks or staging writes can fail.
 		let privateStagingOwnedRoot: native.NativeDirectoryTreeSnapshot | undefined;
-		if (privateStagingDir) {
-			const capturedStaging = nativeSessionManager().snapshotDirectoryTree(privateStagingDir);
-			if (!capturedStaging.ok || !capturedStaging.snapshot)
-				throw new Error(capturedStaging.code ?? "fork_staging_snapshot_failed");
-			privateStagingOwnedRoot = capturedStaging.snapshot;
-		}
 		const forkDestination = privateStagingDir ? explicitDestination(privateStagingDir) : destination;
 		let managedForkStore: ManagedSessionDescendantStore | undefined;
 		let managedForkTranscript: ManagedFileSnapshot | null = null;
@@ -31067,6 +31059,17 @@ export class SessionManager {
 		let forkTranscriptRecorder: ForkTranscriptPublicationRecorder | undefined;
 
 		try {
+			if (privateStagingDir) {
+				// Capture deletion authority before callbacks or staging writes can fail. The
+				// root must still be empty: a populated tree here was not created by this fork,
+				// and exact removal against an empty snapshot can never delete contents.
+				const capturedStaging = nativeSessionManager().snapshotDirectoryTree(privateStagingDir);
+				if (!capturedStaging.ok || !capturedStaging.snapshot)
+					throw new Error(capturedStaging.code ?? "fork_staging_snapshot_failed");
+				if (capturedStaging.snapshot.entries.some(entry => entry.relativePath !== ""))
+					throw new Error("fork_staging_identity_mismatch");
+				privateStagingOwnedRoot = capturedStaging.snapshot;
+			}
 			manager = new SessionManager(cwd, privateStagingDir ?? dir, true, owner, snapshot.storage, forkDestination);
 			manager.#sessionMemoryMode = sessionMemoryMode;
 			await resolveBlobRefsInEntries(forkEntries, manager.#blobStore);
