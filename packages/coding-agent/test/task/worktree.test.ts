@@ -1484,6 +1484,20 @@ describe("worktree isolation helpers", () => {
 		await expect(fs.stat(path.join(repo, "task.txt"))).rejects.toThrow();
 	});
 
+	it("stash ownership: keeps the marker on the first subject line for multiline messages", async () => {
+		const { repo } = await createGitRepo();
+		await fs.writeFile(path.join(repo, "merged.txt"), "local change\n");
+		const pushed = await gitUtils.stash.push(repo, "gjc-task-merge\n\nsecond line");
+		if (!pushed || "reason" in pushed) throw new Error("expected owned stash entry for multiline message");
+		expect(pushed.oid).toBe(await runGit(repo, ["rev-parse", "refs/stash"]));
+		expect(pushed.message).toContain("gjc-task-merge");
+		expect(pushed.message).toContain("second line");
+		expect(await runGit(repo, ["show", "-s", "--format=%s", pushed.oid])).toContain(pushed.marker);
+		const listed = await runGit(repo, ["stash", "list", "--format=%H %s"]);
+		expect(listed).toContain(pushed.oid);
+		expect(listed).toContain(pushed.marker);
+	});
+
 	it("lease boundary: stash apply success survives ref cleanup failure and reports cleanup failure", async () => {
 		const { repo } = await createGitRepo();
 		await fs.writeFile(path.join(repo, "merged.txt"), "local change\n");

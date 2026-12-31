@@ -1791,7 +1791,8 @@ export const stash = {
 		options.assertOwner?.();
 		throwIfAborted(options.signal);
 		const marker = `gjc-stash-owner:${crypto.randomUUID()}`;
-		const stashMessage = message ? `${message} ${marker}` : marker;
+		// Git exposes only the first subject line to stash ownership lookup.
+		const stashMessage = !message ? marker : /[\r\n]/.test(message) ? `${marker} ${message}` : `${message} ${marker}`;
 		const args = ["stash", "push", "--include-untracked", "-m", stashMessage];
 		let pushFailure: string | undefined;
 		try {
