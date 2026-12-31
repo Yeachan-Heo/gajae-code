@@ -49,7 +49,7 @@ describe("Kilo discovery mapping", () => {
 		const [argon] = await discover([ARGON_ROW]);
 		expect(argon.id).toBe("google/gemini-4-argon");
 		expect(argon.reasoning).toBe(true);
-		expect(argon.input).toEqual(["text", "image"]);
+		expect(argon.input).toEqual(["text", "image", "video"]);
 		expect(argon.contextWindow).toBe(1_048_576);
 		expect(argon.maxTokens).toBe(65_536);
 		expect(argon.cost.input).toBeCloseTo(2, 10);

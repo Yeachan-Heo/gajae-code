@@ -1,5 +1,64 @@
 import type { AudioAttachment, ImageContent, Message, VideoReadMediaWireOutput } from "./types";
 
+/**
+ * Official Gemini inline video request ceiling. The video-understanding guide says
+ * inline input is limited to under 20 MB total request size, including the file,
+ * prompt, system instructions, tools, and history: always use the Files API for
+ * larger requests. GJC counts the complete serialized JSON body (including base64)
+ * and falls back to sampled frames or short text for older or oversized videos.
+ * https://ai.google.dev/gemini-api/docs/video-understanding (#inline-video)
+ */
+export const GOOGLE_INLINE_VIDEO_MAX_REQUEST_BYTES = 20_000_000;
+
+/**
+ * Supported video MIME types copied from the same official Gemini guide
+ * ("Supported video formats"). Other MIME types stay on sampled frames.
+ * https://ai.google.dev/gemini-api/docs/video-understanding (#supported-formats)
+ */
+export const GOOGLE_INLINE_VIDEO_MIME_TYPES = [
+	"video/mp4",
+	"video/mpeg",
+	"video/mov",
+	"video/avi",
+	"video/x-flv",
+	"video/mpg",
+	"video/webm",
+	"video/wmv",
+	"video/3gpp",
+] as const;
+
+const GOOGLE_INLINE_VIDEO_MIME_TYPE_SET = new Set<string>(GOOGLE_INLINE_VIDEO_MIME_TYPES);
+
+/**
+ * Fallback sampled previews inside an inline-capable Google request leave room for
+ * the inline video and the rest of the serialized body under the 20 MB ceiling.
+ */
+export const GOOGLE_INLINE_VIDEO_FALLBACK_MAX_BYTES = 5 * 1024 * 1024;
+
+/** GJC labels these containers with their registered names; Gemini documents shorter ones. */
+const GOOGLE_VIDEO_MIME_ALIASES: Readonly<Record<string, string>> = {
+	"video/quicktime": "video/mov",
+	"video/x-msvideo": "video/avi",
+	"video/x-ms-wmv": "video/wmv",
+};
+
+/** The documented Gemini name for a video MIME type, or undefined when Gemini does not list it. */
+export function googleInlineVideoMimeType(mimeType: string): string | undefined {
+	const lower = mimeType.toLowerCase();
+	const name = GOOGLE_VIDEO_MIME_ALIASES[lower] ?? lower;
+	return GOOGLE_INLINE_VIDEO_MIME_TYPE_SET.has(name) ? name : undefined;
+}
+
+/** Local error when a post-hook serialized body carries inline video above the Google request ceiling. */
+export function googleInlineVideoRequestBodyError(serializedBody: string, hasInlineVideo: boolean): Error | undefined {
+	if (!hasInlineVideo) return undefined;
+	const bytes = Buffer.byteLength(serializedBody, "utf8");
+	if (bytes <= GOOGLE_INLINE_VIDEO_MAX_REQUEST_BYTES) return undefined;
+	return new Error(
+		`Google inline video request is ${bytes} bytes, exceeding the ${GOOGLE_INLINE_VIDEO_MAX_REQUEST_BYTES}-byte limit. Remove or shorten the inline video and retry.`,
+	);
+}
+
 export const MAX_AUDIO_DURATION_SECONDS = 20 * 60;
 export const MAX_AUDIO_BYTES = 64 * 1024 * 1024;
 export const MAX_VIDEO_INLINE_BYTES = 512 * 1024 * 1024 - 1;

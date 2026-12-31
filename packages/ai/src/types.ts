@@ -1635,6 +1635,9 @@ export interface LongContextPricing {
 	cost: ModelCost;
 }
 
+/** Input modalities a model can accept from a request. */
+export type ModelInput = "text" | "image" | "audio" | "video";
+
 export interface Model<TApi extends Api = any> {
 	id: string;
 	name: string;
@@ -1642,7 +1645,7 @@ export interface Model<TApi extends Api = any> {
 	provider: Provider;
 	baseUrl: string;
 	reasoning: boolean;
-	input: ("text" | "image" | "audio")[];
+	input: ModelInput[];
 	/**
 	 * Output modalities the model can produce. Defaults to text-only when
 	 * unset. A model that lists `"image"` advertises image-generation support

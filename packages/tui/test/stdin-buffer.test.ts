@@ -547,7 +547,9 @@ describe("StdinBuffer", () => {
 		it("scales linearly rather than quadratically over Escape-run length", () => {
 			// Relative scaling, not an absolute wall-clock budget: a 10x longer run
 			// costs ~10x when the run boundary is measured once, but ~100x when every
-			// iteration rescans the remaining suffix.
+			// iteration rescans the remaining suffix. Interleaved best-of-N samples
+			// keep host preemption (which only ever adds wall time) from masquerading
+			// as superlinear growth while a quadratic decoder still fails every sample.
 			const decode = (runLength: number): number => {
 				const probe = new StdinBuffer();
 				const input = `${"\x1b".repeat(runLength)}A`;
@@ -556,9 +558,15 @@ describe("StdinBuffer", () => {
 				return Bun.nanoseconds() - started;
 			};
 			decode(2_000);
+			decode(5_000);
+			decode(50_000);
 
-			const small = decode(5_000);
-			const large = decode(50_000);
+			let small = Number.POSITIVE_INFINITY;
+			let large = Number.POSITIVE_INFINITY;
+			for (let sample = 0; sample < 5; sample++) {
+				small = Math.min(small, decode(5_000));
+				large = Math.min(large, decode(50_000));
+			}
 
 			expect(large / Math.max(small, 1)).toBeLessThan(30);
 		});
