@@ -22,33 +22,39 @@ const SAMPLE_REQUEST: DecisionRequest = {
 	],
 };
 
-function parseArgs(argv: string[]): { backend: DecisionBackend | "both"; baseUrl?: string } {
-	let backend: DecisionBackend | "both" = "both";
+function parseArgs(argv: string[]): { backend: DecisionBackend | "all"; baseUrl?: string; model?: string } {
+	let backend: DecisionBackend | "all" = "all";
 	let baseUrl: string | undefined;
+	let model: string | undefined;
 	for (let index = 0; index < argv.length; index++) {
 		const arg = argv[index];
 		if (arg === "--backend") {
 			const value = argv[++index];
-			if (value !== "openai" && value !== "typesafe" && value !== "both") throw new Error("invalid backend");
+			if (value !== "openai" && value !== "typesafe" && value !== "opengateway" && value !== "all")
+				throw new Error("invalid backend");
 			backend = value;
 		} else if (arg === "--base-url") {
 			const value = argv[++index];
 			if (!value) throw new Error("missing base url");
 			baseUrl = value;
+		} else if (arg === "--model") {
+			const value = argv[++index];
+			if (!value) throw new Error("missing model");
+			model = value;
 		} else {
 			throw new Error("unknown argument");
 		}
 	}
-	return { backend, baseUrl };
+	return { backend, baseUrl, model };
 }
 
 async function main(): Promise<void> {
-	let options: { backend: DecisionBackend | "both"; baseUrl?: string };
+	let options: { backend: DecisionBackend | "all"; baseUrl?: string; model?: string };
 	try {
 		options = parseArgs(process.argv.slice(2));
 	} catch {
 		console.error(
-			"Usage: bun packages/ai/scripts/decision-client-live-check.ts [--backend openai|typesafe|both] [--base-url URL]",
+			"Usage: bun packages/ai/scripts/decision-client-live-check.ts [--backend openai|typesafe|opengateway|all] [--model MODEL] [--base-url URL]",
 		);
 		process.exitCode = 2;
 		return;
@@ -62,7 +68,8 @@ async function main(): Promise<void> {
 			authStorage = undefined;
 		}
 	}
-	const backends: DecisionBackend[] = options.backend === "both" ? ["openai", "typesafe"] : [options.backend];
+	const backends: DecisionBackend[] =
+		options.backend === "all" ? ["openai", "typesafe", "opengateway"] : [options.backend];
 	let failed = false;
 	try {
 		for (const backend of backends) {
@@ -70,6 +77,7 @@ async function main(): Promise<void> {
 				backend,
 				...(authStorage ? { authStorage } : {}),
 				...(options.baseUrl ? { baseUrl: options.baseUrl } : {}),
+				...(options.model ? { model: options.model } : {}),
 			});
 			const started = performance.now();
 			const result = await client.decide(SAMPLE_REQUEST);
