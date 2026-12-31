@@ -60,7 +60,7 @@ Use it only for sanctioned GJC workflow CLI persistence or state read/write/cont
   - `output: { lines: 80 }` returns the last 80 lines.
   - `output: { kib: 6 }` sets the inline budget, up to {{outputMaxKib}} KiB. It is {{outputMaxKib}} KiB when only `match` or `lines` is set.
   - Fields combine: `match` first, then `lines`, then `kib`. Leave `output` unset for short output; do not raise it just in case.
-- `output` selects from the command's real output, so the heuristic minimizer is skipped. Omitted output is still saved as an artifact when storage is available.
+- `output` selects from the command's real output, so the heuristic minimizer is skipped. Omitted output is saved as an artifact only when GJC captured the complete source and storage is available; output the ACP client already truncated cannot be recovered as a complete artifact.
 - Truncated output is recoverable only when the result includes an `artifact://<id>` footer or metadata reference; truncation evidence without such a reference means the visible output is incomplete and no artifact is recoverable.
 - Exit codes shown on non-zero exit
 </output>

@@ -276,6 +276,41 @@ describe("OutputSink view", () => {
 		expect(output).toContain("mask-second");
 	});
 
+	it("withholds a no-match view from upstream-truncated output when a plain secret may be cut", async () => {
+		const secret = `LEAK-HEAD-${"s".repeat(600 * 1024)}-LEAK-TAIL`;
+		const retained = secret.slice(secret.length - 512 * 1024);
+		const output = await runWithOutputRedaction(
+			[secret],
+			async () => {
+				const sink = new OutputSink({ view: { maxBytes: 10 * 1024 }, sourceTruncated: true });
+				sink.push(retained);
+				const summary = await sink.dump();
+				expect(summary.truncated).toBe(true);
+				return summary.output;
+			},
+			text => text.replaceAll(secret, "[REDACTED]"),
+		);
+		expect(output).toContain("output withheld");
+		expect(output).not.toContain("LEAK-TAIL");
+		expect(output).not.toContain("s".repeat(1024));
+	});
+
+	it("withholds a match view from upstream-truncated output when a plain secret may be cut", async () => {
+		const secret = `LEAK-HEAD-${"s".repeat(600 * 1024)}\n-LEAK-TAIL`;
+		const retained = secret.slice(secret.length - 512 * 1024);
+		const output = await runWithOutputRedaction(
+			[secret],
+			async () => {
+				const sink = new OutputSink({ view: { match: "LEAK-TAIL", maxBytes: 1024 }, sourceTruncated: true });
+				sink.push(retained);
+				return (await sink.dump()).output;
+			},
+			text => text.replaceAll(secret, "[REDACTED]"),
+		);
+		expect(output).toContain("output filter withheld");
+		expect(output).not.toContain("LEAK-TAIL");
+	});
+
 	it("never filters harness diagnostics", async () => {
 		const sink = new OutputSink({ view: { match: "keep", maxBytes: 1024 } });
 		sink.push("keep\ndrop\n");

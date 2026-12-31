@@ -236,6 +236,50 @@ describe("BashTool ACP terminal routing", () => {
 		expect(result.details?.meta?.truncation?.shownRange).toBeUndefined();
 	});
 
+	it("withholds a 10 KiB view of an oversized ACP recovery snapshot that may cut a plain secret", async () => {
+		const pendingExit = Promise.withResolvers<{ exitCode: number | null; signal: string | null }>();
+		const secret = `LEAK-HEAD-${"s".repeat(600 * 1024)}-LEAK-TAIL`;
+		let reads = 0;
+		const handle: ClientBridgeTerminalHandle = {
+			terminalId: "term-plain-secret-view",
+			waitForExit: async () => pendingExit.promise,
+			currentOutput: async () => {
+				reads++;
+				if (reads === 1) {
+					setTimeout(() => pendingExit.resolve({ exitCode: 0, signal: null }), 0);
+					return { output: secret, truncated: false };
+				}
+				throw new Error("final output read failed");
+			},
+			kill: async () => {},
+			release: async () => {},
+		};
+		const bridge: ClientBridge = {
+			capabilities: { terminal: true },
+			createTerminal: async () => handle,
+		};
+		const before = process.env.GJC_ACP_OUTPUT_TEST_SECRET;
+		try {
+			process.env.GJC_ACP_OUTPUT_TEST_SECRET = secret;
+			const settings = Settings.isolated({ "secrets.enabled": true });
+			const result = await wrapToolWithMetaNotice(new BashTool(makeSession(bridge))).execute(
+				"call-plain-secret-view",
+				{ command: "wide-output", output: { kib: 10 } },
+				undefined,
+				undefined,
+				{ settings } as unknown as AgentToolContext,
+			);
+			const text = result.content.find(block => block.type === "text")?.text ?? "";
+			expect(text).toContain("output withheld");
+			expect(text).not.toContain("LEAK-TAIL");
+			expect(text).not.toContain("s".repeat(1024));
+			expect(text).toContain("Terminal output recovery failed: final output read failed");
+		} finally {
+			if (before === undefined) delete process.env.GJC_ACP_OUTPUT_TEST_SECRET;
+			else process.env.GJC_ACP_OUTPUT_TEST_SECRET = before;
+		}
+	});
+
 	it("does not duplicate an artifact reference on failed truncated output", async () => {
 		const stubText = `HEAD\n${"middle\n".repeat(800)}TAIL\n`;
 		const saveArtifact = mock(async () => "acp-failed-output");

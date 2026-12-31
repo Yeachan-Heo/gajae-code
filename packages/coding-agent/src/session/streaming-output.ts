@@ -1850,6 +1850,8 @@ export class OutputSink {
 	readonly #hasRegexRedaction: boolean;
 	readonly #redactionIncomplete: boolean;
 	#matchSourceTrimmed = false;
+	/** True when the input is already missing leading bytes from an upstream truncation. */
+	readonly #sourceTruncated: boolean;
 	#diagnostics = "";
 
 	constructor(options?: OutputSinkOptions) {
@@ -1889,6 +1891,7 @@ export class OutputSink {
 		this.#redactionIncomplete = activeOutputRedactionIncomplete();
 		this.#plainSecrets = activePlainSecrets();
 		if (view && (view.match !== undefined || this.#redact !== undefined)) this.#matchSource = new TailChunkQueue();
+		this.#sourceTruncated = sourceTruncated;
 		if (sourceTruncated && this.#matchSource) this.#matchSourceTrimmed = true;
 		this.#plainSecretContextChars = this.#plainSecrets?.reduce((max, secret) => Math.max(max, secret.length), 0) ?? 0;
 		this.#matchSourceContextBytes = activePlainSecretContextBytes();
@@ -2578,18 +2581,34 @@ export class OutputSink {
 	}
 
 	/**
+	 * Withhold a view when source truncation may have cut a secret's context: a regex can start
+	 * before any retained window boundary, and literal plain-secret redaction cannot match a
+	 * value whose missing prefix was already discarded upstream.
+	 */
+	#withheldSourceSecretNotice(): string | undefined {
+		if (this.#matchSourceTrimmed && this.#hasRegexRedaction) {
+			return `[output withheld: a regex secret may continue from before the last ${formatBytes(MATCH_SOURCE_MAX_BYTES)} of output]`;
+		}
+		if (this.#sourceTruncated && this.#plainSecrets !== undefined) {
+			return "[output withheld: a plain secret may continue from before the retained output]";
+		}
+		return undefined;
+	}
+
+	/**
 	 * Select a view tail from the retained pre-view source and redact it before any line or byte
-	 * selection can discard a multiline secret's prefix. If a regex secret may cross an evicted
-	 * window boundary, fail closed instead of returning possible continuation fragments.
+	 * selection can discard a multiline secret's prefix. If a secret may cross an evicted or
+	 * upstream-truncated boundary, fail closed instead of returning possible continuation fragments.
 	 */
 	#selectRedactedTail(view: OutputView): SelectedView {
 		if (!this.#matchSource) return this.#selectTail(view);
 		this.#matchSource.trimTo(MATCH_SOURCE_MAX_BYTES + this.#matchSourceContextBytes);
 		const retained = this.#matchSource.join(true);
-		if (this.#matchSourceTrimmed && this.#hasRegexRedaction) {
+		const withheldNotice = this.#withheldSourceSecretNotice();
+		if (withheldNotice) {
 			return {
 				text: "",
-				notice: `[output withheld: a regex secret may continue from before the last ${formatBytes(MATCH_SOURCE_MAX_BYTES)} of output]`,
+				notice: withheldNotice,
 				omitted: true,
 				cutByLines: false,
 			};
@@ -2621,7 +2640,14 @@ export class OutputSink {
 			};
 		}
 		if (view.match === undefined) {
-			return this.#matchSource ? this.#selectRedactedTail(view) : this.#selectTail(view);
+			if (!this.#matchSource) {
+				const withheldNotice = this.#withheldSourceSecretNotice();
+				if (withheldNotice) {
+					return { text: "", omitted: true, cutByLines: false, notice: withheldNotice };
+				}
+				return this.#selectTail(view);
+			}
+			return this.#selectRedactedTail(view);
 		}
 		if (!this.#matchSource) return this.#selectTail(view);
 		this.#matchSource.trimTo(MATCH_SOURCE_MAX_BYTES + this.#matchSourceContextBytes);
@@ -2653,12 +2679,14 @@ export class OutputSink {
 			};
 		}
 		const total = counted.matchCount;
-		if (this.#matchSourceTrimmed && this.#hasRegexRedaction && total > 0) {
+		const plainSecretMaybeTruncated = this.#sourceTruncated && this.#plainSecrets !== undefined;
+		if (this.#matchSourceTrimmed && (this.#hasRegexRedaction || plainSecretMaybeTruncated) && total > 0) {
+			const secretKind = this.#hasRegexRedaction ? "a regex secret" : "a plain secret";
 			return {
 				text: "",
 				omitted: true,
 				cutByLines: false,
-				notice: `[output filter withheld: ${total} matching line${total === 1 ? "" : "s"} in the last ${formatBytes(MATCH_SOURCE_MAX_BYTES)} of output; a regex secret may continue from before the window]`,
+				notice: `[output filter withheld: ${total} matching line${total === 1 ? "" : "s"} in the last ${formatBytes(MATCH_SOURCE_MAX_BYTES)} of output; ${secretKind} may continue from before the window]`,
 			};
 		}
 		// Every retained line costs at least one byte, so this bounds the match objects.
