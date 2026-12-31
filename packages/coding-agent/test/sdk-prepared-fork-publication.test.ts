@@ -76,6 +76,54 @@ test.each([true, false])("fork awaits durable ID recording before discovery (man
 	expect((await probe(rejectedId))?.state).toBe("free");
 });
 
+test("rejected beforePublish with a missing destination removes the private staging directory", async () => {
+	const { cwd, file } = await transcript();
+	const destination = path.join(cwd, "missing-session");
+	await expect(
+		forkEmbeddedSession({
+			file,
+			cwd,
+			directory: destination,
+			beforePublish: async () => {
+				throw new Error("catalog write refused");
+			},
+		}),
+	).rejects.toThrow("destination setup failed before publication");
+	expect(nodeFs.existsSync(destination)).toBe(false);
+	expect(nodeFs.readdirSync(cwd)).toEqual([]);
+});
+
+test("rejected beforePublish keeps a staging directory replaced at its path", async () => {
+	const { cwd, file } = await transcript();
+	const destination = path.join(cwd, "missing-session");
+	let replacement: string | undefined;
+	await expect(
+		forkEmbeddedSession({
+			file,
+			cwd,
+			directory: destination,
+			beforePublish: async () => {
+				const staging = nodeFs.readdirSync(cwd).find(entry => entry.startsWith(".missing-session.fork-staging-"));
+				if (!staging) throw new Error("Missing private staging directory");
+				const original = path.join(cwd, staging);
+				const displaced = `${original}.displaced`;
+				nodeFs.renameSync(original, displaced);
+				nodeFs.mkdirSync(original);
+				nodeFs.writeFileSync(path.join(original, "foreign.txt"), "foreign");
+				replacement = original;
+				cleanups.push(async () => {
+					await fs.rm(original, { recursive: true, force: true });
+					await fs.rm(displaced, { recursive: true, force: true });
+				});
+				throw new Error("catalog write refused");
+			},
+		}),
+	).rejects.toThrow();
+	if (!replacement) throw new Error("Missing replacement staging directory");
+	expect(nodeFs.readdirSync(replacement)).toEqual(["foreign.txt"]);
+	expect(nodeFs.readFileSync(path.join(replacement, "foreign.txt"), "utf8")).toBe("foreign");
+});
+
 async function replaceWithSameBytes(target: string): Promise<string> {
 	const bytes = await Bun.file(target).text();
 	const replacement = `${target}.new`;
