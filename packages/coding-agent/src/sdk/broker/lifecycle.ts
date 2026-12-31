@@ -5510,9 +5510,11 @@ export async function readSessionLifecycleFailureForTest(
 type SignalTarget = {
 	locator: { stateRoot: string };
 	pid: number;
+	endpointGeneration?: number;
 	lifecycleRequestId?: string;
 	processIncarnation?: string;
 	hostIncarnation?: string;
+	terminal?: boolean;
 };
 
 /**
@@ -5526,29 +5528,52 @@ type SignalTarget = {
  * is contradiction rather than absence and still refuses the signal, and either
  * source is only accepted while the pid's current OS incarnation still matches it and
  * the pinned effective host incarnation and lifecycle request still match the target.
- */
-async function hasDurableProcessIdentity(
+ */async function hasDurableProcessIdentity(
 	broker: BrokerIndex,
 	target: SignalTarget,
 	id: string,
 	expected?: EffectMarker,
 ): Promise<boolean> {
-	if (!expected || target.pid !== expected.pid) return false;
-	if (target.lifecycleRequestId !== undefined && target.lifecycleRequestId !== expected.effectMarker) return false;
+	if (expected && target.pid !== expected.pid) return false;
 	const targetIncarnation = effectiveCloseIncarnation(target);
-	if (targetIncarnation !== undefined && targetIncarnation !== expected.incarnation) return false;
+	if (expected) {
+		if (target.lifecycleRequestId !== undefined && target.lifecycleRequestId !== expected.effectMarker) return false;
+		if (targetIncarnation !== undefined && targetIncarnation !== expected.incarnation) return false;
+	}
 	const currentIncarnation = processIncarnationForBroker(broker, target.pid);
 	const marker = await readEffectMarker(lifecycleMarkerPath(target.locator.stateRoot, id));
-	if (marker)
+	if (marker) {
+		if (marker.pid !== target.pid || marker.incarnation !== currentIncarnation) return false;
+		if (expected) return sameEffectMarker(marker, expected);
+		// Legacy rows without a lifecycle request can still be signalled while their
+		// marker names exactly this live process. A pinned effective incarnation must
+		// also match; without one, a retired row cannot prove the marker belongs to
+		// its own process rather than a PID-reused successor.
+		if (targetIncarnation !== undefined) return marker.incarnation === targetIncarnation;
+		if (target.terminal === true || typeof target.endpointGeneration !== "number") return false;
+		return broker.index
+			.listSessionIdentities(undefined, new Set([id]))
+			.some(
+				candidate =>
+					candidate.sessionId === id &&
+					candidate.pid === target.pid &&
+					candidate.endpointGeneration === target.endpointGeneration &&
+					candidate.terminal === false &&
+					candidate.terminalUncertain !== true,
+			);
+	}
+	if (expected) {
+		if (target.lifecycleRequestId !== expected.effectMarker) return false;
 		return (
-			marker.pid === target.pid && sameEffectMarker(marker, expected) && marker.incarnation === currentIncarnation
+			targetIncarnation !== undefined &&
+			targetIncarnation === expected.incarnation &&
+			targetIncarnation === currentIncarnation
 		);
-	if (target.lifecycleRequestId !== expected.effectMarker) return false;
-	return (
-		targetIncarnation !== undefined &&
-		targetIncarnation === expected.incarnation &&
-		targetIncarnation === currentIncarnation
-	);
+	}
+	// Without a lifecycle request or marker, dev's contract requires an explicit
+	// process incarnation on the row. Owner-routed rows omit it on purpose so
+	// hostIncarnation alone can never authorize signalling a shared owner.
+	return target.processIncarnation !== undefined && target.processIncarnation === currentIncarnation;
 }
 
 async function hasOwnedReadinessEvidence(
