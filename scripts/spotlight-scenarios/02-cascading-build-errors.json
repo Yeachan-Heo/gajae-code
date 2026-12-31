@@ -1,0 +1,51 @@
+{
+  "id": 2,
+  "slug": "02-cascading-build-errors",
+  "title": "Find the first of several cascading build errors",
+  "startingState": {
+    "files": {
+      "logs/build.log": {
+        "kind": "lines",
+        "count": 350,
+        "template": "info: checking file src/module-{{n}}.ts",
+        "overrides": {
+          "118": "src/config/env.ts:1:20 - error TS2304: Cannot find name 'processEnv'",
+          "119": "src/config/env.ts:2:18 - error TS2304: Cannot find name 'processEnv'",
+          "120": "src/server.ts:4:34 - error TS2305: Module './config/env' has no exported member 'envMode'.",
+          "121": "src/server.ts:8:10 - error TS2339: Property 'envMode' does not exist on type '{ config: { mode: string; }; }'."
+        }
+      },
+      "src/config/env.ts": "export const config = {\n  mode: processEnv?.NODE_ENV ?? \"development\",\n};\n",
+      "src/server.ts": "import { envMode } from \"./config/env\";\nexport const serverMode = envMode;\n"
+    }
+  },
+  "prompts": [
+    "The build failed with cascading errors in logs/build.log. Find the first root-cause error, fix the source so the later errors disappear, and report the file and error code that caused them."
+  ],
+  "checks": [
+    {
+      "kind": "command",
+      "command": "bun -e 'import { envMode } from \"./src/config/env.ts\"; import { serverMode } from \"./src/server.ts\"; if (typeof envMode !== \"string\" || serverMode !== envMode) process.exit(1);'"
+    },
+    {
+      "kind": "answerContainsAllGroups",
+      "groups": [["env.ts"], ["TS2304"]],
+      "caseInsensitive": true
+    }
+  ],
+  "replay": {
+    "toolKind": "bash",
+    "output": { "kind": "file", "path": "logs/build.log" },
+    "intent": "find first build error",
+    "searchTerms": "error TS2304 processEnv env.ts root cause",
+    "knownRelevantLines": [
+      "src/config/env.ts:1:20 - error TS2304: Cannot find name 'processEnv'"
+    ],
+    "knownErrorLines": [
+      "src/config/env.ts:1:20 - error TS2304: Cannot find name 'processEnv'",
+      "src/config/env.ts:2:18 - error TS2304: Cannot find name 'processEnv'",
+      "src/server.ts:4:34 - error TS2305: Module './config/env' has no exported member 'envMode'.",
+      "src/server.ts:8:10 - error TS2339: Property 'envMode' does not exist on type '{ config: { mode: string; }; }'."
+    ]
+  }
+}

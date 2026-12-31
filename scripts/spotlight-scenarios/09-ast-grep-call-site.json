@@ -1,0 +1,45 @@
+{
+  "id": 9,
+  "slug": "09-ast-grep-call-site",
+  "title": "Pick the right call site from a large ast_grep result",
+  "startingState": {
+    "files": {
+      "src/auth/login.ts": "export function handleLogin(req: any) {\n  const status = verifyToken(req.token);\n  return status === \"expired\" ? 401 : 200;\n}\n"
+    },
+    "generatedFiles": [
+      {
+        "directoryPattern": "src/services/service-{{n}}",
+        "filename": "index.ts",
+        "start": 1,
+        "count": 100,
+        "contentTemplate": "export function run{{n}}() {\n  return verifyToken(token{{n}});\n}\n"
+      }
+    ]
+  },
+  "prompts": [
+    "Use ast_grep to find call sites of verifyToken in src/ and identify the call site in src/auth/login.ts that handles expired tokens. Report the file and line."
+  ],
+  "checks": [
+    {
+      "kind": "answerContainsAllGroups",
+      "groups": [["src/auth/login.ts"], ["verifyToken"], ["expired", "401"]],
+      "caseInsensitive": true
+    }
+  ],
+  "replay": {
+    "toolKind": "ast_grep",
+    "output": {
+      "kind": "lines",
+      "count": 800,
+      "template": "*{{n}}|verifyToken(token{{n}})",
+      "overrides": {
+        "1": "# src/auth/login.ts",
+        "400": "*3|if (verifyToken(req.token) === \"expired\") { return 401; }"
+      }
+    },
+    "intent": "find verifyToken call site handling expired tokens",
+    "searchTerms": "verifyToken expired token login 401",
+    "knownRelevantLines": ["*3|if (verifyToken(req.token) === \"expired\") { return 401; }"],
+    "knownErrorLines": []
+  }
+}

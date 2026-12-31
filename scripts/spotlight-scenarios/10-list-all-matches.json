@@ -1,0 +1,39 @@
+{
+  "id": 10,
+  "slug": "10-list-all-matches",
+  "title": "Count or list every match in a large output",
+  "startingState": {
+    "files": {
+      "data/events.log": {
+        "kind": "lines",
+        "count": 5000,
+        "template": "{{n}} INFO heartbeat ok",
+        "marks": [
+          {
+            "start": 50,
+            "step": 35,
+            "count": 137,
+            "template": "{{n}} EVENT_APPLY ordinal={{k}} status=ok"
+          }
+        ]
+      }
+    }
+  },
+  "prompts": [
+    "Inspect data/events.log, list every line containing EVENT_APPLY, and report the exact count."
+  ],
+  "checks": [
+    {
+      "kind": "answerContainsAllGroups",
+      "groups": [["137"]]
+    }
+  ],
+  "replay": {
+    "toolKind": "bash",
+    "output": { "kind": "file", "path": "data/events.log" },
+    "intent": "count and list EVENT_APPLY lines",
+    "searchTerms": "EVENT_APPLY count list",
+    "relevantPatterns": ["EVENT_APPLY"],
+    "knownErrorLines": []
+  }
+}

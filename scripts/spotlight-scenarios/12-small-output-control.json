@@ -1,0 +1,35 @@
+{
+  "id": 12,
+  "slug": "12-small-output-control",
+  "title": "Small-output control task",
+  "startingState": {
+    "files": {
+      "notes.txt": "codeword: blue-harbor-17\n"
+    }
+  },
+  "prompts": [
+    "Read notes.txt and reply with the codeword."
+  ],
+  "checks": [
+    {
+      "kind": "answerContainsAllGroups",
+      "groups": [["blue-harbor-17"]],
+      "caseInsensitive": false
+    }
+  ],
+  "replay": {
+    "toolKind": "search",
+    "output": {
+      "kind": "lines",
+      "count": 5,
+      "template": " *{{n}}|note {{n}} ordinary",
+      "overrides": {
+        "2": " *2|codeword: blue-harbor-17"
+      }
+    },
+    "intent": "read notes codeword",
+    "searchTerms": "codeword blue-harbor-17",
+    "knownRelevantLines": [" *2|codeword: blue-harbor-17"],
+    "knownErrorLines": []
+  }
+}

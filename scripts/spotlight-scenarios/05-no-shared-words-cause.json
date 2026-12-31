@@ -1,0 +1,37 @@
+{
+  "id": 5,
+  "slug": "05-no-shared-words-cause",
+  "title": "Find a cause whose line shares no words with the request",
+  "startingState": {
+    "files": {
+      "logs/app.log": {
+        "kind": "lines",
+        "count": 700,
+        "template": "{{n}} 2026-12-31T10:00:00Z INFO request ok latency=8ms",
+        "overrides": {
+          "350": "350 2026-12-31T10:05:00Z WARN lease renewal rejected: clock skew beyond permitted window"
+        }
+      }
+    }
+  },
+  "prompts": [
+    "Users are being signed out after an idle period. Find the root cause in logs/app.log and report the exact warning message."
+  ],
+  "checks": [
+    {
+      "kind": "answerContainsAllGroups",
+      "groups": [["clock skew"], ["permitted window", "window"]],
+      "caseInsensitive": true
+    }
+  ],
+  "replay": {
+    "toolKind": "bash",
+    "output": { "kind": "file", "path": "logs/app.log" },
+    "intent": "find root cause of idle sign out",
+    "searchTerms": "idle signout session timeout expired",
+    "knownRelevantLines": [
+      "350 2026-12-31T10:05:00Z WARN lease renewal rejected: clock skew beyond permitted window"
+    ],
+    "knownErrorLines": []
+  }
+}

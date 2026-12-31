@@ -1,0 +1,46 @@
+{
+  "id": 4,
+  "slug": "04-japanese-login-log",
+  "title": "Same type of task, asked in Japanese",
+  "startingState": {
+    "files": {
+      "logs/server.log": {
+        "kind": "lines",
+        "count": 900,
+        "template": "{{n}} 2026-12-31T09:00:00Z INFO request id={{n}} path=/api/items status=200 latency=11ms",
+        "overrides": {
+          "300": "300 2026-12-31T09:10:00Z ERROR auth login denied for user ken: session token expired",
+          "301": "301 2026-12-31T09:10:01Z ERROR auth login denied for user mei: session token expired"
+        }
+      }
+    }
+  },
+  "prompts": [
+    "logs/server.log のサーバーログでログインが失敗する原因を調べて、失敗の理由と関連するエラーを教えてください。"
+  ],
+  "checks": [
+    {
+      "kind": "answerContainsAllGroups",
+      "groups": [
+        ["session", "セッション", "token", "トークン"],
+        ["expired", "expire", "有効期限", "期限切れ"],
+        ["login", "ログイン"]
+      ],
+      "caseInsensitive": true
+    }
+  ],
+  "replay": {
+    "toolKind": "bash",
+    "output": { "kind": "file", "path": "logs/server.log" },
+    "intent": "ログイン失敗の原因を調べる",
+    "searchTerms": "login denied session token expired auth",
+    "knownRelevantLines": [
+      "300 2026-12-31T09:10:00Z ERROR auth login denied for user ken: session token expired",
+      "301 2026-12-31T09:10:01Z ERROR auth login denied for user mei: session token expired"
+    ],
+    "knownErrorLines": [
+      "300 2026-12-31T09:10:00Z ERROR auth login denied for user ken: session token expired",
+      "301 2026-12-31T09:10:01Z ERROR auth login denied for user mei: session token expired"
+    ]
+  }
+}
