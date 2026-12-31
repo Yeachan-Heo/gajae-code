@@ -346,6 +346,15 @@ function sanitizeDumpBody(value: unknown): unknown {
 			sanitized[key] = "[redacted]";
 			continue;
 		}
+		if (
+			(key === "inlineData" || key === "inline_data") &&
+			isObject(property) &&
+			typeof (property.mimeType ?? property.mime_type) === "string" &&
+			((property.mimeType ?? property.mime_type) as string).toLowerCase().startsWith("video/")
+		) {
+			sanitized[key] = { ...(sanitizeDumpBody(property) as Record<string, unknown>), data: "[redacted]" };
+			continue;
+		}
 		sanitized[key] = sanitizeDumpBody(property);
 	}
 	return sanitized;
@@ -359,7 +368,7 @@ function getRedactedBodyKeys(type: string | undefined): Set<string> {
 		keys.add("thinkingSignature");
 		keys.add("thoughtSignature");
 	}
-	if (type === "redacted_thinking" || type === "redactedThinking") {
+	if (type === "redacted_thinking" || type === "redactedThinking" || type === "video") {
 		keys.add("data");
 	}
 	return keys;
