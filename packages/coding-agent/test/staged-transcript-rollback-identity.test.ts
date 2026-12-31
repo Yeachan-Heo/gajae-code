@@ -84,12 +84,13 @@ for (const managed of [false, true]) {
 			ManagedSessionStorageTestHooks.forcePathBacked = true;
 			try {
 				const { manager, store, final } = await candidate(managed);
+				const canonicalFinal = path.join(fs.realpathSync(path.dirname(final)), path.basename(final));
 				const staging = manager.getSessionFile();
 				if (!staging) throw new Error("Missing staging path");
 				using retire = spyOn(native, "retireTranscript");
 				await manager.commitStaged(deferred);
 				await manager.rollbackCommittedStaged();
-				const withdrawn = retire.mock.calls.find(([file]) => file === final);
+				const withdrawn = retire.mock.calls.find(([file]) => file === canonicalFinal);
 				if (!withdrawn) throw new Error("Missing journaled withdrawal");
 				const journal = withdrawn[2];
 				if (store)
@@ -103,14 +104,14 @@ for (const managed of [false, true]) {
 				using replay = spyOn(native, "recoverTranscriptRetirements");
 				const next = store
 					? await SessionManager.openStagedNestedManaged(
-							final,
+							canonicalFinal,
 							SessionManager.nestedManagedDestination(store, store.dir),
 							store,
 						)
-					: await SessionManager.openStaged(final);
+					: await SessionManager.openStaged(canonicalFinal);
 				const second = next.getSessionFile();
 				expect(second).not.toBe(staging);
-				expect(replay).toHaveBeenCalledWith(path.dirname(final), journal);
+				expect(replay).toHaveBeenCalledWith(path.dirname(canonicalFinal), journal);
 				expect(replay).toHaveBeenCalledWith(path.dirname(staging), journal);
 				await next.discardStaged();
 				expect(retire.mock.calls.some(([file, , dir]) => file === second && dir === journal)).toBe(true);
