@@ -98,9 +98,11 @@ describe("native runtime installation", () => {
 			windowsPayloadAbsentExpected: () => false,
 			retireTranscript: () => undefined,
 			recoverTranscriptRetirements: () => undefined,
+			createPinnedLockFile: () => undefined,
 		};
 		const { exactUnlinkRetained: _exactUnlinkRetained, ...stale } = currentBindings;
 		const { windowsPayloadAbsentExpected: _windowsPayloadAbsentExpected, ...stalePayloadAbsence } = currentBindings;
+		const { createPinnedLockFile: _createPinnedLockFile, ...stalePinnedLock } = currentBindings;
 
 		expect(() =>
 			validateLoadedBindings(
@@ -132,6 +134,13 @@ describe("native runtime installation", () => {
 				"stale-recover-transcript.node",
 			),
 		).toThrow("recoverTranscriptRetirements");
+		expect(() =>
+			validateLoadedBindings(
+				{ versionSentinelExport: "__piNativesVCurrent", packageVersion: "current" },
+				stalePinnedLock,
+				"stale-pinned-lock.node",
+			),
+		).toThrow("createPinnedLockFile");
 		expect(() =>
 			validateLoadedBindings(
 				{ versionSentinelExport: "__piNativesVCurrent", packageVersion: "current" },
