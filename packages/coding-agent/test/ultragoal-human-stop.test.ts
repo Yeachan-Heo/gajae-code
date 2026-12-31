@@ -1129,6 +1129,76 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect(prompt).not.toHaveBeenCalled();
 	});
 
+	test("force drop during goal-completion hold check prevents a stale synthetic continuation", async () => {
+		const h = await harness("steer", false, true, { goal: "user" });
+		const cwd = h.root.path();
+		const sessionId = h.manager.getSessionId();
+		const goalId = h.session.getGoalModeState()!.goal.id;
+		const inlineMarker = inlineGoalCancellationPath(cwd, sessionId, goalId);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const dropEntered = Promise.withResolvers<void>();
+		const releaseDrop = Promise.withResolvers<void>();
+		let armed = false;
+		let barrierHit = false;
+		const realLstat = fs.lstat;
+		const lstatSpy = vi.spyOn(fs, "lstat").mockImplementation((async (...args: Parameters<typeof realLstat>) => {
+			if (String(args[0]) === inlineMarker && armed && !barrierHit) {
+				barrierHit = true;
+				entered.resolve();
+				await release.promise;
+				// The initial inline-marker read observed no stop before it was published.
+				throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+			}
+			return realLstat(...args);
+		}) as typeof fs.lstat);
+		const dropGoal = h.session.goalRuntime.dropGoal.bind(h.session.goalRuntime);
+		const dropSpy = vi.spyOn(h.session.goalRuntime, "dropGoal").mockImplementation(async (...args) => {
+			dropEntered.resolve();
+			await releaseDrop.promise;
+			return dropGoal(...args);
+		});
+		const continueSpy = vi.spyOn(h.session.agent, "continue").mockResolvedValue();
+		const continueQueuedSpy = vi.spyOn(h.session.agent, "continueQueuedMessages").mockResolvedValue();
+		const promptSpy = vi.spyOn(h.session.agent, "prompt").mockResolvedValue();
+		let stopping: Promise<unknown> | undefined;
+		try {
+			const message = createAssistantMessage("done");
+			h.manager.appendMessage(message);
+			h.session.agent.appendMessage(message);
+			armed = true;
+			h.session.agent.emitExternalEvent({ type: "message_end", message });
+			h.session.agent.emitExternalEvent({ type: "agent_end", messages: [message] });
+			await entered.promise;
+			expect(barrierHit).toBe(true);
+			stopping = h.stop();
+			await dropEntered.promise;
+			release.resolve();
+			await Bun.sleep(20);
+			releaseDrop.resolve();
+			await stopping;
+			await h.session.waitForIdle();
+			expect(continueSpy).not.toHaveBeenCalled();
+			expect(continueQueuedSpy).not.toHaveBeenCalled();
+			expect(promptSpy).not.toHaveBeenCalled();
+			const reminders = h.session.agent.state.messages.filter(
+				entry =>
+					entry.role === "developer" &&
+					JSON.stringify(entry.content).includes("You stopped while a goal is still active"),
+			);
+			expect(reminders).toHaveLength(0);
+		} finally {
+			release.resolve();
+			releaseDrop.resolve();
+			if (stopping) await stopping.catch(() => {});
+			lstatSpy.mockRestore();
+			dropSpy.mockRestore();
+			continueSpy.mockRestore();
+			continueQueuedSpy.mockRestore();
+			promptSpy.mockRestore();
+		}
+	});
+
 	async function runOverflowRetryFinalPredicate(mode: "none" | "stop" | "abort"): Promise<void> {
 		const h = await harness("steer", false, true, { goal: "user" });
 		const cwd = h.root.path();
@@ -4195,6 +4265,107 @@ describe("human-authoritative Ultragoal stop", () => {
 		expect(retriedMarker?.state).toBe("stopped");
 		expect(retriedMarker?.stopGenerations).toContain(secondStopGeneration!);
 	}, 120000);
+
+	test("stop recovery key creation falls back to exclusive creation when hard links are unavailable", async () => {
+		const previousConfigDir = process.env.GJC_CONFIG_DIR;
+		const previousAgentDir = process.env.GJC_CODING_AGENT_DIR;
+		const previousPiAgentDir = process.env.PI_CODING_AGENT_DIR;
+		const customAgentDir = TempDir.createSync("@gjc-no-hardlink-agent-");
+		try {
+			await withTempHome(async () => {
+				delete process.env.GJC_CONFIG_DIR;
+				delete process.env.PI_CODING_AGENT_DIR;
+				process.env.GJC_CODING_AGENT_DIR = customAgentDir.path();
+				resetAgentDirFromEnvironment();
+				const cwd = TempDir.createSync("@gjc-no-hardlink-cwd-");
+				const linkSpy = vi
+					.spyOn(fs, "link")
+					.mockRejectedValue(Object.assign(new Error("EPERM"), { code: "EPERM" }));
+				try {
+					const marker = await createHumanCancellationMarker(cwd.path(), "no-hardlink-session", "goal-1");
+					expect(marker).toMatchObject({ held: true, goalId: "goal-1" });
+					const markerPath = humanCancellationPath(cwd.path(), "no-hardlink-session");
+					await fs.mkdir(path.dirname(markerPath), { recursive: true, mode: 0o700 });
+					await Bun.write(markerPath, `${JSON.stringify(marker)}\n`);
+					const keyPath = path.join(getAgentDir(), "ultragoal-stop-recovery", "recovery.secret");
+					const key = (await Bun.file(keyPath).text()).trim();
+					expect(key).toMatch(/^[0-9a-f]{64}$/);
+					expect(await isUltragoalRunHeld(cwd.path(), "no-hardlink-session")).toBe(true);
+				} finally {
+					linkSpy.mockRestore();
+					cwd.removeSync();
+				}
+			});
+		} finally {
+			if (previousConfigDir === undefined) delete process.env.GJC_CONFIG_DIR;
+			else process.env.GJC_CONFIG_DIR = previousConfigDir;
+			if (previousAgentDir === undefined) delete process.env.GJC_CODING_AGENT_DIR;
+			else process.env.GJC_CODING_AGENT_DIR = previousAgentDir;
+			if (previousPiAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = previousPiAgentDir;
+			resetAgentDirFromEnvironment();
+			customAgentDir.removeSync();
+		}
+	});
+
+	test("stop recovery key fallback re-reads a concurrently created key on EEXIST", async () => {
+		const previousConfigDir = process.env.GJC_CONFIG_DIR;
+		const previousAgentDir = process.env.GJC_CODING_AGENT_DIR;
+		const previousPiAgentDir = process.env.PI_CODING_AGENT_DIR;
+		const customAgentDir = TempDir.createSync("@gjc-no-hardlink-race-agent-");
+		const competingKey = "ab".repeat(32);
+		try {
+			await withTempHome(async () => {
+				delete process.env.GJC_CONFIG_DIR;
+				delete process.env.PI_CODING_AGENT_DIR;
+				process.env.GJC_CODING_AGENT_DIR = customAgentDir.path();
+				resetAgentDirFromEnvironment();
+				const cwd = TempDir.createSync("@gjc-no-hardlink-race-cwd-");
+				const keyPath = path.join(getAgentDir(), "ultragoal-stop-recovery", "recovery.secret");
+				const realOpen = fs.open;
+				const linkSpy = vi.spyOn(fs, "link").mockImplementation(async (_existingPath, newPath) => {
+					if (String(newPath) === keyPath) {
+						// Another publisher wins the exclusive-create race while the hard link is unavailable.
+						const handle = await realOpen(keyPath, "wx", 0o600);
+						try {
+							await Bun.write(Bun.file(handle.fd), `${competingKey}\n`);
+							await handle.chmod(0o600);
+							await handle.sync();
+						} finally {
+							await handle.close();
+						}
+					}
+					throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+				});
+				try {
+					const marker = await createHumanCancellationMarker(cwd.path(), "no-hardlink-race-session", "goal-1");
+					expect(marker).toMatchObject({ held: true, goalId: "goal-1" });
+					const markerPath = humanCancellationPath(cwd.path(), "no-hardlink-race-session");
+					await fs.mkdir(path.dirname(markerPath), { recursive: true, mode: 0o700 });
+					await Bun.write(markerPath, `${JSON.stringify(marker)}\n`);
+					linkSpy.mockRestore();
+					expect((await Bun.file(keyPath).text()).trim()).toBe(competingKey);
+					await fs.rm(path.join(getConfigRootDir(), "machine-identity.secret"), { force: true });
+					await fs.rm(path.join(getAgentDir(), "host-evidence-keys"), { recursive: true, force: true });
+					await fs.rm(path.join(getTrustedHomeDir(), ".gjc-host-evidence-keys"), { recursive: true, force: true });
+					await signHostEvidence("test-config-root", "probe");
+					expect(await isUltragoalRunHeld(cwd.path(), "no-hardlink-race-session")).toBe(true);
+				} finally {
+					linkSpy.mockRestore();
+					cwd.removeSync();
+				}
+			});
+		} finally {
+			if (previousConfigDir === undefined) delete process.env.GJC_CONFIG_DIR;
+			else process.env.GJC_CONFIG_DIR = previousConfigDir;
+			if (previousAgentDir === undefined) delete process.env.GJC_CODING_AGENT_DIR;
+			else process.env.GJC_CODING_AGENT_DIR = previousAgentDir;
+			if (previousPiAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = previousPiAgentDir;
+			resetAgentDirFromEnvironment();
+			customAgentDir.removeSync();
+		}
+	});
 
 	test("human stop publishes recovery markers durably", async () => {
 		const h = await harness("steer", true, true, { goal: "user" });

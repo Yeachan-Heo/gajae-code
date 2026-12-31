@@ -37164,9 +37164,21 @@ export class AgentSession {
 			return false;
 		}
 		this.#lastGoalReminderAssistantTimestamp = assistantMessage.timestamp;
+		const goalId = state.goal.id;
+		const promptGeneration = this.#promptGeneration;
+		const stopGeneration = this.#humanGoalStopGeneration;
 
 		const continuationPrompt = await this.#goalRuntime.buildContinuationPromptIfAllowed();
 		if (!continuationPrompt) return false;
+		const current = this.getGoalModeState();
+		if (
+			stopGeneration !== this.#humanGoalStopGeneration ||
+			promptGeneration !== this.#promptGeneration ||
+			!current?.enabled ||
+			current.goal.status !== "active" ||
+			current.goal.id !== goalId
+		)
+			return false;
 		const reminder = [
 			"<system-reminder>",
 			"You stopped while a goal is still active and uncleared.",
@@ -37176,19 +37188,23 @@ export class AgentSession {
 			"</system-reminder>",
 		].join("\n");
 		if (this.#suppressNextGoalReminderAfterAbortGoalId !== undefined) {
-			const suppressReminder = this.#suppressNextGoalReminderAfterAbortGoalId === state.goal.id;
+			const suppressReminder = this.#suppressNextGoalReminderAfterAbortGoalId === goalId;
 			this.#suppressNextGoalReminderAfterAbortGoalId = undefined;
 			if (suppressReminder) return false;
 		}
 
-		logger.debug("Goal completion: sending active-goal reminder", { goalId: state.goal.id });
+		logger.debug("Goal completion: sending active-goal reminder", { goalId });
 		this.agent.appendMessage({
 			role: "developer",
 			content: [{ type: "text", text: reminder }],
 			attribution: "agent",
 			timestamp: Date.now(),
 		});
-		this.#scheduleAgentContinue({ generation: this.#promptGeneration, parkWhileAwaitingJobs: true });
+		this.#scheduleAgentContinue({
+			generation: promptGeneration,
+			humanStopGeneration: stopGeneration,
+			parkWhileAwaitingJobs: true,
+		});
 		return true;
 	}
 	#claimDeepInterviewUserIntent(): number {

@@ -66,6 +66,8 @@ const STOPPED_HISTORY_DOMAIN = "ultragoal-stopped-history";
 const STOP_RECOVERY_DIRECTORY = "ultragoal-stop-recovery";
 const STOP_RECOVERY_HOME_DIRECTORY = ".gjc-ultragoal-stop-recovery";
 const STOP_RECOVERY_KEY_FILENAME = "recovery.secret";
+const STOP_RECOVERY_KEY_PATTERN = /^[0-9a-f]{64}$/;
+const HARD_LINK_UNAVAILABLE_CODES = new Set(["EPERM", "EOPNOTSUPP", "ENOSYS", "EXDEV"]);
 
 function stopRecoveryDirectories(): string[] {
 	const directories = [path.join(getAgentDir(), STOP_RECOVERY_DIRECTORY)];
@@ -110,9 +112,43 @@ async function readRegularUtf8File(file: string): Promise<string | undefined> {
 	}
 }
 
+async function readStopRecoveryKey(file: string, retries = 0): Promise<string | undefined> {
+	for (let attempt = 0; attempt <= retries; attempt++) {
+		const raw = (await readRegularUtf8File(file))?.trim();
+		if (raw !== undefined && STOP_RECOVERY_KEY_PATTERN.test(raw)) return raw;
+		if (raw === undefined && attempt === 0) return undefined;
+		if (attempt < retries) await Bun.sleep(10);
+	}
+	return undefined;
+}
+
+async function writeExclusiveStopRecoveryKey(file: string, key: string): Promise<void> {
+	const handle = await fs.open(file, "wx", 0o600);
+	try {
+		await Bun.write(Bun.file(handle.fd), `${key}\n`);
+		await handle.chmod(0o600);
+		await handle.sync();
+	} finally {
+		await handle.close();
+	}
+}
+
+async function syncStopRecoveryDirectory(file: string): Promise<void> {
+	if (process.platform === "win32") return;
+	const handle = await fs.open(path.dirname(file), "r");
+	try {
+		await handle.sync();
+	} finally {
+		await handle.close();
+	}
+}
+
 async function loadOrCreateStopRecoveryKey(file: string): Promise<string | undefined> {
 	const existing = (await readRegularUtf8File(file))?.trim();
-	if (existing !== undefined) return /^[0-9a-f]{64}$/.test(existing) ? existing : undefined;
+	if (existing !== undefined) {
+		if (STOP_RECOVERY_KEY_PATTERN.test(existing)) return existing;
+		return await readStopRecoveryKey(file, 4);
+	}
 	const key = crypto.randomBytes(32).toString("hex");
 	const temporary = `${file}.${crypto.randomBytes(8).toString("hex")}`;
 	try {
@@ -126,10 +162,21 @@ async function loadOrCreateStopRecoveryKey(file: string): Promise<string | undef
 		}
 		try {
 			await fs.link(temporary, file);
+			await syncStopRecoveryDirectory(file);
+			return (await readStopRecoveryKey(file, 4)) ?? key;
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "EEXIST") return await readStopRecoveryKey(file, 4);
+			if (!HARD_LINK_UNAVAILABLE_CODES.has(code ?? "")) throw error;
 		}
-		return (await readRegularUtf8File(file))?.trim() ?? key;
+		try {
+			await writeExclusiveStopRecoveryKey(file, key);
+			await syncStopRecoveryDirectory(file);
+			return key;
+		} catch (writeError) {
+			if ((writeError as NodeJS.ErrnoException).code !== "EEXIST") throw writeError;
+			return await readStopRecoveryKey(file, 4);
+		}
 	} catch {
 		return undefined;
 	} finally {
