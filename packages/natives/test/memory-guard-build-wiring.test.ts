@@ -16,7 +16,7 @@ const publication = {
 };
 
 describe("memory-guard native build wiring", () => {
-	it("rejects same-version linked publishers missing V3 or an instance-level async move", () => {
+	it("requires V3, both linked publishers and an instance-level async move independently", () => {
 		const addon = {
 			...publication,
 			nativeBuildInfo: () => ({}),
@@ -26,10 +26,18 @@ describe("memory-guard native build wiring", () => {
 			__piNativesConfinedFsV1: () => ({}),
 		};
 		expect(missingRequiredAddonExports(addon)).toEqual([]);
-		expect(missingRequiredAddonExports({ ...addon, __piNativesPublishOutcomeV3: undefined })).toEqual([
+		for (const name of [
 			"__piNativesPublishOutcomeV3",
-		]);
+			"publishLinkedFileNoReplace",
+			"publishLinkedFileNoReplaceAsync",
+		]) {
+			expect(missingRequiredAddonExports({ ...addon, [name]: undefined })).toEqual([name]);
+		}
 		expect(missingRequiredAddonExports({ ...addon, RecoveryFsRoot: undefined })).toEqual([
+			"RecoveryFsRoot.prototype.renameManagedFileNoReplaceAsync",
+		]);
+		const StaticOnly = Object.assign(class {}, { renameManagedFileNoReplaceAsync: () => Promise.resolve() });
+		expect(missingRequiredAddonExports({ ...addon, RecoveryFsRoot: StaticOnly })).toEqual([
 			"RecoveryFsRoot.prototype.renameManagedFileNoReplaceAsync",
 		]);
 	});
