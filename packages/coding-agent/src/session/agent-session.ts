@@ -27891,6 +27891,7 @@ export class AgentSession {
 			: undefined;
 		const previousWorkflowGateSessionId = this.sessionId;
 		// Capture before the successor manager replaces the predecessor transcript.
+		const sessionScopedProfileOwnership = this.#sessionScopedProfileName() !== undefined;
 		const restoreSessionLocalModel =
 			this.#sessionLocalModelSelection ||
 			this.#pendingSessionModelRestore ||
@@ -28061,6 +28062,7 @@ export class AgentSession {
 				previousSessionFile,
 				auditSuccessor,
 				restoreSessionLocalModel,
+				sessionScopedProfileOwnership,
 			);
 			if (options?.drop && previousSessionFile) {
 				try {
@@ -28156,6 +28158,7 @@ export class AgentSession {
 				previousSessionFile,
 				auditSuccessor,
 				restoreSessionLocalModel,
+				sessionScopedProfileOwnership,
 			);
 			if (options?.drop && previousSessionFile) {
 				try {
@@ -28548,6 +28551,7 @@ export class AgentSession {
 		previousSessionFile: string | undefined,
 		auditSuccessor: AdoptedAuditSuccessor | undefined,
 		restoreSessionLocalModelFlag = false,
+		sessionScopedProfileOwnership = false,
 	): Promise<void> {
 		// The successor session must not inherit the predecessor's profile marker
 		// or its runtime role overrides; a durable `modelProfile.default` is
@@ -28555,7 +28559,8 @@ export class AgentSession {
 		const activeProfile = this.getActiveModelProfile();
 		const droppingSessionOnlyProfile =
 			activeProfile !== undefined &&
-			!this.#modelProfileNamesMatch(this.settings.get("modelProfile.default"), activeProfile);
+			(sessionScopedProfileOwnership ||
+				!this.#modelProfileNamesMatch(this.settings.get("modelProfile.default"), activeProfile));
 		const restoreSessionLocalModel =
 			restoreSessionLocalModelFlag ||
 			this.#sessionLocalModelSelection ||
@@ -28564,7 +28569,7 @@ export class AgentSession {
 		const preProfileModel = this.#preProfileModel;
 		const previousModelBeforeRestore = this.model;
 		const profileDefinitions = this.#modelRegistry.getModelProfiles?.() ?? new Map<string, unknown>();
-		this.#resetSessionScopedModelProfileState();
+		this.#resetSessionScopedModelProfileState({ sessionOwned: sessionScopedProfileOwnership });
 		// A dropped session-only profile or a preserved global-profile selection must
 		// not leak its concrete model into the successor: restore the configured
 		// global default model before it is recorded as the new session's model.
@@ -30989,19 +30994,28 @@ export class AgentSession {
 		this.#activeProfileConfiguredAgentModelOverrides.clear();
 	}
 
-	#resetSessionScopedModelProfileState(options?: { preserveDefaultConfiguredChain?: boolean; force?: boolean }): void {
+	#resetSessionScopedModelProfileState(options?: {
+		preserveDefaultConfiguredChain?: boolean;
+		force?: boolean;
+		sessionOwned?: boolean;
+	}): void {
+		// Explicit session ownership distinguishes a session-scoped selection of the
+		// current global preset from an inherited global activation of the same name.
+		const explicitSessionOwnership = options?.sessionOwned ?? this.#sessionScopedProfileName() !== undefined;
 		this.#sessionLocalModelSelection = false;
 		this.#restoredPersistentSessionProfileName = undefined;
 		const persistedProfile = this.settings.get("modelProfile.default");
 		if (
 			!options?.force &&
+			!explicitSessionOwnership &&
 			persistedProfile !== undefined &&
 			this.#modelProfileNamesMatch(persistedProfile, this.getActiveModelProfile())
 		)
 			return;
 		const sessionScopedCleanup =
-			this.getActiveModelProfile() !== undefined &&
-			!this.#modelProfileNamesMatch(persistedProfile, this.getActiveModelProfile());
+			explicitSessionOwnership ||
+			(this.getActiveModelProfile() !== undefined &&
+				!this.#modelProfileNamesMatch(persistedProfile, this.getActiveModelProfile()));
 		const hadInstalledKeys =
 			this.#activeProfileInstalledRoles.size > 0 || this.#activeProfileInstalledAgentOverrides.size > 0;
 		if (hadInstalledKeys) {
@@ -31606,6 +31620,7 @@ export class AgentSession {
 	}
 
 	#publishConcreteDefaultProfileState(materialized: boolean): void {
+		const sessionOwned = this.#sessionScopedProfileName() !== undefined;
 		this.settings.clearOverride("modelProfile.default");
 		if (materialized) {
 			// Materialized profile bindings now live in durable global config. Drop installed
@@ -31650,7 +31665,11 @@ export class AgentSession {
 			this.clearProfileInstalledOverrides();
 		}
 		this.#recordProfileCleared();
-		this.#resetSessionScopedModelProfileState({ preserveDefaultConfiguredChain: true, force: true });
+		this.#resetSessionScopedModelProfileState({
+			preserveDefaultConfiguredChain: true,
+			force: true,
+			sessionOwned,
+		});
 	}
 
 	async setDefaultModelProfileForControl(
@@ -32098,8 +32117,9 @@ export class AgentSession {
 		return { profileName, entries: keepSavedChain ? [] : entries };
 	}
 	clearSessionOnlyModelProfileState(): void {
+		const sessionOwned = this.#sessionScopedProfileName() !== undefined;
 		this.#recordProfileCleared();
-		this.#resetSessionScopedModelProfileState();
+		this.#resetSessionScopedModelProfileState({ sessionOwned });
 	}
 
 	/**
@@ -32795,8 +32815,12 @@ export class AgentSession {
 				} else {
 					if (clearsProfile) this.#publishConcreteDefaultProfileState(materialized);
 					else {
+						const sessionOwned = this.#sessionScopedProfileName() !== undefined;
 						if (options.cause === "startup-override") this.#recordProfileCleared();
-						this.#resetSessionScopedModelProfileState({ preserveDefaultConfiguredChain: true });
+						this.#resetSessionScopedModelProfileState({
+							preserveDefaultConfiguredChain: true,
+							sessionOwned,
+						});
 					}
 					const origin = options.cause === "startup-override" ? "startup-override" : "model_selection";
 					const effectiveLevel = thinkingLevel ?? getModelDefaultThinkingLevel(model) ?? this.thinkingLevel;
