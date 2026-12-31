@@ -657,7 +657,7 @@ describe("session-owned model profile state", () => {
 		try {
 			expect(await reopened.switchSession(saved.file)).toBe(true);
 			expect(reopened.getActiveModelProfile()).toBe("session-a");
-			expect(settings.get("task.agentModelOverrides").critic).toEqual([]);
+			expect(reopened.getAgentModelOverrides().critic).toEqual([]);
 			expect(reopened.getAgentModelOverrides().critic).toEqual([]);
 			expect(settings.getGlobal("task.agentModelOverrides")?.critic).toBe("anthropic/claude-sonnet-4-6");
 		} finally {
@@ -676,7 +676,7 @@ describe("session-owned model profile state", () => {
 		try {
 			expect(await source.switchSession(saved.file)).toBe(true);
 			expect(source.getActiveModelProfile()).toBe("session-a");
-			expect(source.settings.get("task.agentModelOverrides")).toMatchObject({
+			expect(source.getAgentModelOverrides()).toMatchObject({
 				executor: "anthropic/claude-opus-5-6",
 				critic: "anthropic/claude-sonnet-4-5:high",
 			});
@@ -727,7 +727,7 @@ describe("session-owned model profile state", () => {
 			try {
 				expect(created.session.getActiveModelProfile()).toBe("session-a");
 				expect(created.session.getConfiguredModelChainState("default")?.identity).toBe("session-a");
-				expect(settings.get("task.agentModelOverrides")).toMatchObject({
+				expect(created.session.getAgentModelOverrides()).toMatchObject({
 					executor: "anthropic/claude-opus-5-6",
 					critic: "anthropic/claude-sonnet-4-5:high",
 				});
@@ -1154,7 +1154,7 @@ describe("session-owned model profile state", () => {
 			try {
 				expect(await switched.switchSession(file!)).toBe(true);
 				expect(switched.getActiveModelProfile()).toBe("session-a");
-				expect(switchSettings.get("task.agentModelOverrides").critic).toBe("anthropic/claude-sonnet-4-6:max");
+				expect(switched.getAgentModelOverrides().critic).toBe("anthropic/claude-sonnet-4-6:max");
 				expect(switchSettings.get("modelRoles").default).toContain("anthropic/claude-opus-5-6:high");
 				expect(switched.thinkingLevel).toBe(ThinkingLevel.High);
 				expect(switchSettings.getGlobal("task.agentModelOverrides")).toEqual({
@@ -1218,7 +1218,7 @@ describe("session-owned model profile state", () => {
 			});
 			reopened = created.session;
 			expect(reopened.getActiveModelProfile()).toBe("session-a");
-			expect(settings.get("task.agentModelOverrides")).toMatchObject({
+			expect(reopened.getAgentModelOverrides()).toMatchObject({
 				executor: "anthropic/claude-opus-5-6",
 				critic: "anthropic/claude-sonnet-4-5:high",
 			});
@@ -1265,7 +1265,7 @@ describe("session-owned model profile state", () => {
 			reopened = created.session;
 			expect(reopened.getActiveModelProfile()).toBe("session-a");
 			expect(reopened.getUnavailableModelProfile()).toBe("session-a");
-			expect(settings.get("task.agentModelOverrides")).toMatchObject({
+			expect(reopened.getAgentModelOverrides()).toMatchObject({
 				executor: "anthropic/claude-opus-5-6",
 				critic: "anthropic/claude-sonnet-4-5:high",
 			});
@@ -1291,7 +1291,7 @@ describe("session-owned model profile state", () => {
 			try {
 				expect(await switched.switchSession(saved.file)).toBe(true);
 				expect(switched.getActiveModelProfile()).toBe("session-a");
-				expect(settings.get("task.agentModelOverrides")).toMatchObject({
+				expect(switched.getAgentModelOverrides()).toMatchObject({
 					executor: "anthropic/claude-opus-5-6",
 					critic: "anthropic/claude-sonnet-4-5:high",
 				});
@@ -1326,7 +1326,7 @@ describe("session-owned model profile state", () => {
 			const file = await saveFile(session);
 			resumed = await cold(resumedSettings, file);
 			expect(resumed.getActiveModelProfile()).toBe("session-a");
-			expect(resumedSettings.get("task.agentModelOverrides")).toMatchObject({
+			expect(resumed.getAgentModelOverrides()).toMatchObject({
 				executor: "anthropic/claude-opus-5-6",
 				critic: "anthropic/claude-sonnet-4-5:high",
 			});
@@ -1485,7 +1485,7 @@ describe("session-owned model profile state", () => {
 			});
 			const otherFile = await saveFile(other);
 			reopened = await cold(settings, saved.file);
-			expect(settings.get("task.agentModelOverrides")).toMatchObject({
+			expect(reopened.getAgentModelOverrides()).toMatchObject({
 				critic: "anthropic/claude-sonnet-4-5:high",
 			});
 			expect(await reopened.switchSession(otherFile)).toBe(true);
@@ -1775,7 +1775,7 @@ describe("session-owned model profile state", () => {
 			reopened = created.session;
 			expect(reopened.getActiveModelProfile()).toBe("session-a");
 			expect(reopened.getUnavailableModelProfile()).toBe("session-a");
-			expect(settings.get("task.agentModelOverrides")).toMatchObject({
+			expect(reopened.getAgentModelOverrides()).toMatchObject({
 				executor: "anthropic/claude-opus-5-6",
 				critic: "anthropic/claude-sonnet-4-5:high",
 			});
@@ -1903,6 +1903,321 @@ describe("session-owned model profile state", () => {
 			await saved.session.dispose();
 			await saved.settings.close();
 			await settings.close();
+		}
+	});
+
+	it("discovers persisted profile role providers before restoring a caller-owned registry profile", async () => {
+		const coldProvider = "resume-cold-secondary";
+		const coldModel = "cold-role-model";
+		const coldSelector = `${coldProvider}/${coldModel}`;
+		const profileName = "resume-cold-profile";
+		const modelsFile = path.join(tempDir.path(), "models-cold-role.yml");
+		await Bun.write(
+			modelsFile,
+			YAML.stringify({
+				providers: {
+					[coldProvider]: {
+						baseUrl: `https://${coldProvider}.example.test/v1`,
+						api: "openai-responses",
+						discovery: { type: "openai-models-list" },
+						models: [],
+					},
+				},
+				profiles: {
+					[profileName]: {
+						required_providers: ["anthropic"],
+						model_mapping: {
+							default: "anthropic/claude-sonnet-4-5",
+							executor: coldSelector,
+						},
+					},
+				},
+			}),
+		);
+		authStorage.setRuntimeApiKey(coldProvider, "synthetic-cold-key");
+		const registry = new ModelRegistry(authStorage, modelsFile);
+		const sessionDir = path.join(tempDir.path(), "cold-role-sessions");
+		const savedManager = SessionManager.create(tempDir.path(), sessionDir);
+		savedManager.appendSessionModelProfileState({
+			version: 1,
+			preset: profileName,
+			sessionScoped: true,
+			presetRoles: {
+				defaultSelector: "anthropic/claude-sonnet-4-5",
+				modelRoles: {},
+				agentModelOverrides: { executor: coldSelector },
+			},
+			roleOverrides: { modelRoles: {}, agentModelOverrides: {} },
+		});
+		savedManager.appendConfiguredModelChain({
+			role: "default",
+			entries: ["anthropic/claude-sonnet-4-5"],
+			origin: "profile-activation",
+			identity: profileName,
+			explicitHead: true,
+		});
+		await savedManager.ensureOnDisk();
+		await savedManager.flush();
+		const sessionFile = savedManager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected saved session file");
+		await savedManager.close();
+
+		const discoveryCalls: Array<[string, string]> = [];
+		const originalRefreshProvider = ModelRegistry.prototype.refreshProvider;
+		const discovery = vi.spyOn(ModelRegistry.prototype, "refreshProvider").mockImplementation(async function (
+			this: ModelRegistry,
+			provider: string,
+			strategy = "online-if-uncached",
+			id?: string,
+		) {
+			if (strategy === "offline") return originalRefreshProvider.call(this, provider, strategy, id);
+			discoveryCalls.push([provider, strategy]);
+			if (provider === coldProvider) {
+				this.registerProvider(coldProvider, {
+					baseUrl: `https://${coldProvider}.example.test/v1`,
+					apiKey: "synthetic-cold-key",
+					api: "openai-responses",
+					models: [
+						{
+							id: coldModel,
+							name: "Cold Role Model",
+							reasoning: false,
+							input: ["text"],
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+							contextWindow: 128000,
+							maxTokens: 8192,
+						},
+					],
+				});
+			}
+		});
+		const settings = isolatedSettings();
+		const manager = await SessionManager.open(sessionFile);
+		let resumed: AgentSession | undefined;
+		try {
+			const created = await createAgentSession({
+				cwd: tempDir.path(),
+				agentDir: tempDir.path(),
+				authStorage,
+				modelRegistry: registry,
+				settings,
+				sessionManager: manager,
+				refreshSavedModelProviders: true,
+				agentId: `resume-cold-role-${crypto.randomUUID()}`,
+				agentRegistry: new AgentRegistry(),
+				disableExtensionDiscovery: true,
+				extensions: [],
+				skills: [],
+				rules: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableMCP: false,
+				enableLsp: false,
+				toolNames: [],
+				skipPythonPreflight: true,
+				deferOptionalModelRefresh: true,
+			});
+			resumed = created.session;
+			expect(discoveryCalls.filter(([provider]) => provider === coldProvider)).toEqual([
+				[coldProvider, "online-if-uncached"],
+			]);
+			expect(resumed.getActiveModelProfile()).toBe(profileName);
+			expect(resumed.getUnavailableModelProfile()).toBeUndefined();
+			expect(resumed.getAgentModelOverrides().executor).toBe(coldSelector);
+			expect(resumed.resolveRoleModel("executor")).toMatchObject({ provider: coldProvider, id: coldModel });
+		} finally {
+			await resumed?.dispose();
+			await settings.close();
+			discovery.mockRestore();
+		}
+	});
+
+	it("does not mark a deferred cold-catalog profile miss unavailable", async () => {
+		const coldProvider = "resume-deferred-secondary";
+		const coldModel = "deferred-role-model";
+		const coldSelector = `${coldProvider}/${coldModel}`;
+		const profileName = "resume-deferred-profile";
+		const modelsFile = path.join(tempDir.path(), "models-deferred-role.yml");
+		await Bun.write(
+			modelsFile,
+			YAML.stringify({
+				providers: {
+					[coldProvider]: {
+						baseUrl: `https://${coldProvider}.example.test/v1`,
+						api: "openai-responses",
+						discovery: { type: "openai-models-list" },
+						models: [],
+					},
+				},
+				profiles: {
+					[profileName]: {
+						required_providers: ["anthropic"],
+						model_mapping: {
+							default: "anthropic/claude-sonnet-4-5",
+							executor: coldSelector,
+						},
+					},
+				},
+			}),
+		);
+		authStorage.setRuntimeApiKey(coldProvider, "synthetic-deferred-key");
+		const registry = new ModelRegistry(authStorage, modelsFile);
+		const sessionDir = path.join(tempDir.path(), "deferred-role-sessions");
+		const savedManager = SessionManager.create(tempDir.path(), sessionDir);
+		savedManager.appendSessionModelProfileState({
+			version: 1,
+			preset: profileName,
+			sessionScoped: true,
+			presetRoles: {
+				defaultSelector: "anthropic/claude-sonnet-4-5",
+				modelRoles: {},
+				agentModelOverrides: { executor: coldSelector },
+			},
+			roleOverrides: { modelRoles: {}, agentModelOverrides: {} },
+		});
+		savedManager.appendConfiguredModelChain({
+			role: "default",
+			entries: ["anthropic/claude-sonnet-4-5"],
+			origin: "profile-activation",
+			identity: profileName,
+			explicitHead: true,
+		});
+		await savedManager.ensureOnDisk();
+		await savedManager.flush();
+		const sessionFile = savedManager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected saved session file");
+		await savedManager.close();
+
+		const settings = isolatedSettings();
+		const manager = await SessionManager.open(sessionFile);
+		let resumed: AgentSession | undefined;
+		try {
+			const created = await createAgentSession({
+				cwd: tempDir.path(),
+				agentDir: tempDir.path(),
+				authStorage,
+				modelRegistry: registry,
+				settings,
+				sessionManager: manager,
+				agentId: `resume-deferred-role-${crypto.randomUUID()}`,
+				agentRegistry: new AgentRegistry(),
+				disableExtensionDiscovery: true,
+				extensions: [],
+				skills: [],
+				rules: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableMCP: false,
+				enableLsp: false,
+				toolNames: [],
+				skipPythonPreflight: true,
+				deferOptionalModelRefresh: true,
+			});
+			resumed = created.session;
+			expect(resumed.getActiveModelProfile()).toBe(profileName);
+			expect(resumed.getUnavailableModelProfile()).toBeUndefined();
+			expect(resumed.getAgentModelOverrides().executor).toBe(coldSelector);
+			expect(resumed.configWarnings.some(warning => warning.includes("could not be restored live"))).toBe(true);
+			expect(resumed.configWarnings.some(warning => warning.includes("is unavailable"))).toBe(false);
+		} finally {
+			await resumed?.dispose();
+			await settings.close();
+		}
+	});
+
+	it("keeps a resumed session-owned task-role override out of shared Settings", async () => {
+		const profileName = "default-only-shared";
+		const modelsFile = path.join(tempDir.path(), "models-default-only.yml");
+		await Bun.write(
+			modelsFile,
+			YAML.stringify({
+				profiles: {
+					[profileName]: {
+						required_providers: ["anthropic"],
+						model_mapping: { default: "anthropic/claude-sonnet-4-5" },
+					},
+				},
+			}),
+		);
+		const registry = new ModelRegistry(authStorage, modelsFile);
+		const overriddenSelector = "anthropic/claude-sonnet-4-6";
+		const sessionDir = path.join(tempDir.path(), "shared-settings-sessions");
+		const savedManager = SessionManager.create(tempDir.path(), sessionDir);
+		savedManager.appendSessionModelProfileState({
+			version: 1,
+			preset: profileName,
+			sessionScoped: true,
+			presetRoles: { defaultSelector: "anthropic/claude-sonnet-4-5", modelRoles: {}, agentModelOverrides: {} },
+			roleOverrides: { modelRoles: {}, agentModelOverrides: { executor: overriddenSelector } },
+		});
+		savedManager.appendConfiguredModelChain({
+			role: "default",
+			entries: ["anthropic/claude-sonnet-4-5"],
+			origin: "profile-activation",
+			identity: profileName,
+			explicitHead: true,
+		});
+		await savedManager.ensureOnDisk();
+		await savedManager.flush();
+		const sessionFile = savedManager.getSessionFile();
+		if (!sessionFile) throw new Error("Expected saved session file");
+		await savedManager.close();
+
+		const sharedSettings = isolatedSettings();
+		sharedSettings.set("task.agentModelOverrides", { critic: "anthropic/claude-sonnet-4-6" });
+		const baseOptions = {
+			cwd: tempDir.path(),
+			agentDir: tempDir.path(),
+			authStorage,
+			modelRegistry: registry,
+			settings: sharedSettings,
+			agentRegistry: new AgentRegistry(),
+			disableExtensionDiscovery: true,
+			extensions: [],
+			skills: [],
+			rules: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			enableMCP: false,
+			enableLsp: false,
+			toolNames: [],
+			skipPythonPreflight: true,
+			deferOptionalModelRefresh: true,
+		};
+		const sibling = (
+			await createAgentSession({
+				...baseOptions,
+				sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
+				agentId: `shared-sibling-${crypto.randomUUID()}`,
+			})
+		).session;
+		let resumed: AgentSession | undefined;
+		try {
+			expect(sharedSettings.get("task.agentModelOverrides").executor).toBeUndefined();
+			expect(sibling.getAgentModelOverrides().executor).toBeUndefined();
+			const manager = await SessionManager.open(sessionFile);
+			const created = await createAgentSession({
+				...baseOptions,
+				sessionManager: manager,
+				agentId: `shared-resume-${crypto.randomUUID()}`,
+			});
+			resumed = created.session;
+			expect(resumed.getActiveModelProfile()).toBe(profileName);
+			expect(resumed.getAgentModelOverrides().executor).toBe(overriddenSelector);
+			expect(resumed.resolveRoleModel("executor")).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-6" });
+			expect(sharedSettings.get("task.agentModelOverrides").executor).toBeUndefined();
+			expect(sibling.getAgentModelOverrides().executor).toBeUndefined();
+			expect(sibling.resolveRoleModel("executor")).toBeUndefined();
+			expect(sharedSettings.getGlobal("task.agentModelOverrides")).toEqual({
+				critic: "anthropic/claude-sonnet-4-6",
+			});
+		} finally {
+			await resumed?.dispose();
+			await sibling.dispose();
+			await sharedSettings.close();
 		}
 	});
 });

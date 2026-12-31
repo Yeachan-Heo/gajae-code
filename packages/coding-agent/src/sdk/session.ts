@@ -3044,18 +3044,68 @@ async function createRegisteredSession(
 				return selectors;
 			return [...selectors, fallback];
 		};
+		// Persisted session profiles may have non-default role or override selectors on
+		// providers absent from the saved default chain. Discover those providers before the
+		// live profile restore preflights every role binding.
+		const persistedProfileDiscoverySelectors = (): string[] => {
+			const selectors = new Set<string>();
+			const add = (value: Parameters<typeof normalizeModelSelectorValue>[0] | null | undefined): void => {
+				if (value === null || value === undefined) return;
+				for (const selector of normalizeModelSelectorValue(value)) selectors.add(selector);
+			};
+			const state = existingSession.sessionModelProfileState;
+			if (state) {
+				add(state.presetRoles?.defaultSelector);
+				for (const value of Object.values(state.presetRoles?.modelRoles ?? {})) add(value);
+				for (const value of Object.values(state.presetRoles?.agentModelOverrides ?? {})) add(value);
+				for (const value of Object.values(state.roleOverrides.modelRoles)) add(value);
+				for (const value of Object.values(state.roleOverrides.agentModelOverrides)) add(value);
+			}
+			for (const chain of Object.values(existingSession.configuredModelChains)) add(chain.entries);
+			const profiles = modelRegistry.getModelProfiles();
+			const rawPreset =
+				state?.sessionScoped === true
+					? state.preset
+					: existingSession.configuredModelChains.default?.origin === "profile-activation"
+						? existingSession.configuredModelChains.default.identity
+						: undefined;
+			const resolvedPreset = rawPreset ? resolveModelProfileName(rawPreset, profiles) : undefined;
+			const definition = resolvedPreset ? profiles.get(resolvedPreset) : undefined;
+			if (definition) {
+				const bindings = resolveProfileBindings(definition);
+				add(bindings.defaultSelector);
+				for (const value of Object.values(bindings.modelRoles)) add(value);
+				for (const value of Object.values(bindings.agentModelOverrides)) add(value);
+			}
+			return [...selectors];
+		};
+		const profileDiscoverySelectors =
+			!interruptedMaterialization && resumeModelBehavior !== "useCurrentDefault"
+				? persistedProfileDiscoverySelectors()
+				: [];
+		const resumeDiscoverySelectors = restoreDiscoverySelectors([
+			...new Set([...defaultModelEntries, ...profileDiscoverySelectors]),
+		]);
+		const deferredDiscovery = deferredModelProviders;
+		const awaitedDiscoverySelectors = deferredDiscovery?.size
+			? resumeDiscoverySelectors.filter(selector => {
+					const provider = parseModelString(selector)?.provider;
+					return provider === undefined || !deferredDiscovery.has(provider.toLowerCase());
+				})
+			: resumeDiscoverySelectors;
 		if (
 			savedModelProviderMutationAllowed &&
 			(!options.credentialSelector || options.credentialSelector.provider) &&
 			!hasExplicitModel &&
 			hasExistingSession &&
-			defaultModelEntries.length > 0
+			awaitedDiscoverySelectors.length > 0
 		) {
 			// Discover after credential replay but before taking the default-role snapshot: the
 			// configured default may itself be the model this lookup makes available.
-			const discoverySelectors = restoreDiscoverySelectors(defaultModelEntries);
-			if (options.refreshSavedModelProviders === true) await beginSavedModelRestore(discoverySelectors, true, true);
-			else await refreshMissingQualifiedModelProviders(discoverySelectors, modelRegistry, credentialSessionId);
+			if (options.refreshSavedModelProviders === true)
+				await beginSavedModelRestore(awaitedDiscoverySelectors, true, true);
+			else
+				await refreshMissingQualifiedModelProviders(awaitedDiscoverySelectors, modelRegistry, credentialSessionId);
 		}
 		const modelMatchPreferences = {
 			usageOrder: settings.getStorage()?.getModelUsageOrder(),
@@ -8455,6 +8505,7 @@ async function createRegisteredSession(
 			skillsSettings: settings.getGroup("skills"),
 			modelRegistry,
 			deferredModelProviders,
+			providerDiscoveryDeferred: !savedModelProviderMutationAllowed && !options.embeddedModelSelectors,
 			taskDepth,
 			taskPool,
 			workflowGatePublication: isCanonicalSubSession ? "local" : "endpoint",
