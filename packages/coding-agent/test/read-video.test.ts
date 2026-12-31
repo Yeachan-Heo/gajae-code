@@ -285,14 +285,25 @@ describe("read tool video files", () => {
 	});
 
 	test.skipIf(!hasMediaBinaries)("clock intervals return bounded frames inside the requested interval", async () => {
-		const result = await runRead(createSession(workspaceDir, { canReadVideo: true }), "clip.mp4:0:00-0:01");
+		const name = "clock-interval.mp4";
+		runFfmpeg([
+			"-f",
+			"lavfi",
+			"-i",
+			"testsrc=size=64x48:rate=1:duration=152",
+			"-c:v",
+			"mpeg4",
+			path.join(workspaceDir, name),
+		]);
+		const session = createSession(workspaceDir, { canReadVideo: true });
+		const result = await runRead(session, `${name}:1:30-2:30`);
 		const output = expectVideoFile(result);
 
 		expect(output.reference.codexPreview).toBeUndefined();
-		const frames = expectJpegFrames(output.frames, { min: 1, max: 8 });
+		const frames = expectJpegFrames(output.frames, { min: 8, max: 8 });
 		for (const frame of frames) {
-			expect(frame.timestamp_seconds).toBeGreaterThanOrEqual(0);
-			expect(frame.timestamp_seconds).toBeLessThan(1);
+			expect(frame.timestamp_seconds).toBeGreaterThanOrEqual(90);
+			expect(frame.timestamp_seconds).toBeLessThan(150);
 		}
 		expectVideoId(textOutput(result), output.reference.videoId);
 		expectTextOnly(result);
