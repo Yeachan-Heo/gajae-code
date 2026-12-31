@@ -10,6 +10,7 @@ const publication = {
 	windowsPayloadAbsentExpected: () => false,
 	retireTranscript: () => undefined,
 	recoverTranscriptRetirements: () => undefined,
+	createPinnedLockFile: () => undefined,
 	RecoveryFsRoot: class {
 		renameManagedFileNoReplaceAsync() {
 			return Promise.resolve();
@@ -96,6 +97,7 @@ describe("memory-guard native build wiring", () => {
 			"windowsPayloadAbsentExpected",
 			"retireTranscript",
 			"recoverTranscriptRetirements",
+			"createPinnedLockFile",
 			"RecoveryFsRoot.prototype.renameManagedFileNoReplaceAsync",
 		]);
 	});

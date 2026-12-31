@@ -8,8 +8,10 @@ import { captureManagedFileNoFollow } from "../src/sdk/session-readonly/inspecti
 import type { ManagedScope } from "../src/sdk/session-readonly/scope";
 import {
 	bindManagedGcSessionRetirementTarget,
+	isManagedGcLockRoleName,
 	type ManagedGcProtocolScopeInput,
 	managedGcProtocolScopeInspectorForScope,
+	prepareManagedSessionScopeForWrite,
 	prepareManagedSessionScopeForWriteSync,
 	publishManagedGcSessionRetirementReceipt,
 	resolveManagedScopeForWrite,
@@ -19,6 +21,8 @@ import {
 	isManagedLockQuarantineName,
 	ManagedSessionDescendantStore,
 	prepareManagedDirectoryRoot,
+	reapScrubbedProtocolRemnants,
+	reapScrubbedProtocolRemnantsSync,
 } from "../src/session/internal/managed-session-storage";
 import {
 	captureTaskArtifactOwnerDeletionEvidence,
@@ -321,6 +325,450 @@ describe("verified storage consumes task artifact owners", () => {
 			expect(filesystemSnapshot(fixture.root)).toEqual(before);
 		} finally {
 			await lock.release();
+		}
+	});
+
+	it("accepts and reaps an interrupted pinned-lock staging remnant without invalidating protocol inspection", async () => {
+		const fixture = await makeFixture();
+		const target = bindManagedGcSessionRetirementTarget(fixture.scope, fixture.transcriptPath);
+		await publishManagedGcSessionRetirementReceipt(fixture.scope, {
+			...target,
+			state: "prepared",
+			taskArtifactOwnerDeletionEvidence: fixture.evidence,
+		});
+		const inspect = managedGcProtocolScopeInspectorForScope(fixture.scope);
+		const locksPath = path.join(fixture.scope.directoryPath, ".gjc-managed-session-internal", "locks");
+		const stagingName = ".gjc-pinned-lock-stage-1a-0-ffff";
+		const stagingPath = path.join(locksPath, stagingName);
+		fs.writeFileSync(stagingPath, "interrupted lock publication", { mode: 0o600 });
+		const old = new Date(Date.now() - 60 * 60 * 1000);
+		fs.utimesSync(stagingPath, old, old);
+		const lock = await acquireManagedLock(
+			locksPath,
+			`gc-retirement-${crypto
+				.createHash("sha256")
+				.update("managed-gc-retirement-scope-lock-v1", "utf8")
+				.digest("hex")}`,
+			fixture.context.rootAuthority,
+		);
+		try {
+			const [before] = await inspect([protocolInputFor(fixture.scope)]);
+			expect(
+				before?.directories
+					.find(directory => directory.role === "locks")
+					?.files.some(file => file.name === stagingName),
+			).toBe(true);
+			const reaped = reapScrubbedProtocolRemnantsSync(locksPath, 15 * 60 * 1000, isManagedGcLockRoleName);
+			expect(reaped.failures).toBe(0);
+			expect(fs.existsSync(stagingPath)).toBe(false);
+			const [after] = await inspect([protocolInputFor(fixture.scope)]);
+			expect(
+				after?.directories
+					.find(directory => directory.role === "locks")
+					?.files.some(file => file.name === stagingName),
+			).toBe(false);
+		} finally {
+			await lock.release();
+		}
+	});
+
+	it("async scope preparation also reaps stale pinned-lock staging", async () => {
+		const fixture = await makeFixture();
+		const locksPath = path.join(fixture.scope.directoryPath, ".gjc-managed-session-internal", "locks");
+		const stagingPath = path.join(locksPath, ".gjc-pinned-lock-stage-3c-0-abcd");
+		fs.writeFileSync(stagingPath, "interrupted lock publication", { mode: 0o600 });
+		const old = new Date(Date.now() - 60 * 60 * 1000);
+		fs.utimesSync(stagingPath, old, old);
+		const prepared = await prepareManagedSessionScopeForWrite(fixture.scope);
+		if (prepared.kind !== "resolved") throw new Error(`async_prepare_failed:${prepared.code}`);
+		expect(fs.existsSync(stagingPath)).toBe(false);
+	});
+
+	it("repairs a linkat-fallback pinned-lock staging hardlink pair during protocol inspection", async () => {
+		const fixture = await makeFixture();
+		const target = bindManagedGcSessionRetirementTarget(fixture.scope, fixture.transcriptPath);
+		await publishManagedGcSessionRetirementReceipt(fixture.scope, {
+			...target,
+			state: "prepared",
+			taskArtifactOwnerDeletionEvidence: fixture.evidence,
+		});
+		const inspect = managedGcProtocolScopeInspectorForScope(fixture.scope);
+		const locksPath = path.join(fixture.scope.directoryPath, ".gjc-managed-session-internal", "locks");
+		const lock = await acquireManagedLock(
+			locksPath,
+			`gc-retirement-${crypto
+				.createHash("sha256")
+				.update("managed-gc-retirement-scope-lock-v1", "utf8")
+				.digest("hex")}`,
+			fixture.context.rootAuthority,
+		);
+		const stagingPath = path.join(locksPath, ".gjc-pinned-lock-stage-1a-0-ffff");
+		try {
+			fs.linkSync(lock.path, stagingPath);
+			expect(fs.lstatSync(lock.path, { bigint: true }).nlink).toBe(2n);
+			const [snapshot] = await inspect([protocolInputFor(fixture.scope)]);
+			expect(snapshot?.directories.find(directory => directory.role === "locks")?.files.length).toBeGreaterThan(0);
+			expect(fs.existsSync(stagingPath)).toBe(false);
+			expect(fs.lstatSync(lock.path, { bigint: true }).nlink).toBe(1n);
+		} finally {
+			if (fs.existsSync(stagingPath)) fs.unlinkSync(stagingPath);
+			await lock.release();
+		}
+	});
+
+	it("recovers a crash-left pinned-lock repair quarantine alias during protocol inspection", async () => {
+		const fixture = await makeFixture();
+		const target = bindManagedGcSessionRetirementTarget(fixture.scope, fixture.transcriptPath);
+		await publishManagedGcSessionRetirementReceipt(fixture.scope, {
+			...target,
+			state: "prepared",
+			taskArtifactOwnerDeletionEvidence: fixture.evidence,
+		});
+		const inspect = managedGcProtocolScopeInspectorForScope(fixture.scope);
+		const locksPath = path.join(fixture.scope.directoryPath, ".gjc-managed-session-internal", "locks");
+		const lock = await acquireManagedLock(
+			locksPath,
+			`gc-retirement-${crypto
+				.createHash("sha256")
+				.update("managed-gc-retirement-scope-lock-v1", "utf8")
+				.digest("hex")}`,
+			fixture.context.rootAuthority,
+		);
+		const stagingPath = path.join(locksPath, ".gjc-pinned-lock-stage-4d-0-feed");
+		const quarantinePath = path.join(
+			locksPath,
+			`.gjc-remnant-reap-${Buffer.from(path.basename(lock.path)).toString("hex")}-${crypto.randomUUID()}`,
+		);
+		try {
+			fs.linkSync(lock.path, stagingPath);
+			fs.renameSync(stagingPath, quarantinePath);
+			expect(fs.lstatSync(lock.path, { bigint: true }).nlink).toBe(2n);
+			const [snapshot] = await inspect([protocolInputFor(fixture.scope)]);
+			expect(snapshot?.directories.find(directory => directory.role === "locks")?.files.length).toBeGreaterThan(0);
+			expect(fs.existsSync(quarantinePath)).toBe(false);
+			expect(fs.lstatSync(lock.path, { bigint: true }).nlink).toBe(1n);
+		} finally {
+			if (fs.existsSync(quarantinePath)) fs.unlinkSync(quarantinePath);
+			if (fs.existsSync(stagingPath)) fs.unlinkSync(stagingPath);
+			await lock.release();
+		}
+	});
+
+	it("recovers a crash-left single-link pinned-lock reaper quarantine during protocol inspection", async () => {
+		const fixture = await makeFixture();
+		const target = bindManagedGcSessionRetirementTarget(fixture.scope, fixture.transcriptPath);
+		await publishManagedGcSessionRetirementReceipt(fixture.scope, {
+			...target,
+			state: "prepared",
+			taskArtifactOwnerDeletionEvidence: fixture.evidence,
+		});
+		const inspect = managedGcProtocolScopeInspectorForScope(fixture.scope);
+		const locksPath = path.join(fixture.scope.directoryPath, ".gjc-managed-session-internal", "locks");
+		const lock = await acquireManagedLock(
+			locksPath,
+			`gc-retirement-${crypto
+				.createHash("sha256")
+				.update("managed-gc-retirement-scope-lock-v1", "utf8")
+				.digest("hex")}`,
+			fixture.context.rootAuthority,
+		);
+		const stagingName = ".gjc-pinned-lock-stage-5e-0-cafe";
+		const stagingPath = path.join(locksPath, stagingName);
+		const quarantinePath = path.join(
+			locksPath,
+			`.gjc-remnant-reap-${Buffer.from(stagingName).toString("hex")}-${crypto.randomUUID()}`,
+		);
+		try {
+			fs.writeFileSync(stagingPath, "interrupted lock publication", { mode: 0o600 });
+			const old = new Date(Date.now() - 60 * 60 * 1000);
+			fs.utimesSync(stagingPath, old, old);
+			fs.renameSync(stagingPath, quarantinePath);
+			expect(fs.lstatSync(quarantinePath, { bigint: true }).nlink).toBe(1n);
+			const [snapshot] = await inspect([protocolInputFor(fixture.scope)]);
+			expect(snapshot?.directories.find(directory => directory.role === "locks")?.files.length).toBeGreaterThan(0);
+			expect(fs.existsSync(quarantinePath)).toBe(false);
+		} finally {
+			if (fs.existsSync(quarantinePath)) fs.unlinkSync(quarantinePath);
+			if (fs.existsSync(stagingPath)) fs.unlinkSync(stagingPath);
+			await lock.release();
+		}
+	});
+
+	it("recovers an aged single-link lock-role quarantine only when the lock role no longer names that inode", async () => {
+		const fixture = await makeFixture();
+		const target = bindManagedGcSessionRetirementTarget(fixture.scope, fixture.transcriptPath);
+		await publishManagedGcSessionRetirementReceipt(fixture.scope, {
+			...target,
+			state: "prepared",
+			taskArtifactOwnerDeletionEvidence: fixture.evidence,
+		});
+		const inspect = managedGcProtocolScopeInspectorForScope(fixture.scope);
+		const locksPath = path.join(fixture.scope.directoryPath, ".gjc-managed-session-internal", "locks");
+		const lockName = `gc-retirement-${crypto.createHash("sha256").update("lock-role-quarantine-inspection").digest("hex")}`;
+		const lock = await acquireManagedLock(
+			locksPath,
+			lockName,
+			fixture.context.rootAuthority,
+			fixture.context.securityPolicy,
+		);
+		const destinationNames = [
+			path.basename(lock.path),
+			`gc-retirement-${crypto.createHash("sha256").update("absent-lock-role-quarantine").digest("hex")}.lock`,
+		];
+		const quarantines: string[] = [];
+		try {
+			for (const destinationName of destinationNames) {
+				const quarantinePath = path.join(
+					locksPath,
+					`.gjc-remnant-reap-${Buffer.from(destinationName).toString("hex")}-${crypto.randomUUID()}`,
+				);
+				fs.writeFileSync(quarantinePath, "stale lock role bytes", { mode: 0o600 });
+				const old = new Date(Date.now() - 60 * 60 * 1000);
+				fs.utimesSync(quarantinePath, old, old);
+				quarantines.push(quarantinePath);
+				expect(fs.lstatSync(quarantinePath, { bigint: true }).nlink).toBe(1n);
+				const [snapshot] = await inspect([protocolInputFor(fixture.scope)]);
+				expect(snapshot?.directories.find(directory => directory.role === "locks")?.files.length).toBeGreaterThan(
+					0,
+				);
+				expect(fs.existsSync(quarantinePath)).toBe(false);
+				expect(fs.existsSync(lock.path)).toBe(true);
+				expect(fs.lstatSync(lock.path, { bigint: true }).nlink).toBe(1n);
+			}
+		} finally {
+			for (const quarantinePath of quarantines) if (fs.existsSync(quarantinePath)) fs.unlinkSync(quarantinePath);
+			await lock.release();
+		}
+	});
+
+	it("rejects oversized reaper-quarantine and foreign locks entries before unbounded protocol reads", async () => {
+		const fixture = await makeFixture();
+		const target = bindManagedGcSessionRetirementTarget(fixture.scope, fixture.transcriptPath);
+		await publishManagedGcSessionRetirementReceipt(fixture.scope, {
+			...target,
+			state: "prepared",
+			taskArtifactOwnerDeletionEvidence: fixture.evidence,
+		});
+		const inspect = managedGcProtocolScopeInspectorForScope(fixture.scope);
+		const locksPath = path.join(fixture.scope.directoryPath, ".gjc-managed-session-internal", "locks");
+		const destinationName = `gc-retirement-${crypto.createHash("sha256").update("oversized-quarantine").digest("hex")}.lock`;
+		const names = [
+			`.gjc-remnant-reap-${Buffer.from(destinationName).toString("hex")}-${crypto.randomUUID()}`,
+			"foreign-lock-entry",
+		];
+		const realReadExpected = ManagedSessionDescendantStore.prototype.readExpected;
+		const readSpy = vi.spyOn(ManagedSessionDescendantStore.prototype, "readExpected").mockImplementation(function (
+			this: ManagedSessionDescendantStore,
+			relativePath: string,
+		) {
+			if (names.some(name => relativePath.endsWith(`/locks/${name}`)))
+				throw new Error("unexpected_unbounded_protocol_lock_read");
+			return realReadExpected.call(this, relativePath);
+		});
+		try {
+			for (const name of names) {
+				const entryPath = path.join(locksPath, name);
+				try {
+					fs.writeFileSync(entryPath, "x".repeat(4097), { mode: 0o600 });
+					const before = filesystemSnapshot(fixture.root);
+					await expect(inspect([protocolInputFor(fixture.scope)])).rejects.toThrow(
+						"managed_gc_protocol_lock_role_invalid",
+					);
+					expect(fs.existsSync(entryPath)).toBe(true);
+					expect(filesystemSnapshot(fixture.root)).toEqual(before);
+				} finally {
+					if (fs.existsSync(entryPath)) fs.unlinkSync(entryPath);
+				}
+			}
+		} finally {
+			readSpy.mockRestore();
+		}
+	});
+
+	it("enforces descriptor-bound lock protocol size admission when a lock grows after lstat", async () => {
+		const fixture = await makeFixture();
+		const target = bindManagedGcSessionRetirementTarget(fixture.scope, fixture.transcriptPath);
+		await publishManagedGcSessionRetirementReceipt(fixture.scope, {
+			...target,
+			state: "prepared",
+			taskArtifactOwnerDeletionEvidence: fixture.evidence,
+		});
+		const inspect = managedGcProtocolScopeInspectorForScope(fixture.scope);
+		const locksPath = path.join(fixture.scope.directoryPath, ".gjc-managed-session-internal", "locks");
+		const lockName = `gc-retirement-${crypto.createHash("sha256").update("descriptor-bound-growth").digest("hex")}`;
+		const lock = await acquireManagedLock(
+			locksPath,
+			lockName,
+			fixture.context.rootAuthority,
+			fixture.context.securityPolicy,
+		);
+		const originalSize = fs.statSync(lock.path).size;
+		let grew = false;
+		const realOpenSync = fs.openSync;
+		const openSpy = vi.spyOn(fs, "openSync").mockImplementation(((
+			pathLike: fs.PathLike,
+			flags: fs.OpenMode,
+			mode?: fs.Mode,
+		) => {
+			if (!grew && pathLike === lock.path) {
+				grew = true;
+				fs.truncateSync(lock.path, 4097);
+			}
+			return realOpenSync(pathLike, flags, mode);
+		}) as typeof fs.openSync);
+		try {
+			await expect(inspect([protocolInputFor(fixture.scope)])).rejects.toThrow("managed_gc_protocol_lock_invalid");
+			expect(grew).toBe(true);
+		} finally {
+			openSpy.mockRestore();
+			fs.truncateSync(lock.path, originalSize);
+			await lock.release();
+		}
+	});
+
+	it("enforces descriptor-bound lock protocol size admission in the comparison reread", async () => {
+		const fixture = await makeFixture();
+		const target = bindManagedGcSessionRetirementTarget(fixture.scope, fixture.transcriptPath);
+		await publishManagedGcSessionRetirementReceipt(fixture.scope, {
+			...target,
+			state: "prepared",
+			taskArtifactOwnerDeletionEvidence: fixture.evidence,
+		});
+		const inspect = managedGcProtocolScopeInspectorForScope(fixture.scope);
+		const locksPath = path.join(fixture.scope.directoryPath, ".gjc-managed-session-internal", "locks");
+		const lockName = `gc-retirement-${crypto.createHash("sha256").update("comparison-pass-growth").digest("hex")}`;
+		const lock = await acquireManagedLock(
+			locksPath,
+			lockName,
+			fixture.context.rootAuthority,
+			fixture.context.securityPolicy,
+		);
+		const originalSize = fs.statSync(lock.path).size;
+		const lockRelativeSuffix = `/locks/${path.basename(lock.path)}`;
+		let reads = 0;
+		let comparisonGrew = false;
+		const realReadExpectedBounded = ManagedSessionDescendantStore.prototype.readExpectedBounded;
+		const readSpy = vi
+			.spyOn(ManagedSessionDescendantStore.prototype, "readExpectedBounded")
+			.mockImplementation(function (
+				this: ManagedSessionDescendantStore,
+				...args: Parameters<typeof realReadExpectedBounded>
+			) {
+				if (args[0].endsWith(lockRelativeSuffix) && ++reads === 2) {
+					comparisonGrew = true;
+					fs.truncateSync(lock.path, 4097);
+				}
+				return realReadExpectedBounded.apply(this, args);
+			});
+		try {
+			await expect(inspect([protocolInputFor(fixture.scope)])).rejects.toThrow("managed_gc_protocol_lock_invalid");
+			expect(comparisonGrew).toBe(true);
+			expect(reads).toBe(2);
+		} finally {
+			readSpy.mockRestore();
+			fs.truncateSync(lock.path, originalSize);
+			await lock.release();
+		}
+	});
+
+	it("recovers a crash-left terminal-remnant reaper quarantine", async () => {
+		const fixture = await makeFixture();
+		const directory = path.join(fixture.root, ".remnant-reaper-recovery");
+		const remnantName = ".gjc-exact-unlink-placeholder-crashed";
+		const remnantPath = path.join(directory, remnantName);
+		const quarantinePath = path.join(
+			directory,
+			`.gjc-remnant-reap-${Buffer.from(remnantName).toString("hex")}-${crypto.randomUUID()}`,
+		);
+		try {
+			fs.mkdirSync(directory, { mode: 0o700 });
+			await Bun.write(remnantPath, "", { mode: 0o600 });
+			const old = new Date(Date.now() - 60 * 60 * 1000);
+			fs.utimesSync(remnantPath, old, old);
+			fs.renameSync(remnantPath, quarantinePath);
+			const reaped = reapScrubbedProtocolRemnantsSync(directory, 0);
+			expect(reaped.failures).toBe(0);
+			expect(fs.existsSync(quarantinePath)).toBe(false);
+		} finally {
+			if (fs.existsSync(quarantinePath)) fs.unlinkSync(quarantinePath);
+			if (fs.existsSync(remnantPath)) fs.unlinkSync(remnantPath);
+			if (fs.existsSync(directory)) fs.rmdirSync(directory);
+		}
+	});
+
+	it("sync and async reapers recover crash-left pinned-lock staging quarantine aliases", async () => {
+		const fixture = await makeFixture();
+		const locksPath = path.join(fixture.scope.directoryPath, ".gjc-managed-session-internal", "locks");
+		const lockName = crypto.createHash("sha256").update("reaper-quarantine-recovery").digest("hex");
+		const lock = await acquireManagedLock(
+			locksPath,
+			lockName,
+			fixture.context.rootAuthority,
+			fixture.context.securityPolicy,
+		);
+		try {
+			for (const mode of ["sync", "async"] as const) {
+				const stagingPath = path.join(locksPath, `.gjc-pinned-lock-stage-7f-0-${mode === "sync" ? "a1" : "b2"}`);
+				const quarantinePath = path.join(
+					locksPath,
+					`.gjc-remnant-reap-${Buffer.from(path.basename(stagingPath)).toString("hex")}-${crypto.randomUUID()}`,
+				);
+				try {
+					fs.writeFileSync(stagingPath, "interrupted lock publication", { mode: 0o600 });
+					const old = new Date(Date.now() - 60 * 60 * 1000);
+					fs.utimesSync(stagingPath, old, old);
+					fs.renameSync(stagingPath, quarantinePath);
+					const reaped =
+						mode === "sync"
+							? reapScrubbedProtocolRemnantsSync(locksPath, 15 * 60 * 1000, isManagedGcLockRoleName)
+							: await reapScrubbedProtocolRemnants(
+									locksPath,
+									15 * 60 * 1000,
+									undefined,
+									isManagedGcLockRoleName,
+								);
+					expect(reaped.failures).toBe(0);
+					expect(fs.existsSync(quarantinePath)).toBe(false);
+				} finally {
+					if (fs.existsSync(quarantinePath)) fs.unlinkSync(quarantinePath);
+					if (fs.existsSync(stagingPath)) fs.unlinkSync(stagingPath);
+				}
+			}
+		} finally {
+			await lock.release();
+		}
+	});
+
+	it("reclaims a released pinned lock with a crash-left staging hardlink", async () => {
+		const fixture = await makeFixture();
+		const locksPath = path.join(fixture.scope.directoryPath, ".gjc-managed-session-internal", "locks");
+		const lockName = crypto.createHash("sha256").update("hardlink-reclaim").digest("hex");
+		const first = await acquireManagedLock(
+			locksPath,
+			lockName,
+			fixture.context.rootAuthority,
+			fixture.context.securityPolicy,
+		);
+		const stagingPath = path.join(locksPath, ".gjc-pinned-lock-stage-2b-1-abcd");
+		try {
+			fs.linkSync(first.path, stagingPath);
+			await first.release();
+			expect(fs.existsSync(stagingPath)).toBe(true);
+			const second = await acquireManagedLock(
+				locksPath,
+				lockName,
+				fixture.context.rootAuthority,
+				fixture.context.securityPolicy,
+				{ waitMs: 2000 },
+			);
+			try {
+				expect(fs.existsSync(stagingPath)).toBe(false);
+				expect(fs.lstatSync(second.path, { bigint: true }).nlink).toBe(1n);
+			} finally {
+				await second.release();
+			}
+		} finally {
+			if (fs.existsSync(stagingPath)) fs.unlinkSync(stagingPath);
 		}
 	});
 
