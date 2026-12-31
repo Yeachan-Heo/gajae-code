@@ -2628,6 +2628,12 @@ export interface NativeExactFileIdentity {
    * without requiring rename flags. Requires a complete single-link receipt.
    */
   retirePublication?: boolean
+  /**
+   * Permit the verified single-link direct-unlink fallback when the
+   * filesystem lacks no-replace rename support. Used only for inert managed
+   * remnants.
+   */
+  directUnlinkFallback?: boolean
 }
 
 /** Typed result of an identity-bound regular-file deletion or directory detach. */

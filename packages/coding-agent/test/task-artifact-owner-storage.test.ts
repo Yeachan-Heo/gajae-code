@@ -21,6 +21,7 @@ import {
 	isManagedLockQuarantineName,
 	ManagedSessionDescendantStore,
 	prepareManagedDirectoryRoot,
+	reapScrubbedProtocolRemnants,
 	reapScrubbedProtocolRemnantsSync,
 } from "../src/session/internal/managed-session-storage";
 import {
@@ -449,6 +450,114 @@ describe("verified storage consumes task artifact owners", () => {
 		} finally {
 			if (fs.existsSync(quarantinePath)) fs.unlinkSync(quarantinePath);
 			if (fs.existsSync(stagingPath)) fs.unlinkSync(stagingPath);
+			await lock.release();
+		}
+	});
+
+	it("recovers a crash-left single-link pinned-lock reaper quarantine during protocol inspection", async () => {
+		const fixture = await makeFixture();
+		const target = bindManagedGcSessionRetirementTarget(fixture.scope, fixture.transcriptPath);
+		await publishManagedGcSessionRetirementReceipt(fixture.scope, {
+			...target,
+			state: "prepared",
+			taskArtifactOwnerDeletionEvidence: fixture.evidence,
+		});
+		const inspect = managedGcProtocolScopeInspectorForScope(fixture.scope);
+		const locksPath = path.join(fixture.scope.directoryPath, ".gjc-managed-session-internal", "locks");
+		const lock = await acquireManagedLock(
+			locksPath,
+			`gc-retirement-${crypto
+				.createHash("sha256")
+				.update("managed-gc-retirement-scope-lock-v1", "utf8")
+				.digest("hex")}`,
+			fixture.context.rootAuthority,
+		);
+		const stagingName = ".gjc-pinned-lock-stage-5e-0-cafe";
+		const stagingPath = path.join(locksPath, stagingName);
+		const quarantinePath = path.join(
+			locksPath,
+			`.gjc-remnant-reap-${Buffer.from(stagingName).toString("hex")}-${crypto.randomUUID()}`,
+		);
+		try {
+			fs.writeFileSync(stagingPath, "interrupted lock publication", { mode: 0o600 });
+			const old = new Date(Date.now() - 60 * 60 * 1000);
+			fs.utimesSync(stagingPath, old, old);
+			fs.renameSync(stagingPath, quarantinePath);
+			expect(fs.lstatSync(quarantinePath, { bigint: true }).nlink).toBe(1n);
+			const [snapshot] = await inspect([protocolInputFor(fixture.scope)]);
+			expect(snapshot?.directories.find(directory => directory.role === "locks")?.files.length).toBeGreaterThan(0);
+			expect(fs.existsSync(quarantinePath)).toBe(false);
+		} finally {
+			if (fs.existsSync(quarantinePath)) fs.unlinkSync(quarantinePath);
+			if (fs.existsSync(stagingPath)) fs.unlinkSync(stagingPath);
+			await lock.release();
+		}
+	});
+
+	it("recovers a crash-left terminal-remnant reaper quarantine", async () => {
+		const fixture = await makeFixture();
+		const directory = path.join(fixture.root, ".remnant-reaper-recovery");
+		const remnantName = ".gjc-exact-unlink-placeholder-crashed";
+		const remnantPath = path.join(directory, remnantName);
+		const quarantinePath = path.join(
+			directory,
+			`.gjc-remnant-reap-${Buffer.from(remnantName).toString("hex")}-${crypto.randomUUID()}`,
+		);
+		try {
+			fs.mkdirSync(directory, { mode: 0o700 });
+			fs.writeFileSync(remnantPath, "", { mode: 0o600 });
+			const old = new Date(Date.now() - 60 * 60 * 1000);
+			fs.utimesSync(remnantPath, old, old);
+			fs.renameSync(remnantPath, quarantinePath);
+			const reaped = reapScrubbedProtocolRemnantsSync(directory, 0);
+			expect(reaped.failures).toBe(0);
+			expect(fs.existsSync(quarantinePath)).toBe(false);
+		} finally {
+			if (fs.existsSync(quarantinePath)) fs.unlinkSync(quarantinePath);
+			if (fs.existsSync(remnantPath)) fs.unlinkSync(remnantPath);
+			if (fs.existsSync(directory)) fs.rmdirSync(directory);
+		}
+	});
+
+	it("sync and async reapers recover crash-left pinned-lock staging quarantine aliases", async () => {
+		const fixture = await makeFixture();
+		const locksPath = path.join(fixture.scope.directoryPath, ".gjc-managed-session-internal", "locks");
+		const lockName = crypto.createHash("sha256").update("reaper-quarantine-recovery").digest("hex");
+		const lock = await acquireManagedLock(
+			locksPath,
+			lockName,
+			fixture.context.rootAuthority,
+			fixture.context.securityPolicy,
+		);
+		try {
+			for (const mode of ["sync", "async"] as const) {
+				const stagingPath = path.join(locksPath, `.gjc-pinned-lock-stage-7f-0-${mode === "sync" ? "a1" : "b2"}`);
+				const quarantinePath = path.join(
+					locksPath,
+					`.gjc-remnant-reap-${Buffer.from(path.basename(stagingPath)).toString("hex")}-${crypto.randomUUID()}`,
+				);
+				try {
+					fs.writeFileSync(stagingPath, "interrupted lock publication", { mode: 0o600 });
+					const old = new Date(Date.now() - 60 * 60 * 1000);
+					fs.utimesSync(stagingPath, old, old);
+					fs.renameSync(stagingPath, quarantinePath);
+					const reaped =
+						mode === "sync"
+							? reapScrubbedProtocolRemnantsSync(locksPath, 15 * 60 * 1000, isManagedGcLockRoleName)
+							: await reapScrubbedProtocolRemnants(
+									locksPath,
+									15 * 60 * 1000,
+									undefined,
+									isManagedGcLockRoleName,
+								);
+					expect(reaped.failures).toBe(0);
+					expect(fs.existsSync(quarantinePath)).toBe(false);
+				} finally {
+					if (fs.existsSync(quarantinePath)) fs.unlinkSync(quarantinePath);
+					if (fs.existsSync(stagingPath)) fs.unlinkSync(stagingPath);
+				}
+			}
+		} finally {
 			await lock.release();
 		}
 	});

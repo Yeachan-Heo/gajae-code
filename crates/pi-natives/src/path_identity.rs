@@ -598,41 +598,45 @@ pub struct NativePermissionRepairResult {
 
 #[napi(object)]
 pub struct NativeExactFileIdentity {
-	pub dev:                BigInt,
-	pub ino:                BigInt,
-	pub nlink:              Option<BigInt>,
-	pub parent_dev:         Option<BigInt>,
-	pub parent_ino:         Option<BigInt>,
-	pub size:               BigInt,
-	pub mtime_ns:           BigInt,
+	pub dev:                    BigInt,
+	pub ino:                    BigInt,
+	pub nlink:                  Option<BigInt>,
+	pub parent_dev:             Option<BigInt>,
+	pub parent_ino:             Option<BigInt>,
+	pub size:                   BigInt,
+	pub mtime_ns:               BigInt,
 	/// Optional POSIX metadata-change timestamp (ctime) for atomic metadata
 	/// generation validation. Ignored on platforms without ctime semantics.
-	pub ctime_ns:           Option<BigInt>,
+	pub ctime_ns:               Option<BigInt>,
 	/// When true, atomically detach a directory rather than deleting a regular
 	/// file.
-	pub directory:          Option<bool>,
+	pub directory:              Option<bool>,
 	/// Keep a regular file in quarantine after its identity has been verified
 	/// instead of unlinking it. This makes cross-device retirement recoverable.
-	pub detach_only:        Option<bool>,
+	pub detach_only:            Option<bool>,
 	/// A caller-persisted, single-component no-replace quarantine destination.
 	/// Required for every exact deletion so authority survives a post-detach
 	/// crash.
-	pub quarantine_name:    Option<String>,
+	pub quarantine_name:        Option<String>,
 	/// SHA-256 of regular-file bytes. Required for regular-file deletion and
 	/// verified from the detached object before unlinking it.
-	pub sha256:             Option<String>,
+	pub sha256:                 Option<String>,
 	/// Permit removing exactly this authorized pathname when the inode has other
 	/// hard links. Remaining links are retained after exact quarantine cleanup.
-	pub allow_hard_link:    Option<bool>,
+	pub allow_hard_link:        Option<bool>,
 	/// Require the authorized regular file to retain at least two hard links at
 	/// every identity check. This is used by cleanup paths that remove only a
 	/// surplus alias while preserving the live transcript link.
-	pub require_hard_link:  Option<bool>,
+	pub require_hard_link:      Option<bool>,
 	/// Best-effort Unix cleanup of receipt-free append locks after scrubbing.
-	pub reclaim_lock:       Option<bool>,
+	pub reclaim_lock:           Option<bool>,
 	/// Retire an owner-only publication through an exclusive private directory
 	/// without requiring rename flags. Requires a complete single-link receipt.
-	pub retire_publication: Option<bool>,
+	pub retire_publication:     Option<bool>,
+	/// Permit the verified single-link direct-unlink fallback when the
+	/// filesystem lacks no-replace rename support. Used only for inert managed
+	/// remnants.
+	pub direct_unlink_fallback: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -2380,10 +2384,11 @@ pub fn exact_unlink_direct(
 	if path.contains('\0') {
 		return NativeExactUnlinkResult::failure("io_error");
 	}
+	let direct_unlink_fallback = identity.direct_unlink_fallback.unwrap_or(false);
 	let Some(identity) = exact_file_identity(&identity) else {
 		return NativeExactUnlinkResult::failure("identity_mismatch");
 	};
-	platform::exact_unlink_direct(Path::new(&path), &identity)
+	platform::exact_unlink_direct_with_fallback(Path::new(&path), &identity, direct_unlink_fallback)
 }
 
 /// Read-only proof for a retained Windows file or directory. A zero-length
@@ -2438,6 +2443,7 @@ pub fn exact_unlink_retained(
 		|| identity.require_hard_link == Some(true)
 		|| identity.reclaim_lock == Some(true)
 		|| identity.retire_publication == Some(true)
+		|| identity.direct_unlink_fallback == Some(true)
 	{
 		return NativeExactUnlinkResult::failure("invalid_request");
 	}
@@ -3615,6 +3621,12 @@ pub(crate) mod platform {
 
 	#[cfg(test)]
 	thread_local! {
+		static PINNED_LOCK_POST_PUBLICATION_CLEANUP_FAIL_ONCE: std::cell::Cell<u32> =
+			const { std::cell::Cell::new(0) };
+	}
+
+	#[cfg(test)]
+	thread_local! {
 		static ROOT_PARENT_FSYNC_FAIL_ON_CALL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 	}
 	#[cfg(test)]
@@ -3700,6 +3712,28 @@ pub(crate) mod platform {
 
 	#[cfg(not(test))]
 	const fn take_injected_rename_no_replace_unavailable() -> bool {
+		false
+	}
+
+	#[cfg(test)]
+	pub(super) fn inject_pinned_lock_post_publication_cleanup_failure(count: u32) {
+		PINNED_LOCK_POST_PUBLICATION_CLEANUP_FAIL_ONCE.with(|remaining| remaining.set(count));
+	}
+
+	#[cfg(test)]
+	fn take_injected_pinned_lock_post_publication_cleanup_failure() -> bool {
+		PINNED_LOCK_POST_PUBLICATION_CLEANUP_FAIL_ONCE.with(|remaining| {
+			let current = remaining.get();
+			if current == 0 {
+				return false;
+			}
+			remaining.set(current - 1);
+			true
+		})
+	}
+
+	#[cfg(not(test))]
+	const fn take_injected_pinned_lock_post_publication_cleanup_failure() -> bool {
 		false
 	}
 
@@ -7181,6 +7215,14 @@ pub(crate) mod platform {
 		path: &Path,
 		identity: &ExactFileIdentity,
 	) -> NativeExactUnlinkResult {
+		exact_unlink_direct_with_fallback(path, identity, false)
+	}
+
+	pub(super) fn exact_unlink_direct_with_fallback(
+		path: &Path,
+		identity: &ExactFileIdentity,
+		direct_unlink_fallback: bool,
+	) -> NativeExactUnlinkResult {
 		if identity.directory || identity.detach_only {
 			return NativeExactUnlinkResult::failure("invalid_request");
 		}
@@ -7227,9 +7269,13 @@ pub(crate) mod platform {
 		if let Err(code) =
 			rename_checked_no_replace(parent_fd, parent_fd, &name, &quarantine, Some(&verified))
 		{
+			let hard_link_surplus = identity.allow_hard_link && identity.require_hard_link;
+			let verified_single_link = direct_unlink_fallback
+				&& !identity.allow_hard_link
+				&& !identity.require_hard_link
+				&& identity.nlink == Some(1);
 			if matches!(code, "atomic_unavailable" | "invalid_request")
-				&& identity.allow_hard_link
-				&& identity.require_hard_link
+				&& (hard_link_surplus || verified_single_link)
 			{
 				match exact_regular_matches(parent_fd, &name, identity) {
 					Ok(true) => {
@@ -8234,6 +8280,7 @@ pub(crate) mod platform {
 			let cleanup_staging =
 				|| unlink_pinned_lock_staging(parent_fd, &staging, identity.0, identity.1);
 			if created.st_mode & libc::S_IFMT != libc::S_IFREG {
+				drop(file);
 				cleanup_staging();
 				return Err("not_regular_file".to_owned());
 			}
@@ -8243,26 +8290,40 @@ pub(crate) mod platform {
 			// SAFETY: file holds the live creation descriptor and 0600 is a valid mode.
 			if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
 				let code = security_code(&std::io::Error::last_os_error()).to_owned();
+				drop(file);
 				cleanup_staging();
 				return Err(code);
 			}
 			if let Err(error) = write_record(&mut file, data) {
 				let code = security_code(&error).to_owned();
+				drop(file);
 				cleanup_staging();
 				return Err(code);
 			}
 			if !pinned_lock_entry_matches(parent_fd, &staging, identity.0, identity.1) {
+				drop(file);
 				cleanup_staging();
 				return Err("identity_mismatch".to_owned());
 			}
 			let published = publish_pinned_lock_staging(parent_fd, &staging, &name);
+			// Release the staging descriptor before any unlink so NFS cannot
+			// silly-rename the still-open staging name into an extra alias.
+			drop(file);
 			match published {
 				Ok(true) => {
 					if !pinned_lock_entry_matches(parent_fd, &name, identity.0, identity.1) {
 						cleanup_staging();
 						return Err("identity_mismatch".to_owned());
 					}
-					if !cleanup_staging() {
+					let cleaned = if take_injected_pinned_lock_post_publication_cleanup_failure() {
+						false
+					} else {
+						cleanup_staging()
+					};
+					if !cleaned {
+						if unlink_pinned_lock_staging(parent_fd, &name, identity.0, identity.1) {
+							cleanup_staging();
+						}
 						return Err("io_error".to_owned());
 					}
 					Ok(format!("{}:{}", identity.0, identity.1))
@@ -17823,6 +17884,14 @@ mod platform {
 		exact_unlink(path, identity)
 	}
 
+	pub(super) fn exact_unlink_direct_with_fallback(
+		path: &Path,
+		identity: &ExactFileIdentity,
+		_: bool,
+	) -> NativeExactUnlinkResult {
+		exact_unlink_direct(path, identity)
+	}
+
 	pub(super) fn exact_unlink_open_file(
 		path: &Path,
 		caller_fd: i32,
@@ -20903,6 +20972,13 @@ mod platform {
 		NativeExactUnlinkResult::failure("identity_unavailable")
 	}
 	pub(super) fn exact_unlink_direct(_: &Path, _: &ExactFileIdentity) -> NativeExactUnlinkResult {
+		NativeExactUnlinkResult::failure("identity_unavailable")
+	}
+	pub(super) fn exact_unlink_direct_with_fallback(
+		_: &Path,
+		_: &ExactFileIdentity,
+		_: bool,
+	) -> NativeExactUnlinkResult {
 		NativeExactUnlinkResult::failure("identity_unavailable")
 	}
 	pub(super) fn exact_unlink_retained(_: &Path, _: &ExactFileIdentity) -> NativeExactUnlinkResult {
@@ -25472,6 +25548,79 @@ mod pinned_lock_file_tests {
 				.nlink(),
 			1
 		);
+	}
+
+	#[test]
+	fn single_link_inert_cleanup_falls_back_without_no_replace_rename() {
+		let root = TempDir::new();
+		let path = root.0.join("inert.lock");
+		let record = b"{\"attempt\":1}\n";
+		fs::write(&path, record).expect("seed inert lock record");
+		fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("set inert lock mode");
+		let metadata = fs::metadata(&path).expect("stat inert lock");
+		let (parent_dev, parent_ino) = parent_identity(&root.0);
+		let identity = ExactFileIdentity {
+			dev:               metadata.dev(),
+			ino:               metadata.ino(),
+			nlink:             Some(1),
+			parent_dev:        Some(parent_dev),
+			parent_ino:        Some(parent_ino),
+			size:              metadata.size(),
+			mtime_ns:          metadata.mtime_nsec() + metadata.mtime() * 1_000_000_000,
+			ctime_ns:          None,
+			directory:         false,
+			detach_only:       false,
+			quarantine_name:   Some(".ignored-quarantine".to_owned()),
+			sha256:            Some(sha256(record)),
+			allow_hard_link:   false,
+			require_hard_link: false,
+		};
+		platform::inject_rename_no_replace_unavailable(1);
+		let refused = platform::exact_unlink_direct(&path, &identity);
+		assert_eq!(refused.code.as_deref(), Some("invalid_request"));
+		assert!(path.exists());
+		platform::inject_rename_no_replace_unavailable(1);
+		let result = platform::exact_unlink_direct_with_fallback(&path, &identity, true);
+		assert!(result.ok, "direct single-link cleanup: {:?}", result.code);
+		assert!(!path.exists());
+	}
+
+	#[test]
+	fn pinned_lock_publication_linkat_fallback_leaves_single_link_record() {
+		let root = TempDir::new();
+		let path = root.0.join("scope.lock");
+		let (dev, ino) = parent_identity(&root.0);
+		let data = b"{\"attempt\":1}\n";
+		platform::inject_rename_no_replace_unavailable(1);
+		let created = platform::create_pinned_lock_file(&path, dev, ino, data)
+			.expect("create pinned lock through linkat fallback");
+		let metadata = fs::symlink_metadata(&path).expect("stat published lock");
+		assert!(metadata.is_file());
+		assert_eq!(metadata.nlink(), 1);
+		assert_eq!(created, format!("{}:{}", metadata.dev(), metadata.ino()));
+		assert_eq!(fs::read(&path).expect("read published record"), data);
+		let entries: Vec<_> = fs::read_dir(&root.0)
+			.expect("list lock parent")
+			.map(|entry| entry.expect("read lock parent entry").file_name())
+			.collect();
+		assert_eq!(entries, vec![std::ffi::OsString::from("scope.lock")]);
+	}
+
+	#[test]
+	fn pinned_lock_publication_cleanup_failure_rolls_back_without_live_lock() {
+		let root = TempDir::new();
+		let path = root.0.join("scope.lock");
+		let (dev, ino) = parent_identity(&root.0);
+		platform::inject_rename_no_replace_unavailable(1);
+		platform::inject_pinned_lock_post_publication_cleanup_failure(1);
+		let result = platform::create_pinned_lock_file(&path, dev, ino, b"{\"attempt\":1}\n");
+		assert_eq!(result, Err("io_error".to_owned()));
+		assert!(!path.exists(), "failed cleanup must not leak a live published lock");
+		let entries: Vec<_> = fs::read_dir(&root.0)
+			.expect("list lock parent")
+			.map(|entry| entry.expect("read lock parent entry").file_name())
+			.collect();
+		assert!(entries.is_empty(), "rollback must remove staging: {entries:?}");
 	}
 }
 
