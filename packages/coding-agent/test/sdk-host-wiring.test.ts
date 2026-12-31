@@ -171,6 +171,8 @@ type SdkPermissionProvider =
 	NonNullable<ExtensionContextActions["setSdkPermissionProvider"]> extends (provider: infer T) => void ? T : never;
 
 const dirs: string[] = [];
+const pendingHostStarts: Promise<unknown>[] = [];
+const fixtureProfiles = new Set<string>();
 const sockets: WebSocket[] = [];
 const restoreEnv: (() => void)[] = [];
 // Tests that use the lifecycle capability need to auto-start the SDK broker.
@@ -184,8 +186,16 @@ afterEach(async () => {
 	// the directory in `dirs` (and the env unrestored) re-threw the same error
 	// from every later afterEach and failed the rest of the file.
 	const ownedDirs = dirs.splice(0);
-	let brokerStopFailure: unknown;
-	for (const dir of ownedDirs) {
+	// A transport can be ready before ensureBroker registers its child. Join
+	// startup at teardown, not during the intentional startup/shutdown races.
+	const starts = await Promise.allSettled(pendingHostStarts.splice(0));
+	let brokerStopFailure: unknown = starts.find(result => result.status === "rejected")?.reason;
+	const ownedProfiles = new Set(ownedDirs.map(dir => path.resolve(dir)));
+	for (const profile of fixtureProfiles) {
+		if (ownedDirs.some(dir => profile.startsWith(path.resolve(dir) + path.sep))) ownedProfiles.add(profile);
+	}
+	fixtureProfiles.clear();
+	for (const dir of ownedProfiles) {
 		try {
 			await brokerOwnerForTest(dir)?.stop();
 		} catch (error) {
@@ -491,7 +501,13 @@ function start(
 				}
 			: undefined,
 	);
-	if (autoStart) void handlers.get("session_start")?.({ type: "session_start" }, ctx);
+	if (autoStart) {
+		const started = Promise.resolve(handlers.get("session_start")?.({ type: "session_start" }, ctx));
+		started.catch(() => {});
+		pendingHostStarts.push(started);
+		const profile = effectiveSettings?.getAgentDir?.();
+		if (profile) fixtureProfiles.add(path.resolve(profile));
+	}
 	return handlers;
 }
 
