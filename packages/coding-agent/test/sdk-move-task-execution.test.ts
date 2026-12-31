@@ -32,7 +32,12 @@ import {
 	ManagedTaskPersistence,
 	runSubprocess,
 } from "../src/task/executor";
-import type { AgentDefinition, TaskParams } from "../src/task/types";
+import {
+	type AgentDefinition,
+	type SubagentLifecyclePayload,
+	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
+	type TaskParams,
+} from "../src/task/types";
 import { makeAssistantMessage } from "./session-manager/helpers";
 import "../src/tools/review";
 import { EventBus } from "../src/utils/event-bus";
@@ -161,11 +166,27 @@ function task(label: TaskLabel) {
 	};
 }
 
+function contextContainsMarker(context: Context, marker: string): boolean {
+	for (const message of context.messages.toReversed()) {
+		if (message.role !== "user") continue;
+		const text =
+			typeof message.content === "string"
+				? message.content
+				: message.content
+						.filter(block => block.type === "text")
+						.map(block => block.text)
+						.join("\n");
+		if (text.includes(marker)) return true;
+	}
+	return false;
+}
+
 interface Harness {
 	root: string;
 	cwdA: string;
 	cwdB: string;
 	session: AgentSession;
+	eventBus: EventBus;
 	manager: AsyncJobManager;
 	modelRegistry: ModelRegistry;
 	authStorage: AuthStorage;
@@ -243,6 +264,7 @@ async function createHarness(
 	if (!model) throw new Error("Expected the isolated SDK Task test model");
 
 	let session: Harness["session"] | undefined;
+	let eventBus: EventBus | undefined;
 	const children: AgentSession[] = [];
 	try {
 		const sessionManager = SessionManager.create(
@@ -253,7 +275,7 @@ async function createHarness(
 		);
 		sessionManager.appendMessage({ role: "user", content: "session move execution fixture", timestamp: Date.now() });
 		await sessionManager.ensureOnDisk();
-		({ session } = await createAgentSession({
+		({ session, eventBus } = await createAgentSession({
 			cwd: cwdA,
 			agentDir: root,
 			authStorage,
@@ -289,11 +311,13 @@ async function createHarness(
 			),
 		);
 		if (!manager) throw new Error("Expected the SDK-owned AsyncJobManager for this session endpoint");
+		if (!eventBus) throw new Error("Expected the SDK event bus");
 		return {
 			root,
 			cwdA,
 			cwdB,
 			session,
+			eventBus,
 			manager,
 			modelRegistry,
 			authStorage,
@@ -3390,8 +3414,8 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			// be published under an ID or remain in the attempt workspace.
 			expect(await parent.getPath("0")).toBeNull();
 			await expect(parent.readRange("0")).rejects.toThrow("artifact://0 not found");
-			const recovery=path.join(artifactsDir,".gjc-recovery");
-			const retained=fsSync.existsSync(recovery)?await countFilesContaining(recovery,marker):0;
+			const recovery = path.join(artifactsDir, ".gjc-recovery");
+			const retained = fsSync.existsSync(recovery) ? await countFilesContaining(recovery, marker) : 0;
 			expect(await countFilesContaining(artifactsDir, marker)).toBe(retained);
 		} finally {
 			SessionManagerTestHooks.beforeRewriteFence = previousRewriteFence;
@@ -3443,8 +3467,8 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			// be published under an ID or remain in the attempt workspace.
 			expect(await parent.getPath("0")).toBeNull();
 			await expect(parent.readRange("0")).rejects.toThrow("artifact://0 not found");
-			const recovery=path.join(artifactsDir,".gjc-recovery");
-			const retained=fsSync.existsSync(recovery)?await countFilesContaining(recovery,marker):0;
+			const recovery = path.join(artifactsDir, ".gjc-recovery");
+			const retained = fsSync.existsSync(recovery) ? await countFilesContaining(recovery, marker) : 0;
 			expect(await countFilesContaining(artifactsDir, marker)).toBe(retained);
 		} finally {
 			if (child) await child.close().catch(() => undefined);
@@ -3560,6 +3584,239 @@ describe("public SDK Task execution retains its admitted workspace across move",
 				parent.releaseArtifactManager(replacement);
 				replacement.getManagedStore()?.close();
 			}
+			setAgentDir(previousDir);
+			await harness.dispose();
+		}
+	}, 60_000);
+
+	it("phase proof: finalized staged publication refuses rollback and keeps transcript and artifact", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-phase-proof-finalize-"));
+		const artifactsDir = path.join(root, "artifacts");
+		await fs.mkdir(artifactsDir, { recursive: true });
+		const store = new ManagedSessionDescendantStore(managedDirectoryRoot(root), artifactsDir);
+		const parent = new ArtifactManager(store);
+		const finalSession = path.join(artifactsDir, "0-phase-proof.jsonl");
+		const marker = "phase-proof-frozen-marker";
+		let child: SessionManager | undefined;
+		try {
+			child = await SessionManager.stagedNestedManaged(
+				finalSession,
+				SessionManager.nestedManagedDestination(store, artifactsDir),
+				store,
+				undefined,
+				"phase-proof",
+				undefined,
+				root,
+				parent,
+				() => parent,
+			);
+			const id = await child.saveArtifact(marker, "tool");
+			if (!id) throw new Error("Expected staged artifact");
+			child.appendSessionInit({ systemPrompt: "phase proof", task: `artifact://${id}`, tools: [] });
+			const committed = child;
+			await committed.commitStaged({ deferArtifactFinalize: true });
+			expect(fsSync.existsSync(finalSession)).toBe(true);
+			committed.finalizeStagedCommit();
+			await committed.rollbackCommittedStaged();
+			expect(fsSync.existsSync(finalSession)).toBe(true);
+			expect(await parent.readRange("0")).toBe(marker);
+			expect(await countFilesContaining(artifactsDir, marker)).toBeGreaterThan(0);
+		} finally {
+			if (child) await child.close().catch(() => undefined);
+			store.close();
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	it("phase proof: finalizes staged start before a synchronous change-listener authority swap", async () => {
+		const marker = "phase-proof-change-listener-marker";
+		const harness = await createHarness(
+			async context => {
+				if (!contextContainsMarker(context, marker)) return stopReply("Parent notification received.");
+				return yieldCall("A-first");
+			},
+			"managed",
+			undefined,
+			{ autorouting: true },
+		);
+		const previousDir = getAgentDir();
+		const parent = harness.session.sessionManager;
+		const originalParentArtifacts = parent.getArtifactManager();
+		if (!originalParentArtifacts) throw new Error("Expected the original parent artifact manager");
+		const originalArtifactsDir = originalParentArtifacts.dir;
+		const replacementDir = path.join(harness.root, "phase-proof-change-replacement");
+		await fs.mkdir(replacementDir, { recursive: true });
+		let replacement: ArtifactManager | undefined;
+		let swapped = false;
+		let finalizedBeforeListener = false;
+		let finalizeCalls = 0;
+		const realFinalize = SessionManager.prototype.finalizeStagedCommit;
+		const finalizeSpy = vi.spyOn(SessionManager.prototype, "finalizeStagedCommit").mockImplementation(function (
+			this: SessionManager,
+		) {
+			finalizeCalls += 1;
+			return realFinalize.call(this);
+		});
+		const restoreReplacement = (): void => {
+			const adopted = replacement;
+			if (!adopted) return;
+			replacement = undefined;
+			parent.releaseArtifactManager(adopted);
+			adopted.getManagedStore()?.close();
+		};
+		const unsubscribe = harness.manager.onChange(() => {
+			if (swapped) return;
+			const record = harness.manager.getSubagentRecords().find(entry => entry.subagentId.endsWith("A-first"));
+			if (!record || !harness.manager.getLiveHandle(record.subagentId)) return;
+			swapped = true;
+			finalizedBeforeListener = finalizeCalls > 0;
+			replacement = new ArtifactManager(
+				new ManagedSessionDescendantStore(managedDirectoryRoot(harness.root), replacementDir),
+			);
+			parent.adoptArtifactManager(replacement);
+			queueMicrotask(restoreReplacement);
+		});
+		try {
+			setAgentDir(harness.root);
+			const jobId = await admit(harness, "phase-proof-change", [
+				{
+					id: "A-first",
+					description: "phase proof change listener",
+					assignment: `${marker}: complete the routed task.`,
+					tier: "fast",
+				},
+			]);
+			await harness.manager.getJob(jobId)?.promise;
+			expect(swapped).toBe(true);
+			expect(finalizedBeforeListener).toBe(true);
+			expect(recordFor(harness.manager, "A-first")?.status).toBe("completed");
+			expect(await countFilesContaining(originalArtifactsDir, marker)).toBeGreaterThan(0);
+		} finally {
+			unsubscribe();
+			restoreReplacement();
+			finalizeSpy.mockRestore();
+			setAgentDir(previousDir);
+			await harness.dispose();
+		}
+	}, 60_000);
+
+	it("phase proof: finalizes staged start before a synchronous started-listener authority swap", async () => {
+		const marker = "phase-proof-started-listener-marker";
+		const harness = await createHarness(
+			async context => {
+				if (!contextContainsMarker(context, marker)) return stopReply("Parent notification received.");
+				return yieldCall("A-first");
+			},
+			"managed",
+			undefined,
+			{ autorouting: true },
+		);
+		const previousDir = getAgentDir();
+		const parent = harness.session.sessionManager;
+		const originalParentArtifacts = parent.getArtifactManager();
+		if (!originalParentArtifacts) throw new Error("Expected the original parent artifact manager");
+		const originalArtifactsDir = originalParentArtifacts.dir;
+		const replacementDir = path.join(harness.root, "phase-proof-started-replacement");
+		await fs.mkdir(replacementDir, { recursive: true });
+		let replacement: ArtifactManager | undefined;
+		let swapped = false;
+		let finalizedBeforeListener = false;
+		let finalizeCalls = 0;
+		const realFinalize = SessionManager.prototype.finalizeStagedCommit;
+		const finalizeSpy = vi.spyOn(SessionManager.prototype, "finalizeStagedCommit").mockImplementation(function (
+			this: SessionManager,
+		) {
+			finalizeCalls += 1;
+			return realFinalize.call(this);
+		});
+		const restoreReplacement = (): void => {
+			const adopted = replacement;
+			if (!adopted) return;
+			replacement = undefined;
+			parent.releaseArtifactManager(adopted);
+			adopted.getManagedStore()?.close();
+		};
+		const unsubscribe = harness.eventBus.on(TASK_SUBAGENT_LIFECYCLE_CHANNEL, data => {
+			const lifecycle = data as SubagentLifecyclePayload;
+			if (swapped || lifecycle.status !== "started" || lifecycle.description !== "phase proof started listener")
+				return;
+			swapped = true;
+			finalizedBeforeListener = finalizeCalls > 0;
+			replacement = new ArtifactManager(
+				new ManagedSessionDescendantStore(managedDirectoryRoot(harness.root), replacementDir),
+			);
+			parent.adoptArtifactManager(replacement);
+			queueMicrotask(restoreReplacement);
+		});
+		try {
+			setAgentDir(harness.root);
+			const jobId = await admit(harness, "phase-proof-started", [
+				{
+					id: "A-first",
+					description: "phase proof started listener",
+					assignment: `${marker}: complete the routed task.`,
+					tier: "fast",
+				},
+			]);
+			await harness.manager.getJob(jobId)?.promise;
+			expect(swapped).toBe(true);
+			expect(finalizedBeforeListener).toBe(true);
+			expect(recordFor(harness.manager, "A-first")?.status).toBe("completed");
+			expect(await countFilesContaining(originalArtifactsDir, marker)).toBeGreaterThan(0);
+		} finally {
+			unsubscribe();
+			restoreReplacement();
+			finalizeSpy.mockRestore();
+			setAgentDir(previousDir);
+			await harness.dispose();
+		}
+	}, 60_000);
+
+	it("phase proof: preserves finalized staged publication when live-handle registration fails", async () => {
+		const marker = "phase-proof-registration-failure-marker";
+		const harness = await createHarness(
+			async context => {
+				if (!contextContainsMarker(context, marker)) return stopReply("Parent notification received.");
+				return yieldCall("A-first");
+			},
+			"managed",
+			undefined,
+			{ autorouting: true },
+		);
+		const previousDir = getAgentDir();
+		const parent = harness.session.sessionManager;
+		const originalParentArtifacts = parent.getArtifactManager();
+		if (!originalParentArtifacts) throw new Error("Expected the original parent artifact manager");
+		const originalArtifactsDir = originalParentArtifacts.dir;
+		let finalized = false;
+		const realFinalize = SessionManager.prototype.finalizeStagedCommit;
+		const finalizeSpy = vi.spyOn(SessionManager.prototype, "finalizeStagedCommit").mockImplementation(function (
+			this: SessionManager,
+		) {
+			finalized = true;
+			return realFinalize.call(this);
+		});
+		const registerSpy = vi.spyOn(harness.manager, "registerLiveHandle").mockImplementation(() => {
+			throw new Error("phase proof live handle registration failed");
+		});
+		try {
+			setAgentDir(harness.root);
+			const jobId = await admit(harness, "phase-proof-registration", [
+				{
+					id: "A-first",
+					description: "phase proof registration failure",
+					assignment: `${marker}: complete the routed task.`,
+					tier: "fast",
+				},
+			]);
+			await harness.manager.getJob(jobId)?.promise;
+			expect(registerSpy).toHaveBeenCalled();
+			expect(finalized).toBe(true);
+			expect(recordFor(harness.manager, "A-first")?.status).toBe("failed");
+			expect(await countFilesContaining(originalArtifactsDir, marker)).toBeGreaterThan(0);
+		} finally {
+			registerSpy.mockRestore();
+			finalizeSpy.mockRestore();
 			setAgentDir(previousDir);
 			await harness.dispose();
 		}

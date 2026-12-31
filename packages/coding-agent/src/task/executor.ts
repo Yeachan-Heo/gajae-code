@@ -2865,11 +2865,13 @@ export async function runSubprocessOnce(options: ExecutorOptions): Promise<Singl
 						await openedSessionManager.refreshStagedCommitSnapshot();
 						checkAbort();
 						openedSessionManager.assertStagedCommitAuthority();
-						registerLiveHandle();
-						emitLifecycleStart();
 						openedSessionManager.finalizeStagedCommit();
 						// Visibility is irreversible after promotion authority and finalization, including when a lifecycle listener cancels synchronously.
 						preflightFenceCrossed = true;
+						// Both callbacks are synchronous external surfaces: registration invokes change listeners and start emission invokes lifecycle listeners.
+						// Publish only after finalization and the fence, so listener authority changes or registration failures cannot roll back a visible start.
+						registerLiveHandle();
+						emitLifecycleStart();
 						finishPublicationCleanup?.();
 						finishPublicationCleanup = undefined;
 					} catch (error) {
