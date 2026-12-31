@@ -451,6 +451,28 @@ fn directed_frame_kind(json: &str) -> String {
 	kind.to_owned()
 }
 
+fn valid_parent_capability_verify_result(frame: &serde_json::Value) -> bool {
+	let Some(object) = frame.as_object() else {
+		return false;
+	};
+	if !["id", "nonce", "epoch"]
+		.iter()
+		.all(|key| frame.get(key).is_some_and(serde_json::Value::is_string))
+	{
+		return false;
+	}
+	if object.contains_key("error") {
+		return frame.get("error").and_then(serde_json::Value::as_str)
+			== Some("unsupported_project_plugin_policy")
+			&& frame.get("ok").and_then(serde_json::Value::as_bool) == Some(false)
+			&& !object.contains_key("context")
+			&& only_keys(frame, &["type", "id", "ok", "nonce", "epoch", "error"]);
+	}
+	only_keys(frame, &["type", "id", "ok", "nonce", "epoch", "context"])
+		&& frame.get("ok").is_some_and(serde_json::Value::is_boolean)
+		&& frame.get("context").is_none_or(valid_inherited_context)
+}
+
 /// Validate the host-to-client directed envelope before it enters a connection
 /// writer. The host can only direct typed v3 envelopes; raw WebSocket text is
 /// deliberately not an escape hatch around transport policy.
@@ -470,16 +492,7 @@ fn validate_directed_frame(json: String) -> Option<(String, RequiredCapabilities
 		{
 			return None;
 		},
-		Some("parent_capability_verify_result")
-			if (!only_keys(&frame, &["type", "id", "ok", "nonce", "epoch", "context"])
-				|| !["id", "nonce", "epoch"]
-					.iter()
-					.all(|key| frame.get(key).is_some_and(serde_json::Value::is_string))
-				|| !frame.get("ok").is_some_and(serde_json::Value::is_boolean)
-				|| frame
-					.get("context")
-					.is_some_and(|context| !valid_inherited_context(context))) =>
-		{
+		Some("parent_capability_verify_result") if !valid_parent_capability_verify_result(&frame) => {
 			return None;
 		},
 		_ => {},
@@ -4807,6 +4820,31 @@ mod tests {
 		for frame in [response, event, replay] {
 			let json = frame.to_string();
 			assert_eq!(validate_directed_frame(json.clone()).unwrap().0, json);
+		}
+	}
+
+	#[test]
+	fn parent_capability_refusal_policy_error_is_directed() {
+		let refusal = serde_json::json!({
+			"type": "parent_capability_verify_result",
+			"id": "verify",
+			"ok": false,
+			"nonce": "",
+			"epoch": "",
+			"error": "unsupported_project_plugin_policy",
+		});
+		assert!(validate_directed_frame(refusal.to_string()).is_some());
+		for rejected in [
+			serde_json::json!({"type":"parent_capability_verify_result","id":"verify","ok":false,"nonce":"","epoch":"","error":"other"}),
+			serde_json::json!({"type":"parent_capability_verify_result","id":"verify","ok":false,"nonce":"","epoch":"","error":null}),
+			serde_json::json!({"type":"parent_capability_verify_result","id":"verify","ok":false,"nonce":"","epoch":"","error":7}),
+			serde_json::json!({"type":"parent_capability_verify_result","id":"verify","ok":true,"nonce":"","epoch":"","error":"unsupported_project_plugin_policy"}),
+			serde_json::json!({"type":"parent_capability_verify_result","id":"verify","nonce":"","epoch":"","error":"unsupported_project_plugin_policy"}),
+			serde_json::json!({"type":"parent_capability_verify_result","id":"verify","ok":false,"nonce":"","epoch":"","error":"unsupported_project_plugin_policy","context":context_install_fixture()["context"].clone()}),
+			serde_json::json!({"type":"parent_capability_verify_result","id":"verify","ok":false,"nonce":"","epoch":"","error":"unsupported_project_plugin_policy","context":null}),
+			serde_json::json!({"type":"parent_capability_verify_result","id":"verify","ok":false,"nonce":"","epoch":"","error":"unsupported_project_plugin_policy","extra":true}),
+		] {
+			assert!(validate_directed_frame(rejected.to_string()).is_none(), "accepted {rejected}");
 		}
 	}
 
