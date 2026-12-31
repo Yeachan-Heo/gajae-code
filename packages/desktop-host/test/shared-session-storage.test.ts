@@ -208,6 +208,7 @@ interface SharedCatalog {
 	pendingDeletes?: Array<{ id: string }>;
 	pendingBranches?: Array<{
 		projectId: string;
+		sourceId?: string;
 		scope: "desktop" | "managed";
 		file?: string;
 		sessionId: string;
@@ -1754,6 +1755,43 @@ test.each([
 	const copyRowId = await assertRecovered();
 	await h.restart();
 	expect(await assertRecovered()).toBe(copyRowId);
+});
+
+test("a failed managed inventory keeps an unpublished branch excluded until a complete listing retires it", async () => {
+	const h = await controlledFixture();
+	const sessionId = h.session.id;
+	await h.call("prompt", { sessionId, text: "first turn" });
+	const sourceId = h.sdk().sessionId;
+	const branchSessionId = crypto.randomUUID();
+	const unrelatedReleasedId = crypto.randomUUID();
+	const catalogPath = path.join(h.dataDir, "catalog.json");
+	await h.close();
+	const catalog = await readCatalog(h.dataDir);
+	const originalRow = catalog.sessions.find(row => row.id === sessionId);
+	if (!originalRow) throw new Error("Original conversation row missing");
+	catalog.pendingBranches = [{ projectId: h.project.id, scope: "managed", sourceId, sessionId: branchSessionId }];
+	catalog.released = [...(catalog.released ?? []), branchSessionId, unrelatedReleasedId];
+	await Bun.write(catalogPath, JSON.stringify(catalog));
+	{
+		using listing = vi.spyOn(sdk, "listManagedSessionCandidates").mockResolvedValue({
+			kind: "error",
+			code: "scan_failed",
+			message: "managed inventory unavailable",
+		});
+		await h.restart();
+		expect(listing).toHaveBeenCalled();
+	}
+	const held = await readCatalog(h.dataDir);
+	expect(held.pendingBranches).toEqual(catalog.pendingBranches);
+	expect(held.released).toContain(branchSessionId);
+	expect(held.released).toContain(unrelatedReleasedId);
+	expect(held.sessions.find(row => row.id === sessionId)).toEqual(originalRow);
+	await h.restart();
+	const retired = await readCatalog(h.dataDir);
+	expect(retired.pendingBranches).toBeUndefined();
+	expect(retired.released ?? []).not.toContain(branchSessionId);
+	expect(retired.released).toContain(unrelatedReleasedId);
+	expect(retired.sessions.find(row => row.id === sessionId)).toEqual(originalRow);
 });
 
 test("a fork made before released identities were recorded still hides its private ancestor", async () => {

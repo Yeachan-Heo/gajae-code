@@ -47,6 +47,7 @@ import {
 	isTranscriptBusy,
 	type JobObservationSnapshot,
 	listEmbeddedProjectSessions,
+	listManagedSessionCandidates,
 	operatorErrorMessage,
 	ProviderSetupControls,
 	probeSessionOwners,
@@ -7005,6 +7006,29 @@ export class DesktopHost {
 		else delete this.#catalog.pendingBranches;
 	}
 
+	/** The resume picker can return an empty list on scan failure. Confirm absence
+	 * independently before dropping a pre-publication exclusion. */
+	async #unpublishedBranchAbsent(branch: PendingBranch, project: SavedProject): Promise<boolean> {
+		if (branch.scope === "managed") {
+			const resolved = await resolveManagedSessionScope({ cwd: project.path, agentDir: this.agentDir });
+			if (resolved.kind !== "resolved") return false;
+			const listing = await listManagedSessionCandidates({ scope: resolved.scope });
+			return (
+				listing.kind === "complete" &&
+				listing.invalid.length === 0 &&
+				!listing.owned.some(candidate => candidate.sessionId === branch.sessionId)
+			);
+		}
+		const directory = path.join(this.dataDir, "sessions", project.id);
+		for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
+			if (!entry.name.endsWith(".jsonl")) continue;
+			if (!entry.isFile()) return false;
+			const header = await readEmbeddedSessionMetadata(path.join(directory, entry.name));
+			if (!header?.id || header.id === branch.sessionId) return false;
+		}
+		return true;
+	}
+
 	/** Recover visibility, never deletion authority, from an interrupted branch. */
 	async #recoverBranches(): Promise<void> {
 		for (const branch of this.#catalog.pendingBranches ?? []) {
@@ -7026,6 +7050,18 @@ export class DesktopHost {
 				});
 				const sessions = branch.scope === "managed" ? inventory.managed : inventory.local;
 				const matches = sessions.filter(item => item.id === branch.sessionId);
+				if (!branch.file && matches.length === 0 && (await this.#unpublishedBranchAbsent(branch, project))) {
+					const { pendingBranches, released } = this.#catalog;
+					this.#unrelease(branch.sessionId);
+					this.#finishBranch(branch);
+					try {
+						await this.#save();
+					} catch (error) {
+						Object.assign(this.#catalog, { pendingBranches, released });
+						throw error;
+					}
+					continue;
+				}
 				const copy = matches[0];
 				if (matches.length !== 1 || !copy || pathIdentityKey(copy.cwd) !== pathIdentityKey(project.path)) continue;
 				const copyPath = path.resolve(copy.path);
