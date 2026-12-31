@@ -2369,7 +2369,8 @@ export function prepareSpawnChildHostLaunch(
 		argv: [cmd.file, ...cmd.args],
 		inheritedEnv,
 		env: {
-			// Forward only restrictions from the filtered broker environment, never ambient opt-ins.
+			// Apply the parent's plugin restriction before child discovery, without changing
+			// a shared broker's environment or relaxing its own restrictions.
 			...(input.inheritedContext
 				? {
 						GJC_NOTIFY: "off",
@@ -2377,6 +2378,9 @@ export function prepareSpawnChildHostLaunch(
 						...(hasRestriction(inherited, "GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN")
 							? { GJC_DESKTOP_REQUIRE_PROJECT_MCP_OPT_IN: "1" }
 							: {}),
+						// Broker recovery strips GJC_SESSION_*; do not turn a parent's policy into
+						// an operator default for every other session the replacement broker starts.
+						...(input.inheritedContext.disableProjectPlugins ? { GJC_SESSION_DISABLE_PROJECT_PLUGINS: "1" } : {}),
 						...(hasRestriction(inherited, "GJC_DISABLE_PROJECT_PLUGINS")
 							? { GJC_DISABLE_PROJECT_PLUGINS: "1" }
 							: {}),
