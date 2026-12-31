@@ -205,6 +205,9 @@ describe("desktop catalog instance guard", () => {
 		expect(await second.frames.next()).toEqual({ type: "fatal", error: CATALOG_INSTANCE_BUSY_MESSAGE });
 		expect(await second.child.exited).toBe(1);
 		expect(await second.frames.remaining()).toEqual([]);
+		const independent = spawnHost(home, path.join(root, "independent"));
+		expect(await independent.request("bootstrap")).toMatchObject({ type: "response", ok: true });
+		await independent.shutdown();
 		await first.shutdown();
 		const next = spawnHost(home, dataDir);
 		expect(await next.request("bootstrap")).toMatchObject({ type: "response", ok: true });
