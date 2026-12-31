@@ -33,6 +33,7 @@ import {
 	runSubprocess,
 } from "../src/task/executor";
 import type { AgentDefinition, TaskParams } from "../src/task/types";
+import { makeAssistantMessage } from "./session-manager/helpers";
 import "../src/tools/review";
 import { EventBus } from "../src/utils/event-bus";
 
@@ -77,12 +78,38 @@ function stopReply(text: string): MockResponse {
 	return { content: [text], stopReason: "stop" };
 }
 
+async function waitForFile(filePath: string, timeoutMs = 15_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		try {
+			await fs.stat(filePath);
+			return;
+		} catch {
+			await Bun.sleep(10);
+		}
+	}
+	throw new Error(`Timed out waiting for ${filePath}`);
+}
+
 async function countFilesContaining(dir: string, needle: string): Promise<number> {
 	let count = 0;
 	for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
 		const entryPath = path.join(dir, entry.name);
 		if (entry.isDirectory()) count += await countFilesContaining(entryPath, needle);
 		else if (entry.isFile()) {
+			const contents = await fs.readFile(entryPath).catch(() => undefined);
+			if (contents?.includes(needle)) count += 1;
+		}
+	}
+	return count;
+}
+
+async function countArtifactFilesContaining(dir: string, needle: string): Promise<number> {
+	let count = 0;
+	for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+		const entryPath = path.join(dir, entry.name);
+		if (entry.isDirectory()) count += await countArtifactFilesContaining(entryPath, needle);
+		else if (entry.isFile() && !entry.name.endsWith(".jsonl")) {
 			const contents = await fs.readFile(entryPath).catch(() => undefined);
 			if (contents?.includes(needle)) count += 1;
 		}
@@ -1735,6 +1762,204 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			await harness.dispose();
 		}
 	}, 60_000);
+
+	it("holds a managed child's actual Bash spill at the parent move lease boundary and publishes it to the destination", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-sdk-task-move-spill-lease-boundary-"));
+		const readyPath = path.join(root, "spill-ready");
+		const goPath = path.join(root, "spill-go");
+		const donePath = path.join(root, "spill-done");
+		const assignmentToken = "spill-lease-boundary-assignment";
+		const spillMarker = "managed-child-spill-lease-boundary";
+		const command = `printf ready > '${readyPath}'; while [ ! -f '${goPath}' ]; do sleep 0.02; done; part1='managed-child-spill'; part2='-lease-boundary'; line="$part1$part2"; i=0; while [ "$i" -lt 240 ]; do printf '%s\\n' "$line"; i=$((i + 1)); done; printf done > '${donePath}'`;
+		let childTurns = 0;
+		const harness = await createHarness(async context => {
+			const latestUser = context.messages.toReversed().find(message => message.role === "user");
+			const text = latestUser
+				? typeof latestUser.content === "string"
+					? latestUser.content
+					: latestUser.content
+							.filter(block => block.type === "text")
+							.map(block => block.text)
+							.join("\n")
+				: "";
+			if (!text.includes(assignmentToken)) return stopReply("Parent notification received.");
+			childTurns += 1;
+			if (childTurns === 1) {
+				return {
+					content: [
+						{
+							type: "toolCall",
+							id: "spill-lease-boundary-bash",
+							name: "bash",
+							arguments: { command, timeout: 20 },
+						},
+					],
+					stopReason: "toolUse",
+				};
+			}
+			return yieldCall("A-first");
+		});
+		const previousDir = getAgentDir();
+		const previousRewriteFence = SessionManagerTestHooks.beforeRewriteFence;
+		const parent = harness.session.sessionManager;
+		const file = parent.getSessionFile();
+		if (!file) throw new Error("Expected a managed transcript file");
+		const rewriteEntered = Promise.withResolvers<void>();
+		const releaseRewrite = Promise.withResolvers<void>();
+		let paused = false;
+		try {
+			setAgentDir(harness.root);
+			const jobId = await admit(harness, "managed-child-spill-lease-boundary", [
+				{
+					id: "A-first",
+					description: "managed child Bash spill lease boundary",
+					assignment: `${assignmentToken}: run the gated Bash command and emit its spill output.`,
+				},
+			]);
+			const job = harness.manager.getJob(jobId);
+			if (!job) throw new Error("Expected the admitted managed Task job");
+			let jobSettled = false;
+			const observedJob = job.promise.then(
+				() => {
+					jobSettled = true;
+				},
+				() => {
+					jobSettled = true;
+				},
+			);
+			await waitForFile(readyPath);
+			SessionManagerTestHooks.beforeRewriteFence = async () => {
+				if (paused || !parent.hasPendingCwdMove()) return;
+				paused = true;
+				rewriteEntered.resolve();
+				await releaseRewrite.promise;
+			};
+			const moving = parent.moveTo(harness.cwdB);
+			await rewriteEntered.promise;
+			expect(parent.hasPendingCwdMove()).toBe(true);
+			await Bun.write(goPath, "go");
+			await waitForFile(donePath);
+			await Bun.sleep(25);
+			expect(jobSettled).toBe(false);
+			expect(await countFilesContaining(harness.root, spillMarker)).toBe(0);
+			releaseRewrite.resolve();
+			await expect(moving).resolves.toBeUndefined();
+			await observedJob;
+			expect(jobSettled).toBe(true);
+			expect(parent.getCwd()).toBe(harness.cwdB);
+			expect(parent.getSessionFile()).not.toBe(file);
+			expect(recordFor(harness.manager, "A-first")?.status).toBe("completed");
+			const artifacts = parent.getArtifactManager();
+			if (!artifacts) throw new Error("Expected the destination managed artifact manager");
+			expect(artifacts.getManagedStore()).toBeDefined();
+			expect(await countArtifactFilesContaining(artifacts.dir, spillMarker)).toBeGreaterThan(0);
+		} finally {
+			releaseRewrite.resolve();
+			await Bun.write(goPath, "go").catch(() => undefined);
+			SessionManagerTestHooks.beforeRewriteFence = previousRewriteFence;
+			setAgentDir(previousDir);
+			await harness.dispose();
+			await fs.rm(root, { recursive: true, force: true }).catch(() => undefined);
+		}
+	}, 60_000);
+
+	it("preserves a managed child's release handle and independent replacement across the parent move lease boundary", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-sdk-task-move-lease-boundary-"));
+		const cwdA = path.join(root, "workspace-a");
+		const cwdB = path.join(root, "workspace-b");
+		const cwdC = path.join(root, "workspace-c");
+		const cwdD = path.join(root, "workspace-d");
+		await Promise.all([cwdA, cwdB, cwdC, cwdD].map(dir => fs.mkdir(dir, { recursive: true })));
+		const parent = SessionManager.create(cwdA, SessionManager.managedDestination(cwdA, root));
+		let firstChild: SessionManager | undefined;
+		let releasedChild: SessionManager | undefined;
+		try {
+			await parent.ensureOnDisk();
+			const admittedOwner = parent.getSessionId();
+			const admittedFile = parent.getSessionFile();
+			if (!admittedFile) throw new Error("Expected a managed parent transcript");
+			const originalArtifacts = parent.getArtifactManager();
+			if (!originalArtifacts) throw new Error("Expected managed parent artifacts");
+			await originalArtifacts.save("parent allocation", "fixture");
+			const openChild = async (taskId: string, adopt: ArtifactManager) => {
+				let retainedArtifacts = parent.getArtifactManager();
+				if (!retainedArtifacts) throw new Error("Expected current parent artifacts");
+				const persistence = createManagedTaskPersistence(retainedArtifacts, taskId, () => {
+					const currentFile = parent.getSessionFile();
+					if (
+						parent.getSessionId() === admittedOwner &&
+						currentFile &&
+						path.basename(currentFile) === path.basename(admittedFile)
+					) {
+						const current = parent.getArtifactManager();
+						if (!current) throw new Error("Expected the original owner's managed storage");
+						retainedArtifacts = current;
+					}
+					return retainedArtifacts!;
+				});
+				const child = await persistence.openSession(cwdA);
+				child.adoptArtifactManager(adopt);
+				return child;
+			};
+			const flushChild = async (child: SessionManager, content: string, timestamp: number) => {
+				child.appendMessage({ role: "user", content, timestamp });
+				child.appendMessage(makeAssistantMessage());
+				await child.flush();
+			};
+			firstChild = await openChild("0-lease-child", originalArtifacts);
+			await flushChild(firstChild, "original lease boundary child", 1);
+			const originalChildFile = firstChild.getSessionFile();
+			if (!originalChildFile) throw new Error("Expected a managed child transcript");
+			await parent.moveTo(cwdB);
+			await flushChild(firstChild, "continued after parent relocation", 2);
+			const parentAfterFirstMove = parent.getArtifactManager();
+			if (!parentAfterFirstMove) throw new Error("Expected relocated parent artifacts");
+			expect(parentAfterFirstMove).not.toBe(originalArtifacts);
+			expect(firstChild.getSessionFile()).not.toBe(originalChildFile);
+			expect(firstChild.getArtifactManager()).toBe(parentAfterFirstMove);
+			// The host still releases with the original adopted handle even after the
+			// parent rebound the shared store, and the child's save does not follow it.
+			firstChild.releaseArtifactManager(originalArtifacts);
+			expect(firstChild.isArtifactManagerAuthorized(parentAfterFirstMove)).toBe(false);
+			const ownedAfterRelease = firstChild.getArtifactManager();
+			if (!ownedAfterRelease) throw new Error("Expected child-owned artifacts after release");
+			expect(ownedAfterRelease).not.toBe(parentAfterFirstMove);
+			expect(firstChild.isArtifactManagerAuthorized(ownedAfterRelease)).toBe(true);
+			const replacementDir = path.join(root, "child-replacement-store");
+			await fs.mkdir(replacementDir, { recursive: true });
+			const replacement = new ArtifactManager(replacementDir);
+			firstChild.adoptArtifactManager(replacement);
+			await parent.moveTo(cwdC);
+			await flushChild(firstChild, "continued with independent replacement", 3);
+			expect(firstChild.getArtifactManager()).toBe(replacement);
+			expect(firstChild.isArtifactManagerAuthorized(replacement)).toBe(true);
+			expect(firstChild.getArtifactManager()).not.toBe(parent.getArtifactManager());
+			firstChild.releaseArtifactManager(replacement);
+			expect(firstChild.isArtifactManagerAuthorized(replacement)).toBe(false);
+			// A child that released before the move must not be re-adopted by the parent
+			// relocation refresh.
+			const currentParentArtifacts = parent.getArtifactManager();
+			if (!currentParentArtifacts) throw new Error("Expected moved parent artifacts");
+			releasedChild = await openChild("1-released-child", currentParentArtifacts);
+			await flushChild(releasedChild, "released before parent relocation", 4);
+			releasedChild.releaseArtifactManager(currentParentArtifacts);
+			expect(releasedChild.isArtifactManagerAuthorized(currentParentArtifacts)).toBe(false);
+			await parent.moveTo(cwdD);
+			await flushChild(releasedChild, "continued after released relocation", 5);
+			const finalParentArtifacts = parent.getArtifactManager();
+			if (!finalParentArtifacts) throw new Error("Expected final parent artifacts");
+			expect(releasedChild.isArtifactManagerAuthorized(finalParentArtifacts)).toBe(false);
+			const releasedOwn = releasedChild.getArtifactManager();
+			if (!releasedOwn) throw new Error("Expected child-owned artifacts after released relocation");
+			expect(releasedOwn).not.toBe(finalParentArtifacts);
+			expect(releasedChild.isArtifactManagerAuthorized(releasedOwn)).toBe(true);
+		} finally {
+			if (releasedChild) await releasedChild.close().catch(() => undefined);
+			if (firstChild) await firstChild.close().catch(() => undefined);
+			await parent.close().catch(() => undefined);
+			await fs.rm(root, { recursive: true, force: true }).catch(() => undefined);
+		}
+	}, 30_000);
 
 	it("serializes managed Task publication behind the move rewrite fence and publishes into the destination store", async () => {
 		const publishReached = Promise.withResolvers<void>();

@@ -10096,6 +10096,58 @@ interface AdoptedArtifactMoveLease {
 	readonly releaseHandle: ArtifactManager | null;
 }
 
+interface SharedArtifactPublicationLeaseState {
+	active: number;
+	idle?: Promise<void>;
+	release?: () => void;
+}
+
+const sharedArtifactPublicationLeases = new WeakMap<ArtifactManager, SharedArtifactPublicationLeaseState>();
+const artifactManagerOwnerSessions = new WeakMap<ArtifactManager, Set<SessionManager>>();
+
+function registerArtifactManagerOwner(manager: ArtifactManager, session: SessionManager): void {
+	let owners = artifactManagerOwnerSessions.get(manager);
+	if (!owners) {
+		owners = new Set();
+		artifactManagerOwnerSessions.set(manager, owners);
+	}
+	owners.add(session);
+}
+
+function acquireSharedArtifactPublicationLease(manager: ArtifactManager): () => void {
+	let state = sharedArtifactPublicationLeases.get(manager);
+	if (!state) {
+		state = { active: 0 };
+		sharedArtifactPublicationLeases.set(manager, state);
+	}
+	const lease = state;
+	lease.active += 1;
+	let released = false;
+	return () => {
+		if (released) return;
+		released = true;
+		lease.active -= 1;
+		if (lease.active === 0) {
+			const release = lease.release;
+			lease.idle = undefined;
+			lease.release = undefined;
+			release?.();
+		}
+	};
+}
+
+async function awaitSharedArtifactPublicationsIdle(manager: ArtifactManager): Promise<void> {
+	for (;;) {
+		const state = sharedArtifactPublicationLeases.get(manager);
+		if (!state || state.active === 0) return;
+		const lease = state;
+		lease.idle ??= new Promise(resolve => {
+			lease.release = resolve;
+		});
+		await lease.idle;
+	}
+}
+
 export class SessionManager {
 	readonly #stateSnapshots = new WeakMap<
 		SessionManagerStateSnapshot,
@@ -15276,6 +15328,32 @@ export class SessionManager {
 			}
 			await this.#artifactPublicationsIdle;
 		}
+		const sharedManager = this.#currentSharedArtifactPublicationManager();
+		if (sharedManager) await awaitSharedArtifactPublicationsIdle(sharedManager);
+	}
+
+	#currentSharedArtifactPublicationManager(): ArtifactManager | null {
+		return this.#adoptedArtifactManager ?? this.#artifactManager ?? this.#ephemeralArtifactManager;
+	}
+
+	#registerArtifactManagerOwner(manager: ArtifactManager | null): void {
+		if (!manager) return;
+		// A nested managed child follows its parent manager; the parent coordinates
+		// publication moves for the shared manager it already owns.
+		if (this.#managedTranscriptRelocationResolver && manager === this.#managedTranscriptRelocationParentArtifacts)
+			return;
+		registerArtifactManagerOwner(manager, this);
+	}
+
+	#pendingManagedRelocationOwner(manager: ArtifactManager | undefined): SessionManager | undefined {
+		if (!manager) return undefined;
+		const owners = artifactManagerOwnerSessions.get(manager);
+		if (!owners) return undefined;
+		for (const owner of owners) {
+			if (owner === this) continue;
+			if (owner.#moveRecoveryRequired || owner.#artifactPublicationBarrier) return owner;
+		}
+		return undefined;
 	}
 
 	async #awaitMovePublicationSettlement(): Promise<void> {
@@ -15289,17 +15367,42 @@ export class SessionManager {
 		}
 	}
 
-	async #enterArtifactPublication(): Promise<void> {
-		if (this.#moveRecoveryRequired) throw new Error("session_move_recovery_required");
+	async #enterArtifactPublication(): Promise<() => void> {
 		for (;;) {
+			if (this.#moveRecoveryRequired) throw new Error("session_move_recovery_required");
 			const barrier = this.#artifactPublicationBarrier;
-			if (!barrier) {
-				this.#activeArtifactPublications += 1;
-				return;
+			if (barrier) {
+				await barrier.promise;
+				if (barrier.outcome === "recovery" || this.#moveRecoveryRequired)
+					throw new Error("session_move_recovery_required");
+				continue;
 			}
-			await barrier.promise;
-			if (barrier.outcome === "recovery" || this.#moveRecoveryRequired)
-				throw new Error("session_move_recovery_required");
+			const resolver = this.#managedTranscriptRelocationResolver;
+			if (resolver) {
+				// Check the last verified parent manager before invoking the resolver so
+				// a child publication never probes a parent mid-relocation.
+				const knownOwner = this.#pendingManagedRelocationOwner(this.#managedTranscriptRelocationParentArtifacts);
+				if (knownOwner) {
+					await knownOwner.#awaitMovePublicationSettlement();
+					continue;
+				}
+				const target = resolver();
+				const targetOwner = this.#pendingManagedRelocationOwner(target);
+				if (targetOwner) {
+					await targetOwner.#awaitMovePublicationSettlement();
+					continue;
+				}
+				const leaveShared = acquireSharedArtifactPublicationLease(target);
+				this.#activeArtifactPublications += 1;
+				return () => {
+					leaveShared();
+					this.#leaveArtifactPublication();
+				};
+			}
+			this.#activeArtifactPublications += 1;
+			return () => {
+				this.#leaveArtifactPublication();
+			};
 		}
 	}
 
@@ -17130,8 +17233,12 @@ export class SessionManager {
 
 		const parentArtifacts = resolver();
 		const nextDirectory = path.resolve(parentArtifacts.dir);
-		const parentArtifactsChanged = this.#managedTranscriptRelocationParentArtifacts !== parentArtifacts;
-		if (nextDirectory === path.resolve(this.destination.directory) && !parentArtifactsChanged) return;
+		const previousParentArtifacts = this.#managedTranscriptRelocationParentArtifacts;
+		const parentArtifactsChanged = previousParentArtifacts !== parentArtifacts;
+		const previousDirectory = path.resolve(this.destination.directory);
+		if (nextDirectory === previousDirectory && !parentArtifactsChanged) return;
+		const followsParentArtifacts = this.#adoptedArtifactManager === previousParentArtifacts;
+		const physicallyRelocated = nextDirectory !== previousDirectory;
 		this.#assertTranscriptPublicationWritable();
 		parentArtifacts.assertManagedBinding();
 		const parentStore = parentArtifacts.getManagedStore();
@@ -17213,13 +17320,15 @@ export class SessionManager {
 				mtimeNs: destinationTranscript.identity.mtimeNs,
 				ctimeNs: destinationTranscript.identity.ctimeNs,
 			};
-			// Verified parent relocation preserves the same logical artifact owner.
-			this.#adoptedArtifactManager = parentArtifacts;
-			this.#adoptedArtifactManagerOrigin = null;
+			// Verified parent relocation preserves the same logical artifact owner. Keep
+			// sharing only when this child previously shared the parent's manager, and
+			// preserve the host's original release handle across the rebound manager.
+			if (followsParentArtifacts) this.#adoptedArtifactManager = parentArtifacts;
 			this.#managedTranscriptRelocationParentArtifacts = parentArtifacts;
 			this.#artifactManager = null;
 			this.#artifactManagerSessionFile = null;
 			this.#ownedManagedAuthority = undefined;
+			if (physicallyRelocated || (parentArtifactsChanged && followsParentArtifacts)) this.#movePublicationEpoch += 1;
 			adopted = true;
 
 			// These stores were created by this manager. Their close methods release
@@ -23907,6 +24016,7 @@ export class SessionManager {
 		this.#adoptedArtifactManager = manager;
 		this.#adoptedArtifactManagerOrigin = manager;
 		this.#artifactOwnerToken = Symbol("session-artifact-owner");
+		this.#registerArtifactManagerOwner(manager);
 	}
 
 	#assertArtifactAdoptionMoveAllowed(): void {
@@ -23938,6 +24048,7 @@ export class SessionManager {
 		this.#adoptedArtifactManager = manager;
 		this.#adoptedArtifactManagerOrigin = releaseHandle;
 		this.#artifactOwnerToken = Symbol("session-artifact-owner");
+		this.#registerArtifactManagerOwner(manager);
 	}
 
 	/** @internal Logical artifact authority survives relocation, not adoption or release. */
@@ -24143,6 +24254,7 @@ export class SessionManager {
 			nextManager = new ArtifactManager(newAdoptedDir);
 		}
 		this.#adoptedArtifactManager = nextManager;
+		this.#registerArtifactManagerOwner(nextManager);
 		relocation.nextManager = nextManager;
 	}
 
@@ -24172,6 +24284,7 @@ export class SessionManager {
 			this.#artifactManagerSessionFile = null;
 		}
 		this.#adoptedArtifactManager = restored;
+		this.#registerArtifactManagerOwner(restored);
 		if (installed) nextManager?.getManagedStore()?.close();
 	}
 	/** Prove manager authority by exact object identity, never by pathname shape. */
@@ -24268,7 +24381,9 @@ export class SessionManager {
 			this.#stagedTranscriptAdoption
 		)
 			return null;
-		return this.#getOrCreateArtifactManager() ?? this.#ephemeralArtifactManager;
+		const manager = this.#getOrCreateArtifactManager() ?? this.#ephemeralArtifactManager;
+		this.#registerArtifactManagerOwner(manager);
+		return manager;
 	}
 
 	/** Linearizably establish this session's persistent or ephemeral artifact manager. */
@@ -24280,6 +24395,7 @@ export class SessionManager {
 		const sessionId = this.#sessionId;
 		const sessionFile = this.#sessionFile;
 		const manager = this.#getOrCreateArtifactManager() ?? (await this.#ensureEphemeralArtifactManager());
+		this.#registerArtifactManagerOwner(manager);
 		if (manager) this.#assertArtifactContinuation(token, sessionId, sessionFile, manager);
 		return manager;
 	}
@@ -24291,7 +24407,10 @@ export class SessionManager {
 	#getOrCreateArtifactManager(): ArtifactManager | null {
 		this.#assertArtifactOpen();
 		this.#syncArtifactLifecycle();
-		if (this.#adoptedArtifactManager) return this.#adoptedArtifactManager;
+		if (this.#adoptedArtifactManager) {
+			this.#registerArtifactManagerOwner(this.#adoptedArtifactManager);
+			return this.#adoptedArtifactManager;
+		}
 		const sessionFile = this.#sessionFile;
 		if (!sessionFile) {
 			this.#artifactManager = null;
@@ -24300,6 +24419,7 @@ export class SessionManager {
 		}
 
 		if (this.#artifactManager && this.#artifactManagerSessionFile === sessionFile) {
+			this.#registerArtifactManagerOwner(this.#artifactManager);
 			return this.#artifactManager;
 		}
 
@@ -24311,6 +24431,7 @@ export class SessionManager {
 		const manager = new ArtifactManager(artifactStorage);
 		this.#artifactManager = manager;
 		this.#artifactManagerSessionFile = sessionFile;
+		this.#registerArtifactManagerOwner(manager);
 		return manager;
 	}
 
@@ -24325,7 +24446,7 @@ export class SessionManager {
 	async allocateArtifactPath(toolType: string): Promise<{ id?: string; path?: string }> {
 		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
 		const publicationOwner = this.#captureArtifactPublicationOwner();
-		await this.#enterArtifactPublication();
+		const leavePublication = await this.#enterArtifactPublication();
 		try {
 			this.#assertArtifactPublicationOwner(publicationOwner);
 			const manager = this.#getOrCreateArtifactManager();
@@ -24339,7 +24460,7 @@ export class SessionManager {
 			this.#assertArtifactContinuation(token, sessionId, sessionFile, manager);
 			return allocation;
 		} finally {
-			this.#leaveArtifactPublication();
+			leavePublication();
 		}
 	}
 
@@ -24352,12 +24473,12 @@ export class SessionManager {
 	async saveArtifact(content: string, toolType: string): Promise<string | undefined> {
 		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
 		const publicationOwner = this.#captureArtifactPublicationOwner();
-		await this.#enterArtifactPublication();
+		const leavePublication = await this.#enterArtifactPublication();
 		try {
 			this.#assertArtifactPublicationOwner(publicationOwner);
 			return await this.#saveArtifactAdmitted(content, toolType);
 		} finally {
-			this.#leaveArtifactPublication();
+			leavePublication();
 		}
 	}
 
@@ -24395,6 +24516,10 @@ export class SessionManager {
 
 	#assertArtifactPublicationOwner(captured: SessionArtifactPublicationOwner, manager?: ArtifactManager | null): void {
 		this.#assertArtifactOpen();
+		// Publication entered only after an in-flight parent relocation settled; refresh
+		// here makes a verified physical relocation advance this child's move epoch so a
+		// capture from before the parent move continues into the settled destination.
+		this.#refreshManagedTranscriptRelocation();
 		if (
 			captured.moveEpoch !== this.#movePublicationEpoch &&
 			captured.sessionId === this.#sessionId &&
@@ -24416,30 +24541,35 @@ export class SessionManager {
 	captureArtifactPublication(): SessionArtifactPublication {
 		if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
 		this.#assertArtifactOpen();
+		const pendingParentOwner = this.#managedTranscriptRelocationResolver
+			? this.#pendingManagedRelocationOwner(this.#managedTranscriptRelocationParentArtifacts)
+			: undefined;
+		if (this.#managedTranscriptRelocationResolver && !this.#artifactPublicationBarrier && !pendingParentOwner)
+			this.#refreshManagedTranscriptRelocation();
 		const owner = this.#captureArtifactPublicationOwner();
 		const manager = this.#getOrCreateArtifactManager() ?? this.#ephemeralArtifactManager;
-		if (manager && !this.#artifactPublicationBarrier)
+		if (manager && !this.#artifactPublicationBarrier && !pendingParentOwner)
 			this.#assertArtifactContinuation(owner.lifecycle, owner.sessionId, owner.sessionFile, manager);
 
 		const publication: SessionArtifactPublication = async (content, toolType) => {
 			if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
-			await this.#enterArtifactPublication();
+			const leavePublication = await this.#enterArtifactPublication();
 			try {
 				this.#assertArtifactPublicationOwner(owner, manager);
 				return await this.#saveArtifactAdmitted(content, toolType);
 			} finally {
-				this.#leaveArtifactPublication();
+				leavePublication();
 			}
 		};
 		publication.awaitMoveSettlement = () => this.#awaitMovePublicationSettlement();
 		publication.withPublication = async <T>(operation: () => Promise<T>): Promise<T> => {
 			if (this.#readOnlySnapshot) throw new Error("read_only_snapshot");
-			await this.#enterArtifactPublication();
+			const leavePublication = await this.#enterArtifactPublication();
 			try {
 				this.#assertArtifactPublicationOwner(owner, manager);
 				return await operation();
 			} finally {
-				this.#leaveArtifactPublication();
+				leavePublication();
 			}
 		};
 		return publication;
