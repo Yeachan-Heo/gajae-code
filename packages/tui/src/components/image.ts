@@ -4,8 +4,11 @@ import {
 	ImageProtocol,
 	imageFallback,
 	isCursorNeutralImagePermittedInFallback,
+	isKittyImageTransmitted,
 	isTerminalGraphicsFallbackActive,
+	type KittyImageSource,
 	kittyImageId,
+	registerKittyImageSource,
 	renderImage,
 	TERMINAL,
 } from "../terminal-capabilities";
@@ -31,9 +34,11 @@ export interface ImageOptions {
 	maxHeightCells?: number;
 	filename?: string;
 	refetch?: () => string;
+	/** Current size caps. Read again after each invalidation, so a cached Image follows a terminal resize. */
+	resolveLimits?: () => Pick<ImageOptions, "maxWidthCells" | "maxHeightCells">;
 }
 
-export class Image implements Component {
+export class Image implements Component, KittyImageSource {
 	#base64Data?: string;
 	#mimeType: string;
 	#dimensions: ImageDimensions;
@@ -44,6 +49,7 @@ export class Image implements Component {
 	#cachedWidth?: number;
 	#cachedFallbackActive?: boolean;
 	#cachedProtocol?: ImageProtocol | null;
+	#cachedKittyImageId?: number;
 	// Computed lazily so non-kitty terminals never pay the hash cost.
 	#kittyImageId?: number;
 	readonly #kittyPlacementId = allocatePlacementId();
@@ -67,10 +73,16 @@ export class Image implements Component {
 		this.#cachedWidth = undefined;
 		this.#cachedFallbackActive = undefined;
 		this.#cachedProtocol = undefined;
+		this.#cachedKittyImageId = undefined;
 	}
 
 	get retainedBase64DataForTest(): string | undefined {
 		return this.#base64Data;
+	}
+
+	/** Image data for a retransmit after a terminal clear; a refetched copy is not kept. */
+	kittyImageData(): string | undefined {
+		return this.#base64Data ?? this.#options.refetch?.();
 	}
 
 	#fallbackLines(): string[] {
@@ -93,19 +105,27 @@ export class Image implements Component {
 			isTerminalGraphicsFallbackActive() &&
 			!(TERMINAL.imageProtocol === ImageProtocol.Kitty && isCursorNeutralImagePermittedInFallback());
 		const protocol = TERMINAL.imageProtocol;
+		const kittyDataMissing =
+			protocol === ImageProtocol.Kitty &&
+			!graphicsSuppressed &&
+			this.#cachedKittyImageId !== undefined &&
+			!isKittyImageTransmitted(this.#cachedKittyImageId);
 		if (
 			this.#cachedLines &&
 			this.#cachedWidth === width &&
 			this.#cachedFallbackActive === graphicsSuppressed &&
-			this.#cachedProtocol === protocol
+			this.#cachedProtocol === protocol &&
+			!kittyDataMissing
 		) {
 			return this.#cachedLines;
 		}
 
-		const cap = this.#options.maxWidthCells;
+		const limits = this.#options.resolveLimits?.() ?? this.#options;
+		const cap = limits.maxWidthCells;
 		const maxWidth = cap != null && cap > 0 ? Math.min(width - 2, cap) : width - 2;
 
 		let lines: string[];
+		let cachedKittyImageId: number | undefined;
 
 		if (protocol && !graphicsSuppressed) {
 			const base64Data = this.#getBase64Data();
@@ -117,7 +137,7 @@ export class Image implements Component {
 				}
 				const result = renderImage(base64Data, this.#dimensions, {
 					maxWidthCells: maxWidth,
-					maxHeightCells: this.#options.maxHeightCells,
+					maxHeightCells: limits.maxHeightCells,
 					imageId: this.#kittyImageId,
 					placementId: this.#kittyPlacementId,
 				});
@@ -125,6 +145,8 @@ export class Image implements Component {
 				if (result) {
 					// Return `rows` lines so the TUI accounts for the image height.
 					if (result.cursorNeutral) {
+						registerKittyImageSource(this.#kittyPlacementId, this);
+						cachedKittyImageId = this.#kittyImageId;
 						// Kitty a=p,C=1 placements neither move the cursor nor carry
 						// pixel data, so the escape lives on the FIRST row — the image
 						// anchors to that cell and no cursor-up trick is needed (the
@@ -158,6 +180,7 @@ export class Image implements Component {
 		this.#cachedWidth = width;
 		this.#cachedFallbackActive = graphicsSuppressed;
 		this.#cachedProtocol = protocol;
+		this.#cachedKittyImageId = cachedKittyImageId;
 
 		return lines;
 	}
