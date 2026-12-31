@@ -5118,7 +5118,9 @@ export function recoverStagedTranscriptRetirements(profile: string, parent: stri
 	} catch (error) {
 		// A conflicting profile entry is not an intent and must not block a
 		// retained session. Actual withdrawal still requires a secure journal.
-		logger.warn("Cannot inspect staged transcript retirements", { code: (error as NodeJS.ErrnoException).code });
+		logger.warn("Cannot inspect staged transcript retirements", {
+			code: (error as NodeJS.ErrnoException).code ?? "unsafe_transcript_journal",
+		});
 		return;
 	}
 	if (!journal) return;

@@ -29088,7 +29088,11 @@ export class SessionManager {
 			if (!expected) throw new Error("staged_session_publish_missing");
 			this.#assertDiscardTranscriptAllowed(expected.bytes);
 			if (staged.managedParentStore)
-				staged.managedParentStore.removeExpected(path.basename(staged.finalSessionFile), expected, "staged-transcript");
+				staged.managedParentStore.removeExpected(
+					path.basename(staged.finalSessionFile),
+					expected,
+					"staged-transcript",
+				);
 			else
 				removePublishedFileExpected(
 					staged.finalSessionFile,
