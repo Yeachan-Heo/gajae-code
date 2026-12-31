@@ -54,6 +54,7 @@ import {
 	type TelegramDaemonControlDeps,
 	TelegramDaemonController,
 } from "./telegram-daemon-control";
+import { listUnretiredTelegramOwners } from "./telegram-daemon-owner-registry";
 import { type TelegramSetupPreflight, withTelegramSetupLease } from "./telegram-setup";
 
 export {
@@ -2260,6 +2261,10 @@ export async function acquireDaemonOwnership(input: {
 	const transition = await acquireTransitionLock({ fs: fsImpl, path: paths.steal, pidAlive, pidIncarnation });
 	if (!transition) return { acquired: false, attached: false, provisional: true };
 	try {
+		// Recheck under the transition lock: a retirement may persist its intent
+		// after the pre-lock check while this start is waiting to publish.
+		if (await isDaemonStartupFenced(input.settings.getAgentDir()))
+			return { acquired: false, attached: false, blocked: true };
 		const recheckedSnapshot = await readOwnerFreshnessSnapshot({ settings: input.settings, fs: fsImpl });
 		const rechecked = recheckedSnapshot.state;
 		const recheckedLock = await readOwnershipLock(fsImpl, paths.lock);
@@ -2410,6 +2415,8 @@ export async function renewDaemonHeartbeat(input: {
 	sleep?: (ms: number) => Promise<void>;
 	stealRetries?: number;
 	stealRetryDelayMs?: number;
+	/** Internal grant captured from the full-recovery restart before the daemon clears the env. */
+	recoveryRestartAuthorized?: boolean;
 }): Promise<boolean> {
 	const fsImpl = input.fs ?? nodeFs;
 	const paths = daemonPaths(input.settings.getAgentDir());
@@ -2427,6 +2434,7 @@ export async function renewDaemonHeartbeat(input: {
 	});
 	if (!transition) return false;
 	try {
+		if (!input.recoveryRestartAuthorized && (await isDaemonStartupFenced(input.settings.getAgentDir()))) return false;
 		const state = await readJson<DaemonState>(fsImpl, paths.state);
 		const pid = input.pid ?? state?.pid;
 		const generation = input.generation ?? state?.generation;
@@ -2695,6 +2703,7 @@ async function bindProvisionalDaemonPid(input: {
 	});
 	if (!transition) return false;
 	try {
+		if (await isDaemonStartupFenced(input.settings.getAgentDir())) return false;
 		const state = await readJson<DaemonState>(fsImpl, paths.state);
 		if (
 			!state ||
@@ -3035,6 +3044,94 @@ export async function readDaemonState(
 	fs: TelegramDaemonFs = nodeFs,
 ): Promise<DaemonState | undefined> {
 	return readJson<DaemonState>(fs, daemonPaths(settings.getAgentDir()).state);
+}
+
+/**
+ * Prove Telegram has no published owner after retirement. The check runs under
+ * the same transition lock every ownership publication takes, so a start that
+ * already held the lock is either observed as a live owner (refused) or has
+ * released it without publishing, and a start arriving later sees the pending
+ * recovery intent before it can publish. That serialization is why leftover
+ * lock/state files of a provably-gone owner (dead PID, or live PID with a
+ * provably different incarnation, including a provisional launcher PID) can be
+ * accepted as retired without deleting or rewriting them.
+ */
+export async function verifyTelegramDaemonOwnerAbsent(input: {
+	settings: Pick<Settings, "getAgentDir">;
+	fs?: TelegramDaemonFs;
+	pidAlive?: (pid: number) => boolean;
+	pidIncarnation?: (pid: number) => string | undefined;
+	retries?: number;
+	retryDelayMs?: number;
+}): Promise<boolean> {
+	const fsImpl = input.fs ?? nodeFs;
+	const pidAlive = input.pidAlive ?? defaultPidAlive;
+	const pidIncarnation = input.pidIncarnation ?? defaultPidIncarnation;
+	const paths = daemonPaths(input.settings.getAgentDir());
+	const transition = await acquireTransitionLock({
+		fs: fsImpl,
+		path: paths.steal,
+		pidAlive,
+		pidIncarnation,
+		retries: input.retries ?? 50,
+		retryDelayMs: input.retryDelayMs ?? 100,
+	});
+	if (!transition) return false;
+	try {
+		const lock = await readOwnershipLock(fsImpl, paths.lock);
+		if (lock.kind !== "missing") {
+			if (lock.kind !== "valid" && lock.kind !== "legacy") return false;
+			if (liveOwnershipLockDecision({ lock, pidAlive, pidIncarnation }) !== undefined) return false;
+		}
+		// The canonical files describe one owner. An older owner that orphan
+		// reaping could not stop keeps only its marker, so judge every marker.
+		const unretired = await listUnretiredTelegramOwners(fsImpl, input.settings.getAgentDir(), {
+			pidAlive,
+			pidIncarnation,
+		});
+		if (unretired.length > 0) {
+			logger.warn("notifications: Telegram owner markers block daemon retirement", {
+				owners: unretired.slice(0, 8).map(({ acquisitionId, marker }) => ({ acquisitionId, pid: marker?.pid })),
+				total: unretired.length,
+			});
+			return false;
+		}
+		let raw: string;
+		try {
+			raw = await fsImpl.readFile(paths.state, "utf8");
+		} catch (error) {
+			return (error as NodeJS.ErrnoException).code === "ENOENT";
+		}
+		let state: unknown;
+		try {
+			state = JSON.parse(raw);
+		} catch {
+			return false;
+		}
+		if (isStoppedDaemonState(state)) return true;
+		if (isParentDaemonState(state)) return !pidAlive(state.pid);
+		if (!hasSafeDaemonStateShape(state)) return false;
+		if (pidAlive(state.pid)) {
+			const current = pidIncarnation(state.pid);
+			if (!isProcessIncarnation(current) || current === state.incarnation) return false;
+		}
+		// Until the child publishes ready, a separate live launcher may still be
+		// starting it, and its PID has no recorded incarnation to disprove. Ready
+		// records keep the launcher PID only as history, and a launcher PID equal
+		// to the owner PID was already judged above.
+		if (
+			state.ownershipPhase !== "ready" &&
+			state.launcherPid !== undefined &&
+			state.launcherPid !== state.pid &&
+			pidAlive(state.launcherPid)
+		)
+			return false;
+		return true;
+	} catch {
+		return false;
+	} finally {
+		await releaseDaemonTransitionLock({ fs: fsImpl, path: paths.steal, lock: transition });
+	}
 }
 
 /** Injectable readers for {@link resolveTelegramSetupPreflight}, defaulting to the real OS/state probes. */
@@ -4254,6 +4351,8 @@ export interface TelegramDaemonOptions {
 	 * tests, and is never a provenance input supplied by notification factories.
 	 */
 	requireTelegramTopicEligibility?: boolean;
+	/** Internal full-recovery grant captured from the restart env before clearing it. */
+	recoveryRestartAuthorized?: boolean;
 	/**
 	 * Optional compare-and-set store for installations that share topic state
 	 * across hosts. When configured, every publication is fenced by it.
@@ -13586,6 +13685,7 @@ export class TelegramNotificationDaemon {
 				now: this.opts.now,
 				pid: this.opts.pid ?? process.pid,
 				pidIncarnation: this.opts.pidIncarnation,
+				recoveryRestartAuthorized: this.opts.recoveryRestartAuthorized,
 			});
 			if (!renewed) return;
 			ownershipProved = true;

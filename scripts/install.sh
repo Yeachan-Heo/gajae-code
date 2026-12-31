@@ -752,6 +752,9 @@ legacy_daemon_status_is_inactive() {
     [ "$kind_count" -eq 3 ] || return 1
     for kind in telegram discord slack; do
         printf '%s' "$compact" | grep -q "\"kind\":\"${kind}\"" || return 1
+        if printf '%s' "$compact" | grep -q "\"kind\":\"${kind}\",\"configured\":false"; then
+            daemon_owner_state_absent_for_kind "$kind" || return 1
+        fi
     done
     remaining=$(printf '%s' "$compact" | sed 's/"health":"not_configured"//g; s/"health":"stopped"//g')
     if printf '%s' "$remaining" | grep -q '"health":"'; then
@@ -785,6 +788,7 @@ legacy_daemon_stop_result_is_inactive() {
                 if (substr(after, 1, length(prefix)) != prefix) exit 1
                 tail = substr(after, length(prefix) + 1)
                 if (tail !~ /^(true|false),"health":"(stopped|not_configured)"/) exit 1
+                if (tail ~ /^false,/ || tail ~ /^true,"health":"not_configured"/) exit 2
                 exit 0
             }
             if (substr(rest, 1, length(okFalse)) == okFalse) {
@@ -798,10 +802,22 @@ legacy_daemon_stop_result_is_inactive() {
                 if (substr(after, 1, length(expected)) != expected) exit 1
                 if (before ~ /^[^}]*"pid":/ || before ~ /^[^}]*"ownerId":/) exit 1
                 if (after ~ /^[^}]*"pid":/ || after ~ /^[^}]*"ownerId":/) exit 1
-                exit 0
+                exit 2
             }
             exit 1
         }'
+}
+
+# Exit 2 marks an unconfigured projection, which cannot expose a live or
+# ambiguous owner; prove absence of persisted owner/lock/state for that kind.
+legacy_daemon_stop_result_is_retired() {
+    result_status=0
+    legacy_daemon_stop_result_is_inactive "$1" "$2" || result_status=$?
+    case "$result_status" in
+        0) return 0 ;;
+        2) daemon_owner_state_absent_for_kind "$2" ;;
+        *) return 1 ;;
+    esac
 }
 
 legacy_daemon_stop_success_verified() {
@@ -813,7 +829,7 @@ legacy_daemon_stop_success_verified() {
     action_count=$(printf '%s' "$compact" | grep -o '"action":"stop"' | wc -l | tr -d ' ')
     [ "$action_count" -eq 3 ] || return 1
     for kind in telegram discord slack; do
-        legacy_daemon_stop_result_is_inactive "$1" "$kind" || return 1
+        legacy_daemon_stop_result_is_retired "$1" "$kind" || return 1
     done
     return 0
 }
@@ -825,12 +841,12 @@ legacy_daemon_stop_only_unconfigured_failures() {
     compact=$(printf '%s' "$1" | tr -d ' \t\r\n')
     printf '%s' "$compact" | grep -q '"schema":"gjc.command-error"' || return 1
     printf '%s' "$compact" | grep -q '"ok":false' || return 1
-    printf '%s' "$compact" | grep -q '"kind":"daemon_mixed"' || return 1
+    printf '%s' "$compact" | grep -q '"code":"daemon_mixed"' || return 1
     printf '%s' "$compact" | grep -q '"partialResults":\[' || return 1
     action_count=$(printf '%s' "$compact" | grep -o '"action":"stop"' | wc -l | tr -d ' ')
     [ "$action_count" -eq 3 ] || return 1
     for kind in telegram discord slack; do
-        legacy_daemon_stop_result_is_inactive "$1" "$kind" || return 1
+        legacy_daemon_stop_result_is_retired "$1" "$kind" || return 1
     done
     return 0
 }
@@ -870,8 +886,8 @@ run_pre_publish_retirement() {
     fi
     # A legacy candidate cannot serialize intent publication and its raw daemon
     # stop against startup recovery. Route retirement through any installed
-    # opt-out-aware runtime, whose --retire-only holds the shared lock across
-    # marker publication and daemon stop.
+    # opt-out-aware runtime, whose --retire-only serializes startup publication
+    # and retirement under the daemon transition lock.
     optout_runtime=""
     if [ -n "${DEST_PATH:-}" ] && [ "$DEST_PATH" != "$dest" ] && [ -x "$DEST_PATH" ]; then
         if runtime_supports_optout_recovery "$DEST_PATH"; then
@@ -892,9 +908,17 @@ run_pre_publish_retirement() {
         fi
         return 1
     fi
+    # The legacy stop cannot serialize with an old runtime's startup: v0.24.1
+    # never rechecks the pending intent after a start passes its initial check.
+    # Do not acquire the transition lock here; fail closed unless no installed
+    # gjc executable can already be mid-startup.
+    if ! legacy_retirement_has_no_installed_runtime; then
+        echo "Pre-publish daemon retirement failed for ${dest}: an older installed gjc runtime may be starting, and legacy retirement cannot serialize with it. Existing install was not changed. Install the latest gjc release, which supports --retire-only." >&2
+        return 1
+    fi
     if ! resolve_pre_publish_recovery_runtime >/dev/null 2>&1; then
         if ! legacy_daemon_status_is_inactive "$dest"; then
-            echo "Pre-publish daemon retirement failed for ${dest}: no installed gjc runtime supports update-recovery to restore a daemon stopped by legacy retirement, and a notification daemon is active." >&2
+            echo "Pre-publish daemon retirement failed for ${dest}: no installed gjc runtime supports update-recovery to restore a daemon stopped by legacy retirement, and a notification daemon is active. Existing install was not changed. Install the latest gjc release, which supports --retire-only." >&2
             return 1
         fi
     fi
@@ -924,6 +948,12 @@ run_pre_publish_retirement() {
             printf '%s\n' "$stop_output" >&2
             return 1
         fi
+        for kind in telegram discord slack; do
+            daemon_owner_state_absent_for_kind "$kind" || {
+                printf '%s\n' "$stop_output" >&2
+                return 1
+            }
+        done
     fi
     return 0
 }
@@ -943,6 +973,18 @@ resolve_installed_gjc() {
         fi
     done
     return 1
+}
+
+# Legacy retirement may stop a v0.24.1 daemon only when no installed gjc
+# executable can be mid-startup. A clean stopped tombstone or an empty owner
+# registry carries no live or ambiguous owner and remains acceptable on a fresh
+# host; a resolvable installed runtime or an existing destination fails closed.
+legacy_retirement_has_no_installed_runtime() {
+    if [ -n "${DEST_PATH:-}" ] && [ -e "$DEST_PATH" ]; then
+        return 1
+    fi
+    installed_runtime=$(resolve_installed_gjc 2>/dev/null || true)
+    [ -z "$installed_runtime" ]
 }
 
 run_installed_recovery() {
@@ -974,6 +1016,10 @@ installed_runtime_consumes_recovery_intent() {
         return 0
     fi
     runtime_supports_optout_recovery "$installed"
+}
+
+runtime_supports_retire_only() {
+    "$1" update --help 2>/dev/null | grep -q "retire-only"
 }
 
 runtime_supports_intent_persistence() {
@@ -1175,28 +1221,55 @@ normalize_absolute_path() {
     }'
 }
 
-# Lexically normalize a config directory name under home the way path.join
-# does; an escaping `..` falls back to the next source or the default.
+# Match the CLI sanitizer: normalize as a home-relative path (a leading "/"
+# does not absorb ".."), then any ".." segment split on either separator falls back to the next source or the default. The accepted
+# name is returned unnormalized; path.join normalization happens when the
+# home-relative agent directory is assembled.
 sanitize_config_name() {
     raw="$1"
     trimmed=$(printf '%s' "$raw" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
     [ -n "$trimmed" ] || return 1
-    normalized=$(printf '%s' "$trimmed" | awk '
-    { n = split($0, parts, "/"); depth = 0; escape = 0
+    accepted=$(printf '%s' "$trimmed" | awk '
+    {
+      n = split($0, parts, "/"); depth = 0; escape = 0
       for (i = 1; i <= n; i++) {
         seg = parts[i]
         if (seg == "" || seg == ".") continue
-        if (seg == "..") { if (depth == 0) { escape = 1; break } depth--; continue }
+        if (seg == "..") {
+          if (depth > 0) { depth--; continue }
+          escape = 1; break
+        }
         stack[++depth] = seg
       }
       if (escape) { print "__ESCAPE__"; exit }
-      out = ""
-      for (j = 1; j <= depth; j++) out = (out == "" ? stack[j] : out "/" stack[j])
-      print out
+      normalized = ""
+      for (j = 1; j <= depth; j++) normalized = (normalized == "" ? stack[j] : normalized "/" stack[j])
+      if (normalized == "") normalized = "."
+      m = split(normalized, check, /[\\/]/)
+      for (j = 1; j <= m; j++) {
+        if (check[j] == "..") { print "__ESCAPE__"; exit }
+      }
+      print "__ACCEPTED__"
     }')
-    if [ "$normalized" = "__ESCAPE__" ]; then return 1; fi
-    if [ -z "$normalized" ]; then normalized="."; fi
-    printf '%s' "$normalized"
+    if [ "$accepted" != "__ACCEPTED__" ]; then return 1; fi
+    printf '%s' "$trimmed"
+}
+
+# Older gjc versions honored a rooted name such as "/../x" although it escapes
+# the home directory. Print the trimmed name when the value is one of those.
+# They normalized it as an absolute path, so a leading "/" absorbed "..", and
+# still rejected any ".." left between backslashes.
+escaping_legacy_config_name() {
+    legacy_trimmed=$(printf '%s' "$1" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+    case "$legacy_trimmed" in
+        /*) ;;
+        *) return 1 ;;
+    esac
+    if sanitize_config_name "$1" >/dev/null 2>&1; then return 1; fi
+    case "$(normalize_absolute_path "$legacy_trimmed" | tr '\\' '/')/" in
+        */../*) return 1 ;;
+    esac
+    printf '%s' "$legacy_trimmed"
 }
 
 account_home_dir() {
@@ -1232,11 +1305,14 @@ recovery_intent_path() {
         agent_dir=$(normalize_absolute_path "$agent_dir")
     else
         config_name=""
+        legacy_name=""
         if [ -n "${GJC_CONFIG_DIR:-}" ] && value_is_trusted GJC_CONFIG_DIR "$GJC_CONFIG_DIR" 0; then
             config_name=$(sanitize_config_name "$GJC_CONFIG_DIR" 2>/dev/null || true)
+            legacy_name=$(escaping_legacy_config_name "$GJC_CONFIG_DIR" || true)
         fi
-        if [ -z "$config_name" ] && [ -n "${PI_CONFIG_DIR:-}" ] && value_is_trusted PI_CONFIG_DIR "$PI_CONFIG_DIR" 0; then
+        if [ -z "$config_name$legacy_name" ] && [ -n "${PI_CONFIG_DIR:-}" ] && value_is_trusted PI_CONFIG_DIR "$PI_CONFIG_DIR" 0; then
             config_name=$(sanitize_config_name "$PI_CONFIG_DIR" 2>/dev/null || true)
+            legacy_name=$(escaping_legacy_config_name "$PI_CONFIG_DIR" || true)
         fi
         [ -n "$config_name" ] || config_name=".gjc"
         home_dir="${HOME:-}"
@@ -1247,15 +1323,128 @@ recovery_intent_path() {
             fi
             home_dir="$account_home"
         fi
+        if [ -n "$legacy_name" ]; then
+            legacy_dir=$(normalize_absolute_path "${home_dir%/}/${legacy_name}/agent")
+            die "GJC_CONFIG_DIR or PI_CONFIG_DIR points outside the home directory, which is no longer supported, and a daemon from an older version may still use ${legacy_dir}. Existing install was not changed. Set GJC_CODING_AGENT_DIR to ${legacy_dir} to keep using that directory, then retry."
+        fi
         agent_dir=$(normalize_absolute_path "${home_dir%/}/${config_name}/agent")
     fi
     printf '%s/notifications/notification-recovery-intent.json' "$agent_dir"
 }
 
+recovery_agent_dir() {
+    intent_file=$(recovery_intent_path) || return 1
+    case "$intent_file" in
+        */notifications/notification-recovery-intent.json)
+            printf '%s' "${intent_file%/notifications/notification-recovery-intent.json}"
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+# Absence must also be provable: an unsearchable or non-directory path on the way
+# to owner state cannot be reported as "no state". Listing is not needed, so a
+# search-only parent such as a 0711 /home is fine.
+daemon_state_parent_paths_searchable() {
+    state_path="$1"
+    check_dir=$(dirname "$state_path")
+    while [ "$check_dir" != "/" ] && [ "$check_dir" != "." ]; do
+        if [ -e "$check_dir" ] || [ -L "$check_dir" ]; then
+            if [ ! -d "$check_dir" ] || [ ! -x "$check_dir" ]; then
+                return 1
+            fi
+        fi
+        parent_dir=$(dirname "$check_dir")
+        [ "$parent_dir" = "$check_dir" ] && break
+        check_dir="$parent_dir"
+    done
+    return 0
+}
+
+daemon_state_path_is_absent() {
+    state_path="$1"
+    if [ -e "$state_path" ] || [ -L "$state_path" ]; then
+        return 1
+    fi
+    daemon_state_parent_paths_searchable "$state_path"
+}
+
+daemon_owner_registry_is_absent_or_empty() {
+    owners_path="$1"
+    if [ -L "$owners_path" ]; then
+        return 1
+    fi
+    if [ ! -e "$owners_path" ]; then
+        daemon_state_path_is_absent "$owners_path" || return 1
+        return 0
+    fi
+    if [ ! -d "$owners_path" ] || [ ! -r "$owners_path" ] || [ ! -x "$owners_path" ]; then
+        return 1
+    fi
+    entries=$(ls -A "$owners_path" 2>/dev/null) || return 1
+    [ -z "$entries" ] || return 1
+    return 0
+}
+
+# A clean v0.24.1 stop keeps the state file and adds stoppedAt. Every state file
+# gjc writes is one flat JSON object, so accept only that exact shape: nested,
+# escaped, repeated or unknown syntax is refused rather than interpreted.
+daemon_state_tombstone_is_valid() {
+    ws='[[:space:]]*'
+    pair="${ws}\"[A-Za-z]+\"${ws}:${ws}(\"[^\"\\\\[:cntrl:]]*\"|[0-9]+|true|false)${ws}"
+    state_json=$(tr '\000\r\n\t' '\001   ' < "$1") || return 1
+    printf '%s\n' "$state_json" | grep -Eq "^${ws}[{]${pair}(,${pair})*[}]${ws}\$" || return 1
+    for field in 'stoppedAt:[1-9][0-9]*' 'version:1' 'pid:[1-9][0-9]*' 'ownerId:"[^"]+"'; do
+        key="\"${field%%:*}\"${ws}:"
+        [ "$(printf '%s\n' "$state_json" | grep -Eo "$key" | wc -l)" -eq 1 ] || return 1
+        printf '%s\n' "$state_json" | grep -Eq "${key}${ws}${field#*:}${ws}[,}]" || return 1
+    done
+}
+
+daemon_state_absent_or_stopped() {
+    state_path="$1"
+    if [ -L "$state_path" ]; then
+        return 1
+    fi
+    if [ ! -e "$state_path" ]; then
+        daemon_state_path_is_absent "$state_path" || return 1
+        return 0
+    fi
+    if [ ! -f "$state_path" ] || [ ! -r "$state_path" ]; then
+        return 1
+    fi
+    daemon_state_parent_paths_searchable "$state_path" || return 1
+    daemon_state_tombstone_is_valid "$state_path" || return 1
+    return 0
+}
+
+# v0.24.1 reports configured:false/not_configured without inspecting daemon
+# owner state, so proven retirement is the only proof available: either the
+# ownership artifacts are absent, or the canonical stopped tombstone exists
+# while lock, ownership, and owner markers are all absent.
+daemon_owner_state_absent_for_kind() {
+    state_kind="$1"
+    agent_dir=$(recovery_agent_dir) || return 1
+    case "$state_kind" in
+        telegram)
+            daemon_state_path_is_absent "$agent_dir/notifications/telegram-daemon.lock" || return 1
+            daemon_state_path_is_absent "$agent_dir/notifications/telegram-daemon.ownership" || return 1
+            daemon_owner_registry_is_absent_or_empty "$agent_dir/notifications/telegram-daemon-owners" || return 1
+            daemon_state_absent_or_stopped "$agent_dir/notifications/telegram-daemon.state.json" || return 1
+            ;;
+        discord|slack)
+            daemon_state_path_is_absent "$agent_dir/sdk/daemons/$state_kind/owner.lock" || return 1
+            daemon_state_absent_or_stopped "$agent_dir/sdk/daemons/$state_kind/state.json" || return 1
+            ;;
+        *) return 1 ;;
+    esac
+    return 0
+}
+
 # Persist the durable marker directly for base-era installed runtimes that
 # predate --persist-intent-only. The live daemon is intentionally left alone.
 persist_recovery_intent_without_runtime() {
-    intent_file=$(recovery_intent_path)
+    intent_file=$(recovery_intent_path) || exit 1
     intent_dir=$(dirname "$intent_file")
     (umask 077; mkdir -p "$intent_dir") || die "Failed to create the notification recovery intent directory ${intent_dir}."
     intent_tmp="${intent_file}.tmp.$$"
@@ -1287,6 +1476,9 @@ persist_recovery_intent_without_runtime() {
 # recovery after the package replacement succeeds.
 run_pre_replace_recovery() {
     installed=$(resolve_installed_gjc) || return 0
+    # The installed runtime may still accept a config root the new one rejects,
+    # so refuse here before it retires daemons the new runtime cannot find.
+    recovery_intent_path >/dev/null
     if ! runtime_supports_optout_recovery "$installed"; then
         persist_recovery_intent_without_runtime
         return 0
@@ -1435,6 +1627,9 @@ install_binary() {
     defer_pre_publish_retirement=0
     if ! installed_runtime_consumes_recovery_intent; then
         defer_pre_publish_retirement=1
+        if ! runtime_supports_retire_only "$DOWNLOAD_TMP"; then
+            die "Pre-update daemon retirement failed before publishing gjc ${EXPECTED_VERSION}: an older installed gjc runtime may be starting, and this release does not support --retire-only. Existing install was not changed. Install the latest gjc release, which supports --retire-only."
+        fi
         if runtime_supports_intent_persistence "$DOWNLOAD_TMP"; then
             if ! "$DOWNLOAD_TMP" update update-recovery --persist-intent-only; then
                 die "Failed to persist the pre-update notification recovery intent for gjc ${EXPECTED_VERSION}. Existing install was not changed."

@@ -22,7 +22,7 @@ function canonicalEnvKey(name: string): string {
 
 function sanitizeConfigDirName(value: string | undefined): string | undefined {
 	const trimmed = value?.trim();
-	if (!trimmed || path.normalize(trimmed).split(/[\\/]/).includes("..")) return undefined;
+	if (!trimmed || path.normalize(`./${trimmed}`).split(/[\\/]/).includes("..")) return undefined;
 	return trimmed;
 }
 
