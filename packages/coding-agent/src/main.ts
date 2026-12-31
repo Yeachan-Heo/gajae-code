@@ -17,6 +17,7 @@ import {
 	getAgentDir,
 	getConfigRootDir,
 	getEffectiveLogsDir,
+	getEscapingLegacyAgentDir,
 	getNativesDir,
 	getPluginsDir,
 	getProjectDir,
@@ -111,6 +112,7 @@ import {
 	type SessionLocatorV2,
 } from "./sdk/broker/session-index";
 import { daemonPaths } from "./sdk/bus/daemon-paths";
+import { hasPendingDaemonRetirement } from "./sdk/bus/daemon-recovery-fence";
 import {
 	type CreateAgentSessionOptions,
 	type CreateAgentSessionResult,
@@ -208,6 +210,17 @@ async function recoverPendingNotificationDaemonRetirement(settingsInstance: Sett
 			error: error instanceof Error ? error.message : String(error),
 		});
 	}
+}
+
+/**
+ * Older versions resolved some rooted config directory names outside the home
+ * directory. An update started by one of them leaves its recovery marker there,
+ * where this version's startup recovery does not look.
+ */
+async function strandedNotificationRecoveryWarning(): Promise<string | undefined> {
+	const agentDir = getEscapingLegacyAgentDir();
+	if (agentDir === undefined || !(await hasPendingDaemonRetirement(agentDir))) return undefined;
+	return `An earlier update stopped notification daemons under ${agentDir} and did not finish. GJC_CONFIG_DIR or PI_CONFIG_DIR points outside the home directory, which is no longer supported. Set GJC_CODING_AGENT_DIR to ${agentDir} and start gjc again to restore them.`;
 }
 
 async function checkForNewVersion(
@@ -3195,6 +3208,11 @@ export async function runRootCommand(
 	// A prior updater may have been interrupted after retiring notification
 	// daemons but before recovering them from the installed runtime.
 	await recoverPendingNotificationDaemonRetirement(settingsInstance);
+	const strandedRecoveryWarning = await strandedNotificationRecoveryWarning();
+	if (strandedRecoveryWarning) {
+		if (isInteractive) notifs.push({ kind: "warn", message: strandedRecoveryWarning });
+		else process.stderr.write(`${chalk.yellow(`Warning: ${strandedRecoveryWarning}`)}\n`);
+	}
 
 	// Plan mode switches to the `plan` model role; --plan / GJC_PLAN_MODEL override it
 	// for this run only (ephemeral, not persisted).

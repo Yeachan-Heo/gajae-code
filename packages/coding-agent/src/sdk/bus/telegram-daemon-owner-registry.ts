@@ -121,3 +121,21 @@ export async function listTelegramOwnerMarkers(
 	}
 	return out;
 }
+
+/**
+ * Every registered owner that is not provably gone: a live PID whose incarnation
+ * matches or cannot be read, or a marker that cannot be trusted. Scans the whole
+ * registry, unlike the bounded orphan sweep, and throws when it cannot be listed.
+ */
+export async function listUnretiredTelegramOwners(
+	fsImpl: TelegramDaemonFs,
+	agentDir: string,
+	probe: { pidAlive: (pid: number) => boolean; pidIncarnation: (pid: number) => string | undefined },
+): Promise<ListedOwnerMarker[]> {
+	return (await listTelegramOwnerMarkers(fsImpl, agentDir)).filter(({ marker }) => {
+		if (!marker) return true;
+		if (!probe.pidAlive(marker.pid)) return false;
+		const current = probe.pidIncarnation(marker.pid);
+		return !isProcessIncarnation(current) || current === marker.incarnation;
+	});
+}
