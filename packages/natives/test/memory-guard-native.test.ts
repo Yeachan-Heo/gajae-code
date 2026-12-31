@@ -124,19 +124,22 @@ describe("probeWindowsJobMemory", () => {
 		expect(() => validate({ ...linked, RecoveryFsRoot, exactUnlinkRetained: () => undefined })).toThrow(
 			"windowsPayloadAbsentExpected",
 		);
-		const complete = {
+		const retained = {
 			...linked,
 			RecoveryFsRoot,
 			exactUnlinkRetained: () => undefined,
 			windowsPayloadAbsentExpected: () => false,
 		};
+		expect(() => validate(retained)).toThrow("retireTranscript");
+		const retirement = { ...retained, retireTranscript: () => undefined };
+		expect(() => validate(retirement)).toThrow("recoverTranscriptRetirements");
+		const recovered = { ...retirement, recoverTranscriptRetirements: () => undefined };
+		expect(() => validate(recovered)).toThrow("createPinnedLockFile");
+		const complete = { ...recovered, createPinnedLockFile: () => undefined };
+		validate(complete);
 		// The sync name is a prefix of the async name. Require the exact missing export.
 		for (const name of ["publishLinkedFileNoReplace", "publishLinkedFileNoReplaceAsync"]) {
 			expect(() => validate({ ...complete, [name]: undefined })).toThrow(`\`${name}\``);
 		}
-		expect(() => validate(complete)).toThrow("retireTranscript");
-		const retirement = { ...complete, retireTranscript: () => undefined };
-		expect(() => validate(retirement)).toThrow("recoverTranscriptRetirements");
-		validate({ ...retirement, recoverTranscriptRetirements: () => undefined });
 	});
 });

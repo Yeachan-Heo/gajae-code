@@ -14,6 +14,7 @@ import {
 	type TaskArtifactOwnerLocator,
 	type TaskArtifactOwnerStorageContext,
 } from "../task-artifact-owner-codec";
+import type { LegacyArtifactGcFence } from "./legacy-artifact-gc-fence";
 import type {
 	ManagedGcProtocolFileSnapshot,
 	ManagedGcProtocolScopeInput,
@@ -293,6 +294,7 @@ export async function hasSiblingTaskArtifactOwnerTranscript(
 	locator: TaskArtifactOwnerLocator,
 	context: TaskArtifactOwnerStorageContext,
 	inspectProtocol?: ManagedGcProtocolScopeInspector,
+	gcFence?: LegacyArtifactGcFence,
 ): Promise<boolean> {
 	const root = path.resolve(context.sessionsRoot);
 	const authorityRoot = context.rootAuthority;
@@ -364,6 +366,10 @@ export async function hasSiblingTaskArtifactOwnerTranscript(
 			if (!verifyManagedDirectory(pathname, authorityRoot, stat)) return true;
 			if (entry.name.startsWith("v2-") && !parseV2ScopeBinding(storage, pathname, entry.name)) return true;
 			const names = fs.readdirSync(pathname).sort();
+			if (gcFence && pathname === path.dirname(transcriptPath)) {
+				if (totalManagedEntries + names.length > MAX_TRANSCRIPTS) return true;
+				gcFence.observeScope(names, transcriptPath);
+			}
 			if (names.some(name => name.startsWith(MANAGED_PROTOCOL_DIRECTORY) && name !== MANAGED_PROTOCOL_DIRECTORY))
 				return true;
 			totalManagedEntries += names.length;

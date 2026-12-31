@@ -19,8 +19,10 @@ function syntheticItem(
 	kind: CustomizeSurfaceKind,
 	index: number,
 	health: "ok" | "warning" | "error",
+	overrides: { status?: CustomizeDoctorItem["status"]; reason?: CustomizeDoctorItem["reason"] } = {},
 ): CustomizeDoctorItem {
 	const name = `${kind}-item-${index.toString().padStart(4, "0")}`;
+	const status = overrides.status ?? (health === "ok" ? "loaded" : "rejected");
 	return {
 		name,
 		kind,
@@ -30,8 +32,9 @@ function syntheticItem(
 		providerName: "GJC Bundled",
 		scope: "user",
 		path: `/synthetic/${kind}/${name}`,
-		status: health === "warning" ? "rejected" : "loaded",
-		reason: health === "warning" ? "quarantined" : health === "error" ? "load-error" : "loaded",
+		status,
+		severity: status === "rejected" ? "warning" : "info",
+		reason: overrides.reason ?? (health === "warning" ? "quarantined" : health === "error" ? "load-error" : "loaded"),
 		detail: "synthetic projection item",
 		remediation: [],
 		trust: "synthetic",
@@ -52,7 +55,7 @@ function syntheticSurface(kind: CustomizeSurfaceKind, items: CustomizeDoctorItem
 
 function syntheticReport(surfaces: CustomizeDoctorSurface[]): CustomizeDoctorReport {
 	return {
-		schemaVersion: 1,
+		schemaVersion: 2,
 		command: "customize doctor",
 		cwd: process.cwd(),
 		generatedAt: new Date(0).toISOString(),
@@ -81,7 +84,10 @@ describe("doctor projection probe receipt budget", () => {
 		const skillItems = [
 			...Array.from({ length: 260 }, (_, index) => syntheticItem("skill", index, "ok")),
 			syntheticItem("skill", 260, "warning"),
-			syntheticItem("skill", 261, "error"),
+			// A load-error reason on a loaded status projects as an error.
+			syntheticItem("skill", 261, "error", { status: "loaded" }),
+			// Rejected status takes precedence over the same reason and stays a warning.
+			syntheticItem("skill", 262, "error"),
 		];
 		const hookItems = [syntheticItem("hook", 0, "ok"), syntheticItem("hook", 1, "ok")];
 		stubProjection(syntheticReport([syntheticSurface("skill", skillItems), syntheticSurface("hook", hookItems)]));
@@ -95,10 +101,14 @@ describe("doctor projection probe receipt budget", () => {
 		}
 		expect(receipt.checks.some(check => check.id === "projection.coverage")).toBe(true);
 
-		// 262 skill items collapse to exactly the two actionable ones; no healthy
+		// 263 skill items collapse to exactly the three actionable ones; no healthy
 		// item contributes a check, so nothing is shed for budget.
-		expect(receipt.checks.filter(check => check.health === "warning")).toHaveLength(1);
+		expect(receipt.checks.filter(check => check.health === "warning")).toHaveLength(2);
 		expect(receipt.checks.filter(check => check.health === "error")).toHaveLength(1);
+		const loadErrorChecks = receipt.checks.filter(check => check.reasonCode === "load_error");
+		expect(loadErrorChecks).toHaveLength(2);
+		expect(loadErrorChecks.find(check => check.evidence.status === "loaded")?.health).toBe("error");
+		expect(loadErrorChecks.find(check => check.evidence.status === "rejected")?.health).toBe("warning");
 		expect(receipt.checks.some(check => check.reasonCode === "limit_exceeded")).toBe(false);
 
 		const skillCoverage = receipt.checks.find(check => check.id === "projection.skill.coverage");
@@ -134,7 +144,7 @@ describe("doctor projection probe receipt budget", () => {
 	});
 
 	test("sheds actionable item checks only when they alone exceed the budget", async () => {
-		const items = Array.from({ length: 4000 }, (_, index) => syntheticItem("skill", index, "error"));
+		const items = Array.from({ length: 4000 }, (_, index) => syntheticItem("skill", index, "warning"));
 		stubProjection(syntheticReport([syntheticSurface("skill", items)]));
 
 		const receipt = await collectProjectionProbe();

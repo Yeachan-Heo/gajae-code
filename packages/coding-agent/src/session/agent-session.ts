@@ -182,6 +182,7 @@ import {
 	type FallbackAttemptToken,
 	type FallbackTrigger,
 	type FallbackTriggerClass,
+	INVALID_TOOL_CALL_ERROR_CODE,
 	isRejectedAccessTokenFailure,
 	PROVIDER_PROTOCOL_MISMATCH_ERROR_CODE,
 	SERVER_OVERLOADED_PROVIDER_CODE,
@@ -2280,6 +2281,22 @@ function isBareDefaultAnthropicOverload(message: AssistantMessage): boolean {
 		isAnthropicOverloadedEnvelope(message.errorMessage) &&
 		!hasBareDefaultRetryDisqualifyingFacts(message) &&
 		!assistantMessageHasVisibleOrToolContent(message)
+	);
+}
+
+/**
+ * True when an OpenAI-compatible server refused the model's own malformed tool
+ * call inside the stream. The typed code is the evidence; prose never admits.
+ * Any transport fact (a status, a retry header) is a different failure and keeps
+ * its own policy. The caller has already refused attempts with content.
+ */
+function isBareDefaultInvalidToolCall(message: AssistantMessage): boolean {
+	return (
+		message.api === "openai-completions" &&
+		message.errorCode === INVALID_TOOL_CALL_ERROR_CODE &&
+		message.errorKind === undefined &&
+		message.errorStatus === undefined &&
+		message.transportFailure === undefined
 	);
 }
 
@@ -42105,7 +42122,18 @@ export class AgentSession {
 		// own typed overload code on a content-free attempt carrying no conflicting
 		// transport facts, so replaying it cannot duplicate observable work.
 		const canReplayEmptyResponse = emptyResponse && (this.#retryAttempt === 0 || this.#hasCleanRetryReplaySafety);
-		if (!managedFallback && !legacyRetryConfigured && !canReplayRotatedCredential && !canReplayEmptyResponse) {
+		// The model usually writes a malformed call after earlier tool results of
+		// the same run, so this checks the failed attempt, not the whole run. The
+		// failed attempt ran no tool, and finished tool results stay in context.
+		// Configured retry keeps its own policy, so this is false there.
+		const canReplayInvalidToolCall = !legacyRetryConfigured && scopeWasClean && isBareDefaultInvalidToolCall(message);
+		if (
+			!managedFallback &&
+			!legacyRetryConfigured &&
+			!canReplayRotatedCredential &&
+			!canReplayEmptyResponse &&
+			!canReplayInvalidToolCall
+		) {
 			if (
 				(!canReplayProviderOverload &&
 					!canReplayBareDefaultCodexFailure &&
@@ -42128,6 +42156,7 @@ export class AgentSession {
 			classification === "transient" &&
 			!canReplayProviderOverload &&
 			!boundBareDefaultCodexFailure &&
+			!canReplayInvalidToolCall &&
 			!canReplayUnexpectedSocketClose &&
 			!this.#isIdleStreamStallErrorMessage(message.errorMessage ?? "");
 
