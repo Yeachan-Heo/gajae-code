@@ -1513,7 +1513,7 @@ describe("provider onboarding setup core", () => {
 		const seeded = [
 			{ id: "deepseek-v4.1-flash-1214", input: image, contextWindow: 1_048_576, maxTokens: 131_072 },
 			{ id: "gpt-6.2-sol", input: image, contextWindow: 1_050_000, maxTokens: 128_000 },
-			{ id: "glm-5.4", input: ["text"], contextWindow: 1_048_576, maxTokens: 131_072 },
+			{ id: "glm-5.4", input: image, contextWindow: 1_048_576, maxTokens: 131_072 },
 			{ id: "kimi-k3.1-pro", input: image, contextWindow: 1_048_576, maxTokens: 131_072 },
 			{ id: "qwen4-max", input: image, contextWindow: 1_000_000, maxTokens: 131_072 },
 		];
@@ -1538,7 +1538,7 @@ describe("provider onboarding setup core", () => {
 			api: "openai-completions",
 			apiKeyEnv: "QUICKSILVERPRO_API_KEY",
 			compat: { supportsStore: false, maxTokensField: "max_tokens" },
-			modelOverrides: { "deepseek-v4.1-flash-1214": { reasoning: true } },
+			modelOverrides: { "deepseek-v4.1-flash-1214": { reasoning: true }, "glm-5.4": { reasoning: true } },
 		});
 		expect(provider?.discovery).toBeUndefined();
 		expect(provider?.disableImplicitDiscovery).toBe(true);
@@ -1559,6 +1559,10 @@ describe("provider onboarding setup core", () => {
 				});
 			}
 			expect(registry.find("quicksilverpro", "deepseek-v4.1-flash-1214")).toMatchObject({ reasoning: true });
+			expect(registry.find("quicksilverpro", "glm-5.4")).toMatchObject({
+				reasoning: true,
+				input: ["text", "image"],
+			});
 		} finally {
 			await registry.dispose();
 			authStorage.close();
@@ -1605,7 +1609,11 @@ describe("provider onboarding setup core", () => {
 			];
 			const options = { apiKey: "test-key", maxTokens: 512 };
 			const prompt: Message = { role: "user", content: "Read a.txt", timestamp: Date.now() };
-			const first = await streamOpenAICompletions(model, { messages: [prompt], tools }, options).result();
+			const first = await streamOpenAICompletions(
+				model as Model<"openai-completions">,
+				{ messages: [prompt], tools },
+				options,
+			).result();
 			expect(first.stopReason).toBe("toolUse");
 			expect(first.content).toContainEqual({
 				type: "thinking",
@@ -1613,7 +1621,7 @@ describe("provider onboarding setup core", () => {
 				thinkingSignature: "reasoning_content",
 			});
 			const followup = await streamOpenAICompletions(
-				model,
+				model as Model<"openai-completions">,
 				{
 					messages: [
 						prompt,
