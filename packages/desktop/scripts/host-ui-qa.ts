@@ -436,6 +436,7 @@ try {
 			entry,
 			catalog: {
 				id,
+				sessionId: crypto.randomUUID(),
 				projectId,
 				title: entry.title,
 				starred: entry.starred === true,
@@ -452,7 +453,7 @@ try {
 			type: "session",
 			version: 5,
 			// Catalog IDs belong to the Host, not the SDK transcript identity.
-			id: crypto.randomUUID(),
+			id: session.catalog.sessionId,
 			timestamp: new Date(1_700_000_000_000).toISOString(),
 			cwd: project,
 		};
