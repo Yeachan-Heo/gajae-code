@@ -1180,6 +1180,21 @@ export interface ContextLine {
 export declare function copyToClipboard(text: string): void
 
 /**
+ * Create an exclusive owner-only `.lock` file relative to the pinned parent
+ * directory.
+ *
+ * The complete record is written and synced through an owner-only private
+ * staging handle, then published at the `.lock` name with atomic no-replace
+ * semantics. Return `"exists"` for an existing entry or `"dev:ino"` for the
+ * newly published file.
+ *
+ * The initial lease record must contain 1..=4096 bytes. A failed record write
+ * removes only the verified private staging inode, never an existing or
+ * replacement `.lock` entry.
+ */
+export declare function createPinnedLockFile(path: string, parentDev: string, parentIno: string, data: Uint8Array): string
+
+/**
  * Returns the operating system's canonical path for the running executable.
  * Unlike argv, this is not supplied by the process caller.
  */
@@ -2613,6 +2628,12 @@ export interface NativeExactFileIdentity {
    * without requiring rename flags. Requires a complete single-link receipt.
    */
   retirePublication?: boolean
+  /**
+   * Permit the verified single-link direct-unlink fallback when the
+   * filesystem lacks no-replace rename support. Used only for inert managed
+   * remnants.
+   */
+  directUnlinkFallback?: boolean
 }
 
 /** Typed result of an identity-bound regular-file deletion or directory detach. */
