@@ -147,8 +147,8 @@ export interface DecisionCallOptions {
 	readonly signal?: AbortSignal;
 }
 
-const OPENAI_DEFAULT_MODEL = "gpt-6-luna";
-const TYPESAFE_DEFAULT_MODEL = "jev-latest";
+export const OPENAI_DEFAULT_MODEL = "gpt-6-luna";
+export const TYPESAFE_DEFAULT_MODEL = "jev-latest";
 const TYPESAFE_DEFAULT_BASE_URL = "https://api.typesafe.ai";
 const OPENAI_MAX_QUESTIONS = 400;
 const DEFAULT_TIMEOUT_MS = 15_000;

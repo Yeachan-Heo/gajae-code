@@ -418,27 +418,79 @@ async function git(args: readonly string[]): Promise<{ exitCode: number; stdout:
 	return { exitCode, stdout, stderr };
 }
 
+function parsePorcelainStatus(raw: string): Array<{ status: string; paths: string[] }> {
+	const records = raw.split("\0");
+	const entries: Array<{ status: string; paths: string[] }> = [];
+	for (let index = 0; index < records.length; index++) {
+		const record = records[index];
+		if (!record || record.length < 4) continue;
+		const status = record.slice(0, 2);
+		const paths = [record.slice(3)];
+		if (status.includes("R") || status.includes("C")) {
+			const next = records[++index];
+			if (next) paths.push(next);
+		}
+		entries.push({ status, paths });
+	}
+	return entries;
+}
+
+async function cleanupStaleResultTemps(resultsPath: string): Promise<void> {
+	const directory = path.dirname(resultsPath);
+	const base = path.basename(resultsPath);
+	let names: string[];
+	try {
+		names = await fs.readdir(directory);
+	} catch {
+		return;
+	}
+	for (const name of names) {
+		if (name.startsWith(`${base}.`) && name.endsWith(".tmp")) {
+			try {
+				await fs.rm(path.join(directory, name), { force: true });
+			} catch {
+				// Best effort cleanup of a stale atomic write temp file.
+			}
+		}
+	}
+}
+
 async function sourceState(
 	excludedPaths: readonly string[] = [],
 ): Promise<{ headSha: string; dirty: boolean; statusDigest: string }> {
 	const head = await git(["rev-parse", "HEAD"]);
 	if (head.exitCode !== 0) throw new RunnerStopError("Unable to read git HEAD; run from a git checkout");
-	const status = await git(["status", "--porcelain=v1", "-uall"]);
+	const status = await git(["status", "--porcelain=v1", "-z", "-uall"]);
 	if (status.exitCode !== 0) throw new RunnerStopError("Unable to read git status");
 	const excludedRelative = excludedPaths
 		.map(target => path.relative(REPO_ROOT, path.resolve(target)).split(path.sep).join("/"))
 		.filter(relative => relative.length > 0 && relative !== ".." && !relative.startsWith("../"));
-	const statusLines = status.stdout
-		.split("\n")
-		.filter(line => line.length >= 4)
-		.filter(line => {
-			const payload = line.slice(3);
-			const paths = payload.split(" -> ").map(part => part.replace(/^"|"$/g, ""));
-			return !paths.every(part => excludedRelative.includes(part));
-		});
-	const filteredStatus = statusLines.join("\n");
-	const statusDigest = new Bun.CryptoHasher("sha256").update(filteredStatus).digest("hex");
-	return { headSha: head.stdout.trim(), dirty: filteredStatus.length > 0, statusDigest };
+	const excludedTempPatterns = excludedRelative.map(
+		relative => new RegExp(`^${escapeRegExp(relative)}\\.\\d+\\.tmp$`),
+	);
+	const isExcluded = (candidate: string): boolean =>
+		excludedRelative.includes(candidate) || excludedTempPatterns.some(pattern => pattern.test(candidate));
+	const entries = parsePorcelainStatus(status.stdout).filter(entry => !entry.paths.every(isExcluded));
+	const statusLines = entries.map(entry => `${entry.status} ${entry.paths.join("|")}`).sort();
+	const digest = new Bun.CryptoHasher("sha256").update(statusLines.join("\n"));
+	const diff = await git(["diff", "HEAD", "--binary"]);
+	if (diff.exitCode === 0) digest.update(diff.stdout);
+	const untracked = entries
+		.filter(entry => entry.status === "??")
+		.flatMap(entry => entry.paths)
+		.filter(candidate => !isExcluded(candidate))
+		.sort();
+	for (const relative of untracked) {
+		digest.update(relative);
+		try {
+			const bytes = await Bun.file(path.join(REPO_ROOT, relative)).arrayBuffer();
+			digest.update(new Uint8Array(bytes));
+		} catch {
+			digest.update("<missing>");
+		}
+	}
+	const statusDigest = digest.digest("hex");
+	return { headSha: head.stdout.trim(), dirty: entries.length > 0, statusDigest };
 }
 
 function defaultAgentDir(): string {
@@ -1576,6 +1628,7 @@ async function main(): Promise<void> {
 	const options = parseOptions(process.argv.slice(2));
 	const agentDir = options.agentDir ? await validateDedicatedAgentDir(options.agentDir) : undefined;
 	const selected = await resolveSelectedScenarios(options);
+	await cleanupStaleResultTemps(options.resultsPath);
 	const excludedOutputPaths = [
 		options.resultsPath,
 		options.resultsPath.replace(/\.json$/i, "") + ".md",

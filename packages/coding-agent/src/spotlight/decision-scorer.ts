@@ -8,7 +8,7 @@
  */
 import { estimateTextTokensHeuristic } from "@gajae-code/agent-core/compaction";
 import type { DecisionBackend, DecisionCredentialStore, DecisionResult } from "@gajae-code/ai/decision-client";
-import { DecisionClient } from "@gajae-code/ai/decision-client";
+import { DecisionClient, OPENAI_DEFAULT_MODEL, TYPESAFE_DEFAULT_MODEL } from "@gajae-code/ai/decision-client";
 import { Bm25SpotlightScorer } from "./bm25";
 import type { SpotlightCallContext, SpotlightDecisionFallbackMeta, SpotlightScorer } from "./types";
 
@@ -227,8 +227,9 @@ export class DecisionBlockSpotlightScorer implements SpotlightScorer {
 					description: choice.description === undefined ? undefined : redactText(choice.description),
 				})),
 			}));
-			// Mirrors DecisionClient's backend default model names for budget accounting.
-			const modelName = this.#options.model ?? (backend === "openai" ? "gpt-6-luna" : "jev-latest");
+			// Use DecisionClient's default model names for budget accounting.
+			const modelName =
+				this.#options.model ?? (backend === "openai" ? OPENAI_DEFAULT_MODEL : TYPESAFE_DEFAULT_MODEL);
 			const openAIEnvelope = JSON.stringify({
 				model: redactText(modelName),
 				input: redactedEvidence,

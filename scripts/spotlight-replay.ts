@@ -361,22 +361,47 @@ async function verifyHeldOutNewStages(
 		const raw = source.split("\n");
 		if (raw[raw.length - 1] === "") raw.pop();
 		const fenced = raw[0] === "<untrusted-content>" && raw[raw.length - 1] === "</untrusted-content>";
-		if (/Result limit reached; narrow paths|Showing files \d+-\d+ of \d+/.test(source)) {
+		const inner = fenced ? raw.slice(1, -1) : raw;
+		const displayEntries = inner
+			.map((line, index) => ({ line, physicalLine: index + (fenced ? 2 : 1) }))
+			.filter(entry => entry.line.trim().length > 0);
+		const expected =
+			matchMode === "formatted-search"
+				? displayEntries.map(entry => entry.line).filter(line => /^\*\d+\|/.test(line))
+				: matchMode === "find-paths"
+					? displayEntries
+							.map(entry => entry.line)
+							.filter(
+								line =>
+									!/^(?:Skipped missing paths:|find timed out after |No files found(?: matching pattern)?)/.test(line),
+							)
+					: displayEntries.map(entry => entry.line);
+		if (scenario.replay.toolKind === "bash" && scenario.slug.includes("log")) {
+			const bytes = Buffer.from(source, "utf-8");
+			const baselineBytes = bytes.byteLength;
+			const exact = buildExactLogPreview(bytes, { baselineBytes });
+			const lossy = buildLossyLogPreview(bytes, { baselineBytes, readPath: `${scenario.slug}.log` });
+			console.log(
+				`HELD-OUT PREVIEW ${scenario.slug}: exact=${exact.ok ? "ok" : exact.reason} lossy=${lossy.ok ? "ok" : lossy.reason}`,
+			);
+			if (!exact.ok && !lossy.ok) previewFailures.push(`preview ${scenario.slug}`);
+		}
+		const cappedNotice =
+			(scenario.replay.toolKind === "search" ||
+				scenario.replay.toolKind === "ast_grep" ||
+				scenario.replay.toolKind === "find") &&
+			raw.some(
+				line =>
+					/^Showing files \d+-\d+ of \d+/.test(line) ||
+					/^Result limit reached(?:;|$)/.test(line) ||
+					/^find timed out after /i.test(line) ||
+					/^\[Truncated/.test(line),
+			);
+		if (cappedNotice) {
 			exhaustiveSkippedCapped++;
 			console.log(`HELD-OUT EXHAUSTIVE SKIP ${scenario.slug}: capped source is excluded by production truncated-source guard`);
 			continue;
 		}
-		const inner = fenced ? raw.slice(1, -1) : raw;
-		const expected =
-			matchMode === "formatted-search"
-				? inner.filter(line => /^\*\d+\|/.test(line))
-				: matchMode === "find-paths"
-					? inner.filter(
-							line =>
-								line.trim().length > 0 &&
-								!/^(?:Skipped missing paths:|find timed out after |No files found(?: matching pattern)?)/.test(line),
-						)
-					: inner.filter(line => line.trim().length > 0);
 		let saved: string | undefined;
 		const built = await buildExhaustiveProjection({
 			sourceText: source,
@@ -394,9 +419,11 @@ async function verifyHeldOutNewStages(
 		const pageHeader = pageLines.find(line => line.startsWith("[exhaustive:"));
 		const pageFooter = pageLines.find(line => line.startsWith("[Page 1 shows"));
 		const pageBody = pageLines.filter(line => line !== pageHeader && line !== pageFooter);
-		const displayEntries = inner
-			.map((line, index) => ({ line, physicalLine: index + (fenced ? 2 : 1) }))
-			.filter(entry => entry.line.trim().length > 0);
+		const completeBody = pageLines.slice(1);
+		const completeMatches =
+			completeBody.length === displayEntries.length &&
+			completeBody.every((line, index) => displayEntries[index]?.line === line) &&
+			expected.every(line => completeBody.includes(line));
 		const prefixMatches = pageBody.every((line, index) => displayEntries[index]?.line === line);
 		const pageSpan = pageFooter?.match(/original output lines (\d+)-(\d+)/);
 		const pageSpanMatches =
@@ -411,23 +438,13 @@ async function verifyHeldOutNewStages(
 			built.projection.matchedLines === expected.length &&
 			(!fenced || fenceCount === 1) &&
 			(built.projection.completeInOutput
-				? expected.every(line => built.projection.text.includes(line))
+				? completeMatches
 				: saved === source &&
 					pageSpanMatches &&
 					built.projection.text.includes(`artifact://heldout-exhaustive:1-${raw.length}`) &&
 					(built.projection.text.startsWith("<untrusted-content>\n") || !fenced));
 		if (ok) exhaustivePassed++;
 		else previewFailures.push(`exhaustive ${scenario.slug}`);
-		if (scenario.replay.toolKind === "bash" && scenario.slug.includes("log")) {
-			const bytes = Buffer.from(source, "utf-8");
-			const baselineBytes = bytes.byteLength;
-			const exact = buildExactLogPreview(bytes, { baselineBytes });
-			const lossy = buildLossyLogPreview(bytes, { baselineBytes, readPath: `${scenario.slug}.log` });
-			console.log(
-				`HELD-OUT PREVIEW ${scenario.slug}: exact=${exact.ok ? "ok" : exact.reason} lossy=${lossy.ok ? "ok" : lossy.reason}`,
-			);
-			if (!exact.ok && !lossy.ok) previewFailures.push(`preview ${scenario.slug}`);
-		}
 	}
 	console.log(
 		`HELD-OUT EXHAUSTIVE/VERIFIED: ${exhaustivePassed}/${exhaustiveTotal} (capped fixtures skipped: ${exhaustiveSkippedCapped})`,
