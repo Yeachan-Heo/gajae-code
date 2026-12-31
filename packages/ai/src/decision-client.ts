@@ -432,56 +432,60 @@ function redactJsonValue(
 	redact: (text: string) => string,
 	ancestors: WeakSet<object>,
 ): { ok: true; value: DecisionJsonValue } | DecisionFailure {
-	if (value === null || typeof value === "boolean") return { ok: true, value };
-	if (typeof value === "number") {
-		if (!Number.isFinite(value)) return failure("invalid_request");
-		return { ok: true, value };
-	}
-	if (typeof value === "string") {
-		const redacted = applyRedaction(redact, value);
-		if (!redacted.ok) return redacted;
-		return { ok: true, value: redacted.value };
-	}
-	if (Array.isArray(value)) {
-		if (ancestors.has(value)) return failure("invalid_request");
-		ancestors.add(value);
-		try {
-			const result: DecisionJsonValue[] = [];
-			for (let index = 0; index < value.length; index++) {
-				if (!(index in value)) return failure("invalid_request");
-				const item = redactJsonValue(value[index], redact, ancestors);
-				if (!item.ok) return item;
-				result.push(item.value);
-			}
-			return { ok: true, value: result };
-		} finally {
-			ancestors.delete(value);
+	try {
+		if (value === null || typeof value === "boolean") return { ok: true, value };
+		if (typeof value === "number") {
+			if (!Number.isFinite(value)) return failure("invalid_request");
+			return { ok: true, value };
 		}
-	}
-	if (typeof value === "object") {
-		const prototype = Object.getPrototypeOf(value);
-		if (prototype !== Object.prototype && prototype !== null) return failure("invalid_request");
-		if (Object.getOwnPropertySymbols(value).length > 0) return failure("invalid_request");
-		if (ancestors.has(value)) return failure("invalid_request");
-		ancestors.add(value);
-		try {
-			const result = Object.create(null) as Record<string, DecisionJsonValue>;
-			const seenKeys = new Set<string>();
-			for (const key of Object.keys(value)) {
-				const redactedKey = applyRedaction(redact, key);
-				if (!redactedKey.ok) return redactedKey;
-				if (seenKeys.has(redactedKey.value)) return failure("redaction_failed");
-				seenKeys.add(redactedKey.value);
-				const child = redactJsonValue((value as Record<string, unknown>)[key], redact, ancestors);
-				if (!child.ok) return child;
-				result[redactedKey.value] = child.value;
-			}
-			return { ok: true, value: result };
-		} finally {
-			ancestors.delete(value);
+		if (typeof value === "string") {
+			const redacted = applyRedaction(redact, value);
+			if (!redacted.ok) return redacted;
+			return { ok: true, value: redacted.value };
 		}
+		if (Array.isArray(value)) {
+			if (ancestors.has(value)) return failure("invalid_request");
+			ancestors.add(value);
+			try {
+				const result: DecisionJsonValue[] = [];
+				for (let index = 0; index < value.length; index++) {
+					if (!(index in value)) return failure("invalid_request");
+					const item = redactJsonValue(value[index], redact, ancestors);
+					if (!item.ok) return item;
+					result.push(item.value);
+				}
+				return { ok: true, value: result };
+			} finally {
+				ancestors.delete(value);
+			}
+		}
+		if (typeof value === "object") {
+			const prototype = Object.getPrototypeOf(value);
+			if (prototype !== Object.prototype && prototype !== null) return failure("invalid_request");
+			if (Object.getOwnPropertySymbols(value).length > 0) return failure("invalid_request");
+			if (ancestors.has(value)) return failure("invalid_request");
+			ancestors.add(value);
+			try {
+				const result = Object.create(null) as Record<string, DecisionJsonValue>;
+				const seenKeys = new Set<string>();
+				for (const key of Object.keys(value)) {
+					const redactedKey = applyRedaction(redact, key);
+					if (!redactedKey.ok) return redactedKey;
+					if (seenKeys.has(redactedKey.value)) return failure("redaction_failed");
+					seenKeys.add(redactedKey.value);
+					const child = redactJsonValue((value as Record<string, unknown>)[key], redact, ancestors);
+					if (!child.ok) return child;
+					result[redactedKey.value] = child.value;
+				}
+				return { ok: true, value: result };
+			} finally {
+				ancestors.delete(value);
+			}
+		}
+		return failure("invalid_request");
+	} catch {
+		return failure("invalid_request");
 	}
-	return failure("invalid_request");
 }
 
 function prepareEvidence(

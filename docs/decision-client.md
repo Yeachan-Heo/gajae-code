@@ -60,7 +60,7 @@ servers or in-process fetch stubs.
 
 | Backend | Endpoint | Request format | Question limit | Default model | Credential type | Live-tested |
 | --- | --- | --- | --- | --- | --- | --- |
-| OpenAI Decisions | `POST https://api.openai.com/v1/decisions` (or `OPENAI_BASE_URL` captured routing) | OpenAI Decisions: `input`, array `questions` | 400 on `api.openai.com`; 64 default for custom OpenAI-compatible base URLs (caller may lower, or set an asserted 1–400 limit on custom endpoints) | `gpt-6-luna` | OpenAI API key: explicit `apiKey`, `AuthStorage` provider `openai`, or `OPENAI_API_KEY`; OAuth rejected | No |
+| OpenAI Decisions | `POST https://api.openai.com/v1/decisions` (or explicit `baseUrl` / captured `OPENAI_BASE_URL` routing) | OpenAI Decisions: `input`, array `questions` | 400 on `api.openai.com`; 64 default for custom OpenAI-compatible base URLs (caller may lower, or set an asserted 1–400 limit on custom endpoints) | `gpt-6-luna` | OpenAI API key: explicit `apiKey`, `AuthStorage` provider `openai`, or `OPENAI_API_KEY`; OAuth rejected | No |
 | OpenGateway | `POST https://apis.opengateway.ai/v1/decisions` (or captured `OPENGATEWAY_BASE_URL` / explicit `baseUrl`) | System One: `state`, object `questions`, `noul` | 64 by default; caller may lower via `maxQuestionsPerRequest` | `sionic-ai/decider-4b` (override with `model`) | OpenGateway API key: explicit `apiKey`, `AuthStorage` provider `opengateway`, or `OPENGATEWAY_API_KEY`; OAuth rejected | Only `@snowykr`'s prior PR #9118 OpenGateway run (3 question types, 64 questions, 65-question HTTP 400); that run used the old OpenAI-format path, so this System One backend is not live-tested |
 | TypeSafe System One | `POST https://api.typesafe.ai/v1/systemone` (or explicit `baseUrl`) | System One: `state`, object `questions`, `noul` | No documented question-count limit (64K/32K token context limits only); no batching unless `maxQuestionsPerRequest` is set | `jev-latest` | TypeSafe API key: explicit `apiKey` or `AuthStorage` provider `typesafe`; no provider environment mapping; OAuth rejected | No |
 
@@ -82,7 +82,8 @@ servers or in-process fetch stubs.
   descriptions or `null`, and `score` with a string criteria array (if both a level label
   and description are supplied, the criterion is `${label}: ${description}`). Answers are
   returned in an object keyed by question name; choice/score probabilities are objects,
-  score answers include a string `legend` and `confidence`, and usage includes
+  score answers include a string-valued `legend` object keyed by level index and
+  `confidence`, and usage includes
   `input_tokens`, `output_tokens`, and `total_tokens`. Boolean choice values and
   `refusal` answers are unsupported and fail explicitly rather than being emulated.
   Requests above 64 questions are split into batches.
@@ -143,8 +144,8 @@ credentials can call `/v1/decisions` is unverified, so the client fails closed
 (`unsupported_credential`) whenever the credential resolution reports an OAuth credential.
 
 `maxQuestionsPerRequest` defaults by endpoint: 400 for OpenAI's default `api.openai.com`
-endpoint, 64 for OpenAI-compatible custom base URLs, 64 for OpenGateway, no limit for
-TypeSafe, and 64 for an unknown custom OpenAI-compatible endpoint. The conservative 64-question default for unknown custom endpoints avoids
+endpoint, 64 for OpenGateway, no limit for TypeSafe, and 64 for unknown custom
+OpenAI-compatible base URLs (both explicit custom OpenAI base URLs and unknown endpoints). The conservative 64-question default for unknown custom endpoints avoids
 silently assuming a larger limit that would turn a valid large call into an HTTP 400.
 Callers may lower it; for an unknown custom endpoint they may also set it to a known
 limit up to 400. Values above OpenAI's 400 or OpenGateway's 64 maximum, or invalid values

@@ -1654,22 +1654,56 @@ console.log(JSON.stringify({ ok: result.ok, seen }));
 	test("OpenGateway reuses its existing provider id, base URL and environment credential", async () => {
 		expect(listEnvApiKeyNames("opengateway")).toEqual(["OPENGATEWAY_API_KEY"]);
 		const moduleUrl = pathToFileURL(path.resolve(import.meta.dir, "../src/decision-client.ts")).href;
+		const utilsUrl = pathToFileURL(path.resolve(import.meta.dir, "../../utils/src/env.ts")).href;
 		const script = `
 import { DecisionClient } from ${JSON.stringify(moduleUrl)};
+import { captureEndpointConfiguration } from ${JSON.stringify(utilsUrl)};
+const captured = captureEndpointConfiguration();
+Bun.env.OPENGATEWAY_BASE_URL = "https://later-live.example.test/v1";
+const response = () => Response.json({ model: "sionic-ai/decider-4b", answers: { is_urgent: { type: "noul", noul: 0.5 } }, usage: { input_tokens: 1, output_tokens: 0, total_tokens: 1 } });
 const capture = async options => {
 	const seen = [];
 	const client = new DecisionClient({
 		backend: "opengateway",
+		endpointConfiguration: captured,
 		...options,
 		fetch: async (input, init) => {
 			seen.push({ url: String(input), auth: new Headers(init?.headers).get("authorization") });
-			return Response.json({ model: "sionic-ai/decider-4b", answers: { is_urgent: { type: "noul", noul: 0.5 } }, usage: { input_tokens: 1, output_tokens: 0, total_tokens: 1 } });
+			return response();
 		},
 	});
 	const result = await client.decide({ evidence: "e", questions: [{ type: "predicate", name: "is_urgent", instructions: "?" }] });
 	return { ok: result.ok, seen };
 };
-console.log(JSON.stringify({ defaulted: await capture({}), explicit: await capture({ baseUrl: "https://explicit.example.test/v1" }) }));
+const auth = async () => {
+	const seen = [];
+	let lookup;
+	const client = new DecisionClient({
+		backend: "opengateway",
+		endpointConfiguration: captured,
+		authStorage: {
+			async getApiKey(provider, sessionId, options) {
+				lookup = { provider, baseUrl: options?.baseUrl };
+				return "stored-key";
+			},
+			async captureOAuthCredential(resolve) {
+				return { result: await resolve() };
+			},
+		},
+		fetch: async (input, init) => {
+			seen.push({ url: String(input), auth: new Headers(init?.headers).get("authorization") });
+			return response();
+		},
+	});
+	const result = await client.decide({ evidence: "e", questions: [{ type: "predicate", name: "is_urgent", instructions: "?" }] });
+	return { ok: result.ok, seen, lookup };
+};
+console.log(JSON.stringify({
+	defaulted: await capture({}),
+	explicit: await capture({ baseUrl: "https://explicit.example.test/v1" }),
+	explicitDefaultSlash: await capture({ baseUrl: "https://apis.opengateway.ai/v1/" }),
+	auth: await auth(),
+}));
 `;
 		const tempHome = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-decision-client-test-"));
 		try {
@@ -1705,6 +1739,20 @@ console.log(JSON.stringify({ defaulted: await capture({}), explicit: await captu
 						},
 					],
 				},
+				explicitDefaultSlash: {
+					ok: true,
+					seen: [
+						{
+							url: "https://gateway-proxy.example.test/v1/decisions",
+							auth: "Bearer opengateway-env-test-key",
+						},
+					],
+				},
+				auth: {
+					ok: true,
+					seen: [{ url: "https://gateway-proxy.example.test/v1/decisions", auth: "Bearer stored-key" }],
+					lookup: { provider: "opengateway", baseUrl: "https://gateway-proxy.example.test/v1" },
+				},
 			});
 			const defaulted = Bun.spawnSync(["bun", "-e", script], {
 				cwd: process.cwd(),
@@ -1731,6 +1779,20 @@ console.log(JSON.stringify({ defaulted: await capture({}), explicit: await captu
 							auth: "Bearer opengateway-env-test-key",
 						},
 					],
+				},
+				explicitDefaultSlash: {
+					ok: true,
+					seen: [
+						{
+							url: "https://apis.opengateway.ai/v1/decisions",
+							auth: "Bearer opengateway-env-test-key",
+						},
+					],
+				},
+				auth: {
+					ok: true,
+					seen: [{ url: "https://apis.opengateway.ai/v1/decisions", auth: "Bearer stored-key" }],
+					lookup: { provider: "opengateway", baseUrl: "https://apis.opengateway.ai/v1" },
 				},
 			});
 		} finally {
@@ -2019,12 +2081,28 @@ console.log(JSON.stringify({ defaulted: await capture({}), explicit: await captu
 		expect(requests).toBe(1);
 		const circular: Record<string, unknown> = {};
 		circular.self = circular;
-		const invalidEvidence: unknown[] = [null, 42, true, { value: undefined }, { value: NaN }, new Date(), circular];
+		const throwingEvidence = Object.defineProperty({}, "boom", {
+			enumerable: true,
+			get() {
+				throw new Error("getter failure");
+			},
+		});
+		const invalidEvidence: unknown[] = [
+			null,
+			42,
+			true,
+			{ value: undefined },
+			{ value: NaN },
+			new Date(),
+			circular,
+			throwingEvidence,
+		];
 		for (const evidence of invalidEvidence) {
 			const result = await client.decide({ evidence: evidence as DecisionEvidence, questions: [predicateQuestion] });
 			expect(result.ok).toBe(false);
 			if (!result.ok) expect(result.error.code).toBe("invalid_request");
 		}
+		expect(requests).toBe(1);
 		let openAiArrayRequests = 0;
 		const openAiArray = await new DecisionClient({
 			backend: "openai",
