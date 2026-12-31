@@ -1465,6 +1465,53 @@ test("a workspace refresh never shrinks the open conversation's transcript", asy
 	expect(shown?.messages).toEqual(selected.messages);
 });
 
+test("a refresh collected before fork exclusion cannot publish the private copy after branching", async () => {
+	const h = await controlledFixture();
+	const sessionId = h.session.id;
+	await h.call("prompt", { sessionId, text: "first turn" });
+	await h.call("prompt", { sessionId, text: "second turn" });
+	await h.refreshed();
+	const fork = sdk.forkEmbeddedSession;
+	const list = sdk.listEmbeddedProjectSessions;
+	const realpath = fs.realpath;
+	const collected = Promise.withResolvers<void>();
+	const resume = Promise.withResolvers<void>();
+	let copyPath: string | undefined;
+	let listing = false;
+	using inventory = vi.spyOn(sdk, "listEmbeddedProjectSessions").mockImplementation(async options => {
+		const result = await list(options);
+		listing = true;
+		return result;
+	});
+	using resolve = vi.spyOn(fs, "realpath").mockImplementation(
+		new Proxy(realpath, {
+			async apply(target, receiver, args) {
+				if (listing && args[0] === copyPath) {
+					listing = false;
+					collected.resolve();
+					await resume.promise;
+				}
+				return Reflect.apply(target, receiver, args);
+			},
+		}),
+	);
+	using publication = vi.spyOn(sdk, "forkEmbeddedSession").mockImplementation(async options => {
+		const manager = await fork(options);
+		copyPath = manager.getSessionFile();
+		await h.call("bootstrap");
+		await collected.promise;
+		return manager;
+	});
+	try {
+		await h.call("session.fork", { sessionId, entryId: h.lastUser() });
+	} finally {
+		resume.resolve();
+	}
+	await h.refreshed();
+	expect(h.snapshot().sessions).toHaveLength(2);
+	expect((await readCatalog(h.dataDir)).sessions).toHaveLength(2);
+}, 15_000);
+
 test("restart just before the branch catalog commit discovers the child but not its private copy", async () => {
 	const h = await controlledFixture();
 	const sessionId = h.session.id;

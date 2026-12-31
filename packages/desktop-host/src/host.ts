@@ -6824,11 +6824,7 @@ export class DesktopHost {
 				existing ||
 				desktop.includes(session) ||
 				ids.has(session.id) ||
-				// Includes a conversation still being created, whose catalog row has no SDK id yet.
-				this.#heldTranscripts.has(session.id) ||
-				this.#catalog.released?.includes(session.id) ||
-				this.#heldTranscripts.has(resolvedPath) ||
-				this.#deletedTranscripts.get(resolvedPath)?.has(session.id) === true ||
+				this.#excludedFromDiscovery(session.id, resolvedPath) ||
 				lineage.has(session.id) ||
 				lineage.has(resolvedPath)
 			)
@@ -6989,6 +6985,15 @@ export class DesktopHost {
 		else delete catalog.released;
 		return true;
 	}
+	#excludedFromDiscovery(id: string, file: string): boolean {
+		// Includes a conversation still being created, whose catalog row has no SDK id yet.
+		return (
+			this.#heldTranscripts.has(id) ||
+			this.#catalog.released?.includes(id) === true ||
+			this.#heldTranscripts.has(file) ||
+			this.#deletedTranscripts.get(file)?.has(id) === true
+		);
+	}
 	#holdTranscript(manager: SessionManager): void {
 		this.#heldTranscripts.add(manager.getSessionId());
 		const file = manager.getSessionFile();
@@ -7086,7 +7091,15 @@ export class DesktopHost {
 
 	/** Applies one discovery to the catalog and returns its undo, or undefined when nothing changed. */
 	#mergeDiscovered(project: DesktopProject, discovery: Discovery): (() => void) | undefined {
-		const { discovered, placed, updates } = discovery;
+		const { placed, updates } = discovery;
+		// Resolving a shared-store path yields. A fork may have claimed or excluded the
+		// transcript since inventory, so check again at the synchronous publication boundary.
+		const discovered = discovery.discovered.filter(
+			row =>
+				row.file &&
+				row.sessionId &&
+				!this.#excludedFromDiscovery(row.sessionId, this.#sessionPath(row.file, row.scope)),
+		);
 		const reversals: (() => void)[] = [];
 		for (const row of this.#catalog.sessions) {
 			const next = updates.get(row);
