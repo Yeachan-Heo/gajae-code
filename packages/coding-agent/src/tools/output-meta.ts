@@ -11,6 +11,7 @@ import type {
 	AgentToolResult,
 	AgentToolUpdateCallback,
 } from "@gajae-code/agent-core";
+import { estimateTextTokensHeuristic } from "@gajae-code/agent-core/compaction";
 import type { ImageContent, TextContent } from "@gajae-code/ai/core";
 import { getDefault, type Settings } from "../config/settings";
 import { formatGroupedDiagnosticMessages } from "../lsp/utils";
@@ -43,6 +44,8 @@ import {
 	spotlightTriggerBytes,
 } from "../spotlight/config";
 import { buildSpotlightCallContext } from "../spotlight/context";
+import { buildExhaustiveProjection } from "../spotlight/exhaustive";
+import { isEnumerativeRequest } from "../spotlight/intent";
 import { shapeSpotlightResultDetailed } from "../spotlight/shape";
 import type { SpotlightDecisionMeta, SpotlightShapingMeta } from "../spotlight/types";
 
@@ -1489,6 +1492,8 @@ interface OutputRedaction {
 	artifactMasker: ((text: string) => string) | undefined;
 	/** Stable tool-start secrets for the Spotlight scorer and call context. */
 	spotlightSecretSnapshot: OutboundSecretSnapshot | undefined;
+	/** True when secrets are enabled and loading/parsing failed; Spotlight must fail closed. */
+	secretsLoadFailed: boolean;
 }
 
 async function outputRedactionFor(settings: Settings): Promise<OutputRedaction> {
@@ -1515,6 +1520,7 @@ async function outputRedactionFor(settings: Settings): Promise<OutputRedaction> 
 		plainSecrets: plain.length > 0 ? plain : undefined,
 		artifactMasker,
 		spotlightSecretSnapshot: loaded.failed ? undefined : { entries: [...entries] },
+		secretsLoadFailed: loaded.failed,
 	};
 }
 
@@ -1652,12 +1658,6 @@ async function shapeSearchResultWithSpotlight(args: {
 	const baselineVisibleText = baselineBodyText + formatOutputNotice(existingMeta);
 	const postShapeNotice = formatOutputNotice(restMeta);
 
-	const scorer = await createSpotlightScorer(settings, config, args.secretSnapshot, {
-		...(context?.modelRegistry?.authStorage === undefined ? {} : { authStorage: context.modelRegistry.authStorage }),
-		...(context?.credentialSessionId === undefined ? {} : { credentialSessionId: context.credentialSessionId }),
-	});
-	if (!scorer) return skip("scorer-error");
-
 	let branch: SessionEntry[] = [];
 	try {
 		branch = context?.sessionManager?.getBranch() ?? [];
@@ -1671,8 +1671,69 @@ async function shapeSearchResultWithSpotlight(args: {
 		params: args.params,
 		redact: artifactMasker,
 	});
-
 	const capability = sessionArtifactCapability(context?.sessionManager);
+
+	if (config.exhaustiveEnabled && isEnumerativeRequest(callContext)) {
+		const projectionResult = await buildExhaustiveProjection({
+			sourceText,
+			signal: args.signal,
+			...(capability
+				? {
+						saveArtifact: (original: string): Promise<string | undefined> =>
+							saveMaskedSpotlightArtifact(capability, original, artifactMasker, toolName),
+					}
+				: {}),
+		});
+		if (projectionResult.ok) {
+			const projection = projectionResult.projection;
+			const decision: SpotlightDecisionMeta = stamp({
+				version: 1,
+				enabled: true,
+				stage: "exhaustive",
+				outcome: "projected",
+				reason: projection.completeInOutput ? "complete-list" : "pageable-original",
+				sourceBytes,
+				triggerBytes,
+				tokensBefore: estimateTextTokensHeuristic(baselineVisibleText),
+				tokensAfter: estimateTextTokensHeuristic(projection.text),
+				decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
+				exhaustive: {
+					matchedLines: projection.matchedLines,
+					outputBytes: Buffer.byteLength(projection.text, "utf-8"),
+					pageable: projection.pageable,
+					...(projection.pages === undefined ? {} : { pages: projection.pages }),
+					...(projection.artifactId === undefined ? {} : { artifactId: projection.artifactId }),
+					completeInOutput: projection.completeInOutput,
+				},
+				...(projection.artifactId === undefined ? {} : { artifactId: projection.artifactId }),
+			});
+			const newMeta: OutputMeta = { ...restMeta, spotlight: decision };
+			const newContent = result.content.map(block =>
+				block.type === "text" ? { ...block, text: projection.text } : block,
+			);
+			return {
+				result: {
+					...result,
+					content: newContent,
+					details: {
+						...(result.details ?? {}),
+						meta: newMeta,
+						...(typeof (result.details as { displayContent?: unknown } | undefined)?.displayContent === "string"
+							? { displayContent: projection.text }
+							: {}),
+					},
+				},
+				decision,
+			};
+		}
+	}
+
+	const scorer = await createSpotlightScorer(settings, config, args.secretSnapshot, {
+		...(context?.modelRegistry?.authStorage === undefined ? {} : { authStorage: context.modelRegistry.authStorage }),
+		...(context?.credentialSessionId === undefined ? {} : { credentialSessionId: context.credentialSessionId }),
+	});
+	if (!scorer) return skip("scorer-error");
+
 	const existingArtifactId = existingMeta?.truncation?.artifactId;
 	const outcome = await shapeSpotlightResultDetailed({
 		text: sourceText,
@@ -1684,6 +1745,8 @@ async function shapeSearchResultWithSpotlight(args: {
 		scorer,
 		signal: args.signal,
 		minBytes: config.minBytes,
+		guardsEnabled: config.guardsEnabled,
+		exhaustiveEnabled: config.exhaustiveEnabled,
 		artifact: {
 			// A baseline artifact may hold unmasked output; when secret masking is active,
 			// publish a fresh masked copy and name that artifact in the markers.
@@ -1735,11 +1798,13 @@ async function wrappedExecute(
 		let plainSecrets: readonly string[] | undefined;
 		let artifactMasker: ((text: string) => string) | undefined;
 		let spotlightSecretSnapshot: OutboundSecretSnapshot | undefined;
+		let secretsLoadFailed = false;
 		if (settings?.get("secrets.enabled") === true) {
 			const outputRedaction = await outputRedactionFor(settings);
 			plainSecrets = outputRedaction.plainSecrets;
 			artifactMasker = outputRedaction.artifactMasker;
 			spotlightSecretSnapshot = outputRedaction.spotlightSecretSnapshot;
+			secretsLoadFailed = outputRedaction.secretsLoadFailed;
 			throwIfAborted(signal);
 		}
 		const run = () => originalExecute.call(this, toolCallId, params, signal, onUpdate, context);
@@ -1768,6 +1833,17 @@ async function wrappedExecute(
 					reason: "disabled",
 					sourceBytes,
 					urlConfigured: false,
+					decisionFallback: { enabled: false, attempted: false },
+				};
+			} else if (secretsLoadFailed) {
+				spotlightDecision = {
+					version: 1,
+					enabled: true,
+					outcome: "skipped",
+					reason: "scorer-error",
+					sourceBytes,
+					triggerBytes: spotlightTriggerBytes(spotlightConfig, "search"),
+					...spotlightConfigProof(spotlightConfig),
 					decisionFallback: { enabled: false, attempted: false },
 				};
 			} else if (

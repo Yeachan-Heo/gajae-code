@@ -43,6 +43,37 @@ interface DecisionFallbackOptions {
 	readonly maxResponseBytes?: number;
 }
 
+function normalizedDecisionPattern(line: string): string {
+	return line
+		.replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "{{uuid}}")
+		.replace(/\b[0-9a-f]{12,}\b/gi, "{{hex}}")
+		.replace(/\d+(?:\.\d+)?/g, "{{n}}");
+}
+
+/** Compact payload for the decision model; never used as final model-visible output. */
+function compactBlockPayload(lines: readonly string[], maxChars: number): string {
+	const patterns = new Map<string, { count: number; sample: string }>();
+	for (const line of lines) {
+		const key = normalizedDecisionPattern(line);
+		const existing = patterns.get(key);
+		if (existing) {
+			existing.count++;
+		} else {
+			patterns.set(key, { count: 1, sample: line });
+		}
+	}
+	let payload: string;
+	if (patterns.size === lines.length) {
+		payload = lines.join("\n");
+	} else {
+		const compact = [...patterns.values()].map(entry =>
+			entry.count > 1 ? `[x${entry.count}] ${entry.sample}` : entry.sample,
+		);
+		payload = `${lines.length} lines, ${patterns.size} digit-normalized patterns:\n${compact.join("\n")}`;
+	}
+	return payload.length <= maxChars ? payload : payload.slice(0, maxChars);
+}
+
 function buildBlocks(
 	items: readonly string[],
 	options: {
@@ -74,7 +105,7 @@ function buildBlocks(
 			currentChars = 0;
 			return;
 		}
-		const text = currentLines.join("\n");
+		const text = compactBlockPayload(currentLines, options.maxBlockChars);
 		totalChars += text.length;
 		blocks.push({ itemIndexes: currentIndexes, text });
 		currentIndexes = [];
@@ -280,8 +311,28 @@ export class DecisionBlockSpotlightScorer implements SpotlightScorer {
 			);
 		}
 		const scores = Array.from<number>({ length: items.length }).fill(0);
+		// Selected block lines rank first; adjacent item lines get lower rank so the
+		// final selection includes neighbouring context without any score cutoff.
+		const selectedItems = new Set<number>();
 		for (const blockIndex of selectedBlocks) {
-			for (const itemIndex of blocksResult.blocks[blockIndex]!.itemIndexes) scores[itemIndex] = 1;
+			const block = blocksResult.blocks[blockIndex]!;
+			for (const itemIndex of block.itemIndexes) {
+				scores[itemIndex] = 2;
+				selectedItems.add(itemIndex);
+			}
+		}
+		for (const blockIndex of selectedBlocks) {
+			const block = blocksResult.blocks[blockIndex]!;
+			for (const neighbour of [block.itemIndexes[0]! - 1, block.itemIndexes[block.itemIndexes.length - 1]! + 1]) {
+				if (
+					neighbour >= 0 &&
+					neighbour < items.length &&
+					!selectedItems.has(neighbour) &&
+					scores[neighbour] === 0
+				) {
+					scores[neighbour] = 1;
+				}
+			}
 		}
 		this.#lastSkipReason = undefined;
 		this.#lastMeta = base("selected", { requests: 1, ...usage, elapsedMs });

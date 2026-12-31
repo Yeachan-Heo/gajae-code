@@ -80,14 +80,41 @@ export interface SpotlightDecisionFallbackMeta {
 	readonly errorCode?: string;
 }
 
+/** Local-only Spotlight preview/exhaustive diagnostics persisted with a tool result. */
+export interface SpotlightPreviewMeta {
+	readonly kind: "exact" | "lossy";
+	readonly inputBytes: number;
+	readonly outputBytes: number;
+	readonly inputLines: number;
+	readonly outputRecords: number;
+	readonly collapsedRuns: number;
+	readonly pageableOriginal?: boolean;
+}
+
+/** Local-only exhaustive projection diagnostics persisted with a tool result. */
+export interface SpotlightExhaustiveMeta {
+	readonly matchedLines: number;
+	readonly outputBytes: number;
+	readonly pageable: boolean;
+	readonly pages?: number;
+	readonly artifactId?: string;
+	readonly completeInOutput: boolean;
+}
+
 /** Local-only Spotlight decision metadata persisted with a tool result (never model-visible). */
 export interface SpotlightDecisionMeta {
 	readonly version: 1;
 	readonly enabled: boolean;
-	readonly outcome: "shaped" | "skipped";
+	readonly outcome: "shaped" | "skipped" | "previewed" | "projected";
+	/** Local pipeline stage that produced this record. */
+	readonly stage?: "shaping" | "preview" | "lossy-preview" | "exhaustive" | "decision";
 	readonly reason?: SpotlightSkipReason | string;
 	readonly sourceBytes: number;
 	readonly triggerBytes?: number;
+	/** Estimated tokens of today's model-visible output before this stage. */
+	readonly tokensBefore?: number;
+	/** Estimated tokens of the model-visible output after this stage. */
+	readonly tokensAfter?: number;
 	readonly candidateLines?: number;
 	readonly protectedLines?: number;
 	/** Effective scorer selected for this call, recorded locally as run-proof metadata. */
@@ -95,6 +122,9 @@ export interface SpotlightDecisionMeta {
 	/** Whether a Spotlight HTTP endpoint URL was configured for this call. */
 	readonly urlConfigured?: boolean;
 	readonly decisionFallback?: SpotlightDecisionFallbackMeta;
+	readonly preview?: SpotlightPreviewMeta;
+	readonly exhaustive?: SpotlightExhaustiveMeta;
+	readonly artifactId?: string;
 }
 
 /** Per-result shaping statistics persisted with the tool result metadata. */

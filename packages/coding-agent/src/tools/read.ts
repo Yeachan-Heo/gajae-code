@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@gajae-code/agent-core";
+import { estimateTextTokensHeuristic } from "@gajae-code/agent-core/compaction";
 import type { ImageContent, TextContent, VideoMetadataWireOutput, VideoReadMediaWireOutput } from "@gajae-code/ai/core";
 import { getVideoMediaBudget, VIDEO_LIMIT_DIAGNOSTIC } from "@gajae-code/ai/video-limits";
 import type { SummaryResult } from "@gajae-code/natives";
@@ -16,6 +17,7 @@ import {
 	untilAborted,
 } from "@gajae-code/utils";
 import * as z from "zod/v4";
+import type { Settings } from "../config/settings";
 import { isNotebookPath, readEditableNotebookText } from "../edit/notebook";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
 import { getActiveSkills } from "../extensibility/skills";
@@ -26,8 +28,10 @@ import type { InternalUrl } from "../internal-urls/types";
 import { getLanguageFromPath, type Theme } from "../modes/theme/theme";
 import readDescription from "../prompts/tools/read.md" with { type: "text" };
 import type { ToolSession } from "../sdk";
+import type { SessionEntry } from "../session/session-manager";
 import type { ReadSegment, ReadWindow, TruncationDirection, TruncationResult } from "../session/streaming-output";
 import {
+	activeOutputRedactor,
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
 	formatMiddleElisionMarker,
@@ -37,6 +41,16 @@ import {
 	truncateTailBytes,
 	truncateTextWithSecretAwareness,
 } from "../session/streaming-output";
+import { resolveSpotlightConfig, resolveSpotlightDecisionConfig, spotlightConfigProof } from "../spotlight/config";
+import { buildSpotlightCallContext } from "../spotlight/context";
+import { isEnumerativeRequest } from "../spotlight/intent";
+import {
+	buildExactLogPreview,
+	buildLossyLogPreview,
+	SPOTLIGHT_LOG_PREVIEW_MAX_BYTES,
+	SPOTLIGHT_LOG_PREVIEW_MAX_LINES,
+} from "../spotlight/log-preview";
+import type { SpotlightCallContext, SpotlightDecisionMeta } from "../spotlight/types";
 import { fileHyperlink, renderCodeCell, renderMarkdownCell, renderStatusLine, tryResolveInternalUrlSync } from "../tui";
 import { CachedOutputBlock } from "../tui/output-block";
 import { audioMimeType, createAudioReference, isAudioOnlyWebm, prepareAudio } from "../utils/audio";
@@ -474,6 +488,140 @@ function formatSummaryCapFooter(
 	const directionPart = direction === "head" ? "" : `; truncation: ${direction}`;
 	return `[Summary truncated at ${Math.ceil(maxBytes / 1024)} KiB${directionPart}; re-read ${readPath}:1-${totalLines} or ${readPath}:raw for the full source]`;
 }
+interface LogPreviewReadApplication {
+	readonly text: string;
+	readonly decision: SpotlightDecisionMeta;
+}
+
+function countLogNewlines(text: string): number {
+	let count = 0;
+	for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) === 10) count++;
+	return count;
+}
+
+export async function tryLogReadPreview(args: {
+	readonly readPath: string;
+	readonly fileSize: number;
+	readonly totalFileLines: number;
+	readonly rawCapture: RawByteCapture | undefined;
+	readonly baselineOutputText: string;
+	readonly lineNumbers: boolean;
+	readonly config: ReturnType<typeof resolveSpotlightConfig>;
+	readonly settings: Settings;
+	readonly callContext: SpotlightCallContext;
+	readonly columnTruncated: number;
+}): Promise<LogPreviewReadApplication | null> {
+	const { config } = args;
+	if (!config) return null;
+	const sourceBytes = args.fileSize;
+	const tokensBefore = estimateTextTokensHeuristic(args.baselineOutputText);
+	const decisionFallbackEnabled =
+		config.url === undefined && resolveSpotlightDecisionConfig(args.settings) !== undefined;
+	const stamp = (decision: SpotlightDecisionMeta): SpotlightDecisionMeta => ({
+		...decision,
+		...spotlightConfigProof(config),
+		decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
+	});
+	const skip = (reason: string): LogPreviewReadApplication => ({
+		text: args.baselineOutputText,
+		decision: stamp({
+			version: 1,
+			enabled: true,
+			stage: "preview",
+			outcome: "skipped",
+			reason,
+			sourceBytes,
+			tokensBefore,
+			tokensAfter: tokensBefore,
+		}),
+	});
+
+	if (args.columnTruncated > 0) return skip("column-truncated");
+	if (args.rawCapture === undefined || args.rawCapture.overflow) return skip("bytes-limit");
+	if (args.totalFileLines > SPOTLIGHT_LOG_PREVIEW_MAX_LINES) return skip("lines-limit");
+	if (args.rawCapture.changed === true || args.rawCapture.totalBytes !== args.fileSize) {
+		return skip("file-changed-during-read");
+	}
+	if (sourceBytes > SPOTLIGHT_LOG_PREVIEW_MAX_BYTES) return skip("bytes-limit");
+	const raw = Buffer.concat(args.rawCapture.chunks, args.rawCapture.totalBytes);
+	let source = raw;
+	let decoded: string;
+	try {
+		decoded = new TextDecoder("utf-8", { fatal: true }).decode(raw);
+	} catch {
+		return skip("invalid-utf8");
+	}
+	if (decoded.includes("\n<<<<<<< ") || decoded.startsWith("<<<<<<< ")) return skip("conflict-markers");
+	const redactor = activeOutputRedactor();
+	if (redactor) {
+		const masked = redactor(decoded);
+		if (countLogNewlines(masked) !== countLogNewlines(decoded)) return skip("redaction-layout-change");
+		source = Buffer.from(masked, "utf-8");
+		if (source.byteLength > SPOTLIGHT_LOG_PREVIEW_MAX_BYTES) return skip("bytes-limit");
+	}
+
+	const baselineBytes = Buffer.byteLength(args.baselineOutputText, "utf-8");
+	const exact = buildExactLogPreview(source, {
+		numbered: args.lineNumbers,
+		baselineBytes,
+	});
+	if (exact.ok) {
+		const preview = exact.preview;
+		const decision = stamp({
+			version: 1,
+			enabled: true,
+			stage: "preview",
+			outcome: "previewed",
+			reason: "exact-reversible",
+			sourceBytes,
+			tokensBefore,
+			tokensAfter: estimateTextTokensHeuristic(preview.text),
+			preview: {
+				kind: "exact",
+				inputBytes: raw.byteLength,
+				outputBytes: preview.outputBytes,
+				inputLines: preview.inputLines,
+				outputRecords: preview.outputRecords,
+				collapsedRuns: preview.collapsedRuns,
+			},
+		});
+		return { text: preview.text, decision };
+	}
+
+	if (config.lossyPreviewEnabled) {
+		if (isEnumerativeRequest(args.callContext)) return skip("lossy-not-allowed-enumerative");
+		const lossy = buildLossyLogPreview(source, {
+			numbered: args.lineNumbers,
+			baselineBytes,
+			readPath: args.readPath,
+		});
+		if (lossy.ok) {
+			const preview = lossy.preview;
+			const decision = stamp({
+				version: 1,
+				enabled: true,
+				stage: "lossy-preview",
+				outcome: "previewed",
+				reason: "lossy-high-variation",
+				sourceBytes,
+				tokensBefore,
+				tokensAfter: estimateTextTokensHeuristic(preview.text),
+				preview: {
+					kind: "lossy",
+					inputBytes: raw.byteLength,
+					outputBytes: preview.outputBytes,
+					inputLines: preview.inputLines,
+					outputRecords: preview.outputRecords,
+					collapsedRuns: 0,
+				},
+			});
+			return { text: preview.text, decision };
+		}
+		return skip(`lossy-${lossy.reason}`);
+	}
+	return skip(exact.reason);
+}
+
 const READ_CHUNK_SIZE = 8 * 1024;
 
 /**
@@ -510,6 +658,14 @@ function expandRangeWithContext(
 	};
 }
 
+export interface RawByteCapture {
+	readonly maxBytes: number;
+	readonly chunks: Buffer[];
+	totalBytes: number;
+	overflow: boolean;
+	changed?: boolean;
+}
+
 export async function streamLinesFromFile(
 	filePath: string,
 	startLine: number,
@@ -519,6 +675,7 @@ export async function streamLinesFromFile(
 	signal?: AbortSignal,
 	collect: "head" | "tail" | "both" = "head",
 	collectEndExclusive: number | null = null,
+	rawCapture?: RawByteCapture,
 ): Promise<{
 	lines: string[];
 	totalFileLines: number;
@@ -840,10 +997,22 @@ export async function streamLinesFromFile(
 
 	try {
 		fileHandle = await openFileInsideActiveWorkspace(filePath);
+		const rawInitialStat = rawCapture ? await fileHandle.stat() : undefined;
 		while (true) {
 			throwIfAborted(signal);
 			const { bytesRead } = await fileHandle.read(bufferChunk, 0, bufferChunk.length, null);
 			if (bytesRead === 0) break;
+			if (rawCapture) {
+				rawCapture.totalBytes += bytesRead;
+				if (!rawCapture.overflow) {
+					if (rawCapture.totalBytes > rawCapture.maxBytes) {
+						rawCapture.overflow = true;
+						rawCapture.chunks.length = 0;
+					} else {
+						rawCapture.chunks.push(Buffer.from(bufferChunk.subarray(0, bytesRead)));
+					}
+				}
+			}
 
 			sawAnyByte = true;
 			const chunk = bufferChunk.subarray(0, bytesRead);
@@ -859,6 +1028,12 @@ export async function streamLinesFromFile(
 				}
 			}
 			if (start < chunk.length) appendSegment(chunk.subarray(start));
+		}
+		if (rawCapture && rawInitialStat) {
+			const rawFinalStat = await fileHandle.stat();
+			if (rawFinalStat.size !== rawInitialStat.size || rawFinalStat.mtimeMs !== rawInitialStat.mtimeMs) {
+				rawCapture.changed = true;
+			}
 		}
 	} finally {
 		if (fileHandle) await fileHandle.close();
@@ -3120,6 +3295,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		let content: Array<TextContent | ImageContent> | undefined;
 		let details: ReadToolDetails = {};
 		let sourcePath: string | undefined;
+		let logPreviewDecision: SpotlightDecisionMeta | undefined;
 		let columnTruncated = 0;
 		let truncationInfo:
 			| {
@@ -3359,6 +3535,38 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 					const collectMode = localDirection === "head" ? "head" : localDirection === "last" ? "tail" : "both";
 					const collectEndExclusive =
 						rawSelector || isBareReceipt ? null : startLine + effectiveLimit + leadingContext + trailingContext;
+					const previewConfig = resolveSpotlightConfig(this.session.settings);
+					const logPreviewCandidate =
+						isBareReceipt &&
+						parsed.kind === "none" &&
+						!rawSelector &&
+						params.truncation === undefined &&
+						absolutePath.toLowerCase().endsWith(".log") &&
+						previewConfig !== undefined &&
+						(previewConfig.previewEnabled || previewConfig.lossyPreviewEnabled);
+					const rawCapture: RawByteCapture | undefined = logPreviewCandidate
+						? {
+								maxBytes: SPOTLIGHT_LOG_PREVIEW_MAX_BYTES,
+								chunks: [],
+								totalBytes: 0,
+								overflow: false,
+							}
+						: undefined;
+					let logPreviewCallContext: SpotlightCallContext | undefined;
+					if (logPreviewCandidate) {
+						let branch: SessionEntry[] = [];
+						try {
+							branch = _toolContext?.sessionManager?.getBranch() ?? [];
+						} catch {
+							branch = [];
+						}
+						logPreviewCallContext = buildSpotlightCallContext({
+							branch,
+							toolName: "read",
+							toolCallId: _toolCallId,
+							params,
+						});
+					}
 
 					const streamResult = await streamLinesFromFile(
 						absolutePath,
@@ -3369,6 +3577,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 						signal,
 						collectMode,
 						collectEndExclusive,
+						rawCapture,
 					);
 
 					const {
@@ -3621,6 +3830,39 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 
 						content = [{ type: "text", text: outputText }];
 					}
+					if (
+						logPreviewCandidate &&
+						previewConfig !== undefined &&
+						logPreviewCallContext !== undefined &&
+						details.truncation?.firstLineExceedsLimit !== true
+					) {
+						const firstBlock = content.find((block): block is TextContent => block.type === "text");
+						if (firstBlock) {
+							const applied = await tryLogReadPreview({
+								readPath: localReadPath,
+								fileSize,
+								totalFileLines,
+								rawCapture,
+								baselineOutputText: firstBlock.text,
+								lineNumbers: displayMode.lineNumbers,
+								config: previewConfig,
+								settings: this.session.settings,
+								callContext: logPreviewCallContext,
+								columnTruncated,
+							});
+							if (applied) {
+								logPreviewDecision = applied.decision;
+								if (applied.decision.outcome === "previewed") {
+									firstBlock.text = applied.text;
+									details.displayContent = { text: applied.text, startLine: 1 };
+									delete details.truncation;
+									truncationInfo = undefined;
+									directionalWindow = undefined;
+									details.spillEligible = false;
+								}
+							}
+						}
+					}
 				}
 			}
 		}
@@ -3639,6 +3881,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		const resultBuilder = toolResult(details).content(content);
 		if (sourcePath) {
 			resultBuilder.sourcePath(sourcePath);
+		}
+		if (logPreviewDecision) {
+			resultBuilder.spotlightDecision(logPreviewDecision);
 		}
 		if (truncationInfo) {
 			resultBuilder.truncation(truncationInfo.result, truncationInfo.options);

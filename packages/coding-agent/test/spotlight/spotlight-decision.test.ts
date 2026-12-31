@@ -272,6 +272,10 @@ describe("opt-in decision-model fallback", () => {
 		const disabledScorer = await createSpotlightScorer(Settings.isolated({ "spotlight.enabled": true }), {
 			timeoutMs: 2_000,
 			minBytes: 2_600,
+			previewEnabled: true,
+			lossyPreviewEnabled: false,
+			guardsEnabled: true,
+			exhaustiveEnabled: true,
 		});
 		expect(disabledScorer).toBeInstanceOf(Bm25SpotlightScorer);
 		const config = resolveSpotlightDecisionConfig(
@@ -357,6 +361,74 @@ describe("opt-in decision-model fallback", () => {
 			outcome: "selected",
 		});
 		expect(outcome.decision.decisionFallback?.elapsedMs).toBeGreaterThanOrEqual(0);
+	});
+
+	test("sends compact redacted blocks, ranks neighbours below selected lines, and keeps original output lines", async () => {
+		const lines = Array.from({ length: 90 }, (_, index) => {
+			const n = index + 1;
+			if (n >= 41 && n <= 48) return `row ${n} disk failure marker padding padding padding`;
+			return `row ${n} noise event payload ${n} padding padding padding`;
+		});
+		const text = `<untrusted-content>\n${lines.join("\n")}\n</untrusted-content>`;
+		let capturedQuestions: Array<{ name: string; instructions: string }> = [];
+		const server = serverWith(request => {
+			capturedQuestions = (request.body?.questions ?? []) as Array<{ name: string; instructions: string }>;
+			return choiceAnswers(capturedQuestions, question =>
+				question.instructions.includes("disk failure marker") ? "relevant" : "irrelevant",
+			);
+		});
+		const scorer = new DecisionBlockSpotlightScorer({
+			backend: "openai",
+			baseUrl: `${server.url}/v1`,
+			authStorage: fakeAuthStorage("test-key"),
+			timeoutMs: 2_000,
+			blockLines: 8,
+			maxBlockChars: 1_000,
+			redact: value => value,
+		});
+		const scores = await scorer.score(
+			lines,
+			makeContext({
+				task: "Why is the disk failing?",
+				intent: "disk failure",
+				searchTerms: "zzzzqqqqunmatchable",
+			}),
+		);
+		expect(scores).not.toBeNull();
+		if (!scores) return;
+		expect(capturedQuestions.length).toBeLessThanOrEqual(SPOTLIGHT_DECISION_MAX_BLOCKS);
+		expect(capturedQuestions.some(question => question.instructions.includes("digit-normalized patterns"))).toBe(
+			true,
+		);
+		expect(capturedQuestions.every(question => question.instructions.length <= 1_000)).toBe(true);
+		expect(scores.slice(40, 48).every(score => score === 2)).toBe(true);
+		expect(scores[39]).toBe(1);
+		expect(scores[48]).toBe(1);
+		expect(scores.every(score => score === 0 || score === 1 || score === 2)).toBe(true);
+
+		const wrapper = new Bm25DecisionFallbackScorer({
+			backend: "openai",
+			baseUrl: `${server.url}/v1`,
+			authStorage: fakeAuthStorage("test-key"),
+			timeoutMs: 2_000,
+		});
+		const outcome = await shapeSpotlightResultDetailed({
+			text,
+			baselineText: text,
+			toolKind: "search",
+			context: makeContext({ searchTerms: "zzzzqqqqunmatchable" }),
+			scorer: wrapper,
+			minBytes: 1,
+			artifact: { save: async () => "art-neighbor" },
+		});
+		expect(outcome.decision.decisionFallback).toMatchObject({ outcome: "selected" });
+		expect(server.requests).toHaveLength(2);
+		expect(outcome.shaped).not.toBeNull();
+		if (!outcome.shaped) return;
+		expect(outcome.shaped.text).toContain("row 41 disk failure marker");
+		expect(outcome.shaped.text).toContain("row 40 noise event payload 40");
+		expect(outcome.shaped.text).toContain("row 49 noise event payload 49");
+		expect(outcome.shaped.text).not.toContain("{{n}}");
 	});
 
 	test("uses the redaction callback for every outbound string", async () => {

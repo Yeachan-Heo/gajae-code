@@ -18,6 +18,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { analyzeSessionLines } from "./spotlight-artifact-reopen";
+import { extractSessionRecords } from "./export-spotlight-records";
 import { loadScenarios, materializeStartingState, type Scenario } from "./spotlight-scenarios-lib";
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -31,7 +32,78 @@ const DEFAULT_RETRY_DELAY_MS = 1_000;
 const DEFAULT_MAX_RUN_MS = 15 * 60_000;
 const GATE_FOOTER = "—\n*[repo owner's gaebal-gajae (clawdbot) 🦞]*";
 
-type Arm = "off" | "on";
+interface ArmSettings {
+	readonly enabled: boolean;
+	readonly previewEnabled?: boolean;
+	readonly lossyPreviewEnabled?: boolean;
+	readonly guardsEnabled?: boolean;
+	readonly exhaustiveEnabled?: boolean;
+	readonly decisionEnabled?: boolean;
+}
+
+const ARM_SETTINGS = {
+	off: { enabled: false },
+	on: {
+		enabled: true,
+		previewEnabled: true,
+		lossyPreviewEnabled: false,
+		guardsEnabled: true,
+		exhaustiveEnabled: true,
+		decisionEnabled: false,
+	},
+	"on-no-preview": {
+		enabled: true,
+		previewEnabled: false,
+		lossyPreviewEnabled: false,
+		guardsEnabled: true,
+		exhaustiveEnabled: true,
+		decisionEnabled: false,
+	},
+	"on-no-guards": {
+		enabled: true,
+		previewEnabled: true,
+		lossyPreviewEnabled: false,
+		guardsEnabled: false,
+		exhaustiveEnabled: true,
+		decisionEnabled: false,
+	},
+	"on-no-exhaustive": {
+		enabled: true,
+		previewEnabled: true,
+		lossyPreviewEnabled: false,
+		guardsEnabled: true,
+		exhaustiveEnabled: false,
+		decisionEnabled: false,
+	},
+	"on-no-features": {
+		enabled: true,
+		previewEnabled: false,
+		lossyPreviewEnabled: false,
+		guardsEnabled: false,
+		exhaustiveEnabled: false,
+		decisionEnabled: false,
+	},
+	"on-lossy": {
+		enabled: true,
+		previewEnabled: true,
+		lossyPreviewEnabled: true,
+		guardsEnabled: true,
+		exhaustiveEnabled: true,
+		decisionEnabled: false,
+	},
+	"on-decision": {
+		enabled: true,
+		previewEnabled: true,
+		lossyPreviewEnabled: false,
+		guardsEnabled: true,
+		exhaustiveEnabled: true,
+		decisionEnabled: true,
+	},
+} as const satisfies Record<string, ArmSettings>;
+
+type Arm = keyof typeof ARM_SETTINGS;
+const DEFAULT_ARMS: readonly Arm[] = ["off", "on"];
+const ARM_NAMES = Object.keys(ARM_SETTINGS) as Arm[];
 
 interface RunnerOptions {
 	readonly model: string;
@@ -46,6 +118,8 @@ interface RunnerOptions {
 	readonly maxInvalidAttempts: number;
 	readonly retryDelayMs: number;
 	readonly maxRunMs: number;
+	readonly arms: readonly Arm[];
+	readonly recordsOut?: string;
 }
 
 interface RunMetrics {
@@ -95,6 +169,7 @@ interface ResultsState {
 	readonly smoke: boolean;
 	readonly scenarioIds: readonly number[];
 	readonly runsPerArm: number;
+	readonly arms: readonly Arm[];
 	readonly createdAt: string;
 	updatedAt: string;
 	readonly runs: CompletedRun[];
@@ -107,6 +182,10 @@ interface SpotlightStateEntry {
 	readonly scorer?: string;
 	readonly urlConfigured?: boolean;
 	readonly decisionFallbackEnabled?: boolean;
+	readonly previewEnabled?: boolean;
+	readonly lossyPreviewEnabled?: boolean;
+	readonly guardsEnabled?: boolean;
+	readonly exhaustiveEnabled?: boolean;
 }
 
 interface ToolSpotlightEvidence {
@@ -183,6 +262,8 @@ function parseOptions(argv: readonly string[]): RunnerOptions {
 	let maxInvalidAttempts = DEFAULT_MAX_INVALID_ATTEMPTS;
 	let retryDelayMs = DEFAULT_RETRY_DELAY_MS;
 	let maxRunMs = DEFAULT_MAX_RUN_MS;
+	let arms: Arm[] | undefined;
+	let recordsOut: string | undefined;
 
 	for (let i = 0; i < argv.length; i++) {
 		const arg = argv[i]!;
@@ -237,6 +318,25 @@ function parseOptions(argv: readonly string[]): RunnerOptions {
 			case "--max-run-ms":
 				maxRunMs = integerOption(arg, nextValue(arg), 1);
 				break;
+			case "--arms": {
+				const names = nextValue(arg)
+					.split(",")
+					.map(value => value.trim())
+					.filter(Boolean);
+				if (names.length === 0) throw new RunnerUsageError("--arms requires at least one arm profile");
+				const parsed: Arm[] = [];
+				for (const name of names) {
+					if (!ARM_NAMES.includes(name as Arm)) {
+						throw new RunnerUsageError(`Unknown arm profile: ${name}; valid: ${ARM_NAMES.join(", ")}`);
+					}
+					if (!parsed.includes(name as Arm)) parsed.push(name as Arm);
+				}
+				arms = parsed;
+				break;
+			}
+			case "--records-out":
+				recordsOut = path.resolve(process.cwd(), nextValue(arg));
+				break;
 			default:
 				throw new RunnerUsageError(`Unknown option: ${arg}`);
 		}
@@ -267,6 +367,8 @@ function parseOptions(argv: readonly string[]): RunnerOptions {
 		maxInvalidAttempts,
 		retryDelayMs,
 		maxRunMs,
+		arms: arms ?? DEFAULT_ARMS,
+		...(recordsOut === undefined ? {} : { recordsOut }),
 	};
 }
 
@@ -287,6 +389,8 @@ Options:
   --max-invalid-attempts <n>   Attempts per slot for provider/login/transient invalid runs (default 3)
   --retry-delay-ms <n>         Delay between invalid attempts (default 1000)
   --max-run-ms <n>             Wall-clock limit per run (default ${DEFAULT_MAX_RUN_MS})
+  --arms <list>                Comma-separated arm profiles (default off,on). Available: ${ARM_NAMES.join(", ")}
+  --records-out <file>         Append local Spotlight stage/preview/exhaustive/decision records as JSONL before cleanup
   --help                       Show this help`);
 }
 
@@ -422,12 +526,21 @@ function selectScenarios(scenarios: readonly Scenario[], filter: readonly string
 }
 
 export function spotlightEnabledYaml(original: string | undefined, enabled: boolean): string {
-	const value = enabled ? "true" : "false";
-	if (original === undefined || original.length === 0) return `spotlight:\n  enabled: ${value}\n`;
-	const eol = original.includes("\r\n") ? "\r\n" : "\n";
-	const endsWithNewline = original.endsWith("\n");
-	const lines = original.split(/\r?\n/);
-	if (endsWithNewline) lines.pop();
+	return setSpotlightLeafYaml(original, ["enabled"], enabled ? "true" : "false");
+}
+
+function escapeRegExp(value: string): string {
+	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function setSpotlightLeafYaml(original: string | undefined, keys: readonly string[], value: string): string {
+	const source = original ?? "";
+	const eol = source.includes("\r\n") ? "\r\n" : "\n";
+	const hadContent = source.length > 0;
+	const endsWithNewline = source.length === 0 || source.endsWith("\n");
+	const lines = source.length === 0 ? [] : source.split(/\r?\n/);
+	if (source.length > 0 && endsWithNewline) lines.pop();
+
 	let blockStart = -1;
 	for (let i = 0; i < lines.length; i++) {
 		if (/^spotlight:\s*(?:#.*)?$/.test(lines[i]!)) {
@@ -436,31 +549,120 @@ export function spotlightEnabledYaml(original: string | undefined, enabled: bool
 		}
 	}
 	if (blockStart === -1) {
-		if (lines.length > 0 && lines[lines.length - 1]!.trim().length > 0) lines.push("");
-		else if (lines.length === 1 && lines[0]!.trim() === "") lines.pop();
-		lines.push("spotlight:", `  enabled: ${value}`);
-		return lines.join(eol) + (endsWithNewline ? eol : eol);
+		if (lines.length > 0 && lines[lines.length - 1]!.trim().length > 0 && hadContent) lines.push("");
+		lines.push("spotlight:");
+		blockStart = lines.length - 1;
 	}
 	let blockEnd = blockStart + 1;
+	let lastBlockContent = blockStart;
 	while (blockEnd < lines.length) {
 		const line = lines[blockEnd]!;
-		if (line.trim().length === 0 || /^[ \t]/.test(line)) blockEnd++;
-		else break;
+		if (line.trim().length === 0) {
+			blockEnd++;
+			continue;
+		}
+		if (!/^[ \t]/.test(line)) break;
+		lastBlockContent = blockEnd;
+		blockEnd++;
 	}
-	let enabledLine = -1;
-	for (let i = blockStart + 1; i < blockEnd; i++) {
-		if (/^[ \t]+enabled\s*:/.test(lines[i]!)) {
-			enabledLine = i;
-			break;
+	const insertBlockPos = lastBlockContent + 1;
+
+	const childIndent = (() => {
+		let best = "  ";
+		let bestLength = Number.POSITIVE_INFINITY;
+		for (let i = blockStart + 1; i < insertBlockPos; i++) {
+			const line = lines[i]!;
+			if (line.trim().startsWith("#")) continue;
+			const match = /^([ \t]+)\S/.exec(line);
+			if (match && match[1]!.length < bestLength) {
+				best = match[1]!;
+				bestLength = best.length;
+			}
+		}
+		return best;
+	})();
+
+	if (keys.length === 1) {
+		const leafKey = keys[0]!;
+		const leafPattern = new RegExp(`^${escapeRegExp(childIndent)}${escapeRegExp(leafKey)}\\s*:`);
+		let leafLine = -1;
+		for (let i = blockStart + 1; i < insertBlockPos; i++) {
+			if (leafPattern.test(lines[i]!)) {
+				leafLine = i;
+				break;
+			}
+		}
+		if (leafLine >= 0) {
+			const indent = /^([ \t]+)/.exec(lines[leafLine]!)?.[1] ?? childIndent;
+			lines[leafLine] = `${indent}${leafKey}: ${value}`;
+		} else {
+			lines.splice(insertBlockPos, 0, `${childIndent}${leafKey}: ${value}`);
+		}
+	} else {
+		const [group, leaf] = keys as [string, string];
+		const groupPattern = new RegExp(`^${escapeRegExp(childIndent)}${escapeRegExp(group)}\\s*:(?:\\s*#.*)?$`);
+		let groupLine = -1;
+		const groupIndent = childIndent;
+		for (let i = blockStart + 1; i < insertBlockPos; i++) {
+			if (groupPattern.test(lines[i]!)) {
+				groupLine = i;
+				break;
+			}
+		}
+		if (groupLine === -1) {
+			lines.splice(insertBlockPos, 0, `${childIndent}${group}:`, `${childIndent}  ${leaf}: ${value}`);
+		} else {
+			let groupEnd = groupLine + 1;
+			let lastGroupContent = groupLine;
+			while (groupEnd < lines.length) {
+				const line = lines[groupEnd]!;
+				if (line.trim().length === 0) {
+					groupEnd++;
+					continue;
+				}
+				const indent = /^([ \t]*)/.exec(line)?.[1]?.length ?? 0;
+				if (indent <= groupIndent.length) break;
+				lastGroupContent = groupEnd;
+				groupEnd++;
+			}
+			const groupInsertPos = lastGroupContent + 1;
+			let leafIndent = `${groupIndent}  `;
+			let leafIndentLength = Number.POSITIVE_INFINITY;
+			for (let i = groupLine + 1; i < groupInsertPos; i++) {
+				const line = lines[i]!;
+				if (line.trim().startsWith("#")) continue;
+				const match = /^([ \t]+)\S/.exec(line);
+				if (match && match[1]!.length < leafIndentLength) {
+					leafIndent = match[1]!;
+					leafIndentLength = leafIndent.length;
+				}
+			}
+			const leafPattern = new RegExp(`^${escapeRegExp(leafIndent)}${escapeRegExp(leaf)}\\s*:`);
+			let leafLine = -1;
+			for (let i = groupLine + 1; i < groupInsertPos; i++) {
+				if (leafPattern.test(lines[i]!)) {
+					leafLine = i;
+					break;
+				}
+			}
+			if (leafLine >= 0) lines[leafLine] = `${leafIndent}${leaf}: ${value}`;
+			else lines.splice(groupInsertPos, 0, `${leafIndent}${leaf}: ${value}`);
 		}
 	}
-	if (enabledLine >= 0) {
-		const indent = /^([ \t]+)/.exec(lines[enabledLine]!)?.[1] ?? "  ";
-		lines[enabledLine] = `${indent}enabled: ${value}`;
-	} else {
-		lines.splice(blockStart + 1, 0, `  enabled: ${value}`);
+	return lines.join(eol) + (endsWithNewline || source.length > 0 ? eol : eol);
+}
+
+export function spotlightArmYaml(original: string | undefined, arm: Arm): string {
+	const settings: ArmSettings = ARM_SETTINGS[arm];
+	let next = setSpotlightLeafYaml(original, ["enabled"], settings.enabled ? "true" : "false");
+	if (settings.enabled) {
+		next = setSpotlightLeafYaml(next, ["preview", "enabled"], settings.previewEnabled ? "true" : "false");
+		next = setSpotlightLeafYaml(next, ["preview", "lossy"], settings.lossyPreviewEnabled ? "true" : "false");
+		next = setSpotlightLeafYaml(next, ["guards", "enabled"], settings.guardsEnabled ? "true" : "false");
+		next = setSpotlightLeafYaml(next, ["exhaustive", "enabled"], settings.exhaustiveEnabled ? "true" : "false");
+		next = setSpotlightLeafYaml(next, ["decision", "enabled"], settings.decisionEnabled ? "true" : "false");
 	}
-	return lines.join(eol) + (endsWithNewline || blockStart !== -1 ? eol : "");
+	return next;
 }
 
 interface ConfigLease {
@@ -468,7 +670,7 @@ interface ConfigLease {
 	readonly restore: () => Promise<void>;
 }
 
-async function applySpotlightConfig(agentDir: string, enabled: boolean, temporary: boolean): Promise<ConfigLease> {
+async function applySpotlightConfig(agentDir: string, arm: Arm, temporary: boolean): Promise<ConfigLease> {
 	const configPath = path.join(agentDir, "config.yml");
 	let original: string | undefined;
 	let originalMode: number | undefined;
@@ -481,7 +683,7 @@ async function applySpotlightConfig(agentDir: string, enabled: boolean, temporar
 	} catch {
 		original = undefined;
 	}
-	const next = spotlightEnabledYaml(original, enabled);
+	const next = spotlightArmYaml(original, arm);
 	await Bun.write(configPath, next);
 	if (originalMode !== undefined) await fs.chmod(configPath, originalMode).catch(() => undefined);
 	return {
@@ -506,6 +708,10 @@ function parseSpotlightState(value: unknown): SpotlightStateEntry | undefined {
 		...(typeof value.decisionFallbackEnabled === "boolean"
 			? { decisionFallbackEnabled: value.decisionFallbackEnabled }
 			: {}),
+		...(typeof value.previewEnabled === "boolean" ? { previewEnabled: value.previewEnabled } : {}),
+		...(typeof value.lossyPreviewEnabled === "boolean" ? { lossyPreviewEnabled: value.lossyPreviewEnabled } : {}),
+		...(typeof value.guardsEnabled === "boolean" ? { guardsEnabled: value.guardsEnabled } : {}),
+		...(typeof value.exhaustiveEnabled === "boolean" ? { exhaustiveEnabled: value.exhaustiveEnabled } : {}),
 	};
 }
 
@@ -722,6 +928,7 @@ function proofValidation(
 	analysis: SessionAnalysis,
 	arm: Arm,
 ): { ok: true } | { ok: false; reason: string } {
+	const settings: ArmSettings = ARM_SETTINGS[arm];
 	if (analysis.spotlightStates.length === 0) return { ok: false, reason: "missing-spotlight-state" };
 	for (const state of analysis.spotlightStates) {
 		if (arm === "off") {
@@ -730,7 +937,21 @@ function proofValidation(
 			if (state.enabled !== true) return { ok: false, reason: "spotlight-disabled-in-on-run" };
 			if (state.scorer !== "bm25") return { ok: false, reason: "scorer-not-builtin-bm25" };
 			if (state.urlConfigured !== false) return { ok: false, reason: "spotlight-url-configured" };
-			if (state.decisionFallbackEnabled === true) return { ok: false, reason: "decision-fallback-enabled" };
+			if (state.previewEnabled !== undefined && state.previewEnabled !== settings.previewEnabled) {
+				return { ok: false, reason: "preview-switch-mismatch" };
+			}
+			if (state.lossyPreviewEnabled !== undefined && state.lossyPreviewEnabled !== settings.lossyPreviewEnabled) {
+				return { ok: false, reason: "lossy-preview-switch-mismatch" };
+			}
+			if (state.guardsEnabled !== undefined && state.guardsEnabled !== settings.guardsEnabled) {
+				return { ok: false, reason: "guards-switch-mismatch" };
+			}
+			if (state.exhaustiveEnabled !== undefined && state.exhaustiveEnabled !== settings.exhaustiveEnabled) {
+				return { ok: false, reason: "exhaustive-switch-mismatch" };
+			}
+			if (settings.decisionEnabled !== true && state.decisionFallbackEnabled === true) {
+				return { ok: false, reason: "decision-fallback-enabled" };
+			}
 		}
 	}
 	if (arm === "off") {
@@ -746,7 +967,7 @@ function proofValidation(
 				return { ok: false, reason: "tool-scorer-not-builtin-bm25" };
 			}
 			if (evidence.urlConfigured === true) return { ok: false, reason: "tool-spotlight-url-configured" };
-			if (evidence.decisionFallbackEnabled === true) {
+			if (settings.decisionEnabled !== true && evidence.decisionFallbackEnabled === true) {
 				return { ok: false, reason: "tool-decision-fallback-enabled" };
 			}
 		}
@@ -962,15 +1183,16 @@ function classifyInvalidRun(args: {
 function plannedSlots(
 	scenarios: readonly Scenario[],
 	runsPerArm: number,
+	arms: readonly Arm[],
 ): Array<{ scenario: Scenario; arm: Arm; runIndex: number; orderIndex: number }> {
 	const result: Array<{ scenario: Scenario; arm: Arm; runIndex: number; orderIndex: number }> = [];
 	for (let scenarioOrder = 0; scenarioOrder < scenarios.length; scenarioOrder++) {
 		const scenario = scenarios[scenarioOrder]!;
-		const start: Arm = scenarioOrder % 2 === 0 ? "off" : "on";
 		let orderIndex = 0;
 		for (let runIndex = 0; runIndex < runsPerArm; runIndex++) {
-			for (let pair = 0; pair < 2; pair++) {
-				const arm: Arm = pair === 0 ? start : start === "off" ? "on" : "off";
+			const startIndex = (scenarioOrder + runIndex) % arms.length;
+			for (let offset = 0; offset < arms.length; offset++) {
+				const arm = arms[(startIndex + offset) % arms.length]!;
 				result.push({
 					scenario,
 					arm,
@@ -1011,7 +1233,18 @@ function validateResultsState(value: unknown): ResultsState {
 	) {
 		throw new RunnerStopError("Result file is missing required fields");
 	}
-	return value as unknown as ResultsState;
+	let arms: Arm[] = [...DEFAULT_ARMS];
+	if (value.arms !== undefined) {
+		if (!Array.isArray(value.arms) || value.arms.length === 0) throw new RunnerStopError("Result file has invalid arms");
+		arms = [];
+		for (const arm of value.arms) {
+			if (typeof arm !== "string" || !ARM_NAMES.includes(arm as Arm)) {
+				throw new RunnerStopError("Result file has an unknown arm profile");
+			}
+			if (!arms.includes(arm as Arm)) arms.push(arm as Arm);
+		}
+	}
+	return { ...value, arms } as unknown as ResultsState;
 }
 
 function formatNumber(value: number): string {
@@ -1044,15 +1277,19 @@ function runSort(a: CompletedRun, b: CompletedRun): number {
 
 function buildMarkdown(state: ResultsState): string {
 	const runs = [...state.runs].sort(runSort);
-	const byTask = new Map<number, { slug: string; off: CompletedRun[]; on: CompletedRun[] }>();
+	const byTask = new Map<number, { slug: string; byArm: Map<Arm, CompletedRun[]> }>();
 	for (const run of runs) {
 		let group = byTask.get(run.scenarioId);
 		if (!group) {
-			group = { slug: run.scenarioSlug, off: [], on: [] };
+			group = { slug: run.scenarioSlug, byArm: new Map() };
 			byTask.set(run.scenarioId, group);
 		}
-		group[run.arm].push(run);
+		const armRuns = group.byArm.get(run.arm) ?? [];
+		armRuns.push(run);
+		group.byArm.set(run.arm, armRuns);
 	}
+	const runsFor = (group: { byArm: Map<Arm, CompletedRun[]> }, arm: Arm): CompletedRun[] =>
+		group.byArm.get(arm) ?? [];
 	const lines: string[] = [];
 	lines.push("### Spotlight live comparison");
 	lines.push(
@@ -1061,10 +1298,21 @@ function buildMarkdown(state: ResultsState): string {
 	lines.push(`- Model: \`${state.model}\``);
 	lines.push(`- OS: ${state.platform} ${state.osRelease} (${state.arch})`);
 	lines.push(
-		`- Mode: ${state.smoke ? "smoke (1 run/arm, selected scenario)" : `${state.runsPerArm} runs/arm, alternating, sequential`}`,
+		`- Mode: ${state.smoke ? "smoke (1 run/arm, selected scenario)" : `${state.runsPerArm} runs/arm, alternating, sequential`}${state.arms.length === 2 && state.arms[0] === "off" && state.arms[1] === "on" ? "" : `; arms ${state.arms.join(", ")}`}`,
 	);
-	lines.push(`- Valid runs: ${runs.length}/${state.scenarioIds.length * state.runsPerArm * 2}`);
+	lines.push(`- Valid runs: ${runs.length}/${state.scenarioIds.length * state.runsPerArm * state.arms.length}`);
 	lines.push(`- Invalid attempts retried: ${state.invalidAttempts.length}`);
+	lines.push("");
+	lines.push("#### Arm settings");
+	lines.push("| Arm | spotlight.enabled | spotlight.preview.enabled | spotlight.preview.lossy | spotlight.guards.enabled | spotlight.exhaustive.enabled | spotlight.decision.enabled |");
+	lines.push("| --- | --- | --- | --- | --- | --- | --- |");
+	for (const arm of state.arms) {
+		const settings: ArmSettings = ARM_SETTINGS[arm];
+		const show = (value: boolean | undefined) => (value === undefined ? "unchanged" : value ? "true" : "false");
+		lines.push(
+			`| ${arm} | ${settings.enabled ? "true" : "false"} | ${show(settings.previewEnabled)} | ${show(settings.lossyPreviewEnabled)} | ${show(settings.guardsEnabled)} | ${show(settings.exhaustiveEnabled)} | ${show(settings.decisionEnabled)} |`,
+		);
+	}
 	lines.push("");
 	lines.push("#### Every run");
 	lines.push(
@@ -1083,8 +1331,8 @@ function buildMarkdown(state: ResultsState): string {
 	);
 	lines.push("| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
 	for (const [taskId, group] of [...byTask.entries()].sort((a, b) => a[0] - b[0])) {
-		for (const arm of ["off", "on"] as const) {
-			const armRuns = group[arm];
+		for (const arm of state.arms) {
+			const armRuns = runsFor(group, arm);
 			const passed = armRuns.filter(run => run.passed).length;
 			const reopenResults = medianValue(armRuns, run => run.metrics.reopenedResults);
 			const reopenCalls = medianValue(armRuns, run => run.metrics.reopenCalls);
@@ -1110,9 +1358,11 @@ function buildMarkdown(state: ResultsState): string {
 		let regression = false;
 		const regressionTasks: number[] = [];
 		for (const [taskId, group] of byTask) {
-			const offPassed = group.off.filter(run => run.passed).length;
-			const onPassed = group.on.filter(run => run.passed).length;
-			if (offPassed === 3 && group.on.length - onPassed >= 2) {
+			const offRuns = runsFor(group, "off");
+			const onRuns = runsFor(group, "on");
+			const offPassed = offRuns.filter(run => run.passed).length;
+			const onPassed = onRuns.filter(run => run.passed).length;
+			if (offPassed === 3 && onRuns.length - onPassed >= 2) {
 				regression = true;
 				regressionTasks.push(taskId);
 			}
@@ -1132,12 +1382,14 @@ function buildMarkdown(state: ResultsState): string {
 		let complete = true;
 		for (let taskId = 1; taskId <= 11; taskId++) {
 			const group = byTask.get(taskId);
-			if (!group || group.off.length !== 3 || group.on.length !== 3) {
+			const offRuns = group ? runsFor(group, "off") : [];
+			const onRuns = group ? runsFor(group, "on") : [];
+			if (!group || offRuns.length !== 3 || onRuns.length !== 3) {
 				complete = false;
 				break;
 			}
-			const off = medianMetric(group.off, "totalInputTokens");
-			const on = medianMetric(group.on, "totalInputTokens");
+			const off = medianMetric(offRuns, "totalInputTokens");
+			const on = medianMetric(onRuns, "totalInputTokens");
 			if (off === null || on === null) {
 				complete = false;
 				break;
@@ -1160,9 +1412,9 @@ function buildMarkdown(state: ResultsState): string {
 	let task12Evidence = "not measured (requires task 12 at 3 runs/arm)";
 	if (fullRun) {
 		const group = byTask.get(12);
-		if (group && group.off.length === 3 && group.on.length === 3) {
-			const off = medianMetric(group.off, "totalInputTokens");
-			const on = medianMetric(group.on, "totalInputTokens");
+		if (group && runsFor(group, "off").length === 3 && runsFor(group, "on").length === 3) {
+			const off = medianMetric(runsFor(group, "off"), "totalInputTokens");
+			const on = medianMetric(runsFor(group, "on"), "totalInputTokens");
 			if (off !== null && on !== null && off > 0) {
 				const increase = ((on - off) / off) * 100;
 				task12Gate = increase <= 2 ? "pass" : "fail";
@@ -1214,7 +1466,7 @@ async function runOneAttempt(args: {
 	let lease: ConfigLease | undefined;
 	try {
 		await materializeStartingState(scenario, projectDir);
-		lease = await applySpotlightConfig(agentDir, arm === "on", agentDirMode === "temporary");
+		lease = await applySpotlightConfig(agentDir, arm, agentDirMode === "temporary");
 		const raw = await spawnGjcRun({ options, scenario, arm, agentDir, projectDir, sessionDir });
 		const session = await readSessionAnalysis(sessionDir);
 		const totalTokens = session.analysis?.usage.totalTokens ?? 0;
@@ -1241,6 +1493,11 @@ async function runOneAttempt(args: {
 		}
 		const analysis = session.analysis!;
 		const evaluated = await evaluateChecks(scenario, analysis, projectDir);
+		if (options.recordsOut) {
+			const exported = extractSessionRecords(analysis.lines, { scenario: scenario.id, arm, runIndex });
+			await fs.mkdir(path.dirname(options.recordsOut), { recursive: true });
+			await fs.appendFile(options.recordsOut, `${JSON.stringify(exported)}\n`);
+		}
 		const metrics: RunMetrics = {
 			uncachedInputTokens: analysis.usage.uncachedInputTokens,
 			cachedInputTokens: analysis.usage.cachedInputTokens,
@@ -1314,6 +1571,9 @@ async function main(): Promise<void> {
 		if (state.scenarioIds.join(",") !== scenarioIds.join(",")) {
 			throw new RunnerUsageError("--resume result file used a different scenario set");
 		}
+		if (state.arms.join(",") !== options.arms.join(",")) {
+			throw new RunnerUsageError("--resume result file used different arm profiles");
+		}
 		state.abortedReason = undefined;
 	} else {
 		try {
@@ -1333,6 +1593,7 @@ async function main(): Promise<void> {
 			smoke: selected.smoke,
 			scenarioIds,
 			runsPerArm,
+			arms: [...options.arms],
 			createdAt: new Date().toISOString(),
 			updatedAt: new Date().toISOString(),
 			runs: [],
@@ -1341,7 +1602,7 @@ async function main(): Promise<void> {
 	}
 	await atomicWriteJson(options.resultsPath, state);
 
-	const slots = plannedSlots(selected.scenarios, runsPerArm);
+	const slots = plannedSlots(selected.scenarios, runsPerArm, options.arms);
 	const completedKeys = new Set(state.runs.map(run => runKey(run.scenarioId, run.arm, run.runIndex)));
 	const removeSignalHandlers = installSignalHandlers();
 	try {
@@ -1398,7 +1659,7 @@ async function main(): Promise<void> {
 	} finally {
 		removeSignalHandlers();
 	}
-	const expectedRuns = selected.scenarios.length * runsPerArm * 2;
+	const expectedRuns = selected.scenarios.length * runsPerArm * options.arms.length;
 	if (state.runs.length !== expectedRuns) {
 		throw new RunnerStopError(`Expected ${expectedRuns} completed runs, found ${state.runs.length}`);
 	}

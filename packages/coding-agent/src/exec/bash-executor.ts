@@ -4,6 +4,7 @@
  * Uses brush-core via native bindings for shell execution.
  */
 import * as fs from "node:fs/promises";
+import { estimateTextTokensHeuristic } from "@gajae-code/agent-core/compaction";
 import type { DecisionCredentialStore } from "@gajae-code/ai/decision-client";
 import type {
 	MinimizerOptions,
@@ -39,6 +40,8 @@ import {
 	spotlightConfigProof,
 	spotlightTriggerBytes,
 } from "../spotlight/config";
+import { buildExhaustiveProjection } from "../spotlight/exhaustive";
+import { isEnumerativeRequest } from "../spotlight/intent";
 import { countSpotlightSourceNewlines, shapeSpotlightResultDetailed } from "../spotlight/shape";
 import type { SpotlightCallContext, SpotlightDecisionMeta, SpotlightShapingMeta } from "../spotlight/types";
 import { type ConfineNetworkMode, sandboxedShellCommand } from "../tools/confine-sandbox";
@@ -690,6 +693,8 @@ export async function shapeBashWithSpotlight(input: {
 			scorer,
 			signal: input.signal,
 			minBytes: input.config.minBytes,
+			guardsEnabled: input.config.guardsEnabled,
+			exhaustiveEnabled: input.config.exhaustiveEnabled,
 			artifact: {
 				existingId: existingArtifactId,
 				// Publish only after scoring and a viable first selection exist, so a scorer
@@ -1147,15 +1152,111 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		const spotlightSource = spotlightRequested && !minimized ? sink.peekProcessedOutput() : undefined;
 		const summary = await sink.dump();
 		let spotlightShape: BashSpotlightShapeResult | undefined;
-		let spotlightDecision: SpotlightDecisionMeta;
+		let spotlightDecision: SpotlightDecisionMeta | undefined;
+		let spotlightProjection:
+			| {
+					text: string;
+					outputLines: number;
+					outputBytes: number;
+					artifactId?: string;
+					totalLines: number;
+					totalBytes: number;
+			  }
+			| undefined;
+		let spotlightContextValue: SpotlightCallContext | undefined;
+		let spotlightContextLoaded = false;
+		const loadSpotlightContext = async (): Promise<SpotlightCallContext | undefined> => {
+			if (spotlightContextLoaded) return spotlightContextValue;
+			spotlightContextLoaded = true;
+			spotlightContextValue =
+				typeof spotlightContextOption === "function" ? await spotlightContextOption() : spotlightContextOption;
+			return spotlightContextValue;
+		};
 		const decisionFallbackEnabled =
 			spotlightConfig !== undefined &&
 			spotlightConfig.url === undefined &&
 			resolveSpotlightDecisionConfig(settings) !== undefined;
 		if (spotlightConfig && spotlightSource?.complete && spotlightSource.text.length > 0 && !minimized) {
-			const context =
-				typeof spotlightContextOption === "function" ? await spotlightContextOption() : spotlightContextOption;
-			if (context && !spotlightSecretSnapshotFailed) {
+			const context = await loadSpotlightContext();
+			if (
+				context &&
+				spotlightConfig.exhaustiveEnabled &&
+				isEnumerativeRequest(context) &&
+				!spotlightSecretSnapshotFailed
+			) {
+				const baselineMeta = new OutputMetaBuilder();
+				baselineMeta.truncationFromSummary(summary, { direction: "tail" });
+				const baselineText = options?.baselineIncludesTruncationNotice
+					? `${summary.output}${formatOutputNotice(baselineMeta.get())}`
+					: summary.output;
+				const projectionResult = await buildExhaustiveProjection({
+					sourceText: spotlightSource.text,
+					signal: options?.signal,
+					...(options?.artifactPublisher
+						? {
+								saveArtifact: async (original: string): Promise<string | undefined> => {
+									if (!options.artifactPublisher || options.signal?.aborted) return undefined;
+									const outcome = await awaitBoundedArtifactOperation(() =>
+										options.artifactPublisher!(original, {
+											totalBytes: Buffer.byteLength(original, "utf-8"),
+											omittedBytes: 0,
+										}),
+									);
+									if (outcome.status !== "settled") return undefined;
+									const published = outcome.value;
+									if (published.status !== "published" || published.artifactId.length === 0) return undefined;
+									return published.artifactId;
+								},
+							}
+						: {}),
+				});
+				if (projectionResult.ok) {
+					const projection = projectionResult.projection;
+					spotlightProjection = {
+						text: projection.text,
+						outputLines: outputLineCount(projection.text),
+						outputBytes: Buffer.byteLength(projection.text, "utf-8"),
+						...(projection.artifactId === undefined ? {} : { artifactId: projection.artifactId }),
+						totalLines: projection.matchedLines,
+						totalBytes: Buffer.byteLength(projection.text, "utf-8"),
+					};
+					spotlightDecision = {
+						version: 1,
+						enabled: true,
+						stage: "exhaustive",
+						outcome: "projected",
+						reason: projection.completeInOutput ? "complete-list" : "pageable-original",
+						sourceBytes: Buffer.byteLength(spotlightSource.text, "utf-8"),
+						triggerBytes: spotlightTriggerBytes(spotlightConfig, "bash"),
+						tokensBefore: estimateTextTokensHeuristic(baselineText),
+						tokensAfter: estimateTextTokensHeuristic(projection.text),
+						...spotlightConfigProof(spotlightConfig),
+						decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
+						exhaustive: {
+							matchedLines: projection.matchedLines,
+							outputBytes: Buffer.byteLength(projection.text, "utf-8"),
+							pageable: projection.pageable,
+							...(projection.pages === undefined ? {} : { pages: projection.pages }),
+							...(projection.artifactId === undefined ? {} : { artifactId: projection.artifactId }),
+							completeInOutput: projection.completeInOutput,
+						},
+						...(projection.artifactId === undefined ? {} : { artifactId: projection.artifactId }),
+					};
+				} else if (projectionResult.reason === "aborted") {
+					spotlightDecision = {
+						version: 1,
+						enabled: true,
+						stage: "shaping",
+						outcome: "skipped",
+						reason: "aborted",
+						sourceBytes: Buffer.byteLength(spotlightSource.text, "utf-8"),
+						triggerBytes: spotlightTriggerBytes(spotlightConfig, "bash"),
+						...spotlightConfigProof(spotlightConfig),
+						decisionFallback: { enabled: false, attempted: false },
+					};
+				}
+			}
+			if (!spotlightDecision && context && !spotlightSecretSnapshotFailed) {
 				const baselineMeta = new OutputMetaBuilder();
 				baselineMeta.truncationFromSummary(summary, { direction: "tail" });
 				const baselineText = options?.baselineIncludesTruncationNotice
@@ -1181,7 +1282,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				});
 				spotlightShape = outcome.shaped;
 				spotlightDecision = outcome.decision;
-			} else {
+			} else if (!spotlightDecision) {
 				spotlightDecision = {
 					version: 1,
 					enabled: true,
@@ -1223,6 +1324,15 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
 			};
 		}
+		const finalSpotlightDecision: SpotlightDecisionMeta = spotlightDecision ?? {
+			version: 1,
+			enabled: spotlightConfig !== undefined,
+			outcome: "skipped",
+			reason: spotlightConfig === undefined ? "disabled" : "not-eligible",
+			sourceBytes: Buffer.byteLength(spotlightSource?.text ?? "", "utf-8"),
+			...(spotlightConfig === undefined ? { urlConfigured: false } : spotlightConfigProof(spotlightConfig)),
+			decisionFallback: { enabled: false, attempted: false },
+		};
 		const saveNotice = minimizedSaveResult ? minimizedSaveNotice(minimizedSaveResult, summary) : undefined;
 		const artifactFailureDiagnostic =
 			minimizedSaveResult?.status === "failed"
@@ -1233,6 +1343,19 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			...(winner.result.signal ? { signal: winner.result.signal } : {}),
 			cancelled: false,
 			...summary,
+			...(spotlightProjection
+				? {
+						output: spotlightProjection.text,
+						outputLines: spotlightProjection.outputLines,
+						outputBytes: spotlightProjection.outputBytes,
+						...(spotlightProjection.artifactId === undefined
+							? {}
+							: { artifactId: spotlightProjection.artifactId }),
+						totalLines: spotlightProjection.totalLines,
+						totalBytes: spotlightProjection.totalBytes,
+						truncated: false,
+					}
+				: {}),
 			...(spotlightShape
 				? {
 						output: spotlightShape.text,
@@ -1245,7 +1368,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				: {}),
 			...(artifactFailureDiagnostic !== undefined ? { artifactFailureDiagnostic } : {}),
 			...(saveNotice ? { output: appendModelNotice(summary.output, saveNotice) } : {}),
-			spotlight: spotlightDecision,
+			spotlight: finalSpotlightDecision,
 		};
 	} catch (err) {
 		resetSession = true;

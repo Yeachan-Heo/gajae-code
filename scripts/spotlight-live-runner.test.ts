@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { spotlightEnabledYaml } from "./spotlight-live-runner";
+import { spotlightArmYaml, spotlightEnabledYaml } from "./spotlight-live-runner";
 
 const RUNNER = path.join(import.meta.dir, "spotlight-live-runner.ts");
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
@@ -172,6 +172,52 @@ describe("Spotlight live runner fake-server harness", () => {
 		expect(await Bun.file(resultsPath).text()).not.toContain(os.homedir());
 	}, 60_000);
 
+	test("ON-only ablation arms record exact settings and local records before cleanup", async () => {
+		const server = startFakeModelServer();
+		const agent = await makeAgentDir(server.url);
+		const root = await tempRoot("spotlight-live-runner-ablation-");
+		const resultsPath = path.join(root, "results.json");
+		const recordsPath = path.join(root, "records.jsonl");
+		const result = await runRunner([
+			"--model",
+			"fake/test-model",
+			"--agent-dir",
+			agent.dir,
+			"--scenario",
+			"12",
+			"--smoke",
+			"--arms",
+			"on,on-no-preview",
+			"--records-out",
+			recordsPath,
+			"--results",
+			resultsPath,
+		]);
+		expect(result.exitCode).toBe(0);
+		const state = JSON.parse(await Bun.file(resultsPath).text());
+		expect(state.arms).toEqual(["on", "on-no-preview"]);
+		expect(state.runs).toHaveLength(2);
+		expect(await Bun.file(agent.configPath).text()).toBe(agent.originalConfig);
+		const markdown = await Bun.file(resultsPath.replace(/\.json$/, ".md")).text();
+		expect(markdown).toContain("#### Arm settings");
+		expect(markdown).toContain("on-no-preview");
+		expect(markdown).toContain("Valid runs: 2/2");
+		const recordLines = (await Bun.file(recordsPath).text()).trim().split("\n");
+		expect(recordLines).toHaveLength(2);
+		for (const line of recordLines) {
+			const exported = JSON.parse(line);
+			expect(exported.mainModelRequests).toBeGreaterThan(0);
+			expect(exported.modelRequests).toBeGreaterThanOrEqual(exported.mainModelRequests);
+			for (const record of exported.records) {
+				expect(typeof record.stage).toBe("string");
+				expect(typeof record.reason).toBe("string");
+				expect(record).toHaveProperty("tokensBefore");
+				expect(record).toHaveProperty("tokensAfter");
+				expect(record).toHaveProperty("followUpReads");
+			}
+		}
+	}, 60_000);
+
 	test("resume keeps finished runs and retries only the missing slot", async () => {
 		const server = startFakeModelServer();
 		const agent = await makeAgentDir(server.url);
@@ -316,5 +362,14 @@ describe("Spotlight live runner fake-server harness", () => {
 			"# keep\nmodel: openai/gpt\nspotlight:\n  url: http://127.0.0.1:9/score\n  enabled: true\ntheme: dark\n",
 		);
 		expect(spotlightEnabledYaml("theme: dark\n", true)).toContain("spotlight:\n  enabled: true");
+		const nested =
+			"theme: dark\nspotlight:\n  decision:\n    enabled: true\n    model: tiny\n  enabled: false\n";
+		const topOnly = spotlightEnabledYaml(nested, true);
+		expect(topOnly).toContain("  decision:\n    enabled: true\n    model: tiny\n  enabled: true\n");
+		const arm = spotlightArmYaml(nested, "on");
+		expect(arm).toContain("theme: dark\n");
+		expect(arm).toContain("  enabled: true\n  preview:\n    enabled: true\n");
+		expect(arm).toContain("  decision:\n    enabled: false\n    model: tiny\n");
+		expect(arm).toContain("  preview:\n    enabled: true\n    lossy: false\n");
 	});
 });

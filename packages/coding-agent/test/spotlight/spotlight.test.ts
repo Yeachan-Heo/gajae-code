@@ -294,12 +294,24 @@ describe("Spotlight HTTP client", () => {
 		expect(resolveSpotlightConfig(Settings.isolated({ "spotlight.enabled": true }))).toEqual({
 			timeoutMs: 2_000,
 			minBytes: SPOTLIGHT_MIN_BYTES_DEFAULT,
+			previewEnabled: true,
+			lossyPreviewEnabled: false,
+			guardsEnabled: true,
+			exhaustiveEnabled: true,
 		});
 		expect(
 			resolveSpotlightConfig(
 				Settings.isolated({ "spotlight.enabled": true, "spotlight.url": "http://127.0.0.1:9/score" }),
 			),
-		).toEqual({ url: "http://127.0.0.1:9/score", timeoutMs: 2_000, minBytes: SPOTLIGHT_MIN_BYTES_DEFAULT });
+		).toEqual({
+			url: "http://127.0.0.1:9/score",
+			timeoutMs: 2_000,
+			minBytes: SPOTLIGHT_MIN_BYTES_DEFAULT,
+			previewEnabled: true,
+			lossyPreviewEnabled: false,
+			guardsEnabled: true,
+			exhaustiveEnabled: true,
+		});
 		expect(SPOTLIGHT_MIN_BYTES_DEFAULT).toBe(2_600);
 		expect(spotlightTriggerBytes({ minBytes: SPOTLIGHT_MIN_BYTES_DEFAULT }, "search")).toBe(2_600);
 		expect(spotlightTriggerBytes({ minBytes: SPOTLIGHT_MIN_BYTES_DEFAULT }, "bash")).toBe(3_900);
@@ -1842,19 +1854,52 @@ describe("Spotlight security and route regressions", () => {
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "spotlight-secret-status-"));
 		const project = path.join(root, "project");
 		const agent = path.join(root, "agent");
-		const config = { url: "http://127.0.0.1:9/score", timeoutMs: 100, minBytes: 1 };
+		const config = {
+			url: "http://127.0.0.1:9/score",
+			timeoutMs: 100,
+			minBytes: 1,
+			previewEnabled: true,
+			lossyPreviewEnabled: false,
+			guardsEnabled: true,
+			exhaustiveEnabled: true,
+		};
 		await fs.mkdir(project, { recursive: true });
 		await fs.mkdir(agent, { recursive: true });
 		try {
 			expect(await loadSecretsWithStatus(project, agent)).toEqual({ entries: [], failed: false });
-			await Bun.write(path.join(agent, "config.yml"), "secrets:\n  enabled: true\n");
+			await Bun.write(
+				path.join(agent, "config.yml"),
+				"secrets:\n  enabled: true\nspotlight:\n  enabled: true\n  url: http://127.0.0.1:9/score\n  minBytes: 100\n  decision:\n    enabled: true\n",
+			);
 			const settings = await Settings.loadReadonly({ cwd: project, agentDir: agent });
 			try {
 				expect(await createSpotlightScorer(settings, config)).toBeDefined();
+				expect(await createSpotlightScorer(settings, { ...config, url: undefined })).toBeDefined();
 
 				await Bun.write(path.join(agent, "secrets.yml"), "broken: [yaml\n");
 				expect((await loadSecretsWithStatus(project, agent)).failed).toBe(true);
 				expect(await createSpotlightScorer(settings, config)).toBeUndefined();
+				expect(await createSpotlightScorer(settings, { ...config, url: undefined })).toBeUndefined();
+
+				const manager = SessionManager.inMemory();
+				const context = {
+					settings,
+					sessionManager: createReadonlySessionManager(manager),
+				} as unknown as AgentToolContext;
+				const input = Array.from({ length: 220 }, (_, i) => `row ${i + 1} payload padding padding padding`).join(
+					"\n",
+				);
+				const result = await wrapToolWithMetaNotice(
+					makeSearchTool("search", [{ type: "text", text: input }]),
+				).execute("secret-failed-search", {}, undefined, undefined, context);
+				const meta = (
+					result.details as
+						| { meta?: { shaping?: SpotlightShapingMeta; spotlight?: { outcome?: string; reason?: string } } }
+						| undefined
+				)?.meta;
+				expect(meta?.shaping).toBeUndefined();
+				expect(meta?.spotlight?.outcome).toBe("skipped");
+				expect(meta?.spotlight?.reason).toBe("scorer-error");
 
 				await Bun.write(path.join(agent, "secrets.yml"), '- type: regex\n  content: "[invalid"\n');
 				expect((await loadSecretsWithStatus(project, agent)).failed).toBe(true);
@@ -2416,10 +2461,15 @@ describe("Spotlight security and route regressions", () => {
 				expect(result.output).toContain("needle payload");
 				expect(server.requests.length).toBeGreaterThan(0);
 				const message = session.messages.at(-1) as
-					| { role?: string; meta?: { shaping?: SpotlightShapingMeta } }
+					| {
+							role?: string;
+							meta?: { shaping?: SpotlightShapingMeta; spotlight?: { outcome?: string; enabled?: boolean } };
+					  }
 					| undefined;
 				expect(message?.role).toBe("bashExecution");
 				expect(message?.meta?.shaping?.kind).toBe("spotlight");
+				expect(message?.meta?.spotlight?.enabled).toBe(true);
+				expect(message?.meta?.spotlight?.outcome).toBe("shaped");
 			} finally {
 				await session.dispose();
 			}

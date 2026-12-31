@@ -39,6 +39,8 @@ const ERROR_OR_FAILURE_PATTERN =
 // stay protected. HTTP 2xx/3xx success and redirect statuses are shaped like any other line.
 const STATUS_PATTERN =
 	/\b(?:exit\s+(?:code|status)|exited\s+with|command\s+exited|status\s*[:=]\s*(?:-?\d{1,2}|1\d{2}|[4-9]\d{2}))\b/i;
+/** Prior blanket status guard kept for `spotlight.guards.enabled: false` ON-only ablation. */
+const LEGACY_STATUS_PATTERN = /\b(?:exit\s+(?:code|status)|exited\s+with|command\s+exited|status\s*[:=]\s*-?\d+)\b/i;
 const SEARCH_STRUCTURE_PATTERN = /^\s*(?:#{1,6}\s|Showing files\b|Skipped\b)/;
 
 interface FlagPrefixes {
@@ -218,6 +220,10 @@ export interface ShapeSpotlightInput {
 	};
 	/** User-configured minimum captured bytes; per-tool trigger bytes still apply. */
 	readonly minBytes?: number;
+	/** False restores the legacy blanket status guard for ON-only ablation. */
+	readonly guardsEnabled?: boolean;
+	/** False disables exhaustive bypass/projection for ON-only ablation. */
+	readonly exhaustiveEnabled?: boolean;
 	signal?: AbortSignal;
 }
 
@@ -413,18 +419,24 @@ export async function shapeSpotlightResultDetailed(input: ShapeSpotlightInput): 
 	);
 	const fallbackMeta = (): SpotlightDecisionFallbackMeta =>
 		input.scorer.decisionFallbackMeta?.() ?? { enabled: false, attempted: false };
+	const baselineTokensBefore = estimateTextTokensHeuristic(input.baselineText ?? input.text);
 	const skip = (
 		reason: string,
-		extra: Partial<Pick<SpotlightDecisionMeta, "candidateLines" | "protectedLines">> = {},
+		extra: Partial<
+			Pick<SpotlightDecisionMeta, "candidateLines" | "protectedLines" | "tokensBefore" | "tokensAfter">
+		> = {},
 	): ShapeSpotlightOutcome => ({
 		shaped: null,
 		decision: {
 			version: 1,
 			enabled: true,
+			stage: "shaping",
 			outcome: "skipped",
 			reason,
 			sourceBytes,
 			triggerBytes,
+			tokensBefore: baselineTokensBefore,
+			tokensAfter: baselineTokensBefore,
 			...extra,
 			decisionFallback: fallbackMeta(),
 		},
@@ -432,7 +444,9 @@ export async function shapeSpotlightResultDetailed(input: ShapeSpotlightInput): 
 	try {
 		if (input.signal?.aborted) return skip("aborted");
 		if (sourceBytes < triggerBytes) return skip("too-small");
-		if (isEnumerativeRequest(input.context)) return skip("enumerative-request");
+		if (input.exhaustiveEnabled !== false && isEnumerativeRequest(input.context)) {
+			return skip("enumerative-request");
+		}
 		const baselineText = input.baselineText ?? input.text;
 		const suffix = input.visibleSuffix ?? "";
 		const baselineVisibleBytes = Buffer.byteLength(baselineText, "utf-8");
@@ -469,8 +483,9 @@ export async function shapeSpotlightResultDetailed(input: ShapeSpotlightInput): 
 		for (let i = 0; i < FORCED_HEAD_LINES; i++) alwaysKept.add(i);
 		for (let i = lines.length - FORCED_TAIL_LINES; i < lines.length; i++) alwaysKept.add(i);
 		if (input.toolKind === "bash") {
+			const statusPattern = input.guardsEnabled === false ? LEGACY_STATUS_PATTERN : STATUS_PATTERN;
 			for (let i = 0; i < lines.length; i++) {
-				if (!alwaysKept.has(i) && STATUS_PATTERN.test(lines[i]!)) alwaysKept.add(i);
+				if (!alwaysKept.has(i) && statusPattern.test(lines[i]!)) alwaysKept.add(i);
 			}
 		}
 		if (input.toolKind === "search") {
@@ -629,11 +644,15 @@ export async function shapeSpotlightResultDetailed(input: ShapeSpotlightInput): 
 			decision: {
 				version: 1,
 				enabled: true,
+				stage: "shaping",
 				outcome: "shaped",
 				sourceBytes,
 				triggerBytes,
+				tokensBefore,
+				tokensAfter: finalized.tokensAfter,
 				candidateLines: itemIndexes.length,
 				protectedLines: lines.length - itemIndexes.length,
+				artifactId,
 				decisionFallback: fallbackMeta(),
 			},
 		};

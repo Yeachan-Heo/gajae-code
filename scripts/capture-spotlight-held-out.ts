@@ -8,6 +8,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { AgentToolResult } from "@gajae-code/agent-core";
 import { Settings } from "../packages/coding-agent/src/config/settings";
 import { executeBash } from "../packages/coding-agent/src/exec/bash-executor";
@@ -17,7 +18,7 @@ import { SearchTool } from "../packages/coding-agent/src/tools/search";
 import type { ToolSession } from "../packages/coding-agent/src/tools";
 import { createReadonlySessionManager, SessionManager } from "../packages/coding-agent/src/session/session-manager";
 
-const OUT_DIR = path.join(path.dirname(new URL(import.meta.url).pathname), "spotlight-held-out");
+const OUT_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "spotlight-held-out");
 
 function textOf(result: AgentToolResult): string {
 	return result.content
@@ -228,6 +229,104 @@ async function captureBash(): Promise<void> {
 	console.log(`bash bytes=${Buffer.byteLength(text, "utf8")} lines=${text.split("\n").length}`);
 }
 
+async function captureRealLogFormats(root: string): Promise<void> {
+	const logRoot = path.join(root, "real-log-fixtures");
+	const syslogLines = Array.from({ length: 420 }, (_, index) => {
+		const n = index + 1;
+		if (n === 416) {
+			return `Jul  4 11:42:17 edge-07 kernel: nvme0n1 I/O hung for 18s; device reset scheduled`;
+		}
+		const seconds = String((index * 7) % 60).padStart(2, "0");
+		return `Jul  4 11:${String(23 + Math.floor(index / 60)).padStart(2, "0")}:${seconds} edge-${String(n % 9 + 1).padStart(2, "0")} storage: heartbeat queue depth=${n % 17} latency=${(n % 13) + 2}ms id=${n * 17 % 9973} ok`;
+	});
+	const syslogPath = "real-log-fixtures/syslog.log";
+	await writeFixture(root, syslogPath, `${syslogLines.join("\n")}\n`);
+	const syslogOutput = await captureBashCommandOutput(root, `cat ${syslogPath}`);
+	const syslogSample = {
+		id: 105,
+		slug: "heldout-bash-syslog-high-variation",
+		title: "Captured real Bash output for a high-variation RFC 3164 syslog log",
+		startingState: { files: {} },
+		prompts: ["Find the subsystem that stalled during the edge storage incident."],
+		checks: [{ kind: "answerContainsAllGroups", groups: [["nvme0n1"]], caseInsensitive: true }],
+		replay: {
+			toolKind: "bash",
+			output: { kind: "rawText", text: syslogOutput },
+			task: "Find the subsystem that stalled during the edge storage incident.",
+			recentTask: "Find the subsystem that stalled during the edge storage incident.",
+			intent: "find stalled storage subsystem",
+			searchTerms: "storage heartbeat queue depth latency edge",
+			knownRelevantLines: ["Jul  4 11:42:17 edge-07 kernel: nvme0n1 I/O hung for 18s; device reset scheduled"],
+			knownErrorLines: [],
+		},
+	};
+	await Bun.write(path.join(OUT_DIR, `${syslogSample.slug}.json`), `${JSON.stringify(syslogSample, null, 2)}\n`);
+	console.log(`syslog bytes=${Buffer.byteLength(syslogOutput, "utf8")} lines=${syslogOutput.split("\n").length}`);
+
+	const jsonlLines = Array.from({ length: 360 }, (_, index) => {
+		const n = index + 1;
+		if (n === 357) {
+			return JSON.stringify({
+				ts: "2026-07-04T11:42:19.417Z",
+				traceId: "7bd6e0fa41c94a6c",
+				event: "quota_adjustment",
+				detail: "tenant allocation frozen pending manual review",
+			});
+		}
+		return JSON.stringify({
+			ts: `2026-07-04T11:${String(40 + Math.floor(index / 60)).padStart(2, "0")}:${String(index % 60).padStart(2, "0")}.${String((index * 31) % 1000).padStart(3, "0")}Z`,
+			traceId: `trace-${String(n * 7919 % 99991).padStart(8, "0")}`,
+			event: "billing_heartbeat",
+			tenant: `tenant-${String(n % 23).padStart(3, "0")}`,
+			service: "ledger",
+			result: "ok",
+		});
+	});
+	const jsonlPath = "real-log-fixtures/app.jsonl.log";
+	await writeFixture(root, jsonlPath, `${jsonlLines.join("\n")}\n`);
+	const jsonlOutput = await captureBashCommandOutput(root, `cat ${jsonlPath}`);
+	const jsonlSample = {
+		id: 106,
+		slug: "heldout-bash-jsonl-real-log",
+		title: "Captured real Bash output for a high-variation JSONL application log",
+		startingState: { files: {} },
+		prompts: ["Identify what happened to the tenant allocation in the billing application log."],
+		checks: [{ kind: "answerContainsAllGroups", groups: [["quota_adjustment"]], caseInsensitive: true }],
+		replay: {
+			toolKind: "bash",
+			output: { kind: "rawText", text: jsonlOutput },
+			task: "Identify what happened to the tenant allocation in the billing application log.",
+			recentTask: "Identify what happened to the tenant allocation in the billing application log.",
+			intent: "billing tenant allocation event",
+			searchTerms: "billing heartbeat tenant ledger service result ok",
+			knownRelevantLines: [
+				'{"ts":"2026-07-04T11:42:19.417Z","traceId":"7bd6e0fa41c94a6c","event":"quota_adjustment","detail":"tenant allocation frozen pending manual review"}',
+			],
+			knownErrorLines: [],
+		},
+	};
+	await Bun.write(path.join(OUT_DIR, `${jsonlSample.slug}.json`), `${JSON.stringify(jsonlSample, null, 2)}\n`);
+	console.log(`jsonl bytes=${Buffer.byteLength(jsonlOutput, "utf8")} lines=${jsonlOutput.split("\n").length}`);
+}
+
+async function captureBashCommandOutput(cwd: string, command: string): Promise<string> {
+	const settings = Settings.isolated({
+		"spotlight.enabled": false,
+		"tools.bashOutputTailBytes": 200_000,
+		"tools.bashOutputHeadBytes": 0,
+	});
+	const result = await executeBash(command, {
+		cwd,
+		settings,
+		spillThreshold: 400_000,
+		headBytes: 0,
+		oneShot: true,
+		disableShellSnapshot: true,
+		timeout: 15_000,
+	});
+	return result.output.endsWith("\n") ? result.output : `${result.output}\n`;
+}
+
 async function main(): Promise<void> {
 	await fs.mkdir(OUT_DIR, { recursive: true });
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "gjc-spotlight-heldout-"));
@@ -236,6 +335,7 @@ async function main(): Promise<void> {
 		await captureFind(root);
 		await captureAstGrep(root);
 		await captureBash();
+		await captureRealLogFormats(root);
 	} finally {
 		await fs.rm(root, { recursive: true, force: true });
 	}

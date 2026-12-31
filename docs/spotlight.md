@@ -21,10 +21,14 @@ The core and opt-in fallback settings are visible under `/settings` →
 | `spotlight.decision.model` | unset | Optional decision model override; unset uses the backend's existing default resolution. |
 | `spotlight.decision.baseUrl` | unset | Optional decision endpoint base URL override; unset uses existing provider resolution. |
 | `spotlight.decision.timeoutMs` | `10000` | Time cap for the fallback decision request (maximum `30000`). |
+| `spotlight.preview.enabled` | `true` | Exact reversible log preview on the first plain bare `.log` read when Spotlight is enabled (512 KiB, 10,000 lines and 120-record bounds). |
+| `spotlight.preview.lossy` | `false` | Experimental lossy high-variation log preview; never used for full, explicit-range or count requests. |
+| `spotlight.guards.enabled` | `true` | Narrowed Bash status guard; `false` restores the prior blanket status-line protection for ON-only ablation. Error/failure lines stay protected either way. |
+| `spotlight.exhaustive.enabled` | `true` | Exhaustive count/list requests bypass shaping and return an exact count plus a complete list or pageable original. `false` restores normal shaping for ablation. |
 
-`spotlight.enabled` and `spotlight.url` are global/operator-only. Project
-settings and runtime overrides cannot enable Spotlight or redirect scorer
-egress; `spotlight.url` accepts `http://` and `https://`. With no URL, Spotlight
+`spotlight.enabled`, `spotlight.url`, and all `spotlight.decision.*` keys are
+global/operator-only. Project settings and runtime overrides cannot enable
+Spotlight, enable the decision fallback, or redirect scorer egress; `spotlight.url` accepts `http://` and `https://`. With no URL, Spotlight
 uses the built-in local BM25 scorer in-process with no network access. A
 loopback endpoint such as `http://127.0.0.1:PORT` is the normal HTTP setup. Any
 non-loopback URL sends tool output off this machine, so use only an endpoint you
@@ -85,18 +89,25 @@ enumerative/list-all request. It reuses the existing `DecisionClient`
 credential store and provider/base-URL resolution, the existing outbound
 redaction callback, and the same redacted source snapshot as the HTTP scorer.
 
-Fallback input is grouped into bounded contiguous blocks (at most 64 blocks,
-8 lines and 1,000 characters per block, 24,000 total characters and
-6,000 input tokens) and sent in
-one request under the configured timeout and response-size cap. The model
-selects blocks rather than individual lines. The 10,000-candidate BM25 bound is
-also fail-closed when decision fallback is enabled: above the bound, today's
-output is kept and no decision request is sent. All-irrelevant, all-relevant,
+Fallback input is grouped into bounded contiguous blocks (at most 64 question
+blocks, 8 lines and 1,000 characters per block, 24,000 total characters and
+6,000 input tokens) and sent in one request under the configured timeout and
+response-size cap. Each block payload is compact and redacted: repeated
+digit-normalized templates are sent as a count plus one redacted sample line
+per template rather than duplicating every line. The model ranks blocks (it
+never supplies output text). Selected blocks receive score 2 and their adjacent
+neighbouring lines receive score 1, so ranking plus neighbouring context is kept
+without an absolute 0.5 or other score cutoff; final model-visible lines are
+always the original lines, never the normalized decision payload. The fallback
+runs only on large results still uncertain after local BM25 and never after an
+exact preview or exhaustive projection. The 10,000-candidate BM25 bound is also
+fail-closed when decision fallback is enabled: above the bound, today's output
+is kept and no decision request is sent. All-irrelevant, all-relevant,
 missing-key, timeout, abort, refusal, malformed, block-cap, and transport
-failures fail closed: no output change and no user-visible message. A partial
-selection gives selected blocks score 1 and the rest 0. Per-call local metadata
-records whether fallback was enabled/attempted, backend, block/request counts,
-outcome, error code, input/output/total/cached tokens, and elapsed time.
+failures fail closed: no output change and no user-visible message. Per-call
+local metadata records whether fallback was enabled/attempted, backend,
+block/request counts, outcome, error code, input/output/total/cached tokens, and
+elapsed time.
 
 The optional `searchTerms` tool argument (a string) is present in the tool
 schemas of `bash`, `search`, `find`, and `ast_grep` only while
@@ -279,8 +290,17 @@ executor output; fixed scenarios remain untouched.
 
 `scripts/spotlight-live-runner.ts` is the one-command live off/on runner for
 the fixed scenarios (fresh temp projects/sessions, sequential alternating 3
-runs/arm, provider/login invalid retries, token cap, resume, and paste-ready
-Markdown with gate statuses). See `scripts/spotlight-scenarios/README.md`.
+runs/arm, provider/login invalid retries, token cap, resume, ON-only ablation
+arm profiles through `--arms`, local `--records-out`, and paste-ready Markdown
+with gate statuses). See `scripts/spotlight-scenarios/README.md` for exact arm
+settings, login methods, and local records export. `scripts/export-spotlight-records.ts`
+exports stage/reason/tokens-before-after/follow-up-reads/model-requests/actual-cost
+records from session JSONL files or directories; it is local-only.
+
+The held-out set also includes captured high-variation RFC 3164 syslog and JSONL
+application logs read through Bash. Replay reports `RELEVANT DROP` when shaping
+keeps fewer known relevant lines than today's output; those worse held-out
+outcomes are reported, not hidden.
 
 ## Synthetic fake-ranker measurements
 
@@ -312,6 +332,48 @@ other and only the relative rank within the call matters. The table shows the
 expected split: search saves substantial context tokens against today's visible
 output, while Bash with the default 1 KB tail keeps roughly today's size and
 improves which lines are present.
+
+## Exact reversible log preview and experimental lossy preview
+
+With Spotlight enabled, the first plain bare `read` of a `.log` file may replace
+today's truncated receipt with an exact preview. The preview collapses
+consecutive runs of at least 8 identical lines, or templates whose changing
+decimal slots equal the 1-based line number (constant digits such as `status=200`
+stay literal even on line 200). Exceptional lines stay verbatim, inclusive
+ranges are marked, and the decoder must reproduce the same authorized/masked
+bytes byte-for-byte before the shorter display is used. Limits are 512 KiB,
+10,000 lines and 120 records. The preview consumes the already-authorized and
+masked read stream; it does not perform a second filesystem read. Explicit line
+ranges and `:raw` are unchanged. Any limit, invalid UTF-8, redaction layout
+change, line-numbering conflict, column cap, conflict marker, cancellation, or
+file size/mtime change during the read falls back to today's read output and
+records a local skip reason.
+
+`spotlight.preview.lossy` is a separate setting, off by default and experimental.
+It keeps first/last lines, rare templates, warning/error lines with neighbours,
+and latency extremes as original lines, marks omitted ranges, and points to
+`<path>:1-<total>` and `<path>:raw` for the exact original. It is never used for
+full, explicit-range, or count requests, and an exact preview is attempted first.
+
+## Exhaustive requests
+
+When the request asks for every match, an exact count, or a complete/full list,
+Spotlight skips ranking. Instead it deterministically counts non-empty matching
+output lines and returns an exact count plus either the complete compact list
+(when it fits in the 10 KiB inline budget) or the saved original as a pageable
+artifact with an exact line range for every remaining match. Every listed line
+is verified against the complete source, not merely the count banner. The
+behavior has its own `spotlight.exhaustive.enabled` switch.
+
+## Independent switches and local records
+
+Preview, guards, and exhaustive handling each have separate switches so an
+ON-only ablation can isolate one feature without turning Spotlight off. The live
+runner's `--arms` profiles write and record exact settings per arm, and its
+local records include stage, reason, tokens before/after, follow-up reads, model
+requests, decision requests, and actual assistant-message cost when available.
+`spotlight.preview.lossy` and `spotlight.decision.enabled` remain separate,
+opt-in behavior switches.
 
 ## Fallback guarantees
 

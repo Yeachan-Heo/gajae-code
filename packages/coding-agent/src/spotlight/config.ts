@@ -34,6 +34,14 @@ export interface SpotlightConfig {
 	readonly url?: string;
 	readonly timeoutMs: number;
 	readonly minBytes: number;
+	/** Exact reversible bare-`.log` read preview switch. */
+	readonly previewEnabled: boolean;
+	/** Experimental lossy high-variation log preview switch (off by default). */
+	readonly lossyPreviewEnabled: boolean;
+	/** Narrowed HTTP/exit status guard switch (ablation switch; error lines stay protected). */
+	readonly guardsEnabled: boolean;
+	/** Exhaustive count/complete-projection handling switch. */
+	readonly exhaustiveEnabled: boolean;
 }
 
 export interface SpotlightDecisionConfig {
@@ -105,7 +113,15 @@ export function resolveSpotlightConfig(settings: Settings | undefined): Spotligh
 		Math.max(1, Number.isFinite(configuredTimeoutMs) ? configuredTimeoutMs : 2_000),
 	);
 	const minBytes = Math.max(1, Math.trunc(settings.get("spotlight.minBytes") ?? SPOTLIGHT_MIN_BYTES_DEFAULT));
-	return { ...(url !== undefined ? { url } : {}), timeoutMs, minBytes };
+	return {
+		...(url !== undefined ? { url } : {}),
+		timeoutMs,
+		minBytes,
+		previewEnabled: settings.get("spotlight.preview.enabled") !== false,
+		lossyPreviewEnabled: settings.get("spotlight.preview.lossy") === true,
+		guardsEnabled: settings.get("spotlight.guards.enabled") !== false,
+		exhaustiveEnabled: settings.get("spotlight.exhaustive.enabled") !== false,
+	};
 }
 
 export interface OutboundRedactor {
@@ -198,11 +214,10 @@ export async function createSpotlightScorer(
 		const decisionConfig = resolveSpotlightDecisionConfig(settings);
 		if (!decisionConfig) return new Bm25SpotlightScorer();
 		let redactor: OutboundRedactor | undefined;
-		let setupError: string | undefined;
 		try {
 			redactor = await createOutboundRedactor(settings, secretSnapshot);
 		} catch {
-			setupError = "redaction_failed";
+			return undefined;
 		}
 		return new Bm25DecisionFallbackScorer({
 			backend: decisionConfig.backend,
@@ -215,7 +230,6 @@ export async function createSpotlightScorer(
 			redact: redactor?.redact,
 			hasRegexRedaction: redactor?.hasRegex ?? false,
 			timeoutMs: decisionConfig.timeoutMs,
-			setupError,
 		});
 	}
 	try {

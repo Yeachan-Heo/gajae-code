@@ -13,6 +13,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { AgentTool, AgentToolContext, AgentToolResult } from "@gajae-code/agent-core";
 import { estimateTextTokensHeuristic } from "@gajae-code/agent-core/compaction";
 import { Settings } from "../packages/coding-agent/src/config/settings";
@@ -37,7 +38,7 @@ import {
 	type ScenarioReplay,
 } from "./spotlight-scenarios-lib";
 
-const HELD_OUT_DIR = path.join(path.dirname(new URL(import.meta.url).pathname), "spotlight-held-out");
+const HELD_OUT_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "spotlight-held-out");
 
 interface ArmResult {
 	arm: "intent-only" | "search-terms";
@@ -255,6 +256,23 @@ function summarize(results: readonly ScenarioResult[], arm: ArmResult["arm"]): s
 	return `arm=${arm} todayTokens=${todayTokens} afterTokens=${afterTokens} delta=${delta.toFixed(2)}% relevantKeptAfter=${relevantAfter} relevantKeptToday=${relevantToday} errorLinesLost=${errorLost} shaped=${shapedCount}/${results.length}`;
 }
 
+function totalsFor(results: readonly ScenarioResult[], arm: ArmResult["arm"]) {
+	let todayTokens = 0;
+	let afterTokens = 0;
+	let relevantToday = 0;
+	let relevantAfter = 0;
+	let errorLost = 0;
+	for (const result of results) {
+		const selected = result.arms.find(candidate => candidate.arm === arm)!;
+		todayTokens += selected.todayTokens;
+		afterTokens += selected.afterTokens;
+		relevantToday += selected.relevantKeptToday;
+		relevantAfter += selected.relevantKept;
+		errorLost += selected.errorLinesLost;
+	}
+	return { todayTokens, afterTokens, relevantToday, relevantAfter, errorLost };
+}
+
 async function runCommandChecks(scenarios: readonly Scenario[]): Promise<{ passed: number; total: number; failures: string[] }> {
 	let passed = 0;
 	let total = 0;
@@ -333,6 +351,23 @@ async function main(): Promise<void> {
 	const fixedOneToEleven = fixedResults.filter(result => result.scenario.id <= 11);
 	console.log(`fixed 1-11 ${summarize(fixedOneToEleven, "intent-only")}`);
 	console.log(`fixed 1-11 ${summarize(fixedOneToEleven, "search-terms")}`);
+	const oneToEleven = totalsFor(fixedOneToEleven, "search-terms");
+	const oneToElevenReduction =
+		oneToEleven.todayTokens === 0 ? 0 : (oneToEleven.todayTokens - oneToEleven.afterTokens) / oneToEleven.todayTokens;
+	console.log(
+		`REPLAY GATE fixed-1-11 token reduction >=10%: ${oneToElevenReduction >= 0.1 ? "PASS" : "FAIL"} (${(oneToElevenReduction * 100).toFixed(2)}%)`,
+	);
+	const fixedTotals = totalsFor(fixedResults, "search-terms");
+	console.log(
+		`REPLAY GATE fixed relevant lines kept total >= today: ${fixedTotals.relevantAfter >= fixedTotals.relevantToday ? "PASS" : "FAIL"} (today ${fixedTotals.relevantToday}, after ${fixedTotals.relevantAfter})`,
+	);
+	const allErrorLost = [...fixedResults, ...heldOutResults].reduce(
+		(sum, result) => sum + result.arms.find(arm => arm.arm === "search-terms")!.errorLinesLost,
+		0,
+	);
+	console.log(
+		`REPLAY GATE no error line kept today lost: ${allErrorLost === 0 ? "PASS" : "FAIL"} (${allErrorLost} lost)`,
+	);
 	const commandChecks = await runCommandChecks(fixed);
 	if (commandChecks.total > 0) {
 		console.log(
@@ -342,6 +377,9 @@ async function main(): Promise<void> {
 	const performanceResult = await benchmarkShaping();
 	console.log(
 		`5000-line shaping: lines=${performanceResult.lines} p50=${performanceResult.p50.toFixed(2)}ms p95=${performanceResult.p95.toFixed(2)}ms`,
+	);
+	console.log(
+		`REPLAY GATE 5000-line shaping p95 <200ms: ${performanceResult.p95 < 200 ? "PASS" : "FAIL"} (${performanceResult.p95.toFixed(2)}ms)`,
 	);
 }
 

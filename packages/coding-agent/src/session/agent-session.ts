@@ -42987,6 +42987,10 @@ export class AgentSession {
 								spotlightContext,
 								baselineIncludesTruncationNotice: true,
 								spotlightSecretSnapshot,
+								spotlightAuthStorage: this.#modelRegistry.authStorage,
+								...(this.credentialSessionId === undefined
+									? {}
+									: { spotlightCredentialSessionId: this.credentialSessionId }),
 							}
 						: {}),
 				});
@@ -43015,7 +43019,7 @@ export class AgentSession {
 		options?: { excludeFromContext?: boolean; onPersisted?: () => void },
 	): void {
 		this.#assertRestartAllowsPublication();
-		const meta = result.shaping
+		const rawMeta = result.shaping
 			? outputMeta()
 					.shaping(result.shaping)
 					.truncationMeta(
@@ -43028,6 +43032,7 @@ export class AgentSession {
 					)
 					.get()
 			: outputMeta().truncationFromSummary(result, { direction: "tail" }).get();
+		const meta = result.spotlight ? { ...(rawMeta ?? {}), spotlight: result.spotlight } : rawMeta;
 		const bashMessage: BashExecutionMessage = {
 			role: "bashExecution",
 			command,

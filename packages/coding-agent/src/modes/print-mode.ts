@@ -1060,6 +1060,10 @@ export async function runPrintMode(session: AgentSession, options: PrintModeOpti
 				? {
 						scorer: spotlightConfig.url === undefined ? "bm25" : "http",
 						urlConfigured: spotlightConfig.url !== undefined,
+						previewEnabled: spotlightConfig.previewEnabled,
+						lossyPreviewEnabled: spotlightConfig.lossyPreviewEnabled,
+						guardsEnabled: spotlightConfig.guardsEnabled,
+						exhaustiveEnabled: spotlightConfig.exhaustiveEnabled,
 					}
 				: { urlConfigured: false }),
 			decisionFallbackEnabled: resolveSpotlightDecisionConfig(session.settings) !== undefined,
