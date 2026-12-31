@@ -664,7 +664,7 @@ describe("injectGemini4CarbonModels", () => {
 			expect(actual?.cost.cacheRead).toBe(0.1);
 			expect(actual?.reasoning).toBe(true);
 			expect(actual?.thinking).toMatchObject({ mode: "google-level", minLevel: "low", maxLevel: "high" });
-			expect(actual?.input).toEqual(["text", "image"]);
+			expect(actual?.input).toEqual(["text", "image", "video"]);
 			expect(actual?.output).toEqual(["text"]);
 		}
 	});

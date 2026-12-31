@@ -370,3 +370,42 @@ describe("transport failure context", () => {
 		expect(appendTransportFailureContext(once, error, undefined)).toBe(once);
 	});
 });
+
+describe("HTTP 400 Google inline video dump sanitization", () => {
+	it("redacts inline video data in GenerateContent, REST inline_data, and Interactions bodies", async () => {
+		await useTempAgentDir();
+		const videoData = "dmlkZW8tc2VjcmV0LWJ5dGVz";
+		const dump: RawHttpRequestDump = {
+			provider: "google",
+			api: "google-generative-ai",
+			model: "gemini-3-pro-preview",
+			method: "POST",
+			url: "https://generativelanguage.googleapis.com/v1beta/models/gemini-3-pro-preview:streamGenerateContent",
+			body: {
+				contents: [
+					{
+						role: "user",
+						parts: [
+							{ inlineData: { mimeType: "video/mp4", data: videoData } },
+							{ inline_data: { mime_type: "video/webm", data: videoData } },
+							{ type: "video", mime_type: "video/mov", data: videoData },
+							{ text: "visible prompt text" },
+						],
+					},
+				],
+			},
+		};
+		const error = Object.assign(new Error("400 invalid argument"), { status: 400 });
+
+		const message = await finalizeErrorMessage(error, dump);
+		const filePath = /raw-http-request=(.+)$/m.exec(message)?.[1] ?? "";
+		const saved = await fs.readFile(filePath, "utf-8");
+
+		expect(saved).not.toContain(videoData);
+		expect(saved).toContain("video/mp4");
+		expect(saved).toContain("video/webm");
+		expect(saved).toContain("video/mov");
+		expect(saved).toContain("visible prompt text");
+		expect(saved).toContain("[redacted]");
+	});
+});
