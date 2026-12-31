@@ -1160,9 +1160,15 @@ export class DesktopHost {
 		// Ask the SDK where its store is instead of rebuilding the path: the default
 		// agent directory can route sessions through the XDG data lane.
 		const sessionsRoot = getSessionsDir(agentDir);
-		// Resolve once so a symlinked agent directory cannot make an otherwise valid
-		// managed transcript look like it escaped its root.
-		this.#managedSessionsRoot = await fs.realpath(sessionsRoot).catch(() => sessionsRoot);
+		// The SDK chooses an existing profile or XDG data directory. Resolve that
+		// parent when the terminal has not created its sessions leaf yet.
+		try {
+			this.#managedSessionsRoot = await fs.realpath(sessionsRoot);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+			const parent = await fs.realpath(path.dirname(sessionsRoot));
+			this.#managedSessionsRoot = path.join(parent, path.basename(sessionsRoot));
+		}
 		const catalogFile = Bun.file(path.join(this.dataDir, "catalog.json"));
 		if (await catalogFile.exists()) {
 			const value: unknown = await catalogFile.json();

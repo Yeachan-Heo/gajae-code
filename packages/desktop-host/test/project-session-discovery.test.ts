@@ -8,6 +8,7 @@ import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
 import * as sdk from "@gajae-code/coding-agent/sdk";
 import { type CreateAgentSessionResult, createAgentSession } from "@gajae-code/coding-agent/sdk";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import * as utils from "@gajae-code/utils";
 import { getAgentDir, getSessionsDir, setAgentDir } from "@gajae-code/utils";
 import { safeRm } from "../../../scripts/safe-cleanup";
 import { DesktopHost } from "../src/host";
@@ -346,6 +347,22 @@ test.each([
 	expect(h.snapshot().sessions.map(session => session.id)).toEqual([terminal.id]);
 	const selected = await h.call<DesktopSession>("session.select", { sessionId: terminal.id });
 	expect(selected.connection?.state).toBe("connected");
+});
+
+test("a linked data root with an absent sessions leaf admits canonical inventory paths without restart", async () => {
+	const h = await fixture();
+	const dataAlias = path.join(h.dataDir, "linked-data");
+	await fs.symlink(h.agentDir, dataAlias, "junction");
+	const root = path.join(dataAlias, "sessions");
+	await expect(fs.lstat(root)).rejects.toMatchObject({ code: "ENOENT" });
+	// Model the XDG data lane independently of the profile chosen for the isolated host.
+	using dataLane = vi.spyOn(utils, "getSessionsDir").mockReturnValueOnce(root);
+	await h.call("project.open", { path: h.projectDir });
+	expect(dataLane).toHaveBeenCalledWith(h.agentDir);
+	const terminal = await h.persist("Canonical terminal transcript");
+	await h.call("bootstrap");
+	await h.refreshed();
+	expect(h.snapshot().sessions.map(row => row.id)).toEqual([terminal.id]);
 });
 
 test("refreshes an existing registration idempotently and preserves desktop-owned sessions", async () => {
