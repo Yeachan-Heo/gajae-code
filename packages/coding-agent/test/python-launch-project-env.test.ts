@@ -49,9 +49,9 @@ async function runProbe(
 
 const LAUNCHES: ReadonlyArray<[launch: string, calls: string[]]> = [
 	["setup-python", ["-c import sys;sys.exit(0)"]],
-	["setup-stt", ["-c import whisper", "-m pip"]],
-	["stt-ensure", ["-c import whisper", "-m pip"]],
-	["stt-transcribe", ["-c script"]],
+	["setup-stt", ["-E -c import whisper", "-E -m pip"]],
+	["stt-ensure", ["-E -c import whisper", "-E -m pip"]],
+	["stt-transcribe", ["-E -c script"]],
 	["web-fetch-probe", ["-c import curl_cffi"]],
 ];
 
@@ -65,7 +65,7 @@ describe.skipIf(process.platform === "win32")("GJC's own python launches ignore 
 		for (const name of ["python", "python3"])
 			fs.writeFileSync(
 				path.join(bin, name),
-				`#!/bin/sh\nargs="$1 $2"\n[ \${#2} -gt 40 ] && args="$1 script"\necho "$args|home=\${PYTHONHOME:-}|dev=\${DEVELOPER_DIR:-}" >> "${log}"\nexit 1\n`,
+				`#!/bin/sh\nflags=''\nif [ "$1" = '-E' ]; then flags='-E '; shift; fi\nargs="$1 $2"\n[ \${#2} -gt 40 ] && args="$1 script"\necho "$flags$args|home=\${PYTHONHOME:-}|dev=\${DEVELOPER_DIR:-}" >> "${log}"\nexit 1\n`,
 				{ mode: 0o755 },
 			);
 		fs.writeFileSync(path.join(bin, "sox"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });

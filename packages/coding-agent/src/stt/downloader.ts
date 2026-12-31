@@ -49,6 +49,10 @@ async function ensurePythonWhisper(options?: EnsureOptions): Promise<void> {
 	if (hasPythonWhisper(pythonCmd)) return;
 
 	options?.onProgress?.({ stage: "Installing openai-whisper (this may take a few minutes)..." });
+	await installPythonWhisper(pythonCmd);
+}
+
+export async function installPythonWhisper(pythonCmd: string): Promise<void> {
 	logger.debug("Installing openai-whisper via pip");
 
 	using cwd = TempDir.createSync("@gjc-whisper-install-");
