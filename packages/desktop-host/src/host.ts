@@ -1138,8 +1138,13 @@ export class DesktopHost {
 		await fs.chmod(this.dataDir, 0o700);
 		this.#deliveries = new DeliveryJournal(this.dataDir);
 		await this.#deliveries.initialize();
-		const agentDir = prepareDesktopEnvironment(process.env, this.dataDir);
-		await fs.mkdir(agentDir, { recursive: true, mode: 0o700 });
+		const configuredAgentDir = prepareDesktopEnvironment(process.env, this.dataDir);
+		await fs.mkdir(configuredAgentDir, { recursive: true, mode: 0o700 });
+		// Pin the shared installation itself before the SDK derives any paths. Its sessions
+		// subdirectory need not exist yet. Isolated roots must stay inside the QA sandbox.
+		const agentDir =
+			process.env.GJC_DESKTOP_ISOLATED === "1" ? configuredAgentDir : await fs.realpath(configuredAgentDir);
+		process.env.PI_CODING_AGENT_DIR = agentDir;
 		if (process.env.GJC_DESKTOP_ISOLATED === "1")
 			await fs.mkdir(path.join(this.dataDir, "home"), { recursive: true, mode: 0o700 });
 		setAgentDir(agentDir);

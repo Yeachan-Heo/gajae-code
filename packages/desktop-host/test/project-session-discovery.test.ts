@@ -326,6 +326,27 @@ test("discovers exact-project SDK sessions in creation order without opening or 
 	expect(JSON.stringify(h.snapshot().sessions)).not.toContain(h.agentDir);
 });
 
+test.each([
+	"profile",
+	"parent",
+])("a store created after launch through a linked %s is immediately discoverable", async kind => {
+	const h = await fixture();
+	const alias = path.join(path.dirname(h.dataDir), "linked-install");
+	await fs.symlink(kind === "profile" ? h.agentDir : h.dataDir, alias, "junction");
+	process.env.GJC_DESKTOP_ISOLATED = "0";
+	process.env.GJC_DESKTOP_AGENT_DIR = kind === "profile" ? alias : path.join(alias, "agent");
+	process.env.HOME = path.dirname(h.dataDir);
+	process.env.GJC_SDK_DISABLE = "1";
+	await expect(fs.lstat(getSessionsDir(h.agentDir))).rejects.toMatchObject({ code: "ENOENT" });
+	await h.call("project.open", { path: h.projectDir });
+	const terminal = await h.persist("New terminal conversation");
+	await h.call("bootstrap");
+	await h.refreshed();
+	expect(h.snapshot().sessions.map(session => session.id)).toEqual([terminal.id]);
+	const selected = await h.call<DesktopSession>("session.select", { sessionId: terminal.id });
+	expect(selected.connection?.state).toBe("connected");
+});
+
 test("refreshes an existing registration idempotently and preserves desktop-owned sessions", async () => {
 	const h = await fixture();
 	const first = await h.persist("Terminal conversation");
