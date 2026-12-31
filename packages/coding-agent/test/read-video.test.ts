@@ -3,6 +3,7 @@ import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import type { VideoReferenceContent } from "@gajae-code/ai/core";
 import { Settings } from "../src/config/settings";
 import * as transcriber from "../src/stt/transcriber";
@@ -186,8 +187,11 @@ function expectTextOnly(result: { content: Array<{ type: string; text?: string }
 	}
 }
 
-function runRead(session: ToolSession, pathArg: string, toolCallId = "read-video-test") {
-	return new ReadTool(session).execute(toolCallId, { path: pathArg });
+function runRead(session: ToolSession, pathArg: string, toolCallId = "read-video-test", transcriptLanguage?: string) {
+	return new ReadTool(session).execute(toolCallId, {
+		path: pathArg,
+		...(transcriptLanguage === undefined ? {} : { transcriptLanguage }),
+	});
 }
 
 function expectVideoFile(result: {
@@ -471,6 +475,131 @@ describe("read tool video files", () => {
 			expect(transcribe).toHaveBeenCalledTimes(1);
 		},
 	);
+
+	test.skipIf(!hasMediaBinaries)("resolves transcript language and Whisper model variants in a table", async () => {
+		using transcribe = spyOn(transcriber, "transcribe").mockResolvedValue("Speech fixture.");
+		const cases = [
+			{
+				transcriptLanguage: undefined,
+				settings: {},
+				expected: { language: "auto", modelName: "base" },
+			},
+			{
+				transcriptLanguage: undefined,
+				settings: { "stt.language": "en" },
+				expected: { language: "en", modelName: "base.en" },
+			},
+			{
+				transcriptLanguage: undefined,
+				settings: { "stt.language": "ko" },
+				expected: { language: "ko", modelName: "base" },
+			},
+			{
+				transcriptLanguage: "ja",
+				settings: { "stt.language": "ko" },
+				expected: { language: "ja", modelName: "base" },
+			},
+			{
+				transcriptLanguage: "auto",
+				settings: { "stt.language": "ko" },
+				expected: { language: "auto", modelName: "base" },
+			},
+			{
+				transcriptLanguage: undefined,
+				settings: { "stt.modelName": "small.en", "stt.language": "ko" },
+				expected: { language: "ko", modelName: "small" },
+			},
+			{
+				transcriptLanguage: "auto",
+				settings: { "stt.modelName": "small.en", "stt.language": "en" },
+				expected: { language: "auto", modelName: "small" },
+			},
+		] as const;
+		for (const [index, testCase] of cases.entries()) {
+			const session = createSession(workspaceDir, { settings: testCase.settings });
+			const result = await runRead(
+				session,
+				"clip.mp4:0-1:transcript",
+				"read-video-language-case",
+				testCase.transcriptLanguage,
+			);
+			expect(textOutput(result)).toBe("Speech fixture.");
+			expect(transcribe.mock.calls[index]?.[1]).toMatchObject(testCase.expected);
+		}
+		expect(transcribe).toHaveBeenCalledTimes(cases.length);
+	});
+
+	test.skipIf(!hasMediaBinaries)(
+		"keeps settings unchanged after a language override and reuses the configuration later",
+		async () => {
+			using transcribe = spyOn(transcriber, "transcribe").mockResolvedValue("Speech fixture.");
+			const session = createSession(workspaceDir, { settings: { "stt.language": "ko" } });
+			const configuredModel = session.settings.get("stt.modelName");
+
+			const overridden = await runRead(session, "clip.mp4:0-1:transcript", "read-video-language-override", "ja");
+			expect(textOutput(overridden)).toBe("Speech fixture.");
+			expect(session.settings.get("stt.language")).toBe("ko");
+			expect(session.settings.get("stt.modelName")).toBe(configuredModel);
+
+			const subsequent = await runRead(session, "clip.mp4:0-1:transcript", "read-video-language-after-override");
+			expect(textOutput(subsequent)).toBe("Speech fixture.");
+			expect(session.settings.get("stt.language")).toBe("ko");
+			expect(session.settings.get("stt.modelName")).toBe(configuredModel);
+			expect(transcribe).toHaveBeenCalledTimes(2);
+			expect(transcribe.mock.calls[0]?.[1]).toMatchObject({ language: "ja", modelName: "base" });
+			expect(transcribe.mock.calls[1]?.[1]).toMatchObject({ language: "ko", modelName: "base" });
+		},
+	);
+
+	test.skipIf(!hasMediaBinaries)("rejects invalid transcriptLanguage values with ToolError", async () => {
+		using transcribe = spyOn(transcriber, "transcribe").mockResolvedValue("Speech fixture.");
+		const session = createSession(workspaceDir, { canReadVideo: true });
+		for (const transcriptLanguage of ["korean", "ko/KR", "--", ""]) {
+			await expect(
+				runRead(session, "clip.mp4:transcript", "read-video-invalid-language", transcriptLanguage),
+			).rejects.toBeInstanceOf(ToolError);
+		}
+		expect(transcribe).not.toHaveBeenCalled();
+	});
+
+	test.skipIf(!hasMediaBinaries)(
+		"rejects transcriptLanguage outside local video :transcript reads with ToolError",
+		async () => {
+			const session = createSession(workspaceDir, { canReadVideo: true });
+			for (const pathArg of [
+				"clip.mp4",
+				"clip.mp4:0-1",
+				"https://example.test/demo.mp4:transcript",
+				"agent://foo/demo.mp4:transcript",
+			]) {
+				await expect(
+					runRead(session, pathArg, "read-video-language-without-transcript", "ko"),
+				).rejects.toBeInstanceOf(ToolError);
+			}
+		},
+	);
+
+	test.skipIf(!hasMediaBinaries)("reads a transcript from a file URL with %2E encoding", async () => {
+		using transcribe = spyOn(transcriber, "transcribe").mockResolvedValue("Speech fixture.");
+		const fileUrl = pathToFileURL(videoPath).href.replace(/\.mp4$/, "%2Emp4");
+		for (const url of [fileUrl, fileUrl.replace(/^file:/, "FiLe:")]) {
+			const result = await runRead(createSession(workspaceDir), `${url}:transcript`, "read-video-file-url", "ko");
+			expect(textOutput(result)).toBe("Speech fixture.");
+		}
+		expect(transcribe).toHaveBeenCalledTimes(2);
+		expect(transcribe.mock.calls[0]?.[1]).toMatchObject({ language: "ko", modelName: "base" });
+	});
+
+	test.skipIf(!hasMediaBinaries)("rejects non-head explicit truncation for video transcripts", async () => {
+		using transcribe = spyOn(transcriber, "transcribe").mockResolvedValue("Speech fixture.");
+		const tool = new ReadTool(createSession(workspaceDir, { canReadVideo: true }));
+		for (const truncation of ["last", "both"] as const) {
+			await expect(
+				tool.execute("read-video-transcript-truncation", { path: "clip.mp4:transcript", truncation }),
+			).rejects.toBeInstanceOf(ToolError);
+		}
+		expect(transcribe).not.toHaveBeenCalled();
+	});
 
 	test.skipIf(!hasMediaBinaries)("rejects a negative video selector with ToolError", async () => {
 		const tool = new ReadTool(createSession(workspaceDir, { canReadVideo: true }));

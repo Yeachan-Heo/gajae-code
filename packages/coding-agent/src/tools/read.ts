@@ -1224,11 +1224,17 @@ function prependSuffixResolutionNotice(text: string, suffixResolution?: { from: 
 const readSchema = z
 	.object({
 		path: z.string().describe('path or url; append :<sel> for line ranges or raw mode (e.g. "src/foo.ts:50-100")'),
+		transcriptLanguage: z
+			.string()
+			.optional()
+			.describe(
+				"Local video :transcript only: spoken language code (ko, ja, en) or auto, not the translation target. Omit unless specified.",
+			),
 		truncation: z
 			.enum(["head", "last", "both"])
 			.optional()
 			.describe(
-				"which end of an over-budget result to keep: head | last | both. Route defaults are route-aware: read.truncation is consulted for bare local and archive-member routes (factory default: last), while URL, converted, directory, range, internal, and other routes default to head. SQLite row, schema, and query reads ignore this parameter; raw reads honor explicit directions.",
+				"which end of an over-budget result to keep: head | last | both. Route defaults are route-aware: read.truncation is consulted for bare local and archive-member routes (factory default: last), while URL, converted, directory, range, internal, and other routes default to head. SQLite row, schema, and query reads ignore this parameter; raw reads honor explicit directions. Video :transcript supports head only.",
 			),
 	})
 	.strict();
@@ -2736,6 +2742,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		absolutePath: string,
 		selector: string | undefined,
 		signal?: AbortSignal,
+		transcriptLanguage?: string,
 	): Promise<AgentToolResult<ReadToolDetails>> {
 		const transcriptSuffix = ":transcript";
 		const clipSelector = selector?.endsWith(transcriptSuffix)
@@ -2783,6 +2790,15 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		}
 		throwIfAborted(signal);
 		if (wantsTranscript) {
+			const { settings } = this.session;
+			const configuredLanguage = settings.has("stt.language") ? settings.get("stt.language") : undefined;
+			const source = transcriptLanguage ?? configuredLanguage ?? "auto";
+			if (!/^(?:auto|[a-z]{2,3}(?:-[a-z]{2})?)$/i.test(source)) {
+				throw new ToolError("Use a spoken language code such as ko, ja, en, or auto for video transcription.");
+			}
+			const language = source.toLowerCase().split("-")[0];
+			const configuredModel = settings.get("stt.modelName");
+			const modelName = language === "en" ? configuredModel : configuredModel.replace(/\.en$/, "");
 			using temp = TempDir.createSync("@gjc-video-transcript-");
 			const wav = path.join(temp.path(), "speech.wav");
 			const audioDurationSeconds = await extractVideoTranscriptAudio(reference, wav, range ?? undefined, signal);
@@ -2792,13 +2808,16 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			let text: string;
 			try {
 				text = await transcribe(wav, {
-					modelName: this.session.settings.get("stt.modelName"),
-					language: this.session.settings.get("stt.language"),
+					modelName,
+					language,
 					audioDurationSeconds,
 					signal,
 				});
 			} catch (error) {
 				throwIfAborted(signal);
+				if (error instanceof TranscriptionError && error.code === "unsupported-language") {
+					throw new ToolError("Unsupported Whisper language. Use a supported spoken language code or auto.");
+				}
 				return unavailable(transcriptionUnavailableReason(error));
 			}
 			throwIfAborted(signal);
@@ -2943,13 +2962,22 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		if (urlReadsDisabled && (hasNonLocalFileUrlAuthority(readPath) || isNetworkSharePath(readPath))) {
 			throw new ToolError("URL reads are disabled by settings. Only local file reads are allowed.");
 		}
-		if (readPath.startsWith("file://")) {
+		if (/^file:\/\//i.test(readPath)) {
 			readPath = expandPath(readPath);
 			if (urlReadsDisabled && isNetworkSharePath(readPath)) {
 				throw new ToolError("URL reads are disabled by settings. Only local file reads are allowed.");
 			}
 		}
 
+		const languageError = "transcriptLanguage requires a local video :transcript selector.";
+		if (
+			params.transcriptLanguage != null &&
+			(!isVideoTranscriptSelector(splitMediaReadTarget(readPath)?.sel) ||
+				isNetworkSharePath(readPath) ||
+				/^[a-z][a-z0-9+.-]*:\/\//i.test(readPath))
+		) {
+			throw new ToolError(languageError);
+		}
 		const conflictUri = parseConflictUri(readPath);
 		if (conflictUri) {
 			if (conflictUri.id === "*") {
@@ -2966,6 +2994,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 
 		const parsedUrlTarget = parseReadUrlTarget(readPath);
 		if (parsedUrlTarget) {
+			if (params.transcriptLanguage != null) throw new ToolError(languageError);
 			if (!this.session.settings.get("fetch.enabled")) {
 				throw new ToolError("URL reads are disabled by settings.");
 			}
@@ -3016,6 +3045,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		// off the URL and surfaced via parseSel rather than confusing handlers.
 		const internalRouter = InternalUrlRouter.instance();
 		if (internalRouter.canHandle(readPath)) {
+			if (params.transcriptLanguage != null) throw new ToolError(languageError);
 			const internalTarget = splitInternalUrlSel(normalizeInternalUrlInput(readPath), {
 				activeSkillNames: getActiveSkills().map(skill => skill.name),
 			});
@@ -3028,6 +3058,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 
 		const archivePath = await this.#resolveArchiveReadPath(readPath, signal);
 		if (archivePath) {
+			if (params.transcriptLanguage != null) throw new ToolError(languageError);
 			const stat = await statInsideActiveWorkspace(archivePath.absolutePath);
 			if (stat.specialKind) {
 				throw new ToolError(
@@ -3047,6 +3078,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 
 		const sqlitePath = await this.#resolveSqliteReadPath(readPath, signal);
 		if (sqlitePath) {
+			if (params.transcriptLanguage != null) throw new ToolError(languageError);
 			return this.#readSqlite(sqlitePath, signal, params.truncation);
 		}
 
@@ -3140,7 +3172,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		}
 
 		if (videoMimeType(absolutePath) && isVideoTranscriptSelector(localTarget.sel)) {
-			return this.#readVideoFile(absolutePath, localTarget.sel, signal);
+			if (params.truncation != null && params.truncation !== "head")
+				throw new ToolError("Video transcripts support only head truncation. Select a shorter interval.");
+			return this.#readVideoFile(absolutePath, localTarget.sel, signal, params.transcriptLanguage);
 		}
 
 		const canReopenForAudio =

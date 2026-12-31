@@ -16,6 +16,7 @@ export type TranscriptionErrorCode =
 	| "whisper-missing"
 	| "timeout"
 	| "output-too-large"
+	| "unsupported-language"
 	| "unsupported-audio"
 	| "failed";
 
@@ -114,7 +115,9 @@ export async function transcribe(audioPath: string, options?: TranscribeOptions)
 	// Keep operator-installed Whisper and operator Python environment variables. The
 	// private cwd and projectSafeSpawnEnv exclude workspace modules and project `.env`
 	// overrides (including the project's PYTHONPATH/PYTHONHOME/PYTHONUSERBASE).
-	const proc = Bun.spawn([pythonCmd, "-c", transcribeScript, path.resolve(audioPath), modelName, language], {
+	const args = [pythonCmd, "-c", transcribeScript, path.resolve(audioPath), modelName, language];
+	if (options?.audioDurationSeconds !== undefined) args.push("--video");
+	const proc = Bun.spawn(args, {
 		cwd: cwd.path(),
 		env: projectSafeSpawnEnv(),
 		stdout: "pipe",
@@ -160,6 +163,9 @@ export async function transcribe(audioPath: string, options?: TranscribeOptions)
 	}
 	if (exitCode !== 0) {
 		logger.error("Python whisper transcription failed", { exitCode, stderr: stderr.trim() });
+		if (stderr.trimEnd().endsWith("Unsupported Whisper language code")) {
+			throw new TranscriptionError("unsupported-language", "Unsupported Whisper language code");
+		}
 		if (stderr.includes("No module named 'whisper'")) {
 			throw new TranscriptionError(
 				"whisper-missing",
