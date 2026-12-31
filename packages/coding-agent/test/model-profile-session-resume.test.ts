@@ -1209,6 +1209,36 @@ describe("session-owned model profile state", () => {
 		}
 	});
 
+	it("retires a live SDK role selection when a session preset role is reassigned", async () => {
+		const saved = await createSavedSession("session-a");
+		const controls = createSdkPreferenceControls(saved.session);
+		const settings = isolatedSettings();
+		let resumed: AgentSession | undefined;
+		try {
+			const applied = await controls.setRole({ role: "executor", modelId: "anthropic/claude-sonnet-4-6" });
+			expect(applied.applied).toBe(true);
+			expect(saved.session.hasSessionAgentModelOverride("executor")).toBe(true);
+			expect(saved.session.getAgentModelOverrides().executor).toBe("anthropic/claude-sonnet-4-6");
+			const replacement = "anthropic/claude-opus-5-6:high";
+			expect(saved.session.setSessionModelRoleAssignments(new Map([["executor", replacement]]))).toBe(true);
+			expect(saved.session.hasSessionAgentModelOverride("executor")).toBe(false);
+			expect(saved.session.getAgentModelOverrides().executor).toBe(replacement);
+			expect(saved.session.resolveRoleModel("executor")?.id).toBe("claude-opus-5-6");
+			await saveFile(saved.session);
+			resumed = await cold(settings, saved.file);
+			expect(resumed.getActiveModelProfile()).toBe("session-a");
+			expect(resumed.hasSessionAgentModelOverride("executor")).toBe(false);
+			expect(resumed.getAgentModelOverrides().executor).toBe(replacement);
+			expect(resumed.resolveRoleModel("executor")?.id).toBe("claude-opus-5-6");
+		} finally {
+			await resumed?.dispose();
+			controls.dispose();
+			await saved.session.dispose();
+			await saved.settings.close();
+			await settings.close();
+		}
+	});
+
 	it("restores the baseline after an SDK role reset in a resumed session-only preset", async () => {
 		const saved = await createSavedSession("session-a");
 		const savedControls = createSdkPreferenceControls(saved.session);

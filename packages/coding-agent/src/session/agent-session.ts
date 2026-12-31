@@ -33182,7 +33182,14 @@ export class AgentSession {
 	}
 	#applyOverride(role: string, targetPath: RoleWritePath, value: ModelSelectorValue | null): void {
 		const modelRoles = targetPath === "modelRoles";
-		if (!modelRoles) this.#restoredSessionAgentModelOverrides.delete(role);
+		if (!modelRoles) {
+			this.#restoredSessionAgentModelOverrides.delete(role);
+			const selections = this.#ownedSessionAgentModelSelections();
+			if (Object.hasOwn(selections, role)) {
+				delete selections[role];
+				this.#sessionAgentModelSelectionRevision++;
+			}
+		}
 		const installed = modelRoles ? this.#activeProfileInstalledRoles : this.#activeProfileInstalledAgentOverrides;
 		const current = { ...(this.settings.getOverride(targetPath) ?? {}) };
 		if (!installed.has(role)) installed.set(role, current[role]);
