@@ -1270,6 +1270,7 @@ describe("owner-aware disk session retirement", () => {
 				new FileSessionStorage(),
 				fixture.sessionsRoot,
 				fixture.transcriptPath,
+				new LegacyArtifactGcFence(),
 				{ managedScope: fixture.scope },
 			);
 			if (outcome.kind === "kept" && outcome.reason.includes("task_artifact_owner_continuation_evidence_mismatch"))

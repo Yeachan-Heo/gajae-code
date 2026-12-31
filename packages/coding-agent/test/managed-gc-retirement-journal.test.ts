@@ -4604,7 +4604,7 @@ describe("managed GC retirement journal", () => {
 			options?: fs.StatSyncOptions,
 		) => {
 			const stat = rawLstat(target, options) as fs.BigIntStats;
-			if (typeof stat.dev !== "bigint" || !underScopeDirectory(String(target))) return stat;
+			if (!stat || typeof stat.dev !== "bigint" || !underScopeDirectory(String(target))) return stat;
 			const dev =
 				signedScopePath !== undefined && path.resolve(String(target)) === path.resolve(signedScopePath)
 					? signedSerial

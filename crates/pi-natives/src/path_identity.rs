@@ -24619,8 +24619,7 @@ mod pinned_lock_file_tests {
 			let id = NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed);
 			let path =
 				std::env::temp_dir().join(format!("gjc-pinned-lock-{}-{id}", std::process::id()));
-			let _ = fs::remove_dir_all(&path);
-			fs::create_dir_all(&path).expect("create pinned lock test dir");
+			fs::create_dir(&path).expect("exclusively create pinned lock test dir");
 			fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
 				.expect("set pinned lock test dir mode");
 			Self(path)
