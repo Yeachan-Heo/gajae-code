@@ -2202,6 +2202,7 @@ export class SelectorController {
 							this.ctx.session.setSessionModelRoleAssignments?.(new Map([[role, change.chain]])) === true
 						)
 							return true;
+						if (!change.profileOwned) return false;
 						const observedOwnership = readDurableModelProfileOwnership(this.ctx.settings);
 						const validateCurrent = (current?: Readonly<Record<string, unknown>>) => {
 							if (this.ctx.session.getActiveModelProfile?.() !== change.profileIdentity) {

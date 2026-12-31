@@ -526,6 +526,7 @@ export interface ModelRoleProfileChainChange {
 	chain: string[];
 	expectedChain: string[];
 	expectedGlobalChain: string[];
+	profileOwned: boolean;
 	profileIdentity?: string;
 }
 
@@ -777,7 +778,7 @@ export class ModelSelectorComponent extends Container {
 			roleRate?: (model: Model) => number | null;
 			/** Called after this component atomically commits a role default edit. */
 			onRoleDefaultsChanged?: (change: ModelRoleDefaultsChange) => void | Promise<void>;
-			/** Persist an edit to a role chain owned by the active profile. Return true when handled. */
+			/** Persist an edit to a role chain through the session or active profile. Return true when handled. */
 			onProfileRoleChainCommit?: (change: ModelRoleProfileChainChange) => boolean | Promise<boolean>;
 		},
 	) {
@@ -2308,21 +2309,21 @@ export class ModelSelectorComponent extends Container {
 			{ role: role.name, target: role.path, chain: [...chain] },
 			{ role: role.name, index: focusIndex },
 			{
-				prepare:
-					expectedOwned && this.#onProfileRoleChainCommit
-						? () => {
-								if (!profileStateMatches()) throw new Error("role ownership changed");
-								if (!effectiveChainMatches()) throw new Error("role chain changed");
-								return this.#onProfileRoleChainCommit!({
-									role: role.name,
-									target: role.path,
-									chain: [...chain],
-									expectedChain: [...expectedChain],
-									expectedGlobalChain: [...expectedGlobalChain],
-									profileIdentity: expectedIdentity,
-								});
-							}
-						: undefined,
+				prepare: this.#onProfileRoleChainCommit
+					? () => {
+							if (!profileStateMatches()) throw new Error("role ownership changed");
+							if (!effectiveChainMatches()) throw new Error("role chain changed");
+							return this.#onProfileRoleChainCommit!({
+								role: role.name,
+								target: role.path,
+								chain: [...chain],
+								expectedChain: [...expectedChain],
+								expectedGlobalChain: [...expectedGlobalChain],
+								profileOwned: expectedOwned,
+								profileIdentity: expectedIdentity,
+							});
+						}
+					: undefined,
 				afterCommit: () => this.#syncRoleRuntimeOverride(role, value),
 			},
 		);
