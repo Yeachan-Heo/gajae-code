@@ -1651,9 +1651,22 @@ export interface Model<TApi extends Api = any> {
 	 * provider/id heuristics.
 	 */
 	output?: ("text" | "image")[];
+	/**
+	 * Per-model tool-calling capability when discovery explicitly advertises it.
+	 * Absent defers to the provider contract; `false` rejects routes that depend on a
+	 * local follow-up tool call, and `true` records verified tool support (e.g. Ollama's
+	 * `/api/show` `tools` capability).
+	 */
+	supportsTools?: boolean;
 	cost: ModelCost;
 	/** Optional long-context rates selected from the request's total input-token count. */
 	longContextPricing?: LongContextPricing;
+	/**
+	 * Additional prompt-length price tiers discovered from a provider catalog. When present,
+	 * the highest tier whose threshold the request exceeds applies to the whole request;
+	 * `longContextPricing` mirrors the lowest tier for single-tier consumers.
+	 */
+	longContextPricingTiers?: LongContextPricing[];
 	/** Premium Copilot requests charged per user-initiated request (defaults to 1). */
 	premiumMultiplier?: number;
 	contextWindow: number;

@@ -2710,17 +2710,27 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 	): Promise<AgentToolResult<ReadToolDetails>> {
 		const selection = selector === undefined ? undefined : parseVideoSelection(selector);
 		const cwd = this.session.cwd;
-		const codex = this.session.useCodexVideoFrames?.() === true;
+		const sampled = this.session.useSampledVideoFrames?.() === true;
 		const permitted = () =>
 			this.session.canReadVideo?.() === true &&
 			!this.session.settings.get("images.blockImages") &&
 			getActiveWorkspaceConfinement() === undefined &&
 			this.session.filesystemRoot === undefined &&
 			this.session.cwd === cwd &&
-			(this.session.useCodexVideoFrames?.() === true) === codex;
+			(this.session.useSampledVideoFrames?.() === true) === sampled;
 		const unavailable = (reason: string) =>
 			toolResult<ReadToolDetails>({}).text(`(video not attached: ${reason})`).done();
-		if (!permitted()) return unavailable("Video input is unavailable for this request.");
+		const unavailableReason = (): string => {
+			const model = this.session.model;
+			if (model && !model.input.includes("image")) {
+				return "this model does not accept images, so video frames cannot be sent";
+			}
+			if (this.session.settings.get("images.blockImages")) {
+				return "image input is disabled by images.blockImages";
+			}
+			return "Video input is unavailable for this request.";
+		};
+		if (!permitted()) return unavailable(unavailableReason());
 		const reference = await createVideoReference(absolutePath);
 		const root = await fs.realpath(cwd).catch(() => undefined);
 		if (
@@ -2735,11 +2745,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		throwIfAborted(signal);
 		let metadata: VideoMetadataWireOutput;
 		let frames: NonNullable<VideoReadMediaWireOutput["frames"]> | undefined;
-		if (selection || codex) {
+		if (selection || sampled) {
 			const budget = getVideoMediaBudget(
 				this.session.getVideoMessages?.() ?? [],
 				"video-read",
-				codex ? "codex" : "native",
+				sampled ? "sampled" : "native",
 			);
 			const result = await readVideoSelection(reference, selection, {
 				signal,
@@ -2755,9 +2765,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 			if (typeof result === "string") return unavailable(result);
 			metadata = result;
 		}
-		if (!permitted()) return unavailable("Video input is unavailable for this request.");
+		if (!permitted()) return unavailable(unavailableReason());
 		const output =
-			codex && frames
+			sampled && frames
 				? { reference: withVideoPreview(reference, metadata, frames) }
 				: { reference, ...(frames ? { frames } : {}) };
 		const details = { contentType: reference.mimeType };

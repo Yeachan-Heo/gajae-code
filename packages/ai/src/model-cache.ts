@@ -123,6 +123,12 @@ function cloneCachedModels<TApi extends Api>(models: readonly Model<TApi>[]): Mo
 				cost: { ...model.longContextPricing.cost },
 			};
 		}
+		if (model.longContextPricingTiers !== undefined) {
+			cloned.longContextPricingTiers = model.longContextPricingTiers.map(tier => ({
+				...tier,
+				cost: { ...tier.cost },
+			}));
+		}
 		if (model.compat !== undefined) {
 			cloned.compat = structuredClone(model.compat);
 		}

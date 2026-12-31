@@ -157,12 +157,13 @@ import {
 	isThinkingPrefixInvalidated,
 	isUsageLimitError,
 	modelSupportsAudioInput,
-	modelSupportsCodexVideoFrames,
 	modelSupportsMaintenanceCalls,
 	modelSupportsServiceTier,
 	modelSupportsUltrafastTier,
 	modelSupportsVideoAttachments,
+	modelSupportsVideoRead,
 	modelsAreEqual,
+	modelUsesSampledVideoFrames,
 	normalizeAnthropicBaseUrl,
 	type ResolvedOAuthCredential,
 	resolveOAuthStorageProvider,
@@ -729,7 +730,7 @@ import { generateSessionRecap, selectRecapModel } from "../utils/recap-generator
 import { invalidateSessionTitleGeneration } from "../utils/session-title-generation";
 import * as titleGenerator from "../utils/title-generator";
 import { buildNamedToolChoice, buildNamedToolChoiceResult } from "../utils/tool-choice";
-import { prepareCodexVideo } from "../utils/video-read";
+import { prepareVideoPreview } from "../utils/video-read";
 import {
 	buildWorkflowIntentDiff,
 	WORKFLOW_INTENT_DIFF_CUSTOM_TYPE,
@@ -13634,7 +13635,10 @@ export class AgentSession {
 											);
 											if (!(await canContinue())) return;
 											if (prepared) message.videoReferences = prepared;
-											else delete message.videoReferences;
+											else {
+												delete message.videoReferences;
+												this.#appendVideoUnavailableDiagnostic(message);
+											}
 										}
 									}
 									// Revalidate the caller-captured stop generation after the awaited
@@ -18748,13 +18752,29 @@ export class AgentSession {
 		return resolveEditMode(this.#getEditModeSession());
 	}
 
+	#modelBaseUrl(model: Model | undefined): string | undefined {
+		return model && this.#modelRegistry.getProviderBaseUrl?.(model.provider);
+	}
+
+	#videoRoute(model: Model | undefined = this.model): "native" | "sampled" | undefined {
+		if (!model) return undefined;
+		const baseUrl = this.#modelBaseUrl(model);
+		if (modelSupportsVideoRead(model, baseUrl)) return "native";
+		return modelUsesSampledVideoFrames(model, baseUrl) ? "sampled" : undefined;
+	}
+
+	/** The admitted model carries video through timestamped sampled frames on this route. */
+	usesSampledVideoFrames(model: Model | undefined = this.model): boolean {
+		return this.#videoRoute(model) === "sampled";
+	}
+
 	#allowsVideoRead(model: Model | undefined): boolean {
 		const tool = this.#toolRegistry.get("video_read");
 		return (
 			!!tool &&
 			this.#builtinToolIdentities.has(tool) &&
 			(this.#requestedToolNames?.has(tool.name) ?? true) &&
-			modelSupportsVideoAttachments(model) &&
+			modelSupportsVideoAttachments(model, this.#modelBaseUrl(model)) &&
 			!this.settings.get("images.blockImages") &&
 			!this.sessionManager.isFilesystemConfined()
 		);
@@ -18768,7 +18788,7 @@ export class AgentSession {
 	canReadVideo(): boolean {
 		const model = this.model;
 		if (this.#trustedPromptOnly || !model || !this.#canAttachVideo()) return false;
-		const baseUrl = this.#modelRegistry.getProviderBaseUrl?.(model.provider);
+		const baseUrl = this.#modelBaseUrl(model);
 		return !baseUrl || modelSupportsVideoAttachments({ ...model, baseUrl });
 	}
 
@@ -18778,7 +18798,7 @@ export class AgentSession {
 			!this.#trustedPromptOnly &&
 			!this.settings.get("images.blockImages") &&
 			!this.sessionManager.isFilesystemConfined() &&
-			modelSupportsAudioInput(model, model && this.#modelRegistry.getProviderBaseUrl?.(model.provider))
+			modelSupportsAudioInput(model, this.#modelBaseUrl(model))
 		);
 	}
 
@@ -18834,11 +18854,7 @@ export class AgentSession {
 		// attachments on the wire, so reserve their bytes first and restore prompt order below.
 		const budget =
 			admissionBudget ??
-			getVideoMediaBudget(
-				this.messages,
-				"audio-admission",
-				modelSupportsCodexVideoFrames(this.model) ? "codex" : "native",
-			);
+			getVideoMediaBudget(this.messages, "audio-admission", this.usesSampledVideoFrames() ? "sampled" : "native");
 		const mentioned: AudioAttachment[] = [];
 		const diagnostics: string[] = [];
 		if (mentionPaths.length > 0) {
@@ -18933,6 +18949,39 @@ export class AgentSession {
 			message.content = content;
 		}
 	}
+	#videoUnavailableReason(): string {
+		const model = this.model;
+		if (!model || !modelSupportsVideoAttachments(model, this.#modelBaseUrl(model))) {
+			if (model && !model.input.includes("image")) {
+				return "this model does not accept images, so video frames cannot be sent";
+			}
+			return "this model cannot view video frames";
+		}
+		if (this.settings.get("images.blockImages")) {
+			return "image input is disabled by images.blockImages";
+		}
+		if (this.sessionManager.isFilesystemConfined()) {
+			return "video input is unavailable in this confined session";
+		}
+		if (!this.#allowsVideoRead(this.model)) {
+			return "the video_read tool is not enabled";
+		}
+		return "video input is unavailable for this request";
+	}
+
+	#videoUnavailableDiagnostic(): string {
+		return `(video not attached: ${this.#videoUnavailableReason()})`;
+	}
+
+	#appendVideoUnavailableDiagnostic(message: UserMessage): void {
+		const diagnostic = this.#videoUnavailableDiagnostic();
+		const content: (TextContent | ImageContent)[] =
+			typeof message.content === "string" ? [{ type: "text", text: message.content }] : [...message.content];
+		if (!content.some(block => block.type === "text" && block.text.includes("(video not attached:"))) {
+			content.push({ type: "text", text: diagnostic });
+		}
+		message.content = content;
+	}
 
 	// Select the transport only after the model-selection fence and admission. In
 	// particular a slow first decode must not let a later follow-up start the run.
@@ -18942,8 +18991,10 @@ export class AgentSession {
 		previous?: VideoReferenceContent[],
 	): Promise<VideoReferenceContent[] | undefined> {
 		if (!this.#canAttachVideo()) return undefined;
-		if (!modelSupportsCodexVideoFrames(this.model)) return refs;
-		// Only the Codex decoder produces a distinct array. Reuse its prepared frames.
+		const route = this.#videoRoute();
+		if (route === "native") return refs;
+		if (route !== "sampled") return undefined;
+		// Only the sampled-frame decoder produces a distinct array. Reuse its prepared frames.
 		if (previous && previous !== refs) return previous;
 		const fence = {
 			generation: this.#promptGeneration,
@@ -18956,11 +19007,11 @@ export class AgentSession {
 		for (const ref of refs) {
 			this.#assertPromptAdmissionFence(fence);
 			prepared.push(
-				await this.#awaitPromptPreflight(fence.generation, fence.signal, prepareCodexVideo(ref, fence.signal)),
+				await this.#awaitPromptPreflight(fence.generation, fence.signal, prepareVideoPreview(ref, fence.signal)),
 			);
 		}
 		this.#assertPromptAdmissionFence(fence);
-		return this.#canAttachVideo() && modelSupportsCodexVideoFrames(this.model) ? prepared : undefined;
+		return this.#canAttachVideo() && this.#videoRoute() === "sampled" ? prepared : undefined;
 	}
 
 	#videoToolChangesFor(model: Model | undefined): boolean {
@@ -24474,6 +24525,7 @@ export class AgentSession {
 				const attached = await this.#prepareVideoAttachments(options.videoReferences, preflightSignal);
 				this.#throwIfPromptPreflightCancelled(generation, preflightSignal);
 				if (attached) message.videoReferences = attached;
+				else this.#appendVideoUnavailableDiagnostic(message);
 			}
 
 			// Validate API key
@@ -24651,7 +24703,7 @@ export class AgentSession {
 							? getVideoMediaBudget(
 									this.messages,
 									"audio-admission",
-									modelSupportsCodexVideoFrames(this.model) ? "codex" : "native",
+									this.usesSampledVideoFrames() ? "sampled" : "native",
 								)
 							: undefined;
 					if (fileMentions.length === 0 && this.sessionManager.isFilesystemConfined() && genuineUserPrompt) {
@@ -24706,11 +24758,13 @@ export class AgentSession {
 									supportsAudioInput: genuineUserPrompt && this.canReadAudio(),
 									audioBudget,
 									signal: preflightSignal,
+									videoUnavailableReason:
+										genuineUserPrompt && !this.#canAttachVideo() ? this.#videoUnavailableReason() : undefined,
 								},
 								genuineUserPrompt && this.#canAttachVideo(),
 							),
 						);
-						if (modelSupportsCodexVideoFrames(this.model)) {
+						if (this.usesSampledVideoFrames()) {
 							for (const mention of fileMentionMessages) {
 								if (mention.role !== "fileMention") continue;
 								for (const file of mention.files) {
@@ -24718,7 +24772,7 @@ export class AgentSession {
 										file.video = await this.#awaitPromptPreflight(
 											generation,
 											preflightSignal,
-											prepareCodexVideo(file.video, preflightSignal),
+											prepareVideoPreview(file.video, preflightSignal),
 										);
 								}
 							}
@@ -25388,6 +25442,9 @@ export class AgentSession {
 		}
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images && images.length > 0) content.push(...images);
+		if (options?.videoReferences?.length && !videoReferences) {
+			content.push({ type: "text", text: this.#videoUnavailableDiagnostic() });
+		}
 		if (preparedAudio?.diagnostics.length) {
 			for (const diagnostic of preparedAudio.diagnostics) {
 				content.push({ type: "text", text: diagnostic });
@@ -25581,6 +25638,9 @@ export class AgentSession {
 		}
 		const content: (TextContent | ImageContent)[] = [{ type: "text", text }];
 		if (images && images.length > 0) content.push(...images);
+		if (options?.videoReferences?.length && !videoReferences) {
+			content.push({ type: "text", text: this.#videoUnavailableDiagnostic() });
+		}
 		if (preparedAudio?.diagnostics.length) {
 			for (const diagnostic of preparedAudio.diagnostics) {
 				content.push({ type: "text", text: diagnostic });
@@ -25765,6 +25825,10 @@ export class AgentSession {
 				const refs = await this.#prepareVideoAttachments(options.videoReferences, reservationSignal);
 				this.#queuedVideoSources.set(message, options.videoReferences);
 				if (refs) message.videoReferences = refs;
+				else {
+					delete message.videoReferences;
+					this.#appendVideoUnavailableDiagnostic(message);
+				}
 			}
 			if (!options?.audioPrepared && options?.claimsGenuineUserIntent && message.role === "user") {
 				// Audio preparation runs inside the follow-up FIFO reservation as well.

@@ -10,7 +10,7 @@ import type { Theme } from "../modes/theme/theme";
 import videoReadDescription from "../prompts/tools/video-read.md" with { type: "text" };
 import { renderStatusLine } from "../tui";
 import { attachedVideos } from "../utils/video";
-import { executeVideoRead, probeVideoReadMetadata, readCodexVideoFrames } from "../utils/video-read";
+import { executeVideoRead, probeVideoReadMetadata, readSampledVideoFrames } from "../utils/video-read";
 import type { ToolSession } from ".";
 
 const videoReadCropSchema = z
@@ -66,10 +66,8 @@ type VideoReadToolResult = AgentToolResult<VideoReadToolDetails> & {
 };
 
 const UNKNOWN_VIDEO_DIAGNOSTIC = "Unknown video_id. Only videos attached to this conversation can be read.";
-const CODEX_MISSING_PREVIEW_DIAGNOSTIC = "This video has no Codex preview available. Attach the video again and retry.";
-const CODEX_AUDIO_DIAGNOSTIC = "Audio is not available on the Codex video preview path. Request frames only.";
-const NATIVE_CODEX_PREVIEW_DIAGNOSTIC =
-	"This video attachment is a Codex preview and cannot be used by native video_read. Re-attach the video for native reading.";
+const AUDIO_NOT_INCLUDED_DIAGNOSTIC =
+	"Audio is not available for this model; the sound was not included. Request frames only.";
 
 function isValidVideoReference(reference: VideoReferenceContent): boolean {
 	return (
@@ -112,12 +110,12 @@ function formatDurationLong(totalSeconds: number): string {
 }
 
 /** Keep renderer text single-line and bounded; never include media or paths. */
-function diagnosticResult(action: "metadata" | "read", diagnostic: string, codex: boolean): VideoReadToolResult {
+function diagnosticResult(action: "metadata" | "read", diagnostic: string, sampled: boolean): VideoReadToolResult {
 	const providerMetadata: ToolResultProviderMetadata = {
 		type: action === "metadata" ? "video_metadata" : "video_read",
 		execution: "client",
 		output: diagnostic,
-		...(codex ? { codex: true as const } : {}),
+		...(sampled ? { codex: true as const } : {}),
 	};
 	return {
 		content: [{ type: "text", text: diagnostic }],
@@ -136,12 +134,13 @@ function sanitizeDisplayText(value: unknown, maxLength = 160): string {
 }
 
 /**
- * Client-side executor for native Responses reads and Codex preview reads.
+ * Client-side executor for native Responses reads and sampled-frame reads.
  *
  * Declared as a native Responses tool (`{ type: "video_read", execution: "client" }`) on
- * models whose catalog compat sets `supportsVideoRead: true`. Never opens model-supplied
- * filesystem paths: every `video_id` resolves strictly against videos attached or read in
- * this session.
+ * models whose catalog compat sets `supportsVideoRead: true`, and as an ordinary local
+ * tool on eligible image-capable tool-calling models (excluding Kiro and Devin ACP).
+ * Never opens model-supplied filesystem paths: every `video_id` resolves strictly against
+ * videos attached or read in this session.
  */
 export class VideoReadTool implements AgentTool<typeof videoReadSchema, VideoReadToolDetails, Theme> {
 	readonly name = "video_read";
@@ -210,20 +209,15 @@ export class VideoReadTool implements AgentTool<typeof videoReadSchema, VideoRea
 		_ctx?: AgentToolContext,
 	): Promise<VideoReadToolResult> {
 		const videoId = params.video_id;
-		const codex = this.session.useCodexVideoFrames?.() === true;
+		const sampled = this.session.useSampledVideoFrames?.() === true;
 		const messages = this.session.getVideoMessages?.() ?? [];
 		const reference = videoId ? resolveVideoReference(messages, videoId) : undefined;
 		if (!videoId || !reference) {
-			return diagnosticResult(params.action, UNKNOWN_VIDEO_DIAGNOSTIC, codex);
+			return diagnosticResult(params.action, UNKNOWN_VIDEO_DIAGNOSTIC, sampled);
 		}
 
-		if (codex && reference.codexPreview === undefined)
-			return diagnosticResult(params.action, CODEX_MISSING_PREVIEW_DIAGNOSTIC, true);
-		if (codex && params.action === "read") {
-			return this.#executeCodex(params, reference, videoId, messages, signal);
-		}
-		if (!codex && reference.codexPreview !== undefined) {
-			return diagnosticResult(params.action, NATIVE_CODEX_PREVIEW_DIAGNOSTIC, false);
+		if (sampled && params.action === "read") {
+			return this.#executeSampled(params, reference, videoId, messages, signal);
 		}
 
 		if (params.action === "metadata") {
@@ -231,7 +225,7 @@ export class VideoReadTool implements AgentTool<typeof videoReadSchema, VideoRea
 			const summary =
 				typeof output === "string"
 					? output
-					: `${codex ? formatSecondsPrecise(output.duration_seconds) : formatDurationLong(output.duration_seconds)} · ${output.width}×${output.height}${output.source_fps ? ` · ${Number(output.source_fps.toFixed(2))} fps` : ""} · ${output.has_audio ? "audio" : "silent"}`;
+					: `${sampled ? formatSecondsPrecise(output.duration_seconds) : formatDurationLong(output.duration_seconds)} · ${output.width}×${output.height}${output.source_fps ? ` · ${Number(output.source_fps.toFixed(2))} fps` : ""} · ${output.has_audio ? "audio" : "silent"}`;
 			return {
 				content: [{ type: "text", text: summary }],
 				details: {
@@ -241,13 +235,17 @@ export class VideoReadTool implements AgentTool<typeof videoReadSchema, VideoRea
 				},
 				providerMetadata: {
 					type: "video_metadata",
-					...(codex ? { codex: true } : {}),
+					...(sampled ? { codex: true } : {}),
 					execution: "client",
 					output,
 				},
 			};
 		}
 
+		const nativeModalities = params.modalities ?? [];
+		if (nativeModalities.includes("audio") && this.session.canReadAudio?.() !== true) {
+			return diagnosticResult("read", AUDIO_NOT_INCLUDED_DIAGNOSTIC, sampled);
+		}
 		const { remainingInlineBytes, remainingAudioBytes } = getVideoMediaBudget(messages, "video-read", "native");
 		const output = await executeVideoRead(
 			reference,
@@ -289,7 +287,7 @@ export class VideoReadTool implements AgentTool<typeof videoReadSchema, VideoRea
 		};
 	}
 
-	async #executeCodex(
+	async #executeSampled(
 		params: VideoReadToolInput,
 		reference: VideoReferenceContent,
 		videoId: string,
@@ -300,10 +298,10 @@ export class VideoReadTool implements AgentTool<typeof videoReadSchema, VideoRea
 		const wantsFrames = modalities.includes("frames");
 		const wantsAudio = modalities.includes("audio");
 		if (wantsAudio && this.session.canReadAudio?.() !== true) {
-			return diagnosticResult("read", CODEX_AUDIO_DIAGNOSTIC, true);
+			return diagnosticResult("read", AUDIO_NOT_INCLUDED_DIAGNOSTIC, true);
 		}
-		const { remainingInlineBytes, remainingAudioBytes } = getVideoMediaBudget(messages, "video-read", "codex");
-		const output = await readCodexVideoFrames(
+		const { remainingInlineBytes, remainingAudioBytes } = getVideoMediaBudget(messages, "video-read", "sampled");
+		const output = await readSampledVideoFrames(
 			reference,
 			{
 				startSeconds: params.start_seconds ?? Number.NaN,

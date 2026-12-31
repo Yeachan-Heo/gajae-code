@@ -1,6 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import { buildOpenAiNativeHistory, trimOpenAiCompactInput } from "@gajae-code/agent-core/compaction/openai";
-import type { AssistantMessage, Model, ToolResultMessage, UserMessage } from "@gajae-code/ai/types";
+import { getBundledModel } from "@gajae-code/ai/models";
+import type {
+	AssistantMessage,
+	Message,
+	Model,
+	ToolResultMessage,
+	UserMessage,
+	VideoReferenceContent,
+} from "@gajae-code/ai/types";
 import { createOpenAIResponsesHistoryPayload } from "@gajae-code/ai/utils";
 import { MAX_VIDEO_FRAMES, VIDEO_LIMIT_DIAGNOSTIC } from "@gajae-code/ai/video-limits";
 
@@ -94,6 +102,44 @@ const videoResult: ToolResultMessage = {
 };
 
 describe("buildOpenAiNativeHistory video", () => {
+	test("never adds sampled frames, which only a request with video_read may carry", () => {
+		const frame = "data:image/jpeg;base64,RlJBTUU=";
+		const preview = {
+			durationSeconds: 2,
+			width: 64,
+			height: 48,
+			frames: [{ timestamp_seconds: 0, image_url: frame }],
+		};
+		const reference: VideoReferenceContent = {
+			type: "video",
+			videoId: "clip-sampled",
+			mimeType: "video/mp4",
+			sourcePath: "/private/clip.mp4",
+			codexPreview: preview,
+		};
+		const messages: Message[] = [
+			{ role: "user", content: "Look at this", timestamp: 1, videoReferences: [reference] },
+			{
+				role: "toolResult",
+				toolCallId: "call_read",
+				toolName: "read",
+				content: [{ type: "text", text: "Read clip.mp4" }],
+				isError: false,
+				timestamp: 2,
+				providerMetadata: { type: "video_file", execution: "client", output: { reference } },
+			},
+		];
+		for (const model of [
+			getBundledModel("openai", "gpt-4.1"),
+			getBundledModel("openai-codex", "gpt-6.3-astra"),
+			getBundledModel("openai", "gpt-6.3-astra"),
+		] as Model[]) {
+			const sent = JSON.stringify(buildOpenAiNativeHistory(messages, model));
+			expect(sent).toContain("Look at this");
+			expect(sent).not.toMatch(/RlJBTUU|input_image|private/);
+		}
+	});
+
 	test("preserves native video references, calls and paired outputs without source paths", () => {
 		const items = buildOpenAiNativeHistory([userMessage, assistant, videoResult], astraModel());
 		expect(items[0]).toMatchObject({

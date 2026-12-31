@@ -27,6 +27,7 @@ import {
 	isCodexGpt56Tier,
 	isKnownProvider,
 	isStoredApiKeyCredentialForProvider,
+	type LongContextPricing,
 	localInferenceDefaultBaseUrl,
 	MODEL_CACHE_WITHDRAWAL_EVIDENCE_VERSION,
 	type Model,
@@ -737,6 +738,51 @@ function advertisedDiscoveryCost(item: Record<string, unknown>): Model<Api>["cos
 	return { input, output, cacheRead, cacheWrite };
 }
 
+/** Row types of the AI API (aiapi.network) catalog. Only `text` rows answer chat requests. */
+const AIAPI_CATALOG_TYPES: ReadonlySet<string> = new Set(["text", "image", "video", "audio", "embeddings"]);
+
+/**
+ * Account rates in USD per 1M tokens on an AI API (aiapi.network) row. Cached
+ * input and cache writes are billed at the input rate when the row omits them.
+ */
+function aiapiRates(price: unknown): Model<Api>["cost"] | undefined {
+	if (!isRecord(price)) return undefined;
+	const input = parseNonNegativeDiscoveryRate(price.input_per_1m);
+	const output = parseNonNegativeDiscoveryRate(price.output_per_1m);
+	const cacheRead = parseNonNegativeDiscoveryRate(price.cached_input_per_1m ?? price.input_per_1m);
+	const cacheWrite = parseNonNegativeDiscoveryRate(price.cache_write_per_1m ?? price.input_per_1m);
+	if (input === undefined || output === undefined || cacheRead === undefined || cacheWrite === undefined) {
+		return undefined;
+	}
+	return { input, output, cacheRead, cacheWrite };
+}
+
+/**
+ * Parse the AI API row's base account rates and `long_prompt_prices` tiers.
+ * Returns undefined when the base row or any published tier is malformed so the
+ * row is rejected rather than silently dropping long-prompt pricing.
+ */
+function aiapiPricing(
+	item: Record<string, unknown>,
+): { cost: Model<Api>["cost"]; tiers: LongContextPricing[] } | undefined {
+	const cost = aiapiRates(item.price_usd);
+	if (!cost) return undefined;
+	const tiers: LongContextPricing[] = [];
+	if (item.long_prompt_prices !== undefined) {
+		if (!Array.isArray(item.long_prompt_prices)) return undefined;
+		for (const entry of item.long_prompt_prices) {
+			if (!isRecord(entry)) return undefined;
+			const threshold = entry.above_tokens;
+			if (typeof threshold !== "number" || !Number.isSafeInteger(threshold) || threshold < 0) return undefined;
+			const tierCost = aiapiRates(entry.price_usd);
+			if (!tierCost) return undefined;
+			tiers.push({ threshold, cost: tierCost });
+		}
+		tiers.sort((left, right) => left.threshold - right.threshold);
+	}
+	return { cost, tiers };
+}
+
 function impactRelayCapabilities(item: Record<string, unknown>): string[] {
 	if (!Array.isArray(item.capabilities)) return [];
 	return item.capabilities
@@ -1418,6 +1464,7 @@ function registryModelMetadataWithoutApiSpecificFields(model: Model<Api>): Parti
 	};
 	if (model.streamIdleTimeoutMs !== undefined) metadata.streamIdleTimeoutMs = model.streamIdleTimeoutMs;
 	if (model.longContextPricing !== undefined) metadata.longContextPricing = model.longContextPricing;
+	if (model.longContextPricingTiers !== undefined) metadata.longContextPricingTiers = model.longContextPricingTiers;
 	if (model.premiumMultiplier !== undefined) metadata.premiumMultiplier = model.premiumMultiplier;
 	if (model.priority !== undefined) metadata.priority = model.priority;
 	if (model.contextPromotionTarget !== undefined) metadata.contextPromotionTarget = model.contextPromotionTarget;
@@ -1723,7 +1770,7 @@ function usesModelsListDiscovery(providerConfig: DiscoveryProviderConfig): boole
 // and authoritative refreshes replace the provider's discovered catalog.
 function usesStrictCatalogFormat(providerConfig: DiscoveryProviderConfig): boolean {
 	const format = providerConfig.discovery.catalogFormat;
-	return format === "kunavo" || format === "aigrow";
+	return format === "kunavo" || format === "aigrow" || format === "aiapi-network";
 }
 
 // Providers whose bundled catalog is only a fallback for a configured gateway:
@@ -1776,6 +1823,7 @@ function fingerprintConfiguredDiscoveryRequestShape(
 		...(usesImpactRelayCatalog(providerConfig) ? { catalogPolicy: "impact-relay-v1" } : {}),
 		...(providerConfig.discovery.catalogFormat === "kunavo" ? { kunavoCatalog: "chat-v2" } : {}),
 		...(providerConfig.discovery.catalogFormat === "aigrow" ? { aigrowCatalog: "text-v1" } : {}),
+		...(providerConfig.discovery.catalogFormat === "aiapi-network" ? { aiapiCatalog: "text-v1" } : {}),
 		...(providerConfig.discovery.outputModalities
 			? { outputModalities: [...providerConfig.discovery.outputModalities].sort() }
 			: {}),
@@ -1909,6 +1957,7 @@ interface CustomModelsResult {
 type OllamaDiscoveredModelMetadata = {
 	reasoning: boolean;
 	input: ("text" | "image")[];
+	supportsTools: boolean;
 	contextWindow?: number;
 };
 
@@ -7566,8 +7615,9 @@ export class ModelRegistry {
 			fetchModels: async (provider, apiKey) => {
 				try {
 					const discovery = await this.#discoverModelsByProviderType(provider, apiKey);
+					const models = this.#retainModelsForMalformedCatalog(provider.provider, discovery);
 					return {
-						models: this.#sanitizeDiscoverableModelsForCache(provider, discovery.models),
+						models: this.#sanitizeDiscoverableModelsForCache(provider, models),
 						withheldModelIds: discovery.withheldModelIds,
 					};
 				} catch (error) {
@@ -7681,13 +7731,41 @@ export class ModelRegistry {
 		};
 	}
 
+	/**
+	 * A malformed row in an AI API catalog makes the response incomplete: retain
+	 * previously published dynamic models so a partial fetch cannot retire them
+	 * from the live catalog or replace the cached snapshot without them.
+	 */
+	#retainModelsForMalformedCatalog(
+		provider: string,
+		discovery: {
+			models: Model<Api>[];
+			withheldModelIds?: readonly string[];
+			malformedRows?: boolean;
+		},
+	): Model<Api>[] {
+		if (!discovery.malformedRows) return discovery.models;
+		const admitted = new Set(discovery.models.map(model => model.id));
+		const withheld = new Set(discovery.withheldModelIds ?? []);
+		const staticModelIds = this.#providerActivity.get(provider)?.staticModelIds;
+		const retained = this.#models.filter(
+			model =>
+				model.provider === provider &&
+				!admitted.has(model.id) &&
+				!withheld.has(model.id) &&
+				!(staticModelIds?.has(model.id) ?? false),
+		);
+		return retained.length > 0 ? [...discovery.models, ...retained] : discovery.models;
+	}
+
 	async #discoverModelsByProviderType(
 		providerConfig: DiscoveryProviderConfig,
 		apiKey: string | undefined,
-	): Promise<{ models: Model<Api>[]; withheldModelIds: string[] }> {
+	): Promise<{ models: Model<Api>[]; withheldModelIds: string[]; malformedRows?: boolean }> {
 		let models: Model<Api>[];
 		let withheldModelIds: string[] = [];
 		let authoritativeEmpty = false;
+		let malformedRows = false;
 		switch (providerConfig.discovery.type) {
 			case "ollama":
 				models = await this.#discoverOllamaModels(providerConfig, apiKey);
@@ -7705,6 +7783,7 @@ export class ModelRegistry {
 				models = result.models;
 				withheldModelIds = result.withheldModelIds;
 				authoritativeEmpty = result.authoritativeEmpty;
+				malformedRows = result.malformedRows;
 				break;
 			}
 			case "models-dev":
@@ -7721,7 +7800,7 @@ export class ModelRegistry {
 				`Model discovery for ${redactDiscoveryUrl(providerConfig.baseUrl ?? "")} returned no models; add --model <id> or fix the endpoint catalog.`,
 			);
 		}
-		return { models, withheldModelIds };
+		return { models, withheldModelIds, ...(malformedRows ? { malformedRows } : {}) };
 	}
 
 	async #discoverBuiltInProviderModels(
@@ -8395,6 +8474,7 @@ export class ModelRegistry {
 				return {
 					reasoning: normalized.has("thinking"),
 					input: supportsVision ? ["text", "image"] : ["text"],
+					supportsTools: normalized.has("tools"),
 					contextWindow,
 				};
 			}
@@ -8402,6 +8482,7 @@ export class ModelRegistry {
 				return {
 					reasoning: false,
 					input: ["text"],
+					supportsTools: false,
 					contextWindow,
 				};
 			}
@@ -8409,6 +8490,7 @@ export class ModelRegistry {
 			return {
 				reasoning: capabilities.thinking === true,
 				input: supportsVision ? ["text", "image"] : ["text"],
+				supportsTools: capabilities.tools === true,
 				contextWindow,
 			};
 		} catch {
@@ -8468,6 +8550,7 @@ export class ModelRegistry {
 				baseUrl: `${endpoint}/v1`,
 				reasoning: metadata?.reasoning ?? false,
 				input: metadata?.input ?? ["text"],
+				supportsTools: metadata?.supportsTools ?? false,
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 				contextWindow: metadata?.contextWindow ?? 128000,
 				maxTokens: Math.min(metadata?.contextWindow ?? Number.POSITIVE_INFINITY, 8192),
@@ -8782,7 +8865,12 @@ export class ModelRegistry {
 	async #discoverOpenAIModelsList(
 		providerConfig: DiscoveryProviderConfig,
 		discoveryApiKey?: string,
-	): Promise<{ models: Model<Api>[]; authoritativeEmpty: boolean; withheldModelIds: string[] }> {
+	): Promise<{
+		models: Model<Api>[];
+		authoritativeEmpty: boolean;
+		withheldModelIds: string[];
+		malformedRows: boolean;
+	}> {
 		const baseUrl = this.#normalizeOpenAIModelsListBaseUrl(providerConfig.baseUrl);
 		const modelsUrl = new URL(baseUrl);
 		const requestBaseUrl = baseUrl;
@@ -8861,7 +8949,9 @@ export class ModelRegistry {
 		const impactRelay = usesImpactRelayCatalog(providerConfig);
 		const kunavo = providerConfig.discovery.catalogFormat === "kunavo";
 		const aigrow = providerConfig.discovery.catalogFormat === "aigrow";
+		const aiapi = providerConfig.discovery.catalogFormat === "aiapi-network";
 		let recognizedKunavoRows = 0;
+		let recognizedAiapiRows = 0;
 		let safeCatalogRows = 0;
 		let capabilityFilteredRows = 0;
 		// Safe row IDs an authoritative catalog explicitly excluded by advertised
@@ -8871,12 +8961,20 @@ export class ModelRegistry {
 		let recognizedAigrowExcludedRows = 0;
 		let validCatalogRows = 0;
 		let pricingRejectedRows = 0;
+		// An AI API response with any malformed row cannot prove that an absent
+		// prior model was retired, so the registry retains prior dynamic models
+		// when publishing this partial catalog.
+		let malformedRows = false;
 		for (const item of models) {
 			// Shared catalog admission: the setup probe applies the same
 			// check, so IDs that appear only between requests cannot enter
 			// the live catalog or cache unsanitized.
-			if (!isRecord(item) || !isSafeCatalogModelId(item.id)) continue;
+			if (!isRecord(item) || !isSafeCatalogModelId(item.id)) {
+				if (aiapi) malformedRows = true;
+				continue;
+			}
 			safeCatalogRows++;
+			const id = item.id.trim();
 			const metadata = kunavo && isRecord(item.kunavo) ? item.kunavo : undefined;
 			if (kunavo) {
 				const endpoint = metadata?.endpoint;
@@ -8889,7 +8987,24 @@ export class ModelRegistry {
 				recognizedKunavoRows++;
 				if (endpoint !== "chat") continue;
 			}
-			const id = item.id.trim();
+			const advertisedCapabilities = kunavo ? metadata?.capabilities : aiapi ? item.features : undefined;
+			const capabilities =
+				Array.isArray(advertisedCapabilities) && advertisedCapabilities.every(value => typeof value === "string")
+					? advertisedCapabilities
+					: undefined;
+			if (aiapi) {
+				if (typeof item.type !== "string" || !AIAPI_CATALOG_TYPES.has(item.type)) {
+					malformedRows = true;
+					continue;
+				}
+				if (item.features !== undefined && capabilities === undefined) malformedRows = true;
+				recognizedAiapiRows++;
+				// Agent turns send tools, so admit only text rows that explicitly advertise `tools`.
+				if (item.type !== "text" || capabilities?.includes("tools") !== true) {
+					withheldModelIds.push(id);
+					continue;
+				}
+			}
 			// A row advertising only `openai-response`/`openai-responses` is selectable
 			// only when discovery routes it to a Responses API. A completions-routed
 			// provider would post it to `/chat/completions`, contradicting the catalog.
@@ -8962,11 +9077,7 @@ export class ModelRegistry {
 				},
 			);
 			const hasEndpointReasoning = endpointReasoningConfig?.thinking !== undefined;
-			const capabilities =
-				Array.isArray(metadata?.capabilities) && metadata.capabilities.every(value => typeof value === "string")
-					? metadata.capabilities
-					: undefined;
-			const kunavoInput: Model<Api>["input"] | undefined = capabilities
+			const capabilityInput: Model<Api>["input"] | undefined = capabilities
 				? capabilities.includes("vision")
 					? ["text", "image"]
 					: ["text"]
@@ -8975,12 +9086,21 @@ export class ModelRegistry {
 			// Claude can also advertise thinking, but has no effort control here.
 			const kunavoGptEffort =
 				kunavo && api === "openai-completions" && /^gpt-\d/.test(id) && capabilities?.includes("thinking");
+			// The AI API catalog flags reasoning without naming effort levels, so offer them only for GPT
+			// models on Responses, where the levels come from GJC's own model metadata.
+			const aiapiEffort = aiapi && api === "openai-responses" && capabilities?.includes("reasoning");
 			const impactRelayReasoning = impactRelay && impactRelayAdvertisesReasoning(item);
 			const advertisesReasoning = hasEndpointReasoning || impactRelayReasoning;
 			const advertisedReasoning = advertisedDiscoveryReasoning(item);
-			const cost = impactRelay ? impactRelayCost(item) : (advertisedDiscoveryCost(item) ?? referenceModel?.cost);
+			const aiapiPricingInfo = aiapi ? aiapiPricing(item) : undefined;
+			const cost = impactRelay
+				? impactRelayCost(item)
+				: aiapi
+					? aiapiPricingInfo?.cost
+					: (advertisedDiscoveryCost(item) ?? referenceModel?.cost);
 			// Model costs are mandatory. Don't publish an unknown relay rate as free or use upstream prices.
-			if (impactRelay && !cost) {
+			if ((impactRelay || aiapi) && !cost) {
+				if (aiapi) malformedRows = true;
 				pricingRejectedRows++;
 				continue;
 			}
@@ -8996,18 +9116,24 @@ export class ModelRegistry {
 						: advertisesReasoning
 							? true
 							: (advertisedReasoning ??
-								capabilities?.includes("thinking") ??
+								capabilities?.includes(aiapi ? "reasoning" : "thinking") ??
 								referenceModel?.reasoning ??
 								false),
 				thinking: hasEndpointReasoning
 					? (endpointReasoningConfig!.thinking as ThinkingConfig)
 					: referenceModel?.thinking,
-				input: kunavoInput ??
+				input: capabilityInput ??
 					advertisedDiscoveryInput(item) ??
 					(impactRelay ? impactRelayInput(item) : undefined) ??
 					referenceModel?.input ?? ["text"],
 				output: referenceModel?.output,
 				cost: cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				...(aiapiPricingInfo && aiapiPricingInfo.tiers.length > 0
+					? {
+							longContextPricing: aiapiPricingInfo.tiers[0],
+							longContextPricingTiers: aiapiPricingInfo.tiers,
+						}
+					: {}),
 				contextWindow:
 					firstPositiveDiscoveryNumber(
 						item.max_model_len,
@@ -9032,7 +9158,7 @@ export class ModelRegistry {
 							...(kunavo ? {} : { supportsDeveloperRole: false }),
 							// An endpoint-advertised effort map is itself the capability signal; do not
 							// synthesize a false opt-out that would suppress it during finalization.
-							...(providerConfig.provider === "omlx" || kunavoGptEffort
+							...(providerConfig.provider === "omlx" || kunavoGptEffort || aiapiEffort
 								? { supportsReasoningEffort: true }
 								: hasEndpointReasoning
 									? {}
@@ -9079,6 +9205,7 @@ export class ModelRegistry {
 			// A duplicate row admitted by the same response takes precedence over a
 			// capability-filtered row with the same ID.
 			withheldModelIds: withheldModelIds.filter(id => !admittedIds.has(id)),
+			malformedRows,
 			// Count safe, recognized Kunavo rows before modality filters and safe,
 			// recognized AIGROW rows (image-only or withheld by advertised endpoint
 			// capability) before chat filtering. A fully filtered list retires old
@@ -9088,10 +9215,12 @@ export class ModelRegistry {
 				discovered.length === 0 &&
 				(kunavo
 					? recognizedKunavoRows === models.length
-					: aigrow
-						? recognizedAigrowExcludedRows === models.length
-						: allRowsExcludedByPolicy ||
-							(impactRelay && validCatalogRows > 0 && pricingRejectedRows === validCatalogRows)),
+					: aiapi
+						? recognizedAiapiRows === models.length && pricingRejectedRows === 0
+						: aigrow
+							? recognizedAigrowExcludedRows === models.length
+							: allRowsExcludedByPolicy ||
+								(impactRelay && validCatalogRows > 0 && pricingRejectedRows === validCatalogRows)),
 		};
 	}
 

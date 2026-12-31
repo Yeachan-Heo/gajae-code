@@ -121,6 +121,7 @@ export function cursorMessages(messages: AgentServerMessage[], options: CursorOp
 	};
 	const stream = new AssistantMessageEventStream();
 	const execResults: string[] = [];
+	const mcpContent: unknown[] = [];
 	const handle = createCursorServerMessageHandlerForTest(
 		output,
 		stream,
@@ -128,7 +129,11 @@ export function cursorMessages(messages: AgentServerMessage[], options: CursorOp
 			const message = fromBinary(AgentClientMessageSchema, frame.subarray(5));
 			if (message.message.case === "execClientMessage") {
 				const result = message.message.value.message;
-				if (result.case === "mcpResult") execResults.push(result.value.result.case ?? "unset");
+				if (result.case === "mcpResult") {
+					execResults.push(result.value.result.case ?? "unset");
+					if (result.value.result.case === "success")
+						mcpContent.push(...result.value.result.value.content.map(item => item.content));
+				}
 			}
 			done();
 			return true;
@@ -154,5 +159,5 @@ export function cursorMessages(messages: AgentServerMessage[], options: CursorOp
 		stream.push({ type: "error", reason: "error", error: output });
 		stream.end(output);
 	});
-	return { stream, execResults };
+	return { stream, execResults, mcpContent };
 }

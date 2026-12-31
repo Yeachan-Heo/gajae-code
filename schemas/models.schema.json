@@ -312,7 +312,8 @@
 								"enum": [
 									"impact-relay",
 									"kunavo",
-									"aigrow"
+									"aigrow",
+									"aiapi-network"
 								]
 							},
 							"modelsDevProvider": {
