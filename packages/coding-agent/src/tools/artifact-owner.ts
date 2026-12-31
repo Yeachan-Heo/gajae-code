@@ -52,6 +52,12 @@ export function captureToolArtifactOwner(
 	session: ToolSession,
 	options?: { allowRelocation?: boolean; denial?: string },
 ): () => void {
+	// Older ToolSession adapters expose no artifact ownership identity. Their
+	// captured publication still fences writes; do not fail retained execution on
+	// transcript identity changes that this adapter cannot distinguish from a move.
+	if (session.getArtifactOwnerToken === undefined && session.getSessionIdentityGeneration === undefined) {
+		return () => {};
+	}
 	const owner = session.getArtifactOwnerToken?.();
 	const file = session.getSessionFile?.();
 	const id = session.getSessionId?.();
