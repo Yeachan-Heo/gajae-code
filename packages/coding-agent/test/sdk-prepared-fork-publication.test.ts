@@ -109,7 +109,7 @@ test("rejected beforePublish keeps a staging directory replaced at its path", as
 				const displaced = `${original}.displaced`;
 				nodeFs.renameSync(original, displaced);
 				nodeFs.mkdirSync(original);
-				nodeFs.writeFileSync(path.join(original, "foreign.txt"), "foreign");
+				await Bun.write(path.join(original, "foreign.txt"), "foreign");
 				replacement = original;
 				cleanups.push(async () => {
 					await fs.rm(original, { recursive: true, force: true });
@@ -121,7 +121,7 @@ test("rejected beforePublish keeps a staging directory replaced at its path", as
 	).rejects.toThrow();
 	if (!replacement) throw new Error("Missing replacement staging directory");
 	expect(nodeFs.readdirSync(replacement)).toEqual(["foreign.txt"]);
-	expect(nodeFs.readFileSync(path.join(replacement, "foreign.txt"), "utf8")).toBe("foreign");
+	expect(await Bun.file(path.join(replacement, "foreign.txt")).text()).toBe("foreign");
 });
 
 async function replaceWithSameBytes(target: string): Promise<string> {
