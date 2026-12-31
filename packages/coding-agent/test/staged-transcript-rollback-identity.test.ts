@@ -4,9 +4,11 @@ import { appendFile, mkdir, readdir, readFile, rename, stat, unlink, utimes, wri
 import { tmpdir } from "node:os";
 import path from "node:path";
 import * as native from "@gajae-code/natives";
+import { logger } from "@gajae-code/utils";
 import {
 	ManagedSessionDescendantStore,
 	ManagedSessionStorageTestHooks,
+	recoverStagedTranscriptRetirements,
 } from "../src/session/internal/managed-session-storage";
 import { SessionManager } from "../src/session/session-manager";
 import { trackTempDirs } from "./helpers/tracked-temp-dirs";
@@ -130,6 +132,7 @@ it.skipIf(process.platform !== "linux")(
 		const collision = path.join(store.profileAgentDir, "transcript-retirements");
 		await writeFile(collision, "reserved", { flag: "wx", mode: 0o600 });
 		await manager.discardStaged();
+		using warn = spyOn(logger, "warn").mockImplementation(() => {});
 		const next = await SessionManager.openStagedNestedManaged(
 			final,
 			SessionManager.nestedManagedDestination(store, store.dir),
@@ -137,6 +140,72 @@ it.skipIf(process.platform !== "linux")(
 		);
 		await next.discardStaged();
 		expect(await readFile(collision, "utf8")).toBe("reserved");
+		expect(
+			warn.mock.calls.some(
+				([message, meta]) =>
+					message === "Cannot inspect staged transcript retirements" &&
+					(meta as { code?: string } | undefined)?.code === "unsafe_transcript_journal",
+			),
+		).toBe(true);
+	},
+);
+
+it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
+	"skips an absent retirement parent but reports other parent lookup failures",
+	async () => {
+		const root = await temp.mkdtemp(path.join(tmpdir(), "gjc-retirement-parent-"));
+		const profile = path.join(root, "profile");
+		const journal = path.join(profile, "transcript-retirements");
+		await mkdir(profile, { mode: 0o700 });
+		await mkdir(journal, { mode: 0o700 });
+		using warn = spyOn(logger, "warn").mockImplementation(() => {});
+		using replay = spyOn(native, "recoverTranscriptRetirements");
+		recoverStagedTranscriptRetirements(profile, path.join(root, "missing-parent"));
+		expect(replay).not.toHaveBeenCalled();
+		expect(warn).not.toHaveBeenCalled();
+		const blocker = path.join(root, "blocker");
+		await writeFile(blocker, "file", { mode: 0o600 });
+		recoverStagedTranscriptRetirements(profile, path.join(blocker, "child"));
+		expect(replay).not.toHaveBeenCalled();
+		expect(warn).toHaveBeenCalledWith("Cannot inspect staged transcript retirement parent", { code: "ENOTDIR" });
+	},
+);
+
+it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
+	"does not warn when a fresh nested session has no final parent directory yet",
+	async () => {
+		const previous = ManagedSessionStorageTestHooks.forcePathBacked;
+		ManagedSessionStorageTestHooks.forcePathBacked = true;
+		try {
+			const root = await temp.mkdtemp(path.join(tmpdir(), "gjc-staged-fresh-"));
+			const cwd = path.join(root, "cwd");
+			const agentDir = path.join(root, "agent");
+			await mkdir(cwd);
+			await mkdir(agentDir);
+			const parent = SessionManager.create(cwd, SessionManager.managedDestination(cwd, agentDir));
+			parents.push(parent);
+			await parent.flush();
+			const artifacts = parent.getArtifactManager();
+			await artifacts?.save("parent sibling", "sibling");
+			const store = artifacts?.getManagedStore();
+			if (!store) throw new Error("Missing managed parent");
+			const journal = path.join(store.profileAgentDir, "transcript-retirements");
+			await mkdir(journal, { mode: 0o700 });
+			const directory = path.join(store.dir, "fresh-child");
+			const final = path.join(directory, "candidate.jsonl");
+			using warn = spyOn(logger, "warn").mockImplementation(() => {});
+			const manager = await SessionManager.openStagedNestedManaged(
+				final,
+				SessionManager.nestedManagedDestination(store, directory),
+				store,
+			);
+			expect(
+				warn.mock.calls.filter(([message]) => message === "Staged transcript retirement remains pending"),
+			).toEqual([]);
+			await manager.discardStaged();
+		} finally {
+			ManagedSessionStorageTestHooks.forcePathBacked = previous;
+		}
 	},
 );
 

@@ -5124,6 +5124,15 @@ export function recoverStagedTranscriptRetirements(profile: string, parent: stri
 		return;
 	}
 	if (!journal) return;
+	try {
+		fs.lstatSync(parent);
+	} catch (error) {
+		if (isEnoent(error)) return;
+		logger.warn("Cannot inspect staged transcript retirement parent", {
+			code: (error as NodeJS.ErrnoException).code ?? "unsafe_transcript_parent",
+		});
+		return;
+	}
 	const result = nativeSessionStorage().recoverTranscriptRetirements(parent, journal);
 	// An incomplete intent cannot authorize any deletion. Preserve it, but don't
 	// let an interrupted write disable unrelated attempts in the same parent.
