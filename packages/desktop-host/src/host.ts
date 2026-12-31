@@ -3418,7 +3418,7 @@ export class DesktopHost {
 				releasedAncestor = this.#releaseId(copiedId);
 				if (!releasedAncestor) throw new Error("Fork copy identity already excluded");
 				pendingBranch = { projectId: project.id, scope, file, sessionId: copiedId };
-				(this.#catalog.pendingBranches ??= []).push(pendingBranch);
+				this.#catalog.pendingBranches = [...(this.#catalog.pendingBranches ?? []), pendingBranch];
 				await this.#save();
 				assertSource();
 				const result = await candidate.factory.branch(entryId);
@@ -3515,7 +3515,7 @@ export class DesktopHost {
 			}
 			this.#catalog.sessions = this.#catalog.sessions.filter(item => item !== fork);
 			if (pendingBranch && !this.#catalog.pendingBranches?.includes(pendingBranch))
-				(this.#catalog.pendingBranches ??= []).push(pendingBranch);
+				this.#catalog.pendingBranches = [...(this.#catalog.pendingBranches ?? []), pendingBranch];
 			let rollbackSaved = false;
 			try {
 				await this.#save();
