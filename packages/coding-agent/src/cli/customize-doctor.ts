@@ -17,6 +17,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+	getAgentDir,
 	getMCPConfigPath,
 	getPluginsLockfile,
 	getPluginsNodeModules,
@@ -39,19 +40,27 @@ import { getEmbeddedDefaultGjcSkills } from "../defaults/gjc-defaults";
 import { initializeWithSettings, loadCapability } from "../discovery";
 import { inspectClaudeConvention } from "../discovery/claude";
 import { inspectCodexConvention } from "../discovery/codex";
-import { createSkillInstallLoaderScanBudget, scanSkillsFromDir } from "../discovery/helpers";
+import { createSkillInstallLoaderScanBudget, getExtensionNameFromPath, scanSkillsFromDir } from "../discovery/helpers";
 import { functionHookGrantHash, normalizeFunctionHookGrant } from "../extensibility/extensions/function-hooks";
 import { compileGjcPluginBundle } from "../extensibility/gjc-plugins/compiler";
 import { summarizeGjcPluginObservability } from "../extensibility/gjc-plugins/observability";
-import { loadEffectiveGjcPluginRegistry } from "../extensibility/gjc-plugins/registry";
+import { loadEffectiveGjcPluginRegistry, projectPluginsDisabled } from "../extensibility/gjc-plugins/registry";
 import { installedPluginNames } from "../extensibility/plugins/installed-names";
-import { getEnabledPlugins } from "../extensibility/plugins/loader";
-import { loadSkills, SKILL_CUSTOM_DIRECTORY_LIMIT, selectCustomSkillDirectories } from "../extensibility/skills";
+import { getEnabledPlugins, resolvePluginExtensionPaths } from "../extensibility/plugins/loader";
+import {
+	isLoadableSkillProvider,
+	loadSkills,
+	SKILL_CUSTOM_DIRECTORY_LIMIT,
+	selectCustomSkillDirectories,
+} from "../extensibility/skills";
 import { loadSlashCommands } from "../extensibility/slash-commands";
+import { resolvePath } from "../extensibility/utils";
 import { loadAllMCPConfigs } from "../runtime-mcp/config";
 import { readDisabledServers } from "../runtime-mcp/config-writer";
+import { omitUnapprovedProjectStdio } from "../runtime-mcp/manager";
 import { canonicalizeMCPEndpoint } from "../runtime-mcp/pool-key";
 import { redactMCPEndpoint } from "../runtime-mcp/redaction";
+import { resolveNativeProjectMcpAutoload } from "../runtime-mcp/startup-policy";
 import {
 	getSkillFilesystemIdentity,
 	isCanonicalGjcWorkflowSkillFilesystemAlias,
@@ -149,6 +158,7 @@ export interface CustomizeDoctorItem {
 	scope: "user" | "project" | "native";
 	path: string;
 	status: CustomizeItemStatus;
+	severity: "info" | "warning";
 	reason: CustomizeReasonCode;
 	detail: string;
 	remediation: string[];
@@ -156,14 +166,22 @@ export interface CustomizeDoctorItem {
 	restartRequired: boolean;
 	precedence: {
 		priority: number;
-		shadowedBy?: { provider: string; scope: string };
+		shadowedBy?: WinnerIdentity;
 	};
+	effectiveWinner?: WinnerIdentity;
 	/** Present only for MCP servers. */
 	mcp?: McpSafeSummary;
 	/** Present only for quarantined plugin-bundle surfaces. */
 	quarantineCode?: string;
 	/** Metadata-only Function Hook policy projection; hook code is never executed. */
 	functionHooks?: CustomizeFunctionHookSummary[];
+}
+
+export interface WinnerIdentity {
+	name: string;
+	provider: string;
+	scope: "user" | "project" | "native";
+	path?: string;
 }
 
 export interface CustomizeFunctionHookSummary {
@@ -200,7 +218,7 @@ export interface CustomizeDoctorSurface {
 }
 
 export interface CustomizeDoctorReport {
-	schemaVersion: 1;
+	schemaVersion: 2;
 	command: "customize doctor";
 	cwd: string;
 	generatedAt: string;
@@ -379,7 +397,7 @@ interface DiscoveredEntry<T> {
 	scope: "user" | "project" | "native";
 	priority: number;
 	shadowed: boolean;
-	shadowedBy?: { provider: string; scope: string };
+	shadowedBy?: WinnerIdentity;
 	invalidReason?: string;
 	/** Canonical dashboard id (`capability.toExtensionId`), when defined. */
 	extensionId?: string;
@@ -400,6 +418,8 @@ async function discoverCapability<T extends { _source: SourceMeta }>(
 		pathOf: (item: T) => string;
 		extensionIdOf?: (item: T) => string | undefined;
 		precedenceEligible?: (item: T) => boolean;
+		respectDisabledProviders?: boolean;
+		sortEntries?: boolean;
 	},
 ): Promise<DiscoveredSet<T>> {
 	const disabledProviders = new Set(activeSettings.get("disabledProviders"));
@@ -416,10 +436,12 @@ async function discoverCapability<T extends { _source: SourceMeta }>(
 	const resolvedPrecedence = resolveDiscoveryPrecedence(
 		result.all.map(item => ({
 			key: capability.key(item),
+			name: options.nameOf(item),
 			provider: item._source.provider,
 			scope: scopeOf(item._source),
+			path: options.pathOf(item),
 			eligible: options.precedenceEligible?.(item) ?? true,
-			enabled: !disabledProviders.has(item._source.provider),
+			enabled: options.respectDisabledProviders === false || !disabledProviders.has(item._source.provider),
 		})),
 	);
 	const entries: DiscoveredEntry<T>[] = result.all.map((item, index) => {
@@ -440,13 +462,15 @@ async function discoverCapability<T extends { _source: SourceMeta }>(
 		};
 	});
 
-	entries.sort((a, b) => a.name.localeCompare(b.name) || a.provider.localeCompare(b.provider));
+	if (options.sortEntries !== false) {
+		entries.sort((a, b) => a.name.localeCompare(b.name) || a.provider.localeCompare(b.provider));
+	}
 
 	const precedence: CustomizePrecedenceEntry[] = capability.providers.map(p => ({
 		provider: p.id,
 		displayName: p.displayName,
 		priority: p.priority,
-		enabled: !disabledProviders.has(p.id),
+		enabled: options.respectDisabledProviders === false || !disabledProviders.has(p.id),
 	}));
 
 	return { entries, precedence, refusals: result.refusals ?? [] };
@@ -512,7 +536,7 @@ function safeMcpSummary(server: MCPServer, connectable: boolean): McpSafeSummary
 function baseItem<T extends { _source: SourceMeta }>(
 	kind: CustomizeSurfaceKind,
 	entry: DiscoveredEntry<T>,
-): Omit<CustomizeDoctorItem, "status" | "reason" | "detail" | "remediation"> {
+): Omit<CustomizeDoctorItem, "status" | "severity" | "reason" | "detail" | "remediation"> {
 	return {
 		name: entry.name,
 		kind,
@@ -532,14 +556,24 @@ function baseItem<T extends { _source: SourceMeta }>(
 }
 
 function finalizeItem(
-	base: Omit<CustomizeDoctorItem, "status" | "reason" | "detail" | "remediation">,
+	base: Omit<CustomizeDoctorItem, "status" | "severity" | "reason" | "detail" | "remediation">,
 	status: CustomizeItemStatus,
 	reason: CustomizeReasonCode,
 	detail: string,
 	remediation: string[],
 	extra?: Partial<CustomizeDoctorItem>,
 ): CustomizeDoctorItem {
-	return { ...base, status, reason, detail, remediation, ...extra };
+	const item: CustomizeDoctorItem = {
+		...base,
+		status,
+		severity: status === "rejected" || status === "quarantined" ? "warning" : "info",
+		reason,
+		detail,
+		remediation,
+		...extra,
+	};
+	if (status !== "shadowed") delete item.precedence.shadowedBy;
+	return item;
 }
 
 interface RefusedSkillOverrides {
@@ -554,7 +588,7 @@ interface RefusedSkillOverrides {
 function refusedSkillBase(
 	refusal: LoadResultRefusal,
 	overrides: RefusedSkillOverrides = {},
-): Omit<CustomizeDoctorItem, "status" | "reason" | "detail" | "remediation"> {
+): Omit<CustomizeDoctorItem, "status" | "severity" | "reason" | "detail" | "remediation"> {
 	const provider = overrides.provider ?? refusal.provider ?? "custom";
 	const providerMeta = skillCapability.providers.find(providerInfo => providerInfo.id === provider);
 	return {
@@ -603,7 +637,17 @@ async function collectMcps(cwd: string, activeSettings: SettingsInstance): Promi
 	let connectableNames = new Set<string>();
 	const surfaceWarnings: string[] = [];
 	try {
-		connectableNames = new Set(Object.keys((await loadAllMCPConfigs(cwd)).configs));
+		const projectMcp = resolveNativeProjectMcpAutoload(activeSettings, false);
+		const startupProjection = await loadAllMCPConfigs(cwd, {
+			agentDir: getAgentDir(),
+			nativeOnly: true,
+			autoloadOnly: true,
+			settings: activeSettings,
+			confined: false,
+			...projectMcp,
+		});
+		omitUnapprovedProjectStdio(startupProjection.configs, startupProjection.sources, projectMcp.allowProjectStdio);
+		connectableNames = new Set(Object.keys(startupProjection.configs));
 	} catch (error) {
 		surfaceWarnings.push(
 			`Startup MCP projection failed closed: ${error instanceof Error ? error.message : String(error)}. Sessions cannot connect any discovered server until this is fixed.`,
@@ -645,7 +689,7 @@ async function collectMcps(cwd: string, activeSettings: SettingsInstance): Promi
 				base,
 				"shadowed",
 				"shadowed-by-precedence",
-				`"${entry.name}" from ${entry.providerName} (priority ${entry.priority}) loses to the same name from ${entry.shadowedBy.provider} (higher priority).`,
+				`"${entry.name}" from ${entry.providerName} loses to ${entry.shadowedBy.name} from ${entry.shadowedBy.provider}/${entry.shadowedBy.scope}${entry.shadowedBy.path ? ` at ${entry.shadowedBy.path}` : ""}.`,
 				[
 					`Disable the winning source to let this one load: gjc config set disabledProviders '["${entry.shadowedBy.provider}"]'`,
 					`or rename "${entry.name}" in ${entry.path}`,
@@ -684,7 +728,9 @@ async function collectMcps(cwd: string, activeSettings: SettingsInstance): Promi
 			base,
 			"stored-only",
 			"storage-only",
-			"Discovered but never auto-connected by standalone sessions at startup. Enable it for startup loading when you need it.",
+			connectable
+				? "Eligible for startup auto-connection in new sessions. Doctor does not connect MCP servers."
+				: "Not eligible for startup auto-connection in new sessions because autoload or project MCP startup policy excludes this server.",
 			[
 				`gjc --mcp-config ${entry.path} to load one exact config file (autoload: false servers stay unloaded; flip autoload and start a new session)`,
 			],
@@ -711,16 +757,18 @@ async function collectSkills(cwd: string, activeSettings: SettingsInstance): Pro
 		nameOf: skill => skill.name,
 		pathOf: skill => skill.path,
 		extensionIdOf: skill => skillCapability.toExtensionId?.(skill),
+		respectDisabledProviders: false,
 	});
 	const skillsEnabled = activeSettings.get("skills.enabled") === true;
 	const disabledExts = disabledExtensionIds(activeSettings);
-	const disabledProviders = new Set(activeSettings.get("disabledProviders"));
 	const ignoredPatterns = activeSettings.get("skills.ignoredSkills") ?? [];
 	const includePatterns = activeSettings.get("skills.includeSkills") ?? [];
 
 	// Exact session-startup consumer (sdk/session.ts): loadSkills only runs when
-	// skills.enabled is true, and only GJC (native) skills survive its filters.
+	// skills.enabled is true; only providers accepted by loadSkills survive its filters.
+	const loadedIdentities = new Set<string>();
 	const loadedNames = new Set<string>();
+	const effectiveSkillWinners = new Map<string, WinnerIdentity>();
 	const startupRefusals: LoadResultRefusal[] = [];
 	if (skillsEnabled) {
 		const result = await loadSkills({
@@ -732,7 +780,26 @@ async function collectSkills(cwd: string, activeSettings: SettingsInstance): Pro
 				enablePiUser: activeSettings.getGlobal("skills.enablePiUser"),
 			}),
 		});
-		for (const skill of result.skills) loadedNames.add(getSkillFilesystemIdentity(skill.name));
+		for (const skill of result.skills) {
+			const skillIdentity = getSkillFilesystemIdentity(skill.name);
+			loadedNames.add(skillIdentity);
+			const source = skill._source;
+			if (!source) continue;
+			const provider = source.provider;
+			if (provider) {
+				if (!effectiveSkillWinners.has(skillIdentity)) {
+					effectiveSkillWinners.set(skillIdentity, {
+						name: skill.name,
+						provider,
+						scope: source.level,
+						path: skill.filePath,
+					});
+				}
+				loadedIdentities.add(
+					`${getSkillFilesystemIdentity(skill.name)}\0${provider}\0${normalizePathForComparison(skill.filePath)}`,
+				);
+			}
+		}
 		startupRefusals.push(...(result.refusals ?? []));
 	}
 	const startupRefusalsByPath = new Map(
@@ -764,6 +831,15 @@ async function collectSkills(cwd: string, activeSettings: SettingsInstance): Pro
 				`Fix ${entry.path}`,
 			]);
 		}
+		if (!isLoadableSkillProvider(entry.provider)) {
+			return finalizeItem(
+				base,
+				"ignored",
+				"source-ignored",
+				"GJC loads skills only from .gjc (native) locations. Skills discovered from other agent conventions are deliberately not loaded at session startup.",
+				[`Move the skill under .gjc/skills/<name>/SKILL.md to make it loadable`],
+			);
+		}
 		if (!skillsEnabled) {
 			return finalizeItem(
 				base,
@@ -782,34 +858,24 @@ async function collectSkills(cwd: string, activeSettings: SettingsInstance): Pro
 				["gjc config set disabledExtensions '[]'", "or re-enable it in the extension dashboard"],
 			);
 		}
-		if (disabledProviders.has(entry.provider)) {
-			return finalizeItem(
-				base,
-				"disabled",
-				"disabled-provider",
-				`Provider "${entry.providerName}" is disabled via the disabledProviders setting, so startup ignores this config source.`,
-				["gjc config set disabledProviders '[]'"],
-			);
-		}
-		if (entry.shadowed && entry.shadowedBy) {
+		const runtimeWinner = effectiveSkillWinners.get(getSkillFilesystemIdentity(entry.name));
+		const isRuntimeWinner =
+			runtimeWinner !== undefined &&
+			runtimeWinner.provider === entry.provider &&
+			runtimeWinner.scope === entry.scope &&
+			normalizePathForComparison(runtimeWinner.path ?? "") === normalizePathForComparison(entry.path);
+		if (runtimeWinner && !isRuntimeWinner) {
+			const winner = runtimeWinner;
 			return finalizeItem(
 				base,
 				"shadowed",
 				"shadowed-by-precedence",
-				`"${entry.name}" from ${entry.providerName} (priority ${entry.priority}) loses to the same name from ${entry.shadowedBy.provider} (higher priority).`,
+				`"${entry.name}" from ${entry.providerName} loses to ${winner.name} from ${winner.provider}/${winner.scope}${winner.path ? ` at ${winner.path}` : ""}.`,
 				[
-					`Disable the winning source to let this one load: gjc config set disabledProviders '["${entry.shadowedBy.provider}"]'`,
+					`Disable the winning source to let this one load: gjc config set disabledProviders '["${winner.provider}"]'`,
 					`or rename "${entry.name}" in ${entry.path}`,
 				],
-			);
-		}
-		if (entry.provider !== "native") {
-			return finalizeItem(
-				base,
-				"ignored",
-				"source-ignored",
-				"GJC loads skills only from .gjc (native) locations. Skills discovered from other agent conventions are deliberately not loaded at session startup.",
-				[`Move the skill under .gjc/skills/<name>/SKILL.md to make it loadable`],
+				{ precedence: { priority: entry.priority, shadowedBy: winner } },
 			);
 		}
 		if (isCanonicalGjcWorkflowSkillFilesystemAlias(entry.name)) {
@@ -819,10 +885,19 @@ async function collectSkills(cwd: string, activeSettings: SettingsInstance): Pro
 				"shadowed-by-precedence",
 				`"${entry.name}" is a bundled GJC workflow skill; the bundled definition takes precedence in sessions and this discovered copy is never used (sdk/session.ts withEmbeddedDefaultGjcSkills).`,
 				[`Rename ${entry.path} to make it loadable`],
-				{ precedence: { priority: entry.priority, shadowedBy: { provider: "bundled", scope: "native" } } },
+				{
+					precedence: {
+						priority: entry.priority,
+						shadowedBy: { name: entry.name, provider: "bundled", scope: "native" },
+					},
+				},
 			);
 		}
-		if (loadedNames.has(getSkillFilesystemIdentity(entry.name))) {
+		if (
+			loadedIdentities.has(
+				`${getSkillFilesystemIdentity(entry.name)}\0${entry.provider}\0${normalizePathForComparison(entry.path)}`,
+			)
+		) {
 			return finalizeItem(base, "loaded", "loaded", "Loaded by session startup.", []);
 		}
 		const entryRefusal = startupRefusalsByPath.get(normalizePathForComparison(entry.path));
@@ -863,18 +938,6 @@ async function collectSkills(cwd: string, activeSettings: SettingsInstance): Pro
 					"policy-blocked",
 					"Skill discovery is disabled (skills.enabled is false), so this skill is not loaded by sessions.",
 					["gjc config set skills.enabled true"],
-				),
-			);
-			return;
-		}
-		if (disabledProviders.has(base.provider)) {
-			items.push(
-				finalizeItem(
-					base,
-					"disabled",
-					"disabled-provider",
-					`Provider "${base.providerName}" is disabled via the disabledProviders setting, so startup ignores this config source.`,
-					["gjc config set disabledProviders '[]'"],
 				),
 			);
 			return;
@@ -943,7 +1006,7 @@ async function collectSkills(cwd: string, activeSettings: SettingsInstance): Pro
 	);
 	for (const { scan } of customScans) {
 		for (const skill of scan.items) {
-			const base: Omit<CustomizeDoctorItem, "status" | "reason" | "detail" | "remediation"> = {
+			const base: Omit<CustomizeDoctorItem, "status" | "severity" | "reason" | "detail" | "remediation"> = {
 				name: skill.name,
 				kind: "skill",
 				sourceClass: "canonical",
@@ -988,7 +1051,12 @@ async function collectSkills(cwd: string, activeSettings: SettingsInstance): Pro
 						"shadowed-by-precedence",
 						`"${skill.name}" is a bundled GJC workflow skill; the bundled definition takes precedence in sessions and this custom-directory copy is never used (sdk/session.ts withEmbeddedDefaultGjcSkills).`,
 						[`Rename ${skill.path} to make it loadable`],
-						{ precedence: { priority: 0, shadowedBy: { provider: "bundled", scope: "native" } } },
+						{
+							precedence: {
+								priority: 0,
+								shadowedBy: { name: skill.name, provider: "bundled", scope: "native" },
+							},
+						},
 					),
 				);
 				continue;
@@ -1009,12 +1077,17 @@ async function collectSkills(cwd: string, activeSettings: SettingsInstance): Pro
 						base,
 						"shadowed",
 						"shadowed-by-precedence",
-						`Custom-directory skill "${skill.name}" loses the name collision to the already-loaded ${collisionWinner.convention}/${collisionWinner.scope} skill of the same name.`,
+						`Custom-directory skill "${skill.name}" loses the name collision to ${collisionWinner.name} from ${collisionWinner.provider}/${collisionWinner.scope}.`,
 						[`Rename ${skill.path} to make it loadable`],
 						{
 							precedence: {
 								priority: 0,
-								shadowedBy: { provider: collisionWinner.provider, scope: collisionWinner.scope },
+								shadowedBy: {
+									name: collisionWinner.name,
+									provider: collisionWinner.provider,
+									scope: collisionWinner.scope,
+									...(collisionWinner.provider === "bundled" ? {} : { path: collisionWinner.path }),
+								},
 							},
 						},
 					),
@@ -1068,7 +1141,7 @@ async function collectSkills(cwd: string, activeSettings: SettingsInstance): Pro
 	// extensibility/skills.ts collision warning). Discovered same-name copies
 	// are marked shadowed by the bundled entry above.
 	for (const embedded of getEmbeddedDefaultGjcSkills()) {
-		const base: Omit<CustomizeDoctorItem, "status" | "reason" | "detail" | "remediation"> = {
+		const base: Omit<CustomizeDoctorItem, "status" | "severity" | "reason" | "detail" | "remediation"> = {
 			name: embedded.name,
 			kind: "skill",
 			sourceClass: "canonical",
@@ -1128,16 +1201,139 @@ async function collectTools(cwd: string, activeSettings: SettingsInstance): Prom
 }
 
 async function collectExtensions(cwd: string, activeSettings: SettingsInstance): Promise<CustomizeDoctorSurface> {
-	return collectNotExecutedAtStartup("extension", extensionModuleCapability, cwd, activeSettings, {
+	const { entries, precedence } = await discoverCapability(extensionModuleCapability, cwd, activeSettings, {
 		nameOf: ext => ext.name,
 		pathOf: ext => ext.path,
-		notExecutedDetail:
-			"Trusted filesystem extension module discovered for session-start loading. Doctor does not execute the module, so its runtime input handlers, tools, commands, and flags remain opaque until a session loads it.",
-		notExecutedRemediation: [
-			"Review the trusted extension source before session startup",
-			"Disable one module with gjc config set disabledExtensions '[\"extension-module:<name>\"]', or set disableExtensionDiscovery in the SDK",
-		],
+		extensionIdOf: ext => extensionModuleCapability.toExtensionId?.(ext),
+		sortEntries: false,
 	});
+	const disabledExts = disabledExtensionIds(activeSettings);
+	const disabledProviders = new Set(activeSettings.get("disabledProviders"));
+	const seenDiscoveredNames = new Set<string>();
+	const seenStartupPaths = new Set<string>();
+	const startupCandidates = new Map<string, WinnerIdentity[]>();
+
+	// Mirror discoverAndLoadExtensions without importing code: filter disabled
+	// providers and native project modules, then apply its first-wins native
+	// name selection before adding enabled plugin entry points.
+	for (const entry of entries) {
+		if (disabledProviders.has(entry.provider)) continue;
+		if (entry.provider === "native" && entry.scope === "project") continue;
+		if (seenDiscoveredNames.has(entry.name)) continue;
+		seenDiscoveredNames.add(entry.name);
+		if (entry.provider !== "native" || entry.invalidReason) continue;
+		if (entry.extensionId !== undefined && disabledExts.has(entry.extensionId)) continue;
+		const resolvedPath = path.resolve(entry.path);
+		if (seenStartupPaths.has(resolvedPath)) continue;
+		seenStartupPaths.add(resolvedPath);
+		const identity: WinnerIdentity = {
+			name: entry.name,
+			provider: entry.provider,
+			scope: entry.scope,
+			path: entry.path,
+		};
+		const candidates = startupCandidates.get(entry.name) ?? [];
+		candidates.push(identity);
+		startupCandidates.set(entry.name, candidates);
+	}
+	for (const plugin of await getEnabledPlugins(cwd, !projectPluginsDisabled())) {
+		for (const pluginPath of resolvePluginExtensionPaths(plugin)) {
+			const name = getExtensionNameFromPath(pluginPath);
+			if (disabledExts.has(`extension-module:${name}`)) continue;
+			const resolvedPath = path.resolve(pluginPath);
+			if (seenStartupPaths.has(resolvedPath)) continue;
+			seenStartupPaths.add(resolvedPath);
+			const candidates = startupCandidates.get(name) ?? [];
+			candidates.push({ name, provider: "plugin", scope: "user", path: pluginPath });
+			startupCandidates.set(name, candidates);
+		}
+	}
+	const globalExtensionPaths = activeSettings.getGlobal("extensions");
+	const hasUnprojectedGlobalExtensionPath =
+		Array.isArray(globalExtensionPaths) &&
+		globalExtensionPaths.some(extensionPath => {
+			if (typeof extensionPath !== "string") return false;
+			try {
+				return !seenStartupPaths.has(path.resolve(resolvePath(extensionPath, cwd)));
+			} catch {
+				return false;
+			}
+		});
+	const startupWinners = new Map<string, WinnerIdentity>();
+	for (const [name, candidates] of startupCandidates) {
+		const [candidate] = candidates;
+		if (!hasUnprojectedGlobalExtensionPath && candidates.length === 1 && candidate)
+			startupWinners.set(name, candidate);
+	}
+
+	const items = entries.map(entry => {
+		const base = baseItem("extension", entry);
+		if (entry.invalidReason) {
+			return finalizeItem(base, "rejected", "invalid-config", `Invalid extension module: ${entry.invalidReason}.`, [
+				`Fix ${entry.path}`,
+			]);
+		}
+		if (entry.extensionId !== undefined && disabledExts.has(entry.extensionId)) {
+			return finalizeItem(
+				base,
+				"disabled",
+				"disabled-extension",
+				`"${entry.name}" is disabled via the disabledExtensions setting (${entry.extensionId}).`,
+				["gjc config set disabledExtensions '[]'", "or re-enable it in the extension dashboard"],
+			);
+		}
+		if (disabledProviders.has(entry.provider)) {
+			return finalizeItem(
+				base,
+				"disabled",
+				"disabled-provider",
+				`Provider "${entry.providerName}" is disabled via the disabledProviders setting, so startup ignores this config source.`,
+				["gjc config set disabledProviders '[]'"],
+			);
+		}
+		const candidates = startupCandidates.get(entry.name) ?? [];
+		const isSelectedPath = candidates.some(
+			candidate =>
+				candidate.provider === entry.provider &&
+				candidate.scope === entry.scope &&
+				normalizePathForComparison(candidate.path ?? "") === normalizePathForComparison(entry.path),
+		);
+		const winner = startupWinners.get(entry.name);
+		if (entry.provider === "native" && winner && !isSelectedPath) {
+			return finalizeItem(
+				base,
+				"shadowed",
+				"shadowed-by-precedence",
+				`"${entry.name}" from ${entry.providerName} loses to ${winner.name} from ${winner.provider}/${winner.scope} at ${winner.path}.`,
+				[`Rename ${entry.path} or disable the selected extension module`],
+				{ precedence: { priority: entry.priority, shadowedBy: winner }, effectiveWinner: winner },
+			);
+		}
+		return finalizeItem(
+			base,
+			"stored-only",
+			"managed",
+			isSelectedPath && winner
+				? "Selected by session startup, but doctor does not execute extension modules; runtime handlers and registrations remain opaque until a session loads it."
+				: hasUnprojectedGlobalExtensionPath
+					? "A global configured extension path is not represented in this projection, so doctor cannot establish whether it shares this name or report a unique winner. Doctor does not execute extension modules."
+					: isSelectedPath
+						? "Selected by session startup alongside another same-name module; no unique winner is reported. Doctor does not execute extension modules."
+						: "Discovered extension module is not selected by session startup. Doctor does not execute extension modules.",
+			[
+				"Review the trusted extension source before session startup",
+				"Disable one module with gjc config set disabledExtensions '[\"extension-module:<name>\"]', or set disableExtensionDiscovery in the SDK",
+			],
+		);
+	});
+
+	return {
+		kind: "extension",
+		displayName: SURFACE_DISPLAY.extension,
+		description: SURFACE_DESCRIPTION.extension,
+		precedence,
+		items,
+	};
 }
 
 interface NotExecutedOptions<T extends { _source: SourceMeta }> {
@@ -1210,7 +1406,7 @@ async function collectNotExecutedAtStartup<T extends { _source: SourceMeta }>(
 				base,
 				"shadowed",
 				"shadowed-by-precedence",
-				`"${entry.name}" from ${entry.providerName} (priority ${entry.priority}) loses to the same name from ${entry.shadowedBy.provider} (higher priority).`,
+				`"${entry.name}" from ${entry.providerName} loses to ${entry.shadowedBy.name} from ${entry.shadowedBy.provider}/${entry.shadowedBy.scope}${entry.shadowedBy.path ? ` at ${entry.shadowedBy.path}` : ""}.`,
 				[
 					`Disable the winning source to let this one load: gjc config set disabledProviders '["${entry.shadowedBy.provider}"]'`,
 					`or rename "${entry.name}" in ${entry.path}`,
@@ -1264,7 +1460,7 @@ async function collectCommands(cwd: string, activeSettings: SettingsInstance): P
 				base,
 				"shadowed",
 				"shadowed-by-precedence",
-				`"${entry.name}" from ${entry.providerName} (priority ${entry.priority}) loses to the same name from ${entry.shadowedBy.provider} (higher priority).`,
+				`"${entry.name}" from ${entry.providerName} loses to ${entry.shadowedBy.name} from ${entry.shadowedBy.provider}/${entry.shadowedBy.scope}${entry.shadowedBy.path ? ` at ${entry.shadowedBy.path}` : ""}.`,
 				[
 					`Disable the winning source to let this one load: gjc config set disabledProviders '["${entry.shadowedBy.provider}"]'`,
 					`or rename "${entry.name}" in ${entry.path}`,
@@ -1354,7 +1550,7 @@ async function collectPluginBundles(cwd: string): Promise<CustomizeDoctorSurface
 			continue;
 		}
 		const disabledByConfig = lockNames.get(name)?.enabled === false || !enabled;
-		const base: Omit<CustomizeDoctorItem, "status" | "reason" | "detail" | "remediation"> = {
+		const base: Omit<CustomizeDoctorItem, "status" | "severity" | "reason" | "detail" | "remediation"> = {
 			name,
 			kind: "plugin-bundle",
 			sourceClass: "plugin",
@@ -1492,7 +1688,7 @@ async function collectPluginBundles(cwd: string): Promise<CustomizeDoctorSurface
 								: "Legacy constrained hook executes under the existing trusted compatibility policy.",
 			};
 		});
-		const base: Omit<CustomizeDoctorItem, "status" | "reason" | "detail" | "remediation"> = {
+		const base: Omit<CustomizeDoctorItem, "status" | "severity" | "reason" | "detail" | "remediation"> = {
 			name: entry.name,
 			kind: "plugin-bundle",
 			sourceClass: "plugin",
@@ -1616,9 +1812,9 @@ interface ForeignConventionCollection {
 function foreignMcpItem(
 	desc: ForeignConventionDescriptor,
 	server: MCPServer,
-	shadowedBy: { provider: string; scope: string } | undefined,
+	effectiveWinner?: WinnerIdentity,
 ): CustomizeDoctorItem {
-	const base: Omit<CustomizeDoctorItem, "status" | "reason" | "detail" | "remediation"> = {
+	const base: Omit<CustomizeDoctorItem, "status" | "severity" | "reason" | "detail" | "remediation"> = {
 		name: server.name,
 		kind: "mcp",
 		sourceClass: "import-candidate",
@@ -1629,11 +1825,12 @@ function foreignMcpItem(
 		path: server._source.path,
 		trust: TRUST_BY_KIND.mcp,
 		restartRequired: restartRequiredFor("mcp"),
-		precedence: { priority: 0, shadowedBy },
+		precedence: { priority: 0 },
 	};
 	return {
 		...base,
 		status: "ignored",
+		severity: "info",
 		reason: "source-ignored",
 		detail: `${desc.providerName} project convention (${desc.dirName}/) is not part of the GJC load path; sessions never discover this MCP server.`,
 		remediation: [
@@ -1641,6 +1838,7 @@ function foreignMcpItem(
 			"then enable it for startup loading (autoload: false servers stay unloaded; flip autoload and start a new session)",
 		],
 		mcp: safeMcpSummary(server, false),
+		...(effectiveWinner ? { effectiveWinner } : {}),
 	};
 }
 
@@ -1649,7 +1847,7 @@ function foreignItem(
 	desc: ForeignConventionDescriptor,
 	name: string,
 	filePath: string,
-	shadowedBy: { provider: string; scope: string } | undefined,
+	effectiveWinner?: WinnerIdentity,
 ): CustomizeDoctorItem {
 	return {
 		name,
@@ -1661,12 +1859,14 @@ function foreignItem(
 		scope: "project",
 		path: filePath,
 		status: "ignored",
+		severity: "info",
 		reason: "source-ignored",
 		detail: `${desc.providerName} project convention (${desc.dirName}/) is not part of the GJC load path; sessions never discover this file.`,
 		remediation: [`Move it to the equivalent .gjc location`, "or install it via a plugin (see `gjc plugin list`)"],
 		trust: TRUST_BY_KIND[kind],
 		restartRequired: restartRequiredFor(kind),
-		precedence: { priority: 0, shadowedBy },
+		precedence: { priority: 0 },
+		...(effectiveWinner ? { effectiveWinner } : {}),
 	};
 }
 
@@ -1721,10 +1921,52 @@ function annotateForeignShadowing(
 	for (const [kind, foreignItems] of foreign.itemsByKind) {
 		const registered = registeredByKind.get(kind) ?? [];
 		for (const item of foreignItems) {
-			const winner = registered.find(r => r.name === item.name);
+			const candidates = registered.filter(
+				r =>
+					r.name === item.name &&
+					(kind === "mcp" ? r.status === "stored-only" && r.mcp?.connectable === true : r.status === "loaded"),
+			);
+			const winner = candidates.length === 1 ? candidates[0] : undefined;
 			if (winner) {
-				item.precedence.shadowedBy = { provider: winner.provider, scope: winner.scope };
-				item.detail += ` A ${winner.convention}/${winner.scope} item with the same name is the effective one (${winner.providerName}).`;
+				const identity: WinnerIdentity = {
+					name: winner.name,
+					provider: winner.provider,
+					scope: winner.scope,
+					...(winner.path ? { path: winner.path } : {}),
+				};
+				item.effectiveWinner = identity;
+				item.detail += ` The effective item is ${winner.name} from ${winner.provider}/${winner.scope}.`;
+			}
+		}
+	}
+}
+
+function retainEffectivePrecedenceWinners(surfaces: CustomizeDoctorSurface[]): void {
+	for (const surface of surfaces) {
+		for (const item of surface.items) {
+			const winner = item.precedence.shadowedBy;
+			if (!winner) continue;
+			const projectedExtensionWinner =
+				surface.kind === "extension" &&
+				item.effectiveWinner?.provider === winner.provider &&
+				item.effectiveWinner.scope === winner.scope &&
+				item.effectiveWinner.path === winner.path;
+			const listedWinner = surface.items.some(candidate => {
+				if (candidate.name !== winner.name) return false;
+				if (surface.kind === "skill") return candidate.status === "loaded";
+				const identityMatches =
+					candidate.provider === winner.provider &&
+					candidate.scope === winner.scope &&
+					(winner.path === undefined ||
+						normalizePathForComparison(candidate.path) === normalizePathForComparison(winner.path));
+				if (!identityMatches) return false;
+				if (candidate.status === "loaded") return true;
+				return surface.kind === "mcp" && candidate.status === "stored-only" && candidate.mcp?.connectable === true;
+			});
+			const effective = item.status === "shadowed" && (projectedExtensionWinner || listedWinner);
+			if (!effective) {
+				delete item.precedence.shadowedBy;
+				item.detail = `A same-name source was selected earlier but did not become effective; no winning item is reported.`;
 			}
 		}
 	}
@@ -1773,6 +2015,7 @@ export async function runCustomizeDoctor(
 	await collect("extension", () => collectExtensions(projectDir, settings));
 	await collect("command", () => collectCommands(projectDir, settings));
 	await collect("plugin-bundle", () => collectPluginBundles(projectDir));
+	retainEffectivePrecedenceWinners(surfaces);
 
 	// Foreign conventions (Claude Code / Codex project dirs) are never part of
 	// the load path; report them as import candidates for provenance.
@@ -1813,7 +2056,7 @@ export async function runCustomizeDoctor(
 	const globalImportCandidateDirs = await findGlobalImportCandidateDirs();
 
 	return {
-		schemaVersion: 1,
+		schemaVersion: 2,
 		command: "customize doctor",
 		cwd: projectDir,
 		generatedAt: new Date().toISOString(),
@@ -1859,8 +2102,8 @@ async function findGlobalImportCandidateDirs(): Promise<string[]> {
 
 function formatShadowedBy(item: CustomizeDoctorItem): string {
 	if (!item.precedence.shadowedBy) return "";
-	const { provider, scope } = item.precedence.shadowedBy;
-	return ` (shadowed by ${provider}/${scope})`;
+	const { name, provider, scope, path: winnerPath } = item.precedence.shadowedBy;
+	return ` (shadowed by ${name} from ${provider}/${scope}${winnerPath ? ` at ${winnerPath}` : ""})`;
 }
 
 // Discovery text is untrusted. Strip terminal controls at this boundary, with
@@ -1927,7 +2170,7 @@ export function renderCustomizeDoctorText(report: CustomizeDoctorReport): string
 		}
 		for (const item of surface.items) {
 			lines.push(
-				`  ${doctorDisplay(item.name)}  [${item.status}]  ${doctorDisplay(item.convention)}/${item.scope}  (${item.sourceClass})${doctorDisplay(formatShadowedBy(item))}`,
+				`  ${doctorDisplay(item.name)}  [${item.status}/${item.severity}]  ${doctorDisplay(item.convention)}/${item.scope}  (${item.sourceClass})${doctorDisplay(formatShadowedBy(item))}`,
 			);
 			lines.push(`    reason: ${item.reason} — ${doctorDisplay(item.detail)}`);
 			lines.push(`    source: ${doctorDisplay(item.path)}`);
