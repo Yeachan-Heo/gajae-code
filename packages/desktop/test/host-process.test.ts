@@ -91,6 +91,30 @@ test("shared policy reads the agent directory a terminal from the same environme
 	expect(prepareDesktopEnvironment({ HOME: home, GJC_CONFIG_DIR: "../elsewhere" }, dataDir)).toBe(
 		path.join(home, ".gjc", "agent"),
 	);
+	// A rooted name would normalize `..` away without the terminal's `./`-prefixed validation.
+	for (const escaping of ["/../../tmp", "/../cfg", "//../cfg", ".gjc/../../tmp/evil"]) {
+		const escaped: Record<string, string | undefined> = { HOME: home, GJC_CONFIG_DIR: escaping };
+		expect(prepareDesktopEnvironment(escaped, dataDir)).toBe(path.join(home, ".gjc", "agent"));
+		expect(escaped.GJC_CONFIG_DIR).toBe(escaping);
+	}
+	// A valid legacy name still applies when the primary one escapes, as in the terminal.
+	expect(
+		prepareDesktopEnvironment({ HOME: home, GJC_CONFIG_DIR: "/../../tmp", PI_CONFIG_DIR: ".pi-dev" }, dataDir),
+	).toBe(path.join(home, ".pi-dev", "agent"));
+	// Explicit agent overrides still win over an escaping config directory name.
+	const explicitInherited: Record<string, string | undefined> = {
+		HOME: home,
+		GJC_CONFIG_DIR: "/../../tmp",
+		GJC_CODING_AGENT_DIR: path.join(home, "inherited-agent"),
+	};
+	expect(prepareDesktopEnvironment(explicitInherited, dataDir)).toBe(path.join(home, "inherited-agent"));
+	const explicitDesktop: Record<string, string | undefined> = {
+		HOME: home,
+		GJC_CONFIG_DIR: "/../../tmp",
+		GJC_DESKTOP_AGENT_DIR: path.join(home, "selected-agent"),
+		GJC_CODING_AGENT_DIR: path.join(home, "inherited-agent"),
+	};
+	expect(prepareDesktopEnvironment(explicitDesktop, dataDir)).toBe(path.join(home, "selected-agent"));
 	// An operator can explicitly lower the global mode for this process only.
 	const lowered: Record<string, string | undefined> = { HOME: home, GJC_SESSION_OWNERSHIP: "off" };
 	prepareDesktopEnvironment(lowered, dataDir);

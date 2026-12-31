@@ -82,12 +82,13 @@ const sharedRoots = [
 
 /**
  * The configuration directory name under HOME, as the terminal resolves it: `GJC_CONFIG_DIR`, then
- * `PI_CONFIG_DIR`, then `.gjc`; a name that climbs out of HOME (`..`) is ignored.
+ * `PI_CONFIG_DIR`, then `.gjc`; a name that climbs out of HOME (`..`) is ignored. `./` keeps a
+ * leading separator from absorbing `..`, so rooted escapes such as `/../../tmp` are rejected.
  */
 function configDirName(roots: ReadonlyArray<readonly [string, string | undefined]>): string {
 	for (const key of ["GJC_CONFIG_DIR", "PI_CONFIG_DIR"]) {
 		const value = roots.find(([name]) => name === key)?.[1]?.trim();
-		if (value && !path.normalize(value).split(/[\\/]/).includes("..")) return value;
+		if (value && !path.normalize(`./${value}`).split(/[\\/]/).includes("..")) return value;
 	}
 	return ".gjc";
 }
