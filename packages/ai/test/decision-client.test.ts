@@ -1,7 +1,12 @@
 import { describe, expect, test } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import {
 	DecisionClient,
 	type DecisionClientOptions,
+	type DecisionCredentialStore,
 	type DecisionErrorCode,
 	type DecisionRequest,
 	type DecisionResult,
@@ -412,11 +417,13 @@ describe("decision client", () => {
 				if (index === 0) {
 					const body = request.body as { questions: Array<{ name: string }> };
 					return jsonResponse({
+						model: "gpt-6-luna",
 						answers: body.questions.map(question => ({
 							type: "predicate",
 							name: question.name,
 							probability: 0.5,
 						})),
+						usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
 					});
 				}
 				return new Response("server secret body", { status: 500 });
@@ -479,6 +486,9 @@ describe("decision client", () => {
 				async getApiKey() {
 					credentialCalls++;
 					return "key";
+				},
+				async captureOAuthCredential(resolve) {
+					return { result: await resolve() };
 				},
 			},
 			fetch: async () => {
@@ -597,6 +607,24 @@ describe("decision client", () => {
 			questions?: DecisionRequest["questions"];
 		}> = [
 			{ label: "invalid JSON", response: () => new Response("not json"), code: "invalid_json" },
+			{
+				label: "missing model",
+				response: () =>
+					jsonResponse({
+						answers: [{ type: "predicate", name: "is_urgent", probability: 0.5 }],
+						usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+					}),
+				code: "invalid_response",
+			},
+			{
+				label: "missing usage",
+				response: () =>
+					jsonResponse({
+						model: "gpt-6-luna",
+						answers: [{ type: "predicate", name: "is_urgent", probability: 0.5 }],
+					}),
+				code: "invalid_response",
+			},
 			{ label: "missing answer", response: () => jsonResponse({ answers: [] }), code: "missing_answer" },
 			{
 				label: "duplicate answer",
@@ -764,6 +792,11 @@ describe("decision client", () => {
 				response: () => jsonResponse({ answers: { is_urgent: { type: "noul", noul: -0.1 } } }),
 				code: "invalid_probability",
 			},
+			{
+				label: "missing TypeSafe model and usage",
+				response: () => jsonResponse({ answers: { is_urgent: { type: "noul", noul: 0.5 } } }),
+				code: "invalid_response",
+			},
 		];
 		for (const entry of typeSafeCases) {
 			const result = await decideWithStaticResponse("typesafe", entry.response, {
@@ -822,6 +855,8 @@ describe("decision client", () => {
 				};
 				const [predicate, choice, score] = body.questions;
 				return jsonResponse({
+					model: "gpt-6-luna",
+					usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
 					answers: [
 						{ type: "predicate", name: predicate!.name, probability: 0.5 },
 						{
@@ -952,7 +987,7 @@ describe("decision client", () => {
 	});
 
 	test("credentials reuse an AuthStorage-shaped store and reject OAuth", async () => {
-		expect(listEnvApiKeyNames("typesafe")).toEqual(["TYPESAFE_API_KEY"]);
+		expect(listEnvApiKeyNames("typesafe")).toEqual([]);
 		for (const backend of ["openai", "typesafe"] as const) {
 			const lookups: Array<{ provider: string; sessionId: string | undefined; baseUrl: string | undefined }> = [];
 			let expectedBaseUrl = "";
@@ -965,7 +1000,15 @@ describe("decision client", () => {
 							? [{ type: "predicate", name: "is_urgent", probability: 0.5 }]
 							: { is_urgent: { type: "noul", noul: 0.5 } };
 					expect(questions).toBeDefined();
-					return jsonResponse({ answers });
+					return jsonResponse(
+						backend === "openai"
+							? {
+									model: "gpt-6-luna",
+									answers,
+									usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+								}
+							: { model: "jev-latest", answers, usage: { input_tokens: 1, output_tokens: 1 } },
+					);
 				},
 				async server => {
 					const baseUrl = backend === "openai" ? `${server.url}/v1` : server.url;
@@ -975,11 +1018,13 @@ describe("decision client", () => {
 						baseUrl,
 						credentialSessionId: "session-1",
 						authStorage: {
-							getEffectiveCredentialType: () => "api_key",
 							async getApiKey(provider, sessionId, options) {
 								expect(options?.signal).toBeInstanceOf(AbortSignal);
 								lookups.push({ provider, sessionId, baseUrl: options?.baseUrl });
 								return "stored-key";
+							},
+							async captureOAuthCredential(resolve) {
+								return { result: await resolve() };
 							},
 						},
 					});
@@ -1001,9 +1046,11 @@ describe("decision client", () => {
 			backend: "openai",
 			baseUrl: "http://127.0.0.1:1",
 			authStorage: {
-				getEffectiveCredentialType: () => "oauth",
 				async getApiKey() {
-					throw new Error("must not resolve OAuth");
+					return "oauth-access-token";
+				},
+				async captureOAuthCredential(resolve) {
+					return { result: await resolve(), credential: { provider: "openai" } };
 				},
 			},
 			fetch: async () => {
@@ -1022,6 +1069,9 @@ describe("decision client", () => {
 			authStorage: {
 				async getApiKey() {
 					return undefined;
+				},
+				async captureOAuthCredential(resolve) {
+					return { result: await resolve() };
 				},
 			},
 			fetch: async () => {
@@ -1091,6 +1141,184 @@ describe("decision client", () => {
 			if (!result.ok) expect(result.error.code).toBe("invalid_request");
 		}
 		expect(requests).toBe(0);
+	});
+
+	test("timeout during credential resolution reports timeout", async () => {
+		let httpCalls = 0;
+		const client = new DecisionClient({
+			backend: "openai",
+			baseUrl: "http://127.0.0.1:1",
+			timeoutMs: 30,
+			authStorage: {
+				async getApiKey(_provider, _sessionId, options) {
+					return await new Promise<string | undefined>(resolve => {
+						options?.signal?.addEventListener("abort", () => resolve(undefined), { once: true });
+					});
+				},
+				async captureOAuthCredential(resolve) {
+					return { result: await resolve() };
+				},
+			},
+			fetch: async () => {
+				httpCalls++;
+				return jsonResponse({});
+			},
+		});
+		const result = await client.decide({ evidence: "evidence", questions: [predicateQuestion] });
+		expect(result.ok).toBe(false);
+		if (!result.ok) expect(result.error.code).toBe("timeout");
+		expect(httpCalls).toBe(0);
+	});
+
+	test("authStorage without OAuth capture fails closed", async () => {
+		let requests = 0;
+		const client = new DecisionClient({
+			backend: "openai",
+			baseUrl: "http://127.0.0.1:1",
+			authStorage: {
+				async getApiKey() {
+					return "key";
+				},
+			} as unknown as DecisionCredentialStore,
+			fetch: async () => {
+				requests++;
+				return jsonResponse({});
+			},
+		});
+		const result = await client.decide({ evidence: "evidence", questions: [predicateQuestion] });
+		expect(result.ok).toBe(false);
+		if (!result.ok) expect(result.error.code).toBe("invalid_configuration");
+		expect(requests).toBe(0);
+	});
+
+	test("default TypeSafe endpoint uses the documented URL without network calls", async () => {
+		const typeSafeUrls: string[] = [];
+		const typeSafe = new DecisionClient({
+			backend: "typesafe",
+			apiKey: "test-key",
+			fetch: async input => {
+				typeSafeUrls.push(String(input));
+				return jsonResponse({
+					model: "jev-latest",
+					answers: { is_urgent: { type: "noul", noul: 0.5 } },
+					usage: { input_tokens: 1, output_tokens: 1 },
+				});
+			},
+		});
+		const typeSafeResult = await typeSafe.decide({ evidence: "evidence", questions: [predicateQuestion] });
+		expect(typeSafeResult.ok).toBe(true);
+		expect(typeSafeUrls).toEqual(["https://api.typesafe.ai/v1/systemone"]);
+	});
+
+	test("OpenAI reuses existing environment key and base URL resolution", async () => {
+		const moduleUrl = pathToFileURL(path.resolve(import.meta.dir, "../src/decision-client.ts")).href;
+		const script = `
+import { DecisionClient } from ${JSON.stringify(moduleUrl)};
+const seen = [];
+const client = new DecisionClient({
+	backend: "openai",
+	fetch: async (input, init) => {
+		seen.push({ url: String(input), auth: new Headers(init?.headers).get("authorization") });
+		return Response.json({ model: "gpt-6-luna", answers: [{ type: "predicate", name: "is_urgent", probability: 0.5 }], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } });
+	},
+});
+const result = await client.decide({ evidence: "e", questions: [{ type: "predicate", name: "is_urgent", instructions: "?" }] });
+console.log(JSON.stringify({ ok: result.ok, seen }));
+`;
+		const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "gjc-decision-client-test-"));
+		try {
+			const baseEnv = {
+				PATH: Bun.env.PATH ?? "",
+				HOME: tempHome,
+				GJC_CODING_AGENT_DIR: tempHome,
+				OPENAI_API_KEY: "openai-env-test-key",
+			};
+			const proxied = Bun.spawnSync(["bun", "-e", script], {
+				cwd: process.cwd(),
+				env: { ...baseEnv, OPENAI_BASE_URL: "https://proxy.example.test/v1" },
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			expect(proxied.exitCode, proxied.stderr.toString()).toBe(0);
+			expect(JSON.parse(proxied.stdout.toString())).toEqual({
+				ok: true,
+				seen: [{ url: "https://proxy.example.test/v1/decisions", auth: "Bearer openai-env-test-key" }],
+			});
+			const defaulted = Bun.spawnSync(["bun", "-e", script], {
+				cwd: process.cwd(),
+				env: baseEnv,
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			expect(defaulted.exitCode, defaulted.stderr.toString()).toBe(0);
+			expect(JSON.parse(defaulted.stdout.toString())).toEqual({
+				ok: true,
+				seen: [{ url: "https://api.openai.com/v1/decisions", auth: "Bearer openai-env-test-key" }],
+			});
+		} finally {
+			fs.rmSync(tempHome, { recursive: true, force: true });
+		}
+	});
+
+	test("TypeSafe request maps keep __proto__ names and choice values", async () => {
+		let rawBody = "";
+		const result = await withFakeServer(
+			request => {
+				rawBody = request.bodyText;
+				return new Response(
+					'{"model":"jev-latest","answers":{"__proto__":{"type":"noul","noul":0.5},"pick":{"type":"choice","choice":"__proto__","confidence":0.9,"probabilities":{"__proto__":0.9,"other":0.1}}},"usage":{"input_tokens":1,"output_tokens":1}}',
+					{ headers: { "content-type": "application/json" } },
+				);
+			},
+			async server => {
+				const client = new DecisionClient({ backend: "typesafe", apiKey: "test-key", baseUrl: server.url });
+				return client.decide({
+					evidence: "evidence",
+					questions: [
+						{ type: "predicate", name: "__proto__", instructions: "First?" },
+						{
+							type: "choice",
+							name: "pick",
+							instructions: "Pick?",
+							choices: [{ value: "__proto__" }, { value: "other" }],
+						},
+					],
+				});
+			},
+		);
+		expect(rawBody).toContain('"__proto__":{"type":"noul"');
+		expect(result.ok).toBe(true);
+		if (result.ok) {
+			expect(result.answers.map(answer => answer.name)).toEqual(["__proto__", "pick"]);
+			expect(result.answers[1]).toMatchObject({ type: "choice", choice: "__proto__" });
+		}
+	});
+
+	test("a non-resolving stream cancellation cannot hang timeout", async () => {
+		let cancelCalled = false;
+		const client = new DecisionClient({
+			backend: "openai",
+			apiKey: "test-key",
+			baseUrl: "http://127.0.0.1:1",
+			timeoutMs: 30,
+			fetch: async () =>
+				new Response(
+					new ReadableStream<Uint8Array>({
+						pull() {},
+						cancel() {
+							cancelCalled = true;
+							return new Promise<void>(() => {});
+						},
+					}),
+					{ headers: { "content-type": "application/json" } },
+				),
+		});
+		const started = performance.now();
+		const result = await client.decide({ evidence: "evidence", questions: [predicateQuestion] });
+		expect(performance.now() - started).toBeLessThan(2_000);
+		expect(result.ok).toBe(false);
+		if (!result.ok) expect(result.error.code).toBe("timeout");
+		expect(cancelCalled).toBe(true);
 	});
 
 	test("HTTP auth failures expose codes without response bodies or keys", async () => {

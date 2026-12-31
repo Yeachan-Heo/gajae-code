@@ -1,4 +1,4 @@
-import { type EndpointConfiguration, readEndpointConfiguration } from "@gajae-code/utils";
+import type { EndpointConfiguration } from "@gajae-code/utils";
 import { appendUrlPath, resolveOpenAIProviderBaseUrl } from "./providers/openai-base-url";
 import { getEnvApiKey } from "./stream";
 import type { FetchImpl } from "./types";
@@ -121,7 +121,7 @@ export interface DecisionCredentialStore {
 		sessionId?: string,
 		options?: { readonly signal?: AbortSignal; readonly baseUrl?: string },
 	): Promise<string | undefined>;
-	getEffectiveCredentialType?(provider: string, sessionId?: string): string | undefined;
+	captureOAuthCredential<T>(resolve: () => Promise<T>): Promise<{ result: T; credential?: unknown }>;
 }
 
 /**
@@ -521,7 +521,8 @@ function resolveClientConfig(
 	if (raw.authStorage !== undefined) {
 		if (raw.authStorage === null || typeof raw.authStorage !== "object") return failure("invalid_configuration");
 		const store = raw.authStorage as DecisionCredentialStore;
-		if (typeof store.getApiKey !== "function") return failure("invalid_configuration");
+		if (typeof store.getApiKey !== "function" || typeof store.captureOAuthCredential !== "function")
+			return failure("invalid_configuration");
 	}
 	if (raw.credentialSessionId !== undefined && typeof raw.credentialSessionId !== "string")
 		return failure("invalid_configuration");
@@ -534,11 +535,7 @@ function resolveClientConfig(
 			endpointUrl = appendUrlPath(baseUrl, "decisions");
 		} else {
 			const explicit = typeof raw.baseUrl === "string" ? raw.baseUrl.trim() : "";
-			const configured =
-				explicit.length > 0
-					? explicit
-					: readEndpointConfiguration(endpointConfiguration, "TYPESAFE_BASE_URL")?.trim();
-			baseUrl = configured && configured.length > 0 ? configured : TYPESAFE_DEFAULT_BASE_URL;
+			baseUrl = explicit.length > 0 ? explicit : TYPESAFE_DEFAULT_BASE_URL;
 			endpointUrl = appendUrlPath(baseUrl, "v1/systemone");
 		}
 	} catch {
@@ -580,26 +577,26 @@ async function resolveCredential(
 		key = config.apiKey;
 	} else if (config.authStorage) {
 		const storage = config.authStorage;
-		if (storage.getEffectiveCredentialType) {
-			let type: string | undefined;
-			try {
-				type = storage.getEffectiveCredentialType(config.provider, config.credentialSessionId);
-			} catch {
-				return failure("credential_unavailable");
-			}
-			if (type === "oauth") return failure("unsupported_credential");
-		}
+		let captured: { result: string | undefined; credential?: unknown };
 		try {
-			key = await deadline.race(
-				storage.getApiKey(config.provider, config.credentialSessionId, {
-					signal: deadline.signal,
-					baseUrl: config.baseUrl,
-				}),
+			captured = await deadline.race(
+				storage.captureOAuthCredential(() =>
+					storage.getApiKey(config.provider, config.credentialSessionId, {
+						signal: deadline.signal,
+						baseUrl: config.baseUrl,
+					}),
+				),
 			);
 		} catch (error) {
 			if (error instanceof DecisionStop) throw error;
+			const reason = deadline.reason();
+			if (reason) throw new DecisionStop(reason);
 			return failure("credential_unavailable");
 		}
+		const reason = deadline.reason();
+		if (reason) throw new DecisionStop(reason);
+		if (captured.credential !== undefined && captured.credential !== null) return failure("unsupported_credential");
+		key = captured.result;
 	} else {
 		try {
 			key = getEnvApiKey(config.provider, config.endpointConfiguration);
@@ -607,6 +604,8 @@ async function resolveCredential(
 			return failure("invalid_configuration");
 		}
 	}
+	const reason = deadline.reason();
+	if (reason) throw new DecisionStop(reason);
 	if (!isUsableBearerKey(key)) return failure("credential_unavailable");
 	return { ok: true, key };
 }
@@ -654,7 +653,7 @@ function buildTypeSafeQuestion(question: PreparedQuestion): Record<string, unkno
 		return { type: "noul", instructions: question.instructions };
 	}
 	if (question.type === "choice") {
-		const criteria: Record<string, string | null> = {};
+		const criteria = Object.create(null) as Record<string, string | null>;
 		for (const choice of question.choices) {
 			if (typeof choice.redactedValue !== "string") throw new Error("boolean choice");
 			criteria[choice.redactedValue] = choice.description ?? null;
@@ -678,14 +677,14 @@ function buildBatchBody(
 	if (config.backend === "openai") {
 		return { model: prepared.model, input: prepared.evidence, questions: batch.map(buildOpenAIQuestion) };
 	}
-	const questions: Record<string, unknown> = {};
+	const questions = Object.create(null) as Record<string, unknown>;
 	for (const question of batch) questions[question.redactedName] = buildTypeSafeQuestion(question);
 	return { model: prepared.model, state: prepared.evidence, questions };
 }
 
-async function cancelReader(reader: { cancel(): Promise<void> }): Promise<void> {
+function cancelReader(reader: { cancel(): Promise<void> }): void {
 	try {
-		await reader.cancel();
+		void reader.cancel().catch(() => undefined);
 	} catch {
 		/* cancellation is best effort */
 	}
@@ -716,7 +715,7 @@ async function readBoundedBody(
 			if (!part.value || part.value.byteLength === 0) continue;
 			total += part.value.byteLength;
 			if (total > maxBytes) {
-				await cancelReader(reader);
+				cancelReader(reader);
 				return failure("response_too_large");
 			}
 			chunks.push(part.value);
@@ -735,7 +734,7 @@ async function readBoundedBody(
 		}
 		return { ok: true, text };
 	} catch (error) {
-		await cancelReader(reader);
+		cancelReader(reader);
 		throw error;
 	} finally {
 		try {
@@ -872,8 +871,7 @@ function parseJson(text: string): { ok: true; value: unknown } | DecisionFailure
 	return { ok: true, value };
 }
 
-function parseOpenAIUsage(value: unknown): { ok: true; usage?: DecisionUsage } | DecisionFailure {
-	if (value === undefined) return { ok: true };
+function parseOpenAIUsage(value: unknown): { ok: true; usage: DecisionUsage } | DecisionFailure {
 	if (!isRecord(value)) return failure("invalid_response");
 	if (!isNonNegativeInteger(value.input_tokens) || !isNonNegativeInteger(value.output_tokens))
 		return failure("invalid_response");
@@ -915,8 +913,7 @@ function parseOpenAIUsage(value: unknown): { ok: true; usage?: DecisionUsage } |
 	return { ok: true, usage };
 }
 
-function parseTypeSafeUsage(value: unknown): { ok: true; usage?: DecisionUsage } | DecisionFailure {
-	if (value === undefined) return { ok: true };
+function parseTypeSafeUsage(value: unknown): { ok: true; usage: DecisionUsage } | DecisionFailure {
 	if (!isRecord(value)) return failure("invalid_response");
 	if (!isNonNegativeInteger(value.input_tokens) || !isNonNegativeInteger(value.output_tokens))
 		return failure("invalid_response");
@@ -1120,26 +1117,21 @@ function validateBatchResponse(
 	config: ResolvedClientConfig,
 	text: string,
 	batch: readonly PreparedQuestion[],
-): { ok: true; answers: DecisionAnswer[]; usage?: DecisionUsage; model?: string } | DecisionFailure {
+): { ok: true; answers: DecisionAnswer[]; usage: DecisionUsage; model: string } | DecisionFailure {
 	const parsed = parseJson(text);
 	if (!parsed.ok) return parsed;
 	if (!isRecord(parsed.value)) return failure("invalid_response");
 	const envelope = parsed.value;
-	if (envelope.model !== undefined && typeof envelope.model !== "string") return failure("invalid_response");
-	const usageResult =
-		config.backend === "openai" ? parseOpenAIUsage(envelope.usage) : parseTypeSafeUsage(envelope.usage);
-	if (!usageResult.ok) return usageResult;
 	const answersResult =
 		config.backend === "openai"
 			? validateOpenAIAnswers(envelope.answers, batch)
 			: validateTypeSafeAnswers(envelope.answers, batch);
 	if (!answersResult.ok) return answersResult;
-	return {
-		ok: true,
-		answers: answersResult.answers,
-		...(usageResult.usage === undefined ? {} : { usage: usageResult.usage }),
-		...(envelope.model === undefined ? {} : { model: envelope.model }),
-	};
+	if (typeof envelope.model !== "string") return failure("invalid_response");
+	const usageResult =
+		config.backend === "openai" ? parseOpenAIUsage(envelope.usage) : parseTypeSafeUsage(envelope.usage);
+	if (!usageResult.ok) return usageResult;
+	return { ok: true, answers: answersResult.answers, usage: usageResult.usage, model: envelope.model };
 }
 
 function addUsage(total: DecisionUsage | undefined, usage: DecisionUsage | undefined): DecisionUsage | undefined {

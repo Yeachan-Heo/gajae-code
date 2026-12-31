@@ -48,7 +48,7 @@ const result = await client.decide({
 if (!result.ok) {
 	// result.error.code is a typed DecisionErrorCode; messages never include response bodies or keys.
 } else {
-	// result.answers is in the original question order; result.usage is present when reported.
+	// result.answers is in the original question order; result.usage is validated from the envelope.
 }
 ```
 
@@ -60,26 +60,33 @@ if (!result.ok) {
 - **TypeSafe System One** (`POST /v1/systemone`, default model `jev-latest`): supports
   `predicate` as `noul`, `choice` with string values, and `score`. Boolean choice values
   and `refusal` answers are not supported and return an explicit error instead of being
-  emulated. TypeSafe documents no question-count limit (only a 64K-token per-request
-  context), so the client does not split TypeSafe requests; question text is sent in one
-  request and callers keep it within the context budget.
+  emulated. TypeSafe documents no question-count limit, only a 64K-token per-request and
+  32K-token per-question context (262K with its opt-in long-context header, which this
+  client does not send), so the client does not split TypeSafe requests; callers keep a
+  request within those context budgets.
 
 If any batch fails, the whole call fails; a partial answer set is never returned as
 complete.
 
 ## Credentials, endpoints and limits
 
-The client has no second credential store. It uses an explicit `apiKey`, an existing
-`AuthStorage`-shaped `authStorage`, or the existing environment-key resolution
-(`OPENAI_API_KEY` for OpenAI, `TYPESAFE_API_KEY` for TypeSafe). Base URLs reuse
-`resolveOpenAIProviderBaseUrl` (`OPENAI_BASE_URL`) and the trusted `TYPESAFE_BASE_URL`
-endpoint setting. OAuth credentials are not used: official OpenAI Decisions docs
-describe API-key authentication, and whether ChatGPT/Codex OAuth credentials can call
-`/v1/decisions` is unverified, so the client rejects OAuth credential types.
+The client has no second credential store and adds no provider environment mapping or
+endpoint setting. It uses an explicit `apiKey` or an existing `AuthStorage`-shaped
+`authStorage` (which must expose both `getApiKey` and `captureOAuthCredential`). OpenAI
+otherwise reuses the existing provider environment-key resolution (`OPENAI_API_KEY`),
+and its base URL reuses `resolveOpenAIProviderBaseUrl` (`OPENAI_BASE_URL`). TypeSafe
+uses an explicit `apiKey` or a key resolved through the supplied `authStorage`, plus an
+explicit `baseUrl` or the `https://api.typesafe.ai` default. OAuth credentials are not
+used: official OpenAI Decisions docs describe API-key authentication, and whether
+ChatGPT/Codex OAuth credentials can call `/v1/decisions` is unverified, so the client
+fails closed (`unsupported_credential`) whenever the credential resolution reports an
+OAuth credential.
 
 Each call enforces a timeout (default 15s) and caller `AbortSignal`, refuses redirects,
-bounds the response body (default 1 MiB), and strictly validates the JSON envelope,
-names, answer types, probabilities (0–1), score levels and usage. Errors are typed and
-never include raw response bodies or API keys.
+bounds the response body (default 1 MiB), and strictly validates the JSON envelope
+(including the required `model` and `usage` fields), names, answer types, probabilities
+(0–1) and score levels. Errors are typed and never include raw response bodies or API
+keys.
 
-Live endpoint calls are unverified; tests use local fake HTTP servers only.
+Live endpoint calls are unverified; tests use local fake HTTP servers or in-process
+fetch stubs only, with no live or paid API calls.
