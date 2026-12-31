@@ -3112,16 +3112,17 @@ export const SETTINGS_SCHEMA = {
 	},
 	"spotlight.decision.backend": {
 		type: "enum",
-		values: ["openai", "typesafe"] as const,
+		values: ["openai", "typesafe", "opengateway"] as const,
 		default: "openai",
 		ui: {
 			tab: "tools",
 			label: "Spotlight decision-model backend",
 			description:
-				"Decision provider for the opt-in fallback: openai uses the existing OpenAI credential/base-URL resolution; typesafe uses the existing TypeSafe credential resolution.",
+				"Decision provider for the opt-in fallback: openai uses the existing OpenAI credential/base-URL resolution; typesafe uses the existing TypeSafe credential resolution; opengateway uses the existing OpenGateway credential/base-URL resolution and sends at most 64 questions per call.",
 			options: [
 				{ value: "openai", label: "OpenAI Decisions" },
 				{ value: "typesafe", label: "TypeSafe System One" },
+				{ value: "opengateway", label: "OpenGateway" },
 			],
 		},
 	},
@@ -3132,7 +3133,7 @@ export const SETTINGS_SCHEMA = {
 			tab: "tools",
 			label: "Spotlight decision-model name",
 			description:
-				"Optional model override for the opt-in decision fallback. Empty uses the backend default (gpt-6-luna for openai, jev-latest for typesafe).",
+				"Optional model override for the opt-in decision fallback. Empty uses the backend default (gpt-6-luna for openai, jev-latest for typesafe, sionic-ai/decider-4b for opengateway).",
 		},
 	},
 	"spotlight.decision.baseUrl": {
@@ -3142,7 +3143,7 @@ export const SETTINGS_SCHEMA = {
 			tab: "tools",
 			label: "Spotlight decision-model base URL",
 			description:
-				"Optional base URL for the opt-in decision fallback. Empty uses existing OpenAI base-URL resolution for openai or https://api.typesafe.ai for typesafe. Only set a loopback/local fake server unless you intend to send tool output to that endpoint.",
+				"Optional base URL for the opt-in decision fallback. Empty uses existing OpenAI base-URL resolution for openai, https://api.typesafe.ai for typesafe, or existing OpenGateway base-URL resolution for opengateway. Only set a loopback/local fake server unless you intend to send tool output to that endpoint.",
 		},
 	},
 	"spotlight.decision.timeoutMs": {

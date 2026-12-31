@@ -2530,18 +2530,19 @@
 							"type": "string",
 							"enum": [
 								"openai",
-								"typesafe"
+								"typesafe",
+								"opengateway"
 							],
-							"description": "Decision provider for the opt-in fallback: openai uses the existing OpenAI credential/base-URL resolution; typesafe uses the existing TypeSafe credential resolution.",
+							"description": "Decision provider for the opt-in fallback: openai uses the existing OpenAI credential/base-URL resolution; typesafe uses the existing TypeSafe credential resolution; opengateway uses the existing OpenGateway credential/base-URL resolution and sends at most 64 questions per call.",
 							"default": "openai"
 						},
 						"model": {
 							"type": "string",
-							"description": "Optional model override for the opt-in decision fallback. Empty uses the backend default (gpt-6-luna for openai, jev-latest for typesafe)."
+							"description": "Optional model override for the opt-in decision fallback. Empty uses the backend default (gpt-6-luna for openai, jev-latest for typesafe, sionic-ai/decider-4b for opengateway)."
 						},
 						"baseUrl": {
 							"type": "string",
-							"description": "Optional base URL for the opt-in decision fallback. Empty uses existing OpenAI base-URL resolution for openai or https://api.typesafe.ai for typesafe. Only set a loopback/local fake server unless you intend to send tool output to that endpoint."
+							"description": "Optional base URL for the opt-in decision fallback. Empty uses existing OpenAI base-URL resolution for openai, https://api.typesafe.ai for typesafe, or existing OpenGateway base-URL resolution for opengateway. Only set a loopback/local fake server unless you intend to send tool output to that endpoint."
 						},
 						"timeoutMs": {
 							"type": "number",

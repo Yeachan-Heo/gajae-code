@@ -8,7 +8,12 @@
  */
 import { estimateTextTokensHeuristic } from "@gajae-code/agent-core/compaction";
 import type { DecisionBackend, DecisionCredentialStore, DecisionResult } from "@gajae-code/ai/decision-client";
-import { DecisionClient, OPENAI_DEFAULT_MODEL, TYPESAFE_DEFAULT_MODEL } from "@gajae-code/ai/decision-client";
+import {
+	DecisionClient,
+	OPEN_GATEWAY_DEFAULT_MODEL,
+	OPENAI_DEFAULT_MODEL,
+	TYPESAFE_DEFAULT_MODEL,
+} from "@gajae-code/ai/decision-client";
 import { Bm25SpotlightScorer } from "./bm25";
 import type { SpotlightCallContext, SpotlightDecisionFallbackMeta, SpotlightScorer } from "./types";
 
@@ -229,7 +234,12 @@ export class DecisionBlockSpotlightScorer implements SpotlightScorer {
 			}));
 			// Use DecisionClient's default model names for budget accounting.
 			const modelName =
-				this.#options.model ?? (backend === "openai" ? OPENAI_DEFAULT_MODEL : TYPESAFE_DEFAULT_MODEL);
+				this.#options.model ??
+				(backend === "openai"
+					? OPENAI_DEFAULT_MODEL
+					: backend === "opengateway"
+						? OPEN_GATEWAY_DEFAULT_MODEL
+						: TYPESAFE_DEFAULT_MODEL);
 			const openAIEnvelope = JSON.stringify({
 				model: redactText(modelName),
 				input: redactedEvidence,
@@ -276,6 +286,9 @@ export class DecisionBlockSpotlightScorer implements SpotlightScorer {
 			...(this.#options.redact === undefined ? {} : { redact: this.#options.redact }),
 			timeoutMs: Math.max(1, Math.min(SPOTLIGHT_DECISION_TIMEOUT_MAX_MS, Math.trunc(this.#options.timeoutMs))),
 			maxResponseBytes: this.#options.maxResponseBytes ?? SPOTLIGHT_DECISION_MAX_RESPONSE_BYTES,
+			// OpenGateway accepts at most 64 questions per request; keep a hard cap here
+			// even though the block budget is also 64.
+			...(backend === "opengateway" ? { maxQuestionsPerRequest: SPOTLIGHT_DECISION_MAX_BLOCKS } : {}),
 		});
 		let result: DecisionResult;
 		try {

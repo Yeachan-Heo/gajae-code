@@ -17,7 +17,7 @@ The core and opt-in fallback settings are visible under `/settings` →
 | `spotlight.timeoutMs` | `2000` | Time budget for one HTTP scoring request. |
 | `spotlight.minBytes` | `2600` | Minimum trigger floor (bytes). |
 | `spotlight.decision.enabled` | `false` | Explicit opt-in decision-model fallback when local BM25 has no signal on a large result. |
-| `spotlight.decision.backend` | `openai` | Decision backend (`openai` or `typesafe`) for the fallback; reuses `DecisionClient` auth/base URL resolution. |
+| `spotlight.decision.backend` | `openai` | Decision backend (`openai`, `typesafe`, or `opengateway`) for the fallback; reuses `DecisionClient` auth/base URL resolution. |
 | `spotlight.decision.model` | unset | Optional decision model override; unset uses the backend's existing default resolution. |
 | `spotlight.decision.baseUrl` | unset | Optional decision endpoint base URL override; unset uses existing provider resolution. |
 | `spotlight.decision.timeoutMs` | `10000` | Time cap for the fallback decision request (maximum `30000`). |
@@ -88,8 +88,10 @@ no configured URL, `Bm25DecisionFallbackScorer` runs local BM25 first. The
 decision model is called only when BM25 returns no usable signal; it is never
 called when Spotlight is disabled, when BM25 returns scores, or for an
 enumerative/list-all request. It reuses the existing `DecisionClient`
-credential store and provider/base-URL resolution, the existing outbound
-redaction callback, and the same redacted source snapshot as the HTTP scorer.
+credential store and provider/base-URL resolution (including OpenGateway's
+existing credentials and base URL), the existing outbound redaction callback,
+and the same redacted source snapshot as the HTTP scorer. The `opengateway`
+backend sends at most 64 questions per call, matching that endpoint's cap.
 
 Fallback input is grouped into bounded contiguous blocks (at most 64 question
 blocks, 8 lines and 1,000 characters per block, with total-character and

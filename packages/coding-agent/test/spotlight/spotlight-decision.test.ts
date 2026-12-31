@@ -278,6 +278,13 @@ describe("opt-in decision-model fallback", () => {
 			exhaustiveEnabled: true,
 		});
 		expect(disabledScorer).toBeInstanceOf(Bm25SpotlightScorer);
+		const gatewayConfig = resolveSpotlightDecisionConfig(
+			Settings.isolated({
+				"spotlight.decision.enabled": true,
+				"spotlight.decision.backend": "opengateway",
+			}),
+		);
+		expect(gatewayConfig).toEqual({ enabled: true, backend: "opengateway", timeoutMs: 10_000 });
 		const config = resolveSpotlightDecisionConfig(
 			Settings.isolated({
 				"spotlight.decision.enabled": true,
@@ -693,6 +700,80 @@ describe("opt-in decision-model fallback", () => {
 		} finally {
 			await selectSettings.close();
 		}
+	});
+
+	test("opengateway backend uses existing credentials and sends at most 64 questions per call", async () => {
+		const lines = sampleLines(130, {
+			90: "0090|lease renewal rejected: clock skew beyond permitted window",
+		});
+		const text = `<untrusted-content>\n${lines.join("\n")}\n</untrusted-content>`;
+		const lookedUp: Array<{ provider: string; sessionId: string | undefined }> = [];
+		const authStorage: DecisionCredentialStore = {
+			async getApiKey(provider, sessionId) {
+				lookedUp.push({ provider, sessionId });
+				return "gateway-key";
+			},
+			async captureOAuthCredential<T>(resolve: () => Promise<T>): Promise<{ result: T }> {
+				return { result: await resolve() };
+			},
+		};
+		const server = serverWith(request => {
+			expect(request.path).toBe("/v1/decisions");
+			expect(request.body?.model).toBe("sionic-ai/decider-4b");
+			expect(typeof request.body?.state).toBe("string");
+			const questions = (request.body?.questions ?? {}) as Record<
+				string,
+				{ type: string; instructions: string; criteria: Record<string, string | null> }
+			>;
+			const names = Object.keys(questions);
+			expect(names.length).toBeLessThanOrEqual(64);
+			return jsonResponse({
+				model: "sionic-ai/decider-4b",
+				answers: Object.fromEntries(
+					names.map(name => {
+						const relevant = questions[name]!.instructions.includes("clock skew");
+						return [
+							name,
+							{
+								type: "choice",
+								choice: relevant ? "relevant" : "irrelevant",
+								confidence: 0.9,
+								probabilities: { relevant: relevant ? 0.9 : 0.1, irrelevant: relevant ? 0.1 : 0.9 },
+							},
+						];
+					}),
+				),
+				usage: { input_tokens: 12, output_tokens: 4, total_tokens: 16 },
+			});
+		});
+		const wrapper = new Bm25DecisionFallbackScorer({
+			backend: "opengateway",
+			baseUrl: `${server.url}/v1`,
+			authStorage,
+			credentialSessionId: "session-1",
+			timeoutMs: 2_000,
+		});
+		const outcome = await shapeSpotlightResultDetailed({
+			text,
+			baselineText: text,
+			toolKind: "search",
+			context: makeContext({ searchTerms: "unmatched-term" }),
+			scorer: wrapper,
+			minBytes: 1,
+			artifact: { save: async () => "art-gateway" },
+		});
+		expect(outcome.shaped).not.toBeNull();
+		expect(outcome.shaped!.text).toContain("clock skew");
+		expect(lookedUp).toEqual([{ provider: "opengateway", sessionId: "session-1" }]);
+		expect(server.requests).toHaveLength(1);
+		expect(outcome.decision.decisionFallback).toMatchObject({
+			backend: "opengateway",
+			requests: 1,
+			inputTokens: 12,
+			outputTokens: 4,
+			totalTokens: 16,
+			outcome: "selected",
+		});
 	});
 
 	test("candidate-bound falls back to today's output without calling the decision model", async () => {

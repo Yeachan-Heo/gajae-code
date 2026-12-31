@@ -56,7 +56,8 @@ export interface SpotlightDecisionConfig {
 export function resolveSpotlightDecisionConfig(settings: Settings | undefined): SpotlightDecisionConfig | undefined {
 	if (!settings?.get("spotlight.decision.enabled")) return undefined;
 	const rawBackend = settings.get("spotlight.decision.backend");
-	const backend: DecisionBackend = rawBackend === "typesafe" ? "typesafe" : "openai";
+	const backend: DecisionBackend =
+		rawBackend === "typesafe" ? "typesafe" : rawBackend === "opengateway" ? "opengateway" : "openai";
 	const rawModel = settings.get("spotlight.decision.model");
 	const model = typeof rawModel === "string" && rawModel.trim().length > 0 ? rawModel.trim() : undefined;
 	const rawBaseUrl = settings.get("spotlight.decision.baseUrl");
