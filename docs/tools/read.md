@@ -102,7 +102,7 @@ For models that [can use video](../models.md#local-video) (image-capable, tool-c
 
 `read` does not attach videos by suffix match, across workspace boundaries, in confinement, or when images are blocked. It does not copy the original video. Moving, replacing or deleting it prevents further decoding from that ID. Previously saved samples can still replay within the active branch and transport.
 
-For speech as text, use `demo.mp4:transcript` or `demo.mp4:1:30-2:30:transcript`. Set up local Whisper with `gjc setup stt`; file transcription uses `stt.modelName` and `stt.language` but does not enable or access the microphone. GJC decodes the first audio track with FFmpeg, locally transcribes at most 20 minutes per request, and returns only text. No audio or frames are attached. The video must be an exact workspace file; blocked-media and confined sessions cannot transcribe it.
+For speech as text, use `demo.mp4:transcript` or `demo.mp4:1:30-2:30:transcript`. Set up local Whisper with `gjc setup stt`; file transcription uses `stt.modelName` and `stt.language` but does not enable or access the microphone. GJC decodes the first audio track with FFmpeg, locally transcribes at most 20 minutes per request, and returns only text. No audio or frames are attached. The video must be an exact workspace file; blocked-media and confined sessions cannot transcribe it. If the Whisper model is not cached, the first transcript read downloads it (about 142 MB for the default `base.en`).
 
 ### Local recordings
 

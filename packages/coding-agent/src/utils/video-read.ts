@@ -516,13 +516,13 @@ async function readAudio(
 	return prefix + (await Bun.file(output).bytes()).toBase64();
 }
 
-/** Extract the requested speech source to a caller-owned private WAV file. */
+/** Extract the requested speech source to a caller-owned private WAV file and return its duration in seconds. */
 export function extractVideoTranscriptAudio(
 	reference: VideoReferenceContent,
 	output: string,
 	range: { startSeconds: number; endSeconds: number } | undefined,
 	signal?: AbortSignal,
-): Promise<string | undefined> {
+): Promise<number | string> {
 	return withVideoFile(reference, signal, async input => {
 		const { streams, format } = await probeVideoStreams(input);
 		const video = streams.find(stream => stream.codec_type === "video" && stream.disposition?.attached_pic !== 1);
@@ -540,7 +540,7 @@ export function extractVideoTranscriptAudio(
 		const rate = 16_000;
 		const maxBytes = Math.ceil((end - start) * rate) * 2 + 1024;
 		await writeVideoAudio(input, start, end, output, rate, ["-map", "0:a:0", "-c:a", "pcm_s16le"], maxBytes);
-		return undefined;
+		return end - start;
 	});
 }
 

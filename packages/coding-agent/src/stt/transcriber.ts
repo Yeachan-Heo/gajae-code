@@ -7,16 +7,51 @@ import transcribeScript from "./transcribe.py" with { type: "text" };
 export interface TranscribeOptions {
 	modelName?: string;
 	language?: string;
+	audioDurationSeconds?: number;
 	signal?: AbortSignal;
 }
 
+export type TranscriptionErrorCode =
+	| "python-missing"
+	| "whisper-missing"
+	| "timeout"
+	| "output-too-large"
+	| "unsupported-audio"
+	| "failed";
+
+export class TranscriptionError extends Error {
+	readonly code: TranscriptionErrorCode;
+
+	constructor(code: TranscriptionErrorCode, message: string) {
+		super(message);
+		this.name = "TranscriptionError";
+		this.code = code;
+	}
+}
+
 const TRANSCRIBE_TIMEOUT_MS = 120_000;
+const TRANSCRIBE_HEADROOM_MS = 120_000;
+const TRANSCRIBE_PER_AUDIO_SECOND_MS = 2_000;
+const TRANSCRIBE_MAX_TIMEOUT_MS = 60 * 60_000;
 const OUTPUT_LIMIT = 256 * 1024;
+
+/**
+ * Compute the process timeout for one transcription run. Microphone recordings pass
+ * no duration and keep the fixed default; video transcript reads pass the extracted
+ * duration so long intervals get model-load headroom plus a proportional budget,
+ * capped at a finite ceiling.
+ */
+export function transcriptionTimeoutMs(audioDurationSeconds?: number): number {
+	if (audioDurationSeconds === undefined) return TRANSCRIBE_TIMEOUT_MS;
+	const duration = Number.isFinite(audioDurationSeconds) && audioDurationSeconds > 0 ? audioDurationSeconds : 0;
+	const scaled = TRANSCRIBE_HEADROOM_MS + Math.ceil(duration * TRANSCRIBE_PER_AUDIO_SECOND_MS);
+	return Math.min(TRANSCRIBE_MAX_TIMEOUT_MS, scaled);
+}
 
 export function hasPythonWhisper(python: string): boolean {
 	using cwd = TempDir.createSync("@gjc-whisper-check-");
 	return (
-		Bun.spawnSync([python, "-E", "-c", "import whisper"], {
+		Bun.spawnSync([python, "-c", "import whisper"], {
 			cwd: cwd.path(),
 			env: projectSafeSpawnEnv(),
 			stdout: "ignore",
@@ -58,12 +93,15 @@ export function resolvePython(): string | null {
 export async function transcribe(audioPath: string, options?: TranscribeOptions): Promise<string> {
 	const audioFile = Bun.file(audioPath);
 	if (audioFile.size < 100) {
-		throw new Error(`Audio file is empty or too small (${audioFile.size} bytes). Check microphone.`);
+		throw new TranscriptionError(
+			"unsupported-audio",
+			`Audio file is empty or too small (${audioFile.size} bytes). Check microphone.`,
+		);
 	}
 
 	const pythonCmd = resolvePython();
 	if (!pythonCmd) {
-		throw new Error("Python not found. Install Python 3.8+ from https://python.org");
+		throw new TranscriptionError("python-missing", "Python not found. Install Python 3.8+ from https://python.org");
 	}
 
 	const modelName = options?.modelName ?? "base.en";
@@ -73,8 +111,10 @@ export async function transcribe(audioPath: string, options?: TranscribeOptions)
 
 	using cwd = TempDir.createSync("@gjc-whisper-");
 	options?.signal?.throwIfAborted();
-	// Keep user-installed Whisper available, but exclude workspace modules and PYTHONPATH.
-	const proc = Bun.spawn([pythonCmd, "-E", "-c", transcribeScript, path.resolve(audioPath), modelName, language], {
+	// Keep operator-installed Whisper and operator Python environment variables. The
+	// private cwd and projectSafeSpawnEnv exclude workspace modules and project `.env`
+	// overrides (including the project's PYTHONPATH/PYTHONHOME/PYTHONUSERBASE).
+	const proc = Bun.spawn([pythonCmd, "-c", transcribeScript, path.resolve(audioPath), modelName, language], {
 		cwd: cwd.path(),
 		env: projectSafeSpawnEnv(),
 		stdout: "pipe",
@@ -91,11 +131,12 @@ export async function transcribe(audioPath: string, options?: TranscribeOptions)
 		onAbort();
 	};
 
+	const timeoutMs = transcriptionTimeoutMs(options?.audioDurationSeconds);
 	const killTimer = setTimeout(() => {
 		timedOut = true;
-		logger.error("Python whisper transcription timed out, killing process", { timeoutMs: TRANSCRIBE_TIMEOUT_MS });
+		logger.error("Python whisper transcription timed out, killing process", { timeoutMs });
 		onAbort();
-	}, TRANSCRIBE_TIMEOUT_MS);
+	}, timeoutMs);
 
 	const [exitCode, stdout, stderr] = await Promise.all([
 		proc.exited,
@@ -108,18 +149,32 @@ export async function transcribe(audioPath: string, options?: TranscribeOptions)
 	options?.signal?.throwIfAborted();
 
 	if (timedOut) {
-		throw new Error(`Transcription timed out after ${Math.round(TRANSCRIBE_TIMEOUT_MS / 1000)}s`);
+		throw new TranscriptionError("timeout", `Transcription timed out after ${Math.round(timeoutMs / 1000)}s`);
 	}
 
-	if (overflow) throw new Error("Speech recognition output is too large. Use a shorter interval.");
+	if (overflow) {
+		throw new TranscriptionError(
+			"output-too-large",
+			"Speech recognition output is too large. Use a shorter interval.",
+		);
+	}
 	if (exitCode !== 0) {
 		logger.error("Python whisper transcription failed", { exitCode, stderr: stderr.trim() });
 		if (stderr.includes("No module named 'whisper'")) {
-			throw new Error("openai-whisper not installed. Run: pip install openai-whisper");
+			throw new TranscriptionError(
+				"whisper-missing",
+				"openai-whisper not installed. Run: pip install openai-whisper",
+			);
 		}
-		// Show last line of stderr (the actual error, not the full traceback)
-		const lastLine = stderr.trim().split("\n").pop() ?? "";
-		throw new Error(`Transcription failed: ${lastLine}`);
+		if (
+			stderr.includes("Unsupported sample width") ||
+			stderr.includes("wave.Error") ||
+			stderr.includes("does not start with RIFF")
+		) {
+			throw new TranscriptionError("unsupported-audio", "The extracted audio is not a supported WAV input.");
+		}
+		// Keep raw stderr out of the error string; it is logged above instead.
+		throw new TranscriptionError("failed", "Transcription failed.");
 	}
 
 	const text = stdout.trim();

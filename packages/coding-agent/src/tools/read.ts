@@ -37,7 +37,7 @@ import {
 	truncateTailBytes,
 	truncateTextWithSecretAwareness,
 } from "../session/streaming-output";
-import { transcribe } from "../stt/transcriber";
+import { TranscriptionError, transcribe } from "../stt/transcriber";
 import { fileHyperlink, renderCodeCell, renderMarkdownCell, renderStatusLine, tryResolveInternalUrlSync } from "../tui";
 import { CachedOutputBlock } from "../tui/output-block";
 import { audioMimeType, createAudioReference, isAudioOnlyWebm, prepareAudio } from "../utils/audio";
@@ -1553,6 +1553,25 @@ function isClientAuthorityDenial(error: unknown): boolean {
 	return !isExplicitTransportUnavailable(error);
 }
 
+function transcriptionUnavailableReason(error: unknown): string {
+	if (error instanceof TranscriptionError) {
+		switch (error.code) {
+			case "python-missing":
+			case "whisper-missing":
+				return "Local Whisper is unavailable. Run `gjc setup stt` to check or install it.";
+			case "timeout":
+				return "Transcription timed out. Try a shorter interval.";
+			case "output-too-large":
+				return "Speech recognition output is too large. Use a shorter interval.";
+			case "unsupported-audio":
+				return "The extracted audio could not be transcribed (unsupported audio).";
+			case "failed":
+				return "Transcription failed. Check local Whisper with `gjc setup stt --check`.";
+		}
+	}
+	return "Transcription failed. Check local Whisper with `gjc setup stt --check`.";
+}
+
 export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 	readonly name = "read";
 	readonly label = "Read";
@@ -2766,20 +2785,21 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		if (wantsTranscript) {
 			using temp = TempDir.createSync("@gjc-video-transcript-");
 			const wav = path.join(temp.path(), "speech.wav");
-			const failure = await extractVideoTranscriptAudio(reference, wav, range ?? undefined, signal);
+			const audioDurationSeconds = await extractVideoTranscriptAudio(reference, wav, range ?? undefined, signal);
 			throwIfAborted(signal);
-			if (failure) return unavailable(failure);
+			if (typeof audioDurationSeconds === "string") return unavailable(audioDurationSeconds);
 			if (!permitted()) return unavailable(unavailableReason());
 			let text: string;
 			try {
 				text = await transcribe(wav, {
 					modelName: this.session.settings.get("stt.modelName"),
 					language: this.session.settings.get("stt.language"),
+					audioDurationSeconds,
 					signal,
 				});
-			} catch {
+			} catch (error) {
 				throwIfAborted(signal);
-				return unavailable("Check local Whisper with `gjc setup stt --check`, or try a shorter interval.");
+				return unavailable(transcriptionUnavailableReason(error));
 			}
 			throwIfAborted(signal);
 			if (!permitted()) return unavailable(unavailableReason());

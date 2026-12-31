@@ -365,6 +365,42 @@ describe("read tool video files", () => {
 		},
 	);
 
+	test.skipIf(!hasMediaBinaries)("passes the extracted audio duration to the transcriber", async () => {
+		let receivedDuration: number | undefined;
+		using transcribe = spyOn(transcriber, "transcribe").mockImplementation(async (_file, options) => {
+			receivedDuration = options?.audioDurationSeconds;
+			return "Speech fixture.";
+		});
+		const result = await runRead(createSession(workspaceDir), "clip.mp4:0:00-0:01:transcript");
+		expect(textOutput(result)).toBe("Speech fixture.");
+		expect(receivedDuration).toBeCloseTo(1, 3);
+		expect(transcribe).toHaveBeenCalledTimes(1);
+	});
+
+	test.skipIf(!hasMediaBinaries)(
+		"returns specific safe transcription failure reasons without leaking stderr",
+		async () => {
+			using transcribe = spyOn(transcriber, "transcribe");
+			const cases = [
+				{ code: "whisper-missing", expected: "gjc setup stt" },
+				{ code: "python-missing", expected: "gjc setup stt" },
+				{ code: "timeout", expected: "timed out" },
+				{ code: "output-too-large", expected: "too large" },
+				{ code: "unsupported-audio", expected: "unsupported audio" },
+				{ code: "failed", expected: "Transcription failed" },
+			] as const;
+			for (const { code, expected } of cases) {
+				transcribe.mockRejectedValueOnce(
+					new transcriber.TranscriptionError(code, "Traceback /var/tmp/secret-path/stderr.py line 1"),
+				);
+				const result = textOutput(await runRead(createSession(workspaceDir), "clip.mp4:transcript"));
+				expect(result).toContain(expected);
+				expect(result).not.toContain("secret-path");
+				expect(result).not.toContain("Traceback");
+			}
+		},
+	);
+
 	test.skipIf(!hasMediaBinaries)("preserves the opening PCM samples when transcribing MP4/AAC audio", async () => {
 		let productWav: Uint8Array | undefined;
 		using transcribe = spyOn(transcriber, "transcribe").mockImplementation(async file => {

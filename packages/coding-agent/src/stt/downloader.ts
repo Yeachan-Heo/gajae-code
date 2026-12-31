@@ -56,7 +56,7 @@ export async function installPythonWhisper(pythonCmd: string): Promise<void> {
 	logger.debug("Installing openai-whisper via pip");
 
 	using cwd = TempDir.createSync("@gjc-whisper-install-");
-	const install = await $`${pythonCmd} -E -m pip install -q openai-whisper`
+	const install = await $`${pythonCmd} -m pip install -q openai-whisper`
 		.cwd(cwd.path())
 		.env(projectSafeSpawnEnv())
 		.quiet()
