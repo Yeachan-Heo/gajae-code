@@ -253,6 +253,7 @@ import {
 	mayCleanManagedTreeStaging,
 	publicationIdentity,
 	publishManagedFileNoReplace,
+	recoverStagedTranscriptRetirements,
 	removePublishedFileExpected,
 	renameFlagsUnsupported,
 	replaceManagedFileSync,
@@ -28852,6 +28853,11 @@ export class SessionManager {
 			if (fs.lstatSync(staged.stagedSessionFile, { throwIfNoEntry: false }))
 				throw new Error("Staged session attempt already exists");
 		};
+		staged.managedParentStore?.assertBound();
+		staged.managedStagingStore?.assertBound();
+		const profile = this.#residentCacheProfileAgentDir();
+		recoverStagedTranscriptRetirements(profile, path.dirname(staged.finalSessionFile));
+		recoverStagedTranscriptRetirements(profile, path.dirname(staged.stagedSessionFile));
 		assertTranscriptAbsent();
 		const attempt = await parent.createAttemptStaging(staged.attemptId);
 		try {
@@ -29082,8 +29088,13 @@ export class SessionManager {
 			if (!expected) throw new Error("staged_session_publish_missing");
 			this.#assertDiscardTranscriptAllowed(expected.bytes);
 			if (staged.managedParentStore)
-				staged.managedParentStore.removeExpected(path.basename(staged.finalSessionFile), expected);
-			else removePublishedFileExpected(staged.finalSessionFile, expected.identity);
+				staged.managedParentStore.removeExpected(path.basename(staged.finalSessionFile), expected, "staged-transcript");
+			else
+				removePublishedFileExpected(
+					staged.finalSessionFile,
+					expected.identity,
+					this.#residentCacheProfileAgentDir(),
+				);
 			if (fs.lstatSync(staged.finalSessionFile, { throwIfNoEntry: false }))
 				throw new Error("staged_session_identity_changed");
 		} catch (error) {
@@ -29195,8 +29206,14 @@ export class SessionManager {
 		// A failed move proves non-publication, not continued ownership of the staging name.
 		try {
 			if (!staged.moveSource) this.#removeIssuedTranscript();
-			else if (staged.managedStagingStore) staged.managedStagingStore.removeExpected(stagedName, staged.moveSource);
-			else removePublishedFileExpected(staged.stagedSessionFile, staged.moveSource.identity);
+			else if (staged.managedStagingStore)
+				staged.managedStagingStore.removeExpected(stagedName, staged.moveSource, "staged-transcript");
+			else
+				removePublishedFileExpected(
+					staged.stagedSessionFile,
+					staged.moveSource.identity,
+					this.#residentCacheProfileAgentDir(),
+				);
 		} catch (error) {
 			// An already absent source completes a failed move's cleanup, but a
 			// missing parent or any other generation/authority error does not.
@@ -29217,8 +29234,8 @@ export class SessionManager {
 		const current = this.#captureIssuedTranscript();
 		if (!current) return;
 		const { managedStagingStore: store, stagedSessionFile: file } = this.#stagedPublication!;
-		if (store) store.removeExpected(path.basename(file), current);
-		else removePublishedFileExpected(file, current.identity);
+		if (store) store.removeExpected(path.basename(file), current, "staged-transcript");
+		else removePublishedFileExpected(file, current.identity, this.#residentCacheProfileAgentDir());
 	}
 
 	#captureIssuedTranscript(): ManagedFileSnapshot | undefined {

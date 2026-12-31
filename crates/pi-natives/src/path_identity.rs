@@ -2345,6 +2345,56 @@ pub fn exact_unlink(path: String, identity: NativeExactFileIdentity) -> NativeEx
 	platform::exact_unlink(Path::new(&path), &identity)
 }
 
+/// Retire one staged transcript under a durable profile-local intent.
+#[napi]
+pub fn retire_transcript(
+	path: String,
+	identity: NativeExactFileIdentity,
+	journal: String,
+) -> NativeExactUnlinkResult {
+	if path.contains('\0') || journal.contains('\0') {
+		return NativeExactUnlinkResult::failure("io_error");
+	}
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	{
+		let Some(expected) = exact_file_identity(&identity) else {
+			return NativeExactUnlinkResult::failure("identity_mismatch");
+		};
+		if identity.reclaim_lock.unwrap_or(false)
+			|| identity.quarantine_name != expected.quarantine_name
+		{
+			return NativeExactUnlinkResult::failure("invalid_request");
+		}
+		match platform::retire_transcript(Path::new(&path), &expected, Path::new(&journal)) {
+			Ok(()) => NativeExactUnlinkResult::success(),
+			Err(code) => NativeExactUnlinkResult::failure(code),
+		}
+	}
+	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+	{
+		let _ = (path, identity, journal);
+		NativeExactUnlinkResult::failure("unsupported")
+	}
+}
+
+/// Replay only private retirements bound to the current transcript directory.
+#[napi]
+pub fn recover_transcript_retirements(parent: String, journal: String) -> NativeExactUnlinkResult {
+	if parent.contains('\0') || journal.contains('\0') {
+		return NativeExactUnlinkResult::failure("io_error");
+	}
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	match platform::recover_transcript_retirements(Path::new(&parent), Path::new(&journal)) {
+		Ok(()) => NativeExactUnlinkResult::success(),
+		Err(code) => NativeExactUnlinkResult::failure(code),
+	}
+	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+	{
+		let _ = (parent, journal);
+		NativeExactUnlinkResult::failure("unsupported")
+	}
+}
+
 /// Delete only the empty regular file opened by the caller's retained
 /// descriptor.
 ///
@@ -8600,6 +8650,7 @@ pub(crate) mod platform {
 		expected: &ExactFileIdentity,
 		links: libc::nlink_t,
 		ctime: Option<i64>,
+		created: Option<std::time::SystemTime>,
 	) -> Result<libc::stat, &'static str> {
 		let (fd, opened) = open_publication_source(parent, name)?;
 		// SAFETY: the successful open transfers its sole owned descriptor here.
@@ -8610,6 +8661,7 @@ pub(crate) mod platform {
 			|| opened.st_size as u64 != expected.size
 			|| stat_mtime_ns(&opened) != i128::from(expected.mtime_ns)
 			|| ctime.is_some_and(|ns| stat_ctime_ns(&opened) != i128::from(ns))
+			|| created.is_some_and(|t| file.metadata().and_then(|m| m.created()).ok() != Some(t))
 			|| !verify_file_security(&file, &opened, "file").ok
 			|| Some(digest_exact_file(&file, expected.size)?) != expected.sha256
 		{
@@ -8636,7 +8688,7 @@ pub(crate) mod platform {
 		expected: &ExactFileIdentity,
 		sync_parent: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
 	) -> Result<super::RecoveryFsIdentity, &'static str> {
-		retire_or_publish(source, Some(destination), expected, sync_parent)?
+		retire_or_publish(source, Some(destination), expected, None, sync_parent)?
 			.ok_or("destination_identity_changed")
 	}
 
@@ -8645,7 +8697,16 @@ pub(crate) mod platform {
 		source: &Path,
 		expected: &ExactFileIdentity,
 	) -> Result<(), &'static str> {
-		retire_or_publish(source, None, expected, std::fs::File::sync_all).map(|_| ())
+		retire_or_publish(source, None, expected, None, std::fs::File::sync_all).map(|_| ())
+	}
+
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	pub(super) fn retire_transcript(
+		source: &Path,
+		expected: &ExactFileIdentity,
+		journal: &Path,
+	) -> Result<(), &'static str> {
+		retire_or_publish(source, None, expected, Some(journal), File::sync_all).map(|_| ())
 	}
 
 	#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -8653,9 +8714,362 @@ pub(crate) mod platform {
 		pub(super) static BEFORE_PUBLICATION_LOCK: std::cell::Cell<
 			Option<Box<dyn FnOnce(&mut libc::stat)>>,
 		> = const { std::cell::Cell::new(None) };
+		pub(super) static AFTER_TRANSCRIPT_DETACH: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 		pub(super) static BEFORE_PUBLICATION_DETACH: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 		pub(super) static EXIT_AFTER_PUBLICATION_DETACH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 		pub(super) static EXIT_AFTER_RETIREMENT_SCRUB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+	}
+
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	pub(super) fn recover_transcript_retirements(
+		parent: &Path,
+		journal: &Path,
+	) -> Result<(), &'static str> {
+		transcript::recover(parent, journal)
+	}
+
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	mod transcript {
+		use std::{
+			ffi::CString,
+			fs::File,
+			io::{Read, Write},
+			os::{
+				fd::{AsRawFd, FromRawFd},
+				unix::fs::FileExt,
+			},
+			path::Path,
+		};
+
+		use super::{
+			CheckedPathAuthority, ExactFileIdentity, checked_file, directory_names, fstat,
+			linked_generation, read_stat_unchanged, stat_same_object, statat, verify_authority,
+			verify_file_security,
+		};
+		use crate::path_identity::sha256;
+
+		const INVALID: &str = "retirement_unproven";
+		const LIMIT: u64 = 1024;
+		pub(super) const PAYLOAD: &str = "payload";
+
+		// Never persist or interpret a public source path. Only a validated slot
+		// component and the fixed private leaf can be addressed by replay.
+		#[derive(serde::Serialize, serde::Deserialize)]
+		#[serde(deny_unknown_fields)]
+		struct Record {
+			intent:   (libc::dev_t, libc::ino_t),
+			parent:   (libc::dev_t, libc::ino_t),
+			slot:     (libc::dev_t, libc::ino_t),
+			name:     String,
+			dev:      u64,
+			ino:      u64,
+			mode:     libc::mode_t,
+			gid:      libc::gid_t,
+			size:     u64,
+			mtime_ns: i64,
+			ctime_ns: i64,
+			sha256:   [u8; 32],
+		}
+
+		const fn key(stat: &libc::stat) -> (libc::dev_t, libc::ino_t) {
+			(stat.st_dev, stat.st_ino)
+		}
+
+		fn prefix(parent: &CheckedPathAuthority) -> String {
+			format!("retire-v1-{}-{}-", parent.initial.st_dev, parent.initial.st_ino)
+		}
+
+		pub(super) fn valid_slot(name: &str) -> bool {
+			let Some((pid, uuid)) = name
+				.strip_prefix(".gjc-remove-")
+				.and_then(|s| s.split_once('-'))
+			else {
+				return false;
+			};
+			pid.len() <= 10
+				&& pid.bytes().all(|b| b.is_ascii_digit())
+				&& pid.parse::<u32>().is_ok_and(|n| n != 0)
+				&& uuid.len() == 36
+				&& uuid.bytes().enumerate().all(|(i, b)| match i {
+					8 | 13 | 18 | 23 => b == b'-',
+					_ => b.is_ascii_hexdigit(),
+				})
+		}
+
+		pub(super) fn journal(
+			path: &Path,
+			parent: &CheckedPathAuthority,
+		) -> Result<CheckedPathAuthority, &'static str> {
+			if !path.is_absolute() {
+				return Err("invalid_request");
+			}
+			let dir = checked_file(path, "directory").map_err(|_| INVALID)?;
+			if key(&dir.initial) == key(&parent.initial) || !verify_authority(&dir, "directory").ok {
+				return Err(INVALID);
+			}
+			Ok(dir)
+		}
+
+		fn sync(file: &File) -> Result<(), &'static str> {
+			file.sync_all().map_err(|_| "durability_not_provable")
+		}
+
+		pub(super) struct Intent<'a> {
+			dir:  &'a CheckedPathAuthority,
+			name: CString,
+			file: File,
+			stat: libc::stat,
+		}
+
+		impl<'a> Intent<'a> {
+			fn lock(
+				dir: &'a CheckedPathAuthority,
+				name: CString,
+				create: bool,
+			) -> Result<Option<Self>, &'static str> {
+				if !create {
+					match statat(&dir.file, &name) {
+						Err(e) if e.code.as_deref() == Some("not_found") => return Ok(None),
+						Ok(s) if s.st_mode & libc::S_IFMT == libc::S_IFREG && s.st_nlink == 1 => {},
+						_ => return Err(INVALID),
+					}
+				}
+				let mut flags = libc::O_RDWR | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+				if create {
+					flags |= libc::O_CREAT | libc::O_EXCL;
+				}
+				// SAFETY: live retained directory, validated component and promoted mode.
+				let fd = unsafe {
+					libc::openat(dir.file.as_raw_fd(), name.as_ptr(), flags, 0o600 as libc::c_int)
+				};
+				if fd < 0 {
+					if !create && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+						return Ok(None);
+					}
+					return Err(INVALID);
+				}
+				// SAFETY: openat transferred ownership of this descriptor.
+				let file = unsafe { File::from_raw_fd(fd) };
+				// SAFETY: file owns fd throughout the operation, including consumption.
+				if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+					if !create
+						&& std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK)
+					{
+						return Ok(None);
+					}
+					return Err(INVALID);
+				}
+				let stat = fstat(fd).map_err(|_| INVALID)?;
+				if !create && stat.st_nlink == 0 {
+					return Ok(None);
+				}
+				let intent = Self { dir, name, file, stat };
+				intent.check()?;
+				Ok(Some(intent))
+			}
+
+			pub(super) fn check(&self) -> Result<(), &'static str> {
+				if self.stat.st_nlink != 1
+					|| self.stat.st_mode & libc::S_IFMT != libc::S_IFREG
+					|| !verify_authority(self.dir, "directory").ok
+					|| !verify_file_security(&self.file, &self.stat, "file").ok
+					|| !statat(&self.dir.file, &self.name)
+						.is_ok_and(|s| read_stat_unchanged(&self.stat, &s))
+				{
+					return Err(INVALID);
+				}
+				Ok(())
+			}
+
+			pub(super) fn consume(self) -> Result<(), &'static str> {
+				self.check()?;
+				// SAFETY: the retained journal still names this exact locked file.
+				if unsafe { libc::unlinkat(self.dir.file.as_raw_fd(), self.name.as_ptr(), 0) } != 0 {
+					return Err(INVALID);
+				}
+				sync(&self.dir.file)
+			}
+		}
+
+		pub(super) fn prepare<'a>(
+			dir: &'a CheckedPathAuthority,
+			parent: &CheckedPathAuthority,
+			slot: &CheckedPathAuthority,
+			expected: &ExactFileIdentity,
+			original: &libc::stat,
+		) -> Result<Intent<'a>, &'static str> {
+			let name = expected.quarantine_name.clone().ok_or(INVALID)?;
+			let leaf = CString::new(prefix(parent) + &name).map_err(|_| INVALID)?;
+			let mut intent = Intent::lock(dir, leaf, true)?.ok_or(INVALID)?;
+			let record = Record {
+				intent: key(&intent.stat),
+				parent: key(&parent.initial),
+				slot: key(&slot.initial),
+				name,
+				dev: expected.dev,
+				ino: expected.ino,
+				mode: original.st_mode,
+				gid: original.st_gid,
+				size: expected.size,
+				mtime_ns: expected.mtime_ns,
+				ctime_ns: expected.ctime_ns.ok_or(INVALID)?,
+				sha256: expected.sha256.ok_or(INVALID)?,
+			};
+			let mut bytes = serde_json::to_vec(&record).map_err(|_| INVALID)?;
+			bytes.extend_from_slice(&sha256(&bytes));
+			if bytes.len() as u64 > LIMIT {
+				return Err(INVALID);
+			}
+			intent.file.write_all(&bytes).map_err(|_| "io_error")?;
+			sync(&intent.file)?;
+			intent.stat = fstat(intent.file.as_raw_fd()).map_err(|_| INVALID)?;
+			let mut written = vec![0; bytes.len()];
+			intent
+				.file
+				.read_exact_at(&mut written, 0)
+				.map_err(|_| INVALID)?;
+			if written != bytes || intent.stat.st_size != bytes.len() as libc::off_t {
+				return Err(INVALID);
+			}
+			sync(&dir.file)?;
+			sync(&slot.file)?;
+			sync(&parent.file)?;
+			Ok(intent)
+		}
+
+		fn replay(
+			path: &Path,
+			parent: &CheckedPathAuthority,
+			intent: Intent<'_>,
+			name: &str,
+		) -> Result<(), &'static str> {
+			let mut bytes = Vec::new();
+			(&intent.file)
+				.take(LIMIT + 1)
+				.read_to_end(&mut bytes)
+				.map_err(|_| INVALID)?;
+			if bytes.len() as u64 > LIMIT || bytes.len() <= 32 {
+				return Err(INVALID);
+			}
+			let (body, digest) = bytes.split_at(bytes.len() - 32);
+			if sha256(body) != digest {
+				return Err(INVALID);
+			}
+			let record: Record = serde_json::from_slice(body).map_err(|_| INVALID)?;
+			if record.intent != key(&intent.stat)
+				|| record.parent != key(&parent.initial)
+				|| record.name != name
+				|| !verify_authority(parent, "directory").ok
+			{
+				return Err(INVALID);
+			}
+			intent.check()?;
+			let component = CString::new(name).map_err(|_| INVALID)?;
+			match statat(&parent.file, &component) {
+				Err(e) if e.code.as_deref() == Some("not_found") => {
+					// A previous attempt may have completed rmdir but not consumed the record.
+					sync(&parent.file)?;
+					return intent.consume();
+				},
+				Ok(s) if key(&s) == record.slot => {},
+				_ => return Err(INVALID),
+			}
+			let slot = checked_file(&path.join(name), "directory").map_err(|_| INVALID)?;
+			let valid = || {
+				key(&slot.initial) == record.slot
+					&& stat_same_object(&parent.initial, &slot.parent_initial)
+					&& verify_authority(parent, "directory").ok
+					&& verify_authority(&slot, "directory").ok
+			};
+			if !valid() {
+				return Err(INVALID);
+			}
+			let fd = slot.file.as_raw_fd();
+			let entries = directory_names(fd)?;
+			if !entries.is_empty() {
+				if entries.len() != 1 || entries[0] != PAYLOAD.as_bytes() {
+					return Err(INVALID);
+				}
+				let leaf = CString::new(PAYLOAD).expect("literal");
+				let named = statat(&slot.file, &leaf).map_err(|_| INVALID)?;
+				if named.st_mode & libc::S_IFMT != libc::S_IFREG
+					|| named.st_ino != record.ino
+					|| i128::from(named.st_dev) != i128::from(record.dev)
+					|| named.st_nlink != 1
+				{
+					return Err(INVALID);
+				}
+				let expected = ExactFileIdentity {
+					dev:               record.dev,
+					ino:               record.ino,
+					nlink:             Some(1),
+					parent_dev:        None,
+					parent_ino:        None,
+					size:              record.size,
+					mtime_ns:          record.mtime_ns,
+					ctime_ns:          Some(record.ctime_ns),
+					directory:         false,
+					detach_only:       false,
+					quarantine_name:   None,
+					sha256:            Some(record.sha256),
+					allow_hard_link:   false,
+					require_hard_link: false,
+				};
+				// Rename changes ctime. Require every stable field, then pin the
+				// observed post-rename generation across the last name check.
+				let hashed = linked_generation(fd, &leaf, &expected, 1, None, None)?;
+				intent.check()?;
+				if hashed.st_mode != record.mode
+					|| hashed.st_gid != record.gid
+					|| !valid()
+					|| !statat(&slot.file, &leaf).is_ok_and(|s| read_stat_unchanged(&hashed, &s))
+				{
+					return Err(INVALID);
+				}
+				// SAFETY: the private directory and checked component are live.
+				if unsafe { libc::unlinkat(fd, leaf.as_ptr(), 0) } != 0 {
+					return Err(INVALID);
+				}
+			}
+			sync(&slot.file)?;
+			intent.check()?;
+			if !valid() {
+				return Err(INVALID);
+			}
+			// SAFETY: the verified slot is still named by this retained parent.
+			if unsafe {
+				libc::unlinkat(parent.file.as_raw_fd(), component.as_ptr(), libc::AT_REMOVEDIR)
+			} != 0
+			{
+				return Err(INVALID);
+			}
+			sync(&parent.file)?;
+			intent.consume()
+		}
+
+		pub(super) fn recover(path: &Path, journal_path: &Path) -> Result<(), &'static str> {
+			let parent = checked_file(path, "directory").map_err(|_| INVALID)?;
+			let dir = journal(journal_path, &parent)?;
+			let prefix = prefix(&parent);
+			let mut outcome = Ok(());
+			for leaf in directory_names(dir.file.as_raw_fd())? {
+				let Some(name) = leaf
+					.strip_prefix(prefix.as_bytes())
+					.and_then(|s| std::str::from_utf8(s).ok())
+					.filter(|s| valid_slot(s))
+				else {
+					continue;
+				};
+				let component = CString::new(leaf.as_slice()).map_err(|_| INVALID)?;
+				let result = match Intent::lock(&dir, component, false) {
+					Ok(Some(intent)) => replay(path, &parent, intent, name),
+					Ok(None) => continue,
+					Err(code) => Err(code),
+				};
+				outcome = outcome.and(result);
+			}
+			outcome
+		}
 	}
 
 	/// With no destination this is compensation, not publication. In either
@@ -8666,6 +9080,7 @@ pub(crate) mod platform {
 		source: &Path,
 		destination: Option<&Path>,
 		expected: &ExactFileIdentity,
+		journal: Option<&Path>,
 		sync_parent: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
 	) -> Result<Option<super::RecoveryFsIdentity>, &'static str> {
 		let parent_path = source.parent().ok_or("invalid_request")?;
@@ -8706,8 +9121,22 @@ pub(crate) mod platform {
 		{
 			return Err("identity_mismatch");
 		}
+		let journal = journal
+			.map(|path| {
+				if destination.is_some() || !transcript::valid_slot(private) {
+					return Err("invalid_request");
+				}
+				transcript::journal(path, &parent)
+			})
+			.transpose()?;
+		let private_name = CString::new(transcript::PAYLOAD).expect("literal");
+		let moved = if journal.is_some() {
+			&private_name
+		} else {
+			&staging
+		};
 		let fd = parent.file.as_raw_fd();
-		let original = linked_generation(fd, &staging, expected, 1, expected.ctime_ns)?;
+		let original = linked_generation(fd, &staging, expected, 1, expected.ctime_ns, None)?;
 		#[cfg(test)]
 		let original = {
 			let mut original = original;
@@ -8740,7 +9169,7 @@ pub(crate) mod platform {
 		let slot_ready = || {
 			verify_authority(&detached, "directory").ok
 				&& verify_authority(&parent, "directory").ok
-				&& matches!(statat(&detached.file, &staging), Err(e) if e.code.as_deref() == Some("not_found"))
+				&& matches!(statat(&detached.file, &moved), Err(e) if e.code.as_deref() == Some("not_found"))
 		};
 		let remove_empty = || {
 			if !slot_ready() {
@@ -8755,6 +9184,13 @@ pub(crate) mod platform {
 			remove_empty();
 			return Err("identity_mismatch");
 		}
+		let intent = journal
+			.as_ref()
+			.map(|dir| transcript::prepare(dir, &parent, &detached, expected, &original))
+			.transpose()
+			.inspect_err(|_| {
+				remove_empty();
+			})?;
 		// A failed sync does not undo the link. Retire only the verified alias
 		// and withhold the receipt even if the final generation checks pass.
 		let publication_sync = if let Some(target) = &published {
@@ -8775,7 +9211,7 @@ pub(crate) mod platform {
 		// slot. No payload remains, and there is no restart sweep because a
 		// private name alone does not grant cleanup authority.
 		let scrubbed;
-		let (original, expected) = if published.is_none() {
+		let (original, expected) = if published.is_none() && journal.is_none() {
 			let scrub = || -> Result<libc::stat, &'static str> {
 				if Some(digest_exact_file(&lock, expected.size)?) != expected.sha256
 					|| !slot_ready()
@@ -8835,6 +9271,9 @@ pub(crate) mod platform {
 				Some(stat)
 			};
 			let dir = detached.file.as_raw_fd();
+			if let Some(intent) = &intent {
+				intent.check().ok()?;
+			}
 			if !slot_ready() {
 				return None;
 			}
@@ -8844,20 +9283,36 @@ pub(crate) mod platform {
 				hook();
 			}
 			// SAFETY: both directories are retained and the component is live.
-			if unsafe { libc::renameat(fd, staging.as_ptr(), dir, staging.as_ptr()) } != 0 {
+			if unsafe { libc::renameat(fd, staging.as_ptr(), dir, moved.as_ptr()) } != 0 {
 				return None;
+			}
+			#[cfg(test)]
+			if intent.is_some()
+				&& let Some(hook) = AFTER_TRANSCRIPT_DETACH.take()
+			{
+				hook();
 			}
 			#[cfg(test)]
 			if EXIT_AFTER_PUBLICATION_DETACH.get() {
 				std::process::exit(75);
 			}
 			drop(lock);
-			let hashed = linked_generation(dir, &staging, expected, links, None).ok()?;
-			if !read_stat_unchanged(&hashed, &matches(dir, &staging)?) {
+			let hashed = linked_generation(dir, moved, expected, links, None, None).ok()?;
+			if let Some(intent) = &intent {
+				intent.check().ok()?;
+				if hashed.st_mode != original.st_mode
+					|| hashed.st_gid != original.st_gid
+					|| !verify_authority(&detached, "directory").ok
+					|| !verify_authority(&parent, "directory").ok
+				{
+					return None;
+				}
+			}
+			if !read_stat_unchanged(&hashed, &matches(dir, &moved)?) {
 				return None;
 			}
-			// SAFETY: dir retains the private directory and staging is NUL-terminated.
-			if unsafe { libc::unlinkat(dir, staging.as_ptr(), 0) } != 0 {
+			// SAFETY: dir retains the private directory and moved is NUL-terminated.
+			if unsafe { libc::unlinkat(dir, moved.as_ptr(), 0) } != 0 {
 				return None;
 			}
 			detached.file.sync_all().ok()?;
@@ -8878,10 +9333,13 @@ pub(crate) mod platform {
 			if !verify_authority(&parent, "directory").ok {
 				return Err("identity_mismatch");
 			}
+			if let Some(intent) = intent {
+				intent.consume()?;
+			}
 			return Ok(None);
 		};
 		let receipt = || {
-			let stat = linked_generation(fd, &published, expected, 1, None).ok()?;
+			let stat = linked_generation(fd, &published, expected, 1, None, None).ok()?;
 			if !verify_authority(&parent, "directory").ok
 				|| !read_stat_unchanged(&stat, &published_source_stat(fd, &published, &original)?)
 			{
@@ -22951,6 +23409,155 @@ mod exact_replace_path_tests {
 			expected.ctime_ns = Some(stat.ctime() * 1_000_000_000 + stat.ctime_nsec());
 			expected.quarantine_name = Some(".private".to_owned());
 			(root, source, destination, expected)
+		}
+
+		const SLOT: &str = ".gjc-remove-1-18a8b4b7-91fb-4cbd-966a-20a915679831";
+
+		#[test]
+		fn transcript_sigkill_boundary_child() {
+			let Ok(boundary) = std::env::var("GJC_TEST_TRANSCRIPT_KILL_BOUNDARY") else {
+				return;
+			};
+			let parent = std::env::current_dir().unwrap();
+			let source = parent.join("stage");
+			let journal = parent.join("journal");
+			let mut expected = identity(&source, &parent, b"payload");
+			let stat = fs::metadata(&source).unwrap();
+			expected.ctime_ns = Some(stat.ctime() * 1_000_000_000 + stat.ctime_nsec());
+			expected.quarantine_name = Some(SLOT.to_owned());
+			let kill: Box<dyn FnOnce()> = Box::new(|| {
+				// SAFETY: raise targets only this dedicated test subprocess.
+				unsafe { libc::raise(libc::SIGKILL) };
+			});
+			match boundary.as_str() {
+				"before" => platform::BEFORE_PUBLICATION_DETACH.set(Some(kill)),
+				"after" => platform::AFTER_TRANSCRIPT_DETACH.set(Some(kill)),
+				_ => unreachable!(),
+			}
+			platform::retire_transcript(&source, &expected, &journal).unwrap();
+			panic!("retirement missed the requested boundary");
+		}
+
+		fn killed_transcript(boundary: &str) -> (TempDir, PathBuf, PathBuf, PathBuf) {
+			use std::os::unix::process::ExitStatusExt;
+
+			let (root, source, ..) = fixture();
+			let journal = root.0.join("journal");
+			fs::create_dir(&journal).unwrap();
+			fs::set_permissions(&journal, fs::Permissions::from_mode(0o700)).unwrap();
+			let status = std::process::Command::new(std::env::current_exe().unwrap())
+				.arg("--exact")
+				.arg(concat!(
+					"path_identity::exact_replace_path_tests::linked_receipts::",
+					"transcript_sigkill_boundary_child"
+				))
+				.env("GJC_TEST_TRANSCRIPT_KILL_BOUNDARY", boundary)
+				.current_dir(&root.0)
+				.status()
+				.unwrap();
+			assert_eq!(status.signal(), Some(libc::SIGKILL));
+			assert_eq!(fs::read_dir(&journal).unwrap().count(), 1);
+			let payload = root.0.join(SLOT).join("payload");
+			assert_eq!(payload.exists(), boundary == "after");
+			assert_eq!(source.exists(), boundary == "before");
+			(root, source, journal, payload)
+		}
+
+		#[test]
+		fn transcript_replay_never_consumes_the_public_generation() {
+			for boundary in ["before", "after"] {
+				let (root, source, journal, payload) = killed_transcript(boundary);
+				let other = root.0.join("plain");
+				fs::create_dir(&other).unwrap();
+				fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
+				platform::recover_transcript_retirements(&other, &journal).unwrap();
+				assert_eq!(fs::read_dir(&journal).unwrap().count(), 1);
+				if boundary == "after" {
+					assert_eq!(fs::read(&payload).unwrap(), b"payload");
+					fs::write(&source, b"successor").unwrap();
+				}
+				for _ in 0..2 {
+					platform::recover_transcript_retirements(&root.0, &journal).unwrap();
+					assert!(!root.0.join(SLOT).exists());
+					assert_eq!(fs::read_dir(&journal).unwrap().count(), 0);
+					let public: &[u8] = if boundary == "after" {
+						b"successor"
+					} else {
+						b"payload"
+					};
+					assert_eq!(fs::read(&source).unwrap(), public);
+				}
+			}
+		}
+
+		#[test]
+		fn transcript_replay_rejects_changed_or_replaced_private_generation() {
+			for change in ["digest", "alias", "mode", "replacement", "slot", "extra", "intent"] {
+				let (root, source, journal, payload) = killed_transcript("after");
+				fs::write(&source, b"successor").unwrap();
+				let backup = root.0.join("backup");
+				match change {
+					"digest" => {
+						let mtime = fs::metadata(&payload).unwrap().modified().unwrap();
+						fs::write(&payload, b"changed").unwrap();
+						fs::File::open(&payload)
+							.unwrap()
+							.set_modified(mtime)
+							.unwrap();
+					},
+					"alias" => fs::hard_link(&payload, backup).unwrap(),
+					"mode" => fs::set_permissions(&payload, fs::Permissions::from_mode(0o644)).unwrap(),
+					"replacement" => {
+						fs::rename(&payload, backup).unwrap();
+						fs::write(&payload, b"payload").unwrap();
+						fs::set_permissions(&payload, fs::Permissions::from_mode(0o600)).unwrap();
+					},
+					"slot" => {
+						let slot = root.0.join(SLOT);
+						fs::rename(&slot, &backup).unwrap();
+						fs::create_dir(&slot).unwrap();
+						fs::set_permissions(&slot, fs::Permissions::from_mode(0o700)).unwrap();
+						fs::rename(backup.join("payload"), &payload).unwrap();
+					},
+					"extra" => fs::write(root.0.join(SLOT).join("other"), b"extra").unwrap(),
+					"intent" => {
+						let entry = fs::read_dir(&journal)
+							.unwrap()
+							.next()
+							.unwrap()
+							.unwrap()
+							.path();
+						fs::rename(&entry, &backup).unwrap();
+						fs::copy(backup, entry).unwrap();
+					},
+					_ => unreachable!(),
+				}
+				assert!(
+					platform::recover_transcript_retirements(&root.0, &journal).is_err(),
+					"{change}"
+				);
+				assert!(payload.exists());
+				assert_eq!(fs::read(source).unwrap(), b"successor");
+				assert_eq!(fs::read_dir(&journal).unwrap().count(), 1);
+			}
+		}
+
+		#[test]
+		fn transcript_replay_skips_live_writer_and_normal_completion_consumes_intent() {
+			let (root, source, journal, mut expected) = fixture();
+			fs::create_dir(&journal).unwrap();
+			fs::set_permissions(&journal, fs::Permissions::from_mode(0o700)).unwrap();
+			expected.quarantine_name = Some(SLOT.to_owned());
+			let parent = root.0.clone();
+			let dir = journal.clone();
+			platform::AFTER_TRANSCRIPT_DETACH.set(Some(Box::new(move || {
+				platform::recover_transcript_retirements(&parent, &dir).unwrap();
+				assert_eq!(fs::read(parent.join(SLOT).join("payload")).unwrap(), b"payload");
+				assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+			})));
+			platform::retire_transcript(&source, &expected, &journal).unwrap();
+			assert!(!source.exists() && !root.0.join(SLOT).exists());
+			assert_eq!(fs::read_dir(journal).unwrap().count(), 0);
 		}
 
 		#[test]

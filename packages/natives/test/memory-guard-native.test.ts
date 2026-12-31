@@ -122,11 +122,10 @@ describe("probeWindowsJobMemory", () => {
 		expect(() => validate({ ...linked, RecoveryFsRoot, exactUnlinkRetained: () => undefined })).toThrow(
 			"windowsPayloadAbsentExpected",
 		);
-		validate({
-			...linked,
-			RecoveryFsRoot,
-			exactUnlinkRetained: () => undefined,
-			windowsPayloadAbsentExpected: () => false,
-		});
+		const retained = { ...linked, RecoveryFsRoot, exactUnlinkRetained: () => undefined, windowsPayloadAbsentExpected: () => false };
+		expect(() => validate(retained)).toThrow("retireTranscript");
+		const retirement = { ...retained, retireTranscript: () => undefined };
+		expect(() => validate(retirement)).toThrow("recoverTranscriptRetirements");
+		validate({ ...retirement, recoverTranscriptRetirements: () => undefined });
 	});
 });
