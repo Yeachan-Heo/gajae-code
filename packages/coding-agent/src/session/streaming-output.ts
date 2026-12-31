@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentToolUpdateCallback } from "@gajae-code/agent-core";
+import { search } from "@gajae-code/natives";
 
 import { formatBytes, sanitizeText } from "@gajae-code/utils";
 import { sanitizeWithOptionalSixelPassthrough } from "../utils/sixel";
@@ -112,17 +113,30 @@ const CHUNK_FLUSH_CHARS = 64 * 1024;
 interface OutputRedactionScope {
 	plainSecrets: readonly string[];
 	redact?: (text: string) => string;
+	/** Whether pattern-based redaction can match across lines or an evicted window boundary. */
+	hasRegex: boolean;
+	/** True when secret loading was incomplete, so filtered views cannot rely on full-source redaction. */
+	redactionIncomplete?: boolean;
 }
 
 const outputRedactionScope = new AsyncLocalStorage<OutputRedactionScope>();
 
-/** Run `fn` while column caps can see these plain secrets and tool formatters can redact raw text. */
+/**
+ * Run `fn` while column caps can see these plain secrets and tool formatters can redact raw text.
+ * A custom `redact` function is treated as pattern-capable unless the caller states otherwise, so
+ * bounded view windows fail closed rather than returning a possible secret continuation.
+ */
 export function runWithOutputRedaction<T>(
 	plainSecrets: readonly string[],
 	fn: () => T,
 	redact?: (text: string) => string,
+	hasRegex = redact !== undefined,
+	redactionIncomplete = false,
 ): T {
-	return outputRedactionScope.run({ plainSecrets, redact }, fn);
+	return outputRedactionScope.run(
+		{ plainSecrets, redact, hasRegex: redact !== undefined && hasRegex, redactionIncomplete },
+		fn,
+	);
 }
 
 /** Get the active redactor from AsyncLocalStorage, if any is set. */
@@ -130,10 +144,81 @@ export function activeOutputRedactor(): ((text: string) => string) | undefined {
 	return outputRedactionScope.getStore()?.redact;
 }
 
+/** Whether the active redactor has regex entries that can match across an evicted window boundary. */
+function activeOutputRedactionHasRegex(): boolean {
+	return outputRedactionScope.getStore()?.hasRegex === true;
+}
+
+/** Whether secret loading was incomplete, so filtered views must fail closed. */
+function activeOutputRedactionIncomplete(): boolean {
+	return outputRedactionScope.getStore()?.redactionIncomplete === true;
+}
+
 /** Get the active plain secrets from AsyncLocalStorage, if any are set. */
 function activePlainSecrets(): readonly string[] | undefined {
 	const secrets = outputRedactionScope.getStore()?.plainSecrets;
 	return secrets && secrets.length > 0 ? secrets : undefined;
+}
+
+export type MaskedArtifactContent =
+	| { status: "masked"; content: string; secretRedactionActive: boolean }
+	| { status: "failed"; diagnostic: string };
+
+/**
+ * Redact a complete artifact payload with the active configured-secret redactor.
+ * Fails closed when secret loading was incomplete or the masked value still
+ * exposes a configured secret (including regex matches that survive a re-scan).
+ */
+function maskSecretsForArtifact(
+	content: string,
+	redact: ((text: string) => string) | undefined,
+	plainSecrets: readonly string[] | undefined,
+	redactionIncomplete: boolean,
+): MaskedArtifactContent {
+	if (redactionIncomplete) {
+		return { status: "failed", diagnostic: "artifact withheld because secret redaction is incomplete" };
+	}
+	const hasPlain = plainSecrets?.some(secret => secret.length > 0) ?? false;
+	if (!redact && !hasPlain) return { status: "masked", content, secretRedactionActive: false };
+	if (!redact) return { status: "failed", diagnostic: "artifact withheld because secret masking is unavailable" };
+	let masked: string;
+	try {
+		masked = redact(content);
+	} catch {
+		return { status: "failed", diagnostic: "artifact withheld because secret masking failed" };
+	}
+	if (plainSecrets?.some(secret => secret.length > 0 && masked.includes(secret))) {
+		return { status: "failed", diagnostic: "artifact withheld because secret masking was incomplete" };
+	}
+	try {
+		if (redact(masked) !== masked) {
+			return { status: "failed", diagnostic: "artifact withheld because secret masking was incomplete" };
+		}
+	} catch {
+		return { status: "failed", diagnostic: "artifact withheld because secret masking failed" };
+	}
+	return { status: "masked", content: masked, secretRedactionActive: true };
+}
+
+/** Mask an artifact payload with the configured-secret redactor active in this async scope. */
+export function maskActiveSecretsForArtifact(content: string): MaskedArtifactContent {
+	return maskSecretsForArtifact(
+		content,
+		activeOutputRedactor(),
+		activePlainSecrets(),
+		activeOutputRedactionIncomplete(),
+	);
+}
+
+function activePlainSecretContextBytes(): number {
+	return (
+		activePlainSecrets()?.reduce((max, secret) => {
+			for (const value of [secret, sanitizeText(secret)]) {
+				max = Math.max(max, Buffer.byteLength(value, "utf-8"));
+			}
+			return max;
+		}, 0) ?? 0
+	);
 }
 
 /**
@@ -252,6 +337,22 @@ export interface OutputSummary {
 	artifactTruncatedBytes?: number;
 	/** Bounded diagnostic when artifact writer or terminal publisher creation, write, finalization, or publication failed. */
 	artifactFailureDiagnostic?: string;
+	/** Inline byte budget the caller requested for this output; later caps must honor it. */
+	viewBytes?: number;
+	/** True when a line filter chose the output, so it has no contiguous source line range. */
+	viewFiltered?: boolean;
+	/** True when the view's line count, not its byte budget, decided what was cut. */
+	viewCutByLines?: boolean;
+}
+
+/** Caller-selected view of the final output. The raw stream still goes to the artifact. */
+export interface OutputView {
+	/** Keep only lines matching this regex. */
+	match?: string;
+	/** Keep at most this many trailing lines, counted after `match`. */
+	lines?: number;
+	/** Keep at most this many trailing bytes. */
+	maxBytes: number;
 }
 
 export interface OutputSinkOptions {
@@ -315,6 +416,12 @@ export interface OutputSinkOptions {
 	coalesceSanitize?: boolean;
 	/** Retain the processed (sanitized, column-capped) stream for Spotlight shaping. Off by default. */
 	captureProcessedOutput?: boolean;
+	/** Overrides `spillThreshold` and `headBytes` and selects the lines `dump()` returns. */
+	view?: OutputView;
+	/** True when the input is already missing leading bytes (for example an upstream client cap). */
+	sourceTruncated?: boolean;
+	/** Shared aggregate budget for active match-source windows in one session. */
+	matchSourceBudget?: MatchSourceBudget;
 }
 
 export interface TruncationResult {
@@ -1317,6 +1424,7 @@ type ArtifactByteSink = {
 	settled(): Promise<void> | undefined;
 	writeFailed(): boolean;
 	end(): Promise<void>;
+	discard(): Promise<void>;
 };
 
 function artifactNoFollowFlag(): number {
@@ -1371,6 +1479,7 @@ function publishArtifactStaging(stagingPath: string, destination: string, staged
 class ArtifactStagingSink implements ArtifactByteSink {
 	#fd: number | undefined;
 	#ended = false;
+	#discarded = false;
 	#queued = 0;
 	#busy = false;
 	#pending: Buffer | undefined;
@@ -1528,6 +1637,38 @@ class ArtifactStagingSink implements ArtifactByteSink {
 			throw error;
 		}
 	}
+
+	async discard(): Promise<void> {
+		if (this.#discarded) return;
+		this.#discarded = true;
+		this.#ended = true;
+		this.#pending = undefined;
+		this.#pendingLen = 0;
+		this.#queued = 0;
+		await this.#tail;
+		const fd = this.#fd;
+		this.#fd = undefined;
+		if (fd !== undefined) {
+			if (this.#inPlace) {
+				try {
+					fs.ftruncateSync(fd, 0);
+				} catch {
+					// The artifact is withheld even if the pre-existing destination cannot be emptied.
+				}
+			}
+			try {
+				fs.closeSync(fd);
+			} catch {
+				// Best-effort close; the artifact is withheld either way.
+			}
+		}
+		if (this.#inPlace) return;
+		try {
+			if (!fs.lstatSync(this.#stagingPath).isSymbolicLink()) fs.unlinkSync(this.#stagingPath);
+		} catch {
+			// Staging is already gone.
+		}
+	}
 }
 
 function openExistingArtifactNoCreate(destination: string, createError: NodeJS.ErrnoException): ArtifactStagingSink {
@@ -1666,8 +1807,107 @@ export class BoundedChunkAccumulator {
 	}
 }
 
+/** How much recent output a `match` view can search. */
+const MATCH_SOURCE_MAX_BYTES = DEFAULT_ARTIFACT_MAX_BYTES;
+/** Aggregate match-source retention allowed across active sinks in one session. */
+export const DEFAULT_MATCH_SOURCE_BUDGET_BYTES = 64 * 1024 * 1024;
+
+interface MatchSourceBudgetParticipant {
+	setMatchSourceBudgetShare(shareBytes: number): void;
+}
+
+/**
+ * Bounds aggregate retained match-source bytes across concurrent sinks. Each active
+ * sink gets an equal share, capped at the single-sink window, and shrinks its
+ * retained window immediately when another sink joins. Callers report the actual
+ * retained window size rather than the nominal 10 MiB constant.
+ */
+export class MatchSourceBudget {
+	readonly maxBytes: number;
+	readonly #active = new Set<MatchSourceBudgetParticipant>();
+
+	constructor(maxBytes = DEFAULT_MATCH_SOURCE_BUDGET_BYTES) {
+		this.maxBytes = Math.max(0, Math.floor(maxBytes));
+	}
+
+	register(participant: MatchSourceBudgetParticipant): void {
+		this.#active.add(participant);
+		this.#refresh();
+	}
+
+	unregister(participant: MatchSourceBudgetParticipant): void {
+		if (this.#active.delete(participant)) this.#refresh();
+	}
+
+	#refresh(): void {
+		const active = this.#active.size;
+		const share = active > 0 ? Math.floor(this.maxBytes / active) : MATCH_SOURCE_MAX_BYTES;
+		for (const participant of this.#active) participant.setMatchSourceBudgetShare(share);
+	}
+}
+
+interface SelectedView {
+	text: string;
+	notice: string;
+	/** True when the selection left out output that the byte budget alone would not report. */
+	omitted: boolean;
+	cutByLines: boolean;
+}
+
+/** Logical line count: a trailing newline terminates the last line rather than adding one. */
+function logicalLineCount(text: string): number {
+	if (text.length === 0) return 0;
+	return countNewlines(text) + (text.endsWith(NL) ? 0 : 1);
+}
+
+/** Last `count` lines of `text`; a trailing newline terminates the last line rather than adding one. */
+function lastLines(text: string, count: number): string {
+	let start = text.endsWith(NL) ? text.length - 1 : text.length;
+	for (let kept = 0; kept < count; kept++) {
+		if (start <= 0) return text;
+		start = text.lastIndexOf(NL, start - 1);
+		if (start === -1) return text;
+	}
+	return text.slice(start + 1);
+}
+
+/**
+ * Return the original source lines at the 1-indexed line numbers, preserving
+ * whitespace that the native search strips from its display lines.
+ */
+function sourceLinesAt(source: string, lineNumbers: readonly number[]): string {
+	const wanted = new Set(lineNumbers);
+	const lines = new Map<number, string>();
+	let lineNumber = 1;
+	let start = 0;
+	while (wanted.size > 0) {
+		const newline = source.indexOf(NL, start);
+		const end = newline === -1 ? source.length : newline;
+		if (wanted.has(lineNumber)) {
+			lines.set(lineNumber, source.slice(start, end));
+			wanted.delete(lineNumber);
+		}
+		if (newline === -1) break;
+		start = newline + 1;
+		lineNumber++;
+	}
+	return lineNumbers.map(number => lines.get(number) ?? "").join(NL);
+}
+
+/** Drop `count` newline-terminated lines from the start of `text`. */
+function sliceAfterNewlines(text: string, count: number): string {
+	if (count <= 0) return text;
+	let start = 0;
+	for (let line = 0; line < count; line++) {
+		const newline = text.indexOf(NL, start);
+		if (newline === -1) return "";
+		start = newline + 1;
+	}
+	return text.slice(start);
+}
+
 export class OutputSink {
-	readonly #tail = new TailChunkQueue();
+	#tail = new TailChunkQueue();
 	#head = "";
 	#headBytes = 0;
 	#headRetentionDisabled = false;
@@ -1676,6 +1916,7 @@ export class OutputSink {
 	#processedBytes = 0;
 	#processedLines = 0; // newline count after sanitize/column-cap
 	#sawData = false;
+	#endsWithNewline = false;
 	#truncated = false;
 	#lastChunkTime = Number.NEGATIVE_INFINITY;
 	#pendingChunks: string[] = [];
@@ -1698,6 +1939,8 @@ export class OutputSink {
 	/** Plain secrets captured when this sink is built inside an active redaction scope. */
 	readonly #plainSecrets?: readonly string[];
 	readonly #plainSecretContextChars: number;
+	/** Bytes retained before the match window so the redactor sees secrets that cross its boundary. */
+	readonly #matchSourceContextBytes: number;
 	/** Text already retained for the open line. A later chunk may shorten it. */
 	#columnLine = "";
 	/** Bounded suffix of prior uncapped output, preserved for multiline secrets. */
@@ -1736,6 +1979,20 @@ export class OutputSink {
 	#processedCaptureBytes = 0;
 	#processedCaptureOverflow = false;
 	#coalesceBuf = "";
+	readonly #view?: OutputView;
+	/** Sanitized text before the column cap, so `match` sees whole lines. Keeps the newest bytes. */
+	readonly #matchSource?: TailChunkQueue;
+	readonly #matchSourceBudget?: MatchSourceBudget;
+	#matchSourceBudgetRegistered = false;
+	#matchSourceLimit = MATCH_SOURCE_MAX_BYTES;
+	readonly #redact?: (text: string) => string;
+	/** Pattern-based redaction can span the evicted match-window boundary. */
+	readonly #hasRegexRedaction: boolean;
+	readonly #redactionIncomplete: boolean;
+	#matchSourceTrimmed = false;
+	/** True when the input is already missing leading bytes from an upstream truncation. */
+	readonly #sourceTruncated: boolean;
+	#diagnostics = "";
 
 	constructor(options?: OutputSinkOptions) {
 		const {
@@ -1751,13 +2008,17 @@ export class OutputSink {
 			artifactPublisher,
 			coalesceSanitize = process.env.PI_OUTPUT_SANITIZE_COALESCE === "1",
 			captureProcessedOutput = false,
+			view,
+			sourceTruncated = false,
+			matchSourceBudget,
 		} = options ?? {};
 		// Managed callers omit artifactPath at the allocation boundary; explicit callers
 		// retain the existing pathname-backed streaming contract.
 		this.#artifactPath = artifactPath;
 		this.#artifactId = artifactId;
-		this.#spillThreshold = spillThreshold;
-		this.#headLimit = Math.max(0, headBytes);
+		this.#view = view;
+		this.#spillThreshold = view?.maxBytes ?? spillThreshold;
+		this.#headLimit = view ? 0 : Math.max(0, headBytes);
 		this.#maxColumns = Math.max(0, maxColumns);
 		this.#onChunk = onChunk;
 		this.#onRawChunk = onRawChunk;
@@ -1766,8 +2027,56 @@ export class OutputSink {
 		this.#artifactPublisher = artifactPublisher;
 		this.#coalesceSanitize = coalesceSanitize;
 		this.#captureProcessedOutput = captureProcessedOutput;
+		this.#redact = activeOutputRedactor();
+		this.#hasRegexRedaction = activeOutputRedactionHasRegex();
+		this.#redactionIncomplete = activeOutputRedactionIncomplete();
 		this.#plainSecrets = activePlainSecrets();
+		if (view && (view.match !== undefined || this.#redact !== undefined)) this.#matchSource = new TailChunkQueue();
+		this.#sourceTruncated = sourceTruncated;
+		if (sourceTruncated && this.#matchSource) this.#matchSourceTrimmed = true;
 		this.#plainSecretContextChars = this.#plainSecrets?.reduce((max, secret) => Math.max(max, secret.length), 0) ?? 0;
+		this.#matchSourceContextBytes = activePlainSecretContextBytes();
+		this.#matchSourceBudget = matchSourceBudget;
+		if (this.#matchSource && this.#matchSourceBudget) {
+			this.#matchSourceBudgetRegistered = true;
+			this.#matchSourceBudget.register(this);
+		}
+	}
+
+	setMatchSourceBudgetShare(shareBytes: number): void {
+		if (!this.#matchSource) return;
+		const next = Math.max(
+			0,
+			Math.min(MATCH_SOURCE_MAX_BYTES, Math.floor(shareBytes) - this.#matchSourceContextBytes),
+		);
+		this.#matchSourceLimit = next;
+		const cap = next + this.#matchSourceContextBytes;
+		if (this.#matchSource.totalBytes > cap) {
+			this.#matchSourceTrimmed = true;
+			this.#matchSource.trimTo(cap);
+		}
+	}
+
+	#registerMatchSourceBudget(): void {
+		if (this.#matchSourceBudgetRegistered || !this.#matchSource || !this.#matchSourceBudget) return;
+		this.#matchSourceBudgetRegistered = true;
+		this.#matchSourceBudget.register(this);
+	}
+
+	#unregisterMatchSourceBudget(): void {
+		if (!this.#matchSourceBudgetRegistered) return;
+		this.#matchSourceBudgetRegistered = false;
+		this.#matchSourceBudget?.unregister(this);
+	}
+
+	#trimMatchSourceToLimit(): string {
+		if (!this.#matchSource) return "";
+		this.#matchSource.trimTo(this.#matchSourceLimit + this.#matchSourceContextBytes);
+		return this.#matchSource.join(true);
+	}
+
+	#matchSourceSearchableBytes(retained: string): number {
+		return Math.min(this.#matchSourceLimit, Buffer.byteLength(retained, "utf-8"));
 	}
 
 	#headText(): string {
@@ -1880,6 +2189,15 @@ export class OutputSink {
 		}
 
 		this.#queueChunk(sanitizedChunk);
+		if (this.#matchSource && sanitizedChunk.length > 0) {
+			this.#registerMatchSourceBudget();
+			this.#matchSource.push(sanitizedChunk, Buffer.byteLength(sanitizedChunk, "utf-8"));
+			const cap = this.#matchSourceLimit + this.#matchSourceContextBytes;
+			if (this.#matchSource.totalBytes > cap) {
+				this.#matchSourceTrimmed = true;
+				this.#matchSource.trimTo(cap);
+			}
+		}
 
 		const rawBytes = rawChunk.length > 0 ? Buffer.byteLength(rawChunk, "utf-8") : 0;
 		this.#totalBytes += rawBytes;
@@ -1889,6 +2207,7 @@ export class OutputSink {
 			this.#sawData = true;
 			rawNewlines = countNewlines(rawChunk);
 			this.#totalLines += rawNewlines;
+			this.#endsWithNewline = rawChunk.endsWith(NL);
 		}
 
 		// Mirror the original, unsanitized/uncapped bytes. Until the artifact sink is
@@ -2297,6 +2616,71 @@ export class OutputSink {
 		);
 	}
 
+	#hasActiveSecretMasking(): boolean {
+		return (
+			this.#redactionIncomplete ||
+			this.#redact !== undefined ||
+			(this.#plainSecrets?.some(secret => secret.length > 0) ?? false)
+		);
+	}
+
+	#maskArtifactContent(content: string): MaskedArtifactContent {
+		if (this.#artifactTruncatedBytes > 0) {
+			return {
+				status: "failed",
+				diagnostic: "artifact withheld because secret-masked artifact would be incomplete",
+			};
+		}
+		const masked = maskSecretsForArtifact(content, this.#redact, this.#plainSecrets, this.#redactionIncomplete);
+		if (masked.status === "failed") return masked;
+		if (Buffer.byteLength(masked.content, "utf-8") > this.#artifactMaxBytes) {
+			return {
+				status: "failed",
+				diagnostic: "artifact withheld because secret-masked output exceeds the artifact size limit",
+			};
+		}
+		return masked;
+	}
+
+	#prepareMaskedFileArtifact(): boolean {
+		if (this.#fileReady || this.#file) {
+			this.#recordArtifactFailure(
+				"create",
+				new Error("artifact withheld because secret-masked artifact would be incomplete"),
+			);
+			this.#artifactFinalizationFailed = true;
+			return false;
+		}
+		const pending = this.#pendingFileWrites;
+		const content = pending ? pending.consume() : "";
+		this.#pendingFileWrites = undefined;
+		this.#pendingFileWriteBytes = 0;
+		const masked = this.#maskArtifactContent(content);
+		if (masked.status === "failed") {
+			this.#recordArtifactFailure("create", new Error(masked.diagnostic));
+			this.#artifactFinalizationFailed = true;
+			return false;
+		}
+		const bytes = Buffer.byteLength(masked.content, "utf-8");
+		this.#artifactBytes = bytes;
+		if (bytes > 0) this.#queuePendingFileWrite(masked.content, bytes);
+		return true;
+	}
+
+	async #discardFileSink(): Promise<void> {
+		const file = this.#file;
+		this.#file = undefined;
+		this.#fileReady = false;
+		this.#pendingFileWrites = undefined;
+		this.#pendingFileWriteBytes = 0;
+		if (!file) return;
+		try {
+			await file.sink.discard();
+		} catch (error) {
+			this.#recordArtifactFailure("end", error);
+		}
+	}
+
 	// null means no publication was admitted. Unlike a dispatched timeout or
 	// failure, a later explicit dump on the same sink may still publish once.
 	async #publishTerminalArtifact(): Promise<string | null | undefined> {
@@ -2310,10 +2694,15 @@ export class OutputSink {
 		const pending = this.#pendingArtifactContent;
 		const totalBytes = this.#totalBytes;
 		const omittedBytes = this.#artifactTruncatedBytes;
-		const operation = tryStartArtifactOperation(
-			() => this.#artifactPublisher!(pending?.consume() ?? "", { totalBytes, omittedBytes }),
-			"publication",
-		);
+		const operation = tryStartArtifactOperation(async () => {
+			let content = pending ? pending.consume() : "";
+			if (this.#hasActiveSecretMasking()) {
+				const masked = this.#maskArtifactContent(content);
+				if (masked.status === "failed") return { status: "failed" as const, diagnostic: masked.diagnostic };
+				content = masked.content;
+			}
+			return await this.#artifactPublisher!(content, { totalBytes, omittedBytes });
+		}, "publication");
 		if (!operation) return null;
 		this.#artifactPublishAttempted = true;
 		this.#pendingArtifactContent = undefined;
@@ -2413,6 +2802,7 @@ export class OutputSink {
 		this.#totalLines = countNewlines(text);
 		this.#processedLines = this.#totalLines;
 		this.#sawData = text.length > 0;
+		this.#endsWithNewline = text.length > 0 && text.endsWith(NL);
 		this.#truncated = replacementBytes > this.#headBytes + this.#tail.totalBytes;
 		this.#currentLineBytes = 0;
 		this.#columnEllipsisAdded = false;
@@ -2426,6 +2816,164 @@ export class OutputSink {
 		// Coalesced mode buffers small outputs until dump(); flush first so a snapshot sees the complete stream.
 		this.#flushCoalesced();
 		return { text: this.#processedCapture?.peek() ?? "", complete: !this.#processedCaptureOverflow };
+	}
+
+	/** Add harness text that a view must never filter out or trim. */
+	pushDiagnostic(text: string): void {
+		if (this.#view) this.#diagnostics += text;
+		else this.push(text);
+	}
+
+	/** Select the last lines of the retained tail. */
+	#selectTail(view: OutputView): SelectedView {
+		const tail = this.#tailText();
+		const text = view.lines === undefined ? tail : lastLines(tail, view.lines);
+		const cutByLines = text.length < tail.length;
+		return { text, notice: "", omitted: cutByLines, cutByLines };
+	}
+
+	/**
+	 * Withhold a view when source truncation may have cut a secret's context: a regex can start
+	 * before any retained window boundary, and literal plain-secret redaction cannot match a
+	 * value whose missing prefix was already discarded upstream.
+	 */
+	#withheldSourceSecretNotice(retained: string): string | undefined {
+		if (this.#matchSourceTrimmed && this.#hasRegexRedaction) {
+			return `[output withheld: a regex secret may continue from before the last ${formatBytes(this.#matchSourceSearchableBytes(retained))} of output]`;
+		}
+		if (this.#sourceTruncated && this.#plainSecrets !== undefined) {
+			return "[output withheld: a plain secret may continue from before the retained output]";
+		}
+		return undefined;
+	}
+
+	/**
+	 * Select a view tail from the retained pre-view source and redact it before any line or byte
+	 * selection can discard a multiline secret's prefix. If a secret may cross an evicted or
+	 * upstream-truncated boundary, fail closed instead of returning possible continuation fragments.
+	 */
+	#selectRedactedTail(view: OutputView): SelectedView {
+		if (!this.#matchSource) return this.#selectTail(view);
+		const retained = this.#trimMatchSourceToLimit();
+		const withheldNotice = this.#withheldSourceSecretNotice(retained);
+		if (withheldNotice) {
+			return {
+				text: "",
+				notice: withheldNotice,
+				omitted: true,
+				cutByLines: false,
+			};
+		}
+		const redacted = this.#redact ? this.#redact(retained) : retained;
+		const selected = view.lines === undefined ? redacted : lastLines(redacted, view.lines);
+		const cutByLines = selected.length < redacted.length;
+		const columnCapped =
+			this.#maxColumns > 0
+				? truncateTextWithSecretAwareness(selected, this.#maxColumns, this.#plainSecrets ?? [])
+				: { text: selected, wasTruncated: false };
+		const text = truncateTailBytes(columnCapped.text, view.maxBytes).text;
+		return {
+			text,
+			notice: "",
+			omitted:
+				this.#matchSourceTrimmed ||
+				cutByLines ||
+				columnCapped.wasTruncated ||
+				text.length < columnCapped.text.length,
+			cutByLines,
+		};
+	}
+
+	/** Select the requested lines, plus a notice when `match` left the output non-contiguous. */
+	#selectView(view: OutputView): SelectedView {
+		if (this.#redactionIncomplete) {
+			return {
+				text: "",
+				omitted: true,
+				cutByLines: false,
+				notice: "[output withheld: secret loading was incomplete, so filtered output is not shown]",
+			};
+		}
+		if (view.match === undefined) {
+			if (!this.#matchSource) {
+				const withheldNotice = this.#withheldSourceSecretNotice("");
+				if (withheldNotice) {
+					return { text: "", omitted: true, cutByLines: false, notice: withheldNotice };
+				}
+				return this.#selectTail(view);
+			}
+			return this.#selectRedactedTail(view);
+		}
+		if (!this.#matchSource) return this.#selectTail(view);
+		const retained = this.#trimMatchSourceToLimit();
+		const searchableBytes = this.#matchSourceSearchableBytes(retained);
+		const searchableScope = ` in the last ${formatBytes(searchableBytes)} of output`;
+		// Redact first: a filter could otherwise return one line of a multiline secret.
+		const redacted = this.#redact ? this.#redact(retained) : retained;
+		let source = redacted;
+		if (this.#matchSourceTrimmed) {
+			// Trimming can cut a line in half; a fragment must not match as a line. Drop
+			// the context prefix plus the (possibly partial) first line of the window.
+			const windowText = truncateTailBytes(retained, this.#matchSourceLimit).text;
+			const windowStart = retained.length - windowText.length;
+			const firstNewline = windowText.indexOf(NL);
+			if (firstNewline === -1) {
+				// The whole window is a suffix of one line whose start was evicted.
+				source = "";
+			} else {
+				const dropped = retained.slice(0, windowStart + firstNewline + 1);
+				source = sliceAfterNewlines(redacted, countNewlines(dropped));
+			}
+		}
+		const counted = search(source, { pattern: view.match, mode: "count" as never });
+		if (counted.error) {
+			// The command already ran, so return its tail rather than losing the result.
+			const fallback = this.#redact ? this.#selectRedactedTail(view) : this.#selectTail(view);
+			return {
+				...fallback,
+				notice: `[output filter failed: ${counted.error}; showing unfiltered tail]`,
+			};
+		}
+		const total = counted.matchCount;
+		const plainSecretMaybeTruncated = this.#sourceTruncated && this.#plainSecrets !== undefined;
+		if (this.#matchSourceTrimmed && (this.#hasRegexRedaction || plainSecretMaybeTruncated) && total > 0) {
+			const secretKind = this.#hasRegexRedaction ? "a regex secret" : "a plain secret";
+			return {
+				text: "",
+				omitted: true,
+				cutByLines: false,
+				notice: `[output filter withheld: ${total} matching line${total === 1 ? "" : "s"}${searchableScope}; ${secretKind} may continue from before the window]`,
+			};
+		}
+		// Every retained line costs at least one byte, so this bounds the match objects.
+		const keep = Math.min(total, view.lines ?? view.maxBytes, view.maxBytes);
+		const matches =
+			keep === 0 ? [] : search(source, { pattern: view.match, offset: total - keep, maxCount: keep }).matches;
+		// The native search trims trailing whitespace from its display lines. Select the
+		// original source lines by line number so a match filter preserves the output.
+		const selected = sourceLinesAt(
+			source,
+			matches.map(match => match.lineNumber),
+		);
+		const columnCapped =
+			this.#maxColumns > 0
+				? truncateTextWithSecretAwareness(selected, this.#maxColumns, this.#plainSecrets ?? [])
+				: { text: selected, wasTruncated: false };
+		const tailTruncated = truncateTail(columnCapped.text, {
+			maxBytes: view.maxBytes,
+			maxLines: Math.max(1, keep),
+		});
+		const text = tailTruncated.content;
+		const shown = logicalLineCount(text);
+		const clipped = columnCapped.wasTruncated || tailTruncated.truncated === true;
+		const scope = this.#matchSourceTrimmed ? searchableScope : "";
+		const sourceLines = logicalLineCount(source);
+		return {
+			text,
+			omitted: this.#matchSourceTrimmed || shown < sourceLines || clipped,
+			cutByLines: false,
+			notice: `[output filter: ${total} matching line${total === 1 ? "" : "s"}${scope}${shown < total ? `; showing last ${shown}` : ""}]`,
+		};
 	}
 
 	/** A separate original-output save owns the raw stream, including any omission accounting. */
@@ -2450,6 +2998,32 @@ export class OutputSink {
 			);
 	}
 
+	/**
+	 * Release shared match-source registration and retained buffers when execution fails
+	 * before `dump()` (for example shell startup or run rejection). Idempotent; a sink
+	 * that already dumped may still be disposed from cleanup paths.
+	 */
+	dispose(): void {
+		this.#unregisterMatchSourceBudget();
+		if (this.#chunkTimer !== undefined) {
+			clearTimeout(this.#chunkTimer);
+			this.#chunkTimer = undefined;
+		}
+		this.#pendingChunks = [];
+		this.#pendingChunkChars = 0;
+		this.#coalesceBuf = "";
+		this.#matchSource?.clear();
+		this.#tail.clear();
+		this.#head = "";
+		this.#headBytes = 0;
+		this.#columnLine = "";
+		this.#columnLineContext = "";
+		this.#pendingFileWrites = undefined;
+		this.#pendingFileWriteBytes = 0;
+		this.#pendingArtifactContent = undefined;
+		this.#processedCapture = undefined;
+	}
+
 	/** Await each dump before pushing more data or requesting another summary. */
 	async dump(notice?: string): Promise<OutputSummary> {
 		this.#flushCoalesced();
@@ -2457,6 +3031,11 @@ export class OutputSink {
 		this.#trimTailTo(this.#spillThreshold);
 		const noticeLine = notice ? `[${notice}]\n` : "";
 		const totalLines = this.#sawData ? this.#totalLines + 1 : 0;
+		// Select before publishing: a view that omits output must keep an artifact.
+		const view = this.#view ? this.#selectView(this.#view) : undefined;
+		this.#unregisterMatchSourceBudget();
+		const viewTotalLines = this.#sawData ? this.#totalLines + (this.#endsWithNewline ? 0 : 1) : 0;
+		if (view?.omitted) this.#truncated = true;
 
 		let artifactId: string | undefined;
 		let busyDiagnostic: string | undefined;
@@ -2470,9 +3049,14 @@ export class OutputSink {
 				else artifactId = published;
 			}
 			if (!this.#artifactFinalizationFailed && this.#artifactPath) {
-				if (this.#artifactTruncatedBytes > 0) this.#createFileSink();
+				if (view?.omitted && this.#hasActiveSecretMasking()) {
+					if (this.#prepareMaskedFileArtifact()) this.#createFileSink();
+				} else if (view?.omitted || this.#artifactTruncatedBytes > 0) {
+					this.#createFileSink();
+				}
+				if (this.#artifactFinalizationFailed) await this.#discardFileSink();
 				await this.#writeArtifactTruncationNotice();
-				if (this.#file) {
+				if (!this.#artifactFinalizationFailed && this.#file) {
 					try {
 						await this.#file.sink.end();
 						artifactId = this.#file.artifactId;
@@ -2480,8 +3064,7 @@ export class OutputSink {
 					} catch (error) {
 						this.#recordArtifactFailure(this.#file.sink.writeFailed() ? "write" : "end", error);
 						this.#artifactFinalizationFailed = true;
-						this.#file = undefined;
-						this.#fileReady = false;
+						await this.#discardFileSink();
 					}
 				}
 			}
@@ -2539,12 +3122,19 @@ export class OutputSink {
 			outputLines = tailLines;
 		}
 
+		if (view) {
+			const parts = [view.text, view.notice, this.#diagnostics].filter(part => part.length > 0);
+			body = parts.reduce((text, part) => `${text}${text === "" || text.endsWith(NL) ? "" : NL}${part}`, "");
+			outputBytes = Buffer.byteLength(view.text, "utf-8");
+			outputLines = logicalLineCount(view.text);
+		}
+
 		if (this.#columnDroppedBytes > 0) this.#truncated = true;
 		this.#throwChunkError();
 		return {
 			output: `${noticeLine}${body}`,
 			truncated: this.#truncated,
-			totalLines,
+			totalLines: view ? viewTotalLines : totalLines,
 			totalBytes: this.#totalBytes,
 			outputLines,
 			outputBytes,
@@ -2555,6 +3145,9 @@ export class OutputSink {
 			artifactTruncatedBytes: this.#artifactTruncatedBytes > 0 ? this.#artifactTruncatedBytes : undefined,
 			artifactFailureDiagnostic: busyDiagnostic ?? this.#artifactFailureDiagnostic,
 			artifactId,
+			...(this.#view ? { viewBytes: this.#view.maxBytes } : {}),
+			...(this.#view?.match !== undefined ? { viewFiltered: true } : {}),
+			...(view?.cutByLines ? { viewCutByLines: true } : {}),
 		};
 	}
 }
