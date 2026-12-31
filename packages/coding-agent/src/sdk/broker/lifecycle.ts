@@ -5540,7 +5540,7 @@ type SignalTarget = {
 		if (target.lifecycleRequestId !== undefined && target.lifecycleRequestId !== expected.effectMarker) return false;
 		if (targetIncarnation !== undefined && targetIncarnation !== expected.incarnation) return false;
 	}
-	const currentIncarnation = processIncarnationForBroker(broker, target.pid);
+	const currentIncarnation = processIncarnation(target.pid);
 	const marker = await readEffectMarker(lifecycleMarkerPath(target.locator.stateRoot, id));
 	if (marker) {
 		if (marker.pid !== target.pid || marker.incarnation !== currentIncarnation) return false;
