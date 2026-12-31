@@ -17,7 +17,7 @@ import { SessionManager } from "@gajae-code/coding-agent/session/session-manager
 import { logger, TempDir } from "@gajae-code/utils";
 import { YAML } from "bun";
 import { applyStartupModelProfilesForRoot } from "../src/main";
-import { createSdkPreferenceControls } from "../src/sdk/preference-controls";
+import { createSdkPreferenceControls, type SdkPreferenceControls } from "../src/sdk/preference-controls";
 
 describe("session-owned model profile state", () => {
 	let tempDir: TempDir;
@@ -707,6 +707,51 @@ describe("session-owned model profile state", () => {
 			await later?.dispose();
 			await resumed?.dispose();
 			await laterSettings?.close();
+			await saved.session.dispose();
+			await saved.settings.close();
+			await settings.close();
+		}
+	});
+
+	it("restores the baseline after an SDK role reset in a resumed session-only preset", async () => {
+		const saved = await createSavedSession("session-a");
+		const savedControls = createSdkPreferenceControls(saved.session);
+		try {
+			const applied = await savedControls.setRole({ role: "executor", modelId: "anthropic/claude-sonnet-4-6" });
+			expect(applied.applied).toBe(true);
+			await saveFile(saved.session);
+			await saved.session.dispose();
+		} finally {
+			savedControls.dispose();
+		}
+		const other = makeSession(resolveModel("claude-sonnet-4-6"), isolatedSettings());
+		const settings = isolatedSettings();
+		settings.set("task.agentModelOverrides", { critic: "anthropic/claude-sonnet-4-6" });
+		let reopened: AgentSession | undefined;
+		let reset: SdkPreferenceControls | undefined;
+		try {
+			await other.setModel(resolveModel("claude-sonnet-4-6"), "default", {
+				cause: "user-selection",
+				selector: "anthropic/claude-sonnet-4-6",
+				thinkingLevel: ThinkingLevel.Off,
+			});
+			const otherFile = await saveFile(other);
+			reopened = await cold(settings, saved.file);
+			expect(reopened.getActiveModelProfile()).toBe("session-a");
+			expect(reopened.getAgentModelOverrides().executor).toBe("anthropic/claude-sonnet-4-6");
+			reset = createSdkPreferenceControls(reopened);
+			const cleared = await reset.setRole({ role: "executor", modelId: null });
+			expect(cleared.applied).toBe(true);
+			expect(reopened.getAgentModelOverrides().executor).toBe("anthropic/claude-opus-5-6");
+			reset.dispose();
+			reset = undefined;
+			expect(await reopened.switchSession(otherFile)).toBe(true);
+			expect(settings.get("task.agentModelOverrides")).toEqual({ critic: "anthropic/claude-sonnet-4-6" });
+			expect(reopened.getAgentModelOverrides()).toEqual({ critic: "anthropic/claude-sonnet-4-6" });
+		} finally {
+			reset?.dispose();
+			await reopened?.dispose();
+			await other.dispose();
 			await saved.session.dispose();
 			await saved.settings.close();
 			await settings.close();

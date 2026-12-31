@@ -21701,6 +21701,10 @@ export class AgentSession {
 		let settingsChanged = false;
 		if (!util.isDeepStrictEqual(next, current)) {
 			publishRoleOverrideMap(this.settings, path, next, [role]);
+			this.#activeProfileInstalledAgentOverrideEntryRevisions.set(
+				role,
+				this.settings.getOverrideEntryRevision(path, role),
+			);
 			settingsChanged = true;
 		}
 		if (presetValue !== undefined) this.#activeProfileInstalledAgentOverrideValues.set(role, presetValue);
