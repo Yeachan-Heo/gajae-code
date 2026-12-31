@@ -42,6 +42,7 @@ import {
 import { makeAssistantMessage } from "./session-manager/helpers";
 import "../src/tools/review";
 import { EventBus } from "../src/utils/event-bus";
+import { PathContainmentTestHooks } from "../src/utils/path-containment";
 
 async function pathExists(target: string): Promise<boolean> {
 	try {
@@ -1394,6 +1395,44 @@ describe("public SDK Task execution retains its admitted workspace across move",
 			expect(parent.getSessionFile()).toBe(file);
 			parent.releaseArtifactManager(store);
 		} finally {
+			setAgentDir(previousDir);
+			await harness.dispose();
+		}
+	}, 30_000);
+
+	it("treats a case-only sibling adopted store as external on case-sensitive Windows semantics", async () => {
+		const harness = await createHarness(async () => stopReply("unused"), "explicit");
+		const previousDir = getAgentDir();
+		const previousOptions = PathContainmentTestHooks.options;
+		try {
+			setAgentDir(harness.root);
+			// Windows cannot run on this host: keep POSIX path shapes and inject
+			// Windows case-sensitive directory semantics.
+			PathContainmentTestHooks.options = {
+				platform: "win32",
+				pathApi: path.posix,
+				directoryCaseSensitive: () => true,
+			};
+			const parent = harness.session.sessionManager;
+			const file = parent.getSessionFile();
+			if (!file) throw new Error("Expected an explicit transcript file");
+			const oldArtifactDir = file.slice(0, -6);
+			const baseName = path.basename(oldArtifactDir);
+			const siblingName = baseName.toUpperCase();
+			if (siblingName === baseName) throw new Error("Expected a session artifact directory with cased characters");
+			await fs.mkdir(oldArtifactDir, { recursive: true });
+			const siblingStoreDir = path.join(path.dirname(oldArtifactDir), siblingName);
+			await fs.mkdir(siblingStoreDir, { recursive: true });
+			await Bun.write(path.join(siblingStoreDir, "marker.txt"), "sibling store survives\n");
+			const store = new ArtifactManager(siblingStoreDir);
+			parent.adoptArtifactManager(store);
+			await parent.moveTo(harness.cwdB);
+			expect(parent.getCwd()).toBe(harness.cwdB);
+			expect(parent.getArtifactManager()?.dir).toBe(path.resolve(siblingStoreDir));
+			expect(await Bun.file(path.join(siblingStoreDir, "marker.txt")).text()).toBe("sibling store survives\n");
+			parent.releaseArtifactManager(store);
+		} finally {
+			PathContainmentTestHooks.options = previousOptions;
 			setAgentDir(previousDir);
 			await harness.dispose();
 		}

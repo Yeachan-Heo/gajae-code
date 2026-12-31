@@ -2081,4 +2081,78 @@ describe("SDK output artifact allocation", () => {
 			await session.dispose();
 		}
 	}, 30_000);
+
+	it("host-store refusal during settlement keeps the predecessor prompt untouched before cold retirement activates", async () => {
+		const hostStorage = createSessionStorage();
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const signals: Array<AbortSignal | undefined> = [];
+		const previousThreshold = SessionManagerTestHooks.autoModeMinTranscriptBytesOverride;
+		const { session, sessionManager: original } = await createFixture("explicit", { hostStorage });
+		let turn: Promise<void> | undefined;
+		try {
+			if (!session.model) throw new Error("Expected the fixture model");
+			session.modelRegistry.authStorage.setRuntimeApiKey(session.model.provider, "test-only-key");
+			session.settings.set("sessionMemory.mode", "auto");
+			original.appendMessage({ role: "user", content: "retained pre-compaction prefix", timestamp: 1 });
+			const keptId = original.appendMessage({ role: "user", content: "kept after compaction", timestamp: 2 });
+			original.appendCompaction("prefix summary", undefined, keptId, 1);
+			await original.ensureOnDisk();
+			await original.flush();
+			session.agent.replaceMessages(original.buildSessionContext().messages);
+			expect(original.getSessionMemoryStats().coldRetirementActive).toBe(false);
+			const sessionFile = original.getSessionFile();
+			if (!sessionFile) throw new Error("Expected a host-store transcript path");
+			const mock = createMockModel({
+				handler: async (_context, options) => {
+					signals.push(options?.signal);
+					entered.resolve();
+					await new Promise<void>(resolve => {
+						const settle = () => resolve();
+						release.promise.then(settle);
+						options?.signal?.addEventListener(
+							"abort",
+							() => {
+								original.appendCompaction("settlement compaction", undefined, keptId, 1);
+								release.resolve();
+								settle();
+							},
+							{ once: true },
+						);
+					});
+					return { content: ["turn preserved through rejection"] };
+				},
+			});
+			session.agent.streamFn = mock.stream;
+			const abort = vi.spyOn(session, "abort");
+			turn = session.prompt("preserve the active turn near the cold threshold");
+			await withTimeout(entered.promise, 5_000, "Missing the in-progress mock stream");
+			expect(session.agent.state.isStreaming).toBe(true);
+			SessionManagerTestHooks.autoModeMinTranscriptBytesOverride = hostStorage.statSync(sessionFile).size;
+			expect(original.getSessionMemoryStats().coldRetirementActive).toBe(false);
+
+			await expect(session.fork()).rejects.toThrow(
+				"A host-supplied session store supports create and resume, not fork.",
+			);
+
+			expect(session.sessionManager).toBe(original);
+			expect(abort).not.toHaveBeenCalled();
+			expect(session.agent.state.isStreaming).toBe(true);
+			expect(signals).toHaveLength(1);
+			expect(signals[0]?.aborted).toBe(false);
+			expect(original.getSessionMemoryStats().coldRetirementActive).toBe(false);
+			expect(hostStorage.readTextSync(sessionFile)).toContain("kept after compaction");
+
+			release.resolve();
+			await turn;
+			expect(mock.calls).toHaveLength(1);
+			expect(session.messages.at(-1)?.role).toBe("assistant");
+			expect(JSON.stringify(session.messages.at(-1))).toContain("turn preserved through rejection");
+		} finally {
+			SessionManagerTestHooks.autoModeMinTranscriptBytesOverride = previousThreshold;
+			release.resolve();
+			if (turn) await turn.catch(() => undefined);
+			await session.dispose();
+		}
+	}, 30_000);
 });

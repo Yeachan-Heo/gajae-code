@@ -728,6 +728,7 @@ import { type AudioFileReference, audioMimeType, prepareAudio } from "../utils/a
 import { parseCommandArgs } from "../utils/command-args";
 import { type EditMode, resolveEditMode } from "../utils/edit-mode";
 import { extractFileMentions, generateFileMentionMessages } from "../utils/file-mentions";
+import { lexicalPathLocationsEqual, pathContainsPath } from "../utils/path-containment";
 import { generateSessionRecap, selectRecapModel } from "../utils/recap-generator";
 import { invalidateSessionTitleGeneration } from "../utils/session-title-generation";
 import * as titleGenerator from "../utils/title-generator";
@@ -4068,29 +4069,6 @@ type PendingCwdMoveReservation = {
 	jobMove?: Disposable & { commit(): void };
 	taskPathMove?: Disposable & { commit(): void };
 };
-
-function canonicalizeMovePathThroughExistingAncestor(target: string): string {
-	const resolved = path.resolve(target);
-	const tail: string[] = [];
-	let current = resolved;
-	while (true) {
-		try {
-			const real = fs.realpathSync(current);
-			return tail.length === 0 ? real : path.join(real, ...tail.reverse());
-		} catch (error) {
-			if (!isEnoent(error)) throw error;
-			const parent = path.dirname(current);
-			if (parent === current) return resolved;
-			tail.push(path.basename(current));
-			current = parent;
-		}
-	}
-}
-
-function movePathContains(root: string, target: string): boolean {
-	const relative = path.relative(root, target);
-	return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
-}
 
 type CompactionCandidateFailureCategory =
 	| "auth"
@@ -8189,7 +8167,9 @@ export class AgentSession {
 			}) => {
 				const sessionId = this.sessionManager.getSessionId();
 				const sessionFileMoves =
-					Boolean(move.previousSessionFile) && move.previousSessionFile !== move.newSessionFile;
+					move.previousSessionFile !== undefined &&
+					(move.newSessionFile === undefined ||
+						!lexicalPathLocationsEqual(move.previousSessionFile, move.newSessionFile));
 				const managedDestination = this.sessionManager.isManagedDestination();
 				// Path-backed Tasks move with the session's artifact tree. Derive that
 				// tree from the previous transcript path even while an adopted
@@ -8207,9 +8187,7 @@ export class AgentSession {
 							const manager = this.sessionManager.getArtifactManager();
 							if (manager && manager.getManagedStore() === undefined) {
 								const adoptedDir = path.resolve(manager.dir);
-								const oldRoot = canonicalizeMovePathThroughExistingAncestor(oldArtifactDir);
-								const adoptedRoot = canonicalizeMovePathThroughExistingAncestor(adoptedDir);
-								if (movePathContains(oldRoot, adoptedRoot)) taskPathStores.push(adoptedDir);
+								if (pathContainsPath(oldArtifactDir, adoptedDir)) taskPathStores.push(adoptedDir);
 							}
 						}
 					} else {
@@ -30519,9 +30497,13 @@ export class AgentSession {
 		});
 	}
 
-	#assertColdHostForkSupported(manager: SessionManager, sessionFile: string | undefined): void {
+	#assertHostStoreForkSupported(manager: SessionManager, sessionFile: string | undefined): void {
 		if (sessionFile === undefined || manager.getHostSessionStorage() === undefined) return;
-		if (!manager.getSessionMemoryStats().coldRetirementActive) return;
+		// A host-supplied store cannot inherit a cold fork: the bounded path reads a
+		// local FileSessionStorage candidate, while the eager path cannot materialize a
+		// transcript once automatic cold retirement activates (its size bound is lower
+		// than the auto threshold). Decide before settlement can touch the prompt, queue
+		// or bridge: an admitted append during settlement must not turn this into a late refusal.
 		throw new Error("A host-supplied session store supports create and resume, not fork.");
 	}
 
@@ -30532,9 +30514,10 @@ export class AgentSession {
 	 * @returns true if completed, false if cancelled by hook or not persisting
 	 */
 	async fork(): Promise<boolean> {
-		// A host-supplied store cannot inherit a cold fork. Refuse before the transition
-		// mutates queued work, disconnects the agent, or aborts an active prompt.
-		this.#assertColdHostForkSupported(this.sessionManager, this.sessionFile);
+		// Refuse a host-supplied store before the transition mutates queued work,
+		// disconnects the agent, or aborts an active prompt. The decision cannot wait
+		// for settlement: an append admitted during settlement can activate cold retirement.
+		this.#assertHostStoreForkSupported(this.sessionManager, this.sessionFile);
 		// Fork replaces session identity/file and publishes session_switch; serialize
 		// it with handoff and the other transitions via the shared lease.
 		this.#beginSessionTransition("fork");
@@ -30579,10 +30562,6 @@ export class AgentSession {
 				this.sessionManager.getSessionMemoryStats().coldRetirementActive && previousSessionFile !== undefined;
 			if (boundedColdForkEligible) {
 				const previousManager = this.sessionManager;
-				// Re-check immediately before the cold fork: settlement may have entered cold
-				// retirement, and a FileSessionStorage candidate could otherwise let a same-name
-				// local transcript take authority.
-				this.#assertColdHostForkSupported(previousManager, previousSessionFile);
 				const forkedManager = await SessionManager.forkFrom(
 					previousSessionFile,
 					previousManager.getCwd(),

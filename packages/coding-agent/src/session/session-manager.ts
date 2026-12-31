@@ -166,6 +166,12 @@ import {
 	confinedStoragePlacementRefusal,
 } from "../tools/workspace-confine";
 import * as git from "../utils/git";
+import {
+	lexicalPathContainmentRelative,
+	lexicalPathLocationsEqual,
+	pathContainmentRelative,
+	pathContainsPath,
+} from "../utils/path-containment";
 import { invalidateSessionTitleGeneration } from "../utils/session-title-generation";
 import { ArtifactManager } from "./artifacts";
 import {
@@ -24189,13 +24195,6 @@ export class SessionManager {
 		throw new Error("Cannot prove the adopted artifact store relocation for this session move.");
 	}
 
-	#adoptedArtifactMovePathContains(base: string, target: string): boolean {
-		const relative = path.relative(base, target);
-		return (
-			relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
-		);
-	}
-
 	#adoptedArtifactMovePathEntersRoot(target: string, canonicalRoot: string): boolean {
 		const { root } = path.parse(target);
 		let current = root;
@@ -24208,7 +24207,7 @@ export class SessionManager {
 				if (isEnoent(error)) break;
 				throw error;
 			}
-			if (this.#adoptedArtifactMovePathContains(canonicalRoot, canonical)) return true;
+			if (pathContainsPath(canonicalRoot, canonical)) return true;
 		}
 		return false;
 	}
@@ -24227,20 +24226,25 @@ export class SessionManager {
 	): Promise<AdoptedArtifactManagerMoveRelocation | undefined> {
 		const adopted = this.#adoptedArtifactManager;
 		if (!adopted) return undefined;
-		if (!previousSessionFile || !nextSessionFile || previousSessionFile === nextSessionFile) return undefined;
+		if (!previousSessionFile || !nextSessionFile || lexicalPathLocationsEqual(previousSessionFile, nextSessionFile))
+			return undefined;
 		const oldArtifactDir = path.resolve(previousSessionFile.slice(0, -6));
 		const newArtifactDir = path.resolve(nextSessionFile.slice(0, -6));
-		if (oldArtifactDir === newArtifactDir) return undefined;
+		if (lexicalPathLocationsEqual(oldArtifactDir, newArtifactDir)) return undefined;
 		const adoptedDir = path.resolve(adopted.dir);
 		// Containment is a physical path property: an adopted store reached through an
 		// ancestor alias is inside the moved tree even when its lexical path is not.
-		const lexicalRelative = path.relative(oldArtifactDir, adoptedDir);
-		const lexicalContains = this.#adoptedArtifactMovePathContains(oldArtifactDir, adoptedDir);
-		const lexicalContainedBy = this.#adoptedArtifactMovePathContains(adoptedDir, oldArtifactDir);
+		// Lexical nesting stays case-exact so a case-only sibling on a case-sensitive
+		// Windows volume is not mistaken for the moved tree, while canonical spelling
+		// resolves aliases on case-insensitive volumes.
+		const lexicalRelative = lexicalPathContainmentRelative(oldArtifactDir, adoptedDir);
+		const lexicalContains = lexicalRelative !== null;
+		const lexicalContainedBy = lexicalPathContainmentRelative(adoptedDir, oldArtifactDir) !== null;
 		const canonicalRoot = canonicalizeThroughExistingAncestor(oldArtifactDir);
 		const canonicalAdopted = canonicalizeThroughExistingAncestor(adoptedDir);
-		const physicalContains = this.#adoptedArtifactMovePathContains(canonicalRoot, canonicalAdopted);
-		const physicalContainedBy = this.#adoptedArtifactMovePathContains(canonicalAdopted, canonicalRoot);
+		const physicalRelative = pathContainmentRelative(canonicalRoot, canonicalAdopted);
+		const physicalContains = physicalRelative !== null;
+		const physicalContainedBy = pathContainsPath(canonicalAdopted, canonicalRoot);
 		if (physicalContainedBy && !physicalContains) this.#adoptedArtifactMoveProofError();
 		if (!physicalContains) {
 			if (
@@ -24299,12 +24303,13 @@ export class SessionManager {
 		if (!rootStat && adoptedStat) this.#adoptedArtifactMoveProofError();
 		let relativePath: string;
 		if (lexicalContains) {
-			if (path.resolve(canonicalAdopted) !== path.resolve(canonicalRoot, lexicalRelative)) {
+			if (!lexicalPathLocationsEqual(path.resolve(canonicalAdopted), path.resolve(canonicalRoot, lexicalRelative))) {
 				this.#adoptedArtifactMoveProofError();
 			}
 			relativePath = lexicalRelative;
 		} else {
-			relativePath = path.relative(canonicalRoot, canonicalAdopted);
+			if (physicalRelative === null) this.#adoptedArtifactMoveProofError();
+			relativePath = physicalRelative;
 		}
 		if (relativePath === ".." || relativePath.startsWith(`..${path.sep}`) || path.isAbsolute(relativePath)) {
 			this.#adoptedArtifactMoveProofError();
@@ -24346,8 +24351,8 @@ export class SessionManager {
 		let nextManager: ArtifactManager;
 		if (nextDestination.kind === "managed") {
 			const store = managedStoreFromContext(nextDestination.securityContext, newSessionDir);
-			const relative = path.relative(newSessionDir, newAdoptedDir);
-			if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+			const relative = lexicalPathContainmentRelative(newSessionDir, newAdoptedDir);
+			if (!relative) {
 				throw new Error("Adopted artifact manager relocation escaped the destination session.");
 			}
 			nextManager = new ArtifactManager(store.deriveSubtree(relative.split(path.sep).join("/")));
@@ -24377,8 +24382,8 @@ export class SessionManager {
 			const restoredArtifactDir = relocation.relativePath
 				? path.join(relocation.sourceArtifactDir, relocation.relativePath)
 				: relocation.sourceArtifactDir;
-			const relative = path.relative(sourceManagedStore.dir, restoredArtifactDir);
-			if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+			const relative = lexicalPathContainmentRelative(sourceManagedStore.dir, restoredArtifactDir);
+			if (!relative) {
 				throw new Error("Restored adopted artifact store escaped the source session.");
 			}
 			restored = new ArtifactManager(sourceManagedStore.deriveSubtree(relative.split(path.sep).join("/")));

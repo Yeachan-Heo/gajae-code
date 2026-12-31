@@ -11,6 +11,7 @@ import {
 	unregisterOwnedRegistration,
 } from "../session/terminal-abort";
 import type { AgentProgress, AgentSource, LocalErrorSummary } from "../task/types";
+import { pathContainsPath, pathLocationsEqual } from "../utils/path-containment";
 import type { AwaitedJobs } from "./awaited-jobs";
 
 const DELIVERY_RETRY_BASE_MS = 500;
@@ -762,16 +763,14 @@ export class AsyncJobManager {
 
 	#taskPathStoreCovers(movingRoot: string, taskPathStore: string | undefined): boolean {
 		if (taskPathStore === undefined) return false;
-		const relative = path.relative(movingRoot, taskPathStore);
-		return (
-			relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
-		);
+		return pathContainsPath(movingRoot, taskPathStore);
 	}
 
 	#moveScopeMatches(scope: TaskMoveScope, target: { taskPathStore?: string; ownerTranscriptFile?: string }): boolean {
 		if (this.#taskPathStoreCovers(scope.taskPathStore, target.taskPathStore)) return true;
-		if (scope.ownerTranscriptFile !== undefined && target.ownerTranscriptFile === scope.ownerTranscriptFile)
-			return true;
+		if (scope.ownerTranscriptFile !== undefined && target.ownerTranscriptFile !== undefined) {
+			if (pathLocationsEqual(scope.ownerTranscriptFile, target.ownerTranscriptFile)) return true;
+		}
 		return (
 			target.ownerTranscriptFile !== undefined &&
 			this.#taskPathStoreCovers(scope.taskPathStore, target.ownerTranscriptFile)
@@ -782,7 +781,9 @@ export class AsyncJobManager {
 		return (
 			this.#taskPathStoreCovers(left.taskPathStore, right.taskPathStore) ||
 			this.#taskPathStoreCovers(right.taskPathStore, left.taskPathStore) ||
-			(left.ownerTranscriptFile !== undefined && left.ownerTranscriptFile === right.ownerTranscriptFile) ||
+			(left.ownerTranscriptFile !== undefined &&
+				right.ownerTranscriptFile !== undefined &&
+				pathLocationsEqual(left.ownerTranscriptFile, right.ownerTranscriptFile)) ||
 			(right.ownerTranscriptFile !== undefined &&
 				this.#taskPathStoreCovers(left.taskPathStore, right.ownerTranscriptFile)) ||
 			(left.ownerTranscriptFile !== undefined &&
@@ -887,8 +888,10 @@ export class AsyncJobManager {
 		if (
 			this.#retiredTaskMoveScopes.some(
 				retired =>
-					retired.taskPathStore === scope.taskPathStore &&
-					retired.ownerTranscriptFile === scope.ownerTranscriptFile,
+					pathLocationsEqual(retired.taskPathStore, scope.taskPathStore) &&
+					(retired.ownerTranscriptFile === undefined || scope.ownerTranscriptFile === undefined
+						? retired.ownerTranscriptFile === scope.ownerTranscriptFile
+						: pathLocationsEqual(retired.ownerTranscriptFile, scope.ownerTranscriptFile)),
 			)
 		)
 			return;
@@ -965,7 +968,10 @@ export class AsyncJobManager {
 		const requestedStores = [taskPathStore, ...(options?.additionalTaskPathStores ?? [])].map(store =>
 			path.resolve(store),
 		);
-		const uniqueStores = [...new Set(requestedStores)];
+		const uniqueStores: string[] = [];
+		for (const store of requestedStores) {
+			if (!uniqueStores.some(existing => pathLocationsEqual(existing, store))) uniqueStores.push(store);
+		}
 		const movingStores = uniqueStores.filter(
 			store => !uniqueStores.some(other => other !== store && this.#taskPathStoreCovers(other, store)),
 		);
