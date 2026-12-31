@@ -12,6 +12,7 @@ import {
 	reserveHostedArtifactIds,
 } from "../src/session/internal/artifact-host-checkpoint";
 import { readArtifactSessionReceipt } from "../src/session/internal/artifact-issuance-receipt";
+import { LegacyArtifactGcFence } from "../src/session/internal/legacy-artifact-gc-fence";
 import { ManagedSessionDescendantStore, managedDirectoryRoot } from "../src/session/internal/managed-session-storage";
 import { inspectSessionTranscriptFormatBounded } from "../src/session/session-retirement";
 
@@ -410,7 +411,14 @@ describe.skipIf(process.platform !== "linux")("hosted artifact checkpoint", () =
 		expect(isSupportedSessionHeader(header)).toBe(false);
 		expect(() => parseStoredSessionEntries(content)).toThrow("Unsupported session version: 7");
 		expect(await readSessionMetadata([file])).toEqual([]);
-		expect(inspectSessionTranscriptFormatBounded(file).kind).toBe("unsupported");
+		const fence = new LegacyArtifactGcFence();
+		fence.shareCapacity({ checked: false });
+		fence.bindTranscript(fs.lstatSync(file));
+		fence.bindInitialRoot(file.slice(0, -".jsonl".length));
+		expect(inspectSessionTranscriptFormatBounded(file, fence)).toEqual({
+			kind: "unsupported",
+			reason: "transcript_unsupported_session_version",
+		});
 		const before = await fixtureDigest(fixture);
 		expect(await inspectHostedArtifactSession(fixture.target)).toBe("verified");
 		expect(await fixtureDigest(fixture)).toBe(before);
