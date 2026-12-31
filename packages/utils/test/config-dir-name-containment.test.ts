@@ -63,6 +63,9 @@ describe("config directory name containment", () => {
 		"../../tmp/evil",
 		".gjc/../../tmp/evil",
 		"a/b/../../../../tmp/evil",
+		"/../cfg",
+		"//../cfg",
+		"/foo/../../cfg",
 	])("rejects the escaping name %p and falls back to the default", value => {
 		setOnly("GJC_CONFIG_DIR", value);
 		expect(getConfigDirName()).toBe(CONFIG_DIR_NAME);

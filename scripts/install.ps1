@@ -643,7 +643,7 @@ function Assert-TrustedExistingRuntime {
     param([string]$Path)
     if (-not (Test-InstallerElevated)) { return }
     if (-not (Test-TrustedExistingRuntimePath -Path $Path)) {
-        throw "Refusing to execute existing gjc runtime at $Path: destination is modifiable by a less-privileged principal under an elevated install."
+        throw "Refusing to execute existing gjc runtime at ${Path}: destination is modifiable by a less-privileged principal under an elevated install."
     }
 }
 
@@ -752,6 +752,9 @@ function Test-LegacyDaemonStopResultsRetired {
             $after = $result.after
             if ($null -eq $after -or $after.kind -ne $result.kind) { return $false }
             if ($after.health -ne "stopped" -and $after.health -ne "not_configured") { return $false }
+            if ($after.configured -eq $false -or $after.health -eq "not_configured") {
+                if (-not (Test-DaemonOwnerStateAbsent -Kind $kind)) { return $false }
+            }
             continue
         }
         if ($result.ok -ne $false) { return $false }
@@ -760,6 +763,7 @@ function Test-LegacyDaemonStopResultsRetired {
             if ($phase.kind -ne $result.kind -or $phase.configured -ne $false -or $phase.health -ne "not_configured") { return $false }
             if ($phase.PSObject.Properties.Name -contains "pid" -or $phase.PSObject.Properties.Name -contains "ownerId") { return $false }
         }
+        if (-not (Test-DaemonOwnerStateAbsent -Kind $kind)) { return $false }
     }
     foreach ($kind in "telegram", "discord", "slack") {
         if (-not $seen.ContainsKey($kind)) { return $false }
@@ -791,7 +795,7 @@ function Test-LegacyDaemonStopOnlyUnconfigured {
         $parsed = $StopOutput | ConvertFrom-Json
         if ($parsed.schema -ne "gjc.command-error") { return $false }
         if (-not $parsed.complete) { return $false }
-        if (-not $parsed.error -or $parsed.error.kind -ne "daemon_mixed") { return $false }
+        if (-not $parsed.error -or $parsed.error.code -ne "daemon_mixed") { return $false }
         $results = @($parsed.error.partialResults)
         if ($results.Count -eq 0) { return $false }
         return (Test-LegacyDaemonStopResultsRetired -Results $results)
@@ -818,6 +822,9 @@ function Test-LegacyStopSafeWithoutRecovery {
             $seen[[string]$status.kind] = $true
             if ($status.health -ne "not_configured" -and $status.health -ne "stopped") {
                 return $false
+            }
+            if ($status.configured -eq $false -or $status.health -eq "not_configured") {
+                if (-not (Test-DaemonOwnerStateAbsent -Kind ([string]$status.kind))) { return $false }
             }
         }
         foreach ($kind in "telegram", "discord", "slack") {
@@ -852,8 +859,8 @@ function Invoke-PrePublishRetirement {
     }
     # A legacy candidate cannot serialize intent publication and its raw daemon
     # stop against startup recovery. Route retirement through any installed
-    # opt-out-aware runtime, whose --retire-only holds the shared lock across
-    # marker publication and daemon stop.
+    # opt-out-aware runtime, whose --retire-only serializes startup publication
+    # and retirement under the daemon transition lock.
     $optOutRuntime = $null
     if ($InstalledPath -and $InstalledPath -ne $ExePath -and (Test-Path -LiteralPath $InstalledPath)) {
         if (Test-OptOutAwareRuntime -ExePath $InstalledPath) { $optOutRuntime = $InstalledPath }
@@ -869,9 +876,12 @@ function Invoke-PrePublishRetirement {
         if ($LASTEXITCODE -eq 0) { return }
         throw "Pre-publish daemon retirement failed for $ExePath (exit $LASTEXITCODE). Run '$optOutRuntime update update-recovery --retire-only' after resolving the reported problem."
     }
+    if (-not (Test-LegacyRetirementHasNoOlderRuntime -InstalledPath $InstalledPath)) {
+        throw "Pre-publish daemon retirement failed for ${ExePath}: an older installed gjc runtime may be starting, and legacy retirement cannot serialize with it. Existing install was not changed. Install the latest gjc release, which supports --retire-only."
+    }
     $recoveryPath = Resolve-PrePublishRecoveryRuntime -InstalledPath $InstalledPath
     if (-not $recoveryPath -and -not (Test-LegacyStopSafeWithoutRecovery -ExePath $ExePath)) {
-        throw "Pre-publish daemon retirement failed for $ExePath. Existing install was not changed. No installed gjc runtime supports update-recovery to restore a daemon stopped by legacy retirement, and a notification daemon is active."
+        throw "Pre-publish daemon retirement failed for $ExePath. Existing install was not changed. No installed gjc runtime supports update-recovery to restore a daemon stopped by legacy retirement, and a notification daemon is active. Install the latest gjc release, which supports --retire-only."
     }
     # Fence ordinary daemon startup during the retirement/replacement window
     # whenever a consent-aware session host may observe the durable intent.
@@ -1051,6 +1061,20 @@ function Resolve-InstalledGjc {
     return $null
 }
 
+# Legacy retirement is safe only when no installed gjc executable can already
+# be mid-startup. A clean stopped tombstone or empty owner registry still
+# carries no live owner on a fresh host; an existing destination or resolvable
+# runtime fails closed because an old start cannot consult the pending intent.
+function Test-LegacyRetirementHasNoOlderRuntime {
+    param(
+        [string]$InstalledPath = ""
+    )
+    if ($InstalledPath -and (Test-Path -LiteralPath $InstalledPath)) { return $false }
+    $installed = Resolve-InstalledGjc
+    if ($installed) { return $false }
+    return $true
+}
+
 function Get-DotenvLayerPathsForNode {
     param([string]$NodeEnvValue)
     $layer = "development"
@@ -1182,6 +1206,16 @@ function Get-SanitizedConfigName {
     return ($stack -join "/")
 }
 
+# Older gjc versions honored a rooted name such as "/../x" although it escapes
+# the home directory. Return the trimmed name when the value is one of those.
+function Get-EscapingLegacyConfigName {
+    param([string]$Value)
+    $trimmed = $Value.Trim()
+    if ($trimmed -notmatch '^[\\/]') { return $null }
+    if (Get-SanitizedConfigName -Value $Value) { return $null }
+    return $trimmed
+}
+
 function Test-UsableHomePath {
     param([string]$Value)
     if (-not $Value) { return $false }
@@ -1217,18 +1251,118 @@ function Get-RecoveryIntentPath {
         }
     } else {
         $configName = $null
+        $legacyName = $null
         if ($env:GJC_CONFIG_DIR -and (Test-TrustedOverrideValue -Name "GJC_CONFIG_DIR" -Value $env:GJC_CONFIG_DIR -Isolated $false)) {
             $configName = Get-SanitizedConfigName -Value $env:GJC_CONFIG_DIR
+            $legacyName = Get-EscapingLegacyConfigName -Value $env:GJC_CONFIG_DIR
         }
-        if (-not $configName -and $env:PI_CONFIG_DIR -and (Test-TrustedOverrideValue -Name "PI_CONFIG_DIR" -Value $env:PI_CONFIG_DIR -Isolated $false)) {
+        if (-not $configName -and -not $legacyName -and $env:PI_CONFIG_DIR -and (Test-TrustedOverrideValue -Name "PI_CONFIG_DIR" -Value $env:PI_CONFIG_DIR -Isolated $false)) {
             $configName = Get-SanitizedConfigName -Value $env:PI_CONFIG_DIR
+            $legacyName = Get-EscapingLegacyConfigName -Value $env:PI_CONFIG_DIR
         }
         if (-not $configName) { $configName = ".gjc" }
         $homeDir = Get-TrustedHomeDirectory
+        if ($legacyName) {
+            $legacyDir = [System.IO.Path]::GetFullPath((Join-Path (Join-Path $homeDir $legacyName) "agent"))
+            throw "GJC_CONFIG_DIR or PI_CONFIG_DIR points outside the home directory, which is no longer supported, and a daemon from an older version may still use $legacyDir. Existing install was not changed. Set GJC_CODING_AGENT_DIR to $legacyDir to keep using that directory, then retry."
+        }
         $agentDir = Join-Path (Join-Path $homeDir $configName) "agent"
     }
     $agentDir = [System.IO.Path]::GetFullPath($agentDir)
     return (Join-Path (Join-Path $agentDir "notifications") "notification-recovery-intent.json")
+}
+
+function Get-RecoveryAgentDir {
+    $intentPath = Get-RecoveryIntentPath
+    $notificationsDir = Split-Path -Parent $intentPath
+    return (Split-Path -Parent $notificationsDir)
+}
+
+# v0.24.1 reports configured:false/not_configured without inspecting daemon
+# owner state. Accept absent state or a strict stoppedAt tombstone once the
+# provider's lock, ownership, and owner markers are absent; an empty Telegram
+# owner-registry directory is tolerated. Every other shape stays fail-closed.
+function Test-DaemonOwnerStateAbsent {
+    param(
+        [string]$Kind
+    )
+    try {
+        $agentDir = Get-RecoveryAgentDir
+        if ($Kind -eq "telegram") {
+            $dir = Join-Path $agentDir "notifications"
+            $hardPaths = @(
+                (Join-Path $dir "telegram-daemon.lock"),
+                (Join-Path $dir "telegram-daemon.ownership")
+            )
+            $ownersDir = Join-Path $dir "telegram-daemon-owners"
+            $statePath = Join-Path $dir "telegram-daemon.state.json"
+        } elseif ($Kind -eq "discord" -or $Kind -eq "slack") {
+            $dir = Join-Path (Join-Path (Join-Path $agentDir "sdk") "daemons") $Kind
+            $hardPaths = @(
+                (Join-Path $dir "owner.lock")
+            )
+            $ownersDir = $null
+            $statePath = Join-Path $dir "state.json"
+        } else {
+            return $false
+        }
+
+        $pathAbsent = {
+            param([string]$Path)
+            if (Test-Path -LiteralPath $Path -ErrorAction Stop) { return $false }
+            if ([System.IO.File]::Exists($Path) -or [System.IO.Directory]::Exists($Path)) { return $false }
+            $check = Split-Path -Parent $Path
+            while ($check) {
+                if (Test-Path -LiteralPath $check -ErrorAction Stop) {
+                    $item = Get-Item -LiteralPath $check -Force -ErrorAction Stop
+                    if ($item -isnot [System.IO.DirectoryInfo]) { return $false }
+                }
+                $parent = Split-Path -Parent $check
+                if (-not $parent -or $parent -eq $check) { break }
+                $check = $parent
+            }
+            return $true
+        }
+
+        foreach ($path in $hardPaths) {
+            if (-not (& $pathAbsent $path)) { return $false }
+        }
+
+        if ($ownersDir) {
+            if (Test-Path -LiteralPath $ownersDir -ErrorAction Stop) {
+                $ownersItem = Get-Item -LiteralPath $ownersDir -Force -ErrorAction Stop
+                if ($ownersItem -isnot [System.IO.DirectoryInfo]) { return $false }
+                if ([bool]($ownersItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -or $ownersItem.LinkType) { return $false }
+                $entries = @(Get-ChildItem -LiteralPath $ownersDir -Force -ErrorAction Stop)
+                if ($entries.Count -ne 0) { return $false }
+            } elseif (-not (& $pathAbsent $ownersDir)) {
+                return $false
+            }
+        }
+
+        if (Test-Path -LiteralPath $statePath -ErrorAction Stop) {
+            $stateItem = Get-Item -LiteralPath $statePath -Force -ErrorAction Stop
+            if ($stateItem -isnot [System.IO.FileInfo]) { return $false }
+            if ([bool]($stateItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -or $stateItem.LinkType) { return $false }
+        } else {
+            return (& $pathAbsent $statePath)
+        }
+
+        # Every state file gjc writes is one flat JSON object. Accept only that
+        # exact shape; nested, escaped, repeated or unknown syntax is refused.
+        $raw = [string](Get-Content -LiteralPath $statePath -Raw -ErrorAction Stop)
+        $pair = '\s*"[A-Za-z]+"\s*:\s*("[^"\\\x00-\x1f]*"|[0-9]+|true|false)\s*'
+        if ($raw -cnotmatch "\A\s*\{$pair(,$pair)*\}\s*\z") { return $false }
+        $fields = @{ stoppedAt = '[1-9][0-9]*'; version = '1'; pid = '[1-9][0-9]*'; ownerId = '"[^"]+"' }
+        foreach ($field in $fields.Keys) {
+            $key = '"' + $field + '"\s*:'
+            if ([regex]::Matches($raw, $key).Count -ne 1) { return $false }
+            if ($raw -cnotmatch ($key + '\s*' + $fields[$field] + '\s*[,}]')) { return $false }
+        }
+        return $true
+    } catch {
+        return $false
+    }
 }
 
 function Write-RecoveryIntentDirectly {
@@ -1252,6 +1386,21 @@ function Test-OptOutAwareRuntime {
         [string]$ExePath
     )
     Assert-TrustedExistingRuntime -Path $ExePath
+    $help = ""
+    $helpExit = 1
+    try {
+        $help = (& $ExePath update --help | Out-String)
+        $helpExit = $LASTEXITCODE
+    } catch {
+        $helpExit = 1
+    }
+    return $helpExit -eq 0 -and $help -match "retire-only"
+}
+
+function Test-RetireOnlySupported {
+    param(
+        [string]$ExePath
+    )
     $help = ""
     $helpExit = 1
     try {
@@ -1344,6 +1493,9 @@ function Invoke-PreReplaceRecovery {
     # runtime, while the old service keeps running until replacement succeeds.
     # Runtimes that advertise retire-only persist the intent before stopping
     # daemons and never start a daemon from the soon-to-be-replaced package.
+    # The installed runtime may still accept a config root the new one rejects,
+    # so refuse here before it retires daemons the new runtime cannot find.
+    Get-RecoveryIntentPath | Out-Null
     if (-not (Test-OptOutAwareRuntime -ExePath $existingGjc)) {
         Write-RecoveryIntentDirectly
         return
@@ -1515,6 +1667,9 @@ function Install-Binary {
         # after the verified replacement is published so an interrupted download
         # cannot strand them with stopped daemons and an unconsumable intent.
         $deferPrePublishRetirement = -not (Test-InstalledRuntimeConsumesRecoveryIntent -InstalledPath $OutPath)
+        if ($deferPrePublishRetirement -and -not (Test-RetireOnlySupported -ExePath $DownloadTmp)) {
+            throw "Pre-update daemon retirement failed before publishing gjc ${ExpectedVersion}: an older installed gjc runtime may be starting, and this release does not support --retire-only. Existing install was not changed. Install the latest gjc release, which supports --retire-only."
+        }
         if (-not $deferPrePublishRetirement) {
             # Retirement only: the verified installed binary runs full recovery
             # only after verification succeeds.

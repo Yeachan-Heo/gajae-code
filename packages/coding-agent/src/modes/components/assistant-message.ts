@@ -2,10 +2,7 @@ import type { AssistantMessage, ImageContent, Usage } from "@gajae-code/ai/core"
 import {
 	type Component,
 	Container,
-	Image,
 	ImageProtocol,
-	isCursorNeutralImagePermittedInFallback,
-	isTerminalGraphicsFallbackActive,
 	isViewportAnchorSourceRenderer,
 	Markdown,
 	type MarkdownTheme,
@@ -25,7 +22,12 @@ import {
 	type ProviderSafetyStopHintSession,
 	resolveProviderSafetyStopHint,
 } from "../../session/provider-safety-stop-hint";
-import { resolveImageOptions } from "../../tools/render-utils";
+import {
+	createTerminalImage,
+	KittyImageConversionStore,
+	type KittyImageInput,
+	terminalImageGraphicsSuppressed,
+} from "./terminal-image";
 
 const THINKING_REPETITION_ELIDE_MIN_RUN = 24;
 const THINKING_REPETITION_VISIBLE_TOKENS = 3;
@@ -106,11 +108,8 @@ function getAssistantMarkdownTheme(): MarkdownTheme {
 		...base,
 		resolveSvgFigure: (source, context) => {
 			if (!settings.get("terminal.showImages")) return null;
-			const graphicsSuppressed =
-				isTerminalGraphicsFallbackActive() &&
-				!(TERMINAL.imageProtocol === ImageProtocol.Kitty && isCursorNeutralImagePermittedInFallback());
 			if (!TERMINAL.imageProtocol) return null; // Stable environment: cache the code fallback.
-			if (graphicsSuppressed) return undefined; // The suppression scope can end; retry on repaint.
+			if (terminalImageGraphicsSuppressed()) return undefined; // The suppression scope can end; retry on repaint.
 			const palette = theme.getSvgPalette();
 			const previous = context.previous instanceof SvgFigure ? context.previous : undefined;
 			const figure =
@@ -196,9 +195,9 @@ export class AssistantMessageComponent extends Container {
 	#lastMessage?: AssistantMessage;
 	#toolImagesByCallId = new Map<string, ImageContent[]>();
 	#usageInfo?: Usage;
-	#convertedKittyImages = new Map<string, ImageContent & { source: string }>();
-	#kittyConversionsInFlight = new Map<string, string>();
-	#toolImageGenerations = new Map<string, number>();
+	#kittyImageConversions: KittyImageConversionStore;
+	#toolImageComponentVersions = new Map<string, { data: string; mimeType: string; id: number }>();
+	#nextToolImageComponentId = 0;
 	#unsubscribeSettings?: () => void;
 
 	#responseHeader = new Text(theme.bold(theme.fg("statusLineModel", "gajae")), 1, 0);
@@ -233,6 +232,12 @@ export class AssistantMessageComponent extends Container {
 				if (!this.#disposed) onImageUpdate();
 			};
 		}
+		this.#kittyImageConversions = new KittyImageConversionStore(() => {
+			if (this.#disposed) return;
+			this.#convertedToolImagesRevision += 1;
+			if (this.#lastMessage) this.updateContent(this.#lastMessage, { streaming: this.#lastStreaming });
+			this.#requestRepaint?.();
+		});
 
 		this.#contentContainer = new Container();
 		this.addChild(this.#contentContainer);
@@ -417,72 +422,28 @@ export class AssistantMessageComponent extends Container {
 		) {
 			return;
 		}
-		for (const key of Array.from(this.#convertedKittyImages.keys())) {
-			if (key.startsWith(`${toolCallId}:`)) this.#convertedKittyImages.delete(key);
-		}
-		for (const key of Array.from(this.#kittyConversionsInFlight.keys())) {
-			if (key.startsWith(`${toolCallId}:`)) this.#kittyConversionsInFlight.delete(key);
-		}
-		this.#toolImageGenerations.set(toolCallId, (this.#toolImageGenerations.get(toolCallId) ?? 0) + 1);
-
 		this.#toolImagesRevision += 1;
 		if (validImages.length === 0) {
 			this.#toolImagesByCallId.delete(toolCallId);
 		} else {
 			this.#toolImagesByCallId.set(toolCallId, validImages);
-			this.#convertToolImagesForKitty(toolCallId, validImages);
 		}
+		this.#syncKittyToolImages();
 		if (this.#lastMessage) {
 			this.updateContent(this.#lastMessage, { streaming: this.#lastStreaming });
 		}
 	}
 
-	#toolImageSource(image: ImageContent): string {
-		return `${image.mimeType}\u0000${image.data}`;
-	}
-
-	#convertToolImagesForKitty(toolCallId: string, images: ImageContent[]): void {
-		if (TERMINAL.imageProtocol !== ImageProtocol.Kitty) return;
-		const generation = this.#toolImageGenerations.get(toolCallId) ?? 0;
-		for (const [index, image] of images.entries()) {
-			if (image.mimeType === "image/png") continue;
-			const key = `${toolCallId}:${index}`;
-			const source = this.#toolImageSource(image);
-			if (
-				this.#convertedKittyImages.get(key)?.source === source ||
-				this.#kittyConversionsInFlight.get(key) === source
-			)
-				continue;
-			this.#kittyConversionsInFlight.set(key, source);
-			new Bun.Image(Buffer.from(image.data, "base64"))
-				.png()
-				.toBase64()
-				.then(data => {
-					const currentImage = this.#toolImagesByCallId.get(toolCallId)?.[index];
-					if (
-						this.#disposed ||
-						this.#toolImageGenerations.get(toolCallId) !== generation ||
-						this.#kittyConversionsInFlight.get(key) !== source ||
-						!currentImage ||
-						this.#toolImageSource(currentImage) !== source
-					)
-						return;
-					this.#kittyConversionsInFlight.delete(key);
-					this.#convertedKittyImages.set(key, { type: "image", data, mimeType: "image/png", source });
-					this.#convertedToolImagesRevision += 1;
-					if (this.#lastMessage) this.updateContent(this.#lastMessage, { streaming: this.#lastStreaming });
-					this.#requestRepaint?.();
-				})
-				.catch(() => {
-					if (
-						this.#disposed ||
-						this.#toolImageGenerations.get(toolCallId) !== generation ||
-						this.#kittyConversionsInFlight.get(key) !== source
-					)
-						return;
-					this.#kittyConversionsInFlight.delete(key);
-				});
+	#syncKittyToolImages(): void {
+		const inputs: KittyImageInput[] = [];
+		for (const [toolCallId, images] of this.#toolImagesByCallId) {
+			for (let index = 0; index < images.length; index++) {
+				const image = images[index];
+				if (!image?.data || !image.mimeType) continue;
+				inputs.push({ key: `${toolCallId}:${index}`, data: image.data, mimeType: image.mimeType });
+			}
 		}
+		this.#kittyImageConversions.sync(inputs, TERMINAL.imageProtocol === ImageProtocol.Kitty);
 	}
 
 	setUsageInfo(usage: Usage): void {
@@ -578,23 +539,18 @@ export class AssistantMessageComponent extends Container {
 			{ key: "tool-images:spacer", component: this.#cachedChild("tool-images:spacer", () => new Spacer(1)) },
 		];
 		for (const { image, key } of imageEntries) {
-			const displayImage =
-				TERMINAL.imageProtocol === ImageProtocol.Kitty && image.mimeType !== "image/png"
-					? this.#convertedKittyImages.get(key)
-					: image;
+			let displayImage: { data: string; mimeType: string } | undefined = image;
+			if (TERMINAL.imageProtocol === ImageProtocol.Kitty && image.mimeType !== "image/png") {
+				displayImage =
+					this.#kittyImageConversions.resolve({ key, data: image.data, mimeType: image.mimeType }) ?? undefined;
+			}
 			if (TERMINAL.imageProtocol && displayImage) {
-				const imageKey = `tool-image:${key}:${displayImage.mimeType}:${displayImage.data}`;
+				const resolvedImage = displayImage;
+				const imageKey = this.#toolImageComponentKey(key, resolvedImage.data, resolvedImage.mimeType);
 				descriptors.push({
 					key: imageKey,
-					component: this.#cachedChild(
-						imageKey,
-						() =>
-							new Image(
-								displayImage.data,
-								displayImage.mimeType,
-								{ fallbackColor: (text: string) => theme.fg("toolOutput", text) },
-								{ ...resolveImageOptions(), refetch: () => displayImage.data },
-							),
+					component: this.#cachedChild(imageKey, () =>
+						createTerminalImage(resolvedImage.data, resolvedImage.mimeType, text => theme.fg("toolOutput", text)),
 					),
 				});
 				continue;
@@ -609,6 +565,16 @@ export class AssistantMessageComponent extends Container {
 			});
 		}
 		return descriptors;
+	}
+
+	#toolImageComponentKey(key: string, data: string, mimeType: string): string {
+		const current = this.#toolImageComponentVersions.get(key);
+		if (current && current.data === data && current.mimeType === mimeType) {
+			return `tool-image:${key}:${current.id}`;
+		}
+		const id = ++this.#nextToolImageComponentId;
+		this.#toolImageComponentVersions.set(key, { data, mimeType, id });
+		return `tool-image:${key}:${id}`;
 	}
 
 	#reconcileChildren(descriptors: AssistantChildDescriptor[]): void {
@@ -820,9 +786,9 @@ export class AssistantMessageComponent extends Container {
 		this.#disposed = true;
 		this.#unsubscribeSettings?.();
 		this.#unsubscribeSettings = undefined;
-		this.#toolImageGenerations.clear();
-		this.#kittyConversionsInFlight.clear();
-		this.#convertedKittyImages.clear();
+		this.#kittyImageConversions.dispose();
+		this.#toolImagesByCallId.clear();
+		this.#toolImageComponentVersions.clear();
 		super.dispose();
 	}
 }
