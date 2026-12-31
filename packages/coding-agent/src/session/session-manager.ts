@@ -31068,6 +31068,7 @@ export class SessionManager {
 			!snapshot.storage.existsSync(dir)
 				? fs.mkdtempSync(path.join(path.dirname(dir), `.${path.basename(dir)}.fork-staging-`))
 				: undefined;
+		let privateStagingOwnedRoot: native.NativeDirectoryTreeSnapshot | undefined;
 		const forkDestination = privateStagingDir ? explicitDestination(privateStagingDir) : destination;
 		let managedForkStore: ManagedSessionDescendantStore | undefined;
 		let managedForkTranscript: ManagedFileSnapshot | null = null;
@@ -31079,6 +31080,17 @@ export class SessionManager {
 		let forkTranscriptRecorder: ForkTranscriptPublicationRecorder | undefined;
 
 		try {
+			if (privateStagingDir) {
+				// Capture deletion authority before callbacks or staging writes can fail. The
+				// root must still be empty: a populated tree here was not created by this fork,
+				// and exact removal against an empty snapshot can never delete contents.
+				const capturedStaging = nativeSessionManager().snapshotDirectoryTree(privateStagingDir);
+				if (!capturedStaging.ok || !capturedStaging.snapshot)
+					throw new Error(capturedStaging.code ?? "fork_staging_snapshot_failed");
+				if (capturedStaging.snapshot.entries.some(entry => entry.relativePath !== ""))
+					throw new Error("fork_staging_identity_mismatch");
+				privateStagingOwnedRoot = capturedStaging.snapshot;
+			}
 			manager = new SessionManager(cwd, privateStagingDir ?? dir, true, owner, snapshot.storage, forkDestination);
 			manager.#sessionMemoryMode = sessionMemoryMode;
 			await resolveBlobRefsInEntries(forkEntries, manager.#blobStore);
@@ -31273,8 +31285,8 @@ export class SessionManager {
 			if (manager.#sessionFile) writeTerminalBreadcrumb(manager.cwd, manager.#sessionFile);
 			return { kind: "forked", manager };
 		} catch (error) {
+			const cleanupErrors: Error[] = [];
 			if (manager) {
-				const cleanupErrors: Error[] = [];
 				const stagingTreeCleanupOwnsTranscript =
 					privateStagingDir !== undefined && !privateStagingPublished && privateStagingSnapshot !== undefined;
 				// A failed directory durability barrier leaves published evidence for reconciliation.
@@ -31296,21 +31308,20 @@ export class SessionManager {
 				} catch (cleanupError) {
 					if (toError(cleanupError).message !== "cleanup_pending") cleanupErrors.push(toError(cleanupError));
 				}
-				if (!privateStagingPublished && privateStagingDir && privateStagingSnapshot) {
-					const removed = nativeSessionManager().exactRemoveDirectoryTree(
-						privateStagingDir,
-						privateStagingSnapshot,
-					);
-					if (!removed.ok && removed.code !== "not_found" && removed.code !== "cleanup_pending")
-						cleanupErrors.push(new Error(removed.code ?? "fork_staging_cleanup_failed"));
-				}
-				if (cleanupErrors.length > 0) {
-					throw new Error(`Failed to clean up fork destination: ${cleanupErrors[0]!.message}`, {
-						cause: toError(error),
-					});
-				}
-				if (authorityFailure) return authorityFailure;
 			}
+			if (!privateStagingPublished && privateStagingDir) {
+				const stagingSnapshot = privateStagingSnapshot ?? privateStagingOwnedRoot;
+				if (stagingSnapshot) {
+					const cleanupError = removeVerifiedForkStaging(privateStagingDir, stagingSnapshot);
+					if (cleanupError) cleanupErrors.push(new Error(cleanupError));
+				}
+			}
+			if (cleanupErrors.length > 0) {
+				throw new Error(`Failed to clean up fork destination: ${cleanupErrors[0]!.message}`, {
+					cause: toError(error),
+				});
+			}
+			if (authorityFailure) return authorityFailure;
 			throw error;
 		}
 	}
