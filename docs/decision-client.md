@@ -61,7 +61,7 @@ servers or in-process fetch stubs.
 | Backend | Endpoint | Request format | Question limit | Default model | Credential type | Live-tested |
 | --- | --- | --- | --- | --- | --- | --- |
 | OpenAI Decisions | `POST https://api.openai.com/v1/decisions` (or explicit `baseUrl` / captured `OPENAI_BASE_URL` routing) | OpenAI Decisions: `input`, array `questions` | 400 on `api.openai.com`; 64 default for custom OpenAI-compatible base URLs (caller may lower, or set an asserted 1–400 limit on custom endpoints) | `gpt-6-luna` | OpenAI API key: explicit `apiKey`, `AuthStorage` provider `openai`, or `OPENAI_API_KEY`; OAuth rejected | No |
-| OpenGateway | `POST https://apis.opengateway.ai/v1/decisions` (or captured `OPENGATEWAY_BASE_URL` / explicit `baseUrl`) | System One: `state`, object `questions`, `noul` | 64 by default; caller may lower via `maxQuestionsPerRequest` | `sionic-ai/decider-4b` (override with `model`) | OpenGateway API key: explicit `apiKey`, `AuthStorage` provider `opengateway`, or `OPENGATEWAY_API_KEY`; OAuth rejected | Only `@snowykr`'s prior PR #9118 OpenGateway run (3 question types, 64 questions, 65-question HTTP 400); that run used the old OpenAI-format path, so this System One backend is not live-tested |
+| OpenGateway | `POST https://apis.opengateway.ai/v1/decisions` (or captured `OPENGATEWAY_BASE_URL` / explicit `baseUrl`) | System One: `state`, object `questions`, `noul` | 64 by default; caller may lower via `maxQuestionsPerRequest` | `sionic-ai/decider-4b` (override with `model`) | OpenGateway API key: explicit `apiKey`, `AuthStorage` provider `opengateway`, or `OPENGATEWAY_API_KEY`; OAuth rejected | Yes — `@snowykr` live-tested this System One backend at `05e07504343a1045f7d6451354ceb4ab46469112` with `sionic-ai/decider-4b`: 3 question types; 64, 65, and 129 questions; object and array evidence; redaction |
 | TypeSafe System One | `POST https://api.typesafe.ai/v1/systemone` (or explicit `baseUrl`) | System One: `state`, object `questions`, `noul` | No documented question-count limit (64K/32K token context limits only); no batching unless `maxQuestionsPerRequest` is set | `jev-latest` | TypeSafe API key: explicit `apiKey` or `AuthStorage` provider `typesafe`; no provider environment mapping; OAuth rejected | No |
 
 ## Backends and mapping
@@ -158,8 +158,9 @@ types, probabilities (0–1) and score levels. Errors are typed and never includ
 response bodies or API keys.
 
 All repository tests use local fake HTTP servers or in-process fetch stubs only, with no
-live or paid API calls; except for the `@snowykr` OpenGateway run recorded above, live
-endpoint behaviour is unverified.
+live or paid API calls. The OpenGateway System One backend was live-tested by `@snowykr`
+at `05e07504343a1045f7d6451354ceb4ab46469112` as recorded above; the official OpenAI and
+TypeSafe endpoints were not tested live, and live transport failures were not exercised.
 
 ## Manual live check (opt-in)
 
