@@ -1605,9 +1605,7 @@ export function reapScrubbedProtocolRemnantsSync(
 			lockRoleName !== undefined &&
 			isPinnedLockStagingName(quarantineInertDestination);
 		const quarantineInertLockRole =
-			quarantineInertDestination !== undefined &&
-			lockRoleName !== undefined &&
-			lockRoleName(quarantineInertDestination);
+			quarantineInertDestination !== undefined && (lockRoleName?.(quarantineInertDestination) ?? false);
 		const singleLinkQuarantine =
 			!alias && (quarantineInertTerminal || quarantineInertPinned || quarantineInertLockRole);
 		if (!terminalRemnant && !pinnedStagingCandidate && !alias && !singleLinkQuarantine) continue;
@@ -1750,9 +1748,7 @@ export async function reapScrubbedProtocolRemnants(
 			lockRoleName !== undefined &&
 			isPinnedLockStagingName(quarantineInertDestination);
 		const quarantineInertLockRole =
-			quarantineInertDestination !== undefined &&
-			lockRoleName !== undefined &&
-			lockRoleName(quarantineInertDestination);
+			quarantineInertDestination !== undefined && (lockRoleName?.(quarantineInertDestination) ?? false);
 		const singleLinkQuarantine =
 			!alias && (quarantineInertTerminal || quarantineInertPinned || quarantineInertLockRole);
 		if (!terminalRemnant && !pinnedStagingCandidate && !alias && !singleLinkQuarantine) continue;
