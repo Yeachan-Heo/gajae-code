@@ -28370,6 +28370,7 @@ export class SessionManager {
 	async #tryForkFromCapturedBounded(
 		snapshot: CapturedSessionTranscriptSnapshot,
 		onPublicationStarted?: () => void,
+		beforePublish?: (sessionId: string) => Promise<void>,
 	): Promise<StrictSessionForkResult | undefined> {
 		if (
 			this.#effectiveSessionMemoryMode(snapshot.identity.size) !== "enabled" ||
@@ -28479,6 +28480,21 @@ export class SessionManager {
 		if (this.#ownershipClaims.claiming) await this.#ownershipClaims.claim(fresh.sessionId);
 		// The fork's transcript is published before this manager binds any id, so the check names it.
 		this.#ownershipClaims.checkWrite("fork successor", fresh.sessionId);
+		if (beforePublish) {
+			const beforeCallback = snapshot.revalidate();
+			if (beforeCallback.kind !== "valid") {
+				await this.close();
+				return beforeCallback;
+			}
+			await beforePublish(fresh.sessionId);
+			// Re-check the claim and source authority after the callback's asynchronous gap.
+			this.#ownershipClaims.checkWrite("fork successor", fresh.sessionId);
+			const afterCallback = snapshot.revalidate();
+			if (afterCallback.kind !== "valid") {
+				await this.close();
+				return afterCallback;
+			}
+		}
 		const staged = snapshot.storage.openStagedWriter(fresh.sessionFile, {
 			securityContext: this.destination.kind === "managed" ? this.destination.securityContext : undefined,
 		});
@@ -30861,6 +30877,7 @@ export class SessionManager {
 		sourceEntryId?: string | null,
 		ownership?: SessionOwnershipDecision,
 		onPublicationStarted?: () => void,
+		beforePublish?: (sessionId: string) => Promise<void>,
 	): Promise<StrictSessionForkResult> {
 		const owner = resolveSessionOwnership(ownership);
 		if (
@@ -30926,7 +30943,7 @@ export class SessionManager {
 			}
 			let bounded: StrictSessionForkResult | undefined;
 			try {
-				bounded = await boundedManager.#tryForkFromCapturedBounded(snapshot, onPublicationStarted);
+				bounded = await boundedManager.#tryForkFromCapturedBounded(snapshot, onPublicationStarted, beforePublish);
 			} catch (error) {
 				boundedManager.#clearBoundedManagedSource();
 				await boundedManager.close().catch(() => {});
@@ -31068,6 +31085,21 @@ export class SessionManager {
 			forkTranscriptRecorder = recorder;
 			if (manager.#ownershipClaims.claiming) await manager.#ownershipClaims.claim(fresh.sessionId);
 			manager.#ownershipClaims.checkWrite("fork successor");
+			if (beforePublish) {
+				const beforeCallback = snapshot.revalidate();
+				if (beforeCallback.kind !== "valid") {
+					authorityFailure = beforeCallback;
+					throw new Error("Captured fork source authority changed before destination publication.");
+				}
+				await beforePublish(fresh.sessionId);
+				// Re-check the claim and source authority after the callback's asynchronous gap.
+				manager.#ownershipClaims.checkWrite("fork successor");
+				const afterCallback = snapshot.revalidate();
+				if (afterCallback.kind !== "valid") {
+					authorityFailure = afterCallback;
+					throw new Error("Captured fork source authority changed before destination publication.");
+				}
+			}
 			// Publish each already-parsed entry through the staged writer without joining
 			// another whole-file string/Buffer. The parse/resident graph is still the
 			// compatibility path; retired cold history is never omitted.

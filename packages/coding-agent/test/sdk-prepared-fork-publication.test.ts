@@ -4,7 +4,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as natives from "@gajae-code/natives";
-import { forkEmbeddedSession } from "../src/sdk";
+import { forkEmbeddedSession, listEmbeddedProjectSessions } from "../src/sdk";
 import { ManagedSessionDescendantStore } from "../src/session/internal/managed-session-storage";
 import { SessionManager, SessionNearLimitRewriteError } from "../src/session/session-manager";
 import { probeSessionOwners } from "../src/session/session-ownership";
@@ -39,6 +39,42 @@ async function transcript() {
 	}
 	return { agentDir, cwd, file, sessionId };
 }
+
+test.each([true, false])("fork awaits durable ID recording before discovery (managed=%s)", async managed => {
+	const { agentDir, cwd, file } = await transcript();
+	const inventory = async () => {
+		const items = await listEmbeddedProjectSessions({ agentDir, cwd, directory: cwd });
+		return (managed ? items.managed : items.local).map(row => row.id);
+	};
+	const input = { file, cwd, ...(managed ? { agentDir, managed: true as const } : { directory: cwd }) };
+	const original = await inventory();
+	const recorded: string[] = [];
+	const fork = await forkEmbeddedSession({
+		...input,
+		beforePublish: async id => {
+			recorded.push(id);
+			await Bun.sleep(5);
+			expect(await inventory()).toEqual(original);
+		},
+	});
+	cleanups.push(() => fork.close());
+	expect(recorded).toEqual([fork.getSessionId()]);
+	expect(await inventory()).toContain(fork.getSessionId());
+	const published = await inventory();
+	let rejectedId = "";
+	await expect(
+		forkEmbeddedSession({
+			...input,
+			beforePublish: async id => {
+				rejectedId = id;
+				throw new Error("catalog write refused");
+			},
+		}),
+	).rejects.toThrow("before publication");
+	expect(rejectedId).not.toBe("");
+	expect(await inventory()).toEqual(published);
+	expect((await probe(rejectedId))?.state).toBe("free");
+});
 
 async function replaceWithSameBytes(target: string): Promise<string> {
 	const bytes = await Bun.file(target).text();
