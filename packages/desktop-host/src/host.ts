@@ -2793,42 +2793,33 @@ export class DesktopHost {
 			(current !== undefined && current !== deletion.transcriptFingerprint)
 		)
 			throw new Error("Transcript changed since deletion was requested");
-		// A missing private transcript still needs confirmation that recorded cleanup finished.
-		const needsDelete =
-			current !== undefined ||
-			deletion.transcriptFingerprint === undefined ||
-			!added ||
-			deletion.scope !== "managed";
 		let deletionError: unknown;
 		try {
 			// A request that began absent keeps its managed cleanup contract across retries,
 			// but only while the path remains absent.
 			if (current === undefined && deletion.transcriptFingerprint === undefined && deletion.scope !== "managed")
 				throw new Error("Cannot verify cleanup of a missing private transcript. Its catalog entry was retained.");
-			if (needsDelete) {
-				if (!expectedSessionId) {
-					// A legacy row saved before transcript identities were recorded cannot be
-					// verified against a replacement path. Keep the row and transcript, drop only intent.
-					this.#removePendingDeletion(deletion);
-					try {
-						await this.#save();
-					} catch (saveError) {
-						console.error(
-							`Desktop could not clear an unverifiable deletion intent: ${this.#diagnostic(saveError)}`,
-						);
-					}
-					throw new Error(MISSING_TRANSCRIPT_IDENTITY);
+			if (!expectedSessionId) {
+				// A legacy row saved before transcript identities were recorded cannot be
+				// verified against a replacement path. Keep the row and transcript, drop only intent.
+				this.#removePendingDeletion(deletion);
+				try {
+					await this.#save();
+				} catch (saveError) {
+					console.error(`Desktop could not clear an unverifiable deletion intent: ${this.#diagnostic(saveError)}`);
 				}
-				if (current === undefined) {
-					await this.#resumePendingCleanup(deletion, expectedSessionId);
-				} else {
-					await this.#deleteTranscript(
-						deletion.file,
-						deletion.scope,
-						expectedSessionId,
-						deletion.transcriptFingerprint,
-					);
-				}
+				throw new Error(MISSING_TRANSCRIPT_IDENTITY);
+			}
+			// Even on the first attempt, disappearance during the intent save does not prove cleanup.
+			if (current === undefined) {
+				await this.#resumePendingCleanup(deletion, expectedSessionId);
+			} else {
+				await this.#deleteTranscript(
+					deletion.file,
+					deletion.scope,
+					expectedSessionId,
+					deletion.transcriptFingerprint,
+				);
 			}
 		} catch (error) {
 			deletionError = error;

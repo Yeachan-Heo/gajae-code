@@ -2435,7 +2435,10 @@ test.each([
 	]);
 });
 
-test("losing the original during catalog persistence never dispatches a fresh transcript delete", async () => {
+test.each([
+	false,
+	true,
+])("losing the original during catalog persistence never dispatches a fresh transcript delete (spill: %s)", async spill => {
 	const h = await controlledFixture();
 	const sessionId = h.session.id;
 	await h.call("prompt", { sessionId, text: "app turn" });
@@ -2450,9 +2453,20 @@ test("losing the original during catalog persistence never dispatches a fresh tr
 		const saved = (await Bun.file(catalog).json()) as { pendingDeletes?: Array<{ id: string }> };
 		if (!saved.pendingDeletes?.some(item => item.id === sessionId)) return;
 		await fs.rename(file, `${file}.original`);
+		if (spill) await Bun.write(`${file}.spill.unknown`, "preserve");
 		removed = true;
 	});
 	using deletion = vi.spyOn(sdk, "deleteEmbeddedSession");
+	if (spill) {
+		await expect(h.call("session.delete", { sessionId })).rejects.toThrow("cleanup is pending");
+		await h.restart();
+		const saved = await readCatalog(h.dataDir);
+		expect(saved.sessions.map(row => row.id)).toContain(sessionId);
+		expect(saved.pendingDeletes?.map(item => item.id)).toContain(sessionId);
+		expect(await Bun.file(`${file}.spill.unknown`).text()).toBe("preserve");
+		expect(deletion).not.toHaveBeenCalled();
+		await fs.unlink(`${file}.spill.unknown`);
+	}
 	await h.call("session.delete", { sessionId });
 	expect(removed).toBe(true);
 	expect(deletion).not.toHaveBeenCalled();
