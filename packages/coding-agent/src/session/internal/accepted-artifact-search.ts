@@ -1,4 +1,5 @@
 import { isEmbeddedCompiledModule } from "@gajae-code/utils/env";
+import type { SecretEntry } from "../../secrets";
 import type { ArtifactAcceptanceTarget, HostedArtifactAcceptanceTarget } from "./artifact-acceptance";
 import { guardDiscoveryDelivery } from "./artifact-discovery";
 import { type ArtifactGroupIdentity, validateArtifactGroupIdentity } from "./artifact-group-record";
@@ -31,7 +32,7 @@ export interface AcceptedSearchRequest {
 	readonly transcriptId: string;
 	readonly transaction: ArtifactGroupIdentity;
 	readonly approvedIds: readonly number[];
-	readonly plainSecrets: readonly string[];
+	readonly secretEntries: readonly SecretEntry[];
 	readonly query: string;
 }
 
@@ -53,12 +54,49 @@ function snapshot<T>(input: readonly T[], limit: number): T[] {
 	return result;
 }
 
+function snapshotSecretEntries(plainSecrets: readonly string[], secretEntries: readonly SecretEntry[]): SecretEntry[] {
+	const plain = snapshot(plainSecrets, 256);
+	const extra = snapshot(secretEntries, 256);
+	if (plain.length + extra.length > 256) throw new Error("artifact_search_refused");
+	const result: SecretEntry[] = [];
+	let total = 0;
+	for (const content of plain) {
+		if (typeof content !== "string" || content.length > 16384 || !content.isWellFormed())
+			throw new Error("artifact_search_refused");
+		total += content.length;
+		if (total > 16384) throw new Error("artifact_search_refused");
+		result.push({ type: "plain", content });
+	}
+	for (const entry of extra) {
+		if (
+			entry === null ||
+			typeof entry !== "object" ||
+			(entry.type !== "plain" && entry.type !== "regex") ||
+			typeof entry.content !== "string" ||
+			entry.content.length > 16384 ||
+			!entry.content.isWellFormed() ||
+			(entry.flags !== undefined &&
+				(typeof entry.flags !== "string" || entry.flags.length > 16 || !entry.flags.isWellFormed()))
+		)
+			throw new Error("artifact_search_refused");
+		total += entry.content.length;
+		if (total > 16384) throw new Error("artifact_search_refused");
+		result.push(
+			entry.flags === undefined
+				? { type: entry.type, content: entry.content }
+				: { type: entry.type, content: entry.content, flags: entry.flags },
+		);
+	}
+	return result;
+}
+
 /** One disposable index per query. The owner excludes writers and GC for the
  * whole operation and rechecks its lease again at any later delivery boundary. */
 export async function searchAcceptedArtifacts(
 	scope: AcceptedArtifactSearchScope,
 	query: string,
 	signal: AbortSignal,
+	secretEntries: readonly SecretEntry[] = [],
 ): Promise<AcceptedSearchResult> {
 	signal.throwIfAborted();
 	if (active) throw new Error("artifact_search_busy");
@@ -92,16 +130,14 @@ export async function searchAcceptedArtifacts(
 		signal.throwIfAborted();
 	};
 	const approvedIds = snapshot(scope.approvedIds, 64);
-	const plainSecrets = snapshot(scope.plainSecrets, 256);
 	if (
 		process.platform !== "linux" ||
 		typeof query !== "string" ||
 		query.length > 512 ||
-		approvedIds.some(id => !Number.isSafeInteger(id) || id < 0 || Object.is(id, -0)) ||
-		plainSecrets.some(secret => typeof secret !== "string" || secret.length > 16384 || !secret.isWellFormed()) ||
-		plainSecrets.reduce((total, secret) => total + secret.length, 0) > 16384
+		approvedIds.some(id => !Number.isSafeInteger(id) || id < 0 || Object.is(id, -0))
 	)
 		throw new Error("artifact_search_refused");
+	const policy = snapshotSecretEntries(scope.plainSecrets, secretEntries);
 	if (
 		[sessionId, generation, attemptId, name, transcriptId, ...(owner ? [owner.name] : [])].some(
 			value => typeof value !== "string" || value.length > 1024,
@@ -126,7 +162,7 @@ export async function searchAcceptedArtifacts(
 		transcriptId,
 		transaction: validateArtifactGroupIdentity(scope.transaction),
 		approvedIds,
-		plainSecrets,
+		secretEntries: policy,
 		query,
 	};
 	check();

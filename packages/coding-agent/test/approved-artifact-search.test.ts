@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import type { SecretEntry } from "../src/secrets";
 import { ApprovedArtifactSearch } from "../src/session/internal/approved-artifact-search";
 import type { ArtifactCommittedReader, ArtifactCommittedRecord } from "../src/session/internal/artifact-search-index";
 
@@ -8,13 +9,17 @@ afterEach(() => {
 	while (scopes.length > 0) scopes.pop()?.close();
 });
 
+function plainSecrets(...secrets: string[]): SecretEntry[] {
+	return secrets.map(content => ({ type: "plain" as const, content }));
+}
+
 function createScope(
 	sessionId: string,
 	readApproved: ArtifactCommittedReader,
 	isCurrent: () => boolean = () => true,
-	plainSecrets: readonly string[] = [],
+	secretEntries: readonly SecretEntry[] = [],
 ): ApprovedArtifactSearch {
-	const scope = new ApprovedArtifactSearch({ sessionId, readApproved, isCurrent, plainSecrets });
+	const scope = new ApprovedArtifactSearch({ sessionId, readApproved, isCurrent, secretEntries });
 	scopes.push(scope);
 	return scope;
 }
@@ -146,7 +151,7 @@ describe("ApprovedArtifactSearch", () => {
 			"session-a",
 			(_sessionId, id) => store.get(id) ?? null,
 			() => true,
-			["hunter2", "secret", "secretword"],
+			plainSecrets("hunter2", "secret", "secretword"),
 		);
 		await admit(scope, "1");
 		for (const secret of ["hunter2", "secret", "secretword"]) {
@@ -158,10 +163,10 @@ describe("ApprovedArtifactSearch", () => {
 	});
 
 	it("snapshots policy and masks across the exact preview boundary before cutting", async () => {
-		const secrets = ["confidentialphrase"];
+		const secrets = plainSecrets("confidentialphrase");
 		const scope = createScope(
 			"session-a",
-			(_, id) => record(id, `${"a".repeat(501)} confidentialphrase after`),
+			(_, id) => record(id, `${`a`.repeat(501)} confidentialphrase after`),
 			() => true,
 			secrets,
 		);
@@ -169,6 +174,34 @@ describe("ApprovedArtifactSearch", () => {
 		await admit(scope, "7");
 		expect(scope.search("confidentialphrase").hits).toEqual([]);
 		expect(scope.search("artifact://7").hits[0]?.snippet).toBe(`${"a".repeat(501)} [REDACTED]`);
+	});
+
+	it("redacts configured regex and multiline secrets before indexing and slicing", async () => {
+		const entries: SecretEntry[] = [
+			{ type: "regex", content: "TOKEN-[0-9]{4}" },
+			{ type: "regex", content: "BEGIN-SECRET[\\s\\S]*?END-SECRET" },
+		];
+		const store = new Map([
+			["1", record("1", `${`x`.repeat(18)}TOKEN-5678${`x`.repeat(122)} needle boundary`)],
+			["2", record("2", "alpha BEGIN-SECRET\nTOKEN-9999 hidden-line\nEND-SECRET needle omega")],
+		]);
+		const scope = createScope(
+			"session-a",
+			(_, id) => store.get(id) ?? null,
+			() => true,
+			entries,
+		);
+		await admit(scope, "1", "2");
+		for (const secret of ["TOKEN-5678", "TOKEN-9999", "BEGIN-SECRET", "hidden-line", "END-SECRET"])
+			expect(scope.search(secret)).toEqual({ kind: "fulltext", hits: [] });
+		const hits = scope.search("needle").hits;
+		expect(hits.map(hit => hit.id).sort()).toEqual(["1", "2"]);
+		for (const hit of hits) {
+			expect(hit.snippet).toContain("needle");
+			expect(hit.snippet).not.toMatch(/TOKEN-|5678|9999|BEGIN-SECRET|END-SECRET|hidden-line/);
+		}
+		expect(hits.find(hit => hit.id === "2")?.snippet).toContain("[REDACTED]");
+		expect(scope.search("2").hits[0]?.snippet).not.toMatch(/BEGIN-SECRET|END-SECRET|hidden-line/);
 	});
 
 	it("withholds full-text hits from another generation or a null record", async () => {

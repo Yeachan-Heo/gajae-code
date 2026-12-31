@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { CURRENT_SESSION_VERSION } from "../src/sdk/session-readonly/format";
+import type { SecretEntry } from "../src/secrets";
 import {
 	type AcceptedArtifactSearchScope,
 	searchAcceptedArtifacts,
@@ -226,6 +227,27 @@ describe.skipIf(process.platform !== "linux")("accepted artifact search", () => 
 			expect(await searchAcceptedArtifacts(current, `artifact://${transaction.start}`, signal())).toEqual({
 				kind: "exact",
 				hits: [{ id: String(transaction.start), snippet: "alpha [REDACTED] omega" }],
+			});
+		},
+		20_000,
+	);
+
+	it.serial(
+		"masks configured regex entries before indexing and excerpt selection",
+		async () => {
+			const { target, transaction, expected } = await setup([
+				{ tool: "bash", bytes: Buffer.from("alpha TOKEN-1234 needle omega") },
+			]);
+			await recordPrivateArtifactAcceptance(target, transaction, expected);
+			const current = scope(target, transaction, [transaction.start]);
+			const entries: SecretEntry[] = [{ type: "regex", content: "TOKEN-[0-9]{4}" }];
+			expect(await searchAcceptedArtifacts(current, "TOKEN-1234", signal(), entries)).toEqual({
+				kind: "fulltext",
+				hits: [],
+			});
+			expect(await searchAcceptedArtifacts(current, "alpha", signal(), entries)).toEqual({
+				kind: "fulltext",
+				hits: [{ id: String(transaction.start), snippet: "alpha [REDACTED] needle omega" }],
 			});
 		},
 		20_000,

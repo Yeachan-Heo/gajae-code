@@ -24,6 +24,7 @@ import {
 	type TruncationResult,
 	truncateHead,
 } from "../session/streaming-output";
+import { loadOutboundSecretSnapshot } from "../spotlight/config";
 import { Ellipsis, renderStatusLine, renderTreeList, truncateToWidth } from "../tui";
 import type { ToolSession } from ".";
 import {
@@ -418,18 +419,20 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 			if (grant) {
 				// This is a search selector, never an artifact URL or filesystem path.
 				try {
+					const secretSnapshot = await loadOutboundSecretSnapshot(this.session.settings);
+					throwIfSearchCancelled();
 					const result = await searchAcceptedArtifacts(
 						grant.scope,
 						pattern,
 						AbortSignal.any([combinedSignal, grant.signal]),
+						secretSnapshot?.entries ?? [],
 					);
 					const lines = result.hits.map(({ id, snippet }) => {
 						const line = sanitizeDisplayLine(snippet.replace(/[\t\u2028\u2029]+/gu, " "));
-						// Removing terminal formatting can join previously separated text.
-						const withheld = grant.scope.plainSecrets.some(secret => secret && line.includes(secret));
-						return `ID ${id}: ${withheld ? "[REDACTED]" : line}`;
+						return `ID ${id}: ${line}`;
 					});
 					const text = lines.join("\n") || "No approved artifact matches";
+					// Both the model-facing and display text come from this redacted text.
 					const output = toolResult<SearchToolDetails>({ displayContent: text })
 						.text(wrapUntrustedContent(text))
 						.done();

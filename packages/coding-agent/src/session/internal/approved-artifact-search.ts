@@ -1,3 +1,4 @@
+import { createLinePreservingSecretRedactor, type SecretEntry } from "../../secrets";
 import { truncateHeadBytes, truncateTailBytes } from "../streaming-output";
 import {
 	ARTIFACT_SEARCH_MAX_BODY_BYTES,
@@ -6,7 +7,6 @@ import {
 	ArtifactSearchIndex,
 	type ArtifactSearchOptions,
 } from "./artifact-search-index";
-import { maskExcerptSecrets } from "./mask-excerpt-secrets";
 
 interface ApprovedArtifactSearchOptions {
 	readonly sessionId: string;
@@ -14,7 +14,7 @@ interface ApprovedArtifactSearchOptions {
 	readonly readApproved: ArtifactCommittedReader;
 	/** Monotonic lease for this session, approval set and masking policy. */
 	readonly isCurrent: () => boolean;
-	readonly plainSecrets: readonly string[];
+	readonly secretEntries: readonly SecretEntry[];
 }
 
 interface ApprovedArtifactHit {
@@ -44,7 +44,7 @@ export class ApprovedArtifactSearch {
 	readonly #index: ArtifactSearchIndex;
 	readonly #isCurrent: () => boolean;
 	readonly #readApproved: ArtifactCommittedReader;
-	#secrets: readonly string[];
+	readonly #redact: (text: string) => string;
 	#collect?: (id: string, body: string) => void;
 	#checking = false;
 	#closed = false;
@@ -52,15 +52,34 @@ export class ApprovedArtifactSearch {
 	constructor(options: ApprovedArtifactSearchOptions) {
 		this.#isCurrent = options.isCurrent;
 		this.#readApproved = options.readApproved;
-		const policy = options.plainSecrets;
-		if (!Array.isArray(policy)) throw new Error("artifact_search_invalid_source");
-		this.#secrets = [...policy];
-		if (
-			typeof this.#isCurrent !== "function" ||
-			typeof this.#readApproved !== "function" ||
-			this.#secrets.some(secret => typeof secret !== "string" || !secret.isWellFormed())
-		)
+		const policy = options.secretEntries;
+		if (!Array.isArray(policy) || policy.length > 256) throw new Error("artifact_search_invalid_source");
+		const entries: SecretEntry[] = [];
+		let total = 0;
+		for (const entry of policy) {
+			if (
+				entry === null ||
+				typeof entry !== "object" ||
+				(entry.type !== "plain" && entry.type !== "regex") ||
+				typeof entry.content !== "string" ||
+				entry.content.length > 16384 ||
+				!entry.content.isWellFormed() ||
+				(entry.flags !== undefined &&
+					(typeof entry.flags !== "string" || entry.flags.length > 16 || !entry.flags.isWellFormed()))
+			)
+				throw new Error("artifact_search_invalid_source");
+			total += entry.content.length;
+			if (total > 16384) throw new Error("artifact_search_invalid_source");
+			entries.push(
+				entry.flags === undefined
+					? { type: entry.type, content: entry.content }
+					: { type: entry.type, content: entry.content, flags: entry.flags },
+			);
+		}
+		if (typeof this.#isCurrent !== "function" || typeof this.#readApproved !== "function")
 			throw new Error("artifact_search_invalid_source");
+		const redactor = createLinePreservingSecretRedactor(entries);
+		this.#redact = (text: string) => redactor.redact(text);
 		this.#index = new ArtifactSearchIndex({
 			sessionId: options.sessionId,
 			readCommitted: (sessionId, id) => this.#snapshot(sessionId, id),
@@ -104,7 +123,7 @@ export class ApprovedArtifactSearch {
 			return null;
 		// Mask before both tokenization and slicing. A query hit alone could
 		// otherwise disclose a secret even if the displayed text were clean.
-		const masked = maskExcerptSecrets(body, this.#secrets);
+		const masked = this.#redact(body);
 		if (Buffer.byteLength(masked) > ARTIFACT_SEARCH_MAX_BODY_BYTES) return null;
 		this.#collect?.(id, masked);
 		return { id, generation, digest, body: masked };
@@ -113,6 +132,12 @@ export class ApprovedArtifactSearch {
 	enqueue(id: string): boolean {
 		this.#assertCurrent();
 		return this.#index.enqueue(id);
+	}
+
+	/** Reapply the same policy to a sanitized excerpt before delivery. */
+	redact(text: string): string {
+		this.#assertCurrent();
+		return this.#redact(text);
 	}
 
 	drain(): Promise<void> {
@@ -165,7 +190,6 @@ export class ApprovedArtifactSearch {
 	close(): void {
 		if (this.#closed) return;
 		this.#closed = true;
-		this.#secrets = [];
 		this.#index.close();
 	}
 }
