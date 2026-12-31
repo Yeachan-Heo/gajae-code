@@ -5,6 +5,7 @@ import { findOperatorMessage } from "../../session/operator-error-message";
 import type { ParentCapabilityAnswer, ParentCapabilityChallenge } from "../broker/parent-capability";
 import {
 	INHERITED_CONTEXT_INSTALL_V2,
+	INHERITED_PROJECT_PLUGIN_POLICY,
 	type InheritedContextGate,
 	SCOPED_SEED_ABORT_OPERATION,
 } from "../inherited-context";
@@ -944,8 +945,13 @@ export class SessionSdkHost {
 					} catch {
 						// Verification failures never expose callback or credential payloads.
 					}
+					// Never strip a parent restriction to fit a legacy broker's strict context schema.
+					const unsupported =
+						result.context?.disableProjectPlugins && !capabilities?.has(INHERITED_PROJECT_PLUGIN_POLICY);
+					if (unsupported) result = { ok: false, nonce: "", epoch: "" };
 					await this.#sendBestEffort(connectionId, {
 						type: "parent_capability_verify_result",
+						...(unsupported ? { error: "unsupported_project_plugin_policy" } : {}),
 						id: typeof frame.id === "string" ? frame.id : "",
 						ok: result.ok,
 						nonce: result.nonce,

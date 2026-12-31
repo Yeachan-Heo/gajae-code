@@ -150,6 +150,7 @@ import { ExtensionRuntime } from "../extensibility/extensions/loader";
 import { type ConstrainedPluginHook, loadConstrainedPluginHooks } from "../extensibility/gjc-plugins/constrained-hooks";
 import { resolveCurrentPhaseForParent } from "../extensibility/gjc-plugins/injection";
 import { currentActivationFingerprint } from "../extensibility/gjc-plugins/lifecycle";
+import { projectPluginsDisabled } from "../extensibility/gjc-plugins/registry";
 import {
 	buildPluginMcpConfigs,
 	type GjcPluginMcpServerProvenance,
@@ -1902,6 +1903,7 @@ async function createRegisteredSession(
 	const { mcpManager: suppliedMcpManager, inheritedMcpManager: parentMcpManager } = options;
 	const requireProjectMcpOptIn =
 		options.requireProjectMcpOptIn === true || options.inheritedContext?.requireProjectMcpOptIn === true;
+	const disableProjectPlugins = projectPluginsDisabled() || options.inheritedContext?.disableProjectPlugins === true;
 	// The later parent challenge must report the policy used at discovery, not mutable caller options.
 	const enableMcpAutoload =
 		options.enableMcpAutoload !== false && options.inheritedContext?.enableMcpAutoload !== false;
@@ -2464,6 +2466,7 @@ async function createRegisteredSession(
 		// Project plugins run with the language server's authority, outside the shell sandbox.
 		const enableLsp = !sessionManager.isFilesystemConfined() && (options.enableLsp ?? true);
 		const includeProjectPlugins = !sessionManager.isFilesystemConfined();
+		const includeProjectPluginScope = includeProjectPlugins && !disableProjectPlugins;
 		// A confined session loads no GJC plugin bundle at all (tools, hooks, system
 		// appendices, MCP servers), project or user scope: the user's own install is
 		// an operator grant that still runs outside the sandbox with the operator's
@@ -3875,10 +3878,12 @@ async function createRegisteredSession(
 			const nextCustomTools: CustomTool[] = [];
 			if (loadInstalledPlugins) {
 				try {
-					const declarations = await getGjcPluginToolDeclarations(to, { includeProject: includeProjectPlugins });
+					const declarations = await getGjcPluginToolDeclarations(to, {
+						includeProject: includeProjectPluginScope,
+					});
 					const pluginToolResult = await loadAlwaysOnPluginTools({
 						cwd: to,
-						includeProject: includeProjectPlugins,
+						includeProject: includeProjectPluginScope,
 						// A captured name is free only while the outgoing cwd still owns its registry entry:
 						// its MCP tool or the exact plugin object. Any other owner keeps the name reserved.
 						reservedToolNames: session.getAllToolNames().filter(name => {
@@ -3929,7 +3934,7 @@ async function createRegisteredSession(
 					const { configs: pluginConfigs } = loadInstalledPlugins
 						? await buildPluginMcpConfigs({
 								cwd: to,
-								includeProject: includeProjectPlugins,
+								includeProject: includeProjectPluginScope,
 								excludeProjectScope: !projectMcp.enableProjectConfig || projectMcp.excludeProjectScope,
 							})
 						: { configs: {} };
@@ -4802,7 +4807,7 @@ async function createRegisteredSession(
 		// tool activation so an entry cannot be live on both paths.
 		const gjcToolDeclarations = trustedPromptOnly
 			? undefined
-			: await getGjcPluginToolDeclarations(cwd, { includeProject: includeProjectPlugins });
+			: await getGjcPluginToolDeclarations(cwd, { includeProject: includeProjectPluginScope });
 
 		const gjcSubskillToolContext = options.gjcSubskillToolContext;
 		if (gjcSubskillToolContext?.parent.trim() && gjcSubskillToolContext.phase.trim()) {
@@ -4812,7 +4817,7 @@ async function createRegisteredSession(
 				parent: gjcSubskillToolContext.parent,
 				phase: gjcSubskillToolContext.phase,
 				reservedToolNames: getReservedSubskillToolNames(),
-				includeProject: includeProjectPlugins,
+				includeProject: includeProjectPluginScope,
 			});
 			if (pluginTools.length > 0) {
 				customTools.push(...pluginTools);
@@ -4830,7 +4835,7 @@ async function createRegisteredSession(
 					parent: skill.name,
 					phase,
 					reservedToolNames: getReservedSubskillToolNames(),
-					includeProject: includeProjectPlugins,
+					includeProject: includeProjectPluginScope,
 				});
 				if (pluginTools.length > 0) {
 					customTools.push(...pluginTools);
@@ -4847,7 +4852,7 @@ async function createRegisteredSession(
 		if (!trustedPromptOnly) {
 			try {
 				gjcActivationGeneration = gjcActivationGenerationFor(
-					await currentActivationFingerprint({ cwd, includeProject: includeProjectPlugins }),
+					await currentActivationFingerprint({ cwd, includeProject: includeProjectPluginScope }),
 				);
 			} catch (error) {
 				// Without a readable activation generation no snapshot can be proven
@@ -4868,7 +4873,7 @@ async function createRegisteredSession(
 					cwd,
 					reservedToolNames: [...getReservedSubskillToolNames(), ...customTools.map(tool => tool.name)],
 					declarations: gjcToolDeclarations,
-					includeProject: includeProjectPlugins,
+					includeProject: includeProjectPluginScope,
 				});
 				if (pluginToolResult.tools.length > 0) {
 					customTools.push(...pluginToolResult.tools);
@@ -5119,7 +5124,7 @@ async function createRegisteredSession(
 				const pluginResult = loadInstalledPlugins
 					? await buildPluginMcpConfigs({
 							cwd,
-							includeProject: includeProjectPlugins,
+							includeProject: includeProjectPluginScope,
 							excludeProjectScope: !projectMcp.enableProjectConfig || projectMcp.excludeProjectScope,
 						})
 					: { configs: {}, quarantine: [], serverProvenance: new Map() };
@@ -5339,7 +5344,7 @@ async function createRegisteredSession(
 				} = loadInstalledPlugins
 					? await buildPluginMcpConfigs({
 							cwd,
-							includeProject: includeProjectPlugins,
+							includeProject: includeProjectPluginScope,
 							excludeProjectScope: !projectMcp.enableProjectConfig || projectMcp.excludeProjectScope,
 						})
 					: { configs: {}, quarantine: [], serverProvenance: new Map() };
@@ -5558,7 +5563,7 @@ async function createRegisteredSession(
 				const pluginHookResult = await loadConstrainedPluginHooks({
 					cwd,
 					activationGeneration: gjcActivationGeneration,
-					includeProject: includeProjectPlugins,
+					includeProject: includeProjectPluginScope,
 				});
 				if (pluginHookResult.hooks.length > 0) {
 					inlineExtensions.push(createPluginHooksExtension(pluginHookResult.hooks));
@@ -5763,6 +5768,9 @@ async function createRegisteredSession(
 						...(credentialRowId === undefined ? {} : { credentialRowId }),
 						enableMcpAutoload,
 						...(requireProjectMcpOptIn ? { requireProjectMcpOptIn: true as const } : {}),
+						...(disableProjectPlugins || projectPluginsDisabled()
+							? { disableProjectPlugins: true as const }
+							: {}),
 						modelId: `${currentModel.provider}/${currentModel.id}`,
 						tools: activeToolNames,
 						mcpTools: Object.fromEntries(mcpToolEntries),
@@ -6136,7 +6144,7 @@ async function createRegisteredSession(
 							cwd,
 							eventBus,
 							settings.get("disabledExtensions"),
-							{ agentDir, profileAuthority, settings, includeProject: includeProjectPlugins },
+							{ agentDir, profileAuthority, settings, includeProject: includeProjectPluginScope },
 						);
 			} catch (error) {
 				logger.warn(
@@ -7038,7 +7046,7 @@ async function createRegisteredSession(
 				try {
 					pluginSystemAppendices = await renderAlwaysOnSystemAppendices({
 						cwd: getLiveCwd(),
-						includeProject: includeProjectPlugins,
+						includeProject: includeProjectPluginScope,
 					});
 				} catch (error) {
 					gjcProducersComplete = false;
