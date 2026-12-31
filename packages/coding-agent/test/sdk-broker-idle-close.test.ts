@@ -2,6 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Broker } from "../src/sdk/broker/broker";
+import { endpointIncarnation } from "../src/sdk/broker/endpoint-authority";
 import { getBrokerIdentityKey } from "../src/sdk/broker/identity";
 import { setLifecycleCommandResolverForTest } from "../src/sdk/broker/lifecycle";
 import { processIncarnation } from "../src/sdk/broker/process-incarnation";
@@ -432,6 +433,47 @@ test("an idle-fenced close whose dispatch itself failed in transport is not mark
 		await host.cleanup();
 	}
 }, 30_000);
+
+test("an authority-targeted close completes when a graceful host retires behind a handover fence and exits slowly", async () => {
+	const host = await fixture();
+	const fenceIncarnation = processIncarnation(process.pid);
+	const fence = {
+		sessionId: host.sessionId,
+		locator: { cwd: host.root, worktreeRoot: null, stateRoot: host.agentDir },
+		endpointGeneration: 0,
+		pid: process.pid,
+		...(fenceIncarnation === undefined ? {} : { processIncarnation: fenceIncarnation }),
+	};
+	try {
+		await host.idle();
+		await host.state("slow-close");
+		await host.broker.index.refresh();
+		const row = host.broker.index.listSessions().sessions.find(session => session.sessionId === host.sessionId);
+		if (!row) throw new Error("Missing indexed row");
+		const incarnation = endpointIncarnation(row, host.sessionId);
+		if (!incarnation) throw new Error("Missing endpoint incarnation");
+		// Continue here fences the gap with a generation-0 row before closing the host.
+		await host.broker.index.append({ type: "host_registered", ...fence });
+		// The handover close names the endpoint authority it observed before the host retired.
+		const closed = await host.broker.handleRequest(
+			"session.close",
+			{
+				sessionId: host.sessionId,
+				ifIdle: true,
+				endpointGeneration: row.endpointGeneration,
+				endpointIncarnation: incarnation,
+			},
+			"slow-exit",
+		);
+		expect(closed).toMatchObject({
+			ok: true,
+			result: { sessionId: host.sessionId, note: expect.stringContaining("sent SIGTERM") },
+		});
+	} finally {
+		await host.broker.index.append({ type: "host_unregistered", ...fence }).catch(() => undefined);
+		await host.cleanup();
+	}
+}, 20_000);
 
 test("endpoint_stale stays terminal for its key while a new key can close the idle host", async () => {
 	const host = await fixture();

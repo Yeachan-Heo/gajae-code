@@ -8507,9 +8507,39 @@ async function revalidateCloseGeneration(
 		expected.endpointMtimeMs = current.endpointMtimeMs;
 		return undefined;
 	}
-	return authority && current && sameCloseGeneration(expected, current) && sameCloseAuthority(authority, current, id)
-		? undefined
-		: fail("endpoint_stale", "session endpoint is stale");
+	const sameLiveGeneration =
+		authority !== undefined &&
+		current !== undefined &&
+		sameCloseGeneration(expected, current) &&
+		sameCloseAuthority(authority, current, id);
+	if (sameLiveGeneration) return undefined;
+	// Once a host unregisters, the public authority may switch to a generation-0
+	// handover fence row while that same host finishes disposing. That is the
+	// target generation retiring, not a successor: escalation after the bounded
+	// graceful wait must still be able to signal the identified process.
+	const identities = broker.index.listSessionIdentities(undefined, new Set([id]));
+	const hasLiveSuccessor = identities.some(
+		candidate =>
+			candidate.live &&
+			candidate.endpointGeneration > 0 &&
+			!(candidate.endpointGeneration === expected.endpointGeneration && candidate.pid === expected.pid),
+	);
+	if (!hasLiveSuccessor) {
+		const retired = identities.some(candidate => {
+			if (!candidate.terminal || candidate.terminalUncertain) return false;
+			if (authority) {
+				return (
+					sameCloseEndpointIdentity(expected, candidate) &&
+					(expected.processIncarnation === undefined ||
+						candidate.processIncarnation === expected.processIncarnation) &&
+					sameCloseAuthority(authority, candidate, id)
+				);
+			}
+			return sameCloseEndpointIdentity(expected, candidate) || sameCloseStoredProcessIdentity(expected, candidate);
+		});
+		if (retired) return undefined;
+	}
+	return fail("endpoint_stale", "session endpoint is stale");
 }
 
 function isTransportFailure(error: unknown): error is SdkClientError {
