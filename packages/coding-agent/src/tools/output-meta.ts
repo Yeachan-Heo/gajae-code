@@ -1483,6 +1483,8 @@ interface OutputRedaction {
 	plainSecrets: readonly string[] | undefined;
 	/** Masks every configured secret type (plain and regex) while preserving line mapping. */
 	artifactMasker: ((text: string) => string) | undefined;
+	/** Whether any configured secret regex can span line or window boundaries. */
+	hasRegex: boolean;
 	/** Stable tool-start secrets for the Spotlight scorer and call context. */
 	spotlightSecretSnapshot: OutboundSecretSnapshot | undefined;
 }
@@ -1499,17 +1501,23 @@ async function outputRedactionFor(settings: Settings): Promise<OutputRedaction> 
 		plain.push(entry.content);
 	}
 	let artifactMasker: ((text: string) => string) | undefined;
+	let hasRegex = false;
 	if (!loaded.failed && entries.length > 0) {
 		try {
 			const redactor = createLinePreservingSecretRedactor(entries);
-			if (redactor.hasSecrets()) artifactMasker = (text: string) => redactor.redact(text);
+			if (redactor.hasSecrets()) {
+				artifactMasker = (text: string) => redactor.redact(text);
+				hasRegex = redactor.hasRegex();
+			}
 		} catch {
 			artifactMasker = undefined;
+			hasRegex = false;
 		}
 	}
 	return {
 		plainSecrets: plain.length > 0 ? plain : undefined,
 		artifactMasker,
+		hasRegex,
 		spotlightSecretSnapshot: loaded.failed ? undefined : { entries: [...entries] },
 	};
 }
@@ -1691,18 +1699,20 @@ async function wrappedExecute(
 		const settings = context?.settings;
 		let plainSecrets: readonly string[] | undefined;
 		let artifactMasker: ((text: string) => string) | undefined;
+		let hasRegex = false;
 		let spotlightSecretSnapshot: OutboundSecretSnapshot | undefined;
 		if (settings?.get("secrets.enabled") === true) {
 			const outputRedaction = await outputRedactionFor(settings);
 			plainSecrets = outputRedaction.plainSecrets;
 			artifactMasker = outputRedaction.artifactMasker;
+			hasRegex = outputRedaction.hasRegex;
 			spotlightSecretSnapshot = outputRedaction.spotlightSecretSnapshot;
 			throwIfAborted(signal);
 		}
 		const run = () => originalExecute.call(this, toolCallId, params, signal, onUpdate, context);
 		let result =
 			plainSecrets || artifactMasker
-				? await runWithOutputRedaction(plainSecrets ?? [], run, artifactMasker)
+				? await runWithOutputRedaction(plainSecrets ?? [], run, artifactMasker, hasRegex)
 				: await run();
 
 		const spotlightConfig = settings ? resolveSpotlightConfig(settings) : undefined;

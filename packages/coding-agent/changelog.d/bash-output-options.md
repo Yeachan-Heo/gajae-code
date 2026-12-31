@@ -1,6 +1,6 @@
 ### Added
 
-- Added a per-call `output` option to the `bash` tool: `match` keeps lines matching a regex, `lines` keeps the last N lines, and `kib` sets the inline budget up to 10 KiB. Omitted output is still saved as an artifact when storage is available.
+- Added a per-call `output` option to the `bash` tool: `match` keeps lines matching a regex, `lines` keeps the last N lines, and `kib` sets the inline budget up to 10 KiB. A malformed `match` regex is resolved before the command runs and matched literally. Omitted output is still saved as an artifact when storage is available.
 
 ### Changed
 

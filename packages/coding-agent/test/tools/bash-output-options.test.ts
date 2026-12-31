@@ -151,6 +151,57 @@ describe("OutputSink view", () => {
 		expect(output).toBe("[output filter: 0 matching lines in the last 10.0MB of output]");
 	});
 
+	it("fails closed when a multiline regex secret straddles the search window boundary", async () => {
+		const secret = "key-first\nkey-second";
+		// The rolling 10 MiB window starts inside the secret's first line.
+		const prefix = "x".repeat(95);
+		const trailing = "y".repeat(DEFAULT_ARTIFACT_MAX_BYTES - 15);
+		const output = await runWithOutputRedaction(
+			[],
+			async () => {
+				const sink = new OutputSink({ view: { match: "key", maxBytes: 1024 } });
+				sink.push(`${prefix}${secret}${trailing}`);
+				const summary = await sink.dump();
+				expect(summary.truncated).toBe(true);
+				return summary.output;
+			},
+			text => text.replace(/key-first\nkey-second/g, "mask-first\nmask-second"),
+			true,
+		);
+		expect(output).not.toContain("key-second");
+		expect(output).toContain("output filter withheld");
+	});
+
+	it("redacts before a lines-only view selects the last line of a multiline plain secret", async () => {
+		const secret = "first-private-line\nsecond-private-line";
+		const output = await runWithOutputRedaction(
+			[secret],
+			async () => {
+				const sink = new OutputSink({ view: { lines: 1, maxBytes: 1024 } });
+				sink.push(secret);
+				return (await sink.dump()).output;
+			},
+			text => text.replaceAll(secret, "mask-first\nmask-second"),
+		);
+		expect(output).toBe("mask-second");
+	});
+
+	it("redacts before a byte-budget view can drop a multiline secret prefix", async () => {
+		const secret = `first-private-line\n${"S".repeat(600)}tail-marker`;
+		const output = await runWithOutputRedaction(
+			[secret],
+			async () => {
+				const sink = new OutputSink({ view: { maxBytes: 128 } });
+				sink.push(`prefix\n${secret}`);
+				return (await sink.dump()).output;
+			},
+			text => text.replaceAll(secret, "mask-first\nmask-second"),
+		);
+		expect(output).not.toContain("tail-marker");
+		expect(output).not.toContain("S".repeat(32));
+		expect(output).toContain("mask-second");
+	});
+
 	it("never filters harness diagnostics", async () => {
 		const sink = new OutputSink({ view: { match: "keep", maxBytes: 1024 } });
 		sink.push("keep\ndrop\n");
@@ -214,6 +265,12 @@ describe("bash output option", () => {
 		for (const output of [{ kib: 11 }, { kib: 0 }, { lines: 0 }, { lines: 1.5 }, { match: "" }]) {
 			expect(() => validate(output)).toThrow();
 		}
+	});
+
+	it("matches a malformed match regex literally after validating before the command", async () => {
+		const text = await run(createTool(), { command: "printf 'a[b\nc\n'", output: { match: "[" } });
+		expect(text).toContain("a[b\n[output filter: 1 matching line]");
+		expect(text).not.toContain("\nc\n");
 	});
 
 	it("keeps the configured default without the option", async () => {

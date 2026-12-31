@@ -651,16 +651,23 @@ const bashOutputSchema = z
 
 export type BashOutputOptions = z.infer<typeof bashOutputSchema>;
 
+function escapeRegexLiteral(pattern: string): string {
+	return pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 function resolveOutputView(output: BashOutputOptions | undefined): OutputView | undefined {
 	if (!output || (output.match === undefined && output.lines === undefined && output.kib === undefined))
 		return undefined;
-	if (output.match !== undefined) {
-		// Fail before the command runs: its side effects cannot be repeated to fix a pattern.
-		const { error } = search("probe\n", { pattern: output.match, maxCount: 1 });
-		if (error) throw new ToolError(`Invalid output.match regex: ${error}`);
+	let match = output.match;
+	if (match !== undefined) {
+		// Resolve before the command runs so a malformed pattern is never rejected after
+		// side effects. The native search already falls back to a literal matcher; escape
+		// explicitly if it ever reports an error so the documented fallback stays stable.
+		const { error } = search("probe\n", { pattern: match, maxCount: 1 });
+		if (error) match = escapeRegexLiteral(match);
 	}
 	return {
-		match: output.match,
+		match,
 		lines: output.lines,
 		maxBytes: Math.floor((output.kib ?? BASH_OUTPUT_MAX_KIB) * 1024),
 	};

@@ -87,22 +87,34 @@ const CHUNK_FLUSH_CHARS = 64 * 1024;
 interface OutputRedactionScope {
 	plainSecrets: readonly string[];
 	redact?: (text: string) => string;
+	/** Whether pattern-based redaction can match across lines or an evicted window boundary. */
+	hasRegex: boolean;
 }
 
 const outputRedactionScope = new AsyncLocalStorage<OutputRedactionScope>();
 
-/** Run `fn` while column caps can see these plain secrets and tool formatters can redact raw text. */
+/**
+ * Run `fn` while column caps can see these plain secrets and tool formatters can redact raw text.
+ * A custom `redact` function is treated as pattern-capable unless the caller states otherwise, so
+ * bounded view windows fail closed rather than returning a possible secret continuation.
+ */
 export function runWithOutputRedaction<T>(
 	plainSecrets: readonly string[],
 	fn: () => T,
 	redact?: (text: string) => string,
+	hasRegex = redact !== undefined,
 ): T {
-	return outputRedactionScope.run({ plainSecrets, redact }, fn);
+	return outputRedactionScope.run({ plainSecrets, redact, hasRegex: redact !== undefined && hasRegex }, fn);
 }
 
 /** Get the active redactor from AsyncLocalStorage, if any is set. */
 export function activeOutputRedactor(): ((text: string) => string) | undefined {
 	return outputRedactionScope.getStore()?.redact;
+}
+
+/** Whether the active redactor has regex entries that can match across an evicted window boundary. */
+function activeOutputRedactionHasRegex(): boolean {
+	return outputRedactionScope.getStore()?.hasRegex === true;
 }
 
 /** Get the active plain secrets from AsyncLocalStorage, if any are set. */
@@ -1792,6 +1804,8 @@ export class OutputSink {
 	/** Sanitized text before the column cap, so `match` sees whole lines. Keeps the newest bytes. */
 	readonly #matchSource?: TailChunkQueue;
 	readonly #redact?: (text: string) => string;
+	/** Pattern-based redaction can span the evicted match-window boundary. */
+	readonly #hasRegexRedaction: boolean;
 	#matchSourceTrimmed = false;
 	#diagnostics = "";
 
@@ -1826,9 +1840,10 @@ export class OutputSink {
 		this.#artifactPublisher = artifactPublisher;
 		this.#coalesceSanitize = coalesceSanitize;
 		this.#captureProcessedOutput = captureProcessedOutput;
-		if (view?.match !== undefined) this.#matchSource = new TailChunkQueue();
 		this.#redact = activeOutputRedactor();
+		this.#hasRegexRedaction = activeOutputRedactionHasRegex();
 		this.#plainSecrets = activePlainSecrets();
+		if (view && (view.match !== undefined || this.#redact !== undefined)) this.#matchSource = new TailChunkQueue();
 		this.#plainSecretContextChars = this.#plainSecrets?.reduce((max, secret) => Math.max(max, secret.length), 0) ?? 0;
 		this.#matchSourceContextBytes =
 			this.#plainSecrets?.reduce((max, secret) => {
@@ -2520,9 +2535,45 @@ export class OutputSink {
 		return { text, notice: "", omitted: cutByLines, cutByLines };
 	}
 
+	/**
+	 * Select a view tail from the retained pre-view source and redact it before any line or byte
+	 * selection can discard a multiline secret's prefix. If a regex secret may cross an evicted
+	 * window boundary, fail closed instead of returning possible continuation fragments.
+	 */
+	#selectRedactedTail(view: OutputView): SelectedView {
+		if (!this.#matchSource) return this.#selectTail(view);
+		this.#matchSource.trimTo(MATCH_SOURCE_MAX_BYTES + this.#matchSourceContextBytes);
+		const retained = this.#matchSource.join(true);
+		if (this.#matchSourceTrimmed && this.#hasRegexRedaction) {
+			return {
+				text: "",
+				notice: `[output withheld: a regex secret may continue from before the last ${formatBytes(MATCH_SOURCE_MAX_BYTES)} of output]`,
+				omitted: true,
+				cutByLines: false,
+			};
+		}
+		const redacted = this.#redact ? this.#redact(retained) : retained;
+		const selected = view.lines === undefined ? redacted : lastLines(redacted, view.lines);
+		const cutByLines = selected.length < redacted.length;
+		const columnCapped =
+			this.#maxColumns > 0
+				? truncateTextWithSecretAwareness(selected, this.#maxColumns, this.#plainSecrets ?? []).text
+				: selected;
+		const text = truncateTailBytes(columnCapped, view.maxBytes).text;
+		return {
+			text,
+			notice: "",
+			omitted: this.#matchSourceTrimmed || cutByLines || text.length < columnCapped.length,
+			cutByLines,
+		};
+	}
+
 	/** Select the requested lines, plus a notice when `match` left the output non-contiguous. */
 	#selectView(view: OutputView): SelectedView {
-		if (view.match === undefined || !this.#matchSource) return this.#selectTail(view);
+		if (view.match === undefined) {
+			return this.#matchSource ? this.#selectRedactedTail(view) : this.#selectTail(view);
+		}
+		if (!this.#matchSource) return this.#selectTail(view);
 		this.#matchSource.trimTo(MATCH_SOURCE_MAX_BYTES + this.#matchSourceContextBytes);
 		const retained = this.#matchSource.join(true);
 		// Redact first: a filter could otherwise return one line of a multiline secret.
@@ -2541,12 +2592,21 @@ export class OutputSink {
 		const counted = search(source, { pattern: view.match, mode: "count" as never });
 		if (counted.error) {
 			// The command already ran, so return its tail rather than losing the result.
+			const fallback = this.#redact ? this.#selectRedactedTail(view) : this.#selectTail(view);
 			return {
-				...this.#selectTail(view),
+				...fallback,
 				notice: `[output filter failed: ${counted.error}; showing unfiltered tail]`,
 			};
 		}
 		const total = counted.matchCount;
+		if (this.#matchSourceTrimmed && this.#hasRegexRedaction && total > 0) {
+			return {
+				text: "",
+				omitted: true,
+				cutByLines: false,
+				notice: `[output filter withheld: ${total} matching line${total === 1 ? "" : "s"} in the last ${formatBytes(MATCH_SOURCE_MAX_BYTES)} of output; a regex secret may continue from before the window]`,
+			};
+		}
 		// Every retained line costs at least one byte, so this bounds the match objects.
 		const keep = Math.min(total, view.lines ?? view.maxBytes, view.maxBytes);
 		const matches =
