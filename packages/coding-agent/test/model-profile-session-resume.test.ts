@@ -13,11 +13,12 @@ import { AgentRegistry } from "@gajae-code/coding-agent/registry/agent-registry"
 import { createAgentSession, createEmbeddedAgentSession } from "@gajae-code/coding-agent/sdk";
 import { AgentSession } from "@gajae-code/coding-agent/session/agent-session";
 import { AuthStorage } from "@gajae-code/coding-agent/session/auth-storage";
-import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
+import { SessionAppendPersistenceError, SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { logger, TempDir } from "@gajae-code/utils";
 import { YAML } from "bun";
 import { applyStartupModelProfilesForRoot } from "../src/main";
 import { createSdkPreferenceControls, type SdkPreferenceControls } from "../src/sdk/preference-controls";
+import { ManagedCommittedMutationError } from "../src/session/internal/managed-session-storage";
 
 describe("session-owned model profile state", () => {
 	let tempDir: TempDir;
@@ -130,13 +131,19 @@ describe("session-owned model profile state", () => {
 		return { session, settings, file, model: opus };
 	}
 
-	async function cold(settings: Settings, file?: string, mpreset?: string, startupModel?: Model) {
+	async function cold(
+		settings: Settings,
+		file?: string,
+		mpreset?: string,
+		startupModel?: Model,
+		registry: ModelRegistry = modelRegistry,
+	) {
 		const manager = file ? await SessionManager.open(file) : SessionManager.create(tempDir.path(), tempDir.path());
 		const created = await createAgentSession({
 			cwd: tempDir.path(),
 			agentDir: tempDir.path(),
 			authStorage,
-			modelRegistry,
+			modelRegistry: registry,
 			settings,
 			...(startupModel ? { model: startupModel } : {}),
 			sessionManager: manager,
@@ -158,7 +165,7 @@ describe("session-owned model profile state", () => {
 		await applyStartupModelProfilesForRoot({
 			session: created.session,
 			settings,
-			modelRegistry,
+			modelRegistry: registry,
 			parsedArgs: {
 				default: undefined,
 				model: startupModel ? `${startupModel.provider}/${startupModel.id}` : undefined,
@@ -618,6 +625,59 @@ describe("session-owned model profile state", () => {
 		}
 	});
 
+	it("drops stale same-name session role overrides when useCurrentDefault switches to a changed global preset", async () => {
+		const saved = await createSavedSession("session-a");
+		const changedPath = path.join(tempDir.path(), "models-changed.yml");
+		await Bun.write(
+			changedPath,
+			`profiles:
+  session-a:
+    required_providers: [anthropic]
+    model_mapping:
+      default: anthropic/claude-sonnet-4-6
+      executor: anthropic/claude-opus-5-6
+      planner: anthropic/claude-sonnet-4-5
+      critic: anthropic/claude-opus-5-6
+      architect: anthropic/claude-sonnet-4-5
+`,
+		);
+		const changedRegistry = new ModelRegistry(authStorage, changedPath);
+		const currentSettings = isolatedSettings();
+		currentSettings.set("modelProfile.default", "session-a");
+		currentSettings.set("session.resumeModelBehavior", "useCurrentDefault");
+		const nextSettings = isolatedSettings();
+		nextSettings.set("modelProfile.default", "session-a");
+		let current: AgentSession | undefined;
+		let next: AgentSession | undefined;
+		try {
+			current = await cold(currentSettings, undefined, undefined, undefined, changedRegistry);
+			expect(current.getActiveModelProfile()).toBe("session-a");
+			expect(await current.switchSession(saved.file)).toBe(true);
+			expect(current.getActiveModelProfile()).toBe("session-a");
+			expect(current.isSessionScopedModelProfileSelection()).toBe(false);
+			expect(current.getAgentModelOverrides().critic).toBe("anthropic/claude-opus-5-6");
+			await current.setSessionAgentModelSelection("planner", resolveModel("claude-opus-5-6"));
+			expect(current.getSessionModelProfileState()?.roleOverrides).toEqual({
+				modelRoles: {},
+				agentModelOverrides: {},
+			});
+			const file = await saveFile(current);
+			await current.dispose();
+			current = undefined;
+			next = await cold(nextSettings, file, undefined, undefined, changedRegistry);
+			expect(next.getActiveModelProfile()).toBe("session-a");
+			expect(next.getAgentModelOverrides().critic).toBe("anthropic/claude-opus-5-6");
+			expect(next.getAgentModelOverrides().critic).not.toBe("anthropic/claude-sonnet-4-5:high");
+		} finally {
+			await current?.dispose();
+			await next?.dispose();
+			await saved.session.dispose();
+			await saved.settings.close();
+			await currentSettings.close();
+			await nextSettings.close();
+		}
+	});
+
 	it("resumes a session file written by v0.24.3 against the current global preset", async () => {
 		const fixture = path.join(import.meta.dir, "fixtures", "model-profile-session-v0.24.3.jsonl");
 		for (const [profileName, expected] of [
@@ -634,6 +694,32 @@ describe("session-owned model profile state", () => {
 				await resumed.dispose();
 				await settings.close();
 			}
+		}
+	});
+
+	it("warns when a legacy session's saved preset is missing and no global preset exists", async () => {
+		const fixture = path.join(import.meta.dir, "fixtures", "model-profile-session-v0.24.3.jsonl");
+		const file = path.join(tempDir.path(), `v0243-missing-${crypto.randomUUID()}.jsonl`);
+		await Bun.write(file, Bun.file(fixture));
+		const removedPath = path.join(tempDir.path(), "models-missing-legacy.yml");
+		await Bun.write(removedPath, "profiles: {}\n");
+		const missingRegistry = new ModelRegistry(authStorage, removedPath);
+		const settings = isolatedSettings();
+		let resumed: AgentSession | undefined;
+		try {
+			resumed = await cold(settings, file, undefined, undefined, missingRegistry);
+			expect(resumed.configWarnings.some(warning => warning.includes("session-b"))).toBe(true);
+			expect(resumed.configWarnings.some(warning => warning.includes("is no longer defined"))).toBe(true);
+			expect(resumed.configWarnings.some(warning => warning.includes("legacy"))).toBe(true);
+			expect(resumed.getConfiguredModelChainState("default")).toMatchObject({
+				origin: "profile-activation",
+				identity: "session-b",
+				entries: ["anthropic/claude-sonnet-4-6"],
+			});
+			expect(resumed.model).toMatchObject({ provider: "anthropic", id: "claude-sonnet-4-6" });
+		} finally {
+			await resumed?.dispose();
+			await settings.close();
 		}
 	});
 
@@ -1653,6 +1739,93 @@ describe("session-owned model profile state", () => {
 				).toThrow("injected append failure");
 				expect(settings.get("task.agentModelOverrides")).toEqual(beforeRoles);
 				expect(settings.get("modelRoles").default).toEqual(beforeDefault);
+			} finally {
+				append.mockRestore();
+			}
+		} finally {
+			await session.dispose();
+			await settings.close();
+		}
+	});
+
+	it("keeps a committed session-role selection consistent when the state append is retained", async () => {
+		const settings = isolatedSettings();
+		const session = makeSession(resolveModel("claude-sonnet-4-5"), settings);
+		try {
+			await activateModelProfile(
+				{ session, modelRegistry, settings, profileName: "session-a" },
+				{ persistDefault: false },
+			);
+			const original = session.sessionManager.appendSessionModelProfileState.bind(session.sessionManager);
+			const append = vi.spyOn(session.sessionManager, "appendSessionModelProfileState").mockImplementation(state => {
+				const id = original(state);
+				throw new SessionAppendPersistenceError(
+					"current_append",
+					id,
+					new ManagedCommittedMutationError("append", new Error("committed_outcome_uncertain")),
+				);
+			});
+			try {
+				await expect(
+					session.setSessionAgentModelSelection("executor", resolveModel("claude-sonnet-4-6")),
+				).resolves.toBeUndefined();
+				expect(session.getAgentModelOverrides().executor).toBe("anthropic/claude-sonnet-4-6");
+				expect(session.getSessionModelProfileState()?.roleOverrides.agentModelOverrides.executor).toBe(
+					"anthropic/claude-sonnet-4-6",
+				);
+			} finally {
+				append.mockRestore();
+			}
+			const chainOriginal = session.sessionManager.appendSessionModelProfileState.bind(session.sessionManager);
+			const retry = vi.spyOn(session.sessionManager, "appendSessionModelProfileState").mockImplementation(state => {
+				const id = chainOriginal(state);
+				throw new SessionAppendPersistenceError(
+					"current_append",
+					id,
+					new ManagedCommittedMutationError("append", new Error("committed_outcome_uncertain")),
+				);
+			});
+			try {
+				expect(
+					session.setSessionModelRoleAssignments(new Map([["critic", "anthropic/claude-sonnet-4-6:max"]])),
+				).toBe(true);
+				expect(settings.get("task.agentModelOverrides").critic).toBe("anthropic/claude-sonnet-4-6:max");
+				expect(session.getSessionModelProfileState()?.roleOverrides.agentModelOverrides.critic).toBe(
+					"anthropic/claude-sonnet-4-6:max",
+				);
+			} finally {
+				retry.mockRestore();
+			}
+		} finally {
+			await session.dispose();
+			await settings.close();
+		}
+	});
+
+	it("fences use when a session-role append outcome is indeterminate", async () => {
+		const settings = isolatedSettings();
+		const session = makeSession(resolveModel("claude-sonnet-4-5"), settings);
+		try {
+			await activateModelProfile(
+				{ session, modelRegistry, settings, profileName: "session-a" },
+				{ persistDefault: false },
+			);
+			const append = vi.spyOn(session.sessionManager, "appendSessionModelProfileState").mockImplementation(() => {
+				throw new SessionAppendPersistenceError(
+					"current_append",
+					"unknown-entry",
+					new ManagedCommittedMutationError("append", new Error("committed_outcome_uncertain")),
+				);
+			});
+			try {
+				await expect(
+					session.setSessionAgentModelSelection("executor", resolveModel("claude-sonnet-4-6")),
+				).rejects.toBeInstanceOf(SessionAppendPersistenceError);
+				expect(session.getAgentModelOverrides().executor).toBe("anthropic/claude-sonnet-4-6");
+				await expect(
+					session.setSessionAgentModelSelection("planner", resolveModel("claude-sonnet-4-6")),
+				).rejects.toThrow();
+				expect(append).toHaveBeenCalledTimes(1);
 			} finally {
 				append.mockRestore();
 			}

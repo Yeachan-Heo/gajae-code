@@ -6478,13 +6478,17 @@ export class AgentSession {
 		this.#assertRecoveryPublicationSafe();
 	}
 
-	[quarantineFreshAuditAdmission](): void {
-		// Do not reconnect or admit writes when runtime and transcript ownership disagree.
+	#fenceSessionAdmissionForUncertainty(): void {
 		this.#sessionAdmissionClosing = true;
 		this.#sessionAdmissionClosed = "recovery";
 		this.#releaseQueuedSessionAdmissions();
 		this.#disconnectFromAgent();
 		revokeExactMcpControls(this);
+	}
+
+	[quarantineFreshAuditAdmission](): void {
+		// Do not reconnect or admit writes when runtime and transcript ownership disagree.
+		this.#fenceSessionAdmissionForUncertainty();
 	}
 
 	#adoptedAuditIdentityDisplaced(): boolean {
@@ -22669,7 +22673,13 @@ export class AgentSession {
 				await this.syncEagerDelegation();
 				if (this.#persistSessionProfileAgentRoleSelection(role, model)) await this.syncEagerDelegation();
 			} catch (error) {
+				const settlement = this.#classifyProfileStateAppendFailure(error);
+				if (settlement === "indeterminate") {
+					if (!this.#isDisposed && !this.#sessionAdmissionClosed) this.#fenceSessionAdmissionForUncertainty();
+					throw error;
+				}
 				if (
+					settlement === "not_committed" &&
 					this.sessionId === sessionId &&
 					this.sessionManager === manager &&
 					manager.getSessionFile() === sessionFile &&
@@ -22705,14 +22715,14 @@ export class AgentSession {
 			const selector = `${model.provider}/${model.id}`;
 			if (!util.isDeepStrictEqual(overrides[role], selector)) {
 				overrides[role] = selector;
-				this.sessionManager.appendSessionModelProfileState(state);
+				this.#appendSessionProfileStateForRoleSelection(state);
 			}
 			this.markProfileRoleOverrideManual(path, role);
 			return false;
 		}
 		if (Object.hasOwn(overrides, role)) {
 			delete overrides[role];
-			this.sessionManager.appendSessionModelProfileState(state);
+			this.#appendSessionProfileStateForRoleSelection(state);
 		}
 		const presetValue = state.presetRoles?.agentModelOverrides[role];
 		const current = { ...(this.settings.getOverride(path) ?? {}) };
@@ -33067,6 +33077,73 @@ export class AgentSession {
 			roleOverrides: { modelRoles: {}, agentModelOverrides: {} },
 		};
 	}
+	#classifyProfileStateAppendFailure(error: unknown): "committed" | "not_committed" | "indeterminate" {
+		if (error instanceof SessionAppendPersistenceError) {
+			if (error.phase === "prior_failure") return "not_committed";
+			if (this.sessionManager.hasBranchEntryId(error.entryId)) return "committed";
+			if (
+				error.persistenceError instanceof ManagedCommittedMutationError ||
+				this.sessionManager.hasUncertainTranscriptWrite()
+			)
+				return "indeterminate";
+			return "not_committed";
+		}
+		if (error instanceof SessionNearLimitAppendError) return error.entryRetained ? "committed" : "indeterminate";
+		if (error instanceof ManagedCommittedMutationError) return "indeterminate";
+		return this.sessionManager.hasUncertainTranscriptWrite() ? "indeterminate" : "not_committed";
+	}
+	#appendSessionProfileStateForRoleSelection(state: SessionModelProfileState): void {
+		try {
+			this.sessionManager.appendSessionModelProfileState(state);
+		} catch (error) {
+			const settlement = this.#classifyProfileStateAppendFailure(error);
+			if (settlement === "committed") {
+				logger.warn("Session profile role state append was retained after an uncertain failure", {
+					sessionFile: this.sessionManager.getSessionFile(),
+				});
+				return;
+			}
+			if (settlement === "indeterminate" && !this.#isDisposed && !this.#sessionAdmissionClosed)
+				this.#fenceSessionAdmissionForUncertainty();
+			throw error;
+		}
+	}
+	#setConfiguredModelChainForRoleSelection(
+		role: string,
+		entries: readonly string[],
+		origin: string,
+		identity?: string,
+		explicitHead = true,
+		preserveGlobalProfile?: true,
+		sessionProfileState?: ModelProfileSessionStatePatch,
+	): void {
+		try {
+			this.setConfiguredModelChain(
+				role,
+				entries,
+				origin,
+				identity,
+				explicitHead,
+				preserveGlobalProfile,
+				sessionProfileState,
+			);
+		} catch (error) {
+			const settlement = this.#classifyProfileStateAppendFailure(error);
+			if (settlement === "committed") {
+				if (role === "default") {
+					this.#defaultFallbackController = undefined;
+					this.#defaultFallbackExhaustedLastTurn = false;
+				}
+				logger.warn("Session profile role chain append was retained after an uncertain failure", {
+					sessionFile: this.sessionManager.getSessionFile(),
+				});
+				return;
+			}
+			if (settlement === "indeterminate" && !this.#isDisposed && !this.#sessionAdmissionClosed)
+				this.#fenceSessionAdmissionForUncertainty();
+			throw error;
+		}
+	}
 	recordActivatedModelProfile(profileName: string, sessionScoped = true): void {
 		if (!this.sessionManager.isReadOnlySnapshot())
 			this.sessionManager.appendSessionModelProfileState(this.#sessionProfileState(profileName, sessionScoped));
@@ -33177,7 +33254,7 @@ export class AgentSession {
 			const head = chain?.explicitHead ?? true;
 			const preserve = chain?.preserveGlobalProfile;
 			// The chain and the complete resulting profile state are one replay unit.
-			this.setConfiguredModelChain(
+			this.#setConfiguredModelChainForRoleSelection(
 				"default",
 				plan.defaultAssignment.normalized,
 				origin,
@@ -33187,7 +33264,7 @@ export class AgentSession {
 				plan.state ? { kind: "restore", state: plan.state } : undefined,
 			);
 		} else if (plan.state && plan.stateNeedsPersist) {
-			this.sessionManager.appendSessionModelProfileState(plan.state);
+			this.#appendSessionProfileStateForRoleSelection(plan.state);
 		}
 		if (plan.defaultAssignment) this.#applyOverride("default", "modelRoles", plan.defaultAssignment.stored);
 		for (const override of plan.overrides) this.#applyOverride(override.role, override.targetPath, override.value);
@@ -33238,9 +33315,15 @@ export class AgentSession {
 					? legacyPreset
 					: undefined;
 		if (!rawPreset) return { restored: false };
+		const safePreset = sanitizeDisplayLine(rawPreset);
 		const resolved = resolveModelProfileName(rawPreset, this.#modelRegistry.getModelProfiles?.() ?? new Map());
 		const definition = this.#modelRegistry.getModelProfile?.(resolved);
-		if (state === undefined && definition === undefined) return { restored: false };
+		if (state === undefined && definition === undefined) {
+			const warning = `Saved session model preset "${safePreset}" is no longer defined; keeping the saved default model chain. Non-default role choices cannot be recovered from this legacy session format.`;
+			this.configWarnings.push(warning);
+			this.emitNotice("warning", warning, "model-profile-restore");
+			return { restored: false };
+		}
 		const snapshot = state?.presetRoles;
 		const missing = definition === undefined;
 		const changed =
@@ -33262,7 +33345,6 @@ export class AgentSession {
 				liveCatalogMissDeferred = definition !== undefined && this.#isDeferredProfileCatalogMiss(definition, error);
 			}
 		}
-		const safePreset = sanitizeDisplayLine(rawPreset);
 		if (liveSuperseded) {
 			const warning = `Saved session model preset "${safePreset}" could not be restored live because role settings changed concurrently; keeping current role settings.`;
 			this.configWarnings.push(warning);
@@ -45711,6 +45793,14 @@ export class AgentSession {
 							targetActiveModelProfile = switched.profileName;
 							targetProfileRuntimeInstalled = true;
 							switchedGlobalProfileEntries = switched.entries;
+							// useCurrentDefault declined the persisted session profile. Replace any
+							// stale session-scoped state that still names the active global preset so
+							// later role edits cannot carry its ignored overrides into keep-session resumes.
+							if (
+								resumeModelBehavior === "useCurrentDefault" &&
+								sessionContext.sessionModelProfileState?.sessionScoped === true
+							)
+								this.recordActivatedModelProfile(switched.profileName, false);
 						}
 					}
 				}
