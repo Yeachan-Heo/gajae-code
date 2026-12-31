@@ -9,6 +9,7 @@ import * as sdk from "@gajae-code/coding-agent/sdk";
 import { type CreateAgentSessionResult, createAgentSession } from "@gajae-code/coding-agent/sdk";
 import { SessionManager } from "@gajae-code/coding-agent/session/session-manager";
 import { getAgentDir, getSessionsDir, setAgentDir } from "@gajae-code/utils";
+import { safeRm } from "../../../scripts/safe-cleanup";
 import { DesktopHost } from "../src/host";
 import {
 	type DesktopFrame,
@@ -88,7 +89,7 @@ async function fixture() {
 		await host.close();
 		await Promise.all(created.map(result => result.session.awaitDisposeCompletion()));
 		for (const manager of managers) await manager.close();
-		await fs.rm(directory, { recursive: true, force: true });
+		await safeRm(directory, { recursive: true, force: true });
 	});
 	const call = async <T>(
 		method: DesktopRequest["method"],
