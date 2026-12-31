@@ -1168,4 +1168,264 @@ describe("isolated task persistence recovery", () => {
 			await manager.dispose({ timeoutMs: 100 });
 		}
 	});
+
+	it("lease boundary: records published branch ref and SHA in the safe receipt before ownership loss", async () => {
+		mockIsolation();
+		using rootA = TempDir.createSync("gjc-branch-publish-lease-a-");
+		using rootB = TempDir.createSync("gjc-branch-publish-lease-b-");
+		using agentRoot = TempDir.createSync("gjc-branch-publish-lease-agent-");
+		const owner = SessionManager.inMemory("/repo");
+		const storeA = new ArtifactManager(rootA.path());
+		const storeB = new ArtifactManager(rootB.path());
+		owner.adoptArtifactManager(storeA);
+		let artifactsDir = rootA.path();
+		const session = createOwnedSession(owner, () => artifactsDir, agentRoot.path(), "branch");
+		const replaceStore = () => {
+			artifactsDir = rootB.path();
+			owner.adoptArtifactManager(storeB);
+		};
+		const branchName = "gjc/task/BranchPublishLease";
+		const commitSha = "b".repeat(40);
+		vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(makeResult("BranchPublishLease", 0));
+		vi.spyOn(worktreeModule, "commitToBranch").mockImplementation(async () => {
+			replaceStore();
+			return { branchName, commitSha, nestedPatches: [] };
+		});
+		vi.spyOn(worktreeModule, "captureDeltaPatch").mockResolvedValue({ rootPatch: "", nestedPatches: [] });
+		const mergeBranches = vi.spyOn(worktreeModule, "mergeTaskBranches");
+		try {
+			const resultText = await runTask(await TaskTool.create(session), [task("BranchPublishLease")]);
+
+			expect(resultText).toContain("Tool session owner changed");
+			expect(resultText).toContain("Safe error receipt:");
+			expect(resultText).toContain(`refs/heads/${branchName} (${commitSha})`);
+			expect(mergeBranches).not.toHaveBeenCalled();
+		} finally {
+			owner.releaseArtifactManager(storeB);
+			await owner.close();
+		}
+	});
+
+	it("lease boundary: removes only confirmed branch cleanup from the published ref/SHA receipt", async () => {
+		mockIsolation();
+		using rootA = TempDir.createSync("gjc-branch-cleanup-lease-a-");
+		using rootB = TempDir.createSync("gjc-branch-cleanup-lease-b-");
+		using agentRoot = TempDir.createSync("gjc-branch-cleanup-lease-agent-");
+		const owner = SessionManager.inMemory("/repo");
+		const storeA = new ArtifactManager(rootA.path());
+		const storeB = new ArtifactManager(rootB.path());
+		owner.adoptArtifactManager(storeA);
+		let artifactsDir = rootA.path();
+		const session = createOwnedSession(owner, () => artifactsDir, agentRoot.path(), "branch");
+		const replaceStore = () => {
+			artifactsDir = rootB.path();
+			owner.adoptArtifactManager(storeB);
+		};
+		const removedName = "gjc/task/LeaseConfirmed";
+		const preservedName = "gjc/task/LeasePreserved";
+		const preservedSha = "2".repeat(40);
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => makeResult(options.id, 0));
+		vi.spyOn(worktreeModule, "commitToBranch").mockImplementation(async (_dir, _baseline, taskId) => ({
+			branchName: taskId.includes("LeaseConfirmed") ? removedName : preservedName,
+			commitSha: taskId.includes("LeaseConfirmed") ? "1".repeat(40) : preservedSha,
+			nestedPatches: [],
+		}));
+		vi.spyOn(worktreeModule, "captureDeltaPatch").mockResolvedValue({ rootPatch: "", nestedPatches: [] });
+		vi.spyOn(worktreeModule, "mergeTaskBranches")
+			.mockResolvedValueOnce({ merged: [removedName], failed: [] })
+			.mockResolvedValueOnce({ merged: [preservedName], failed: [] });
+		vi.spyOn(worktreeModule, "cleanupTaskBranches")
+			.mockResolvedValueOnce({ removed: [removedName], preserved: [] })
+			.mockImplementationOnce(async () => {
+				replaceStore();
+				return {
+					removed: [],
+					preserved: [{ branchName: preservedName, reason: "branch ref moved or is checked out" }],
+				};
+			});
+		try {
+			const tool = await TaskTool.create(session);
+			const confirmed = await runTask(tool, [task("LeaseConfirmed")]);
+			expect(confirmed).toContain(removedName);
+			const resultText = await runTask(tool, [task("LeasePreserved")]);
+
+			expect(resultText).toContain("Tool session owner changed");
+			expect(resultText).toContain("Safe error receipt:");
+			expect(resultText).toContain(
+				`refs/heads/${preservedName} (${preservedSha}; branch ref moved or is checked out)`,
+			);
+			expect(resultText).not.toContain(`refs/heads/${removedName}`);
+		} finally {
+			owner.releaseArtifactManager(storeB);
+			await owner.close();
+		}
+	});
+
+	it.each([
+		"not_applied",
+		"applied_unverified",
+		"rollback_failed",
+	] as const)("lease boundary: nested patch receipt distinguishes %s after ownership loss", async outcome => {
+		mockIsolation();
+		using rootA = TempDir.createSync("gjc-nested-lease-a-");
+		using rootB = TempDir.createSync("gjc-nested-lease-b-");
+		using agentRoot = TempDir.createSync("gjc-nested-lease-agent-");
+		const owner = SessionManager.inMemory("/repo");
+		const storeA = new ArtifactManager(rootA.path());
+		const storeB = new ArtifactManager(rootB.path());
+		owner.adoptArtifactManager(storeA);
+		let artifactsDir = rootA.path();
+		const session = createOwnedSession(owner, () => artifactsDir, agentRoot.path());
+		const replaceStore = () => {
+			artifactsDir = rootB.path();
+			owner.adoptArtifactManager(storeB);
+		};
+		const nestedPatches = [{ relativePath: "vendor/nested", patch: "nested patch" }];
+		vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(makeResult("NestedLease", 0));
+		vi.spyOn(worktreeModule, "captureDeltaPatch").mockResolvedValue({ rootPatch: "", nestedPatches });
+		const verifyNested = vi.spyOn(worktreeModule, "verifyNestedPatchesApplied").mockResolvedValue(true);
+		vi.spyOn(worktreeModule, "applyNestedPatches").mockImplementation(async () => {
+			if (outcome === "not_applied") {
+				replaceStore();
+				throw new Error("Nested repository is unavailable: vendor/nested");
+			}
+			if (outcome === "rollback_failed") {
+				replaceStore();
+				throw new worktreeModule.NestedPatchApplyError(
+					"Nested repository patch application failed: Tool session owner changed; rollback failed for: vendor/nested",
+					{ appliedRepos: ["vendor/nested"], rollbackFailures: ["vendor/nested"] },
+				);
+			}
+		});
+		if (outcome === "applied_unverified") {
+			verifyNested.mockImplementation(async () => {
+				replaceStore();
+				return false;
+			});
+		}
+		try {
+			const resultText = await runTask(await TaskTool.create(session), [task("NestedLease")]);
+
+			expect(resultText).toContain("Tool session owner changed");
+			expect(resultText).toContain("Safe error receipt:");
+			if (outcome === "not_applied") {
+				expect(resultText).toContain("Nested repository patches were not applied.");
+				expect(resultText).not.toContain("may remain in the owner worktree");
+				expect(verifyNested).not.toHaveBeenCalled();
+			} else if (outcome === "applied_unverified") {
+				expect(resultText).toContain(
+					"Nested repository patches were applied but verification failed; changes may remain in the owner worktree.",
+				);
+				expect(resultText).not.toContain("Nested repository patches were not applied.");
+				expect(verifyNested).toHaveBeenCalledTimes(1);
+			} else {
+				expect(resultText).toContain(
+					"Nested repository patch rollback failed for: vendor/nested; changes may remain in the owner worktree.",
+				);
+				expect(resultText).not.toContain("Nested repository patches were not applied.");
+				expect(verifyNested).not.toHaveBeenCalled();
+			}
+		} finally {
+			owner.releaseArtifactManager(storeB);
+			await owner.close();
+		}
+	});
+
+	it("lease boundary: reports applied stash with unconfirmed cleanup warning without re-apply advice", async () => {
+		mockIsolation();
+		const owned = {
+			oid: "a".repeat(40),
+			marker: "gjc-stash-owner:summary-lease",
+			message: "gjc-task-merge gjc-stash-owner:summary-lease",
+		};
+		const branchName = "gjc/task/StashSummaryLease";
+		vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(makeResult("StashSummaryLease", 0));
+		vi.spyOn(worktreeModule, "commitToBranch").mockResolvedValue({
+			branchName,
+			commitSha: "d".repeat(40),
+			nestedPatches: [],
+		});
+		vi.spyOn(worktreeModule, "captureDeltaPatch").mockResolvedValue({ rootPatch: "", nestedPatches: [] });
+		vi.spyOn(worktreeModule, "cleanupTaskBranches").mockResolvedValue({ removed: [branchName], preserved: [] });
+		vi.spyOn(worktreeModule, "mergeTaskBranches").mockResolvedValue({
+			merged: [branchName],
+			failed: [],
+			stashPreserved: { oid: owned.oid, message: owned.message },
+			stashRestore: {
+				applied: true,
+				dropped: false,
+				preserved: { oid: owned.oid, message: owned.message },
+				cleanupFailure: "stash ref cleanup did not confirm removal",
+			},
+		});
+
+		const resultText = await runTask(await TaskTool.create(createSession("branch")), [task("StashSummaryLease")]);
+
+		expect(resultText).toContain("Merged 1 branch: gjc/task/StashSummaryLease");
+		expect(resultText).toContain(
+			"The stash was already applied, but cleanup was not confirmed: stash ref cleanup did not confirm removal.",
+		);
+		expect(resultText).toContain("Do not re-apply this entry");
+		expect(resultText).not.toContain("Stash restore conflict");
+		expect(resultText).not.toContain("git stash apply");
+	});
+
+	it("lease boundary: distinguishes an applied stash from unconfirmed cleanup and never recommends re-apply", async () => {
+		mockIsolation();
+		using rootA = TempDir.createSync("gjc-stash-lease-a-");
+		using rootB = TempDir.createSync("gjc-stash-lease-b-");
+		using agentRoot = TempDir.createSync("gjc-stash-lease-agent-");
+		const owner = SessionManager.inMemory("/repo");
+		const storeA = new ArtifactManager(rootA.path());
+		const storeB = new ArtifactManager(rootB.path());
+		owner.adoptArtifactManager(storeA);
+		let artifactsDir = rootA.path();
+		const session = createOwnedSession(owner, () => artifactsDir, agentRoot.path(), "branch");
+		const replaceStore = () => {
+			artifactsDir = rootB.path();
+			owner.adoptArtifactManager(storeB);
+		};
+		const owned = {
+			oid: "a".repeat(40),
+			marker: "gjc-stash-owner:lease",
+			message: "gjc-task-merge gjc-stash-owner:lease",
+		};
+		const branchName = "gjc/task/StashLease";
+		vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(makeResult("StashLease", 0));
+		vi.spyOn(worktreeModule, "commitToBranch").mockResolvedValue({
+			branchName,
+			commitSha: "c".repeat(40),
+			nestedPatches: [],
+		});
+		vi.spyOn(worktreeModule, "captureDeltaPatch").mockResolvedValue({ rootPatch: "", nestedPatches: [] });
+		vi.spyOn(worktreeModule, "cleanupTaskBranches").mockResolvedValue({ removed: [branchName], preserved: [] });
+		vi.spyOn(worktreeModule, "mergeTaskBranches").mockImplementation(async () => {
+			replaceStore();
+			return {
+				merged: [branchName],
+				failed: [],
+				stashPreserved: { oid: owned.oid, message: owned.message },
+				stashRestore: {
+					applied: true,
+					dropped: false,
+					preserved: { oid: owned.oid, message: owned.message },
+					cleanupFailure: "stash list failed after apply: frozen index lock",
+				},
+			};
+		});
+		try {
+			const resultText = await runTask(await TaskTool.create(session), [task("StashLease")]);
+
+			expect(resultText).toContain("Tool session owner changed");
+			expect(resultText).toContain("Safe error receipt:");
+			expect(resultText).toContain("Stash restore: applied; cleanup not confirmed");
+			expect(resultText).toContain("Do not re-apply the stash.");
+			expect(resultText).toContain(`Stash entry preserved: ${owned.oid} (${owned.message}).`);
+			expect(resultText).not.toContain("Stash restore conflict");
+			expect(resultText).not.toContain("git stash apply");
+		} finally {
+			owner.releaseArtifactManager(storeB);
+			await owner.close();
+		}
+	});
 });

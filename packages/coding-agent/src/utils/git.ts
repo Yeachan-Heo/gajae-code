@@ -143,6 +143,12 @@ export interface StashRestoreResult {
 	readonly applied: boolean;
 	readonly dropped: boolean;
 	readonly preserved?: StashRecovery;
+	/**
+	 * The entry was applied, but post-apply cleanup (stash-list inspection or
+	 * ref deletion) did not confirm removal. Callers must not advise re-applying
+	 * the entry.
+	 */
+	readonly cleanupFailure?: string;
 }
 
 export interface RestoreOptions {
@@ -1862,18 +1868,38 @@ export const stash = {
 		if (options.index) applyArgs.push("--index");
 		applyArgs.push(entry.oid);
 		await runEffect(cwd, applyArgs, { signal: options.signal });
-		// Git stash drop only accepts a mutable reflog position. Never drop by
-		// position: retire a singleton with an OID CAS, otherwise keep history.
-		const listed = await runCommand(cwd, ["stash", "list", "-2", "--format=%H"], { readOnly: true });
-		const singleton = listed.exitCode === 0 && listed.stdout.trim() === entry.oid;
-		if (!singleton || !(await ref.tryDelete(cwd, "refs/stash", entry.oid))) {
+		// The apply has succeeded from here on. Cleanup failures must keep that
+		// fact and report the unconfirmed/remaining entry instead of throwing.
+		let cleanupFailure: string | undefined;
+		try {
+			// Git stash drop only accepts a mutable reflog position. Never drop by
+			// position: retire a singleton with an OID CAS, otherwise keep history.
+			const listed = await runCommand(cwd, ["stash", "list", "-2", "--format=%H"], { readOnly: true });
+			if (listed.exitCode !== 0) {
+				cleanupFailure = `stash list failed after apply: ${listed.stderr.trim() || `exit ${listed.exitCode}`}`;
+			} else if (listed.stdout.trim() === entry.oid) {
+				if (await ref.tryDelete(cwd, "refs/stash", entry.oid)) {
+					return { applied: true, dropped: true };
+				}
+				cleanupFailure = "stash ref cleanup did not confirm removal";
+			}
+		} catch (err) {
+			cleanupFailure = `stash cleanup failed after apply: ${err instanceof Error ? err.message : String(err)}`;
+		}
+		if (!cleanupFailure) {
+			// Another entry owns the shared stack top; keep the exact entry untouched.
 			return {
 				applied: true,
 				dropped: false,
 				preserved: { oid: entry.oid, message: entry.message },
 			};
 		}
-		return { applied: true, dropped: true };
+		return {
+			applied: true,
+			dropped: false,
+			preserved: { oid: entry.oid, message: entry.message },
+			cleanupFailure,
+		};
 	},
 };
 

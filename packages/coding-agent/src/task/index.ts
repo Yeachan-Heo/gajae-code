@@ -113,6 +113,7 @@ import {
 	getRepoRoot,
 	type IsolationHandle,
 	mergeTaskBranches,
+	NestedPatchApplyError,
 	parseIsolationMode,
 	serializeRecoveryPatchBundle,
 	verifyNestedPatchesApplied,
@@ -338,17 +339,21 @@ export function subagentRunOutcomeFromSingleResult(
 interface TaskSafeEffectReceipt {
 	appliedBranches: string[];
 	failedBranches: string[];
+	publishedBranches?: Array<{ branchName: string; commitSha?: string; reason?: string }>;
 	patchesApplied?: boolean;
 	hadPatchChanges?: boolean;
-	nestedApplied?: boolean;
+	nestedPatches?: {
+		outcome: "applied" | "not_applied" | "applied_unverified" | "rollback_failed";
+		rollbackFailed?: string[];
+	};
 	stashRestore?: {
 		applied: boolean;
 		dropped: boolean;
 		failed: boolean;
+		cleanupFailure?: string;
 		preserved?: { oid: string; message: string };
 	};
 	stashUnverified?: { marker: string; oid?: string };
-	remainingBranches?: string[];
 }
 
 function isOwnershipLossError(error: unknown): boolean {
@@ -377,10 +382,27 @@ function formatOwnershipLossReceipt(error: unknown, receipt: TaskSafeEffectRecei
 			lines.push(receipt.hadPatchChanges === false ? "Applied patches: no changes." : "Applied patches: yes.");
 		}
 	}
-	if (receipt.nestedApplied !== undefined) {
-		lines.push(
-			receipt.nestedApplied ? "Nested repository patches applied." : "Nested repository patches were not applied.",
-		);
+	if (receipt.nestedPatches) {
+		switch (receipt.nestedPatches.outcome) {
+			case "applied":
+				lines.push("Nested repository patches applied.");
+				break;
+			case "not_applied":
+				lines.push("Nested repository patches were not applied.");
+				break;
+			case "applied_unverified":
+				lines.push(
+					"Nested repository patches were applied but verification failed; changes may remain in the owner worktree.",
+				);
+				break;
+			case "rollback_failed": {
+				const paths = receipt.nestedPatches.rollbackFailed?.join(", ");
+				lines.push(
+					`Nested repository patch rollback failed${paths ? ` for: ${paths}` : ""}; changes may remain in the owner worktree.`,
+				);
+				break;
+			}
+		}
 	}
 	if (receipt.stashUnverified) {
 		const oid = receipt.stashUnverified.oid ? `; stash OID: ${receipt.stashUnverified.oid}` : "";
@@ -388,18 +410,25 @@ function formatOwnershipLossReceipt(error: unknown, receipt: TaskSafeEffectRecei
 			`Stash push unverified; no branches were cherry-picked. Recovery marker: ${receipt.stashUnverified.marker}${oid}.`,
 		);
 	}
-	if (receipt.remainingBranches && receipt.remainingBranches.length > 0) {
-		lines.push(`Remaining task branches: ${receipt.remainingBranches.join(", ")}.`);
+	if (receipt.publishedBranches && receipt.publishedBranches.length > 0) {
+		const branches = receipt.publishedBranches.map(entry => {
+			const ref = `refs/heads/${entry.branchName}`;
+			const detail = [entry.commitSha, entry.reason].filter(Boolean).join("; ");
+			return detail ? `${ref} (${detail})` : ref;
+		});
+		lines.push(`Remaining task branches: ${branches.join(", ")}.`);
 	}
 	if (receipt.stashRestore) {
 		if (receipt.stashRestore.failed) {
 			lines.push("Stash restore conflict: stash restore failed; entry preserved.");
-		} else {
+		} else if (receipt.stashRestore.dropped) {
+			lines.push("Stash restore: applied and dropped.");
+		} else if (receipt.stashRestore.cleanupFailure) {
 			lines.push(
-				receipt.stashRestore.dropped
-					? "Stash restore: applied and dropped."
-					: "Stash restore: applied; entry preserved.",
+				`Stash restore: applied; cleanup not confirmed (${receipt.stashRestore.cleanupFailure}). Do not re-apply the stash.`,
 			);
+		} else {
+			lines.push("Stash restore: applied; entry preserved.");
 		}
 		if (receipt.stashRestore.preserved) {
 			lines.push(
@@ -2995,8 +3024,17 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 								this.#assertOwner,
 								signal,
 							);
-							if (commitResult?.branchName && commitResult.commitSha)
-								branchCommits.set(commitResult.branchName, commitResult.commitSha);
+							if (commitResult?.branchName) {
+								if (commitResult.commitSha) branchCommits.set(commitResult.branchName, commitResult.commitSha);
+								safeEffectReceipt.publishedBranches ??= [];
+								const published = safeEffectReceipt.publishedBranches;
+								if (!published.some(entry => entry.branchName === commitResult.branchName)) {
+									published.push({
+										branchName: commitResult.branchName,
+										...(commitResult.commitSha ? { commitSha: commitResult.commitSha } : {}),
+									});
+								}
+							}
 							const producedChanges = Boolean(commitResult?.branchName || commitResult?.nestedPatches.length);
 							capturedResult = {
 								...capturedResult,
@@ -3216,6 +3254,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 									applied: mergeResult.stashRestore.applied,
 									dropped: mergeResult.stashRestore.dropped,
 									failed: Boolean(restoreConflict || !mergeResult.stashRestore.applied),
+									...(mergeResult.stashRestore.cleanupFailure
+										? { cleanupFailure: mergeResult.stashRestore.cleanupFailure }
+										: {}),
 									...(mergeResult.stashRestore.preserved
 										? {
 												preserved: {
@@ -3240,9 +3281,12 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 										: {}),
 								};
 							}
+							const stashCleanupFailure = mergeResult.stashRestore?.cleanupFailure;
 							const preservedPart =
 								mergeResult.stashPreserved && !restoreConflict
-									? `\n\nStash entry preserved: ${mergeResult.stashPreserved.oid} (${mergeResult.stashPreserved.message}). Another stash entry owns the shared stack top; remove this entry manually only after verifying the restored changes.`
+									? stashCleanupFailure
+										? `\n\nStash entry preserved: ${mergeResult.stashPreserved.oid} (${mergeResult.stashPreserved.message}). The stash was already applied, but cleanup was not confirmed: ${stashCleanupFailure}. Do not re-apply this entry; remove it manually only after verifying the restored changes.`
+										: `\n\nStash entry preserved: ${mergeResult.stashPreserved.oid} (${mergeResult.stashPreserved.message}). Another stash entry owns the shared stack top; remove this entry manually only after verifying the restored changes.`
 									: "";
 							const mergedBranchNames = new Set(
 								mergeResult.merged.filter(branchName => !mergeResult.failed.includes(branchName)),
@@ -3343,16 +3387,33 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 								cleanupError = err instanceof Error ? err.message : String(err);
 							}
 							const remaining = cleanup?.preserved ?? [];
+							const removed = new Set(cleanup?.removed ?? []);
+							if (removed.size > 0 && safeEffectReceipt.publishedBranches) {
+								safeEffectReceipt.publishedBranches = safeEffectReceipt.publishedBranches.filter(
+									entry => !removed.has(entry.branchName),
+								);
+							}
 							if (remaining.length > 0) {
-								safeEffectReceipt.remainingBranches = [
-									...new Set([
-										...(safeEffectReceipt.remainingBranches ?? []),
-										...remaining.map(entry => entry.branchName),
-									]),
+								const reasons = new Map(remaining.map(entry => [entry.branchName, entry.reason]));
+								const published = safeEffectReceipt.publishedBranches ?? [];
+								const tracked = new Set(published.map(entry => entry.branchName));
+								safeEffectReceipt.publishedBranches = [
+									...published.map(entry => {
+										const reason = reasons.get(entry.branchName);
+										return reason ? { ...entry, reason } : entry;
+									}),
+									...remaining
+										.filter(entry => !tracked.has(entry.branchName))
+										.map(entry => ({ branchName: entry.branchName, reason: entry.reason })),
 								];
 								const refs = remaining.map(entry => `${entry.branchName} (${entry.reason})`).join(", ");
 								mergeSummary += `\n\n<system-notification>Applied task branches remain in the repository because cleanup did not remove them: ${refs}.</system-notification>`;
 							} else if (cleanupError) {
+								if (safeEffectReceipt.publishedBranches?.length) {
+									safeEffectReceipt.publishedBranches = safeEffectReceipt.publishedBranches.map(entry =>
+										entry.reason ? entry : { ...entry, reason: `cleanup failed: ${cleanupError}` },
+									);
+								}
 								mergeSummary += `\n\n<system-notification>Applied task branches were persisted but temporary branch cleanup failed: ${cleanupError}. Remaining temporary branch refs may require manual removal.</system-notification>`;
 							}
 						}
@@ -3514,14 +3575,16 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					})
 					.flatMap(r => r.nestedPatches!);
 				if (allNestedPatches.length > 0) {
+					let nestedApplyCompleted = false;
 					try {
 						this.#assertOwner();
 						throwIfAborted(signal);
 						await applyNestedPatches(repoRoot, allNestedPatches, this.#assertOwner, signal);
+						nestedApplyCompleted = true;
 						if (!baseline || !(await verifyNestedPatchesApplied(repoRoot, baseline, allNestedPatches))) {
 							throw new Error("Nested repository persistence proof failed");
 						}
-						safeEffectReceipt.nestedApplied = true;
+						safeEffectReceipt.nestedPatches = { outcome: "applied" };
 						for (const result of results) {
 							const rootApplied =
 								mergeMode !== "branch"
@@ -3542,14 +3605,30 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 								};
 							}
 						}
-					} catch {
+					} catch (nestedErr) {
 						changesApplied = false;
-						safeEffectReceipt.nestedApplied = false;
+						const rollbackFailed = nestedApplyCompleted
+							? undefined
+							: nestedErr instanceof NestedPatchApplyError && nestedErr.rollbackFailures.length > 0
+								? [...nestedErr.rollbackFailures]
+								: undefined;
+						const nestedReceipt: NonNullable<TaskSafeEffectReceipt["nestedPatches"]> = nestedApplyCompleted
+							? { outcome: "applied_unverified" }
+							: rollbackFailed
+								? { outcome: "rollback_failed", rollbackFailed }
+								: { outcome: "not_applied" };
+						safeEffectReceipt.nestedPatches = nestedReceipt;
+						const nestedOutcome = nestedReceipt.outcome;
 						for (const result of results) {
 							if (result.nestedPatches?.length) setRecoveryAvailable(result);
 						}
-						mergeSummary +=
-							"\n\n<system-notification>Some nested repository patches failed to apply; affected tasks remain recovery-only.</system-notification>";
+						const nestedNotification =
+							nestedOutcome === "rollback_failed"
+								? "Some nested repository patch rollback failed; changes may remain in the owner worktree and affected tasks remain recovery-only."
+								: nestedOutcome === "applied_unverified"
+									? "Some nested repository patches were applied but verification failed; check the owner worktree before retrying. Affected tasks remain recovery-only."
+									: "Some nested repository patches failed to apply; affected tasks remain recovery-only.";
+						mergeSummary += `\n\n<system-notification>${nestedNotification}</system-notification>`;
 						this.#assertOwner();
 						if (signal?.aborted) mergeSummary += "\nOperation aborted";
 					}

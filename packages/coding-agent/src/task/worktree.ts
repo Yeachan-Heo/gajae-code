@@ -266,6 +266,18 @@ export async function captureDeltaPatch(isolationDir: string, baseline: Worktree
 }
 
 /** Preflight every nested delta, then roll back earlier repositories if a later apply fails. */
+export class NestedPatchApplyError extends Error {
+	readonly appliedRepos: readonly string[];
+	readonly rollbackFailures: readonly string[];
+
+	constructor(message: string, details: { appliedRepos: readonly string[]; rollbackFailures: readonly string[] }) {
+		super(message);
+		this.name = "NestedPatchApplyError";
+		this.appliedRepos = [...details.appliedRepos];
+		this.rollbackFailures = [...details.rollbackFailures];
+	}
+}
+
 export async function applyNestedPatches(
 	repoRoot: string,
 	patches: NestedRepoPatch[],
@@ -310,6 +322,7 @@ export async function applyNestedPatches(
 			throwIfAborted(signal);
 		}
 	} catch (error) {
+		const appliedRepos = applied.map(entry => entry.relativePath);
 		const rollbackFailures: string[] = [];
 		for (const entry of applied.reverse()) {
 			try {
@@ -322,7 +335,10 @@ export async function applyNestedPatches(
 		const rollback = rollbackFailures.length
 			? `; rollback failed for: ${rollbackFailures.join(", ")}`
 			: "; earlier nested patches were rolled back";
-		throw new Error(`Nested repository patch application failed: ${message}${rollback}`);
+		throw new NestedPatchApplyError(`Nested repository patch application failed: ${message}${rollback}`, {
+			appliedRepos,
+			rollbackFailures,
+		});
 	}
 }
 
@@ -707,10 +723,18 @@ export async function mergeTaskBranches(
 				stashRestore = restored;
 				if (restored.preserved) {
 					stashPreserved = restored.preserved;
-					logger.warn("Preserved task stash after merge; exclusive stack ownership not proven", {
-						stashOid: restored.preserved.oid,
-						message: restored.preserved.message,
-					});
+					if (restored.cleanupFailure) {
+						logger.warn("Restored task stash but cleanup did not confirm removal; do not re-apply", {
+							stashOid: restored.preserved.oid,
+							message: restored.preserved.message,
+							cleanupFailure: restored.cleanupFailure,
+						});
+					} else {
+						logger.warn("Preserved task stash after merge; exclusive stack ownership not proven", {
+							stashOid: restored.preserved.oid,
+							message: restored.preserved.message,
+						});
+					}
 				}
 			} catch (err) {
 				// Restore conflicts mean the replayed changes clash with the user's

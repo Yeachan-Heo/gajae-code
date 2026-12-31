@@ -17,6 +17,7 @@ import {
 	getGitNoIndexNullPath,
 	getRepoRoot,
 	mergeTaskBranches,
+	NestedPatchApplyError,
 	parseIsolationMode,
 	serializeRecoveryPatchBundle,
 	verifyNestedPatchesApplied,
@@ -1418,5 +1419,132 @@ describe("worktree isolation helpers", () => {
 		const ourOid = ourEntries[0]!.split(" ")[0]!;
 		expect(result.stashPreserved?.oid).toBe(ourOid);
 		await expect(fs.stat(path.join(repo, "task.txt"))).rejects.toThrow();
+	});
+
+	it("lease boundary: stash apply success survives ref cleanup failure and reports cleanup failure", async () => {
+		const { repo } = await createGitRepo();
+		await fs.writeFile(path.join(repo, "merged.txt"), "local change\n");
+		const pushed = await gitUtils.stash.push(repo, "gjc-task-merge");
+		if (!pushed || "reason" in pushed) throw new Error("expected owned stash entry");
+		vi.spyOn(gitUtils.ref, "tryDelete").mockRejectedValueOnce(new Error("stash ref cleanup unreachable"));
+
+		const restored = await gitUtils.stash.restoreOwned(repo, pushed, { index: true });
+
+		expect(restored).toMatchObject({
+			applied: true,
+			dropped: false,
+			preserved: { oid: pushed.oid, message: pushed.message },
+			cleanupFailure: expect.stringContaining("stash ref cleanup unreachable"),
+		});
+		expect(await fs.readFile(path.join(repo, "merged.txt"), "utf8")).toBe("local change\n");
+		expect(await runGit(repo, ["stash", "list", "--format=%H %s"])).toContain(pushed.oid);
+	});
+
+	it("lease boundary: stash list failure after apply keeps applied result and reports cleanup failure", async () => {
+		const { repo } = await createGitRepo();
+		await fs.writeFile(path.join(repo, "merged.txt"), "local change\n");
+		const pushed = await gitUtils.stash.push(repo, "gjc-task-merge");
+		if (!pushed || "reason" in pushed) throw new Error("expected owned stash entry");
+		const realSpawn = Bun.spawn.bind(Bun);
+		let failCleanupList = true;
+		vi.spyOn(Bun, "spawn").mockImplementation(((command: string[], options?: Record<string, unknown>) => {
+			if (
+				failCleanupList &&
+				Array.isArray(command) &&
+				command[0] === "git" &&
+				typeof options?.cwd === "string" &&
+				options.cwd === repo &&
+				command.includes("stash") &&
+				command.includes("list") &&
+				command.includes("-2")
+			) {
+				failCleanupList = false;
+				return realSpawn(["git", "rev-parse", "--verify", "refs/gjc-missing-cleanup-list"], options as never);
+			}
+			return realSpawn(command, options as never);
+		}) as unknown as typeof Bun.spawn);
+
+		const restored = await gitUtils.stash.restoreOwned(repo, pushed, { index: true });
+
+		expect(restored).toMatchObject({
+			applied: true,
+			dropped: false,
+			preserved: { oid: pushed.oid, message: pushed.message },
+			cleanupFailure: expect.stringContaining("stash list failed after apply"),
+		});
+		expect(await fs.readFile(path.join(repo, "merged.txt"), "utf8")).toBe("local change\n");
+		expect(await runGit(repo, ["stash", "list", "--format=%H %s"])).toContain(pushed.oid);
+	});
+
+	it("lease boundary: merge reports applied stash with cleanup warning and never advises re-apply", async () => {
+		const { baseBranch, repo } = await createGitRepo();
+		const taskBranch = "task/stash-cleanup-lease";
+		await runGit(repo, ["checkout", "-b", taskBranch]);
+		await fs.writeFile(path.join(repo, "task.txt"), "applied\n");
+		await runGit(repo, ["add", "task.txt"]);
+		await runGit(repo, ["commit", "-m", "task change"]);
+		await runGit(repo, ["checkout", baseBranch]);
+		await fs.writeFile(path.join(repo, "merged.txt"), "local change\n");
+		vi.spyOn(gitUtils.ref, "tryDelete").mockRejectedValueOnce(new Error("stash ref delete failed"));
+
+		const result = await mergeTaskBranches(repo, [{ branchName: taskBranch, taskId: "stash-cleanup-lease" }]);
+
+		const stashEntries = (await runGit(repo, ["stash", "list", "--format=%H %s"])).split("\n");
+		const ourEntries = stashEntries.filter(line => line.includes("gjc-task-merge"));
+		expect(ourEntries).toHaveLength(1);
+		const ourOid = ourEntries[0]!.split(" ")[0]!;
+		expect(result.merged).toEqual([taskBranch]);
+		expect(result.failed).toEqual([]);
+		expect(result.conflict).toBeUndefined();
+		expect(result.restoreConflict).toBeUndefined();
+		expect(result.stashPreserved?.oid).toBe(ourOid);
+		expect(result.stashRestore).toMatchObject({
+			applied: true,
+			dropped: false,
+			preserved: { oid: ourOid, message: result.stashPreserved!.message },
+			cleanupFailure: expect.stringContaining("stash ref delete failed"),
+		});
+		expect(JSON.stringify(result)).not.toContain("git stash apply");
+		expect(await fs.readFile(path.join(repo, "task.txt"), "utf8")).toBe("applied\n");
+		expect(await fs.readFile(path.join(repo, "merged.txt"), "utf8")).toBe("local change\n");
+	});
+
+	it("lease boundary: nested rollback failure carries potentially applied repository paths", async () => {
+		const { repo } = await createGitRepo();
+		const nestedDirs = [path.join(repo, "nested-a"), path.join(repo, "nested-b")];
+		const patches: Array<{ relativePath: string; patch: string }> = [];
+		for (const [index, nested] of nestedDirs.entries()) {
+			await fs.mkdir(nested, { recursive: true });
+			await runGit(nested, ["init"]);
+			await runGit(nested, ["config", "user.email", "nested@example.com"]);
+			await runGit(nested, ["config", "user.name", "Nested"]);
+			await fs.writeFile(path.join(nested, "value.txt"), `base-${index}\n`);
+			await runGit(nested, ["add", "value.txt"]);
+			await runGit(nested, ["commit", "-m", "base"]);
+			await fs.writeFile(path.join(nested, "value.txt"), `task-${index}\n`);
+			patches.push({
+				relativePath: path.basename(nested),
+				patch: `${await runGit(nested, ["diff", "--binary", "--", "value.txt"])}\n`,
+			});
+			await runGit(nested, ["checkout", "--", "value.txt"]);
+		}
+		const realApply = gitUtils.patch.applyText.bind(gitUtils.patch);
+		vi.spyOn(gitUtils.patch, "applyText").mockImplementation(async (cwd, patch, options = {}) => {
+			if (!options.reverse && cwd === nestedDirs[1]) throw new Error("simulated later apply failure");
+			if (options.reverse && cwd === nestedDirs[0]) throw new Error("simulated rollback failure");
+			await realApply(cwd, patch, options);
+		});
+		let error: unknown;
+		try {
+			await applyNestedPatches(repo, patches);
+		} catch (err) {
+			error = err;
+		}
+
+		expect(error).toBeInstanceOf(NestedPatchApplyError);
+		const failure = error as NestedPatchApplyError;
+		expect(failure.appliedRepos).toEqual(["nested-a"]);
+		expect(failure.rollbackFailures).toEqual(["nested-a"]);
+		expect(await fs.readFile(path.join(nestedDirs[0]!, "value.txt"), "utf8")).toBe("task-0\n");
 	});
 });
