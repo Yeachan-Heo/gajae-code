@@ -42,6 +42,59 @@ export interface SpotlightScorer {
 	redactSource?(text: string): string;
 	/** True when regex secret masking needs the complete source before column caps split a match. */
 	usesRegexRedaction?(): boolean;
+	/** Why the most recent score() returned null, when the scorer can distinguish causes. */
+	lastSkipReason?(): string | undefined;
+	/** Per-call decision-model fallback diagnostics, when this scorer can invoke it. */
+	decisionFallbackMeta?(): SpotlightDecisionFallbackMeta | undefined;
+}
+
+export type SpotlightSkipReason =
+	| "disabled"
+	| "too-small"
+	| "no-match"
+	| "all-protected"
+	| "no-saving"
+	| "artifact-failure"
+	| "aborted"
+	| "not-eligible"
+	| "scorer-error"
+	| "candidate-bound"
+	| "decision-cap"
+	| "decision-no-match"
+	| "decision-all-relevant"
+	| "decision-failed"
+	| "enumerative-request";
+
+export interface SpotlightDecisionFallbackMeta {
+	readonly enabled: boolean;
+	readonly attempted: boolean;
+	readonly outcome?: "selected" | "no-match" | "all-relevant" | "failed" | "capped" | "aborted";
+	readonly backend?: "openai" | "typesafe";
+	readonly blocks?: number;
+	readonly requests?: number;
+	readonly inputTokens?: number;
+	readonly outputTokens?: number;
+	readonly totalTokens?: number;
+	readonly cachedInputTokens?: number;
+	readonly elapsedMs?: number;
+	readonly errorCode?: string;
+}
+
+/** Local-only Spotlight decision metadata persisted with a tool result (never model-visible). */
+export interface SpotlightDecisionMeta {
+	readonly version: 1;
+	readonly enabled: boolean;
+	readonly outcome: "shaped" | "skipped";
+	readonly reason?: SpotlightSkipReason | string;
+	readonly sourceBytes: number;
+	readonly triggerBytes?: number;
+	readonly candidateLines?: number;
+	readonly protectedLines?: number;
+	/** Effective scorer selected for this call, recorded locally as run-proof metadata. */
+	readonly scorer?: "bm25" | "http";
+	/** Whether a Spotlight HTTP endpoint URL was configured for this call. */
+	readonly urlConfigured?: boolean;
+	readonly decisionFallback?: SpotlightDecisionFallbackMeta;
 }
 
 /** Per-result shaping statistics persisted with the tool result metadata. */

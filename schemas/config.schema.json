@@ -2479,6 +2479,39 @@
 					"type": "number",
 					"description": "Minimum trigger floor. Search results trigger at max(this floor, 2,600 bytes) and Bash output at max(this floor, 3,900 bytes); smaller results are left untouched.",
 					"default": 2600
+				},
+				"decision": {
+					"type": "object",
+					"properties": {
+						"enabled": {
+							"type": "boolean",
+							"description": "Opt-in outbound fallback when local BM25 has no signal on a large result. Sends bounded blocks of tool output lines to the selected decision provider only when explicitly enabled; off means zero decision requests. Uses existing provider credentials and outbound secret redaction. On failure or timeout the result stays today's output unchanged.",
+							"default": false
+						},
+						"backend": {
+							"type": "string",
+							"enum": [
+								"openai",
+								"typesafe"
+							],
+							"description": "Decision provider for the opt-in fallback: openai uses the existing OpenAI credential/base-URL resolution; typesafe uses the existing TypeSafe credential resolution.",
+							"default": "openai"
+						},
+						"model": {
+							"type": "string",
+							"description": "Optional model override for the opt-in decision fallback. Empty uses the backend default (gpt-6-luna for openai, jev-latest for typesafe)."
+						},
+						"baseUrl": {
+							"type": "string",
+							"description": "Optional base URL for the opt-in decision fallback. Empty uses existing OpenAI base-URL resolution for openai or https://api.typesafe.ai for typesafe. Only set a loopback/local fake server unless you intend to send tool output to that endpoint."
+						},
+						"timeoutMs": {
+							"type": "number",
+							"description": "Time budget for the opt-in decision-model fallback, capped at 30,000 ms. On timeout the result stays today's output unchanged.",
+							"default": 10000
+						}
+					},
+					"additionalProperties": false
 				}
 			},
 			"additionalProperties": false

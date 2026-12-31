@@ -4,6 +4,7 @@
  * Uses brush-core via native bindings for shell execution.
  */
 import * as fs from "node:fs/promises";
+import type { DecisionCredentialStore } from "@gajae-code/ai/decision-client";
 import type {
 	MinimizerOptions,
 	Shell as NativeShell,
@@ -32,11 +33,14 @@ import {
 	loadOutboundSecretSnapshot,
 	type OutboundSecretSnapshot,
 	resolveSpotlightConfig,
+	resolveSpotlightDecisionConfig,
 	type SpotlightConfig,
+	type SpotlightDecisionAuthContext,
+	spotlightConfigProof,
 	spotlightTriggerBytes,
 } from "../spotlight/config";
-import { countSpotlightSourceNewlines, shapeSpotlightResult } from "../spotlight/shape";
-import type { SpotlightCallContext, SpotlightShapingMeta } from "../spotlight/types";
+import { countSpotlightSourceNewlines, shapeSpotlightResultDetailed } from "../spotlight/shape";
+import type { SpotlightCallContext, SpotlightDecisionMeta, SpotlightShapingMeta } from "../spotlight/types";
 import { type ConfineNetworkMode, sandboxedShellCommand } from "../tools/confine-sandbox";
 import { confineSourceWorkerRefusal } from "../tools/confine-source-worker";
 import {
@@ -427,6 +431,9 @@ export interface BashExecutorOptions {
 		| (() => SpotlightCallContext | undefined | Promise<SpotlightCallContext | undefined>);
 	/** Stable secrets captured at tool admission for the Spotlight scorer and call context. */
 	spotlightSecretSnapshot?: OutboundSecretSnapshot;
+	/** Existing provider credential access for the opt-in decision fallback. */
+	spotlightAuthStorage?: DecisionCredentialStore;
+	spotlightCredentialSessionId?: string;
 	/**
 	 * True when the caller (for example BashTool) appends the standard truncation
 	 * notice before showing a result to the model. Used so Spotlight measures and
@@ -451,6 +458,8 @@ export interface BashResult {
 	artifactFailureDiagnostic?: string;
 	/** Present when Spotlight rank-based shaping produced this output. */
 	shaping?: SpotlightShapingMeta;
+	/** Local-only Spotlight shaped/skipped decision metadata. */
+	spotlight?: SpotlightDecisionMeta;
 }
 
 const shellSessions = new Map<string, Shell>();
@@ -595,6 +604,11 @@ export interface BashSpotlightShapeResult {
 	outputBytes: number;
 }
 
+export interface BashSpotlightOutcome {
+	readonly shaped?: BashSpotlightShapeResult;
+	readonly decision: SpotlightDecisionMeta;
+}
+
 export async function shapeBashWithSpotlight(input: {
 	settings: Settings;
 	config: SpotlightConfig;
@@ -607,40 +621,67 @@ export async function shapeBashWithSpotlight(input: {
 	};
 	artifactPublisher: TerminalArtifactPublisher | undefined;
 	secretSnapshot?: OutboundSecretSnapshot;
+	decisionAuth?: SpotlightDecisionAuthContext;
 	signal: AbortSignal | undefined;
-}): Promise<BashSpotlightShapeResult | undefined> {
+}): Promise<BashSpotlightOutcome> {
+	const sourceBytes = Buffer.byteLength(input.sourceText, "utf-8");
+	const triggerBytes = spotlightTriggerBytes(input.config, "bash");
+	const fallbackEnabled =
+		input.config.url === undefined && resolveSpotlightDecisionConfig(input.settings) !== undefined;
+	const stamp = (decision: SpotlightDecisionMeta): SpotlightDecisionMeta => ({
+		...decision,
+		...spotlightConfigProof(input.config),
+	});
+	const skip = (reason: string): BashSpotlightOutcome => ({
+		decision: stamp({
+			version: 1,
+			enabled: true,
+			outcome: "skipped",
+			reason,
+			sourceBytes,
+			triggerBytes,
+			decisionFallback: { enabled: fallbackEnabled, attempted: false },
+		}),
+	});
 	try {
-		if (input.signal?.aborted) return undefined;
-		const sourceBytes = Buffer.byteLength(input.sourceText, "utf-8");
-		if (sourceBytes === 0 || sourceBytes > DEFAULT_ARTIFACT_MAX_BYTES) return undefined;
-		if (sourceBytes < spotlightTriggerBytes(input.config, "bash")) return undefined;
-		if (Buffer.byteLength(input.baselineText, "utf-8") <= 0) return undefined;
-		if (isJsonProtocolText(input.sourceText)) return undefined;
+		if (input.signal?.aborted) return skip("aborted");
+		if (sourceBytes === 0 || sourceBytes < triggerBytes) return skip("too-small");
+		if (sourceBytes > DEFAULT_ARTIFACT_MAX_BYTES) return skip("too-large");
+		if (Buffer.byteLength(input.baselineText, "utf-8") <= 0) return skip("no-saving");
+		if (isJsonProtocolText(input.sourceText)) return skip("not-eligible");
 
 		const baselineArtifactComplete =
 			input.baseline.artifactId !== undefined &&
 			(input.baseline.artifactTruncatedBytes ?? 0) <= 0 &&
 			input.baseline.artifactFailureDiagnostic === undefined;
-		if (input.baseline.artifactId && !baselineArtifactComplete) return undefined;
+		if (input.baseline.artifactId && !baselineArtifactComplete) return skip("artifact-failure");
 		if (baselineArtifactComplete) {
 			// The baseline artifact is the raw stream while shaping lines come from the
 			// processed stream. Only claim artifact line numbers when both line structures match.
 			const rawNewlines = Math.max(0, input.baseline.totalLines - 1);
-			if (countSpotlightSourceNewlines(input.sourceText) !== rawNewlines) return undefined;
+			if (countSpotlightSourceNewlines(input.sourceText) !== rawNewlines) return skip("not-eligible");
 		}
 
-		const scorer = await createSpotlightScorer(input.settings, input.config, input.secretSnapshot);
-		if (!scorer) return undefined;
+		const scorer = await createSpotlightScorer(
+			input.settings,
+			input.config,
+			input.secretSnapshot,
+			input.decisionAuth,
+		);
+		if (!scorer) return skip("scorer-error");
 		// Column caps can split a regex-configured secret before whole-source redaction
 		// sees it, leaving an unmatchable prefix. Refuse scoring when cuts occurred.
-		if ((input.baseline.columnTruncatedLines ?? 0) > 0 && scorer.usesRegexRedaction?.() === true) return undefined;
+		if ((input.baseline.columnTruncatedLines ?? 0) > 0 && scorer.usesRegexRedaction?.() === true) {
+			return skip("not-eligible");
+		}
 
 		const existingArtifactId = baselineArtifactComplete ? input.baseline.artifactId : undefined;
-		if (!existingArtifactId && (input.baseline.artifactFailureDiagnostic || !input.artifactPublisher))
-			return undefined;
+		if (!existingArtifactId && (input.baseline.artifactFailureDiagnostic || !input.artifactPublisher)) {
+			return skip("artifact-failure");
+		}
 		const artifactPublisher = input.artifactPublisher;
 
-		const shaped = await shapeSpotlightResult({
+		const outcome = await shapeSpotlightResultDetailed({
 			text: input.sourceText,
 			baselineText: input.baselineText,
 			baselineTruncated: input.baselineTruncated,
@@ -673,17 +714,21 @@ export async function shapeBashWithSpotlight(input: {
 						},
 			},
 		});
-		if (!shaped) return undefined;
+		const shaped = outcome.shaped;
+		if (!shaped) return { decision: stamp(outcome.decision) };
 		const outputBytes = Buffer.byteLength(shaped.text, "utf-8");
 		return {
-			text: shaped.text,
-			meta: shaped.meta,
-			artifactId: shaped.meta.artifactId,
-			outputLines: outputLineCount(shaped.text),
-			outputBytes,
+			shaped: {
+				text: shaped.text,
+				meta: shaped.meta,
+				artifactId: shaped.meta.artifactId,
+				outputLines: outputLineCount(shaped.text),
+				outputBytes,
+			},
+			decision: stamp(outcome.decision),
 		};
 	} catch {
-		return undefined;
+		return skip("scorer-error");
 	}
 }
 
@@ -1102,22 +1147,21 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		const spotlightSource = spotlightRequested && !minimized ? sink.peekProcessedOutput() : undefined;
 		const summary = await sink.dump();
 		let spotlightShape: BashSpotlightShapeResult | undefined;
-		if (
-			spotlightConfig &&
-			!spotlightSecretSnapshotFailed &&
-			spotlightSource?.complete &&
-			spotlightSource.text.length > 0 &&
-			Buffer.byteLength(spotlightSource.text, "utf-8") >= spotlightTriggerBytes(spotlightConfig, "bash")
-		) {
+		let spotlightDecision: SpotlightDecisionMeta;
+		const decisionFallbackEnabled =
+			spotlightConfig !== undefined &&
+			spotlightConfig.url === undefined &&
+			resolveSpotlightDecisionConfig(settings) !== undefined;
+		if (spotlightConfig && spotlightSource?.complete && spotlightSource.text.length > 0 && !minimized) {
 			const context =
 				typeof spotlightContextOption === "function" ? await spotlightContextOption() : spotlightContextOption;
-			if (context) {
+			if (context && !spotlightSecretSnapshotFailed) {
 				const baselineMeta = new OutputMetaBuilder();
 				baselineMeta.truncationFromSummary(summary, { direction: "tail" });
 				const baselineText = options?.baselineIncludesTruncationNotice
 					? `${summary.output}${formatOutputNotice(baselineMeta.get())}`
 					: summary.output;
-				spotlightShape = await shapeBashWithSpotlight({
+				const outcome = await shapeBashWithSpotlight({
 					settings,
 					config: spotlightConfig,
 					context,
@@ -1127,9 +1171,57 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 					baseline: summary,
 					artifactPublisher: options?.artifactPublisher,
 					secretSnapshot: spotlightSecretSnapshot,
+					decisionAuth: {
+						...(options?.spotlightAuthStorage === undefined ? {} : { authStorage: options.spotlightAuthStorage }),
+						...(options?.spotlightCredentialSessionId === undefined
+							? {}
+							: { credentialSessionId: options.spotlightCredentialSessionId }),
+					},
 					signal: options?.signal,
 				});
+				spotlightShape = outcome.shaped;
+				spotlightDecision = outcome.decision;
+			} else {
+				spotlightDecision = {
+					version: 1,
+					enabled: true,
+					outcome: "skipped",
+					reason: spotlightSecretSnapshotFailed ? "scorer-error" : "not-eligible",
+					sourceBytes: Buffer.byteLength(spotlightSource.text, "utf-8"),
+					triggerBytes: spotlightTriggerBytes(spotlightConfig, "bash"),
+					...spotlightConfigProof(spotlightConfig),
+					decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
+				};
 			}
+		} else if (!spotlightConfig) {
+			spotlightDecision = {
+				version: 1,
+				enabled: false,
+				outcome: "skipped",
+				reason: "disabled",
+				sourceBytes: summary.outputBytes ?? summary.totalBytes,
+				urlConfigured: false,
+				decisionFallback: { enabled: false, attempted: false },
+			};
+		} else {
+			const sourceText = spotlightSource?.text ?? "";
+			const reason = minimized
+				? "not-eligible"
+				: sourceText.length === 0
+					? "too-small"
+					: Buffer.byteLength(sourceText, "utf-8") < spotlightTriggerBytes(spotlightConfig, "bash")
+						? "too-small"
+						: "not-eligible";
+			spotlightDecision = {
+				version: 1,
+				enabled: true,
+				outcome: "skipped",
+				reason,
+				sourceBytes: Buffer.byteLength(sourceText, "utf-8"),
+				triggerBytes: spotlightTriggerBytes(spotlightConfig, "bash"),
+				...spotlightConfigProof(spotlightConfig),
+				decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
+			};
 		}
 		const saveNotice = minimizedSaveResult ? minimizedSaveNotice(minimizedSaveResult, summary) : undefined;
 		const artifactFailureDiagnostic =
@@ -1153,6 +1245,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				: {}),
 			...(artifactFailureDiagnostic !== undefined ? { artifactFailureDiagnostic } : {}),
 			...(saveNotice ? { output: appendModelNotice(summary.output, saveNotice) } : {}),
+			spotlight: spotlightDecision,
 		};
 	} catch (err) {
 		resetSession = true;

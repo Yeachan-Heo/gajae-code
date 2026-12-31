@@ -1,7 +1,7 @@
 import type { AgentToolResult } from "@gajae-code/agent-core";
 import type { ImageContent, TextContent } from "@gajae-code/ai/core";
 import type { OutputSummary, ReadWindow, TruncationResult } from "../session/streaming-output";
-import type { SpotlightShapingMeta } from "../spotlight/types";
+import type { SpotlightDecisionMeta, SpotlightShapingMeta } from "../spotlight/types";
 import type {
 	OutputMeta,
 	TruncationMeta,
@@ -94,6 +94,11 @@ export class ToolResultBuilder<TDetails extends DetailsWithMeta> {
 
 	shaping(meta: SpotlightShapingMeta): this {
 		this.#meta.shaping(meta);
+		return this;
+	}
+
+	spotlightDecision(meta: SpotlightDecisionMeta): this {
+		this.#meta.spotlightDecision(meta);
 		return this;
 	}
 

@@ -3060,6 +3060,67 @@ export const SETTINGS_SCHEMA = {
 			],
 		},
 	},
+	"spotlight.decision.enabled": {
+		type: "boolean",
+		default: false,
+		ui: {
+			tab: "tools",
+			label: "Spotlight decision-model fallback",
+			description:
+				"Opt-in outbound fallback when local BM25 has no signal on a large result. Sends bounded blocks of tool output lines to the selected decision provider only when explicitly enabled; off means zero decision requests. Uses existing provider credentials and outbound secret redaction. On failure or timeout the result stays today's output unchanged.",
+		},
+	},
+	"spotlight.decision.backend": {
+		type: "enum",
+		values: ["openai", "typesafe"] as const,
+		default: "openai",
+		ui: {
+			tab: "tools",
+			label: "Spotlight decision-model backend",
+			description:
+				"Decision provider for the opt-in fallback: openai uses the existing OpenAI credential/base-URL resolution; typesafe uses the existing TypeSafe credential resolution.",
+			options: [
+				{ value: "openai", label: "OpenAI Decisions" },
+				{ value: "typesafe", label: "TypeSafe System One" },
+			],
+		},
+	},
+	"spotlight.decision.model": {
+		type: "string",
+		default: undefined,
+		ui: {
+			tab: "tools",
+			label: "Spotlight decision-model name",
+			description:
+				"Optional model override for the opt-in decision fallback. Empty uses the backend default (gpt-6-luna for openai, jev-latest for typesafe).",
+		},
+	},
+	"spotlight.decision.baseUrl": {
+		type: "string",
+		default: undefined,
+		ui: {
+			tab: "tools",
+			label: "Spotlight decision-model base URL",
+			description:
+				"Optional base URL for the opt-in decision fallback. Empty uses existing OpenAI base-URL resolution for openai or https://api.typesafe.ai for typesafe. Only set a loopback/local fake server unless you intend to send tool output to that endpoint.",
+		},
+	},
+	"spotlight.decision.timeoutMs": {
+		type: "number",
+		default: 10_000,
+		ui: {
+			tab: "tools",
+			label: "Spotlight decision-model timeout (ms)",
+			description:
+				"Time budget for the opt-in decision-model fallback, capped at 30,000 ms. On timeout the result stays today's output unchanged.",
+			options: [
+				{ value: "2000", label: "2 s" },
+				{ value: "5000", label: "5 s" },
+				{ value: "10000", label: "10 s" },
+				{ value: "30000", label: "30 s" },
+			],
+		},
+	},
 
 	// Eval (per-backend toggles; add more as new backends ship, e.g. eval.ts)
 	"eval.py": {

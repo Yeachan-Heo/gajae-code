@@ -9,7 +9,6 @@
 import { bm25Idf, bm25TermWeight, tokenizeSearchText } from "../utils/bm25";
 import type { SpotlightCallContext, SpotlightScorer } from "./types";
 
-/** Weighted query fields; recent request outranks the first request, explicit terms outrank both. */
 /**
  * Maximum candidate lines the local scorer will index. Larger results fall back
  * to today's unshaped output instead of allocating per-line token maps without bound.
@@ -51,9 +50,15 @@ export function buildBm25Query(context: SpotlightCallContext): Map<string, numbe
 }
 
 export class Bm25SpotlightScorer implements SpotlightScorer {
+	#lastSkipReason: string | undefined;
+
 	/** Local scoring has no outbound redaction contract. */
 	usesRegexRedaction(): boolean {
 		return false;
+	}
+
+	lastSkipReason(): string | undefined {
+		return this.#lastSkipReason;
 	}
 
 	async score(
@@ -61,11 +66,21 @@ export class Bm25SpotlightScorer implements SpotlightScorer {
 		context: SpotlightCallContext,
 		signal?: AbortSignal,
 	): Promise<readonly number[] | null> {
+		this.#lastSkipReason = undefined;
 		if (items.length === 0) return [];
-		if (items.length > SPOTLIGHT_BM25_MAX_CANDIDATES) return null;
-		if (signal?.aborted) return null;
+		if (items.length > SPOTLIGHT_BM25_MAX_CANDIDATES) {
+			this.#lastSkipReason = "candidate-bound";
+			return null;
+		}
+		if (signal?.aborted) {
+			this.#lastSkipReason = "aborted";
+			return null;
+		}
 		const query = buildBm25Query(context);
-		if (query.size === 0) return null;
+		if (query.size === 0) {
+			this.#lastSkipReason = "no-match";
+			return null;
+		}
 
 		const documentCount = items.length;
 		const termFrequencies: Array<Map<string, number>> = [];
@@ -74,7 +89,10 @@ export class Bm25SpotlightScorer implements SpotlightScorer {
 		let totalDocumentLength = 0;
 
 		for (let index = 0; index < items.length; index++) {
-			if (index > 0 && index % 256 === 0 && signal?.aborted) return null;
+			if (index > 0 && index % 256 === 0 && signal?.aborted) {
+				this.#lastSkipReason = "aborted";
+				return null;
+			}
 			const item = items[index]!;
 			const tokens = tokenizeSearchText(item);
 			documentLengths.push(tokens.length);
@@ -89,7 +107,10 @@ export class Bm25SpotlightScorer implements SpotlightScorer {
 			}
 			termFrequencies.push(frequencies);
 		}
-		if (documentFrequencies.size === 0) return null;
+		if (documentFrequencies.size === 0) {
+			this.#lastSkipReason = "no-match";
+			return null;
+		}
 
 		const averageLength = totalDocumentLength / documentCount || 1;
 		const idfByTerm = new Map<string, number>();
@@ -100,7 +121,10 @@ export class Bm25SpotlightScorer implements SpotlightScorer {
 		const scores: number[] = [];
 		let allEqual = true;
 		for (let i = 0; i < items.length; i++) {
-			if (i > 0 && i % 256 === 0 && signal?.aborted) return null;
+			if (i > 0 && i % 256 === 0 && signal?.aborted) {
+				this.#lastSkipReason = "aborted";
+				return null;
+			}
 			const frequencies = termFrequencies[i]!;
 			let score = 0;
 			const itemLength = documentLengths[i]!;
@@ -112,11 +136,11 @@ export class Bm25SpotlightScorer implements SpotlightScorer {
 			scores.push(score);
 		}
 
-		if (allEqual) return null;
+		if (allEqual) {
+			this.#lastSkipReason = "no-match";
+			return null;
+		}
 
-		// Extension point: a future cheap-model fallback could score lines when
-		// BM25 has no lexical signal (the two null paths above). Deliberately not
-		// implemented in this version.
 		return scores;
 	}
 }

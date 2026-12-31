@@ -1611,7 +1611,7 @@ describe("Spotlight synthetic real-path table", () => {
 				noise: 0,
 				capturedTokens: 12184,
 				shownTodayTokens: 3035,
-				shownSpotlightTokens: 477,
+				shownSpotlightTokens: 485,
 			},
 			{
 				tool: "search",
@@ -1619,7 +1619,7 @@ describe("Spotlight synthetic real-path table", () => {
 				noise: 0.02,
 				capturedTokens: 12184,
 				shownTodayTokens: 3035,
-				shownSpotlightTokens: 477,
+				shownSpotlightTokens: 485,
 			},
 			{
 				tool: "bash",
@@ -1643,7 +1643,7 @@ describe("Spotlight synthetic real-path table", () => {
 				noise: 0,
 				capturedTokens: 60944,
 				shownTodayTokens: 3024,
-				shownSpotlightTokens: 480,
+				shownSpotlightTokens: 485,
 			},
 			{
 				tool: "search",
@@ -1651,7 +1651,7 @@ describe("Spotlight synthetic real-path table", () => {
 				noise: 0.02,
 				capturedTokens: 60944,
 				shownTodayTokens: 3024,
-				shownSpotlightTokens: 480,
+				shownSpotlightTokens: 485,
 			},
 			{
 				tool: "bash",

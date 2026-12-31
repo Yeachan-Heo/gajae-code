@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@gajae-code/agent-core";
+import type { DecisionCredentialStore } from "@gajae-code/ai/decision-client";
 import type { Component } from "@gajae-code/tui";
 import { getKeybindings, ImageProtocol, TERMINAL, Text, visibleWidth } from "@gajae-code/tui";
 import { getProjectDir, getTrustedHomeDir, isEnoent, logger, prompt } from "@gajae-code/utils";
@@ -1145,6 +1146,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			details.activity = options.activity;
 		}
 		const resultBuilder = toolResult(details).text(outputText).retention("bash");
+		const spotlightMeta = "spotlight" in result ? (result as BashResult).spotlight : undefined;
+		if (spotlightMeta) resultBuilder.spotlightDecision(spotlightMeta);
 		const shapingMeta = "shaping" in result ? (result as BashResult).shaping : undefined;
 		if (shapingMeta) {
 			const shapedResult = result as BashResult;
@@ -1227,6 +1230,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		| {
 				readonly context: () => Promise<SpotlightCallContext | undefined>;
 				readonly secretSnapshot: OutboundSecretSnapshot | undefined;
+				readonly authStorage: DecisionCredentialStore | undefined;
+				readonly credentialSessionId: string | undefined;
 		  }
 		| undefined
 	> {
@@ -1248,6 +1253,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		}
 		return {
 			secretSnapshot,
+			authStorage: ctx?.modelRegistry?.authStorage as DecisionCredentialStore | undefined,
+			credentialSessionId: ctx?.credentialSessionId,
 			context: async () => {
 				let redact = admissionRedactor?.redact;
 				if (settings.get("secrets.enabled") === true) {
@@ -1292,6 +1299,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		/** Lazy Spotlight call context for shaping large Bash output when enabled. */
 		spotlightContext?: () => SpotlightCallContext | undefined | Promise<SpotlightCallContext | undefined>;
 		spotlightSecretSnapshot?: OutboundSecretSnapshot;
+		spotlightAuthStorage?: DecisionCredentialStore;
+		spotlightCredentialSessionId?: string;
 	}): ManagedBashJobHandle {
 		const manager = this.#resolveOwnedJobManager();
 		if (!manager) {
@@ -1375,6 +1384,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 									publishBashOriginalArtifact(options.artifactPublication, originalText),
 								spotlightContext: options.spotlightContext,
 								spotlightSecretSnapshot: options.spotlightSecretSnapshot,
+								spotlightAuthStorage: options.spotlightAuthStorage,
+								spotlightCredentialSessionId: options.spotlightCredentialSessionId,
 							});
 					executionResult = result;
 					awaitingInput.dispose();
@@ -2230,6 +2241,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				activity,
 				spotlightContext: spotlightInvocation?.context,
 				spotlightSecretSnapshot: spotlightInvocation?.secretSnapshot,
+				spotlightAuthStorage: spotlightInvocation?.authStorage,
+				spotlightCredentialSessionId: spotlightInvocation?.credentialSessionId,
 			});
 			const jobGeneration = asyncManager.getJob(job.jobId)?.generation ?? job.jobId;
 			job.setBackgrounded(true);
@@ -2292,6 +2305,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				activity,
 				spotlightContext: spotlightInvocation?.context,
 				spotlightSecretSnapshot: spotlightInvocation?.secretSnapshot,
+				spotlightAuthStorage: spotlightInvocation?.authStorage,
+				spotlightCredentialSessionId: spotlightInvocation?.credentialSessionId,
 			});
 			const jobGeneration = ownedManager.getJob(job.jobId)?.generation ?? job.jobId;
 			if (startBackgrounded) {
@@ -2832,7 +2847,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						const baselineMeta = new OutputMetaBuilder();
 						baselineMeta.truncationFromSummary(prepared.summary, { direction: "tail" });
 						const baselineText = `${prepared.summary.output}${formatOutputNotice(baselineMeta.get())}`;
-						const spotlightShape = await shapeBashWithSpotlight({
+						const spotlightOutcome = await shapeBashWithSpotlight({
 							settings: this.session.settings,
 							config: spotlightConfig,
 							context,
@@ -2842,8 +2857,18 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							baseline: prepared.summary,
 							artifactPublisher: createBashArtifactPublisher(artifactPublication),
 							secretSnapshot: spotlightInvocation?.secretSnapshot,
+							decisionAuth: {
+								...(spotlightInvocation?.authStorage === undefined
+									? {}
+									: { authStorage: spotlightInvocation.authStorage }),
+								...(spotlightInvocation?.credentialSessionId === undefined
+									? {}
+									: { credentialSessionId: spotlightInvocation.credentialSessionId }),
+							},
 							signal: runSignal ?? signal,
 						});
+						bridgeResult = { ...bridgeResult, spotlight: spotlightOutcome.decision };
+						const spotlightShape = spotlightOutcome.shaped;
 						if (spotlightShape) {
 							bridgeResult = {
 								...bridgeResult,
@@ -3285,6 +3310,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					onMinimizedSave: originalText => publishBashOriginalArtifact(artifactPublication, originalText),
 					spotlightContext: spotlightInvocation?.context,
 					spotlightSecretSnapshot: spotlightInvocation?.secretSnapshot,
+					spotlightAuthStorage: spotlightInvocation?.authStorage,
+					spotlightCredentialSessionId: spotlightInvocation?.credentialSessionId,
 					baselineIncludesTruncationNotice: true,
 					ignoreShellPrefix: this.#isolateRestrictedShell() || directMasterSpawn,
 					// Even an ordinary command name could be a destructive snapshot alias.

@@ -1,6 +1,7 @@
 /**
  * Spotlight settings resolution and outbound scorer creation.
  */
+import type { DecisionBackend, DecisionCredentialStore } from "@gajae-code/ai/decision-client";
 import type { Settings } from "../config/settings";
 import {
 	collectEnvSecrets,
@@ -10,7 +11,12 @@ import {
 } from "../secrets";
 import { Bm25SpotlightScorer } from "./bm25";
 import { HttpSpotlightScorer } from "./client";
-import type { SpotlightScorer } from "./types";
+import {
+	Bm25DecisionFallbackScorer,
+	SPOTLIGHT_DECISION_TIMEOUT_DEFAULT_MS,
+	SPOTLIGHT_DECISION_TIMEOUT_MAX_MS,
+} from "./decision-scorer";
+import type { SpotlightDecisionMeta, SpotlightScorer } from "./types";
 
 /** Built-in search-type tools whose large text results Spotlight may shape. */
 export const SPOTLIGHT_SEARCH_TOOLS: ReadonlySet<string> = new Set(["search", "find", "ast_grep"]);
@@ -28,6 +34,44 @@ export interface SpotlightConfig {
 	readonly url?: string;
 	readonly timeoutMs: number;
 	readonly minBytes: number;
+}
+
+export interface SpotlightDecisionConfig {
+	readonly enabled: true;
+	readonly backend: DecisionBackend;
+	readonly model?: string;
+	readonly baseUrl?: string;
+	readonly timeoutMs: number;
+}
+
+/** Resolve the opt-in decision fallback settings; undefined unless explicitly enabled. */
+export function resolveSpotlightDecisionConfig(settings: Settings | undefined): SpotlightDecisionConfig | undefined {
+	if (!settings?.get("spotlight.decision.enabled")) return undefined;
+	const rawBackend = settings.get("spotlight.decision.backend");
+	const backend: DecisionBackend = rawBackend === "typesafe" ? "typesafe" : "openai";
+	const rawModel = settings.get("spotlight.decision.model");
+	const model = typeof rawModel === "string" && rawModel.trim().length > 0 ? rawModel.trim() : undefined;
+	const rawBaseUrl = settings.get("spotlight.decision.baseUrl");
+	const baseUrl = typeof rawBaseUrl === "string" && rawBaseUrl.trim().length > 0 ? rawBaseUrl.trim() : undefined;
+	const configuredTimeout = Math.trunc(
+		settings.get("spotlight.decision.timeoutMs") ?? SPOTLIGHT_DECISION_TIMEOUT_DEFAULT_MS,
+	);
+	const timeoutMs = Math.min(
+		SPOTLIGHT_DECISION_TIMEOUT_MAX_MS,
+		Math.max(1, Number.isFinite(configuredTimeout) ? configuredTimeout : SPOTLIGHT_DECISION_TIMEOUT_DEFAULT_MS),
+	);
+	return {
+		enabled: true,
+		backend,
+		...(model === undefined ? {} : { model }),
+		...(baseUrl === undefined ? {} : { baseUrl }),
+		timeoutMs,
+	};
+}
+
+/** Local proof fields stamped on every decision produced under a resolved Spotlight config. */
+export function spotlightConfigProof(config: SpotlightConfig): Pick<SpotlightDecisionMeta, "scorer" | "urlConfigured"> {
+	return { scorer: config.url === undefined ? "bm25" : "http", urlConfigured: config.url !== undefined };
 }
 
 /** Effective shaping trigger: the configured floor raised to the tool's own trigger. */
@@ -139,12 +183,41 @@ export async function createOutboundRedactor(
  * returns the HTTP scorer, or undefined when secret redaction cannot be
  * prepared so unredacted tool output is never sent.
  */
+export interface SpotlightDecisionAuthContext {
+	readonly authStorage?: DecisionCredentialStore;
+	readonly credentialSessionId?: string;
+}
+
 export async function createSpotlightScorer(
 	settings: Settings,
 	config: SpotlightConfig,
 	secretSnapshot?: OutboundSecretSnapshot,
+	decisionAuth?: SpotlightDecisionAuthContext,
 ): Promise<SpotlightScorer | undefined> {
-	if (!config.url) return new Bm25SpotlightScorer();
+	if (!config.url) {
+		const decisionConfig = resolveSpotlightDecisionConfig(settings);
+		if (!decisionConfig) return new Bm25SpotlightScorer();
+		let redactor: OutboundRedactor | undefined;
+		let setupError: string | undefined;
+		try {
+			redactor = await createOutboundRedactor(settings, secretSnapshot);
+		} catch {
+			setupError = "redaction_failed";
+		}
+		return new Bm25DecisionFallbackScorer({
+			backend: decisionConfig.backend,
+			...(decisionConfig.model === undefined ? {} : { model: decisionConfig.model }),
+			...(decisionConfig.baseUrl === undefined ? {} : { baseUrl: decisionConfig.baseUrl }),
+			...(decisionAuth?.authStorage === undefined ? {} : { authStorage: decisionAuth.authStorage }),
+			...(decisionAuth?.credentialSessionId === undefined
+				? {}
+				: { credentialSessionId: decisionAuth.credentialSessionId }),
+			redact: redactor?.redact,
+			hasRegexRedaction: redactor?.hasRegex ?? false,
+			timeoutMs: decisionConfig.timeoutMs,
+			setupError,
+		});
+	}
 	try {
 		const redactor = await createOutboundRedactor(settings, secretSnapshot);
 		return new HttpSpotlightScorer({

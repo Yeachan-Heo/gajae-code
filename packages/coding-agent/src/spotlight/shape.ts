@@ -12,7 +12,15 @@
  */
 import { estimateTextTokensHeuristic } from "@gajae-code/agent-core/compaction";
 import { SPOTLIGHT_BASH_TRIGGER_BYTES, SPOTLIGHT_SEARCH_TRIGGER_BYTES } from "./config";
-import type { SpotlightCallContext, SpotlightOmittedRange, SpotlightScorer, SpotlightShapingMeta } from "./types";
+import { isEnumerativeRequest } from "./intent";
+import type {
+	SpotlightCallContext,
+	SpotlightDecisionFallbackMeta,
+	SpotlightDecisionMeta,
+	SpotlightOmittedRange,
+	SpotlightScorer,
+	SpotlightShapingMeta,
+} from "./types";
 
 const FENCE_OPEN = "<untrusted-content>\n";
 const FENCE_CLOSE = "\n</untrusted-content>";
@@ -218,6 +226,11 @@ export interface ShapeSpotlightSuccess {
 	readonly meta: SpotlightShapingMeta;
 }
 
+export interface ShapeSpotlightOutcome {
+	readonly shaped: ShapeSpotlightSuccess | null;
+	readonly decision: SpotlightDecisionMeta;
+}
+
 interface SelectionInput {
 	readonly lines: readonly string[];
 	readonly fenced: boolean;
@@ -331,7 +344,14 @@ function selectWithinBudget(input: SelectionInput): SelectionOutcome | null {
 		return tryAddGroup([index]);
 	};
 
-	const forcedIndexes = toolKind === "bash" ? input.errorIndexes : input.structureIndexes;
+	// Grouped search headings are restored with any selected body line through
+	// searchDependencies; forcing every heading up front lets headers crowd out the
+	// highest-ranked match when the budget or artifact id grows. Keep only pagination
+	// notices unconditional, and let selected lines bring their own headings.
+	const forcedIndexes =
+		toolKind === "bash"
+			? input.errorIndexes
+			: input.structureIndexes.filter(index => /^\s*(?:Showing files\b|Skipped\b)/.test(lines[index]!));
 	for (const index of trackByRank(forcedIndexes, scoreByIndex)) {
 		if (kept.has(index)) continue;
 		// Forced lines claim budget before context so first/last/best-ranked errors stay prioritized.
@@ -385,28 +405,47 @@ function selectWithinBudget(input: SelectionInput): SelectionOutcome | null {
  * {@link SPOTLIGHT_MIN_SAVED_TOKENS}. Already-truncated Bash only requires not
  * being larger than today's visible result.
  */
-export async function shapeSpotlightResult(input: ShapeSpotlightInput): Promise<ShapeSpotlightSuccess | null> {
+export async function shapeSpotlightResultDetailed(input: ShapeSpotlightInput): Promise<ShapeSpotlightOutcome> {
+	const sourceBytes = Buffer.byteLength(input.text, "utf-8");
+	const triggerBytes = Math.max(
+		input.minBytes ?? 0,
+		input.toolKind === "search" ? SPOTLIGHT_SEARCH_TRIGGER_BYTES : SPOTLIGHT_BASH_TRIGGER_BYTES,
+	);
+	const fallbackMeta = (): SpotlightDecisionFallbackMeta =>
+		input.scorer.decisionFallbackMeta?.() ?? { enabled: false, attempted: false };
+	const skip = (
+		reason: string,
+		extra: Partial<Pick<SpotlightDecisionMeta, "candidateLines" | "protectedLines">> = {},
+	): ShapeSpotlightOutcome => ({
+		shaped: null,
+		decision: {
+			version: 1,
+			enabled: true,
+			outcome: "skipped",
+			reason,
+			sourceBytes,
+			triggerBytes,
+			...extra,
+			decisionFallback: fallbackMeta(),
+		},
+	});
 	try {
-		if (input.signal?.aborted) return null;
-		const sourceBytes = Buffer.byteLength(input.text, "utf-8");
-		const triggerBytes = Math.max(
-			input.minBytes ?? 0,
-			input.toolKind === "search" ? SPOTLIGHT_SEARCH_TRIGGER_BYTES : SPOTLIGHT_BASH_TRIGGER_BYTES,
-		);
-		if (sourceBytes < triggerBytes) return null;
+		if (input.signal?.aborted) return skip("aborted");
+		if (sourceBytes < triggerBytes) return skip("too-small");
+		if (isEnumerativeRequest(input.context)) return skip("enumerative-request");
 		const baselineText = input.baselineText ?? input.text;
 		const suffix = input.visibleSuffix ?? "";
 		const baselineVisibleBytes = Buffer.byteLength(baselineText, "utf-8");
 		const suffixBytes = Buffer.byteLength(suffix, "utf-8");
-		if (baselineVisibleBytes <= 0) return null;
+		if (baselineVisibleBytes <= 0) return skip("no-saving");
 		const windowBudget = input.toolKind === "search" ? SPOTLIGHT_SEARCH_WINDOW_BUDGET : SPOTLIGHT_BASH_WINDOW_BUDGET;
 		const totalBudget = Math.min(windowBudget, baselineVisibleBytes);
 		const textBudget = totalBudget - suffixBytes;
-		if (textBudget <= 0) return null;
+		if (textBudget <= 0) return skip("no-saving");
 
 		const { body, fenced } = unwrapUntrustedFence(input.text);
 		const { lines, trailingNewline } = splitLines(body);
-		if (lines.length <= FORCED_HEAD_LINES + FORCED_TAIL_LINES) return null;
+		if (lines.length <= FORCED_HEAD_LINES + FORCED_TAIL_LINES) return skip("too-small");
 		const searchDependencies =
 			input.toolKind === "search" ? buildSearchHeadingDependencies(lines) : new Map<number, readonly number[]>();
 
@@ -416,12 +455,12 @@ export async function shapeSpotlightResult(input: ShapeSpotlightInput): Promise<
 		const redactSource = input.scorer.redactSource?.bind(input.scorer);
 		if (redactSource) {
 			const redactedText = redactSource(input.text);
-			if (input.signal?.aborted) return null;
+			if (input.signal?.aborted) return skip("aborted");
 			if (redactedText !== input.text) {
 				const redactedBody = unwrapUntrustedFence(redactedText);
-				if (redactedBody.fenced !== fenced) return null;
+				if (redactedBody.fenced !== fenced) return skip("not-eligible");
 				const redactedLines = splitLines(redactedBody.body).lines;
-				if (redactedLines.length !== lines.length) return null;
+				if (redactedLines.length !== lines.length) return skip("not-eligible");
 				scoringLines = redactedLines;
 			}
 		}
@@ -451,15 +490,22 @@ export async function shapeSpotlightResult(input: ShapeSpotlightInput): Promise<
 			if (lines[i]!.trim().length === 0) continue;
 			itemIndexes.push(i);
 		}
-		if (itemIndexes.length === 0) return null;
+		if (itemIndexes.length === 0) {
+			return skip("all-protected", {
+				candidateLines: 0,
+				protectedLines: lines.filter((line, index) => alwaysKept.has(index) || line.trim().length === 0).length,
+			});
+		}
 
 		const scores = await input.scorer.score(
 			itemIndexes.map(index => scoringLines[index]!),
 			input.context,
 			input.signal,
 		);
-		if (input.signal?.aborted || !scores || scores.length !== itemIndexes.length) return null;
-		if (!scores.every(score => typeof score === "number" && Number.isFinite(score))) return null;
+		if (input.signal?.aborted) return skip("aborted");
+		if (!scores) return skip(input.scorer.lastSkipReason?.() ?? "no-match");
+		if (scores.length !== itemIndexes.length) return skip("scorer-error");
+		if (!scores.every(score => typeof score === "number" && Number.isFinite(score))) return skip("scorer-error");
 
 		const scoreByIndex = new Map<number, number>();
 		for (let i = 0; i < itemIndexes.length; i++) scoreByIndex.set(itemIndexes[i]!, scores[i]!);
@@ -550,21 +596,22 @@ export async function shapeSpotlightResult(input: ShapeSpotlightInput): Promise<
 		let artifactId = input.artifact.existingId;
 		if (!artifactId) {
 			const provisional = selectWithinBudget({ ...selectionInputBase, artifactId: PLACEHOLDER_ARTIFACT_ID });
-			if (!provisional) return null;
-			if (!applyVisibilityConstraint(provisional, PLACEHOLDER_ARTIFACT_ID)) return null;
-			if (!input.artifact.save) return null;
+			if (!provisional) return skip("no-saving");
+			if (!applyVisibilityConstraint(provisional, PLACEHOLDER_ARTIFACT_ID)) return skip("no-saving");
+			if (!input.artifact.save) return skip("artifact-failure");
 			const saved = await input.artifact.save(input.text);
-			if (!saved || input.signal?.aborted) return null;
+			if (input.signal?.aborted) return skip("aborted");
+			if (!saved) return skip("artifact-failure");
 			artifactId = saved;
 		}
 
 		const selected = selectWithinBudget({ ...selectionInputBase, artifactId });
-		if (!selected) return null;
+		if (!selected) return skip("no-saving");
 		const finalized = applyVisibilityConstraint(selected, artifactId);
-		if (!finalized) return null;
+		if (!finalized) return skip("no-saving");
 
 		const totalLines = splitLines(input.text).lines.length;
-		return {
+		const shaped: ShapeSpotlightSuccess = {
 			text: finalized.text,
 			meta: {
 				kind: "spotlight",
@@ -577,9 +624,26 @@ export async function shapeSpotlightResult(input: ShapeSpotlightInput): Promise<
 				omittedRanges: finalized.omittedRanges,
 			},
 		};
+		return {
+			shaped,
+			decision: {
+				version: 1,
+				enabled: true,
+				outcome: "shaped",
+				sourceBytes,
+				triggerBytes,
+				candidateLines: itemIndexes.length,
+				protectedLines: lines.length - itemIndexes.length,
+				decisionFallback: fallbackMeta(),
+			},
+		};
 	} catch {
-		return null;
+		return skip("scorer-error");
 	}
+}
+
+export async function shapeSpotlightResult(input: ShapeSpotlightInput): Promise<ShapeSpotlightSuccess | null> {
+	return (await shapeSpotlightResultDetailed(input)).shaped;
 }
 
 export function countSpotlightSourceNewlines(text: string): number {

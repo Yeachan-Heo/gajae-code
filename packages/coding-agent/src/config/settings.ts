@@ -601,6 +601,11 @@ const GLOBAL_ONLY_SETTINGS = new Set<SettingPath>([
 	// must not enable or redirect scorer egress.
 	"spotlight.enabled",
 	"spotlight.url",
+	"spotlight.decision.enabled",
+	"spotlight.decision.backend",
+	"spotlight.decision.model",
+	"spotlight.decision.baseUrl",
+	"spotlight.decision.timeoutMs",
 ]);
 
 /**

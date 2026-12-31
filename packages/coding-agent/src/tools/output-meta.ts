@@ -36,12 +36,15 @@ import {
 	isJsonProtocolText,
 	type OutboundSecretSnapshot,
 	resolveSpotlightConfig,
+	resolveSpotlightDecisionConfig,
 	SPOTLIGHT_SEARCH_TOOLS,
+	SPOTLIGHT_SEARCH_TRIGGER_BYTES,
+	spotlightConfigProof,
 	spotlightTriggerBytes,
 } from "../spotlight/config";
 import { buildSpotlightCallContext } from "../spotlight/context";
-import { shapeSpotlightResult } from "../spotlight/shape";
-import type { SpotlightShapingMeta } from "../spotlight/types";
+import { shapeSpotlightResultDetailed } from "../spotlight/shape";
+import type { SpotlightDecisionMeta, SpotlightShapingMeta } from "../spotlight/types";
 
 import { formatBytes, wrapBrackets } from "./render-utils";
 import { renderError, ToolError, throwIfAborted } from "./tool-errors";
@@ -133,6 +136,8 @@ export interface OutputMeta {
 	truncation?: TruncationMeta;
 	/** Present when Spotlight rank-based shaping produced this result. */
 	shaping?: SpotlightShapingMeta;
+	/** Local-only Spotlight shaped/skipped decision metadata (never model-visible). */
+	spotlight?: SpotlightDecisionMeta;
 	source?: SourceMeta;
 	diagnostics?: DiagnosticMeta;
 	limits?: LimitsMeta;
@@ -194,6 +199,12 @@ export class OutputMetaBuilder {
 	/** Record Spotlight shaping metadata and per-result token savings. */
 	shaping(meta: SpotlightShapingMeta): this {
 		this.#meta.shaping = meta;
+		return this;
+	}
+
+	/** Record local-only Spotlight shaped/skipped decision metadata. */
+	spotlightDecision(meta: SpotlightDecisionMeta): this {
+		this.#meta.spotlight = meta;
 		return this;
 	}
 
@@ -1564,6 +1575,17 @@ export async function saveMaskedSpotlightArtifact(
 	}
 }
 
+function attachSpotlightDecision(result: AgentToolResult, decision: SpotlightDecisionMeta): AgentToolResult {
+	const existingDetails = result.details as { meta?: OutputMeta } | undefined;
+	return {
+		...result,
+		details: {
+			...(result.details ?? {}),
+			meta: { ...(existingDetails?.meta ?? {}), spotlight: decision },
+		},
+	};
+}
+
 async function shapeSearchResultWithSpotlight(args: {
 	result: AgentToolResult;
 	sourceText: string;
@@ -1578,7 +1600,7 @@ async function shapeSearchResultWithSpotlight(args: {
 	columnTruncated?: boolean;
 	secretsActive?: boolean;
 	secretSnapshot?: OutboundSecretSnapshot;
-}): Promise<AgentToolResult> {
+}): Promise<{ result: AgentToolResult; decision: SpotlightDecisionMeta }> {
 	const {
 		result,
 		sourceText,
@@ -1590,27 +1612,51 @@ async function shapeSearchResultWithSpotlight(args: {
 		columnTruncated,
 		secretsActive,
 	} = args;
+	const sourceBytes = Buffer.byteLength(sourceText, "utf-8");
+	const config = resolveSpotlightConfig(settings);
+	const triggerBytes = config ? spotlightTriggerBytes(config, "search") : SPOTLIGHT_SEARCH_TRIGGER_BYTES;
+	const decisionFallbackEnabled =
+		config !== undefined && config.url === undefined && resolveSpotlightDecisionConfig(settings) !== undefined;
+	const stamp = (decision: SpotlightDecisionMeta): SpotlightDecisionMeta =>
+		config ? { ...decision, ...spotlightConfigProof(config) } : decision;
+	const skip = (reason: string): { result: AgentToolResult; decision: SpotlightDecisionMeta } => ({
+		result,
+		decision: stamp({
+			version: 1,
+			enabled: config !== undefined,
+			outcome: "skipped",
+			reason,
+			sourceBytes,
+			triggerBytes,
+			decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
+		}),
+	});
 	// Search can cap output before the wrapper captures it; shaping would replace the
 	// upstream truncation notice and publish an incomplete source as "full output".
-	if (sourceAlreadyTruncated) return result;
+	if (sourceAlreadyTruncated) return skip("truncated-source");
 	// Native grep column cuts can split a secret before whole-source or per-item
 	// redaction sees it, so outbound scoring cannot reliably mask those matches.
-	if (columnTruncated && secretsActive) return result;
-	if (Buffer.byteLength(sourceText, "utf-8") > DEFAULT_ARTIFACT_MAX_BYTES) return result;
+	if (columnTruncated && secretsActive) return skip("column-truncated");
+	if (sourceBytes > DEFAULT_ARTIFACT_MAX_BYTES) return skip("too-large");
 	const existingMeta: OutputMeta | undefined = result.details?.meta;
-	if (existingMeta?.shaping) return result;
+	if (existingMeta?.shaping) {
+		return skip("already-shaped");
+	}
 	const baselineBodyText = singleShapeableText(result.content);
-	if (!baselineBodyText) return result;
-	if (existingMeta?.truncation?.artifactFailureDiagnostic && !existingMeta.truncation.artifactId) return result;
+	if (!baselineBodyText) return skip("not-eligible");
+	if (existingMeta?.truncation?.artifactFailureDiagnostic && !existingMeta.truncation.artifactId)
+		return skip("artifact-failure");
+	if (!config) return skip("disabled");
 	const { truncation: _baselineTruncation, ...restMeta } = existingMeta ?? {};
 	// Match what wrappedExecute's appendOutputNotice will show the model today.
 	const baselineVisibleText = baselineBodyText + formatOutputNotice(existingMeta);
 	const postShapeNotice = formatOutputNotice(restMeta);
 
-	const config = resolveSpotlightConfig(settings);
-	if (!config) return result;
-	const scorer = await createSpotlightScorer(settings, config, args.secretSnapshot);
-	if (!scorer) return result;
+	const scorer = await createSpotlightScorer(settings, config, args.secretSnapshot, {
+		...(context?.modelRegistry?.authStorage === undefined ? {} : { authStorage: context.modelRegistry.authStorage }),
+		...(context?.credentialSessionId === undefined ? {} : { credentialSessionId: context.credentialSessionId }),
+	});
+	if (!scorer) return skip("scorer-error");
 
 	let branch: SessionEntry[] = [];
 	try {
@@ -1628,7 +1674,7 @@ async function shapeSearchResultWithSpotlight(args: {
 
 	const capability = sessionArtifactCapability(context?.sessionManager);
 	const existingArtifactId = existingMeta?.truncation?.artifactId;
-	const shaped = await shapeSpotlightResult({
+	const outcome = await shapeSpotlightResultDetailed({
 		text: sourceText,
 		baselineText: baselineVisibleText,
 		baselineTruncated: existingMeta?.truncation !== undefined,
@@ -1647,26 +1693,30 @@ async function shapeSearchResultWithSpotlight(args: {
 				: undefined,
 		},
 	});
-	if (!shaped) return result;
+	const shaped = outcome.shaped;
+	if (!shaped) return { result, decision: stamp(outcome.decision) };
 
 	const truncation = spotlightShapedTruncationMeta({
 		artifactId: shaped.meta.artifactId,
 		shape: shaped.meta,
-		totalBytes: Buffer.byteLength(sourceText, "utf-8"),
+		totalBytes: sourceBytes,
 		outputBytes: Buffer.byteLength(shaped.text, "utf-8"),
 	});
-	const newMeta: OutputMeta = { ...restMeta, shaping: shaped.meta, truncation };
+	const newMeta: OutputMeta = { ...restMeta, shaping: shaped.meta, truncation, spotlight: outcome.decision };
 	const newContent = result.content.map(block => (block.type === "text" ? { ...block, text: shaped.text } : block));
 	return {
-		...result,
-		content: newContent,
-		details: {
-			...(result.details ?? {}),
-			meta: newMeta,
-			...(typeof (result.details as { displayContent?: unknown } | undefined)?.displayContent === "string"
-				? { displayContent: shaped.text }
-				: {}),
+		result: {
+			...result,
+			content: newContent,
+			details: {
+				...(result.details ?? {}),
+				meta: newMeta,
+				...(typeof (result.details as { displayContent?: unknown } | undefined)?.displayContent === "string"
+					? { displayContent: shaped.text }
+					: {}),
+			},
 		},
+		decision: stamp(outcome.decision),
 	};
 }
 
@@ -1700,11 +1750,27 @@ async function wrappedExecute(
 
 		const spotlightConfig = settings ? resolveSpotlightConfig(settings) : undefined;
 		let spotlightSource: string | undefined;
+		let spotlightDecision: SpotlightDecisionMeta | undefined;
 		let searchSourceAlreadyTruncated = false;
 		let searchColumnTruncated = false;
-		if (settings && spotlightConfig && SPOTLIGHT_SEARCH_TOOLS.has(this.name)) {
+		if (settings && SPOTLIGHT_SEARCH_TOOLS.has(this.name)) {
 			const single = singleShapeableText(result.content);
-			if (
+			const sourceBytes = single ? Buffer.byteLength(single, "utf-8") : 0;
+			const decisionFallbackEnabled =
+				spotlightConfig !== undefined &&
+				spotlightConfig.url === undefined &&
+				resolveSpotlightDecisionConfig(settings) !== undefined;
+			if (!spotlightConfig) {
+				spotlightDecision = {
+					version: 1,
+					enabled: false,
+					outcome: "skipped",
+					reason: "disabled",
+					sourceBytes,
+					urlConfigured: false,
+					decisionFallback: { enabled: false, attempted: false },
+				};
+			} else if (
 				single &&
 				Buffer.byteLength(single, "utf-8") >= spotlightTriggerBytes(spotlightConfig, "search") &&
 				!isJsonProtocolText(single)
@@ -1722,6 +1788,17 @@ async function wrappedExecute(
 					preSpillMeta?.truncation !== undefined || preSpillDetails?.truncation?.truncated === true;
 				searchColumnTruncated =
 					preSpillDetails?.linesTruncated === true || preSpillMeta?.limits?.columnTruncated !== undefined;
+			} else {
+				spotlightDecision = {
+					version: 1,
+					enabled: true,
+					outcome: "skipped",
+					reason: !single || isJsonProtocolText(single) ? "not-eligible" : "too-small",
+					sourceBytes,
+					triggerBytes: spotlightTriggerBytes(spotlightConfig, "search"),
+					...spotlightConfigProof(spotlightConfig),
+					decisionFallback: { enabled: decisionFallbackEnabled, attempted: false },
+				};
 			}
 		}
 
@@ -1733,7 +1810,7 @@ async function wrappedExecute(
 		result = await enforceInlineResultBackstop(result, this.name, context, plainSecrets);
 
 		if (spotlightConfig && spotlightSource && settings) {
-			result = await shapeSearchResultWithSpotlight({
+			const shaped = await shapeSearchResultWithSpotlight({
 				result,
 				sourceText: spotlightSource,
 				toolName: this.name,
@@ -1748,7 +1825,10 @@ async function wrappedExecute(
 				secretsActive: plainSecrets !== undefined || artifactMasker !== undefined,
 				secretSnapshot: spotlightSecretSnapshot,
 			});
+			result = shaped.result;
+			spotlightDecision = shaped.decision;
 		}
+		if (spotlightDecision) result = attachSpotlightDecision(result, spotlightDecision);
 
 		// Append notices from meta
 		const meta: OutputMeta | undefined = result.details?.meta;
