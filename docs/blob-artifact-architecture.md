@@ -112,6 +112,10 @@ A single independent read-only worker verifies the acceptance decision and compl
 
 The issuer must keep the parent outside legacy discovery, exclude old writers (including direct-path access) and keep the witness outside the local backup and restore domain. Restoring both records together can roll back both; checksums and separate path names cannot detect that. This primitive neither provisions an independent backup domain nor enables a session writer. Existing live allocation is unchanged.
 
+On Linux, ordinary `ArtifactManager` writes refuse a direct owner with an `artifact-generation` marker and paths at or below an `artifacts-v2` or `.issuing-artifacts-…` directory with an owner or child generation marker. Marker presence is denial evidence, never write authority. The issued manager and its private staging children still use their original lease. The guard checks fixed names without enumerating entries; a path-only writer also resolves the nearest existing ancestor before creation.
+
+This prevents accidental mixing by the current manager, not concurrent path substitution, bind mounts, missing evidence, old binaries, raw filesystem or store operations, or writes through previously returned paths. Continue to isolate offline owners from other writers and GC. No migration is implied.
+
 Allocation behavior:
 
 - file format: `{id}.{toolType}.log`
