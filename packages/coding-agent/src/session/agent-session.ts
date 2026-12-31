@@ -157,6 +157,7 @@ import {
 	isThinkingPrefixInvalidated,
 	isUsageLimitError,
 	modelSupportsAudioInput,
+	modelSupportsInlineVideo,
 	modelSupportsMaintenanceCalls,
 	modelSupportsServiceTier,
 	modelSupportsUltrafastTier,
@@ -18756,16 +18757,23 @@ export class AgentSession {
 		return model && this.#modelRegistry.getProviderBaseUrl?.(model.provider);
 	}
 
-	#videoRoute(model: Model | undefined = this.model): "native" | "sampled" | undefined {
+	#videoRoute(model: Model | undefined = this.model): "native" | "inline" | "sampled" | undefined {
 		if (!model) return undefined;
 		const baseUrl = this.#modelBaseUrl(model);
 		if (modelSupportsVideoRead(model, baseUrl)) return "native";
+		if (modelSupportsInlineVideo(model, baseUrl)) return "inline";
 		return modelUsesSampledVideoFrames(model, baseUrl) ? "sampled" : undefined;
 	}
 
-	/** The admitted model carries video through timestamped sampled frames on this route. */
+	/** The admitted route keeps timestamped preview/follow-up frames for fallback and model switches. */
 	usesSampledVideoFrames(model: Model | undefined = this.model): boolean {
-		return this.#videoRoute(model) === "sampled";
+		const route = this.#videoRoute(model);
+		return route === "sampled" || route === "inline";
+	}
+
+	/** The admitted model sends verified video bytes inline on this route. */
+	usesInlineVideo(model: Model | undefined = this.model): boolean {
+		return this.#videoRoute(model) === "inline";
 	}
 
 	#allowsVideoRead(model: Model | undefined): boolean {
@@ -18993,8 +19001,9 @@ export class AgentSession {
 		if (!this.#canAttachVideo()) return undefined;
 		const route = this.#videoRoute();
 		if (route === "native") return refs;
-		if (route !== "sampled") return undefined;
-		// Only the sampled-frame decoder produces a distinct array. Reuse its prepared frames.
+		if (route !== "sampled" && route !== "inline") return undefined;
+		// The sampled-frame decoder produces previews used by sampled routes and by inline
+		// routes as verified size/MIME/route fallback and as model-switch frames.
 		if (previous && previous !== refs) return previous;
 		const fence = {
 			generation: this.#promptGeneration,
@@ -19011,7 +19020,8 @@ export class AgentSession {
 			);
 		}
 		this.#assertPromptAdmissionFence(fence);
-		return this.#canAttachVideo() && this.#videoRoute() === "sampled" ? prepared : undefined;
+		const activeRoute = this.#videoRoute();
+		return this.#canAttachVideo() && (activeRoute === "sampled" || activeRoute === "inline") ? prepared : undefined;
 	}
 
 	#videoToolChangesFor(model: Model | undefined): boolean {

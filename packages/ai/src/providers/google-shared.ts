@@ -9,7 +9,7 @@ import {
 	mintProviderSafetyStop,
 	PROVIDER_SAFETY_STOP_ADAPTER_CAPABILITY,
 } from "../adapter-internals/provider-safety-stop";
-import { modelUsesSampledVideoFrames } from "../model-thinking";
+import { modelSupportsInlineVideo, modelUsesSampledVideoFrames } from "../model-thinking";
 import { calculateCost } from "../models";
 import type {
 	Api,
@@ -24,15 +24,18 @@ import type {
 	ThinkingContent,
 	Tool,
 	ToolCall,
+	VideoReferenceContent,
 } from "../types";
 import { normalizeSystemPrompts, sanitizeJsonStrings } from "../utils";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { transportFailureFacts } from "../utils/fallback-transport";
 import { finalizeErrorMessage, type RawHttpRequestDump, withHttpStatus } from "../utils/http-inspector";
+import type { InlineVideoPayload } from "../utils/inline-video";
 import {
 	finalizeProviderDispatch,
 	invokeProviderDispatchAdmission,
 	markLocalDispatchRefusal,
+	markLocalDispatchRefusalError,
 } from "../utils/provider-dispatch";
 import { normalizeSchemaForCCA, normalizeSchemaForGoogle, toolWireSchema } from "../utils/schema";
 import { GeminiHeaderRunawayError, GeminiHeaderRunDetector, isGeminiModel } from "../utils/thinking-loop";
@@ -41,6 +44,7 @@ import {
 	markToolChoiceIncapability,
 	resolveToolChoice,
 } from "../utils/tool-choice-capability";
+import { GOOGLE_INLINE_VIDEO_FALLBACK_MAX_BYTES, googleInlineVideoRequestBodyError } from "../video-limits";
 import { GoogleFunctionCallStream } from "./google-function-call-stream";
 import type {
 	Content,
@@ -216,10 +220,32 @@ function isGemini3Model(modelId: string): boolean {
 	return modelId.includes("gemini-3");
 }
 
+export interface GoogleMessageConversionMedia {
+	inlineVideos?: ReadonlyMap<string, InlineVideoPayload>;
+}
+
+/** Put the inline video part before the text prompt, as the Gemini video guide recommends. */
+function inlineVideoDataPart(payload: InlineVideoPayload): Part {
+	return { inlineData: { mimeType: payload.mimeType, data: payload.data } };
+}
+
+function inlineVideoToolResultParts(reference: VideoReferenceContent, payload: InlineVideoPayload): Part[] {
+	return [
+		inlineVideoDataPart(payload),
+		{
+			text: `Video video_id=${reference.videoId} (${payload.mimeType}) is attached inline. Use video_read for a short interval.`,
+		},
+	];
+}
+
 /**
  * Convert internal messages to Gemini Content[] format.
  */
-export function convertMessages<T extends GoogleApiType>(model: Model<T>, context: Context): Content[] {
+export function convertMessages<T extends GoogleApiType>(
+	model: Model<T>,
+	context: Context,
+	media?: GoogleMessageConversionMedia,
+): Content[] {
 	const contents: Content[] = [];
 	// Keep native Gemini 3+ IDs and legacy Claude emission separate from Claude's ID sanitization below.
 	const includeId =
@@ -229,23 +255,51 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 		return id.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
 	};
 
-	const transformedMessages = transformMessages(context.messages, model, normalizeToolCallId, {
-		sampledVideoFrames:
-			modelUsesSampledVideoFrames(model) && context.tools?.some(tool => tool.name === "video_read") === true,
-	});
+	const resolvedBaseUrl = model.baseUrl?.trim() || undefined;
+	// Without an active video_read tool, the user or host has turned video access off.
+	const videoAllowed = context.tools?.some(tool => tool.name === "video_read") === true;
+	const inlineRoute = videoAllowed && modelSupportsInlineVideo(model, resolvedBaseUrl);
+	const inlineVideos = inlineRoute ? media?.inlineVideos : undefined;
+	const transformedMessages = transformMessages(
+		context.messages,
+		model,
+		normalizeToolCallId,
+		inlineRoute
+			? {
+					sampledVideoFrames: true,
+					inlineVideo: reference => inlineVideos?.has(reference.videoId) === true,
+					sampledVideoFrameBytes: GOOGLE_INLINE_VIDEO_FALLBACK_MAX_BYTES,
+				}
+			: {
+					sampledVideoFrames: videoAllowed && modelUsesSampledVideoFrames(model, resolvedBaseUrl),
+				},
+	);
+
+	const pendingToolResultVideos: Array<{ reference: VideoReferenceContent; payload: InlineVideoPayload }> = [];
+	const flushPendingToolResultVideos = (): void => {
+		if (pendingToolResultVideos.length === 0) return;
+		const parts: Part[] = [];
+		for (const { reference, payload } of pendingToolResultVideos) {
+			parts.push(...inlineVideoToolResultParts(reference, payload));
+		}
+		pendingToolResultVideos.length = 0;
+		contents.push({ role: "user", parts });
+	};
 
 	for (const msg of transformedMessages) {
+		if (msg.role !== "toolResult") flushPendingToolResultVideos();
 		if (msg.role === "user" || msg.role === "developer") {
+			const parts: Part[] = [];
+			if (msg.role === "user") {
+				for (const reference of msg.videoReferences ?? []) {
+					const payload = inlineVideos?.get(reference.videoId);
+					if (payload) parts.push(inlineVideoDataPart(payload));
+				}
+			}
 			if (typeof msg.content === "string") {
-				// Skip empty user messages
-				if (!msg.content || msg.content.trim() === "") continue;
-				contents.push({
-					role: "user",
-					parts: [{ text: msg.content.toWellFormed() }],
-				});
+				if (msg.content.trim() !== "") parts.push({ text: msg.content.toWellFormed() });
 			} else {
 				const supportsImages = model.input.includes("image");
-				const parts: Part[] = [];
 				let omittedImages = false;
 				for (const item of msg.content) {
 					if (item.type === "text") {
@@ -266,12 +320,12 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 				if (omittedImages) {
 					parts.push({ text: NON_VISION_IMAGE_PLACEHOLDER });
 				}
-				if (parts.length === 0) continue;
-				contents.push({
-					role: "user",
-					parts,
-				});
 			}
+			if (parts.length === 0) continue;
+			contents.push({
+				role: "user",
+				parts,
+			});
 		} else if (msg.role === "assistant") {
 			const parts: Part[] = [];
 			// Check if message is from same provider and model - only then keep thinking blocks
@@ -399,8 +453,16 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 					parts: [{ text: "Tool result image:" }, ...imageParts],
 				});
 			}
+
+			const metadata = msg.providerMetadata;
+			if (metadata?.type === "video_file") {
+				const reference = metadata.output?.reference;
+				const payload = reference?.type === "video" ? inlineVideos?.get(reference.videoId) : undefined;
+				if (reference?.type === "video" && payload) pendingToolResultVideos.push({ reference, payload });
+			}
 		}
 	}
+	flushPendingToolResultVideos();
 
 	return contents;
 }
@@ -857,9 +919,10 @@ export function buildGoogleGenerateContentParams<T extends "google-generative-ai
 	model: Model<T>,
 	context: Context,
 	options: GoogleSharedStreamOptions,
+	media?: GoogleMessageConversionMedia,
 ): GenerateContentParameters {
 	const systemPrompts = normalizeSystemPrompts(context.systemPrompt);
-	const contents = convertMessages(model, context);
+	const contents = convertMessages(model, context, media);
 
 	const generationConfig: GoogleGenerationConfig = {};
 	if (options.temperature !== undefined) generationConfig.temperature = options.temperature;
@@ -925,6 +988,26 @@ export interface GoogleGenAIRequestPlan {
 	url: string;
 	headers: Record<string, string>;
 	fetch?: FetchImpl;
+}
+
+function hasGenerateContentInlineVideo(body: Record<string, unknown>): boolean {
+	const contents = body.contents;
+	if (!Array.isArray(contents)) return false;
+	for (const content of contents) {
+		if (!content || typeof content !== "object") continue;
+		const parts = (content as { parts?: unknown }).parts;
+		if (!Array.isArray(parts)) continue;
+		for (const part of parts) {
+			if (!part || typeof part !== "object") continue;
+			const partRecord = part as { inlineData?: unknown; inline_data?: unknown };
+			const inlineData = partRecord.inlineData ?? partRecord.inline_data;
+			if (!inlineData || typeof inlineData !== "object") continue;
+			const inlineRecord = inlineData as { mimeType?: unknown; mime_type?: unknown };
+			const mimeType = inlineRecord.mimeType ?? inlineRecord.mime_type;
+			if (typeof mimeType === "string" && mimeType.toLowerCase().startsWith("video/")) return true;
+		}
+	}
+	return false;
 }
 
 export function streamGoogleGenAI<T extends "google-generative-ai" | "google-vertex">(args: {
@@ -993,6 +1076,14 @@ export function streamGoogleGenAI<T extends "google-generative-ai" | "google-ver
 			};
 			options?.onStreamCreated?.();
 			const serializedBody = JSON.stringify(wireBody);
+			const inlineVideoSizeError = googleInlineVideoRequestBodyError(
+				serializedBody,
+				hasGenerateContentInlineVideo(wireBody),
+			);
+			if (inlineVideoSizeError) {
+				markLocalDispatchRefusalError(inlineVideoSizeError);
+				throw inlineVideoSizeError;
+			}
 			const finalizeDispatch = await invokeProviderDispatchAdmission(options?.onProviderDispatch, {
 				api: model.api,
 				url: plan.url,
@@ -1052,6 +1143,14 @@ export function streamGoogleGenAI<T extends "google-generative-ai" | "google-ver
 					wireBody = paramsToWireBody(params);
 					options?.onStreamCreated?.();
 					const retryBody = JSON.stringify(wireBody);
+					const retryInlineVideoSizeError = googleInlineVideoRequestBodyError(
+						retryBody,
+						hasGenerateContentInlineVideo(wireBody),
+					);
+					if (retryInlineVideoSizeError) {
+						markLocalDispatchRefusalError(retryInlineVideoSizeError);
+						throw retryInlineVideoSizeError;
+					}
 					const finalizeRetryDispatch = await invokeProviderDispatchAdmission(options?.onProviderDispatch, {
 						api: model.api,
 						url: plan.url,

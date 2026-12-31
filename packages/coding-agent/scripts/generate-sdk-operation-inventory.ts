@@ -57,6 +57,8 @@ const LOCKED_EXCLUSIONS: Readonly<Record<string, string>> = {
 		"model audio-input check used by local media tools and the prompt editor; not an SDK operation",
 	"agent_session:usesSampledVideoFrames":
 		"local session capability check for sampled video replay and media-budget accounting; not an SDK operation",
+	"agent_session:usesInlineVideo":
+		"local session capability check for sending a verified video file inline; not an SDK operation",
 	"agent_session:settleOwnedJobsForWorkspaceSnapshot":
 		"internal print-mode recoverable-patch cleanup barrier that settles owned jobs writing into captured workspace scopes; not a user-facing SDK control seam",
 	"slash_command:routing":
