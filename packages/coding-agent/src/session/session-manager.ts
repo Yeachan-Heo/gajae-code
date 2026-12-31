@@ -4103,6 +4103,17 @@ function projectSessionContext(
 							entryId: entry.id,
 						});
 				}
+			} else if (
+				configuredChain &&
+				configuredChain.role === "default" &&
+				configuredChain.origin === "profile-activation" &&
+				configuredChain.identity !== undefined &&
+				sessionModelProfileState !== undefined &&
+				sessionModelProfileState.preset !== configuredChain.identity
+			) {
+				// A legacy profile activation (no embedded state payload) on the same branch
+				// supersedes any earlier session-owned profile state naming another preset.
+				sessionModelProfileState = undefined;
 			}
 		} else if (entry.type === "custom" && entry.customType === MODEL_PROFILE_OWNERSHIP_ENTRY) {
 			const validated = validateModelProfileOwnershipMarker(entry.data);

@@ -723,6 +723,45 @@ describe("session-owned model profile state", () => {
 		}
 	});
 
+	it("invalidates stale session-scoped profile state after a newer legacy profile activation", async () => {
+		const saved = await createSavedSession("session-a");
+		let resumed: AgentSession | undefined;
+		const settings = isolatedSettings();
+		try {
+			const before = saved.session.sessionManager.buildSessionContext();
+			expect(before.sessionModelProfileState).toMatchObject({ preset: "session-a", sessionScoped: true });
+			// Simulate a newer base-version profile activation on the same branch: it appends
+			// a profile-activation chain without any sessionModelProfileState payload.
+			saved.session.sessionManager.appendConfiguredModelChain({
+				role: "default",
+				entries: ["anthropic/claude-sonnet-4-6"],
+				origin: "profile-activation",
+				identity: "session-b",
+				explicitHead: true,
+				cleared: false,
+			});
+			await saveFile(saved.session);
+			const context = saved.session.sessionManager.buildSessionContext();
+			expect(context.sessionModelProfileState).toBeUndefined();
+			expect(context.configuredModelChains.default).toMatchObject({
+				origin: "profile-activation",
+				identity: "session-b",
+				entries: ["anthropic/claude-sonnet-4-6"],
+			});
+			await saved.session.dispose();
+			resumed = await cold(settings, saved.file);
+			assertProfileState(resumed, settings, profileB);
+			expect(resumed.getAgentModelOverrides().critic).not.toBe("anthropic/claude-sonnet-4-5:high");
+			expect(resumed.resolveRoleModel("executor")?.id).toBe("claude-sonnet-4-5");
+			expect(resumed.resolveRoleModel("planner")?.id).toBe("claude-opus-5-6");
+		} finally {
+			await resumed?.dispose();
+			await saved.session.dispose();
+			await saved.settings.close();
+			await settings.close();
+		}
+	});
+
 	it("warns when a legacy session's saved preset is missing and no global preset exists", async () => {
 		const fixture = path.join(import.meta.dir, "fixtures", "model-profile-session-v0.24.3.jsonl");
 		const file = path.join(tempDir.path(), `v0243-missing-${crypto.randomUUID()}.jsonl`);
