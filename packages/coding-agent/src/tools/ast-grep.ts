@@ -4,11 +4,10 @@ import type { AstFindMatch, astGrep as astGrepFn } from "@gajae-code/natives";
 import type { Component } from "@gajae-code/tui";
 import { Text } from "@gajae-code/tui";
 import { prompt, untilAborted } from "@gajae-code/utils";
-import * as z from "zod/v4";
+import type * as z from "zod/v4";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
 import type { Theme } from "../modes/theme/theme";
 import astGrepDescription from "../prompts/tools/ast-grep.md" with { type: "text" };
-import { SPOTLIGHT_SEARCH_TERMS_FIELD, spotlightSearchTermsSchema } from "../spotlight/schema";
 import { Ellipsis, renderStatusLine, truncateToWidth } from "../tui";
 import type { ToolSession } from ".";
 import { confinedAstGrep } from "./confine-walk";
@@ -32,6 +31,11 @@ import {
 	PREVIEW_LIMITS,
 	splitGroupsByBlankLine,
 } from "./render-utils";
+import {
+	type AstGrepToolSchema,
+	type astGrepSchemaWithSpotlight,
+	astGrepToolSchemaForSession,
+} from "./spotlight-tool-schemas";
 import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 
@@ -49,19 +53,6 @@ async function astGrepNative(): Promise<AstGrepNativeFn> {
 	astGrepLoad ??= Promise.resolve((require("@gajae-code/natives") as { astGrep: AstGrepNativeFn }).astGrep);
 	return await astGrepLoad;
 }
-const astGrepSchema = z.object({
-	pat: z.string().describe("ast pattern"),
-	paths: z
-		.array(z.string().describe("file, directory, glob, or internal URL to search"))
-		.min(1)
-		.describe("files, directories, globs, or internal URLs to search"),
-	skip: z.number().default(0).describe("matches to skip").optional(),
-});
-
-const astGrepSchemaWithSpotlight = astGrepSchema.extend({ [SPOTLIGHT_SEARCH_TERMS_FIELD]: spotlightSearchTermsSchema });
-
-type AstGrepToolSchema = typeof astGrepSchema | typeof astGrepSchemaWithSpotlight;
-
 async function runMultiTargetAstGrep(
 	targets: Array<{ basePath: string; glob?: string }>,
 	options: { patterns: string[]; commonBasePath: string; skip: number; limit: number; signal?: AbortSignal },
@@ -157,14 +148,15 @@ export class AstGrepTool implements AgentTool<AstGrepToolSchema, AstGrepToolDeta
 	readonly label = "AST Grep";
 	readonly summary = "Search code with AST patterns (structural grep)";
 	readonly description: string;
-	readonly parameters: AstGrepToolSchema;
 	readonly strict = true;
 	readonly loadMode = "discoverable";
 
 	constructor(private readonly session: ToolSession) {
-		this.parameters =
-			session.settings?.get("spotlight.enabled") === true ? astGrepSchemaWithSpotlight : astGrepSchema;
 		this.description = prompt.render(astGrepDescription);
+	}
+
+	get parameters(): AstGrepToolSchema {
+		return astGrepToolSchemaForSession(this.session);
 	}
 
 	async execute(

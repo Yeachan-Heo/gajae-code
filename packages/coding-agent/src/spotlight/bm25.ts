@@ -10,6 +10,13 @@ import { bm25Idf, bm25TermWeight, tokenizeSearchText } from "../utils/bm25";
 import type { SpotlightCallContext, SpotlightScorer } from "./types";
 
 /** Weighted query fields; recent request outranks the first request, explicit terms outrank both. */
+/**
+ * Maximum candidate lines the local scorer will index. Larger results fall back
+ * to today's unshaped output instead of allocating per-line token maps without bound.
+ */
+export const SPOTLIGHT_BM25_MAX_CANDIDATES = 10_000;
+
+/** Weighted query fields; recent request outranks the first request, explicit terms outrank both. */
 export const SPOTLIGHT_BM25_QUERY_WEIGHTS = {
 	searchTerms: 4,
 	recentTask: 2.5,
@@ -55,6 +62,7 @@ export class Bm25SpotlightScorer implements SpotlightScorer {
 		signal?: AbortSignal,
 	): Promise<readonly number[] | null> {
 		if (items.length === 0) return [];
+		if (items.length > SPOTLIGHT_BM25_MAX_CANDIDATES) return null;
 		if (signal?.aborted) return null;
 		const query = buildBm25Query(context);
 		if (query.size === 0) return null;

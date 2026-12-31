@@ -11,5 +11,5 @@ export const spotlightSearchTermsSchema = z
 	.string()
 	.optional()
 	.describe(
-		"Optional Spotlight ranking terms: words likely to appear in the relevant output lines, in the language of that output (for example: login, auth, JWT, expired, 401). Used only to rank lines and never changes what the tool executes.",
+		"Optional Spotlight ranking terms. When a result is large and you already know words likely to appear in the lines you need, put those words here in the language of the output (for example: login, auth, JWT, expired, 401). Used only to rank lines and never changes what the tool executes.",
 	);

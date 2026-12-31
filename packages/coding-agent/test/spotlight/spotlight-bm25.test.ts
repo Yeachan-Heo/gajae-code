@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createHash } from "node:crypto";
+import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -10,13 +10,13 @@ import { toolWireSchema } from "@gajae-code/ai/utils/schema/wire";
 import { Settings } from "../../src/config/settings";
 import { executeBash } from "../../src/exec/bash-executor";
 import { createReadonlySessionManager, SessionManager } from "../../src/session/session-manager";
-import { Bm25SpotlightScorer, buildBm25Query } from "../../src/spotlight/bm25";
+import { Bm25SpotlightScorer, buildBm25Query, SPOTLIGHT_BM25_MAX_CANDIDATES } from "../../src/spotlight/bm25";
 import { HttpSpotlightScorer } from "../../src/spotlight/client";
 import { createSpotlightScorer, resolveSpotlightConfig } from "../../src/spotlight/config";
 import { buildSpotlightCallContext } from "../../src/spotlight/context";
-import { shapeSpotlightResult } from "../../src/spotlight/shape";
+import { type ShapeSpotlightSuccess, shapeSpotlightResult } from "../../src/spotlight/shape";
 import type { SpotlightCallContext } from "../../src/spotlight/types";
-import type { ToolSession } from "../../src/tools";
+import { BUILTIN_TOOL_DESCRIPTORS, LazyAgentTool, type ToolSession } from "../../src/tools";
 import { AstGrepTool } from "../../src/tools/ast-grep";
 import { BashTool } from "../../src/tools/bash";
 import { FindTool } from "../../src/tools/find";
@@ -68,7 +68,7 @@ async function shapeSearch(
 	lines: string[],
 	context: SpotlightCallContext,
 	options?: { minBytes?: number; baselineTruncated?: boolean; baselineText?: string },
-): Promise<{ shaped: Awaited<ReturnType<typeof shapeSpotlightResult>>; saved: string[] }> {
+): Promise<{ shaped: ShapeSpotlightSuccess | null; saved: string[] }> {
 	const text = `<untrusted-content>\n${lines.join("\n")}\n</untrusted-content>`;
 	const saved: string[] = [];
 	const shaped = await shapeSpotlightResult({
@@ -410,7 +410,7 @@ describe("Built-in BM25 scorer without a URL", () => {
 		};
 		for (const [name, tool] of disabledTools) {
 			const wire = JSON.stringify(toolWireSchema(tool));
-			expect(createHash("sha256").update(wire).digest("hex")).toBe(expectedDisabledHashes[name]!);
+			expect(crypto.createHash("sha256").update(wire).digest("hex")).toBe(expectedDisabledHashes[name]!);
 			expect(wire).not.toContain("searchTerms");
 		}
 		const enabledTools = [
@@ -423,8 +423,88 @@ describe("Built-in BM25 scorer without a URL", () => {
 			const schema = toolWireSchema(tool);
 			const properties = (schema.properties ?? {}) as Record<string, Record<string, unknown>>;
 			expect(properties.searchTerms).toMatchObject({ type: "string" });
+			expect(String(properties.searchTerms?.description)).toContain("When a result is large");
 			expect(schema.required ?? []).not.toContain("searchTerms");
 		}
+	});
+
+	test("deferred discoverable tools advertise the enabled Spotlight schema and keep it stable after materialization", async () => {
+		const makeSession = (settings: Settings): ToolSession =>
+			({
+				settings,
+				cwd: "/tmp",
+				hasUI: false,
+				getSessionFile: () => null,
+				getSessionSpawns: () => "*",
+			}) as unknown as ToolSession;
+		const enabledSession = makeSession(Settings.isolated({ "spotlight.enabled": true }));
+		for (const name of ["search", "find", "ast_grep"] as const) {
+			const descriptor = BUILTIN_TOOL_DESCRIPTORS[name]!;
+			const lazy = new LazyAgentTool(descriptor, undefined, () => descriptor.load(enabledSession), enabledSession);
+			const before = JSON.stringify(toolWireSchema(lazy));
+			expect(before).toContain('"searchTerms"');
+			await lazy.materialize();
+			expect(JSON.stringify(toolWireSchema(lazy))).toBe(before);
+		}
+		const disabledSession = makeSession(Settings.isolated());
+		for (const name of ["search", "find", "ast_grep"] as const) {
+			const descriptor = BUILTIN_TOOL_DESCRIPTORS[name]!;
+			const lazy = new LazyAgentTool(descriptor, undefined, () => descriptor.load(disabledSession), disabledSession);
+			const before = JSON.stringify(toolWireSchema(lazy));
+			expect(before).not.toContain('"searchTerms"');
+			await lazy.materialize();
+			expect(JSON.stringify(toolWireSchema(lazy))).toBe(before);
+		}
+	});
+
+	test("already-loaded tools refresh the searchTerms schema when spotlight.enabled changes", () => {
+		const settings = Settings.isolated();
+		const session = {
+			settings,
+			cwd: "/tmp",
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+		} as unknown as ToolSession;
+		const tools = [
+			["bash", new BashTool(session)],
+			["search", new SearchTool(session)],
+			["find", new FindTool(session)],
+			["ast_grep", new AstGrepTool(session)],
+		] as const;
+		const offWires = new Map<string, string>();
+		for (const [name, tool] of tools) {
+			const wire = JSON.stringify(toolWireSchema(tool));
+			offWires.set(name, wire);
+			expect(wire).not.toContain('"searchTerms"');
+		}
+		settings.set("spotlight.enabled", true);
+		for (const [, tool] of tools) {
+			const schema = toolWireSchema(tool);
+			const properties = (schema.properties ?? {}) as Record<string, Record<string, unknown>>;
+			expect(properties.searchTerms).toMatchObject({ type: "string" });
+		}
+		settings.set("spotlight.enabled", false);
+		for (const [name, tool] of tools) {
+			expect(JSON.stringify(toolWireSchema(tool))).toBe(offWires.get(name)!);
+		}
+	});
+
+	test("falls back to today's output above the local scorer candidate bound", async () => {
+		const items = Array.from({ length: SPOTLIGHT_BM25_MAX_CANDIDATES + 10 }, (_, index) =>
+			index === 5_000 ? "needle login target row" : `noise row ${index} padding padding padding padding`,
+		);
+		expect(await new Bm25SpotlightScorer().score(items, makeContext({ searchTerms: "needle login" }))).toBeNull();
+		const text = items.join("\n");
+		const shaped = await shapeSpotlightResult({
+			text,
+			baselineText: text,
+			toolKind: "bash",
+			context: makeContext({ searchTerms: "needle login" }),
+			scorer: new Bm25SpotlightScorer(),
+			artifact: { save: async () => "over-bound" },
+		});
+		expect(shaped).toBeNull();
 	});
 
 	test("searchTerms never changes what SearchTool executes", async () => {

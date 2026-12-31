@@ -1041,7 +1041,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	readonly label = "Bash";
 	readonly loadMode = "essential";
 	readonly description: string;
-	readonly parameters: BashToolSchema;
 	readonly concurrency = "exclusive";
 	readonly strict = true;
 	readonly safeSummary = summarizeBashToolActivity;
@@ -1058,15 +1057,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				this.session.settings.get("bash.autoBackground.thresholdMs") ?? DEFAULT_AUTO_BACKGROUND_THRESHOLD_MS,
 			),
 		);
-		const spotlightEnabled = this.session.settings.get("spotlight.enabled") === true;
-		this.parameters =
-			this.#asyncEnabled && spotlightEnabled
-				? bashSchemaWithAsyncSpotlight
-				: this.#asyncEnabled
-					? bashSchemaWithAsync
-					: spotlightEnabled
-						? bashSchemaBaseSpotlight
-						: bashSchemaBase;
 		this.description = prompt.render(bashDescription, {
 			asyncEnabled: this.#asyncEnabled,
 			autoBackgroundEnabled: this.#autoBackgroundEnabled,
@@ -1079,6 +1069,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			restrictedAllowedPrefixes: this.session.bashAllowedPrefixes,
 			restrictionProfile: this.session.bashRestrictionProfile,
 		});
+	}
+
+	get parameters(): BashToolSchema {
+		const spotlightEnabled = this.session.settings.get("spotlight.enabled") === true;
+		if (this.#asyncEnabled && spotlightEnabled) return bashSchemaWithAsyncSpotlight;
+		if (this.#asyncEnabled) return bashSchemaWithAsync;
+		if (spotlightEnabled) return bashSchemaBaseSpotlight;
+		return bashSchemaBase;
 	}
 
 	#formatResultOutput(result: BashResult | BashInteractiveResult): string {

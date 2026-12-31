@@ -19,6 +19,11 @@ import {
 	searchToolDescriptionForSession,
 	taskParametersForSession,
 } from "./session-descriptions";
+import {
+	astGrepToolSchemaForSession,
+	findToolSchemaForSession,
+	searchToolSchemaForSession,
+} from "./spotlight-tool-schemas";
 import { SubsessionTool } from "./subsession";
 import { TOOL_CATALOG, type ToolCatalogEntry } from "./tool-catalog.generated";
 import { ToolAbortError, ToolError } from "./tool-errors";
@@ -633,6 +638,9 @@ const sessionDescriptions: Readonly<Record<string, ToolDescriptorMetadata["descr
 };
 
 const sessionParameters: Readonly<Record<string, ToolDescriptorMetadata["parametersForSession"]>> = {
+	search: searchToolSchemaForSession,
+	find: findToolSchemaForSession,
+	ast_grep: astGrepToolSchemaForSession,
 	task: taskParametersForSession,
 };
 const descriptorRawArgumentValidations: Readonly<Record<string, ToolDescriptorMetadata["rawArgumentValidation"]>> = {

@@ -5,7 +5,7 @@ import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallb
 import type { GrepMatch, GrepResult, grep as grepFn } from "@gajae-code/natives";
 import type { Component } from "@gajae-code/tui";
 import { Text } from "@gajae-code/tui";
-import * as z from "zod/v4";
+import type * as z from "zod/v4";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
 import { ArtifactProtocolHandler } from "../internal-urls/artifact-protocol";
 import { parseInternalUrl } from "../internal-urls/parse";
@@ -17,7 +17,6 @@ import {
 	type TruncationResult,
 	truncateHead,
 } from "../session/streaming-output";
-import { SPOTLIGHT_SEARCH_TERMS_FIELD, spotlightSearchTermsSchema } from "../spotlight/schema";
 import { Ellipsis, renderStatusLine, renderTreeList, truncateToWidth } from "../tui";
 import type { ToolSession } from ".";
 import {
@@ -55,6 +54,11 @@ import {
 	splitGroupsByBlankLine,
 } from "./render-utils";
 import { searchToolDescriptionForSession } from "./session-descriptions";
+import {
+	type SearchToolSchema,
+	type searchSchemaWithSpotlight,
+	searchToolSchemaForSession,
+} from "./spotlight-tool-schemas";
 import { ToolAbortError, ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 
@@ -82,30 +86,6 @@ async function searchNatives(): Promise<{
 	);
 	return await searchNativesLoad;
 }
-
-const searchSchema = z
-	.object({
-		pattern: z.string().describe("regex pattern"),
-		paths: z
-			.array(z.string().describe("file, directory, glob, or internal URL to search"))
-			.min(1)
-			.optional()
-			.describe(
-				"files, directories, globs, or internal URLs to search (defaults to the working directory when omitted)",
-			),
-		i: z.boolean().optional().describe("case-insensitive search"),
-		gitignore: z.boolean().optional().describe("respect gitignore"),
-		skip: z
-			.number()
-			.optional()
-			.describe("files to skip before collecting results — use to paginate when the prior call hit the file limit"),
-		timeout: z.number().min(0.5).max(60).default(5).describe("timeout in seconds (0.5–60)").optional(),
-	})
-	.strict();
-
-const searchSchemaWithSpotlight = searchSchema.extend({ [SPOTLIGHT_SEARCH_TERMS_FIELD]: spotlightSearchTermsSchema });
-
-type SearchToolSchema = typeof searchSchema | typeof searchSchemaWithSpotlight;
 
 /**
  * Search formats every match/context line with a line-number gutter, which splits
@@ -339,14 +319,15 @@ export class SearchTool implements AgentTool<SearchToolSchema, SearchToolDetails
 	get description(): string {
 		return searchToolDescriptionForSession(this.session);
 	}
-	readonly parameters: SearchToolSchema;
 	readonly strict = true;
 
 	constructor(
 		private readonly session: ToolSession,
 		private readonly options: SearchToolOptions = {},
-	) {
-		this.parameters = session.settings?.get("spotlight.enabled") === true ? searchSchemaWithSpotlight : searchSchema;
+	) {}
+
+	get parameters(): SearchToolSchema {
+		return searchToolSchemaForSession(this.session);
 	}
 
 	async execute(

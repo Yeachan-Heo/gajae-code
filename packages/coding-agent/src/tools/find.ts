@@ -12,13 +12,12 @@ async function findNatives(): Promise<typeof import("@gajae-code/natives")> {
 import type { Component } from "@gajae-code/tui";
 import { Text } from "@gajae-code/tui";
 import { prompt, untilAborted } from "@gajae-code/utils";
-import * as z from "zod/v4";
+import type * as z from "zod/v4";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
 import { InternalUrlRouter } from "../internal-urls";
 import type { Theme } from "../modes/theme/theme";
 import findDescription from "../prompts/tools/find.md" with { type: "text" };
 import { type TruncationResult, truncateHead } from "../session/streaming-output";
-import { SPOTLIGHT_SEARCH_TERMS_FIELD, spotlightSearchTermsSchema } from "../spotlight/schema";
 import { Ellipsis, fileHyperlink, renderFileList, renderStatusLine, renderTreeList, truncateToWidth } from "../tui";
 import type { ToolSession } from ".";
 import { confinedGlob } from "./confine-walk";
@@ -47,22 +46,9 @@ import {
 	formatErrorMessage,
 	PREVIEW_LIMITS,
 } from "./render-utils";
+import { type FindToolSchema, type findSchemaWithSpotlight, findToolSchemaForSession } from "./spotlight-tool-schemas";
 import { ToolAbortError, ToolError, throwIfAborted } from "./tool-errors";
 import { toolResult } from "./tool-result";
-
-const findSchema = z
-	.object({
-		paths: z.array(z.string().describe("glob including search path")).min(1).describe("globs including search paths"),
-		hidden: z.boolean().default(true).describe("include hidden files").optional(),
-		gitignore: z.boolean().default(true).describe("respect gitignore").optional(),
-		limit: z.number().default(1000).describe("max results").optional(),
-		timeout: z.number().min(0.5).max(60).default(5).describe("timeout in seconds (0.5–60)").optional(),
-	})
-	.strict();
-
-const findSchemaWithSpotlight = findSchema.extend({ [SPOTLIGHT_SEARCH_TERMS_FIELD]: spotlightSearchTermsSchema });
-
-type FindToolSchema = typeof findSchema | typeof findSchemaWithSpotlight;
 
 export type FindToolInput = z.infer<typeof findSchemaWithSpotlight>;
 
@@ -158,7 +144,6 @@ export class FindTool implements AgentTool<FindToolSchema, FindToolDetails> {
 	readonly loadMode = "discoverable";
 	readonly label = "Find";
 	readonly description: string;
-	readonly parameters: FindToolSchema;
 	readonly strict = true;
 
 	readonly #customOps?: FindOperations;
@@ -168,8 +153,11 @@ export class FindTool implements AgentTool<FindToolSchema, FindToolDetails> {
 		options?: FindToolOptions,
 	) {
 		this.#customOps = options?.operations;
-		this.parameters = session.settings?.get("spotlight.enabled") === true ? findSchemaWithSpotlight : findSchema;
 		this.description = prompt.render(findDescription);
+	}
+
+	get parameters(): FindToolSchema {
+		return findToolSchemaForSession(this.session);
 	}
 
 	async execute(
