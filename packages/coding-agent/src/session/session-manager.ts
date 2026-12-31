@@ -1281,6 +1281,8 @@ export interface DefaultModelSelectionEntriesOptions {
 	readonly configuredDefaultChainOrigin?: string;
 	readonly preserveGlobalProfile?: true;
 	readonly selectionRole?: string;
+	/** Resulting session profile state committed atomically with the default-chain entry. */
+	readonly sessionModelProfileState?: ps.SessionModelProfileState;
 }
 
 export interface ServiceTierChangeEntry extends SessionEntryBase {
@@ -21083,6 +21085,9 @@ export class SessionManager {
 					: {}),
 				explicitHead: true,
 				cleared: options.configuredDefaultChain.length === 0,
+				...(options.sessionModelProfileState !== undefined
+					? { sessionModelProfileState: options.sessionModelProfileState }
+					: {}),
 				...(thinkingLevel !== undefined ? { selectionThinkingLevel: thinkingLevel } : {}),
 			};
 			entryIds.set(chainEntry.id, chainEntry);

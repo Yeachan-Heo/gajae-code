@@ -451,7 +451,8 @@ export async function createEmbeddedAgentSession(
 		const defaultProfile = settings.get("modelProfile.default");
 		// A role-only session profile can restore without a saved default chain/model, so the
 		// saved-default guard alone must not let global activation replace the restored preset.
-		const restoredSessionProfile = created.session.getActiveModelProfile() !== undefined;
+		// An inherited global activation is not a restored session choice and stays replaceable.
+		const restoredSessionProfile = created.session.wasSessionProfileRestored?.() === true;
 		let pendingProfile =
 			!controlOnly && !!defaultProfile && !restoresSavedDefault && !startupOwnsModel && !restoredSessionProfile;
 		const applyDefaultProfile = async (): Promise<string | undefined> => {
@@ -459,7 +460,10 @@ export async function createEmbeddedAgentSession(
 			pendingProfile = false;
 			const controls = createSdkPreferenceControls(created.session);
 			try {
-				const outcome = await controls.selectProfile({ name: defaultProfile, scope: "session" });
+				const outcome = await controls.selectProfile(
+					{ name: defaultProfile, scope: "session" },
+					{ recordSessionScoped: false },
+				);
 				if (!outcome.applied)
 					return `Could not apply the default model profile (${defaultProfile}). Choose a model in settings.`;
 			} catch (error) {

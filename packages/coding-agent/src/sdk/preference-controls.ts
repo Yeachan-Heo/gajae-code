@@ -690,7 +690,10 @@ export class SdkPreferenceControls {
 		return undefined;
 	}
 
-	async selectProfile(input: SdkSelectProfileInput): Promise<SdkSelectProfileResult> {
+	async selectProfile(
+		input: SdkSelectProfileInput,
+		options?: { recordSessionScoped?: boolean },
+	): Promise<SdkSelectProfileResult> {
 		const value = record(input);
 		exactKeys(value, ["name", "scope"]);
 		const name = identity(value.name);
@@ -719,6 +722,9 @@ export class SdkPreferenceControls {
 				// The native transaction reserves intent synchronously and owns credentials, CAS and lifecycle fencing.
 				const result = await this.#session.setDefaultModelProfileForControl(canonical, {
 					persistDefault: scope === "global",
+					...(options?.recordSessionScoped === undefined
+						? {}
+						: { recordSessionScoped: options.recordSessionScoped }),
 					onBeforeActivation: () => this.#assertIdentity(),
 				});
 				const applied = this.#sameIdentity() && this.#session.getActiveModelProfile() === result.id;

@@ -32738,6 +32738,8 @@ export class AgentSession {
 		options?: {
 			persistDefault?: boolean;
 			thinkingLevelOverride?: ThinkingLevel;
+			/** Inherited global defaults stay non-session-scoped; explicit SDK selections default to owned. */
+			recordSessionScoped?: boolean;
 			onBeforeActivation?: () => void;
 			onAfterActivation?: () => void;
 		},
@@ -32875,6 +32877,9 @@ export class AgentSession {
 						await applyPreparedModelProfileActivation(prepared, {
 							persistDefault: options?.persistDefault ?? false,
 							thinkingLevelOverride: options?.thinkingLevelOverride,
+							...(options?.recordSessionScoped === undefined
+								? {}
+								: { recordSessionScoped: options.recordSessionScoped }),
 							observedOwnership,
 							signal: disposalSignal,
 							validateCurrent: durableCommitted => {
@@ -33022,19 +33027,13 @@ export class AgentSession {
 	#applyOverrides(targetPath: RoleWritePath, roles: SessionRoleOverrides): void {
 		for (const [role, value] of Object.entries(roles)) this.#applyOverride(role, targetPath, value);
 	}
-	/** A cleared DEFAULT leaves no configured chain behind, so the session state has to remember it. */
-	#recordDefaultCleared(cleared: boolean): void {
-		const state = this.#bootstrapProfileState();
-		if (!state || (state.roleOverrides.modelRoles.default === null) === cleared) return;
-		if (cleared) state.roleOverrides.modelRoles.default = null;
-		else delete state.roleOverrides.modelRoles.default;
-		this.sessionManager.appendSessionModelProfileState(state);
-	}
-	setSessionModelRoleAssignments(
-		assignments: ReadonlyMap<GjcModelAssignmentTargetId, ModelSelectorValue | null>,
-	): boolean {
-		const preset = this.#sessionScopedProfileName();
-		if (!preset) return false;
+	#planSessionModelRoleAssignments(assignments: ReadonlyMap<GjcModelAssignmentTargetId, ModelSelectorValue | null>): {
+		existing: SessionModelProfileState | undefined;
+		state: SessionModelProfileState | undefined;
+		stateNeedsPersist: boolean;
+		defaultAssignment?: { normalized: readonly string[]; stored: ModelSelectorValue };
+		overrides: Array<{ role: string; targetPath: RoleWritePath; value: ModelSelectorValue }>;
+	} {
 		const existing = getSessionContextForInternalRead(this.sessionManager).sessionModelProfileState;
 		const state = this.#bootstrapProfileState();
 		let stateNeedsPersist = false;
@@ -33072,7 +33071,15 @@ export class AgentSession {
 				if (changed || existing === undefined) stateNeedsPersist = true;
 			}
 		}
-		if (defaultAssignment) {
+		return { existing, state, stateNeedsPersist, defaultAssignment, overrides };
+	}
+	setSessionModelRoleAssignments(
+		assignments: ReadonlyMap<GjcModelAssignmentTargetId, ModelSelectorValue | null>,
+	): boolean {
+		const preset = this.#sessionScopedProfileName();
+		if (!preset) return false;
+		const plan = this.#planSessionModelRoleAssignments(assignments);
+		if (plan.defaultAssignment) {
 			const chain = this.getConfiguredModelChainState("default");
 			const origin = chain?.origin ?? "profile-activation";
 			const identity = chain?.identity ?? preset;
@@ -33081,18 +33088,18 @@ export class AgentSession {
 			// The chain and the complete resulting profile state are one replay unit.
 			this.setConfiguredModelChain(
 				"default",
-				defaultAssignment.normalized,
+				plan.defaultAssignment.normalized,
 				origin,
 				identity,
 				head,
 				preserve,
-				state ? { kind: "restore", state } : undefined,
+				plan.state ? { kind: "restore", state: plan.state } : undefined,
 			);
-		} else if (state && stateNeedsPersist) {
-			this.sessionManager.appendSessionModelProfileState(state);
+		} else if (plan.state && plan.stateNeedsPersist) {
+			this.sessionManager.appendSessionModelProfileState(plan.state);
 		}
-		if (defaultAssignment) this.#applyOverride("default", "modelRoles", defaultAssignment.stored);
-		for (const override of overrides) this.#applyOverride(override.role, override.targetPath, override.value);
+		if (plan.defaultAssignment) this.#applyOverride("default", "modelRoles", plan.defaultAssignment.stored);
+		for (const override of plan.overrides) this.#applyOverride(override.role, override.targetPath, override.value);
 		return true;
 	}
 	async restorePersistedSessionModelProfile(): Promise<{ restored: boolean; profileName?: string }> {
@@ -34541,6 +34548,39 @@ export class AgentSession {
 									formatModelSelectorValue(`${model.provider}/${model.id}`, effectiveLevel),
 								],
 						);
+						const requested = requestedAssignments as Map<GjcModelAssignmentTargetId, ModelSelectorValue | null>;
+						if (options?.roleCycle && options.roleCycle.role !== "default")
+							requested.set(options.roleCycle.role as GjcModelAssignmentTargetId, chainForRole);
+						let stagedDefaultChain: readonly string[] = chainForRole;
+						let stagedProfileState: SessionModelProfileState | undefined;
+						let runtimeDefaultAssignment: ModelSelectorValue | undefined;
+						let runtimeOverrides: Array<{
+							role: string;
+							targetPath: RoleWritePath;
+							value: ModelSelectorValue;
+						}> = [];
+						const existingProfileState = getSessionContextForInternalRead(
+							this.sessionManager,
+						).sessionModelProfileState;
+						if (requested.size > 0) {
+							const plan = this.#planSessionModelRoleAssignments(requested);
+							stagedProfileState = plan.state;
+							runtimeDefaultAssignment = plan.defaultAssignment?.stored;
+							runtimeOverrides = plan.overrides;
+							if (plan.defaultAssignment) stagedDefaultChain = plan.defaultAssignment.normalized;
+						} else if (!existingProfileState) {
+							stagedProfileState = this.#bootstrapProfileState();
+						}
+						// Selecting a concrete default clears a saved DEFAULT-clear marker in the same
+						// staged profile state instead of appending a second state entry afterward.
+						if (chainForRole.length > 0) {
+							const hasClearedDefaultMarker =
+								(stagedProfileState ?? existingProfileState)?.roleOverrides.modelRoles.default === null;
+							if (hasClearedDefaultMarker && !stagedProfileState)
+								stagedProfileState = this.#bootstrapProfileState();
+							if (stagedProfileState?.roleOverrides.modelRoles.default === null)
+								delete stagedProfileState.roleOverrides.modelRoles.default;
+						}
 						this.#assertRecoveryPublicationSafe();
 						const sessionStage = await this.sessionManager.stageDefaultModelSelection(
 							`${model.provider}/${model.id}`,
@@ -34549,10 +34589,11 @@ export class AgentSession {
 								appendThinkingLevel: true,
 								appendTemporaryModelChange:
 									options?.roleCycle === undefined && options?.selectionIntent === undefined,
-								configuredDefaultChain: chainForRole,
+								configuredDefaultChain: stagedDefaultChain,
 								selectionRole: options?.roleCycle?.role,
 								configuredDefaultChainIdentity: sessionScopedPreset,
 								configuredDefaultChainOrigin: "profile-activation",
+								...(stagedProfileState ? { sessionModelProfileState: stagedProfileState } : {}),
 							},
 						);
 						const sessionPromotion = this.sessionManager.promoteDefaultModelSelection(sessionStage);
@@ -34564,16 +34605,11 @@ export class AgentSession {
 								new Error("Default model selection was superseded before session promotion")
 							);
 						}
-						const requested = requestedAssignments as Map<GjcModelAssignmentTargetId, ModelSelectorValue | null>;
-						if (options?.roleCycle && options.roleCycle.role !== "default")
-							requested.set(options.roleCycle.role as GjcModelAssignmentTargetId, chainForRole);
-						if (requested.size > 0) this.setSessionModelRoleAssignments(requested);
-						else if (!getSessionContextForInternalRead(this.sessionManager).sessionModelProfileState) {
-							const state = this.#bootstrapProfileState();
-							if (state) this.sessionManager.appendSessionModelProfileState(state);
-						}
+						if (runtimeDefaultAssignment !== undefined)
+							this.#applyOverride("default", "modelRoles", runtimeDefaultAssignment);
+						for (const override of runtimeOverrides)
+							this.#applyOverride(override.role, override.targetPath, override.value);
 						if (chainForRole.length > 0) {
-							this.#recordDefaultCleared(false);
 							this.#applyOverride(
 								"default",
 								"modelRoles",
