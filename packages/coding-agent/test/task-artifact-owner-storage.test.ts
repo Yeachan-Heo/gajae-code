@@ -8,8 +8,10 @@ import { captureManagedFileNoFollow } from "../src/sdk/session-readonly/inspecti
 import type { ManagedScope } from "../src/sdk/session-readonly/scope";
 import {
 	bindManagedGcSessionRetirementTarget,
+	isManagedGcLockRoleName,
 	type ManagedGcProtocolScopeInput,
 	managedGcProtocolScopeInspectorForScope,
+	prepareManagedSessionScopeForWrite,
 	prepareManagedSessionScopeForWriteSync,
 	publishManagedGcSessionRetirementReceipt,
 	resolveManagedScopeForWrite,
@@ -355,7 +357,11 @@ describe("verified storage consumes task artifact owners", () => {
 					.find(directory => directory.role === "locks")
 					?.files.some(file => file.name === stagingName),
 			).toBe(true);
-			const reaped = reapScrubbedProtocolRemnantsSync(locksPath);
+			const reaped = reapScrubbedProtocolRemnantsSync(
+				locksPath,
+				15 * 60 * 1000,
+				isManagedGcLockRoleName,
+			);
 			expect(reaped.failures).toBe(0);
 			expect(fs.existsSync(stagingPath)).toBe(false);
 			const [after] = await inspect([protocolInputFor(fixture.scope)]);
@@ -366,6 +372,83 @@ describe("verified storage consumes task artifact owners", () => {
 			).toBe(false);
 		} finally {
 			await lock.release();
+		}
+	});
+
+	it("async scope preparation also reaps stale pinned-lock staging", async () => {
+		const fixture = await makeFixture();
+		const locksPath = path.join(fixture.scope.directoryPath, ".gjc-managed-session-internal", "locks");
+		const stagingPath = path.join(locksPath, ".gjc-pinned-lock-stage-3c-0-abcd");
+		fs.writeFileSync(stagingPath, "interrupted lock publication", { mode: 0o600 });
+		const old = new Date(Date.now() - 60 * 60 * 1000);
+		fs.utimesSync(stagingPath, old, old);
+		const prepared = await prepareManagedSessionScopeForWrite(fixture.scope);
+		if (prepared.kind !== "resolved") throw new Error(`async_prepare_failed:${prepared.code}`);
+		expect(fs.existsSync(stagingPath)).toBe(false);
+	});
+
+	it("repairs a linkat-fallback pinned-lock staging hardlink pair during protocol inspection", async () => {
+		const fixture = await makeFixture();
+		const target = bindManagedGcSessionRetirementTarget(fixture.scope, fixture.transcriptPath);
+		await publishManagedGcSessionRetirementReceipt(fixture.scope, {
+			...target,
+			state: "prepared",
+			taskArtifactOwnerDeletionEvidence: fixture.evidence,
+		});
+		const inspect = managedGcProtocolScopeInspectorForScope(fixture.scope);
+		const locksPath = path.join(fixture.scope.directoryPath, ".gjc-managed-session-internal", "locks");
+		const lock = await acquireManagedLock(
+			locksPath,
+			`gc-retirement-${crypto
+				.createHash("sha256")
+				.update("managed-gc-retirement-scope-lock-v1", "utf8")
+				.digest("hex")}`,
+			fixture.context.rootAuthority,
+		);
+		const stagingPath = path.join(locksPath, ".gjc-pinned-lock-stage-1a-0-ffff");
+		try {
+			fs.linkSync(lock.path, stagingPath);
+			expect(fs.lstatSync(lock.path, { bigint: true }).nlink).toBe(2n);
+			const [snapshot] = await inspect([protocolInputFor(fixture.scope)]);
+			expect(snapshot?.directories.find(directory => directory.role === "locks")?.files.length).toBeGreaterThan(0);
+			expect(fs.existsSync(stagingPath)).toBe(false);
+			expect(fs.lstatSync(lock.path, { bigint: true }).nlink).toBe(1n);
+		} finally {
+			if (fs.existsSync(stagingPath)) fs.unlinkSync(stagingPath);
+			await lock.release();
+		}
+	});
+
+	it("reclaims a released pinned lock with a crash-left staging hardlink", async () => {
+		const fixture = await makeFixture();
+		const locksPath = path.join(fixture.scope.directoryPath, ".gjc-managed-session-internal", "locks");
+		const lockName = crypto.createHash("sha256").update("hardlink-reclaim").digest("hex");
+		const first = await acquireManagedLock(
+			locksPath,
+			lockName,
+			fixture.context.rootAuthority,
+			fixture.context.securityPolicy,
+		);
+		const stagingPath = path.join(locksPath, ".gjc-pinned-lock-stage-2b-1-abcd");
+		try {
+			fs.linkSync(first.path, stagingPath);
+			await first.release();
+			expect(fs.existsSync(stagingPath)).toBe(true);
+			const second = await acquireManagedLock(
+				locksPath,
+				lockName,
+				fixture.context.rootAuthority,
+				fixture.context.securityPolicy,
+				{ waitMs: 2000 },
+			);
+			try {
+				expect(fs.existsSync(stagingPath)).toBe(false);
+				expect(fs.lstatSync(second.path, { bigint: true }).nlink).toBe(1n);
+			} finally {
+				await second.release();
+			}
+		} finally {
+			if (fs.existsSync(stagingPath)) fs.unlinkSync(stagingPath);
 		}
 	});
 

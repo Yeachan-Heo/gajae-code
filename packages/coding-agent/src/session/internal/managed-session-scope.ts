@@ -166,8 +166,10 @@ import {
 	publishManagedFileNoReplace,
 	publishManagedTombstone,
 	reapScrubbedProtocolRemnantsSync,
+	repairPinnedLockStagingHardLinksSync,
 	retainManagedDirectoryAuthority,
 	revalidateManagedDirectoryRoot,
+	SCRUBBED_REMNANT_MIN_AGE_MS,
 } from "./managed-session-storage";
 import { MANAGED_SESSION_TRANSACTION_LOCK_PREFIX } from "./managed-session-transaction";
 import {
@@ -1613,7 +1615,11 @@ export function prepareManagedSessionScopeForWriteSync(
 		stage = "tombstones_directory";
 		ensureManagedDirectory(path.join(internal, MANAGED_TOMBSTONES_DIRECTORY), root, policy);
 		reapScrubbedProtocolRemnantsSync(scope.directoryPath);
-		reapScrubbedProtocolRemnantsSync(path.join(internal, MANAGED_LOCKS_DIRECTORY));
+		reapScrubbedProtocolRemnantsSync(
+			path.join(internal, MANAGED_LOCKS_DIRECTORY),
+			SCRUBBED_REMNANT_MIN_AGE_MS,
+			isManagedGcLockRoleName,
+		);
 		return { kind: "resolved", scope };
 	} catch (error) {
 		const publication = error instanceof ManagedPublishError ? error : undefined;
@@ -2947,7 +2953,40 @@ function rebindWindowsRetirementTarget(
 		transcriptVolumeGuid !== scopeIdentity.volumeGuid
 	)
 		throw new Error("task_artifact_owner_continuation_transcript_replaced");
-	if (allowRestoredContent && sameManagedGcTranscriptContent(live, target)) return target;
+	const platform = managedScopePlatform(scope);
+	const persistedEvidence = target.taskArtifactOwnerDeletionEvidence;
+	const persistedDevice = canonicalPersistedDeviceId(BigInt(persistedEvidence.locator.directoryDev), platform);
+	const liveDevice = canonicalPersistedDeviceId(live.transcriptIdentity.dev, platform);
+	if (allowRestoredContent) {
+		const normalizedTarget =
+			persistedDevice === liveDevice
+				? target
+				: { ...target, transcriptIdentity: { ...target.transcriptIdentity, dev: liveDevice } };
+		if (sameManagedGcTranscriptContent(live, normalizedTarget)) {
+			let evidence = persistedEvidence;
+			if (persistedDevice !== liveDevice) {
+				try {
+					evidence = rebindWindowsOwnerEvidence(
+						ownerContext,
+						target.sessionId,
+						persistedEvidence,
+						persistedDevice,
+						liveDevice,
+						scopeIdentity.volumeGuid,
+						platform,
+					);
+				} catch {
+					throw new Error("task_artifact_owner_continuation_evidence_mismatch");
+				}
+			}
+			return {
+				...target,
+				transcriptIdentity: normalizedTarget.transcriptIdentity,
+				taskArtifactOwnerLocator: evidence.locator,
+				taskArtifactOwnerDeletionEvidence: evidence,
+			};
+		}
+	}
 	if (
 		live.transcriptIdentity.ino !== target.transcriptIdentity.ino ||
 		live.transcriptIdentity.nlink !== target.transcriptIdentity.nlink ||
@@ -2956,12 +2995,6 @@ function rebindWindowsRetirementTarget(
 		live.transcriptIdentity.sha256 !== target.transcriptIdentity.sha256
 	)
 		throw new Error("task_artifact_owner_continuation_transcript_replaced");
-	const persistedEvidence = target.taskArtifactOwnerDeletionEvidence;
-	const persistedDevice = canonicalPersistedDeviceId(
-		BigInt(persistedEvidence.locator.directoryDev),
-		managedScopePlatform(scope),
-	);
-	const liveDevice = canonicalPersistedDeviceId(live.transcriptIdentity.dev, managedScopePlatform(scope));
 	let evidence = persistedEvidence;
 	if (persistedDevice !== liveDevice) {
 		try {
@@ -3045,6 +3078,30 @@ function sameManagedGcTranscriptContent(
 	);
 }
 
+function sameManagedGcTranscriptContentWithWindowsLocatorRebind(
+	scope: ManagedScope,
+	left: ManagedGcSessionRetirementTarget,
+	right: ManagedGcSessionRetirementReceipt,
+): boolean {
+	if (
+		left.transcriptPath !== right.transcriptPath ||
+		left.sessionId !== right.sessionId ||
+		left.cwd !== right.cwd ||
+		left.transcriptIdentity.dev !== right.transcriptIdentity.dev ||
+		left.transcriptIdentity.nlink !== right.transcriptIdentity.nlink ||
+		left.transcriptIdentity.size !== right.transcriptIdentity.size ||
+		left.transcriptIdentity.sha256 !== right.transcriptIdentity.sha256
+	)
+		return false;
+	return sameWindowsOwnerLocatorRebind(
+		scope,
+		right.transcriptPath,
+		left.taskArtifactOwnerLocator,
+		right.taskArtifactOwnerLocator,
+		right.taskArtifactOwnerDeletionEvidence.volumeGuid,
+	);
+}
+
 function assertManagedGcTranscriptUnchangedOrAbsent(
 	scope: ManagedScope,
 	target: ManagedGcSessionRetirementReceipt,
@@ -3053,10 +3110,14 @@ function assertManagedGcTranscriptUnchangedOrAbsent(
 ): void {
 	try {
 		const current = bindManagedGcSessionRetirementTarget(scope, target.transcriptPath);
+		const restoredContentMatch =
+			allowRestoredContent &&
+			(sameManagedGcTranscriptContent(current, target) ||
+				sameManagedGcTranscriptContentWithWindowsLocatorRebind(scope, current, target));
 		if (
 			!sameManagedGcTarget(current, target) &&
 			!sameManagedGcTargetWithWindowsLocatorRebind(scope, current, target) &&
-			!(allowRestoredContent && sameManagedGcTranscriptContent(current, target))
+			!restoredContentMatch
 		)
 			throw new Error("task_artifact_owner_continuation_transcript_replaced");
 	} catch (error) {
@@ -5187,6 +5248,10 @@ function managedGcProtocolScopeInspectorWithOperation(
 				managedGcReserveInventoryWork(operation, 2);
 				const directories: ManagedGcProtocolDirectorySnapshot[] = [];
 				const receiptHistories = new Map<string, MutableManagedGcReceiptHistory>();
+				repairPinnedLockStagingHardLinksSync(
+					path.join(candidateScope.directoryPath, MANAGED_INTERNAL_DIRECTORY, MANAGED_LOCKS_DIRECTORY),
+					isManagedGcLockRoleName,
+				);
 				for (const role of MANAGED_GC_PROTOCOL_ROLES) {
 					const directory = managedGcProtocolDirectorySnapshot(candidateScope, store, role, operation);
 					managedGcReserveInventoryWork(operation, directory.names.length);
@@ -10120,6 +10185,11 @@ export async function prepareManagedSessionScopeForWrite(
 			await reconcileManagedTombstones(scope, expectedCandidate);
 			reapScrubbedProtocolRemnantsSync(scope.directoryPath);
 		}
+		reapScrubbedProtocolRemnantsSync(
+			path.join(internal, MANAGED_LOCKS_DIRECTORY),
+			SCRUBBED_REMNANT_MIN_AGE_MS,
+			isManagedGcLockRoleName,
+		);
 		return { kind: "resolved", scope };
 	} catch (error) {
 		const publication = error instanceof ManagedPublishError ? error : undefined;

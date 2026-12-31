@@ -1270,6 +1270,69 @@ describe("owner-aware disk session retirement", () => {
 		expect(await readManagedGcSessionRetirementReceipt(fixture.scope, fixture.transcriptPath)).toEqual(receipt);
 	});
 
+	it("reads a restored retirement journal after a verified Windows volume serial rebind", async () => {
+		const volumeGuid = "\\\\?\\volume{11111111-2222-3333-4444-555555555555}";
+		const resolveDirectoryIdentity = (pathname: string) => {
+			const stat = fs.lstatSync(pathname, { bigint: true });
+			return {
+				ok: true as const,
+				platform: "win32" as const,
+				canonicalPath: `${volumeGuid}\\${path.basename(pathname)}`,
+				dev: stat.dev.toString(),
+				ino: stat.ino.toString(),
+			};
+		};
+		ManagedSessionScopeTestHooks.platform = "win32";
+		ManagedSessionScopeTestHooks.resolveDirectoryIdentity = resolveDirectoryIdentity;
+		TaskArtifactOwnerAccessTestHooks.platform = "win32";
+		TaskArtifactOwnerAccessTestHooks.resolveDirectoryIdentity = resolveDirectoryIdentity;
+		const fixture = makeFixture();
+		const persisted = await publishPrepared(fixture);
+		const currentDev = BigInt(fixture.locator.directoryDev);
+		const oldDev = (currentDev + 1n) & 0xffffffffn;
+		const header = JSON.parse(fs.readFileSync(fixture.transcriptPath, "utf8").split("\n")[0]!);
+		header.taskArtifactOwner = { ...header.taskArtifactOwner, directoryDev: oldDev.toString() };
+		const bytes = Buffer.from(`${JSON.stringify(header)}\n`);
+		fs.writeFileSync(fixture.transcriptPath, bytes, { mode: 0o600 });
+		const transcriptStat = fs.lstatSync(fixture.transcriptPath, { bigint: true });
+		const preparedRecord = journalRecords(fixture.scope.directoryPath).find(
+			entry => entry.record.state === "prepared" && entry.record.transcriptPath === fixture.transcriptPath,
+		);
+		if (!preparedRecord) throw new Error("prepared_record_missing");
+		const oldEvidence = rebindTaskArtifactOwnerDeletionEvidence(
+			persisted.receipt.taskArtifactOwnerDeletionEvidence,
+			currentDev,
+			oldDev,
+			"win32",
+			volumeGuid,
+		);
+		fs.writeFileSync(
+			preparedRecord.path,
+			`${JSON.stringify({
+				...preparedRecord.record,
+				transcriptIdentity: {
+					...(preparedRecord.record.transcriptIdentity as Record<string, unknown>),
+					dev: oldDev.toString(),
+					ino: transcriptStat.ino.toString(),
+					size: Number(transcriptStat.size),
+					mtimeNs: transcriptStat.mtimeNs.toString(),
+					sha256: crypto.createHash("sha256").update(bytes).digest("hex"),
+				},
+				taskArtifactOwnerDeletionEvidence: oldEvidence,
+			})}\n`,
+			{ mode: 0o600 },
+		);
+		const restored = path.join(fixture.root, "restored-serial-transcript.jsonl");
+		fs.writeFileSync(restored, bytes, { mode: 0o600 });
+		fs.renameSync(restored, fixture.transcriptPath);
+		const receipt = await readManagedGcSessionRetirementReceiptReadOnly(fixture.scope, fixture.transcriptPath);
+		expect(receipt?.state).toBe("prepared");
+		expect(receipt?.transcriptIdentity.dev).toBe(persisted.receipt.transcriptIdentity.dev);
+		expect(receipt?.taskArtifactOwnerLocator.directoryDev).toBe(
+			persisted.receipt.taskArtifactOwnerLocator.directoryDev,
+		);
+	});
+
 	for (const phase of ["prepared", "artifacts_removed"] as const) {
 		it(`advances a legacy base-format ${phase} continuation on the same Windows volume`, async () => {
 			const volumeGuid = "\\\\?\\volume{11111111-2222-3333-4444-555555555555}";
