@@ -30580,6 +30580,8 @@ export class AgentSession {
 				forkedManager.setRestartSeedProjectionPolicy(this.getSessionAgentDir(), this.#obfuscator);
 				let exactRetirement: PreparedExactMcpRetirement | undefined;
 				let adopted = false;
+				const rollbackSessionAgentModels = this.getSessionAgentModelOverrideState();
+				let retiredSessionAgentModelRevision: number | undefined;
 				try {
 					await initializeLocalRoot({
 						getAgentDir: () => this.getSessionAgentDir(),
@@ -30609,9 +30611,13 @@ export class AgentSession {
 					adopted = true;
 					this.#installPersistErrorObserver();
 					if (!exactRetirement) revokeExactMcpControls(this);
+					try {
+						this.retireSessionAgentModelOverrides();
+					} finally {
+						retiredSessionAgentModelRevision = this.#sessionAgentModelSelectionRevision;
+					}
 					await exactRetirement?.commit();
 					revokeExactMcpControls(this);
-					this.retireSessionAgentModelOverrides();
 					this.#rekeyJobManagerForSessionIdentity(previousSessionIdentity, previousSessionFile);
 				} catch (error) {
 					try {
@@ -30626,6 +30632,12 @@ export class AgentSession {
 					if (adopted) {
 						this.sessionManager = previousManager;
 						this.#installPersistErrorObserver();
+						if (retiredSessionAgentModelRevision !== undefined) {
+							this.#restoreSessionAgentModelOverrides(
+								rollbackSessionAgentModels,
+								retiredSessionAgentModelRevision,
+							);
+						}
 					}
 					const forkedFile = forkedManager.getSessionFile();
 					const cleanupErrors: unknown[] = [];
