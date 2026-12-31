@@ -238,8 +238,8 @@ export function reserveWitnessedArtifactIds(
 	const end = reservationEnd(start, count);
 	// Both CAS operations must use the original snapshots. A concurrent loser
 	// cannot follow the winner to a new offset or undo an uncertain exchange.
-	witness.replaceExpected(LEAF, encode(end, contexts.witness), proof.current, "artifact-id-control");
-	local.replaceExpected(LEAF, encode(end, contexts.local), current, "artifact-id-control");
+	witness.replaceExpected(LEAF, encode(end, contexts.witness), proof.current, "witnessed-reservation");
+	local.replaceExpected(LEAF, encode(end, contexts.local), current, "witnessed-reservation");
 	witness.verifyRootSecurity();
 	local.verifyRootSecurity();
 	return Number(start);
