@@ -15,8 +15,15 @@ import {
 import { createAgentSession } from "../src/sdk/session";
 import { AuthStorage } from "../src/session/auth-storage";
 import { SessionManager } from "../src/session/session-manager";
+import {
+	lookupOwnedRegistration,
+	registerOwnedRegistration,
+	resetTerminalAbortRegistriesForTests,
+	type TurnRegistrationKey,
+} from "../src/session/terminal-abort";
 import { CronTool, resetCronRegistryForTests } from "../src/tools/cron";
 import type { ToolSession } from "../src/tools/index";
+import { JobTool } from "../src/tools/job";
 
 // Each session's SDK host registers with the broker for its agent dir, which
 // autostarts a detached broker that outlives this file. Nothing here uses the
@@ -179,6 +186,21 @@ async function createCron(ownerId = OWNER, value = managers[0]!): Promise<{ id: 
 	// Query through the same public facade a client uses, not the schedule store.
 	const observation = observe(value, ownerId);
 	return observation.getSnapshot().crons.find(cron => cron.id === id)!;
+}
+
+function jobToolSession(value: AsyncJobManager, ownerId: string, endpointId: string): ToolSession {
+	return {
+		cwd: process.cwd(),
+		hasUI: false,
+		settings: Settings.isolated({ "async.pollWaitDuration": "5s" }),
+		getSessionFile: () => null,
+		getSessionSpawns: () => null,
+		getSessionId: () => endpointId,
+		getAgentId: () => ownerId,
+		getAsyncJobManager: () => value,
+		sendCustomMessage: async () => {},
+		allocateOutputArtifact: async () => ({}),
+	} as unknown as ToolSession;
 }
 
 afterEach(async () => {
@@ -1270,5 +1292,124 @@ describe("owner-scoped SDK job observation", () => {
 		expectCode(() => observation.deleteCron({ id: "anything", createdAt: 0 }), "disposed");
 		expectCode(() => observation.acknowledgeFailures(), "disposed");
 		expectCode(() => observation.onChange(() => {}), "disposed");
+	});
+});
+
+describe("job tool delivery proof regressions", () => {
+	test("delivery proof: immediate cancel return never snapshots foreign work or consumes its delivery and registration", async () => {
+		resetTerminalAbortRegistriesForTests();
+		try {
+			const value = manager();
+			const endpoint = "job-delivery-proof-immediate-endpoint";
+			const ownerTool = new JobTool(jobToolSession(value, "0-Owner", endpoint));
+			const foreignId = value.register("bash", "foreign completed", async () => "foreign-secret", {
+				ownerId: "0-Other",
+			});
+			await value.getJob(foreignId)!.promise;
+			const foreignGeneration = value.getJob(foreignId)!.generation;
+			const foreignRegistration: TurnRegistrationKey = {
+				endpointId: endpoint,
+				endpointGeneration: 1,
+				lineageIdHash: "foreign-lineage",
+				promptAttemptEpoch: 1,
+				jobId: foreignId,
+				jobGeneration: foreignGeneration,
+			};
+			registerOwnedRegistration(foreignRegistration);
+
+			const ownedDoneId = value.register("bash", "owned completed", async () => "owned-result", {
+				ownerId: "0-Owner",
+			});
+			await value.getJob(ownedDoneId)!.promise;
+
+			const result = await ownerTool.execute("delivery-proof-immediate", {
+				cancel: [foreignId],
+				poll: [ownedDoneId],
+			});
+			expect(result.details?.jobs.map(job => job.id)).toEqual([ownedDoneId]);
+			const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+			expect(text).toContain("owned-result");
+			expect(text).not.toContain("foreign-secret");
+			expect(value.isDeliverySuppressed(foreignId, foreignGeneration)).toBe(false);
+			expect(lookupOwnedRegistration(foreignId, foreignGeneration, endpoint)).toEqual(foreignRegistration);
+		} finally {
+			resetTerminalAbortRegistriesForTests();
+		}
+	});
+
+	test("delivery proof: same-ID replacement after cancel never snapshots, acknowledges, or unregisters the successor", async () => {
+		resetTerminalAbortRegistriesForTests();
+		let unsubscribe: (() => void) | undefined;
+		try {
+			const value = manager(50);
+			const endpoint = "job-delivery-proof-rebind-endpoint";
+			const ownerTool = new JobTool(jobToolSession(value, "0-Owner", endpoint));
+			const sharedId = "shared-delivery-proof-job";
+			const blockerId = "delivery-proof-blocker";
+			const blockerRelease = Promise.withResolvers<string>();
+			value.register("bash", "blocker", async () => blockerRelease.promise, {
+				id: blockerId,
+				ownerId: "0-Owner",
+			});
+
+			let replacementJobId: string | undefined;
+			let replacementGeneration: string | undefined;
+			let replacementRegistration: TurnRegistrationKey | undefined;
+			const originalId = value.register(
+				"bash",
+				"owner original",
+				async ({ signal }) => {
+					await new Promise<void>(resolve => {
+						if (signal.aborted) resolve();
+						else signal.addEventListener("abort", () => resolve(), { once: true });
+					});
+					return "own-cancelled-result";
+				},
+				{ id: sharedId, ownerId: "0-Owner" },
+			);
+			expect(originalId).toBe(sharedId);
+
+			let replaced = false;
+			unsubscribe = value.onChange(() => {
+				if (replaced || value.getJob(sharedId) !== undefined) return;
+				replaced = true;
+				replacementJobId = value.register("bash", "foreign replacement", async () => "foreign-replacement-secret", {
+					id: sharedId,
+					ownerId: "0-Other",
+					lifecycle: {
+						onTerminal: () => blockerRelease.resolve("blocker-finished"),
+					},
+				});
+				const generation = value.getJob(sharedId)?.generation;
+				if (generation) {
+					replacementGeneration = generation;
+					replacementRegistration = {
+						endpointId: endpoint,
+						endpointGeneration: 1,
+						lineageIdHash: "foreign-replacement-lineage",
+						promptAttemptEpoch: 1,
+						jobId: sharedId,
+						jobGeneration: generation,
+					};
+					registerOwnedRegistration(replacementRegistration);
+				}
+			});
+
+			const result = await ownerTool.execute("delivery-proof-rebind", {
+				cancel: [sharedId],
+				poll: [sharedId, blockerId],
+			});
+			expect(replacementJobId).toBe(sharedId);
+			expect(replacementGeneration).toBeString();
+			expect(result.details?.jobs.map(job => job.id)).toEqual([blockerId]);
+			const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+			expect(text).toContain("blocker-finished");
+			expect(text).not.toContain("foreign-replacement-secret");
+			expect(value.isDeliverySuppressed(sharedId, replacementGeneration)).toBe(false);
+			expect(lookupOwnedRegistration(sharedId, replacementGeneration!, endpoint)).toEqual(replacementRegistration);
+		} finally {
+			unsubscribe?.();
+			resetTerminalAbortRegistriesForTests();
+		}
 	});
 });

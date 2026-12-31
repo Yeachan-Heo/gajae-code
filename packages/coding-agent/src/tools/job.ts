@@ -235,7 +235,7 @@ export class JobTool implements AgentTool<typeof jobSchema, JobToolDetails> {
 		// If all watched jobs are already done, build immediate result.
 		const runningJobs = jobsToWatch.filter(j => j.status === "running");
 		if (runningJobs.length === 0) {
-			const cancelledJobs = cancelIds.map(id => manager.getJob(id)).filter(j => j != null);
+			const cancelledJobs = this.#visibleJobs(manager, cancelIds, ownerId);
 			return this.#buildResult(
 				manager,
 				[...cancelledJobs, ...jobsToWatch],
@@ -371,30 +371,44 @@ export class JobTool implements AgentTool<typeof jobSchema, JobToolDetails> {
 		return out;
 	}
 
+	#isSameJob(current: AsyncJob | undefined, expected: AsyncJob): current is AsyncJob {
+		return (
+			current !== undefined && current.ownerId === expected.ownerId && current.generation === expected.generation
+		);
+	}
+
+	#snapshotJob(manager: AsyncJobManager, captured: AsyncJob, current: AsyncJob | undefined, now: number): JobSnapshot {
+		const latest = current ?? captured;
+		// A job that outlived its artifact-owning endpoint keeps its raw output,
+		// but generated references to the previous session's artifacts become
+		// portable notices. Restored rollback jobs stay current and keep theirs.
+		const portable = !manager.isCurrentEndpointJob(latest, this.session.getArtifactOwnerToken?.());
+		const resultText =
+			latest.resultText && portable ? withoutOutputNotice(latest, latest.resultText) : latest.resultText;
+		const errorText = latest.errorText && portable ? withoutOutputNotice(latest, latest.errorText) : latest.errorText;
+		return {
+			id: latest.id,
+			type: latest.type,
+			status: latest.status as JobSnapshot["status"],
+			label: latest.label,
+			durationMs: jobElapsedMs(latest, now),
+			...(current?.metadata?.foldReason ? { foldReason: current.metadata.foldReason } : {}),
+			...(resultText ? { resultText } : {}),
+			...(errorText ? { errorText } : {}),
+		};
+	}
+
 	#snapshotJobs(manager: AsyncJobManager, jobs: AsyncJob[]): JobSnapshot[] {
 		const now = Date.now();
-		return jobs.map(j => {
-			const current = manager.getJob(j.id);
-			const latest = current ?? j;
-			// A job that outlived its artifact-owning endpoint keeps its raw output,
-			// but generated references to the previous session's artifacts become
-			// portable notices. Restored rollback jobs stay current and keep theirs.
-			const portable = !manager.isCurrentEndpointJob(latest, this.session.getArtifactOwnerToken?.());
-			const resultText =
-				latest.resultText && portable ? withoutOutputNotice(latest, latest.resultText) : latest.resultText;
-			const errorText =
-				latest.errorText && portable ? withoutOutputNotice(latest, latest.errorText) : latest.errorText;
-			return {
-				id: latest.id,
-				type: latest.type,
-				status: latest.status as JobSnapshot["status"],
-				label: latest.label,
-				durationMs: jobElapsedMs(latest, now),
-				...(current?.metadata?.foldReason ? { foldReason: current.metadata.foldReason } : {}),
-				...(resultText ? { resultText } : {}),
-				...(errorText ? { errorText } : {}),
-			};
-		});
+		const snapshots: JobSnapshot[] = [];
+		for (const job of jobs) {
+			const current = manager.getJob(job.id);
+			// A same-ID foreign successor or a reused generation is not the job this
+			// call captured; never project it through this snapshot.
+			if (current !== undefined && !this.#isSameJob(current, job)) continue;
+			snapshots.push(this.#snapshotJob(manager, job, current, now));
+		}
+		return snapshots;
 	}
 
 	#buildResult(
@@ -410,7 +424,20 @@ export class JobTool implements AgentTool<typeof jobSchema, JobToolDetails> {
 			seen.add(j.id);
 			return true;
 		});
-		const jobResults = this.#snapshotJobs(manager, uniqueJobs);
+		const now = Date.now();
+		const jobResults: JobSnapshot[] = [];
+		const exactTerminalJobs: AsyncJob[] = [];
+		for (const job of uniqueJobs) {
+			const current = manager.getJob(job.id);
+			if (current !== undefined && !this.#isSameJob(current, job)) continue;
+			jobResults.push(this.#snapshotJob(manager, job, current, now));
+			// Only an exact current terminal generation is safe to acknowledge and
+			// retire: a same-ID successor (foreign or same owner) owns its own
+			// delivery and registration tuple.
+			if (this.#isSameJob(current, job) && isTerminalJobStatus(current.status)) {
+				exactTerminalJobs.push(current);
+			}
+		}
 
 		// Only COMPLETED/FAILED/CANCELLED jobs are terminal for ownership
 		// retirement: a paused subagent is not quiescent (settleOwnedWork
@@ -420,19 +447,18 @@ export class JobTool implements AgentTool<typeof jobSchema, JobToolDetails> {
 		// report stopped_owned while the job remains visibly paused (review
 		// thread P2).
 		const terminalJobs = jobResults.filter(j => isTerminalJobStatus(j.status));
-		manager.acknowledgeDeliveries(terminalJobs.map(j => j.id));
+		const acknowledgedIds = exactTerminalJobs.map(job => job.id);
+		if (acknowledgedIds.length > 0) manager.acknowledgeDeliveries(acknowledgedIds);
 		// A terminal job whose deliveries were just acknowledged is
 		// synchronously consumed: its owned registration is settled and must
 		// not occupy the registry, otherwise the retained-policy tombstone
 		// treats it as a live policy occupant forever and its FIFO fallback can
 		// evict a genuinely running job's policy (review thread P2).
-		for (const job of terminalJobs) {
-			const generation = manager.getJob?.(job.id)?.generation;
-			if (!generation) continue;
+		for (const job of exactTerminalJobs) {
 			// The endpoint disambiguates concurrent sessions' same job ids (review P1).
 			const registration = lookupOwnedRegistration(
 				job.id,
-				generation,
+				job.generation,
 				this.session.getAsyncEndpointId?.() ?? this.session.getSessionId?.() ?? "local",
 			);
 			if (registration) unregisterOwnedRegistration(registration);
