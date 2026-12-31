@@ -192,6 +192,31 @@ test("SdkClient gates requests on hello and correlates success and typed errors"
 	});
 });
 
+test("SdkClient rejects force-shaped mode.goal.operate before wire dispatch", async () => {
+	await withFakeTransport(async () => {
+		const client = new SdkClient("ws://sdk.test", "token");
+		const socket = await connect(client);
+		const sentBefore = socket.sent.length;
+		await expect(client.control("mode.goal.operate", { op: "drop", force: true })).rejects.toMatchObject({
+			code: "invalid_input",
+			message: "Confirm /goal drop --force in the owning terminal instead.",
+		});
+		expect(socket.sent).toHaveLength(sentBefore);
+		const ordinary = client.control("mode.goal.operate", { op: "pause" });
+		await flush();
+		const frame = sent(socket, sentBefore);
+		expect(frame).toMatchObject({
+			type: "control_request",
+			operation: "mode.goal.operate",
+			input: { op: "pause" },
+		});
+		if (typeof frame.id !== "string") throw new Error("ordinary goal request id missing");
+		socket.message({ type: "control_response", id: frame.id, ok: true, result: { paused: true } });
+		await expect(ordinary).resolves.toMatchObject({ result: { paused: true } });
+		await client.close();
+	});
+});
+
 test("SdkClient defers hello and response settlement out of the WebSocket message callback", async () => {
 	await withFakeTransport(async () => {
 		const client = new SdkClient("ws://sdk.test", "token", { reconnectAttempts: 0 });
@@ -223,6 +248,32 @@ test("SdkClient defers hello and response settlement out of the WebSocket messag
 		expect(settled).toBe(false);
 		await expect(markedResponse).resolves.toMatchObject({ result: { accepted: true } });
 		expect(settled).toBe(true);
+		await client.close();
+	});
+});
+
+test("SdkClient notifies reconnect observers before deferred replacement hello settlement", async () => {
+	await withFakeTransport(async () => {
+		const client = new SdkClient("ws://sdk.test", "token", { reconnectAttempts: 1, reconnectBackoffMs: 10 });
+		const first = await connect(client, "first");
+		let reconnects = 0;
+		client.onReconnect(() => {
+			reconnects += 1;
+		});
+		first.readyState = FakeWebSocket.CLOSED;
+		first.emit("close");
+		const next = client.control("turn.prompt", { text: "after-close" });
+		for (let index = 0; index < 4; index++) await flush();
+		const second = FakeWebSocket.instances[1]!;
+		second.open();
+		second.message({ type: "hello", connectionId: "second" });
+		expect(reconnects).toBe(1);
+		for (let index = 0; index < 4; index++) await flush();
+		const frame = sent(second);
+		if (typeof frame.id !== "string") throw new Error("replacement request id missing");
+		second.message({ type: "control_response", id: frame.id, ok: true });
+		await expect(next).resolves.toMatchObject({ ok: true });
+		expect(reconnects).toBe(1);
 		await client.close();
 	});
 });
