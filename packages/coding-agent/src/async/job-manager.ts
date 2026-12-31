@@ -3546,9 +3546,11 @@ export class AsyncJobManager {
 
 	/**
 	 * Read fresh process-stream output for a job since `offset` (in UTF-8
-	 * bytes). Returns `undefined` when the job does not exist or when an
-	 * `ownerId` filter is set and the job belongs to a different owner — this
-	 * mirrors the manager-level "not found" pattern used by `cancel`.
+	 * bytes). Returns `undefined` when the job does not exist, when an
+	 * `ownerId` filter is set and the job belongs to a different owner, or when
+	 * `generation` is supplied and the live record has been rebound to a
+	 * successor generation — this mirrors the manager-level "not found" pattern
+	 * used by `cancel`.
 	 *
 	 * - `offset < startOffset` returns the retained tail with `truncated: true`.
 	 * - `offset > nextOffset` clamps to `nextOffset` and returns an empty text
@@ -3556,10 +3558,16 @@ export class AsyncJobManager {
 	 * - Assembled text slices the leading retained chunk at a UTF-8 codepoint
 	 *   boundary when needed, so multibyte characters cannot be split.
 	 */
-	readOutputSince(jobId: string, offset: number, filter?: AsyncJobFilter): AsyncJobOutputSlice | undefined {
+	readOutputSince(
+		jobId: string,
+		offset: number,
+		filter?: AsyncJobFilter,
+		generation?: string,
+	): AsyncJobOutputSlice | undefined {
 		const job = this.#jobs.get(jobId);
 		if (!job) return undefined;
 		if (filter?.ownerId && job.ownerId !== filter.ownerId) return undefined;
+		if (generation !== undefined && job.generation !== generation) return undefined;
 
 		const state = this.#outputState.get(jobId);
 		if (!state) {
@@ -3911,26 +3919,55 @@ export class AsyncJobManager {
 		return removed;
 	}
 
-	acknowledgeDeliveries(jobIds: string[]): number {
-		const uniqueJobIds = Array.from(new Set(jobIds.map(id => id.trim()).filter(id => id.length > 0)));
-		if (uniqueJobIds.length === 0) return 0;
-		for (const jobId of uniqueJobIds) {
+	/**
+	 * Suppress pending deliveries. A bare job id keeps the legacy id-wide
+	 * behavior; `{ id, generation }` targets one exact job generation so a
+	 * same-ID successor (including one reused by the same owner) owns its own
+	 * delivery tuple and is not acknowledged here.
+	 */
+	acknowledgeDeliveries(jobIds: Array<string | { id: string; generation: string }>): number {
+		const targets: Array<{ jobId: string; generation?: string }> = [];
+		const seen = new Set<string>();
+		for (const target of jobIds) {
+			const rawId = typeof target === "string" ? target : target.id;
+			const jobId = rawId.trim();
+			if (!jobId) continue;
+			const generation = typeof target === "string" ? undefined : target.generation;
+			const key = `${generation ?? ""}\u0000${jobId}`;
+			if (seen.has(key)) continue;
+			seen.add(key);
+			targets.push({ jobId, ...(generation !== undefined ? { generation } : {}) });
+		}
+		if (targets.length === 0) return 0;
+		for (const { jobId, generation } of targets) {
 			const currentJob = this.#jobs.get(jobId);
-			if (currentJob) this.#suppressDelivery(currentJob.id, currentJob.generation);
+			if (currentJob && (generation === undefined || currentJob.generation === generation)) {
+				this.#suppressDelivery(currentJob.id, currentJob.generation);
+			}
 			for (const delivery of [...this.#deliveries, ...this.#inFlightDeliveries]) {
-				if (delivery.jobId === jobId) this.#suppressDelivery(delivery.jobId, delivery.generation);
+				if (delivery.jobId !== jobId) continue;
+				if (generation !== undefined && delivery.generation !== generation) continue;
+				this.#suppressDelivery(delivery.jobId, delivery.generation);
 			}
 			for (const parked of this.#parkedDeliveries.values()) {
-				if (parked.jobId === jobId) this.#suppressDelivery(parked.jobId, parked.generation);
+				if (parked.jobId !== jobId) continue;
+				if (generation !== undefined && parked.generation !== generation) continue;
+				this.#suppressDelivery(parked.jobId, parked.generation);
 			}
 			for (const claim of this.#receiptClaims.values()) {
-				if (claim.jobId === jobId) this.#suppressDelivery(claim.jobId, claim.generation);
+				if (claim.jobId !== jobId) continue;
+				if (generation !== undefined && claim.generation !== generation) continue;
+				this.#suppressDelivery(claim.jobId, claim.generation);
 			}
-			for (const [generation, parked] of this.#parkedDeliveries) {
-				if (parked.jobId === jobId) this.#parkedDeliveries.delete(generation);
+			for (const [parkedGeneration, parked] of this.#parkedDeliveries) {
+				if (parked.jobId !== jobId) continue;
+				if (generation !== undefined && parkedGeneration !== generation) continue;
+				this.#parkedDeliveries.delete(parkedGeneration);
 			}
-			for (const [generation, claim] of this.#receiptClaims) {
-				if (claim.jobId === jobId) this.#receiptClaims.delete(generation);
+			for (const [claimGeneration, claim] of this.#receiptClaims) {
+				if (claim.jobId !== jobId) continue;
+				if (generation !== undefined && claimGeneration !== generation) continue;
+				this.#receiptClaims.delete(claimGeneration);
 			}
 		}
 		const before = this.#deliveries.length;
@@ -4499,7 +4536,7 @@ export class AsyncJobManager {
 	}
 
 	#isDeliveryAcknowledged(jobId: string, generation?: string): boolean {
-		if (generation !== undefined && this.#suppressedDeliveries.has(generation)) return true;
+		if (generation !== undefined) return this.#suppressedDeliveries.has(generation);
 		for (const suppressedJobId of this.#suppressedDeliveryJobIds.values()) {
 			if (suppressedJobId === jobId) return true;
 		}

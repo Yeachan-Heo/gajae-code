@@ -135,6 +135,12 @@ export class JobTool implements AgentTool<typeof jobSchema, JobToolDetails> {
 		// consumers without an agent id see everything (legacy behavior).
 		const ownerId = this.session.getAgentId?.() ?? undefined;
 		const ownerFilter = ownerId ? { ownerId } : undefined;
+		// Pin every requested job generation before cancel/wait so a same-ID
+		// successor (including one reused by the same owner) can never mix its
+		// snapshot, tail output, delivery acknowledgment, or registration into
+		// this response.
+		const tailJobs = this.#captureOwnedJobs(manager, params.tail ?? [], ownerId);
+		const tailTargets = tailJobs.map(job => ({ id: job.id, generation: job.generation }));
 
 		// `list` is a read-only snapshot mode. Replaces the legacy `jobs://` URL.
 		if (params.list) {
@@ -145,20 +151,18 @@ export class JobTool implements AgentTool<typeof jobSchema, JobToolDetails> {
 				manager,
 				manager.getAllJobs(ownerFilter),
 				[],
-				this.#readOutputTails(manager, params.tail, ownerFilter),
+				this.#readOutputTails(manager, tailTargets, ownerFilter),
 			);
 		}
 
 		if (params.tail?.length && !params.poll?.length && !params.cancel?.length) {
-			return this.#buildResult(
-				manager,
-				this.#visibleJobs(manager, params.tail, ownerId),
-				[],
-				this.#readOutputTails(manager, params.tail, ownerFilter),
-			);
+			return this.#buildResult(manager, tailJobs, [], this.#readOutputTails(manager, tailTargets, ownerFilter));
 		}
 
 		const cancelIds = params.cancel ?? [];
+		const requestedPollIds = params.poll;
+		const cancelJobs = this.#captureOwnedJobs(manager, cancelIds, ownerId);
+		const pollJobs = requestedPollIds ? this.#captureOwnedJobs(manager, requestedPollIds, ownerId) : undefined;
 		const cancelOutcomes: CancelOutcome[] = [];
 		for (const id of cancelIds) {
 			const existing = manager.getJob(id);
@@ -192,35 +196,30 @@ export class JobTool implements AgentTool<typeof jobSchema, JobToolDetails> {
 			);
 		}
 
-		const requestedPollIds = params.poll;
 		// If only `cancel` was provided (no `poll`), don't wait \u2014 return immediately.
 		const shouldPoll = requestedPollIds !== undefined || cancelIds.length === 0;
 
 		if (!shouldPoll) {
-			const cancelledJobs = this.#visibleJobs(manager, cancelIds, ownerId);
 			return this.#buildResult(
 				manager,
-				cancelledJobs,
+				cancelJobs,
 				cancelOutcomes,
-				this.#readOutputTails(manager, params.tail, ownerFilter),
+				this.#readOutputTails(manager, tailTargets, ownerFilter),
 			);
 		}
 
 		// Resolve which jobs to watch.
-		// - If `poll` was passed explicitly, watch exactly those (filtered to existing).
+		// - If `poll` was passed explicitly, watch exactly those captured before cancel.
 		// - If `poll` was omitted (and so was `cancel`), default to all running jobs.
-		const jobsToWatch = requestedPollIds
-			? this.#visibleJobs(manager, requestedPollIds, ownerId)
-			: manager.getRunningJobs(ownerFilter);
+		const jobsToWatch = requestedPollIds ? (pollJobs ?? []) : manager.getRunningJobs(ownerFilter);
 
 		if (jobsToWatch.length === 0) {
 			if (cancelOutcomes.length > 0) {
-				const cancelledJobs = this.#visibleJobs(manager, cancelIds, ownerId);
 				return this.#buildResult(
 					manager,
-					cancelledJobs,
+					cancelJobs,
 					cancelOutcomes,
-					this.#readOutputTails(manager, params.tail, ownerFilter),
+					this.#readOutputTails(manager, tailTargets, ownerFilter),
 				);
 			}
 			const message = requestedPollIds?.length
@@ -235,12 +234,11 @@ export class JobTool implements AgentTool<typeof jobSchema, JobToolDetails> {
 		// If all watched jobs are already done, build immediate result.
 		const runningJobs = jobsToWatch.filter(j => j.status === "running");
 		if (runningJobs.length === 0) {
-			const cancelledJobs = this.#visibleJobs(manager, cancelIds, ownerId);
 			return this.#buildResult(
 				manager,
-				[...cancelledJobs, ...jobsToWatch],
+				[...cancelJobs, ...jobsToWatch],
 				cancelOutcomes,
-				this.#readOutputTails(manager, params.tail, ownerFilter),
+				this.#readOutputTails(manager, tailTargets, ownerFilter),
 			);
 		}
 
@@ -254,8 +252,7 @@ export class JobTool implements AgentTool<typeof jobSchema, JobToolDetails> {
 		const watchedJobIds = runningJobs.map(job => job.id);
 		manager.watchJobs(watchedJobIds);
 
-		const cancelledJobs = this.#visibleJobs(manager, cancelIds, ownerId);
-		const allTrackedJobs = [...cancelledJobs, ...jobsToWatch];
+		const allTrackedJobs = [...cancelJobs, ...jobsToWatch];
 
 		const PROGRESS_INTERVAL_MS = 500;
 		const emitProgress = () => {
@@ -321,7 +318,7 @@ export class JobTool implements AgentTool<typeof jobSchema, JobToolDetails> {
 			manager,
 			allTrackedJobs,
 			cancelOutcomes,
-			this.#readOutputTails(manager, params.tail, ownerFilter),
+			this.#readOutputTails(manager, tailTargets, ownerFilter),
 		);
 		if (waitOutcome !== "steered") return result;
 		const stillRunning = (result.details?.jobs ?? []).filter(job => job.status === "running").map(job => job.id);
@@ -334,19 +331,36 @@ export class JobTool implements AgentTool<typeof jobSchema, JobToolDetails> {
 	}
 
 	/**
-	 * Resolve a list of job ids to job records visible to the calling agent.
+	 * Capture job records for the requested ids at the current call boundary.
 	 * Drops missing ids and ids owned by other agents, so cross-agent inspection
-	 * via the `job` tool is impossible.
+	 * via the `job` tool is impossible. The returned records carry the exact
+	 * generation that later snapshot, tail, delivery, and registration checks
+	 * must match.
 	 */
+	#captureOwnedJobs(manager: AsyncJobManager, ids: string[], ownerId: string | undefined): AsyncJob[] {
+		const out: AsyncJob[] = [];
+		const seen = new Set<string>();
+		for (const raw of ids) {
+			const id = raw.trim();
+			if (!id || seen.has(id)) continue;
+			seen.add(id);
+			const job = manager.getJob(id);
+			if (!job) continue;
+			if (ownerId && job.ownerId !== ownerId) continue;
+			out.push(job);
+		}
+		return out;
+	}
+
 	#readOutputTails(
 		manager: AsyncJobManager,
-		ids: string[] | undefined,
+		targets: ReadonlyArray<{ id: string; generation: string }>,
 		ownerFilter: { ownerId: string } | undefined,
 	): JobOutputTail[] {
-		if (!ids?.length) return [];
+		if (!targets.length) return [];
 		const out: JobOutputTail[] = [];
-		for (const id of Array.from(new Set(ids.map(value => value.trim()).filter(Boolean)))) {
-			const slice = manager.readOutputSince(id, 0, ownerFilter);
+		for (const target of targets) {
+			const slice = manager.readOutputSince(target.id, 0, ownerFilter, target.generation);
 			if (!slice) continue;
 			out.push({
 				id: slice.jobId,
@@ -356,17 +370,6 @@ export class JobTool implements AgentTool<typeof jobSchema, JobToolDetails> {
 				nextOffset: slice.nextOffset,
 				truncated: slice.truncated,
 			});
-		}
-		return out;
-	}
-
-	#visibleJobs(manager: AsyncJobManager, ids: string[], ownerId: string | undefined): AsyncJob[] {
-		const out: AsyncJob[] = [];
-		for (const id of ids) {
-			const job = manager.getJob(id);
-			if (!job) continue;
-			if (ownerId && job.ownerId !== ownerId) continue;
-			out.push(job);
 		}
 		return out;
 	}
@@ -447,8 +450,8 @@ export class JobTool implements AgentTool<typeof jobSchema, JobToolDetails> {
 		// report stopped_owned while the job remains visibly paused (review
 		// thread P2).
 		const terminalJobs = jobResults.filter(j => isTerminalJobStatus(j.status));
-		const acknowledgedIds = exactTerminalJobs.map(job => job.id);
-		if (acknowledgedIds.length > 0) manager.acknowledgeDeliveries(acknowledgedIds);
+		const acknowledged = exactTerminalJobs.map(job => ({ id: job.id, generation: job.generation }));
+		if (acknowledged.length > 0) manager.acknowledgeDeliveries(acknowledged);
 		// A terminal job whose deliveries were just acknowledged is
 		// synchronously consumed: its owned registration is settled and must
 		// not occupy the registry, otherwise the retained-policy tombstone
