@@ -79,7 +79,8 @@ export async function checkLegacyArtifactWriter(
 		try {
 			await fs.promises.lstat(marker);
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "ENOENT" || code === "ENOTDIR") continue;
 			throw error;
 		}
 		throw new Error("artifact_namespace_present");
@@ -102,7 +103,13 @@ export function checkLegacyArtifactWriterSync(directory: string, managed: boolea
 		}
 	}
 	for (const marker of legacyWriterFences(directory)) {
-		if (fs.lstatSync(marker, { throwIfNoEntry: false })) throw new Error("artifact_namespace_present");
+		let exists = false;
+		try {
+			exists = fs.lstatSync(marker, { throwIfNoEntry: false }) !== undefined;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOTDIR") throw error;
+		}
+		if (exists) throw new Error("artifact_namespace_present");
 	}
 }
 
