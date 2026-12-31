@@ -5525,9 +5525,12 @@ type SignalTarget = {
  * source it started with. The registration its host published into the broker-owned
  * index carries the same pid-to-incarnation binding, outlives the workspace, and is
  * therefore consulted when the marker is absent. A marker naming a different process
- * is contradiction rather than absence and still refuses the signal, and either
- * source is only accepted while the pid's current OS incarnation still matches it and
- * the pinned effective host incarnation and lifecycle request still match the target.
+ * is contradiction rather than absence and still refuses the signal. A marker is only
+ * accepted while its pid and incarnation name the current OS process; when the row
+ * carries a lifecycle request or a pinned effective incarnation, the marker must
+ * match that authority too. Legacy unretired rows without either require a live
+ * matching broker registration, and marker-less rows require an explicit process
+ * incarnation on the row (owner-routed rows omit it on purpose).
  */async function hasDurableProcessIdentity(
 	broker: BrokerIndex,
 	target: SignalTarget,
