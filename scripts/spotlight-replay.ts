@@ -393,6 +393,8 @@ async function verifyHeldOutNewStages(
 			raw.some(
 				line =>
 					/^Showing files \d+-\d+ of \d+/.test(line) ||
+					/^Showing lines \d+-\d+ of \d+/.test(line) ||
+					/^\d+ (?:matches|results) limit reached\./.test(line) ||
 					/^Result limit reached(?:;|$)/.test(line) ||
 					/^find timed out after /i.test(line) ||
 					/^\[Truncated/.test(line),
@@ -413,22 +415,47 @@ async function verifyHeldOutNewStages(
 		});
 		exhaustiveTotal++;
 		const projectionText = built.ok ? built.projection.text : "";
-		const fenceCount = projectionText.split("<untrusted-content>").length - 1;
+		const fenceValid =
+			!fenced ||
+			(projectionText.startsWith("<untrusted-content>\n") &&
+				projectionText.endsWith("\n</untrusted-content>") &&
+				(projectionText.match(/<untrusted-content>/g) ?? []).length === 1 &&
+				(projectionText.match(/<\/untrusted-content>/g) ?? []).length === 1);
 		const projectionLines = projectionText.split("\n");
 		const pageLines = fenced ? projectionLines.slice(1, -1) : projectionLines;
-		const pageHeader = pageLines.find(line => line.startsWith("[exhaustive:"));
-		const pageFooter = pageLines.find(line => line.startsWith("[Page 1 shows"));
-		const pageBody = pageLines.filter(line => line !== pageHeader && line !== pageFooter);
+		const pageHeader = pageLines[0];
+		const pageFooter = pageLines[pageLines.length - 1];
+		const pageBody = pageLines.slice(1, -1);
+		const completeHeader = `[exhaustive: ${expected.length} matching lines; complete list]`;
 		const completeBody = pageLines.slice(1);
 		const completeMatches =
+			pageHeader === completeHeader &&
 			completeBody.length === displayEntries.length &&
 			completeBody.every((line, index) => displayEntries[index]?.line === line) &&
 			expected.every(line => completeBody.includes(line));
+		const pageableHeader = `[exhaustive: ${expected.length} matching lines; pageable original artifact://heldout-exhaustive]`;
 		const prefixMatches = pageBody.every((line, index) => displayEntries[index]?.line === line);
 		const pageSpan = pageFooter?.match(/original output lines (\d+)-(\d+)/);
+		const footerCounts = pageFooter?.match(/\((\d+) of (\d+) matching lines\)/);
+		const isMatchRow = (line: string): boolean =>
+			matchMode === "formatted-search"
+				? /^\*\d+\|/.test(line)
+				: matchMode === "find-paths"
+					? !/^(?:Skipped missing paths:|find timed out after |No files found(?: matching pattern)?)/.test(line)
+					: true;
+		const shownMatchCount = displayEntries.slice(0, pageBody.length).filter(entry => isMatchRow(entry.line)).length;
+		const footerCountsMatch =
+			footerCounts !== undefined &&
+			footerCounts !== null &&
+			Number(footerCounts[1]) === shownMatchCount &&
+			Number(footerCounts[2]) === expected.length;
 		const pageSpanMatches =
+			pageHeader === pageableHeader &&
+			pageFooter !== undefined &&
+			pageFooter.startsWith("[Page 1 shows") &&
 			pageBody.length > 0 &&
 			prefixMatches &&
+			footerCountsMatch &&
 			pageSpan !== undefined &&
 			pageSpan !== null &&
 			pageSpan[1] === String(displayEntries[0]?.physicalLine) &&
@@ -436,13 +463,12 @@ async function verifyHeldOutNewStages(
 		const ok =
 			built.ok &&
 			built.projection.matchedLines === expected.length &&
-			(!fenced || fenceCount === 1) &&
+			fenceValid &&
 			(built.projection.completeInOutput
 				? completeMatches
 				: saved === source &&
 					pageSpanMatches &&
-					built.projection.text.includes(`artifact://heldout-exhaustive:1-${raw.length}`) &&
-					(built.projection.text.startsWith("<untrusted-content>\n") || !fenced));
+					built.projection.text.includes(`artifact://heldout-exhaustive:1-${raw.length}`));
 		if (ok) exhaustivePassed++;
 		else previewFailures.push(`exhaustive ${scenario.slug}`);
 	}

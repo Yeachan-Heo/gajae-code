@@ -438,6 +438,7 @@ function parsePorcelainStatus(raw: string): Array<{ status: string; paths: strin
 async function cleanupStaleResultTemps(resultsPath: string): Promise<void> {
 	const directory = path.dirname(resultsPath);
 	const base = path.basename(resultsPath);
+	const stalePattern = new RegExp(`^${escapeRegExp(base)}\\.\\d+\\.tmp$`);
 	let names: string[];
 	try {
 		names = await fs.readdir(directory);
@@ -445,7 +446,7 @@ async function cleanupStaleResultTemps(resultsPath: string): Promise<void> {
 		return;
 	}
 	for (const name of names) {
-		if (name.startsWith(`${base}.`) && name.endsWith(".tmp")) {
+		if (stalePattern.test(name)) {
 			try {
 				await fs.rm(path.join(directory, name), { force: true });
 			} catch {
@@ -473,21 +474,28 @@ async function sourceState(
 	const entries = parsePorcelainStatus(status.stdout).filter(entry => !entry.paths.every(isExcluded));
 	const statusLines = entries.map(entry => `${entry.status} ${entry.paths.join("|")}`).sort();
 	const digest = new Bun.CryptoHasher("sha256").update(statusLines.join("\n"));
-	const diff = await git(["diff", "HEAD", "--binary"]);
-	if (diff.exitCode === 0) digest.update(diff.stdout);
+	const diffArgs = ["diff", "HEAD", "--binary", "--no-ext-diff", "--no-textconv", "--no-color"];
+	if (excludedRelative.length > 0) {
+		diffArgs.push("--", ".", ...excludedRelative.map(relative => `:(exclude,literal)${relative}`));
+	}
+	const diff = await git(diffArgs);
+	if (diff.exitCode !== 0) throw new RunnerStopError("Unable to read git diff");
+	digest.update(diff.stdout);
 	const untracked = entries
 		.filter(entry => entry.status === "??")
 		.flatMap(entry => entry.paths)
 		.filter(candidate => !isExcluded(candidate))
 		.sort();
 	for (const relative of untracked) {
-		digest.update(relative);
+		digest.update(`U${relative.length}:${relative}\0`);
 		try {
 			const bytes = await Bun.file(path.join(REPO_ROOT, relative)).arrayBuffer();
+			digest.update(`B${bytes.byteLength}:`);
 			digest.update(new Uint8Array(bytes));
 		} catch {
-			digest.update("<missing>");
+			digest.update("M");
 		}
+		digest.update("\0");
 	}
 	const statusDigest = digest.digest("hex");
 	return { headSha: head.stdout.trim(), dirty: entries.length > 0, statusDigest };
