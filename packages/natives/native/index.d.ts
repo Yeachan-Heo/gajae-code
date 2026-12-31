@@ -1180,6 +1180,17 @@ export interface ContextLine {
 export declare function copyToClipboard(text: string): void
 
 /**
+ * Create an exclusive owner-only `.lock` file relative to the pinned parent
+ * directory, durably write `data` through the creation handle before it
+ * closes, and return `"exists"` for an existing entry or `"dev:ino"` for the
+ * newly created file.
+ *
+ * The initial lease record must contain 1..=4096 bytes. Never unlink an
+ * uncertain write by name: a successor may already occupy that name.
+ */
+export declare function createPinnedLockFile(path: string, parentDev: string, parentIno: string, data: Uint8Array): string
+
+/**
  * Returns the operating system's canonical path for the running executable.
  * Unlike argv, this is not supplied by the process caller.
  */

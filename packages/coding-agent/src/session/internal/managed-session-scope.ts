@@ -2853,6 +2853,7 @@ function managedGcDiscoveryScopeFence(
 function managedGcAssertDiscoveryScopeFence(
 	fence: ManagedGcDiscoveryScopeFence,
 	operation: ManagedGcInventoryOperation,
+	generationOnly = false,
 ): void {
 	managedGcReserveInventoryWork(operation);
 	const store = fence.openReader();
@@ -2889,14 +2890,34 @@ function managedGcAssertDiscoveryScopeFence(
 		const currentLocks = managedGcOptionalRoleIdentity(store, MANAGED_GC_RETIREMENT_LOCKS);
 		if (!managedGcSameRoleIdentity(fence.locksDirectoryIdentity, currentLocks))
 			throw new Error("managed_gc_scope_authority_mismatch");
-		const currentReceipts = managedGcOptionalReceiptDirectoryInventory(fence.scope, store, operation);
-		if (
-			(fence.receiptInventory === undefined) !== (currentReceipts === undefined) ||
-			(fence.receiptInventory !== undefined &&
-				currentReceipts !== undefined &&
-				!managedGcSameReceiptDirectoryInventory(fence.receiptInventory, currentReceipts))
-		)
-			throw new Error("task_artifact_owner_continuation_authority_mismatch");
+		if (generationOnly) {
+			// Discovery authenticated the complete name inventory. A historical
+			// scope has no GC records; only a role or name mutation can add one.
+			const role = managedGcOptionalRoleIdentity(store, MANAGED_GC_RETIREMENT_RECEIPTS);
+			const expected = fence.receiptInventory?.evidence;
+			if (
+				!managedGcSameRoleIdentity(expected, role) ||
+				(expected &&
+					!managedGcSameDirectoryEvidence(
+						expected,
+						managedGcDirectoryEvidence(
+							fs.lstatSync(path.join(fence.scope.directoryPath, MANAGED_GC_RETIREMENT_RECEIPTS), {
+								bigint: true,
+							}),
+						),
+					))
+			)
+				throw new Error("task_artifact_owner_continuation_authority_mismatch");
+		} else {
+			const currentReceipts = managedGcOptionalReceiptDirectoryInventory(fence.scope, store, operation);
+			if (
+				(fence.receiptInventory === undefined) !== (currentReceipts === undefined) ||
+				(fence.receiptInventory !== undefined &&
+					currentReceipts !== undefined &&
+					!managedGcSameReceiptDirectoryInventory(fence.receiptInventory, currentReceipts))
+			)
+				throw new Error("task_artifact_owner_continuation_authority_mismatch");
+		}
 		managedGcReserveInventoryWork(operation);
 		store.assertBound();
 	} catch (error) {
@@ -2936,7 +2957,7 @@ async function withManagedGcRetirementJournal<T>(
 		store: ManagedSessionDescendantStore,
 		lock: ManagedStorageLock,
 	) => Promise<T> | T,
-	options: { readonly createRoles?: boolean } = {},
+	options: { readonly createRoles?: boolean; readonly journal?: ManagedGcArtifactJournal } = {},
 ): Promise<T> {
 	const trusted = managedGcTrustedScope(scope);
 	validateManagedGcTranscriptPath(scope, transcriptPath);
@@ -2949,6 +2970,8 @@ async function withManagedGcRetirementJournal<T>(
 	let hasOperationError = false;
 	try {
 		store.verifyRootSecurity();
+		const journal = options.journal ?? (createRoles ? undefined : new ManagedGcArtifactJournal());
+		const lockDirectoryPin = journal?.assertRoles(scope, store);
 		if (createRoles) {
 			store.ensureDirectory(MANAGED_GC_RETIREMENT_RECEIPTS);
 			store.ensureDirectory(MANAGED_GC_RETIREMENT_LOCKS);
@@ -2958,10 +2981,11 @@ async function withManagedGcRetirementJournal<T>(
 			MANAGED_GC_RETIREMENT_SCOPE_LOCK_NAME,
 			trusted.root,
 			trusted.policy,
-			{ ensureDirectory: createRoles },
+			{ ensureDirectory: createRoles, lockDirectoryPin },
 		);
 		lock.assertOwned();
 		store.assertBound();
+		journal?.assertRoles(scope, store);
 		result = await operation(trusted, store, lock);
 		operationCompleted = true;
 	} catch (error) {
@@ -3108,6 +3132,18 @@ export class ManagedGcArtifactJournal {
 		);
 	}
 
+	assertRoles(scope: ManagedScope, store?: ManagedSessionDescendantStore): ManagedGcScopeRoleIdentity {
+		if (!store) {
+			const reader = managedGcScopeReader(scope, managedGcTrustedScope(scope));
+			return managedGcWithClosedReader(reader, () => this.assertRoles(scope, reader));
+		}
+		store.assertBound();
+		if (!this.#scopeRoleMatchesPin(scope, store)) throw new Error("managed_gc_scope_authority_mismatch");
+		store.assertBound();
+		const locks = this.#rolePins.get(scope.directoryPath)?.locksDirectory;
+		if (!locks) throw new Error("managed_gc_scope_authority_mismatch");
+		return locks;
+	}
 	#remainingLookups = MANAGED_GC_INVENTORY_MAX_WORK_UNITS;
 	#reserveLookups(count: number): void {
 		if (count > this.#remainingLookups) {
@@ -3284,19 +3320,27 @@ export class ManagedGcArtifactJournal {
 		transcriptPath: string,
 		sweep: (assertOwned: () => void) => Promise<void>,
 	): Promise<boolean> {
-		return withManagedGcRetirementJournal(
-			scope,
-			transcriptPath,
-			async (_trusted, store, lock) => {
-				if (this.#protected(scope, transcriptPath, store)) return false;
-				await sweep(() => {
-					lock.assertOwned();
-					store.assertBound();
-				});
-				return true;
-			},
-			{ createRoles: false },
-		);
+		let entered = false;
+		try {
+			return await withManagedGcRetirementJournal(
+				scope,
+				transcriptPath,
+				async (_trusted, store, lock) => {
+					if (this.#protected(scope, transcriptPath, store)) return false;
+					entered = true;
+					await sweep(() => {
+						lock.assertOwned();
+						this.assertRoles(scope, store);
+					});
+					return true;
+				},
+				{ createRoles: false, journal: this },
+			);
+		} catch (error) {
+			if (!entered && error instanceof Error && error.message === "managed_gc_scope_authority_mismatch")
+				return false;
+			throw error;
+		}
 	}
 }
 
@@ -3706,7 +3750,7 @@ async function discoverManagedGcSessionRetirementReceiptsWithOperation(
 						});
 						if (current.kind !== "error" || current.code !== "cwd_missing")
 							throw new Error("retirement_journal_protected");
-						managedGcAssertDiscoveryScopeFence(fence, newManagedGcInspectionOperation());
+						managedGcAssertDiscoveryScopeFence(fence, operation, true);
 					});
 				},
 				input.onReservations ? reservations : undefined,
@@ -4547,171 +4591,177 @@ async function publishRetirementState(
 	journal?: ManagedGcArtifactJournal,
 ): Promise<ManagedGcSessionRetirementReceipt> {
 	validateManagedGcTranscriptPath(scope, receipt.transcriptPath);
-	return withManagedGcRetirementJournal(scope, receipt.transcriptPath, (trusted, store, lock) => {
-		const operation: ManagedGcInventoryOperation = { kind: "leased-journal", lock };
-		const currentRead = readManagedGcSessionRetirementReceiptUnlocked(
-			scope,
-			receipt.transcriptPath,
-			trusted,
-			store,
-			operation,
-		);
-		const current = currentRead.receipt;
-		const target = receipt;
-		let attempt: number | undefined;
-		if (!current) {
-			if (receipt.state !== "prepared") throw new Error("task_artifact_owner_continuation_state_order_invalid");
-			assertManagedGcTranscriptUnchangedOrAbsent(scope, target, false);
-			// A differently spelled transcript can share this inode but hash to
-			// another journal. Never publish two detach plans for one target.
-			if (ManagedGcArtifactJournal.isProtectedForPublication(scope, receipt.transcriptPath, store, lock, journal))
-				throw new Error("retirement_journal_protected");
-			// A sweep may have won the journal lock after the caller captured its plan.
-			if (
-				receipt.artifactPlan &&
-				!deepSame(
-					receipt.artifactPlan,
-					captureGcArtifactPlan(receipt.transcriptPath, receipt.artifactPlan.quarantineName),
-				)
-			)
-				throw new Error("artifact_directory_changed");
-			const capturedEvidence = captureTaskArtifactOwnerDeletionEvidence(
-				trusted.ownerContext,
-				target.sessionId,
-				target.taskArtifactOwnerLocator,
+	return withManagedGcRetirementJournal(
+		scope,
+		receipt.transcriptPath,
+		(trusted, store, lock) => {
+			const operation: ManagedGcInventoryOperation = { kind: "leased-journal", lock };
+			const currentRead = readManagedGcSessionRetirementReceiptUnlocked(
+				scope,
+				receipt.transcriptPath,
+				trusted,
+				store,
+				operation,
 			);
-			if (
-				!capturedEvidence ||
-				!deepSame(
-					capturedEvidence,
-					parseTaskArtifactOwnerDeletionEvidence(receipt.taskArtifactOwnerDeletionEvidence),
-				)
-			)
-				throw new Error("task_artifact_owner_continuation_evidence_mismatch");
-		} else {
-			const prepared = currentRead.prepared;
-			if (!prepared) throw new Error("task_artifact_owner_continuation_state_missing");
-			assertSameManagedGcImmutableAuthority(prepared, receipt);
-			assertManagedGcTranscriptUnchangedOrAbsent(scope, prepared, true);
-			if (receipt.state === "prepared") {
-				managedGcReceiptForPublication(scope, receipt, trusted.ownerContext);
-				return current;
-			}
-			if (receipt.state === "artifacts_removed" && current.state !== "prepared") {
-				managedGcReceiptForPublication(scope, receipt, trusted.ownerContext);
-				return current;
-			}
-			if (receipt.state === "owner_pending") {
-				if (current.state !== "artifacts_removed" && current.state !== "owner_pending")
-					throw new Error("task_artifact_owner_continuation_state_order_invalid");
-				attempt = current.state === "owner_pending" ? (current.ownerRetirementAttempt ?? 0) + 1 : 1;
-				if (current.state === "owner_pending") {
-					const previous = current.taskArtifactOwnerRetirementOutcome;
-					const next = receipt.taskArtifactOwnerRetirementOutcome;
-					if (
-						!previous ||
-						previous.kind === "completed" ||
-						!next ||
-						next.kind === "completed" ||
-						!continuationExtendsPrevious(previous.continuation, next.continuation)
+			const current = currentRead.receipt;
+			const target = receipt;
+			let attempt: number | undefined;
+			if (!current) {
+				if (receipt.state !== "prepared") throw new Error("task_artifact_owner_continuation_state_order_invalid");
+				assertManagedGcTranscriptUnchangedOrAbsent(scope, target, false);
+				// A differently spelled transcript can share this inode but hash to
+				// another journal. Never publish two detach plans for one target.
+				if (ManagedGcArtifactJournal.isProtectedForPublication(scope, receipt.transcriptPath, store, lock, journal))
+					throw new Error("retirement_journal_protected");
+				// A sweep may have won the journal lock after the caller captured its plan.
+				if (
+					receipt.artifactPlan &&
+					!deepSame(
+						receipt.artifactPlan,
+						captureGcArtifactPlan(receipt.transcriptPath, receipt.artifactPlan.quarantineName),
 					)
-						throw new Error("task_artifact_owner_continuation_authority_mismatch");
-				}
-			} else if (receipt.state === "owner_retired") {
-				if (current.state === "owner_retired") {
-					const existing = current.taskArtifactOwnerRetirementOutcome;
-					const candidate = managedGcReceiptForPublication(scope, receipt, trusted.ownerContext).parsed;
-					if (!existing || !deepSame(existing, candidate.taskArtifactOwnerRetirementOutcome))
-						throw new Error("task_artifact_owner_continuation_outcome_mismatch");
+				)
+					throw new Error("artifact_directory_changed");
+				const capturedEvidence = captureTaskArtifactOwnerDeletionEvidence(
+					trusted.ownerContext,
+					target.sessionId,
+					target.taskArtifactOwnerLocator,
+				);
+				if (
+					!capturedEvidence ||
+					!deepSame(
+						capturedEvidence,
+						parseTaskArtifactOwnerDeletionEvidence(receipt.taskArtifactOwnerDeletionEvidence),
+					)
+				)
+					throw new Error("task_artifact_owner_continuation_evidence_mismatch");
+			} else {
+				const prepared = currentRead.prepared;
+				if (!prepared) throw new Error("task_artifact_owner_continuation_state_missing");
+				assertSameManagedGcImmutableAuthority(prepared, receipt);
+				assertManagedGcTranscriptUnchangedOrAbsent(scope, prepared, true);
+				if (receipt.state === "prepared") {
+					managedGcReceiptForPublication(scope, receipt, trusted.ownerContext);
 					return current;
 				}
-				if (current.state !== "artifacts_removed" && current.state !== "owner_pending")
-					throw new Error("task_artifact_owner_continuation_state_order_invalid");
-			} else if (receipt.state !== "artifacts_removed") {
-				throw new Error("task_artifact_owner_continuation_state_order_invalid");
-			}
-		}
-		assertManagedGcReceiptHistoryDirectoryUnchanged(scope, store, currentRead.history, operation);
-		const { record, parsed } = managedGcReceiptForPublication(
-			scope,
-			receipt,
-			trusted.ownerContext,
-			attempt,
-			currentRead.history,
-		);
-		if (receipt.state === "owner_retired") {
-			const outcome = parsed.taskArtifactOwnerRetirementOutcome;
-			if (outcome?.kind !== "completed") throw new Error("task_artifact_owner_continuation_outcome_mismatch");
-			verifyTaskArtifactOwnerPhysicalRetirement(
-				trusted.ownerContext,
-				parsed.taskArtifactOwnerDeletionEvidence,
-				outcome,
-			);
-		}
-		const relativePath = managedGcRetirementReceiptRelativePath(receipt.transcriptPath, receipt.state, attempt);
-		if (
-			receipt.state === "artifacts_removed" &&
-			currentRead.prepared &&
-			(producer === "disk-gc" || currentRead.prepared.artifactPlan)
-		) {
-			// Detach can finish before this collector acquires the journal lock.
-			const fence = new LegacyArtifactGcFence();
-			fence.beginPreparedReplay(currentRead.prepared.artifactPlan);
-			if (producer === "disk-gc") {
-				const planned = currentRead.prepared.artifactPlan?.directory;
-				if (planned && !removal?.removedPlan(receipt.transcriptPath, planned)) {
-					inspectDisplacedGcTrees(
-						scope.sessionsRoot,
-						new Map([
-							[`${planned.dev}:${planned.ino}`, path.relative(scope.sessionsRoot, receipt.transcriptPath)],
-						]),
-						() => {
-							throw new Error("artifact_quarantine_retained");
-						},
-					);
-					// Even an exhaustive scan cannot distinguish an external rename
-					// from a completed unlink. Keep prepared until removal is proven.
-					throw new Error("artifact_removal_effect_unknown");
+				if (receipt.state === "artifacts_removed" && current.state !== "prepared") {
+					managedGcReceiptForPublication(scope, receipt, trusted.ownerContext);
+					return current;
 				}
-				// A managed delete may take over either version while we wait.
-				// Bound the final inspection, including unrelated directory entries.
-				const directory = fs.opendirSync(scope.directoryPath);
-				try {
-					let count = 0;
-					for (let entry = directory.readSync(); entry; entry = directory.readSync()) {
-						if (++count > MANAGED_ARTIFACT_MAX_FILES) managedGcJournalCapacity();
-						fence.observeScope([entry.name], receipt.transcriptPath);
-						if (fence.reason) throw new Error(fence.reason);
+				if (receipt.state === "owner_pending") {
+					if (current.state !== "artifacts_removed" && current.state !== "owner_pending")
+						throw new Error("task_artifact_owner_continuation_state_order_invalid");
+					attempt = current.state === "owner_pending" ? (current.ownerRetirementAttempt ?? 0) + 1 : 1;
+					if (current.state === "owner_pending") {
+						const previous = current.taskArtifactOwnerRetirementOutcome;
+						const next = receipt.taskArtifactOwnerRetirementOutcome;
+						if (
+							!previous ||
+							previous.kind === "completed" ||
+							!next ||
+							next.kind === "completed" ||
+							!continuationExtendsPrevious(previous.continuation, next.continuation)
+						)
+							throw new Error("task_artifact_owner_continuation_authority_mismatch");
 					}
-				} finally {
-					directory.closeSync();
+				} else if (receipt.state === "owner_retired") {
+					if (current.state === "owner_retired") {
+						const existing = current.taskArtifactOwnerRetirementOutcome;
+						const candidate = managedGcReceiptForPublication(scope, receipt, trusted.ownerContext).parsed;
+						if (!existing || !deepSame(existing, candidate.taskArtifactOwnerRetirementOutcome))
+							throw new Error("task_artifact_owner_continuation_outcome_mismatch");
+						return current;
+					}
+					if (current.state !== "artifacts_removed" && current.state !== "owner_pending")
+						throw new Error("task_artifact_owner_continuation_state_order_invalid");
+				} else if (receipt.state !== "artifacts_removed") {
+					throw new Error("task_artifact_owner_continuation_state_order_invalid");
 				}
 			}
-			const refusal =
-				producer === "disk-gc"
-					? fence.recheckRemoved(receipt.transcriptPath)
-					: fence.recheck(receipt.transcriptPath);
-			if (refusal) throw new Error(refusal);
-		}
-		publishManagedGcReceiptNoReplace(store, lock, relativePath, record);
-		const persistedRead = readManagedGcSessionRetirementReceiptUnlocked(
-			scope,
-			receipt.transcriptPath,
-			trusted,
-			store,
-			operation,
-		);
-		const persisted = persistedRead.receipt;
-		if (!persisted) throw new Error("durability_failed");
-		const expectedState = receipt.state;
-		if (
-			persisted.state !== expectedState ||
-			(expectedState === "owner_pending" && persisted.ownerRetirementAttempt !== attempt) ||
-			!deepSame(persisted.taskArtifactOwnerDeletionEvidence, parsed.taskArtifactOwnerDeletionEvidence)
-		)
-			throw new Error("durability_failed");
-		return persisted;
-	});
+			assertManagedGcReceiptHistoryDirectoryUnchanged(scope, store, currentRead.history, operation);
+			const { record, parsed } = managedGcReceiptForPublication(
+				scope,
+				receipt,
+				trusted.ownerContext,
+				attempt,
+				currentRead.history,
+			);
+			if (receipt.state === "owner_retired") {
+				const outcome = parsed.taskArtifactOwnerRetirementOutcome;
+				if (outcome?.kind !== "completed") throw new Error("task_artifact_owner_continuation_outcome_mismatch");
+				verifyTaskArtifactOwnerPhysicalRetirement(
+					trusted.ownerContext,
+					parsed.taskArtifactOwnerDeletionEvidence,
+					outcome,
+				);
+			}
+			const relativePath = managedGcRetirementReceiptRelativePath(receipt.transcriptPath, receipt.state, attempt);
+			if (
+				receipt.state === "artifacts_removed" &&
+				currentRead.prepared &&
+				(producer === "disk-gc" || currentRead.prepared.artifactPlan)
+			) {
+				// Detach can finish before this collector acquires the journal lock.
+				const fence = new LegacyArtifactGcFence();
+				fence.beginPreparedReplay(currentRead.prepared.artifactPlan);
+				if (producer === "disk-gc") {
+					const planned = currentRead.prepared.artifactPlan?.directory;
+					if (planned && !removal?.removedPlan(receipt.transcriptPath, planned)) {
+						inspectDisplacedGcTrees(
+							scope.sessionsRoot,
+							new Map([
+								[`${planned.dev}:${planned.ino}`, path.relative(scope.sessionsRoot, receipt.transcriptPath)],
+							]),
+							() => {
+								throw new Error("artifact_quarantine_retained");
+							},
+						);
+						// Even an exhaustive scan cannot distinguish an external rename
+						// from a completed unlink. Keep prepared until removal is proven.
+						throw new Error("artifact_removal_effect_unknown");
+					}
+					// A managed delete may take over either version while we wait.
+					// Bound the final inspection, including unrelated directory entries.
+					const directory = fs.opendirSync(scope.directoryPath);
+					try {
+						let count = 0;
+						for (let entry = directory.readSync(); entry; entry = directory.readSync()) {
+							if (++count > MANAGED_ARTIFACT_MAX_FILES) managedGcJournalCapacity();
+							fence.observeScope([entry.name], receipt.transcriptPath);
+							if (fence.reason) throw new Error(fence.reason);
+						}
+					} finally {
+						directory.closeSync();
+					}
+				}
+				const refusal =
+					producer === "disk-gc"
+						? fence.recheckRemoved(receipt.transcriptPath)
+						: fence.recheck(receipt.transcriptPath);
+				if (refusal) throw new Error(refusal);
+			}
+			journal?.assertRoles(scope, store);
+			publishManagedGcReceiptNoReplace(store, lock, relativePath, record);
+			const persistedRead = readManagedGcSessionRetirementReceiptUnlocked(
+				scope,
+				receipt.transcriptPath,
+				trusted,
+				store,
+				operation,
+			);
+			const persisted = persistedRead.receipt;
+			if (!persisted) throw new Error("durability_failed");
+			const expectedState = receipt.state;
+			if (
+				persisted.state !== expectedState ||
+				(expectedState === "owner_pending" && persisted.ownerRetirementAttempt !== attempt) ||
+				!deepSame(persisted.taskArtifactOwnerDeletionEvidence, parsed.taskArtifactOwnerDeletionEvidence)
+			)
+				throw new Error("durability_failed");
+			return persisted;
+		},
+		{ createRoles: producer !== "disk-gc" || !journal, journal },
+	);
 }
 function retiredTargets(scope: ManagedScope, pathname: string): readonly RetiredTarget[] | undefined {
 	let value: unknown;

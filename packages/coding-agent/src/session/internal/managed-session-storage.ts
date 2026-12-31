@@ -46,6 +46,7 @@ type NativeManagedSessionStorage = Pick<
 	typeof import("@gajae-code/natives"),
 	| "applyOwnerOnlyFdSecurity"
 	| "applyOwnerOnlyPathSecurity"
+	| "createPinnedLockFile"
 	| "exactRemoveDirectoryTree"
 	| "exactReplaceOwnerOnlyPath"
 	| "exactReplacePath"
@@ -4757,7 +4758,10 @@ function openVerifiedLockReleaseDescriptor(pathname: string, expected: fs.BigInt
 	if (!namedBefore.isFile() || namedBefore.isSymbolicLink() || !sameFileIdentity(expected, namedBefore))
 		throw securityError(pathname, identityFailure);
 
-	const replacementFd = fs.openSync(pathname, fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW);
+	const replacementFd = fs.openSync(
+		pathname,
+		fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK,
+	);
 	try {
 		const openedBefore = fs.fstatSync(replacementFd, { bigint: true });
 		if (!sameFileIdentity(expected, openedBefore) || !sameFileIdentity(namedBefore, openedBefore))
@@ -5708,17 +5712,47 @@ export async function copyManagedFileNoReplace(
 	if (!destinationSnapshot.bytes.equals(snapshot.bytes)) throw new Error("durability_failed");
 }
 
+interface ManagedLockDirectoryPin {
+	readonly dev: string;
+	readonly ino: string;
+}
+
+function openPublishedLease(lockPath: string, pin: ManagedLockDirectoryPin, record: LockRecord): number {
+	const created = nativeSessionStorage().createPinnedLockFile(
+		lockPath,
+		pin.dev,
+		pin.ino,
+		Buffer.from(`${JSON.stringify(record)}\n`),
+	);
+	if (created === "exists") throw Object.assign(new Error("lock already exists"), { code: "EEXIST" });
+	const named = fs.lstatSync(lockPath, { bigint: true });
+	if (`${canonicalFileId(named.dev)}:${canonicalFileId(named.ino)}` !== created || named.nlink !== 1n)
+		throw new Error("managed_lock_identity_changed");
+	return openVerifiedLockReleaseDescriptor(lockPath, named);
+}
+
 /** Acquire a lease lock with bounded wait, heartbeats, conservative stale reclaim, and fencing. */
 export async function acquireManagedLock(
 	locksDirectory: string,
 	name: string,
 	root?: ManagedDirectoryRoot,
 	policy: ManagedSessionSecurityPolicy = "default",
-	options: { waitMs?: number; ensureDirectory?: boolean } = {},
+	options: { waitMs?: number; ensureDirectory?: boolean; lockDirectoryPin?: ManagedLockDirectoryPin } = {},
 ): Promise<ManagedStorageLock> {
-	if (options.ensureDirectory === false) {
+	const pin = options.lockDirectoryPin;
+	const assertDirectory = () => {
+		if (!pin) return;
 		const named = fs.lstatSync(locksDirectory, { bigint: true });
-		if (!named.isDirectory() || named.isSymbolicLink()) throw new Error("managed_lock_directory_invalid");
+		if (
+			!named.isDirectory() ||
+			canonicalFileId(named.dev).toString() !== pin.dev ||
+			canonicalFileId(named.ino).toString() !== pin.ino
+		)
+			throw new Error("managed_lock_directory_invalid");
+	};
+	if (options.ensureDirectory === false) {
+		if (!pin || path.basename(name) !== name) throw new Error("managed_lock_directory_invalid");
+		assertDirectory();
 	} else {
 		ensureManagedDirectory(locksDirectory, root, policy);
 	}
@@ -5741,14 +5775,19 @@ export async function acquireManagedLock(
 			leaseExpiresAt: now + LOCK_LEASE_MS,
 		};
 		try {
-			const fd = fs.openSync(
-				lockPath,
-				fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW,
-				0o600,
-			);
+			const fd = pin
+				? openPublishedLease(lockPath, pin, record)
+				: fs.openSync(
+						lockPath,
+						fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW,
+						0o600,
+					);
 			try {
-				secureFileDescriptor(lockPath, fd, "apply");
-				writeLockDescriptor(fd, record);
+				if (!pin) {
+					secureFileDescriptor(lockPath, fd, "apply");
+					writeLockDescriptor(fd, record);
+				}
+				assertDirectory();
 				fsyncDirectory(locksDirectory);
 			} catch (error) {
 				fs.closeSync(fd);
@@ -5769,6 +5808,7 @@ export async function acquireManagedLock(
 				}
 			};
 			const assertOwnedWithDescriptor = (ownedFd: number): void => {
+				assertDirectory();
 				const current = parseLock(lockPath);
 				let named: fs.BigIntStats;
 				let opened: fs.BigIntStats;
@@ -5891,7 +5931,9 @@ export async function acquireManagedLock(
 			if (observed && owner && reclaimable) {
 				try {
 					ManagedLockTestHooks.beforeObservedRetirement?.({ path: lockPath, attemptId: owner.attemptId });
+					assertDirectory();
 					const removed = nativeSessionStorage().exactUnlink(lockPath, {
+						...(pin ? { parentDev: BigInt(pin.dev), parentIno: BigInt(pin.ino) } : {}),
 						dev: observed.snapshot.identity.dev,
 						ino: observed.snapshot.identity.ino,
 						size: BigInt(observed.snapshot.identity.size),

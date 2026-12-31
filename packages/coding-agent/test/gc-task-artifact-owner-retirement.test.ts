@@ -31,7 +31,7 @@ import {
 	resolveManagedScopeForWrite,
 	taskArtifactOwnerStorageContextForScope,
 } from "../src/session/internal/managed-session-scope";
-import { ManagedSessionDescendantStore } from "../src/session/internal/managed-session-storage";
+import { acquireManagedLock, ManagedSessionDescendantStore } from "../src/session/internal/managed-session-storage";
 import {
 	captureTaskArtifactOwnerDeletionEvidence,
 	newSessionRootStore,
@@ -4127,6 +4127,60 @@ describe("journal generation", () => {
 		expect(fs.existsSync(fixtureLog)).toBe(true);
 		expect(journalRecords(fixture.scope.directoryPath).map(entry => entry.record.state)).toEqual(["prepared"]);
 	});
+
+	it.skipIf(process.platform === "win32")(
+		"journal lock role effect receipt: replacing an upper role after discovery leaves the external locks directory unchanged",
+		async () => {
+			const fixture = makeFixture();
+			const internal = path.join(fixture.scope.directoryPath, MANAGED_INTERNAL_DIRECTORY);
+			const locks = path.join(internal, "locks");
+			const locksStat = fs.lstatSync(locks, { bigint: true });
+			const pin = { dev: locksStat.dev.toString(), ino: locksStat.ino.toString() };
+			const externalRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "gc-lock-role-effect-receipt-")));
+			roots.push(externalRoot);
+			const externalInternal = path.join(externalRoot, MANAGED_INTERNAL_DIRECTORY);
+			fs.mkdirSync(externalInternal, { mode: 0o700 });
+			const externalLocks = path.join(externalInternal, "locks");
+			fs.mkdirSync(externalLocks, { mode: 0o700 });
+			const savedInternal = path.join(fixture.scope.directoryPath, `${MANAGED_INTERNAL_DIRECTORY}.saved`);
+			fs.renameSync(internal, savedInternal);
+			try {
+				fs.symlinkSync(externalInternal, internal, "dir");
+				const externalBefore = snapshotTree(externalRoot);
+				await expect(
+					acquireManagedLock(locks, "effect-receipt", undefined, "default", {
+						ensureDirectory: false,
+						lockDirectoryPin: pin,
+						waitMs: 0,
+					}),
+				).rejects.toThrow();
+				expect(snapshotTree(externalRoot)).toEqual(externalBefore);
+				expect(fs.readdirSync(externalLocks)).toEqual([]);
+
+				// Re-linking the moved original role keeps the pinned identity but changes the
+				// lexical role placement; acquisition must still fail before creating a lock.
+				const savedBefore = snapshotTree(savedInternal);
+				fs.unlinkSync(internal);
+				fs.symlinkSync(savedInternal, internal, "dir");
+				await expect(
+					acquireManagedLock(locks, "effect-receipt", undefined, "default", {
+						ensureDirectory: false,
+						lockDirectoryPin: pin,
+						waitMs: 0,
+					}),
+				).rejects.toThrow();
+				expect(snapshotTree(savedInternal)).toEqual(savedBefore);
+				expect(fs.readdirSync(path.join(savedInternal, "locks"))).toEqual([]);
+			} finally {
+				try {
+					fs.unlinkSync(internal);
+				} catch {
+					/* a failed assertion may have left the restored directory in place */
+				}
+				if (fs.existsSync(savedInternal)) fs.renameSync(savedInternal, internal);
+			}
+		},
+	);
 
 	it("journal custody guard: reuses one empty journal inventory across candidates without reopening the scope directory", async () => {
 		const fixture = makeFixture();

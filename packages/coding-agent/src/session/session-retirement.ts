@@ -382,6 +382,7 @@ async function planSessionRetirement(
 				!util.isDeepStrictEqual(managedTarget.taskArtifactOwnerLocator, ownerLocator)
 			)
 				return { kind: "kept", reason: "task_artifact_owner_continuation_transcript_replaced" };
+			continuation.journal?.assertRoles(continuation.managedScope);
 			gcContinuationReceipt = await readManagedGcSessionRetirementReceiptReadOnly(
 				continuation.managedScope,
 				transcriptPath,
@@ -576,6 +577,7 @@ async function advanceManagedGcOwnerRetirement(
 	context: TaskArtifactOwnerStorageContext,
 	evidence: TaskArtifactOwnerDeletionEvidence,
 	guard: LegacyArtifactGcFence,
+	journal?: ManagedGcArtifactJournal,
 ): Promise<ManagedGcOwnerProgress> {
 	if (receipt.state === "owner_retired") {
 		const outcome = receipt.taskArtifactOwnerRetirementOutcome;
@@ -597,29 +599,40 @@ async function advanceManagedGcOwnerRetirement(
 	// Both live and orphaned journals yield while checking sibling owners.
 	const refusal = guard.recheckRemoved(receipt.transcriptPath);
 	if (refusal) throw new Error(refusal);
+	journal?.assertRoles(scope);
 	const outcome = retireTaskArtifactOwner(context, evidence, previousContinuation);
 	if (outcome.kind === "completed") {
-		const retired = await publishManagedGcSessionRetirementReceipt(scope, {
+		const retired = await publishManagedGcSessionRetirementReceipt(
+			scope,
+			{
+				...targetFromReceipt(receipt),
+				state: "owner_retired",
+				taskArtifactOwnerDeletionEvidence: evidence,
+				artifactsRemoved: true,
+				taskArtifactOwnerRetirementOutcome: outcome,
+				taskArtifactOwnerRetired: true,
+			},
+			undefined,
+			journal,
+		);
+		return { kind: "owner_retired", receipt: retired, outcome: retired.taskArtifactOwnerRetirementOutcome! };
+	}
+	const pending = await publishManagedGcSessionRetirementReceipt(
+		scope,
+		{
 			...targetFromReceipt(receipt),
-			state: "owner_retired",
+			state: "owner_pending",
 			taskArtifactOwnerDeletionEvidence: evidence,
 			artifactsRemoved: true,
 			taskArtifactOwnerRetirementOutcome: outcome,
-			taskArtifactOwnerRetired: true,
-		});
-		return { kind: "owner_retired", receipt: retired, outcome: retired.taskArtifactOwnerRetirementOutcome! };
-	}
-	const pending = await publishManagedGcSessionRetirementReceipt(scope, {
-		...targetFromReceipt(receipt),
-		state: "owner_pending",
-		taskArtifactOwnerDeletionEvidence: evidence,
-		artifactsRemoved: true,
-		taskArtifactOwnerRetirementOutcome: outcome,
-		taskArtifactOwnerRetirementContinuation: outcome.continuation,
-		...(outcome.kind === "payload_retired"
-			? { taskArtifactOwnerPayloadRetired: true as const, taskArtifactOwnerNamespaceRetained: true as const }
-			: {}),
-	});
+			taskArtifactOwnerRetirementContinuation: outcome.continuation,
+			...(outcome.kind === "payload_retired"
+				? { taskArtifactOwnerPayloadRetired: true as const, taskArtifactOwnerNamespaceRetained: true as const }
+				: {}),
+		},
+		undefined,
+		journal,
+	);
 	return { kind: "owner_pending", receipt: pending, outcome: pending.taskArtifactOwnerRetirementOutcome! };
 }
 
@@ -698,6 +711,7 @@ async function retireGcOwnerTranscript(
 					deferTaskArtifactOwnerRetirement: true,
 				},
 				managedGcProtocolScopeInspectorForScope(continuation.managedScope),
+				() => continuation.journal?.assertRoles(continuation.managedScope),
 			);
 			if (target.legacyArtifactGcFence.reason) return unknownPreparedEffect(target.legacyArtifactGcFence.reason);
 			if (artifactPhase.kind === "cleanup_pending") {
@@ -734,6 +748,7 @@ async function retireGcOwnerTranscript(
 					artifactsRemoved: true,
 				},
 				target.legacyArtifactGcFence,
+				continuation.journal,
 			);
 		}
 		if (await sharedOrUnverified())
@@ -750,6 +765,7 @@ async function retireGcOwnerTranscript(
 			ownerContext,
 			evidence,
 			target.legacyArtifactGcFence,
+			continuation.journal,
 		);
 		receipt = progress.receipt;
 		ownerOutcome = progress.outcome;
@@ -777,6 +793,7 @@ async function retireGcOwnerTranscript(
 				artifactsRemoved: true,
 			},
 			managedGcProtocolScopeInspectorForScope(continuation.managedScope),
+			() => continuation.journal?.assertRoles(continuation.managedScope),
 		);
 		if (deletion.kind === "deleted") return { kind: "retired", taskArtifactOwnerRetired: true };
 		if (deletion.kind === "cleanup_pending")
@@ -820,6 +837,7 @@ export async function retireOrphanSessionTranscript(
 		)
 			return { kind: "kept", reason: "task_artifact_owner_continuation_authority_mismatch" };
 		const guard = new LegacyArtifactGcFence();
+		continuation.journal?.assertRoles(continuation.managedScope);
 		const currentReceipt = await readManagedGcSessionRetirementReceiptReadOnly(
 			continuation.managedScope,
 			receipt.transcriptPath,
@@ -854,6 +872,7 @@ export async function retireOrphanSessionTranscript(
 			ownerContext,
 			evidence,
 			guard,
+			continuation.journal,
 		);
 		ownerOutcome = progress.outcome;
 		ownerRetired = progress.kind === "owner_retired";

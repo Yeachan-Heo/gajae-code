@@ -6043,6 +6043,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 			if (expectedArtifactsTree && JSON.stringify(observedArtifactsTree) !== JSON.stringify(expectedArtifactsTree))
 				throw new SessionDeleteVerificationError("artifacts", "Artifact tree changed before root detach");
 			const artifactsTree = expectedArtifactsTree ?? observedArtifactsTree;
+			if (target.legacyArtifactGcFence) verifyTranscriptDeletionAuthority?.();
 			const detach = nativeExactUnlink(artifactsDir, {
 				dev: artifactStat.dev,
 				ino: artifactStat.ino,
@@ -6108,6 +6109,7 @@ export class FileSessionStorage extends FileSessionReader implements SessionStor
 					...ownerResultFields(),
 				};
 			}
+			if (target.legacyArtifactGcFence) verifyTranscriptDeletionAuthority?.();
 			const removal = removeDirectoryTreeExact(
 				detach.detachedPath,
 				artifactsTree,

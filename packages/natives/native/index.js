@@ -53,6 +53,7 @@ export const confinedSandboxKill = nativeBindings.confinedSandboxKill;
 export const confinedUnlink = nativeBindings.confinedUnlink;
 export const confinedWriteFileAtomic = nativeBindings.confinedWriteFileAtomic;
 export const copyToClipboard = nativeBindings.copyToClipboard;
+export const createPinnedLockFile = nativeBindings.createPinnedLockFile;
 export const currentExecutablePath = nativeBindings.currentExecutablePath;
 export const detectMacOSAppearance = nativeBindings.detectMacOSAppearance;
 export const diagnosticSnapshotOpen = nativeBindings.diagnosticSnapshotOpen;

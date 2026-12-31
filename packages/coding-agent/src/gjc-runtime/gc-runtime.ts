@@ -1814,7 +1814,12 @@ async function runGcDiskSessions(input: {
 			continue;
 		}
 		try {
-			const outcome = await retireOrphanSessionTranscript(storage, surface.root, { managedScope: scope }, receipt);
+			const outcome = await retireOrphanSessionTranscript(
+				storage,
+				surface.root,
+				{ managedScope: scope, journal },
+				receipt,
+			);
 			if (outcome.kind === "cleanup_pending" || outcome.kind === "effect_unknown") {
 				record.action = "reclaim_failed";
 				record.reason = `retention_incomplete: ${outcome.reason}`;
