@@ -2992,10 +2992,10 @@ describe("session-owned model profile state", () => {
 			expect(resumed.wasSessionProfileRestored()).toBe(true);
 			const appendChain = vi
 				.spyOn(resumed.sessionManager, "appendConfiguredModelChain")
-				.mockImplementation(() => {});
+				.mockImplementation(() => "unpublished-configured-model-chain");
 			const appendState = vi
 				.spyOn(resumed.sessionManager, "appendSessionModelProfileState")
-				.mockImplementation(() => {});
+				.mockImplementation(() => "unpublished-session-profile-state");
 			try {
 				await resumed.setDefaultModelProfileForControl("session-b", { persistDefault: true });
 			} finally {
@@ -3211,7 +3211,7 @@ describe("session-owned model profile state", () => {
 			resumed = created.session;
 			expect(resumed.getActiveModelProfile()).toBe(profileName);
 			const edited = "anthropic/claude-opus-5-6";
-			expect(resumed.setSessionModelRoleAssignments(new Map([["executor", edited as const]]))).toBe(true);
+			expect(resumed.setSessionModelRoleAssignments(new Map([["executor", edited]] as const))).toBe(true);
 			expect(resumed.getAgentModelOverrides().executor).toBe(edited);
 			expect(resumed.resolveRoleModel("executor")).toMatchObject({ provider: "anthropic", id: "claude-opus-5-6" });
 			expect(sharedSettings.get("task.agentModelOverrides").executor).toBeUndefined();

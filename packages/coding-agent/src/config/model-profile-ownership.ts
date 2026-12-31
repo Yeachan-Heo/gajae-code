@@ -264,7 +264,7 @@ export function attachModelProfileActivationReceipt(
 	const rawRoleWrites = rawValueAtPath(current, MODEL_PROFILE_ROLE_WRITES_SETTING_PATH);
 	const existingGenerations =
 		roleWritePatch?.op === "set"
-			? roleWritePatch.value.generations
+			? validateDurableModelProfileRoleWrites(roleWritePatch.value)?.generations
 			: validateDurableModelProfileRoleWrites(rawRoleWrites)?.generations;
 	const generations = { ...(existingGenerations ?? {}), [MODEL_PROFILE_ACTIVATION_RECEIPT_KEY]: digest };
 	return [
