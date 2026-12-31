@@ -123,6 +123,7 @@ export const MODEL_FIELD_POLICIES = {
 	output: "rebind",
 	cost: "ignore",
 	longContextPricing: "ignore",
+	longContextPricingTiers: "ignore",
 	premiumMultiplier: "ignore",
 	contextWindow: "rebind",
 	maxTokens: "rebind",

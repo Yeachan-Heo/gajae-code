@@ -1963,8 +1963,24 @@ describe("provider onboarding setup core", () => {
 		const auth = await AuthStorage.create(path.join(tempRoot!, "auth.db"));
 		auth.setRuntimeApiKey(providerId, "test-key");
 		const price_usd = { input_per_1m: 0.5, cached_input_per_1m: 0.05, cache_write_per_1m: 0.6, output_per_1m: 2 };
+		const long_prompt_prices = [
+			{
+				above_tokens: 160000,
+				price_usd: { input_per_1m: 1.5, cached_input_per_1m: 0.15, cache_write_per_1m: 1.8, output_per_1m: 6 },
+			},
+			{
+				above_tokens: 128000,
+				price_usd: { input_per_1m: 1, cached_input_per_1m: 0.1, cache_write_per_1m: 1.2, output_per_1m: 4 },
+			},
+		];
 		const text = { type: "text", context_length: 200000, max_output_tokens: 64000, price_usd };
-		const chat = { ...text, id: "deepseek-v4.1-flash", owned_by: "DeepSeek", features: ["tools", "reasoning"] };
+		const chat = {
+			...text,
+			id: "deepseek-v4.1-flash",
+			owned_by: "DeepSeek",
+			features: ["tools", "reasoning"],
+			long_prompt_prices,
+		};
 		const image = { id: "some-image-model", type: "image", price_usd: { per_unit: 0.01, unit: "image" } };
 		let data: unknown[] = [
 			chat,
@@ -2003,6 +2019,23 @@ describe("provider onboarding setup core", () => {
 				maxTokens: 64000,
 				cost: { input: 0.5, output: 2, cacheRead: 0.05, cacheWrite: 0.6 },
 			});
+			expect(deepseek.longContextPricing).toEqual({
+				threshold: 128000,
+				cost: { input: 1, output: 4, cacheRead: 0.1, cacheWrite: 1.2 },
+			});
+			expect(deepseek.longContextPricingTiers?.map(tier => tier.threshold)).toEqual([128000, 160000]);
+			const pricedCost = (input: number) =>
+				calculateCost(deepseek, {
+					input,
+					cacheRead: 0,
+					cacheWrite: 0,
+					output: 1000,
+					totalTokens: input + 1000,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				});
+			expect(pricedCost(128000).total).toBeCloseTo((128000 * 0.5 + 1000 * 2) / 1_000_000, 9);
+			expect(pricedCost(128001).total).toBeCloseTo((128001 * 1 + 1000 * 4) / 1_000_000, 9);
+			expect(pricedCost(160001).total).toBeCloseTo((160001 * 1.5 + 1000 * 6) / 1_000_000, 9);
 			expect(getSupportedEfforts(deepseek)).toEqual([]);
 			const terra = registry.find(providerId, "gpt-6.1-terra")!;
 			expect(terra).toMatchObject({ api: "openai-responses", input: ["text", "image"], reasoning: true });
@@ -2028,6 +2061,24 @@ describe("provider onboarding setup core", () => {
 				expect(ids()).toEqual([chat.id]);
 				expect(registry.getProviderDiscoveryState(providerId)).toMatchObject({ status: "cached", stale: true });
 			}
+
+			// A malformed row alongside valid rows cannot prune a previously discovered model.
+			data = [chat];
+			await registry.refreshProvider(providerId, "online");
+			data = [
+				{ ...text, id: "new-model", price_usd: { input_per_1m: 0.2, output_per_1m: 0.8 } },
+				{ ...chat, id: "bad-price-row", price_usd: {} },
+				{ ...chat, id: "unknown-type-row", type: "hologram" },
+			];
+			await registry.refreshProvider(providerId, "online");
+			expect(ids()).toEqual([chat.id, "new-model"]);
+			const cached = readModelCache<Api>(
+				providerId,
+				24 * 60 * 60 * 1000,
+				Date.now,
+				path.join(path.dirname(modelsPath), "models.db"),
+			);
+			expect(cached?.dynamicModelIds ?? []).toEqual(expect.arrayContaining([chat.id, "new-model"]));
 
 			for (const rows of [[image], []]) {
 				data = [chat];
