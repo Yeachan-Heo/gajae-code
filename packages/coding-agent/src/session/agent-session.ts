@@ -3729,6 +3729,8 @@ export type SessionAgentModelRole = "executor" | "planner" | "critic" | "archite
 export interface SessionAgentModelOverrideState {
 	manager: SessionManager;
 	selections: Readonly<Record<string, string>>;
+	/** Session-owned profile role overrides restored from the transcript. */
+	restoredOverrides: ReadonlyMap<string, ModelSelectorValue>;
 	revision: number;
 	identityGeneration: number;
 	managerId: string;
@@ -22592,6 +22594,7 @@ export class AgentSession {
 		return {
 			manager: this.sessionManager,
 			selections: { ...this.#ownedSessionAgentModelSelections() },
+			restoredOverrides: new Map(this.#restoredSessionAgentModelOverrides),
 			revision: this.#sessionAgentModelSelectionRevision,
 			identityGeneration: this.sessionManager.getSessionIdentityGeneration(),
 			managerId: this.sessionManager.getSessionId(),
@@ -22599,9 +22602,10 @@ export class AgentSession {
 		};
 	}
 
-	retireSessionAgentModelOverrides(): void {
+	retireSessionAgentModelOverrides(options?: { includeRestored?: boolean }): void {
 		this.#sessionAgentModelSelections = {};
 		this.#sessionAgentModelSelectionOwner = undefined;
+		if (options?.includeRestored) this.#restoredSessionAgentModelOverrides.clear();
 		this.#sessionAgentModelSelectionRevision++;
 	}
 
@@ -22624,6 +22628,7 @@ export class AgentSession {
 		)
 			return;
 		this.#sessionAgentModelSelections = { ...state.selections };
+		this.#restoredSessionAgentModelOverrides = new Map(state.restoredOverrides);
 		this.#bindSessionAgentModelSelections();
 		this.#sessionAgentModelSelectionRevision++;
 	}

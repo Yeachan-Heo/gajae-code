@@ -3111,7 +3111,7 @@ function retireSessionAgentModelsForActivation(prepared: PreparedModelProfileAct
 	) {
 		throw new Error("Session agent role intent changed while preparing profile activation");
 	}
-	prepared.session.retireSessionAgentModelOverrides?.();
+	prepared.session.retireSessionAgentModelOverrides?.({ includeRestored: true });
 	prepared.retiredSessionAgentModelRevision = prepared.session.getSessionAgentModelOverrideState?.().revision;
 }
 

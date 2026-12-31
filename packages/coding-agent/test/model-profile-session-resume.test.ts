@@ -2393,4 +2393,73 @@ describe("session-owned model profile state", () => {
 			await sharedSettings.close();
 		}
 	});
+
+	it("clears a resumed task-role override when explicitly reselecting the same preset", async () => {
+		const saved = await createSavedSession("session-a");
+		const controls = createSdkPreferenceControls(saved.session);
+		try {
+			const applied = await controls.setRole({ role: "executor", modelId: "anthropic/claude-sonnet-4-6" });
+			expect(applied.applied).toBe(true);
+			await saveFile(saved.session);
+			await saved.session.dispose();
+		} finally {
+			controls.dispose();
+		}
+		const settings = isolatedSettings();
+		let resumed: AgentSession | undefined;
+		try {
+			resumed = await cold(settings, saved.file);
+			expect(resumed.getActiveModelProfile()).toBe("session-a");
+			expect(resumed.getAgentModelOverrides().executor).toBe("anthropic/claude-sonnet-4-6");
+			await resumed.setDefaultModelProfileForControl("session-a");
+			expect(resumed.getActiveModelProfile()).toBe("session-a");
+			expect(resumed.getAgentModelOverrides().executor).toBe("anthropic/claude-opus-5-6");
+			expect(resumed.resolveRoleModel("executor")?.id).toBe("claude-opus-5-6");
+		} finally {
+			await resumed?.dispose();
+			await saved.session.dispose();
+			await saved.settings.close();
+			await settings.close();
+		}
+	});
+
+	it("preserves a resumed task-role override when same-preset reactivation rolls back", async () => {
+		const saved = await createSavedSession("session-a");
+		const controls = createSdkPreferenceControls(saved.session);
+		try {
+			const applied = await controls.setRole({ role: "executor", modelId: "anthropic/claude-sonnet-4-6" });
+			expect(applied.applied).toBe(true);
+			await saveFile(saved.session);
+			await saved.session.dispose();
+		} finally {
+			controls.dispose();
+		}
+		const settings = isolatedSettings();
+		let resumed: AgentSession | undefined;
+		try {
+			resumed = await cold(settings, saved.file);
+			expect(resumed.getActiveModelProfile()).toBe("session-a");
+			expect(resumed.getAgentModelOverrides().executor).toBe("anthropic/claude-sonnet-4-6");
+			const append = vi
+				.spyOn(resumed.sessionManager, "appendSessionModelProfileState")
+				.mockImplementationOnce(() => {
+					throw new Error("simulated profile state append failure");
+				});
+			try {
+				await expect(resumed.setDefaultModelProfileForControl("session-a")).rejects.toThrow(
+					"simulated profile state append failure",
+				);
+			} finally {
+				append.mockRestore();
+			}
+			expect(resumed.getActiveModelProfile()).toBe("session-a");
+			expect(resumed.getAgentModelOverrides().executor).toBe("anthropic/claude-sonnet-4-6");
+			expect(resumed.resolveRoleModel("executor")?.id).toBe("claude-sonnet-4-6");
+		} finally {
+			await resumed?.dispose();
+			await saved.session.dispose();
+			await saved.settings.close();
+			await settings.close();
+		}
+	});
 });
