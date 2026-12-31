@@ -534,6 +534,21 @@ export async function resumeMissingManagedSessionDeletion(file: string, expected
 }
 
 /**
+ * Resume only a recorded private explicit-delete plan, or verify that no derived
+ * payload remains. Never start deletion of a live transcript, even with the same
+ * ID, and never capture or seal a new retirement generation.
+ */
+export async function resumeMissingExplicitSessionDeletion(
+	file: string,
+	expectedSessionId: string,
+	owner?: { readonly surface: SessionOwnerSurface },
+): Promise<void> {
+	if (await embeddedTranscriptPresent(file, expectedSessionId))
+		throw new SessionDeleteVerificationError("identity", "Explicit transcript path is occupied");
+	await SessionManager.resumeMissingExplicitSessionDeletion(file, embeddedOwnership(owner), expectedSessionId);
+}
+
+/**
  * The embedding must first release its writer and remove the durable catalog reference. The
  * deletion uses the configured ownership policy. Only enforce mode rejects a competing
  * holder; observe and off modes are not exclusive.

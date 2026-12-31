@@ -28,6 +28,7 @@ export async function forkEmbeddedSession(
 		cwd: string;
 		expectedSourceSessionId?: string;
 		owner?: { readonly surface: SessionOwnerSurface };
+		beforePublish?: (sessionId: string) => Promise<void>;
 	} & ({ directory: string; managed?: false } | { agentDir: string; managed: true }),
 ): Promise<SessionManager> {
 	const managed = input.managed === true;
@@ -57,6 +58,7 @@ export async function forkEmbeddedSession(
 			() => {
 				publicationStarted = true;
 			},
+			input.beforePublish,
 		).catch((error: unknown) => {
 			if (!publicationStarted)
 				throw new Error("Could not create captured session fork: destination setup failed before publication", {

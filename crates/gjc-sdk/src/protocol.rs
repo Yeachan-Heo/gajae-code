@@ -1290,6 +1290,9 @@ pub mod capabilities {
 	/// runtime credential handoff, and client-only capability filtering.
 	/// Advertised only with a live raw frame consumer.
 	pub const INHERITED_CONTEXT_INSTALL_V2: &str = "inherited_context_install_v2";
+	/// Inherited parent context may carry the `disableProjectPlugins` policy.
+	/// Advertised only with a live raw frame consumer.
+	pub const INHERITED_PROJECT_PLUGIN_POLICY_V1: &str = "inherited_project_plugin_policy_v1";
 }
 
 #[cfg(test)]
