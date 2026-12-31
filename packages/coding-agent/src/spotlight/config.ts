@@ -8,7 +8,9 @@ import {
 	loadSecretsWithStatus,
 	type SecretEntry,
 } from "../secrets";
+import { Bm25SpotlightScorer } from "./bm25";
 import { HttpSpotlightScorer } from "./client";
+import type { SpotlightScorer } from "./types";
 
 /** Built-in search-type tools whose large text results Spotlight may shape. */
 export const SPOTLIGHT_SEARCH_TOOLS: ReadonlySet<string> = new Set(["search", "find", "ast_grep"]);
@@ -22,7 +24,8 @@ export const SPOTLIGHT_TIMEOUT_MAX_MS = 10_000;
 
 export type SpotlightToolKind = "bash" | "search";
 export interface SpotlightConfig {
-	readonly url: string;
+	/** Configured HTTP scorer endpoint. Undefined selects the built-in local BM25 scorer. */
+	readonly url?: string;
 	readonly timeoutMs: number;
 	readonly minBytes: number;
 }
@@ -33,20 +36,24 @@ export function spotlightTriggerBytes(config: Pick<SpotlightConfig, "minBytes">,
 }
 
 /**
- * Resolve the user-configured Spotlight endpoint. Spotlight is off unless
- * `spotlight.enabled` is true and `spotlight.url` is an http(s) URL; there is
- * no default remote endpoint.
+ * Resolve the Spotlight config. Spotlight is off unless `spotlight.enabled` is
+ * true. With an empty `spotlight.url` the built-in local BM25 scorer is used;
+ * with an http(s) URL the existing HTTP scorer is used. There is no default
+ * remote endpoint, and a non-empty invalid URL keeps today's refusal.
  */
 export function resolveSpotlightConfig(settings: Settings | undefined): SpotlightConfig | undefined {
 	if (!settings?.get("spotlight.enabled")) return undefined;
 	const rawUrl = settings.get("spotlight.url");
-	const url = typeof rawUrl === "string" ? rawUrl.trim() : "";
-	if (!url) return undefined;
-	try {
-		const parsed = new URL(url);
-		if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
-	} catch {
-		return undefined;
+	const configuredUrl = typeof rawUrl === "string" ? rawUrl.trim() : "";
+	let url: string | undefined;
+	if (configuredUrl) {
+		try {
+			const parsed = new URL(configuredUrl);
+			if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
+		} catch {
+			return undefined;
+		}
+		url = configuredUrl;
 	}
 	const configuredTimeoutMs = Math.trunc(settings.get("spotlight.timeoutMs") ?? 2_000);
 	const timeoutMs = Math.min(
@@ -54,7 +61,7 @@ export function resolveSpotlightConfig(settings: Settings | undefined): Spotligh
 		Math.max(1, Number.isFinite(configuredTimeoutMs) ? configuredTimeoutMs : 2_000),
 	);
 	const minBytes = Math.max(1, Math.trunc(settings.get("spotlight.minBytes") ?? SPOTLIGHT_MIN_BYTES_DEFAULT));
-	return { url, timeoutMs, minBytes };
+	return { ...(url !== undefined ? { url } : {}), timeoutMs, minBytes };
 }
 
 export interface OutboundRedactor {
@@ -127,14 +134,17 @@ export async function createOutboundRedactor(
 }
 
 /**
- * Create the HTTP scorer for a resolved config. Returns undefined when secret
- * redaction cannot be prepared, so unredacted tool output is never sent.
+ * Create the scorer for a resolved config. Without a URL this returns the
+ * built-in local BM25 scorer (no network, no redaction needed). With a URL it
+ * returns the HTTP scorer, or undefined when secret redaction cannot be
+ * prepared so unredacted tool output is never sent.
  */
 export async function createSpotlightScorer(
 	settings: Settings,
 	config: SpotlightConfig,
 	secretSnapshot?: OutboundSecretSnapshot,
-): Promise<HttpSpotlightScorer | undefined> {
+): Promise<SpotlightScorer | undefined> {
+	if (!config.url) return new Bm25SpotlightScorer();
 	try {
 		const redactor = await createOutboundRedactor(settings, secretSnapshot);
 		return new HttpSpotlightScorer({

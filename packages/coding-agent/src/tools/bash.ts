@@ -80,6 +80,7 @@ import {
 	resolveSpotlightConfig,
 } from "../spotlight/config";
 import { buildSpotlightCallContext } from "../spotlight/context";
+import { spotlightSearchTermsSchema } from "../spotlight/schema";
 import type { SpotlightCallContext } from "../spotlight/types";
 import { renderStatusLine } from "../tui";
 import { CachedOutputBlock, getOutputBlockContentWidth } from "../tui/output-block";
@@ -624,22 +625,29 @@ const bashSchemaBase = z.object({
 	activity: optionalBashActivity,
 });
 
-const bashSchemaWithAsync = bashSchemaBase
-	.extend({
-		async: z.boolean().describe("run in background").optional(),
-		await: z
-			.boolean()
-			.optional()
-			.describe(
-				"Wait without model polling for all awaited jobs; requires async:true. End the turn after launching.",
-			),
-	})
-	.refine(input => !input.await || input.async === true, {
-		message: "await:true requires async:true",
-		path: ["await"],
-	});
+const bashAsyncFields = {
+	async: z.boolean().describe("run in background").optional(),
+	await: z
+		.boolean()
+		.optional()
+		.describe("Wait without model polling for all awaited jobs; requires async:true. End the turn after launching."),
+};
+const awaitRequiresAsync = (input: { await?: boolean; async?: boolean }) => !input.await || input.async === true;
+const bashSchemaBaseSpotlight = bashSchemaBase.extend({ searchTerms: spotlightSearchTermsSchema });
+const bashSchemaWithAsync = bashSchemaBase.extend(bashAsyncFields).refine(awaitRequiresAsync, {
+	message: "await:true requires async:true",
+	path: ["await"],
+});
+const bashSchemaWithAsyncSpotlight = bashSchemaBaseSpotlight.extend(bashAsyncFields).refine(awaitRequiresAsync, {
+	message: "await:true requires async:true",
+	path: ["await"],
+});
 
-type BashToolSchema = typeof bashSchemaBase | typeof bashSchemaWithAsync;
+type BashToolSchema =
+	| typeof bashSchemaBase
+	| typeof bashSchemaWithAsync
+	| typeof bashSchemaBaseSpotlight
+	| typeof bashSchemaWithAsyncSpotlight;
 
 export interface BashToolInput {
 	command: string;
@@ -652,6 +660,8 @@ export interface BashToolInput {
 	pty?: boolean;
 	/** Accepted activity declaration, mirrored into {@link BashToolDetails.activity}. */
 	activity?: BashActivityDeclaration;
+	/** Optional Spotlight ranking terms; present in the schema only when Spotlight is enabled. */
+	searchTerms?: string;
 }
 
 export interface BashToolDetails {
@@ -1048,7 +1058,15 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				this.session.settings.get("bash.autoBackground.thresholdMs") ?? DEFAULT_AUTO_BACKGROUND_THRESHOLD_MS,
 			),
 		);
-		this.parameters = this.#asyncEnabled ? bashSchemaWithAsync : bashSchemaBase;
+		const spotlightEnabled = this.session.settings.get("spotlight.enabled") === true;
+		this.parameters =
+			this.#asyncEnabled && spotlightEnabled
+				? bashSchemaWithAsyncSpotlight
+				: this.#asyncEnabled
+					? bashSchemaWithAsync
+					: spotlightEnabled
+						? bashSchemaBaseSpotlight
+						: bashSchemaBase;
 		this.description = prompt.render(bashDescription, {
 			asyncEnabled: this.#asyncEnabled,
 			autoBackgroundEnabled: this.#autoBackgroundEnabled,
@@ -1206,6 +1224,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		command: string,
 		toolCallId: string | undefined,
 		ctx: AgentToolContext | undefined,
+		searchTerms?: string,
 	): Promise<
 		| {
 				readonly context: () => Promise<SpotlightCallContext | undefined>;
@@ -1244,7 +1263,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					branch,
 					toolName: "bash",
 					toolCallId,
-					params: { command },
+					params: { command, ...(searchTerms === undefined ? {} : { searchTerms }) },
 					source: command,
 					redact,
 				});
@@ -2112,6 +2131,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			await: awaitRequested = false,
 			pty = false,
 			activity,
+			searchTerms,
 		}: BashToolInput,
 		signal?: AbortSignal,
 		observer?: AgentToolUpdateCallback<BashToolDetails>,
@@ -2192,7 +2212,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			if (!asyncManager) {
 				throw new ToolError("Async job manager unavailable for this session.");
 			}
-			const spotlightInvocation = await this.#spotlightContextFor(command, toolCallId, ctx);
+			const spotlightInvocation = await this.#spotlightContextFor(command, toolCallId, ctx, searchTerms);
 			const job = this.#startManagedBashJob({
 				await: awaitRequested,
 				command,
@@ -2250,7 +2270,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				: undefined;
 			const startBackgrounded = autoBackgroundWaitMs === 0;
 			const foreground = new BashForeground();
-			const spotlightInvocation = await this.#spotlightContextFor(command, toolCallId, ctx);
+			const spotlightInvocation = await this.#spotlightContextFor(command, toolCallId, ctx, searchTerms);
 			const job = this.#startManagedBashJob({
 				command,
 				commandCwd,
@@ -2375,7 +2395,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		}
 		if (clientBridge?.capabilities.terminal && clientBridge.createTerminal && !pty) {
 			const clientAdmission = ownedManager?.reserveCapacity();
-			const spotlightInvocation = await this.#spotlightContextFor(command, toolCallId, ctx);
+			const spotlightInvocation = await this.#spotlightContextFor(command, toolCallId, ctx, searchTerms);
 			const clientHeadBytes = resolveBashOutputSinkHeadBytes(this.session.settings);
 			const clientTailBytes = resolveBashOutputSinkTailBytes(this.session.settings);
 			const runBoundedCleanup = async (
@@ -3073,7 +3093,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		let ptyJobId!: string;
 		let ptyOutputSeen = false;
 		let ptyOutcome: BashInteractiveResult | undefined;
-		const spotlightInvocation = interactiveUi ? undefined : await this.#spotlightContextFor(command, toolCallId, ctx);
+		const spotlightInvocation = interactiveUi
+			? undefined
+			: await this.#spotlightContextFor(command, toolCallId, ctx, searchTerms);
 		const result: BashResult | BashInteractiveResult = interactiveUi
 			? await runInteractiveBashPty(interactiveUi, {
 					command,

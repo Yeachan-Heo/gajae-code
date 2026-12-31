@@ -8,6 +8,7 @@ import * as z from "zod/v4";
 import type { RenderResultOptions } from "../extensibility/custom-tools/types";
 import type { Theme } from "../modes/theme/theme";
 import astGrepDescription from "../prompts/tools/ast-grep.md" with { type: "text" };
+import { spotlightSearchTermsSchema } from "../spotlight/schema";
 import { Ellipsis, renderStatusLine, truncateToWidth } from "../tui";
 import type { ToolSession } from ".";
 import { confinedAstGrep } from "./confine-walk";
@@ -56,6 +57,10 @@ const astGrepSchema = z.object({
 		.describe("files, directories, globs, or internal URLs to search"),
 	skip: z.number().default(0).describe("matches to skip").optional(),
 });
+
+const astGrepSchemaWithSpotlight = astGrepSchema.extend({ searchTerms: spotlightSearchTermsSchema });
+
+type AstGrepToolSchema = typeof astGrepSchema | typeof astGrepSchemaWithSpotlight;
 
 async function runMultiTargetAstGrep(
 	targets: Array<{ basePath: string; glob?: string }>,
@@ -147,22 +152,23 @@ function decimalDigitCount(value: number): number {
 	return String(value).length;
 }
 
-export class AstGrepTool implements AgentTool<typeof astGrepSchema, AstGrepToolDetails> {
+export class AstGrepTool implements AgentTool<AstGrepToolSchema, AstGrepToolDetails> {
 	readonly name = "ast_grep";
 	readonly label = "AST Grep";
 	readonly summary = "Search code with AST patterns (structural grep)";
 	readonly description: string;
-	readonly parameters = astGrepSchema;
+	readonly parameters: AstGrepToolSchema;
 	readonly strict = true;
 	readonly loadMode = "discoverable";
 
 	constructor(private readonly session: ToolSession) {
+		this.parameters = session.settings.get("spotlight.enabled") === true ? astGrepSchemaWithSpotlight : astGrepSchema;
 		this.description = prompt.render(astGrepDescription);
 	}
 
 	async execute(
 		_toolCallId: string,
-		params: z.infer<typeof astGrepSchema>,
+		params: z.infer<typeof astGrepSchemaWithSpotlight>,
 		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<AstGrepToolDetails>,
 		_context?: AgentToolContext,

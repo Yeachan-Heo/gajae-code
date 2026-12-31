@@ -18,6 +18,7 @@ import { InternalUrlRouter } from "../internal-urls";
 import type { Theme } from "../modes/theme/theme";
 import findDescription from "../prompts/tools/find.md" with { type: "text" };
 import { type TruncationResult, truncateHead } from "../session/streaming-output";
+import { spotlightSearchTermsSchema } from "../spotlight/schema";
 import { Ellipsis, fileHyperlink, renderFileList, renderStatusLine, renderTreeList, truncateToWidth } from "../tui";
 import type { ToolSession } from ".";
 import { confinedGlob } from "./confine-walk";
@@ -59,7 +60,11 @@ const findSchema = z
 	})
 	.strict();
 
-export type FindToolInput = z.infer<typeof findSchema>;
+const findSchemaWithSpotlight = findSchema.extend({ searchTerms: spotlightSearchTermsSchema });
+
+type FindToolSchema = typeof findSchema | typeof findSchemaWithSpotlight;
+
+export type FindToolInput = z.infer<typeof findSchemaWithSpotlight>;
 
 const DEFAULT_LIMIT = 1000;
 const DEFAULT_GLOB_TIMEOUT_MS = 5000;
@@ -147,13 +152,13 @@ export interface FindToolOptions {
 	operations?: FindOperations;
 }
 
-export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
+export class FindTool implements AgentTool<FindToolSchema, FindToolDetails> {
 	readonly name = "find";
 	readonly summary = "Find files and directories matching a glob pattern";
 	readonly loadMode = "discoverable";
 	readonly label = "Find";
 	readonly description: string;
-	readonly parameters = findSchema;
+	readonly parameters: FindToolSchema;
 	readonly strict = true;
 
 	readonly #customOps?: FindOperations;
@@ -163,12 +168,13 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 		options?: FindToolOptions,
 	) {
 		this.#customOps = options?.operations;
+		this.parameters = session.settings.get("spotlight.enabled") === true ? findSchemaWithSpotlight : findSchema;
 		this.description = prompt.render(findDescription);
 	}
 
 	async execute(
 		_toolCallId: string,
-		params: z.infer<typeof findSchema>,
+		params: z.infer<typeof findSchemaWithSpotlight>,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<FindToolDetails>,
 		_context?: AgentToolContext,
@@ -182,7 +188,7 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 
 	async #execute(
 		_toolCallId: string,
-		params: z.infer<typeof findSchema>,
+		params: z.infer<typeof findSchemaWithSpotlight>,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<FindToolDetails>,
 		_context?: AgentToolContext,

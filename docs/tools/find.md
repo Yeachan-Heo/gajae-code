@@ -23,6 +23,7 @@
 | `limit` | `number` | No | Max returned paths. Defaults to `1000`. Must be a finite positive number; non-integers are floored. |
 | `gitignore` | `boolean` | No | Respect `.gitignore` during the scan. Defaults to `true` (`gitignore ?? true`); passed to the native glob. |
 | `timeout` | `number` | No | Glob timeout in seconds, `0.5`–`60` (schema-validated). Defaults to `5` (`DEFAULT_GLOB_TIMEOUT_MS`). On timeout the tool returns the ranked partial matches collected so far with a `find timed out after <n>s; returning <k> partial matches — increase timeout or narrow pattern` notice. |
+| `searchTerms` | `string` | No | Present in the schema only when `spotlight.enabled` is true. Optional words expected in relevant output paths, in the output's language. Used only for Spotlight ranking; never changes the glob or returned paths. |
 
 ## Outputs
 The tool returns a single text block plus structured `details`.

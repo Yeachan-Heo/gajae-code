@@ -17,6 +17,7 @@ import {
 	type TruncationResult,
 	truncateHead,
 } from "../session/streaming-output";
+import { spotlightSearchTermsSchema } from "../spotlight/schema";
 import { Ellipsis, renderStatusLine, renderTreeList, truncateToWidth } from "../tui";
 import type { ToolSession } from ".";
 import {
@@ -102,6 +103,10 @@ const searchSchema = z
 	})
 	.strict();
 
+const searchSchemaWithSpotlight = searchSchema.extend({ searchTerms: spotlightSearchTermsSchema });
+
+type SearchToolSchema = typeof searchSchema | typeof searchSchemaWithSpotlight;
+
 /**
  * Search formats every match/context line with a line-number gutter, which splits
  * a multiline secret before outbound redaction can match it. Redact each contiguous
@@ -146,7 +151,7 @@ function redactContiguousSearchLines(
 	}
 }
 
-export type SearchToolInput = z.infer<typeof searchSchema>;
+export type SearchToolInput = z.infer<typeof searchSchemaWithSpotlight>;
 
 /** Maximum number of distinct files surfaced in a single response. The
  * agent paginates further pages via `skip`. */
@@ -324,9 +329,9 @@ export interface SearchToolOptions {
 	grep?: typeof grepFn;
 }
 
-type SearchParams = z.infer<typeof searchSchema>;
+type SearchParams = z.infer<typeof searchSchemaWithSpotlight>;
 
-export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDetails> {
+export class SearchTool implements AgentTool<SearchToolSchema, SearchToolDetails> {
 	readonly name = "search";
 	readonly label = "Search";
 	readonly loadMode = "discoverable";
@@ -334,13 +339,15 @@ export class SearchTool implements AgentTool<typeof searchSchema, SearchToolDeta
 	get description(): string {
 		return searchToolDescriptionForSession(this.session);
 	}
-	readonly parameters = searchSchema;
+	readonly parameters: SearchToolSchema;
 	readonly strict = true;
 
 	constructor(
 		private readonly session: ToolSession,
 		private readonly options: SearchToolOptions = {},
-	) {}
+	) {
+		this.parameters = session.settings.get("spotlight.enabled") === true ? searchSchemaWithSpotlight : searchSchema;
+	}
 
 	async execute(
 		_toolCallId: string,

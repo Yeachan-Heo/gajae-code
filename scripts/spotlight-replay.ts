@@ -1,0 +1,292 @@
+/**
+ * Replay comparison for the fixed Spotlight scenarios.
+ *
+ * Each scenario's replay output goes through:
+ *   1. today's visible output (Spotlight disabled)
+ *   2. BM25 without explicit search terms (existing intent/request context)
+ *   3. BM25 with the scenario's explicit search terms
+ *
+ * Local only: no network access and no telemetry.
+ *
+ * Run: bun scripts/spotlight-replay.ts
+ */
+import type { AgentTool, AgentToolContext, AgentToolResult } from "@gajae-code/agent-core";
+import { estimateTextTokensHeuristic } from "@gajae-code/agent-core/compaction";
+import { Settings } from "../packages/coding-agent/src/config/settings";
+import { SessionManager, createReadonlySessionManager } from "../packages/coding-agent/src/session/session-manager";
+import { OutputSink } from "../packages/coding-agent/src/session/streaming-output";
+import { Bm25SpotlightScorer } from "../packages/coding-agent/src/spotlight/bm25";
+import { shapeSpotlightResult } from "../packages/coding-agent/src/spotlight/shape";
+import type { SpotlightCallContext } from "../packages/coding-agent/src/spotlight/types";
+import {
+	formatOutputNotice,
+	OutputMetaBuilder,
+	resolveBashOutputSinkHeadBytes,
+	resolveBashOutputSinkTailBytes,
+	wrapToolWithMetaNotice,
+} from "../packages/coding-agent/src/tools/output-meta";
+import {
+	loadScenarios,
+	materializeLines,
+	replayOutputLines,
+	type Scenario,
+	type ScenarioReplay,
+} from "./spotlight-scenarios-lib";
+
+interface ArmResult {
+	arm: "intent-only" | "search-terms";
+	todayTokens: number;
+	afterTokens: number;
+	shaped: boolean;
+	relevantKept: number;
+	relevantTotal: number;
+	relevantKeptToday: number;
+	errorLinesKeptToday: number;
+	errorLinesLost: number;
+	todayText: string;
+	afterText: string;
+}
+
+interface ScenarioResult {
+	scenario: Scenario;
+	arms: ArmResult[];
+}
+
+function textOf(result: AgentToolResult): string {
+	return result.content
+		.filter((block): block is { type: "text"; text: string } => block.type === "text")
+		.map(block => block.text)
+		.join("\n");
+}
+
+function sourceTextForOutput(toolKind: ScenarioReplay["toolKind"], lines: readonly string[]): string {
+	const joined = lines.join("\n");
+	if (toolKind === "search" || toolKind === "ast_grep") return `<untrusted-content>\n${joined}\n</untrusted-content>`;
+	return `${joined}\n`;
+}
+
+async function todaySearchType(toolName: string, sourceText: string): Promise<string> {
+	const settings = Settings.isolated();
+	const manager = SessionManager.inMemory();
+	const tool = {
+		name: toolName,
+		description: "",
+		parameters: { type: "object", properties: {} },
+		execute: async () => ({ content: [{ type: "text", text: sourceText }] }),
+	} as unknown as AgentTool;
+	const context = {
+		settings,
+		sessionManager: createReadonlySessionManager(manager),
+	} as unknown as AgentToolContext;
+	const result = await wrapToolWithMetaNotice(tool).execute("replay", {}, undefined, undefined, context);
+	return textOf(result);
+}
+
+async function todayBash(sourceText: string): Promise<{ text: string; truncated: boolean }> {
+	const settings = Settings.isolated();
+	const sink = new OutputSink({
+		spillThreshold: resolveBashOutputSinkTailBytes(settings),
+		headBytes: resolveBashOutputSinkHeadBytes(settings),
+	});
+	sink.push(sourceText);
+	const summary = await sink.dump();
+	const builder = new OutputMetaBuilder();
+	builder.truncationFromSummary(summary, { direction: "tail" });
+	return {
+		text: `${summary.output}${formatOutputNotice(builder.get())}`,
+		truncated: summary.truncated,
+	};
+}
+
+function contextFor(scenario: Scenario, searchTerms: string): SpotlightCallContext {
+	const prompts = scenario.prompts;
+	return {
+		task: scenario.replay.task ?? prompts[0] ?? "",
+		recentTask: scenario.replay.recentTask ?? prompts[prompts.length - 1] ?? "",
+		said: "",
+		intent: scenario.replay.intent,
+		searchTerms,
+		commands: [],
+		source: "",
+	};
+}
+
+function relevantLines(scenario: Scenario, outputLines: readonly string[]): string[] {
+	const explicit = scenario.replay.knownRelevantLines ?? [];
+	if (explicit.length > 0) return explicit;
+	const patterns = (scenario.replay.relevantPatterns ?? []).map(pattern => new RegExp(pattern));
+	if (patterns.length === 0) return [];
+	return outputLines.filter(line => patterns.some(pattern => pattern.test(line)));
+}
+
+async function runArm(
+	scenario: Scenario,
+	outputLines: readonly string[],
+	sourceText: string,
+	baselineText: string,
+	baselineTruncated: boolean,
+	arm: ArmResult["arm"],
+	searchTerms: string,
+): Promise<ArmResult> {
+	const scorer = new Bm25SpotlightScorer();
+	const shaped = await shapeSpotlightResult({
+		text: sourceText,
+		baselineText,
+		baselineTruncated,
+		toolKind: scenario.replay.toolKind === "bash" ? "bash" : "search",
+		context: contextFor(scenario, searchTerms),
+		scorer,
+		artifact: { save: async () => `replay-${scenario.slug}-${arm}` },
+	});
+	const visible = shaped ? shaped.text : baselineText;
+	const relevant = relevantLines(scenario, outputLines);
+	const errorLines = scenario.replay.knownErrorLines ?? [];
+	const errorLinesKeptToday = errorLines.filter(line => baselineText.includes(line)).length;
+	const errorLinesLost = errorLines.filter(line => baselineText.includes(line) && !visible.includes(line)).length;
+	return {
+		arm,
+		todayTokens: estimateTextTokensHeuristic(baselineText),
+		afterTokens: shaped ? shaped.meta.tokensAfter : estimateTextTokensHeuristic(baselineText),
+		shaped: shaped !== null,
+		relevantKept: relevant.filter(line => visible.includes(line)).length,
+		relevantTotal: relevant.length,
+		relevantKeptToday: relevant.filter(line => baselineText.includes(line)).length,
+		errorLinesKeptToday,
+		errorLinesLost,
+		todayText: baselineText,
+		afterText: visible,
+	};
+}
+
+async function replayScenario(scenario: Scenario): Promise<ScenarioResult> {
+	const outputLines = replayOutputLines(scenario);
+	const sourceText = sourceTextForOutput(scenario.replay.toolKind, outputLines);
+	let baselineText: string;
+	let baselineTruncated = false;
+	if (scenario.replay.toolKind === "bash") {
+		const baseline = await todayBash(sourceText);
+		baselineText = baseline.text;
+		baselineTruncated = baseline.truncated;
+	} else {
+		baselineText = await todaySearchType(scenario.replay.toolKind, sourceText);
+	}
+	const arms = [
+		await runArm(scenario, outputLines, sourceText, baselineText, baselineTruncated, "intent-only", ""),
+		await runArm(
+			scenario,
+			outputLines,
+			sourceText,
+			baselineText,
+			baselineTruncated,
+			"search-terms",
+			scenario.replay.searchTerms,
+		),
+	];
+	return { scenario, arms };
+}
+
+function percentile(values: readonly number[], p: number): number {
+	const sorted = [...values].sort((a, b) => a - b);
+	const index = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
+	return sorted[index]!;
+}
+
+async function benchmarkShaping(): Promise<{ p50: number; p95: number; lines: number }> {
+	const lines = materializeLines({
+		kind: "lines",
+		count: 5000,
+		template: "{{n}} INFO request ok latency=10ms",
+		overrides: {
+			"2500": "2500 ERROR auth login failed: JWT token expired (401)",
+		},
+	});
+	const source = `<untrusted-content>\n${lines.join("\n")}\n</untrusted-content>`;
+	const samples: number[] = [];
+	const context: SpotlightCallContext = {
+		task: "Find why login fails",
+		recentTask: "Find why login fails",
+		said: "",
+		intent: "find login failure",
+		searchTerms: "login auth jwt expired 401",
+		commands: [],
+		source: "",
+	};
+	for (let i = 0; i < 20; i++) {
+		const started = performance.now();
+		await shapeSpotlightResult({
+			text: source,
+			baselineText: source,
+			toolKind: "search",
+			context,
+			scorer: new Bm25SpotlightScorer(),
+			artifact: { save: async () => "bench-artifact" },
+		});
+		samples.push(performance.now() - started);
+	}
+	return { p50: percentile(samples, 50), p95: percentile(samples, 95), lines: lines.length };
+}
+
+function summarize(results: readonly ScenarioResult[], arm: ArmResult["arm"]): string {
+	let todayTokens = 0;
+	let afterTokens = 0;
+	let relevantToday = 0;
+	let relevantAfter = 0;
+	let errorLost = 0;
+	let shapedCount = 0;
+	for (const result of results) {
+		const selected = result.arms.find(candidate => candidate.arm === arm)!;
+		todayTokens += selected.todayTokens;
+		afterTokens += selected.afterTokens;
+		relevantToday += selected.relevantKeptToday;
+		relevantAfter += selected.relevantKept;
+		errorLost += selected.errorLinesLost;
+		if (selected.shaped) shapedCount++;
+	}
+	const delta = todayTokens === 0 ? 0 : ((afterTokens - todayTokens) / todayTokens) * 100;
+	return `arm=${arm} todayTokens=${todayTokens} afterTokens=${afterTokens} delta=${delta.toFixed(2)}% relevantKept=${relevantAfter}/${relevantToday} errorLinesLost=${errorLost} shaped=${shapedCount}/${results.length}`;
+}
+
+async function main(): Promise<void> {
+	const scenarios = await loadScenarios();
+	if (scenarios.length !== 12) throw new Error(`expected 12 scenarios, found ${scenarios.length}`);
+	const results: ScenarioResult[] = [];
+	for (const scenario of scenarios) results.push(await replayScenario(scenario));
+
+	console.log("| # | Scenario | Tool | Arm | Today tok | After tok | Delta | Relevant kept (today→after) | Error lost | Shaped |");
+	console.log("| ---: | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |");
+	for (const result of results) {
+		for (const arm of result.arms) {
+			const delta =
+				arm.todayTokens === 0 ? 0 : ((arm.afterTokens - arm.todayTokens) / arm.todayTokens) * 100;
+			console.log(
+				`| ${result.scenario.id} | ${result.scenario.title} | ${result.scenario.replay.toolKind} | ${arm.arm} | ${arm.todayTokens} | ${arm.afterTokens} | ${delta.toFixed(1)}% | ${arm.relevantKeptToday}→${arm.relevantKept}/${arm.relevantTotal} | ${arm.errorLinesLost} | ${arm.shaped ? "yes" : "no"} |`,
+			);
+		}
+	}
+	console.log("");
+	for (const scenario of results) {
+		const termsArm = scenario.arms.find(arm => arm.arm === "search-terms")!;
+		if (termsArm.relevantKept < termsArm.relevantKeptToday) {
+			console.log(
+				`RELEVANT DROP scenario ${scenario.scenario.id} (${scenario.scenario.slug}): kept ${termsArm.relevantKept}/${termsArm.relevantTotal}, today ${termsArm.relevantKeptToday}/${termsArm.relevantTotal}`,
+			);
+		}
+		if (termsArm.errorLinesLost > 0) {
+			console.log(
+				`ERROR LINE LOST scenario ${scenario.scenario.id} (${scenario.scenario.slug}): ${termsArm.errorLinesLost} line(s) kept today were not kept`,
+			);
+		}
+	}
+	const scenariosOneToEleven = results.filter(result => result.scenario.id <= 11);
+	console.log("");
+	console.log(summarize(results, "intent-only"));
+	console.log(summarize(results, "search-terms"));
+	console.log(`1-11 ${summarize(scenariosOneToEleven, "intent-only")}`);
+	console.log(`1-11 ${summarize(scenariosOneToEleven, "search-terms")}`);
+	const performanceResult = await benchmarkShaping();
+	console.log(
+		`5000-line shaping: lines=${performanceResult.lines} p50=${performanceResult.p50.toFixed(2)}ms p95=${performanceResult.p95.toFixed(2)}ms`,
+	);
+}
+
+await main();

@@ -93,8 +93,10 @@ afterEach(() => {
 
 const baseContext: SpotlightCallContext = {
 	task: "Find the failing test",
+	recentTask: "Find the failing test",
 	said: "I'll inspect the output",
 	intent: "Locate the error",
+	searchTerms: "",
 	commands: ["npm test"],
 	source: "npm test",
 };
@@ -289,7 +291,10 @@ describe("Spotlight HTTP client", () => {
 		const invalid = new HttpSpotlightScorer({ url: "not a url", timeoutMs: 50 });
 		expect(await invalid.score(["one"], baseContext)).toBeNull();
 		expect(resolveSpotlightConfig(Settings.isolated())).toBeUndefined();
-		expect(resolveSpotlightConfig(Settings.isolated({ "spotlight.enabled": true }))).toBeUndefined();
+		expect(resolveSpotlightConfig(Settings.isolated({ "spotlight.enabled": true }))).toEqual({
+			timeoutMs: 2_000,
+			minBytes: SPOTLIGHT_MIN_BYTES_DEFAULT,
+		});
 		expect(
 			resolveSpotlightConfig(
 				Settings.isolated({ "spotlight.enabled": true, "spotlight.url": "http://127.0.0.1:9/score" }),

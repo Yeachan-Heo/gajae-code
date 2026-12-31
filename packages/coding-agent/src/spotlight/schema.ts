@@ -1,0 +1,15 @@
+/**
+ * Model-facing Spotlight argument: an optional list of search terms for line
+ * ranking. Added to Bash/search tool schemas only while Spotlight is enabled so
+ * sessions with Spotlight off keep byte-identical tool schemas and prompt cache.
+ */
+import * as z from "zod/v4";
+
+export const SPOTLIGHT_SEARCH_TERMS_FIELD = "searchTerms";
+
+export const spotlightSearchTermsSchema = z
+	.string()
+	.optional()
+	.describe(
+		"Optional Spotlight ranking terms: words likely to appear in the relevant output lines, in the language of that output (for example: login, auth, JWT, expired, 401). Used only to rank lines and never changes what the tool executes.",
+	);

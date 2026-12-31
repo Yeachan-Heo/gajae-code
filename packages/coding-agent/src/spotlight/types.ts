@@ -11,12 +11,16 @@
 
 /** What the agent is doing at one tool call, sent to the scorer as context. */
 export interface SpotlightCallContext {
-	/** The user's first message of the session (the task). */
+	/** The user's first real (non-synthetic) message of the session (the task). */
 	readonly task: string;
+	/** The most recent real user request, which outranks `task` when the task changed. */
+	readonly recentTask: string;
 	/** The agent's last assistant text before the call. */
 	readonly said: string;
 	/** The call's intent, when available. */
 	readonly intent: string;
+	/** Optional model-provided search terms for ranking this call's output lines. */
+	readonly searchTerms: string;
 	/** Up to three earlier Bash commands, oldest first. */
 	readonly commands: readonly string[];
 	/** The current command or tool call source text. */
@@ -36,6 +40,8 @@ export interface SpotlightScorer {
 	): Promise<readonly number[] | null>;
 	/** Redact the complete result source before it is split into scoring items. */
 	redactSource?(text: string): string;
+	/** True when regex secret masking needs the complete source before column caps split a match. */
+	usesRegexRedaction?(): boolean;
 }
 
 /** Per-result shaping statistics persisted with the tool result metadata. */

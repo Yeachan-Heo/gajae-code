@@ -633,7 +633,7 @@ export async function shapeBashWithSpotlight(input: {
 		if (!scorer) return undefined;
 		// Column caps can split a regex-configured secret before whole-source redaction
 		// sees it, leaving an unmatchable prefix. Refuse scoring when cuts occurred.
-		if ((input.baseline.columnTruncatedLines ?? 0) > 0 && scorer.usesRegexRedaction()) return undefined;
+		if ((input.baseline.columnTruncatedLines ?? 0) > 0 && scorer.usesRegexRedaction?.() === true) return undefined;
 
 		const existingArtifactId = baselineArtifactComplete ? input.baseline.artifactId : undefined;
 		if (!existingArtifactId && (input.baseline.artifactFailureDiagnostic || !input.artifactPublisher))

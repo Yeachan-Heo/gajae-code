@@ -13,17 +13,68 @@ default and has no default remote endpoint.
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `spotlight.enabled` | `false` | Enable shaping for eligible large results. |
-| `spotlight.url` | unset | HTTP endpoint for the scorer. Required when enabled. |
-| `spotlight.timeoutMs` | `2000` | Time budget for one scoring request. |
+| `spotlight.url` | unset | Optional HTTP endpoint for the scorer. Unset uses the built-in local BM25 scorer. |
+| `spotlight.timeoutMs` | `2000` | Time budget for one HTTP scoring request. |
 | `spotlight.minBytes` | `2600` | Minimum trigger floor (bytes). |
 
 `spotlight.enabled` and `spotlight.url` are global/operator-only. Project
 settings and runtime overrides cannot enable Spotlight or redirect scorer
-egress; `spotlight.url` accepts `http://` and `https://`. A loopback endpoint
-such as `http://127.0.0.1:PORT` is the normal local setup. Any non-loopback URL
-sends tool output off this machine, so use only an endpoint you trust; the
-setting description says this explicitly. No model, credential, or endpoint is
-bundled or downloaded.
+egress; `spotlight.url` accepts `http://` and `https://`. With no URL, Spotlight
+uses the built-in local BM25 scorer in-process with no network access. A
+loopback endpoint such as `http://127.0.0.1:PORT` is the normal HTTP setup. Any
+non-loopback URL sends tool output off this machine, so use only an endpoint you
+trust; the setting description says this explicitly. An explicit non-empty
+invalid URL is refused rather than silently falling back to BM25. No model,
+credential, or endpoint is bundled or downloaded.
+
+## Built-in BM25 scorer and query
+
+When `spotlight.enabled` is true and `spotlight.url` is unset (or empty), the
+scorer is `Bm25SpotlightScorer` in `packages/coding-agent/src/spotlight/bm25.ts`.
+It runs locally in the tool process: no network, no external server, and no new
+dependency. A configured URL keeps the existing HTTP scorer and wire format
+below.
+
+The tokenizer and BM25 helpers are shared with tool discovery
+(`search_tool_bm25`) through `packages/coding-agent/src/utils/bm25.ts`. Tokens
+split paths and identifiers into word parts (`/src/LoginController.ts` → `src`,
+`login`, `controller`, `ts`), split camelCase/ACRONYMcases and snake_case, keep
+numbers and error-code components searchable (`E401` → `e`, `401`;
+`ERR_AUTH_401` → `err`, `auth`, `401`), drop Latin combining accents, and
+segment CJK runs into unigrams and bigrams so Korean, Japanese, and Chinese
+text works without spaces. The BM25 constants (`k1 = 1.2`, `b = 0.75`, delta
+`1.0`) match the existing tool-discovery scorer.
+
+The ranking query is built from the per-call context with these weights:
+
+- explicit `searchTerms` argument from the main model: 4
+- most recent real user request (`recentTask`): 2.5
+- first real user request (`task`): 1
+- tool-call intent: 1.5
+- current command or tool call source: 1
+- up to three earlier Bash commands: 0.75 each
+
+Each token keeps its highest weight. When `searchTerms` is absent, the earliest
+fallbacks are intent, the latest request, the first request, and the command.
+Synthetic or system-generated user messages (`synthetic: true` or
+`attribution: "agent"`) are never treated as requests. The most recent real
+request outranks the first request, so changing tasks mid-session ranks lines
+against the current task rather than only the opening request.
+
+BM25 has no lexical signal when the query has no tokens, no query term appears
+in any scored line, or every line receives the same score. In those cases the
+scorer returns `null`, shaping is skipped, and today's output is shown
+unchanged. `Bm25SpotlightScorer.score` is the extension point where a future
+cheap-model fallback can be added when BM25 has no signal; this version does not
+call any decision model.
+
+The optional `searchTerms` tool argument (a string) is present in the tool
+schemas of `bash`, `search`, `find`, and `ast_grep` only while
+`spotlight.enabled` is true. It lists words expected in relevant output lines,
+in the language of that output (for example `login, auth, JWT, expired, 401`).
+It is used only to build the ranking query and never changes what the tool
+executes. Sessions with Spotlight off keep byte-identical tool schemas (and
+their prompt-cache prefix).
 
 The effective trigger is `max(spotlight.minBytes, 2600)` bytes for
 search-type results and `max(spotlight.minBytes, 3900)` bytes for Bash output.
@@ -32,16 +83,18 @@ The default `2600` therefore means search starts at 2,600 bytes and Bash at
 
 When `secrets.enabled` is on, the complete source is redacted before it is split
 into scoring items so multiline secrets that span line items are masked, and
-context strings are redacted too. Plain and regex-configured secrets are both
-covered. Spotlight captures the active secret set when the tool is admitted and
-unions it with the completion-time load, so a secrets file that is removed or
-rewritten while a command runs cannot drop redaction for that command's egress. A search artifact saved by Spotlight uses the same line-preserving
-masker before storing it; a masked copy that cannot preserve line mapping or
-exceeds the artifact byte cap is rejected rather than saved as an incomplete
-“full output”. A missing secrets file is a valid empty configuration, while any
-read, parse, or validation failure refuses the scorer request and masked
-artifact save. **Outbound masking applies only when `secrets.enabled` is on**;
-with it off, tool output is sent and saved as-is.
+context strings (including `searchTerms`) are redacted too. Plain and
+regex-configured secrets are both covered. Spotlight captures the active secret
+set when the tool is admitted and unions it with the completion-time load, so a
+secrets file that is removed or rewritten while a command runs cannot drop
+redaction for that command's egress. A search artifact saved by Spotlight uses
+the same line-preserving masker before storing it; a masked copy that cannot
+preserve line mapping or exceeds the artifact byte cap is rejected rather than
+saved as an incomplete “full output”. A missing secrets file is a valid empty
+configuration, while any read, parse, or validation failure refuses the HTTP
+scorer request and masked artifact save. **Outbound masking applies only when
+`secrets.enabled` is on**; with it off, HTTP scorer output is sent and artifacts
+are saved as-is. The built-in BM25 scorer makes no outbound request.
 
 ## Scorer wire format
 
@@ -65,7 +118,10 @@ per item in item order. The `Scorer` interface is
 URL, redirect, transport/HTTP error, timeout, cancellation, malformed JSON,
 oversized reply (over 1 MiB), or wrong-length/non-numeric reply resolves to
 `null`; `score` does not throw for these failures. Requests use
-`redirect: "error"` and never follow redirects.
+`redirect: "error"` and never follow redirects. The HTTP state keeps its
+existing four fields (`task`, `commands`, `said`, `intent`); the local BM25
+scorer additionally uses `recentTask` and `searchTerms` from the shared call
+context.
 
 ## What gets shaped
 
@@ -152,6 +208,22 @@ notice); the full captured input size is recorded separately as
 tool results and the prompt cache are never rewritten. `details.meta.shaping`
 also makes the generic spill/backstop wrapper skip a second cut.
 
+## Measurement and artifact reopen counting
+
+Two local, offline scripts report the comparison used for this change:
+
+- `bun scripts/spotlight-bench.ts` runs fixed sample logs through today's
+  output, BM25 with intent only, and BM25 with explicit search terms, printing
+  token counts before/after and whether known relevant lines were kept. The
+  sample includes a Korean query over an English log and a relevant line that
+  shares no words with the query, so failures are visible in the table.
+- `bun scripts/spotlight-artifact-reopen.ts [sessions-dir ...]` scans existing
+  local session JSONL logs (default `~/.gjc/agent/sessions`) for shaped results
+  and counts how often a later tool call references the saved full artifact via
+  `artifact://<id>`. It reads local files only and sends nothing anywhere.
+
+Both scripts are deterministic and write nothing outside stdout.
+
 ## Synthetic fake-ranker measurements
 
 These numbers are synthetic: a deterministic fake scorer gives 0.95 to lines
@@ -186,10 +258,11 @@ improves which lines are present.
 ## Fallback guarantees
 
 When Spotlight is disabled, unconfigured, cancelled, timed out, returns no
-usable scores, cannot save the artifact, would exceed today's visible size or
-tokens, or (for a fully visible result) would not save at least 100 tokens, the
-result is exactly the existing output path. The disabled path performs no
-scorer call and no output change.
+usable scores (including a BM25 no-signal result: no term matches or all scores
+equal), cannot save the artifact, would exceed today's visible size or tokens,
+or (for a fully visible result) would not save at least 100 tokens, the result
+is exactly the existing output path. The disabled path performs no scorer call
+and no output change.
 
 ## Attribution
 

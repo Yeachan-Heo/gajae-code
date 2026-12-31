@@ -3013,7 +3013,7 @@ export const SETTINGS_SCHEMA = {
 			tab: "tools",
 			label: "Spotlight Output Shaping",
 			description:
-				"Rank lines of large Bash and search results against the current task and keep only relevant lines, with gap markers and the full original saved as an artifact. Shaped output is never larger in bytes or tokens than today's visible result. With the default 1 KB Bash tail, Bash gains relevance rather than size; direct token savings are mainly in search-type results. Off by default; requires an explicit scorer URL. Outbound tool output is masked only when secrets.enabled is on.",
+				"Rank lines of large Bash and search results against the current task and keep only relevant lines, with gap markers and the full original saved as an artifact. Shaped output is never larger in bytes or tokens than today's visible result. With no spotlight.url, a built-in local BM25 scorer runs in-process with no network access; setting spotlight.url uses the HTTP scorer instead. With the default 1 KB Bash tail, Bash gains relevance rather than size; direct token savings are mainly in search-type results. Off by default. Outbound tool output is masked only when secrets.enabled is on.",
 		},
 	},
 	"spotlight.url": {
@@ -3023,7 +3023,7 @@ export const SETTINGS_SCHEMA = {
 			tab: "tools",
 			label: "Spotlight scorer URL",
 			description:
-				"HTTP endpoint that receives tool output lines for relevance ranking. Empty disables shaping. Prefer a loopback server such as http://127.0.0.1:PORT; a non-loopback URL sends tool output off this machine, so only set one you trust. Outbound masking applies only when secrets.enabled is on.",
+				"Optional HTTP endpoint that receives tool output lines for relevance ranking. Empty (default) uses the built-in local BM25 scorer with no network access. Prefer a loopback server such as http://127.0.0.1:PORT; a non-loopback URL sends tool output off this machine, so only set one you trust. Outbound masking applies only when secrets.enabled is on.",
 		},
 	},
 	"spotlight.timeoutMs": {
